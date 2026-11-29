@@ -113,9 +113,24 @@
    - `python3 tools/zizhan/mac/check-daily-use-host.py` 与 `python3 tools/zizhan/mac/check-display-host.py`：全部 PASS。
    - 固定版本 `porting-record.py check --base origin/wip/2026-11-17-audio-sensors`：结构与变更归属校验通过。
 
-## 5. 遗留边界与后续实机动作
+## 5. Gate A 独立对抗审查（`ctx_f594d8cb1a2b`）复核修复记录
+
+针对 `b194bce7` 的独立对抗审查确认 Phase 3 P0 补丁（U-01 / U-02 / U-05）全部通过，并检出任务 A 用户态代码中的 **3 项 P1 真实缺陷与 3 项 P2 加固项**，已在同一分支一次性闭环修复并补齐回归测试：
+
+| 级别 | 模块与位置 | 审查检出问题 | 闭环修复方案与回归覆盖 |
+| :--- | :--- | :--- | :--- |
+| **P1-1** | `userland/zizhan-debugd18.h` (`zdbg_client_worker`, `zdbg_handle_http`) | `kZdbgWebHtml` 为零敏感状态的纯静态前端空壳，`zctl.py web` 通过 `#token=`（RFC 3986 fragment 不发送服务端）传参且页面加载后剥离 `?token=`；无差别前置鉴权导致 `zctl.py web` 打开与浏览器刷新必现 `401`。 | 新增 `zdbg_is_public_static_get`，仅当请求为 `GET`、路径精确匹配 `"/"`、`"/index.html"` 或 `"/favicon.ico"`（返回 `204`）且无非零 `Content-Length` 时允许免鉴权返回静态空壳；携带非零 `Content-Length` 仍在 `malloc` 前立即拒绝（`401`），全部 `/api/*` 与 `POST` 路由继续在解析/分配请求体前强制 Token 鉴权。`zizhan-debugd.py` 补齐无 Token `GET /` `200`、无 Token `GET /` 带 `4 MiB` `Content-Length` `401` 拒绝及无 Token `GET /api/status` `401` 断言。 |
+| **P1-2** | `userland/zizhan-avcapture18.h` (`ZizhanOutDelegate`, `preview_layers`, `kKeyPreviewSession`, `zcam_sess_dealloc`) | `ZizhanOutDelegate.delegate`、`ctx->preview_layers` 与 `kKeyPreviewSession` 仍持有非归零裸指针，在多线程析构/切会话窗口存在 3 条悬垂指针/复活 UAF 路径；`zcam_sess_dealloc` 在持有 `ctx->state_lock` 时调用 `CFRelease(inputs/outputs)` 存在输出/输入析构重入死锁风险。 | 统一迁移至 `<objc/runtime.h>` 纯 C 原子归零弱引用 API（`objc_storeWeak` / `objc_loadWeakRetained` / `objc_destroyWeak`）：`ZizhanOutDelegate.delegate` 弱引用存储/强快照/析构销毁；`ctx->preview_layers` 改为固定地址弱引用槽数组并在 `zcam_pump_tick` / 重绑时自动清理已归零槽位（同时补齐 `AVCaptureVideoPreviewLayer` `+alloc` 快路径拦截）；`kKeyPreviewSession` 改为带 `dealloc -> objc_destroyWeak` 的 `PongZizhanWeakBox18`（`gWeakAssocLock` 叶子锁保护），detach 前先 `objc_loadWeakRetained` 持有 `oldSess` 直至返回后 `release`；`zcam_sess_dealloc` 及输入/输出移除均将 `CFRelease`/`release` 移至 `pthread_mutex_unlock(&ctx->state_lock)` 之后。`avcapture18.{c,py}` 新增实机 `<objc/runtime.h>` 弱引用自动归零、层切换与重入 `dealloc` 零死锁测试。 |
+| **P1-3** | `userland/installer/ZizhanInstaller.m` (`sign_nested_bundles_recursive`, `installIpaAtPath:`) | 递归重签辅助函数丢弃 `inspect_or_sign_macho_file` 返回值，嵌套 `.dylib`/`.framework`/`.appex`/`.xpc` 含 FairPlay 加密或补签失败时仍继续安装；在校验 Mach-O 前提前 `chmod 0755`，且 `.bundle` 纯资源文件可能误触发错误。 | `sign_nested_bundles_recursive` / `sign_nested_bundles_in_app` 改为返回 `BOOL` 并透传 `NSString **errOut`，`installIpaAtPath:` 失败即清理 `stageRoot`、释放 `gInstallerOpMutex` 并返回 `NO`；对 `.dylib`/`.framework`/`.appex`/`.xpc` 遇到 FairPlay 加密、无 header 空隙、无 arm64 切片（含 32 位 `0xfeedface`）或截断立即报错中止；对 `.bundle` 资源包遇到 `ZIZHAN_IPA_ERR_NOT_MACHO`（含 `<64B` 非 Mach-O 文件）安全跳过；移除所有前置 `chmod 0755`，仅在 Mach-O 校验与签名通过后赋予执行权限。`ipa-install18.py` 新增嵌套 `.dylib`/`.appex`/`.framework`/`.bundle` 签名策略实测。 |
+| **P2-1** | `userland/zizhan-ipa-install18.h` & `userland/installer/ZizhanInstaller.m` | `zizhan_ipa_safe_zip_relpath` 误拒 `zip -r app.ipa .` 常见的无害前导 `./` 条目；崩溃遗留的隐藏 `.part.` 分片未清理；`opBusy` 期间刷新覆盖进度文案；浏览器预连接占满 30 秒首包读头超时阻塞单线程 `accept`。 | 新增 `zizhan_ipa_clean_zip_relpath` 兼容无害 `.`/`./`（`extract_zip_to_dir` 跳过纯 `.`/`./` 目录条目并规范化单点段，继续严禁任何 `..`）并补齐 `ipa-install18.c` 单测；启动时清理 `/var/mobile/Documents/IPAs` 下遗留 `.part.` 临时文件；`reloadAll` 在 `self.opBusy == YES` 时保留当前操作提示；HTTP 首包读头设为 3 秒 `SO_RCVTIMEO` + 5 秒总上限（空预连接直接关闭），进入 `PUT /upload` 流式接收后再恢复 30 秒超时。 |
+| **P2-2** | `userland/ui_compat18.c` (`zizhan_rebind_image_got`) | `__LINKEDIT` 上界仅取 `linkedit->filesize`，未防御畸形镜像 `filesize > vmsize` 越过实际映射页边界。 | 要求 `vmsize` 与 `filesize` 均非零，上界改取 `MIN(linkedit->filesize, linkedit->vmsize)`。 |
+| **P2-3** | `userland/zizhan-avcapture18.h` & `userland/zizhan-cam-proto.h` | CoreImage `CIDetectorTypeQRCode` 慢路径漏写 `kKeyQrBounds`（回退固定硬编码框），`transformedMetadataObjectForMetadataObject:` 未映射到 `previewLayer` 坐标，且 `valueWithCGRect:` 依赖 UIKit 分类。 | 新增 `zizhan_cam_norm_qr_from_ci_bounds` 将 `CIQRCodeFeature` 左下原点像素框翻转裁剪为左上原点归一化 `[0..1]` 框并由 Foundation `NSData` 封装；`transformedMetadataObjectForMetadataObject:` 按 `ResizeAspectFill`/`ResizeAspect`/`Resize` 返回映射到 `previewLayer.bounds` 坐标的克隆元数据对象（不污染原对象归一化 `bounds`），并在 `avcapture18.c` 验证。 |
+
+---
+
+## 6. 遗留边界与后续实机动作
 
 - 本分支所有改动的当前证据等级均为 `HOST_VERIFIED`（尚未重新构建完整 Turnip / `PongMetalBridge.dylib` 产物写入手机 OS 窗口，也未在真机启动验证）。
 - 待内核并行构建任务收口且真机空闲后，可按顺序执行：
-  1. 使用 `scripts/build-pong-turnip.py` 与 `scripts/build-pong-metal-bridge.py` 编译含 U-01/U-02 的 `libvulkan_freedreno.dylib` 与 `PongMetalBridge.dylib`，以及编译签名含任务 A + U-05 的 `libpong-ui18.dylib` 与 `ZizhanInstaller.app`；
-  2. 通过增量 OS 窗口试用流程部署并在真机验证 Safari/`WebKit.GPU` 网页渲染、第三方 Electron/ANGLE 应用或 `ZizhanCompatSuite` Metal 提交、首次呼出软键盘响应延迟及 `ZizhanInstaller` v2 上传安装闭环。
+  1. 使用 `scripts/build-pong-turnip.py` 与 `scripts/build-pong-metal-bridge.py` 编译含 U-01/U-02 的 `libvulkan_freedreno.dylib` 与 `PongMetalBridge.dylib`，以及编译签名含任务 A + Gate A 复核修复 + U-05 的 `libpong-ui18.dylib` 与 `ZizhanInstaller.app`；
+  2. 通过增量 OS 窗口试用流程部署并在真机验证 Safari/`WebKit.GPU` 网页渲染、第三方 Electron/ANGLE 应用或 `ZizhanCompatSuite` Metal 提交、首次呼出软键盘响应延迟、`zctl.py web` 控制台及 `ZizhanInstaller` v2 上传安装闭环。

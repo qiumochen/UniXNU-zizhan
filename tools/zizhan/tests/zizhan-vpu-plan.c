@@ -62,6 +62,8 @@ typedef struct {
     int pas_shutdown_ebusy_once;
     int rcg_root_off_timeout;
     int rcg_cmd_update_timeout;
+    int force_cbcr_fsm_override;
+    uint32_t forced_cbcr_fsm_bits;
 
     /* Simulated MMIO register banks */
     uint32_t gcc_regs[0x40 / 4];
@@ -97,6 +99,7 @@ typedef struct {
     int axi0_ares_phase;         /* 0=idle, 1=ARES=1, 2=waited>=1ms, 3=ARES=0, 4=waited>=1ms */
     uint32_t axi0_ares_assert_delay_us;
     uint32_t axi0_ares_deassert_delay_us;
+    uint32_t gcc_delay_10us_count;
 
     int mvs0c_gdsc_on;
     int mvs0_gdsc_on;
@@ -144,11 +147,11 @@ static void mock_hw_init(MockHw *m) {
     assert(m->uc_mem != NULL && m->carveout_mem != NULL);
     memset(m->carveout_mem, 0xa5, (size_t)ZIZHAN_VPU_REGION_SIZE);
 
-    /* Initial hardware reset state: clocks gated (CLK_OFF=1), GDSCs collapsed (SW_COLLAPSE=1),
-     * shared MVS0 RCG root off (ROOT_OFF=1) on BI_TCXO (cfg=1u), RO dividers at /3 & /2,
-     * and hardware reset reserved bits populated in PLL0_USER_CTL & PLL0_TEST_CTL. */
-    m->gcc_regs[ZIZHAN_VPU_GCC_OFF_AHB_CBCR / 4u] = ZIZHAN_VPU_CBCR_CLK_OFF;
-    m->gcc_regs[ZIZHAN_VPU_GCC_OFF_AXI0_CBCR / 4u] = ZIZHAN_VPU_CBCR_CLK_OFF;
+    /* Initial hardware reset state: clocks gated (CLK_OFF=1), HWCG preset on GCC_VIDEO_AHB/AXI0
+     * and VIDEO_CC_MVS0_CBCR, GDSCs collapsed (SW_COLLAPSE=1), shared MVS0 RCG root off
+     * (ROOT_OFF=1) on BI_TCXO (cfg=1u), RO dividers at /3 & /2, and PLL0 reset bits populated. */
+    m->gcc_regs[ZIZHAN_VPU_GCC_OFF_AHB_CBCR / 4u] = ZIZHAN_VPU_CBCR_CLK_OFF | ZIZHAN_VPU_CBCR_HWCG;
+    m->gcc_regs[ZIZHAN_VPU_GCC_OFF_AXI0_CBCR / 4u] = ZIZHAN_VPU_CBCR_CLK_OFF | ZIZHAN_VPU_CBCR_HWCG;
     m->gcc_regs[ZIZHAN_VPU_GCC_OFF_XO_CBCR / 4u] = ZIZHAN_VPU_CBCR_CLK_OFF;
 
     m->vcc_regs[ZIZHAN_VPU_PLL0_OFF_USER_CTL / 4u] = MOCK_PLL0_USER_RESERVED;
@@ -159,7 +162,7 @@ static void mock_hw_init(MockHw *m) {
     m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0C_GDSCR / 4u] = ZIZHAN_VPU_GDSCR_SW_COLLAPSE;
     m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_GDSCR / 4u] = ZIZHAN_VPU_GDSCR_SW_COLLAPSE;
     m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR / 4u] = ZIZHAN_VPU_CBCR_CLK_OFF;
-    m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR / 4u] = ZIZHAN_VPU_CBCR_CLK_OFF;
+    m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR / 4u] = ZIZHAN_VPU_CBCR_CLK_OFF | ZIZHAN_VPU_CBCR_HWCG;
     m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0C_DIV2 / 4u] = 2u; /* RO /3 */
     m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_DIV / 4u] = 1u;  /* RO /2 */
 
@@ -192,7 +195,9 @@ static void mock_gcc_write(void *ctx, uint32_t off, uint32_t val) {
     if (off == ZIZHAN_VPU_GCC_OFF_AHB_CBCR || off == ZIZHAN_VPU_GCC_OFF_XO_CBCR) {
         const int was_en = (prev & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u;
         const int now_en = (val & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u;
-        if (now_en) {
+        if (m->force_cbcr_fsm_override) {
+            val = (val & ~ZIZHAN_VPU_CBCR_FSM_STATUS_MASK) | m->forced_cbcr_fsm_bits;
+        } else if (now_en && ((val & ZIZHAN_VPU_CBCR_HWCG) == 0u || m->vidc_running != 0)) {
             val &= ~ZIZHAN_VPU_CBCR_CLK_OFF;
         } else {
             val |= ZIZHAN_VPU_CBCR_CLK_OFF;
@@ -222,7 +227,7 @@ static void mock_gcc_write(void *ctx, uint32_t off, uint32_t val) {
             m->axi0_ares_phase = 3;
         }
 
-        if (now_en) {
+        if (now_en && ((val & ZIZHAN_VPU_CBCR_HWCG) == 0u || m->vidc_running != 0)) {
             val &= ~ZIZHAN_VPU_CBCR_CLK_OFF;
         } else {
             val |= ZIZHAN_VPU_CBCR_CLK_OFF;
@@ -242,6 +247,9 @@ static void mock_gcc_write(void *ctx, uint32_t off, uint32_t val) {
 
 static void mock_gcc_delay_us(void *ctx, uint32_t us) {
     MockHw *m = (MockHw *)ctx;
+    if (us == 10u) {
+        m->gcc_delay_10us_count++;
+    }
     if (m->axi0_ares_phase == 1 && us >= 1000u) {
         m->axi0_ares_assert_delay_us += us;
         m->axi0_ares_phase = 2;
@@ -387,7 +395,10 @@ static void mock_vcc_write(void *ctx, uint32_t off, uint32_t val) {
             m->mvs0_gdsc_on = 0;
         }
     } else if (off == ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR || off == ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR) {
-        if ((val & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u) {
+        const int now_en = (val & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u;
+        if (m->force_cbcr_fsm_override) {
+            m->vcc_regs[off / 4u] = (val & ~ZIZHAN_VPU_CBCR_FSM_STATUS_MASK) | m->forced_cbcr_fsm_bits;
+        } else if (now_en && ((val & ZIZHAN_VPU_CBCR_HWCG) == 0u || m->vidc_running != 0)) {
             m->vcc_regs[off / 4u] = val & ~ZIZHAN_VPU_CBCR_CLK_OFF;
         } else {
             m->vcc_regs[off / 4u] = val | ZIZHAN_VPU_CBCR_CLK_OFF;
@@ -1135,7 +1146,9 @@ static void test_vpu_clk01_rcg_shared_div_ro_pll_and_ares(void) {
     assert((m.vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CMD_RCGR / 4u] &
             (ZIZHAN_VPU_RCGR_ROOT_EN | ZIZHAN_VPU_RCGR_CMD_UPDATE)) == 0u);
 
-    /* Assert MVS0C_GDSCR -> AXI0 ARES (1 -> 1000us -> 0 -> 1000us) -> AXI0_CBCR strict sequence */
+    /* Assert MVS0C_GDSCR -> AXI0 ARES (1 -> 1000us -> 0 -> 1000us) -> AXI0_CBCR strict sequence
+     * AND idle HWCG branches legally keep CLK_OFF == 1 while vidc_running == 0 with 0 timeouts! */
+    assert(m.gcc_delay_10us_count >= 2u);
     assert(m.mvs0c_on_seq > 0u);
     assert(m.mvs0c_on_seq < m.axi0_ares_assert_seq);
     assert(m.axi0_ares_assert_seq < m.axi0_ares_deassert_seq);
@@ -1143,9 +1156,30 @@ static void test_vpu_clk01_rcg_shared_div_ro_pll_and_ares(void) {
     assert(m.axi0_ares_assert_delay_us == 1000u);
     assert(m.axi0_ares_deassert_delay_us == 1000u);
     assert(m.gcc_axi0_on == 1);
+    assert((m.gcc_regs[ZIZHAN_VPU_GCC_OFF_AHB_CBCR / 4u] &
+            (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_HWCG | ZIZHAN_VPU_CBCR_CLK_OFF)) ==
+           (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_HWCG | ZIZHAN_VPU_CBCR_CLK_OFF));
+    assert((m.gcc_regs[ZIZHAN_VPU_GCC_OFF_AXI0_CBCR / 4u] &
+            (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_HWCG | ZIZHAN_VPU_CBCR_CLK_OFF)) ==
+           (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_HWCG | ZIZHAN_VPU_CBCR_CLK_OFF));
+    assert((m.vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR / 4u] &
+            (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_HWCG | ZIZHAN_VPU_CBCR_CLK_OFF)) ==
+           (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_HWCG | ZIZHAN_VPU_CBCR_CLK_OFF));
+
+    /* Verify zizhan_vpu_cbcr_set(check_halt=1):
+     *   - HWCG=1 + CLK_OFF=1 returns 0 immediately (skips halt polling);
+     *   - HWCG=0 + FSM_STATUS_ON (0x20000000u) is accepted;
+     *   - HWCG=0 + stuck CLK_OFF (0x80000000u) times out with -1. */
+    assert(zizhan_vpu_cbcr_set(&ops.gcc_io, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, 1, 1, 4u) == 0);
+    m.force_cbcr_fsm_override = 1;
+    m.forced_cbcr_fsm_bits = ZIZHAN_VPU_CBCR_FSM_STATUS_ON; /* 0x20000000u on non-HWCG MVS0C_CBCR */
+    assert(zizhan_vpu_cbcr_set(&ops.videocc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR, 1, 1, 4u) == 0);
+    m.forced_cbcr_fsm_bits = ZIZHAN_VPU_CBCR_CLK_OFF;       /* 0x80000000u stuck halt on non-HWCG */
+    assert(zizhan_vpu_cbcr_set(&ops.videocc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR, 1, 1, 4u) == -1);
+    m.force_cbcr_fsm_override = 0;
 
     /* Power off and verify RCG parked back to BI_TCXO (cfg=1u), ROOT_EN=0, AXI0 gated,
-     * and critical GCC_VIDEO_AHB_CLK (0x42004) + GCC_VIDEO_XO_CLK (0x42028) STILL ENABLED! */
+     * and critical GCC_VIDEO_AHB_CLK (0x42004, HWCG) + GCC_VIDEO_XO_CLK (0x42028) STILL ENABLED! */
     assert(zizhan_vpu_gcc_videocc_off(&ops.gcc_io, &ops.videocc_io, 32u) == 0);
     assert(m.rcg_parked_to_tcxo == 1);
     assert(m.rcg_active_cfg == ZIZHAN_VPU_RCGR_CFG_TCXO_DIV1);
@@ -1159,7 +1193,8 @@ static void test_vpu_clk01_rcg_shared_div_ro_pll_and_ares(void) {
     assert(m.gcc_axi0_on == 0);
     assert((m.gcc_regs[ZIZHAN_VPU_GCC_OFF_AXI0_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) == 0u);
     assert((m.gcc_regs[ZIZHAN_VPU_GCC_OFF_AHB_CBCR / 4u] &
-            (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_CLK_OFF)) == ZIZHAN_VPU_CBCR_CLK_ENABLE);
+            (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_HWCG)) ==
+           (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_HWCG));
     assert((m.gcc_regs[ZIZHAN_VPU_GCC_OFF_XO_CBCR / 4u] &
             (ZIZHAN_VPU_CBCR_CLK_ENABLE | ZIZHAN_VPU_CBCR_CLK_OFF)) == ZIZHAN_VPU_CBCR_CLK_ENABLE);
     assert(ops.rpmh_vote(ops.context, 0) == 0);

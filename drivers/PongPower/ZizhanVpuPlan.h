@@ -125,6 +125,8 @@ extern "C" {
 #define ZIZHAN_VPU_CBCR_CLK_ENABLE          (1u << 0)
 #define ZIZHAN_VPU_CBCR_HWCG                (1u << 1)
 #define ZIZHAN_VPU_CBCR_ARES                (1u << 2)
+#define ZIZHAN_VPU_CBCR_FSM_STATUS_MASK     0xf0000000u
+#define ZIZHAN_VPU_CBCR_FSM_STATUS_ON       0x20000000u
 #define ZIZHAN_VPU_CBCR_CLK_OFF             (1u << 31)
 #define ZIZHAN_VPU_RCGR_CMD_UPDATE          (1u << 0)
 #define ZIZHAN_VPU_RCGR_ROOT_EN             (1u << 1)
@@ -1038,15 +1040,41 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_poll_mask(const ZizhanVpuMmioOps *io, uint32_t 
     return ((io->read32(io->context, offset) & mask) == expected) ? 0 : -1;
 }
 
+/* Mirrors Linux clk-branch.c:36,72 & PongAdrenoClocks.c:44,55-57:
+ *   - Skips halt polling when HWCG (bit 1) is enabled (idle HWCG buses legally keep CLK_OFF == 1);
+ *   - Otherwise accepts CLK_OFF == 0 or NOC FSM_STATUS_ON ((val & 0xf0000000u) == 0x20000000u). */
 ZIZHAN_VPU_INLINE int zizhan_vpu_cbcr_set(const ZizhanVpuMmioOps *io, uint32_t cbcr_off,
                                           int enable, int check_halt, uint32_t max_polls) {
+    if (!zizhan_vpu_mmio_valid(io)) {
+        return -1;
+    }
     const uint32_t cur = io->read32(io->context, cbcr_off);
     io->write32(io->context, cbcr_off,
                 enable ? (cur | ZIZHAN_VPU_CBCR_CLK_ENABLE) : (cur & ~ZIZHAN_VPU_CBCR_CLK_ENABLE));
     if (!enable || !check_halt) {
         return 0;
     }
-    return zizhan_vpu_poll_mask(io, cbcr_off, ZIZHAN_VPU_CBCR_CLK_OFF, 0u, 10u, max_polls);
+    if ((io->read32(io->context, cbcr_off) & ZIZHAN_VPU_CBCR_HWCG) != 0u) {
+        return 0;
+    }
+    if (max_polls == 0u) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < max_polls; ++i) {
+        const uint32_t val = io->read32(io->context, cbcr_off);
+        if ((val & ZIZHAN_VPU_CBCR_CLK_OFF) == 0u ||
+            (val & ZIZHAN_VPU_CBCR_FSM_STATUS_MASK) == ZIZHAN_VPU_CBCR_FSM_STATUS_ON) {
+            return 0;
+        }
+        io->delay_us(io->context, 10u);
+    }
+    {
+        const uint32_t val = io->read32(io->context, cbcr_off);
+        return ((val & ZIZHAN_VPU_CBCR_CLK_OFF) == 0u ||
+                (val & ZIZHAN_VPU_CBCR_FSM_STATUS_MASK) == ZIZHAN_VPU_CBCR_FSM_STATUS_ON)
+                   ? 0
+                   : -1;
+    }
 }
 
 ZIZHAN_VPU_INLINE int zizhan_vpu_gdsc_set(const ZizhanVpuMmioOps *io, uint32_t gdscr_off,
@@ -1157,12 +1185,15 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_on(const ZizhanVpuMmioOps *gcc_io,
         !zizhan_vpu_pll0_config_valid(pll_cfg) || max_polls == 0u) {
         return -1;
     }
-    if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AHB_CBCR, 1, 1, max_polls) != 0) {
+    /* GCC_VIDEO_AHB_CLK & GCC_VIDEO_XO_CLK use BRANCH_HALT_DELAY (10 us settle, HWCG on AHB) */
+    if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AHB_CBCR, 1, 0, max_polls) != 0) {
         return -1;
     }
-    if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_XO_CBCR, 1, 1, max_polls) != 0) {
+    gcc_io->delay_us(gcc_io->context, 10u);
+    if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_XO_CBCR, 1, 0, max_polls) != 0) {
         return -1;
     }
+    gcc_io->delay_us(gcc_io->context, 10u);
 
     /* Critical VIDEO_CC interface branches */
     (void)zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_AHB_CBCR, 1, 0, max_polls);
@@ -1175,7 +1206,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_on(const ZizhanVpuMmioOps *gcc_io,
         return -1;
     }
 
-    /* Pulse GCC_VIDEO_AXI0_CLK_ARES (bit 2: assert 1000 us -> deassert 1000 us), then enable AXI0 */
+    /* Pulse GCC_VIDEO_AXI0_CLK_ARES (bit 2: assert 1000 us -> deassert 1000 us), then enable AXI0
+     * with check_halt = 0 (BRANCH_HALT_SKIP + hwcg_bit = 1, gcc-sm8450.c:3085 / gcc-waipio.c:3668) */
     {
         const uint32_t axi0 = gcc_io->read32(gcc_io->context, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR);
         gcc_io->write32(gcc_io->context, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, axi0 | ZIZHAN_VPU_CBCR_ARES);
@@ -1184,7 +1216,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_on(const ZizhanVpuMmioOps *gcc_io,
         gcc_io->write32(gcc_io->context, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, axi1 & ~ZIZHAN_VPU_CBCR_ARES);
         gcc_io->delay_us(gcc_io->context, 1000u);
     }
-    if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, 1, 1, max_polls) != 0) {
+    if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, 1, 0, max_polls) != 0) {
         (void)zizhan_vpu_gcc_videocc_off(gcc_io, vcc_io, max_polls);
         return -1;
     }

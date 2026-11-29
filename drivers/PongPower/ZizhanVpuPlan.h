@@ -85,6 +85,9 @@ extern "C" {
 #define ZIZHAN_VPU_PLL_OPMODE_STANDBY       0x0u
 #define ZIZHAN_VPU_PLL_OPMODE_RUN           0x1u
 #define ZIZHAN_VPU_PLL_USER_OUT_MAIN        (1u << 0)
+/* LUCID_OLE PLL0_USER_CTL output mask (OUT_MAIN | OUT_EVEN | OUT_ODD = 0x7u,
+ * cf. Linux clk-alpha-pll.c trion_pll & drivers/PongPower/ZizhanCamIsp.h:69). */
+#define ZIZHAN_VPU_PLL_OUT_MASK             0x7u
 #define ZIZHAN_VPU_PLL_TRION_CAL_VAL        0x44u
 
 /* SM8475-exclusive LUCID_OLE video_cc_pll0 tuning (DO NOT confuse with SM8450 LUCID_EVO) */
@@ -101,17 +104,17 @@ extern "C" {
 #define ZIZHAN_VPU_PLL0_USER_CTL            0x00000000u
 #define ZIZHAN_VPU_PLL0_USER_CTL_HI         0x00000005u
 
-/* VIDEO_CC RCG, GDSCs, dividers & branches */
+/* VIDEO_CC RCG, GDSCs, RO hardware-preset dividers & branches */
 #define ZIZHAN_VPU_VIDEO_CC_MVS0_CMD_RCGR   0x8000u
 #define ZIZHAN_VPU_VIDEO_CC_MVS0_CFG_RCGR   0x8004u
 #define ZIZHAN_VPU_VIDEO_CC_MVS0C_BCR       0x8048u
 #define ZIZHAN_VPU_VIDEO_CC_MVS0C_GDSCR     0x804cu     /* 0x0aaf804c */
 #define ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR      0x8064u
-#define ZIZHAN_VPU_VIDEO_CC_MVS0C_DIV2      0x806cu
+#define ZIZHAN_VPU_VIDEO_CC_MVS0C_DIV2      0x806cu     /* RO hardware-preset divider /3 (clk_regmap_div_ro_ops; DO NOT WRITE) */
 #define ZIZHAN_VPU_VIDEO_CC_MVS0_BCR        0x8098u
 #define ZIZHAN_VPU_VIDEO_CC_MVS0_GDSCR      0x809cu     /* 0x0aaf809c (HW_CTRL_TRIGGER bit 1) */
 #define ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR       0x80b0u
-#define ZIZHAN_VPU_VIDEO_CC_MVS0_DIV        0x80b8u
+#define ZIZHAN_VPU_VIDEO_CC_MVS0_DIV        0x80b8u     /* RO hardware-preset divider /2 (clk_regmap_div_ro_ops; DO NOT WRITE) */
 #define ZIZHAN_VPU_VIDEO_CC_AHB_CBCR        0x80e4u
 #define ZIZHAN_VPU_VIDEO_CC_XO_CBCR         0x8114u
 #define ZIZHAN_VPU_VIDEO_CC_SLEEP_CBCR      0x8130u
@@ -124,6 +127,10 @@ extern "C" {
 #define ZIZHAN_VPU_CBCR_ARES                (1u << 2)
 #define ZIZHAN_VPU_CBCR_CLK_OFF             (1u << 31)
 #define ZIZHAN_VPU_RCGR_CMD_UPDATE          (1u << 0)
+#define ZIZHAN_VPU_RCGR_ROOT_EN             (1u << 1)
+#define ZIZHAN_VPU_RCGR_ROOT_OFF            (1u << 31)
+#define ZIZHAN_VPU_RCGR_CFG_MASK            0x0010371fu /* HW_CLK_CTRL | MODE | SRC_SEL | HID_DIV */
+#define ZIZHAN_VPU_RCGR_CFG_TCXO_DIV1       1u          /* parent=BI_TCXO (0), hid_div=1 (1x) */
 #define ZIZHAN_VPU_RCGR_CFG_PLL0_DIV1       ((1u << 8) | 1u) /* parent=PLL0_OUT_MAIN (1), hid_div=1 (1x) */
 #define ZIZHAN_VPU_MVS0_PROBE_HZ            720000000u
 
@@ -661,11 +668,14 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_queue_write(volatile uint8_t *uc_base, const ui
     volatile struct qcom_iris_queue_table *tbl = (volatile struct qcom_iris_queue_table *)(uintptr_t)uc_base;
     volatile struct qcom_iris_queue_header *h = &tbl->q_hdr[ZIZHAN_IRIS_CMD_Q];
     volatile uint8_t *ring = uc_base + zizhan_vpu_queue_offset(ZIZHAN_IRIS_CMD_Q);
-    const uint32_t wr_byte = h->write_idx * 4u;
-    const uint32_t rd_byte = h->read_idx * 4u;
-    if (wr_byte >= ZIZHAN_IRIS_IFACEQ_QUEUE_SIZE || rd_byte >= ZIZHAN_IRIS_IFACEQ_QUEUE_SIZE) {
+    const uint32_t q_words = ZIZHAN_IRIS_IFACEQ_QUEUE_SIZE / 4u;
+    const uint32_t wr_idx = h->write_idx;
+    const uint32_t rd_idx = h->read_idx;
+    if (wr_idx >= q_words || rd_idx >= q_words) {
         return -1;
     }
+    const uint32_t wr_byte = wr_idx * 4u;
+    const uint32_t rd_byte = rd_idx * 4u;
     const uint32_t free_bytes = (wr_byte < rd_byte)
                                     ? (rd_byte - wr_byte - 4u)
                                     : (ZIZHAN_IRIS_IFACEQ_QUEUE_SIZE - (wr_byte - rd_byte) - 4u);
@@ -704,15 +714,18 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_queue_read(volatile uint8_t *uc_base, uint32_t 
     volatile struct qcom_iris_queue_header *h = &tbl->q_hdr[q_id];
     volatile uint8_t *ring = uc_base + zizhan_vpu_queue_offset(q_id);
     const uint32_t rx_req = (q_id == ZIZHAN_IRIS_MSG_Q) ? 1u : 0u;
-    const uint32_t wr_byte = h->write_idx * 4u;
-    const uint32_t rd_byte = h->read_idx * 4u;
+    const uint32_t q_words = ZIZHAN_IRIS_IFACEQ_QUEUE_SIZE / 4u;
+    const uint32_t wr_idx = h->write_idx;
+    const uint32_t rd_idx = h->read_idx;
+    if (wr_idx >= q_words || rd_idx >= q_words) {
+        return -1;
+    }
+    const uint32_t wr_byte = wr_idx * 4u;
+    const uint32_t rd_byte = rd_idx * 4u;
     if (rd_byte == wr_byte) {
         h->rx_req = rx_req;
         zizhan_vpu_fence_seq_cst();
         return 0;
-    }
-    if (rd_byte > ZIZHAN_IRIS_IFACEQ_QUEUE_SIZE - 4u || wr_byte >= ZIZHAN_IRIS_IFACEQ_QUEUE_SIZE) {
-        return -1;
     }
     zizhan_vpu_fence_seq_cst();
     uint8_t sz_bytes[4];
@@ -725,7 +738,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_queue_read(volatile uint8_t *uc_base, uint32_t 
     }
     if (pkt_sz > ZIZHAN_IRIS_CORE_PKT_SIZE || pkt_sz > capacity) {
         h->rx_req = rx_req;
-        h->read_idx = wr_byte / 4u;
+        h->read_idx = wr_idx;
         zizhan_vpu_fence_seq_cst();
         return -1;
     }
@@ -1051,6 +1064,48 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gdsc_set(const ZizhanVpuMmioOps *io, uint32_t g
     return zizhan_vpu_poll_mask(io, gdscr_off, ZIZHAN_VPU_GDSCR_PWR_ON, 0u, 10u, max_polls);
 }
 
+/* Qualcomm clk_rcg2_shared_ops helper (cf. PongAdrenoClocks.c:71-76 & Linux clk-rcg2.c):
+ *   1. Force RCG root on: CMD_RCGR |= BIT(1) (ROOT_EN);
+ *   2. Poll CMD_RCGR until ROOT_OFF (bit 31) == 0;
+ *   3. Update CFG_RCGR (+4) under 0x10371f mask: (cfg & ~0x10371fu) | wanted;
+ *   4. Trigger CMD_RCGR |= BIT(0) (CMD_UPDATE) & poll bit 0 == 0 (clear ROOT_EN first on timeout);
+ *   5. Release temporary ROOT_EN: CMD_RCGR &= ~BIT(1). */
+ZIZHAN_VPU_INLINE int zizhan_vpu_rcg_shared_set(const ZizhanVpuMmioOps *io, uint32_t cmd_off,
+                                                uint32_t wanted, uint32_t max_polls) {
+    if (!zizhan_vpu_mmio_valid(io) || max_polls == 0u || (wanted & ~ZIZHAN_VPU_RCGR_CFG_MASK) != 0u) {
+        return -1;
+    }
+    const uint32_t cmd0 = io->read32(io->context, cmd_off);
+    io->write32(io->context, cmd_off, cmd0 | ZIZHAN_VPU_RCGR_ROOT_EN);
+    if (zizhan_vpu_poll_mask(io, cmd_off, ZIZHAN_VPU_RCGR_ROOT_OFF, 0u, 10u, max_polls) != 0) {
+        const uint32_t cur = io->read32(io->context, cmd_off);
+        io->write32(io->context, cmd_off, cur & ~ZIZHAN_VPU_RCGR_ROOT_EN);
+        return -1;
+    }
+    const uint32_t cfg = io->read32(io->context, cmd_off + 4u);
+    io->write32(io->context, cmd_off + 4u, (cfg & ~ZIZHAN_VPU_RCGR_CFG_MASK) | wanted);
+
+    const uint32_t cmd1 = io->read32(io->context, cmd_off);
+    io->write32(io->context, cmd_off, cmd1 | ZIZHAN_VPU_RCGR_CMD_UPDATE);
+    if (zizhan_vpu_poll_mask(io, cmd_off, ZIZHAN_VPU_RCGR_CMD_UPDATE, 0u, 10u, max_polls) != 0) {
+        const uint32_t cur = io->read32(io->context, cmd_off);
+        io->write32(io->context, cmd_off, cur & ~ZIZHAN_VPU_RCGR_ROOT_EN);
+        return -1;
+    }
+    const uint32_t cmd2 = io->read32(io->context, cmd_off);
+    io->write32(io->context, cmd_off, cmd2 & ~ZIZHAN_VPU_RCGR_ROOT_EN);
+    return 0;
+}
+
+/* Mirrors clk_alpha_pll_write_config (PongAdrenoClocks.c:94): skip zero config words so hardware
+ * reset / firmware-reserved bits in PLL0_USER_CTL (0x18) & PLL0_TEST_CTL (0x2c) are preserved. */
+ZIZHAN_VPU_INLINE void zizhan_vpu_pll_write_cfg(const ZizhanVpuMmioOps *io,
+                                                uint32_t offset, uint32_t val) {
+    if (val != 0u) {
+        io->write32(io->context, offset, val);
+    }
+}
+
 ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_off(const ZizhanVpuMmioOps *gcc_io,
                                                  const ZizhanVpuMmioOps *vcc_io,
                                                  uint32_t max_polls) {
@@ -1063,23 +1118,37 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_off(const ZizhanVpuMmioOps *gcc_io,
         rc = -1;
     }
     (void)zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR, 0, 0, max_polls);
+    (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, 0, 0, max_polls);
+
+    /* Park MVS0_RCG (+0x8000) back onto 19.2 MHz BI_TCXO (src_sel=0, hid_div=1 -> cfg=1u)
+     * BEFORE stopping LUCID_OLE PLL0 so RCG switching never stalls on a gated parent. */
+    if (zizhan_vpu_rcg_shared_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0_CMD_RCGR,
+                                  ZIZHAN_VPU_RCGR_CFG_TCXO_DIV1, max_polls) != 0) {
+        rc = -1;
+    }
+
+    /* Put LUCID_OLE PLL0 back into STANDBY with outputs disabled (retaining USER_CTL reset bits) */
+    const uint32_t mode = vcc_io->read32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_MODE);
+    vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_MODE, mode & ~ZIZHAN_VPU_PLL_OUTCTRL);
+    const uint32_t uctl = vcc_io->read32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_USER_CTL);
+    vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_USER_CTL, uctl & ~ZIZHAN_VPU_PLL_OUT_MASK);
+    vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_OPMODE, ZIZHAN_VPU_PLL_OPMODE_STANDBY);
+
     if (zizhan_vpu_gdsc_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_GDSCR, 0, max_polls) != 0) {
         rc = -1;
     }
-    /* Put LUCID_OLE PLL0 back into STANDBY with outputs disabled when idle */
-    const uint32_t mode = vcc_io->read32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_MODE);
-    vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_MODE, mode & ~ZIZHAN_VPU_PLL_OUTCTRL);
-    vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_OPMODE, ZIZHAN_VPU_PLL_OPMODE_STANDBY);
-
-    (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, 0, 0, max_polls);
-    (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_XO_CBCR, 0, 0, max_polls);
-    (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AHB_CBCR, 0, 0, max_polls);
+    /* NEVER disable GCC_VIDEO_AHB_CLK (+0x04 / 0x00142004) or GCC_VIDEO_XO_CLK (+0x28 / 0x00142028):
+     * both are CLK_IS_CRITICAL in gcc_sm8450_critical_cbcrs (gcc-sm8450.c); gating them causes
+     * Synchronous External Abort on subsequent VIDEO_CC / VIDC AHB register accesses. */
     return rc;
 }
 
-/* Enables GCC_VIDEO branches (AHB +0x04, XO +0x28, AXI0 +0x18), configures & locks SM8475
- * LUCID_OLE video_cc_pll0, sets MVS0 RCG, and powers on MVS0C + MVS0 GDSCs & clocks.
- * Any failure rolls back already-enabled clocks/GDSCs in reverse order. */
+/* Powers on SM8475 GCC + LUCID_OLE VIDEO_CC in hardware dependency order:
+ *   1. Ensure critical GCC_VIDEO_AHB_CLK / XO_CLK & VIDEO_CC AHB/XO/SLEEP branches are on;
+ *   2. Enable MVS0C_GDSCR (+0x804c) and poll PWR_ON;
+ *   3. Pulse GCC_VIDEO_AXI0_CLK_ARES (bit 2: 1 -> 1000 us -> 0 -> 1000 us) & enable AXI0 (+0x18);
+ *   4. Configure & lock SM8475 LUCID_OLE video_cc_pll0, then switch MVS0_RCG (+0x8000) to PLL0;
+ *   5. Enable MVS0C_CBCR (+0x8064) -> MVS0_GDSCR (+0x809c) -> MVS0_CBCR (+0x80b0). */
 ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_on(const ZizhanVpuMmioOps *gcc_io,
                                                 const ZizhanVpuMmioOps *vcc_io,
                                                 const ZizhanVpuPll0Config *pll_cfg,
@@ -1089,18 +1158,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_on(const ZizhanVpuMmioOps *gcc_io,
         return -1;
     }
     if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AHB_CBCR, 1, 1, max_polls) != 0) {
-        (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AHB_CBCR, 0, 0, max_polls);
         return -1;
     }
     if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_XO_CBCR, 1, 1, max_polls) != 0) {
-        (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_XO_CBCR, 0, 0, max_polls);
-        (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AHB_CBCR, 0, 0, max_polls);
-        return -1;
-    }
-    if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, 1, 0, max_polls) != 0) {
-        (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, 0, 0, max_polls);
-        (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_XO_CBCR, 0, 0, max_polls);
-        (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AHB_CBCR, 0, 0, max_polls);
         return -1;
     }
 
@@ -1108,6 +1168,26 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_on(const ZizhanVpuMmioOps *gcc_io,
     (void)zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_AHB_CBCR, 1, 0, max_polls);
     (void)zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_XO_CBCR, 1, 0, max_polls);
     (void)zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_SLEEP_CBCR, 1, 0, max_polls);
+
+    /* Power on MVS0C controller GDSC (+0x804c) before pulsing AXI0 reset */
+    if (zizhan_vpu_gdsc_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_GDSCR, 1, max_polls) != 0) {
+        (void)zizhan_vpu_gdsc_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_GDSCR, 0, max_polls);
+        return -1;
+    }
+
+    /* Pulse GCC_VIDEO_AXI0_CLK_ARES (bit 2: assert 1000 us -> deassert 1000 us), then enable AXI0 */
+    {
+        const uint32_t axi0 = gcc_io->read32(gcc_io->context, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR);
+        gcc_io->write32(gcc_io->context, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, axi0 | ZIZHAN_VPU_CBCR_ARES);
+        gcc_io->delay_us(gcc_io->context, 1000u);
+        const uint32_t axi1 = gcc_io->read32(gcc_io->context, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR);
+        gcc_io->write32(gcc_io->context, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, axi1 & ~ZIZHAN_VPU_CBCR_ARES);
+        gcc_io->delay_us(gcc_io->context, 1000u);
+    }
+    if (zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, 1, 1, max_polls) != 0) {
+        (void)zizhan_vpu_gcc_videocc_off(gcc_io, vcc_io, max_polls);
+        return -1;
+    }
 
     /* Configure SM8475 LUCID_OLE video_cc_pll0 unless already locked & enabled */
     const uint32_t init_mode = vcc_io->read32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_MODE);
@@ -1118,15 +1198,15 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_on(const ZizhanVpuMmioOps *gcc_io,
                               (ZIZHAN_VPU_PLL_TRION_CAL_VAL << 24);
         vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_L_VAL, lval);
         vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_ALPHA_VAL, pll_cfg->alpha);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_CONFIG_CTL, pll_cfg->config_ctl);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_CONFIG_CTL_U, pll_cfg->config_ctl_hi);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_CONFIG_CTL_U1, pll_cfg->config_ctl_hi1);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_USER_CTL, pll_cfg->user_ctl);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_USER_CTL_U, pll_cfg->user_ctl_hi);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_TEST_CTL, pll_cfg->test_ctl);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_TEST_CTL_U, pll_cfg->test_ctl_hi);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_TEST_CTL_U1, pll_cfg->test_ctl_hi1);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_TEST_CTL_U2, pll_cfg->test_ctl_hi2);
+        zizhan_vpu_pll_write_cfg(vcc_io, ZIZHAN_VPU_PLL0_OFF_CONFIG_CTL, pll_cfg->config_ctl);
+        zizhan_vpu_pll_write_cfg(vcc_io, ZIZHAN_VPU_PLL0_OFF_CONFIG_CTL_U, pll_cfg->config_ctl_hi);
+        zizhan_vpu_pll_write_cfg(vcc_io, ZIZHAN_VPU_PLL0_OFF_CONFIG_CTL_U1, pll_cfg->config_ctl_hi1);
+        zizhan_vpu_pll_write_cfg(vcc_io, ZIZHAN_VPU_PLL0_OFF_USER_CTL, pll_cfg->user_ctl);
+        zizhan_vpu_pll_write_cfg(vcc_io, ZIZHAN_VPU_PLL0_OFF_USER_CTL_U, pll_cfg->user_ctl_hi);
+        zizhan_vpu_pll_write_cfg(vcc_io, ZIZHAN_VPU_PLL0_OFF_TEST_CTL, pll_cfg->test_ctl);
+        zizhan_vpu_pll_write_cfg(vcc_io, ZIZHAN_VPU_PLL0_OFF_TEST_CTL_U, pll_cfg->test_ctl_hi);
+        zizhan_vpu_pll_write_cfg(vcc_io, ZIZHAN_VPU_PLL0_OFF_TEST_CTL_U1, pll_cfg->test_ctl_hi1);
+        zizhan_vpu_pll_write_cfg(vcc_io, ZIZHAN_VPU_PLL0_OFF_TEST_CTL_U2, pll_cfg->test_ctl_hi2);
 
         uint32_t m = vcc_io->read32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_MODE);
         m &= ~ZIZHAN_VPU_PLL_OUTCTRL;
@@ -1140,26 +1220,24 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_on(const ZizhanVpuMmioOps *gcc_io,
             return -1;
         }
         const uint32_t uctl = vcc_io->read32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_USER_CTL);
-        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_USER_CTL, uctl | ZIZHAN_VPU_PLL_USER_OUT_MAIN);
+        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_USER_CTL, uctl | ZIZHAN_VPU_PLL_OUT_MASK);
         const uint32_t locked_m = vcc_io->read32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_MODE);
         vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_MODE, locked_m | ZIZHAN_VPU_PLL_OUTCTRL);
+    } else {
+        const uint32_t uctl = vcc_io->read32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_USER_CTL);
+        vcc_io->write32(vcc_io->context, ZIZHAN_VPU_PLL0_OFF_USER_CTL, uctl | ZIZHAN_VPU_PLL_OUT_MASK);
     }
 
-    /* Switch video_cc_mvs0_clk_src RCG (+0x8000) to PLL0_OUT_MAIN */
-    vcc_io->write32(vcc_io->context, ZIZHAN_VPU_VIDEO_CC_MVS0_CFG_RCGR, ZIZHAN_VPU_RCGR_CFG_PLL0_DIV1);
-    const uint32_t cmd = vcc_io->read32(vcc_io->context, ZIZHAN_VPU_VIDEO_CC_MVS0_CMD_RCGR);
-    vcc_io->write32(vcc_io->context, ZIZHAN_VPU_VIDEO_CC_MVS0_CMD_RCGR, cmd | ZIZHAN_VPU_RCGR_CMD_UPDATE);
-    if (zizhan_vpu_poll_mask(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0_CMD_RCGR,
-                             ZIZHAN_VPU_RCGR_CMD_UPDATE, 0u, 10u, max_polls) != 0) {
+    /* Switch video_cc_mvs0_clk_src RCG (+0x8000) to PLL0_OUT_MAIN via clk_rcg2_shared_ops */
+    if (zizhan_vpu_rcg_shared_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0_CMD_RCGR,
+                                  ZIZHAN_VPU_RCGR_CFG_PLL0_DIV1, max_polls) != 0) {
         (void)zizhan_vpu_gcc_videocc_off(gcc_io, vcc_io, max_polls);
         return -1;
     }
 
-    /* Power on MVS0C controller GDSC (+0x804c) -> MVS0C clock (+0x8064) -> MVS0 GDSC (+0x809c) -> MVS0 clock (+0x80b0) */
-    vcc_io->write32(vcc_io->context, ZIZHAN_VPU_VIDEO_CC_MVS0C_DIV2, 1u);
-    vcc_io->write32(vcc_io->context, ZIZHAN_VPU_VIDEO_CC_MVS0_DIV, 0u);
-    if (zizhan_vpu_gdsc_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_GDSCR, 1, max_polls) != 0 ||
-        zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR, 1, 1, max_polls) != 0 ||
+    /* Enable MVS0C clock (+0x8064) -> MVS0 GDSC (+0x809c) -> MVS0 clock (+0x80b0).
+     * MVS0C_DIV2 (+0x806c, /3) & MVS0_DIV (+0x80b8, /2) are RO hardware-preset dividers (never written). */
+    if (zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR, 1, 1, max_polls) != 0 ||
         zizhan_vpu_gdsc_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0_GDSCR, 1, max_polls) != 0 ||
         zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR, 1, 0, max_polls) != 0) {
         (void)zizhan_vpu_gcc_videocc_off(gcc_io, vcc_io, max_polls);
@@ -1407,9 +1485,10 @@ typedef struct {
     ZizhanVpuProbeSummary summary;
     char sfr_message[128];
 
-    /* Caller-owned scratch buffers to keep kernel thread stack < 256 bytes */
+    /* Heap/static-owned HFI scratch buffers (matches QcomIrisCore.h:58 ZIZHAN_IRIS_CORE_PKT_SIZE = 4096;
+     * ZizhanVpuProbeState MUST be held in heap or static storage, NEVER on a kernel thread stack!). */
     uint8_t cmd_scratch[384];
-    uint8_t msg_scratch[512];
+    uint8_t msg_scratch[ZIZHAN_IRIS_CORE_PKT_SIZE];
 } ZizhanVpuProbeState;
 
 ZIZHAN_VPU_INLINE void zizhan_vpu_state_zero(ZizhanVpuProbeState *st) {
@@ -1525,15 +1604,24 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_probe2_run(const ZizhanVpuProbeRequest *req,
         goto teardown;
     }
     st->smmu_lock_held = 1;
-    if (ops->smmu_map_queues(ops->context, ZIZHAN_VPU_SID_VENUS_NS, ZIZHAN_VPU_SID_VENUS_PIXEL,
-                             req->queue_iova, uc_bytes, req->queue_pages, req->queue_page_count,
-                             &uc_va, &sfr_va, &sfr_iova) != 0 ||
-        !uc_va || !sfr_va || !zizhan_vpu_iova_range_valid(sfr_iova, ZIZHAN_IRIS_SFR_SIZE)) {
-        ops->smmu_lease_unlock(ops->context);
-        st->smmu_lock_held = 0;
-        rc = ZIZHAN_VPU_ERR_SMMU_MAP;
-        st->failed_step = ZIZHAN_VPU_STEP_4_SMMU_MAP;
-        goto teardown;
+    {
+        const int map_rc = ops->smmu_map_queues(
+            ops->context, ZIZHAN_VPU_SID_VENUS_NS, ZIZHAN_VPU_SID_VENUS_PIXEL,
+            req->queue_iova, uc_bytes, req->queue_pages, req->queue_page_count,
+            &uc_va, &sfr_va, &sfr_iova);
+        if (map_rc != 0 || !uc_va || !sfr_va ||
+            !zizhan_vpu_iova_range_valid(sfr_iova, ZIZHAN_IRIS_SFR_SIZE)) {
+            if (map_rc == 0) {
+                if (ops->smmu_unmap_queues(ops->context) != 0) {
+                    st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+                }
+            }
+            ops->smmu_lease_unlock(ops->context);
+            st->smmu_lock_held = 0;
+            rc = ZIZHAN_VPU_ERR_SMMU_MAP;
+            st->failed_step = ZIZHAN_VPU_STEP_4_SMMU_MAP;
+            goto teardown;
+        }
     }
     ops->smmu_lease_unlock(ops->context);
     st->smmu_lock_held = 0;
@@ -1683,13 +1771,15 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_probe2_run(const ZizhanVpuProbeRequest *req,
             st->failed_step = ZIZHAN_VPU_STEP_8_HFI_SYS_INIT;
             goto teardown;
         }
-        if (!ev.sys_init_done) {
+        if (ev.sys_init_done) {
+            st->hfi_initialized = 1;
+        }
+        if (!ev.sys_init_done || !ev.got_version) {
             zizhan_vpu_extract_sfr_message((const volatile uint8_t *)(uintptr_t)sfr_va, st->sfr_message);
             rc = ZIZHAN_VPU_ERR_HFI_TIMEOUT;
             st->failed_step = ZIZHAN_VPU_STEP_8_HFI_SYS_INIT;
             goto teardown;
         }
-        st->hfi_initialized = 1;
         zizhan_vpu_mem_copy_local(st->summary.fw_version, ev.fw_version, sizeof(st->summary.fw_version));
     }
 
@@ -1737,8 +1827,11 @@ teardown:
         st->hfi_initialized = 0;
     }
 
-    /* 10b. Hardware power-off (4x VCODEC_SS_IDLE_STATUS + MVP_NOC_RESET + AHB_BRIDGE_SYNC_RESET) */
-    if (st->vpu_hw_booted) {
+    /* 10b. Hardware power-off & NOC LPI handshake (4x VCODEC_SS_IDLE_STATUS + MVP_NOC_RESET +
+     * AHB_BRIDGE_SYNC_RESET + NOC LPI). Must also run whenever pas_running != 0 (e.g. Step 7
+     * CTRL_STATUS timeout or 0x4 error after PAS_AUTH_AND_RESET(9)) before PAS_SHUTDOWN(9) so
+     * MMSS_NOC is cleanly quiesced and never hangs. */
+    if (st->vpu_hw_booted || st->pas_running) {
         if (zizhan_vpu_vidc_power_off_seq(&ops->vidc_io, ZIZHAN_VPU_VPP_PIPES, req->mmio_poll_limit) != 0) {
             st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
         }

@@ -46,7 +46,9 @@ enum MockTraceOp {
     OP_RECORD_PASS = 16,
     OP_HFI_PC = 17,
     OP_VIDC_HW_OFF = 18,
-    OP_PAS_SHUTDOWN = 19
+    OP_PAS_SHUTDOWN = 19,
+    OP_MVS0_OFF = 20,
+    OP_VIDC_CTRL_LPI = 21
 };
 
 enum MockHfiMode {
@@ -61,10 +63,16 @@ typedef struct {
     int fail_at_step;
     int fail_submode;
     int pas_shutdown_ebusy_once;
+    int fail_pas_shutdown_always;
     int rcg_root_off_timeout;
     int rcg_cmd_update_timeout;
     int force_cbcr_fsm_override;
     uint32_t forced_cbcr_fsm_bits;
+    int force_core_power_off;
+    int fail_dbg_lpi_mode;
+    int fail_smmu_unmap;
+    int fail_teardown_smmu_lock;
+    uint32_t override_sfr_iova;
 
     /* Simulated MMIO register banks */
     uint32_t gcc_regs[0x40 / 4];
@@ -116,6 +124,7 @@ typedef struct {
     int vcodec_idle_polls;
     int mvp_noc_resets;
     int ahb_bridge_sync_step;
+    int dbg_lpi_step;
     int qns4pdxfifo_step;
     int noc_lpi_handshakes;
     int pas_auth_calls;
@@ -390,10 +399,22 @@ static void mock_vcc_write(void *ctx, uint32_t off, uint32_t val) {
             if (!(m->fail_at_step == ZIZHAN_VPU_STEP_3_CLOCKS_GDSCS && m->fail_submode == 1)) {
                 m->vcc_regs[off / 4u] = val | ZIZHAN_VPU_GDSCR_PWR_ON;
                 m->mvs0_gdsc_on = 1;
+                if (m->force_core_power_off) {
+                    /* Leave bit 0 set while BIT(1) == 0 to verify exact BIT(1) mask! */
+                    m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_CORE_POWER_STATUS / 4u] = 0x1u;
+                } else {
+                    m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_CORE_POWER_STATUS / 4u] |=
+                        ZIZHAN_VPU_CORE_POWER_MVS0_ON;
+                }
             }
         } else {
+            assert((m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) == 0u);
             m->vcc_regs[off / 4u] = val & ~ZIZHAN_VPU_GDSCR_PWR_ON;
-            m->mvs0_gdsc_on = 0;
+            m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_CORE_POWER_STATUS / 4u] &= ~ZIZHAN_VPU_CORE_POWER_MVS0_ON;
+            if (m->mvs0_gdsc_on) {
+                m->mvs0_gdsc_on = 0;
+                trace_push(m, OP_MVS0_OFF);
+            }
         }
     } else if (off == ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR || off == ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR) {
         const int now_en = (val & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u;
@@ -486,7 +507,7 @@ static void mock_fw_process_cmdq(MockHw *m) {
         if (first_type == ZIZHAN_HFI_CMD_INIT) {
             trace_push(m, OP_HFI_INIT);
             if (m->sfr_crash_reason) {
-                uint8_t *sfr = m->uc_mem + ZIZHAN_IRIS_QUEUE_BYTES;
+                uint8_t *sfr = m->uc_mem + ZIZHAN_IRIS_SFR_OFFSET;
                 const size_t slen = strlen(m->sfr_crash_reason);
                 zizhan_vpu_le32_put(sfr, (uint32_t)(4u + slen + 1u));
                 memcpy(sfr + 4u, m->sfr_crash_reason, slen + 1u);
@@ -549,13 +570,33 @@ static void mock_fw_process_cmdq(MockHw *m) {
     }
 }
 
+static int mock_vidc_is_core_domain(uint32_t off) {
+    return (off < 0x1f000u || (off >= 0x20000u && off < 0xa0000u)) ? 1 : 0;
+}
+
 static uint32_t mock_vidc_read(void *ctx, uint32_t off) {
     MockHw *m = (MockHw *)ctx;
     assert((off & 3u) == 0u && off < ZIZHAN_VPU_VIDC_SIZE);
-    assert(m->mvs0c_gdsc_on && m->mvs0_gdsc_on);
+    assert(m->mvs0c_gdsc_on == 1);
+    assert((m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u);
+    if (mock_vidc_is_core_domain(off)) {
+        /* [P0-2] Reading MVS0 core registers (e.g. VCODEC_SS_IDLE0..3 at 0x00070..0x0007c)
+         * when MVS0 GDSC or WRAPPER_CORE_POWER_STATUS BIT(1) is off triggers a fatal AHB SError! */
+        assert(m->mvs0_gdsc_on == 1);
+        assert((m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u);
+        assert((m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_CORE_POWER_STATUS / 4u] &
+                ZIZHAN_VPU_CORE_POWER_MVS0_ON) != 0u);
+    }
     if (off >= ZIZHAN_VPU_REG_VCODEC_SS_IDLE0 &&
         off < ZIZHAN_VPU_REG_VCODEC_SS_IDLE0 + 4u * ZIZHAN_VPU_VPP_PIPES) {
         m->vcodec_idle_polls++;
+    } else if (off == ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_STATUS) {
+        const uint32_t st_val = m->vidc_regs[off / 4u];
+        if (m->dbg_lpi_step == 1 && st_val == ZIZHAN_VPU_DBG_LPI_BITS) {
+            m->dbg_lpi_step = 2;
+        } else if (m->dbg_lpi_step == 3 && st_val == 0u) {
+            m->dbg_lpi_step = 4;
+        }
     }
     return m->vidc_regs[off / 4u];
 }
@@ -563,7 +604,14 @@ static uint32_t mock_vidc_read(void *ctx, uint32_t off) {
 static void mock_vidc_write(void *ctx, uint32_t off, uint32_t val) {
     MockHw *m = (MockHw *)ctx;
     assert((off & 3u) == 0u && off < ZIZHAN_VPU_VIDC_SIZE);
-    assert(m->mvs0c_gdsc_on && m->mvs0_gdsc_on);
+    assert(m->mvs0c_gdsc_on == 1);
+    assert((m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u);
+    if (mock_vidc_is_core_domain(off)) {
+        assert(m->mvs0_gdsc_on == 1);
+        assert((m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u);
+        assert((m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_CORE_POWER_STATUS / 4u] &
+                ZIZHAN_VPU_CORE_POWER_MVS0_ON) != 0u);
+    }
     m->vidc_regs[off / 4u] = val;
 
     if (off == ZIZHAN_VPU_REG_CTRL_INIT && val == 1u) {
@@ -583,11 +631,13 @@ static void mock_vidc_write(void *ctx, uint32_t off, uint32_t val) {
     } else if (off == ZIZHAN_VPU_REG_CPU_IC_SOFTINT && val == 1u) {
         mock_fw_process_cmdq(m);
     } else if (off == ZIZHAN_VPU_REG_AON_MVP_NOC_RESET_REQ) {
+        assert(m->mvs0_gdsc_on == 1);
         m->vidc_regs[ZIZHAN_VPU_REG_AON_MVP_NOC_RESET_ACK / 4u] = val;
         if (val == ZIZHAN_VPU_VIDEO_NOC_RESET_BITS) {
             m->mvp_noc_resets++;
         }
     } else if (off == ZIZHAN_VPU_REG_CPU_CS_AHB_BRIDGE_SYNC_RESET) {
+        assert(m->mvs0_gdsc_on == 1);
         if (val == 0x3u && m->ahb_bridge_sync_step == 0) {
             m->ahb_bridge_sync_step = 1;
         } else if (val == 0x2u && m->ahb_bridge_sync_step == 1) {
@@ -598,19 +648,45 @@ static void mock_vidc_write(void *ctx, uint32_t off, uint32_t val) {
             trace_push(m, OP_VIDC_HW_OFF);
         }
     } else if (off == ZIZHAN_VPU_REG_AON_MVP_NOC_LPI_CTRL) {
+        /* [P0-2] Phase 2 controller NOC LPI MUST run strictly AFTER PAS_SHUTDOWN(9) and AFTER
+         * MVS0_CBCR + MVS0_GDSCR are turned off! */
+        assert(m->pas_shutdown_calls >= 1 || m->pas_auth_seq == 0u);
+        assert(!m->mvs0_gdsc_on);
+        assert((m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) == 0u);
         m->vidc_regs[ZIZHAN_VPU_REG_AON_MVP_NOC_LPI_STATUS / 4u] = val & 1u;
     } else if (off == ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_CTRL) {
+        assert(m->pas_shutdown_calls >= 1 || m->pas_auth_seq == 0u);
+        assert(!m->mvs0_gdsc_on);
+        assert((m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) == 0u);
         m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_STATUS / 4u] = val & 1u;
     } else if (off == ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_CTRL) {
-        m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_STATUS / 4u] = 0u;
+        assert(m->pas_shutdown_calls >= 1 || m->pas_auth_seq == 0u);
+        assert(!m->mvs0_gdsc_on);
+        assert((m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) == 0u);
+        if (val == ZIZHAN_VPU_DBG_LPI_BITS) {
+            assert(m->dbg_lpi_step == 0);
+            m->dbg_lpi_step = 1;
+            m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_STATUS / 4u] =
+                (m->fail_dbg_lpi_mode == 1) ? 0u : ZIZHAN_VPU_DBG_LPI_BITS;
+        } else if (val == 0u) {
+            if (m->fail_dbg_lpi_mode == 0) {
+                assert(m->dbg_lpi_step == 2);
+                m->dbg_lpi_step = 3;
+            }
+            m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_STATUS / 4u] =
+                (m->fail_dbg_lpi_mode == 2) ? ZIZHAN_VPU_DBG_LPI_BITS : 0u;
+        }
     } else if (off == ZIZHAN_VPU_REG_WRAPPER_TZ_QNS4PDXFIFO_RST) {
+        assert(!m->mvs0_gdsc_on);
         if (val == 1u && m->qns4pdxfifo_step == 0) {
             m->qns4pdxfifo_step = 1;
         } else if (val == 0u && m->qns4pdxfifo_step == 1) {
             m->qns4pdxfifo_step = 2;
             if ((m->vidc_regs[ZIZHAN_VPU_REG_AON_MVP_NOC_LPI_STATUS / 4u] & 1u) != 0u &&
-                (m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_STATUS / 4u] & 1u) != 0u) {
+                (m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_STATUS / 4u] & 1u) != 0u &&
+                m->dbg_lpi_step == 4) {
                 m->noc_lpi_handshakes++;
+                trace_push(m, OP_VIDC_CTRL_LPI);
             }
         }
     }
@@ -632,7 +708,8 @@ static int mock_rpmh_vote(void *ctx, int enable) {
         trace_push(m, OP_RPMH_ON);
     } else {
         assert(m->rpmh_votes == 3);
-        assert(!m->mvs0c_gdsc_on && !m->mvs0_gdsc_on && !m->pas_active && !m->smmu_cb_mapped);
+        assert(!m->mvs0c_gdsc_on && !m->mvs0_gdsc_on && !m->pas_active &&
+               (!m->smmu_cb_mapped || m->fail_smmu_unmap || m->fail_teardown_smmu_lock));
         m->rpmh_votes = 0;
         trace_push(m, OP_RPMH_OFF);
     }
@@ -642,6 +719,9 @@ static int mock_rpmh_vote(void *ctx, int enable) {
 static int mock_smmu_lock(void *ctx) {
     MockHw *m = (MockHw *)ctx;
     if (m->fail_at_step == ZIZHAN_VPU_STEP_4_SMMU_MAP && m->fail_submode == 1 && !m->smmu_cb_mapped) {
+        return -1;
+    }
+    if (m->fail_teardown_smmu_lock && m->smmu_cb_mapped) {
         return -1;
     }
     assert(m->smmu_lock_depth == 0);
@@ -670,8 +750,8 @@ static int mock_smmu_map_queues(void *ctx, uint16_t sid_ns, uint16_t sid_pixel,
     }
     m->smmu_cb_mapped = 1;
     *uc_va_out = m->uc_mem;
-    *sfr_va_out = (volatile uint32_t *)(uintptr_t)(m->uc_mem + ZIZHAN_IRIS_QUEUE_BYTES);
-    *sfr_iova_out = queue_iova + ZIZHAN_IRIS_QUEUE_BYTES;
+    *sfr_va_out = (volatile uint32_t *)(uintptr_t)(m->uc_mem + ZIZHAN_IRIS_SFR_OFFSET);
+    *sfr_iova_out = m->override_sfr_iova ? m->override_sfr_iova : (queue_iova + ZIZHAN_IRIS_SFR_OFFSET);
     if (m->fail_at_step == ZIZHAN_VPU_STEP_4_SMMU_MAP) {
         if (m->fail_submode == 2) {
             *sfr_iova_out = 0x10000000u; /* illegal IOVA inside tz_cp_config_vpu2 */
@@ -690,6 +770,9 @@ static int mock_smmu_unmap_queues(void *ctx) {
     assert(m->smmu_lock_depth == 1);
     assert(m->smmu_cb_mapped == 1);
     assert(m->pas_active == 0);
+    if (m->fail_smmu_unmap) {
+        return -1;
+    }
     m->smmu_cb_mapped = 0;
     m->smmu_unmap_calls++;
     trace_push(m, OP_SMMU_UNMAP);
@@ -792,15 +875,22 @@ static int mock_pas_auth_and_reset(void *ctx, uint32_t pas_id) {
 static int mock_pas_shutdown(void *ctx, uint32_t pas_id, int64_t *scm_x0_out) {
     MockHw *m = (MockHw *)ctx;
     assert(pas_id == ZIZHAN_VPU_PAS_ID);
-    assert(m->wc_mappings == 0 && m->vidc_running == 0);
-    if (m->pas_auth_seq != 0u) {
-        /* Whenever PAS_AUTH_AND_RESET(9) succeeded, VIDC power-off + NOC LPI handshake
-         * MUST have completed BEFORE PAS_SHUTDOWN(9) to prevent MMSS_NOC hang! */
-        assert(m->ahb_bridge_sync_step == 3);
-        assert(m->mvp_noc_resets >= 1);
-        assert(m->noc_lpi_handshakes >= 1);
-    }
+    assert(m->wc_mappings == 0);
+    /* [P0-2] PAS_SHUTDOWN(9) MUST execute while controller clocks & NOCs are STILL ACTIVE
+     * (strictly BEFORE isolating AON/CPU/DBG NOCs into LPI or collapsing MVS0C)! */
+    assert(m->mvs0c_gdsc_on == 1);
+    assert((m->vcc_regs[ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR / 4u] & ZIZHAN_VPU_CBCR_CLK_ENABLE) != 0u);
+    assert(m->noc_lpi_handshakes == 0);
+    assert((m->vidc_regs[ZIZHAN_VPU_REG_AON_MVP_NOC_LPI_STATUS / 4u] & 1u) == 0u);
+    assert((m->vidc_regs[ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_STATUS / 4u] & 1u) == 0u);
+    assert(m->dbg_lpi_step == 0);
     m->pas_shutdown_calls++;
+    if (m->fail_pas_shutdown_always) {
+        if (scm_x0_out) {
+            *scm_x0_out = -5LL;
+        }
+        return -1;
+    }
     if (m->pas_shutdown_ebusy_once) {
         m->pas_shutdown_ebusy_once = 0;
         if (scm_x0_out) {
@@ -811,6 +901,7 @@ static int mock_pas_shutdown(void *ctx, uint32_t pas_id, int64_t *scm_x0_out) {
     m->pas_stage2_open = 0;
     m->pas_active = 0;
     m->mp_video_configured = 0;
+    m->vidc_running = 0;
     if (scm_x0_out) {
         *scm_x0_out = 0;
     }
@@ -1064,7 +1155,7 @@ static void test_hfi_gen2_wire_layout_and_queues(void) {
     /* Test wrap-around read/write across end of 1 MiB HFI queue ring */
     uint8_t *uc = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
     assert(uc != NULL);
-    volatile uint32_t *sfr = (volatile uint32_t *)(uintptr_t)(uc + ZIZHAN_IRIS_QUEUE_BYTES);
+    volatile uint32_t *sfr = (volatile uint32_t *)(uintptr_t)(uc + ZIZHAN_IRIS_SFR_OFFSET);
     zizhan_vpu_queues_init(uc, ZIZHAN_VPU_IOVA_BASE, sfr);
     assert(sfr[0] == 4096u);
 
@@ -1274,7 +1365,8 @@ static void test_vpu_hfi01_large_pkt_empty_ver_and_idx_wrap(void) {
     }
 
     /* 4c. SYS_INIT done without IMAGE_VERSION AND with blank IMAGE_VERSION:
-     *     MUST fail with ZIZHAN_VPU_ERR_HFI_TIMEOUT while still sending HFI_CMD_POWER_COLLAPSE! */
+     *     MUST fail with ZIZHAN_VPU_ERR_HFI_TIMEOUT and unload via PAS_SHUTDOWN(9) -> two-phase
+     *     power-off WITHOUT sending runtime HFI_CMD_POWER_COLLAPSE! */
     const int modes[2] = {MOCK_HFI_MISSING_VERSION, MOCK_HFI_BLANK_VERSION};
     for (size_t i = 0u; i < 2u; ++i) {
         MockHw m;
@@ -1290,15 +1382,27 @@ static void test_vpu_hfi01_large_pkt_empty_ver_and_idx_wrap(void) {
         assert(st.teardown_rc == 0);
 
         int pc_idx = -1;
+        int pas_shut_idx = -1;
         int hw_off_idx = -1;
+        int mvs0_off_idx = -1;
+        int ctrl_lpi_idx = -1;
         for (uint32_t t = 0u; t < m.trace_len; ++t) {
             if (m.trace[t] == OP_HFI_PC) {
                 pc_idx = (int)t;
+            } else if (m.trace[t] == OP_PAS_SHUTDOWN) {
+                pas_shut_idx = (int)t;
             } else if (m.trace[t] == OP_VIDC_HW_OFF) {
                 hw_off_idx = (int)t;
+            } else if (m.trace[t] == OP_MVS0_OFF) {
+                mvs0_off_idx = (int)t;
+            } else if (m.trace[t] == OP_VIDC_CTRL_LPI) {
+                ctrl_lpi_idx = (int)t;
             }
         }
-        assert(pc_idx >= 0 && hw_off_idx > pc_idx);
+        assert(pc_idx == -1);
+        assert(pas_shut_idx >= 0 && hw_off_idx > pas_shut_idx);
+        assert(mvs0_off_idx > hw_off_idx && ctrl_lpi_idx > mvs0_off_idx);
+        assert(m.dbg_lpi_step == 4);
         assert_all_resources_clean(&m, &st);
         mock_hw_destroy(&m);
     }
@@ -1391,18 +1495,29 @@ static void test_vpu_rollback01_smmu_leak_and_step7_noc_lpi(void) {
         assert(m.vcodec_idle_polls >= (int)ZIZHAN_VPU_VPP_PIPES);
         assert(m.mvp_noc_resets == 1);
         assert(m.ahb_bridge_sync_step == 3);
+        assert(m.dbg_lpi_step == 4);
         assert(m.noc_lpi_handshakes == 1);
 
-        int hw_off_idx = -1;
         int pas_shut_idx = -1;
+        int hw_off_idx = -1;
+        int mvs0_off_idx = -1;
+        int ctrl_lpi_idx = -1;
+        int clk_off_idx = -1;
         for (uint32_t t = 0u; t < m.trace_len; ++t) {
-            if (m.trace[t] == OP_VIDC_HW_OFF) {
-                hw_off_idx = (int)t;
-            } else if (m.trace[t] == OP_PAS_SHUTDOWN) {
+            if (m.trace[t] == OP_PAS_SHUTDOWN) {
                 pas_shut_idx = (int)t;
+            } else if (m.trace[t] == OP_VIDC_HW_OFF) {
+                hw_off_idx = (int)t;
+            } else if (m.trace[t] == OP_MVS0_OFF) {
+                mvs0_off_idx = (int)t;
+            } else if (m.trace[t] == OP_VIDC_CTRL_LPI) {
+                ctrl_lpi_idx = (int)t;
+            } else if (m.trace[t] == OP_CLOCKS_OFF) {
+                clk_off_idx = (int)t;
             }
         }
-        assert(hw_off_idx >= 0 && pas_shut_idx > hw_off_idx);
+        assert(pas_shut_idx >= 0 && hw_off_idx > pas_shut_idx);
+        assert(mvs0_off_idx > hw_off_idx && ctrl_lpi_idx > mvs0_off_idx && clk_off_idx > ctrl_lpi_idx);
         assert_all_resources_clean(&m, &st);
         mock_hw_destroy(&m);
     }
@@ -1462,20 +1577,22 @@ static void test_full_handshake_and_unmap_before_auth_invariant(void) {
     assert(m.fw_write_seq < m.wc_unmap_seq);
     assert(m.wc_unmap_seq < m.pas_auth_seq);
 
-    /* Verify exact forward & LIFO reverse teardown trace */
+    /* Verify exact forward & Step 10 PAS_SHUTDOWN -> two-phase power-off -> SMMU -> RPMh trace */
     const int expected_trace[] = {
         OP_RPMH_ON, OP_CLOCKS_ON, OP_SMMU_MAP, OP_PAS_INIT, OP_PAS_MEM_SETUP,
         OP_WC_MAP, OP_FW_WRITE, OP_FW_WRITE, OP_WC_UNMAP, OP_PAS_AUTH,
         OP_MP_VIDEO_VAR, OP_VIDC_BOOT, OP_HFI_INIT, OP_RECORD_PASS,
-        /* Step 10 strict reverse order: */
-        OP_HFI_PC, OP_VIDC_HW_OFF, OP_PAS_SHUTDOWN, OP_SMMU_UNMAP, OP_CLOCKS_OFF, OP_RPMH_OFF
+        /* Step 10 strict unload & two-phase power-off order: */
+        OP_PAS_SHUTDOWN, OP_VIDC_HW_OFF, OP_MVS0_OFF, OP_VIDC_CTRL_LPI,
+        OP_CLOCKS_OFF, OP_SMMU_UNMAP, OP_RPMH_OFF
     };
     assert(m.trace_len == (uint32_t)(sizeof(expected_trace) / sizeof(expected_trace[0])));
     for (uint32_t i = 0u; i < m.trace_len; ++i) {
         assert(m.trace[i] == expected_trace[i]);
     }
     assert(m.vcodec_idle_polls >= (int)ZIZHAN_VPU_VPP_PIPES);
-    assert(m.mvp_noc_resets == 1 && m.ahb_bridge_sync_step == 3 && m.noc_lpi_handshakes == 1);
+    assert(m.mvp_noc_resets == 1 && m.ahb_bridge_sync_step == 3);
+    assert(m.dbg_lpi_step == 4 && m.noc_lpi_handshakes == 1);
     assert_all_resources_clean(&m, &st);
     mock_hw_destroy(&m);
 }
@@ -2150,6 +2267,147 @@ static void test_elf_pt_load_and_region_bounds(void) {
     free(plan);
 }
 
+/* Gate A Adversarial Review Follow-Up (ctx_cfc22f12a355):
+ *   - [P0-1] zizhan_vpu_rpmh_select_restore: restores SVS_L1(192) on mmcx/mxc and LOW_SVS(64) on cx
+ *            when no prior XNU DRV2 receipt exists, restores prev_idx when present, and NEVER allows 0u;
+ *   - [P0-2] PAS_SHUTDOWN(9) precedes NOC LPI; WRAPPER_CORE_POWER_STATUS (0xb0080) BIT(1) == 0 skips
+ *            VCODEC_SS_IDLE0..3 core MMIO reads; MVS0_CBCR/GDSCR turn off before Phase 2 controller
+ *            NOC LPI; WRAPPER_DBG_LPI_CTRL (0xb0054/0xb0058) runs full 0x7 -> 0x0 handshake and
+ *            propagates stuck status as ZIZHAN_VPU_ERR_TEARDOWN;
+ *   - [P1-1] SMMU unmap or lock failure in Step 10 sets st.smmu_quarantined = 1 & st.smmu_mapped = 1;
+ *   - [P1-3] 8 KiB SFR sits at 0x3fe000 inside 4 MiB UC_REGION (0x25bfe000); out-of-UC_REGION
+ *            sfr_iova = 0x25c00000 or queue-overlapping sfr_iova = 0x25800000 is rejected in Step 4. */
+static void test_gate_a_probe2_review_fixes(void) {
+    /* 1. [P0-1] Shared APSS DRV2 non-zero RPMh floor selector */
+    {
+        assert(ZIZHAN_VPU_RPMH_LVL_LOW_SVS == 64u);
+        assert(ZIZHAN_VPU_RPMH_LVL_SVS_L1 == 192u);
+        assert(ZIZHAN_VPU_RPMH_LVL_NOMINAL == 256u);
+
+        uint32_t out = 0u;
+        assert(zizhan_vpu_rpmh_select_restore(0, 0u, 4u /* SVS_L1 idx */, &out) == 0 && out == 4u);
+        assert(zizhan_vpu_rpmh_select_restore(0, 9u, 2u /* LOW_SVS idx */, &out) == 0 && out == 2u);
+        assert(zizhan_vpu_rpmh_select_restore(1, 6u /* prior active */, 4u, &out) == 0 && out == 6u);
+        assert(zizhan_vpu_rpmh_select_restore(1, 0u /* zero clamped! */, 4u, &out) == 0 && out == 4u);
+        assert(zizhan_vpu_rpmh_select_restore(0, 0u, 0u /* illegal 0 floor */, &out) == -1);
+        assert(zizhan_vpu_rpmh_select_restore(1, 5u, 4u, NULL) == -1);
+    }
+
+    const ZizhanVpuFwSegment segs[1] = {
+        {0x1000ULL, 0x2000ULL, 0x4000ULL, 0x00000ULL, 1u},
+    };
+    const ZizhanVpuPhysRange pages[2] = {
+        {0x88000000ULL, 0x200000ULL},
+        {0x89000000ULL, 0x200000ULL},
+    };
+
+    /* 2. [P0-2] WRAPPER_CORE_POWER_STATUS (0xb0080) BIT(1) == 0 skips VCODEC_SS_IDLE0..3 reads
+     *           without triggering SError while still completing Phase 1 MVS0 off & Phase 2 LPI */
+    {
+        MockHw *m = (MockHw *)calloc(1u, sizeof(*m));
+        ZizhanVpuProbeState *st = (ZizhanVpuProbeState *)calloc(1u, sizeof(*st));
+        assert(m != NULL && st != NULL);
+        mock_hw_init(m);
+        m->force_core_power_off = 1; /* 0xb0080 = 0x1u (BIT(1) == 0) */
+        ZizhanVpuProbeOps ops = make_mock_ops(m);
+        ZizhanVpuProbeRequest req = make_valid_request(segs, 1u, pages, 2u);
+
+        assert(zizhan_vpu_probe2_run(&req, &ops, st) == ZIZHAN_VPU_OK);
+        assert(st->probe_passed == 1);
+        assert(m->vcodec_idle_polls == 0);
+        assert(m->mvp_noc_resets == 0);
+        assert(m->ahb_bridge_sync_step == 0);
+        assert(m->dbg_lpi_step == 4);
+        assert(m->noc_lpi_handshakes == 1);
+        assert_all_resources_clean(m, st);
+
+        mock_hw_destroy(m);
+        free(st);
+        free(m);
+    }
+
+    /* 3. [P0-2] Stuck WRAPPER_DBG_LPI_STATUS (on 0x7 or on 0x0) surfaces ZIZHAN_VPU_ERR_TEARDOWN */
+    for (int dbg_fail = 1; dbg_fail <= 2; ++dbg_fail) {
+        MockHw *m = (MockHw *)calloc(1u, sizeof(*m));
+        ZizhanVpuProbeState *st = (ZizhanVpuProbeState *)calloc(1u, sizeof(*st));
+        assert(m != NULL && st != NULL);
+        mock_hw_init(m);
+        m->fail_dbg_lpi_mode = dbg_fail;
+        ZizhanVpuProbeOps ops = make_mock_ops(m);
+        ZizhanVpuProbeRequest req = make_valid_request(segs, 1u, pages, 2u);
+
+        assert(zizhan_vpu_probe2_run(&req, &ops, st) == ZIZHAN_VPU_ERR_TEARDOWN);
+        assert(st->probe_passed == 0);
+        assert(st->failed_step == ZIZHAN_VPU_STEP_10_TEARDOWN);
+        assert(st->teardown_rc == ZIZHAN_VPU_ERR_TEARDOWN);
+        assert(m->noc_lpi_handshakes == 0);
+        assert_all_resources_clean(m, st);
+
+        mock_hw_destroy(m);
+        free(st);
+        free(m);
+    }
+
+    /* 4. [P1-1] SMMU unmap failure & SMMU lock failure latch smmu_quarantined=1 & keep smmu_mapped=1 */
+    for (int mode = 0; mode < 2; ++mode) {
+        MockHw *m = (MockHw *)calloc(1u, sizeof(*m));
+        ZizhanVpuProbeState *st = (ZizhanVpuProbeState *)calloc(1u, sizeof(*st));
+        assert(m != NULL && st != NULL);
+        mock_hw_init(m);
+        if (mode == 0) {
+            m->fail_smmu_unmap = 1;
+        } else {
+            m->fail_teardown_smmu_lock = 1;
+        }
+        ZizhanVpuProbeOps ops = make_mock_ops(m);
+        ZizhanVpuProbeRequest req = make_valid_request(segs, 1u, pages, 2u);
+
+        assert(zizhan_vpu_probe2_run(&req, &ops, st) == ZIZHAN_VPU_ERR_TEARDOWN);
+        assert(st->probe_passed == 0);
+        assert(st->failed_step == ZIZHAN_VPU_STEP_10_TEARDOWN);
+        assert(st->teardown_rc == ZIZHAN_VPU_ERR_TEARDOWN);
+        assert(st->smmu_quarantined == 1);
+        assert(st->smmu_mapped == 1);
+        assert(st->smmu_lock_held == 0);
+        assert(st->clocks_enabled == 0);
+        assert(st->rpmh_votes_held == 0);
+
+        mock_hw_destroy(m);
+        free(st);
+        free(m);
+    }
+
+    /* 5. [P1-3] SFR must sit inside UC_REGION [queue_iova + QUEUE_BYTES, queue_iova + 4 MiB - 8 KiB] */
+    {
+        assert(ZIZHAN_VPU_IOVA_BASE + ZIZHAN_IRIS_SFR_OFFSET == 0x25bfe000u);
+        assert(0x25bfe000u + ZIZHAN_IRIS_SFR_ALLOC_BYTES ==
+               ZIZHAN_VPU_IOVA_BASE + ZIZHAN_IRIS_UC_REGION_SIZE);
+
+        const uint32_t bad_sfr_iovas[2] = {
+            0x25c00000u, /* just outside 4 MiB UC_REGION */
+            0x25800000u, /* overlaps HFI queues */
+        };
+        for (size_t i = 0u; i < 2u; ++i) {
+            MockHw *m = (MockHw *)calloc(1u, sizeof(*m));
+            ZizhanVpuProbeState *st = (ZizhanVpuProbeState *)calloc(1u, sizeof(*st));
+            assert(m != NULL && st != NULL);
+            mock_hw_init(m);
+            m->override_sfr_iova = bad_sfr_iovas[i];
+            ZizhanVpuProbeOps ops = make_mock_ops(m);
+            ZizhanVpuProbeRequest req = make_valid_request(segs, 1u, pages, 2u);
+
+            assert(zizhan_vpu_probe2_run(&req, &ops, st) == ZIZHAN_VPU_ERR_SMMU_MAP);
+            assert(st->failed_step == ZIZHAN_VPU_STEP_4_SMMU_MAP);
+            assert(m->smmu_unmap_calls == 1);
+            assert_all_resources_clean(m, st);
+
+            mock_hw_destroy(m);
+            free(st);
+            free(m);
+        }
+    }
+}
+
 int main(void) {
     test_hw_constants_and_boundary_gates();
     test_wc_zero_alignment_and_canaries();
@@ -2161,6 +2419,7 @@ int main(void) {
     test_step_1_to_9_fault_injections();
     test_vpu01a_pm_and_1080p_budget_policy();
     test_elf_pt_load_and_region_bounds();
-    printf("PASS zizhan-vpu-plan (10-step SM8475 Iris2 handshake, ELF/MDT 7MiB bounds, RCG2/ARES/RO-div, 4 KiB HFI, SMMU/LPI rollbacks & VPU-01a gates)\n");
+    test_gate_a_probe2_review_fixes();
+    printf("PASS zizhan-vpu-plan (10-step SM8475 Iris2 handshake, ELF/MDT 7MiB bounds, RCG2/ARES/RO-div, 4 KiB HFI, two-phase PAS/LPI teardown, SMMU/RPMh safety & VPU-01a gates)\n");
     return 0;
 }

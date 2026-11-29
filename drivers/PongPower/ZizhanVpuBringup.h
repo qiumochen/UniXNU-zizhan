@@ -3,12 +3,16 @@
  * (zizhan, SM8475 Iris2 vidc@0x0aa00000, PAS ID 9, video_region@0x85700000 + 0x700000).
  *
  * Implements ZizhanVpuProbeOps over verified UniXNU-zizhan primitives:
- *   - Dynamic RPMh votes on APSS DRV2 (mmcx.lvl / mxc.lvl / shared cx.lvl / MM0), restored to 0 on exit;
+ *   - Dynamic RPMh votes on APSS DRV2 (mmcx.lvl / mxc.lvl / shared cx.lvl / MM0), restoring prior
+ *     DRV2 requests or zizhan DT init floors (SVS_L1=192 on mmcx/mxc, LOW_SVS=64 on cx; never 0);
  *   - MMIO windows for GCC_VIDEO_BCR (0x00142000), VIDEO_CC (0x0aaf0000) and VIDC (0x0aa00000);
  *   - APPS SMMU (0x15000000) non-pixel SID 0x2180 (mask 0x0400, ASID 0x2180) 4K stage-1 mapping of
- *     4 MiB HFI UC queues (0x25800000) + 8 KiB SFR (0x25c00000) under pong_smmu_lease_lock + quarantine guard;
- *   - QCOM SCM/PAS (PAS 9: INIT_IMAGE -> MEM_SETUP -> WC load + dsb sy -> MANDATORY unmap -> AUTH_AND_RESET
- *     -> MP_VIDEO_VAR -> HFI_CMD_INIT + IMAGE_VERSION -> Step 10 strict LIFO teardown + PAS_SHUTDOWN).
+ *     4 MiB UC_REGION (0x25800000, including 8 KiB SFR at +0x3fe000 = 0x25bfe000) under
+ *     pong_smmu_lease_lock + page-table & queueBuf physical-page quarantine guard;
+ *   - QCOM SCM/PAS (PAS 9: INIT_IMAGE -> MEM_SETUP -> WC load + dsb sy -> MANDATORY unmap ->
+ *     AUTH_AND_RESET -> MP_VIDEO_VAR -> HFI_CMD_INIT + IMAGE_VERSION -> Step 10 PAS_SHUTDOWN(9)
+ *     before two-phase MVS0/MVS0C power-off + Debug Bridge LPI 0x7->0x0 -> SMMU unmap -> RPMh
+ *     floor restore) under ZizhanSleep hardware-busy protection.
  *
  * Strictly bounded one-shot probe; never panics, never touches hardware unless zizhan_vpu_probe=2. */
 #ifndef ZIZHAN_VPU_BRINGUP_H
@@ -40,18 +44,13 @@
 #include "ZizhanVpuFw.h"
 #include "../PongAdreno/ArmSmmu4K/ArmSmmu4KProgram.h"
 
-#ifndef XNU_PONG_ADRENO_PLATFORM
-#define XNU_PONG_ADRENO_PLATFORM 0
-#endif
-
 extern "C" bool pong_rpmh_vote(uint32_t address, uint32_t value);
 extern "C" bool pong_smmu_lease_lock(void);
 extern "C" void pong_smmu_lease_unlock(void);
 extern "C" bool pong_ufs_ready(void);
 extern "C" int zizhan_display_power_state(void);
-#if XNU_PONG_ADRENO_PLATFORM
-extern "C" void pong_gpu_dcvs_wake(void);
-#endif
+extern "C" void zizhan_cam_note_hw_busy(int delta);
+extern "C" int zizhan_sleep_in_progress(void);
 
 namespace zizhan_vpu_bringup {
 
@@ -64,11 +63,9 @@ constexpr unsigned kTcsCmdStride        = 20u;
 
 constexpr uint32_t kQueueIova           = ZIZHAN_VPU_IOVA_BASE; /* 0x25800000 */
 constexpr size_t   kQueuePagesMax       = ZIZHAN_IRIS_UC_REGION_SIZE / 4096u; /* 1024 */
-constexpr size_t   kSfrAllocBytes       = 0x2000u; /* 8 KiB SFR (covers 4 KiB ZIZHAN_IRIS_SFR_SIZE + 4 KiB guard) */
-constexpr size_t   kSfrPagesMax         = kSfrAllocBytes / 4096u; /* 2 */
-constexpr size_t   kSmmuTableBytes      = 65536u; /* 16 x 4K pages (L1+L2+3xL3 uses 5 pages) */
+constexpr size_t   kSmmuTableBytes      = 65536u; /* 16 x 4K pages (L1+L2+2xL3 uses 4 pages) */
 constexpr size_t   kSmmuTablePages      = kSmmuTableBytes / 4096u;
-constexpr size_t   kSmmuMaxRanges       = kQueuePagesMax + kSfrPagesMax;
+constexpr size_t   kSmmuMaxRanges       = kQueuePagesMax;
 constexpr size_t   kFwBounceBytes       = 65536u;
 
 constexpr uint32_t kMmioPollLimit       = 5000u;
@@ -271,9 +268,6 @@ struct DmaBuf {
           kernel_task, opts, bytes, 0x000000fffffff000ULL);
     }
     if (!desc) {
-      desc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, bytes, 4096u);
-    }
-    if (!desc) {
       return false;
     }
     if (desc->prepare() != kIOReturnSuccess) {
@@ -470,14 +464,11 @@ struct Probe2Runtime {
   MmioWin smmuWin;
 
   DmaBuf queueBuf;
-  DmaBuf sfrBuf;
   DmaBuf metaBuf;
   DmaBuf smmuTables;
 
   ZizhanVpuPhysRange queuePages[kQueuePagesMax];
   uint32_t queuePageCount = 0u;
-  ZizhanVpuPhysRange sfrPages[kSfrPagesMax];
-  uint32_t sfrPageCount = 0u;
   uint64_t metaPa = 0ULL;
 
   /* RPMh state on APSS DRV2 */
@@ -601,29 +592,32 @@ static bool ensureCmdDbLoaded(Probe2Runtime *rt) {
 
 static int rpmhReleaseHeld(Probe2Runtime *rt) {
   int rc = 0;
+  /* Shared APSS DRV2 rails MUST NEVER be voted to 0u (OFF): UEFI DisplayDxe drives the 120 Hz
+   * inner OLED via mmcx.lvl without a prior XNU pong_rpmh_vote receipt, and mxc/cx/MM0 are
+   * shared across SoC subsystems. Guard against 0u unconditionally on every rail. */
   if (rt->votedMm0) {
-    if (!pong_rpmh_vote(rt->mm0Addr, rt->restoreMm0Val)) {
+    if (rt->restoreMm0Val == 0u || !pong_rpmh_vote(rt->mm0Addr, rt->restoreMm0Val)) {
       rc = -1;
     } else {
       rt->votedMm0 = false;
     }
   }
   if (rt->votedCx) {
-    if (!pong_rpmh_vote(rt->cxRes.address, rt->restoreCxVal)) {
+    if (rt->restoreCxVal == 0u || !pong_rpmh_vote(rt->cxRes.address, rt->restoreCxVal)) {
       rc = -1;
     } else {
       rt->votedCx = false;
     }
   }
   if (rt->votedMxc) {
-    if (!pong_rpmh_vote(rt->mxcRes.address, rt->restoreMxcVal)) {
+    if (rt->restoreMxcVal == 0u || !pong_rpmh_vote(rt->mxcRes.address, rt->restoreMxcVal)) {
       rc = -1;
     } else {
       rt->votedMxc = false;
     }
   }
   if (rt->votedMmcx) {
-    if (!pong_rpmh_vote(rt->mmcxRes.address, rt->restoreMmcxVal)) {
+    if (rt->restoreMmcxVal == 0u || !pong_rpmh_vote(rt->mmcxRes.address, rt->restoreMmcxVal)) {
       rc = -1;
     } else {
       rt->votedMmcx = false;
@@ -647,57 +641,72 @@ static int opRpmhVote(void *ctx, int enable) {
   uint32_t mmcxIdx = 0u;
   uint32_t mxcIdx = 0u;
   uint32_t cxIdx = 0u;
+  uint32_t mmcxFloorIdx = 0u;
+  uint32_t mxcFloorIdx = 0u;
+  uint32_t cxFloorIdx = 0u;
   if (qcom_rpmh_level_index(&rt->mmcxRes, ZIZHAN_VPU_RPMH_LVL_NOMINAL, &mmcxIdx) != 0 ||
       qcom_rpmh_level_index(&rt->mxcRes, ZIZHAN_VPU_RPMH_LVL_NOMINAL, &mxcIdx) != 0 ||
-      qcom_rpmh_level_index(&rt->cxRes, ZIZHAN_VPU_RPMH_LVL_NOMINAL, &cxIdx) != 0) {
+      qcom_rpmh_level_index(&rt->cxRes, ZIZHAN_VPU_RPMH_LVL_NOMINAL, &cxIdx) != 0 ||
+      qcom_rpmh_level_index(&rt->mmcxRes, ZIZHAN_VPU_RPMH_LVL_SVS_L1, &mmcxFloorIdx) != 0 ||
+      qcom_rpmh_level_index(&rt->mxcRes, ZIZHAN_VPU_RPMH_LVL_SVS_L1, &mxcFloorIdx) != 0 ||
+      qcom_rpmh_level_index(&rt->cxRes, ZIZHAN_VPU_RPMH_LVL_LOW_SVS, &cxFloorIdx) != 0 ||
+      mmcxIdx == 0u || mxcIdx == 0u || cxIdx == 0u ||
+      mmcxFloorIdx == 0u || mxcFloorIdx == 0u || cxFloorIdx == 0u) {
     return -1;
   }
 
+  /* Restore prior XNU DRV2 receipt when present; otherwise fall back to zizhan DT
+   * qcom,init-voltage-level = 192 (SVS_L1) on mmcx/mxc and >= 64 (LOW_SVS) on cx — NEVER 0u! */
   zizhan_rpmh::CompletedRequest prevMmcx{};
   const bool haveMmcx = pong_rpmh_completed_request(rt->mmcxRes.address, &prevMmcx);
-  rt->restoreMmcxVal = haveMmcx ? prevMmcx.value : 0u;
-  if (!pong_rpmh_vote(rt->mmcxRes.address, mmcxIdx)) {
-    return -1;
+  if (!haveMmcx || prevMmcx.value < mmcxIdx) {
+    if (zizhan_vpu_rpmh_select_restore(haveMmcx ? 1 : 0, prevMmcx.value,
+                                       mmcxFloorIdx, &rt->restoreMmcxVal) != 0 ||
+        !pong_rpmh_vote(rt->mmcxRes.address, mmcxIdx)) {
+      return -1;
+    }
+    rt->votedMmcx = true;
   }
-  rt->votedMmcx = true;
 
   zizhan_rpmh::CompletedRequest prevMxc{};
   const bool haveMxc = pong_rpmh_completed_request(rt->mxcRes.address, &prevMxc);
-  rt->restoreMxcVal = haveMxc ? prevMxc.value : 0u;
-  if (!pong_rpmh_vote(rt->mxcRes.address, mxcIdx)) {
-    (void)rpmhReleaseHeld(rt);
-    return -1;
+  if (!haveMxc || prevMxc.value < mxcIdx) {
+    if (zizhan_vpu_rpmh_select_restore(haveMxc ? 1 : 0, prevMxc.value,
+                                       mxcFloorIdx, &rt->restoreMxcVal) != 0 ||
+        !pong_rpmh_vote(rt->mxcRes.address, mxcIdx)) {
+      (void)rpmhReleaseHeld(rt);
+      return -1;
+    }
+    rt->votedMxc = true;
   }
-  rt->votedMxc = true;
 
   /* APSS DRV2 shares cx.lvl with PongWifi / ZizhanStandbyRpmh: only raise cx.lvl if no active
    * DRV2 request >= Nominal (256) is currently recorded, so Wi-Fi's higher vote is undisturbed. */
   zizhan_rpmh::CompletedRequest prevCx{};
   const bool haveCx = pong_rpmh_completed_request(rt->cxRes.address, &prevCx);
   if (!haveCx || prevCx.value < cxIdx) {
-    rt->restoreCxVal = haveCx ? prevCx.value : 0u;
-    if (!pong_rpmh_vote(rt->cxRes.address, cxIdx)) {
+    if (zizhan_vpu_rpmh_select_restore(haveCx ? 1 : 0, prevCx.value,
+                                       cxFloorIdx, &rt->restoreCxVal) != 0 ||
+        !pong_rpmh_vote(rt->cxRes.address, cxIdx)) {
       (void)rpmhReleaseHeld(rt);
       return -1;
     }
     rt->votedCx = true;
   }
 
-  /* MM0 on DRV2 is shared with display / ZizhanStandbyRpmh (never vote MM0 to 0 if boot TCS0 owned it). */
+  /* MM0 on DRV2 is shared with display / ZizhanStandbyRpmh (never vote MM0 to 0). */
   if (rt->mm0Addr != 0u) {
     zizhan_rpmh::CompletedRequest prevMm0{};
     const bool haveMm0 = pong_rpmh_completed_request(rt->mm0Addr, &prevMm0);
     const bool alreadyActive = (haveMm0 && (prevMm0.value & 0x3fffffffu) != 0u) ||
                                (!haveMm0 && rt->bootMm0 != 0u && zizhan_display_power_state() != 0);
     if (!alreadyActive) {
-      if (haveMm0) {
+      if (haveMm0 && (prevMm0.value & 0x3fffffffu) != 0u) {
         rt->restoreMm0Val = prevMm0.value;
-      } else if (rt->bootMm0 != 0u) {
-        rt->restoreMm0Val = (zizhan_display_power_state() != 0)
-                                ? (rt->bootMm0 | ZIZHAN_VPU_RPMH_BCM_COMMIT_VALID)
-                                : ZIZHAN_VPU_RPMH_MM0_MIN_ACTIVE;
+      } else if (rt->bootMm0 != 0u && zizhan_display_power_state() != 0) {
+        rt->restoreMm0Val = rt->bootMm0 | ZIZHAN_VPU_RPMH_BCM_COMMIT_VALID;
       } else {
-        rt->restoreMm0Val = 0u;
+        rt->restoreMm0Val = ZIZHAN_VPU_RPMH_MM0_MIN_ACTIVE;
       }
       if (!pong_rpmh_vote(rt->mm0Addr, ZIZHAN_VPU_RPMH_MM0_MIN_ACTIVE)) {
         (void)rpmhReleaseHeld(rt);
@@ -779,34 +788,39 @@ static int opSmmuUnmapQueues(void *ctx) {
   }
   int rc = 0;
   if (rt->smmuInstalled || rt->smmuSafety.cb_active || rt->smmuSafety.smr_dirty) {
-    if (rt->smmuInstalled && rt->smmuWin.va) {
-      const size_t cb = static_cast<size_t>(rt->smmuPages + rt->smmuBank) * 4096u;
-      if (cb + 0x68u <= rt->smmuWin.len) {
-        rt->lastSmmuFsr = rt->smmuWin.r32(cb + 0x58u);
-        (void)smmuIoRd64(rt, cb + 0x60u, &rt->lastSmmuFar);
-        if ((rt->lastSmmuFsr & 0xc00001feu) != 0u) {
-          rt->smmuWin.w32(cb + 0x58u, rt->lastSmmuFsr & 0xc00001feu);
+    if (!rt->smmuWin.va) {
+      zizhan_cam_smmu_force_retain(&rt->smmuSafety);
+      rc = -1;
+    } else {
+      if (rt->smmuInstalled) {
+        const size_t cb = static_cast<size_t>(rt->smmuPages + rt->smmuBank) * 4096u;
+        if (cb + 0x68u <= rt->smmuWin.len) {
+          rt->lastSmmuFsr = rt->smmuWin.r32(cb + 0x58u);
+          (void)smmuIoRd64(rt, cb + 0x60u, &rt->lastSmmuFar);
+          if ((rt->lastSmmuFsr & 0xc00001feu) != 0u) {
+            rt->smmuWin.w32(cb + 0x58u, rt->lastSmmuFsr & 0xc00001feu);
+          }
         }
       }
-    }
-    ArmSmmu4KIo io = {rt, rt->smmuWin.len, smmuIoRd32, smmuIoRd64, smmuIoWr32, smmuIoWr64, smmuIoBarrier, 1u};
-    ArmSmmu4KProgramResult dis{};
-    if (rt->smmuSafety.smr_dirty && rt->smmuWin.va) {
-      rt->smmuWin.w32(0xc00u + 4u * rt->smmuSlot, 0x20000u);
-    }
-    if (rt->smmuSafety.cb_active && rt->smmuWin.va) {
-      const ArmSmmu4KStatus dst = ArmSmmu4KDisableOwnedContext(&io, rt->smmuBank, &rt->smmuCc, 4096u, &dis);
-      zizhan_cam_smmu_after_disable(&rt->smmuSafety, dst, &dis);
-      if (dst != ArmSmmu4KSuccess) {
-        rc = -1;
+      ArmSmmu4KIo io = {rt, rt->smmuWin.len, smmuIoRd32, smmuIoRd64, smmuIoWr32, smmuIoWr64, smmuIoBarrier, 1u};
+      ArmSmmu4KProgramResult dis{};
+      if (rt->smmuSafety.smr_dirty) {
+        rt->smmuWin.w32(0xc00u + 4u * rt->smmuSlot, 0x20000u);
       }
+      if (rt->smmuSafety.cb_active) {
+        const ArmSmmu4KStatus dst = ArmSmmu4KDisableOwnedContext(&io, rt->smmuBank, &rt->smmuCc, 4096u, &dis);
+        zizhan_cam_smmu_after_disable(&rt->smmuSafety, dst, &dis);
+        if (dst != ArmSmmu4KSuccess) {
+          rc = -1;
+        }
+      }
+      if (rt->smmuSafety.smr_dirty) {
+        rt->smmuWin.w32(0x800u + 4u * rt->smmuSlot, rt->oldSmr);
+        rt->smmuWin.w32(0xc00u + 4u * rt->smmuSlot, rt->oldS2cr);
+        zizhan_cam_smmu_note_smr_restored(&rt->smmuSafety);
+      }
+      rt->smmuInstalled = false;
     }
-    if (rt->smmuSafety.smr_dirty && rt->smmuWin.va) {
-      rt->smmuWin.w32(0x800u + 4u * rt->smmuSlot, rt->oldSmr);
-      rt->smmuWin.w32(0xc00u + 4u * rt->smmuSlot, rt->oldS2cr);
-      zizhan_cam_smmu_note_smr_restored(&rt->smmuSafety);
-    }
-    rt->smmuInstalled = false;
   }
 
   if (rt->smmuTables.desc) {
@@ -845,14 +859,18 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   if (!zizhan_cam_smmu_allow_setup(&gVpuSmmuQuarantined)) {
     return -1;
   }
-  if (!zizhan_vpu_iova_range_valid(queueIova, ucRegionBytes) ||
+  if (ucRegionBytes != ZIZHAN_IRIS_UC_REGION_SIZE ||
+      !zizhan_vpu_iova_range_valid(queueIova, ucRegionBytes) ||
       !zizhan_vpu_dma_pages_valid(pages, pageCount, ucRegionBytes) ||
-      !rt->queueBuf.va || rt->queueBuf.len < ucRegionBytes ||
-      !rt->sfrBuf.va || rt->sfrBuf.len < kSfrAllocBytes) {
+      !rt->queueBuf.va || rt->queueBuf.len < ucRegionBytes) {
     return -1;
   }
-  const uint32_t sfrIova = queueIova + ucRegionBytes;
-  if (sfrIova <= queueIova || !zizhan_vpu_iova_range_valid(sfrIova, kSfrAllocBytes)) {
+  /* Place 8 KiB SFR inside the 4 MiB queueBuf tail (+0x3fe000 -> 0x25bfe000), 100% within
+   * UC_REGION [0x25800000, 0x25c00000) and above the 3x 1 MiB HFI queues. */
+  const uint32_t sfrIova = queueIova + ZIZHAN_IRIS_SFR_OFFSET;
+  if (sfrIova < queueIova + ZIZHAN_IRIS_QUEUE_BYTES ||
+      sfrIova > queueIova + ucRegionBytes - ZIZHAN_IRIS_SFR_ALLOC_BYTES ||
+      !zizhan_vpu_iova_range_valid(sfrIova, ZIZHAN_IRIS_SFR_ALLOC_BYTES)) {
     return -1;
   }
 
@@ -904,7 +922,7 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
       freeSlot = i;
       continue;
     }
-    if (((s2cr >> 16) & 3u) == 0u && (s2cr & 255u) < 128u) {
+    if ((s2cr & 255u) < 128u) {
       usedBanks[s2cr & 255u] = true;
     }
     const uint32_t entryMask = (smr >> 16) & (exids ? 0xffffu : 0x7fffu);
@@ -926,7 +944,7 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
       continue;
     }
     const size_t cb = static_cast<size_t>(rt->smmuPages + b) * 4096u;
-    if ((rt->smmuWin.r32(cb) & 1u) != 0u) {
+    if (rt->smmuWin.r32(cb) != 0u) {
       continue;
     }
     chosenBank = b;
@@ -971,19 +989,6 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
     curIova += pages[i].bytes;
     ++rangeCount;
   }
-  curIova = sfrIova;
-  for (uint32_t i = 0u; i < rt->sfrPageCount; ++i) {
-    if (rangeCount >= kSmmuMaxRanges) {
-      (void)opSmmuUnmapQueues(rt);
-      return -1;
-    }
-    rt->smmuRanges[rangeCount] = {
-        curIova, rt->sfrPages[i].pa, rt->sfrPages[i].bytes,
-        ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 2u
-    };
-    curIova += rt->sfrPages[i].bytes;
-    ++rangeCount;
-  }
 
   rt->smmuSlot = freeSlot;
   rt->smmuBank = chosenBank;
@@ -992,7 +997,7 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
 
   rt->smmuLower = {
       32u, 36u, rt->tablePa,
-      static_cast<size_t>((ucRegionBytes / 4096u) + kSfrPagesMax + 16u)
+      static_cast<size_t>((ucRegionBytes / 4096u) + 16u)
   };
   const ArmSmmu4KStatus buildSt = ArmSmmu4KBuild(
       &rt->smmuLower, rt->smmuRanges, rangeCount,
@@ -1044,9 +1049,8 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
 
   rt->smmuInstalled = true;
   zizhan_vpu_wc_zero(reinterpret_cast<volatile uint8_t *>(rt->queueBuf.va), ucRegionBytes);
-  zizhan_vpu_wc_zero(reinterpret_cast<volatile uint8_t *>(rt->sfrBuf.va), kSfrAllocBytes);
   *ucVaOut = reinterpret_cast<volatile uint8_t *>(rt->queueBuf.va);
-  *sfrVaOut = reinterpret_cast<volatile uint32_t *>(rt->sfrBuf.va);
+  *sfrVaOut = reinterpret_cast<volatile uint32_t *>(rt->queueBuf.va + ZIZHAN_IRIS_SFR_OFFSET);
   *sfrIovaOut = sfrIova;
   return 0;
 }
@@ -1196,6 +1200,14 @@ static void runProbe2Once() {
     IOLog("ZIZHAN_VPU_PROBE2: SKIP foreign-board writes=0\n");
     return;
   }
+  if (!zizhan_cam_smmu_allow_setup(&gVpuSmmuQuarantined)) {
+    IOLog("ZIZHAN_VPU_PROBE2: SKIP smmu-quarantined writes=0\n");
+    return;
+  }
+  if (zizhan_sleep_in_progress() != 0) {
+    IOLog("ZIZHAN_VPU_PROBE2: SKIP sleep-in-progress writes=0\n");
+    return;
+  }
 
   const ScmReply sup = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED,
                                 qcom_scm_args(1u, 0u, 0u, 0u),
@@ -1222,6 +1234,7 @@ static void runProbe2Once() {
   bzero(rt, sizeof(*rt));
   rt->fw.label = "none";
   rt->lastScm.x0 = -1LL;
+  bool hwBusyHeld = false;
 
   do {
     const int openRc = openProbeFirmware(rt->fw);
@@ -1236,6 +1249,21 @@ static void runProbe2Once() {
     if (fwRc != ZIZHAN_VPU_FW_OK) {
       IOLog("ZIZHAN_VPU_PROBE2: FAIL step=1 fw_parse_rc=%d src=%s size=%llu writes=0\n",
             fwRc, rt->fw.label, static_cast<unsigned long long>(rt->fw.size));
+      break;
+    }
+
+    /* Hold ZizhanSleep hardware-busy guard across all DMA/MMIO & Steps 2..10 hardware operations;
+     * double-check zizhan_sleep_in_progress() after incrementing busy count to prevent TOCTOU. */
+    if (zizhan_sleep_in_progress() != 0) {
+      IOLog("ZIZHAN_VPU_PROBE2: SKIP sleep-in-progress writes=0\n");
+      break;
+    }
+    zizhan_cam_note_hw_busy(1);
+    hwBusyHeld = true;
+    if (zizhan_sleep_in_progress() != 0) {
+      zizhan_cam_note_hw_busy(-1);
+      hwBusyHeld = false;
+      IOLog("ZIZHAN_VPU_PROBE2: SKIP sleep-in-progress writes=0\n");
       break;
     }
 
@@ -1261,11 +1289,6 @@ static void runProbe2Once() {
     if (!rt->queueBuf.allocate(ZIZHAN_IRIS_UC_REGION_SIZE, false, true /* WC */, false) ||
         !rt->queueBuf.extractPages(rt->queuePages, kQueuePagesMax, &rt->queuePageCount)) {
       IOLog("ZIZHAN_VPU_PROBE2: FAIL step=1 queue-dma-alloc writes=0\n");
-      break;
-    }
-    if (!rt->sfrBuf.allocate(kSfrAllocBytes, false, true /* WC */, false) ||
-        !rt->sfrBuf.extractPages(rt->sfrPages, kSfrPagesMax, &rt->sfrPageCount)) {
-      IOLog("ZIZHAN_VPU_PROBE2: FAIL step=1 sfr-dma-alloc writes=0\n");
       break;
     }
 
@@ -1311,7 +1334,7 @@ static void runProbe2Once() {
     ops.poll_pause_us = opPollPauseUs;
     ops.record_pass = opRecordPass;
 
-    IOLog("ZIZHAN_VPU_PROBE2: RUNNING fw=%s bytes=%llu meta_pa=0x%llx meta_bytes=%llu span=0x%llx pt_load=%u/%u queue_iova=0x%x queue_spans=%u\n",
+    IOLog("ZIZHAN_VPU_PROBE2: RUNNING fw=%s bytes=%llu meta_pa=0x%llx meta_bytes=%llu span=0x%llx pt_load=%u/%u queue_iova=0x%x sfr_iova=0x%x queue_spans=%u\n",
           rt->fw.label,
           static_cast<unsigned long long>(rt->fw.size),
           static_cast<unsigned long long>(rt->metaPa),
@@ -1320,6 +1343,7 @@ static void runProbe2Once() {
           rt->fwPlan.loadable_count,
           rt->fwPlan.pt_load_total,
           req.queue_iova,
+          req.queue_iova + ZIZHAN_IRIS_SFR_OFFSET,
           rt->queuePageCount);
 
     const int rc = zizhan_vpu_probe2_run(&req, &ops, &rt->state);
@@ -1365,10 +1389,38 @@ static void runProbe2Once() {
   rt->videoccWin.close();
   rt->gccWin.close();
   rt->smmuWin.close();
-  rt->sfrBuf.release();
-  rt->queueBuf.release();
+  if (rt->state.smmu_mapped != 0 ||
+      rt->state.smmu_quarantined != 0 ||
+      rt->smmuInstalled ||
+      !zizhan_cam_smmu_can_free_tables(&rt->smmuSafety) ||
+      __atomic_load_n(&gVpuSmmuQuarantined, __ATOMIC_ACQUIRE) != 0u) {
+    __atomic_store_n(&gVpuSmmuQuarantined, 1u, __ATOMIC_RELEASE);
+    if (rt->smmuTables.desc) {
+      IOLog("ZIZHAN_VPU_PROBE2: SMMU quarantine 64KiB tables pa=0x%llx bank=%u\n",
+            static_cast<unsigned long long>(rt->tablePa), rt->smmuBank);
+      rt->smmuTables.desc = nullptr;
+      rt->smmuTables.prepared = false;
+      rt->smmuTables.va = nullptr;
+      rt->smmuTables.len = 0u;
+    }
+    if (rt->queueBuf.desc) {
+      IOLog("ZIZHAN_VPU_PROBE2: SMMU quarantine 4MiB queueBuf iova=0x%x bank=%u\n",
+            kQueueIova, rt->smmuBank);
+      rt->queueBuf.desc = nullptr;
+      rt->queueBuf.prepared = false;
+      rt->queueBuf.va = nullptr;
+      rt->queueBuf.len = 0u;
+    }
+  } else {
+    rt->smmuTables.release();
+    rt->queueBuf.release();
+  }
   rt->metaBuf.release();
   rt->fw.close();
+  if (hwBusyHeld) {
+    zizhan_cam_note_hw_busy(-1);
+    hwBusyHeld = false;
+  }
   IOFreeData(rt, sizeof(Probe2Runtime));
 }
 

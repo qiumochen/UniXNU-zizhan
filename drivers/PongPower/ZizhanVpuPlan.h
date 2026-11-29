@@ -159,10 +159,28 @@ extern "C" {
 #define ZIZHAN_VPU_PAS_SHUTDOWN_BUSY_X0     (-12LL)
 #define ZIZHAN_VPU_PAS_SHUTDOWN_RETRY_X0    ((int64_t)(int32_t)0xffcfffb8u)
 
-/* RPMh dynamic active votes (NEVER held permanently; restored to 0 on idle/teardown/sleep) */
+/* RPMh dynamic active votes & shared APSS DRV2 non-zero restore floors:
+ * NEVER vote 0 (OFF) on shared DRV2 rails (mmcx drives 120 Hz DPU from UEFI DisplayDxe;
+ * restore SVS_L1=192 on mmcx/mxc and LOW_SVS=64 on cx when no prior XNU vote was recorded). */
+#define ZIZHAN_VPU_RPMH_LVL_LOW_SVS         64u
+#define ZIZHAN_VPU_RPMH_LVL_SVS_L1          192u
 #define ZIZHAN_VPU_RPMH_LVL_NOMINAL         256u
 #define ZIZHAN_VPU_RPMH_BCM_COMMIT_VALID    ((1u << 30) | (1u << 29))
 #define ZIZHAN_VPU_RPMH_MM0_MIN_ACTIVE      (ZIZHAN_VPU_RPMH_BCM_COMMIT_VALID | (1u << 14) | 1u)
+
+ZIZHAN_VPU_INLINE int zizhan_vpu_rpmh_select_restore(int have_prev, uint32_t prev_idx,
+                                                     uint32_t init_floor_idx,
+                                                     uint32_t *restore_idx_out) {
+    if (!restore_idx_out || init_floor_idx == 0u) {
+        return -1;
+    }
+    if (have_prev != 0 && prev_idx != 0u) {
+        *restore_idx_out = prev_idx;
+    } else {
+        *restore_idx_out = init_floor_idx;
+    }
+    return 0;
+}
 
 /* Iris2 VPU Wrapper / CPU_CS / AON register offsets inside vidc@0x0aa00000 */
 #define ZIZHAN_VPU_REG_VCODEC_SS_IDLE0              0x00070u /* + 4 * pipe (0..3) */
@@ -193,9 +211,11 @@ extern "C" {
 #define ZIZHAN_VPU_REG_WRAPPER_INTR_MASK            0xb0010u
 #define ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_CTRL         0xb0054u
 #define ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_STATUS       0xb0058u
+#define ZIZHAN_VPU_DBG_LPI_BITS                     0x7u
 #define ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_CTRL     0xb005cu
 #define ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_STATUS   0xb0060u
 #define ZIZHAN_VPU_REG_WRAPPER_CORE_POWER_STATUS    0xb0080u
+#define ZIZHAN_VPU_CORE_POWER_MVS0_ON               (1u << 1) /* BIT(1): MVS0 core domain powered */
 #define ZIZHAN_VPU_REG_WRAPPER_CORE_CLOCK_CONFIG    0xb0088u /* preset = 0 */
 #define ZIZHAN_VPU_REG_WRAPPER_TZ_CPU_STATUS        0xc0010u
 #define ZIZHAN_VPU_REG_WRAPPER_TZ_CTL_AXI_CLK_CFG   0xc0014u
@@ -326,7 +346,12 @@ ZIZHAN_VPU_STATIC_ASSERT(sizeof(struct qcom_iris_hfi_packet) == 32u, "qcom_iris_
 #define ZIZHAN_IRIS_UC_REGION_SIZE \
     ((uint32_t)(((size_t)ZIZHAN_IRIS_QUEUE_BYTES + (size_t)ZIZHAN_IRIS_SFR_SIZE + 0xfffffu) & ~(size_t)0xfffffu))
 
+#define ZIZHAN_IRIS_SFR_ALLOC_BYTES                 0x00002000u /* 8 KiB SFR inside 4 MiB UC_REGION */
+#define ZIZHAN_IRIS_SFR_OFFSET                      (ZIZHAN_IRIS_UC_REGION_SIZE - ZIZHAN_IRIS_SFR_ALLOC_BYTES)
+
 ZIZHAN_VPU_STATIC_ASSERT(ZIZHAN_IRIS_UC_REGION_SIZE == 0x00400000u, "UC region must be 4 MiB");
+ZIZHAN_VPU_STATIC_ASSERT(ZIZHAN_IRIS_SFR_OFFSET == 0x003fe000u, "SFR must sit at 0x3fe000 inside UC_REGION");
+ZIZHAN_VPU_STATIC_ASSERT(ZIZHAN_IRIS_SFR_OFFSET >= ZIZHAN_IRIS_QUEUE_BYTES, "SFR must not overlap HFI queues");
 
 /* =========================================================================
  * 3. Freestanding Byte, Endian & Write-Combine Safe Helpers (No bzero/dc zva)
@@ -1134,17 +1159,27 @@ ZIZHAN_VPU_INLINE void zizhan_vpu_pll_write_cfg(const ZizhanVpuMmioOps *io,
     }
 }
 
-ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_off(const ZizhanVpuMmioOps *gcc_io,
-                                                 const ZizhanVpuMmioOps *vcc_io,
-                                                 uint32_t max_polls) {
+/* Phase 1 core clock/GDSC shutdown: gates MVS0_CBCR (+0x80b0) and collapses MVS0_GDSCR (+0x809c)
+ * while keeping MVS0C controller clocks/GDSC alive for Phase 2 controller NOC LPI handshake. */
+ZIZHAN_VPU_INLINE int zizhan_vpu_mvs0_core_clocks_off(const ZizhanVpuMmioOps *vcc_io,
+                                                      uint32_t max_polls) {
+    if (!zizhan_vpu_mmio_valid(vcc_io) || max_polls == 0u) {
+        return -1;
+    }
+    (void)zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR, 0, 0, max_polls);
+    return zizhan_vpu_gdsc_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0_GDSCR, 0, max_polls);
+}
+
+/* Phase 2 controller clock/PLL0/GDSC shutdown: gates MVS0C_CBCR & GCC_VIDEO_AXI0_CBCR, parks
+ * MVS0_RCG back onto BI_TCXO, places LUCID_OLE PLL0 in STANDBY, and collapses MVS0C_GDSCR
+ * while preserving CLK_IS_CRITICAL GCC_VIDEO_AHB_CLK (+0x04) & GCC_VIDEO_XO_CLK (+0x28). */
+ZIZHAN_VPU_INLINE int zizhan_vpu_mvs0c_ctrl_clocks_off(const ZizhanVpuMmioOps *gcc_io,
+                                                       const ZizhanVpuMmioOps *vcc_io,
+                                                       uint32_t max_polls) {
     if (!zizhan_vpu_mmio_valid(gcc_io) || !zizhan_vpu_mmio_valid(vcc_io) || max_polls == 0u) {
         return -1;
     }
     int rc = 0;
-    (void)zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0_CBCR, 0, 0, max_polls);
-    if (zizhan_vpu_gdsc_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0_GDSCR, 0, max_polls) != 0) {
-        rc = -1;
-    }
     (void)zizhan_vpu_cbcr_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_CBCR, 0, 0, max_polls);
     (void)zizhan_vpu_cbcr_set(gcc_io, ZIZHAN_VPU_GCC_OFF_AXI0_CBCR, 0, 0, max_polls);
 
@@ -1165,9 +1200,22 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_off(const ZizhanVpuMmioOps *gcc_io,
     if (zizhan_vpu_gdsc_set(vcc_io, ZIZHAN_VPU_VIDEO_CC_MVS0C_GDSCR, 0, max_polls) != 0) {
         rc = -1;
     }
-    /* NEVER disable GCC_VIDEO_AHB_CLK (+0x04 / 0x00142004) or GCC_VIDEO_XO_CLK (+0x28 / 0x00142028):
-     * both are CLK_IS_CRITICAL in gcc_sm8450_critical_cbcrs (gcc-sm8450.c); gating them causes
-     * Synchronous External Abort on subsequent VIDEO_CC / VIDC AHB register accesses. */
+    return rc;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vpu_gcc_videocc_off(const ZizhanVpuMmioOps *gcc_io,
+                                                 const ZizhanVpuMmioOps *vcc_io,
+                                                 uint32_t max_polls) {
+    if (!zizhan_vpu_mmio_valid(gcc_io) || !zizhan_vpu_mmio_valid(vcc_io) || max_polls == 0u) {
+        return -1;
+    }
+    int rc = 0;
+    if (zizhan_vpu_mvs0_core_clocks_off(vcc_io, max_polls) != 0) {
+        rc = -1;
+    }
+    if (zizhan_vpu_mvs0c_ctrl_clocks_off(gcc_io, vcc_io, max_polls) != 0) {
+        rc = -1;
+    }
     return rc;
 }
 
@@ -1335,12 +1383,20 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_vidc_pc_wait(const ZizhanVpuMmioOps *vidc_io, u
     return zizhan_vpu_poll_mask(vidc_io, ZIZHAN_VPU_REG_WRAPPER_TZ_CPU_STATUS, 1u, 1u, 250u, max_polls);
 }
 
-/* Step 10 Iris2 hardware + controller power-off register sequence:
- * 4x VCODEC_SS_IDLE_STATUS -> MVP_NOC_RESET (0x3/0x0) -> AHB_BRIDGE_SYNC_RESET (0x3->0x2->0x0) -> LPI & FIFO reset. */
-ZIZHAN_VPU_INLINE int zizhan_vpu_vidc_power_off_seq(const ZizhanVpuMmioOps *vidc_io,
-                                                    uint32_t vpp_pipes, uint32_t max_polls) {
+/* Step 10 Phase 1 (Hardware Core Domain, MVS0):
+ * Checks MVS0C-domain WRAPPER_CORE_POWER_STATUS (0xb0080) BIT(1) BEFORE touching MVS0 core
+ * registers (0x00070..0x0007c) so an already-collapsed MVS0 never triggers an AHB SError.
+ * When powered, clears WRAPPER_CORE_CLOCK_CONFIG, polls 4x VCODEC_SS_IDLE_STATUS, pulses
+ * AON_MVP_NOC_RESET (0x3 -> 0x0) and runs CPU_CS_AHB_BRIDGE_SYNC_RESET (0x3 -> 0x2 -> 0x0). */
+ZIZHAN_VPU_INLINE int zizhan_vpu_vidc_core_power_off_phase1(const ZizhanVpuMmioOps *vidc_io,
+                                                            uint32_t vpp_pipes,
+                                                            uint32_t max_polls) {
     if (!zizhan_vpu_mmio_valid(vidc_io) || vpp_pipes == 0u || max_polls == 0u) {
         return -1;
+    }
+    if ((vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_CORE_POWER_STATUS) &
+         ZIZHAN_VPU_CORE_POWER_MVS0_ON) == 0u) {
+        return 0;
     }
     int rc = 0;
     if (vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_CORE_CLOCK_CONFIG) != 0u) {
@@ -1367,15 +1423,37 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_vidc_power_off_seq(const ZizhanVpuMmioOps *vidc
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_CPU_CS_AHB_BRIDGE_SYNC_RESET, 0x3u);
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_CPU_CS_AHB_BRIDGE_SYNC_RESET, 0x2u);
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_CPU_CS_AHB_BRIDGE_SYNC_RESET, 0x0u);
+    return rc;
+}
 
-    /* Controller LPI handshake & QNS4PDXFIFO reset */
+/* Step 10 Phase 2 (Controller / Wrapper Domain, MVS0C — runs AFTER MVS0_CBCR & MVS0_GDSCR off):
+ * CPU_CS_X2RPMH=0x3 -> AON_MVP_NOC_LPI -> WRAPPER_CPU_NOC_LPI -> Iris2 WRAPPER_DEBUG_BRIDGE_LPI
+ * full 0x7 -> 0x0 handshake -> QNS4PDXFIFO_RST. */
+ZIZHAN_VPU_INLINE int zizhan_vpu_vidc_ctrl_power_off_phase2(const ZizhanVpuMmioOps *vidc_io,
+                                                            uint32_t max_polls) {
+    if (!zizhan_vpu_mmio_valid(vidc_io) || max_polls == 0u) {
+        return -1;
+    }
+    int rc = 0;
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_CPU_CS_X2RPMH, 0x3u);
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_AON_MVP_NOC_LPI_CTRL, 1u);
-    (void)zizhan_vpu_poll_mask(vidc_io, ZIZHAN_VPU_REG_AON_MVP_NOC_LPI_STATUS, 1u, 1u, 100u, max_polls);
+    if (zizhan_vpu_poll_mask(vidc_io, ZIZHAN_VPU_REG_AON_MVP_NOC_LPI_STATUS, 1u, 1u, 100u, max_polls) != 0) {
+        rc = -1;
+    }
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_CTRL, 1u);
-    (void)zizhan_vpu_poll_mask(vidc_io, ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_STATUS, 1u, 1u, 100u, max_polls);
+    if (zizhan_vpu_poll_mask(vidc_io, ZIZHAN_VPU_REG_WRAPPER_CPU_NOC_LPI_STATUS, 1u, 1u, 100u, max_polls) != 0) {
+        rc = -1;
+    }
+    vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_CTRL, ZIZHAN_VPU_DBG_LPI_BITS);
+    if (zizhan_vpu_poll_mask(vidc_io, ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_STATUS,
+                             ZIZHAN_VPU_DBG_LPI_BITS, ZIZHAN_VPU_DBG_LPI_BITS, 100u, max_polls) != 0) {
+        rc = -1;
+    }
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_CTRL, 0u);
-    (void)zizhan_vpu_poll_mask(vidc_io, ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_STATUS, 0xffffffffu, 0u, 100u, max_polls);
+    if (zizhan_vpu_poll_mask(vidc_io, ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_STATUS,
+                             0xffffffffu, 0u, 100u, max_polls) != 0) {
+        rc = -1;
+    }
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_TZ_CTL_AXI_CLK_CFG, 0x3u);
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_TZ_QNS4PDXFIFO_RST, 1u);
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_TZ_QNS4PDXFIFO_RST, 0u);
@@ -1500,6 +1578,7 @@ typedef struct {
     int clocks_enabled;
     int smmu_lock_held;
     int smmu_mapped;
+    int smmu_quarantined;
     int pas_initialized;
     int carveout_wc_mapped;
     int carveout_unmapped_before_auth;
@@ -1642,10 +1721,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_probe2_run(const ZizhanVpuProbeRequest *req,
             req->queue_iova, uc_bytes, req->queue_pages, req->queue_page_count,
             &uc_va, &sfr_va, &sfr_iova);
         if (map_rc != 0 || !uc_va || !sfr_va ||
-            !zizhan_vpu_iova_range_valid(sfr_iova, ZIZHAN_IRIS_SFR_SIZE)) {
+            !zizhan_vpu_iova_range_valid(sfr_iova, ZIZHAN_IRIS_SFR_ALLOC_BYTES) ||
+            sfr_iova < req->queue_iova + ZIZHAN_IRIS_QUEUE_BYTES ||
+            sfr_iova > req->queue_iova + uc_bytes - ZIZHAN_IRIS_SFR_ALLOC_BYTES) {
             if (map_rc == 0) {
                 if (ops->smmu_unmap_queues(ops->context) != 0) {
                     st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+                    st->smmu_quarantined = 1;
                 }
             }
             ops->smmu_lease_unlock(ops->context);
@@ -1836,97 +1918,105 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_probe2_run(const ZizhanVpuProbeRequest *req,
     st->probe_passed = 1;
 
 teardown:
-    /* Step 10: Unconditional strict LIFO reverse teardown:
-     * HFI_CMD_POWER_COLLAPSE -> VIDC 4-pipe idle + MVP_NOC_RESET + AHB_BRIDGE_SYNC_RESET ->
-     * (emergency WC unmap if Step 6 failed mid-copy) -> PAS_SHUTDOWN(9) -> SMMU CB/queue unmap ->
-     * MVS0/MVS0C GDSC & GCC_VIDEO clocks off -> RPMh mmcx/mxc/MM0 votes returned to 0. */
+    /* Step 10: Unconditional strict firmware unload & two-phase power-off sequence (aligned with
+     * Xiaomi SM8475 msm_vidc_iris2.c / Linux iris_core.c / UniXNU-sheng IrisCore.c):
+     *   10a. Emergency Write-Combine carveout unmap (if Step 6 failed mid-copy);
+     *   10b. PAS_SHUTDOWN(9) FIRST while controller clocks & NOCs are active (NEVER send runtime
+     *        HFI_CMD_POWER_COLLAPSE or isolate NOCs into LPI before TZ PAS_SHUTDOWN(9));
+     *   10c. Two-phase power-off:
+     *        - Phase 1 (Hardware Core, MVS0): if WRAPPER_CORE_POWER_STATUS BIT(1) != 0, quiesce
+     *          4x VCODEC_SS_IDLE0..3 + MVP_NOC_RESET + AHB_BRIDGE_SYNC_RESET, then gate MVS0_CBCR
+     *          & collapse MVS0_GDSCR;
+     *        - Phase 2 (Controller, MVS0C): CPU_CS_X2RPMH=0x3 + AON/CPU NOC LPI + Debug Bridge LPI
+     *          (0x7 -> 0x0) + QNS4PDXFIFO_RST, then gate MVS0C_CBCR/AXI0, park RCG on BI_TCXO,
+     *          stop PLL0 & collapse MVS0C_GDSCR;
+     *   10d. APPS SMMU CB & queue unmap under smmu_lease_lock (quarantining on disable failure);
+     *   10e. Restore shared APSS DRV2 RPMh rails to non-zero init floors. */
     if (st->probe_passed) {
         st->last_step_reached = ZIZHAN_VPU_STEP_10_TEARDOWN;
     }
+    {
+        const int need_vidc_quiesce = (st->vpu_hw_booted != 0 || st->pas_running != 0) ? 1 : 0;
+        st->hfi_initialized = 0;
 
-    /* 10a. HFI_CMD_POWER_COLLAPSE */
-    if (st->hfi_initialized && uc_va) {
-        const uint32_t pc_len = zizhan_vpu_hfi_build_power_collapse(
-            st->cmd_scratch, sizeof(st->cmd_scratch), &st->hfi_header_id, &st->hfi_packet_id);
-        if (pc_len > 0u && zizhan_vpu_queue_write(uc_va, st->cmd_scratch, pc_len) == 0) {
-            ops->vidc_io.write32(ops->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
-            if (zizhan_vpu_vidc_pc_wait(&ops->vidc_io, req->mmio_poll_limit) != 0) {
+        /* 10a. Unmap Write-Combine carveout if Step 6 failed while still mapped */
+        if (st->carveout_wc_mapped && wc_va) {
+            if (ops->unmap_carveout_wc(ops->context, wc_va, ZIZHAN_VPU_REGION_SIZE) == 0) {
+                st->carveout_wc_mapped = 0;
+                wc_va = NULL;
+            } else {
                 st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
             }
+        }
+
+        /* 10b. PAS_SHUTDOWN(9) FIRST while controller clocks & NOCs are active */
+        if (st->pas_initialized) {
+            int64_t x0 = -1LL;
+            int shut_rc = ops->pas_shutdown(ops->context, ZIZHAN_VPU_PAS_ID, &x0);
+            if (shut_rc != 0 &&
+                (x0 == ZIZHAN_VPU_PAS_SHUTDOWN_BUSY_X0 || x0 == ZIZHAN_VPU_PAS_SHUTDOWN_RETRY_X0)) {
+                ops->poll_pause_us(ops->context, 50000u);
+                shut_rc = ops->pas_shutdown(ops->context, ZIZHAN_VPU_PAS_ID, &x0);
+            }
+            st->pas_shutdown_x0 = x0;
+            if (shut_rc != 0) {
+                st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+            }
+            st->pas_running = 0;
+            st->pas_initialized = 0;
+        }
+
+        /* 10c. Two-phase hardware core (MVS0) -> controller wrapper (MVS0C) power-off */
+        if (st->clocks_enabled) {
+            if (need_vidc_quiesce) {
+                if (zizhan_vpu_vidc_core_power_off_phase1(&ops->vidc_io, ZIZHAN_VPU_VPP_PIPES,
+                                                          req->mmio_poll_limit) != 0) {
+                    st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+                }
+            }
+            if (zizhan_vpu_mvs0_core_clocks_off(&ops->videocc_io, req->mmio_poll_limit) != 0) {
+                st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+            }
+            if (need_vidc_quiesce) {
+                if (zizhan_vpu_vidc_ctrl_power_off_phase2(&ops->vidc_io, req->mmio_poll_limit) != 0) {
+                    st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+                }
+            }
+            if (zizhan_vpu_mvs0c_ctrl_clocks_off(&ops->gcc_io, &ops->videocc_io,
+                                                 req->mmio_poll_limit) != 0) {
+                st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+            }
+            st->vpu_hw_booted = 0;
+            st->clocks_enabled = 0;
         } else {
-            st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+            st->vpu_hw_booted = 0;
         }
-        st->hfi_initialized = 0;
-    }
 
-    /* 10b. Hardware power-off & NOC LPI handshake (4x VCODEC_SS_IDLE_STATUS + MVP_NOC_RESET +
-     * AHB_BRIDGE_SYNC_RESET + NOC LPI). Must also run whenever pas_running != 0 (e.g. Step 7
-     * CTRL_STATUS timeout or 0x4 error after PAS_AUTH_AND_RESET(9)) before PAS_SHUTDOWN(9) so
-     * MMSS_NOC is cleanly quiesced and never hangs. */
-    if (st->vpu_hw_booted || st->pas_running) {
-        if (zizhan_vpu_vidc_power_off_seq(&ops->vidc_io, ZIZHAN_VPU_VPP_PIPES, req->mmio_poll_limit) != 0) {
-            st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+        /* 10d. Teardown APPS SMMU CB & queue pages under pong_smmu_lease_lock */
+        if (st->smmu_mapped) {
+            if (ops->smmu_lease_lock(ops->context) == 0) {
+                st->smmu_lock_held = 1;
+                if (ops->smmu_unmap_queues(ops->context) != 0) {
+                    st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+                    st->smmu_quarantined = 1;
+                } else {
+                    st->smmu_mapped = 0;
+                }
+                ops->smmu_lease_unlock(ops->context);
+                st->smmu_lock_held = 0;
+            } else {
+                st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
+                st->smmu_quarantined = 1;
+            }
         }
-        st->vpu_hw_booted = 0;
-    }
 
-    /* 10c. Unmap Write-Combine carveout if Step 6 failed while still mapped */
-    if (st->carveout_wc_mapped && wc_va) {
-        if (ops->unmap_carveout_wc(ops->context, wc_va, ZIZHAN_VPU_REGION_SIZE) == 0) {
-            st->carveout_wc_mapped = 0;
-            wc_va = NULL;
-        } else {
-            st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
-        }
-    }
-
-    /* 10d. PAS_SHUTDOWN(9) with 1 bounded retry on EBUSY / 0xffcfffb8 */
-    if (st->pas_initialized) {
-        int64_t x0 = -1LL;
-        int shut_rc = ops->pas_shutdown(ops->context, ZIZHAN_VPU_PAS_ID, &x0);
-        if (shut_rc != 0 &&
-            (x0 == ZIZHAN_VPU_PAS_SHUTDOWN_BUSY_X0 || x0 == ZIZHAN_VPU_PAS_SHUTDOWN_RETRY_X0)) {
-            ops->poll_pause_us(ops->context, 50000u);
-            shut_rc = ops->pas_shutdown(ops->context, ZIZHAN_VPU_PAS_ID, &x0);
-        }
-        st->pas_shutdown_x0 = x0;
-        if (shut_rc != 0) {
-            st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
-        }
-        st->pas_running = 0;
-        st->pas_initialized = 0;
-    }
-
-    /* 10e. Teardown APPS SMMU CB & queue pages under pong_smmu_lease_lock */
-    if (st->smmu_mapped) {
-        if (ops->smmu_lease_lock(ops->context) == 0) {
-            st->smmu_lock_held = 1;
-            if (ops->smmu_unmap_queues(ops->context) != 0) {
+        /* 10e. Restore shared APSS DRV2 RPMh rails to non-zero init floors */
+        if (st->rpmh_votes_held) {
+            if (ops->rpmh_vote(ops->context, 0) != 0) {
                 st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
             } else {
-                st->smmu_mapped = 0;
+                st->rpmh_votes_held = 0;
             }
-            ops->smmu_lease_unlock(ops->context);
-            st->smmu_lock_held = 0;
-        } else {
-            st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
-        }
-    }
-
-    /* 10f. Gate MVS0 / MVS0C GDSCs, PLL0 & GCC_VIDEO branch clocks */
-    if (st->clocks_enabled) {
-        if (zizhan_vpu_gcc_videocc_off(&ops->gcc_io, &ops->videocc_io, req->mmio_poll_limit) != 0) {
-            st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
-        }
-        st->clocks_enabled = 0;
-    }
-
-    /* 10g. Drop RPMh mmcx / mxc / MM0 votes back to 0 (< 1 W deep-sleep guarantee) */
-    if (st->rpmh_votes_held) {
-        if (ops->rpmh_vote(ops->context, 0) != 0) {
-            st->teardown_rc = ZIZHAN_VPU_ERR_TEARDOWN;
-        } else {
-            st->rpmh_votes_held = 0;
         }
     }
 

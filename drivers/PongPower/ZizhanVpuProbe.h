@@ -10,6 +10,7 @@
 #include <pexpert/pexpert.h>
 #include "QcomScm.h"
 #include "ZizhanVpuPlan.h"
+#include "ZizhanVpuBringup.h"
 
 namespace zizhan_vpu_probe {
 
@@ -19,7 +20,9 @@ struct RoWin {
   bool open(uint64_t pa, size_t len) {
     IODeviceMemory *m = IODeviceMemory::withRange(pa, len);
     map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
-    if (m) m->release();
+    if (m) {
+      m->release();
+    }
     va = map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;
     return va != nullptr;
   }
@@ -28,7 +31,11 @@ struct RoWin {
     __asm__ volatile("dmb oshld" ::: "memory");
     return v;
   }
-  ~RoWin() { if (map) map->release(); }
+  ~RoWin() {
+    if (map) {
+      map->release();
+    }
+  }
 };
 
 static void queryPas9(int64_t *outX0, uint64_t *outX1) {
@@ -46,7 +53,9 @@ static void queryPas9(int64_t *outX0, uint64_t *outX1) {
                      :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
     *outX0 = static_cast<int64_t>(x0);
     *outX1 = x1;
-    if (static_cast<int64_t>(x0) != QCOM_SCM_INTERRUPTED) break;
+    if (static_cast<int64_t>(x0) != QCOM_SCM_INTERRUPTED) {
+      break;
+    }
     fn = QCOM_SCM_INTERRUPTED;
     sess = x6;
   }
@@ -74,7 +83,9 @@ static void worker(void *, wait_result_t) {
   {
     RoWin vote;
     voteOk = vote.open(0x00162000ull, 0x1000u);
-    if (voteOk) apcsVote = vote.r(0x000u);
+    if (voteOk) {
+      apcsVote = vote.r(0x000u);
+    }
   }
   const uint64_t stepTicks = 180ull * vpuCntfrq();
   uint64_t lastLog = 0;
@@ -92,9 +103,20 @@ static void worker(void *, wait_result_t) {
 
 static void start() {
   uint32_t mode = 0;
-  if (!PE_parse_boot_argn("zizhan_vpu_probe", &mode, sizeof(mode)) || mode != 1u) return;
+  if (!PE_parse_boot_argn("zizhan_vpu_probe", &mode, sizeof(mode))) {
+    return;
+  }
+  if (mode == 2u) {
+    zizhan_vpu_bringup::start();
+    return;
+  }
+  if (mode != 1u) {
+    return;
+  }
   thread_t th = THREAD_NULL;
-  if (kernel_thread_start(worker, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+  if (kernel_thread_start(worker, nullptr, &th) == KERN_SUCCESS) {
+    thread_deallocate(th);
+  }
 }
 
 } // namespace zizhan_vpu_probe

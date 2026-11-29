@@ -59,19 +59,29 @@ struct Window {
 /* BT-01 step 2 (zizhan_bt_probe=2): first HCI handshake, no firmware download, no radio.
  * Clocks follow Linux gcc-sm8450.c (vote only ever adds bits, like SE15), the SE is set up like
  * qcom_geni_serial.c in FIFO mode at 115200 8N1 with CTS flow control. Every wait is bounded. */
+static ZizhanBtRxFifo rx_fifo;
 static uint64_t now_us() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000; }
 static unsigned rx_bytes(Window &se, uint8_t *out, unsigned cap, unsigned wait_ms) {
-  unsigned n = 0;
+  if (!out || !cap) {
+    return 0u;
+  }
+  unsigned n = zizhan_bt_rx_fifo_drain_carry(&rx_fifo, out, cap);
+  if (n >= cap) {
+    return n;
+  }
   const uint64_t end = now_us() + uint64_t(wait_ms) * 1000;
   while (now_us() < end && n < cap) {
     const uint32_t st = se.read(0x804);
-    const uint32_t words = st & 0x1ffffff;
-    if (!words) { IOSleep(2); continue; }
+    const uint32_t raw_wc = st & ZIZHAN_GENI_RX_STATUS_WC_MASK;
+    const uint32_t words = zizhan_bt_rx_poll_words(st);
+    if (!words) {
+      IOSleep(2);
+      continue;
+    }
     for (uint32_t w = 0; w < words && n < cap; ++w) {
       const uint32_t v = se.read(0x780);
-      unsigned valid = 4;
-      if (w + 1 == words && (st & 0x80000000u)) { valid = (st >> 28) & 7; if (!valid) valid = 4; }
-      for (unsigned b = 0; b < valid && n < cap; ++b) out[n++] = uint8_t(v >> (8 * b));
+      const unsigned valid = zizhan_bt_rx_word_valid(st, w, raw_wc);
+      n += zizhan_bt_rx_fifo_push_word(&rx_fifo, v, valid, out + n, cap - n);
     }
   }
   return n;
@@ -101,20 +111,31 @@ static bool tx_bytes(Window &se, const uint8_t *data, unsigned len) {
 /* Linux qcom_geni_serial_stop_rx_fifo(): cancel secondary sequencer, wait for S_CMD_CANCEL_EN (BIT(4)),
  * flush any residual RX FIFO words, and fall back to S_CMD_ABORT if S_GENI_CMD_ACTIVE (BIT(12)) persists. */
 static void stop_rx_fifo(Window &se) {
-  if (!(se.read(0x40) & ZIZHAN_GENI_STATUS_S_ACTIVE)) return;
+  zizhan_bt_rx_fifo_reset(&rx_fifo);
+  if (!(se.read(0x40) & ZIZHAN_GENI_STATUS_S_ACTIVE)) {
+    return;
+  }
   se.write(0x634, ZIZHAN_GENI_S_CMD_CANCEL);
   const uint64_t end = now_us() + 50000;
-  while (now_us() < end && !(se.read(0x640) & ZIZHAN_GENI_S_IRQ_CMD_CANCEL)) IODelay(50);
+  while (now_us() < end && !(se.read(0x640) & ZIZHAN_GENI_S_IRQ_CMD_CANCEL)) {
+    IODelay(50);
+  }
   for (unsigned guard = 0; guard < 32; ++guard) {
-    const uint32_t words = se.read(0x804) & 0x1ffffffu;
-    if (!words) break;
-    for (uint32_t w = 0; w < words; ++w) (void)se.read(0x780);
+    const uint32_t words = zizhan_bt_rx_poll_words(se.read(0x804));
+    if (!words) {
+      break;
+    }
+    for (uint32_t w = 0; w < words; ++w) {
+      (void)se.read(0x780);
+    }
   }
   se.write(0x648, 0xffffffffu);
   if (se.read(0x40) & ZIZHAN_GENI_STATUS_S_ACTIVE) {
     se.write(0x634, ZIZHAN_GENI_S_CMD_ABORT);
     const uint64_t aend = now_us() + 50000;
-    while (now_us() < aend && !(se.read(0x640) & ZIZHAN_GENI_S_IRQ_CMD_ABORT)) IODelay(50);
+    while (now_us() < aend && !(se.read(0x640) & ZIZHAN_GENI_S_IRQ_CMD_ABORT)) {
+      IODelay(50);
+    }
     se.write(0x648, 0xffffffffu);
   }
   se.write(0x618, 0xffffffffu);
@@ -122,7 +143,12 @@ static void stop_rx_fifo(Window &se) {
 static void log_bytes(const char *what, const uint8_t *b, unsigned n) {
   char text[3 * 40 + 1] = {};
   unsigned k = 0;
-  for (unsigned i = 0; i < n && i < 40; ++i) k += snprintf(text + k, sizeof text - k, "%02x ", b[i]);
+  for (unsigned i = 0; i < n && i < 40 && k + 3u < sizeof(text); ++i) {
+    const int wrote = snprintf(text + k, sizeof(text) - k, "%02x ", b[i]);
+    if (wrote > 0) {
+      k += unsigned(wrote);
+    }
+  }
   IOLog("ZIZHAN_BT_PROBE: %s bytes=%u [%s]\n", what, n, text);
 }
 
@@ -160,21 +186,24 @@ static bool chosen_blob(const char *name, uint8_t *&data, unsigned &size) {
 }
 /* Linux btqca qca_download_firmware(): 243-byte EDL_PATCH_TLV_REQ_CMD segments; with download mode 0
  * every segment is acked by Command Complete (rtype 0x1e on WCN3991+), otherwise only the last one. */
+static uint8_t dl_cmd[4 + 2 + 243], dl_ev[64];
 static bool download(Window &se, const char *what, const uint8_t *data, unsigned size, unsigned mode) {
-  uint8_t cmd[4 + 2 + 243], ev[64];
   unsigned segments = 0, acks = 0;
   for (unsigned at = 0; at < size;) {
     const unsigned seg = size - at < 243 ? size - at : 243;
     const bool last = at + seg >= size || seg < 243;
-    cmd[0] = 0x01; cmd[1] = 0x00; cmd[2] = 0xfc; cmd[3] = uint8_t(seg + 2); cmd[4] = 0x1e; cmd[5] = uint8_t(seg);
-    memcpy(cmd + 6, data + at, seg);
-    if (!tx_bytes(se, cmd, 6 + seg)) { IOLog("ZIZHAN_BT_PROBE: %s tx-timeout segment=%u\n", what, segments); return false; }
+    dl_cmd[0] = 0x01; dl_cmd[1] = 0x00; dl_cmd[2] = 0xfc; dl_cmd[3] = uint8_t(seg + 2); dl_cmd[4] = 0x1e; dl_cmd[5] = uint8_t(seg);
+    memcpy(dl_cmd + 6, data + at, seg);
+    if (!tx_bytes(se, dl_cmd, 6 + seg)) {
+      IOLog("ZIZHAN_BT_PROBE: %s tx-timeout segment=%u\n", what, segments);
+      return false;
+    }
     ++segments; at += seg;
     if (mode == 0 || last) {
-      const unsigned n = read_event(se, ev, sizeof ev, 2000);
-      if (n < 7 || ev[1] != 0x0e || ev[4] != 0x00 || ev[5] != 0xfc || ev[6] != 0x00) {
-        IOLog("ZIZHAN_BT_PROBE: %s bad-ack segment=%u bytes=%u code=%x status=%x\n", what, segments, n, n > 1 ? ev[1] : 0, n > 6 ? ev[6] : 0xff);
-        log_bytes("bad-ack", ev, n);
+      const unsigned n = read_event(se, dl_ev, sizeof dl_ev, 2000);
+      if (n < 7 || dl_ev[1] != 0x0e || dl_ev[4] != 0x00 || dl_ev[5] != 0xfc || dl_ev[6] != 0x00) {
+        IOLog("ZIZHAN_BT_PROBE: %s bad-ack segment=%u bytes=%u code=%x status=%x\n", what, segments, n, n > 1 ? dl_ev[1] : 0, n > 6 ? dl_ev[6] : 0xff);
+        log_bytes("bad-ack", dl_ev, n);
         return false;
       }
       ++acks;
@@ -245,9 +274,12 @@ static ZizhanBtIbs ibs;
 static int ibs_uart_tx_cb(void *ctx, const uint8_t *data, unsigned len) {
   return tx_bytes(*static_cast<Window *>(ctx), data, len) ? 1 : 0;
 }
+/* Single-worker static bridge buffers keep >1.6 KiB of arrays off the zizhan_bt_probe stack across BSD ttyinput calls. */
+static uint8_t wake_in[256], wake_out[256];
+static uint8_t serve_in[512], serve_out[128], serve_h4rx[512];
+
 /* After a SLEEP_IND: WAKE_IND, wait up to 3 x 30 ms for WAKE_ACK (or the controller's own WAKE_IND), passing RX through. */
 static void ibs_wake(Window &se) {
-  uint8_t in[256], out[256];
   ibs.acked = 0;
   ++ibs.wakes;
   for (unsigned tries = 0; tries < 3 && ibs.asleep; ++tries) {
@@ -255,11 +287,11 @@ static void ibs_wake(Window &se) {
     tx_bytes(se, &wake, 1);
     const uint64_t end = now_us() + 30000;
     while (now_us() < end && !ibs.acked && ibs.asleep) {
-      const unsigned got = rx_bytes(se, in, sizeof in, 2);
-      const unsigned k = got ? zizhan_bt_ibs_rx(&ibs, ibs_uart_tx_cb, &se, in, got, out) : 0;
+      const unsigned got = rx_bytes(se, wake_in, sizeof wake_in, 2);
+      const unsigned k = got ? zizhan_bt_ibs_rx(&ibs, ibs_uart_tx_cb, &se, wake_in, got, wake_out) : 0;
       if (k) {
-        zizhan_bt_rx_patch(&rxp, out, k);
-        zizhan_bt_uart_input(out, k);
+        zizhan_bt_rx_patch(&rxp, wake_out, k);
+        zizhan_bt_uart_input(wake_out, k);
       }
     }
   }
@@ -286,7 +318,6 @@ static void serve(Window &se) {
     zizhan_bt_uart_input(ev_buf, ev_have);
     ev_have = 0;
   }
-  uint8_t in[512], out[128];
   uint64_t rx_total = 0, tx_total = 0, last_log = now_us();
   unsigned tx_logged = 0, rx_logged = 0;
   for (;;) {
@@ -294,32 +325,34 @@ static void serve(Window &se) {
     const uint32_t head = __atomic_load_n(&tx_head, __ATOMIC_ACQUIRE);
     while (tail != head) {
       unsigned n = 0;
-      while (n < sizeof out && tail != head) {
-        out[n++] = tx_ring[tail % sizeof tx_ring];
+      while (n < sizeof serve_out && tail != head) {
+        serve_out[n++] = tx_ring[tail % sizeof tx_ring];
         ++tail;
       }
       if (tx_logged < 8) {   // the first raw host bytes
         ++tx_logged;
-        log_bytes("bridge-tx", out, n < 32 ? n : 32);
+        log_bytes("bridge-tx", serve_out, n < 32 ? n : 32);
       }
       if (ibs.asleep) {
         ibs_wake(se);
       }
-      h4_feed(se, out, n);
+      h4_feed(se, serve_out, n);
       tx_total += n;
       __atomic_store_n(&tx_tail, tail, __ATOMIC_RELEASE);
     }
     if (__atomic_exchange_n(&tx_was_full, false, __ATOMIC_ACQ_REL)) {
       zizhan_bt_uart_input(nullptr, 0);
     }
-    const unsigned got = rx_bytes(se, in, sizeof in, 2);
+    const unsigned got = rx_bytes(se, serve_in, sizeof serve_in, 2);
     if (got) {
-      if (rx_logged < 24) { ++rx_logged; log_bytes("bridge-rx", in, got < 32 ? got : 32); }
-      uint8_t h4rx[sizeof in];
-      const unsigned k = zizhan_bt_ibs_rx(&ibs, ibs_uart_tx_cb, &se, in, got, h4rx);
+      if (rx_logged < 24) {
+        ++rx_logged;
+        log_bytes("bridge-rx", serve_in, got < 32 ? got : 32);
+      }
+      const unsigned k = zizhan_bt_ibs_rx(&ibs, ibs_uart_tx_cb, &se, serve_in, got, serve_h4rx);
       if (k) {
-        zizhan_bt_rx_patch(&rxp, h4rx, k);
-        zizhan_bt_uart_input(h4rx, k);
+        zizhan_bt_rx_patch(&rxp, serve_h4rx, k);
+        zizhan_bt_uart_input(serve_h4rx, k);
       }
       rx_total += got;
     }

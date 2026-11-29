@@ -303,15 +303,27 @@ static int armWatchdog(uint32_t deadline, char *text, unsigned cap) {
 // into fastboot with the DRAM and klog logs intact. The only way back from a running iOS besides the deadline: XNU has no USB
 // device stack and no network here, so the host cannot reach it (10-31: four rounds without pong_autoreset sat in iOS until
 // the user long-pressed the PMIC 10 s combination, which looked like four hard hangs).
+static void armResetFailsafeWdt(uint32_t timeout_ms) {
+  (void)smc2(GunyahWdtControl, GunyahWdtDisable, 0, nullptr);
+  (void)smc2(GunyahWdtSetTime, timeout_ms, timeout_ms, nullptr);
+  (void)smc2(GunyahWdtControl, GunyahWdtEnable, 0, nullptr);
+}
+
 static bool gMarked;
 static void buttonReset() {
-  char text[200];
+  char text[200] = "";
   bool expected = false;
   if (!__atomic_compare_exchange_n(&gResetting, &expected, true, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { return; }
   __atomic_store_n(&gExternalResetStarted, true, __ATOMIC_RELEASE);
   __atomic_store_n(&gResetStartedTick, counterTicks(), __ATOMIC_RELEASE);
-  if (!gMarked) {   // pong_autoreset=0: the cell was never written; without it the reset boots Android
+  const bool needMarkLog = !gMarked;
+  if (needMarkLog) {   // pong_autoreset=0: the cell was never written; without it the reset boots Android
     gMarked = markBootloader(text, sizeof(text)) == 0;
+  }
+  /* Arm a 6 s hardware Gunyah WDT failsafe via pure SMC BEFORE IOLog / scanout / UFS klog flush:
+   * when pong_autoreset=0 (no guard thread) or UFS/GPU locks are wedged, 3 s power-key rescue still resets! */
+  armResetFailsafeWdt(6000u);
+  if (needMarkLog) {
     IOLog("PONG_AUTORESET: mark bootloader (power key): %s\n", text);
   }
   IOLog("PONG_AUTORESET: power key held: resetting into fastboot now\n");
@@ -398,6 +410,7 @@ static void remoteRebootWorker(void *arg, wait_result_t) {
   /* Write target SDAM reboot reason immediately (< 0.5 ms) BEFORE sleeping! */
   const uint8_t reason = to_android ? BR_REBOOT_NORMAL : BR_REBOOT_BOOTLOADER;
   const int rc = markReason(reason, text, sizeof(text));
+  armResetFailsafeWdt(6000u);
   IOLog("PONG_AUTORESET: remote reboot target=%s (%s)\n", to_android ? "android" : "fastboot", text);
   (void)rc;
   IOSleep(250);   // let HTTP 200 JSON flush to client socket before warm reset

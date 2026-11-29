@@ -148,6 +148,50 @@ static inline int zizhan_sleep_wake_cover_clock(int wake_source, int lid_closed_
     return (wake_source == ZizhanWakePower && lid_closed_now) ? 1 : 0;
 }
 
+/* Thread-context effective lid-closed state:
+ * - If waking on Hall GPIO62 (ZizhanWakeLid) and GPIO62 is physically open (!gpio62_closed), return 0
+ *   immediately so unfold-wake is not suppressed by a pre-debounce outer_lid_closed / SLPI state.
+ * - Otherwise combine raw GPIO62, latched outer fold state, and SLPI hinge angle so bare-phone folding
+ *   without a magnetic case preserves K-P1-05 (userWake=0) and the 12 s cover clock hold window. */
+static inline int zizhan_sleep_effective_lid_closed(int wake_source, int gpio62_closed,
+                                                    int outer_lid_closed, int slpi_hinge_closed)
+{
+    if (wake_source == ZizhanWakeLid && !gpio62_closed) {
+        return 0;
+    }
+    return (gpio62_closed || outer_lid_closed != 0 || slpi_hinge_closed == 1) ? 1 : 0;
+}
+
+/* Decide whether pmNotify(kIOMessageSystemWillPowerOn) should claim a user-active wake
+ * on IOPMrootDomain. While folded (lid_closed_now != 0), NEVER claim user_active=1:
+ * zizhan_outer_wake_to_clock() lights only the outer DSI1 cover clock, whereas user_active=1
+ * would make IODisplayWrangler power ON the inner 8.02" DSI0 OLED inside the closed hinge! */
+static inline int zizhan_sleep_claim_user_wake(int wake_source, uint32_t last_reason,
+                                               int lid_closed_now, int wake_light_display)
+{
+    if (lid_closed_now) {
+        return 0;
+    }
+    if (wake_source == ZizhanWakePower || wake_source == ZizhanWakeLid) {
+        return 1;
+    }
+    if (last_reason == 2u && wake_light_display) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Safe bounded cursor advance for repeated snprintf(buf + k, cap - k, ...) loops.
+ * Prevents size_t underflow (cap - k -> ~0ULL) when snprintf truncates and returns n >= cap - k. */
+static inline unsigned zizhan_snprintf_advance(unsigned k, unsigned cap, int n)
+{
+    if (cap <= 1u || k >= cap - 1u || n <= 0) {
+        return k;
+    }
+    const unsigned rem = cap - 1u - k;
+    return k + ((unsigned)n < rem ? (unsigned)n : rem);
+}
+
 /* Pure-C model of patch 0048's post-sleep power-key swallow filter in bsd/dev/pong_buttons.c:
  * Ensures waking via power key suppresses HID/cover-toggle edges on that press+release while STILL
  * updating *key_down_io from raw physical pdown so holding >= 3000 ms always triggers warm reset!

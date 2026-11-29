@@ -238,6 +238,75 @@ int main(void) {
   assert(memcmp(smp_rx_clean, smp_acl, sizeof(smp_acl)) == 0);
   assert(ibs.wake_ind == 0u && ibs.sleep_ind == 0u && ibs.wake_ack == 0u && mb.uart_len == 0u);
 
+  /* 8. K-P0-02 regression: GENI 32-bit RX FIFO pops (including RX_LAST 1..3 byte partial words) drained
+   *    across arbitrary non-4-byte-aligned cap chunks must reconstruct 100% of bytes with zero drops. */
+  {
+    uint8_t expected[1037];
+    for (unsigned i = 0u; i < sizeof(expected); ++i) {
+      expected[i] = (uint8_t)((i * 131u + 0x5du) & 0xffu);
+    }
+    /* Encode expected[] into irregular GENI FIFO bursts of 1..61 bytes (exercising RX_LAST=1,2,3 and full words). */
+    uint32_t fifo_words[512];
+    unsigned fifo_valid[512];
+    unsigned nw = 0u, pos = 0u, burst_seq = 0u;
+    static const unsigned kBursts[] = {3u, 61u, 1u, 18u, 64u, 2u, 7u, 512u > 64u ? 59u : 15u, 4u, 29u};
+    while (pos < sizeof(expected)) {
+      unsigned blen = kBursts[burst_seq++ % (sizeof(kBursts) / sizeof(kBursts[0]))];
+      if (pos + blen > sizeof(expected)) {
+        blen = (unsigned)(sizeof(expected) - pos);
+      }
+      const uint32_t raw_wc = (blen + 3u) / 4u;
+      const unsigned rem_b = blen % 4u;
+      const uint32_t st = raw_wc | (rem_b ? (ZIZHAN_GENI_RX_STATUS_LAST | (rem_b << 28)) : 0u);
+      assert(zizhan_bt_rx_poll_words(st) == raw_wc);
+      for (uint32_t w = 0u; w < raw_wc; ++w) {
+        uint32_t word = 0u;
+        const unsigned valid = zizhan_bt_rx_word_valid(st, w, raw_wc);
+        assert(pos + valid <= sizeof(expected));
+        for (unsigned b = 0u; b < valid; ++b) {
+          word |= (uint32_t)expected[pos++] << (8u * b);
+        }
+        fifo_words[nw] = word;
+        fifo_valid[nw] = valid;
+        ++nw;
+      }
+    }
+    /* Corrupt/all-ones status register is safely clamped to ZIZHAN_GENI_RX_MAX_WORDS_PER_POLL. */
+    assert(zizhan_bt_rx_poll_words(0xffffffffu) == ZIZHAN_GENI_RX_MAX_WORDS_PER_POLL);
+
+    /* Replay with odd caller cap sizes (1, 2, 3, 5, 7, 13, 512) that constantly split 32-bit FIFO words. */
+    static const unsigned kCaps[] = {512u, 1u, 2u, 3u, 5u, 7u, 13u, 17u};
+    ZizhanBtRxFifo rxf;
+    zizhan_bt_rx_fifo_reset(&rxf);
+    uint8_t actual[sizeof(expected)];
+    memset(actual, 0, sizeof(actual));
+    unsigned out_pos = 0u, wi = 0u, ci = 0u;
+    while (out_pos < sizeof(expected)) {
+      unsigned cap = kCaps[ci++ % (sizeof(kCaps) / sizeof(kCaps[0]))];
+      if (out_pos + cap > sizeof(expected)) {
+        cap = (unsigned)(sizeof(expected) - out_pos);
+      }
+      unsigned got = zizhan_bt_rx_fifo_drain_carry(&rxf, actual + out_pos, cap);
+      while (got < cap && wi < nw) {
+        got += zizhan_bt_rx_fifo_push_word(&rxf, fifo_words[wi], fifo_valid[wi],
+                                           actual + out_pos + got, cap - got);
+        ++wi;
+      }
+      assert(got > 0u && got <= cap);
+      out_pos += got;
+    }
+    assert(wi == nw);
+    assert(rxf.rem_len == 0u && rxf.rem_at == 0u);
+    assert(memcmp(actual, expected, sizeof(expected)) == 0);
+
+    /* Resetting on stop_rx_fifo() / baud switch discards stale carry bytes cleanly. */
+    uint8_t one = 0u;
+    assert(zizhan_bt_rx_fifo_push_word(&rxf, 0xddccbbaau, 4u, &one, 1u) == 1u);
+    assert(one == 0xaau && rxf.rem_len == 3u);
+    zizhan_bt_rx_fifo_reset(&rxf);
+    assert(zizhan_bt_rx_fifo_drain_carry(&rxf, &one, 1u) == 0u);
+  }
+
   printf("PASS bt-hci-shim\n");
   return 0;
 }

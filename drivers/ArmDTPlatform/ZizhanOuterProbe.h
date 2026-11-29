@@ -411,19 +411,31 @@ static bool ensure_fb_dram_only() {
   IOLockUnlock(fb_dram_lock);
   return ok;
 }
-static bool init() {
-  if (ready) { return true; }
+static bool init_locked() {
+  if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) { return true; }
   if (!ensure_dsi1_ready()) { return false; }
   const uint64_t base = 0xb8fc9900ull;
   {
     Rw mdss;
     if (!mdss.open(0xae00000, 0x84000, kIOMapInhibitCache)) { return false; }
-    if (mdss.r(0x9000 + 0x14) != uint32_t(base)) { IOLog("ZIZHAN_OUTER_FOLD: SKIP vig2 not on the outer buffer\n"); return false; }
+    if (mdss.r(0x9000 + 0x14) != uint32_t(base)) {
+      IOLog("ZIZHAN_OUTER_FOLD: SKIP vig2 not on the outer buffer\n");
+      return false;
+    }
   }
   (void)ensure_fb_dram_only();
   if (!intf_va) { intf_va = map_once(0xae37000, 0x1000, kIOMapInhibitCache, &intf_map); }
-  ready = fb_va && intf_va;
-  return ready;
+  const bool ok = (__atomic_load_n(&fb_va, __ATOMIC_ACQUIRE) != nullptr) && (intf_va != nullptr);
+  __atomic_store_n(&ready, ok, __ATOMIC_RELEASE);
+  return ok;
+}
+static bool init() {
+  if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) { return true; }
+  if (!power_lock) { return false; }
+  IOLockLock(power_lock);
+  const bool ok = init_locked();
+  IOLockUnlock(power_lock);
+  return ok;
 }
 
 static unsigned sample_gpio87_edges() {
@@ -552,6 +564,11 @@ static int dsi1_set_power_locked(bool want_on) {
   return 0;
 }
 
+static bool can_touch_intf2_locked() {
+  return init_locked() && intf_va != nullptr && outer_panel_on && !outer_dsi_quarantined &&
+         __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE) == 0u && ensure_dsi1_ready();
+}
+
 static void sync_panel_power(const char *why, bool probe_active = false) {
   if (!power_lock) { power_lock = IOLockAlloc(); }
   if (!power_lock) { return; }
@@ -568,15 +585,20 @@ static void sync_panel_power(const char *why, bool probe_active = false) {
     const int rc = dsi1_set_power_locked(want_on);
     if (rc == 0) {
       outer_panel_on = want_on;
+      if (!want_on) {
+        misr_on = false;
+      }
     } else if (!want_on && !outer_dsi_quarantined) {
       /* On partial off failure, attempt clean recovery to ON so panel state stays known. */
       (void)dsi1_set_power_locked(true);
     }
     uint32_t df = 0;
-    if (init()) {
+    if (want_on && rc == 0 && can_touch_intf2_locked()) {
       const uint32_t f0 = ir(0xac);
       IOSleep(30);
-      df = ir(0xac) - f0;
+      if (can_touch_intf2_locked()) {
+        df = ir(0xac) - f0;
+      }
     }
     const unsigned edges = sample_gpio87_edges();
     IOLog("ZIZHAN_OUTER_POWER: %s target=%s reason=%s rc=%d dbv=0x%x gpio87_edges=%u intf2_df=%u quarantine=%u\n",
@@ -607,21 +629,33 @@ static void digit(unsigned d, unsigned x, unsigned y, unsigned W, unsigned H, un
   if (m & 0x20) { rect(x, y, t, h2, c); }
   if (m & 0x40) { rect(x, y + h2 - t / 2, W, t, c); }
 }
-static void ensure_misr() {
+static void ensure_misr_locked() {
   if (!misr_on) {
     iw(0x180, 1u << 10);
     iw(0x180, 0x1u | (1u << 8) | (1u << 31) | (1u << 24));
     misr_on = true;
   }
 }
-static uint32_t misr_peek() {
-  ensure_misr();
-  return (ir(0x180) & (1u << 9)) ? ir(0x184) : 0;
-}
-static uint32_t misr() {
-  ensure_misr();
-  IOSleep(60);
-  return (ir(0x180) & (1u << 9)) ? ir(0x184) : 0;
+static uint32_t sample_misr_safe(bool wait_frame) {
+  if (!power_lock) {
+    power_lock = IOLockAlloc();
+  }
+  if (!power_lock) {
+    return 0u;
+  }
+  IOLockLock(power_lock);
+  uint32_t sig = 0u;
+  if (can_touch_intf2_locked()) {
+    ensure_misr_locked();
+    if (wait_frame) {
+      IOSleep(60);
+    }
+    if (!wait_frame || can_touch_intf2_locked()) {
+      sig = (ir(0x180) & (1u << 9)) ? ir(0x184) : 0u;
+    }
+  }
+  IOLockUnlock(power_lock);
+  return sig;
 }
 static void draw_battery_pill(unsigned x, unsigned y, int pct, bool charging) {
   const unsigned bw = 96, bh = 44, bt = 5;
@@ -791,10 +825,7 @@ static void draw_after_power(bool closed, const char *power_why) {
   if (power_why) {
     sync_panel_power(power_why);
   }
-  const bool can_sample_misr = outer_panel_on &&
-                               __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE) == 0u &&
-                               ensure_dsi1_ready();
-  const uint32_t sig = can_sample_misr ? misr() : 0u;
+  const uint32_t sig = sample_misr_safe(true);
   if (closed) {
     IOLog("ZIZHAN_OUTER_FOLD: closed clock %02u-%02u %02u:%02u batt=%d chg=%u misr=%x\n",
           cal.month, cal.day, cal.hour, cal.minute, pct, chg ? 1u : 0u, sig);
@@ -1008,7 +1039,9 @@ static void cover_desktop_worker(void *, wait_result_t) {
   }
   if (current_mode() != 0u && !__atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE)) {
     draw(false);
-    sync_panel_power("boot-open");
+    if (!__atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE)) {
+      sync_panel_power("boot-open");
+    }
   }
   bool was_active = false;
   uint32_t rendered_view = 0;
@@ -1052,10 +1085,10 @@ static void cover_desktop_worker(void *, wait_result_t) {
         was_active = false;
         rendered_view = 0;
         uint32_t open_sig = 0;
-        if (!closed && init() && outer_panel_on) {
+        if (!closed && init()) {
           rect(0, 0, 1080, 2520, 0xff000000u);
           __asm__ volatile("dsb sy" ::: "memory");
-          open_sig = misr();
+          open_sig = sample_misr_safe(true);
         }
         IOLog("ZIZHAN_OUTER_DESKTOP: SUMMARY blits=%u idle_skips=%u seq_first=%u seq_last=%u first_misr=%x last_misr=%x distinct_misrs=%u open_misr=%x\n",
               blits, idle_skips, seq_first, seq_last, first_misr, last_misr, distinct_misrs, open_sig);
@@ -1125,7 +1158,7 @@ static void cover_desktop_worker(void *, wait_result_t) {
         }
       }
       __asm__ volatile("dsb sy" ::: "memory");
-      ensure_misr();
+      (void)sample_misr_safe(false);
       last_hud_ms = now;
       last_misr_ms = 0;
       IOLog("ZIZHAN_OUTER_DESKTOP: ACTIVE viewport=%s mode=%s pill=%u\n",
@@ -1179,7 +1212,7 @@ static void cover_desktop_worker(void *, wait_result_t) {
             IOSleep(16);
           }
           if (blits <= 3 || now - last_misr_ms >= 350ull) {
-            const uint32_t sig = misr_peek();
+            const uint32_t sig = sample_misr_safe(false);
             if (sig != 0) {
               if (!first_misr) { first_misr = sig; }
               last_misr = sig;
@@ -1277,6 +1310,12 @@ extern "C" void zizhan_outer_fold_show(int closed) {
         fold::arm_clock_window();
       } else {
         __atomic_store_n(&fold::desktop_enter_ms, fold::mono_ms(), __ATOMIC_RELEASE);
+        if (pong_scanout_set_cover_redirect) {
+          pong_scanout_set_cover_redirect(1);
+        }
+        if (zizhan_inner_panel_cover_mute) {
+          (void)zizhan_inner_panel_cover_mute(1);
+        }
       }
       __atomic_store_n(&fold::active_view, view, __ATOMIC_RELEASE);
       if (view == 1u) {

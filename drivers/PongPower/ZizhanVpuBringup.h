@@ -1370,16 +1370,23 @@ static void runProbe2Once() {
 
     const int rc = zizhan_vpu_probe2_run(&req, &ops, &rt->state);
     if (rc == ZIZHAN_VPU_OK && rt->state.probe_passed != 0) {
-      IOLog("ZIZHAN_VPU_PROBE2: PASS fw_ver=\"%s\" pas_id=%u ctrl_status=0x%x queue_iova=0x%x smmu_slot=%u smmu_bank=%u smmu_fsr=0x%x pas_off_x0=%lld teardown_rc=%d rpmh_held=%d clocks_on=%d smmu_mapped=%d wc_mapped=%d\n",
+      const unsigned quarantined =
+          (__atomic_load_n(&gVpuSmmuQuarantined, __ATOMIC_ACQUIRE) != 0u ||
+           rt->state.smmu_quarantined != 0)
+              ? 1u
+              : 0u;
+      IOLog("ZIZHAN_VPU_PROBE2: PASS fw_ver=\"%s\" pas_id=%u ctrl_status=0x%x\n",
             rt->state.summary.fw_version,
             rt->state.summary.pas_id,
-            rt->state.ctrl_status,
+            rt->state.ctrl_status);
+      IOLog("ZIZHAN_VPU_PROBE2: PASS_TEARDOWN queue_iova=0x%x smmu_slot=%u smmu_bank=%u smmu_fsr=0x%x pas_off_x0=%lld teardown_rc=%d quarantine=%u rpmh_held=%d clocks_on=%d smmu_mapped=%d wc_mapped=%d\n",
             rt->state.summary.queue_iova,
             rt->smmuSlot,
             rt->smmuBank,
             rt->lastSmmuFsr,
             static_cast<long long>(rt->state.pas_shutdown_x0),
             rt->state.teardown_rc,
+            quarantined,
             rt->state.rpmh_votes_held,
             rt->state.clocks_enabled,
             rt->state.smmu_mapped,

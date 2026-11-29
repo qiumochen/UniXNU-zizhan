@@ -16,6 +16,7 @@ import sys
 import zlib
 
 from pong_adt_contract import audit_adt, require_cpu_clusters
+from zizhan_memory_profile import normalize_memory_profile
 
 ROOT = Path(__file__).resolve().parents[2]
 DEVICE = Path(__file__).resolve().parents[1]
@@ -47,6 +48,8 @@ def main():
     parser.add_argument('--chosen-blob', action='append', default=[])
     parser.add_argument('--bt-node', default=None)
     parser.add_argument('--identity', default=None, help='make-pong-adt-ipados18.py --identity')
+    parser.add_argument('--memory-profile', type=normalize_memory_profile, default='baseline',
+                        help='memory allocation profile: baseline (default) or zizhan-tier1 (opt-in +256 MiB high WB reclaim)')
     parser.add_argument('--data-ramdisk', type=Path, default=None,
                         help='packed DBRDISK1 APFS scratch Data seed passed as DarwinBoot initrd')
     parser.add_argument('--packed-data-ramdisk', action='store_true',
@@ -118,6 +121,9 @@ def main():
         raise ValueError('System volume auth blob differs from the iPadOS 18 component format')
     shutil.copyfile(args.kernel, payload / 'kernel.macho')
     shutil.copyfile(args.loader, payload / 'DarwinBoot24.efi')
+    loader_bytes = (payload / 'DarwinBoot24.efi').read_bytes()
+    if args.memory_profile == 'zizhan-tier1' and b'zizhan-memory-tier1' not in loader_bytes:
+        raise ValueError('zizhan-tier1 requires a rebuilt DarwinBoot24.efi supporting /chosen/zizhan-memory-tier1 (run scripts/build-darwinboot24-macos.py)')
     if data_ramdisk:
         (payload / 'Payloads').mkdir(parents=True, exist_ok=True)
         shutil.copyfile(data_ramdisk, payload / 'Payloads/scratch-data.img')
@@ -128,19 +134,22 @@ def main():
     boot_args += ''.join(' ' + value for value in values)
     if len(boot_args.encode('utf-8')) >= 1024:
         parser.error('DarwinBoot24 requires fewer than 1024 UTF-8 command-line bytes; no boot image emitted')
-    boot_manifest = json.dumps({
+    manifest_dict = {
         'format': 'pong-development-boot-manifest-v1',
         'apple_personalization': False,
         'development_debug': args.development_debug,
         'amfi_only_platform_code': args.amfi_only_platform_code,
         'system_volume_auth_blob_sha256': hashlib.sha256(auth_blob).hexdigest() if auth_blob is not None and not args.skip_image_verification else None,
         'kernel_sha384': hashlib.sha384(kernel).hexdigest() if not args.skip_image_verification else None,
-        'loader_sha384': hashlib.sha384((payload / 'DarwinBoot24.efi').read_bytes()).hexdigest() if not args.skip_image_verification else None,
+        'loader_sha384': hashlib.sha384(loader_bytes).hexdigest() if not args.skip_image_verification else None,
         'board': 'Nothing Phone (2) / Pong / SM8475',
         'boot_args': boot_args,
         'root_volume_uuid': args.root_match_volume_uuid,
         'requested_memory_window_bytes': args.window_size,
-    }, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+    }
+    if args.memory_profile != 'baseline':
+        manifest_dict['memory_profile'] = args.memory_profile
+    boot_manifest = json.dumps(manifest_dict, sort_keys=True, separators=(',', ':')).encode() + b'\n'
     manifest_path = payload / 'pong-boot-manifest.json'
     manifest_path.write_bytes(boot_manifest)
     subprocess.run([sys.executable, str(DEVICE / 'scripts/make-pong-adt-ipados18.py'),
@@ -153,6 +162,7 @@ def main():
         '--unique-chip-id', 'b0f5da20', '--chip-id', '8010',
         '--output', str(payload / 'kernel.macho.adt'),
         '--boot-manifest', str(manifest_path),
+        *(['--memory-profile', args.memory_profile] if args.memory_profile != 'baseline' else []),
         *(['--skip-image-verification'] if args.skip_image_verification else []),
         *(['--development-debug'] if args.development_debug else []),
         *(['--amfi-only-platform-code'] if args.amfi_only_platform_code else []),
@@ -241,6 +251,8 @@ def main():
     result['system_volume_auth_blob_sha256'] = hashlib.sha256(auth_blob).hexdigest() if auth_blob is not None and not args.skip_image_verification else None
     result['data_ramdisk_bytes'] = data_ramdisk.stat().st_size if data_ramdisk else 0
     result['packed_data_ramdisk'] = bool(data_ramdisk)
+    if args.memory_profile != 'baseline':
+        result['memory_profile'] = args.memory_profile
     if report.get('prelink'):
         result['prelink'] = report['prelink']
     (out / 'build.json').write_text(json.dumps(result, indent=2) + '\n')

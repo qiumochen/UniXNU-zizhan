@@ -179,8 +179,10 @@ def llvm_toolchain(explicit=None):
     found = _env('PONG_LLVM')
     if found:
         return found
-    ports = Path('/opt/local/libexec/llvm-18/bin')
-    return ports if ports.is_dir() else None
+    for candidate in (Path('/opt/homebrew/opt/llvm@18/bin'), Path('/opt/local/libexec/llvm-18/bin')):
+        if candidate.is_dir():
+            return candidate
+    return None
 
 
 def extra_path():

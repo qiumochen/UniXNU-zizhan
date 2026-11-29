@@ -88,6 +88,37 @@ def audit_zizhan_ipcc(raw):
     return {'base': 0x0ed18000, 'bytes': 0x1000, 'gic_intid': 261}
 
 
+def audit_zizhan_tier1(chosen):
+    raw = chosen.get('zizhan-memory-tier1')
+    if raw is None or len(raw) != 24:
+        raise ValueError('zizhan-memory-tier1: expected 24-byte <QQQ> contract')
+    version, guard_base, guard_bytes = struct.unpack('<QQQ', raw)
+    if (version, guard_base, guard_bytes) != (1, 0x880000000, 0x10000):
+        raise ValueError('zizhan-memory-tier1: unexpected version or M3 high guard window')
+    allowed = chosen.get('pong-allocatable-ram')
+    if not allowed or len(allowed) % 16 != 0 or len(allowed) // 16 > 64:
+        raise ValueError('zizhan-memory-tier1: invalid /chosen/pong-allocatable-ram payload')
+    prev_end = 0
+    total = 0
+    for off in range(0, len(allowed), 16):
+        base, size = struct.unpack_from('<QQ', allowed, off)
+        end = base + size
+        if size <= 0 or ((base | size) & 0x3fff) != 0:
+            raise ValueError('zizhan-memory-tier1: unaligned or empty RAM bank')
+        if base < 0x100000000 or end > 0x1000000000:
+            raise ValueError('zizhan-memory-tier1: RAM bank outside [4 GiB, 64 GiB)')
+        if base < prev_end:
+            raise ValueError('zizhan-memory-tier1: unsorted or overlapping RAM banks')
+        if max(base, guard_base) < min(end, guard_base + guard_bytes):
+            raise ValueError('zizhan-memory-tier1: RAM bank overlaps M3 high magic guard')
+        if max(base, 0x830000000) < min(end, 0x840000000):
+            raise ValueError('zizhan-memory-tier1: RAM bank overlaps Gunyah HYP Reserved')
+        prev_end = end
+        total += size
+    return {'version': version, 'banks': len(allowed) // 16, 'bytes': total,
+            'm3_high_guard_base': guard_base, 'm3_high_guard_bytes': guard_bytes}
+
+
 def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
     nodes = parse_adt(blob)
     touch = nodes.get('/arm-io/pong-touch')
@@ -96,6 +127,7 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
     chosen = nodes['/chosen']
     if 'zizhan-ipcc-v1' in chosen:
         audit_zizhan_ipcc(chosen['zizhan-ipcc-v1'])
+    tier1_audit = audit_zizhan_tier1(chosen) if 'zizhan-memory-tier1' in chosen else None
     manifest = nodes['/chosen/manifest-properties']
 
     def width(props, key, size, required=True):
@@ -166,6 +198,10 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
             raise ValueError('DT system-volume-auth-blob disagrees with boot manifest')
         if actual_auth_blob is not None and hashlib.sha256(actual_auth_blob).hexdigest() != expected_auth_blob:
             raise ValueError('DT system-volume-auth-blob hash differs from boot manifest')
+        expected_profile = description.get('memory_profile', 'baseline')
+        actual_profile = 'zizhan-tier1' if tier1_audit is not None else 'baseline'
+        if expected_profile != actual_profile:
+            raise ValueError('DT memory profile disagrees with boot manifest')
         dev_args = {'pong_allow_unauthenticated_root=1', 'cs_enforcement_disable=1',
                     'cs_library_val_enable=0'}
         if dev_args.intersection(description.get('boot_args', '').split()) and not debug:
@@ -223,7 +259,7 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
             boot_cpus += 1
     if boot_cpus != 1 or struct.unpack('<I', nodes['/cpus/cpu0']['reg'])[0] != 0:
         raise ValueError('Pong ADT must mark CPU0 as its unique running boot CPU')
-    return {'status': 'PASS', 'nodes': len(nodes),
+    summary = {'status': 'PASS', 'nodes': len(nodes),
             'adt_sha256': hashlib.sha256(blob).hexdigest(),
             'nonce_digest_bytes': 48, 'nonce_scope': 'development image',
             'prior_manifest_required': require_manifest,
@@ -239,3 +275,7 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
                        'optional getter buffer widths', 'root match XML/UUID',
                        'AMFI policy cell', '20G81 SystemVolume auth blob',
                        'DRAM cell widths', 'Pong timer cell', 'ephemeral Data RAMDisk range']}
+    if tier1_audit is not None:
+        summary['memory_profile'] = 'zizhan-tier1'
+        summary['zizhan_tier1'] = tier1_audit
+    return summary

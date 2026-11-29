@@ -6,6 +6,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 sys.path.insert(0,str(ROOT/'kits/NativePrelink'))
 import pong_paths
+from zizhan_memory_profile import normalize_memory_profile
 from emit_prelink import emit,COALESCED
 from native_prelink import arm64_image,macho,plan
 
@@ -24,6 +25,10 @@ def main():
  p.add_argument('--chosen-blob',action='append',default=[])
  p.add_argument('--bt-node',default=None)
  p.add_argument('--identity',default='ipad7-12')
+ p.add_argument('--memory-profile',type=normalize_memory_profile,default='baseline',
+                help='memory allocation profile: baseline (default, 9728 MiB) or zizhan-tier1 (+256 MiB high WB reclaim)')
+ p.add_argument('--loader',type=Path,default=None,
+                help='optional DarwinBoot24.efi path; defaults to mac-build/darwinboot24/DarwinBoot24.efi (or darwinboot24-tier1 for zizhan-tier1)')
  a=p.parse_args()
  if (a.output_dir/'pong-xnu-initial.img').exists():raise SystemExit('Existing boot image retained; choose another --output-dir before prelinking')
  a.output_dir.mkdir(parents=True,exist_ok=True)
@@ -82,7 +87,11 @@ def main():
    key=item.split('=',1)[0]
    opts=[old for old in opts if old.split('=',1)[0]!=key]
    opts.append(item)
- cmd=[sys.executable,str(ROOT/'scripts/build-ipados18-bootimg-local.py'),'--kernel',str(kernel),'--result',str(result),'--output-dir',str(a.output_dir),'--loader',str(ROOT/'mac-build/darwinboot24/DarwinBoot24.efi'),'--cpus',str(a.cpus),'--fat-mib','96','--window-size',hex(a.window_size),'--ufs','--root-match-volume-uuid',layout['os']['uuid'],'--development-debug','--verbose-console','--skip-image-verification','--require-cpu-clusters']
+ loader=a.loader
+ if loader is None:
+  tier1_loader=ROOT/'mac-build/darwinboot24-tier1/DarwinBoot24.efi'
+  loader=tier1_loader if (a.memory_profile=='zizhan-tier1' and tier1_loader.is_file()) else ROOT/'mac-build/darwinboot24/DarwinBoot24.efi'
+ cmd=[sys.executable,str(ROOT/'scripts/build-ipados18-bootimg-local.py'),'--kernel',str(kernel),'--result',str(result),'--output-dir',str(a.output_dir),'--loader',str(loader),'--cpus',str(a.cpus),'--fat-mib','96','--window-size',hex(a.window_size),'--ufs','--root-match-volume-uuid',layout['os']['uuid'],'--development-debug','--verbose-console','--skip-image-verification','--require-cpu-clusters',*(['--memory-profile',a.memory_profile] if a.memory_profile!='baseline' else [])]
  auth=ROOT/'out/ipados18/system-volume-auth-blob.bin'
  if auth.is_file():
   cmd+=['--system-volume-auth-blob',str(auth)]

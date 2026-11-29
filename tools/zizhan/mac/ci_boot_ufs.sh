@@ -1,7 +1,7 @@
 #!/bin/bash
 # Mac: Pong's full 22H374 package (prelink + UFS root windows + userland boot args) on the zizhan UEFI.
 # The root image lives in a pinned file on Android /data (install_pinned.py prints the 4K block).
-# usage: [CPUS=8] [PROFILE=zizhan_ipados18_gpu] [DAILY=1] ci_boot_ufs.sh NAME SHNGROOT_4K [extra kernel args...]
+# usage: [CPUS=8] [PROFILE=zizhan_ipados18_gpu] [DAILY=1] [ZIZHAN_MEM_PROFILE=baseline|tier1] ci_boot_ufs.sh NAME SHNGROOT_4K [extra kernel args...]
 set -euo pipefail
 SRC=${ZIZHAN_SRC:-$HOME/zizhan}
 export PATH=$SRC/venv/bin:/opt/homebrew/bin:$PATH
@@ -27,9 +27,32 @@ export PONG_ADT_CLUSTERS=${PONG_ADT_CLUSTERS:-1}
 python3 - "$SRC" "$A" "$OUT" "$BLK" "$PROF" "$KLOGARG" "$@" > "$OUT.log" 2>&1 <<'PY' || { tail -20 "$OUT.log"; exit 1; }
 import os, subprocess, sys
 from pathlib import Path
+sys.path.insert(0, str(Path("scripts").resolve()))
+from zizhan_memory_profile import normalize_memory_profile
 
 src, art, out, blk, prof, klog = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
-cli_extra = [x for arg in sys.argv[7:] for x in arg.split() if x]
+raw_extra = sys.argv[7:]
+mem_profile_raw = os.environ.get("ZIZHAN_MEM_PROFILE", "baseline")
+cli_extra = []
+idx = 0
+while idx < len(raw_extra):
+    arg = raw_extra[idx]
+    if arg == "--memory-profile":
+        if idx + 1 >= len(raw_extra):
+            raise SystemExit("--memory-profile requires a value (baseline or tier1)")
+        mem_profile_raw = raw_extra[idx + 1]
+        idx += 2
+        continue
+    if arg.startswith("--memory-profile="):
+        mem_profile_raw = arg.split("=", 1)[1]
+        idx += 1
+        continue
+    cli_extra.extend(x for x in arg.split() if x)
+    idx += 1
+try:
+    mem_profile = normalize_memory_profile(mem_profile_raw)
+except ValueError as exc:
+    raise SystemExit(str(exc)) from None
 
 def canonical_key(token):
     k = token.split("=", 1)[0]
@@ -164,6 +187,7 @@ if not attended and os.environ.get("ZIZHAN_ATTENDED_PACKAGE") != "1":
 CMDLINE_ONLY_ZIZHAN = {
     "zizhan_type_url", "zizhan_type_at", "zizhan_key_ms", "zizhan_key_focus",
     "zizhan_bt_vendor", "zizhan_bt_script", "zizhan_bt_transport", "zizhan_bt_oilog", "zizhan_bt_watch",
+    "zizhan_mem_tier",
 }
 has_chosen_args = os.environ.get("ARGS_BLOB", "1") != "0" and b"zizhan-boot-args" in (art / "mach.development.pong").read_bytes()
 moved = []
@@ -192,6 +216,31 @@ cmd = [
     "--cpus", os.environ.get("CPUS", "8"),
     "--identity", os.environ.get("IDENTITY", "ipad7-12"),
 ]
+if mem_profile != "baseline":
+    tier1_loader_env = os.environ.get("ZIZHAN_TIER1_LOADER")
+    if tier1_loader_env:
+        tier1_loader = Path(tier1_loader_env)
+    else:
+        tier1_loader = Path("mac-build/darwinboot24-tier1/DarwinBoot24.efi")
+        loader_sources = (
+            Path("drivers/DarwinBoot24/DarwinBootPkg/Driver/DarwinBoot.c"),
+            Path("drivers/DarwinBoot24/DarwinBootPkg/Driver/ZizhanMemoryReclaim.h"),
+        )
+        need_build = (
+            not tier1_loader.is_file()
+            or b"zizhan-memory-tier1" not in tier1_loader.read_bytes()
+            or any(s.stat().st_mtime > tier1_loader.stat().st_mtime for s in loader_sources if s.is_file())
+        )
+        if need_build:
+            subprocess.run([
+                sys.executable,
+                "scripts/build-darwinboot24-macos.py",
+                "--edk2", str(src / "uefi-zizhan/Mu_Basecore"),
+                "--package", str(src / "UniXNU-pin/package"),
+                "--output-dir", str(src / "work/Pong-DarwinBoot24-tier1"),
+                "--artifact-dir", str(tier1_loader.parent),
+            ], check=True)
+    cmd += ["--memory-profile", mem_profile, "--loader", str(tier1_loader)]
 for tok in args:
     cmd += ["--kernel-arg", tok]
 if amp_ready and (audio_svc > 0 or audio_prm >= 29):

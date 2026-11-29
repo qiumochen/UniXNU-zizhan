@@ -327,13 +327,43 @@ void on_rx(const uint8_t *eth, size_t length) {
 const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx };
 
 // ---- the interface ----
+constexpr unsigned kTxScratchSlots = 4u;
+constexpr size_t kTxScratchBytes = 2000u;
+uint8_t *gTxScratch[kTxScratchSlots] = {};
+volatile uint32_t gTxScratchBusy[kTxScratchSlots] = {};
+
 errno_t if_output(ifnet_t, mbuf_t m) {
   size_t length = mbuf_pkthdr_len(m);
-  if (length >= 14 && length <= 2000) {
-    uint8_t frame[2000]; mbuf_copydata(m, 0, length, frame);
-    note_frame(frame, length, true);
-    if (nw_wifi_tx(frame, length)) log(6, "wifi-net: a frame was dropped (queue full)");
-    else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); pong_wifi_wake();}
+  if (length >= 14 && length <= kTxScratchBytes) {
+    uint8_t *frame = nullptr;
+    int leasedSlot = -1;
+    for (unsigned s = 0; s < kTxScratchSlots; ++s) {
+      if (gTxScratch[s] && __atomic_exchange_n(&gTxScratchBusy[s], 1u, __ATOMIC_ACQ_REL) == 0u) {
+        frame = gTxScratch[s];
+        leasedSlot = int(s);
+        break;
+      }
+    }
+    bool heapFallback = false;
+    if (!frame) {
+      frame = static_cast<uint8_t *>(IOMallocData(kTxScratchBytes));
+      heapFallback = (frame != nullptr);
+    }
+    if (frame) {
+      mbuf_copydata(m, 0, length, frame);
+      note_frame(frame, length, true);
+      if (nw_wifi_tx(frame, length)) {
+        log(6, "wifi-net: a frame was dropped (queue full)");
+      } else {
+        ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0);
+        pong_wifi_wake();
+      }
+      if (leasedSlot >= 0) {
+        __atomic_store_n(&gTxScratchBusy[leasedSlot], 0u, __ATOMIC_RELEASE);
+      } else if (heapFallback) {
+        IOFreeData(frame, kTxScratchBytes);
+      }
+    }
   }
   mbuf_freem(m);
   return 0;
@@ -858,12 +888,20 @@ extern "C" bool pong_wifi_net_has_ipv4(void) {
 // are published only after the real station is ready. RX already drops
 // frames before gIf exists; those buffers remain owned by the station.
 extern "C" bool pong_wifi_net_prepare(void) {
-  if (!gGrp) gGrp = lck_grp_alloc_init("pong-wifi-net", LCK_GRP_ATTR_NULL);
-  if (!gGrp) return false;
-  if (!gLock) gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
-  if (!gLock) return false;
-  if (!gNotifications) gNotifications=thread_call_allocate(deliver_notifications,nullptr);
-  if (!gNotifications) return false;
+  if (!gGrp) { gGrp = lck_grp_alloc_init("pong-wifi-net", LCK_GRP_ATTR_NULL); }
+  if (!gGrp) { return false; }
+  if (!gLock) { gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL); }
+  if (!gLock) { return false; }
+  if (!gNotifications) { gNotifications = thread_call_allocate(deliver_notifications, nullptr); }
+  if (!gNotifications) { return false; }
+  for (unsigned s = 0; s < kTxScratchSlots; ++s) {
+    if (!gTxScratch[s]) {
+      gTxScratch[s] = static_cast<uint8_t *>(IOMallocData(kTxScratchBytes));
+    }
+    if (!gTxScratch[s]) {
+      return false;
+    }
+  }
   nw_wifi_set_events(&gEvents);
   return true;
 }

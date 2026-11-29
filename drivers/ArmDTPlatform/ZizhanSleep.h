@@ -66,6 +66,8 @@ int pong_battery_request_refresh(int slow);
 int pong_battery_gauge_snapshot(int32_t *charge_uah, int32_t *volt_mv, int32_t *curr_ma, uint32_t *cycles);
 int zizhan_audio_sleep_busy(void);
 int zizhan_cam_sleep_busy(void);
+int zizhan_sleep_in_progress(void);
+void pong_gpu_dcvs_wake(void);
 }
 
 namespace zizhan_sleep {
@@ -225,6 +227,9 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
   switch (message) {
   case kIOMessageSystemWillSleep:
     __atomic_store_n(&gSleepInProgress, 1u, __ATOMIC_RELEASE);
+    for (unsigned w = 0u; w < 120u && zizhan_cam_sleep_busy() != 0; ++w) {
+      IOSleep(5);
+    }
     gLidClosedAtSleep = lidClosedNow();
     gSleepEntryCntv = cntvct();
     /* Re-online any user-offlined cores so IOCPUSleepKernel cleanly puts all 7 secondary cores (1..7)
@@ -238,9 +243,13 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     IOLog("ZIZHAN_SLEEP: WILL_SLEEP lid=%s power_key_ready=%d wake_after=%us tick_ms=%u\n",
           gLidClosedAtSleep ? "closed" : "open", pong_buttons_ready(), gWakeAfterS, gTickMs);
     break;
+  case kIOMessageSystemWillNotSleep:
+    __atomic_store_n(&gSleepInProgress, 0u, __ATOMIC_RELEASE);
+    break;
   case kIOMessageSystemWillPowerOn: {
     zizhan_standby_rpmh_sleep(0);
     pong_cpu_policy_set_sleep(0);
+    pong_gpu_dcvs_wake();
     pong_wifi_set_system_sleep(0);
     zizhan_mpss_set_system_sleep(0);
     if (zizhan_sleep_wake_cover_clock(gWakeSource, lidClosedNow())) {
@@ -558,3 +567,7 @@ static void start(IOService *) {
 }
 
 } // namespace zizhan_sleep
+
+extern "C" int zizhan_sleep_in_progress(void) {
+  return __atomic_load_n(&zizhan_sleep::gSleepInProgress, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}

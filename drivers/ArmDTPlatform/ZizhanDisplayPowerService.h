@@ -38,6 +38,7 @@ extern "C" int zizhan_dsi_power_sequence(const uint8_t *dcs,const uint16_t *wait
 extern "C" int pong_backlight_level(uint32_t *level) __attribute__((weak));
 extern "C" int pong_backlight_set(uint32_t level,uint32_t timeout_ms) __attribute__((weak));
 extern "C" void pong_touch_set_paused(int paused) __attribute__((weak));
+extern "C" void pong_gpu_dcvs_wake(void);
 
 namespace zizhan_display_power_service {
 static IOLock *service_lock;
@@ -168,6 +169,7 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
     }
   } else if (cover_muted) {
     cover_muted = 0;
+    pong_gpu_dcvs_wake();
     if (runtime.state.state == ZizhanDisplayStateOn) {
       const int dsi = zizhan_dsi_power_sequence(ZizhanDisplayOnCommands, ZizhanDisplayOnWaits, 2, 1);
       const int bl = (dsi == 0) ? pong_backlight_set(cover_saved_bl, 1000) : -1;
@@ -226,6 +228,9 @@ extern "C" int zizhan_display_power_request(uint32_t count,const uint64_t *in,
   const int result = zizhan_display_power_execute(&runtime, use_ops, nullptr, count, in,
                                                   bytes, uptime_us(), &report);
   if (result == ZizhanDisplayPowerOk) {
+    if (report.target == ZizhanDisplayTargetOn) {
+      pong_gpu_dcvs_wake();
+    }
     if (pong_touch_set_paused) {
       pong_touch_set_paused((cover_muted || report.target == ZizhanDisplayTargetOff) ? 1 : 0);
     }

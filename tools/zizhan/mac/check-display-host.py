@@ -32,6 +32,12 @@ def main():
         subprocess.run([args.cc, "-std=c11", "-pthread", "-Wall", "-Wextra", "-Werror",
                         str(ROOT / "tools/zizhan/tests/dsi-lease.c"), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=10)
+        seqlock = Path(td) / "cover-seqlock"
+        subprocess.run([args.cc, "-std=c11", "-pthread", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-I", str(ROOT / "drivers/PongAdreno"),
+                        str(ROOT / "tools/zizhan/tests/cover-seqlock.c"), "-o", str(seqlock)], check=True)
+        subprocess.run([str(seqlock)], check=True, timeout=15)
 
 
 if __name__ == "__main__":

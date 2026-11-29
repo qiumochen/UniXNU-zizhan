@@ -27,6 +27,9 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *,size
  * native_adreno_disconnect_stats[0]: BOs, [1]: pages). 11-01 g216-g219: a GPU client killed on its memory ledger (SBRendererService) closed
  * with a user PTE of a BO page still live, and the VM's free panicked in pmap_assert_free. */
 IOReturn NativeAdrenoDisconnectPages(const NativeAdrenoPhysicalSpan *,size_t count);
+/* Pooled BOs live inside kernel_pmap's contiguous pool.virt range: disconnect all residual user-space PTEs across tasks
+ * via pmap_disconnect, then restore kernel_pmap's wired mapping (preserving write-combine attributes) before poolGive. */
+IOReturn NativeAdrenoDisconnectPooledPages(void *kernel_va,const NativeAdrenoPhysicalSpan *,size_t count,bool write_combined);
 
 /* Native XNU backing store, not a Metal device or user ABI. No IOMMU mapper,
  * Linux fd/ioctl, hardware address, guessed PA or implicit destructor cleanup.
@@ -43,7 +46,7 @@ class NativeAdrenoMemory final {
     NativeAdrenoPhysicalSpan *spans_=nullptr;
     size_t bytes_=0,span_count_=0,span_capacity_=0;
     uint32_t device_references_=0;
-    bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false;
+    bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false,cpu_mapped_=false;
     size_t pool_offset_=0;
     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
 public:
@@ -77,6 +80,8 @@ public:
     IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget);
     bool imported() const {return imported_!=nullptr;}
     bool pooled() const {return pooled_;}
+    void noteCpuMapped() {cpu_mapped_=true;}
+    bool cpuMapped() const {return cpu_mapped_;}
     /* An import of memory the owner maps read-only (the kernel could pin it for reading only): the GPU may read it, never write it. */
     bool readOnly() const {return read_only_;}
     /* After allocate(), before any device or client mapping: cleans and invalidates the pages and makes every CPU mapping of them

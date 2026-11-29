@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Tier 2.3 (VPU-01): Timeboxed read-only Iris2 VPU (vidc@aa00000, PAS ID 9, video_region 0x85700000)
  * hardware readiness probe, default OFF (zizhan_vpu_probe=1).
- * Queries TZ PAS_IS_SUPPORTED(9) via SMCCC and reads only always-on GCC video branch clocks (0x138000).
+ * Queries TZ PAS_IS_SUPPORTED(9) via SMCCC and reads only always-on APCS clock votes (SM8475 GCC_VIDEO_BCR is 0x00142000).
  * Never maps Stage-2 XPU-protected video_region (0x85700000) or unclocked video_cc/vidc MMIO. */
 #pragma once
 #include <IOKit/IOLib.h>
@@ -9,6 +9,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "QcomScm.h"
+#include "ZizhanVpuPlan.h"
 
 namespace zizhan_vpu_probe {
 

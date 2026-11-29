@@ -73,6 +73,26 @@ static inline void zdbg_sleep_ms(uint32_t ms) {
     (void)nanosleep(&ts, NULL);
 }
 
+static inline uint64_t zdbg_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ull;
+    }
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void zdbg_set_rem_timeout(int fd, uint64_t deadline_ms) {
+    uint64_t now = zdbg_mono_ms();
+    uint64_t rem = (deadline_ms > now) ? (deadline_ms - now) : 1ull;
+    struct timeval tv;
+    tv.tv_sec = (time_t)(rem / 1000ull);
+    tv.tv_usec = (suseconds_t)((rem % 1000ull) * 1000ull);
+    if (tv.tv_sec == 0 && tv.tv_usec < 10000) {
+        tv.tv_usec = 10000;
+    }
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
 static int zdbg_send_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
@@ -215,12 +235,23 @@ static int64_t zdbg_query_i64(const char *query, const char *key, int64_t def_va
     if (!zdbg_query_param(query, key, buf, sizeof(buf)) || buf[0] == '\0') {
         return def_val;
     }
+    errno = 0;
     char *end = NULL;
     long long v = strtoll(buf, &end, 0);
-    if (end == buf || *end != '\0') {
+    if (errno == ERANGE || end == buf || *end != '\0') {
         return def_val;
     }
     return (int64_t)v;
+}
+
+static uint32_t zdbg_clamp_u32(int64_t val, uint32_t lo, uint32_t hi) {
+    if (val < (int64_t)lo) {
+        return lo;
+    }
+    if (val > (int64_t)hi) {
+        return hi;
+    }
+    return (uint32_t)val;
 }
 
 static int zdbg_ascii_strncasecmp(const char *a, const char *b, size_t n) {
@@ -420,13 +451,13 @@ static int zdbg_backend_open_cmd(const char *cmd) {
     return 0;
 #else
     (void)mkdir(ZIZHAN_DBG_CMD_DIR, 0755);
-    int dfd = open(ZIZHAN_DBG_CMD_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int dfd = open(ZIZHAN_DBG_CMD_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0) {
         return errno ? errno : EIO;
     }
     const char *tmp_name = "debug-open-cmd.tmp";
     (void)unlinkat(dfd, tmp_name, 0);
-    int fd = openat(dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    int fd = openat(dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         int e = errno ? errno : EIO;
         close(dfd);
@@ -1140,20 +1171,20 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
                 creq.y0 = y;
                 creq.x1 = x;
                 creq.y1 = y;
-                creq.duration_ms = (uint32_t)zdbg_query_i64(query, "ms", 55);
+                creq.duration_ms = zdbg_clamp_u32(zdbg_query_i64(query, "ms", 55), 10u, 5000u);
             } else {
                 creq.x0 = (int32_t)zdbg_query_i64(query, "x0", 0);
                 creq.y0 = (int32_t)zdbg_query_i64(query, "y0", 0);
                 creq.x1 = (int32_t)zdbg_query_i64(query, "x1", creq.x0);
                 creq.y1 = (int32_t)zdbg_query_i64(query, "y1", creq.y0);
-                creq.duration_ms = (uint32_t)zdbg_query_i64(query, "ms", 200);
-                creq.steps = (uint32_t)zdbg_query_i64(query, "steps", 12);
+                creq.duration_ms = zdbg_clamp_u32(zdbg_query_i64(query, "ms", 200), 20u, 5000u);
+                creq.steps = zdbg_clamp_u32(zdbg_query_i64(query, "steps", 12), 1u, 120u);
             }
         } else if (strcmp(op_s, "key") == 0) {
             char key_s[24] = "";
             (void)zdbg_query_param(query, "name", key_s, sizeof(key_s));
             creq.op = ZIZHAN_DBG_OP_KEY;
-            creq.duration_ms = (uint32_t)zdbg_query_i64(query, "ms", 80);
+            creq.duration_ms = zdbg_clamp_u32(zdbg_query_i64(query, "ms", 80), 10u, 5000u);
             if (strcmp(key_s, "power") == 0) {
                 creq.target = ZIZHAN_DBG_KEY_POWER;
             } else if (strcmp(key_s, "vol_up") == 0 || strcmp(key_s, "volup") == 0) {
@@ -1366,6 +1397,7 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
 
 static void *zdbg_client_worker(void *arg) {
     const int fd = (int)(intptr_t)arg;
+    const uint64_t deadline_ms = zdbg_mono_ms() + 15000ull;
     struct timeval tv;
     tv.tv_sec = 10;
     tv.tv_usec = 0;
@@ -1382,6 +1414,10 @@ static void *zdbg_client_worker(void *arg) {
     size_t used = 0u;
     ssize_t hdr_end = -1;
     while (used + 1u < sizeof(hdr_buf)) {
+        if (zdbg_mono_ms() >= deadline_ms) {
+            break;
+        }
+        zdbg_set_rem_timeout(fd, deadline_ms);
         ssize_t n = recv(fd, hdr_buf + used, sizeof(hdr_buf) - 1u - used, 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) {
@@ -1390,20 +1426,38 @@ static void *zdbg_client_worker(void *arg) {
             break;
         }
         used += (size_t)n;
-        hdr_buf[used] = '\0';
-        const char *sep = strstr(hdr_buf, "\r\n\r\n");
-        if (sep) {
-            hdr_end = (ssize_t)(sep - hdr_buf) + 4;
+        /* Scan raw received bytes for CRLFCRLF before string ops so embedded NUL cannot smuggle headers */
+        for (size_t i = 0u; i + 4u <= used; ++i) {
+            if (hdr_buf[i] == '\r' && hdr_buf[i + 1u] == '\n' &&
+                hdr_buf[i + 2u] == '\r' && hdr_buf[i + 3u] == '\n') {
+                hdr_end = (ssize_t)(i + 4u);
+                break;
+            }
+        }
+        if (hdr_end >= 0) {
             break;
         }
     }
 
     if (hdr_end < 0) {
-        zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_http_header\"}\n");
+        if (used + 1u >= sizeof(hdr_buf)) {
+            zdbg_send_json(fd, 431, "Request Header Fields Too Large", "{\"ok\":false,\"error\":\"headers_too_large\"}\n");
+        } else {
+            zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_http_header\"}\n");
+        }
         close(fd);
         (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
         return NULL;
     }
+    if (memchr(hdr_buf, '\0', (size_t)hdr_end) != NULL) {
+        zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"embedded_nul_in_header\"}\n");
+        close(fd);
+        (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+        return NULL;
+    }
+
+    const uint8_t saved_b0 = (uint8_t)hdr_buf[hdr_end];
+    hdr_buf[hdr_end] = '\0';
 
     char method[16] = "", url[1024] = "";
     {
@@ -1416,14 +1470,24 @@ static void *zdbg_client_worker(void *arg) {
             return NULL;
         }
         size_t mlen = (size_t)(sp1 - hdr_buf);
-        if (mlen >= sizeof(method)) { mlen = sizeof(method) - 1u; }
+        if (mlen == 0u || mlen >= sizeof(method)) {
+            zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_method\"}\n");
+            close(fd);
+            (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+            return NULL;
+        }
         memcpy(method, hdr_buf, mlen);
         method[mlen] = '\0';
 
         const char *u0 = sp1 + 1;
         const char *sp2 = (const char *)memchr(u0, ' ', (size_t)(eol - u0));
         size_t ulen = sp2 ? (size_t)(sp2 - u0) : (size_t)(eol - u0);
-        if (ulen >= sizeof(url)) { ulen = sizeof(url) - 1u; }
+        if (ulen == 0u || ulen >= sizeof(url)) {
+            zdbg_send_json(fd, 414, "URI Too Long", "{\"ok\":false,\"error\":\"uri_too_long\"}\n");
+            close(fd);
+            (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+            return NULL;
+        }
         memcpy(url, u0, ulen);
         url[ulen] = '\0';
     }
@@ -1432,26 +1496,50 @@ static void *zdbg_client_worker(void *arg) {
     const char *qmark = strchr(url, '?');
     if (qmark) {
         size_t plen = (size_t)(qmark - url);
-        if (plen >= sizeof(path)) { plen = sizeof(path) - 1u; }
+        size_t qlen = strlen(qmark + 1);
+        if (plen >= sizeof(path) || qlen >= sizeof(query)) {
+            zdbg_send_json(fd, 414, "URI Too Long", "{\"ok\":false,\"error\":\"uri_too_long\"}\n");
+            close(fd);
+            (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+            return NULL;
+        }
         memcpy(path, url, plen);
         path[plen] = '\0';
-        size_t qlen = strlen(qmark + 1);
-        if (qlen >= sizeof(query)) { qlen = sizeof(query) - 1u; }
         memcpy(query, qmark + 1, qlen);
         query[qlen] = '\0';
     } else {
         size_t plen = strlen(url);
-        if (plen >= sizeof(path)) { plen = sizeof(path) - 1u; }
+        if (plen >= sizeof(path)) {
+            zdbg_send_json(fd, 414, "URI Too Long", "{\"ok\":false,\"error\":\"uri_too_long\"}\n");
+            close(fd);
+            (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+            return NULL;
+        }
         memcpy(path, url, plen);
         path[plen] = '\0';
+    }
+
+    /* Enforce bearer-token authentication BEFORE allocating or reading any Content-Length body */
+    if (!zdbg_check_request_auth(hdr_buf, query)) {
+        zdbg_send_json(fd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}\n");
+        close(fd);
+        (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+        return NULL;
     }
 
     char cl_str[32] = "";
     size_t content_len = 0u;
     if (zdbg_header_value(hdr_buf, "Content-Length", cl_str, sizeof(cl_str))) {
+        if (cl_str[0] == '-' || cl_str[0] == '+') {
+            zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_content_length\"}\n");
+            close(fd);
+            (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+            return NULL;
+        }
+        errno = 0;
         char *end = NULL;
         unsigned long long cl = strtoull(cl_str, &end, 10);
-        if (end == cl_str || *end != '\0') {
+        if (errno == ERANGE || end == cl_str || *end != '\0') {
             zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_content_length\"}\n");
             close(fd);
             (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
@@ -1467,6 +1555,7 @@ static void *zdbg_client_worker(void *arg) {
         content_len = (size_t)cl;
     }
 
+    hdr_buf[hdr_end] = (char)saved_b0;
     uint8_t *body = NULL;
     if (content_len > 0u) {
         body = (uint8_t *)malloc(content_len + 1u);
@@ -1483,6 +1572,13 @@ static void *zdbg_client_worker(void *arg) {
         }
         size_t got = copy0;
         while (got < content_len) {
+            if (zdbg_mono_ms() >= deadline_ms) {
+                free(body);
+                close(fd);
+                (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+                return NULL;
+            }
+            zdbg_set_rem_timeout(fd, deadline_ms);
             ssize_t n = recv(fd, body + got, content_len - got, 0);
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) {
@@ -1521,6 +1617,10 @@ static void *zdbg_accept_loop(void *unused) {
             }
             zdbg_sleep_ms(50u);
             continue;
+        }
+        int cflags = fcntl(cfd, F_GETFD);
+        if (cflags >= 0) {
+            (void)fcntl(cfd, F_SETFD, cflags | FD_CLOEXEC);
         }
         if (__atomic_load_n(&g_zdbg_stop_flag, __ATOMIC_ACQUIRE)) {
             close(cfd);
@@ -1588,7 +1688,13 @@ static void zizhan_debugd_start_backboard(bool user_present, bool allow_notoken,
     if (sysctlbyname("kern.zizhan_dbg_token", g_zdbg_token, &tsz, NULL, 0) == 0 &&
         tsz >= ZIZHAN_DBG_TOKEN_MIN_LEN && tsz <= ZIZHAN_DBG_TOKEN_MAX_LEN) {
         g_zdbg_token[tsz] = '\0';
-        g_zdbg_token_len = strlen(g_zdbg_token);
+        size_t slen = strlen(g_zdbg_token);
+        while (slen > 0u &&
+               (g_zdbg_token[slen - 1u] == '\n' || g_zdbg_token[slen - 1u] == '\r' ||
+                g_zdbg_token[slen - 1u] == ' '  || g_zdbg_token[slen - 1u] == '\t')) {
+            g_zdbg_token[--slen] = '\0';
+        }
+        g_zdbg_token_len = slen;
     } else {
         g_zdbg_token[0] = '\0';
         g_zdbg_token_len = 0u;

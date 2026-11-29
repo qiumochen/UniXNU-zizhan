@@ -272,11 +272,66 @@ static void test_cam04_orientation_bayer_hotpixel_and_denoise(void) {
     free(raw);
 }
 
+static void test_stride_guards_and_rotated_qr_bbox(void) {
+    /* 1. Soft-ISP, sharpness & QR scanner must reject under-sized strides without OOB reads */
+    uint8_t tiny_raw[200];
+    uint8_t tiny_bgra[64 * 64 * 4];
+    char qr_msg[128] = {0};
+    uint16_t qr_box[4] = {0};
+    memset(tiny_raw, 0x55, sizeof(tiny_raw));
+    memset(tiny_bgra, 0xff, sizeof(tiny_bgra));
+
+    assert(zizhan_cam_isp_raw10_to_bgra(tiny_raw, 64u, 64u, 16u, ZIZHAN_BAYER_GRBG, 0, 0,
+                                        64u, 256u, 256u, tiny_bgra, 32u, 32u,
+                                        NULL, NULL, NULL, NULL) == 0u);
+    assert(zizhan_cam_raw10_sharpness(tiny_raw, 64u, 64u, 16u) == 0u);
+    assert(zizhan_qr_scan_bgra(tiny_bgra, 64u, 64u, 32u, qr_msg, sizeof(qr_msg), qr_box) == 0);
+
+    /* 2. Rotate a stamped QR frame by 90, 180 and 270 deg CW:
+     *    scanner must decode AND report a full non-degenerate bounding box (>=120x120),
+     *    never collapsing to 1x1 when TL sits to the right/bottom of BR! */
+    const uint16_t side = 320u;
+    uint8_t *orig = (uint8_t *)malloc((size_t)side * side * 4u);
+    uint8_t *rot  = (uint8_t *)malloc((size_t)side * side * 4u);
+    assert(orig && rot);
+    memset(orig, 220, (size_t)side * side * 4u);
+    zizhan_cam_stamp_test_qr(orig, side, side);
+
+    for (int turns = 1; turns <= 3; ++turns) {
+        for (uint32_t y = 0; y < side; ++y) {
+            for (uint32_t x = 0; x < side; ++x) {
+                uint32_t sx = x, sy = y;
+                if (turns == 1) { /* 90 deg CW */
+                    sx = y;
+                    sy = side - 1u - x;
+                } else if (turns == 2) { /* 180 deg */
+                    sx = side - 1u - x;
+                    sy = side - 1u - y;
+                } else { /* 270 deg CW */
+                    sx = side - 1u - y;
+                    sy = x;
+                }
+                memcpy(rot + (y * side + x) * 4u, orig + (sy * side + sx) * 4u, 4u);
+            }
+        }
+        memset(qr_msg, 0, sizeof(qr_msg));
+        memset(qr_box, 0, sizeof(qr_box));
+        assert(zizhan_qr_scan_bgra(rot, side, side, side * 4u, qr_msg, sizeof(qr_msg), qr_box) == 1);
+        assert(strcmp(qr_msg, "https://unixnu.org/zizhan-qr-ok") == 0);
+        assert(qr_box[2] >= 120u && qr_box[3] >= 120u);
+        assert((uint32_t)qr_box[0] + qr_box[2] <= side);
+        assert((uint32_t)qr_box[1] + qr_box[3] <= side);
+    }
+    free(rot);
+    free(orig);
+}
+
 int main(void) {
     assert(sizeof(ZizhanCamFrameHeader) == 64u);
     test_ae_closed_loop();
     test_awb_and_isp_bgra();
     test_cam04_orientation_bayer_hotpixel_and_denoise();
+    test_stride_guards_and_rotated_qr_bbox();
     puts("PASS avcapture18");
     return 0;
 }

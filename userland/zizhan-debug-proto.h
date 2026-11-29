@@ -169,10 +169,12 @@ static inline int zizhan_dbg_token_eq(const char *expected, size_t exp_len,
     if (exp_len < ZIZHAN_DBG_TOKEN_MIN_LEN || exp_len > ZIZHAN_DBG_TOKEN_MAX_LEN) {
         return 0;
     }
-    uint32_t diff = (uint32_t)(exp_len ^ prov_len);
-    for (size_t i = 0; i < exp_len; ++i) {
+    volatile size_t diff = (exp_len ^ prov_len);
+    for (size_t i = 0; i < ZIZHAN_DBG_TOKEN_MAX_LEN; ++i) {
+        const uint8_t eb = (i < exp_len) ? (uint8_t)expected[i] : 0u;
         const uint8_t pb = (i < prov_len) ? (uint8_t)provided[i] : 0u;
-        diff |= (uint32_t)((uint8_t)expected[i] ^ pb);
+        const size_t mask = (i < exp_len) ? (size_t)0xffu : 0u;
+        diff |= (size_t)(eb ^ pb) & mask;
     }
     return diff == 0u ? 1 : 0;
 }

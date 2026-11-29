@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -108,6 +109,37 @@ def main() -> None:
                     raise AssertionError("Expected HTTP 401 for unauthenticated request")
                 except urllib.error.HTTPError as exc:
                     assert exc.code == 401, exc.code
+
+            def raw_http_status(payload: bytes) -> int:
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+                    s.sendall(payload)
+                    resp = s.recv(1024)
+                first = resp.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                return int(first.split()[1])
+
+            # 3a-adv1: Unauthenticated 4 MiB Content-Length MUST return 401 immediately without waiting for body
+            assert raw_http_status(
+                b"POST /api/reload-ui HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4194304\r\n\r\n"
+            ) == 401
+            # 3a-adv2: Embedded NUL byte inside HTTP headers MUST be rejected with 400
+            assert raw_http_status(
+                b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Evil: a\x00Authorization: Bearer "
+                + token.encode("ascii")
+                + b"\r\n\r\n"
+            ) == 400
+            # 3a-adv3: Oversize URI (>1024 B) MUST return 414 instead of silently truncating query params
+            assert raw_http_status(
+                b"GET /api/status?pad=" + (b"A" * 1100) + b"&token=" + token.encode("ascii") + b" HTTP/1.1\r\n\r\n"
+            ) == 414
+            # 3a-adv4: Negative ms parameter MUST clamp safely and return 200
+            neg_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/input?op=tap&x=10&y=20&ms=-5",
+                data=b"",
+                headers={"Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(neg_req, timeout=3) as neg_resp:
+                assert neg_resp.status == 200
 
             zctl_env = dict(os.environ, ZIZHAN_SRC=str(td_path))
 

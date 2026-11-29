@@ -16,7 +16,7 @@ def main():
                  "scene-orient18.py", "battery-ui18.py", "qmi-loc.py", "cllocation18.py", "cam-isp.py", "zizhan-sleep.py", "ipa-install18.py", "avcapture18.py",
                  "sheng-battmgr.py", "zizhan-haptics.py", "m3-standalone-preflight.py", "zizhan-debugd.py",
                  "panel-program.py", "panel-pool.py", "zc-fence-target.py", "adreno-span-collect.py", "display-owner.py", "dsi-command.py", "dsi-domain.py", "userland-policy-audit.py",
-                 "service-policy.py", "fat.py"):
+                 "service-policy.py", "fat.py", "zizhan-memory-map.py"):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / name)],
                        check=True, timeout=60)
 

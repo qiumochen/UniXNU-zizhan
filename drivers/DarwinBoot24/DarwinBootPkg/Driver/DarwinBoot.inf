@@ -13,6 +13,9 @@
   BootArgs.h
   BootVideo.h
   DiagFont.h
+  WindowSize.h
+  PongAutoReset.h
+  ZizhanMemoryReclaim.h
   Entry.S
 
 [Packages]

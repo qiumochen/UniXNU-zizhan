@@ -23,16 +23,34 @@ Validates:
      non-M3 overlap / 103.5 MiB total DT overlap, plus 0x880000000 M3 collision).
 """
 import copy
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import struct
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "scripts"))
+from pong_adt_contract import audit_adt, parse_adt
+from zizhan_memory_profile import (
+    ZIZHAN_M3_HIGH_GUARD_BASE,
+    ZIZHAN_M3_HIGH_GUARD_BYTES,
+    ZIZHAN_TIER1_VERSION,
+    encode_memory_profile_chosen,
+    normalize_memory_profile,
+)
+
 DTS_PATH = ROOT / "dts/zizhan.dts"
 ZIZHAN_CFG_PATH = ROOT / "configs/zizhan-memory-sm8475.json"
 PONG_CFG_PATH = ROOT / "configs/pong-memory-sm8475.json"
+RECLAIM_C_TEST = ROOT / "tools/zizhan/tests/zizhan-memory-reclaim.c"
+RECLAIM_HDR = ROOT / "drivers/DarwinBoot24/DarwinBootPkg/Driver/ZizhanMemoryReclaim.h"
 
 PAGE_4K = 0x1000
 XNU_PAGE_16K = 0x4000
@@ -521,6 +539,316 @@ class ZizhanMemoryMapTests(unittest.TestCase):
                 "M3 high magic page 0x880000000",
             ],
         )
+
+    def test_baseline_default_adt_byte_identical_and_pong_json_untouched(self):
+        # Default encode_memory_profile_chosen must match configs/pong-memory-sm8475.json byte-for-byte
+        expected_pong_wire = b"".join(
+            struct.pack("<QQ", int(b["base"], 0), int(b["size"], 0))
+            for b in self.pong_cfg["allocatable"]
+        )
+        self.assertEqual(encode_memory_profile_chosen(None, ROOT), [("pong-allocatable-ram", expected_pong_wire)])
+        self.assertEqual(encode_memory_profile_chosen("baseline", ROOT), [("pong-allocatable-ram", expected_pong_wire)])
+
+        # Run make-pong-adt-ipados18.py under deterministic randomness/clock with no flag vs --memory-profile baseline
+        with tempfile.TemporaryDirectory(prefix="zizhan-mem-adt-base-") as td:
+            td_path = Path(td)
+            manifest = td_path / "manifest.json"
+            manifest.write_bytes(
+                json.dumps(
+                    {
+                        "format": "pong-development-boot-manifest-v1",
+                        "apple_personalization": False,
+                        "development_debug": True,
+                        "amfi_only_platform_code": False,
+                        "system_volume_auth_blob_sha256": None,
+                        "kernel_sha384": "0" * 96,
+                        "loader_sha384": "1" * 96,
+                        "board": "Nothing Phone (2) / Pong / SM8475",
+                        "boot_args": "-v keepsyms=1 cpus=1",
+                        "root_volume_uuid": None,
+                        "requested_memory_window_bytes": 0x100000000,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+                + b"\n"
+            )
+            adt_default = td_path / "default.adt"
+            adt_baseline = td_path / "baseline.adt"
+            adt_tier1 = td_path / "tier1.adt"
+            driver_code = (
+                "import os, runpy, sys, time\n"
+                f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+                "os.urandom = lambda n: bytes((i * 17 + 3) & 0xff for i in range(n))\n"
+                "time.time = lambda: 1796000000\n"
+                "sys.argv = sys.argv[1:]\n"
+                f"runpy.run_path({str(ROOT / 'scripts/make-pong-adt-ipados18.py')!r}, run_name='__main__')\n"
+            )
+            common = [
+                str(ROOT / "scripts/make-pong-adt-ipados18.py"),
+                "--cpus",
+                "1",
+                "--dram-size",
+                "0x300000000",
+                "--window-size",
+                "0x100000000",
+                "--development-debug",
+                "--boot-manifest",
+                str(manifest),
+            ]
+            subprocess.run([sys.executable, "-c", driver_code, *common, "--output", str(adt_default)], check=True)
+            subprocess.run(
+                [sys.executable, "-c", driver_code, *common, "--memory-profile", "baseline", "--output", str(adt_baseline)],
+                check=True,
+            )
+            self.assertEqual(adt_default.read_bytes(), adt_baseline.read_bytes())
+            nodes_base = parse_adt(adt_default.read_bytes())
+            self.assertNotIn("zizhan-memory-tier1", nodes_base["/chosen"])
+            self.assertEqual(nodes_base["/chosen"]["pong-allocatable-ram"], expected_pong_wire)
+            audit_res = audit_adt(adt_default.read_bytes(), boot_manifest=manifest.read_bytes())
+            self.assertEqual(audit_res["status"], "PASS")
+            self.assertNotIn("memory_profile", audit_res)
+
+            # Manifest mismatch (Tier 1 ADT requested against baseline manifest) must be refused by make-pong-adt-ipados18.py
+            bad_proc = subprocess.run(
+                [sys.executable, "-c", driver_code, *common, "--memory-profile", "tier1", "--output", str(adt_tier1)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("memory profile disagrees", bad_proc.stderr)
+
+            # Now emit Tier 1 ADT via alias 'tier1' and canonical 'zizhan-tier1' with matching manifest_t1
+            manifest_t1 = td_path / "manifest-t1.json"
+            m_dict = json.loads(manifest.read_text())
+            m_dict["memory_profile"] = "zizhan-tier1"
+            manifest_t1.write_bytes(json.dumps(m_dict, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+            common_t1 = [*common[:-1], str(manifest_t1)]
+            subprocess.run(
+                [sys.executable, "-c", driver_code, *common_t1, "--memory-profile", "tier1", "--output", str(adt_tier1)],
+                check=True,
+            )
+            adt_tier1_canon = td_path / "tier1-canon.adt"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    driver_code,
+                    *common_t1,
+                    "--memory-profile",
+                    "zizhan-tier1",
+                    "--output",
+                    str(adt_tier1_canon),
+                ],
+                check=True,
+            )
+            self.assertEqual(adt_tier1.read_bytes(), adt_tier1_canon.read_bytes())
+            nodes_t1 = parse_adt(adt_tier1.read_bytes())
+            self.assertEqual(
+                struct.unpack("<QQQ", nodes_t1["/chosen"]["zizhan-memory-tier1"]),
+                (ZIZHAN_TIER1_VERSION, ZIZHAN_M3_HIGH_GUARD_BASE, ZIZHAN_M3_HIGH_GUARD_BYTES),
+            )
+            raw_t1_ram = nodes_t1["/chosen"]["pong-allocatable-ram"]
+            t1_spans = [
+                (b, b + sz)
+                for b, sz in (struct.unpack_from("<QQ", raw_t1_ram, off) for off in range(0, len(raw_t1_ram), 16))
+            ]
+            self.assertEqual(
+                t1_spans,
+                [
+                    (0x800000000, 0x830000000),
+                    (0x840000000, 0x880000000),
+                    (0x880010000, 0x900000000),
+                    (0x900000000, 0xA80000000),
+                ],
+            )
+            # Zero overlap against all 39 no-map regions, 3 physical holes, XBL RAMDUMP and all M3 guard windows
+            check_spans_against_zizhan_hazards(t1_spans, self.dts_info, "adt.zizhan-tier1")
+            for m3_slot in self.cfg["excluded"]["m3_dualboot_slots"]:
+                gb = parse_u64(m3_slot["guard_base"])
+                ge = gb + parse_u64(m3_slot["guard_size"])
+                for sb, se in t1_spans:
+                    self.assertFalse(max(sb, gb) < min(se, ge))
+
+            # Direct audit_adt cross-check: Tier 1 ADT paired with baseline manifest fails, matching manifest_t1 passes
+            with self.assertRaisesRegex(ValueError, "DT boot manifest hash|memory profile disagrees"):
+                audit_adt(adt_tier1.read_bytes(), boot_manifest=manifest.read_bytes())
+            t1_audit = audit_adt(adt_tier1.read_bytes(), boot_manifest=manifest_t1.read_bytes())
+            self.assertEqual(t1_audit["memory_profile"], "zizhan-tier1")
+            self.assertEqual(t1_audit["zizhan_tier1"]["bytes"], 9984 * 1024 * 1024 - 0x10000)
+
+        with self.assertRaises(ValueError):
+            normalize_memory_profile("unknown-tier")
+
+    def test_bootimg_packager_stale_loader_rejection_and_ci_boot_ufs_contract(self):
+        # Verify ci_boot_ufs.sh preserves zizhan_mem_tier on cmdline and defaults ZIZHAN_MEM_PROFILE=baseline
+        ci_boot_txt = (ROOT / "tools/zizhan/mac/ci_boot_ufs.sh").read_text()
+        self.assertIn('"ZIZHAN_MEM_PROFILE", "baseline"', ci_boot_txt)
+        self.assertIn('"zizhan_mem_tier"', ci_boot_txt)
+        self.assertIn("mac-build/darwinboot24-tier1/DarwinBoot24.efi", ci_boot_txt)
+
+        # Verify build-ipados18-bootimg-local.py refuses a stale loader lacking zizhan-memory-tier1
+        with tempfile.TemporaryDirectory(prefix="zizhan-bootimg-tier1-") as td:
+            td_path = Path(td)
+            fake_kernel = td_path / "kernel.macho"
+            fake_kernel.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 4092)
+            fake_sha = hashlib.sha256(fake_kernel.read_bytes()).hexdigest()
+            fake_result = td_path / "PONG_BUILD_RESULT.json"
+            fake_result.write_text(
+                json.dumps(
+                    {
+                        "build_complete": True,
+                        "machine_config": "PONG",
+                        "kernel": {"bytes": 4096, "sha256": fake_sha},
+                        "unstripped_kernel": {"raspberry_pi_hardware_symbols": []},
+                    }
+                )
+            )
+            stale_loader = td_path / "stale-DarwinBoot24.efi"
+            stale_loader.write_bytes(b"MZ" + b"\x00" * 256 + b"pong-allocatable-ram\x00")
+            template = td_path / "template.img"
+            hdr = bytearray(4096)
+            hdr[:8] = b"ANDROID!"
+            struct.pack_into("<2I", hdr, 8, 4096, 4096)
+            struct.pack_into("<I", hdr, 20, 1584)
+            struct.pack_into("<I", hdr, 40, 4)
+            template.write_bytes(bytes(hdr) + b"\x11" * 4096 + b"\x22" * 4096 + bytes(4096))
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/build-ipados18-bootimg-local.py"),
+                    "--kernel",
+                    str(fake_kernel),
+                    "--result",
+                    str(fake_result),
+                    "--loader",
+                    str(stale_loader),
+                    "--template",
+                    str(template),
+                    "--output-dir",
+                    str(td_path / "out-stale"),
+                    "--memory-profile",
+                    "zizhan-tier1",
+                    "--development-debug",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("zizhan-memory-tier1", proc.stderr)
+
+            if shutil.which("mformat") and shutil.which("mcopy"):
+                tier1_loader = td_path / "tier1-DarwinBoot24.efi"
+                tier1_loader.write_bytes(b"MZ" + b"\x00" * 256 + b"pong-allocatable-ram\x00zizhan-memory-tier1\x00")
+                out_ok = td_path / "out-tier1"
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "scripts/build-ipados18-bootimg-local.py"),
+                        "--kernel",
+                        str(fake_kernel),
+                        "--result",
+                        str(fake_result),
+                        "--loader",
+                        str(tier1_loader),
+                        "--template",
+                        str(template),
+                        "--output-dir",
+                        str(out_ok),
+                        "--memory-profile",
+                        "zizhan-tier1",
+                        "--development-debug",
+                    ],
+                    check=True,
+                )
+                build_meta = json.loads((out_ok / "build.json").read_text())
+                self.assertEqual(build_meta["memory_profile"], "zizhan-tier1")
+                self.assertEqual(build_meta["adt_audit"]["memory_profile"], "zizhan-tier1")
+
+    def test_c_reclaim_header_asan_ubsan_and_mkernel(self):
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        self.assertIsNotNone(cc, "C compiler required for ZizhanMemoryReclaim.h ASan/UBSan test")
+        with tempfile.TemporaryDirectory(prefix="zizhan-mem-reclaim-c-") as td:
+            exe = Path(td) / "zizhan-memory-reclaim"
+            subprocess.run(
+                [
+                    cc,
+                    "-std=c11",
+                    "-O2",
+                    "-g",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fsanitize=address,undefined",
+                    "-fno-omit-frame-pointer",
+                    str(RECLAIM_C_TEST),
+                    "-o",
+                    str(exe),
+                ],
+                check=True,
+            )
+            env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
+            out = subprocess.check_output([str(exe)], text=True, env=env).strip()
+            self.assertIn("PASS zizhan-memory-reclaim", out)
+
+            if sys.platform == "darwin" and shutil.which("xcrun"):
+                sdk_res = subprocess.run(
+                    ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
+                    capture_output=True,
+                    text=True,
+                )
+                if sdk_res.returncode == 0 and sdk_res.stdout.strip():
+                    sdk = sdk_res.stdout.strip()
+                    common_flags = [
+                        "-target",
+                        "arm64-apple-ios18.0",
+                        "-isysroot",
+                        sdk,
+                        "-mkernel",
+                        "-ffreestanding",
+                        "-fno-builtin",
+                        "-fno-stack-protector",
+                        "-mgeneral-regs-only",
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        f"-I{ROOT / 'drivers/DarwinBoot24/DarwinBootPkg/Driver'}",
+                    ]
+                    anchor = (
+                        '#include "ZizhanMemoryReclaim.h"\n'
+                        "int zizhan_tier1_mkernel_anchor(const char *cmd);\n"
+                        "int zizhan_tier1_mkernel_anchor(const char *cmd) {\n"
+                        "    struct zizhan_ram_bank b = { 0x880200000ULL, 0x100000000ULL };\n"
+                        "    uint64_t cnt = 1U;\n"
+                        "    return zizhan_tier1_cmdline_enabled(cmd) + (int)zizhan_reclaim_post_exit_ram("
+                        "0, 0, 0, 0, 0, 0, 0, 0, 0, &b, &cnt, 0, 0, 0, 0, 0);\n"
+                        "}\n"
+                    )
+                    c_tu = Path(td) / "mkernel_tier1.c"
+                    cpp_tu = Path(td) / "mkernel_tier1.cpp"
+                    c_tu.write_text(anchor)
+                    cpp_tu.write_text(anchor)
+                    subprocess.run(
+                        ["xcrun", "clang", "-std=c11", *common_flags, "-c", str(c_tu), "-o", str(Path(td) / "c.o")],
+                        check=True,
+                    )
+                    subprocess.run(
+                        [
+                            "xcrun",
+                            "clang++",
+                            "-std=gnu++17",
+                            "-fno-exceptions",
+                            "-fno-rtti",
+                            *common_flags,
+                            "-c",
+                            str(cpp_tu),
+                            "-o",
+                            str(Path(td) / "cpp.o"),
+                        ],
+                        check=True,
+                    )
 
 
 if __name__ == "__main__":

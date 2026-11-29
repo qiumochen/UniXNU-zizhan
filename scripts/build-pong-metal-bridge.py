@@ -41,6 +41,7 @@ optimizations=[
  ('0018-data-a-live-tracker-key-map.patch','tracker.rs','inside: KeyMap<Class<K>, Vec<Entry>>'),
  ('0019-data-a-live-two-plane-shadow-as-it-lies.patch','texture/surface_two_planes.rs','Device::runtime_owner'),
  ('0021-zizhan-keep-two-empty-blocks.patch','memory.rs','KEPT_EMPTY_BLOCKS'),
+ ('0022-zizhan-compact-descriptor-pool.patch','descriptor_arena.rs','MOST_DESCRIPTORS: u64 = 1 << 14'),
 ]
 for patch,source,marker in optimizations:
     text=(a.translator/'crates/metal2vulkan-runtime/src'/source).read_text()

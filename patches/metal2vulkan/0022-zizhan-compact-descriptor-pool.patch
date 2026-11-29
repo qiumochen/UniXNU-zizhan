@@ -1,0 +1,76 @@
+diff --git a/crates/metal2vulkan-runtime/src/descriptor_arena.rs b/crates/metal2vulkan-runtime/src/descriptor_arena.rs
+index f54f31d..9eb7dca 100644
+--- a/crates/metal2vulkan-runtime/src/descriptor_arena.rs
++++ b/crates/metal2vulkan-runtime/src/descriptor_arena.rs
+@@ -31,10 +31,10 @@ use ash::vk;
+ pub(super) const FIRST: u32 = 16;
+ 
+ /// The most sets a pool is opened for.
+-pub(super) const MOST: u32 = 1024;
++pub(super) const MOST: u32 = 256;
+ 
+ /// The most descriptors a pool is opened for, unless one set needs more.
+-pub(super) const MOST_DESCRIPTORS: u64 = 1 << 16;
++pub(super) const MOST_DESCRIPTORS: u64 = 1 << 14;
+ 
+ /// What one set of a layout takes from a pool: its descriptors by type (each binding's whole
+ /// count) and the pool flags its layout needs.
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 78b13b7..c6c47bc 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -711,7 +711,10 @@ impl Memory {
+             (index < properties.memory_heap_count as usize)
+                 .then(|| properties.memory_heaps[index].size)
+         }).filter(|size| *size != 0).min().unwrap_or(BLOCK_BYTES * 16);
+-        let pooled_bytes = BLOCK_BYTES.min((heap_bytes / 16).max(4096));
++        // zizhan U-02: compact pooled slabs to 4 MiB on scoped <=256 MiB client apertures while
++        // preserving backboardd's 64 MiB compositor pools (KEPT_EMPTY_BLOCKS = 2) on 2 GiB heaps.
++        let cap_bytes = if heap_bytes <= (256 << 20) { 4 << 20 } else { BLOCK_BYTES };
++        let pooled_bytes = cap_bytes.min((heap_bytes / 16).max(4096));
+         Memory {
+             pools: (types.iter().chain(&types))
+                 .map(|_| Pool::default())
+diff --git a/crates/metal2vulkan-runtime/src/spares.rs b/crates/metal2vulkan-runtime/src/spares.rs
+index 39ac4d8..581a154 100644
+--- a/crates/metal2vulkan-runtime/src/spares.rs
++++ b/crates/metal2vulkan-runtime/src/spares.rs
+@@ -44,10 +44,10 @@ use std::collections::VecDeque;
+ use std::sync::Mutex;
+ 
+ /// The most spare descriptor pools a device keeps.
+-pub(super) const DESCRIPTOR_POOLS: usize = 32;
++pub(super) const DESCRIPTOR_POOLS: usize = 16;
+ 
+ /// The most descriptors the spare descriptor pools hold together.
+-pub(super) const DESCRIPTORS: u64 = 1 << 18;
++pub(super) const DESCRIPTORS: u64 = 1 << 16;
+ 
+ /// The index of `level`'s list in a [`CommandPool`]: primary 0, secondary 1.
+ fn level_index(level: vk::CommandBufferLevel) -> usize {
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 0af8abe..ae92ad7 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1698;
++pub const SEMANTICS_VERSION: u32 = 1699;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/memory/handles.rs b/crates/metal2vulkan/src/memory/handles.rs
+index f204e28..8b186b9 100644
+--- a/crates/metal2vulkan/src/memory/handles.rs
++++ b/crates/metal2vulkan/src/memory/handles.rs
+@@ -438,7 +438,7 @@ const _: () = assert!(
+ );
+ 
+ /// Unrolled steps of the handle-table search.
+-pub const SEARCH_STEPS: u32 = 16;
++pub const SEARCH_STEPS: u32 = 14;
+ /// The most entries (the null entry included) the search covers.
+ pub const TABLE_CAPACITY: u32 = 1 << SEARCH_STEPS;
+ 

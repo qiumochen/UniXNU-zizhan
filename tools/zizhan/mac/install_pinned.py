@@ -98,7 +98,8 @@ def main():
         ext = extents(a.file)
     else:
         if not su(f'ls {a.spacer} 2>/dev/null', check=False).strip():
-            print(su(f'{PIN} create {a.spacer} {a.spacer_gib << 30} | head -1'))
+            spacer_bytes = a.spacer_gib << 30
+            print(su(f'({PIN} create --allow-fragmented {a.spacer} {spacer_bytes} || {PIN} create {a.spacer} {spacer_bytes}) | head -1'))
         out = su(f'{PIN} create {a.file} {file_bytes}')
         if out.startswith('ERR'):
             raise SystemExit(out)

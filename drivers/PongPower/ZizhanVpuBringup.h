@@ -903,6 +903,7 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   const uint32_t sidMask = exids ? 0xffffu : ((1u << ((id0 >> 9) & 15u)) - 1u);
   unsigned groups = id0 & 255u;
   unsigned banks = id1 & 255u;
+  const unsigned s2Banks = (id1 >> 16) & 255u;
   if (groups > 120u) {
     groups = 120u;
   }
@@ -910,7 +911,8 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
     banks = 78u;
   }
   rt->smmuPages = 1u << (((id1 >> 28) & 7u) + 1u);
-  if (groups == 0u || banks < 4u || (rt->smmuPages + banks) * 4096u > ZIZHAN_VPU_APPS_SMMU_SIZE) {
+  if (groups == 0u || banks < 4u || s2Banks >= banks ||
+      (rt->smmuPages + banks) * 4096u > ZIZHAN_VPU_APPS_SMMU_SIZE) {
     (void)opSmmuUnmapQueues(rt);
     return -1;
   }
@@ -926,7 +928,7 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
       freeSlot = i;
       continue;
     }
-    if ((s2cr & 255u) < 128u) {
+    if (((s2cr >> 16) & 3u) == 0u && (s2cr & 255u) < 128u) {
       usedBanks[s2cr & 255u] = true;
     }
     const uint32_t entryMask = (smr >> 16) & (exids ? 0xffffu : 0x7fffu);
@@ -942,23 +944,29 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   }
 
   unsigned chosenBank = 0xffffffffu;
-  for (unsigned offTop = 0u; offTop < banks - 1u && offTop < 32u; ++offTop) {
+  uint32_t chosenInitSctlr = 0u;
+  const unsigned maxBankScan = banks - s2Banks;
+  for (unsigned offTop = 0u; offTop < maxBankScan && offTop < 32u; ++offTop) {
     const unsigned b = banks - 1u - offTop;
-    if (b >= 128u || usedBanks[b]) {
+    if (b < s2Banks || b >= 128u || usedBanks[b]) {
       continue;
     }
     const size_t cb = static_cast<size_t>(rt->smmuPages + b) * 4096u;
-    if (rt->smmuWin.r32(cb) != 0u) {
+    const uint32_t sctlr = rt->smmuWin.r32(cb);
+    if (sctlr == 0xffffffffu || (sctlr & 1u) != 0u) {
       continue;
     }
     chosenBank = b;
+    chosenInitSctlr = sctlr;
     break;
   }
   if (chosenBank == 0xffffffffu) {
-    IOLog("ZIZHAN_VPU_PROBE2: SMMU no free context bank\n");
+    IOLog("ZIZHAN_VPU_PROBE2: SMMU no free context bank banks=%u s2=%u\n", banks, s2Banks);
     (void)opSmmuUnmapQueues(rt);
     return -1;
   }
+  IOLog("ZIZHAN_VPU_PROBE2: SMMU picked bank=%u slot=%u init_sctlr=0x%x\n",
+        chosenBank, freeSlot, chosenInitSctlr);
 
   for (unsigned b = 0u; b < banks; ++b) {
     if (b == chosenBank) {

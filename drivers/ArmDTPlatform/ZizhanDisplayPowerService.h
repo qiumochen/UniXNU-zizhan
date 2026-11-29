@@ -38,6 +38,8 @@ extern "C" int zizhan_dsi_power_sequence(const uint8_t *dcs,const uint16_t *wait
 extern "C" int pong_backlight_level(uint32_t *level) __attribute__((weak));
 extern "C" int pong_backlight_set(uint32_t level,uint32_t timeout_ms) __attribute__((weak));
 extern "C" void pong_touch_set_paused(int paused) __attribute__((weak));
+extern "C" int zizhan_outer_lid_closed(void) __attribute__((weak));
+extern "C" uint32_t zizhan_outer_fold_mode(void) __attribute__((weak));
 
 namespace zizhan_display_power_service {
 static IOLock *service_lock;
@@ -218,6 +220,20 @@ extern "C" int zizhan_display_power_request(uint32_t count,const uint64_t *in,
   if (!runtime_ready) {
     zizhan_display_power_runtime_init(&runtime);
     runtime_ready = 1;
+  }
+  const bool want_on_folded = !cover_muted &&
+                              runtime.state.state == ZizhanDisplayStateOff &&
+                              count == 1u && bytes == sizeof(uint64_t) && in != nullptr && in[0] != 0u &&
+                              zizhan_outer_lid_closed && zizhan_outer_lid_closed() != 0 &&
+                              (!zizhan_outer_fold_mode || zizhan_outer_fold_mode() != 0u);
+  if (want_on_folded) {
+    cover_saved_bl = runtime.saved_level ? runtime.saved_level : 307u;
+    cover_muted = 1;
+    if (pong_touch_set_paused) {
+      pong_touch_set_paused(1);
+    }
+    IOLog("ZIZHAN_DISPLAY_POWER: cover-mute AUTO target=off reason=folded-wake saved=%u\n",
+          (unsigned)cover_saved_bl);
   }
   const ZizhanDisplayPowerOps phys_ops = {backlight_get, backlight_set, dsi_sequence};
   const ZizhanDisplayPowerOps muted_ops = {cover_bl_get, cover_bl_set, cover_dsi_noop};

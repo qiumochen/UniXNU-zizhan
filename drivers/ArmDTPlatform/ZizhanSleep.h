@@ -238,20 +238,32 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     IOLog("ZIZHAN_SLEEP: WILL_SLEEP lid=%s power_key_ready=%d wake_after=%us tick_ms=%u\n",
           gLidClosedAtSleep ? "closed" : "open", pong_buttons_ready(), gWakeAfterS, gTickMs);
     break;
+  case kIOMessageSystemWillNotSleep: {
+    const uint32_t wasSleeping = __atomic_exchange_n(&gSleepInProgress, 0u, __ATOMIC_ACQ_REL);
+    zizhan_standby_rpmh_sleep(0);
+    pong_cpu_policy_set_sleep(0);
+    pong_wifi_set_system_sleep(0);
+    zizhan_mpss_set_system_sleep(0);
+    zizhan_outer_panel_sleep(0);
+    zizhan_cpu_offline::finish_system_wake();
+    IOLog("ZIZHAN_SLEEP: WILL_NOT_SLEEP rollback=%u lid=%s\n",
+          wasSleeping, lidClosedNow() ? "closed" : "open");
+    break;
+  }
   case kIOMessageSystemWillPowerOn: {
     zizhan_standby_rpmh_sleep(0);
     pong_cpu_policy_set_sleep(0);
     pong_wifi_set_system_sleep(0);
     zizhan_mpss_set_system_sleep(0);
-    if (zizhan_sleep_wake_cover_clock(gWakeSource, lidClosedNow())) {
+    const int lidNow = lidClosedNow() ? 1 : 0;
+    if (zizhan_sleep_wake_cover_clock(gWakeSource, lidNow)) {
       zizhan_outer_wake_to_clock();
     } else {
       zizhan_outer_panel_sleep(0);
     }
     const char *why = zizhan_sleep_wake_name(armcpu_sleep_stats.last_reason, gWakeSource);
-    const int userWake = (gWakeSource == ZizhanWakePower ||
-                          (gWakeSource == ZizhanWakeLid && !lidClosedNow()) ||
-                          (armcpu_sleep_stats.last_reason == 2u && gWakeLightDisplay)) ? 1 : 0;
+    const int userWake = zizhan_sleep_claim_user_wake(
+        gWakeSource, armcpu_sleep_stats.last_reason, lidNow, gWakeLightDisplay ? 1 : 0);
     zizhan_pmrd_claim_wake(why, userWake);
     break;
   }
@@ -266,8 +278,10 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
           armcpu_sleep_stats.spurious, armcpu_sleep_stats.masked, armcpu_sleep_stats.cpu_off_failures);
     __atomic_fetch_add(&gWakeCompletedCount, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&gSleepInProgress, 0u, __ATOMIC_RELEASE);
-    const bool wantLight = ((gWakeSource == ZizhanWakePower && !lidClosedNow()) ||
-                            (gWakeSource == ZizhanWakeLid && !lidClosedNow()) ||
+    const bool closedNow = lidClosedNow();
+    const bool wantLight = !closedNow &&
+                           (gWakeSource == ZizhanWakePower ||
+                            gWakeSource == ZizhanWakeLid ||
                             (armcpu_sleep_stats.last_reason == 2u && gWakeLightDisplay && !gAbWindowS && !gCycles));
     if (wantLight) {
       thread_t th = THREAD_NULL;

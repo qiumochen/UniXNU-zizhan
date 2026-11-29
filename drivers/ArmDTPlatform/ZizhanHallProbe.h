@@ -223,8 +223,9 @@ static void worker(void *arg, wait_result_t) {
             }
           }
         } else {
-          if (!update.stable && desktop) {
-            /* If the user double-tapped from Cover Clock into Cover Desktop while folded, unmute the inner OLED first. */
+          if (!update.stable) {
+            /* Always unmute the inner OLED and clear cover scanout redirect on unfold, even if
+             * unfolded from folded cold-boot Baseline before the first zero-copy desktop frame. */
             if (zizhan_outer_fold_show) {
               zizhan_outer_fold_show(0);
               outer_refresh_ns = when;
@@ -241,8 +242,8 @@ static void worker(void *arg, wait_result_t) {
                                       : zizhan_lid::Action::None;
           IOLog("ZIZHAN_LID: %s lid=%s display=%d desktop=%u presses=%u skips=%u\n", zizhan_lid::name(action),
                 update.stable ? "closed" : "open", eff_display, desktop ? 1u : 0u, presses, skips);
-          if ((update.stable || !desktop) && zizhan_outer_fold_show) {
-            zizhan_outer_fold_show(update.stable ? 1 : 0);
+          if (update.stable && zizhan_outer_fold_show) {
+            zizhan_outer_fold_show(1);
             outer_refresh_ns = when;
           }
           if (action == zizhan_lid::Action::PressSleep || action == zizhan_lid::Action::PressWake) {

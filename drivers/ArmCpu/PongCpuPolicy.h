@@ -36,7 +36,7 @@ struct Domain {
     unsigned first,count,cap_khz;
     IOMemoryMap *map=nullptr;
     volatile uint32_t *regs=nullptr,*pdmem=nullptr;
-    unsigned khz[40]{},levels=0,down=0;
+    unsigned khz[40]{},levels=0,down=0,sleep_row=0;
     bool live=false;
 };
 /* Caps: the highest row of each domain's hardware LUT that Android's cpufreq lists as a normal (non-boost) frequency on this
@@ -46,6 +46,7 @@ struct Domain {
 static Domain domains[]={{0,4,2016000},{4,3,2745600},{7,1,2995200}};
 static Domain l3{0,0,0};
 static IOMemoryMap *pdmem_map;
+static IOLock *gPolicyLock;
 static volatile uint32_t gSleepFloor;
 static unsigned gL3Mode = 1;
 static unsigned thermalLevel()
@@ -79,6 +80,18 @@ static bool prepareL3()
     IOLog("Pong CPU: L3 enable %u LUT=%u %u-%u kHz, boot vote %u\n",l3.regs[0]&1,l3.levels,l3.khz[0],l3.cap_khz,l3.regs[0x90/4]);
     l3.live=(l3.regs[0]&1)!=0;
     return l3.live;
+}
+static void lockPolicy()
+{
+    if(gPolicyLock) {
+        IOLockLock(gPolicyLock);
+    }
+}
+static void unlockPolicy()
+{
+    if(gPolicyLock) {
+        IOLockUnlock(gPolicyLock);
+    }
 }
 static void voteL3(unsigned level)
 {
@@ -239,9 +252,19 @@ static void worker(void *,wait_result_t)
             const uint64_t at=mach_absolute_time();
             if(at>=boostUntil) {
                 ++boosts;
-                for(auto &d:domains)if(d.live)setTop(d);
-                if(l3Mode==2 && !thermalLevel())voteL3(l3.levels-1);
-                __asm__ volatile("dsb oshst":::"memory");
+                lockPolicy();
+                if(!__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
+                    for(auto &d:domains) {
+                        if(d.live) {
+                            setTop(d);
+                        }
+                    }
+                    if(l3Mode==2 && !thermalLevel()) {
+                        voteL3(l3.levels-1);
+                    }
+                    __asm__ volatile("dsb oshst":::"memory");
+                }
+                unlockPolicy();
             }
             boostUntil=at+boostTicks;
         }
@@ -317,8 +340,13 @@ static void worker(void *,wait_result_t)
             d.down=0;
             // Voltage and thermal ceilings remain firmware-controlled.
             // Request only real, non-boost LUT indices through perf-lock.
-            *d.pdmem=selected;d.regs[0x320/4]=selected;
-            __asm__ volatile("dsb oshst":::"memory");
+            lockPolicy();
+            if(!__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
+                *d.pdmem=selected;
+                d.regs[0x320/4]=selected;
+                __asm__ volatile("dsb oshst":::"memory");
+            }
+            unlockPolicy();
         }
         if(thermalLevelNow!=lastThermal) {
             lastThermal=thermalLevelNow;
@@ -332,45 +360,112 @@ static void worker(void *,wait_result_t)
             IOLog("Pong CPU: thermal level %u state %u/%u/%u MHz selected %u/%u/%u MHz\n",
                 thermalLevelNow,state[0],state[1],state[2],selected[0],selected[1],selected[2]);
         }
-        if(l3Mode==1 && l3Thermal && !thermalNow)voteL3(l3.levels-1);
-        if((l3Mode==2 || (l3Mode==1 && thermalNow)) && l3.live) {
-            uint64_t want=l3.cap_khz;
-            if(!boosted || thermalNow) {
-                unsigned share=0;   /* per mille of its cap, fastest domain */
-                for(auto &d:domains)if(d.live) {
-                    const unsigned current=d.regs[0x320/4];
-                    const unsigned khz=current<d.levels && d.khz[current]?d.khz[current]:d.cap_khz;
-                    const unsigned s=unsigned(uint64_t(khz)*1000/d.cap_khz);if(s>share)share=s;
-                }
-                want=uint64_t(l3.cap_khz)*share/1000;
+        lockPolicy();
+        if(!__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
+            if(l3Mode==1 && l3Thermal && !thermalNow) {
+                voteL3(l3.levels-1);
             }
-            unsigned level=l3.levels-1;
-            for(unsigned i=0;i<l3.levels;++i)if(l3.khz[i]>=want){level=i;break;}
-            voteL3(level);
+            if((l3Mode==2 || (l3Mode==1 && thermalNow)) && l3.live) {
+                uint64_t want=l3.cap_khz;
+                if(!boosted || thermalNow) {
+                    unsigned share=0;   /* per mille of its cap, fastest domain */
+                    for(auto &d:domains) {
+                        if(d.live) {
+                            const unsigned current=d.regs[0x320/4];
+                            const unsigned khz=current<d.levels && d.khz[current]?d.khz[current]:d.cap_khz;
+                            const unsigned s=unsigned(uint64_t(khz)*1000/d.cap_khz);
+                            if(s>share) {
+                                share=s;
+                            }
+                        }
+                    }
+                    want=uint64_t(l3.cap_khz)*share/1000;
+                }
+                unsigned level=l3.levels-1;
+                for(unsigned i=0;i<l3.levels;++i) {
+                    if(l3.khz[i]>=want) {
+                        level=i;
+                        break;
+                    }
+                }
+                voteL3(level);
+            }
         }
+        unlockPolicy();
         l3Thermal=thermalNow;
     }
 }
 static void start()
 {
     unsigned enabled=1;PE_parse_boot_argn("pong_cpu_policy",&enabled,sizeof enabled);
-    if(!enabled)return;
+    if(!enabled) {
+        return;
+    }
+    if(!gPolicyLock) {
+        gPolicyLock=IOLockAlloc();
+    }
     thread_t thread=THREAD_NULL;
     kern_return_t result=kernel_thread_start(worker,nullptr,&thread);
-    if(result==KERN_SUCCESS)thread_deallocate(thread);
-    else IOLog("Pong CPU: optional EPSS worker unavailable %d\n",result);
+    if(result==KERN_SUCCESS) {
+        thread_deallocate(thread);
+    } else {
+        IOLog("Pong CPU: optional EPSS worker unavailable %d\n",result);
+    }
 }
 }
 extern "C" void pong_cpu_policy_set_sleep(int asleep)
 {
     using namespace PongCpuPolicy;
-    if(asleep) {
-        __atomic_store_n(&gSleepFloor,1u,__ATOMIC_RELEASE);
-        for(auto &d:domains)if(d.live)setFloor(d);
-        if(l3.live)voteL3(0u);
-        __asm__ volatile("dsb oshst":::"memory");
-    } else {
-        if(gL3Mode==1 && l3.live && l3.levels>0)voteL3(l3.levels-1);
-        __atomic_store_n(&gSleepFloor,0u,__ATOMIC_RELEASE);
+    if(!gPolicyLock) {
+        gPolicyLock=IOLockAlloc();
     }
+    lockPolicy();
+    if(asleep) {
+        if(!__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gSleepFloor,1u,__ATOMIC_RELEASE);
+            for(auto &d:domains) {
+                if(d.live) {
+                    const unsigned cur=d.regs[0x320/4];
+                    d.sleep_row=cur<d.levels?cur:0u;
+                    setFloor(d);
+                }
+            }
+            if(l3.live) {
+                const unsigned cur=l3.regs[0x90/4];
+                l3.sleep_row=cur<l3.levels?cur:0u;
+                voteL3(0u);
+            }
+            __asm__ volatile("dsb oshst":::"memory");
+        }
+    } else {
+        if(__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
+            const unsigned thermNow=thermalLevel();
+            for(auto &d:domains) {
+                if(d.live) {
+                    const unsigned thermal=thermalCapKhz(d,thermNow);
+                    unsigned maxRow=0u;
+                    for(unsigned i=0;i<d.levels;++i) {
+                        if(d.khz[i] && d.khz[i]<=d.cap_khz && (!thermal || d.khz[i]<=thermal)) {
+                            maxRow=i;
+                        }
+                    }
+                    const unsigned target=d.sleep_row<maxRow?d.sleep_row:maxRow;
+                    if(target<d.levels && d.regs[0x320/4]!=target) {
+                        *d.pdmem=target;
+                        d.regs[0x320/4]=target;
+                    }
+                    d.down=0;
+                }
+            }
+            if(l3.live && l3.levels>0) {
+                const unsigned wantRow=(gL3Mode==1 && !thermNow)
+                    ? (l3.levels-1u)
+                    : (l3.sleep_row<l3.levels ? l3.sleep_row : (l3.levels-1u));
+                voteL3(wantRow);
+            }
+            __asm__ volatile("dsb oshst":::"memory");
+            __atomic_store_n(&gSleepFloor,0u,__ATOMIC_RELEASE);
+        }
+    }
+    unlockPolicy();
 }

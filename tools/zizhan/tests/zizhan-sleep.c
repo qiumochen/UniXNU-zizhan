@@ -143,6 +143,38 @@ static void test_zizhan_sleep_plan(void)
     assert(zizhan_sleep_wake_cover_clock(ZizhanWakePower, 0) == 0);
     assert(zizhan_sleep_wake_cover_clock(ZizhanWakeLid, 1) == 0);
 
+    /* K-P1-05 regression: waking while folded (lid_closed_now == 1) MUST NEVER claim userWake=1
+     * on IOPMrootDomain, otherwise IODisplayWrangler lights the inner 8.02" DSI0 OLED inside the fold! */
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakePower, 1u, 1, 1) == 0);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeLid, 1u, 1, 1) == 0);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeNone, 2u, 1, 1) == 0);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakePower, 1u, 0, 0) == 1);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeLid, 1u, 0, 0) == 1);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeNone, 2u, 0, 1) == 1);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeNone, 2u, 0, 0) == 0);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeDeadline, 1u, 0, 1) == 0);
+
+    /* K-P0-03 regression: negative Mach kern_return_t (-536870212) across 16 iterations into a 64-byte
+     * stack buffer must never wrap sizeof(buf) - k or write past buf[63] under ASan/UBSan. */
+    {
+        char buf[64] = "";
+        unsigned k = 0u;
+        assert(buf[0] == '\0');
+        for (unsigned cpu = 2u; cpu < 18u; ++cpu) {
+            if (k + 1u < (unsigned)sizeof(buf)) {
+                k = zizhan_snprintf_advance(
+                    k, (unsigned)sizeof(buf),
+                    snprintf(buf + k, sizeof(buf) - k, " %u:%d", cpu, -536870212));
+            }
+            assert(k < (unsigned)sizeof(buf));
+        }
+        assert(k == (unsigned)(sizeof(buf) - 1u));
+        assert(buf[sizeof(buf) - 1u] == '\0');
+        assert(strlen(buf) == sizeof(buf) - 1u);
+        assert(zizhan_snprintf_advance(10u, 64u, -1) == 10u);
+        assert(zizhan_snprintf_advance(0u, 0u, 5) == 0u);
+    }
+
     /* CRITICAL-1 safety regression: waking from <1W deep sleep with physical power button held >= 3000 ms
      * MUST swallow the wake HID/cover edge while STILL setting key_down=1 so pong_button_reset fires! */
     {

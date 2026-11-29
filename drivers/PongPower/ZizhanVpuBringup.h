@@ -475,6 +475,7 @@ struct Probe3SessionCtx {
   uint32_t oldSmrPixel = 0u;
   uint32_t oldS2crPixel = 0u;
   bool smmuPixelDirty = false;
+  char sfrTail[160];
 };
 
 /* Heap-allocated runtime context so the kernel worker stack stays < 512 B. */
@@ -1810,12 +1811,21 @@ static void runProbe3Once() {
             rt->state.smmu_mapped,
             rt->state.summary.fw_version);
     } else {
-      IOLog("ZIZHAN_VPU_PROBE3: FAIL step=%u rc=%d dec_rc=%d dec_st=%u dec_err=0x%x closed=%d td_rc=%d pas_x0=%lld\n",
+      const volatile uint8_t *sfrBase =
+          rt->queueBuf.va
+              ? (reinterpret_cast<const volatile uint8_t *>(rt->queueBuf.va) +
+                 ZIZHAN_IRIS_SFR_OFFSET)
+              : nullptr;
+      zizhan_vpu_extract_sfr_tail(
+          sfrBase, rt->state.summary.fw_version, rt->p3->sfrTail);
+      IOLog("ZIZHAN_VPU_PROBE3: FAIL step=%u rc=%d dec_rc=%d fail_st=%u first_err=0x%x pkt=0x%x rx=%u closed=%d td=%d pas=%lld\n",
             rt->state.failed_step,
             rc,
             ds.result_code,
-            ds.stage,
-            ds.hfi_error_code,
+            ds.fail_stage,
+            ds.first_error_code,
+            ds.first_error_pkt_type,
+            ds.rx_pkt_count,
             ds.session_closed,
             rt->state.teardown_rc,
             static_cast<long long>(rt->state.pas_shutdown_x0));
@@ -1827,6 +1837,10 @@ static void runProbe3Once() {
             rt->state.clocks_enabled,
             rt->state.smmu_mapped,
             rt->state.sfr_message);
+      IOLog("ZIZHAN_VPU_PROBE3: SFR dec_st=%u dec_err=0x%x tail=\"%.140s\"\n",
+            ds.stage,
+            ds.hfi_error_code,
+            rt->p3->sfrTail);
     }
   } while (false);
 

@@ -190,6 +190,10 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_h264_bitstream_valid(const uint8_t *bs, size_t 
 #define ZIZHAN_HFI_PROP_OPB_ENABLE                  0x03000184u
 #define ZIZHAN_HFI_PROP_COMV_BUFFER_COUNT           0x03000193u
 
+#ifndef ZIZHAN_HFI_SYS_ERROR_FATAL
+#define ZIZHAN_HFI_SYS_ERROR_FATAL                  0x05000003u
+#endif
+
 #define ZIZHAN_HFI_SESSION_ERROR_BEGIN              0x04000000u
 #define ZIZHAN_HFI_ERROR_UNKNOWN_SESSION            0x04000001u
 #define ZIZHAN_HFI_ERROR_MAX_SESSIONS               0x04000002u
@@ -1058,6 +1062,9 @@ typedef struct {
 
     int session_opened;
     int open_acked;
+    int start_bitstream_acked;
+    int resume_acked;
+    int start_raw_acked;
     int input_started;
     int output_started;
     int ipsc_received;
@@ -1075,6 +1082,11 @@ typedef struct {
     int sys_error;
     int session_error;
     uint32_t hfi_error_code;
+    uint32_t fail_stage;
+    uint32_t first_error_pkt_type;
+    uint32_t first_error_code;
+    uint32_t rx_pkt_count;
+    uint32_t last_rx_pkt_type;
     int data_corrupt;
     int buffer_overflow;
     int no_output;
@@ -1172,6 +1184,108 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_send_u32x2(volatile uint8_t *uc_va,
                                    type, ZIZHAN_HFI_HOST_FLAGS_NONE, payload_info, port, raw, 8u);
 }
 
+ZIZHAN_VPU_INLINE void zizhan_vpu_dec_latch_error(ZizhanVpuDecodeState *st,
+                                                  uint32_t pkt_type,
+                                                  uint32_t err_code) {
+    if (st && st->fail_stage == 0u) {
+        st->fail_stage = (st->stage != 0u) ? st->stage : 1u;
+        st->first_error_pkt_type = pkt_type;
+        st->first_error_code = err_code;
+    }
+}
+
+/* Extracts the printable SFR assertion tail beyond the 78-byte firmware image version prefix
+ * ("14:video-firmware.2.4-... PROD :pwlabld78 Err_Fatal - <file>:<line>:..."), preserving full
+ * diagnostic context within XNU's <220-byte single-line IOLog budget. */
+ZIZHAN_VPU_INLINE void zizhan_vpu_extract_sfr_tail(const volatile uint8_t *sfr_va,
+                                                   const char *fw_version,
+                                                   char out_tail[160]) {
+    if (!out_tail) {
+        return;
+    }
+    out_tail[0] = '\0';
+    if (!sfr_va) {
+        return;
+    }
+    uint8_t hdr[4];
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        hdr[i] = sfr_va[i];
+    }
+    uint32_t total = zizhan_vpu_le32_get(hdr);
+    if (total <= 4u) {
+        return;
+    }
+    if (total > ZIZHAN_IRIS_SFR_SIZE) {
+        total = ZIZHAN_IRIS_SFR_SIZE;
+    }
+    const uint32_t max_scan = ((total - 4u) < 384u) ? (total - 4u) : 384u;
+    uint32_t msg_len = 0u;
+    while (msg_len < max_scan && sfr_va[4u + msg_len] != 0u) {
+        ++msg_len;
+    }
+    if (msg_len == 0u) {
+        return;
+    }
+
+    uint32_t start_idx = 0u;
+    if (fw_version && fw_version[0] != '\0') {
+        uint32_t ver_len = 0u;
+        while (ver_len < 128u && fw_version[ver_len] != '\0') {
+            ++ver_len;
+        }
+        if (ver_len > 0u && msg_len >= ver_len) {
+            int match = 1;
+            for (uint32_t k = 0u; k < ver_len; ++k) {
+                if (sfr_va[4u + k] != (uint8_t)fw_version[k]) {
+                    match = 0;
+                    break;
+                }
+            }
+            if (match) {
+                start_idx = ver_len;
+            }
+        }
+    }
+    if (start_idx == 0u && msg_len > 64u) {
+        const char pfx[] = "14:video-firmware.";
+        int has_pfx = 1;
+        for (uint32_t k = 0u; k < (uint32_t)(sizeof(pfx) - 1u); ++k) {
+            if (sfr_va[4u + k] != (uint8_t)pfx[k]) {
+                has_pfx = 0;
+                break;
+            }
+        }
+        if (has_pfx) {
+            start_idx = 64u;
+            for (uint32_t k = 48u; k + 9u <= msg_len; ++k) {
+                if (sfr_va[4u + k + 0u] == (uint8_t)'E' &&
+                    sfr_va[4u + k + 1u] == (uint8_t)'r' &&
+                    sfr_va[4u + k + 2u] == (uint8_t)'r' &&
+                    sfr_va[4u + k + 3u] == (uint8_t)'_') {
+                    start_idx = k;
+                    break;
+                }
+            }
+        }
+    }
+    while (start_idx < msg_len && sfr_va[4u + start_idx] == (uint8_t)' ') {
+        ++start_idx;
+    }
+
+    uint32_t pos = 0u;
+    for (uint32_t i = start_idx; i < msg_len && pos < 159u; ++i) {
+        const uint8_t c = sfr_va[4u + i];
+        if (c == (uint8_t)'"') {
+            out_tail[pos++] = '\'';
+        } else if (c >= 0x20u && c <= 0x7eu) {
+            out_tail[pos++] = (char)c;
+        } else {
+            out_tail[pos++] = ' ';
+        }
+    }
+    out_tail[pos] = '\0';
+}
+
 ZIZHAN_VPU_INLINE int zizhan_vpu_dec_send_buffer(volatile uint8_t *uc_va,
                                                  ZizhanVpuDecodeState *st,
                                                  uint32_t *io_hdr_id,
@@ -1185,15 +1299,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_send_buffer(volatile uint8_t *uc_va,
                                                  uint32_t data_size,
                                                  uint64_t timestamp,
                                                  int release) {
-    if (buf_type == ZIZHAN_HFI_BUFFER_COMV && !release) {
-        const int cr = zizhan_vpu_dec_send_u32(
-            uc_va, st, st->session_id, io_hdr_id, io_pkt_id,
-            ZIZHAN_HFI_PROP_COMV_BUFFER_COUNT, ZIZHAN_HFI_HOST_FLAGS_NONE,
-            ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, st->output_min_count);
-        if (cr != ZIZHAN_VPU_DEC_OK) {
-            return cr;
-        }
-    }
+    /* Note: SM8475 vpu20_4v.mbn (VPU2 Gen2, vDec_SetProperty_c2 jump table 0x03000100..0x03000177)
+     * does NOT support SM8550 VPU3's HFI_PROP_COMV_BUFFER_COUNT (0x03000193) and derives COMV
+     * buffer count directly from HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT (cf. msm_vdec.c). */
     struct zizhan_hfi_buffer b;
     zizhan_vpu_mem_zero_local(&b, sizeof(b));
     b.type = buf_type;
@@ -1318,14 +1426,29 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
                                                             const ZizhanVpuDecodeLayout *ly,
                                                             ZizhanVpuDecodeState *st) {
     if (!ly || !st || !zizhan_vpu_hfi_session_msg_valid(msg, msg_len)) {
+        if (st) {
+            zizhan_vpu_dec_latch_error(
+                st, st->last_rx_pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_HFI_PROTO));
+        }
         return ZIZHAN_VPU_DEC_ERR_HFI_PROTO;
     }
     const uint32_t msg_sz = zizhan_vpu_le32_get(msg + 0x00u);
     const uint32_t hdr_sid = zizhan_vpu_le32_get(msg + 0x04u);
     const uint32_t num_pkts = zizhan_vpu_le32_get(msg + 0x1cu);
 
-    /* Pass 0: check for system-level errors on any session_id */
+    /* Count all valid incoming HFI packets for diagnostic observability */
     uint32_t off = 32u;
+    for (uint32_t i = 0u; i < num_pkts && off < msg_sz; ++i) {
+        const uint8_t *p = msg + off;
+        const uint32_t pkt_sz = zizhan_vpu_le32_get(p + 0x00u);
+        const uint32_t pkt_type = zizhan_vpu_le32_get(p + 0x04u);
+        st->rx_pkt_count++;
+        st->last_rx_pkt_type = pkt_type;
+        off += pkt_sz;
+    }
+
+    /* Pass 0: check for system-level errors on any session_id */
+    off = 32u;
     for (uint32_t i = 0u; i < num_pkts && off < msg_sz; ++i) {
         const uint8_t *p = msg + off;
         const uint32_t pkt_sz = zizhan_vpu_le32_get(p + 0x00u);
@@ -1335,12 +1458,15 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
             (pkt_type > ZIZHAN_HFI_SYSTEM_ERROR_BEGIN && pkt_type < ZIZHAN_HFI_SYSTEM_ERROR_END)) {
             st->sys_error = 1;
             st->hfi_error_code = pkt_type;
+            zizhan_vpu_dec_latch_error(st, pkt_type, pkt_type);
             return ZIZHAN_VPU_DEC_ERR_SYS_ERR;
         }
         off += pkt_sz;
     }
 
     if (hdr_sid != st->session_id && hdr_sid != 0u) {
+        zizhan_vpu_dec_latch_error(
+            st, st->last_rx_pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_HFI_PROTO));
         return ZIZHAN_VPU_DEC_ERR_HFI_PROTO;
     }
 
@@ -1363,15 +1489,32 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
         off += pkt_sz;
     }
 
-    /* Pass 2: explicit session error packets first (names the true error reason) */
+    /* Pass 2: explicit session error packets first (names the true error reason, while also
+     * recording any companion failed command/property pkt_type in the same message). */
     off = 32u;
     for (uint32_t i = 0u; i < num_pkts && off < msg_sz; ++i) {
         const uint8_t *p = msg + off;
         const uint32_t pkt_sz = zizhan_vpu_le32_get(p + 0x00u);
         const uint32_t pkt_type = zizhan_vpu_le32_get(p + 0x04u);
         if (pkt_type > ZIZHAN_HFI_SESSION_ERROR_BEGIN && pkt_type < ZIZHAN_HFI_SESSION_ERROR_END) {
+            uint32_t offending_pkt = pkt_type;
+            uint32_t scan_off = 32u;
+            for (uint32_t j = 0u; j < num_pkts && scan_off < msg_sz; ++j) {
+                const uint8_t *sp = msg + scan_off;
+                const uint32_t s_sz = zizhan_vpu_le32_get(sp + 0x00u);
+                const uint32_t s_type = zizhan_vpu_le32_get(sp + 0x04u);
+                const uint32_t s_flags = zizhan_vpu_le32_get(sp + 0x08u);
+                if ((s_flags & ZIZHAN_HFI_FW_FLAGS_SESSION_ERROR) != 0u &&
+                    !(s_type > ZIZHAN_HFI_SESSION_ERROR_BEGIN &&
+                      s_type < ZIZHAN_HFI_SESSION_ERROR_END)) {
+                    offending_pkt = s_type;
+                    break;
+                }
+                scan_off += s_sz;
+            }
             st->session_error = 1;
             st->hfi_error_code = pkt_type;
+            zizhan_vpu_dec_latch_error(st, offending_pkt, pkt_type);
             return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
         }
         off += pkt_sz;
@@ -1389,6 +1532,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
             if (st->hfi_error_code == 0u) {
                 st->hfi_error_code = pkt_type;
             }
+            zizhan_vpu_dec_latch_error(st, pkt_type, st->hfi_error_code);
             return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
         }
         if (pkt_type > ZIZHAN_HFI_INFORMATION_BEGIN && pkt_type < ZIZHAN_HFI_INFORMATION_END) {
@@ -1449,13 +1593,35 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
             if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SUCCESS) == 0u) {
                 st->session_error = 1;
                 st->hfi_error_code = pkt_type;
+                zizhan_vpu_dec_latch_error(st, pkt_type, pkt_type);
                 return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
             }
             st->open_acked = 1;
+        } else if (pkt_type == ZIZHAN_HFI_CMD_START) {
+            if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SUCCESS) == 0u) {
+                st->session_error = 1;
+                st->hfi_error_code = pkt_type;
+                zizhan_vpu_dec_latch_error(st, pkt_type, pkt_type);
+                return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
+            }
+            if (pkt_port == ZIZHAN_HFI_PORT_BITSTREAM) {
+                st->start_bitstream_acked = 1;
+            } else if (pkt_port == ZIZHAN_HFI_PORT_RAW) {
+                st->start_raw_acked = 1;
+            }
+        } else if (pkt_type == ZIZHAN_HFI_CMD_RESUME) {
+            if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SUCCESS) == 0u) {
+                st->session_error = 1;
+                st->hfi_error_code = pkt_type;
+                zizhan_vpu_dec_latch_error(st, pkt_type, pkt_type);
+                return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
+            }
+            st->resume_acked = 1;
         } else if (pkt_type == ZIZHAN_HFI_CMD_DRAIN) {
             if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SUCCESS) == 0u) {
                 st->session_error = 1;
                 st->hfi_error_code = pkt_type;
+                zizhan_vpu_dec_latch_error(st, pkt_type, pkt_type);
                 return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
             }
             st->drain_acked = 1;
@@ -1469,6 +1635,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
             if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SUCCESS) == 0u) {
                 st->session_error = 1;
                 st->hfi_error_code = pkt_type;
+                zizhan_vpu_dec_latch_error(st, pkt_type, pkt_type);
                 return ZIZHAN_VPU_DEC_ERR_CLOSE;
             }
             st->session_closed = 1;
@@ -1491,6 +1658,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
                 (st->src_subcr.coded_frames & ZIZHAN_HFI_BITMASK_FRAME_MBS_ONLY_FLAG) == 0u ||
                 st->src_subcr.fw_min_count > ZIZHAN_VPU_DEC_MAX_SLOTS) {
                 st->hfi_error_code = ZIZHAN_HFI_ERROR_STREAM_UNSUPPORTED;
+                zizhan_vpu_dec_latch_error(st, pkt_type, ZIZHAN_HFI_ERROR_STREAM_UNSUPPORTED);
                 return ZIZHAN_VPU_DEC_ERR_UNSUPPORTED_STREAM;
             }
             st->src_width = w;
@@ -1512,6 +1680,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
             zizhan_vpu_hfi_decode_buffer(p + 32u, &b);
             if (b.type == ZIZHAN_HFI_BUFFER_BITSTREAM && pkt_port == ZIZHAN_HFI_PORT_BITSTREAM) {
                 if (b.index != 0u || b.base_address != (uint64_t)ly->bitstream.iova) {
+                    zizhan_vpu_dec_latch_error(
+                        st, pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_BUF_BOUNDS));
                     return ZIZHAN_VPU_DEC_ERR_BUF_BOUNDS;
                 }
                 st->input_done_count++;
@@ -1519,10 +1689,14 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
                 if (b.index >= st->queued_raw_count ||
                     b.index >= ZIZHAN_VPU_DEC_MAX_SLOTS ||
                     b.base_address != (uint64_t)ly->raw[b.index].iova) {
+                    zizhan_vpu_dec_latch_error(
+                        st, pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_BUF_BOUNDS));
                     return ZIZHAN_VPU_DEC_ERR_BUF_BOUNDS;
                 }
                 const uint32_t cap = ly->raw[b.index].alloc_bytes;
                 if (b.data_offset > cap || b.data_size > cap - b.data_offset) {
+                    zizhan_vpu_dec_latch_error(
+                        st, pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_BUF_BOUNDS));
                     return ZIZHAN_VPU_DEC_ERR_BUF_BOUNDS;
                 }
                 if ((b.flags & ZIZHAN_HFI_BUF_FW_FLAG_LAST) != 0u) {
@@ -1531,6 +1705,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
                 if (b.data_size > 0u) {
                     if (msg_data_corrupt || msg_overflow ||
                         (msg_pic_type & ZIZHAN_HFI_PICTURE_NOSHOW) != 0u) {
+                        zizhan_vpu_dec_latch_error(
+                            st, pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_FRAME_CORRUPT));
                         return ZIZHAN_VPU_DEC_ERR_FRAME_CORRUPT;
                     }
                     if (!st->output_done) {
@@ -1543,6 +1719,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
                     }
                 } else if ((b.flags & (ZIZHAN_HFI_BUF_FW_FLAG_LAST |
                                        ZIZHAN_HFI_BUF_FW_FLAG_PSC_LAST)) == 0u) {
+                    zizhan_vpu_dec_latch_error(
+                        st, pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_FRAME_CORRUPT));
                     return ZIZHAN_VPU_DEC_ERR_FRAME_CORRUPT;
                 }
             } else if ((b.flags & ZIZHAN_HFI_BUF_FW_FLAG_RELEASE_DONE) != 0u) {
@@ -1565,6 +1743,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_poll_step(const ZizhanVpuDecodeRequest *req
     if ((intr & ZIZHAN_VPU_WRAPPER_INTR_A2HWD) != 0u) {
         st->sys_error = 1;
         st->hfi_error_code = ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT;
+        zizhan_vpu_dec_latch_error(st, 0u, ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT);
         return ZIZHAN_VPU_DEC_ERR_SYS_ERR;
     }
     for (uint32_t drain = 0u; drain < 16u; ++drain) {
@@ -1574,6 +1753,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_poll_step(const ZizhanVpuDecodeRequest *req
             break;
         }
         if (msg_len < 0) {
+            zizhan_vpu_dec_latch_error(
+                st, st->last_rx_pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_HFI_PROTO));
             return ZIZHAN_VPU_DEC_ERR_HFI_PROTO;
         }
         const int pr = zizhan_vpu_hfi_parse_session_response(
@@ -1583,6 +1764,27 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_poll_step(const ZizhanVpuDecodeRequest *req
         }
     }
     return ZIZHAN_VPU_DEC_OK;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vpu_dec_wait_ack(const ZizhanVpuDecodeRequest *req,
+                                              volatile uint8_t *uc_va,
+                                              ZizhanVpuDecodeState *st,
+                                              const int *acked_flag,
+                                              uint32_t expected_pkt_type,
+                                              uint32_t poll_limit) {
+    for (uint32_t poll = 0u; poll < poll_limit; ++poll) {
+        const int pr = zizhan_vpu_dec_poll_step(req, uc_va, st);
+        if (pr != ZIZHAN_VPU_DEC_OK) {
+            return pr;
+        }
+        if (*acked_flag != 0) {
+            return ZIZHAN_VPU_DEC_OK;
+        }
+        req->poll_pause_us(req->pause_context, 5000u);
+    }
+    zizhan_vpu_dec_latch_error(
+        st, expected_pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_TIMEOUT));
+    return ZIZHAN_VPU_DEC_ERR_TIMEOUT;
 }
 
 /* Executes the complete bounded H.264 single-frame hardware decode session:
@@ -1652,7 +1854,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
 
     int rc = ZIZHAN_VPU_DEC_OK;
 
-    /* Stage 1: OPEN + CODEC(AVC) + DEC_DEFAULT_HEADER(0) + STREAMON_INPUT + QUEUE_INPUT */
+    /* Stage 1: OPEN (wait ack) -> CODEC(AVC) + DEC_DEFAULT_HEADER(0) + STREAMON_INPUT (wait ack)
+     *          -> HFI_CMD_BUFFER(BITSTREAM) */
     st->stage = ZIZHAN_VPU_DEC_STAGE_OPEN_INPUT;
     /* HFI_CMD_OPEN carries header.session_id == 0 and payload == st->session_id (1u) */
     rc = zizhan_vpu_dec_send_u32(
@@ -1660,6 +1863,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
         ZIZHAN_HFI_CMD_OPEN,
         ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED | ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
         ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_NONE, st->session_id);
+    if (rc != ZIZHAN_VPU_DEC_OK) {
+        goto session_teardown;
+    }
+    req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
+    rc = zizhan_vpu_dec_wait_ack(
+        req, uc_va, st, &st->open_acked, ZIZHAN_HFI_CMD_OPEN, req->close_poll_limit);
     if (rc != ZIZHAN_VPU_DEC_OK) {
         goto session_teardown;
     }
@@ -1678,7 +1887,6 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
     if (rc != ZIZHAN_VPU_DEC_OK) {
         goto session_teardown;
     }
-    req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
 
     /* Input config_params (dec_in_default: 9 properties) */
     if (rc == ZIZHAN_VPU_DEC_OK) {
@@ -1827,9 +2035,15 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
     if (rc != ZIZHAN_VPU_DEC_OK) {
         goto session_teardown;
     }
+    req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
+    rc = zizhan_vpu_dec_wait_ack(
+        req, uc_va, st, &st->start_bitstream_acked, ZIZHAN_HFI_CMD_START, req->close_poll_limit);
+    if (rc != ZIZHAN_VPU_DEC_OK) {
+        goto session_teardown;
+    }
     st->input_started = 1;
 
-    /* Queue the 106-byte Annex-B IDR bitstream buffer on PORT_BITSTREAM */
+    /* Queue the 106-byte Annex-B IDR bitstream buffer on PORT_BITSTREAM after START(BITSTREAM) ack */
     rc = zizhan_vpu_dec_send_buffer(
         uc_va, st, io_header_id, io_packet_id, ZIZHAN_HFI_PORT_BITSTREAM,
         ZIZHAN_HFI_BUFFER_BITSTREAM, 0u, ly->bitstream.iova,
@@ -1854,18 +2068,16 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
         req->poll_pause_us(req->pause_context, 5000u);
     }
 
-    /* Stage 3: STREAMON_OUTPUT (Linear NV12 OPB split mode + optional IPSC reconfig + DPB/RAW) */
+    /* Stage 3: STREAMON_OUTPUT (Linear NV12 VPSS split DPB/OPB mode + optional IPSC reconfig +
+     *          SUBSCRIBE_MODE(PORT_RAW) + START(RAW) ack + DPB/RAW buffer queue).
+     * Note: On SM8475 vpu20_4v.mbn (VPU2 Gen2), setting HFI_PROP_COLOR_FORMAT = NV12 on PORT_RAW
+     * automatically enables VPSS split DPB/OPB mode without SM8550 VPU3's HFI_PROP_OPB_ENABLE
+     * (0x03000184), and HFI_CMD_RESUME requires HFI_PAYLOAD_NONE (0-byte payload, msm_vdec.c:214). */
     st->stage = ZIZHAN_VPU_DEC_STAGE_START_OUTPUT;
     rc = zizhan_vpu_dec_send_u32(
         uc_va, st, st->session_id, io_header_id, io_packet_id,
-        ZIZHAN_HFI_PROP_OPB_ENABLE, ZIZHAN_HFI_HOST_FLAGS_NONE,
-        ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_RAW, 1u);
-    if (rc == ZIZHAN_VPU_DEC_OK) {
-        rc = zizhan_vpu_dec_send_u32(
-            uc_va, st, st->session_id, io_header_id, io_packet_id,
-            ZIZHAN_HFI_PROP_COLOR_FORMAT, ZIZHAN_HFI_HOST_FLAGS_NONE,
-            ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_RAW, ZIZHAN_HFI_COLOR_FMT_NV12);
-    }
+        ZIZHAN_HFI_PROP_COLOR_FORMAT, ZIZHAN_HFI_HOST_FLAGS_NONE,
+        ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_RAW, ZIZHAN_HFI_COLOR_FMT_NV12);
     if (rc == ZIZHAN_VPU_DEC_OK) {
         const uint32_t y_stride_scan = (st->dst_width << 16) | st->dst_height;
         const uint32_t uv_stride_scan = (st->dst_width << 16) | (st->dst_height / 2u);
@@ -1873,6 +2085,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             uc_va, st, io_header_id, io_packet_id,
             ZIZHAN_HFI_PROP_LINEAR_STRIDE_SCANLINE, ZIZHAN_HFI_PAYLOAD_64_PACKED,
             ZIZHAN_HFI_PORT_RAW, y_stride_scan, uv_stride_scan);
+    }
+    if (rc == ZIZHAN_VPU_DEC_OK) {
+        rc = zizhan_vpu_dec_send_u32(
+            uc_va, st, st->session_id, io_header_id, io_packet_id,
+            ZIZHAN_HFI_PROP_BUFFER_HOST_MAX_COUNT, ZIZHAN_HFI_HOST_FLAGS_NONE,
+            ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_RAW,
+            ZIZHAN_HFI_DEFAULT_HOST_MAX_BUF_COUNT);
     }
 
     if (rc == ZIZHAN_VPU_DEC_OK && st->ipsc_received) {
@@ -1897,12 +2116,16 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
                 ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_NONE, ZIZHAN_VPU_VPP_PIPES);
         }
         if (rc == ZIZHAN_VPU_DEC_OK && st->input_paused) {
-            rc = zizhan_vpu_dec_send_u32(
+            rc = zizhan_vpu_dec_send_pkt(
                 uc_va, st, st->session_id, io_header_id, io_packet_id,
                 ZIZHAN_HFI_CMD_RESUME,
                 ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED | ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
-                ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM,
-                ZIZHAN_HFI_CMD_SETTINGS_CHANGE);
+                ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u);
+            if (rc == ZIZHAN_VPU_DEC_OK) {
+                req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
+                rc = zizhan_vpu_dec_wait_ack(
+                    req, uc_va, st, &st->resume_acked, ZIZHAN_HFI_CMD_RESUME, req->close_poll_limit);
+            }
             st->input_paused = 0;
         }
     }
@@ -1973,19 +2196,19 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             rc = zizhan_vpu_dec_send_u32(
                 uc_va, st, st->session_id, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PROP_PROFILE, ZIZHAN_HFI_HOST_FLAGS_NONE,
-                ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_RAW, st->src_subcr.profile);
+                ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_RAW, st->src_subcr.profile);
         }
         if (rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_send_u32(
                 uc_va, st, st->session_id, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PROP_LEVEL, ZIZHAN_HFI_HOST_FLAGS_NONE,
-                ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_RAW, st->src_subcr.level);
+                ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_RAW, st->src_subcr.level);
         }
         if (rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_send_u32(
                 uc_va, st, st->session_id, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PROP_SIGNAL_COLOR_INFO, ZIZHAN_HFI_HOST_FLAGS_NONE,
-                ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_RAW, st->src_subcr.color_info);
+                ZIZHAN_HFI_PAYLOAD_32_PACKED, ZIZHAN_HFI_PORT_RAW, st->src_subcr.color_info);
         }
         if (rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_subscribe_u32_list(
@@ -2001,6 +2224,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
                 ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_RAW, NULL, 0u);
         }
     }
+    if (rc != ZIZHAN_VPU_DEC_OK) {
+        goto session_teardown;
+    }
+    req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
+    rc = zizhan_vpu_dec_wait_ack(
+        req, uc_va, st, &st->start_raw_acked, ZIZHAN_HFI_CMD_START, req->close_poll_limit);
     if (rc != ZIZHAN_VPU_DEC_OK) {
         goto session_teardown;
     }
@@ -2103,6 +2332,14 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
     }
 
 session_teardown:
+    /* Latch the primary failing stage and first error BEFORE Stage 6 STOP/CLOSE mutates st->stage
+     * or any subsequent teardown error (e.g. 0x05000003 HFI_SYS_ERROR_FATAL) updates hfi_error_code. */
+    if (rc != ZIZHAN_VPU_DEC_OK) {
+        zizhan_vpu_dec_latch_error(
+            st,
+            st->last_rx_pkt_type,
+            (st->hfi_error_code != 0u) ? st->hfi_error_code : (uint32_t)(-rc));
+    }
     /* Stage 6: Unconditional HFI_CMD_STOP(RAW) -> HFI_CMD_STOP(BITSTREAM) -> HFI_CMD_CLOSE */
     if (st->session_opened) {
         st->stage = ZIZHAN_VPU_DEC_STAGE_STOP_CLOSE;
@@ -2179,6 +2416,10 @@ session_teardown:
 
     if (rc == ZIZHAN_VPU_DEC_OK && st->close_rc != 0) {
         rc = ZIZHAN_VPU_DEC_ERR_CLOSE;
+        zizhan_vpu_dec_latch_error(
+            st,
+            ZIZHAN_HFI_CMD_CLOSE,
+            (st->hfi_error_code != 0u) ? st->hfi_error_code : (uint32_t)(-rc));
     }
     if (rc == ZIZHAN_VPU_DEC_OK) {
         st->stage = ZIZHAN_VPU_DEC_STAGE_DONE;

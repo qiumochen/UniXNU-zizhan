@@ -170,7 +170,9 @@ enum MockDecBehavior {
     MOCK_DEC_DATA_CORRUPT_INFO = 11,   /* Sends HFI_INFO_DATA_CORRUPT alongside RAW buffer */
     MOCK_DEC_LEAVE_SENTINEL = 12,      /* Reports data_size=24576 without overwriting 0xA5 */
     MOCK_DEC_WRONG_PIXEL_COLOR = 13,   /* Writes Y=0x10 (outside 0x52 +- 8 tolerance) */
-    MOCK_DEC_CLOSE_TIMEOUT = 14        /* Frame passes, but firmware never answers HFI_CMD_CLOSE */
+    MOCK_DEC_CLOSE_TIMEOUT = 14,       /* Frame passes, but firmware never answers HFI_CMD_CLOSE */
+    MOCK_DEC_STAGE3_ERR_THEN_CLOSE_FATAL = 15, /* Stage 3 SESSION_ERROR + Stage 6 CLOSE 0x05000003 */
+    MOCK_DEC_OPEN_REJECTED = 16        /* Firmware rejects HFI_CMD_OPEN before properties */
 };
 
 typedef struct {
@@ -205,8 +207,14 @@ typedef struct {
     int fw_sys_inited;
     uint32_t fw_msg_hdr_id;
     int fw_sess_open;
+    int fw_prop_codec_seen;
     int fw_input_started;
     int fw_output_started;
+    int fw_out_psc_subscribed;
+    uint32_t fw_stage3_raw_profile_payinfo;
+    uint32_t fw_stage3_raw_level_payinfo;
+    uint32_t fw_stage3_raw_color_info_payinfo;
+    int fw_stage3_raw_host_max_seen;
     int fw_ipsc_sent;
     int fw_resumed_after_ipsc;
     int fw_bank0_released;
@@ -430,7 +438,9 @@ static void sim_process_cmdq(SimP3Hw *s) {
             const uint8_t *p = msg + off;
             const uint32_t psz = zizhan_vpu_le32_get(p + 0x00u);
             const uint32_t ptype = zizhan_vpu_le32_get(p + 0x04u);
+            const uint32_t pay_info = zizhan_vpu_le32_get(p + 0x0cu);
             const uint32_t pport = zizhan_vpu_le32_get(p + 0x10u);
+            const struct qcom_iris_queue_header *msg_hdr = &tbl->q_hdr[ZIZHAN_IRIS_MSG_Q];
 
             if (ptype == ZIZHAN_HFI_CMD_INIT) {
                 assert(hdr_sid == 0u);
@@ -449,25 +459,121 @@ static void sim_process_cmdq(SimP3Hw *s) {
                 zizhan_vpu_hfi_write_header(rmsg, roff, 0u, ++s->fw_msg_hdr_id, 1u);
                 sim_msgq_push(s, rmsg, roff);
             } else if (ptype == ZIZHAN_HFI_CMD_OPEN) {
-                assert(hdr_sid == 0u && psz == 36u);
+                assert(hdr_sid == 0u && psz == 36u && pay_info == ZIZHAN_HFI_PAYLOAD_U32);
                 assert(zizhan_vpu_le32_get(p + 32u) == ZIZHAN_VPU_DEC_SESSION_ID);
-                s->fw_sess_open = 1;
-                sim_emit_simple_ack(s, ZIZHAN_VPU_DEC_SESSION_ID,
-                                    ZIZHAN_HFI_CMD_OPEN, ZIZHAN_HFI_PORT_NONE);
-            } else if (ptype == ZIZHAN_HFI_CMD_START) {
-                assert(hdr_sid == ZIZHAN_VPU_DEC_SESSION_ID);
-                if (pport == ZIZHAN_HFI_PORT_BITSTREAM) {
-                    s->fw_input_started = 1;
-                } else if (pport == ZIZHAN_HFI_PORT_RAW) {
-                    s->fw_output_started = 1;
+                if (s->behavior == MOCK_DEC_OPEN_REJECTED) {
+                    uint8_t emsg[64];
+                    zizhan_vpu_hfi_write_header(
+                        emsg, 64u, ZIZHAN_VPU_DEC_SESSION_ID, ++s->fw_msg_hdr_id, 1u);
+                    (void)sim_pkt_append(
+                        emsg, 32u, ZIZHAN_HFI_CMD_OPEN, ZIZHAN_HFI_FW_FLAGS_SESSION_ERROR,
+                        ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_NONE, NULL, 0u);
+                    sim_msgq_push(s, emsg, 64u);
+                } else {
+                    s->fw_sess_open = 1;
+                    sim_emit_simple_ack(s, ZIZHAN_VPU_DEC_SESSION_ID,
+                                        ZIZHAN_HFI_CMD_OPEN, ZIZHAN_HFI_PORT_NONE);
                 }
-                sim_emit_simple_ack(s, ZIZHAN_VPU_DEC_SESSION_ID, ZIZHAN_HFI_CMD_START, pport);
-            } else if (ptype == ZIZHAN_HFI_CMD_RESUME) {
+            } else if (ptype >= 0x03000100u && ptype < ZIZHAN_HFI_PROP_END) {
+                /* Host MUST wait for and drain HFI_CMD_OPEN ack BEFORE sending any session property! */
                 assert(hdr_sid == ZIZHAN_VPU_DEC_SESSION_ID);
-                assert(zizhan_vpu_le32_get(p + 32u) == ZIZHAN_HFI_CMD_SETTINGS_CHANGE);
+                assert(s->fw_sess_open == 1);
+                if (!s->fw_prop_codec_seen) {
+                    assert(msg_hdr->read_idx == msg_hdr->write_idx);
+                    assert(ptype == ZIZHAN_HFI_PROP_CODEC);
+                    s->fw_prop_codec_seen = 1;
+                }
+                /* Enforce SM8475 vpu20_4v.mbn vDec_SetProperty_c2 [0x03000100..0x03000177] range
+                 * (rejecting SM8550 VPU3-only OPB_ENABLE=0x03000184 & COMV_BUFFER_COUNT=0x03000193)
+                 * and exact payload_info / port types across Stages 1..5. */
+                assert(ptype != ZIZHAN_HFI_PROP_OPB_ENABLE);
+                assert(ptype != ZIZHAN_HFI_PROP_COMV_BUFFER_COUNT);
+                assert(ptype >= 0x03000100u && ptype <= 0x03000177u);
+                if (ptype == ZIZHAN_HFI_PROP_CODEC) {
+                    assert(pport == ZIZHAN_HFI_PORT_NONE && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+                } else if (ptype == ZIZHAN_HFI_PROP_COLOR_FORMAT) {
+                    assert(pport == ZIZHAN_HFI_PORT_RAW && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+                } else if (ptype == ZIZHAN_HFI_PROP_LINEAR_STRIDE_SCANLINE) {
+                    assert(pport == ZIZHAN_HFI_PORT_RAW && pay_info == ZIZHAN_HFI_PAYLOAD_64_PACKED);
+                } else if (ptype == ZIZHAN_HFI_PROP_CROP_OFFSETS) {
+                    assert((pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW) &&
+                           pay_info == ZIZHAN_HFI_PAYLOAD_64_PACKED);
+                } else if (ptype == ZIZHAN_HFI_PROP_PROFILE) {
+                    assert((pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW) &&
+                           pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+                    if (s->fw_out_psc_subscribed && pport == ZIZHAN_HFI_PORT_RAW) {
+                        s->fw_stage3_raw_profile_payinfo = pay_info;
+                    }
+                } else if (ptype == ZIZHAN_HFI_PROP_LEVEL) {
+                    assert((pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW) &&
+                           pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+                    if (s->fw_out_psc_subscribed && pport == ZIZHAN_HFI_PORT_RAW) {
+                        s->fw_stage3_raw_level_payinfo = pay_info;
+                    }
+                } else if (ptype == ZIZHAN_HFI_PROP_SIGNAL_COLOR_INFO) {
+                    assert((pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW) &&
+                           pay_info == ZIZHAN_HFI_PAYLOAD_32_PACKED);
+                    if (s->fw_out_psc_subscribed && pport == ZIZHAN_HFI_PORT_RAW) {
+                        s->fw_stage3_raw_color_info_payinfo = pay_info;
+                    }
+                } else if (ptype == ZIZHAN_HFI_PROP_STAGE || ptype == ZIZHAN_HFI_PROP_PIPE) {
+                    assert(pport == ZIZHAN_HFI_PORT_NONE && pay_info == ZIZHAN_HFI_PAYLOAD_U32);
+                } else if (ptype == ZIZHAN_HFI_PROP_BUFFER_HOST_MAX_COUNT) {
+                    assert((pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW) &&
+                           pay_info == ZIZHAN_HFI_PAYLOAD_U32);
+                    if (pport == ZIZHAN_HFI_PORT_RAW) {
+                        s->fw_stage3_raw_host_max_seen = 1;
+                    }
+                } else if (ptype == ZIZHAN_HFI_PROP_DEC_DEFAULT_HEADER ||
+                           ptype == ZIZHAN_HFI_PROP_DEC_START_FROM_RAP_FRAME) {
+                    assert(pport == ZIZHAN_HFI_PORT_BITSTREAM && pay_info == ZIZHAN_HFI_PAYLOAD_U32);
+                } else {
+                    assert((pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW) &&
+                           pay_info == ZIZHAN_HFI_PAYLOAD_U32);
+                }
+            } else if (ptype == ZIZHAN_HFI_CMD_SUBSCRIBE_MODE) {
+                assert(s->fw_sess_open == 1 && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ARRAY && psz >= 40u);
+                assert(pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW);
+                const uint32_t mode = zizhan_vpu_le32_get(p + 32u);
+                if (pport == ZIZHAN_HFI_PORT_RAW && mode == ZIZHAN_HFI_MODE_PORT_SETTINGS_CHANGE) {
+                    s->fw_out_psc_subscribed = 1;
+                }
+                sim_emit_simple_ack(s, ZIZHAN_VPU_DEC_SESSION_ID,
+                                    ZIZHAN_HFI_CMD_SUBSCRIBE_MODE, pport);
+            } else if (ptype == ZIZHAN_HFI_CMD_START) {
+                assert(hdr_sid == ZIZHAN_VPU_DEC_SESSION_ID &&
+                       pay_info == ZIZHAN_HFI_PAYLOAD_NONE && psz == 32u);
+                if (pport == ZIZHAN_HFI_PORT_RAW &&
+                    s->behavior == MOCK_DEC_STAGE3_ERR_THEN_CLOSE_FATAL) {
+                    uint8_t emsg[128];
+                    uint32_t eoff = 32u;
+                    eoff = sim_pkt_append(
+                        emsg, eoff, ZIZHAN_HFI_CMD_START, ZIZHAN_HFI_FW_FLAGS_SESSION_ERROR,
+                        ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_RAW, NULL, 0u);
+                    eoff = sim_pkt_append(
+                        emsg, eoff, ZIZHAN_HFI_ERROR_INVALID_STATE,
+                        ZIZHAN_HFI_FW_FLAGS_SESSION_ERROR, ZIZHAN_HFI_PAYLOAD_NONE,
+                        ZIZHAN_HFI_PORT_RAW, NULL, 0u);
+                    zizhan_vpu_hfi_write_header(
+                        emsg, eoff, ZIZHAN_VPU_DEC_SESSION_ID, ++s->fw_msg_hdr_id, 2u);
+                    sim_msgq_push(s, emsg, eoff);
+                } else {
+                    if (pport == ZIZHAN_HFI_PORT_BITSTREAM) {
+                        s->fw_input_started = 1;
+                    } else if (pport == ZIZHAN_HFI_PORT_RAW) {
+                        s->fw_output_started = 1;
+                    }
+                    sim_emit_simple_ack(s, ZIZHAN_VPU_DEC_SESSION_ID, ZIZHAN_HFI_CMD_START, pport);
+                }
+            } else if (ptype == ZIZHAN_HFI_CMD_RESUME) {
+                /* vpu20_4v.mbn vCmd_ParseC2Command (0x76d33) strictly requires HFI_PAYLOAD_NONE! */
+                assert(hdr_sid == ZIZHAN_VPU_DEC_SESSION_ID);
+                assert(pport == ZIZHAN_HFI_PORT_BITSTREAM);
+                assert(pay_info == ZIZHAN_HFI_PAYLOAD_NONE && psz == 32u);
                 s->fw_resumed_after_ipsc = 1;
                 sim_emit_simple_ack(s, ZIZHAN_VPU_DEC_SESSION_ID, ZIZHAN_HFI_CMD_RESUME, pport);
             } else if (ptype == ZIZHAN_HFI_CMD_BUFFER) {
+                assert(s->fw_sess_open == 1 && pay_info == ZIZHAN_HFI_PAYLOAD_STRUCTURE && psz == 96u);
                 struct zizhan_hfi_buffer b;
                 zizhan_vpu_hfi_decode_buffer(p + 32u, &b);
                 assert((b.flags & ZIZHAN_HFI_BUF_HOST_FLAGS_CB_NON_SECURE) != 0u);
@@ -488,6 +594,9 @@ static void sim_process_cmdq(SimP3Hw *s) {
                         rmsg, roff, ZIZHAN_VPU_DEC_SESSION_ID, ++s->fw_msg_hdr_id, 1u);
                     sim_msgq_push(s, rmsg, roff);
                 } else if (b.type == ZIZHAN_HFI_BUFFER_BITSTREAM) {
+                    /* Host MUST wait for and drain HFI_CMD_START(BITSTREAM) ack before queuing! */
+                    assert(s->fw_input_started == 1);
+                    assert(msg_hdr->read_idx == msg_hdr->write_idx);
                     assert((b.buffer_size & 255u) == 0u);
                     assert(b.data_size == sizeof(kZizhanVpuH264Idr128x128));
                     s->fw_bitstream_queued = 1;
@@ -516,8 +625,14 @@ static void sim_process_cmdq(SimP3Hw *s) {
                         }
                     }
                 } else if (b.type == ZIZHAN_HFI_BUFFER_DPB) {
+                    /* Host MUST wait for and drain HFI_CMD_START(RAW) ack before DPB/RAW queue! */
+                    assert(s->fw_output_started == 1);
+                    if (s->fw_dpb_queued == 0u) {
+                        assert(msg_hdr->read_idx == msg_hdr->write_idx);
+                    }
                     s->fw_dpb_queued++;
                 } else if (b.type == ZIZHAN_HFI_BUFFER_RAW) {
+                    assert(s->fw_output_started == 1);
                     assert(b.index < ZIZHAN_VPU_DEC_MAX_SLOTS);
                     s->fw_raw_iova[b.index] = (uint32_t)b.base_address;
                     s->fw_raw_buf_sz[b.index] = b.buffer_size;
@@ -535,6 +650,7 @@ static void sim_process_cmdq(SimP3Hw *s) {
                     s->fw_bank1_queued++;
                 }
             } else if (ptype == ZIZHAN_HFI_CMD_DRAIN) {
+                assert(pay_info == ZIZHAN_HFI_PAYLOAD_NONE && pport == ZIZHAN_HFI_PORT_BITSTREAM);
                 s->fw_drain_received = 1;
                 sim_emit_simple_ack(
                     s, ZIZHAN_VPU_DEC_SESSION_ID, ZIZHAN_HFI_CMD_DRAIN, ZIZHAN_HFI_PORT_BITSTREAM);
@@ -551,7 +667,21 @@ static void sim_process_cmdq(SimP3Hw *s) {
             } else if (ptype == ZIZHAN_HFI_CMD_CLOSE) {
                 s->fw_close_seen = 1;
                 s->fw_sess_open = 0;
-                if (s->behavior != MOCK_DEC_CLOSE_TIMEOUT) {
+                if (s->behavior == MOCK_DEC_STAGE3_ERR_THEN_CLOSE_FATAL) {
+                    const char fatal_sfr[] =
+                        "14:video-firmware.2.4-e54eca1aab44fc7d566690b7a743d0df968cbf93 PROD :pwlabld78 "
+                        "Err_Fatal - venus_c2_parsing.c:1520:0x3000107:0x1:0x9";
+                    uint8_t *sfr = s->uc_mem + ZIZHAN_IRIS_SFR_OFFSET;
+                    zizhan_vpu_le32_put(sfr, (uint32_t)(4u + sizeof(fatal_sfr)));
+                    memcpy(sfr + 4u, fatal_sfr, sizeof(fatal_sfr));
+
+                    uint8_t fmsg[64];
+                    zizhan_vpu_hfi_write_header(fmsg, 64u, 0u, ++s->fw_msg_hdr_id, 1u);
+                    (void)sim_pkt_append(
+                        fmsg, 32u, ZIZHAN_HFI_SYS_ERROR_FATAL, ZIZHAN_HFI_FW_FLAGS_SYSTEM_ERROR,
+                        ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_NONE, NULL, 0u);
+                    sim_msgq_push(s, fmsg, 64u);
+                } else if (s->behavior != MOCK_DEC_CLOSE_TIMEOUT) {
                     sim_emit_simple_ack(
                         s, ZIZHAN_VPU_DEC_SESSION_ID, ZIZHAN_HFI_CMD_CLOSE, ZIZHAN_HFI_PORT_NONE);
                 }
@@ -933,6 +1063,16 @@ static void test_e2e_decode_and_fault_matrix(void) {
         assert(rc == ZIZHAN_VPU_OK && st->probe_passed == 1);
         assert(st->last_step_reached == ZIZHAN_VPU_STEP_10_TEARDOWN);
         assert(s->dec_state.result_code == ZIZHAN_VPU_DEC_OK);
+        assert(s->dec_state.open_acked == 1);
+        assert(s->dec_state.start_bitstream_acked == 1);
+        assert(s->dec_state.resume_acked == 1);
+        assert(s->dec_state.start_raw_acked == 1);
+        assert(s->fw_stage3_raw_profile_payinfo == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+        assert(s->fw_stage3_raw_level_payinfo == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+        assert(s->fw_stage3_raw_color_info_payinfo == ZIZHAN_HFI_PAYLOAD_32_PACKED);
+        assert(s->fw_stage3_raw_host_max_seen == 1);
+        assert(s->dec_state.fail_stage == 0u && s->dec_state.first_error_code == 0u);
+        assert(s->dec_state.rx_pkt_count > 0u);
         assert(s->dec_state.ipsc_received == 1);
         assert(s->dec_state.drain_sent == 1 && s->dec_state.drain_acked == 1);
         assert(s->dec_state.release_done_count == 4);
@@ -1023,6 +1163,52 @@ static void test_e2e_decode_and_fault_matrix(void) {
         assert(st->probe_passed == 0);
         assert(st->failed_step == ZIZHAN_VPU_STEP_10_TEARDOWN);
         assert(st->smmu_quarantined == 1 && s->smmu_quarantined_sim == 1);
+        assert_step10_clean(s, st);
+        sim_destroy(s);
+    }
+
+    /* 6. Stage 3 error + subsequent Stage 6 CLOSE 0x05000003 preserves primary fail_stage &
+     *    first_error_code AND extracts full SFR assertion tail beyond 78-byte fw_version! */
+    {
+        SimP3Hw *s = sim_create(MOCK_DEC_STAGE3_ERR_THEN_CLOSE_FATAL);
+        const int rc = run_full_probe3_sim(s, st);
+        assert(rc == ZIZHAN_VPU_ERR_HFI_SESSION);
+        assert(st->probe_passed == 0);
+        assert(st->failed_step == ZIZHAN_VPU_STEP_8B_SESSION);
+        assert(s->dec_state.result_code == ZIZHAN_VPU_DEC_ERR_SESSION_ERR);
+        assert(s->dec_state.stage == ZIZHAN_VPU_DEC_STAGE_STOP_CLOSE);
+        assert(s->dec_state.hfi_error_code == ZIZHAN_HFI_SYS_ERROR_FATAL);
+        assert(s->dec_state.fail_stage == ZIZHAN_VPU_DEC_STAGE_START_OUTPUT);
+        assert(s->dec_state.first_error_code == ZIZHAN_HFI_ERROR_INVALID_STATE);
+        assert(s->dec_state.first_error_pkt_type == ZIZHAN_HFI_CMD_START);
+        assert(s->dec_state.rx_pkt_count >= 5u);
+        assert(s->fw_stop_raw_seen == 0);
+        assert(s->fw_stop_bs_seen == 1);
+        assert(s->fw_close_seen == 1);
+
+        char tail[160];
+        zizhan_vpu_extract_sfr_tail(
+            s->uc_mem + ZIZHAN_IRIS_SFR_OFFSET, st->summary.fw_version, tail);
+        assert(strcmp(tail, "Err_Fatal - venus_c2_parsing.c:1520:0x3000107:0x1:0x9") == 0);
+
+        char fallback_tail[160];
+        zizhan_vpu_extract_sfr_tail(s->uc_mem + ZIZHAN_IRIS_SFR_OFFSET, "", fallback_tail);
+        assert(strcmp(fallback_tail, "Err_Fatal - venus_c2_parsing.c:1520:0x3000107:0x1:0x9") == 0);
+
+        assert_step10_clean(s, st);
+        sim_destroy(s);
+    }
+
+    /* 7. Rejected HFI_CMD_OPEN aborts immediately in Stage 1 before sending any properties */
+    {
+        SimP3Hw *s = sim_create(MOCK_DEC_OPEN_REJECTED);
+        const int rc = run_full_probe3_sim(s, st);
+        assert(rc == ZIZHAN_VPU_ERR_HFI_SESSION);
+        assert(s->dec_state.result_code == ZIZHAN_VPU_DEC_ERR_SESSION_ERR);
+        assert(s->dec_state.fail_stage == ZIZHAN_VPU_DEC_STAGE_OPEN_INPUT);
+        assert(s->dec_state.first_error_code == ZIZHAN_HFI_CMD_OPEN);
+        assert(s->fw_prop_codec_seen == 0);
+        assert(s->fw_close_seen == 0);
         assert_step10_clean(s, st);
         sim_destroy(s);
     }

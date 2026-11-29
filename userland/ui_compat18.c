@@ -35,6 +35,7 @@
 #include <notify.h>
 #include "touch.h"
 #include "zizhan-bringup18.h"
+#include "zizhan-assistant-prefs18.h"
 #include "zizhan-app-diagnostic18.h"
 #include "zizhan-network-observer18.h"
 #include "zizhan-weather-observer18.h"
@@ -1719,6 +1720,53 @@ static bool zizhan_bringup_preferences(void)
     if(marker)CFRelease(marker);
     if(current)CFRelease(current);
     return wake;
+}
+
+static void zizhan_assistant_defaults(void)
+{
+    const bool opt_out = boot_option("zizhan_assistant_defaults=0");
+    const CFStringRef support = CFSTR(ZIZHAN_ASSISTANT_SUPPORT_DOMAIN);
+    const CFStringRef backedup = CFSTR(ZIZHAN_ASSISTANT_BACKEDUP_DOMAIN);
+    CFTypeRef v_asst = opt_out ? NULL : CFPreferencesCopyValue(
+        CFSTR(ZIZHAN_ASSISTANT_ENABLED_KEY), support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFTypeRef v_dict = opt_out ? NULL : CFPreferencesCopyValue(
+        CFSTR(ZIZHAN_DICTATION_ENABLED_KEY), support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFTypeRef v_lang = opt_out ? NULL : CFPreferencesCopyValue(
+        CFSTR(ZIZHAN_ASSISTANT_SESSION_LANG_KEY), backedup, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+
+    const ZizhanAssistantPrefsPlan plan = zizhan_assistant_prefs_plan(
+        opt_out, v_asst != NULL, v_dict != NULL, v_lang != NULL);
+
+    if (v_asst) {
+        CFRelease(v_asst);
+    }
+    if (v_dict) {
+        CFRelease(v_dict);
+    }
+    if (v_lang) {
+        CFRelease(v_lang);
+    }
+
+    if (plan.write_assistant_false) {
+        CFPreferencesSetValue(CFSTR(ZIZHAN_ASSISTANT_ENABLED_KEY), kCFBooleanFalse,
+            support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    if (plan.write_dictation_false) {
+        CFPreferencesSetValue(CFSTR(ZIZHAN_DICTATION_ENABLED_KEY), kCFBooleanFalse,
+            support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    if (plan.sync_support) {
+        Boolean saved = CFPreferencesSynchronize(support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        fprintf(stderr, "Zizhan keyboard18: assistant/dictation defaults saved=%u\n", (unsigned)saved);
+    }
+    if (plan.write_session_language) {
+        CFPreferencesSetValue(CFSTR(ZIZHAN_ASSISTANT_SESSION_LANG_KEY), CFSTR(ZIZHAN_ASSISTANT_DEFAULT_LANG),
+            backedup, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    if (plan.sync_backedup) {
+        Boolean saved = CFPreferencesSynchronize(backedup, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        fprintf(stderr, "Zizhan keyboard18: assistant session language default saved=%u\n", (unsigned)saved);
+    }
 }
 
 static void wake_home(void *unused)
@@ -4429,6 +4477,10 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         if(boot_option("zizhan_net_diag=1")){app_network_start(name);app_weather_start();}
         return;
     }
+    if(!strcmp(name,"InputUI")) {
+        zizhan_assistant_defaults();
+        return;
+    }
     if(!is_core_daemon_or_shell(name)) {
         (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
         zizhan_cllocation_policy();
@@ -4483,6 +4535,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
     fprintf(stderr,"Pong iPadOS18 adapter: %s (22H374)\n",name);
     if(strcmp(name,"Preferences")==0) {
+        zizhan_assistant_defaults();
         pong_settings18_start();
         if(boot_value("zizhan_accel_test=",(char[16]){0},16))
             dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,orientation_watch);
@@ -4522,6 +4575,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     }
     if(strcmp(name,"SpringBoard")==0) {
         springboard_process=true;
+        zizhan_assistant_defaults();
         if(zizhan_boot_uint_nonzero("zizhan_debugd=")) {
             static int zdbg_sb_tok;
             (void)notify_register_dispatch(ZIZHAN_DBG_DARWIN_NOTIFY,&zdbg_sb_tok,dispatch_get_main_queue(),^(int t){

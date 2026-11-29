@@ -341,9 +341,21 @@ IOReturn NativeAdrenoMemory::release()
         descriptor_->release();descriptor_=nullptr;
         native_adreno_trace_stage=34;
     }
-    if(pooled_) {poolGive(pool_offset_,bytes_);pooled_=false;prepared_=false;pool_offset_=0;}
-    if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
-    mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;
+    if(pooled_) {
+        if(cpu_mapped_ && mapping_ && spans_ && span_count_) {
+            const IOReturn status=NativeAdrenoDisconnectPooledPages(mapping_,spans_,span_count_,pool.write_combined);
+            if(status!=kIOReturnSuccess) {
+                quarantined_=true;
+                return status;
+            }
+        }
+        poolGive(pool_offset_,bytes_);
+        pooled_=false;
+        prepared_=false;
+        pool_offset_=0;
+    }
+    if(spans_) {IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);}
+    mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;cpu_mapped_=false;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoMemory::holdForDevice()

@@ -41,10 +41,11 @@ extern "C" void pong_touch_set_paused(int paused) __attribute__((weak));
 extern "C" int zizhan_hall_follow_active(void) __attribute__((weak));
 extern "C" int zizhan_outer_lid_closed(void) __attribute__((weak));
 extern "C" uint32_t zizhan_outer_fold_mode(void) __attribute__((weak));
+extern "C" void pong_gpu_dcvs_wake(void);
 
 namespace zizhan_display_power_service {
 static IOLock *service_lock;
-static ZizhanDisplayPowerRuntime runtime;
+static ZizhanDisplayPowerRuntime runtime{};
 static uint8_t runtime_ready;
 static uint8_t mode_parsed;
 static uint8_t unsupported_logged;
@@ -153,6 +154,7 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
     }
   } else if (runtime.cover_muted) {
     runtime.cover_muted = 0;
+    pong_gpu_dcvs_wake();
     if (runtime.state.state == ZizhanDisplayStateOn) {
       const int dsi = zizhan_dsi_power_sequence(ZizhanDisplayOnCommands, ZizhanDisplayOnWaits, 2, 1);
       const int bl = (dsi == 0) ? pong_backlight_set(runtime.cover_saved_bl, 1000) : -1;
@@ -221,6 +223,9 @@ extern "C" int zizhan_display_power_request(uint32_t count,const uint64_t *in,
           (unsigned)runtime.cover_saved_bl);
   }
   if (result == ZizhanDisplayPowerOk) {
+    if (report.target == ZizhanDisplayTargetOn) {
+      pong_gpu_dcvs_wake();
+    }
     if (pong_touch_set_paused) {
       pong_touch_set_paused((runtime.cover_muted || report.target == ZizhanDisplayTargetOff) ? 1 : 0);
     }

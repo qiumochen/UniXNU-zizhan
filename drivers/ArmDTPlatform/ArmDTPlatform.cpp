@@ -46,6 +46,7 @@ volatile uint32_t pong_zc_flipped_tag = 0;
 int zizhan_dsi_power_sequence(const uint8_t *, const uint16_t *, uint32_t, int) { return -1; }
 void pong_scanout_set_cover_redirect(int) {}
 uint32_t pong_scanout_cover_snapshot(const uint8_t **, uint64_t *, uint32_t *, uint32_t *, uint32_t *) { return 0; }
+void pong_gpu_dcvs_wake(void) {}
 }
 #endif
 #if !XNU_PONG_WIFI

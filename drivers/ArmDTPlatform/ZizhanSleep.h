@@ -68,6 +68,8 @@ int pong_battery_request_refresh(int slow);
 int pong_battery_gauge_snapshot(int32_t *charge_uah, int32_t *volt_mv, int32_t *curr_ma, uint32_t *cycles);
 int zizhan_audio_sleep_busy(void);
 int zizhan_cam_sleep_busy(void);
+int zizhan_sleep_in_progress(void);
+void pong_gpu_dcvs_wake(void);
 }
 
 namespace zizhan_sleep {
@@ -239,6 +241,9 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
   switch (message) {
   case kIOMessageSystemWillSleep:
     __atomic_store_n(&gSleepInProgress, 1u, __ATOMIC_RELEASE);
+    for (unsigned w = 0u; w < 120u && zizhan_cam_sleep_busy() != 0; ++w) {
+      IOSleep(5);
+    }
     gWakeSource = ZizhanWakeNone;
     gGpio62ClosedAtSleep = tlmmGpio62Closed();
     gLidClosedAtSleep = effectiveLidClosedNow();
@@ -258,6 +263,7 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     const uint32_t wasSleeping = __atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE);
     zizhan_standby_rpmh_sleep(0);
     pong_cpu_policy_set_sleep(0);
+    pong_gpu_dcvs_wake();
     zizhan_outer_panel_sleep(0);
     zizhan_mpss_set_system_sleep(0);
     pong_wifi_set_system_sleep(0);
@@ -272,6 +278,7 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
   case kIOMessageSystemWillPowerOn: {
     zizhan_standby_rpmh_sleep(0);
     pong_cpu_policy_set_sleep(0);
+    pong_gpu_dcvs_wake();
     pong_wifi_set_system_sleep(0);
     zizhan_mpss_set_system_sleep(0);
     const int lidNow = effectiveLidClosedNow() ? 1 : 0;
@@ -599,3 +606,7 @@ static void start(IOService *) {
 }
 
 } // namespace zizhan_sleep
+
+extern "C" int zizhan_sleep_in_progress(void) {
+  return __atomic_load_n(&zizhan_sleep::gSleepInProgress, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}

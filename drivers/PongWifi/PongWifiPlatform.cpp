@@ -15,6 +15,7 @@
 #include "../PongAdreno/ArmSmmu4K/ArmSmmu4KProgram.h"
 #include "PongWifiInputs.h"
 #include "PongWifiTestInputs.h"
+#include "PongWifiMsi.h"
 #include "QcomRpmh.h"
 #include "../PongPower/ZizhanRpmhBatch.h"
 #include "../PongPower/ZizhanRpmhReceipt.h"
@@ -63,6 +64,10 @@ uint32_t idleMs=5;   // zizhan_wifi_idle_ms (POWER-06)
 uint32_t raiseMs=100;  // zizhan_wifi_raise_ms (POWER-06): emulated interrupt fallback period (default 100; 1 = the old every-ms raise); MSIs raise at once
 uint32_t psMode=2;   // zizhan_wifi_ps (POWER-06): daily default 2 = power save while the display is off; 0 disables
 volatile int gWifiSystemAsleep=0;
+volatile int gWifiQuiesced=0;
+volatile int gWifiWorkerLoopActive=0;
+volatile uint64_t gWifiWakeBoostUntil=0;
+PongWifiMsiGuard msiGuard{};
 extern "C" int zizhan_display_power_state(void);
 extern "C" int nw_wifi_set_ps(int on);
 extern "C" void nw_wifi_mhi_state(char *out,int n);
@@ -631,25 +636,30 @@ void enableAspm() {
 void signalWorker() {__atomic_store_n(&wake,1,__ATOMIC_RELEASE);thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)));}
 void irq(void *) {
  unsigned pending=dbi.r(MsiStatus);
- if(pending){dbi.w(MsiStatus,pending);__atomic_fetch_add(&msiArrivals,1,__ATOMIC_RELAXED);}
+ if(pending) {
+  dbi.w(MsiStatus,pending);
+  __atomic_fetch_add(&msiArrivals,1,__ATOMIC_RELEASE);
+ }
  // Only this port's MSI group is enabled in PARF. Drop the aggregator's
  // level before EOI; no unrelated PCIe status is acknowledged here.
  parf.w(0x228,ParfMsi0);
- static unsigned empty;
- empty=pending?0:empty+1;
- if(empty>=64){dbi.w(MsiEnable,0);parf.w(0x22c,parf.r(0x22c)&~ParfMsi0);}
+ if(pong_wifi_msi_on_irq(&msiGuard,pending)) {
+  dbi.w(MsiEnable,0);
+  parf.w(0x22c,parf.r(0x22c)&~ParfMsi0);
+ }
  signalWorker();
 }
 void worker(void *,wait_result_t) {
  uint32_t diagnostic=0;progressDiagnostic=PE_parse_boot_argn("pong_wifi_diag",&diagnostic,sizeof diagnostic)&&diagnostic==1;
  // UFS owns another SID on the same APPSSMMU: serialize initial bank lease.
- unsigned n=0;for(;n<180&&!pong_ufs_ready();n++)IOSleep(500);
+ unsigned n=0;for(;n<180&&!pong_ufs_ready();n++) {IOSleep(500);}
  if(n==180){fail("UFS prerequisites absent; WiFi skipped");goto done;}
  IOSleep(2000);
- if(!coldLink()||!isolation())goto done;
+ if(!coldLink()||!isolation()) {goto done;}
  // nw_abi.h requires events before start/step. Early station completion
  // must not be lost while the board is still waiting for its hardware MAC.
  if(!pong_wifi_net_prepare()){fail("network event setup failed");goto done;}
+ pong_wifi_msi_init(&msiGuard);
  dbi.w(MsiEnable,0);dbi.w(MsiMask,~0u);dbi.w(MsiStatus,~0u);
  dbi.w(MsiAddressLo,unsigned(Iova+0x40));dbi.w(MsiAddressHi,unsigned((Iova+0x40)>>32));
  parf.w(0x22c,0);parf.w(0x228,ParfMsi0);
@@ -660,27 +670,75 @@ void worker(void *,wait_result_t) {
  blocks[0]={0,uint32_t(ArenaBytes),false};blockCount=1;
  {static const lx_platform platform={now,sleep,poll,log,halt,alloc,freeHeap,dmaAlloc,dmaFree,dmaMap,dmaSync,fwGet};
   static nw_board board;board={const_cast<uint8_t *>(bar.v),0x200000,0x1103,uint16_t(msiCap),800,cfgRead,cfgWrite,msiTarget,mapPhys};
-  if(cfgWrite(4,2,6))goto done;
+  if(cfgWrite(4,2,6)) {goto done;}
   initDeadline=now()+90000;int r=nw_wifi_start(&platform,&board);if(r){IOLog("PongWifi: ath11k start failed=%d\n",r);goto done;}
  }
  __atomic_store_n(&zizhan_wifi_chip_up,1,__ATOMIC_RELEASE);
- if(PE_parse_boot_argn("zizhan_wifi_idle_ms",&idleMs,sizeof idleMs)&&(idleMs<1||idleMs>500))idleMs=5;
+ if(PE_parse_boot_argn("zizhan_wifi_idle_ms",&idleMs,sizeof idleMs)&&(idleMs<1||idleMs>500)) {idleMs=5;}
  IOLog("PongWifi: idle wait %u ms\n",idleMs);
  PE_parse_boot_argn("zizhan_wifi_aspm",&aspmMode,sizeof aspmMode);
  PE_parse_boot_argn("zizhan_wifi_ps",&psMode,sizeof psMode);
- if(PE_parse_boot_argn("zizhan_wifi_raise_ms",&raiseMs,sizeof raiseMs)&&(raiseMs<1||raiseMs>1000))raiseMs=100;
+ if(PE_parse_boot_argn("zizhan_wifi_raise_ms",&raiseMs,sizeof raiseMs)&&(raiseMs<1||raiseMs>1000)) {raiseMs=100;}
  IOLog("PongWifi: interrupt fallback %u ms\n",raiseMs);
- {bool net=false,irqSeen=false;uint64_t diagnosticsAt=0;for(;;){if(!irqSeen&&__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED)){irqSeen=true;log(6,"QCA6490 MSI delivered by GIC");}progress(1);poll();progress(2);int busy=nw_wifi_step();progress(3);nw_wifi_status st={};nw_wifi_status_get(&st);progress(4);
-   if(!net&&st.channels&&st.state!=NW_STA_OFF&&nw_wifi_stats.stage>=4&&!nw_wifi_stats.last_err){bool valid=false;for(unsigned i=0;i<6;i++)valid|=st.mac[i]!=0;if(valid&&!(st.mac[0]&1)){initDeadline=0;net=true;
+ __atomic_store_n(&gWifiWorkerLoopActive,1,__ATOMIC_RELEASE);
+ {bool net=false,irqSeen=false;int psShown=-1;uint64_t diagnosticsAt=0;
+  for(;;) {
+   if(__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0) {
+    if(net&&psShown!=1) {
+     psShown=1;
+     (void)nw_wifi_set_ps(1);
+    }
+    for(unsigned drain=0;drain<8u;++drain) {
+     poll();
+     if(!nw_wifi_step()) {
+      break;
+     }
+    }
+    __atomic_store_n(&gWifiQuiesced,1,__ATOMIC_RELEASE);
+    while(__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0) {
+     assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)),THREAD_UNINT,250u,kMillisecondScale);
+     if(__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)==0) {
+      thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)));
+     }
+     thread_block(THREAD_CONTINUE_NULL);
+     __atomic_store_n(&wake,0,__ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gWifiQuiesced,0,__ATOMIC_RELEASE);
+    continue;
+   }
+   const uint64_t tLoop=now();
+   const int msiAct=pong_wifi_msi_worker_step(&msiGuard,tLoop,__atomic_load_n(&msiArrivals,__ATOMIC_ACQUIRE));
+   if(msiAct==1) {
+    dbi.w(MsiStatus,~0u);
+    parf.w(0x228,ParfMsi0);
+    dbi.w(MsiEnable,~0u);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    parf.w(0x22c,parf.r(0x22c)|ParfMsi0);
+    IOLog("PongWifi: re-armed PCIe0 SPI140 MSI after cooldown (strike %u/%u)\n",
+          __atomic_load_n(&msiGuard.strikes,__ATOMIC_RELAXED),unsigned(PONG_WIFI_MSI_MAX_STRIKES));
+   } else if(msiAct==2) {
+    IOLog("PongWifi: PCIe0 SPI140 empty-IRQ storm persisted (%u strikes); keeping MSI masked with %u/%u ms fast poll\n",
+          __atomic_load_n(&msiGuard.strikes,__ATOMIC_RELAXED),unsigned(PONG_WIFI_FALLBACK_IDLE_MS),unsigned(PONG_WIFI_FALLBACK_RAISE_MS));
+   }
+   if(!irqSeen&&__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED)){irqSeen=true;log(6,"QCA6490 MSI delivered by GIC");}
+   progress(1);poll();progress(2);int busy=nw_wifi_step();progress(3);nw_wifi_status st={};nw_wifi_status_get(&st);progress(4);
+   if(!net&&st.channels&&st.state!=NW_STA_OFF&&nw_wifi_stats.stage>=4&&!nw_wifi_stats.last_err){bool valid=false;for(unsigned i=0;i<6;i++) {valid|=st.mac[i]!=0;}if(valid&&!(st.mac[0]&1)){initDeadline=0;net=true;
      auto chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(chosen){chosen->setProperty("mac-address-wifi0",st.mac,6);chosen->release();}
-     void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!handle)goto done;
-     PongWifiNetStaticInit();if(OSMetaClass::postModLoad(handle)!=kIOReturnSuccess)goto done;
+     void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!handle) {goto done;}
+     PongWifiNetStaticInit();if(OSMetaClass::postModLoad(handle)!=kIOReturnSuccess) {goto done;}
      pong_wifi_net_start(st.mac);log(6,"QCA6490 station ready; starting actual scan");nw_wifi_scan(nullptr,0);
    }}
    if(net) {
     static uint64_t aspmAt;
-    if(aspmMode==1&&aspmAt!=~0ull){if(!aspmAt)aspmAt=now()+30000;else if(now()>=aspmAt){aspmAt=~0ull;enableAspm();}}
-    if(psMode==2){static int shown=-1;const int off=(zizhan_display_power_state()==0||__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0);if(off!=shown){shown=off;nw_wifi_set_ps(off);}}
+    if(aspmMode==1&&aspmAt!=~0ull){if(!aspmAt){aspmAt=now()+30000;}else if(now()>=aspmAt){aspmAt=~0ull;enableAspm();}}
+    if(psMode==2) {
+     const int wantPs=pong_wifi_want_ps(
+         psMode,
+         zizhan_display_power_state()==0?1:0,
+         __atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0?1:0,
+         pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)));
+     if(wantPs!=psShown){psShown=wantPs;nw_wifi_set_ps(wantPs);}
+    }
     progress(5);testNetwork(st);
     if(now()>=diagnosticsAt) {
      diagnosticsAt=now()+15000;
@@ -692,24 +750,29 @@ void worker(void *,wait_result_t) {
     }
    }
    progress(7);
-   // POWER-06: an idle pass used to sleep a fixed 5 ms (200 wake-ups a second, each polling the rings over PCIe). With
-   // zizhan_wifi_idle_ms=<ms> an idle pass waits for the MSI handler or a queued frame (signalWorker) for at most that long;
-   // the timeout stays because irq() turns MSI off after 64 empty interrupts. Default 5 keeps the old cadence; screen-off relaxes to >=50 ms.
-   if(busy)IOSleep(1);
-   else if(!__atomic_exchange_n(&wake,0,__ATOMIC_ACQ_REL)) {
-    const uint32_t effIdle=(zizhan_display_power_state()==0&&idleMs<50u)?50u:idleMs;
+   if(busy) {
+    IOSleep(1);
+   } else if(!__atomic_exchange_n(&wake,0,__ATOMIC_ACQ_REL)) {
+    const uint32_t effIdle=pong_wifi_effective_idle_ms(
+        idleMs,
+        zizhan_display_power_state()==0?1:0,
+        pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
+        __atomic_load_n(&msiGuard.masked,__ATOMIC_ACQUIRE)!=0u?1:0);
     assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)),THREAD_UNINT,effIdle,kMillisecondScale);
     // A signal that landed between the exchange and assert_wait is not lost: wake ourselves, so the block returns at once.
     if(__atomic_load_n(&wake,__ATOMIC_ACQUIRE)){thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)));}
     thread_block(THREAD_CONTINUE_NULL);
     __atomic_store_n(&wake,0,__ATOMIC_RELEASE);
    }
- }}
- done: stopped=1;
+  }}
+ done:
+ __atomic_store_n(&gWifiWorkerLoopActive,0,__ATOMIC_RELEASE);
+ __atomic_store_n(&gWifiQuiesced,1,__ATOMIC_RELEASE);
+ stopped=1;
  // A mapped address does not prove a powered device. Failed GDSC/clock
  // prerequisites must not be followed by cleanup MMIO into a dead domain.
- if(hostMmioReady){if(dbi.v)dbi.w(MsiEnable,0);if(parf.v)parf.w(0x22c,0);}
- if(tlmm.v)pin(94,1u|1u<<9,0);
+ if(hostMmioReady){if(dbi.v){dbi.w(MsiEnable,0);}if(parf.v){parf.w(0x22c,0);}}
+ if(tlmm.v) {pin(94,1u|1u<<9,0);}
  log(3,"WiFi initialization stopped; normal iOS boot continues, DMA retained");thread_terminate(current_thread());thread_block(THREAD_CONTINUE_NULL);
 }
 }
@@ -724,17 +787,42 @@ extern "C" void pong_wifi_wake(void) {signalWorker();}
 extern "C" int pong_wifi_irq_due(uint64_t t) {
  static uint64_t last;static uint32_t seen;
  const uint32_t arrived=__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED);
- const uint32_t effRaise=(zizhan_display_power_state()==0&&raiseMs<500u)?500u:raiseMs;
+ const uint32_t effRaise=pong_wifi_effective_raise_ms(
+     raiseMs,
+     zizhan_display_power_state()==0?1:0,
+     pong_wifi_in_wake_boost(t,__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
+     __atomic_load_n(&msiGuard.masked,__ATOMIC_ACQUIRE)!=0u?1:0);
  if(arrived!=seen||t-last>=effRaise){seen=arrived;last=t;return 1;}
  return 0;
 }
 // POWER-06: 802.11 station power save (build-pong-ath11k.py patches the shared nw_sta). zizhan_wifi_ps=1 always, =2 (default) while
 // the display is off (the worker follows the display and calls nw_wifi_set_ps); the wanted state at each link-up comes from here.
-extern "C" int pong_wifi_ps(void) {return psMode==1||(psMode==2&&(zizhan_display_power_state()==0||__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0));}
+extern "C" int pong_wifi_ps(void) {
+ return pong_wifi_want_ps(
+     psMode,
+     zizhan_display_power_state()==0?1:0,
+     __atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0?1:0,
+     pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)));
+}
 extern "C" void pong_wifi_set_system_sleep(int asleep) {
- __atomic_store_n(&gWifiSystemAsleep,asleep?1:0,__ATOMIC_RELEASE);
- signalWorker();
- if(asleep)IOSleep(25);
+ if(asleep) {
+  __atomic_store_n(&gWifiQuiesced,0,__ATOMIC_RELEASE);
+  __atomic_store_n(&gWifiSystemAsleep,1,__ATOMIC_RELEASE);
+  signalWorker();
+  if(__atomic_load_n(&gWifiWorkerLoopActive,__ATOMIC_ACQUIRE)!=0 && !__atomic_load_n(&stopped,__ATOMIC_ACQUIRE)) {
+   for(unsigned w=0;w<(PONG_WIFI_SLEEP_DRAIN_WAIT_MS/5u);++w) {
+    if(__atomic_load_n(&gWifiQuiesced,__ATOMIC_ACQUIRE)!=0 || __atomic_load_n(&stopped,__ATOMIC_ACQUIRE)!=0) {
+     break;
+    }
+    IOSleep(5);
+   }
+  }
+ } else {
+  __atomic_store_n(&gWifiWakeBoostUntil,now()+uint64_t(PONG_WIFI_WAKE_BOOST_MS),__ATOMIC_RELEASE);
+  __atomic_store_n(&gWifiSystemAsleep,0,__ATOMIC_RELEASE);
+  __atomic_store_n(&gWifiQuiesced,0,__ATOMIC_RELEASE);
+  signalWorker();
+ }
 }
 extern "C" void native_wifi_logf(int level,const char *fmt,...) {char line[256];va_list a;va_start(a,fmt);vsnprintf(line,sizeof line,fmt,a);va_end(a);log(level,line);}
 extern "C" void pong_wifi_start_optional(void) {

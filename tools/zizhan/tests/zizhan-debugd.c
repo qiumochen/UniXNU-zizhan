@@ -304,6 +304,13 @@ static void run_unit_tests(void) {
     assert(zizhan_dbg_token_eq(good, strlen(good), "0123456789abcdef0123456789abcdee", 32) == 0);
     assert(zizhan_dbg_token_eq(good, strlen(good), "0123456789abcdef", 16) == 0);
     assert(zizhan_dbg_token_eq("short", 5, "short", 5) == 0); /* < 16 bytes refused */
+    char long_tok[256];
+    memset(long_tok, 'a', sizeof(long_tok) - 1u);
+    long_tok[sizeof(long_tok) - 1u] = '\0';
+    assert(zizhan_dbg_token_eq(good, strlen(good), long_tok, strlen(long_tok)) == 0); /* > MAX_LEN refused */
+    assert(zdbg_query_i64("ms=999999999999999999999999999", "ms", 55) == 55); /* ERANGE -> default */
+    assert(zdbg_clamp_u32(-5, 10u, 5000u) == 10u); /* negative clamped instead of wrapping */
+    assert(zdbg_clamp_u32(99999, 10u, 5000u) == 5000u);
     const char *am = NULL;
     assert(strcmp(zizhan_dbg_select_bind_ip(64u, 0, &am), "0.0.0.0") == 0 && strcmp(am, "bearer-token") == 0);
     /* HIGH-NEW-1: zizhan_dbg_notoken=1 MUST force 127.0.0.1 even if /chosen/zizhan-dbg-token is 64B! */

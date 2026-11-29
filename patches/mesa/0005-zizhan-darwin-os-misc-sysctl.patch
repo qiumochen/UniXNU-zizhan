@@ -1,0 +1,53 @@
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+index 7c1bf83..ad68d0b 100644
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -356,7 +356,7 @@ os_set_option(const char *name, const char *value, bool override)
+ bool
+ os_get_total_physical_memory(uint64_t *size)
+ {
+-#if HAVE_SYSCONF
++#if HAVE_SYSCONF && !DETECT_OS_APPLE
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+@@ -484,7 +484,7 @@ os_get_available_system_memory(uint64_t *size)
+ bool
+ os_get_page_size(uint64_t *size)
+ {
+-#if HAVE_SYSCONF
++#if HAVE_SYSCONF && !DETECT_OS_APPLE
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+    if (page_size <= 0)
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 9c1b2a0..e4d91a8 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -8,6 +8,7 @@
+ #include <pthread.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <sys/sysctl.h>
+ #include <unistd.h>
+ 
+ #include <IOKit/IOKitLib.h>
+@@ -1103,6 +1104,18 @@ tu_knl_darwin_load(struct tu_instance *instance)
+     * Reporting the whole RAM budget made CA's caches exceed the 170 MiB
+     * non-render-server aperture even when physical pages were available. */
+    device->heap.size = MIN2(tu_get_system_heap_size(device), info->va_size);
++   if (device->heap.size == 0 && info->va_size > 0) {
++      /* zizhan U-01 safety net under -DNDEBUG: never leave heap.size == 0 in
++       * strict WebKit.GPU sandboxes, while preserving the scoped va_size cap. */
++      uint64_t memsize = 0;
++      size_t len = sizeof(memsize);
++      int mib[2] = { CTL_HW, HW_MEMSIZE };
++      uint64_t fallback = 4ULL * 1024ULL * 1024ULL * 1024ULL;
++      if (sysctl(mib, 2, &memsize, &len, NULL, 0) == 0 && memsize > 0) {
++         fallback = (memsize * 3) / 4;
++      }
++      device->heap.size = MIN2(fallback, info->va_size);
++   }
+    device->heap.used = 0u;
+    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+ 

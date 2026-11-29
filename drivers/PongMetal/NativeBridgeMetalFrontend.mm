@@ -748,7 +748,7 @@ static void notified(void *context,uint64_t value) {
 @property(atomic,copy) NSData *responsibleTaskIDs;
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
-@property(nonatomic) BOOL schedulingDelivered;
+@property(nonatomic) BOOL schedulingDelivered,completionDelivered;
 - (void)refuse:(NSString *)what;
 @end
 @interface NBEncoder : NBObject
@@ -943,6 +943,27 @@ static void waitForResource(id resource) {
  [self drawIndexedPrimitives:t indexCount:n indexType:k indexBuffer:b indexBufferOffset:o instanceCount:1 baseVertex:0 baseInstance:0];
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {(void)r;(void)u;(void)s;}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+ [self memoryBarrierWithScope:scope afterStages:0 beforeStages:0];
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+ (void)after;(void)before;
+ static constexpr MTLBarrierScope kRenderTargetsScope=static_cast<MTLBarrierScope>(1u<<2);
+ if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|kRenderTargetsScope)) {
+  [self.commandBuffer refuse:@"invalid barrier scope"];
+  return;
+ }
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+ (void)after;(void)before;
+ for(NSUInteger i=0;i<count;i++) {
+  id r=resources[i];
+  if(![r isKindOfClass:[NBBuffer class]] && ![r isKindOfClass:[NBTexture class]]) {
+   [self.commandBuffer refuse:@"missing or foreign barrier resource"];
+   return;
+  }
+ }
+}
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
 @end
@@ -993,15 +1014,39 @@ static void waitForResource(id resource) {
 - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)o sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)image
             sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
      destinationOrigin:(MTLOrigin)dO {
- if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
+ if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1]) {
+  return;
+ }
  const uint64_t size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
  [self check:nmb_blit_buffer_to_texture(self.handle,[(NBBuffer *)s handle],o,row,image,size,[(NBTexture *)d handle],slice,level,b) what:"copyFromBuffer:toTexture:"];
 }
+- (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)o sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)image
+            sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
+     destinationOrigin:(MTLOrigin)dO options:(MTLBlitOption)options {
+ if(options!=MTLBlitOptionNone) {
+  [self.commandBuffer refuse:@"unsupported blit options"];
+  return;
+ }
+ [self copyFromBuffer:s sourceOffset:o sourceBytesPerRow:row sourceBytesPerImage:image
+           sourceSize:z toTexture:d destinationSlice:slice destinationLevel:level destinationOrigin:dO];
+}
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
                toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image {
- if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1])return;
+ if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1]) {
+  return;
+ }
  const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth};
  [self check:nmb_blit_texture_to_buffer(self.handle,[(NBTexture *)s handle],slice,level,a,size,[(NBBuffer *)d handle],o,row,image) what:"copyFromTexture:toBuffer:"];
+}
+- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
+               toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image
+                options:(MTLBlitOption)options {
+ if(options!=MTLBlitOptionNone) {
+  [self.commandBuffer refuse:@"unsupported blit options"];
+  return;
+ }
+ [self copyFromTexture:s sourceSlice:slice sourceLevel:level sourceOrigin:so sourceSize:z
+              toBuffer:d destinationOffset:o destinationBytesPerRow:row destinationBytesPerImage:image];
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
  if(![self textures:NB_OBJECTS(t) count:1])return;
@@ -1112,8 +1157,41 @@ static void scheduled(void *context);
  }
  return [self encoder:[NBRenderEncoder new] handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
 }
-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+ if(!block) {
+  return;
+ }
+ MTLCommandBufferHandler copy=[block copy];
+ bool already=false;
+ @synchronized(self) {
+  if(_schedulingDelivered) {
+   already=true;
+  } else {
+   [_scheduledHandlers addObject:copy];
+  }
+ }
+ if(already) {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{copy((id<MTLCommandBuffer>)self);});
+ }
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+ if(!block) {
+  return;
+ }
+ MTLCommandBufferHandler copy=[block copy];
+ bool already=false;
+ @synchronized(self) {
+  if(_completionDelivered) {
+   already=true;
+  } else {
+   [_completedHandlers addObject:copy];
+  }
+ }
+ if(already) {
+  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
+  dispatch_async(queue,^{copy((id<MTLCommandBuffer>)self);});
+ }
+}
 // A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
 - (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
@@ -1133,19 +1211,28 @@ static void scheduled(void *context);
   const uint64_t took=nowUs()-self.committedUs;
   std::lock_guard<std::mutex> lock(gCommitLock);
   CommitRecord &r=gCommitRing[self.commitIndex%32];
-  if(r.index==self.commitIndex)r.scheduledUs=took;
+  if(r.index==self.commitIndex) {
+   r.scheduledUs=took;
+  }
  }
- NSArray *handlers;
- @synchronized(self){
-  _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
+ NSArray *handlers=nil;
+ bool leave=false;
+ @synchronized(self) {
+  if(!_schedulingDelivered) {
+   _schedulingDelivered=YES;
+   leave=true;
+   handlers=[_scheduledHandlers copy];
+   [_scheduledHandlers removeAllObjects];
+  }
  }
- void (^run)(void)=^{
-  for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
-  dispatch_group_leave(self->_schedulingHandlers);
- };
  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
  // deadlock checks. The queue's completionQueue routes completed handlers only.
- run();
+ if(leave) {
+  for(MTLCommandBufferHandler block in handlers) {
+   block((id<MTLCommandBuffer>)self);
+  }
+  dispatch_group_leave(self->_schedulingHandlers);
+ }
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
 - (void)finish {
@@ -1154,18 +1241,41 @@ static void scheduled(void *context);
  // release point. A retained completed command must not pin every old frame.
  [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
  @synchronized(gInFlight){[gInFlight removeObject:self];}
- NSArray *completedHandlers;
- @synchronized(self){
-  // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
-  if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
-  completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+ NSArray *scheduledHandlers=nil;
+ bool leaveScheduling=false;
+ NSArray *completedHandlers=nil;
+ @synchronized(self) {
+  // zizhan U-02: Metal guarantees scheduled handlers run (ordered before completed handlers) even when a
+  // command buffer fails with MTLCommandBufferStatusError; ANGLE Metal (Electron/QQ) advances mScheduledSerial
+  // inside addScheduledHandler: and blocks EGL_ClientWaitSyncKHR on it.
+  if(!_schedulingDelivered) {
+   _schedulingDelivered=YES;
+   leaveScheduling=true;
+   scheduledHandlers=[_scheduledHandlers copy];
+   [_scheduledHandlers removeAllObjects];
+  }
+  _completionDelivered=YES;
+  completedHandlers=[_completedHandlers copy];
+  [_completedHandlers removeAllObjects];
+ }
+ if(leaveScheduling) {
+  for(MTLCommandBufferHandler block in scheduledHandlers) {
+   block((id<MTLCommandBuffer>)self);
+  }
+  dispatch_group_leave(self->_schedulingHandlers);
  }
  void (^run)(void)=^{
-  for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);
+  for(MTLCommandBufferHandler block in completedHandlers) {
+   block((id<MTLCommandBuffer>)self);
+  }
   dispatch_group_leave(self->_handlers);
  };
  dispatch_queue_t queue=_queue.completionQueue;
- if(queue)dispatch_async(queue,run);else run();
+ if(queue) {
+  dispatch_async(queue,run);
+ } else {
+  run();
+ }
 }
 - (void)commit {
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}

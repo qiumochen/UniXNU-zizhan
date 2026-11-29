@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -22,6 +23,24 @@ class AvCapture18Tests(unittest.TestCase):
             )
             out = subprocess.check_output([str(exe)], text=True)
             self.assertIn("PASS avcapture18", out)
+
+            if sys.platform == "darwin" and shutil.which("xcrun"):
+                objc_exe = Path(td) / "avcapture18_objc"
+                subprocess.run(
+                    ["xcrun", "--sdk", "macosx", "clang", "-O1", "-std=c11",
+                     "-Wall", "-Wextra", "-Werror", "-fblocks",
+                     "-DZIZHAN_AVCAP_OBJC_TEST=1",
+                     str(src), "-lobjc",
+                     "-framework", "CoreFoundation",
+                     "-framework", "CoreGraphics",
+                     "-framework", "Foundation",
+                     "-framework", "QuartzCore",
+                     "-framework", "AVFoundation",
+                     "-o", str(objc_exe)],
+                    check=True,
+                )
+                objc_out = subprocess.check_output([str(objc_exe)], text=True)
+                self.assertIn("PASS avcapture18", objc_out)
 
 
 if __name__ == "__main__":

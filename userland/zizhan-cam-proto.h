@@ -278,7 +278,10 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
     uint8_t *bgra_out, uint16_t dst_w, uint16_t dst_h,
     uint16_t *out_mean10, uint16_t *out_r10, uint16_t *out_g10, uint16_t *out_b10)
 {
-    if (!raw10 || !bgra_out || src_w < 8u || src_h < 8u || !dst_w || !dst_h) {
+    const uint16_t eff_w = (uint16_t)(src_w & ~3u);
+    const uint16_t eff_h = (uint16_t)(src_h & ~1u);
+    if (!raw10 || !bgra_out || eff_w < 8u || eff_h < 8u || !dst_w || !dst_h ||
+        src_stride < (uint32_t)(eff_w / 4u) * 5u) {
         return 0u;
     }
 
@@ -291,11 +294,11 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
     memset(hist, 0, sizeof(hist));
     memset(bin_max, 0, sizeof(bin_max));
 
-    const uint16_t step_xy = (src_w >= 640u && src_h >= 480u) ? 8u : 4u;
-    for (uint16_t y = 0; y + 1u < src_h; y = (uint16_t)(y + step_xy)) {
-        for (uint16_t x = 0; x + 3u < src_w; x = (uint16_t)(x + step_xy)) {
+    const uint32_t step_xy = (eff_w >= 640u && eff_h >= 480u) ? 8u : 4u;
+    for (uint32_t y = 0; y + 1u < eff_h; y += step_xy) {
+        for (uint32_t x = 0; x + 3u < eff_w; x += step_xy) {
             uint16_t rv = 0, gv = 0, bv = 0;
-            zizhan_cam_read_quad_rgb(raw10, src_stride, x, y, bayer_order, &rv, &gv, &bv);
+            zizhan_cam_read_quad_rgb(raw10, src_stride, (uint16_t)x, (uint16_t)y, bayer_order, &rv, &gv, &bv);
             sum_r += rv;
             sum_g += gv;
             sum_b += bv;
@@ -368,8 +371,6 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
         *io_dgain_q8 = dgain_q8;
     }
 
-    const uint16_t eff_w = (uint16_t)(src_w & ~3u);
-    const uint16_t eff_h = (uint16_t)(src_h & ~1u);
     const int rot = ((rot_cw_deg % 360) + 360) % 360;
     const int transposed = (rot == 90 || rot == 270) ? 1 : 0;
     const uint16_t rot_w = transposed ? eff_h : eff_w;
@@ -391,14 +392,14 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
     const int use_spatial = (eff_w >= (uint16_t)(dst_w / 2u) && eff_h >= (uint16_t)(dst_h / 2u)) ? 1 : 0;
 
     uint64_t luma_sum = 0;
-    for (uint16_t oy = 0; oy < dst_h; ++oy) {
-        const uint16_t uy = flip_y ? (uint16_t)(dst_h - 1u - oy) : oy;
-        const uint16_t ry = (uint16_t)(crop_y0 + (((uint32_t)uy * (uint32_t)crop_h) / (uint32_t)dst_h));
+    for (uint32_t oy = 0; oy < dst_h; ++oy) {
+        const uint32_t uy = flip_y ? ((uint32_t)dst_h - 1u - oy) : oy;
+        const uint16_t ry = (uint16_t)(crop_y0 + ((uy * (uint32_t)crop_h) / (uint32_t)dst_h));
         uint8_t *dst_row = bgra_out + (size_t)oy * dst_w * 4u;
 
-        for (uint16_t ox = 0; ox < dst_w; ++ox) {
-            const uint16_t ux = mirror_x ? (uint16_t)(dst_w - 1u - ox) : ox;
-            const uint16_t rx = (uint16_t)(crop_x0 + (((uint32_t)ux * (uint32_t)crop_w) / (uint32_t)dst_w));
+        for (uint32_t ox = 0; ox < dst_w; ++ox) {
+            const uint32_t ux = mirror_x ? ((uint32_t)dst_w - 1u - ox) : ox;
+            const uint16_t rx = (uint16_t)(crop_x0 + ((ux * (uint32_t)crop_w) / (uint32_t)dst_w));
 
             uint16_t sx = rx, sy = ry;
             if (rot == 90) {
@@ -551,17 +552,21 @@ static inline int zizhan_cam_preview_quarter_turns_cw(int lid_closed, long windo
 static inline uint32_t zizhan_cam_raw10_sharpness(
     const uint8_t *raw10, uint16_t src_w, uint16_t src_h, uint16_t src_stride)
 {
-    if (!raw10 || src_w < 32u || src_h < 32u || src_stride < (uint32_t)(src_w * 10u / 8u)) { return 0u; }
-    const uint16_t x0 = (src_w / 4u) & ~3u;
-    const uint16_t x1 = ((src_w * 3u) / 4u) & ~3u;
-    const uint16_t y0 = (src_h / 4u) & ~1u;
-    const uint16_t y1 = ((src_h * 3u) / 4u) & ~1u;
+    const uint16_t eff_w = (uint16_t)(src_w & ~3u);
+    const uint16_t eff_h = (uint16_t)(src_h & ~1u);
+    if (!raw10 || eff_w < 32u || eff_h < 32u || src_stride < (uint32_t)(eff_w / 4u) * 5u) {
+        return 0u;
+    }
+    const uint32_t x0 = (eff_w / 4u) & ~3u;
+    const uint32_t x1 = ((eff_w * 3u) / 4u) & ~3u;
+    const uint32_t y0 = (eff_h / 4u) & ~1u;
+    const uint32_t y1 = ((eff_h * 3u) / 4u) & ~1u;
     uint64_t energy = 0;
     uint32_t samples = 0;
-    for (uint16_t y = y0; y + 4u < y1; y += 4u) {
+    for (uint32_t y = y0; y + 4u < y1; y += 4u) {
         const uint8_t *r0 = raw10 + (size_t)y * src_stride;
         const uint8_t *r2 = raw10 + (size_t)(y + 2u) * src_stride;
-        for (uint16_t x = x0; x + 8u < x1; x += 8u) {
+        for (uint32_t x = x0; x + 8u < x1; x += 8u) {
             const uint8_t *b00 = r0 + (size_t)(x / 4u) * 5u;
             const uint8_t *b04 = r0 + (size_t)((x + 4u) / 4u) * 5u;
             const uint8_t *b20 = r2 + (size_t)(x / 4u) * 5u;
@@ -838,26 +843,34 @@ static inline int zizhan_qr_decode_grid(const uint8_t grid[44 * 44], uint8_t n,
 
 static inline int zizhan_qr_scan_bgra(const uint8_t *bgra, uint16_t w, uint16_t h, uint32_t stride,
                                       char *out_str, size_t out_cap, uint16_t out_box[4]) {
-    if (!bgra || !out_str || out_cap < 4u || w < 48u || h < 48u) return 0;
+    if (!bgra || !out_str || out_cap < 4u || w < 48u || h < 48u || stride < (uint32_t)w * 4u) {
+        return 0;
+    }
     typedef struct { int16_t cx, cy, span; uint8_t thr; } ZQrFinder;
     ZQrFinder fnd[24];
     unsigned nf = 0;
 
     /* Pass 1: Scan every 2nd row with local min/max contrast threshold for 1:1:3:1:1 finders */
-    for (uint16_t y = 4u; y + 4u < h; y += 2u) {
+    for (uint32_t y = 4u; y + 4u < h; y += 2u) {
         uint8_t lo = 255u, hi = 0u;
-        for (uint16_t x = 0; x < w; x += 4u) {
-            const uint8_t l = zizhan_qr_luma_at(bgra, w, h, stride, x, y);
-            if (l < lo) lo = l;
-            if (l > hi) hi = l;
+        for (uint32_t x = 0; x < w; x += 4u) {
+            const uint8_t l = zizhan_qr_luma_at(bgra, w, h, stride, (int32_t)x, (int32_t)y);
+            if (l < lo) {
+                lo = l;
+            }
+            if (l > hi) {
+                hi = l;
+            }
         }
-        if ((uint16_t)(hi - lo) < 76u) continue;
+        if ((uint16_t)(hi - lo) < 76u) {
+            continue;
+        }
         const uint8_t thr = (uint8_t)(((uint16_t)lo + (uint16_t)hi) >> 1);
 
         uint16_t run[5] = {0, 0, 0, 0, 0};
         unsigned st = 0;
-        for (uint16_t x = 0; x < w; ++x) {
-            const int dark = zizhan_qr_luma_at(bgra, w, h, stride, x, y) < thr;
+        for (uint32_t x = 0; x < w; ++x) {
+            const int dark = zizhan_qr_luma_at(bgra, w, h, stride, (int32_t)x, (int32_t)y) < thr;
             if (dark) {
                 if ((st & 1u) == 1u) { ++st; run[st] = 1u; }
                 else { ++run[st]; }
@@ -868,7 +881,7 @@ static inline int zizhan_qr_scan_bgra(const uint8_t *bgra, uint16_t w, uint16_t 
                         const int32_t htot = (int32_t)run[0] + run[1] + run[2] + run[3] + run[4];
                         const int32_t cx = (int32_t)x - (int32_t)run[4] - (int32_t)run[3] - ((int32_t)run[2] >> 1);
                         /* Cross-check vertical 1:1:3:1:1 through cx */
-                        int32_t y0 = y, y1 = y;
+                        int32_t y0 = (int32_t)y, y1 = (int32_t)y;
                         uint16_t vr[5] = {0, 0, 1u, 0, 0};
                         while (y0 > 0 && zizhan_qr_luma_at(bgra, w, h, stride, cx, y0 - 1) < thr && vr[2] <= htot) { --y0; ++vr[2]; }
                         while (y1 + 1 < (int32_t)h && zizhan_qr_luma_at(bgra, w, h, stride, cx, y1 + 1) < thr && vr[2] <= htot) { ++y1; ++vr[2]; }
@@ -904,38 +917,58 @@ static inline int zizhan_qr_scan_bgra(const uint8_t *bgra, uint16_t w, uint16_t 
             }
         }
     }
-    if (nf < 3u) return 0;
+    if (nf < 3u) {
+        return 0;
+    }
 
     /* Pass 2: Match right-angle (TL, TR, BL) triads and sample NxN grid */
     uint8_t grid[44 * 44];
     for (unsigned i = 0; i < nf; ++i) {
         for (unsigned j = 0; j < nf; ++j) {
-            if (j == i) continue;
+            if (j == i) {
+                continue;
+            }
             const int32_t ux = fnd[j].cx - fnd[i].cx, uy = fnd[j].cy - fnd[i].cy;
             const int32_t d_tr2 = ux * ux + uy * uy;
-            if (d_tr2 < 196) continue;
+            if (d_tr2 < 196) {
+                continue;
+            }
             for (unsigned k = 0; k < nf; ++k) {
-                if (k == i || k == j) continue;
+                if (k == i || k == j) {
+                    continue;
+                }
                 const int32_t vx = fnd[k].cx - fnd[i].cx, vy = fnd[k].cy - fnd[i].cy;
                 const int32_t d_bl2 = vx * vx + vy * vy;
-                if (d_bl2 * 4 < d_tr2 * 3 || d_bl2 * 3 > d_tr2 * 4) continue;
+                if (d_bl2 * 4 < d_tr2 * 3 || d_bl2 * 3 > d_tr2 * 4) {
+                    continue;
+                }
                 /* Right-handed TL->TR x TL->BL > 0 and nearly orthogonal */
                 const int64_t cross = (int64_t)ux * vy - (int64_t)uy * vx;
                 const int64_t dot   = (int64_t)ux * vx + (int64_t)uy * vy;
-                if (cross <= 0 || (dot * dot) * 16 > cross * cross) continue;
+                if (cross <= 0 || (dot * dot) * 16 > cross * cross) {
+                    continue;
+                }
 
                 const int32_t dist_px = (int32_t)zizhan_cam_isqrt16((uint32_t)(d_tr2 > 65024 ? 65024 : d_tr2));
                 const int32_t avg_span = ((int32_t)fnd[i].span + fnd[j].span + fnd[k].span) / 3;
-                if (avg_span < 12) continue;
+                if (avg_span < 12) {
+                    continue;
+                }
                 /* Estimate N = 7 + round(dist_px * 7 / avg_span), snapped to 4*ver + 17 */
                 int est_n = 7 + (dist_px * 7 + (avg_span >> 1)) / avg_span;
                 int ver0 = (est_n - 15) / 4;
-                if (ver0 < 1) ver0 = 1;
-                if (ver0 > 6) ver0 = 6;
+                if (ver0 < 1) {
+                    ver0 = 1;
+                }
+                if (ver0 > 6) {
+                    ver0 = 6;
+                }
 
                 for (int dv = -1; dv <= 1; ++dv) {
                     const int ver = ver0 + dv;
-                    if (ver < 1 || ver > 6) continue;
+                    if (ver < 1 || ver > 6) {
+                        continue;
+                    }
                     const uint8_t n = (uint8_t)(17 + 4 * ver);
                     const int32_t span_mod = (int32_t)n - 7; /* finder centers are at 3.5 and n - 3.5 */
                     const uint8_t thr = (uint8_t)(((uint16_t)fnd[i].thr + fnd[j].thr + fnd[k].thr) / 3u);
@@ -952,13 +985,26 @@ static inline int zizhan_qr_scan_bgra(const uint8_t *bgra, uint16_t w, uint16_t 
                     }
                     if (zizhan_qr_decode_grid(grid, n, out_str, out_cap)) {
                         if (out_box) {
+                            /* Compute axis-aligned bounding box across all 4 corners so 90/180/270-deg rotated QRs never collapse */
                             const int32_t pad = avg_span / 2;
-                            int32_t x0 = fnd[i].cx - pad, y0 = fnd[i].cy - pad;
-                            int32_t x1 = fnd[j].cx + vx + pad, y1 = fnd[k].cy + uy + pad;
-                            if (x0 < 0) x0 = 0;
-                            if (y0 < 0) y0 = 0;
-                            if (x1 > (int32_t)w) x1 = w;
-                            if (y1 > (int32_t)h) y1 = h;
+                            const int32_t cx4[4] = { fnd[i].cx, fnd[j].cx, fnd[k].cx, fnd[i].cx + ux + vx };
+                            const int32_t cy4[4] = { fnd[i].cy, fnd[j].cy, fnd[k].cy, fnd[i].cy + uy + vy };
+                            int32_t min_x = cx4[0], max_x = cx4[0];
+                            int32_t min_y = cy4[0], max_y = cy4[0];
+                            for (unsigned c = 1u; c < 4u; ++c) {
+                                if (cx4[c] < min_x) { min_x = cx4[c]; }
+                                if (cx4[c] > max_x) { max_x = cx4[c]; }
+                                if (cy4[c] < min_y) { min_y = cy4[c]; }
+                                if (cy4[c] > max_y) { max_y = cy4[c]; }
+                            }
+                            int32_t x0 = min_x - pad;
+                            int32_t y0 = min_y - pad;
+                            int32_t x1 = max_x + pad;
+                            int32_t y1 = max_y + pad;
+                            if (x0 < 0) { x0 = 0; }
+                            if (y0 < 0) { y0 = 0; }
+                            if (x1 > (int32_t)w) { x1 = (int32_t)w; }
+                            if (y1 > (int32_t)h) { y1 = (int32_t)h; }
                             out_box[0] = (uint16_t)x0;
                             out_box[1] = (uint16_t)y0;
                             out_box[2] = (uint16_t)(x1 > x0 ? (x1 - x0) : 1);
@@ -971,6 +1017,75 @@ static inline int zizhan_qr_scan_bgra(const uint8_t *bgra, uint16_t w, uint16_t 
         }
     }
     return 0;
+}
+
+/* Convert CoreImage bottom-left pixel bounds (CIQRCodeFeature.bounds) on an image of size
+ * (img_w x img_h) into clamped top-left normalized [0..1] AVMetadataObject bounds. */
+static inline int zizhan_cam_norm_qr_from_ci_bounds(double fx, double fy, double fw, double fh,
+                                                    uint32_t img_w, uint32_t img_h,
+                                                    double out_norm[4]) {
+    if (!out_norm || img_w == 0u || img_h == 0u || !(fw > 0.0) || !(fh > 0.0)) {
+        return 0;
+    }
+    const double dw = (double)img_w;
+    const double dh = (double)img_h;
+    double nx = fx / dw;
+    double ny = (dh - (fy + fh)) / dh;
+    double nw = fw / dw;
+    double nh = fh / dh;
+    if (nx < 0.0) {
+        nw += nx;
+        nx = 0.0;
+    }
+    if (ny < 0.0) {
+        nh += ny;
+        ny = 0.0;
+    }
+    if (nx >= 1.0 || ny >= 1.0 || !(nw > 0.0) || !(nh > 0.0)) {
+        return 0;
+    }
+    if (nw > 1.0 - nx) {
+        nw = 1.0 - nx;
+    }
+    if (nh > 1.0 - ny) {
+        nh = 1.0 - ny;
+    }
+    out_norm[0] = nx;
+    out_norm[1] = ny;
+    out_norm[2] = nw;
+    out_norm[3] = nh;
+    return 1;
+}
+
+/* Map normalized top-left [0..1] metadata bounds from a (src_w x src_h) frame into
+ * previewLayer.bounds (lx, ly, lw, lh) under gravity_mode:
+ *   0 = ResizeAspectFill (default), 1 = ResizeAspect, 2 = Resize. */
+static inline int zizhan_cam_map_norm_rect_to_layer(const double norm[4],
+                                                    double src_w, double src_h,
+                                                    double lx, double ly, double lw, double lh,
+                                                    int gravity_mode,
+                                                    double out_rect[4]) {
+    if (!norm || !out_rect || !(src_w > 0.0) || !(src_h > 0.0) || !(lw > 1.0) || !(lh > 1.0)) {
+        return 0;
+    }
+    double disp_w = lw;
+    double disp_h = lh;
+    double off_x = 0.0;
+    double off_y = 0.0;
+    if (gravity_mode != 2) {
+        const double sx = lw / src_w;
+        const double sy = lh / src_h;
+        const double s = (gravity_mode == 1) ? ((sx < sy) ? sx : sy) : ((sx > sy) ? sx : sy);
+        disp_w = src_w * s;
+        disp_h = src_h * s;
+        off_x = (lw - disp_w) * 0.5;
+        off_y = (lh - disp_h) * 0.5;
+    }
+    out_rect[0] = lx + off_x + norm[0] * disp_w;
+    out_rect[1] = ly + off_y + norm[1] * disp_h;
+    out_rect[2] = norm[2] * disp_w;
+    out_rect[3] = norm[3] * disp_h;
+    return 1;
 }
 
 #ifdef __cplusplus

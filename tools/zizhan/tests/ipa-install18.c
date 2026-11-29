@@ -196,11 +196,77 @@ static void test_16k_pagesize_and_entitlements_inspect(void) {
     assert(memcmp(bin + rep.entitlements_off, xml, xml_len) == 0);
 }
 
+static void test_zip_relpath_and_upload_sanitizers(void) {
+    /* 1. ZIP entry path traversal, harmless './' tolerance & separator checks */
+    assert(zizhan_ipa_safe_zip_relpath("Payload/Demo.app/Demo") == 1);
+    assert(zizhan_ipa_safe_zip_relpath("./Payload/Demo.app/Demo") == 1);
+    assert(zizhan_ipa_safe_zip_relpath("././Payload/./Demo.app/Info.plist") == 1);
+    assert(zizhan_ipa_safe_zip_relpath("Payload/Demo.app/PlugIns/Ext.appex/Frameworks/Foo.framework/Foo") == 1);
+    assert(zizhan_ipa_safe_zip_relpath("") == 0);
+    assert(zizhan_ipa_safe_zip_relpath(".") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("./") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("./.") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("/etc/passwd") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("../outside") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("./../outside") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("Payload/..") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("Payload/../../var/mobile/test") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("Payload\\..\\evil.dylib") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("Payload/bad\nname") == 0);
+
+    char cleaned[128];
+    assert(zizhan_ipa_clean_zip_relpath(".", cleaned, sizeof(cleaned)) == 0);
+    assert(zizhan_ipa_clean_zip_relpath("./", cleaned, sizeof(cleaned)) == 0);
+    assert(zizhan_ipa_clean_zip_relpath("./Payload/./Demo.app/Demo", cleaned, sizeof(cleaned)) == 1);
+    assert(strcmp(cleaned, "Payload/Demo.app/Demo") == 0);
+    assert(zizhan_ipa_clean_zip_relpath("./../evil", cleaned, sizeof(cleaned)) == -1);
+
+    /* 32-bit armv7 Mach-O (0xfeedface) must report NO_ARM64_SLICE rather than NOT_MACHO */
+    uint8_t mh32[64];
+    memset(mh32, 0, sizeof(mh32));
+    zizhan_ipa_put_le32(mh32, 0xfeedfaceu);
+    ZizhanMachoReport rep32;
+    assert(zizhan_macho_inspect(mh32, sizeof(mh32), &rep32) == ZIZHAN_IPA_ERR_NO_ARM64_SLICE);
+
+    /* 2. HTTP upload `?name=` percent-decoding, traversal defense & UTF-8-safe `.ipa` suffix */
+    char fname[40];
+    zizhan_ipa_sanitize_upload_name("..%2F..%2Fetc%2Fpasswd", 22u, fname, sizeof(fname));
+    assert(strcmp(fname, "passwd.ipa") == 0);
+
+    zizhan_ipa_sanitize_upload_name("..", 2u, fname, sizeof(fname));
+    assert(strcmp(fname, "uploaded.ipa") == 0);
+
+    zizhan_ipa_sanitize_upload_name(".hidden.ipa", 11u, fname, sizeof(fname));
+    assert(strcmp(fname, "hidden.ipa") == 0);
+
+    zizhan_ipa_sanitize_upload_name("evil%00.txt", 11u, fname, sizeof(fname));
+    assert(strcmp(fname, "uploaded.ipa") == 0);
+
+    /* Percent-encoded UTF-8 ("微信_8.0.ipa") truncated cleanly without splitting UTF-8 codepoints */
+    const char *utf8_q = "%E5%BE%AE%E4%BF%A1_%E6%B5%8B%E8%AF%95%E8%B6%85%E9%95%BF%E5%8C%85%E5%90%8D.IPA";
+    char utf8_out[24];
+    zizhan_ipa_sanitize_upload_name(utf8_q, strlen(utf8_q), utf8_out, sizeof(utf8_out));
+    assert(strlen(utf8_out) < sizeof(utf8_out));
+    assert(strcmp(utf8_out + strlen(utf8_out) - 4u, ".ipa") == 0);
+    /* Byte right before ".ipa" must not be a truncated UTF-8 lead byte (>= 0xC0) */
+    const unsigned char prev = (unsigned char)utf8_out[strlen(utf8_out) - 5u];
+    assert(prev < 0xc0u);
+
+    /* 3. AppGroup identifier sanitizer rejects '.' and '..' traversal */
+    char grp[64];
+    assert(zizhan_ipa_sanitize_app_group_id("group.com.zizhan.shared", grp, sizeof(grp)) == 1);
+    assert(strcmp(grp, "group.com.zizhan.shared") == 0);
+    assert(zizhan_ipa_sanitize_app_group_id(".", grp, sizeof(grp)) == 0);
+    assert(zizhan_ipa_sanitize_app_group_id("..", grp, sizeof(grp)) == 0);
+    assert(zizhan_ipa_sanitize_app_group_id("../Shared", grp, sizeof(grp)) == 0);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
     test_adhoc_4k_sign_and_re_inspect();
     test_16k_pagesize_and_entitlements_inspect();
+    test_zip_relpath_and_upload_sanitizers();
     puts("PASS ipa-install18");
     return 0;
 }

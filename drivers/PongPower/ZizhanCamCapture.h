@@ -15,11 +15,14 @@
 #include "ZizhanCamCc.h"
 #include "ZizhanCci.h"
 #include "ZizhanCamIsp.h"
+#include "ZizhanCamSafety.h"
 #include "../PongAdreno/ArmSmmu4K/ArmSmmu4KProgram.h"
 
 extern "C" bool pong_rpmh_vote(uint32_t address, uint32_t value);
 extern "C" bool pong_smmu_lease_lock(void);
 extern "C" void pong_smmu_lease_unlock(void);
+extern "C" bool pong_ufs_ready(void);
+extern "C" void zizhan_cam_note_hw_busy(int delta);
 extern "C" int pong_klog_flush(int reason) __attribute__((weak));
 
 namespace zizhan_cam_capture {
@@ -38,10 +41,17 @@ struct MmioWin {
   volatile uint8_t *va = nullptr;
   size_t len = 0;
   bool open(uint64_t base, size_t bytes, IOOptionBits cache = kIOMapInhibitCache) {
+    close();
     IODeviceMemory *m = IODeviceMemory::withRange(base, bytes);
     map = m ? m->map(kIOMapAnywhere | cache) : nullptr;
-    if (m) m->release();
+    if (m) {
+      m->release();
+    }
     va = map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;
+    if (!va && map) {
+      map->release();
+      map = nullptr;
+    }
     len = va ? bytes : 0;
     return va != nullptr;
   }
@@ -55,13 +65,26 @@ struct MmioWin {
     *reinterpret_cast<volatile uint32_t *>(va + at) = v;
     __asm__ volatile("dsb sy" ::: "memory");
   }
-  void close() { if (map) { map->release(); map = nullptr; va = nullptr; len = 0; } }
+  void close() {
+    if (map) {
+      map->release();
+      map = nullptr;
+      va = nullptr;
+      len = 0;
+    }
+  }
   ~MmioWin() { close(); }
 };
 
 static uint32_t mmio_rd(void *c, uint32_t off) { return static_cast<MmioWin *>(c)->r(off); }
 static void mmio_wr(void *c, uint32_t off, uint32_t v) { static_cast<MmioWin *>(c)->w(off, v); }
-static void mmio_pause(void *, unsigned us) { if (us >= 2000) IOSleep(us / 1000); else IODelay(us); }
+static void mmio_pause(void *, unsigned us) {
+  if (us >= 2000) {
+    IOSleep(us / 1000);
+  } else {
+    IODelay(us);
+  }
+}
 
 /* Safe aligned zeroing for non-cacheable / write-combine DRAM carveouts (never invokes arm64 DC ZVA). */
 static void zeroCarveout(volatile uint8_t *va, size_t bytes) {
@@ -82,30 +105,41 @@ struct SmmuCamCtx {
   ArmSmmu4KResult built{};
   ArmSmmu4KContextConfig cc{};
   ArmSmmu4KRange range{};
+  ZizhanCamSmmuState state{};
   bool installed = false;
+
+  ~SmmuCamCtx() { teardown(); }
 
   static int rd32(void *p, size_t off, uint32_t *out) {
     auto *s = static_cast<SmmuCamCtx *>(p);
-    if (!out || (off & 3) || off + 4 > s->smmu.len) return 1;
+    if (!out || (off & 3) || off + 4 > s->smmu.len) {
+      return 1;
+    }
     *out = s->smmu.r(off);
     return 0;
   }
   static int rd64(void *p, size_t off, uint64_t *out) {
     auto *s = static_cast<SmmuCamCtx *>(p);
-    if (!out || (off & 7) || off + 8 > s->smmu.len) return 1;
+    if (!out || (off & 7) || off + 8 > s->smmu.len) {
+      return 1;
+    }
     *out = *reinterpret_cast<const volatile uint64_t *>(s->smmu.va + off);
     __asm__ volatile("dmb oshld" ::: "memory");
     return 0;
   }
   static int wr32(void *p, size_t off, uint32_t v) {
     auto *s = static_cast<SmmuCamCtx *>(p);
-    if ((off & 3) || off + 4 > s->smmu.len) return 1;
+    if ((off & 3) || off + 4 > s->smmu.len) {
+      return 1;
+    }
     s->smmu.w(off, v);
     return 0;
   }
   static int wr64(void *p, size_t off, uint64_t v) {
     auto *s = static_cast<SmmuCamCtx *>(p);
-    if ((off & 7) || off + 8 > s->smmu.len) return 1;
+    if ((off & 7) || off + 8 > s->smmu.len) {
+      return 1;
+    }
     *reinterpret_cast<volatile uint64_t *>(s->smmu.va + off) = v;
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
@@ -113,17 +147,33 @@ struct SmmuCamCtx {
   static int bar(void *) { __asm__ volatile("dsb sy" ::: "memory"); return 0; }
 
   bool setup() {
-    if (!smmu.open(0x15000000ull, 0x100000u)) return false;
+    teardown();
+    if (!pong_ufs_ready()) {
+      IOLog("ZIZHAN_CAM_CAP: SKIP smmu-setup (UFS SMMU takeover not ready)\n");
+      return false;
+    }
+    if (!smmu.open(0x15000000ull, 0x100000u)) {
+      return false;
+    }
     tables = IOBufferMemoryDescriptor::inTaskWithOptions(
         kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMemoryMapperNone),
         65536, 4096);
-    if (!tables) return false;
+    if (!tables) {
+      teardown();
+      return false;
+    }
     IOByteCount span = 0;
     table_pa = tables->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
-    if (!table_pa || (table_pa & 4095) || span < 65536 || table_pa > (1ull << 36) - 65536) return false;
+    if (!table_pa || (table_pa & 4095) || span < 65536 || table_pa > (1ull << 36) - 65536) {
+      teardown();
+      return false;
+    }
     bzero(tables->getBytesNoCopy(), 65536);
 
-    if (!pong_smmu_lease_lock()) return false;
+    if (!pong_smmu_lease_lock()) {
+      teardown();
+      return false;
+    }
     bool ok = false;
     do {
       const uint32_t id0 = smmu.r(0x20), id1 = smmu.r(0x24), id2 = smmu.r(0x28);
@@ -132,10 +182,16 @@ struct SmmuCamCtx {
       const uint32_t validS2cr = exids ? (1u << 10) : 0u;
       const uint32_t sidMask = exids ? 0xffffu : ((1u << ((id0 >> 9) & 15)) - 1u);
       unsigned groups = id0 & 255u, banks = id1 & 255u;
-      if (groups > 120) groups = 120;
-      if (banks > 78) banks = 78;
+      if (groups > 120) {
+        groups = 120;
+      }
+      if (banks > 78) {
+        banks = 78;
+      }
       pages = 1u << (((id1 >> 28) & 7) + 1);
-      if (!groups || banks < 4 || (pages + banks) * 4096 > 0x100000u) break;
+      if (!groups || banks < 4 || (pages + banks) * 4096 > 0x100000u) {
+        break;
+      }
 
       /* Find highest free SMR slot (matching SmmuTakeover.h) and verify no active SMR overlaps our 8 IFE SIDs. */
       unsigned free_slot = 0xffffffffu;
@@ -148,10 +204,14 @@ struct SmmuCamCtx {
           free_slot = i;
           continue;
         }
-        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 255u) < 128u) used_banks[s2cr & 255u] = true;
+        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 255u) < 128u) {
+          used_banks[s2cr & 255u] = true;
+        }
         const uint32_t m = (smr >> 16) & (exids ? 0xffffu : 0x7fffu);
         const uint32_t combined_mask = m | kCamIfeSidMask;
-        if (((smr ^ kCamIfeSidBase) & sidMask & ~combined_mask) == 0u) conflict = true;
+        if (((smr ^ kCamIfeSidBase) & sidMask & ~combined_mask) == 0u) {
+          conflict = true;
+        }
       }
       if (conflict || free_slot == 0xffffffffu) {
         IOLog("ZIZHAN_CAM_CAP: SMMU slot conflict=%u free_slot=%x\n", conflict ? 1u : 0u, free_slot);
@@ -161,25 +221,42 @@ struct SmmuCamCtx {
       unsigned chosen_bank = 0xffffffffu;
       for (unsigned off_top = 0; off_top < banks - 1 && off_top < 32; ++off_top) {
         const unsigned b = banks - 1 - off_top;
-        if (b >= 128u || used_banks[b]) continue;
+        if (b >= 128u || used_banks[b]) {
+          continue;
+        }
         const size_t cb = (pages + b) * 4096;
-        if (smmu.r(cb) & 1u) continue;
+        if (smmu.r(cb) & 1u) {
+          continue;
+        }
         chosen_bank = b;
         break;
       }
-      if (chosen_bank == 0xffffffffu) { IOLog("ZIZHAN_CAM_CAP: SMMU no free bank\n"); break; }
+      if (chosen_bank == 0xffffffffu) {
+        IOLog("ZIZHAN_CAM_CAP: SMMU no free bank\n");
+        break;
+      }
       /* Verify ASID 0x0800 is unused across active banks */
       bool asid_busy = false;
       for (unsigned b = 0; b < banks; ++b) {
-        if (b == chosen_bank) continue;
+        if (b == chosen_bank) {
+          continue;
+        }
         const size_t cb = (pages + b) * 4096;
-        if (!(smmu.r(cb) & 1u)) continue;
+        if (!(smmu.r(cb) & 1u)) {
+          continue;
+        }
         uint64_t t0 = 0, t1 = 0;
         (void)rd64(this, cb + 0x20, &t0);
         (void)rd64(this, cb + 0x28, &t1);
-        if ((t0 >> 48) == kCamAsid || (t1 >> 48) == kCamAsid) { asid_busy = true; break; }
+        if ((t0 >> 48) == kCamAsid || (t1 >> 48) == kCamAsid) {
+          asid_busy = true;
+          break;
+        }
       }
-      if (asid_busy) { IOLog("ZIZHAN_CAM_CAP: SMMU ASID 0x%x busy\n", kCamAsid); break; }
+      if (asid_busy) {
+        IOLog("ZIZHAN_CAM_CAP: SMMU ASID 0x%x busy\n", kCamAsid);
+        break;
+      }
 
       slot = free_slot;
       bank = chosen_bank;
@@ -214,17 +291,29 @@ struct SmmuCamCtx {
       ArmSmmu4KIo io = {this, smmu.len, rd32, rd64, wr32, wr64, bar, 1};
       ArmSmmu4KProgramResult prog{};
       const auto st = ArmSmmu4KProgramDisabledContext(&io, bank, &cc, 4096, &prog);
+      zizhan_cam_smmu_after_program(&state, st, &prog);
       if (st != ArmSmmu4KSuccess) {
-        IOLog("ZIZHAN_CAM_CAP: SMMU program status=%u bank=%u phase=%u\n", unsigned(st), bank, prog.phase);
+        IOLog("ZIZHAN_CAM_CAP: SMMU program status=%u bank=%u phase=%u retain=%u\n",
+              unsigned(st), bank, prog.phase, state.retain_tables);
         break;
       }
       const uint32_t want_smr = validSmr | (uint32_t(kCamIfeSidMask) << 16) | kCamIfeSidBase;
       const uint32_t want_s2cr = bank | validS2cr;
+      zizhan_cam_smmu_note_smr_written(&state);
       smmu.w(0xc00 + 4 * slot, bank);
       smmu.w(0x800 + 4 * slot, want_smr);
-      if (exids) smmu.w(0xc00 + 4 * slot, want_s2cr);
+      if (exids) {
+        smmu.w(0xc00 + 4 * slot, want_s2cr);
+      }
       if (smmu.r(0x800 + 4 * slot) != want_smr || smmu.r(0xc00 + 4 * slot) != want_s2cr) {
-        IOLog("ZIZHAN_CAM_CAP: SMMU SMR/S2CR readback mismatch\n");
+        IOLog("ZIZHAN_CAM_CAP: SMMU SMR/S2CR readback mismatch; disabling owned CB\n");
+        smmu.w(0xc00 + 4 * slot, 0x20000u);
+        ArmSmmu4KProgramResult dis{};
+        const auto dst = ArmSmmu4KDisableOwnedContext(&io, bank, &cc, 2048, &dis);
+        zizhan_cam_smmu_after_disable(&state, dst, &dis);
+        smmu.w(0x800 + 4 * slot, old_smr);
+        smmu.w(0xc00 + 4 * slot, old_s2cr);
+        zizhan_cam_smmu_note_smr_restored(&state);
         break;
       }
       installed = true;
@@ -233,37 +322,74 @@ struct SmmuCamCtx {
             slot, bank, want_smr, want_s2cr, kCamCarveoutPa, kCamCarveoutSize);
     } while (false);
     pong_smmu_lease_unlock();
+    if (!ok) {
+      teardown();
+    }
     return ok;
   }
 
   static constexpr uint32_t kSmmuFaultMask = 0xc00001feu;
 
   void readFault(uint32_t *fsr_out, uint64_t *far_out, bool clear_it) {
-    if (!installed) { if (fsr_out) *fsr_out = 0; if (far_out) *far_out = 0; return; }
+    if (!installed) {
+      if (fsr_out) {
+        *fsr_out = 0;
+      }
+      if (far_out) {
+        *far_out = 0;
+      }
+      return;
+    }
     const size_t cb = (pages + bank) * 4096;
     const uint32_t fsr = smmu.r(cb + 0x58);
     uint64_t far = 0;
     (void)rd64(this, cb + 0x60, &far);
-    if (clear_it && (fsr & kSmmuFaultMask)) smmu.w(cb + 0x58, fsr & kSmmuFaultMask);
-    if (fsr_out) *fsr_out = fsr;
-    if (far_out) *far_out = far;
+    if (clear_it && (fsr & kSmmuFaultMask)) {
+      smmu.w(cb + 0x58, fsr & kSmmuFaultMask);
+    }
+    if (fsr_out) {
+      *fsr_out = fsr;
+    }
+    if (far_out) {
+      *far_out = far;
+    }
   }
 
   void teardown() {
-    if (installed) {
+    if (installed || state.cb_active || state.smr_dirty) {
       if (pong_smmu_lease_lock()) {
         ArmSmmu4KIo io = {this, smmu.len, rd32, rd64, wr32, wr64, bar, 1};
         ArmSmmu4KProgramResult dis{};
-        smmu.w(0xc00 + 4 * slot, 0x20000u);
-        (void)ArmSmmu4KDisableOwnedContext(&io, bank, &cc, 2048, &dis);
-        smmu.w(0x800 + 4 * slot, old_smr);
-        smmu.w(0xc00 + 4 * slot, old_s2cr);
+        if (state.smr_dirty) {
+          smmu.w(0xc00 + 4 * slot, 0x20000u);
+        }
+        if (state.cb_active) {
+          const auto dst = ArmSmmu4KDisableOwnedContext(&io, bank, &cc, 2048, &dis);
+          zizhan_cam_smmu_after_disable(&state, dst, &dis);
+        }
+        if (state.smr_dirty) {
+          smmu.w(0x800 + 4 * slot, old_smr);
+          smmu.w(0xc00 + 4 * slot, old_s2cr);
+          zizhan_cam_smmu_note_smr_restored(&state);
+        }
         pong_smmu_lease_unlock();
-        IOLog("ZIZHAN_CAM_CAP: SMMU teardown slot=%u bank=%u disabled=%u\n", slot, bank, dis.disabled_verified);
+        IOLog("ZIZHAN_CAM_CAP: SMMU teardown slot=%u bank=%u disabled=%u retain_tables=%u\n",
+              slot, bank, dis.disabled_verified, state.retain_tables);
+      } else {
+        zizhan_cam_smmu_force_retain(&state);
+        IOLog("ZIZHAN_CAM_CAP: SMMU teardown lease unavailable; quarantining tables pa=0x%llx\n", table_pa);
       }
       installed = false;
     }
-    if (tables) { tables->release(); tables = nullptr; }
+    if (tables) {
+      if (zizhan_cam_smmu_can_free_tables(&state)) {
+        tables->release();
+      } else {
+        IOLog("ZIZHAN_CAM_CAP: SMMU quarantine 64KiB page tables pa=0x%llx bank=%u\n", table_pa, bank);
+      }
+      tables = nullptr;
+    }
+    zizhan_cam_smmu_init(&state);
     smmu.close();
   }
 };
@@ -350,6 +476,10 @@ static void se_wr(void *c, uint32_t reg, uint32_t v) { static_cast<MmioWin *>(c)
 static void gpio_drive(MmioWin &p, int high) { p.w(0, (p.r(0) & ~0x3ffu) | (1u << 9)); p.w(4, high ? 2u : 0u); }
 
 static void run(uint32_t mode) {
+  struct ProbeBusyGuard {
+    ProbeBusyGuard() { zizhan_cam_note_hw_busy(1); }
+    ~ProbeBusyGuard() { zizhan_cam_note_hw_busy(-1); }
+  } busyGuard;
   const bool sensorTestPattern = (mode == 7u);
   IOLog("ZIZHAN_CAM_CAP: START mode=%u sensor=ultra_ov13b10 res=%ux%u test_pattern=%u\n",
         mode, ZIZHAN_CAM_OV13B10_W, ZIZHAN_CAM_OV13B10_H, sensorTestPattern ? 1u : 0u);
@@ -390,6 +520,10 @@ static void run(uint32_t mode) {
   IODelay(200);
   if (gccCam.r(0x004) & 0x80000000u) {
     IOLog("ZIZHAN_CAM_CAP: FAIL gcc-camera-ahb=%x\n", gccCam.r(0x004));
+    gccCam.w(0x020, s_gcc_xo);
+    gccCam.w(0x018, s_gcc_sf);
+    gccCam.w(0x010, s_gcc_hf);
+    gccCam.w(0x004, s_gcc_ahb);
     return;
   }
 

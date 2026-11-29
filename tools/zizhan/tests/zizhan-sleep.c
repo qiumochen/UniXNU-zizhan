@@ -154,6 +154,25 @@ static void test_zizhan_sleep_plan(void)
     assert(zizhan_sleep_claim_user_wake(ZizhanWakeNone, 2u, 0, 0) == 0);
     assert(zizhan_sleep_claim_user_wake(ZizhanWakeDeadline, 1u, 0, 1) == 0);
 
+    /* Bare-phone hinge-only fold regression (no magnetic case -> GPIO62 reads open=0, while SLPI hinge
+     * or outer fold state is closed=1): must still report effective lid closed so power-key wake lights
+     * ONLY the outer cover clock (userWake=0, K-P1-05) and holds the 12 s cover clock window; conversely,
+     * unfolding from Hall sleep (ZizhanWakeLid + !gpio62_closed) immediately reports open (0). */
+    {
+        const int bare_slpi = zizhan_sleep_effective_lid_closed(ZizhanWakePower, 0, 0, 1);
+        const int bare_outer = zizhan_sleep_effective_lid_closed(ZizhanWakePower, 0, 1, -1);
+        assert(bare_slpi == 1 && bare_outer == 1);
+        assert(zizhan_sleep_wake_cover_clock(ZizhanWakePower, bare_slpi) == 1);
+        assert(zizhan_sleep_claim_user_wake(ZizhanWakePower, 1u, bare_slpi, 1) == 0);
+        assert(zizhan_cover_autosleep_blocked(bare_slpi, 1, 0) == 1);
+        /* SLPI stub -1 (reduced kernel / DSP off) with open GPIO62 & open outer state -> open (0) */
+        assert(zizhan_sleep_effective_lid_closed(ZizhanWakeNone, 0, 0, -1) == 0);
+        /* Hall unfold wake overrides pre-debounce outer_lid_closed=1 / slpi=1 */
+        assert(zizhan_sleep_effective_lid_closed(ZizhanWakeLid, 0, 1, 1) == 0);
+        /* Hall fold-close wake with physical GPIO62 closed reports closed (1) */
+        assert(zizhan_sleep_effective_lid_closed(ZizhanWakeLid, 1, 0, 0) == 1);
+    }
+
     /* K-P0-03 regression: negative Mach kern_return_t (-536870212) across 16 iterations into a 64-byte
      * stack buffer must never wrap sizeof(buf) - k or write past buf[63] under ASan/UBSan. */
     {
@@ -173,6 +192,10 @@ static void test_zizhan_sleep_plan(void)
         assert(strlen(buf) == sizeof(buf) - 1u);
         assert(zizhan_snprintf_advance(10u, 64u, -1) == 10u);
         assert(zizhan_snprintf_advance(0u, 0u, 5) == 0u);
+        assert(zizhan_snprintf_advance(0u, 1u, 5) == 0u);
+        assert(zizhan_snprintf_advance(~0u, 64u, 10) == ~0u);
+        assert(zizhan_snprintf_advance(~0u, ~0u, 10) == ~0u);
+        assert(zizhan_snprintf_advance(~0u - 2u, ~0u, 10) == ~0u - 1u);
     }
 
     /* CRITICAL-1 safety regression: waking from <1W deep sleep with physical power button held >= 3000 ms

@@ -3,7 +3,7 @@
 - **日期**：2026-11-29
 - **基线分支 / 提交**：`wip/2026-11-17-audio-sensors` @ `fcabc45`（`uefi-zizhan` 只读审计对象：`61cad54`）
 - **修复分支**：`wip/2026-11-29-review-kernel-power`
-- **证据等级**：主机对抗性代码审计 + ASan/UBSan 回归单测 + 双内核配置编译链接验证（`HOST_VERIFIED`，不含实机刷写或物理出声/震动）
+- **证据等级**：主机对抗性代码审计 + ASan/UBSan 回归单测（`HOST_VERIFIED`；初始提交 `3c03c95` 已完成双配置编译验证，Gate A 追加修复后的双 defconfig 联编因泳道 A 占用将于合并离线候选分支时统一复测，不含实机刷写或物理出声/震动）
 
 ---
 
@@ -218,9 +218,24 @@
    - `python3 tools/zizhan/mac/check-display-host.py`
    - `python3 tools/zizhan/tests/xnu-patch-format.py`
 2. **双配置内核编译链接（`JOBS=4`）**：
-   - `DEFCONFIG=pong_ipados18_ci_defconfig`（精简 CI 配置，验证无 GPU/无未定义弱符号链接通过）
-   - `DEFCONFIG=zizhan_ipados18_gpu_defconfig`（默认全量 GPU + Wi-Fi + Power 配置编译链接通过）
+   - `3c03c95` 基线已完成 `DEFCONFIG=pong_ipados18_ci_defconfig` 与 `DEFCONFIG=zizhan_ipados18_gpu_defconfig` 编译链接验证；
+   - 第 7 节 Gate A 独立复核追加修复提交因并行泳道 A 正在占用 `$ZIZHAN_SRC/work/pong-work`，双 defconfig 内核联编留待合并进离线候选分支后统一复测。
 3. **移植记录与封存产物完整性核验**：
    - `porting-record.py check --base origin/wip/2026-11-17-audio-sensors` 通过；
    - 主检出目录 `$ZIZHAN_SRC/UniXNU-zizhan`、`$ZIZHAN_SRC/uefi-zizhan` 零改动；
    - `$ZIZHAN_SRC/work/m1-firstsound/build-play206/kernel` 与 `$ZIZHAN_SRC/out/video-8/pong-xnu-initial.img` SHA-256 前后完全一致。
+
+---
+
+## 7. Gate A 独立对抗复核（`ctx_dd0b20441aeb`）追加修复记录
+
+针对 `3c03c95` 的 Gate A 独立对抗审查识别出 **3 项 P1 真实缺陷** 与 **3 项 P2 边界加固项**，已在本分支一次性闭环修复并补齐主机 ASan/UBSan 回归单测：
+
+| 编号 | 级别 | 模块 / 文件 | 复核发现与修复摘要 | 验证方式 |
+| :--- | :--- | :--- | :--- | :--- |
+| **GA-P1-01** | **P1** | `ZizhanDisplayPowerService.h`、`ZizhanDisplayPowerExecutor.h`、`ZizhanHallProbe.h` | 删除错误的 `bytes == sizeof(uint64_t)`（22H374 `backboardd` selector 12 实传 `count == 1, bytes == 0`，原条件导致 `want_on_folded` 失效），改为 `count <= ZizhanDisplayMaxScalars && zizhan_display_classify(count, in) == ZizhanDisplayTargetOn`；当执行结果非 `ZizhanDisplayPowerOk` 且仍处于 `Off` 时自动回滚 `cover_muted = 0`；新增 `zizhan_hall_follow_active()` 仅在 Hall 跟随线程已激活时才采信 `zizhan_outer_lid_closed()`，防止 `zizhan_hall_observe=0` 时展开永久黑屏 | `display-power-s23.py`、`hall-probe.py`（含 `bytes == 0` 自动静音、拒绝回滚与 Hall 未激活回归单测） |
+| **GA-P1-02** | **P1** | `ZizhanSleep.h`、`ZizhanSleepPlan.h` | 拆分纯硬件 `tlmmGpio62Closed()` / `gGpio62ClosedAtSleep`（专供关中断 WFI 的 `boardPrepare`/`boardShouldWake`/`boardTick` 极性配置，避免裸机合盖 GPIO62 为高时立即误唤醒）与线程态 `effectiveLidClosedNow()`（Hall 展开唤醒 `ZizhanWakeLid && !tlmmGpio62Closed()` 立即报 `0`，其余合并 GPIO62、`zizhan_outer_lid_closed()` 与 `zizhan_slpi_hinge_closed() == 1`，并在唤醒完成后复位 `gWakeSource`），修复裸机无磁吸壳合盖绕过 `K-P1-05` 误亮内屏及 12 s 外屏时钟窗口被截断 | `zizhan-sleep.py`（补入裸机铰链合盖与 Hall 展开唤醒边界单测） |
+| **GA-P1-03** | **P1** | `PongCpuPolicy.h` | `pong_cpu_policy_set_sleep(0)` 在 `thermNow != 0` 时复用 `worker()` 的 `share` 千分比公式，按刚钳制后的各 CPU 域 `target` 频率计算 `maxL3Row` 并钳制 `wantRow <= maxL3Row`（防止睡前常温缓存的顶频 `l3.sleep_row` 在热态唤醒时越界）；同时将 `maxRow` 初始化为首个 `d.khz[i] != 0` 的有效行索引 | 代码静态走查 + 主机头文件编译检查 |
+| **GA-P2-04** | **P2** | `ZizhanSleep.h` | `kIOMessageSystemWillNotSleep` 入口改为仅 `load` 读取 `wasSleeping`，按 `WillSleep` 严格逆序（`standby_rpmh -> cpu_policy -> outer_panel -> mpss -> wifi -> cpu_offline`）完成回滚后，再在末尾清零 `gSleepInProgress`，防止 `coordinator` 抢跑发起新睡眠请求 | 代码静态走查 + `zizhan-sleep.py` |
+| **GA-P2-05** | **P2** | `ZizhanOuterProbe.h` | 拆分持锁内部 `init_locked()` 与加 `power_lock` 的 `init()` 包装函数，`can_touch_intf2_locked()` 调用 `init_locked()` 避免非递归死锁，其余无锁路径调用 `init()`，消除冷启动合盖 `Baseline` 与 `cover_desktop_worker` 并发无锁进入 `init()` / `ensure_dsi1_ready()` | `outer-touch.py` + 代码静态走查 |
+| **GA-P2-06** | **P2** | `ZizhanSleepPlan.h` | `zizhan_snprintf_advance()` 守卫改为 `if (cap <= 1u || k >= cap - 1u || n <= 0) { return k; }`，消除 `k == UINT_MAX` 时 `k + 1u` 无符号回绕 | `zizhan-sleep.py`（补入 `~0u` 与 `cap == 1u` ASan/UBSan 单测） |

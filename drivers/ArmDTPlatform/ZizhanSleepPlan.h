@@ -148,6 +148,20 @@ static inline int zizhan_sleep_wake_cover_clock(int wake_source, int lid_closed_
     return (wake_source == ZizhanWakePower && lid_closed_now) ? 1 : 0;
 }
 
+/* Thread-context effective lid-closed state:
+ * - If waking on Hall GPIO62 (ZizhanWakeLid) and GPIO62 is physically open (!gpio62_closed), return 0
+ *   immediately so unfold-wake is not suppressed by a pre-debounce outer_lid_closed / SLPI state.
+ * - Otherwise combine raw GPIO62, latched outer fold state, and SLPI hinge angle so bare-phone folding
+ *   without a magnetic case preserves K-P1-05 (userWake=0) and the 12 s cover clock hold window. */
+static inline int zizhan_sleep_effective_lid_closed(int wake_source, int gpio62_closed,
+                                                    int outer_lid_closed, int slpi_hinge_closed)
+{
+    if (wake_source == ZizhanWakeLid && !gpio62_closed) {
+        return 0;
+    }
+    return (gpio62_closed || outer_lid_closed != 0 || slpi_hinge_closed == 1) ? 1 : 0;
+}
+
 /* Decide whether pmNotify(kIOMessageSystemWillPowerOn) should claim a user-active wake
  * on IOPMrootDomain. While folded (lid_closed_now != 0), NEVER claim user_active=1:
  * zizhan_outer_wake_to_clock() lights only the outer DSI1 cover clock, whereas user_active=1
@@ -171,7 +185,7 @@ static inline int zizhan_sleep_claim_user_wake(int wake_source, uint32_t last_re
  * Prevents size_t underflow (cap - k -> ~0ULL) when snprintf truncates and returns n >= cap - k. */
 static inline unsigned zizhan_snprintf_advance(unsigned k, unsigned cap, int n)
 {
-    if (cap == 0u || k + 1u >= cap || n <= 0) {
+    if (cap <= 1u || k >= cap - 1u || n <= 0) {
         return k;
     }
     const unsigned rem = cap - 1u - k;

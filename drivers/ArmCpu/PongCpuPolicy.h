@@ -440,27 +440,52 @@ extern "C" void pong_cpu_policy_set_sleep(int asleep)
     } else {
         if(__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
             const unsigned thermNow=thermalLevel();
+            unsigned share=0u;
             for(auto &d:domains) {
                 if(d.live) {
                     const unsigned thermal=thermalCapKhz(d,thermNow);
                     unsigned maxRow=0u;
                     for(unsigned i=0;i<d.levels;++i) {
+                        if(d.khz[i]) {
+                            maxRow=i;
+                            break;
+                        }
+                    }
+                    for(unsigned i=0;i<d.levels;++i) {
                         if(d.khz[i] && d.khz[i]<=d.cap_khz && (!thermal || d.khz[i]<=thermal)) {
                             maxRow=i;
                         }
                     }
-                    const unsigned target=d.sleep_row<maxRow?d.sleep_row:maxRow;
+                    const unsigned target=(d.sleep_row<maxRow && d.khz[d.sleep_row])?d.sleep_row:maxRow;
                     if(target<d.levels && d.regs[0x320/4]!=target) {
                         *d.pdmem=target;
                         d.regs[0x320/4]=target;
                     }
                     d.down=0;
+                    if(d.cap_khz) {
+                        const unsigned khz=(target<d.levels && d.khz[target])?d.khz[target]:d.cap_khz;
+                        const unsigned s=unsigned(uint64_t(khz)*1000u/d.cap_khz);
+                        if(s>share) {
+                            share=s;
+                        }
+                    }
                 }
             }
             if(l3.live && l3.levels>0) {
-                const unsigned wantRow=(gL3Mode==1 && !thermNow)
+                unsigned wantRow=(gL3Mode==1 && !thermNow)
                     ? (l3.levels-1u)
                     : (l3.sleep_row<l3.levels ? l3.sleep_row : (l3.levels-1u));
+                if(thermNow) {
+                    const uint64_t want=uint64_t(l3.cap_khz)*share/1000u;
+                    unsigned maxL3Row=l3.levels-1u;
+                    for(unsigned i=0;i<l3.levels;++i) {
+                        if(l3.khz[i]>=want) {
+                            maxL3Row=i;
+                            break;
+                        }
+                    }
+                    wantRow=wantRow<maxL3Row?wantRow:maxL3Row;
+                }
                 voteL3(wantRow);
             }
             __asm__ volatile("dsb oshst":::"memory");

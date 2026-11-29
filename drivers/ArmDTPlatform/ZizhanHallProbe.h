@@ -27,6 +27,7 @@ extern "C" int zizhan_slpi_hinge_closed(void);
 namespace zizhan_hall {
 static volatile int32_t gHallOverride = -1;     /* -1 = hardware auto, 0 = forced open, 1 = forced closed */
 static volatile int32_t gLastStableClosed = -1; /* -1 = unknown, 0 = open, 1 = closed */
+static volatile uint32_t gFollowActive = 0;     /* 1 while follow-mode worker actively polls & unmutes on unfold */
 
 struct Inputs {
   uint64_t tlmm_base;
@@ -165,6 +166,9 @@ static void worker(void *arg, wait_result_t) {
     if (update.event == Event::Baseline || update.event == Event::Transition) {
       baseline = true;
       __atomic_store_n(&gLastStableClosed, update.stable ? 1 : 0, __ATOMIC_RELEASE);
+      if (config.follow) {
+        __atomic_store_n(&gFollowActive, 1u, __ATOMIC_RELEASE);
+      }
       if (update.event == Event::Transition) { ++changes; }
       if (reports++ < 64) {
         IOLog("ZIZHAN_HALL: %s raw=0x%x level=%s asserted=%u at_ns=%llu\n",
@@ -265,6 +269,7 @@ static void worker(void *arg, wait_result_t) {
     }
     IOSleep(config.follow ? 20 : 5);
   }
+  __atomic_store_n(&gFollowActive, 0u, __ATOMIC_RELEASE);
 
   IOLog("ZIZHAN_HALL: %s baseline=%u transitions=%u reads=%u readonly=1 fold_qualified=0 finished=1\n",
         prerequisite_failed ? "SKIP" : baseline ? "PASS observer" : "FAIL observer", baseline ? 1u : 0u,
@@ -327,4 +332,8 @@ extern "C" void zizhan_hall_set_override(int32_t mode) {
 extern "C" void zizhan_hall_get_state(int32_t *closed_out, int32_t *override_out) {
   if (closed_out) { *closed_out = __atomic_load_n(&zizhan_hall::gLastStableClosed, __ATOMIC_ACQUIRE); }
   if (override_out) { *override_out = __atomic_load_n(&zizhan_hall::gHallOverride, __ATOMIC_ACQUIRE); }
+}
+
+extern "C" int zizhan_hall_follow_active(void) {
+  return __atomic_load_n(&zizhan_hall::gFollowActive, __ATOMIC_ACQUIRE) ? 1 : 0;
 }

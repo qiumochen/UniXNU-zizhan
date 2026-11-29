@@ -411,19 +411,31 @@ static bool ensure_fb_dram_only() {
   IOLockUnlock(fb_dram_lock);
   return ok;
 }
-static bool init() {
-  if (ready) { return true; }
+static bool init_locked() {
+  if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) { return true; }
   if (!ensure_dsi1_ready()) { return false; }
   const uint64_t base = 0xb8fc9900ull;
   {
     Rw mdss;
     if (!mdss.open(0xae00000, 0x84000, kIOMapInhibitCache)) { return false; }
-    if (mdss.r(0x9000 + 0x14) != uint32_t(base)) { IOLog("ZIZHAN_OUTER_FOLD: SKIP vig2 not on the outer buffer\n"); return false; }
+    if (mdss.r(0x9000 + 0x14) != uint32_t(base)) {
+      IOLog("ZIZHAN_OUTER_FOLD: SKIP vig2 not on the outer buffer\n");
+      return false;
+    }
   }
   (void)ensure_fb_dram_only();
   if (!intf_va) { intf_va = map_once(0xae37000, 0x1000, kIOMapInhibitCache, &intf_map); }
-  ready = fb_va && intf_va;
-  return ready;
+  const bool ok = (__atomic_load_n(&fb_va, __ATOMIC_ACQUIRE) != nullptr) && (intf_va != nullptr);
+  __atomic_store_n(&ready, ok, __ATOMIC_RELEASE);
+  return ok;
+}
+static bool init() {
+  if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) { return true; }
+  if (!power_lock) { return false; }
+  IOLockLock(power_lock);
+  const bool ok = init_locked();
+  IOLockUnlock(power_lock);
+  return ok;
 }
 
 static unsigned sample_gpio87_edges() {
@@ -553,7 +565,7 @@ static int dsi1_set_power_locked(bool want_on) {
 }
 
 static bool can_touch_intf2_locked() {
-  return init() && intf_va != nullptr && outer_panel_on && !outer_dsi_quarantined &&
+  return init_locked() && intf_va != nullptr && outer_panel_on && !outer_dsi_quarantined &&
          __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE) == 0u && ensure_dsi1_ready();
 }
 
@@ -1027,7 +1039,9 @@ static void cover_desktop_worker(void *, wait_result_t) {
   }
   if (current_mode() != 0u && !__atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE)) {
     draw(false);
-    sync_panel_power("boot-open");
+    if (!__atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE)) {
+      sync_panel_power("boot-open");
+    }
   }
   bool was_active = false;
   uint32_t rendered_view = 0;

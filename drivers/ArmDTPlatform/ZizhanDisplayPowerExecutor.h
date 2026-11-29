@@ -29,6 +29,8 @@ typedef struct {
  ZizhanDisplayPower state;
  uint32_t saved_level;
  uint8_t have_saved;
+ uint8_t cover_muted;
+ uint32_t cover_saved_bl;
 } ZizhanDisplayPowerRuntime;
 
 enum {
@@ -68,10 +70,35 @@ static inline int zizhan_display_power_mode(uint32_t enabled){
 }
 
 static inline void zizhan_display_power_runtime_init(ZizhanDisplayPowerRuntime *rt){
- if(!rt)return;
+ if(!rt){return;}
  zizhan_display_init(&rt->state,ZizhanDisplayStateOn);
  rt->saved_level=0;
  rt->have_saved=0;
+ rt->cover_muted=0;
+ rt->cover_saved_bl=0;
+}
+
+static inline int zizhan_display_cover_bl_get(uint32_t *level,void *context){
+ const ZizhanDisplayPowerRuntime *rt=(const ZizhanDisplayPowerRuntime *)context;
+ if(!rt||!level){return -1;}
+ *level=rt->cover_saved_bl;
+ return 0;
+}
+
+static inline int zizhan_display_cover_bl_set(uint32_t level,uint32_t timeout_ms,void *context){
+ ZizhanDisplayPowerRuntime *rt=(ZizhanDisplayPowerRuntime *)context;
+ (void)timeout_ms;
+ if(!rt){return -1;}
+ if(level){
+  rt->cover_saved_bl=level;
+ }
+ return 0;
+}
+
+static inline int zizhan_display_cover_dsi_noop(const uint8_t *dcs,const uint16_t *wait_ms,
+                                                uint32_t count,int low_power,void *context){
+ (void)dcs;(void)wait_ms;(void)count;(void)low_power;(void)context;
+ return 0;
 }
 
 static inline int zizhan_display_power_off(ZizhanDisplayPowerRuntime *rt,
@@ -146,6 +173,50 @@ static inline int zizhan_display_power_execute(ZizhanDisplayPowerRuntime *rt,
  zizhan_display_set_busy(&rt->state,0);
  report->result=rc;
  return rc;
+}
+
+/* Folded passive wake auto-mute wrapper for selector 12 (22H374 backboardd sends count == 1, bytes == 0):
+ * - Auto-mutes inner DSI0 only on a valid TargetOn request from Off when Hall follow is active (so unfold is
+ *   guaranteed to unmute), outer lid is closed, and outer fold mode is enabled.
+ * - Rolls back cover_muted = 0 if execution does not succeed and state remains Off. */
+static inline int zizhan_display_power_execute_cover(ZizhanDisplayPowerRuntime *rt,
+                                                     const ZizhanDisplayPowerOps *phys_ops,
+                                                     void *phys_context,uint32_t count,
+                                                     const uint64_t *in,size_t bytes,
+                                                     int hall_follow_active,int outer_lid_closed,
+                                                     uint32_t outer_fold_mode,uint64_t time_us,
+                                                     ZizhanDisplayPowerReport *report,
+                                                     int *auto_muted_out){
+ if(auto_muted_out){*auto_muted_out=0;}
+ if(!rt){
+  return zizhan_display_power_execute(rt,phys_ops,phys_context,count,in,bytes,time_us,report);
+ }
+ const int want_on_folded=!rt->cover_muted &&
+                          rt->state.state==ZizhanDisplayStateOff &&
+                          count<=ZizhanDisplayMaxScalars &&
+                          zizhan_display_classify(count,in)==ZizhanDisplayTargetOn &&
+                          hall_follow_active!=0 &&
+                          outer_lid_closed!=0 &&
+                          outer_fold_mode!=0u;
+ const int auto_muted=want_on_folded;
+ const uint32_t prev_cover_saved_bl=rt->cover_saved_bl;
+ if(want_on_folded){
+  rt->cover_saved_bl=rt->saved_level?rt->saved_level:307u;
+  rt->cover_muted=1u;
+ }
+ const ZizhanDisplayPowerOps muted_ops={
+  zizhan_display_cover_bl_get,zizhan_display_cover_bl_set,zizhan_display_cover_dsi_noop
+ };
+ const ZizhanDisplayPowerOps *use_ops=rt->cover_muted?&muted_ops:phys_ops;
+ void *use_ctx=rt->cover_muted?(void *)rt:phys_context;
+ const int result=zizhan_display_power_execute(rt,use_ops,use_ctx,count,in,bytes,time_us,report);
+ if(auto_muted && result!=ZizhanDisplayPowerOk && rt->state.state==ZizhanDisplayStateOff){
+  rt->cover_muted=0u;
+  rt->cover_saved_bl=prev_cover_saved_bl;
+ }else if(auto_muted && auto_muted_out){
+  *auto_muted_out=1;
+ }
+ return result;
 }
 
 #endif

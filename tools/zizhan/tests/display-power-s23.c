@@ -155,6 +155,65 @@ int main(void) {
  CHECK(run(&rt, &f, 0, &r) == ZizhanDisplayPowerRejected, "busy request rejected");
  CHECK(f.dsi_calls == 0 && f.set_calls == 0, "busy request no hardware");
 
+ /* 22H374 selector-12 real ABI (count == 1, bytes == 0) folded auto-cover-mute regressions:
+  * 1) Valid TargetOn (in[0] == 1, bytes == 0) while folded + Hall follow active auto-mutes without
+  *    touching physical DSI0 or backlight.
+  * 2) Busy / unknown / malformed requests while Off roll back cover_muted = 0.
+  * 3) When Hall follow is inactive (zizhan_hall_observe=0), stale outer_lid_closed=1 never mutes. */
+ {
+  const ZizhanDisplayPowerOps ops = {fake_get, fake_set, fake_dsi};
+  const uint64_t on_in[1] = {1u};
+  const uint64_t bad_in[1] = {2u};
+  const uint64_t many_in[9] = {1u};
+  int auto_muted = 0;
+
+  zizhan_display_power_runtime_init(&rt);
+  reset_fake(&f);
+  CHECK(run(&rt, &f, 0, &r) == ZizhanDisplayPowerOk, "cover-auto: setup off");
+  CHECK(f.dsi_calls == 1 && f.level == 0 && rt.saved_level == 512, "cover-auto: off baseline");
+
+  /* Busy rejection while Off must roll back cover_muted to 0 */
+  zizhan_display_set_busy(&rt.state, 1);
+  CHECK(zizhan_display_power_execute_cover(&rt, &ops, &f, 1u, on_in, 0, 1, 1, 1u,
+                                           1001000, &r, &auto_muted) == ZizhanDisplayPowerRejected,
+        "cover-auto: busy on rejected with bytes==0");
+  CHECK(rt.cover_muted == 0 && auto_muted == 0 && rt.state.state == ZizhanDisplayStateOff,
+        "cover-auto: busy reject rolls back cover_muted");
+  zizhan_display_set_busy(&rt.state, 0);
+
+  /* Unknown scalar (in[0]==2) and malformed count (> ZizhanDisplayMaxScalars / count==0) keep cover_muted==0 */
+  CHECK(zizhan_display_power_execute_cover(&rt, &ops, &f, 1u, bad_in, 0, 1, 1, 1u,
+                                           1002000, &r, &auto_muted) == ZizhanDisplayPowerRejected,
+        "cover-auto: unknown in[0]==2 rejected");
+  CHECK(rt.cover_muted == 0 && auto_muted == 0 && rt.state.state == ZizhanDisplayStateOff,
+        "cover-auto: unknown in[0]==2 leaves cover_muted 0");
+  CHECK(zizhan_display_power_execute_cover(&rt, &ops, &f, 9u, many_in, 0, 1, 1, 1u,
+                                           1003000, &r, &auto_muted) == ZizhanDisplayPowerRejected,
+        "cover-auto: oversize scalar count rejected");
+  CHECK(rt.cover_muted == 0 && auto_muted == 0 && f.dsi_calls == 1,
+        "cover-auto: oversize count leaves cover_muted 0 and no DSI");
+
+  /* Valid in[0]==1, bytes==0 with Hall active + lid closed auto-mutes without physical DSI/backlight */
+  CHECK(zizhan_display_power_execute_cover(&rt, &ops, &f, 1u, on_in, 0, 1, 1, 1u,
+                                           1004000, &r, &auto_muted) == ZizhanDisplayPowerOk,
+        "cover-auto: bytes==0 folded wake succeeds");
+  CHECK(auto_muted == 1 && rt.cover_muted == 1 && rt.cover_saved_bl == 512 &&
+        rt.state.state == ZizhanDisplayStateOn,
+        "cover-auto: bytes==0 sets cover_muted and logical On");
+  CHECK(f.dsi_calls == 1 && f.set_calls == 1 && f.level == 0,
+        "cover-auto: bytes==0 keeps physical inner DSI0 and backlight off");
+
+  /* When Hall follow is inactive (hall_follow_active == 0), stale lid_closed == 1 must NOT mute */
+  zizhan_display_power_runtime_init(&rt);
+  reset_fake(&f);
+  CHECK(run(&rt, &f, 0, &r) == ZizhanDisplayPowerOk, "cover-auto hall-off: setup off");
+  CHECK(zizhan_display_power_execute_cover(&rt, &ops, &f, 1u, on_in, 0, 0, 1, 1u,
+                                           1005000, &r, &auto_muted) == ZizhanDisplayPowerOk,
+        "cover-auto hall-off: bytes==0 on succeeds");
+  CHECK(auto_muted == 0 && rt.cover_muted == 0 && f.dsi_calls == 2 && f.level == 512,
+        "cover-auto hall-off: lights physical inner panel instead of stranding black");
+ }
+
  printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
  return failures ? 1 : 0;
 }

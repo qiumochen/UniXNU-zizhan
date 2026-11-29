@@ -167,13 +167,15 @@ struct ScmReply {
   uint32_t fn = 0u;
   int64_t x0 = -1LL;
   uint64_t x1 = 0ULL;
+  uint64_t x2 = 0ULL;
+  uint64_t x3 = 0ULL;
 };
 
 static ScmReply scmCall4(uint32_t svc, uint32_t cmd, uint32_t arginfo,
                          uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                          bool retryBusy) {
   const uint32_t fnId = qcom_scm_fn(svc, cmd);
-  ScmReply rep = {fnId, -1LL, 0ULL};
+  ScmReply rep = {fnId, -1LL, 0ULL, 0ULL, 0ULL};
   const unsigned maxBusy = retryBusy ? 20u : 1u;
 
   for (unsigned busy = 0u; busy < maxBusy; ++busy) {
@@ -196,6 +198,8 @@ static ScmReply scmCall4(uint32_t svc, uint32_t cmd, uint32_t arginfo,
                          "x14", "x15", "x16", "x17", "memory");
       rep.x0 = static_cast<int64_t>(x0);
       rep.x1 = x1;
+      rep.x2 = x2;
+      rep.x3 = x3;
       if (rep.x0 != QCOM_SCM_INTERRUPTED) {
         break;
       }
@@ -1209,14 +1213,24 @@ static void runProbe2Once() {
     return;
   }
 
+  /* On SM8475 Gunyah/TZ, QCOM_SCM_PAS_IS_SUPPORTED returns x0=0, x1=0 (SMCCC result_type=0,
+   * result[0] in x2) for all supported PAS IDs (ADSP=1, MPSS=4, VPU=9, SLPI=12, ZAP=13) and
+   * x0 != 0 for unsupported PAS IDs (verified in vpu01-probe2-1130 & ZizhanSlpi.cpp:1280-1287). */
   const ScmReply sup = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED,
                                 qcom_scm_args(1u, 0u, 0u, 0u),
                                 ZIZHAN_VPU_PAS_ID, 0ULL, 0ULL, 0ULL, true);
-  if (sup.x0 != 0LL || sup.x1 == 0ULL) {
-    IOLog("ZIZHAN_VPU_PROBE2: SKIP pas9-unsupported pas_x0=%lld pas_supported=%llu writes=0\n",
-          static_cast<long long>(sup.x0), static_cast<unsigned long long>(sup.x1));
+  if (sup.x0 != 0LL) {
+    IOLog("ZIZHAN_VPU_PROBE2: SKIP pas9-unsupported pas_x0=%lld pas_x1=0x%llx pas_x2=0x%llx pas_x3=0x%llx writes=0\n",
+          static_cast<long long>(sup.x0),
+          static_cast<unsigned long long>(sup.x1),
+          static_cast<unsigned long long>(sup.x2),
+          static_cast<unsigned long long>(sup.x3));
     return;
   }
+  IOLog("ZIZHAN_VPU_PROBE2: pas9-check x0=0 x1=0x%llx x2=0x%llx x3=0x%llx\n",
+        static_cast<unsigned long long>(sup.x1),
+        static_cast<unsigned long long>(sup.x2),
+        static_cast<unsigned long long>(sup.x3));
 
   for (unsigned wait = 0u; wait < 60u && !pong_ufs_ready(); ++wait) {
     IOSleep(500u);
@@ -1363,7 +1377,7 @@ static void runProbe2Once() {
             rt->state.smmu_mapped,
             rt->state.carveout_wc_mapped);
     } else {
-      IOLog("ZIZHAN_VPU_PROBE2: FAIL step=%u last_step=%u rc=%d teardown_rc=%d ctrl_status=0x%x hfi_err=0x%x scm_fn=0x%x scm_x0=%lld scm_x1=0x%llx smmu_fsr=0x%x smmu_far=0x%llx pas_off_x0=%lld sfr=\"%s\" rpmh_held=%d clocks_on=%d smmu_mapped=%d wc_mapped=%d\n",
+      IOLog("ZIZHAN_VPU_PROBE2: FAIL step=%u last_step=%u rc=%d teardown_rc=%d ctrl_status=0x%x hfi_err=0x%x scm_fn=0x%x scm_x0=%lld scm_x1=0x%llx scm_x2=0x%llx scm_x3=0x%llx smmu_fsr=0x%x smmu_far=0x%llx pas_off_x0=%lld sfr=\"%s\" rpmh_held=%d clocks_on=%d smmu_mapped=%d wc_mapped=%d\n",
             rt->state.failed_step,
             rt->state.last_step_reached,
             rc,
@@ -1373,6 +1387,8 @@ static void runProbe2Once() {
             rt->lastScm.fn,
             static_cast<long long>(rt->lastScm.x0),
             static_cast<unsigned long long>(rt->lastScm.x1),
+            static_cast<unsigned long long>(rt->lastScm.x2),
+            static_cast<unsigned long long>(rt->lastScm.x3),
             rt->lastSmmuFsr,
             static_cast<unsigned long long>(rt->lastSmmuFar),
             static_cast<long long>(rt->state.pas_shutdown_x0),

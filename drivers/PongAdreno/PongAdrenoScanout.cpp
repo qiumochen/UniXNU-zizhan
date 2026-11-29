@@ -1045,11 +1045,16 @@ void panelHz(void)
 /* before the deadline reset and the panic text: the pipes back on the panel memory */
 void dbRestore(void)
 {
-    if(!dbN)return;
+    if(!dbN) {return;}
     dbSettle();
-    if(dbShown!=0 || dbFlipped>0){dbFlip(0);for(unsigned k=0;k<80 && !dbLatched();++k)IODelay(250);}
+    if(dbShown!=0 || dbFlipped>0) {
+        dbFlip(0);
+        for(unsigned k=0;k<80 && !dbLatched();++k) {IODelay(250);}
+        dbSettle();
+    }
 }
 }
+static volatile uint32_t coverRedirect;
 extern "C" void pong_scanout_initialize(uint64_t address,size_t bytes,uint32_t stride,uint32_t width,uint32_t height)
 {
     unsigned enabled=0;
@@ -1094,7 +1099,7 @@ extern "C" IOReturn pong_scanout_connect(task_t owner)
 }
 extern "C" void pong_scanout_disconnect(task_t owner)
 {
-    if(!scanout_gate)return;
+    if(!scanout_gate) {return;}
     IOLockLock(scanout_gate);
     if(client==owner) {
         waiting=false;workerReady=false;
@@ -1104,7 +1109,13 @@ extern "C" void pong_scanout_disconnect(task_t owner)
         } else if(pending.offered && !pending.delivered) {
             pending.done=true;pending.status=kIOReturnAborted;
         }
-        if(!poisoned)for(auto &k:kept)forget(k);
+        if(!poisoned) {
+            for(auto &k:kept) {forget(k);}
+            if(!__atomic_load_n(&coverRedirect,__ATOMIC_ACQUIRE)) {
+                dbRestore();
+                reapRetiredSlots();
+            }
+        }
         client=nullptr;task_deallocate(owner);IOLockWakeup(scanout_gate,&pending,false);
     }
     IOLockUnlock(scanout_gate);
@@ -1385,7 +1396,6 @@ static int finish();static int zcFlip(int zi,uint32_t stride);
 extern "C" {volatile uint32_t pong_zc_flipped_tag,pong_zc_latched_tag;}
 uint32_t zcTag, zcFence;
 unsigned zcAsync;
-static volatile uint32_t coverRedirect;
 static ZizhanCoverSeqlock gCoverLock;
 static const uint8_t *bufKernelVa(int idx)
 {

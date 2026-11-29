@@ -133,6 +133,14 @@ static void test_gpu04_slot_deferred_free(void)
     /* Next flip settles to dbShown=1 -> slot 1 (db=3) now reaped cleanly! */
     assert(zizhan_slot_reap_retired(3u, used, pending, slot_db, 1, -1) == 1u);
     assert(used[1] == 0u && pending[1] == 0u);
+
+    /* P2-4: Client disconnect restores DPU to db[0] (dbShown=0, dbFlipped=-1) and reaps all retired slots */
+    used[0] = 1u;
+    used[1] = 1u;
+    assert(zizhan_slot_request_free(&used[0], &pending[0], slot_db[0], 2, 3) == 0);
+    assert(zizhan_slot_request_free(&used[1], &pending[1], slot_db[1], 2, 3) == 0);
+    assert(zizhan_slot_reap_retired(3u, used, pending, slot_db, 0, -1) == 2u);
+    assert(used[0] == 0u && pending[0] == 0u && used[1] == 0u && pending[1] == 0u);
 }
 
 int main(void)

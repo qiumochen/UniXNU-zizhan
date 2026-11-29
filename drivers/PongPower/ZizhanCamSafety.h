@@ -94,6 +94,26 @@ static inline int zizhan_cam_smmu_can_free_tables(const ZizhanCamSmmuState *s)
     return (!s->cb_active && !s->smr_dirty && !s->retain_tables) ? 1 : 0;
 }
 
+static inline int zizhan_cam_smmu_allow_setup(const volatile uint32_t *quarantined)
+{
+    if (quarantined && __atomic_load_n(quarantined, __ATOMIC_ACQUIRE) != 0u) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int zizhan_cam_smmu_free_or_quarantine(const ZizhanCamSmmuState *s,
+                                                     volatile uint32_t *quarantined)
+{
+    if (!zizhan_cam_smmu_can_free_tables(s)) {
+        if (quarantined) {
+            __atomic_store_n(quarantined, 1u, __ATOMIC_RELEASE);
+        }
+        return 0;
+    }
+    return 1;
+}
+
 /* CAM-02: Report camera busy throughout hardware bring-up (openHardware 0.5-1.6s),
  * active streaming, lens switches, and active userland lease windows. */
 static inline int zizhan_cam_is_sleep_busy(int hw_in_flight,

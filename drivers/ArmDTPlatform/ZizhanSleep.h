@@ -244,7 +244,15 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
           gLidClosedAtSleep ? "closed" : "open", pong_buttons_ready(), gWakeAfterS, gTickMs);
     break;
   case kIOMessageSystemWillNotSleep:
+    zizhan_standby_rpmh_sleep(0);
+    pong_cpu_policy_set_sleep(0);
+    pong_gpu_dcvs_wake();
+    zizhan_outer_panel_sleep(0);
+    zizhan_mpss_set_system_sleep(0);
+    pong_wifi_set_system_sleep(0);
+    zizhan_cpu_offline::finish_system_wake();
     __atomic_store_n(&gSleepInProgress, 0u, __ATOMIC_RELEASE);
+    IOLog("ZIZHAN_SLEEP: WILL_NOT_SLEEP rolled back sleep state\n");
     break;
   case kIOMessageSystemWillPowerOn: {
     zizhan_standby_rpmh_sleep(0);

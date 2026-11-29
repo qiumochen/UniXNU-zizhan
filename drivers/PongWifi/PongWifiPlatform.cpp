@@ -638,7 +638,7 @@ void irq(void *) {
  unsigned pending=dbi.r(MsiStatus);
  if(pending) {
   dbi.w(MsiStatus,pending);
-  __atomic_fetch_add(&msiArrivals,1,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&msiArrivals,1,__ATOMIC_RELEASE);
  }
  // Only this port's MSI group is enabled in PARF. Drop the aggregator's
  // level before EOI; no unrelated PCIe status is acknowledged here.
@@ -707,17 +707,18 @@ void worker(void *,wait_result_t) {
     continue;
    }
    const uint64_t tLoop=now();
-   const int msiAct=pong_wifi_msi_worker_step(&msiGuard,tLoop,__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED));
+   const int msiAct=pong_wifi_msi_worker_step(&msiGuard,tLoop,__atomic_load_n(&msiArrivals,__ATOMIC_ACQUIRE));
    if(msiAct==1) {
     dbi.w(MsiStatus,~0u);
     parf.w(0x228,ParfMsi0);
     dbi.w(MsiEnable,~0u);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     parf.w(0x22c,parf.r(0x22c)|ParfMsi0);
     IOLog("PongWifi: re-armed PCIe0 SPI140 MSI after cooldown (strike %u/%u)\n",
-          msiGuard.strikes,unsigned(PONG_WIFI_MSI_MAX_STRIKES));
+          __atomic_load_n(&msiGuard.strikes,__ATOMIC_RELAXED),unsigned(PONG_WIFI_MSI_MAX_STRIKES));
    } else if(msiAct==2) {
     IOLog("PongWifi: PCIe0 SPI140 empty-IRQ storm persisted (%u strikes); keeping MSI masked with %u/%u ms fast poll\n",
-          msiGuard.strikes,unsigned(PONG_WIFI_FALLBACK_IDLE_MS),unsigned(PONG_WIFI_FALLBACK_RAISE_MS));
+          __atomic_load_n(&msiGuard.strikes,__ATOMIC_RELAXED),unsigned(PONG_WIFI_FALLBACK_IDLE_MS),unsigned(PONG_WIFI_FALLBACK_RAISE_MS));
    }
    if(!irqSeen&&__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED)){irqSeen=true;log(6,"QCA6490 MSI delivered by GIC");}
    progress(1);poll();progress(2);int busy=nw_wifi_step();progress(3);nw_wifi_status st={};nw_wifi_status_get(&st);progress(4);

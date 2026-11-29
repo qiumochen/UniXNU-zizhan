@@ -15,7 +15,10 @@ static void test_wifi01_msi_recovery(void)
         assert(pong_wifi_msi_on_irq(&g, 0u) == 0);
     }
     assert(pong_wifi_msi_on_irq(&g, 1u) == 0);
-    assert(g.empty_streak == 0u && g.masked == 0u && g.strikes == 0u);
+    assert(__atomic_load_n(&g.empty_streak, __ATOMIC_RELAXED) == 0u);
+    assert(__atomic_load_n(&g.masked, __ATOMIC_ACQUIRE) == 0u);
+    assert(__atomic_load_n(&g.strikes, __ATOMIC_RELAXED) == 0u);
+    assert(__atomic_load_n(&g.real_wake, __ATOMIC_ACQUIRE) == 1u);
 
     /* Burst of 64 consecutive empty IRQs masks MSI once, then worker re-arms after 100 ms cooldown */
     uint32_t arrivals = 10u;
@@ -23,22 +26,28 @@ static void test_wifi01_msi_recovery(void)
         assert(pong_wifi_msi_on_irq(&g, 0u) == 0);
     }
     assert(pong_wifi_msi_on_irq(&g, 0u) == 1);
-    assert(g.masked == 1u);
+    assert(__atomic_load_n(&g.masked, __ATOMIC_ACQUIRE) == 1u);
     /* While masked, screen-off poll/raise clamps to <=20/25 ms instead of 50/500 ms */
     assert(pong_wifi_effective_idle_ms(5u, 1, 0, 1) == PONG_WIFI_FALLBACK_IDLE_MS);
     assert(pong_wifi_effective_raise_ms(100u, 1, 0, 1) == PONG_WIFI_FALLBACK_RAISE_MS);
 
     /* Worker schedules 100 ms cooldown on first step, re-arms at t+100 ms */
     assert(pong_wifi_msi_worker_step(&g, 1000ull, arrivals) == 0);
-    assert(g.strikes == 1u && g.masked == 1u);
+    assert(__atomic_load_n(&g.strikes, __ATOMIC_RELAXED) == 1u &&
+           __atomic_load_n(&g.masked, __ATOMIC_ACQUIRE) == 1u);
     assert(pong_wifi_msi_worker_step(&g, 1099ull, arrivals) == 0);
     assert(pong_wifi_msi_worker_step(&g, 1100ull, arrivals) == 1);
-    assert(g.masked == 0u && g.empty_streak == 0u);
+    assert(__atomic_load_n(&g.masked, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&g.empty_streak, __ATOMIC_RELAXED) == 0u &&
+           __atomic_load_n(&g.real_wake, __ATOMIC_ACQUIRE) == 0u);
 
-    /* One real MSI arrival resets strike count to 0 -> never permanently degrades across uptime */
+    /* One real MSI arrival (via IRQ real_wake + counter) resets strike count to 0 */
+    assert(pong_wifi_msi_on_irq(&g, 1u) == 0);
     arrivals++;
     assert(pong_wifi_msi_worker_step(&g, 1200ull, arrivals) == 0);
-    assert(g.strikes == 0u && g.permanent_fallback == 0u);
+    assert(__atomic_load_n(&g.strikes, __ATOMIC_RELAXED) == 0u &&
+           __atomic_load_n(&g.real_wake, __ATOMIC_ACQUIRE) == 0u &&
+           g.permanent_fallback == 0u);
 
     /* Unrecovered hardware storm (8 consecutive strikes with 0 real MSI arrivals) stays bounded in fast-poll */
     uint64_t t = 2000ull;

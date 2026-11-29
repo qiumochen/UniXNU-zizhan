@@ -198,6 +198,36 @@ static void test_cam01_smmu_lifecycle(void)
     assert(pst == ArmSmmu4KBusy && prog.writes == 0u);
     zizhan_cam_smmu_after_program(&st, pst, &prog);
     assert(zizhan_cam_smmu_can_free_tables(&st) == 1);
+
+    /* Case F (P2-1): Boot-scoped quarantine circuit breaker caps table loss at a single 64 KiB */
+    volatile uint32_t quarantined = 0u;
+    assert(zizhan_cam_smmu_allow_setup(&quarantined) == 1);
+    /* Clean teardown frees tables and leaves circuit breaker unlatched */
+    zizhan_cam_smmu_init(&st);
+    assert(zizhan_cam_smmu_free_or_quarantine(&st, &quarantined) == 1);
+    assert(quarantined == 0u && zizhan_cam_smmu_allow_setup(&quarantined) == 1);
+
+    /* Abnormal teardown (!can_free_tables) latches quarantined=1; 240 subsequent retry loops allocate 0 tables */
+    init_fake_apps_smmu(&hw);
+    zizhan_cam_smmu_init(&st);
+    pst = ArmSmmu4KProgramDisabledContext(&io, bank, &cc, 64u, &prog);
+    assert(pst == ArmSmmu4KSuccess);
+    zizhan_cam_smmu_after_program(&st, pst, &prog);
+    hw.force_tlbstatus_busy = 1;
+    dst = ArmSmmu4KDisableOwnedContext(&io, bank, &cc, 8u, &dis);
+    zizhan_cam_smmu_after_disable(&st, dst, &dis);
+    unsigned quarantined_pages_kib = 0u;
+    for (unsigned attempt = 0u; attempt < 240u; ++attempt) {
+        if (attempt == 0u) {
+            if (!zizhan_cam_smmu_free_or_quarantine(&st, &quarantined)) {
+                quarantined_pages_kib += 64u;
+            }
+            zizhan_cam_smmu_init(&st);
+        } else {
+            assert(zizhan_cam_smmu_allow_setup(&quarantined) == 0);
+        }
+    }
+    assert(quarantined == 1u && quarantined_pages_kib == 64u);
 }
 
 static void test_cam02_sleep_busy(void)
@@ -210,8 +240,18 @@ static void test_cam02_sleep_busy(void)
     assert(zizhan_cam_is_sleep_busy(1, 0, 1, 1000ull, 5000ull) == 1);
     assert(zizhan_autosleep_due(1, 0, 0, 0, zizhan_cam_is_sleep_busy(1, 0, 1, 1000ull, 5000ull), 0, 10u, 4u) == 0);
 
-    /* Lens switch gap (gActiveSensor cleared to 0, userland lease active) -> blocks sleep! */
-    assert(zizhan_cam_is_sleep_busy(0, 0, 2, 2000ull, 5000ull) == 1);
+    /* Lens switch gap while awake (sleep_in_progress == 0, userland lease active) -> blocks auto-sleep! */
+    const int awake_desired = (0 != 0) ? 0 : 2;
+    assert(zizhan_cam_is_sleep_busy(0, 0, awake_desired, 2000ull, 5000ull) == 1);
+
+    /* P2-3: Once WillSleep sets sleep_in_progress != 0, streamWorker blocks new openHardware():
+     *  - while hardware teardown is still running (inFlight > 0), sleep still waits for teardown;
+     *  - the instant hardware teardown completes (inFlight == 0 && active == 0), desired=0 releases
+     *    sleep immediately instead of burning the full 600 ms waiting on gLeaseUntilTicks! */
+    const int sleeping_desired = (1 != 0) ? 0 : 2;
+    assert(zizhan_cam_is_sleep_busy(1, 1, sleeping_desired, 2000ull, 5000ull) == 1);
+    assert(zizhan_cam_is_sleep_busy(1, 0, sleeping_desired, 2000ull, 5000ull) == 1);
+    assert(zizhan_cam_is_sleep_busy(0, 0, sleeping_desired, 2000ull, 5000ull) == 0);
 
     /* Lease expired and teardown completed -> sleep permitted again */
     assert(zizhan_cam_is_sleep_busy(0, 0, 2, 5000ull, 5000ull) == 0);

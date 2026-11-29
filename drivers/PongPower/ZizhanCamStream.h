@@ -1091,7 +1091,7 @@ extern "C" int zizhan_cam_sleep_busy(void) {
   using namespace zizhan_cam_stream;
   const int inFlight = __atomic_load_n(&gCamHwInFlight, __ATOMIC_ACQUIRE);
   const int active = __atomic_load_n(&gActiveSensor, __ATOMIC_ACQUIRE);
-  const int desired = __atomic_load_n(&gDesiredMode, __ATOMIC_ACQUIRE);
+  const int desired = zizhan_sleep_in_progress() ? 0 : __atomic_load_n(&gDesiredMode, __ATOMIC_ACQUIRE);
   const uint64_t lease = __atomic_load_n(&gLeaseUntilTicks, __ATOMIC_ACQUIRE);
   return zizhan_cam_is_sleep_busy(inFlight, active, desired, readCntvct(), lease);
 }

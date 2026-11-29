@@ -95,6 +95,8 @@ static void zeroCarveout(volatile uint8_t *va, size_t bytes) {
   __asm__ volatile("dsb sy" ::: "memory");
 }
 
+static volatile uint32_t gCamSmmuQuarantined = 0;
+
 struct SmmuCamCtx {
   MmioWin smmu;
   IOBufferMemoryDescriptor *tables = nullptr;
@@ -148,6 +150,10 @@ struct SmmuCamCtx {
 
   bool setup() {
     teardown();
+    if (!zizhan_cam_smmu_allow_setup(&gCamSmmuQuarantined)) {
+      IOLog("ZIZHAN_CAM_CAP: SKIP smmu-setup (SMMU page-table quarantined for boot)\n");
+      return false;
+    }
     if (!pong_ufs_ready()) {
       IOLog("ZIZHAN_CAM_CAP: SKIP smmu-setup (UFS SMMU takeover not ready)\n");
       return false;
@@ -176,6 +182,9 @@ struct SmmuCamCtx {
     }
     bool ok = false;
     do {
+      if (!zizhan_cam_smmu_allow_setup(&gCamSmmuQuarantined)) {
+        break;
+      }
       const uint32_t id0 = smmu.r(0x20), id1 = smmu.r(0x24), id2 = smmu.r(0x28);
       const bool exids = (id0 >> 8) & 1;
       const uint32_t validSmr = exids ? 0u : (1u << 31);
@@ -382,10 +391,10 @@ struct SmmuCamCtx {
       installed = false;
     }
     if (tables) {
-      if (zizhan_cam_smmu_can_free_tables(&state)) {
+      if (zizhan_cam_smmu_free_or_quarantine(&state, &gCamSmmuQuarantined)) {
         tables->release();
       } else {
-        IOLog("ZIZHAN_CAM_CAP: SMMU quarantine 64KiB page tables pa=0x%llx bank=%u\n", table_pa, bank);
+        IOLog("ZIZHAN_CAM_CAP: SMMU quarantine 64KiB page tables pa=0x%llx bank=%u (circuit breaker latched)\n", table_pa, bank);
       }
       tables = nullptr;
     }

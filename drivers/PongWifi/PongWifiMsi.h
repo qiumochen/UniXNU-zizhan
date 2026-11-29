@@ -26,6 +26,7 @@ typedef struct {
     uint32_t masked;
     uint32_t permanent_fallback;
     uint32_t strikes;
+    uint32_t real_wake;
     uint32_t arrivals_at_rearm;
     uint64_t rearm_at_ms;
 } PongWifiMsiGuard;
@@ -45,16 +46,17 @@ static inline int pong_wifi_msi_on_irq(PongWifiMsiGuard *g, uint32_t pending)
         return 0;
     }
     if (pending != 0u) {
-        g->empty_streak = 0u;
+        __atomic_store_n(&g->empty_streak, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g->real_wake, 1u, __ATOMIC_RELEASE);
         return 0;
     }
-    if (g->masked) {
+    if (__atomic_load_n(&g->masked, __ATOMIC_ACQUIRE) != 0u) {
         return 0;
     }
-    g->empty_streak++;
-    if (g->empty_streak >= PONG_WIFI_MSI_EMPTY_LIMIT) {
-        g->masked = 1u;
-        g->rearm_at_ms = 0ull;
+    const uint32_t streak = __atomic_load_n(&g->empty_streak, __ATOMIC_RELAXED) + 1u;
+    __atomic_store_n(&g->empty_streak, streak, __ATOMIC_RELAXED);
+    if (streak >= PONG_WIFI_MSI_EMPTY_LIMIT) {
+        __atomic_store_n(&g->masked, 1u, __ATOMIC_RELEASE);
         return 1;
     }
     return 0;
@@ -72,15 +74,21 @@ static inline int pong_wifi_msi_worker_step(PongWifiMsiGuard *g,
     if (!g) {
         return 0;
     }
-    if (g->strikes > 0u && !g->masked && msi_arrivals != g->arrivals_at_rearm) {
-        g->strikes = 0u;
+    const uint32_t masked = __atomic_load_n(&g->masked, __ATOMIC_ACQUIRE);
+    const uint32_t strikes = __atomic_load_n(&g->strikes, __ATOMIC_RELAXED);
+    const uint32_t real_wake = __atomic_load_n(&g->real_wake, __ATOMIC_ACQUIRE);
+    if (strikes > 0u && masked == 0u &&
+        (real_wake != 0u || msi_arrivals != g->arrivals_at_rearm)) {
+        __atomic_store_n(&g->strikes, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g->real_wake, 0u, __ATOMIC_RELAXED);
     }
-    if (!g->masked || g->permanent_fallback) {
+    if (masked == 0u || g->permanent_fallback != 0u) {
         return 0;
     }
     if (g->rearm_at_ms == 0ull) {
-        g->strikes++;
-        if (g->strikes >= PONG_WIFI_MSI_MAX_STRIKES) {
+        const uint32_t next_strikes = __atomic_load_n(&g->strikes, __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&g->strikes, next_strikes, __ATOMIC_RELAXED);
+        if (next_strikes >= PONG_WIFI_MSI_MAX_STRIKES) {
             g->permanent_fallback = 1u;
             return 2;
         }
@@ -88,10 +96,11 @@ static inline int pong_wifi_msi_worker_step(PongWifiMsiGuard *g,
         return 0;
     }
     if (now_ms >= g->rearm_at_ms) {
-        g->empty_streak = 0u;
-        g->masked = 0u;
         g->rearm_at_ms = 0ull;
         g->arrivals_at_rearm = msi_arrivals;
+        __atomic_store_n(&g->real_wake, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g->empty_streak, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g->masked, 0u, __ATOMIC_RELEASE);
         return 1;
     }
     return 0;

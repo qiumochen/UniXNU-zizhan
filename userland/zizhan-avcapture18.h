@@ -19,12 +19,19 @@
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include "zizhan-cam-proto.h"
+
+#if !__has_feature(objc_arc)
+OBJC_EXPORT id objc_loadWeakRetained(id *location);
+OBJC_EXPORT void objc_destroyWeak(id *location);
+#endif
 
 /* Lazy dynamic bindings for ImageIO / CoreVideo / CoreMedia so system daemons loading
  * libpong-ui18.dylib (installd, lsd, pkd, usermanagerd) incur zero extra dylib links. */
@@ -100,6 +107,8 @@ static char kKeyPhotoCgImg;
 static char kKeyQrString;
 static char kKeyQrBounds;
 
+#define ZIZHAN_CAM_MAX_PREVIEW_LAYERS 16u
+
 typedef struct {
     int running;
     int position; /* 1 = back, 2 = front, 4 = ultrawide */
@@ -111,7 +120,8 @@ typedef struct {
     dispatch_source_t timer;
     CFMutableArrayRef inputs;
     CFMutableArrayRef outputs;
-    CFMutableArrayRef preview_layers; /* non-retaining: cleared on layer dealloc / session change */
+    id preview_layers[ZIZHAN_CAM_MAX_PREVIEW_LAYERS]; /* zeroing weak slots via objc_storeWeak */
+    uint8_t preview_layer_used[ZIZHAN_CAM_MAX_PREVIEW_LAYERS];
     uint8_t *frame_buf;
     id ci_context;
     id qr_detector;
@@ -119,6 +129,9 @@ typedef struct {
 
 static pthread_mutex_t gAvCapSwizzleLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gAvCapDevLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gWeakAssocLock = PTHREAD_MUTEX_INITIALIZER;
+static Class gZizhanWeakBoxCls;
+static ptrdiff_t gZizhanWeakBoxTargetOff;
 
 static IMP gNsObjectInitImp;
 static IMP gNsObjectDeallocImp;
@@ -460,10 +473,36 @@ static long long zcam_ps_uid(id self, SEL _cmd) {
 
 static id zcam_qr_type(id self, SEL _cmd) { (void)self; (void)_cmd; return zizhan_nsstr("org.iso.QRCode"); }
 static id zcam_qr_string(id self, SEL _cmd) { (void)_cmd; return objc_getAssociatedObject(self, &kKeyQrString); }
+static id zcam_box_cgrect(CGRect r) {
+    Class dataCls = objc_lookUpClass("NSData");
+    if (!dataCls) {
+        return nil;
+    }
+    return ((id(*)(Class, SEL, const void *, unsigned long))objc_msgSend)(
+        dataCls, sel_registerName("dataWithBytes:length:"), &r, (unsigned long)sizeof(CGRect));
+}
+
 static CGRect zcam_qr_bounds(id self, SEL _cmd) {
     (void)_cmd;
     id val = objc_getAssociatedObject(self, &kKeyQrBounds);
-    if (val) return ((CGRect(*)(id, SEL))objc_msgSend)(val, sel_registerName("CGRectValue"));
+    if (val) {
+        SEL sBytes = sel_registerName("bytes");
+        SEL sLen = sel_registerName("length");
+        if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(val, sel_registerName("respondsToSelector:"), sBytes) &&
+            ((BOOL(*)(id, SEL, SEL))objc_msgSend)(val, sel_registerName("respondsToSelector:"), sLen) &&
+            ((unsigned long(*)(id, SEL))objc_msgSend)(val, sLen) == sizeof(CGRect)) {
+            const void *p = ((const void *(*)(id, SEL))objc_msgSend)(val, sBytes);
+            if (p) {
+                CGRect r;
+                memcpy(&r, p, sizeof(CGRect));
+                return r;
+            }
+        }
+        SEL sRectVal = sel_registerName("CGRectValue");
+        if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(val, sel_registerName("respondsToSelector:"), sRectVal)) {
+            return ((CGRect(*)(id, SEL))objc_msgSend)(val, sRectVal);
+        }
+    }
     return CGRectMake(0.65, 0.60, 0.30, 0.35);
 }
 
@@ -492,7 +531,6 @@ static ZizhanSessionCtx *zcam_get_sess_ctx(id session, bool create) {
     ctx->queue = dispatch_queue_create("com.zizhan.avcapture.pump", qattr);
     ctx->inputs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
     ctx->outputs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-    ctx->preview_layers = CFArrayCreateMutable(NULL, 0, NULL);
     ctx->frame_buf = (uint8_t *)malloc(ZIZHAN_CAM_TOTAL_BYTES);
     Class valCls = objc_lookUpClass("NSValue");
     id nsv = valCls ? ((id(*)(Class, SEL, const void *))objc_msgSend)(
@@ -504,9 +542,103 @@ static ZizhanSessionCtx *zcam_get_sess_ctx(id session, bool create) {
     return ctx;
 }
 
+static void zcam_weak_box_dealloc(id self, SEL _cmd) {
+    if (gZizhanWeakBoxTargetOff > 0) {
+        id *slot = (id *)((uint8_t *)self + gZizhanWeakBoxTargetOff);
+        objc_destroyWeak(slot);
+        *slot = nil;
+    }
+    Class nsoCls = objc_lookUpClass("NSObject");
+    IMP deallocImp = gNsObjectDeallocImp ? gNsObjectDeallocImp
+                     : (nsoCls ? class_getMethodImplementation(nsoCls, sel_registerName("dealloc")) : NULL);
+    if (deallocImp) {
+        ((void(*)(id, SEL))deallocImp)(self, _cmd);
+    }
+}
+
+static Class zcam_ensure_weak_box_cls(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class nsoCls = objc_lookUpClass("NSObject");
+        if (!nsoCls) {
+            return;
+        }
+        Class c = objc_lookUpClass("PongZizhanWeakBox18");
+        if (!c) {
+            c = objc_allocateClassPair(nsoCls, "PongZizhanWeakBox18", 0);
+            if (c) {
+                (void)class_addIvar(c, "_weakTarget", sizeof(id),
+                                    (uint8_t)__builtin_ctz(sizeof(id)), "@");
+                class_addMethod(c, sel_registerName("dealloc"), (IMP)zcam_weak_box_dealloc, "v@:");
+                objc_registerClassPair(c);
+            }
+        }
+        if (c) {
+            Ivar iv = class_getInstanceVariable(c, "_weakTarget");
+            if (iv) {
+                gZizhanWeakBoxTargetOff = ivar_getOffset(iv);
+                gZizhanWeakBoxCls = c;
+            }
+        }
+    });
+    return gZizhanWeakBoxCls;
+}
+
+static void zcam_set_weak_assoc(id host, const void *key, id target) {
+    if (!host) {
+        return;
+    }
+    id newBox = nil;
+    if (target) {
+        Class boxCls = zcam_ensure_weak_box_cls();
+        Class nsoCls = objc_lookUpClass("NSObject");
+        IMP initImp = gNsObjectInitImp ? gNsObjectInitImp
+                      : (nsoCls ? class_getMethodImplementation(nsoCls, sel_registerName("init")) : NULL);
+        if (!boxCls || !initImp || gZizhanWeakBoxTargetOff <= 0) {
+            return;
+        }
+        newBox = ((id(*)(Class, SEL))objc_msgSend)(boxCls, sel_registerName("alloc"));
+        newBox = newBox ? ((id(*)(id, SEL))initImp)(newBox, sel_registerName("init")) : nil;
+        if (!newBox) {
+            return;
+        }
+        id *slot = (id *)((uint8_t *)newBox + gZizhanWeakBoxTargetOff);
+        (void)objc_storeWeak(slot, target);
+    }
+    pthread_mutex_lock(&gWeakAssocLock);
+    id oldBox = objc_getAssociatedObject(host, key);
+    if (oldBox) {
+        ((id(*)(id, SEL))objc_msgSend)(oldBox, sel_registerName("retain"));
+    }
+    objc_setAssociatedObject(host, key, newBox, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    pthread_mutex_unlock(&gWeakAssocLock);
+    if (newBox) {
+        ((void(*)(id, SEL))objc_msgSend)(newBox, sel_registerName("release"));
+    }
+    if (oldBox) {
+        ((void(*)(id, SEL))objc_msgSend)(oldBox, sel_registerName("release"));
+    }
+}
+
+static id zcam_load_weak_assoc_retained(id host, const void *key) {
+    if (!host) {
+        return nil;
+    }
+    pthread_mutex_lock(&gWeakAssocLock);
+    id box = objc_getAssociatedObject(host, key);
+    id target = nil;
+    if (box && gZizhanWeakBoxCls && object_getClass(box) == gZizhanWeakBoxCls &&
+        gZizhanWeakBoxTargetOff > 0) {
+        id *slot = (id *)((uint8_t *)box + gZizhanWeakBoxTargetOff);
+        target = objc_loadWeakRetained(slot);
+    }
+    pthread_mutex_unlock(&gWeakAssocLock);
+    return target;
+}
+
 typedef struct {
     pthread_mutex_t lock;
-    id delegate;
+    id delegate; /* zeroing weak slot via objc_storeWeak / objc_loadWeakRetained / objc_destroyWeak */
     dispatch_queue_t queue;
 } ZizhanOutDelegate;
 
@@ -550,7 +682,7 @@ static void zcam_out_del_update(id outObj, const void *key, id del, dispatch_que
     if (d->queue) {
         dispatch_release(d->queue);
     }
-    d->delegate = del;
+    (void)objc_storeWeak(&d->delegate, del);
     d->queue = q;
     pthread_mutex_unlock(&d->lock);
 }
@@ -562,11 +694,8 @@ static void zcam_out_del_snapshot(ZizhanOutDelegate *d, id *delOut, dispatch_que
         return;
     }
     pthread_mutex_lock(&d->lock);
-    id del = d->delegate;
+    id del = objc_loadWeakRetained(&d->delegate);
     dispatch_queue_t q = d->queue;
-    if (del) {
-        ((id(*)(id, SEL))objc_msgSend)(del, sel_registerName("retain"));
-    }
     if (q) {
         dispatch_retain(q);
     }
@@ -582,6 +711,7 @@ static void zcam_out_del_teardown(id outObj, const void *key) {
     }
     pthread_mutex_lock(&d->lock);
     dispatch_queue_t q = d->queue;
+    objc_destroyWeak(&d->delegate);
     d->delegate = nil;
     d->queue = NULL;
     pthread_mutex_unlock(&d->lock);
@@ -807,7 +937,7 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
     }
 
     /* Re-verify session is still running on the same lens and snapshot layers/outputs under lock */
-    id layersSnap[16];
+    id layersSnap[ZIZHAN_CAM_MAX_PREVIEW_LAYERS];
     id outsSnap[16];
     CFIndex nPrev = 0, nOut = 0;
     pthread_mutex_lock(&ctx->state_lock);
@@ -815,14 +945,17 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
         pthread_mutex_unlock(&ctx->state_lock);
         return;
     }
-    if (ctx->preview_layers) {
-        const CFIndex totalPrev = CFArrayGetCount(ctx->preview_layers);
-        for (CFIndex i = 0; i < totalPrev && nPrev < 16; ++i) {
-            id layer = (id)CFArrayGetValueAtIndex(ctx->preview_layers, i);
-            if (layer) {
-                ((id(*)(id, SEL))objc_msgSend)(layer, sel_registerName("retain"));
-                layersSnap[nPrev++] = layer;
-            }
+    for (unsigned i = 0u; i < ZIZHAN_CAM_MAX_PREVIEW_LAYERS; ++i) {
+        if (!ctx->preview_layer_used[i]) {
+            continue;
+        }
+        id layer = objc_loadWeakRetained(&ctx->preview_layers[i]);
+        if (layer) {
+            layersSnap[nPrev++] = layer;
+        } else {
+            objc_destroyWeak(&ctx->preview_layers[i]);
+            ctx->preview_layers[i] = nil;
+            ctx->preview_layer_used[i] = 0u;
         }
     }
     if (ctx->outputs) {
@@ -989,15 +1122,12 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
                             id qrObj = ((id(*)(Class, SEL))objc_msgSend)(gZizhanCamQrMetaCls, sel_registerName("alloc"));
                             qrObj = ((id(*)(id, SEL))gNsObjectInitImp)(qrObj, sel_registerName("init"));
                             objc_setAssociatedObject(qrObj, &kKeyQrString, msg, OBJC_ASSOCIATION_COPY_NONATOMIC);
-                            Class valCls = objc_lookUpClass("NSValue");
-                            SEL sRect = sel_registerName("valueWithCGRect:");
-                            if (valCls && hdr->width && hdr->height &&
-                                ((BOOL(*)(Class, SEL, SEL))objc_msgSend)(valCls, sel_registerName("respondsToSelector:"), sRect)) {
+                            if (hdr->width && hdr->height) {
                                 CGRect norm = CGRectMake((double)qr_box[0] / hdr->width,
                                                          (double)qr_box[1] / hdr->height,
                                                          (double)qr_box[2] / hdr->width,
                                                          (double)qr_box[3] / hdr->height);
-                                id rv = ((id(*)(Class, SEL, CGRect))objc_msgSend)(valCls, sRect, norm);
+                                id rv = zcam_box_cgrect(norm);
                                 if (rv) {
                                     objc_setAssociatedObject(qrObj, &kKeyQrBounds, rv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                                 }
@@ -1040,6 +1170,9 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
                         id ciImg = ((id(*)(Class, SEL, CGImageRef))objc_msgSend)(ciImgCls, sel_registerName("imageWithCGImage:"), cgImg);
                         id feats = ciImg ? ((id(*)(id, SEL, id))objc_msgSend)(ctx->qr_detector, sel_registerName("featuresInImage:"), ciImg) : nil;
                         unsigned long fcnt = feats ? ((unsigned long(*)(id, SEL))objc_msgSend)(feats, sel_registerName("count")) : 0ul;
+                        const uint32_t ciW = (uint32_t)CGImageGetWidth(cgImg);
+                        const uint32_t ciH = (uint32_t)CGImageGetHeight(cgImg);
+                        SEL sFeatBds = sel_registerName("bounds");
                         for (unsigned long k = 0; k < fcnt; ++k) {
                             id feat = ((id(*)(id, SEL, unsigned long))objc_msgSend)(feats, sel_registerName("objectAtIndex:"), k);
                             SEL sMsg = sel_registerName("messageString");
@@ -1051,6 +1184,18 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
                             id qrObj = ((id(*)(Class, SEL))objc_msgSend)(gZizhanCamQrMetaCls, sel_registerName("alloc"));
                             qrObj = ((id(*)(id, SEL))gNsObjectInitImp)(qrObj, sel_registerName("init"));
                             objc_setAssociatedObject(qrObj, &kKeyQrString, msg, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                            if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(feat, sel_registerName("respondsToSelector:"), sFeatBds)) {
+                                CGRect fb = ((CGRect(*)(id, SEL))objc_msgSend)(feat, sFeatBds);
+                                double norm4[4] = {0.0, 0.0, 0.0, 0.0};
+                                if (zizhan_cam_norm_qr_from_ci_bounds(fb.origin.x, fb.origin.y,
+                                                                      fb.size.width, fb.size.height,
+                                                                      ciW, ciH, norm4)) {
+                                    id rv = zcam_box_cgrect(CGRectMake(norm4[0], norm4[1], norm4[2], norm4[3]));
+                                    if (rv) {
+                                        objc_setAssociatedObject(qrObj, &kKeyQrBounds, rv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                                    }
+                                }
+                            }
                             ((void(*)(id, SEL, id))objc_msgSend)(metaArr, sel_registerName("addObject:"), qrObj);
                             ((void(*)(id, SEL))objc_msgSend)(qrObj, sel_registerName("release"));
                         }
@@ -1089,36 +1234,51 @@ static void zcam_sess_dealloc(id self, SEL _cmd) {
     ZizhanSessionCtx *ctx = zcam_get_sess_ctx(self, false);
     if (ctx) {
         zcam_sess_stop(self, sel_registerName("stopRunning"));
+        CFMutableArrayRef oldInputs = NULL;
+        CFMutableArrayRef oldOutputs = NULL;
+        id layersToClear[ZIZHAN_CAM_MAX_PREVIEW_LAYERS];
+        unsigned nLayersToClear = 0u;
+
         pthread_mutex_lock(&ctx->state_lock);
-        if (ctx->outputs) {
-            const CFIndex nOut = CFArrayGetCount(ctx->outputs);
-            for (CFIndex i = 0; i < nOut; ++i) {
-                id outObj = (id)CFArrayGetValueAtIndex(ctx->outputs, i);
-                if (outObj) {
-                    objc_setAssociatedObject(outObj, &kKeyPreviewSession, nil, OBJC_ASSOCIATION_ASSIGN);
-                }
-            }
-            CFRelease(ctx->outputs);
-            ctx->outputs = NULL;
-        }
-        if (ctx->preview_layers) {
-            const CFIndex nPrev = CFArrayGetCount(ctx->preview_layers);
-            for (CFIndex i = 0; i < nPrev; ++i) {
-                id layer = (id)CFArrayGetValueAtIndex(ctx->preview_layers, i);
+        ctx->running = 0;
+        oldOutputs = ctx->outputs;
+        ctx->outputs = NULL;
+        oldInputs = ctx->inputs;
+        ctx->inputs = NULL;
+        for (unsigned i = 0u; i < ZIZHAN_CAM_MAX_PREVIEW_LAYERS; ++i) {
+            if (ctx->preview_layer_used[i]) {
+                id layer = objc_loadWeakRetained(&ctx->preview_layers[i]);
                 if (layer) {
-                    objc_setAssociatedObject(layer, &kKeyPreviewSession, nil, OBJC_ASSOCIATION_ASSIGN);
+                    layersToClear[nLayersToClear++] = layer;
                 }
+                objc_destroyWeak(&ctx->preview_layers[i]);
+                ctx->preview_layers[i] = nil;
+                ctx->preview_layer_used[i] = 0u;
             }
-            CFRelease(ctx->preview_layers);
-            ctx->preview_layers = NULL;
-        }
-        if (ctx->inputs) {
-            CFRelease(ctx->inputs);
-            ctx->inputs = NULL;
         }
         dispatch_queue_t q = ctx->queue;
         ctx->queue = NULL;
         pthread_mutex_unlock(&ctx->state_lock);
+
+        /* Release CF collections and clear weak boxes AFTER unlocking ctx->state_lock
+         * so re-entrant output/input deallocations can never deadlock on state_lock. */
+        if (oldOutputs) {
+            const CFIndex nOut = CFArrayGetCount(oldOutputs);
+            for (CFIndex i = 0; i < nOut; ++i) {
+                id outObj = (id)CFArrayGetValueAtIndex(oldOutputs, i);
+                if (outObj) {
+                    zcam_set_weak_assoc(outObj, &kKeyPreviewSession, nil);
+                }
+            }
+            CFRelease(oldOutputs);
+        }
+        for (unsigned i = 0u; i < nLayersToClear; ++i) {
+            zcam_set_weak_assoc(layersToClear[i], &kKeyPreviewSession, nil);
+            ((void(*)(id, SEL))objc_msgSend)(layersToClear[i], sel_registerName("release"));
+        }
+        if (oldInputs) {
+            CFRelease(oldInputs);
+        }
 
         pthread_mutex_lock(&gAvCapSwizzleLock);
         objc_setAssociatedObject(self, &kKeySessionState, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1164,8 +1324,18 @@ static void zcam_sess_add_in(id self, SEL _cmd, id inp) {
         id dev = objc_getAssociatedObject(inp, &kKeyInputDev);
         long pos = dev ? (long)(intptr_t)objc_getAssociatedObject(dev, &kKeyDevPos) : 1;
         const int newPos = (pos == 2) ? 2 : (pos == 4 ? 4 : 1);
+        id prevIn[8];
+        unsigned nPrevIn = 0u;
         pthread_mutex_lock(&ctx->state_lock);
         if (ctx->inputs) {
+            const CFIndex n = CFArrayGetCount(ctx->inputs);
+            for (CFIndex i = 0; i < n && nPrevIn < 8u; ++i) {
+                id old = (id)CFArrayGetValueAtIndex(ctx->inputs, i);
+                if (old) {
+                    ((id(*)(id, SEL))objc_msgSend)(old, sel_registerName("retain"));
+                    prevIn[nPrevIn++] = old;
+                }
+            }
             CFArrayRemoveAllValues(ctx->inputs);
             CFArrayAppendValue(ctx->inputs, (const void *)inp);
         }
@@ -1175,6 +1345,9 @@ static void zcam_sess_add_in(id self, SEL _cmd, id inp) {
             ctx->last_lease_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         }
         pthread_mutex_unlock(&ctx->state_lock);
+        for (unsigned i = 0u; i < nPrevIn; ++i) {
+            ((void(*)(id, SEL))objc_msgSend)(prevIn[i], sel_registerName("release"));
+        }
         if (wasRunning) {
             (void)zizhan_cam_ctl_write(zcam_pos_to_cmd(newPos));
         }
@@ -1185,11 +1358,24 @@ static void zcam_sess_rem_in(id self, SEL _cmd, id inp) {
     (void)_cmd; (void)inp;
     ZizhanSessionCtx *ctx = zcam_get_sess_ctx(self, false);
     if (ctx) {
+        id prevIn[8];
+        unsigned nPrevIn = 0u;
         pthread_mutex_lock(&ctx->state_lock);
         if (ctx->inputs) {
+            const CFIndex n = CFArrayGetCount(ctx->inputs);
+            for (CFIndex i = 0; i < n && nPrevIn < 8u; ++i) {
+                id old = (id)CFArrayGetValueAtIndex(ctx->inputs, i);
+                if (old) {
+                    ((id(*)(id, SEL))objc_msgSend)(old, sel_registerName("retain"));
+                    prevIn[nPrevIn++] = old;
+                }
+            }
             CFArrayRemoveAllValues(ctx->inputs);
         }
         pthread_mutex_unlock(&ctx->state_lock);
+        for (unsigned i = 0u; i < nPrevIn; ++i) {
+            ((void(*)(id, SEL))objc_msgSend)(prevIn[i], sel_registerName("release"));
+        }
     }
 }
 
@@ -1223,7 +1409,7 @@ static void zcam_sess_add_out(id self, SEL _cmd, id outObj) {
     (void)_cmd;
     ZizhanSessionCtx *ctx = zcam_get_sess_ctx(self, true);
     if (ctx && outObj) {
-        objc_setAssociatedObject(outObj, &kKeyPreviewSession, self, OBJC_ASSOCIATION_ASSIGN);
+        zcam_set_weak_assoc(outObj, &kKeyPreviewSession, self);
         pthread_mutex_lock(&ctx->state_lock);
         if (ctx->outputs) {
             bool dup = false;
@@ -1248,16 +1434,25 @@ static void zcam_sess_rem_out(id self, SEL _cmd, id outObj) {
     if (!ctx || !outObj) {
         return;
     }
-    objc_setAssociatedObject(outObj, &kKeyPreviewSession, nil, OBJC_ASSOCIATION_ASSIGN);
+    zcam_set_weak_assoc(outObj, &kKeyPreviewSession, nil);
+    id removed[16];
+    unsigned nRemoved = 0u;
     pthread_mutex_lock(&ctx->state_lock);
     if (ctx->outputs) {
         for (CFIndex i = CFArrayGetCount(ctx->outputs) - 1; i >= 0; --i) {
             if (CFArrayGetValueAtIndex(ctx->outputs, i) == (const void *)outObj) {
+                if (nRemoved < 16u) {
+                    ((id(*)(id, SEL))objc_msgSend)(outObj, sel_registerName("retain"));
+                    removed[nRemoved++] = outObj;
+                }
                 CFArrayRemoveValueAtIndex(ctx->outputs, i);
             }
         }
     }
     pthread_mutex_unlock(&ctx->state_lock);
+    for (unsigned i = 0u; i < nRemoved; ++i) {
+        ((void(*)(id, SEL))objc_msgSend)(removed[i], sel_registerName("release"));
+    }
 }
 
 static id zcam_sess_outputs(id self, SEL _cmd) {
@@ -1384,54 +1579,92 @@ static void zcam_detach_preview_from_sess(id layer, id oldSess) {
     if (!oldCtx) {
         return;
     }
+    id keepAlive[ZIZHAN_CAM_MAX_PREVIEW_LAYERS];
+    unsigned nKeep = 0u;
     pthread_mutex_lock(&oldCtx->state_lock);
-    if (oldCtx->preview_layers) {
-        for (CFIndex i = CFArrayGetCount(oldCtx->preview_layers) - 1; i >= 0; --i) {
-            if (CFArrayGetValueAtIndex(oldCtx->preview_layers, i) == (const void *)layer) {
-                CFArrayRemoveValueAtIndex(oldCtx->preview_layers, i);
-            }
+    for (unsigned i = 0u; i < ZIZHAN_CAM_MAX_PREVIEW_LAYERS; ++i) {
+        if (!oldCtx->preview_layer_used[i]) {
+            continue;
+        }
+        id loaded = objc_loadWeakRetained(&oldCtx->preview_layers[i]);
+        if (loaded) {
+            keepAlive[nKeep++] = loaded;
+        }
+        if (!loaded || loaded == layer) {
+            objc_destroyWeak(&oldCtx->preview_layers[i]);
+            oldCtx->preview_layers[i] = nil;
+            oldCtx->preview_layer_used[i] = 0u;
         }
     }
     pthread_mutex_unlock(&oldCtx->state_lock);
+    for (unsigned i = 0u; i < nKeep; ++i) {
+        ((void(*)(id, SEL))objc_msgSend)(keepAlive[i], sel_registerName("release"));
+    }
 }
 
 static void zcam_attach_preview(id layer, id session) {
     if (!layer) {
         return;
     }
-    id oldSess = objc_getAssociatedObject(layer, &kKeyPreviewSession);
+    id oldSess = zcam_load_weak_assoc_retained(layer, &kKeyPreviewSession);
     if (oldSess && oldSess != session) {
         zcam_detach_preview_from_sess(layer, oldSess);
     }
-    objc_setAssociatedObject(layer, &kKeyPreviewSession, session, OBJC_ASSOCIATION_ASSIGN);
+    zcam_set_weak_assoc(layer, &kKeyPreviewSession, session);
+    if (oldSess) {
+        ((void(*)(id, SEL))objc_msgSend)(oldSess, sel_registerName("release"));
+    }
     ((void(*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContentsGravity:"), zizhan_nsstr("resizeAspectFill"));
     if (session) {
         ZizhanSessionCtx *ctx = zcam_get_sess_ctx(session, true);
         if (ctx) {
+            id keepAlive[ZIZHAN_CAM_MAX_PREVIEW_LAYERS];
+            unsigned nKeep = 0u;
+            int freeIdx = -1;
+            bool dup = false;
             pthread_mutex_lock(&ctx->state_lock);
-            if (ctx->preview_layers) {
-                bool dup = false;
-                const CFIndex n = CFArrayGetCount(ctx->preview_layers);
-                for (CFIndex i = 0; i < n; ++i) {
-                    if (CFArrayGetValueAtIndex(ctx->preview_layers, i) == (const void *)layer) {
-                        dup = true;
-                        break;
+            for (unsigned i = 0u; i < ZIZHAN_CAM_MAX_PREVIEW_LAYERS; ++i) {
+                if (!ctx->preview_layer_used[i]) {
+                    if (freeIdx < 0) {
+                        freeIdx = (int)i;
                     }
+                    continue;
                 }
-                if (!dup) {
-                    CFArrayAppendValue(ctx->preview_layers, (const void *)layer);
+                id loaded = objc_loadWeakRetained(&ctx->preview_layers[i]);
+                if (!loaded) {
+                    objc_destroyWeak(&ctx->preview_layers[i]);
+                    ctx->preview_layers[i] = nil;
+                    ctx->preview_layer_used[i] = 0u;
+                    if (freeIdx < 0) {
+                        freeIdx = (int)i;
+                    }
+                    continue;
+                }
+                keepAlive[nKeep++] = loaded;
+                if (loaded == layer) {
+                    dup = true;
                 }
             }
+            if (!dup && freeIdx >= 0) {
+                (void)objc_storeWeak(&ctx->preview_layers[freeIdx], layer);
+                ctx->preview_layer_used[freeIdx] = 1u;
+            }
             pthread_mutex_unlock(&ctx->state_lock);
+            for (unsigned i = 0u; i < nKeep; ++i) {
+                ((void(*)(id, SEL))objc_msgSend)(keepAlive[i], sel_registerName("release"));
+            }
         }
     }
 }
 
 static void zcam_prev_dealloc(id self, SEL _cmd) {
-    id oldSess = objc_getAssociatedObject(self, &kKeyPreviewSession);
+    id oldSess = zcam_load_weak_assoc_retained(self, &kKeyPreviewSession);
     if (oldSess) {
         zcam_detach_preview_from_sess(self, oldSess);
-        objc_setAssociatedObject(self, &kKeyPreviewSession, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
+    zcam_set_weak_assoc(self, &kKeyPreviewSession, nil);
+    if (oldSess) {
+        ((void(*)(id, SEL))objc_msgSend)(oldSess, sel_registerName("release"));
     }
     if (gCaLayerDeallocImp) {
         ((void(*)(id, SEL))gCaLayerDeallocImp)(self, _cmd);
@@ -1443,8 +1676,11 @@ static void zcam_prev_set_gravity(id self, SEL _cmd, id grav) {
     objc_setAssociatedObject(self, &kKeyPreviewGravity, grav, OBJC_ASSOCIATION_COPY_NONATOMIC);
     const char *g = grav ? ((const char *(*)(id, SEL))objc_msgSend)(grav, sel_registerName("UTF8String")) : NULL;
     const char *caGrav = "resizeAspectFill";
-    if (g && strstr(g, "ResizeAspect") && !strstr(g, "Fill")) caGrav = "resizeAspect";
-    else if (g && !strcmp(g, "AVLayerVideoGravityResize")) caGrav = "resize";
+    if (g && strstr(g, "ResizeAspect") && !strstr(g, "Fill")) {
+        caGrav = "resizeAspect";
+    } else if (g && !strcmp(g, "AVLayerVideoGravityResize")) {
+        caGrav = "resize";
+    }
     ((void(*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setContentsGravity:"), zizhan_nsstr(caGrav));
 }
 
@@ -1455,8 +1691,45 @@ static id zcam_prev_get_gravity(id self, SEL _cmd) {
 }
 
 static id zcam_prev_transform_meta(id self, SEL _cmd, id metaObj) {
-    (void)self; (void)_cmd;
-    return metaObj;
+    (void)_cmd;
+    if (!self || !metaObj) {
+        return nil;
+    }
+    if (!gZizhanCamQrMetaCls || !gNsObjectInitImp || object_getClass(metaObj) != gZizhanCamQrMetaCls) {
+        return metaObj;
+    }
+    const CGRect lb = ((CGRect(*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+    const CGRect norm = zcam_qr_bounds(metaObj, sel_registerName("bounds"));
+    id gravObj = zcam_prev_get_gravity(self, sel_registerName("videoGravity"));
+    const char *gs = gravObj ? ((const char *(*)(id, SEL))objc_msgSend)(gravObj, sel_registerName("UTF8String")) : NULL;
+    int gmode = 0; /* ResizeAspectFill */
+    if (gs && strstr(gs, "ResizeAspect") && !strstr(gs, "Fill")) {
+        gmode = 1;
+    } else if (gs && strcmp(gs, "AVLayerVideoGravityResize") == 0) {
+        gmode = 2;
+    }
+    const double norm4[4] = { norm.origin.x, norm.origin.y, norm.size.width, norm.size.height };
+    double mapped4[4] = { 0.0, 0.0, 0.0, 0.0 };
+    if (!zizhan_cam_map_norm_rect_to_layer(norm4, (double)ZIZHAN_CAM_OUT_W, (double)ZIZHAN_CAM_OUT_H,
+                                           lb.origin.x, lb.origin.y, lb.size.width, lb.size.height,
+                                           gmode, mapped4)) {
+        return metaObj;
+    }
+    id rv = zcam_box_cgrect(CGRectMake(mapped4[0], mapped4[1], mapped4[2], mapped4[3]));
+    if (!rv) {
+        return metaObj;
+    }
+    id cloned = ((id(*)(Class, SEL))objc_msgSend)(gZizhanCamQrMetaCls, sel_registerName("alloc"));
+    cloned = cloned ? ((id(*)(id, SEL))gNsObjectInitImp)(cloned, sel_registerName("init")) : nil;
+    if (!cloned) {
+        return metaObj;
+    }
+    id msg = objc_getAssociatedObject(metaObj, &kKeyQrString);
+    if (msg) {
+        objc_setAssociatedObject(cloned, &kKeyQrString, msg, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
+    objc_setAssociatedObject(cloned, &kKeyQrBounds, rv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return ((id(*)(id, SEL))objc_msgSend)(cloned, sel_registerName("autorelease"));
 }
 
 static CGPoint zcam_prev_pt(id self, SEL _cmd, CGPoint pt) {
@@ -1467,6 +1740,13 @@ static CGPoint zcam_prev_pt(id self, SEL _cmd, CGPoint pt) {
 static BOOL zcam_prev_is_kind(id self, SEL _cmd, Class cls) {
     if (cls && cls == gOrigPrevCls) return YES;
     return gNsObjectIsKindImp ? ((BOOL(*)(id, SEL, Class))gNsObjectIsKindImp)(self, _cmd, cls) : NO;
+}
+
+static id zcam_prev_alloc(id cls, SEL _cmd) {
+    (void)cls;
+    return gZizhanPreviewLayerCls
+        ? ((id(*)(Class, SEL))objc_msgSend)(gZizhanPreviewLayerCls, _cmd)
+        : nil;
 }
 
 static id zcam_prev_alloc_zone(id cls, SEL _cmd, void *zone) {
@@ -1499,7 +1779,8 @@ static void zcam_prev_set_session(id self, SEL _cmd, id session) {
 
 static id zcam_prev_session(id self, SEL _cmd) {
     (void)_cmd;
-    return objc_getAssociatedObject(self, &kKeyPreviewSession);
+    id sess = zcam_load_weak_assoc_retained(self, &kKeyPreviewSession);
+    return sess ? ((id(*)(id, SEL))objc_msgSend)(sess, sel_registerName("autorelease")) : nil;
 }
 
 /* --- Output hooks (VideoDataOutput, MetadataOutput, PhotoOutput) --- */
@@ -1537,13 +1818,16 @@ static void zcam_pout_capture(id self, SEL _cmd, id settings, id delegate) {
     if (!delegate || !gZizhanCamPhotoCls || !gNsObjectInitImp) {
         return;
     }
-    id sess = objc_getAssociatedObject(self, &kKeyPreviewSession);
+    id sess = zcam_load_weak_assoc_retained(self, &kKeyPreviewSession);
     ZizhanSessionCtx *ctx = sess ? zcam_get_sess_ctx(sess, false) : NULL;
     int expectedPos = 0;
     if (ctx) {
         pthread_mutex_lock(&ctx->state_lock);
         expectedPos = ctx->position;
         pthread_mutex_unlock(&ctx->state_lock);
+    }
+    if (sess) {
+        ((void(*)(id, SEL))objc_msgSend)(sess, sel_registerName("release"));
     }
     uint8_t *buf = (uint8_t *)malloc(ZIZHAN_CAM_TOTAL_BYTES);
     size_t got = ZIZHAN_CAM_TOTAL_BYTES;
@@ -1819,9 +2103,10 @@ static void zizhan_avcapture_policy(void) {
     zcam_replace_inst(sessCls, "startRunning", (IMP)zcam_sess_start, "v@:");
     zcam_replace_inst(sessCls, "stopRunning", (IMP)zcam_sess_stop, "v@:");
 
-    /* 5. Redirect AVCaptureVideoPreviewLayer allocWithZone: & factories to PongZizhanPreviewLayer18 (: CALayer) */
+    /* 5. Redirect AVCaptureVideoPreviewLayer alloc/allocWithZone: & factories to PongZizhanPreviewLayer18 (: CALayer) */
     Class prevMeta = object_getClass((id)prevCls);
     if (prevMeta) {
+        zcam_replace_inst(prevMeta, "alloc", (IMP)zcam_prev_alloc, "@@:");
         zcam_replace_inst(prevMeta, "allocWithZone:", (IMP)zcam_prev_alloc_zone, "@@:^{_NSZone=}");
     }
     if ((m = class_getClassMethod(prevCls, sel_registerName("layerWithSession:"))))

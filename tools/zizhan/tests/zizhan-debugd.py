@@ -101,7 +101,7 @@ def main() -> None:
             assert port_line.startswith("PORT="), f"Unexpected server output: {port_line!r}"
             port = int(port_line.split("=", 1)[1])
 
-            # 3a. Unauthenticated and wrong-token requests MUST return 401
+            # 3a. Unauthenticated and wrong-token /api/* requests MUST return 401
             for hdrs in ({}, {"Authorization": "Bearer wrongtoken0123456789abcdef"}):
                 req = urllib.request.Request(f"http://127.0.0.1:{port}/api/status", headers=hdrs)
                 try:
@@ -110,6 +110,16 @@ def main() -> None:
                 except urllib.error.HTTPError as exc:
                     assert exc.code == 401, exc.code
 
+            # 3a-web: Zero-body GET / (and /index.html, /favicon.ico) MUST succeed without token so
+            # `zctl.py web` (#token= fragment) and browser page reloads work cleanly.
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as root_resp:
+                assert root_resp.status == 200
+                assert b"Zizhan Live Debug Console" in root_resp.read()
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/index.html", timeout=3) as idx_resp:
+                assert idx_resp.status == 200
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/favicon.ico", timeout=3) as fav_resp:
+                assert fav_resp.status == 204
+
             def raw_http_status(payload: bytes) -> int:
                 with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
                     s.sendall(payload)
@@ -117,6 +127,13 @@ def main() -> None:
                 first = resp.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
                 return int(first.split()[1])
 
+            # 3a-adv0: Unauthenticated GET / with non-zero 4 MiB Content-Length MUST be rejected (zero heap alloc)
+            assert raw_http_status(
+                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4194304\r\n\r\n"
+            ) == 401
+            assert raw_http_status(
+                b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            ) == 401
             # 3a-adv1: Unauthenticated 4 MiB Content-Length MUST return 401 immediately without waiting for body
             assert raw_http_status(
                 b"POST /api/reload-ui HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4194304\r\n\r\n"

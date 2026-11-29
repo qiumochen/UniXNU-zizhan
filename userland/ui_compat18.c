@@ -4299,11 +4299,13 @@ static void zizhan_rebind_image_got(const struct mach_header *header, intptr_t s
         }
         cur += lc->cmdsize;
     }
-    if (!linkedit || !symtab_cmd || !dysym_cmd || !dysym_cmd->nindirectsyms || !linkedit->vmsize) {
+    if (!linkedit || !symtab_cmd || !dysym_cmd || !dysym_cmd->nindirectsyms ||
+        !linkedit->vmsize || !linkedit->filesize) {
         return;
     }
+    const uint64_t le_span = (linkedit->filesize < linkedit->vmsize) ? linkedit->filesize : linkedit->vmsize;
     const uint64_t le_foff = linkedit->fileoff;
-    const uint64_t le_fend = le_foff + linkedit->filesize;
+    const uint64_t le_fend = le_foff + le_span;
     const uint64_t sym_end = (uint64_t)symtab_cmd->symoff + (uint64_t)symtab_cmd->nsyms * sizeof(struct nlist_64);
     const uint64_t str_end = (uint64_t)symtab_cmd->stroff + (uint64_t)symtab_cmd->strsize;
     const uint64_t ind_end = (uint64_t)dysym_cmd->indirectsymoff + (uint64_t)dysym_cmd->nindirectsyms * sizeof(uint32_t);

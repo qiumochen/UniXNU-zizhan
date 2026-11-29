@@ -1019,6 +1019,75 @@ static inline int zizhan_qr_scan_bgra(const uint8_t *bgra, uint16_t w, uint16_t 
     return 0;
 }
 
+/* Convert CoreImage bottom-left pixel bounds (CIQRCodeFeature.bounds) on an image of size
+ * (img_w x img_h) into clamped top-left normalized [0..1] AVMetadataObject bounds. */
+static inline int zizhan_cam_norm_qr_from_ci_bounds(double fx, double fy, double fw, double fh,
+                                                    uint32_t img_w, uint32_t img_h,
+                                                    double out_norm[4]) {
+    if (!out_norm || img_w == 0u || img_h == 0u || !(fw > 0.0) || !(fh > 0.0)) {
+        return 0;
+    }
+    const double dw = (double)img_w;
+    const double dh = (double)img_h;
+    double nx = fx / dw;
+    double ny = (dh - (fy + fh)) / dh;
+    double nw = fw / dw;
+    double nh = fh / dh;
+    if (nx < 0.0) {
+        nw += nx;
+        nx = 0.0;
+    }
+    if (ny < 0.0) {
+        nh += ny;
+        ny = 0.0;
+    }
+    if (nx >= 1.0 || ny >= 1.0 || !(nw > 0.0) || !(nh > 0.0)) {
+        return 0;
+    }
+    if (nw > 1.0 - nx) {
+        nw = 1.0 - nx;
+    }
+    if (nh > 1.0 - ny) {
+        nh = 1.0 - ny;
+    }
+    out_norm[0] = nx;
+    out_norm[1] = ny;
+    out_norm[2] = nw;
+    out_norm[3] = nh;
+    return 1;
+}
+
+/* Map normalized top-left [0..1] metadata bounds from a (src_w x src_h) frame into
+ * previewLayer.bounds (lx, ly, lw, lh) under gravity_mode:
+ *   0 = ResizeAspectFill (default), 1 = ResizeAspect, 2 = Resize. */
+static inline int zizhan_cam_map_norm_rect_to_layer(const double norm[4],
+                                                    double src_w, double src_h,
+                                                    double lx, double ly, double lw, double lh,
+                                                    int gravity_mode,
+                                                    double out_rect[4]) {
+    if (!norm || !out_rect || !(src_w > 0.0) || !(src_h > 0.0) || !(lw > 1.0) || !(lh > 1.0)) {
+        return 0;
+    }
+    double disp_w = lw;
+    double disp_h = lh;
+    double off_x = 0.0;
+    double off_y = 0.0;
+    if (gravity_mode != 2) {
+        const double sx = lw / src_w;
+        const double sy = lh / src_h;
+        const double s = (gravity_mode == 1) ? ((sx < sy) ? sx : sy) : ((sx > sy) ? sx : sy);
+        disp_w = src_w * s;
+        disp_h = src_h * s;
+        off_x = (lw - disp_w) * 0.5;
+        off_y = (lh - disp_h) * 0.5;
+    }
+    out_rect[0] = lx + off_x + norm[0] * disp_w;
+    out_rect[1] = ly + off_y + norm[1] * disp_h;
+    out_rect[2] = norm[2] * disp_w;
+    out_rect[3] = norm[3] * disp_h;
+    return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

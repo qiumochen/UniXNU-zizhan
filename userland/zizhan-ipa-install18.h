@@ -203,7 +203,11 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
                 break;
             }
         }
-        if (!found) return ZIZHAN_IPA_ERR_NO_ARM64_SLICE;
+        if (!found) {
+            return ZIZHAN_IPA_ERR_NO_ARM64_SLICE;
+        }
+    } else if (magic_le == 0xfeedfaceu || magic_be == 0xfeedfaceu) {
+        return ZIZHAN_IPA_ERR_NO_ARM64_SLICE;
     } else if (magic_le != 0xfeedfacfu) {
         return ZIZHAN_IPA_ERR_NOT_MACHO;
     }
@@ -494,40 +498,67 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
     return ZIZHAN_IPA_OK;
 }
 
-/* Validate a ZIP entry relative path before extracting into staging:
- * rejects NULL/empty, leading '/' or '\\', any '\\' separator, control chars,
- * paths >= 512 bytes, and any '.' or '..' path component. */
-static inline int zizhan_ipa_safe_zip_relpath(const char *rel) {
+/* Validate and normalize a ZIP entry relative path into `out` (stripping harmless '.'
+ * segments and redundant '/', while strictly rejecting NULL/empty, leading '/' or '\\',
+ * any '\\' separator, control chars, paths >= 512 bytes, and any '..' traversal segment).
+ * Returns:
+ *   1 = valid non-empty normalized path written to `out`
+ *   0 = harmless archive-root directory entry (e.g. "." or "./") with zero real segments
+ *  -1 = unsafe / malformed path (rejected) */
+static inline int zizhan_ipa_clean_zip_relpath(const char *rel, char *out, size_t out_cap) {
     if (!rel || rel[0] == '\0' || rel[0] == '/' || rel[0] == '\\') {
-        return 0;
+        return -1;
     }
+    size_t out_len = 0u;
     size_t i = 0u;
     size_t seg_start = 0u;
-    for (; rel[i] != '\0'; ++i) {
-        if (i >= 512u) {
-            return 0;
+    for (;; ++i) {
+        const char ch = rel[i];
+        if (ch != '\0') {
+            if (i >= 512u) {
+                return -1;
+            }
+            const unsigned char uc = (unsigned char)ch;
+            if (uc < 0x20u || uc == 0x7fu || uc == '\\') {
+                return -1;
+            }
         }
-        const unsigned char c = (unsigned char)rel[i];
-        if (c < 0x20u || c == 0x7fu || c == '\\') {
-            return 0;
-        }
-        if (c == '/') {
+        if (ch == '/' || ch == '\0') {
             const size_t seg_len = i - seg_start;
-            if ((seg_len == 1u && rel[seg_start] == '.') ||
-                (seg_len == 2u && rel[seg_start] == '.' && rel[seg_start + 1u] == '.')) {
-                return 0;
+            if (seg_len == 2u && rel[seg_start] == '.' && rel[seg_start + 1u] == '.') {
+                return -1;
+            }
+            if (seg_len > 0u && !(seg_len == 1u && rel[seg_start] == '.')) {
+                if (out) {
+                    const size_t sep = (out_len > 0u) ? 1u : 0u;
+                    if (out_len + sep + seg_len >= out_cap) {
+                        return -1;
+                    }
+                    if (sep) {
+                        out[out_len++] = '/';
+                    }
+                    memcpy(out + out_len, rel + seg_start, seg_len);
+                }
+                out_len += ((out_len > 0u && !out) ? 1u : 0u) + seg_len;
+            }
+            if (ch == '\0') {
+                break;
             }
             seg_start = i + 1u;
         }
     }
-    {
-        const size_t seg_len = i - seg_start;
-        if ((seg_len == 1u && rel[seg_start] == '.') ||
-            (seg_len == 2u && rel[seg_start] == '.' && rel[seg_start + 1u] == '.')) {
-            return 0;
-        }
+    if (out && out_cap > 0u) {
+        out[out_len < out_cap ? out_len : (out_cap - 1u)] = '\0';
     }
-    return 1;
+    return (out_len > 0u) ? 1 : 0;
+}
+
+/* Validate a ZIP entry relative path before extracting into staging:
+ * tolerates harmless './' or single-dot segments when followed by a real path component,
+ * while rejecting '.', './' with no real component, any '..' traversal, leading '/', '\\',
+ * control characters, or paths >= 512 bytes. */
+static inline int zizhan_ipa_safe_zip_relpath(const char *rel) {
+    return zizhan_ipa_clean_zip_relpath(rel, NULL, 0u) == 1 ? 1 : 0;
 }
 
 static inline int zizhan_ipa_hex_nibble(char c) {

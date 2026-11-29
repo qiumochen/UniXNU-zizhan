@@ -150,14 +150,20 @@ static bool extract_zip_to_dir(NSString *ipaPath, NSString *destDir, NSString **
         const size_t rawLen = strlen(rawRel);
         const mode_t ftype = p_archive_entry_filetype(entry) & S_IFMT;
         const bool isDir = (ftype == S_IFDIR) || (rawRel[rawLen - 1] == '/');
-        if (!zizhan_ipa_safe_zip_relpath(rawRel)) {
+        char cleanRel[520];
+        const int relRc = zizhan_ipa_clean_zip_relpath(rawRel, cleanRel, sizeof(cleanRel));
+        if (relRc == 0 && isDir) {
+            /* Harmless archive-root '.' or './' directory entry */
+            continue;
+        }
+        if (relRc <= 0 || !zizhan_ipa_safe_zip_relpath(rawRel)) {
             ok = false;
             if (errOut) {
                 *errOut = @"IPA 包含非法路径条目，已拒绝解压";
             }
             break;
         }
-        NSString *rel = [NSString stringWithUTF8String:rawRel];
+        NSString *rel = [NSString stringWithUTF8String:cleanRel];
         if (!rel.length) {
             ok = false;
             break;
@@ -250,11 +256,38 @@ static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, Ziz
         return ZIZHAN_IPA_ERR_TRUNCATED;
     }
     NSData *data = [NSData dataWithContentsOfFile:binPath options:NSDataReadingMappedIfSafe error:nil];
-    if (!data || data.length < 64) {
+    if (!data) {
         if (errOut) {
-            *errOut = @"可执行文件缺失或过小";
+            *errOut = @"无法读取可执行文件";
         }
         return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+    if (data.length < 4) {
+        if (errOut) {
+            *errOut = @"非 Mach-O 二进制文件";
+        }
+        return ZIZHAN_IPA_ERR_NOT_MACHO;
+    }
+    if (data.length < 64) {
+        const uint8_t *hdr4 = (const uint8_t *)data.bytes;
+        const uint32_t mbe = zizhan_ipa_be32(hdr4);
+        const uint32_t mle = zizhan_ipa_le32(hdr4);
+        if (mbe == 0xcafebabeu || mbe == 0xcafebabfu || mle == 0xfeedfacfu) {
+            if (errOut) {
+                *errOut = @"Mach-O 可执行文件截断或过小";
+            }
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        if (mle == 0xfeedfaceu || mbe == 0xfeedfaceu) {
+            if (errOut) {
+                *errOut = @"缺少 64 位 arm64 Mach-O 切片";
+            }
+            return ZIZHAN_IPA_ERR_NO_ARM64_SLICE;
+        }
+        if (errOut) {
+            *errOut = @"非 Mach-O 二进制文件";
+        }
+        return ZIZHAN_IPA_ERR_NOT_MACHO;
     }
     ZizhanMachoReport rep;
     int rc = zizhan_macho_inspect((const uint8_t *)data.bytes, data.length, &rep);
@@ -312,9 +345,16 @@ static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, Ziz
     return ZIZHAN_IPA_OK;
 }
 
-static void sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbackBid, unsigned depth) {
-    if (!bundleDir.length || depth > 4u) {
-        return;
+static BOOL sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbackBid,
+                                          unsigned depth, NSString **errOut) {
+    if (!bundleDir.length) {
+        return YES;
+    }
+    if (depth > 6u) {
+        if (errOut) {
+            *errOut = @"IPA 嵌套 Bundle 目录层级过深";
+        }
+        return NO;
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *containers = @[@"Frameworks", @"PlugIns", @"Extensions", @"XPCServices"];
@@ -331,31 +371,74 @@ static void sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbac
                 continue;
             }
             if ([sub hasSuffix:@".dylib"] && S_ISREG(st.st_mode)) {
-                (void)chmod([p fileSystemRepresentation], 0755);
-                (void)inspect_or_sign_macho_file(p, fallbackBid, NULL, NULL);
+                NSString *subErr = nil;
+                int rc = inspect_or_sign_macho_file(p, fallbackBid, NULL, &subErr);
+                if (rc != ZIZHAN_IPA_OK) {
+                    if (errOut) {
+                        *errOut = [NSString stringWithFormat:@"嵌套动态库 %@ 校验失败：%@",
+                                   sub, subErr ?: @"无效或受保护的 Mach-O"];
+                    }
+                    return NO;
+                }
             } else if (S_ISDIR(st.st_mode) &&
                        ([sub hasSuffix:@".framework"] || [sub hasSuffix:@".appex"] ||
                         [sub hasSuffix:@".bundle"] || [sub hasSuffix:@".xpc"])) {
+                const BOOL isResourceBundle = [sub hasSuffix:@".bundle"];
                 NSDictionary *finfo = [NSDictionary dictionaryWithContentsOfFile:[p stringByAppendingPathComponent:@"Info.plist"]];
                 NSString *fbid = [finfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleIdentifier"] : fallbackBid;
-                NSString *fexe = [finfo[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleExecutable"] : [sub stringByDeletingPathExtension];
+                NSString *declExe = [finfo[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleExecutable"] : nil;
+                NSString *fexe = declExe.length ? declExe : [sub stringByDeletingPathExtension];
                 /* Recurse into nested PlugIns/<ext>.appex/Frameworks/<lib> BEFORE signing outer bundle */
-                sign_nested_bundles_recursive(p, fbid, depth + 1u);
-                if (fexe.length && ![fexe containsString:@"/"] && ![fexe isEqualToString:@".."]) {
+                if (!sign_nested_bundles_recursive(p, fbid, depth + 1u, errOut)) {
+                    return NO;
+                }
+                if ([fexe containsString:@"/"] || [fexe containsString:@"\\"] || [fexe isEqualToString:@".."]) {
+                    if (errOut) {
+                        *errOut = [NSString stringWithFormat:@"嵌套组件 %@ 的 CFBundleExecutable 非法", sub];
+                    }
+                    return NO;
+                }
+                if (fexe.length) {
                     NSString *fp = [p stringByAppendingPathComponent:fexe];
                     struct stat exeSt;
-                    if (lstat([fp fileSystemRepresentation], &exeSt) == 0 && S_ISREG(exeSt.st_mode)) {
-                        (void)chmod([fp fileSystemRepresentation], 0755);
-                        (void)inspect_or_sign_macho_file(fp, fbid, NULL, NULL);
+                    if (lstat([fp fileSystemRepresentation], &exeSt) == 0) {
+                        if (!S_ISREG(exeSt.st_mode)) {
+                            if (!isResourceBundle) {
+                                if (errOut) {
+                                    *errOut = [NSString stringWithFormat:@"嵌套组件 %@ 的可执行体不是常规文件", sub];
+                                }
+                                return NO;
+                            }
+                            continue;
+                        }
+                        NSString *subErr = nil;
+                        int rc = inspect_or_sign_macho_file(fp, fbid, NULL, &subErr);
+                        if (isResourceBundle && rc == ZIZHAN_IPA_ERR_NOT_MACHO) {
+                            /* Pure resource .bundle with non-Mach-O payload file: skip without chmod 0755 */
+                            continue;
+                        }
+                        if (rc != ZIZHAN_IPA_OK) {
+                            if (errOut) {
+                                *errOut = [NSString stringWithFormat:@"嵌套组件 %@ 校验失败：%@",
+                                           sub, subErr ?: @"无效或受保护的 Mach-O"];
+                            }
+                            return NO;
+                        }
+                    } else if (!isResourceBundle && ([sub hasSuffix:@".appex"] || [sub hasSuffix:@".xpc"])) {
+                        if (errOut) {
+                            *errOut = [NSString stringWithFormat:@"嵌套扩展 %@ 缺少可执行文件 %@", sub, fexe];
+                        }
+                        return NO;
                     }
                 }
             }
         }
     }
+    return YES;
 }
 
-static void sign_nested_bundles_in_app(NSString *appDir, NSString *fallbackBid) {
-    sign_nested_bundles_recursive(appDir, fallbackBid, 0u);
+static BOOL sign_nested_bundles_in_app(NSString *appDir, NSString *fallbackBid, NSString **errOut) {
+    return sign_nested_bundles_recursive(appDir, fallbackBid, 0u, errOut);
 }
 
 @interface ZizhanIpaItem : NSObject
@@ -409,6 +492,20 @@ static void send_http_text(int cfd, int status, const char *reason, const char *
 }
 
 /* --- LAN HTTP Streaming IPA Upload Server v2 (port 8088, up to 12 GiB) --- */
+static void cleanup_stale_upload_parts(void) {
+    NSString *dir = @"/private/var/mobile/Documents/IPAs";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+        if ([name hasPrefix:@"."] && [name containsString:@".part."]) {
+            NSString *p = [dir stringByAppendingPathComponent:name];
+            struct stat st;
+            if (lstat([p fileSystemRepresentation], &st) == 0 && S_ISREG(st.st_mode)) {
+                (void)unlink([p fileSystemRepresentation]);
+            }
+        }
+    }
+}
+
 static void handle_http_client(int cfd) {
     int flags = fcntl(cfd, F_GETFD);
     if (flags >= 0) {
@@ -418,14 +515,27 @@ static void handle_http_client(int cfd) {
     int one = 1;
     (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-    struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
-    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    /* Use a short 3s initial header timeout (5s wall-clock cap) so browser preconnect
+     * sockets cannot stall the single-threaded accept loop for 30s. */
+    struct timeval tvHdr = { .tv_sec = 3, .tv_usec = 0 };
+    struct timeval tvSnd = { .tv_sec = 30, .tv_usec = 0 };
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tvHdr, sizeof(tvHdr));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tvSnd, sizeof(tvSnd));
+
+    struct timespec ts0 = {0, 0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts0);
+    const uint64_t hdrDeadlineMs = (uint64_t)ts0.tv_sec * 1000ull + (uint64_t)(ts0.tv_nsec / 1000000L) + 5000ull;
 
     char hdr[4096];
     size_t used = 0u;
     char *hdrEnd = NULL;
     while (used + 1u < sizeof(hdr)) {
+        struct timespec tsNow = {0, 0};
+        (void)clock_gettime(CLOCK_MONOTONIC, &tsNow);
+        const uint64_t nowMs = (uint64_t)tsNow.tv_sec * 1000ull + (uint64_t)(tsNow.tv_nsec / 1000000L);
+        if (nowMs >= hdrDeadlineMs) {
+            break;
+        }
         ssize_t n = recv(cfd, hdr + used, sizeof(hdr) - 1u - used, 0);
         if (n < 0 && errno == EINTR) {
             continue;
@@ -445,6 +555,10 @@ static void handle_http_client(int cfd) {
         if (hdrEnd) {
             break;
         }
+    }
+    if (used == 0u) {
+        close(cfd);
+        return;
     }
     if (!hdrEnd || memchr(hdr, '\0', (size_t)(hdrEnd - hdr)) != NULL) {
         send_http_text(cfd, 400, "Bad Request", "请求头格式无效或过长");
@@ -535,6 +649,8 @@ static void handle_http_client(int cfd) {
             close(cfd);
             return;
         }
+        struct timeval tvBody = { .tv_sec = 30, .tv_usec = 0 };
+        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tvBody, sizeof(tvBody));
 
         NSString *dir = @"/private/var/mobile/Documents/IPAs";
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -681,6 +797,7 @@ static void *http_server_thread(void *unused) {
                               withIntermediateDirectories:YES attributes:nil error:nil];
     static dispatch_once_t sHttpOnce;
     dispatch_once(&sHttpOnce, ^{
+        cleanup_stale_upload_parts();
         pthread_t th;
         if (pthread_create(&th, NULL, http_server_thread, NULL) == 0) {
             pthread_detach(th);
@@ -763,9 +880,11 @@ static void *http_server_thread(void *unused) {
             });
         }
     }
-    double totGib = 0.0, freeGib = data_free_gib(&totGib);
-    self.statusMessage = [NSString stringWithFormat:@"网页投递: http://%@:8088 (<=12GB) | Data 可用 %.1f/%.1f GiB | %lu 个 IPA, 已装 %lu 个",
-                          current_lan_ip(), freeGib, totGib, (unsigned long)self.ipas.count, (unsigned long)self.installedApps.count];
+    if (!self.opBusy) {
+        double totGib = 0.0, freeGib = data_free_gib(&totGib);
+        self.statusMessage = [NSString stringWithFormat:@"网页投递: http://%@:8088 (<=12GB) | Data 可用 %.1f/%.1f GiB | %lu 个 IPA, 已装 %lu 个",
+                              current_lan_ip(), freeGib, totGib, (unsigned long)self.ipas.count, (unsigned long)self.installedApps.count];
+    }
     [self.tableView reloadData];
 }
 
@@ -907,7 +1026,6 @@ static BOOL launch_bundle_id(NSString *bid) {
     }
 
     NSString *execPath = [appDir stringByAppendingPathComponent:execName];
-    (void)chmod([execPath fileSystemRepresentation], 0755);
     ZizhanMachoReport rep;
     memset(&rep, 0, sizeof(rep));
     int mrc = inspect_or_sign_macho_file(execPath, bundleID, &rep, &errMsg);
@@ -924,7 +1042,18 @@ static BOOL launch_bundle_id(NSString *bid) {
         return NO;
     }
 
-    sign_nested_bundles_in_app(appDir, bundleID);
+    if (!sign_nested_bundles_in_app(appDir, bundleID, &errMsg)) {
+        fprintf(stderr, "ZIZHAN_IPA_INSTALLER: REJECT_NESTED ipa=%s bundle=%s reason=%s\n",
+                [ipaPath UTF8String], [bundleID UTF8String],
+                errMsg ? [errMsg UTF8String] : "nested_bundle_invalid");
+        fflush(stderr);
+        [fm removeItemAtPath:stageRoot error:nil];
+        pthread_mutex_unlock(&gInstallerOpMutex);
+        if (errOut) {
+            *errOut = errMsg;
+        }
+        return NO;
+    }
 
     Class wsCls = objc_lookUpClass("LSApplicationWorkspace");
     id ws = wsCls ? ((id(*)(Class, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace")) : nil;

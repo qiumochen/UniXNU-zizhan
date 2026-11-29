@@ -326,12 +326,220 @@ static void test_stride_guards_and_rotated_qr_bbox(void) {
     free(orig);
 }
 
+#ifdef ZIZHAN_AVCAP_OBJC_TEST
+#include <mach-o/loader.h>
+#include <stdbool.h>
+static bool boot_option(const char *opt) {
+    (void)opt;
+    return false;
+}
+#include "../../../userland/zizhan-avcapture18.h"
+#endif
+
+static void test_ci_qr_norm_and_layer_transform_math(void) {
+    /* 1. CoreImage bottom-left pixel rect -> top-left normalized [0..1] bounds:
+     *    Image 960x720, QR at bottom-right in top-left coords (x=720..912, top_y=480..672)
+     *    has CoreImage bottom-left y = 720 - 672 = 48, height = 192. */
+    double norm[4] = {0.0, 0.0, 0.0, 0.0};
+    assert(zizhan_cam_norm_qr_from_ci_bounds(720.0, 48.0, 192.0, 192.0, 960u, 720u, norm) == 1);
+    assert(norm[0] > 0.749 && norm[0] < 0.751); /* 720 / 960 = 0.75 */
+    assert(norm[1] > 0.666 && norm[1] < 0.667); /* 480 / 720 = 0.6667 */
+    assert(norm[2] > 0.199 && norm[2] < 0.201); /* 192 / 960 = 0.20 */
+    assert(norm[3] > 0.266 && norm[3] < 0.267); /* 192 / 720 = 0.2667 */
+
+    /* Out-of-range CoreImage rect clamps cleanly to [0..1]; degenerate rects return 0 */
+    assert(zizhan_cam_norm_qr_from_ci_bounds(-20.0, -10.0, 1000.0, 750.0, 960u, 720u, norm) == 1);
+    assert(norm[0] == 0.0 && norm[1] == 0.0 && norm[2] == 1.0 && norm[3] == 1.0);
+    assert(zizhan_cam_norm_qr_from_ci_bounds(10.0, 10.0, 0.0, 50.0, 960u, 720u, norm) == 0);
+    assert(zizhan_cam_norm_qr_from_ci_bounds(10.0, 10.0, 50.0, 50.0, 0u, 720u, norm) == 0);
+
+    /* 2. Preview layer coordinate mapping across ResizeAspect, ResizeAspectFill & Resize */
+    const double n_center[4] = { 0.25, 0.25, 0.50, 0.50 };
+    double mapped[4] = {0.0, 0.0, 0.0, 0.0};
+    /* ResizeAspect (mode 1) of 960x720 (4:3) inside 480x480 square -> disp 480x360, off_y = +60 */
+    assert(zizhan_cam_map_norm_rect_to_layer(n_center, 960.0, 720.0, 0.0, 0.0, 480.0, 480.0, 1, mapped) == 1);
+    assert(mapped[0] > 119.9 && mapped[0] < 120.1); /* 0 + 0.25 * 480 = 120 */
+    assert(mapped[1] > 149.9 && mapped[1] < 150.1); /* 60 + 0.25 * 360 = 150 */
+    assert(mapped[2] > 239.9 && mapped[2] < 240.1); /* 0.50 * 480 = 240 */
+    assert(mapped[3] > 179.9 && mapped[3] < 180.1); /* 0.50 * 360 = 180 */
+
+    /* ResizeAspectFill (mode 0) of 960x720 inside 480x480 -> disp 640x480, off_x = -80 */
+    assert(zizhan_cam_map_norm_rect_to_layer(n_center, 960.0, 720.0, 0.0, 0.0, 480.0, 480.0, 0, mapped) == 1);
+    assert(mapped[0] > 79.9 && mapped[0] < 80.1);   /* -80 + 0.25 * 640 = 80 */
+    assert(mapped[1] > 119.9 && mapped[1] < 120.1); /* 0 + 0.25 * 480 = 120 */
+    assert(mapped[2] > 319.9 && mapped[2] < 320.1);
+
+    /* Unsized layer (0x0) safely declines transform */
+    assert(zizhan_cam_map_norm_rect_to_layer(n_center, 960.0, 720.0, 0.0, 0.0, 0.0, 0.0, 0, mapped) == 0);
+}
+
+#ifdef ZIZHAN_AVCAP_OBJC_TEST
+static unsigned g_reentrant_out_deallocs;
+static id g_reentrant_sess_weak;
+
+static void reentrant_out_dealloc(id self, SEL _cmd) {
+    ++g_reentrant_out_deallocs;
+    id sess = objc_loadWeakRetained(&g_reentrant_sess_weak);
+    /* Even if session is already deallocating (sess == nil), verify ctx->state_lock is NOT held
+     * by calling session methods on any reachable session or checking associated weak box == nil! */
+    assert(zcam_load_weak_assoc_retained(self, &kKeyPreviewSession) == nil);
+    if (sess) {
+        ((void(*)(id, SEL, id))objc_msgSend)(sess, sel_registerName("removeOutput:"), self);
+        ((void(*)(id, SEL))objc_msgSend)(sess, sel_registerName("release"));
+    }
+    zcam_out_dealloc(self, _cmd);
+}
+
+OBJC_EXPORT void *objc_autoreleasePoolPush(void);
+OBJC_EXPORT void objc_autoreleasePoolPop(void *pool);
+
+static id make_exact_inst(Class cls) {
+    id obj = class_createInstance(cls, 0);
+    return obj ? ((id(*)(id, SEL))objc_msgSend)(obj, sel_registerName("init")) : nil;
+}
+
+static void test_objc_weak_lifecycle_and_reentrant_dealloc(void) {
+    (void)zizhan_avcapture_image;
+    zizhan_avcapture_policy();
+    assert(avcap_policy_installed);
+
+    Class nsoCls = objc_lookUpClass("NSObject");
+    Class sessCls = objc_lookUpClass("AVCaptureSession");
+    Class prevCls = objc_lookUpClass("AVCaptureVideoPreviewLayer");
+    Class voutCls = objc_lookUpClass("AVCaptureVideoDataOutput");
+    Class trCls = objc_lookUpClass("CATransaction");
+    assert(nsoCls && sessCls && prevCls && voutCls);
+
+    /* 1. ZizhanOutDelegate weak delegate zeroing & teardown */
+    id outObj = make_exact_inst(voutCls);
+    id delObj = ((id(*)(Class, SEL))objc_msgSend)(nsoCls, sel_registerName("new"));
+    dispatch_queue_t q = dispatch_queue_create("com.zizhan.test.del", DISPATCH_QUEUE_SERIAL);
+    zcam_out_del_update(outObj, &kKeyVoutState, delObj, q);
+    ZizhanOutDelegate *vd = zcam_out_del(outObj, &kKeyVoutState, false);
+    assert(vd != NULL);
+    {
+        id snapDel = nil;
+        dispatch_queue_t snapQ = NULL;
+        zcam_out_del_snapshot(vd, &snapDel, &snapQ);
+        assert(snapDel == delObj && snapQ == q);
+        ((void(*)(id, SEL))objc_msgSend)(snapDel, sel_registerName("release"));
+        dispatch_release(snapQ);
+    }
+    /* Deallocate delegate WITHOUT calling setSampleBufferDelegate:nil -> weak slot MUST auto-zero! */
+    ((void(*)(id, SEL))objc_msgSend)(delObj, sel_registerName("release"));
+    {
+        id snapDel = nil;
+        dispatch_queue_t snapQ = NULL;
+        zcam_out_del_snapshot(vd, &snapDel, &snapQ);
+        assert(snapDel == nil);
+        if (snapQ) {
+            dispatch_release(snapQ);
+        }
+    }
+    dispatch_release(q);
+    ((void(*)(id, SEL))objc_msgSend)(outObj, sel_registerName("release"));
+
+    /* 2. PreviewLayer weak slot array compaction + session switching + kKeyPreviewSession weak box */
+    id sess1 = make_exact_inst(sessCls);
+    id sess2 = make_exact_inst(sessCls);
+    id layer1 = nil;
+    id layer2 = nil;
+    void *pool = objc_autoreleasePoolPush();
+    layer1 = ((id(*)(Class, SEL))objc_msgSend)(prevCls, sel_registerName("alloc"));
+    layer1 = ((id(*)(id, SEL, id))objc_msgSend)(layer1, sel_registerName("initWithSession:"), sess1);
+    layer2 = ((id(*)(Class, SEL))objc_msgSend)(prevCls, sel_registerName("alloc"));
+    layer2 = ((id(*)(id, SEL, id))objc_msgSend)(layer2, sel_registerName("initWithSession:"), sess1);
+    assert(layer1 && layer2);
+
+    ZizhanSessionCtx *ctx1 = zcam_get_sess_ctx(sess1, false);
+    assert(ctx1 != NULL);
+    assert(ctx1->preview_layer_used[0] == 1u && ctx1->preview_layer_used[1] == 1u);
+
+    /* Release layer1 and flush implicit CATransaction + autorelease pool -> zcam_prev_dealloc detaches cleanly */
+    ((void(*)(id, SEL))objc_msgSend)(layer1, sel_registerName("release"));
+    if (trCls) {
+        ((void(*)(Class, SEL))objc_msgSend)(trCls, sel_registerName("flush"));
+    }
+    objc_autoreleasePoolPop(pool);
+    assert(ctx1->preview_layer_used[0] == 0u && ctx1->preview_layer_used[1] == 1u);
+
+    /* Also verify direct weak-slot auto-zeroing + lazy compaction when an unhooked object dies */
+    {
+        id eph = ((id(*)(Class, SEL))objc_msgSend)(nsoCls, sel_registerName("new"));
+        pthread_mutex_lock(&ctx1->state_lock);
+        (void)objc_storeWeak(&ctx1->preview_layers[0], eph);
+        ctx1->preview_layer_used[0] = 1u;
+        pthread_mutex_unlock(&ctx1->state_lock);
+        ((void(*)(id, SEL))objc_msgSend)(eph, sel_registerName("release"));
+        assert(objc_loadWeakRetained(&ctx1->preview_layers[0]) == nil);
+    }
+
+    pool = objc_autoreleasePoolPush();
+    /* Switch layer2 from sess1 -> sess2 (also compacts zeroed slot 0 on sess1!) and verify transform */
+    ((void(*)(id, SEL, id))objc_msgSend)(layer2, sel_registerName("setSession:"), sess2);
+    assert(ctx1->preview_layer_used[0] == 0u && ctx1->preview_layer_used[1] == 0u);
+    {
+        id gotSess = zcam_load_weak_assoc_retained(layer2, &kKeyPreviewSession);
+        assert(gotSess == sess2);
+        ((void(*)(id, SEL))objc_msgSend)(gotSess, sel_registerName("release"));
+    }
+    ((void(*)(id, SEL, CGRect))objc_msgSend)(layer2, sel_registerName("setFrame:"), CGRectMake(0.0, 0.0, 480.0, 360.0));
+    if (gZizhanCamQrMetaCls) {
+        id qr = ((id(*)(Class, SEL))objc_msgSend)(gZizhanCamQrMetaCls, sel_registerName("alloc"));
+        qr = ((id(*)(id, SEL))gNsObjectInitImp)(qr, sel_registerName("init"));
+        objc_setAssociatedObject(qr, &kKeyQrString, zizhan_nsstr("https://unixnu.org"), OBJC_ASSOCIATION_COPY_NONATOMIC);
+        id rv = zcam_box_cgrect(CGRectMake(0.25, 0.25, 0.50, 0.50));
+        objc_setAssociatedObject(qr, &kKeyQrBounds, rv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        id xformed = zcam_prev_transform_meta(layer2, sel_registerName("transformedMetadataObjectForMetadataObject:"), qr);
+        assert(xformed != nil && xformed != qr);
+        CGRect origB = zcam_qr_bounds(qr, sel_registerName("bounds"));
+        CGRect xfB = zcam_qr_bounds(xformed, sel_registerName("bounds"));
+        assert(origB.size.width > 0.49 && origB.size.width < 0.51); /* original stays normalized! */
+        assert(xfB.size.width > 239.9 && xfB.size.width < 240.1);  /* transformed in layer pts! */
+        ((void(*)(id, SEL))objc_msgSend)(qr, sel_registerName("release"));
+    }
+
+    /* Release sess2 BEFORE layer2 -> layer2's kKeyPreviewSession weak box auto-zeroes to nil! */
+    ((void(*)(id, SEL))objc_msgSend)(sess2, sel_registerName("release"));
+    assert(zcam_load_weak_assoc_retained(layer2, &kKeyPreviewSession) == nil);
+    ((void(*)(id, SEL))objc_msgSend)(layer2, sel_registerName("release"));
+    if (trCls) {
+        ((void(*)(Class, SEL))objc_msgSend)(trCls, sel_registerName("flush"));
+    }
+    objc_autoreleasePoolPop(pool);
+
+    /* 3. Session dealloc with output deallocating outside ctx->state_lock (no deadlock) */
+    Class reOutCls = objc_allocateClassPair(voutCls, "PongZizhanReentrantTestOut18", 0);
+    assert(reOutCls != Nil);
+    class_addMethod(reOutCls, sel_registerName("dealloc"), (IMP)reentrant_out_dealloc, "v@:");
+    objc_registerClassPair(reOutCls);
+
+    (void)objc_storeWeak(&g_reentrant_sess_weak, sess1);
+    id reOut = make_exact_inst(reOutCls);
+    ((void(*)(id, SEL, id))objc_msgSend)(sess1, sel_registerName("addOutput:"), reOut);
+    /* Drop caller reference so sess1->outputs holds the SOLE strong reference to reOut! */
+    ((void(*)(id, SEL))objc_msgSend)(reOut, sel_registerName("release"));
+    assert(g_reentrant_out_deallocs == 0u);
+
+    /* Releasing sess1 triggers zcam_sess_dealloc -> unlocks state_lock -> CFRelease(oldOutputs) -> reentrant_out_dealloc */
+    ((void(*)(id, SEL))objc_msgSend)(sess1, sel_registerName("release"));
+    assert(g_reentrant_out_deallocs == 1u);
+    assert(objc_loadWeakRetained(&g_reentrant_sess_weak) == nil);
+    objc_destroyWeak(&g_reentrant_sess_weak);
+}
+#endif
+
 int main(void) {
     assert(sizeof(ZizhanCamFrameHeader) == 64u);
     test_ae_closed_loop();
     test_awb_and_isp_bgra();
     test_cam04_orientation_bayer_hotpixel_and_denoise();
     test_stride_guards_and_rotated_qr_bbox();
+    test_ci_qr_norm_and_layer_transform_math();
+#ifdef ZIZHAN_AVCAP_OBJC_TEST
+    test_objc_weak_lifecycle_and_reentrant_dealloc();
+#endif
     puts("PASS avcapture18");
     return 0;
 }

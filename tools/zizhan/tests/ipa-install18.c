@@ -197,16 +197,36 @@ static void test_16k_pagesize_and_entitlements_inspect(void) {
 }
 
 static void test_zip_relpath_and_upload_sanitizers(void) {
-    /* 1. ZIP entry path traversal & separator checks */
+    /* 1. ZIP entry path traversal, harmless './' tolerance & separator checks */
     assert(zizhan_ipa_safe_zip_relpath("Payload/Demo.app/Demo") == 1);
+    assert(zizhan_ipa_safe_zip_relpath("./Payload/Demo.app/Demo") == 1);
+    assert(zizhan_ipa_safe_zip_relpath("././Payload/./Demo.app/Info.plist") == 1);
     assert(zizhan_ipa_safe_zip_relpath("Payload/Demo.app/PlugIns/Ext.appex/Frameworks/Foo.framework/Foo") == 1);
     assert(zizhan_ipa_safe_zip_relpath("") == 0);
+    assert(zizhan_ipa_safe_zip_relpath(".") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("./") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("./.") == 0);
     assert(zizhan_ipa_safe_zip_relpath("/etc/passwd") == 0);
     assert(zizhan_ipa_safe_zip_relpath("../outside") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("./../outside") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("Payload/..") == 0);
     assert(zizhan_ipa_safe_zip_relpath("Payload/../../var/mobile/test") == 0);
-    assert(zizhan_ipa_safe_zip_relpath("Payload/./Demo.app") == 0);
     assert(zizhan_ipa_safe_zip_relpath("Payload\\..\\evil.dylib") == 0);
     assert(zizhan_ipa_safe_zip_relpath("Payload/bad\nname") == 0);
+
+    char cleaned[128];
+    assert(zizhan_ipa_clean_zip_relpath(".", cleaned, sizeof(cleaned)) == 0);
+    assert(zizhan_ipa_clean_zip_relpath("./", cleaned, sizeof(cleaned)) == 0);
+    assert(zizhan_ipa_clean_zip_relpath("./Payload/./Demo.app/Demo", cleaned, sizeof(cleaned)) == 1);
+    assert(strcmp(cleaned, "Payload/Demo.app/Demo") == 0);
+    assert(zizhan_ipa_clean_zip_relpath("./../evil", cleaned, sizeof(cleaned)) == -1);
+
+    /* 32-bit armv7 Mach-O (0xfeedface) must report NO_ARM64_SLICE rather than NOT_MACHO */
+    uint8_t mh32[64];
+    memset(mh32, 0, sizeof(mh32));
+    zizhan_ipa_put_le32(mh32, 0xfeedfaceu);
+    ZizhanMachoReport rep32;
+    assert(zizhan_macho_inspect(mh32, sizeof(mh32), &rep32) == ZIZHAN_IPA_ERR_NO_ARM64_SLICE);
 
     /* 2. HTTP upload `?name=` percent-decoding, traversal defense & UTF-8-safe `.ipa` suffix */
     char fname[40];

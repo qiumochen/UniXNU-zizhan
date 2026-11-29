@@ -986,10 +986,20 @@ static uint32_t zdbg_parse_panel(const char *s) {
     return 99u;
 }
 
+static bool zdbg_is_public_static_get(const char *method, const char *path) {
+    if (!method || !path || strcmp(method, "GET") != 0) {
+        return false;
+    }
+    return strcmp(path, "/") == 0 ||
+           strcmp(path, "/index.html") == 0 ||
+           strcmp(path, "/favicon.ico") == 0;
+}
+
 static void zdbg_handle_http(int fd, const char *method, const char *path,
                              const char *query, const char *hdrs,
                              const uint8_t *body, size_t body_len) {
-    if (!zdbg_check_request_auth(hdrs, query)) {
+    const bool is_public_get = (body_len == 0u) && zdbg_is_public_static_get(method, path);
+    if (!is_public_get && !zdbg_check_request_auth(hdrs, query)) {
         zdbg_send_json(fd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}\n");
         return;
     }
@@ -1000,6 +1010,10 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
     if (is_get && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
         zdbg_send_response(fd, 200, "OK", "text/html; charset=utf-8",
                            kZdbgWebHtml, sizeof(kZdbgWebHtml) - 1u, NULL);
+        return;
+    }
+    if (is_get && strcmp(path, "/favicon.ico") == 0) {
+        zdbg_send_response(fd, 204, "No Content", "image/x-icon", NULL, 0u, NULL);
         return;
     }
 
@@ -1519,8 +1533,12 @@ static void *zdbg_client_worker(void *arg) {
         path[plen] = '\0';
     }
 
-    /* Enforce bearer-token authentication BEFORE allocating or reading any Content-Length body */
-    if (!zdbg_check_request_auth(hdr_buf, query)) {
+    /* Enforce bearer-token authentication BEFORE allocating or reading any Content-Length body;
+     * only zero-body GET requests for the static console shell ("/", "/index.html", "/favicon.ico")
+     * may proceed unauthenticated so `zctl.py web` (#token= fragment) and browser reloads work. */
+    const bool is_public_get = zdbg_is_public_static_get(method, path);
+    const bool authed = zdbg_check_request_auth(hdr_buf, query);
+    if (!authed && !is_public_get) {
         zdbg_send_json(fd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}\n");
         close(fd);
         (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
@@ -1541,6 +1559,12 @@ static void *zdbg_client_worker(void *arg) {
         unsigned long long cl = strtoull(cl_str, &end, 10);
         if (errno == ERANGE || end == cl_str || *end != '\0') {
             zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_content_length\"}\n");
+            close(fd);
+            (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+            return NULL;
+        }
+        if (cl > 0ull && !authed) {
+            zdbg_send_json(fd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}\n");
             close(fd);
             (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
             return NULL;

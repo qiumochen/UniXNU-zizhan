@@ -1829,7 +1829,10 @@ static void runProbe3Once() {
             ds.session_closed,
             rt->state.teardown_rc,
             static_cast<long long>(rt->state.pas_shutdown_x0));
-      IOLog("ZIZHAN_VPU_PROBE3: DIAG ctrl=0x%x fsr=0x%x far=0x%llx rpmh=%d clk=%d smmu=%d sfr=\"%.56s\"\n",
+      IOLog("ZIZHAN_VPU_PROBE3: DIAG btype=0x%x bflags=0x%x fw_min=%u ctrl=0x%x fsr=0x%x far=0x%llx r=%d c=%d m=%d sfr=\"%.26s\"\n",
+            ds.first_err_buf_type,
+            ds.first_err_buf_flags,
+            ds.src_subcr.fw_min_count,
             rt->state.ctrl_status,
             rt->lastSmmuFsr,
             static_cast<unsigned long long>(rt->lastSmmuFar),

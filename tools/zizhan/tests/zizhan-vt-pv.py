@@ -94,6 +94,17 @@ def check_static_gates_parity_and_iolog_limits(td: str) -> None:
     assert "extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);" in vt_bench_txt
     assert "6u /* MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK */" in vt_bench_txt
     assert "raise_jetsam_limit_mb(128u, 1);" in vt_bench_txt
+    for stage_tag in (
+        "ZIZHAN_VT_BENCH18: H264_DONE",
+        "ZIZHAN_VT_BENCH18: HEVC_DONE",
+        "ZIZHAN_VT_BENCH18: BOUNCE_DONE",
+        "ZIZHAN_VT_BENCH18: AUTOSUSPEND_DONE",
+        "ZIZHAN_VT_BENCH18: 4K_GATE_DONE",
+    ):
+        assert stage_tag in vt_bench_txt, f"Missing stage marker in vt_bench18.c: {stage_tag}"
+    assert vt_bench_txt.index("ZIZHAN_VT_BENCH18: AUTOSUSPEND_DONE") < vt_bench_txt.index(
+        "check_4k_sw_fallback_control(vpu_conn, &st_end)"
+    ), "4K gate must run after positive decode + Step 10 autosuspend checks"
 
     # Verify vt-bench-stage.sh LaunchDaemon binary plist, Version 7 launchd.plist & J171/J172 128 MB Jetsam override
     with open(VT_STAGE_SH, "r", encoding="utf-8") as fh:
@@ -164,6 +175,135 @@ def check_static_gates_parity_and_iolog_limits(td: str) -> None:
             "InactiveHardMemoryLimit": 128,
             "JetsamPriority": 140,
         }, ovr
+
+
+def check_macos_coremedia_param_sets(td: str) -> None:
+    """Validate vt_bench18.c 4K & 128x128 H.264/HEVC parameter sets against native CoreMedia.framework on macOS."""
+    if sys.platform != "darwin" or not shutil.which("xcrun"):
+        return
+    res = subprocess.run(
+        ["xcrun", "--sdk", "macosx", "--show-sdk-path"],
+        capture_output=True, text=True, check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return
+    mac_sdk = res.stdout.strip()
+
+    with open(VT_BENCH_SRC, "r", encoding="utf-8") as fh:
+        vt_src = fh.read()
+    sps_m = re.search(r"(static\s+const\s+uint8_t\s+sps_4k\[\]\s*=\s*\{.*?\};)", vt_src, flags=re.DOTALL)
+    pps_m = re.search(r"(static\s+const\s+uint8_t\s+pps_4k\[\]\s*=\s*\{.*?\};)", vt_src, flags=re.DOTALL)
+    assert sps_m and pps_m, "Failed to extract sps_4k / pps_4k from userland/vt_bench18.c"
+    assert "kZizhanVpuSampleAvcC + 8u" in vt_src and "const size_t sps_len = 22u;" in vt_src
+    assert "kZizhanVpuSampleAvcC + 33u" in vt_src and "const size_t pps_len = 5u;" in vt_src
+    assert "kZizhanVpuSampleHvcC + 28u" in vt_src and "const size_t vps_len = 24u;" in vt_src
+    assert "kZizhanVpuSampleHvcC + 57u" in vt_src and "const size_t sps_len = 39u;" in vt_src
+    assert "kZizhanVpuSampleHvcC + 101u" in vt_src and "const size_t pps_len = 7u;" in vt_src
+
+    cm_src = os.path.join(td, "check_cm_params.c")
+    cm_bin = os.path.join(td, "check_cm_params")
+    with open(cm_src, "w", encoding="utf-8") as fh:
+        fh.write(
+            '#include <CoreFoundation/CoreFoundation.h>\n'
+            '#include <CoreMedia/CoreMedia.h>\n'
+            '#include <stdint.h>\n'
+            '#include <stdio.h>\n'
+            '#include <string.h>\n'
+            '#include "ZizhanVpuServiceProto.h"\n\n'
+            "int main(void) {\n"
+            f"    {sps_m.group(1)}\n"
+            f"    {pps_m.group(1)}\n"
+            "    /* 1. 4K Baseline L5.1 H.264 parameter sets from vt_bench18.c */\n"
+            "    {\n"
+            "        const uint8_t *ptrs[2] = {sps_4k, pps_4k};\n"
+            "        const size_t sizes[2] = {sizeof(sps_4k), sizeof(pps_4k)};\n"
+            "        CMVideoFormatDescriptionRef fmt = NULL;\n"
+            "        const OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(\n"
+            "            kCFAllocatorDefault, 2u, ptrs, sizes, 4, &fmt);\n"
+            "        if (st != noErr || !fmt) {\n"
+            '            fprintf(stderr, "FAIL sps_4k OSStatus=%d\\n", (int)st);\n'
+            "            return 1;\n"
+            "        }\n"
+            "        const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);\n"
+            "        CFRelease(fmt);\n"
+            "        if (dim.width != 3840 || dim.height != 2160) {\n"
+            '            fprintf(stderr, "FAIL sps_4k dim=%dx%d\\n", (int)dim.width, (int)dim.height);\n'
+            "            return 1;\n"
+            "        }\n"
+            "    }\n"
+            "    /* 2. Negative control: corrupting Exp-Golomb SPS must be rejected by CoreMedia */\n"
+            "    {\n"
+            "        uint8_t bad_sps[8] = {0x67u, 0x42u, 0xc0u, 0x33u, 0xffu, 0xffu, 0xffu, 0xffu};\n"
+            "        const uint8_t *ptrs[2] = {bad_sps, pps_4k};\n"
+            "        const size_t sizes[2] = {sizeof(bad_sps), sizeof(pps_4k)};\n"
+            "        CMVideoFormatDescriptionRef fmt = NULL;\n"
+            "        const OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(\n"
+            "            kCFAllocatorDefault, 2u, ptrs, sizes, 4, &fmt);\n"
+            "        if (fmt) {\n"
+            "            CFRelease(fmt);\n"
+            "        }\n"
+            "        if (st == noErr) {\n"
+            '            fprintf(stderr, "FAIL bad_sps unexpectedly accepted\\n");\n'
+            "            return 1;\n"
+            "        }\n"
+            "    }\n"
+            "    /* 3. 128x128 H.264 parameter sets from kZizhanVpuSampleAvcC */\n"
+            "    {\n"
+            "        const uint8_t *ptrs[2] = {kZizhanVpuSampleAvcC + 8u, kZizhanVpuSampleAvcC + 33u};\n"
+            "        const size_t sizes[2] = {22u, 5u};\n"
+            "        CMVideoFormatDescriptionRef fmt = NULL;\n"
+            "        const OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(\n"
+            "            kCFAllocatorDefault, 2u, ptrs, sizes, 4, &fmt);\n"
+            "        if (st != noErr || !fmt) {\n"
+            '            fprintf(stderr, "FAIL h264_128 OSStatus=%d\\n", (int)st);\n'
+            "            return 1;\n"
+            "        }\n"
+            "        const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);\n"
+            "        CFRelease(fmt);\n"
+            "        if (dim.width != 128 || dim.height != 128) {\n"
+            '            fprintf(stderr, "FAIL h264_128 dim=%dx%d\\n", (int)dim.width, (int)dim.height);\n'
+            "            return 1;\n"
+            "        }\n"
+            "    }\n"
+            "    /* 4. 128x128 HEVC parameter sets from kZizhanVpuSampleHvcC */\n"
+            "    {\n"
+            "        const uint8_t *ptrs[3] = {\n"
+            "            kZizhanVpuSampleHvcC + 28u,\n"
+            "            kZizhanVpuSampleHvcC + 57u,\n"
+            "            kZizhanVpuSampleHvcC + 101u,\n"
+            "        };\n"
+            "        const size_t sizes[3] = {24u, 39u, 7u};\n"
+            "        CMVideoFormatDescriptionRef fmt = NULL;\n"
+            "        const OSStatus st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(\n"
+            "            kCFAllocatorDefault, 3u, ptrs, sizes, 4, NULL, &fmt);\n"
+            "        if (st != noErr || !fmt) {\n"
+            '            fprintf(stderr, "FAIL hevc_128 OSStatus=%d\\n", (int)st);\n'
+            "            return 1;\n"
+            "        }\n"
+            "        const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);\n"
+            "        CFRelease(fmt);\n"
+            "        if (dim.width != 128 || dim.height != 128) {\n"
+            '            fprintf(stderr, "FAIL hevc_128 dim=%dx%d\\n", (int)dim.width, (int)dim.height);\n'
+            "            return 1;\n"
+            "        }\n"
+            "    }\n"
+            '    puts("PASS CoreMedia parameter-set verification (3840x2160 H264 + 128x128 H264/HEVC)");\n'
+            "    return 0;\n"
+            "}\n"
+        )
+    subprocess.check_call(
+        [
+            "xcrun", "--sdk", "macosx", "clang",
+            "-isysroot", mac_sdk,
+            "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-I{PONG_POWER_DIR}",
+            "-framework", "CoreFoundation",
+            "-framework", "CoreMedia",
+            cm_src, "-o", cm_bin,
+        ]
+    )
+    cm_out = subprocess.check_output([cm_bin], text=True).strip()
+    assert "PASS CoreMedia parameter-set verification" in cm_out, cm_out
 
 
 def check_macos_ios18_builds(td: str) -> None:
@@ -306,6 +446,7 @@ def main() -> None:
         env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
         out = subprocess.check_output([exe], text=True, env=env).strip()
         assert "PASS zizhan-vt-pv" in out, out
+        check_macos_coremedia_param_sets(td)
         check_macos_ios18_builds(td)
         print(out)
 

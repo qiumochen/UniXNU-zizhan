@@ -61,6 +61,11 @@ job = {
     "UserName": "root",
     "RunAtLoad": True,
     "LaunchOnlyOnce": True,
+    "POSIXSpawnType": "Interactive",
+    "JetsamProperties": {
+        "JetsamMemoryLimit": 65536,
+        "JetsamPriority": 18,
+    },
     "StandardOutPath": "/dev/console",
     "StandardErrorPath": "/dev/console",
 }

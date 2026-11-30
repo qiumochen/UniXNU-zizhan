@@ -2,6 +2,7 @@
 """Host ASan/UBSan + ffmpeg/ffprobe + iOS 18 -mkernel (GPU=0/1) + vpu-bench18 build test runner for VPU-03b-1."""
 import importlib.util
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -58,6 +59,32 @@ def check_static_gates_and_iolog_limits() -> None:
         expanded = re.sub(r"%l[xdu]", "4294967295", expanded)
         expanded = re.sub(r"%[xdu]", "4294967295", expanded)
         assert len(expanded) < 220, f"IOLog exceeds 220B safety limit ({len(expanded)}B): {fmt}"
+
+    stage_sh = os.path.join(ROOT, "tools/zizhan/mac/os-snippets/vpu-bench-stage.sh")
+    with open(stage_sh, "r", encoding="utf-8") as fh:
+        stage_txt = fh.read()
+    assert '"POSIXSpawnType": "Interactive"' in stage_txt
+    assert '"JetsamProperties"' in stage_txt and '"JetsamMemoryLimit"' in stage_txt
+    py_heredoc = re.search(r"python3 - \"\$M\" <<'PY'\n(.*?)\nPY", stage_txt, flags=re.DOTALL)
+    assert py_heredoc is not None, "Missing embedded LaunchDaemon plist generator in vpu-bench-stage.sh"
+    with tempfile.TemporaryDirectory(prefix="zizhan-vpu-plist-") as mnt:
+        os.makedirs(os.path.join(mnt, "System/Library/LaunchDaemons"), exist_ok=True)
+        os.makedirs(os.path.join(mnt, "System/Library/xpc"), exist_ok=True)
+        cache_path = os.path.join(mnt, "System/Library/xpc/launchd.plist")
+        with open(cache_path, "wb") as cf:
+            cf.write(plistlib.dumps({"VersionNumber": 7, "LaunchDaemons": {}}, fmt=plistlib.FMT_BINARY))
+        subprocess.check_call([sys.executable, "-c", py_heredoc.group(1), mnt])
+        daemon_rel = "/System/Library/LaunchDaemons/org.unixnu.zizhan.vpu-bench18.plist"
+        with open(os.path.join(mnt, daemon_rel.lstrip("/")), "rb") as pf:
+            plist_job = plistlib.load(pf)
+        with open(cache_path, "rb") as cf:
+            cached_job = plistlib.load(cf)["LaunchDaemons"][daemon_rel]
+        for entry in (plist_job, cached_job):
+            assert entry.get("POSIXSpawnType") == "Interactive", entry
+            jetsam = entry.get("JetsamProperties")
+            assert isinstance(jetsam, dict), entry
+            assert isinstance(jetsam.get("JetsamMemoryLimit"), int) and jetsam["JetsamMemoryLimit"] >= 32768, jetsam
+            assert isinstance(jetsam.get("JetsamPriority"), int) and jetsam["JetsamPriority"] >= 18, jetsam
 
 
 def extract_c_byte_array(txt: str, name: str) -> bytes:

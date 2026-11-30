@@ -1080,6 +1080,7 @@ typedef struct {
     int drain_acked;
     int drain_last_seen;
     int input_done_count;
+    int release_cmd_ack_count;
     int release_done_count;
     int output_done;
     int stop_raw_acked;
@@ -1742,6 +1743,18 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
             st->ipsc_received = 1;
             st->input_paused = 1;
         } else if (pkt_type == ZIZHAN_HFI_CMD_BUFFER &&
+                   payload_info == ZIZHAN_HFI_PAYLOAD_NONE && pkt_sz == 32u) {
+            /* SM8475 vpu20_4v.mbn replies to HFI_CMD_BUFFER(HOST_FLAG_RELEASE | RESPONSE_REQUIRED)
+             * immediately with a 32-byte PAYLOAD_NONE command ACK while deferring the 96-byte
+             * HFI_BUF_FW_FLAG_RELEASE_DONE notification until HFI_CMD_RESUME / HFI_CMD_STOP. */
+            if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SUCCESS) == 0u) {
+                st->session_error = 1;
+                st->hfi_error_code = pkt_type;
+                zizhan_vpu_dec_latch_error(st, pkt_type, pkt_type);
+                return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
+            }
+            st->release_cmd_ack_count++;
+        } else if (pkt_type == ZIZHAN_HFI_CMD_BUFFER &&
                    payload_info == ZIZHAN_HFI_PAYLOAD_STRUCTURE && pkt_sz >= 96u) {
             struct zizhan_hfi_buffer b;
             zizhan_vpu_hfi_decode_buffer(p + 32u, &b);
@@ -1785,7 +1798,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
                         st->out_timestamp = b.timestamp;
                     }
                 } else if ((b.flags & (ZIZHAN_HFI_BUF_FW_FLAG_LAST |
-                                       ZIZHAN_HFI_BUF_FW_FLAG_PSC_LAST)) == 0u) {
+                                       ZIZHAN_HFI_BUF_FW_FLAG_PSC_LAST)) == 0u &&
+                           !st->drain_last_seen && !st->output_done) {
                     zizhan_vpu_dec_latch_error(
                         st, pkt_type, (uint32_t)(-ZIZHAN_VPU_DEC_ERR_FRAME_CORRUPT));
                     return ZIZHAN_VPU_DEC_ERR_FRAME_CORRUPT;
@@ -2158,14 +2172,19 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
     }
 
     /* Stage 3: Post-FirstIpsc reconfiguration & STREAMON_OUTPUT strictly aligned with SM8475
-     * vpu20_4v.mbn (vDec_QBuf / vDec_Start / vDec_Resume_c2) + msm_vdec.c + IrisSession.c:
-     *   (1) When FirstIpsc arrived: release Bank 0 {BIN, COMV, NON_COMV, LINE} using their exact
-     *       Stage 1 registered sizes and wait for all 4 HFI_BUF_FW_FLAG_RELEASE_DONE packets;
+     * vpu20_4v.mbn + msm_vdec_input_port_settings_change (msm_vdec.c:1511-1559) + IrisSession.c:
+     *   (1) When FirstIpsc arrived: send Bank 0 {BIN, COMV, NON_COMV, LINE} HOST_FLAG_RELEASE with
+     *       exact Stage 1 registered sizes, ring doorbell, and run a non-blocking poll check.
+     *       Device trial vpu02-h264-r3-1130 proved SM8475 vpu20_4v.mbn immediately returns four
+     *       32-byte command ACKs while deferring 96-byte HFI_BUF_FW_FLAG_RELEASE_DONE until
+     *       HFI_CMD_RESUME(PORT_BITSTREAM) unpauses input; Bank 0 and Bank 1 occupy disjoint
+     *       guard-spaced IOVAs that remain mapped until Step 10 teardown, so never block on
+     *       release_done_count before HFI_CMD_RESUME;
      *   (2) Configure PORT_RAW (COLOR_FORMAT=NV12 enables VPSS split DPB/OPB mode on VPU2,
      *       LINEAR_STRIDE_SCANLINE, BUFFER_HOST_MAX_COUNT=64) + SUBSCRIBE_MODE(PORT_RAW, PSC) +
-     *       echo all 9 dst_subcr properties (including updated BUFFER_FW_MIN_OUTPUT_COUNT) +
-     *       SUBSCRIBE_MODE(PORT_RAW, PROPERTY), ring doorbell, and wait for both SUBSCRIBE_MODE
-     *       acks with zero firmware errors;
+     *       echo all 9 dst_subcr properties (including updated BUFFER_FW_MIN_OUTPUT_COUNT, e.g.
+     *       fw_min=18 <= MAX_SLOTS=20) + SUBSCRIBE_MODE(PORT_RAW, PROPERTY), ring doorbell, and
+     *       wait for both SUBSCRIBE_MODE acks with zero firmware errors;
      *   (3) When FirstIpsc arrived: queue Bank 1 {BIN, COMV, NON_COMV, LINE} sized for the new
      *       output_min_count + STAGE/PIPE; then send HFI_CMD_START(PORT_RAW) and wait for ack;
      *   (4) Queue slots HFI_BUFFER_DPB + slots HFI_BUFFER_RAW on PORT_RAW, then (when FirstIpsc
@@ -2178,10 +2197,11 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             goto session_teardown;
         }
         req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
-        rc = zizhan_vpu_dec_wait_count(
-            req, uc_va, st, &st->release_done_count, 4,
-            ZIZHAN_HFI_CMD_BUFFER, req->close_poll_limit);
-        if (rc != ZIZHAN_VPU_DEC_OK) {
+        rc = zizhan_vpu_dec_poll_step(req, uc_va, st);
+        if (rc != ZIZHAN_VPU_DEC_OK || st->session_error != 0 || st->sys_error != 0) {
+            if (rc == ZIZHAN_VPU_DEC_OK) {
+                rc = st->sys_error ? ZIZHAN_VPU_DEC_ERR_SYS_ERR : ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
+            }
             goto session_teardown;
         }
     }
@@ -2394,9 +2414,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
         req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
     }
 
-    /* Stage 4: Poll briefly (2 polls) in case firmware emits IDR immediately; otherwise send
-     * HFI_CMD_DRAIN(PORT_BITSTREAM) so the decoder flushes the lone IDR frame without waiting
-     * for further reorder frames (cf. UniXNU-sheng VtHost.cpp:21). */
+    /* Stage 4: Consume asynchronous Bank 0 HFI_BUF_FW_FLAG_RELEASE_DONE notifications and flush
+     * the lone IDR frame via HFI_CMD_DRAIN(PORT_BITSTREAM, PAYLOAD_NONE).
+     * Verified against SM8475 vpu20_4v.mbn vDec_Drain (0x36472..0x365b6: enqueues an in-band VPP
+     * SYNC CMD behind the queued bitstream buffer), msm_vdec.c:2358-2363 + venus_hfi.c:3337-3345,
+     * and UniXNU-sheng VtHost.cpp:21 ("the codec holds even a lone IDR, so the decoder is
+     * drained"): with fw_min=18 (16-frame H.264 DPB reorder window + 2), firmware holds a single
+     * IDR frame in its reorder queue until HFI_CMD_DRAIN(PORT_BITSTREAM) flushes it to PORT_RAW. */
     st->stage = ZIZHAN_VPU_DEC_STAGE_WAIT_FRAME;
     for (uint32_t poll = 0u; poll < req->frame_poll_limit; ++poll) {
         rc = zizhan_vpu_dec_poll_step(req, uc_va, st);
@@ -2411,8 +2435,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
                 uc_va, st, st->session_id, io_header_id, io_packet_id,
                 ZIZHAN_HFI_CMD_DRAIN,
                 ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED |
-                    ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED |
-                    ZIZHAN_HFI_HOST_FLAGS_NON_DISCARDABLE,
+                    ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
                 ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u);
             if (rc != ZIZHAN_VPU_DEC_OK) {
                 goto session_teardown;

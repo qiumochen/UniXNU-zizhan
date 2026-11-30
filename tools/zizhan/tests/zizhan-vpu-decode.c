@@ -156,7 +156,7 @@ static void test_buffer_calculators_and_layout(void) {
  * ========================================================================= */
 
 enum MockDecBehavior {
-    MOCK_DEC_NORMAL_IPSC = 0,          /* FirstIpsc (128x128, min=4->8) -> DRAIN -> solid NV12 */
+    MOCK_DEC_NORMAL_IPSC = 0,          /* FirstIpsc (128x128, min=4->18) -> DRAIN -> solid NV12 */
     MOCK_DEC_DIRECT_NO_IPSC = 1,       /* Skips FirstIpsc, emits solid NV12 upon DRAIN */
     MOCK_DEC_CROPPED_192X128 = 2,      /* FirstIpsc 192x128 coded, right=32 crop -> 160x128 NV12 */
     MOCK_DEC_TIMEOUT_NO_FRAME = 3,     /* Never emits RAW buffer -> TIMEOUT -> STOP/CLOSE */
@@ -164,7 +164,7 @@ enum MockDecBehavior {
     MOCK_DEC_SYS_WD_TIMEOUT = 5,       /* Raises A2HWD + writes SFR crash reason */
     MOCK_DEC_OVERSIZED_MSG = 6,        /* Corrupts MSG_Q with 4100 B (>4096 B) packet */
     MOCK_DEC_TRUNCATED_BUF_PKT = 7,    /* Sends HFI_CMD_BUFFER with 8-byte payload (<64 B) */
-    MOCK_DEC_BAD_RAW_INDEX = 8,        /* Sends HFI_BUFFER_RAW index=19 when only 8 queued */
+    MOCK_DEC_BAD_RAW_INDEX = 8,        /* Sends HFI_BUFFER_RAW index=19 when only 18 queued */
     MOCK_DEC_FORGED_RAW_IOVA = 9,      /* Sends HFI_BUFFER_RAW with wrong base_address */
     MOCK_DEC_OOB_DATA_SIZE = 10,       /* Sends data_offset=4096, data_size=24576 (>alloc) */
     MOCK_DEC_DATA_CORRUPT_INFO = 11,   /* Sends HFI_INFO_DATA_CORRUPT alongside RAW buffer */
@@ -224,6 +224,10 @@ typedef struct {
     uint64_t fw_bank0_reg_iova[4];
     uint32_t fw_bank0_reg_sz[4];
     int fw_bank0_reg_valid[4];
+    struct zizhan_hfi_buffer fw_deferred_rel[4];
+    uint32_t fw_deferred_rel_port[4];
+    uint32_t fw_deferred_rel_count;
+    int fw_bank0_release_cmds;
     int fw_bank0_released;
     int fw_bank1_queued;
     uint32_t fw_dpb_queued;
@@ -458,6 +462,22 @@ static void sim_emit_buf_fatal(SimP3Hw *s, uint32_t port, const struct zizhan_hf
     sim_msgq_push(s, emsg, eoff);
 }
 
+static void sim_flush_deferred_releases(SimP3Hw *s) {
+    for (uint32_t i = 0u; i < s->fw_deferred_rel_count; ++i) {
+        uint8_t raw_r[64];
+        zizhan_vpu_hfi_encode_buffer(raw_r, &s->fw_deferred_rel[i]);
+        uint8_t rmsg[128];
+        const uint32_t roff = sim_pkt_append(
+            rmsg, 32u, ZIZHAN_HFI_CMD_BUFFER, ZIZHAN_HFI_FW_FLAGS_SUCCESS,
+            ZIZHAN_HFI_PAYLOAD_STRUCTURE, s->fw_deferred_rel_port[i], raw_r, 64u);
+        zizhan_vpu_hfi_write_header(
+            rmsg, roff, ZIZHAN_VPU_DEC_SESSION_ID, ++s->fw_msg_hdr_id, 1u);
+        sim_msgq_push(s, rmsg, roff);
+        s->fw_bank0_released++;
+    }
+    s->fw_deferred_rel_count = 0u;
+}
+
 static void sim_process_cmdq(SimP3Hw *s) {
     struct qcom_iris_queue_table *tbl = (struct qcom_iris_queue_table *)(void *)s->uc_mem;
     struct qcom_iris_queue_header *h = &tbl->q_hdr[ZIZHAN_IRIS_CMD_Q];
@@ -617,15 +637,19 @@ static void sim_process_cmdq(SimP3Hw *s) {
                 }
             } else if (ptype == ZIZHAN_HFI_CMD_RESUME) {
                 /* vpu20_4v.mbn vCmd_ParseC2Command (0x76d33) & vDec_Resume_c2 (0x36628):
-                 * requires HFI_PAYLOAD_NONE, PORT_RAW already started, and DPB+RAW pools queued! */
+                 * requires HFI_PAYLOAD_NONE, PORT_RAW already started, and DPB+RAW pools queued!
+                 * Upon RESUME, SM8475 firmware emits the 32B RESUME ACK and asynchronously sends
+                 * the 4 deferred 96B HFI_BUF_FW_FLAG_RELEASE_DONE notifications for Bank 0. */
                 assert(hdr_sid == ZIZHAN_VPU_DEC_SESSION_ID);
                 assert(pport == ZIZHAN_HFI_PORT_BITSTREAM);
                 assert(pay_info == ZIZHAN_HFI_PAYLOAD_NONE && psz == 32u);
                 assert(s->fw_output_started == 1);
                 assert(s->fw_dpb_queued == s->fw_stage3_raw_min_out);
                 assert(s->fw_raw_queued == s->fw_stage3_raw_min_out);
+                assert(s->fw_deferred_rel_count == 4u && s->fw_bank0_released == 0);
                 s->fw_resumed_after_ipsc = 1;
                 sim_emit_simple_ack(s, ZIZHAN_VPU_DEC_SESSION_ID, ZIZHAN_HFI_CMD_RESUME, pport);
+                sim_flush_deferred_releases(s);
             } else if (ptype == ZIZHAN_HFI_CMD_BUFFER) {
                 assert(s->fw_sess_open == 1 && pay_info == ZIZHAN_HFI_PAYLOAD_STRUCTURE && psz == 96u);
                 struct zizhan_hfi_buffer b;
@@ -635,8 +659,12 @@ static void sim_process_cmdq(SimP3Hw *s) {
                        b.base_address < ZIZHAN_VPU_IOVA_LIMIT);
 
                 if ((b.flags & ZIZHAN_HFI_BUF_HOST_FLAG_RELEASE) != 0u) {
-                    /* Match vpu20_4v.mbn vDec_QBuf (0x36a8d..0x370e4): verify exact Stage 1
-                     * (base_address, buffer_size) signature; emit 0x04000003 on mismatch! */
+                    /* Match exact SM8475 vpu02-h264-r3-1130 hardware behavior:
+                     *   1. Verify exact Stage 1 (base_address, buffer_size) signature (0x04000003
+                     *      on mismatch);
+                     *   2. Immediately emit a 32-byte PAYLOAD_NONE command ACK;
+                     *   3. While paused in FirstIpsc, defer the 96-byte HFI_BUF_FW_FLAG_RELEASE_DONE
+                     *      until HFI_CMD_RESUME(PORT_BITSTREAM) or HFI_CMD_STOP(PORT_BITSTREAM)! */
                     const int slot = sim_internal_buf_slot(b.type);
                     assert(slot >= 0 && slot < 4);
                     if (!s->fw_bank0_reg_valid[slot] ||
@@ -645,18 +673,18 @@ static void sim_process_cmdq(SimP3Hw *s) {
                         sim_emit_buf_fatal(s, pport, &b);
                     } else {
                         s->fw_bank0_reg_valid[slot] = 0;
-                        s->fw_bank0_released++;
+                        s->fw_bank0_release_cmds++;
+                        sim_emit_simple_ack(
+                            s, ZIZHAN_VPU_DEC_SESSION_ID, ZIZHAN_HFI_CMD_BUFFER, pport);
                         struct zizhan_hfi_buffer rel = b;
                         rel.flags = ZIZHAN_HFI_BUF_FW_FLAG_RELEASE_DONE;
-                        uint8_t raw_r[64];
-                        zizhan_vpu_hfi_encode_buffer(raw_r, &rel);
-                        uint8_t rmsg[128];
-                        uint32_t roff = sim_pkt_append(
-                            rmsg, 32u, ZIZHAN_HFI_CMD_BUFFER, ZIZHAN_HFI_FW_FLAGS_SUCCESS,
-                            ZIZHAN_HFI_PAYLOAD_STRUCTURE, pport, raw_r, 64u);
-                        zizhan_vpu_hfi_write_header(
-                            rmsg, roff, ZIZHAN_VPU_DEC_SESSION_ID, ++s->fw_msg_hdr_id, 1u);
-                        sim_msgq_push(s, rmsg, roff);
+                        assert(s->fw_deferred_rel_count < 4u);
+                        s->fw_deferred_rel[s->fw_deferred_rel_count] = rel;
+                        s->fw_deferred_rel_port[s->fw_deferred_rel_count] = pport;
+                        s->fw_deferred_rel_count++;
+                        if (!s->fw_ipsc_sent || s->fw_resumed_after_ipsc) {
+                            sim_flush_deferred_releases(s);
+                        }
                     }
                 } else if (b.type == ZIZHAN_HFI_BUFFER_BITSTREAM) {
                     /* Host MUST wait for and drain HFI_CMD_START(BITSTREAM) ack before queuing! */
@@ -683,13 +711,14 @@ static void sim_process_cmdq(SimP3Hw *s) {
                             ZIZHAN_VPU_WRAPPER_INTR_A2HWD;
                     } else if (!s->fw_ipsc_sent && s->behavior != MOCK_DEC_DIRECT_NO_IPSC) {
                         s->fw_ipsc_sent = 1;
-                        s->fw_ipsc_min_out = 8u;
                         if (s->behavior == MOCK_DEC_CROPPED_192X128) {
+                            s->fw_ipsc_min_out = 8u;
                             sim_emit_ipsc(s, 192u, 128u, 32u, 0u, 8u);
                         } else {
-                            /* Change fw_min_count from Stage 1's 4 -> 8 to exercise Bank 0
-                             * RELEASE signature preservation (37376 B) vs Bank 1 COMV (74240 B)! */
-                            sim_emit_ipsc(s, 128u, 128u, 0u, 0u, 8u);
+                            /* Match real SM8475 vpu02-h264-r3-1130 FirstIpsc: fw_min_count = 18
+                             * (Stage 1 Bank 0 COMV = 37376 B vs Stage 3 Bank 1 COMV = 166400 B)! */
+                            s->fw_ipsc_min_out = 18u;
+                            sim_emit_ipsc(s, 128u, 128u, 0u, 0u, 18u);
                         }
                     }
                 } else if (b.type == ZIZHAN_HFI_BUFFER_DPB) {
@@ -728,10 +757,11 @@ static void sim_process_cmdq(SimP3Hw *s) {
                             b.type == ZIZHAN_HFI_BUFFER_COMV ||
                             b.type == ZIZHAN_HFI_BUFFER_NON_COMV ||
                             b.type == ZIZHAN_HFI_BUFFER_LINE)) {
-                    /* Host MUST wait for and drain all 4 Bank 0 RELEASE_DONE messages AND echo
-                     * PORT_RAW FW_MIN_OUTPUT_COUNT (+ drain SUBSCRIBE_MODE acks) BEFORE queuing
-                     * Bank 1 internal buffers! */
-                    assert(s->fw_bank0_released == 4);
+                    /* Host MUST send all 4 Bank 0 HOST_FLAG_RELEASE commands and drain the 4x 32B
+                     * command ACKs + PORT_RAW FW_MIN_OUTPUT_COUNT / SUBSCRIBE_MODE acks BEFORE
+                     * queuing Bank 1, WITHOUT deadlocking on deferred 96B RELEASE_DONEs! */
+                    assert(s->fw_bank0_release_cmds == 4);
+                    assert(s->fw_bank0_released == 0 && s->fw_deferred_rel_count == 4u);
                     if (s->fw_bank1_queued == 0) {
                         assert(msg_hdr->read_idx == msg_hdr->write_idx);
                     }
@@ -762,6 +792,7 @@ static void sim_process_cmdq(SimP3Hw *s) {
                 } else if (pport == ZIZHAN_HFI_PORT_BITSTREAM) {
                     s->fw_stop_bs_seen = 1;
                     s->fw_input_started = 0;
+                    sim_flush_deferred_releases(s);
                 }
                 sim_emit_simple_ack(s, ZIZHAN_VPU_DEC_SESSION_ID, ZIZHAN_HFI_CMD_STOP, pport);
             } else if (ptype == ZIZHAN_HFI_CMD_CLOSE) {
@@ -1171,17 +1202,18 @@ static void test_e2e_decode_and_fault_matrix(void) {
         assert(s->fw_stage3_raw_profile_payinfo == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
         assert(s->fw_stage3_raw_level_payinfo == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
         assert(s->fw_stage3_raw_color_info_payinfo == ZIZHAN_HFI_PAYLOAD_32_PACKED);
-        assert(s->fw_stage3_raw_min_out == 8u);
+        assert(s->fw_stage3_raw_min_out == 18u);
         assert(s->fw_stage3_raw_host_max_seen == 1);
         assert(s->dec_state.bank_comv_sz[0] == zizhan_vpu_h264d_comv_size(128u, 128u, 4u));
-        assert(s->dec_state.bank_comv_sz[1] == zizhan_vpu_h264d_comv_size(128u, 128u, 8u));
+        assert(s->dec_state.bank_comv_sz[1] == zizhan_vpu_h264d_comv_size(128u, 128u, 18u));
         assert(s->dec_state.bank_queued[0] == 0 && s->dec_state.bank_queued[1] == 1);
         assert(s->dec_state.fail_stage == 0u && s->dec_state.first_error_code == 0u);
         assert(s->dec_state.rx_pkt_count > 0u);
         assert(s->dec_state.ipsc_received == 1);
         assert(s->dec_state.drain_sent == 1 && s->dec_state.drain_acked == 1);
+        assert(s->dec_state.release_cmd_ack_count == 4);
         assert(s->dec_state.release_done_count == 4);
-        assert(s->dec_state.queued_dpb_count == 8u && s->dec_state.queued_raw_count == 8u);
+        assert(s->dec_state.queued_dpb_count == 18u && s->dec_state.queued_raw_count == 18u);
         assert(s->dec_state.verify.width == 128u && s->dec_state.verify.height == 128u);
         assert(s->dec_state.verify.filled_bytes == 24576u);
         assert(s->dec_state.verify.sentinel_remaining == 0u);
@@ -1331,7 +1363,7 @@ static void test_e2e_decode_and_fault_matrix(void) {
         assert(s->dec_state.first_err_buf_type == ZIZHAN_HFI_BUFFER_DPB);
         assert(s->dec_state.first_err_buf_flags ==
                (ZIZHAN_HFI_BUF_HOST_FLAGS_CB_NON_SECURE | 0x200u));
-        assert(s->dec_state.src_subcr.fw_min_count == 8u);
+        assert(s->dec_state.src_subcr.fw_min_count == 18u);
         assert(s->fw_stop_raw_seen == 1 && s->fw_stop_bs_seen == 1 && s->fw_close_seen == 1);
         assert_step10_clean(s, st);
 

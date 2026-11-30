@@ -28,7 +28,16 @@ fi
 DEV_DIR="$(xcode-select -p)"
 SDK="$(DEVELOPER_DIR="$DEV_DIR" xcrun --sdk iphoneos --show-sdk-path)"
 TMP_BIN="$(mktemp "${TMPDIR:-/tmp}/vpu-bench18.XXXXXX")"
-trap 'rm -f "$TMP_BIN"' EXIT
+TMP_ENT="$(mktemp "${TMPDIR:-/tmp}/vpu-bench18-ent.XXXXXX")"
+trap 'rm -f "$TMP_BIN" "$TMP_ENT"' EXIT
+
+cat >"$TMP_ENT" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.private.memorystatus</key><true/>
+</dict></plist>
+XML
 
 DEVELOPER_DIR="$DEV_DIR" xcrun --sdk iphoneos clang \
   -target arm64-apple-ios18.0 \
@@ -41,7 +50,7 @@ DEVELOPER_DIR="$DEV_DIR" xcrun --sdk iphoneos clang \
   -framework IOKit \
   "$SRC" -o "$TMP_BIN"
 
-codesign --force --sign - --pagesize 4096 "$TMP_BIN"
+codesign --force --sign - --pagesize 4096 --entitlements "$TMP_ENT" "$TMP_BIN"
 codesign --verify --strict "$TMP_BIN"
 
 cp "$TMP_BIN" "$M/pong/vpu-bench18"
@@ -50,7 +59,7 @@ chmod 755 "$M/pong/vpu-bench18"
 
 if [[ "${SNIPPET_VPU_AUTORUN:-0}" == "1" ]]; then
   python3 - "$M" <<'PY'
-import pathlib, plistlib, sys
+import os, pathlib, plistlib, stat, sys
 
 mount = pathlib.Path(sys.argv[1])
 label = "org.unixnu.zizhan.vpu-bench18"
@@ -78,6 +87,38 @@ if cache_file.is_file():
     if isinstance(cache.get("LaunchDaemons"), dict):
         cache["LaunchDaemons"][rel_plist] = job
         cache_file.write_bytes(plistlib.dumps(cache, fmt=plistlib.FMT_BINARY))
+
+# Register 64 MB override in all com.apple.jetsamproperties.*.plist (J171/J172/etc.)
+# so runningboardd does not clamp vpu-bench18 to Version4.Daemon.Override.Global (6 MB).
+jetsam_override = {
+    "ActiveSoftMemoryLimit": 64,
+    "InactiveHardMemoryLimit": 64,
+    "JetsamPriority": 140,
+}
+for jp_file in sorted(mount.glob("System/Library/LaunchDaemons/com.apple.jetsamproperties.*.plist")):
+    if not jp_file.is_file():
+        continue
+    st = jp_file.stat()
+    jp = plistlib.loads(jp_file.read_bytes())
+    if not isinstance(jp, dict):
+        continue
+    v4 = jp.get("Version4")
+    if not isinstance(v4, dict):
+        v4 = {}
+        jp["Version4"] = v4
+    daemon = v4.get("Daemon")
+    if not isinstance(daemon, dict):
+        daemon = {}
+        v4["Daemon"] = daemon
+    override = daemon.get("Override")
+    if not isinstance(override, dict):
+        override = {}
+        daemon["Override"] = override
+    override[label] = dict(jetsam_override)
+    jp_file.write_bytes(plistlib.dumps(jp, fmt=plistlib.FMT_BINARY))
+    os.chmod(jp_file, stat.S_IMODE(st.st_mode))
+    if os.geteuid() == 0:
+        os.chown(jp_file, st.st_uid, st.st_gid)
 PY
   chown 0:0 "$M/System/Library/LaunchDaemons/org.unixnu.zizhan.vpu-bench18.plist"
   chmod 644 "$M/System/Library/LaunchDaemons/org.unixnu.zizhan.vpu-bench18.plist"

@@ -16,6 +16,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <mach/mach.h>
@@ -28,6 +29,8 @@
 #include <unistd.h>
 
 #include "ZizhanVpuServiceProto.h"
+
+extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
 
 static int gConsoleFd = -1;
 
@@ -46,6 +49,18 @@ static void bench_log(const char *fmt, ...) {
     (void)fflush(stdout);
     if (gConsoleFd >= 0) {
         (void)write(gConsoleFd, line, len);
+    }
+}
+
+/* Raises per-process Jetsam high-water / task memory limit above 22H374's 6 MB
+ * Version4.Daemon.Override.Global cap before mapping two 4 MiB shared IOKit buffers. */
+static void raise_jetsam_limit_mb(uint32_t limit_mb, int log_diag) {
+    errno = 0;
+    const int mrc = memorystatus_control(
+        6u /* MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT */, (int32_t)getpid(), limit_mb, NULL, 0u);
+    if (mrc != 0 && log_diag) {
+        bench_log("ZIZHAN_VPU_BENCH18: WARN memorystatus_control(%u MB) rc=%d errno=%d\n",
+                  limit_mb, mrc, errno);
     }
 }
 
@@ -167,6 +182,7 @@ static int run_decode_round(io_connect_t conn,
 
     int rc = -1;
     do {
+        raise_jetsam_limit_mb(64u, 0);
         if (IOConnectMapMemory64(conn, sid_shift | kZizhanVpuMemInputRing,
                                  mach_task_self(), &in_addr, &in_size, kIOMapAnywhere) != KERN_SUCCESS ||
             in_size < ZIZHAN_VPU_INPUT_RING_BYTES) {
@@ -365,6 +381,8 @@ static int run_decode_round(io_connect_t conn,
 }
 
 int main(int argc, char **argv) {
+    raise_jetsam_limit_mb(64u, 0);
+
     uint32_t frames = 16u;
     int boot_selftest = 0;
     int single_round = 0;
@@ -386,6 +404,7 @@ int main(int argc, char **argv) {
         gConsoleFd = open("/dev/console", O_WRONLY | O_NOCTTY);
         sleep(8u);
     }
+    raise_jetsam_limit_mb(64u, 1);
 
     io_service_t service = IOServiceGetMatchingService(
         kIOMainPortDefault, IOServiceMatching(ZIZHAN_VPU_SERVICE_CLASS));

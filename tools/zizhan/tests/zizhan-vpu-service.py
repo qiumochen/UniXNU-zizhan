@@ -60,19 +60,47 @@ def check_static_gates_and_iolog_limits() -> None:
         expanded = re.sub(r"%[xdu]", "4294967295", expanded)
         assert len(expanded) < 220, f"IOLog exceeds 220B safety limit ({len(expanded)}B): {fmt}"
 
+    with open(BENCH_SRC, "r", encoding="utf-8") as fh:
+        bench_txt = fh.read()
+    assert "extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);" in bench_txt
+    assert "6u /* MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT */" in bench_txt
+    assert "raise_jetsam_limit_mb(64u, 1);" in bench_txt
+
     stage_sh = os.path.join(ROOT, "tools/zizhan/mac/os-snippets/vpu-bench-stage.sh")
     with open(stage_sh, "r", encoding="utf-8") as fh:
         stage_txt = fh.read()
     assert '"POSIXSpawnType": "Interactive"' in stage_txt
     assert '"JetsamProperties"' in stage_txt and '"JetsamMemoryLimit"' in stage_txt
+    assert "com.apple.private.memorystatus" in stage_txt
+    assert "com.apple.jetsamproperties.*.plist" in stage_txt
     py_heredoc = re.search(r"python3 - \"\$M\" <<'PY'\n(.*?)\nPY", stage_txt, flags=re.DOTALL)
     assert py_heredoc is not None, "Missing embedded LaunchDaemon plist generator in vpu-bench-stage.sh"
     with tempfile.TemporaryDirectory(prefix="zizhan-vpu-plist-") as mnt:
-        os.makedirs(os.path.join(mnt, "System/Library/LaunchDaemons"), exist_ok=True)
+        ld_dir = os.path.join(mnt, "System/Library/LaunchDaemons")
+        os.makedirs(ld_dir, exist_ok=True)
         os.makedirs(os.path.join(mnt, "System/Library/xpc"), exist_ok=True)
         cache_path = os.path.join(mnt, "System/Library/xpc/launchd.plist")
         with open(cache_path, "wb") as cf:
             cf.write(plistlib.dumps({"VersionNumber": 7, "LaunchDaemons": {}}, fmt=plistlib.FMT_BINARY))
+        jp_paths = []
+        for board_tag in ("J171", "J172"):
+            jp_path = os.path.join(ld_dir, f"com.apple.jetsamproperties.{board_tag}.plist")
+            seed = {
+                "Version4": {
+                    "Daemon": {
+                        "Override": {
+                            "Global": {
+                                "ActiveSoftMemoryLimit": 6,
+                                "InactiveHardMemoryLimit": 6,
+                            }
+                        }
+                    }
+                }
+            }
+            with open(jp_path, "wb") as jf:
+                jf.write(plistlib.dumps(seed, fmt=plistlib.FMT_BINARY))
+            os.chmod(jp_path, 0o644)
+            jp_paths.append(jp_path)
         subprocess.check_call([sys.executable, "-c", py_heredoc.group(1), mnt])
         daemon_rel = "/System/Library/LaunchDaemons/org.unixnu.zizhan.vpu-bench18.plist"
         with open(os.path.join(mnt, daemon_rel.lstrip("/")), "rb") as pf:
@@ -85,6 +113,18 @@ def check_static_gates_and_iolog_limits() -> None:
             assert isinstance(jetsam, dict), entry
             assert isinstance(jetsam.get("JetsamMemoryLimit"), int) and jetsam["JetsamMemoryLimit"] >= 32768, jetsam
             assert isinstance(jetsam.get("JetsamPriority"), int) and jetsam["JetsamPriority"] >= 18, jetsam
+        for jp_path in jp_paths:
+            assert (os.stat(jp_path).st_mode & 0o777) == 0o644
+            raw_jp = open(jp_path, "rb").read()
+            assert raw_jp.startswith(b"bplist"), "Expected binary plist format preserved"
+            jp_loaded = plistlib.loads(raw_jp)
+            ovr = jp_loaded["Version4"]["Daemon"]["Override"]
+            assert ovr["Global"] == {"ActiveSoftMemoryLimit": 6, "InactiveHardMemoryLimit": 6}
+            assert ovr["org.unixnu.zizhan.vpu-bench18"] == {
+                "ActiveSoftMemoryLimit": 64,
+                "InactiveHardMemoryLimit": 64,
+                "JetsamPriority": 140,
+            }, ovr
 
 
 def extract_c_byte_array(txt: str, name: str) -> bytes:
@@ -393,7 +433,18 @@ def check_macos_ios18_builds(td: str) -> None:
         ]
     )
     if shutil.which("codesign"):
-        subprocess.check_call(["codesign", "--force", "--sign", "-", "--pagesize", "4096", bench_bin])
+        ent_plist = os.path.join(td, "vpu-bench18-ent.plist")
+        with open(ent_plist, "w", encoding="utf-8") as ef:
+            ef.write(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                "<plist version=\"1.0\"><dict>\n"
+                "  <key>com.apple.private.memorystatus</key><true/>\n"
+                "</dict></plist>\n"
+            )
+        subprocess.check_call(
+            ["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--entitlements", ent_plist, bench_bin]
+        )
         subprocess.check_call(["codesign", "--verify", "--strict", bench_bin])
 
 

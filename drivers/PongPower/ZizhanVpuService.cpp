@@ -526,6 +526,7 @@ struct SurfaceCacheEntry {
     MiniIOSurface *surface = nullptr; /* Held via MiniIOSurfaceCopy until STOP+unmap! */
     uint32_t iovaBase = 0u;
     uint32_t mappedBytes = 0u;
+    uint32_t pixelOffset = 0u;
     ArmSmmu4KRange *ranges = nullptr;
     size_t rangeCount = 0u;
 };
@@ -1356,6 +1357,7 @@ static void unmapAndFreeSessionBuffersLocked(VpuSessionSlot *slot) {
             IOFreeData(ce.ranges, ce.rangeCount * sizeof(ArmSmmu4KRange));
             ce.ranges = nullptr;
         }
+        ce.pixelOffset = 0u;
         ce.rangeCount = 0u;
         ce.valid = false;
     }
@@ -2116,14 +2118,19 @@ static int stageIosurfaceLocked(VpuSessionSlot *slot, uint32_t sid, int *outZcOk
 
     ZizhanVpuMultiIo io{};
     fillMultiIoLocked(gHw, &io);
+    ZizhanVtPvSurfaceDesc sd{};
 
     /* Fast path: surface is already mapped in this session's SurfaceSlotCache */
     SurfaceCacheEntry *cached = findCachedSurfaceLocked(slot, sid);
     if (cached) {
-        if (cached->mappedBytes < rawSz) {
-            return ZIZHAN_VPU_STATUS_OK; /* Dynamic resolution grew; fall back to bounce-copy */
+        populateSurfaceDesc(cached->surface, &sd);
+        if (cached->mappedBytes < rawSz ||
+            !cached->surface->kpixels ||
+            cached->pixelOffset != sd.y_offset ||
+            !zizhan_vtpv_surface_zero_copy_ok(&sd, dstW, dstH)) {
+            return ZIZHAN_VPU_STATUS_OK; /* Dynamic resolution or layout changed; fall back to bounce-copy */
         }
-        cleanToPoc(cached->surface->kpixels, rawSz);
+        cleanToPoc(static_cast<uint8_t *>(cached->surface->kpixels) + cached->pixelOffset, rawSz);
         const int brc = zizhan_vpu_multi_bind_zc_slot(
             &slot->multi, &io, &slot->layout,
             reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va),
@@ -2162,9 +2169,8 @@ static int stageIosurfaceLocked(VpuSessionSlot *slot, uint32_t sid, int *outZcOk
         return ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
     }
 
-    ZizhanVtPvSurfaceDesc sd{};
     populateSurfaceDesc(s, &sd);
-    if (!zizhan_vtpv_surface_zero_copy_ok(&sd, dstW, dstH)) {
+    if (!s->kpixels || !zizhan_vtpv_surface_zero_copy_ok(&sd, dstW, dstH)) {
         MiniIOSurfaceDrop(s);
         return ZIZHAN_VPU_STATUS_OK; /* Non-128x32 layout -> safe bounce-copy fallback */
     }
@@ -2181,7 +2187,8 @@ static int stageIosurfaceLocked(VpuSessionSlot *slot, uint32_t sid, int *outZcOk
     uint64_t curIova = slot->nextSurfIova;
     for (size_t off = 0u; off < rawSz; off += 4096u) {
         IOByteCount segLen = 0u;
-        const uint64_t pa = s->memory->getPhysicalSegment(4096u + off, &segLen, kIOMemoryMapperNone);
+        const uint64_t pa = s->memory->getPhysicalSegment(
+            4096ULL + static_cast<uint64_t>(sd.y_offset) + off, &segLen, kIOMemoryMapperNone);
         if (pa == 0ULL || (pa & 4095ULL) != 0ULL || segLen < 4096u ||
             !zizhan_vpu_pa_range_valid(pa, 4096ULL) ||
             !zizhan_vpu_iova_range_valid(curIova, 4096ULL)) {
@@ -2269,11 +2276,12 @@ static int stageIosurfaceLocked(VpuSessionSlot *slot, uint32_t sid, int *outZcOk
     ce.surface = s; /* Reference retained until session close + SMMU unmap! */
     ce.iovaBase = surfIova;
     ce.mappedBytes = rawSz;
+    ce.pixelOffset = sd.y_offset;
     ce.ranges = exactRanges;
     ce.rangeCount = rCount;
 
-    /* Clean & invalidate CPU WB cache lines BEFORE Iris2 SID 0x2187 DMA writes into kpixels */
-    cleanToPoc(s->kpixels, rawSz);
+    /* Clean & invalidate CPU WB cache lines BEFORE Iris2 SID 0x2187 DMA writes into kpixels + pixelOffset */
+    cleanToPoc(static_cast<uint8_t *>(s->kpixels) + ce.pixelOffset, rawSz);
     const int brc = zizhan_vpu_multi_bind_zc_slot(
         &slot->multi, &io, &slot->layout,
         reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va),
@@ -2295,7 +2303,7 @@ static void finalizeZeroCopyOutputLocked(VpuSessionSlot *slot, const ZizhanVpuDe
         const size_t cleanBytes =
             (out->filled_bytes <= ce->mappedBytes) ? out->filled_bytes : ce->mappedBytes;
         /* Invalidate/clean CPU cache lines so userland CPU read sees fresh Iris2 DMA output */
-        cleanToPoc(ce->surface->kpixels, cleanBytes);
+        cleanToPoc(static_cast<uint8_t *>(ce->surface->kpixels) + ce->pixelOffset, cleanBytes);
         bumpMiniSurfaceSeed(ce->surface);
     }
     gZeroCopyFrames++;

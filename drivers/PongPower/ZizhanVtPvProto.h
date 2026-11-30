@@ -1331,9 +1331,11 @@ typedef struct {
  *   1. Native kernel-owned surfaceMemory (has_memory=1, has_wrapped_client=0, slot_phys=0,
  *      kpixels == kbase + 4096, info.offset == 0);
  *   2. Bi-planar Linear NV12 ('420v' or '420f', plane_count == 2);
- *   3. Exact Iris2 VPU2 128-byte stride & 32-line vertical scanline alignment:
- *      y_offset == 0, y_bpr == ALIGN(dst_w, 128), uv_bpr == ALIGN(dst_w, 128),
- *      uv_offset == y_bpr * ALIGN(dst_h, 32), and backing_pixel_bytes >= raw_nv12_size! */
+ *   3. Exact Iris2 VPU2 128-byte stride, 32-line vertical scanline alignment, and 4 KiB
+ *      page-aligned y_offset (supporting CoreVideo's 4096-byte CVPlanarPixelBufferInfo header):
+ *      (y_offset & 4095) == 0, y_bpr == ALIGN(dst_w, 128), uv_bpr == ALIGN(dst_w, 128),
+ *      uv_offset >= y_offset, (uv_offset - y_offset) == y_bpr * ALIGN(dst_h, 32), and
+ *      (alloc_size - y_offset) >= raw_nv12_size, (backing_pixel_bytes - y_offset) >= raw_nv12_size! */
 ZIZHAN_VPU_INLINE int zizhan_vtpv_surface_zero_copy_ok(const ZizhanVtPvSurfaceDesc *sd,
                                                        uint32_t coded_w,
                                                        uint32_t coded_h) {
@@ -1348,17 +1350,24 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_surface_zero_copy_ok(const ZizhanVtPvSurfaceDe
         sd->plane_count != 2u) {
         return 0;
     }
+    if ((sd->y_offset & 4095u) != 0u) {
+        return 0;
+    }
     const uint32_t raw_sz = zizhan_vpu_h264d_raw_nv12_size(coded_w, coded_h);
-    if (raw_sz == 0u || sd->alloc_size < raw_sz || sd->backing_pixel_bytes < (size_t)raw_sz) {
+    if (raw_sz == 0u ||
+        sd->y_offset > sd->alloc_size ||
+        (sd->alloc_size - sd->y_offset) < raw_sz ||
+        (size_t)sd->y_offset > sd->backing_pixel_bytes ||
+        (sd->backing_pixel_bytes - (size_t)sd->y_offset) < (size_t)raw_sz) {
         return 0;
     }
     const uint32_t want_bpr = zizhan_vpu_align_u32(coded_w, 128u);
     const uint32_t want_y_scan = zizhan_vpu_align_u32(coded_h, 32u);
     const uint32_t want_uv_off = want_bpr * want_y_scan;
-    if (sd->y_offset != 0u ||
-        sd->y_bpr != want_bpr ||
+    if (sd->y_bpr != want_bpr ||
         sd->uv_bpr != want_bpr ||
-        sd->uv_offset != want_uv_off) {
+        sd->uv_offset < sd->y_offset ||
+        (sd->uv_offset - sd->y_offset) != want_uv_off) {
         return 0;
     }
     return 1;

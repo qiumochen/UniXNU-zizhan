@@ -783,7 +783,7 @@ static void test_miniosurface_zero_copy_and_bounce_copy(void) {
     sd.pixel_format = ZIZHAN_VPU_PIXFMT_NV12_VIDEO;
     sd.plane_count = 2u;
 
-    /* 128x128 zero-copy eligible */
+    /* 128x128 zero-copy eligible (legacy y_offset == 0) */
     sd.alloc_size = 24576u;
     sd.backing_pixel_bytes = 24576u;
     sd.y_width = 128u;
@@ -796,7 +796,53 @@ static void test_miniosurface_zero_copy_and_bounce_copy(void) {
     sd.uv_bpr = 128u;
     assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 1);
 
-    /* 1920x1080 requires 32-line vertical padding (uv_offset == 1920 * 1088 = 2088960, raw = 3133440) */
+    /* Real 22H374 CoreVideo CVPlanarPixelBufferInfo_YCbCrBiPlanar layout (vpu03b2-vt-r3-1130):
+     *   24B header at kpixels+0, PlaneAlignment=4096 -> y_offset=4096, uv_offset=20480,
+     *   bpr=128, alloc=32768 (and unrounded IOSurfaceAllocSize=28800) MUST pass zero-copy! */
+    sd.alloc_size = 32768u;
+    sd.backing_pixel_bytes = 32768u;
+    sd.y_offset = 4096u;
+    sd.uv_offset = 20480u;
+    assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 1);
+    sd.alloc_size = 28800u;
+    assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 1);
+
+    /* Negative controls for page-aligned y_offset zero-copy bounds & fallback to bounce-copy:
+     *   (a) Non-4K-aligned y_offset = 64 -> rejected for ZC, accepted for bounce-copy;
+     *   (b) Out-of-bounds alloc_size = 24576 with y_offset = 4096 -> rejected for ZC, bounce-copy OK;
+     *   (c) 1-byte-short backing_pixel_bytes = 28671 (< 4096 + 24576) -> rejected for ZC;
+     *   (d) Extreme y_offset = 0xfffff000u overflow guard & mismatched uv_offset - y_offset! */
+    sd.alloc_size = 32768u;
+    sd.backing_pixel_bytes = 32768u;
+    sd.y_offset = 64u;
+    sd.uv_offset = 64u + 16384u;
+    assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 0);
+    assert(zizhan_vtpv_surface_bounce_copy_ok(&sd, 128u, 128u) == 1);
+
+    sd.y_offset = 4096u;
+    sd.uv_offset = 20480u;
+    sd.alloc_size = 24576u;
+    sd.backing_pixel_bytes = 32768u;
+    assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 0);
+    assert(zizhan_vtpv_surface_bounce_copy_ok(&sd, 128u, 128u) == 1);
+
+    sd.alloc_size = 32768u;
+    sd.backing_pixel_bytes = 4096u + 24576u - 1u;
+    assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 0);
+
+    sd.backing_pixel_bytes = 32768u;
+    sd.y_offset = 8192u;
+    sd.uv_offset = 4096u; /* uv_offset < y_offset underflow guard */
+    assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 0);
+    sd.y_offset = 4096u;
+    sd.uv_offset = 16384u; /* uv_offset - y_offset == 12288 != 16384 */
+    assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 0);
+    sd.y_offset = 0xfffff000u;
+    sd.uv_offset = 0xffffffffu;
+    assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 0);
+
+    /* 1920x1080 requires 32-line vertical padding (uv_offset - y_offset == 1920 * 1088 = 2088960, raw = 3133440) */
+    sd.y_offset = 0u;
     sd.alloc_size = 3133440u;
     sd.backing_pixel_bytes = 3133440u;
     sd.y_width = 1920u;
@@ -805,6 +851,15 @@ static void test_miniosurface_zero_copy_and_bounce_copy(void) {
     sd.uv_bpr = 1920u;
     sd.uv_offset = 1920u * 1088u;
     assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 1920u, 1080u) == 1);
+    sd.y_offset = 4096u;
+    sd.uv_offset = 4096u + 1920u * 1088u;
+    sd.alloc_size = 4096u + 3133440u;
+    sd.backing_pixel_bytes = 4096u + 3133440u;
+    assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 1920u, 1080u) == 1);
+    sd.y_offset = 0u;
+    sd.alloc_size = 3133440u;
+    sd.backing_pixel_bytes = 3133440u;
+    sd.uv_offset = 1920u * 1088u;
 
     /* Unpadded 1920x1080 (uv_offset == 1920 * 1080) MUST NOT use zero-copy (would clobber UV!) */
     sd.uv_offset = 1920u * 1080u;
@@ -889,6 +944,67 @@ static void test_miniosurface_zero_copy_and_bounce_copy(void) {
     bsd.backing_pixel_bytes = dst_backing;
     bsd.uv_offset = 192u * 127u;
     assert(zizhan_vtpv_surface_bounce_copy_ok(&bsd, 128u, 128u) == 0);
+
+    /* Real 22H374 CoreVideo merged bpr = lcm(128, 192) = 384 layout (vt_bench18 BOUNCE_DONE stage):
+     *   y_offset=12288, uv_offset=61440, bpr=384, alloc=88064 -> rejected for ZC, passes bounce-copy
+     *   without clobbering the 24-byte CVPlanarPixelBufferInfo_YCbCrBiPlanar header at kpixels+0! */
+    {
+        const size_t backing_384 = 88064u;
+        uint8_t *dst_384 = (uint8_t *)calloc(1u, backing_384);
+        assert(dst_384 != NULL);
+        memset(dst_384, 0xcc, backing_384);
+        static const uint8_t cv_hdr_384[24] = {
+            0x00u, 0x00u, 0x30u, 0x00u,  0x00u, 0x00u, 0x01u, 0x80u,
+            0x00u, 0x00u, 0xf0u, 0x00u,  0x00u, 0x00u, 0x01u, 0x80u,
+            0x00u, 0x00u, 0x00u, 0x00u,  0x00u, 0x00u, 0x00u, 0x00u
+        };
+        memcpy(dst_384, cv_hdr_384, sizeof(cv_hdr_384));
+
+        ZizhanVtPvSurfaceDesc sd384;
+        memset(&sd384, 0, sizeof(sd384));
+        sd384.has_memory = 1;
+        sd384.kpixels_off_from_kbase = 4096u;
+        sd384.pixel_format = ZIZHAN_VPU_PIXFMT_NV12_VIDEO;
+        sd384.plane_count = 2u;
+        sd384.alloc_size = (uint32_t)backing_384;
+        sd384.backing_pixel_bytes = backing_384;
+        sd384.y_width = 128u;
+        sd384.y_height = 128u;
+        sd384.y_offset = 12288u;
+        sd384.y_bpr = 384u;
+        sd384.uv_width = 64u;
+        sd384.uv_height = 64u;
+        sd384.uv_offset = 61440u;
+        sd384.uv_bpr = 384u;
+
+        assert(zizhan_vtpv_surface_zero_copy_ok(&sd384, 128u, 128u) == 0);
+        assert(zizhan_vtpv_surface_bounce_copy_ok(&sd384, 128u, 128u) == 1);
+        assert(zizhan_vtpv_nv12_bounce_copy(
+                   src_raw, src_sz, 128u, 128u, 0u, 0u, 128u, 128u, dst_384, &sd384) == 0);
+        assert(memcmp(dst_384, cv_hdr_384, sizeof(cv_hdr_384)) == 0);
+        for (size_t i = sizeof(cv_hdr_384); i < 12288u; ++i) {
+            assert(dst_384[i] == 0xccu);
+        }
+        for (uint32_t r = 0u; r < 128u; ++r) {
+            const uint8_t *yr = dst_384 + 12288u + (size_t)r * 384u;
+            for (uint32_t c = 0u; c < 128u; ++c) {
+                assert(yr[c] == 82u);
+            }
+            for (uint32_t c = 128u; c < 384u; ++c) {
+                assert(yr[c] == 0xccu);
+            }
+        }
+        for (uint32_t r = 0u; r < 64u; ++r) {
+            const uint8_t *uvr = dst_384 + 61440u + (size_t)r * 384u;
+            for (uint32_t c = 0u; c < 64u; ++c) {
+                assert(uvr[2u * c] == 104u && uvr[2u * c + 1u] == 152u);
+            }
+            for (uint32_t c = 128u; c < 384u; ++c) {
+                assert(uvr[c] == 0xccu);
+            }
+        }
+        free(dst_384);
+    }
 
     free(src_raw);
     free(dst_guarded);
@@ -1426,19 +1542,34 @@ static void test_e2e_vt_sessions_h264_hevc_zc_pm_and_quarantine(void) {
         fw->dec_mem = (uint8_t *)calloc(1u, ly->decode_backing_bytes);
         assert(fw->uc_mem && fw->in_ring && fw->dec_mem);
 
-        /* Allocate 6 MiniIOSurface zero-copy buffers in [ly->iova_end + 4096, arena_end) with 4K guard pages */
+        /* Allocate 6 MiniIOSurface zero-copy buffers in [ly->iova_end + 4096, arena_end) with 4K guard pages,
+         * modelling real 22H374 MiniIOSurface memory: [0..4096) minisurf_shared + [4096..8192) CoreVideo
+         * 24-byte CVPlanarPixelBufferInfo_YCbCrBiPlanar header (kpixels+0) + [8192..32768) NV12 pixels
+         * (y_offset=4096, uv_offset=20480), mapping strictly 4096 + y_offset into Iris2 SID 0x2187! */
+        static const uint8_t kCvBiPlanarHdr128[24] = {
+            0x00u, 0x00u, 0x10u, 0x00u,  0x00u, 0x00u, 0x00u, 0x80u,
+            0x00u, 0x00u, 0x50u, 0x00u,  0x00u, 0x00u, 0x00u, 0x80u,
+            0x00u, 0x00u, 0x00u, 0x00u,  0x00u, 0x00u, 0x00u, 0x00u
+        };
+        uint8_t *surf_mem_raw[6];
         MockZcSurface surfs[6];
         memset(surfs, 0, sizeof(surfs));
         ArmSmmu4KRange surf_ranges[6];
         uint32_t zc_cur_iova = ly->iova_end + ZIZHAN_VPU_DEC_GUARD_BYTES;
         for (uint32_t s = 0u; s < 6u; ++s) {
+            const uint32_t y_off = 4096u;
+            surf_mem_raw[s] = (uint8_t *)calloc(1u, 4096u + 32768u);
+            assert(surf_mem_raw[s] != NULL);
+            memset(surf_mem_raw[s], 0x5au, 4096u);               /* minisurf_shared page */
+            memset(surf_mem_raw[s] + 4096u, 0xccu, y_off);       /* kpixels + [0..y_off) header page */
+            memcpy(surf_mem_raw[s] + 4096u, kCvBiPlanarHdr128, sizeof(kCvBiPlanarHdr128));
+            memset(surf_mem_raw[s] + 4096u + y_off, 0xa5, 24576u);
+
             surfs[s].sid = 500u + s;
             surfs[s].bytes = 24576u;
             surfs[s].iova = zc_cur_iova;
-            surfs[s].pa = 0xa8000000ULL + (uint64_t)s * 0x10000ULL;
-            surfs[s].pixels = (uint8_t *)calloc(1u, surfs[s].bytes);
-            assert(surfs[s].pixels != NULL);
-            memset(surfs[s].pixels, 0xa5, surfs[s].bytes);
+            surfs[s].pa = (0xa8000000ULL + (uint64_t)s * 0x10000ULL) + 4096ULL + (uint64_t)y_off;
+            surfs[s].pixels = surf_mem_raw[s] + 4096u + y_off;   /* kpixels + pixelOffset */
             surfs[s].holders = 1; /* MiniIOSurfaceCopy hold! */
             surfs[s].smmu_mapped = 1;
             memset(surfs[s].uuid, (int)(0x30u + s), 16u);
@@ -1636,10 +1767,18 @@ static void test_e2e_vt_sessions_h264_hevc_zc_pm_and_quarantine(void) {
                    &sio, 71u, &cc, &lower, NULL, 0u, &vis, surf_ranges, 6u, 0u, 256u, &lres) == ArmSmmu4KSuccess);
         assert(lres.translation_removed == 1u && lres.must_retain_resources == 0u);
         for (uint32_t s = 0u; s < 6u; ++s) {
+            /* Verify minisurf_shared [0..4096) and CVPlanarPixelBufferInfo header at kpixels+0 stayed intact! */
+            for (size_t b = 0u; b < 4096u; ++b) {
+                assert(surf_mem_raw[s][b] == 0x5au);
+            }
+            assert(memcmp(surf_mem_raw[s] + 4096u, kCvBiPlanarHdr128, sizeof(kCvBiPlanarHdr128)) == 0);
+            for (size_t b = sizeof(kCvBiPlanarHdr128); b < 4096u; ++b) {
+                assert(surf_mem_raw[s][4096u + b] == 0xccu);
+            }
             surfs[s].smmu_mapped = 0;
             surfs[s].holders--;
             assert(surfs[s].holders == 0);
-            free(surfs[s].pixels);
+            free(surf_mem_raw[s]);
         }
 
         free(fw->uc_mem);

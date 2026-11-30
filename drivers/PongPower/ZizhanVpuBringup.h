@@ -77,6 +77,7 @@ constexpr uint32_t kMmioPollLimit       = 5000u;
 constexpr uint32_t kHfiPollLimit        = 200u;  /* 200 * 5 ms = 1000 ms bounded HFI init wait */
 
 static volatile uint32_t gProbe2Started = 0u;
+static volatile uint32_t gProbeHwBusy = 0u;
 static volatile uint32_t gVpuSmmuQuarantined = 0u;
 
 struct MmioWin {
@@ -1910,14 +1911,18 @@ static void runProbe3Once() {
 
 static void probe2Thread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zizhan_vpu_p2");
+  __atomic_store_n(&gProbeHwBusy, 1u, __ATOMIC_RELEASE);
   runProbe2Once();
+  __atomic_store_n(&gProbeHwBusy, 0u, __ATOMIC_RELEASE);
   thread_terminate(current_thread());
   thread_block(THREAD_CONTINUE_NULL);
 }
 
 static void probe3Thread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zizhan_vpu_p3");
+  __atomic_store_n(&gProbeHwBusy, 1u, __ATOMIC_RELEASE);
   runProbe3Once();
+  __atomic_store_n(&gProbeHwBusy, 0u, __ATOMIC_RELEASE);
   thread_terminate(current_thread());
   thread_block(THREAD_CONTINUE_NULL);
 }
@@ -1949,5 +1954,21 @@ static inline __attribute__((unused)) void startProbe3() {
 }
 
 } // namespace zizhan_vpu_bringup
+
+extern "C" int zizhan_vpu_probe_hw_busy(void);
+extern "C" int zizhan_vpu_probe_smmu_quarantined(void);
+extern "C" void zizhan_vpu_mark_smmu_quarantined(void);
+
+extern "C" int zizhan_vpu_probe_hw_busy(void) {
+  return __atomic_load_n(&zizhan_vpu_bringup::gProbeHwBusy, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
+extern "C" int zizhan_vpu_probe_smmu_quarantined(void) {
+  return __atomic_load_n(&zizhan_vpu_bringup::gVpuSmmuQuarantined, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
+extern "C" void zizhan_vpu_mark_smmu_quarantined(void) {
+  __atomic_store_n(&zizhan_vpu_bringup::gVpuSmmuQuarantined, 1u, __ATOMIC_RELEASE);
+}
 
 #endif /* ZIZHAN_VPU_BRINGUP_H */

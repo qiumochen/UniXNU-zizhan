@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Host ASan/UBSan + ffmpeg/ffprobe + iOS 18 -mkernel (GPU=0/1) + vpu-bench18 build test runner for VPU-03b-1."""
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+SRC = os.path.join(ROOT, "tools/zizhan/tests/zizhan-vpu-service.c")
+PONG_POWER_DIR = os.path.join(ROOT, "drivers/PongPower")
+SMMU_DIR = os.path.join(ROOT, "drivers/PongAdreno/ArmSmmu4K")
+USERLAND_DIR = os.path.join(ROOT, "userland")
+BENCH_SRC = os.path.join(USERLAND_DIR, "vpu_bench18.c")
+PROBE_HDR = os.path.join(PONG_POWER_DIR, "ZizhanVpuProbe.h")
+SVC_CPP = os.path.join(PONG_POWER_DIR, "ZizhanVpuService.cpp")
+PONG_POWER_CPP = os.path.join(PONG_POWER_DIR, "PongPower.cpp")
+PLAN_PY = os.path.join(ROOT, "tools/zizhan/tests/zizhan-vpu-plan.py")
+MULTI_HDR = os.path.join(PONG_POWER_DIR, "ZizhanVpuMultiPlan.h")
+CC = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+
+
+def check_static_gates_and_iolog_limits() -> None:
+    with open(PROBE_HDR, "r", encoding="utf-8") as fh:
+        probe_txt = fh.read()
+    assert 'if (!PE_parse_boot_argn("zizhan_vpu_probe", &mode, sizeof(mode))) {\n    return;\n  }' in probe_txt
+    assert "mode == 2u" in probe_txt and "mode == 3u" in probe_txt and "mode != 1u" in probe_txt
+
+    with open(SVC_CPP, "r", encoding="utf-8") as fh:
+        svc_txt = fh.read()
+    assert 'if (!PE_parse_boot_argn("zizhan_vpu_service", &enabled, sizeof(enabled)) || enabled != 1u) {\n        return;\n    }' in svc_txt
+    assert 'setProperty("NativeSandboxGrantProcess", ZIZHAN_VPU_SANDBOX_GRANT_LIST);' in svc_txt
+
+    with open(PONG_POWER_CPP, "r", encoding="utf-8") as fh:
+        pp_txt = fh.read()
+    assert '#include "ZizhanVpuService.h"' in pp_txt
+    assert "zizhan_vpu_service_start();" in pp_txt
+
+    with open(os.path.join(ROOT, "scripts/build-pong-power-native.py"), "r", encoding="utf-8") as fh:
+        bp_txt = fh.read()
+    assert "'ZizhanVpuService.cpp'" in bp_txt
+    assert "if name=='ZizhanVpuService.cpp':obj=late_init(obj,name,'ZizhanVpuServiceStaticInit')" in bp_txt
+    assert "'ArmSmmu4KLive'" in bp_txt
+
+    logs = re.findall(r'IOLog\("(ZIZHAN_VPU_SERVICE:[^"]*)"', svc_txt)
+    assert len(logs) >= 6, f"Expected ZIZHAN_VPU_SERVICE IOLog lines, found {len(logs)}"
+    for fmt in logs:
+        expanded = fmt.replace("\\n", "\n").replace('\\"', '"')
+        expanded = re.sub(r"%\.(\d+)s", lambda m: "X" * int(m.group(1)), expanded)
+        expanded = expanded.replace("%s", "ZizhanVpuService")
+        expanded = re.sub(r"%ll[xdu]", "18446744073709551615", expanded)
+        expanded = re.sub(r"%l[xdu]", "4294967295", expanded)
+        expanded = re.sub(r"%[xdu]", "4294967295", expanded)
+        assert len(expanded) < 220, f"IOLog exceeds 220B safety limit ({len(expanded)}B): {fmt}"
+
+
+def extract_c_byte_array(txt: str, name: str) -> bytes:
+    m = re.search(rf"{re.escape(name)}\[\]\s*=\s*\{{(.*?)\}};", txt, flags=re.DOTALL)
+    assert m is not None, f"Array {name} not found"
+    vals = [int(tok, 16) for tok in re.findall(r"0x([0-9a-fA-F]+)u?", m.group(1))]
+    assert len(vals) > 0
+    return bytes(vals)
+
+
+def check_ffmpeg_multiframe_vectors(td: str) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        return
+    with open(MULTI_HDR, "r", encoding="utf-8") as fh:
+        txt = fh.read()
+
+    aus = [extract_c_byte_array(txt, f"kZizhanVpuH264Au{i}AnnexB") for i in range(8)]
+    h264_path = os.path.join(td, "multi8.h264")
+    nv12_path = os.path.join(td, "multi8.nv12")
+    with open(h264_path, "wb") as fh:
+        fh.write(b"".join(aus))
+
+    pr = subprocess.run(
+        [ffprobe, "-v", "warning", "-show_entries", "frame=pict_type", "-of", "compact", h264_path],
+        capture_output=True, text=True, check=False,
+    )
+    assert pr.returncode == 0 and pr.stderr.strip() == "", f"ffprobe failed: {pr.stderr}"
+    lines = [ln for ln in pr.stdout.strip().splitlines() if ln.startswith("frame|")]
+    assert len(lines) == 8, f"Expected 8 H.264 frames, got {len(lines)}"
+
+    fr = subprocess.run(
+        [ffmpeg, "-v", "warning", "-xerror", "-y", "-f", "h264", "-i", h264_path, "-f", "rawvideo", "-pix_fmt", "nv12", nv12_path],
+        capture_output=True, text=True, check=False,
+    )
+    assert fr.returncode == 0 and fr.stderr.strip() == "", f"ffmpeg -xerror failed: {fr.stderr}"
+    assert os.path.getsize(nv12_path) == 8 * (128 * 128 * 3 // 2)
+
+    hevc_aus = [extract_c_byte_array(txt, f"kZizhanVpuHevcAu{i}AnnexB") for i in range(2)]
+    hevc_path = os.path.join(td, "multi2.hevc")
+    hevc_nv12 = os.path.join(td, "multi2_hevc.nv12")
+    with open(hevc_path, "wb") as fh:
+        fh.write(b"".join(hevc_aus))
+    hfr = subprocess.run(
+        [ffmpeg, "-v", "warning", "-xerror", "-y", "-f", "hevc", "-i", hevc_path, "-f", "rawvideo", "-pix_fmt", "nv12", hevc_nv12],
+        capture_output=True, text=True, check=False,
+    )
+    assert hfr.returncode == 0 and hfr.stderr.strip() == "", f"HEVC ffmpeg -xerror failed: {hfr.stderr}"
+
+
+def write_service_kernel_stubs(stub_dir: str) -> None:
+    spec = importlib.util.spec_from_file_location("zizhan_vpu_plan_mod", PLAN_PY)
+    assert spec and spec.loader
+    plan_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plan_mod)
+    plan_mod.write_kernel_stub_headers(stub_dir)
+
+    for sub in ("libkern", "mach"):
+        os.makedirs(os.path.join(stub_dir, sub), exist_ok=True)
+
+    with open(os.path.join(stub_dir, "IOKit/IOLib.h"), "a", encoding="utf-8") as fh:
+        fh.write(
+            "typedef uint32_t UInt32;\n"
+            "#define kIOReturnError (-536870911)\n"
+            "#define kIOReturnNoMemory (-536870910)\n"
+            "#define kIOReturnBadArgument (-536870906)\n"
+            "#define kIOReturnUnsupported (-536870201)\n"
+            "#define kIOReturnBusy (-536870187)\n"
+            "#define kIOReturnTimeout (-536870186)\n"
+            "#define kIOReturnNotReady (-536870184)\n"
+            "#define kIOReturnNotFound (-536870160)\n"
+        )
+    with open(os.path.join(stub_dir, "IOKit/IOBufferMemoryDescriptor.h"), "r", encoding="utf-8") as fh:
+        bmd = fh.read()
+    bmd = bmd.replace(
+        "kIOMemoryMapperNone = 1u << 5",
+        "kIOMemoryMapperNone = 1u << 5,\n    kIOMemoryKernelUserShared = 1u << 6",
+    )
+    bmd = bmd.replace(
+        "class IOBufferMemoryDescriptor {",
+        "class IOMemoryDescriptor : public OSObject {};\nclass IOBufferMemoryDescriptor : public IOMemoryDescriptor {",
+    )
+    bmd = "#pragma once\n#include <libkern/c++/OSData.h>\n" + bmd.replace("#pragma once\n", "")
+    with open(os.path.join(stub_dir, "IOKit/IOBufferMemoryDescriptor.h"), "w", encoding="utf-8") as fh:
+        fh.write(bmd)
+
+    with open(os.path.join(stub_dir, "libkern/c++/OSData.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n"
+            "class OSMetaClass {\n"
+            "public:\n"
+            "    static void *preModLoad(const char *kmod);\n"
+            "    static int postModLoad(void *handle);\n"
+            "};\n"
+            "class OSObject {\n"
+            "public:\n"
+            "    static const OSMetaClass *const metaClass;\n"
+            "    virtual ~OSObject();\n"
+            "    void retain() const;\n"
+            "    void release() const;\n"
+            "};\n"
+            "class OSDictionary : public OSObject {};\n"
+            "class OSData : public OSObject {\n"
+            "public:\n"
+            "    unsigned getLength() const;\n"
+            "    const void *getBytesNoCopy() const;\n"
+            "};\n"
+            "#define OSDynamicCast(type, inst) static_cast<type *>(inst)\n"
+            "#define OSTypeAlloc(type) (new type())\n"
+            "#define OSDeclareDefaultStructors(type) \\\n"
+            "public: \\\n"
+            "    type(); \\\n"
+            "    ~type() override;\n"
+            "#define OSDefineMetaClassAndStructors(type, super) \\\n"
+            "    type::type() {} \\\n"
+            "    type::~type() {}\n"
+        )
+    with open(os.path.join(stub_dir, "IOKit/IOLocks.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n"
+            "struct __zizhan_iolock;\n"
+            "typedef struct __zizhan_iolock IOLock;\n"
+            'extern "C" IOLock *IOLockAlloc(void);\n'
+            'extern "C" void IOLockLock(IOLock *lock);\n'
+            'extern "C" void IOLockUnlock(IOLock *lock);\n'
+        )
+    with open(os.path.join(stub_dir, "IOKit/IOService.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n#include <IOKit/IOLib.h>\n#include <IOKit/IORegistryEntry.h>\n"
+            "class IOService : public IORegistryEntry {\n"
+            "public:\n"
+            "    virtual bool init();\n"
+            "    virtual bool attach(IOService *provider);\n"
+            "    virtual void detach(IOService *provider);\n"
+            "    virtual bool start(IOService *provider);\n"
+            "    virtual void stop(IOService *provider);\n"
+            "    IOService *getProvider() const;\n"
+            "    bool setProperty(const char *key, const char *val);\n"
+            "    void registerService();\n"
+            "    void terminate();\n"
+            "    static IOService *getPlatform();\n"
+            "};\n"
+        )
+    with open(os.path.join(stub_dir, "IOKit/IOPlatformExpert.h"), "w", encoding="utf-8") as fh:
+        fh.write("#pragma once\n#include <IOKit/IOService.h>\n")
+    with open(os.path.join(stub_dir, "IOKit/IOWorkLoop.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n#include <IOKit/IOLib.h>\n#include <libkern/c++/OSData.h>\n"
+            "class IOEventSource : public OSObject {};\n"
+            "class IOWorkLoop : public OSObject {\n"
+            "public:\n"
+            "    static IOWorkLoop *workLoop();\n"
+            "    IOReturn addEventSource(IOEventSource *src);\n"
+            "};\n"
+        )
+    with open(os.path.join(stub_dir, "IOKit/IOTimerEventSource.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n#include <IOKit/IOWorkLoop.h>\n"
+            "class IOTimerEventSource : public IOEventSource {\n"
+            "public:\n"
+            "    typedef void (*Action)(OSObject *owner, IOTimerEventSource *sender);\n"
+            "    static IOTimerEventSource *timerEventSource(OSObject *owner, Action action);\n"
+            "    IOReturn setTimeoutMS(UInt32 ms);\n"
+            "    void cancelTimeout();\n"
+            "};\n"
+        )
+    with open(os.path.join(stub_dir, "IOKit/IOUserClient.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n#include <IOKit/IOService.h>\n#include <IOKit/IOBufferMemoryDescriptor.h>\n"
+            "struct IOExternalMethodArguments {\n"
+            "    const uint64_t *scalarInput;\n"
+            "    uint32_t scalarInputCount;\n"
+            "    const void *structureInput;\n"
+            "    uint32_t structureInputSize;\n"
+            "    uint64_t *scalarOutput;\n"
+            "    uint32_t scalarOutputCount;\n"
+            "    void *structureOutput;\n"
+            "    uint32_t structureOutputSize;\n"
+            "};\n"
+            "struct IOExternalMethodDispatch;\n"
+            "class IOUserClient : public IOService {\n"
+            "public:\n"
+            "    virtual bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties);\n"
+            "    virtual IOReturn clientClose();\n"
+            "    virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);\n"
+            "    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,\n"
+            "                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);\n"
+            "};\n"
+        )
+    with open(os.path.join(stub_dir, "kern/clock.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n#include <stdint.h>\n"
+            "#define kMillisecondScale 1000000u\n"
+            'extern "C" uint64_t mach_absolute_time(void);\n'
+            'extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);\n'
+        )
+    with open(os.path.join(stub_dir, "kern/sched_prim.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n#include <kern/thread.h>\n"
+            "typedef void *event_t;\n"
+            "#define THREAD_UNINT 2\n"
+            'extern "C" wait_result_t assert_wait_timeout(event_t event, int interruptible, uint32_t interval, uint32_t scale_factor);\n'
+            'extern "C" kern_return_t thread_wakeup(event_t x);\n'
+        )
+    with open(os.path.join(stub_dir, "libkern/OSKextLib.h"), "w", encoding="utf-8") as fh:
+        fh.write("#pragma once\n")
+    with open(os.path.join(stub_dir, "mach/kmod.h"), "w", encoding="utf-8") as fh:
+        fh.write("#pragma once\ntypedef struct { const char *name; } kmod_info_t;\n")
+
+
+def check_macos_ios18_builds(td: str) -> None:
+    if sys.platform != "darwin" or not shutil.which("xcrun"):
+        return
+    res = subprocess.run(
+        ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
+        capture_output=True, text=True, check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return
+    sdk = res.stdout.strip()
+
+    stub_dir = os.path.join(td, "kern_stubs")
+    write_service_kernel_stubs(stub_dir)
+
+    kern_flags = [
+        "-target", "arm64-apple-ios18.0",
+        "-isysroot", sdk,
+        "-mkernel", "-ffreestanding", "-fno-builtin",
+        "-fno-stack-protector", "-mgeneral-regs-only",
+        "-O2", "-Wall", "-Wextra", "-Werror",
+        "-DKERNEL=1", "-DKERNEL_PRIVATE=1", "-DXNU_KERNEL_PRIVATE=1",
+        "-DARM64_BOARD_CONFIG_PONG=1",
+        f"-I{PONG_POWER_DIR}",
+    ]
+
+    for hdr in ("ZizhanVpuAbi.h", "ZizhanVpuNalConvert.h", "ZizhanVpuMultiPlan.h", "ZizhanVpuServiceProto.h"):
+        hdr_path = os.path.join(PONG_POWER_DIR, hdr)
+        subprocess.check_call(["xcrun", "clang", "-std=c11", *kern_flags, "-x", "c", "-fsyntax-only", hdr_path])
+        subprocess.check_call(
+            ["xcrun", "clang++", "-std=gnu++17", "-fno-exceptions", "-fno-rtti", *kern_flags, "-x", "c++", "-fsyntax-only", hdr_path]
+        )
+
+    sleep_tu = os.path.join(td, "sleep_plan_check.c")
+    with open(sleep_tu, "w", encoding="utf-8") as fh:
+        fh.write(
+            f'#include "{os.path.join(ROOT, "drivers/ArmDTPlatform/ZizhanSleepPlan.h")}"\n'
+            "int zizhan_sleep_vpu_tu(void);\n"
+            "int zizhan_sleep_vpu_tu(void) { return zizhan_autosleep_due_vpu(1, 0, 0, 0, 0, 1, 0, 5u, 4u); }\n"
+        )
+    subprocess.check_call(["xcrun", "clang", "-std=c11", *kern_flags, "-fsyntax-only", sleep_tu])
+    subprocess.check_call(
+        ["xcrun", "clang++", "-std=gnu++17", "-fno-exceptions", "-fno-rtti", *kern_flags, "-x", "c++", "-fsyntax-only", sleep_tu]
+    )
+
+    probe_bridge_tu = os.path.join(td, "probe_and_svc_hdr.cpp")
+    with open(probe_bridge_tu, "w", encoding="utf-8") as fh:
+        fh.write(
+            '#include "ZizhanVpuProbe.h"\n'
+            '#include "ZizhanVpuService.h"\n'
+            "void zizhan_vpu_tu_anchor() {\n"
+            "    zizhan_vpu_probe::start();\n"
+            "    zizhan_vpu_service_start();\n"
+            "}\n"
+        )
+
+    for gpu_flag in (0, 1):
+        subprocess.check_call(
+            [
+                "xcrun", "clang++", "-std=gnu++17", "-fno-exceptions", "-fno-rtti",
+                *kern_flags,
+                f"-DXNU_PONG_ADRENO_PLATFORM={gpu_flag}",
+                "-isystem", stub_dir,
+                "-c", SVC_CPP,
+                "-o", os.path.join(td, f"ZizhanVpuService_gpu{gpu_flag}.o"),
+            ]
+        )
+        subprocess.check_call(
+            [
+                "xcrun", "clang++", "-std=gnu++17", "-fno-exceptions", "-fno-rtti",
+                *kern_flags,
+                f"-DXNU_PONG_ADRENO_PLATFORM={gpu_flag}",
+                "-isystem", stub_dir,
+                "-c", probe_bridge_tu,
+                "-o", os.path.join(td, f"ZizhanVpuProbeBridge_gpu{gpu_flag}.o"),
+            ]
+        )
+
+    bench_bin = os.path.join(td, "vpu-bench18")
+    subprocess.check_call(
+        [
+            "xcrun", "--sdk", "iphoneos", "clang",
+            "-target", "arm64-apple-ios18.0",
+            "-isysroot", sdk,
+            "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-Wl,-no_fixup_chains",
+            f"-I{USERLAND_DIR}", f"-I{PONG_POWER_DIR}",
+            "-framework", "CoreFoundation", "-framework", "IOKit",
+            BENCH_SRC, "-o", bench_bin,
+        ]
+    )
+    if shutil.which("codesign"):
+        subprocess.check_call(["codesign", "--force", "--sign", "-", "--pagesize", "4096", bench_bin])
+        subprocess.check_call(["codesign", "--verify", "--strict", bench_bin])
+
+
+def main() -> None:
+    if not CC:
+        raise RuntimeError("No C compiler found")
+    check_static_gates_and_iolog_limits()
+    with tempfile.TemporaryDirectory(prefix="zizhan-vpu-service-") as td:
+        check_ffmpeg_multiframe_vectors(td)
+        exe = os.path.join(td, "zizhan-vpu-service")
+        common_c = [
+            CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{PONG_POWER_DIR}", f"-I{SMMU_DIR}",
+        ]
+        test_obj = os.path.join(td, "zizhan-vpu-service.o")
+        subprocess.check_call([*common_c, "-c", SRC, "-o", test_obj])
+        smmu_objs = []
+        for name in ("ArmSmmu4K", "ArmSmmu4KContext", "ArmSmmu4KProgram", "ArmSmmu4KLive"):
+            sobj = os.path.join(td, f"{name}.o")
+            subprocess.check_call(
+                [*common_c, "-Wno-misleading-indentation", "-c", os.path.join(SMMU_DIR, f"{name}.c"), "-o", sobj]
+            )
+            smmu_objs.append(sobj)
+        subprocess.check_call([*common_c, test_obj, *smmu_objs, "-o", exe])
+        env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
+        out = subprocess.check_output([exe], text=True, env=env).strip()
+        assert "PASS zizhan-vpu-service" in out, out
+        check_macos_ios18_builds(td)
+        print(out)
+
+
+if __name__ == "__main__":
+    main()

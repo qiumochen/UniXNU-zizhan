@@ -118,6 +118,8 @@ static void test_zizhan_sleep_plan(void)
     assert(zizhan_autosleep_due(1, 0, 0, 1, 0, 0, 10u, 4u) == 0); /* audio busy holds off */
     assert(zizhan_autosleep_due(1, 0, 1, 0, 0, 0, 10u, 4u) == 0); /* legacy A/B hold */
     assert(zizhan_autosleep_due(0, 0, 0, 0, 0, 0, 10u, 4u) == 0); /* display on */
+    assert(zizhan_autosleep_due_vpu(1, 0, 0, 0, 0, 0, 0, 4u, 4u) == 1);
+    assert(zizhan_autosleep_due_vpu(1, 0, 0, 0, 0, 1, 0, 10u, 4u) == 0); /* VPU busy holds off */
 
     /* POWER-08: 250 ms sleep tick cadence (40 ticks = 10 s watchdog keepalive) */
     assert(armcpu_sleep_tick_interval(250u, 19200000ull) == 4800000ull);

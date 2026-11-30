@@ -3119,6 +3119,23 @@ extern "C" int zizhan_vpu_kern_drain_step(void *owner_tag,
     return rc;
 }
 
+extern "C" int zizhan_vpu_kern_needs_hw_drain(void *owner_tag, uint32_t session_id) {
+    if (!gVpuLock || session_id == 0u) {
+        return 0;
+    }
+    IOLockLock(gVpuLock);
+    VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
+    int needs = 0;
+    if (slot && gHw && gHw->hfiInitialized &&
+        slot->multi.ready_count == 0u &&
+        slot->multi.drain_completed == 0 &&
+        zizhan_vpu_multi_drain_already_idle(&slot->multi) == 0) {
+        needs = 1;
+    }
+    IOLockUnlock(gVpuLock);
+    return needs;
+}
+
 extern "C" int zizhan_vpu_kern_bounce_to_iosurface(void *owner_tag,
                                                    uint32_t session_id,
                                                    uint32_t iosurface_id,

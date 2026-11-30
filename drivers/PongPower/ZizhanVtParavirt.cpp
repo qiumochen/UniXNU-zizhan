@@ -741,6 +741,45 @@ public:
         }
     }
 
+    /* [P1-R2-1] Ensures at least one PORT_RAW surface is bound in VPU before draining in-flight
+     * frames: binds an unbound held surface first, or requests/stages from guest pool if needed. */
+    static bool bindOneHeldSurfaceToVpu(VtKernelSession *s) {
+        if (!s || s->bounceMode || s->vpuSessionId == 0u) {
+            return false;
+        }
+        uint32_t sid = 0u;
+        uint8_t suuid[ZIZHAN_VTPV_UUID_BYTES] = {};
+        if (zizhan_vtpv_held_pop_unbound(&s->heldPool, &sid, suuid)) {
+            int zcOk = 0;
+            const int src = zizhan_vpu_kern_stage_iosurface(s, s->vpuSessionId, sid, &zcOk);
+            if (src == ZIZHAN_VPU_STATUS_OK && zcOk != 0) {
+                (void)zizhan_vtpv_held_record(&s->heldPool, sid, suuid, 1);
+                return true;
+            }
+            if (src == ZIZHAN_VPU_STATUS_ERR_BUSY) {
+                (void)zizhan_vtpv_held_record(&s->heldPool, sid, suuid, 0);
+                return true;
+            }
+            if (src == ZIZHAN_VPU_STATUS_ERR_NOT_FOUND) {
+                const size_t fsz = zizhan_vtpv_build_dfub(
+                    s->workerMsgScratch, sizeof(s->workerMsgScratch), s->uuid, suuid, 1u);
+                if (fsz > 0u) {
+                    s->client->enqueueToGuest(s->workerMsgScratch, fsz);
+                }
+                handleSleepPreemptOnWorker(s);
+                return false;
+            }
+            (void)zizhan_vtpv_held_record(&s->heldPool, sid, suuid, 0);
+            s->bounceMode = true;
+            (void)zizhan_vpu_kern_disable_zero_copy(s, s->vpuSessionId);
+            return false;
+        }
+        if (zizhan_vtpv_held_count_hw(&s->heldPool) == 0u) {
+            replenishZeroCopySurfaces(s);
+        }
+        return zizhan_vtpv_held_count_hw(&s->heldPool) > 0u;
+    }
+
     static int openAndConfigureVpuSession(VtKernelSession *s, const ZizhanVtPvFormatDesc *fd) {
         zizhan_vpu_mem_zero_local(&s->workerOpenInScratch, sizeof(s->workerOpenInScratch));
         zizhan_vpu_mem_zero_local(&s->workerOpenOutScratch, sizeof(s->workerOpenOutScratch));
@@ -1008,7 +1047,13 @@ public:
                 if (stopNow || zizhan_sleep_in_progress() != 0) {
                     break;
                 }
-                replenishZeroCopySurfaces(s);
+                if (!s->bounceMode && s->vpuSessionId != 0u &&
+                    zizhan_vpu_kern_needs_hw_drain(s, s->vpuSessionId) != 0) {
+                    if (!bindOneHeldSurfaceToVpu(s) && s->vpuSessionId != 0u && !s->bounceMode) {
+                        s->bounceMode = true;
+                        (void)zizhan_vpu_kern_disable_zero_copy(s, s->vpuSessionId);
+                    }
+                }
                 if (s->vpuSessionId == 0u) {
                     break;
                 }

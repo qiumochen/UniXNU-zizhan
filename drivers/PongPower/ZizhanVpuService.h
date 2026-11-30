@@ -49,6 +49,7 @@ int zizhan_vpu_kern_drain_step(void *owner_tag,
                                uint32_t timeout_ms,
                                ZizhanVpuDecodeOut *out,
                                int *out_done);
+int zizhan_vpu_kern_needs_hw_drain(void *owner_tag, uint32_t session_id);
 int zizhan_vpu_kern_bounce_to_iosurface(void *owner_tag,
                                         uint32_t session_id,
                                         uint32_t iosurface_id,

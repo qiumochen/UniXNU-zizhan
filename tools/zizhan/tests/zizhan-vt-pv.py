@@ -51,6 +51,12 @@ def check_static_gates_parity_and_iolog_limits(td: str) -> None:
     stop_match = re.search(r"void stop\(IOService \*provider\) override \{(.*?)\n    \}", vt_txt, flags=re.DOTALL)
     assert close_match and "IOLockFree" not in close_match.group(1)
     assert stop_match and "IOLockFree" not in stop_match.group(1)
+    assert "bindOneHeldSurfaceToVpu" in vt_txt
+
+    with open(os.path.join(PONG_POWER_DIR, "ZizhanVpuMultiPlan.h"), "r", encoding="utf-8") as fh:
+        multi_txt = fh.read()
+    assert "zizhan_vpu_multi_resume_from_drain" not in multi_txt
+    assert "drain_needs_resume" not in multi_txt
 
     with open(os.path.join(USERLAND_DIR, "vpu_bench18.c"), "r", encoding="utf-8") as fh:
         vpu_bench_txt = fh.read()

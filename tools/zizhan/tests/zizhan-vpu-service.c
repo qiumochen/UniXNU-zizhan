@@ -462,9 +462,10 @@ typedef struct {
     uint32_t reorder_count;
     uint32_t frames_decoded_hw;
     uint32_t drain_cmd_count;
-    uint32_t drain_paused_ports; /* [P1-2] bit0=BS, bit1=RAW paused after DRAIN_LAST until RESUME(DRAIN) */
-    uint32_t resume_drain_bs_count;
-    uint32_t resume_drain_raw_count;
+    uint32_t resume_cmd_count;
+    int      ipsc_paused;
+    int      stall_drain;
+    uint32_t delay_calls;
     uint32_t delay_first_frame_polls;
 
     /* [P0-1], [P0-2] & [P2-1] Observable hooks */
@@ -561,6 +562,7 @@ static void mock_fw_emit_ipsc(MockIris2Fw *fw, uint32_t new_w, uint32_t new_h, u
     h->write_idx = (wr_byte + off) / 4u;
     fw->cur_w = new_w;
     fw->cur_h = new_h;
+    fw->ipsc_paused = 1;
 }
 
 static void mock_fw_process_cmds(MockIris2Fw *fw) {
@@ -594,17 +596,17 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_START,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
             } else if (pkt_type == ZIZHAN_HFI_CMD_RESUME) {
+                /* [P0-R2-1] SM8475 vpu20_4v.mbn vCmd_ParseC2Command@0x76d33 & vDec_Resume_c2@0x36628:
+                 * payload_info != HFI_PAYLOAD_NONE triggers 0x05000003 HFI_SYS_ERROR_FATAL, and
+                 * RESUME when not paused in IPSC triggers 0x04000004 HFI_ERROR_INVALID_STATE! */
+                const uint32_t hdr_sid = zizhan_vpu_le32_get(ring + rd_byte + 0x04u);
                 const uint32_t pay_info = zizhan_vpu_le32_get(p + 0x0cu);
-                if (pay_info == ZIZHAN_HFI_PAYLOAD_U32 && pkt_sz >= 36u &&
-                    zizhan_vpu_le32_get(p + 32u) == ZIZHAN_HFI_CMD_DRAIN) {
-                    if (pkt_port == ZIZHAN_HFI_PORT_BITSTREAM) {
-                        fw->drain_paused_ports &= ~1u;
-                        fw->resume_drain_bs_count++;
-                    } else if (pkt_port == ZIZHAN_HFI_PORT_RAW) {
-                        fw->drain_paused_ports &= ~2u;
-                        fw->resume_drain_raw_count++;
-                    }
-                }
+                assert(hdr_sid == fw->open_sid);
+                assert(pkt_port == ZIZHAN_HFI_PORT_BITSTREAM);
+                assert(pay_info == ZIZHAN_HFI_PAYLOAD_NONE && pkt_sz == 32u);
+                assert(fw->ipsc_paused == 1);
+                fw->ipsc_paused = 0;
+                fw->resume_cmd_count++;
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_RESUME,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
                 /* After RESUME, process any frame held during IPSC */
@@ -620,10 +622,9 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
             } else if (pkt_type == ZIZHAN_HFI_CMD_STOP) {
                 if (pkt_port == ZIZHAN_HFI_PORT_RAW) {
                     fw->free_raw_count = 0u;
-                    fw->drain_paused_ports &= ~2u;
                 } else if (pkt_port == ZIZHAN_HFI_PORT_BITSTREAM) {
                     fw->reorder_count = 0u;
-                    fw->drain_paused_ports &= ~1u;
+                    fw->ipsc_paused = 0;
                 }
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_STOP,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
@@ -631,19 +632,25 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_CLOSE,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, 0u, NULL, 0u);
             } else if (pkt_type == ZIZHAN_HFI_CMD_DRAIN) {
+                /* [P0-R2-1] & [P1-R2-1] SM8475 vpu20_4v.mbn vDec_Drain@0x36472 never pauses ports
+                 * and has NO 0x06000006 (DRAIN_LAST); EmptyBufDone emits HFI_CMD_DRAIN(SUCCESS)! */
+                const uint32_t pay_info = zizhan_vpu_le32_get(p + 0x0cu);
+                assert(pkt_port == ZIZHAN_HFI_PORT_BITSTREAM);
+                assert(pay_info == ZIZHAN_HFI_PAYLOAD_NONE && pkt_sz == 32u);
                 fw->drain_cmd_count++;
-                mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_DRAIN,
-                                 ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
-                for (uint32_t k = 0u; k < fw->reorder_count; ++k) {
-                    mock_fw_emit_frame(fw, fw->reorder_q[k].tag,
-                                       fw->reorder_q[k].y, fw->reorder_q[k].u, fw->reorder_q[k].v,
-                                       fw->reorder_q[k].is_idr);
+                if (!fw->stall_drain) {
+                    mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_DRAIN,
+                                     ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
+                    while (fw->reorder_count > 0u && fw->free_raw_count > 0u) {
+                        mock_fw_emit_frame(fw, fw->reorder_q[0].tag,
+                                           fw->reorder_q[0].y, fw->reorder_q[0].u, fw->reorder_q[0].v,
+                                           fw->reorder_q[0].is_idr);
+                        for (uint32_t k = 1u; k < fw->reorder_count; ++k) {
+                            fw->reorder_q[k - 1u] = fw->reorder_q[k];
+                        }
+                        fw->reorder_count--;
+                    }
                 }
-                fw->reorder_count = 0u;
-                fw->drain_paused_ports = 3u; /* [P1-2] Both ports pause until HFI_CMD_RESUME(DRAIN)! */
-                mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_INFO_FLAG_DRAIN_LAST,
-                                 ZIZHAN_HFI_FW_FLAGS_INFORMATION, ZIZHAN_HFI_PAYLOAD_NONE,
-                                 ZIZHAN_HFI_PORT_RAW, NULL, 0u);
             } else if (pkt_type == ZIZHAN_HFI_CMD_BUFFER && pkt_sz >= 96u) {
                 struct zizhan_hfi_buffer b;
                 zizhan_vpu_hfi_decode_buffer(p + 32u, &b);
@@ -673,8 +680,7 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                     assert(fw->free_raw_count < ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS);
                     fw->free_raw_slots[fw->free_raw_count++] = b.index;
                 } else if (b.type == ZIZHAN_HFI_BUFFER_BITSTREAM && !rel) {
-                    /* [P1-2] Firmware rejects new BITSTREAM buffers if DRAIN was not resumed! */
-                    assert(fw->drain_paused_ports == 0u);
+                    assert(fw->ipsc_paused == 0);
                     /* [P0-1] Verify clean_poc was ALREADY called on this exact input slot & length BEFORE HFI_CMD_BUFFER! */
                     const uint8_t *bs = fw->in_ring + fw->ly->input_slots[b.index].backing_offset;
                     assert(fw->clean_poc_calls == fw->frames_decoded_hw + 1u);
@@ -763,6 +769,9 @@ static void mock_vidc_write32(void *c, uint32_t off, uint32_t val) {
 static void mock_vidc_delay(void *c, uint32_t us) {
     MockIris2Fw *fw = (MockIris2Fw *)c;
     (void)us;
+    if (fw) {
+        fw->delay_calls++;
+    }
     if (fw && fw->delay_first_frame_polls > 0u) {
         fw->delay_first_frame_polls--;
         if (fw->delay_first_frame_polls == 0u) {
@@ -944,10 +953,11 @@ static void test_multiframe_dynamic_ipsc_and_pm(void) {
     }
     assert(popped_one_by_one == 2u && got_display + popped_one_by_one == 4u);
     assert(fw->drain_cmd_count == drains_before_display + 1u); /* [P1-2] Exactly 1 HFI_CMD_DRAIN! */
-    assert(fw->drain_paused_ports == 0u);
-    assert(fw->resume_drain_bs_count == 1u && fw->resume_drain_raw_count == 1u);
+    assert(fw->resume_cmd_count == 2u); /* [P0-R2-1] Strictly FirstIpsc + DynamicIpsc; 0 DRAIN RESUME! */
+    assert(ms->drain_inflight == 0 && ms->drain_completed == 1);
 
-    /* [P1-2] Verify dfin / Flush(DRAIN) -> continued dfrm / DecodeFrame succeeds without stalling! */
+    /* [P1-2] & [P1-R2-1] Verify dfin -> dfrm -> dfin via drain_acked convergence + 0 illegal RESUME,
+     * plus timeout drain_inflight=0 reset and empty DECODE_ORDER 2x 'dfin' 0-DRAIN fast path! */
     {
         for (uint32_t f = 0u; f < 3u; ++f) {
             const ZizhanVpuTestFrameVec *tv = &kZizhanVpuH264MultiVecs[f];
@@ -965,19 +975,38 @@ static void test_multiframe_dynamic_ipsc_and_pm(void) {
                 shared_raw, ZIZHAN_VPU_SHARED_RAW_BYTES, &d_out);
             assert(r == ZIZHAN_VPU_STATUS_OK || r == ZIZHAN_VPU_STATUS_NEED_MORE);
         }
-        /* Now run incremental dfin (zizhan_vpu_multi_drain_step) and then feed another frame! */
+        assert(ms->drain_completed == 0);
+
+        /* Inject a stalled DRAIN timeout first -> MUST clear ms->drain_inflight = 0 so retry succeeds! */
+        fw->stall_drain = 1;
+        {
+            ZizhanVpuDecodeOut t_out;
+            int t_done = 0;
+            assert(zizhan_vpu_multi_drain_step(
+                       ms, &io, ly, fw->dec_mem, shared_raw, ZIZHAN_VPU_SHARED_RAW_BYTES,
+                       4u, &t_out, &t_done) == ZIZHAN_VPU_STATUS_ERR_TIMEOUT);
+            assert(t_done == 0 && ms->drain_inflight == 0);
+        }
+        fw->stall_drain = 0;
+
+        /* Now run incremental dfin (zizhan_vpu_multi_drain_step) via drain_acked and then feed another frame! */
+        uint32_t step_drained = 0u;
         for (uint32_t step = 0u; step < 8u; ++step) {
             ZizhanVpuDecodeOut d_out;
             int done = 0;
             assert(zizhan_vpu_multi_drain_step(
                        ms, &io, ly, fw->dec_mem, shared_raw, ZIZHAN_VPU_SHARED_RAW_BYTES,
                        200u, &d_out, &done) == ZIZHAN_VPU_STATUS_OK);
+            if ((d_out.out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u) {
+                step_drained++;
+            }
             if (done) {
                 break;
             }
         }
-        assert(fw->drain_paused_ports == 0u);
-        assert(fw->resume_drain_bs_count == 2u && fw->resume_drain_raw_count == 2u);
+        assert(step_drained == 2u);
+        assert(ms->drain_completed == 1 && ms->drain_inflight == 0);
+        assert(fw->resume_cmd_count == 2u); /* [P0-R2-1] 0 HFI_CMD_RESUME sent on DRAIN! */
 
         /* Feed post-dfin frame in DECODE_ORDER with 6-poll slow IDR -> 0 premature DRAIN! */
         fw->decode_order = 1;
@@ -999,6 +1028,23 @@ static void test_multiframe_dynamic_ipsc_and_pm(void) {
                    shared_raw, ZIZHAN_VPU_SHARED_RAW_BYTES, &d_out) == ZIZHAN_VPU_STATUS_OK);
         assert((d_out.out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u);
         assert(fw->drain_cmd_count == drains_before_slow); /* 0 premature poll>=4 DRAIN! */
+
+        /* [P1-R2-1] Empty-queue DECODE_ORDER: two consecutive 'dfin' calls complete with 0-timeout & 0 DRAIN! */
+        const uint32_t delays_before_empty_dfin = fw->delay_calls;
+        for (uint32_t k = 0u; k < 2u; ++k) {
+            ZizhanVpuDecodeOut empty_out;
+            int empty_done = 0;
+            assert(zizhan_vpu_multi_drain_step(
+                       ms, &io, ly, fw->dec_mem, shared_raw, ZIZHAN_VPU_SHARED_RAW_BYTES,
+                       250u, &empty_out, &empty_done) == ZIZHAN_VPU_STATUS_OK);
+            assert(empty_done == 1);
+            assert((empty_out.out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) == 0u);
+            assert(ms->drain_inflight == 0 && ms->drain_completed == 1);
+        }
+        assert(fw->drain_cmd_count == drains_before_slow);
+        assert(fw->delay_calls == delays_before_empty_dfin);
+        assert(fw->resume_cmd_count == 2u);
+
         fw->decode_order = 0;
         ms->output_order = ZIZHAN_VPU_ORDER_DISPLAY;
     }

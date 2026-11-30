@@ -24,6 +24,7 @@ def check_probe_header_unchanged_default() -> None:
     assert 'PE_parse_boot_argn("zizhan_vpu_probe", &mode, sizeof(mode))' in txt
     assert "mode != 1u" in txt, "ZizhanVpuProbe.h default read-only gate must remain untouched"
     assert "mode == 2u" in txt and "zizhan_vpu_bringup::start()" in txt
+    assert "mode == 3u" in txt and "zizhan_vpu_bringup::startProbe3()" in txt
 
 
 def write_kernel_stub_headers(stub_root: str) -> None:

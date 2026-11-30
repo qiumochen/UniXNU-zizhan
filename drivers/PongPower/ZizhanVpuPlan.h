@@ -1476,7 +1476,8 @@ enum ZizhanVpuProbeStep {
     ZIZHAN_VPU_STEP_7_CP_AND_PRESET = 7,
     ZIZHAN_VPU_STEP_8_HFI_SYS_INIT = 8,
     ZIZHAN_VPU_STEP_9_RECORD_PASS = 9,
-    ZIZHAN_VPU_STEP_10_TEARDOWN = 10
+    ZIZHAN_VPU_STEP_10_TEARDOWN = 10,
+    ZIZHAN_VPU_STEP_8B_SESSION = 85
 };
 
 enum ZizhanVpuError {
@@ -1501,7 +1502,8 @@ enum ZizhanVpuError {
     ZIZHAN_VPU_ERR_HFI_TIMEOUT = -18,
     ZIZHAN_VPU_ERR_HFI_SYS_ERR = -19,
     ZIZHAN_VPU_ERR_RECORD_PASS = -20,
-    ZIZHAN_VPU_ERR_TEARDOWN = -21
+    ZIZHAN_VPU_ERR_TEARDOWN = -21,
+    ZIZHAN_VPU_ERR_HFI_SESSION = -22
 };
 
 typedef struct {
@@ -1565,6 +1567,9 @@ typedef struct {
 
     void (*poll_pause_us)(void *context, uint32_t us);
     int (*record_pass)(void *context, const ZizhanVpuProbeSummary *summary);
+    /* Optional post-Step-8 session hook (NULL on zizhan_vpu_probe=2; used by zizhan_vpu_probe=3). */
+    int (*run_session)(void *context, volatile uint8_t *uc_va, const volatile uint8_t *sfr_va,
+                       uint32_t *io_header_id, uint32_t *io_packet_id);
 } ZizhanVpuProbeOps;
 
 typedef struct {
@@ -1895,6 +1900,18 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_probe2_run(const ZizhanVpuProbeRequest *req,
             goto teardown;
         }
         zizhan_vpu_mem_copy_local(st->summary.fw_version, ev.fw_version, sizeof(st->summary.fw_version));
+    }
+
+    if (ops->run_session) {
+        st->last_step_reached = ZIZHAN_VPU_STEP_8B_SESSION;
+        if (ops->run_session(ops->context, uc_va,
+                             (const volatile uint8_t *)(uintptr_t)sfr_va,
+                             &st->hfi_header_id, &st->hfi_packet_id) != 0) {
+            zizhan_vpu_extract_sfr_message((const volatile uint8_t *)(uintptr_t)sfr_va, st->sfr_message);
+            rc = ZIZHAN_VPU_ERR_HFI_SESSION;
+            st->failed_step = ZIZHAN_VPU_STEP_8B_SESSION;
+            goto teardown;
+        }
     }
 
     /* Step 9: Record PASS (firmware version & capability summary). */

@@ -126,6 +126,12 @@ struct VtRegisteredUuid {
     uint8_t uuid[ZIZHAN_VTPV_UUID_BYTES] = {};
 };
 
+/* Bridges raw T* (22H374 XNU without IOKIT_ENABLE_SHARED_PTR) and OSPtr<T> smart-pointer wrappers */
+template <typename T>
+static inline T *unwrapOsPtr(T *p) { return p; }
+template <typename Ptr, typename T = decltype(static_cast<Ptr *>(nullptr)->detach())>
+static inline T unwrapOsPtr(Ptr &&p) { return p.detach(); }
+
 struct VtFrameMeta {
     bool valid = false;
     uint64_t tag = 0ULL;
@@ -346,8 +352,7 @@ public:
         }
         IOLockLock(fQueueLock);
         if (!fQueue) {
-            OSPtr<IOSharedDataQueue> q = IOSharedDataQueue::withCapacity(ZIZHAN_VTPV_DATA_QUEUE_BYTES);
-            fQueue = q.detach();
+            fQueue = unwrapOsPtr(IOSharedDataQueue::withCapacity(ZIZHAN_VTPV_DATA_QUEUE_BYTES));
         }
         const bool qOk = (fQueue != nullptr);
         IOLockUnlock(fQueueLock);
@@ -1236,8 +1241,7 @@ public:
             return false;
         }
         if (!fQueue) {
-            OSPtr<IOSharedDataQueue> q = IOSharedDataQueue::withCapacity(ZIZHAN_VTPV_DATA_QUEUE_BYTES);
-            fQueue = q.detach();
+            fQueue = unwrapOsPtr(IOSharedDataQueue::withCapacity(ZIZHAN_VTPV_DATA_QUEUE_BYTES));
             if (!fQueue) {
                 IOLockUnlock(fQueueLock);
                 return false;

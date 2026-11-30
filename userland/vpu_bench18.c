@@ -26,9 +26,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include "ZizhanVpuServiceProto.h"
+
+#define ZIZHAN_VPU_SELFTEST_LOCK_PATH "/tmp/zizhan-vpu-selftest.lock"
+#define ZIZHAN_VT_DRIVER_MATCH_CLASS  "AppleVideoToolboxParavirtualizationDriver"
 
 extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
 
@@ -400,9 +404,31 @@ int main(int argc, char **argv) {
         }
     }
 
+    int lock_fd = -1;
     if (boot_selftest) {
         gConsoleFd = open("/dev/console", O_WRONLY | O_NOCTTY);
         sleep(8u);
+        lock_fd = open(ZIZHAN_VPU_SELFTEST_LOCK_PATH, O_CREAT | O_RDWR, 0644);
+        if (lock_fd >= 0) {
+            (void)flock(lock_fd, LOCK_EX);
+        }
+        /* When zizhan_vpu_vt=1 is active, yield boot-selftest cleanly so vt-bench18 owns the
+         * 1500 ms Step 10 autosuspend window without cross-daemon wake interference. */
+        io_service_t vt_drv = IOServiceGetMatchingService(
+            kIOMainPortDefault, IOServiceMatching(ZIZHAN_VT_DRIVER_MATCH_CLASS));
+        if (vt_drv != IO_OBJECT_NULL) {
+            IOObjectRelease(vt_drv);
+            bench_log("ZIZHAN_VPU_BENCH18: SKIP vt-driver-active class=%s (yielding boot-selftest to vt-bench18)\n",
+                      ZIZHAN_VT_DRIVER_MATCH_CLASS);
+            if (lock_fd >= 0) {
+                (void)flock(lock_fd, LOCK_UN);
+                close(lock_fd);
+            }
+            if (gConsoleFd >= 0) {
+                close(gConsoleFd);
+            }
+            return 0;
+        }
     }
     raise_jetsam_limit_mb(64u, 1);
 
@@ -410,6 +436,10 @@ int main(int argc, char **argv) {
         kIOMainPortDefault, IOServiceMatching(ZIZHAN_VPU_SERVICE_CLASS));
     if (service == IO_OBJECT_NULL) {
         bench_log("ZIZHAN_VPU_BENCH18: SKIP service-absent class=%s\n", ZIZHAN_VPU_SERVICE_CLASS);
+        if (lock_fd >= 0) {
+            (void)flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+        }
         if (gConsoleFd >= 0) {
             close(gConsoleFd);
         }
@@ -421,6 +451,10 @@ int main(int argc, char **argv) {
     IOObjectRelease(service);
     if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
         bench_log("ZIZHAN_VPU_BENCH18: FAIL IOServiceOpen kr=0x%x\n", (unsigned)kr);
+        if (lock_fd >= 0) {
+            (void)flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+        }
         if (gConsoleFd >= 0) {
             close(gConsoleFd);
         }
@@ -569,6 +603,10 @@ int main(int argc, char **argv) {
     } while (false);
 
     (void)IOServiceClose(conn);
+    if (lock_fd >= 0) {
+        (void)flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+    }
     if (gConsoleFd >= 0) {
         close(gConsoleFd);
     }

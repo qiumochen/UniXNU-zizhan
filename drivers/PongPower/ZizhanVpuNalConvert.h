@@ -569,6 +569,116 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_nal_to_annexb(ZizhanVpuNalState *st,
     return ZIZHAN_VPU_STATUS_OK;
 }
 
+/* Side-effect-free sync-sample (H.264 IDR / HEVC IRAP) detector for post-WillSleep hot recovery.
+ * Returns 1 if the access unit contains a VCL sync keyframe, 0 if non-sync VCL, or < 0 if corrupt. */
+ZIZHAN_VPU_INLINE int zizhan_vpu_nal_is_sync_au(const ZizhanVpuNalState *st,
+                                                const uint8_t *src,
+                                                size_t src_len) {
+    if (!st || !st->configured || !src || src_len == 0u) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    if (st->nal_format == ZIZHAN_VPU_NAL_FMT_ANNEXB) {
+        if (src_len < 4u) {
+            return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+        }
+        int has_vcl = 0;
+        int is_key = 0;
+        size_t i = 0u;
+        const size_t min_hdr = (st->codec == ZIZHAN_VPU_CODEC_HEVC) ? 2u : 1u;
+        while (i < src_len) {
+            size_t sc_len = 0u;
+            if (src_len - i >= 4u &&
+                src[i] == 0x00u && src[i + 1u] == 0x00u &&
+                src[i + 2u] == 0x00u && src[i + 3u] == 0x01u) {
+                sc_len = 4u;
+            } else if (src_len - i >= 3u &&
+                       src[i] == 0x00u && src[i + 1u] == 0x00u && src[i + 2u] == 0x01u) {
+                sc_len = 3u;
+            } else {
+                return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+            }
+            const size_t nal_start = i + sc_len;
+            size_t j = nal_start;
+            while (j < src_len) {
+                if (src_len - j >= 4u &&
+                    src[j] == 0x00u && src[j + 1u] == 0x00u &&
+                    src[j + 2u] == 0x00u && src[j + 3u] == 0x01u) {
+                    break;
+                }
+                if (src_len - j >= 3u &&
+                    src[j] == 0x00u && src[j + 1u] == 0x00u && src[j + 2u] == 0x01u) {
+                    break;
+                }
+                ++j;
+            }
+            if (j - nal_start < min_hdr) {
+                return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+            }
+            const uint8_t hdr0 = src[nal_start];
+            if ((hdr0 & 0x80u) != 0u) {
+                return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+            }
+            if (st->codec == ZIZHAN_VPU_CODEC_H264) {
+                if (zizhan_vpu_h264_nal_is_vcl(hdr0)) {
+                    has_vcl = 1;
+                }
+                if (zizhan_vpu_h264_nal_is_vcl_key(hdr0)) {
+                    is_key = 1;
+                }
+            } else {
+                if (zizhan_vpu_hevc_nal_is_vcl(hdr0)) {
+                    has_vcl = 1;
+                }
+                if (zizhan_vpu_hevc_nal_is_vcl_key(hdr0)) {
+                    is_key = 1;
+                }
+            }
+            i = j;
+        }
+        return has_vcl ? is_key : ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+    }
+
+    const uint32_t lw = st->nal_length_bytes;
+    if (lw != 1u && lw != 2u && lw != 4u) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    const size_t min_hdr = (st->codec == ZIZHAN_VPU_CODEC_HEVC) ? 2u : 1u;
+    size_t pos = 0u;
+    int has_vcl = 0;
+    int is_key = 0;
+    while (pos < src_len) {
+        if (src_len - pos < (size_t)lw) {
+            return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+        }
+        const uint32_t nal_len = zizhan_vpu_be_len_get(src + pos, lw);
+        pos += lw;
+        if (nal_len < min_hdr || src_len - pos < (size_t)nal_len) {
+            return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+        }
+        const uint8_t hdr0 = src[pos];
+        if ((hdr0 & 0x80u) != 0u) {
+            return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+        }
+        if (st->codec == ZIZHAN_VPU_CODEC_H264) {
+            if (zizhan_vpu_h264_nal_is_vcl(hdr0)) {
+                has_vcl = 1;
+            }
+            if (zizhan_vpu_h264_nal_is_vcl_key(hdr0)) {
+                is_key = 1;
+            }
+        } else {
+            if (zizhan_vpu_hevc_nal_is_vcl(hdr0)) {
+                has_vcl = 1;
+            }
+            if (zizhan_vpu_hevc_nal_is_vcl_key(hdr0)) {
+                is_key = 1;
+            }
+        }
+        pos += nal_len;
+    }
+    return has_vcl ? is_key : ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+}
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

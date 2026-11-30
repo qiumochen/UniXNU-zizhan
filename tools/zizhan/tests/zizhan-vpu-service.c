@@ -462,6 +462,10 @@ typedef struct {
     uint32_t reorder_count;
     uint32_t frames_decoded_hw;
     uint32_t drain_cmd_count;
+    uint32_t drain_paused_ports; /* [P1-2] bit0=BS, bit1=RAW paused after DRAIN_LAST until RESUME(DRAIN) */
+    uint32_t resume_drain_bs_count;
+    uint32_t resume_drain_raw_count;
+    uint32_t delay_first_frame_polls;
 
     /* [P0-1], [P0-2] & [P2-1] Observable hooks */
     uint32_t clean_poc_calls;
@@ -590,10 +594,21 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_START,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
             } else if (pkt_type == ZIZHAN_HFI_CMD_RESUME) {
+                const uint32_t pay_info = zizhan_vpu_le32_get(p + 0x0cu);
+                if (pay_info == ZIZHAN_HFI_PAYLOAD_U32 && pkt_sz >= 36u &&
+                    zizhan_vpu_le32_get(p + 32u) == ZIZHAN_HFI_CMD_DRAIN) {
+                    if (pkt_port == ZIZHAN_HFI_PORT_BITSTREAM) {
+                        fw->drain_paused_ports &= ~1u;
+                        fw->resume_drain_bs_count++;
+                    } else if (pkt_port == ZIZHAN_HFI_PORT_RAW) {
+                        fw->drain_paused_ports &= ~2u;
+                        fw->resume_drain_raw_count++;
+                    }
+                }
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_RESUME,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
                 /* After RESUME, process any frame held during IPSC */
-                while (fw->reorder_count > 0u && fw->decode_order) {
+                while (fw->reorder_count > 0u && fw->decode_order && fw->delay_first_frame_polls == 0u) {
                     mock_fw_emit_frame(fw, fw->reorder_q[0].tag,
                                        fw->reorder_q[0].y, fw->reorder_q[0].u, fw->reorder_q[0].v,
                                        fw->reorder_q[0].is_idr);
@@ -605,8 +620,10 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
             } else if (pkt_type == ZIZHAN_HFI_CMD_STOP) {
                 if (pkt_port == ZIZHAN_HFI_PORT_RAW) {
                     fw->free_raw_count = 0u;
+                    fw->drain_paused_ports &= ~2u;
                 } else if (pkt_port == ZIZHAN_HFI_PORT_BITSTREAM) {
                     fw->reorder_count = 0u;
+                    fw->drain_paused_ports &= ~1u;
                 }
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_STOP,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
@@ -623,6 +640,7 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                                        fw->reorder_q[k].is_idr);
                 }
                 fw->reorder_count = 0u;
+                fw->drain_paused_ports = 3u; /* [P1-2] Both ports pause until HFI_CMD_RESUME(DRAIN)! */
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_INFO_FLAG_DRAIN_LAST,
                                  ZIZHAN_HFI_FW_FLAGS_INFORMATION, ZIZHAN_HFI_PAYLOAD_NONE,
                                  ZIZHAN_HFI_PORT_RAW, NULL, 0u);
@@ -655,6 +673,8 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                     assert(fw->free_raw_count < ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS);
                     fw->free_raw_slots[fw->free_raw_count++] = b.index;
                 } else if (b.type == ZIZHAN_HFI_BUFFER_BITSTREAM && !rel) {
+                    /* [P1-2] Firmware rejects new BITSTREAM buffers if DRAIN was not resumed! */
+                    assert(fw->drain_paused_ports == 0u);
                     /* [P0-1] Verify clean_poc was ALREADY called on this exact input slot & length BEFORE HFI_CMD_BUFFER! */
                     const uint8_t *bs = fw->in_ring + fw->ly->input_slots[b.index].backing_offset;
                     assert(fw->clean_poc_calls == fw->frames_decoded_hw + 1u);
@@ -741,8 +761,22 @@ static void mock_vidc_write32(void *c, uint32_t off, uint32_t val) {
 }
 
 static void mock_vidc_delay(void *c, uint32_t us) {
-    (void)c;
+    MockIris2Fw *fw = (MockIris2Fw *)c;
     (void)us;
+    if (fw && fw->delay_first_frame_polls > 0u) {
+        fw->delay_first_frame_polls--;
+        if (fw->delay_first_frame_polls == 0u) {
+            while (fw->reorder_count > 0u && fw->decode_order) {
+                mock_fw_emit_frame(fw, fw->reorder_q[0].tag,
+                                   fw->reorder_q[0].y, fw->reorder_q[0].u, fw->reorder_q[0].v,
+                                   fw->reorder_q[0].is_idr);
+                for (uint32_t k = 1u; k < fw->reorder_count; ++k) {
+                    fw->reorder_q[k - 1u] = fw->reorder_q[k];
+                }
+                fw->reorder_count--;
+            }
+        }
+    }
 }
 
 static void mock_clean_poc(void *c, const volatile void *va, size_t len) {
@@ -910,6 +944,64 @@ static void test_multiframe_dynamic_ipsc_and_pm(void) {
     }
     assert(popped_one_by_one == 2u && got_display + popped_one_by_one == 4u);
     assert(fw->drain_cmd_count == drains_before_display + 1u); /* [P1-2] Exactly 1 HFI_CMD_DRAIN! */
+    assert(fw->drain_paused_ports == 0u);
+    assert(fw->resume_drain_bs_count == 1u && fw->resume_drain_raw_count == 1u);
+
+    /* [P1-2] Verify dfin / Flush(DRAIN) -> continued dfrm / DecodeFrame succeeds without stalling! */
+    {
+        for (uint32_t f = 0u; f < 3u; ++f) {
+            const ZizhanVpuTestFrameVec *tv = &kZizhanVpuH264MultiVecs[f];
+            ZizhanVpuDecodeArgs d_in;
+            ZizhanVpuDecodeOut d_out;
+            memset(&d_in, 0, sizeof(d_in));
+            d_in.session_id = 7u;
+            d_in.flags = ZIZHAN_VPU_DEC_FLAG_SYNC_WAIT;
+            d_in.frame_id = 9200ULL + f;
+            d_in.pts_us = (int64_t)f * 33333LL;
+            d_in.bitstream_bytes = tv->avcc_bytes;
+            const int r = zizhan_vpu_multi_decode_frame(
+                ms, &d_in, tv->avcc, scratch, ZIZHAN_VPU_INPUT_SLOT_BYTES + 4096u,
+                &io, ly, fw->in_ring, fw->dec_mem,
+                shared_raw, ZIZHAN_VPU_SHARED_RAW_BYTES, &d_out);
+            assert(r == ZIZHAN_VPU_STATUS_OK || r == ZIZHAN_VPU_STATUS_NEED_MORE);
+        }
+        /* Now run incremental dfin (zizhan_vpu_multi_drain_step) and then feed another frame! */
+        for (uint32_t step = 0u; step < 8u; ++step) {
+            ZizhanVpuDecodeOut d_out;
+            int done = 0;
+            assert(zizhan_vpu_multi_drain_step(
+                       ms, &io, ly, fw->dec_mem, shared_raw, ZIZHAN_VPU_SHARED_RAW_BYTES,
+                       200u, &d_out, &done) == ZIZHAN_VPU_STATUS_OK);
+            if (done) {
+                break;
+            }
+        }
+        assert(fw->drain_paused_ports == 0u);
+        assert(fw->resume_drain_bs_count == 2u && fw->resume_drain_raw_count == 2u);
+
+        /* Feed post-dfin frame in DECODE_ORDER with 6-poll slow IDR -> 0 premature DRAIN! */
+        fw->decode_order = 1;
+        ms->output_order = ZIZHAN_VPU_ORDER_DECODE;
+        fw->delay_first_frame_polls = 6u;
+        const uint32_t drains_before_slow = fw->drain_cmd_count;
+        const ZizhanVpuTestFrameVec *tv0 = &kZizhanVpuH264MultiVecs[0];
+        ZizhanVpuDecodeArgs d_in;
+        ZizhanVpuDecodeOut d_out;
+        memset(&d_in, 0, sizeof(d_in));
+        d_in.session_id = 7u;
+        d_in.flags = ZIZHAN_VPU_DEC_FLAG_SYNC_WAIT;
+        d_in.frame_id = 9400ULL;
+        d_in.pts_us = 123456LL;
+        d_in.bitstream_bytes = tv0->avcc_bytes;
+        assert(zizhan_vpu_multi_decode_frame(
+                   ms, &d_in, tv0->avcc, scratch, ZIZHAN_VPU_INPUT_SLOT_BYTES + 4096u,
+                   &io, ly, fw->in_ring, fw->dec_mem,
+                   shared_raw, ZIZHAN_VPU_SHARED_RAW_BYTES, &d_out) == ZIZHAN_VPU_STATUS_OK);
+        assert((d_out.out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u);
+        assert(fw->drain_cmd_count == drains_before_slow); /* 0 premature poll>=4 DRAIN! */
+        fw->decode_order = 0;
+        ms->output_order = ZIZHAN_VPU_ORDER_DISPLAY;
+    }
 
     /* [P2-1] WillSleep fast abort during active DecodeFrame wait returns ZIZHAN_VPU_STATUS_ERR_SLEEPING immediately */
     fw->sleep_in_progress_flag = 1;
@@ -996,11 +1088,221 @@ static void test_multiframe_dynamic_ipsc_and_pm(void) {
     free(ly);
 }
 
+/* [P1-1] Verify 1920x1080 HEVC uses CTB 32-pixel alignment (1920x1088 <= ZIZHAN_VPU_MAX_HEIGHT) */
+static void test_hevc_1080p_ctb32_alignment(void) {
+    ZizhanVpuMultiLayout *ly = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly));
+    ZizhanVpuMultiSession *ms = (ZizhanVpuMultiSession *)calloc(1u, sizeof(*ms));
+    MockIris2Fw *fw = (MockIris2Fw *)calloc(1u, sizeof(*fw));
+    ZizhanVpuConfigArgs *cfg = (ZizhanVpuConfigArgs *)calloc(1u, sizeof(*cfg));
+    assert(ly && ms && fw && cfg);
+
+    assert(zizhan_vpu_multi_layout_init_codec(
+               ly, 0u, ZIZHAN_VPU_CODEC_HEVC, 1920u, 1080u, 8u) == 0);
+    assert(zizhan_vpu_multi_layout_valid(ly) == 1);
+    assert(ly->max_coded_width == 1920u && ly->max_coded_height == 1088u);
+
+    /* Non-128-multiple width e.g. 854x480 HEVC: CTB-32 aligns to 864x480 -> max 896x480 */
+    ZizhanVpuMultiLayout *ly_sub = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly_sub));
+    assert(ly_sub != NULL);
+    assert(zizhan_vpu_multi_layout_init_codec(
+               ly_sub, 1u, ZIZHAN_VPU_CODEC_HEVC, 854u, 480u, 8u) == 0);
+    assert(ly_sub->max_coded_width == 896u && ly_sub->max_coded_height == 480u);
+    free(ly_sub);
+
+    fw->uc_mem = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
+    fw->dec_mem = (uint8_t *)calloc(1u, ly->decode_backing_bytes);
+    assert(fw->uc_mem && fw->dec_mem);
+    fw->ly = ly;
+    fw->fw_hdr_id = 1u;
+    fw->fw_pkt_id = 1u;
+    zizhan_vpu_queues_init(fw->uc_mem, ZIZHAN_VPU_IOVA_BASE,
+                           (volatile uint32_t *)(uintptr_t)(fw->uc_mem + ZIZHAN_IRIS_SFR_OFFSET));
+
+    uint32_t hdr_id = 1u;
+    uint32_t pkt_id = 1u;
+    ZizhanVpuMultiIo io;
+    memset(&io, 0, sizeof(io));
+    io.uc_va = fw->uc_mem;
+    io.io_header_id = &hdr_id;
+    io.io_packet_id = &pkt_id;
+    io.vidc_io.context = fw;
+    io.vidc_io.read32 = mock_vidc_read32;
+    io.vidc_io.write32 = mock_vidc_write32;
+    io.vidc_io.delay_us = mock_vidc_delay;
+    io.poll_pause_us = mock_vidc_delay;
+    io.cmd_poll_limit = 16u;
+
+    assert(zizhan_vpu_multi_open(
+               ms, 44u, ZIZHAN_VPU_CODEC_HEVC, 1920u, 1080u,
+               ZIZHAN_VPU_OPEN_FLAG_DECODE_ORDER, &io, ly) == ZIZHAN_VPU_STATUS_OK);
+    assert(ms->hfi.src_width == 1920u && ms->hfi.src_height == 1088u);
+
+    cfg->abi_version = ZIZHAN_VPU_ABI_VERSION;
+    cfg->session_id = 44u;
+    cfg->nal_format = ZIZHAN_VPU_NAL_FMT_HVCC;
+    cfg->pixel_format = ZIZHAN_VPU_PIXFMT_NV12_VIDEO;
+    cfg->output_order = ZIZHAN_VPU_ORDER_DECODE;
+    cfg->width = 1920u;
+    cfg->height = 1080u;
+    cfg->extradata_bytes = sizeof(kZizhanVpuSampleHvcC);
+    memcpy(cfg->extradata, kZizhanVpuSampleHvcC, sizeof(kZizhanVpuSampleHvcC));
+    assert(zizhan_vpu_multi_configure(ms, cfg, &io, ly, fw->dec_mem, NULL) == ZIZHAN_VPU_STATUS_OK);
+    assert(ms->hfi.src_width == 1920u && ms->hfi.src_height == 1088u);
+    assert(fw->reg_bank_sz[0][0] == zizhan_vpu_h265d_bin_size(1920u, 1088u, ZIZHAN_VPU_VPP_PIPES));
+    assert(fw->reg_bank_sz[0][1] == zizhan_vpu_h265d_comv_size(1920u, 1088u, ZIZHAN_VPU_DEC_MIN_OUTPUT_COUNT));
+
+    /* Verify SETTINGS_CHANGE accepts both 32-aligned 1920x1088 AND 8-aligned 1920x1080 from FW */
+    fw->open_sid = 44u;
+    mock_fw_emit_ipsc(fw, 1920u, 1088u, 8u);
+    assert(zizhan_vpu_multi_poll(&io, ly, ms) == ZIZHAN_VPU_DEC_OK);
+    assert(ms->hfi.ipsc_received == 1 && ms->hfi.src_height == 1088u);
+    ms->hfi.ipsc_received = 0;
+    mock_fw_emit_ipsc(fw, 1920u, 1080u, 8u);
+    assert(zizhan_vpu_multi_poll(&io, ly, ms) == ZIZHAN_VPU_DEC_OK);
+    assert(ms->hfi.ipsc_received == 1 && ms->hfi.src_height == 1080u && ms->hfi.dst_height == 1088u);
+
+    free(fw->dec_mem);
+    free(fw->uc_mem);
+    free(cfg);
+    free(fw);
+    free(ms);
+    free(ly);
+}
+
+/* [P1-2] Dual-session shared ZIZHAN_IRIS_MSG_Q demux test: interleaved OPEN/BUFFER/CLOSE responses
+ * for session A (101) and session B (202) never drop each other's packets, and hdr_sid==0 broadcasts! */
+typedef struct {
+    volatile uint8_t *uc_va;
+    uint8_t scratch[ZIZHAN_IRIS_CORE_PKT_SIZE];
+    ZizhanVpuMultiSession *sessions[2];
+    const ZizhanVpuMultiLayout *layouts[2];
+} DualDispatchCtx;
+
+static int dual_dispatch_cb(void *ctx) {
+    DualDispatchCtx *d = (DualDispatchCtx *)ctx;
+    return zizhan_vpu_multi_dispatch_msg_queue(
+        d->uc_va, d->scratch, (uint32_t)sizeof(d->scratch), d->sessions, d->layouts, 2u);
+}
+
+static uint32_t noop_r32(void *c, uint32_t off) {
+    (void)c;
+    (void)off;
+    return 0u;
+}
+
+static void noop_w32(void *c, uint32_t off, uint32_t val) {
+    (void)c;
+    (void)off;
+    (void)val;
+}
+
+static void test_dual_session_interleaved_msg_q_routing(void) {
+    ZizhanVpuMultiLayout *ly_a = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly_a));
+    ZizhanVpuMultiLayout *ly_b = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly_b));
+    ZizhanVpuMultiSession *ms_a = (ZizhanVpuMultiSession *)calloc(1u, sizeof(*ms_a));
+    ZizhanVpuMultiSession *ms_b = (ZizhanVpuMultiSession *)calloc(1u, sizeof(*ms_b));
+    uint8_t *uc_mem = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
+    DualDispatchCtx *dctx = (DualDispatchCtx *)calloc(1u, sizeof(*dctx));
+    assert(ly_a && ly_b && ms_a && ms_b && uc_mem && dctx);
+
+    assert(zizhan_vpu_multi_layout_init(ly_a, 0u, 128u, 128u, 8u) == 0);
+    assert(zizhan_vpu_multi_layout_init(ly_b, 1u, 128u, 128u, 8u) == 0);
+    zizhan_vpu_queues_init(uc_mem, ZIZHAN_VPU_IOVA_BASE,
+                           (volatile uint32_t *)(uintptr_t)(uc_mem + ZIZHAN_IRIS_SFR_OFFSET));
+
+    ms_a->hfi.session_id = 101u;
+    ms_a->hfi.session_opened = 1;
+    ms_a->hfi.dst_width = 128u;
+    ms_a->hfi.dst_height = 128u;
+    ms_a->hfi.crop_width = 128u;
+    ms_a->hfi.crop_height = 128u;
+    ms_a->raw_slot_in_fw[0] = 1u;
+
+    ms_b->hfi.session_id = 202u;
+    ms_b->hfi.session_opened = 1;
+    ms_b->hfi.dst_width = 128u;
+    ms_b->hfi.dst_height = 128u;
+    ms_b->hfi.crop_width = 128u;
+    ms_b->hfi.crop_height = 128u;
+    ms_b->raw_slot_in_fw[0] = 1u;
+
+    dctx->uc_va = uc_mem;
+    dctx->sessions[0] = ms_a;
+    dctx->sessions[1] = ms_b;
+    dctx->layouts[0] = ly_a;
+    dctx->layouts[1] = ly_b;
+
+    uint32_t host_hdr = 1u;
+    uint32_t host_pkt = 1u;
+    ZizhanVpuMultiIo io;
+    memset(&io, 0, sizeof(io));
+    io.uc_va = uc_mem;
+    io.io_header_id = &host_hdr;
+    io.io_packet_id = &host_pkt;
+    io.vidc_io.read32 = noop_r32;
+    io.vidc_io.write32 = noop_w32;
+    io.vidc_io.delay_us = mock_vidc_delay;
+    io.poll_pause_us = mock_vidc_delay;
+    io.poll_dispatch = dual_dispatch_cb;
+    io.dispatch_ctx = dctx;
+    io.cmd_poll_limit = 8u;
+
+    MockIris2Fw push_helper;
+    memset(&push_helper, 0, sizeof(push_helper));
+    push_helper.uc_mem = uc_mem;
+    push_helper.fw_hdr_id = 1u;
+    push_helper.fw_pkt_id = 1u;
+
+    /* Enqueue Session B's OPEN, RAW BUFFER, and CLOSE acks BEFORE Session A's OPEN ack! */
+    mock_fw_push_msg(&push_helper, 202u, ZIZHAN_HFI_CMD_OPEN,
+                     ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, 0u, NULL, 0u);
+    struct zizhan_hfi_buffer rb_b;
+    memset(&rb_b, 0, sizeof(rb_b));
+    rb_b.type = ZIZHAN_HFI_BUFFER_RAW;
+    rb_b.index = 0u;
+    rb_b.base_address = ly_b->raw[0].iova;
+    rb_b.buffer_size = 24576u;
+    rb_b.data_size = 24576u;
+    rb_b.timestamp = 777ULL;
+    uint8_t raw64[64];
+    zizhan_vpu_hfi_encode_buffer(raw64, &rb_b);
+    mock_fw_push_msg(&push_helper, 202u, ZIZHAN_HFI_CMD_BUFFER,
+                     ZIZHAN_HFI_FW_FLAGS_INFORMATION, ZIZHAN_HFI_PAYLOAD_STRUCTURE,
+                     ZIZHAN_HFI_PORT_RAW, raw64, 64u);
+    mock_fw_push_msg(&push_helper, 101u, ZIZHAN_HFI_CMD_OPEN,
+                     ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, 0u, NULL, 0u);
+    mock_fw_push_msg(&push_helper, 202u, ZIZHAN_HFI_CMD_CLOSE,
+                     ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, 0u, NULL, 0u);
+
+    /* Session A polls -> MUST deliver all of Session B's messages into ms_b without dropping! */
+    assert(zizhan_vpu_multi_poll(&io, ly_a, ms_a) == ZIZHAN_VPU_DEC_OK);
+    assert(ms_a->hfi.open_acked == 1);
+    assert(ms_b->hfi.open_acked == 1);
+    assert(ms_b->ready_count == 1u && ms_b->ready_fifo[0].hw_tag == 777ULL);
+    assert(ms_b->hfi.session_closed == 1);
+
+    /* Broadcast hdr_sid == 0 SYSTEM_ERROR -> MUST mark sys_error on BOTH sessions! */
+    mock_fw_push_msg(&push_helper, 0u, ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT,
+                     ZIZHAN_HFI_FW_FLAGS_SYSTEM_ERROR, ZIZHAN_HFI_PAYLOAD_NONE, 0u, NULL, 0u);
+    assert(zizhan_vpu_multi_poll(&io, ly_a, ms_a) == ZIZHAN_VPU_DEC_ERR_SYS_ERR);
+    assert(ms_a->hfi.sys_error == 1 && ms_b->hfi.sys_error == 1);
+    assert(zizhan_vpu_multi_poll(&io, ly_b, ms_b) == ZIZHAN_VPU_DEC_ERR_SYS_ERR);
+
+    free(dctx);
+    free(uc_mem);
+    free(ms_b);
+    free(ms_a);
+    free(ly_b);
+    free(ly_a);
+}
+
 int main(void) {
     test_abi_and_budget_gates();
     test_nal_converter();
     test_smmu_live_and_quarantine();
     test_multiframe_dynamic_ipsc_and_pm();
+    test_hevc_1080p_ctb32_alignment();
+    test_dual_session_interleaved_msg_q_routing();
     puts("PASS zizhan-vpu-service");
     return 0;
 }

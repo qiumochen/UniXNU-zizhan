@@ -92,7 +92,7 @@
    - 在精简云端 CI 配置（`pong_ipados18_ci_defconfig`，未开启 `CONFIG_XNU_PONG_POWER`）下不参与编译或提供零依赖内联空桩，确保双 defconfig 100% 干净链接。
 2. **双服务发布与启动参数门控**：
    - **`ZizhanVpuService`**（`IOService` 类名与匹配名均为 `"ZizhanVpuService"`，客户端 `ZizhanVpuUserClient`）：由 `zizhan_vpu_service=1` 启用（后续在 `ZizhanDailyProfile.h` 验收达标后转默认开启，`zizhan_vpu_service=0` 一键关闭）。当检测到一次性自检 `zizhan_vpu_probe=2/3/4` 正在运行时，等待自检完成 Step 10 下电后再对外接受 `OpenSession`。
-   - **`ZizhanVtParavirtDriver`**（`IOService` 类名与匹配名严格为 `"AppleVideoToolboxParavirtualizationDriver"`，客户端 `AppleVideoToolboxParavirtualizationUserClient`）：由 `zizhan_vt_vpu=1` 启用，内部持有 `ZizhanVpuService*` 直接指针。
+   - **`ZizhanVtParavirtDriver`**（`IOService` 类名与匹配名严格为 `"AppleVideoToolboxParavirtualizationDriver"`，客户端 `AppleVideoToolboxParavirtualizationUserClient`）：由 `zizhan_vpu_vt=1` 启用，内部持有 `ZizhanVpuService*` 直接指针。
 3. **沙盒（`MiniSandbox` / `Sandbox.kext`）放行真值**：
    - 核查本仓 `patches/xnu-ipados18/0001-pong-darwin24.patch`（`kern_minimac.c:2936` 与 `IOUserClient.cpp:4609-4660`）：
      - `AppleVideoToolboxParavirtualizationDriver` 是 Apple 系统媒体沙盒（`mediaserverd`、`VTDecoderXPCService`、`com.apple.WebKit.GPU` 及应用容器 profile）原生放行的标准虚拟化解码驱动类名，**无需任何 XNU / Sandbox 补丁**；
@@ -307,7 +307,7 @@ stateDiagram-v2
 ### 4.2 Step 2（`VPU-03b-2`）：`AppleVideoToolboxParavirtualizationDriver` + `MiniIOSurface` 零拷贝标准 API 闭环
 
 - **范围与交付物**：
-  - 协议与宿主桥接层：`drivers/PongPower/ZizhanVtWire.h`、`ZizhanVtParavirt.{h,cpp}`、`ZizhanVtHost.{h,cpp}`（兼容 `22H374` `,ver = 4`，直连 `ZizhanVpuService` 与 `MiniIOSurfaceCopy` 零拷贝 + 非对齐 Bounce-Copy 兜底，受 `zizhan_vt_vpu=1` 门控）；
+  - 协议与宿主桥接层：`drivers/PongPower/ZizhanVtWire.h`、`ZizhanVtParavirt.{h,cpp}`、`ZizhanVtHost.{h,cpp}`（兼容 `22H374` `,ver = 4`，直连 `ZizhanVpuService` 与 `MiniIOSurfaceCopy` 零拷贝 + 非对齐 Bounce-Copy 兜底，受 `zizhan_vpu_vt=1` 门控）；
   - 主机门禁测试：`tools/zizhan/tests/zizhan-vt-wire.{c,py}`（覆盖 `bplist00` 编解码、`'vtpv'` `,ver=4` 全消息回环、超长消息分片与畸形 FigAtom 模糊测试）；
   - 用户态标准 API 验证：`vpu-bench18 --vt` 与 `ZizhanCompatSuite` 新增标准 `VTDecompressionSessionCreate` + `VTDecompressionSessionDecodeFrame` 测试项（零私有符号调用）。
 - **真机无人值守验收判据（`PASS` 标准）**：

@@ -638,6 +638,7 @@ struct VpuHwRuntime {
     char fwVersion[128];
     uint8_t cmdScratch[384];
     uint8_t msgScratch[ZIZHAN_IRIS_CORE_PKT_SIZE];
+    uint8_t dispatchScratch[ZIZHAN_IRIS_CORE_PKT_SIZE];
     uint8_t bounce[kFwBounceBytes];
 };
 
@@ -1875,6 +1876,28 @@ static int powerOnHardwareLocked() {
     return err;
 }
 
+static int serviceDispatchMsgQueueLocked(void *ctx) {
+    auto *hw = static_cast<VpuHwRuntime *>(ctx);
+    if (!hw || !hw->queueBuf.va) {
+        return ZIZHAN_VPU_DEC_ERR_ARG;
+    }
+    ZizhanVpuMultiSession *sessions[ZIZHAN_VPU_MAX_HW_SESSIONS] = {};
+    const ZizhanVpuMultiLayout *layouts[ZIZHAN_VPU_MAX_HW_SESSIONS] = {};
+    for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
+        if (gSessions[i] && gSessions[i]->inUse) {
+            sessions[i] = &gSessions[i]->multi;
+            layouts[i] = &gSessions[i]->layout;
+        }
+    }
+    return zizhan_vpu_multi_dispatch_msg_queue(
+        reinterpret_cast<volatile uint8_t *>(hw->queueBuf.va),
+        hw->dispatchScratch,
+        static_cast<uint32_t>(sizeof(hw->dispatchScratch)),
+        sessions,
+        layouts,
+        ZIZHAN_VPU_MAX_HW_SESSIONS);
+}
+
 static void fillMultiIoLocked(VpuHwRuntime *hw, ZizhanVpuMultiIo *io, bool forSleepPreempt = false) {
     io->uc_va = reinterpret_cast<volatile uint8_t *>(hw->queueBuf.va);
     io->io_header_id = &hw->hfiHeaderId;
@@ -1887,6 +1910,8 @@ static void fillMultiIoLocked(VpuHwRuntime *hw, ZizhanVpuMultiIo *io, bool forSl
     io->watchdog_fired = watchdogFiredCb;
     io->sleep_in_progress = forSleepPreempt ? sleepPreemptExpiredCb : sleepInProgressUserCb;
     io->status_ctx = hw;
+    io->poll_dispatch = serviceDispatchMsgQueueLocked;
+    io->dispatch_ctx = hw;
     io->cmd_poll_limit = (forSleepPreempt || zizhan_sleep_in_progress() != 0)
                              ? kSleepCmdPollLimit
                              : kCmdPollLimit;
@@ -2622,6 +2647,13 @@ public:
                 IOLockUnlock(gVpuLock);
                 return statusToIoReturn(src);
             }
+            if (zcStaged == 0 && slot->multi.zero_copy_mode != 0) {
+                ZizhanVpuMultiIo fbIo{};
+                fillMultiIoLocked(gHw, &fbIo);
+                (void)zizhan_vpu_multi_disable_zero_copy(
+                    &slot->multi, &fbIo, &slot->layout,
+                    reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va));
+            }
         }
 
         const uint64_t t0 = nowUs();
@@ -2946,6 +2978,48 @@ extern "C" int zizhan_vpu_kern_stage_iosurface(void *owner_tag,
     return rc;
 }
 
+extern "C" int zizhan_vpu_kern_disable_zero_copy(void *owner_tag, uint32_t session_id) {
+    if (!gVpuLock) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    IOLockLock(gVpuLock);
+    VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
+    if (!slot || !gHw || !gHw->hfiInitialized) {
+        IOLockUnlock(gVpuLock);
+        return slot ? ZIZHAN_VPU_STATUS_ERR_BAD_STATE : ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
+    }
+    ZizhanVpuMultiIo io{};
+    fillMultiIoLocked(gHw, &io);
+    const int rc = zizhan_vpu_multi_disable_zero_copy(
+        &slot->multi, &io, &slot->layout,
+        reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va));
+    IOLockUnlock(gVpuLock);
+    return rc;
+}
+
+extern "C" uint32_t zizhan_vpu_kern_pop_aborted_zc_sids(void *owner_tag,
+                                                        uint32_t session_id,
+                                                        uint32_t *out_sids,
+                                                        uint32_t max_sids) {
+    if (!gVpuLock || !out_sids || max_sids == 0u) {
+        return 0u;
+    }
+    IOLockLock(gVpuLock);
+    VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
+    uint32_t popped = 0u;
+    if (slot) {
+        while (popped < max_sids && slot->multi.aborted_zc_count > 0u) {
+            out_sids[popped++] = slot->multi.aborted_zc_sids[0];
+            for (uint32_t k = 1u; k < slot->multi.aborted_zc_count; ++k) {
+                slot->multi.aborted_zc_sids[k - 1u] = slot->multi.aborted_zc_sids[k];
+            }
+            slot->multi.aborted_zc_count--;
+        }
+    }
+    IOLockUnlock(gVpuLock);
+    return popped;
+}
+
 extern "C" int zizhan_vpu_kern_decode_bitstream(void *owner_tag,
                                                 uint32_t session_id,
                                                 uint32_t flags,
@@ -3124,6 +3198,10 @@ extern "C" void zizhan_vpu_sleep_preempt(void) {
         __atomic_store_n(&gSleepBusy, 0u, __ATOMIC_RELEASE);
     }
     IOLockUnlock(gVpuLock);
+
+    /* [P1-3] Notify active VideoToolbox paravirt sessions strictly outside gVpuLock so they
+     * immediately return prefetched CVPixelBufferPool surfaces via Dfub and arm IDR hot reopen. */
+    zizhan_vpu_vt_on_sleep_preempt();
 }
 
 extern "C" void zizhan_vpu_sleep_wake(void) {

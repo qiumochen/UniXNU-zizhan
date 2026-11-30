@@ -4,7 +4,7 @@
 # Cross-compiles userland/vt_bench18.c for arm64 iOS 18 (4K ad-hoc codesigned
 # with com.apple.videotoolbox.decode-in-process entitlement) into /pong/vt-bench18,
 # and optionally wires an opt-in LaunchDaemon entry when SNIPPET_VT_AUTORUN=1 is
-# passed (declaring POSIXSpawnType=Interactive and JetsamMemoryLimit=65536 KiB so
+# passed (declaring POSIXSpawnType=Interactive and JetsamMemoryLimit=131072 KiB (128 MiB) so
 # 22H374's default 6 MB InactiveHard Jetsam cap never kills vt-bench18; still a
 # clean SKIP no-op whenever kernel boot-arg zizhan_vpu_vt=1 is not enabled).
 #

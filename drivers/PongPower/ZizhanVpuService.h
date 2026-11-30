@@ -17,6 +17,7 @@ int zizhan_vpu_service_ensure_ready(void);
 int zizhan_vpu_sleep_busy(void);
 void zizhan_vpu_sleep_preempt(void);
 void zizhan_vpu_sleep_wake(void);
+void zizhan_vpu_vt_on_sleep_preempt(void);
 
 /* Internal kernel-client session hooks shared with AppleVideoToolboxParavirtualizationDriver */
 int zizhan_vpu_kern_open_session(const ZizhanVpuOpenArgs *in,
@@ -29,6 +30,11 @@ int zizhan_vpu_kern_stage_iosurface(void *owner_tag,
                                     uint32_t session_id,
                                     uint32_t iosurface_id,
                                     int *out_zero_copy_ok);
+int zizhan_vpu_kern_disable_zero_copy(void *owner_tag, uint32_t session_id);
+uint32_t zizhan_vpu_kern_pop_aborted_zc_sids(void *owner_tag,
+                                             uint32_t session_id,
+                                             uint32_t *out_sids,
+                                             uint32_t max_sids);
 int zizhan_vpu_kern_decode_bitstream(void *owner_tag,
                                      uint32_t session_id,
                                      uint32_t flags,

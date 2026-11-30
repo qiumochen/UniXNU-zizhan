@@ -35,10 +35,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include "ZizhanVpuServiceProto.h"
 #include "ZizhanVtPvProto.h"
+
+#define ZIZHAN_VPU_SELFTEST_LOCK_PATH "/tmp/zizhan-vpu-selftest.lock"
 
 extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
 
@@ -242,6 +245,7 @@ static int inspect_cvpixelbuffer_nv12(CVPixelBufferRef pb,
 
 typedef struct {
     int check_h264_expect;
+    int check_hevc_expect;
     uint32_t callbacks;
     uint32_t failures;
     PixelStats first_stats;
@@ -275,6 +279,13 @@ static void vt_decode_callback(void *decompressionOutputRefCon,
         const ZizhanVpuTestFrameVec *vec = &kZizhanVpuH264MultiVecs[frame_idx % 8u];
         vrc = inspect_cvpixelbuffer_nv12(
             (CVPixelBufferRef)imageBuffer, vec->exp_y, vec->exp_u, vec->exp_v, 6u, 1, &st);
+    } else if (ctx->check_hevc_expect) {
+        /* Exact deterministic HEVC NV12 fingerprints: Au0=(82,104,152), Au1=(144,176,72) */
+        const uint8_t exp_y = ((frame_idx & 1u) == 0u) ? 0x52u : 0x90u;
+        const uint8_t exp_u = ((frame_idx & 1u) == 0u) ? 0x68u : 0xb0u;
+        const uint8_t exp_v = ((frame_idx & 1u) == 0u) ? 0x98u : 0x48u;
+        vrc = inspect_cvpixelbuffer_nv12(
+            (CVPixelBufferRef)imageBuffer, exp_y, exp_u, exp_v, 6u, 1, &st);
     } else {
         vrc = inspect_cvpixelbuffer_nv12(
             (CVPixelBufferRef)imageBuffer, 0u, 0u, 0u, 0u, 0, &st);
@@ -493,7 +504,7 @@ static int run_hevc_round(uint32_t pairs_count, uint32_t *out_decoded) {
     CFDictionaryRef spec = create_hw_decoder_spec();
     VtCallbackCtx cb_ctx;
     memset(&cb_ctx, 0, sizeof(cb_ctx));
-    cb_ctx.check_h264_expect = 0;
+    cb_ctx.check_hevc_expect = 1;
 
     VTDecompressionOutputCallbackRecord cb_rec;
     cb_rec.decompressionOutputCallback = vt_decode_callback;
@@ -559,22 +570,24 @@ static int check_4k_sw_fallback_control(void) {
     CMVideoFormatDescriptionRef fmt = NULL;
     if (CMVideoFormatDescriptionCreateFromH264ParameterSets(
             kCFAllocatorDefault, 2u, ptrs, sizes, 4, &fmt) != noErr || !fmt) {
-        return 0; /* Format helper skipped cleanly */
+        vt_log("ZIZHAN_VT_BENCH18: FAIL 4K format description creation failed\n");
+        return -1;
     }
     CFDictionaryRef spec = create_hw_decoder_spec();
     VtCallbackCtx cb_ctx;
     memset(&cb_ctx, 0, sizeof(cb_ctx));
     VTDecompressionOutputCallbackRecord cb_rec = {vt_decode_callback, &cb_ctx};
     VTDecompressionSessionRef sess = NULL;
-    int ok = 1;
     const OSStatus st = VTDecompressionSessionCreate(
         kCFAllocatorDefault, fmt, spec, NULL, &cb_rec, &sess);
-    if (st == noErr && sess != NULL) {
-        /* Must have fallen back to Apple software decoder (UsingHardware == false) */
-        if (verify_session_is_hw_accelerated(sess)) {
-            vt_log("ZIZHAN_VT_BENCH18: FAIL 4K session unexpectedly claimed hw_accel=1\n");
-            ok = 0;
-        }
+    int ok = 0;
+    if (st == noErr && sess != NULL && !verify_session_is_hw_accelerated(sess)) {
+        ok = 1;
+    } else {
+        vt_log("ZIZHAN_VT_BENCH18: FAIL 4K SW fallback st=%d sess=%p hw=%d\n",
+               (int)st, (void *)sess, sess ? verify_session_is_hw_accelerated(sess) : -1);
+    }
+    if (sess) {
         VTDecompressionSessionInvalidate(sess);
         CFRelease(sess);
     }
@@ -602,9 +615,14 @@ int main(int argc, char **argv) {
         }
     }
 
+    int lock_fd = -1;
     if (boot_selftest) {
         gConsoleFd = open("/dev/console", O_WRONLY | O_NOCTTY);
         sleep(9u);
+        lock_fd = open(ZIZHAN_VPU_SELFTEST_LOCK_PATH, O_CREAT | O_RDWR, 0644);
+        if (lock_fd >= 0) {
+            (void)flock(lock_fd, LOCK_EX);
+        }
     }
     raise_jetsam_limit_mb(128u, 1);
 
@@ -612,6 +630,10 @@ int main(int argc, char **argv) {
         kIOMainPortDefault, IOServiceMatching(ZIZHAN_VTPV_DRIVER_CLASS));
     if (vt_drv == IO_OBJECT_NULL) {
         vt_log("ZIZHAN_VT_BENCH18: SKIP driver-absent class=%s\n", ZIZHAN_VTPV_DRIVER_CLASS);
+        if (lock_fd >= 0) {
+            (void)flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+        }
         if (gConsoleFd >= 0) {
             close(gConsoleFd);
         }
@@ -623,6 +645,10 @@ int main(int argc, char **argv) {
         kIOMainPortDefault, IOServiceMatching(ZIZHAN_VPU_SERVICE_CLASS));
     if (vpu_svc == IO_OBJECT_NULL) {
         vt_log("ZIZHAN_VT_BENCH18: FAIL vpu-service-absent class=%s\n", ZIZHAN_VPU_SERVICE_CLASS);
+        if (lock_fd >= 0) {
+            (void)flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+        }
         if (gConsoleFd >= 0) {
             close(gConsoleFd);
         }
@@ -633,6 +659,10 @@ int main(int argc, char **argv) {
     IOObjectRelease(vpu_svc);
     if (okr != KERN_SUCCESS || vpu_conn == IO_OBJECT_NULL) {
         vt_log("ZIZHAN_VT_BENCH18: FAIL IOServiceOpen(ZizhanVpuService) kr=0x%x\n", (unsigned)okr);
+        if (lock_fd >= 0) {
+            (void)flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+        }
         if (gConsoleFd >= 0) {
             close(gConsoleFd);
         }
@@ -671,6 +701,13 @@ int main(int argc, char **argv) {
         /* 2. Zero-copy HEVC hardware VideoToolbox decode */
         uint32_t hevc_decoded = 0u;
         if (run_hevc_round(4u /* 8 HEVC frames */, &hevc_decoded) != 0) {
+            break;
+        }
+        ZizhanVpuStatsOut st_after_hevc;
+        if (query_vpu_stats(vpu_conn, &st_after_hevc) != 0 ||
+            st_after_hevc.zero_copy_frames <= st_after_zc.zero_copy_frames) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL HEVC zero-copy counter did not advance (%" PRIu64 " -> %" PRIu64 ")\n",
+                   st_after_zc.zero_copy_frames, st_after_hevc.zero_copy_frames);
             break;
         }
 
@@ -734,6 +771,10 @@ int main(int argc, char **argv) {
     } while (false);
 
     (void)IOServiceClose(vpu_conn);
+    if (lock_fd >= 0) {
+        (void)flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+    }
     if (gConsoleFd >= 0) {
         close(gConsoleFd);
     }

@@ -37,7 +37,7 @@ extern "C" {
 
 /* Include vt-bench18 alongside system daemons & demo apps (16-char p_comm match) */
 #define ZIZHAN_VTPV_SANDBOX_GRANT_LIST \
-    "vt-bench18,vpu-bench18,ZizhanCompatSuit,ZizhanDemoApp,mediaserverd,VTDecoderXPCServ,com.apple.WebKit"
+    "vt-bench18,vpu-bench18,ZizhanCompatSuit,ZizhanDemoApp,mediaserverd,VTDecoderXPCServ,com.apple.WebKit,mediaplaybackd,avconferenced"
 
 #define ZIZHAN_VTPV_PROTO_VER_DEFAULT       4u
 #define ZIZHAN_VTPV_PROTO_VER_MIN           4u
@@ -46,22 +46,22 @@ extern "C" {
 #define ZIZHAN_VTPV_HEADER_BYTES            48u
 #define ZIZHAN_VTPV_UUID_BYTES              16u
 #define ZIZHAN_VTPV_MAX_SEND_BYTES          (16u * 1024u * 1024u) /* 16 MiB guest -> host cap */
-#define ZIZHAN_VTPV_INIT_SEND_BYTES         16384u                /* 16 KiB initial send buffer */
+#define ZIZHAN_VTPV_INIT_SEND_BYTES         16384u                /* 0x4000 initial send buffer */
 #define ZIZHAN_VTPV_MAX_HOST_MSG_BYTES      16384u                /* 22H374 guest queue entry cap */
 #define ZIZHAN_VTPV_DATA_QUEUE_BYTES        (256u * 1024u)        /* 256 KiB IOSharedDataQueue */
-#define ZIZHAN_VTPV_MAX_SURFACES_PER_MSG    8u
+#define ZIZHAN_VTPV_MAX_SURFACES_PER_MSG    5u                    /* scalarInput[1..5] in 22H374 */
 #define ZIZHAN_VTPV_MAX_ATOM_PARAMS         32u
 #define ZIZHAN_VTPV_MAX_RECURSION_DEPTH     8u
 #define ZIZHAN_VTPV_MAX_PLIST_BYTES         65536u
 #define ZIZHAN_VTPV_MAX_PLIST_OBJECTS       256u
 
 enum ZizhanVtPvSelector {
-    ZizhanVtPvSelSetup         = 0u, /* 0 scalar in -> 3 scalars out: (status, featureFlags, sendBufCap) */
-    ZizhanVtPvSelTeardown      = 1u, /* 0 -> 0 */
-    ZizhanVtPvSelGrowSendBuf   = 2u, /* 1 scalar in (wantCap) -> 2 scalars out: (status, newSendBufCap) */
-    ZizhanVtPvSelSendMessage   = 3u, /* 2..10 scalars in (msgBytes, surfCount, surfIds...) -> 1 scalar out */
-    ZizhanVtPvSelCreateSurface = 4u, /* unused in 22H374 decode path -> kIOReturnUnsupported */
-    ZizhanVtPvSelCount         = 5u
+    ZizhanVtPvSelUpdateBuffers  = 0u, /* 1 scalar in {minSendBytes} -> 3 scalars out {sendCap, sendVA, queueVA} */
+    ZizhanVtPvSelRegisterUUID   = 1u, /* 16B struct in {uuid} -> 0 */
+    ZizhanVtPvSelDeregisterUUID = 2u, /* 16B struct in {uuid} -> 0 */
+    ZizhanVtPvSelSendMessage    = 3u, /* 6 scalars in {msgBytes, surfID[0..4]} -> 1 scalar out {hostErr} */
+    ZizhanVtPvSelQueueDrained   = 4u, /* 0 -> 0 (guest drained IOSharedDataQueue) */
+    ZizhanVtPvSelCount          = 5u
 };
 
 enum ZizhanVtPvMemoryType {
@@ -69,11 +69,14 @@ enum ZizhanVtPvMemoryType {
     kZizhanVtPvMemSendBuffer = 1u  /* Guest -> Host IOBufferMemoryDescriptor */
 };
 
-/* 'vtpv' header flags (bytes 8..11) */
+/* 'vtpv' 48B header flags (bytes 12..15 in 22H374 ReadVtpvHeader 0x192b1b29c) */
 #define ZIZHAN_VTPV_FLAG_NONE               0u
+#define ZIZHAN_VTPV_FLAG_REQUEST            1u
 #define ZIZHAN_VTPV_FLAG_HOST_REQUEST       2u
-#define ZIZHAN_VTPV_FLAG_REPLY              4u
+#define ZIZHAN_VTPV_FLAG_HOST_REPLY         4u
+#define ZIZHAN_VTPV_FLAG_REPLY              ZIZHAN_VTPV_FLAG_HOST_REPLY
 #define ZIZHAN_VTPV_FLAG_GUEST_REPLY        8u
+#define ZIZHAN_VTPV_FLAG_CONTINUATION       0x10u
 
 /* Apple VideoToolbox OSStatus error codes */
 #define ZIZHAN_VTPV_ERR_OK                  0
@@ -258,7 +261,7 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_uuid_eq(const uint8_t a[ZIZHAN_VTPV_UUID_BYTES
 }
 
 /* =========================================================================
- * 3. Selector 0..4 IOExternalMethodArguments Validator
+ * 3. Selector 0..4 IOExternalMethodArguments Validator (22H374 Verified)
  * ========================================================================= */
 
 ZIZHAN_VPU_INLINE int zizhan_vtpv_validate_selector_io(uint32_t selector,
@@ -266,33 +269,35 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_validate_selector_io(uint32_t selector,
                                                        size_t struct_in_size,
                                                        uint32_t scalar_out_count,
                                                        size_t struct_out_size) {
-    if (struct_in_size != 0u || struct_out_size != 0u) {
+    if (struct_out_size != 0u) {
         return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
     }
     switch (selector) {
-    case ZizhanVtPvSelSetup:
-        if (scalar_in_count != 0u || scalar_out_count != 3u) {
+    case ZizhanVtPvSelUpdateBuffers:
+        if (scalar_in_count != 1u || struct_in_size != 0u || scalar_out_count != 3u) {
             return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
         }
         return ZIZHAN_VPU_STATUS_OK;
-    case ZizhanVtPvSelTeardown:
-        if (scalar_in_count != 0u || scalar_out_count != 0u) {
-            return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
-        }
-        return ZIZHAN_VPU_STATUS_OK;
-    case ZizhanVtPvSelGrowSendBuf:
-        if (scalar_in_count != 1u || scalar_out_count != 2u) {
+    case ZizhanVtPvSelRegisterUUID:
+    case ZizhanVtPvSelDeregisterUUID:
+        if (scalar_in_count != 0u ||
+            struct_in_size != ZIZHAN_VTPV_UUID_BYTES ||
+            scalar_out_count != 0u) {
             return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
         }
         return ZIZHAN_VPU_STATUS_OK;
     case ZizhanVtPvSelSendMessage:
-        if (scalar_in_count < 2u ||
-            scalar_in_count > 2u + ZIZHAN_VTPV_MAX_SURFACES_PER_MSG ||
+        if (scalar_in_count != (1u + ZIZHAN_VTPV_MAX_SURFACES_PER_MSG) ||
+            struct_in_size != 0u ||
             scalar_out_count != 1u) {
             return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
         }
         return ZIZHAN_VPU_STATUS_OK;
-    case ZizhanVtPvSelCreateSurface:
+    case ZizhanVtPvSelQueueDrained:
+        if (scalar_in_count != 0u || struct_in_size != 0u || scalar_out_count != 0u) {
+            return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+        }
+        return ZIZHAN_VPU_STATUS_OK;
     default:
         return ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED;
     }
@@ -305,20 +310,16 @@ ZIZHAN_VPU_INLINE uint32_t zizhan_vtpv_negotiate_version(uint32_t guest_ver) {
     return ZIZHAN_VTPV_PROTO_VER_DEFAULT;
 }
 
-/* Computes next power-of-two send buffer size in [16 KiB, 16 MiB], or 0 if out of bounds */
+/* Computes page-aligned send buffer size in [0x4000, 16 MiB] (22H374 0x232833a0c / 0x232833ca4) */
 ZIZHAN_VPU_INLINE size_t zizhan_vtpv_round_send_capacity(uint64_t want_bytes, size_t current_cap) {
-    if (want_bytes == 0ULL || want_bytes > (uint64_t)ZIZHAN_VTPV_MAX_SEND_BYTES) {
+    if (want_bytes > (uint64_t)ZIZHAN_VTPV_MAX_SEND_BYTES) {
         return 0u;
     }
-    size_t cap = (current_cap >= ZIZHAN_VTPV_INIT_SEND_BYTES)
-                     ? current_cap
-                     : ZIZHAN_VTPV_INIT_SEND_BYTES;
-    while (cap < (size_t)want_bytes) {
-        if (cap > ZIZHAN_VTPV_MAX_SEND_BYTES / 2u) {
-            cap = ZIZHAN_VTPV_MAX_SEND_BYTES;
-            break;
-        }
-        cap <<= 1;
+    size_t cap = (want_bytes <= (uint64_t)ZIZHAN_VTPV_INIT_SEND_BYTES)
+                     ? (size_t)ZIZHAN_VTPV_INIT_SEND_BYTES
+                     : (((size_t)want_bytes + 4095u) & ~(size_t)4095u);
+    if (cap < current_cap) {
+        cap = current_cap;
     }
     return cap;
 }
@@ -821,21 +822,21 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_message(const uint8_t *buf,
         return -1;
     }
     zizhan_vpu_mem_zero_local(out, sizeof(*out));
-    const uint32_t msg_sz = zizhan_vtpv_be32_get(buf + 0u);
+    const uint32_t hdr_sz = zizhan_vtpv_be32_get(buf + 0u);
     const uint32_t magic = zizhan_vtpv_be32_get(buf + 4u);
-    if (magic != ZIZHAN_VTPV_CC_VTPV ||
-        msg_sz < ZIZHAN_VTPV_HEADER_BYTES ||
-        (size_t)msg_sz > buf_len) {
+    /* 22H374 ReadVtpvHeader (0x192b1b234): 'vtpv' atom size [0..3] is ALWAYS 48 (0x00000030),
+     * followed by flat sibling 'para' atoms up to buf_len. */
+    if (magic != ZIZHAN_VTPV_CC_VTPV || hdr_sz != ZIZHAN_VTPV_HEADER_BYTES) {
         return -1;
     }
-    out->size = msg_sz;
-    out->flags = zizhan_vtpv_be32_get(buf + 8u);
-    out->kind = zizhan_vtpv_be32_get(buf + 12u);
-    zizhan_vpu_mem_copy_local(out->uuid, buf + 24u, ZIZHAN_VTPV_UUID_BYTES);
-    out->request_id = zizhan_vtpv_be64_get(buf + 40u);
+    out->size = (uint32_t)buf_len;
+    out->kind = zizhan_vtpv_be32_get(buf + 8u);
+    out->flags = zizhan_vtpv_be32_get(buf + 12u);
+    zizhan_vpu_mem_copy_local(out->uuid, buf + 16u, ZIZHAN_VTPV_UUID_BYTES);
+    out->request_id = zizhan_vtpv_be64_get(buf + 32u);
 
     size_t pos = ZIZHAN_VTPV_HEADER_BYTES;
-    const size_t msg_end = (size_t)msg_sz;
+    const size_t msg_end = buf_len;
     while (pos < msg_end) {
         if (msg_end - pos < 8u) {
             return -1;
@@ -846,52 +847,15 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_message(const uint8_t *buf,
             return -1;
         }
         if (atom_cc == ZIZHAN_VTPV_CC_PARA) {
-            if (atom_sz < 28u) {
-                return -1; /* Need >= 8 ('para') + 12 ('name') + 8 (value header) */
-            }
-            const size_t para_end = pos + (size_t)atom_sz;
-            size_t sub = pos + 8u;
-            uint32_t found_key = 0u;
-            int have_key = 0;
-            int have_val = 0;
-            uint32_t val_type = 0u;
-            const uint8_t *val_ptr = NULL;
-            size_t val_len = 0u;
-
-            while (sub < para_end) {
-                if (para_end - sub < 8u) {
-                    return -1;
-                }
-                const uint32_t csz = zizhan_vtpv_be32_get(buf + sub);
-                const uint32_t ccc = zizhan_vtpv_be32_get(buf + sub + 4u);
-                if (csz < 8u || (size_t)csz > para_end - sub) {
-                    return -1;
-                }
-                if (ccc == ZIZHAN_VTPV_CC_NAME) {
-                    if (csz != 12u || have_key) {
-                        return -1;
-                    }
-                    found_key = zizhan_vtpv_be32_get(buf + sub + 8u);
-                    have_key = 1;
-                } else {
-                    if (have_val) {
-                        return -1;
-                    }
-                    val_type = ccc;
-                    val_ptr = buf + sub + 8u;
-                    val_len = (size_t)csz - 8u;
-                    have_val = 1;
-                }
-                sub += (size_t)csz;
-            }
-            if (!have_key || !have_val || out->param_count >= ZIZHAN_VTPV_MAX_ATOM_PARAMS) {
+            /* 22H374 FindParamAtom (0x192a96d48): flat 16B 'para' header [sz]['para'][key][type][val] */
+            if (atom_sz < 16u || out->param_count >= ZIZHAN_VTPV_MAX_ATOM_PARAMS) {
                 return -1;
             }
             ZizhanVtPvParam *pm = &out->params[out->param_count++];
-            pm->key = found_key;
-            pm->type = val_type;
-            pm->val = val_ptr;
-            pm->len = val_len;
+            pm->key = zizhan_vtpv_be32_get(buf + pos + 8u);
+            pm->type = zizhan_vtpv_be32_get(buf + pos + 12u);
+            pm->val = buf + pos + 16u;
+            pm->len = (size_t)atom_sz - 16u;
         }
         pos += (size_t)atom_sz;
     }
@@ -994,13 +958,16 @@ ZIZHAN_VPU_INLINE void zizhan_vtpv_writer_begin(ZizhanVtPvWriter *w,
         return;
     }
     zizhan_vpu_mem_zero_local(buf, ZIZHAN_VTPV_HEADER_BYTES);
+    /* 22H374 CreateMessageAndByteStream (0x192a969e8): +0 is ALWAYS be32(48), NEVER total size! */
+    zizhan_vtpv_be32_put(buf + 0u, ZIZHAN_VTPV_HEADER_BYTES);
     zizhan_vtpv_be32_put(buf + 4u, ZIZHAN_VTPV_CC_VTPV);
-    zizhan_vtpv_be32_put(buf + 8u, flags);
-    zizhan_vtpv_be32_put(buf + 12u, kind);
+    zizhan_vtpv_be32_put(buf + 8u, kind);
+    zizhan_vtpv_be32_put(buf + 12u, flags);
     if (uuid) {
-        zizhan_vpu_mem_copy_local(buf + 24u, uuid, ZIZHAN_VTPV_UUID_BYTES);
+        zizhan_vpu_mem_copy_local(buf + 16u, uuid, ZIZHAN_VTPV_UUID_BYTES);
     }
-    zizhan_vtpv_be64_put(buf + 40u, request_id);
+    zizhan_vtpv_be64_put(buf + 32u, request_id);
+    /* buf[40..47] remain zero[8] */
     w->pos = ZIZHAN_VTPV_HEADER_BYTES;
 }
 
@@ -1013,7 +980,8 @@ ZIZHAN_VPU_INLINE void zizhan_vtpv_writer_put_param(ZizhanVtPvWriter *w,
         w->overflow = 1;
         return;
     }
-    const size_t para_sz = 28u + val_len;
+    /* Flat 16B 'para' atom: [be32(16 + val_len)]['para'][be32(key)][be32(type)][val_bytes...] */
+    const size_t para_sz = 16u + val_len;
     if (para_sz > w->cap - w->pos) {
         w->overflow = 1;
         return;
@@ -1021,13 +989,10 @@ ZIZHAN_VPU_INLINE void zizhan_vtpv_writer_put_param(ZizhanVtPvWriter *w,
     uint8_t *p = w->buf + w->pos;
     zizhan_vtpv_be32_put(p + 0u, (uint32_t)para_sz);
     zizhan_vtpv_be32_put(p + 4u, ZIZHAN_VTPV_CC_PARA);
-    zizhan_vtpv_be32_put(p + 8u, 12u);
-    zizhan_vtpv_be32_put(p + 12u, ZIZHAN_VTPV_CC_NAME);
-    zizhan_vtpv_be32_put(p + 16u, key);
-    zizhan_vtpv_be32_put(p + 20u, (uint32_t)(8u + val_len));
-    zizhan_vtpv_be32_put(p + 24u, type);
+    zizhan_vtpv_be32_put(p + 8u, key);
+    zizhan_vtpv_be32_put(p + 12u, type);
     if (val_len > 0u) {
-        zizhan_vpu_mem_copy_local(p + 28u, val, val_len);
+        zizhan_vpu_mem_copy_local(p + 16u, val, val_len);
     }
     w->pos += para_sz;
 }
@@ -1060,7 +1025,9 @@ ZIZHAN_VPU_INLINE size_t zizhan_vtpv_writer_finish(ZizhanVtPvWriter *w) {
     if (!w || w->overflow || w->pos < ZIZHAN_VTPV_HEADER_BYTES || w->pos > 0xffffffffULL) {
         return 0u;
     }
-    zizhan_vtpv_be32_put(w->buf, (uint32_t)w->pos);
+    if (zizhan_vtpv_be32_get(w->buf) != ZIZHAN_VTPV_HEADER_BYTES) {
+        return 0u;
+    }
     return w->pos;
 }
 
@@ -1784,6 +1751,125 @@ ZIZHAN_VPU_INLINE size_t zizhan_vtpv_build_dfub(uint8_t *msg_buf,
         &w, ZIZHAN_VTPV_KEY_UI_ARR, ZIZHAN_VTPV_CC_T_UI_ARR,
         uuids_packed, (size_t)uuid_count * ZIZHAN_VTPV_UUID_BYTES);
     return zizhan_vtpv_writer_finish(&w);
+}
+
+/* =========================================================================
+ * 9. Held CVPixelBufferPool Surface Tracker (Separates HW DMA vs Prefetch)
+ * ========================================================================= */
+
+#define ZIZHAN_VTPV_MAX_HELD_SURFACES 8u
+
+typedef struct {
+    uint8_t  in_use;
+    uint8_t  bound_to_hw; /* [P0-4] 1 = in-flight in Iris2 PORT_RAW DMA; 0 = host-idle prefetch */
+    uint32_t iosurface_id;
+    uint8_t  uuid[ZIZHAN_VTPV_UUID_BYTES];
+} ZizhanVtHeldEntry;
+
+typedef struct {
+    ZizhanVtHeldEntry slots[ZIZHAN_VTPV_MAX_HELD_SURFACES];
+} ZizhanVtHeldPool;
+
+ZIZHAN_VPU_INLINE int zizhan_vtpv_held_record(ZizhanVtHeldPool *pool,
+                                              uint32_t sid,
+                                              const uint8_t uuid[ZIZHAN_VTPV_UUID_BYTES],
+                                              int bound_to_hw) {
+    if (!pool || sid == 0u || !uuid) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < ZIZHAN_VTPV_MAX_HELD_SURFACES; ++i) {
+        if (!pool->slots[i].in_use) {
+            pool->slots[i].in_use = 1u;
+            pool->slots[i].bound_to_hw = bound_to_hw ? 1u : 0u;
+            pool->slots[i].iosurface_id = sid;
+            zizhan_vpu_mem_copy_local(pool->slots[i].uuid, uuid, ZIZHAN_VTPV_UUID_BYTES);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* Pops a completed zero-copy hardware surface by IOSurfaceID (strictly bound_to_hw != 0) */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_held_pop_hw_sid(ZizhanVtHeldPool *pool,
+                                                  uint32_t sid,
+                                                  uint8_t out_uuid[ZIZHAN_VTPV_UUID_BYTES]) {
+    if (!pool || sid == 0u || !out_uuid) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < ZIZHAN_VTPV_MAX_HELD_SURFACES; ++i) {
+        if (pool->slots[i].in_use &&
+            pool->slots[i].bound_to_hw != 0u &&
+            pool->slots[i].iosurface_id == sid) {
+            zizhan_vpu_mem_copy_local(out_uuid, pool->slots[i].uuid, ZIZHAN_VTPV_UUID_BYTES);
+            zizhan_vpu_mem_zero_local(&pool->slots[i], sizeof(pool->slots[i]));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Pops an unbound prefetched surface for CPU bounce-copy; NEVER touches bound_to_hw DMA surfaces! */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_held_pop_unbound(ZizhanVtHeldPool *pool,
+                                                   uint32_t *out_sid,
+                                                   uint8_t out_uuid[ZIZHAN_VTPV_UUID_BYTES]) {
+    if (!pool || !out_sid || !out_uuid) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < ZIZHAN_VTPV_MAX_HELD_SURFACES; ++i) {
+        if (pool->slots[i].in_use && pool->slots[i].bound_to_hw == 0u) {
+            *out_sid = pool->slots[i].iosurface_id;
+            zizhan_vpu_mem_copy_local(out_uuid, pool->slots[i].uuid, ZIZHAN_VTPV_UUID_BYTES);
+            zizhan_vpu_mem_zero_local(&pool->slots[i], sizeof(pool->slots[i]));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vtpv_held_count(const ZizhanVtHeldPool *pool) {
+    if (!pool) {
+        return 0u;
+    }
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < ZIZHAN_VTPV_MAX_HELD_SURFACES; ++i) {
+        if (pool->slots[i].in_use) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vtpv_held_count_hw(const ZizhanVtHeldPool *pool) {
+    if (!pool) {
+        return 0u;
+    }
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < ZIZHAN_VTPV_MAX_HELD_SURFACES; ++i) {
+        if (pool->slots[i].in_use && pool->slots[i].bound_to_hw != 0u) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vtpv_held_drain_all(
+    ZizhanVtHeldPool *pool,
+    uint8_t out_packed_uuids[ZIZHAN_VTPV_MAX_HELD_SURFACES * ZIZHAN_VTPV_UUID_BYTES]) {
+    if (!pool || !out_packed_uuids) {
+        return 0u;
+    }
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < ZIZHAN_VTPV_MAX_HELD_SURFACES; ++i) {
+        if (pool->slots[i].in_use) {
+            zizhan_vpu_mem_copy_local(
+                out_packed_uuids + cnt * ZIZHAN_VTPV_UUID_BYTES,
+                pool->slots[i].uuid,
+                ZIZHAN_VTPV_UUID_BYTES);
+            zizhan_vpu_mem_zero_local(&pool->slots[i], sizeof(pool->slots[i]));
+            ++cnt;
+        }
+    }
+    return cnt;
 }
 
 #ifdef __cplusplus

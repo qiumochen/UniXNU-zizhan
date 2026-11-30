@@ -43,6 +43,19 @@ def check_static_gates_parity_and_iolog_limits(td: str) -> None:
     ) in vt_txt
     assert 'setProperty("IOUserClientClass", ZIZHAN_VTPV_USERCLIENT_CLASS);' in vt_txt
     assert 'setProperty("NativeSandboxGrantProcess", ZIZHAN_VTPV_SANDBOX_GRANT_LIST);' in vt_txt
+    assert "mediaplaybackd" in kern_proto and "avconferenced" in kern_proto
+    assert "void free() override" in vt_txt
+    assert "createMappingInTask(fTask, 0u, kIOMapAnywhere)" in vt_txt
+    # [P0-3] Ensure IOLockFree never appears inside clientClose() or stop()
+    close_match = re.search(r"IOReturn clientClose\(\) override \{(.*?)\n    \}", vt_txt, flags=re.DOTALL)
+    stop_match = re.search(r"void stop\(IOService \*provider\) override \{(.*?)\n    \}", vt_txt, flags=re.DOTALL)
+    assert close_match and "IOLockFree" not in close_match.group(1)
+    assert stop_match and "IOLockFree" not in stop_match.group(1)
+
+    with open(os.path.join(USERLAND_DIR, "vpu_bench18.c"), "r", encoding="utf-8") as fh:
+        vpu_bench_txt = fh.read()
+    assert '"/tmp/zizhan-vpu-selftest.lock"' in vpu_bench_txt and "flock(" in vpu_bench_txt
+    assert "SKIP vt-driver-active" in vpu_bench_txt
 
     with open(PONG_POWER_CPP, "r", encoding="utf-8") as fh:
         pp_txt = fh.read()
@@ -199,16 +212,25 @@ def check_macos_ios18_builds(td: str) -> None:
 
     for gpu_flag in (0, 1):
         for src_cpp, stem in ((SVC_CPP, "ZizhanVpuService"), (VT_CPP, "ZizhanVtParavirt"), (bridge_tu, "ZizhanVtAnchor")):
-            subprocess.check_call(
+            proc = subprocess.run(
                 [
                     "xcrun", "clang++", "-std=gnu++17", "-fno-exceptions", "-fno-rtti",
                     *kern_flags,
+                    "-Wframe-larger-than=256",
+                    "-Wno-error=frame-larger-than",
                     f"-DXNU_PONG_ADRENO_PLATFORM={gpu_flag}",
                     "-isystem", stub_dir,
                     "-c", src_cpp,
                     "-o", os.path.join(td, f"{stem}_gpu{gpu_flag}.o"),
-                ]
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            assert proc.returncode == 0, f"-mkernel build failed ({stem} gpu={gpu_flag}):\n{proc.stderr}"
+            frames = [int(x) for x in re.findall(r"stack frame size \((\d+)\) exceeds limit", proc.stderr)]
+            max_frame = max(frames) if frames else 0
+            assert max_frame <= 2048, f"{stem} stack frame {max_frame}B exceeds 2 KiB cap (16 KiB XNU stack)!"
 
     vt_bin = os.path.join(td, "vt-bench18")
     ent_plist = os.path.join(td, "vt-bench18-ent.plist")

@@ -193,6 +193,7 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "typedef uint32_t mach_port_t;\n"
             "typedef uint32_t mach_port_name_t;\n"
             "typedef uint64_t mach_vm_address_t;\n"
+            "typedef uint64_t mach_vm_size_t;\n"
             "#define MACH_PORT_NULL ((mach_port_t)0u)\n"
             "#define APPLE_KEXT_OVERRIDE override\n"
             "#define kIOReturnError (-536870911)\n"
@@ -203,6 +204,26 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "#define kIOReturnTimeout (-536870186)\n"
             "#define kIOReturnNotReady (-536870184)\n"
             "#define kIOReturnNotFound (-536870160)\n"
+        )
+    with open(os.path.join(stub_dir, "IOKit/IODeviceMemory.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n#include <IOKit/IOLib.h>\n#include <libkern/c++/OSData.h>\n"
+            "enum {\n"
+            "    kIOMapAnywhere = 1u << 0,\n"
+            "    kIOMapInhibitCache = 1u << 1,\n"
+            "    kIOMapReadOnly = 1u << 2,\n"
+            "    kIOMapWriteCombineCache = 1u << 3\n"
+            "};\n"
+            "class IOMemoryMap : public OSObject {\n"
+            "public:\n"
+            "    uintptr_t getVirtualAddress() const;\n"
+            "    mach_vm_address_t getAddress() const;\n"
+            "};\n"
+            "class IODeviceMemory : public OSObject {\n"
+            "public:\n"
+            "    static IODeviceMemory *withRange(uint64_t pa, size_t len);\n"
+            "    IOMemoryMap *map(IOOptionBits options) const;\n"
+            "};\n"
         )
     with open(os.path.join(stub_dir, "IOKit/IOBufferMemoryDescriptor.h"), "w", encoding="utf-8") as fh:
         fh.write(
@@ -220,6 +241,9 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "public:\n"
             "    size_t getLength() const;\n"
             "    uint64_t getPhysicalSegment(size_t offset, IOByteCount *length, IOOptionBits options) const;\n"
+            "    IOMemoryMap *createMappingInTask(task_t intoTask, mach_vm_address_t atAddress,\n"
+            "                                     IOOptionBits options, mach_vm_size_t offset = 0,\n"
+            "                                     mach_vm_size_t length = 0);\n"
             "};\n"
             "class IOBufferMemoryDescriptor : public IOMemoryDescriptor {\n"
             "public:\n"

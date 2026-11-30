@@ -114,11 +114,14 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_layout_init_codec(ZizhanVpuMultiLayout *l
     zizhan_vpu_mem_zero_local(ly, sizeof(*ly));
 
     const int is_hevc = (abi_codec == ZIZHAN_VPU_CODEC_HEVC) ? 1 : 0;
+    const uint32_t src_align = is_hevc ? 32u : 16u;
+    const uint32_t coded_w = zizhan_vpu_align_u32(req_width, src_align);
+    const uint32_t coded_h = zizhan_vpu_align_u32(req_height, src_align);
     const uint32_t base_iova =
         ZIZHAN_VPU_SESSION_ARENA_BASE + session_slot * ZIZHAN_VPU_SESSION_ARENA_STRIDE;
     const uint32_t arena_limit = base_iova + ZIZHAN_VPU_SESSION_ARENA_STRIDE;
-    const uint32_t max_w = (req_width < 256u) ? 256u : zizhan_vpu_align_u32(req_width, 128u);
-    const uint32_t max_h = (req_height < 256u) ? 256u : zizhan_vpu_align_u32(req_height, 32u);
+    const uint32_t max_w = (coded_w < 256u) ? 256u : zizhan_vpu_align_u32(coded_w, 128u);
+    const uint32_t max_h = (coded_h < 256u) ? 256u : zizhan_vpu_align_u32(coded_h, 32u);
     const uint32_t eff_raw_cap = (raw_slot_cap >= 4u && raw_slot_cap <= ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS)
                                      ? raw_slot_cap
                                      : 8u;
@@ -374,10 +377,14 @@ typedef struct {
     int      configured;
     int      first_frame_sent;
     int      dynamic_ipsc_pending;
-    int      drain_completed; /* [P1-2] 1 once HFI_CMD_DRAIN reached DRAIN_LAST; cleared on new input */
-    int      drain_inflight;  /* 1 while HFI_CMD_DRAIN is awaiting DRAIN_LAST */
-    int      zero_copy_mode;  /* 1 when PORT_RAW slots bind directly to MiniIOSurface IOVAs */
+    int      drain_completed;    /* [P1-2] 1 once HFI_CMD_DRAIN reached DRAIN_LAST; cleared on new input */
+    int      drain_inflight;     /* 1 while HFI_CMD_DRAIN is awaiting DRAIN_LAST */
+    int      drain_needs_resume; /* [P1-2] 1 until HFI_CMD_RESUME(DRAIN) acked on BS + RAW ports */
+    int      last_parse_err;     /* [P1-2] Latched per-session parse error from shared MSG_Q demux */
+    int      zero_copy_mode;     /* 1 when PORT_RAW slots bind directly to MiniIOSurface IOVAs */
     uint32_t ipsc_count;
+    uint32_t aborted_zc_sids[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
+    uint32_t aborted_zc_count;
 
     /* 4-slot input ring ownership */
     uint8_t  in_slot_busy[ZIZHAN_VPU_INPUT_SLOT_COUNT];
@@ -417,6 +424,9 @@ typedef struct {
     int (*watchdog_fired)(void *ctx);
     int (*sleep_in_progress)(void *ctx);
     void *status_ctx;
+    /* [P1-2] Optional shared ZIZHAN_IRIS_MSG_Q multi-session demux callback under gVpuLock */
+    int (*poll_dispatch)(void *ctx);
+    void *dispatch_ctx;
     uint32_t cmd_poll_limit;
     uint32_t ipsc_poll_limit;
     uint32_t frame_poll_limit;
@@ -863,6 +873,83 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
     return ZIZHAN_VPU_DEC_OK;
 }
 
+/* [P1-2] Drains global ZIZHAN_IRIS_MSG_Q and routes each HFI message by hdr_sid to the owning
+ * session (broadcasting hdr_sid == 0 and SYSTEM_ERROR messages to all active sessions). */
+ZIZHAN_VPU_INLINE int zizhan_vpu_multi_dispatch_msg_queue(
+    volatile uint8_t *uc_va,
+    uint8_t *scratch_msg,
+    uint32_t scratch_cap,
+    ZizhanVpuMultiSession *const *sessions,
+    const ZizhanVpuMultiLayout *const *layouts,
+    uint32_t slot_count) {
+    if (!uc_va || !scratch_msg || scratch_cap < 64u || !sessions || !layouts) {
+        return ZIZHAN_VPU_DEC_ERR_ARG;
+    }
+    int first_sys_err = ZIZHAN_VPU_DEC_OK;
+    for (uint32_t drain = 0u; drain < 64u; ++drain) {
+        const int msg_len = zizhan_vpu_queue_read(
+            uc_va, ZIZHAN_IRIS_MSG_Q, scratch_msg, scratch_cap);
+        if (msg_len == 0) {
+            break;
+        }
+        if (msg_len < 0 || !zizhan_vpu_hfi_session_msg_valid(scratch_msg, (uint32_t)msg_len)) {
+            for (uint32_t j = 0u; j < slot_count; ++j) {
+                if (sessions[j]) {
+                    sessions[j]->last_parse_err = ZIZHAN_VPU_DEC_ERR_HFI_PROTO;
+                }
+            }
+            return ZIZHAN_VPU_DEC_ERR_HFI_PROTO;
+        }
+        const uint32_t msg_sz = zizhan_vpu_le32_get(scratch_msg + 0x00u);
+        const uint32_t hdr_sid = zizhan_vpu_le32_get(scratch_msg + 0x04u);
+        const uint32_t num_pkts = zizhan_vpu_le32_get(scratch_msg + 0x1cu);
+        int is_broadcast = (hdr_sid == 0u) ? 1 : 0;
+        uint32_t off = 32u;
+        for (uint32_t p = 0u; p < num_pkts && off < msg_sz; ++p) {
+            const uint8_t *pk = scratch_msg + off;
+            const uint32_t pkt_sz = zizhan_vpu_le32_get(pk + 0x00u);
+            const uint32_t pkt_type = zizhan_vpu_le32_get(pk + 0x04u);
+            const uint32_t pkt_flags = zizhan_vpu_le32_get(pk + 0x08u);
+            if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SYSTEM_ERROR) != 0u ||
+                (pkt_type > ZIZHAN_HFI_SYSTEM_ERROR_BEGIN &&
+                 pkt_type < ZIZHAN_HFI_SYSTEM_ERROR_END)) {
+                is_broadcast = 1;
+                break;
+            }
+            off += pkt_sz;
+        }
+        if (is_broadcast) {
+            for (uint32_t j = 0u; j < slot_count; ++j) {
+                if (sessions[j] && layouts[j]) {
+                    const int pr = zizhan_vpu_multi_parse_msg(
+                        scratch_msg, (uint32_t)msg_len, layouts[j], sessions[j]);
+                    if (pr != ZIZHAN_VPU_DEC_OK) {
+                        if (sessions[j]->last_parse_err == ZIZHAN_VPU_DEC_OK) {
+                            sessions[j]->last_parse_err = pr;
+                        }
+                        if (first_sys_err == ZIZHAN_VPU_DEC_OK) {
+                            first_sys_err = pr;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint32_t j = 0u; j < slot_count; ++j) {
+                if (sessions[j] && layouts[j] && sessions[j]->hfi.session_id == hdr_sid) {
+                    const int pr = zizhan_vpu_multi_parse_msg(
+                        scratch_msg, (uint32_t)msg_len, layouts[j], sessions[j]);
+                    if (pr != ZIZHAN_VPU_DEC_OK &&
+                        sessions[j]->last_parse_err == ZIZHAN_VPU_DEC_OK) {
+                        sessions[j]->last_parse_err = pr;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return first_sys_err;
+}
+
 ZIZHAN_VPU_INLINE int zizhan_vpu_multi_poll(const ZizhanVpuMultiIo *io,
                                             const ZizhanVpuMultiLayout *ly,
                                             ZizhanVpuMultiSession *ms) {
@@ -883,6 +970,18 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_poll(const ZizhanVpuMultiIo *io,
         ms->hfi.sys_error = 1;
         ms->hfi.hfi_error_code = ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT;
         return ZIZHAN_VPU_DEC_ERR_SYS_ERR;
+    }
+    if (io->poll_dispatch) {
+        const int drc = io->poll_dispatch(io->dispatch_ctx);
+        if (ms->last_parse_err != ZIZHAN_VPU_DEC_OK) {
+            const int err = ms->last_parse_err;
+            ms->last_parse_err = ZIZHAN_VPU_DEC_OK;
+            return err;
+        }
+        if (drc != ZIZHAN_VPU_DEC_OK && ms->hfi.sys_error) {
+            return drc;
+        }
+        return ZIZHAN_VPU_DEC_OK;
     }
     for (uint32_t drain = 0u; drain < 32u; ++drain) {
         const int msg_len = zizhan_vpu_queue_read(
@@ -1018,6 +1117,35 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_bind_zc_slot(ZizhanVpuMultiSession *ms,
     return ZIZHAN_VPU_STATUS_OK;
 }
 
+/* [P0-4] Transitions an active zero-copy session back to internal PORT_RAW DMA buffers without
+ * starving PORT_RAW: leaves any in-flight zero-copy slots untouched until firmware returns them,
+ * clears zero_copy_mode, and immediately queues internal ly->raw[slot] buffers into all free slots! */
+ZIZHAN_VPU_INLINE int zizhan_vpu_multi_disable_zero_copy(ZizhanVpuMultiSession *ms,
+                                                         const ZizhanVpuMultiIo *io,
+                                                         const ZizhanVpuMultiLayout *ly,
+                                                         volatile uint8_t *decode_va) {
+    if (!ms || !io || !ly || !decode_va) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    ms->zero_copy_mode = 0;
+    if (!ms->hfi.output_started || ms->dynamic_ipsc_pending) {
+        return ZIZHAN_VPU_STATUS_OK;
+    }
+    int rang = 0;
+    for (uint32_t s = 0u; s < ly->raw_slot_cap; ++s) {
+        if (ms->raw_slot_in_fw[s] == 0u && ms->raw_slot_override_iova[s] == 0u) {
+            ms->raw_slot_requeue_pending[s] = 0u;
+            if (zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, s) == ZIZHAN_VPU_DEC_OK) {
+                rang = 1;
+            }
+        }
+    }
+    if (rang) {
+        io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
+    }
+    return ZIZHAN_VPU_STATUS_OK;
+}
+
 ZIZHAN_VPU_INLINE void zizhan_vpu_multi_reclaim_orphan_raw_slots(const ZizhanVpuMultiIo *io,
                                                                  const ZizhanVpuMultiLayout *ly,
                                                                  volatile uint8_t *decode_va,
@@ -1039,6 +1167,44 @@ ZIZHAN_VPU_INLINE void zizhan_vpu_multi_reclaim_orphan_raw_slots(const ZizhanVpu
     }
 }
 
+/* [P1-2] Resumes PORT_BITSTREAM and PORT_RAW after HFI_CMD_DRAIN reaches DRAIN_LAST
+ * (HFI Gen2 Iris2 contract: HFI_CMD_RESUME with HFI_PAYLOAD_U32 = HFI_CMD_DRAIN on both ports). */
+ZIZHAN_VPU_INLINE int zizhan_vpu_multi_resume_from_drain(ZizhanVpuMultiSession *ms,
+                                                         const ZizhanVpuMultiIo *io,
+                                                         const ZizhanVpuMultiLayout *ly,
+                                                         volatile uint8_t *decode_va) {
+    if (!ms || !io || !ly) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    if (!ms->drain_needs_resume || !ms->hfi.input_started || !ms->hfi.output_started ||
+        ms->hfi.sys_error) {
+        ms->drain_needs_resume = 0;
+        return ZIZHAN_VPU_STATUS_OK;
+    }
+    ZizhanVpuDecodeState *st = &ms->hfi;
+    const uint32_t ports[2] = {ZIZHAN_HFI_PORT_BITSTREAM, ZIZHAN_HFI_PORT_RAW};
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        st->resume_acked = 0;
+        if (zizhan_vpu_dec_send_u32(
+                io->uc_va, st, st->session_id, io->io_header_id, io->io_packet_id,
+                ZIZHAN_HFI_CMD_RESUME,
+                ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED | ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
+                ZIZHAN_HFI_PAYLOAD_U32, ports[i], ZIZHAN_HFI_CMD_DRAIN) != ZIZHAN_VPU_DEC_OK) {
+            return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
+        }
+        io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
+        if (zizhan_vpu_multi_wait_flag(
+                io, ly, ms, &st->resume_acked, io->cmd_poll_limit) != ZIZHAN_VPU_DEC_OK) {
+            return ZIZHAN_VPU_STATUS_ERR_TIMEOUT;
+        }
+    }
+    ms->drain_needs_resume = 0;
+    if (decode_va) {
+        zizhan_vpu_multi_reclaim_orphan_raw_slots(io, ly, decode_va, ms);
+    }
+    return ZIZHAN_VPU_STATUS_OK;
+}
+
 /* Stage 1a: HFI_CMD_OPEN */
 ZIZHAN_VPU_INLINE int zizhan_vpu_multi_open(ZizhanVpuMultiSession *ms,
                                             uint32_t session_id,
@@ -1054,7 +1220,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_open(ZizhanVpuMultiSession *ms,
     if (abi_codec != ZIZHAN_VPU_CODEC_H264 && abi_codec != ZIZHAN_VPU_CODEC_HEVC) {
         return ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED;
     }
-    const uint32_t src_align = (abi_codec == ZIZHAN_VPU_CODEC_HEVC) ? 8u : 16u;
+    const uint32_t src_align = (abi_codec == ZIZHAN_VPU_CODEC_HEVC) ? 32u : 16u;
     zizhan_vpu_mem_zero_local(ms, sizeof(*ms));
     ms->abi_codec = abi_codec;
     ms->output_order = ((flags & ZIZHAN_VPU_OPEN_FLAG_DECODE_ORDER) != 0u)
@@ -1115,7 +1281,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_configure(ZizhanVpuMultiSession *ms,
         return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
     }
     const int is_hevc = (ms->abi_codec == ZIZHAN_VPU_CODEC_HEVC) ? 1 : 0;
-    const uint32_t src_align = is_hevc ? 8u : 16u;
+    const uint32_t src_align = is_hevc ? 32u : 16u;
     if (cfg->width != 0u || cfg->height != 0u) {
         if (cfg->width < ZIZHAN_VPU_MIN_DIM || cfg->width > ly->max_coded_width ||
             cfg->height < ZIZHAN_VPU_MIN_DIM || cfg->height > ly->max_coded_height ||
@@ -1602,6 +1768,17 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_setup_output(ZizhanVpuMultiSession *ms,
         st->queued_dpb_count = i + 1u;
     }
     for (uint32_t i = 0u; i < ly->raw_slot_cap; ++i) {
+        if (ms->raw_slot_override_iova[i] != 0u && raw_sz > ms->raw_slot_override_bytes[i]) {
+            /* [P0-4] DynamicIpsc grew resolution past pre-bound ZC surface: retire override to bounce */
+            if (ms->raw_slot_override_sid[i] != 0u &&
+                ms->aborted_zc_count < ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS) {
+                ms->aborted_zc_sids[ms->aborted_zc_count++] = ms->raw_slot_override_sid[i];
+            }
+            ms->raw_slot_override_iova[i] = 0u;
+            ms->raw_slot_override_bytes[i] = 0u;
+            ms->raw_slot_override_sid[i] = 0u;
+            ms->zero_copy_mode = 0;
+        }
         if (zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, i) != ZIZHAN_VPU_DEC_OK) {
             return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
         }
@@ -1689,7 +1866,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_pop_ready(ZizhanVpuMultiSession *ms,
     }
 
     ms->frames_out++;
-    if (ms->hfi.output_started && !rf.is_zero_copy && ms->zero_copy_mode == 0) {
+    /* [P0-4] When zero_copy_mode == 0 (including mid-stream fallback after retiring an in-flight
+     * ZC slot whose override was already cleared), recycle the slot into internal ly->raw[slot]! */
+    if (ms->hfi.output_started && !ms->dynamic_ipsc_pending && ms->zero_copy_mode == 0) {
         if (zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, rf.slot) == ZIZHAN_VPU_DEC_OK) {
             io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
         }
@@ -1719,6 +1898,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_decode_frame(ZizhanVpuMultiSession *ms,
     if (args->bitstream_bytes > 0u) {
         if (!user_bitstream || !annexb_scratch) {
             return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+        }
+        if (ms->drain_needs_resume) {
+            const int rrc = zizhan_vpu_multi_resume_from_drain(ms, io, ly, decode_va);
+            if (rrc != ZIZHAN_VPU_STATUS_OK) {
+                out->status = rrc;
+                return rrc;
+            }
         }
         size_t annexb_len = 0u;
         int is_key = 0;
@@ -1818,12 +2004,15 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_decode_frame(ZizhanVpuMultiSession *ms,
     if ((args->flags & ZIZHAN_VPU_DEC_FLAG_EOS) != 0u) {
         ms->drain_completed = 0;
         ms->drain_inflight = 1;
+        ms->drain_needs_resume = 1;
         ms->hfi.drain_acked = 0;
         ms->hfi.drain_last_seen = 0;
         if (zizhan_vpu_dec_send_pkt(
                 io->uc_va, &ms->hfi, ms->hfi.session_id, io->io_header_id, io->io_packet_id,
                 ZIZHAN_HFI_CMD_DRAIN,
-                ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED | ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
+                ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED |
+                    ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED |
+                    ZIZHAN_HFI_HOST_FLAGS_NON_DISCARDABLE,
                 ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u) != ZIZHAN_VPU_DEC_OK) {
             out->status = ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
             return out->status;
@@ -1833,7 +2022,6 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_decode_frame(ZizhanVpuMultiSession *ms,
 
     const int sync_wait = ((args->flags & ZIZHAN_VPU_DEC_FLAG_ASYNC) == 0u) ? 1 : 0;
     const uint32_t max_polls = sync_wait ? io->frame_poll_limit : 2u;
-    int sync_drain_nudged = 0;
 
     for (uint32_t poll = 0u; poll < max_polls; ++poll) {
         const int pr = zizhan_vpu_multi_poll(io, ly, ms);
@@ -1845,6 +2033,11 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_decode_frame(ZizhanVpuMultiSession *ms,
         }
         if ((args->flags & ZIZHAN_VPU_DEC_FLAG_EOS) != 0u && ms->hfi.drain_last_seen) {
             ms->drain_completed = 1;
+            const int rrc = zizhan_vpu_multi_resume_from_drain(ms, io, ly, decode_va);
+            if (rrc != ZIZHAN_VPU_STATUS_OK) {
+                out->status = rrc;
+                return rrc;
+            }
         }
         if (ms->dynamic_ipsc_pending) {
             const int drc = zizhan_vpu_multi_setup_output(ms, io, ly, decode_va, 1);
@@ -1856,22 +2049,6 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_decode_frame(ZizhanVpuMultiSession *ms,
         zizhan_vpu_multi_reclaim_orphan_raw_slots(io, ly, decode_va, ms);
         if (zizhan_vpu_multi_pop_ready(ms, io, ly, decode_va, shared_raw_va, shared_raw_cap, out)) {
             return ZIZHAN_VPU_STATUS_OK;
-        }
-        /* [P1-1] Strictly limit startup nudge DRAIN to DECODE_ORDER && SYNC_WAIT && frames_out == 0!
-         * NEVER send per-frame DRAIN in DISPLAY_ORDER (which would flush/corrupt POC reorder window). */
-        if (sync_wait && !sync_drain_nudged &&
-            ms->output_order == ZIZHAN_VPU_ORDER_DECODE &&
-            (args->flags & ZIZHAN_VPU_DEC_FLAG_SYNC_WAIT) != 0u &&
-            ms->frames_out == 0u &&
-            poll >= 4u) {
-            if (zizhan_vpu_dec_send_pkt(
-                    io->uc_va, &ms->hfi, ms->hfi.session_id, io->io_header_id, io->io_packet_id,
-                    ZIZHAN_HFI_CMD_DRAIN,
-                    ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED | ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
-                    ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u) == ZIZHAN_VPU_DEC_OK) {
-                io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
-                sync_drain_nudged = 1;
-            }
         }
         if (zizhan_vpu_multi_sleep_aborted(io)) {
             out->status = ZIZHAN_VPU_STATUS_ERR_SLEEPING;
@@ -1922,12 +2099,15 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_flush(ZizhanVpuMultiSession *ms,
                 if (zizhan_vpu_dec_send_pkt(
                         io->uc_va, st, st->session_id, io->io_header_id, io->io_packet_id,
                         ZIZHAN_HFI_CMD_DRAIN,
-                        ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED | ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
+                        ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED |
+                            ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED |
+                            ZIZHAN_HFI_HOST_FLAGS_NON_DISCARDABLE,
                         ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u) != ZIZHAN_VPU_DEC_OK) {
                     fout->status = ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
                     return fout->status;
                 }
                 ms->drain_inflight = 1;
+                ms->drain_needs_resume = 1;
                 io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
             }
             for (uint32_t poll = 0u; poll < drain_polls; ++poll) {
@@ -1938,6 +2118,11 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_flush(ZizhanVpuMultiSession *ms,
                 if (st->drain_last_seen) {
                     ms->drain_completed = 1;
                     ms->drain_inflight = 0;
+                    const int rrc = zizhan_vpu_multi_resume_from_drain(ms, io, ly, decode_va);
+                    if (rrc != ZIZHAN_VPU_STATUS_OK) {
+                        fout->status = rrc;
+                        return fout->status;
+                    }
                     break;
                 }
                 if (zizhan_vpu_multi_sleep_aborted(io)) {
@@ -1947,6 +2132,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_flush(ZizhanVpuMultiSession *ms,
                 io->poll_pause_us(io->pause_ctx, 2000u);
             }
             zizhan_vpu_multi_reclaim_orphan_raw_slots(io, ly, decode_va, ms);
+        } else if (ms->drain_needs_resume && ms->drain_completed) {
+            const int rrc = zizhan_vpu_multi_resume_from_drain(ms, io, ly, decode_va);
+            if (rrc != ZIZHAN_VPU_STATUS_OK) {
+                fout->status = rrc;
+                return fout->status;
+            }
         }
         uint32_t drained = 0u;
         ZizhanVpuDecodeOut last_out;
@@ -1971,6 +2162,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_flush(ZizhanVpuMultiSession *ms,
     if (fargs->mode == ZIZHAN_VPU_FLUSH_RESET) {
         ms->drain_completed = 0;
         ms->drain_inflight = 0;
+        ms->drain_needs_resume = 0;
         /* Seek reset: STOP(BITSTREAM) + STOP(RAW) -> clear rings -> START(BITSTREAM) + START(RAW) */
         if (st->input_started) {
             st->stop_bitstream_acked = 0;
@@ -2109,11 +2301,14 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_drain_step(ZizhanVpuMultiSession *ms,
         if (zizhan_vpu_dec_send_pkt(
                 io->uc_va, st, st->session_id, io->io_header_id, io->io_packet_id,
                 ZIZHAN_HFI_CMD_DRAIN,
-                ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED | ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
+                ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED |
+                    ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED |
+                    ZIZHAN_HFI_HOST_FLAGS_NON_DISCARDABLE,
                 ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u) != ZIZHAN_VPU_DEC_OK) {
             return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
         }
         ms->drain_inflight = 1;
+        ms->drain_needs_resume = 1;
         io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
     }
 
@@ -2129,6 +2324,10 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_drain_step(ZizhanVpuMultiSession *ms,
         if (st->drain_last_seen) {
             ms->drain_completed = 1;
             ms->drain_inflight = 0;
+            const int rrc = zizhan_vpu_multi_resume_from_drain(ms, io, ly, decode_va);
+            if (rrc != ZIZHAN_VPU_STATUS_OK) {
+                return rrc;
+            }
         }
         if (zizhan_vpu_multi_pop_ready(
                 ms, io, ly, decode_va, shared_raw_va, shared_raw_cap, out_dec)) {

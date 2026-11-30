@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan + ffmpeg/ffprobe + iOS 18 -mkernel test runner for VPU-02 (ZizhanVpuDecodePlan.h & probe=3)."""
+"""Host ASan/UBSan + ffmpeg/ffprobe + iOS 18 -mkernel test runner for VPU-02/03a (ZizhanVpuDecodePlan.h & probe=3/4)."""
 import importlib.util
 import os
 import re
@@ -19,26 +19,32 @@ PONG_POWER_DIR = os.path.join(ROOT, "drivers/PongPower")
 CC = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
 
 
-def extract_embedded_h264_bytes() -> bytes:
+def extract_embedded_c_array(sym_name: str, expected_len: int) -> bytes:
     with open(DECODE_HDR, "r", encoding="utf-8") as fh:
         txt = fh.read()
     m = re.search(
-        r"kZizhanVpuH264Idr128x128\[\]\s*=\s*\{(.*?)\};",
+        rf"{re.escape(sym_name)}\[\]\s*=\s*\{{(.*?)\}};",
         txt,
         flags=re.DOTALL,
     )
-    assert m is not None, "kZizhanVpuH264Idr128x128[] not found in ZizhanVpuDecodePlan.h"
+    assert m is not None, f"{sym_name}[] not found in ZizhanVpuDecodePlan.h"
     body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.DOTALL)
     vals = [int(tok, 16) for tok in re.findall(r"0x([0-9a-fA-F]+)u?", body)]
-    assert len(vals) == 106, f"Expected 106-byte canonical Annex-B IDR stream, got {len(vals)}"
+    assert len(vals) == expected_len, f"Expected {expected_len}-byte {sym_name}, got {len(vals)}"
     return bytes(vals)
 
 
-def check_ffmpeg_compliance(td: str) -> None:
-    raw_bs = extract_embedded_h264_bytes()
-    h264_path = os.path.join(td, "test_idr_128x128.h264")
-    nv12_path = os.path.join(td, "decoded_128x128.nv12")
-    with open(h264_path, "wb") as fh:
+def verify_nv12_stream_with_ffmpeg(
+    td: str,
+    raw_bs: bytes,
+    ext: str,
+    demuxer: str,
+    expect_codec: str,
+    expect_profile: str | None,
+) -> None:
+    bs_path = os.path.join(td, f"test_idr_128x128.{ext}")
+    nv12_path = os.path.join(td, f"decoded_128x128_{ext}.nv12")
+    with open(bs_path, "wb") as fh:
         fh.write(raw_bs)
 
     ffmpeg = shutil.which("ffmpeg")
@@ -50,18 +56,20 @@ def check_ffmpeg_compliance(td: str) -> None:
                 "-v",
                 "warning",
                 "-show_entries",
-                "stream=codec_name,width,height,pix_fmt:frame=key_frame,pict_type",
+                "stream=codec_name,profile,width,height,pix_fmt:frame=key_frame,pict_type",
                 "-of",
                 "default=noprint_wrappers=1",
-                h264_path,
+                bs_path,
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert pr.returncode == 0 and pr.stderr.strip() == "", f"ffprobe failed: {pr.stderr}"
+        assert pr.returncode == 0 and pr.stderr.strip() == "", f"ffprobe ({ext}) failed: {pr.stderr}"
         out = pr.stdout
-        assert "codec_name=h264" in out, out
+        assert f"codec_name={expect_codec}" in out, out
+        if expect_profile is not None:
+            assert f"profile={expect_profile}" in out, out
         assert "width=128" in out and "height=128" in out, out
         assert "key_frame=1" in out and "pict_type=I" in out, out
 
@@ -74,9 +82,9 @@ def check_ffmpeg_compliance(td: str) -> None:
                 "-xerror",
                 "-y",
                 "-f",
-                "h264",
+                demuxer,
                 "-i",
-                h264_path,
+                bs_path,
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -87,20 +95,31 @@ def check_ffmpeg_compliance(td: str) -> None:
             text=True,
             check=False,
         )
-        assert fr.returncode == 0 and fr.stderr.strip() == "", f"ffmpeg -xerror failed: {fr.stderr}"
+        assert fr.returncode == 0 and fr.stderr.strip() == "", f"ffmpeg -xerror ({ext}) failed: {fr.stderr}"
         with open(nv12_path, "rb") as fh:
             nv12 = fh.read()
-        assert len(nv12) == 128 * 128 * 3 // 2, f"Unexpected NV12 byte count: {len(nv12)}"
-        y_plane = nv12[: 128 * 128]
+        assert len(nv12) == 128 * 128 * 3 // 2, f"Unexpected NV12 byte count ({ext}): {len(nv12)}"
+        assert 0xA5 not in nv12, f"Decoded {ext} NV12 unexpectedly contains 0xA5 sentinel"
+        y_plane = sorted(nv12[: 128 * 128])
         uv_plane = nv12[128 * 128 :]
-        u_vals = uv_plane[0::2]
-        v_vals = uv_plane[1::2]
+        u_vals = sorted(uv_plane[0::2])
+        v_vals = sorted(uv_plane[1::2])
         y_avg = round(sum(y_plane) / len(y_plane))
         u_avg = round(sum(u_vals) / len(u_vals))
         v_avg = round(sum(v_vals) / len(v_vals))
-        assert abs(y_avg - 0x52) <= 2, f"Unexpected Y avg: {y_avg}"
-        assert abs(u_avg - 0x68) <= 2, f"Unexpected U avg: {u_avg}"
-        assert abs(v_avg - 0x98) <= 2, f"Unexpected V avg: {v_avg}"
+        y_med = y_plane[len(y_plane) // 2]
+        u_med = u_vals[len(u_vals) // 2]
+        v_med = v_vals[len(v_vals) // 2]
+        assert abs(y_avg - 0x52) <= 2 and abs(y_med - 0x52) <= 2, f"Unexpected Y ({ext}): {y_avg}/{y_med}"
+        assert abs(u_avg - 0x68) <= 2 and abs(u_med - 0x68) <= 2, f"Unexpected U ({ext}): {u_avg}/{u_med}"
+        assert abs(v_avg - 0x98) <= 2 and abs(v_med - 0x98) <= 2, f"Unexpected V ({ext}): {v_avg}/{v_med}"
+
+
+def check_ffmpeg_compliance(td: str) -> None:
+    h264_bs = extract_embedded_c_array("kZizhanVpuH264Idr128x128", 106)
+    hevc_bs = extract_embedded_c_array("kZizhanVpuHevcIdr128x128", 124)
+    verify_nv12_stream_with_ffmpeg(td, h264_bs, "h264", "h264", "h264", None)
+    verify_nv12_stream_with_ffmpeg(td, hevc_bs, "h265", "hevc", "hevc", "Main")
 
 
 def check_iolog_lengths_and_opt_in_gates() -> None:
@@ -109,20 +128,29 @@ def check_iolog_lengths_and_opt_in_gates() -> None:
     assert 'if (!PE_parse_boot_argn("zizhan_vpu_probe", &mode, sizeof(mode))) {\n    return;\n  }' in probe_txt
     assert "if (mode == 2u) {\n    zizhan_vpu_bringup::start();\n    return;\n  }" in probe_txt
     assert "if (mode == 3u) {\n    zizhan_vpu_bringup::startProbe3();\n    return;\n  }" in probe_txt
+    assert "if (mode == 4u) {\n    zizhan_vpu_bringup::startProbe4();\n    return;\n  }" in probe_txt
     assert "if (mode != 1u) {\n    return;\n  }" in probe_txt
 
     with open(BRINGUP_HDR, "r", encoding="utf-8") as fh:
         bringup_txt = fh.read()
-    probe3_logs = re.findall(r'IOLog\("(ZIZHAN_VPU_PROBE3:[^"]*)"', bringup_txt)
-    assert len(probe3_logs) >= 10, f"Expected PROBE3 IOLog lines, found {len(probe3_logs)}"
-    for fmt in probe3_logs:
-        expanded = fmt.replace("\\n", "\n").replace('\\"', '"')
-        expanded = re.sub(r"%\.(\d+)s", lambda m: "X" * int(m.group(1)), expanded)
-        expanded = expanded.replace("%s", "/pong/firmware/vpu20_4v.mbn")
-        expanded = re.sub(r"%ll[xdu]", "18446744073709551615", expanded)
-        expanded = re.sub(r"%l[xdu]", "4294967295", expanded)
-        expanded = re.sub(r"%[xdu]", "4294967295", expanded)
-        assert len(expanded) < 220, f"PROBE3 IOLog exceeds 220B safety limit ({len(expanded)}B): {fmt}"
+    for tag in ("ZIZHAN_VPU_PROBE3", "ZIZHAN_VPU_PROBE4"):
+        logs = re.findall(rf'IOLog\("({tag}:[^"]*)"', bringup_txt)
+        assert len(logs) >= 10, f"Expected {tag} IOLog lines, found {len(logs)}"
+        for fmt in logs:
+            expanded = fmt.replace("\\n", "\n").replace('\\"', '"')
+            expanded = re.sub(r"%\.(\d+)s", lambda m: "X" * int(m.group(1)), expanded)
+            expanded = expanded.replace("%s", "/pong/firmware/vpu20_4v.mbn")
+            expanded = re.sub(r"%ll[xdu]", "18446744073709551615", expanded)
+            expanded = re.sub(r"%l[xdu]", "4294967295", expanded)
+            expanded = re.sub(r"%[xdu]", "4294967295", expanded)
+            assert len(expanded) < 220, (
+                f"{tag} IOLog exceeds 220B safety limit ({len(expanded)}B): {fmt}"
+            )
+    assert "ZIZHAN_VPU_PROBE4: PASS codec=hevc " in bringup_txt
+    assert (
+        "ZIZHAN_VPU_PROBE4: TEARDOWN ipsc=%d closed=%d pas_x0=%lld td_rc=%d "
+        "fsr=0x%x rpmh=%d clk=%d smmu=%d quarantine=%u\\n"
+    ) in bringup_txt
 
 
 def check_ios18_mkernel_decode(td: str) -> None:
@@ -192,6 +220,7 @@ def check_ios18_mkernel_decode(td: str) -> None:
             "void zizhan_vpu_probe3_mkernel_anchor(void) {\n"
             "    zizhan_vpu_probe::start();\n"
             "    zizhan_vpu_bringup::startProbe3();\n"
+            "    zizhan_vpu_bringup::startProbe4();\n"
             "}\n"
         )
     for gpu_flag in (0, 1):

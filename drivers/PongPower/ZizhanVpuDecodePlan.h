@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Phase 3 (VPU-02): Pure-C SM8475 Iris2 HFI Gen2 H.264 single-frame hardware decode plan,
- * buffer calculator, guard-spaced IOVA layout validator, strict session wire codec, copyright-free
- * 128x128 Annex-B IDR test stream, NV12 sentinel/pixel verifier, and bounded SESSION_CLOSE state
- * machine for opt-in zizhan_vpu_probe=3.
+/* Phase 3 (VPU-02 / VPU-03a): Pure-C SM8475 Iris2 HFI Gen2 H.264 & HEVC (H.265) single-frame
+ * hardware decode plan, buffer calculator, guard-spaced IOVA layout validator, strict session wire
+ * codec, copyright-free 128x128 Annex-B IDR test streams, NV12 sentinel/pixel verifier, and bounded
+ * SESSION_CLOSE state machine for opt-in zizhan_vpu_probe=3 (AVC) and zizhan_vpu_probe=4 (HEVC).
  *
  * Authoritative protocol & buffer size references:
  *   - Linux mainline drivers/media/platform/qcom/iris/{iris_hfi_gen2_defines.h,
@@ -131,6 +131,106 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_h264_bitstream_valid(const uint8_t *bs, size_t 
     return (seen_mask == 7u) ? 1 : 0;
 }
 
+/* Copyright-free synthetic 128x128 solid-color (Y=0x52, U=0x68, V=0x98) HEVC (H.265 Main Profile
+ * general_profile_idc=1, Main Tier, Level 3.1, 8-bit 4:2:0) Annex-B IDR stream;
+ * verified 0-warning/0-error with ffprobe & ffmpeg -v warning -xerror (exact Y=82, U=104, V=152). */
+ZIZHAN_VPU_UNUSED static const uint8_t kZizhanVpuHevcIdr128x128[] = {
+    /* VPS (NAL type 32: Main Profile idc=1, Main Tier, Level 3.1, max_sub_layers=1) */
+    0x00u, 0x00u, 0x00u, 0x01u, 0x40u, 0x01u, 0x0cu, 0x01u, 0xffu, 0xffu, 0x01u, 0x60u,
+    0x00u, 0x00u, 0x03u, 0x00u, 0x90u, 0x00u, 0x00u, 0x03u, 0x00u, 0x00u, 0x03u, 0x00u,
+    0x5du, 0xbau, 0x02u, 0x40u,
+    /* SPS (NAL type 33: Main Profile idc=1, chroma_format_idc=1, 128x128, 8-bit) */
+    0x00u, 0x00u, 0x00u, 0x01u, 0x42u, 0x01u, 0x01u, 0x01u, 0x60u, 0x00u, 0x00u, 0x03u,
+    0x00u, 0x90u, 0x00u, 0x00u, 0x03u, 0x00u, 0x00u, 0x03u, 0x00u, 0x5du, 0xa0u, 0x10u,
+    0x20u, 0x20u, 0x59u, 0x6eu, 0xa4u, 0x93u, 0x2bu, 0x9au, 0x80u, 0x80u, 0x80u, 0x82u,
+    0x00u, 0x00u, 0x07u, 0xd0u, 0x00u, 0x00u, 0xc3u, 0x50u, 0x10u,
+    /* PPS (NAL type 34) */
+    0x00u, 0x00u, 0x00u, 0x01u, 0x44u, 0x01u, 0xc1u, 0x72u, 0xb4u, 0x22u, 0x40u,
+    /* IDR_N_LP Slice (NAL type 20: solid Y=0x52, U=0x68, V=0x98) */
+    0x00u, 0x00u, 0x00u, 0x01u, 0x28u, 0x01u, 0xafu, 0x04u, 0x78u, 0x3cu, 0x12u, 0x9au,
+    0x79u, 0xfcu, 0xddu, 0xffu, 0xffu, 0xfeu, 0x1au, 0xffu, 0x65u, 0xf1u, 0x68u, 0x66u,
+    0x5au, 0x25u, 0x98u, 0x44u, 0x18u, 0x5fu, 0x31u, 0xbau, 0x64u, 0xe0u, 0x54u, 0x3cu,
+    0x50u, 0x00u, 0x01u, 0x7fu
+};
+
+ZIZHAN_VPU_STATIC_ASSERT(sizeof(kZizhanVpuHevcIdr128x128) == 124u,
+                         "Canonical 128x128 HEVC Annex-B IDR stream must be 124 bytes");
+
+/* Pure-C HEVC Annex-B NAL / VPS / SPS / PPS / IDR validator (verifies canonical 4-byte start codes,
+ * 2-byte NAL headers, Main profile_idc == 1, and VPS(32) -> SPS(33) -> PPS(34) -> IDR(19/20)). */
+ZIZHAN_VPU_INLINE int zizhan_vpu_hevc_bitstream_valid(const uint8_t *bs, size_t len) {
+    if (!bs || len < 24u || len > ZIZHAN_VPU_DEC_BITSTREAM_ALLOC) {
+        return 0;
+    }
+    if (bs[0] != 0x00u || bs[1] != 0x00u || bs[2] != 0x00u || bs[3] != 0x01u) {
+        return 0;
+    }
+    uint32_t seen_mask = 0u;
+    size_t i = 0u;
+    while (i + 5u < len) {
+        if (bs[i] == 0x00u && bs[i + 1u] == 0x00u &&
+            bs[i + 2u] == 0x00u && bs[i + 3u] == 0x01u) {
+            const uint8_t hdr0 = bs[i + 4u];
+            const uint8_t hdr1 = bs[i + 5u];
+            if ((hdr0 & 0x80u) != 0u) {
+                return 0; /* forbidden_zero_bit must be 0 */
+            }
+            const uint8_t layer_id = (uint8_t)(((hdr0 & 0x01u) << 5) | ((hdr1 >> 3) & 0x1fu));
+            const uint8_t tid_plus1 = (uint8_t)(hdr1 & 0x07u);
+            if (layer_id != 0u || tid_plus1 == 0u) {
+                return 0;
+            }
+            const uint8_t nal_type = (uint8_t)((hdr0 >> 1) & 0x3fu);
+            size_t next = i + 6u;
+            while (next + 3u < len) {
+                if (bs[next] == 0x00u && bs[next + 1u] == 0x00u &&
+                    bs[next + 2u] == 0x00u && bs[next + 3u] == 0x01u) {
+                    break;
+                }
+                if (bs[next] == 0x00u && bs[next + 1u] == 0x00u && bs[next + 2u] == 0x01u) {
+                    return 0; /* require canonical 4-byte start codes */
+                }
+                ++next;
+            }
+            const size_t nal_end = (next + 3u < len) ? next : len;
+            const size_t rbsp_bytes = nal_end - (i + 6u);
+            if (rbsp_bytes == 0u) {
+                return 0;
+            }
+            if (nal_type == 32u) {
+                /* VPS: profile_tier_level starts at RBSP byte 4 (bs[i + 10]) */
+                if (rbsp_bytes < 6u || (bs[i + 10u] & 0x1fu) != 1u) {
+                    return 0; /* HEVC Main profile_idc == 1 */
+                }
+                seen_mask |= 1u;
+            } else if (nal_type == 33u) {
+                /* SPS: profile_tier_level starts at RBSP byte 1 (bs[i + 7]) */
+                if ((seen_mask & 1u) == 0u || rbsp_bytes < 12u ||
+                    (bs[i + 7u] & 0x1fu) != 1u) {
+                    return 0; /* HEVC Main profile_idc == 1 */
+                }
+                seen_mask |= 2u;
+            } else if (nal_type == 34u) {
+                if ((seen_mask & 3u) != 3u || rbsp_bytes < 2u) {
+                    return 0;
+                }
+                seen_mask |= 4u;
+            } else if (nal_type == 19u || nal_type == 20u) {
+                /* IDR_W_RADL (19) or IDR_N_LP (20): first_slice_segment_in_pic_flag == 1 */
+                if ((seen_mask & 7u) != 7u || rbsp_bytes < 4u ||
+                    (bs[i + 6u] & 0x80u) == 0u) {
+                    return 0;
+                }
+                seen_mask |= 8u;
+            }
+            i = nal_end;
+        } else {
+            ++i;
+        }
+    }
+    return (seen_mask == 15u) ? 1 : 0;
+}
+
 /* =========================================================================
  * 2. HFI Gen2 Session Commands, Properties, Buffer Descriptor & Error Codes
  *    (iris_hfi_gen2_defines.h / iris_hfi_common.h)
@@ -221,9 +321,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_h264_bitstream_valid(const uint8_t *bs, size_t 
  * MATRIX_COEFF_RESERVED(3) | (UNSPECIFIED_COLOR_FORMAT(5) << 26) = 0x14000003u (IrisSession.c:562) */
 #define ZIZHAN_HFI_DEFAULT_COLOR_INFO               0x14000003u
 
-/* VPU2 H.264 default capability values (iris_hfi_gen2.c inst_fw_cap_milos_dec) */
+/* VPU2 H.264 & HEVC default capability values (hfi_property.h / msm_vidc_waipio.c / iris_hfi_gen2.c) */
 #define ZIZHAN_HFI_H264_PROFILE_HIGH                4u
 #define ZIZHAN_HFI_H264_LEVEL_5_1                   15u
+#define ZIZHAN_HFI_H265_PROFILE_MAIN                0u
+#define ZIZHAN_HFI_H265_LEVEL_5                     7u
+#define ZIZHAN_HFI_H265_TIER_MAIN                   0u
+#define ZIZHAN_HFI_H265_TIER_HIGH                   1u
 #define ZIZHAN_HFI_DEFAULT_HOST_MAX_BUF_COUNT       64u
 #define ZIZHAN_HFI_STAGE_1                          1u
 #define ZIZHAN_HFI_STAGE_2                          2u
@@ -410,6 +514,112 @@ ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h264d_raw_nv12_size(uint32_t dst_w, uint32
     return zizhan_vpu_align_u32(y_stride * y_scanlines + uv_stride * uv_scanlines, 4096u);
 }
 
+/* Iris2 HEVC (h265d) internal buffer calculators verified against SM8475 vpu20_4v.mbn
+ * (h265Dec_LoadResources @ 0x4d908, literal H265D_MAX_SLICE=3600 @ 0x26374), mainline
+ * iris_vpu_buffer.c, hfi_buffer_iris2.h, and UniXNU-sheng IrisBuffers.c. */
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_persist_size(void) {
+    /* ALIGN(1024*100 + 48*3072 + 4097*4 + 32*4096 + 32*768, 256) == 422144 */
+    return zizhan_vpu_align_u32(
+        1024u * 100u + 48u * 3072u + 4097u * 4u + 32u * 4096u + 32u * 768u, 256u);
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_bin_size(uint32_t width, uint32_t height,
+                                                     uint32_t num_vpp_pipes) {
+    if (width == 0u || height == 0u || num_vpp_pipes == 0u || width > 8192u || height > 8192u) {
+        return 0u;
+    }
+    const uint32_t aw = zizhan_vpu_align_u32(width, 16u);
+    const uint32_t ah = zizhan_vpu_align_u32(height, 16u);
+    const uint32_t thresh = 1280u * 736u;
+    const uint32_t prod = aw * ah;
+    const uint32_t size_yuv = (prod <= thresh) ? ((thresh * 3u) >> 1) : ((prod * 3u) >> 1);
+    /* H265_CABAC_HDR_RATIO_HD_TOT == 2, H265_CABAC_RES_RATIO_HD_TOT == 2 */
+    const uint32_t hdr = zizhan_vpu_align_u32((size_yuv * 2u) / num_vpp_pipes, 256u) * num_vpp_pipes;
+    const uint32_t res = zizhan_vpu_align_u32((size_yuv * 2u) / num_vpp_pipes, 256u) * num_vpp_pipes;
+    return hdr + res;
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_comv_size(uint32_t width, uint32_t height,
+                                                      uint32_t comv_bufcount) {
+    if (width == 0u || height == 0u || comv_bufcount == 0u ||
+        width > 8192u || height > 8192u || comv_bufcount > 64u) {
+        return 0u;
+    }
+    const uint32_t wmbs = (width + 15u) >> 4;
+    const uint32_t hmbs = (height + 15u) >> 4;
+    const uint32_t per_buf = zizhan_vpu_align_u32((wmbs * hmbs) << 8, 512u);
+    const uint64_t total = (uint64_t)per_buf * (uint64_t)comv_bufcount + 512ULL;
+    if (total > 0x7fffffffULL) {
+        return 0u;
+    }
+    return (uint32_t)total;
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_non_comv_size(uint32_t width, uint32_t height,
+                                                          uint32_t num_vpp_pipes) {
+    (void)num_vpp_pipes;
+    if (width == 0u || height == 0u || width > 8192u || height > 8192u) {
+        return 0u;
+    }
+    const uint32_t lcu = (zizhan_vpu_align_u32(width, 64u) / 16u) *
+                         (zizhan_vpu_align_u32(height, 64u) / 16u);
+    uint32_t slices = zizhan_vpu_align_u32(lcu * 32u, 256u);
+    if (slices > 3601u) {
+        slices = 3601u; /* H265D_MAX_SLICE (3600) + 1 */
+    }
+    const uint32_t size_bse = 2u * slices * 64u;
+    uint32_t size_vpp = 2u * zizhan_vpu_align_u32(slices, 4u) * 256u;
+    if (size_vpp > (1u << 20)) {
+        size_vpp = (1u << 20);
+    }
+    const uint32_t size_rps = 32u * 20u * 22u * 4u;
+    const uint32_t size_wpp = 4u * lcu;
+    const uint32_t size_hw_pic = 32u * 2048u;
+    const uint32_t total = zizhan_vpu_align_u32(size_bse, 256u) +
+                           zizhan_vpu_align_u32(size_vpp, 256u) +
+                           zizhan_vpu_align_u32(size_rps, 256u) +
+                           zizhan_vpu_align_u32(size_wpp, 256u) +
+                           zizhan_vpu_align_u32(size_hw_pic, 256u) +
+                           4096u;
+    return zizhan_vpu_align_u32(total, 256u);
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_line_size(uint32_t width, uint32_t height,
+                                                      int is_opb, uint32_t num_vpp_pipes) {
+    if (width == 0u || height == 0u || num_vpp_pipes == 0u || width > 8192u || height > 8192u) {
+        return 0u;
+    }
+    const uint32_t fe_top_data = 640u * (zizhan_vpu_align_u32(width, 64u) + 8u) * 2u;
+    const uint32_t fe_top_ctrl = 64u * (zizhan_vpu_align_u32(width, 64u) / 16u);
+    const uint32_t fe_left_ctrl = 64u * (zizhan_vpu_align_u32(height, 64u) / 16u);
+    const uint32_t se_l16 = ((height + 15u) / 8u) * 16u;
+    const uint32_t se_l32 = ((height + 31u) / 8u) * 16u;
+    const uint32_t se_l64 = ((height + 63u) / 8u) * 16u;
+    uint32_t se_left_ctrl = (se_l32 > se_l64) ? se_l32 : se_l64;
+    if (se_l16 > se_left_ctrl) {
+        se_left_ctrl = se_l16;
+    }
+    const uint32_t se_top_ctrl = 128u * ((width + 15u) >> 4);
+    const uint32_t pe_top_data = 384u * (zizhan_vpu_align_u32(width, 16u) / 16u);
+    const uint32_t vsp_top = ((width + 63u) >> 6) * 128u;
+    const uint32_t vsp_left = ((height + 63u) >> 6) * 128u;
+    const uint32_t recon_meta = zizhan_vpu_align_u32(height, 16u) * 32u;
+    const uint32_t qp = zizhan_vpu_div_round_up_u32(width, 64u) *
+                        zizhan_vpu_div_round_up_u32(height, 64u) * 128u;
+    const uint32_t sz = zizhan_vpu_align_u32(fe_top_data, 256u) +
+                        zizhan_vpu_align_u32(fe_top_ctrl, 256u) +
+                        zizhan_vpu_align_u32(fe_left_ctrl, 256u) * num_vpp_pipes +
+                        zizhan_vpu_align_u32(se_left_ctrl, 256u) * num_vpp_pipes +
+                        zizhan_vpu_align_u32(se_top_ctrl, 256u) +
+                        zizhan_vpu_align_u32(pe_top_data, 256u) +
+                        zizhan_vpu_align_u32(vsp_top, 256u) +
+                        zizhan_vpu_align_u32(vsp_left, 256u) * num_vpp_pipes +
+                        zizhan_vpu_align_u32(recon_meta, 256u) * 4u +
+                        zizhan_vpu_align_u32(qp, 256u);
+    const uint32_t vpss_lb = is_opb ? zizhan_vpu_vpss_lb_size(width, height) : 0u;
+    return zizhan_vpu_align_u32(sz + vpss_lb, 256u);
+}
+
 /* =========================================================================
  * 4. Guard-Spaced Decode DMA IOVA Layout & Sub-Buffer Slice Validator
  * ========================================================================= */
@@ -473,10 +683,14 @@ ZIZHAN_VPU_INLINE ZizhanVpuDecodeSlice zizhan_vpu_decode_push_slice(ZizhanVpuDec
 }
 
 /* Plans 50 page-aligned decode sub-buffers separated by 4 KiB unmapped SMMU guard pages,
- * sized for up to 256x256 coded resolution and up to 20 DPB/RAW output slots (~19.1 MiB). */
-ZIZHAN_VPU_INLINE int zizhan_vpu_decode_layout_init(ZizhanVpuDecodeLayout *ly, uint32_t base_iova) {
+ * sized for up to 256x256 coded resolution and up to 20 DPB/RAW output slots
+ * (~19.1 MiB for AVC, ~21.2 MiB for HEVC; strictly < 24 MiB kDecodePagesMax). */
+ZIZHAN_VPU_INLINE int zizhan_vpu_decode_layout_init_for_codec(ZizhanVpuDecodeLayout *ly,
+                                                              uint32_t base_iova,
+                                                              uint32_t codec) {
     if (!ly || (base_iova & 4095u) != 0u ||
-        base_iova < ZIZHAN_VPU_IOVA_BASE + ZIZHAN_IRIS_UC_REGION_SIZE) {
+        base_iova < ZIZHAN_VPU_IOVA_BASE + ZIZHAN_IRIS_UC_REGION_SIZE ||
+        (codec != ZIZHAN_HFI_CODEC_DECODE_AVC && codec != ZIZHAN_HFI_CODEC_DECODE_HEVC)) {
         return -1;
     }
     zizhan_vpu_mem_zero_local(ly, sizeof(*ly));
@@ -485,27 +699,35 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_layout_init(ZizhanVpuDecodeLayout *ly, u
     uint32_t cur_off = 0u;
     int ovf = 0;
 
+    const int is_hevc = (codec == ZIZHAN_HFI_CODEC_DECODE_HEVC) ? 1 : 0;
     const uint32_t max_w = ZIZHAN_VPU_DEC_MAX_CODED_WIDTH;
     const uint32_t max_h = ZIZHAN_VPU_DEC_MAX_CODED_HEIGHT;
     const uint32_t max_dst_w = zizhan_vpu_align_u32(max_w, 128u);
     const uint32_t max_dst_h = zizhan_vpu_align_u32(max_h, 32u);
 
-    ly->persist = zizhan_vpu_decode_push_slice(
-        ly, zizhan_vpu_h264d_persist_size(), &cur_iova, &cur_off, &ovf);
+    const uint32_t persist_sz = is_hevc ? zizhan_vpu_h265d_persist_size()
+                                        : zizhan_vpu_h264d_persist_size();
+    const uint32_t bin_sz = is_hevc
+                                ? zizhan_vpu_h265d_bin_size(max_w, max_h, ZIZHAN_VPU_VPP_PIPES)
+                                : zizhan_vpu_h264d_bin_size(max_w, max_h, ZIZHAN_VPU_VPP_PIPES);
+    const uint32_t comv_sz =
+        is_hevc ? zizhan_vpu_h265d_comv_size(max_w, max_h, ZIZHAN_VPU_DEC_MAX_SLOTS)
+                : zizhan_vpu_h264d_comv_size(max_w, max_h, ZIZHAN_VPU_DEC_MAX_SLOTS);
+    const uint32_t non_comv_sz =
+        is_hevc ? zizhan_vpu_h265d_non_comv_size(max_w, max_h, ZIZHAN_VPU_VPP_PIPES)
+                : zizhan_vpu_h264d_non_comv_size(max_w, max_h, ZIZHAN_VPU_VPP_PIPES);
+    const uint32_t line_sz =
+        is_hevc ? zizhan_vpu_h265d_line_size(max_w, max_h, 1, ZIZHAN_VPU_VPP_PIPES)
+                : zizhan_vpu_h264d_line_size(max_w, max_h, 1, ZIZHAN_VPU_VPP_PIPES);
+
+    ly->persist = zizhan_vpu_decode_push_slice(ly, persist_sz, &cur_iova, &cur_off, &ovf);
 
     for (uint32_t bank = 0u; bank < 2u; ++bank) {
-        ly->bin[bank] = zizhan_vpu_decode_push_slice(
-            ly, zizhan_vpu_h264d_bin_size(max_w, max_h, ZIZHAN_VPU_VPP_PIPES),
-            &cur_iova, &cur_off, &ovf);
-        ly->comv[bank] = zizhan_vpu_decode_push_slice(
-            ly, zizhan_vpu_h264d_comv_size(max_w, max_h, ZIZHAN_VPU_DEC_MAX_SLOTS),
-            &cur_iova, &cur_off, &ovf);
-        ly->non_comv[bank] = zizhan_vpu_decode_push_slice(
-            ly, zizhan_vpu_h264d_non_comv_size(max_w, max_h, ZIZHAN_VPU_VPP_PIPES),
-            &cur_iova, &cur_off, &ovf);
-        ly->line[bank] = zizhan_vpu_decode_push_slice(
-            ly, zizhan_vpu_h264d_line_size(max_w, max_h, 1, ZIZHAN_VPU_VPP_PIPES),
-            &cur_iova, &cur_off, &ovf);
+        ly->bin[bank] = zizhan_vpu_decode_push_slice(ly, bin_sz, &cur_iova, &cur_off, &ovf);
+        ly->comv[bank] = zizhan_vpu_decode_push_slice(ly, comv_sz, &cur_iova, &cur_off, &ovf);
+        ly->non_comv[bank] =
+            zizhan_vpu_decode_push_slice(ly, non_comv_sz, &cur_iova, &cur_off, &ovf);
+        ly->line[bank] = zizhan_vpu_decode_push_slice(ly, line_sz, &cur_iova, &cur_off, &ovf);
     }
 
     ly->bitstream = zizhan_vpu_decode_push_slice(
@@ -527,6 +749,11 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_layout_init(ZizhanVpuDecodeLayout *ly, u
     ly->iova_end = cur_iova;
     ly->total_backing_bytes = cur_off;
     return 0;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vpu_decode_layout_init(ZizhanVpuDecodeLayout *ly, uint32_t base_iova) {
+    return zizhan_vpu_decode_layout_init_for_codec(
+        ly, base_iova, ZIZHAN_HFI_CODEC_DECODE_AVC);
 }
 
 /* Verifies all 50 decode slices lie strictly inside [0x25800000, 0xe0000000), never overlap
@@ -1042,6 +1269,7 @@ typedef struct {
 
 /* Held inside heap-allocated Probe2Runtime (NEVER on a 16 KiB kernel stack). */
 typedef struct {
+    uint32_t codec;
     uint32_t stage;
     int result_code;
     int close_rc;
@@ -1117,6 +1345,7 @@ typedef struct {
 } ZizhanVpuDecodeState;
 
 typedef struct {
+    uint32_t codec; /* 0 or ZIZHAN_HFI_CODEC_DECODE_AVC -> AVC; ZIZHAN_HFI_CODEC_DECODE_HEVC -> HEVC */
     const ZizhanVpuDecodeLayout *layout;
     volatile uint8_t *decode_backing_va;
     uint32_t decode_backing_bytes;
@@ -1348,6 +1577,10 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_send_buffer(volatile uint8_t *uc_va,
                                    port, raw, 64u);
 }
 
+ZIZHAN_VPU_INLINE int zizhan_vpu_dec_is_hevc(uint32_t codec) {
+    return (codec == ZIZHAN_HFI_CODEC_DECODE_HEVC) ? 1 : 0;
+}
+
 ZIZHAN_VPU_INLINE int zizhan_vpu_dec_queue_input_internals(volatile uint8_t *uc_va,
                                                            ZizhanVpuDecodeState *st,
                                                            const ZizhanVpuDecodeLayout *ly,
@@ -1376,14 +1609,25 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_queue_input_internals(volatile uint8_t *uc_
         non_comv_sz = st->bank_non_comv_sz[bank];
         line_sz = st->bank_line_sz[bank];
     } else {
-        bin_sz = zizhan_vpu_h264d_bin_size(
-            st->src_width, st->src_height, ZIZHAN_VPU_VPP_PIPES);
-        comv_sz = zizhan_vpu_h264d_comv_size(
-            st->src_width, st->src_height, st->output_min_count);
-        non_comv_sz = zizhan_vpu_h264d_non_comv_size(
-            st->src_width, st->src_height, ZIZHAN_VPU_VPP_PIPES);
-        line_sz = zizhan_vpu_h264d_line_size(
-            st->src_width, st->src_height, 1, ZIZHAN_VPU_VPP_PIPES);
+        if (zizhan_vpu_dec_is_hevc(st->codec)) {
+            bin_sz = zizhan_vpu_h265d_bin_size(
+                st->src_width, st->src_height, ZIZHAN_VPU_VPP_PIPES);
+            comv_sz = zizhan_vpu_h265d_comv_size(
+                st->src_width, st->src_height, st->output_min_count);
+            non_comv_sz = zizhan_vpu_h265d_non_comv_size(
+                st->src_width, st->src_height, ZIZHAN_VPU_VPP_PIPES);
+            line_sz = zizhan_vpu_h265d_line_size(
+                st->src_width, st->src_height, 1, ZIZHAN_VPU_VPP_PIPES);
+        } else {
+            bin_sz = zizhan_vpu_h264d_bin_size(
+                st->src_width, st->src_height, ZIZHAN_VPU_VPP_PIPES);
+            comv_sz = zizhan_vpu_h264d_comv_size(
+                st->src_width, st->src_height, st->output_min_count);
+            non_comv_sz = zizhan_vpu_h264d_non_comv_size(
+                st->src_width, st->src_height, ZIZHAN_VPU_VPP_PIPES);
+            line_sz = zizhan_vpu_h264d_line_size(
+                st->src_width, st->src_height, 1, ZIZHAN_VPU_VPP_PIPES);
+        }
 
         if (bin_sz == 0u || bin_sz > ly->bin[bank].alloc_bytes ||
             comv_sz == 0u || comv_sz > ly->comv[bank].alloc_bytes ||
@@ -1462,9 +1706,15 @@ ZIZHAN_VPU_INLINE void zizhan_vpu_dec_init_src_subcr_defaults(ZizhanVpuDecodeSta
     st->src_subcr.fw_min_count = st->output_min_count;
     st->src_subcr.pic_order_cnt = 0u;
     st->src_subcr.color_info = ZIZHAN_HFI_DEFAULT_COLOR_INFO;
-    st->src_subcr.profile = ZIZHAN_HFI_H264_PROFILE_HIGH;
-    st->src_subcr.level = ZIZHAN_HFI_H264_LEVEL_5_1;
-    st->src_subcr.tier = 1u;
+    if (zizhan_vpu_dec_is_hevc(st->codec)) {
+        st->src_subcr.profile = ZIZHAN_HFI_H265_PROFILE_MAIN;
+        st->src_subcr.level = ZIZHAN_HFI_H265_LEVEL_5;
+        st->src_subcr.tier = ZIZHAN_HFI_H265_TIER_HIGH;
+    } else {
+        st->src_subcr.profile = ZIZHAN_HFI_H264_PROFILE_HIGH;
+        st->src_subcr.level = ZIZHAN_HFI_H264_LEVEL_5_1;
+        st->src_subcr.tier = 1u;
+    }
 }
 
 /* Parses a single HFI Gen2 message from MSG_Q following iris_hfi_gen2_response.c range order
@@ -1717,12 +1967,15 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_hfi_parse_session_response(const uint8_t *msg,
             const uint32_t c_bot = st->src_subcr.crop_offsets[1] & 0xffffu;
             const uint32_t c_right = (st->src_subcr.crop_offsets[1] >> 16) & 0xffffu;
 
+            const uint32_t align_mask = zizhan_vpu_dec_is_hevc(st->codec) ? 7u : 15u;
             if (w < 64u || h < 64u ||
                 w > ZIZHAN_VPU_DEC_MAX_CODED_WIDTH || h > ZIZHAN_VPU_DEC_MAX_CODED_HEIGHT ||
-                (w & 15u) != 0u || (h & 15u) != 0u ||
+                (w & align_mask) != 0u || (h & align_mask) != 0u ||
                 c_left + c_right >= w || c_top + c_bot >= h ||
                 st->src_subcr.bit_depth != ZIZHAN_HFI_BIT_DEPTH_8 ||
                 (st->src_subcr.coded_frames & ZIZHAN_HFI_BITMASK_FRAME_MBS_ONLY_FLAG) == 0u ||
+                (zizhan_vpu_dec_is_hevc(st->codec) &&
+                 st->src_subcr.tier > ZIZHAN_HFI_H265_TIER_HIGH) ||
                 st->src_subcr.fw_min_count > ZIZHAN_VPU_DEC_MAX_SLOTS) {
                 st->hfi_error_code = ZIZHAN_HFI_ERROR_STREAM_UNSUPPORTED;
                 zizhan_vpu_dec_latch_error(st, pkt_type, ZIZHAN_HFI_ERROR_STREAM_UNSUPPORTED);
@@ -1890,24 +2143,27 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_wait_count(const ZizhanVpuDecodeRequest *re
     return ZIZHAN_VPU_DEC_ERR_TIMEOUT;
 }
 
-/* Executes the complete bounded H.264 single-frame hardware decode session:
+/* Executes the complete bounded H.264 (probe=3) or HEVC (probe=4) single-frame hardware decode
+ * session against SM8475 vpu20_4v.mbn:
  *   1. Pre-fills all RAW NV12 buffers with 0xA5 sentinel and copies Annex-B IDR into BITSTREAM;
- *   2. HFI_CMD_OPEN + HFI_PROP_CODEC(AVC) + HFI_PROP_DEC_DEFAULT_HEADER(0);
- *   3. STREAMON_INPUT (9 input config_params + VPU2 caps + PERSIST + bank0 {BIN,COMV,NON_COMV,LINE}
+ *   2. HFI_CMD_OPEN + HFI_PROP_CODEC(AVC=1 / HEVC=3) + HFI_PROP_DEC_DEFAULT_HEADER(0);
+ *   3. STREAMON_INPUT (codec-specific input config_params: 9 props for AVC vs 8 dec_in_hevc props
+ *      with TIER=PAYLOAD_U32_ENUM for HEVC + VPU2 caps + PERSIST + bank0 {BIN,COMV,NON_COMV,LINE}
  *      + SUBSCRIBE_MODE(IPSC + PROPERTY) + HFI_CMD_START(BITSTREAM)) + HFI_CMD_BUFFER(BITSTREAM);
  *   4. Bounded wait for FirstIpsc (HFI_CMD_SETTINGS_CHANGE on PORT_BITSTREAM);
- *   5. STREAMON_OUTPUT (OPB_ENABLE=1, COLOR_FORMAT=NV12, LINEAR_STRIDE_SCANLINE, bank0 release +
- *      bank1 queue + STAGE/PIPE + HFI_CMD_RESUME(BITSTREAM, SETTINGS_CHANGE) when IPSC occurred,
- *      SUBSCRIBE_MODE(OPSC + 9 dst_subcr props + PROPERTY) + HFI_CMD_START(RAW) + DPB & RAW queue)
+ *   5. STREAMON_OUTPUT (bank0 original-size release + COLOR_FORMAT=NV12, LINEAR_STRIDE_SCANLINE,
+ *      BUFFER_HOST_MAX_COUNT=64, SUBSCRIBE_MODE(OPSC + dst_subcr echo + PROPERTY) + bank1 queue +
+ *      STAGE/PIPE + HFI_CMD_START(RAW) + DPB & RAW queue + HFI_CMD_RESUME(BITSTREAM, PAYLOAD_NONE))
  *      followed by HFI_CMD_DRAIN(BITSTREAM) to flush the lone IDR frame immediately;
  *   6. Bounded wait for HFI_CMD_BUFFER(RAW, data_size > 0) + NV12 pixel verification;
  *   7. Unconditional HFI_CMD_STOP(RAW) + HFI_CMD_STOP(BITSTREAM) + HFI_CMD_CLOSE on BOTH success
  *      and any error before returning to Step 10 two-phase hardware power-off. */
-ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeRequest *req,
-                                                        volatile uint8_t *uc_va,
-                                                        uint32_t *io_header_id,
-                                                        uint32_t *io_packet_id,
-                                                        ZizhanVpuDecodeState *st) {
+ZIZHAN_VPU_INLINE int zizhan_vpu_decode_session_run_codec(const ZizhanVpuDecodeRequest *req,
+                                                          uint32_t forced_codec,
+                                                          volatile uint8_t *uc_va,
+                                                          uint32_t *io_header_id,
+                                                          uint32_t *io_packet_id,
+                                                          ZizhanVpuDecodeState *st) {
     if (!st) {
         return ZIZHAN_VPU_DEC_ERR_ARG;
     }
@@ -1919,17 +2175,33 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
         st->result_code = ZIZHAN_VPU_DEC_ERR_ARG;
         return st->result_code;
     }
+    uint32_t codec = (forced_codec != 0u) ? forced_codec : req->codec;
+    if (codec == 0u) {
+        codec = ZIZHAN_HFI_CODEC_DECODE_AVC;
+    }
+    if (codec != ZIZHAN_HFI_CODEC_DECODE_AVC && codec != ZIZHAN_HFI_CODEC_DECODE_HEVC) {
+        st->result_code = ZIZHAN_VPU_DEC_ERR_ARG;
+        return st->result_code;
+    }
+    const int is_hevc = zizhan_vpu_dec_is_hevc(codec);
+    const uint32_t persist_sz = is_hevc ? zizhan_vpu_h265d_persist_size()
+                                        : zizhan_vpu_h264d_persist_size();
     if (!zizhan_vpu_decode_layout_valid(req->layout, req->uc_iova, req->uc_bytes) ||
-        req->decode_backing_bytes < req->layout->total_backing_bytes) {
+        req->decode_backing_bytes < req->layout->total_backing_bytes ||
+        req->layout->persist.alloc_bytes < persist_sz) {
         st->result_code = ZIZHAN_VPU_DEC_ERR_LAYOUT;
         return st->result_code;
     }
-    if (!zizhan_vpu_h264_bitstream_valid(req->bitstream, req->bitstream_bytes)) {
+    const int bs_ok = is_hevc
+                          ? zizhan_vpu_hevc_bitstream_valid(req->bitstream, req->bitstream_bytes)
+                          : zizhan_vpu_h264_bitstream_valid(req->bitstream, req->bitstream_bytes);
+    if (!bs_ok) {
         st->result_code = ZIZHAN_VPU_DEC_ERR_BITSTREAM;
         return st->result_code;
     }
 
     const ZizhanVpuDecodeLayout *ly = req->layout;
+    st->codec = codec;
     st->session_id = ZIZHAN_VPU_DEC_SESSION_ID;
     st->src_width = ZIZHAN_VPU_DEC_DEFAULT_WIDTH;
     st->src_height = ZIZHAN_VPU_DEC_DEFAULT_HEIGHT;
@@ -1957,8 +2229,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
 
     int rc = ZIZHAN_VPU_DEC_OK;
 
-    /* Stage 1: OPEN (wait ack) -> CODEC(AVC) + DEC_DEFAULT_HEADER(0) + STREAMON_INPUT (wait ack)
-     *          -> HFI_CMD_BUFFER(BITSTREAM) */
+    /* Stage 1: OPEN (wait ack) -> CODEC(AVC/HEVC) + DEC_DEFAULT_HEADER(0) + STREAMON_INPUT
+     *          (wait ack) -> HFI_CMD_BUFFER(BITSTREAM) */
     st->stage = ZIZHAN_VPU_DEC_STAGE_OPEN_INPUT;
     /* HFI_CMD_OPEN carries header.session_id == 0 and payload == st->session_id (1u) */
     rc = zizhan_vpu_dec_send_u32(
@@ -1980,7 +2252,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
     rc = zizhan_vpu_dec_send_u32(
         uc_va, st, st->session_id, io_header_id, io_packet_id,
         ZIZHAN_HFI_PROP_CODEC, ZIZHAN_HFI_HOST_FLAGS_NONE,
-        ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_NONE, ZIZHAN_HFI_CODEC_DECODE_AVC);
+        ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_NONE, codec);
     if (rc == ZIZHAN_VPU_DEC_OK) {
         rc = zizhan_vpu_dec_send_u32(
             uc_va, st, st->session_id, io_header_id, io_packet_id,
@@ -1991,7 +2263,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
         goto session_teardown;
     }
 
-    /* Input config_params (dec_in_default: 9 properties) */
+    /* Input config_params: dec_in_default (9 props) for AVC; dec_in_hevc (8 props) for HEVC */
     if (rc == ZIZHAN_VPU_DEC_OK) {
         rc = zizhan_vpu_dec_send_u32(
             uc_va, st, st->session_id, io_header_id, io_packet_id,
@@ -2012,7 +2284,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             ZIZHAN_HFI_PROP_LUMA_CHROMA_BIT_DEPTH, ZIZHAN_HFI_HOST_FLAGS_NONE,
             ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, st->src_subcr.bit_depth);
     }
-    if (rc == ZIZHAN_VPU_DEC_OK) {
+    if (!is_hevc && rc == ZIZHAN_VPU_DEC_OK) {
         rc = zizhan_vpu_dec_send_u32(
             uc_va, st, st->session_id, io_header_id, io_packet_id,
             ZIZHAN_HFI_PROP_CODED_FRAMES, ZIZHAN_HFI_HOST_FLAGS_NONE,
@@ -2024,7 +2296,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             ZIZHAN_HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, ZIZHAN_HFI_HOST_FLAGS_NONE,
             ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, st->src_subcr.fw_min_count);
     }
-    if (rc == ZIZHAN_VPU_DEC_OK) {
+    if (!is_hevc && rc == ZIZHAN_VPU_DEC_OK) {
         rc = zizhan_vpu_dec_send_u32(
             uc_va, st, st->session_id, io_header_id, io_packet_id,
             ZIZHAN_HFI_PROP_PIC_ORDER_CNT_TYPE, ZIZHAN_HFI_HOST_FLAGS_NONE,
@@ -2042,6 +2314,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             ZIZHAN_HFI_PROP_LEVEL, ZIZHAN_HFI_HOST_FLAGS_NONE,
             ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_BITSTREAM, st->src_subcr.level);
     }
+    if (is_hevc && rc == ZIZHAN_VPU_DEC_OK) {
+        /* SM8475 vpu20_4v.mbn descriptor @ 0x0f28f8 requires PAYLOAD_U32_ENUM (0x9) for TIER */
+        rc = zizhan_vpu_dec_send_u32(
+            uc_va, st, st->session_id, io_header_id, io_packet_id,
+            ZIZHAN_HFI_PROP_TIER, ZIZHAN_HFI_HOST_FLAGS_NONE,
+            ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_BITSTREAM, st->src_subcr.tier);
+    }
     if (rc == ZIZHAN_VPU_DEC_OK) {
         rc = zizhan_vpu_dec_send_u32(
             uc_va, st, st->session_id, io_header_id, io_packet_id,
@@ -2049,7 +2328,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             ZIZHAN_HFI_PAYLOAD_32_PACKED, ZIZHAN_HFI_PORT_BITSTREAM, st->src_subcr.color_info);
     }
 
-    /* VPU2 decoder capabilities (inst_fw_cap_milos_dec: no AV1 properties on vpu20_4v) */
+    /* VPU2 decoder capabilities (inst_fw_cap_milos_dec / waipio: zero VPU3-only properties) */
     if (rc == ZIZHAN_VPU_DEC_OK) {
         rc = zizhan_vpu_dec_send_u32(
             uc_va, st, st->session_id, io_header_id, io_packet_id,
@@ -2061,6 +2340,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             uc_va, st, st->session_id, io_header_id, io_packet_id,
             ZIZHAN_HFI_PROP_LEVEL, ZIZHAN_HFI_HOST_FLAGS_NONE,
             ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_RAW, st->src_subcr.level);
+    }
+    if (is_hevc && rc == ZIZHAN_VPU_DEC_OK) {
+        rc = zizhan_vpu_dec_send_u32(
+            uc_va, st, st->session_id, io_header_id, io_packet_id,
+            ZIZHAN_HFI_PROP_TIER, ZIZHAN_HFI_HOST_FLAGS_NONE,
+            ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_RAW, st->src_subcr.tier);
     }
     if (rc == ZIZHAN_VPU_DEC_OK) {
         rc = zizhan_vpu_dec_send_u32(
@@ -2094,7 +2379,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
         rc = zizhan_vpu_dec_send_buffer(
             uc_va, st, io_header_id, io_packet_id, ZIZHAN_HFI_PORT_NONE,
             ZIZHAN_HFI_BUFFER_PERSIST, 0u, ly->persist.iova,
-            zizhan_vpu_h264d_persist_size(), 0u, 0u, 0ULL, 0);
+            persist_sz, 0u, 0u, 0ULL, 0);
     }
     if (rc == ZIZHAN_VPU_DEC_OK) {
         rc = zizhan_vpu_dec_queue_input_internals(
@@ -2103,7 +2388,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
 
     /* Subscribe input PORT_SETTINGS_CHANGE + PROPERTY(NO_OUTPUT), then START(BITSTREAM) */
     {
-        const uint32_t in_psc_props[9] = {
+        const uint32_t in_psc_avc[9] = {
             ZIZHAN_HFI_PROP_BITSTREAM_RESOLUTION,
             ZIZHAN_HFI_PROP_CROP_OFFSETS,
             ZIZHAN_HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
@@ -2114,12 +2399,23 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             ZIZHAN_HFI_PROP_LEVEL,
             ZIZHAN_HFI_PROP_SIGNAL_COLOR_INFO
         };
+        const uint32_t in_psc_hevc[8] = {
+            ZIZHAN_HFI_PROP_BITSTREAM_RESOLUTION,
+            ZIZHAN_HFI_PROP_CROP_OFFSETS,
+            ZIZHAN_HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
+            ZIZHAN_HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT,
+            ZIZHAN_HFI_PROP_PROFILE,
+            ZIZHAN_HFI_PROP_LEVEL,
+            ZIZHAN_HFI_PROP_TIER,
+            ZIZHAN_HFI_PROP_SIGNAL_COLOR_INFO
+        };
         const uint32_t in_sub_props[1] = {ZIZHAN_HFI_PROP_NO_OUTPUT};
         if (rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_subscribe_u32_list(
                 uc_va, st, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PORT_BITSTREAM, ZIZHAN_HFI_MODE_PORT_SETTINGS_CHANGE,
-                in_psc_props, 9u);
+                is_hevc ? in_psc_hevc : in_psc_avc,
+                is_hevc ? 8u : 9u);
         }
         if (rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_subscribe_u32_list(
@@ -2146,7 +2442,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
     }
     st->input_started = 1;
 
-    /* Queue the 106-byte Annex-B IDR bitstream buffer on PORT_BITSTREAM after START(BITSTREAM) ack */
+    /* Queue the Annex-B IDR bitstream buffer on PORT_BITSTREAM after START(BITSTREAM) ack */
     rc = zizhan_vpu_dec_send_buffer(
         uc_va, st, io_header_id, io_packet_id, ZIZHAN_HFI_PORT_BITSTREAM,
         ZIZHAN_HFI_BUFFER_BITSTREAM, 0u, ly->bitstream.iova,
@@ -2182,9 +2478,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
      *       release_done_count before HFI_CMD_RESUME;
      *   (2) Configure PORT_RAW (COLOR_FORMAT=NV12 enables VPSS split DPB/OPB mode on VPU2,
      *       LINEAR_STRIDE_SCANLINE, BUFFER_HOST_MAX_COUNT=64) + SUBSCRIBE_MODE(PORT_RAW, PSC) +
-     *       echo all 9 dst_subcr properties (including updated BUFFER_FW_MIN_OUTPUT_COUNT, e.g.
-     *       fw_min=18 <= MAX_SLOTS=20) + SUBSCRIBE_MODE(PORT_RAW, PROPERTY), ring doorbell, and
-     *       wait for both SUBSCRIBE_MODE acks with zero firmware errors;
+     *       echo all dst_subcr properties (9 for AVC, 8 for HEVC including TIER=PAYLOAD_U32_ENUM)
+     *       + SUBSCRIBE_MODE(PORT_RAW, PROPERTY), ring doorbell, and wait for both SUBSCRIBE_MODE
+     *       acks with zero firmware errors;
      *   (3) When FirstIpsc arrived: queue Bank 1 {BIN, COMV, NON_COMV, LINE} sized for the new
      *       output_min_count + STAGE/PIPE; then send HFI_CMD_START(PORT_RAW) and wait for ack;
      *   (4) Queue slots HFI_BUFFER_DPB + slots HFI_BUFFER_RAW on PORT_RAW, then (when FirstIpsc
@@ -2226,11 +2522,11 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             ZIZHAN_HFI_DEFAULT_HOST_MAX_BUF_COUNT);
     }
 
-    /* Subscribe output PORT_SETTINGS_CHANGE + echo 9 dst_subcr properties on PORT_RAW
-     * (matching iris_hfi_gen2_subscribe_change_param lines 957-1047) + PROPERTY, then drain acks
-     * so PORT_RAW FW_MIN_OUTPUT_COUNT is active in firmware before Bank 1 COMV is queued. */
+    /* Subscribe output PORT_SETTINGS_CHANGE + echo dst_subcr properties on PORT_RAW
+     * (9 props + {PICTURE_TYPE, CABAC_SESSION} for AVC; 8 props + {PICTURE_TYPE} for HEVC),
+     * then drain acks so PORT_RAW FW_MIN_OUTPUT_COUNT is active before Bank 1 COMV is queued. */
     {
-        const uint32_t out_psc_props[9] = {
+        const uint32_t out_psc_avc[9] = {
             ZIZHAN_HFI_PROP_BITSTREAM_RESOLUTION,
             ZIZHAN_HFI_PROP_CROP_OFFSETS,
             ZIZHAN_HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
@@ -2241,15 +2537,29 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             ZIZHAN_HFI_PROP_LEVEL,
             ZIZHAN_HFI_PROP_SIGNAL_COLOR_INFO
         };
-        const uint32_t out_sub_props[2] = {
+        const uint32_t out_psc_hevc[8] = {
+            ZIZHAN_HFI_PROP_BITSTREAM_RESOLUTION,
+            ZIZHAN_HFI_PROP_CROP_OFFSETS,
+            ZIZHAN_HFI_PROP_LUMA_CHROMA_BIT_DEPTH,
+            ZIZHAN_HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT,
+            ZIZHAN_HFI_PROP_PROFILE,
+            ZIZHAN_HFI_PROP_LEVEL,
+            ZIZHAN_HFI_PROP_TIER,
+            ZIZHAN_HFI_PROP_SIGNAL_COLOR_INFO
+        };
+        const uint32_t out_sub_avc[2] = {
             ZIZHAN_HFI_PROP_PICTURE_TYPE,
             ZIZHAN_HFI_PROP_CABAC_SESSION
+        };
+        const uint32_t out_sub_hevc[1] = {
+            ZIZHAN_HFI_PROP_PICTURE_TYPE
         };
         if (rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_subscribe_u32_list(
                 uc_va, st, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PORT_RAW, ZIZHAN_HFI_MODE_PORT_SETTINGS_CHANGE,
-                out_psc_props, 9u);
+                is_hevc ? out_psc_hevc : out_psc_avc,
+                is_hevc ? 8u : 9u);
         }
         if (rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_send_u32(
@@ -2271,7 +2581,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
                 ZIZHAN_HFI_PROP_LUMA_CHROMA_BIT_DEPTH, ZIZHAN_HFI_HOST_FLAGS_NONE,
                 ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_RAW, st->src_subcr.bit_depth);
         }
-        if (rc == ZIZHAN_VPU_DEC_OK) {
+        if (!is_hevc && rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_send_u32(
                 uc_va, st, st->session_id, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PROP_CODED_FRAMES, ZIZHAN_HFI_HOST_FLAGS_NONE,
@@ -2283,7 +2593,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
                 ZIZHAN_HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, ZIZHAN_HFI_HOST_FLAGS_NONE,
                 ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_RAW, st->src_subcr.fw_min_count);
         }
-        if (rc == ZIZHAN_VPU_DEC_OK) {
+        if (!is_hevc && rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_send_u32(
                 uc_va, st, st->session_id, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PROP_PIC_ORDER_CNT_TYPE, ZIZHAN_HFI_HOST_FLAGS_NONE,
@@ -2301,6 +2611,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
                 ZIZHAN_HFI_PROP_LEVEL, ZIZHAN_HFI_HOST_FLAGS_NONE,
                 ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_RAW, st->src_subcr.level);
         }
+        if (is_hevc && rc == ZIZHAN_VPU_DEC_OK) {
+            rc = zizhan_vpu_dec_send_u32(
+                uc_va, st, st->session_id, io_header_id, io_packet_id,
+                ZIZHAN_HFI_PROP_TIER, ZIZHAN_HFI_HOST_FLAGS_NONE,
+                ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_RAW, st->src_subcr.tier);
+        }
         if (rc == ZIZHAN_VPU_DEC_OK) {
             rc = zizhan_vpu_dec_send_u32(
                 uc_va, st, st->session_id, io_header_id, io_packet_id,
@@ -2311,7 +2627,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeReq
             rc = zizhan_vpu_dec_subscribe_u32_list(
                 uc_va, st, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PORT_RAW, ZIZHAN_HFI_MODE_PROPERTY,
-                out_sub_props, 2u);
+                is_hevc ? out_sub_hevc : out_sub_avc,
+                is_hevc ? 1u : 2u);
         }
     }
     if (rc != ZIZHAN_VPU_DEC_OK) {
@@ -2575,6 +2892,32 @@ session_teardown:
     }
     st->result_code = rc;
     return rc;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vpu_decode_session_run(const ZizhanVpuDecodeRequest *req,
+                                                    volatile uint8_t *uc_va,
+                                                    uint32_t *io_header_id,
+                                                    uint32_t *io_packet_id,
+                                                    ZizhanVpuDecodeState *st) {
+    return zizhan_vpu_decode_session_run_codec(req, 0u, uc_va, io_header_id, io_packet_id, st);
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vpu_decode_h264_probe3_run(const ZizhanVpuDecodeRequest *req,
+                                                        volatile uint8_t *uc_va,
+                                                        uint32_t *io_header_id,
+                                                        uint32_t *io_packet_id,
+                                                        ZizhanVpuDecodeState *st) {
+    return zizhan_vpu_decode_session_run_codec(
+        req, ZIZHAN_HFI_CODEC_DECODE_AVC, uc_va, io_header_id, io_packet_id, st);
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vpu_decode_hevc_probe4_run(const ZizhanVpuDecodeRequest *req,
+                                                        volatile uint8_t *uc_va,
+                                                        uint32_t *io_header_id,
+                                                        uint32_t *io_packet_id,
+                                                        ZizhanVpuDecodeState *st) {
+    return zizhan_vpu_decode_session_run_codec(
+        req, ZIZHAN_HFI_CODEC_DECODE_HEVC, uc_va, io_header_id, io_packet_id, st);
 }
 
 #ifdef __cplusplus

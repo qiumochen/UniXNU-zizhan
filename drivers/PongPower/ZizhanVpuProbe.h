@@ -116,6 +116,10 @@ static void start() {
     zizhan_vpu_bringup::startProbe3();
     return;
   }
+  if (mode == 4u) {
+    zizhan_vpu_bringup::startProbe4();
+    return;
+  }
   if (mode != 1u) {
     return;
   }

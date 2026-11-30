@@ -58,6 +58,66 @@ static void test_bitstream_validator(void) {
     bad[27] = 0x01u;
     bad[28] = 0x68u;
     assert(zizhan_vpu_h264_bitstream_valid(bad, sizeof(bad)) == 0);
+
+    /* Cross-codec rejection between H.264 and HEVC validators */
+    assert(zizhan_vpu_hevc_bitstream_valid(
+               kZizhanVpuH264Idr128x128, sizeof(kZizhanVpuH264Idr128x128)) == 0);
+    assert(zizhan_vpu_h264_bitstream_valid(
+               kZizhanVpuHevcIdr128x128, sizeof(kZizhanVpuHevcIdr128x128)) == 0);
+
+    /* Canonical 124-byte HEVC Main Profile 8-bit IDR stream & negative controls */
+    assert(zizhan_vpu_hevc_bitstream_valid(
+               kZizhanVpuHevcIdr128x128, sizeof(kZizhanVpuHevcIdr128x128)) == 1);
+    assert(zizhan_vpu_hevc_bitstream_valid(NULL, sizeof(kZizhanVpuHevcIdr128x128)) == 0);
+    assert(zizhan_vpu_hevc_bitstream_valid(kZizhanVpuHevcIdr128x128, 23u) == 0);
+    assert(zizhan_vpu_hevc_bitstream_valid(
+               kZizhanVpuHevcIdr128x128, ZIZHAN_VPU_DEC_BITSTREAM_ALLOC + 1u) == 0);
+
+    uint8_t bad_hevc[sizeof(kZizhanVpuHevcIdr128x128)];
+
+    /* Bad initial start code */
+    memcpy(bad_hevc, kZizhanVpuHevcIdr128x128, sizeof(bad_hevc));
+    bad_hevc[2] = 0x01u;
+    assert(zizhan_vpu_hevc_bitstream_valid(bad_hevc, sizeof(bad_hevc)) == 0);
+
+    /* forbidden_zero_bit == 1 in VPS NAL header */
+    memcpy(bad_hevc, kZizhanVpuHevcIdr128x128, sizeof(bad_hevc));
+    bad_hevc[4] |= 0x80u;
+    assert(zizhan_vpu_hevc_bitstream_valid(bad_hevc, sizeof(bad_hevc)) == 0);
+
+    /* Non-zero nuh_layer_id or zero nuh_temporal_id_plus1 */
+    memcpy(bad_hevc, kZizhanVpuHevcIdr128x128, sizeof(bad_hevc));
+    bad_hevc[5] |= 0x08u;
+    assert(zizhan_vpu_hevc_bitstream_valid(bad_hevc, sizeof(bad_hevc)) == 0);
+    memcpy(bad_hevc, kZizhanVpuHevcIdr128x128, sizeof(bad_hevc));
+    bad_hevc[5] = 0x00u;
+    assert(zizhan_vpu_hevc_bitstream_valid(bad_hevc, sizeof(bad_hevc)) == 0);
+
+    /* Wrong VPS general_profile_idc (e.g. Main Still Picture == 3 instead of Main == 1) */
+    memcpy(bad_hevc, kZizhanVpuHevcIdr128x128, sizeof(bad_hevc));
+    bad_hevc[10] = 0x03u;
+    assert(zizhan_vpu_hevc_bitstream_valid(bad_hevc, sizeof(bad_hevc)) == 0);
+
+    /* Wrong SPS general_profile_idc (e.g. Rext == 4 instead of Main == 1) */
+    memcpy(bad_hevc, kZizhanVpuHevcIdr128x128, sizeof(bad_hevc));
+    bad_hevc[35] = 0x04u;
+    assert(zizhan_vpu_hevc_bitstream_valid(bad_hevc, sizeof(bad_hevc)) == 0);
+
+    /* Truncated before IDR slice */
+    assert(zizhan_vpu_hevc_bitstream_valid(kZizhanVpuHevcIdr128x128, 84u) == 0);
+
+    /* IDR slice missing first_slice_segment_in_pic_flag */
+    memcpy(bad_hevc, kZizhanVpuHevcIdr128x128, sizeof(bad_hevc));
+    bad_hevc[90] &= 0x7fu;
+    assert(zizhan_vpu_hevc_bitstream_valid(bad_hevc, sizeof(bad_hevc)) == 0);
+
+    /* Non-canonical 3-byte start code inside HEVC stream */
+    memcpy(bad_hevc, kZizhanVpuHevcIdr128x128, sizeof(bad_hevc));
+    bad_hevc[28] = 0x00u;
+    bad_hevc[29] = 0x00u;
+    bad_hevc[30] = 0x01u;
+    bad_hevc[31] = 0x42u;
+    assert(zizhan_vpu_hevc_bitstream_valid(bad_hevc, sizeof(bad_hevc)) == 0);
 }
 
 static void test_buffer_calculators_and_layout(void) {
@@ -149,6 +209,54 @@ static void test_buffer_calculators_and_layout(void) {
     free(spans);
     free(pages);
     free(ly);
+
+    /* Exact Iris2 HEVC (h265d) internal buffer sizes & 50-slice layout within kDecodePagesMax */
+    assert(zizhan_vpu_h265d_persist_size() == 422144u);
+    assert(zizhan_vpu_h265d_bin_size(128u, 128u, 4u) == 5652480u);
+    assert(zizhan_vpu_h265d_comv_size(128u, 128u, 4u) == 66048u);
+    assert(zizhan_vpu_h265d_comv_size(128u, 128u, 18u) == 295424u);
+    assert(zizhan_vpu_h265d_comv_size(128u, 128u, 20u) == 328192u);
+    assert(zizhan_vpu_h265d_comv_size(256u, 256u, 20u) == 1311232u);
+    assert(zizhan_vpu_h265d_non_comv_size(128u, 128u, 4u) == 1436928u);
+    assert(zizhan_vpu_h265d_line_size(128u, 128u, 1, 4u) == 227072u);
+
+    assert(zizhan_vpu_h265d_bin_size(0u, 128u, 4u) == 0u);
+    assert(zizhan_vpu_h265d_comv_size(128u, 128u, 0u) == 0u);
+    assert(zizhan_vpu_h265d_comv_size(8192u, 8192u, 64u) == 0u);
+    assert(zizhan_vpu_h265d_non_comv_size(9000u, 128u, 4u) == 0u);
+    assert(zizhan_vpu_h265d_line_size(128u, 9000u, 1, 4u) == 0u);
+
+    ZizhanVpuDecodeLayout *ly_hevc = (ZizhanVpuDecodeLayout *)calloc(1u, sizeof(*ly_hevc));
+    assert(ly_hevc != NULL);
+    assert(zizhan_vpu_decode_layout_init_for_codec(ly_hevc, ZIZHAN_VPU_DEC_IOVA_BASE, 99u) != 0);
+    assert(zizhan_vpu_decode_layout_init_for_codec(
+               ly_hevc, ZIZHAN_VPU_DEC_IOVA_BASE, ZIZHAN_HFI_CODEC_DECODE_HEVC) == 0);
+    assert(ly_hevc->slice_count == ZIZHAN_VPU_DEC_SLICE_COUNT);
+    assert(ly_hevc->iova_base == 0x26000000u);
+    assert(ly_hevc->iova_end > ly_hevc->iova_base && ly_hevc->iova_end < ZIZHAN_VPU_IOVA_LIMIT);
+    /* Must fit inside ZizhanVpuBringup.h kDecodePagesMax == 6144 (24.0 MiB) */
+    const uint32_t hevc_pages = ly_hevc->total_backing_bytes / 4096u;
+    assert(hevc_pages > 0u && hevc_pages <= 6144u);
+    assert(zizhan_vpu_decode_layout_valid(
+               ly_hevc, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 1);
+
+    ZizhanVpuPhysRange *hpages =
+        (ZizhanVpuPhysRange *)calloc(hevc_pages, sizeof(ZizhanVpuPhysRange));
+    ZizhanVpuIovaPhysSpan *hspans =
+        (ZizhanVpuIovaPhysSpan *)calloc(hevc_pages + 64u, sizeof(ZizhanVpuIovaPhysSpan));
+    assert(hpages != NULL && hspans != NULL);
+    for (uint32_t i = 0u; i < hevc_pages; ++i) {
+        hpages[i].pa = 0x180000000ULL + (uint64_t)i * 8192ULL;
+        hpages[i].bytes = 4096ULL;
+    }
+    uint32_t hspan_count = 0u;
+    assert(zizhan_vpu_decode_build_iova_spans(
+               ly_hevc, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE,
+               hpages, hevc_pages, hspans, hevc_pages + 64u, &hspan_count) == 0);
+    assert(hspan_count == hevc_pages);
+    free(hspans);
+    free(hpages);
+    free(ly_hevc);
 }
 
 /* =========================================================================
@@ -173,11 +281,13 @@ enum MockDecBehavior {
     MOCK_DEC_CLOSE_TIMEOUT = 14,       /* Frame passes, but firmware never answers HFI_CMD_CLOSE */
     MOCK_DEC_STAGE3_ERR_THEN_CLOSE_FATAL = 15, /* Stage 3 SESSION_ERROR + Stage 6 CLOSE 0x05000003 */
     MOCK_DEC_OPEN_REJECTED = 16,       /* Firmware rejects HFI_CMD_OPEN before properties */
-    MOCK_DEC_BUF_ERROR_LATCH = 17      /* Firmware rejects DPB HFI_CMD_BUFFER with 0x04000003 */
+    MOCK_DEC_BUF_ERROR_LATCH = 17,     /* Firmware rejects DPB HFI_CMD_BUFFER with 0x04000003 */
+    MOCK_DEC_CROPPED_136X128 = 18      /* 8-pixel-aligned 136x128 coded (valid HEVC, bad AVC) */
 };
 
 typedef struct {
     int behavior;
+    uint32_t codec;
     int fail_smmu_unmap;
 
     uint32_t gcc_regs[0x40 / 4];
@@ -209,12 +319,20 @@ typedef struct {
     uint32_t fw_msg_hdr_id;
     int fw_sess_open;
     int fw_prop_codec_seen;
+    uint32_t fw_codec_val;
     int fw_input_started;
     int fw_output_started;
     int fw_out_psc_subscribed;
     int fw_out_prop_subscribed;
+    uint32_t fw_in_psc_count;
+    uint32_t fw_out_psc_count;
+    uint32_t fw_out_prop_count;
+    uint32_t fw_stage1_tier_payinfo;
+    uint32_t fw_stage1_raw_tier_payinfo;
     uint32_t fw_stage3_raw_profile_payinfo;
     uint32_t fw_stage3_raw_level_payinfo;
+    uint32_t fw_stage3_raw_tier_payinfo;
+    uint32_t fw_stage3_raw_tier_val;
     uint32_t fw_stage3_raw_color_info_payinfo;
     uint32_t fw_stage3_raw_min_out;
     uint32_t fw_ipsc_min_out;
@@ -282,34 +400,65 @@ static void sim_emit_ipsc(SimP3Hw *s, uint32_t coded_w, uint32_t coded_h,
                           uint32_t crop_right, uint32_t crop_bot, uint32_t min_out) {
     uint8_t msg[512];
     uint32_t off = 32u;
+    uint32_t npkts = 0u;
     uint8_t u4[4];
     uint8_t u8[8];
 
     zizhan_vpu_le32_put(u4, (coded_w << 16) | coded_h);
     off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_BITSTREAM_RESOLUTION, 0u,
                          ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+    ++npkts;
 
     zizhan_vpu_le32_put(u8 + 0u, 0u);
     zizhan_vpu_le32_put(u8 + 4u, (crop_right << 16) | crop_bot);
     off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_CROP_OFFSETS, 0u,
                          ZIZHAN_HFI_PAYLOAD_64_PACKED, ZIZHAN_HFI_PORT_BITSTREAM, u8, 8u);
+    ++npkts;
 
     zizhan_vpu_le32_put(u4, ZIZHAN_HFI_BIT_DEPTH_8);
     off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_LUMA_CHROMA_BIT_DEPTH, 0u,
                          ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+    ++npkts;
 
-    zizhan_vpu_le32_put(u4, ZIZHAN_HFI_BITMASK_FRAME_MBS_ONLY_FLAG);
-    off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_CODED_FRAMES, 0u,
-                         ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+    if (s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC) {
+        /* h265DecSendIPSC in SM8475 vpu20_4v.mbn omits CODED_FRAMES and emits
+         * PROFILE / LEVEL / TIER with HFI_PAYLOAD_U32_ENUM (0x9). */
+        zizhan_vpu_le32_put(u4, min_out);
+        off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, 0u,
+                             ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+        ++npkts;
 
-    zizhan_vpu_le32_put(u4, min_out);
-    off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, 0u,
-                         ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+        zizhan_vpu_le32_put(u4, ZIZHAN_HFI_H265_PROFILE_MAIN);
+        off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_PROFILE, 0u,
+                             ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+        ++npkts;
+
+        zizhan_vpu_le32_put(u4, 4u /* HFI_H265_LEVEL_3_1 */);
+        off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_LEVEL, 0u,
+                             ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+        ++npkts;
+
+        zizhan_vpu_le32_put(u4, ZIZHAN_HFI_H265_TIER_MAIN);
+        off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_TIER, 0u,
+                             ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+        ++npkts;
+    } else {
+        zizhan_vpu_le32_put(u4, ZIZHAN_HFI_BITMASK_FRAME_MBS_ONLY_FLAG);
+        off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_CODED_FRAMES, 0u,
+                             ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+        ++npkts;
+
+        zizhan_vpu_le32_put(u4, min_out);
+        off = sim_pkt_append(msg, off, ZIZHAN_HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, 0u,
+                             ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, u4, 4u);
+        ++npkts;
+    }
 
     off = sim_pkt_append(msg, off, ZIZHAN_HFI_CMD_SETTINGS_CHANGE, ZIZHAN_HFI_FW_FLAGS_SUCCESS,
                          ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u);
+    ++npkts;
 
-    zizhan_vpu_hfi_write_header(msg, off, ZIZHAN_VPU_DEC_SESSION_ID, ++s->fw_msg_hdr_id, 6u);
+    zizhan_vpu_hfi_write_header(msg, off, ZIZHAN_VPU_DEC_SESSION_ID, ++s->fw_msg_hdr_id, npkts);
     sim_msgq_push(s, msg, off);
 }
 
@@ -348,7 +497,8 @@ static void sim_try_emit_decoded_frame(SimP3Hw *s) {
         s->fw_raw_queued == 0u || s->fw_dpb_queued == 0u || !s->fw_drain_received) {
         return;
     }
-    if (s->behavior == MOCK_DEC_NORMAL_IPSC || s->behavior == MOCK_DEC_CROPPED_192X128) {
+    if (s->behavior == MOCK_DEC_NORMAL_IPSC || s->behavior == MOCK_DEC_CROPPED_192X128 ||
+        s->behavior == MOCK_DEC_CROPPED_136X128) {
         assert(s->fw_resumed_after_ipsc == 1);
         assert(s->fw_bank0_released == 4);
         assert(s->fw_bank1_queued == 4);
@@ -376,7 +526,12 @@ static void sim_try_emit_decoded_frame(SimP3Hw *s) {
         return;
     }
 
-    const uint32_t coded_w = (s->behavior == MOCK_DEC_CROPPED_192X128) ? 192u : 128u;
+    uint32_t coded_w = 128u;
+    if (s->behavior == MOCK_DEC_CROPPED_192X128) {
+        coded_w = 192u;
+    } else if (s->behavior == MOCK_DEC_CROPPED_136X128) {
+        coded_w = 136u;
+    }
     const uint32_t coded_h = 128u;
     const uint32_t filled = zizhan_vpu_h264d_raw_nv12_size(
         zizhan_vpu_align_u32(coded_w, 128u), zizhan_vpu_align_u32(coded_h, 32u));
@@ -549,7 +704,10 @@ static void sim_process_cmdq(SimP3Hw *s) {
                 assert(ptype != ZIZHAN_HFI_PROP_COMV_BUFFER_COUNT);
                 assert(ptype >= 0x03000100u && ptype <= 0x03000177u);
                 if (ptype == ZIZHAN_HFI_PROP_CODEC) {
-                    assert(pport == ZIZHAN_HFI_PORT_NONE && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+                    assert(pport == ZIZHAN_HFI_PORT_NONE &&
+                           pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM && psz == 36u);
+                    s->fw_codec_val = zizhan_vpu_le32_get(p + 32u);
+                    assert(s->fw_codec_val == s->codec);
                 } else if (ptype == ZIZHAN_HFI_PROP_COLOR_FORMAT) {
                     assert(pport == ZIZHAN_HFI_PORT_RAW && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
                 } else if (ptype == ZIZHAN_HFI_PROP_LINEAR_STRIDE_SCANLINE) {
@@ -569,6 +727,25 @@ static void sim_process_cmdq(SimP3Hw *s) {
                     if (s->fw_out_psc_subscribed && pport == ZIZHAN_HFI_PORT_RAW) {
                         s->fw_stage3_raw_level_payinfo = pay_info;
                     }
+                } else if (ptype == ZIZHAN_HFI_PROP_TIER) {
+                    /* SM8475 vpu20_4v.mbn descriptor @ 0x0f28f8 requires PAYLOAD_U32_ENUM (0x9) */
+                    assert(s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC);
+                    assert((pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW) &&
+                           pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM && psz == 36u);
+                    if (pport == ZIZHAN_HFI_PORT_BITSTREAM) {
+                        s->fw_stage1_tier_payinfo = pay_info;
+                    } else if (s->fw_out_psc_subscribed && pport == ZIZHAN_HFI_PORT_RAW) {
+                        s->fw_stage3_raw_tier_payinfo = pay_info;
+                        s->fw_stage3_raw_tier_val = zizhan_vpu_le32_get(p + 32u);
+                    } else if (pport == ZIZHAN_HFI_PORT_RAW) {
+                        s->fw_stage1_raw_tier_payinfo = pay_info;
+                    }
+                } else if (ptype == ZIZHAN_HFI_PROP_CODED_FRAMES ||
+                           ptype == ZIZHAN_HFI_PROP_PIC_ORDER_CNT_TYPE) {
+                    /* AVC-only properties: never emitted in dec_in_hevc */
+                    assert(s->codec == ZIZHAN_HFI_CODEC_DECODE_AVC);
+                    assert((pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW) &&
+                           pay_info == ZIZHAN_HFI_PAYLOAD_U32);
                 } else if (ptype == ZIZHAN_HFI_PROP_SIGNAL_COLOR_INFO) {
                     assert((pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW) &&
                            pay_info == ZIZHAN_HFI_PAYLOAD_32_PACKED);
@@ -599,10 +776,26 @@ static void sim_process_cmdq(SimP3Hw *s) {
                 assert(s->fw_sess_open == 1 && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ARRAY && psz >= 40u);
                 assert(pport == ZIZHAN_HFI_PORT_BITSTREAM || pport == ZIZHAN_HFI_PORT_RAW);
                 const uint32_t mode = zizhan_vpu_le32_get(p + 32u);
-                if (pport == ZIZHAN_HFI_PORT_RAW && mode == ZIZHAN_HFI_MODE_PORT_SETTINGS_CHANGE) {
+                const uint32_t nprops = (psz - 36u) / 4u;
+                if (pport == ZIZHAN_HFI_PORT_BITSTREAM &&
+                    mode == ZIZHAN_HFI_MODE_PORT_SETTINGS_CHANGE) {
+                    s->fw_in_psc_count = nprops;
+                    assert(nprops == ((s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC) ? 8u : 9u));
+                } else if (pport == ZIZHAN_HFI_PORT_RAW &&
+                           mode == ZIZHAN_HFI_MODE_PORT_SETTINGS_CHANGE) {
                     s->fw_out_psc_subscribed = 1;
+                    s->fw_out_psc_count = nprops;
+                    assert(nprops == ((s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC) ? 8u : 9u));
                 } else if (pport == ZIZHAN_HFI_PORT_RAW && mode == ZIZHAN_HFI_MODE_PROPERTY) {
                     s->fw_out_prop_subscribed = 1;
+                    s->fw_out_prop_count = nprops;
+                    if (s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC) {
+                        /* CABAC_SESSION is H.264-only; HEVC subscribes solely PICTURE_TYPE */
+                        assert(nprops == 1u &&
+                               zizhan_vpu_le32_get(p + 36u) == ZIZHAN_HFI_PROP_PICTURE_TYPE);
+                    } else {
+                        assert(nprops == 2u);
+                    }
                 }
                 sim_emit_simple_ack(s, ZIZHAN_VPU_DEC_SESSION_ID,
                                     ZIZHAN_HFI_CMD_SUBSCRIBE_MODE, pport);
@@ -686,12 +879,23 @@ static void sim_process_cmdq(SimP3Hw *s) {
                             sim_flush_deferred_releases(s);
                         }
                     }
+                } else if (b.type == ZIZHAN_HFI_BUFFER_PERSIST) {
+                    assert(pport == ZIZHAN_HFI_PORT_NONE);
+                    const uint32_t exp_persist =
+                        (s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC)
+                            ? zizhan_vpu_h265d_persist_size()
+                            : zizhan_vpu_h264d_persist_size();
+                    assert(b.buffer_size == exp_persist);
                 } else if (b.type == ZIZHAN_HFI_BUFFER_BITSTREAM) {
                     /* Host MUST wait for and drain HFI_CMD_START(BITSTREAM) ack before queuing! */
                     assert(s->fw_input_started == 1);
                     assert(msg_hdr->read_idx == msg_hdr->write_idx);
                     assert((b.buffer_size & 255u) == 0u);
-                    assert(b.data_size == sizeof(kZizhanVpuH264Idr128x128));
+                    const uint32_t exp_bs_sz =
+                        (s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC)
+                            ? (uint32_t)sizeof(kZizhanVpuHevcIdr128x128)
+                            : (uint32_t)sizeof(kZizhanVpuH264Idr128x128);
+                    assert(b.data_size == exp_bs_sz);
                     s->fw_bitstream_queued = 1;
                     if (s->behavior == MOCK_DEC_SESSION_ERROR) {
                         uint8_t emsg[64];
@@ -714,9 +918,11 @@ static void sim_process_cmdq(SimP3Hw *s) {
                         if (s->behavior == MOCK_DEC_CROPPED_192X128) {
                             s->fw_ipsc_min_out = 8u;
                             sim_emit_ipsc(s, 192u, 128u, 32u, 0u, 8u);
+                        } else if (s->behavior == MOCK_DEC_CROPPED_136X128) {
+                            s->fw_ipsc_min_out = 8u;
+                            sim_emit_ipsc(s, 136u, 128u, 8u, 0u, 8u);
                         } else {
-                            /* Match real SM8475 vpu02-h264-r3-1130 FirstIpsc: fw_min_count = 18
-                             * (Stage 1 Bank 0 COMV = 37376 B vs Stage 3 Bank 1 COMV = 166400 B)! */
+                            /* Match real SM8475 FirstIpsc: fw_min_count = 18 (<= MAX_SLOTS=20) */
                             s->fw_ipsc_min_out = 18u;
                             sim_emit_ipsc(s, 128u, 128u, 0u, 0u, 18u);
                         }
@@ -747,7 +953,11 @@ static void sim_process_cmdq(SimP3Hw *s) {
                     const int slot = sim_internal_buf_slot(b.type);
                     assert(slot >= 0 && slot < 4);
                     if (b.type == ZIZHAN_HFI_BUFFER_COMV) {
-                        assert(b.buffer_size == zizhan_vpu_h264d_comv_size(128u, 128u, 4u));
+                        const uint32_t exp_comv0 =
+                            (s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC)
+                                ? zizhan_vpu_h265d_comv_size(128u, 128u, 4u)
+                                : zizhan_vpu_h264d_comv_size(128u, 128u, 4u);
+                        assert(b.buffer_size == exp_comv0);
                     }
                     s->fw_bank0_reg_iova[slot] = b.base_address;
                     s->fw_bank0_reg_sz[slot] = b.buffer_size;
@@ -768,10 +978,17 @@ static void sim_process_cmdq(SimP3Hw *s) {
                     assert(s->fw_stage3_raw_min_out == s->fw_ipsc_min_out);
                     assert(s->fw_out_psc_subscribed == 1 && s->fw_out_prop_subscribed == 1);
                     if (b.type == ZIZHAN_HFI_BUFFER_COMV) {
-                        const uint32_t exp_w =
-                            (s->behavior == MOCK_DEC_CROPPED_192X128) ? 192u : 128u;
-                        assert(b.buffer_size ==
-                               zizhan_vpu_h264d_comv_size(exp_w, 128u, s->fw_stage3_raw_min_out));
+                        uint32_t exp_w = 128u;
+                        if (s->behavior == MOCK_DEC_CROPPED_192X128) {
+                            exp_w = 192u;
+                        } else if (s->behavior == MOCK_DEC_CROPPED_136X128) {
+                            exp_w = 136u;
+                        }
+                        const uint32_t exp_comv1 =
+                            (s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC)
+                                ? zizhan_vpu_h265d_comv_size(exp_w, 128u, s->fw_stage3_raw_min_out)
+                                : zizhan_vpu_h264d_comv_size(exp_w, 128u, s->fw_stage3_raw_min_out);
+                        assert(b.buffer_size == exp_comv1);
                     }
                     assert(b.base_address != s->layout.bin[0].iova &&
                            b.base_address != s->layout.comv[0].iova &&
@@ -1048,13 +1265,19 @@ static int sim_run_decode_session(void *ctx, volatile uint8_t *uc_va,
     SimP3Hw *s = (SimP3Hw *)ctx;
     ZizhanVpuDecodeRequest dreq;
     memset(&dreq, 0, sizeof(dreq));
+    dreq.codec = s->codec;
     dreq.layout = &s->layout;
     dreq.decode_backing_va = (volatile uint8_t *)s->decode_mem;
     dreq.decode_backing_bytes = s->layout.total_backing_bytes;
     dreq.uc_iova = ZIZHAN_VPU_IOVA_BASE;
     dreq.uc_bytes = ZIZHAN_IRIS_UC_REGION_SIZE;
-    dreq.bitstream = kZizhanVpuH264Idr128x128;
-    dreq.bitstream_bytes = (uint32_t)sizeof(kZizhanVpuH264Idr128x128);
+    if (s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC) {
+        dreq.bitstream = kZizhanVpuHevcIdr128x128;
+        dreq.bitstream_bytes = (uint32_t)sizeof(kZizhanVpuHevcIdr128x128);
+    } else {
+        dreq.bitstream = kZizhanVpuH264Idr128x128;
+        dreq.bitstream_bytes = (uint32_t)sizeof(kZizhanVpuH264Idr128x128);
+    }
     dreq.expected_y = ZIZHAN_VPU_DEC_EXPECTED_Y;
     dreq.expected_u = ZIZHAN_VPU_DEC_EXPECTED_U;
     dreq.expected_v = ZIZHAN_VPU_DEC_EXPECTED_V;
@@ -1068,15 +1291,21 @@ static int sim_run_decode_session(void *ctx, volatile uint8_t *uc_va,
     dreq.vidc_io.delay_us = sim_noop_delay;
     dreq.poll_pause_us = sim_noop_delay;
     dreq.pause_context = s;
+    if (s->codec == ZIZHAN_HFI_CODEC_DECODE_HEVC) {
+        return zizhan_vpu_decode_hevc_probe4_run(
+            &dreq, uc_va, io_hdr_id, io_pkt_id, &s->dec_state);
+    }
     return zizhan_vpu_decode_h264_probe3_run(
         &dreq, uc_va, io_hdr_id, io_pkt_id, &s->dec_state);
 }
 
-static SimP3Hw *sim_create(int behavior) {
+static SimP3Hw *sim_create_codec(int behavior, uint32_t codec) {
     SimP3Hw *s = (SimP3Hw *)calloc(1u, sizeof(*s));
     assert(s != NULL);
     s->behavior = behavior;
-    assert(zizhan_vpu_decode_layout_init(&s->layout, ZIZHAN_VPU_DEC_IOVA_BASE) == 0);
+    s->codec = codec;
+    assert(zizhan_vpu_decode_layout_init_for_codec(
+               &s->layout, ZIZHAN_VPU_DEC_IOVA_BASE, codec) == 0);
     s->uc_mem = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
     s->carveout_mem = (uint8_t *)calloc(1u, (size_t)ZIZHAN_VPU_REGION_SIZE);
     s->decode_mem = (uint8_t *)calloc(1u, s->layout.total_backing_bytes);
@@ -1095,6 +1324,10 @@ static SimP3Hw *sim_create(int behavior) {
         s->vidc_regs[(ZIZHAN_VPU_REG_VCODEC_SS_IDLE0 + 4u * p) / 4u] = ZIZHAN_VPU_VCODEC_SS_IDLE_BIT;
     }
     return s;
+}
+
+static SimP3Hw *sim_create(int behavior) {
+    return sim_create_codec(behavior, ZIZHAN_HFI_CODEC_DECODE_AVC);
 }
 
 static void sim_destroy(SimP3Hw *s) {
@@ -1404,10 +1637,126 @@ static void test_e2e_decode_and_fault_matrix(void) {
     free(st);
 }
 
+static void test_hevc_probe4_e2e_and_fault_matrix(void) {
+    ZizhanVpuProbeState *st = (ZizhanVpuProbeState *)calloc(1u, sizeof(*st));
+    assert(st != NULL);
+
+    /* 1. HEVC (probe=4, HFI_CODEC_DECODE_HEVC=3u) FirstIpsc + Bank 0 original-size RELEASE +
+     *    deferred 96B RELEASE_DONE after RESUME + DRAIN + solid NV12 decode + clean Step 10 */
+    {
+        SimP3Hw *s = sim_create_codec(MOCK_DEC_NORMAL_IPSC, ZIZHAN_HFI_CODEC_DECODE_HEVC);
+        const int rc = run_full_probe3_sim(s, st);
+        assert(rc == ZIZHAN_VPU_OK && st->probe_passed == 1);
+        assert(st->last_step_reached == ZIZHAN_VPU_STEP_10_TEARDOWN);
+        assert(s->fw_codec_val == ZIZHAN_HFI_CODEC_DECODE_HEVC);
+        assert(s->dec_state.codec == ZIZHAN_HFI_CODEC_DECODE_HEVC);
+        assert(s->dec_state.result_code == ZIZHAN_VPU_DEC_OK);
+        assert(s->fw_in_psc_count == 8u && s->fw_out_psc_count == 8u && s->fw_out_prop_count == 1u);
+        assert(s->fw_stage1_tier_payinfo == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+        assert(s->fw_stage1_raw_tier_payinfo == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+        assert(s->fw_stage3_raw_profile_payinfo == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+        assert(s->fw_stage3_raw_level_payinfo == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+        assert(s->fw_stage3_raw_tier_payinfo == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+        assert(s->fw_stage3_raw_tier_val == ZIZHAN_HFI_H265_TIER_MAIN);
+        assert(s->fw_stage3_raw_color_info_payinfo == ZIZHAN_HFI_PAYLOAD_32_PACKED);
+        assert(s->fw_stage3_raw_min_out == 18u);
+        assert(s->dec_state.bank_comv_sz[0] == zizhan_vpu_h265d_comv_size(128u, 128u, 4u));
+        assert(s->dec_state.bank_comv_sz[1] == zizhan_vpu_h265d_comv_size(128u, 128u, 18u));
+        assert(s->dec_state.bank_queued[0] == 0 && s->dec_state.bank_queued[1] == 1);
+        assert(s->dec_state.release_cmd_ack_count == 4);
+        assert(s->dec_state.release_done_count == 4);
+        assert(s->dec_state.drain_sent == 1 && s->dec_state.drain_acked == 1);
+        assert(s->dec_state.drain_last_seen == 1);
+        assert(s->dec_state.verify.width == 128u && s->dec_state.verify.height == 128u);
+        assert(s->dec_state.verify.filled_bytes == 24576u);
+        assert(s->dec_state.verify.sentinel_remaining == 0u);
+        assert(s->dec_state.verify.y_avg == ZIZHAN_VPU_DEC_EXPECTED_Y);
+        assert(s->dec_state.verify.u_avg == ZIZHAN_VPU_DEC_EXPECTED_U);
+        assert(s->dec_state.verify.v_avg == ZIZHAN_VPU_DEC_EXPECTED_V);
+        assert(s->dec_state.verify.y_med == ZIZHAN_VPU_DEC_EXPECTED_Y - 1u ||
+               s->dec_state.verify.y_med == ZIZHAN_VPU_DEC_EXPECTED_Y + 1u);
+        assert(s->dec_state.verify.u_med == ZIZHAN_VPU_DEC_EXPECTED_U);
+        assert(s->dec_state.verify.v_med == ZIZHAN_VPU_DEC_EXPECTED_V);
+        assert(s->dec_state.stop_raw_acked == 1 && s->dec_state.stop_bitstream_acked == 1);
+        assert(s->dec_state.session_closed == 1 && s->fw_close_seen == 1);
+        assert_step10_clean(s, st);
+        sim_destroy(s);
+    }
+
+    /* 2. HEVC direct decode (no FirstIpsc) and 8-pixel-aligned 136x128 -> 128x128 crop
+     *    (while AVC still rejects non-16-aligned 136x128!) */
+    {
+        SimP3Hw *s = sim_create_codec(MOCK_DEC_DIRECT_NO_IPSC, ZIZHAN_HFI_CODEC_DECODE_HEVC);
+        assert(run_full_probe3_sim(s, st) == ZIZHAN_VPU_OK && st->probe_passed == 1);
+        assert(s->dec_state.ipsc_received == 0 && s->dec_state.session_closed == 1);
+        assert_step10_clean(s, st);
+        sim_destroy(s);
+
+        SimP3Hw *s_crop = sim_create_codec(MOCK_DEC_CROPPED_136X128, ZIZHAN_HFI_CODEC_DECODE_HEVC);
+        assert(run_full_probe3_sim(s_crop, st) == ZIZHAN_VPU_OK && st->probe_passed == 1);
+        assert(s_crop->dec_state.ipsc_received == 1);
+        assert(s_crop->dec_state.verify.width == 128u && s_crop->dec_state.verify.height == 128u);
+        assert(s_crop->dec_state.verify.y_stride == 256u);
+        assert_step10_clean(s_crop, st);
+        sim_destroy(s_crop);
+
+        SimP3Hw *s_avc_reject =
+            sim_create_codec(MOCK_DEC_CROPPED_136X128, ZIZHAN_HFI_CODEC_DECODE_AVC);
+        assert(run_full_probe3_sim(s_avc_reject, st) == ZIZHAN_VPU_ERR_HFI_SESSION);
+        assert(s_avc_reject->dec_state.result_code == ZIZHAN_VPU_DEC_ERR_UNSUPPORTED_STREAM);
+        assert(s_avc_reject->fw_close_seen == 1);
+        assert_step10_clean(s_avc_reject, st);
+        sim_destroy(s_avc_reject);
+    }
+
+    /* 3. HEVC fault-injection, sentinel interception, wrong pixel color & SMMU quarantine */
+    const struct {
+        int behavior;
+        int expected_dec_rc;
+        int expect_close_cmd;
+    } hevc_faults[] = {
+        {MOCK_DEC_TIMEOUT_NO_FRAME, ZIZHAN_VPU_DEC_ERR_TIMEOUT, 1},
+        {MOCK_DEC_SESSION_ERROR, ZIZHAN_VPU_DEC_ERR_SESSION_ERR, 1},
+        {MOCK_DEC_SYS_WD_TIMEOUT, ZIZHAN_VPU_DEC_ERR_SYS_ERR, 0},
+        {MOCK_DEC_BAD_RAW_INDEX, ZIZHAN_VPU_DEC_ERR_BUF_BOUNDS, 1},
+        {MOCK_DEC_DATA_CORRUPT_INFO, ZIZHAN_VPU_DEC_ERR_FRAME_CORRUPT, 1},
+        {MOCK_DEC_LEAVE_SENTINEL, ZIZHAN_VPU_DEC_ERR_PIXEL_VERIFY, 1},
+        {MOCK_DEC_WRONG_PIXEL_COLOR, ZIZHAN_VPU_DEC_ERR_PIXEL_VERIFY, 1},
+        {MOCK_DEC_STAGE3_ERR_THEN_CLOSE_FATAL, ZIZHAN_VPU_DEC_ERR_SESSION_ERR, 1},
+        {MOCK_DEC_BUF_ERROR_LATCH, ZIZHAN_VPU_DEC_ERR_SESSION_ERR, 1}
+    };
+
+    for (size_t i = 0u; i < sizeof(hevc_faults) / sizeof(hevc_faults[0]); ++i) {
+        SimP3Hw *s = sim_create_codec(hevc_faults[i].behavior, ZIZHAN_HFI_CODEC_DECODE_HEVC);
+        const int rc = run_full_probe3_sim(s, st);
+        assert(rc == ZIZHAN_VPU_ERR_HFI_SESSION);
+        assert(st->probe_passed == 0);
+        assert(s->dec_state.result_code == hevc_faults[i].expected_dec_rc);
+        if (hevc_faults[i].expect_close_cmd) {
+            assert(s->fw_close_seen == 1);
+        }
+        assert_step10_clean(s, st);
+        sim_destroy(s);
+    }
+
+    /* 4. HEVC Step 10d SMMU unmap failure quarantines all DMA buffers safely */
+    {
+        SimP3Hw *s = sim_create_codec(MOCK_DEC_NORMAL_IPSC, ZIZHAN_HFI_CODEC_DECODE_HEVC);
+        s->fail_smmu_unmap = 1;
+        assert(run_full_probe3_sim(s, st) == ZIZHAN_VPU_ERR_TEARDOWN);
+        assert(st->probe_passed == 0 && st->smmu_quarantined == 1 && s->smmu_quarantined_sim == 1);
+        assert_step10_clean(s, st);
+        sim_destroy(s);
+    }
+
+    free(st);
+}
+
 int main(void) {
     test_bitstream_validator();
     test_buffer_calculators_and_layout();
     test_e2e_decode_and_fault_matrix();
+    test_hevc_probe4_e2e_and_fault_matrix();
     printf("PASS zizhan-vpu-decode\n");
     return 0;
 }

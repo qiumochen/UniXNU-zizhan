@@ -46,10 +46,14 @@ def check_static_gates_and_iolog_limits() -> None:
 
     logs = re.findall(r'IOLog\("(ZIZHAN_VPU_SERVICE:[^"]*)"', svc_txt)
     assert len(logs) >= 6, f"Expected ZIZHAN_VPU_SERVICE IOLog lines, found {len(logs)}"
-    for fmt in logs:
+    with open(os.path.join(PONG_POWER_DIR, "ZizhanVpuBringup.h"), "r", encoding="utf-8") as fh:
+        bringup_txt = fh.read()
+    bringup_logs = re.findall(r'IOLog\("(ZIZHAN_VPU_PROBE[23]:[^"]*)"', bringup_txt)
+    assert len(bringup_logs) >= 15, f"Expected ZIZHAN_VPU_PROBE2/3 IOLog lines, found {len(bringup_logs)}"
+    for fmt in [*logs, *bringup_logs]:
         expanded = fmt.replace("\\n", "\n").replace('\\"', '"')
         expanded = re.sub(r"%\.(\d+)s", lambda m: "X" * int(m.group(1)), expanded)
-        expanded = expanded.replace("%s", "ZizhanVpuService")
+        expanded = expanded.replace("%s", "/pong/firmware/vpu20_4v.mbn")
         expanded = re.sub(r"%ll[xdu]", "18446744073709551615", expanded)
         expanded = re.sub(r"%l[xdu]", "4294967295", expanded)
         expanded = re.sub(r"%[xdu]", "4294967295", expanded)
@@ -177,9 +181,15 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "#pragma once\n"
             "struct __zizhan_iolock;\n"
             "typedef struct __zizhan_iolock IOLock;\n"
+            "struct _IOSimpleLock;\n"
+            "typedef struct _IOSimpleLock IOSimpleLock;\n"
+            "typedef int IOInterruptState;\n"
             'extern "C" IOLock *IOLockAlloc(void);\n'
             'extern "C" void IOLockLock(IOLock *lock);\n'
             'extern "C" void IOLockUnlock(IOLock *lock);\n'
+            'extern "C" IOSimpleLock *IOSimpleLockAlloc(void);\n'
+            'extern "C" IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock);\n'
+            'extern "C" void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState state);\n'
         )
     with open(os.path.join(stub_dir, "IOKit/IOService.h"), "w", encoding="utf-8") as fh:
         fh.write(

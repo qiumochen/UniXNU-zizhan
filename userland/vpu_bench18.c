@@ -232,7 +232,9 @@ static int run_decode_round(io_connect_t conn,
             d_in.pts_us = (int64_t)f * 33333LL;
             d_in.ring_offset = slot_off;
             d_in.bitstream_bytes = bs_len;
-            d_in.timeout_ms = ZIZHAN_VPU_FRAME_TIMEOUT_MS;
+            d_in.timeout_ms = (output_order == ZIZHAN_VPU_ORDER_DISPLAY)
+                                  ? 40u
+                                  : ZIZHAN_VPU_FRAME_TIMEOUT_MS;
 
             size_t d_out_sz = sizeof(d_out);
             kr = IOConnectCallStructMethod(

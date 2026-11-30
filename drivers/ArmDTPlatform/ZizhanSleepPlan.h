@@ -132,6 +132,17 @@ static inline int zizhan_autosleep_due(int display_off, int sleep_in_progress, i
     return off_seconds >= autosleep_s ? 1 : 0;
 }
 
+static inline int zizhan_autosleep_due_vpu(int display_off, int sleep_in_progress, int hold_legacy,
+                                           int audio_busy, int cam_busy, int vpu_busy, int deadline_soon,
+                                           uint32_t off_seconds, uint32_t autosleep_s)
+{
+    if (vpu_busy) {
+        return 0;
+    }
+    return zizhan_autosleep_due(display_off, sleep_in_progress, hold_legacy,
+                                audio_busy, cam_busy, deadline_soon, off_seconds, autosleep_s);
+}
+
 /* OUTER-05: Hold auto-sleep while the folded outer lock-screen clock is actively shown during its
  * bounded viewing window (unless an unattended sleep cycle/AB benchmark is running). Once the user
  * short-presses power to blank the outer panel or the 12s clock window expires, auto-sleep proceeds. */

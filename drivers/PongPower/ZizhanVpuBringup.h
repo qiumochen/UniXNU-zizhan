@@ -77,6 +77,7 @@ constexpr uint32_t kMmioPollLimit       = 5000u;
 constexpr uint32_t kHfiPollLimit        = 200u;  /* 200 * 5 ms = 1000 ms bounded HFI init wait */
 
 static volatile uint32_t gProbe2Started = 0u;
+static volatile uint32_t gProbeHwBusy = 0u;
 static volatile uint32_t gVpuSmmuQuarantined = 0u;
 
 struct MmioWin {
@@ -1562,11 +1563,12 @@ static void runProbe2Once() {
     ops.poll_pause_us = opPollPauseUs;
     ops.record_pass = opRecordPass;
 
-    IOLog("ZIZHAN_VPU_PROBE2: RUNNING fw=%s bytes=%llu meta_pa=0x%llx meta_bytes=%llu span=0x%llx pt_load=%u/%u queue_iova=0x%x sfr_iova=0x%x queue_spans=%u\n",
+    IOLog("ZIZHAN_VPU_PROBE2: RUNNING fw=%.48s bytes=%llu meta_pa=0x%llx meta_bytes=%llu\n",
           rt->fw.label,
           static_cast<unsigned long long>(rt->fw.size),
           static_cast<unsigned long long>(rt->metaPa),
-          static_cast<unsigned long long>(rt->fwPlan.meta_bytes),
+          static_cast<unsigned long long>(rt->fwPlan.meta_bytes));
+    IOLog("ZIZHAN_VPU_PROBE2: RUNNING_MAP span=0x%llx pt_load=%u/%u q_iova=0x%x sfr_iova=0x%x spans=%u\n",
           static_cast<unsigned long long>(rt->fwPlan.span_bytes),
           rt->fwPlan.loadable_count,
           rt->fwPlan.pt_load_total,
@@ -1581,43 +1583,46 @@ static void runProbe2Once() {
            rt->state.smmu_quarantined != 0)
               ? 1u
               : 0u;
-      IOLog("ZIZHAN_VPU_PROBE2: PASS fw_ver=\"%s\" pas_id=%u ctrl_status=0x%x\n",
+      IOLog("ZIZHAN_VPU_PROBE2: PASS fw_ver=\"%.96s\" pas_id=%u ctrl_status=0x%x\n",
             rt->state.summary.fw_version,
             rt->state.summary.pas_id,
             rt->state.ctrl_status);
-      IOLog("ZIZHAN_VPU_PROBE2: PASS_TEARDOWN queue_iova=0x%x smmu_slot=%u smmu_bank=%u smmu_fsr=0x%x pas_off_x0=%lld teardown_rc=%d quarantine=%u rpmh_held=%d clocks_on=%d smmu_mapped=%d wc_mapped=%d\n",
+      IOLog("ZIZHAN_VPU_PROBE2: PASS_TEARDOWN q_iova=0x%x slot=%u bank=%u fsr=0x%x pas_off_x0=%lld td_rc=%d\n",
             rt->state.summary.queue_iova,
             rt->smmuSlot,
             rt->smmuBank,
             rt->lastSmmuFsr,
             static_cast<long long>(rt->state.pas_shutdown_x0),
-            rt->state.teardown_rc,
+            rt->state.teardown_rc);
+      IOLog("ZIZHAN_VPU_PROBE2: PASS_STATE quarantine=%u rpmh_held=%d clocks_on=%d smmu_mapped=%d wc_mapped=%d\n",
             quarantined,
             rt->state.rpmh_votes_held,
             rt->state.clocks_enabled,
             rt->state.smmu_mapped,
             rt->state.carveout_wc_mapped);
     } else {
-      IOLog("ZIZHAN_VPU_PROBE2: FAIL step=%u last_step=%u rc=%d teardown_rc=%d ctrl_status=0x%x hfi_err=0x%x scm_fn=0x%x scm_x0=%lld scm_x1=0x%llx scm_x2=0x%llx scm_x3=0x%llx smmu_fsr=0x%x smmu_far=0x%llx pas_off_x0=%lld sfr=\"%s\" rpmh_held=%d clocks_on=%d smmu_mapped=%d wc_mapped=%d\n",
+      IOLog("ZIZHAN_VPU_PROBE2: FAIL step=%u last=%u rc=%d td_rc=%d ctrl=0x%x hfi_err=0x%x pas_x0=%lld\n",
             rt->state.failed_step,
             rt->state.last_step_reached,
             rc,
             rt->state.teardown_rc,
             rt->state.ctrl_status,
             rt->state.hfi_error_type,
+            static_cast<long long>(rt->state.pas_shutdown_x0));
+      IOLog("ZIZHAN_VPU_PROBE2: FAIL_SCM fn=0x%x x0=%lld x1=0x%llx x2=0x%llx x3=0x%llx fsr=0x%x far=0x%llx\n",
             rt->lastScm.fn,
             static_cast<long long>(rt->lastScm.x0),
             static_cast<unsigned long long>(rt->lastScm.x1),
             static_cast<unsigned long long>(rt->lastScm.x2),
             static_cast<unsigned long long>(rt->lastScm.x3),
             rt->lastSmmuFsr,
-            static_cast<unsigned long long>(rt->lastSmmuFar),
-            static_cast<long long>(rt->state.pas_shutdown_x0),
-            rt->state.sfr_message,
+            static_cast<unsigned long long>(rt->lastSmmuFar));
+      IOLog("ZIZHAN_VPU_PROBE2: FAIL_SFR r=%d c=%d m=%d w=%d sfr=\"%.120s\"\n",
             rt->state.rpmh_votes_held,
             rt->state.clocks_enabled,
             rt->state.smmu_mapped,
-            rt->state.carveout_wc_mapped);
+            rt->state.carveout_wc_mapped,
+            rt->state.sfr_message);
     }
   } while (false);
 
@@ -2238,21 +2243,27 @@ static void runProbe4Once() {
 
 static void probe2Thread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zizhan_vpu_p2");
+  __atomic_store_n(&gProbeHwBusy, 1u, __ATOMIC_RELEASE);
   runProbe2Once();
+  __atomic_store_n(&gProbeHwBusy, 0u, __ATOMIC_RELEASE);
   thread_terminate(current_thread());
   thread_block(THREAD_CONTINUE_NULL);
 }
 
 static void probe3Thread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zizhan_vpu_p3");
+  __atomic_store_n(&gProbeHwBusy, 1u, __ATOMIC_RELEASE);
   runProbe3Once();
+  __atomic_store_n(&gProbeHwBusy, 0u, __ATOMIC_RELEASE);
   thread_terminate(current_thread());
   thread_block(THREAD_CONTINUE_NULL);
 }
 
 static void probe4Thread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zizhan_vpu_p4");
+  __atomic_store_n(&gProbeHwBusy, 1u, __ATOMIC_RELEASE);
   runProbe4Once();
+  __atomic_store_n(&gProbeHwBusy, 0u, __ATOMIC_RELEASE);
   thread_terminate(current_thread());
   thread_block(THREAD_CONTINUE_NULL);
 }
@@ -2297,5 +2308,21 @@ static inline __attribute__((unused)) void startProbe4() {
 }
 
 } // namespace zizhan_vpu_bringup
+
+extern "C" int zizhan_vpu_probe_hw_busy(void);
+extern "C" int zizhan_vpu_probe_smmu_quarantined(void);
+extern "C" void zizhan_vpu_mark_smmu_quarantined(void);
+
+extern "C" int zizhan_vpu_probe_hw_busy(void) {
+  return __atomic_load_n(&zizhan_vpu_bringup::gProbeHwBusy, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
+extern "C" int zizhan_vpu_probe_smmu_quarantined(void) {
+  return __atomic_load_n(&zizhan_vpu_bringup::gVpuSmmuQuarantined, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
+extern "C" void zizhan_vpu_mark_smmu_quarantined(void) {
+  __atomic_store_n(&zizhan_vpu_bringup::gVpuSmmuQuarantined, 1u, __ATOMIC_RELEASE);
+}
 
 #endif /* ZIZHAN_VPU_BRINGUP_H */

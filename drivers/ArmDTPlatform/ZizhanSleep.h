@@ -68,6 +68,9 @@ int pong_battery_request_refresh(int slow);
 int pong_battery_gauge_snapshot(int32_t *charge_uah, int32_t *volt_mv, int32_t *curr_ma, uint32_t *cycles);
 int zizhan_audio_sleep_busy(void);
 int zizhan_cam_sleep_busy(void);
+int zizhan_vpu_sleep_busy(void);
+void zizhan_vpu_sleep_preempt(void);
+void zizhan_vpu_sleep_wake(void);
 int zizhan_sleep_in_progress(void);
 void pong_gpu_dcvs_wake(void);
 }
@@ -241,7 +244,8 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
   switch (message) {
   case kIOMessageSystemWillSleep:
     __atomic_store_n(&gSleepInProgress, 1u, __ATOMIC_RELEASE);
-    for (unsigned w = 0u; w < 120u && zizhan_cam_sleep_busy() != 0; ++w) {
+    zizhan_vpu_sleep_preempt();
+    for (unsigned w = 0u; w < 120u && (zizhan_cam_sleep_busy() != 0 || zizhan_vpu_sleep_busy() != 0); ++w) {
       IOSleep(5);
     }
     gWakeSource = ZizhanWakeNone;
@@ -273,6 +277,7 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     IOLog("ZIZHAN_SLEEP: WILL_NOT_SLEEP rollback=%u lid=%s\n",
           wasSleeping, lidNow ? "closed" : "open");
     __atomic_store_n(&gSleepInProgress, 0u, __ATOMIC_RELEASE);
+    zizhan_vpu_sleep_wake();
     break;
   }
   case kIOMessageSystemWillPowerOn: {
@@ -281,6 +286,7 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     pong_gpu_dcvs_wake();
     pong_wifi_set_system_sleep(0);
     zizhan_mpss_set_system_sleep(0);
+    zizhan_vpu_sleep_wake();
     const int lidNow = effectiveLidClosedNow() ? 1 : 0;
     if (zizhan_sleep_wake_cover_clock(gWakeSource, lidNow)) {
       zizhan_outer_wake_to_clock();
@@ -553,12 +559,13 @@ static void coordinator(void *, wait_result_t) {
       continue;
     }
     ++offSeconds;
-    const int due = zizhan_autosleep_due(
+    const int due = zizhan_autosleep_due_vpu(
         dispOff,
         int(__atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE)),
         int(__atomic_load_n(&gHoldLegacy, __ATOMIC_ACQUIRE)),
         zizhan_audio_sleep_busy(),
         zizhan_cam_sleep_busy(),
+        zizhan_vpu_sleep_busy(),
         pong_boot_reset::deadline_due_soon(15u) ? 1 : 0,
         offSeconds,
         gAutoSleepS);

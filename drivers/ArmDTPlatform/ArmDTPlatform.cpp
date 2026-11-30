@@ -69,6 +69,9 @@ int pong_battery_request_refresh(int) { return -1; }
 int pong_battery_gauge_snapshot(int32_t *, int32_t *, int32_t *, uint32_t *) { return -1; }
 int zizhan_audio_sleep_busy(void) { return 0; }
 int zizhan_cam_sleep_busy(void) { return 0; }
+int zizhan_vpu_sleep_busy(void) { return 0; }
+void zizhan_vpu_sleep_preempt(void) {}
+void zizhan_vpu_sleep_wake(void) {}
 }
 #endif
 #if XNU_PONG_WIFI

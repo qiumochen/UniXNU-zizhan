@@ -46,6 +46,8 @@
 #include "ZizhanRpmhReceipt.h"
 #include "ZizhanVpuFw.h"
 #include "ZizhanVpuService.h"
+#include "ZizhanVtPvProto.h"
+#include "ZizhanMiniSurfaceBridge.h"
 #include "../PongAdreno/ArmSmmu4K/ArmSmmu4KLive.h"
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -514,6 +516,20 @@ struct FwSource {
     }
 };
 
+/* Heap-allocated per-session cached MiniIOSurface zero-copy SMMU mapping */
+static constexpr size_t kMaxSurfaceCacheSlots = 16u;
+
+struct SurfaceCacheEntry {
+    bool valid = false;
+    bool smmuMapped = false;
+    uint32_t sid = 0u;
+    MiniIOSurface *surface = nullptr; /* Held via MiniIOSurfaceCopy until STOP+unmap! */
+    uint32_t iovaBase = 0u;
+    uint32_t mappedBytes = 0u;
+    ArmSmmu4KRange *ranges = nullptr;
+    size_t rangeCount = 0u;
+};
+
 /* Heap-allocated per-session resources */
 struct VpuSessionSlot {
     bool inUse = false;
@@ -522,7 +538,7 @@ struct VpuSessionSlot {
     uint32_t slotIndex = 0u;
     uint32_t sessionId = 0u;
     uint64_t estBudgetBytes = 0ULL;
-    ZizhanVpuUserClient *owner = nullptr;
+    void *owner = nullptr;
 
     ZizhanVpuMultiLayout layout;
     ZizhanVpuMultiSession multi;
@@ -544,6 +560,9 @@ struct VpuSessionSlot {
     ArmSmmu4KRange *smmuRanges = nullptr;
     size_t spanCap = 0u;
     uint32_t spanCount = 0u;
+
+    uint32_t nextSurfIova = 0u;
+    SurfaceCacheEntry surfCache[kMaxSurfaceCacheSlots];
 };
 
 /* Heap-allocated hardware runtime (allocated when booting VPU, freed or quarantined on power-off) */
@@ -650,6 +669,8 @@ static uint32_t gSleepPreemptOffs = 0u;
 static uint64_t gTotalFramesIn = 0ULL;
 static uint64_t gTotalFramesOut = 0ULL;
 static uint64_t gTotalFramesDropped = 0ULL;
+static uint64_t gZeroCopyFrames = 0ULL;
+static uint64_t gBounceCopyFrames = 0ULL;
 static int64_t  gLastPasShutdownX0 = 0LL;
 static uint32_t gLastSmmuBank = 0u;
 static uint32_t gLastSmmuSlotNs = 0u;
@@ -1284,6 +1305,60 @@ static void unmapAndFreeSessionBuffersLocked(VpuSessionSlot *slot) {
         return;
     }
     bool retainDma = isSmmuQuarantined() || slot->forceQuarantineDma;
+
+    /* Unmap and release (or quarantine-retain) any zero-copy MiniIOSurface cache entries first */
+    for (size_t k = 0u; k < kMaxSurfaceCacheSlots; ++k) {
+        SurfaceCacheEntry &ce = slot->surfCache[k];
+        if (!ce.valid) {
+            continue;
+        }
+        bool retainSurf = retainDma;
+        if (ce.smmuMapped) {
+            if (!slot->smmuMapped && !retainDma) {
+                /* Full CB was already disabled cleanly via PAS_SHUTDOWN + ArmSmmu4KDisableOwnedContext */
+                ce.smmuMapped = false;
+            } else if (!gHw || !gHw->smmuWin.va || !pong_smmu_lease_lock()) {
+                markSmmuQuarantined();
+                retainSurf = true;
+                retainDma = true;
+            } else {
+                ArmSmmu4KIo io = {gHw, gHw->smmuWin.len, smmuIoRd32, smmuIoRd64, smmuIoWr32, smmuIoWr64, smmuIoBarrier, 1u};
+                ArmSmmu4KLiveRegion lowerReg = {&gHw->liveArena, &gHw->liveState, gHw->mappedRanges, gHw->mappedCount};
+                ArmSmmu4KLiveResult unmapRes{};
+                const ArmSmmu4KStatus st = ArmSmmu4KLiveUpdateContextBatch(
+                    &io, gHw->smmuBank, &gHw->smmuCc, &lowerReg, nullptr, 0u,
+                    &gHw->liveVis, ce.ranges, ce.rangeCount, 0u /* unmap */, 8192u, &unmapRes);
+                if (st == ArmSmmu4KSuccess && unmapRes.complete &&
+                    unmapRes.translation_removed && unmapRes.must_retain_resources == 0u) {
+                    removeSortedRanges(gHw, ce.ranges, ce.rangeCount);
+                    ce.smmuMapped = false;
+                } else {
+                    markSmmuQuarantined();
+                    retainSurf = true;
+                    retainDma = true;
+                }
+                pong_smmu_lease_unlock();
+            }
+        }
+        if (ce.surface) {
+            if (retainSurf) {
+                IOLog("ZIZHAN_VPU_SERVICE: SMMU quarantine MiniIOSurface sid=%u iova=0x%x\n",
+                      ce.sid, ce.iovaBase);
+                /* Intentionally retain ce.surface forever so physical pages never re-enter vm_page free list */
+                ce.surface = nullptr;
+            } else {
+                MiniIOSurfaceDrop(ce.surface);
+                ce.surface = nullptr;
+            }
+        }
+        if (ce.ranges) {
+            IOFreeData(ce.ranges, ce.rangeCount * sizeof(ArmSmmu4KRange));
+            ce.ranges = nullptr;
+        }
+        ce.rangeCount = 0u;
+        ce.valid = false;
+    }
+
     if (slot->smmuMapped) {
         if (!gHw || !gHw->smmuWin.va || !pong_smmu_lease_lock()) {
             markSmmuQuarantined();
@@ -1946,6 +2021,493 @@ static IOReturn statusToIoReturn(int st) {
     }
 }
 
+static void populateSurfaceDesc(const MiniIOSurface *s, ZizhanVtPvSurfaceDesc *sd) {
+    zizhan_vpu_mem_zero_local(sd, sizeof(*sd));
+    if (!s) {
+        return;
+    }
+    sd->has_memory = (s->memory != nullptr) ? 1 : 0;
+    sd->has_wrapped_client = (s->client != nullptr) ? 1 : 0;
+    sd->slot_phys = s->slotPhys;
+    if (s->kbase && s->kpixels && s->kpixels >= s->kbase) {
+        sd->kpixels_off_from_kbase = static_cast<size_t>(s->kpixels - s->kbase);
+    }
+    sd->info_offset = s->info.offset;
+    sd->pixel_format = s->info.pixelFormat;
+    sd->plane_count = s->info.planeCount;
+    sd->alloc_size = s->info.allocSize;
+    if (s->client) {
+        sd->backing_pixel_bytes = static_cast<size_t>(s->client->getLength());
+    } else if (s->memory && s->memory->getLength() > 4096u) {
+        sd->backing_pixel_bytes = static_cast<size_t>(s->memory->getLength() - 4096u);
+    }
+    sd->y_width = s->planes[0].width;
+    sd->y_height = s->planes[0].height;
+    sd->y_offset = s->planes[0].offset;
+    sd->y_bpr = s->planes[0].bytesPerRow;
+    sd->uv_width = s->planes[1].width;
+    sd->uv_height = s->planes[1].height;
+    sd->uv_offset = s->planes[1].offset;
+    sd->uv_bpr = s->planes[1].bytesPerRow;
+}
+
+static void bumpMiniSurfaceSeed(MiniIOSurface *s) {
+    if (s && s->kbase) {
+        struct minisurf_shared *sh = s->shared();
+        if (sh) {
+            (void)__atomic_add_fetch(&sh->seed, 1u, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static SurfaceCacheEntry *findCachedSurfaceLocked(VpuSessionSlot *slot, uint32_t sid) {
+    for (size_t k = 0u; k < kMaxSurfaceCacheSlots; ++k) {
+        if (slot->surfCache[k].valid && slot->surfCache[k].sid == sid &&
+            slot->surfCache[k].surface && slot->surfCache[k].surface->sid == sid) {
+            return &slot->surfCache[k];
+        }
+    }
+    return nullptr;
+}
+
+/* Stages a MiniIOSurface for zero-copy hardware DMA into SID 0x2187 (128x32=4096 NV12).
+ * If the surface does not meet zero-copy alignment/PA invariants, sets *outZcOk = 0 and returns
+ * ZIZHAN_VPU_STATUS_OK so the caller cleanly falls back to bounded bounce-copy! */
+static int stageIosurfaceLocked(VpuSessionSlot *slot, uint32_t sid, int *outZcOk) {
+    if (!slot || !outZcOk || sid == 0u || !gHw || !gHw->hfiInitialized) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    *outZcOk = 0;
+    if (isSmmuQuarantined()) {
+        return ZIZHAN_VPU_STATUS_ERR_QUARANTINED;
+    }
+
+    const uint32_t dstW = slot->multi.hfi.dst_width;
+    const uint32_t dstH = slot->multi.hfi.dst_height;
+    const uint32_t rawSz = zizhan_vpu_h264d_raw_nv12_size(dstW, dstH);
+    if (rawSz == 0u) {
+        return ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED;
+    }
+
+    ZizhanVpuMultiIo io{};
+    fillMultiIoLocked(gHw, &io);
+
+    /* Fast path: surface is already mapped in this session's SurfaceSlotCache */
+    SurfaceCacheEntry *cached = findCachedSurfaceLocked(slot, sid);
+    if (cached) {
+        if (cached->mappedBytes < rawSz) {
+            return ZIZHAN_VPU_STATUS_OK; /* Dynamic resolution grew; fall back to bounce-copy */
+        }
+        cleanToPoc(cached->surface->kpixels, rawSz);
+        const int brc = zizhan_vpu_multi_bind_zc_slot(
+            &slot->multi, &io, &slot->layout,
+            reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va),
+            cached->iovaBase, cached->mappedBytes, sid, nullptr);
+        if (brc != ZIZHAN_VPU_STATUS_OK) {
+            return brc;
+        }
+        *outZcOk = 1;
+        return ZIZHAN_VPU_STATUS_OK;
+    }
+
+    /* Slow path: first time seeing this CVPixelBufferPool IOSurfaceID in the session */
+    size_t freeCacheIdx = kMaxSurfaceCacheSlots;
+    for (size_t k = 0u; k < kMaxSurfaceCacheSlots; ++k) {
+        if (!slot->surfCache[k].valid) {
+            freeCacheIdx = k;
+            break;
+        }
+    }
+    if (freeCacheIdx >= kMaxSurfaceCacheSlots) {
+        return ZIZHAN_VPU_STATUS_OK; /* Cache full -> safe bounce-copy fallback */
+    }
+
+    const uint32_t arenaEnd = slot->layout.iova_base + ZIZHAN_VPU_SESSION_ARENA_STRIDE;
+    if (slot->nextSurfIova == 0u) {
+        slot->nextSurfIova = zizhan_vpu_align_u32(
+            slot->layout.iova_end + ZIZHAN_VPU_DEC_GUARD_BYTES, 4096u);
+    }
+    if (slot->nextSurfIova > arenaEnd - rawSz ||
+        slot->nextSurfIova + rawSz > arenaEnd - ZIZHAN_VPU_DEC_GUARD_BYTES) {
+        return ZIZHAN_VPU_STATUS_OK;
+    }
+
+    MiniIOSurface *s = MiniIOSurfaceCopy(sid);
+    if (!s) {
+        return ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
+    }
+
+    ZizhanVtPvSurfaceDesc sd{};
+    populateSurfaceDesc(s, &sd);
+    if (!zizhan_vtpv_surface_zero_copy_ok(&sd, dstW, dstH)) {
+        MiniIOSurfaceDrop(s);
+        return ZIZHAN_VPU_STATUS_OK; /* Non-128x32 layout -> safe bounce-copy fallback */
+    }
+
+    const size_t maxPages = rawSz / 4096u;
+    auto *tmpRanges = static_cast<ArmSmmu4KRange *>(IOMallocData(maxPages * sizeof(ArmSmmu4KRange)));
+    if (!tmpRanges) {
+        MiniIOSurfaceDrop(s);
+        return ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
+    }
+
+    size_t rCount = 0u;
+    bool paOk = true;
+    uint64_t curIova = slot->nextSurfIova;
+    for (size_t off = 0u; off < rawSz; off += 4096u) {
+        IOByteCount segLen = 0u;
+        const uint64_t pa = s->memory->getPhysicalSegment(4096u + off, &segLen, kIOMemoryMapperNone);
+        if (pa == 0ULL || (pa & 4095ULL) != 0ULL || segLen < 4096u ||
+            !zizhan_vpu_pa_range_valid(pa, 4096ULL) ||
+            !zizhan_vpu_iova_range_valid(curIova, 4096ULL)) {
+            paOk = false;
+            break;
+        }
+        if (rCount > 0u &&
+            tmpRanges[rCount - 1u].iova + tmpRanges[rCount - 1u].bytes == curIova &&
+            tmpRanges[rCount - 1u].physical + tmpRanges[rCount - 1u].bytes == pa) {
+            tmpRanges[rCount - 1u].bytes += 4096ULL;
+        } else {
+            tmpRanges[rCount] = {
+                curIova, pa, 4096ULL, ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 2u
+            };
+            ++rCount;
+        }
+        curIova += 4096ULL;
+    }
+
+    if (!paOk || rCount == 0u || rCount > kMaxGlobalSmmuRanges - gHw->mappedCount) {
+        IOFreeData(tmpRanges, maxPages * sizeof(ArmSmmu4KRange));
+        MiniIOSurfaceDrop(s);
+        return ZIZHAN_VPU_STATUS_OK; /* Unsafe PA (>64 GiB) or range cap -> bounce-copy fallback */
+    }
+
+    /* Shrink range array to exact coalesced count */
+    auto *exactRanges = static_cast<ArmSmmu4KRange *>(IOMallocData(rCount * sizeof(ArmSmmu4KRange)));
+    if (!exactRanges) {
+        IOFreeData(tmpRanges, maxPages * sizeof(ArmSmmu4KRange));
+        MiniIOSurfaceDrop(s);
+        return ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
+    }
+    zizhan_vpu_mem_copy_local(exactRanges, tmpRanges, rCount * sizeof(ArmSmmu4KRange));
+    IOFreeData(tmpRanges, maxPages * sizeof(ArmSmmu4KRange));
+
+    if (!pong_smmu_lease_lock()) {
+        IOFreeData(exactRanges, rCount * sizeof(ArmSmmu4KRange));
+        MiniIOSurfaceDrop(s);
+        return ZIZHAN_VPU_STATUS_OK;
+    }
+
+    ArmSmmu4KIo smmuIo = {gHw, gHw->smmuWin.len, smmuIoRd32, smmuIoRd64, smmuIoWr32, smmuIoWr64, smmuIoBarrier, 1u};
+    ArmSmmu4KLiveRegion lowerReg = {&gHw->liveArena, &gHw->liveState, gHw->mappedRanges, gHw->mappedCount};
+    ArmSmmu4KLiveResult mapRes{};
+    const ArmSmmu4KStatus mst = ArmSmmu4KLiveMapContextBatchExclusive(
+        &smmuIo, gHw->smmuBank, &gHw->smmuCc, &lowerReg, nullptr, 0u,
+        &gHw->liveVis, exactRanges, rCount, 8192u, &mapRes);
+
+    bool mappedOk = false;
+    bool quarantineSurf = false;
+    if (mst == ArmSmmu4KSuccess && mapRes.complete && mapRes.must_retain_resources == 0u) {
+        mappedOk = insertSortedRanges(gHw, exactRanges, rCount);
+        if (!mappedOk) {
+            quarantineSurf = true;
+            slot->forceQuarantineDma = true;
+            markSmmuQuarantined();
+        }
+    } else if (zizhan_vpu_smmu_map_failure_requires_quarantine(
+                   static_cast<int>(gHw->liveState.poisoned),
+                   mapRes.must_retain_resources,
+                   mapRes.descriptor_writes) != 0) {
+        quarantineSurf = true;
+        slot->forceQuarantineDma = true;
+        markSmmuQuarantined();
+    }
+    pong_smmu_lease_unlock();
+
+    if (!mappedOk) {
+        IOFreeData(exactRanges, rCount * sizeof(ArmSmmu4KRange));
+        if (!quarantineSurf) {
+            MiniIOSurfaceDrop(s);
+            return ZIZHAN_VPU_STATUS_OK;
+        }
+        /* Quarantine: intentionally retain MiniIOSurface* forever so pages cannot be reused */
+        return ZIZHAN_VPU_STATUS_ERR_QUARANTINED;
+    }
+
+    const uint32_t surfIova = slot->nextSurfIova;
+    slot->nextSurfIova += rawSz + ZIZHAN_VPU_DEC_GUARD_BYTES;
+
+    SurfaceCacheEntry &ce = slot->surfCache[freeCacheIdx];
+    ce.valid = true;
+    ce.smmuMapped = true;
+    ce.sid = sid;
+    ce.surface = s; /* Reference retained until session close + SMMU unmap! */
+    ce.iovaBase = surfIova;
+    ce.mappedBytes = rawSz;
+    ce.ranges = exactRanges;
+    ce.rangeCount = rCount;
+
+    /* Clean & invalidate CPU WB cache lines BEFORE Iris2 SID 0x2187 DMA writes into kpixels */
+    cleanToPoc(s->kpixels, rawSz);
+    const int brc = zizhan_vpu_multi_bind_zc_slot(
+        &slot->multi, &io, &slot->layout,
+        reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va),
+        surfIova, rawSz, sid, nullptr);
+    if (brc != ZIZHAN_VPU_STATUS_OK) {
+        return brc;
+    }
+    *outZcOk = 1;
+    return ZIZHAN_VPU_STATUS_OK;
+}
+
+static void finalizeZeroCopyOutputLocked(VpuSessionSlot *slot, const ZizhanVpuDecodeOut *out) {
+    if (!slot || !out || (out->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) == 0u) {
+        return;
+    }
+    const uint32_t boundSid = static_cast<uint32_t>(out->reserved[0]);
+    SurfaceCacheEntry *ce = findCachedSurfaceLocked(slot, boundSid);
+    if (ce && ce->surface && ce->surface->kpixels) {
+        const size_t cleanBytes =
+            (out->filled_bytes <= ce->mappedBytes) ? out->filled_bytes : ce->mappedBytes;
+        /* Invalidate/clean CPU cache lines so userland CPU read sees fresh Iris2 DMA output */
+        cleanToPoc(ce->surface->kpixels, cleanBytes);
+        bumpMiniSurfaceSeed(ce->surface);
+    }
+    gZeroCopyFrames++;
+}
+
+static int bounceCopyToIosurfaceLocked(VpuSessionSlot *slot,
+                                       uint32_t dstSid,
+                                       const ZizhanVpuDecodeOut *dec) {
+    if (!slot || !slot->sharedRawBuf.va || !dec || dstSid == 0u) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    MiniIOSurface *s = MiniIOSurfaceCopy(dstSid);
+    if (!s) {
+        return ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
+    }
+    if (!s->kpixels) {
+        MiniIOSurfaceDrop(s);
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    ZizhanVtPvSurfaceDesc sd{};
+    populateSurfaceDesc(s, &sd);
+    uint8_t *dstPix = s->pixels();
+    const int crc = zizhan_vtpv_nv12_bounce_copy(
+        slot->sharedRawBuf.va,
+        slot->sharedRawBuf.len,
+        dec->coded_width,
+        dec->coded_height,
+        dec->crop_left,
+        dec->crop_top,
+        dec->crop_width,
+        dec->crop_height,
+        dstPix,
+        &sd);
+    if (crc != 0) {
+        MiniIOSurfaceDrop(s);
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    const size_t ySpan =
+        static_cast<size_t>(dec->crop_height - 1u) * sd.y_bpr + dec->crop_width;
+    const size_t uvSpan =
+        static_cast<size_t>((dec->crop_height / 2u) - 1u) * sd.uv_bpr + dec->crop_width;
+    cleanToPoc(dstPix + sd.y_offset, ySpan);
+    cleanToPoc(dstPix + sd.uv_offset, uvSpan);
+    bumpMiniSurfaceSeed(s);
+    MiniIOSurfaceDrop(s);
+    gBounceCopyFrames++;
+    return ZIZHAN_VPU_STATUS_OK;
+}
+
+static int openSessionCore(const ZizhanVpuOpenArgs *in, void *ownerTag, ZizhanVpuOpenOut *out) {
+    if (!in || !out || !gVpuLock) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    if (in->abi_version != ZIZHAN_VPU_ABI_VERSION ||
+        (in->flags & ~ZIZHAN_VPU_OPEN_FLAGS_VALID_MASK) != 0u) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    for (unsigned w = 0u; w < 60u && zizhan_vpu_probe_hw_busy() != 0; ++w) {
+        IOSleep(250u);
+    }
+    if (zizhan_vpu_probe_hw_busy() != 0) {
+        return ZIZHAN_VPU_STATUS_ERR_BUSY;
+    }
+
+    IOLockLock(gVpuLock);
+    uint64_t estBytes = 0ULL;
+    const int brc = zizhan_vpu_decode_budget_allow(
+        in->codec, in->width, in->height, in->fps_num, in->fps_den,
+        gPmTracker.active_sessions, gActiveBudgetBytes, &estBytes);
+    if (brc != ZIZHAN_VPU_STATUS_OK) {
+        IOLockUnlock(gVpuLock);
+        return brc;
+    }
+    if (in->codec != ZIZHAN_VPU_CODEC_H264 && in->codec != ZIZHAN_VPU_CODEC_HEVC) {
+        IOLockUnlock(gVpuLock);
+        return ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED;
+    }
+    if (isSmmuQuarantined()) {
+        IOLockUnlock(gVpuLock);
+        return ZIZHAN_VPU_STATUS_ERR_QUARANTINED;
+    }
+
+    uint32_t freeIdx = 0xffffffffu;
+    for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
+        if (!gSessions[i]) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx == 0xffffffffu) {
+        IOLockUnlock(gVpuLock);
+        return ZIZHAN_VPU_STATUS_ERR_BUSY;
+    }
+
+    const int pmAct = zizhan_vpu_pm_acquire(&gPmTracker, nowMs());
+    if (pmAct < 0) {
+        IOLockUnlock(gVpuLock);
+        return (pmAct == ZIZHAN_VPU_PM_ACT_REJECT_SLEEPING)
+                   ? ZIZHAN_VPU_STATUS_ERR_SLEEPING
+                   : ZIZHAN_VPU_STATUS_ERR_BUSY;
+    }
+    if (gIdleTimer) {
+        gIdleTimer->cancelTimeout();
+    }
+
+    if (pmAct == ZIZHAN_VPU_PM_ACT_POWER_ON || !gHw) {
+        const int bootRc = powerOnHardwareLocked();
+        if (bootRc != ZIZHAN_VPU_STATUS_OK) {
+            (void)zizhan_vpu_pm_release(&gPmTracker, nowMs());
+            gPmTracker.powered = 0;
+            gPmTracker.idle_timer_armed = 0;
+            IOLockUnlock(gVpuLock);
+            return bootRc;
+        }
+    } else {
+        __atomic_store_n(&gPmPhase, ZIZHAN_VPU_PM_ACTIVE, __ATOMIC_RELEASE);
+    }
+
+    auto *slot = static_cast<VpuSessionSlot *>(IOMallocData(sizeof(VpuSessionSlot)));
+    if (!slot) {
+        (void)zizhan_vpu_pm_release(&gPmTracker, nowMs());
+        if (gPmTracker.active_sessions == 0u && gIdleTimer) {
+            __atomic_store_n(&gPmPhase, ZIZHAN_VPU_PM_IDLE_TIMER, __ATOMIC_RELEASE);
+            gIdleTimer->setTimeoutMS(ZIZHAN_VPU_IDLE_OFF_TIMEOUT_MS);
+        }
+        IOLockUnlock(gVpuLock);
+        return ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
+    }
+    bzero(slot, sizeof(*slot));
+    slot->inUse = true;
+    slot->slotIndex = freeIdx;
+    slot->sessionId = gNextSessionId++;
+    if (slot->sessionId == 0u) {
+        slot->sessionId = gNextSessionId++;
+    }
+    slot->estBudgetBytes = estBytes;
+    slot->owner = ownerTag;
+    gSessions[freeIdx] = slot;
+    gActiveBudgetBytes += estBytes;
+
+    int rc = ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
+    do {
+        if (zizhan_vpu_multi_layout_init_codec(
+                &slot->layout, freeIdx, in->codec, in->width, in->height, 8u) != 0 ||
+            !zizhan_vpu_multi_layout_valid(&slot->layout)) {
+            rc = ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+            break;
+        }
+        slot->nextSurfIova = zizhan_vpu_align_u32(
+            slot->layout.iova_end + ZIZHAN_VPU_DEC_GUARD_BYTES, 4096u);
+        slot->inPagesCap = ZIZHAN_VPU_INPUT_RING_BYTES / 4096u;
+        slot->decPagesCap = slot->layout.decode_backing_bytes / 4096u;
+        slot->spanCap = slot->inPagesCap + slot->decPagesCap + slot->layout.slice_count;
+
+        slot->annexbScratch = static_cast<uint8_t *>(IOMallocData(kAnnexbScratchBytes));
+        slot->inPages = static_cast<ZizhanVpuPhysRange *>(
+            IOMallocData(slot->inPagesCap * sizeof(ZizhanVpuPhysRange)));
+        slot->decPages = static_cast<ZizhanVpuPhysRange *>(
+            IOMallocData(slot->decPagesCap * sizeof(ZizhanVpuPhysRange)));
+        slot->iovaSpans = static_cast<ZizhanVpuIovaPhysSpan *>(
+            IOMallocData(slot->spanCap * sizeof(ZizhanVpuIovaPhysSpan)));
+        slot->smmuRanges = static_cast<ArmSmmu4KRange *>(
+            IOMallocData(slot->spanCap * sizeof(ArmSmmu4KRange)));
+        if (!slot->annexbScratch || !slot->inPages || !slot->decPages ||
+            !slot->iovaSpans || !slot->smmuRanges) {
+            break;
+        }
+
+        if (!slot->inputRingBuf.allocate(ZIZHAN_VPU_INPUT_RING_BYTES, false, false, false, true) ||
+            !slot->sharedRawBuf.allocate(ZIZHAN_VPU_SHARED_RAW_BYTES, false, false, false, true) ||
+            !slot->decodeBuf.allocate(slot->layout.decode_backing_bytes, false, true, false, false)) {
+            break;
+        }
+        bzero(slot->inputRingBuf.va, ZIZHAN_VPU_INPUT_RING_BYTES);
+        bzero(slot->sharedRawBuf.va, ZIZHAN_VPU_SHARED_RAW_BYTES);
+        cleanToPoc(slot->inputRingBuf.va, ZIZHAN_VPU_INPUT_RING_BYTES);
+
+        if (!slot->inputRingBuf.extractPages(slot->inPages, slot->inPagesCap, &slot->inPageCount) ||
+            !slot->decodeBuf.extractPages(slot->decPages, slot->decPagesCap, &slot->decPageCount) ||
+            zizhan_vpu_multi_build_iova_spans(
+                &slot->layout,
+                slot->inPages, slot->inPageCount,
+                slot->decPages, slot->decPageCount,
+                slot->iovaSpans, static_cast<uint32_t>(slot->spanCap),
+                &slot->spanCount) != 0) {
+            break;
+        }
+
+        for (uint32_t i = 0u; i < slot->spanCount; ++i) {
+            slot->smmuRanges[i] = {
+                slot->iovaSpans[i].iova,
+                slot->iovaSpans[i].pa,
+                slot->iovaSpans[i].bytes,
+                ArmSmmu4KRead | ArmSmmu4KWrite,
+                0u,
+                2u
+            };
+        }
+
+        if (!mapSessionSmmuLocked(gHw, slot)) {
+            rc = ZIZHAN_VPU_STATUS_ERR_HW_BOOT;
+            break;
+        }
+
+        ZizhanVpuMultiIo io{};
+        fillMultiIoLocked(gHw, &io);
+        rc = zizhan_vpu_multi_open(
+            &slot->multi, slot->sessionId, in->codec, in->width, in->height,
+            in->flags, &io, &slot->layout);
+    } while (false);
+
+    if (rc != ZIZHAN_VPU_STATUS_OK) {
+        closeSlotLocked(freeIdx, true);
+        IOLockUnlock(gVpuLock);
+        return rc;
+    }
+
+    zizhan_vpu_mem_zero_local(out, sizeof(*out));
+    out->session_id = slot->sessionId;
+    out->ring_bytes = ZIZHAN_VPU_INPUT_RING_BYTES;
+    out->max_frame_bytes = ZIZHAN_VPU_INPUT_SLOT_BYTES;
+    out->hw_pm_state = __atomic_load_n(&gPmPhase, __ATOMIC_ACQUIRE);
+    out->session_iova_base = slot->layout.iova_base;
+    IOLockUnlock(gVpuLock);
+    return ZIZHAN_VPU_STATUS_OK;
+}
+
+static VpuSessionSlot *findOwnedSlotLocked(void *ownerTag, uint32_t sessionId) {
+    for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
+        if (gSessions[i] && gSessions[i]->inUse &&
+            gSessions[i]->owner == ownerTag && gSessions[i]->sessionId == sessionId) {
+            return gSessions[i];
+        }
+    }
+    return nullptr;
+}
+
 } // namespace
 
 class ZizhanVpuService : public IOService {
@@ -1981,17 +2543,8 @@ public:
     }
 
     void closeOwnedSessions() {
-        if (!gVpuLock) {
-            return;
-        }
-        IOLockLock(gVpuLock);
-        for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
-            if (gSessions[i] && gSessions[i]->inUse && gSessions[i]->owner == this) {
-                closeSlotLocked(i, true);
-            }
-        }
+        zizhan_vpu_kern_close_owner(this);
         lastOpenedSessionId = 0u;
-        IOLockUnlock(gVpuLock);
     }
 
     IOReturn clientClose() override {
@@ -2018,18 +2571,15 @@ public:
         IOReturn ret = kIOReturnNotFound;
         IOLockLock(gVpuLock);
         const uint32_t targetSid = (wantSid != 0u) ? wantSid : lastOpenedSessionId;
-        for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
-            VpuSessionSlot *s = gSessions[i];
-            if (s && s->inUse && s->owner == this && s->sessionId == targetSid) {
-                IOBufferMemoryDescriptor *d =
-                    (memKind == kZizhanVpuMemInputRing) ? s->inputRingBuf.desc : s->sharedRawBuf.desc;
-                if (d) {
-                    d->retain();
-                    *options = 0u;
-                    *memory = d;
-                    ret = kIOReturnSuccess;
-                }
-                break;
+        VpuSessionSlot *s = findOwnedSlotLocked(this, targetSid);
+        if (s) {
+            IOBufferMemoryDescriptor *d =
+                (memKind == kZizhanVpuMemInputRing) ? s->inputRingBuf.desc : s->sharedRawBuf.desc;
+            if (d) {
+                d->retain();
+                *options = 0u;
+                *memory = d;
+                ret = kIOReturnSuccess;
             }
         }
         IOLockUnlock(gVpuLock);
@@ -2037,201 +2587,17 @@ public:
     }
 
     IOReturn handleOpenSession(const ZizhanVpuOpenArgs *in, ZizhanVpuOpenOut *out) {
-        if (in->abi_version != ZIZHAN_VPU_ABI_VERSION ||
-            (in->flags & ~ZIZHAN_VPU_OPEN_FLAGS_VALID_MASK) != 0u) {
-            return kIOReturnBadArgument;
+        const int rc = openSessionCore(in, this, out);
+        if (rc == ZIZHAN_VPU_STATUS_OK) {
+            lastOpenedSessionId = out->session_id;
         }
-        /* Wait outside gVpuLock if one-shot zizhan_vpu_probe=2/3 is actively exercising PAS 9 */
-        for (unsigned w = 0u; w < 60u && zizhan_vpu_probe_hw_busy() != 0; ++w) {
-            IOSleep(250u);
-        }
-        if (zizhan_vpu_probe_hw_busy() != 0) {
-            return kIOReturnBusy;
-        }
-
-        IOLockLock(gVpuLock);
-        uint64_t estBytes = 0ULL;
-        int brc = zizhan_vpu_decode_budget_allow(
-            in->codec, in->width, in->height, in->fps_num, in->fps_den,
-            gPmTracker.active_sessions, gActiveBudgetBytes, &estBytes);
-        if (brc != ZIZHAN_VPU_STATUS_OK) {
-            IOLockUnlock(gVpuLock);
-            return statusToIoReturn(brc);
-        }
-        /* VPU-03b-1 enables H.264 multi-frame hardware sessions; HEVC awaits VPU-03a merge */
-        if (in->codec != ZIZHAN_VPU_CODEC_H264) {
-            IOLockUnlock(gVpuLock);
-            return kIOReturnUnsupported;
-        }
-        if (isSmmuQuarantined()) {
-            IOLockUnlock(gVpuLock);
-            return kIOReturnNotReady;
-        }
-
-        uint32_t freeIdx = 0xffffffffu;
-        for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
-            if (!gSessions[i]) {
-                freeIdx = i;
-                break;
-            }
-        }
-        if (freeIdx == 0xffffffffu) {
-            IOLockUnlock(gVpuLock);
-            return kIOReturnBusy;
-        }
-
-        const int pmAct = zizhan_vpu_pm_acquire(&gPmTracker, nowMs());
-        if (pmAct < 0) {
-            IOLockUnlock(gVpuLock);
-            return (pmAct == ZIZHAN_VPU_PM_ACT_REJECT_SLEEPING) ? kIOReturnNotReady : kIOReturnBusy;
-        }
-        if (gIdleTimer) {
-            gIdleTimer->cancelTimeout();
-        }
-
-        if (pmAct == ZIZHAN_VPU_PM_ACT_POWER_ON || !gHw) {
-            const int bootRc = powerOnHardwareLocked();
-            if (bootRc != ZIZHAN_VPU_STATUS_OK) {
-                (void)zizhan_vpu_pm_release(&gPmTracker, nowMs());
-                gPmTracker.powered = 0;
-                gPmTracker.idle_timer_armed = 0;
-                IOLockUnlock(gVpuLock);
-                return statusToIoReturn(bootRc);
-            }
-        } else {
-            __atomic_store_n(&gPmPhase, ZIZHAN_VPU_PM_ACTIVE, __ATOMIC_RELEASE);
-        }
-
-        auto *slot = static_cast<VpuSessionSlot *>(IOMallocData(sizeof(VpuSessionSlot)));
-        if (!slot) {
-            (void)zizhan_vpu_pm_release(&gPmTracker, nowMs());
-            if (gPmTracker.active_sessions == 0u && gIdleTimer) {
-                __atomic_store_n(&gPmPhase, ZIZHAN_VPU_PM_IDLE_TIMER, __ATOMIC_RELEASE);
-                gIdleTimer->setTimeoutMS(ZIZHAN_VPU_IDLE_OFF_TIMEOUT_MS);
-            }
-            IOLockUnlock(gVpuLock);
-            return kIOReturnNoMemory;
-        }
-        bzero(slot, sizeof(*slot));
-        slot->inUse = true;
-        slot->slotIndex = freeIdx;
-        slot->sessionId = gNextSessionId++;
-        if (slot->sessionId == 0u) {
-            slot->sessionId = gNextSessionId++;
-        }
-        slot->estBudgetBytes = estBytes;
-        slot->owner = this;
-        gSessions[freeIdx] = slot;
-        gActiveBudgetBytes += estBytes;
-
-        int rc = ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
-        do {
-            if (zizhan_vpu_multi_layout_init(&slot->layout, freeIdx, in->width, in->height, 8u) != 0 ||
-                !zizhan_vpu_multi_layout_valid(&slot->layout)) {
-                rc = ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
-                break;
-            }
-            slot->inPagesCap = ZIZHAN_VPU_INPUT_RING_BYTES / 4096u;
-            slot->decPagesCap = slot->layout.decode_backing_bytes / 4096u;
-            slot->spanCap = slot->inPagesCap + slot->decPagesCap + slot->layout.slice_count;
-
-            slot->annexbScratch = static_cast<uint8_t *>(IOMallocData(kAnnexbScratchBytes));
-            slot->inPages = static_cast<ZizhanVpuPhysRange *>(
-                IOMallocData(slot->inPagesCap * sizeof(ZizhanVpuPhysRange)));
-            slot->decPages = static_cast<ZizhanVpuPhysRange *>(
-                IOMallocData(slot->decPagesCap * sizeof(ZizhanVpuPhysRange)));
-            slot->iovaSpans = static_cast<ZizhanVpuIovaPhysSpan *>(
-                IOMallocData(slot->spanCap * sizeof(ZizhanVpuIovaPhysSpan)));
-            slot->smmuRanges = static_cast<ArmSmmu4KRange *>(
-                IOMallocData(slot->spanCap * sizeof(ArmSmmu4KRange)));
-            if (!slot->annexbScratch || !slot->inPages || !slot->decPages ||
-                !slot->iovaSpans || !slot->smmuRanges) {
-                break;
-            }
-
-            if (!slot->inputRingBuf.allocate(ZIZHAN_VPU_INPUT_RING_BYTES, false, false, false, true) ||
-                !slot->sharedRawBuf.allocate(ZIZHAN_VPU_SHARED_RAW_BYTES, false, false, false, true) ||
-                !slot->decodeBuf.allocate(slot->layout.decode_backing_bytes, false, true, false, false)) {
-                break;
-            }
-            bzero(slot->inputRingBuf.va, ZIZHAN_VPU_INPUT_RING_BYTES);
-            bzero(slot->sharedRawBuf.va, ZIZHAN_VPU_SHARED_RAW_BYTES);
-            cleanToPoc(slot->inputRingBuf.va, ZIZHAN_VPU_INPUT_RING_BYTES);
-
-            if (!slot->inputRingBuf.extractPages(slot->inPages, slot->inPagesCap, &slot->inPageCount) ||
-                !slot->decodeBuf.extractPages(slot->decPages, slot->decPagesCap, &slot->decPageCount) ||
-                zizhan_vpu_multi_build_iova_spans(
-                    &slot->layout,
-                    slot->inPages, slot->inPageCount,
-                    slot->decPages, slot->decPageCount,
-                    slot->iovaSpans, static_cast<uint32_t>(slot->spanCap),
-                    &slot->spanCount) != 0) {
-                break;
-            }
-
-            for (uint32_t i = 0u; i < slot->spanCount; ++i) {
-                slot->smmuRanges[i] = {
-                    slot->iovaSpans[i].iova,
-                    slot->iovaSpans[i].pa,
-                    slot->iovaSpans[i].bytes,
-                    ArmSmmu4KRead | ArmSmmu4KWrite,
-                    0u,
-                    2u
-                };
-            }
-
-            if (!mapSessionSmmuLocked(gHw, slot)) {
-                rc = ZIZHAN_VPU_STATUS_ERR_HW_BOOT;
-                break;
-            }
-
-            ZizhanVpuMultiIo io{};
-            fillMultiIoLocked(gHw, &io);
-            rc = zizhan_vpu_multi_open(
-                &slot->multi, slot->sessionId, in->codec, in->width, in->height,
-                in->flags, &io, &slot->layout);
-        } while (false);
-
-        if (rc != ZIZHAN_VPU_STATUS_OK) {
-            closeSlotLocked(freeIdx, true);
-            IOLockUnlock(gVpuLock);
-            return statusToIoReturn(rc);
-        }
-
-        lastOpenedSessionId = slot->sessionId;
-        zizhan_vpu_mem_zero_local(out, sizeof(*out));
-        out->session_id = slot->sessionId;
-        out->ring_bytes = ZIZHAN_VPU_INPUT_RING_BYTES;
-        out->max_frame_bytes = ZIZHAN_VPU_INPUT_SLOT_BYTES;
-        out->hw_pm_state = __atomic_load_n(&gPmPhase, __ATOMIC_ACQUIRE);
-        out->session_iova_base = slot->layout.iova_base;
-        IOLockUnlock(gVpuLock);
-        return kIOReturnSuccess;
+        return statusToIoReturn(rc);
     }
 
     IOReturn handleConfigure(const ZizhanVpuConfigArgs *in, uint64_t *outMinBufs) {
-        IOLockLock(gVpuLock);
-        VpuSessionSlot *slot = nullptr;
-        for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
-            if (gSessions[i] && gSessions[i]->inUse &&
-                gSessions[i]->owner == this && gSessions[i]->sessionId == in->session_id) {
-                slot = gSessions[i];
-                break;
-            }
-        }
-        if (!slot || !gHw || !gHw->hfiInitialized) {
-            IOLockUnlock(gVpuLock);
-            return slot ? kIOReturnNotReady : kIOReturnNotFound;
-        }
-
-        ZizhanVpuMultiIo io{};
-        fillMultiIoLocked(gHw, &io);
-        uint32_t minBufs = 0u;
-        const int rc = zizhan_vpu_multi_configure(
-            &slot->multi, in, &io, &slot->layout,
-            reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va), &minBufs);
-        *outMinBufs = minBufs;
-        IOLockUnlock(gVpuLock);
+        uint32_t minB = 0u;
+        const int rc = zizhan_vpu_kern_configure(this, in, &minB);
+        *outMinBufs = minB;
         return statusToIoReturn(rc);
     }
 
@@ -2241,23 +2607,21 @@ public:
         if (sliceRc != ZIZHAN_VPU_STATUS_OK) {
             return statusToIoReturn(sliceRc);
         }
-        if (in->dst_iosurface_id != 0u) {
-            /* Direct MiniIOSurface zero-copy binding lands in VPU-03b-2 */
-            return kIOReturnUnsupported;
-        }
 
         IOLockLock(gVpuLock);
-        VpuSessionSlot *slot = nullptr;
-        for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
-            if (gSessions[i] && gSessions[i]->inUse &&
-                gSessions[i]->owner == this && gSessions[i]->sessionId == in->session_id) {
-                slot = gSessions[i];
-                break;
-            }
-        }
+        VpuSessionSlot *slot = findOwnedSlotLocked(this, in->session_id);
         if (!slot || !gHw || !gHw->hfiInitialized) {
             IOLockUnlock(gVpuLock);
             return slot ? kIOReturnNotReady : kIOReturnNotFound;
+        }
+
+        int zcStaged = 0;
+        if (in->dst_iosurface_id != 0u) {
+            const int src = stageIosurfaceLocked(slot, in->dst_iosurface_id, &zcStaged);
+            if (src != ZIZHAN_VPU_STATUS_OK) {
+                IOLockUnlock(gVpuLock);
+                return statusToIoReturn(src);
+            }
         }
 
         const uint64_t t0 = nowUs();
@@ -2273,7 +2637,7 @@ public:
         const uint64_t prevDrop = slot->multi.frames_dropped;
 
         /* [P0-1] Input slot is flushed to PoC via io.clean_poc strictly BEFORE HFI_CMD_BUFFER */
-        const int rc = zizhan_vpu_multi_decode_frame(
+        int rc = zizhan_vpu_multi_decode_frame(
             &slot->multi, in, userBs,
             slot->annexbScratch, kAnnexbScratchBytes,
             &io, &slot->layout,
@@ -2281,6 +2645,21 @@ public:
             reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va),
             slot->sharedRawBuf.va, slot->sharedRawBuf.len,
             out);
+
+        if (rc == ZIZHAN_VPU_STATUS_OK && (out->out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u) {
+            if ((out->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
+                finalizeZeroCopyOutputLocked(slot, out);
+            } else if (in->dst_iosurface_id != 0u) {
+                const int brc = bounceCopyToIosurfaceLocked(slot, in->dst_iosurface_id, out);
+                if (brc != ZIZHAN_VPU_STATUS_OK) {
+                    rc = brc;
+                    out->status = brc;
+                } else {
+                    out->out_flags = (out->out_flags & ~ZIZHAN_VPU_OUT_FLAG_SHARED_RAW) |
+                                     ZIZHAN_VPU_OUT_FLAG_BOUNCE_COPY;
+                }
+            }
+        }
 
         const uint64_t dt = nowUs() - t0;
         out->decode_lat_us = (dt > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(dt);
@@ -2301,14 +2680,7 @@ public:
 
     IOReturn handleFlush(const ZizhanVpuFlushArgs *in, ZizhanVpuFlushOut *out) {
         IOLockLock(gVpuLock);
-        VpuSessionSlot *slot = nullptr;
-        for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
-            if (gSessions[i] && gSessions[i]->inUse &&
-                gSessions[i]->owner == this && gSessions[i]->sessionId == in->session_id) {
-                slot = gSessions[i];
-                break;
-            }
-        }
+        VpuSessionSlot *slot = findOwnedSlotLocked(this, in->session_id);
         if (!slot || !gHw || !gHw->hfiInitialized) {
             IOLockUnlock(gVpuLock);
             return slot ? kIOReturnNotReady : kIOReturnNotFound;
@@ -2358,8 +2730,8 @@ public:
         out->frames_in = gTotalFramesIn;
         out->frames_out = gTotalFramesOut;
         out->frames_dropped = gTotalFramesDropped;
-        out->zero_copy_frames = 0ULL;
-        out->bounce_copy_frames = 0ULL;
+        out->zero_copy_frames = gZeroCopyFrames;
+        out->bounce_copy_frames = gBounceCopyFrames;
         out->pas_shutdown_x0 = gLastPasShutdownX0;
         out->smmu_bank = gLastSmmuBank;
         out->smmu_slot_ns = gLastSmmuSlotNs;
@@ -2463,17 +2835,13 @@ public:
 };
 OSDefineMetaClassAndStructors(ZizhanVpuUserClient, IOUserClient)
 
-extern "C" void zizhan_vpu_service_start(void) {
-    uint32_t enabled = 0u;
-    if (!PE_parse_boot_argn("zizhan_vpu_service", &enabled, sizeof(enabled)) || enabled != 1u) {
-        return;
-    }
+extern "C" int zizhan_vpu_service_ensure_ready(void) {
     if (gServiceInstance != nullptr) {
-        return;
+        return 0;
     }
     if (!boardIsZizhan()) {
         IOLog("ZIZHAN_VPU_SERVICE: SKIP foreign-board\n");
-        return;
+        return -1;
     }
 
     gVpuLock = IOLockAlloc();
@@ -2481,19 +2849,19 @@ extern "C" void zizhan_vpu_service_start(void) {
     gWorkLoop = IOWorkLoop::workLoop();
     if (!gVpuLock || !gIrqLock || !gWorkLoop) {
         IOLog("ZIZHAN_VPU_SERVICE: FAIL alloc-lock-or-workloop\n");
-        return;
+        return -1;
     }
     zizhan_vpu_pm_init(&gPmTracker, ZIZHAN_VPU_IDLE_OFF_TIMEOUT_MS);
 
     void *h = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!h) {
         IOLog("ZIZHAN_VPU_SERVICE: FAIL preModLoad\n");
-        return;
+        return -1;
     }
     ZizhanVpuServiceStaticInit();
     if (OSMetaClass::postModLoad(h) != 0) {
         IOLog("ZIZHAN_VPU_SERVICE: FAIL postModLoad\n");
-        return;
+        return -1;
     }
 
     ZizhanVpuService *svc = OSTypeAlloc(ZizhanVpuService);
@@ -2506,7 +2874,7 @@ extern "C" void zizhan_vpu_service_start(void) {
             svc->release();
         }
         IOLog("ZIZHAN_VPU_SERVICE: FAIL attach-start\n");
-        return;
+        return -1;
     }
 
     gIdleTimer = IOTimerEventSource::timerEventSource(svc, idleTimerFired);
@@ -2514,7 +2882,7 @@ extern "C" void zizhan_vpu_service_start(void) {
         svc->detach(IOService::getPlatform());
         svc->release();
         IOLog("ZIZHAN_VPU_SERVICE: FAIL timer-source\n");
-        return;
+        return -1;
     }
 
     (void)svc->startService();
@@ -2522,6 +2890,205 @@ extern "C" void zizhan_vpu_service_start(void) {
     svc->release(); /* Retained by IOPlatformExpert attachment */
     IOLog("ZIZHAN_VPU_SERVICE: published class=%s pm_state=OFF idle_ms=%u max_sess=%u\n",
           ZIZHAN_VPU_SERVICE_CLASS, ZIZHAN_VPU_IDLE_OFF_TIMEOUT_MS, ZIZHAN_VPU_MAX_HW_SESSIONS);
+    return 0;
+}
+
+extern "C" void zizhan_vpu_service_start(void) {
+    uint32_t enabled = 0u;
+    if (!PE_parse_boot_argn("zizhan_vpu_service", &enabled, sizeof(enabled)) || enabled != 1u) {
+        return;
+    }
+    (void)zizhan_vpu_service_ensure_ready();
+}
+
+extern "C" int zizhan_vpu_kern_open_session(const ZizhanVpuOpenArgs *in,
+                                            void *owner_tag,
+                                            ZizhanVpuOpenOut *out) {
+    return openSessionCore(in, owner_tag, out);
+}
+
+extern "C" int zizhan_vpu_kern_configure(void *owner_tag,
+                                         const ZizhanVpuConfigArgs *in,
+                                         uint32_t *out_min_bufs) {
+    if (!in || !out_min_bufs || !gVpuLock) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    IOLockLock(gVpuLock);
+    VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, in->session_id);
+    if (!slot || !gHw || !gHw->hfiInitialized) {
+        IOLockUnlock(gVpuLock);
+        return slot ? ZIZHAN_VPU_STATUS_ERR_BAD_STATE : ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
+    }
+    ZizhanVpuMultiIo io{};
+    fillMultiIoLocked(gHw, &io);
+    const int rc = zizhan_vpu_multi_configure(
+        &slot->multi, in, &io, &slot->layout,
+        reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va), out_min_bufs);
+    IOLockUnlock(gVpuLock);
+    return rc;
+}
+
+extern "C" int zizhan_vpu_kern_stage_iosurface(void *owner_tag,
+                                               uint32_t session_id,
+                                               uint32_t iosurface_id,
+                                               int *out_zero_copy_ok) {
+    if (!out_zero_copy_ok || !gVpuLock) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    IOLockLock(gVpuLock);
+    VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
+    if (!slot || !gHw || !gHw->hfiInitialized) {
+        IOLockUnlock(gVpuLock);
+        return slot ? ZIZHAN_VPU_STATUS_ERR_BAD_STATE : ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
+    }
+    const int rc = stageIosurfaceLocked(slot, iosurface_id, out_zero_copy_ok);
+    IOLockUnlock(gVpuLock);
+    return rc;
+}
+
+extern "C" int zizhan_vpu_kern_decode_bitstream(void *owner_tag,
+                                                uint32_t session_id,
+                                                uint32_t flags,
+                                                uint64_t frame_id,
+                                                int64_t pts_us,
+                                                const uint8_t *bitstream,
+                                                uint32_t bitstream_bytes,
+                                                uint32_t timeout_ms,
+                                                ZizhanVpuDecodeOut *out) {
+    if (!out || !gVpuLock || bitstream_bytes > ZIZHAN_VPU_INPUT_SLOT_BYTES ||
+        (bitstream_bytes > 0u && !bitstream)) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    IOLockLock(gVpuLock);
+    VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
+    if (!slot || !gHw || !gHw->hfiInitialized) {
+        IOLockUnlock(gVpuLock);
+        return slot ? ZIZHAN_VPU_STATUS_ERR_BAD_STATE : ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
+    }
+
+    const uint64_t t0 = nowUs();
+    ZizhanVpuDecodeArgs dArgs{};
+    dArgs.session_id = session_id;
+    dArgs.flags = flags;
+    dArgs.frame_id = frame_id;
+    dArgs.pts_us = pts_us;
+    dArgs.bitstream_bytes = bitstream_bytes;
+    dArgs.timeout_ms = timeout_ms;
+
+    ZizhanVpuMultiIo io{};
+    fillMultiIoLocked(gHw, &io);
+    if (timeout_ms > 0u && timeout_ms <= 5000u) {
+        io.frame_poll_limit = (timeout_ms / 2u) + 8u;
+    }
+
+    const uint64_t prevIn = slot->multi.frames_in;
+    const uint64_t prevOut = slot->multi.frames_out;
+    const uint64_t prevDrop = slot->multi.frames_dropped;
+
+    const int rc = zizhan_vpu_multi_decode_frame(
+        &slot->multi, &dArgs, bitstream,
+        slot->annexbScratch, kAnnexbScratchBytes,
+        &io, &slot->layout,
+        reinterpret_cast<volatile uint8_t *>(slot->inputRingBuf.va),
+        reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va),
+        slot->sharedRawBuf.va, slot->sharedRawBuf.len,
+        out);
+
+    if (rc == ZIZHAN_VPU_STATUS_OK && (out->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
+        finalizeZeroCopyOutputLocked(slot, out);
+    }
+
+    const uint64_t dt = nowUs() - t0;
+    out->decode_lat_us = (dt > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(dt);
+    gLastDecodeLatUs = out->decode_lat_us;
+    gTotalFramesIn += (slot->multi.frames_in - prevIn);
+    gTotalFramesOut += (slot->multi.frames_out - prevOut);
+    gTotalFramesDropped += (slot->multi.frames_dropped - prevDrop);
+
+    if (slot->multi.hfi.hfi_error_code != 0u) {
+        gLastHfiErr = slot->multi.hfi.hfi_error_code;
+        const volatile uint8_t *sfrBase =
+            reinterpret_cast<const volatile uint8_t *>(gHw->queueBuf.va) + ZIZHAN_IRIS_SFR_OFFSET;
+        zizhan_vpu_extract_sfr_tail(sfrBase, gHw->fwVersion, gLastSfrTail);
+    }
+    IOLockUnlock(gVpuLock);
+    return rc;
+}
+
+extern "C" int zizhan_vpu_kern_drain_step(void *owner_tag,
+                                          uint32_t session_id,
+                                          uint32_t timeout_ms,
+                                          ZizhanVpuDecodeOut *out,
+                                          int *out_done) {
+    if (!out || !out_done || !gVpuLock) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    IOLockLock(gVpuLock);
+    VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
+    if (!slot || !gHw || !gHw->hfiInitialized) {
+        IOLockUnlock(gVpuLock);
+        return slot ? ZIZHAN_VPU_STATUS_ERR_BAD_STATE : ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
+    }
+    const uint64_t prevOut = slot->multi.frames_out;
+    ZizhanVpuMultiIo io{};
+    fillMultiIoLocked(gHw, &io);
+    const int rc = zizhan_vpu_multi_drain_step(
+        &slot->multi, &io, &slot->layout,
+        reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va),
+        slot->sharedRawBuf.va, slot->sharedRawBuf.len,
+        timeout_ms, out, out_done);
+    if (rc == ZIZHAN_VPU_STATUS_OK && (out->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
+        finalizeZeroCopyOutputLocked(slot, out);
+    }
+    gTotalFramesOut += (slot->multi.frames_out - prevOut);
+    IOLockUnlock(gVpuLock);
+    return rc;
+}
+
+extern "C" int zizhan_vpu_kern_bounce_to_iosurface(void *owner_tag,
+                                                   uint32_t session_id,
+                                                   uint32_t iosurface_id,
+                                                   const ZizhanVpuDecodeOut *dec) {
+    if (!dec || !gVpuLock) {
+        return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+    }
+    IOLockLock(gVpuLock);
+    VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
+    if (!slot) {
+        IOLockUnlock(gVpuLock);
+        return ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
+    }
+    const int rc = bounceCopyToIosurfaceLocked(slot, iosurface_id, dec);
+    IOLockUnlock(gVpuLock);
+    return rc;
+}
+
+extern "C" void zizhan_vpu_kern_close_session(void *owner_tag, uint32_t session_id) {
+    if (!gVpuLock || session_id == 0u) {
+        return;
+    }
+    IOLockLock(gVpuLock);
+    for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
+        if (gSessions[i] && gSessions[i]->inUse &&
+            gSessions[i]->owner == owner_tag && gSessions[i]->sessionId == session_id) {
+            closeSlotLocked(i, true);
+            break;
+        }
+    }
+    IOLockUnlock(gVpuLock);
+}
+
+extern "C" void zizhan_vpu_kern_close_owner(void *owner_tag) {
+    if (!gVpuLock || !owner_tag) {
+        return;
+    }
+    IOLockLock(gVpuLock);
+    for (uint32_t i = 0u; i < ZIZHAN_VPU_MAX_HW_SESSIONS; ++i) {
+        if (gSessions[i] && gSessions[i]->inUse && gSessions[i]->owner == owner_tag) {
+            closeSlotLocked(i, true);
+        }
+    }
+    IOLockUnlock(gVpuLock);
 }
 
 extern "C" int zizhan_vpu_sleep_busy(void) {

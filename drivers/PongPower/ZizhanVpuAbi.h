@@ -25,7 +25,7 @@ extern "C" {
 
 /* Matches IOUserClient.cpp:4621 proc_selfname(name, 17) 16-char p_comm truncation */
 #define ZIZHAN_VPU_SANDBOX_GRANT_LIST \
-    "vpu-bench18,ZizhanCompatSuit,ZizhanDemoApp,mediaserverd,VTDecoderXPCServ"
+    "vt-bench18,vpu-bench18,ZizhanCompatSuit,ZizhanDemoApp,mediaserverd,VTDecoderXPCServ"
 
 #define ZIZHAN_VPU_ABI_VERSION          0x5a565031u /* 'ZVP1' */
 #define ZIZHAN_VPU_MAX_HW_SESSIONS      2u

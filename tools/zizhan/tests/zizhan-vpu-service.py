@@ -189,6 +189,12 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
     with open(os.path.join(stub_dir, "IOKit/IOLib.h"), "a", encoding="utf-8") as fh:
         fh.write(
             "typedef uint32_t UInt32;\n"
+            "typedef bool Boolean;\n"
+            "typedef uint32_t mach_port_t;\n"
+            "typedef uint32_t mach_port_name_t;\n"
+            "typedef uint64_t mach_vm_address_t;\n"
+            "#define MACH_PORT_NULL ((mach_port_t)0u)\n"
+            "#define APPLE_KEXT_OVERRIDE override\n"
             "#define kIOReturnError (-536870911)\n"
             "#define kIOReturnNoMemory (-536870910)\n"
             "#define kIOReturnBadArgument (-536870906)\n"
@@ -198,19 +204,34 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "#define kIOReturnNotReady (-536870184)\n"
             "#define kIOReturnNotFound (-536870160)\n"
         )
-    with open(os.path.join(stub_dir, "IOKit/IOBufferMemoryDescriptor.h"), "r", encoding="utf-8") as fh:
-        bmd = fh.read()
-    bmd = bmd.replace(
-        "kIOMemoryMapperNone = 1u << 5",
-        "kIOMemoryMapperNone = 1u << 5,\n    kIOMemoryKernelUserShared = 1u << 6",
-    )
-    bmd = bmd.replace(
-        "class IOBufferMemoryDescriptor {",
-        "class IOMemoryDescriptor : public OSObject {};\nclass IOBufferMemoryDescriptor : public IOMemoryDescriptor {",
-    )
-    bmd = "#pragma once\n#include <libkern/c++/OSData.h>\n" + bmd.replace("#pragma once\n", "")
     with open(os.path.join(stub_dir, "IOKit/IOBufferMemoryDescriptor.h"), "w", encoding="utf-8") as fh:
-        fh.write(bmd)
+        fh.write(
+            "#pragma once\n#include <libkern/c++/OSData.h>\n#include <IOKit/IODeviceMemory.h>\n"
+            "enum {\n"
+            "    kIODirectionInOut = 3u,\n"
+            "    kIOMemoryPhysicallyContiguous = 1u << 4,\n"
+            "    kIOMemoryMapperNone = 1u << 5,\n"
+            "    kIOMemoryKernelUserShared = 1u << 6\n"
+            "};\n"
+            "struct __zizhan_task;\n"
+            "typedef struct __zizhan_task *task_t;\n"
+            'extern "C" task_t kernel_task;\n'
+            "class IOMemoryDescriptor : public OSObject {\n"
+            "public:\n"
+            "    size_t getLength() const;\n"
+            "    uint64_t getPhysicalSegment(size_t offset, IOByteCount *length, IOOptionBits options) const;\n"
+            "};\n"
+            "class IOBufferMemoryDescriptor : public IOMemoryDescriptor {\n"
+            "public:\n"
+            "    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(\n"
+            "        task_t task, IOOptionBits options, size_t capacity, uint64_t mask);\n"
+            "    static IOBufferMemoryDescriptor *inTaskWithOptions(\n"
+            "        task_t task, IOOptionBits options, size_t capacity, size_t alignment);\n"
+            "    IOReturn prepare();\n"
+            "    IOReturn complete();\n"
+            "    void *getBytesNoCopy() const;\n"
+            "};\n"
+        )
 
     with open(os.path.join(stub_dir, "libkern/c++/OSData.h"), "w", encoding="utf-8") as fh:
         fh.write(
@@ -224,8 +245,17 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "public:\n"
             "    static const OSMetaClass *const metaClass;\n"
             "    virtual ~OSObject();\n"
+            "    virtual bool init();\n"
+            "    virtual void free();\n"
             "    void retain() const;\n"
             "    void release() const;\n"
+            "};\n"
+            "template <typename T>\n"
+            "class OSPtr {\n"
+            "    T *p_;\n"
+            "public:\n"
+            "    OSPtr(T *p = nullptr) : p_(p) {}\n"
+            "    T *detach() { T *r = p_; p_ = nullptr; return r; }\n"
             "};\n"
             "class OSDictionary : public OSObject {};\n"
             "class OSData : public OSObject {\n"
@@ -252,6 +282,7 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "typedef struct _IOSimpleLock IOSimpleLock;\n"
             "typedef int IOInterruptState;\n"
             'extern "C" IOLock *IOLockAlloc(void);\n'
+            'extern "C" void IOLockFree(IOLock *lock);\n'
             'extern "C" void IOLockLock(IOLock *lock);\n'
             'extern "C" void IOLockUnlock(IOLock *lock);\n'
             'extern "C" IOSimpleLock *IOSimpleLockAlloc(void);\n'
@@ -263,7 +294,7 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "#pragma once\n#include <IOKit/IOLib.h>\n#include <IOKit/IORegistryEntry.h>\n"
             "class IOService : public IORegistryEntry {\n"
             "public:\n"
-            "    virtual bool init();\n"
+            "    virtual bool init() override;\n"
             "    virtual bool attach(IOService *provider);\n"
             "    virtual void detach(IOService *provider);\n"
             "    virtual bool start(IOService *provider);\n"
@@ -273,6 +304,7 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "    void registerService();\n"
             "    void terminate();\n"
             "    static IOService *getPlatform();\n"
+            "    static IOService *getResourceService();\n"
             "};\n"
         )
     with open(os.path.join(stub_dir, "IOKit/IOPlatformExpert.h"), "w", encoding="utf-8") as fh:
@@ -316,10 +348,133 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "public:\n"
             "    virtual bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties);\n"
             "    virtual IOReturn clientClose();\n"
+            "    virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon);\n"
             "    virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);\n"
             "    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,\n"
             "                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);\n"
             "};\n"
+        )
+    with open(os.path.join(stub_dir, "IOKit/IOSharedDataQueue.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n#include <IOKit/IOLib.h>\n#include <IOKit/IOBufferMemoryDescriptor.h>\n"
+            "class IOSharedDataQueue : public OSObject {\n"
+            "public:\n"
+            "    static OSPtr<IOSharedDataQueue> withCapacity(UInt32 size);\n"
+            "    virtual Boolean enqueue(void *data, UInt32 dataSize);\n"
+            "    virtual void setNotificationPort(mach_port_t port);\n"
+            "    virtual IOMemoryDescriptor *getMemoryDescriptor();\n"
+            "};\n"
+        )
+    with open(os.path.join(stub_dir, "MiniIOSurface.h"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "#pragma once\n"
+            "#include <IOKit/IOService.h>\n"
+            "#include <IOKit/IOUserClient.h>\n"
+            "#include <IOKit/IOBufferMemoryDescriptor.h>\n"
+            "#define MINISURF_MAX_PLANES 20\n"
+            "#define MINISURF_RESULT_MAX 0xc68\n"
+            "#define MINISURF_AUX_OFFSET 0x400\n"
+            "struct minisurf_plane {\n"
+            "    uint32_t width;\n"
+            "    uint32_t height;\n"
+            "    uint32_t reserved08;\n"
+            "    uint32_t offset;\n"
+            "    uint32_t bytesPerRow;\n"
+            "    uint32_t size;\n"
+            "    uint16_t bytesPerElement;\n"
+            "    uint8_t  elementWidth;\n"
+            "    uint8_t  elementHeight;\n"
+            "    uint8_t  componentCount;\n"
+            "    uint8_t  addressFormat;\n"
+            "    uint8_t  reserved1e[2];\n"
+            "    uint8_t  componentBitDepth[4];\n"
+            "    uint8_t  componentBitOffset[4];\n"
+            "    uint8_t  componentName[4];\n"
+            "    uint8_t  componentType[4];\n"
+            "    uint8_t  componentRange[4];\n"
+            "    uint8_t  reserved34[0x20];\n"
+            "    uint8_t  compression;\n"
+            "    uint8_t  reserved55[0x1b];\n"
+            "    uint32_t extendedPixels[4];\n"
+            "};\n"
+            "struct minisurf_result {\n"
+            "    uint64_t base;\n"
+            "    uint64_t shared;\n"
+            "    uint64_t aux;\n"
+            "    uint32_t sid;\n"
+            "    uint32_t allocSize;\n"
+            "    uint32_t width;\n"
+            "    uint32_t height;\n"
+            "    uint32_t bytesPerRow;\n"
+            "    uint32_t offset;\n"
+            "    uint32_t pixelFormat;\n"
+            "    uint32_t reserved34;\n"
+            "    uint32_t planeCount;\n"
+            "    uint32_t reserved3c;\n"
+            "    uint16_t bytesPerElement;\n"
+            "    uint8_t  elementWidth;\n"
+            "    uint8_t  elementHeight;\n"
+            "    uint32_t cacheMode;\n"
+            "    uint32_t lockSeed;\n"
+            "    uint8_t  subsampling;\n"
+            "    uint8_t  prohibitUseCount;\n"
+            "    uint16_t reserved4e;\n"
+            "    uint32_t parentID;\n"
+            "    uint32_t sliceCount;\n"
+            "    uint64_t traceID;\n"
+            "    uint64_t protectionOptions;\n"
+            "};\n"
+            "struct minisurf_shared {\n"
+            "    uint64_t registryID;\n"
+            "    uint16_t accelID;\n"
+            "    uint16_t accelSubID;\n"
+            "    uint32_t seed;\n"
+            "    uint32_t reserved10;\n"
+            "    uint8_t  tiled;\n"
+            "    uint8_t  reserved15[3];\n"
+            "    uint64_t useCount;\n"
+            "    uint32_t valuesSeed;\n"
+            "    uint32_t wiringAssertionCount;\n"
+            "    uint32_t valuesSize;\n"
+            "    uint8_t  pixelSizeCasting;\n"
+            "    uint8_t  displayable;\n"
+            "    uint8_t  sysMemOnly;\n"
+            "    uint8_t  reserved2f;\n"
+            "    uint8_t  attachments[0x74];\n"
+            "};\n"
+            "struct minisurf_aux {\n"
+            "    uint64_t timestamps[5];\n"
+            "    uint64_t detachModeCode;\n"
+            "};\n"
+            "class MiniIOSurface : public OSObject {\n"
+            "    OSDeclareDefaultStructors(MiniIOSurface);\n"
+            "public:\n"
+            "    uint32_t sid;\n"
+            "    uint32_t holders;\n"
+            "    IOBufferMemoryDescriptor *memory;\n"
+            "    uint8_t *kbase;\n"
+            "    IOMemoryDescriptor *client;\n"
+            "    IOMemoryMap *clientMap;\n"
+            "    task_t clientTask;\n"
+            "    mach_vm_address_t clientAddress;\n"
+            "    uint64_t slotPhys;\n"
+            "    uint8_t *kpixels;\n"
+            "    uint32_t drawn;\n"
+            "    struct minisurf_result info;\n"
+            "    struct minisurf_plane planes[MINISURF_MAX_PLANES];\n"
+            "    OSDictionary *values;\n"
+            "    uint32_t useCount[2];\n"
+            "    uint32_t purgeable;\n"
+            "    bool traced;\n"
+            "    virtual bool init(void) APPLE_KEXT_OVERRIDE { return OSObject::init(); }\n"
+            "    virtual void free(void) APPLE_KEXT_OVERRIDE;\n"
+            "    struct minisurf_shared *shared(void) const { return (struct minisurf_shared *)kbase; }\n"
+            "    struct minisurf_aux *aux(void) const { return (struct minisurf_aux *)(kbase + MINISURF_AUX_OFFSET); }\n"
+            "    uint8_t *pixels(void) const { return kpixels + info.offset; }\n"
+            "    IOReturn replaceValues(OSDictionary *replacement);\n"
+            "};\n"
+            "MiniIOSurface *MiniIOSurfaceCopy(uint32_t sid);\n"
+            "void MiniIOSurfaceDrop(MiniIOSurface *surface);\n"
         )
     with open(os.path.join(stub_dir, "kern/clock.h"), "w", encoding="utf-8") as fh:
         fh.write(
@@ -333,6 +488,7 @@ def write_service_kernel_stubs(stub_dir: str) -> None:
             "#pragma once\n#include <kern/thread.h>\n"
             "typedef void *event_t;\n"
             "#define THREAD_UNINT 2\n"
+            'extern "C" wait_result_t assert_wait(event_t event, int interruptible);\n'
             'extern "C" wait_result_t assert_wait_timeout(event_t event, int interruptible, uint32_t interval, uint32_t scale_factor);\n'
             'extern "C" kern_return_t thread_wakeup(event_t x);\n'
         )

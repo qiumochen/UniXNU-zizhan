@@ -221,9 +221,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_h264_bitstream_valid(const uint8_t *bs, size_t 
  * MATRIX_COEFF_RESERVED(3) | (UNSPECIFIED_COLOR_FORMAT(5) << 26) = 0x14000003u (IrisSession.c:562) */
 #define ZIZHAN_HFI_DEFAULT_COLOR_INFO               0x14000003u
 
-/* VPU2 H.264 default capability values (iris_hfi_gen2.c inst_fw_cap_milos_dec) */
+/* VPU2 H.264 & HEVC default capability values (iris_hfi_gen2.c / msm_vidc_waipio.c) */
 #define ZIZHAN_HFI_H264_PROFILE_HIGH                4u
 #define ZIZHAN_HFI_H264_LEVEL_5_1                   15u
+#define ZIZHAN_HFI_H265_PROFILE_MAIN                0u
+#define ZIZHAN_HFI_H265_LEVEL_5                     7u
+#define ZIZHAN_HFI_H265_TIER_MAIN                   0u
+#define ZIZHAN_HFI_H265_TIER_HIGH                   1u
 #define ZIZHAN_HFI_DEFAULT_HOST_MAX_BUF_COUNT       64u
 #define ZIZHAN_HFI_STAGE_1                          1u
 #define ZIZHAN_HFI_STAGE_2                          2u
@@ -408,6 +412,110 @@ ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h264d_raw_nv12_size(uint32_t dst_w, uint32
     const uint32_t y_scanlines = zizhan_vpu_align_u32(dst_h, 32u);
     const uint32_t uv_scanlines = zizhan_vpu_align_u32((dst_h + 1u) >> 1, 16u);
     return zizhan_vpu_align_u32(y_stride * y_scanlines + uv_stride * uv_scanlines, 4096u);
+}
+
+/* Iris2 HEVC (h265d) internal buffer calculators verified against SM8475 vpu20_4v.mbn
+ * (h265Dec_LoadResources @ 0x4d908, literal H265D_MAX_SLICE=3600 @ 0x26374), mainline
+ * iris_vpu_buffer.c, hfi_buffer_iris2.h, and UniXNU-sheng IrisBuffers.c. */
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_persist_size(void) {
+    return zizhan_vpu_align_u32(
+        1024u * 100u + 48u * 3072u + 4097u * 4u + 32u * 4096u + 32u * 768u, 256u);
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_bin_size(uint32_t width, uint32_t height,
+                                                     uint32_t num_vpp_pipes) {
+    if (width == 0u || height == 0u || num_vpp_pipes == 0u || width > 8192u || height > 8192u) {
+        return 0u;
+    }
+    const uint32_t aw = zizhan_vpu_align_u32(width, 16u);
+    const uint32_t ah = zizhan_vpu_align_u32(height, 16u);
+    const uint32_t thresh = 1280u * 736u;
+    const uint32_t prod = aw * ah;
+    const uint32_t size_yuv = (prod <= thresh) ? ((thresh * 3u) >> 1) : ((prod * 3u) >> 1);
+    const uint32_t hdr = zizhan_vpu_align_u32((size_yuv * 2u) / num_vpp_pipes, 256u) * num_vpp_pipes;
+    const uint32_t res = zizhan_vpu_align_u32((size_yuv * 2u) / num_vpp_pipes, 256u) * num_vpp_pipes;
+    return hdr + res;
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_comv_size(uint32_t width, uint32_t height,
+                                                      uint32_t comv_bufcount) {
+    if (width == 0u || height == 0u || comv_bufcount == 0u ||
+        width > 8192u || height > 8192u || comv_bufcount > 64u) {
+        return 0u;
+    }
+    const uint32_t wmbs = (width + 15u) >> 4;
+    const uint32_t hmbs = (height + 15u) >> 4;
+    const uint32_t per_buf = zizhan_vpu_align_u32((wmbs * hmbs) << 8, 512u);
+    const uint64_t total = (uint64_t)per_buf * (uint64_t)comv_bufcount + 512ULL;
+    if (total > 0x7fffffffULL) {
+        return 0u;
+    }
+    return (uint32_t)total;
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_non_comv_size(uint32_t width, uint32_t height,
+                                                          uint32_t num_vpp_pipes) {
+    (void)num_vpp_pipes;
+    if (width == 0u || height == 0u || width > 8192u || height > 8192u) {
+        return 0u;
+    }
+    const uint32_t lcu = (zizhan_vpu_align_u32(width, 64u) / 16u) *
+                         (zizhan_vpu_align_u32(height, 64u) / 16u);
+    uint32_t slices = zizhan_vpu_align_u32(lcu * 32u, 256u);
+    if (slices > 3601u) {
+        slices = 3601u;
+    }
+    const uint32_t size_bse = 2u * slices * 64u;
+    uint32_t size_vpp = 2u * zizhan_vpu_align_u32(slices, 4u) * 256u;
+    if (size_vpp > (1u << 20)) {
+        size_vpp = (1u << 20);
+    }
+    const uint32_t size_rps = 32u * 20u * 22u * 4u;
+    const uint32_t size_wpp = 4u * lcu;
+    const uint32_t size_hw_pic = 32u * 2048u;
+    const uint32_t total = zizhan_vpu_align_u32(size_bse, 256u) +
+                           zizhan_vpu_align_u32(size_vpp, 256u) +
+                           zizhan_vpu_align_u32(size_rps, 256u) +
+                           zizhan_vpu_align_u32(size_wpp, 256u) +
+                           zizhan_vpu_align_u32(size_hw_pic, 256u) +
+                           4096u;
+    return zizhan_vpu_align_u32(total, 256u);
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_h265d_line_size(uint32_t width, uint32_t height,
+                                                      int is_opb, uint32_t num_vpp_pipes) {
+    if (width == 0u || height == 0u || num_vpp_pipes == 0u || width > 8192u || height > 8192u) {
+        return 0u;
+    }
+    const uint32_t fe_top_data = 640u * (zizhan_vpu_align_u32(width, 64u) + 8u) * 2u;
+    const uint32_t fe_top_ctrl = 64u * (zizhan_vpu_align_u32(width, 64u) / 16u);
+    const uint32_t fe_left_ctrl = 64u * (zizhan_vpu_align_u32(height, 64u) / 16u);
+    const uint32_t se_l16 = ((height + 15u) / 8u) * 16u;
+    const uint32_t se_l32 = ((height + 31u) / 8u) * 16u;
+    const uint32_t se_l64 = ((height + 63u) / 8u) * 16u;
+    uint32_t se_left_ctrl = (se_l32 > se_l64) ? se_l32 : se_l64;
+    if (se_l16 > se_left_ctrl) {
+        se_left_ctrl = se_l16;
+    }
+    const uint32_t se_top_ctrl = 128u * ((width + 15u) >> 4);
+    const uint32_t pe_top_data = 384u * (zizhan_vpu_align_u32(width, 16u) / 16u);
+    const uint32_t vsp_top = ((width + 63u) >> 6) * 128u;
+    const uint32_t vsp_left = ((height + 63u) >> 6) * 128u;
+    const uint32_t recon_meta = zizhan_vpu_align_u32(height, 16u) * 32u;
+    const uint32_t qp = zizhan_vpu_div_round_up_u32(width, 64u) *
+                        zizhan_vpu_div_round_up_u32(height, 64u) * 128u;
+    const uint32_t sz = zizhan_vpu_align_u32(fe_top_data, 256u) +
+                        zizhan_vpu_align_u32(fe_top_ctrl, 256u) +
+                        zizhan_vpu_align_u32(fe_left_ctrl, 256u) * num_vpp_pipes +
+                        zizhan_vpu_align_u32(se_left_ctrl, 256u) * num_vpp_pipes +
+                        zizhan_vpu_align_u32(se_top_ctrl, 256u) +
+                        zizhan_vpu_align_u32(pe_top_data, 256u) +
+                        zizhan_vpu_align_u32(vsp_top, 256u) +
+                        zizhan_vpu_align_u32(vsp_left, 256u) * num_vpp_pipes +
+                        zizhan_vpu_align_u32(recon_meta, 256u) * 4u +
+                        zizhan_vpu_align_u32(qp, 256u);
+    const uint32_t vpss_lb = is_opb ? zizhan_vpu_vpss_lb_size(width, height) : 0u;
+    return zizhan_vpu_align_u32(sz + vpss_lb, 256u);
 }
 
 /* =========================================================================

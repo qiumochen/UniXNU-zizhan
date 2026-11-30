@@ -88,22 +88,7 @@ static bool boardIsZizhanVt() {
 }
 
 static int32_t vpuStatusToVtErr(int st) {
-    switch (st) {
-    case ZIZHAN_VPU_STATUS_OK:
-    case ZIZHAN_VPU_STATUS_NEED_MORE:
-        return ZIZHAN_VTPV_ERR_OK;
-    case ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED:
-        return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
-    case ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT:
-        return ZIZHAN_VTPV_ERR_BAD_DATA;
-    case ZIZHAN_VPU_STATUS_ERR_NO_MEMORY:
-        return ZIZHAN_VTPV_ERR_ALLOCATION_FAILED;
-    case ZIZHAN_VPU_STATUS_ERR_BAD_ARG:
-    case ZIZHAN_VPU_STATUS_ERR_ABI:
-        return ZIZHAN_VTPV_ERR_PARAMETER;
-    default:
-        return ZIZHAN_VTPV_ERR_MALFUNCTION;
-    }
+    return zizhan_vtpv_status_to_vt_err(st);
 }
 
 struct VtWorkItem {
@@ -131,15 +116,6 @@ template <typename T>
 static inline T *unwrapOsPtr(T *p) { return p; }
 template <typename Ptr, typename T = decltype(static_cast<Ptr *>(nullptr)->detach())>
 static inline T unwrapOsPtr(Ptr &&p) { return p.detach(); }
-
-struct VtFrameMeta {
-    bool valid = false;
-    uint64_t tag = 0ULL;
-    int64_t guestFrameRef = 0LL;
-    uint32_t guestFlags = 0u;
-    uint64_t syncReqId = 0ULL;
-    bool needSyncReply = false;
-};
 
 /* Heap-only per-client command scratch bundle (freed strictly in IOUserClient::free()) */
 struct VtCmdScratch {
@@ -193,7 +169,7 @@ struct VtKernelSession {
 
     /* Frame correlation table (maps internal tag -> guest ',frm' + sync reply info) */
     uint64_t nextFrameTag = 1ULL;
-    VtFrameMeta frameMeta[64] = {};
+    ZizhanVtPvFrameMeta frameMeta[ZIZHAN_VTPV_FRAME_META_SLOTS] = {};
 
     /* [P1-3] Cached dsta format & parameter sets for transparent post-WillSleep IDR reopen */
     ZizhanVtPvFormatDesc savedFormat = {};
@@ -456,10 +432,12 @@ public:
     }
 
     /* [P1-3] Handles WillSleep session preemption on the worker thread: returns all held surfaces
-     * via Dfub and arms automatic IDR/IRAP reopen once system wakes. */
+     * via Dfub, drops any in-flight buffered frame metadata cleanly, and arms automatic IDR/IRAP
+     * reopen once system wakes. */
     static void handleSleepPreemptOnWorker(VtKernelSession *s) {
         __atomic_store_n(&s->sleepPreempted, 0u, __ATOMIC_RELEASE);
         returnAllHeldSurfacesToGuest(s);
+        drainPendingFrameMetaOnWorker(s, ZIZHAN_VTPV_ERR_OK);
         s->vpuSessionId = 0u;
         if (s->started && !s->invalidated && s->hasSavedFormat) {
             s->needReopenAfterSleep = true;
@@ -474,14 +452,23 @@ public:
                                       size_t pktLen,
                                       int32_t *outErr,
                                       uint32_t *outSurfId,
-                                      uint8_t outUuid[ZIZHAN_VTPV_UUID_BYTES]) {
+                                      uint8_t outUuid[ZIZHAN_VTPV_UUID_BYTES],
+                                      bool allowSleepEnqueue = false) {
         if (!s || !s->client || !pkt || pktLen == 0u) {
             return -1;
         }
         IOLockLock(s->lock);
-        if (s->stopping || zizhan_sleep_in_progress() != 0 ||
+        if (s->stopping) {
+            IOLockUnlock(s->lock);
+            return -1;
+        }
+        if (zizhan_sleep_in_progress() != 0 ||
             __atomic_load_n(&s->sleepPreempted, __ATOMIC_ACQUIRE) != 0u) {
             IOLockUnlock(s->lock);
+            if (allowSleepEnqueue) {
+                s->client->enqueueToGuest(pkt, pktLen);
+                return 0;
+            }
             return -1;
         }
         s->pendingHostReqId = reqId;
@@ -525,181 +512,116 @@ public:
         return rc;
     }
 
+    static uint64_t hostAllocReqIdCb(void *ctx, int *outStopping) {
+        auto *s = static_cast<VtKernelSession *>(ctx);
+        IOLockLock(s->lock);
+        if (outStopping) {
+            *outStopping = s->stopping ? 1 : 0;
+        }
+        const uint64_t reqId = s->nextHostReqId++;
+        IOLockUnlock(s->lock);
+        return reqId;
+    }
+
+    static int hostIsStoppingCb(void *ctx) {
+        auto *s = static_cast<VtKernelSession *>(ctx);
+        IOLockLock(s->lock);
+        const int stopNow = s->stopping ? 1 : 0;
+        IOLockUnlock(s->lock);
+        return stopNow;
+    }
+
+    static void hostEnqueueToGuestCb(void *ctx, const uint8_t *pkt, size_t pktLen) {
+        auto *s = static_cast<VtKernelSession *>(ctx);
+        if (s && s->client) {
+            s->client->enqueueToGuest(pkt, pktLen);
+        }
+    }
+
+    static int hostSendReqAndWaitCb(void *ctx,
+                                    uint64_t reqId,
+                                    const uint8_t *pkt,
+                                    size_t pktLen,
+                                    int32_t *outErr,
+                                    uint32_t *outSid,
+                                    uint8_t outUuid[ZIZHAN_VTPV_UUID_BYTES]) {
+        auto *s = static_cast<VtKernelSession *>(ctx);
+        return sendHostRequestAndWait(
+            s, reqId, pkt, pktLen, outErr, outSid, outUuid, outSid == nullptr);
+    }
+
+    static int hostBounceToSurfaceCb(void *ctx, uint32_t dstSid, const ZizhanVpuDecodeOut *dec) {
+        auto *s = static_cast<VtKernelSession *>(ctx);
+        const int brc = zizhan_vpu_kern_bounce_to_iosurface(s, s->vpuSessionId, dstSid, dec);
+        if (brc == ZIZHAN_VPU_STATUS_ERR_NOT_FOUND) {
+            handleSleepPreemptOnWorker(s);
+        }
+        return brc;
+    }
+
+    static void initSessionHostIo(VtKernelSession *s, ZizhanVtPvHostIo *outIo) {
+        outIo->ctx = s;
+        outIo->alloc_host_req_id = hostAllocReqIdCb;
+        outIo->is_stopping = hostIsStoppingCb;
+        outIo->enqueue_to_guest = hostEnqueueToGuestCb;
+        outIo->send_host_req_and_wait = hostSendReqAndWaitCb;
+        outIo->bounce_to_surface = hostBounceToSurfaceCb;
+    }
+
+    static void drainPendingFrameMetaOnWorker(VtKernelSession *s, int32_t vtErr) {
+        if (!s) {
+            return;
+        }
+        ZizhanVtPvHostIo io{};
+        initSessionHostIo(s, &io);
+        for (uint32_t i = 0u; i < ZIZHAN_VTPV_FRAME_META_SLOTS; ++i) {
+            if (s->frameMeta[i].valid != 0u) {
+                const ZizhanVtPvFrameMeta fm = s->frameMeta[i];
+                zizhan_vpu_mem_zero_local(&s->frameMeta[i], sizeof(s->frameMeta[i]));
+                int syncPend = (fm.need_sync_reply != 0u) ? 1 : 0;
+                zizhan_vtpv_emit_dropped_frame(
+                    &io, s->workerMsgScratch, sizeof(s->workerMsgScratch),
+                    s->uuid, fm.guest_frame_ref, fm.guest_flags, vtErr,
+                    fm.sync_req_id, &syncPend);
+            }
+        }
+    }
+
     static bool requestGuestSurface(VtKernelSession *s,
                                     int64_t frameRef,
                                     uint32_t *outSurfId,
                                     uint8_t outUuid[ZIZHAN_VTPV_UUID_BYTES]) {
-        IOLockLock(s->lock);
-        const uint64_t reqId = s->nextHostReqId++;
-        IOLockUnlock(s->lock);
-
-        const size_t len = zizhan_vtpv_build_dbuf(
-            s->workerMsgScratch, sizeof(s->workerMsgScratch), s->uuid, reqId, frameRef);
-        if (len == 0u) {
-            return false;
-        }
-        int32_t gErr = -1;
-        uint32_t sid = 0u;
-        if (sendHostRequestAndWait(s, reqId, s->workerMsgScratch, len, &gErr, &sid, outUuid) != 0) {
-            return false;
-        }
-        if (gErr != 0 || sid == 0u) {
-            return false;
-        }
-        *outSurfId = sid;
-        return true;
-    }
-
-    static void recordFrameMeta(VtKernelSession *s,
-                                uint64_t tag,
-                                int64_t guestFrm,
-                                uint32_t dfl,
-                                uint64_t syncReqId,
-                                bool needSyncReply) {
-        VtFrameMeta &fm = s->frameMeta[tag % 64u];
-        fm.valid = true;
-        fm.tag = tag;
-        fm.guestFrameRef = guestFrm;
-        fm.guestFlags = dfl;
-        fm.syncReqId = syncReqId;
-        fm.needSyncReply = needSyncReply;
-    }
-
-    static bool lookupFrameMeta(VtKernelSession *s, uint64_t tag, VtFrameMeta *out) {
-        VtFrameMeta &fm = s->frameMeta[tag % 64u];
-        if (fm.valid && fm.tag == tag) {
-            *out = fm;
-            fm.valid = false;
-            return true;
-        }
-        for (uint32_t i = 0u; i < 64u; ++i) {
-            if (s->frameMeta[i].valid && s->frameMeta[i].tag == tag) {
-                *out = s->frameMeta[i];
-                s->frameMeta[i].valid = false;
-                return true;
-            }
-        }
-        return false;
+        ZizhanVtPvHostIo io{};
+        initSessionHostIo(s, &io);
+        return zizhan_vtpv_request_guest_surface(
+                   &io, s->workerMsgScratch, sizeof(s->workerMsgScratch),
+                   s->uuid, frameRef, outSurfId, outUuid) != 0;
     }
 
     static void emitDroppedFrameToGuest(VtKernelSession *s,
                                         int64_t guestFrm,
                                         uint32_t dfl,
                                         uint64_t reqId,
+                                        int32_t vtErr,
                                         VtWorkItem *it) {
-        const uint32_t infoFlags = (((dfl & ZIZHAN_VTPV_DEC_FLAG_ASYNC) != 0u)
-                                        ? ZIZHAN_VTPV_INFO_ASYNCHRONOUS
-                                        : 0u) |
-                                   ZIZHAN_VTPV_INFO_FRAME_DROPPED;
-        IOLockLock(s->lock);
-        const bool stopNow = s->stopping;
-        const uint64_t demtReqId = s->nextHostReqId++;
-        IOLockUnlock(s->lock);
-        if (!stopNow) {
-            const size_t dlen = zizhan_vtpv_build_demt(
-                s->workerMsgScratch, sizeof(s->workerMsgScratch),
-                s->uuid, demtReqId, guestFrm, 0, infoFlags, nullptr);
-            if (dlen > 0u) {
-                (void)sendHostRequestAndWait(
-                    s, demtReqId, s->workerMsgScratch, dlen, nullptr, nullptr, nullptr);
-            }
-        }
-        if (it && it->syncReplyPending) {
-            const size_t rlen = zizhan_vtpv_build_dfrm_reply(
-                s->workerMsgScratch, sizeof(s->workerMsgScratch),
-                s->uuid, reqId, 0, infoFlags);
-            if (rlen > 0u) {
-                s->client->enqueueToGuest(s->workerMsgScratch, rlen);
-            }
+        ZizhanVtPvHostIo io{};
+        initSessionHostIo(s, &io);
+        int syncPend = (it && it->syncReplyPending) ? 1 : 0;
+        zizhan_vtpv_emit_dropped_frame(
+            &io, s->workerMsgScratch, sizeof(s->workerMsgScratch),
+            s->uuid, guestFrm, dfl, vtErr, reqId, &syncPend);
+        if (it && syncPend == 0) {
             it->syncReplyPending = false;
         }
     }
 
     static int emitDecodedOutput(VtKernelSession *s, const ZizhanVpuDecodeOut *dec) {
-        IOLockLock(s->lock);
-        const bool abortNow = s->stopping;
-        IOLockUnlock(s->lock);
-        if (abortNow) {
-            return -1;
-        }
-
-        VtFrameMeta fm{};
-        if (!lookupFrameMeta(s, dec->out_frame_id, &fm)) {
-            fm.guestFrameRef = static_cast<int64_t>(dec->out_frame_id);
-        }
-
-        uint8_t surfUuid[ZIZHAN_VTPV_UUID_BYTES] = {};
-        uint32_t infoFlags = ((fm.guestFlags & ZIZHAN_VTPV_DEC_FLAG_ASYNC) != 0u)
-                                 ? ZIZHAN_VTPV_INFO_ASYNCHRONOUS
-                                 : 0u;
-        const bool dontEmit = ((fm.guestFlags & ZIZHAN_VTPV_DEC_FLAG_DONT_EMIT) != 0u);
-
-        if ((dec->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
-            const uint32_t boundSid = static_cast<uint32_t>(dec->reserved[0]);
-            if (!zizhan_vtpv_held_pop_hw_sid(&s->heldPool, boundSid, surfUuid)) {
-                return ZIZHAN_VTPV_ERR_MALFUNCTION;
-            }
-            if (dontEmit) {
-                /* Return un-emitted surface to CVPixelBufferPool via Dfub */
-                const size_t fsz = zizhan_vtpv_build_dfub(
-                    s->workerMsgScratch, sizeof(s->workerMsgScratch), s->uuid, surfUuid, 1u);
-                if (fsz > 0u) {
-                    s->client->enqueueToGuest(s->workerMsgScratch, fsz);
-                }
-                infoFlags |= ZIZHAN_VTPV_INFO_FRAME_DROPPED;
-            }
-        } else {
-            if (dontEmit) {
-                infoFlags |= ZIZHAN_VTPV_INFO_FRAME_DROPPED;
-            } else {
-                uint32_t dstSid = 0u;
-                /* [P0-4] Reuse ONLY unbound host-prefetched surfaces; NEVER touch bound_to_hw DMA! */
-                if (!zizhan_vtpv_held_pop_unbound(&s->heldPool, &dstSid, surfUuid)) {
-                    if (!requestGuestSurface(s, fm.guestFrameRef, &dstSid, surfUuid)) {
-                        return ZIZHAN_VTPV_ERR_ALLOCATION_FAILED;
-                    }
-                }
-                const int brc = zizhan_vpu_kern_bounce_to_iosurface(
-                    s, s->vpuSessionId, dstSid, dec);
-                if (brc != ZIZHAN_VPU_STATUS_OK) {
-                    const size_t fsz = zizhan_vtpv_build_dfub(
-                        s->workerMsgScratch, sizeof(s->workerMsgScratch), s->uuid, surfUuid, 1u);
-                    if (fsz > 0u) {
-                        s->client->enqueueToGuest(s->workerMsgScratch, fsz);
-                    }
-                    if (brc == ZIZHAN_VPU_STATUS_ERR_NOT_FOUND) {
-                        handleSleepPreemptOnWorker(s);
-                    }
-                    return vpuStatusToVtErr(brc);
-                }
-            }
-        }
-
-        IOLockLock(s->lock);
-        if (s->stopping) {
-            IOLockUnlock(s->lock);
-            return -1;
-        }
-        const uint64_t demtReqId = s->nextHostReqId++;
-        IOLockUnlock(s->lock);
-
-        const size_t dlen = zizhan_vtpv_build_demt(
+        ZizhanVtPvHostIo io{};
+        initSessionHostIo(s, &io);
+        return zizhan_vtpv_emit_decoded_output(
+            &io, &s->heldPool, s->frameMeta,
             s->workerMsgScratch, sizeof(s->workerMsgScratch),
-            s->uuid, demtReqId, fm.guestFrameRef, 0, infoFlags, surfUuid);
-        if (dlen > 0u) {
-            (void)sendHostRequestAndWait(
-                s, demtReqId, s->workerMsgScratch, dlen, nullptr, nullptr, nullptr);
-        }
-
-        if (fm.needSyncReply) {
-            const size_t rlen = zizhan_vtpv_build_dfrm_reply(
-                s->workerMsgScratch, sizeof(s->workerMsgScratch),
-                s->uuid, fm.syncReqId, 0, infoFlags);
-            if (rlen > 0u) {
-                s->client->enqueueToGuest(s->workerMsgScratch, rlen);
-            }
-        }
-        return 0;
+            s->uuid, dec);
     }
 
     /* Pre-fetches up to kTargetZcPrefetch surfaces from CVPixelBufferPool for hardware zero-copy.
@@ -847,12 +769,14 @@ public:
         if (vtErr == ZIZHAN_VTPV_ERR_OK) {
             if (s->vpuSessionId != 0u || zizhan_vtpv_held_count(&s->heldPool) > 0u) {
                 returnAllHeldSurfacesToGuest(s);
+                drainPendingFrameMetaOnWorker(s, ZIZHAN_VTPV_ERR_OK);
                 if (s->vpuSessionId != 0u) {
                     zizhan_vpu_kern_close_session(s, s->vpuSessionId);
                     s->vpuSessionId = 0u;
                 }
                 s->started = false;
             }
+            zizhan_vpu_mem_zero_local(s->frameMeta, sizeof(s->frameMeta));
 
             /* [P1-3] Cache format + extradata before open so WillSleep preemption can hot-reopen */
             s->savedFormat = fd;
@@ -899,7 +823,6 @@ public:
 
         (void)zizhan_vtpv_get_s64(msg, ZIZHAN_VTPV_KEY_FRM, &guestFrm);
         (void)zizhan_vtpv_get_u32(msg, ZIZHAN_VTPV_KEY_DFL, &dfl);
-        const bool isAsync = ((dfl & ZIZHAN_VTPV_DEC_FLAG_ASYNC) != 0u);
 
         if (__atomic_load_n(&s->sleepPreempted, __ATOMIC_ACQUIRE) != 0u) {
             handleSleepPreemptOnWorker(s);
@@ -918,7 +841,7 @@ public:
         /* [P1-3] Transparent post-WillSleep recovery: drop non-sync frames cleanly until IDR/IRAP */
         if (vtErr == ZIZHAN_VTPV_ERR_OK && s->needReopenAfterSleep) {
             if (zizhan_sleep_in_progress() != 0) {
-                emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, it);
+                emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, ZIZHAN_VTPV_ERR_OK, it);
                 return;
             }
             const int syncRc = zizhan_vpu_nal_is_sync_au(
@@ -926,12 +849,13 @@ public:
             if (syncRc < 0) {
                 vtErr = ZIZHAN_VTPV_ERR_BAD_DATA;
             } else if (syncRc == 0) {
-                emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, it);
+                emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, ZIZHAN_VTPV_ERR_OK, it);
                 return;
             } else {
                 const int rrc = openAndConfigureVpuSession(s, &s->savedFormat);
                 if (rrc == ZIZHAN_VPU_STATUS_ERR_SLEEPING) {
-                    emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, it);
+                    emitDroppedFrameToGuest(
+                        s, guestFrm, dfl, msg->request_id, ZIZHAN_VTPV_ERR_OK, it);
                     return;
                 }
                 if (rrc != ZIZHAN_VPU_STATUS_OK) {
@@ -941,39 +865,20 @@ public:
         }
 
         if (vtErr != ZIZHAN_VTPV_ERR_OK) {
-            if (it->syncReplyPending) {
-                const size_t rlen = zizhan_vtpv_build_dfrm_reply(
-                    s->workerMsgScratch, sizeof(s->workerMsgScratch),
-                    s->uuid, msg->request_id, vtErr, 0u);
-                if (rlen > 0u) {
-                    s->client->enqueueToGuest(s->workerMsgScratch, rlen);
-                }
-                it->syncReplyPending = false;
-            } else if (isAsync && !s->stopping) {
-                IOLockLock(s->lock);
-                const uint64_t demtReq = s->nextHostReqId++;
-                IOLockUnlock(s->lock);
-                const size_t dlen = zizhan_vtpv_build_demt(
-                    s->workerMsgScratch, sizeof(s->workerMsgScratch),
-                    s->uuid, demtReq, guestFrm, vtErr,
-                    ZIZHAN_VTPV_INFO_ASYNCHRONOUS | ZIZHAN_VTPV_INFO_FRAME_DROPPED, nullptr);
-                if (dlen > 0u) {
-                    (void)sendHostRequestAndWait(
-                        s, demtReq, s->workerMsgScratch, dlen, nullptr, nullptr, nullptr);
-                }
-            }
+            emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, vtErr, it);
             return;
         }
 
         /* Pre-fetch CVPixelBufferPool surfaces for zero-copy before submitting frame */
         replenishZeroCopySurfaces(s);
         if (s->needReopenAfterSleep) {
-            emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, it);
+            emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, ZIZHAN_VTPV_ERR_OK, it);
             return;
         }
 
         const uint64_t tag = s->nextFrameTag++;
-        recordFrameMeta(s, tag, guestFrm, dfl, msg->request_id, it->syncReplyPending);
+        zizhan_vtpv_frame_meta_record(
+            s->frameMeta, tag, guestFrm, dfl, msg->request_id, it->syncReplyPending ? 1 : 0);
 
         ZizhanVpuDecodeOut &decOut = s->workerDecOutScratch;
         zizhan_vpu_mem_zero_local(&decOut, sizeof(decOut));
@@ -987,49 +892,31 @@ public:
         returnAbortedZeroCopySurfaces(s);
 
         if (vrc < 0) {
-            VtFrameMeta discarded{};
-            (void)lookupFrameMeta(s, tag, &discarded);
+            ZizhanVtPvFrameMeta discarded{};
+            (void)zizhan_vtpv_frame_meta_pop(s->frameMeta, tag, &discarded);
             if (vrc == ZIZHAN_VPU_STATUS_ERR_NOT_FOUND ||
                 vrc == ZIZHAN_VPU_STATUS_ERR_SLEEPING) {
                 handleSleepPreemptOnWorker(s);
-                emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, it);
+                emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, ZIZHAN_VTPV_ERR_OK, it);
                 return;
             }
             const int32_t ferr = vpuStatusToVtErr(vrc);
-            if (it->syncReplyPending) {
-                const size_t rlen = zizhan_vtpv_build_dfrm_reply(
-                    s->workerMsgScratch, sizeof(s->workerMsgScratch),
-                    s->uuid, msg->request_id, ferr, 0u);
-                if (rlen > 0u) {
-                    s->client->enqueueToGuest(s->workerMsgScratch, rlen);
-                }
-                it->syncReplyPending = false;
-            } else if (isAsync && !s->stopping) {
-                IOLockLock(s->lock);
-                const uint64_t demtReq = s->nextHostReqId++;
-                IOLockUnlock(s->lock);
-                const size_t dlen = zizhan_vtpv_build_demt(
-                    s->workerMsgScratch, sizeof(s->workerMsgScratch),
-                    s->uuid, demtReq, guestFrm, ferr,
-                    ZIZHAN_VTPV_INFO_ASYNCHRONOUS | ZIZHAN_VTPV_INFO_FRAME_DROPPED, nullptr);
-                if (dlen > 0u) {
-                    (void)sendHostRequestAndWait(
-                        s, demtReq, s->workerMsgScratch, dlen, nullptr, nullptr, nullptr);
-                }
-            }
+            emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, ferr, it);
             return;
         }
 
         if ((decOut.out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u) {
             if (decOut.out_frame_id == tag) {
-                it->syncReplyPending = false; /* emitDecodedOutput sends sync dfrm reply */
+                it->syncReplyPending = false; /* emitDecodedOutput guarantees sync dfrm reply */
             }
             (void)emitDecodedOutput(s, &decOut);
             replenishZeroCopySurfaces(s);
         }
 
         if (it->syncReplyPending) {
-            /* Frame is buffered in reorder window; acknowledge dfrm so guest can feed next frame */
+            /* Frame is buffered in reorder window; clear fm.need_sync_reply first so
+             * emitDecodedOutput never sends a duplicate sync dfrm reply when it emerges later! */
+            zizhan_vtpv_frame_meta_clear_sync(s->frameMeta, tag);
             const size_t rlen = zizhan_vtpv_build_dfrm_reply(
                 s->workerMsgScratch, sizeof(s->workerMsgScratch),
                 s->uuid, msg->request_id, 0, 0u);
@@ -1081,6 +968,7 @@ public:
                 }
             }
         }
+        drainPendingFrameMetaOnWorker(s, ZIZHAN_VTPV_ERR_OK);
         const size_t rlen = zizhan_vtpv_build_status_reply(
             s->workerMsgScratch, sizeof(s->workerMsgScratch),
             ZIZHAN_VTPV_MSG_DFIN, s->uuid, msg->request_id, 0);
@@ -1127,6 +1015,16 @@ public:
                 } else if (it->kind == ZIZHAN_VTPV_MSG_DFIN) {
                     handleWorkerDfin(s, &s->workerParsedScratch);
                 }
+            }
+            if (it->syncReplyPending) {
+                const size_t rlen = zizhan_vtpv_build_dfrm_reply(
+                    s->workerMsgScratch, sizeof(s->workerMsgScratch),
+                    s->uuid, it->requestId, ZIZHAN_VTPV_ERR_PARAMETER,
+                    ZIZHAN_VTPV_INFO_FRAME_DROPPED);
+                if (rlen > 0u) {
+                    s->client->enqueueToGuest(s->workerMsgScratch, rlen);
+                }
+                it->syncReplyPending = false;
             }
             freeWorkItem(it);
         }
@@ -1193,6 +1091,7 @@ public:
         } else {
             (void)zizhan_vtpv_held_drain_all(&s->heldPool, s->workerUuidPack);
         }
+        zizhan_vpu_mem_zero_local(s->frameMeta, sizeof(s->frameMeta));
         s->started = false;
         s->needReopenAfterSleep = false;
         __atomic_store_n(&s->sleepPreempted, 0u, __ATOMIC_RELEASE);
@@ -1704,9 +1603,15 @@ public:
             }
             if (!sess->workerRunning || sess->stopping || sess->workCount >= kMaxWorkQueueDepth) {
                 IOLockUnlock(sess->lock);
-                const size_t rlen = zizhan_vtpv_build_status_reply(
-                    fCmdScratch->msg, kReplyScratchBytes,
-                    msg.kind, msg.uuid, msg.request_id, ZIZHAN_VTPV_ERR_ALLOCATION_FAILED);
+                const size_t rlen =
+                    (msg.kind == ZIZHAN_VTPV_MSG_DFRM)
+                        ? zizhan_vtpv_build_dfrm_reply(
+                              fCmdScratch->msg, kReplyScratchBytes,
+                              msg.uuid, msg.request_id, ZIZHAN_VTPV_ERR_ALLOCATION_FAILED,
+                              ZIZHAN_VTPV_INFO_FRAME_DROPPED)
+                        : zizhan_vtpv_build_status_reply(
+                              fCmdScratch->msg, kReplyScratchBytes,
+                              msg.kind, msg.uuid, msg.request_id, ZIZHAN_VTPV_ERR_ALLOCATION_FAILED);
                 if (rlen > 0u) {
                     enqueueToGuest(fCmdScratch->msg, rlen);
                 }

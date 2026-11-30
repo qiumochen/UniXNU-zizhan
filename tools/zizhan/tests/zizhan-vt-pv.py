@@ -52,6 +52,11 @@ def check_static_gates_parity_and_iolog_limits(td: str) -> None:
     assert close_match and "IOLockFree" not in close_match.group(1)
     assert stop_match and "IOLockFree" not in stop_match.group(1)
     assert "bindOneHeldSurfaceToVpu" in vt_txt
+    assert "unwrapOsPtr(IOSharedDataQueue::withCapacity(ZIZHAN_VTPV_DATA_QUEUE_BYTES))" in vt_txt
+    assert "zizhan_vtpv_request_guest_surface(" in vt_txt
+    assert "zizhan_vtpv_emit_decoded_output(" in vt_txt
+    assert "zizhan_vtpv_emit_dropped_frame(" in vt_txt
+    assert "zizhan_vtpv_frame_meta_clear_sync(" in vt_txt
 
     with open(os.path.join(PONG_POWER_DIR, "ZizhanVpuMultiPlan.h"), "r", encoding="utf-8") as fh:
         multi_txt = fh.read()
@@ -422,11 +427,76 @@ def check_macos_ios18_builds(td: str) -> None:
         assert parsed_ent.get("com.apple.videotoolbox.decode-in-process") is True
 
 
+def check_dpba_bplist_plistlib_and_plutil(td: str) -> None:
+    """Decode zizhan_vtpv_build_dpba() output with Python plistlib (and macOS plutil) to verify IOSurfaceProperties={}."""
+    dump_c = os.path.join(td, "dump_dpba_bplist.c")
+    dump_bin = os.path.join(td, "dump_dpba_bplist")
+    p1080 = os.path.join(td, "dpba_1080p.bplist")
+    p128 = os.path.join(td, "dpba_128p.bplist")
+    with open(dump_c, "w", encoding="utf-8") as fh:
+        fh.write(
+            '#include <assert.h>\n'
+            '#include <stdio.h>\n'
+            '#include "ZizhanVtPvProto.h"\n\n'
+            "static void write_one(const char *path, uint32_t w, uint32_t h, uint32_t pf) {\n"
+            "    uint8_t msg[4096];\n"
+            "    uint8_t pls[2048];\n"
+            "    const uint8_t uuid[16] = {1u, 2u, 3u, 4u};\n"
+            "    const size_t n = zizhan_vtpv_build_dpba(msg, sizeof(msg), pls, sizeof(pls), uuid, w, h, pf);\n"
+            "    assert(n > 0u);\n"
+            "    ZizhanVtPvMessage pm;\n"
+            "    assert(zizhan_vtpv_parse_message(msg, n, &pm) == 0);\n"
+            "    const uint8_t *pba = NULL;\n"
+            "    size_t pba_len = 0u;\n"
+            "    assert(zizhan_vtpv_get_bytes(&pm, ZIZHAN_VTPV_KEY_PBA, ZIZHAN_VTPV_CC_T_PLS, &pba, &pba_len) == 0);\n"
+            '    FILE *fp = fopen(path, "wb");\n'
+            "    assert(fp != NULL);\n"
+            "    assert(fwrite(pba, 1u, pba_len, fp) == pba_len);\n"
+            "    fclose(fp);\n"
+            "}\n\n"
+            "int main(int argc, char **argv) {\n"
+            "    assert(argc == 3);\n"
+            "    write_one(argv[1], 1920u, 1080u, ZIZHAN_VPU_PIXFMT_NV12_VIDEO);\n"
+            "    write_one(argv[2], 128u, 128u, ZIZHAN_VPU_PIXFMT_NV12_FULL);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+    subprocess.check_call(
+        [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{PONG_POWER_DIR}", dump_c, "-o", dump_bin]
+    )
+    subprocess.check_call([dump_bin, p1080, p128])
+
+    plutil = shutil.which("plutil") if sys.platform == "darwin" else None
+    for path, exp_w, exp_h, exp_pf, exp_ext in (
+        (p1080, 1920, 1080, 0x34323076, 8),
+        (p128, 128, 128, 0x34323066, None),
+    ):
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        assert raw.startswith(b"bplist00"), f"Invalid bplist00 magic in {path}"
+        loaded = plistlib.loads(raw)
+        assert isinstance(loaded, dict), loaded
+        assert loaded.get("Width") == exp_w
+        assert loaded.get("Height") == exp_h
+        assert loaded.get("PixelFormatType") == [exp_pf]
+        assert loaded.get("BytesPerRowAlignment") == 128
+        assert loaded.get("PlaneAlignment") == 4096
+        assert "IOSurfaceProperties" in loaded and loaded["IOSurfaceProperties"] == {}, loaded
+        assert type(loaded["IOSurfaceProperties"]) is dict
+        if exp_ext is not None:
+            assert loaded.get("ExtendedPixelsBottom") == exp_ext
+        else:
+            assert "ExtendedPixelsBottom" not in loaded
+        if plutil:
+            subprocess.check_call([plutil, "-lint", path], stdout=subprocess.DEVNULL)
+
+
 def main() -> None:
     if not CC:
         raise RuntimeError("No C compiler found")
     with tempfile.TemporaryDirectory(prefix="zizhan-vt-pv-") as td:
         check_static_gates_parity_and_iolog_limits(td)
+        check_dpba_bplist_plistlib_and_plutil(td)
         exe = os.path.join(td, "zizhan-vt-pv")
         common_c = [
             CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",

@@ -552,7 +552,7 @@ static void test_ver4_protocol_and_selectors(void) {
         assert(zizhan_vtpv_bplist_get_bool(&pr, pr.top_object, &hw_true) == 0 && hw_true == 1);
     }
 
-    /* 'Dpba' verifies 128B stride, 4096B plane align & ExtendedPixelsBottom=8 on 1920x1080 (1080->1088) */
+    /* 'Dpba' verifies IOSurfaceProperties={}, 128B stride, 4096B plane align & ExtendedPixelsBottom=8 on 1920x1080 */
     {
         const size_t dpba_len = zizhan_vtpv_build_dpba(
             msg, sizeof(msg), pls, sizeof(pls), sess_uuid, 1920u, 1080u, ZIZHAN_VPU_PIXFMT_NV12_VIDEO);
@@ -561,9 +561,14 @@ static void test_ver4_protocol_and_selectors(void) {
         size_t pba_len = 0u;
         assert(zizhan_vtpv_get_bytes(&pm, ZIZHAN_VTPV_KEY_PBA, ZIZHAN_VTPV_CC_T_PLS, &pba_pls, &pba_len) == 0);
         assert(zizhan_vtpv_bplist_init(&pr, pba_pls, pba_len) == 0);
+        assert(zizhan_vtpv_bplist_validate_node(&pr, pr.top_object, 0u) == 0);
+        size_t root_pairs = 0u;
+        assert(zizhan_vtpv_bplist_dict_count(&pr, pr.top_object, &root_pairs) == 0 && root_pairs == 7u);
         uint32_t ref_bpr = 0u;
         uint32_t ref_pa = 0u;
         uint32_t ref_ext = 0u;
+        uint32_t ref_iosp = 0u;
+        size_t iosp_pairs = 99u;
         int64_t bpr = 0LL;
         int64_t pa = 0LL;
         int64_t ext = 0LL;
@@ -571,8 +576,23 @@ static void test_ver4_protocol_and_selectors(void) {
         assert(zizhan_vtpv_bplist_get_int(&pr, ref_bpr, &bpr) == 0 && bpr == 128LL);
         assert(zizhan_vtpv_bplist_dict_lookup(&pr, pr.top_object, "PlaneAlignment", &ref_pa) == 0);
         assert(zizhan_vtpv_bplist_get_int(&pr, ref_pa, &pa) == 0 && pa == 4096LL);
+        assert(zizhan_vtpv_bplist_dict_lookup(&pr, pr.top_object, "IOSurfaceProperties", &ref_iosp) == 0);
+        assert(zizhan_vtpv_bplist_dict_count(&pr, ref_iosp, &iosp_pairs) == 0 && iosp_pairs == 0u);
         assert(zizhan_vtpv_bplist_dict_lookup(&pr, pr.top_object, "ExtendedPixelsBottom", &ref_ext) == 0);
         assert(zizhan_vtpv_bplist_get_int(&pr, ref_ext, &ext) == 0 && ext == 8LL);
+
+        /* Also verify 32-line-aligned 128x128 'Dpba' (6 keys: no ExtendedPixelsBottom, still has IOSurfaceProperties={}) */
+        const size_t dpba128_len = zizhan_vtpv_build_dpba(
+            msg, sizeof(msg), pls, sizeof(pls), sess_uuid, 128u, 128u, ZIZHAN_VPU_PIXFMT_NV12_FULL);
+        assert(dpba128_len > 0u && zizhan_vtpv_parse_message(msg, dpba128_len, &pm) == 0);
+        assert(zizhan_vtpv_get_bytes(&pm, ZIZHAN_VTPV_KEY_PBA, ZIZHAN_VTPV_CC_T_PLS, &pba_pls, &pba_len) == 0);
+        assert(zizhan_vtpv_bplist_init(&pr, pba_pls, pba_len) == 0);
+        assert(zizhan_vtpv_bplist_validate_node(&pr, pr.top_object, 0u) == 0);
+        assert(zizhan_vtpv_bplist_dict_count(&pr, pr.top_object, &root_pairs) == 0 && root_pairs == 6u);
+        assert(zizhan_vtpv_bplist_dict_lookup(&pr, pr.top_object, "IOSurfaceProperties", &ref_iosp) == 0);
+        iosp_pairs = 99u;
+        assert(zizhan_vtpv_bplist_dict_count(&pr, ref_iosp, &iosp_pairs) == 0 && iosp_pairs == 0u);
+        assert(zizhan_vtpv_bplist_dict_lookup(&pr, pr.top_object, "ExtendedPixelsBottom", &ref_ext) != 0);
     }
 
         /* 'Dfub' strictly emits 22H374 ',ui+' (0x2c75692b) / '=ui+' (0x3d75692b) */
@@ -2136,6 +2156,298 @@ static void test_zc_midstream_fallback_and_sleep_recovery(void) {
     }
 }
 
+/* =========================================================================
+ * 9. [VPU-03b-2 r2 Fix] Non-IOSurface 'Dbuf' Dfub Return & Fail-Safe Demt/dfrm
+ * ========================================================================= */
+
+typedef struct {
+    uint64_t next_req_id;
+    int      stopping;
+    int      dbuf_wait_rc;
+    int32_t  dbuf_reply_err;
+    uint32_t dbuf_reply_sid;
+    uint8_t  dbuf_reply_uuid[ZIZHAN_VTPV_UUID_BYTES];
+    int      bounce_rc;
+
+    uint32_t out_count;
+    uint8_t  out_pkts[16][512];
+    size_t   out_lens[16];
+} MockVtHostCtx;
+
+static uint64_t mock_vt_alloc_req_id(void *ctx, int *out_stopping) {
+    MockVtHostCtx *m = (MockVtHostCtx *)ctx;
+    if (out_stopping) {
+        *out_stopping = m->stopping;
+    }
+    return m->next_req_id++;
+}
+
+static int mock_vt_is_stopping(void *ctx) {
+    MockVtHostCtx *m = (MockVtHostCtx *)ctx;
+    return m->stopping;
+}
+
+static void mock_vt_record_pkt(MockVtHostCtx *m, const uint8_t *pkt, size_t pkt_len) {
+    assert(m->out_count < 16u);
+    assert(pkt_len <= sizeof(m->out_pkts[0]));
+    memcpy(m->out_pkts[m->out_count], pkt, pkt_len);
+    m->out_lens[m->out_count] = pkt_len;
+    m->out_count++;
+}
+
+static void mock_vt_enqueue(void *ctx, const uint8_t *pkt, size_t pkt_len) {
+    mock_vt_record_pkt((MockVtHostCtx *)ctx, pkt, pkt_len);
+}
+
+static int mock_vt_send_req_and_wait(void *ctx,
+                                     uint64_t req_id,
+                                     const uint8_t *pkt,
+                                     size_t pkt_len,
+                                     int32_t *out_err,
+                                     uint32_t *out_sid,
+                                     uint8_t out_uuid[ZIZHAN_VTPV_UUID_BYTES]) {
+    MockVtHostCtx *m = (MockVtHostCtx *)ctx;
+    (void)req_id;
+    mock_vt_record_pkt(m, pkt, pkt_len);
+    ZizhanVtPvMessage pm;
+    assert(zizhan_vtpv_parse_message(pkt, pkt_len, &pm) == 0);
+    if (pm.kind == ZIZHAN_VTPV_MSG_DBUF) {
+        if (m->dbuf_wait_rc != 0) {
+            return m->dbuf_wait_rc;
+        }
+        if (out_err) {
+            *out_err = m->dbuf_reply_err;
+        }
+        if (out_sid) {
+            *out_sid = m->dbuf_reply_sid;
+        }
+        if (out_uuid) {
+            memcpy(out_uuid, m->dbuf_reply_uuid, ZIZHAN_VTPV_UUID_BYTES);
+        }
+    }
+    return 0;
+}
+
+static int mock_vt_bounce(void *ctx, uint32_t dst_sid, const ZizhanVpuDecodeOut *dec) {
+    MockVtHostCtx *m = (MockVtHostCtx *)ctx;
+    assert(dst_sid != 0u && dec != NULL);
+    return m->bounce_rc;
+}
+
+static void test_dbuf_non_iosurface_dfub_and_emit_error_replies(void) {
+    const uint8_t sess_uuid[16] = {
+        0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u,
+        0x90u, 0xa0u, 0xb0u, 0xc0u, 0xd0u, 0xe0u, 0xf0u, 0x01u
+    };
+    const uint8_t leaked_pb_uuid[16] = {
+        0xdeu, 0xadu, 0xbeu, 0xefu, 0x11u, 0x22u, 0x33u, 0x44u,
+        0x55u, 0x66u, 0x77u, 0x88u, 0x99u, 0xaau, 0xbbu, 0xccu
+    };
+    uint8_t scratch[2048];
+    MockVtHostCtx m;
+    ZizhanVtPvHostIo io;
+    memset(&io, 0, sizeof(io));
+    io.ctx = &m;
+    io.alloc_host_req_id = mock_vt_alloc_req_id;
+    io.is_stopping = mock_vt_is_stopping;
+    io.enqueue_to_guest = mock_vt_enqueue;
+    io.send_host_req_and_wait = mock_vt_send_req_and_wait;
+    io.bounce_to_surface = mock_vt_bounce;
+
+    /* 1. requestGuestSurface with gErr=0, sid=0 and non-zero UUID -> MUST emit 1 'Dfub' & fail */
+    {
+        memset(&m, 0, sizeof(m));
+        m.next_req_id = 1ULL;
+        m.dbuf_reply_err = 0;
+        m.dbuf_reply_sid = 0u;
+        memcpy(m.dbuf_reply_uuid, leaked_pb_uuid, 16u);
+        uint32_t got_sid = 99u;
+        uint8_t got_uuid[16];
+        memset(got_uuid, 0xff, sizeof(got_uuid));
+        assert(zizhan_vtpv_request_guest_surface(
+                   &io, scratch, sizeof(scratch), sess_uuid, 7LL, &got_sid, got_uuid) == 0);
+        assert(got_sid == 0u && zizhan_vtpv_uuid_is_zero(got_uuid) == 1);
+        assert(m.out_count == 2u);
+
+        ZizhanVtPvMessage p0;
+        ZizhanVtPvMessage p1;
+        assert(zizhan_vtpv_parse_message(m.out_pkts[0], m.out_lens[0], &p0) == 0);
+        assert(p0.kind == ZIZHAN_VTPV_MSG_DBUF && p0.flags == ZIZHAN_VTPV_FLAG_HOST_REQUEST);
+        assert(zizhan_vtpv_parse_message(m.out_pkts[1], m.out_lens[1], &p1) == 0);
+        assert(p1.kind == ZIZHAN_VTPV_MSG_DFUB && p1.flags == ZIZHAN_VTPV_FLAG_NONE);
+        assert(p1.param_count == 1u && p1.params[0].key == ZIZHAN_VTPV_KEY_UI_ARR);
+        assert(p1.params[0].len == 16u && memcmp(p1.params[0].val, leaked_pb_uuid, 16u) == 0);
+
+        /* Zero UUID or gErr != 0 must NOT emit bogus 'Dfub' */
+        memset(&m, 0, sizeof(m));
+        m.next_req_id = 10ULL;
+        m.dbuf_reply_err = 0;
+        m.dbuf_reply_sid = 0u;
+        assert(zizhan_vtpv_request_guest_surface(
+                   &io, scratch, sizeof(scratch), sess_uuid, 8LL, &got_sid, got_uuid) == 0);
+        assert(m.out_count == 1u); /* Only 'Dbuf', 0 'Dfub' */
+    }
+
+    /* 2. Synchronous 'dfrm' where emitDecodedOutput hits Dbuf allocation failure (r2 even-frame repro):
+     *    MUST emit 1 'Dbuf', 1 'Dfub', 1 'Demt(FRAME_DROPPED, err=-12904)' and 1 sync 'dfrm' HOST_REPLY! */
+    {
+        memset(&m, 0, sizeof(m));
+        m.next_req_id = 50ULL;
+        m.dbuf_reply_err = 0;
+        m.dbuf_reply_sid = 0u;
+        memcpy(m.dbuf_reply_uuid, leaked_pb_uuid, 16u);
+
+        ZizhanVtHeldPool held;
+        ZizhanVtPvFrameMeta fmeta[ZIZHAN_VTPV_FRAME_META_SLOTS];
+        memset(&held, 0, sizeof(held));
+        memset(fmeta, 0, sizeof(fmeta));
+        zizhan_vtpv_frame_meta_record(fmeta, 1ULL, 0LL /* guest idx=0 */, 0u /* sync */, 0x201ULL, 1);
+
+        ZizhanVpuDecodeOut dec;
+        memset(&dec, 0, sizeof(dec));
+        dec.out_flags = ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT | ZIZHAN_VPU_OUT_FLAG_SHARED_RAW;
+        dec.out_frame_id = 1ULL;
+
+        const int erc = zizhan_vtpv_emit_decoded_output(
+            &io, &held, fmeta, scratch, sizeof(scratch), sess_uuid, &dec);
+        assert(erc == ZIZHAN_VTPV_ERR_ALLOCATION_FAILED);
+        assert(m.out_count == 4u);
+
+        uint32_t cnt_dbuf = 0u;
+        uint32_t cnt_dfub = 0u;
+        uint32_t cnt_demt = 0u;
+        uint32_t cnt_dfrm_rep = 0u;
+        for (uint32_t i = 0u; i < m.out_count; ++i) {
+            ZizhanVtPvMessage pm;
+            assert(zizhan_vtpv_parse_message(m.out_pkts[i], m.out_lens[i], &pm) == 0);
+            if (pm.kind == ZIZHAN_VTPV_MSG_DBUF) {
+                cnt_dbuf++;
+            } else if (pm.kind == ZIZHAN_VTPV_MSG_DFUB) {
+                cnt_dfub++;
+                assert(pm.params[0].len == 16u && memcmp(pm.params[0].val, leaked_pb_uuid, 16u) == 0);
+            } else if (pm.kind == ZIZHAN_VTPV_MSG_DEMT) {
+                cnt_demt++;
+                int32_t derr = 0;
+                uint32_t dinf = 0u;
+                int64_t dfrm = -1LL;
+                assert(pm.flags == ZIZHAN_VTPV_FLAG_HOST_REQUEST);
+                assert(zizhan_vtpv_get_s64(&pm, ZIZHAN_VTPV_KEY_FRM, &dfrm) == 0 && dfrm == 0LL);
+                assert(zizhan_vtpv_get_s32(&pm, ZIZHAN_VTPV_KEY_ERR, &derr) == 0 &&
+                       derr == ZIZHAN_VTPV_ERR_ALLOCATION_FAILED);
+                assert(zizhan_vtpv_get_u32(&pm, ZIZHAN_VTPV_KEY_INF, &dinf) == 0 &&
+                       dinf == ZIZHAN_VTPV_INFO_FRAME_DROPPED);
+                assert(zizhan_vtpv_find_param(&pm, ZIZHAN_VTPV_KEY_UUI) == NULL);
+            } else if (pm.kind == ZIZHAN_VTPV_MSG_DFRM && pm.flags == ZIZHAN_VTPV_FLAG_REPLY) {
+                cnt_dfrm_rep++;
+                int32_t rerr = 0;
+                uint32_t rinf = 0u;
+                assert(pm.request_id == 0x201ULL);
+                assert(zizhan_vtpv_get_s32(&pm, ZIZHAN_VTPV_KEY_ERR, &rerr) == 0 &&
+                       rerr == ZIZHAN_VTPV_ERR_ALLOCATION_FAILED);
+                assert(zizhan_vtpv_get_u32(&pm, ZIZHAN_VTPV_KEY_INF, &rinf) == 0 &&
+                       rinf == ZIZHAN_VTPV_INFO_FRAME_DROPPED);
+            }
+        }
+        assert(cnt_dbuf == 1u && cnt_dfub == 1u && cnt_demt == 1u && cnt_dfrm_rep == 1u);
+    }
+
+    /* 3. Asynchronous 'dfrm' where emitDecodedOutput fails (r2 odd-frame repro):
+     *    Selector 3 already sent 'dfrm' HOST_REPLY (need_sync_reply=0), so worker MUST send
+     *    1 'Demt(ASYNCHRONOUS | FRAME_DROPPED, err=-12904)' and 0 extra 'dfrm' HOST_REPLY! */
+    {
+        memset(&m, 0, sizeof(m));
+        m.next_req_id = 60ULL;
+        m.dbuf_wait_rc = -1; /* Dbuf timeout/failure */
+
+        ZizhanVtHeldPool held;
+        ZizhanVtPvFrameMeta fmeta[ZIZHAN_VTPV_FRAME_META_SLOTS];
+        memset(&held, 0, sizeof(held));
+        memset(fmeta, 0, sizeof(fmeta));
+        zizhan_vtpv_frame_meta_record(
+            fmeta, 2ULL, 1LL /* guest idx=1 */, ZIZHAN_VTPV_DEC_FLAG_ASYNC, 0x202ULL, 0);
+
+        ZizhanVpuDecodeOut dec;
+        memset(&dec, 0, sizeof(dec));
+        dec.out_flags = ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT | ZIZHAN_VPU_OUT_FLAG_SHARED_RAW;
+        dec.out_frame_id = 2ULL;
+
+        const int erc = zizhan_vtpv_emit_decoded_output(
+            &io, &held, fmeta, scratch, sizeof(scratch), sess_uuid, &dec);
+        assert(erc == ZIZHAN_VTPV_ERR_ALLOCATION_FAILED);
+        assert(m.out_count == 2u); /* 1 'Dbuf' + 1 'Demt', 0 duplicate 'dfrm' reply! */
+
+        ZizhanVtPvMessage p_demt;
+        assert(zizhan_vtpv_parse_message(m.out_pkts[1], m.out_lens[1], &p_demt) == 0);
+        int32_t derr = 0;
+        uint32_t dinf = 0u;
+        assert(p_demt.kind == ZIZHAN_VTPV_MSG_DEMT);
+        assert(zizhan_vtpv_get_s32(&p_demt, ZIZHAN_VTPV_KEY_ERR, &derr) == 0 &&
+               derr == ZIZHAN_VTPV_ERR_ALLOCATION_FAILED);
+        assert(zizhan_vtpv_get_u32(&p_demt, ZIZHAN_VTPV_KEY_INF, &dinf) == 0 &&
+               dinf == (ZIZHAN_VTPV_INFO_ASYNCHRONOUS | ZIZHAN_VTPV_INFO_FRAME_DROPPED));
+        assert(zizhan_vtpv_find_param(&p_demt, ZIZHAN_VTPV_KEY_UUI) == NULL);
+    }
+
+    /* 4. Zero-copy MALFUNCTION, bounce brc != OK, and reorder clear_sync anti-duplicate checks */
+    {
+        ZizhanVtHeldPool held;
+        ZizhanVtPvFrameMeta fmeta[ZIZHAN_VTPV_FRAME_META_SLOTS];
+        memset(&held, 0, sizeof(held));
+        memset(fmeta, 0, sizeof(fmeta));
+
+        /* (a) Missing ZC boundSid -> MALFUNCTION (-12911) + 1 Demt(DROPPED) + 1 sync dfrm reply */
+        memset(&m, 0, sizeof(m));
+        m.next_req_id = 70ULL;
+        zizhan_vtpv_frame_meta_record(fmeta, 3ULL, 2LL, 0u, 0x203ULL, 1);
+        ZizhanVpuDecodeOut dec;
+        memset(&dec, 0, sizeof(dec));
+        dec.out_flags = ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT | ZIZHAN_VPU_OUT_FLAG_ZERO_COPY;
+        dec.out_frame_id = 3ULL;
+        dec.reserved[0] = 777u; /* Not in held pool! */
+        assert(zizhan_vtpv_emit_decoded_output(
+                   &io, &held, fmeta, scratch, sizeof(scratch), sess_uuid, &dec) ==
+               ZIZHAN_VTPV_ERR_MALFUNCTION);
+        assert(m.out_count == 2u); /* 1 Demt + 1 sync dfrm reply */
+        ZizhanVtPvMessage pm0;
+        ZizhanVtPvMessage pm1;
+        assert(zizhan_vtpv_parse_message(m.out_pkts[0], m.out_lens[0], &pm0) == 0);
+        assert(zizhan_vtpv_parse_message(m.out_pkts[1], m.out_lens[1], &pm1) == 0);
+        assert(pm0.kind == ZIZHAN_VTPV_MSG_DEMT && pm1.kind == ZIZHAN_VTPV_MSG_DFRM);
+
+        /* (b) Bounce copy brc != OK -> returns surface via 1 Dfub + 1 Demt(DROPPED) + 1 sync dfrm */
+        memset(&m, 0, sizeof(m));
+        m.next_req_id = 80ULL;
+        m.dbuf_reply_err = 0;
+        m.dbuf_reply_sid = 42u;
+        memcpy(m.dbuf_reply_uuid, leaked_pb_uuid, 16u);
+        m.bounce_rc = ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
+        zizhan_vtpv_frame_meta_record(fmeta, 4ULL, 3LL, 0u, 0x204ULL, 1);
+        memset(&dec, 0, sizeof(dec));
+        dec.out_flags = ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT | ZIZHAN_VPU_OUT_FLAG_SHARED_RAW;
+        dec.out_frame_id = 4ULL;
+        assert(zizhan_vtpv_emit_decoded_output(
+                   &io, &held, fmeta, scratch, sizeof(scratch), sess_uuid, &dec) ==
+               ZIZHAN_VTPV_ERR_PARAMETER);
+        assert(m.out_count == 4u); /* 1 Dbuf + 1 Dfub + 1 Demt + 1 sync dfrm reply */
+
+        /* (c) Reorder-buffered sync frame: clear_sync prevents a second sync dfrm reply later */
+        memset(&m, 0, sizeof(m));
+        m.next_req_id = 90ULL;
+        m.bounce_rc = ZIZHAN_VPU_STATUS_OK;
+        const uint8_t good_uuid[16] = {0x42u};
+        assert(zizhan_vtpv_held_record(&held, 55u, good_uuid, 1) == 0);
+        zizhan_vtpv_frame_meta_record(fmeta, 5ULL, 4LL, 0u, 0x205ULL, 1);
+        zizhan_vtpv_frame_meta_clear_sync(fmeta, 5ULL);
+        dec.out_flags = ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT | ZIZHAN_VPU_OUT_FLAG_ZERO_COPY;
+        dec.out_frame_id = 5ULL;
+        dec.reserved[0] = 55u;
+        assert(zizhan_vtpv_emit_decoded_output(
+                   &io, &held, fmeta, scratch, sizeof(scratch), sess_uuid, &dec) ==
+               ZIZHAN_VTPV_ERR_OK);
+        assert(m.out_count == 1u); /* Strictly 1 Demt, 0 second sync dfrm reply! */
+    }
+}
+
 int main(void) {
     test_figatom_codec_and_fuzz();
     test_bplist00_reader_writer_and_adversarial();
@@ -2144,6 +2456,7 @@ int main(void) {
     test_miniosurface_zero_copy_and_bounce_copy();
     test_e2e_vt_sessions_h264_hevc_zc_pm_and_quarantine();
     test_zc_midstream_fallback_and_sleep_recovery();
-    printf("PASS zizhan-vt-pv (22H374 raw-hex vtpv+2500x fuzz, selectors 0..4, bplist00, fds avcC/hvcC, MiniIOSurface ZC+midstream-bounce, WillSleep Dfub+IDR reopen, H264+HEVC E2E, 1500ms PM, SMMU quarantine)\n");
+    test_dbuf_non_iosurface_dfub_and_emit_error_replies();
+    printf("PASS zizhan-vt-pv (22H374 raw-hex vtpv+2500x fuzz, selectors 0..4, Dpba IOSurfaceProperties+bplist00, fds avcC/hvcC, MiniIOSurface ZC+midstream-bounce, Dbuf Dfub+fail-safe Demt/dfrm, WillSleep Dfub+IDR reopen, H264+HEVC E2E, 1500ms PM, SMMU quarantine)\n");
     return 0;
 }

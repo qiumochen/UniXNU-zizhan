@@ -565,6 +565,30 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_dict_lookup(const ZizhanVtPlistReader *
     return -1;
 }
 
+ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_dict_count(const ZizhanVtPlistReader *pr,
+                                                    uint32_t dict_ref,
+                                                    size_t *out_pairs) {
+    size_t off = 0u;
+    if (!out_pairs || zizhan_vtpv_bplist_obj_off(pr, dict_ref, &off) != 0) {
+        return -1;
+    }
+    const uint8_t marker = pr->data[off];
+    if ((marker & 0xf0u) != 0xd0u) {
+        return -1;
+    }
+    size_t pairs = 0u;
+    size_t hdr = 0u;
+    if (zizhan_vtpv_bplist_read_count(pr, off, (uint8_t)(marker & 0x0fu), &pairs, &hdr) != 0) {
+        return -1;
+    }
+    if (pairs > ZIZHAN_VTPV_MAX_PLIST_OBJECTS ||
+        pairs * 2u * (size_t)pr->ref_size > pr->offset_table - (off + hdr)) {
+        return -1;
+    }
+    *out_pairs = pairs;
+    return 0;
+}
+
 /* Recursively validates an entire bplist00 object graph up to ZIZHAN_VTPV_MAX_RECURSION_DEPTH
  * so cyclic or truncated collections are deterministically rejected with 0 crash/hang. */
 ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_validate_node(const ZizhanVtPlistReader *pr,
@@ -1647,8 +1671,9 @@ ZIZHAN_VPU_INLINE size_t zizhan_vtpv_build_dfrm_reply(uint8_t *msg_buf,
     return zizhan_vtpv_writer_finish(&w);
 }
 
-/* Host -> Guest 'Dpba' pixelBufferAttributes dict enforcing 128B stride, 32-line vertical padding,
- * and 4096B plane alignment so MiniIOSurface allocates zero-copy-compatible NV12 surfaces! */
+/* Host -> Guest 'Dpba' pixelBufferAttributes dict enforcing IOSurface backing
+ * ("IOSurfaceProperties": {}), 128B stride, 32-line vertical padding, and 4096B plane alignment
+ * so guest CVPixelBufferPool always allocates MiniIOSurface-backed zero-copy NV12 surfaces! */
 ZIZHAN_VPU_INLINE size_t zizhan_vtpv_build_dpba(uint8_t *msg_buf,
                                                 size_t msg_cap,
                                                 uint8_t *plist_scratch,
@@ -1661,8 +1686,8 @@ ZIZHAN_VPU_INLINE size_t zizhan_vtpv_build_dpba(uint8_t *msg_buf,
     zizhan_vtpv_bplist_writer_init(&pw, plist_scratch, plist_cap);
 
     const uint32_t pad_bottom = zizhan_vpu_align_u32(height, 32u) - height;
-    uint8_t dk[6];
-    uint8_t dv[6];
+    uint8_t dk[7];
+    uint8_t dv[7];
     size_t n = 0u;
 
     dk[n] = zizhan_vtpv_bplist_add_ascii(&pw, "Width");
@@ -1680,6 +1705,9 @@ ZIZHAN_VPU_INLINE size_t zizhan_vtpv_build_dpba(uint8_t *msg_buf,
 
     dk[n] = zizhan_vtpv_bplist_add_ascii(&pw, "PlaneAlignment");
     dv[n++] = zizhan_vtpv_bplist_add_int(&pw, 4096);
+
+    dk[n] = zizhan_vtpv_bplist_add_ascii(&pw, "IOSurfaceProperties");
+    dv[n++] = zizhan_vtpv_bplist_add_dict(&pw, NULL, NULL, 0u);
 
     if (pad_bottom > 0u) {
         dk[n] = zizhan_vtpv_bplist_add_ascii(&pw, "ExtendedPixelsBottom");
@@ -1870,6 +1898,363 @@ ZIZHAN_VPU_INLINE uint32_t zizhan_vtpv_held_drain_all(
         }
     }
     return cnt;
+}
+
+/* =========================================================================
+ * 10. Frame Correlation & Fail-Safe Dbuf / Demt / Dfub / dfrm Reply Helpers
+ * ========================================================================= */
+
+#define ZIZHAN_VTPV_FRAME_META_SLOTS 64u
+
+typedef struct {
+    uint8_t  valid;
+    uint8_t  need_sync_reply;
+    uint16_t reserved;
+    uint32_t guest_flags;
+    uint64_t tag;
+    int64_t  guest_frame_ref;
+    uint64_t sync_req_id;
+} ZizhanVtPvFrameMeta;
+
+ZIZHAN_VPU_INLINE int32_t zizhan_vtpv_status_to_vt_err(int st) {
+    switch (st) {
+    case ZIZHAN_VPU_STATUS_OK:
+    case ZIZHAN_VPU_STATUS_NEED_MORE:
+        return ZIZHAN_VTPV_ERR_OK;
+    case ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED:
+        return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
+    case ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT:
+        return ZIZHAN_VTPV_ERR_BAD_DATA;
+    case ZIZHAN_VPU_STATUS_ERR_NO_MEMORY:
+        return ZIZHAN_VTPV_ERR_ALLOCATION_FAILED;
+    case ZIZHAN_VPU_STATUS_ERR_BAD_ARG:
+    case ZIZHAN_VPU_STATUS_ERR_ABI:
+        return ZIZHAN_VTPV_ERR_PARAMETER;
+    default:
+        return ZIZHAN_VTPV_ERR_MALFUNCTION;
+    }
+}
+
+ZIZHAN_VPU_INLINE void zizhan_vtpv_frame_meta_record(
+    ZizhanVtPvFrameMeta table[ZIZHAN_VTPV_FRAME_META_SLOTS],
+    uint64_t tag,
+    int64_t guest_frm,
+    uint32_t dfl,
+    uint64_t sync_req_id,
+    int need_sync_reply) {
+    if (!table) {
+        return;
+    }
+    uint32_t idx = (uint32_t)(tag % ZIZHAN_VTPV_FRAME_META_SLOTS);
+    if (table[idx].valid && table[idx].tag != tag) {
+        for (uint32_t i = 0u; i < ZIZHAN_VTPV_FRAME_META_SLOTS; ++i) {
+            if (!table[i].valid) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    table[idx].valid = 1u;
+    table[idx].need_sync_reply = need_sync_reply ? 1u : 0u;
+    table[idx].reserved = 0u;
+    table[idx].guest_flags = dfl;
+    table[idx].tag = tag;
+    table[idx].guest_frame_ref = guest_frm;
+    table[idx].sync_req_id = sync_req_id;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vtpv_frame_meta_pop(
+    ZizhanVtPvFrameMeta table[ZIZHAN_VTPV_FRAME_META_SLOTS],
+    uint64_t tag,
+    ZizhanVtPvFrameMeta *out) {
+    if (!table || !out) {
+        return 0;
+    }
+    const uint32_t idx = (uint32_t)(tag % ZIZHAN_VTPV_FRAME_META_SLOTS);
+    if (table[idx].valid && table[idx].tag == tag) {
+        *out = table[idx];
+        zizhan_vpu_mem_zero_local(&table[idx], sizeof(table[idx]));
+        return 1;
+    }
+    for (uint32_t i = 0u; i < ZIZHAN_VTPV_FRAME_META_SLOTS; ++i) {
+        if (table[i].valid && table[i].tag == tag) {
+            *out = table[i];
+            zizhan_vpu_mem_zero_local(&table[i], sizeof(table[i]));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+ZIZHAN_VPU_INLINE void zizhan_vtpv_frame_meta_clear_sync(
+    ZizhanVtPvFrameMeta table[ZIZHAN_VTPV_FRAME_META_SLOTS],
+    uint64_t tag) {
+    if (!table) {
+        return;
+    }
+    const uint32_t idx = (uint32_t)(tag % ZIZHAN_VTPV_FRAME_META_SLOTS);
+    if (table[idx].valid && table[idx].tag == tag) {
+        table[idx].need_sync_reply = 0u;
+        return;
+    }
+    for (uint32_t i = 0u; i < ZIZHAN_VTPV_FRAME_META_SLOTS; ++i) {
+        if (table[i].valid && table[i].tag == tag) {
+            table[i].need_sync_reply = 0u;
+            return;
+        }
+    }
+}
+
+typedef struct {
+    void *ctx;
+    uint64_t (*alloc_host_req_id)(void *ctx, int *out_stopping);
+    int (*is_stopping)(void *ctx);
+    void (*enqueue_to_guest)(void *ctx, const uint8_t *pkt, size_t pkt_len);
+    int (*send_host_req_and_wait)(void *ctx,
+                                  uint64_t req_id,
+                                  const uint8_t *pkt,
+                                  size_t pkt_len,
+                                  int32_t *out_err,
+                                  uint32_t *out_sid,
+                                  uint8_t out_uuid[ZIZHAN_VTPV_UUID_BYTES]);
+    int (*bounce_to_surface)(void *ctx, uint32_t dst_sid, const ZizhanVpuDecodeOut *dec);
+} ZizhanVtPvHostIo;
+
+/* Requests a CVPixelBuffer from guest via 'Dbuf'. If guest returns gErr==0 with sid==0 (a
+ * non-IOSurface-backed CVPixelBuffer), immediately returns its non-zero UUID via 'Dfub' so the
+ * guest pool never leaks buffers. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_request_guest_surface(
+    const ZizhanVtPvHostIo *io,
+    uint8_t *msg_scratch,
+    size_t msg_cap,
+    const uint8_t session_uuid[ZIZHAN_VTPV_UUID_BYTES],
+    int64_t frame_ref,
+    uint32_t *out_surf_id,
+    uint8_t out_uuid[ZIZHAN_VTPV_UUID_BYTES]) {
+    if (!io || !io->alloc_host_req_id || !io->send_host_req_and_wait ||
+        !io->enqueue_to_guest || !msg_scratch || !session_uuid ||
+        !out_surf_id || !out_uuid) {
+        return 0;
+    }
+    *out_surf_id = 0u;
+    zizhan_vpu_mem_zero_local(out_uuid, ZIZHAN_VTPV_UUID_BYTES);
+
+    int stopping = 0;
+    const uint64_t req_id = io->alloc_host_req_id(io->ctx, &stopping);
+    if (stopping != 0) {
+        return 0;
+    }
+    const size_t len = zizhan_vtpv_build_dbuf(
+        msg_scratch, msg_cap, session_uuid, req_id, frame_ref);
+    if (len == 0u) {
+        return 0;
+    }
+    int32_t g_err = -1;
+    uint32_t sid = 0u;
+    if (io->send_host_req_and_wait(
+            io->ctx, req_id, msg_scratch, len, &g_err, &sid, out_uuid) != 0) {
+        zizhan_vpu_mem_zero_local(out_uuid, ZIZHAN_VTPV_UUID_BYTES);
+        return 0;
+    }
+    if (g_err == 0 && sid == 0u && !zizhan_vtpv_uuid_is_zero(out_uuid)) {
+        const size_t fsz = zizhan_vtpv_build_dfub(
+            msg_scratch, msg_cap, session_uuid, out_uuid, 1u);
+        if (fsz > 0u) {
+            io->enqueue_to_guest(io->ctx, msg_scratch, fsz);
+        }
+        zizhan_vpu_mem_zero_local(out_uuid, ZIZHAN_VTPV_UUID_BYTES);
+        return 0;
+    }
+    if (g_err != 0 || sid == 0u) {
+        zizhan_vpu_mem_zero_local(out_uuid, ZIZHAN_VTPV_UUID_BYTES);
+        return 0;
+    }
+    *out_surf_id = sid;
+    return 1;
+}
+
+/* Fail-safe frame drop / error emission: sends exactly 1 'Demt(FRAME_DROPPED, vt_err)' (so
+ * VTDecoderSession retires guest_frm and WaitForAsynchronousFrames never hangs) and, when a
+ * synchronous 'dfrm' reply is still pending, sends exactly 1 'dfrm' HOST_REPLY (eliminating
+ * 2.1475 s SendAndWaitForReply -19092 timeouts). */
+ZIZHAN_VPU_INLINE void zizhan_vtpv_emit_dropped_frame(
+    const ZizhanVtPvHostIo *io,
+    uint8_t *msg_scratch,
+    size_t msg_cap,
+    const uint8_t session_uuid[ZIZHAN_VTPV_UUID_BYTES],
+    int64_t guest_frm,
+    uint32_t guest_dfl,
+    int32_t vt_err,
+    uint64_t sync_req_id,
+    int *io_sync_reply_pending) {
+    if (!io || !io->alloc_host_req_id || !io->send_host_req_and_wait ||
+        !io->enqueue_to_guest || !msg_scratch || !session_uuid) {
+        return;
+    }
+    const uint32_t info_flags =
+        (((guest_dfl & ZIZHAN_VTPV_DEC_FLAG_ASYNC) != 0u)
+             ? ZIZHAN_VTPV_INFO_ASYNCHRONOUS
+             : 0u) |
+        ZIZHAN_VTPV_INFO_FRAME_DROPPED;
+
+    int stopping = 0;
+    const uint64_t demt_req_id = io->alloc_host_req_id(io->ctx, &stopping);
+    if (stopping == 0) {
+        const size_t dlen = zizhan_vtpv_build_demt(
+            msg_scratch, msg_cap, session_uuid, demt_req_id,
+            guest_frm, vt_err, info_flags, NULL);
+        if (dlen > 0u) {
+            (void)io->send_host_req_and_wait(
+                io->ctx, demt_req_id, msg_scratch, dlen, NULL, NULL, NULL);
+        }
+    }
+    if (io_sync_reply_pending && *io_sync_reply_pending != 0) {
+        const int32_t reply_err = (stopping != 0) ? ZIZHAN_VTPV_ERR_INVALID_SESSION : vt_err;
+        const size_t rlen = zizhan_vtpv_build_dfrm_reply(
+            msg_scratch, msg_cap, session_uuid, sync_req_id, reply_err, info_flags);
+        if (rlen > 0u) {
+            io->enqueue_to_guest(io->ctx, msg_scratch, rlen);
+        }
+        *io_sync_reply_pending = 0;
+    }
+}
+
+/* Emits a hardware-decoded frame (zero-copy or bounce-copy) to guest with fail-safe error
+ * guarantees: EVERY error path (missing ZC surface MALFUNCTION, Dbuf ALLOCATION_FAILED, or
+ * bounce_to_surface failure) still emits 'Demt(FRAME_DROPPED, err)' + pending sync 'dfrm'
+ * HOST_REPLY strictly once, never dropping or duplicating either message. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_emit_decoded_output(
+    const ZizhanVtPvHostIo *io,
+    ZizhanVtHeldPool *held_pool,
+    ZizhanVtPvFrameMeta frame_meta[ZIZHAN_VTPV_FRAME_META_SLOTS],
+    uint8_t *msg_scratch,
+    size_t msg_cap,
+    const uint8_t session_uuid[ZIZHAN_VTPV_UUID_BYTES],
+    const ZizhanVpuDecodeOut *dec) {
+    if (!io || !io->alloc_host_req_id || !io->send_host_req_and_wait ||
+        !io->enqueue_to_guest || !held_pool || !frame_meta ||
+        !msg_scratch || !session_uuid || !dec) {
+        return ZIZHAN_VTPV_ERR_PARAMETER;
+    }
+
+    ZizhanVtPvFrameMeta fm;
+    if (!zizhan_vtpv_frame_meta_pop(frame_meta, dec->out_frame_id, &fm)) {
+        zizhan_vpu_mem_zero_local(&fm, sizeof(fm));
+        fm.guest_frame_ref = (int64_t)dec->out_frame_id;
+    }
+
+    uint32_t info_flags = ((fm.guest_flags & ZIZHAN_VTPV_DEC_FLAG_ASYNC) != 0u)
+                              ? ZIZHAN_VTPV_INFO_ASYNCHRONOUS
+                              : 0u;
+    if (io->is_stopping && io->is_stopping(io->ctx) != 0) {
+        if (fm.need_sync_reply != 0u) {
+            const size_t rlen = zizhan_vtpv_build_dfrm_reply(
+                msg_scratch, msg_cap, session_uuid, fm.sync_req_id,
+                ZIZHAN_VTPV_ERR_INVALID_SESSION,
+                info_flags | ZIZHAN_VTPV_INFO_FRAME_DROPPED);
+            if (rlen > 0u) {
+                io->enqueue_to_guest(io->ctx, msg_scratch, rlen);
+            }
+        }
+        return -1;
+    }
+
+    uint8_t surf_uuid[ZIZHAN_VTPV_UUID_BYTES];
+    zizhan_vpu_mem_zero_local(surf_uuid, sizeof(surf_uuid));
+    const int dont_emit = ((fm.guest_flags & ZIZHAN_VTPV_DEC_FLAG_DONT_EMIT) != 0u) ? 1 : 0;
+    int32_t emit_err = ZIZHAN_VTPV_ERR_OK;
+
+    if ((dec->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
+        const uint32_t bound_sid = (uint32_t)dec->reserved[0];
+        if (!zizhan_vtpv_held_pop_hw_sid(held_pool, bound_sid, surf_uuid)) {
+            emit_err = ZIZHAN_VTPV_ERR_MALFUNCTION;
+            info_flags |= ZIZHAN_VTPV_INFO_FRAME_DROPPED;
+        } else if (dont_emit != 0) {
+            const size_t fsz = zizhan_vtpv_build_dfub(
+                msg_scratch, msg_cap, session_uuid, surf_uuid, 1u);
+            if (fsz > 0u) {
+                io->enqueue_to_guest(io->ctx, msg_scratch, fsz);
+            }
+            zizhan_vpu_mem_zero_local(surf_uuid, sizeof(surf_uuid));
+            info_flags |= ZIZHAN_VTPV_INFO_FRAME_DROPPED;
+        }
+    } else {
+        if (dont_emit != 0) {
+            info_flags |= ZIZHAN_VTPV_INFO_FRAME_DROPPED;
+        } else {
+            uint32_t dst_sid = 0u;
+            /* [P0-4] Reuse ONLY unbound host-prefetched surfaces; NEVER touch bound_to_hw DMA! */
+            if (!zizhan_vtpv_held_pop_unbound(held_pool, &dst_sid, surf_uuid)) {
+                if (!zizhan_vtpv_request_guest_surface(
+                        io, msg_scratch, msg_cap, session_uuid,
+                        fm.guest_frame_ref, &dst_sid, surf_uuid)) {
+                    emit_err = ZIZHAN_VTPV_ERR_ALLOCATION_FAILED;
+                    info_flags |= ZIZHAN_VTPV_INFO_FRAME_DROPPED;
+                }
+            }
+            if (emit_err == ZIZHAN_VTPV_ERR_OK) {
+                const int brc = io->bounce_to_surface
+                                    ? io->bounce_to_surface(io->ctx, dst_sid, dec)
+                                    : ZIZHAN_VPU_STATUS_ERR_BAD_STATE;
+                if (brc != ZIZHAN_VPU_STATUS_OK) {
+                    const size_t fsz = zizhan_vtpv_build_dfub(
+                        msg_scratch, msg_cap, session_uuid, surf_uuid, 1u);
+                    if (fsz > 0u) {
+                        io->enqueue_to_guest(io->ctx, msg_scratch, fsz);
+                    }
+                    zizhan_vpu_mem_zero_local(surf_uuid, sizeof(surf_uuid));
+                    emit_err = zizhan_vtpv_status_to_vt_err(brc);
+                    info_flags |= ZIZHAN_VTPV_INFO_FRAME_DROPPED;
+                }
+            }
+        }
+    }
+
+    int stopping_now = 0;
+    const uint64_t demt_req_id = io->alloc_host_req_id(io->ctx, &stopping_now);
+    if (stopping_now != 0) {
+        if (emit_err == ZIZHAN_VTPV_ERR_OK &&
+            (info_flags & ZIZHAN_VTPV_INFO_FRAME_DROPPED) == 0u &&
+            !zizhan_vtpv_uuid_is_zero(surf_uuid)) {
+            const size_t fsz = zizhan_vtpv_build_dfub(
+                msg_scratch, msg_cap, session_uuid, surf_uuid, 1u);
+            if (fsz > 0u) {
+                io->enqueue_to_guest(io->ctx, msg_scratch, fsz);
+            }
+        }
+        if (fm.need_sync_reply != 0u) {
+            const size_t rlen = zizhan_vtpv_build_dfrm_reply(
+                msg_scratch, msg_cap, session_uuid, fm.sync_req_id,
+                ZIZHAN_VTPV_ERR_INVALID_SESSION,
+                info_flags | ZIZHAN_VTPV_INFO_FRAME_DROPPED);
+            if (rlen > 0u) {
+                io->enqueue_to_guest(io->ctx, msg_scratch, rlen);
+            }
+        }
+        return -1;
+    }
+
+    const uint8_t *emit_uuid =
+        (emit_err == ZIZHAN_VTPV_ERR_OK &&
+         (info_flags & ZIZHAN_VTPV_INFO_FRAME_DROPPED) == 0u)
+            ? surf_uuid
+            : NULL;
+    const size_t dlen = zizhan_vtpv_build_demt(
+        msg_scratch, msg_cap, session_uuid, demt_req_id,
+        fm.guest_frame_ref, emit_err, info_flags, emit_uuid);
+    if (dlen > 0u) {
+        (void)io->send_host_req_and_wait(
+            io->ctx, demt_req_id, msg_scratch, dlen, NULL, NULL, NULL);
+    }
+
+    if (fm.need_sync_reply != 0u) {
+        const size_t rlen = zizhan_vtpv_build_dfrm_reply(
+            msg_scratch, msg_cap, session_uuid, fm.sync_req_id, emit_err, info_flags);
+        if (rlen > 0u) {
+            io->enqueue_to_guest(io->ctx, msg_scratch, rlen);
+        }
+    }
+    return emit_err;
 }
 
 #ifdef __cplusplus

@@ -71,6 +71,50 @@ static size_t build_bplist_single_int(uint8_t *dst, size_t cap, int64_t val) {
     return zizhan_vtpv_bplist_finish(&pw, iv);
 }
 
+static size_t build_bplist_single_utf16be(uint8_t *dst, size_t cap, const uint16_t *u16, size_t count) {
+    assert(count > 0u && count < 15u && cap >= 8u + 1u + count * 2u + 34u);
+    size_t pos = 0u;
+    memcpy(dst + pos, "bplist00", 8u);
+    pos += 8u;
+    dst[pos++] = (uint8_t)(0x60u | count);
+    for (size_t i = 0u; i < count; ++i) {
+        zizhan_vtpv_be16_put(dst + pos, u16[i]);
+        pos += 2u;
+    }
+    const size_t off_tbl = pos;
+    zizhan_vtpv_be16_put(dst + pos, 8u);
+    pos += 2u;
+    memset(dst + pos, 0, 32u);
+    dst[pos + 6u] = 2u;
+    dst[pos + 7u] = 1u;
+    zizhan_vtpv_be64_put(dst + pos + 8u, 1ULL);
+    zizhan_vtpv_be64_put(dst + pos + 16u, 0ULL);
+    zizhan_vtpv_be64_put(dst + pos + 24u, (uint64_t)off_tbl);
+    pos += 32u;
+    return pos;
+}
+
+static size_t build_bplist_single_f64_bits(uint8_t *dst, size_t cap, uint64_t ieee_bits) {
+    assert(cap >= 56u);
+    size_t pos = 0u;
+    memcpy(dst + pos, "bplist00", 8u);
+    pos += 8u;
+    dst[pos++] = 0x23u; /* 8-byte IEEE-754 real */
+    zizhan_vtpv_be64_put(dst + pos, ieee_bits);
+    pos += 8u;
+    const size_t off_tbl = pos;
+    zizhan_vtpv_be16_put(dst + pos, 8u);
+    pos += 2u;
+    memset(dst + pos, 0, 32u);
+    dst[pos + 6u] = 2u;
+    dst[pos + 7u] = 1u;
+    zizhan_vtpv_be64_put(dst + pos + 8u, 1ULL);
+    zizhan_vtpv_be64_put(dst + pos + 16u, 0ULL);
+    zizhan_vtpv_be64_put(dst + pos + 24u, (uint64_t)off_tbl);
+    pos += 32u;
+    return pos;
+}
+
 /* Builds a 22H374-authentic 'fdsc' atom (_vtParavirtualizationAtomWriterAppendCMFormatDescription
  * @ 0x192ad9268): BE FigAtom headers + LE 'mdia'/'vdim'/'codc'/'idxk' + bplist 'strk'/'datv'/'nmbv' */
 static size_t build_mock_fdsc_atom(uint8_t *dst,
@@ -3901,6 +3945,423 @@ static void test_vpu05_bframe_fdsc_zc_dynres_sigkill_and_fw_fallback(void) {
         free(fw);
         free(ms);
         free(ly);
+    }
+
+    /* 9. [vpu05-bframe-dynres-1202 device wire fix] Real 22H374 'fdsc' wire layout:
+     *    - SDEA ('idxk'=49) inner 'dict' uses 'idxk'=105 ("avcC") & 'idxk'=112 ("hvcC")
+     *    - Outer 'extn' 'dict' uses 'idxk'=84 ("FullRangeVideo")
+     *    - Both outer & inner 'keyv' loops carry CFString values reusing 'strk' FourCC
+     *      (ASCII "AVC Coding" / "ITU_R_709_2", UTF-16BE bplist00 strings, and adversarial
+     *      value strings matching known key names) plus float64 'nmbv' extensions. */
+    {
+        uint8_t *sbf = (uint8_t *)calloc(1u, 8192u);
+        ZizhanVpuNalState *nal = (ZizhanVpuNalState *)calloc(1u, sizeof(*nal));
+        assert(sbf && nal);
+
+        /* (a) H.264 1920x1080 real 22H374 'fdsc': idxk=49->idxk=105(avcC), idxk=84(FullRange=true),
+         *     FormatName="AVC Coding" ('strk'->'strk'), YCbCrMatrix UTF-16BE 'strk' value,
+         *     UTF-16BE 'strk' key, and float64 GammaLevel=2.2 'nmbv'. */
+        size_t pos = 8u; /* 'sbuf' header */
+        const size_t fdsc_hdr = pos;
+        pos += 8u;
+        zizhan_vtpv_be32_put(sbf + pos, 12u);
+        zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_MDIA);
+        zizhan_vpu_le32_put(sbf + pos + 8u, ZIZHAN_VTPV_ATOM_VIDE);
+        pos += 12u;
+        zizhan_vtpv_be32_put(sbf + pos, 16u);
+        zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_VDIM);
+        zizhan_vpu_le32_put(sbf + pos + 8u, 1920u);
+        zizhan_vpu_le32_put(sbf + pos + 12u, 1080u);
+        pos += 16u;
+        zizhan_vtpv_be32_put(sbf + pos, 12u);
+        zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_CODC);
+        zizhan_vpu_le32_put(sbf + pos + 8u, ZIZHAN_VTPV_CODEC_AVC1);
+        pos += 12u;
+
+        const size_t extn_hdr = pos;
+        pos += 8u;
+        const size_t odict_hdr = pos;
+        pos += 8u;
+
+        /* Extension 1: 'strk'("FormatName") -> 'strk'("AVC Coding") */
+        {
+            const size_t kv = pos;
+            pos += 8u;
+            uint8_t bpk[128];
+            uint8_t bpv[128];
+            const size_t kl = build_bplist_single_ascii(bpk, sizeof(bpk), "FormatName");
+            const size_t vl = build_bplist_single_ascii(bpv, sizeof(bpv), "AVC Coding");
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + kl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(sbf + pos + 8u, bpk, kl);
+            pos += 8u + kl;
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + vl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(sbf + pos + 8u, bpv, vl);
+            pos += 8u + vl;
+            zizhan_vtpv_be32_put(sbf + kv, (uint32_t)(pos - kv));
+            zizhan_vtpv_be32_put(sbf + kv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        /* Extension 2: 'idxk'=21 (YCbCrMatrix) -> UTF-16BE 'strk' value */
+        {
+            const size_t kv = pos;
+            pos += 8u;
+            zizhan_vtpv_be32_put(sbf + pos, 10u);
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+            vt_le16_put(sbf + pos + 8u, 21u);
+            pos += 10u;
+            const uint16_t u16_val[4] = {0x89c6u, 0x9891u, 0x0037u, 0x0030u};
+            uint8_t bp_u16[128];
+            const size_t ulen = build_bplist_single_utf16be(bp_u16, sizeof(bp_u16), u16_val, 4u);
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + ulen));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(sbf + pos + 8u, bp_u16, ulen);
+            pos += 8u + ulen;
+            zizhan_vtpv_be32_put(sbf + kv, (uint32_t)(pos - kv));
+            zizhan_vtpv_be32_put(sbf + kv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        /* Extension 3: UTF-16BE 'strk' unknown key -> ASCII 'strk' value ("ITU_R_709_2") */
+        {
+            const size_t kv = pos;
+            pos += 8u;
+            const uint16_t u16_key[2] = {0x6d4bu, 0x8bd5u};
+            uint8_t bpk[128];
+            uint8_t bpv[128];
+            const size_t kl = build_bplist_single_utf16be(bpk, sizeof(bpk), u16_key, 2u);
+            const size_t vl = build_bplist_single_ascii(bpv, sizeof(bpv), "ITU_R_709_2");
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + kl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(sbf + pos + 8u, bpk, kl);
+            pos += 8u + kl;
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + vl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(sbf + pos + 8u, bpv, vl);
+            pos += 8u + vl;
+            zizhan_vtpv_be32_put(sbf + kv, (uint32_t)(pos - kv));
+            zizhan_vtpv_be32_put(sbf + kv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        /* Extension 4: 'strk'("CVImageBufferGammaLevel") -> float64 'nmbv'(2.2) */
+        {
+            const size_t kv = pos;
+            pos += 8u;
+            uint8_t bpk[128];
+            uint8_t bpf[128];
+            const size_t kl = build_bplist_single_ascii(bpk, sizeof(bpk), "CVImageBufferGammaLevel");
+            const size_t fl = build_bplist_single_f64_bits(bpf, sizeof(bpf), 0x400199999999999aULL);
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + kl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(sbf + pos + 8u, bpk, kl);
+            pos += 8u + kl;
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + fl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_NMBV);
+            memcpy(sbf + pos + 8u, bpf, fl);
+            pos += 8u + fl;
+            zizhan_vtpv_be32_put(sbf + kv, (uint32_t)(pos - kv));
+            zizhan_vtpv_be32_put(sbf + kv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        /* Extension 5: 'idxk'=84 ("FullRangeVideo") -> 'bulv'(true) */
+        {
+            const size_t kv = pos;
+            pos += 8u;
+            zizhan_vtpv_be32_put(sbf + pos, 10u);
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+            vt_le16_put(sbf + pos + 8u, 84u /* FullRangeVideo */);
+            pos += 10u;
+            uint8_t bpb[128];
+            ZizhanVtPlistWriter bpw;
+            zizhan_vtpv_bplist_writer_init(&bpw, bpb, sizeof(bpb));
+            const size_t bl = zizhan_vtpv_bplist_finish(&bpw, zizhan_vtpv_bplist_add_bool(&bpw, 1));
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + bl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_BULV);
+            memcpy(sbf + pos + 8u, bpb, bl);
+            pos += 8u + bl;
+            zizhan_vtpv_be32_put(sbf + kv, (uint32_t)(pos - kv));
+            zizhan_vtpv_be32_put(sbf + kv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        /* Extension 6: 'idxk'=49 (SDEA) -> inner 'dict' with UTF-16 'strk' value + 'idxk'=105 (avcC) */
+        {
+            const size_t kv_sdea = pos;
+            pos += 8u;
+            zizhan_vtpv_be32_put(sbf + pos, 10u);
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+            vt_le16_put(sbf + pos + 8u, 49u /* SampleDescriptionExtensionAtoms */);
+            pos += 10u;
+
+            const size_t idict = pos;
+            pos += 8u;
+
+            /* Inner benign entry with 'strk' key + UTF-16BE 'strk' value */
+            {
+                const size_t ikv = pos;
+                pos += 8u;
+                uint8_t bpk[128];
+                uint8_t bpv[128];
+                const uint16_t u16_inner[2] = {0x5185u, 0x5d4cu};
+                const size_t kl = build_bplist_single_ascii(bpk, sizeof(bpk), "VendorNote");
+                const size_t vl = build_bplist_single_utf16be(bpv, sizeof(bpv), u16_inner, 2u);
+                zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + kl));
+                zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+                memcpy(sbf + pos + 8u, bpk, kl);
+                pos += 8u + kl;
+                zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + vl));
+                zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+                memcpy(sbf + pos + 8u, bpv, vl);
+                pos += 8u + vl;
+                zizhan_vtpv_be32_put(sbf + ikv, (uint32_t)(pos - ikv));
+                zizhan_vtpv_be32_put(sbf + ikv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+            }
+
+            /* Inner 'idxk'=105 ("avcC") -> 'datv'(kZizhanVpu1080pAvcC) */
+            {
+                const size_t ikv = pos;
+                pos += 8u;
+                zizhan_vtpv_be32_put(sbf + pos, 10u);
+                zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+                vt_le16_put(sbf + pos + 8u, 105u /* "avcC" in 22H374 sIndexedKeys */);
+                pos += 10u;
+                uint8_t bpd[512];
+                const size_t dl = build_bplist_single_data(
+                    bpd, sizeof(bpd), kZizhanVpu1080pAvcC, sizeof(kZizhanVpu1080pAvcC));
+                zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + dl));
+                zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_DATV);
+                memcpy(sbf + pos + 8u, bpd, dl);
+                pos += 8u + dl;
+                zizhan_vtpv_be32_put(sbf + ikv, (uint32_t)(pos - ikv));
+                zizhan_vtpv_be32_put(sbf + ikv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+            }
+
+            zizhan_vtpv_be32_put(sbf + idict, (uint32_t)(pos - idict));
+            zizhan_vtpv_be32_put(sbf + idict + 4u, ZIZHAN_VTPV_ATOM_DICT);
+            zizhan_vtpv_be32_put(sbf + kv_sdea, (uint32_t)(pos - kv_sdea));
+            zizhan_vtpv_be32_put(sbf + kv_sdea + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        zizhan_vtpv_be32_put(sbf + odict_hdr, (uint32_t)(pos - odict_hdr));
+        zizhan_vtpv_be32_put(sbf + odict_hdr + 4u, ZIZHAN_VTPV_ATOM_DICT);
+        zizhan_vtpv_be32_put(sbf + extn_hdr, (uint32_t)(pos - extn_hdr));
+        zizhan_vtpv_be32_put(sbf + extn_hdr + 4u, ZIZHAN_VTPV_ATOM_EXTN);
+        zizhan_vtpv_be32_put(sbf + fdsc_hdr, (uint32_t)(pos - fdsc_hdr));
+        zizhan_vtpv_be32_put(sbf + fdsc_hdr + 4u, ZIZHAN_VTPV_ATOM_FDSC);
+
+        const size_t sdat_sz = 8u + kZizhanVpuH264_1080pVecs[0].sample_bytes;
+        zizhan_vtpv_be32_put(sbf + pos, (uint32_t)sdat_sz);
+        zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_SDAT);
+        memcpy(sbf + pos + 8u, kZizhanVpuH264_1080pVecs[0].sample,
+               kZizhanVpuH264_1080pVecs[0].sample_bytes);
+        pos += sdat_sz;
+        zizhan_vtpv_be32_put(sbf + 0u, (uint32_t)pos);
+        zizhan_vtpv_be32_put(sbf + 4u, ZIZHAN_VTPV_ATOM_SBUF);
+
+        ZizhanVtPvSampleBuf psb;
+        assert(zizhan_vtpv_parse_sbuf_ex(sbf, pos, &psb, nal) == ZIZHAN_VTPV_ERR_OK);
+        assert(psb.has_fdsc == 1);
+        assert(psb.fdsc.abi_codec == ZIZHAN_VPU_CODEC_H264);
+        assert(psb.fdsc.width == 1920u && psb.fdsc.height == 1080u);
+        assert(psb.fdsc.pixel_format == ZIZHAN_VPU_PIXFMT_NV12_FULL);
+        assert(psb.fdsc.extradata_bytes == sizeof(kZizhanVpu1080pAvcC));
+
+        /* (b) HEVC 1280x720 real 22H374 'fdsc': idxk=49->idxk=112(hvcC), idxk=84(FullRange=false),
+         *     plus adversarial 'strk' values ("FullRangeVideo" / "hvcC") on unrelated keys that
+         *     MUST NOT overwrite kstr when gated by has_key! */
+        memset(sbf, 0, 8192u);
+        pos = 8u;
+        const size_t h_fdsc = pos;
+        pos += 8u;
+        zizhan_vtpv_be32_put(sbf + pos, 12u);
+        zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_MDIA);
+        zizhan_vpu_le32_put(sbf + pos + 8u, ZIZHAN_VTPV_ATOM_VIDE);
+        pos += 12u;
+        zizhan_vtpv_be32_put(sbf + pos, 16u);
+        zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_VDIM);
+        zizhan_vpu_le32_put(sbf + pos + 8u, 1280u);
+        zizhan_vpu_le32_put(sbf + pos + 12u, 720u);
+        pos += 16u;
+        zizhan_vtpv_be32_put(sbf + pos, 12u);
+        zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_CODC);
+        zizhan_vpu_le32_put(sbf + pos + 8u, ZIZHAN_VTPV_CODEC_HVC1);
+        pos += 12u;
+
+        const size_t h_extn = pos;
+        pos += 8u;
+        const size_t h_odict = pos;
+        pos += 8u;
+
+        /* Unrelated key 'idxk'=99 with 'strk'("FullRangeVideo") + 'bulv'(true): MUST NOT spoof! */
+        {
+            const size_t kv = pos;
+            pos += 8u;
+            zizhan_vtpv_be32_put(sbf + pos, 10u);
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+            vt_le16_put(sbf + pos + 8u, 99u);
+            pos += 10u;
+            uint8_t bpv[128];
+            uint8_t bpb[128];
+            const size_t vl = build_bplist_single_ascii(bpv, sizeof(bpv), "FullRangeVideo");
+            ZizhanVtPlistWriter bpw;
+            zizhan_vtpv_bplist_writer_init(&bpw, bpb, sizeof(bpb));
+            const size_t bl = zizhan_vtpv_bplist_finish(&bpw, zizhan_vtpv_bplist_add_bool(&bpw, 1));
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + vl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(sbf + pos + 8u, bpv, vl);
+            pos += 8u + vl;
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + bl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_BULV);
+            memcpy(sbf + pos + 8u, bpb, bl);
+            pos += 8u + bl;
+            zizhan_vtpv_be32_put(sbf + kv, (uint32_t)(pos - kv));
+            zizhan_vtpv_be32_put(sbf + kv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        /* Real 'idxk'=84 ("FullRangeVideo") -> 'bulv'(false) */
+        {
+            const size_t kv = pos;
+            pos += 8u;
+            zizhan_vtpv_be32_put(sbf + pos, 10u);
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+            vt_le16_put(sbf + pos + 8u, 84u);
+            pos += 10u;
+            uint8_t bpb[128];
+            ZizhanVtPlistWriter bpw;
+            zizhan_vtpv_bplist_writer_init(&bpw, bpb, sizeof(bpb));
+            const size_t bl = zizhan_vtpv_bplist_finish(&bpw, zizhan_vtpv_bplist_add_bool(&bpw, 0));
+            zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + bl));
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_BULV);
+            memcpy(sbf + pos + 8u, bpb, bl);
+            pos += 8u + bl;
+            zizhan_vtpv_be32_put(sbf + kv, (uint32_t)(pos - kv));
+            zizhan_vtpv_be32_put(sbf + kv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        /* 'idxk'=49 (SDEA) -> inner 'idxk'=112 ("hvcC") + unrelated 'idxk'=200 with 'strk'("hvcC") */
+        {
+            const size_t kv_sdea = pos;
+            pos += 8u;
+            zizhan_vtpv_be32_put(sbf + pos, 10u);
+            zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+            vt_le16_put(sbf + pos + 8u, 49u);
+            pos += 10u;
+
+            const size_t idict = pos;
+            pos += 8u;
+            {
+                const size_t ikv = pos;
+                pos += 8u;
+                zizhan_vtpv_be32_put(sbf + pos, 10u);
+                zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+                vt_le16_put(sbf + pos + 8u, 112u /* "hvcC" in 22H374 sIndexedKeys */);
+                pos += 10u;
+                uint8_t bpd[512];
+                const size_t dl = build_bplist_single_data(
+                    bpd, sizeof(bpd), kZizhanVpu720pBframeHvcC, sizeof(kZizhanVpu720pBframeHvcC));
+                zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + dl));
+                zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_DATV);
+                memcpy(sbf + pos + 8u, bpd, dl);
+                pos += 8u + dl;
+                zizhan_vtpv_be32_put(sbf + ikv, (uint32_t)(pos - ikv));
+                zizhan_vtpv_be32_put(sbf + ikv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+            }
+            {
+                /* Unrelated inner key 'idxk'=200 with 'strk'("hvcC") + bogus 4B 'datv': MUST NOT clobber! */
+                const size_t ikv = pos;
+                pos += 8u;
+                zizhan_vtpv_be32_put(sbf + pos, 10u);
+                zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+                vt_le16_put(sbf + pos + 8u, 200u);
+                pos += 10u;
+                uint8_t bpv[128];
+                uint8_t bpd[128];
+                const uint8_t bogus[4] = {0xffu, 0xffu, 0xffu, 0xffu};
+                const size_t vl = build_bplist_single_ascii(bpv, sizeof(bpv), "hvcC");
+                const size_t dl = build_bplist_single_data(bpd, sizeof(bpd), bogus, sizeof(bogus));
+                zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + vl));
+                zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+                memcpy(sbf + pos + 8u, bpv, vl);
+                pos += 8u + vl;
+                zizhan_vtpv_be32_put(sbf + pos, (uint32_t)(8u + dl));
+                zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_DATV);
+                memcpy(sbf + pos + 8u, bpd, dl);
+                pos += 8u + dl;
+                zizhan_vtpv_be32_put(sbf + ikv, (uint32_t)(pos - ikv));
+                zizhan_vtpv_be32_put(sbf + ikv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+            }
+            zizhan_vtpv_be32_put(sbf + idict, (uint32_t)(pos - idict));
+            zizhan_vtpv_be32_put(sbf + idict + 4u, ZIZHAN_VTPV_ATOM_DICT);
+            zizhan_vtpv_be32_put(sbf + kv_sdea, (uint32_t)(pos - kv_sdea));
+            zizhan_vtpv_be32_put(sbf + kv_sdea + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        zizhan_vtpv_be32_put(sbf + h_odict, (uint32_t)(pos - h_odict));
+        zizhan_vtpv_be32_put(sbf + h_odict + 4u, ZIZHAN_VTPV_ATOM_DICT);
+        zizhan_vtpv_be32_put(sbf + h_extn, (uint32_t)(pos - h_extn));
+        zizhan_vtpv_be32_put(sbf + h_extn + 4u, ZIZHAN_VTPV_ATOM_EXTN);
+        zizhan_vtpv_be32_put(sbf + h_fdsc, (uint32_t)(pos - h_fdsc));
+        zizhan_vtpv_be32_put(sbf + h_fdsc + 4u, ZIZHAN_VTPV_ATOM_FDSC);
+
+        const size_t hsdat = 8u + kZizhanVpuHevc_720pBframeVecs[0].sample_bytes;
+        zizhan_vtpv_be32_put(sbf + pos, (uint32_t)hsdat);
+        zizhan_vtpv_be32_put(sbf + pos + 4u, ZIZHAN_VTPV_ATOM_SDAT);
+        memcpy(sbf + pos + 8u, kZizhanVpuHevc_720pBframeVecs[0].sample,
+               kZizhanVpuHevc_720pBframeVecs[0].sample_bytes);
+        pos += hsdat;
+        zizhan_vtpv_be32_put(sbf + 0u, (uint32_t)pos);
+        zizhan_vtpv_be32_put(sbf + 4u, ZIZHAN_VTPV_ATOM_SBUF);
+
+        assert(zizhan_vtpv_parse_sbuf_ex(sbf, pos, &psb, nal) == ZIZHAN_VTPV_ERR_OK);
+        assert(psb.has_fdsc == 1);
+        assert(psb.fdsc.abi_codec == ZIZHAN_VPU_CODEC_HEVC);
+        assert(psb.fdsc.width == 1280u && psb.fdsc.height == 720u);
+        assert(psb.fdsc.pixel_format == ZIZHAN_VPU_PIXFMT_NV12_VIDEO);
+        assert(psb.fdsc.extradata_bytes == sizeof(kZizhanVpu720pBframeHvcC));
+
+        /* (c) Negative control: corrupt first 'strk' key bplist magic still returns -12909 */
+        {
+            uint8_t bad_fdsc[256];
+            memset(bad_fdsc, 0, sizeof(bad_fdsc));
+            size_t bpos = 8u;
+            zizhan_vtpv_be32_put(bad_fdsc + bpos, 12u);
+            zizhan_vtpv_be32_put(bad_fdsc + bpos + 4u, ZIZHAN_VTPV_ATOM_MDIA);
+            zizhan_vpu_le32_put(bad_fdsc + bpos + 8u, ZIZHAN_VTPV_ATOM_VIDE);
+            bpos += 12u;
+            zizhan_vtpv_be32_put(bad_fdsc + bpos, 16u);
+            zizhan_vtpv_be32_put(bad_fdsc + bpos + 4u, ZIZHAN_VTPV_ATOM_VDIM);
+            zizhan_vpu_le32_put(bad_fdsc + bpos + 8u, 128u);
+            zizhan_vpu_le32_put(bad_fdsc + bpos + 12u, 128u);
+            bpos += 16u;
+            zizhan_vtpv_be32_put(bad_fdsc + bpos, 12u);
+            zizhan_vtpv_be32_put(bad_fdsc + bpos + 4u, ZIZHAN_VTPV_ATOM_CODC);
+            zizhan_vpu_le32_put(bad_fdsc + bpos + 8u, ZIZHAN_VTPV_CODEC_AVC1);
+            bpos += 12u;
+            const size_t bext = bpos;
+            bpos += 8u;
+            const size_t bdict = bpos;
+            bpos += 8u;
+            const size_t bkv = bpos;
+            bpos += 8u;
+            zizhan_vtpv_be32_put(bad_fdsc + bpos, 16u);
+            zizhan_vtpv_be32_put(bad_fdsc + bpos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(bad_fdsc + bpos + 8u, "NOTPLIST", 8u);
+            bpos += 16u;
+            zizhan_vtpv_be32_put(bad_fdsc + bkv, (uint32_t)(bpos - bkv));
+            zizhan_vtpv_be32_put(bad_fdsc + bkv + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+            zizhan_vtpv_be32_put(bad_fdsc + bdict, (uint32_t)(bpos - bdict));
+            zizhan_vtpv_be32_put(bad_fdsc + bdict + 4u, ZIZHAN_VTPV_ATOM_DICT);
+            zizhan_vtpv_be32_put(bad_fdsc + bext, (uint32_t)(bpos - bext));
+            zizhan_vtpv_be32_put(bad_fdsc + bext + 4u, ZIZHAN_VTPV_ATOM_EXTN);
+            zizhan_vtpv_be32_put(bad_fdsc + 0u, (uint32_t)bpos);
+            zizhan_vtpv_be32_put(bad_fdsc + 4u, ZIZHAN_VTPV_ATOM_FDSC);
+
+            ZizhanVtPvFormatDesc bad_out;
+            assert(zizhan_vtpv_parse_fdsc_atom(bad_fdsc + 8u, bpos - 8u, &bad_out, nal) ==
+                   ZIZHAN_VTPV_ERR_BAD_DATA);
+        }
+
+        free(nal);
+        free(sbf);
     }
 }
 

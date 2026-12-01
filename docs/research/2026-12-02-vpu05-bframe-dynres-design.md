@@ -74,8 +74,8 @@
 - `'vdim'`（`0x7664696d`，载荷 8B）：`+0: u32le(width)`，`+4: u32le(height)`；
 - `'codc'`（`0x636f6463`，载荷 4B）：`u32le(codec_fourcc)`（`'avc1'` / `'hvc1'` / `'hev1'`）；
 - `'extn'`（`0x6578746e`）-> `'dict'`（`0x64696374`）-> 若干 `'keyv'`（`0x6b657976`）键值对：
-  - 键原子：`'idxk'`（`0x6964786b`，2B `u16le` 索引表下标；`_vtParavirtualizationInitializeIndexedKeys` @ `0x1929b4474` 中下标 `49` = `0x0031` 对应 `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`，`62` = `0x003e` 对应 `FieldCount`）或 `'strk'`（`0x7374726b`，`bplist00` 字符串键，如 `"SampleDescriptionExtensionAtoms"`、`"avcC"`、`"hvcC"`）；
-  - 值原子：`'dict'`（嵌套字典）、`'datv'`（`0x64617476`，`bplist00` `CFData`，内含原始 `avcC`/`hvcC` box 字节）、`'bulv'` / `'nmbv'` / `'strv'`。
+  - 键原子：`'idxk'`（`0x6964786b`，2B `u16le` 索引表下标；`_vtParavirtualizationInitializeIndexedKeys` @ `0x1929b4474` 共 212 项 `sIndexedKeys` 表中外层与内层字典共用查表：下标 `49` = `0x0031` 对应 `SampleDescriptionExtensionAtoms`，`62` = `0x003e` 对应 `FieldCount`，`84` = `0x0054` 对应 `FullRangeVideo`，内层 `105` = `0x0069` 对应 `"avcC"`，`112` = `0x0070` 对应 `"hvcC"`）或 `'strk'`（`0x7374726b`，`bplist00` 字符串键）；
+  - 值原子：`'dict'`（嵌套字典）、`'datv'`（`0x64617476`，`bplist00` `CFData`，内含原始 `avcC`/`hvcC` box 字节）、`'bulv'` / `'nmbv'`，以及**复用 `'strk'` FourCC 的 `CFString` 值**（`22H374` 不存在 `'strv'`，`'keyv'` 内首个 `'idxk'`/`'strk'` 为键，后续 `'strk'` 为字符串值）。
 
 当宿主解析到新分辨率后向客端投递 `'Dpba'`（携带新宽高与新 `BytesPerRowAlignment = 128` / `ExtendedPixelsBottom` 的 `,pba` 字典），客端 `'Dpba'` 分支（`0x192ae0278`）调用 `_VTDecoderSessionSetPixelBufferAttributes`（`0x1927b08f4`）原子替换 `[session + 0x38]` 并递增池代数 `[session + 0x4c]`，下一次宿主请求 `'Dbuf'` 时客端即从新建的新尺寸 `CVPixelBufferPool` 分配 `IOSurface`。
 
@@ -183,3 +183,13 @@
 5. **`P1-3`（动态切分辨率表面淘汰隔离统一）**：`ZizhanVpuUserClient::handleDecodeFrame`/`handleFlush` 与 `zizhan_vpu_kern_decode_bitstream`/`zizhan_vpu_kern_drain_step` 统一检查 `evictSessionSurfaceCacheLocked(slot, true)` 返回值，发生 SMMU 隔离时立即返回 `ZIZHAN_VPU_STATUS_ERR_QUARANTINED`。
 6. **`P1-4`（`owner_aborted` 覆盖 `configure`/`setup_output` 及全部 `wait_flag` 失败分支）**：补齐 `setup_output` 中 `subscribe_raw_ack_count < 2` 循环的 `owner_aborted`/`sleep_aborted` 快速中断，所有 `wait_flag` 失败统一经 `zizhan_vpu_multi_wait_fail_status` 返回精确状态码（`ERR_ABORTED` / `ERR_SLEEPING` / `ERR_TIMEOUT`），并在 `zizhan_vpu_kern_configure` 绑定 `slot->ownerAbortFn`。
 7. **`P2-1..P2-3`（`drain_step`/`flush` 处理 `dynamic_ipsc_pending`、Stage 9 双编码预热与精确计数、`'fdsc'` 扩展字典键过滤与 6 MiB `mappedRanges` 延后分配）**：`drain_step`/`flush` 在尾帧排空后处理挂起的 `dynamic_ipsc_pending`；`zizhan_vtpv_parse_fdsc_atom` 仅扫描 `idxk == 49` 或 `"SampleDescriptionExtensionAtoms"` 子字典；`powerOnHardwareLocked` 在固件打开与 ELF 校验通过后才分配并清零 `196608 * 32 B`（6 MiB）`mappedRanges`。
+
+---
+
+## 6. 首轮真机 `vpu05-bframe-dynres-1202` `'fdsc'` 线协议校准闭环（基于 `df9d42c8f4bbc55a788388e9a0d47f5b1e9f3695`）
+
+首轮真机无人值守实测 `vpu05-bframe-dynres-1202` 验证深睡（`asleep_ms = 222,884 ms`、`cpu_off_fail = 0`）与 `zizhan-klog-doctor.py` 8/8 红线全绿，同时精准捕获 `ZizhanVtPvProto.h` 对真实 `22H374` `'sbuf'` 内嵌 `'fdsc'` 的 3 处线协议细节偏差（导致 Stage 1 第 0 帧返回 `-12909`），已一次性增量修复：
+
+1. **主根因（`zizhan_vtpv_scan_sdea_dict()`）**：`22H374` 在序列化内层 `SampleDescriptionExtensionAtoms`（`'idxk' = 49`）子字典时同样查询 212 项 `sIndexedKeys` 索引表，将 `"avcC"` 编码为 `'idxk' = 105 (0x0069)`、`"hvcC"` 编码为 `'idxk' = 112 (0x0070)`；新增 `ZIZHAN_VTPV_ATOM_IDXK`（`clen == 2u`，`u16le`）匹配 `105u`/`112u` 并保留 `'strk'` 兼容。
+2. **次根因 A（`zizhan_vtpv_parse_fdsc_atom()`）**：外层 `'extn'` 字典的 `FullRangeVideo` 同样采用 `'idxk' = 84 (0x0054)` 编码；补充 `(has_idxk && idxk_val == 84u)` 匹配。
+3. **次根因 B（两处 `'keyv'` 子循环 `has_key` 门控与 `CFString` / `CFNumber` 兼容）**：`22H374` 中 `CFString` **值**（如 `FormatName = "AVC Coding"`、`YCbCrMatrix` 等）同样复用 `'strk'` FourCC（不存在 `'strv'`）；在内外两层 `'keyv'` 循环引入 `has_key` 门控，仅将首个 `'idxk'`/`'strk'` 作为键解析（同时兼容结构合法的 UTF-16BE `0x60` `bplist00` 键与 IEEE-754 浮点 `0x20` `'nmbv'` 扩展项），后续作为 `CFString` 值出现的 `'strk'` 安全跳过，绝不覆写 `kstr` 或在未知键/UTF-16 字符串值上误报 `-12909`。

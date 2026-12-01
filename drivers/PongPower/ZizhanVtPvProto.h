@@ -1369,7 +1369,72 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_top_int(const uint8_t *pls,
     return zizhan_vtpv_bplist_get_int(&pr, pr.top_object, out_val);
 }
 
-/* Scans an inner SampleDescriptionExtensionAtoms 'dict' payload for 'avcC'/'hvcC'/'colr'/'fiel'. */
+/* Validates a bplist00 CFString key payload ('strk'): extracts ASCII pointer/len when marker is
+ * 0x50, safely leaves out_str=NULL on structurally valid UTF-16BE (0x60) non-ASCII keys, and
+ * returns -1 on malformed bplist00 or non-string top objects. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_top_cfstring_ascii_opt(const uint8_t *pls,
+                                                                size_t pls_len,
+                                                                const char **out_str,
+                                                                size_t *out_len) {
+    if (!out_str || !out_len) {
+        return -1;
+    }
+    *out_str = NULL;
+    *out_len = 0u;
+    ZizhanVtPlistReader pr;
+    if (zizhan_vtpv_bplist_init(&pr, pls, pls_len) != 0) {
+        return -1;
+    }
+    size_t off = 0u;
+    if (zizhan_vtpv_bplist_obj_off(&pr, pr.top_object, &off) != 0) {
+        return -1;
+    }
+    const uint8_t hi = (uint8_t)(pr.data[off] & 0xf0u);
+    if (hi == 0x50u) {
+        return zizhan_vtpv_bplist_get_ascii(&pr, pr.top_object, out_str, out_len);
+    }
+    if (hi == 0x60u) {
+        return zizhan_vtpv_bplist_validate_node(&pr, pr.top_object, 0u);
+    }
+    return -1;
+}
+
+/* Validates a bplist00 CFNumber ('nmbv'): extracts int64 on integer markers (0x10) with
+ * *out_is_int=1, accepts valid IEEE-754 real markers (0x20, e.g. GammaLevel) with *out_is_int=0,
+ * and returns -1 on malformed payloads. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_top_number_opt_int(const uint8_t *pls,
+                                                            size_t pls_len,
+                                                            int *out_is_int,
+                                                            int64_t *out_val) {
+    if (!out_is_int || !out_val) {
+        return -1;
+    }
+    *out_is_int = 0;
+    *out_val = 0LL;
+    ZizhanVtPlistReader pr;
+    if (zizhan_vtpv_bplist_init(&pr, pls, pls_len) != 0) {
+        return -1;
+    }
+    size_t off = 0u;
+    if (zizhan_vtpv_bplist_obj_off(&pr, pr.top_object, &off) != 0) {
+        return -1;
+    }
+    const uint8_t hi = (uint8_t)(pr.data[off] & 0xf0u);
+    if (hi == 0x10u) {
+        if (zizhan_vtpv_bplist_get_int(&pr, pr.top_object, out_val) != 0) {
+            return -1;
+        }
+        *out_is_int = 1;
+        return 0;
+    }
+    if (hi == 0x20u) {
+        return zizhan_vtpv_bplist_validate_node(&pr, pr.top_object, 0u);
+    }
+    return -1;
+}
+
+/* Scans an inner SampleDescriptionExtensionAtoms 'dict' payload for 'avcC' (idxk=105 / 'strk'),
+ * 'hvcC' (idxk=112 / 'strk'), 'colr', and 'fiel'. */
 ZIZHAN_VPU_INLINE int zizhan_vtpv_scan_sdea_dict(const uint8_t *dict_pay,
                                                  size_t dict_len,
                                                  uint32_t codec,
@@ -1389,6 +1454,9 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_scan_sdea_dict(const uint8_t *dict_pay,
         if (kcc == ZIZHAN_VTPV_ATOM_KEYV) {
             const uint8_t *kv = dict_pay + pos + 8u;
             const size_t kv_len = (size_t)ksz - 8u;
+            int has_key = 0;
+            int has_idxk = 0;
+            uint16_t idxk_val = 0u;
             const char *kstr = NULL;
             size_t kstr_len = 0u;
             const uint8_t *dptr = NULL;
@@ -1405,10 +1473,25 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_scan_sdea_dict(const uint8_t *dict_pay,
                 }
                 const uint8_t *cpay = kv + sub + 8u;
                 const size_t clen = (size_t)csz - 8u;
-                if (ccc == ZIZHAN_VTPV_ATOM_STRK) {
-                    if (zizhan_vtpv_bplist_top_ascii(cpay, clen, &kstr, &kstr_len) != 0) {
+                if (ccc == ZIZHAN_VTPV_ATOM_IDXK) {
+                    if (clen != 2u) {
                         return ZIZHAN_VTPV_ERR_BAD_DATA;
                     }
+                    if (!has_key) {
+                        idxk_val = (uint16_t)((uint16_t)cpay[0] | ((uint16_t)cpay[1] << 8));
+                        has_idxk = 1;
+                        has_key = 1;
+                    }
+                } else if (ccc == ZIZHAN_VTPV_ATOM_STRK) {
+                    if (!has_key) {
+                        if (zizhan_vtpv_bplist_top_cfstring_ascii_opt(
+                                cpay, clen, &kstr, &kstr_len) != 0) {
+                            return ZIZHAN_VTPV_ERR_BAD_DATA;
+                        }
+                        has_key = 1;
+                    }
+                    /* When has_key != 0, 'strk' is a CFString value (22H374 reuses 'strk' FourCC):
+                     * ignore without overwriting kstr/idxk_val or failing on UTF-16 values. */
                 } else if (ccc == ZIZHAN_VTPV_ATOM_DATV) {
                     if (zizhan_vtpv_bplist_top_data(cpay, clen, &dptr, &dlen) != 0) {
                         return ZIZHAN_VTPV_ERR_BAD_DATA;
@@ -1416,23 +1499,25 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_scan_sdea_dict(const uint8_t *dict_pay,
                 }
                 sub += (size_t)csz;
             }
-            if (kstr && dptr) {
-                if (zizhan_vtpv_str_eq(kstr, kstr_len, "colr")) {
+            if (dptr) {
+                if (kstr && zizhan_vtpv_str_eq(kstr, kstr_len, "colr")) {
                     if (dlen >= 11u &&
                         zizhan_vtpv_be32_get(dptr) == ZIZHAN_VTPV_ATOM_NCLX &&
                         (dptr[10] & 0x80u) != 0u) {
                         *io_pix_fmt = ZIZHAN_VPU_PIXFMT_NV12_FULL;
                     }
-                } else if (zizhan_vtpv_str_eq(kstr, kstr_len, "fiel")) {
+                } else if (kstr && zizhan_vtpv_str_eq(kstr, kstr_len, "fiel")) {
                     if (dlen >= 1u && dptr[0] > 1u) {
                         return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
                     }
                 } else if (codec == ZIZHAN_VTPV_CODEC_AVC1 &&
-                           zizhan_vtpv_str_eq(kstr, kstr_len, "avcC")) {
+                           ((has_idxk && idxk_val == 105u) ||
+                            (kstr && zizhan_vtpv_str_eq(kstr, kstr_len, "avcC")))) {
                     *io_cfg_ptr = dptr;
                     *io_cfg_len = dlen;
                 } else if ((codec == ZIZHAN_VTPV_CODEC_HVC1 || codec == ZIZHAN_VTPV_CODEC_HEV1) &&
-                           zizhan_vtpv_str_eq(kstr, kstr_len, "hvcC")) {
+                           ((has_idxk && idxk_val == 112u) ||
+                            (kstr && zizhan_vtpv_str_eq(kstr, kstr_len, "hvcC")))) {
                     *io_cfg_ptr = dptr;
                     *io_cfg_len = dlen;
                 }
@@ -1545,6 +1630,7 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fdsc_atom(const uint8_t *fdsc_pay,
                 if (kcc == ZIZHAN_VTPV_ATOM_KEYV) {
                     const uint8_t *kv = dpay + kpos + 8u;
                     const size_t kv_len = (size_t)ksz - 8u;
+                    int has_key = 0;
                     int has_idxk = 0;
                     uint16_t idxk_val = 0u;
                     const char *kstr = NULL;
@@ -1572,12 +1658,21 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fdsc_atom(const uint8_t *fdsc_pay,
                             if (clen != 2u) {
                                 return ZIZHAN_VTPV_ERR_BAD_DATA;
                             }
-                            idxk_val = (uint16_t)((uint16_t)cpay[0] | ((uint16_t)cpay[1] << 8));
-                            has_idxk = 1;
-                        } else if (ccc == ZIZHAN_VTPV_ATOM_STRK) {
-                            if (zizhan_vtpv_bplist_top_ascii(cpay, clen, &kstr, &kstr_len) != 0) {
-                                return ZIZHAN_VTPV_ERR_BAD_DATA;
+                            if (!has_key) {
+                                idxk_val = (uint16_t)((uint16_t)cpay[0] | ((uint16_t)cpay[1] << 8));
+                                has_idxk = 1;
+                                has_key = 1;
                             }
+                        } else if (ccc == ZIZHAN_VTPV_ATOM_STRK) {
+                            if (!has_key) {
+                                if (zizhan_vtpv_bplist_top_cfstring_ascii_opt(
+                                        cpay, clen, &kstr, &kstr_len) != 0) {
+                                    return ZIZHAN_VTPV_ERR_BAD_DATA;
+                                }
+                                has_key = 1;
+                            }
+                            /* When has_key != 0, 'strk' is a CFString value (e.g. FormatName /
+                             * YCbCrMatrix or non-ASCII UTF-16 bplist00): ignore safely. */
                         } else if (ccc == ZIZHAN_VTPV_ATOM_DICT) {
                             sub_dict = cpay;
                             sub_dict_len = clen;
@@ -1587,10 +1682,10 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fdsc_atom(const uint8_t *fdsc_pay,
                             }
                             has_bool = 1;
                         } else if (ccc == ZIZHAN_VTPV_ATOM_NMBV) {
-                            if (zizhan_vtpv_bplist_top_int(cpay, clen, &int_val) != 0) {
+                            if (zizhan_vtpv_bplist_top_number_opt_int(
+                                    cpay, clen, &has_int, &int_val) != 0) {
                                 return ZIZHAN_VTPV_ERR_BAD_DATA;
                             }
-                            has_int = 1;
                         }
                         sub += (size_t)csz;
                     }
@@ -1606,7 +1701,9 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fdsc_atom(const uint8_t *fdsc_pay,
                             return src_rc;
                         }
                     }
-                    if (has_bool && kstr && zizhan_vtpv_str_eq(kstr, kstr_len, "FullRangeVideo") &&
+                    if (has_bool &&
+                        ((has_idxk && idxk_val == 84u) ||
+                         (kstr && zizhan_vtpv_str_eq(kstr, kstr_len, "FullRangeVideo"))) &&
                         bool_val != 0) {
                         pix_fmt = ZIZHAN_VPU_PIXFMT_NV12_FULL;
                     }

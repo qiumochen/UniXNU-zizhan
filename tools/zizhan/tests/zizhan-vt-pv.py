@@ -98,13 +98,16 @@ def check_static_gates_parity_and_iolog_limits(td: str) -> None:
         vt_bench_txt = fh.read()
     assert "extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);" in vt_bench_txt
     assert "6u /* MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK */" in vt_bench_txt
-    assert "raise_jetsam_limit_mb(128u, 1);" in vt_bench_txt
+    assert "raise_jetsam_limit_mb(256u, 1);" in vt_bench_txt
     for stage_tag in (
         "ZIZHAN_VT_BENCH18: H264_DONE",
         "ZIZHAN_VT_BENCH18: HEVC_DONE",
         "ZIZHAN_VT_BENCH18: BOUNCE_DONE",
         "ZIZHAN_VT_BENCH18: AUTOSUSPEND_DONE",
         "ZIZHAN_VT_BENCH18: 4K_GATE_DONE",
+        "ZIZHAN_VT_BENCH18: H264_1080P_DONE",
+        "ZIZHAN_VT_BENCH18: HEVC_1080P_DONE",
+        "ZIZHAN_VT_BENCH18: CONCURRENT_DONE",
     ):
         assert stage_tag in vt_bench_txt, f"Missing stage marker in vt_bench18.c: {stage_tag}"
     assert vt_bench_txt.index("ZIZHAN_VT_BENCH18: AUTOSUSPEND_DONE") < vt_bench_txt.index(
@@ -161,7 +164,7 @@ def check_static_gates_parity_and_iolog_limits(td: str) -> None:
     assert job["ProgramArguments"] == ["/pong/vt-bench18", "--boot-selftest"]
     assert job["LaunchOnlyOnce"] is True
     assert job["POSIXSpawnType"] == "Interactive"
-    assert job["JetsamProperties"] == {"JetsamMemoryLimit": 131072, "JetsamPriority": 18}
+    assert job["JetsamProperties"] == {"JetsamMemoryLimit": 262144, "JetsamPriority": 18}
 
     with open(cache_path, "rb") as fh:
         updated_cache = plistlib.loads(fh.read())
@@ -176,8 +179,8 @@ def check_static_gates_parity_and_iolog_limits(td: str) -> None:
         ovr = jp_loaded["Version4"]["Daemon"]["Override"]
         assert ovr["Global"] == {"ActiveSoftMemoryLimit": 6, "InactiveHardMemoryLimit": 6}
         assert ovr["org.unixnu.zizhan.vt-bench18"] == {
-            "ActiveSoftMemoryLimit": 128,
-            "InactiveHardMemoryLimit": 128,
+            "ActiveSoftMemoryLimit": 256,
+            "InactiveHardMemoryLimit": 256,
             "JetsamPriority": 140,
         }, ovr
 
@@ -211,10 +214,50 @@ def check_macos_coremedia_param_sets(td: str) -> None:
         fh.write(
             '#include <CoreFoundation/CoreFoundation.h>\n'
             '#include <CoreMedia/CoreMedia.h>\n'
+            '#include <CoreVideo/CoreVideo.h>\n'
+            '#include <VideoToolbox/VideoToolbox.h>\n'
             '#include <stdint.h>\n'
             '#include <stdio.h>\n'
             '#include <string.h>\n'
             '#include "ZizhanVpuServiceProto.h"\n\n'
+            "typedef struct {\n"
+            "    int is_hevc;\n"
+            "    uint32_t count;\n"
+            "    uint32_t fail;\n"
+            "} CmVtSwCtx;\n\n"
+            "static void cm_sw_cb(void *refcon, void *frame_ref, OSStatus status, VTDecodeInfoFlags flags,\n"
+            "                     CVImageBufferRef img, CMTime pts, CMTime dur) {\n"
+            "    (void)flags; (void)pts; (void)dur;\n"
+            "    CmVtSwCtx *ctx = (CmVtSwCtx *)refcon;\n"
+            "    const uintptr_t idx = (uintptr_t)frame_ref;\n"
+            "    if (status != noErr || !img) { ctx->fail++; return; }\n"
+            "    CVPixelBufferRef pb = (CVPixelBufferRef)img;\n"
+            "    if (CVPixelBufferGetWidthOfPlane(pb, 0u) != 1920u ||\n"
+            "        CVPixelBufferGetHeightOfPlane(pb, 0u) != 1080u) { ctx->fail++; return; }\n"
+            "    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {\n"
+            "        ctx->fail++; return;\n"
+            "    }\n"
+            "    const uint8_t *yb = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0u);\n"
+            "    const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0u);\n"
+            "    const uint8_t *uvb = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1u);\n"
+            "    const size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1u);\n"
+            "    const ZizhanVpu1080pFrameVec *e = ctx->is_hevc\n"
+            "        ? &kZizhanVpuHevc_1080pVecs[idx % 4u]\n"
+            "        : &kZizhanVpuH264_1080pVecs[idx % 4u];\n"
+            "    const int ok =\n"
+            "        (yb[64u * ys + 64u] == e->tl_y) &&\n"
+            "        (uvb[32u * uvs + 64u] == e->tl_u) &&\n"
+            "        (uvb[32u * uvs + 65u] == e->tl_v) &&\n"
+            "        (yb[540u * ys + 960u] == e->mid_y) &&\n"
+            "        (uvb[270u * uvs + 960u] == e->mid_u) &&\n"
+            "        (uvb[270u * uvs + 961u] == e->mid_v) &&\n"
+            "        (yb[1016u * ys + 1856u] == e->br_y) &&\n"
+            "        (uvb[508u * uvs + 1856u] == e->br_u) &&\n"
+            "        (uvb[508u * uvs + 1857u] == e->br_v);\n"
+            "    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);\n"
+            "    if (!ok) { ctx->fail++; return; }\n"
+            "    ctx->count++;\n"
+            "}\n\n"
             "int main(void) {\n"
             f"    {sps_m.group(1)}\n"
             f"    {pps_m.group(1)}\n"
@@ -292,7 +335,81 @@ def check_macos_coremedia_param_sets(td: str) -> None:
             "            return 1;\n"
             "        }\n"
             "    }\n"
-            '    puts("PASS CoreMedia parameter-set verification (3840x2160 H264 + 128x128 H264/HEVC)");\n'
+            "    /* 5. VPU-04: 1920x1080 H.264 & HEVC CoreMedia + VideoToolbox SW reference pixel check */\n"
+            "    {\n"
+            "        const uint8_t *h_ptrs[2] = {kZizhanVpu1080pAvcC + 8u, kZizhanVpu1080pAvcC + 35u};\n"
+            "        const size_t h_sizes[2] = {24u, 5u};\n"
+            "        CMVideoFormatDescriptionRef h_fmt = NULL;\n"
+            "        OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(\n"
+            "            kCFAllocatorDefault, 2u, h_ptrs, h_sizes, 4, &h_fmt);\n"
+            "        if (st != noErr || !h_fmt) { return 1; }\n"
+            "        CMVideoDimensions hd = CMVideoFormatDescriptionGetDimensions(h_fmt);\n"
+            "        if (hd.width != 1920 || hd.height != 1080) { return 1; }\n"
+            "        const uint8_t *e_ptrs[3] = {\n"
+            "            kZizhanVpu1080pHvcC + 28u, kZizhanVpu1080pHvcC + 57u, kZizhanVpu1080pHvcC + 103u\n"
+            "        };\n"
+            "        const size_t e_sizes[3] = {24u, 41u, 6u};\n"
+            "        CMVideoFormatDescriptionRef e_fmt = NULL;\n"
+            "        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(\n"
+            "            kCFAllocatorDefault, 3u, e_ptrs, e_sizes, 4, NULL, &e_fmt);\n"
+            "        if (st != noErr || !e_fmt) { return 1; }\n"
+            "        CMVideoDimensions ed = CMVideoFormatDescriptionGetDimensions(e_fmt);\n"
+            "        if (ed.width != 1920 || ed.height != 1080) { return 1; }\n"
+            "        const void *sk[1] = {kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder};\n"
+            "        const void *sv[1] = {kCFBooleanFalse};\n"
+            "        CFDictionaryRef sw_spec = CFDictionaryCreate(\n"
+            "            kCFAllocatorDefault, sk, sv, 1,\n"
+            "            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);\n"
+            "        const int32_t pf = (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;\n"
+            "        CFNumberRef n_pf = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pf);\n"
+            "        const void *ak[1] = {kCVPixelBufferPixelFormatTypeKey};\n"
+            "        const void *av[1] = {n_pf};\n"
+            "        CFDictionaryRef dest = CFDictionaryCreate(\n"
+            "            kCFAllocatorDefault, ak, av, 1,\n"
+            "            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);\n"
+            "        for (int is_hevc = 0; is_hevc <= 1; ++is_hevc) {\n"
+            "            CMVideoFormatDescriptionRef cur_fmt = is_hevc ? e_fmt : h_fmt;\n"
+            "            CmVtSwCtx cb_ctx = {is_hevc, 0u, 0u};\n"
+            "            VTDecompressionOutputCallbackRecord rec = {cm_sw_cb, &cb_ctx};\n"
+            "            VTDecompressionSessionRef sess = NULL;\n"
+            "            if (VTDecompressionSessionCreate(\n"
+            "                    kCFAllocatorDefault, cur_fmt, sw_spec, dest, &rec, &sess) != noErr) {\n"
+            "                return 1;\n"
+            "            }\n"
+            "            for (uint32_t f = 0u; f < 8u; ++f) {\n"
+            "                const ZizhanVpu1080pFrameVec *v = is_hevc\n"
+            "                    ? &kZizhanVpuHevc_1080pVecs[f % 4u]\n"
+            "                    : &kZizhanVpuH264_1080pVecs[f % 4u];\n"
+            "                CMBlockBufferRef bb = NULL;\n"
+            "                CMSampleBufferRef sb = NULL;\n"
+            "                size_t sz = v->sample_bytes;\n"
+            "                if (CMBlockBufferCreateWithMemoryBlock(\n"
+            "                        kCFAllocatorDefault, (void *)(uintptr_t)v->sample, sz,\n"
+            "                        kCFAllocatorNull, NULL, 0u, sz, 0u, &bb) != noErr) { return 1; }\n"
+            "                CMSampleTimingInfo ti = {\n"
+            "                    CMTimeMake(1, 30), CMTimeMake((int64_t)f * 1000LL, 30000), kCMTimeInvalid\n"
+            "                };\n"
+            "                if (CMSampleBufferCreateReady(\n"
+            "                        kCFAllocatorDefault, bb, cur_fmt, 1, 1, &ti, 1, &sz, &sb) != noErr) {\n"
+            "                    return 1;\n"
+            "                }\n"
+            "                if (VTDecompressionSessionDecodeFrame(\n"
+            "                        sess, sb, 0u, (void *)(uintptr_t)f, NULL) != noErr) { return 1; }\n"
+            "                CFRelease(sb);\n"
+            "                CFRelease(bb);\n"
+            "            }\n"
+            "            VTDecompressionSessionWaitForAsynchronousFrames(sess);\n"
+            "            VTDecompressionSessionInvalidate(sess);\n"
+            "            CFRelease(sess);\n"
+            "            if (cb_ctx.fail != 0u || cb_ctx.count != 8u) { return 1; }\n"
+            "        }\n"
+            "        CFRelease(dest);\n"
+            "        CFRelease(n_pf);\n"
+            "        CFRelease(sw_spec);\n"
+            "        CFRelease(e_fmt);\n"
+            "        CFRelease(h_fmt);\n"
+            "    }\n"
+            '    puts("PASS CoreMedia parameter-set verification (3840x2160 + 128x128 + 1920x1080 VT SW)");\n'
             "    return 0;\n"
             "}\n"
         )
@@ -304,6 +421,8 @@ def check_macos_coremedia_param_sets(td: str) -> None:
             f"-I{PONG_POWER_DIR}",
             "-framework", "CoreFoundation",
             "-framework", "CoreMedia",
+            "-framework", "CoreVideo",
+            "-framework", "VideoToolbox",
             cm_src, "-o", cm_bin,
         ]
     )

@@ -51,20 +51,21 @@ class AppleVideoToolboxParavirtualizationUserClient;
 
 namespace {
 
-constexpr uint32_t kMaxClientSessions     = 4u;
-constexpr uint32_t kMaxRegisteredUuids    = 16u;
+constexpr uint32_t kMaxClientSessions     = 8u;
+constexpr uint32_t kMaxRegisteredUuids    = 32u;
 constexpr uint32_t kMaxActiveClients      = 16u;
 constexpr uint32_t kTargetZcPrefetch      = 4u;
 constexpr uint32_t kMaxWorkQueueDepth     = 64u;
 constexpr uint32_t kMaxPendingOutMsgs     = 128u;
 constexpr size_t   kReplyScratchBytes     = ZIZHAN_VTPV_MAX_HOST_MSG_BYTES;
-constexpr size_t   kPlistScratchBytes     = 2048u;
+constexpr size_t   kPlistScratchBytes     = 4096u;
 constexpr uint32_t kGuestReplyTimeoutMs   = 1500u;
 constexpr uint32_t kVtWorkKindSleepPreempt = 0x534c5050u; /* 'SLPP' internal worker wakeup */
 
 static AppleVideoToolboxParavirtualizationDriver *gVtDriverInstance = nullptr;
 static IOLock *gVtClientsLock = nullptr;
 static AppleVideoToolboxParavirtualizationUserClient *gVtClients[kMaxActiveClients] = {};
+static volatile uint64_t gNextGlobalHostReqId = 1ULL;
 
 static bool boardIsZizhanVt() {
     IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/pong-touch", gIODTPlane);
@@ -518,8 +519,11 @@ public:
         if (outStopping) {
             *outStopping = s->stopping ? 1 : 0;
         }
-        const uint64_t reqId = s->nextHostReqId++;
         IOLockUnlock(s->lock);
+        uint64_t reqId = __atomic_fetch_add(&gNextGlobalHostReqId, 1ULL, __ATOMIC_RELAXED);
+        if (reqId == 0ULL) {
+            reqId = __atomic_fetch_add(&gNextGlobalHostReqId, 1ULL, __ATOMIC_RELAXED);
+        }
         return reqId;
     }
 

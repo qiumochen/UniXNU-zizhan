@@ -1543,12 +1543,53 @@ extern "C" int pong_scanout_frame(IOMemoryDescriptor *source,size_t offset,uint3
 /* Zero-copy frame, gate held: the GPU work CoreAnimation submitted for it is at most the ring's newest fence; wait for that,
  * flip the pipes to the slot, wait for the latch (so the frame is on screen when show() returns and CoreAnimation may draw into
  * its other canvas), then account for it like a copied frame through finish() with a frame that is already done. */
+extern "C" boolean_t ml_get_interrupts_enabled(void);
+extern "C" boolean_t ml_at_interrupt_context(void);
+extern "C" int get_preemption_level(void);
+extern "C" int pong_adreno_wait_fence_kern(uint32_t fence_mode,uint32_t swap_fence,
+    uint32_t timeout_us,int force_spin,uint32_t *target_out,uint32_t *latest_out,uint32_t *retired_out);
+static uint32_t zcSpin = 0;
+static uint32_t zcLatchWaitEvent = 0;
+static void zcWaitDbLatched(uint32_t timeout_us, int force_spin)
+{
+    if (dbLatched()) {
+        return;
+    }
+    const uint64_t start = mach_absolute_time();
+    if (force_spin || !ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level() != 0) {
+        const unsigned maxPolls = (timeout_us + 99u) / 100u;
+        for (unsigned k = 0; k < maxPolls && !dbLatched(); ++k) {
+            IODelay(100);
+        }
+        return;
+    }
+    for (unsigned fast = 0; fast < 3u; ++fast) {
+        IODelay(25);
+        if (dbLatched()) {
+            return;
+        }
+    }
+    while (!dbLatched()) {
+        const uint64_t elapsed_us = us(mach_absolute_time() - start);
+        if (elapsed_us >= timeout_us) {
+            break;
+        }
+        const uint64_t rem_us = timeout_us - elapsed_us;
+        const uint32_t slice_us = rem_us < 350ull ? static_cast<uint32_t>(rem_us) : 350u;
+        assert_wait_timeout(reinterpret_cast<event_t>(&zcLatchWaitEvent), THREAD_UNINT, slice_us, kMicrosecondScale);
+        if (dbLatched()) {
+            thread_wakeup(reinterpret_cast<event_t>(&zcLatchWaitEvent));
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
 static int zcFlip(int zi,uint32_t stride)
 {
     const uint64_t z0=mach_absolute_time();
     if (!zcArgsParsed) {
         (void)PE_parse_boot_argn("pong_zc_async", &zcAsync, sizeof(zcAsync));
         (void)PE_parse_boot_argn("pong_zc_fence_mode", &zcFenceMode, sizeof(zcFenceMode));
+        (void)PE_parse_boot_argn("pong_zc_spin", &zcSpin, sizeof(zcSpin));
         zcArgsParsed = true;
     }
     const uint32_t swapFence = zcFence;
@@ -1558,20 +1599,9 @@ static int zcFlip(int zi,uint32_t stride)
     if (zi == dbShown) {
         ++zcInPlace;   /* CoreAnimation drew into the canvas on screen: that frame tore */
     }
-    uint32_t submitted = 0, retired = 0, target = 0;
+    uint32_t latest = 0, retired = 0, target = 0;
     const uint64_t f0 = mach_absolute_time();
-    if (pong_gpu_fences(&submitted, &retired)) {
-        target = zizhan_zc_fence::initial_target(zcFenceMode, swapFence, submitted);
-        unsigned k = 0;
-        uint32_t latest = submitted;
-        while (zizhan_zc_fence::needs_wait(target, retired) && k < 500) {
-            IODelay(100);
-            ++k;
-            if (!pong_gpu_fences(&latest, &retired)) {
-                break;
-            }
-            target = zizhan_zc_fence::poll_target(zcFenceMode, target, latest);
-        }
+    if (pong_adreno_wait_fence_kern(zcFenceMode, swapFence, 50000u, zcSpin ? 1 : 0, &target, &latest, &retired)) {
         if (int32_t(latest - target) > 0) {
             ++zcChasedSaved;
         }
@@ -1598,21 +1628,35 @@ static int zcFlip(int zi,uint32_t stride)
     } else {
         if(zi!=dbFlipped && zi!=dbShown) {
             if(dbFlipped>=0) {   /* keep flips in order (async: this is where the presenter waits for the TE now) */
-                const uint64_t o0=mach_absolute_time();unsigned k=0;while(k<200 && !dbLatched()){IODelay(100);++k;}
-                if(dbLatched())zcLatchedTo(pong_zc_flipped_tag);
-                dbSettle();if(zcAsync)lw=us(mach_absolute_time()-o0);
+                const uint64_t o0=mach_absolute_time();
+                zcWaitDbLatched(20000u, zcSpin ? 1 : 0);
+                if(dbLatched()) {
+                    zcLatchedTo(pong_zc_flipped_tag);
+                }
+                dbSettle();
+                if(zcAsync) {
+                    lw=us(mach_absolute_time()-o0);
+                }
             }
             dbFlip(zi);
         }
         publishCover(zi, stride);
         shotCapture(db[zi].phys,stride);
         pong_zc_flipped_tag=zcTag;   /* after the CTL_FLUSH write (dbFlip ends in a dsb) */
-        const uint64_t l0=mach_absolute_time();unsigned k=0;tMapped=l0;   /* GT c: entry, flip written, latched (async: returned) */
+        const uint64_t l0=mach_absolute_time();tMapped=l0;   /* GT c: entry, flip written, latched (async: returned) */
         if(!zcAsync) {
-            while(k<200 && !dbLatched()){IODelay(100);++k;}   /* <= 20 ms, about one 120 Hz frame plus slack */
-            lw=us(mach_absolute_time()-l0);if(!dbLatched())++zcLatchTimeouts;else zcLatchedTo(zcTag);
+            zcWaitDbLatched(20000u, zcSpin ? 1 : 0);   /* <= 20 ms, about one 120 Hz frame plus slack */
+            lw=us(mach_absolute_time()-l0);
+            if(!dbLatched()) {
+                ++zcLatchTimeouts;
+            } else {
+                zcLatchedTo(zcTag);
+            }
         }
-        zcLatchUs+=lw;if(lw>zcLatchMaxUs)zcLatchMaxUs=lw;
+        zcLatchUs+=lw;
+        if(lw>zcLatchMaxUs) {
+            zcLatchMaxUs=lw;
+        }
         dbSettle();
     }
     if(zcFrames<=4) {

@@ -63,11 +63,13 @@ uint8_t *arenaVa; uint64_t tablePa,msiPa; uint64_t cbOffset;
 uint32_t idleMs=5;   // zizhan_wifi_idle_ms (POWER-06)
 uint32_t raiseMs=100;  // zizhan_wifi_raise_ms (POWER-06): emulated interrupt fallback period (default 100; 1 = the old every-ms raise); MSIs raise at once
 uint32_t psMode=2;   // zizhan_wifi_ps (POWER-06): daily default 2 = power save while the display is off; 0 disables
+uint32_t legacyStep=0; // zizhan_wifi_legacy_step=1 restores unconditional per-step lx_irq_raise_all() + IOSleep(1)
 volatile int gWifiSystemAsleep=0;
 volatile int gWifiQuiesced=0;
 volatile int gWifiWorkerLoopActive=0;
 volatile uint64_t gWifiWakeBoostUntil=0;
 PongWifiMsiGuard msiGuard{};
+PongWifiIrqGate irqGate{};
 extern "C" int zizhan_display_power_state(void);
 extern "C" int nw_wifi_set_ps(int on);
 extern "C" void nw_wifi_mhi_state(char *out,int n);
@@ -75,6 +77,7 @@ extern "C" volatile int zizhan_wifi_chip_up;   /* ArmDTPlatform/ZizhanBtProbe.h:
 unsigned pcieCap,msiCap; volatile uint32_t stopped,wake; bool dmaOwned,hostMmioReady;
 uint64_t initDeadline;
 uint64_t now() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000000;}
+uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
 bool progressDiagnostic;
 void progress(unsigned phase) {if(progressDiagnostic){pong_wifi_progress[0]=phase;pong_wifi_progress[1]=now();pong_wifi_progress[2]++;}}
 void log(int level,const char *s) {if(level<7)IOLog("PongWifi[%d]: %s\n",level,s);}
@@ -660,6 +663,7 @@ void worker(void *,wait_result_t) {
  // must not be lost while the board is still waiting for its hardware MAC.
  if(!pong_wifi_net_prepare()){fail("network event setup failed");goto done;}
  pong_wifi_msi_init(&msiGuard);
+ pong_wifi_irq_gate_init(&irqGate);
  dbi.w(MsiEnable,0);dbi.w(MsiMask,~0u);dbi.w(MsiStatus,~0u);
  dbi.w(MsiAddressLo,unsigned(Iova+0x40));dbi.w(MsiAddressHi,unsigned((Iova+0x40)>>32));
  parf.w(0x22c,0);parf.w(0x228,ParfMsi0);
@@ -679,17 +683,21 @@ void worker(void *,wait_result_t) {
  PE_parse_boot_argn("zizhan_wifi_aspm",&aspmMode,sizeof aspmMode);
  PE_parse_boot_argn("zizhan_wifi_ps",&psMode,sizeof psMode);
  if(PE_parse_boot_argn("zizhan_wifi_raise_ms",&raiseMs,sizeof raiseMs)&&(raiseMs<1||raiseMs>1000)) {raiseMs=100;}
- IOLog("PongWifi: interrupt fallback %u ms\n",raiseMs);
+ PE_parse_boot_argn("zizhan_wifi_legacy_step",&legacyStep,sizeof legacyStep);
+ IOLog("PongWifi: interrupt fallback %u ms (legacy_step=%u)\n",raiseMs,legacyStep);
  __atomic_store_n(&gWifiWorkerLoopActive,1,__ATOMIC_RELEASE);
  {bool net=false,irqSeen=false;int psShown=-1;uint64_t diagnosticsAt=0;
+  PongWifiBusyBudget busyBudget{};
   for(;;) {
    if(__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0) {
+    pong_wifi_busy_reset(&busyBudget);
     if(net&&psShown!=1) {
      psShown=1;
      (void)nw_wifi_set_ps(1);
     }
     for(unsigned drain=0;drain<8u;++drain) {
      poll();
+     pong11_lx_irq_raise_all();
      if(!nw_wifi_step()) {
       break;
      }
@@ -721,7 +729,11 @@ void worker(void *,wait_result_t) {
           __atomic_load_n(&msiGuard.strikes,__ATOMIC_RELAXED),unsigned(PONG_WIFI_FALLBACK_IDLE_MS),unsigned(PONG_WIFI_FALLBACK_RAISE_MS));
    }
    if(!irqSeen&&__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED)){irqSeen=true;log(6,"QCA6490 MSI delivered by GIC");}
-   progress(1);poll();progress(2);int busy=nw_wifi_step();progress(3);nw_wifi_status st={};nw_wifi_status_get(&st);progress(4);
+   progress(1);poll();progress(2);
+   if(legacyStep) {
+    pong11_lx_irq_raise_all();
+   }
+   int busy=nw_wifi_step();progress(3);nw_wifi_status st={};nw_wifi_status_get(&st);progress(4);
    if(!net&&st.channels&&st.state!=NW_STA_OFF&&nw_wifi_stats.stage>=4&&!nw_wifi_stats.last_err){bool valid=false;for(unsigned i=0;i<6;i++) {valid|=st.mac[i]!=0;}if(valid&&!(st.mac[0]&1)){initDeadline=0;net=true;
      auto chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(chosen){chosen->setProperty("mac-address-wifi0",st.mac,6);chosen->release();}
      void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!handle) {goto done;}
@@ -751,18 +763,25 @@ void worker(void *,wait_result_t) {
    }
    progress(7);
    if(busy) {
-    IOSleep(1);
-   } else if(!__atomic_exchange_n(&wake,0,__ATOMIC_ACQ_REL)) {
-    const uint32_t effIdle=pong_wifi_effective_idle_ms(
-        idleMs,
-        zizhan_display_power_state()==0?1:0,
-        pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
-        __atomic_load_n(&msiGuard.masked,__ATOMIC_ACQUIRE)!=0u?1:0);
-    assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)),THREAD_UNINT,effIdle,kMillisecondScale);
-    // A signal that landed between the exchange and assert_wait is not lost: wake ourselves, so the block returns at once.
-    if(__atomic_load_n(&wake,__ATOMIC_ACQUIRE)){thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)));}
-    thread_block(THREAD_CONTINUE_NULL);
-    __atomic_store_n(&wake,0,__ATOMIC_RELEASE);
+    if(pong_wifi_busy_should_yield(&busyBudget,busy,nowUs(),legacyStep?1:0)) {
+     IOSleep(1);
+    }
+   } else {
+    pong_wifi_busy_reset(&busyBudget);
+    if(!__atomic_exchange_n(&wake,0,__ATOMIC_ACQ_REL)) {
+     const int unassocIdle=(net && (st.state==NW_STA_OFF || st.state==NW_STA_IDLE))?1:0;
+     const uint32_t effIdle=pong_wifi_effective_idle_ms_state(
+         idleMs,
+         zizhan_display_power_state()==0?1:0,
+         pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
+         __atomic_load_n(&msiGuard.masked,__ATOMIC_ACQUIRE)!=0u?1:0,
+         unassocIdle);
+     assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)),THREAD_UNINT,effIdle,kMillisecondScale);
+     // A signal that landed between the exchange and assert_wait is not lost: wake ourselves, so the block returns at once.
+     if(__atomic_load_n(&wake,__ATOMIC_ACQUIRE)){thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)));}
+     thread_block(THREAD_CONTINUE_NULL);
+     __atomic_store_n(&wake,0,__ATOMIC_RELEASE);
+    }
    }
   }}
  done:
@@ -782,18 +801,29 @@ extern "C" bool pong_wifi_test_reconnect(void) {
  return __atomic_compare_exchange_n(&testReconnectState,&ready,2,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
 }
 extern "C" void pong_wifi_wake(void) {signalWorker();}
-// POWER-06: the shared dispatcher (lx_rt_pong.c) asks before marking every interrupt pending: at once after a real MSI, otherwise
-// once per zizhan_wifi_raise_ms, so idle passes stop reading the device's MHI registers over PCIe.
+// POWER-06 / P0-1: the shared dispatcher (lx_rt_pong.c) asks before marking every interrupt pending: at once after a real GIC MSI
+// or a latched local RC DesignWare DBI MsiStatus (0x830, W1C without crossing PCIe), otherwise once per zizhan_wifi_raise_ms,
+// so idle passes stop reading the device's MHI registers over PCIe and keep ASPM L1 intact.
 extern "C" int pong_wifi_irq_due(uint64_t t) {
- static uint64_t last;static uint32_t seen;
- const uint32_t arrived=__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED);
+ const uint32_t arrived=__atomic_load_n(&msiArrivals,__ATOMIC_ACQUIRE);
+ const int loopActive=__atomic_load_n(&gWifiWorkerLoopActive,__ATOMIC_ACQUIRE);
+ const int sysAsleep=__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE);
  const uint32_t effRaise=pong_wifi_effective_raise_ms(
      raiseMs,
      zizhan_display_power_state()==0?1:0,
      pong_wifi_in_wake_boost(t,__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
      __atomic_load_n(&msiGuard.masked,__ATOMIC_ACQUIRE)!=0u?1:0);
- if(arrived!=seen||t-last>=effRaise){seen=arrived;last=t;return 1;}
- return 0;
+ uint32_t dbiPending=0u;
+ if(loopActive && !sysAsleep && arrived==0u && hostMmioReady && dbi.v) {
+  dbiPending=dbi.r(MsiStatus);
+ }
+ uint32_t w1c=0u;
+ const int force=(legacyStep!=0u || !loopActive || sysAsleep!=0)?1:0;
+ const int due=pong_wifi_irq_gate_due(&irqGate,t,arrived,dbiPending,effRaise,force,&w1c);
+ if(w1c!=0u && hostMmioReady && dbi.v) {
+  dbi.w(MsiStatus,w1c);
+ }
+ return due;
 }
 // POWER-06: 802.11 station power save (build-pong-ath11k.py patches the shared nw_sta). zizhan_wifi_ps=1 always, =2 (default) while
 // the display is off (the worker follows the display and calls nw_wifi_set_ps); the wanted state at each link-up comes from here.

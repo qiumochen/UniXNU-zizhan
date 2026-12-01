@@ -1,4 +1,5 @@
-#include "ZizhanThermalPolicy.h"
+#define ZIZHAN_THERMAL_HOST_TEST 1
+#include "ZizhanThermalService.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -486,6 +487,41 @@ static void test_load_gate(void){
  CHECK(zizhan_thermal_load_gate(1,1,90700,120000000ull)==ZizhanThermalLoadGiveUp,"load gate gives up at 120 s");
  CHECK(zizhan_thermal_load_gate(1,1,40000,120000000ull)==ZizhanThermalLoadGiveUp,"load gate deadline wins");
 }
+
+static void test_sample_log_gate(void){
+ /* First 3 initial samples always log */
+ for(uint32_t s=1u;s<=ZizhanThermalSampleLogInit;++s){
+  CHECK(zizhan_thermal_should_log_sample(s,ZizhanThermalFresh,ZizhanThermalFresh,0,0,0,0,1,1,1,42000,1,39000,0)==1,
+        "sample log: initial boot samples logged");
+ }
+ /* Steady cool samples >= 4 suppressed (0 Hz steady IOLog spam) */
+ CHECK(zizhan_thermal_should_log_sample(4u,ZizhanThermalFresh,ZizhanThermalFresh,0,0,0,0,1,1,1,44000,1,40000,0)==0,
+       "sample log: steady cool sample suppressed");
+ CHECK(zizhan_thermal_should_log_sample(50u,ZizhanThermalFresh,ZizhanThermalFresh,0,0,0,0,1,1,1,74999,1,74999,0)==0,
+       "sample log: 74.999 C below hot warning suppressed");
+ /* Cap level changes log immediately */
+ CHECK(zizhan_thermal_should_log_sample(10u,ZizhanThermalFresh,ZizhanThermalFresh,4,0,0,0,1,1,1,55000,1,40000,0)==1,
+       "sample log: CPU cap step logged");
+ CHECK(zizhan_thermal_should_log_sample(11u,ZizhanThermalFresh,ZizhanThermalFresh,4,4,4,0,1,1,1,55000,1,60000,0)==1,
+       "sample log: GPU cap step logged");
+ CHECK(zizhan_thermal_should_log_sample(12u,ZizhanThermalFresh,ZizhanThermalFresh,3,4,4,4,1,1,1,42000,1,40000,0)==1,
+       "sample log: release step logged");
+ /* Status or completeness transitions log immediately */
+ CHECK(zizhan_thermal_should_log_sample(15u,ZizhanThermalStale,ZizhanThermalFresh,0,0,0,0,1,1,1,42000,1,40000,0)==1,
+       "sample log: fresh->stale transition logged");
+ CHECK(zizhan_thermal_should_log_sample(16u,ZizhanThermalFresh,ZizhanThermalFresh,0,0,0,0,0,1,1,42000,1,40000,0)==1,
+       "sample log: complete->incomplete transition logged");
+ /* High temperature warning >= 75 C logs only when group has valid reading */
+ CHECK(zizhan_thermal_should_log_sample(20u,ZizhanThermalFresh,ZizhanThermalFresh,0,0,0,0,1,1,1,75000,1,40000,0)==1,
+       "sample log: CPU >= 75 C warning logged");
+ CHECK(zizhan_thermal_should_log_sample(21u,ZizhanThermalFresh,ZizhanThermalFresh,0,0,0,0,1,1,1,42000,1,75000,0)==1,
+       "sample log: GPU >= 75 C warning logged");
+ CHECK(zizhan_thermal_should_log_sample(22u,ZizhanThermalFresh,ZizhanThermalFresh,0,0,0,0,1,1,0,90000,1,40000,0)==0,
+       "sample log: invalid cpu_any=0 does not false-trigger");
+ /* zizhan_thermal_verbose=1 restores every-sample logging */
+ CHECK(zizhan_thermal_should_log_sample(25u,ZizhanThermalFresh,ZizhanThermalFresh,0,0,0,0,1,1,1,42000,1,40000,1u)==1,
+       "sample log: verbose=1 logs every sample");
+}
 int main(void){
  test_mapping();
  test_normal();
@@ -519,6 +555,7 @@ int main(void){
  test_load_zero_and_no_reading();
  test_load_hot_boundary();
  test_load_gate();
+ test_sample_log_gate();
  printf("%s: %d failure(s)\n",failures?"FAIL":"PASS",failures);
  return failures?1:0;
 }

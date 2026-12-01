@@ -143,11 +143,45 @@ static void test_gpu04_slot_deferred_free(void)
     assert(used[0] == 0u && pending[0] == 0u && used[1] == 0u && pending[1] == 0u);
 }
 
+static void test_perf02a_p05_dcvs_wake_and_floor_sleep(void)
+{
+    /* 1. Display-on idle at floor relaxes DCVS poll to 80 ms (12.5 Hz); active or above-floor stays 16 ms */
+    assert(zizhan_gpu_dcvs_sleep_ms(0, 1, 1u, 1u, 1u, 2u) == ZIZHAN_GPU_DCVS_POLL_ON_FLOOR_MS);
+    assert(ZIZHAN_GPU_DCVS_POLL_ON_FLOOR_MS == 80u);
+    assert(zizhan_gpu_dcvs_sleep_ms(0, 1, 0u, 1u, 1u, 2u) == 80u);
+    assert(zizhan_gpu_dcvs_sleep_ms(0, 1, 5u, 1u, 1u, 2u) == ZIZHAN_GPU_DCVS_POLL_ACTIVE_MS);
+    assert(zizhan_gpu_dcvs_sleep_ms(0, 0, 1u, 1u, 1u, 2u) == 16u);
+    /* Screen-off zero-bus preserves 64 ms (x4 = 256 ms) deep-sleep safe cadence */
+    assert(zizhan_gpu_dcvs_sleep_ms(1, 1, 1u, 1u, 1u, 0u) == ZIZHAN_GPU_DCVS_POLL_OFF_IDLE_MS);
+    /* Screen-off while bus has not yet dropped to 0 stays 16 ms until zero-bus reached */
+    assert(zizhan_gpu_dcvs_sleep_ms(1, 1, 1u, 1u, 1u, 2u) == 16u);
+
+    /* 2. Wake-boost gate suppresses 3% background micro-submit escalation (< 500 us non-touch -> 0) */
+    assert(zizhan_gpu_dcvs_wake_target_mhz(0u, 0, 0, 100000ull, 305u, 220u) == 0u);
+    assert(zizhan_gpu_dcvs_wake_target_mhz(0u, 0, 0, ZIZHAN_GPU_DCVS_MICRO_BUSY_NS - 1ull, 645u, 220u) == 0u);
+
+    /* 0.5..1.5 ms non-touch wake caps at 439 MHz (level 5) instead of ratcheting to 645..900 MHz */
+    assert(zizhan_gpu_dcvs_wake_target_mhz(0u, 0, 0, ZIZHAN_GPU_DCVS_MICRO_BUSY_NS, 305u, 220u) ==
+           ZIZHAN_GPU_DCVS_LIGHT_WAKE_MHZ);
+    assert(zizhan_gpu_dcvs_wake_target_mhz(0u, 0, 0, ZIZHAN_GPU_DCVS_HEAVY_BUSY_NS - 1ull, 491u, 220u) ==
+           ZIZHAN_GPU_DCVS_LIGHT_WAKE_MHZ);
+
+    /* >= 1.5 ms heavy render or touch boost gets full >= 578 MHz doubling immediately */
+    assert(zizhan_gpu_dcvs_wake_target_mhz(0u, 0, 0, ZIZHAN_GPU_DCVS_HEAVY_BUSY_NS, 305u, 220u) == 610u);
+    assert(zizhan_gpu_dcvs_wake_target_mhz(0u, 0, 0, 2000000ull, 220u, 220u) == ZIZHAN_GPU_DCVS_HEAVY_WAKE_MIN_MHZ);
+    assert(zizhan_gpu_dcvs_wake_target_mhz(0u, 0, 1, 80000ull, 305u, 220u) == 610u);
+
+    /* Explicit pong_gpu_dcvs_wake_mhz and pong_gpu_dcvs_legacy_wake=1 overrides */
+    assert(zizhan_gpu_dcvs_wake_target_mhz(525u, 0, 0, 100000ull, 305u, 220u) == 525u);
+    assert(zizhan_gpu_dcvs_wake_target_mhz(0u, 1, 0, 100000ull, 305u, 220u) == 610u);
+}
+
 int main(void)
 {
     test_gpu02_seqlock();
     test_gpu03_dcvs_bus_policy();
     test_gpu04_slot_deferred_free();
-    puts("PASS: cover seqlock, GPU DCVS zero-bus guard, and deferred canvas slot release verified");
+    test_perf02a_p05_dcvs_wake_and_floor_sleep();
+    puts("PASS: cover seqlock, GPU DCVS zero-bus/wake-boost/80ms-floor policy, and deferred canvas slot release verified");
     return 0;
 }

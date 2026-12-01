@@ -19,7 +19,7 @@
    - **陷阱 3 —— `IOSharedDataQueue` 单包 `16 KiB` 上限与 `'Eemt'` 多分片续传 + `'fdsc'`/`'sary'` 小端结构体格式**：`22H374` 的 `IODataQueueDequeue` 缓冲硬上限为 `0x4000`（`16,384 B`），而 1080p IDR 帧编码输出常达 `30..250 KiB`。反汇编 `_vtParavirtualizationGuestDecodeMessage`（`0x192b1c56c`）与 `_vtParavirtualizationSendMessageWithContinuations`（`0x192b1c6ac`）证实，宿主必须使用 `flags = 0x12`（`HOST_REQUEST | CONTINUATION`）将 `',sbf'` 拆分为多个 `<= 16,384 B` 的独立顶层 `'vtpv'` 包，最后一包置 `flags = 0x02`；且 `'sbuf'` 内首帧格式描述子原子名严格为 **`'fdsc'`（`0x66647363`，非 `'sfds'`）**，叶子内存块（`'mdia'`/`'vdim'`/`'codc'`/`'stia'`/`'ssiz'`/`'idxk'`）均为 **ARM64 小端**。
 3. **SM8475 `vpu20_4v.mbn` HFI Gen2 硬件编码真值清晰可控**
    - 反汇编 `vpu20_4v.mbn`（Xtensa LX7 ELF32）证实：`VenusHostDriver_CreateSession`（`0x75498`）原生支持 **`HFI_CODEC_ENCODE_AVC = 2`** 与 **`HFI_CODEC_ENCODE_HEVC = 4`**，完整包含 `venus_venc_c2_driver.c`（虚表 `0xf2840..0xf2878`、属性表 `0xf2880..0xf2b9c`），复用完全相同的 **`PAS 9`、`VIDEO_CC`（`MVS0`/`MVS0C`）、INTID `206`、APPS SMMU 双流 `SID 0x2180`（Non-Pixel）+ `SID 0x2187`（Pixel）及 `1500 ms` Step 10 两阶段自动下电状态机**。
-   - 1080p 单路硬编仅需 **`~48.19 MiB`（H.264）/ `~47.49 MiB`（HEVC）** 内核非连续 DMA 内存（不足 1080p HEVC 硬解 `~205 MiB` 的四分之一），加上最多 32 槽零拷贝 `MiniIOSurface` 输入映射（`~96 MiB`）合计 `~144 MiB`，完全容纳于现有单会话 **`384 MiB`（`0x18000000`）SMMU 子区间**内，无需改动全局页表页数（`600` 页）或全局映射跨度上限（`196,608` 段），天然支持 **`1 解码 + 1 编码` 1080p 全硬件零拷贝转码导出**。
+   - 1080p 单路硬编仅需 **`~48.43 MiB`（H.264）/ `~47.73 MiB`（HEVC）** 内核非连续 DMA 内存（不足 1080p HEVC 硬解 `~205 MiB` 的四分之一），加上最多 32 槽零拷贝 `MiniIOSurface` 输入映射（`~96 MiB`）合计 `~144.43 MiB`，完全容纳于现有单会话 **`384 MiB`（`0x18000000`）SMMU 子区间**内，无需改动全局页表页数（`600` 页）或全局映射跨度上限（`196,608` 段），天然支持 **`1 解码 + 1 编码` 1080p 全硬件零拷贝转码导出**。
 
 ---
 
@@ -194,15 +194,15 @@ sequenceDiagram
 | `PORT_NONE (0)` | `HFI_PROP_PIPE` (`0x0300010b`) | `U32 (1)` | `4`（SM8475 Iris2 4-pipe VPP） | `iris_platform_vpu2.c:166` |
 | `PORT_RAW (2)` | `HFI_PROP_COLOR_FORMAT` (`0x03000101`) | `U32_ENUM (9)` | `1` (`HFI_COLOR_FMT_NV12` 8-bit 线性双平面) | **必填 Bit 0** (`0x848fc`) |
 | `PORT_RAW (2)` | `HFI_PROP_RAW_RESOLUTION` (`0x03000178`) | `32_PACKED (0xa)` | `(width << 16) \| height` | **必填 Bit 1** (`0x86e08`) |
-| `PORT_RAW (2)` | `HFI_PROP_CROP_OFFSETS` (`0x03000105`) | `64_PACKED (0xd)` | `u32[0] = 0` (`left=0, top=0`), `u32[1] = ((align_w - width) << 16) \| (align_h - height)` | `0x836c1` 校验左上角必为 `0` |
+| `PORT_RAW (2)` | `HFI_PROP_CROP_OFFSETS` (`0x03000105`) | `64_PACKED (0xd)` | `u32[0] = 0` (`left=0, top=0`), `u32[1] = 0` (`right=0, bottom=0`；输入端按原始 `width x height` 无对齐填充裁切) | `0x836c1` & `msm_venc_input_set_prop` |
 | `PORT_RAW (2)` | `HFI_PROP_LINEAR_STRIDE_SCANLINE` (`0x03000104`) | `64_PACKED (0xd)` | `u32[0] = (align128(w) << 16) \| align32(h)`<br>`u32[1] = (align128(w) << 16) \| (align32(h) / 2)` | `iris_hfi_gen2_command.c:524` |
 | `PORT_RAW (2)` | `HFI_PROP_SIGNAL_COLOR_INFO` (`0x03000155`) | `32_PACKED (0xa)` | BT.709 / BT.601 + Video/Full Range 打包字（`'420f'` 置 `full_range=1`） | `iris_hfi_gen2_packet.c:79` |
 | `PORT_RAW (2)` | `HFI_PROP_BUFFER_HOST_MAX_COUNT` (`0x03000123`) | `U32 (1)` | `64` | `iris_hfi_gen2.c:555` |
 | `PORT_BITSTREAM (1)` | `HFI_PROP_BITSTREAM_RESOLUTION` (`0x03000103`) | `32_PACKED (0xa)` | `(align_w << 16) \| align_h`（H.264 按 `16` 对齐，HEVC 按 `32` 对齐） | **必填 Bit 1** (`0x8360b`, `iris_hfi_gen2_command.c:186`) |
-| `PORT_BITSTREAM (1)` | `HFI_PROP_CROP_OFFSETS` (`0x03000105`) | `64_PACKED (0xd)` | 同上：`u32[0] = 0`, `u32[1] = ((align_w - w) << 16) \| (align_h - h)` | **必填 Bit 2** (`0x848b4`) |
+| `PORT_BITSTREAM (1)` | `HFI_PROP_CROP_OFFSETS` (`0x03000105`) | `64_PACKED (0xd)` | `u32[0] = 0` (`left=0, top=0`), `u32[1] = ((align_w - w) << 16) \| (align_h - h)`（仅在 `PORT_BITSTREAM` 扣回 LCU/MB 对齐差值） | **必填 Bit 2** (`0x848b4`) |
 | `PORT_BITSTREAM (1)` | `HFI_PROP_FRAME_RATE` (`0x0300010c`) | `Q16 (8)` | `fps_int << 16`（默认 `30 << 16 = 0x001e0000`） | `iris_hfi_gen2_command.c:621` |
 | `PORT_BITSTREAM (1)` | `HFI_PROP_PROFILE` (`0x03000107`) | `U32_ENUM (9)` | H.264：`0=Baseline`, `1=ConstrainedBaseline`, `2=Main`, `4=High`；HEVC：`0=Main` | `iris_hfi_gen2.c:194..218` |
-| `PORT_BITSTREAM (1)` | `HFI_PROP_LEVEL` (`0x03000108`) | `U32_ENUM (9)` | H.264：`4=L2.0` .. `11=L4.0` .. `13=L4.2`（`0x82b72`）；HEVC：按分辨率自适应 `L3.1/L4.1` | `0x82b72..0x82d60` |
+| `PORT_BITSTREAM (1)` | `HFI_PROP_LEVEL` (`0x03000108`) | `U32_ENUM (9)` | H.264：`0=L1.0, 1=L1b, 2=L1.1, 3=L1.2, 4=L1.3, 5=L2.0` .. `11=L4.0` .. `13=L4.2`（`0x82b72`）；HEVC：按分辨率自适应 `L3.1/L4.1` | `0x82b72..0x82d60` |
 | `PORT_BITSTREAM (1)` | `HFI_PROP_TIER` (`0x03000109`) | `U32_ENUM (9)` | 仅 HEVC：`0 = Main Tier` / `1 = High Tier` | `iris_hfi_gen2_command.c:602` |
 | `PORT_BITSTREAM (1)` | `HFI_PROP_CABAC_SESSION` (`0x03000121`) | `U32_ENUM (9)` | 仅 H.264：Baseline/ConstrainedBaseline 填 `0`（CAVLC），Main/High 填 `1`（CABAC） | `iris_hfi_gen2.c:350` |
 | `PORT_BITSTREAM (1)` | `HFI_PROP_SEQ_HEADER_MODE` (`0x03000149`) | `U32_ENUM (9)` | **`4` (`HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME`)**：每个 IDR 同步帧前缀内联输出 VPS/SPS/PPS，确保 1 帧输入严格对应 1 帧输出 | `0x87b4d` & `iris_ctrls.c:658` |
@@ -220,28 +220,28 @@ sequenceDiagram
 经反汇编 `VenusVencCodecSetBuffer`（`0xb8c46..0xb93da`、跳转表 `0x5e30`、SMMU 域校验函数 `0xb3150` 及单块 DPB 切片函数 `0xba210 -> 0xb56e0`）并与 Linux 主线 `iris_vpu_buffer.c`（`iris_vpu_buf_size`，SM8475 VPU2 走 `size_vpss_line_buf` 分支）逐字节比对，编码会话内部缓冲及数据缓冲的 Bank 归属与尺寸如下：
 
 1. **SMMU Bank 与 HFI 类型精确映射（`venc_c2Start` @ `0x8482c..0x8484a` 强制校验 `[ctx+616]` 位 `0..4` 与位 `15:8`）**：
-   - **Bank 0（`SID 0x2180`，Non-Pixel，`0xb3150` 参数 `6/7`）**：
+   - **Bank 0（`SID 0x2180`，Non-Pixel，`0xb3150` 参数 `6/7`，以下 `aw = align(w, lcu), ah = align(h, lcu)`）**：
      - `HFI_BUFFER_ARP`（`0x9`，`PORT_NONE = 0`，个数 `1`）：固定 `HFI_BUFFER_ARP_ENC = 204,800 B`（`200 KiB`）；
-     - `HFI_BUFFER_BIN`（`0x7`，`PORT_BITSTREAM = 1`，个数 `1`）：`hfi_buffer_bin_enc(w, h, stage, lcu, pipes=4, rc_type)`；
-     - `HFI_BUFFER_COMV`（`0xa`，`PORT_BITSTREAM = 1`，个数 `1`）：`hfi_buffer_comv_enc(w, h, lcu, num_recon=2, codec)`（`HFI_MAX_COL_FRAME = 6`）；
-     - `HFI_BUFFER_NON_COMV`（`0xb`，`PORT_BITSTREAM = 1`，个数 `1`）：`hfi_buffer_non_comv_enc(w, h, pipes=4, lcu, codec)`（HEVC 额外 `+ 256 B`）；
-     - `HFI_BUFFER_LINE`（`0x8`，`PORT_BITSTREAM = 1`，个数 `1`）：`hfi_buffer_line_enc(w, h, is_10bit=0, pipes=4, lcu, codec)`（含 VPU2 `size_vpss_line_buf`）；
-     - `HFI_BUFFER_BITSTREAM`（`0x1`，`PORT_BITSTREAM = 1`，个数 `4`）：每槽 `size_bin_bitstream_enc(w, h, rc_type)`（4 KiB 对齐，或直接复用每槽 `2 MiB` 的 `inputRingBuf`）。
+     - `HFI_BUFFER_BIN`（`0x7`，`PORT_BITSTREAM = 1`，个数 `1`）：`hfi_buffer_bin_enc(aw, ah, stage, lcu, pipes=4, rc_type)`；
+     - `HFI_BUFFER_COMV`（`0xa`，`PORT_BITSTREAM = 1`，个数 `1`）：`hfi_buffer_comv_enc(aw, ah, lcu, num_recon=2, codec)`（`HFI_MAX_COL_FRAME = 6`）；
+     - `HFI_BUFFER_NON_COMV`（`0xb`，`PORT_BITSTREAM = 1`，个数 `1`）：`hfi_buffer_non_comv_enc(aw, ah, pipes=4, lcu, codec)`（HEVC 额外 `+ 256 B`）；
+     - `HFI_BUFFER_LINE`（`0x8`，`PORT_BITSTREAM = 1`，个数 `1`）：`hfi_buffer_line_enc(aw, ah, is_10bit=0, pipes=4, lcu, codec)`（含 VPU2 `size_vpss_line_buf`）；
+     - `HFI_BUFFER_BITSTREAM`（`0x1`，`PORT_BITSTREAM = 1`，个数 `4`）：每槽 `size_bin_bitstream_enc(aw, ah, rc_type)`（4 KiB 对齐，或直接复用每槽 `2 MiB` 的 `inputRingBuf`）。
    - **Bank 1（`SID 0x2187`，Pixel，`0xb3150` 参数 `8`）**：
-     - `HFI_BUFFER_DPB`（`0x6`，`PORT_BITSTREAM = 1`，个数 **`1`**）：对应主线 `BUF_SCRATCH_2`，尺寸 `hfi_buffer_scratch2_enc(w, h, num_ref=1, is_10bit=0) = (qc08c_recon_bytes * 4) + 4096`（固件 `0xba210 -> 0xb56e0` 在 C2 模式下自动将该单块连续 IOVA 切分为 `num_ref + 3 = 4` 帧 QC08C UBWC 重建参考帧）；
+     - `HFI_BUFFER_DPB`（`0x6`，`PORT_BITSTREAM = 1`，个数 **`1`**）：对应主线 `BUF_SCRATCH_2`，尺寸 `hfi_buffer_scratch2_enc(aw, ah, num_ref=1, is_10bit=0) = (qc08c_recon_bytes * 4) + 4096`（固件 `0xba210 -> 0xb56e0` 在 C2 模式下自动将该单块连续 IOVA 切分为 `num_ref + 3 = 4` 帧 QC08C UBWC 重建参考帧）；
      - `HFI_BUFFER_VPSS`（`0xd`，`PORT_RAW = 2`）：当 `raw_w == dst_w && raw_h == dst_h` 且未开启自适应模糊时尺寸为 **`0 B`（无需分配与入队）**；
      - `HFI_BUFFER_RAW`（`0x2`，`PORT_RAW = 2`）：零拷贝直映客端 `MiniIOSurface`（最多 32 槽 IOVA 缓存），并配 `2` 个内核回退槽 `rawBounce[0..1]`（每槽 `align4096(align128(w) * align32(h) * 3 / 2)`）。
 
-2. **典型分辨率编码缓冲精确字节数核算表（`STAGE_2` VBR, `pipes = 4`, `num_ref = 1`, 8-bit NV12）**：
+2. **典型分辨率编码缓冲精确字节数核算表（按 LCU 对齐尺寸 `(aw, ah)` 计算，`STAGE_2` VBR, `pipes = 4`, `num_ref = 1`, 8-bit NV12）**：
 
 | 规格与编码标准 | `ARP` (B0) | `BIN` (B0) | `COMV` (B0) | `NON_COMV` (B0) | `LINE` (B0) | `DPB/SCR2` (B1) | 单槽码流 `BS` (B0) | 单帧 `RAW` NV12 (B1) | 单路总内核 RAM（含 4 槽 BS + 2 槽 Bounce） |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`128x128` H.264** (`probe=5`) | `204,800` | `1,278,464` | `10,752` | `266,240` | `309,504` | `135,168` | `122,880` | `24,576` | **`2.62 MiB`**（B0 `2.45` + B1 `0.18`） |
 | **`128x128` HEVC** | `204,800` | `1,278,464` | `4,608` | `265,472` | `307,200` | `135,168` | `122,880` | `24,576` | **`2.62 MiB`**（B0 `2.44` + B1 `0.18`） |
 | **`1280x720` H.264** | `204,800` | `9,563,648` | `436,224` | `392,448` | `509,952` | `5,804,032` | `864,256` | `1,413,120` | **`22.12 MiB`**（B0 `13.89` + B1 `8.23`） |
-| **`1280x720` HEVC** | `204,800` | `9,563,648` | `206,336` | `299,264` | `500,736` | `5,804,032` | `864,256` | `1,413,120` | **`21.81 MiB`**（B0 `13.58` + B1 `8.23`） |
-| **`1920x1080` H.264** | `204,800` | `21,479,936` | `983,040` | `542,720` | `628,224` | `12,636,160` | `1,945,600` | `3,133,440` | **`48.19 MiB`**（B0 `30.16` + B1 `18.03`） |
-| **`1920x1080` HEVC** | `204,800` | `21,479,936` | `458,752` | `345,600` | `617,472` | `12,636,160` | `1,945,600` | `3,133,440` | **`47.49 MiB`**（B0 `29.46` + B1 `18.03`） |
+| **`1280x720` HEVC** (`1280x736`) | `204,800` | `9,787,904` | `207,872` | `299,264` | `500,736` | `5,804,032` | `884,736` | `1,413,120` | **`22.11 MiB`**（B0 `13.88` + B1 `8.23`） |
+| **`1920x1080` H.264** (`1920x1088`) | `204,800` | `21,661,184` | `983,040` | `542,720` | `628,224` | `12,636,160` | `1,961,984` | `3,133,440` | **`48.43 MiB`**（B0 `30.40` + B1 `18.03`） |
+| **`1920x1080` HEVC** (`1920x1088`) | `204,800` | `21,661,184` | `458,752` | `345,600` | `617,472` | `12,636,160` | `1,961,984` | `3,133,440` | **`47.73 MiB`**（B0 `29.70` + B1 `18.03`） |
 
 ### 2.4 端口启动顺序、属性订阅、`HFI_CMD_DRAIN` 与有序销毁状态机
 
@@ -284,8 +284,8 @@ sequenceDiagram
    - 现有单会话 IOVA 子区间跨度为 **`384 MiB`（`0x18000000`）**：槽 0 `[0x26000000, 0x3e000000)`，槽 1 `[0x3e000000, 0x56000000)`。
    - 最严苛并发场景（**相册 1080p HEVC 硬解 + 1080p H.264 硬编实时转码**）：
      - 槽 0（1080p HEVC 硬解）：内部/DPB/RAW `~205 MiB` + 32 槽零拷贝输出表面 `~96 MiB` = **`~301 MiB < 384 MiB`**（最坏 4K 离散页约 `53,000 + 24,576 = 77,576` 段）；
-     - 槽 1（1080p H.264 硬编）：内部/DPB/BS/Bounce **`~48.19 MiB`** + 32 槽零拷贝输入表面 `~96 MiB` = **`~144.19 MiB << 384 MiB`**（最坏 4K 离散页约 `12,350 + 24,576 = 36,926` 段）；
-     - 双槽合计 SMMU 4K 段数上界 `77,576 + 36,926 + 1,024 (UC_REGION) = 115,526 << kMaxGlobalSmmuRanges (196,608)`，L3 页表占用完全落在既有 `600` 页配额内。
+     - 槽 1（1080p H.264 硬编）：内部/DPB/BS/Bounce **`~48.43 MiB`** + 32 槽零拷贝输入表面 `~96 MiB` = **`~144.43 MiB << 384 MiB`**（最坏 4K 离散页约 `12,397 + 24,576 = 36,973` 段）；
+     - 双槽合计 SMMU 4K 段数上界 `77,576 + 36,973 + 1,024 (UC_REGION) = 115,573 << kMaxGlobalSmmuRanges (196,608)`，L3 页表占用完全落在既有 `600` 页配额内。
 2. **输入 `MiniIOSurface` 零拷贝恒等式与两级回退**：
    - 当 `'Epba'` 指定 `BytesPerRowAlignment = 128`、`ExtendedPixelsBottom = align32(h) - h`、`PlaneAlignment = 4096` 时，客端 CoreVideo 在 `MiniIOSurface` 偏移 `0` 处存放 24B `CVPlanarPixelBufferInfo_YCbCrBiPlanar`，Y 平面始于 `y_offset = 4096`，UV 平面始于 `uv_offset = y_offset + align4096(y_stride * y_scanlines)`。
    - 由于 $y\_stride = 128 \cdot m$ 且 $y\_scanlines = 32 \cdot n$，恒有：

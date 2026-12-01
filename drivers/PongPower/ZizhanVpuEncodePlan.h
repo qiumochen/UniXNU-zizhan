@@ -60,7 +60,8 @@ extern "C" {
 #define ZIZHAN_HFI_H264_PROFILE_BASELINE                    0u
 #define ZIZHAN_HFI_H264_PROFILE_CONSTRAINED_BASE            1u
 #define ZIZHAN_HFI_H264_PROFILE_MAIN                        2u
-#define ZIZHAN_HFI_H264_LEVEL_2_0                           4u
+/* HFI Gen2 AVC level enum: 0=1_0, 1=1b, 2=1_1, 3=1_2, 4=1_3, 5=2_0 (vpu20_4v.mbn 0x82b72) */
+#define ZIZHAN_HFI_H264_LEVEL_2_0                           5u
 
 #define ZIZHAN_HFI_PICTURE_P                                0x00000002u
 #define ZIZHAN_HFI_PICTURE_B                                0x00000004u
@@ -579,16 +580,27 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_layout_init(ZizhanVpuEncodeLayout *ly,
     ly->iova_base = base_iova;
 
     const uint32_t lcu = zizhan_vpu_enc_lcu_for_codec(codec);
+    if (lcu == 0u) {
+        return -1;
+    }
+    const uint32_t align_w = zizhan_vpu_align_u32(width, lcu);
+    const uint32_t align_h = zizhan_vpu_align_u32(height, lcu);
+    if (align_w < width || align_h < height ||
+        align_w > ZIZHAN_VPU_MAX_WIDTH || align_h > ZIZHAN_VPU_MAX_HEIGHT) {
+        return -1;
+    }
     const uint32_t arp_sz = zizhan_vpu_arp_enc_size();
     const uint32_t bin_sz =
-        hfi_buffer_bin_enc(width, height, work_mode, lcu, ZIZHAN_VPU_VPP_PIPES, rc_type);
-    const uint32_t comv_sz = hfi_buffer_comv_enc(width, height, lcu, 2u /* num_ref=1 + 1 */, codec);
+        hfi_buffer_bin_enc(align_w, align_h, work_mode, lcu, ZIZHAN_VPU_VPP_PIPES, rc_type);
+    const uint32_t comv_sz =
+        hfi_buffer_comv_enc(align_w, align_h, lcu, 2u /* num_ref=1 + 1 */, codec);
     const uint32_t non_comv_sz =
-        hfi_buffer_non_comv_enc(width, height, ZIZHAN_VPU_VPP_PIPES, lcu, codec);
+        hfi_buffer_non_comv_enc(align_w, align_h, ZIZHAN_VPU_VPP_PIPES, lcu, codec);
     const uint32_t line_sz =
-        hfi_buffer_line_enc(width, height, 0, ZIZHAN_VPU_VPP_PIPES, lcu, codec);
-    const uint32_t bs_sz = size_bin_bitstream_enc(width, height, rc_type);
-    const uint32_t dpb_sz = hfi_buffer_scratch2_enc(width, height, 1u /* P-only num_ref=1 */, 0);
+        hfi_buffer_line_enc(align_w, align_h, 0, ZIZHAN_VPU_VPP_PIPES, lcu, codec);
+    const uint32_t bs_sz = size_bin_bitstream_enc(align_w, align_h, rc_type);
+    const uint32_t dpb_sz =
+        hfi_buffer_scratch2_enc(align_w, align_h, 1u /* P-only num_ref=1 */, 0);
     const uint32_t raw_sz = zizhan_vpu_enc_raw_nv12_size(width, height);
 
     if (arp_sz == 0u || bin_sz == 0u || comv_sz == 0u || non_comv_sz == 0u ||
@@ -1765,11 +1777,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_session_run(const ZizhanVpuEncodeRequest
         goto session_teardown;
     }
 
-    /* Step E2: Configure PORT_RAW (2) mandatory & stride/color properties + queue ARP (PORT_NONE) */
+    /* Step E2: Configure PORT_RAW (2) mandatory & stride/color properties + queue ARP (PORT_NONE).
+     * PORT_RAW uses unpadded RAW_RESOLUTION (width x height), so CROP_OFFSETS is (0u, 0u);
+     * output LCU/MB alignment padding crop_rb is sent strictly on PORT_BITSTREAM (1). */
     st->stage = ZIZHAN_VPU_ENC_STAGE_E2_RAW_ARP;
     {
         const uint32_t raw_res = (width << 16) | height;
-        const uint32_t crop_rb = ((align_w - width) << 16) | (align_h - height);
         const uint32_t y_stride_scan = (y_stride << 16) | y_scanlines;
         const uint32_t uv_stride_scan = (y_stride << 16) | (y_scanlines / 2u);
 
@@ -1787,7 +1800,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_session_run(const ZizhanVpuEncodeRequest
             rc = zizhan_vpu_enc_send_u32x2(
                 uc_va, st, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PROP_CROP_OFFSETS, ZIZHAN_HFI_PAYLOAD_64_PACKED,
-                ZIZHAN_HFI_PORT_RAW, 0u, crop_rb);
+                ZIZHAN_HFI_PORT_RAW, 0u, 0u);
         }
         if (rc == ZIZHAN_VPU_ENC_OK) {
             rc = zizhan_vpu_enc_send_u32x2(

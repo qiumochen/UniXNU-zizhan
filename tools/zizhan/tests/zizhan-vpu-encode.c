@@ -46,8 +46,8 @@ static void test_encoder_buffer_calculators_and_layout(void) {
         uint32_t raw;
     };
 
-    /* Exact 6x8=48 byte sizes cross-verified against Linux mainline iris_vpu_buffer.{h,c} and
-     * Xiaomi SM8475 vendor kernel msm_venc.c / vpu20_4v.mbn (docs/research/2026-12-02-vpu-enc-design.md §2.3) */
+    /* Exact 6x8=48 LCU-aligned byte sizes cross-verified against Linux mainline iris_vpu_buffer.{h,c}
+     * and Xiaomi SM8475 vendor kernel msm_venc.c / vpu20_4v.mbn (docs/research/2026-12-02-vpu-enc-design.md §2.3) */
     const struct ExpectedEncRow rows[] = {
         {ZIZHAN_HFI_CODEC_ENCODE_AVC, 128u, 128u, 16u,
          204800u, 1278464u, 10752u, 266240u, 309504u, 135168u, 122880u, 24576u},
@@ -56,29 +56,48 @@ static void test_encoder_buffer_calculators_and_layout(void) {
         {ZIZHAN_HFI_CODEC_ENCODE_AVC, 1280u, 720u, 16u,
          204800u, 9563648u, 436224u, 392448u, 509952u, 5804032u, 864256u, 1413120u},
         {ZIZHAN_HFI_CODEC_ENCODE_HEVC, 1280u, 720u, 32u,
-         204800u, 9563648u, 206336u, 299264u, 500736u, 5804032u, 864256u, 1413120u},
+         204800u, 9787904u, 207872u, 299264u, 500736u, 5804032u, 884736u, 1413120u},
         {ZIZHAN_HFI_CODEC_ENCODE_AVC, 1920u, 1080u, 16u,
-         204800u, 21479936u, 983040u, 542720u, 628224u, 12636160u, 1945600u, 3133440u},
+         204800u, 21661184u, 983040u, 542720u, 628224u, 12636160u, 1961984u, 3133440u},
         {ZIZHAN_HFI_CODEC_ENCODE_HEVC, 1920u, 1080u, 32u,
-         204800u, 21479936u, 458752u, 345600u, 617472u, 12636160u, 1945600u, 3133440u},
+         204800u, 21661184u, 458752u, 345600u, 617472u, 12636160u, 1961984u, 3133440u},
     };
 
+    assert(ZIZHAN_HFI_H264_LEVEL_2_0 == 5u);
+
+    ZizhanVpuEncodeLayout *row_ly = (ZizhanVpuEncodeLayout *)calloc(1u, sizeof(*row_ly));
+    assert(row_ly != NULL);
     for (size_t i = 0u; i < sizeof(rows) / sizeof(rows[0]); ++i) {
         const struct ExpectedEncRow *r = &rows[i];
+        const uint32_t aw = zizhan_vpu_align_u32(r->w, r->lcu);
+        const uint32_t ah = zizhan_vpu_align_u32(r->h, r->lcu);
         assert(zizhan_vpu_enc_lcu_for_codec(r->codec) == r->lcu);
         assert(zizhan_vpu_arp_enc_size() == r->arp);
         assert(hfi_buffer_bin_enc(
-                   r->w, r->h, ZIZHAN_HFI_STAGE_2, r->lcu, ZIZHAN_VPU_VPP_PIPES,
+                   aw, ah, ZIZHAN_HFI_STAGE_2, r->lcu, ZIZHAN_VPU_VPP_PIPES,
                    ZIZHAN_HFI_RC_VBR_CFR) == r->bin);
-        assert(hfi_buffer_comv_enc(r->w, r->h, r->lcu, 2u, r->codec) == r->comv);
+        assert(hfi_buffer_comv_enc(aw, ah, r->lcu, 2u, r->codec) == r->comv);
         assert(hfi_buffer_non_comv_enc(
-                   r->w, r->h, ZIZHAN_VPU_VPP_PIPES, r->lcu, r->codec) == r->non_comv);
+                   aw, ah, ZIZHAN_VPU_VPP_PIPES, r->lcu, r->codec) == r->non_comv);
         assert(hfi_buffer_line_enc(
-                   r->w, r->h, 0, ZIZHAN_VPU_VPP_PIPES, r->lcu, r->codec) == r->line);
-        assert(hfi_buffer_scratch2_enc(r->w, r->h, 1u, 0) == r->scr2);
-        assert(size_bin_bitstream_enc(r->w, r->h, ZIZHAN_HFI_RC_VBR_CFR) == r->bs);
+                   aw, ah, 0, ZIZHAN_VPU_VPP_PIPES, r->lcu, r->codec) == r->line);
+        assert(hfi_buffer_scratch2_enc(aw, ah, 1u, 0) == r->scr2);
+        assert(size_bin_bitstream_enc(aw, ah, ZIZHAN_HFI_RC_VBR_CFR) == r->bs);
         assert(zizhan_vpu_enc_raw_nv12_size(r->w, r->h) == r->raw);
+
+        assert(zizhan_vpu_encode_layout_init(
+                   row_ly, 0x30000000u, r->w, r->h, r->codec,
+                   ZIZHAN_HFI_STAGE_2, ZIZHAN_HFI_RC_VBR_CFR) == 0);
+        assert(row_ly->arp.raw_bytes == r->arp);
+        assert(row_ly->bin.raw_bytes == r->bin);
+        assert(row_ly->comv.raw_bytes == r->comv);
+        assert(row_ly->non_comv.raw_bytes == r->non_comv);
+        assert(row_ly->line.raw_bytes == r->line);
+        assert(row_ly->dpb.raw_bytes == r->scr2);
+        assert(row_ly->bitstream[0].raw_bytes == r->bs);
+        assert(row_ly->raw[0].raw_bytes == r->raw);
     }
+    free(row_ly);
 
     /* Stage 1 (CBR) vs Stage 2 (VBR) & RC_OFF / RC_CQ & 10-bit / VPSS branches */
     const uint32_t bin_s1 = hfi_buffer_bin_enc(
@@ -135,12 +154,19 @@ static void test_encoder_buffer_calculators_and_layout(void) {
     assert(zizhan_vpu_decode_layout_init(dec_ly, ZIZHAN_VPU_DEC_IOVA_BASE) == 0);
     assert(zizhan_vpu_encode_layout_disjoint_from_decode(enc_ly, dec_ly) == 1);
 
-    /* HEVC 1920x1080 layout check (~69.14 MiB) */
+    /* AVC & HEVC 1920x1080 LCU-aligned layout checks (50,778,112 B = 48.43 MiB & 50,044,928 B = 47.73 MiB) */
     ZizhanVpuEncodeLayout *hevc_1080 = (ZizhanVpuEncodeLayout *)calloc(1u, sizeof(*hevc_1080));
     assert(hevc_1080 != NULL);
     assert(zizhan_vpu_encode_layout_init(
                hevc_1080, 0x30000000u, 1920u, 1080u,
+               ZIZHAN_HFI_CODEC_ENCODE_AVC, ZIZHAN_HFI_STAGE_2, ZIZHAN_HFI_RC_VBR_CFR) == 0);
+    assert(hevc_1080->total_backing_bytes == 50778112u);
+    assert(zizhan_vpu_encode_layout_valid(
+               hevc_1080, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 1);
+    assert(zizhan_vpu_encode_layout_init(
+               hevc_1080, 0x30000000u, 1920u, 1080u,
                ZIZHAN_HFI_CODEC_ENCODE_HEVC, ZIZHAN_HFI_STAGE_2, ZIZHAN_HFI_RC_VBR_CFR) == 0);
+    assert(hevc_1080->total_backing_bytes == 50044928u);
     assert(zizhan_vpu_encode_layout_valid(
                hevc_1080, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 1);
     free(hevc_1080);
@@ -474,6 +500,15 @@ typedef struct {
     uint32_t fw_msg_hdr_id;
     int enc_open;
     uint32_t enc_codec;
+    uint32_t enc_level;
+    uint32_t enc_raw_res;
+    uint32_t enc_bs_res;
+    int enc_raw_crop_seen;
+    uint32_t enc_raw_crop_lt;
+    uint32_t enc_raw_crop_rb;
+    int enc_bs_crop_seen;
+    uint32_t enc_bs_crop_lt;
+    uint32_t enc_bs_crop_rb;
     uint32_t enc_seq_hdr_mode;
     uint32_t enc_gop;
     uint32_t enc_b_frames;
@@ -590,10 +625,13 @@ static void sim5_enc_try_emit_frame(SimP5Hw *s) {
     assert(s->clean_cvac_calls >= 1u);
     /* Verify input RAW NV12 in encode_mem actually holds solid (82, 104, 152)! */
     const uint8_t *raw_src = s->encode_mem + s->enc_layout.raw[0].backing_offset;
+    const uint32_t y_stride = zizhan_vpu_align_u32(s->enc_layout.width, 128u);
+    const uint32_t y_scan = zizhan_vpu_align_u32(s->enc_layout.height, 32u);
     assert(raw_src[0] == ZIZHAN_VPU_DEC_EXPECTED_Y);
-    assert(raw_src[128u * 127u + 127u] == ZIZHAN_VPU_DEC_EXPECTED_Y);
-    assert(raw_src[128u * 128u + 0u] == ZIZHAN_VPU_DEC_EXPECTED_U);
-    assert(raw_src[128u * 128u + 1u] == ZIZHAN_VPU_DEC_EXPECTED_V);
+    assert(raw_src[y_stride * (s->enc_layout.height - 1u) + (s->enc_layout.width - 1u)] ==
+           ZIZHAN_VPU_DEC_EXPECTED_Y);
+    assert(raw_src[y_stride * y_scan + 0u] == ZIZHAN_VPU_DEC_EXPECTED_U);
+    assert(raw_src[y_stride * y_scan + 1u] == ZIZHAN_VPU_DEC_EXPECTED_V);
 
     s->enc_fbd_emitted = 1;
     if (s->behavior == MOCK_P5_ENC_WD_TIMEOUT) {
@@ -850,11 +888,34 @@ static void sim5_handle_enc_pkt(SimP5Hw *s, const uint8_t *p, uint32_t psz,
         if (ptype == ZIZHAN_HFI_PROP_CODEC) {
             assert(pport == ZIZHAN_HFI_PORT_NONE && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
             s->enc_codec = zizhan_vpu_le32_get(p + 32u);
+        } else if (ptype == ZIZHAN_HFI_PROP_LEVEL) {
+            assert(pport == ZIZHAN_HFI_PORT_BITSTREAM && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
+            s->enc_level = zizhan_vpu_le32_get(p + 32u);
         } else if (ptype == ZIZHAN_HFI_PROP_BITSTREAM_RESOLUTION) {
             assert(pport == ZIZHAN_HFI_PORT_BITSTREAM && pay_info == ZIZHAN_HFI_PAYLOAD_32_PACKED);
             s->enc_bs_res_payinfo = pay_info;
+            s->enc_bs_res = zizhan_vpu_le32_get(p + 32u);
         } else if (ptype == ZIZHAN_HFI_PROP_RAW_RESOLUTION) {
             assert(pport == ZIZHAN_HFI_PORT_RAW && pay_info == ZIZHAN_HFI_PAYLOAD_32_PACKED);
+            s->enc_raw_res = zizhan_vpu_le32_get(p + 32u);
+        } else if (ptype == ZIZHAN_HFI_PROP_CROP_OFFSETS) {
+            assert(pay_info == ZIZHAN_HFI_PAYLOAD_64_PACKED && psz == 40u);
+            const uint32_t lt = zizhan_vpu_le32_get(p + 32u);
+            const uint32_t rb = zizhan_vpu_le32_get(p + 36u);
+            assert(lt == 0u);
+            if (pport == ZIZHAN_HFI_PORT_RAW) {
+                /* Gate A P1-1: PORT_RAW CROP_OFFSETS MUST always be (0u, 0u)! */
+                assert(rb == 0u);
+                s->enc_raw_crop_seen = 1;
+                s->enc_raw_crop_lt = lt;
+                s->enc_raw_crop_rb = rb;
+            } else if (pport == ZIZHAN_HFI_PORT_BITSTREAM) {
+                s->enc_bs_crop_seen = 1;
+                s->enc_bs_crop_lt = lt;
+                s->enc_bs_crop_rb = rb;
+            } else {
+                assert(!"Unexpected port on encoder HFI_PROP_CROP_OFFSETS");
+            }
         } else if (ptype == ZIZHAN_HFI_PROP_CABAC_SESSION) {
             assert(pport == ZIZHAN_HFI_PORT_BITSTREAM && pay_info == ZIZHAN_HFI_PAYLOAD_U32);
             s->enc_cabac_payinfo = pay_info;
@@ -1626,6 +1687,9 @@ static void test_e2e_probe5_loopback_and_fault_matrix(void) {
 
         /* Verify exact SM8475 vpu20_4v.mbn HFI Gen2 encode properties & ordering */
         assert(s->enc_codec == ZIZHAN_HFI_CODEC_ENCODE_AVC);
+        assert(s->enc_level == 5u && s->enc_level == ZIZHAN_HFI_H264_LEVEL_2_0);
+        assert(s->enc_raw_crop_seen == 1 && s->enc_raw_crop_lt == 0u && s->enc_raw_crop_rb == 0u);
+        assert(s->enc_bs_crop_seen == 1 && s->enc_bs_crop_lt == 0u && s->enc_bs_crop_rb == 0u);
         assert(s->enc_bs_res_payinfo == ZIZHAN_HFI_PAYLOAD_32_PACKED);
         assert(s->enc_cabac_payinfo == ZIZHAN_HFI_PAYLOAD_U32);
         assert(s->enc_seq_hdr_mode == ZIZHAN_HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME);
@@ -1664,12 +1728,17 @@ static void test_e2e_probe5_loopback_and_fault_matrix(void) {
         sim5_destroy(s);
     }
 
-    /* 2. Direct HEVC CBR Stage-1 + REQUEST_SYNC_FRAME session verification */
+    /* 2. Direct non-32-aligned 160x136 HEVC CBR Stage-1 + REQUEST_SYNC_FRAME verification:
+     *    proves LCU-32 alignment (160x160 -> crop_rb=24 on PORT_BITSTREAM, while PORT_RAW
+     *    CROP_OFFSETS stays strictly (0, 0) on unpadded 160x136 RAW_RESOLUTION). */
     {
         SimP5Hw *s = sim5_create(MOCK_P5_NORMAL_LOOPBACK);
+        free(s->encode_mem);
         assert(zizhan_vpu_encode_layout_init(
-                   &s->enc_layout, ZIZHAN_VPU_ENC_IOVA_BASE, 128u, 128u,
+                   &s->enc_layout, ZIZHAN_VPU_ENC_IOVA_BASE, 160u, 136u,
                    ZIZHAN_HFI_CODEC_ENCODE_HEVC, ZIZHAN_HFI_STAGE_1, ZIZHAN_HFI_RC_CBR_CFR) == 0);
+        s->encode_mem = (uint8_t *)calloc(1u, s->enc_layout.total_backing_bytes);
+        assert(s->encode_mem != NULL);
         zizhan_vpu_queues_init(
             s->uc_mem, ZIZHAN_VPU_IOVA_BASE,
             (volatile uint32_t *)(void *)(s->uc_mem + ZIZHAN_IRIS_SFR_OFFSET));
@@ -1708,6 +1777,10 @@ static void test_e2e_probe5_loopback_and_fault_matrix(void) {
         assert(zizhan_vpu_encode_session_run(
                    &hreq, (volatile uint8_t *)s->uc_mem, &hdr_id, &pkt_id,
                    &s->enc_state) == ZIZHAN_VPU_ENC_OK);
+        assert(s->enc_raw_res == ((160u << 16) | 136u));
+        assert(s->enc_raw_crop_seen == 1 && s->enc_raw_crop_lt == 0u && s->enc_raw_crop_rb == 0u);
+        assert(s->enc_bs_res == ((160u << 16) | 160u));
+        assert(s->enc_bs_crop_seen == 1 && s->enc_bs_crop_lt == 0u && s->enc_bs_crop_rb == 24u);
         assert(s->enc_state.out_data_size == sizeof(kZizhanVpuHevcIdr128x128));
         assert(s->enc_state.session_closed == 1);
         sim5_destroy(s);

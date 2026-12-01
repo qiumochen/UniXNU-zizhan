@@ -615,6 +615,18 @@ static bool deferPublish(PongUfsBlock *block) {
   gDeferred[gDeferredCount++] = block;
   return true;
 }
+static bool ufsClassHasApfs(const char *cn) {
+  if (!cn) {
+    return false;
+  }
+  for (unsigned idx = 0; idx < 128u && cn[idx] != '\0'; ++idx) {
+    if (cn[idx] == 'A' && cn[idx + 1] == 'P' &&
+        cn[idx + 2] == 'F' && cn[idx + 3] == 'S') {
+      return true;
+    }
+  }
+  return false;
+}
 static bool ufsWindowApfsReady(const char *windowKey) {
   if (!windowKey) {
     return false;
@@ -642,7 +654,7 @@ static bool ufsWindowApfsReady(const char *windowKey) {
          provider = provider->getProvider(), ++depth) {
       const OSMetaClass *mc = provider->getMetaClass();
       const char *cn = mc ? mc->getClassName() : nullptr;
-      if (cn && strstr(cn, "APFS") != nullptr) {
+      if (ufsClassHasApfs(cn)) {
         sawApfs = true;
       }
       PongUfsBlock *block = OSDynamicCast(PongUfsBlock, provider);

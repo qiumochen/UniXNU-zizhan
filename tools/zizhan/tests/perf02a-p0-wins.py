@@ -63,7 +63,8 @@ def check_source_invariants() -> None:
     assert ".detach()" not in cp and ".detach()" not in scanout
 
     ufs = (ROOT / "drivers/NativeUfs/PongUfsTransport.cpp").read_text(encoding="utf-8")
-    assert "ufsWindowApfsReady" in ufs and "pong_ufs_settle_ms" in ufs
+    assert "ufsWindowApfsReady" in ufs and "ufsClassHasApfs" in ufs and "pong_ufs_settle_ms" in ufs
+    assert "strstr(" not in ufs
     assert "if (i) IOSleep(1500);" not in ufs
     assert ".detach()" not in ufs
 

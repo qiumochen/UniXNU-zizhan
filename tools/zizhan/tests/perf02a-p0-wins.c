@@ -231,8 +231,40 @@ static uint32_t sim_ufs_window_wait_ms(unsigned window_idx, int has_settle_overr
     return waited;
 }
 
+static int ufs_class_has_apfs(const char *cn)
+{
+    if (!cn) {
+        return 0;
+    }
+    for (unsigned idx = 0u; idx < 128u && cn[idx] != '\0'; ++idx) {
+        if (cn[idx] == 'A' && cn[idx + 1] == 'P' &&
+            cn[idx + 2] == 'F' && cn[idx + 3] == 'S') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void test_p04a_ufs_bounded_ready_poll(void)
 {
+    assert(ufs_class_has_apfs(NULL) == 0);
+    assert(ufs_class_has_apfs("") == 0);
+    assert(ufs_class_has_apfs("IOMedia") == 0);
+    assert(ufs_class_has_apfs("AppleAPFSContainer") == 1);
+    assert(ufs_class_has_apfs("AppleAPFSVolume") == 1);
+    assert(ufs_class_has_apfs("APFS") == 1);
+    /* Exact-sized heap buffers so ASan catches any read past the NUL terminator */
+    const char *prefixes[] = {"", "A", "AP", "APF", "APFS", "XAPF"};
+    const int expected[] = {0, 0, 0, 0, 1, 0};
+    for (size_t i = 0u; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        size_t len = strlen(prefixes[i]) + 1u;
+        char *exact = (char *)malloc(len);
+        assert(exact != NULL);
+        memcpy(exact, prefixes[i], len);
+        assert(ufs_class_has_apfs(exact) == expected[i]);
+        free(exact);
+    }
+
     assert(sim_ufs_window_wait_ms(0u, 0, 0u, 200u) == 0u);
     /* Typical fast APFS container discovery at 150 ms -> 8*20=160 ms + 60 ms cushion = 220 ms (saves 1,280 ms!) */
     assert(sim_ufs_window_wait_ms(1u, 0, 0u, 150u) == 220u);

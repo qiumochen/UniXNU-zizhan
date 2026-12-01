@@ -233,6 +233,73 @@ def check_ffmpeg_multiframe_vectors(td: str) -> None:
     assert efr1080.returncode == 0 and efr1080.stderr.strip() == "", f"1080p HEVC ffmpeg failed: {efr1080.stderr}"
     assert os.path.getsize(hevc_1080_nv12) == 4 * (1920 * 1080 * 3 // 2)
 
+    # VPU-05: Validate 1280x720 B-frame (bf=2) H.264 & HEVC vectors with ffprobe (B-frames present) + ffmpeg -xerror
+    with open(os.path.join(PONG_POWER_DIR, "ZizhanVpuStreamVecs.h"), "r", encoding="utf-8") as sfh:
+        stxt = sfh.read()
+    avcc_720b = extract_c_byte_array(stxt, "kZizhanVpu720pBframeAvcC")
+    bsps_len = int.from_bytes(avcc_720b[6:8], "big")
+    bsps = avcc_720b[8 : 8 + bsps_len]
+    bpps_off = 8 + bsps_len + 1
+    bpps_len = int.from_bytes(avcc_720b[bpps_off : bpps_off + 2], "big")
+    bpps = avcc_720b[bpps_off + 2 : bpps_off + 2 + bpps_len]
+    h264_720b_stream = bytearray(b"\x00\x00\x00\x01" + bsps + b"\x00\x00\x00\x01" + bpps)
+    for i in range(6):
+        pkt = extract_c_byte_array(stxt, f"kZizhanVpu720pBframeH264Au{i}")
+        pos = 0
+        while pos < len(pkt):
+            nlen = int.from_bytes(pkt[pos : pos + 4], "big")
+            h264_720b_stream += b"\x00\x00\x00\x01" + pkt[pos + 4 : pos + 4 + nlen]
+            pos += 4 + nlen
+    h264_720b_path = os.path.join(td, "vpu05_720p_bf.h264")
+    h264_720b_nv12 = os.path.join(td, "vpu05_720p_bf_h264.nv12")
+    with open(h264_720b_path, "wb") as fh:
+        fh.write(h264_720b_stream)
+    bpr = subprocess.run(
+        [ffprobe, "-v", "warning", "-show_entries", "frame=pict_type", "-of", "compact", h264_720b_path],
+        capture_output=True, text=True, check=False,
+    )
+    assert bpr.returncode == 0 and bpr.stderr.strip() == "" and "pict_type=B" in bpr.stdout, bpr.stdout
+    bfr = subprocess.run(
+        [ffmpeg, "-v", "warning", "-xerror", "-y", "-f", "h264", "-i", h264_720b_path, "-f", "rawvideo", "-pix_fmt", "nv12", h264_720b_nv12],
+        capture_output=True, text=True, check=False,
+    )
+    assert bfr.returncode == 0 and bfr.stderr.strip() == "", f"720p B-frame H264 ffmpeg failed: {bfr.stderr}"
+    assert os.path.getsize(h264_720b_nv12) == 6 * (1280 * 720 * 3 // 2)
+
+    hvcc_720b = extract_c_byte_array(stxt, "kZizhanVpu720pBframeHvcC")
+    bnum_arr = hvcc_720b[22]
+    bhpos = 23
+    hevc_720b_stream = bytearray()
+    for _ in range(bnum_arr):
+        cnt = int.from_bytes(hvcc_720b[bhpos + 1 : bhpos + 3], "big")
+        bhpos += 3
+        for _ in range(cnt):
+            nlen = int.from_bytes(hvcc_720b[bhpos : bhpos + 2], "big")
+            hevc_720b_stream += b"\x00\x00\x00\x01" + hvcc_720b[bhpos + 2 : bhpos + 2 + nlen]
+            bhpos += 2 + nlen
+    for i in range(6):
+        pkt = extract_c_byte_array(stxt, f"kZizhanVpu720pBframeHevcAu{i}")
+        pos = 0
+        while pos < len(pkt):
+            nlen = int.from_bytes(pkt[pos : pos + 4], "big")
+            hevc_720b_stream += b"\x00\x00\x00\x01" + pkt[pos + 4 : pos + 4 + nlen]
+            pos += 4 + nlen
+    hevc_720b_path = os.path.join(td, "vpu05_720p_bf.hevc")
+    hevc_720b_nv12 = os.path.join(td, "vpu05_720p_bf_hevc.nv12")
+    with open(hevc_720b_path, "wb") as fh:
+        fh.write(hevc_720b_stream)
+    ebpr = subprocess.run(
+        [ffprobe, "-v", "warning", "-show_entries", "frame=pict_type", "-of", "compact", hevc_720b_path],
+        capture_output=True, text=True, check=False,
+    )
+    assert ebpr.returncode == 0 and ebpr.stderr.strip() == "" and "pict_type=B" in ebpr.stdout, ebpr.stdout
+    ebfr = subprocess.run(
+        [ffmpeg, "-v", "warning", "-xerror", "-y", "-f", "hevc", "-i", hevc_720b_path, "-f", "rawvideo", "-pix_fmt", "nv12", hevc_720b_nv12],
+        capture_output=True, text=True, check=False,
+    )
+    assert ebfr.returncode == 0 and ebfr.stderr.strip() == "", f"720p B-frame HEVC ffmpeg failed: {ebfr.stderr}"
+    assert os.path.getsize(hevc_720b_nv12) == 6 * (1280 * 720 * 3 // 2)
+
 
 def write_service_kernel_stubs(stub_dir: str) -> None:
     spec = importlib.util.spec_from_file_location("zizhan_vpu_plan_mod", PLAN_PY)

@@ -174,6 +174,20 @@ enum ZizhanVtPvMemoryType {
 #define ZIZHAN_VTPV_ATOM_SBUF   ZIZHAN_VTPV_FOURCC('s', 'b', 'u', 'f')
 #define ZIZHAN_VTPV_ATOM_SDAT   ZIZHAN_VTPV_FOURCC('s', 'd', 'a', 't')
 #define ZIZHAN_VTPV_ATOM_STIA   ZIZHAN_VTPV_FOURCC('s', 't', 'i', 'a')
+#define ZIZHAN_VTPV_ATOM_OPTS   ZIZHAN_VTPV_FOURCC('o', 'p', 't', 's')
+#define ZIZHAN_VTPV_ATOM_FDSC   ZIZHAN_VTPV_FOURCC('f', 'd', 's', 'c')
+#define ZIZHAN_VTPV_ATOM_MDIA   ZIZHAN_VTPV_FOURCC('m', 'd', 'i', 'a')
+#define ZIZHAN_VTPV_ATOM_VIDE   ZIZHAN_VTPV_FOURCC('v', 'i', 'd', 'e')
+#define ZIZHAN_VTPV_ATOM_VDIM   ZIZHAN_VTPV_FOURCC('v', 'd', 'i', 'm')
+#define ZIZHAN_VTPV_ATOM_CODC   ZIZHAN_VTPV_FOURCC('c', 'o', 'd', 'c')
+#define ZIZHAN_VTPV_ATOM_EXTN   ZIZHAN_VTPV_FOURCC('e', 'x', 't', 'n')
+#define ZIZHAN_VTPV_ATOM_DICT   ZIZHAN_VTPV_FOURCC('d', 'i', 'c', 't')
+#define ZIZHAN_VTPV_ATOM_KEYV   ZIZHAN_VTPV_FOURCC('k', 'e', 'y', 'v')
+#define ZIZHAN_VTPV_ATOM_IDXK   ZIZHAN_VTPV_FOURCC('i', 'd', 'x', 'k')
+#define ZIZHAN_VTPV_ATOM_STRK   ZIZHAN_VTPV_FOURCC('s', 't', 'r', 'k')
+#define ZIZHAN_VTPV_ATOM_DATV   ZIZHAN_VTPV_FOURCC('d', 'a', 't', 'v')
+#define ZIZHAN_VTPV_ATOM_BULV   ZIZHAN_VTPV_FOURCC('b', 'u', 'l', 'v')
+#define ZIZHAN_VTPV_ATOM_NMBV   ZIZHAN_VTPV_FOURCC('n', 'm', 'b', 'v')
 
 /* =========================================================================
  * 2. Big-Endian / Little-Endian Safe Byte Helpers
@@ -470,6 +484,31 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_get_ascii(const ZizhanVtPlistReader *pr
         return -1;
     }
     *out_str = (const char *)(pr->data + off + hdr);
+    *out_len = cnt;
+    return 0;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_get_data(const ZizhanVtPlistReader *pr,
+                                                  uint32_t ref,
+                                                  const uint8_t **out_data,
+                                                  size_t *out_len) {
+    size_t off = 0u;
+    if (!out_data || !out_len || zizhan_vtpv_bplist_obj_off(pr, ref, &off) != 0) {
+        return -1;
+    }
+    const uint8_t marker = pr->data[off];
+    if ((marker & 0xf0u) != 0x40u) {
+        return -1;
+    }
+    size_t cnt = 0u;
+    size_t hdr = 0u;
+    if (zizhan_vtpv_bplist_read_count(pr, off, (uint8_t)(marker & 0x0fu), &cnt, &hdr) != 0) {
+        return -1;
+    }
+    if (cnt > pr->offset_table - (off + hdr)) {
+        return -1;
+    }
+    *out_data = pr->data + off + hdr;
     *out_len = cnt;
     return 0;
 }
@@ -1070,26 +1109,16 @@ typedef struct {
     const uint8_t *extradata_ptr;
 } ZizhanVtPvFormatDesc;
 
-/* Validates QuickTime ImageDescription ('=fds'), 8-bit 4:2:0 profile/depth, avcC/hvcC parameter
- * sets, and SM8475 <= 1920x1088 hardware budget.
- * Returns 0 on success, ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT (-12910) for clean SW fallback on 4K/10-bit,
- * or ZIZHAN_VTPV_ERR_BAD_DATA (-12909) on corrupt container framing. */
-ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fds(const uint8_t *fds,
-                                            size_t fds_len,
-                                            ZizhanVtPvFormatDesc *out,
-                                            ZizhanVpuNalState *nal_scratch) {
-    if (!fds || !out || !nal_scratch || fds_len < 86u || fds_len > 65536u) {
-        return ZIZHAN_VTPV_ERR_BAD_DATA;
-    }
-    zizhan_vpu_mem_zero_local(out, sizeof(*out));
-    const uint32_t desc_sz = zizhan_vtpv_be32_get(fds + 0u);
-    if (desc_sz < 86u || (size_t)desc_sz > fds_len) {
-        return ZIZHAN_VTPV_ERR_BAD_DATA;
-    }
-    const uint32_t codec = zizhan_vtpv_be32_get(fds + 4u);
-    const uint32_t width = (uint32_t)zizhan_vpu_be16_get(fds + 32u);
-    const uint32_t height = (uint32_t)zizhan_vpu_be16_get(fds + 34u);
-
+/* Shared validator for codec FourCC, <= 1920x1088 even dimensions, 8-bit 4:2:0 profile/chroma,
+ * and avcC/hvcC parameter sets (used by both 'dsta'/'dcan' =fds and mid-stream 'sbuf'->'fdsc'). */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_validate_codec_config(uint32_t codec,
+                                                        uint32_t width,
+                                                        uint32_t height,
+                                                        uint32_t pix_fmt,
+                                                        const uint8_t *cfg_ptr,
+                                                        size_t cfg_len,
+                                                        ZizhanVtPvFormatDesc *out,
+                                                        ZizhanVpuNalState *nal_scratch) {
     uint32_t abi_codec = 0u;
     uint32_t nal_fmt = 0u;
     if (codec == ZIZHAN_VTPV_CODEC_AVC1) {
@@ -1102,52 +1131,10 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fds(const uint8_t *fds,
         return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
     }
 
-    /* Enforce SM8475 VPU-01a <= 1920x1088 even-dimension hardware decode budget */
     if (width < ZIZHAN_VPU_MIN_DIM || width > ZIZHAN_VPU_MAX_WIDTH ||
         height < ZIZHAN_VPU_MIN_DIM || height > ZIZHAN_VPU_MAX_HEIGHT ||
         (width & 1u) != 0u || (height & 1u) != 0u) {
         return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
-    }
-
-    uint32_t pix_fmt = ZIZHAN_VPU_PIXFMT_NV12_VIDEO;
-    const uint8_t *cfg_ptr = NULL;
-    size_t cfg_len = 0u;
-
-    size_t pos = 86u;
-    const size_t end = (size_t)desc_sz;
-    while (pos < end) {
-        if (end - pos < 4u) {
-            break;
-        }
-        const uint32_t asz = zizhan_vtpv_be32_get(fds + pos);
-        if (asz == 0u) {
-            break; /* Optional QuickTime 4-byte zero terminator */
-        }
-        if (asz < 8u || (size_t)asz > end - pos) {
-            return ZIZHAN_VTPV_ERR_BAD_DATA;
-        }
-        const uint32_t atype = zizhan_vtpv_be32_get(fds + pos + 4u);
-        const uint8_t *apay = fds + pos + 8u;
-        const size_t apay_len = (size_t)asz - 8u;
-
-        if (atype == ZIZHAN_VTPV_ATOM_COLR) {
-            if (apay_len >= 11u &&
-                zizhan_vtpv_be32_get(apay) == ZIZHAN_VTPV_ATOM_NCLX &&
-                (apay[10] & 0x80u) != 0u) {
-                pix_fmt = ZIZHAN_VPU_PIXFMT_NV12_FULL;
-            }
-        } else if (atype == ZIZHAN_VTPV_ATOM_FIEL) {
-            if (apay_len >= 1u && apay[0] > 1u) {
-                return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT; /* Reject interlaced video -> SW */
-            }
-        } else if (abi_codec == ZIZHAN_VPU_CODEC_H264 && atype == ZIZHAN_VTPV_ATOM_AVCC) {
-            cfg_ptr = apay;
-            cfg_len = apay_len;
-        } else if (abi_codec == ZIZHAN_VPU_CODEC_HEVC && atype == ZIZHAN_VTPV_ATOM_HVCC) {
-            cfg_ptr = apay;
-            cfg_len = apay_len;
-        }
-        pos += (size_t)asz;
     }
 
     if (!cfg_ptr || cfg_len == 0u || cfg_len > ZIZHAN_VPU_EXTRADATA_MAX_BYTES) {
@@ -1163,7 +1150,6 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fds(const uint8_t *fds,
         if (prof != 66u && prof != 77u && prof != 100u) {
             return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
         }
-        /* Walk past SPS/PPS to inspect optional High-profile chroma/depth tail if present */
         size_t p = 6u;
         const uint32_t nsps = (uint32_t)(cfg_ptr[5] & 0x1fu);
         for (uint32_t i = 0u; i < nsps && p + 2u <= cfg_len; ++i) {
@@ -1209,9 +1195,11 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fds(const uint8_t *fds,
         }
     }
 
-    if (zizhan_vpu_nal_configure(nal_scratch, abi_codec, nal_fmt, cfg_ptr, cfg_len) !=
-        ZIZHAN_VPU_STATUS_OK) {
-        return ZIZHAN_VTPV_ERR_BAD_DATA;
+    if (nal_scratch) {
+        if (zizhan_vpu_nal_configure(nal_scratch, abi_codec, nal_fmt, cfg_ptr, cfg_len) !=
+            ZIZHAN_VPU_STATUS_OK) {
+            return ZIZHAN_VTPV_ERR_BAD_DATA;
+        }
     }
 
     out->codec_fourcc = codec;
@@ -1225,11 +1213,87 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fds(const uint8_t *fds,
     return ZIZHAN_VTPV_ERR_OK;
 }
 
+/* Validates QuickTime ImageDescription ('=fds'), 8-bit 4:2:0 profile/depth, avcC/hvcC parameter
+ * sets, and SM8475 <= 1920x1088 hardware budget.
+ * Returns 0 on success, ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT (-12910) for clean SW fallback on 4K/10-bit,
+ * or ZIZHAN_VTPV_ERR_BAD_DATA (-12909) on corrupt container framing. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fds(const uint8_t *fds,
+                                            size_t fds_len,
+                                            ZizhanVtPvFormatDesc *out,
+                                            ZizhanVpuNalState *nal_scratch) {
+    if (!fds || !out || !nal_scratch || fds_len < 86u || fds_len > 65536u) {
+        return ZIZHAN_VTPV_ERR_BAD_DATA;
+    }
+    zizhan_vpu_mem_zero_local(out, sizeof(*out));
+    const uint32_t desc_sz = zizhan_vtpv_be32_get(fds + 0u);
+    if (desc_sz < 86u || (size_t)desc_sz > fds_len) {
+        return ZIZHAN_VTPV_ERR_BAD_DATA;
+    }
+    const uint32_t codec = zizhan_vtpv_be32_get(fds + 4u);
+    const uint32_t width = (uint32_t)zizhan_vpu_be16_get(fds + 32u);
+    const uint32_t height = (uint32_t)zizhan_vpu_be16_get(fds + 34u);
+
+    if (codec != ZIZHAN_VTPV_CODEC_AVC1 &&
+        codec != ZIZHAN_VTPV_CODEC_HVC1 &&
+        codec != ZIZHAN_VTPV_CODEC_HEV1) {
+        return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
+    }
+
+    uint32_t pix_fmt = ZIZHAN_VPU_PIXFMT_NV12_VIDEO;
+    const uint8_t *cfg_ptr = NULL;
+    size_t cfg_len = 0u;
+
+    size_t pos = 86u;
+    const size_t end = (size_t)desc_sz;
+    while (pos < end) {
+        if (end - pos < 4u) {
+            break;
+        }
+        const uint32_t asz = zizhan_vtpv_be32_get(fds + pos);
+        if (asz == 0u) {
+            break; /* Optional QuickTime 4-byte zero terminator */
+        }
+        if (asz < 8u || (size_t)asz > end - pos) {
+            return ZIZHAN_VTPV_ERR_BAD_DATA;
+        }
+        const uint32_t atype = zizhan_vtpv_be32_get(fds + pos + 4u);
+        const uint8_t *apay = fds + pos + 8u;
+        const size_t apay_len = (size_t)asz - 8u;
+
+        if (atype == ZIZHAN_VTPV_ATOM_COLR) {
+            if (apay_len >= 11u &&
+                zizhan_vtpv_be32_get(apay) == ZIZHAN_VTPV_ATOM_NCLX &&
+                (apay[10] & 0x80u) != 0u) {
+                pix_fmt = ZIZHAN_VPU_PIXFMT_NV12_FULL;
+            }
+        } else if (atype == ZIZHAN_VTPV_ATOM_FIEL) {
+            if (apay_len >= 1u && apay[0] > 1u) {
+                return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT; /* Reject interlaced video -> SW */
+            }
+        } else if (codec == ZIZHAN_VTPV_CODEC_AVC1 && atype == ZIZHAN_VTPV_ATOM_AVCC) {
+            cfg_ptr = apay;
+            cfg_len = apay_len;
+        } else if ((codec == ZIZHAN_VTPV_CODEC_HVC1 || codec == ZIZHAN_VTPV_CODEC_HEV1) &&
+                   atype == ZIZHAN_VTPV_ATOM_HVCC) {
+            cfg_ptr = apay;
+            cfg_len = apay_len;
+        }
+        pos += (size_t)asz;
+    }
+
+    return zizhan_vtpv_validate_codec_config(
+        codec, width, height, pix_fmt, cfg_ptr, cfg_len, out, nal_scratch);
+}
+
 typedef struct {
-    const uint8_t *sample_ptr;
-    size_t         sample_bytes;
-    int64_t        pts_us;
-    int            has_pts;
+    const uint8_t       *sample_ptr;
+    size_t               sample_bytes;
+    int64_t              pts_us;
+    int64_t              dts_us;
+    int                  has_pts;
+    int                  has_dts;
+    int                  has_fdsc;
+    ZizhanVtPvFormatDesc fdsc;
 } ZizhanVtPvSampleBuf;
 
 ZIZHAN_VPU_INLINE int64_t zizhan_vtpv_cmtime_to_us(int64_t value, int32_t timescale) {
@@ -1249,11 +1313,323 @@ ZIZHAN_VPU_INLINE int64_t zizhan_vtpv_cmtime_to_us(int64_t value, int32_t timesc
     return q * 1000000LL + (r * 1000000LL) / ts;
 }
 
-/* Parses serialized FigSampleBuffer ('sbuf' inside '=sbf') to extract 'sdat' bitstream slice
- * and optional 'stia' CMSampleTimingInfo presentationTimeStamp. */
-ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_sbuf(const uint8_t *sbf,
-                                             size_t sbf_len,
-                                             ZizhanVtPvSampleBuf *out) {
+ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_cmtime_le(const uint8_t *raw24, int64_t *out_us) {
+    if (!raw24 || !out_us) {
+        return 0;
+    }
+    const int64_t val = (int64_t)zizhan_vpu_le64_get(raw24 + 0u);
+    const int32_t scale = (int32_t)zizhan_vpu_le32_get(raw24 + 8u);
+    const uint32_t fl = zizhan_vpu_le32_get(raw24 + 12u);
+    if ((fl & 1u) != 0u && (fl & 0xeu) == 0u && scale > 0) {
+        *out_us = zizhan_vtpv_cmtime_to_us(val, scale);
+        return 1;
+    }
+    return 0;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_top_ascii(const uint8_t *pls,
+                                                   size_t pls_len,
+                                                   const char **out_str,
+                                                   size_t *out_len) {
+    ZizhanVtPlistReader pr;
+    if (zizhan_vtpv_bplist_init(&pr, pls, pls_len) != 0) {
+        return -1;
+    }
+    return zizhan_vtpv_bplist_get_ascii(&pr, pr.top_object, out_str, out_len);
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_top_data(const uint8_t *pls,
+                                                  size_t pls_len,
+                                                  const uint8_t **out_data,
+                                                  size_t *out_len) {
+    ZizhanVtPlistReader pr;
+    if (zizhan_vtpv_bplist_init(&pr, pls, pls_len) != 0) {
+        return -1;
+    }
+    return zizhan_vtpv_bplist_get_data(&pr, pr.top_object, out_data, out_len);
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_top_bool(const uint8_t *pls,
+                                                  size_t pls_len,
+                                                  int *out_bool) {
+    ZizhanVtPlistReader pr;
+    if (zizhan_vtpv_bplist_init(&pr, pls, pls_len) != 0) {
+        return -1;
+    }
+    return zizhan_vtpv_bplist_get_bool(&pr, pr.top_object, out_bool);
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vtpv_bplist_top_int(const uint8_t *pls,
+                                                 size_t pls_len,
+                                                 int64_t *out_val) {
+    ZizhanVtPlistReader pr;
+    if (zizhan_vtpv_bplist_init(&pr, pls, pls_len) != 0) {
+        return -1;
+    }
+    return zizhan_vtpv_bplist_get_int(&pr, pr.top_object, out_val);
+}
+
+/* Scans an inner SampleDescriptionExtensionAtoms 'dict' payload for 'avcC'/'hvcC'/'colr'/'fiel'. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_scan_sdea_dict(const uint8_t *dict_pay,
+                                                 size_t dict_len,
+                                                 uint32_t codec,
+                                                 uint32_t *io_pix_fmt,
+                                                 const uint8_t **io_cfg_ptr,
+                                                 size_t *io_cfg_len) {
+    size_t pos = 0u;
+    while (pos < dict_len) {
+        if (dict_len - pos < 8u) {
+            return ZIZHAN_VTPV_ERR_BAD_DATA;
+        }
+        const uint32_t ksz = zizhan_vtpv_be32_get(dict_pay + pos);
+        const uint32_t kcc = zizhan_vtpv_be32_get(dict_pay + pos + 4u);
+        if (ksz < 8u || (size_t)ksz > dict_len - pos) {
+            return ZIZHAN_VTPV_ERR_BAD_DATA;
+        }
+        if (kcc == ZIZHAN_VTPV_ATOM_KEYV) {
+            const uint8_t *kv = dict_pay + pos + 8u;
+            const size_t kv_len = (size_t)ksz - 8u;
+            const char *kstr = NULL;
+            size_t kstr_len = 0u;
+            const uint8_t *dptr = NULL;
+            size_t dlen = 0u;
+            size_t sub = 0u;
+            while (sub < kv_len) {
+                if (kv_len - sub < 8u) {
+                    return ZIZHAN_VTPV_ERR_BAD_DATA;
+                }
+                const uint32_t csz = zizhan_vtpv_be32_get(kv + sub);
+                const uint32_t ccc = zizhan_vtpv_be32_get(kv + sub + 4u);
+                if (csz < 8u || (size_t)csz > kv_len - sub) {
+                    return ZIZHAN_VTPV_ERR_BAD_DATA;
+                }
+                const uint8_t *cpay = kv + sub + 8u;
+                const size_t clen = (size_t)csz - 8u;
+                if (ccc == ZIZHAN_VTPV_ATOM_STRK) {
+                    if (zizhan_vtpv_bplist_top_ascii(cpay, clen, &kstr, &kstr_len) != 0) {
+                        return ZIZHAN_VTPV_ERR_BAD_DATA;
+                    }
+                } else if (ccc == ZIZHAN_VTPV_ATOM_DATV) {
+                    if (zizhan_vtpv_bplist_top_data(cpay, clen, &dptr, &dlen) != 0) {
+                        return ZIZHAN_VTPV_ERR_BAD_DATA;
+                    }
+                }
+                sub += (size_t)csz;
+            }
+            if (kstr && dptr) {
+                if (zizhan_vtpv_str_eq(kstr, kstr_len, "colr")) {
+                    if (dlen >= 11u &&
+                        zizhan_vtpv_be32_get(dptr) == ZIZHAN_VTPV_ATOM_NCLX &&
+                        (dptr[10] & 0x80u) != 0u) {
+                        *io_pix_fmt = ZIZHAN_VPU_PIXFMT_NV12_FULL;
+                    }
+                } else if (zizhan_vtpv_str_eq(kstr, kstr_len, "fiel")) {
+                    if (dlen >= 1u && dptr[0] > 1u) {
+                        return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
+                    }
+                } else if (codec == ZIZHAN_VTPV_CODEC_AVC1 &&
+                           zizhan_vtpv_str_eq(kstr, kstr_len, "avcC")) {
+                    *io_cfg_ptr = dptr;
+                    *io_cfg_len = dlen;
+                } else if ((codec == ZIZHAN_VTPV_CODEC_HVC1 || codec == ZIZHAN_VTPV_CODEC_HEV1) &&
+                           zizhan_vtpv_str_eq(kstr, kstr_len, "hvcC")) {
+                    *io_cfg_ptr = dptr;
+                    *io_cfg_len = dlen;
+                }
+            }
+        }
+        pos += (size_t)ksz;
+    }
+    return ZIZHAN_VTPV_ERR_OK;
+}
+
+/* Non-recursive parser for 22H374 'fdsc' (_vtParavirtualizationAtomWriterAppendCMFormatDescription
+ * @ 0x192ad9268) embedded inside 'sbuf' on mid-session CMFormatDescription transitions. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fdsc_atom(const uint8_t *fdsc_pay,
+                                                  size_t fdsc_len,
+                                                  ZizhanVtPvFormatDesc *out,
+                                                  ZizhanVpuNalState *nal_scratch) {
+    if (!fdsc_pay || !out || fdsc_len < 24u || fdsc_len > 65536u) {
+        return ZIZHAN_VTPV_ERR_BAD_DATA;
+    }
+    zizhan_vpu_mem_zero_local(out, sizeof(*out));
+
+    int has_mdia = 0;
+    int has_vdim = 0;
+    int has_codc = 0;
+    uint32_t mdia = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t codec = 0u;
+    const uint8_t *extn_pay = NULL;
+    size_t extn_len = 0u;
+
+    size_t pos = 0u;
+    while (pos < fdsc_len) {
+        if (fdsc_len - pos < 8u) {
+            return ZIZHAN_VTPV_ERR_BAD_DATA;
+        }
+        const uint32_t asz = zizhan_vtpv_be32_get(fdsc_pay + pos);
+        const uint32_t acc = zizhan_vtpv_be32_get(fdsc_pay + pos + 4u);
+        if (asz < 8u || (size_t)asz > fdsc_len - pos) {
+            return ZIZHAN_VTPV_ERR_BAD_DATA;
+        }
+        const uint8_t *apay = fdsc_pay + pos + 8u;
+        const size_t alen = (size_t)asz - 8u;
+        if (acc == ZIZHAN_VTPV_ATOM_MDIA) {
+            if (alen != 4u) {
+                return ZIZHAN_VTPV_ERR_BAD_DATA;
+            }
+            mdia = zizhan_vpu_le32_get(apay);
+            has_mdia = 1;
+        } else if (acc == ZIZHAN_VTPV_ATOM_VDIM) {
+            if (alen != 8u) {
+                return ZIZHAN_VTPV_ERR_BAD_DATA;
+            }
+            width = zizhan_vpu_le32_get(apay + 0u);
+            height = zizhan_vpu_le32_get(apay + 4u);
+            has_vdim = 1;
+        } else if (acc == ZIZHAN_VTPV_ATOM_CODC) {
+            if (alen != 4u) {
+                return ZIZHAN_VTPV_ERR_BAD_DATA;
+            }
+            codec = zizhan_vpu_le32_get(apay);
+            has_codc = 1;
+        } else if (acc == ZIZHAN_VTPV_ATOM_EXTN) {
+            extn_pay = apay;
+            extn_len = alen;
+        }
+        pos += (size_t)asz;
+    }
+
+    if (!has_mdia || !has_vdim || !has_codc || !extn_pay || extn_len < 8u) {
+        return ZIZHAN_VTPV_ERR_BAD_DATA;
+    }
+    if (mdia != ZIZHAN_VTPV_ATOM_VIDE) {
+        return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
+    }
+    if (codec != ZIZHAN_VTPV_CODEC_AVC1 &&
+        codec != ZIZHAN_VTPV_CODEC_HVC1 &&
+        codec != ZIZHAN_VTPV_CODEC_HEV1) {
+        return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
+    }
+
+    uint32_t pix_fmt = ZIZHAN_VPU_PIXFMT_NV12_VIDEO;
+    const uint8_t *cfg_ptr = NULL;
+    size_t cfg_len = 0u;
+
+    /* Traverse 'extn' -> outer 'dict' -> 'keyv' children */
+    size_t epos = 0u;
+    while (epos < extn_len) {
+        if (extn_len - epos < 8u) {
+            return ZIZHAN_VTPV_ERR_BAD_DATA;
+        }
+        const uint32_t dsz = zizhan_vtpv_be32_get(extn_pay + epos);
+        const uint32_t dcc = zizhan_vtpv_be32_get(extn_pay + epos + 4u);
+        if (dsz < 8u || (size_t)dsz > extn_len - epos) {
+            return ZIZHAN_VTPV_ERR_BAD_DATA;
+        }
+        if (dcc == ZIZHAN_VTPV_ATOM_DICT) {
+            const uint8_t *dpay = extn_pay + epos + 8u;
+            const size_t dlen = (size_t)dsz - 8u;
+            size_t kpos = 0u;
+            while (kpos < dlen) {
+                if (dlen - kpos < 8u) {
+                    return ZIZHAN_VTPV_ERR_BAD_DATA;
+                }
+                const uint32_t ksz = zizhan_vtpv_be32_get(dpay + kpos);
+                const uint32_t kcc = zizhan_vtpv_be32_get(dpay + kpos + 4u);
+                if (ksz < 8u || (size_t)ksz > dlen - kpos) {
+                    return ZIZHAN_VTPV_ERR_BAD_DATA;
+                }
+                if (kcc == ZIZHAN_VTPV_ATOM_KEYV) {
+                    const uint8_t *kv = dpay + kpos + 8u;
+                    const size_t kv_len = (size_t)ksz - 8u;
+                    int has_idxk = 0;
+                    uint16_t idxk_val = 0u;
+                    const char *kstr = NULL;
+                    size_t kstr_len = 0u;
+                    const uint8_t *sub_dict = NULL;
+                    size_t sub_dict_len = 0u;
+                    int has_bool = 0;
+                    int bool_val = 0;
+                    int has_int = 0;
+                    int64_t int_val = 0LL;
+
+                    size_t sub = 0u;
+                    while (sub < kv_len) {
+                        if (kv_len - sub < 8u) {
+                            return ZIZHAN_VTPV_ERR_BAD_DATA;
+                        }
+                        const uint32_t csz = zizhan_vtpv_be32_get(kv + sub);
+                        const uint32_t ccc = zizhan_vtpv_be32_get(kv + sub + 4u);
+                        if (csz < 8u || (size_t)csz > kv_len - sub) {
+                            return ZIZHAN_VTPV_ERR_BAD_DATA;
+                        }
+                        const uint8_t *cpay = kv + sub + 8u;
+                        const size_t clen = (size_t)csz - 8u;
+                        if (ccc == ZIZHAN_VTPV_ATOM_IDXK) {
+                            if (clen != 2u) {
+                                return ZIZHAN_VTPV_ERR_BAD_DATA;
+                            }
+                            idxk_val = (uint16_t)((uint16_t)cpay[0] | ((uint16_t)cpay[1] << 8));
+                            has_idxk = 1;
+                        } else if (ccc == ZIZHAN_VTPV_ATOM_STRK) {
+                            if (zizhan_vtpv_bplist_top_ascii(cpay, clen, &kstr, &kstr_len) != 0) {
+                                return ZIZHAN_VTPV_ERR_BAD_DATA;
+                            }
+                        } else if (ccc == ZIZHAN_VTPV_ATOM_DICT) {
+                            sub_dict = cpay;
+                            sub_dict_len = clen;
+                        } else if (ccc == ZIZHAN_VTPV_ATOM_BULV) {
+                            if (zizhan_vtpv_bplist_top_bool(cpay, clen, &bool_val) != 0) {
+                                return ZIZHAN_VTPV_ERR_BAD_DATA;
+                            }
+                            has_bool = 1;
+                        } else if (ccc == ZIZHAN_VTPV_ATOM_NMBV) {
+                            if (zizhan_vtpv_bplist_top_int(cpay, clen, &int_val) != 0) {
+                                return ZIZHAN_VTPV_ERR_BAD_DATA;
+                            }
+                            has_int = 1;
+                        }
+                        sub += (size_t)csz;
+                    }
+
+                    if (sub_dict) {
+                        /* idxk==49 is SampleDescriptionExtensionAtoms in 22H374; also accept strk or any extension atom dict */
+                        const int src_rc = zizhan_vtpv_scan_sdea_dict(
+                            sub_dict, sub_dict_len, codec, &pix_fmt, &cfg_ptr, &cfg_len);
+                        if (src_rc != ZIZHAN_VTPV_ERR_OK) {
+                            return src_rc;
+                        }
+                    }
+                    if (has_bool && kstr && zizhan_vtpv_str_eq(kstr, kstr_len, "FullRangeVideo") &&
+                        bool_val != 0) {
+                        pix_fmt = ZIZHAN_VPU_PIXFMT_NV12_FULL;
+                    }
+                    if (has_int &&
+                        ((has_idxk && idxk_val == 62u) ||
+                         (kstr && zizhan_vtpv_str_eq(kstr, kstr_len, "FieldCount"))) &&
+                        int_val > 1LL) {
+                        return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
+                    }
+                }
+                kpos += (size_t)ksz;
+            }
+        }
+        epos += (size_t)dsz;
+    }
+
+    return zizhan_vtpv_validate_codec_config(
+        codec, width, height, pix_fmt, cfg_ptr, cfg_len, out, nal_scratch);
+}
+
+/* Parses serialized FigSampleBuffer ('sbuf' inside '=sbf') to extract 'sdat' bitstream slice,
+ * 'stia' / 'opts' PTS & DTS timing, and optional mid-stream 'fdsc' CMFormatDescription. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_sbuf_ex(const uint8_t *sbf,
+                                                size_t sbf_len,
+                                                ZizhanVtPvSampleBuf *out,
+                                                ZizhanVpuNalState *nal_scratch) {
     if (!sbf || !out || sbf_len < 16u || sbf_len > ZIZHAN_VTPV_MAX_SEND_BYTES) {
         return ZIZHAN_VTPV_ERR_BAD_DATA;
     }
@@ -1263,6 +1639,9 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_sbuf(const uint8_t *sbf,
     if (outer_cc != ZIZHAN_VTPV_ATOM_SBUF || outer_sz < 16u || (size_t)outer_sz > sbf_len) {
         return ZIZHAN_VTPV_ERR_BAD_DATA;
     }
+
+    int has_opts_pts = 0;
+    int64_t opts_pts_us = 0LL;
 
     size_t pos = 8u;
     const size_t end = (size_t)outer_sz;
@@ -1284,23 +1663,49 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_sbuf(const uint8_t *sbf,
             out->sample_ptr = cpay;
             out->sample_bytes = clen;
         } else if (ccc == ZIZHAN_VTPV_ATOM_STIA && clen >= 48u) {
-            /* CMSampleTimingInfo: duration[0..23], presentationTimeStamp[24..47] (arm64 LE) */
-            const uint8_t *pts = cpay + 24u;
-            const int64_t val = (int64_t)zizhan_vpu_le64_get(pts + 0u);
-            const int32_t scale = (int32_t)zizhan_vpu_le32_get(pts + 8u);
-            const uint32_t fl = zizhan_vpu_le32_get(pts + 12u);
-            if ((fl & 1u) != 0u && (fl & 0xeu) == 0u && scale > 0) {
-                out->pts_us = zizhan_vtpv_cmtime_to_us(val, scale);
+            /* CMSampleTimingInfo: duration[0..23], PTS[24..47], DTS[48..71] (arm64 LE) */
+            int64_t pts_v = 0LL;
+            if (zizhan_vtpv_parse_cmtime_le(cpay + 24u, &pts_v)) {
+                out->pts_us = pts_v;
                 out->has_pts = 1;
             }
+            if (clen >= 72u) {
+                int64_t dts_v = 0LL;
+                if (zizhan_vtpv_parse_cmtime_le(cpay + 48u, &dts_v)) {
+                    out->dts_us = dts_v;
+                    out->has_dts = 1;
+                }
+            }
+        } else if (ccc == ZIZHAN_VTPV_ATOM_OPTS && clen >= 24u) {
+            /* 22H374 0x192ad8bd0: OutputPresentationTimeStamp 24B LE CMTime */
+            if (zizhan_vtpv_parse_cmtime_le(cpay, &opts_pts_us)) {
+                has_opts_pts = 1;
+            }
+        } else if (ccc == ZIZHAN_VTPV_ATOM_FDSC) {
+            const int frc = zizhan_vtpv_parse_fdsc_atom(cpay, clen, &out->fdsc, nal_scratch);
+            if (frc != ZIZHAN_VTPV_ERR_OK) {
+                return frc;
+            }
+            out->has_fdsc = 1;
         }
         pos += (size_t)csz;
+    }
+
+    if (!out->has_pts && has_opts_pts) {
+        out->pts_us = opts_pts_us;
+        out->has_pts = 1;
     }
 
     if (!out->sample_ptr || out->sample_bytes == 0u) {
         return ZIZHAN_VTPV_ERR_BAD_DATA;
     }
     return ZIZHAN_VTPV_ERR_OK;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_sbuf(const uint8_t *sbf,
+                                             size_t sbf_len,
+                                             ZizhanVtPvSampleBuf *out) {
+    return zizhan_vtpv_parse_sbuf_ex(sbf, sbf_len, out, NULL);
 }
 
 /* =========================================================================
@@ -1929,9 +2334,15 @@ ZIZHAN_VPU_INLINE int32_t zizhan_vtpv_status_to_vt_err(int st) {
     switch (st) {
     case ZIZHAN_VPU_STATUS_OK:
     case ZIZHAN_VPU_STATUS_NEED_MORE:
+    case ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE:
         return ZIZHAN_VTPV_ERR_OK;
     case ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED:
+    case ZIZHAN_VPU_STATUS_ERR_FW_MISSING:
+    case ZIZHAN_VPU_STATUS_ERR_QUARANTINED:
+    case ZIZHAN_VPU_STATUS_ERR_BUSY:
         return ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
+    case ZIZHAN_VPU_STATUS_ERR_ABORTED:
+        return ZIZHAN_VTPV_ERR_INVALID_SESSION;
     case ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT:
         return ZIZHAN_VTPV_ERR_BAD_DATA;
     case ZIZHAN_VPU_STATUS_ERR_NO_MEMORY:

@@ -7,5 +7,6 @@
 #include "ZizhanVpuAbi.h"
 #include "ZizhanVpuNalConvert.h"
 #include "ZizhanVpuMultiPlan.h"
+#include "ZizhanVpuStreamVecs.h"
 
 #endif /* ZIZHAN_VPU_SERVICE_PROTO_H */

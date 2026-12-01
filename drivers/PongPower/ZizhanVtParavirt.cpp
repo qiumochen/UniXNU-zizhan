@@ -145,6 +145,7 @@ struct VtKernelSession {
     bool hasSavedFormat = false;
     bool needReopenAfterSleep = false;
     uint32_t sleepPreempted = 0u;
+    uint32_t stoppingFlag = 0u;
 
     bool stopping = false;
     bool workerRunning = false;
@@ -515,11 +516,9 @@ public:
 
     static uint64_t hostAllocReqIdCb(void *ctx, int *outStopping) {
         auto *s = static_cast<VtKernelSession *>(ctx);
-        IOLockLock(s->lock);
         if (outStopping) {
-            *outStopping = s->stopping ? 1 : 0;
+            *outStopping = (__atomic_load_n(&s->stoppingFlag, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
         }
-        IOLockUnlock(s->lock);
         uint64_t reqId = __atomic_fetch_add(&gNextGlobalHostReqId, 1ULL, __ATOMIC_RELAXED);
         if (reqId == 0ULL) {
             reqId = __atomic_fetch_add(&gNextGlobalHostReqId, 1ULL, __ATOMIC_RELAXED);
@@ -529,10 +528,7 @@ public:
 
     static int hostIsStoppingCb(void *ctx) {
         auto *s = static_cast<VtKernelSession *>(ctx);
-        IOLockLock(s->lock);
-        const int stopNow = s->stopping ? 1 : 0;
-        IOLockUnlock(s->lock);
-        return stopNow;
+        return (__atomic_load_n(&s->stoppingFlag, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
     }
 
     static void hostEnqueueToGuestCb(void *ctx, const uint8_t *pkt, size_t pktLen) {
@@ -716,8 +712,10 @@ public:
         zizhan_vpu_mem_zero_local(&s->workerOpenOutScratch, sizeof(s->workerOpenOutScratch));
         s->workerOpenInScratch.abi_version = ZIZHAN_VPU_ABI_VERSION;
         s->workerOpenInScratch.codec = fd->abi_codec;
-        s->workerOpenInScratch.width = fd->width;
-        s->workerOpenInScratch.height = fd->height;
+        /* [VPU-05] Size session arena to full <= 1920x1088 budget so mid-stream 720p <-> 1080p
+         * DynamicIpsc transitions succeed in-place without recreating the HFI session! */
+        s->workerOpenInScratch.width = ZIZHAN_VPU_MAX_WIDTH;
+        s->workerOpenInScratch.height = ZIZHAN_VPU_MAX_HEIGHT;
         s->workerOpenInScratch.fps_num = 30u;
         s->workerOpenInScratch.fps_den = 1u;
         s->workerOpenInScratch.flags = ZIZHAN_VPU_OPEN_FLAG_DECODE_ORDER;
@@ -727,6 +725,8 @@ public:
         if (vrc != ZIZHAN_VPU_STATUS_OK) {
             return vrc;
         }
+        zizhan_vpu_kern_set_owner_abort(
+            s, s->workerOpenOutScratch.session_id, hostIsStoppingCb, s);
 
         zizhan_vpu_mem_zero_local(&s->workerCfgScratch, sizeof(s->workerCfgScratch));
         s->workerCfgScratch.abi_version = ZIZHAN_VPU_ABI_VERSION;
@@ -837,9 +837,57 @@ public:
             (s->vpuSessionId == 0u && !s->needReopenAfterSleep)) {
             vtErr = ZIZHAN_VTPV_ERR_INVALID_SESSION;
         } else if (zizhan_vtpv_get_bytes(
-                       msg, ZIZHAN_VTPV_KEY_SBF, ZIZHAN_VTPV_CC_T_SBF, &sbfPtr, &sbfLen) != 0 ||
-                   zizhan_vtpv_parse_sbuf(sbfPtr, sbfLen, &sbuf) != ZIZHAN_VTPV_ERR_OK) {
+                       msg, ZIZHAN_VTPV_KEY_SBF, ZIZHAN_VTPV_CC_T_SBF, &sbfPtr, &sbfLen) != 0) {
             vtErr = ZIZHAN_VTPV_ERR_BAD_DATA;
+        } else {
+            vtErr = zizhan_vtpv_parse_sbuf_ex(sbfPtr, sbfLen, &sbuf, &s->workerNalScratch);
+        }
+
+        /* [VPU-05] Handle embedded 'fdsc' mid-session CMFormatDescription switches (22H374 sends
+         * 'dcan' -> 'dfin' -> 'dfrm(fdsc)' without calling 'dsta' again). */
+        bool fdscResChanged = false;
+        if (vtErr == ZIZHAN_VTPV_ERR_OK && sbuf.has_fdsc != 0) {
+            if (s->hasSavedFormat && sbuf.fdsc.abi_codec != s->savedFormat.abi_codec) {
+                vtErr = ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
+            } else {
+                fdscResChanged =
+                    s->hasSavedFormat &&
+                    (sbuf.fdsc.width != s->width || sbuf.fdsc.height != s->height);
+                const bool fmtChanged =
+                    !s->hasSavedFormat ||
+                    fdscResChanged ||
+                    sbuf.fdsc.width != s->savedFormat.width ||
+                    sbuf.fdsc.height != s->savedFormat.height ||
+                    sbuf.fdsc.pixel_format != s->savedFormat.pixel_format ||
+                    sbuf.fdsc.extradata_bytes != s->savedFormat.extradata_bytes ||
+                    (sbuf.fdsc.extradata_bytes > 0u &&
+                     memcmp(sbuf.fdsc.extradata_ptr,
+                            s->savedExtradata,
+                            sbuf.fdsc.extradata_bytes) != 0);
+                if (fmtChanged) {
+                    s->savedFormat = sbuf.fdsc;
+                    zizhan_vpu_mem_zero_local(s->savedExtradata, sizeof(s->savedExtradata));
+                    if (sbuf.fdsc.extradata_bytes > 0u &&
+                        sbuf.fdsc.extradata_bytes <= sizeof(s->savedExtradata)) {
+                        zizhan_vpu_mem_copy_local(
+                            s->savedExtradata, sbuf.fdsc.extradata_ptr, sbuf.fdsc.extradata_bytes);
+                    }
+                    s->savedFormat.extradata_ptr = s->savedExtradata;
+                    (void)zizhan_vpu_nal_configure(
+                        &s->savedNalProbe, sbuf.fdsc.abi_codec, sbuf.fdsc.nal_format,
+                        s->savedExtradata, sbuf.fdsc.extradata_bytes);
+                    s->pixelFormat = sbuf.fdsc.pixel_format;
+                    s->hasSavedFormat = true;
+                    if (!s->needReopenAfterSleep && s->vpuSessionId != 0u) {
+                        const int urc = zizhan_vpu_kern_update_nal_params(
+                            s, s->vpuSessionId, s->savedFormat.nal_format,
+                            s->savedExtradata, s->savedFormat.extradata_bytes);
+                        if (urc != ZIZHAN_VPU_STATUS_OK) {
+                            vtErr = vpuStatusToVtErr(urc);
+                        }
+                    }
+                }
+            }
         }
 
         /* [P1-3] Transparent post-WillSleep recovery: drop non-sync frames cleanly until IDR/IRAP */
@@ -873,8 +921,11 @@ public:
             return;
         }
 
-        /* Pre-fetch CVPixelBufferPool surfaces for zero-copy before submitting frame */
-        replenishZeroCopySurfaces(s);
+        /* Pre-fetch CVPixelBufferPool surfaces for zero-copy before submitting frame
+         * (skip stale-dimension prefetch when embedded 'fdsc' is switching resolution). */
+        if (!fdscResChanged) {
+            replenishZeroCopySurfaces(s);
+        }
         if (s->needReopenAfterSleep) {
             emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, ZIZHAN_VTPV_ERR_OK, it);
             return;
@@ -887,11 +938,69 @@ public:
         ZizhanVpuDecodeOut &decOut = s->workerDecOutScratch;
         zizhan_vpu_mem_zero_local(&decOut, sizeof(decOut));
         const uint32_t vpuFlags = ZIZHAN_VPU_DEC_FLAG_SYNC_WAIT;
-        const int vrc = zizhan_vpu_kern_decode_bitstream(
-            s, s->vpuSessionId, vpuFlags, tag,
-            sbuf.has_pts ? sbuf.pts_us : guestFrm,
-            sbuf.sample_ptr, static_cast<uint32_t>(sbuf.sample_bytes),
-            ZIZHAN_VPU_FRAME_TIMEOUT_MS, &decOut);
+        const uint8_t *curBs = sbuf.sample_ptr;
+        uint32_t curBsBytes = static_cast<uint32_t>(sbuf.sample_bytes);
+        int vrc = ZIZHAN_VPU_STATUS_OK;
+
+        for (uint32_t pass = 0u; pass < 16u; ++pass) {
+            zizhan_vpu_mem_zero_local(&decOut, sizeof(decOut));
+            vrc = zizhan_vpu_kern_decode_bitstream(
+                s, s->vpuSessionId, vpuFlags, tag,
+                sbuf.has_pts ? sbuf.pts_us : guestFrm,
+                curBs, curBsBytes,
+                ZIZHAN_VPU_FRAME_TIMEOUT_MS, &decOut);
+            curBs = nullptr;
+            curBsBytes = 0u;
+
+            if (vrc == ZIZHAN_VPU_STATUS_OK &&
+                (decOut.out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u &&
+                (decOut.out_flags & ZIZHAN_VPU_OUT_FLAG_DRC_PENDING) != 0u) {
+                if (decOut.out_frame_id == tag) {
+                    it->syncReplyPending = false;
+                }
+                (void)emitDecodedOutput(s, &decOut);
+                continue;
+            }
+
+            if (vrc == ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE) {
+                /* [VPU-05] Zero-copy DynamicIpsc: PORT_RAW is stopped and old SMMU SurfaceCacheEntries
+                 * are evicted; return old pool surfaces via Dfub, rebuild guest CVPixelBufferPool via
+                 * Dpba, prefetch new-resolution MiniIOSurfaces, and resume decoding in zero-copy! */
+                while (zizhan_vpu_kern_pop_aborted_zc_sids(
+                           s, s->vpuSessionId, s->workerAbortedSids,
+                           ZIZHAN_VTPV_MAX_HELD_SURFACES) > 0u) {
+                }
+                returnAllHeldSurfacesToGuest(s);
+
+                if (decOut.crop_width >= ZIZHAN_VPU_MIN_DIM &&
+                    decOut.crop_height >= ZIZHAN_VPU_MIN_DIM) {
+                    s->width = decOut.crop_width;
+                    s->height = decOut.crop_height;
+                    s->savedFormat.width = s->width;
+                    s->savedFormat.height = s->height;
+                }
+                s->bounceMode = false;
+
+                const size_t dpbaLen = zizhan_vtpv_build_dpba(
+                    s->workerMsgScratch, sizeof(s->workerMsgScratch),
+                    s->workerPlistScratch, sizeof(s->workerPlistScratch),
+                    s->uuid, s->width, s->height, s->pixelFormat);
+                if (dpbaLen > 0u) {
+                    s->client->enqueueToGuest(s->workerMsgScratch, dpbaLen);
+                }
+
+                replenishZeroCopySurfaces(s);
+                if (s->needReopenAfterSleep) {
+                    ZizhanVtPvFrameMeta discarded{};
+                    (void)zizhan_vtpv_frame_meta_pop(s->frameMeta, tag, &discarded);
+                    emitDroppedFrameToGuest(
+                        s, guestFrm, dfl, msg->request_id, ZIZHAN_VTPV_ERR_OK, it);
+                    return;
+                }
+                continue;
+            }
+            break;
+        }
 
         returnAbortedZeroCopySurfaces(s);
 
@@ -910,6 +1019,24 @@ public:
         }
 
         if ((decOut.out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u) {
+            if ((decOut.out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) == 0u &&
+                decOut.crop_width >= ZIZHAN_VPU_MIN_DIM &&
+                decOut.crop_height >= ZIZHAN_VPU_MIN_DIM &&
+                (decOut.crop_width != s->width || decOut.crop_height != s->height)) {
+                /* Bounce-mode DynamicIpsc: evict unbound stale-size pool surfaces & update Dpba */
+                returnAllHeldSurfacesToGuest(s);
+                s->width = decOut.crop_width;
+                s->height = decOut.crop_height;
+                s->savedFormat.width = s->width;
+                s->savedFormat.height = s->height;
+                const size_t dpbaLen = zizhan_vtpv_build_dpba(
+                    s->workerMsgScratch, sizeof(s->workerMsgScratch),
+                    s->workerPlistScratch, sizeof(s->workerPlistScratch),
+                    s->uuid, s->width, s->height, s->pixelFormat);
+                if (dpbaLen > 0u) {
+                    s->client->enqueueToGuest(s->workerMsgScratch, dpbaLen);
+                }
+            }
             if (decOut.out_frame_id == tag) {
                 it->syncReplyPending = false; /* emitDecodedOutput guarantees sync dfrm reply */
             }
@@ -1047,8 +1174,10 @@ public:
             return;
         }
         IOLockLock(s->lock);
+        __atomic_store_n(&s->stoppingFlag, 1u, __ATOMIC_RELEASE);
         s->stopping = true;
         s->invalidated = true;
+        zizhan_vpu_kern_wake_waiters();
         thread_wakeup(reinterpret_cast<event_t>(&s->pendingHostDone));
         thread_wakeup(reinterpret_cast<event_t>(&s->workHead));
         while (s->workerRunning && !s->workerExited) {
@@ -1558,10 +1687,19 @@ public:
             const uint8_t *fdsPtr = nullptr;
             size_t fdsLen = 0u;
             int32_t canAccept = 0;
+            const uint32_t sessAbiCodec =
+                (sess->codecFourcc == ZIZHAN_VTPV_CODEC_AVC1)
+                    ? ZIZHAN_VPU_CODEC_H264
+                    : ((sess->codecFourcc == ZIZHAN_VTPV_CODEC_HVC1 ||
+                        sess->codecFourcc == ZIZHAN_VTPV_CODEC_HEV1)
+                           ? ZIZHAN_VPU_CODEC_HEVC
+                           : 0u);
             if (!sess->invalidated &&
+                sessAbiCodec != 0u &&
                 zizhan_vtpv_get_bytes(&msg, ZIZHAN_VTPV_KEY_FDS, ZIZHAN_VTPV_CC_T_FDS, &fdsPtr, &fdsLen) == 0 &&
                 zizhan_vtpv_parse_fds(fdsPtr, fdsLen, &fCmdScratch->fd, &fCmdScratch->nal) == ZIZHAN_VTPV_ERR_OK &&
-                fCmdScratch->fd.codec_fourcc == sess->codecFourcc) {
+                fCmdScratch->fd.abi_codec == sessAbiCodec &&
+                (!sess->hasSavedFormat || fCmdScratch->fd.abi_codec == sess->savedFormat.abi_codec)) {
                 canAccept = 1;
             }
             const size_t rlen = zizhan_vtpv_build_dcan_reply(

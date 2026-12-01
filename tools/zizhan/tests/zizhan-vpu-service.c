@@ -1748,6 +1748,82 @@ static void test_vpu04_1080p_dual_session_smmu_bank0_zc_and_pm(void) {
     free(ly_h264);
 }
 
+static void test_vpu05_bframe_vecs_and_ready_fifo_guard(void) {
+    assert(ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE == 2);
+    assert(ZIZHAN_VPU_STATUS_ERR_ABORTED == -114);
+    assert(ZIZHAN_VPU_MULTI_MAX_DPB_SLOTS == 20u);
+    assert(ZIZHAN_VPU_MULTI_PTS_RING_SIZE == 256u);
+
+    /* 1. Verify NAL converter handles 720p High Profile H.264 & Main Profile HEVC B-frame vectors */
+    ZizhanVpuNalState *nst = (ZizhanVpuNalState *)calloc(1u, sizeof(*nst));
+    uint8_t *annexb = (uint8_t *)calloc(1u, 65536u);
+    assert(nst && annexb);
+
+    assert(zizhan_vpu_nal_configure(
+               nst, ZIZHAN_VPU_CODEC_H264, ZIZHAN_VPU_NAL_FMT_AVCC,
+               kZizhanVpu720pBframeAvcC, sizeof(kZizhanVpu720pBframeAvcC)) == ZIZHAN_VPU_STATUS_OK);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        size_t out_len = 0u;
+        int is_key = 0;
+        assert(zizhan_vpu_nal_to_annexb(
+                   nst, kZizhanVpuH264_720pBframeVecs[i].sample,
+                   kZizhanVpuH264_720pBframeVecs[i].sample_bytes,
+                   annexb, 65536u, &out_len, &is_key) == ZIZHAN_VPU_STATUS_OK);
+        assert(is_key == (int)kZizhanVpuH264_720pBframeVecs[i].is_idr);
+        assert(out_len > kZizhanVpuH264_720pBframeVecs[i].sample_bytes - 4u);
+    }
+
+    assert(zizhan_vpu_nal_configure(
+               nst, ZIZHAN_VPU_CODEC_HEVC, ZIZHAN_VPU_NAL_FMT_HVCC,
+               kZizhanVpu720pBframeHvcC, sizeof(kZizhanVpu720pBframeHvcC)) == ZIZHAN_VPU_STATUS_OK);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        size_t out_len = 0u;
+        int is_key = 0;
+        assert(zizhan_vpu_nal_to_annexb(
+                   nst, kZizhanVpuHevc_720pBframeVecs[i].sample,
+                   kZizhanVpuHevc_720pBframeVecs[i].sample_bytes,
+                   annexb, 65536u, &out_len, &is_key) == ZIZHAN_VPU_STATUS_OK);
+        assert(is_key == (int)kZizhanVpuHevc_720pBframeVecs[i].is_idr);
+        assert(out_len > kZizhanVpuHevc_720pBframeVecs[i].sample_bytes - 4u);
+    }
+
+    /* 2. Verify unpopped internal ready_fifo slot is never clobbered by 0xA5 sentinel fill */
+    ZizhanVpuMultiLayout *ly = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly));
+    ZizhanVpuMultiSession *ms = (ZizhanVpuMultiSession *)calloc(1u, sizeof(*ms));
+    assert(ly && ms);
+    assert(zizhan_vpu_multi_layout_init(ly, 0u, 128u, 128u, 4u) == 0);
+    uint8_t *dec_va = (uint8_t *)calloc(1u, ly->decode_backing_bytes);
+    uint8_t *uc_va = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
+    assert(dec_va && uc_va);
+    zizhan_vpu_queues_init(uc_va, ZIZHAN_VPU_IOVA_BASE,
+                           (volatile uint32_t *)(uintptr_t)(uc_va + ZIZHAN_IRIS_SFR_OFFSET));
+    ms->hfi.session_id = 77u;
+    ms->hfi.dst_width = 128u;
+    ms->hfi.dst_height = 128u;
+    ms->ready_head = 0u;
+    ms->ready_count = 1u;
+    ms->ready_fifo[0].slot = 0u;
+    dec_va[ly->raw[0].backing_offset] = 0x52u; /* Decoded pixel byte */
+
+    uint32_t hdr = 1u;
+    uint32_t pkt = 1u;
+    ZizhanVpuMultiIo io;
+    memset(&io, 0, sizeof(io));
+    io.uc_va = uc_va;
+    io.io_header_id = &hdr;
+    io.io_packet_id = &pkt;
+    assert(zizhan_vpu_multi_requeue_raw_slot(&io, ly, dec_va, ms, 0u) == ZIZHAN_VPU_DEC_OK);
+    assert(dec_va[ly->raw[0].backing_offset] == 0x52u); /* Preserved, NOT overwritten with 0xA5! */
+    assert(ms->raw_slot_in_fw[0] == 0u);
+
+    free(uc_va);
+    free(dec_va);
+    free(ms);
+    free(ly);
+    free(annexb);
+    free(nst);
+}
+
 int main(void) {
     test_abi_and_budget_gates();
     test_nal_converter();
@@ -1756,6 +1832,7 @@ int main(void) {
     test_hevc_1080p_ctb32_alignment();
     test_dual_session_interleaved_msg_q_routing();
     test_vpu04_1080p_dual_session_smmu_bank0_zc_and_pm();
+    test_vpu05_bframe_vecs_and_ready_fifo_guard();
     puts("PASS zizhan-vpu-service");
     return 0;
 }

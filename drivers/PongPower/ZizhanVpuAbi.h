@@ -108,6 +108,7 @@ enum ZizhanVpuOutputOrder {
 #define ZIZHAN_VPU_OUT_FLAG_DROPPED             (1u << 3)
 #define ZIZHAN_VPU_OUT_FLAG_SHARED_RAW          (1u << 4)
 #define ZIZHAN_VPU_OUT_FLAG_KEYFRAME            (1u << 5)
+#define ZIZHAN_VPU_OUT_FLAG_DRC_PENDING         (1u << 6)
 
 /* ZizhanVpuFlushArgs::mode */
 enum ZizhanVpuFlushMode {
@@ -117,22 +118,24 @@ enum ZizhanVpuFlushMode {
 
 /* ZizhanVpuDecodeOut::status & service error codes */
 enum ZizhanVpuStatus {
-    ZIZHAN_VPU_STATUS_OK                = 0,
-    ZIZHAN_VPU_STATUS_NEED_MORE         = 1,   /* Input queued; reorder window waiting for more frames or DRAIN */
-    ZIZHAN_VPU_STATUS_ERR_ABI           = -100,
-    ZIZHAN_VPU_STATUS_ERR_BAD_ARG       = -101,
-    ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED   = -102,
-    ZIZHAN_VPU_STATUS_ERR_BUSY          = -103,
-    ZIZHAN_VPU_STATUS_ERR_SLEEPING      = -104,
-    ZIZHAN_VPU_STATUS_ERR_QUARANTINED   = -105,
-    ZIZHAN_VPU_STATUS_ERR_NO_MEMORY     = -106,
-    ZIZHAN_VPU_STATUS_ERR_FW_MISSING    = -107,
-    ZIZHAN_VPU_STATUS_ERR_HW_BOOT       = -108,
-    ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT   = -109,
-    ZIZHAN_VPU_STATUS_ERR_HFI_SESSION   = -110,
-    ZIZHAN_VPU_STATUS_ERR_TIMEOUT       = -111,
-    ZIZHAN_VPU_STATUS_ERR_NOT_FOUND     = -112,
-    ZIZHAN_VPU_STATUS_ERR_BAD_STATE     = -113
+    ZIZHAN_VPU_STATUS_OK                 = 0,
+    ZIZHAN_VPU_STATUS_NEED_MORE          = 1,   /* Input queued; reorder window waiting for more frames or DRAIN */
+    ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE = 2,   /* Zero-copy DynamicIpsc paused PORT_BITSTREAM awaiting new pool surfaces */
+    ZIZHAN_VPU_STATUS_ERR_ABI            = -100,
+    ZIZHAN_VPU_STATUS_ERR_BAD_ARG        = -101,
+    ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED    = -102,
+    ZIZHAN_VPU_STATUS_ERR_BUSY           = -103,
+    ZIZHAN_VPU_STATUS_ERR_SLEEPING       = -104,
+    ZIZHAN_VPU_STATUS_ERR_QUARANTINED    = -105,
+    ZIZHAN_VPU_STATUS_ERR_NO_MEMORY      = -106,
+    ZIZHAN_VPU_STATUS_ERR_FW_MISSING     = -107,
+    ZIZHAN_VPU_STATUS_ERR_HW_BOOT        = -108,
+    ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT    = -109,
+    ZIZHAN_VPU_STATUS_ERR_HFI_SESSION    = -110,
+    ZIZHAN_VPU_STATUS_ERR_TIMEOUT        = -111,
+    ZIZHAN_VPU_STATUS_ERR_NOT_FOUND      = -112,
+    ZIZHAN_VPU_STATUS_ERR_BAD_STATE      = -113,
+    ZIZHAN_VPU_STATUS_ERR_ABORTED        = -114
 };
 
 /* Explicit runtime PM states matching §2.3 state machine */

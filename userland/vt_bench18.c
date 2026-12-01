@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Phase 3 (VPU-03b-2 / VPU-04): Standard Apple VideoToolbox.framework hardware decode self-test
- * & 1080p multi-session benchmark CLI (vt-bench18) for iPadOS 18.7.10 (22H374) on Xiaomi MIX Fold 2
- * (zizhan, SM8475 Iris2).
+/* Phase 3..4 (VPU-03b-2 / VPU-04 / VPU-05): Standard Apple VideoToolbox.framework hardware decode
+ * self-test & real-stream stress benchmark CLI (vt-bench18) for iPadOS 18.7.10 (22H374) on
+ * Xiaomi MIX Fold 2 (zizhan, SM8475 Iris2).
  *
  * Exercises the zero-patch AppleVideoToolboxParavirtualizationDriver (,ver=4) + MiniIOSurface
  * 128x32=4096 zero-copy bridge end-to-end via public Apple frameworks:
@@ -13,7 +13,13 @@
  *         multi-point zero-error NV12 pixel verification & p50/p90/fps telemetry;
  *   8.    Dual-pthread concurrent 1920x1080 H.264 + 1920x1080 HEVC decode (2 x 12 = 24 frames),
  *         staggered session teardown (1 close + 1 active >1500 ms stays PM_ACTIVE), and full
- *         1500 ms Step 10 autosuspend to PM_OFF (pas_x0=0, non-fault fsr, quarantine=0). */
+ *         1500 ms Step 10 autosuspend to PM_OFF (pas_x0=0, non-fault fsr, quarantine=0);
+ *   9.    1280x720 B-frame reordering (bf=2, PTS != DTS, High/Main Profile) H.264 & HEVC decode
+ *         plus kVTDecodeFrame_DoNotOutputFrame preroll drop verification;
+ *   10.   Same-session mid-stream dynamic resolution switching (1280x720 -> 1920x1080 -> 1280x720)
+ *         for both H.264 and HEVC with 100% zero-copy surface eviction/rebuild;
+ *   11.   Mid-decode child process SIGKILL termination recovery, 0 quarantine, 1500 ms PM_OFF,
+ *         and subsequent 1080p hardware decode verification. */
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -24,15 +30,20 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "ZizhanVpuServiceProto.h"
@@ -40,6 +51,7 @@
 
 #define ZIZHAN_VPU_SELFTEST_LOCK_PATH "/tmp/zizhan-vpu-selftest.lock"
 
+extern char **environ;
 extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
 
 static int gConsoleFd = -1;
@@ -1185,8 +1197,799 @@ static int run_concurrent_1080p_stage(io_connect_t vpu_conn,
     return rc;
 }
 
+static CMVideoFormatDescriptionRef create_h264_720p_bframe_format_desc(void) {
+    /* Extract SPS (offset 8, len 25) and PPS (offset 36, len 6) from kZizhanVpu720pBframeAvcC */
+    const uint8_t *sps = kZizhanVpu720pBframeAvcC + 8u;
+    const size_t sps_len = 25u;
+    const uint8_t *pps = kZizhanVpu720pBframeAvcC + 36u;
+    const size_t pps_len = 6u;
+    const uint8_t *ptrs[2] = {sps, pps};
+    const size_t sizes[2] = {sps_len, pps_len};
+    CMVideoFormatDescriptionRef fmt = NULL;
+    const OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        kCFAllocatorDefault, 2u, ptrs, sizes, 4, &fmt);
+    if (st != noErr || !fmt) {
+        vt_log("ZIZHAN_VT_BENCH18: 720p H.264 B-frame format desc failed st=%d\n", (int)st);
+        return NULL;
+    }
+    const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
+    if (dim.width != 1280 || dim.height != 720) {
+        vt_log("ZIZHAN_VT_BENCH18: 720p H.264 bad dims %dx%d\n", (int)dim.width, (int)dim.height);
+        CFRelease(fmt);
+        return NULL;
+    }
+    return fmt;
+}
+
+static CMVideoFormatDescriptionRef create_hevc_720p_bframe_format_desc(void) {
+    /* Extract VPS (offset 28, len 24), SPS (offset 57, len 42), PPS (offset 104, len 6) */
+    const uint8_t *vps = kZizhanVpu720pBframeHvcC + 28u;
+    const size_t vps_len = 24u;
+    const uint8_t *sps = kZizhanVpu720pBframeHvcC + 57u;
+    const size_t sps_len = 42u;
+    const uint8_t *pps = kZizhanVpu720pBframeHvcC + 104u;
+    const size_t pps_len = 6u;
+    const uint8_t *ptrs[3] = {vps, sps, pps};
+    const size_t sizes[3] = {vps_len, sps_len, pps_len};
+    CMVideoFormatDescriptionRef fmt = NULL;
+    const OSStatus st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        kCFAllocatorDefault, 3u, ptrs, sizes, 4, NULL, &fmt);
+    if (st != noErr || !fmt) {
+        vt_log("ZIZHAN_VT_BENCH18: 720p HEVC B-frame format desc failed st=%d\n", (int)st);
+        return NULL;
+    }
+    const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
+    if (dim.width != 1280 || dim.height != 720) {
+        vt_log("ZIZHAN_VT_BENCH18: 720p HEVC bad dims %dx%d\n", (int)dim.width, (int)dim.height);
+        CFRelease(fmt);
+        return NULL;
+    }
+    return fmt;
+}
+
+static int inspect_cvpixelbuffer_720p(CVPixelBufferRef pb,
+                                      const ZizhanVpu1080pFrameVec *exp,
+                                      MultiPointSample *out_sample) {
+    if (!pb || !exp) {
+        return -1;
+    }
+    if (!CVPixelBufferGetIOSurface(pb)) {
+        vt_log("ZIZHAN_VT_BENCH18: 720p CVPixelBuffer has NULL IOSurface!\n");
+        return -2;
+    }
+    const OSType pf = CVPixelBufferGetPixelFormatType(pb);
+    if (pf != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+        pf != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        return -3;
+    }
+    if (CVPixelBufferGetPlaneCount(pb) < 2u) {
+        return -4;
+    }
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return -5;
+    }
+
+    int rc = -6;
+    do {
+        const size_t w = CVPixelBufferGetWidthOfPlane(pb, 0u);
+        const size_t h = CVPixelBufferGetHeightOfPlane(pb, 0u);
+        const size_t y_bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0u);
+        const size_t uv_w = CVPixelBufferGetWidthOfPlane(pb, 1u);
+        const size_t uv_h = CVPixelBufferGetHeightOfPlane(pb, 1u);
+        const size_t uv_bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 1u);
+        const uint8_t *y_base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0u);
+        const uint8_t *uv_base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1u);
+        if (!y_base || !uv_base || w != 1280u || h != 720u ||
+            uv_w != 640u || uv_h != 360u || y_bpr < 1280u || uv_bpr < 1280u) {
+            vt_log("ZIZHAN_VT_BENCH18: 720p plane geometry mismatch %zux%zu bpr=%zu/%zu\n",
+                   w, h, y_bpr, uv_bpr);
+            break;
+        }
+        MultiPointSample s;
+        sample_nv12_point(y_base, y_bpr, uv_base, uv_bpr, 64u, 64u, &s.tl_y, &s.tl_u, &s.tl_v);
+        sample_nv12_point(y_base, y_bpr, uv_base, uv_bpr, 640u, 360u, &s.mid_y, &s.mid_u, &s.mid_v);
+        sample_nv12_point(y_base, y_bpr, uv_base, uv_bpr, 1216u, 656u, &s.br_y, &s.br_u, &s.br_v);
+        if (out_sample) {
+            *out_sample = s;
+        }
+        if (s.tl_y != exp->tl_y || s.tl_u != exp->tl_u || s.tl_v != exp->tl_v ||
+            s.mid_y != exp->mid_y || s.mid_u != exp->mid_u || s.mid_v != exp->mid_v ||
+            s.br_y != exp->br_y || s.br_u != exp->br_u || s.br_v != exp->br_v) {
+            vt_log("ZIZHAN_VT_BENCH18: 720p pixel mismatch got TL=(%u,%u,%u) C=(%u,%u,%u) BR=(%u,%u,%u) "
+                   "exp TL=(%u,%u,%u) C=(%u,%u,%u) BR=(%u,%u,%u)\n",
+                   s.tl_y, s.tl_u, s.tl_v, s.mid_y, s.mid_u, s.mid_v, s.br_y, s.br_u, s.br_v,
+                   exp->tl_y, exp->tl_u, exp->tl_v, exp->mid_y, exp->mid_u, exp->mid_v,
+                   exp->br_y, exp->br_u, exp->br_v);
+            rc = -7;
+            break;
+        }
+        rc = 0;
+    } while (false);
+
+    (void)CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return rc;
+}
+
+static int feed_timed_sample_frame(VTDecompressionSessionRef sess,
+                                   CMVideoFormatDescriptionRef fmt,
+                                   const uint8_t *sample_bytes,
+                                   size_t sample_len,
+                                   int64_t pts_ticks_30k,
+                                   int64_t dts_ticks_30k,
+                                   VTDecodeFrameFlags decode_flags,
+                                   uintptr_t refcon) {
+    CMBlockBufferRef bb = NULL;
+    CMSampleBufferRef sb = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault,
+        (void *)(uintptr_t)sample_bytes,
+        sample_len,
+        kCFAllocatorNull,
+        NULL,
+        0u,
+        sample_len,
+        0u,
+        &bb);
+    if (st != noErr || !bb) {
+        return -1;
+    }
+    CMSampleTimingInfo timing;
+    timing.duration = CMTimeMake(1000, 30000);
+    timing.presentationTimeStamp = CMTimeMake(pts_ticks_30k, 30000);
+    timing.decodeTimeStamp = (dts_ticks_30k >= 0LL)
+                                 ? CMTimeMake(dts_ticks_30k, 30000)
+                                 : kCMTimeInvalid;
+
+    st = CMSampleBufferCreateReady(
+        kCFAllocatorDefault, bb, fmt, 1, 1, &timing, 1, &sample_len, &sb);
+    CFRelease(bb);
+    if (st != noErr || !sb) {
+        return -1;
+    }
+
+    VTDecodeInfoFlags info_out = 0u;
+    st = VTDecompressionSessionDecodeFrame(
+        sess, sb, decode_flags, (void *)refcon, &info_out);
+    CFRelease(sb);
+    if (st != noErr) {
+        vt_log("ZIZHAN_VT_BENCH18: Timed DecodeFrame error st=%d ref=0x%lx\n",
+               (int)st, (unsigned long)refcon);
+        return -1;
+    }
+    return 0;
+}
+
+#define ZIZHAN_BFRAME_REF_DO_NOT_OUTPUT 0x40000000u
+
+typedef struct {
+    uint32_t expected_total;
+    volatile uint32_t callbacks;
+    volatile uint32_t dropped_callbacks;
+    volatile uint32_t reordered_callbacks;
+    volatile uint32_t failures;
+    volatile uint32_t seen_pts_mask;
+    int32_t last_disp_idx;
+} VtBframeCallbackCtx;
+
+static void vt_bframe_decode_callback(void *decompressionOutputRefCon,
+                                      void *sourceFrameRefCon,
+                                      OSStatus status,
+                                      VTDecodeInfoFlags infoFlags,
+                                      CVImageBufferRef imageBuffer,
+                                      CMTime presentationTimeStamp,
+                                      CMTime presentationDuration) {
+    (void)presentationDuration;
+    VtBframeCallbackCtx *ctx = (VtBframeCallbackCtx *)decompressionOutputRefCon;
+    const uintptr_t ref = (uintptr_t)sourceFrameRefCon;
+    if (!ctx) {
+        return;
+    }
+    if ((ref & ZIZHAN_BFRAME_REF_DO_NOT_OUTPUT) != 0u) {
+        (void)infoFlags;
+        if (status != noErr || imageBuffer != NULL) {
+            vt_log("ZIZHAN_VT_BENCH18: B-frame DoNotOutput mismatch st=%d img=%p flags=0x%x\n",
+                   (int)status, (const void *)imageBuffer, (unsigned)infoFlags);
+            (void)__atomic_add_fetch(&ctx->failures, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        (void)__atomic_add_fetch(&ctx->dropped_callbacks, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    if (status != noErr || !imageBuffer || !CMTIME_IS_NUMERIC(presentationTimeStamp) ||
+        presentationTimeStamp.timescale <= 0) {
+        vt_log("ZIZHAN_VT_BENCH18: B-frame callback error st=%d img=%p\n",
+               (int)status, (const void *)imageBuffer);
+        (void)__atomic_add_fetch(&ctx->failures, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+
+    const int64_t ticks_30k =
+        (presentationTimeStamp.value * 30000LL) / (int64_t)presentationTimeStamp.timescale;
+    if (ticks_30k < 1000LL || (ticks_30k % 1000LL) != 0LL) {
+        vt_log("ZIZHAN_VT_BENCH18: B-frame unexpected PTS ticks=%" PRId64 "\n", ticks_30k);
+        (void)__atomic_add_fetch(&ctx->failures, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    const uint32_t disp_idx = (uint32_t)(ticks_30k / 1000LL) - 1u;
+    if (disp_idx >= ctx->expected_total || disp_idx >= 31u) {
+        vt_log("ZIZHAN_VT_BENCH18: B-frame disp_idx=%u out of range %u\n",
+               disp_idx, ctx->expected_total);
+        (void)__atomic_add_fetch(&ctx->failures, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+
+    const uint32_t bit = (1u << disp_idx);
+    const uint32_t prev_mask = __atomic_fetch_or(&ctx->seen_pts_mask, bit, __ATOMIC_ACQ_REL);
+    if ((prev_mask & bit) != 0u) {
+        vt_log("ZIZHAN_VT_BENCH18: duplicate B-frame PTS disp_idx=%u\n", disp_idx);
+        (void)__atomic_add_fetch(&ctx->failures, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+
+    /* Look up expected 3-band pixel fingerprint strictly by presentationTimeStamp display index! */
+    const ZizhanVpu1080pFrameVec *exp = &kZizhanVpu720pBframeDisplayExp[disp_idx % 6u];
+    if (inspect_cvpixelbuffer_720p((CVPixelBufferRef)imageBuffer, exp, NULL) != 0) {
+        (void)__atomic_add_fetch(&ctx->failures, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+
+    if ((int32_t)disp_idx < ctx->last_disp_idx) {
+        (void)__atomic_add_fetch(&ctx->reordered_callbacks, 1u, __ATOMIC_RELAXED);
+    }
+    ctx->last_disp_idx = (int32_t)disp_idx;
+    (void)__atomic_add_fetch(&ctx->callbacks, 1u, __ATOMIC_RELEASE);
+}
+
+static int run_bframe_round(int is_hevc,
+                            int test_preroll_drop,
+                            uint32_t *out_reordered) {
+    const uint32_t gops = test_preroll_drop ? 1u : 2u;
+    const uint32_t total_frames = gops * 6u;
+    CMVideoFormatDescriptionRef fmt = is_hevc
+                                          ? create_hevc_720p_bframe_format_desc()
+                                          : create_h264_720p_bframe_format_desc();
+    CFDictionaryRef spec = create_hw_decoder_spec();
+    VtBframeCallbackCtx cb_ctx;
+    memset(&cb_ctx, 0, sizeof(cb_ctx));
+    cb_ctx.expected_total = total_frames;
+    cb_ctx.last_disp_idx = -1;
+    VTDecompressionOutputCallbackRecord cb_rec = {vt_bframe_decode_callback, &cb_ctx};
+
+    VTDecompressionSessionRef sess = NULL;
+    int rc = -1;
+    raise_jetsam_limit_mb(256u, 0);
+    if (fmt && spec) {
+        const OSStatus cst = VTDecompressionSessionCreate(
+            kCFAllocatorDefault, fmt, spec, NULL, &cb_rec, &sess);
+        if (cst != noErr || sess == NULL) {
+            vt_log("ZIZHAN_VT_BENCH18: 720p B-frame %s SessionCreate failed st=%d\n",
+                   is_hevc ? "HEVC" : "H.264", (int)cst);
+        } else if (!verify_session_is_hw_accelerated(sess)) {
+            vt_log("ZIZHAN_VT_BENCH18: 720p B-frame %s did NOT activate hardware decoder!\n",
+                   is_hevc ? "HEVC" : "H.264");
+        } else {
+            int feed_err = 0;
+            for (uint32_t g = 0u; g < gops && !feed_err; ++g) {
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    const ZizhanVpuBframeVec *vec = is_hevc
+                                                        ? &kZizhanVpuHevc_720pBframeVecs[i]
+                                                        : &kZizhanVpuH264_720pBframeVecs[i];
+                    const uint32_t pts_idx = g * 6u + vec->pts_idx;
+                    const uint32_t dts_idx = g * 6u + vec->dts_idx;
+                    const int64_t pts_ticks = ((int64_t)pts_idx + 1LL) * 1000LL;
+                    const int64_t dts_ticks = (int64_t)dts_idx * 1000LL;
+                    VTDecodeFrameFlags fl =
+                        ((dts_idx & 1u) == 1u) ? kVTDecodeFrame_EnableAsynchronousDecompression : 0u;
+                    uintptr_t ref = (uintptr_t)pts_idx;
+                    if (test_preroll_drop && i == 2u /* B1, disp_idx = 1 */) {
+                        fl |= kVTDecodeFrame_DoNotOutputFrame;
+                        ref |= ZIZHAN_BFRAME_REF_DO_NOT_OUTPUT;
+                    }
+                    if (feed_timed_sample_frame(
+                            sess, fmt, vec->sample, vec->sample_bytes,
+                            pts_ticks, dts_ticks, fl, ref) != 0) {
+                        feed_err = 1;
+                        break;
+                    }
+                }
+            }
+            (void)VTDecompressionSessionWaitForAsynchronousFrames(sess);
+            const uint32_t got_cb = __atomic_load_n(&cb_ctx.callbacks, __ATOMIC_ACQUIRE);
+            const uint32_t got_drop = __atomic_load_n(&cb_ctx.dropped_callbacks, __ATOMIC_ACQUIRE);
+            const uint32_t got_fail = __atomic_load_n(&cb_ctx.failures, __ATOMIC_ACQUIRE);
+            const uint32_t got_mask = __atomic_load_n(&cb_ctx.seen_pts_mask, __ATOMIC_ACQUIRE);
+            const uint32_t got_reord = __atomic_load_n(&cb_ctx.reordered_callbacks, __ATOMIC_ACQUIRE);
+            const uint32_t exp_cb = test_preroll_drop ? 5u : 12u;
+            const uint32_t exp_drop = test_preroll_drop ? 1u : 0u;
+            const uint32_t exp_mask = test_preroll_drop ? 0x3du : 0xfffu;
+            if (!feed_err && got_fail == 0u && got_cb == exp_cb &&
+                got_drop == exp_drop && got_mask == exp_mask) {
+                if (out_reordered) {
+                    *out_reordered = got_reord;
+                }
+                rc = 0;
+            } else {
+                vt_log("ZIZHAN_VT_BENCH18: B-frame %s preroll=%d failed feed=%d cb=%u/%u drop=%u/%u "
+                       "mask=0x%x/0x%x fails=%u\n",
+                       is_hevc ? "HEVC" : "H.264", test_preroll_drop, feed_err,
+                       got_cb, exp_cb, got_drop, exp_drop, got_mask, exp_mask, got_fail);
+            }
+        }
+        if (sess) {
+            VTDecompressionSessionInvalidate(sess);
+            CFRelease(sess);
+        }
+    }
+    if (spec) {
+        CFRelease(spec);
+    }
+    if (fmt) {
+        CFRelease(fmt);
+    }
+    return rc;
+}
+
+typedef struct {
+    int is_hevc;
+    volatile uint32_t phase_counts[3];
+    volatile uint32_t failures;
+} VtDynResCallbackCtx;
+
+static void vt_dynres_decode_callback(void *decompressionOutputRefCon,
+                                      void *sourceFrameRefCon,
+                                      OSStatus status,
+                                      VTDecodeInfoFlags infoFlags,
+                                      CVImageBufferRef imageBuffer,
+                                      CMTime presentationTimeStamp,
+                                      CMTime presentationDuration) {
+    (void)infoFlags;
+    (void)presentationTimeStamp;
+    (void)presentationDuration;
+    VtDynResCallbackCtx *ctx = (VtDynResCallbackCtx *)decompressionOutputRefCon;
+    const uintptr_t packed = (uintptr_t)sourceFrameRefCon;
+    const uint32_t phase = (uint32_t)((packed >> 16) & 0xffu);
+    const uint32_t idx = (uint32_t)(packed & 0xffffu);
+    if (!ctx) {
+        return;
+    }
+    if (status != noErr || !imageBuffer || phase >= 3u) {
+        vt_log("ZIZHAN_VT_BENCH18: dynres callback error st=%d phase=%u idx=%u\n",
+               (int)status, phase, idx);
+        (void)__atomic_add_fetch(&ctx->failures, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    int vrc = 0;
+    if (phase == 0u || phase == 2u) {
+        const ZizhanVpu1080pFrameVec *exp = &kZizhanVpu720pBframeDisplayExp[idx % 6u];
+        vrc = inspect_cvpixelbuffer_720p((CVPixelBufferRef)imageBuffer, exp, NULL);
+    } else {
+        const ZizhanVpu1080pFrameVec *exp = ctx->is_hevc
+                                                ? &kZizhanVpuHevc_1080pVecs[idx % 4u]
+                                                : &kZizhanVpuH264_1080pVecs[idx % 4u];
+        vrc = inspect_cvpixelbuffer_1080p((CVPixelBufferRef)imageBuffer, exp, NULL);
+    }
+    if (vrc != 0) {
+        (void)__atomic_add_fetch(&ctx->failures, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    (void)__atomic_add_fetch(&ctx->phase_counts[phase], 1u, __ATOMIC_RELEASE);
+}
+
+static int run_dynres_same_session_round(int is_hevc) {
+    CMVideoFormatDescriptionRef fmt_720 = is_hevc
+                                              ? create_hevc_720p_bframe_format_desc()
+                                              : create_h264_720p_bframe_format_desc();
+    CMVideoFormatDescriptionRef fmt_1080 = is_hevc
+                                               ? create_hevc_1080p_format_desc()
+                                               : create_h264_1080p_format_desc();
+    CMVideoFormatDescriptionRef fmt_cross = is_hevc
+                                                ? create_h264_1080p_format_desc()
+                                                : create_hevc_1080p_format_desc();
+    CFDictionaryRef spec = create_hw_decoder_spec();
+
+    VtDynResCallbackCtx cb_ctx;
+    memset(&cb_ctx, 0, sizeof(cb_ctx));
+    cb_ctx.is_hevc = is_hevc;
+    VTDecompressionOutputCallbackRecord cb_rec = {vt_dynres_decode_callback, &cb_ctx};
+
+    VTDecompressionSessionRef sess = NULL;
+    int rc = -1;
+    raise_jetsam_limit_mb(256u, 0);
+    if (fmt_720 && fmt_1080 && fmt_cross && spec) {
+        const OSStatus cst = VTDecompressionSessionCreate(
+            kCFAllocatorDefault, fmt_720, spec, NULL, &cb_rec, &sess);
+        if (cst != noErr || sess == NULL) {
+            vt_log("ZIZHAN_VT_BENCH18: dynres %s SessionCreate failed st=%d\n",
+                   is_hevc ? "HEVC" : "H.264", (int)cst);
+        } else if (!verify_session_is_hw_accelerated(sess)) {
+            vt_log("ZIZHAN_VT_BENCH18: dynres %s did NOT activate hardware decoder!\n",
+                   is_hevc ? "HEVC" : "H.264");
+        } else if (VTDecompressionSessionCanAcceptFormatDescription(sess, fmt_cross)) {
+            vt_log("ZIZHAN_VT_BENCH18: dynres %s cross-codec CanAccept unexpectedly true!\n",
+                   is_hevc ? "HEVC" : "H.264");
+        } else {
+            /* Note: public _VTDecompressionSessionCanAcceptFormatDescription (22H374 0x1927e56e8)
+             * short-circuits when new_dims != old_dims, whereas _vtDecompressionSessionDecodeFrameCommon
+             * (0x1927e5374) invokes _ParavirtualizedVideoDecoder_CanAcceptFormatDescription ('dcan')
+             * directly to switch 720p <-> 1080p in-place via 'dfin' + 'dfrm(fdsc)'! */
+            int feed_err = 0;
+            int64_t dts_cursor = 0LL;
+
+            /* Phase 0: 1280x720 (6 B-frame GOP frames) */
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                const ZizhanVpuBframeVec *vec = is_hevc
+                                                    ? &kZizhanVpuHevc_720pBframeVecs[i]
+                                                    : &kZizhanVpuH264_720pBframeVecs[i];
+                const VTDecodeFrameFlags fl =
+                    ((i & 1u) == 1u) ? kVTDecodeFrame_EnableAsynchronousDecompression : 0u;
+                const uintptr_t ref = (uintptr_t)((0u << 16) | vec->pts_idx);
+                if (feed_timed_sample_frame(
+                        sess, fmt_720, vec->sample, vec->sample_bytes,
+                        ((int64_t)vec->pts_idx + 1LL) * 1000LL,
+                        dts_cursor * 1000LL, fl, ref) != 0) {
+                    feed_err = 1;
+                    break;
+                }
+                dts_cursor++;
+            }
+
+            /* Phase 1: Switch IN-PLACE on the SAME session to 1920x1080 (8 frames) */
+            for (uint32_t f = 0u; !feed_err && f < 8u; ++f) {
+                const ZizhanVpu1080pFrameVec *vec = is_hevc
+                                                        ? &kZizhanVpuHevc_1080pVecs[f % 4u]
+                                                        : &kZizhanVpuH264_1080pVecs[f % 4u];
+                const VTDecodeFrameFlags fl =
+                    ((f & 1u) == 1u) ? kVTDecodeFrame_EnableAsynchronousDecompression : 0u;
+                const uintptr_t ref = (uintptr_t)((1u << 16) | (f % 4u));
+                if (feed_timed_sample_frame(
+                        sess, fmt_1080, vec->sample, vec->sample_bytes,
+                        (10LL + (int64_t)f) * 1000LL,
+                        dts_cursor * 1000LL, fl, ref) != 0) {
+                    feed_err = 1;
+                    break;
+                }
+                dts_cursor++;
+            }
+
+            /* Phase 2: Switch IN-PLACE back to 1280x720 (6 B-frame GOP frames) */
+            for (uint32_t i = 0u; !feed_err && i < 6u; ++i) {
+                const ZizhanVpuBframeVec *vec = is_hevc
+                                                    ? &kZizhanVpuHevc_720pBframeVecs[i]
+                                                    : &kZizhanVpuH264_720pBframeVecs[i];
+                const VTDecodeFrameFlags fl =
+                    ((i & 1u) == 1u) ? kVTDecodeFrame_EnableAsynchronousDecompression : 0u;
+                const uintptr_t ref = (uintptr_t)((2u << 16) | vec->pts_idx);
+                if (feed_timed_sample_frame(
+                        sess, fmt_720, vec->sample, vec->sample_bytes,
+                        (20LL + (int64_t)vec->pts_idx) * 1000LL,
+                        dts_cursor * 1000LL, fl, ref) != 0) {
+                    feed_err = 1;
+                    break;
+                }
+                dts_cursor++;
+            }
+
+            (void)VTDecompressionSessionWaitForAsynchronousFrames(sess);
+
+            /* Negative control: feeding a cross-codec sample into the live session MUST be rejected
+             * by 'dcan' (,can=0) with kVTFormatDescriptionChangeNotSupportedErr (-12916)! */
+            if (!feed_err) {
+                const ZizhanVpu1080pFrameVec *xvec = is_hevc
+                                                         ? &kZizhanVpuH264_1080pVecs[0]
+                                                         : &kZizhanVpuHevc_1080pVecs[0];
+                CMBlockBufferRef xbb = NULL;
+                CMSampleBufferRef xsb = NULL;
+                size_t xsz = xvec->sample_bytes;
+                if (CMBlockBufferCreateWithMemoryBlock(
+                        kCFAllocatorDefault, (void *)(uintptr_t)xvec->sample, xsz,
+                        kCFAllocatorNull, NULL, 0u, xsz, 0u, &xbb) == noErr && xbb) {
+                    CMSampleTimingInfo xti = {
+                        CMTimeMake(1000, 30000), CMTimeMake(40000, 30000), kCMTimeInvalid
+                    };
+                    if (CMSampleBufferCreateReady(
+                            kCFAllocatorDefault, xbb, fmt_cross, 1, 1, &xti, 1, &xsz, &xsb) == noErr && xsb) {
+                        const OSStatus xst = VTDecompressionSessionDecodeFrame(
+                            sess, xsb, 0u, NULL, NULL);
+                        if (xst != kVTFormatDescriptionChangeNotSupportedErr) {
+                            vt_log("ZIZHAN_VT_BENCH18: dynres cross-codec DecodeFrame st=%d (expected -12916)\n",
+                                   (int)xst);
+                            feed_err = 1;
+                        }
+                        CFRelease(xsb);
+                    }
+                    CFRelease(xbb);
+                }
+            }
+            const uint32_t c0 = __atomic_load_n(&cb_ctx.phase_counts[0], __ATOMIC_ACQUIRE);
+            const uint32_t c1 = __atomic_load_n(&cb_ctx.phase_counts[1], __ATOMIC_ACQUIRE);
+            const uint32_t c2 = __atomic_load_n(&cb_ctx.phase_counts[2], __ATOMIC_ACQUIRE);
+            const uint32_t fails = __atomic_load_n(&cb_ctx.failures, __ATOMIC_ACQUIRE);
+            if (!feed_err && fails == 0u && c0 == 6u && c1 == 8u && c2 == 6u) {
+                rc = 0;
+            } else {
+                vt_log("ZIZHAN_VT_BENCH18: dynres %s failed feed=%d counts=(%u,%u,%u) fails=%u\n",
+                       is_hevc ? "HEVC" : "H.264", feed_err, c0, c1, c2, fails);
+            }
+        }
+        if (sess) {
+            VTDecompressionSessionInvalidate(sess);
+            CFRelease(sess);
+        }
+    }
+    if (spec) {
+        CFRelease(spec);
+    }
+    if (fmt_cross) {
+        CFRelease(fmt_cross);
+    }
+    if (fmt_1080) {
+        CFRelease(fmt_1080);
+    }
+    if (fmt_720) {
+        CFRelease(fmt_720);
+    }
+    return rc;
+}
+
+static int run_sigkill_child_loop(int ready_wfd) {
+    raise_jetsam_limit_mb(256u, 0);
+    CMVideoFormatDescriptionRef fmt = create_h264_1080p_format_desc();
+    CFDictionaryRef spec = create_hw_decoder_spec();
+    Vt1080pCallbackCtx cb_ctx;
+    memset(&cb_ctx, 0, sizeof(cb_ctx));
+    cb_ctx.is_hevc = 0;
+    VTDecompressionOutputCallbackRecord cb_rec = {vt_1080p_decode_callback, &cb_ctx};
+    VTDecompressionSessionRef sess = NULL;
+    if (!fmt || !spec) {
+        return 2;
+    }
+    const OSStatus cst = VTDecompressionSessionCreate(
+        kCFAllocatorDefault, fmt, spec, NULL, &cb_rec, &sess);
+    if (cst != noErr || !sess || !verify_session_is_hw_accelerated(sess)) {
+        return 3;
+    }
+    /* Decode 2 warmup 1080p frames synchronously so SMMU zero-copy surfaces are live */
+    for (uint32_t f = 0u; f < 2u; ++f) {
+        const ZizhanVpu1080pFrameVec *vec = &kZizhanVpuH264_1080pVecs[f % 4u];
+        if (feed_sample_frame(sess, fmt, vec->sample, vec->sample_bytes, f, 0u, NULL) != 0) {
+            return 4;
+        }
+    }
+    if (__atomic_load_n(&cb_ctx.callbacks, __ATOMIC_ACQUIRE) < 2u ||
+        __atomic_load_n(&cb_ctx.failures, __ATOMIC_ACQUIRE) != 0u) {
+        return 5;
+    }
+    const char ready_byte = 'R';
+    if (ready_wfd >= 0) {
+        (void)write(ready_wfd, &ready_byte, 1u);
+        close(ready_wfd);
+    }
+    /* Stream continuous mixed async/sync 1080p frames until parent delivers SIGKILL */
+    for (uint32_t f = 2u; f < 50000u; ++f) {
+        const ZizhanVpu1080pFrameVec *vec = &kZizhanVpuH264_1080pVecs[f % 4u];
+        const VTDecodeFrameFlags fl =
+            ((f & 1u) == 1u) ? kVTDecodeFrame_EnableAsynchronousDecompression : 0u;
+        (void)feed_sample_frame(sess, fmt, vec->sample, vec->sample_bytes, f, fl, NULL);
+    }
+    return 6;
+}
+
+static int run_sigkill_recovery_stage(io_connect_t vpu_conn,
+                                      const char *argv0,
+                                      ZizhanVpuStatsOut *out_final_stats) {
+    raise_jetsam_limit_mb(256u, 0);
+    char self_path[1024];
+    memset(self_path, 0, sizeof(self_path));
+    uint32_t self_sz = (uint32_t)sizeof(self_path);
+    if (_NSGetExecutablePath(self_path, &self_sz) != 0 || self_path[0] == '\0') {
+        if (argv0 && argv0[0] == '/') {
+            snprintf(self_path, sizeof(self_path), "%s", argv0);
+        } else {
+            snprintf(self_path, sizeof(self_path), "/pong/vt-bench18");
+        }
+    }
+
+    ZizhanVpuStatsOut st_pre;
+    if (query_vpu_stats(vpu_conn, &st_pre) != 0) {
+        return -1;
+    }
+
+    int pfd[2] = {-1, -1};
+    if (pipe(pfd) != 0) {
+        vt_log("ZIZHAN_VT_BENCH18: FAIL pipe() errno=%d\n", errno);
+        return -1;
+    }
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+
+    char wfd_str[32];
+    snprintf(wfd_str, sizeof(wfd_str), "%d", pfd[1]);
+    char *child_argv[4];
+    child_argv[0] = self_path;
+    child_argv[1] = (char *)(uintptr_t)"--sigkill-child";
+    child_argv[2] = wfd_str;
+    child_argv[3] = NULL;
+
+    pid_t child_pid = fork();
+    if (child_pid == 0) {
+        (void)execve(self_path, child_argv, environ);
+        _exit(127);
+    }
+    if (child_pid < 0) {
+        /* Fallback if embedded policy restricts fork() in favour of posix_spawn() */
+        pid_t spawned = -1;
+        const int sp_rc = posix_spawn(&spawned, self_path, NULL, NULL, child_argv, environ);
+        if (sp_rc != 0 || spawned <= 0) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL fork/posix_spawn errno=%d sp_rc=%d\n", errno, sp_rc);
+            close(pfd[0]);
+            close(pfd[1]);
+            return -1;
+        }
+        child_pid = spawned;
+    }
+    close(pfd[1]);
+    pfd[1] = -1;
+
+    int rc = -1;
+    do {
+        struct pollfd p_in;
+        p_in.fd = pfd[0];
+        p_in.events = POLLIN;
+        p_in.revents = 0;
+        const int prc = poll(&p_in, 1u, 6000);
+        char rch = '\0';
+        ssize_t rn = 0;
+        if (prc > 0) {
+            rn = read(pfd[0], &rch, 1u);
+        }
+        close(pfd[0]);
+        pfd[0] = -1;
+        if (rn != 1 || rch != 'R') {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL sigkill-child did not become ready prc=%d rn=%zd\n",
+                   prc, rn);
+            (void)kill(child_pid, SIGKILL);
+            int dummy = 0;
+            (void)waitpid(child_pid, &dummy, 0);
+            child_pid = -1;
+            break;
+        }
+
+        ZizhanVpuStatsOut st_mid;
+        if (query_vpu_stats(vpu_conn, &st_mid) != 0 ||
+            st_mid.pm_state != ZIZHAN_VPU_PM_ACTIVE ||
+            st_mid.active_sessions < 1u) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL sigkill-child session not active pm=%u active=%u\n",
+                   st_mid.pm_state, st_mid.active_sessions);
+            (void)kill(child_pid, SIGKILL);
+            int dummy = 0;
+            (void)waitpid(child_pid, &dummy, 0);
+            child_pid = -1;
+            break;
+        }
+
+        /* Let child keep feeding in-flight 1080p frames for 15 ms, then deliver SIGKILL! */
+        usleep(15u * 1000u);
+        const uint64_t kill_t0 = monotonic_us();
+        if (kill(child_pid, SIGKILL) != 0) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL kill(SIGKILL) errno=%d\n", errno);
+            break;
+        }
+
+        int wstatus = 0;
+        pid_t wrc = 0;
+        for (uint32_t w = 0u; w < 150u; ++w) {
+            wrc = waitpid(child_pid, &wstatus, WNOHANG);
+            if (wrc == child_pid || wrc < 0) {
+                break;
+            }
+            usleep(20u * 1000u);
+        }
+        if (wrc != child_pid) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL waitpid timed out wrc=%d\n", (int)wrc);
+            break;
+        }
+        child_pid = -1;
+        if (!WIFSIGNALED(wstatus) || WTERMSIG(wstatus) != SIGKILL) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL child exit status=0x%x (expected SIGKILL)\n", wstatus);
+            break;
+        }
+
+        /* Wait boundedly (<= 500 ms) for async iokit_client_died -> clientClose() cleanup */
+        ZizhanVpuStatsOut st_closed;
+        memset(&st_closed, 0, sizeof(st_closed));
+        int cleaned = 0;
+        for (uint32_t k = 0u; k < 25u; ++k) {
+            if (query_vpu_stats(vpu_conn, &st_closed) == 0 && st_closed.active_sessions == 0u) {
+                cleaned = 1;
+                break;
+            }
+            usleep(20u * 1000u);
+        }
+        const uint64_t cleanup_us = monotonic_us() - kill_t0;
+        if (!cleaned || st_closed.smmu_quarantined != 0u) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL SIGKILL cleanup active=%u q=%u us=%" PRIu64 "\n",
+                   st_closed.active_sessions, st_closed.smmu_quarantined, cleanup_us);
+            break;
+        }
+
+        /* Wait 2.2 s (> 1500 ms) and confirm clean Step 10 PM_OFF after SIGKILL */
+        usleep(2200u * 1000u);
+        ZizhanVpuStatsOut st_kill_off;
+        if (query_vpu_stats(vpu_conn, &st_kill_off) != 0 ||
+            st_kill_off.pm_state != ZIZHAN_VPU_PM_OFF ||
+            st_kill_off.active_sessions != 0u ||
+            st_kill_off.sleep_busy != 0u ||
+            st_kill_off.pas_shutdown_x0 != 0 ||
+            (st_kill_off.last_smmu_fsr & 0xc00001feu) != 0u ||
+            st_kill_off.smmu_quarantined != 0u ||
+            st_kill_off.autosuspend_offs <= st_mid.autosuspend_offs) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL post-SIGKILL PM_OFF pm=%u active=%u busy=%u "
+                   "pas=%" PRId64 " fsr=0x%x q=%u auto=%u->%u\n",
+                   st_kill_off.pm_state, st_kill_off.active_sessions, st_kill_off.sleep_busy,
+                   st_kill_off.pas_shutdown_x0, st_kill_off.last_smmu_fsr,
+                   st_kill_off.smmu_quarantined, st_mid.autosuspend_offs,
+                   st_kill_off.autosuspend_offs);
+            break;
+        }
+
+        /* Verify 100% hardware recovery in parent with a fresh 8-frame 1080p H.264 round */
+        if (run_1080p_round(0 /* H.264 */, 8u, NULL, NULL, NULL, NULL) != 0) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL post-SIGKILL parent 1080p recovery round\n");
+            break;
+        }
+        ZizhanVpuStatsOut st_post_rec;
+        if (query_vpu_stats(vpu_conn, &st_post_rec) != 0 ||
+            (st_post_rec.zero_copy_frames - st_kill_off.zero_copy_frames) != 8ULL ||
+            st_post_rec.smmu_quarantined != 0u) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL post-SIGKILL recovery zc_delta=%" PRIu64 " q=%u\n",
+                   st_post_rec.zero_copy_frames - st_kill_off.zero_copy_frames,
+                   st_post_rec.smmu_quarantined);
+            break;
+        }
+
+        /* Return cleanly to PM_OFF before final summary */
+        usleep(2200u * 1000u);
+        ZizhanVpuStatsOut st_done;
+        if (query_vpu_stats(vpu_conn, &st_done) != 0 ||
+            st_done.pm_state != ZIZHAN_VPU_PM_OFF ||
+            st_done.active_sessions != 0u ||
+            st_done.sleep_busy != 0u ||
+            st_done.pas_shutdown_x0 != 0 ||
+            (st_done.last_smmu_fsr & 0xc00001feu) != 0u ||
+            st_done.smmu_quarantined != 0u) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL final post-recovery PM_OFF pm=%u active=%u q=%u\n",
+                   st_done.pm_state, st_done.active_sessions, st_done.smmu_quarantined);
+            break;
+        }
+
+        vt_log("ZIZHAN_VT_BENCH18: SIGKILL_RECOVERY_DONE cleanup_us=%" PRIu64
+               " recovery_frames=8 pm_state=%u pas_x0=%" PRId64 " fsr=0x%x q=%u\n",
+               cleanup_us, st_done.pm_state, st_done.pas_shutdown_x0,
+               st_done.last_smmu_fsr, st_done.smmu_quarantined);
+        if (out_final_stats) {
+            *out_final_stats = st_done;
+        }
+        rc = 0;
+    } while (false);
+
+    if (pfd[0] >= 0) {
+        close(pfd[0]);
+    }
+    if (child_pid > 0) {
+        (void)kill(child_pid, SIGKILL);
+        int dummy = 0;
+        (void)waitpid(child_pid, &dummy, 0);
+    }
+    return rc;
+}
+
 int main(int argc, char **argv) {
     raise_jetsam_limit_mb(256u, 0);
+
+    if (argc >= 3 && strcmp(argv[1], "--sigkill-child") == 0) {
+        const int ready_wfd = (int)strtol(argv[2], NULL, 10);
+        return run_sigkill_child_loop(ready_wfd);
+    }
 
     uint32_t frames = 16u;
     int boot_selftest = 0;
@@ -1204,9 +2007,9 @@ int main(int argc, char **argv) {
 
     int lock_fd = -1;
     if (boot_selftest) {
-        gConsoleFd = open("/dev/console", O_WRONLY | O_NOCTTY);
+        gConsoleFd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
         sleep(9u);
-        lock_fd = open(ZIZHAN_VPU_SELFTEST_LOCK_PATH, O_CREAT | O_RDWR, 0644);
+        lock_fd = open(ZIZHAN_VPU_SELFTEST_LOCK_PATH, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
         if (lock_fd >= 0) {
             (void)flock(lock_fd, LOCK_EX);
         }
@@ -1415,16 +2218,72 @@ int main(int argc, char **argv) {
                e1080_p50_us, e1080_p90_us, e1080_fps10 / 10u, e1080_fps10 % 10u);
 
         /* 8. Dual-pthread concurrent 1080p H.264 + 1080p HEVC (2 x 12 = 24 frames) + staggered PM_OFF */
+        ZizhanVpuStatsOut st_after_conc;
+        memset(&st_after_conc, 0, sizeof(st_after_conc));
+        if (run_concurrent_1080p_stage(vpu_conn, 12u, &st_after_conc) != 0) {
+            break;
+        }
+
+        /* 9. 1280x720 B-frame reordering (bf=2, PTS != DTS) H.264 & HEVC + DoNotOutputFrame preroll */
+        uint32_t h264_reordered = 0u;
+        uint32_t hevc_reordered = 0u;
+        if (run_bframe_round(0 /* H.264 */, 0, &h264_reordered) != 0 ||
+            run_bframe_round(1 /* HEVC */, 0, &hevc_reordered) != 0 ||
+            run_bframe_round(0 /* H.264 preroll */, 1, NULL) != 0) {
+            break;
+        }
+        ZizhanVpuStatsOut st_after_bf;
+        if (query_vpu_stats(vpu_conn, &st_after_bf) != 0 ||
+            (st_after_bf.zero_copy_frames - st_after_conc.zero_copy_frames) < 29ULL ||
+            st_after_bf.bounce_copy_frames != st_after_conc.bounce_copy_frames ||
+            st_after_bf.smmu_quarantined != 0u) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL BFRAME stats zc_delta=%" PRIu64 " bc_delta=%" PRIu64 " q=%u\n",
+                   st_after_bf.zero_copy_frames - st_after_conc.zero_copy_frames,
+                   st_after_bf.bounce_copy_frames - st_after_conc.bounce_copy_frames,
+                   st_after_bf.smmu_quarantined);
+            break;
+        }
+        vt_log("ZIZHAN_VT_BENCH18: BFRAME_DONE hw_accel=1 h264_frames=12 hevc_frames=12 "
+               "preroll_dropped=1 reordered=%u/%u zc_delta=%" PRIu64 " q=%u\n",
+               h264_reordered, hevc_reordered,
+               st_after_bf.zero_copy_frames - st_after_conc.zero_copy_frames,
+               st_after_bf.smmu_quarantined);
+
+        /* 10. Same-session dynamic resolution switching (1280x720 -> 1920x1080 -> 1280x720) */
+        if (run_dynres_same_session_round(0 /* H.264 */) != 0 ||
+            run_dynres_same_session_round(1 /* HEVC */) != 0) {
+            break;
+        }
+        ZizhanVpuStatsOut st_after_dynres;
+        if (query_vpu_stats(vpu_conn, &st_after_dynres) != 0 ||
+            (st_after_dynres.zero_copy_frames - st_after_bf.zero_copy_frames) != 40ULL ||
+            st_after_dynres.bounce_copy_frames != st_after_bf.bounce_copy_frames ||
+            st_after_dynres.smmu_quarantined != 0u ||
+            (st_after_dynres.last_smmu_fsr & 0xc00001feu) != 0u) {
+            vt_log("ZIZHAN_VT_BENCH18: FAIL DYNRES stats zc_delta=%" PRIu64 " bc_delta=%" PRIu64
+                   " fsr=0x%x q=%u\n",
+                   st_after_dynres.zero_copy_frames - st_after_bf.zero_copy_frames,
+                   st_after_dynres.bounce_copy_frames - st_after_bf.bounce_copy_frames,
+                   st_after_dynres.last_smmu_fsr, st_after_dynres.smmu_quarantined);
+            break;
+        }
+        vt_log("ZIZHAN_VT_BENCH18: DYNRES_DONE hw_accel=1 h264_switches=2 hevc_switches=2 "
+               "frames=40 zc_delta=%" PRIu64 " bc_delta=%" PRIu64 " q=%u\n",
+               st_after_dynres.zero_copy_frames - st_after_bf.zero_copy_frames,
+               st_after_dynres.bounce_copy_frames - st_after_bf.bounce_copy_frames,
+               st_after_dynres.smmu_quarantined);
+
+        /* 11. Mid-decode child SIGKILL recovery + 1500 ms PM_OFF + fresh parent 1080p round */
         ZizhanVpuStatsOut st_final;
         memset(&st_final, 0, sizeof(st_final));
-        if (run_concurrent_1080p_stage(vpu_conn, 12u, &st_final) != 0) {
+        if (run_sigkill_recovery_stage(vpu_conn, (argc > 0) ? argv[0] : NULL, &st_final) != 0) {
             break;
         }
 
         const uint64_t zc_delta = st_final.zero_copy_frames - st0.zero_copy_frames;
         const uint64_t bc_delta = st_final.bounce_copy_frames - st0.bounce_copy_frames;
         vt_log("ZIZHAN_VT_BENCH18: PASS hw_accel=1 h264_frames=%u hevc_frames=%u "
-               "h264_1080p=16 hevc_1080p=16 conc_frames=24 "
+               "h264_1080p=16 hevc_1080p=16 conc_frames=24 bframe=1 dynres=1 sigkill_rec=1 "
                "zc_frames=%" PRIu64 " bounce_frames=%" PRIu64 " "
                "h1080_p50_us=%u e1080_p50_us=%u p50_us=%u p90_us=%u "
                "power_state=OFF pm_state=%u active=%u sleep_busy=%u ons=%u offs=%u auto_offs=%u "

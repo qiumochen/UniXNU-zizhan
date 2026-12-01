@@ -26,6 +26,16 @@ int zizhan_vpu_kern_open_session(const ZizhanVpuOpenArgs *in,
 int zizhan_vpu_kern_configure(void *owner_tag,
                               const ZizhanVpuConfigArgs *in,
                               uint32_t *out_min_bufs);
+int zizhan_vpu_kern_update_nal_params(void *owner_tag,
+                                      uint32_t session_id,
+                                      uint32_t nal_format,
+                                      const uint8_t *extradata,
+                                      uint32_t extradata_bytes);
+void zizhan_vpu_kern_set_owner_abort(void *owner_tag,
+                                     uint32_t session_id,
+                                     int (*abort_fn)(void *),
+                                     void *abort_ctx);
+void zizhan_vpu_kern_wake_waiters(void);
 int zizhan_vpu_kern_stage_iosurface(void *owner_tag,
                                     uint32_t session_id,
                                     uint32_t iosurface_id,

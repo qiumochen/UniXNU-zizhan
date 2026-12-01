@@ -12,6 +12,11 @@ S=${ZIZHAN_SRC:-$HOME/zizhan}
 if [ "$#" -lt 2 ]; then echo "usage: $0 IMG RUN [MAX_WAIT_SECONDS]" >&2; exit 2; fi
 IMG=$1; RUN=$2; WAIT=${3:-600}
 case "$RUN" in ''|*[!a-zA-Z0-9_-]*) echo 'run must contain only letters, digits, _ or -' >&2; exit 2;; esac
+REPO_ROOT="$S/UniXNU-zizhan"
+if [ ! -f "$REPO_ROOT/scripts/zizhan_boot_guards.py" ]; then
+  REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+fi
+GUARDS_PY="$REPO_ROOT/scripts/zizhan_boot_guards.py"
 L=${ZIZHAN_SRC:-$HOME/zizhan}/logs; mkdir -p $L
 KLOG_MARKER="$L/$RUN.klog-armed"
 rm -f "$KLOG_MARKER"
@@ -19,13 +24,21 @@ ts() { date '+%H:%M:%S'; }
 in_fastboot() { bash "$S/fastboot-visible.sh"; }
 in_adb() { bash "$S/adb-visible.sh"; }
 
-# Record the current battery temperature for correlation. APP-01 unattended
-# rounds do not wait on a thermal threshold; each round remains time-bounded.
-battery_temp() { adb shell dumpsys battery 2>/dev/null | awk '/temperature/{print $2; exit}'; }
+# Record and guard battery temperature (< 43.0 C default) plus packaged pong_autoreset & return-image SHA-256 before booting.
+ADB_BIN=${ADB_BIN:-adb}
+battery_temp() { "$ADB_BIN" shell dumpsys battery 2>/dev/null | awk '/temperature/{print $2; exit}'; }
+PRE_TEMP=""
 if in_adb; then
-  t=$(battery_temp)
-  echo "$(ts) battery ${t:-?} (tenths C); temperature gate disabled"
+  PRE_TEMP=$(battery_temp)
+  echo "$(ts) battery ${PRE_TEMP:-?} (tenths C)"
 fi
+PREFLIGHT_ARGS=(preflight-cycle --image "$IMG" --run "$RUN" --battery-tenths "${PRE_TEMP:-}")
+[ "${ZIZHAN_ALLOW_HOT_START:-0}" = 1 ] && PREFLIGHT_ARGS+=(--allow-hot-start)
+[ "${ATTENDED:-0}" = 1 ] && PREFLIGHT_ARGS+=(--allow-attended-no-autoreset)
+if [ -n "${ZIZHAN_ANDROID_RETURN_IMG:-}" ]; then
+  PREFLIGHT_ARGS+=(--android-return-img "$ZIZHAN_ANDROID_RETURN_IMG")
+fi
+python3 "$GUARDS_PY" "${PREFLIGHT_ARGS[@]}" || exit 2
 # klog (klog.py, boot-arg pong_klog_4k added by ci_boot_ufs.sh): reset the pinned file's header so only this round's copy counts.
 KLOG=0
 if in_adb && [ -f $S/klog.json ]; then python3 $S/klog.py arm && KLOG=1 || echo "$(ts) klog arm failed; ramoops only"; fi

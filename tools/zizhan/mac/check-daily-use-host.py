@@ -20,6 +20,16 @@ def main():
                  "service-policy.py", "fat.py", "zizhan-memory-map.py", "zizhan-memory-isphysmem.py"):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / name)],
                        check=True, timeout=60)
+    for daily02_name in (
+        "boot-packaging-guards.py",
+        "jetsam-stage-policy.py",
+        "bt-virt-open.py",
+        "tz-wake-sync.py",
+        "photos-proc-match.py",
+        "zizhan-battery-policy.py",
+    ):
+        subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
+                       check=True, timeout=60)
 
 
 if __name__ == "__main__":

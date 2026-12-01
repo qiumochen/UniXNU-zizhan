@@ -23,6 +23,7 @@
 #include <syslog.h>
 #include "ZizhanAudioServiceGate.h"
 #include "ZizhanAudioCapture.h"
+#include "ZizhanAudioWakeSync.h"
 
 enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5};
 #define kPlugInBundleID "org.unixnu.zizhan.audio"
@@ -43,7 +44,7 @@ static atomic_uint gOutActive = 1;
 static atomic_uint gInActive = 1;
 static _Atomic(Float32) gVolume = 0.55f;
 static Float64 gHostTicksPerFrame;
-static uint64_t gZeroOrigin, gZeroSeed;
+static ZizhanAudioHalSyncState gHalSync;
 static uint64_t gInReadPos;
 static uint32_t gInAnchored;
 static void setHostClock(void);
@@ -484,9 +485,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
                 if(!running()) {
                     call(ZizhanAudioStopOutput);r=kAudioHardwareNotRunningError;
                 } else {
-                    uint64_t host=mach_absolute_time(),anchor=gControl->out_anchor_host;
-                    gZeroOrigin=host>anchor?(uint64_t)((Float64)(host-anchor)/gHostTicksPerFrame):0;
-                    gZeroSeed++;
+                    zizhan_audio_hal_sync_start(gControl, &gHalSync, mach_absolute_time(), gHostTicksPerFrame);
                     gInReadPos=0;
                     gInAnchored=0;
                     if (captureReady()) zizhan_audio_capture_notify_client(gCapture);
@@ -519,14 +518,17 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
     // shared anchor is established when the physical service is published.
     uint32_t seq;
     uint64_t anchor;
-    do {seq = gControl->out_seq; anchor = gControl->out_anchor_host;} while ((seq & 1) || seq != gControl->out_seq);
+    zizhan_audio_hal_read_anchor(gControl, &seq, &anchor);
     const uint64_t now = mach_absolute_time();
+    if (gHalSync.initialized && seq != gHalSync.observed_out_seq) {
+        zizhan_audio_hal_sync_start(gControl, &gHalSync, now, gHostTicksPerFrame);
+    }
     const Float64 period = gHostTicksPerFrame * ZIZHAN_AUDIO_RING_FRAMES;
-    const uint64_t origin=anchor+(uint64_t)((Float64)gZeroOrigin*gHostTicksPerFrame);
+    const uint64_t origin = anchor + (uint64_t)((Float64)gHalSync.zero_origin * gHostTicksPerFrame);
     const uint64_t wraps = now > origin ? (uint64_t)((Float64)(now - origin) / period) : 0;
-    *sampleTime = (Float64)(gZeroOrigin+wraps * ZIZHAN_AUDIO_RING_FRAMES);
+    *sampleTime = (Float64)(gHalSync.zero_origin + wraps * ZIZHAN_AUDIO_RING_FRAMES);
     *hostTime = origin + (uint64_t)((Float64)wraps * period);
-    *seed = 1 + seq / 2 + gZeroSeed;
+    *seed = 1 + seq / 2 + gHalSync.zero_seed;
     return 0;
 }
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
@@ -560,7 +562,13 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     if (!ready()) return kAudioHardwareNotRunningError;
     if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream) {
         const Float32 *src = main;
-        uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
+        uint64_t prev_seed = gHalSync.zero_seed;
+        uint64_t t = zizhan_audio_hal_reconcile_write_cursor(
+            gControl, &gHalSync, (uint64_t)info->mOutputTime.mSampleTime, frames,
+            mach_absolute_time(), gHostTicksPerFrame);
+        if (gHalSync.zero_seed != prev_seed && gHost) {
+            gHost->RequestDeviceConfigurationChange(gHost, kDevice, 0, NULL);
+        }
         const Float32 gain = gVolume;
         const Boolean active = atomic_load(&gOutActive);
         for (UInt32 i = 0; i < frames; ++i, ++t) {

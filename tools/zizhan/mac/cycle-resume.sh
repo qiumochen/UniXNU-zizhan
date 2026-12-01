@@ -12,38 +12,52 @@ S=${ZIZHAN_SRC:-$HOME/zizhan}
 if [ "$#" -lt 2 ]; then echo "usage: $0 IMG RUN [MAX_WAIT_SECONDS]" >&2; exit 2; fi
 IMG=$1; RUN=$2; WAIT=${3:-600}
 case "$RUN" in ''|*[!a-zA-Z0-9_-]*) echo 'run must contain only letters, digits, _ or -' >&2; exit 2;; esac
+REPO_ROOT="$S/UniXNU-zizhan"
+if [ ! -f "$REPO_ROOT/scripts/zizhan_boot_guards.py" ]; then
+  REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+fi
+GUARDS_PY="$REPO_ROOT/scripts/zizhan_boot_guards.py"
+RESUME_GUARDS=(preflight-cycle --image "$IMG" --run "$RUN" --allow-hot-start)
+[ "${ATTENDED:-0}" = 1 ] && RESUME_GUARDS+=(--allow-attended-no-autoreset)
+if [ -n "${ZIZHAN_ANDROID_RETURN_IMG:-}" ]; then
+  RESUME_GUARDS+=(--android-return-img "$ZIZHAN_ANDROID_RETURN_IMG")
+fi
+python3 "$GUARDS_PY" "${RESUME_GUARDS[@]}" || exit 2
 L=${ZIZHAN_SRC:-$HOME/zizhan}/logs; mkdir -p $L
 KLOG_MARKER="$L/$RUN.klog-armed"
 ts() { date '+%H:%M:%S'; }
 in_fastboot() { bash "$S/fastboot-visible.sh"; }
 in_adb() { bash "$S/adb-visible.sh"; }
 
-# Cool down in Android first (battery below COOL tenths of a degree, default 35.0 C, at most 20 min). This port has no thermal
-# management, and back-to-back rounds heated the phone until nearly every ramoops line had flipped bits (g40 84% clean after a
-# break, g48 2.5%, g58 onwards about 0%).
-COOL=${COOL:-350}
-battery_temp() { adb shell dumpsys battery 2>/dev/null | awk '/temperature/{print $2; exit}'; }
+ADB_BIN=${ADB_BIN:-adb}
+battery_temp() { "$ADB_BIN" shell dumpsys battery 2>/dev/null | awk '/temperature/{print $2; exit}'; }
 KLOG=0
 if [ -f "$KLOG_MARKER" ] && [ "$(cat "$KLOG_MARKER")" = "$IMG" ]; then KLOG=1; fi
 if [ "$KLOG" = 1 ]; then echo "$(ts) klog armed for this run"; else echo "$(ts) no matching klog arm marker; using ramoops"; fi
 echo "$(ts) booted $IMG; waiting up to ${WAIT}s for the autoreset into fastboot"
 sleep 20
-start=$(date +%s); nextkick=120
+start=$(date +%s); nextkick=$(( WAIT > 270 ? WAIT - 150 : 120 ))
 until in_fastboot; do
   if in_adb; then echo "$(ts) phone came back in Android: the ramoops console is lost"; exit 3; fi
   el=$(( $(date +%s) - start ))
   [ $el -ge $WAIT ] && { echo "$(ts) no fastboot after ${WAIT}s"; exit 4; }
-  # XNU runs 60-350 s; after that the phone is in fastboot whether or not the Mac sees it, so from 120 s on kick the port every 45 s.
   if [ $el -ge $nextkick ]; then bash $S/usbkick.sh kick; nextkick=$(( el + 45 )); fi
   sleep 3
 done
-echo "$(ts) fastboot is back after $(( $(date +%s) - start + 20 ))s; saving the ramoops to logfs"
-bash "$S/fastboot-boot.sh" "$S/out/ramoops-dump.img" 2>&1 | tail -1 || exit 7
-start=$(date +%s); nextkick=60
+if [ "$KLOG" = 1 ] && [ -n "${ZIZHAN_ANDROID_RETURN_IMG:-}" ] && [ -f "$ZIZHAN_ANDROID_RETURN_IMG" ]; then
+  echo "$(ts) fastboot is back after $(( $(date +%s) - start + 20 ))s; RAM-booting Android ($ZIZHAN_ANDROID_RETURN_IMG)"
+  bash "$S/fastboot-boot.sh" "$ZIZHAN_ANDROID_RETURN_IMG" 2>&1 | tail -1 || exit 7
+  SKIP_RAMOOPS_LOGFS=1
+else
+  echo "$(ts) fastboot is back after $(( $(date +%s) - start + 20 ))s; saving the ramoops to logfs"
+  bash "$S/fastboot-boot.sh" "$S/out/ramoops-dump.img" 2>&1 | tail -1 || exit 7
+  SKIP_RAMOOPS_LOGFS=0
+fi
+start=$(date +%s); nextkick=300; kicks=0
 until in_adb; do
   el=$(( $(date +%s) - start ))
-  [ $el -ge 240 ] && { echo "$(ts) Android did not come back"; exit 5; }
-  if [ $el -ge $nextkick ]; then bash $S/usbkick.sh kick; nextkick=$(( el + 60 )); fi
+  [ $el -ge 900 ] && { echo "$(ts) Android did not come back"; exit 5; }
+  if [ "$kicks" -lt 2 ] && [ $el -ge $nextkick ]; then bash $S/usbkick.sh kick; kicks=$(( kicks + 1 )); nextkick=$(( el + 300 )); fi
   sleep 3
 done
 sleep 5
@@ -53,16 +67,23 @@ bash "$S/pull-logfs.sh" "$LOGFS" || exit $?
 # DarwinBoot24 appends every refused hand-off (and its retries) to BOOTFAIL.TXT; keep it with the round and clear it.
 if mtype -i "$LOGFS" ::BOOTFAIL.TXT > $L/$RUN.bootfail.txt 2>/dev/null; then
   echo "$(ts) DarwinBoot24 refused the boot (logs/$RUN.bootfail.txt):"; sed 's/^/  /' $L/$RUN.bootfail.txt
-  adb shell -T "su -c 'rm -f /dev/logfs/BOOTFAIL.TXT /dev/logfs/bootfail.txt; sync'"   # Android mounts logfs at /dev/logfs
+  "$ADB_BIN" shell -T "su -c 'rm -f /dev/logfs/BOOTFAIL.TXT /dev/logfs/bootfail.txt; sync'"   # Android mounts logfs at /dev/logfs
 else rm -f $L/$RUN.bootfail.txt; fi
-mtype -i "$LOGFS" ::XNULOG.TXT > $L/$RUN.txt 2>/dev/null || { echo "$(ts) no XNULOG.TXT in logfs"; mdir -i "$LOGFS" ::; exit 6; }
-# The kernel's UFS copy of the ramoops zones has no reset bit flips: when it was written this round it becomes RUN.txt.
-if [ $KLOG = 1 ] && python3 $S/klog.py read $L/$RUN.klog.txt; then
-  mv $L/$RUN.txt $L/$RUN.ramoops.txt; cp $L/$RUN.klog.txt $L/$RUN.txt; echo "$(ts) using the klog copy (DRAM copy: $RUN.ramoops.txt)"
+if [ "${SKIP_RAMOOPS_LOGFS:-0}" = 1 ]; then
+  python3 $S/klog.py read $L/$RUN.klog.txt || { echo "$(ts) no fresh UFS klog after direct Android return"; exit 6; }
+  cp $L/$RUN.klog.txt $L/$RUN.txt; echo "$(ts) using the klog copy (direct Android RAM return)"
+else
+  mtype -i "$LOGFS" ::XNULOG.TXT > $L/$RUN.txt 2>/dev/null || { echo "$(ts) no XNULOG.TXT in logfs"; mdir -i "$LOGFS" ::; exit 6; }
+  # The kernel's UFS copy of the ramoops zones has no reset bit flips: when it was written this round it becomes RUN.txt.
+  if [ $KLOG = 1 ] && python3 $S/klog.py read $L/$RUN.klog.txt; then
+    mv $L/$RUN.txt $L/$RUN.ramoops.txt; cp $L/$RUN.klog.txt $L/$RUN.txt; echo "$(ts) using the klog copy (DRAM copy: $RUN.ramoops.txt)"
+  fi
 fi
 rm -f "$KLOG_MARKER"
-bash "$S/UniXNU-zizhan/tools/zizhan/mac/decode-shots.sh" "$RUN" || echo "$(ts) screenshot decoding failed; inspect $L/$RUN.txt"
+bash "$REPO_ROOT/tools/zizhan/mac/decode-shots.sh" "$RUN" || echo "$(ts) screenshot decoding failed; inspect $L/$RUN.txt"
 rm -f "$L/$RUN.wifi-summary.txt"
-python3 "$S/UniXNU-zizhan/tools/zizhan/mac/wifi-stage.py" "$L/$RUN.txt" > "$L/$RUN.wifi-summary.txt" || { rm -f "$L/$RUN.wifi-summary.txt"; echo "$(ts) Wi-Fi summary failed; inspect $L/$RUN.txt"; }
+python3 "$REPO_ROOT/tools/zizhan/mac/wifi-stage.py" "$L/$RUN.txt" > "$L/$RUN.wifi-summary.txt" || { rm -f "$L/$RUN.wifi-summary.txt"; echo "$(ts) Wi-Fi summary failed; inspect $L/$RUN.txt"; }
+python3 "$REPO_ROOT/tools/zizhan/mac/wait-android.py" \
+  --timeout "${ANDROID_RETURN_TIMEOUT:-120}" --output "$L/$RUN.android-return.json" || exit 8
 echo "$(ts) saved $L/$RUN.txt ($(wc -c < $L/$RUN.txt) bytes); battery $(battery_temp) (tenths C) back in Android"
 [ -z "${ZIZHAN_ASK_FILE:-}" ] || printf '%s\n' "第 $RUN 轮结束，手机已回到安卓，日志已自动取回。" > "$ZIZHAN_ASK_FILE"

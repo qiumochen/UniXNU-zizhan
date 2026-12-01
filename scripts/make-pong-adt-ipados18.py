@@ -18,6 +18,7 @@ import time
 import importlib.util
 
 from pong_adt_contract import audit_adt
+from zizhan_boot_guards import validate_chosen_boot_args_bytes
 from zizhan_memory_profile import encode_memory_profile_chosen, normalize_memory_profile
 from zizhan_tsens_inputs import encode as encode_tsens
 
@@ -285,8 +286,14 @@ def main():
         if not (name.startswith('zizhan-bt-') or name in ('zizhan-boot-args','zizhan-sensors-fs','zizhan-dbg-token')) or not path:
             parser.error('--chosen-blob needs zizhan-bt-NAME=PATH, zizhan-boot-args=PATH, zizhan-sensors-fs=PATH or zizhan-dbg-token=PATH')
         data=Path(path).read_bytes()
-        max_blob = 1024*1024 if name=='zizhan-sensors-fs' else (256 if name=='zizhan-dbg-token' else 256*1024)
-        if not data or len(data)>max_blob:parser.error('--chosen-blob size out of range: '+name)
+        if name=='zizhan-boot-args':
+            try:
+                validate_chosen_boot_args_bytes(data)
+            except ValueError as exc:
+                parser.error(str(exc))
+        else:
+            max_blob = 1024*1024 if name=='zizhan-sensors-fs' else (256 if name=='zizhan-dbg-token' else 256*1024)
+            if not data or len(data)>max_blob:parser.error('--chosen-blob size out of range: '+name)
         chosen.append((name,data))
     bt_nodes=[]
     if args.bt_node:

@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""DAILY-02 (D2-01): Deterministic host unit tests for packaging, anchor, and cycle preflight guards."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "scripts"))
+import zizhan_boot_guards as guards  # noqa: E402
+
+
+def _load_os_trial_edit():
+    spec = importlib.util.spec_from_file_location("os_trial_edit", ROOT / "tools/zizhan/mac/os-trial-edit.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class BootPackagingGuardsTests(unittest.TestCase):
+    def test_sealed_anchor_names_and_paths_refused(self):
+        for bad_name in (
+            "",
+            ".",
+            "..",
+            "../escape",
+            "sub/dir",
+            "bad space",
+            "video-8",
+            "next-vpu04-isphysmem-attended-1201",
+            "gateb5-combined-1201",
+            "u04-tier1-1130",
+            "zizhan-uefi.img",
+            "ramoops-dump.img",
+            "m1-firstsound",
+            "build-play206",
+            "m3-standalone-1129",
+            "m3-hardened-build-1201",
+        ):
+            with self.subTest(bad_name=bad_name), self.assertRaises(ValueError):
+                guards.validate_output_name(bad_name)
+
+        self.assertEqual(guards.validate_output_name("daily02-smoke-1202"), "daily02-smoke-1202")
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-guard-dir-") as td:
+            base = Path(td)
+            for rel in (
+                "out/video-8",
+                "out/gateb5-combined-1201",
+                "work/m1-firstsound/build-play206",
+                "work/m3-hardened-build-1201/sub",
+                "out/../escape",
+            ):
+                with self.subTest(rel=rel), self.assertRaises(ValueError):
+                    guards.validate_output_dir(base / rel)
+            ok_dir = guards.validate_output_dir(base / "out/daily02-cand-1202")
+            self.assertEqual(ok_dir.name, "daily02-cand-1202")
+
+    def test_cmdline_and_chosen_boot_args_bounds(self):
+        with tempfile.TemporaryDirectory(prefix="zizhan-guard-blob-") as td:
+            base = Path(td)
+            exact_1020 = base / "exact1020.bin"
+            exact_1020_nul = base / "exact1020_nul.bin"
+            over_1021 = base / "over1021.bin"
+            embedded_nul = base / "embedded_nul.bin"
+
+            exact_1020.write_bytes(b"a" * 1020)
+            exact_1020_nul.write_bytes(b"b" * 1020 + b"\x00")
+            over_1021.write_bytes(b"c" * 1021)
+            embedded_nul.write_bytes(b"zizhan_daily=1\x00zizhan_bt_probe=4\x00")
+
+            res1 = guards.validate_boot_args_bounds(
+                "keepsyms=1 cpus=8 pong_autoreset=300",
+                [f"zizhan-boot-args={exact_1020}"],
+            )
+            self.assertEqual(res1["chosen_boot_args_bytes"], 1020)
+
+            res2 = guards.validate_boot_args_bounds(
+                "keepsyms=1 cpus=8 pong_autoreset=300",
+                [f"zizhan-boot-args={exact_1020_nul}"],
+            )
+            self.assertEqual(res2["chosen_boot_args_bytes"], 1020)
+
+            # Over 1020-byte chosen blob rejected
+            with self.assertRaisesRegex(ValueError, "exceeds 1020-byte"):
+                guards.validate_boot_args_bounds(
+                    "keepsyms=1 cpus=8",
+                    [f"zizhan-boot-args={over_1021}"],
+                )
+
+            # Embedded NUL inside chosen blob rejected
+            with self.assertRaisesRegex(ValueError, "embedded NUL"):
+                guards.validate_boot_args_bounds(
+                    "keepsyms=1 cpus=8",
+                    [f"zizhan-boot-args={embedded_nul}"],
+                )
+
+            # Command line >= 1024 bytes rejected
+            with self.assertRaisesRegex(ValueError, "exceeds 1023-byte"):
+                guards.validate_boot_args_bounds("x" * 1024, [])
+
+            # Combined cmdline + 1 + chosen > 2047 rejected (e.g. when ALLOW_LONG_CMDLINE relaxes cmdline cap)
+            with self.assertRaisesRegex(ValueError, "2048-byte zizhan_boot_args_all"):
+                guards.validate_boot_args_bounds(
+                    "k" * 1028,
+                    [f"zizhan-boot-args={exact_1020}"],
+                    max_cmdline=4096,
+                )
+
+            # Also verify make-pong-adt-ipados18.py CLI rejects >1020B zizhan-boot-args
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/make-pong-adt-ipados18.py"),
+                    "--dram-size", "0x300000000",
+                    "--window-size", "0x10000000",
+                    "--output", str(base / "out.adt"),
+                    "--chosen-blob", f"zizhan-boot-args={over_1021}",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("1020-byte", proc.stderr)
+
+    def test_unattended_autoreset_and_audible_flags(self):
+        # Missing pong_autoreset rejected for unattended
+        with self.assertRaisesRegex(ValueError, "pong_autoreset"):
+            guards.validate_unattended_args(["keepsyms=1", "cpus=8"], attended=False)
+        # pong_autoreset=0 rejected
+        with self.assertRaisesRegex(ValueError, "pong_autoreset"):
+            guards.validate_unattended_args(["pong_autoreset=0"], attended=False)
+        # Audible speaker / live haptics rejected without attended
+        for flag in ("zizhan_audio_attended=1", "zizhan_user_present=1", "zizhan_pulse_dry=0", "zizhan_haptics_dry=0", "zizhan_tone_x=1"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "audible speaker or live haptics"):
+                guards.validate_unattended_args(["pong_autoreset=300", flag], attended=False)
+
+        # ensure_unattended_autoreset injects default 300s when absent
+        injected = guards.ensure_unattended_autoreset(["keepsyms=1"], attended=False)
+        self.assertIn("pong_autoreset=300", injected)
+        # Attended allows live flags
+        self.assertEqual(
+            guards.validate_unattended_args(["pong_autoreset=180", "zizhan_audio_attended=1"], attended=True),
+            180,
+        )
+
+    def test_boot_image_inspection_and_cycle_preflight(self):
+        with tempfile.TemporaryDirectory(prefix="zizhan-cycle-guard-") as td:
+            base = Path(td)
+            good_img = base / "good-boot.img"
+            bad_no_ar = base / "no-autoreset.img"
+            bad_zero_ar = base / "zero-autoreset.img"
+            ret_img = base / "boot_b.img"
+
+            good_img.write_bytes(
+                b"ANDROID!" + b"\x00" * 4096 +
+                b'version = 1\n[[entry]]\nargs = "-v keepsyms=1 cpus=8 pong_autoreset=300"\n'
+            )
+            bad_no_ar.write_bytes(
+                b"ANDROID!" + b"\x00" * 4096 +
+                b'version = 1\n[[entry]]\nargs = "-v keepsyms=1 cpus=8"\n'
+            )
+            bad_zero_ar.write_bytes(
+                b"ANDROID!" + b"\x00" * 4096 +
+                b'version = 1\n[[entry]]\nargs = "-v keepsyms=1 cpus=8 pong_autoreset=0"\n'
+            )
+            ret_payload = b"ANDROID!" + b"\x5a" * 8192
+            ret_img.write_bytes(ret_payload)
+            ret_sha = hashlib.sha256(ret_payload).hexdigest()
+
+            self.assertEqual(guards.verify_boot_image_autoreset(good_img), 300)
+            with self.assertRaisesRegex(ValueError, "missing valid pong_autoreset"):
+                guards.verify_boot_image_autoreset(bad_no_ar)
+            with self.assertRaisesRegex(ValueError, "missing valid pong_autoreset"):
+                guards.verify_boot_image_autoreset(bad_zero_ar)
+
+            # Return image SHA-256 verification
+            self.assertEqual(guards.verify_android_return_image(ret_img, expected_sha256=ret_sha), ret_sha)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                guards.verify_android_return_image(ret_img, expected_sha256="0" * 64)
+
+            # Exercise cycle.sh preflight with mocked adb_visible / adb (never touches real USB/phone)
+            work = base / "zsrc"
+            (work / "logs").mkdir(parents=True)
+            adb_vis = work / "adb-visible.sh"
+            fb_vis = work / "fastboot-visible.sh"
+            boot_sh = work / "boot.sh"
+            boot_called = base / "boot-called"
+            mock_adb = base / "mock-adb"
+
+            adb_vis.write_text("#!/bin/sh\nexit 0\n")
+            fb_vis.write_text("#!/bin/sh\nexit 1\n")
+            boot_sh.write_text("#!/bin/sh\necho booted > " + shlex.quote(str(boot_called)) + "\nexit 2\n")
+            mock_adb.write_text("#!/bin/sh\nprintf '  temperature: %s\\n' \"${MOCK_BATT_TEMP:-320}\"\n")
+            for s in (adb_vis, fb_vis, boot_sh, mock_adb):
+                s.chmod(0o755)
+
+            base_env = dict(
+                os.environ,
+                ZIZHAN_SRC=str(work),
+                ADB_BIN=str(mock_adb),
+            )
+            cycle_sh = str(ROOT / "tools/zizhan/mac/cycle.sh")
+
+            # 1. Missing pong_autoreset image refused BEFORE boot.sh
+            r1 = subprocess.run(["bash", cycle_sh, str(bad_no_ar), "test-run-1"], env=base_env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 2)
+            self.assertFalse(boot_called.exists())
+            self.assertIn("pong_autoreset", r1.stderr)
+
+            # 2. Hot battery (43.5 C = 435 tenths) refused BEFORE boot.sh
+            r2 = subprocess.run(
+                ["bash", cycle_sh, str(good_img), "test-run-2"],
+                env=dict(base_env, MOCK_BATT_TEMP="435"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r2.returncode, 2)
+            self.assertFalse(boot_called.exists())
+            self.assertIn("43.5 C", r2.stderr)
+
+            # 3. Corrupted ZIZHAN_ANDROID_RETURN_IMG SHA-256 refused BEFORE boot.sh
+            r3 = subprocess.run(
+                ["bash", cycle_sh, str(good_img), "test-run-3"],
+                env=dict(base_env, ZIZHAN_ANDROID_RETURN_IMG=str(ret_img)),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r3.returncode, 2)
+            self.assertFalse(boot_called.exists())
+            self.assertIn("SHA-256 mismatch", r3.stderr)
+
+            # 4. Sealed run name "video-8" refused BEFORE boot.sh
+            r4 = subprocess.run(["bash", cycle_sh, str(good_img), "video-8"], env=base_env, capture_output=True, text=True)
+            self.assertEqual(r4.returncode, 2)
+            self.assertFalse(boot_called.exists())
+
+            # 5. cycle-resume.sh refuses missing-autoreset image and contains 900 s / 2-kick / wait-android parity
+            resume_sh = ROOT / "tools/zizhan/mac/cycle-resume.sh"
+            resume_text = resume_sh.read_text()
+            self.assertIn("[ $el -ge 900 ]", resume_text)
+            self.assertIn('"$kicks" -lt 2', resume_text)
+            self.assertIn("wait-android.py", resume_text)
+            r5 = subprocess.run(["bash", str(resume_sh), str(bad_zero_ar), "test-run-5"], env=base_env, capture_output=True, text=True)
+            self.assertEqual(r5.returncode, 2)
+
+    def test_os_trial_edit_guards(self):
+        mod = _load_os_trial_edit()
+        for bad_trial in ("prepared", "decrypted", "restore", "template", "vpu04-v35-64g"):
+            with self.subTest(bad_trial=bad_trial), self.assertRaises(ValueError):
+                guards.validate_trial_name(bad_trial, allow_reinstall=False)
+        # Reinstall of an existing sealed trial is allowed, but never "prepared"/"restore"
+        self.assertEqual(guards.validate_trial_name("vpu04-v35-64g", allow_reinstall=True), "vpu04-v35-64g")
+        with self.assertRaises(ValueError):
+            guards.validate_trial_name("prepared", allow_reinstall=True)
+
+        # Active writer detection & pre-install battery temperature guard
+        mod.check_guard_state("zsh\npython3 something_else.py\n", battery_tenths="365")
+        for writer_line in ("bash cycle.sh a b", "bash cycle-resume.sh a b", "bash when-back.sh r", "python3 install_pinned.py --resume"):
+            with self.subTest(writer=writer_line), self.assertRaisesRegex(ValueError, "device round or writer"):
+                mod.check_guard_state(writer_line, battery_tenths="340")
+        with self.assertRaisesRegex(ValueError, "safety gate"):
+            mod.check_guard_state("zsh\n", battery_tenths="430")
+
+
+if __name__ == "__main__":
+    unittest.main()

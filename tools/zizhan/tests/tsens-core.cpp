@@ -52,6 +52,60 @@ int main() {
   assert(reads == 19 && invalid.state == State::Invalid);
   assert(invalid.sensors[1].state == State::Invalid);
   assert(invalid.sensors[0].milli_celsius == 25000);
+
+  /* DAILY-02 (T-1): observe_bounded recovers transient SN_STATUS VALID=0 within <= 2 x 5 us retries */
+  {
+    unsigned s5_attempts = 0, total_delays = 0, total_delay_us = 0;
+    Observation recovered = observe_bounded(
+        [&](bool srot, uint32_t off) {
+          if (srot) {
+            return off == 0 ? 0x20000000u : 1u;
+          }
+          if (off == 0xe4) {
+            return 1u;
+          }
+          if (off == 0xa0 + 4 * 5) { /* tsens0[5] peak CPU core transiently invalid twice, valid on 3rd read */
+            ++s5_attempts;
+            if (s5_attempts <= 2u) {
+              return 824u; /* VALID bit 21 clear */
+            }
+            return (1u << 21) | 824u; /* 82.4 C valid */
+          }
+          return (1u << 21) | 410u;
+        },
+        [&](uint32_t us) {
+          ++total_delays;
+          total_delay_us += us;
+        });
+    assert(recovered.state == State::Pass);
+    assert(s5_attempts == 3u && total_delays == 2u && total_delay_us == 10u);
+    assert(recovered.sensors[5].state == State::Pass && recovered.sensors[5].milli_celsius == 82400);
+
+    /* Persistent hardware invalid caps strictly at 2 retries (10 us) and reports State::Invalid */
+    unsigned s5_fail_reads = 0, fail_delays = 0;
+    Observation still_bad = observe_bounded(
+        [&](bool srot, uint32_t off) {
+          if (srot) {
+            return off == 0 ? 0x20000000u : 1u;
+          }
+          if (off == 0xe4) {
+            return 1u;
+          }
+          if (off == 0xa0 + 4 * 5) {
+            ++s5_fail_reads;
+            return 824u; /* stays invalid */
+          }
+          return (1u << 21) | 410u;
+        },
+        [&](uint32_t us) {
+          assert(us == 5u);
+          ++fail_delays;
+        },
+        99u /* even excessive caller request clamps to kMaxValidRetries=2 */);
+    assert(still_bad.state == State::Invalid && still_bad.sensors[5].state == State::Invalid);
+    assert(s5_fail_reads == 3u && fail_delays == 2u);
+  }
+
   Inputs in = {1, 2, {{0xc263000, 511, 0xc222000, 511, 0xffff},
                       {0xc265000, 511, 0xc223000, 511, 0xffff}}};
   assert(inputs_ok(in));

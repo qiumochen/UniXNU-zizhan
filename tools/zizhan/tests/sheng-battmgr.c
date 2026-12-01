@@ -68,6 +68,21 @@ static void answer_cycle(ShengBattmgr *b, int board_ok) {
         } else if (op == SHENG_BATTMGR_OP_BOARD_GET) {
             if (!board_ok) {
                 res = 5;
+            } else if (b->board_get == ShengBmBoardZizhan) {
+                /* DAILY-02 (BAT-1): Verified SM8475 (mi8450) OEM property map; 0x18 (bq2597x_bus_current) MUST NOT be queried! */
+                switch (prop) {
+                case 0x77: val = 1640; break; /* fg1_rm */
+                case 0x78: val = 1702; break; /* fg1_fcc */
+                case 0x95: val = 1615; break; /* fg2_rm */
+                case 0x96: val = 1702; break; /* fg2_fcc */
+                case 0x03: val = 1; break;    /* authentic */
+                case 0x88: val = 1; break;    /* slave_authentic */
+                case 0x06: val = 8; break;    /* real_type */
+                case 0x13: val = 1; break;    /* pd_verifed */
+                case 0x25: val = 0; break;    /* input_suspend */
+                case 0x2c: val = 67; break;   /* power_max 67 W */
+                default: res = 22; break;     /* any wrong SM8550 ID fails immediately */
+                }
             } else {
                 switch (prop) {
                 case 0x8a: val = 1710; break; /* cell 1 rem mAh */
@@ -168,12 +183,41 @@ int main(void) {
     answer_cycle(&b, 1);
     assert(b.cycles_done == 2);
 
-    /* 4. Out-of-range BOARD_GET values (e.g. SM8475 100/30 + 4570/9090) fall back to BmCapacity (99%). */
+    /* 4. Out-of-range BOARD_GET values (e.g. legacy SM8550-on-SM8475 100/30 + 4570/9090) fall back to BmCapacity (99%). */
     b.value[BmGauge1Remaining] = 100; b.value[BmGauge1Full] = 30;
     b.value[BmGauge2Remaining] = 4570; b.value[BmGauge2Full] = 9090;
     sheng_battmgr_snapshot(&b, &s);
     assert(s.gauge_cells == 0 && s.percent == 99);
+    assert(s.raw_mah == 3400); /* 3400000 uAh -> 3400 mAh */
 
-    printf("PASS sheng-battmgr: Xiaomi property shift, BmHealth/BmSoh, dual-cell BOARD_GET, and timeout recovery\n");
+    /* 5. DAILY-02 (BAT-1 & BAT-2): Zizhan SM8475 (ShengBmBoardZizhan) OEM map + direct mAh BmCharge (3255 mAh) + 0x31 soft limit */
+    ShengBattmgr bz;
+    sheng_battmgr_init(&bz);
+    bz.board_get = ShengBmBoardZizhan;
+    sheng_battmgr_refresh(&bz, 1);
+    answer_cycle(&bz, 1);
+    assert(bz.errors == 0 && bz.timeouts == 0);
+    bz.value[BmCharge] = 3255; /* zizhan reports charge_counter directly in mAh */
+    sheng_battmgr_snapshot(&bz, &s);
+    assert(s.gauge_cells == 2);
+    assert(s.gauge1_rem_mah == 1640 && s.gauge1_full_mah == 1702);
+    assert(s.gauge2_rem_mah == 1615 && s.gauge2_full_mah == 1702);
+    assert(s.raw_mah == 3255); /* NOT truncated to 3 mAh! */
+    assert(s.adapter_watts == 67);
+
+    /* Non-persistent BC_BATTERY_STATUS_SET (0x31) prop=10 stepped thermal level */
+    assert(sheng_battmgr_set_thermal_level(&bz, 16u) < 0); /* >= 16 rejected */
+    assert(sheng_battmgr_set_thermal_level(&bz, 5u) == 0);
+    {
+        uint8_t set_req[SHENG_BATTMGR_REQUEST_BYTES], set_rep[24];
+        assert(sheng_battmgr_next(&bz, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(le32(set_req + 8) == SHENG_BATTMGR_OP_BATTERY_SET);
+        assert(le32(set_req + 16) == 10u && le32(set_req + 20) == 5u);
+        make_reply(set_rep, SHENG_BATTMGR_OP_BATTERY_SET, 10u, 5, 0);
+        assert(sheng_battmgr_receive(&bz, set_rep, sizeof set_rep) == BmAnswer);
+        assert(bz.chg_therm_applied == 5u && bz.batt_sets == 1u);
+    }
+
+    printf("PASS sheng-battmgr: Xiaomi SM8475/SM8550 OEM maps, adaptive BmCharge mAh/uAh, 0x31 soft thermal vote, and timeout recovery\n");
     return 0;
 }

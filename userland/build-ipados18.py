@@ -25,7 +25,13 @@ import stat
 import struct
 import subprocess
 import sys
-from wifi_service_stage import compile_service as compile_wifi_service, stage_service as stage_wifi_service
+import tempfile
+from wifi_service_stage import (
+    WIFI_SERVICE_ENTITLEMENTS,
+    WIFI_SERVICE_JETSAM_OVERRIDE,
+    compile_service as compile_wifi_service,
+    stage_service as stage_wifi_service,
+)
 from service_policy18 import resolve as resolve_service_policy, validate as validate_service_policy, identity as service_policy_identity
 
 VERIFY_IMAGES = False
@@ -540,7 +546,13 @@ def jobs(root, cryptex, overlay, out, app_cryptex=None, service_policy=None):
                     f.name.startswith('com.apple.jetsamproperties.') and
                     isinstance(job.get('Version4'), dict) and
                     not any(k in job for k in ('Label', 'Program', 'ProgramArguments'))):
-                shutil.copyfile(f, dest / f.name)
+                v4 = job.setdefault('Version4', {})
+                daemon_sec = v4.setdefault('Daemon', {}) if isinstance(v4, dict) else {}
+                override = daemon_sec.setdefault('Override', {}) if isinstance(daemon_sec, dict) else {}
+                if isinstance(override, dict):
+                    override.setdefault('com.apple.sleepd', dict(WIFI_SERVICE_JETSAM_OVERRIDE))
+                    override.setdefault('org.unixnu.zizhan.wifi-service', dict(WIFI_SERVICE_JETSAM_OVERRIDE))
+                put_plist(dest / f.name, job)
                 resources.append(f.relative_to(root).as_posix())
                 continue
             label = job.get('Label', f.stem)
@@ -937,7 +949,7 @@ def compile_init(out, developer, destination):
            '-I' + str(PROJECT / 'userland/libmini'), '-DPONG_SYSTEM_VERSION="18.7.10"', '-DPONG_SYSTEM_BUILD="22H374"',
            '-DPONG_NATIVE_APFS18=1',
            '-DPONG_UI_LIBRARY_PATH="/pong/libpong-ui18.dylib"',
-           '-DPONG_UI_EXTRA_PROCESSES=" usermanagerd lsd installd pkd runningboardd PosterBoard Photos"', '-Wl,-e,_start',
+           '-DPONG_UI_EXTRA_PROCESSES=" usermanagerd lsd installd pkd runningboardd PosterBoard Photos MobileSlideShow"', '-Wl,-e,_start',
            '-Wl,-pagezero_size,0x100000000', '-Wl,-no_fixup_chains',
            str(PROJECT / 'userland/libmini/start.S'), str(PROJECT / 'userland/libmini/mini.c'),
            str(PROJECT / 'userland/init.c'), '-o', str(destination)]
@@ -1052,11 +1064,19 @@ def compile_sleep(out, developer):
            '-Wl,-no_fixup_chains', '-framework', 'Foundation',
            PROJECT / 'userland/sleepserver.m', '-o', destination]
     run(cmd, env=env)
-    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', destination])
+    with tempfile.NamedTemporaryFile(prefix='sleepserver-ent-', suffix='.plist', delete=False) as tf:
+        ent_path = Path(tf.name)
+        tf.write(plistlib.dumps(WIFI_SERVICE_ENTITLEMENTS, fmt=plistlib.FMT_XML))
+    try:
+        run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--entitlements', ent_path, destination])
+    finally:
+        ent_path.unlink(missing_ok=True)
     (out / 'sleep-compile-command.json').write_text(json.dumps([str(x) for x in cmd], indent=2) + '\n')
     put_plist(out / 'com.apple.sleepd.plist', dict(Label='com.apple.sleepd',
         ProgramArguments=['/private/var/pong/sleepserver'], UserName='mobile',
         MachServices={'com.apple.sleepd.sleepserver': True}, RunAtLoad=True,
+        KeepAlive={'SuccessfulExit': False},
+        JetsamProperties={'JetsamMemoryLimit': 16384, 'JetsamPriority': 18},
         ThrottleInterval=30, StandardOutPath='/dev/console', StandardErrorPath='/dev/console',
         POSIXSpawnType='Interactive'))
     return destination
@@ -1433,6 +1453,85 @@ def stage_jobs(a):
     print(json.dumps(counts, indent=2))
 
 
+def sync_refreshed_launchdaemons(target, cache_target, overlay_daemons, overlay_cache, *, set_root_owner=True):
+    """Replace stock LaunchDaemons and launchd cache while preserving org.unixnu.zizhan.* jobs and Jetsam overrides."""
+    preserved_jobs = {}
+    preserved_jetsam = {}
+    for existing in sorted(target.glob('*.plist')):
+        if existing.name.startswith('com.apple.jetsamproperties.'):
+            jp = plistlib.loads(existing.read_bytes())
+            ov = (((jp.get('Version4') or {}).get('Daemon') or {}).get('Override') or {}) if isinstance(jp, dict) else {}
+            if isinstance(ov, dict):
+                for k, v in ov.items():
+                    if (k.startswith('org.unixnu.zizhan.') or k == 'com.apple.sleepd') and isinstance(v, dict):
+                        preserved_jetsam[k] = dict(v)
+            continue
+        if existing.name.startswith('org.unixnu.zizhan.'):
+            job = plistlib.loads(existing.read_bytes())
+            label = job.get('Label', '') if isinstance(job, dict) else ''
+            if isinstance(label, str) and label.startswith('org.unixnu.zizhan.'):
+                preserved_jobs[existing.name] = job
+    for old in target.glob('*.plist'):
+        old.unlink()
+    for source in sorted(overlay_daemons.glob('*.plist')):
+        destination = target / source.name
+        shutil.copyfile(source, destination)
+        if set_root_owner:
+            os.chown(destination, 0, 0)
+        os.chmod(destination, 0o644)
+    for name, job in sorted(preserved_jobs.items()):
+        destination = target / name
+        put_plist(destination, job)
+        if set_root_owner:
+            os.chown(destination, 0, 0)
+        os.chmod(destination, 0o644)
+    for jp_file in sorted(target.glob('com.apple.jetsamproperties.*.plist')):
+        jp = plistlib.loads(jp_file.read_bytes())
+        if not isinstance(jp, dict):
+            continue
+        v4 = jp.setdefault('Version4', {})
+        daemon_sec = v4.setdefault('Daemon', {}) if isinstance(v4, dict) else {}
+        ov = daemon_sec.setdefault('Override', {}) if isinstance(daemon_sec, dict) else {}
+        if isinstance(ov, dict):
+            ov.setdefault('com.apple.sleepd', dict(WIFI_SERVICE_JETSAM_OVERRIDE))
+            ov.setdefault('org.unixnu.zizhan.wifi-service', dict(WIFI_SERVICE_JETSAM_OVERRIDE))
+            for k, v in preserved_jetsam.items():
+                ov[k] = dict(v)
+        put_plist(jp_file, jp)
+        if set_root_owner:
+            os.chown(jp_file, 0, 0)
+        os.chmod(jp_file, 0o644)
+    if set_root_owner:
+        os.chown(target, 0, 0)
+    os.chmod(target, 0o755)
+    cache_target.parent.mkdir(parents=True, exist_ok=True)
+    if cache_target.is_symlink():
+        raise RuntimeError('unexpected service cache symlink')
+    cache = plistlib.loads(overlay_cache.read_bytes())
+    daemons = cache.get('LaunchDaemons')
+    if isinstance(daemons, dict):
+        for name, job in sorted(preserved_jobs.items()):
+            daemons['/System/Library/LaunchDaemons/' + name] = job
+        if 'org.unixnu.zizhan.wifi-service.plist' in preserved_jobs:
+            for key, value in daemons.items():
+                if isinstance(value, dict) and value.get('Label') == 'com.apple.wifid':
+                    ports = value.setdefault('MachServices', {})
+                    mgr = ports.get('com.apple.wifi.manager')
+                    ports['com.apple.wifi.manager'] = (
+                        dict(mgr, HideUntilCheckIn=True) if isinstance(mgr, dict) else {'HideUntilCheckIn': True}
+                    )
+                    wifid_file = target / Path(key).name
+                    if wifid_file.is_file():
+                        put_plist(wifid_file, value)
+                        if set_root_owner:
+                            os.chown(wifid_file, 0, 0)
+                        os.chmod(wifid_file, 0o644)
+    put_plist(cache_target, cache)
+    if set_root_owner:
+        os.chown(cache_target, 0, 0)
+    os.chmod(cache_target, 0o644)
+
+
 def refresh_jobs(a):
     """Update only the prepared 22H374 OS job definitions; retain device Data."""
     if os.geteuid() != 0: raise RuntimeError('refresh_jobs requires system authentication')
@@ -1458,17 +1557,14 @@ def refresh_jobs(a):
             target.unlink()
         target.mkdir(exist_ok=True)
         if not target.is_dir(): raise RuntimeError('unexpected job directory')
-        for old in target.glob('*.plist'): old.unlink()
-        for source in (out / 'overlay/System/Library/LaunchDaemons').glob('*.plist'):
-            destination = target / source.name
-            shutil.copyfile(source, destination)
-            os.chown(destination, 0, 0); os.chmod(destination, 0o644)
-        os.chown(target, 0, 0); os.chmod(target, 0o755)
         cache_target = root / 'System/Library/xpc/launchd.plist'
-        cache_target.parent.mkdir(parents=True, exist_ok=True)
-        if cache_target.is_symlink(): raise RuntimeError('unexpected service cache symlink')
-        shutil.copyfile(out / 'overlay/System/Library/xpc/launchd.plist', cache_target)
-        os.chown(cache_target, 0, 0); os.chmod(cache_target, 0o644)
+        sync_refreshed_launchdaemons(
+            target,
+            cache_target,
+            out / 'overlay/System/Library/LaunchDaemons',
+            out / 'overlay/System/Library/xpc/launchd.plist',
+            set_root_owner=True,
+        )
         original = root / 'pong/stock-config/launchd.original'
         if not original.exists():
             shutil.copyfile(a.os_root / 'sbin/launchd', original)

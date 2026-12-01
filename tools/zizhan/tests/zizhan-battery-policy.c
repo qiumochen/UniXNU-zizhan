@@ -1,0 +1,187 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "../../../drivers/PongPower/ZizhanBatteryPolicy.h"
+#include "../../../drivers/ArmDTPlatform/ZizhanThermalExtended.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void test_write_safety_guardrails(void)
+{
+    uint8_t frame[ZIZHAN_BM_REQ_BYTES];
+
+    /* 1. HARD NO-GO & unverified CONDITIONAL opcodes/properties MUST ALWAYS BE REJECTED */
+    assert(zizhan_batt_write_guard(0x36u, 0u, 1) == ZIZHAN_BATT_WRITE_ERR_FORBID_SHIP);     /* BC_SET_SHIP_MODE */
+    assert(zizhan_batt_write_guard(0x51u, 0x25u, 1) == ZIZHAN_BATT_WRITE_ERR_FORBID_BOARD); /* OEM_PROP_INPUT_SUSPEND */
+    assert(zizhan_batt_write_guard(0x51u, 0x27u, 1) == ZIZHAN_BATT_WRITE_ERR_FORBID_BOARD); /* CONDITIONAL night_charging (off) */
+    assert(zizhan_batt_write_guard(0x51u, 0xafu, 1) == ZIZHAN_BATT_WRITE_ERR_FORBID_BOARD); /* fg_seal_set */
+    assert(zizhan_batt_write_guard(0x51u, 0x05u, 1) == ZIZHAN_BATT_WRITE_ERR_FORBID_BOARD); /* vbus_disable */
+    assert(zizhan_batt_write_guard(0x51u, 0x53u, 1) == ZIZHAN_BATT_WRITE_ERR_FORBID_BOARD); /* thermal_remove */
+    assert(zizhan_batt_write_guard(0x51u, 0x52u, 250) == ZIZHAN_BATT_WRITE_ERR_FORBID_BOARD); /* fake_temp */
+
+    /* 2. Zero-current USB_ICL=0 or FCC=0 cutoffs MUST BE REJECTED */
+    assert(zizhan_batt_write_guard(0x33u, 5u, 0) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+    assert(zizhan_batt_write_guard(0x33u, 5u, 499999) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+    assert(zizhan_batt_write_guard(0x31u, 12u, 0) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+    assert(zizhan_batt_write_guard(0x31u, 12u, 100000) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+    assert(zizhan_batt_write_guard(0x31u, 12u, 3500000) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+
+    /* 3. Sending raw microamps (e.g. 1000000 uA) to prop=10 (BATT_CHG_CTRL_LIM) MUST BE REJECTED */
+    assert(zizhan_batt_write_guard(0x31u, 10u, -1) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+    assert(zizhan_batt_write_guard(0x31u, 10u, 16) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+    assert(zizhan_batt_write_guard(0x31u, 10u, 1000000) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+
+    /* 4. Valid stepped thermal index 0..15 & clamped FCC 500..3000 mA encode clean 24-byte GLINK frames */
+    for (uint8_t lvl = 0u; lvl <= 15u; ++lvl) {
+        assert(zizhan_batt_encode_thermal_level_req(lvl, frame) == 24u);
+        assert(read_le32(frame + 0u) == 32778u);
+        assert(read_le32(frame + 4u) == 1u);
+        assert(read_le32(frame + 8u) == 0x31u);
+        assert(read_le32(frame + 16u) == 10u);
+        assert(read_le32(frame + 20u) == lvl);
+    }
+    assert(zizhan_batt_encode_fcc_limit_req(0u, frame) == 0u); /* default 0 sends nothing */
+    assert(zizhan_batt_encode_fcc_limit_req(200u, frame) == 24u); /* clamps low to 500 mA = 500000 uA */
+    assert(read_le32(frame + 16u) == 12u && read_le32(frame + 20u) == 500000u);
+    assert(zizhan_batt_encode_fcc_limit_req(5000u, frame) == 24u); /* clamps high to 3000 mA = 3000000 uA */
+    assert(read_le32(frame + 20u) == 3000000u);
+}
+
+static void test_poll_cadence_and_seqlock_snapshot(void)
+{
+    /* Unplugged or asleep stays 60 s; USB-online + awake shortens to 15 s */
+    assert(zizhan_batt_poll_interval_ms(60000u, 0, 1) == 60000u);
+    assert(zizhan_batt_poll_interval_ms(60000u, 1, 0) == 60000u);
+    assert(zizhan_batt_poll_interval_ms(60000u, 1, 1) == 15000u);
+    /* Explicit faster user override (e.g. zizhan_batt_ms=5000) is honored */
+    assert(zizhan_batt_poll_interval_ms(5000u, 1, 1) == 5000u);
+
+    ZizhanBatteryTempSlot slot;
+    memset(&slot, 0, sizeof(slot));
+    zizhan_batt_temp_publish(&slot, 423, 100ull, 1, 1, 1);
+
+    ZizhanBatteryTempSnapshot snap;
+    assert(zizhan_batt_temp_read(&slot, &snap) == 1);
+    assert(snap.valid == 1u && snap.adsp_ready == 1u);
+    assert(snap.temp_deci_c == 423 && snap.mono_sec == 100ull && snap.usb_online == 1u);
+
+    /* ADSP SSR invalidates snapshot immediately */
+    zizhan_batt_temp_mark_adsp_down(&slot);
+    assert(zizhan_batt_temp_read(&slot, &snap) == 1);
+    assert(snap.adsp_ready == 0u && snap.valid == 0u);
+}
+
+static void test_battery_thermal_coupling_and_ssr_staleness(void)
+{
+    ZizhanBatteryThermalConfig cfg = zizhan_batt_thermal_default_config();
+    ZizhanBatteryThermalState st;
+    zizhan_batt_thermal_init(&st);
+
+    /* 1. Warm charging at 41.5 C raises prop=10 stepped charge limit without CPU/GPU cap */
+    ZizhanBatteryTempSnapshot snap = {415, 100ull, 1u, 1u, 1u, 1u};
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 105ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(st.chg_thermal_level == 3u && st.cpu_floor_level == 0u && st.gpu_floor_level == 0u);
+
+    /* 2. Hot charging at 43.2 C raises both prop=10 charge limit and CPU/GPU EPSS floor caps */
+    snap.temp_deci_c = 432;
+    snap.mono_sec = 115ull;
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 116ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(st.chg_thermal_level == 6u && st.cpu_floor_level == 6u && st.gpu_floor_level == 4u);
+
+    /* 3. Critical 45.1 C jumps straight to max thermal level 15 + stronger CPU/GPU caps */
+    snap.temp_deci_c = 451;
+    snap.mono_sec = 130ull;
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 130ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(st.chg_thermal_level == 15u && st.cpu_floor_level == 12u && st.gpu_floor_level == 8u);
+
+    /* 4. Hysteresis: 40.0 C (> 39.0 C release) keeps protection active */
+    snap.temp_deci_c = 400;
+    snap.mono_sec = 145ull;
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 145ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(st.chg_thermal_level == 15u && st.cpu_floor_level == 12u);
+
+    /* 5. Two consecutive <= 39.0 C samples release CPU/GPU floors and step down charge limit */
+    snap.temp_deci_c = 388;
+    snap.mono_sec = 160ull;
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 160ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(st.cpu_floor_level == 12u); /* 1st cool sample */
+    snap.mono_sec = 175ull;
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 175ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(st.cpu_floor_level == 0u && st.gpu_floor_level == 0u && st.chg_thermal_level == 12u);
+
+    /* 6. T-5: Sample older than 45 s (e.g. ADSP hung) drops battery soft votes to SKIP (never locks stale caps!) */
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 175ull + 46ull) == ZIZHAN_BATT_THERM_SKIP);
+    assert(st.status == ZIZHAN_BATT_THERM_SKIP);
+    assert(st.chg_thermal_level == 0u && st.cpu_floor_level == 0u && st.gpu_floor_level == 0u);
+}
+
+static void test_extended_tsens_and_boot_gate(void)
+{
+    /* T-4: Boot readiness requires >= 3 EPSS domains (no rootvnode wait) */
+    assert(zizhan_thermal_boot_ready(0u) == 0);
+    assert(zizhan_thermal_boot_ready(2u) == 0);
+    assert(zizhan_thermal_boot_ready(3u) == 1);
+
+    /* T-3: Extended CPU cluster sensors tsens0[1..4] and Aux sensors tsens1[8,9,10,14] */
+    unsigned b = 99u, idx = 99u;
+    assert(zizhan_thermal_cpu_ext_sensor(13u, &b, &idx) && b == 0u && idx == 1u);
+    assert(zizhan_thermal_cpu_ext_sensor(16u, &b, &idx) && b == 0u && idx == 4u);
+    assert(!zizhan_thermal_cpu_ext_sensor(17u, &b, &idx));
+    assert(zizhan_thermal_aux_sensor(0u, &b, &idx) && b == 1u && idx == 8u);
+    assert(zizhan_thermal_aux_sensor(1u, &b, &idx) && b == 1u && idx == 9u);
+    assert(zizhan_thermal_aux_sensor(2u, &b, &idx) && b == 1u && idx == 10u);
+    assert(zizhan_thermal_aux_sensor(3u, &b, &idx) && b == 1u && idx == 14u);
+    assert(!zizhan_thermal_aux_sensor(4u, &b, &idx));
+
+    ZizhanThermalConfig soc_cfg = zizhan_thermal_default_config();
+    soc_cfg.cpu_clamp_mc = 90000;
+    soc_cfg.cpu_release_mc = 85000;
+    soc_cfg.gpu_clamp_mc = 85000;
+    soc_cfg.gpu_release_mc = 80000;
+    soc_cfg.clamp_step = 4u;
+    ZizhanBatteryThermalConfig batt_cfg = zizhan_batt_thermal_default_config();
+
+    ZizhanThermalExtState ext;
+    zizhan_thermal_ext_init(&ext);
+
+    ZizhanThermalSample s;
+    memset(&s, 0, sizeof(s));
+    s.time_us = 1000000ull;
+    s.bank_valid[0] = 1u;
+    s.bank_valid[1] = 1u;
+    s.valid_mask[0] = 0xffffu;
+    s.valid_mask[1] = 0xffffu;
+    for (unsigned bank = 0u; bank < 2u; ++bank) {
+        for (unsigned i = 0u; i < 16u; ++i) {
+            s.temp_mc[bank][i] = 45000;
+        }
+    }
+
+    /* Hot cpuss-2 (tsens0[3] = 91.0 C) clamps CPU even when individual core sensors read 70 C */
+    s.temp_mc[0][3] = 91000;
+    ZizhanBatteryTempSnapshot cool_batt = {330, 1ull, 1u, 1u, 1u, 1u};
+    assert(zizhan_thermal_ext_arbitrate(&soc_cfg, &batt_cfg, &ext, &s, &cool_batt, 1ull) == ZizhanThermalFresh);
+    assert(ext.effective_cpu_level == 4u && ext.effective_gpu_level == 0u);
+
+    /* Hot Iris2 VPU (tsens1[8] = 86.0 C) clamps both CPU and GPU via aux domain */
+    s.temp_mc[0][3] = 45000;
+    s.temp_mc[1][8] = 86000;
+    s.time_us = 2000000ull;
+    assert(zizhan_thermal_ext_arbitrate(&soc_cfg, &batt_cfg, &ext, &s, &cool_batt, 2ull) == ZizhanThermalFresh);
+    assert(ext.aux_cpu_level == 4u && ext.aux_gpu_level == 4u);
+    assert(ext.effective_gpu_level == 4u);
+}
+
+int main(void)
+{
+    test_write_safety_guardrails();
+    test_poll_cadence_and_seqlock_snapshot();
+    test_battery_thermal_coupling_and_ssr_staleness();
+    test_extended_tsens_and_boot_gate();
+    puts("PASS zizhan-battery-policy: HARD NO-GO blocks, 0x31 prop=10/12 bounds, 45s SSR skip, and cpuss/aux TSENS arbitration");
+    return 0;
+}

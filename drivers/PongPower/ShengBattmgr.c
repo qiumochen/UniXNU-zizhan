@@ -1,6 +1,7 @@
 /* Pong adaptation (NothingOSS qti_battery_charger.c), renumbered for zizhan's Xiaomi firmware as UniXNU-sheng; no charger writes. */
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "ShengBattmgr.h"
+#include "ZizhanBatteryPolicy.h"
 
 /* Battery properties as this board's firmware numbers them (one more after charge control limit max than the common list): status 0,
  * health 1, present 2, charge type 3, capacity 4 (hundredths of a percent), SOH 5, OCV 6, voltage now 7 (uV), voltage max 8, current
@@ -51,6 +52,36 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmSoh] = {SHENG_BATTMGR_OP_BATTERY_GET, 5, 1},
 };
 #define NO_CYCLE 0xff
+
+/* DAILY-02 (BAT-1): Verified SM8475 (zizhan / mi8450 qti_battery_charger.ko) OEM BOARD_GET IDs.
+ * Preserves ShengBmBoardSheng (1) unchanged for PongPlatform24 / SM8550 compatibility. */
+uint8_t sheng_bm_board_property_zizhan(unsigned field)
+{
+    switch (field) {
+    case BmAuthentic:        return 0x03u; /* authentic */
+    case BmRealType:         return 0x06u; /* real_type (0x07 on mi8450 is verify_process) */
+    case BmPdVerified:       return 0x13u; /* pd_verifed (0x18 on mi8450 is bq2597x_bus_current -> errors=1) */
+    case BmInputSuspend:     return 0x25u; /* input_suspend (read-only status) */
+    case BmPowerMax:         return 0x2cu; /* power_max */
+    case BmGauge1Remaining:  return 0x77u; /* fg1_rm */
+    case BmGauge1Full:       return 0x78u; /* fg1_fcc */
+    case BmSlaveAuthentic:   return 0x88u; /* slave_authentic */
+    case BmGauge2Remaining:  return 0x95u; /* fg2_rm */
+    case BmGauge2Full:       return 0x96u; /* fg2_fcc */
+    default:                 return field < BmFields ? kFields[field].property : 0xffu;
+    }
+}
+
+static uint8_t field_property(const ShengBattmgr *b, unsigned idx)
+{
+    if (idx >= BmFields) {
+        return 0xffu;
+    }
+    if (b && b->board_get == ShengBmBoardZizhan && kFields[idx].opcode == SHENG_BATTMGR_OP_BOARD_GET) {
+        return sheng_bm_board_property_zizhan(idx);
+    }
+    return kFields[idx].property;
+}
 
 static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
@@ -104,23 +135,78 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
     skip_to_wanted(b);
 }
 
+int sheng_battmgr_set_thermal_level(ShengBattmgr *b, uint8_t level)
+{
+    if (!b) {
+        return ZIZHAN_BATT_WRITE_ERR_NULL;
+    }
+    int rc = zizhan_batt_write_guard(SHENG_BATTMGR_OP_BATTERY_SET, ZIZHAN_BM_PROP_CHG_CTRL_LIM, (int32_t)level);
+    if (rc != ZIZHAN_BATT_WRITE_OK) {
+        return rc;
+    }
+    b->chg_therm_wanted = level;
+    b->chg_therm_due = 1u;
+    return 0;
+}
+
+int sheng_battmgr_set_fcc_limit_ua(ShengBattmgr *b, uint32_t fcc_ua)
+{
+    if (!b) {
+        return ZIZHAN_BATT_WRITE_ERR_NULL;
+    }
+    if (fcc_ua == 0u) {
+        b->fcc_limit_ua = 0u;
+        return 0;
+    }
+    int rc = zizhan_batt_write_guard(SHENG_BATTMGR_OP_BATTERY_SET, ZIZHAN_BM_PROP_CHG_CURRENT, (int32_t)fcc_ua);
+    if (rc != ZIZHAN_BATT_WRITE_OK) {
+        return rc;
+    }
+    b->fcc_limit_ua = fcc_ua;
+    return 0;
+}
+
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
-    if (b->in_flight || b->limit_in_flight) return 0;
+    if (b->in_flight || b->limit_in_flight || b->batt_set_in_flight) {
+        return 0;
+    }
+    if (b->chg_therm_due && (b->chg_therm_wanted != b->chg_therm_applied || b->chg_therm_wanted == 0u)) {
+        if (zizhan_batt_encode_thermal_level_req(b->chg_therm_wanted, out) == SHENG_BATTMGR_REQUEST_BYTES) {
+            b->chg_therm_due = 0u;
+            b->batt_set_in_flight = 1u;
+            b->batt_set_prop = ZIZHAN_BM_PROP_CHG_CTRL_LIM;
+            return SHENG_BATTMGR_REQUEST_BYTES;
+        }
+        b->chg_therm_due = 0u;
+    }
+    if (b->fcc_limit_ua != 0u && b->fcc_applied_ua != b->fcc_limit_ua) {
+        if (zizhan_batt_encode_set_request(
+                SHENG_BATTMGR_OP_BATTERY_SET, ZIZHAN_BM_PROP_CHG_CURRENT, (int32_t)b->fcc_limit_ua, out) ==
+            (int)SHENG_BATTMGR_REQUEST_BYTES) {
+            b->batt_set_in_flight = 1u;
+            b->batt_set_prop = ZIZHAN_BM_PROP_CHG_CURRENT;
+            return SHENG_BATTMGR_REQUEST_BYTES;
+        }
+    }
     if (b->limit_due) {
-        header(out, SHENG_BATTMGR_OP_USB_SET);
-        put32(out + 12, 0);
-        put32(out + 16, 5);  /* input current limit */
-        put32(out + 20, b->limit_due);
+        if (zizhan_batt_encode_set_request(
+                SHENG_BATTMGR_OP_USB_SET, ZIZHAN_BM_USB_PROP_ICL, (int32_t)b->limit_due, out) !=
+            (int)SHENG_BATTMGR_REQUEST_BYTES) {
+            b->limit_due = 0;
+            return 0;
+        }
         b->limit_in_flight = b->limit_due;
         b->limit_due = 0;
         b->limit_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
-    if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
+    if (b->cursor == NO_CYCLE || b->cursor >= BmFields) {
+        return 0;
+    }
     header(out, kFields[b->cursor].opcode);
     put32(out + 12, 0);
-    put32(out + 16, kFields[b->cursor].property);
+    put32(out + 16, field_property(b, b->cursor));
     put32(out + 20, 0);
     b->in_flight = 1;
     return SHENG_BATTMGR_REQUEST_BYTES;
@@ -130,9 +216,21 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
  * (CDP 3) its 1.5 A; others (dedicated chargers, Type-C current, PD contracts) are the firmware's own. */
 static uint32_t wanted_limit(const ShengBattmgr *b, int port)
 {
-    if (!b || !b->sdp_limit_ua) return 0;
-    if (port == 1) return b->sdp_limit_ua;
-    if (port == 3) return b->sdp_limit_ua > 1500000u ? b->sdp_limit_ua : 1500000u;
+    if (!b || !b->sdp_limit_ua) {
+        return 0;
+    }
+    uint32_t clamped = b->sdp_limit_ua;
+    if (clamped < ZIZHAN_BATT_MIN_CURRENT_UA) {
+        clamped = ZIZHAN_BATT_MIN_CURRENT_UA;
+    } else if (clamped > ZIZHAN_BATT_MAX_CURRENT_UA) {
+        clamped = ZIZHAN_BATT_MAX_CURRENT_UA;
+    }
+    if (port == 1) {
+        return clamped;
+    }
+    if (port == 3) {
+        return clamped > 1500000u ? clamped : 1500000u;
+    }
     return 0; /* Dedicated chargers, Type-C, PD, and PPS contracts stay 100% firmware/JEITA-owned. */
 }
 
@@ -164,8 +262,21 @@ static int finish(ShengBattmgr *b)
 
 void sheng_battmgr_timeout(ShengBattmgr *b)
 {
-    if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
-    if (b->cursor == NO_CYCLE || !b->in_flight) return;
+    if (b->batt_set_in_flight) {
+        b->batt_set_in_flight = 0u;
+        b->batt_set_result = -60;
+        b->timeouts++;
+        return;
+    }
+    if (b->limit_in_flight) {
+        b->limit_in_flight = 0;
+        b->limit_result = -60;
+        b->timeouts++;
+        return;
+    }
+    if (b->cursor == NO_CYCLE || !b->in_flight) {
+        return;
+    }
     b->timeouts++;
     b->last_timeout = b->cursor;
     b->valid &= ~(1ull << b->cursor);
@@ -175,26 +286,64 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
 
 int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
 {
-    if (length < 12 || le32(data) != SHENG_BATTMGR_OWNER) {b->ignored++; return BmIgnored;}
+    if (length < 12 || le32(data) != SHENG_BATTMGR_OWNER) {
+        b->ignored++;
+        return BmIgnored;
+    }
     const uint32_t type = le32(data + 4), opcode = le32(data + 8);
     if (opcode == SHENG_BATTMGR_OP_NOTIFICATION) {
         b->notifications++;
         sheng_battmgr_refresh(b, 0);
         return BmNotified;
     }
-    if (type != SHENG_BATTMGR_TYPE_REQUEST) {b->ignored++; return BmIgnored;}
-    if (opcode == SHENG_BATTMGR_OP_REQUEST_NOTIFICATION) {b->enabled = 1; return BmEnabled;}
+    if (type != SHENG_BATTMGR_TYPE_REQUEST) {
+        b->ignored++;
+        return BmIgnored;
+    }
+    if (opcode == SHENG_BATTMGR_OP_REQUEST_NOTIFICATION) {
+        b->enabled = 1;
+        return BmEnabled;
+    }
+    if (opcode == SHENG_BATTMGR_OP_BATTERY_SET) {
+        if (!b->batt_set_in_flight || length < 20) {
+            b->ignored++;
+            return BmIgnored;
+        }
+        const int32_t set_res = (length >= 24) ? (int32_t)le32(data + 20) : (int32_t)le32(data + 12);
+        b->batt_set_result = set_res;
+        if (set_res == 0) {
+            b->batt_sets++;
+            if (b->batt_set_prop == ZIZHAN_BM_PROP_CHG_CTRL_LIM) {
+                b->chg_therm_applied = b->chg_therm_wanted;
+            } else if (b->batt_set_prop == ZIZHAN_BM_PROP_CHG_CURRENT) {
+                b->fcc_applied_ua = b->fcc_limit_ua;
+            }
+        }
+        b->batt_set_in_flight = 0u;
+        return BmAnswer;
+    }
     if (opcode == SHENG_BATTMGR_OP_USB_SET) {
-        if (!b->limit_in_flight || length < 24) {b->ignored++; return BmIgnored;}
+        if (!b->limit_in_flight || length < 24) {
+            b->ignored++;
+            return BmIgnored;
+        }
         b->limit_result = (int32_t)le32(data + 20);
-        if (!b->limit_result) b->limit_sets++;
+        if (!b->limit_result) {
+            b->limit_sets++;
+        }
         b->limit_in_flight = 0;
         sheng_battmgr_refresh(b, 0);  /* read the limit back */
         return BmAnswer;
     }
-    if (b->cursor == NO_CYCLE || b->cursor >= BmFields || !b->in_flight || length < 24) {b->ignored++; return BmIgnored;}
+    if (b->cursor == NO_CYCLE || b->cursor >= BmFields || !b->in_flight || length < 24) {
+        b->ignored++;
+        return BmIgnored;
+    }
     const uint32_t property = le32(data + 12), value = le32(data + 16), result = le32(data + 20);
-    if (opcode != kFields[b->cursor].opcode || property != kFields[b->cursor].property) {b->ignored++; return BmIgnored;}
+    if (opcode != kFields[b->cursor].opcode || property != field_property(b, b->cursor)) {
+        b->ignored++;
+        return BmIgnored;
+    }
     b->responses++;
     if (result) {
         b->errors++;
@@ -252,7 +401,14 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
     s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;
-    s->raw_mah = HAS(BmCharge) ? V(BmCharge) / 1000 : 0;
+    if (HAS(BmCharge)) {
+        const int32_t raw_chg = V(BmCharge);
+        /* DAILY-02 (BAT-2): zizhan firmware returns property 15 (charge_counter) directly in mAh
+         * (e.g. 3255), whereas SM8550/Pong reports uAh (e.g. 3400000). */
+        s->raw_mah = (raw_chg > 0 && raw_chg < 20000) ? raw_chg : (raw_chg / 1000);
+    } else {
+        s->raw_mah = 0;
+    }
     s->full_mah = HAS(BmFull) ? V(BmFull) / 1000 : 0;
     s->design_mah = HAS(BmDesign) ? V(BmDesign) / 1000 : 0;
     s->cycles = HAS(BmCycles) ? V(BmCycles) : 0;

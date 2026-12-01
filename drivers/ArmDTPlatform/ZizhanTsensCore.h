@@ -43,10 +43,64 @@ struct Observation {
 // One status word supplies BOTH validity and temperature: do not validate one
 // read and decode a different conversion. No invalid reading becomes zero C.
 inline Sample decode(uint32_t status) {
-  if (!(status & (1u << 21))) return {status, 0, State::Invalid};
+  if (!(status & (1u << 21))) {
+    return {status, 0, State::Invalid};
+  }
   int32_t value = static_cast<int32_t>(status & 0xfffu);
-  if (value & 0x800) value -= 0x1000;
+  if (value & 0x800) {
+    value -= 0x1000;
+  }
   return {status, value * 100, State::Pass};
+}
+
+enum : unsigned {
+  kMaxValidRetries = 2u,
+  kValidRetryDelayUs = 5u
+};
+
+// DAILY-02 (T-1): Bounded SN_STATUS VALID reread (at most 2 x 5 us = 10 us cap)
+// when TSENS v2 hardware round-robin conversion momentarily clears VALID (BIT(21)).
+template <typename Read, typename DelayUs>
+inline Sample read_sensor_bounded(Read read, DelayUs delay_us, uint32_t offset,
+                                  unsigned max_retries = kMaxValidRetries,
+                                  uint32_t retry_delay_us = kValidRetryDelayUs) {
+  const unsigned retries = max_retries > kMaxValidRetries ? kMaxValidRetries : max_retries;
+  Sample s = decode(read(false, offset));
+  for (unsigned attempt = 0u; attempt < retries && s.state != State::Pass; ++attempt) {
+    delay_us(retry_delay_us);
+    s = decode(read(false, offset));
+  }
+  return s;
+}
+
+template <typename Read, typename DelayUs>
+Observation observe_bounded(Read read, DelayUs delay_us,
+                            unsigned max_retries = kMaxValidRetries,
+                            uint32_t retry_delay_us = kValidRetryDelayUs) {
+  Observation out = {};
+  out.version = read(true, 0x0);
+  if ((out.version >> 28) != 2) {
+    out.state = State::UnsupportedVersion;
+    return out;
+  }
+  out.control = read(true, 0x4);
+  if (!(out.control & 1)) {
+    out.state = State::Disabled;
+    return out;
+  }
+  if (out.control & 2) {
+    out.state = State::InReset;
+    return out;
+  }
+  out.raw_trdy = read(false, 0xe4);
+  out.state = State::Pass;
+  for (unsigned i = 0; i < 16; ++i) {
+    out.sensors[i] = read_sensor_bounded(read, delay_us, 0xa0 + 4 * i, max_retries, retry_delay_us);
+    if (out.sensors[i].state != State::Pass) {
+      out.state = State::Invalid;
+    }
+  }
+  return out;
 }
 
 // read(srot, offset) must read one aligned 32-bit device register.

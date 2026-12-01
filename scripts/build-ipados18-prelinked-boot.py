@@ -6,6 +6,12 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 sys.path.insert(0,str(ROOT/'kits/NativePrelink'))
 import pong_paths
+from zizhan_boot_guards import (
+ MAX_PRELINK_CMDLINE_UTF8_BYTES,
+ validate_boot_args_bounds,
+ validate_output_dir,
+ validate_unattended_args,
+)
 from zizhan_memory_profile import normalize_memory_profile
 from emit_prelink import emit,COALESCED
 from native_prelink import arm64_image,macho,plan
@@ -30,6 +36,10 @@ def main():
  p.add_argument('--loader',type=Path,default=None,
                 help='optional DarwinBoot24.efi path; defaults to mac-build/darwinboot24/DarwinBoot24.efi (or darwinboot24-tier1 for zizhan-tier1)')
  a=p.parse_args()
+ try:
+  validate_output_dir(a.output_dir)
+ except ValueError as exc:
+  raise SystemExit(str(exc)) from None
  if (a.output_dir/'pong-xnu-initial.img').exists():raise SystemExit('Existing boot image retained; choose another --output-dir before prelinking')
  a.output_dir.mkdir(parents=True,exist_ok=True)
  report=json.loads((a.artifact_dir/'PONG_BUILD_RESULT.json').read_text())
@@ -87,6 +97,19 @@ def main():
    key=item.split('=',1)[0]
    opts=[old for old in opts if old.split('=',1)[0]!=key]
    opts.append(item)
+ preview_boot_args=f'-v keepsyms=1 cpus={a.cpus}'+''.join(' '+v for v in opts if v!='-v')
+ allow_long=os.environ.get('ALLOW_LONG_CMDLINE')=='1'
+ try:
+  validate_boot_args_bounds(
+   preview_boot_args,
+   a.chosen_blob,
+   max_cmdline=4096 if allow_long else MAX_PRELINK_CMDLINE_UTF8_BYTES,
+  )
+  if os.environ.get('ZIZHAN_REQUIRE_AUTORESET')=='1':
+   attended=os.environ.get('ZIZHAN_USER_PRESENT')=='yes' or os.environ.get('ATTENDED')=='1'
+   validate_unattended_args(opts,attended=attended)
+ except ValueError as exc:
+  raise SystemExit(str(exc)) from None
  loader=a.loader
  if loader is None:
   tier1_loader=ROOT/'mac-build/darwinboot24-tier1/DarwinBoot24.efi'

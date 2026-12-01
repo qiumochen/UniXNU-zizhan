@@ -19,11 +19,18 @@ extern "C" {
 #define SHENG_BATTMGR_OP_REQUEST_NOTIFICATION 0x04u
 #define SHENG_BATTMGR_OP_NOTIFICATION 0x07u
 #define SHENG_BATTMGR_OP_BATTERY_GET 0x30u
+#define SHENG_BATTMGR_OP_BATTERY_SET 0x31u
 #define SHENG_BATTMGR_OP_USB_GET 0x32u
 #define SHENG_BATTMGR_OP_USB_SET 0x33u
 #define SHENG_BATTMGR_OP_BOARD_GET 0x50u  /* the board's own properties, same request and answer shape: fuel gauges, charger state */
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
+
+enum {
+    ShengBmBoardOff = 0,
+    ShengBmBoardSheng = 1,   /* SM8550 (sheng) OEM property IDs */
+    ShengBmBoardZizhan = 2   /* SM8475 (zizhan / mi8450) verified OEM property IDs */
+};
 
 /* The fields one refresh reads, in order (at most 64: valid has a bit per field). */
 enum {
@@ -53,6 +60,13 @@ typedef struct {
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     int32_t limit_result;
+    /* DAILY-02: non-persistent ADSP RAM BC_BATTERY_STATUS_SET (0x31) soft votes:
+     * prop 10 (chg_therm_wanted 0..15) and opt-in prop 12 (fcc_limit_ua 500000..3000000 uA). */
+    uint8_t chg_therm_wanted, chg_therm_applied, chg_therm_due;
+    uint8_t batt_set_in_flight, batt_set_prop;
+    uint32_t fcc_limit_ua, fcc_applied_ua;
+    uint32_t batt_sets;
+    int32_t batt_set_result;
 } ShengBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
@@ -88,6 +102,11 @@ void sheng_battmgr_timeout(ShengBattmgr *b);
 int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length);
 /* The power source values from the fields read so far. */
 void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s);
+/* Zizhan SM8475 (mi8450) verified BOARD_GET (0x50) property number for a Bm* field. */
+uint8_t sheng_bm_board_property_zizhan(unsigned field);
+/* Queue non-persistent ADSP RAM thermal level (prop 10, 0..15) or FCC soft limit (prop 12, 0 or 500000..3000000 uA). */
+int sheng_battmgr_set_thermal_level(ShengBattmgr *b, uint8_t level);
+int sheng_battmgr_set_fcc_limit_ua(ShengBattmgr *b, uint32_t fcc_ua);
 
 #ifdef __cplusplus
 }

@@ -440,6 +440,26 @@ ZIZHAN_VPU_INLINE void zizhan_vpu_wc_copy(volatile uint8_t *dst, const uint8_t *
     zizhan_vpu_fence_seq_cst();
 }
 
+ZIZHAN_VPU_INLINE void zizhan_vpu_wc_read(uint8_t *dst, const volatile uint8_t *src, size_t bytes) {
+    if (!dst || !src || bytes == 0u) {
+        return;
+    }
+    zizhan_vpu_fence_seq_cst();
+    size_t i = 0u;
+    if ((((uintptr_t)dst & 7u) == 0u) && (((uintptr_t)src & 7u) == 0u)) {
+        uint64_t *d64 = (uint64_t *)(uintptr_t)dst;
+        const volatile uint64_t *s64 = (const volatile uint64_t *)(uintptr_t)src;
+        const size_t words = bytes >> 3;
+        for (size_t w = 0u; w < words; ++w) {
+            d64[w] = s64[w];
+        }
+        i = words << 3;
+    }
+    for (; i < bytes; ++i) {
+        dst[i] = src[i];
+    }
+}
+
 /* =========================================================================
  * 4. Hardware Truth & Security Boundary Validators
  * ========================================================================= */
@@ -730,6 +750,22 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_queue_write(volatile uint8_t *uc_base, const ui
     h->write_idx = next_wr / 4u;
     zizhan_vpu_fence_seq_cst();
     return 0;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vpu_queue_has_pending(const volatile uint8_t *uc_base, uint32_t q_id) {
+    if (!uc_base || (q_id != ZIZHAN_IRIS_MSG_Q && q_id != ZIZHAN_IRIS_DBG_Q)) {
+        return 0;
+    }
+    const volatile struct qcom_iris_queue_table *tbl =
+        (const volatile struct qcom_iris_queue_table *)(uintptr_t)uc_base;
+    const volatile struct qcom_iris_queue_header *h = &tbl->q_hdr[q_id];
+    const uint32_t q_words = ZIZHAN_IRIS_IFACEQ_QUEUE_SIZE / 4u;
+    const uint32_t wr_idx = h->write_idx;
+    const uint32_t rd_idx = h->read_idx;
+    if (wr_idx >= q_words || rd_idx >= q_words) {
+        return 1;
+    }
+    return (wr_idx != rd_idx) ? 1 : 0;
 }
 
 ZIZHAN_VPU_INLINE int zizhan_vpu_queue_read(volatile uint8_t *uc_base, uint32_t q_id,

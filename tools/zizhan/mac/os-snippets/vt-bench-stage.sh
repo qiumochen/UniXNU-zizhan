@@ -4,8 +4,8 @@
 # Cross-compiles userland/vt_bench18.c for arm64 iOS 18 (4K ad-hoc codesigned
 # with com.apple.videotoolbox.decode-in-process entitlement) into /pong/vt-bench18,
 # and optionally wires an opt-in LaunchDaemon entry when SNIPPET_VT_AUTORUN=1 is
-# passed (declaring POSIXSpawnType=Interactive and JetsamMemoryLimit=131072 KiB (128 MiB) so
-# 22H374's default 6 MB InactiveHard Jetsam cap never kills vt-bench18; still a
+# passed (declaring POSIXSpawnType=Interactive and JetsamMemoryLimit=262144 KiB (256 MiB) so
+# 22H374's default 6 MB InactiveHard Jetsam cap never kills dual-session 1080p vt-bench18; still a
 # clean SKIP no-op whenever kernel boot-arg zizhan_vpu_vt=1 is not enabled).
 #
 # Usage on Mac host (when phone is in Android over rear USB-A and no cycle is active):
@@ -85,7 +85,7 @@ job = {
     "LaunchOnlyOnce": True,
     "POSIXSpawnType": "Interactive",
     "JetsamProperties": {
-        "JetsamMemoryLimit": 131072,
+        "JetsamMemoryLimit": 262144,
         "JetsamPriority": 18,
     },
     "StandardOutPath": "/dev/console",
@@ -102,11 +102,11 @@ if cache_file.is_file():
         cache["LaunchDaemons"][rel_plist] = job
         cache_file.write_bytes(plistlib.dumps(cache, fmt=plistlib.FMT_BINARY))
 
-# Register 128 MB override in all com.apple.jetsamproperties.*.plist (J171/J172/etc.)
-# so runningboardd does not clamp vt-bench18 to Version4.Daemon.Override.Global (6 MB).
+# Register 256 MB override in all com.apple.jetsamproperties.*.plist (J171/J172/etc.)
+# so runningboardd does not clamp dual-1080p vt-bench18 to Version4.Daemon.Override.Global (6 MB).
 jetsam_override = {
-    "ActiveSoftMemoryLimit": 128,
-    "InactiveHardMemoryLimit": 128,
+    "ActiveSoftMemoryLimit": 256,
+    "InactiveHardMemoryLimit": 256,
     "JetsamPriority": 140,
 }
 for jp_file in sorted(mount.glob("System/Library/LaunchDaemons/com.apple.jetsamproperties.*.plist")):

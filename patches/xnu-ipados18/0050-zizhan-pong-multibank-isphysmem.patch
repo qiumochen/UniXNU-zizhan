@@ -1,0 +1,133 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 27157d6..9ec3d97 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -370,6 +370,7 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
++SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+ #if defined(PONG)
+ SECURITY_READ_ONLY_LATE(struct pong_ram_range) pong_ram_ranges[PONG_RAM_RANGE_MAX];
+@@ -379,8 +380,19 @@ SECURITY_READ_ONLY_LATE(uint64_t) pong_ram_bytes;
+ bool
+ pmap_pong_pa_valid(uint64_t pa)
+ {
+-    for (unsigned i = 0; i < pong_ram_range_count; i++)
+-        if (pa - pong_ram_ranges[i].start < pong_ram_ranges[i].end - pong_ram_ranges[i].start) return true;
++    /*
++     * zizhan: Fall back to the primary bootstrap window until pong_ram_init()
++     * populates pong_ram_ranges[], arm_vm_physmap_init() writes ptov_table[],
++     * and TTBR1_EL1 switches (kva_active = TRUE).
++     */
++    if (__improbable(!kva_active || (pong_ram_range_count == 0))) {
++        return ((pa >= gPhysBase) && ((pa - gPhysBase) < gPhysSize));
++    }
++    for (unsigned i = 0; i < pong_ram_range_count; i++) {
++        if ((pa >= pong_ram_ranges[i].start) && (pa < pong_ram_ranges[i].end)) {
++            return true;
++        }
++    }
+     return false;
+ }
+ unsigned
+@@ -456,7 +468,6 @@ pong_ram_init(boot_args *args)
+ #endif
+ 
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
+-SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+ #define ARM64_PAGE_UNGUARDED (0)
+ #define ARM64_PAGE_GUARDED   (1)
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index f89fa9d..ad830a3 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -470,6 +470,25 @@ LEXT(clean_dcache64)
+         .globl EXT(invalidate_icache)
+ LEXT(invalidate_icache64)
+ LEXT(invalidate_icache)
++#if defined(PONG) || defined(ARM64_BOARD_CONFIG_PONG)
++	/*
++	 * zizhan: Discontiguous PongPlatform24 banks may reside below gPhysBase,
++	 * where pa - gPhysBase underflows. Zero-extend 32-bit length (w1 -> x1)
++	 * unconditionally and translate physical addresses through phystokv()
++	 * while preserving the frame record (fp/lr) and length (x1).
++	 */
++	ARM64_STACK_PROLOG
++	PUSH_FRAME
++	mov		w1, w1
++	cbz		w2, Lcall_invalidate_worker
++	str		x1, [sp, #-16]!
++	bl		EXT(phystokv)
++	ldr		x1, [sp], #16
++Lcall_invalidate_worker:
++	bl		EXT(InvalidatePoU_IcacheRegion)
++	POP_FRAME
++	ARM64_STACK_EPILOG
++#else
+ 	ARM64_PROLOG
+ 	cmp     w2, #0								// Is it physical?
+ 	b.eq	Lcall_invalidate_worker
+@@ -483,6 +502,7 @@ LEXT(invalidate_icache)
+ 	add		x0, x0, x2
+ Lcall_invalidate_worker:
+ 	b		EXT(InvalidatePoU_IcacheRegion)
++#endif
+ 
+ 
+ /* vim: set ts=4: */
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index 1815816..1298867 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -338,7 +338,25 @@ __END_DECLS
+  */
+ extern unsigned long            gVirtBase, gPhysBase, gPhysSize;
+ 
++#if (defined(PONG) || defined(ARM64_BOARD_CONFIG_PONG)) && !defined(ASSEMBLER) && !defined(__ASSEMBLER__)
++/*
++ * zizhan: PongPlatform24 maps multiple discontiguous DRAM banks into
++ * ptov_table. Check pmap_pong_pa_valid() so executable faults and cache sync
++ * on owned[1..N-1] do not fall back to full-cache set/way flushes.
++ */
++#include <stdbool.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern bool                     pmap_pong_pa_valid(uint64_t pa);
++#ifdef __cplusplus
++}
++#endif
++#define isphysmem(a)            (pmap_pong_pa_valid((uint64_t)(a)))
++#else
+ #define isphysmem(a)            (((vm_address_t)(a) - gPhysBase) < gPhysSize)
++#endif
+ #define physmap_enclosed(a)     isphysmem(a)
+ 
+ /*
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index b18fe72..3b686c6 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -7154,8 +7154,18 @@ retry:
+ 		assert(vm_page_is_canonical(m));
+ 
+ 		if (max_pnum && VM_PAGE_GET_PHYS_PAGE(m) > max_pnum) {
++#if defined(PONG) || defined(ARM64_BOARD_CONFIG_PONG)
++			/*
++			 * zizhan: PongPlatform24 packs owned[0] (>= 0x8_8020_0000) ahead of
++			 * lower-addressed banks in vm_pages[]. Reset the current run and keep
++			 * scanning through did_consider so lock-latency yields remain bounded.
++			 */
++			RESET_STATE_OF_RUN();
++			goto did_consider;
++#else
+ 			/* no more low pages... */
+ 			break;
++#endif
+ 		}
+ 		if (!npages & ((VM_PAGE_GET_PHYS_PAGE(m) & pnum_mask) != 0)) {
+ 			/*

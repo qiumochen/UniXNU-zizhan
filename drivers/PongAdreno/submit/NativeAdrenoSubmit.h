@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NATIVE_ADRENO_SUBMIT_H
 #define NATIVE_ADRENO_SUBMIT_H
+#include <string.h>
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoVm.h"
 
@@ -37,7 +38,9 @@ class NativeAdrenoSubmit final {
         uint32_t queue=0;
         uint64_t window_start=0,window_bytes=0;
         bool active=false;
+        void reset() { memset(this, 0, sizeof(*this)); }
     } jobs_[8];
+    static_assert(__is_trivially_copyable(Job), "Job must remain trivially copyable for stack-free reset()");
     NativeAdrenoVm *vm_=nullptr;
     NativeAdrenoRing *ring_=nullptr;
     NativeAdrenoSubmitStats stats_{};

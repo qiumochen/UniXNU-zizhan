@@ -35,6 +35,7 @@
 #include <notify.h>
 #include "touch.h"
 #include "zizhan-bringup18.h"
+#include "zizhan-assistant-prefs18.h"
 #include "zizhan-app-diagnostic18.h"
 #include "zizhan-network-observer18.h"
 #include "zizhan-weather-observer18.h"
@@ -42,6 +43,7 @@
 #include "zizhan-scene-orient18.h"
 #include "zizhan-cllocation18.h"
 #include "zizhan-ipa-install18.h"
+#include "zizhan-debugd18.h"
 
 static bool software_composition;
 static bool scanout_format;
@@ -1720,6 +1722,53 @@ static bool zizhan_bringup_preferences(void)
     return wake;
 }
 
+static void zizhan_assistant_defaults(void)
+{
+    const bool opt_out = boot_option("zizhan_assistant_defaults=0");
+    const CFStringRef support = CFSTR(ZIZHAN_ASSISTANT_SUPPORT_DOMAIN);
+    const CFStringRef backedup = CFSTR(ZIZHAN_ASSISTANT_BACKEDUP_DOMAIN);
+    CFTypeRef v_asst = opt_out ? NULL : CFPreferencesCopyValue(
+        CFSTR(ZIZHAN_ASSISTANT_ENABLED_KEY), support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFTypeRef v_dict = opt_out ? NULL : CFPreferencesCopyValue(
+        CFSTR(ZIZHAN_DICTATION_ENABLED_KEY), support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFTypeRef v_lang = opt_out ? NULL : CFPreferencesCopyValue(
+        CFSTR(ZIZHAN_ASSISTANT_SESSION_LANG_KEY), backedup, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+
+    const ZizhanAssistantPrefsPlan plan = zizhan_assistant_prefs_plan(
+        opt_out, v_asst != NULL, v_dict != NULL, v_lang != NULL);
+
+    if (v_asst) {
+        CFRelease(v_asst);
+    }
+    if (v_dict) {
+        CFRelease(v_dict);
+    }
+    if (v_lang) {
+        CFRelease(v_lang);
+    }
+
+    if (plan.write_assistant_false) {
+        CFPreferencesSetValue(CFSTR(ZIZHAN_ASSISTANT_ENABLED_KEY), kCFBooleanFalse,
+            support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    if (plan.write_dictation_false) {
+        CFPreferencesSetValue(CFSTR(ZIZHAN_DICTATION_ENABLED_KEY), kCFBooleanFalse,
+            support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    if (plan.sync_support) {
+        Boolean saved = CFPreferencesSynchronize(support, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        fprintf(stderr, "Zizhan keyboard18: assistant/dictation defaults saved=%u\n", (unsigned)saved);
+    }
+    if (plan.write_session_language) {
+        CFPreferencesSetValue(CFSTR(ZIZHAN_ASSISTANT_SESSION_LANG_KEY), CFSTR(ZIZHAN_ASSISTANT_DEFAULT_LANG),
+            backedup, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    if (plan.sync_backedup) {
+        Boolean saved = CFPreferencesSynchronize(backedup, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        fprintf(stderr, "Zizhan keyboard18: assistant session language default saved=%u\n", (unsigned)saved);
+    }
+}
+
 static void wake_home(void *unused)
 {
     (void)unused;
@@ -1789,7 +1838,8 @@ static void open_pane(void *unused)
  * URL opens Safari, so an unattended round can load a real page without
  * tapping a home-screen icon whose position it would otherwise have to guess.
  * The value cannot contain spaces (boot arguments are space separated). */
-static char pending_open_url[192];
+static char pending_open_url[256];
+static unsigned pending_bundle_retries;
 /* App launch must start on SpringBoard's main run loop: the same calls made
  * from a global queue returned 0 in the v14 device round, while pong_url's
  * prefs: URL (handled inside SpringBoard) still worked there. */
@@ -1812,13 +1862,12 @@ static void open_url_on_main(void *unused)
             if(sb && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(sb,sel_registerName("respondsToSelector:"),sLaunch))
                 ok=((BOOL(*)(id,SEL,id,BOOL))objc_msgSend)(sb,sLaunch,(id)identifier,NO);
         }
-        static unsigned bundle_retries;
-        if(!ok && bundle_retries<2) {
-            bundle_retries++;
+        if(!ok && pending_bundle_retries<2) {
+            pending_bundle_retries++;
             dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,open_url_on_main);
         }
         fprintf(stderr,"Pong UI18: open-bundle %s returned=%d retry=%u (workspace %d)\n",
-            pending_open_url+7,(int)ok,bundle_retries,ws!=nil);
+            pending_open_url+7,(int)ok,pending_bundle_retries,ws!=nil);
         if(identifier)CFRelease(identifier);
         return;
     }
@@ -1855,7 +1904,57 @@ static void open_url_on_main(void *unused)
 static void open_pending_url(void *unused)
 {
     (void)unused;
+    pending_bundle_retries=0;
     dispatch_async_f(dispatch_get_main_queue(),NULL,open_url_on_main);
+}
+
+static bool zizhan_boot_uint_nonzero(const char *key_eq)
+{
+    char vbuf[24]={0};
+    if(!boot_value(key_eq,vbuf,sizeof(vbuf)) || !vbuf[0]) {
+        return false;
+    }
+    char *end=NULL;
+    unsigned long long v=strtoull(vbuf,&end,0);
+    return end!=vbuf && *end=='\0' && v!=0ull;
+}
+
+static void zizhan_debugd_sb_handle_cmd(void)
+{
+    int dfd=open(ZIZHAN_DBG_CMD_DIR,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
+    if(dfd<0) {
+        return;
+    }
+    int fd=openat(dfd,ZIZHAN_DBG_CMD_NAME,O_RDONLY|O_NOFOLLOW);
+    if(fd<0) {
+        close(dfd);
+        return;
+    }
+    char cmd[240]={0};
+    ssize_t n=read(fd,cmd,sizeof(cmd)-1);
+    close(fd);
+    (void)unlinkat(dfd,ZIZHAN_DBG_CMD_NAME,0);
+    close(dfd);
+    if(n<=0) {
+        return;
+    }
+    while(n>0 && (cmd[n-1]=='\n' || cmd[n-1]=='\r' || cmd[n-1]==' ')) {
+        cmd[--n]='\0';
+    }
+    if(!cmd[0]) {
+        return;
+    }
+    if(!strcmp(cmd,"wake") || !strcmp(cmd,"unlock")) {
+        wake_home(NULL);
+        return;
+    }
+    pending_bundle_retries=0;
+    if(!strncmp(cmd,"pane:",5) && cmd[5]) {
+        snprintf(pending_open_url,sizeof(pending_open_url),"prefs:root=%s",cmd+5);
+    } else {
+        snprintf(pending_open_url,sizeof(pending_open_url),"%s",cmd);
+    }
+    open_url_on_main(NULL);
 }
 
 static bool own_directory(const char *path)
@@ -3405,6 +3504,44 @@ static void apply_boot_orientation_lock(void *context)
     fprintf(stderr,"Zizhan scene18: applied boot orientation lock=%ld\n",target);
 }
 
+static int zizhan_cam_ctl_query(void);
+static void cover_orient_lock_watch(void *unused)
+{
+    (void)unused;
+    static int was_closed=0;
+    static int saved_state=0;
+    const int q=zizhan_cam_ctl_query();
+    const int closed=(int)(((uint32_t)q>>6)&1u);
+    id lm=singleton("SBOrientationLockManager");
+    if(lm) {
+        Class lcls=object_getClass(lm);
+        SEL s_locked=sel_registerName("isUserLocked");
+        SEL s_lori=sel_registerName("userLockOrientation");
+        SEL s_lock=sel_registerName("lock:");
+        SEL s_unlock=sel_registerName("unlock");
+        int locked=0;
+        long lock_ori=0;
+        if(method_abi(class_getInstanceMethod(lcls,s_locked),"Bc",0,"")) {
+            locked=(int)((BOOL(*)(id,SEL))objc_msgSend)(lm,s_locked);
+        }
+        if(method_abi(class_getInstanceMethod(lcls,s_lori),"qQ",0,"")) {
+            lock_ori=((long(*)(id,SEL))objc_msgSend)(lm,s_lori);
+        }
+        const int act=zizhan_cover_orient_lock_step(1,closed,&was_closed,&saved_state,locked,lock_ori);
+        if(act==1 && method_abi(class_getInstanceMethod(lcls,s_lock),"v",1,"q")) {
+            ((void(*)(id,SEL,long))objc_msgSend)(lm,s_lock,1L);
+            fprintf(stderr,"Zizhan scene18: cover folded -> locked portrait (wori=1, saved=%d)\n",saved_state);
+        } else if(act==-1 && method_abi(class_getInstanceMethod(lcls,s_unlock),"v",0,"")) {
+            ((void(*)(id,SEL))objc_msgSend)(lm,s_unlock);
+            fprintf(stderr,"Zizhan scene18: cover unfolded -> restored free IMU orientation\n");
+        } else if(act>=11 && act<=14 && method_abi(class_getInstanceMethod(lcls,s_lock),"v",1,"q")) {
+            ((void(*)(id,SEL,long))objc_msgSend)(lm,s_lock,(long)(act-10));
+            fprintf(stderr,"Zizhan scene18: cover unfolded -> restored user lock=%d\n",act-10);
+        }
+    }
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
+}
+
 /* Stage 5: Read-only notifyd GNSS -> CoreLocation bridge. Avoids synchronous XPC hangs on
  * com.apple.locationd.synchronous in adapted LaunchDaemons mode; never logs raw coordinates. */
 struct zizhan_cl_coord2d { double latitude; double longitude; };
@@ -3514,29 +3651,47 @@ static void zizhan_cl_start_updating(id self,SEL selector)
     zizhan_deliver_gnss_to_manager(self);
 }
 
+static pthread_mutex_t gClPolicyLock = PTHREAD_MUTEX_INITIALIZER;
 static void zizhan_cllocation_policy(void)
 {
-    if(cl_policy_installed || boot_option("zizhan_cllocation=0"))return;
+    if(cl_policy_installed || boot_option("zizhan_cllocation=0")) {
+        return;
+    }
+    pthread_mutex_lock(&gClPolicyLock);
+    if(cl_policy_installed) {
+        pthread_mutex_unlock(&gClPolicyLock);
+        return;
+    }
     Class cls=objc_lookUpClass("CLLocationManager");
     Class loc_cls=objc_lookUpClass("CLLocation");
-    if(!cls || !loc_cls)return;
+    if(!cls || !loc_cls) {
+        pthread_mutex_unlock(&gClPolicyLock);
+        return;
+    }
     Method m_loc=class_getInstanceMethod(cls,sel_registerName("location"));
     Method m_start=class_getInstanceMethod(cls,sel_registerName("startUpdatingLocation"));
     SEL s_init=sel_registerName("initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:course:speed:timestamp:");
     if(!method_abi(m_loc,"@",0,"") || !method_abi(m_start,"v",0,"") ||
-       !method_abi(class_getInstanceMethod(loc_cls,s_init),"@",7,"{ddddd@"))return;
+       !method_abi(class_getInstanceMethod(loc_cls,s_init),"@",7,"{ddddd@")) {
+        pthread_mutex_unlock(&gClPolicyLock);
+        return;
+    }
     cl_location_original=(id(*)(id,SEL))method_setImplementation(m_loc,(IMP)zizhan_cl_location);
     cl_start_original=(void(*)(id,SEL))method_setImplementation(m_start,(IMP)zizhan_cl_start_updating);
     Method m_en=class_getClassMethod(cls,sel_registerName("locationServicesEnabled"));
-    if(method_abi(m_en,"Bc",0,""))
+    if(method_abi(m_en,"Bc",0,"")) {
         cl_enabled_original=(BOOL(*)(Class,SEL))method_setImplementation(m_en,(IMP)zizhan_cl_services_enabled);
+    }
     Method m_ai=class_getInstanceMethod(cls,sel_registerName("authorizationStatus"));
-    if(method_abi(m_ai,"iI",0,""))
+    if(method_abi(m_ai,"iI",0,"")) {
         cl_auth_inst_original=(int(*)(id,SEL))method_setImplementation(m_ai,(IMP)zizhan_cl_auth_inst);
+    }
     Method m_ac=class_getClassMethod(cls,sel_registerName("authorizationStatus"));
-    if(method_abi(m_ac,"iI",0,""))
+    if(method_abi(m_ac,"iI",0,"")) {
         cl_auth_cls_original=(int(*)(Class,SEL))method_setImplementation(m_ac,(IMP)zizhan_cl_auth_cls);
+    }
     cl_policy_installed=cl_location_original!=NULL && cl_start_original!=NULL;
+    pthread_mutex_unlock(&gClPolicyLock);
     fprintf(stderr,"Zizhan loc18: CLLocationManager GNSS bridge installed=%d en_hook=%d auth_hook=%d (%s)\n",
         (int)cl_policy_installed,cl_enabled_original!=NULL,cl_auth_inst_original!=NULL,getprogname()?getprogname():"?");
 }
@@ -3605,185 +3760,355 @@ static void (*gOrigAudioPlaySys)(uint32_t);
 static void (*gOrigAudioPlayAlert)(uint32_t);
 
 static pthread_mutex_t gKeychainFallbackLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gPolicyInstallLock = PTHREAD_MUTEX_INITIALIZER;
 
 static void zizhan_kc_plist_path(char *out, size_t cap) {
     const char *home = getenv("HOME");
-    if (!home || !home[0]) home = "/private/var/mobile";
+    if (!home || !home[0]) {
+        home = "/private/var/mobile";
+    }
+    char libDir[512];
+    snprintf(libDir, sizeof(libDir), "%s/Library", home);
+    (void)mkdir(libDir, 0700);
     snprintf(out, cap, "%s/Library/PongKeychain.plist", home);
 }
 
-static CFMutableDictionaryRef zizhan_kc_load_locked(void) {
+static int zizhan_kc_lock_acquire(void) {
+    pthread_mutex_lock(&gKeychainFallbackLock);
+    char path[512], lockPath[528];
+    zizhan_kc_plist_path(path, sizeof(path));
+    snprintf(lockPath, sizeof(lockPath), "%s.lock", path);
+    int lfd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lfd >= 0) {
+        while (flock(lfd, LOCK_EX) != 0 && errno == EINTR) {}
+    }
+    return lfd;
+}
+
+static void zizhan_kc_lock_release(int lfd) {
+    if (lfd >= 0) {
+        (void)flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+    pthread_mutex_unlock(&gKeychainFallbackLock);
+}
+
+static CFMutableDictionaryRef zizhan_kc_load_locked(bool *readErrOut) {
+    if (readErrOut) {
+        *readErrOut = false;
+    }
     char path[512];
     zizhan_kc_plist_path(path, sizeof(path));
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (4 << 20)) {
-            uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
-            if (buf) {
-                ssize_t r = read(fd, buf, (size_t)st.st_size);
-                if (r == st.st_size) {
-                    CFDataRef d = CFDataCreate(NULL, buf, (CFIndex)r);
-                    if (d) {
-                        CFPropertyListRef pl = CFPropertyListCreateWithData(NULL, d, kCFPropertyListMutableContainersAndLeaves, NULL, NULL);
-                        CFRelease(d);
-                        free(buf);
-                        close(fd);
-                        if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) return (CFMutableDictionaryRef)pl;
-                        if (pl) CFRelease(pl);
-                        return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-                    }
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+            if (st.st_size >= (4 << 20)) {
+                close(fd);
+                if (readErrOut) {
+                    *readErrOut = true;
                 }
+                return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            }
+            uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+            if (!buf) {
+                close(fd);
+                if (readErrOut) {
+                    *readErrOut = true;
+                }
+                return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            }
+            size_t off = 0u;
+            const size_t want = (size_t)st.st_size;
+            while (off < want) {
+                ssize_t r = read(fd, buf + off, want - off);
+                if (r < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (r <= 0) {
+                    break;
+                }
+                off += (size_t)r;
+            }
+            close(fd);
+            if (off == want) {
+                CFDataRef d = CFDataCreate(NULL, buf, (CFIndex)off);
+                free(buf);
+                if (d) {
+                    CFPropertyListRef pl = CFPropertyListCreateWithData(NULL, d, kCFPropertyListMutableContainersAndLeaves, NULL, NULL);
+                    CFRelease(d);
+                    if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+                        return (CFMutableDictionaryRef)pl;
+                    }
+                    if (pl) {
+                        CFRelease(pl);
+                    }
+                    /* Preserve corrupt file once before starting clean recovery dictionary */
+                    char bak[528];
+                    snprintf(bak, sizeof(bak), "%s.corrupt", path);
+                    (void)rename(path, bak);
+                    fprintf(stderr, "Zizhan kc18: quarantined corrupt keychain plist -> %s\n", bak);
+                    return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                }
+            } else {
                 free(buf);
             }
+            if (readErrOut) {
+                *readErrOut = true;
+            }
+            return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         }
         close(fd);
+    } else if (errno != ENOENT && readErrOut) {
+        *readErrOut = true;
     }
     return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 }
 
-static void zizhan_kc_save_locked(CFDictionaryRef store) {
-    if (!store) return;
+static bool zizhan_kc_save_locked(CFDictionaryRef store) {
+    if (!store) {
+        return false;
+    }
     CFDataRef data = CFPropertyListCreateData(NULL, store, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
-    if (!data) return;
-    char path[512], tmp[528];
+    if (!data) {
+        return false;
+    }
+    char path[512], tmp[536];
     zizhan_kc_plist_path(path, sizeof(path));
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    bool saved = false;
     if (fd >= 0) {
+        (void)fchmod(fd, 0600);
         const UInt8 *p = CFDataGetBytePtr(data);
-        CFIndex len = CFDataGetLength(data);
-        ssize_t off = 0;
+        const CFIndex len = CFDataGetLength(data);
+        CFIndex off = 0;
+        bool ioOk = true;
         while (off < len) {
             ssize_t w = write(fd, p + off, (size_t)(len - off));
-            if (w <= 0) break;
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            if (w <= 0) {
+                ioOk = false;
+                break;
+            }
             off += w;
         }
-        close(fd);
-        if (off == len) (void)rename(tmp, path);
-        else (void)unlink(tmp);
+        if (ioOk && off == len && fsync(fd) == 0) {
+            close(fd);
+            if (rename(tmp, path) == 0) {
+                saved = true;
+            } else {
+                (void)unlink(tmp);
+            }
+        } else {
+            close(fd);
+            (void)unlink(tmp);
+        }
     }
     CFRelease(data);
+    return saved;
 }
 
 static CFStringRef zizhan_kc_item_key(CFDictionaryRef dict) {
-    if (!dict) return CFSTR("genp||");
+    if (!dict) {
+        return CFStringCreateWithCString(NULL, "genp|||", kCFStringEncodingUTF8);
+    }
     const CFStringRef keys[4] = { CFSTR("class"), CFSTR("svce"), CFSTR("acct"), CFSTR("sdmn") };
     char parts[4][128];
     for (unsigned i = 0; i < 4; ++i) {
         parts[i][0] = '\0';
         CFTypeRef v = CFDictionaryGetValue(dict, keys[i]);
         if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
-            CFStringGetCString((CFStringRef)v, parts[i], sizeof(parts[i]), kCFStringEncodingUTF8);
+            (void)CFStringGetCString((CFStringRef)v, parts[i], sizeof(parts[i]), kCFStringEncodingUTF8);
         }
     }
     char full[560];
     snprintf(full, sizeof(full), "%s|%s|%s|%s",
              parts[0][0] ? parts[0] : "genp", parts[1], parts[2], parts[3]);
-    return CFStringCreateWithCString(NULL, full, kCFStringEncodingUTF8);
+    CFStringRef res = CFStringCreateWithCString(NULL, full, kCFStringEncodingUTF8);
+    if (!res) {
+        res = CFStringCreateWithCString(NULL, "genp|||", kCFStringEncodingASCII);
+    }
+    return res;
 }
 
 static OSStatus zizhan_hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     OSStatus st = gOrigSecItemAdd ? gOrigSecItemAdd(attributes, result) : -34018;
-    if (st != -34018 && st != -25291) return st;
-    if (!attributes) return -50;
-    pthread_mutex_lock(&gKeychainFallbackLock);
-    CFMutableDictionaryRef store = zizhan_kc_load_locked();
+    if (st != -34018 && st != -25291) {
+        return st;
+    }
+    if (!attributes) {
+        return -50;
+    }
+    int lfd = zizhan_kc_lock_acquire();
+    bool readErr = false;
+    CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
     CFStringRef k = zizhan_kc_item_key(attributes);
-    OSStatus outSt = 0;
+    OSStatus outSt = -25291;
+    if (!store || !k || readErr) {
+        if (k) {
+            CFRelease(k);
+        }
+        if (store) {
+            CFRelease(store);
+        }
+        zizhan_kc_lock_release(lfd);
+        return outSt;
+    }
     if (CFDictionaryContainsKey(store, k)) {
         outSt = -25299; /* errSecDuplicateItem */
     } else {
         CFMutableDictionaryRef entry = CFDictionaryCreateMutableCopy(NULL, 0, attributes);
-        CFDictionaryRemoveValue(entry, CFSTR("r_Data"));
-        CFDictionaryRemoveValue(entry, CFSTR("r_Attributes"));
-        CFDictionarySetValue(store, k, entry);
-        zizhan_kc_save_locked(store);
-        if (result) {
-            CFTypeRef rData = CFDictionaryGetValue(attributes, CFSTR("r_Data"));
-            CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
-            if (rData == kCFBooleanTrue && vData) *result = CFRetain(vData);
-            else *result = CFRetain(entry);
+        if (entry) {
+            CFDictionaryRemoveValue(entry, CFSTR("r_Data"));
+            CFDictionaryRemoveValue(entry, CFSTR("r_Attributes"));
+            CFDictionarySetValue(store, k, entry);
+            if (zizhan_kc_save_locked(store)) {
+                outSt = 0;
+                if (result) {
+                    CFTypeRef rData = CFDictionaryGetValue(attributes, CFSTR("r_Data"));
+                    CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
+                    if (rData == kCFBooleanTrue && vData) {
+                        *result = CFRetain(vData);
+                    } else {
+                        *result = CFRetain(entry);
+                    }
+                }
+            }
+            CFRelease(entry);
         }
-        CFRelease(entry);
     }
     CFRelease(k);
     CFRelease(store);
-    pthread_mutex_unlock(&gKeychainFallbackLock);
+    zizhan_kc_lock_release(lfd);
     return outSt;
 }
 
 static OSStatus zizhan_hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     OSStatus st = gOrigSecItemCopyMatching ? gOrigSecItemCopyMatching(query, result) : -34018;
-    if (st != -34018 && st != -25291 && st != -25300) return st;
-    if (!query) return -50;
-    pthread_mutex_lock(&gKeychainFallbackLock);
-    CFMutableDictionaryRef store = zizhan_kc_load_locked();
+    if (st != -34018 && st != -25291 && st != -25300) {
+        return st;
+    }
+    if (!query) {
+        return -50;
+    }
+    int lfd = zizhan_kc_lock_acquire();
+    bool readErr = false;
+    CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
     CFStringRef k = zizhan_kc_item_key(query);
-    CFDictionaryRef entry = (CFDictionaryRef)CFDictionaryGetValue(store, k);
     OSStatus outSt = -25300; /* errSecItemNotFound */
-    if (entry && CFGetTypeID(entry) == CFDictionaryGetTypeID()) {
-        outSt = 0;
-        if (result) {
-            CFTypeRef rData = CFDictionaryGetValue(query, CFSTR("r_Data"));
-            CFTypeRef rAttr = CFDictionaryGetValue(query, CFSTR("r_Attributes"));
-            CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
-            if (rData == kCFBooleanTrue && rAttr != kCFBooleanTrue && vData) {
-                *result = CFRetain(vData);
-            } else {
-                *result = CFDictionaryCreateCopy(NULL, entry);
+    if (store && k && !readErr) {
+        CFDictionaryRef entry = (CFDictionaryRef)CFDictionaryGetValue(store, k);
+        if (entry && CFGetTypeID(entry) == CFDictionaryGetTypeID()) {
+            outSt = 0;
+            if (result) {
+                CFTypeRef rData = CFDictionaryGetValue(query, CFSTR("r_Data"));
+                CFTypeRef rAttr = CFDictionaryGetValue(query, CFSTR("r_Attributes"));
+                CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
+                if (rData == kCFBooleanTrue && rAttr != kCFBooleanTrue && vData) {
+                    *result = CFRetain(vData);
+                } else {
+                    *result = CFDictionaryCreateCopy(NULL, entry);
+                }
             }
         }
     }
-    CFRelease(k);
-    CFRelease(store);
-    pthread_mutex_unlock(&gKeychainFallbackLock);
+    if (k) {
+        CFRelease(k);
+    }
+    if (store) {
+        CFRelease(store);
+    }
+    zizhan_kc_lock_release(lfd);
     return outSt;
 }
 
 static OSStatus zizhan_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrsToUpdate) {
     OSStatus st = gOrigSecItemUpdate ? gOrigSecItemUpdate(query, attrsToUpdate) : -34018;
-    if (st != -34018 && st != -25291 && st != -25300) return st;
-    if (!query || !attrsToUpdate) return -50;
-    pthread_mutex_lock(&gKeychainFallbackLock);
-    CFMutableDictionaryRef store = zizhan_kc_load_locked();
-    CFStringRef k = zizhan_kc_item_key(query);
-    CFDictionaryRef cur = (CFDictionaryRef)CFDictionaryGetValue(store, k);
-    OSStatus outSt = -25300;
-    if (cur && CFGetTypeID(cur) == CFDictionaryGetTypeID()) {
-        CFMutableDictionaryRef upd = CFDictionaryCreateMutableCopy(NULL, 0, cur);
-        const CFIndex n = CFDictionaryGetCount(attrsToUpdate);
-        if (n > 0 && n <= 64) {
-            const void *ukeys[64], *uvals[64];
-            CFDictionaryGetKeysAndValues(attrsToUpdate, ukeys, uvals);
-            for (CFIndex i = 0; i < n; ++i) CFDictionarySetValue(upd, ukeys[i], uvals[i]);
-        }
-        CFDictionarySetValue(store, k, upd);
-        CFRelease(upd);
-        zizhan_kc_save_locked(store);
-        outSt = 0;
+    if (st != -34018 && st != -25291 && st != -25300) {
+        return st;
     }
-    CFRelease(k);
-    CFRelease(store);
-    pthread_mutex_unlock(&gKeychainFallbackLock);
+    if (!query || !attrsToUpdate) {
+        return -50;
+    }
+    int lfd = zizhan_kc_lock_acquire();
+    bool readErr = false;
+    CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
+    CFStringRef k = zizhan_kc_item_key(query);
+    OSStatus outSt = -25300;
+    if (store && k && !readErr) {
+        CFDictionaryRef cur = (CFDictionaryRef)CFDictionaryGetValue(store, k);
+        if (cur && CFGetTypeID(cur) == CFDictionaryGetTypeID()) {
+            CFMutableDictionaryRef upd = CFDictionaryCreateMutableCopy(NULL, 0, cur);
+            if (upd) {
+                const CFIndex n = CFDictionaryGetCount(attrsToUpdate);
+                if (n > 0) {
+                    const void *stackKeys[64], *stackVals[64];
+                    const void **ukeys = stackKeys;
+                    const void **uvals = stackVals;
+                    bool heapAlloc = false;
+                    if (n > 64) {
+                        ukeys = (const void **)malloc((size_t)n * sizeof(void *));
+                        uvals = (const void **)malloc((size_t)n * sizeof(void *));
+                        heapAlloc = true;
+                    }
+                    if (ukeys && uvals) {
+                        CFDictionaryGetKeysAndValues(attrsToUpdate, ukeys, uvals);
+                        for (CFIndex i = 0; i < n; ++i) {
+                            CFDictionarySetValue(upd, ukeys[i], uvals[i]);
+                        }
+                    }
+                    if (heapAlloc) {
+                        free((void *)ukeys);
+                        free((void *)uvals);
+                    }
+                }
+                CFDictionarySetValue(store, k, upd);
+                CFRelease(upd);
+                if (zizhan_kc_save_locked(store)) {
+                    outSt = 0;
+                }
+            }
+        }
+    }
+    if (k) {
+        CFRelease(k);
+    }
+    if (store) {
+        CFRelease(store);
+    }
+    zizhan_kc_lock_release(lfd);
     return outSt;
 }
 
 static OSStatus zizhan_hook_SecItemDelete(CFDictionaryRef query) {
     OSStatus st = gOrigSecItemDelete ? gOrigSecItemDelete(query) : -34018;
-    if (st != -34018 && st != -25291 && st != -25300) return st;
-    if (!query) return -50;
-    pthread_mutex_lock(&gKeychainFallbackLock);
-    CFMutableDictionaryRef store = zizhan_kc_load_locked();
-    CFStringRef k = zizhan_kc_item_key(query);
-    OSStatus outSt = CFDictionaryContainsKey(store, k) ? 0 : -25300;
-    if (outSt == 0) {
-        CFDictionaryRemoveValue(store, k);
-        zizhan_kc_save_locked(store);
+    if (st != -34018 && st != -25291 && st != -25300) {
+        return st;
     }
-    CFRelease(k);
-    CFRelease(store);
-    pthread_mutex_unlock(&gKeychainFallbackLock);
+    if (!query) {
+        return -50;
+    }
+    int lfd = zizhan_kc_lock_acquire();
+    bool readErr = false;
+    CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
+    CFStringRef k = zizhan_kc_item_key(query);
+    OSStatus outSt = -25300;
+    if (store && k && !readErr && CFDictionaryContainsKey(store, k)) {
+        CFDictionaryRemoveValue(store, k);
+        if (zizhan_kc_save_locked(store)) {
+            outSt = 0;
+        }
+    }
+    if (k) {
+        CFRelease(k);
+    }
+    if (store) {
+        CFRelease(store);
+    }
+    zizhan_kc_lock_release(lfd);
     return outSt;
 }
 
@@ -3792,33 +4117,38 @@ static void zizhan_hook_AudioPlaySys(uint32_t soundID) {
         (soundID >= 1100u && soundID <= 1400u)) {
         (void)zizhan_cam_ctl_write(0x102);
     }
-    if (gOrigAudioPlaySys) gOrigAudioPlaySys(soundID);
+    if (gOrigAudioPlaySys) {
+        gOrigAudioPlaySys(soundID);
+    }
 }
 
 static void zizhan_hook_AudioPlayAlert(uint32_t soundID) {
     (void)zizhan_cam_ctl_write(0x103);
-    if (gOrigAudioPlayAlert) gOrigAudioPlayAlert(soundID);
+    if (gOrigAudioPlayAlert) {
+        gOrigAudioPlayAlert(soundID);
+    }
 }
 
 static id zizhan_app_group_url(id self, SEL _cmd, id groupId) {
     id orig = gOrigAppGroupUrl ? ((id(*)(id, SEL, id))gOrigAppGroupUrl)(self, _cmd, groupId) : nil;
-    if (orig) return orig;
-    const char *gid = groupId ? ((const char *(*)(id, SEL))objc_msgSend)(groupId, sel_registerName("UTF8String")) : NULL;
-    if (!gid || !gid[0]) return nil;
-    char safe[192];
-    size_t j = 0;
-    for (size_t i = 0; gid[i] && j + 1 < sizeof(safe); ++i) {
-        const char c = gid[i];
-        safe[j++] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                     (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') ? c : '_';
+    if (orig) {
+        return orig;
     }
-    safe[j] = '\0';
+    const char *gid = groupId ? ((const char *(*)(id, SEL))objc_msgSend)(groupId, sel_registerName("UTF8String")) : NULL;
+    char safe[192];
+    if (!zizhan_ipa_sanitize_app_group_id(gid, safe, sizeof(safe))) {
+        return nil;
+    }
     (void)mkdir("/private/var/mobile/Containers/Shared", 0755);
-    (void)mkdir("/private/var/mobile/Containers/Shared/AppGroup", 0777);
+    (void)mkdir("/private/var/mobile/Containers/Shared/AppGroup", 0755);
     char full[320];
     snprintf(full, sizeof(full), "/private/var/mobile/Containers/Shared/AppGroup/%s", safe);
-    (void)mkdir(full, 0777);
-    (void)chmod(full, 0777);
+    (void)mkdir(full, 0770);
+    struct stat st;
+    if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return nil;
+    }
+    (void)chmod(full, 0770);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)full, (CFIndex)strlen(full), true);
     return url ? ((id(*)(id, SEL))objc_msgSend)((id)url, sel_registerName("autorelease")) : nil;
 }
@@ -3831,20 +4161,28 @@ static void zizhan_trigger_hap_cmd(int cmd) {
 }
 static void zizhan_hap_impact(id self, SEL _cmd) {
     zizhan_trigger_hap_cmd(0x102);
-    if (gOrigImpactOccurred) ((void(*)(id, SEL))gOrigImpactOccurred)(self, _cmd);
+    if (gOrigImpactOccurred) {
+        ((void(*)(id, SEL))gOrigImpactOccurred)(self, _cmd);
+    }
 }
 static void zizhan_hap_impact_int(id self, SEL _cmd, double intensity) {
     zizhan_trigger_hap_cmd(intensity >= 0.7 ? 0x103 : 0x101);
-    if (gOrigImpactIntensity) ((void(*)(id, SEL, double))gOrigImpactIntensity)(self, _cmd, intensity);
+    if (gOrigImpactIntensity) {
+        ((void(*)(id, SEL, double))gOrigImpactIntensity)(self, _cmd, intensity);
+    }
 }
 static void zizhan_hap_selection(id self, SEL _cmd) {
     zizhan_trigger_hap_cmd(0x104);
-    if (gOrigSelectionChanged) ((void(*)(id, SEL))gOrigSelectionChanged)(self, _cmd);
+    if (gOrigSelectionChanged) {
+        ((void(*)(id, SEL))gOrigSelectionChanged)(self, _cmd);
+    }
 }
 static void zizhan_hap_notif(id self, SEL _cmd, long ntype) {
     int cmd = (ntype == 1) ? 0x106 : (ntype == 2 ? 0x107 : 0x105);
     zizhan_trigger_hap_cmd(cmd);
-    if (gOrigNotifOccurred) ((void(*)(id, SEL, long))gOrigNotifOccurred)(self, _cmd, ntype);
+    if (gOrigNotifOccurred) {
+        ((void(*)(id, SEL, long))gOrigNotifOccurred)(self, _cmd, ntype);
+    }
 }
 
 static BOOL zizhan_avas_set_mode(id self, SEL _cmd, id mode, id *err) {
@@ -3865,89 +4203,176 @@ static BOOL zizhan_avas_override_port(id self, SEL _cmd, unsigned long port, id 
 }
 
 static void zizhan_app_win_layout(id self, SEL _cmd) {
-    if (gOrigWinLayout) ((void(*)(id, SEL))gOrigWinLayout)(self, _cmd);
-    if (boot_option("zizhan_outer_app_fit=0")) return;
+    if (gOrigWinLayout) {
+        ((void(*)(id, SEL))gOrigWinLayout)(self, _cmd);
+    }
+    if (boot_option("zizhan_outer_app_fit=0")) {
+        return;
+    }
+    static char kDidFitKey;
+    static char kInFitLayoutKey;
+    if (objc_getAssociatedObject(self, &kInFitLayoutKey) != nil) {
+        return;
+    }
     static uint64_t lastQueryNs = 0;
+    static int queryInitialized = 0;
     static int cachedOuterView = 0;
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (nowNs - lastQueryNs >= 500000000ull) {
+    if (!queryInitialized || nowNs - lastQueryNs >= 500000000ull) {
+        queryInitialized = 1;
         lastQueryNs = nowNs;
         cachedOuterView = (zizhan_cam_ctl_query() >> 4) & 3;
     }
-    static char kDidFitKey;
     const bool fit916 = (cachedOuterView == 3);
     const bool wasFit = objc_getAssociatedObject(self, &kDidFitKey) != nil;
-    if (!fit916 && !wasFit) return;
+    if (!fit916 && !wasFit) {
+        return;
+    }
+    id screen = ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("screen"));
+    CGRect sb = screen ? ((CGRect(*)(id, SEL))objc_msgSend)(screen, sel_registerName("bounds"))
+                       : CGRectMake(0.0, 0.0, 1080.0, 958.0);
     CGRect f = ((CGRect(*)(id, SEL))objc_msgSend)(self, sel_registerName("frame"));
-    if (fit916 && f.size.width >= 1000.0 && f.size.height >= 900.0) {
-        objc_setAssociatedObject(self, &kDidFitKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
-        ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), CGRectMake(270.0, 0.0, 540.0, 958.0));
-    } else if (!fit916 && wasFit) {
+    const CGRect targetFit = CGRectMake(270.0, 0.0, 540.0, 958.0);
+    if (fit916) {
+        const bool isMainFullWin = wasFit ||
+            (f.size.width >= sb.size.width - 2.0 && f.size.height >= sb.size.height - 2.0 &&
+             sb.size.width >= 900.0 && sb.size.height >= 900.0);
+        if (isMainFullWin &&
+            (f.origin.x != targetFit.origin.x || f.origin.y != targetFit.origin.y ||
+             f.size.width != targetFit.size.width || f.size.height != targetFit.size.height)) {
+            objc_setAssociatedObject(self, &kDidFitKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+            objc_setAssociatedObject(self, &kInFitLayoutKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+            ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), targetFit);
+            objc_setAssociatedObject(self, &kInFitLayoutKey, nil, OBJC_ASSOCIATION_ASSIGN);
+        }
+    } else if (wasFit) {
         objc_setAssociatedObject(self, &kDidFitKey, nil, OBJC_ASSOCIATION_ASSIGN);
-        ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), CGRectMake(0.0, 0.0, 1080.0, 958.0));
+        objc_setAssociatedObject(self, &kInFitLayoutKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+        ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), sb);
+        objc_setAssociatedObject(self, &kInFitLayoutKey, nil, OBJC_ASSOCIATION_ASSIGN);
     }
 }
 
 static void zizhan_rebind_image_got(const struct mach_header *header, intptr_t slide) {
-    if (!header || header->magic != MH_MAGIC_64) return;
+    if (!header || header->magic != MH_MAGIC_64) {
+        return;
+    }
     Dl_info dli = {0};
-    if (!dladdr(header, &dli) || !dli.dli_fname) return;
+    if (!dladdr(header, &dli) || !dli.dli_fname) {
+        return;
+    }
     if (strncmp(dli.dli_fname, "/private/var/containers/Bundle/Application/", 43) != 0 &&
         strncmp(dli.dli_fname, "/var/containers/Bundle/Application/", 35) != 0 &&
         strncmp(dli.dli_fname, "/Applications/Zizhan", 20) != 0) {
         return;
     }
     const struct mach_header_64 *h = (const struct mach_header_64 *)header;
+    if (h->sizeofcmds > (4u << 20)) {
+        return;
+    }
+    const uintptr_t cmds_start = (uintptr_t)(h + 1);
+    const uintptr_t cmds_end = cmds_start + (uintptr_t)h->sizeofcmds;
+    if (cmds_end < cmds_start) {
+        return;
+    }
     const struct segment_command_64 *linkedit = NULL;
     const struct symtab_command *symtab_cmd = NULL;
     const struct dysymtab_command *dysym_cmd = NULL;
-    uintptr_t cur = (uintptr_t)(h + 1);
+    uintptr_t cur = cmds_start;
     for (uint32_t i = 0; i < h->ncmds; ++i) {
+        if (cur + sizeof(struct load_command) > cmds_end) {
+            return;
+        }
         const struct load_command *lc = (const struct load_command *)cur;
-        if (lc->cmd == LC_SEGMENT_64) {
+        if (lc->cmdsize < sizeof(struct load_command) || cur + lc->cmdsize > cmds_end) {
+            return;
+        }
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            if (!strcmp(seg->segname, "__LINKEDIT")) linkedit = seg;
-        } else if (lc->cmd == LC_SYMTAB) {
+            if (!strncmp(seg->segname, "__LINKEDIT", 16)) {
+                linkedit = seg;
+            }
+        } else if (lc->cmd == LC_SYMTAB && lc->cmdsize >= sizeof(struct symtab_command)) {
             symtab_cmd = (const struct symtab_command *)lc;
-        } else if (lc->cmd == LC_DYSYMTAB) {
+        } else if (lc->cmd == LC_DYSYMTAB && lc->cmdsize >= sizeof(struct dysymtab_command)) {
             dysym_cmd = (const struct dysymtab_command *)lc;
         }
         cur += lc->cmdsize;
     }
-    if (!linkedit || !symtab_cmd || !dysym_cmd || !dysym_cmd->nindirectsyms) return;
+    if (!linkedit || !symtab_cmd || !dysym_cmd || !dysym_cmd->nindirectsyms ||
+        !linkedit->vmsize || !linkedit->filesize) {
+        return;
+    }
+    const uint64_t le_span = (linkedit->filesize < linkedit->vmsize) ? linkedit->filesize : linkedit->vmsize;
+    const uint64_t le_foff = linkedit->fileoff;
+    const uint64_t le_fend = le_foff + le_span;
+    const uint64_t sym_end = (uint64_t)symtab_cmd->symoff + (uint64_t)symtab_cmd->nsyms * sizeof(struct nlist_64);
+    const uint64_t str_end = (uint64_t)symtab_cmd->stroff + (uint64_t)symtab_cmd->strsize;
+    const uint64_t ind_end = (uint64_t)dysym_cmd->indirectsymoff + (uint64_t)dysym_cmd->nindirectsyms * sizeof(uint32_t);
+    if (le_fend < le_foff ||
+        symtab_cmd->symoff < le_foff || sym_end > le_fend ||
+        symtab_cmd->stroff < le_foff || str_end > le_fend ||
+        dysym_cmd->indirectsymoff < le_foff || ind_end > le_fend) {
+        return;
+    }
     const uintptr_t linkedit_base = (uintptr_t)slide + (uintptr_t)linkedit->vmaddr - (uintptr_t)linkedit->fileoff;
     const struct nlist_64 *symtab = (const struct nlist_64 *)(linkedit_base + symtab_cmd->symoff);
     const char *strtab = (const char *)(linkedit_base + symtab_cmd->stroff);
     const uint32_t *indirect = (const uint32_t *)(linkedit_base + dysym_cmd->indirectsymoff);
 
-    cur = (uintptr_t)(h + 1);
+    cur = cmds_start;
     for (uint32_t i = 0; i < h->ncmds; ++i) {
         const struct load_command *lc = (const struct load_command *)cur;
-        if (lc->cmd == LC_SEGMENT_64) {
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            if (!strncmp(seg->segname, "__DATA", 6) || !strncmp(seg->segname, "__AUTH", 6)) {
+            const size_t max_sects = (lc->cmdsize - sizeof(struct segment_command_64)) / sizeof(struct section_64);
+            if (seg->nsects <= max_sects &&
+                (!strncmp(seg->segname, "__DATA", 6) || !strncmp(seg->segname, "__AUTH", 6))) {
                 const struct section_64 *sects = (const struct section_64 *)(seg + 1);
                 for (uint32_t s = 0; s < seg->nsects; ++s) {
                     const uint32_t stype = sects[s].flags & SECTION_TYPE;
-                    if (stype != S_NON_LAZY_SYMBOL_POINTERS && stype != S_LAZY_SYMBOL_POINTERS) continue;
+                    if (stype != S_NON_LAZY_SYMBOL_POINTERS && stype != S_LAZY_SYMBOL_POINTERS) {
+                        continue;
+                    }
+                    if (sects[s].addr < seg->vmaddr ||
+                        sects[s].size > seg->vmsize ||
+                        sects[s].addr - seg->vmaddr > seg->vmsize - sects[s].size) {
+                        continue;
+                    }
                     const uint32_t idx0 = sects[s].reserved1;
                     const size_t count = (size_t)(sects[s].size / sizeof(void *));
                     void **ptrs = (void **)((uintptr_t)slide + (uintptr_t)sects[s].addr);
                     for (size_t k = 0; k < count; ++k) {
-                        if (idx0 + k >= dysym_cmd->nindirectsyms) break;
+                        if (k >= dysym_cmd->nindirectsyms || idx0 > dysym_cmd->nindirectsyms - (uint32_t)k) {
+                            break;
+                        }
                         const uint32_t sidx = indirect[idx0 + k];
-                        if ((sidx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) || sidx >= symtab_cmd->nsyms) continue;
+                        if ((sidx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) || sidx >= symtab_cmd->nsyms) {
+                            continue;
+                        }
                         const uint32_t strx = symtab[sidx].n_un.n_strx;
-                        if (strx >= symtab_cmd->strsize) continue;
+                        if (strx >= symtab_cmd->strsize) {
+                            continue;
+                        }
                         const char *sname = strtab + strx;
+                        if (!memchr(sname, '\0', symtab_cmd->strsize - strx)) {
+                            continue;
+                        }
                         void *repl = NULL;
-                        if (!strcmp(sname, "_SecItemAdd")) repl = (void *)zizhan_hook_SecItemAdd;
-                        else if (!strcmp(sname, "_SecItemCopyMatching")) repl = (void *)zizhan_hook_SecItemCopyMatching;
-                        else if (!strcmp(sname, "_SecItemUpdate")) repl = (void *)zizhan_hook_SecItemUpdate;
-                        else if (!strcmp(sname, "_SecItemDelete")) repl = (void *)zizhan_hook_SecItemDelete;
-                        else if (!strcmp(sname, "_AudioServicesPlaySystemSound")) repl = (void *)zizhan_hook_AudioPlaySys;
-                        else if (!strcmp(sname, "_AudioServicesPlayAlertSound")) repl = (void *)zizhan_hook_AudioPlayAlert;
-                        if (repl) {
+                        if (!strcmp(sname, "_SecItemAdd")) {
+                            repl = (void *)zizhan_hook_SecItemAdd;
+                        } else if (!strcmp(sname, "_SecItemCopyMatching")) {
+                            repl = (void *)zizhan_hook_SecItemCopyMatching;
+                        } else if (!strcmp(sname, "_SecItemUpdate")) {
+                            repl = (void *)zizhan_hook_SecItemUpdate;
+                        } else if (!strcmp(sname, "_SecItemDelete")) {
+                            repl = (void *)zizhan_hook_SecItemDelete;
+                        } else if (!strcmp(sname, "_AudioServicesPlaySystemSound")) {
+                            repl = (void *)zizhan_hook_AudioPlaySys;
+                        } else if (!strcmp(sname, "_AudioServicesPlayAlertSound")) {
+                            repl = (void *)zizhan_hook_AudioPlayAlert;
+                        }
+                        if (repl && ptrs[k] != repl) {
                             const vm_address_t pg = (vm_address_t)(&ptrs[k]) & ~((vm_address_t)vm_page_size - 1u);
                             if (vm_protect(mach_task_self(), pg, vm_page_size, FALSE,
                                            VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) {
@@ -3963,7 +4388,9 @@ static void zizhan_rebind_image_got(const struct mach_header *header, intptr_t s
 }
 
 static void zizhan_app_sandbox_compat_policy(void) {
-    if (boot_option("zizhan_app_compat=0")) return;
+    if (boot_option("zizhan_app_compat=0")) {
+        return;
+    }
     static dispatch_once_t symOnce;
     dispatch_once(&symOnce, ^{
         void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
@@ -3980,6 +4407,7 @@ static void zizhan_app_sandbox_compat_policy(void) {
         }
     });
 
+    pthread_mutex_lock(&gPolicyInstallLock);
     if (!gAppCompatObjcInstalled) {
         Class fmCls = objc_lookUpClass("NSFileManager");
         Class impCls = objc_lookUpClass("UIImpactFeedbackGenerator");
@@ -3987,27 +4415,40 @@ static void zizhan_app_sandbox_compat_policy(void) {
         Class notCls = objc_lookUpClass("UINotificationFeedbackGenerator");
         Class winCls = objc_lookUpClass("UIWindow");
         Method m;
-        if (fmCls && !gOrigAppGroupUrl && (m = class_getInstanceMethod(fmCls, sel_registerName("containerURLForSecurityApplicationGroupIdentifier:"))))
+        if (fmCls && !gOrigAppGroupUrl && (m = class_getInstanceMethod(fmCls, sel_registerName("containerURLForSecurityApplicationGroupIdentifier:")))) {
             gOrigAppGroupUrl = method_setImplementation(m, (IMP)zizhan_app_group_url);
-        if (impCls && !gOrigImpactOccurred && (m = class_getInstanceMethod(impCls, sel_registerName("impactOccurred"))))
+        }
+        if (impCls && !gOrigImpactOccurred && (m = class_getInstanceMethod(impCls, sel_registerName("impactOccurred")))) {
             gOrigImpactOccurred = method_setImplementation(m, (IMP)zizhan_hap_impact);
-        if (impCls && !gOrigImpactIntensity && (m = class_getInstanceMethod(impCls, sel_registerName("impactOccurredWithIntensity:"))))
+        }
+        if (impCls && !gOrigImpactIntensity && (m = class_getInstanceMethod(impCls, sel_registerName("impactOccurredWithIntensity:")))) {
             gOrigImpactIntensity = method_setImplementation(m, (IMP)zizhan_hap_impact_int);
-        if (selCls && !gOrigSelectionChanged && (m = class_getInstanceMethod(selCls, sel_registerName("selectionChanged"))))
+        }
+        if (selCls && !gOrigSelectionChanged && (m = class_getInstanceMethod(selCls, sel_registerName("selectionChanged")))) {
             gOrigSelectionChanged = method_setImplementation(m, (IMP)zizhan_hap_selection);
-        if (notCls && !gOrigNotifOccurred && (m = class_getInstanceMethod(notCls, sel_registerName("notificationOccurred:"))))
+        }
+        if (notCls && !gOrigNotifOccurred && (m = class_getInstanceMethod(notCls, sel_registerName("notificationOccurred:")))) {
             gOrigNotifOccurred = method_setImplementation(m, (IMP)zizhan_hap_notif);
-        if (winCls && !gOrigWinLayout && (m = class_getInstanceMethod(winCls, sel_registerName("layoutSubviews"))))
+        }
+        if (winCls && !gOrigWinLayout && (m = class_getInstanceMethod(winCls, sel_registerName("layoutSubviews")))) {
             gOrigWinLayout = method_setImplementation(m, (IMP)zizhan_app_win_layout);
-        if (gOrigAppGroupUrl && gOrigImpactOccurred && gOrigWinLayout) gAppCompatObjcInstalled = true;
+        }
+        if (gOrigAppGroupUrl && gOrigImpactOccurred && gOrigWinLayout) {
+            gAppCompatObjcInstalled = true;
+        }
     }
     Class avasCls = objc_lookUpClass("AVAudioSession");
     if (avasCls && !gOrigAudioSetMode) {
         Method m1 = class_getInstanceMethod(avasCls, sel_registerName("setMode:error:"));
         Method m2 = class_getInstanceMethod(avasCls, sel_registerName("overrideOutputAudioPort:error:"));
-        if (m1) gOrigAudioSetMode = method_setImplementation(m1, (IMP)zizhan_avas_set_mode);
-        if (m2) gOrigAudioOverridePort = method_setImplementation(m2, (IMP)zizhan_avas_override_port);
+        if (m1) {
+            gOrigAudioSetMode = method_setImplementation(m1, (IMP)zizhan_avas_set_mode);
+        }
+        if (m2) {
+            gOrigAudioOverridePort = method_setImplementation(m2, (IMP)zizhan_avas_override_port);
+        }
     }
+    pthread_mutex_unlock(&gPolicyInstallLock);
 }
 
 static void zizhan_app_sandbox_image(const struct mach_header *header, intptr_t slide) {
@@ -4038,14 +4479,16 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         if(boot_option("zizhan_net_diag=1")){app_network_start(name);app_weather_start();}
         return;
     }
+    if(!strcmp(name,"InputUI")) {
+        zizhan_assistant_defaults();
+        return;
+    }
     if(!is_core_daemon_or_shell(name)) {
         (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
         zizhan_cllocation_policy();
         zizhan_avcapture_policy();
         zizhan_camera_app_bridge_init();
         zizhan_app_sandbox_compat_policy();
-        for(uint32_t i=0,n=_dyld_image_count();i<n;i++)
-            zizhan_rebind_image_got(_dyld_get_image_header(i),_dyld_get_image_vmaddr_slide(i));
         _dyld_register_func_for_add_image(zizhan_cllocation_image);
         _dyld_register_func_for_add_image(zizhan_avcapture_image);
         _dyld_register_func_for_add_image(zizhan_app_sandbox_image);
@@ -4094,6 +4537,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
     fprintf(stderr,"Pong iPadOS18 adapter: %s (22H374)\n",name);
     if(strcmp(name,"Preferences")==0) {
+        zizhan_assistant_defaults();
         pong_settings18_start();
         if(boot_value("zizhan_accel_test=",(char[16]){0},16))
             dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,orientation_watch);
@@ -4133,6 +4577,16 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     }
     if(strcmp(name,"SpringBoard")==0) {
         springboard_process=true;
+        zizhan_assistant_defaults();
+        if(zizhan_boot_uint_nonzero("zizhan_debugd=")) {
+            static int zdbg_sb_tok;
+            (void)notify_register_dispatch(ZIZHAN_DBG_DARWIN_NOTIFY,&zdbg_sb_tok,dispatch_get_main_queue(),^(int t){
+                (void)t;
+                zizhan_debugd_sb_handle_cmd();
+            });
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),
+                NULL,zizhan_debugd_confirm_springboard);
+        }
         display_link_rates();
         /* zizhan SENS-03 diagnostic: the device and interface orientation SpringBoard has, said when either changes */
         if(boot_value("zizhan_accel_test=",(char[16]){0},16))
@@ -4142,6 +4596,9 @@ __attribute__((constructor)) static void pong_ui18_start(void)
             long lval=atol(lock_buf);
             if(lval>=1 && lval<=4)
                 dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,12*NSEC_PER_SEC),dispatch_get_main_queue(),(void *)(intptr_t)lval,apply_boot_orientation_lock);
+        }
+        if(!boot_option("zizhan_outer_orient_lock=0")) {
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
         }
         // The consumer reports are accepted but physical volume remains
         // unresponsive on this imported iPad board. Route those transitions
@@ -4209,6 +4666,18 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         scanout_format=true;
         backboard_container();
         pong_touch_start();
+        if(zizhan_boot_uint_nonzero("zizhan_debugd=")) {
+            char pbuf[16]={0};
+            uint16_t dport=ZIZHAN_DBG_DEFAULT_PORT;
+            if(boot_value("zizhan_debugd_port=",pbuf,sizeof(pbuf))) {
+                long pv=strtol(pbuf,NULL,0);
+                if(pv>=1024 && pv<=65535) {
+                    dport=(uint16_t)pv;
+                }
+            }
+            zizhan_debugd_start_backboard(zizhan_boot_uint_nonzero("zizhan_user_present="),
+                zizhan_boot_uint_nonzero("zizhan_dbg_notoken="),dport);
+        }
         if(boot_option("pong_surface_probe=1"))
             for(unsigned seconds=90;seconds<=130;seconds+=20)
                 dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)seconds*NSEC_PER_SEC),

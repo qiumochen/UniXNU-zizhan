@@ -203,7 +203,11 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
                 break;
             }
         }
-        if (!found) return ZIZHAN_IPA_ERR_NO_ARM64_SLICE;
+        if (!found) {
+            return ZIZHAN_IPA_ERR_NO_ARM64_SLICE;
+        }
+    } else if (magic_le == 0xfeedfaceu || magic_be == 0xfeedfaceu) {
+        return ZIZHAN_IPA_ERR_NO_ARM64_SLICE;
     } else if (magic_le != 0xfeedfacfu) {
         return ZIZHAN_IPA_ERR_NOT_MACHO;
     }
@@ -492,6 +496,191 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
 
     *new_len_out = new_total;
     return ZIZHAN_IPA_OK;
+}
+
+/* Validate and normalize a ZIP entry relative path into `out` (stripping harmless '.'
+ * segments and redundant '/', while strictly rejecting NULL/empty, leading '/' or '\\',
+ * any '\\' separator, control chars, paths >= 512 bytes, and any '..' traversal segment).
+ * Returns:
+ *   1 = valid non-empty normalized path written to `out`
+ *   0 = harmless archive-root directory entry (e.g. "." or "./") with zero real segments
+ *  -1 = unsafe / malformed path (rejected) */
+static inline int zizhan_ipa_clean_zip_relpath(const char *rel, char *out, size_t out_cap) {
+    if (!rel || rel[0] == '\0' || rel[0] == '/' || rel[0] == '\\') {
+        return -1;
+    }
+    size_t out_len = 0u;
+    size_t i = 0u;
+    size_t seg_start = 0u;
+    for (;; ++i) {
+        const char ch = rel[i];
+        if (ch != '\0') {
+            if (i >= 512u) {
+                return -1;
+            }
+            const unsigned char uc = (unsigned char)ch;
+            if (uc < 0x20u || uc == 0x7fu || uc == '\\') {
+                return -1;
+            }
+        }
+        if (ch == '/' || ch == '\0') {
+            const size_t seg_len = i - seg_start;
+            if (seg_len == 2u && rel[seg_start] == '.' && rel[seg_start + 1u] == '.') {
+                return -1;
+            }
+            if (seg_len > 0u && !(seg_len == 1u && rel[seg_start] == '.')) {
+                if (out) {
+                    const size_t sep = (out_len > 0u) ? 1u : 0u;
+                    if (out_len + sep + seg_len >= out_cap) {
+                        return -1;
+                    }
+                    if (sep) {
+                        out[out_len++] = '/';
+                    }
+                    memcpy(out + out_len, rel + seg_start, seg_len);
+                }
+                out_len += ((out_len > 0u && !out) ? 1u : 0u) + seg_len;
+            }
+            if (ch == '\0') {
+                break;
+            }
+            seg_start = i + 1u;
+        }
+    }
+    if (out && out_cap > 0u) {
+        out[out_len < out_cap ? out_len : (out_cap - 1u)] = '\0';
+    }
+    return (out_len > 0u) ? 1 : 0;
+}
+
+/* Validate a ZIP entry relative path before extracting into staging:
+ * tolerates harmless './' or single-dot segments when followed by a real path component,
+ * while rejecting '.', './' with no real component, any '..' traversal, leading '/', '\\',
+ * control characters, or paths >= 512 bytes. */
+static inline int zizhan_ipa_safe_zip_relpath(const char *rel) {
+    return zizhan_ipa_clean_zip_relpath(rel, NULL, 0u) == 1 ? 1 : 0;
+}
+
+static inline int zizhan_ipa_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+/* Percent-decode and sanitize an HTTP `?name=` IPA upload filename:
+ * strips directory prefixes ('/' and '\\'), rejects embedded NUL/control chars,
+ * rejects '.' / '..' / leading '.', truncates on a UTF-8 codepoint boundary,
+ * and always enforces a lowercase `.ipa` suffix (falling back to `uploaded.ipa`). */
+static inline void zizhan_ipa_sanitize_upload_name(const char *raw, size_t raw_len,
+                                                   char *out, size_t out_cap) {
+    if (!out || out_cap < 16u) {
+        return;
+    }
+    char dec[256];
+    size_t dn = 0u;
+    if (raw && raw_len > 0u) {
+        for (size_t i = 0u; i < raw_len && dn + 1u < sizeof(dec); ++i) {
+            unsigned char ch = (unsigned char)raw[i];
+            if (ch == '%' && i + 2u < raw_len) {
+                int hi = zizhan_ipa_hex_nibble(raw[i + 1u]);
+                int lo = zizhan_ipa_hex_nibble(raw[i + 2u]);
+                if (hi >= 0 && lo >= 0) {
+                    ch = (unsigned char)((hi << 4) | lo);
+                    i += 2u;
+                }
+            } else if (ch == '+') {
+                ch = ' ';
+            }
+            if (ch == '\0') {
+                dn = 0u;
+                break;
+            }
+            if (ch == '/' || ch == '\\') {
+                /* Keep only basename after any slash/backslash */
+                dn = 0u;
+                continue;
+            }
+            if (ch < 0x20u || ch == 0x7fu) {
+                ch = '_';
+            }
+            dec[dn++] = (char)ch;
+        }
+    }
+    dec[dn] = '\0';
+
+    /* Strip leading dots/spaces so '.' / '..' / hidden names cannot survive */
+    size_t start = 0u;
+    while (start < dn && (dec[start] == '.' || dec[start] == ' ')) {
+        ++start;
+    }
+    size_t stem_len = dn - start;
+    const char *stem = dec + start;
+    if (stem_len >= 4u) {
+        const char *suf = stem + stem_len - 4u;
+        if (suf[0] == '.' &&
+            (suf[1] == 'i' || suf[1] == 'I') &&
+            (suf[2] == 'p' || suf[2] == 'P') &&
+            (suf[3] == 'a' || suf[3] == 'A')) {
+            stem_len -= 4u;
+        }
+    }
+    while (stem_len > 0u && (stem[stem_len - 1u] == '.' || stem[stem_len - 1u] == ' ')) {
+        --stem_len;
+    }
+    if (stem_len == 0u) {
+        memcpy(out, "uploaded.ipa", 13u);
+        return;
+    }
+    const size_t max_stem = out_cap - 5u; /* room for ".ipa\0" */
+    if (stem_len > max_stem) {
+        stem_len = max_stem;
+        /* Avoid splitting a multi-byte UTF-8 sequence at truncation boundary */
+        while (stem_len > 0u && (((unsigned char)stem[stem_len] & 0xc0u) == 0x80u)) {
+            --stem_len;
+        }
+        if (stem_len == 0u) {
+            memcpy(out, "uploaded.ipa", 13u);
+            return;
+        }
+    }
+    memcpy(out, stem, stem_len);
+    memcpy(out + stem_len, ".ipa", 5u);
+}
+
+/* Sanitize a Security Application Group identifier (`group.*`) into a single safe
+ * directory leaf name; returns 1 on valid identifier, 0 on empty/traversal (`.`/`..`). */
+static inline int zizhan_ipa_sanitize_app_group_id(const char *gid, char *safe, size_t cap) {
+    if (!gid || gid[0] == '\0' || !safe || cap < 4u) {
+        return 0;
+    }
+    size_t j = 0u;
+    int has_non_dot = 0;
+    for (size_t i = 0u; gid[i] != '\0' && j + 1u < cap; ++i) {
+        const char c = gid[i];
+        const int alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (alnum || c == '-' || c == '_') {
+            safe[j++] = c;
+            has_non_dot = 1;
+        } else if (c == '.') {
+            safe[j++] = '.';
+        } else {
+            safe[j++] = '_';
+            has_non_dot = 1;
+        }
+    }
+    safe[j] = '\0';
+    if (j == 0u || !has_non_dot || safe[0] == '.') {
+        safe[0] = '\0';
+        return 0;
+    }
+    return 1;
 }
 
 #ifdef __cplusplus

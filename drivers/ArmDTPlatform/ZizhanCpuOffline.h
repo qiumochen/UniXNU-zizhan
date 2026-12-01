@@ -9,6 +9,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "ZizhanDailyProfile.h"
+#include "ZizhanSleepPlan.h"
 
 extern "C" {
 int zizhan_display_power_state(void);
@@ -26,21 +27,35 @@ static volatile uint32_t gSystemSleepHold;
 static void apply(bool off) {
   uint64_t t0 = 0, t1 = 0;
   absolutetime_to_nanoseconds(mach_absolute_time(), &t0);
-  char res[64]; unsigned k = 0;
+  char res[128] = "";
+  unsigned k = 0;
   for (unsigned cpu = kFirst; cpu <= kLast; ++cpu) {
     processor_t p = cpu_to_processor(int(cpu));
-    if (!p) continue;
+    if (!p) {
+      continue;
+    }
     kern_return_t r;
     if (off) {
-      if (gOffline & (1u << cpu)) continue;
+      if (gOffline & (1u << cpu)) {
+        continue;
+      }
       r = processor_exit_from_user(p);
-      if (r == KERN_SUCCESS) gOffline |= 1u << cpu;
+      if (r == KERN_SUCCESS) {
+        gOffline |= 1u << cpu;
+      }
     } else {
-      if (!(gOffline & (1u << cpu))) continue;
+      if (!(gOffline & (1u << cpu))) {
+        continue;
+      }
       r = processor_start_from_user(p);
-      if (r == KERN_SUCCESS) gOffline &= ~(1u << cpu);
+      if (r == KERN_SUCCESS) {
+        gOffline &= ~(1u << cpu);
+      }
     }
-    k += snprintf(res + k, sizeof res - k, " %u:%d", cpu, r);
+    if (k + 1u < sizeof(res)) {
+      k = zizhan_snprintf_advance(k, unsigned(sizeof(res)),
+                                  snprintf(res + k, sizeof(res) - k, " %u:%d", cpu, r));
+    }
   }
   absolutetime_to_nanoseconds(mach_absolute_time(), &t1);
   IOLog("ZIZHAN_CPU_OFFLINE: display %s -> %s cpus%s offline_mask=%x in %llu ms\n", off ? "off" : "on", off ? "exit" : "start", res,
@@ -48,15 +63,21 @@ static void apply(bool off) {
 }
 
 static void prepare_system_sleep() {
-  if (!gLock) return;
+  if (!gLock) {
+    return;
+  }
   IOLockLock(gLock);
   __atomic_store_n(&gSystemSleepHold, 1u, __ATOMIC_RELEASE);
-  if (gOffline) apply(false);
+  if (gOffline) {
+    apply(false);
+  }
   IOLockUnlock(gLock);
 }
 
 static void finish_system_wake() {
-  if (!gLock) return;
+  if (!gLock) {
+    return;
+  }
   IOLockLock(gLock);
   __atomic_store_n(&gSystemSleepHold, 0u, __ATOMIC_RELEASE);
   IOLockUnlock(gLock);

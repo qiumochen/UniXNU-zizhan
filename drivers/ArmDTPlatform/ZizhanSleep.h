@@ -60,10 +60,19 @@ void zizhan_standby_rpmh_sleep(int low);
 void pong_wifi_set_system_sleep(int asleep);
 void zizhan_mpss_set_system_sleep(int asleep);
 void zizhan_outer_panel_sleep(int asleep);
+void zizhan_outer_wake_to_clock(void);
+int zizhan_outer_clock_awake(void);
+int zizhan_outer_lid_closed(void) __attribute__((weak));
+int zizhan_slpi_hinge_closed(void) __attribute__((weak));
 int pong_battery_request_refresh(int slow);
 int pong_battery_gauge_snapshot(int32_t *charge_uah, int32_t *volt_mv, int32_t *curr_ma, uint32_t *cycles);
 int zizhan_audio_sleep_busy(void);
 int zizhan_cam_sleep_busy(void);
+int zizhan_vpu_sleep_busy(void);
+void zizhan_vpu_sleep_preempt(void);
+void zizhan_vpu_sleep_wake(void);
+int zizhan_sleep_in_progress(void);
+void pong_gpu_dcvs_wake(void);
 }
 
 namespace zizhan_sleep {
@@ -80,6 +89,7 @@ static uint32_t gAsleepCfg[ZIZHAN_SLEEP_GPIO_COUNT];
 static const uint32_t kWakeSpis[] = {ZIZHAN_SLEEP_LID_INTID};
 
 static volatile int gLidClosedAtSleep;
+static volatile int gGpio62ClosedAtSleep;
 static volatile int gWakeSource;
 static volatile uint32_t gTickCount;
 static volatile uint32_t gWdtPingsInSleep;
@@ -124,21 +134,28 @@ static void tlmmWakeIrq(void *) {
   armcpu_spi_set_awake_enable(ZIZHAN_SLEEP_LID_INTID, false);
 }
 
-static int lidClosedNow() {
-  if (!gTlmm) return 0;
+static int tlmmGpio62Closed() {
+  if (!gTlmm) { return 0; }
   return zizhan_sleep_lid_closed(tlmmRead(ZIZHAN_SLEEP_LID_GPIO, kIo));
+}
+
+static int effectiveLidClosedNow() {
+  const int gpioClosed = tlmmGpio62Closed();
+  const int outerClosed = (zizhan_outer_lid_closed && zizhan_outer_lid_closed() != 0) ? 1 : 0;
+  const int slpiClosed = (zizhan_slpi_hinge_closed && zizhan_slpi_hinge_closed() == 1) ? 1 : 0;
+  return zizhan_sleep_effective_lid_closed(gWakeSource, gpioClosed, outerClosed, slpiClosed);
 }
 
 static void boardPrepare() {
   gWakeSource = ZizhanWakeNone;
   gTickCount = 0;
-  if (!gTlmm) return;
+  if (!gTlmm) { return; }
   for (uint32_t i = 0; i < ZIZHAN_SLEEP_GPIO_COUNT; ++i) {
     gSavedCfg[i] = zizhan_sleep_pin_usable(i) ? tlmmRead(i, kIntrCfg) : 0u;
   }
   zizhan_sleep_tlmm_keep(gSavedCfg, gAsleepCfg);
-  const int closed = gLidClosedAtSleep || lidClosedNow();
-  gLidClosedAtSleep = closed;
+  const int closed = gGpio62ClosedAtSleep || tlmmGpio62Closed();
+  gGpio62ClosedAtSleep = closed;
   gAsleepCfg[ZIZHAN_SLEEP_LID_GPIO] = zizhan_sleep_lid_cfg(gSavedCfg[ZIZHAN_SLEEP_LID_GPIO], closed);
   for (uint32_t i = 0; i < ZIZHAN_SLEEP_GPIO_COUNT; ++i) {
     if (zizhan_sleep_pin_usable(i) && gAsleepCfg[i] != gSavedCfg[i]) {
@@ -151,7 +168,7 @@ static void boardPrepare() {
 
 static int boardShouldWake(uint32_t intid) {
   if (intid == ZIZHAN_SLEEP_LID_INTID && gTlmm) {
-    if (zizhan_sleep_lid_changed(tlmmRead(ZIZHAN_SLEEP_LID_GPIO, kIo), gLidClosedAtSleep)) {
+    if (zizhan_sleep_lid_changed(tlmmRead(ZIZHAN_SLEEP_LID_GPIO, kIo), gGpio62ClosedAtSleep)) {
       gWakeSource = ZizhanWakeLid;
       tlmmWrite(ZIZHAN_SLEEP_LID_GPIO, kIntrStatus, 0u);
       __asm__ volatile("dsb sy" ::: "memory");
@@ -167,7 +184,7 @@ static int boardTick() {
   const uint32_t idx = gTickCount++;
   const int deadlineSoon = pong_boot_reset::deadline_due_soon(8u) ? 1 : 0;
   const int pwr = pong_buttons_sleep_check();
-  const int lid = gTlmm ? zizhan_sleep_lid_changed(tlmmRead(ZIZHAN_SLEEP_LID_GPIO, kIo), gLidClosedAtSleep) : 0;
+  const int lid = gTlmm ? zizhan_sleep_lid_changed(tlmmRead(ZIZHAN_SLEEP_LID_GPIO, kIo), gGpio62ClosedAtSleep) : 0;
   int doPing = 0;
   const int src = zizhan_sleep_tick_plan(idx, gTickMs, deadlineSoon, pwr, lid, &doPing);
   if (doPing) {
@@ -182,7 +199,7 @@ static int boardTick() {
 }
 
 static void boardRestore() {
-  if (!gTlmm) return;
+  if (!gTlmm) { return; }
   tlmmWrite(ZIZHAN_SLEEP_LID_GPIO, kIntrStatus, 0u);
   for (uint32_t i = 0; i < ZIZHAN_SLEEP_GPIO_COUNT; ++i) {
     if (zizhan_sleep_pin_usable(i) && gAsleepCfg[i] != gSavedCfg[i]) {
@@ -208,12 +225,16 @@ static void postShortPowerKey() {
   pong_touch_post(5u, 0u, 0u, 0u);
 }
 
-static void lightDisplayAfterWake(void *, wait_result_t) {
+static void lightDisplayAfterWake(void *arg, wait_result_t) {
+  const int wakeSource = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   IOSleep(400);
-  if (zizhan_display_power_state() == 0 && !lidClosedNow()) {
+  if (zizhan_display_power_state() == 0 && !effectiveLidClosedNow()) {
     IOLog("ZIZHAN_SLEEP: lighting display after wake (source=%s)\n",
-          zizhan_sleep_wake_name(armcpu_sleep_stats.last_reason, gWakeSource));
+          zizhan_sleep_wake_name(armcpu_sleep_stats.last_reason, wakeSource));
     postShortPowerKey();
+  }
+  if (gWakeSource == wakeSource && !__atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE)) {
+    gWakeSource = ZizhanWakeNone;
   }
   thread_terminate(current_thread());
   thread_block(THREAD_CONTINUE_NULL);
@@ -223,7 +244,13 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
   switch (message) {
   case kIOMessageSystemWillSleep:
     __atomic_store_n(&gSleepInProgress, 1u, __ATOMIC_RELEASE);
-    gLidClosedAtSleep = lidClosedNow();
+    zizhan_vpu_sleep_preempt();
+    for (unsigned w = 0u; w < 120u && (zizhan_cam_sleep_busy() != 0 || zizhan_vpu_sleep_busy() != 0); ++w) {
+      IOSleep(5);
+    }
+    gWakeSource = ZizhanWakeNone;
+    gGpio62ClosedAtSleep = tlmmGpio62Closed();
+    gLidClosedAtSleep = effectiveLidClosedNow();
     gSleepEntryCntv = cntvct();
     /* Re-online any user-offlined cores so IOCPUSleepKernel cleanly puts all 7 secondary cores (1..7)
      * into REASON_SYSTEM PSCI CPU_OFF and wakes all 7 on resume. */
@@ -236,16 +263,39 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     IOLog("ZIZHAN_SLEEP: WILL_SLEEP lid=%s power_key_ready=%d wake_after=%us tick_ms=%u\n",
           gLidClosedAtSleep ? "closed" : "open", pong_buttons_ready(), gWakeAfterS, gTickMs);
     break;
+  case kIOMessageSystemWillNotSleep: {
+    const uint32_t wasSleeping = __atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE);
+    zizhan_standby_rpmh_sleep(0);
+    pong_cpu_policy_set_sleep(0);
+    pong_gpu_dcvs_wake();
+    zizhan_outer_panel_sleep(0);
+    zizhan_mpss_set_system_sleep(0);
+    pong_wifi_set_system_sleep(0);
+    zizhan_cpu_offline::finish_system_wake();
+    gWakeSource = ZizhanWakeNone;
+    const int lidNow = effectiveLidClosedNow();
+    IOLog("ZIZHAN_SLEEP: WILL_NOT_SLEEP rollback=%u lid=%s\n",
+          wasSleeping, lidNow ? "closed" : "open");
+    __atomic_store_n(&gSleepInProgress, 0u, __ATOMIC_RELEASE);
+    zizhan_vpu_sleep_wake();
+    break;
+  }
   case kIOMessageSystemWillPowerOn: {
     zizhan_standby_rpmh_sleep(0);
     pong_cpu_policy_set_sleep(0);
+    pong_gpu_dcvs_wake();
     pong_wifi_set_system_sleep(0);
     zizhan_mpss_set_system_sleep(0);
-    zizhan_outer_panel_sleep(0);
+    zizhan_vpu_sleep_wake();
+    const int lidNow = effectiveLidClosedNow() ? 1 : 0;
+    if (zizhan_sleep_wake_cover_clock(gWakeSource, lidNow)) {
+      zizhan_outer_wake_to_clock();
+    } else {
+      zizhan_outer_panel_sleep(0);
+    }
     const char *why = zizhan_sleep_wake_name(armcpu_sleep_stats.last_reason, gWakeSource);
-    const int userWake = (gWakeSource == ZizhanWakePower ||
-                          (gWakeSource == ZizhanWakeLid && !lidClosedNow()) ||
-                          (armcpu_sleep_stats.last_reason == 2u && gWakeLightDisplay)) ? 1 : 0;
+    const int userWake = zizhan_sleep_claim_user_wake(
+        gWakeSource, armcpu_sleep_stats.last_reason, lidNow, gWakeLightDisplay ? 1 : 0);
     zizhan_pmrd_claim_wake(why, userWake);
     break;
   }
@@ -253,20 +303,32 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     const uint64_t asleepMs = wallMs(armcpu_sleep_stats.asleep_ticks);
     __atomic_store_n(&gLastAsleepMs, asleepMs, __ATOMIC_RELEASE);
     zizhan_cpu_offline::finish_system_wake();
-    const char *why = zizhan_sleep_wake_name(armcpu_sleep_stats.last_reason, gWakeSource);
+    const int wakeSrc = gWakeSource;
+    const char *why = zizhan_sleep_wake_name(armcpu_sleep_stats.last_reason, wakeSrc);
     IOLog("ZIZHAN_SLEEP: WOKE source=%s intid=%u asleep_ms=%llu entries=%u ticks=%u wdt_pings=%u spurious=%u masked=%u cpu_off_fail=%u\n",
           why, armcpu_sleep_stats.last_intid, static_cast<unsigned long long>(asleepMs),
           armcpu_sleep_stats.entries, armcpu_sleep_stats.ticks, gWdtPingsInSleep,
           armcpu_sleep_stats.spurious, armcpu_sleep_stats.masked, armcpu_sleep_stats.cpu_off_failures);
     __atomic_fetch_add(&gWakeCompletedCount, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&gSleepInProgress, 0u, __ATOMIC_RELEASE);
-    const bool wantLight = (gWakeSource == ZizhanWakePower ||
-                            (gWakeSource == ZizhanWakeLid && !lidClosedNow()) ||
+    const bool closedNow = effectiveLidClosedNow() != 0;
+    const bool wantLight = !closedNow &&
+                           (wakeSrc == ZizhanWakePower ||
+                            wakeSrc == ZizhanWakeLid ||
                             (armcpu_sleep_stats.last_reason == 2u && gWakeLightDisplay && !gAbWindowS && !gCycles));
+    bool startedLight = false;
     if (wantLight) {
       thread_t th = THREAD_NULL;
-      if (kernel_thread_start(lightDisplayAfterWake, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+      if (kernel_thread_start(lightDisplayAfterWake,
+                              reinterpret_cast<void *>(static_cast<intptr_t>(wakeSrc)),
+                              &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+        startedLight = true;
+      }
     }
+    if (!startedLight) {
+      gWakeSource = ZizhanWakeNone;
+    }
+    __atomic_store_n(&gSleepInProgress, 0u, __ATOMIC_RELEASE);
     break;
   }
   default:
@@ -281,7 +343,9 @@ static bool sampleBatteryFresh(int32_t *q_uah, int32_t *v_mv, int32_t *i_ma) {
   if (pong_battery_request_refresh(0) == 0) {
     for (unsigned i = 0; i < 25; ++i) {
       IOSleep(100);
-      if (pong_battery_gauge_snapshot(q_uah, v_mv, i_ma, &cur) == 0 && cur > before) return true;
+      if (pong_battery_gauge_snapshot(q_uah, v_mv, i_ma, &cur) == 0 && cur > before) {
+        return true;
+      }
     }
   }
   return pong_battery_gauge_snapshot(q_uah, v_mv, i_ma, &cur) == 0;
@@ -289,7 +353,9 @@ static bool sampleBatteryFresh(int32_t *q_uah, int32_t *v_mv, int32_t *i_ma) {
 
 static bool waitDesktopReady() {
   for (unsigned i = 0; i < 600; ++i) {
-    if (&pong_zc_flipped_tag && __atomic_load_n(&pong_zc_flipped_tag, __ATOMIC_ACQUIRE)) return true;
+    if (&pong_zc_flipped_tag && __atomic_load_n(&pong_zc_flipped_tag, __ATOMIC_ACQUIRE)) {
+      return true;
+    }
     IOSleep(100);
   }
   return false;
@@ -486,17 +552,20 @@ static void coordinator(void *, wait_result_t) {
   for (;;) {
     IOSleep(1000);
     const int dispOff = (zizhan_display_power_state() == 0) ? 1 : 0;
-    if (!dispOff) {
+    const int coverHold = zizhan_cover_autosleep_blocked(
+        effectiveLidClosedNow(), zizhan_outer_clock_awake(), (gCycles > 0 || gAbWindowS >= 15) ? 1 : 0);
+    if (!dispOff || coverHold) {
       offSeconds = 0;
       continue;
     }
     ++offSeconds;
-    const int due = zizhan_autosleep_due(
+    const int due = zizhan_autosleep_due_vpu(
         dispOff,
         int(__atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE)),
         int(__atomic_load_n(&gHoldLegacy, __ATOMIC_ACQUIRE)),
         zizhan_audio_sleep_busy(),
         zizhan_cam_sleep_busy(),
+        zizhan_vpu_sleep_busy(),
         pong_boot_reset::deadline_due_soon(15u) ? 1 : 0,
         offSeconds,
         gAutoSleepS);
@@ -509,10 +578,10 @@ static void coordinator(void *, wait_result_t) {
 }
 
 static void start(IOService *) {
-  if (!armcpu_sleep_enabled()) return;
+  if (!armcpu_sleep_enabled()) { return; }
   if (PE_parse_boot_argn("zizhan_sleep_tick_ms", &gTickMs, sizeof(gTickMs))) {
-    if (gTickMs < 50U) gTickMs = 50U;
-    if (gTickMs > 1000U) gTickMs = 1000U;
+    if (gTickMs < 50U) { gTickMs = 50U; }
+    if (gTickMs > 1000U) { gTickMs = 1000U; }
   }
   gBoard.tick_ms = gTickMs;
   (void)PE_parse_boot_argn("zizhan_autosleep_s", &gAutoSleepS, sizeof(gAutoSleepS));
@@ -524,21 +593,27 @@ static void start(IOService *) {
   (void)PE_parse_boot_argn("zizhan_sleep_awake_s", &gAwakeBetweenS, sizeof(gAwakeBetweenS));
   (void)PE_parse_boot_argn("zizhan_sleep_ab", &gAbWindowS, sizeof(gAbWindowS));
   (void)PE_parse_boot_argn("zizhan_sleep_wake_display", &gWakeLightDisplay, sizeof(gWakeLightDisplay));
-  if (gCycles > 50) gCycles = 50;
-  if (gStartDelayS < 3) gStartDelayS = 3;
-  if (gStartDelayS > 600) gStartDelayS = 600;
-  if (gAwakeBetweenS < 3) gAwakeBetweenS = 3;
+  if (gCycles > 50) { gCycles = 50; }
+  if (gStartDelayS < 3) { gStartDelayS = 3; }
+  if (gStartDelayS > 600) { gStartDelayS = 600; }
+  if (gAwakeBetweenS < 3) { gAwakeBetweenS = 3; }
 
   IODeviceMemory *mem = IODeviceMemory::withRange(kTlmmPhys, IOByteCount(ZIZHAN_SLEEP_GPIO_COUNT) * kGpioStride);
   gTlmmMap = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-  if (mem) mem->release();
+  if (mem) { mem->release(); }
   gTlmm = gTlmmMap ? static_cast<uintptr_t>(gTlmmMap->getVirtualAddress()) : 0;
   if (!gTlmm) {
     IOLog("ZIZHAN_SLEEP: FAIL tlmm-map\n");
     return;
   }
   thread_t th = THREAD_NULL;
-  if (kernel_thread_start(coordinator, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+  if (kernel_thread_start(coordinator, nullptr, &th) == KERN_SUCCESS) {
+    thread_deallocate(th);
+  }
 }
 
 } // namespace zizhan_sleep
+
+extern "C" int zizhan_sleep_in_progress(void) {
+  return __atomic_load_n(&zizhan_sleep::gSleepInProgress, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}

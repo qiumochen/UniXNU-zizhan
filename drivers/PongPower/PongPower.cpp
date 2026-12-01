@@ -7,6 +7,7 @@
 #include "ZizhanCamStream.h"
 #include "ZizhanModemProbe.h"
 #include "ZizhanVpuProbe.h"
+#include "ZizhanVpuService.h"
 #include "ZizhanUsbProbe.h"
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
@@ -36,6 +37,8 @@ void pong_power_start_optional(void) {
  zizhan_cam_probe::start();   // default off; 1 read-only inventory, 2 attended front-camera chip id
  zizhan_cam_stream::start();  // on-demand userland AVCaptureSession streaming (idle = 0 mW)
  zizhan_vpu_probe::start();   // default off; zizhan_vpu_probe=1 read-only Iris2 VPU inventory
+ zizhan_vpu_service_start();  // default off; zizhan_vpu_service=1 on-demand Iris2 VPU service (idle = 0 mW)
+ zizhan_vpu_vt_start();       // default off; zizhan_vpu_vt=1 VideoToolbox paravirt + MiniIOSurface zero-copy
  zizhan_usb_probe::start();   // default off; zizhan_usb_probe=1 read-only DWC3 USB inventory
  unsigned enabled=0;PE_parse_boot_argn("pong_adsp",&enabled,sizeof(enabled));
  if(!enabled)return;

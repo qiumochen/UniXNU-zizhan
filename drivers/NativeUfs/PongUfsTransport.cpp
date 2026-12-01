@@ -30,6 +30,7 @@ namespace {
 #include "RootTransportLayout.h"
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
+#include "UfsRecoveryPolicy.h"
 #include "SmmuTakeover.h"
 static UfsRootDiagnostics gRootDiagnostic;
 struct UfsHost {
@@ -327,9 +328,33 @@ static void klogInit(const RootLayout &layout, uint64_t manifest4k) {
 // times out, and the ramoops stays in DRAM as before). Returns 0 when the copy and its header are on the medium.
 extern "C" int pong_klog_flush(int reason) {
   const uint64_t lba = __atomic_load_n(&gKlogLba, __ATOMIC_ACQUIRE);
-  if (!lba || !gKlogSource) return -1;
-  const bool panicking = reason == 2;
-  if (!panicking) IOLockLock(gHost.lock);
+  if (!lba || !gKlogSource || !gHost.hc || !gHost.virt) {
+    return -1;
+  }
+  const bool panicking = (reason == 2);
+  if (!panicking) {
+    if (!gHost.lock) {
+      return -1;
+    }
+    IOLockLock(gHost.lock);
+  } else if (!gHost.poisoned && gHost.ready) {
+    struct PanicDrainPort {
+      uint32_t doorbell() { return read32(gHost.hc, 0x58); }
+      uint32_t interrupt() { return read32(gHost.hc, 0x20); }
+      void ackCompletion() { hostWrite(0x20, 1u); }
+      void delay() { IODelay(2); }
+    } drainPort;
+    if (!ufsDrainInFlightForPanic(drainPort, kUfsFatalStatus, 25000u)) {
+      gHost.poisoned = true;
+      gHost.ready = false;
+    }
+  }
+  if (gHost.poisoned || !gHost.ready) {
+    if (!panicking) {
+      IOLockUnlock(gHost.lock);
+    }
+    return -1;
+  }
   IOReturn status = kIOReturnSuccess;
   uint8_t *data = gHost.virt + kDataOffset;
   for (uint64_t done = 0; done < kKlogBytes && status == kIOReturnSuccess; done += kDataMax) {
@@ -338,8 +363,10 @@ extern "C" int pong_klog_flush(int reason) {
   }
   ++gKlogFlushes;
   klogHeader(data, status == kIOReturnSuccess ? 1 : 2, uint32_t(reason), uint32_t(status));
-  IOReturn headerStatus = hostWrite4kLocked(0, lba, 1);
-  if (!panicking) IOLockUnlock(gHost.lock);
+  const IOReturn headerStatus = hostWrite4kLocked(0, lba, 1);
+  if (!panicking) {
+    IOLockUnlock(gHost.lock);
+  }
   return status == kIOReturnSuccess && headerStatus == kIOReturnSuccess ? 0 : int(status ? status : headerStatus);
 }
 
@@ -676,12 +703,15 @@ void PongUfsBlock::completeTransfer(IOMemoryDescriptor *buffer, UInt64 block, UI
   IOReturn result = kIOReturnSuccess;
   const uint64_t queued = mach_absolute_time();
   __atomic_store_n(&gIoStat[slot].since, queued, __ATOMIC_RELAXED);
+  bool poisonedAbort = false;
   IOLockLock(mutex);
   while (done < bytes) {
     const uint64_t absolute = window.baseByte + block * kRootLogicalBlock + done;
     const uint32_t inside = static_cast<uint32_t>(absolute & 4095);
     uint64_t wanted = bytes - done;
-    if (wanted > kDataMax - inside) wanted = kDataMax - inside;
+    if (wanted > kDataMax - inside) {
+      wanted = kDataMax - inside;
+    }
     uint32_t physicalBlocks = static_cast<uint32_t>((inside + wanted + 4095) / 4096);
     uint64_t available = uint64_t(physicalBlocks) * 4096 - inside;
     uint64_t take = wanted < available ? wanted : available;
@@ -694,25 +724,46 @@ void PongUfsBlock::completeTransfer(IOMemoryDescriptor *buffer, UInt64 block, UI
         break;
       }
     }
+    constexpr unsigned kMaxBlockAttempts = 3u;
     IOLockLock(gHost.lock);
     if (!gHost.ready || gHost.poisoned) {
       result = kIOReturnNotReady;
+      poisonedAbort = gHost.poisoned;
     } else {
       // Prepared storage descriptors can copy directly to/from the shared
       // payload. Keep ownership until the copy and any RMW write complete.
       // Full physical-block writes need no read of the old contents.
-      if (!write || inside || take != uint64_t(physicalBlocks) * 4096)
-        result = hostRead4kLocked(0, absolute / 4096, physicalBlocks);
-      if (result == kIOReturnSuccess && write && !hostIdle()) result = kIOReturnNotReady;
+      if (!write || inside || take != uint64_t(physicalBlocks) * 4096) {
+        for (unsigned attempt = 0u; attempt < kMaxBlockAttempts; ++attempt) {
+          result = hostRead4kLocked(0, absolute / 4096, physicalBlocks);
+          if (!ufsShouldRetryScsiBlock(result == kIOReturnSuccess, gHost.poisoned, attempt, kMaxBlockAttempts)) {
+            break;
+          }
+        }
+      }
+      if (result == kIOReturnSuccess && write && !hostIdle()) {
+        result = kIOReturnNotReady;
+      }
       if (result == kIOReturnSuccess) {
         uint8_t *data = gHost.virt + kDataOffset + inside;
         uint64_t copied = write ? buffer->readBytes(done, data, take) : buffer->writeBytes(done, data, take);
-        if (copied != take) result = kIOReturnUnderrun;
-        else if (write) result = hostWrite4kLocked(0, absolute / 4096, physicalBlocks);
+        if (copied != take) {
+          result = kIOReturnUnderrun;
+        } else if (write) {
+          for (unsigned attempt = 0u; attempt < kMaxBlockAttempts; ++attempt) {
+            result = hostWrite4kLocked(0, absolute / 4096, physicalBlocks);
+            if (!ufsShouldRetryScsiBlock(result == kIOReturnSuccess, gHost.poisoned, attempt, kMaxBlockAttempts)) {
+              break;
+            }
+          }
+        }
       }
+      poisonedAbort = gHost.poisoned;
     }
     IOLockUnlock(gHost.lock);
-    if (result != kIOReturnSuccess) break;
+    if (result != kIOReturnSuccess) {
+      break;
+    }
     done += take;
   }
   IOLockUnlock(mutex);
@@ -722,10 +773,16 @@ void PongUfsBlock::completeTransfer(IOMemoryDescriptor *buffer, UInt64 block, UI
     __atomic_store_n(&st.since, 0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&st.count, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&st.bytes, done, __ATOMIC_RELAXED);
-    if (took > st.longest) st.longest = took;
+    if (took > st.longest) {
+      st.longest = took;
+    }
   }
-  if (result != kIOReturnSuccess && result != kIOReturnNotWritable)
+  if (ufsShouldDisableTransport(result == kIOReturnSuccess,
+                                result == kIOReturnNotWritable,
+                                result == kIOReturnUnderrun,
+                                poisonedAbort)) {
     transportFailure(write ? "block write failed" : "block read failed");
+  }
   completion.action(completion.target, completion.parameter, result, done);
 }
 extern "C" bool pong_ufs_transport_start(IOService *provider) {

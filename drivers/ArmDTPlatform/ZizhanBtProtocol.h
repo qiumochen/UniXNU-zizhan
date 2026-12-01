@@ -30,6 +30,74 @@ extern "C" {
 #define ZIZHAN_GENI_MANUAL_RFR_EN (1u << 31)
 #define ZIZHAN_GENI_RFR_NOT_READY (1u << 1)
 #define ZIZHAN_GENI_MANUAL_RFR_NOT_READY (ZIZHAN_GENI_MANUAL_RFR_EN | ZIZHAN_GENI_RFR_NOT_READY)
+#define ZIZHAN_GENI_RX_STATUS_WC_MASK 0x01ffffffu
+#define ZIZHAN_GENI_RX_STATUS_LAST (1u << 31)
+#define ZIZHAN_GENI_RX_MAX_WORDS_PER_POLL 64u
+
+/* Lossless 3-byte carry-over state for SE_GENI_RX_FIFOn (0x780) 32-bit word pops:
+ * Reading 0x780 destructively pops up to 4 bytes at once; when the caller's buffer cap
+ * ends mid-word, excess valid bytes are buffered here instead of dropped from the H4 stream. */
+typedef struct {
+  uint8_t rem[3];
+  unsigned rem_len;
+  unsigned rem_at;
+} ZizhanBtRxFifo;
+
+static inline void zizhan_bt_rx_fifo_reset(ZizhanBtRxFifo *f) {
+  if (f) {
+    memset(f, 0, sizeof(*f));
+  }
+}
+
+static inline uint32_t zizhan_bt_rx_poll_words(uint32_t rx_fifo_status) {
+  const uint32_t wc = rx_fifo_status & ZIZHAN_GENI_RX_STATUS_WC_MASK;
+  return wc > ZIZHAN_GENI_RX_MAX_WORDS_PER_POLL ? ZIZHAN_GENI_RX_MAX_WORDS_PER_POLL : wc;
+}
+
+static inline unsigned zizhan_bt_rx_word_valid(uint32_t rx_fifo_status, uint32_t word_idx, uint32_t raw_wc) {
+  if (word_idx + 1u == raw_wc && (rx_fifo_status & ZIZHAN_GENI_RX_STATUS_LAST) != 0u) {
+    const unsigned v = (rx_fifo_status >> 28) & 7u;
+    if (v >= 1u && v <= 3u) {
+      return v;
+    }
+  }
+  return 4u;
+}
+
+static inline unsigned zizhan_bt_rx_fifo_drain_carry(ZizhanBtRxFifo *f, uint8_t *out, unsigned cap) {
+  unsigned n = 0u;
+  if (!f || !out) {
+    return 0u;
+  }
+  while (f->rem_at < f->rem_len && n < cap) {
+    out[n++] = f->rem[f->rem_at++];
+  }
+  if (f->rem_at >= f->rem_len) {
+    f->rem_at = 0u;
+    f->rem_len = 0u;
+  }
+  return n;
+}
+
+static inline unsigned zizhan_bt_rx_fifo_push_word(ZizhanBtRxFifo *f, uint32_t word, unsigned valid,
+                                                   uint8_t *out, unsigned cap) {
+  unsigned n = 0u;
+  if (!f || !out) {
+    return 0u;
+  }
+  if (valid > 4u) {
+    valid = 4u;
+  }
+  for (unsigned b = 0u; b < valid; ++b) {
+    const uint8_t byte = (uint8_t)(word >> (8u * b));
+    if (n < cap) {
+      out[n++] = byte;
+    } else if (f->rem_len < sizeof(f->rem)) {
+      f->rem[f->rem_len++] = byte;
+    }
+  }
+  return n;
+}
 
 typedef struct {
   int dfs_enabled;

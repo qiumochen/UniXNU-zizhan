@@ -25,6 +25,7 @@
 #include <string.h>
 #include "QcomRpmh.h"
 #include "../ArmDTPlatform/ZizhanDailyProfile.h"
+#include "../ArmDTPlatform/ZizhanSleepPlan.h"
 
 extern "C" bool pong_rpmh_vote(uint32_t address, uint32_t value);
 extern "C" int zizhan_display_power_state(void);
@@ -171,7 +172,7 @@ void learnBus() {
 }
 
 void applyBusMask(unsigned low_bits, const char *reason) {
-  char res[224];
+  char res[224] = "";
   unsigned k = 0;
   for (unsigned i = 0; i < 5; ++i) {
     Bus &b = gBus[i];
@@ -184,8 +185,10 @@ void applyBusMask(unsigned low_bits, const char *reason) {
     const uint32_t value = want_low ? kBcmMin : b.wake;
     const bool ok = pong_rpmh_vote(b.addr, value);
     if (ok) { b.is_low = want_low; }
-    k += snprintf(res + k, sizeof res - k, " %s=%08x:%d", b.name, value, ok ? 1 : 0);
-    if (k >= sizeof res) { break; }
+    if (k + 1u < sizeof(res)) {
+      k = zizhan_snprintf_advance(k, unsigned(sizeof(res)),
+                                  snprintf(res + k, sizeof(res) - k, " %s=%08x:%d", b.name, value, ok ? 1 : 0));
+    }
   }
   IOLog("ZIZHAN_STANDBY_BW: %s ->%s\n", reason, k ? res : " nothing");
 }
@@ -230,9 +233,15 @@ void worker(void *, wait_result_t) {
     IOLog("ZIZHAN_STANDBY_RPMH: FAIL command database\n");
     return;
   }
-  char cx[96] = "", mx[96] = "";
-  for (unsigned i = 0, k = 0; i < gCx.level_count; ++i) { k += snprintf(cx + k, sizeof cx - k, " %u", unsigned(gCx.levels[i])); }
-  for (unsigned i = 0, k = 0; i < gMx.level_count; ++i) { k += snprintf(mx + k, sizeof mx - k, " %u", unsigned(gMx.levels[i])); }
+  char cx[128] = "", mx[128] = "";
+  for (unsigned i = 0, k = 0; i < gCx.level_count && k + 1u < sizeof(cx); ++i) {
+    k = zizhan_snprintf_advance(k, unsigned(sizeof(cx)),
+                                snprintf(cx + k, sizeof(cx) - k, " %u", unsigned(gCx.levels[i])));
+  }
+  for (unsigned i = 0, k = 0; i < gMx.level_count && k + 1u < sizeof(mx); ++i) {
+    k = zizhan_snprintf_advance(k, unsigned(sizeof(mx)),
+                                snprintf(mx + k, sizeof(mx) - k, " %u", unsigned(gMx.levels[i])));
+  }
   IOLog("ZIZHAN_STANDBY_RPMH: RUNNING target=%u bw=%u bw_s=%u cx %05x levels%s; mx %05x levels%s\n",
         gTarget, gBw, gBwSec, gCx.address, cx, gMx.address, mx);
   if (gDump) { dump("boot"); }   // nothing in this kernel writes the SLEEP/WAKE slots, so they still hold the firmware's sets

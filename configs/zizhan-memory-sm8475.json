@@ -1,0 +1,462 @@
+{
+  "format": "zizhan-sm8475-dram-v1",
+  "compatible_format": "pong-sm8475-dram-v1",
+  "board": "zizhan",
+  "soc": "SM8475",
+  "physical_bytes": 12884901888,
+  "dram_bytes": 12634292224,
+  "address_bits_limit": 36,
+  "max_physical_address": "0x1000000000",
+  "source": "dts/zizhan.dts (zizhan 22061218C live /sys/firmware/fdt, MIUI V14.0.15.0.TLRCNXM) cross-checked with uefi-zizhan Platforms/Xiaomi/zizhanPkg/Library/MemoryMapLib/MemoryMapLib.c and BootShim/AndroidHandoff",
+  "dram": [
+    {
+      "base": "0x80000000",
+      "size": "0x6a000000"
+    },
+    {
+      "base": "0xf4600000",
+      "size": "0xba00000"
+    },
+    {
+      "base": "0x800000000",
+      "size": "0x39900000"
+    },
+    {
+      "base": "0x839f00000",
+      "size": "0x1e00000"
+    },
+    {
+      "base": "0x840000000",
+      "size": "0xc0000000"
+    },
+    {
+      "base": "0x900000000",
+      "size": "0x180000000"
+    }
+  ],
+  "physical_holes": [
+    {
+      "name": "xbl_tzapps_carveout_hole@ea000000",
+      "base": "0xea000000",
+      "size": "0xa600000",
+      "reason": "Outside memory@80000000: XBL / TrustZone TZApps XPU-isolated carveout (166 MiB)"
+    },
+    {
+      "name": "gunyah_hyp_carveout_hole1@839900000",
+      "base": "0x839900000",
+      "size": "0x600000",
+      "reason": "Outside memory@80000000: Gunyah EL2 hypervisor carveout #1 (6 MiB)"
+    },
+    {
+      "name": "gunyah_hyp_carveout_hole2@83bd00000",
+      "base": "0x83bd00000",
+      "size": "0x4300000",
+      "reason": "Outside memory@80000000: Gunyah EL2 hypervisor carveout #2 (67 MiB)"
+    }
+  ],
+  "reserved": [
+    {
+      "name": "region0@80000000",
+      "base": "0x80000000",
+      "size": "0x600000"
+    },
+    {
+      "name": "region1@80600000",
+      "base": "0x80600000",
+      "size": "0x40000"
+    },
+    {
+      "name": "region2@80800000",
+      "base": "0x80800000",
+      "size": "0x60000"
+    },
+    {
+      "name": "region3@80860000",
+      "base": "0x80860000",
+      "size": "0x20000"
+    },
+    {
+      "name": "region4@80880000",
+      "base": "0x80880000",
+      "size": "0x20000"
+    },
+    {
+      "name": "region5@808a0000",
+      "base": "0x808a0000",
+      "size": "0x40000"
+    },
+    {
+      "name": "region6@808e0000",
+      "base": "0x808e0000",
+      "size": "0x4000"
+    },
+    {
+      "name": "region7@808e4000",
+      "base": "0x808e4000",
+      "size": "0x10000"
+    },
+    {
+      "name": "region8@80900000",
+      "base": "0x80900000",
+      "size": "0x200000"
+    },
+    {
+      "name": "region9@80b00000",
+      "base": "0x80b00000",
+      "size": "0x100000"
+    },
+    {
+      "name": "region10@80c00000",
+      "base": "0x80c00000",
+      "size": "0x4600000"
+    },
+    {
+      "name": "region11@85200000",
+      "base": "0x85200000",
+      "size": "0x500000"
+    },
+    {
+      "name": "region12@85700000",
+      "base": "0x85700000",
+      "size": "0x700000"
+    },
+    {
+      "name": "region13@88000000",
+      "base": "0x88000000",
+      "size": "0x1900000"
+    },
+    {
+      "name": "region14@89900000",
+      "base": "0x89900000",
+      "size": "0x2000000"
+    },
+    {
+      "name": "region15@8b900000",
+      "base": "0x8b900000",
+      "size": "0x10000"
+    },
+    {
+      "name": "region16@8b910000",
+      "base": "0x8b910000",
+      "size": "0xa000"
+    },
+    {
+      "name": "region17@8b91a000",
+      "base": "0x8b91a000",
+      "size": "0x2000"
+    },
+    {
+      "name": "region18@8ba00000",
+      "base": "0x8ba00000",
+      "size": "0x180000"
+    },
+    {
+      "name": "region19@8bb80000",
+      "base": "0x8bb80000",
+      "size": "0x60000"
+    },
+    {
+      "name": "region20@8bbe0000",
+      "base": "0x8bbe0000",
+      "size": "0x20000"
+    },
+    {
+      "name": "region21@8bc00000",
+      "base": "0x8bc00000",
+      "size": "0x13200000"
+    },
+    {
+      "name": "region22@9ee00000",
+      "base": "0x9ee00000",
+      "size": "0x700000"
+    },
+    {
+      "name": "region23@9f500000",
+      "base": "0x9f500000",
+      "size": "0x800000"
+    },
+    {
+      "name": "region24@9fd00000",
+      "base": "0x9fd00000",
+      "size": "0x3100000"
+    },
+    {
+      "name": "region25@a6b80000",
+      "base": "0xa6b80000",
+      "size": "0x280000"
+    },
+    {
+      "name": "region26@a6e00000",
+      "base": "0xa6e00000",
+      "size": "0x40000"
+    },
+    {
+      "name": "region27@a6f00000",
+      "base": "0xa6f00000",
+      "size": "0x100000"
+    },
+    {
+      "name": "region28@a7605000",
+      "base": "0xa7605000",
+      "size": "0x8000"
+    },
+    {
+      "name": "region29@b8000000",
+      "base": "0xb8000000",
+      "size": "0x2b00000"
+    },
+    {
+      "name": "region30@e0000000",
+      "base": "0xe0000000",
+      "size": "0x600000"
+    },
+    {
+      "name": "region31@e0600000",
+      "base": "0xe0600000",
+      "size": "0x400000"
+    },
+    {
+      "name": "region32@e0a00000",
+      "base": "0xe0a00000",
+      "size": "0x100000"
+    },
+    {
+      "name": "region33@e55f3000",
+      "base": "0xe55f3000",
+      "size": "0x9000"
+    },
+    {
+      "name": "region34@e55fc000",
+      "base": "0xe55fc000",
+      "size": "0x4000"
+    },
+    {
+      "name": "region35@e5600000",
+      "base": "0xe5600000",
+      "size": "0x100000"
+    },
+    {
+      "name": "region36@e8800000",
+      "base": "0xe8800000",
+      "size": "0x100000"
+    },
+    {
+      "name": "region37@e8900000",
+      "base": "0xe8900000",
+      "size": "0x1200000"
+    },
+    {
+      "name": "region38@e9b00000",
+      "base": "0xe9b00000",
+      "size": "0x500000"
+    }
+  ],
+  "excluded": {
+    "xbl_ramdump_non_wb": {
+      "name": "XBL RAMDUMP",
+      "base": "0x80640000",
+      "size": "0x1c0000",
+      "reason": "uefi-zizhan MemoryMapLib.c marks [0x80640000, 0x80800000) as EfiConventionalMemory with UNCACHED_UNBUFFERED_XN (no EFI_MEMORY_WB)"
+    },
+    "m3_dualboot_slots": [
+      {
+        "name": "zizhan_m3_android_magic_low",
+        "base": "0x85600000",
+        "size": "0x1000",
+        "guard_base": "0x85200000",
+        "guard_size": "0x500000",
+        "reason": "M3 BootShim/AndroidHandoff low 0x5241x128 magic page (also inside region11@85200000 ramoops no-map)"
+      },
+      {
+        "name": "zizhan_m3_android_magic_high",
+        "base": "0x880000000",
+        "size": "0x1000",
+        "guard_base": "0x880000000",
+        "guard_size": "0x10000",
+        "reason": "M3 BootShim/AndroidHandoff high 0x5241x128 magic page at 0x880000000; 64 KiB guard preserves 4K EFI, 16K XNU PAGE_SIZE and 64K DarwinBoot alignment"
+      },
+      {
+        "name": "zizhan_m3_direct_record",
+        "base": "0xa75ff000",
+        "size": "0x1000",
+        "guard_base": "0xa7400000",
+        "guard_size": "0x200000",
+        "reason": "M3 BootShim PONG_DIRECT_RECORD handoff page inside UEFI FD Reserved"
+      }
+    ],
+    "uefi_firmware_and_tier3_deferred": [
+      {
+        "name": "uefi_tme_log_pad@808f4000",
+        "base": "0x808f4000",
+        "size": "0xc000",
+        "reason": "Covered by uefi-zizhan TME/UEFI Log Reserv"
+      },
+      {
+        "name": "uefi_pil_reserved_gap1@85e00000",
+        "base": "0x85e00000",
+        "size": "0x2200000",
+        "reason": "Covered by uefi-zizhan PIL Reserved (0x85200000+0x1dc00000)"
+      },
+      {
+        "name": "uefi_pil_reserved_gap2@8b91c000",
+        "base": "0x8b91c000",
+        "size": "0xe4000",
+        "reason": "Covered by uefi-zizhan PIL Reserved (0x85200000+0x1dc00000)"
+      },
+      {
+        "name": "uefi_dbi_dump_prefix@a6000000",
+        "base": "0xa6000000",
+        "size": "0xb80000",
+        "reason": "Covered by uefi-zizhan DBI Dump Reserv (0xa6000000+0xf00000)"
+      },
+      {
+        "name": "uefi_dbi_dump_suffix@a6e40000",
+        "base": "0xa6e40000",
+        "size": "0xc0000",
+        "reason": "Covered by uefi-zizhan DBI Dump Reserv (0xa6000000+0xf00000)"
+      },
+      {
+        "name": "uefi_fd_and_rtdata@a7000000",
+        "base": "0xa7000000",
+        "size": "0x605000",
+        "reason": "FD Reserved / UEFI FD / UEFI FD Reserved (PONG_DIRECT_RECORD) / Info Blk RtData / MMU PageTables + 4 KiB sub-page sliver at 0xa7600000"
+      },
+      {
+        "name": "uefi_stack_sec_sched_fv@a760d000",
+        "base": "0xa760d000",
+        "size": "0x9f3000",
+        "reason": "UEFI Stack, SEC Heap, Sched Heap, FV Region and UEFI RESV (BsData)"
+      },
+      {
+        "name": "tier3_oem_vm_and_mte_reserved@bb000000",
+        "base": "0xbb000000",
+        "size": "0x25000000",
+        "reason": "Tier 3 deferred: uefi-zizhan OEM VM (80 MiB) + MTE Reserved (512 MiB)"
+      },
+      {
+        "name": "uefi_vm_pil_gap@e0b00000",
+        "base": "0xe0b00000",
+        "size": "0x4af3000",
+        "reason": "Covered by uefi-zizhan VM PIL Reserv (0xe0000000+0x5700000)"
+      },
+      {
+        "name": "tier3_hyp_reserved_bank2@830000000",
+        "base": "0x830000000",
+        "size": "0x9900000",
+        "reason": "Tier 3 deferred: coarse uefi-zizhan HYP Reserved (0x830000000+0x10000000) over Bank 2 tail"
+      },
+      {
+        "name": "tier3_hyp_reserved_bank3@839f00000",
+        "base": "0x839f00000",
+        "size": "0x1e00000",
+        "reason": "Tier 3 deferred: coarse uefi-zizhan HYP Reserved (0x830000000+0x10000000) over Bank 3"
+      }
+    ]
+  },
+  "baseline_9728m": [
+    {
+      "base": "0x800000000",
+      "size": "0x30000000",
+      "note": "Bank 2 WB Conv prefix (768 MiB) below UEFI HYP Reserved"
+    },
+    {
+      "base": "0x840000000",
+      "size": "0x40000000",
+      "note": "Bank 4 WB Conv prefix (1024 MiB) below M3 high magic guard [0x880000000, 0x880010000)"
+    },
+    {
+      "base": "0x880010000",
+      "size": "0x7fff0000",
+      "note": "Bank 4 WB Conv remainder (2047.9375 MiB) above M3 64 KiB guard at 0x880000000"
+    },
+    {
+      "base": "0x900000000",
+      "size": "0x170000000",
+      "note": "Bank 5 WB Conv body (5888 MiB) up to legacy 256 MiB ClaimPongRam firmware pool at 0xa70000000"
+    }
+  ],
+  "tier1_high_reclaim": [
+    {
+      "base": "0xa70000000",
+      "size": "0x10000000",
+      "reclaim_mib_vs_fastboot_9728m": 256,
+      "reclaim_mib_vs_m3_9632m": 352,
+      "m3_allocate_high_reclaim_window": {
+        "base": "0xa6a000000",
+        "size": "0x16000000"
+      },
+      "note": "Bank 5 top 256 MiB WB Conv [0xa_7000_0000, 0xa_8000_0000) held back by legacy pre-ExitBootServices ClaimPongRam (+352 MiB net vs M3 9632 MiB when 96 MiB AllocateHigh PONGFAT copy is released)"
+    }
+  ],
+  "tier2_low_candidates": [
+    {
+      "base": "0xa2e00000",
+      "size": "0x3200000",
+      "requires_efi_memory_wb": true,
+      "note": "50 MiB WB Conv between region24@9fd00000 (ADSP) and UEFI DBI Dump (0xa6000000)"
+    },
+    {
+      "base": "0xa8000000",
+      "size": "0x10000000",
+      "requires_efi_memory_wb": true,
+      "note": "256 MiB WB Conv between UEFI RESV end and region29@b8000000 (cont_splash); ~128 MiB net after DarwinBoot24 128 MiB pong-panel-pool and 64 KiB pong-audio-dma reservations"
+    },
+    {
+      "base": "0xbab00000",
+      "size": "0x500000",
+      "requires_efi_memory_wb": true,
+      "note": "5 MiB WB Conv between region29@b8000000 (cont_splash) and UEFI OEM VM (0xbb000000)"
+    },
+    {
+      "base": "0xe5700000",
+      "size": "0x3100000",
+      "requires_efi_memory_wb": true,
+      "note": "49 MiB WB Conv between UEFI VM PIL / region35@e5600000 and region36@e8800000 (TZ STATS)"
+    },
+    {
+      "base": "0xf4600000",
+      "size": "0xba00000",
+      "requires_efi_memory_wb": true,
+      "note": "186 MiB Bank 1 WB Conv (contains UEFI DXE Heap 0xf8000000+0x7c00000; ~126-151 MiB net after ExitBootServices excludes BootServices*/RuntimeServices*)"
+    }
+  ],
+  "allocatable": [
+    {
+      "base": "0xa2e00000",
+      "size": "0x3200000"
+    },
+    {
+      "base": "0xa8000000",
+      "size": "0x10000000"
+    },
+    {
+      "base": "0xbab00000",
+      "size": "0x500000"
+    },
+    {
+      "base": "0xe5700000",
+      "size": "0x3100000"
+    },
+    {
+      "base": "0xf4600000",
+      "size": "0xba00000"
+    },
+    {
+      "base": "0x800000000",
+      "size": "0x30000000"
+    },
+    {
+      "base": "0x840000000",
+      "size": "0x40000000"
+    },
+    {
+      "base": "0x880010000",
+      "size": "0x7fff0000"
+    },
+    {
+      "base": "0x900000000",
+      "size": "0x180000000"
+    }
+  ],
+  "policy": "Intersect with final ExitBootServices EfiConventionalMemory descriptors carrying EFI_MEMORY_WB; exclude GOP framebuffer, pong-panel-pool, pong-audio-dma, XBL RAMDUMP [0x80640000, 0x80800000), M3 magic slots (0x85600000, 0x880000000, 0xa75ff000) and all 39 no-map regions; expand BOOTSTRAP_TABLE_SIZE before enabling <4 GiB Tier 2 banks"
+}

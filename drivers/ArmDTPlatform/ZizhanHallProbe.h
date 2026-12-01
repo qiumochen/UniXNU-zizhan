@@ -21,9 +21,14 @@ extern "C" volatile uint32_t pong_zc_flipped_tag __attribute__((weak));
 extern "C" void pong_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 extern "C" void zizhan_outer_fold_show(int closed) __attribute__((weak));
 extern "C" uint32_t zizhan_outer_fold_mode(void) __attribute__((weak));
+extern "C" int zizhan_outer_direct_desktop(void) __attribute__((weak));
 extern "C" int zizhan_slpi_hinge_closed(void);
 
 namespace zizhan_hall {
+static volatile int32_t gHallOverride = -1;     /* -1 = hardware auto, 0 = forced open, 1 = forced closed */
+static volatile int32_t gLastStableClosed = -1; /* -1 = unknown, 0 = open, 1 = closed */
+static volatile uint32_t gFollowActive = 0;     /* 1 while follow-mode worker actively polls & unmutes on unfold */
+
 struct Inputs {
   uint64_t tlmm_base;
   uint32_t tlmm_bytes;
@@ -152,21 +157,38 @@ static void worker(void *arg, wait_result_t) {
       }
       asserted = sim;
     }
+    const int32_t ovr = __atomic_load_n(&gHallOverride, __ATOMIC_ACQUIRE);
+    if (ovr == 0 || ovr == 1) {
+      asserted = (ovr == 1);
+    }
     const auto update = sample(state, asserted, when, debounce_ns);
     ++reads;
     if (update.event == Event::Baseline || update.event == Event::Transition) {
       baseline = true;
-      if (update.event == Event::Transition) ++changes;
-      if (reports++ < 64) IOLog("ZIZHAN_HALL: %s raw=0x%x level=%s asserted=%u at_ns=%llu\n",
-            update.event == Event::Baseline ? "BASELINE" : "TRANSITION",
-            raw, rawName(high), update.stable ? 1u : 0u,
-            static_cast<unsigned long long>(when));
+      __atomic_store_n(&gLastStableClosed, update.stable ? 1 : 0, __ATOMIC_RELEASE);
+      if (config.follow) {
+        __atomic_store_n(&gFollowActive, 1u, __ATOMIC_RELEASE);
+      }
+      if (update.event == Event::Transition) { ++changes; }
+      if (reports++ < 64) {
+        IOLog("ZIZHAN_HALL: %s raw=0x%x level=%s asserted=%u at_ns=%llu\n",
+              update.event == Event::Baseline ? "BASELINE" : "TRANSITION",
+              raw, rawName(high), update.stable ? 1u : 0u,
+              static_cast<unsigned long long>(when));
+      }
+      if (config.follow && update.event == Event::Baseline && update.stable && zizhan_outer_fold_show) {
+        /* Cold boot with lid already closed: enter Cover Clock immediately instead of waiting 30s. */
+        zizhan_outer_fold_show(1);
+        outer_refresh_ns = when;
+      }
       if (config.follow && update.event == Event::Transition) {
         const int display = zizhan_display_power_state ? zizhan_display_power_state() : -1;
         const bool desktop = &pong_zc_flipped_tag && __atomic_load_n(&pong_zc_flipped_tag, __ATOMIC_ACQUIRE);
         const uint32_t outer_mode = zizhan_outer_fold_mode ? zizhan_outer_fold_mode() : 1u;
         const uint64_t now_ms = when / 1000000ULL;
-        if (desktop && outer_mode == 2u) {
+        const bool direct_desk = zizhan_outer_direct_desktop ? (zizhan_outer_direct_desktop() != 0) : false;
+        (void)outer_mode;
+        if (desktop && direct_desk) {
           if (update.stable) {
             if (pong_scanout_set_cover_redirect) {
               pong_scanout_set_cover_redirect(1);
@@ -205,8 +227,9 @@ static void worker(void *arg, wait_result_t) {
             }
           }
         } else {
-          if (!update.stable && desktop) {
-            /* If the user double-tapped from Cover Clock into Cover Desktop while folded, unmute the inner OLED first. */
+          if (!update.stable) {
+            /* Always unmute the inner OLED and clear cover scanout redirect on unfold, even if
+             * unfolded from folded cold-boot Baseline before the first zero-copy desktop frame. */
             if (zizhan_outer_fold_show) {
               zizhan_outer_fold_show(0);
               outer_refresh_ns = when;
@@ -223,8 +246,8 @@ static void worker(void *arg, wait_result_t) {
                                       : zizhan_lid::Action::None;
           IOLog("ZIZHAN_LID: %s lid=%s display=%d desktop=%u presses=%u skips=%u\n", zizhan_lid::name(action),
                 update.stable ? "closed" : "open", eff_display, desktop ? 1u : 0u, presses, skips);
-          if ((update.stable || !desktop) && zizhan_outer_fold_show) {
-            zizhan_outer_fold_show(update.stable ? 1 : 0);
+          if (update.stable && zizhan_outer_fold_show) {
+            zizhan_outer_fold_show(1);
             outer_refresh_ns = when;
           }
           if (action == zizhan_lid::Action::PressSleep || action == zizhan_lid::Action::PressWake) {
@@ -246,6 +269,7 @@ static void worker(void *arg, wait_result_t) {
     }
     IOSleep(config.follow ? 20 : 5);
   }
+  __atomic_store_n(&gFollowActive, 0u, __ATOMIC_RELEASE);
 
   IOLog("ZIZHAN_HALL: %s baseline=%u transitions=%u reads=%u readonly=1 fold_qualified=0 finished=1\n",
         prerequisite_failed ? "SKIP" : baseline ? "PASS observer" : "FAIL observer", baseline ? 1u : 0u,
@@ -299,3 +323,17 @@ static void start(IOService *platform) {
   thread_deallocate(thread);
 }
 } // namespace zizhan_hall
+
+extern "C" void zizhan_hall_set_override(int32_t mode) {
+  if (mode < -1 || mode > 1) { mode = -1; }
+  __atomic_store_n(&zizhan_hall::gHallOverride, mode, __ATOMIC_RELEASE);
+}
+
+extern "C" void zizhan_hall_get_state(int32_t *closed_out, int32_t *override_out) {
+  if (closed_out) { *closed_out = __atomic_load_n(&zizhan_hall::gLastStableClosed, __ATOMIC_ACQUIRE); }
+  if (override_out) { *override_out = __atomic_load_n(&zizhan_hall::gHallOverride, __ATOMIC_ACQUIRE); }
+}
+
+extern "C" int zizhan_hall_follow_active(void) {
+  return __atomic_load_n(&zizhan_hall::gFollowActive, __ATOMIC_ACQUIRE) ? 1 : 0;
+}

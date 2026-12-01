@@ -35,7 +35,7 @@ def main():
  framework=a.tree/'.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
  env=dict(os.environ,DEVELOPER_DIR=str(pong_paths.developer_dir()))
  sdk=subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],env=env,text=True).strip()
- flags=['-target','arm64-apple-ios18.0','-isysroot',sdk,'-mkernel','-ffreestanding','-fno-builtin','-fno-stack-protector','-mgeneral-regs-only','-fblocks','-O2','-DKERNEL=1','-DKERNEL_PRIVATE=1','-DXNU_KERNEL_PRIVATE=1','-DARM64_BOARD_CONFIG_PONG=1','-I'+str(framework/'PrivateHeaders'),'-I'+str(framework/'Headers'),'-I'+str(ROOT/'drivers/PongPower'),'-I'+str(out),'-I'+str(pong_paths.sheng_root()/'package'),'-Wno-deprecated-declarations']
+ flags=['-target','arm64-apple-ios18.0','-isysroot',sdk,'-mkernel','-ffreestanding','-fno-builtin','-fno-stack-protector','-mgeneral-regs-only','-fblocks','-O2','-DKERNEL=1','-DKERNEL_PRIVATE=1','-DXNU_KERNEL_PRIVATE=1','-DARM64_BOARD_CONFIG_PONG=1','-I'+str(pong_paths.xnu_work(a.tree)/'iokit/Kernel'),'-I'+str(framework/'PrivateHeaders'),'-I'+str(framework/'Headers'),'-I'+str(ROOT/'drivers/PongPower'),'-I'+str(out),'-I'+str(pong_paths.sheng_root()/'package'),'-Wno-deprecated-declarations']
  flags+=['-DXNU_PONG_ADRENO_PLATFORM='+str(int(os.environ.get('XNU_PONG_ADRENO_PLATFORM')=='1'))]
  container=pong_paths.audio_inputs()/'tfa98xx.cnt'
  if container.is_file():
@@ -47,7 +47,7 @@ def main():
    '// no tfa98xx.cnt: not a Pong board, audio is not started\n'
    'static constexpr PongAmpField kPongAmp0[]={{0,0}};\nstatic constexpr PongAmpField kPongAmp1[]={{0,0}};\n')
  objects=[]
- for name in ('QcomSmem.c','QcomSmp2p.c','QcomGlink.c','QcomMdt.c','QcomQmp.c','ZizhanSlpiPower.c','ZizhanCmdDb.cpp','ZizhanStandbyRpmh.cpp','ShengBattmgr.c','ShengGpr.c','ShengAudioReach.c','GeniI2c.c','ZizhanCs35l41.c','ZizhanSe15.cpp','ZizhanSe15Prepare.cpp','ZizhanMpss.cpp','ZizhanSlpi.cpp','ZizhanMicCodec.cpp','ZizhanAudioPrm.cpp','ZizhanAudioDmaMap.cpp','ZizhanAudioZero.cpp','ZizhanAudioTone.cpp','ZizhanAudioTone48.cpp','ZizhanAudioBatch.c','PongFirmware.c','ZizhanIpcc.cpp','PongAdsp.cpp','PongBattery.cpp','PongAudio.cpp','PongAudioService.cpp','ZizhanAudioService.cpp','PongPower.cpp','PongBacklight.cpp'):
+ for name in ('QcomSmem.c','QcomSmp2p.c','QcomGlink.c','QcomMdt.c','QcomQmp.c','ZizhanSlpiPower.c','ZizhanCmdDb.cpp','ZizhanStandbyRpmh.cpp','ShengBattmgr.c','ShengGpr.c','ShengAudioReach.c','GeniI2c.c','ZizhanCs35l41.c','ZizhanSe15.cpp','ZizhanSe15Prepare.cpp','ZizhanMpss.cpp','ZizhanSlpi.cpp','ZizhanMicCodec.cpp','ZizhanAudioPrm.cpp','ZizhanAudioDmaMap.cpp','ZizhanAudioZero.cpp','ZizhanAudioTone.cpp','ZizhanAudioTone48.cpp','ZizhanAudioBatch.c','PongFirmware.c','ZizhanIpcc.cpp','PongAdsp.cpp','PongBattery.cpp','PongAudio.cpp','PongAudioService.cpp','ZizhanAudioService.cpp','ZizhanVpuService.cpp','ZizhanVtParavirt.cpp','PongPower.cpp','PongBacklight.cpp'):
   source=ROOT/'drivers/PongPower'/name;obj=out/(source.stem+'.o');cpp=source.suffix=='.cpp'
   cmd=['xcrun','clang++' if cpp else 'clang',*flags,*(['-std=gnu++17','-fno-exceptions','-fno-rtti'] if cpp else []),'-c',str(source),'-o',str(obj)]
   r=subprocess.run(cmd,env=env,capture_output=True,text=True);(out/(source.stem+'.log')).write_text(r.stdout+r.stderr)
@@ -55,12 +55,14 @@ def main():
   if name=='PongBattery.cpp':obj=late_init(obj,name,'PongBatteryStaticInit')
   if name=='PongAudioService.cpp':obj=late_init(obj,name,'PongAudioServiceStaticInit')
   if name=='ZizhanAudioService.cpp':obj=late_init(obj,name,'ZizhanAudioServiceStaticInit')
+  if name=='ZizhanVpuService.cpp':obj=late_init(obj,name,'ZizhanVpuServiceStaticInit')
+  if name=='ZizhanVtParavirt.cpp':obj=late_init(obj,name,'ZizhanVtParavirtStaticInit')
   if name=='PongBacklight.cpp':obj=late_init(obj,name,'PongBacklightStaticInit')
   objects.append(obj)
  # Full builds get these shared native4K implementations from Adreno.
- # Reduced builds must link the same implementations for optional audio.
+ # Reduced builds must link the same implementations for optional audio/VPU.
  if os.environ.get('XNU_PONG_ADRENO_PLATFORM')!='1':
-  for name in ('ArmSmmu4K','ArmSmmu4KContext','ArmSmmu4KProgram','ArmSmmu4KAudit'):
+  for name in ('ArmSmmu4K','ArmSmmu4KContext','ArmSmmu4KProgram','ArmSmmu4KAudit','ArmSmmu4KLive'):
    source=ROOT/'drivers/PongAdreno/ArmSmmu4K'/(name+'.c');obj=out/(name+'.o')
    cmd=['xcrun','clang',*flags,'-c',str(source),'-o',str(obj)]
    r=subprocess.run(cmd,env=env,capture_output=True,text=True);(out/(name+'.log')).write_text(r.stdout+r.stderr)

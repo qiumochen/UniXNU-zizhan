@@ -17,6 +17,7 @@
 #include "PongAdrenoSmmu.h"
 #include "PongAdrenoRegisters.h"
 #include "PongAdrenoCp.h"
+#include "ZizhanGpuDcvs.h"
 
 extern "C" const uint8_t PongAdrenoGmuFirmware[];
 extern "C" const size_t PongAdrenoGmuFirmwareBytes;
@@ -423,6 +424,8 @@ extern "C" void pong_fence_report_if_changed(void) __attribute__((weak));
 #define GEN7_CP_RB_RPTR 0x806u   /* PongAdrenoCpProfile.h */
 #define GEN7_CP_RB_WPTR 0x807u
 #endif
+static volatile uint32_t gDcvsWake = 0;
+static volatile uint32_t gDcvsZeroBus = 0;
 static unsigned dcvsMHz(unsigned level) {return PongAdrenoPowerLevels[13-level].hz/1000000;}
 static void dcvs(void *,wait_result_t)
 {
@@ -442,17 +445,18 @@ static void dcvs(void *,wait_result_t)
     unsigned offLevel=1,sleepZeroBus=1;
     (void)PE_parse_boot_argn("pong_gpu_off_level",&offLevel,sizeof(offLevel));
     (void)PE_parse_boot_argn("zizhan_gpu_sleep_bus",&sleepZeroBus,sizeof(sleepZeroBus));
-    if(bootTop<1 || bootTop>13)bootTop=13;
-    if(bootFloor<1)bootFloor=1;
-    if(bootFloor>bootTop)bootFloor=bootTop;
+    if(bootTop<1 || bootTop>13) {bootTop=13;}
+    if(bootFloor<1) {bootFloor=1;}
+    if(bootFloor>bootTop) {bootFloor=bootTop;}
     unsigned top=bootTop,floor=bootFloor;
-    auto levelFor=[&](uint64_t mhz){unsigned l=1;while(l<top && dcvsMHz(l)<mhz)++l;return l;};
-    auto done=[]{thread_terminate(current_thread());thread_block(THREAD_CONTINUE_NULL);};
+    auto levelFor=[&](uint64_t mhz){unsigned l=1;while(l<top && dcvsMHz(l)<mhz){++l;}return l;};
+    auto done=[]{__atomic_store_n(&gDcvsZeroBus,0u,__ATOMIC_RELEASE);thread_terminate(current_thread());thread_block(THREAD_CONTINUE_NULL);};
     if(PongAdrenoGmuEnableBusyCounter(&gmu)) {record("SKIP DCVS busy counter",1);done();return;}
     uint64_t lastBusy=0;
     if(PongAdrenoGmuBusyTicks(&gmu,&lastBusy)) {record("SKIP DCVS busy read",1);done();return;}
     unsigned cur=pong_adreno_start_level<1 || pong_adreno_start_level>13?9:pong_adreno_start_level;
     unsigned curBus=PongAdrenoPowerLevels[13-cur].bus;
+    __atomic_store_n(&gDcvsZeroBus,curBus==0u?1u:0u,__ATOMIC_RELEASE);
     const uint64_t first=lastBusy;
     uint64_t lastT=mach_absolute_time(),idleSince=lastT,runNs=0,winBusy=0,winNs=0,atLevel[14]={};
     uint64_t boostAbs=0,wakeAbs=0,touchEnd=0,wakeEnd=0;
@@ -463,7 +467,16 @@ static void dcvs(void *,wait_result_t)
     bool idle=false,moved=false,inOffState=false;
     record("DCVS started (sheng governor)",0,(uint64_t(floor)<<32)|top,cur);
     for(;;) {
-        IOSleep((inOffState && idle && cur==floor && (!sleepZeroBus || curBus==0u)) ? 64 : 16);
+        const unsigned waitMs=zizhan_gpu_dcvs_sleep_ms(inOffState?1:0,idle?1:0,cur,floor,sleepZeroBus,curBus);
+        if(!__atomic_exchange_n(&gDcvsWake,0u,__ATOMIC_ACQ_REL)) {
+            assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gDcvsWake)),
+                                THREAD_UNINT,waitMs,kMillisecondScale);
+            if(__atomic_load_n(&gDcvsWake,__ATOMIC_ACQUIRE)!=0u) {
+                thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gDcvsWake)));
+            }
+            thread_block(THREAD_CONTINUE_NULL);
+            __atomic_store_n(&gDcvsWake,0u,__ATOMIC_RELEASE);
+        }
         const unsigned thermal=(&pong_gpu_thermal_level)?
             __atomic_load_n(&pong_gpu_thermal_level,__ATOMIC_ACQUIRE):0;
         const unsigned thermalTop=thermal>12u?1u:13u-thermal;
@@ -510,7 +523,11 @@ static void dcvs(void *,wait_result_t)
         moved=moved || busy!=first;
         if(!moved)continue;
         winBusy+=busyNs;winNs+=ns;atLevel[cur]+=ns;
-        const bool active=busyNs>0 || rd(windows[PongGpuCore],GEN7_CP_RB_RPTR*4)!=rd(windows[PongGpuCore],GEN7_CP_RB_WPTR*4);
+        uint32_t fSub=0,fRet=0;
+        const int hasFences=pong_gpu_fences(&fSub,&fRet);
+        const uint32_t rptr=rd(windows[PongGpuCore],GEN7_CP_RB_RPTR*4);
+        const uint32_t wptr=rd(windows[PongGpuCore],GEN7_CP_RB_WPTR*4);
+        const bool active=zizhan_gpu_dcvs_is_active(busyNs,rptr,wptr,hasFences,fSub,fRet)!=0;
         const uint64_t need=busyNs*dcvsMHz(cur)*2/ns;
         runNs=busyNs*100>=ns*95?runNs+ns:0;
         unsigned want=cur;
@@ -542,16 +559,22 @@ static void dcvs(void *,wait_result_t)
             const unsigned wake=levelFor(wakeMhz?wakeMhz:(dcvsMHz(cur)*2>578?dcvsMHz(cur)*2:578));
             if(want<wake)want=wake;
         }
-        if(want<floor)want=floor;
-        if(want>top)want=top;
-        const unsigned wantBus=(inOffState && sleepZeroBus && busyNs*20<=ns && want==floor)?0u:PongAdrenoPowerLevels[13-want].bus;
+        if(want<floor) {want=floor;}
+        if(want>top) {want=top;}
+        const unsigned wantBus=zizhan_gpu_dcvs_want_bus(
+            inOffState?1:0,sleepZeroBus,active?1:0,busyNs,ns,want,floor,PongAdrenoPowerLevels[13-want].bus);
         if(want!=cur || wantBus!=curBus) {
             uint32_t error=0;
             if(!PongAdrenoGmuSetLevel(&gmu,want,wantBus,&error)) {
-                if((curBus==0u)!=(wantBus==0u))IOLog("PONG GPU DCVS: ddr bus index %u -> %u (level %u)\n",curBus,wantBus,want);
+                if((curBus==0u)!=(wantBus==0u)) {
+                    IOLog("PONG GPU DCVS: ddr bus index %u -> %u (level %u)\n",curBus,wantBus,want);
+                }
                 hold=want>cur;cur=want;curBus=wantBus;++changes;
+                __atomic_store_n(&gDcvsZeroBus,curBus==0u?1u:0u,__ATOMIC_RELEASE);
+            } else if(++failed>=8) {
+                record("STOP DCVS: votes refused",error,want,cur);
+                break;
             }
-            else if(++failed>=8) {record("STOP DCVS: votes refused",error,want,cur);break;}
             down=0;
         }
         if(winNs>=10000000000ull) {
@@ -594,6 +617,17 @@ static void worker(void *parameter,wait_result_t result)
     thread_terminate(current_thread());
     thread_block(THREAD_CONTINUE_NULL);
 }
+}
+extern "C" void pong_gpu_dcvs_wake(void)
+{
+    __atomic_store_n(&gDcvsWake,1u,__ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gDcvsWake)));
+}
+extern "C" void pong_gpu_dcvs_on_submit(void)
+{
+    if(__atomic_load_n(&gDcvsZeroBus,__ATOMIC_ACQUIRE)!=0u) {
+        pong_gpu_dcvs_wake();
+    }
 }
 extern "C" void pong_adreno_start_optional(void)
 {

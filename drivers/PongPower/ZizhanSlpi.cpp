@@ -274,13 +274,25 @@ bool pbNext(PbIn &in, uint32_t &field, uint32_t &wire, uint64_t &val, const uint
 }
 
 void snsSend(uint64_t lo, uint64_t hi, uint32_t msgId, const uint8_t *msg, uint32_t msgLen, const char *what) {
-  if (gSnsNode == 0xffffffffu) return;
-  Pb uid = {}, cfg = {}, body = {}, req = {};
+  if (gSnsNode == 0xffffffffu) {
+    return;
+  }
+  /* Single-worker static scratch buffers keep >1.6 KiB of Pb frames off the zizhan_slpi kernel stack. */
+  static Pb uid, cfg, body, req;
+  uid.n = 0; uid.bad = false;
+  cfg.n = 0; cfg.bad = false;
+  body.n = 0; body.bad = false;
+  req.n = 0; req.bad = false;
   pbF64(uid, 1, lo); pbF64(uid, 2, hi);
   pbVarField(cfg, 1, 1); pbVarField(cfg, 2, 0);              // processor APSS, suspend mode wakeup
-  if (msgLen) pbBytes(body, 2, msg, msgLen);
+  if (msgLen) {
+    pbBytes(body, 2, msg, msgLen);
+  }
   pbBytes(req, 1, uid.b, uid.n); pbF32(req, 2, msgId); pbBytes(req, 3, cfg.b, cfg.n); pbBytes(req, 4, body.b, body.n);
-  if (req.bad) { IOLog("ZIZHAN_SLPI: sns request too large (%s)\n", what); return; }
+  if (req.bad) {
+    IOLog("ZIZHAN_SLPI: sns request too large (%s)\n", what);
+    return;
+  }
   static uint8_t q[7 + 3 + 2 + sizeof req.b + 4];
   uint32_t o = 7;
   q[o++] = 0x01; const uint16_t tl = uint16_t(2 + req.n); q[o++] = uint8_t(tl); q[o++] = uint8_t(tl >> 8);
@@ -441,6 +453,13 @@ void snsEvent(const uint8_t *d, uint32_t n) {
             static const int32_t held[4][3] = {{0, 9807, 0}, {9807, 0, 0}, {0, -9807, 0}, {-9807, 0, 0}};
             const unsigned phase = unsigned(nowMs() / 1000 / testS) % 4;
             zizhan_slpi_sensors::rotate_imu_axes(held[phase][0], held[phase][1], held[phase][2], gImuRot, v);
+          } else if (zizhan_outer_lid_closed && zizhan_outer_lid_closed() != 0) {
+            /* OUTER-04: Outer 1080x2520 cover scanout is natively upright portrait (wori=1). Force upright
+             * portrait gravity (0, +9807, 0 -> HID y=-1g -> UIInterfaceOrientationPortrait=1) while folded;
+             * unfolding immediately restores live gImuRot 4-way gravity auto-rotation on the 8.02" inner panel. */
+            v[0] = 0;
+            v[1] = 9807;
+            v[2] = 0;
           }
           zizhan_sensor_post(16, v[0], v[1], v[2]);
         }
@@ -461,7 +480,9 @@ void snsEvent(const uint8_t *d, uint32_t n) {
         if (gSlpiMode == 4) {
           (void)zizhan_sensors_device_ready();
           zizhan_sensor_post(17, lux_m, raw_m, accuracy);
-          if (gAlsAutoBright == 1u) {
+          if (gAlsAutoBright == 1u &&
+              (!zizhan_outer_lid_closed || zizhan_outer_lid_closed() == 0) &&
+              (!zizhan_display_power_state || zizhan_display_power_state() == 1)) {
             uint32_t cur_bl = 0, target_bl = 0;
             if (pong_backlight_level(&cur_bl) == 0 &&
                 zizhan_slpi_sensors::step_autobright(gAutoBright, lux_m, cur_bl, nowMs(), &target_bl)) {
@@ -913,6 +934,9 @@ void fsSetup() {
     if (copy) {
       memcpy(copy, blob->getBytesNoCopy(), n);
       ok = zizhan_slpi_std::mountSeed(gFs, copy, n, &gSeedFiles);
+      if (!ok) {
+        IOFree(copy, n);
+      }
     }
   }
   if (chosen) chosen->release();

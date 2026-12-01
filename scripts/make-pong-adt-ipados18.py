@@ -18,6 +18,7 @@ import time
 import importlib.util
 
 from pong_adt_contract import audit_adt
+from zizhan_memory_profile import encode_memory_profile_chosen, normalize_memory_profile
 from zizhan_tsens_inputs import encode as encode_tsens
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,6 +159,8 @@ def main():
                         help='opt-in experiment: /arm-io/bluetooth with this locally administered local-mac-address (aa:bb:..)')
     parser.add_argument('--chosen-blob',action='append',default=[],metavar='NAME=PATH',
                         help='private RAM-only /chosen/NAME data (zizhan-bt-* or zizhan-boot-args, <=256 KiB), e.g. BT firmware for a probe')
+    parser.add_argument('--memory-profile', type=normalize_memory_profile, default='baseline',
+                        help='memory allocation profile: baseline (default, 9728 MiB Pong table) or zizhan-tier1 (+256 MiB high WB reclaim with M3 guards)')
     parser.add_argument('--skip-image-verification', action='store_true',
                         help='emit the DT without an additional output audit')
     args = parser.parse_args()
@@ -219,9 +222,7 @@ def main():
         # zizhan: DarwinBoot24 fills {pa, bytes} of a 48 MiB panel pool below 4 GiB (PANEL_POOL_PAGES) for the DPU flip path.
         ('pong-panel-pool', bytes(16)),
         ('darwinboot-memory-ranges', bytes(32 + 64 * 16)),
-        ('pong-allocatable-ram', b''.join(
-            struct.pack('<QQ', int(bank['base'], 0), int(bank['size'], 0))
-            for bank in json.loads((ROOT / 'configs/pong-memory-sm8475.json').read_text())['allocatable'])),
+        *encode_memory_profile_chosen(args.memory_profile, ROOT),
         ('display-rotation', struct.pack('<I', 0)),
         # Host UTC sampled for this temporary development boot. The platform
         # expert advances this software clock using the native arch timer.
@@ -280,10 +281,12 @@ def main():
         name,_,path=spec.partition('=')
         # zizhan-boot-args: boot-args beyond DarwinBoot's 1024-byte command line (XNU patch 0035, pexpert/arm/pe_bootargs.c)
         # zizhan-sensors-fs: the sensor DSP's apps_std files (tools/zizhan/mac/sensors-fs-pack.py, drivers/PongPower/ZizhanSlpiStd.h)
-        if not (name.startswith('zizhan-bt-') or name in ('zizhan-boot-args','zizhan-sensors-fs')) or not path:
-            parser.error('--chosen-blob needs zizhan-bt-NAME=PATH, zizhan-boot-args=PATH or zizhan-sensors-fs=PATH')
+        # zizhan-dbg-token: private LAN debug bearer token (XNU patch 0049, never exposed in kern.bootargs/IOLog)
+        if not (name.startswith('zizhan-bt-') or name in ('zizhan-boot-args','zizhan-sensors-fs','zizhan-dbg-token')) or not path:
+            parser.error('--chosen-blob needs zizhan-bt-NAME=PATH, zizhan-boot-args=PATH, zizhan-sensors-fs=PATH or zizhan-dbg-token=PATH')
         data=Path(path).read_bytes()
-        if not data or len(data)>(1024*1024 if name=='zizhan-sensors-fs' else 256*1024):parser.error('--chosen-blob size out of range: '+name)
+        max_blob = 1024*1024 if name=='zizhan-sensors-fs' else (256 if name=='zizhan-dbg-token' else 256*1024)
+        if not data or len(data)>max_blob:parser.error('--chosen-blob size out of range: '+name)
         chosen.append((name,data))
     bt_nodes=[]
     if args.bt_node:

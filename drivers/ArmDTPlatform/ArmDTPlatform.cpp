@@ -33,6 +33,7 @@
 #include "ZizhanPowerAudit.h"
 #include "ZizhanDisplayPowerService.h"
 #include "ZizhanSleep.h"
+#include "ZizhanDebugBridge.h"
 
 extern "C" bool pong_cpu_start(IOService *platform);
 
@@ -45,6 +46,7 @@ volatile uint32_t pong_zc_flipped_tag = 0;
 int zizhan_dsi_power_sequence(const uint8_t *, const uint16_t *, uint32_t, int) { return -1; }
 void pong_scanout_set_cover_redirect(int) {}
 uint32_t pong_scanout_cover_snapshot(const uint8_t **, uint64_t *, uint32_t *, uint32_t *, uint32_t *) { return 0; }
+void pong_gpu_dcvs_wake(void) {}
 }
 #endif
 #if !XNU_PONG_WIFI
@@ -67,6 +69,9 @@ int pong_battery_request_refresh(int) { return -1; }
 int pong_battery_gauge_snapshot(int32_t *, int32_t *, int32_t *, uint32_t *) { return -1; }
 int zizhan_audio_sleep_busy(void) { return 0; }
 int zizhan_cam_sleep_busy(void) { return 0; }
+int zizhan_vpu_sleep_busy(void) { return 0; }
+void zizhan_vpu_sleep_preempt(void) {}
+void zizhan_vpu_sleep_wake(void) {}
 }
 #endif
 #if XNU_PONG_WIFI
@@ -291,6 +296,7 @@ bool ArmDTPlatform::configure (IOService *provider)
   zizhan_cpu_offline::start();  // daily default: CPU 2..7 offline while the display is off (zizhan_cpu_offline=0 disables)
   zizhan_sleep::start(provider); // POWER-02: IOPMrootDomain platform sleep (zizhan_sleep=1 / platform-sleep=1)
   zizhan_outer_probe::start();
+  zizhan_debug_bridge::start();
 #if XNU_PONG_WIFI || XNU_PONG_POWER
   pong_power_start_optional();   // ADSP and battery (pong_adsp), independent of the Wi-Fi stack
 #endif

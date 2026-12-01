@@ -6,6 +6,7 @@
 #include "PongAdrenoScanout.h"
 #include "ZizhanShotTiming.h"
 #include "ZizhanZcFence.h"
+#include "ZizhanCoverSeqlock.h"
 #include "../PongPower/PongDsiLease.h"
 #include "../PongPower/ZizhanPanelPool.h"
 #include "../PongPower/ZizhanPanelProgram.h"
@@ -318,7 +319,7 @@ IOMemoryDescriptor *dbPool;IOMemoryMap *dbPoolMapping;uint64_t dbPoolBytes;   /*
 /* Pool buffers dbuf does not use itself are slots for backboardd's panel-sized canvases (xnu patch 0011 MiniIOSurface, boot-arg
  * pong_zc=1): step 3.1 of docs/plan/2026-10-31-zero-copy-step3.md. Taken/given under slotLock; geometry must match the panel. */
 constexpr unsigned SlotMax=8;
-uint64_t slotPhys[SlotMax];bool slotUsed[SlotMax];uint32_t slotBpr[SlotMax];int slotDb[SlotMax];unsigned slotCount,slotTaken,slotRefused;uint32_t slotBytes,zc;IOSimpleLock *slotLock;
+uint64_t slotPhys[SlotMax];uint8_t slotUsed[SlotMax],slotPendingFree[SlotMax];uint32_t slotBpr[SlotMax];int slotDb[SlotMax];unsigned slotCount,slotTaken,slotRefused;uint32_t slotBytes,zc;IOSimpleLock *slotLock;
 /* The physical panel pool is outside managed RAM. Establish each cached
  * kernel mapping before user clients start, then reuse bounded subranges.
  * Recreating a physical pager from a later client thread can fail even
@@ -372,37 +373,44 @@ bool dbFindPipes(void)
     return true;
 }
 bool dbLatched(void){return (dpuRd(dpuMap+dbPipes.ctl+CtlFlush)&dbPipes.flush)==0;}
+static void reapRetiredSlots(void);
 /* a taken flip: its buffer is the shown one, the one before is free */
 void dbSettle(void)
 {
-    if(dbFlipped<0 || !dbLatched())return;
-    const uint64_t t=us(mach_absolute_time()-dbFlipAt);if(t>dbLatchMaxUs)dbLatchMaxUs=t;
-    ++dbTaken;dbShown=dbFlipped;dbFlipped=-1;
+    if(dbFlipped<0 || !dbLatched()) {return;}
+    const uint64_t t=us(mach_absolute_time()-dbFlipAt);
+    if(t>dbLatchMaxUs) {dbLatchMaxUs=t;}
+    ++dbTaken;
+    __atomic_store_n(&dbShown,dbFlipped,__ATOMIC_RELEASE);
+    __atomic_store_n(&dbFlipped,-1,__ATOMIC_RELEASE);
+    reapRetiredSlots();
 }
 /* the pipes fetch buffer i from their next frame on */
 void dbFlip(int i)
 {
     const bool first=dbFlips==0 && dbKlog;
-    if(first)dbMark("first flip: before the SSPP_SRC0_ADDR writes");
+    if(first) {dbMark("first flip: before the SSPP_SRC0_ADDR writes");}
     __asm__ volatile("dsb sy":::"memory");
-    const uint32_t st=db[i].stride?db[i].stride:uint32_t(mode.stride);
+    const uint32_t dbSt=__atomic_load_n(&db[i].stride,__ATOMIC_ACQUIRE);
+    const uint32_t st=dbSt?dbSt:uint32_t(mode.stride);
     if(st!=dbCurStride) {   /* CoreAnimation's canvases have 8704-byte rows, the panel memory 8640: SSPP_YSTRIDE0 low half */
         for(unsigned k=0;k<dbPipes.count;++k){const vm_offset_t r=dpuMap+sspp[dbPipes.pipes[k]]+SsppYstride0;dpuWr(r,(dpuRd(r)&0xffff0000u)|(st&0xffffu));}
         dbCurStride=st;
     }
-    for(unsigned k=0;k<dbPipes.count;++k)dpuWr(dpuMap+sspp[dbPipes.pipes[k]]+SsppSrc0Addr,(uint32_t)db[i].phys);
-    if(first)dbMark("first flip: SSPP written, before CTL_FLUSH");
+    for(unsigned k=0;k<dbPipes.count;++k) {dpuWr(dpuMap+sspp[dbPipes.pipes[k]]+SsppSrc0Addr,(uint32_t)db[i].phys);}
+    if(first) {dbMark("first flip: SSPP written, before CTL_FLUSH");}
     dpuWr(dpuMap+dbPipes.ctl+CtlFlush,dbPipes.flush);
-    if(first)dbMark("first flip: CTL_FLUSH written");
-    dbFlipped=i;dbFlipAt=mach_absolute_time();++dbFlips;
+    if(first) {dbMark("first flip: CTL_FLUSH written");}
+    __atomic_store_n(&dbFlipped,i,__ATOMIC_RELEASE);
+    dbFlipAt=mach_absolute_time();++dbFlips;
     if(dbLogged<4) {   /* bring-up: how long the engine takes to apply a flip (expected: up to one 8.3 ms frame) */
         ++dbLogged;unsigned k;
-        for(k=0;k<80 && !dbLatched();++k)IODelay(250);
+        for(k=0;k<80 && !dbLatched();++k) {IODelay(250);}
         char text[200];
         dpuLine(text,snprintf(text,sizeof text,"PONG DBUF: flip %llu: buffer %d at 0x%llx %s after %llu us, CTL_FLUSH 0x%x, SSPP addr 0x%x\n",dbFlips,i,
             (unsigned long long)db[i].phys,dbLatched()?"taken":"NOT taken",us(mach_absolute_time()-dbFlipAt),dpuRd(dpuMap+dbPipes.ctl+CtlFlush),
             dpuRd(dpuMap+sspp[dbPipes.pipes[0]]+SsppSrc0Addr)));
-        if(first)dbMark("first flip: done");
+        if(first) {dbMark("first flip: done");}
     }
 }
 void dbOff(const char *why);void intfProbe(void);void intfRate(const char *when);
@@ -440,7 +448,8 @@ void dbOff(const char *why)
     char text[200];
     dpuLine(text,snprintf(text,sizeof text,"PONG DBUF: off: %s (CTL_FLUSH 0x%x, %llu flips, %llu taken)\n",why,dpuRd(dpuMap+dbPipes.ctl+CtlFlush),dbFlips,dbTaken));
     dbOn=false;
-    if(dbShown!=0 || dbFlipped>0)dbFlip(0);
+    if(dbShown!=0 || dbFlipped>0) {dbFlip(0);}
+    reapRetiredSlots();
 }
 /* the buffer the next GPU copy goes into, or -1 when the GPU has to copy into the panel memory (no double buffering) */
 int dbTarget(void)
@@ -578,21 +587,37 @@ void dbInit(uint64_t physical,size_t rounded,uint32_t stride,uint32_t height)
         (unsigned long long)db[0].phys,(unsigned long long)db[1].phys,dbN>2?(unsigned long long)db[2].phys:0ull,dbN>3?(unsigned long long)db[3].phys:0ull,
         unsigned(mode.width),height,stride,(unsigned long long)(mode.bytes>>20)));
 }
+static void reapRetiredSlots(void)
+{
+    if(!slotLock || !slotCount) {return;}
+    const int shown=__atomic_load_n(&dbShown,__ATOMIC_ACQUIRE);
+    const int flipped=__atomic_load_n(&dbFlipped,__ATOMIC_ACQUIRE);
+    IOSimpleLockLock(slotLock);
+    (void)zizhan_slot_reap_retired(slotCount,slotUsed,slotPendingFree,slotDb,shown,flipped);
+    IOSimpleLockUnlock(slotLock);
+}
 extern "C" int pong_panel_slot_take(uint32_t width,uint32_t height,uint32_t bytesPerRow,uint32_t bytes,uint64_t *phys)
 {
     *phys=0;
-    if(!zc||!slotCount||!slotLock)return 0;
+    if(!zc||!slotCount||!slotLock) {return 0;}
     if(width!=mode.width||height!=mode.height||bytesPerRow<width*4||(bytesPerRow&63)||bytesPerRow>0xffff||bytes>slotBytes||uint64_t(bytesPerRow)*height>slotBytes){
-        if(slotRefused++<4)IOLog("PONG DBUF: canvas %ux%u bpr %u (%u bytes) does not fit a slot (%ux%u bpr %u, %u bytes)\n",
-            width,height,bytesPerRow,bytes,unsigned(mode.width),unsigned(mode.height),unsigned(mode.stride),slotBytes);
+        if(slotRefused++<4) {
+            IOLog("PONG DBUF: canvas %ux%u bpr %u (%u bytes) does not fit a slot (%ux%u bpr %u, %u bytes)\n",
+                  width,height,bytesPerRow,bytes,unsigned(mode.width),unsigned(mode.height),unsigned(mode.stride),slotBytes);
+        }
         return 0;
     }
     unsigned active=0;
+    const int shown=__atomic_load_n(&dbShown,__ATOMIC_ACQUIRE);
+    const int flipped=__atomic_load_n(&dbFlipped,__ATOMIC_ACQUIRE);
     IOSimpleLockLock(slotLock);
+    (void)zizhan_slot_reap_retired(slotCount,slotUsed,slotPendingFree,slotDb,shown,flipped);
     for(unsigned i=0;i<slotCount;++i) {
         if(slotUsed[i]) {++active;continue;}
-        if(*phys)continue;
-        slotUsed[i]=true;slotBpr[i]=bytesPerRow;db[slotDb[i]].stride=bytesPerRow;*phys=slotPhys[i];++active;++slotTaken;
+        if(*phys) {continue;}
+        slotUsed[i]=1u;slotPendingFree[i]=0u;slotBpr[i]=bytesPerRow;
+        __atomic_store_n(&db[slotDb[i]].stride,bytesPerRow,__ATOMIC_RELEASE);
+        *phys=slotPhys[i];++active;++slotTaken;
     }
     IOSimpleLockUnlock(slotLock);
     IOLog("PONG DBUF: canvas slot %s 0x%llx (active %u/%u, %u taken so far)\n",*phys?"given":"NONE FREE for",(unsigned long long)*phys,active,slotCount,slotTaken);
@@ -600,28 +625,36 @@ extern "C" int pong_panel_slot_take(uint32_t width,uint32_t height,uint32_t byte
 }
 extern "C" IOMemoryDescriptor *pong_panel_slot_memory(uint64_t phys,uint32_t bytes)
 {
-    if(!bytes || bytes>slotBytes || !slotLock)return nullptr;
+    if(!bytes || bytes>slotBytes || !slotLock) {return nullptr;}
     IOMemoryDescriptor *parent=nullptr;bool leased=false;
     IOSimpleLockLock(slotLock);
-    for(unsigned i=0;i<slotCount;++i)if(slotPhys[i]==phys && slotUsed[i]) {
-        leased=true;parent=slotMemory[i];if(parent)parent->retain();break;
+    for(unsigned i=0;i<slotCount;++i) {
+        if(slotPhys[i]==phys && slotUsed[i] && !slotPendingFree[i]) {
+            leased=true;parent=slotMemory[i];
+            if(parent) {parent->retain();}
+            break;
+        }
     }
     IOSimpleLockUnlock(slotLock);
-    if(!leased)return nullptr;
-    if(!slotPreMap)return IOMemoryDescriptor::withPhysicalAddress(phys,bytes,kIODirectionInOut);
-    if(!parent)return nullptr;
+    if(!leased) {return nullptr;}
+    if(!slotPreMap) {return IOMemoryDescriptor::withPhysicalAddress(phys,bytes,kIODirectionInOut);}
+    if(!parent) {return nullptr;}
     IOMemoryDescriptor *memory=IOSubMemoryDescriptor::withSubRange(parent,0,bytes,kIODirectionInOut);
     parent->release();return memory;
 }
 extern "C" bool pong_panel_slot_range(uint64_t phys,uint64_t bytes)
 {
-    if(!bytes || bytes>slotBytes)return false;
-    for(unsigned i=0;i<slotCount;++i)if(phys>=slotPhys[i] && phys-slotPhys[i]<=slotBytes-bytes)return true;
+    if(!bytes || bytes>slotBytes) {return false;}
+    for(unsigned i=0;i<slotCount;++i) {
+        if(phys>=slotPhys[i] && phys-slotPhys[i]<=slotBytes-bytes) {return true;}
+    }
     return false;
 }
 extern "C" uint64_t pong_panel_slot_address(uint64_t phys)
 {
-    for(unsigned i=0;i<slotCount;++i)if(slotPhys[i]==phys && slotMapping[i])return slotMapping[i]->getVirtualAddress();
+    for(unsigned i=0;i<slotCount;++i) {
+        if(slotPhys[i]==phys && slotMapping[i]) {return slotMapping[i]->getVirtualAddress();}
+    }
     return 0;
 }
 extern "C" bool pong_dsi_try_acquire(uint32_t owner)
@@ -634,15 +667,25 @@ extern "C" bool pong_dsi_release(uint32_t owner)
 }
 extern "C" void pong_panel_slot_give(uint64_t phys)
 {
-    if(!slotLock)return;
+    if(!slotLock) {return;}
     unsigned active=0;
+    bool deferred=false;
+    const int shown=__atomic_load_n(&dbShown,__ATOMIC_ACQUIRE);
+    const int flipped=__atomic_load_n(&dbFlipped,__ATOMIC_ACQUIRE);
     IOSimpleLockLock(slotLock);
+    (void)zizhan_slot_reap_retired(slotCount,slotUsed,slotPendingFree,slotDb,shown,flipped);
     for(unsigned i=0;i<slotCount;++i) {
-        if(slotPhys[i]==phys)slotUsed[i]=false;
-        if(slotUsed[i])++active;
+        if(slotPhys[i]==phys) {
+            if(!zizhan_slot_request_free(&slotUsed[i],&slotPendingFree[i],slotDb[i],shown,flipped)) {
+                deferred=slotPendingFree[i]!=0u;
+            }
+        }
+        if(slotUsed[i] && !slotPendingFree[i]) {
+            ++active;
+        }
     }
     IOSimpleLockUnlock(slotLock);
-    IOLog("PONG DBUF: canvas slot 0x%llx returned (active %u/%u)\n",(unsigned long long)phys,active,slotCount);
+    IOLog("PONG DBUF: canvas slot 0x%llx %s (active %u/%u)\n",(unsigned long long)phys,deferred?"deferred-until-unlatched":"returned",active,slotCount);
 }
 void dbStats(const char *when)
 {
@@ -977,16 +1020,16 @@ void panelHz(void)
     if(!dsiInit()){pong_dsi_release(PongDsiTiming);return;}
     zizhanDsiDomainAudit(); // default-off fixed-group read; normal timing path continues
     intfRate("before the switch");
-    if(pong_klog_flush)pong_klog_flush(3);
+    if(dbKlog && pong_klog_flush) {pong_klog_flush(3);}
     const uint64_t t0=mach_absolute_time();unsigned sent=0;
     uint32_t strict=0;PE_parse_boot_argn("zizhan_panel_transport",&strict,sizeof(strict));
     const uint8_t *program=panelHzWant==120?panelSwitch120:panelSwitch60;
     const uint32_t bytes=panelHzWant==120?sizeof(panelSwitch120):sizeof(panelSwitch60);
     const int rc=strict==1?zizhanDsiSet(program,bytes,false,&sent):dsiSet(program,bytes,false,&sent);
-    if(zizhan_dsi::may_release(strictDsiQuarantined,dsiRd(DsiStatus)))pong_dsi_release(PongDsiTiming);
+    if(zizhan_dsi::may_release(strictDsiQuarantined,dsiRd(DsiStatus))) {pong_dsi_release(PongDsiTiming);}
     dpuLine(text,snprintf(text,sizeof text,"PONG PANEL: timing switch to %u Hz: %u packets sent, rc %d, %llu us, MDP-busy waits %u\n",panelHzWant,sent,rc,us(mach_absolute_time()-t0),dsiMdpWaits));
-    if(pong_klog_flush)pong_klog_flush(3);
-    if(rc)return;
+    if(dbKlog && pong_klog_flush) {pong_klog_flush(3);}
+    if(rc) {return;}
     panelHzNow=panelHzWant;
     uint32_t tc=0;(void)PE_parse_boot_argn("pong_panel_tc",&tc,sizeof tc);
     const vm_offset_t b=dpuMap+intfOff[teIntf];const uint32_t cfg=dpuRd(b+IntfTearSyncVsync);
@@ -995,18 +1038,23 @@ void panelHz(void)
         dpuWr(b+IntfTearSyncVsync,(cfg&~0x7ffffu)|count);
         dpuLine(text,snprintf(text,sizeof text,"PONG PANEL: INTF_%u vsync_count %u -> %u (sync_cfg 0x%x)\n",teIntf,cfg&0x7ffff,count,dpuRd(b+IntfTearSyncVsync)));
     }
-    for(unsigned k=0;k<300;++k)IODelay(1000);   /* 300 ms at the new rate (once, gate held) */
+    for(unsigned k=0;k<300;++k) {IODelay(1000);}   /* 300 ms at the new rate (once, gate held) */
     intfRate("after the switch");
-    if(pong_klog_flush)pong_klog_flush(3);
+    if(dbKlog && pong_klog_flush) {pong_klog_flush(3);}
 }
 /* before the deadline reset and the panic text: the pipes back on the panel memory */
 void dbRestore(void)
 {
-    if(!dbN)return;
+    if(!dbN) {return;}
     dbSettle();
-    if(dbShown!=0 || dbFlipped>0){dbFlip(0);for(unsigned k=0;k<80 && !dbLatched();++k)IODelay(250);}
+    if(dbShown!=0 || dbFlipped>0) {
+        dbFlip(0);
+        for(unsigned k=0;k<80 && !dbLatched();++k) {IODelay(250);}
+        dbSettle();
+    }
 }
 }
+static volatile uint32_t coverRedirect;
 extern "C" void pong_scanout_initialize(uint64_t address,size_t bytes,uint32_t stride,uint32_t width,uint32_t height)
 {
     unsigned enabled=0;
@@ -1051,7 +1099,7 @@ extern "C" IOReturn pong_scanout_connect(task_t owner)
 }
 extern "C" void pong_scanout_disconnect(task_t owner)
 {
-    if(!scanout_gate)return;
+    if(!scanout_gate) {return;}
     IOLockLock(scanout_gate);
     if(client==owner) {
         waiting=false;workerReady=false;
@@ -1061,7 +1109,13 @@ extern "C" void pong_scanout_disconnect(task_t owner)
         } else if(pending.offered && !pending.delivered) {
             pending.done=true;pending.status=kIOReturnAborted;
         }
-        if(!poisoned)for(auto &k:kept)forget(k);
+        if(!poisoned) {
+            for(auto &k:kept) {forget(k);}
+            if(!__atomic_load_n(&coverRedirect,__ATOMIC_ACQUIRE)) {
+                dbRestore();
+                reapRetiredSlots();
+            }
+        }
         client=nullptr;task_deallocate(owner);IOLockWakeup(scanout_gate,&pending,false);
     }
     IOLockUnlock(scanout_gate);
@@ -1152,7 +1206,8 @@ static void shotIdleCapture(void *,wait_result_t)
             mach_absolute_time()>=shotNext) {
             char note[128];int n=snprintf(note,sizeof note,"PONG SHOT idle: reading last latched pool buffer %d at %llu us\n",dbShown,us(mach_absolute_time()));
             dpuLine(note,n);
-            shotCapture(db[dbShown].phys,db[dbShown].stride?db[dbShown].stride:uint32_t(mode.stride));
+            const uint32_t st=__atomic_load_n(&db[dbShown].stride,__ATOMIC_ACQUIRE);
+            shotCapture(db[dbShown].phys,st?st:uint32_t(mode.stride));
         }
         IOLockUnlock(scanout_gate);
     }
@@ -1306,7 +1361,10 @@ static void hudTick(void *,wait_result_t)
         const uint64_t now=mach_absolute_time();
         if(now-hudWindow>=second+second/4) {   /* no frame closed the window: the screen is idle */
             hudValue=uint32_t(uint64_t(hudCount)*1000000000ull/(us(now-hudWindow)*1000+1));hudCount=0;hudWindow=now;
-            if(dbOn && dbShown>=0)hudPaint(db[dbShown].phys,db[dbShown].stride?db[dbShown].stride:uint32_t(mode.stride));
+            if(dbOn && dbShown>=0) {
+                const uint32_t st=__atomic_load_n(&db[dbShown].stride,__ATOMIC_ACQUIRE);
+                hudPaint(db[dbShown].phys,st?st:uint32_t(mode.stride));
+            }
         }
         IOLockUnlock(scanout_gate);
     }
@@ -1338,10 +1396,7 @@ static int finish();static int zcFlip(int zi,uint32_t stride);
 extern "C" {volatile uint32_t pong_zc_flipped_tag,pong_zc_latched_tag;}
 uint32_t zcTag, zcFence;
 unsigned zcAsync;
-static volatile uint32_t coverRedirect, coverSeq;
-static const uint8_t *coverVa;
-static uint64_t coverPhys;
-static uint32_t coverW, coverH, coverStride;
+static ZizhanCoverSeqlock gCoverLock;
 static const uint8_t *bufKernelVa(int idx)
 {
     if (idx <= 0 || unsigned(idx) >= dbN) {
@@ -1363,18 +1418,10 @@ static void publishCover(int idx, uint32_t stride)
     if (!va) {
         return;
     }
-    const uint32_t s0 = (__atomic_load_n(&coverSeq, __ATOMIC_RELAXED) & ~1u) + 1u;
-    __atomic_store_n(&coverSeq, s0, __ATOMIC_RELEASE);
-    coverVa = va;
-    coverPhys = db[idx].phys;
-    coverW = uint32_t(mode.width);
-    coverH = uint32_t(mode.height);
-    coverStride = stride ? stride : (db[idx].stride ? db[idx].stride : uint32_t(mode.stride));
-    uint32_t s1 = s0 + 1u;
-    if (s1 == 0u) {
-        s1 = 2u;
-    }
-    __atomic_store_n(&coverSeq, s1, __ATOMIC_RELEASE);
+    const uint32_t dbSt = __atomic_load_n(&db[idx].stride, __ATOMIC_ACQUIRE);
+    const uint32_t effStride = stride ? stride : (dbSt ? dbSt : uint32_t(mode.stride));
+    zizhan_cover_seqlock_write(&gCoverLock, va, db[idx].phys,
+                               uint32_t(mode.width), uint32_t(mode.height), effStride);
 }
 extern "C" void pong_scanout_set_cover_redirect(int active)
 {
@@ -1391,7 +1438,7 @@ extern "C" void pong_scanout_set_cover_redirect(int active)
         }
         __atomic_store_n(&coverRedirect, 1u, __ATOMIC_RELEASE);
         if (dbShown > 0 && unsigned(dbShown) < dbN) {
-            publishCover(dbShown, db[dbShown].stride);
+            publishCover(dbShown, __atomic_load_n(&db[dbShown].stride, __ATOMIC_ACQUIRE));
         }
         IOLog("PONG SCANOUT: cover redirect ON (shown=%d phys=0x%llx)\n",
               dbShown, (dbShown >= 0 && unsigned(dbShown) < dbN) ? (unsigned long long)db[dbShown].phys : 0ull);
@@ -1407,23 +1454,24 @@ extern "C" void pong_scanout_set_cover_redirect(int active)
 extern "C" uint32_t pong_scanout_cover_snapshot(const uint8_t **va_out, uint64_t *phys_out,
                                                 uint32_t *w_out, uint32_t *h_out, uint32_t *stride_out)
 {
-    for (unsigned tries = 0; tries < 4; ++tries) {
-        const uint32_t s0 = __atomic_load_n(&coverSeq, __ATOMIC_ACQUIRE);
-        if ((s0 & 1u) != 0u || s0 == 0u) {
-            continue;
-        }
-        const uint8_t *va = coverVa;
-        const uint64_t phys = coverPhys;
-        const uint32_t w = coverW, h = coverH, st = coverStride;
-        __asm__ volatile("dmb ishld" ::: "memory");
-        const uint32_t s1 = __atomic_load_n(&coverSeq, __ATOMIC_ACQUIRE);
-        if (s0 == s1 && va) {
-            if (va_out) { *va_out = va; }
-            if (phys_out) { *phys_out = phys; }
-            if (w_out) { *w_out = w; }
-            if (h_out) { *h_out = h; }
-            if (stride_out) { *stride_out = st; }
-            return s0 >> 1;
+    const uint32_t seq = zizhan_cover_seqlock_read(&gCoverLock, va_out, phys_out, w_out, h_out, stride_out);
+    if (seq != 0u) {
+        return seq;
+    }
+    const int shown = __atomic_load_n(&dbShown, __ATOMIC_ACQUIRE);
+    if (zizhan_cover_fallback_valid(shown, dbN) && mode.width && mode.height) {
+        const uint8_t *va = bufKernelVa(shown);
+        if (va) {
+            const uint32_t dbSt = __atomic_load_n(&db[shown].stride, __ATOMIC_ACQUIRE);
+            const uint32_t st = dbSt ? dbSt : uint32_t(mode.stride);
+            if (st >= mode.width * 4u) {
+                if (va_out) { *va_out = va; }
+                if (phys_out) { *phys_out = db[shown].phys; }
+                if (w_out) { *w_out = uint32_t(mode.width); }
+                if (h_out) { *h_out = uint32_t(mode.height); }
+                if (stride_out) { *stride_out = st; }
+                return 1u;
+            }
         }
     }
     return 0;
@@ -1535,9 +1583,10 @@ static int zcFlip(int zi,uint32_t stride)
     uint64_t lw=0;
     hudDraw(db[zi].phys,stride);
     if (__atomic_load_n(&coverRedirect, __ATOMIC_ACQUIRE)) {
-        db[zi].stride = stride;
-        dbShown = zi;
-        dbFlipped = -1;
+        __atomic_store_n(&db[zi].stride, stride, __ATOMIC_RELEASE);
+        __atomic_store_n(&dbShown, zi, __ATOMIC_RELEASE);
+        __atomic_store_n(&dbFlipped, -1, __ATOMIC_RELEASE);
+        reapRetiredSlots();
         publishCover(zi, stride);
         shotCapture(db[zi].phys, stride);
         pong_zc_flipped_tag = zcTag;
@@ -1593,11 +1642,13 @@ static int finish()
     if(dbFirstCopy==1 && pending.delivered && pending.done){dbFirstCopy=2;dbMark(ok?"first GPU copy: retired":"first GPU copy: failed");}
     if(dbFirstCopy==2 && dbMode==3 && dbKlog && completed==64){dbFirstCopy=3;dbMark("64 GPU copies through the two-range mapping done");}
     if(ok && dbOn && pending.target!=dbShown && pending.target!=dbFlipped){
-        const uint32_t st = db[pending.target].stride ? db[pending.target].stride : uint32_t(mode.stride);
+        const uint32_t dbSt = __atomic_load_n(&db[pending.target].stride, __ATOMIC_ACQUIRE);
+        const uint32_t st = dbSt ? dbSt : uint32_t(mode.stride);
         hudDraw(db[pending.target].phys, st);
         if (__atomic_load_n(&coverRedirect, __ATOMIC_ACQUIRE)) {
-            dbShown = pending.target;
-            dbFlipped = -1;
+            __atomic_store_n(&dbShown, pending.target, __ATOMIC_RELEASE);
+            __atomic_store_n(&dbFlipped, -1, __ATOMIC_RELEASE);
+            reapRetiredSlots();
             publishCover(pending.target, st);
         } else {
             dbFlip(pending.target);

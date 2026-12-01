@@ -18,6 +18,7 @@
 #include "PackedRamdisk.h"
 #include "WindowSize.h"
 #include "PongAutoReset.h"
+#include "ZizhanMemoryReclaim.h"
 
 #define WINDOW_SIZE  SIZE_256MB
 #define BLOCK_SIZE   SIZE_2MB
@@ -213,7 +214,19 @@ STATIC UINTN mPanelPoolOffset = MAX_UINTN;
 #define PONG_RAM_MAX 64
 #define PONG_RAM_WIRE_SIZE (32 + PONG_RAM_MAX * 16)
 STATIC UINTN mRamWireOffset = MAX_UINTN, mRamAllowedOffset = MAX_UINTN, mRamAllowedCount;
+STATIC UINTN mZizhanTier1Offset = MAX_UINTN;
 typedef struct { UINT64 Start, Size; } PONG_RAM_BANK;
+
+STATIC_ASSERT (sizeof (EFI_MEMORY_DESCRIPTOR) == sizeof (struct zizhan_efi_mem_desc), "EFI descriptor ABI");
+STATIC_ASSERT (OFFSET_OF (EFI_MEMORY_DESCRIPTOR, Type) == 0, "EFI descriptor Type offset");
+STATIC_ASSERT (OFFSET_OF (EFI_MEMORY_DESCRIPTOR, PhysicalStart) == 8, "EFI descriptor PhysicalStart offset");
+STATIC_ASSERT (OFFSET_OF (EFI_MEMORY_DESCRIPTOR, NumberOfPages) == 24, "EFI descriptor NumberOfPages offset");
+STATIC_ASSERT (OFFSET_OF (EFI_MEMORY_DESCRIPTOR, Attribute) == 32, "EFI descriptor Attribute offset");
+STATIC_ASSERT ((UINT32)EfiConventionalMemory == ZIZHAN_EFI_CONVENTIONAL_MEM, "EFI conventional memory enum");
+STATIC_ASSERT (EFI_MEMORY_WB == ZIZHAN_EFI_MEMORY_WB, "EFI_MEMORY_WB bit");
+STATIC_ASSERT (PONG_RAM_MAX == ZIZHAN_RAM_MAX_BANKS, "PONG_RAM_MAX match");
+STATIC_ASSERT (PONG_RAM_WIRE_SIZE == ZIZHAN_RAM_WIRE_BYTES, "PONG_RAM_WIRE_SIZE match");
+STATIC_ASSERT (sizeof (PONG_RAM_BANK) == sizeof (struct zizhan_ram_bank), "PONG_RAM_BANK ABI");
 
 STATIC
 BOOLEAN
@@ -228,6 +241,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   UINTN  TrustCandidate;
   UINTN  MemoryCandidate;
   UINTN  AudioCandidate, RamCandidate, AllowedCandidate, AllowedCount;
+  UINTN  Tier1Candidate;
   UINTN  PanelCandidate;
   CONST UINT8 *Name;
   UINTN  NameLength;
@@ -239,6 +253,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   MemoryCandidate = MAX_UINTN;
   AudioCandidate = MAX_UINTN;
   PanelCandidate = MAX_UINTN;
+  Tier1Candidate = MAX_UINTN;
   RamCandidate = AllowedCandidate = MAX_UINTN; AllowedCount = 0;
   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
   Properties = U32 (Data + *Offset);
@@ -273,6 +288,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
       if ((mRamAllowedOffset != MAX_UINTN) || (AllowedCandidate != MAX_UINTN) || !Length || Length % 16 || Length / 16 > PONG_RAM_MAX) { return FALSE; }
       AllowedCandidate = *Offset;
       AllowedCount = Length / 16;
+    }
+    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "zizhan-memory-tier1") == 0) {
+      if ((mZizhanTier1Offset != MAX_UINTN) || (Tier1Candidate != MAX_UINTN) || (Length != ZIZHAN_TIER1_WIRE_BYTES)) { return FALSE; }
+      Tier1Candidate = *Offset;
     }
     if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "pong-audio-dma") == 0) {
       if ((AudioCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
@@ -317,6 +336,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   if (RamCandidate != MAX_UINTN || AllowedCandidate != MAX_UINTN) {
     if (Path != 1 || RamCandidate == MAX_UINTN || AllowedCandidate == MAX_UINTN) { return FALSE; }
     mRamWireOffset = RamCandidate; mRamAllowedOffset = AllowedCandidate; mRamAllowedCount = AllowedCount;
+  }
+  if (Tier1Candidate != MAX_UINTN) {
+    if ((Path != 1) || (mZizhanTier1Offset != MAX_UINTN)) { return FALSE; }
+    mZizhanTier1Offset = Tier1Candidate;
   }
   if (MemoryCandidate != MAX_UINTN) {
     if ((Path != 1) || (*WindowSize != 0)) { return FALSE; }
@@ -647,6 +670,11 @@ BootOnce (
   EFI_PHYSICAL_ADDRESS            Address;
   EFI_PHYSICAL_ADDRESS            AudioAddress = 0;
   EFI_PHYSICAL_ADDRESS            PanelAddress = 0;
+  EFI_PHYSICAL_ADDRESS            M3GuardAddress = 0;
+  BOOLEAN                         M3GuardOwned = FALSE;
+  BOOLEAN                         Tier1Active = FALSE;
+  UINT64                          Tier1GuardBase = 0;
+  UINT64                          Tier1GuardBytes = 0;
   UINT64                          ArgsAddress;
   UINT64                          TreeAddress;
   UINT64                          Used;
@@ -731,10 +759,23 @@ BootOnce (
   mPanelPoolOffset = MAX_UINTN;
   mRamWireOffset = mRamAllowedOffset = MAX_UINTN;
   mRamAllowedCount = 0;
+  mZizhanTier1Offset = MAX_UINTN;
   WindowSize = 0;
   KeepPacked = FALSE;
   Stage = L"PARSE ADT";
   if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &WindowSize, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+  if (mZizhanTier1Offset != MAX_UINTN) {
+    if ((mRamWireOffset == MAX_UINTN) || (mRamAllowedOffset == MAX_UINTN) ||
+        !zizhan_tier1_contract_valid ((CONST UINT8 *)Tree, (UINT64)TreeSize, (UINT64)mZizhanTier1Offset,
+                                      (UINT64)mRamAllowedOffset, (UINT64)mRamAllowedCount,
+                                      &Tier1GuardBase, &Tier1GuardBytes)) {
+      Status = EFI_COMPROMISED_DATA;
+      goto Fail;
+    }
+    if (zizhan_tier1_cmdline_enabled (CommandLine) != 0) {
+      Tier1Active = TRUE;
+    }
+  }
   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
@@ -762,10 +803,21 @@ BootOnce (
   }
   Status = ReadBootVideo (Video);
   if (EFI_ERROR (Status)) { goto Fail; }
+  if (Tier1Active) {
+    M3GuardAddress = Tier1GuardBase;
+    if (!EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType,
+                                        EFI_SIZE_TO_PAGES ((UINTN)Tier1GuardBytes), &M3GuardAddress))) {
+      M3GuardOwned = TRUE;
+    }
+  }
   Stage = L"PRIMARY RAM";
   DiagDrawVideo (Stage, 0, Video);
   Status = AllocateWindow (&Kernel, WindowSize, &Address);
   if (EFI_ERROR (Status)) { goto Fail; }
+  if (Tier1Active && zizhan_spans_overlap (Address, Address + WindowSize, Tier1GuardBase, Tier1GuardBase + Tier1GuardBytes)) {
+    Status = EFI_OUT_OF_RESOURCES;
+    goto Fail;
+  }
   // Reserve real conventional low RAM for the DSP's 32-bit period buffer.
   // This allocation follows the owned XNU window, so they cannot overlap.
   // Never borrow a hard-coded Android carveout or an arbitrary low address.
@@ -870,6 +922,10 @@ BootOnce (
     Args->MemorySizeActual = WritePongRam (TreeAddress, Owned, OwnedCount);
     Print (L"DARWINBOOT24: %u owned RAM banks, %lu MiB usable before kernel reservations\n",
            (UINT32)OwnedCount, Args->MemorySizeActual >> 20);
+    if (Tier1Active) {
+      Print (L"DARWINBOOT24: zizhan-tier1 armed (M3 high guard 0x%lx+0x%lx, post-ExitBootServices WB reclaim)\n",
+             Tier1GuardBase, Tier1GuardBytes);
+    }
     // Claiming free descriptors can split the map. Leave room before ExitBootServices.
     Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
     if (EFI_ERROR (Status)) { goto Fail; }
@@ -926,6 +982,28 @@ BootOnce (
     Status = gBS->ExitBootServices (mImage, Key);
     HandoffStage (Video, L"EXIT RETURN", Status);
     if (!EFI_ERROR (Status)) {
+      if (Tier1Active && (OwnedCount > 0)) {
+        UINT64 FinalCount = (UINT64)OwnedCount;
+        Args->MemorySizeActual = zizhan_reclaim_post_exit_ram (
+          (CONST UINT8 *)(UINTN)TreeAddress,
+          (UINT64)TreeSize,
+          (UINT64)mZizhanTier1Offset,
+          (UINT64)mRamAllowedOffset,
+          (UINT64)mRamAllowedCount,
+          (UINT8 *)(UINTN)(TreeAddress + mRamWireOffset),
+          (CONST UINT8 *)Map,
+          (UINT64)MapSize,
+          (UINT64)Stride,
+          (struct zizhan_ram_bank *)Owned,
+          &FinalCount,
+          Video,
+          PanelAddress,
+          PanelAddress ? (UINT64)EFI_PAGES_TO_SIZE (PANEL_POOL_PAGES) : 0ULL,
+          AudioAddress,
+          AudioAddress ? 65536ULL : 0ULL
+        );
+        OwnedCount = (UINTN)FinalCount;
+      }
       // All writes by this loader are in [Address, Address + Used): Mach-O
       // segments/BSS, args, ADT, initrd, trustcache and copied trampoline.
       // Untouched free pages are not boot input. Clean only populated data,
@@ -959,6 +1037,7 @@ Fail:
   }
   if (AudioAddress != 0) { gBS->FreePages (AudioAddress, 16); }
   if (PanelAddress != 0) { gBS->FreePages (PanelAddress, PANEL_POOL_PAGES); }
+  if (M3GuardOwned) { gBS->FreePages (M3GuardAddress, EFI_SIZE_TO_PAGES ((UINTN)Tier1GuardBytes)); }
   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (WindowSize)); }
   Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
   return Status;

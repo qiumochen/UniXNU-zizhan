@@ -23,6 +23,7 @@ on:
       - 'tools/zizhan/tests/shot-timing.c'
       - 'tools/zizhan/tests/brightness-curve.py'
       - 'tools/zizhan/tests/dsi-lease.c'
+      - 'tools/zizhan/tests/cover-seqlock.c'
       - '!**/*.md'
       - '!**/*.rst'
   pull_request:
@@ -48,6 +49,7 @@ on:
       - 'tools/zizhan/tests/shot-timing.c'
       - 'tools/zizhan/tests/brightness-curve.py'
       - 'tools/zizhan/tests/dsi-lease.c'
+      - 'tools/zizhan/tests/cover-seqlock.c'
       - '!**/*.md'
       - '!**/*.rst'
   workflow_dispatch:

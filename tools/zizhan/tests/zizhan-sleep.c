@@ -118,6 +118,8 @@ static void test_zizhan_sleep_plan(void)
     assert(zizhan_autosleep_due(1, 0, 0, 1, 0, 0, 10u, 4u) == 0); /* audio busy holds off */
     assert(zizhan_autosleep_due(1, 0, 1, 0, 0, 0, 10u, 4u) == 0); /* legacy A/B hold */
     assert(zizhan_autosleep_due(0, 0, 0, 0, 0, 0, 10u, 4u) == 0); /* display on */
+    assert(zizhan_autosleep_due_vpu(1, 0, 0, 0, 0, 0, 0, 4u, 4u) == 1);
+    assert(zizhan_autosleep_due_vpu(1, 0, 0, 0, 0, 1, 0, 10u, 4u) == 0); /* VPU busy holds off */
 
     /* POWER-08: 250 ms sleep tick cadence (40 ticks = 10 s watchdog keepalive) */
     assert(armcpu_sleep_tick_interval(250u, 19200000ull) == 4800000ull);
@@ -125,13 +127,105 @@ static void test_zizhan_sleep_plan(void)
     assert(zizhan_sleep_tick_plan(20u, 250u, 0, 0, 0, &ping) == ZizhanWakeNone && ping == 0);
     assert(zizhan_sleep_tick_plan(40u, 250u, 0, 0, 0, &ping) == ZizhanWakeNone && ping == 1);
 
-    /* POWER-08: Outer DSI1 panel target state & DCS FIFO word encoding */
+    /* POWER-08 & OUTER-05: Outer DSI1 panel target state, cover blanking, clock hold & DCS FIFO word encoding */
     assert(zizhan_outer_panel_wanted(0, 0, 1, 0) == 1); /* disabled -> keep UEFI state */
     assert(zizhan_outer_panel_wanted(1, 0, 0, 1) == 1); /* probe active -> keep on */
     assert(zizhan_outer_panel_wanted(1, 0, 0, 0) == 0); /* unfolded awake -> outer OFF */
     assert(zizhan_outer_panel_wanted(1, 0, 1, 0) == 0); /* unfolded asleep -> outer OFF */
     assert(zizhan_outer_panel_wanted(1, 1, 0, 0) == 1); /* folded awake -> outer ON */
     assert(zizhan_outer_panel_wanted(1, 1, 1, 0) == 0); /* folded deep sleep -> outer OFF */
+    assert(zizhan_outer_panel_wanted_view(1, 1, 0, 0, 0) == 0); /* folded cover blank (active_view=0) -> outer OFF */
+    assert(zizhan_outer_panel_wanted_view(1, 1, 1, 0, 0) == 1); /* folded cover clock/desktop -> outer ON */
+    assert(zizhan_outer_panel_wanted_view(1, 1, 1, 1, 0) == 0); /* folded system sleep -> outer OFF */
+    assert(zizhan_cover_autosleep_blocked(1, 1, 0) == 1);       /* cover clock window holds auto-sleep */
+    assert(zizhan_cover_autosleep_blocked(1, 0, 0) == 0);       /* cover blank releases auto-sleep */
+    assert(zizhan_cover_autosleep_blocked(1, 1, 1) == 0);       /* unattended benchmark never blocked */
+    assert(zizhan_cover_autosleep_blocked(0, 1, 0) == 0);       /* unfolded never blocked */
+    assert(zizhan_sleep_wake_cover_clock(ZizhanWakePower, 1) == 1);
+    assert(zizhan_sleep_wake_cover_clock(ZizhanWakePower, 0) == 0);
+    assert(zizhan_sleep_wake_cover_clock(ZizhanWakeLid, 1) == 0);
+
+    /* K-P1-05 regression: waking while folded (lid_closed_now == 1) MUST NEVER claim userWake=1
+     * on IOPMrootDomain, otherwise IODisplayWrangler lights the inner 8.02" DSI0 OLED inside the fold! */
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakePower, 1u, 1, 1) == 0);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeLid, 1u, 1, 1) == 0);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeNone, 2u, 1, 1) == 0);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakePower, 1u, 0, 0) == 1);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeLid, 1u, 0, 0) == 1);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeNone, 2u, 0, 1) == 1);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeNone, 2u, 0, 0) == 0);
+    assert(zizhan_sleep_claim_user_wake(ZizhanWakeDeadline, 1u, 0, 1) == 0);
+
+    /* Bare-phone hinge-only fold regression (no magnetic case -> GPIO62 reads open=0, while SLPI hinge
+     * or outer fold state is closed=1): must still report effective lid closed so power-key wake lights
+     * ONLY the outer cover clock (userWake=0, K-P1-05) and holds the 12 s cover clock window; conversely,
+     * unfolding from Hall sleep (ZizhanWakeLid + !gpio62_closed) immediately reports open (0). */
+    {
+        const int bare_slpi = zizhan_sleep_effective_lid_closed(ZizhanWakePower, 0, 0, 1);
+        const int bare_outer = zizhan_sleep_effective_lid_closed(ZizhanWakePower, 0, 1, -1);
+        assert(bare_slpi == 1 && bare_outer == 1);
+        assert(zizhan_sleep_wake_cover_clock(ZizhanWakePower, bare_slpi) == 1);
+        assert(zizhan_sleep_claim_user_wake(ZizhanWakePower, 1u, bare_slpi, 1) == 0);
+        assert(zizhan_cover_autosleep_blocked(bare_slpi, 1, 0) == 1);
+        /* SLPI stub -1 (reduced kernel / DSP off) with open GPIO62 & open outer state -> open (0) */
+        assert(zizhan_sleep_effective_lid_closed(ZizhanWakeNone, 0, 0, -1) == 0);
+        /* Hall unfold wake overrides pre-debounce outer_lid_closed=1 / slpi=1 */
+        assert(zizhan_sleep_effective_lid_closed(ZizhanWakeLid, 0, 1, 1) == 0);
+        /* Hall fold-close wake with physical GPIO62 closed reports closed (1) */
+        assert(zizhan_sleep_effective_lid_closed(ZizhanWakeLid, 1, 0, 0) == 1);
+    }
+
+    /* K-P0-03 regression: negative Mach kern_return_t (-536870212) across 16 iterations into a 64-byte
+     * stack buffer must never wrap sizeof(buf) - k or write past buf[63] under ASan/UBSan. */
+    {
+        char buf[64] = "";
+        unsigned k = 0u;
+        assert(buf[0] == '\0');
+        for (unsigned cpu = 2u; cpu < 18u; ++cpu) {
+            if (k + 1u < (unsigned)sizeof(buf)) {
+                k = zizhan_snprintf_advance(
+                    k, (unsigned)sizeof(buf),
+                    snprintf(buf + k, sizeof(buf) - k, " %u:%d", cpu, -536870212));
+            }
+            assert(k < (unsigned)sizeof(buf));
+        }
+        assert(k == (unsigned)(sizeof(buf) - 1u));
+        assert(buf[sizeof(buf) - 1u] == '\0');
+        assert(strlen(buf) == sizeof(buf) - 1u);
+        assert(zizhan_snprintf_advance(10u, 64u, -1) == 10u);
+        assert(zizhan_snprintf_advance(0u, 0u, 5) == 0u);
+        assert(zizhan_snprintf_advance(0u, 1u, 5) == 0u);
+        assert(zizhan_snprintf_advance(~0u, 64u, 10) == ~0u);
+        assert(zizhan_snprintf_advance(~0u, ~0u, 10) == ~0u);
+        assert(zizhan_snprintf_advance(~0u - 2u, ~0u, 10) == ~0u - 1u);
+    }
+
+    /* CRITICAL-1 safety regression: waking from <1W deep sleep with physical power button held >= 3000 ms
+     * MUST swallow the wake HID/cover edge while STILL setting key_down=1 so pong_button_reset fires! */
+    {
+        /* Case A: Held across sleep -> wake -> >=3s continuous hold */
+        int swallow = 1, last = 0, down = 0;
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 1) == 0); /* debounce poll 1 */
+        assert(down == 0 && swallow == 1);
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 1) == 0); /* steady poll 2: swallowed! */
+        assert(down == 1 && swallow == 1); /* key_down IS 1 -> 3000 ms pong_button_reset timer runs! */
+        /* Release after short wake press: UP is also swallowed and clears swallow=0 */
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 0) == 0);
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 0) == 0);
+        assert(down == 0 && swallow == 0);
+        /* Subsequent awake short press dispatches normally (returns 1 on DOWN and 1 on UP) */
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 1) == 0);
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 1) == 1 && down == 1);
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 0) == 0);
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 0) == 1 && down == 0);
+
+        /* Case B: Sub-16ms tap during wake where button is already released before keys_thread's first poll */
+        swallow = 1; last = 0; down = 0;
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 0) == 0);
+        assert(swallow == 0 && down == 0);
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 1) == 0);
+        assert(zizhan_sleep_power_key_step(&swallow, &last, &down, 1) == 1 && down == 1);
+    }
 
     uint32_t w[2] = {0, 0};
     zizhan_dsi_dcs_short0_words(0x28u, w);

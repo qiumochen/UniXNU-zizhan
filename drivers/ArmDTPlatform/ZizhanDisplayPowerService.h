@@ -38,16 +38,18 @@ extern "C" int zizhan_dsi_power_sequence(const uint8_t *dcs,const uint16_t *wait
 extern "C" int pong_backlight_level(uint32_t *level) __attribute__((weak));
 extern "C" int pong_backlight_set(uint32_t level,uint32_t timeout_ms) __attribute__((weak));
 extern "C" void pong_touch_set_paused(int paused) __attribute__((weak));
+extern "C" int zizhan_hall_follow_active(void) __attribute__((weak));
+extern "C" int zizhan_outer_lid_closed(void) __attribute__((weak));
+extern "C" uint32_t zizhan_outer_fold_mode(void) __attribute__((weak));
+extern "C" void pong_gpu_dcvs_wake(void);
 
 namespace zizhan_display_power_service {
 static IOLock *service_lock;
-static ZizhanDisplayPowerRuntime runtime;
+static ZizhanDisplayPowerRuntime runtime{};
 static uint8_t runtime_ready;
 static uint8_t mode_parsed;
 static uint8_t unsupported_logged;
 static uint32_t mode_raw;
-static uint8_t cover_muted;
-static uint32_t cover_saved_bl;
 
 static void init(void) {
   if (!service_lock) {
@@ -82,24 +84,8 @@ static int backlight_set(uint32_t level, uint32_t timeout_ms, void *) {
 
 static int dsi_sequence(const uint8_t *dcs, const uint16_t *wait_ms, uint32_t count,
                         int low_power, void *) {
-  if (!zizhan_dsi_power_sequence) return -1;
+  if (!zizhan_dsi_power_sequence) { return -1; }
   return zizhan_dsi_power_sequence(dcs, wait_ms, count, low_power);
-}
-
-/* Virtual ops used when the inner panel is physically muted for outer-desktop mode (cover_muted == 1)
- * and IODisplayWrangler sleeps/wakes system display state while still folded. */
-static int cover_bl_get(uint32_t *level, void *) {
-  *level = cover_saved_bl;
-  return 0;
-}
-static int cover_bl_set(uint32_t level, uint32_t, void *) {
-  if (level) {
-    cover_saved_bl = level;
-  }
-  return 0;
-}
-static int cover_dsi_noop(const uint8_t *, const uint16_t *, uint32_t, int, void *) {
-  return 0;
 }
 } // namespace zizhan_display_power_service
 
@@ -130,47 +116,48 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
   }
   int rc = 0;
   if (muted) {
-    if (!cover_muted) {
+    if (!runtime.cover_muted) {
       if (runtime.state.state == ZizhanDisplayStateOn) {
         uint32_t lvl = 0;
         if (pong_backlight_level(&lvl) == 0 && lvl > 0) {
-          cover_saved_bl = lvl;
-        } else if (!cover_saved_bl) {
-          cover_saved_bl = 307u;
+          runtime.cover_saved_bl = lvl;
+        } else if (!runtime.cover_saved_bl) {
+          runtime.cover_saved_bl = 307u;
         }
         (void)pong_backlight_set(0, 1000);
         const int dsi = zizhan_dsi_power_sequence(ZizhanDisplayOffCommands, ZizhanDisplayOffWaits, 2, 1);
         if (dsi == 0) {
-          cover_muted = 1;
+          runtime.cover_muted = 1;
           if (pong_touch_set_paused) {
             pong_touch_set_paused(1);
           }
           unsigned te_samples = 0;
           const unsigned te = zizhan_te_edges(86, &te_samples);
           IOLog("ZIZHAN_DISPLAY_POWER: cover-mute PASS target=off saved=%u gpio86_edges=%u samples=%u state=%u\n",
-                (unsigned)cover_saved_bl, te, te_samples, (unsigned)runtime.state.state);
+                (unsigned)runtime.cover_saved_bl, te, te_samples, (unsigned)runtime.state.state);
         } else {
           (void)zizhan_dsi_power_sequence(ZizhanDisplayOnCommands, ZizhanDisplayOnWaits, 2, 1);
-          (void)pong_backlight_set(cover_saved_bl, 1000);
+          (void)pong_backlight_set(runtime.cover_saved_bl, 1000);
           rc = -1;
           IOLog("ZIZHAN_DISPLAY_POWER: cover-mute FAIL target=off dsi=%d restored_bl=%u\n",
-                dsi, (unsigned)cover_saved_bl);
+                dsi, (unsigned)runtime.cover_saved_bl);
         }
       } else {
-        cover_saved_bl = runtime.saved_level;
-        cover_muted = 1;
+        runtime.cover_saved_bl = runtime.saved_level;
+        runtime.cover_muted = 1;
         if (pong_touch_set_paused) {
           pong_touch_set_paused(1);
         }
         IOLog("ZIZHAN_DISPLAY_POWER: cover-mute PASS target=off already-asleep saved=%u\n",
-              (unsigned)cover_saved_bl);
+              (unsigned)runtime.cover_saved_bl);
       }
     }
-  } else if (cover_muted) {
-    cover_muted = 0;
+  } else if (runtime.cover_muted) {
+    runtime.cover_muted = 0;
+    pong_gpu_dcvs_wake();
     if (runtime.state.state == ZizhanDisplayStateOn) {
       const int dsi = zizhan_dsi_power_sequence(ZizhanDisplayOnCommands, ZizhanDisplayOnWaits, 2, 1);
-      const int bl = (dsi == 0) ? pong_backlight_set(cover_saved_bl, 1000) : -1;
+      const int bl = (dsi == 0) ? pong_backlight_set(runtime.cover_saved_bl, 1000) : -1;
       if (pong_touch_set_paused) {
         pong_touch_set_paused(0);
       }
@@ -179,12 +166,12 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
       const unsigned te = zizhan_te_edges(86, &te_samples);
       rc = (dsi == 0 && bl == 0) ? 0 : -1;
       IOLog("ZIZHAN_DISPLAY_POWER: cover-mute %s target=on restored=%u dsi=%d bl=%d gpio86_edges=%u state=%u\n",
-            rc == 0 ? "PASS" : "FAIL", (unsigned)cover_saved_bl, dsi, bl, te, (unsigned)runtime.state.state);
+            rc == 0 ? "PASS" : "FAIL", (unsigned)runtime.cover_saved_bl, dsi, bl, te, (unsigned)runtime.state.state);
     } else {
-      runtime.saved_level = cover_saved_bl;
+      runtime.saved_level = runtime.cover_saved_bl;
       runtime.have_saved = 1;
       IOLog("ZIZHAN_DISPLAY_POWER: cover-mute PASS target=on deferred-to-wake saved=%u\n",
-            (unsigned)cover_saved_bl);
+            (unsigned)runtime.cover_saved_bl);
     }
   }
   if (service_lock) {
@@ -219,23 +206,38 @@ extern "C" int zizhan_display_power_request(uint32_t count,const uint64_t *in,
     zizhan_display_power_runtime_init(&runtime);
     runtime_ready = 1;
   }
+  const int hall_active = (zizhan_hall_follow_active && zizhan_hall_follow_active() != 0) ? 1 : 0;
+  const int lid_closed = (zizhan_outer_lid_closed && zizhan_outer_lid_closed() != 0) ? 1 : 0;
+  const uint32_t fold_mode = zizhan_outer_fold_mode ? zizhan_outer_fold_mode() : 1u;
   const ZizhanDisplayPowerOps phys_ops = {backlight_get, backlight_set, dsi_sequence};
-  const ZizhanDisplayPowerOps muted_ops = {cover_bl_get, cover_bl_set, cover_dsi_noop};
-  const ZizhanDisplayPowerOps *use_ops = cover_muted ? &muted_ops : &phys_ops;
   ZizhanDisplayPowerReport report;
-  const int result = zizhan_display_power_execute(&runtime, use_ops, nullptr, count, in,
-                                                  bytes, uptime_us(), &report);
-  if (result == ZizhanDisplayPowerOk) {
+  int auto_muted = 0;
+  const int result = zizhan_display_power_execute_cover(&runtime, &phys_ops, nullptr, count, in,
+                                                        bytes, hall_active, lid_closed, fold_mode,
+                                                        uptime_us(), &report, &auto_muted);
+  if (auto_muted) {
     if (pong_touch_set_paused) {
-      pong_touch_set_paused((cover_muted || report.target == ZizhanDisplayTargetOff) ? 1 : 0);
+      pong_touch_set_paused(1);
+    }
+    IOLog("ZIZHAN_DISPLAY_POWER: cover-mute AUTO target=off reason=folded-wake saved=%u\n",
+          (unsigned)runtime.cover_saved_bl);
+  }
+  if (result == ZizhanDisplayPowerOk) {
+    if (report.target == ZizhanDisplayTargetOn) {
+      pong_gpu_dcvs_wake();
+    }
+    if (pong_touch_set_paused) {
+      pong_touch_set_paused((runtime.cover_muted || report.target == ZizhanDisplayTargetOff) ? 1 : 0);
     }
     IOLog("ZIZHAN_DISPLAY_POWER: PASS target=%s sequence=%u saved=%u state=%u cover_muted=%u\n",
           report.target == ZizhanDisplayTargetOff ? "off" : "on",
           (unsigned)report.sequence, (unsigned)runtime.saved_level,
-          (unsigned)runtime.state.state, (unsigned)cover_muted);
+          (unsigned)runtime.state.state, (unsigned)runtime.cover_muted);
     uint32_t te_check = 0;
-    if (!cover_muted && PE_parse_boot_argn("zizhan_display_te", &te_check, sizeof te_check) && te_check == 1) {
-      if (report.target == ZizhanDisplayTargetOn) IOSleep(150);   // let the panel resume scanning out
+    if (!runtime.cover_muted && PE_parse_boot_argn("zizhan_display_te", &te_check, sizeof te_check) && te_check == 1) {
+      if (report.target == ZizhanDisplayTargetOn) {
+        IOSleep(150);   // let the panel resume scanning out
+      }
       unsigned te_samples = 0;
       const unsigned te = zizhan_te_edges(86, &te_samples);
       IOLog("ZIZHAN_DISPLAY_POWER: te target=%s gpio86_edges=%u samples=%u\n",
@@ -254,7 +256,9 @@ extern "C" int zizhan_display_power_request(uint32_t count,const uint64_t *in,
           (unsigned)runtime.state.rejected_busy,
           (unsigned)runtime.state.rejected_queue_full);
   } else {
-    if (pong_touch_set_paused && runtime.state.state == 1 && !cover_muted) pong_touch_set_paused(0);
+    if (pong_touch_set_paused && runtime.state.state == 1 && !runtime.cover_muted) {
+      pong_touch_set_paused(0);
+    }
     IOLog("ZIZHAN_DISPLAY_POWER: FAIL fault=%u target=%s sequence=%u saved=%u "
           "restored=%u dsi_failed=%u state=%u\n",
           report.fault,

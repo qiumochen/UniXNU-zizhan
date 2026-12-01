@@ -463,6 +463,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
                     } else {
                         *memory=descriptor;
                         *options=kIOMapAnywhere|kIOMapInhibitCache;
+                        backing->noteCpuMapped();
                         native_adreno_view_diag[1]=native_adreno_view_diag[1]+1;
                         status=kIOReturnSuccess;
                     }

@@ -38,6 +38,7 @@ extern "C" {volatile uint32_t native_adreno_compositor_fence;}
 /* ... and the submitting process of each slot (zizhan: which client's job a stuck ring is on, PongAdrenoScanout.cpp fenceReport). */
 extern "C" {char native_adreno_ib_log_who[4][16];}
 extern "C" void proc_selfname(char *buf, int size);
+extern "C" void pong_gpu_dcvs_on_submit(void);
 /* [0] submit-core poisonings, [1] the caller's return address (low 32 bits); with native_adreno_ring_poison (NativeAdrenoRing.cpp). */
 extern "C" {volatile uint32_t native_adreno_submit_poison[2];}
 /* zizhan GPU timeline (docs/plan/2026-10-31-frame-timeline.md): boot-arg pong_gtrace=<s>; ArmDTPlatform/PongBootReset.h starts it
@@ -258,8 +259,9 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
         if(retired)status=retired;else ++stats_.references_retired;
     }
     if(status)return poison();
-    if(vm_->acquireImported(job.window_start,job.window_bytes))return poison();
-    job={};return kIOReturnSuccess;
+    if(vm_->acquireImported(job.window_start,job.window_bytes)) {return poison();}
+    job.reset();
+    return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::detach()
 {
@@ -426,8 +428,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         /* A poisoned ring may already have consumed the WPTR write, so the
          * referenced buffers cannot be retired here. */
         if(ring_->poisoned()) {
-            *job=Job{};++stats_.poisoned_jobs;
-            for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
+            job->reset();
+            ++stats_.poisoned_jobs;
+            for(size_t i=0;i<handle_count;++i) {job->handles[i]=handles[i];}
             job->count=handle_count;job->queue=queue;job->active=true;
             job->window_start=window_start;job->window_bytes=window_bytes;
             return poison();
@@ -437,6 +440,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     }
     native_adreno_last_submit_us=gtNow();
     native_adreno_last_submit_fence=value;
+    pong_gpu_dcvs_on_submit();
     {
         char submitter[16] = {};
         proc_selfname(submitter, sizeof(submitter));

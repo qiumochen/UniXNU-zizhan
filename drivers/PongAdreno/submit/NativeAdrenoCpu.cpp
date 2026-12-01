@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoMemory.h"
 #include <vm/vm_map.h>
+#include <vm/pmap.h>
 #include <mach/vm_param.h>
 #include <kern/clock.h>
 #include <vm/memory_types.h>
@@ -14,6 +15,8 @@ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
 extern "C" void pmap_set_cache_attributes(ppnum_t pn,unsigned int cacheattr);
 extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 extern "C" unsigned int pmap_disconnect(ppnum_t pn);
+extern "C" kern_return_t pmap_enter(pmap_t pmap,vm_map_address_t v,ppnum_t pn,
+    vm_prot_t prot,vm_prot_t fault_type,unsigned int flags,boolean_t wired,uint8_t mapping_type);
 extern "C" {volatile uint64_t native_adreno_disconnect_stats[2];}
 /* Time and bytes of every CPU cache maintenance pass (the board page shows them per submission), and the pages user BOs made
  * write-combined: [0] ticks, [1] bytes, [2] longest pass in ticks, [3] passes, [4] write-combined pages now. */
@@ -155,12 +158,49 @@ IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,siz
 }
 IOReturn NativeAdrenoDisconnectPages(const NativeAdrenoPhysicalSpan *spans,size_t count)
 {
-    if(!spans || !count)return kIOReturnBadArgument;
+    if(!spans || !count) {return kIOReturnBadArgument;}
     uint64_t pages=0;
     for(size_t i=0;i<count;++i) {
-        if(!managedSpan(spans[i].physical,spans[i].bytes))return kIOReturnBadArgument;
-        for(uint64_t offset=0;offset<spans[i].bytes;offset+=4096,++pages)
+        if(!managedSpan(spans[i].physical,spans[i].bytes)) {return kIOReturnBadArgument;}
+        for(uint64_t offset=0;offset<spans[i].bytes;offset+=4096,++pages) {
             (void)pmap_disconnect((ppnum_t)((spans[i].physical+offset)>>12));
+        }
+    }
+    __atomic_fetch_add(&native_adreno_disconnect_stats[0],1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_adreno_disconnect_stats[1],pages,__ATOMIC_RELAXED);
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoDisconnectPooledPages(void *kernel_va,const NativeAdrenoPhysicalSpan *spans,size_t count,bool write_combined)
+{
+    if(!kernel_va || ((uintptr_t)kernel_va&4095) || !spans || !count) {
+        return kIOReturnBadArgument;
+    }
+    const uintptr_t base=(uintptr_t)kernel_va;
+    for(size_t i=0;i<count;++i) {
+        const NativeAdrenoPhysicalSpan &span=spans[i];
+        if(((span.offset|span.bytes)&4095) || !managedSpan(span.physical,span.bytes) ||
+           span.offset>UINTPTR_MAX-base || span.bytes>UINTPTR_MAX-(base+span.offset)) {
+            return kIOReturnBadArgument;
+        }
+    }
+    uint64_t pages=0;
+    const unsigned int wimg=write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT;
+    for(size_t i=0;i<count;++i) {
+        const NativeAdrenoPhysicalSpan &span=spans[i];
+        for(uint64_t offset=0;offset<span.bytes;offset+=4096,++pages) {
+            const uint64_t pa=span.physical+offset;
+            const ppnum_t pn=(ppnum_t)(pa>>12);
+            const vm_map_address_t kva=(vm_map_address_t)(base+(size_t)span.offset+(size_t)offset);
+            (void)pmap_disconnect(pn);
+            if(write_combined && (pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {
+                pmap_set_cache_attributes(pn,VM_WIMG_WCOMB);
+            }
+            const kern_return_t kr=pmap_enter(kernel_pmap,kva,pn,
+                VM_PROT_READ|VM_PROT_WRITE,VM_PROT_NONE,wimg,TRUE,0u);
+            if(kr!=KERN_SUCCESS) {
+                return kIOReturnVMError;
+            }
+        }
     }
     __atomic_fetch_add(&native_adreno_disconnect_stats[0],1,__ATOMIC_RELAXED);
     __atomic_fetch_add(&native_adreno_disconnect_stats[1],pages,__ATOMIC_RELAXED);

@@ -1078,7 +1078,7 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fds(const uint8_t *fds,
                                             size_t fds_len,
                                             ZizhanVtPvFormatDesc *out,
                                             ZizhanVpuNalState *nal_scratch) {
-    if (!fds || !out || !nal_scratch || fds_len < 86u || fds_len > 16384u) {
+    if (!fds || !out || !nal_scratch || fds_len < 86u || fds_len > 65536u) {
         return ZIZHAN_VTPV_ERR_BAD_DATA;
     }
     zizhan_vpu_mem_zero_local(out, sizeof(*out));

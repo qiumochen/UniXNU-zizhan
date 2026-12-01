@@ -175,6 +175,64 @@ def check_ffmpeg_multiframe_vectors(td: str) -> None:
     )
     assert hfr.returncode == 0 and hfr.stderr.strip() == "", f"HEVC ffmpeg -xerror failed: {hfr.stderr}"
 
+    # VPU-04: Validate 1920x1080 H.264 & HEVC multi-frame vectors with ffprobe + ffmpeg -xerror
+    avcc_1080 = extract_c_byte_array(txt, "kZizhanVpu1080pAvcC")
+    sps_len = int.from_bytes(avcc_1080[6:8], "big")
+    sps_1080 = avcc_1080[8 : 8 + sps_len]
+    pps_off = 8 + sps_len + 1
+    pps_len = int.from_bytes(avcc_1080[pps_off : pps_off + 2], "big")
+    pps_1080 = avcc_1080[pps_off + 2 : pps_off + 2 + pps_len]
+    h264_1080_stream = bytearray()
+    for i in range(4):
+        pkt = extract_c_byte_array(txt, f"kZizhanVpuH264_1080pAu{i}Avcc")
+        if i == 0:
+            h264_1080_stream += b"\x00\x00\x00\x01" + sps_1080 + b"\x00\x00\x00\x01" + pps_1080
+        pos = 0
+        while pos < len(pkt):
+            nlen = int.from_bytes(pkt[pos : pos + 4], "big")
+            h264_1080_stream += b"\x00\x00\x00\x01" + pkt[pos + 4 : pos + 4 + nlen]
+            pos += 4 + nlen
+    h264_1080_path = os.path.join(td, "vpu04_1080p.h264")
+    h264_1080_nv12 = os.path.join(td, "vpu04_1080p_h264.nv12")
+    with open(h264_1080_path, "wb") as fh:
+        fh.write(h264_1080_stream)
+    fr1080 = subprocess.run(
+        [ffmpeg, "-v", "warning", "-xerror", "-y", "-f", "h264", "-i", h264_1080_path, "-f", "rawvideo", "-pix_fmt", "nv12", h264_1080_nv12],
+        capture_output=True, text=True, check=False,
+    )
+    assert fr1080.returncode == 0 and fr1080.stderr.strip() == "", f"1080p H264 ffmpeg failed: {fr1080.stderr}"
+    assert os.path.getsize(h264_1080_nv12) == 4 * (1920 * 1080 * 3 // 2)
+
+    hvcc_1080 = extract_c_byte_array(txt, "kZizhanVpu1080pHvcC")
+    num_arr = hvcc_1080[22]
+    hpos = 23
+    hevc_1080_params = bytearray()
+    for _ in range(num_arr):
+        cnt = int.from_bytes(hvcc_1080[hpos + 1 : hpos + 3], "big")
+        hpos += 3
+        for _ in range(cnt):
+            nlen = int.from_bytes(hvcc_1080[hpos : hpos + 2], "big")
+            hevc_1080_params += b"\x00\x00\x00\x01" + hvcc_1080[hpos + 2 : hpos + 2 + nlen]
+            hpos += 2 + nlen
+    hevc_1080_stream = bytearray(hevc_1080_params)
+    for i in range(4):
+        pkt = extract_c_byte_array(txt, f"kZizhanVpuHevc_1080pAu{i}Hvcc")
+        pos = 0
+        while pos < len(pkt):
+            nlen = int.from_bytes(pkt[pos : pos + 4], "big")
+            hevc_1080_stream += b"\x00\x00\x00\x01" + pkt[pos + 4 : pos + 4 + nlen]
+            pos += 4 + nlen
+    hevc_1080_path = os.path.join(td, "vpu04_1080p.hevc")
+    hevc_1080_nv12 = os.path.join(td, "vpu04_1080p_hevc.nv12")
+    with open(hevc_1080_path, "wb") as fh:
+        fh.write(hevc_1080_stream)
+    efr1080 = subprocess.run(
+        [ffmpeg, "-v", "warning", "-xerror", "-y", "-f", "hevc", "-i", hevc_1080_path, "-f", "rawvideo", "-pix_fmt", "nv12", hevc_1080_nv12],
+        capture_output=True, text=True, check=False,
+    )
+    assert efr1080.returncode == 0 and efr1080.stderr.strip() == "", f"1080p HEVC ffmpeg failed: {efr1080.stderr}"
+    assert os.path.getsize(hevc_1080_nv12) == 4 * (1920 * 1080 * 3 // 2)
+
 
 def write_service_kernel_stubs(stub_dir: str) -> None:
     spec = importlib.util.spec_from_file_location("zizhan_vpu_plan_mod", PLAN_PY)

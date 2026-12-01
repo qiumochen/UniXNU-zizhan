@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define ZIZHAN_VPU_MAX_PARAM_BLOB   2048u
+#define ZIZHAN_VPU_MAX_PARAM_BLOB   4096u
 
 typedef struct {
     uint32_t codec;              /* ZIZHAN_VPU_CODEC_H264 or ZIZHAN_VPU_CODEC_HEVC */

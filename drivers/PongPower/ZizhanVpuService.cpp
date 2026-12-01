@@ -82,18 +82,18 @@ constexpr unsigned kTcsCmdStride        = 20u;
 
 constexpr uint32_t kQueueIova           = ZIZHAN_VPU_IOVA_BASE; /* 0x25800000 */
 constexpr size_t   kQueuePagesMax       = ZIZHAN_IRIS_UC_REGION_SIZE / 4096u; /* 1024 */
-constexpr size_t   kSmmuTablePages      = 400u; /* Covers 776 MiB [0x25800000, 0x56000000) L1+2*L2+388*L3 */
-constexpr size_t   kSmmuTableBytes      = kSmmuTablePages * 4096u; /* 1600 KiB */
-constexpr size_t   kMaxGlobalSmmuRanges = 24576u; /* [P2-2] Covers 1024 queue + 2x ~9000 1080p 4K spans */
+constexpr size_t   kSmmuTablePages      = ZIZHAN_VPU_SMMU_TABLE_PAGES; /* Covers 1160 MiB [0x25800000, 0x6e000000) L1+2*L2+580*L3 */
+constexpr size_t   kSmmuTableBytes      = kSmmuTablePages * 4096u; /* 2400 KiB */
+constexpr size_t   kMaxGlobalSmmuRanges = 196608u; /* [VPU-04] Covers 1024 queue + 2x ~53k 1080p HEVC + 2x ~25k ZC 4K spans */
 constexpr size_t   kFwBounceBytes       = 65536u;
-constexpr size_t   kAnnexbScratchBytes  = ZIZHAN_VPU_INPUT_SLOT_BYTES + 4096u;
+constexpr size_t   kAnnexbScratchBytes  = ZIZHAN_VPU_INPUT_SLOT_BYTES + 16384u;
 
 constexpr uint32_t kMmioPollLimit       = 5000u;
 constexpr uint32_t kHfiBootPollLimit    = 250u;
 constexpr uint32_t kCmdPollLimit        = 250u;
 constexpr uint32_t kSleepCmdPollLimit   = 50u;  /* [P2-1] Tightened poll budget during WillSleep */
-constexpr uint32_t kIpscPollLimit       = 100u;
-constexpr uint32_t kFramePollLimit      = 1000u;
+constexpr uint32_t kIpscPollLimit       = 200u;
+constexpr uint32_t kFramePollLimit      = 2000u;
 
 static uint64_t nowUs() {
     uint64_t ns = 0ULL;
@@ -300,6 +300,13 @@ struct DmaBuf {
         if (preferLow32) {
             desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
                 kernel_task, opts, bytes, 0x00000000fffff000ULL);
+        }
+        /* [VPU-04] For large scattered non-contiguous buffers (e.g. 160-200 MiB 1080p decodeBuf),
+         * prefer inTaskWithOptions first to avoid XNU's restricted compaction path under
+         * inTaskWithPhysicalMask; extractPages() strictly enforces < 64 GiB 36-bit PA on every page. */
+        if (!desc && !contiguous && !preferLow32) {
+            desc = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, opts, bytes, 4096u);
         }
         if (!desc) {
             desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -517,7 +524,7 @@ struct FwSource {
 };
 
 /* Heap-allocated per-session cached MiniIOSurface zero-copy SMMU mapping */
-static constexpr size_t kMaxSurfaceCacheSlots = 16u;
+static constexpr size_t kMaxSurfaceCacheSlots = 32u;
 
 struct SurfaceCacheEntry {
     bool valid = false;
@@ -630,7 +637,7 @@ struct VpuHwRuntime {
     ArmSmmu4KContextConfig smmuCc{};
     ZizhanCamSmmuState smmuSafety{};
 
-    ArmSmmu4KRange mappedRanges[kMaxGlobalSmmuRanges];
+    ArmSmmu4KRange *mappedRanges = nullptr;
     size_t mappedCount = 0u;
 
     uint32_t hfiHeaderId = 1u;
@@ -738,8 +745,17 @@ static void vpuSpiIrq(void *) {
 }
 
 static void irqDrivenPauseUs(void *, uint32_t us) {
+    if (__atomic_load_n(&gIrqWatchdogFired, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    if (gHw && gHw->queueBuf.va &&
+        zizhan_vpu_queue_has_pending(
+            reinterpret_cast<const volatile uint8_t *>(gHw->queueBuf.va),
+            ZIZHAN_IRIS_MSG_Q) != 0) {
+        return;
+    }
     if (__atomic_load_n(&gIrqAttached, __ATOMIC_ACQUIRE) != 0u) {
-        const uint32_t waitMs = (us >= 2000u) ? (us / 1000u) : 1u;
+        const uint32_t waitMs = (us > 2000u) ? (us / 1000u) : 1u;
         assert_wait_timeout(
             reinterpret_cast<event_t>(const_cast<uint32_t *>(&gIrqCount)),
             THREAD_UNINT, waitMs, kMillisecondScale);
@@ -811,7 +827,7 @@ static bool insertSortedRanges(VpuHwRuntime *hw, const ArmSmmu4KRange *add, size
     if (addCount == 0u) {
         return true;
     }
-    if (!hw || !add || addCount > kMaxGlobalSmmuRanges - hw->mappedCount) {
+    if (!hw || !hw->mappedRanges || !add || addCount > kMaxGlobalSmmuRanges - hw->mappedCount) {
         return false;
     }
     size_t pos = 0u;
@@ -829,7 +845,7 @@ static bool insertSortedRanges(VpuHwRuntime *hw, const ArmSmmu4KRange *add, size
 }
 
 static void removeSortedRanges(VpuHwRuntime *hw, const ArmSmmu4KRange *rem, size_t remCount) {
-    if (!hw || !rem || remCount == 0u || hw->mappedCount == 0u) {
+    if (!hw || !hw->mappedRanges || !rem || remCount == 0u || hw->mappedCount == 0u) {
         return;
     }
     size_t writeIdx = 0u;
@@ -1578,6 +1594,11 @@ static void powerOffHardwareLocked(bool forSystemSleep, bool isAutosuspend) {
     }
     hw->metaBuf.release();
     hw->fw.close();
+    if (hw->mappedRanges) {
+        IOFreeData(hw->mappedRanges, kMaxGlobalSmmuRanges * sizeof(ArmSmmu4KRange));
+        hw->mappedRanges = nullptr;
+        hw->mappedCount = 0u;
+    }
 
     /* [P0-2] Clear gHw strictly BEFORE freeing VpuHwRuntime */
     __atomic_store_n(&gHw, static_cast<VpuHwRuntime *>(nullptr), __ATOMIC_RELEASE);
@@ -1626,6 +1647,15 @@ static int powerOnHardwareLocked() {
         return ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
     }
     bzero(hw, sizeof(*hw));
+    hw->mappedRanges = static_cast<ArmSmmu4KRange *>(
+        IOMallocData(kMaxGlobalSmmuRanges * sizeof(ArmSmmu4KRange)));
+    if (!hw->mappedRanges) {
+        IOFreeData(hw, sizeof(VpuHwRuntime));
+        __atomic_store_n(&gPmPhase, ZIZHAN_VPU_PM_OFF, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSleepBusy, 0u, __ATOMIC_RELEASE);
+        return ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
+    }
+    bzero(hw->mappedRanges, kMaxGlobalSmmuRanges * sizeof(ArmSmmu4KRange));
     hw->fw.label = "none";
     hw->hfiHeaderId = 1u;
     hw->hfiPacketId = 1u;

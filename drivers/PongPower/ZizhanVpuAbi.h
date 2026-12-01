@@ -34,18 +34,25 @@ extern "C" {
 #define ZIZHAN_VPU_CMD_TIMEOUT_MS       500u
 #define ZIZHAN_VPU_FRAME_TIMEOUT_MS     2000u
 
-/* Per-session shared memory apertures & SMMU IOVA sub-arenas */
+/* Per-session shared memory apertures & SMMU IOVA sub-arenas
+ * VPU-04 1080p + dual-session sizing:
+ *   - 2 MiB per input slot (8 MiB input ring) holds >= 1 MiB high-bitrate 1080p IDR frames plus
+ *     prepended Annex-B VPS/SPS/PPS parameter sets without truncation or ERR_BUSY;
+ *   - 384 MiB (0x18000000) per-session SMMU sub-arena fits 1080p HEVC internal+DPB+RAW (~205 MiB)
+ *     plus up to 32 cached zero-copy 1080p MiniIOSurface slots (~96 MiB) with >80 MiB spare;
+ *   - [0x25800000, 0x6e000000) = 1160 MiB aperture (1 L1 + 2 L2 + 580 L3 = 583 <= 600 table pages). */
 #define ZIZHAN_VPU_INPUT_SLOT_COUNT     4u
-#define ZIZHAN_VPU_INPUT_SLOT_BYTES     (1024u * 1024u) /* 1 MiB per slot */
-#define ZIZHAN_VPU_INPUT_RING_BYTES     (ZIZHAN_VPU_INPUT_SLOT_COUNT * ZIZHAN_VPU_INPUT_SLOT_BYTES) /* 4 MiB */
+#define ZIZHAN_VPU_INPUT_SLOT_BYTES     (2u * 1024u * 1024u) /* 2 MiB per slot */
+#define ZIZHAN_VPU_INPUT_RING_BYTES     (ZIZHAN_VPU_INPUT_SLOT_COUNT * ZIZHAN_VPU_INPUT_SLOT_BYTES) /* 8 MiB */
 #define ZIZHAN_VPU_SHARED_RAW_BYTES     (4u * 1024u * 1024u) /* 4 MiB (>= 1920x1088 NV12 3.0 MiB) */
 #define ZIZHAN_VPU_EXTRADATA_MAX_BYTES  1024u
 
 #define ZIZHAN_VPU_SESSION_ARENA_BASE   0x26000000u
-#define ZIZHAN_VPU_SESSION_ARENA_STRIDE 0x10000000u /* 256 MiB per session slot */
+#define ZIZHAN_VPU_SESSION_ARENA_STRIDE 0x18000000u /* 384 MiB per session slot */
 #define ZIZHAN_VPU_SMMU_APERTURE_BASE   0x25800000ULL
-#define ZIZHAN_VPU_SMMU_APERTURE_END    0x56000000ULL
+#define ZIZHAN_VPU_SMMU_APERTURE_END    0x6e000000ULL
 #define ZIZHAN_VPU_SMMU_APERTURE_BYTES  (ZIZHAN_VPU_SMMU_APERTURE_END - ZIZHAN_VPU_SMMU_APERTURE_BASE)
+#define ZIZHAN_VPU_SMMU_TABLE_PAGES     600u
 
 enum ZizhanVpuSelector {
     ZizhanVpuSelOpenSession  = 0u,

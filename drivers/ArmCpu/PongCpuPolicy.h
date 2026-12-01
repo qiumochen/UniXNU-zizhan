@@ -113,6 +113,7 @@ static inline uint32_t zizhan_cpu_policy_wait_ms(int legacy_poll, int display_po
 #include <pexpert/pexpert.h>
 #include "../ArmDTPlatform/ZizhanThermalPolicy.h"
 extern "C" uint64_t pong_cpu_idle_mach(unsigned int);
+extern "C" kern_return_t clear_wait(thread_t, wait_result_t);
 extern "C" void (*pong_touch_activity_hook)(void) __attribute__((weak));
 extern "C" int zizhan_display_power_state(void) __attribute__((weak));
 extern "C" void pong_cpu_policy_on_touch(void);

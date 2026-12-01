@@ -1320,7 +1320,7 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_cmtime_le(const uint8_t *raw24, int64_t 
     const int64_t val = (int64_t)zizhan_vpu_le64_get(raw24 + 0u);
     const int32_t scale = (int32_t)zizhan_vpu_le32_get(raw24 + 8u);
     const uint32_t fl = zizhan_vpu_le32_get(raw24 + 12u);
-    if ((fl & 1u) != 0u && (fl & 0xeu) == 0u && scale > 0) {
+    if ((fl & 0x1du) == 1u && scale > 0) {
         *out_us = zizhan_vtpv_cmtime_to_us(val, scale);
         return 1;
     }
@@ -1595,8 +1595,11 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_parse_fdsc_atom(const uint8_t *fdsc_pay,
                         sub += (size_t)csz;
                     }
 
-                    if (sub_dict) {
-                        /* idxk==49 is SampleDescriptionExtensionAtoms in 22H374; also accept strk or any extension atom dict */
+                    if (sub_dict &&
+                        ((has_idxk && idxk_val == 49u) ||
+                         (kstr &&
+                          zizhan_vtpv_str_eq(
+                              kstr, kstr_len, "SampleDescriptionExtensionAtoms")))) {
                         const int src_rc = zizhan_vtpv_scan_sdea_dict(
                             sub_dict, sub_dict_len, codec, &pix_fmt, &cfg_ptr, &cfg_len);
                         if (src_rc != ZIZHAN_VTPV_ERR_OK) {
@@ -2355,23 +2358,41 @@ ZIZHAN_VPU_INLINE int32_t zizhan_vtpv_status_to_vt_err(int st) {
     }
 }
 
-ZIZHAN_VPU_INLINE void zizhan_vtpv_frame_meta_record(
+/* Records an in-flight frame token; if all 64 slots are occupied by distinct pending frames,
+ * deterministically evicts the oldest valid entry (lowest tag) into *out_evicted and returns 1
+ * so the caller can emit 'Demt(FRAME_DROPPED)' instead of silently hanging WaitForAsynchronousFrames. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_frame_meta_record_ex(
     ZizhanVtPvFrameMeta table[ZIZHAN_VTPV_FRAME_META_SLOTS],
     uint64_t tag,
     int64_t guest_frm,
     uint32_t dfl,
     uint64_t sync_req_id,
-    int need_sync_reply) {
+    int need_sync_reply,
+    ZizhanVtPvFrameMeta *out_evicted) {
     if (!table) {
-        return;
+        return 0;
     }
+    int evicted = 0;
     uint32_t idx = (uint32_t)(tag % ZIZHAN_VTPV_FRAME_META_SLOTS);
     if (table[idx].valid && table[idx].tag != tag) {
+        int found_free = 0;
+        uint32_t oldest_idx = idx;
         for (uint32_t i = 0u; i < ZIZHAN_VTPV_FRAME_META_SLOTS; ++i) {
-            if (!table[i].valid) {
+            if (!table[i].valid || table[i].tag == tag) {
                 idx = i;
+                found_free = 1;
                 break;
             }
+            if (table[i].tag < table[oldest_idx].tag) {
+                oldest_idx = i;
+            }
+        }
+        if (!found_free) {
+            idx = oldest_idx;
+            if (out_evicted) {
+                *out_evicted = table[idx];
+            }
+            evicted = 1;
         }
     }
     table[idx].valid = 1u;
@@ -2381,6 +2402,18 @@ ZIZHAN_VPU_INLINE void zizhan_vtpv_frame_meta_record(
     table[idx].tag = tag;
     table[idx].guest_frame_ref = guest_frm;
     table[idx].sync_req_id = sync_req_id;
+    return evicted;
+}
+
+ZIZHAN_VPU_INLINE void zizhan_vtpv_frame_meta_record(
+    ZizhanVtPvFrameMeta table[ZIZHAN_VTPV_FRAME_META_SLOTS],
+    uint64_t tag,
+    int64_t guest_frm,
+    uint32_t dfl,
+    uint64_t sync_req_id,
+    int need_sync_reply) {
+    (void)zizhan_vtpv_frame_meta_record_ex(
+        table, tag, guest_frm, dfl, sync_req_id, need_sync_reply, NULL);
 }
 
 ZIZHAN_VPU_INLINE int zizhan_vtpv_frame_meta_pop(
@@ -2536,6 +2569,29 @@ ZIZHAN_VPU_INLINE void zizhan_vtpv_emit_dropped_frame(
             io->enqueue_to_guest(io->ctx, msg_scratch, rlen);
         }
         *io_sync_reply_pending = 0;
+    }
+}
+
+ZIZHAN_VPU_INLINE void zizhan_vtpv_frame_meta_record_with_io(
+    const ZizhanVtPvHostIo *io,
+    ZizhanVtPvFrameMeta table[ZIZHAN_VTPV_FRAME_META_SLOTS],
+    uint8_t *msg_scratch,
+    size_t msg_cap,
+    const uint8_t session_uuid[ZIZHAN_VTPV_UUID_BYTES],
+    uint64_t tag,
+    int64_t guest_frm,
+    uint32_t dfl,
+    uint64_t sync_req_id,
+    int need_sync_reply) {
+    ZizhanVtPvFrameMeta evicted;
+    zizhan_vpu_mem_zero_local(&evicted, sizeof(evicted));
+    if (zizhan_vtpv_frame_meta_record_ex(
+            table, tag, guest_frm, dfl, sync_req_id, need_sync_reply, &evicted) != 0) {
+        int sync_pend = (evicted.need_sync_reply != 0u) ? 1 : 0;
+        zizhan_vtpv_emit_dropped_frame(
+            io, msg_scratch, msg_cap, session_uuid,
+            evicted.guest_frame_ref, evicted.guest_flags,
+            ZIZHAN_VTPV_ERR_OK, evicted.sync_req_id, &sync_pend);
     }
 }
 

@@ -548,6 +548,7 @@ struct VpuSessionSlot {
     bool inUse = false;
     bool smmuMapped = false;
     bool forceQuarantineDma = false;
+    bool deferUnmapUntilShutdown = false;
     uint32_t slotIndex = 0u;
     uint32_t sessionId = 0u;
     uint64_t estBudgetBytes = 0ULL;
@@ -1343,6 +1344,13 @@ static bool evictSessionSurfaceCacheLocked(VpuSessionSlot *slot, bool resetNextI
             if (!slot->smmuMapped && !retainDma) {
                 /* Full CB was already disabled cleanly via PAS_SHUTDOWN + ArmSmmu4KDisableOwnedContext */
                 ce.smmuMapped = false;
+            } else if (slot->deferUnmapUntilShutdown || isSmmuQuarantined()) {
+                /* [P0-1] Firmware has not confirmed stopping DMA before PAS_SHUTDOWN (or SMMU is
+                 * already poisoned): keep SMMU PTEs mapped until PAS_SHUTDOWN + CB disable! */
+                markSmmuQuarantined();
+                retainSurf = true;
+                retainDma = true;
+                ce.smmuMapped = false;
             } else if (!gHw || !gHw->smmuWin.va || !pong_smmu_lease_lock()) {
                 markSmmuQuarantined();
                 retainSurf = true;
@@ -1404,7 +1412,12 @@ static void unmapAndFreeSessionBuffersLocked(VpuSessionSlot *slot) {
     bool retainDma = evictSessionSurfaceCacheLocked(slot, false);
 
     if (slot->smmuMapped) {
-        if (!gHw || !gHw->smmuWin.va || !pong_smmu_lease_lock()) {
+        if (slot->deferUnmapUntilShutdown || isSmmuQuarantined()) {
+            /* [P0-1] Never unmap an unconfirmed slot's SMMU IOVA while PAS 9 is still running! */
+            markSmmuQuarantined();
+            retainDma = true;
+            slot->smmuMapped = false;
+        } else if (!gHw || !gHw->smmuWin.va || !pong_smmu_lease_lock()) {
             markSmmuQuarantined();
             retainDma = true;
         } else {
@@ -1674,15 +1687,6 @@ static int powerOnHardwareLocked() {
         return ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
     }
     bzero(hw, sizeof(*hw));
-    hw->mappedRanges = static_cast<ArmSmmu4KRange *>(
-        IOMallocData(kMaxGlobalSmmuRanges * sizeof(ArmSmmu4KRange)));
-    if (!hw->mappedRanges) {
-        IOFreeData(hw, sizeof(VpuHwRuntime));
-        __atomic_store_n(&gPmPhase, ZIZHAN_VPU_PM_OFF, __ATOMIC_RELEASE);
-        __atomic_store_n(&gSleepBusy, 0u, __ATOMIC_RELEASE);
-        return ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
-    }
-    bzero(hw->mappedRanges, kMaxGlobalSmmuRanges * sizeof(ArmSmmu4KRange));
     hw->fw.label = "none";
     hw->hfiHeaderId = 1u;
     hw->hfiPacketId = 1u;
@@ -1706,6 +1710,15 @@ static int powerOnHardwareLocked() {
             err = ZIZHAN_VPU_STATUS_ERR_FW_MISSING;
             break;
         }
+        /* [P2-3] Allocate & zero the 6 MiB global SMMU range table strictly AFTER firmware
+         * presence and ELF/MDT layout checks pass so fw-missing fallback does zero 6 MiB churn! */
+        hw->mappedRanges = static_cast<ArmSmmu4KRange *>(
+            IOMallocData(kMaxGlobalSmmuRanges * sizeof(ArmSmmu4KRange)));
+        if (!hw->mappedRanges) {
+            err = ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
+            break;
+        }
+        bzero(hw->mappedRanges, kMaxGlobalSmmuRanges * sizeof(ArmSmmu4KRange));
 
         const size_t metaBytes = static_cast<size_t>((hw->fwPlan.meta_bytes + 4095ULL) & ~4095ULL);
         if (!hw->metaBuf.allocate(metaBytes, true, false, true, false)) {
@@ -1995,9 +2008,21 @@ static void closeSlotLocked(uint32_t idx, bool armIdleTimer) {
 
     int closeRc = ZIZHAN_VPU_STATUS_OK;
     if (gHw && gHw->hfiInitialized) {
-        const bool sleepPreempt = !armIdleTimer && (zizhan_sleep_in_progress() != 0);
         ZizhanVpuMultiIo io{};
-        fillMultiIoLocked(gHw, &io, sleepPreempt);
+        fillMultiIoLocked(gHw, &io, false);
+        int usePreemptCb = 0;
+        uint32_t closePolls = kCmdPollLimit;
+        zizhan_vpu_close_select_io_policy(
+            __atomic_load_n(&gSleepPreemptDeadlineMs, __ATOMIC_ACQUIRE),
+            zizhan_sleep_in_progress(),
+            kCmdPollLimit,
+            kSleepCmdPollLimit,
+            &usePreemptCb,
+            &closePolls);
+        io.sleep_in_progress = (usePreemptCb != 0) ? sleepPreemptExpiredCb : nullptr;
+        io.owner_aborted = nullptr;
+        io.owner_abort_ctx = nullptr;
+        io.cmd_poll_limit = closePolls;
         closeRc = zizhan_vpu_multi_close(&slot->multi, &io, &slot->layout);
         if (slot->multi.hfi.hfi_error_code != 0u) {
             gLastHfiErr = slot->multi.hfi.hfi_error_code;
@@ -2029,9 +2054,15 @@ static void closeSlotLocked(uint32_t idx, bool armIdleTimer) {
             slot->smmuMapped = false; /* Full CB disabled & SMRs restored cleanly by Step 10 */
         } else {
             slot->forceQuarantineDma = true;
+            slot->deferUnmapUntilShutdown = true;
         }
     } else if (faultAct == ZIZHAN_VPU_CLOSE_FAULT_QUARANTINE_SESSION) {
+        markSmmuQuarantined();
         slot->forceQuarantineDma = true;
+        slot->deferUnmapUntilShutdown = true;
+    } else if (zizhan_vpu_close_may_unmap_slot_smmu(faultAct, isSmmuQuarantined() ? 1 : 0) == 0) {
+        slot->forceQuarantineDma = true;
+        slot->deferUnmapUntilShutdown = true;
     }
 
     /* Strictly unmap SMMU IOVAs AFTER HFI_CMD_STOP/CLOSE (or PAS_SHUTDOWN) and BEFORE releasing pages */
@@ -2759,7 +2790,12 @@ public:
             slot->sharedRawBuf.va, slot->sharedRawBuf.len,
             out);
 
-        if (rc == ZIZHAN_VPU_STATUS_OK && (out->out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u) {
+        if (rc == ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE) {
+            if (evictSessionSurfaceCacheLocked(slot, true)) {
+                rc = ZIZHAN_VPU_STATUS_ERR_QUARANTINED;
+                out->status = rc;
+            }
+        } else if (rc == ZIZHAN_VPU_STATUS_OK && (out->out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u) {
             if ((out->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
                 finalizeZeroCopyOutputLocked(slot, out);
             } else if (in->dst_iosurface_id != 0u) {
@@ -2802,11 +2838,17 @@ public:
         const uint64_t prevOut = slot->multi.frames_out;
         ZizhanVpuMultiIo io{};
         fillMultiIoLocked(gHw, &io);
-        const int rc = zizhan_vpu_multi_flush(
+        int rc = zizhan_vpu_multi_flush(
             &slot->multi, in, &io, &slot->layout,
             reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va),
             slot->sharedRawBuf.va, slot->sharedRawBuf.len,
             out);
+        if (rc == ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE) {
+            if (evictSessionSurfaceCacheLocked(slot, true)) {
+                rc = ZIZHAN_VPU_STATUS_ERR_QUARANTINED;
+                out->status = rc;
+            }
+        }
         gTotalFramesOut += (slot->multi.frames_out - prevOut);
         IOLockUnlock(gVpuLock);
         return statusToIoReturn(rc);
@@ -3034,6 +3076,8 @@ extern "C" int zizhan_vpu_kern_configure(void *owner_tag,
     }
     ZizhanVpuMultiIo io{};
     fillMultiIoLocked(gHw, &io);
+    io.owner_aborted = slot->ownerAbortFn;
+    io.owner_abort_ctx = slot->ownerAbortCtx;
     const int rc = zizhan_vpu_multi_configure(
         &slot->multi, in, &io, &slot->layout,
         reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va), out_min_bufs);
@@ -3043,6 +3087,8 @@ extern "C" int zizhan_vpu_kern_configure(void *owner_tag,
 
 extern "C" int zizhan_vpu_kern_update_nal_params(void *owner_tag,
                                                  uint32_t session_id,
+                                                 uint32_t width,
+                                                 uint32_t height,
                                                  uint32_t nal_format,
                                                  const uint8_t *extradata,
                                                  uint32_t extradata_bytes) {
@@ -3058,6 +3104,21 @@ extern "C" int zizhan_vpu_kern_update_nal_params(void *owner_tag,
     }
     const int rc = zizhan_vpu_nal_configure(
         &slot->multi.nal, slot->multi.abi_codec, nal_format, extradata, extradata_bytes);
+    if (rc == ZIZHAN_VPU_STATUS_OK &&
+        slot->multi.hfi.output_started == 0 &&
+        slot->multi.hfi.ipsc_received == 0 &&
+        width >= ZIZHAN_VPU_MIN_DIM && width <= slot->layout.max_coded_width &&
+        height >= ZIZHAN_VPU_MIN_DIM && height <= slot->layout.max_coded_height) {
+        const uint32_t srcAlign = (slot->multi.abi_codec == ZIZHAN_VPU_CODEC_HEVC) ? 32u : 16u;
+        slot->multi.hfi.src_width = zizhan_vpu_align_u32(width, srcAlign);
+        slot->multi.hfi.src_height = zizhan_vpu_align_u32(height, srcAlign);
+        slot->multi.hfi.dst_width = zizhan_vpu_align_u32(slot->multi.hfi.src_width, 128u);
+        slot->multi.hfi.dst_height = zizhan_vpu_align_u32(slot->multi.hfi.src_height, 32u);
+        slot->multi.hfi.crop_left = 0u;
+        slot->multi.hfi.crop_top = 0u;
+        slot->multi.hfi.crop_width = width;
+        slot->multi.hfi.crop_height = height;
+    }
     IOLockUnlock(gVpuLock);
     return rc;
 }
@@ -3185,7 +3246,7 @@ extern "C" int zizhan_vpu_kern_decode_bitstream(void *owner_tag,
     const uint64_t prevOut = slot->multi.frames_out;
     const uint64_t prevDrop = slot->multi.frames_dropped;
 
-    const int rc = zizhan_vpu_multi_decode_frame(
+    int rc = zizhan_vpu_multi_decode_frame(
         &slot->multi, &dArgs, bitstream,
         slot->annexbScratch, kAnnexbScratchBytes,
         &io, &slot->layout,
@@ -3195,7 +3256,10 @@ extern "C" int zizhan_vpu_kern_decode_bitstream(void *owner_tag,
         out);
 
     if (rc == ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE) {
-        (void)evictSessionSurfaceCacheLocked(slot, true);
+        if (evictSessionSurfaceCacheLocked(slot, true)) {
+            rc = ZIZHAN_VPU_STATUS_ERR_QUARANTINED;
+            out->status = rc;
+        }
     } else if (rc == ZIZHAN_VPU_STATUS_OK && (out->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
         finalizeZeroCopyOutputLocked(slot, out);
     }
@@ -3236,17 +3300,33 @@ extern "C" int zizhan_vpu_kern_drain_step(void *owner_tag,
     fillMultiIoLocked(gHw, &io);
     io.owner_aborted = slot->ownerAbortFn;
     io.owner_abort_ctx = slot->ownerAbortCtx;
-    const int rc = zizhan_vpu_multi_drain_step(
+    int rc = zizhan_vpu_multi_drain_step(
         &slot->multi, &io, &slot->layout,
         reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va),
         slot->sharedRawBuf.va, slot->sharedRawBuf.len,
         timeout_ms, out, out_done);
-    if (rc == ZIZHAN_VPU_STATUS_OK && (out->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
+    if (rc == ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE) {
+        if (evictSessionSurfaceCacheLocked(slot, true)) {
+            rc = ZIZHAN_VPU_STATUS_ERR_QUARANTINED;
+            out->status = rc;
+        }
+    } else if (rc == ZIZHAN_VPU_STATUS_OK && (out->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
         finalizeZeroCopyOutputLocked(slot, out);
     }
     gTotalFramesOut += (slot->multi.frames_out - prevOut);
     IOLockUnlock(gVpuLock);
     return rc;
+}
+
+extern "C" int zizhan_vpu_kern_is_output_started(void *owner_tag, uint32_t session_id) {
+    if (!gVpuLock || session_id == 0u) {
+        return 0;
+    }
+    IOLockLock(gVpuLock);
+    VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
+    const int started = (slot && slot->multi.hfi.output_started != 0) ? 1 : 0;
+    IOLockUnlock(gVpuLock);
+    return started;
 }
 
 extern "C" int zizhan_vpu_kern_needs_hw_drain(void *owner_tag, uint32_t session_id) {
@@ -3323,6 +3403,7 @@ extern "C" void zizhan_vpu_sleep_preempt(void) {
     if (!gVpuLock) {
         return;
     }
+    zizhan_vpu_kern_wake_waiters();
     IOLockLock(gVpuLock);
     if (gIdleTimer) {
         gIdleTimer->cancelTimeout();

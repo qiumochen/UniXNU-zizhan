@@ -3568,6 +3568,340 @@ static void test_vpu05_bframe_fdsc_zc_dynres_sigkill_and_fw_fallback(void) {
         free(ly);
         free(smmu);
     }
+
+    /* 5. [Gate A P1-2] CMTimeFlags: accept Valid (0x1) & Valid|HasBeenRounded (0x3);
+     *    reject PositiveInfinity (0x5), NegativeInfinity (0x9), Indefinite (0x11, 0x13) */
+    {
+        uint8_t raw24[24];
+        int64_t us = -1LL;
+        memset(raw24, 0, sizeof(raw24));
+        vt_le64_put(raw24 + 0u, 3003ULL);
+        zizhan_vpu_le32_put(raw24 + 8u, 30000u);
+
+        zizhan_vpu_le32_put(raw24 + 12u, 0x1u); /* kCMTimeFlags_Valid */
+        assert(zizhan_vtpv_parse_cmtime_le(raw24, &us) == 1 && us == 100100LL);
+
+        us = -1LL;
+        zizhan_vpu_le32_put(raw24 + 12u, 0x3u); /* kCMTimeFlags_Valid | kCMTimeFlags_HasBeenRounded */
+        assert(zizhan_vtpv_parse_cmtime_le(raw24, &us) == 1 && us == 100100LL);
+
+        zizhan_vpu_le32_put(raw24 + 12u, 0x5u);  /* PositiveInfinity */
+        assert(zizhan_vtpv_parse_cmtime_le(raw24, &us) == 0);
+        zizhan_vpu_le32_put(raw24 + 12u, 0x9u);  /* NegativeInfinity */
+        assert(zizhan_vtpv_parse_cmtime_le(raw24, &us) == 0);
+        zizhan_vpu_le32_put(raw24 + 12u, 0x11u); /* Indefinite */
+        assert(zizhan_vtpv_parse_cmtime_le(raw24, &us) == 0);
+        zizhan_vpu_le32_put(raw24 + 12u, 0x13u); /* HasBeenRounded | Indefinite */
+        assert(zizhan_vtpv_parse_cmtime_le(raw24, &us) == 0);
+        zizhan_vpu_le32_put(raw24 + 12u, 0x2u);  /* Missing Valid bit */
+        assert(zizhan_vtpv_parse_cmtime_le(raw24, &us) == 0);
+    }
+
+    /* 6. [Gate A P1-1] Full 64-slot frameMeta table eviction: never silently overwrites in-flight
+     *    frame token; evicts oldest tag and emits Demt(FRAME_DROPPED, 0) + pending sync dfrm reply! */
+    {
+        const uint8_t sess_uuid[16] = {0xaa, 0xbb, 0xcc, 0xdd};
+        uint8_t scratch[2048];
+        MockVtHostCtx m;
+        ZizhanVtPvHostIo io;
+        ZizhanVtPvFrameMeta fmeta[ZIZHAN_VTPV_FRAME_META_SLOTS];
+        memset(&m, 0, sizeof(m));
+        memset(&io, 0, sizeof(io));
+        memset(fmeta, 0, sizeof(fmeta));
+        m.next_req_id = 500ULL;
+        io.ctx = &m;
+        io.alloc_host_req_id = mock_vt_alloc_req_id;
+        io.is_stopping = mock_vt_is_stopping;
+        io.enqueue_to_guest = mock_vt_enqueue;
+        io.send_host_req_and_wait = mock_vt_send_req_and_wait;
+        io.bounce_to_surface = mock_vt_bounce;
+
+        for (uint32_t i = 0u; i < ZIZHAN_VTPV_FRAME_META_SLOTS; ++i) {
+            const uint64_t tag = 100ULL + (uint64_t)i;
+            zizhan_vtpv_frame_meta_record_with_io(
+                &io, fmeta, scratch, sizeof(scratch), sess_uuid,
+                tag, (int64_t)(7000 + i),
+                (i == 0u) ? 0u : ZIZHAN_VTPV_DEC_FLAG_ASYNC,
+                9000ULL + i, (i == 0u) ? 1 : 0);
+        }
+        assert(m.out_count == 0u); /* No eviction while filling slots 0..63 */
+
+        /* 65th frame (tag=164): MUST evict oldest tag=100 (guest_frm=7000, sync_req_id=9000) */
+        zizhan_vtpv_frame_meta_record_with_io(
+            &io, fmeta, scratch, sizeof(scratch), sess_uuid,
+            164ULL, 7064LL, ZIZHAN_VTPV_DEC_FLAG_ASYNC, 9064ULL, 0);
+        assert(m.out_count == 2u); /* 1 Demt(FRAME_DROPPED, err=0) + 1 sync dfrm reply(9000) */
+
+        ZizhanVtPvMessage pm0;
+        ZizhanVtPvMessage pm1;
+        assert(zizhan_vtpv_parse_message(m.out_pkts[0], m.out_lens[0], &pm0) == 0);
+        assert(zizhan_vtpv_parse_message(m.out_pkts[1], m.out_lens[1], &pm1) == 0);
+        int64_t dfrm_ref = 0LL;
+        int32_t derr = -1;
+        uint32_t dinf = 0u;
+        assert(pm0.kind == ZIZHAN_VTPV_MSG_DEMT);
+        assert(zizhan_vtpv_get_s64(&pm0, ZIZHAN_VTPV_KEY_FRM, &dfrm_ref) == 0 && dfrm_ref == 7000LL);
+        assert(zizhan_vtpv_get_s32(&pm0, ZIZHAN_VTPV_KEY_ERR, &derr) == 0 && derr == ZIZHAN_VTPV_ERR_OK);
+        assert(zizhan_vtpv_get_u32(&pm0, ZIZHAN_VTPV_KEY_INF, &dinf) == 0 &&
+               dinf == ZIZHAN_VTPV_INFO_FRAME_DROPPED);
+        assert(pm1.kind == ZIZHAN_VTPV_MSG_DFRM && pm1.flags == ZIZHAN_VTPV_FLAG_REPLY &&
+               pm1.request_id == 9000ULL);
+
+        ZizhanVtPvFrameMeta popped;
+        assert(zizhan_vtpv_frame_meta_pop(fmeta, 100ULL, &popped) == 0);
+        assert(zizhan_vtpv_frame_meta_pop(fmeta, 164ULL, &popped) == 1 &&
+               popped.guest_frame_ref == 7064LL);
+    }
+
+    /* 7. [Gate A P2-3] 'fdsc' sub-dict isolation: unrelated outer extension dicts containing
+     *    poisonous 'fiel'={2} or bogus 'avcC' MUST be ignored while idxk==49 SDEA dict succeeds! */
+    {
+        uint8_t *fdsc = (uint8_t *)calloc(1u, 4096u);
+        ZizhanVpuNalState *nal = (ZizhanVpuNalState *)calloc(1u, sizeof(*nal));
+        assert(fdsc && nal);
+
+        size_t pos = 8u;
+        zizhan_vtpv_be32_put(fdsc + pos, 12u);
+        zizhan_vtpv_be32_put(fdsc + pos + 4u, ZIZHAN_VTPV_ATOM_MDIA);
+        zizhan_vpu_le32_put(fdsc + pos + 8u, ZIZHAN_VTPV_ATOM_VIDE);
+        pos += 12u;
+        zizhan_vtpv_be32_put(fdsc + pos, 16u);
+        zizhan_vtpv_be32_put(fdsc + pos + 4u, ZIZHAN_VTPV_ATOM_VDIM);
+        zizhan_vpu_le32_put(fdsc + pos + 8u, 1920u);
+        zizhan_vpu_le32_put(fdsc + pos + 12u, 1080u);
+        pos += 16u;
+        zizhan_vtpv_be32_put(fdsc + pos, 12u);
+        zizhan_vtpv_be32_put(fdsc + pos + 4u, ZIZHAN_VTPV_ATOM_CODC);
+        zizhan_vpu_le32_put(fdsc + pos + 8u, ZIZHAN_VTPV_CODEC_AVC1);
+        pos += 12u;
+
+        const size_t extn_hdr = pos;
+        pos += 8u;
+        const size_t outer_dict = pos;
+        pos += 8u;
+
+        /* Unrelated sub-dict (strk = "VendorPrivateMetadata") with poisonous fiel={2} */
+        {
+            const size_t kv_bad = pos;
+            pos += 8u;
+            uint8_t bp_k[128];
+            const size_t klen = build_bplist_single_ascii(bp_k, sizeof(bp_k), "VendorPrivateMetadata");
+            zizhan_vtpv_be32_put(fdsc + pos, (uint32_t)(8u + klen));
+            zizhan_vtpv_be32_put(fdsc + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(fdsc + pos + 8u, bp_k, klen);
+            pos += 8u + klen;
+
+            const size_t sub_bad = pos;
+            pos += 8u;
+            const size_t kv_fiel = pos;
+            pos += 8u;
+            const size_t flen = build_bplist_single_ascii(bp_k, sizeof(bp_k), "fiel");
+            zizhan_vtpv_be32_put(fdsc + pos, (uint32_t)(8u + flen));
+            zizhan_vtpv_be32_put(fdsc + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(fdsc + pos + 8u, bp_k, flen);
+            pos += 8u + flen;
+            const uint8_t bad_fiel[2] = {2u, 0u};
+            uint8_t bp_d[128];
+            const size_t dlen = build_bplist_single_data(bp_d, sizeof(bp_d), bad_fiel, sizeof(bad_fiel));
+            zizhan_vtpv_be32_put(fdsc + pos, (uint32_t)(8u + dlen));
+            zizhan_vtpv_be32_put(fdsc + pos + 4u, ZIZHAN_VTPV_ATOM_DATV);
+            memcpy(fdsc + pos + 8u, bp_d, dlen);
+            pos += 8u + dlen;
+            zizhan_vtpv_be32_put(fdsc + kv_fiel, (uint32_t)(pos - kv_fiel));
+            zizhan_vtpv_be32_put(fdsc + kv_fiel + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+            zizhan_vtpv_be32_put(fdsc + sub_bad, (uint32_t)(pos - sub_bad));
+            zizhan_vtpv_be32_put(fdsc + sub_bad + 4u, ZIZHAN_VTPV_ATOM_DICT);
+            zizhan_vtpv_be32_put(fdsc + kv_bad, (uint32_t)(pos - kv_bad));
+            zizhan_vtpv_be32_put(fdsc + kv_bad + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        /* Legitimate idxk==49 SampleDescriptionExtensionAtoms sub-dict */
+        {
+            const size_t kv_ok = pos;
+            pos += 8u;
+            zizhan_vtpv_be32_put(fdsc + pos, 10u);
+            zizhan_vtpv_be32_put(fdsc + pos + 4u, ZIZHAN_VTPV_ATOM_IDXK);
+            vt_le16_put(fdsc + pos + 8u, 49u);
+            pos += 10u;
+
+            const size_t sub_ok = pos;
+            pos += 8u;
+            const size_t kv_avcc = pos;
+            pos += 8u;
+            uint8_t bp_k[64];
+            const size_t klen = build_bplist_single_ascii(bp_k, sizeof(bp_k), "avcC");
+            zizhan_vtpv_be32_put(fdsc + pos, (uint32_t)(8u + klen));
+            zizhan_vtpv_be32_put(fdsc + pos + 4u, ZIZHAN_VTPV_ATOM_STRK);
+            memcpy(fdsc + pos + 8u, bp_k, klen);
+            pos += 8u + klen;
+            uint8_t bp_d[256];
+            const size_t dlen = build_bplist_single_data(
+                bp_d, sizeof(bp_d), kZizhanVpu1080pAvcC, sizeof(kZizhanVpu1080pAvcC));
+            zizhan_vtpv_be32_put(fdsc + pos, (uint32_t)(8u + dlen));
+            zizhan_vtpv_be32_put(fdsc + pos + 4u, ZIZHAN_VTPV_ATOM_DATV);
+            memcpy(fdsc + pos + 8u, bp_d, dlen);
+            pos += 8u + dlen;
+            zizhan_vtpv_be32_put(fdsc + kv_avcc, (uint32_t)(pos - kv_avcc));
+            zizhan_vtpv_be32_put(fdsc + kv_avcc + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+            zizhan_vtpv_be32_put(fdsc + sub_ok, (uint32_t)(pos - sub_ok));
+            zizhan_vtpv_be32_put(fdsc + sub_ok + 4u, ZIZHAN_VTPV_ATOM_DICT);
+            zizhan_vtpv_be32_put(fdsc + kv_ok, (uint32_t)(pos - kv_ok));
+            zizhan_vtpv_be32_put(fdsc + kv_ok + 4u, ZIZHAN_VTPV_ATOM_KEYV);
+        }
+
+        zizhan_vtpv_be32_put(fdsc + outer_dict, (uint32_t)(pos - outer_dict));
+        zizhan_vtpv_be32_put(fdsc + outer_dict + 4u, ZIZHAN_VTPV_ATOM_DICT);
+        zizhan_vtpv_be32_put(fdsc + extn_hdr, (uint32_t)(pos - extn_hdr));
+        zizhan_vtpv_be32_put(fdsc + extn_hdr + 4u, ZIZHAN_VTPV_ATOM_EXTN);
+        zizhan_vtpv_be32_put(fdsc + 0u, (uint32_t)pos);
+        zizhan_vtpv_be32_put(fdsc + 4u, ZIZHAN_VTPV_ATOM_FDSC);
+
+        ZizhanVtPvFormatDesc parsed_fd;
+        assert(zizhan_vtpv_parse_fdsc_atom(fdsc + 8u, pos - 8u, &parsed_fd, nal) == ZIZHAN_VTPV_ERR_OK);
+        assert(parsed_fd.width == 1920u && parsed_fd.height == 1080u);
+
+        free(nal);
+        free(fdsc);
+    }
+
+    /* 8. [Gate A P0-2] Post-WillSleep reopen (or pre-FirstIpsc ABR 'fdsc') across resolution
+     *    (128x128 -> 256x256 while output_started==0): returns stale held surfaces via Dfub,
+     *    emits new 'Dpba(256x256)', pre-binds 256x256 zero-copy surfaces ahead of FirstIpsc,
+     *    and decodes the very first post-wake IDR in ZERO_COPY! */
+    {
+        ZizhanVpuMultiLayout *ly = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly));
+        ZizhanVpuMultiSession *ms = (ZizhanVpuMultiSession *)calloc(1u, sizeof(*ms));
+        VtMockIris2 *fw = (VtMockIris2 *)calloc(1u, sizeof(*fw));
+        ZizhanVpuConfigArgs *cfg = (ZizhanVpuConfigArgs *)calloc(1u, sizeof(*cfg));
+        uint8_t *scratch = (uint8_t *)calloc(1u, ZIZHAN_VPU_INPUT_SLOT_BYTES + 4096u);
+        assert(ly && ms && fw && cfg && scratch);
+        assert(zizhan_vpu_multi_layout_init_codec(
+                   ly, 0u, ZIZHAN_VPU_CODEC_H264, 1920u, 1088u, 8u) == 0);
+        fw->uc_mem = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
+        fw->in_ring = (uint8_t *)calloc(1u, ZIZHAN_VPU_INPUT_RING_BYTES);
+        fw->dec_mem = (uint8_t *)calloc(1u, ly->decode_backing_bytes);
+        assert(fw->uc_mem && fw->in_ring && fw->dec_mem);
+        fw->ly = ly;
+        fw->fw_hdr_id = 1u;
+        fw->fw_pkt_id = 1u;
+        fw->cur_w = 256u;
+        fw->cur_h = 256u;
+        zizhan_vpu_queues_init(fw->uc_mem, ZIZHAN_VPU_IOVA_BASE,
+                               (volatile uint32_t *)(uintptr_t)(fw->uc_mem + ZIZHAN_IRIS_SFR_OFFSET));
+
+        uint32_t hdr = 1u;
+        uint32_t pkt = 1u;
+        ZizhanVpuMultiIo io;
+        memset(&io, 0, sizeof(io));
+        io.uc_va = fw->uc_mem;
+        io.io_header_id = &hdr;
+        io.io_packet_id = &pkt;
+        io.vidc_io.context = fw;
+        io.vidc_io.read32 = vt_vidc_r32;
+        io.vidc_io.write32 = vt_vidc_w32;
+        io.vidc_io.delay_us = vt_vidc_delay;
+        io.poll_pause_us = vt_vidc_delay;
+        io.clean_poc = vt_clean_poc;
+        io.clean_ctx = fw;
+        io.cmd_poll_limit = 16u;
+        io.ipsc_poll_limit = 16u;
+        io.frame_poll_limit = 16u;
+
+        /* Session was at dpbaWidth=128x128 before sleep; after sleep reopen, savedFormat is 256x256 */
+        uint32_t dpba_w = 128u;
+        uint32_t dpba_h = 128u;
+        ZizhanVtHeldPool held;
+        memset(&held, 0, sizeof(held));
+        const uint8_t stale_uuid[16] = {0x77u, 0x88u};
+        assert(zizhan_vtpv_held_record(&held, 501u, stale_uuid, 0) == 0);
+
+        assert(zizhan_vpu_multi_open(
+                   ms, 71u, ZIZHAN_VPU_CODEC_H264, 1920u, 1088u,
+                   ZIZHAN_VPU_OPEN_FLAG_DECODE_ORDER | ZIZHAN_VPU_OPEN_FLAG_ZERO_COPY_SURFACE,
+                   &io, ly) == ZIZHAN_VPU_STATUS_OK);
+        cfg->abi_version = ZIZHAN_VPU_ABI_VERSION;
+        cfg->session_id = 71u;
+        cfg->nal_format = ZIZHAN_VPU_NAL_FMT_AVCC;
+        cfg->pixel_format = ZIZHAN_VPU_PIXFMT_NV12_VIDEO;
+        cfg->output_order = ZIZHAN_VPU_ORDER_DECODE;
+        cfg->width = 256u;
+        cfg->height = 256u;
+        cfg->extradata_bytes = sizeof(kZizhanVpuSampleAvcC);
+        memcpy(cfg->extradata, kZizhanVpuSampleAvcC, sizeof(kZizhanVpuSampleAvcC));
+        assert(zizhan_vpu_multi_configure(ms, cfg, &io, ly, fw->dec_mem, NULL) == ZIZHAN_VPU_STATUS_OK);
+        assert(ms->hfi.output_started == 0);
+
+        /* P0-2 pre-FirstIpsc check triggers because savedFormat(256x256) != dpba(128x128) and output_started==0 */
+        assert(cfg->width != dpba_w || cfg->height != dpba_h);
+        uint8_t returned_uuids[ZIZHAN_VTPV_MAX_HELD_SURFACES * ZIZHAN_VTPV_UUID_BYTES];
+        const size_t ret_cnt = zizhan_vtpv_held_drain_all(&held, returned_uuids);
+        assert(ret_cnt == 1u && memcmp(returned_uuids, stale_uuid, 16u) == 0);
+
+        const uint8_t sess_uuid[16] = {0x31u, 0x32u};
+        uint8_t msg_buf[2048];
+        uint8_t pls_buf[1024];
+        const size_t dfub_len = zizhan_vtpv_build_dfub(
+            msg_buf, sizeof(msg_buf), sess_uuid, returned_uuids, (uint32_t)ret_cnt);
+        assert(dfub_len > 0u);
+        dpba_w = cfg->width;
+        dpba_h = cfg->height;
+        const size_t dpba_len = zizhan_vtpv_build_dpba(
+            msg_buf, sizeof(msg_buf), pls_buf, sizeof(pls_buf),
+            sess_uuid, dpba_w, dpba_h, ZIZHAN_VPU_PIXFMT_NV12_VIDEO);
+        assert(dpba_len > 0u);
+
+        /* Bind 4x 256x256 zero-copy surfaces BEFORE FirstIpsc and decode post-wake IDR */
+        const uint32_t surf_256_bytes = zizhan_vpu_h264d_raw_nv12_size(256u, 256u);
+        uint32_t next_surf_iova = zizhan_vpu_align_u32(ly->iova_end + ZIZHAN_VPU_DEC_GUARD_BYTES, 4096u);
+        uint8_t *surf_mem[4];
+        MockZcSurface surfs[4];
+        memset(surfs, 0, sizeof(surfs));
+        fw->surfaces = surfs;
+        fw->surface_count = 4u;
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            surf_mem[s] = (uint8_t *)calloc(1u, surf_256_bytes);
+            assert(surf_mem[s] != NULL);
+            surfs[s].sid = 950u + s;
+            surfs[s].bytes = surf_256_bytes;
+            surfs[s].iova = next_surf_iova;
+            surfs[s].pixels = surf_mem[s];
+            surfs[s].holders = 1;
+            surfs[s].smmu_mapped = 1;
+            assert(zizhan_vpu_multi_bind_zc_slot(
+                       ms, &io, ly, fw->dec_mem, surfs[s].iova, surfs[s].bytes, surfs[s].sid, NULL) ==
+                   ZIZHAN_VPU_STATUS_OK);
+            next_surf_iova += surf_256_bytes + ZIZHAN_VPU_DEC_GUARD_BYTES;
+        }
+
+        ZizhanVpuDecodeArgs da;
+        ZizhanVpuDecodeOut dout;
+        memset(&da, 0, sizeof(da));
+        da.session_id = 71u;
+        da.flags = ZIZHAN_VPU_DEC_FLAG_SYNC_WAIT;
+        da.frame_id = 1ULL;
+        da.pts_us = 1000LL;
+        da.bitstream_bytes = kZizhanVpuH264MultiVecs[0].avcc_bytes;
+        assert(zizhan_vpu_multi_decode_frame(
+                   ms, &da, kZizhanVpuH264MultiVecs[0].avcc, scratch,
+                   ZIZHAN_VPU_INPUT_SLOT_BYTES + 4096u, &io, ly,
+                   fw->in_ring, fw->dec_mem, NULL, 0u, &dout) == ZIZHAN_VPU_STATUS_OK);
+        assert((dout.out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u);
+        assert(dout.crop_width == 256u && dout.crop_height == 256u);
+        assert(dout.reserved[0] >= 950ULL && dout.reserved[0] < 954ULL);
+        assert(zizhan_vpu_multi_close(ms, &io, ly) == ZIZHAN_VPU_STATUS_OK);
+
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            free(surf_mem[s]);
+        }
+        free(fw->dec_mem);
+        free(fw->in_ring);
+        free(fw->uc_mem);
+        free(scratch);
+        free(cfg);
+        free(fw);
+        free(ms);
+        free(ly);
+    }
 }
 
 int main(void) {

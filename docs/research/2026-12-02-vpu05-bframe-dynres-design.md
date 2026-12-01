@@ -159,6 +159,27 @@
 
 在保留既有 Stage 1..8 及 256 MB Jetsam 内存水位三保险的基础上，新增三大真实场景压测阶段（总耗时控制在 `<= 15 s`，远低于 `40 s` 上限）：
 
-1. **Stage 9 — `BFRAME_DONE`**：使用 `libx264`（Main/High Profile，`bf=2`）与 `libx265`（Main Profile，`bframes=2`）生成的 12 帧逐帧异色测试流（经 macOS 原生 `CoreMedia` + `VideoToolbox` 软解交叉验证 `PTS != DTS`、`OSStatus=0`、像素精确一致），硬解校验 0 回调错误、12 个 `PTS` 集合完整不丢不重、`hw_accel=1`、零拷贝计数递增（`zc_delta >= 24`）、每帧像素 `tl/mid/br` 零误差，并验证 `kVTDecodeFrame_DoNotOutputFrame` 预热帧精确标记 `kVTDecodeInfo_FrameDropped` 不污染输出计数。
+1. **Stage 9 — `BFRAME_DONE`**：使用 `libx264`（Main/High Profile，`bf=2`）与 `libx265`（Main Profile，`bframes=2`）生成的 12 帧逐帧异色测试流（经 macOS 原生 `CoreMedia` + `VideoToolbox` 软解交叉验证 `PTS != DTS`、`OSStatus=0`、像素精确一致），硬解校验 0 回调错误、12 个 `PTS` 集合完整不丢不重、回调乱序对数 `h264_reordered >= 4` 且 `hevc_reordered >= 4`、`hw_accel=1`、每帧像素 `tl/mid/br` 零误差，并分别在 H.264 与 HEVC 上执行 6 帧 `kVTDecodeFrame_DoNotOutputFrame` 预热轮次验证精确标记 `(infoFlags & kVTDecodeInfo_FrameDropped) != 0` 不污染输出计数，四轮合计精确命中 `zc_delta == 36`（`12 + 12 + 6 + 6`）。
 2. **Stage 10 — `DYNRES_DONE`**：在**同一个 `VTDecompressionSession`** 上直接通过 `VTDecompressionSessionDecodeFrame` 连续无缝硬解 `1280x720`（6 帧）-> `1920x1080`（8 帧）-> `1280x720`（6 帧）（覆盖 H.264 与 HEVC 共 40 帧，并验证跨编码样本精准返回 `-12916` `kVTFormatDescriptionChangeNotSupportedErr`），校验 0 错误、`zc_delta == 40`（全程维持 100% 零拷贝）、两档分辨率采样点像素零误差、`smmu_quarantined == 0`。
 3. **Stage 11 — `SIGKILL_RECOVERY_DONE`**：`fork()` 子进程（独立提升 Jetsam 水位至 256 MB）打开硬解会话并在循环解码中途通过管道通知父进程；父进程立即发送 `kill(pid, SIGKILL)` 并 `waitpid` 确认信号终止，核验 `smmu_quarantined == 0`，等待 `2100 ms` 核验准确回落 `PM_OFF`（`pas_x0=0`、无 SMMU 故障、`autosuspend_offs` 递增），紧接着在父进程再跑一轮 1080p 硬解确认 100% 满血恢复。
+
+---
+
+## 5. Gate A Round 1 独立审查闭环记录（基于 `f11d62e307771542b65a866c56ae3b86406b0fca`）
+
+针对 `f11d62e3` 的 `2 P0 + 4 P1 + 3 P2` 共 9 项审查发现已全量闭环并补齐确定性主机单测：
+
+1. **`P0-1`（`closeSlotLocked` 休眠过早中断与 `QUARANTINE_SESSION` 先解映后 DMA 风险）**：
+   - `closeSlotLocked` 严禁挂载 `sleepInProgressUserCb`（否则 `zizhan_sleep_in_progress() != 0` 时第 0 次轮询即短路 `STOP/CLOSE`，而同伴活跃会话使 VPU 尚未 `PAS_SHUTDOWN`）；改为通过 `zizhan_vpu_close_select_io_policy` 仅在 `gSleepPreemptDeadlineMs != 0` 时挂载 `sleepPreemptExpiredCb`（`300 ms` 预算），普通关闭在 `sleep_in_progress` 下仅收紧 `cmd_poll_limit = 50u`；
+   - 当 `zizhan_vpu_multi_close` 返回 `ZIZHAN_VPU_STATUS_ERR_QUARANTINED` 且硬件尚未 `PAS_SHUTDOWN`（如另一活跃会话仍在运行）时，`zizhan_vpu_close_may_unmap_slot_smmu` 阻止提前解映该槽位 `inputRing`/`decodeBuf`/`surfCache` 的 SMMU IOVA，推迟至硬件真正执行 `PAS_SHUTDOWN(9)` 后再统一解映并释放物理页，彻底消除活跃 VPU DMA 写后解映窗口；
+   - `zizhan_vpu_sleep_preempt()` 入口在获取 `gVpuLock` 前先调用 `zizhan_vpu_kern_wake_waiters()` 唤醒正在等待中断的工作线程，消除休眠抢占锁竞争等待。
+2. **`P0-2`（`WillSleep` 跨分辨率重开及 `FirstIpsc` 前 `'fdsc'` 切换的 `'Dpba'` 同步）**：
+   - `VtKernelSession` 独立追踪最后一次向客端通告的 `dpbaWidth` / `dpbaHeight`，并在 `ZizhanVpuService` 导出 `zizhan_vpu_kern_is_output_started`（同时在 `output_started == 0 && ipsc_received == 0` 时由 `zizhan_vpu_kern_update_nal_params` 同步更新 `hfi.{src_*, dst_*, crop_*}`）；
+   - `handleWorkerDfrm` 在调用 `replenishZeroCopySurfaces(s)` 之前检查：若会话处于 `output_started == 0`（含 `WillSleep` 唤醒重开或首帧 `FirstIpsc` 前收到新 `'fdsc'`）且 `fdscResChanged` 或 `savedFormat.{width,height} != dpba{Width,Height}`，立即经 `'Dfub'` 退还全部挂起旧表面、更新 `s->width/height` 与 `dpbaWidth/dpbaHeight`、发送新尺寸 `'Dpba'` 并清零 `fdscResChanged`，确保首帧即拉取新尺寸 `IOSurface` 走 100% 零拷贝。
+3. **`P1-1`（`PORT_BITSTREAM` `HFI_PROP_NO_OUTPUT`/损毁丢帧隔离、`DECODE_ORDER` 零超时与 `frameMeta[64]` 满环安全驱逐）**：
+   - `zizhan_vpu_multi_parse_msg` Pass 2 按 `pkt_port` 严格隔离 `PORT_BITSTREAM` 与 `PORT_RAW` 的 `NO_OUTPUT`/损毁/溢出标志；当 `HFI_BUFFER_BITSTREAM` 带回 `NO_OUTPUT`/损毁/溢出（或非 `LAST` 空 `HFI_BUFFER_RAW` 损毁）时递增 `ms->frames_dropped` 并从 `pts_ring` 弹出对应 `tag`，`DECODE_ORDER` 立即退出轮询置位 `ZIZHAN_VPU_OUT_FLAG_DROPPED` 由 `handleWorkerDfrm` 补发 `Demt(FRAME_DROPPED, 0)`；
+   - `frameMeta[64]` 满载时通过 `zizhan_vtpv_frame_meta_record_ex` 安全驱逐最老表项并补发 `Demt(FRAME_DROPPED, 0)`（及同步 `dfrm` 回复），杜绝客端 `[duct + 0x30]` 泄漏与 `WaitForAsynchronousFrames` 永久挂起。
+4. **`P1-2`（`CMTimeFlags` 位掩码修正）**：`zizhan_vtpv_parse_cmtime_le` 改为 `((fl & 0x1du) == 1u && scale > 0)`，兼容 `kCMTimeFlags_HasBeenRounded (0x2)`（即 `fl == 0x3`）同时拒绝 `PositiveInfinity`/`NegativeInfinity`/`Indefinite`。
+5. **`P1-3`（动态切分辨率表面淘汰隔离统一）**：`ZizhanVpuUserClient::handleDecodeFrame`/`handleFlush` 与 `zizhan_vpu_kern_decode_bitstream`/`zizhan_vpu_kern_drain_step` 统一检查 `evictSessionSurfaceCacheLocked(slot, true)` 返回值，发生 SMMU 隔离时立即返回 `ZIZHAN_VPU_STATUS_ERR_QUARANTINED`。
+6. **`P1-4`（`owner_aborted` 覆盖 `configure`/`setup_output` 及全部 `wait_flag` 失败分支）**：补齐 `setup_output` 中 `subscribe_raw_ack_count < 2` 循环的 `owner_aborted`/`sleep_aborted` 快速中断，所有 `wait_flag` 失败统一经 `zizhan_vpu_multi_wait_fail_status` 返回精确状态码（`ERR_ABORTED` / `ERR_SLEEPING` / `ERR_TIMEOUT`），并在 `zizhan_vpu_kern_configure` 绑定 `slot->ownerAbortFn`。
+7. **`P2-1..P2-3`（`drain_step`/`flush` 处理 `dynamic_ipsc_pending`、Stage 9 双编码预热与精确计数、`'fdsc'` 扩展字典键过滤与 6 MiB `mappedRanges` 延后分配）**：`drain_step`/`flush` 在尾帧排空后处理挂起的 `dynamic_ipsc_pending`；`zizhan_vtpv_parse_fdsc_atom` 仅扫描 `idxk == 49` 或 `"SampleDescriptionExtensionAtoms"` 子字典；`powerOnHardwareLocked` 在固件打开与 ELF 校验通过后才分配并清零 `196608 * 32 B`（6 MiB）`mappedRanges`。

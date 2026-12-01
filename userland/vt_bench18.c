@@ -1385,8 +1385,8 @@ static void vt_bframe_decode_callback(void *decompressionOutputRefCon,
         return;
     }
     if ((ref & ZIZHAN_BFRAME_REF_DO_NOT_OUTPUT) != 0u) {
-        (void)infoFlags;
-        if (status != noErr || imageBuffer != NULL) {
+        if (status != noErr || imageBuffer != NULL ||
+            (infoFlags & kVTDecodeInfo_FrameDropped) == 0u) {
             vt_log("ZIZHAN_VT_BENCH18: B-frame DoNotOutput mismatch st=%d img=%p flags=0x%x\n",
                    (int)status, (const void *)imageBuffer, (unsigned)infoFlags);
             (void)__atomic_add_fetch(&ctx->failures, 1u, __ATOMIC_RELAXED);
@@ -1503,17 +1503,19 @@ static int run_bframe_round(int is_hevc,
             const uint32_t exp_cb = test_preroll_drop ? 5u : 12u;
             const uint32_t exp_drop = test_preroll_drop ? 1u : 0u;
             const uint32_t exp_mask = test_preroll_drop ? 0x3du : 0xfffu;
+            const uint32_t min_reord = test_preroll_drop ? 1u : 4u;
             if (!feed_err && got_fail == 0u && got_cb == exp_cb &&
-                got_drop == exp_drop && got_mask == exp_mask) {
+                got_drop == exp_drop && got_mask == exp_mask && got_reord >= min_reord) {
                 if (out_reordered) {
                     *out_reordered = got_reord;
                 }
                 rc = 0;
             } else {
                 vt_log("ZIZHAN_VT_BENCH18: B-frame %s preroll=%d failed feed=%d cb=%u/%u drop=%u/%u "
-                       "mask=0x%x/0x%x fails=%u\n",
+                       "mask=0x%x/0x%x reord=%u/%u fails=%u\n",
                        is_hevc ? "HEVC" : "H.264", test_preroll_drop, feed_err,
-                       got_cb, exp_cb, got_drop, exp_drop, got_mask, exp_mask, got_fail);
+                       got_cb, exp_cb, got_drop, exp_drop, got_mask, exp_mask,
+                       got_reord, min_reord, got_fail);
             }
         }
         if (sess) {
@@ -2229,12 +2231,15 @@ int main(int argc, char **argv) {
         uint32_t hevc_reordered = 0u;
         if (run_bframe_round(0 /* H.264 */, 0, &h264_reordered) != 0 ||
             run_bframe_round(1 /* HEVC */, 0, &hevc_reordered) != 0 ||
-            run_bframe_round(0 /* H.264 preroll */, 1, NULL) != 0) {
+            run_bframe_round(0 /* H.264 preroll */, 1, NULL) != 0 ||
+            run_bframe_round(1 /* HEVC preroll */, 1, NULL) != 0 ||
+            h264_reordered < 4u ||
+            hevc_reordered < 4u) {
             break;
         }
         ZizhanVpuStatsOut st_after_bf;
         if (query_vpu_stats(vpu_conn, &st_after_bf) != 0 ||
-            (st_after_bf.zero_copy_frames - st_after_conc.zero_copy_frames) < 29ULL ||
+            (st_after_bf.zero_copy_frames - st_after_conc.zero_copy_frames) != 36ULL ||
             st_after_bf.bounce_copy_frames != st_after_conc.bounce_copy_frames ||
             st_after_bf.smmu_quarantined != 0u) {
             vt_log("ZIZHAN_VT_BENCH18: FAIL BFRAME stats zc_delta=%" PRIu64 " bc_delta=%" PRIu64 " q=%u\n",
@@ -2244,7 +2249,7 @@ int main(int argc, char **argv) {
             break;
         }
         vt_log("ZIZHAN_VT_BENCH18: BFRAME_DONE hw_accel=1 h264_frames=12 hevc_frames=12 "
-               "preroll_dropped=1 reordered=%u/%u zc_delta=%" PRIu64 " q=%u\n",
+               "preroll_dropped=2 reordered=%u/%u zc_delta=%" PRIu64 " q=%u\n",
                h264_reordered, hevc_reordered,
                st_after_bf.zero_copy_frames - st_after_conc.zero_copy_frames,
                st_after_bf.smmu_quarantined);

@@ -747,8 +747,16 @@ static void sim5_enc_try_emit_frame(SimP5Hw *s) {
         sim5_msgq_push(s, fmsg, foff);
     }
 
-    /* 4. Emit HFI_CMD_DRAIN ACK on PORT_RAW (2) */
-    sim5_emit_ack(s, ZIZHAN_VPU_ENC_SESSION_ID, ZIZHAN_HFI_CMD_DRAIN, ZIZHAN_HFI_PORT_RAW);
+    /* 4. Emit HFI_CMD_DRAIN Done on PORT_RAW (2) with pkt_flags == 0 matching real SM8475
+     *    vpu20_4v.mbn venc_c2EmptyBufferDone (0x0840b0..0x0840c1 'Send DRAIN Done') */
+    {
+        uint8_t dmsg[64];
+        zizhan_vpu_hfi_write_header(
+            dmsg, 64u, ZIZHAN_VPU_ENC_SESSION_ID, ++s->fw_msg_hdr_id, 1u);
+        (void)sim5_pkt_append(dmsg, 32u, ZIZHAN_HFI_CMD_DRAIN, 0u,
+                              ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_RAW, NULL, 0u);
+        sim5_msgq_push(s, dmsg, 64u);
+    }
 }
 
 static void sim5_dec_flush_releases(SimP5Hw *s) {
@@ -935,10 +943,12 @@ static void sim5_handle_enc_pkt(SimP5Hw *s, const uint8_t *p, uint32_t psz,
     } else if (ptype == ZIZHAN_HFI_CMD_SUBSCRIBE_MODE) {
         assert(pport == ZIZHAN_HFI_PORT_BITSTREAM &&
                pay_info == ZIZHAN_HFI_PAYLOAD_U32_ARRAY && psz == 40u);
+        assert(zizhan_vpu_le32_get(p + 0x08u) == ZIZHAN_HFI_HOST_FLAGS_NONE);
         assert(zizhan_vpu_le32_get(p + 32u) == ZIZHAN_HFI_MODE_PROPERTY);
         assert(zizhan_vpu_le32_get(p + 36u) == ZIZHAN_HFI_PROP_PICTURE_TYPE);
         s->enc_pic_type_subscribed = 1;
-        sim5_emit_ack(s, ZIZHAN_VPU_ENC_SESSION_ID, ZIZHAN_HFI_CMD_SUBSCRIBE_MODE, pport);
+        /* Exact SM8475 vpu20_4v.mbn venc_c2SetSubscribeMode (0x08ca28..0x08ccc3) truth:
+         * sets [ctx+0x538] and returns 0 at 0x08cc89 WITHOUT emitting an MSG_Q ACK packet! */
     } else if (ptype == ZIZHAN_HFI_CMD_START) {
         if (pport == ZIZHAN_HFI_PORT_BITSTREAM) {
             /* venc_c2Start @ 0x84888: ARP + all 5 internal buffers MUST be set BEFORE START! */
@@ -1695,7 +1705,7 @@ static void test_e2e_probe5_loopback_and_fault_matrix(void) {
         assert(s->enc_seq_hdr_mode == ZIZHAN_HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME);
         assert(s->enc_gop == 30u && s->enc_b_frames == 0u && s->enc_bitrate == 500000u);
         assert(s->enc_arp_set == 1 && s->enc_int_mask == 0x1fu);
-        assert(s->enc_pic_type_subscribed == 1);
+        assert(s->enc_pic_type_subscribed == 1 && s->enc_state.subscribe_bs_acked == 0);
         assert(s->enc_bs_queued == ZIZHAN_VPU_ENC_BS_SLOTS);
         assert(s->enc_drain_seen == 1);
         assert(s->enc_stop_raw_seen == 1 && s->enc_stop_bs_seen == 1);

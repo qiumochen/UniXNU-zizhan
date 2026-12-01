@@ -1281,10 +1281,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_enc_subscribe_u32_list(volatile uint8_t *uc_va,
     for (uint32_t i = 0u; i < prop_count; ++i) {
         zizhan_vpu_le32_put(raw + 4u * (i + 1u), props[i]);
     }
+    /* SM8475 vpu20_4v.mbn venc_c2SetSubscribeMode (0x08ca28..0x08ccc3) sets [ctx+0x538] for
+     * HFI_PROP_PICTURE_TYPE and returns 0 at 0x08cc89 without emitting an MSG_Q ACK packet
+     * (only sending 0x1ab0c error response on failure); omit RESPONSE_REQUIRED per iris_hfi_gen2. */
     return zizhan_vpu_enc_send_pkt(
         uc_va, st, st->session_id, io_hdr_id, io_pkt_id,
         ZIZHAN_HFI_CMD_SUBSCRIBE_MODE,
-        ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED | ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
+        ZIZHAN_HFI_HOST_FLAGS_NONE,
         ZIZHAN_HFI_PAYLOAD_U32_ARRAY, port, raw, (prop_count + 1u) * 4u);
 }
 
@@ -1472,8 +1475,10 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_enc_parse_response(const uint8_t *msg,
                 st->start_raw_acked = 1;
             }
         } else if (pkt_type == ZIZHAN_HFI_CMD_DRAIN) {
-            if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SUCCESS) == 0u ||
-                pkt_port != ZIZHAN_HFI_PORT_RAW) {
+            /* venc_c2EmptyBufferDone (0x0840b0..0x0840c1 'Send DRAIN Done') writes pkt_flags = 0
+             * (not FW_FLAGS_SUCCESS), while venc_c2Drain (0x08574b) sets FW_FLAGS_SESSION_ERROR
+             * on failure (already rejected in Pass 1b); match HFI_CMD_STOP port check below. */
+            if (pkt_port != ZIZHAN_HFI_PORT_RAW) {
                 st->session_error = 1;
                 st->hfi_error_code = pkt_type;
                 zizhan_vpu_enc_latch_error(st, pkt_type, pkt_type);
@@ -1973,20 +1978,14 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_session_run(const ZizhanVpuEncodeRequest
         goto session_teardown;
     }
 
-    /* Step E4: Subscribe HFI_PROP_PICTURE_TYPE on PORT_BITSTREAM, then START BITSTREAM & RAW */
+    /* Step E4: Subscribe HFI_PROP_PICTURE_TYPE on PORT_BITSTREAM (no MSG_Q ACK emitted by
+     * venc_c2SetSubscribeMode@0x08ca28), batch immediately with START(BITSTREAM), then START(RAW) */
     st->stage = ZIZHAN_VPU_ENC_STAGE_E4_SUB_START;
     {
         const uint32_t out_sub_props[1] = {ZIZHAN_HFI_PROP_PICTURE_TYPE};
         rc = zizhan_vpu_enc_subscribe_u32_list(
             uc_va, st, io_header_id, io_packet_id,
             ZIZHAN_HFI_PORT_BITSTREAM, ZIZHAN_HFI_MODE_PROPERTY, out_sub_props, 1u);
-        if (rc != ZIZHAN_VPU_ENC_OK) {
-            goto session_teardown;
-        }
-        req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
-        rc = zizhan_vpu_enc_wait_ack(
-            req, uc_va, st, &st->subscribe_bs_acked,
-            ZIZHAN_HFI_CMD_SUBSCRIBE_MODE, req->cmd_poll_limit);
         if (rc != ZIZHAN_VPU_ENC_OK) {
             goto session_teardown;
         }

@@ -42,6 +42,7 @@
 #include "ZizhanRpmhReceipt.h"
 #include "ZizhanVpuPlan.h"
 #include "ZizhanVpuDecodePlan.h"
+#include "ZizhanVpuEncodePlan.h"
 #include "ZizhanVpuFw.h"
 #include "../PongAdreno/ArmSmmu4K/ArmSmmu4KProgram.h"
 
@@ -71,6 +72,9 @@ constexpr size_t   kSmmuTableBytesP3    = 131072u; /* 32 x 4K pages for probe=3 
 constexpr size_t   kSmmuTablePagesP3    = kSmmuTableBytesP3 / 4096u;
 constexpr size_t   kDecodePagesMax      = 6144u;
 constexpr size_t   kSmmuMaxRangesP3     = 7168u;
+constexpr size_t   kEncodePagesMax      = 1024u;
+constexpr size_t   kEncodeSpansMax      = 1088u;
+constexpr size_t   kSmmuMaxRangesP5     = 8256u;
 constexpr size_t   kFwBounceBytes       = 65536u;
 
 constexpr uint32_t kMmioPollLimit       = 5000u;
@@ -167,6 +171,32 @@ static void cleanToPoc(const void *start, size_t length) {
     __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
   }
   __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void cleanOnlyToPoc(const void *start, size_t length) {
+  if (!start || length == 0u) {
+    return;
+  }
+  uint64_t ctr = 0ULL;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16) & 15u);
+  if (line < 16u || line > 256u) {
+    line = 64u;
+  }
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(start) & ~(line - 1u);
+  const uintptr_t end = reinterpret_cast<uintptr_t>(start) + length;
+  for (uintptr_t a = begin; a < end; a += line) {
+    __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void cleanInputPocCb(void *, const volatile void *va, size_t bytes) {
+  cleanOnlyToPoc(const_cast<const void *>(va), bytes);
+}
+
+static void invalidateOutputPocCb(void *, const volatile void *va, size_t bytes) {
+  cleanToPoc(const_cast<const void *>(va), bytes);
 }
 
 struct ScmReply {
@@ -481,12 +511,39 @@ struct Probe3SessionCtx {
   char sfrTail[160];
 };
 
+/* Optional heap-only VPU-ENC-A extension allocated solely when zizhan_vpu_probe=5 is requested,
+ * holding 128x128 H.264 hardware encode + same-boot hardware decode loopback state off the stack. */
+struct Probe5SessionCtx {
+  ZizhanVpuEncodeLayout encLayout;
+  ZizhanVpuEncodeRequest encReq;
+  ZizhanVpuEncodeState encState;
+  ZizhanVpuDecodeLayout decLayout;
+  ZizhanVpuDecodeState decState;
+  DmaBuf encodeBuf;
+  DmaBuf decodeBuf;
+  ZizhanVpuPhysRange encodePages[kEncodePagesMax];
+  uint32_t encodePageCount = 0u;
+  ZizhanVpuPhysRange decodePages[kDecodePagesMax];
+  uint32_t decodePageCount = 0u;
+  ZizhanVpuIovaPhysSpan encodeSpans[kEncodeSpansMax];
+  uint32_t encodeSpanCount = 0u;
+  ZizhanVpuIovaPhysSpan decodeSpans[kSmmuMaxRangesP3];
+  uint32_t decodeSpanCount = 0u;
+  ArmSmmu4KRange smmuRanges[kSmmuMaxRangesP5];
+  unsigned smmuSlotPixel = 0u;
+  uint32_t oldSmrPixel = 0u;
+  uint32_t oldS2crPixel = 0u;
+  bool smmuPixelDirty = false;
+  char sfrTail[160];
+};
+
 /* Heap-allocated runtime context so the kernel worker stack stays < 512 B. */
 struct Probe2Runtime {
   ZizhanVpuProbeState state;
   ZizhanVpuFwPlan fwPlan;
   FwSource fw;
   Probe3SessionCtx *p3 = nullptr;
+  Probe5SessionCtx *p5 = nullptr;
 
   MmioWin gccWin;
   MmioWin videoccWin;
@@ -841,6 +898,9 @@ static int opSmmuUnmapQueues(void *ctx) {
       if (rt->p3 && rt->p3->smmuPixelDirty) {
         rt->smmuWin.w32(0xc00u + 4u * rt->p3->smmuSlotPixel, 0x20000u);
       }
+      if (rt->p5 && rt->p5->smmuPixelDirty) {
+        rt->smmuWin.w32(0xc00u + 4u * rt->p5->smmuSlotPixel, 0x20000u);
+      }
       if (rt->smmuSafety.cb_active) {
         const ArmSmmu4KStatus dst = ArmSmmu4KDisableOwnedContext(&io, rt->smmuBank, &rt->smmuCc, 4096u, &dis);
         zizhan_cam_smmu_after_disable(&rt->smmuSafety, dst, &dis);
@@ -852,6 +912,11 @@ static int opSmmuUnmapQueues(void *ctx) {
         rt->smmuWin.w32(0x800u + 4u * rt->p3->smmuSlotPixel, rt->p3->oldSmrPixel);
         rt->smmuWin.w32(0xc00u + 4u * rt->p3->smmuSlotPixel, rt->p3->oldS2crPixel);
         rt->p3->smmuPixelDirty = false;
+      }
+      if (rt->p5 && rt->p5->smmuPixelDirty) {
+        rt->smmuWin.w32(0x800u + 4u * rt->p5->smmuSlotPixel, rt->p5->oldSmrPixel);
+        rt->smmuWin.w32(0xc00u + 4u * rt->p5->smmuSlotPixel, rt->p5->oldS2crPixel);
+        rt->p5->smmuPixelDirty = false;
       }
       if (rt->smmuSafety.smr_dirty) {
         rt->smmuWin.w32(0x800u + 4u * rt->smmuSlot, rt->oldSmr);
@@ -866,7 +931,12 @@ static int opSmmuUnmapQueues(void *ctx) {
     if (zizhan_cam_smmu_free_or_quarantine(&rt->smmuSafety, &gVpuSmmuQuarantined)) {
       rt->smmuTables.release();
     } else {
-      if (rt->p3 && rt->p3->probeMode == 4u) {
+      if (rt->p5) {
+        IOLog("ZIZHAN_VPU_PROBE5: SMMU quarantine %uKiB tables pa=0x%llx bank=%u\n",
+              static_cast<unsigned>(rt->smmuTables.len / 1024u),
+              static_cast<unsigned long long>(rt->tablePa),
+              rt->smmuBank);
+      } else if (rt->p3 && rt->p3->probeMode == 4u) {
         IOLog("ZIZHAN_VPU_PROBE4: SMMU quarantine %uKiB tables pa=0x%llx bank=%u\n",
               static_cast<unsigned>(rt->smmuTables.len / 1024u),
               static_cast<unsigned long long>(rt->tablePa),
@@ -904,7 +974,9 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   }
   const bool isProbe3 = (rt->p3 != nullptr);
   const bool isProbe4 = (isProbe3 && rt->p3->probeMode == 4u);
-  if (!isProbe3) {
+  const bool isProbe5 = (rt->p5 != nullptr);
+  const bool needsDualSid = (isProbe3 || isProbe5);
+  if (!needsDualSid) {
     (void)sidPixel; /* probe=2 maps non-pixel HFI + SFR stream SID 0x2180 (mask 0x0400) only */
   }
   *ucVaOut = nullptr;
@@ -930,6 +1002,23 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
       return -1;
     }
   }
+  if (isProbe5) {
+    if (!rt->p5->decodeBuf.va ||
+        rt->p5->decodeBuf.len < rt->p5->decLayout.total_backing_bytes ||
+        !rt->p5->encodeBuf.va ||
+        rt->p5->encodeBuf.len < rt->p5->encLayout.total_backing_bytes ||
+        !zizhan_vpu_encode_layout_disjoint_from_decode(&rt->p5->encLayout, &rt->p5->decLayout) ||
+        zizhan_vpu_decode_build_iova_spans(
+            &rt->p5->decLayout, queueIova, ucRegionBytes,
+            rt->p5->decodePages, rt->p5->decodePageCount,
+            rt->p5->decodeSpans, kSmmuMaxRangesP3, &rt->p5->decodeSpanCount) != 0 ||
+        zizhan_vpu_encode_build_iova_spans(
+            &rt->p5->encLayout, queueIova, ucRegionBytes,
+            rt->p5->encodePages, rt->p5->encodePageCount,
+            rt->p5->encodeSpans, kEncodeSpansMax, &rt->p5->encodeSpanCount) != 0) {
+      return -1;
+    }
+  }
   /* Place 8 KiB SFR inside the 4 MiB queueBuf tail (+0x3fe000 -> 0x25bfe000), 100% within
    * UC_REGION [0x25800000, 0x25c00000) and above the 3x 1 MiB HFI queues. */
   const uint32_t sfrIova = queueIova + ZIZHAN_IRIS_SFR_OFFSET;
@@ -943,11 +1032,14 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   if (isProbe3) {
     rt->p3->smmuPixelDirty = false;
   }
+  if (isProbe5) {
+    rt->p5->smmuPixelDirty = false;
+  }
   if (!rt->smmuWin.open(ZIZHAN_VPU_APPS_SMMU_BASE, ZIZHAN_VPU_APPS_SMMU_SIZE)) {
     return -1;
   }
-  const size_t tableAllocBytes = isProbe3 ? kSmmuTableBytesP3 : kSmmuTableBytes;
-  const size_t tableAllocPages = isProbe3 ? kSmmuTablePagesP3 : kSmmuTablePages;
+  const size_t tableAllocBytes = needsDualSid ? kSmmuTableBytesP3 : kSmmuTableBytes;
+  const size_t tableAllocPages = needsDualSid ? kSmmuTablePagesP3 : kSmmuTablePages;
   if (!rt->smmuTables.allocate(tableAllocBytes, true /* contiguous */, false /* WB for cleanToPoc */, false)) {
     rt->smmuWin.close();
     return -1;
@@ -1004,13 +1096,16 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
     if (((smr ^ sidNs) & sidMask & ~combinedMask) == 0u) {
       conflict = true;
     }
-    if (isProbe3 && (((smr ^ sidPixel) & sidMask & ~combinedMask) == 0u)) {
+    if (needsDualSid && (((smr ^ sidPixel) & sidMask & ~combinedMask) == 0u)) {
       conflict = true;
     }
   }
   if (conflict || freeSlot == 0xffffffffu ||
-      (isProbe3 && (freeSlotPrev == 0xffffffffu || freeSlotPrev == freeSlot))) {
-    if (isProbe4) {
+      (needsDualSid && (freeSlotPrev == 0xffffffffu || freeSlotPrev == freeSlot))) {
+    if (isProbe5) {
+      IOLog("ZIZHAN_VPU_PROBE5: SMMU SMR conflict=%u slot0=0x%x slot1=0x%x\n",
+            conflict ? 1u : 0u, freeSlot, freeSlotPrev);
+    } else if (isProbe4) {
       IOLog("ZIZHAN_VPU_PROBE4: SMMU SMR conflict=%u slot0=0x%x slot1=0x%x\n",
             conflict ? 1u : 0u, freeSlot, freeSlotPrev);
     } else if (isProbe3) {
@@ -1041,7 +1136,9 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
     break;
   }
   if (chosenBank == 0xffffffffu) {
-    if (isProbe4) {
+    if (isProbe5) {
+      IOLog("ZIZHAN_VPU_PROBE5: SMMU no free context bank banks=%u s2=%u\n", banks, s2Banks);
+    } else if (isProbe4) {
       IOLog("ZIZHAN_VPU_PROBE4: SMMU no free context bank banks=%u s2=%u\n", banks, s2Banks);
     } else if (isProbe3) {
       IOLog("ZIZHAN_VPU_PROBE3: SMMU no free context bank banks=%u s2=%u\n", banks, s2Banks);
@@ -1051,7 +1148,10 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
     (void)opSmmuUnmapQueues(rt);
     return -1;
   }
-  if (isProbe4) {
+  if (isProbe5) {
+    IOLog("ZIZHAN_VPU_PROBE5: SMMU bank=%u slots=%u,%u init_sctlr=0x%x\n",
+          chosenBank, freeSlot, freeSlotPrev, chosenInitSctlr);
+  } else if (isProbe4) {
     IOLog("ZIZHAN_VPU_PROBE4: SMMU bank=%u slots=%u,%u init_sctlr=0x%x\n",
           chosenBank, freeSlot, freeSlotPrev, chosenInitSctlr);
   } else if (isProbe3) {
@@ -1075,7 +1175,9 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
     (void)smmuIoRd64(rt, cb + 0x20u, &t0);
     (void)smmuIoRd64(rt, cb + 0x28u, &t1);
     if ((t0 >> 48) == ZIZHAN_VPU_ASID || (t1 >> 48) == ZIZHAN_VPU_ASID) {
-      if (isProbe4) {
+      if (isProbe5) {
+        IOLog("ZIZHAN_VPU_PROBE5: SMMU ASID 0x%x busy on bank=%u\n", ZIZHAN_VPU_ASID, b);
+      } else if (isProbe4) {
         IOLog("ZIZHAN_VPU_PROBE4: SMMU ASID 0x%x busy on bank=%u\n", ZIZHAN_VPU_ASID, b);
       } else if (isProbe3) {
         IOLog("ZIZHAN_VPU_PROBE3: SMMU ASID 0x%x busy on bank=%u\n", ZIZHAN_VPU_ASID, b);
@@ -1087,8 +1189,12 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
     }
   }
 
-  ArmSmmu4KRange *activeRanges = isProbe3 ? rt->p3->smmuRanges : rt->smmuRanges;
-  const size_t maxRanges = isProbe3 ? kSmmuMaxRangesP3 : kSmmuMaxRanges;
+  ArmSmmu4KRange *activeRanges = isProbe5
+                                     ? rt->p5->smmuRanges
+                                     : (isProbe3 ? rt->p3->smmuRanges : rt->smmuRanges);
+  const size_t maxRanges = isProbe5
+                               ? kSmmuMaxRangesP5
+                               : (isProbe3 ? kSmmuMaxRangesP3 : kSmmuMaxRanges);
   size_t rangeCount = 0u;
   uint64_t curIova = queueIova;
   for (uint32_t i = 0u; i < pageCount; ++i) {
@@ -1120,6 +1226,38 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
       ++rangeCount;
     }
   }
+  if (isProbe5) {
+    for (uint32_t i = 0u; i < rt->p5->decodeSpanCount; ++i) {
+      if (rangeCount >= maxRanges) {
+        (void)opSmmuUnmapQueues(rt);
+        return -1;
+      }
+      activeRanges[rangeCount] = {
+          rt->p5->decodeSpans[i].iova,
+          rt->p5->decodeSpans[i].pa,
+          rt->p5->decodeSpans[i].bytes,
+          ArmSmmu4KRead | ArmSmmu4KWrite,
+          0u /* NC matching WC CPU mapping */,
+          2u /* outer-shareable */
+      };
+      ++rangeCount;
+    }
+    for (uint32_t i = 0u; i < rt->p5->encodeSpanCount; ++i) {
+      if (rangeCount >= maxRanges) {
+        (void)opSmmuUnmapQueues(rt);
+        return -1;
+      }
+      activeRanges[rangeCount] = {
+          rt->p5->encodeSpans[i].iova,
+          rt->p5->encodeSpans[i].pa,
+          rt->p5->encodeSpans[i].bytes,
+          ArmSmmu4KRead | ArmSmmu4KWrite,
+          0u /* NC for non-coherent Iris2 DMA; CPU side uses dc cvac/civac */,
+          2u /* outer-shareable */
+      };
+      ++rangeCount;
+    }
+  }
 
   rt->smmuSlot = freeSlot;
   rt->smmuBank = chosenBank;
@@ -1130,11 +1268,21 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
     rt->p3->oldSmrPixel = rt->smmuWin.r32(0x800u + 4u * rt->p3->smmuSlotPixel);
     rt->p3->oldS2crPixel = rt->smmuWin.r32(0xc00u + 4u * rt->p3->smmuSlotPixel);
   }
+  if (isProbe5) {
+    rt->p5->smmuSlotPixel = freeSlotPrev;
+    rt->p5->oldSmrPixel = rt->smmuWin.r32(0x800u + 4u * rt->p5->smmuSlotPixel);
+    rt->p5->oldS2crPixel = rt->smmuWin.r32(0xc00u + 4u * rt->p5->smmuSlotPixel);
+  }
 
-  const size_t mappedPagesCap = isProbe3
-                                    ? static_cast<size_t>((ucRegionBytes / 4096u) +
-                                                          (rt->p3->layout.total_backing_bytes / 4096u) + 64u)
-                                    : static_cast<size_t>((ucRegionBytes / 4096u) + 16u);
+  size_t mappedPagesCap = static_cast<size_t>((ucRegionBytes / 4096u) + 16u);
+  if (isProbe3) {
+    mappedPagesCap = static_cast<size_t>((ucRegionBytes / 4096u) +
+                                         (rt->p3->layout.total_backing_bytes / 4096u) + 64u);
+  } else if (isProbe5) {
+    mappedPagesCap = static_cast<size_t>((ucRegionBytes / 4096u) +
+                                         (rt->p5->decLayout.total_backing_bytes / 4096u) +
+                                         (rt->p5->encLayout.total_backing_bytes / 4096u) + 128u);
+  }
   rt->smmuLower = {
       32u, 36u, rt->tablePa,
       mappedPagesCap
@@ -1144,7 +1292,9 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
       reinterpret_cast<uint64_t *>(rt->smmuTables.va),
       tableAllocPages, &rt->smmuBuilt);
   if (buildSt != ArmSmmu4KSuccess) {
-    if (isProbe4) {
+    if (isProbe5) {
+      IOLog("ZIZHAN_VPU_PROBE5: ArmSmmu4KBuild failed status=%u\n", static_cast<unsigned>(buildSt));
+    } else if (isProbe4) {
       IOLog("ZIZHAN_VPU_PROBE4: ArmSmmu4KBuild failed status=%u\n", static_cast<unsigned>(buildSt));
     } else if (isProbe3) {
       IOLog("ZIZHAN_VPU_PROBE3: ArmSmmu4KBuild failed status=%u\n", static_cast<unsigned>(buildSt));
@@ -1172,7 +1322,10 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   const ArmSmmu4KStatus progSt = ArmSmmu4KProgramDisabledContext(&io, rt->smmuBank, &rt->smmuCc, 8192u, &prog);
   zizhan_cam_smmu_after_program(&rt->smmuSafety, progSt, &prog);
   if (progSt != ArmSmmu4KSuccess) {
-    if (isProbe4) {
+    if (isProbe5) {
+      IOLog("ZIZHAN_VPU_PROBE5: SMMU program failed status=%u bank=%u phase=%u\n",
+            static_cast<unsigned>(progSt), rt->smmuBank, prog.phase);
+    } else if (isProbe4) {
       IOLog("ZIZHAN_VPU_PROBE4: SMMU program failed status=%u bank=%u phase=%u\n",
             static_cast<unsigned>(progSt), rt->smmuBank, prog.phase);
     } else if (isProbe3) {
@@ -1196,7 +1349,9 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   }
   if (rt->smmuWin.r32(0x800u + 4u * rt->smmuSlot) != wantSmr ||
       rt->smmuWin.r32(0xc00u + 4u * rt->smmuSlot) != wantS2cr) {
-    if (isProbe4) {
+    if (isProbe5) {
+      IOLog("ZIZHAN_VPU_PROBE5: SMMU SMR/S2CR ns readback mismatch\n");
+    } else if (isProbe4) {
       IOLog("ZIZHAN_VPU_PROBE4: SMMU SMR/S2CR ns readback mismatch\n");
     } else if (isProbe3) {
       IOLog("ZIZHAN_VPU_PROBE3: SMMU SMR/S2CR ns readback mismatch\n");
@@ -1223,6 +1378,22 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
       } else {
         IOLog("ZIZHAN_VPU_PROBE3: SMMU SMR/S2CR pixel readback mismatch\n");
       }
+      (void)opSmmuUnmapQueues(rt);
+      return -1;
+    }
+  }
+  if (isProbe5) {
+    const uint32_t wantSmrPix =
+        validSmr | (uint32_t(ZIZHAN_VPU_SID_MASK) << 16) | uint32_t(sidPixel);
+    rt->p5->smmuPixelDirty = true;
+    rt->smmuWin.w32(0xc00u + 4u * rt->p5->smmuSlotPixel, rt->smmuBank);
+    rt->smmuWin.w32(0x800u + 4u * rt->p5->smmuSlotPixel, wantSmrPix);
+    if (exids) {
+      rt->smmuWin.w32(0xc00u + 4u * rt->p5->smmuSlotPixel, wantS2cr);
+    }
+    if (rt->smmuWin.r32(0x800u + 4u * rt->p5->smmuSlotPixel) != wantSmrPix ||
+        rt->smmuWin.r32(0xc00u + 4u * rt->p5->smmuSlotPixel) != wantS2cr) {
+      IOLog("ZIZHAN_VPU_PROBE5: SMMU SMR/S2CR pixel readback mismatch\n");
       (void)opSmmuUnmapQueues(rt);
       return -1;
     }
@@ -1396,6 +1567,61 @@ static int opRunDecodeSession(void *ctx, volatile uint8_t *ucVa,
   dreq.bitstream_bytes = static_cast<uint32_t>(sizeof(kZizhanVpuH264Idr128x128));
   return zizhan_vpu_decode_h264_probe3_run(
       &dreq, ucVa, ioHeaderId, ioPacketId, &rt->p3->decState);
+}
+
+static int opRunProbe5Session(void *ctx, volatile uint8_t *ucVa,
+                              const volatile uint8_t *sfrVa,
+                              uint32_t *ioHeaderId, uint32_t *ioPacketId) {
+  (void)sfrVa;
+  auto *rt = static_cast<Probe2Runtime *>(ctx);
+  if (!rt || !rt->p5 || !ucVa || !ioHeaderId || !ioPacketId ||
+      !rt->p5->encodeBuf.va || !rt->p5->decodeBuf.va) {
+    return -1;
+  }
+  ZizhanVpuEncodeRequest &ereq = rt->p5->encReq;
+  zizhan_vpu_mem_zero_local(&ereq, sizeof(ereq));
+  ereq.codec = ZIZHAN_HFI_CODEC_ENCODE_AVC;
+  ereq.session_id = ZIZHAN_VPU_ENC_SESSION_ID;
+  ereq.layout = &rt->p5->encLayout;
+  ereq.encode_backing_va = reinterpret_cast<volatile uint8_t *>(rt->p5->encodeBuf.va);
+  ereq.encode_backing_bytes = static_cast<uint32_t>(rt->p5->encodeBuf.len);
+  ereq.uc_iova = kQueueIova;
+  ereq.uc_bytes = ZIZHAN_IRIS_UC_REGION_SIZE;
+  ereq.width = ZIZHAN_VPU_ENC_DEFAULT_WIDTH;
+  ereq.height = ZIZHAN_VPU_ENC_DEFAULT_HEIGHT;
+  ereq.fps = ZIZHAN_VPU_ENC_DEFAULT_FPS;
+  ereq.gop_frames = ZIZHAN_VPU_ENC_DEFAULT_GOP;
+  ereq.b_frames = ZIZHAN_VPU_ENC_DEFAULT_B_FRAMES;
+  ereq.bitrate_bps = ZIZHAN_VPU_ENC_DEFAULT_BITRATE;
+  ereq.rc_type = ZIZHAN_HFI_RC_VBR_CFR;
+  ereq.work_mode = ZIZHAN_HFI_STAGE_2;
+  ereq.profile = ZIZHAN_HFI_H264_PROFILE_CONSTRAINED_BASE;
+  ereq.level = ZIZHAN_HFI_H264_LEVEL_2_0;
+  ereq.color_info = ZIZHAN_HFI_DEFAULT_COLOR_INFO;
+  ereq.src_y = ZIZHAN_VPU_DEC_EXPECTED_Y;
+  ereq.src_u = ZIZHAN_VPU_DEC_EXPECTED_U;
+  ereq.src_v = ZIZHAN_VPU_DEC_EXPECTED_V;
+  ereq.cmd_poll_limit = kHfiPollLimit;
+  ereq.frame_poll_limit = kHfiPollLimit;
+  ereq.close_poll_limit = 100u;
+  ereq.vidc_io = {&rt->vidcWin, mmioReadCb, mmioWriteCb, mmioDelayCb};
+  ereq.poll_pause_us = opPollPauseUs;
+  ereq.pause_context = rt;
+  ereq.clean_input_poc = cleanInputPocCb;
+  ereq.invalidate_output_poc = invalidateOutputPocCb;
+  ereq.cache_context = rt;
+
+  return zizhan_vpu_encode_decode_loopback_run(
+      &ereq,
+      &rt->p5->decLayout,
+      reinterpret_cast<volatile uint8_t *>(rt->p5->decodeBuf.va),
+      static_cast<uint32_t>(rt->p5->decodeBuf.len),
+      40u,
+      ucVa,
+      ioHeaderId,
+      ioPacketId,
+      &rt->p5->encState,
+      &rt->p5->decState);
 }
 
 static int openProbeFirmware(FwSource &fw) {
@@ -2241,6 +2467,336 @@ static void runProbe4Once() {
   IOFreeData(rt, sizeof(Probe2Runtime));
 }
 
+static void runProbe5Once() {
+  IOSleep(12000u);
+  if (!boardIsZizhan()) {
+    IOLog("ZIZHAN_VPU_PROBE5: SKIP foreign-board writes=0\n");
+    return;
+  }
+  if (!zizhan_cam_smmu_allow_setup(&gVpuSmmuQuarantined)) {
+    IOLog("ZIZHAN_VPU_PROBE5: SKIP smmu-quarantined writes=0\n");
+    return;
+  }
+  if (zizhan_sleep_in_progress() != 0) {
+    IOLog("ZIZHAN_VPU_PROBE5: SKIP sleep-in-progress writes=0\n");
+    return;
+  }
+
+  const ScmReply sup = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED,
+                                qcom_scm_args(1u, 0u, 0u, 0u),
+                                ZIZHAN_VPU_PAS_ID, 0ULL, 0ULL, 0ULL, true);
+  if (sup.x0 != 0LL) {
+    IOLog("ZIZHAN_VPU_PROBE5: SKIP pas9-unsupported x0=%lld x1=0x%llx x2=0x%llx writes=0\n",
+          static_cast<long long>(sup.x0),
+          static_cast<unsigned long long>(sup.x1),
+          static_cast<unsigned long long>(sup.x2));
+    return;
+  }
+
+  for (unsigned wait = 0u; wait < 60u && !pong_ufs_ready(); ++wait) {
+    IOSleep(500u);
+  }
+  if (!pong_ufs_ready()) {
+    IOLog("ZIZHAN_VPU_PROBE5: SKIP ufs-smmu-not-ready writes=0\n");
+    return;
+  }
+
+  auto *rt = static_cast<Probe2Runtime *>(IOMallocData(sizeof(Probe2Runtime)));
+  if (!rt) {
+    IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=alloc-runtime writes=0\n");
+    return;
+  }
+  bzero(rt, sizeof(*rt));
+  rt->fw.label = "none";
+  rt->lastScm.x0 = -1LL;
+
+  rt->p5 = static_cast<Probe5SessionCtx *>(IOMallocData(sizeof(Probe5SessionCtx)));
+  if (!rt->p5) {
+    IOFreeData(rt, sizeof(Probe2Runtime));
+    IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=alloc-p5-ctx writes=0\n");
+    return;
+  }
+  bzero(rt->p5, sizeof(*rt->p5));
+  bool hwBusyHeld = false;
+
+  do {
+    if (zizhan_vpu_encode_layout_init(
+            &rt->p5->encLayout,
+            ZIZHAN_VPU_ENC_IOVA_BASE,
+            ZIZHAN_VPU_ENC_DEFAULT_WIDTH,
+            ZIZHAN_VPU_ENC_DEFAULT_HEIGHT,
+            ZIZHAN_HFI_CODEC_ENCODE_AVC,
+            ZIZHAN_HFI_STAGE_2,
+            ZIZHAN_HFI_RC_VBR_CFR) != 0 ||
+        !zizhan_vpu_encode_layout_valid(
+            &rt->p5->encLayout, kQueueIova, ZIZHAN_IRIS_UC_REGION_SIZE)) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=encode-layout-invalid writes=0\n");
+      break;
+    }
+
+    if (zizhan_vpu_decode_layout_init(
+            &rt->p5->decLayout, ZIZHAN_VPU_DEC_IOVA_BASE) != 0 ||
+        !zizhan_vpu_decode_layout_valid(
+            &rt->p5->decLayout, kQueueIova, ZIZHAN_IRIS_UC_REGION_SIZE) ||
+        !zizhan_vpu_encode_layout_disjoint_from_decode(
+            &rt->p5->encLayout, &rt->p5->decLayout)) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=decode-layout-invalid writes=0\n");
+      break;
+    }
+
+    const int openRc = openProbeFirmware(rt->fw);
+    if (openRc != 0) {
+      IOLog("ZIZHAN_VPU_PROBE5: SKIP firmware-missing open_rc=%d writes=0\n", openRc);
+      break;
+    }
+
+    const int fwRc = zizhan_vpu_fw_parse_and_place(
+        &rt->fwPlan, rt->fw.size, FwSource::mdtReadCb, &rt->fw);
+    if (fwRc != ZIZHAN_VPU_FW_OK) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=fw-parse rc=%d size=%llu writes=0\n",
+            fwRc, static_cast<unsigned long long>(rt->fw.size));
+      break;
+    }
+
+    if (zizhan_sleep_in_progress() != 0) {
+      IOLog("ZIZHAN_VPU_PROBE5: SKIP sleep-in-progress writes=0\n");
+      break;
+    }
+    zizhan_cam_note_hw_busy(1);
+    hwBusyHeld = true;
+    if (zizhan_sleep_in_progress() != 0) {
+      zizhan_cam_note_hw_busy(-1);
+      hwBusyHeld = false;
+      IOLog("ZIZHAN_VPU_PROBE5: SKIP sleep-in-progress writes=0\n");
+      break;
+    }
+
+    const size_t metaAllocBytes = static_cast<size_t>((rt->fwPlan.meta_bytes + 4095ULL) & ~4095ULL);
+    if (!rt->metaBuf.allocate(metaAllocBytes, true, false, true)) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=meta-alloc bytes=%lu writes=0\n",
+            static_cast<unsigned long>(metaAllocBytes));
+      break;
+    }
+    rt->metaPa = rt->metaBuf.contiguousPa();
+    if (rt->metaPa == 0ULL) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=meta-pa-invalid writes=0\n");
+      break;
+    }
+    zizhan_vpu_mem_zero_local(rt->metaBuf.va, metaAllocBytes);
+    if (zizhan_vpu_fw_extract_metadata(&rt->fwPlan, FwSource::mdtReadCb, &rt->fw,
+                                       rt->metaBuf.va, metaAllocBytes) != ZIZHAN_VPU_FW_OK) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=meta-read writes=0\n");
+      break;
+    }
+    cleanToPoc(rt->metaBuf.va, metaAllocBytes);
+
+    if (!rt->queueBuf.allocate(ZIZHAN_IRIS_UC_REGION_SIZE, false, true, false) ||
+        !rt->queueBuf.extractPages(rt->queuePages, kQueuePagesMax, &rt->queuePageCount)) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=queue-dma-alloc writes=0\n");
+      break;
+    }
+
+    if (!rt->p5->decodeBuf.allocate(rt->p5->decLayout.total_backing_bytes, false, true, false) ||
+        !rt->p5->decodeBuf.extractPages(
+            rt->p5->decodePages, kDecodePagesMax, &rt->p5->decodePageCount)) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=decode-dma-alloc bytes=0x%x writes=0\n",
+            rt->p5->decLayout.total_backing_bytes);
+      break;
+    }
+
+    if (!rt->p5->encodeBuf.allocate(rt->p5->encLayout.total_backing_bytes, false, false, false) ||
+        !rt->p5->encodeBuf.extractPages(
+            rt->p5->encodePages, kEncodePagesMax, &rt->p5->encodePageCount)) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=encode-dma-alloc bytes=0x%x writes=0\n",
+            rt->p5->encLayout.total_backing_bytes);
+      break;
+    }
+
+    if (!rt->gccWin.open(ZIZHAN_VPU_GCC_VIDEO_BCR, 0x1000u) ||
+        !rt->videoccWin.open(ZIZHAN_VPU_VIDEO_CC_BASE, ZIZHAN_VPU_VIDEO_CC_SIZE) ||
+        !rt->vidcWin.open(ZIZHAN_VPU_VIDC_BASE, ZIZHAN_VPU_VIDC_SIZE)) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=mmio-map writes=0\n");
+      break;
+    }
+
+    ZizhanVpuProbeRequest req{};
+    req.fw_segments = rt->fwPlan.segments;
+    req.fw_segment_count = rt->fwPlan.segment_count;
+    req.fw_span_bytes = rt->fwPlan.span_bytes;
+    req.meta_pa = rt->metaPa;
+    req.meta_bytes = rt->fwPlan.meta_bytes;
+    req.relocatable = rt->fwPlan.relocatable;
+    req.queue_iova = kQueueIova;
+    req.queue_pages = rt->queuePages;
+    req.queue_page_count = rt->queuePageCount;
+    req.pll0_cfg = zizhan_vpu_sm8475_pll0_default();
+    req.mmio_poll_limit = kMmioPollLimit;
+    req.hfi_poll_limit = kHfiPollLimit;
+
+    ZizhanVpuProbeOps ops{};
+    ops.context = rt;
+    ops.gcc_io = {&rt->gccWin, mmioReadCb, mmioWriteCb, mmioDelayCb};
+    ops.videocc_io = {&rt->videoccWin, mmioReadCb, mmioWriteCb, mmioDelayCb};
+    ops.vidc_io = {&rt->vidcWin, mmioReadCb, mmioWriteCb, mmioDelayCb};
+    ops.rpmh_vote = opRpmhVote;
+    ops.smmu_lease_lock = opSmmuLeaseLock;
+    ops.smmu_lease_unlock = opSmmuLeaseUnlock;
+    ops.smmu_map_queues = opSmmuMapQueues;
+    ops.smmu_unmap_queues = opSmmuUnmapQueues;
+    ops.pas_init_image = opPasInitImage;
+    ops.pas_mem_setup = opPasMemSetup;
+    ops.map_carveout_wc = opMapCarveoutWc;
+    ops.read_fw_segment = opReadFwSegment;
+    ops.unmap_carveout_wc = opUnmapCarveoutWc;
+    ops.pas_auth_and_reset = opPasAuthAndReset;
+    ops.pas_shutdown = opPasShutdown;
+    ops.mp_video_var = opMpVideoVar;
+    ops.poll_pause_us = opPollPauseUs;
+    ops.record_pass = opRecordPass;
+    ops.run_session = opRunProbe5Session;
+
+    IOLog("ZIZHAN_VPU_PROBE5: RUNNING fw=%s enc=0x%x..0x%x(0x%x) dec=0x%x..0x%x\n",
+          rt->fw.label,
+          rt->p5->encLayout.iova_base,
+          rt->p5->encLayout.iova_end,
+          rt->p5->encLayout.total_backing_bytes,
+          rt->p5->decLayout.iova_base,
+          rt->p5->decLayout.iova_end);
+
+    const int rc = zizhan_vpu_probe2_run(&req, &ops, &rt->state);
+    const ZizhanVpuEncodeState &es = rt->p5->encState;
+    const ZizhanVpuDecodeState &ds = rt->p5->decState;
+    if (rc == ZIZHAN_VPU_OK && rt->state.probe_passed != 0) {
+      const unsigned quarantined =
+          (__atomic_load_n(&gVpuSmmuQuarantined, __ATOMIC_ACQUIRE) != 0u ||
+           rt->state.smmu_quarantined != 0)
+              ? 1u
+              : 0u;
+      IOLog("ZIZHAN_VPU_PROBE5: PASS codec=avc_enc_dec w=%u h=%u bs_bytes=%u pic_type=%u y_avg=%u u_avg=%u v_avg=%u pas_x0=%lld q=%u\n",
+            es.width,
+            es.height,
+            es.out_data_size,
+            es.picture_type,
+            ds.verify.y_avg,
+            ds.verify.u_avg,
+            ds.verify.v_avg,
+            static_cast<long long>(rt->state.pas_shutdown_x0),
+            quarantined);
+      IOLog("ZIZHAN_VPU_PROBE5: TEARDOWN enc_cl=%d dec_cl=%d pas_x0=%lld td_rc=%d fsr=0x%x rpmh=%d clk=%d smmu=%d quarantine=%u\n",
+            es.session_closed,
+            ds.session_closed,
+            static_cast<long long>(rt->state.pas_shutdown_x0),
+            rt->state.teardown_rc,
+            rt->lastSmmuFsr,
+            rt->state.rpmh_votes_held,
+            rt->state.clocks_enabled,
+            rt->state.smmu_mapped,
+            quarantined);
+    } else {
+      const char *failReason = "vpu-bringup";
+      if (es.result_code != 0 || ds.result_code != 0) {
+        failReason = zizhan_vpu_probe5_fail_reason(es.result_code, ds.result_code);
+      } else if (rt->state.failed_step == 10u || rt->state.teardown_rc != 0) {
+        failReason = "step10-teardown";
+      }
+      const volatile uint8_t *sfrBase =
+          rt->queueBuf.va
+              ? (reinterpret_cast<const volatile uint8_t *>(rt->queueBuf.va) +
+                 ZIZHAN_IRIS_SFR_OFFSET)
+              : nullptr;
+      zizhan_vpu_extract_sfr_tail(
+          sfrBase, rt->state.summary.fw_version, rt->p5->sfrTail);
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=%.28s step=%u rc=%d enc_rc=%d dec_rc=%d td=%d pas=%lld\n",
+            failReason,
+            rt->state.failed_step,
+            rc,
+            es.result_code,
+            ds.result_code,
+            rt->state.teardown_rc,
+            static_cast<long long>(rt->state.pas_shutdown_x0));
+      IOLog("ZIZHAN_VPU_PROBE5: DIAG est=%u eerr=0x%x epkt=0x%x dst=%u derr=0x%x fsr=0x%x far=0x%llx r=%d c=%d m=%d\n",
+            es.fail_stage,
+            es.first_error_code,
+            es.first_error_pkt_type,
+            ds.fail_stage,
+            ds.first_error_code,
+            rt->lastSmmuFsr,
+            static_cast<unsigned long long>(rt->lastSmmuFar),
+            rt->state.rpmh_votes_held,
+            rt->state.clocks_enabled,
+            rt->state.smmu_mapped);
+      IOLog("ZIZHAN_VPU_PROBE5: SFR btype=0x%x bflags=0x%x tail=\"%.120s\"\n",
+            es.first_err_buf_type ? es.first_err_buf_type : ds.first_err_buf_type,
+            es.first_err_buf_flags ? es.first_err_buf_flags : ds.first_err_buf_flags,
+            rt->p5->sfrTail);
+    }
+  } while (false);
+
+  rt->carveoutWin.close();
+  rt->vidcWin.close();
+  rt->videoccWin.close();
+  rt->gccWin.close();
+  rt->smmuWin.close();
+  if (rt->state.smmu_mapped != 0 ||
+      rt->state.smmu_quarantined != 0 ||
+      rt->smmuInstalled ||
+      rt->p5->smmuPixelDirty ||
+      !zizhan_cam_smmu_can_free_tables(&rt->smmuSafety) ||
+      __atomic_load_n(&gVpuSmmuQuarantined, __ATOMIC_ACQUIRE) != 0u) {
+    __atomic_store_n(&gVpuSmmuQuarantined, 1u, __ATOMIC_RELEASE);
+    if (rt->smmuTables.desc) {
+      IOLog("ZIZHAN_VPU_PROBE5: SMMU quarantine 128KiB tables pa=0x%llx bank=%u\n",
+            static_cast<unsigned long long>(rt->tablePa), rt->smmuBank);
+      rt->smmuTables.desc = nullptr;
+      rt->smmuTables.prepared = false;
+      rt->smmuTables.va = nullptr;
+      rt->smmuTables.len = 0u;
+    }
+    if (rt->queueBuf.desc) {
+      IOLog("ZIZHAN_VPU_PROBE5: SMMU quarantine 4MiB queueBuf iova=0x%x bank=%u\n",
+            kQueueIova, rt->smmuBank);
+      rt->queueBuf.desc = nullptr;
+      rt->queueBuf.prepared = false;
+      rt->queueBuf.va = nullptr;
+      rt->queueBuf.len = 0u;
+    }
+    if (rt->p5->decodeBuf.desc) {
+      IOLog("ZIZHAN_VPU_PROBE5: SMMU quarantine decodeBuf bytes=0x%lx iova=0x%x bank=%u\n",
+            static_cast<unsigned long>(rt->p5->decodeBuf.len),
+            rt->p5->decLayout.iova_base,
+            rt->smmuBank);
+      rt->p5->decodeBuf.desc = nullptr;
+      rt->p5->decodeBuf.prepared = false;
+      rt->p5->decodeBuf.va = nullptr;
+      rt->p5->decodeBuf.len = 0u;
+    }
+    if (rt->p5->encodeBuf.desc) {
+      IOLog("ZIZHAN_VPU_PROBE5: SMMU quarantine encodeBuf bytes=0x%lx iova=0x%x bank=%u\n",
+            static_cast<unsigned long>(rt->p5->encodeBuf.len),
+            rt->p5->encLayout.iova_base,
+            rt->smmuBank);
+      rt->p5->encodeBuf.desc = nullptr;
+      rt->p5->encodeBuf.prepared = false;
+      rt->p5->encodeBuf.va = nullptr;
+      rt->p5->encodeBuf.len = 0u;
+    }
+  } else {
+    rt->smmuTables.release();
+    rt->queueBuf.release();
+    rt->p5->decodeBuf.release();
+    rt->p5->encodeBuf.release();
+  }
+  rt->metaBuf.release();
+  rt->fw.close();
+  if (hwBusyHeld) {
+    zizhan_cam_note_hw_busy(-1);
+    hwBusyHeld = false;
+  }
+  IOFreeData(rt->p5, sizeof(Probe5SessionCtx));
+  rt->p5 = nullptr;
+  IOFreeData(rt, sizeof(Probe2Runtime));
+}
+
 static void probe2Thread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zizhan_vpu_p2");
   __atomic_store_n(&gProbeHwBusy, 1u, __ATOMIC_RELEASE);
@@ -2263,6 +2819,15 @@ static void probe4Thread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zizhan_vpu_p4");
   __atomic_store_n(&gProbeHwBusy, 1u, __ATOMIC_RELEASE);
   runProbe4Once();
+  __atomic_store_n(&gProbeHwBusy, 0u, __ATOMIC_RELEASE);
+  thread_terminate(current_thread());
+  thread_block(THREAD_CONTINUE_NULL);
+}
+
+static void probe5Thread(void *, wait_result_t) {
+  thread_set_thread_name(current_thread(), "zizhan_vpu_p5");
+  __atomic_store_n(&gProbeHwBusy, 1u, __ATOMIC_RELEASE);
+  runProbe5Once();
   __atomic_store_n(&gProbeHwBusy, 0u, __ATOMIC_RELEASE);
   thread_terminate(current_thread());
   thread_block(THREAD_CONTINUE_NULL);
@@ -2304,6 +2869,19 @@ static inline __attribute__((unused)) void startProbe4() {
   } else {
     __atomic_store_n(&gProbe2Started, 0u, __ATOMIC_RELEASE);
     IOLog("ZIZHAN_VPU_PROBE4: FAIL thread-create writes=0\n");
+  }
+}
+
+static inline __attribute__((unused)) void startProbe5() {
+  if (__atomic_exchange_n(&gProbe2Started, 1u, __ATOMIC_ACQ_REL) != 0u) {
+    return;
+  }
+  thread_t th = THREAD_NULL;
+  if (kernel_thread_start(probe5Thread, nullptr, &th) == KERN_SUCCESS) {
+    thread_deallocate(th);
+  } else {
+    __atomic_store_n(&gProbe2Started, 0u, __ATOMIC_RELEASE);
+    IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=thread-create writes=0\n");
   }
 }
 

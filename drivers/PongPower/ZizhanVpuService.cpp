@@ -337,29 +337,34 @@ struct DmaBuf {
     }
 
     bool extractPages(ZizhanVpuPhysRange *outRanges, size_t maxRanges, uint32_t *countOut) const {
-        if (!desc || !prepared || !outRanges || !countOut || maxRanges == 0u || len == 0u) {
+        if (!desc || !prepared || !outRanges || !countOut || maxRanges == 0u ||
+            len == 0u || (len & 4095u) != 0u) {
             return false;
         }
         uint32_t count = 0u;
-        for (size_t off = 0u; off < len; off += 4096u) {
+        for (size_t off = 0u; off < len;) {
             IOByteCount segLen = 0u;
             const uint64_t pa = desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
-            if (pa == 0ULL || (pa & 4095ULL) != 0ULL || segLen < 4096u) {
+            const size_t rem = len - off;
+            const size_t raw = (segLen < rem) ? static_cast<size_t>(segLen) : rem;
+            const size_t step = raw & ~static_cast<size_t>(4095u);
+            if (pa == 0ULL || (pa & 4095ULL) != 0ULL || step < 4096u) {
                 return false;
             }
-            if (!zizhan_vpu_pa_range_valid(pa, 4096ULL)) {
+            if (!zizhan_vpu_pa_range_valid(pa, step)) {
                 return false;
             }
             if (count > 0u && outRanges[count - 1u].pa + outRanges[count - 1u].bytes == pa) {
-                outRanges[count - 1u].bytes += 4096ULL;
+                outRanges[count - 1u].bytes += step;
             } else {
                 if (count >= maxRanges) {
                     return false;
                 }
                 outRanges[count].pa = pa;
-                outRanges[count].bytes = 4096ULL;
+                outRanges[count].bytes = step;
                 ++count;
             }
+            off += step;
         }
         *countOut = count;
         return zizhan_vpu_dma_pages_valid(outRanges, count, len) != 0;
@@ -2213,29 +2218,36 @@ static int stageIosurfaceLocked(VpuSessionSlot *slot, uint32_t sid, int *outZcOk
     }
 
     size_t rCount = 0u;
-    bool paOk = true;
+    bool paOk = ((rawSz & 4095u) == 0u);
     uint64_t curIova = slot->nextSurfIova;
-    for (size_t off = 0u; off < rawSz; off += 4096u) {
+    for (size_t off = 0u; paOk && off < rawSz;) {
         IOByteCount segLen = 0u;
         const uint64_t pa = s->memory->getPhysicalSegment(
             4096ULL + static_cast<uint64_t>(sd.y_offset) + off, &segLen, kIOMemoryMapperNone);
-        if (pa == 0ULL || (pa & 4095ULL) != 0ULL || segLen < 4096u ||
-            !zizhan_vpu_pa_range_valid(pa, 4096ULL) ||
-            !zizhan_vpu_iova_range_valid(curIova, 4096ULL)) {
+        const size_t rem = rawSz - off;
+        const size_t raw = (segLen < rem) ? static_cast<size_t>(segLen) : rem;
+        const size_t step = raw & ~static_cast<size_t>(4095u);
+        if (pa == 0ULL || (pa & 4095ULL) != 0ULL || step < 4096u ||
+            !zizhan_vpu_pa_range_valid(pa, step) ||
+            !zizhan_vpu_iova_range_valid(curIova, step)) {
             paOk = false;
             break;
         }
         if (rCount > 0u &&
             tmpRanges[rCount - 1u].iova + tmpRanges[rCount - 1u].bytes == curIova &&
             tmpRanges[rCount - 1u].physical + tmpRanges[rCount - 1u].bytes == pa) {
-            tmpRanges[rCount - 1u].bytes += 4096ULL;
+            tmpRanges[rCount - 1u].bytes += step;
+        } else if (rCount >= maxPages) {
+            paOk = false;
+            break;
         } else {
             tmpRanges[rCount] = {
-                curIova, pa, 4096ULL, ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 2u
+                curIova, pa, step, ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 2u
             };
             ++rCount;
         }
-        curIova += 4096ULL;
+        off += step;
+        curIova += step;
     }
 
     if (!paOk || rCount == 0u || rCount > kMaxGlobalSmmuRanges - gHw->mappedCount) {
@@ -2698,8 +2710,9 @@ public:
         const uint8_t *userBs = slot->inputRingBuf.va + in->ring_offset;
         ZizhanVpuMultiIo io{};
         fillMultiIoLocked(gHw, &io);
-        if (in->timeout_ms > 0u && in->timeout_ms <= 5000u) {
-            io.frame_poll_limit = (in->timeout_ms / 2u) + 8u;
+        if (in->timeout_ms > 0u) {
+            const uint32_t capped = (in->timeout_ms <= 5000u) ? in->timeout_ms : 5000u;
+            io.frame_poll_limit = capped + 8u;
         }
 
         const uint64_t prevIn = slot->multi.frames_in;
@@ -3089,8 +3102,9 @@ extern "C" int zizhan_vpu_kern_decode_bitstream(void *owner_tag,
 
     ZizhanVpuMultiIo io{};
     fillMultiIoLocked(gHw, &io);
-    if (timeout_ms > 0u && timeout_ms <= 5000u) {
-        io.frame_poll_limit = (timeout_ms / 2u) + 8u;
+    if (timeout_ms > 0u) {
+        const uint32_t capped = (timeout_ms <= 5000u) ? timeout_ms : 5000u;
+        io.frame_poll_limit = capped + 8u;
     }
 
     const uint64_t prevIn = slot->multi.frames_in;

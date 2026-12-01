@@ -538,19 +538,20 @@ static void mock_fw_emit_frame(MockIris2Fw *fw, uint64_t tag, uint8_t y, uint8_t
 }
 
 static void mock_fw_emit_ipsc(MockIris2Fw *fw, uint32_t new_w, uint32_t new_h, uint32_t fw_min) {
-    /* Multi-packet message: BITSTREAM_RESOLUTION + FW_MIN_OUTPUT_COUNT + SETTINGS_CHANGE */
+    /* [VPU-04 P0-1] Match SM8475 vpu20_4v.mbn h264DecSendIPSC@0x49d58 / h265DecSendIPSC@0x55450
+     * exact wire packet order: pkt[0]=SETTINGS_CHANGE followed by pkt[1..N]=HFI_PROP_*! */
     uint8_t msg[256];
     const uint32_t res_val = (new_w << 16) | new_h;
     uint32_t off = 32u;
+    off += zizhan_vpu_hfi_write_packet_u32(
+        msg + off, ZIZHAN_HFI_CMD_SETTINGS_CHANGE, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
+        ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, fw->fw_pkt_id++, 0, 0u);
     off += zizhan_vpu_hfi_write_packet_u32(
         msg + off, ZIZHAN_HFI_PROP_BITSTREAM_RESOLUTION, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
         ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, fw->fw_pkt_id++, 1, res_val);
     off += zizhan_vpu_hfi_write_packet_u32(
         msg + off, ZIZHAN_HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
         ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, fw->fw_pkt_id++, 1, fw_min);
-    off += zizhan_vpu_hfi_write_packet_u32(
-        msg + off, ZIZHAN_HFI_CMD_SETTINGS_CHANGE, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
-        ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, fw->fw_pkt_id++, 0, 0u);
     zizhan_vpu_hfi_write_header(msg, off, fw->open_sid, fw->fw_hdr_id++, 3u);
 
     volatile struct qcom_iris_queue_table *tbl =
@@ -1591,10 +1592,12 @@ static void test_vpu04_1080p_dual_session_smmu_bank0_zc_and_pm(void) {
         assert(zizhan_vpu_multi_configure(ms, cfg, &io, ly_mini, fw->dec_mem, NULL) == ZIZHAN_VPU_STATUS_OK);
         assert(ms->hfi.crop_height == 1080u);
 
-        /* Push SETTINGS_CHANGE with BITSTREAM_RESOLUTION=1920x1080 and NO CROP_OFFSETS packet! */
+        /* Push authentic vpu20_4v.mbn h265DecSendIPSC@0x55450 packet order:
+         * pkt[0]=SETTINGS_CHANGE, pkt[1]=BITSTREAM_RESOLUTION(1920x1080),
+         * pkt[2]=BUFFER_FW_MIN_OUTPUT_COUNT(8 > initial 4), and NO CROP_OFFSETS packet! */
         fw->open_sid = 91u;
         fw->sent_first_ipsc = 1;
-        mock_fw_emit_ipsc(fw, 1920u, 1080u, 4u);
+        mock_fw_emit_ipsc(fw, 1920u, 1080u, 8u);
 
         /* Simulate peer Session A polling shared MSG_Q BEFORE Session B enters !output_started! */
         assert(zizhan_vpu_multi_poll(&io, ly_mini, ms) == ZIZHAN_VPU_DEC_OK);
@@ -1602,6 +1605,8 @@ static void test_vpu04_1080p_dual_session_smmu_bank0_zc_and_pm(void) {
         assert(ms->hfi.src_width == 1920u && ms->hfi.src_height == 1080u);
         assert(ms->hfi.dst_width == 1920u && ms->hfi.dst_height == 1088u);
         assert(ms->hfi.crop_width == 1920u && ms->hfi.crop_height == 1080u);
+        assert(ms->hfi.src_subcr.crop_offsets[0] == 0u && ms->hfi.src_subcr.crop_offsets[1] == 0u);
+        assert(ms->hfi.output_min_count == 8u && ms->hfi.src_subcr.fw_min_count == 8u);
 
         /* Bind a zero-copy 1080p surface and enter zizhan_vpu_multi_decode_frame with ipsc_poll_limit=0:
          * Before VPU-04 fix, ms->hfi.ipsc_received = 0 clobbered the pre-dispatched IPSC! */
@@ -1621,6 +1626,89 @@ static void test_vpu04_1080p_dual_session_smmu_bank0_zc_and_pm(void) {
                    ms, &d_in, NULL, scratch, ZIZHAN_VPU_INPUT_SLOT_BYTES + 16384u,
                    &io, ly_mini, fw->in_ring, fw->dec_mem, NULL, 0u, &d_out) == ZIZHAN_VPU_STATUS_NEED_MORE);
         assert(ms->hfi.output_started == 1 && ms->hfi.resume_acked == 1 && fw->resume_cmd_count == 1u);
+        assert(ms->active_bank == 1u);
+        assert(fw->reg_bank_sz[1][1] == zizhan_vpu_h265d_comv_size(1920u, 1080u, 8u));
+        assert(ms->hfi.queued_dpb_count == 8u);
+
+        /* [VPU-04 P0-1] Multi-pass CMD/PROP/INFO/ERROR ordering checks inside a single HFI message:
+         * (a) pkt[0]=CMD_BUFFER(PORT_RAW) before pkt[1]=PROP_PICTURE_TYPE(IDR) + pkt[2]=INFO_FLAG_DRAIN_LAST
+         * (b) pkt[0]=CMD_BUFFER(PORT_RAW) before pkt[1]=INFO_DATA_CORRUPT (dropped, not enqueued!)
+         * (c) pkt[0]=CMD_OPEN(FW_FLAGS_SESSION_ERROR) before pkt[1]=0x04000005 (explicit code wins!) */
+        {
+            uint8_t mmsg[256];
+            struct zizhan_hfi_buffer rb;
+            uint8_t raw64[64];
+
+            /* (a) CMD_BUFFER(slot 1) first, then PICTURE_TYPE(IDR) + DRAIN_LAST */
+            memset(&rb, 0, sizeof(rb));
+            rb.type = ZIZHAN_HFI_BUFFER_RAW;
+            rb.index = 1u;
+            rb.base_address = ly_mini->raw[1].iova;
+            rb.buffer_size = raw_1080p_sz;
+            rb.data_size = raw_1080p_sz;
+            rb.timestamp = 777u;
+            zizhan_vpu_hfi_encode_buffer(raw64, &rb);
+            memset(mmsg, 0, sizeof(mmsg));
+            uint32_t moff = 32u;
+            zizhan_vpu_le32_put(mmsg + moff + 0x00u, 96u);
+            zizhan_vpu_le32_put(mmsg + moff + 0x04u, ZIZHAN_HFI_CMD_BUFFER);
+            zizhan_vpu_le32_put(mmsg + moff + 0x08u, ZIZHAN_HFI_FW_FLAGS_INFORMATION);
+            zizhan_vpu_le32_put(mmsg + moff + 0x0cu, ZIZHAN_HFI_PAYLOAD_STRUCTURE);
+            zizhan_vpu_le32_put(mmsg + moff + 0x10u, ZIZHAN_HFI_PORT_RAW);
+            zizhan_vpu_le32_put(mmsg + moff + 0x14u, fw->fw_pkt_id++);
+            memcpy(mmsg + moff + 32u, raw64, 64u);
+            moff += 96u;
+            moff += zizhan_vpu_hfi_write_packet_u32(
+                mmsg + moff, ZIZHAN_HFI_PROP_PICTURE_TYPE, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
+                ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_RAW, fw->fw_pkt_id++, 1, ZIZHAN_HFI_PICTURE_IDR);
+            moff += zizhan_vpu_hfi_write_packet_u32(
+                mmsg + moff, ZIZHAN_HFI_INFO_FLAG_DRAIN_LAST, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
+                ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_RAW, fw->fw_pkt_id++, 0, 0u);
+            zizhan_vpu_hfi_write_header(mmsg, moff, 91u, fw->fw_hdr_id++, 3u);
+
+            ms->hfi.picture_type = 0x2u; /* stale P-frame type before message */
+            assert(zizhan_vpu_multi_parse_msg(mmsg, moff, ly_mini, ms) == ZIZHAN_VPU_DEC_OK);
+            assert(ms->ready_count == 1u);
+            assert(ms->ready_fifo[ms->ready_head].pic_type == ZIZHAN_HFI_PICTURE_IDR);
+            assert(ms->hfi.drain_last_seen == 1 && ms->drain_completed == 1);
+
+            /* (b) CMD_BUFFER(slot 2) first, then INFO_DATA_CORRUPT -> dropped */
+            rb.index = 2u;
+            rb.base_address = ly_mini->raw[2].iova;
+            rb.timestamp = 778u;
+            zizhan_vpu_hfi_encode_buffer(raw64, &rb);
+            memset(mmsg, 0, sizeof(mmsg));
+            moff = 32u;
+            zizhan_vpu_le32_put(mmsg + moff + 0x00u, 96u);
+            zizhan_vpu_le32_put(mmsg + moff + 0x04u, ZIZHAN_HFI_CMD_BUFFER);
+            zizhan_vpu_le32_put(mmsg + moff + 0x08u, ZIZHAN_HFI_FW_FLAGS_INFORMATION);
+            zizhan_vpu_le32_put(mmsg + moff + 0x0cu, ZIZHAN_HFI_PAYLOAD_STRUCTURE);
+            zizhan_vpu_le32_put(mmsg + moff + 0x10u, ZIZHAN_HFI_PORT_RAW);
+            zizhan_vpu_le32_put(mmsg + moff + 0x14u, fw->fw_pkt_id++);
+            memcpy(mmsg + moff + 32u, raw64, 64u);
+            moff += 96u;
+            moff += zizhan_vpu_hfi_write_packet_u32(
+                mmsg + moff, ZIZHAN_HFI_INFO_DATA_CORRUPT, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
+                ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_RAW, fw->fw_pkt_id++, 0, 0u);
+            zizhan_vpu_hfi_write_header(mmsg, moff, 91u, fw->fw_hdr_id++, 2u);
+            assert(zizhan_vpu_multi_parse_msg(mmsg, moff, ly_mini, ms) == ZIZHAN_VPU_DEC_OK);
+            assert(ms->ready_count == 1u && ms->frames_dropped == 1u);
+            assert(ms->raw_slot_requeue_pending[2] == 1u);
+
+            /* (c) Flag-marked CMD_OPEN before explicit 0x04000005 -> hfi_error_code == 0x04000005 */
+            memset(mmsg, 0, sizeof(mmsg));
+            moff = 32u;
+            moff += zizhan_vpu_hfi_write_packet_u32(
+                mmsg + moff, ZIZHAN_HFI_CMD_OPEN, ZIZHAN_HFI_FW_FLAGS_SESSION_ERROR,
+                ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_NONE, fw->fw_pkt_id++, 0, 0u);
+            moff += zizhan_vpu_hfi_write_packet_u32(
+                mmsg + moff, ZIZHAN_HFI_ERROR_INSUFFICIENT_RESOURCES, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
+                ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, fw->fw_pkt_id++, 0, 0u);
+            zizhan_vpu_hfi_write_header(mmsg, moff, 91u, fw->fw_hdr_id++, 2u);
+            assert(zizhan_vpu_multi_parse_msg(mmsg, moff, ly_mini, ms) == ZIZHAN_VPU_DEC_ERR_SESSION_ERR);
+            assert(ms->hfi.session_error == 1);
+            assert(ms->hfi.hfi_error_code == ZIZHAN_HFI_ERROR_INSUFFICIENT_RESOURCES);
+        }
 
         free(fw->dec_mem);
         free(fw->in_ring);

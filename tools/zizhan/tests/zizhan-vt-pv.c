@@ -1145,17 +1145,19 @@ static void vt_mock_emit_frame(VtMockIris2 *fw, uint64_t tag, uint8_t y, uint8_t
 }
 
 static void vt_mock_emit_ipsc(VtMockIris2 *fw, uint32_t w, uint32_t h, uint32_t fw_min) {
+    /* [VPU-04 P0-1] Match SM8475 vpu20_4v.mbn h264DecSendIPSC@0x49d58 / h265DecSendIPSC@0x55450
+     * exact wire packet order: pkt[0]=SETTINGS_CHANGE followed by pkt[1..N]=HFI_PROP_*! */
     uint8_t msg[256];
     uint32_t off = 32u;
+    off += zizhan_vpu_hfi_write_packet_u32(
+        msg + off, ZIZHAN_HFI_CMD_SETTINGS_CHANGE, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
+        ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, fw->fw_pkt_id++, 0, 0u);
     off += zizhan_vpu_hfi_write_packet_u32(
         msg + off, ZIZHAN_HFI_PROP_BITSTREAM_RESOLUTION, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
         ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, fw->fw_pkt_id++, 1, (w << 16) | h);
     off += zizhan_vpu_hfi_write_packet_u32(
         msg + off, ZIZHAN_HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
         ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_BITSTREAM, fw->fw_pkt_id++, 1, fw_min);
-    off += zizhan_vpu_hfi_write_packet_u32(
-        msg + off, ZIZHAN_HFI_CMD_SETTINGS_CHANGE, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
-        ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, fw->fw_pkt_id++, 0, 0u);
     zizhan_vpu_hfi_write_header(msg, off, fw->open_sid, fw->fw_hdr_id++, 3u);
 
     volatile struct qcom_iris_queue_table *tbl =

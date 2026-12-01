@@ -627,6 +627,39 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
         return ZIZHAN_VPU_DEC_OK;
     }
 
+    /* [VPU-04] Multi-pass HFI Gen2 response scan matching SM8475 vpu20_4v.mbn (h264DecSendIPSC @
+     * 0x49d58 / h265DecSendIPSC @ 0x55450 emit pkt[0]=HFI_CMD_SETTINGS_CHANGE BEFORE pkt[1..N]=
+     * HFI_PROP_*) and mainline iris_hfi_gen2_response.c:
+     *   Pass 1: SESSION_ERROR (explicit 0x040000xx first, then FW_FLAGS_SESSION_ERROR)
+     *   Pass 2: INFORMATION + PROPERTY (0x02xxxxxx + 0x03xxxxxx)
+     *   Pass 3: COMMAND responses & notifications (0x01xxxxxx) */
+    off = 32u;
+    for (uint32_t i = 0u; i < num_pkts && off < msg_sz; ++i) {
+        const uint8_t *p = msg + off;
+        const uint32_t pkt_sz = zizhan_vpu_le32_get(p + 0x00u);
+        const uint32_t pkt_type = zizhan_vpu_le32_get(p + 0x04u);
+        if (pkt_type > ZIZHAN_HFI_SESSION_ERROR_BEGIN && pkt_type < ZIZHAN_HFI_SESSION_ERROR_END) {
+            st->session_error = 1;
+            st->hfi_error_code = pkt_type;
+            return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
+        }
+        off += pkt_sz;
+    }
+
+    off = 32u;
+    for (uint32_t i = 0u; i < num_pkts && off < msg_sz; ++i) {
+        const uint8_t *p = msg + off;
+        const uint32_t pkt_sz = zizhan_vpu_le32_get(p + 0x00u);
+        const uint32_t pkt_type = zizhan_vpu_le32_get(p + 0x04u);
+        const uint32_t pkt_flags = zizhan_vpu_le32_get(p + 0x08u);
+        if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SESSION_ERROR) != 0u) {
+            st->session_error = 1;
+            st->hfi_error_code = pkt_type;
+            return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
+        }
+        off += pkt_sz;
+    }
+
     /* Seed subcr defaults if SETTINGS_CHANGE on BITSTREAM is in this message */
     off = 32u;
     for (uint32_t i = 0u; i < num_pkts && off < msg_sz; ++i) {
@@ -647,21 +680,14 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
     int msg_has_crop = 0;
     uint32_t msg_pic_type = st->picture_type;
 
+    /* Pass 2: INFORMATION (0x02xxxxxx) + PROPERTY (0x03xxxxxx).
+     * Note: do NOT filter out ZIZHAN_HFI_FW_FLAGS_INFORMATION on HFI_PROP_* packets because
+     * IPSC and per-frame property notifications carry FW_FLAGS_INFORMATION in vpu20_4v.mbn. */
     off = 32u;
     for (uint32_t i = 0u; i < num_pkts && off < msg_sz; ++i) {
         const uint8_t *p = msg + off;
         const uint32_t pkt_sz = zizhan_vpu_le32_get(p + 0x00u);
         const uint32_t pkt_type = zizhan_vpu_le32_get(p + 0x04u);
-        const uint32_t pkt_flags = zizhan_vpu_le32_get(p + 0x08u);
-        const uint32_t payload_info = zizhan_vpu_le32_get(p + 0x0cu);
-        const uint32_t pkt_port = zizhan_vpu_le32_get(p + 0x10u);
-
-        if ((pkt_type > ZIZHAN_HFI_SESSION_ERROR_BEGIN && pkt_type < ZIZHAN_HFI_SESSION_ERROR_END) ||
-            (pkt_flags & ZIZHAN_HFI_FW_FLAGS_SESSION_ERROR) != 0u) {
-            st->session_error = 1;
-            st->hfi_error_code = pkt_type;
-            return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
-        }
 
         if (pkt_type > ZIZHAN_HFI_INFORMATION_BEGIN && pkt_type < ZIZHAN_HFI_INFORMATION_END) {
             if (pkt_type == ZIZHAN_HFI_INFO_DATA_CORRUPT) {
@@ -711,7 +737,21 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
                     st->picture_type = v0;
                 }
             }
-        } else if (pkt_type == ZIZHAN_HFI_CMD_OPEN) {
+        }
+        off += pkt_sz;
+    }
+
+    /* Pass 3: COMMAND responses & notifications (0x01xxxxxx) */
+    off = 32u;
+    for (uint32_t i = 0u; i < num_pkts && off < msg_sz; ++i) {
+        const uint8_t *p = msg + off;
+        const uint32_t pkt_sz = zizhan_vpu_le32_get(p + 0x00u);
+        const uint32_t pkt_type = zizhan_vpu_le32_get(p + 0x04u);
+        const uint32_t pkt_flags = zizhan_vpu_le32_get(p + 0x08u);
+        const uint32_t payload_info = zizhan_vpu_le32_get(p + 0x0cu);
+        const uint32_t pkt_port = zizhan_vpu_le32_get(p + 0x10u);
+
+        if (pkt_type == ZIZHAN_HFI_CMD_OPEN) {
             if ((pkt_flags & ZIZHAN_HFI_FW_FLAGS_SUCCESS) == 0u) {
                 return ZIZHAN_VPU_DEC_ERR_SESSION_ERR;
             }
@@ -2122,7 +2162,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_flush(ZizhanVpuMultiSession *ms,
             uint32_t drain_polls = io->frame_poll_limit;
             if (fargs->timeout_ms > 0u) {
                 const uint32_t capped_ms = (fargs->timeout_ms <= 5000u) ? fargs->timeout_ms : 5000u;
-                drain_polls = (capped_ms / 2u) + 8u;
+                drain_polls = capped_ms + 8u;
             }
             if (!ms->drain_inflight) {
                 st->drain_acked = 0;
@@ -2385,7 +2425,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_drain_step(ZizhanVpuMultiSession *ms,
     uint32_t drain_polls = io->frame_poll_limit;
     if (timeout_ms > 0u) {
         const uint32_t capped = (timeout_ms <= 5000u) ? timeout_ms : 5000u;
-        drain_polls = (capped / 2u) + 8u;
+        drain_polls = capped + 8u;
     }
     for (uint32_t poll = 0u; poll < drain_polls; ++poll) {
         if (zizhan_vpu_multi_poll(io, ly, ms) != ZIZHAN_VPU_DEC_OK) {

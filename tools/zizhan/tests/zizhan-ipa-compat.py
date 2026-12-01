@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Deterministic host unit tests for tools/zizhan/mac/zizhan-ipa-compat.py."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import plistlib
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+import zipfile
+import zlib
+
+REPO = Path(__file__).resolve().parents[3]
+COMPAT = REPO / "tools/zizhan/mac/zizhan-ipa-compat.py"
+
+
+def build_test_png(width: int = 32, height: int = 32, black: bool = False) -> bytes:
+    """Synthesize a valid CRC-checked RGB8 PNG (either multi-colour gradient or solid black)."""
+    def chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I4s", len(payload), ctype) + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # filter 0 (None)
+        for x in range(width):
+            if black:
+                raw.extend((0, 0, 0))
+            else:
+                raw.extend(((x * 7 + 20) & 0xFF, (y * 7 + 30) & 0xFF, ((x + y) * 5 + 40) & 0xFF))
+    idat = zlib.compress(bytes(raw))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def build_macho_arm64(
+    *,
+    cryptid: int = 0,
+    signed_page_shift: int | None = 14,
+    tight_header: bool = False,
+    armv7_32bit: bool = False,
+    dylibs: list[str] | None = None,
+    entitlements: dict[str, object] | None = None,
+) -> bytes:
+    """Synthesize a minimal Mach-O binary for IPA static & runtime compatibility testing."""
+    if armv7_32bit:
+        buf32 = bytearray(0x400)
+        struct.pack_into("<IIIIIII", buf32, 0, 0xFEEDFACE, 12, 9, 2, 0, 0, 0)
+        return bytes(buf32)
+
+    cmds = bytearray()
+    ncmds = 0
+
+    # 1. LC_SEGMENT_64 (__TEXT + 1 __text section = 152 B)
+    seg = bytearray(152)
+    struct.pack_into("<II", seg, 0, 0x19, 152)
+    seg[8:14] = b"__TEXT"
+    struct.pack_into("<QQQQII", seg, 24, 0x100000000, 0x4000, 0, 0x2000, 5, 5)
+    struct.pack_into("<II", seg, 64, 1, 0)
+    seg[72:78] = b"__text"
+    seg[88:94] = b"__TEXT"
+    # Placeholder sect_fileoff filled once sizeofcmds is known
+    cmds.extend(seg)
+    ncmds += 1
+
+    # 2. Optional LC_ENCRYPTION_INFO_64 (0x2c, 24 B)
+    if cryptid != 0:
+        cmds.extend(struct.pack("<IIIIII", 0x2C, 24, 0x800, 0x800, cryptid, 0))
+        ncmds += 1
+
+    # 3. LC_LOAD_DYLIB entries
+    for dp in dylibs or []:
+        raw_p = dp.encode("utf-8") + b"\x00"
+        cmd_len = (24 + len(raw_p) + 7) & ~7
+        dl_cmd = bytearray(cmd_len)
+        struct.pack_into("<IIIIII", dl_cmd, 0, 0x0C, cmd_len, 24, 2, 0x10000, 0x10000)
+        dl_cmd[24 : 24 + len(raw_p)] = raw_p
+        cmds.extend(dl_cmd)
+        ncmds += 1
+
+    # 4. Optional LC_CODE_SIGNATURE (0x1d, 16 B) + SuperBlob at 0x1800
+    cs_blob = b""
+    cs_off = 0x1800
+    if signed_page_shift is not None:
+        cd = bytearray(44)
+        struct.pack_into(">II", cd, 0, 0xFADE0C02, len(cd))
+        cd[36] = signed_page_shift
+        blobs: list[tuple[int, bytes]] = [(0, bytes(cd))]
+        if entitlements:
+            ent_xml = plistlib.dumps(entitlements, fmt=plistlib.FMT_XML)
+            ent_b = struct.pack(">II", 0xFADE7171, 8 + len(ent_xml)) + ent_xml
+            blobs.append((5, ent_b))
+        idx_area_len = 12 + 8 * len(blobs)
+        cur_off = idx_area_len
+        sb_hdr = bytearray(struct.pack(">III", 0xFADE0CC0, 0, len(blobs)))
+        sb_body = bytearray()
+        for b_type, b_bytes in blobs:
+            sb_hdr.extend(struct.pack(">II", b_type, cur_off))
+            sb_body.extend(b_bytes)
+            cur_off += len(b_bytes)
+        cs_blob = bytes(sb_hdr) + bytes(sb_body)
+        cs_blob = cs_blob[:4] + struct.pack(">I", len(cs_blob)) + cs_blob[8:]
+        cmds.extend(struct.pack("<IIII", 0x1D, 16, cs_off, len(cs_blob)))
+        ncmds += 1
+
+    hdr_end = 32 + len(cmds)
+    sect_fileoff = (hdr_end + 4) if tight_header else 0x800
+    struct.pack_into("<QQIIIIIIII", cmds, 104, 0x100000000 + sect_fileoff, 0x100, sect_fileoff, 2, 0, 0, 0x80000400, 0, 0, 0)
+
+    total_size = max(0x2000, cs_off + len(cs_blob))
+    out = bytearray(total_size)
+    struct.pack_into("<IIIIIIII", out, 0, 0xFEEDFACF, 0x0100000C, 0, 2, ncmds, len(cmds), 0x85, 0)
+    out[32:hdr_end] = cmds
+    if cs_blob:
+        out[cs_off : cs_off + len(cs_blob)] = cs_blob
+    return bytes(out)
+
+
+def write_synthetic_ipa(
+    path: Path,
+    *,
+    app_name: str = "SynthApp",
+    bundle_id: str = "com.example.synthapp",
+    min_os: str = "16.0",
+    main_bin: bytes | None = None,
+    extra_entries: list[tuple[str, bytes, int | None]] | None = None,
+) -> Path:
+    info = {
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleExecutable": app_name,
+        "CFBundleShortVersionString": "1.2.0",
+        "CFBundleVersion": "42",
+        "MinimumOSVersion": min_os,
+        "UIDeviceFamily": [1, 2],
+    }
+    if main_bin is None:
+        main_bin = build_macho_arm64(
+            dylibs=[
+                "/System/Library/Frameworks/UIKit.framework/UIKit",
+                "/System/Library/Frameworks/Metal.framework/Metal",
+                "/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",
+            ],
+            entitlements={"application-identifier": f"TEAMID.{bundle_id}"},
+        )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"Payload/{app_name}.app/Info.plist", plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+        zf.writestr(f"Payload/{app_name}.app/{app_name}", main_bin)
+        for name, data, ext_attr in extra_entries or []:
+            zi = zipfile.ZipInfo(name)
+            if ext_attr is not None:
+                zi.external_attr = ext_attr
+            zf.writestr(zi, data)
+    return path
+
+
+class _MockPhoneRig:
+    """Loopback mock of `:8088` (`ZizhanInstaller`) + `:8089` (`zizhand`)."""
+
+    def __init__(self, token: str):
+        self.token = token
+        self.scenario = "pass"  # "pass" | "vt_crash" | "black_screen" | "dyld_crash" | "jetsam"
+        self.uploaded_bytes = 0
+        self.sampled_procs: list[str] = []
+        self._klog = bytearray(b"Darwin Kernel Version 24.6.0: boot\n")
+        self._lock = threading.Lock()
+
+    def append_klog(self, line: str) -> None:
+        with self._lock:
+            self._klog.extend((line + "\n").encode("utf-8"))
+
+    def klog_slice(self, since: int, max_b: int) -> tuple[bytes, int]:
+        with self._lock:
+            tot = len(self._klog)
+            return bytes(self._klog[since : since + max_b]), tot
+
+
+def _make_installer_handler(rig: _MockPhoneRig):
+    class InstHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def do_PUT(self) -> None:
+            clen = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(clen)
+            rig.uploaded_bytes = len(body)
+            rig.append_klog(
+                "ZIZHAN_IPA_INSTALLER: INSTALL ipa=synth.ipa bundle=com.example.synthapp page_bytes=4096 ok=1 err=none"
+            )
+            resp = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    return InstHandler
+
+
+def _make_debugd_handler(rig: _MockPhoneRig):
+    class DbgHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def _send_json(self, code: int, obj: dict[str, object]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/api/status":
+                _, tot = rig.klog_slice(0, 0)
+                self._send_json(200, {"uptime_ms": 50000, "autoreset_rem_s": 300, "klog_total_bytes": tot, "pmsg_bytes": 0, "batt_soc_pct": 85})
+                return
+            if parsed.path == "/api/klog":
+                since = max(0, int((qs.get("since") or ["0"])[0]))
+                max_b = max(1, int((qs.get("max") or ["65536"])[0]))
+                chunk, tot = rig.klog_slice(since, max_b)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("X-Zizhan-Total-Seq", str(tot))
+                self.send_header("X-Zizhan-Start-Seq", str(since))
+                self.send_header("X-Zizhan-Next-Seq", str(since + len(chunk)))
+                self.send_header("X-Zizhan-Dropped", "0")
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            if parsed.path == "/api/screenshot":
+                png = build_test_png(32, 32, black=(rig.scenario == "black_screen"))
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/api/open":
+                tgt = (qs.get("target") or [""])[0]
+                if tgt.startswith("bundle:com.example."):
+                    rig.append_klog(f"Pong UI18: open-bundle {tgt[7:]} returned=1")
+                    if rig.scenario == "vt_crash":
+                        rig.append_klog(
+                            "Pong UI crash: SynthApp[610] abort ns=7 code=0x1 pc=0x198000100 lr=0x198000100 sp=0x16fdff000 cache_slide=0x0 why=VideoToolbox decode session fatal"
+                        )
+                    elif rig.scenario == "dyld_crash":
+                        rig.append_klog("SynthApp[611]: dyld[611]: Symbol not found: _PrivateIOSOnlySymbol")
+                    elif rig.scenario == "jetsam":
+                        rig.append_klog("memorystatus: killing_specific_process pid 612 [SynthApp] JETSAM_REASON_MEMORY_PERPROCESSLIMIT")
+                self._send_json(200, {"dispatched": 1})
+                return
+            if parsed.path == "/api/sample":
+                proc = (qs.get("proc") or [""])[0]
+                rig.sampled_procs.append(proc)
+                self._send_json(200, {"op_result": 3})
+                return
+            if parsed.path in ("/api/keepalive", "/api/input"):
+                self._send_json(200, {"ok": 1, "autoreset_rem_s": 600})
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    return DbgHandler
+
+
+class IpaCompatHostTests(unittest.TestCase):
+    def _run_compat(self, args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env.pop("ZIZHAN_IPA_DIR", None)
+        env.pop("ZIZHAN_HOST", None)
+        env.pop("ZIZHAN_DSC_DIR", None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(COMPAT), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+
+    def test_static_preflight_all_8_synthetic_ipas(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-pf-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+
+            # 1. Valid 16K signed arm64 + nested dylib + non-Mach-O resource .bundle
+            write_synthetic_ipa(
+                ipa_dir / "01_valid.ipa",
+                extra_entries=[
+                    ("Payload/SynthApp.app/Frameworks/Helper.dylib", build_macho_arm64(dylibs=["/System/Library/Frameworks/CoreMotion.framework/CoreMotion"]), None),
+                    ("Payload/SynthApp.app/PlugIns/Theme.bundle/Theme", b"plain-resource-bytes-not-macho", None),
+                ],
+            )
+            # 2. Main binary encrypted (cryptid=1)
+            write_synthetic_ipa(ipa_dir / "02_enc_main.ipa", main_bin=build_macho_arm64(cryptid=1))
+            # 3. Main decrypted, nested dylib encrypted (cryptid=1)
+            write_synthetic_ipa(
+                ipa_dir / "03_enc_nested.ipa",
+                extra_entries=[("Payload/SynthApp.app/Frameworks/PaySDK.dylib", build_macho_arm64(cryptid=1), None)],
+            )
+            # 4. 32-bit armv7 only
+            write_synthetic_ipa(ipa_dir / "04_armv7.ipa", main_bin=build_macho_arm64(armv7_32bit=True))
+            # 5. MinimumOSVersion > 18.7.10
+            write_synthetic_ipa(ipa_dir / "05_minos19.ipa", min_os="19.0")
+            # 6. ZIP path traversal
+            write_synthetic_ipa(
+                ipa_dir / "06_traversal.ipa",
+                extra_entries=[("Payload/../../evil.txt", b"bad", None)],
+            )
+            # 7. ZIP symlink (S_IFLNK = 0o120000)
+            write_synthetic_ipa(
+                ipa_dir / "07_symlink.ipa",
+                extra_entries=[("Payload/SynthApp.app/link", b"/etc/hosts", 0o120777 << 16)],
+            )
+            # 8. Unsigned Mach-O with tight header (< 16 B pad)
+            write_synthetic_ipa(
+                ipa_dir / "08_tight_pad.ipa",
+                main_bin=build_macho_arm64(signed_page_shift=None, tight_header=True),
+            )
+
+            pf_json = work_dir / "preflight.json"
+            res = self._run_compat(
+                ["preflight", "--work-dir", str(work_dir), "--out", str(pf_json), "--quiet"],
+                env_extra={"ZIZHAN_IPA_DIR": str(ipa_dir)},
+            )
+            self.assertEqual(res.returncode, 1)  # Rejected items present -> non-zero exit
+            doc = json.loads(pf_json.read_text(encoding="utf-8"))
+            by_name = {it["ipa_name"]: it for it in doc["items"]}
+
+            v1 = by_name["01_valid.ipa"]
+            self.assertEqual(v1["static_status"], "READY_FOR_DEVICE")
+            self.assertEqual(v1["code_sig_page_bytes"], 16384)
+            self.assertIn("Metal", v1["engine_tags"])
+            self.assertIn("WARN_COREMOTION", v1["warnings"])
+
+            self.assertEqual(by_name["02_enc_main.ipa"]["verdict_code"], "FAIL_ENCRYPTED_IPA")
+            self.assertEqual(by_name["03_enc_nested.ipa"]["verdict_code"], "FAIL_ENCRYPTED_IPA")
+            self.assertIn("Frameworks/PaySDK.dylib", by_name["03_enc_nested.ipa"]["encrypted_binaries"])
+            self.assertEqual(by_name["04_armv7.ipa"]["verdict_code"], "FAIL_ARCH_OR_MIN_OS")
+            self.assertEqual(by_name["05_minos19.ipa"]["verdict_code"], "FAIL_ARCH_OR_MIN_OS")
+            self.assertEqual(by_name["06_traversal.ipa"]["verdict_code"], "FAIL_ARCH_OR_MIN_OS")
+            self.assertIn("ZIP_PATH_TRAVERSAL", by_name["06_traversal.ipa"]["reject_reason"])
+            self.assertEqual(by_name["07_symlink.ipa"]["verdict_code"], "FAIL_ARCH_OR_MIN_OS")
+            self.assertIn("ZIP_SYMLINK_FORBIDDEN", by_name["07_symlink.ipa"]["reject_reason"])
+            self.assertEqual(by_name["08_tight_pad.ipa"]["verdict_code"], "FAIL_CODESIGN_PADDING")
+
+    def test_live_sandbox_matrix_evolution_and_repo_guard(self) -> None:
+        tok = "compat_mock_token_123456"
+        rig = _MockPhoneRig(tok)
+        inst_srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_installer_handler(rig))
+        dbg_srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_debugd_handler(rig))
+        inst_port = inst_srv.server_address[1]
+        dbg_port = dbg_srv.server_address[1]
+        threading.Thread(target=inst_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=dbg_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="zizhan-ipa-live-") as td:
+                td_p = Path(td)
+                work_dir = td_p / "work"
+                ipa_p = write_synthetic_ipa(td_p / "SynthApp.ipa")
+                tok_f = td_p / "tok"
+                tok_f.write_text(tok, encoding="utf-8")
+
+                # Add mock DSC VideoToolbox entry so VT crash maps to VIDEOTOOLBOX_MEDIA -> FAIL_MEDIA_CAMERA_SENSOR
+                dsc_dir = td_p / "dsc"
+                dsc_dir.mkdir()
+                (dsc_dir / ".dscsym-index.json").write_text(
+                    json.dumps([[0x198000000, 0x198010000, "System/Library/Frameworks/VideoToolbox.framework/VideoToolbox"]]),
+                    encoding="utf-8",
+                )
+
+                common = [
+                    "run",
+                    "--ipa",
+                    str(ipa_p),
+                    "--work-dir",
+                    str(work_dir),
+                    "--host",
+                    "127.0.0.1",
+                    "--installer-port",
+                    str(inst_port),
+                    "--debugd-port",
+                    str(dbg_port),
+                    "--token-file",
+                    str(tok_f),
+                    "--survive-seconds",
+                    "0.2",
+                    "--install-timeout",
+                    "2.0",
+                    "--poll-interval",
+                    "0.04",
+                    "--dsc-dir",
+                    str(dsc_dir),
+                    "--quiet",
+                ]
+
+                # Run 1: VideoToolbox crash -> FAIL_MEDIA_CAMERA_SENSOR (NEW)
+                rig.scenario = "vt_crash"
+                r1 = self._run_compat([*common, "--run-id", "r1-base", "--git-sha", "sha1111"])
+                self.assertEqual(r1.returncode, 1)
+                self.assertEqual(rig.uploaded_bytes, ipa_p.stat().st_size)
+
+                mat1 = json.loads((work_dir / "compat-matrix.json").read_text(encoding="utf-8"))
+                app_entry = next(iter(mat1["apps"].values()))
+                self.assertEqual(app_entry["latest_verdict"], "FAIL_MEDIA_CAMERA_SENSOR")
+                self.assertEqual(app_entry["delta_vs_prev"], "NEW")
+
+                # Run 2: Healthy survival + rendered gradient PNG -> PASS_ALIVE_RENDERED (FIXED!)
+                rig.scenario = "pass"
+                r2 = self._run_compat([*common, "--run-id", "r2-vpu", "--git-sha", "sha2222"])
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                mat2 = json.loads((work_dir / "compat-matrix.json").read_text(encoding="utf-8"))
+                app_entry2 = next(iter(mat2["apps"].values()))
+                self.assertEqual(app_entry2["latest_verdict"], "PASS_ALIVE_RENDERED")
+                self.assertEqual(app_entry2["delta_vs_prev"], "FIXED")
+
+                # Run 3: Solid black PNG -> triggers /api/sample + WARN_BLACK_OR_FROZEN (REGRESSED!)
+                rig.scenario = "black_screen"
+                r3 = self._run_compat([*common, "--run-id", "r3-black", "--git-sha", "sha3333"])
+                self.assertEqual(r3.returncode, 1)
+                self.assertIn("SynthApp", rig.sampled_procs)
+                mat3 = json.loads((work_dir / "compat-matrix.json").read_text(encoding="utf-8"))
+                app_entry3 = next(iter(mat3["apps"].values()))
+                self.assertEqual(app_entry3["latest_verdict"], "WARN_BLACK_OR_FROZEN")
+                self.assertEqual(app_entry3["delta_vs_prev"], "REGRESSED")
+
+                # Run 4: dyld missing symbol & Jetsam OOM attribution
+                rig.scenario = "dyld_crash"
+                self._run_compat([*common, "--run-id", "r4-dyld", "--git-sha", "sha4444"])
+                mat4 = json.loads((work_dir / "compat-matrix.json").read_text(encoding="utf-8"))
+                self.assertEqual(next(iter(mat4["apps"].values()))["latest_verdict"], "FAIL_DYLD_PRIVATE_SYMBOL")
+
+                rig.scenario = "jetsam"
+                self._run_compat([*common, "--run-id", "r5-jet", "--git-sha", "sha5555"])
+                mat5 = json.loads((work_dir / "compat-matrix.json").read_text(encoding="utf-8"))
+                self.assertEqual(next(iter(mat5["apps"].values()))["latest_verdict"], "FAIL_JETSAM_OOM")
+
+                # Anonymized matrix export
+                anon_md = td_p / "anon.md"
+                r_anon = self._run_compat(
+                    ["matrix", "--work-dir", str(work_dir), "--anonymize-export", str(anon_md), "--quiet"]
+                )
+                self.assertEqual(r_anon.returncode, 0)
+                anon_txt = anon_md.read_text(encoding="utf-8")
+                self.assertIn("APP-001", anon_txt)
+                self.assertNotIn("com.example.synthapp", anon_txt)
+
+                # Repo-write guard enforcement
+                bad_work = REPO / "out-bad-ipa-compat"
+                r_guard = self._run_compat(["preflight", "--ipa", str(ipa_p), "--work-dir", str(bad_work), "--quiet"])
+                self.assertNotEqual(r_guard.returncode, 0)
+                self.assertIn("SECURITY_ERROR", r_guard.stderr)
+                self.assertFalse(bad_work.exists())
+        finally:
+            inst_srv.shutdown()
+            inst_srv.server_close()
+            dbg_srv.shutdown()
+            dbg_srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

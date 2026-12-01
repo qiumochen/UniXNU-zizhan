@@ -81,20 +81,23 @@ index 668e8b3..aa29411 100644
              touch_post(PONG_TOUCH_MOVE, id, vertical ? vertical * 65535 / 100 : position, vertical ? position : center);
  		}
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index 9bb3d43..6dad75e 100644
+index 9bb3d43..74ecb58 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
-@@ -67,6 +67,9 @@
+@@ -67,6 +67,12 @@
  #include <kern/kalloc.h>
  #include <kern/zalloc.h>
  #include <kern/thread.h>
 +#include <kern/processor.h>
 +#include <kern/sched_prim.h>
++#include <mach/thread_act.h>
 +#include <pexpert/pexpert.h>
++
++extern uint32_t processor_avail_count;
  #include <vm/pmap.h>
  #include <vm/vm_pageout.h>
  #include <vm/vm_map.h>
-@@ -4018,6 +4021,10 @@ cs_blob_ro_free(struct cs_blob *blob)
+@@ -4018,6 +4024,10 @@ cs_blob_ro_free(struct cs_blob *blob)
  	struct cs_blob tmp;
  
  	if (blob != NULL) {
@@ -105,7 +108,7 @@ index 9bb3d43..6dad75e 100644
  		/*
  		 * cs_blob_cleanup clears fields, so we need to pass it a
  		 * mutable copy.
-@@ -5870,6 +5877,175 @@ unsigned long cs_native4k_full_blocks = 0;
+@@ -5870,6 +5880,175 @@ unsigned long cs_native4k_full_blocks = 0;
  unsigned long cs_native4k_page_checks = 0;
  unsigned long cs_native4k_ready_blobs = 0;
  
@@ -281,7 +284,7 @@ index 9bb3d43..6dad75e 100644
  /* The original signed 16K hash authenticates the whole immutable input
   * buffer first. Only then derive native-page digests from that same buffer.
   * Publish nothing until every original block has passed, and make the
-@@ -5882,10 +6058,16 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+@@ -5882,10 +6061,16 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
  {
  	const CS_CodeDirectory *cd = blob->csb_cd;
  	const struct cs_hash *md = blob->csb_hashtype;
@@ -298,7 +301,7 @@ index 9bb3d43..6dad75e 100644
  	int error = EBADEXEC;
  	kern_return_t kr;
  
-@@ -5913,65 +6095,181 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+@@ -5913,65 +6098,181 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
  	kr = kmem_alloc(kernel_map, &storage, allocation,
  	    KMA_KOBJECT | KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_SECURITY);
  	if (kr != KERN_SUCCESS) {
@@ -529,7 +532,7 @@ index 9bb3d43..6dad75e 100644
  	kr = mach_vm_protect(kernel_map, storage, allocation, TRUE, VM_PROT_READ);
  	if (kr != KERN_SUCCESS) {
  		error = EPERM;
-@@ -5984,7 +6282,9 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+@@ -5984,7 +6285,9 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
  	os_atomic_inc(&cs_native4k_ready_blobs, relaxed);
  	error = 0;
  out:
@@ -541,7 +544,7 @@ index 9bb3d43..6dad75e 100644
  		kmem_free(kernel_map, storage, allocation);
  	}
 diff --git a/libkern/amfi/miniamfi_entitlements.cpp b/libkern/amfi/miniamfi_entitlements.cpp
-index 9b22f8e..9e0154b 100644
+index 9b22f8e..c5daae7 100644
 --- a/libkern/amfi/miniamfi_entitlements.cpp
 +++ b/libkern/amfi/miniamfi_entitlements.cpp
 @@ -13,35 +13,92 @@

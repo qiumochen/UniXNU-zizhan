@@ -85,6 +85,7 @@ static inline int zizhan_bt_tx_ring_enqueue(uint8_t *ring,
 #include <mach/mach_time.h>
 
 extern "C" struct vnode *rootvnode;
+extern "C" kern_return_t clear_wait(thread_t, wait_result_t);
 extern "C" int zizhan_display_power_state(void) __attribute__((weak));
 /* BT-01 step 3 (zizhan_bt_probe=4): bsd/dev/zizhan_bt_uart.c, the tty half of /dev/cu.bluetooth. Weak so this header
  * still links into kernels built without that XNU patch (mode 4 then logs SKIP). */

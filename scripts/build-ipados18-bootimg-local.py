@@ -49,7 +49,7 @@ def main():
     parser.add_argument('--bt-node', default=None)
     parser.add_argument('--identity', default=None, help='make-pong-adt-ipados18.py --identity')
     parser.add_argument('--memory-profile', type=normalize_memory_profile, default='baseline',
-                        help='memory allocation profile: baseline (default) or zizhan-tier1 (opt-in +256 MiB high WB reclaim)')
+                        help='memory allocation profile: baseline (default), zizhan-tier1 (+256 MiB high WB reclaim) or zizhan-tier2 (opt-in <4 GiB 2 MiB-aligned + high WB reclaim)')
     parser.add_argument('--data-ramdisk', type=Path, default=None,
                         help='packed DBRDISK1 APFS scratch Data seed passed as DarwinBoot initrd')
     parser.add_argument('--packed-data-ramdisk', action='store_true',
@@ -122,8 +122,10 @@ def main():
     shutil.copyfile(args.kernel, payload / 'kernel.macho')
     shutil.copyfile(args.loader, payload / 'DarwinBoot24.efi')
     loader_bytes = (payload / 'DarwinBoot24.efi').read_bytes()
-    if args.memory_profile == 'zizhan-tier1' and b'zizhan-memory-tier1' not in loader_bytes:
-        raise ValueError('zizhan-tier1 requires a rebuilt DarwinBoot24.efi supporting /chosen/zizhan-memory-tier1 (run scripts/build-darwinboot24-macos.py)')
+    if args.memory_profile in ('zizhan-tier1', 'zizhan-tier2') and b'zizhan-memory-tier1' not in loader_bytes:
+        raise ValueError(f'{args.memory_profile} requires a rebuilt DarwinBoot24.efi supporting /chosen/zizhan-memory-tier1 (run scripts/build-darwinboot24-macos.py)')
+    if args.memory_profile == 'zizhan-tier2' and b'zizhan_mem_tier=2' not in loader_bytes:
+        raise ValueError('zizhan-tier2 requires a Tier 2 DarwinBoot24.efi supporting zizhan_mem_tier=2 and 2 MiB low-RAM reclaim (old Tier 1 loader refused; run scripts/build-darwinboot24-macos.py --artifact-dir mac-build/darwinboot24-tier2)')
     if data_ramdisk:
         (payload / 'Payloads').mkdir(parents=True, exist_ok=True)
         shutil.copyfile(data_ramdisk, payload / 'Payloads/scratch-data.img')

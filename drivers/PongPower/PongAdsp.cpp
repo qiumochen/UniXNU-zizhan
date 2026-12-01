@@ -654,15 +654,16 @@ void adspThread(void *, wait_result_t) {
         native_adsp_stats[5],native_adsp_stats[6],native_adsp_text);
     if (mode < 2 || !start() || !startGlink()) return;
     slpiTransportObservation();
-    // zizhan POWER-02 candidate: IPCC is attached by start(), and client
-    // registration/sends call wake(). Keep the old polling control until the
-    // event path has device evidence for battery updates and remote failure.
-    uint32_t eventMode = 0;
-    PE_parse_boot_argn("zizhan_adsp_events", &eventMode, sizeof eventMode);
-    const bool events = eventMode == 1 && gIrq;
+    // zizhan PERF-02B (P1-4): IPCC IRQ is attached by start(), and client
+    // registration/sends call wake(). Enable event-driven wait by default
+    // with a 2000 ms (0.5 Hz) safety-net check; zizhan_adsp_events=0 restores
+    // the legacy 100 ms (10 Hz) polling mode.
+    uint32_t eventMode = 1;
+    (void)PE_parse_boot_argn("zizhan_adsp_events", &eventMode, sizeof eventMode);
+    const bool events = (eventMode != 0) && gIrq;
     const bool observeIpcc = zizhan_ipcc_routing_enabled();
     IOLog("ZIZHAN_ADSP_PM: %s idle-wait=%s pending-retry-ms=%u system-suspend=UNIMPLEMENTED\n",
-          events ? "RUNNING" : "SKIP", events ? "event" : "poll-100ms",
+          events ? "RUNNING" : "SKIP", events ? "event-2000ms-guard" : "poll-100ms",
           zizhan_adsp::timeout(events, true));
     unsigned observations = 0;
     __atomic_store_n(&gSharedReady, 1, __ATOMIC_RELEASE);
@@ -684,9 +685,12 @@ void adspThread(void *, wait_result_t) {
         bool pending = false;
         IOLockLock(gClientLock);
         const unsigned count = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
-        for (unsigned i = 0; i < count; ++i) pending |= gClients[i].count != 0;
+        for (unsigned i = 0; i < count; ++i) {
+            pending |= gClients[i].count != 0;
+        }
         IOLockUnlock(gClientLock);
-        const uint32_t timeout = zizhan_adsp::timeout(events, pending);
+        const uint32_t rawTimeout = zizhan_adsp::timeout(events, pending);
+        const uint32_t timeout = (events && rawTimeout == 0u) ? 2000u : rawTimeout;
         const uint64_t began = events && observations < 16 ? mach_absolute_time() : 0;
         const uint32_t bits = waitEvents(timeout);
         if (began) {
@@ -695,7 +699,8 @@ void adspThread(void *, wait_result_t) {
             IOLog("ZIZHAN_ADSP_PM: event-wait sequence=%u timeout-ms=%u elapsed-ms=%llu bits=0x%x pending=%u\n",
                   ++observations, timeout, ns / 1000000, bits, pending ? 1u : 0u);
         }
-        service(bits | (events ? 0u : kEvSmp2p | kEvGlink) | (pending ? kEvSend : 0));
+        const uint32_t activeBits = bits ? bits : (kEvSmp2p | kEvGlink);
+        service(activeBits | (events ? 0u : (kEvSmp2p | kEvGlink)) | (pending ? kEvSend : 0u));
         if (observeIpcc) {
             uint64_t observed_ns = 0;
             absolutetime_to_nanoseconds(mach_absolute_time(), &observed_ns);

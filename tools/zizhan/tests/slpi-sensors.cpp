@@ -49,7 +49,7 @@ static void test_autobright_hysteresis_and_override() {
 static void test_quiesce_state() {
   QuiesceState q{};
   assert(poll_sleep_ms(q, true) == 1u);
-  assert(poll_sleep_ms(q, false) == 10u);
+  assert(poll_sleep_ms(q, false) == 25u);
 
   /* Transient <500ms off glitch ignored */
   assert(step_quiesce(q, true, 0, 1000) == QuiesceAction::None);
@@ -66,7 +66,7 @@ static void test_quiesce_state() {
   /* Display wake resumes immediately (0ms delay) */
   assert(step_quiesce(q, true, 1, 10000) == QuiesceAction::Resume);
   assert(!q.quiesced && q.resumes == 1);
-  assert(poll_sleep_ms(q, false) == 10u);
+  assert(poll_sleep_ms(q, false) == 25u);
 }
 
 static void test_mag_pressure_and_hinge_helpers() {

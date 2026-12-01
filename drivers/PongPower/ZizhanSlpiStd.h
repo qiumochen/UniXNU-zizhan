@@ -19,7 +19,7 @@ namespace zizhan_slpi_std {
 enum : int32_t { kOk = 0, kNoEnt = 2, kBadF = 9, kNoMem = 12, kExist = 17, kNotDir = 20, kIsDir = 21, kInval = 22, kMFile = 24,
                  kNoSpc = 28, kNameTooLong = 36, kNotEmpty = 39, kUnsupported = 0x14, kGetEnv = 0x63 };
 constexpr unsigned kNodes = 1024, kFiles = 32, kDirs = 8, kPath = 160;
-struct Node { char path[kPath]; uint8_t *data; uint32_t size, cap; uint8_t used, dir, seed; };
+struct Node { char path[kPath]; uint8_t *data; uint32_t size, cap, hash; uint8_t used, dir, seed; };
 struct File { int32_t node; uint32_t pos; uint8_t used, write, append; };
 struct Dir { char path[kPath]; uint32_t next; uint8_t used; };
 struct Fs {
@@ -64,9 +64,22 @@ inline bool normalize(const char *in, char *out) {
   out[n] = 0;
   return true;
 }
+inline uint32_t hashPath(const char *s) {
+  uint32_t h = 2166136261u;
+  if (s) {
+    for (; *s; ++s) {
+      h ^= static_cast<uint8_t>(*s);
+      h *= 16777619u;
+    }
+  }
+  return h ? h : 1u;
+}
 inline int find(const Fs &fs, const char *path) {
+  const uint32_t h = hashPath(path);
   for (unsigned i = 0; i < kNodes; ++i) {
-    if (fs.nodes[i].used && !strcmp(fs.nodes[i].path, path)) { return int(i); }
+    if (fs.nodes[i].used && fs.nodes[i].hash == h && !strcmp(fs.nodes[i].path, path)) {
+      return int(i);
+    }
   }
   return -1;
 }
@@ -89,6 +102,7 @@ inline int add(Fs &fs, const char *path, bool dir) {
     if (n.used) { continue; }
     memset(&n, 0, sizeof n);
     copyText(n.path, path, kPath);
+    n.hash = hashPath(n.path);
     n.used = 1;
     n.dir = dir ? 1 : 0;
     return int(i);
@@ -451,6 +465,7 @@ inline int32_t invoke(Fs &fs, uint32_t method, const Call &c) {
     parentOf(other, parent);
     if (find(fs, parent) < 0 && add(fs, parent, true) < 0) { return kNoSpc; }
     copyText(fs.nodes[from].path, other, kPath);
+    fs.nodes[from].hash = hashPath(fs.nodes[from].path);
     return kOk;
   }
   default:

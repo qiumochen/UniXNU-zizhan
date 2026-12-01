@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host ASan/UBSan + ARM64 ABI test suite for patches/xnu-ipados18/0050-zizhan-pong-multibank-isphysmem.patch
-// Covers K-1 (isphysmem / pmap_pong_pa_valid + early-boot fallback),
-//        K-2 (invalidate_icache / invalidate_icache64 phystokv + x1/x30/sp ABI),
+// Covers K-1 (isphysmem / pmap_pong_pa_valid + !kva_active || pong_ram_range_count == 0 early-boot fallback),
+//        K-2 (invalidate_icache / invalidate_icache64 unconditional mov w1, w1 + phystokv + x1/x30/sp ABI),
 //        K-3 (vm_page_find_contiguous multi-bank disordered scan + bounded lock yield).
 
 #include <assert.h>
@@ -37,9 +37,18 @@ struct ptov_table_entry {
     uint64_t len;
 };
 
+typedef int boolean_t;
+#ifndef FALSE
+#define FALSE 0
+#endif
+#ifndef TRUE
+#define TRUE 1
+#endif
+
 static uint64_t gVirtBase;
 static uint64_t gPhysBase;
 static uint64_t gPhysSize;
+static boolean_t kva_active = FALSE;
 static struct pong_ram_range pong_ram_ranges[PONG_RAM_RANGE_MAX];
 static unsigned pong_ram_range_count;
 static uint64_t pong_ram_bytes;
@@ -51,7 +60,7 @@ bool pmap_pong_pa_valid(uint64_t pa);
 bool
 pmap_pong_pa_valid(uint64_t pa)
 {
-    if (__improbable(pong_ram_range_count == 0)) {
+    if (__improbable(!kva_active || (pong_ram_range_count == 0))) {
         return ((pa >= gPhysBase) && ((pa - gPhysBase) < gPhysSize));
     }
     for (unsigned i = 0; i < pong_ram_range_count; i++) {
@@ -100,6 +109,7 @@ reset_pong_ram_state(void)
     gVirtBase = 0;
     gPhysBase = 0;
     gPhysSize = 0;
+    kva_active = FALSE;
     memset(pong_ram_ranges, 0, sizeof(pong_ram_ranges));
     pong_ram_range_count = 0;
     pong_ram_bytes = 0;
@@ -136,6 +146,7 @@ configure_pong_banks(const uint64_t (*banks)[2], unsigned count, uint64_t virt_b
         ptov_table[i].len = size;
     }
     pong_ram_range_count = count;
+    kva_active = TRUE;
 }
 
 static uint64_t
@@ -162,31 +173,132 @@ test_k1_early_boot_fallback(void)
 {
     reset_pong_ram_state();
 
-    /* Stage 0: Before gPhysBase/gPhysSize or pong_ram_init() are set */
+    /* Stage 0: Before gPhysBase/gPhysSize or pong_ram_init() are set (!kva_active, count == 0) */
     assert(!isphysmem(0ULL));
     assert(!isphysmem(0x80000000ULL));
     assert(!isphysmem(0x880200000ULL));
     assert(!isphysmem(UINT64_MAX));
     assert(!physmap_enclosed(0x880200000ULL));
 
-    /* Stage 1: Primary bootstrap window active, pong_ram_range_count still 0 */
+    /* Stage 1: Primary bootstrap window active, pong_ram_range_count == 0, !kva_active */
     gVirtBase = 0xfffffff000000000ULL;
     gPhysBase = 0x880200000ULL;
     gPhysSize = 0x100000000ULL;
     pong_ram_range_count = 0U;
+    kva_active = FALSE;
 
     assert(isphysmem(0x880200000ULL));
     assert(isphysmem(0x900000000ULL));
     assert(isphysmem(0x9801fffffULL));
     assert(physmap_enclosed(0x880200000ULL));
 
-    /* Must NOT underflow on pa < gPhysBase when pong_ram_range_count == 0 */
+    /* Must NOT underflow on pa < gPhysBase when !kva_active || pong_ram_range_count == 0 */
     assert(!isphysmem(0ULL));
     assert(!isphysmem(0x80000000ULL));
     assert(!isphysmem(0x800000000ULL));
     assert(!isphysmem(0x8801fffffULL));
     assert(!isphysmem(0x980200000ULL));
     assert(!isphysmem(UINT64_MAX));
+
+    /*
+     * Stage 2a: [arm_vm_init.c:2036, 1797) window after pong_ram_init() sets
+     * pong_ram_range_count > 1, while ptov_table[] is still all zeros and
+     * TTBR1_EL1 has not switched (kva_active == FALSE).
+     * owned[0] MUST remain valid via bootstrap [gPhysBase, gPhysBase + gPhysSize),
+     * while owned[1..N-1] MUST return false so phystokv(pa) never panics!
+     */
+    static const uint64_t early_banks[5][2] = {
+        { 0x880200000ULL, 0x100000000ULL }, /* owned[0]: primary bootstrap window */
+        { 0x800000000ULL, 0x030000000ULL }, /* owned[1]: < gPhysBase */
+        { 0x840000000ULL, 0x040000000ULL }, /* owned[2]: < gPhysBase */
+        { 0x980200000ULL, 0x0ffe00000ULL }, /* owned[3]: > owned[0] */
+        { 0x0a2e00000ULL, 0x003200000ULL }, /* owned[4]: < 4 GiB */
+    };
+    pong_ram_bytes = 0ULL;
+    for (unsigned i = 0U; i < 5U; i++) {
+        uint64_t s = early_banks[i][0];
+        uint64_t sz = early_banks[i][1];
+        pong_ram_ranges[i].start = s;
+        pong_ram_ranges[i].end = s + sz;
+        pong_ram_ranges[i].first_page = pong_ram_bytes >> PAGE_SHIFT_4K;
+        pong_ram_bytes += sz;
+    }
+    pong_ram_range_count = 5U;
+    assert(kva_active == FALSE);
+
+    assert(isphysmem(0x880200000ULL));
+    assert(isphysmem(0x900000000ULL));
+    assert(isphysmem(0x9801fffffULL));
+    assert(physmap_enclosed(0x880200000ULL));
+    {
+        bool ok0 = false;
+        uint64_t kva0 = model_phystokv(0x880200000ULL, &ok0);
+        assert(ok0 && kva0 == gVirtBase);
+    }
+    for (unsigned i = 1U; i < 5U; i++) {
+        uint64_t s = early_banks[i][0];
+        uint64_t sz = early_banks[i][1];
+        bool ok_extra = true;
+        (void)model_phystokv(s, &ok_extra);
+        assert(!ok_extra);
+        assert(!isphysmem(s));
+        assert(!isphysmem(s + (sz / 2ULL)));
+        assert(!isphysmem(s + sz - 1ULL));
+        assert(!physmap_enclosed(s));
+    }
+    assert(!isphysmem(0x8801fffffULL));
+    assert(!isphysmem(0xa80000000ULL));
+
+    /*
+     * Stage 2b: [arm_vm_init.c:1797, 2389) window after arm_vm_physmap_init()
+     * populates ptov_table[], before set_mmu_ttb_alternate() + flush_mmu_tlb()
+     * flips kva_active = TRUE. Extra banks are still unmapped in active TTBR1!
+     */
+    uint64_t next_va = gVirtBase + early_banks[0][1] + 0x00400000ULL;
+    for (unsigned i = 0U; i < 5U; i++) {
+        ptov_table[i].pa = early_banks[i][0];
+        ptov_table[i].len = early_banks[i][1];
+        if (i == 0U) {
+            ptov_table[i].va = gVirtBase;
+        } else {
+            ptov_table[i].va = next_va;
+            next_va += early_banks[i][1] + 0x00200000ULL;
+        }
+    }
+    assert(kva_active == FALSE);
+    assert(isphysmem(0x880200000ULL));
+    assert(isphysmem(0x9801fffffULL));
+    for (unsigned i = 1U; i < 5U; i++) {
+        uint64_t s = early_banks[i][0];
+        uint64_t sz = early_banks[i][1];
+        assert(!isphysmem(s));
+        assert(!isphysmem(s + sz - 1ULL));
+        assert(!physmap_enclosed(s));
+    }
+
+    /* Stage 3: arm_vm_init.c:2389 flips kva_active = TRUE -> owned[0..4] ALL hit! */
+    kva_active = TRUE;
+    for (unsigned i = 0U; i < 5U; i++) {
+        uint64_t s = early_banks[i][0];
+        uint64_t sz = early_banks[i][1];
+        bool ok_live = false;
+        uint64_t kva_live = model_phystokv(s, &ok_live);
+        assert(ok_live && kva_live >= gVirtBase);
+        assert(isphysmem(s));
+        assert(isphysmem(s + (sz / 2ULL)));
+        assert(isphysmem(s + sz - 1ULL));
+        assert(physmap_enclosed(s));
+        assert(physmap_enclosed(s + sz - 1ULL));
+    }
+    assert(!isphysmem(0ULL));
+    assert(!isphysmem(0x8801fffffULL));
+    assert(!isphysmem(0xa80000000ULL));
+    assert(!isphysmem(UINT64_MAX));
+
+    /* Defensive check: kva_active == TRUE with pong_ram_range_count == 0 still falls back safely */
+    pong_ram_range_count = 0U;
+    assert(isphysmem(0x880200000ULL));
+    assert(!isphysmem(0x800000000ULL));
 }
 
 static void
@@ -671,8 +783,8 @@ __asm__(
     ASM_SYM(zizhan_test_invalidate_icache64_asm) ":\n"
     "stp x29, x30, [sp, #-16]!\n"
     "mov x29, sp\n"
-    "cbz w2, 1f\n"
     "mov w1, w1\n"
+    "cbz w2, 1f\n"
     "str x1, [sp, #-16]!\n"
     "bl " ASM_SYM(zizhan_phystokv_clobber_trampoline) "\n"
     "ldr x1, [sp], #16\n"
@@ -757,13 +869,19 @@ test_k2_invalidate_icache_underflow_and_abi(void)
     assert(g_spy_icache_va == expected_va2);
     assert(g_spy_icache_len == 0x240ULL);
 
-    /* Virtual fast-path (phys == 0) must NOT call phystokv */
+    /* Virtual fast-path (phys == 0) must NOT call phystokv, and MUST zero-extend dirty upper 32 bits of x1 */
     uint64_t direct_va = 0xfffffff007123400ULL;
-    assert(zizhan_test_call_with_callee_canaries(direct_va, 0x80ULL, 0) == 1ULL);
+    assert(zizhan_test_call_with_callee_canaries(direct_va, 0xdeadbeef00000080ULL, 0) == 1ULL);
     assert(g_spy_phystokv_calls == 2U);
     assert(g_spy_icache_calls == 3U);
     assert(g_spy_icache_va == direct_va);
     assert(g_spy_icache_len == 0x80ULL);
+
+    assert(zizhan_test_call_with_callee_canaries(direct_va + 0x100ULL, (0xffffffffULL << 32) | 0U, 0) == 1ULL);
+    assert(g_spy_phystokv_calls == 2U);
+    assert(g_spy_icache_calls == 4U);
+    assert(g_spy_icache_va == (direct_va + 0x100ULL));
+    assert(g_spy_icache_len == 0ULL);
 #endif
 }
 

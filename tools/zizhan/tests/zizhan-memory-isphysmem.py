@@ -9,11 +9,13 @@ Verifies:
      - K-1 (osfmk/mach/arm/vm_param.h + osfmk/arm64/arm_vm_init.c):
        !defined(ASSEMBLER) && !defined(__ASSEMBLER__), PONG || ARM64_BOARD_CONFIG_PONG,
        extern "C" C++ linkage, exact bool pmap_pong_pa_valid(uint64_t pa) signature
-       matching 0001-pong-darwin24.patch, and pong_ram_range_count == 0 early fallback.
+       matching 0001-pong-darwin24.patch, single forward-hoisted kva_active definition
+       before #if defined(PONG), and !kva_active || (pong_ram_range_count == 0) early
+       bootstrap fallback across [pong_ram_init, TTBR1_EL1 switch).
      - K-2 (osfmk/arm64/caches_asm.s):
-       ARM64_STACK_PROLOG + PUSH_FRAME + cbz w2 + mov w1, w1 + 16-byte aligned x1 spill
-       around bl EXT(phystokv) + bl EXT(InvalidatePoU_IcacheRegion) + POP_FRAME +
-       ARM64_STACK_EPILOG.
+       ARM64_STACK_PROLOG + PUSH_FRAME + unconditional mov w1, w1 BEFORE cbz w2 +
+       16-byte aligned x1 spill around bl EXT(phystokv) + bl EXT(InvalidatePoU_IcacheRegion) +
+       POP_FRAME + ARM64_STACK_EPILOG.
      - K-3 (osfmk/vm/vm_resident.c):
        RESET_STATE_OF_RUN(); goto did_consider; (preserving MAX_CONSIDERED_BEFORE_YIELD
        lock-latency relief without early break or un-yielded continue).
@@ -159,30 +161,70 @@ class XnuMultibankIsphysmemTests(unittest.TestCase):
         self.assertIn("extern bool                     pmap_pong_pa_valid(uint64_t pa);", patch_text)
         self.assertNotIn("boolean_t pmap_pong_pa_valid", patch_text)
 
-        # K-1 header & early-boot fallback guards
+        # K-1 header & early-boot fallback guards (!kva_active || pong_ram_range_count == 0)
         self.assertIn(
             "#if (defined(PONG) || defined(ARM64_BOARD_CONFIG_PONG)) && !defined(ASSEMBLER) && !defined(__ASSEMBLER__)",
             patch_text,
         )
         self.assertIn('#ifdef __cplusplus\n+extern "C" {', patch_text)
         self.assertIn("#define isphysmem(a)            (pmap_pong_pa_valid((uint64_t)(a)))", patch_text)
-        self.assertIn("if (__improbable(pong_ram_range_count == 0)) {", patch_text)
+        self.assertIn("+SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;", patch_text)
+        self.assertIn("-SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;", patch_text)
+        self.assertIn("if (__improbable(!kva_active || (pong_ram_range_count == 0))) {", patch_text)
+        self.assertNotIn("if (__improbable(pong_ram_range_count == 0))", patch_text)
         self.assertIn("return ((pa >= gPhysBase) && ((pa - gPhysBase) < gPhysSize));", patch_text)
 
-        # K-2 ARM64 ABI stack frame & x1/x30 preservation around phystokv
-        for required_asm in (
-            "ARM64_STACK_PROLOG",
-            "PUSH_FRAME",
-            "cbz\t\tw2, Lcall_invalidate_worker",
-            "mov\t\tw1, w1",
-            "str\t\tx1, [sp, #-16]!",
-            "bl\t\tEXT(phystokv)",
-            "ldr\t\tx1, [sp], #16",
-            "bl\t\tEXT(InvalidatePoU_IcacheRegion)",
-            "POP_FRAME",
-            "ARM64_STACK_EPILOG",
-        ):
-            self.assertIn(required_asm, patch_text)
+        # Apply patch onto reconstructed files to verify exact ordering & single definition
+        originals = reconstruct_patch_files(patch_text)
+        with tempfile.TemporaryDirectory(prefix="zizhan-0050-order-") as td:
+            td_path = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=td, check=True, timeout=10)
+            for rel, content in originals.items():
+                p = td_path / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
+            subprocess.run(["git", "apply", "--whitespace=error", str(PATCH_0050)], cwd=td, check=True, timeout=10)
+
+            patched_arm_vm = (td_path / "osfmk/arm64/arm_vm_init.c").read_text()
+            self.assertEqual(patched_arm_vm.count("kva_active = FALSE;"), 1)
+            kva_pos = patched_arm_vm.index("SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;")
+            pong_guard_pos = patched_arm_vm.index("#if defined(PONG)")
+            pa_valid_pos = patched_arm_vm.index("pmap_pong_pa_valid(uint64_t pa)")
+            ptov_pos = patched_arm_vm.index("ptov_table[PTOV_TABLE_SIZE];")
+            self.assertLess(kva_pos, pong_guard_pos)
+            self.assertLess(pong_guard_pos, pa_valid_pos)
+            self.assertLess(pa_valid_pos, ptov_pos)
+
+            # K-2 ARM64 ABI stack frame & strict instruction order (mov w1, w1 BEFORE cbz w2)
+            patched_caches_asm = (td_path / "osfmk/arm64/caches_asm.s").read_text()
+            pong_asm_block = patched_caches_asm[
+                patched_caches_asm.index("#if defined(PONG) || defined(ARM64_BOARD_CONFIG_PONG)") :
+                patched_caches_asm.index("#else")
+            ]
+            ordered_asm = (
+                "ARM64_STACK_PROLOG",
+                "PUSH_FRAME",
+                "mov\t\tw1, w1",
+                "cbz\t\tw2, Lcall_invalidate_worker",
+                "str\t\tx1, [sp, #-16]!",
+                "bl\t\tEXT(phystokv)",
+                "ldr\t\tx1, [sp], #16",
+                "Lcall_invalidate_worker:",
+                "bl\t\tEXT(InvalidatePoU_IcacheRegion)",
+                "POP_FRAME",
+                "ARM64_STACK_EPILOG",
+            )
+            cursor = -1
+            for insn in ordered_asm:
+                nxt = pong_asm_block.find(insn, cursor + 1)
+                self.assertGreater(nxt, cursor, f"missing or out-of-order instruction: {insn}")
+                cursor = nxt
+
+        # Verify C test harness stays in lock-step with 0050 patch invariants
+        c_text = C_TEST.read_text()
+        self.assertIn("if (__improbable(!kva_active || (pong_ram_range_count == 0))) {", c_text)
+        self.assertLess(c_text.index('"mov w1, w1\\n"'), c_text.index('"cbz w2, 1f\\n"'))
+        self.assertIn("0xdeadbeef00000080ULL", c_text)
 
         # K-3 multi-bank contiguous search state machine
         self.assertIn("RESET_STATE_OF_RUN();", patch_text)
@@ -388,6 +430,96 @@ class XnuMultibankIsphysmemTests(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(nm_out.count("U _pmap_pong_pa_valid"), 2)
+
+            # Verify hoisted kva_active + pmap_pong_pa_valid in arm_vm_init.c under -mkernel (PONG=1 and PONG=0)
+            # Extract the real post-0001 arm_vm_init.c hunk from 0001-pong-darwin24.patch and apply 0050 onto it
+            p0001_lines = PATCH_0001.read_text().splitlines()
+            hunk_idx = next(
+                idx for idx, ln in enumerate(p0001_lines)
+                if ln.startswith("@@ -366,7 +370,90 @@")
+            )
+            post_0001_block = []
+            for ln in p0001_lines[hunk_idx + 1 :]:
+                if ln.startswith(("@@ ", "diff --git ")):
+                    break
+                if ln.startswith((" ", "+")):
+                    post_0001_block.append(ln[1:])
+            base_arm_vm = [
+                "/* pad */",
+            ] * 369 + post_0001_block + ["", "#define ARM64_PAGE_UNGUARDED (0)", "#define ARM64_PAGE_GUARDED   (1)"]
+            arm_vm_rel = td_path / "real_0001/osfmk/arm64/arm_vm_init.c"
+            arm_vm_rel.parent.mkdir(parents=True, exist_ok=True)
+            arm_vm_rel.write_text("\n".join(base_arm_vm) + "\n")
+            subprocess.run(["git", "init", "-q"], cwd=str(td_path / "real_0001"), check=True, timeout=10)
+            subprocess.run(
+                ["git", "apply", "--include=osfmk/arm64/arm_vm_init.c", "--whitespace=error", str(PATCH_0050)],
+                cwd=str(td_path / "real_0001"),
+                check=True,
+                timeout=10,
+            )
+            patched_real_lines = [
+                ln for ln in arm_vm_rel.read_text().splitlines()
+                if ln != "/* pad */"
+            ]
+            # Stop right before pong_ram_init() so we compile kva_active, pmap_pong_pa_valid, pa_index, index_pa, ptov_table
+            trimmed_lines = []
+            skip_ram_init = False
+            for ln in patched_real_lines:
+                if ln.strip() == "static void":
+                    skip_ram_init = True
+                    continue
+                if skip_ram_init:
+                    if ln.strip() == "#endif":
+                        skip_ram_init = False
+                        trimmed_lines.append(ln)
+                    continue
+                trimmed_lines.append(ln)
+
+            arm_vm_unit = td_path / "check_arm_vm_init.c"
+            arm_vm_unit.write_text(
+                "#include <stdbool.h>\n"
+                "#include <stdint.h>\n"
+                "typedef uint64_t pmap_paddr_t;\n"
+                "typedef uintptr_t vm_map_address_t;\n"
+                "typedef uintptr_t vm_size_t;\n"
+                "typedef int boolean_t;\n"
+                "#define FALSE 0\n"
+                "#define TRUE 1\n"
+                "#define PAGE_SHIFT 14\n"
+                "#define SECURITY_READ_ONLY_LATE(t) t\n"
+                "#define __improbable(x) __builtin_expect(!!(x), 0)\n"
+                "#define PONG_RAM_RANGE_MAX 64\n"
+                "struct pong_ram_range { uint64_t start; uint64_t end; uint64_t first_page; };\n"
+                "extern unsigned long gPhysBase, gPhysSize;\n"
+                "extern void panic(const char *, ...) __attribute__((noreturn));\n"
+                "typedef struct {\n"
+                "    pmap_paddr_t pa;\n"
+                "    vm_map_address_t va;\n"
+                + "\n".join(trimmed_lines)
+                + "\nboolean_t probe_kva_active_ref(void) { return kva_active + (boolean_t)(uintptr_t)&ptov_table[0]; }\n"
+            )
+            for extra_defs in (["-DPONG=1"], ["-UPONG", "-UARM64_BOARD_CONFIG_PONG"]):
+                subprocess.run(
+                    [
+                        "xcrun",
+                        "clang",
+                        "-isysroot",
+                        ios_sdk,
+                        "-target",
+                        "arm64-apple-ios18.0-macho",
+                        "-mkernel",
+                        *extra_defs,
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-c",
+                        str(arm_vm_unit),
+                        "-o",
+                        str(td_path / "check_arm_vm_init.o"),
+                    ],
+                    check=True,
+                    timeout=15,
+                )
 
 
 if __name__ == "__main__":

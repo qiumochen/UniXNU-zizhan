@@ -1,18 +1,27 @@
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index 27157d6..85d6eef 100644
+index 27157d6..9ec3d97 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -379,8 +379,18 @@ SECURITY_READ_ONLY_LATE(uint64_t) pong_ram_bytes;
+@@ -370,6 +370,7 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
++SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+ #if defined(PONG)
+ SECURITY_READ_ONLY_LATE(struct pong_ram_range) pong_ram_ranges[PONG_RAM_RANGE_MAX];
+@@ -379,8 +380,19 @@ SECURITY_READ_ONLY_LATE(uint64_t) pong_ram_bytes;
  bool
  pmap_pong_pa_valid(uint64_t pa)
  {
 -    for (unsigned i = 0; i < pong_ram_range_count; i++)
 -        if (pa - pong_ram_ranges[i].start < pong_ram_ranges[i].end - pong_ram_ranges[i].start) return true;
 +    /*
-+     * zizhan: Fall back to the primary bootstrap window if queried before
-+     * pong_ram_init() populates pong_ram_ranges[].
++     * zizhan: Fall back to the primary bootstrap window until pong_ram_init()
++     * populates pong_ram_ranges[], arm_vm_physmap_init() writes ptov_table[],
++     * and TTBR1_EL1 switches (kva_active = TRUE).
 +     */
-+    if (__improbable(pong_ram_range_count == 0)) {
++    if (__improbable(!kva_active || (pong_ram_range_count == 0))) {
 +        return ((pa >= gPhysBase) && ((pa - gPhysBase) < gPhysSize));
 +    }
 +    for (unsigned i = 0; i < pong_ram_range_count; i++) {
@@ -23,24 +32,33 @@ index 27157d6..85d6eef 100644
      return false;
  }
  unsigned
+@@ -456,7 +468,6 @@ pong_ram_init(boot_args *args)
+ #endif
+ 
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
+-SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+ #define ARM64_PAGE_UNGUARDED (0)
+ #define ARM64_PAGE_GUARDED   (1)
 diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
-index f89fa9d..023d5db 100644
+index f89fa9d..ad830a3 100644
 --- a/osfmk/arm64/caches_asm.s
 +++ b/osfmk/arm64/caches_asm.s
-@@ -470,6 +470,24 @@ LEXT(clean_dcache64)
+@@ -470,6 +470,25 @@ LEXT(clean_dcache64)
          .globl EXT(invalidate_icache)
  LEXT(invalidate_icache64)
  LEXT(invalidate_icache)
 +#if defined(PONG) || defined(ARM64_BOARD_CONFIG_PONG)
 +	/*
 +	 * zizhan: Discontiguous PongPlatform24 banks may reside below gPhysBase,
-+	 * where pa - gPhysBase underflows. Translate physical addresses through
-+	 * phystokv() while preserving the frame record (fp/lr) and length (x1).
++	 * where pa - gPhysBase underflows. Zero-extend 32-bit length (w1 -> x1)
++	 * unconditionally and translate physical addresses through phystokv()
++	 * while preserving the frame record (fp/lr) and length (x1).
 +	 */
 +	ARM64_STACK_PROLOG
 +	PUSH_FRAME
-+	cbz		w2, Lcall_invalidate_worker
 +	mov		w1, w1
++	cbz		w2, Lcall_invalidate_worker
 +	str		x1, [sp, #-16]!
 +	bl		EXT(phystokv)
 +	ldr		x1, [sp], #16
@@ -52,7 +70,7 @@ index f89fa9d..023d5db 100644
  	ARM64_PROLOG
  	cmp     w2, #0								// Is it physical?
  	b.eq	Lcall_invalidate_worker
-@@ -483,6 +501,7 @@ LEXT(invalidate_icache)
+@@ -483,6 +502,7 @@ LEXT(invalidate_icache)
  	add		x0, x0, x2
  Lcall_invalidate_worker:
  	b		EXT(InvalidatePoU_IcacheRegion)

@@ -37,7 +37,10 @@ def check_static_gates_parity_and_iolog_limits(td: str) -> None:
     with open(VT_CPP, "r", encoding="utf-8") as fh:
         vt_txt = fh.read()
     assert (
-        'if (!PE_parse_boot_argn("zizhan_vpu_vt", &enabled, sizeof(enabled)) || enabled != 1u) {\n'
+        'const int hasVt = PE_parse_boot_argn("zizhan_vpu_vt", &vtArg, sizeof(vtArg)) ? 1 : 0;\n'
+        '    const int hasSvc = PE_parse_boot_argn("zizhan_vpu_service", &svcArg, sizeof(svcArg)) ? 1 : 0;\n'
+        '    const int hasProbe = PE_parse_boot_argn("zizhan_vpu_probe", &probeArg, sizeof(probeArg)) ? 1 : 0;\n'
+        "    if (zizhan_vtpv_driver_gate(hasVt, vtArg, hasSvc, svcArg, hasProbe, probeArg) == 0) {\n"
         "        return;\n"
         "    }"
     ) in vt_txt

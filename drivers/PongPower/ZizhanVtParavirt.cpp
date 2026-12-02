@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Phase 3 (VPU-03b-2): AppleVideoToolboxParavirtualizationDriver +
+/* Phase 3..4 (VPU-03b-2..VPU-05): Default-ON AppleVideoToolboxParavirtualizationDriver +
  * AppleVideoToolboxParavirtualizationUserClient (22H374 selectors 0..4, 'vtpv' FigAtom ,ver=4)
  * with MiniIOSurface 128x32=4096 zero-copy NV12 DMA & bounded bounce-copy fallback on top of
  * ZizhanVpuService.
  *
- * Strict opt-in & safety invariants:
- *   - Disabled unless boot-arg zizhan_vpu_vt=1 (default OFF: 0 RAM, 0 registration, 0 mW);
+ * Default-ON & safety invariants:
+ *   - Enabled by default (zizhan_vpu_vt=1); cleanly disabled (0 RAM, 0 registration, 0 mW) if
+ *     explicit zizhan_vpu_vt=0 or zizhan_vpu_service=0 is passed, or when zizhan_vpu_probe != 0
+ *     is active without explicit zizhan_vpu_service=1;
  *   - Selector 0 maps guest send buffer and IOSharedDataQueue directly into guest task_t via
  *     IOMemoryDescriptor::createMappingInTask (supporting page-aligned growth up to 16 MiB);
  *   - Selector 3 (fixed 6 scalars: {msgBytes, surfID[0..4]}) copies guest 'vtpv' messages out of
@@ -2351,8 +2353,13 @@ extern "C" void zizhan_vpu_vt_on_sleep_preempt(void) {
 }
 
 extern "C" void zizhan_vpu_vt_start(void) {
-    uint32_t enabled = 0u;
-    if (!PE_parse_boot_argn("zizhan_vpu_vt", &enabled, sizeof(enabled)) || enabled != 1u) {
+    uint32_t vtArg = 1u;
+    uint32_t svcArg = 1u;
+    uint32_t probeArg = 0u;
+    const int hasVt = PE_parse_boot_argn("zizhan_vpu_vt", &vtArg, sizeof(vtArg)) ? 1 : 0;
+    const int hasSvc = PE_parse_boot_argn("zizhan_vpu_service", &svcArg, sizeof(svcArg)) ? 1 : 0;
+    const int hasProbe = PE_parse_boot_argn("zizhan_vpu_probe", &probeArg, sizeof(probeArg)) ? 1 : 0;
+    if (zizhan_vtpv_driver_gate(hasVt, vtArg, hasSvc, svcArg, hasProbe, probeArg) == 0) {
         return;
     }
     if (gVtDriverInstance != nullptr) {

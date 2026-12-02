@@ -31,10 +31,10 @@ def main():
  p.add_argument('--chosen-blob',action='append',default=[])
  p.add_argument('--bt-node',default=None)
  p.add_argument('--identity',default='ipad7-12')
- p.add_argument('--memory-profile',type=normalize_memory_profile,default='baseline',
-                help='memory allocation profile: baseline (default, 9728 MiB) or zizhan-tier1 (+256 MiB high WB reclaim)')
+ p.add_argument('--memory-profile',type=normalize_memory_profile,default='zizhan-tier1',
+                help='memory allocation profile: zizhan-tier1 (default, +256 MiB high WB reclaim), baseline (9728 MiB) or zizhan-tier2 (opt-in <4 GiB 2 MiB-aligned + high WB reclaim)')
  p.add_argument('--loader',type=Path,default=None,
-                help='optional DarwinBoot24.efi path; defaults to mac-build/darwinboot24/DarwinBoot24.efi (or darwinboot24-tier1 for zizhan-tier1)')
+                help='optional DarwinBoot24.efi path; defaults to darwinboot24-tier1 for zizhan-tier1, darwinboot24-tier2 for zizhan-tier2, or mac-build/darwinboot24/DarwinBoot24.efi')
  a=p.parse_args()
  try:
   validate_output_dir(a.output_dir)
@@ -112,9 +112,15 @@ def main():
   raise SystemExit(str(exc)) from None
  loader=a.loader
  if loader is None:
+  tier2_loader=ROOT/'mac-build/darwinboot24-tier2/DarwinBoot24.efi'
   tier1_loader=ROOT/'mac-build/darwinboot24-tier1/DarwinBoot24.efi'
-  loader=tier1_loader if (a.memory_profile=='zizhan-tier1' and tier1_loader.is_file()) else ROOT/'mac-build/darwinboot24/DarwinBoot24.efi'
- cmd=[sys.executable,str(ROOT/'scripts/build-ipados18-bootimg-local.py'),'--kernel',str(kernel),'--result',str(result),'--output-dir',str(a.output_dir),'--loader',str(loader),'--cpus',str(a.cpus),'--fat-mib','96','--window-size',hex(a.window_size),'--ufs','--root-match-volume-uuid',layout['os']['uuid'],'--development-debug','--verbose-console','--skip-image-verification','--require-cpu-clusters',*(['--memory-profile',a.memory_profile] if a.memory_profile!='baseline' else [])]
+  if a.memory_profile=='zizhan-tier2' and tier2_loader.is_file():
+   loader=tier2_loader
+  elif a.memory_profile=='zizhan-tier1' and tier1_loader.is_file():
+   loader=tier1_loader
+  else:
+   loader=ROOT/'mac-build/darwinboot24/DarwinBoot24.efi'
+ cmd=[sys.executable,str(ROOT/'scripts/build-ipados18-bootimg-local.py'),'--kernel',str(kernel),'--result',str(result),'--output-dir',str(a.output_dir),'--loader',str(loader),'--cpus',str(a.cpus),'--fat-mib','96','--window-size',hex(a.window_size),'--ufs','--root-match-volume-uuid',layout['os']['uuid'],'--development-debug','--verbose-console','--skip-image-verification','--require-cpu-clusters','--memory-profile',a.memory_profile]
  auth=ROOT/'out/ipados18/system-volume-auth-blob.bin'
  if auth.is_file():
   cmd+=['--system-volume-auth-blob',str(auth)]

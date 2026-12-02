@@ -4649,6 +4649,37 @@ static void test_vpu05_r2_stage1_delayed_rel_and_dyn_dpb_slot_pinning(void) {
     free(ly);
 }
 
+static void test_vtpv_default_on_optout_and_probe_yield_gate(void) {
+    /* 1. Default omitted boot-args -> ON (= 1), including explicit zizhan_vpu_probe=0 */
+    assert(zizhan_vtpv_driver_gate(0, 0u, 0, 0u, 0, 0u) == 1);
+    assert(zizhan_vtpv_driver_gate(0, 0u, 0, 0u, 1, 0u) == 1);
+    assert(zizhan_vtpv_driver_gate(1, 1u, 0, 0u, 0, 0u) == 1);
+    assert(zizhan_vtpv_driver_gate(0, 0u, 1, 1u, 0, 0u) == 1);
+    assert(zizhan_vtpv_driver_gate(1, 1u, 1, 1u, 0, 0u) == 1);
+
+    /* 2. Explicit zizhan_vpu_vt=0 (or invalid != 1) -> OFF (= 0) even if zizhan_vpu_service=1 */
+    assert(zizhan_vtpv_driver_gate(1, 0u, 0, 0u, 0, 0u) == 0);
+    assert(zizhan_vtpv_driver_gate(1, 0u, 1, 1u, 0, 0u) == 0);
+    assert(zizhan_vtpv_driver_gate(1, 2u, 0, 0u, 0, 0u) == 0);
+    assert(zizhan_vtpv_driver_gate(1, 0xffffffffu, 1, 1u, 0, 0u) == 0);
+
+    /* 3. Explicit zizhan_vpu_service=0 -> cleanly disables VT paravirt (even if zizhan_vpu_vt=1) */
+    assert(zizhan_vtpv_driver_gate(0, 0u, 1, 0u, 0, 0u) == 0);
+    assert(zizhan_vtpv_driver_gate(1, 1u, 1, 0u, 0, 0u) == 0);
+    assert(zizhan_vtpv_driver_gate(0, 0u, 1, 2u, 0, 0u) == 0);
+
+    /* 4. zizhan_vpu_probe != 0 (e.g. probe=1..5) without explicit zizhan_vpu_service=1 -> OFF (= 0) */
+    for (uint32_t p = 1u; p <= 6u; ++p) {
+        assert(zizhan_vtpv_driver_gate(0, 0u, 0, 0u, 1, p) == 0);
+        assert(zizhan_vtpv_driver_gate(1, 1u, 0, 0u, 1, p) == 0);
+    }
+
+    /* 5. Explicit zizhan_vpu_service=1 with zizhan_vpu_probe != 0 respects zizhan_vpu_vt */
+    assert(zizhan_vtpv_driver_gate(0, 0u, 1, 1u, 1, 5u) == 1);
+    assert(zizhan_vtpv_driver_gate(1, 1u, 1, 1u, 1, 5u) == 1);
+    assert(zizhan_vtpv_driver_gate(1, 0u, 1, 1u, 1, 5u) == 0);
+}
+
 int main(void) {
     test_figatom_codec_and_fuzz();
     test_bplist00_reader_writer_and_adversarial();
@@ -4661,6 +4692,7 @@ int main(void) {
     test_vpu04_1080p_zc_yoffset4096_large_sbuf_and_dual_vt_sessions();
     test_vpu05_bframe_fdsc_zc_dynres_sigkill_and_fw_fallback();
     test_vpu05_r2_stage1_delayed_rel_and_dyn_dpb_slot_pinning();
-    printf("PASS zizhan-vt-pv (22H374 raw-hex vtpv+2500x fuzz, selectors 0..4, Dpba IOSurfaceProperties+bplist00, fds/fdsc avcC/hvcC, MiniIOSurface ZC+DynamicIpsc+midstream-bounce, B-frame PTS+DoNotOutput, Dbuf Dfub+fail-safe Demt/dfrm, WillSleep+SIGKILL recovery, 1080p H264+HEVC dual-session E2E, 1500ms PM, SMMU quarantine)\n");
+    test_vtpv_default_on_optout_and_probe_yield_gate();
+    printf("PASS zizhan-vt-pv (22H374 raw-hex vtpv+2500x fuzz, selectors 0..4, Dpba IOSurfaceProperties+bplist00, fds/fdsc avcC/hvcC, MiniIOSurface ZC+DynamicIpsc+midstream-bounce, B-frame PTS+DoNotOutput, Dbuf Dfub+fail-safe Demt/dfrm, WillSleep+SIGKILL recovery, 1080p H264+HEVC dual-session E2E, 1500ms PM, SMMU quarantine, Default-ON+probe-yield gate)\n");
     return 0;
 }

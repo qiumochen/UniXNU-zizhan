@@ -416,6 +416,25 @@ ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_nv12_y_scanlines(uint32_t height) {
     return zizhan_vpu_abi_align_u32(height, 32u);
 }
 
+/* Boot-time enable gate for ZizhanVpuService (default ON = 1 since VPU-05 promotion):
+ *   - Explicit zizhan_vpu_service=0 cleanly disables the service (0 RAM, 0 IOKit registration, 0 mW);
+ *   - Explicit zizhan_vpu_service=1 forces enablement; any other explicit value disables;
+ *   - When zizhan_vpu_service is omitted, defaults ON (= 1) UNLESS a low-level Iris2 hardware probe
+ *     (zizhan_vpu_probe != 0, e.g. probe=1..5) is active, automatically yielding hardware so probe
+ *     trials never contend with ZizhanVpuService or VideoToolbox. */
+ZIZHAN_VPU_INLINE int zizhan_vpu_service_gate(int has_service_arg,
+                                              uint32_t service_val,
+                                              int has_probe_arg,
+                                              uint32_t probe_val) {
+    if (has_service_arg != 0) {
+        return (service_val == 1u) ? 1 : 0;
+    }
+    if (has_probe_arg != 0 && probe_val != 0u) {
+        return 0;
+    }
+    return 1;
+}
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

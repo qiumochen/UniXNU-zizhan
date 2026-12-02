@@ -36,9 +36,9 @@ void pong_power_start_optional(void) {
  zizhan_slpi_start();          // default off; zizhan_slpi=1 with pong_adsp=0: boot the sensor DSP once, list its QMI services (SENS-01)
  zizhan_cam_probe::start();   // default off; 1 read-only inventory, 2 attended front-camera chip id
  zizhan_cam_stream::start();  // on-demand userland AVCaptureSession streaming (idle = 0 mW)
- zizhan_vpu_probe::start();   // default off; zizhan_vpu_probe=1 read-only Iris2 VPU inventory
- zizhan_vpu_service_start();  // default off; zizhan_vpu_service=1 on-demand Iris2 VPU service (idle = 0 mW)
- zizhan_vpu_vt_start();       // default off; zizhan_vpu_vt=1 VideoToolbox paravirt + MiniIOSurface zero-copy
+ zizhan_vpu_probe::start();   // default off; zizhan_vpu_probe=1..4 Iris2 VPU probes
+ zizhan_vpu_service_start();  // default ON (=0 disables; yields on zizhan_vpu_probe!=0; idle = 0 mW)
+ zizhan_vpu_vt_start();       // default ON (zizhan_vpu_vt=0 or zizhan_vpu_service=0 disables)
  zizhan_usb_probe::start();   // default off; zizhan_usb_probe=1 read-only DWC3 USB inventory
  unsigned enabled=0;PE_parse_boot_argn("pong_adsp",&enabled,sizeof(enabled));
  if(!enabled)return;

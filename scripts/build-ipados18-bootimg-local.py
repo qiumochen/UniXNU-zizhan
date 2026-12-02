@@ -49,8 +49,8 @@ def main():
     parser.add_argument('--chosen-blob', action='append', default=[])
     parser.add_argument('--bt-node', default=None)
     parser.add_argument('--identity', default=None, help='make-pong-adt-ipados18.py --identity')
-    parser.add_argument('--memory-profile', type=normalize_memory_profile, default='baseline',
-                        help='memory allocation profile: baseline (default), zizhan-tier1 (+256 MiB high WB reclaim) or zizhan-tier2 (opt-in <4 GiB 2 MiB-aligned + high WB reclaim)')
+    parser.add_argument('--memory-profile', type=normalize_memory_profile, default='zizhan-tier1',
+                        help='memory allocation profile: zizhan-tier1 (default, +256 MiB high WB reclaim), baseline (9728 MiB) or zizhan-tier2 (opt-in <4 GiB 2 MiB-aligned + high WB reclaim)')
     parser.add_argument('--data-ramdisk', type=Path, default=None,
                         help='packed DBRDISK1 APFS scratch Data seed passed as DarwinBoot initrd')
     parser.add_argument('--packed-data-ramdisk', action='store_true',
@@ -172,7 +172,7 @@ def main():
         '--unique-chip-id', 'b0f5da20', '--chip-id', '8010',
         '--output', str(payload / 'kernel.macho.adt'),
         '--boot-manifest', str(manifest_path),
-        *(['--memory-profile', args.memory_profile] if args.memory_profile != 'baseline' else []),
+        '--memory-profile', args.memory_profile,
         *(['--skip-image-verification'] if args.skip_image_verification else []),
         *(['--development-debug'] if args.development_debug else []),
         *(['--amfi-only-platform-code'] if args.amfi_only_platform_code else []),

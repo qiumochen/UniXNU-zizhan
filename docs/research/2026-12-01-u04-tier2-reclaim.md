@@ -322,6 +322,6 @@ $$\Delta \text{PMAP}(\Delta B) = \frac{\Delta B}{4096}\times (2 + 8) + \Delta N_
    - **对修改 UEFI `.fd` 裁剪高地址 `HYP Reserved`（Tier 3，`+180.4 MiB` 净收益）给出明确 `NO-GO`**（触碰固件 `.fd` 与 Gunyah EL2 边界，收益 `< 2%`）。
    - **对 `< 4 GiB` 稀疏映射回收（路径 B `Tier 2a/2b`）给出 `DEFER（主线暂缓，规格就绪备选）`**：虽然复用 `0001` 紧凑索引后元数据开销仅 `~5.0 MiB`、技术完全可行，但受限于手机 `< 4 GiB` 真实的固件保留与 `128 MiB` 面板池占用，相对已实机验真的 **Tier 1（`9,983.9375 MiB`）** 其单级净增上限仅 **`+284 ~ +369 MiB`**（未达相对当前验真高水位 `+512 MiB` 的大幅扩容门槛），当前 `9,983.9375 MiB` 已足以支撑日常桌面、WebKit、Metal 应用及 1080p/4K 视频解码工作集。
 2. **推荐最高性价比后续动作（按优先级排序）**：
-   - **动作 1（零风险收益已到手）**：保持默认出厂 `9,728 MiB` 锚点稳定，继续推进已 `DEVICE_VERIFIED` 的 **`ZIZHAN_MEM_PROFILE=tier1`（`9,983.9375 MiB`，零元数据膨胀、零低地址耦合）** 长稳浸泡与 M3 独立启动预演收口。
+   - **动作 1（零风险收益已到手）**：初始验证期保持默认出厂 `9,728 MiB` 锚点稳定，推进已 `DEVICE_VERIFIED` 的 **`ZIZHAN_MEM_PROFILE=tier1`（`9,983.9375 MiB`，零元数据膨胀、零低地址耦合）** 长稳浸泡与 M3 独立启动预演收口（注：`gateb6-combined-1202` 合入 `main` `2d7be2d0` 后，分支 `wip/2026-12-02-defaulton-vpu05-tier1` 已将 `zizhan-tier1` 切为默认打包档位，保留 `--memory-profile baseline` / `zizhan_mem_tier=0` 完整回退与 `zizhan-tier2` 四层门锁 opt-in）。
    - **动作 2（高价值独立内核优化）**：将本文第 2.4 节发现的 **`isphysmem(a)` $\rightarrow$ `pmap_pong_pa_valid(a)` 与 `invalidate_icache` 物理地址修复** 作为独立小补丁派给泳道 A 合入，无需开启 `< 4 GiB` 内存即可立即消除现网 `9,728 MiB` / Tier 1 上近 **60% 物理内存页**在可执行缺页时的全核全缓存按组/路刷新开销。
    - **动作 3（按需启用备选包）**：仅当后续实测多路 4K 视频或大型游戏确实出现 `9,984 MiB` 下的 Jetsam 压力时，直接按本文第 4 节规格派工实施 `ZIZHAN_MEM_PROFILE=tier2`（`2 MiB` 块对齐路径 B），把受管内存进一步推至封顶水位 **`~10,272 ~ 10,340 MiB`**。

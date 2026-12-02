@@ -5,12 +5,12 @@
 # with com.apple.videotoolbox.decode-in-process entitlement) into /pong/vt-bench18,
 # and optionally wires an opt-in LaunchDaemon entry when SNIPPET_VT_AUTORUN=1 is
 # passed (declaring POSIXSpawnType=Interactive and JetsamMemoryLimit=262144 KiB (256 MiB) so
-# 22H374's default 6 MB InactiveHard Jetsam cap never kills dual-session 1080p vt-bench18; still a
-# clean SKIP no-op whenever kernel boot-arg zizhan_vpu_vt=1 is not enabled).
+# 22H374's default 6 MB InactiveHard Jetsam cap never kills dual-session 1080p vt-bench18; clean
+# SKIP no-op whenever zizhan_vpu_vt=0 or zizhan_vpu_service=0 disables the driver).
 #
 # Usage on Mac host (when phone is in Android over rear USB-A and no cycle is active):
 #   python3 tools/zizhan/mac/os-trial-edit.py <NEW_TRIAL> tools/zizhan/mac/os-snippets/vt-bench-stage.sh
-#   # Optional one-shot boot autorun daemon (gated on zizhan_vpu_vt=1):
+#   # Optional one-shot boot autorun daemon (default-ON kernel; zizhan_vpu_vt=0 skips cleanly):
 #   SNIPPET_VT_AUTORUN=1 python3 tools/zizhan/mac/os-trial-edit.py <NEW_TRIAL> tools/zizhan/mac/os-snippets/vt-bench-stage.sh
 set -euo pipefail
 

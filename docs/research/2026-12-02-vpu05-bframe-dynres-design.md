@@ -151,7 +151,7 @@
 | **3. boot-args 与 CLI 工具冲突排查** | **PASS（无冲突）** | `vpu-bench18` 仅在显式指定 `zizhan_vpu_bench=1` 时运行，且当 `zizhan_vpu_vt=1` 激活时 `vt-bench18` 独占验收路径；未来改为默认 ON 时只需支持 `zizhan_vpu_service=0` / `zizhan_vpu_vt=0` 显式回退开关（与 `ZizhanSleep` 等驱动惯例一致） |
 | **4. 真实流媒体三大刚需闭环（B 帧 + 动态切分辨率 + `SIGKILL`）** | **`HOST_VERIFIED`（待真机验收）** | 本分支完成全部内核修复与 `vt_bench18` Stage 9..11 压测；按项目门禁规范，硬件特性晋升默认 ON 前须完成一次受控真机跑通 Stage 1..11 |
 
-> **默认开启最终结论**：完成本分支修复后，`ZizhanVpuService` + `ZizhanVtParavirt` 在架构安全性、无固件软解回退、空载零功耗与异常恢复上**已全部满足默认开启（Default-ON）准入条件**。**本分支严格遵守任务红线保持 `zizhan_vpu_service=0`、`zizhan_vpu_vt=0` 默认 OFF 门控不变**；待下一波真机 Gate B 跑通 `vt-bench18` Stage 1..11 达成 `DEVICE_VERIFIED` 后，即可直接将默认门控切换为 `Default-ON`（保留 `=0` 紧急回退开关）。
+> **默认开启最终结论**：完成本分支修复后，`ZizhanVpuService` + `ZizhanVtParavirt` 在架构安全性、无固件软解回退、空载零功耗与异常恢复上**已全部满足默认开启（Default-ON）准入条件**。初始实现分支严格保持 `zizhan_vpu_service=0`、`zizhan_vpu_vt=0` 默认 OFF 门控不变；在 `vpu05-bframe-dynres-r4-1202` 与 `gateb6-combined-1202` 跑通 `vt-bench18` Stages 1..11 达成 `DEVICE_VERIFIED` 并合入 `main`（`2d7be2d0`）后，后续分支 `wip/2026-12-02-defaulton-vpu05-tier1` 已将 `zizhan_vpu_service` 与 `zizhan_vpu_vt` 切换为默认 `1`（保留 `=0` 零开销紧急回退开关，并在 `zizhan_vpu_probe != 0` 且未显式传 `zizhan_vpu_service=1` 时自动避让关闭）。
 
 ---
 

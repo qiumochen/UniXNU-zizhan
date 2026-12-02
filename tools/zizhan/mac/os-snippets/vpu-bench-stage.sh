@@ -3,12 +3,13 @@
 # os-trial-edit.py snippet (runs as root with $M = mounted OS trial image):
 # Cross-compiles userland/vpu_bench18.c for arm64 iOS 18 (4K ad-hoc codesigned)
 # into /pong/vpu-bench18, and optionally wires an opt-in LaunchDaemon entry when
-# SNIPPET_VPU_AUTORUN=1 is passed (even then, vpu-bench18 is a clean SKIP no-op
-# whenever kernel boot-arg zizhan_vpu_service=1 is not enabled; default OFF).
+# SNIPPET_VPU_AUTORUN=1 is passed (clean SKIP no-op whenever zizhan_vpu_service=0
+# disables ZizhanVpuService or when vt-bench18 owns VideoToolbox paravirt).
 #
 # Usage on Mac host (when phone is in Android over rear USB-A and no cycle is active):
+#   python3 tools/zizhan/mac/os-snippets/vpu-bench-stage.sh ... # via os-trial-edit.py:
 #   python3 tools/zizhan/mac/os-trial-edit.py <NEW_TRIAL> tools/zizhan/mac/os-snippets/vpu-bench-stage.sh
-#   # Optional one-shot boot autorun daemon (still gated on zizhan_vpu_service=1):
+#   # Optional one-shot boot autorun daemon (yields when zizhan_vpu_vt=1 default is active):
 #   SNIPPET_VPU_AUTORUN=1 python3 tools/zizhan/mac/os-trial-edit.py <NEW_TRIAL> tools/zizhan/mac/os-snippets/vpu-bench-stage.sh
 set -euo pipefail
 

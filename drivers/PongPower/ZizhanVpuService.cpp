@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Phase 3 (VPU-03b-1): Opt-in SM8475 Iris2 kernel service (ZizhanVpuService + ZizhanVpuUserClient)
- * with 1500 ms idle two-phase Step 10 autosuspend, dual-SID (0x2180 + 0x2187) ArmSmmu4KLive stage-1
- * mapping, abnormal clientClose session cleanup, ZizhanSleep WillSleep preemption, and DMA quarantine.
+/* Phase 3..4 (VPU-03b-1..VPU-05): Default-ON SM8475 Iris2 kernel service (ZizhanVpuService +
+ * ZizhanVpuUserClient) with 1500 ms idle two-phase Step 10 autosuspend, dual-SID (0x2180 + 0x2187)
+ * ArmSmmu4KLive stage-1 mapping, abnormal clientClose session cleanup, ZizhanSleep WillSleep
+ * preemption, and DMA quarantine.
  *
- * Strict opt-in & zero regression invariants:
- *   - Disabled unless boot-arg zizhan_vpu_service=1 (0 RAM, 0 IOKit registration, 0 power when off);
- *   - Even with zizhan_vpu_service=1, stays 100% in ZIZHAN_VPU_PM_OFF (0 RPMh votes, 0 SMMU CBs,
- *     0 clocks, 0 ZizhanSleep busy count) until an admitted OpenSession request arrives;
+ * Default-ON & zero-regression safety invariants:
+ *   - Enabled by default (zizhan_vpu_service=1); explicit boot-arg zizhan_vpu_service=0 cleanly
+ *     disables it (0 RAM, 0 IOKit registration, 0 mW), and zizhan_vpu_probe != 0 automatically
+ *     keeps it off unless zizhan_vpu_service=1 is also passed explicitly;
+ *   - Cold boot stays 100% in ZIZHAN_VPU_PM_OFF (0 RPMh votes, 0 SMMU CBs, 0 clocks, 0 ZizhanSleep
+ *     busy count) until an admitted OpenSession request arrives, and missing vpu20_4v.mbn logs a
+ *     single SKIP line and returns cleanly to cold PM_OFF for seamless software decode fallback;
  *   - After the last active session closes (or client crashes via kill -9), arms a one-shot 1500 ms
  *     IOTimerEventSource and executes the device-verified Step 10 two-phase power-off sequence;
  *   - All large session/SMMU/firmware buffers live exclusively on the kernel heap (never on the 16 KiB
@@ -2985,6 +2989,13 @@ extern "C" int zizhan_vpu_service_ensure_ready(void) {
     if (gServiceInstance != nullptr) {
         return 0;
     }
+    uint32_t svcArg = 1u;
+    uint32_t probeArg = 0u;
+    const int hasSvc = PE_parse_boot_argn("zizhan_vpu_service", &svcArg, sizeof(svcArg)) ? 1 : 0;
+    const int hasProbe = PE_parse_boot_argn("zizhan_vpu_probe", &probeArg, sizeof(probeArg)) ? 1 : 0;
+    if (zizhan_vpu_service_gate(hasSvc, svcArg, hasProbe, probeArg) == 0) {
+        return -1;
+    }
     if (!boardIsZizhan()) {
         IOLog("ZIZHAN_VPU_SERVICE: SKIP foreign-board\n");
         return -1;
@@ -3040,8 +3051,11 @@ extern "C" int zizhan_vpu_service_ensure_ready(void) {
 }
 
 extern "C" void zizhan_vpu_service_start(void) {
-    uint32_t enabled = 0u;
-    if (!PE_parse_boot_argn("zizhan_vpu_service", &enabled, sizeof(enabled)) || enabled != 1u) {
+    uint32_t svcArg = 1u;
+    uint32_t probeArg = 0u;
+    const int hasSvc = PE_parse_boot_argn("zizhan_vpu_service", &svcArg, sizeof(svcArg)) ? 1 : 0;
+    const int hasProbe = PE_parse_boot_argn("zizhan_vpu_probe", &probeArg, sizeof(probeArg)) ? 1 : 0;
+    if (zizhan_vpu_service_gate(hasSvc, svcArg, hasProbe, probeArg) == 0) {
         return;
     }
     (void)zizhan_vpu_service_ensure_ready();

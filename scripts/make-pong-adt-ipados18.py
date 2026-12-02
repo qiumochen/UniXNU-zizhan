@@ -160,8 +160,8 @@ def main():
                         help='opt-in experiment: /arm-io/bluetooth with this locally administered local-mac-address (aa:bb:..)')
     parser.add_argument('--chosen-blob',action='append',default=[],metavar='NAME=PATH',
                         help='private RAM-only /chosen/NAME data (zizhan-bt-* or zizhan-boot-args, <=256 KiB), e.g. BT firmware for a probe')
-    parser.add_argument('--memory-profile', type=normalize_memory_profile, default='baseline',
-                        help='memory allocation profile: baseline (default, 9728 MiB Pong table) or zizhan-tier1 (+256 MiB high WB reclaim with M3 guards)')
+    parser.add_argument('--memory-profile', type=normalize_memory_profile, default='zizhan-tier1',
+                        help='memory allocation profile: zizhan-tier1 (default, 9983.9375 MiB +256 MiB high WB reclaim with M3 guards), baseline (9728 MiB Pong table) or zizhan-tier2 (opt-in <4 GiB 2 MiB-aligned + high WB reclaim)')
     parser.add_argument('--skip-image-verification', action='store_true',
                         help='emit the DT without an additional output audit')
     args = parser.parse_args()

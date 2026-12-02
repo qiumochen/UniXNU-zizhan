@@ -90,3 +90,5 @@ ARP 数据页归还的前提：`SID 0x2184` 已成功撤除，并且下列任一
 - `arp_secure_ready=0` 时零 HFI 写入，Step 10 干净。
 
 另外，`zizhan-vpu-plan/decode/service`、`zizhan-vt-pv` 和 `check-daily-use-host.py` 都通过。
+
+GitHub Actions（`3e4eb471`）：Daily-use `46945041066`、Display `46945046094`、Wi-Fi `46945051338` 全部通过（手动 dispatch）。该次 push 事件 GitHub 未投递，Porting record 由后续记录提交的 push 补跑；本地 `porting-record.py check`（结构，以及 `--base c52aa60b`）通过。

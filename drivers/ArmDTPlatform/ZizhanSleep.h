@@ -554,18 +554,21 @@ static void coordinator(void *, wait_result_t) {
     const int dispOff = (zizhan_display_power_state() == 0) ? 1 : 0;
     const int coverHold = zizhan_cover_autosleep_blocked(
         effectiveLidClosedNow(), zizhan_outer_clock_awake(), (gCycles > 0 || gAbWindowS >= 15) ? 1 : 0);
-    if (!dispOff || coverHold) {
-      offSeconds = 0;
+    const int audioBusy = zizhan_audio_sleep_busy();
+    const int camBusy = zizhan_cam_sleep_busy();
+    const int vpuBusy = zizhan_vpu_sleep_busy();
+    offSeconds = zizhan_autosleep_step_idle_seconds(
+        dispOff, coverHold, audioBusy, camBusy, vpuBusy, offSeconds);
+    if (offSeconds == 0u) {
       continue;
     }
-    ++offSeconds;
     const int due = zizhan_autosleep_due_vpu(
         dispOff,
         int(__atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE)),
         int(__atomic_load_n(&gHoldLegacy, __ATOMIC_ACQUIRE)),
-        zizhan_audio_sleep_busy(),
-        zizhan_cam_sleep_busy(),
-        zizhan_vpu_sleep_busy(),
+        audioBusy,
+        camBusy,
+        vpuBusy,
         pong_boot_reset::deadline_due_soon(15u) ? 1 : 0,
         offSeconds,
         gAutoSleepS);

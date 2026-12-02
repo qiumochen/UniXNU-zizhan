@@ -143,6 +143,18 @@ static inline int zizhan_autosleep_due_vpu(int display_off, int sleep_in_progres
                                 audio_busy, cam_busy, deadline_soon, off_seconds, autosleep_s);
 }
 
+/* [Gate B 6.0] Reset idle display-off countdown while audio, camera, or VPU hardware is active so
+ * autosleep_s measures genuine post-activity idle time rather than firing 0 ms after PM_OFF. */
+static inline uint32_t zizhan_autosleep_step_idle_seconds(int display_off, int cover_hold,
+                                                          int audio_busy, int cam_busy,
+                                                          int vpu_busy, uint32_t prev_off_seconds)
+{
+    if (!display_off || cover_hold || audio_busy || cam_busy || vpu_busy) {
+        return 0u;
+    }
+    return (prev_off_seconds < 0xffffffffu) ? (prev_off_seconds + 1u) : 0xffffffffu;
+}
+
 /* OUTER-05: Hold auto-sleep while the folded outer lock-screen clock is actively shown during its
  * bounded viewing window (unless an unattended sleep cycle/AB benchmark is running). Once the user
  * short-presses power to blank the outer panel or the 12s clock window expires, auto-sleep proceeds. */

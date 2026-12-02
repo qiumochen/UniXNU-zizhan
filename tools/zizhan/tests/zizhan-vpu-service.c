@@ -448,8 +448,10 @@ typedef struct {
 
     uint32_t reg_bank_sz[2][4];
     int      bank_active[2];
+    uint32_t delayed_rel_count;
+    uint64_t dyn_dpb_iova[64];
 
-    uint32_t free_raw_slots[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
+    uint32_t free_raw_slots[64];
     uint32_t free_raw_count;
 
     /* Pending reorder queue for DISPLAY_ORDER simulation */
@@ -474,6 +476,8 @@ typedef struct {
     size_t last_clean_len;
     int irq_watchdog_latched;
     int sleep_in_progress_flag;
+    uint32_t a2h_clr_writes;
+    uint32_t persistent_spurious_intr;
 } MockIris2Fw;
 
 static void mock_fw_push_msg(MockIris2Fw *fw, uint32_t sid, uint32_t type,
@@ -608,6 +612,12 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                 assert(fw->ipsc_paused == 1);
                 fw->ipsc_paused = 0;
                 fw->resume_cmd_count++;
+                while (fw->delayed_rel_count > 0u) {
+                    mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_BUFFER,
+                                     ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE,
+                                     ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u);
+                    fw->delayed_rel_count--;
+                }
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_RESUME,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
                 /* After RESUME, process any frame held during IPSC */
@@ -623,13 +633,17 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
             } else if (pkt_type == ZIZHAN_HFI_CMD_STOP) {
                 if (pkt_port == ZIZHAN_HFI_PORT_RAW) {
                     fw->free_raw_count = 0u;
+                    memset(fw->dyn_dpb_iova, 0, sizeof(fw->dyn_dpb_iova));
                 } else if (pkt_port == ZIZHAN_HFI_PORT_BITSTREAM) {
                     fw->reorder_count = 0u;
                     fw->ipsc_paused = 0;
+                    fw->delayed_rel_count = 0u;
                 }
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_STOP,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
             } else if (pkt_type == ZIZHAN_HFI_CMD_CLOSE) {
+                memset(fw->dyn_dpb_iova, 0, sizeof(fw->dyn_dpb_iova));
+                fw->delayed_rel_count = 0u;
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_CLOSE,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, 0u, NULL, 0u);
             } else if (pkt_type == ZIZHAN_HFI_CMD_DRAIN) {
@@ -668,18 +682,38 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                          b.base_address == fw->ly->non_comv[1].iova ||
                          b.base_address == fw->ly->line[1].iova) ? 1u : 0u;
                     if (rel) {
-                        /* Enforce SM8475 vpu20_4v.mbn exact buffer signature invariant! */
+                        /* Enforce SM8475 vpu20_4v.mbn exact buffer signature & delayed release invariant! */
                         assert(fw->reg_bank_sz[bank][kind] == b.buffer_size);
-                        mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_BUFFER,
-                                         ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE,
-                                         pkt_port, NULL, 0u);
+                        if (fw->ipsc_paused != 0) {
+                            fw->delayed_rel_count++;
+                        } else {
+                            mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_BUFFER,
+                                             ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE,
+                                             pkt_port, NULL, 0u);
+                        }
                     } else {
                         fw->reg_bank_sz[bank][kind] = b.buffer_size;
                         fw->bank_active[bank] = 1;
                     }
                 } else if (b.type == ZIZHAN_HFI_BUFFER_RAW && !rel) {
-                    assert(fw->free_raw_count < ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS);
-                    fw->free_raw_slots[fw->free_raw_count++] = b.index;
+                    assert(b.index < 64u);
+                    int dup_iova = 0;
+                    for (uint32_t j = 0u; j < 64u; ++j) {
+                        if (j != b.index && fw->dyn_dpb_iova[j] != 0ULL &&
+                            fw->dyn_dpb_iova[j] == b.base_address) {
+                            dup_iova = 1;
+                            break;
+                        }
+                    }
+                    if (dup_iova) {
+                        mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_BUFFER,
+                                         ZIZHAN_HFI_FW_FLAGS_SESSION_ERROR, ZIZHAN_HFI_PAYLOAD_NONE,
+                                         pkt_port, NULL, 0u);
+                    } else {
+                        fw->dyn_dpb_iova[b.index] = b.base_address;
+                        assert(fw->free_raw_count < 64u);
+                        fw->free_raw_slots[fw->free_raw_count++] = b.index;
+                    }
                 } else if (b.type == ZIZHAN_HFI_BUFFER_BITSTREAM && !rel) {
                     assert(fw->ipsc_paused == 0);
                     /* [P0-1] Verify clean_poc was ALREADY called on this exact input slot & length BEFORE HFI_CMD_BUFFER! */
@@ -753,6 +787,9 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
 
 static uint32_t mock_vidc_read32(void *c, uint32_t off) {
     MockIris2Fw *fw = (MockIris2Fw *)c;
+    if (off == ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS && fw->persistent_spurious_intr != 0u) {
+        return fw->regs[off / 4u] | fw->persistent_spurious_intr;
+    }
     return fw->regs[off / 4u];
 }
 
@@ -760,7 +797,11 @@ static void mock_vidc_write32(void *c, uint32_t off, uint32_t val) {
     MockIris2Fw *fw = (MockIris2Fw *)c;
     fw->regs[off / 4u] = val;
     if (off == ZIZHAN_VPU_REG_CPU_CS_A2HSOFTINTCLR && val != 0u) {
-        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] = 0u;
+        fw->a2h_clr_writes++;
+        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] &= ~ZIZHAN_VPU_WRAPPER_INTR_A2H;
+    }
+    if (off == ZIZHAN_VPU_REG_CTRL_INIT && val == 1u) {
+        fw->regs[ZIZHAN_VPU_REG_CTRL_STATUS / 4u] = 0x1u | ZIZHAN_VPU_CTRL_IDLE_MSG;
     }
     if (off == ZIZHAN_VPU_REG_CPU_IC_SOFTINT && val != 0u) {
         mock_fw_process_cmds(fw);
@@ -1748,6 +1789,677 @@ static void test_vpu04_1080p_dual_session_smmu_bank0_zc_and_pm(void) {
     free(ly_h264);
 }
 
+static void test_vpu05_bframe_vecs_and_ready_fifo_guard(void) {
+    assert(ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE == 2);
+    assert(ZIZHAN_VPU_STATUS_ERR_ABORTED == -114);
+    assert(ZIZHAN_VPU_MULTI_MAX_DPB_SLOTS == 20u);
+    assert(ZIZHAN_VPU_MULTI_PTS_RING_SIZE == 256u);
+
+    /* 1. Verify NAL converter handles 720p High Profile H.264 & Main Profile HEVC B-frame vectors */
+    ZizhanVpuNalState *nst = (ZizhanVpuNalState *)calloc(1u, sizeof(*nst));
+    uint8_t *annexb = (uint8_t *)calloc(1u, 65536u);
+    assert(nst && annexb);
+
+    assert(zizhan_vpu_nal_configure(
+               nst, ZIZHAN_VPU_CODEC_H264, ZIZHAN_VPU_NAL_FMT_AVCC,
+               kZizhanVpu720pBframeAvcC, sizeof(kZizhanVpu720pBframeAvcC)) == ZIZHAN_VPU_STATUS_OK);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        size_t out_len = 0u;
+        int is_key = 0;
+        assert(zizhan_vpu_nal_to_annexb(
+                   nst, kZizhanVpuH264_720pBframeVecs[i].sample,
+                   kZizhanVpuH264_720pBframeVecs[i].sample_bytes,
+                   annexb, 65536u, &out_len, &is_key) == ZIZHAN_VPU_STATUS_OK);
+        assert(is_key == (int)kZizhanVpuH264_720pBframeVecs[i].is_idr);
+        assert(out_len > kZizhanVpuH264_720pBframeVecs[i].sample_bytes - 4u);
+    }
+
+    assert(zizhan_vpu_nal_configure(
+               nst, ZIZHAN_VPU_CODEC_HEVC, ZIZHAN_VPU_NAL_FMT_HVCC,
+               kZizhanVpu720pBframeHvcC, sizeof(kZizhanVpu720pBframeHvcC)) == ZIZHAN_VPU_STATUS_OK);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        size_t out_len = 0u;
+        int is_key = 0;
+        assert(zizhan_vpu_nal_to_annexb(
+                   nst, kZizhanVpuHevc_720pBframeVecs[i].sample,
+                   kZizhanVpuHevc_720pBframeVecs[i].sample_bytes,
+                   annexb, 65536u, &out_len, &is_key) == ZIZHAN_VPU_STATUS_OK);
+        assert(is_key == (int)kZizhanVpuHevc_720pBframeVecs[i].is_idr);
+        assert(out_len > kZizhanVpuHevc_720pBframeVecs[i].sample_bytes - 4u);
+    }
+
+    /* 2. Verify unpopped internal ready_fifo slot is never clobbered by 0xA5 sentinel fill */
+    ZizhanVpuMultiLayout *ly = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly));
+    ZizhanVpuMultiSession *ms = (ZizhanVpuMultiSession *)calloc(1u, sizeof(*ms));
+    assert(ly && ms);
+    assert(zizhan_vpu_multi_layout_init(ly, 0u, 128u, 128u, 4u) == 0);
+    uint8_t *dec_va = (uint8_t *)calloc(1u, ly->decode_backing_bytes);
+    uint8_t *uc_va = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
+    assert(dec_va && uc_va);
+    zizhan_vpu_queues_init(uc_va, ZIZHAN_VPU_IOVA_BASE,
+                           (volatile uint32_t *)(uintptr_t)(uc_va + ZIZHAN_IRIS_SFR_OFFSET));
+    ms->hfi.session_id = 77u;
+    ms->hfi.dst_width = 128u;
+    ms->hfi.dst_height = 128u;
+    ms->ready_head = 0u;
+    ms->ready_count = 1u;
+    ms->ready_fifo[0].slot = 0u;
+    dec_va[ly->raw[0].backing_offset] = 0x52u; /* Decoded pixel byte */
+
+    uint32_t hdr = 1u;
+    uint32_t pkt = 1u;
+    ZizhanVpuMultiIo io;
+    memset(&io, 0, sizeof(io));
+    io.uc_va = uc_va;
+    io.io_header_id = &hdr;
+    io.io_packet_id = &pkt;
+    assert(zizhan_vpu_multi_requeue_raw_slot(&io, ly, dec_va, ms, 0u) == ZIZHAN_VPU_DEC_OK);
+    assert(dec_va[ly->raw[0].backing_offset] == 0x52u); /* Preserved, NOT overwritten with 0xA5! */
+    assert(ms->raw_slot_in_fw[0] == 0u);
+
+    free(uc_va);
+    free(dec_va);
+    free(ms);
+    free(ly);
+    free(annexb);
+    free(nst);
+}
+
+static int svc_mock_flag_cb(void *ctx) {
+    const int *p = (const int *)ctx;
+    if (p && *p != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static void svc_noop_vidc_w32(void *ctx, uint32_t off, uint32_t val) {
+    (void)ctx;
+    (void)off;
+    (void)val;
+}
+
+static void test_vpu05_gate_a_close_no_output_abort_and_drain_drc(void) {
+    /* 1. [P0-1] Close IO policy & QUARANTINE_SESSION no-unmap-before-PAS_SHUTDOWN invariants */
+    {
+        int use_preempt = 1;
+        uint32_t polls = 0u;
+        /* Normal close while WillSleep is NOT running: sleep_in_progress=NULL, normal polls */
+        zizhan_vpu_close_select_io_policy(0ULL, 0, 120u, 50u, &use_preempt, &polls);
+        assert(use_preempt == 0 && polls == 120u);
+        /* User/SIGKILL close concurrent with WillSleep (deadline==0): NEVER mount sleepInProgressUserCb! */
+        zizhan_vpu_close_select_io_policy(0ULL, 1, 120u, 50u, &use_preempt, &polls);
+        assert(use_preempt == 0 && polls == 50u);
+        /* Active zizhan_vpu_sleep_preempt (deadline!=0): mount sleepPreemptExpiredCb + sleep polls */
+        zizhan_vpu_close_select_io_policy(5000ULL, 1, 120u, 50u, &use_preempt, &polls);
+        assert(use_preempt == 1 && polls == 50u);
+
+        assert(zizhan_vpu_close_may_unmap_slot_smmu(ZIZHAN_VPU_CLOSE_FAULT_NONE, 0) == 1);
+        assert(zizhan_vpu_close_may_unmap_slot_smmu(ZIZHAN_VPU_CLOSE_FAULT_NONE, 1) == 0);
+        assert(zizhan_vpu_close_may_unmap_slot_smmu(ZIZHAN_VPU_CLOSE_FAULT_QUARANTINE_SESSION, 0) == 0);
+        assert(zizhan_vpu_close_may_unmap_slot_smmu(ZIZHAN_VPU_CLOSE_FAULT_POWER_OFF_NOW, 0) == 0);
+    }
+
+    /* 2. [P0-1 + P1-4] zizhan_vpu_multi_close under concurrent WillSleep + owner_aborted=1 does NOT
+     *    early-exit at 0 ms, waits boundedly for STOP(RAW)->STOP(BS)->CLOSE ACKs, and wait_flag
+     *    distinguishes ERR_ABORTED vs ERR_SLEEPING vs ERR_TIMEOUT across setup_output/open/configure */
+    {
+        ZizhanVpuMultiLayout *ly = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly));
+        ZizhanVpuMultiSession *ms = (ZizhanVpuMultiSession *)calloc(1u, sizeof(*ms));
+        MockIris2Fw *fw = (MockIris2Fw *)calloc(1u, sizeof(*fw));
+        ZizhanVpuConfigArgs *cfg = (ZizhanVpuConfigArgs *)calloc(1u, sizeof(*cfg));
+        uint8_t *scratch = (uint8_t *)calloc(1u, ZIZHAN_VPU_INPUT_SLOT_BYTES + 4096u);
+        assert(ly && ms && fw && cfg && scratch);
+        assert(zizhan_vpu_multi_layout_init(ly, 0u, 128u, 128u, 8u) == 0);
+
+        fw->uc_mem = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
+        fw->in_ring = (uint8_t *)calloc(1u, ZIZHAN_VPU_INPUT_RING_BYTES);
+        fw->dec_mem = (uint8_t *)calloc(1u, ly->decode_backing_bytes);
+        assert(fw->uc_mem && fw->in_ring && fw->dec_mem);
+        fw->ly = ly;
+        fw->fw_hdr_id = 1u;
+        fw->fw_pkt_id = 1u;
+        zizhan_vpu_queues_init(fw->uc_mem, ZIZHAN_VPU_IOVA_BASE,
+                               (volatile uint32_t *)(uintptr_t)(fw->uc_mem + ZIZHAN_IRIS_SFR_OFFSET));
+
+        uint32_t hdr = 1u;
+        uint32_t pkt = 1u;
+        int owner_abort = 0;
+        int sleep_abort = 0;
+        ZizhanVpuMultiIo io;
+        memset(&io, 0, sizeof(io));
+        io.uc_va = fw->uc_mem;
+        io.io_header_id = &hdr;
+        io.io_packet_id = &pkt;
+        io.vidc_io.context = fw;
+        io.vidc_io.read32 = mock_vidc_read32;
+        io.vidc_io.write32 = mock_vidc_write32;
+        io.vidc_io.delay_us = mock_vidc_delay;
+        io.poll_pause_us = mock_vidc_delay;
+        io.clean_poc = mock_clean_poc;
+        io.clean_ctx = fw;
+        io.owner_aborted = svc_mock_flag_cb;
+        io.owner_abort_ctx = &owner_abort;
+        io.sleep_in_progress = svc_mock_flag_cb;
+        io.status_ctx = &sleep_abort;
+        io.cmd_poll_limit = 16u;
+        io.ipsc_poll_limit = 16u;
+        io.frame_poll_limit = 16u;
+
+        /* Verify wait_fail_status classification directly */
+        owner_abort = 1;
+        sleep_abort = 0;
+        assert(zizhan_vpu_multi_wait_fail_status(&io, ZIZHAN_VPU_DEC_ERR_TIMEOUT) ==
+               ZIZHAN_VPU_STATUS_ERR_ABORTED);
+        owner_abort = 0;
+        sleep_abort = 1;
+        assert(zizhan_vpu_multi_wait_fail_status(&io, ZIZHAN_VPU_DEC_ERR_TIMEOUT) ==
+               ZIZHAN_VPU_STATUS_ERR_SLEEPING);
+        sleep_abort = 0;
+        assert(zizhan_vpu_multi_wait_fail_status(&io, ZIZHAN_VPU_DEC_ERR_TIMEOUT) ==
+               ZIZHAN_VPU_STATUS_ERR_TIMEOUT);
+        assert(zizhan_vpu_multi_wait_fail_status(&io, ZIZHAN_VPU_DEC_ERR_UNSUPPORTED_STREAM) ==
+               ZIZHAN_VPU_STATUS_ERR_UNSUPPORTED);
+        assert(zizhan_vpu_multi_wait_fail_status(&io, ZIZHAN_VPU_DEC_ERR_SESSION_ERR) ==
+               ZIZHAN_VPU_STATUS_ERR_HFI_SESSION);
+
+        /* Verify setup_output subscribe_raw_ack_count < 2 loop fast-aborts on owner_abort & sleep_abort */
+        assert(zizhan_vpu_multi_open(
+                   ms, 91u, ZIZHAN_VPU_CODEC_H264, 128u, 128u,
+                   ZIZHAN_VPU_OPEN_FLAG_DECODE_ORDER, &io, ly) == ZIZHAN_VPU_STATUS_OK);
+        cfg->abi_version = ZIZHAN_VPU_ABI_VERSION;
+        cfg->session_id = 91u;
+        cfg->nal_format = ZIZHAN_VPU_NAL_FMT_AVCC;
+        cfg->pixel_format = ZIZHAN_VPU_PIXFMT_NV12_VIDEO;
+        cfg->output_order = ZIZHAN_VPU_ORDER_DECODE;
+        cfg->extradata_bytes = sizeof(kZizhanVpuSampleAvcC);
+        memcpy(cfg->extradata, kZizhanVpuSampleAvcC, sizeof(kZizhanVpuSampleAvcC));
+        assert(zizhan_vpu_multi_configure(ms, cfg, &io, ly, fw->dec_mem, NULL) == ZIZHAN_VPU_STATUS_OK);
+
+        /* Replace write32 with a silent sink temporarily to test subscribe_raw_ack_count < 2 abort */
+        ZizhanVpuMultiIo mute_io = io;
+        mute_io.vidc_io.write32 = svc_noop_vidc_w32;
+        owner_abort = 1;
+        const uint32_t d0 = fw->delay_calls;
+        assert(zizhan_vpu_multi_setup_output(ms, &mute_io, ly, fw->dec_mem, 0) ==
+               ZIZHAN_VPU_STATUS_ERR_ABORTED);
+        assert(fw->delay_calls == d0);
+        owner_abort = 0;
+        sleep_abort = 1;
+        assert(zizhan_vpu_multi_setup_output(ms, &mute_io, ly, fw->dec_mem, 0) ==
+               ZIZHAN_VPU_STATUS_ERR_SLEEPING);
+        assert(fw->delay_calls == d0);
+        sleep_abort = 0;
+
+        /* Re-init queues cleanly and decode 1 frame so both input_started=1 and output_started=1 */
+        zizhan_vpu_queues_init(fw->uc_mem, ZIZHAN_VPU_IOVA_BASE,
+                               (volatile uint32_t *)(uintptr_t)(fw->uc_mem + ZIZHAN_IRIS_SFR_OFFSET));
+        memset(ms, 0, sizeof(*ms));
+        assert(zizhan_vpu_multi_open(
+                   ms, 92u, ZIZHAN_VPU_CODEC_H264, 128u, 128u,
+                   ZIZHAN_VPU_OPEN_FLAG_DECODE_ORDER, &io, ly) == ZIZHAN_VPU_STATUS_OK);
+        cfg->session_id = 92u;
+        assert(zizhan_vpu_multi_configure(ms, cfg, &io, ly, fw->dec_mem, NULL) == ZIZHAN_VPU_STATUS_OK);
+        ZizhanVpuDecodeArgs da;
+        ZizhanVpuDecodeOut dout;
+        memset(&da, 0, sizeof(da));
+        da.session_id = 92u;
+        da.flags = ZIZHAN_VPU_DEC_FLAG_SYNC_WAIT;
+        da.frame_id = 1ULL;
+        da.pts_us = 1000LL;
+        da.bitstream_bytes = kZizhanVpuH264MultiVecs[0].avcc_bytes;
+        assert(zizhan_vpu_multi_decode_frame(
+                   ms, &da, kZizhanVpuH264MultiVecs[0].avcc, scratch,
+                   ZIZHAN_VPU_INPUT_SLOT_BYTES + 4096u, &io, ly,
+                   fw->in_ring, fw->dec_mem, NULL, 0u, &dout) == ZIZHAN_VPU_STATUS_OK);
+
+        /* [P0-1] Close while WillSleep is active (deadline==0 -> sleep_in_progress=NULL) AND
+         * owner_abort==1: MUST NOT 0ms-abort, MUST complete STOP(RAW)->STOP(BS)->CLOSE cleanly! */
+        owner_abort = 1;
+        int use_preempt = 0;
+        uint32_t close_polls = 0u;
+        zizhan_vpu_close_select_io_policy(0ULL, 1 /* sleep_in_progress */, 16u, 8u, &use_preempt, &close_polls);
+        assert(use_preempt == 0 && close_polls == 8u);
+        ZizhanVpuMultiIo close_io = io;
+        close_io.sleep_in_progress = NULL;
+        close_io.cmd_poll_limit = close_polls;
+        assert(zizhan_vpu_multi_close(ms, &close_io, ly) == ZIZHAN_VPU_STATUS_OK);
+        assert(ms->hfi.stop_raw_acked == 1 && ms->hfi.stop_bitstream_acked == 1 && ms->hfi.session_closed == 1);
+
+        free(scratch);
+        free(cfg);
+        free(fw->dec_mem);
+        free(fw->in_ring);
+        free(fw->uc_mem);
+        free(fw);
+        free(ms);
+        free(ly);
+    }
+
+    /* 3. [P1-1 + P2-1] Port-isolated HFI_PROP_NO_OUTPUT + non-LAST empty corrupt RAW accounting +
+     *    DECODE_ORDER 0-poll dropped-frame early exit + drain_step/flush DynamicIpsc handling */
+    {
+        ZizhanVpuMultiLayout *ly = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly));
+        ZizhanVpuMultiSession *ms = (ZizhanVpuMultiSession *)calloc(1u, sizeof(*ms));
+        uint8_t *uc_va = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
+        uint8_t *in_ring = (uint8_t *)calloc(1u, ZIZHAN_VPU_INPUT_RING_BYTES);
+        assert(ly && ms && uc_va && in_ring);
+        assert(zizhan_vpu_multi_layout_init(ly, 0u, 128u, 128u, 4u) == 0);
+        uint8_t *dec_va = (uint8_t *)calloc(1u, ly->decode_backing_bytes);
+        uint8_t *scratch = (uint8_t *)calloc(1u, 65536u);
+        assert(dec_va && scratch);
+        zizhan_vpu_queues_init(uc_va, ZIZHAN_VPU_IOVA_BASE,
+                               (volatile uint32_t *)(uintptr_t)(uc_va + ZIZHAN_IRIS_SFR_OFFSET));
+
+        ms->abi_codec = ZIZHAN_VPU_CODEC_H264;
+        ms->output_order = ZIZHAN_VPU_ORDER_DECODE;
+        ms->configured = 1;
+        ms->hfi.session_id = 61u;
+        ms->hfi.session_opened = 1;
+        ms->hfi.input_started = 1;
+        ms->hfi.output_started = 1;
+        ms->hfi.src_width = 128u;
+        ms->hfi.src_height = 128u;
+        ms->hfi.dst_width = 128u;
+        ms->hfi.dst_height = 128u;
+        ms->hfi.crop_width = 128u;
+        ms->hfi.crop_height = 128u;
+        ms->next_hw_tag = 1000ULL;
+
+        /* Record tag=1000 (valid output on PORT_RAW) and tag=1001 (dropped on PORT_BITSTREAM) */
+        zizhan_vpu_pts_record(ms, 1000ULL, 10ULL, 33333LL);
+        zizhan_vpu_pts_record(ms, 1001ULL, 11ULL, 66666LL);
+        ms->in_slot_busy[0] = 1u;
+        ms->raw_slot_in_fw[0] = 1u;
+        ms->frames_in = 2ULL;
+        ms->hfi.input_done_count = 1;
+
+        /* Build ONE bundled HFI message containing:
+         *   pkt[0] = HFI_PROP_NO_OUTPUT on PORT_BITSTREAM
+         *   pkt[1] = HFI_CMD_BUFFER(BITSTREAM, slot=0, tag=1001) on PORT_BITSTREAM
+         *   pkt[2] = HFI_CMD_BUFFER(RAW, slot=0, data_size=24576, tag=1000) on PORT_RAW */
+        uint8_t msg[512];
+        uint32_t off = 32u;
+        uint32_t p_id = 1u;
+        off += zizhan_vpu_hfi_write_packet_u32(
+            msg + off, ZIZHAN_HFI_PROP_NO_OUTPUT, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
+            ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, p_id++, 0, 0u);
+
+        struct zizhan_hfi_buffer bb;
+        uint8_t b64[64];
+        memset(&bb, 0, sizeof(bb));
+        bb.type = ZIZHAN_HFI_BUFFER_BITSTREAM;
+        bb.index = 0u;
+        bb.base_address = ly->input_slots[0].iova;
+        bb.buffer_size = ly->input_slots[0].alloc_bytes;
+        bb.data_size = 64u;
+        bb.timestamp = 1001ULL;
+        zizhan_vpu_hfi_encode_buffer(b64, &bb);
+        zizhan_vpu_le32_put(msg + off + 0x00u, 96u);
+        zizhan_vpu_le32_put(msg + off + 0x04u, ZIZHAN_HFI_CMD_BUFFER);
+        zizhan_vpu_le32_put(msg + off + 0x08u, ZIZHAN_HFI_FW_FLAGS_INFORMATION);
+        zizhan_vpu_le32_put(msg + off + 0x0cu, ZIZHAN_HFI_PAYLOAD_STRUCTURE);
+        zizhan_vpu_le32_put(msg + off + 0x10u, ZIZHAN_HFI_PORT_BITSTREAM);
+        zizhan_vpu_le32_put(msg + off + 0x14u, p_id++);
+        zizhan_vpu_le32_put(msg + off + 0x18u, 0u);
+        zizhan_vpu_le32_put(msg + off + 0x1cu, 0u);
+        memcpy(msg + off + 32u, b64, 64u);
+        off += 96u;
+
+        memset(&bb, 0, sizeof(bb));
+        bb.type = ZIZHAN_HFI_BUFFER_RAW;
+        bb.index = 0u;
+        bb.base_address = ly->raw[0].iova;
+        bb.buffer_size = 24576u;
+        bb.data_size = 24576u;
+        bb.timestamp = 1000ULL;
+        zizhan_vpu_hfi_encode_buffer(b64, &bb);
+        zizhan_vpu_le32_put(msg + off + 0x00u, 96u);
+        zizhan_vpu_le32_put(msg + off + 0x04u, ZIZHAN_HFI_CMD_BUFFER);
+        zizhan_vpu_le32_put(msg + off + 0x08u, ZIZHAN_HFI_FW_FLAGS_INFORMATION);
+        zizhan_vpu_le32_put(msg + off + 0x0cu, ZIZHAN_HFI_PAYLOAD_STRUCTURE);
+        zizhan_vpu_le32_put(msg + off + 0x10u, ZIZHAN_HFI_PORT_RAW);
+        zizhan_vpu_le32_put(msg + off + 0x14u, p_id++);
+        zizhan_vpu_le32_put(msg + off + 0x18u, 0u);
+        zizhan_vpu_le32_put(msg + off + 0x1cu, 0u);
+        memcpy(msg + off + 32u, b64, 64u);
+        off += 96u;
+        zizhan_vpu_hfi_write_header(msg, off, 61u, 1u, 3u);
+
+        assert(zizhan_vpu_multi_parse_msg(msg, off, ly, ms) == ZIZHAN_VPU_DEC_OK);
+        assert(ms->frames_dropped == 1ULL);
+        assert(ms->pts_ring[1001ULL % ZIZHAN_VPU_MULTI_PTS_RING_SIZE].valid == 0); /* 1001 discarded */
+        assert(ms->ready_count == 1u); /* PORT_RAW tag=1000 preserved, NOT dropped! */
+
+        uint32_t hdr = 1u;
+        uint32_t pkt = 1u;
+        MockIris2Fw dummy_fw;
+        memset(&dummy_fw, 0, sizeof(dummy_fw));
+        dummy_fw.uc_mem = uc_va;
+        dummy_fw.fw_hdr_id = 2u;
+        dummy_fw.fw_pkt_id = 10u;
+        ZizhanVpuMultiIo io;
+        memset(&io, 0, sizeof(io));
+        io.uc_va = uc_va;
+        io.io_header_id = &hdr;
+        io.io_packet_id = &pkt;
+        io.vidc_io.context = &dummy_fw;
+        io.vidc_io.read32 = mock_vidc_read32;
+        io.vidc_io.write32 = svc_noop_vidc_w32;
+        io.vidc_io.delay_us = mock_vidc_delay;
+        io.poll_pause_us = mock_vidc_delay;
+        io.cmd_poll_limit = 8u;
+        io.frame_poll_limit = 64u;
+
+        ZizhanVpuDecodeOut out0;
+        assert(zizhan_vpu_multi_pop_ready(ms, &io, ly, dec_va, NULL, 0u, &out0) == 1);
+        assert(out0.out_frame_id == 10ULL && out0.out_pts_us == 33333LL);
+        assert(zizhan_vpu_multi_all_frames_accounted(ms) == 1);
+
+        /* Non-LAST empty RAW buffer with DATA_CORRUPT increments frames_dropped & cleans pts_ring */
+        zizhan_vpu_pts_record(ms, 1002ULL, 12ULL, 99999LL);
+        ms->frames_in = 3ULL;
+        ms->hfi.input_done_count = 3;
+        ms->raw_slot_in_fw[1] = 1u;
+        off = 32u;
+        off += zizhan_vpu_hfi_write_packet_u32(
+            msg + off, ZIZHAN_HFI_INFO_DATA_CORRUPT, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
+            ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_RAW, p_id++, 0, 0u);
+        memset(&bb, 0, sizeof(bb));
+        bb.type = ZIZHAN_HFI_BUFFER_RAW;
+        bb.index = 1u;
+        bb.base_address = ly->raw[1].iova;
+        bb.buffer_size = 24576u;
+        bb.data_size = 0u; /* Empty non-LAST corrupt RAW buffer */
+        bb.timestamp = 1002ULL;
+        zizhan_vpu_hfi_encode_buffer(b64, &bb);
+        zizhan_vpu_le32_put(msg + off + 0x00u, 96u);
+        zizhan_vpu_le32_put(msg + off + 0x04u, ZIZHAN_HFI_CMD_BUFFER);
+        zizhan_vpu_le32_put(msg + off + 0x08u, ZIZHAN_HFI_FW_FLAGS_INFORMATION);
+        zizhan_vpu_le32_put(msg + off + 0x0cu, ZIZHAN_HFI_PAYLOAD_STRUCTURE);
+        zizhan_vpu_le32_put(msg + off + 0x10u, ZIZHAN_HFI_PORT_RAW);
+        zizhan_vpu_le32_put(msg + off + 0x14u, p_id++);
+        zizhan_vpu_le32_put(msg + off + 0x18u, 0u);
+        zizhan_vpu_le32_put(msg + off + 0x1cu, 0u);
+        memcpy(msg + off + 32u, b64, 64u);
+        off += 96u;
+        zizhan_vpu_hfi_write_header(msg, off, 61u, 2u, 2u);
+        assert(zizhan_vpu_multi_parse_msg(msg, off, ly, ms) == ZIZHAN_VPU_DEC_OK);
+        assert(ms->frames_dropped == 2ULL);
+        assert(ms->pts_ring[1002ULL % ZIZHAN_VPU_MULTI_PTS_RING_SIZE].valid == 0);
+
+        /* DECODE_ORDER early-exit when firmware drops frame via NO_OUTPUT: 0 pause stalls + DROPPED flag! */
+        zizhan_vpu_pts_record(ms, 1003ULL, 13ULL, 120000LL);
+        ms->frames_in = 4ULL;
+        ms->in_slot_busy[2] = 1u;
+        off = 32u;
+        off += zizhan_vpu_hfi_write_packet_u32(
+            msg + off, ZIZHAN_HFI_PROP_NO_OUTPUT, ZIZHAN_HFI_FW_FLAGS_INFORMATION,
+            ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, p_id++, 0, 0u);
+        memset(&bb, 0, sizeof(bb));
+        bb.type = ZIZHAN_HFI_BUFFER_BITSTREAM;
+        bb.index = 2u;
+        bb.base_address = ly->input_slots[2].iova;
+        bb.buffer_size = ly->input_slots[2].alloc_bytes;
+        bb.data_size = 32u;
+        bb.timestamp = 1003ULL;
+        zizhan_vpu_hfi_encode_buffer(b64, &bb);
+        zizhan_vpu_le32_put(msg + off + 0x00u, 96u);
+        zizhan_vpu_le32_put(msg + off + 0x04u, ZIZHAN_HFI_CMD_BUFFER);
+        zizhan_vpu_le32_put(msg + off + 0x08u, ZIZHAN_HFI_FW_FLAGS_INFORMATION);
+        zizhan_vpu_le32_put(msg + off + 0x0cu, ZIZHAN_HFI_PAYLOAD_STRUCTURE);
+        zizhan_vpu_le32_put(msg + off + 0x10u, ZIZHAN_HFI_PORT_BITSTREAM);
+        zizhan_vpu_le32_put(msg + off + 0x14u, p_id++);
+        zizhan_vpu_le32_put(msg + off + 0x18u, 0u);
+        zizhan_vpu_le32_put(msg + off + 0x1cu, 0u);
+        memcpy(msg + off + 32u, b64, 64u);
+        off += 96u;
+        zizhan_vpu_hfi_write_header(msg, off, 61u, 3u, 2u);
+        {
+            volatile struct qcom_iris_queue_table *tbl =
+                (volatile struct qcom_iris_queue_table *)(uintptr_t)uc_va;
+            volatile struct qcom_iris_queue_header *qh = &tbl->q_hdr[ZIZHAN_IRIS_MSG_Q];
+            uint8_t *ring = uc_va + zizhan_vpu_queue_offset(ZIZHAN_IRIS_MSG_Q);
+            memcpy(ring + qh->write_idx * 4u, msg, off);
+            qh->write_idx += off / 4u;
+        }
+        dummy_fw.delay_calls = 0u;
+        ZizhanVpuDecodeArgs da;
+        ZizhanVpuDecodeOut dout;
+        memset(&da, 0, sizeof(da));
+        da.session_id = 61u;
+        da.flags = ZIZHAN_VPU_DEC_FLAG_SYNC_WAIT;
+        da.bitstream_bytes = 0u;
+        assert(zizhan_vpu_multi_decode_frame(
+                   ms, &da, NULL, scratch, 65536u, &io, ly,
+                   in_ring, dec_va, NULL, 0u, &dout) == ZIZHAN_VPU_STATUS_NEED_MORE);
+        assert((dout.out_flags & ZIZHAN_VPU_OUT_FLAG_DROPPED) != 0u);
+        assert(dummy_fw.delay_calls == 0u); /* Exited immediately without burning 64 polls! */
+        assert(ms->frames_dropped == 3ULL);
+
+        /* [P2-1] drain_step & flush with ready_count==0 && dynamic_ipsc_pending!=0 in zero-copy:
+         * sends real HFI_CMD_STOP(PORT_RAW), drains ACK, and returns DYNAMIC_RES_CHANGE! */
+        dummy_fw.ly = ly;
+        dummy_fw.open_sid = 61u;
+        io.vidc_io.write32 = mock_vidc_write32;
+        ms->zero_copy_mode = 1;
+        ms->dynamic_ipsc_pending = 1;
+        ms->hfi.ipsc_received = 1;
+        ms->hfi.output_started = 1;
+        ms->hfi.dst_width = 256u;
+        ms->hfi.dst_height = 256u;
+        ms->hfi.crop_width = 256u;
+        ms->hfi.crop_height = 256u;
+        assert(zizhan_vpu_multi_drain_already_idle(ms) == 0);
+        int done = 0;
+        assert(zizhan_vpu_multi_drain_step(
+                   ms, &io, ly, dec_va, NULL, 0u, 50u, &dout, &done) ==
+               ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE);
+        assert(done == 0 && ms->hfi.output_started == 0 &&
+               dout.crop_width == 256u && dout.crop_height == 256u);
+
+        ms->dynamic_ipsc_pending = 1;
+        ms->hfi.output_started = 1;
+        ZizhanVpuFlushArgs fa;
+        ZizhanVpuFlushOut fo;
+        memset(&fa, 0, sizeof(fa));
+        fa.session_id = 61u;
+        fa.mode = ZIZHAN_VPU_FLUSH_DRAIN;
+        assert(zizhan_vpu_multi_flush(ms, &fa, &io, ly, dec_va, NULL, 0u, &fo) ==
+               ZIZHAN_VPU_STATUS_DYNAMIC_RES_CHANGE);
+        assert(ms->hfi.output_started == 0);
+
+        free(scratch);
+        free(dec_va);
+        free(in_ring);
+        free(uc_va);
+        free(ms);
+        free(ly);
+    }
+}
+
+/* VPU-05 R3 regression: non-A2H/A2HWD sub-block status bits (BIT(0)/BIT(1)/BIT(4)/BIT(8)/BIT(30))
+ * MUST NEVER trigger false 0x05000001 SYS_ERROR across ISR, SYS_INIT or session poll paths, while
+ * WRAPPER_INTR_MASK keeps ONLY BIT(2) (A2H) + BIT(3) (A2HWD) unmasked and BIT(3) (A2HWD) still
+ * 100% triggers watchdog interception and storm masking. */
+static void test_vpu05_r3_wrapper_intr_spurious_bits_vs_a2hwd(void) {
+    ZizhanVpuMultiLayout *ly = (ZizhanVpuMultiLayout *)calloc(1u, sizeof(*ly));
+    ZizhanVpuMultiSession *ms = (ZizhanVpuMultiSession *)calloc(1u, sizeof(*ms));
+    MockIris2Fw *fw = (MockIris2Fw *)calloc(1u, sizeof(*fw));
+    assert(ly && ms && fw);
+
+    assert(zizhan_vpu_multi_layout_init_codec(
+               ly, 0u, ZIZHAN_VPU_CODEC_HEVC, 1280u, 720u, 8u) == 0);
+    fw->uc_mem = (uint8_t *)calloc(1u, ZIZHAN_IRIS_UC_REGION_SIZE);
+    fw->in_ring = (uint8_t *)calloc(1u, ly->input_backing_bytes);
+    fw->dec_mem = (uint8_t *)calloc(1u, ly->decode_backing_bytes);
+    uint8_t *shared_raw = (uint8_t *)calloc(1u, ZIZHAN_VPU_SHARED_RAW_BYTES);
+    uint8_t *scratch = (uint8_t *)calloc(1u, ZIZHAN_VPU_INPUT_SLOT_BYTES + 4096u);
+    assert(fw->uc_mem && fw->in_ring && fw->dec_mem && shared_raw && scratch);
+
+    fw->ly = ly;
+    fw->fw_hdr_id = 1u;
+    fw->fw_pkt_id = 1u;
+    fw->cur_w = 1280u;
+    fw->cur_h = 720u;
+    zizhan_vpu_queues_init(fw->uc_mem, ZIZHAN_VPU_IOVA_BASE,
+                           (volatile uint32_t *)(uintptr_t)(fw->uc_mem + ZIZHAN_IRIS_SFR_OFFSET));
+
+    uint32_t host_hdr_id = 1u;
+    uint32_t host_pkt_id = 1u;
+    ZizhanVpuMultiIo io;
+    memset(&io, 0, sizeof(io));
+    io.uc_va = fw->uc_mem;
+    io.io_header_id = &host_hdr_id;
+    io.io_packet_id = &host_pkt_id;
+    io.vidc_io.context = fw;
+    io.vidc_io.read32 = mock_vidc_read32;
+    io.vidc_io.write32 = mock_vidc_write32;
+    io.vidc_io.delay_us = mock_vidc_delay;
+    io.poll_pause_us = mock_vidc_delay;
+    io.clean_poc = mock_clean_poc;
+    io.clean_ctx = fw;
+    io.watchdog_fired = mock_watchdog_fired;
+    io.sleep_in_progress = mock_sleep_in_progress;
+    io.status_ctx = fw;
+    io.cmd_poll_limit = 16u;
+    io.ipsc_poll_limit = 16u;
+    io.frame_poll_limit = 32u;
+
+    /* 1. WRAPPER_INTR_MASK boot init: regardless of reset value (0x0 or 0x7fffff), ONLY BIT(2) (A2H)
+     *    and BIT(3) (A2HWD) are unmasked (0) and all ~0xCu bits are masked (1 -> 0xfffffff3). */
+    const uint32_t reset_masks[] = {0x00000000u, 0x007fffffu, 0xffffffffu};
+    for (size_t i = 0u; i < sizeof(reset_masks) / sizeof(reset_masks[0]); ++i) {
+        uint32_t ctrl_st = 0u;
+        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_MASK / 4u] = reset_masks[i];
+        fw->regs[ZIZHAN_VPU_REG_CTRL_STATUS / 4u] = 0u;
+        assert(zizhan_vpu_vidc_preset_and_boot(
+                   &io.vidc_io, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE,
+                   ZIZHAN_VPU_IOVA_BASE + ZIZHAN_IRIS_SFR_OFFSET, 16u, &ctrl_st) == 0);
+        assert(fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_MASK / 4u] == ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK);
+        assert(ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK == 0xfffffff3u);
+    }
+
+    /* 2. Inject benign non-A2H/A2HWD bits (BIT(0), BIT(1), BIT(4), BIT(8), BIT(30), combined, and
+     *    co-asserted with A2H BIT(2)) into both ISR helper and session poll: NEVER 0x05000001! */
+    const uint32_t benign_bits[] = {
+        (1u << 0),
+        (1u << 1),
+        (1u << 4),
+        (1u << 8),
+        ZIZHAN_VPU_CTRL_IDLE_MSG,
+        (1u << 0) | (1u << 1) | (1u << 4) | (1u << 8) | ZIZHAN_VPU_CTRL_IDLE_MSG,
+    };
+    for (size_t i = 0u; i < sizeof(benign_bits) / sizeof(benign_bits[0]); ++i) {
+        fw->a2h_clr_writes = 0u;
+        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_MASK / 4u] = 0u; /* Even if drifted unmasked */
+        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] = benign_bits[i];
+        assert(zizhan_vpu_handle_wrapper_intr(&io.vidc_io) == 0);
+        assert(fw->a2h_clr_writes == 0u); /* BIT(2) not set -> must not write A2HSOFTINTCLR */
+        assert(fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_MASK / 4u] == ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK);
+
+        ms->hfi.sys_error = 0;
+        ms->hfi.hfi_error_code = 0u;
+        assert(zizhan_vpu_multi_poll(&io, ly, ms) == ZIZHAN_VPU_DEC_OK);
+        assert(ms->hfi.sys_error == 0 && ms->hfi.hfi_error_code == 0u);
+        assert(fw->a2h_clr_writes == 0u);
+
+        /* Co-asserted with A2H (BIT(2)): clears BIT(2) via A2HSOFTINTCLR without false 0x05000001 */
+        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] =
+            benign_bits[i] | ZIZHAN_VPU_WRAPPER_INTR_A2H;
+        assert(zizhan_vpu_multi_poll(&io, ly, ms) == ZIZHAN_VPU_DEC_OK);
+        assert(ms->hfi.sys_error == 0 && ms->hfi.hfi_error_code == 0u);
+        assert(fw->a2h_clr_writes == 1u);
+        assert((fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] & ZIZHAN_VPU_WRAPPER_INTR_A2H) == 0u);
+        assert(fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] == benign_bits[i]);
+    }
+    fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] = 0u;
+
+    /* 3. Reproduce R3 Stage 9 HEVC 720p B-frame decode with BIT(0)|BIT(1)|BIT(4)|BIT(8) persistently
+     *    high in WRAPPER_INTR_STATUS on every poll: all 6 B-frame packets decode & close cleanly! */
+    fw->persistent_spurious_intr = (1u << 0) | (1u << 1) | (1u << 4) | (1u << 8);
+    assert(zizhan_vpu_multi_open(
+               ms, 9u, ZIZHAN_VPU_CODEC_HEVC, 1280u, 720u,
+               ZIZHAN_VPU_OPEN_FLAG_DECODE_ORDER, &io, ly) == ZIZHAN_VPU_STATUS_OK);
+    ZizhanVpuConfigArgs *cfg = (ZizhanVpuConfigArgs *)calloc(1u, sizeof(*cfg));
+    assert(cfg != NULL);
+    cfg->abi_version = ZIZHAN_VPU_ABI_VERSION;
+    cfg->session_id = 9u;
+    cfg->nal_format = ZIZHAN_VPU_NAL_FMT_HVCC;
+    cfg->pixel_format = ZIZHAN_VPU_PIXFMT_NV12_VIDEO;
+    cfg->output_order = ZIZHAN_VPU_ORDER_DECODE;
+    cfg->width = 1280u;
+    cfg->height = 720u;
+    cfg->extradata_bytes = sizeof(kZizhanVpu720pBframeHvcC);
+    memcpy(cfg->extradata, kZizhanVpu720pBframeHvcC, sizeof(kZizhanVpu720pBframeHvcC));
+    uint32_t min_bufs = 0u;
+    assert(zizhan_vpu_multi_configure(ms, cfg, &io, ly, fw->dec_mem, &min_bufs) == ZIZHAN_VPU_STATUS_OK);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        const ZizhanVpuBframeVec *bv = &kZizhanVpuHevc_720pBframeVecs[i];
+        ZizhanVpuDecodeArgs d_in;
+        ZizhanVpuDecodeOut d_out;
+        memset(&d_in, 0, sizeof(d_in));
+        d_in.session_id = 9u;
+        d_in.flags = ZIZHAN_VPU_DEC_FLAG_SYNC_WAIT;
+        d_in.frame_id = (uint64_t)(i + 1u);
+        d_in.pts_us = (int64_t)(bv->pts_idx + 1u) * 33333LL;
+        d_in.bitstream_bytes = bv->sample_bytes;
+        assert(zizhan_vpu_multi_decode_frame(
+                   ms, &d_in, bv->sample, scratch, ZIZHAN_VPU_INPUT_SLOT_BYTES + 4096u,
+                   &io, ly, fw->in_ring, fw->dec_mem,
+                   shared_raw, ZIZHAN_VPU_SHARED_RAW_BYTES, &d_out) == ZIZHAN_VPU_STATUS_OK);
+        assert((d_out.out_flags & ZIZHAN_VPU_OUT_FLAG_HAS_OUTPUT) != 0u);
+        assert(ms->hfi.sys_error == 0 && ms->hfi.hfi_error_code == 0u);
+    }
+    const int close_rc = zizhan_vpu_multi_close(ms, &io, ly);
+    assert(close_rc == ZIZHAN_VPU_STATUS_OK);
+    assert(zizhan_vpu_close_fault_action(close_rc, ms->hfi.sys_error, 0, 0) ==
+           ZIZHAN_VPU_CLOSE_FAULT_NONE);
+    fw->persistent_spurious_intr = 0u;
+
+    /* 4. Inject BIT(3) (A2HWD) standalone and co-asserted with A2H (BIT(2)) + BIT(0)|BIT(4):
+     *    both ISR helper and session poll MUST 100% intercept watchdog 0x05000001 and mask BIT(3)! */
+    const uint32_t wd_vectors[] = {
+        ZIZHAN_VPU_WRAPPER_INTR_A2HWD,
+        ZIZHAN_VPU_WRAPPER_INTR_A2H | ZIZHAN_VPU_WRAPPER_INTR_A2HWD | (1u << 0) | (1u << 4),
+    };
+    for (size_t i = 0u; i < sizeof(wd_vectors) / sizeof(wd_vectors[0]); ++i) {
+        fw->a2h_clr_writes = 0u;
+        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_MASK / 4u] = ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK;
+        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] = wd_vectors[i];
+        assert(zizhan_vpu_handle_wrapper_intr(&io.vidc_io) == 1);
+        assert((fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_MASK / 4u] & ZIZHAN_VPU_WRAPPER_INTR_A2HWD) != 0u);
+        assert((fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_MASK / 4u] & ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK) ==
+               ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK);
+        if ((wd_vectors[i] & ZIZHAN_VPU_WRAPPER_INTR_A2H) != 0u) {
+            assert(fw->a2h_clr_writes == 1u);
+            assert((fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] & ZIZHAN_VPU_WRAPPER_INTR_A2H) == 0u);
+        } else {
+            assert(fw->a2h_clr_writes == 0u);
+        }
+        /* BIT(3) (A2HWD) remains latched in status until hardware teardown, masked in INTR_MASK */
+        assert((fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] & ZIZHAN_VPU_WRAPPER_INTR_A2HWD) != 0u);
+
+        ms->hfi.sys_error = 0;
+        ms->hfi.hfi_error_code = 0u;
+        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_MASK / 4u] = ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK;
+        fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS / 4u] = wd_vectors[i];
+        assert(zizhan_vpu_multi_poll(&io, ly, ms) == ZIZHAN_VPU_DEC_ERR_SYS_ERR);
+        assert(ms->hfi.sys_error == 1 && ms->hfi.hfi_error_code == ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT);
+        assert((fw->regs[ZIZHAN_VPU_REG_WRAPPER_INTR_MASK / 4u] & ZIZHAN_VPU_WRAPPER_INTR_A2HWD) != 0u);
+    }
+
+    free(cfg);
+    free(scratch);
+    free(shared_raw);
+    free(fw->dec_mem);
+    free(fw->in_ring);
+    free(fw->uc_mem);
+    free(fw);
+    free(ms);
+    free(ly);
+}
+
 int main(void) {
     test_abi_and_budget_gates();
     test_nal_converter();
@@ -1756,6 +2468,9 @@ int main(void) {
     test_hevc_1080p_ctb32_alignment();
     test_dual_session_interleaved_msg_q_routing();
     test_vpu04_1080p_dual_session_smmu_bank0_zc_and_pm();
+    test_vpu05_bframe_vecs_and_ready_fifo_guard();
+    test_vpu05_gate_a_close_no_output_abort_and_drain_drc();
+    test_vpu05_r3_wrapper_intr_spurious_bits_vs_a2hwd();
     puts("PASS zizhan-vpu-service");
     return 0;
 }

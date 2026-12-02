@@ -31,7 +31,11 @@ def check_static_gates_and_iolog_limits() -> None:
 
     with open(SVC_CPP, "r", encoding="utf-8") as fh:
         svc_txt = fh.read()
-    assert 'if (!PE_parse_boot_argn("zizhan_vpu_service", &enabled, sizeof(enabled)) || enabled != 1u) {\n        return;\n    }' in svc_txt
+    assert (
+        'const int hasSvc = PE_parse_boot_argn("zizhan_vpu_service", &svcArg, sizeof(svcArg)) ? 1 : 0;\n'
+        '    const int hasProbe = PE_parse_boot_argn("zizhan_vpu_probe", &probeArg, sizeof(probeArg)) ? 1 : 0;\n'
+        "    if (zizhan_vpu_service_gate(hasSvc, svcArg, hasProbe, probeArg) == 0) {"
+    ) in svc_txt
     assert 'setProperty("NativeSandboxGrantProcess", ZIZHAN_VPU_SANDBOX_GRANT_LIST);' in svc_txt
 
     with open(PONG_POWER_CPP, "r", encoding="utf-8") as fh:

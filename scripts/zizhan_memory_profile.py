@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Opt-in memory profile encoder and contract helper for UniXNU-zizhan (U-04).
+"""Memory profile encoder and contract helper for UniXNU-zizhan (U-04).
 
 Profiles:
-  - 'baseline' (default): 100% byte-identical legacy configs/pong-memory-sm8475.json
-    /chosen/pong-allocatable-ram payload with no extra ADT properties.
-  - 'zizhan-tier1' (alias 'tier1'): zizhan-specific high-RAM baseline_9728m +
-    tier1_high_reclaim ([0xa_7000_0000, 0xa_8000_0000), +256 MiB vs 9728 MiB)
-    coalesced within DRAM banks, excluding XBL RAMDUMP, 39 no-map regions,
-    3 physical holes and all M3 magic guard windows, paired with the 24-byte
-    /chosen/zizhan-memory-tier1 (version=1) contract consumed by DarwinBoot24.
-  - 'zizhan-tier2' (alias 'tier2'): all 9 zizhan allocatable spans (5 <4 GiB +
-    4 >=4 GiB) paired with /chosen/zizhan-memory-tier1 (version=2), requiring
-    explicit zizhan_mem_tier=2 on DarwinBoot24's command line and enforcing
-    post-ExitBootServices 2 MiB-aligned WB reclaim below 4 GiB.
+  - 'zizhan-tier1' (default, alias 'tier1'): zizhan-specific high-RAM
+    baseline_9728m + tier1_high_reclaim ([0xa_7000_0000, 0xa_8000_0000),
+    +255.9375 MiB net -> 9,983.9375 MiB vs 9,728 MiB) coalesced within DRAM
+    banks, excluding XBL RAMDUMP, 39 no-map regions, 3 physical holes and all
+    M3 magic guard windows, paired with the 24-byte /chosen/zizhan-memory-tier1
+    (version=1) contract consumed by DarwinBoot24 (runtime zizhan_mem_tier=0
+    downgrades immediately back to 9,728 MiB).
+  - 'baseline' (alias 'pong-baseline'): 100% byte-identical legacy
+    configs/pong-memory-sm8475.json /chosen/pong-allocatable-ram payload with
+    no extra ADT properties (9,728 MiB fallback).
+  - 'zizhan-tier2' (alias 'tier2', strict opt-in): all 9 zizhan allocatable
+    spans (5 <4 GiB + 4 >=4 GiB) paired with /chosen/zizhan-memory-tier1
+    (version=2), requiring explicit zizhan_mem_tier=2 on DarwinBoot24's command
+    line and enforcing post-ExitBootServices 2 MiB-aligned WB reclaim below 4 GiB.
 """
 from __future__ import annotations
 
@@ -40,19 +43,24 @@ ZIZHAN_XNU_PAGE_MASK = 0x3FFF
 PONG_RAM_MAX = 64
 
 
+DEFAULT_MEMORY_PROFILE = 'zizhan-tier1'
+
+
 def normalize_memory_profile(raw: str | None) -> str:
     if raw is None:
-        return 'baseline'
+        return DEFAULT_MEMORY_PROFILE
     token = raw.strip().lower()
-    if token in ('', 'baseline', 'pong-baseline'):
+    if token == '':
+        return DEFAULT_MEMORY_PROFILE
+    if token in ('baseline', 'pong-baseline'):
         return 'baseline'
     if token in ('tier1', 'zizhan-tier1'):
         return 'zizhan-tier1'
     if token in ('tier2', 'zizhan-tier2'):
         return 'zizhan-tier2'
     raise ValueError(
-        f"Unsupported memory profile {raw!r}; expected 'baseline', "
-        "'zizhan-tier1' (alias 'tier1') or 'zizhan-tier2' (alias 'tier2')"
+        f"Unsupported memory profile {raw!r}; expected 'zizhan-tier1' (default, alias 'tier1'), "
+        "'baseline' or 'zizhan-tier2' (alias 'tier2')"
     )
 
 

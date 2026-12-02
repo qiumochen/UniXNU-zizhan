@@ -2710,6 +2710,41 @@ static void test_gateb6_dynres_opsc_isolation_fallback_and_inslot_reinit(void) {
     free(ly);
 }
 
+static void test_vpu_service_default_on_and_probe_yield_gate(void) {
+    /* 1. Default omitted boot-arg -> ON (= 1), including when zizhan_vpu_probe=0 is explicit */
+    assert(zizhan_vpu_service_gate(0, 0u, 0, 0u) == 1);
+    assert(zizhan_vpu_service_gate(0, 1u, 0, 0u) == 1);
+    assert(zizhan_vpu_service_gate(0, 0u, 1, 0u) == 1);
+
+    /* 2. Explicit zizhan_vpu_service=0 (or invalid value != 1) -> OFF (= 0) unconditionally */
+    assert(zizhan_vpu_service_gate(1, 0u, 0, 0u) == 0);
+    assert(zizhan_vpu_service_gate(1, 0u, 1, 0u) == 0);
+    assert(zizhan_vpu_service_gate(1, 0u, 1, 5u) == 0);
+    assert(zizhan_vpu_service_gate(1, 2u, 0, 0u) == 0);
+    assert(zizhan_vpu_service_gate(1, 0xffffffffu, 0, 0u) == 0);
+
+    /* 3. Active low-level probe (zizhan_vpu_probe=1..5+) without explicit zizhan_vpu_service=1
+     *    MUST automatically yield hardware (OFF = 0) so probes never contend with service/VT! */
+    for (uint32_t p = 1u; p <= 6u; ++p) {
+        assert(zizhan_vpu_service_gate(0, 0u, 1, p) == 0);
+    }
+    assert(zizhan_vpu_service_gate(0, 0u, 1, 99u) == 0);
+
+    /* 4. Explicit zizhan_vpu_service=1 remains honored (openSessionCore enforces runtime hw_busy) */
+    assert(zizhan_vpu_service_gate(1, 1u, 0, 0u) == 1);
+    assert(zizhan_vpu_service_gate(1, 1u, 1, 0u) == 1);
+    assert(zizhan_vpu_service_gate(1, 1u, 1, 2u) == 1);
+    assert(zizhan_vpu_service_gate(1, 1u, 1, 5u) == 1);
+
+    /* 5. Default-ON cold boot initializes PM state strictly unpowered (0 RPMh votes, 0 sleep busy) */
+    ZizhanVpuPmState pm;
+    zizhan_vpu_pm_init(&pm, ZIZHAN_VPU_IDLE_OFF_TIMEOUT_MS);
+    assert(pm.powered == 0);
+    assert(pm.active_sessions == 0u);
+    assert(zizhan_vpu_pm_rpmh_votes_wanted(&pm) == 0);
+    assert(zizhan_autosleep_due_vpu(1, 0, 0, 0, 0, 0, 0, 15u, 15u) == 1);
+}
+
 int main(void) {
     test_abi_and_budget_gates();
     test_nal_converter();
@@ -2722,6 +2757,7 @@ int main(void) {
     test_vpu05_gate_a_close_no_output_abort_and_drain_drc();
     test_vpu05_r3_wrapper_intr_spurious_bits_vs_a2hwd();
     test_gateb6_dynres_opsc_isolation_fallback_and_inslot_reinit();
+    test_vpu_service_default_on_and_probe_yield_gate();
     puts("PASS zizhan-vpu-service");
     return 0;
 }

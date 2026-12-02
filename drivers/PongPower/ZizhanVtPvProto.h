@@ -2843,6 +2843,22 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_emit_decoded_output(
     return emit_err;
 }
 
+/* Boot-time enable gate for AppleVideoToolboxParavirtualizationDriver (default ON = 1):
+ *   - Cleanly disabled (0 RAM, 0 IOKit registration, 0 FAIL logs) whenever explicit zizhan_vpu_vt=0
+ *     (or any explicit value != 1) is passed, explicit zizhan_vpu_service=0 is passed, or
+ *     zizhan_vpu_probe != 0 is active without explicit zizhan_vpu_service=1. */
+ZIZHAN_VPU_INLINE int zizhan_vtpv_driver_gate(int has_vt_arg,
+                                              uint32_t vt_val,
+                                              int has_service_arg,
+                                              uint32_t service_val,
+                                              int has_probe_arg,
+                                              uint32_t probe_val) {
+    if (has_vt_arg != 0 && vt_val != 1u) {
+        return 0;
+    }
+    return zizhan_vpu_service_gate(has_service_arg, service_val, has_probe_arg, probe_val);
+}
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

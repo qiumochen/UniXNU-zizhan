@@ -13,7 +13,7 @@
 
 | 项目 | 状态 |
 | --- | --- |
-| 源码 | **`main` 保持 `c9553c23` 未动**（Gate B 5.0）；集成候选分支 **`wip/2026-12-02-next-candidate`** 按序 `--no-ff` 合拢 Phase 4 六条主分支（`PERF-01/02A/02B`、`U-04 Tier 1/2`、`VPU-05`、`DAILY-01/02`、`INFRA-APP`、`VPU-ENC` GO 设计文档；未合入 `a7ebe047` `probe=5` 试验分支，留待 Phase 5 `SID 0x2184 / hyp_assign`），并通过联合全静音真机终验 **`gateb6-combined-1202`（`DEVICE_VERIFIED` `PASS`）**。默认关闭红线（`zizhan_vpu_service=0`、`zizhan_vpu_vt=0`、`pong_vrr=0`、默认 `9,728 MiB` `configs/pong-memory-sm8475.json` 与默认 `DarwinBoot24.efi`）100% 零变动。 |
+| 源码 | **`main` 已晋升 `2d7be2d0`**（Gate B 6.0 合拢 Phase 4 六分支并通过五合一真机终验 `gateb6-combined-1202` `DEVICE_VERIFIED` `PASS`）；当前分支 **`wip/2026-12-02-defaulton-vpu05-tier1`** 将已全量真机验真的 **`VPU-05` 硬解（`zizhan_vpu_service=1`、`zizhan_vpu_vt=1`，保留 `=0` 回退及 `zizhan_vpu_probe!=0` 自动避让）** 与 **`U-04 Tier 1`（`zizhan-tier1` `9,983.9375 MiB`，保留 `--memory-profile baseline` / `zizhan_mem_tier=0` 回退与 `zizhan-tier2` 严格 opt-in）** 切换为默认开启（本次默认开关切换为 **`HOST_VERIFIED`**，待 Gate A 复核 + Lane A 零附加参数真机实测升格 `DEVICE_VERIFIED`；`pong_vrr=0` 与 `configs/pong-memory-sm8475.json` 保持未动）。 |
 | 启动与密封锚点 | Mac 后部 USB-A `fastboot boot` 临时启动（自动回退 `boot_b.img` `754e6bd0…`、电源键 3 s 回 fastboot）；六大密封锚点 `UniXNU-zizhan`（`fcabc45`）、`uefi-zizhan`（`61cad54`）、`build-play206/kernel`（`34c079dec983…`）、`out/video-8/pong-xnu-initial.img`（`b586aa1916b2…`）、`m3-standalone-1129/pong-xnu-aprime.img`（`ed20335e238d…`）、`root.img`（`20,822,622,208 B`）原封未动；已用同核（GPU `c4502838070d…`）离线打包最新在场体验镜像 **`out/next-phase4-attended-1202/pong-xnu-initial.img`**（`102,572,032 B`，`args=982 B`，`4c9d7d4010e2…`，严禁无人值守启动）及 `m3-hardened-build-1201`（`267edf561859…`，`direct=0`）。 |
 | 手机安装 | 机内 `/data/hackios/root-64g.img`（`63,982,010,368 B`，mtime `1795760468` 零写入）保持整盘回读验真的 **`vpu05-v36-64g`**（含 Stages 1..11 `/pong/vt-bench18` 与 256 MB Jetsam 三保险；本机 `/pong/firmware/vpu20_4v.mbn` 绝不入 Git）；`19.4 GiB` 回退卷 `/data/hackios/root.img` 与 10-28 全分区备份 `100%` 保留。 |
 | 默认能用（`main` / 候选内核已实机验证） | **`SpringBoard` `6 s` 冷启动**（4 核并行 `CS4K` + `miniamfi` 缓存 `256/5` + UFS `512 KiB` 双 PRDT & `80 ms` APFS 就绪轮询）、内屏 120 Hz + 四向 GPU 零拷贝（DCVS 稳态 `220 MHz`）、`<1 W` 熄屏深睡、Wi-Fi `ASPM L1`、`3 Mbps` 蓝牙 IBS 退避、ADSP IPCC 事件唤醒 + SLPI WC FastRPC / 40 Hz 7 传感器、双开关电池页（`0x50` OEM + `BmCharge mAh`）与 TSENS 扩展温控仲裁。 |
@@ -25,7 +25,7 @@
 
 | ID | 里程碑 | 状态 | 验收 | 下一动作 |
 | --- | --- | --- | --- | --- |
-| M0 | Gate B 6.0 总收敛 | DONE（12-02 更新） | 六分支合拢 + 五合一真机终验 `PASS` + 4/4 CI 全绿；本页一页 | 待审阅后合入 `main`，并评估 `U-04 Tier 1`（`9983.94 MiB`）与 `VPU-05` 默认开启时机。 |
+| M0 | Gate B 6.0 总收敛 & 默认转正 | `HOST_VERIFIED`（基底 `2d7be2d0` 已 `DEVICE_VERIFIED`） | 六分支已合入 `main`；本分支完成 `U-04 Tier 1` 与 `VPU-05` 默认开启及主机全门禁；本页一页 | 待 Gate A 复核 + Lane A 零附加参数真机实测确认后升格 `DEVICE_VERIFIED`。 |
 | M1 | 能出声 + 麦克风 + 听筒/触感 | `PENDING_ATTENDED` | 双扬外放响亮、主麦录音清晰、VoiceChat 切顶部听筒、线性马达清脆 | 静音通路已验，待用户在场运行 `out/next-phase4-attended-1202` 主观听音与触感签收。 |
 | M2 | 外屏 + 深睡 `<1 W` + 64G 应用与硬解生态 | `DEVICE_VERIFIED`（用户态增量 `HOST_VERIFIED`，主观项 `PENDING_ATTENDED`） | `6 s` 冷启动、深睡 `227.6 s`、`U-04` Tier 1/2、`VPU-05` Stages 1..11（`zc_frames=171`）同核验真 | 待用户在场主观核验外屏合盖、三摄成像与真实播放器 1080p 硬解画面。 |
 | M3 | 离开电脑启动 | `HOST_VERIFIED` / `PENDING_ATTENDED` | 不接电脑开机：默认进安卓，菜单可选 `"iPadOS 18 (zizhan)"`；回退保留 | 待用户在场用 `m3-hardened-build-1201`（`direct=0`）执行两步零写入 RAM 预演。 |
@@ -35,8 +35,8 @@
 | ID | 当前状态与停点 | 记录 |
 | --- | --- | --- |
 | PERF-01/02 & DAILY-02 | `PERF-02A/02B` 与 `DAILY-02` 内核/驱动链路已在 `gateb6-combined-1202` 同核 `DEVICE_VERIFIED`（`SpringBoard 6 s`、DCVS `220 MHz`、电池/扩展温控正常）；用户态源码增量与 `pong_vrr=1` 保持 `HOST_VERIFIED` | [12-02 PERF 审计](../research/2026-12-02-perf01-audit-plan.md)、[12-02 DAILY 设计](../research/2026-12-02-daily01-design.md) |
-| U-04 内存与 XNU 0050 | 默认保持 `9728 MiB`；显式 opt-in Tier 1（`9983.94 MiB`，5 banks）与 Tier 2（`zizhan_mem_tier=2`，`10,207.94 MiB`，11 banks `<4 GiB` 2 MiB 对齐 WB）均已 `DEVICE_VERIFIED` | [12-01 Tier 2 调研](../research/2026-12-01-u04-tier2-reclaim.md) |
-| VPU-05 硬解 & VPU-ENC 硬编 | `VPU-05` Stages 1..11（B 帧、同槽零分配 HFI 热重配 `720p↔1080p`、`SIGKILL` 自愈、`4x PM_OFF`）已在 `gateb6-combined-1202` 同核 `DEVICE_VERIFIED`（源码保持默认关闭）；`VPU-ENC` 完成 `GO` 设计，留待 Phase 5 `SID 0x2184 / hyp_assign` | [12-02 VPU-05 设计](../research/2026-12-02-vpu05-bframe-dynres-design.md)、[12-02 VPU-ENC 设计](../research/2026-12-02-vpu-enc-design.md) |
+| U-04 内存与 XNU 0050 | 本分支将已真机验真的 `zizhan-tier1`（`9983.94 MiB`，5 banks，0 附加 cmdline 字节）切为默认打包档位（`HOST_VERIFIED`），保留 `--memory-profile baseline`（100% 逐字节原 `9728 MiB` ADT）与运行时 `zizhan_mem_tier=0` 回退；Tier 2（`zizhan_mem_tier=2`，`10,207.94 MiB`）保持严格 opt-in | [12-01 Tier 2 调研](../research/2026-12-01-u04-tier2-reclaim.md) |
+| VPU-05 硬解 & VPU-ENC 硬编 | `VPU-05` Stages 1..11 已在 `gateb6-combined-1202` `DEVICE_VERIFIED`；本分支切为默认开启（冷启 `PM_OFF`，缺固件单次 `SKIP` 软解回退，`=0` 零开销关停，`zizhan_vpu_probe!=0` 自动避让，切换本身 `HOST_VERIFIED`）；`VPU-ENC` 留待 Phase 5 `SID 0x2184 / hyp_assign` | [12-02 VPU-05 设计](../research/2026-12-02-vpu05-bframe-dynres-design.md)、[12-02 VPU-ENC 设计](../research/2026-12-02-vpu-enc-design.md) |
 | INFRA-APP & 在场清单 | 4 套零依赖主机工具（`klog-doctor` / `crash-triage` / `telemetry-snap` / `ipa-compat`）已接入 `check-daily-use-host.py`；外屏/三摄/音频/M3 待在场验收 | [12-02 INFRA-APP 设计](../research/2026-12-02-infra-app-design.md)、[待人工清单](HUMAN_CHECKLIST.md) |
 
 ## 近期分日记录索引

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Mac: Pong's full 22H374 package (prelink + UFS root windows + userland boot args) on the zizhan UEFI.
 # The root image lives in a pinned file on Android /data (install_pinned.py prints the 4K block).
-# usage: [CPUS=8] [PROFILE=zizhan_ipados18_gpu] [DAILY=1] [ZIZHAN_MEM_PROFILE=baseline|tier1|tier2] ci_boot_ufs.sh NAME SHNGROOT_4K [extra kernel args...]
+# usage: [CPUS=8] [PROFILE=zizhan_ipados18_gpu] [DAILY=1] [ZIZHAN_MEM_PROFILE=tier1|baseline|tier2] ci_boot_ufs.sh NAME SHNGROOT_4K [extra kernel args...]
 set -euo pipefail
 SRC=${ZIZHAN_SRC:-$HOME/zizhan}
 export PATH=$SRC/venv/bin:/opt/homebrew/bin:$PATH
@@ -34,7 +34,7 @@ from zizhan_memory_profile import normalize_memory_profile
 
 src, art, out, blk, prof, klog = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
 raw_extra = sys.argv[7:]
-mem_profile_raw = os.environ.get("ZIZHAN_MEM_PROFILE", "baseline")
+mem_profile_raw = os.environ.get("ZIZHAN_MEM_PROFILE", "zizhan-tier1")
 cli_extra = []
 idx = 0
 while idx < len(raw_extra):
@@ -253,6 +253,8 @@ if mem_profile != "baseline":
                 "--artifact-dir", str(opt_loader.parent),
             ], check=True)
     cmd += ["--memory-profile", mem_profile, "--loader", str(opt_loader)]
+else:
+    cmd += ["--memory-profile", "baseline"]
 for tok in args:
     cmd += ["--kernel-arg", tok]
 if amp_ready and (audio_svc > 0 or audio_prm >= 29):

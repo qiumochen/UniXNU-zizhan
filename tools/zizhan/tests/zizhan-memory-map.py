@@ -545,18 +545,35 @@ class ZizhanMemoryMapTests(unittest.TestCase):
         )
 
     def test_baseline_default_adt_byte_identical_and_pong_json_untouched(self):
-        # Default encode_memory_profile_chosen must match configs/pong-memory-sm8475.json byte-for-byte
+        # Default None/'' must resolve to zizhan-tier1; explicit 'baseline' preserves configs/pong-memory-sm8475.json byte-for-byte
+        self.assertEqual(normalize_memory_profile(None), "zizhan-tier1")
+        self.assertEqual(normalize_memory_profile(""), "zizhan-tier1")
+        self.assertEqual(normalize_memory_profile("tier1"), "zizhan-tier1")
+        self.assertEqual(normalize_memory_profile("zizhan-tier1"), "zizhan-tier1")
+        self.assertEqual(normalize_memory_profile("baseline"), "baseline")
+        self.assertEqual(normalize_memory_profile("pong-baseline"), "baseline")
+        self.assertEqual(normalize_memory_profile("tier2"), "zizhan-tier2")
+        self.assertEqual(normalize_memory_profile("zizhan-tier2"), "zizhan-tier2")
+
         expected_pong_wire = b"".join(
             struct.pack("<QQ", int(b["base"], 0), int(b["size"], 0))
             for b in self.pong_cfg["allocatable"]
         )
-        self.assertEqual(encode_memory_profile_chosen(None, ROOT), [("pong-allocatable-ram", expected_pong_wire)])
         self.assertEqual(encode_memory_profile_chosen("baseline", ROOT), [("pong-allocatable-ram", expected_pong_wire)])
+        self.assertEqual(encode_memory_profile_chosen("pong-baseline", ROOT), [("pong-allocatable-ram", expected_pong_wire)])
         self.assertEqual(
             hashlib.sha256(expected_pong_wire).hexdigest(),
             "37bad08cd1cae0e5ba232836a38f5cf58bb962e41ca99de10bb3bcf1b07536b2",
         )
-        t1_chosen = dict(encode_memory_profile_chosen("zizhan-tier1", ROOT))
+        self.assertEqual(
+            encode_memory_profile_chosen(None, ROOT),
+            encode_memory_profile_chosen("zizhan-tier1", ROOT),
+        )
+        self.assertEqual(
+            encode_memory_profile_chosen("tier1", ROOT),
+            encode_memory_profile_chosen("zizhan-tier1", ROOT),
+        )
+        t1_chosen = dict(encode_memory_profile_chosen(None, ROOT))
         self.assertEqual(
             hashlib.sha256(t1_chosen["pong-allocatable-ram"]).hexdigest(),
             "a76ca0dc31660b60bbe47ed412ebf9950713935a1fe4b293efc7e99015b57d2d",
@@ -566,7 +583,9 @@ class ZizhanMemoryMapTests(unittest.TestCase):
             "e50e0bfb017200afb383bc7aedee6c3fe3e9a6941d8c899b80aece828011f644",
         )
 
-        # Run make-pong-adt-ipados18.py under deterministic randomness/clock with no flag vs --memory-profile baseline
+        # Run make-pong-adt-ipados18.py under deterministic randomness/clock:
+        #   - omitted flag (default) == 'tier1' == 'zizhan-tier1' (903951979831...)
+        #   - explicit '--memory-profile baseline' == legacy 9728 MiB ADT byte-for-byte (fe6533de8263...)
         with tempfile.TemporaryDirectory(prefix="zizhan-mem-adt-base-") as td:
             td_path = Path(td)
             manifest = td_path / "manifest.json"
@@ -613,39 +632,52 @@ class ZizhanMemoryMapTests(unittest.TestCase):
                 "--boot-manifest",
                 str(manifest),
             ]
-            subprocess.run([sys.executable, "-c", driver_code, *common, "--output", str(adt_default)], check=True)
+            # Explicit --memory-profile baseline must stay 100% byte-identical to the legacy 9728 MiB ADT
             subprocess.run(
                 [sys.executable, "-c", driver_code, *common, "--memory-profile", "baseline", "--output", str(adt_baseline)],
                 check=True,
             )
-            self.assertEqual(adt_default.read_bytes(), adt_baseline.read_bytes())
-            self.assertEqual(len(adt_default.read_bytes()), 14492)
+            self.assertEqual(len(adt_baseline.read_bytes()), 14492)
             self.assertEqual(
-                hashlib.sha256(adt_default.read_bytes()).hexdigest(),
+                hashlib.sha256(adt_baseline.read_bytes()).hexdigest(),
                 "fe6533de82636a74336a1148adf3f9c771d9bb5e229ab2fd3c8d48173e263e24",
             )
-            nodes_base = parse_adt(adt_default.read_bytes())
+            nodes_base = parse_adt(adt_baseline.read_bytes())
             self.assertNotIn("zizhan-memory-tier1", nodes_base["/chosen"])
             self.assertEqual(nodes_base["/chosen"]["pong-allocatable-ram"], expected_pong_wire)
-            audit_res = audit_adt(adt_default.read_bytes(), boot_manifest=manifest.read_bytes())
+            audit_res = audit_adt(adt_baseline.read_bytes(), boot_manifest=manifest.read_bytes())
             self.assertEqual(audit_res["status"], "PASS")
             self.assertNotIn("memory_profile", audit_res)
 
-            # Manifest mismatch (Tier 1 ADT requested against baseline manifest) must be refused by make-pong-adt-ipados18.py
+            # Manifest mismatch (default Tier 1 ADT requested against baseline manifest) must be refused
             bad_proc = subprocess.run(
-                [sys.executable, "-c", driver_code, *common, "--memory-profile", "tier1", "--output", str(adt_tier1)],
+                [sys.executable, "-c", driver_code, *common, "--output", str(adt_default)],
                 capture_output=True,
                 text=True,
             )
             self.assertNotEqual(bad_proc.returncode, 0)
             self.assertIn("memory profile disagrees", bad_proc.stderr)
 
-            # Now emit Tier 1 ADT via alias 'tier1' and canonical 'zizhan-tier1' with matching manifest_t1
+            # Now emit default (no flag), alias 'tier1' and canonical 'zizhan-tier1' ADTs with matching manifest_t1
             manifest_t1 = td_path / "manifest-t1.json"
             m_dict = json.loads(manifest.read_text())
             m_dict["memory_profile"] = "zizhan-tier1"
             manifest_t1.write_bytes(json.dumps(m_dict, sort_keys=True, separators=(",", ":")).encode() + b"\n")
             common_t1 = [*common[:-1], str(manifest_t1)]
+
+            # Baseline ADT against Tier 1 manifest must also be refused
+            bad_base_proc = subprocess.run(
+                [sys.executable, "-c", driver_code, *common_t1, "--memory-profile", "baseline", "--output", str(td_path / "bad-base.adt")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_base_proc.returncode, 0)
+            self.assertIn("memory profile disagrees", bad_base_proc.stderr)
+
+            subprocess.run(
+                [sys.executable, "-c", driver_code, *common_t1, "--output", str(adt_default)],
+                check=True,
+            )
             subprocess.run(
                 [sys.executable, "-c", driver_code, *common_t1, "--memory-profile", "tier1", "--output", str(adt_tier1)],
                 check=True,
@@ -664,10 +696,11 @@ class ZizhanMemoryMapTests(unittest.TestCase):
                 ],
                 check=True,
             )
+            self.assertEqual(adt_default.read_bytes(), adt_tier1.read_bytes())
             self.assertEqual(adt_tier1.read_bytes(), adt_tier1_canon.read_bytes())
-            self.assertEqual(len(adt_tier1.read_bytes()), 14392)
+            self.assertEqual(len(adt_default.read_bytes()), 14392)
             self.assertEqual(
-                hashlib.sha256(adt_tier1.read_bytes()).hexdigest(),
+                hashlib.sha256(adt_default.read_bytes()).hexdigest(),
                 "903951979831faa9927e62b6fef58340c6efbe22e8564fe4fc495d2c06632046",
             )
             nodes_t1 = parse_adt(adt_tier1.read_bytes())
@@ -756,16 +789,18 @@ class ZizhanMemoryMapTests(unittest.TestCase):
             normalize_memory_profile("unknown-tier")
 
     def test_bootimg_packager_stale_loader_rejection_and_ci_boot_ufs_contract(self):
-        # Verify ci_boot_ufs.sh preserves zizhan_mem_tier on cmdline and defaults ZIZHAN_MEM_PROFILE=baseline
+        # Verify ci_boot_ufs.sh preserves zizhan_mem_tier on cmdline, defaults ZIZHAN_MEM_PROFILE=zizhan-tier1,
+        # and forwards explicit --memory-profile baseline when requested
         ci_boot_txt = (ROOT / "tools/zizhan/mac/ci_boot_ufs.sh").read_text()
-        self.assertIn('"ZIZHAN_MEM_PROFILE", "baseline"', ci_boot_txt)
+        self.assertIn('"ZIZHAN_MEM_PROFILE", "zizhan-tier1"', ci_boot_txt)
+        self.assertIn('["--memory-profile", "baseline"]', ci_boot_txt)
         self.assertIn('"zizhan_mem_tier"', ci_boot_txt)
         self.assertIn("mac-build/darwinboot24-tier1/DarwinBoot24.efi", ci_boot_txt)
         self.assertIn("mac-build/darwinboot24-tier2/DarwinBoot24.efi", ci_boot_txt)
         self.assertIn("ZIZHAN_TIER2_LOADER", ci_boot_txt)
         self.assertIn("zizhan_mem_tier=2", ci_boot_txt)
 
-        # Verify build-ipados18-bootimg-local.py refuses a stale loader lacking zizhan-memory-tier1
+        # Verify build-ipados18-bootimg-local.py refuses a stale loader lacking zizhan-memory-tier1 by default
         with tempfile.TemporaryDirectory(prefix="zizhan-bootimg-tier1-") as td:
             td_path = Path(td)
             fake_kernel = td_path / "kernel.macho"
@@ -806,8 +841,6 @@ class ZizhanMemoryMapTests(unittest.TestCase):
                     str(template),
                     "--output-dir",
                     str(td_path / "out-stale"),
-                    "--memory-profile",
-                    "zizhan-tier1",
                     "--development-debug",
                 ],
                 capture_output=True,
@@ -845,7 +878,8 @@ class ZizhanMemoryMapTests(unittest.TestCase):
 
             if shutil.which("mformat") and shutil.which("mcopy"):
                 tier1_loader = old_tier1_loader
-                out_ok = td_path / "out-tier1"
+                # Default invocation (no --memory-profile flag) emits zizhan-tier1 with 0 extra cmdline bytes
+                out_ok = td_path / "out-default-tier1"
                 subprocess.run(
                     [
                         sys.executable,
@@ -860,8 +894,6 @@ class ZizhanMemoryMapTests(unittest.TestCase):
                         str(template),
                         "--output-dir",
                         str(out_ok),
-                        "--memory-profile",
-                        "zizhan-tier1",
                         "--development-debug",
                     ],
                     check=True,
@@ -869,6 +901,37 @@ class ZizhanMemoryMapTests(unittest.TestCase):
                 build_meta = json.loads((out_ok / "build.json").read_text())
                 self.assertEqual(build_meta["memory_profile"], "zizhan-tier1")
                 self.assertEqual(build_meta["adt_audit"]["memory_profile"], "zizhan-tier1")
+                toml_default = (out_ok / "stage/EFI/UniXNU/unixnu.toml").read_text()
+                self.assertIn('args = "keepsyms=1 cpus=1"\n', toml_default)
+                self.assertNotIn("zizhan_mem_tier", toml_default)
+
+                # Explicit --memory-profile baseline emits legacy 9728 MiB ADT without zizhan-memory-tier1
+                out_base_ok = td_path / "out-baseline"
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "scripts/build-ipados18-bootimg-local.py"),
+                        "--kernel",
+                        str(fake_kernel),
+                        "--result",
+                        str(fake_result),
+                        "--loader",
+                        str(stale_loader),
+                        "--template",
+                        str(template),
+                        "--output-dir",
+                        str(out_base_ok),
+                        "--memory-profile",
+                        "baseline",
+                        "--development-debug",
+                    ],
+                    check=True,
+                )
+                build_meta_base = json.loads((out_base_ok / "build.json").read_text())
+                self.assertNotIn("memory_profile", build_meta_base)
+                self.assertNotIn("memory_profile", build_meta_base["adt_audit"])
+                base_adt_nodes = parse_adt((out_base_ok / "stage/EFI/UniXNU/kernel.macho.adt").read_bytes())
+                self.assertNotIn("zizhan-memory-tier1", base_adt_nodes["/chosen"])
 
                 tier2_loader = td_path / "tier2-DarwinBoot24.efi"
                 tier2_loader.write_bytes(

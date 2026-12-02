@@ -5,7 +5,7 @@
 // threshold, IRQ, reset or firmware write, and no thermal service is
 // published; the 115 C reset monitor stays the last hardware protection.
 #pragma once
-#include "ZizhanThermalPolicy.h"
+#include "ZizhanThermalExtended.h"
 
 enum {
   ZizhanThermalSampleLogInit = 3u,
@@ -52,6 +52,9 @@ static inline int zizhan_thermal_should_log_sample(
 #include "ZizhanTsensCore.h"
 
 extern "C" struct vnode *rootvnode;
+extern "C" unsigned pong_thermal_domain_count(void);
+extern "C" int pong_battery_thermal_snapshot(ZizhanBatteryTempSnapshot *out);
+extern "C" int pong_battery_set_thermal_level(uint8_t level);
 // Defined in ArmDTPlatform.cpp. The CPU/GPU governors read them with a weak
 // declaration so a reduced kernel without this service still links.
 extern "C" volatile uint32_t pong_cpu_thermal_level;
@@ -65,7 +68,9 @@ namespace zizhan_thermal {
 static zizhan_tsens::Inputs inputs;
 static ZizhanThermalTuning tuning;
 static ZizhanThermalConfig policy;
+static ZizhanBatteryThermalConfig batt_policy;
 static ZizhanThermalState state;
+static ZizhanThermalExtState ext_state;
 static ZizhanThermalSample sample;
 static zizhan_tsens::Observation observation[ZizhanThermalBanks];
 static IOMemoryDescriptor *descriptor[ZizhanThermalBanks][2];
@@ -126,24 +131,32 @@ static void build_sample(uint64_t time_us) {
   memset(&sample, 0, sizeof sample);
   sample.time_us = time_us;
   for (unsigned b = 0; b < ZizhanThermalBanks; ++b) {
-    if (!map[b][0] || !map[b][1]) continue;
+    if (!map[b][0] || !map[b][1]) {
+      continue;
+    }
     const volatile uint8_t *s =
         reinterpret_cast<const volatile uint8_t *>(map[b][0]->getVirtualAddress());
     const volatile uint8_t *t =
         reinterpret_cast<const volatile uint8_t *>(map[b][1]->getVirtualAddress());
-    observation[b] = zizhan_tsens::observe([s, t](bool is_srot, uint32_t offset) -> uint32_t {
-      const volatile uint32_t *reg =
-          reinterpret_cast<const volatile uint32_t *>((is_srot ? s : t) + offset);
-      const uint32_t value = *reg;
-      __asm__ volatile("dmb oshld" ::: "memory");
-      return value;
-    });
+    observation[b] = zizhan_tsens::observe_bounded(
+        [s, t](bool is_srot, uint32_t offset) -> uint32_t {
+          const volatile uint32_t *reg =
+              reinterpret_cast<const volatile uint32_t *>((is_srot ? s : t) + offset);
+          const uint32_t value = *reg;
+          __asm__ volatile("dmb oshld" ::: "memory");
+          return value;
+        },
+        [](uint32_t us) { IODelay(us); });
     const zizhan_tsens::Observation &out = observation[b];
     if (out.state != zizhan_tsens::State::Pass &&
-        out.state != zizhan_tsens::State::Invalid) continue;
+        out.state != zizhan_tsens::State::Invalid) {
+      continue;
+    }
     sample.bank_valid[b] = 1;
     for (unsigned n = 0; n < ZizhanThermalSensors; ++n) {
-      if (out.sensors[n].state != zizhan_tsens::State::Pass) continue;
+      if (out.sensors[n].state != zizhan_tsens::State::Pass) {
+        continue;
+      }
       sample.valid_mask[b] |= (uint16_t)(1u << n);
       sample.temp_mc[b][n] = out.sensors[n].milli_celsius;
     }
@@ -275,14 +288,8 @@ static void log_summary(uint32_t samples, uint32_t stale, uint32_t incomplete,
 }
 
 static void worker(void *, wait_result_t) {
-  for (unsigned i = 0; i < 1200 && !__atomic_load_n(&rootvnode, __ATOMIC_ACQUIRE); ++i)
+  for (unsigned i = 0; i < 50 && !zizhan_thermal_boot_ready(pong_thermal_domain_count()); ++i) {
     IOSleep(100);
-  if (!__atomic_load_n(&rootvnode, __ATOMIC_ACQUIRE)) {
-    IOLog("ZIZHAN_THERMAL: SKIP root-timeout mode=%u\n", (unsigned)tuning.mode);
-    publish();
-    thread_terminate(current_thread());
-    thread_block(THREAD_CONTINUE_NULL);
-    return;
   }
   if (!map_banks()) {
     IOLog("ZIZHAN_THERMAL: SKIP map-failed mode=%u\n", (unsigned)tuning.mode);
@@ -291,7 +298,6 @@ static void worker(void *, wait_result_t) {
     thread_block(THREAD_CONTINUE_NULL);
     return;
   }
-  IOSleep(5000);
   // The load waits for the desktop and a cool complete sample (see ZIZHAN_THERMAL_LOAD_START_MC).
   bool load_pending = tuning.load_seconds != 0;
   uint64_t load_wait_from = 0;
@@ -302,16 +308,27 @@ static void worker(void *, wait_result_t) {
     const uint64_t now_us = uptime_us();
     build_sample(now_us);
     const uint8_t prev_cpu = state.cpu_level, prev_gpu = state.gpu_level;
-    const int status = zizhan_thermal_step(&policy, &state, &sample);
+    const uint8_t prev_chg = ext_state.effective_chg_level;
+    ZizhanBatteryTempSnapshot bsnap = {};
+    const ZizhanBatteryTempSnapshot *bsnap_ptr =
+        (pong_battery_thermal_snapshot(&bsnap) == 0) ? &bsnap : nullptr;
+    const int status = zizhan_thermal_ext_arbitrate(
+        &policy, &batt_policy, &ext_state, &sample, bsnap_ptr, now_us / 1000000ull);
     if (status == ZizhanThermalInvalid) {
       IOLog("ZIZHAN_THERMAL: FAIL policy-invalid mode=%u\n", (unsigned)tuning.mode);
       break;
     }
+    state = ext_state.soc;
+    state.cpu_level = ext_state.effective_cpu_level;
+    state.gpu_level = ext_state.effective_gpu_level;
     publish();
+    if (tuning.mode == 2 &&
+        (ext_state.effective_chg_level != prev_chg || ext_state.effective_chg_level > 0u)) {
+      (void)pong_battery_set_thermal_level(ext_state.effective_chg_level);
+    }
     int32_t cpu_max = INT32_MIN, gpu_max = INT32_MIN;
     int cpu_all = 0, cpu_any = 0, gpu_all = 0, gpu_any = 0;
-    zizhan_thermal_scan(&sample, (unsigned)ZizhanThermalCpuSensors, 1,
-                        &cpu_max, &cpu_all, &cpu_any);
+    zizhan_thermal_scan_cpu_ext(&sample, &cpu_max, &cpu_all, &cpu_any);
     zizhan_thermal_scan(&sample, (unsigned)ZizhanThermalGpuSensors, 0,
                         &gpu_max, &gpu_all, &gpu_any);
     const bool complete = sample.bank_valid[0] && sample.bank_valid[1] &&
@@ -420,7 +437,9 @@ static void start(IOService *provider) {
     policy.clamp_step = uint8_t(stepArg > 20 ? 20 : stepArg);
     policy.critical_margin_mc = 10000;   // therm-s1: one 1 s sample can rise 12 C under load; 5 C skipped every step
   }
+  batt_policy = zizhan_batt_thermal_default_config();
   zizhan_thermal_init(&state);
+  zizhan_thermal_ext_init(&ext_state);
   if (!zizhan_thermal_config_ok(&policy)) {
     IOLog("ZIZHAN_THERMAL: SKIP invalid-policy mode=%u\n", (unsigned)tuning.mode);
     return;

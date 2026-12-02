@@ -116,6 +116,7 @@ extern "C" uint64_t pong_cpu_idle_mach(unsigned int);
 extern "C" kern_return_t clear_wait(thread_t, wait_result_t);
 extern "C" void (*pong_touch_activity_hook)(void) __attribute__((weak));
 extern "C" int zizhan_display_power_state(void) __attribute__((weak));
+extern "C" unsigned pong_thermal_domain_count(void);
 extern "C" void pong_cpu_policy_on_touch(void);
 /* zizhan touch boost (docs/progress/2026-11-01-120hz-and-cadence.md section 8): bsd/dev/pong_fts.c counts every touch report, real
  * or pong_touch_synth. A gesture's first frames were computed at the idle clock while the load windows ramped (at most doubling
@@ -150,6 +151,7 @@ struct Domain {
  * row and stays unused). The earlier 1804800 / 2496000 were the Nothing Phone (2)'s lower clocks.
  * boot-args pong_cpu_cap0 / pong_cpu_cap4 / pong_cpu_cap7=<kHz> override a domain's cap (e.g. the old values for an A/B). */
 static Domain domains[]={{0,4,2016000},{4,3,2745600},{7,1,2995200}};
+static volatile uint32_t gLiveDomains;
 static Domain l3{0,0,0};
 static IOMemoryMap *pdmem_map;
 static IOLock *gPolicyLock;
@@ -328,7 +330,11 @@ static void worker(void *,wait_result_t)
          unsigned khz=0;
          if(PE_parse_boot_argn(names[i],&khz,sizeof khz) && khz>=300000 && khz<=domains[i].cap_khz){domains[i].cap_khz=khz;}
      }}
-    unsigned live=0;for(unsigned i=0;i<3;++i){live+=prepare(domains[i],i);}
+    unsigned live=0;
+    for(unsigned i=0;i<3;++i) {
+        live+=prepare(domains[i],i);
+    }
+    __atomic_store_n(&gLiveDomains,live,__ATOMIC_RELEASE);
     if(!live){IOLog("Pong CPU: EPSS skipped: no valid native LUT\n");stop();}
     unsigned l3Mode=3u,l3Fixed=0u,legacyPoll=0u;
     (void)PE_parse_boot_argn("pong_l3",&l3Mode,sizeof l3Mode);
@@ -581,6 +587,10 @@ static void start()
         IOLog("Pong CPU: optional EPSS worker unavailable %d\n",result);
     }
 }
+}
+extern "C" unsigned pong_thermal_domain_count(void)
+{
+    return __atomic_load_n(&PongCpuPolicy::gLiveDomains,__ATOMIC_ACQUIRE);
 }
 extern "C" void pong_cpu_policy_on_touch(void)
 {

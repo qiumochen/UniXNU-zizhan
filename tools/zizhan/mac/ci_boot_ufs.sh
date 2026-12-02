@@ -9,6 +9,7 @@ source $SRC/ci-env.sh
 export PONG_BOOT_TEMPLATE=$SRC/out/zizhan-uefi.img
 cd $SRC/UniXNU-zizhan
 NAME=${1:?name}; BLK=${2:?shngroot 4k block}; shift 2
+python3 scripts/zizhan_boot_guards.py check-name "$NAME"
 PROF=${PROFILE:-zizhan_ipados18_gpu}
 # The device default includes GPU + Wi-Fi. Reduced CI builds remain explicit.
 A=$(PROFILE=$PROF python3 -c "import json,os,pathlib;f=[p for p in pathlib.Path('out').rglob('PONG_FORMAT2_RESULT.json') if p.parent.name==os.environ['PROFILE']];assert len(f)==1,f;print(pathlib.Path(json.loads(f[0].read_text())['output'])/'kernel')")
@@ -28,6 +29,7 @@ python3 - "$SRC" "$A" "$OUT" "$BLK" "$PROF" "$KLOGARG" "$@" > "$OUT.log" 2>&1 <<
 import os, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path("scripts").resolve()))
+from zizhan_boot_guards import validate_unattended_args
 from zizhan_memory_profile import normalize_memory_profile
 
 src, art, out, blk, prof, klog = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
@@ -175,14 +177,12 @@ if os.environ.get("DEBUGD", "0") == "1" and xnu_uint_arg(args, "zizhan_debugd", 
     set_kv(args, "zizhan_debugd=1")
 
 if not attended and os.environ.get("ZIZHAN_ATTENDED_PACKAGE") != "1":
-    if (
-        xnu_uint_arg(args, "zizhan_audio_attended", 0) != 0
-        or xnu_uint_arg(args, "zizhan_user_present", 0) != 0
-        or xnu_uint_arg(args, "zizhan_pulse_dry", 1) == 0
-        or xnu_uint_arg(args, "zizhan_haptics_dry", 1) == 0
-        or any(canonical_key(x) in ("zizhan_tone_x", "zizhan_pulse_hold", "zizhan_tone_repeat") for x in args)
-    ):
-        raise SystemExit("Refusing audible speaker or live haptics flags without ZIZHAN_USER_PRESENT=yes or ATTENDED=1")
+    if xnu_uint_arg(args, "pong_autoreset", None) is None:
+        set_kv(args, "pong_autoreset=300")
+    try:
+        validate_unattended_args(args, attended=False)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
 
 # Keep DarwinBoot's <1024-byte command line for loader/early-XNU/kern.bootargs keys; move board zizhan_* and pong_inj
 # flags into /chosen zizhan-boot-args when XNU patch 0035 is present in the compiled kernel.

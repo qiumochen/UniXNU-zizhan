@@ -30,6 +30,8 @@ def main():
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)
+    subprocess.run([sys.executable, str(ROOT / "tools/zizhan/mac/check-infra-app-host.py")],
+                   check=True, timeout=120)
 
 
 if __name__ == "__main__":

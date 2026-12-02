@@ -44,6 +44,9 @@
 #include "zizhan-cllocation18.h"
 #include "zizhan-ipa-install18.h"
 #include "zizhan-debugd18.h"
+#define ZIZHAN_TZ_WAKE_UI18 1
+#include "zizhan-ui-proc-policy18.h"
+#include "zizhan-tz-wake18.h"
 
 static bool software_composition;
 static bool scanout_format;
@@ -4615,30 +4618,40 @@ static void zizhan_app_sandbox_image(const struct mach_header *header, intptr_t 
 
 static bool is_core_daemon_or_shell(const char *name)
 {
-    static const char *const kCore[]={
-        "SpringBoard","backboardd","Preferences","containermanagerd","containermanagerd_system",
-        "usermanagerd","lsd","installd","pkd","runningboardd","PosterBoard","Photos","weatherd"
-    };
-    for(unsigned i=0;i<sizeof(kCore)/sizeof(kCore[0]);i++)
-        if(!strcmp(name,kCore[i]))return true;
-    return false;
+    return zizhan_ui18_is_core_daemon_or_shell(name);
 }
 
 __attribute__((constructor)) static void pong_ui18_start(void)
 {
     const char *name=getprogname();
-    if(!name)return;
+    if(!name) {
+        return;
+    }
     if(geteuid()==0 && !boot_option("zizhan_inject_apps=0")) {
         uint32_t one=1;
         (void)sysctlbyname("kern.zizhan_inject_apps",NULL,NULL,&one,sizeof(one));
     }
     if(!strcmp(name,"weatherd")) {
-        if(boot_option("zizhan_net_diag=1")){app_network_start(name);app_weather_start();}
+        if(boot_option("zizhan_net_diag=1")) {
+            app_network_start(name);
+            app_weather_start();
+        }
         return;
     }
     if(!strcmp(name,"InputUI")) {
         zizhan_assistant_defaults();
         return;
+    }
+    photos_process=zizhan_ui18_is_photos_process(name);
+    if(photos_process) {
+        static dispatch_once_t photosOnce;
+        dispatch_once(&photosOnce, ^{
+            fprintf(stderr,"Pong UI18: Photos adapter loaded (%s)\n",name);
+            for(uint32_t i=0,n=_dyld_image_count();i<n;i++) {
+                photos_context_image(_dyld_get_image_header(i),_dyld_get_image_vmaddr_slide(i));
+            }
+            _dyld_register_func_for_add_image(photos_context_image);
+        });
     }
     if(!is_core_daemon_or_shell(name)) {
         (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
@@ -4649,28 +4662,26 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         _dyld_register_func_for_add_image(zizhan_cllocation_image);
         _dyld_register_func_for_add_image(zizhan_avcapture_image);
         _dyld_register_func_for_add_image(zizhan_app_sandbox_image);
-        if(boot_option("zizhan_app_diag=1"))app_diag_start(name);
+        if(boot_option("zizhan_app_diag=1")) {
+            app_diag_start(name);
+        }
         if(boot_option("zizhan_net_diag=1")) {
             app_network_start(name);
-            if(!strcmp(name,"Weather"))app_weather_start();
+            if(!strcmp(name,"Weather")) {
+                app_weather_start();
+            }
         }
         return;
     }
-    if(!strcmp(name,"SpringBoard") && boot_option("zizhan_app_diag=1"))app_diag_start(name);
+    if(!strcmp(name,"SpringBoard") && boot_option("zizhan_app_diag=1")) {
+        app_diag_start(name);
+    }
     if(strcmp(name,"backboardd")==0 && boot_option("pong_backlight_diag=1")) {
         struct sigaction action={0};action.sa_sigaction=backboard_fatal;
         action.sa_flags=SA_SIGINFO|SA_RESETHAND;sigemptyset(&action.sa_mask);
         (void)sigaction(SIGSEGV,&action,NULL);(void)sigaction(SIGBUS,&action,NULL);(void)sigaction(SIGABRT,&action,NULL);
     }
     phone_ui_process=!strcmp(name,"Preferences") || !strcmp(name,"SpringBoard");
-    photos_process=!strcmp(name,"Photos");
-    if(photos_process) {
-        fprintf(stderr,"Pong UI18: Photos adapter loaded\n");
-        for(uint32_t i=0,n=_dyld_image_count();i<n;i++)
-            photos_context_image(_dyld_get_image_header(i),_dyld_get_image_vmaddr_slide(i));
-        _dyld_register_func_for_add_image(photos_context_image);
-        return;
-    }
     gestalt_process=phone_ui_process || !strcmp(name,"backboardd");
     // Install the capability answer before status-provider +initialize can
     // cache it during the regular all-images callback below.
@@ -4735,6 +4746,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     if(strcmp(name,"SpringBoard")==0) {
         springboard_process=true;
         zizhan_assistant_defaults();
+        zizhan_sb_install_wake_clock_sync();
         if(zizhan_boot_uint_nonzero("zizhan_debugd=")) {
             static int zdbg_sb_tok;
             (void)notify_register_dispatch(ZIZHAN_DBG_DARWIN_NOTIFY,&zdbg_sb_tok,dispatch_get_main_queue(),^(int t){

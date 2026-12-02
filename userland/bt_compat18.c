@@ -32,6 +32,7 @@
 #include <stdarg.h>
 #include <errno.h>
 #include <stdlib.h>
+#include "zizhan-bt-virt-open18.h"
 
 CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
 
@@ -267,29 +268,29 @@ static ssize_t bt_read(int fd, void *buf, size_t n)
     }
     return r;
 }
+static ZizhanBtVirtState g_bt_virt = {-1, -1, -1};
+static int bt_tty_open_cb(int open_flags, void *ctx)
+{
+    (void)ctx;
+    return bt_tty_open(open_flags);
+}
 static int bt_virt_open(const char *path, int flags)
 {
-    static int write_fd = -1;
-    size_t n = strlen(BT_VIRT_NAME);
-    if (strncmp(path, BT_VIRT_NAME, n) != 0) {
+    int fd = zizhan_bt_virt_open_with(&g_bt_virt, BT_VIRT_NAME, path, flags, bt_tty_open_cb, NULL);
+    if (fd == -2) {
         return -2;
     }
-    int fd = -1;
-    if (strcmp(path + n, "-in") == 0) {
-        fd = bt_tty_open(O_WRONLY);
-        write_fd = fd;
-        bt_virt_tx_fd = fd;
-    } else if (strcmp(path + n, "-out") == 0) {
-        fd = bt_tty_open(O_RDONLY | (flags & O_NONBLOCK));
-        if (fd < 0 && write_fd >= 0) {
-            fd = dup(write_fd);   /* a second open was refused: share the description (flags are shared too) */
-        }
-        bt_virt_rx_fd = fd;
-    } else {
-        return -2;
-    }
+    bt_virt_tx_fd = g_bt_virt.tx_fd;
+    bt_virt_rx_fd = g_bt_virt.rx_fd;
     fprintf(stderr, "Zizhan BT: VIRT %s -> %s fd=%d\n", path, BT_TTY, fd);
     return fd;
+}
+static int bt_close(int fd)
+{
+    zizhan_bt_virt_note_close(&g_bt_virt, fd);
+    bt_virt_tx_fd = g_bt_virt.tx_fd;
+    bt_virt_rx_fd = g_bt_virt.rx_fd;
+    return close(fd);
 }
 static int bt_open(const char *path, int flags, ...)
 {
@@ -631,6 +632,7 @@ __attribute__((used)) static const struct {
     {(const void *)bt_stat, (const void *)stat},
     {(const void *)bt_fopen, (const void *)fopen},
     {(const void *)bt_open, (const void *)open},
+    {(const void *)bt_close, (const void *)close},
     {(const void *)bt_exit, (const void *)exit},
     {(const void *)bt_write, (const void *)write},
     {(const void *)bt_read, (const void *)read},

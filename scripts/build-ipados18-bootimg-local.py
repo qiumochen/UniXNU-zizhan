@@ -16,6 +16,7 @@ import sys
 import zlib
 
 from pong_adt_contract import audit_adt, require_cpu_clusters
+from zizhan_boot_guards import validate_boot_args_bounds, validate_output_dir
 from zizhan_memory_profile import normalize_memory_profile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -105,7 +106,10 @@ def main():
             raise ValueError('Root-matched APFS boot lacks the pinned 22H374 dependency-closure attestation')
         if not closure <= components:
             raise ValueError('Prelinked APFS dependency attestation exceeds component list')
-    out = args.output_dir.resolve()
+    try:
+        out = validate_output_dir(args.output_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
     out.mkdir(parents=True, exist_ok=True)
     boot = out / 'pong-xnu-initial.img'
     if boot.exists():
@@ -136,6 +140,10 @@ def main():
     boot_args += ''.join(' ' + value for value in values)
     if len(boot_args.encode('utf-8')) >= 1024:
         parser.error('DarwinBoot24 requires fewer than 1024 UTF-8 command-line bytes; no boot image emitted')
+    try:
+        validate_boot_args_bounds(boot_args, args.chosen_blob)
+    except ValueError as exc:
+        parser.error(str(exc))
     manifest_dict = {
         'format': 'pong-development-boot-manifest-v1',
         'apple_personalization': False,

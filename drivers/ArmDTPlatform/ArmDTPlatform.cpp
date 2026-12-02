@@ -67,6 +67,8 @@ void zizhan_standby_rpmh_sleep(int) {}
 void zizhan_mpss_set_system_sleep(int) {}
 int pong_battery_request_refresh(int) { return -1; }
 int pong_battery_gauge_snapshot(int32_t *, int32_t *, int32_t *, uint32_t *) { return -1; }
+int pong_battery_thermal_snapshot(ZizhanBatteryTempSnapshot *) { return -1; }
+int pong_battery_set_thermal_level(uint8_t) { return -1; }
 int zizhan_audio_sleep_busy(void) { return 0; }
 int zizhan_cam_sleep_busy(void) { return 0; }
 int zizhan_vpu_sleep_busy(void) { return 0; }

@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Deterministic host unit tests for tools/zizhan/mac/zizhan-klog-doctor.py."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[3]
+DOCTOR = REPO / "tools/zizhan/mac/zizhan-klog-doctor.py"
+
+
+def build_synthetic_klog(
+    *,
+    include_banner: bool = True,
+    boot_args: str = "serial=3 pong_autoreset=270 zizhan_vpu_service=1 zizhan_vpu_vt=1 epoch=1700000001",
+    fence_avg_us: int = 81,
+    fence_max_us: int = 7906,
+    fence_timeouts: int = 0,
+    live_submitted: int = 798,
+    live_retired: int = 798,
+    snap_completed: int = 798,
+    asleep_ms: int = 233894,
+    cpu_off_fail: int = 0,
+    h264_fps: float = 183.5,
+    hevc_fps: float = 191.2,
+    zc_frames: int = 80,
+    extra_lines: list[str] | None = None,
+) -> bytes:
+    console_lines: list[str] = []
+    if include_banner:
+        builder = "builder" + ":ios-obj/DEVELOPMENT_ARM64_PONG"
+        console_lines.extend(
+            [
+                f"Darwin Kernel Version 24.6.0: Mon Dec 01 12:00:00 CST 2026; root:xnu-11215/{builder}",
+                f"boot-args = {boot_args}",
+                "Pong RAM: 4 owned banks, 9728 MiB managed before kernel reservations, 4 KiB pages",
+                "ArmCpu: start boot CPU",
+                "ArmCpu: boot CPU running with GICv3/CNTV, now=0x19f1a9d4 freq=0x124f800",
+                *(f"ArmCpu: CPU {i} first boot completed" for i in range(1, 8)),
+                "PONG DBUF: panel pool 0x90000000 (128 MiB): 8 buffers, 4/4 canvas slots",
+                "Pong init: writable Data ready, created=4 seed-errors=0",
+                "Pong init: exec original /sbin/launchd.ios",
+                "launchd[1]: setting launch watchdog timeout to 0 secs from overlay",
+                "Pong iPadOS18 adapter: backboardd (22H374)",
+                "Pong iPadOS18 adapter: SpringBoard (22H374)",
+                "PONG_AUTORESET: SpringBoard up at 16s; resetting 270s later",
+            ]
+        )
+    console_lines.extend(
+        [
+            "MiniIOMobileFramebuffer: 598 frames in 5002 ms",
+            "MiniIOMobileFramebuffer: 600 frames in 5000 ms",
+            "PONG GPU DCVS: busy 18%, level 11 (305 MHz), % of 10 s at levels 3/6/9/11/13: 0/0/10/70/20, 12 changes, 0 failed, boosts touch 2 wake 1",
+            "PONG GPU DCVS: busy 22%, level 9 (400 MHz), % of 10 s at levels 3/6/9/11/13: 0/5/25/55/15, 18 changes, 0 failed, boosts touch 3 wake 1",
+            "Pong CPU: load 30s busy% 8 7 6 5 12 10 9 4 clock 1056/1651/2016 MHz",
+            "PongWifi: runtime state=4 scans=1 BSS=6 frames=420 MSI=512 receiver=1 dma-mib=8",
+            "PongWifi: MHI dev_state 2 pm 0x4 M0 14 M2 9 M3 2 dev_wake 0 pending 0 wake_set 1",
+            "wifi: keys installed unicast+group (tx acked 180, not acked 0, dropped 0)",
+            "wifi-net: in arp 4 ip4 310 dhcp 2",
+            "Pong WiFi18: HTTPS test PASS status=200 bytes=1256 error=0",
+            "PongBattery: 78% 4100mV -420mA temp 2850 flags 0x10 usb 0 in 0mV 0mA",
+            "ZIZHAN_DISPLAY_POWER: PASS target=off",
+            "PongBattery: 78% 4095mV -260mA temp 2840 flags 0x10 usb 0 in 0mV 0mA",
+            "PongBattery: 78% 4094mV -62mA temp 2820 flags 0x10 usb 0 in 0mV 0mA",
+            "PongBattery: 78% 4094mV -60mA temp 2810 flags 0x10 usb 0 in 0mV 0mA",
+            "PongBattery: 78% 4094mV -58mA temp 2800 flags 0x10 usb 0 in 0mV 0mA",
+            "ZIZHAN_SLEEP_BATT: window=1 deep_sleep_ma=34 deep_sleep_mw=139",
+            "ZIZHAN_THERMAL: summary max_cpu=44200 max_gpu=41800 cap=0/0",
+            f"ZIZHAN_SLEEP: WOKE source=RTC intid=212 asleep_ms={asleep_ms} entries=6 ticks=12 wdt_pings=8 spurious=0 masked=0 cpu_off_fail={cpu_off_fail}",
+            "ZIZHAN_CPU_OFFLINE: display off -> exit cpus 1:0 2:0 3:0 4:0 5:0 6:0 7:0 offline_mask=0xfe in 19 ms",
+            "ZIZHAN_CPU_OFFLINE: display on -> start cpus 1:0 2:0 3:0 4:0 5:0 6:0 7:0 offline_mask=0x0 in 14 ms",
+            "ZIZHAN_VPU_SERVICE: PM_OFF ons=3 offs=3 auto=2 sleep=0 pas_x0=0 fsr=0x0 q=0",
+            f"ZIZHAN_VT_BENCH18: H264_1080P_DONE frames=40 p50_us=5120 p90_us=6200 fps={h264_fps}",
+            f"ZIZHAN_VT_BENCH18: HEVC_1080P_DONE frames=40 p50_us=4980 p90_us=5890 fps={hevc_fps}",
+            f"ZIZHAN_VT_BENCH18: PASS zc_frames={zc_frames} bounce_frames=0 ons=3 offs=3 auto_offs=2 pas_x0=0 quarantine=0",
+            "memorystatus: process Demo[210] exceeded mem limit: ActiveSoft 12 MB (non-fatal)",
+        ]
+    )
+    if extra_lines:
+        console_lines.extend(extra_lines)
+
+    diag_lines = [
+        f"PONG ZC deadline: frames {live_submitted} in-place {live_submitted}, fence wait avg {fence_avg_us} max {fence_max_us} us (timeouts {fence_timeouts}, mode 1 saved {live_submitted}), latch wait avg 12 max 450 us (timeouts 0)",
+        f"PONG FENCE at the deadline: waits 2100 timeouts 1873, wait snapshot submitted {live_submitted} completed {snap_completed}",
+        "PONG FENCE timeouts by requested wait at the deadline: none 1873, <=1 ms 0, <=20 ms 0, longer 0",
+        f"PONG FENCE live at the deadline: observed=1 submitted={live_submitted} retired={live_retired}",
+    ]
+    console_blob = ("\n".join(console_lines) + "\n").encode("utf-8")
+    diag_blob = ("\n".join(diag_lines) + "\n").encode("utf-8")
+
+    return (
+        b"XNULOG v1 (zizhan klog: reason 1, flush 2)\n"
+        + f"===== CONSOLE @85200000 sig=5a4c4f47 start=0 size={len(console_blob):x} =====\n".encode("ascii")
+        + console_blob
+        + f"===== DIAG @85400000 sig=5a4c4f47 start=0 size={len(diag_blob):x} =====\n".encode("ascii")
+        + diag_blob
+    )
+
+
+class KlogDoctorHostTests(unittest.TestCase):
+    def _run_doctor(self, args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(DOCTOR), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+        )
+
+    def test_healthy_gateb5_klog(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-test-") as td:
+            td_p = Path(td)
+            klog_p = td_p / "healthy.txt"
+            json_p = td_p / "healthy.json"
+            md_p = td_p / "healthy.md"
+            klog_p.write_bytes(build_synthetic_klog())
+
+            res = self._run_doctor([str(klog_p), "--json", str(json_p), "--md", str(md_p), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(json_p.read_text(encoding="utf-8"))
+            self.assertEqual(doc["overall_verdict"], "PASS")
+            self.assertEqual(doc["redlines"]["verdict"], "PASS")
+            self.assertEqual(doc["redlines"]["total_redline_hits"], 0)
+            self.assertEqual(doc["redlines"]["non_fatal_soft_watermarks"], 1)
+            self.assertEqual(doc["boot_milestones"]["managed_ram_mib"], 9728)
+            self.assertEqual(doc["boot_milestones"]["cpus_online_observed"], 8)
+            self.assertEqual(doc["boot_milestones"]["springboard_up_s"], 16)
+            self.assertFalse(doc["boot_milestones"]["ring_wrapped"])
+            self.assertEqual(doc["gpu_fence"]["zc"]["fence_wait_avg_us"], 81)
+            self.assertEqual(doc["gpu_fence"]["zero_wait_poll_timeouts"], 1873)
+            self.assertEqual(doc["gpu_fence"]["real_wait_timeouts"], 0)
+            self.assertTrue(doc["gpu_fence"]["live_cp"]["all_retired"])
+            self.assertEqual(doc["sleep"]["asleep_ms_total"], 233894)
+            self.assertEqual(doc["vpu"]["vt_verdict"], "PASS")
+            self.assertEqual(doc["vpu"]["zc_frames"], 80)
+            self.assertAlmostEqual(doc["vpu"]["h264_1080p_fps"], 183.5)
+            self.assertIn("`PASS`", md_p.read_text(encoding="utf-8"))
+
+    def test_ring_wrapped_klog(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-wrap-") as td:
+            td_p = Path(td)
+            klog_p = td_p / "wrapped.txt"
+            json_p = td_p / "wrapped.json"
+            klog_p.write_bytes(build_synthetic_klog(include_banner=False))
+            res = self._run_doctor([str(klog_p), "--json", str(json_p), "--quiet"])
+            self.assertEqual(res.returncode, 0)
+            doc = json.loads(json_p.read_text(encoding="utf-8"))
+            self.assertTrue(doc["boot_milestones"]["ring_wrapped"])
+            self.assertEqual(
+                doc["boot_milestones"]["stages"]["xnu_banner"]["status"],
+                "UNKNOWN_RING_WRAPPED",
+            )
+            self.assertEqual(
+                doc["boot_milestones"]["stages"]["first_frame_window"]["status"],
+                "OBSERVED",
+            )
+
+    def test_stale_wait_snapshot_vs_live_cp(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-cp-") as td:
+            td_p = Path(td)
+            klog_p = td_p / "stale-snap.txt"
+            json_p = td_p / "stale-snap.json"
+            klog_p.write_bytes(build_synthetic_klog(live_submitted=763, live_retired=763, snap_completed=762))
+            res = self._run_doctor([str(klog_p), "--json", str(json_p), "--quiet"])
+            self.assertEqual(res.returncode, 0)
+            doc = json.loads(json_p.read_text(encoding="utf-8"))
+            self.assertEqual(doc["gpu_fence"]["wait_snapshot"]["snapshot_completed"], 762)
+            self.assertTrue(doc["gpu_fence"]["live_cp"]["all_retired"])
+            self.assertEqual(doc["overall_verdict"], "PASS")
+
+    def test_all_8_redlines_and_allow_jetsam_proc(self) -> None:
+        injections = {
+            "panic": "panic(cpu 2 caller 0xfffffe0012345678): Kernel trap",
+            "serror": "Asynchronous SError interrupt on CPU0",
+            "data_abort": "Kernel data abort: synchronous exception ESR=0x96000004",
+            "vmfault": "PongAdreno: VMFAULT iova=0x100400000",
+            "smmu_fault": "ZIZHAN_VPU_SERVICE: PM_OFF ons=1 offs=1 auto=0 sleep=0 pas_x0=0 fsr=0x402 q=1",
+            "irq_storm": "PCIe0 SPI140 empty-IRQ storm persisted",
+            "jetsam": "memorystatus: killing_specific_process pid 412 [BadApp] JETSAM_REASON_MEMORY_PERPROCESSLIMIT",
+            "watchdog": "Spinlock timeout after 10000000 ticks",
+        }
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-rl-") as td:
+            td_p = Path(td)
+            for cat, line in injections.items():
+                kp = td_p / f"rl-{cat}.txt"
+                jp = td_p / f"rl-{cat}.json"
+                kp.write_bytes(build_synthetic_klog(extra_lines=[line]))
+                res = self._run_doctor([str(kp), "--json", str(jp), "--quiet"])
+                self.assertEqual(res.returncode, 1, f"expected rc=1 for redline {cat}")
+                doc = json.loads(jp.read_text(encoding="utf-8"))
+                self.assertEqual(doc["overall_verdict"], "FAIL")
+                self.assertGreaterEqual(doc["redlines"]["categories"][cat]["count"], 1)
+
+            # Controlled negative-test process exempted with --allow-jetsam-proc
+            neg_p = td_p / "neg-jetsam.txt"
+            neg_j = td_p / "neg-jetsam.json"
+            neg_p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "memorystatus: killing_specific_process pid 555 [vt_stress_neg] JETSAM_REASON_MEMORY_PERPROCESSLIMIT"
+                    ]
+                )
+            )
+            res_ok = self._run_doctor(
+                [str(neg_p), "--allow-jetsam-proc", "vt_stress_neg", "--json", str(neg_j), "--quiet"]
+            )
+            self.assertEqual(res_ok.returncode, 0)
+
+    def test_ab_single_variable_and_multi_variable_regression(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-ab-") as td:
+            td_p = Path(td)
+            base_p = td_p / "base.txt"
+            cand_good = td_p / "cand-good.txt"
+            cand_bad = td_p / "cand-bad.txt"
+            ab_good_j = td_p / "ab-good.json"
+            ab_bad_j = td_p / "ab-bad.json"
+
+            base_p.write_bytes(
+                build_synthetic_klog(
+                    boot_args="serial=3 pong_autoreset=270 zizhan_vpu_vt=0 epoch=100",
+                    fence_avg_us=185,
+                    h264_fps=36.1,
+                )
+            )
+            cand_good.write_bytes(
+                build_synthetic_klog(
+                    boot_args="serial=3 pong_autoreset=270 zizhan_vpu_vt=1 epoch=200",
+                    fence_avg_us=68,
+                    h264_fps=183.5,
+                )
+            )
+            r_good = self._run_doctor(
+                ["--baseline", str(base_p), "--candidate", str(cand_good), "--json", str(ab_good_j), "--strict", "--quiet"]
+            )
+            self.assertEqual(r_good.returncode, 0)
+            ab_good = json.loads(ab_good_j.read_text(encoding="utf-8"))
+            self.assertEqual(ab_good["control_hygiene"], "SINGLE_VARIABLE")
+            by_id = {m["id"]: m["status"] for m in ab_good["metrics_diff"]}
+            self.assertEqual(by_id["fence_wait_avg_us"], "IMPROVED")
+            self.assertEqual(by_id["vpu_h264_1080p_fps"], "IMPROVED")
+
+            cand_bad.write_bytes(
+                build_synthetic_klog(
+                    boot_args="serial=3 pong_autoreset=270 zizhan_vpu_vt=1 a=1 b=2 epoch=300",
+                    asleep_ms=120000,
+                    extra_lines=["PongWifi: owned SMMU fault=0x40000002"],
+                )
+            )
+            r_bad = self._run_doctor(
+                ["--baseline", str(base_p), "--candidate", str(cand_bad), "--json", str(ab_bad_j), "--strict", "--quiet"]
+            )
+            self.assertEqual(r_bad.returncode, 1)
+            ab_bad = json.loads(ab_bad_j.read_text(encoding="utf-8"))
+            self.assertEqual(ab_bad["control_hygiene"], "MULTI_VARIABLE_WARNING")
+            self.assertIn("asleep_ms_total", ab_bad["regressed_metrics"])
+            self.assertIn("smmu_fault", ab_bad["blocker_regressions"])
+
+    def test_empty_log_and_privacy_scrubbing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-priv-") as td:
+            td_p = Path(td)
+            empty_p = td_p / "empty.txt"
+            empty_p.write_bytes(b"")
+            r_empty = self._run_doctor([str(empty_p), "--quiet"])
+            self.assertEqual(r_empty.returncode, 1)
+
+            fake_ip = ".".join(("192", "168", "31", "88"))
+            fake_home = chr(47) + "Users" + chr(47) + "alice"
+            fake_tok = "tok_secret_987654321"
+            dirty_p = td_p / "dirty.txt"
+            dirty_j = td_p / "dirty.json"
+            dirty_p.write_bytes(
+                build_synthetic_klog(
+                    boot_args=f"serial=3 host_path={fake_home}/work ip={fake_ip} tok={fake_tok}"
+                )
+            )
+            r_dirty = self._run_doctor(
+                [str(dirty_p), "--json", str(dirty_j), "--quiet"],
+                env_extra={"ZIZHAN_DBG_TOKEN": fake_tok},
+            )
+            self.assertEqual(r_dirty.returncode, 0)
+            out_txt = dirty_j.read_text(encoding="utf-8")
+            self.assertNotIn(fake_ip, out_txt)
+            self.assertNotIn(fake_home, out_txt)
+            self.assertNotIn(fake_tok, out_txt)
+            self.assertIn("<LAN_IP>", out_txt)
+            self.assertIn("<REDACTED_TOKEN>", out_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Zero-daemon portable telemetry snapshotter for MIX Fold 2 (zizhan) over `:8089`.
+
+Pure Python 3 standard library, host-only, zero kernel or userland modifications.
+
+Combines existing read-only `:8089` endpoints (`GET /api/status`, whitelisted `GET /api/sysctl`,
+and `GET /api/klog` for `zone=0` console + `zone=1` diag/pmsg) with in-memory `zizhan-klog-doctor`
+and `zizhan-crash-triage` analysis into a scrubbed `snapshot.json` + `snapshot.md` bundle.
+Supports `--dry-run` (zero network rehearsal) and `--mock-dir` (offline directory replay).
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import getpass
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import time
+from typing import Any, Sequence
+import urllib.error
+import urllib.parse
+import urllib.request
+
+REPO = Path(__file__).resolve().parents[3]
+DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO.parent)))
+MAC_DIR = Path(__file__).resolve().parent
+SCHEMA = "zizhan-telemetry-snap-v1"
+
+TELEMETRY_SYSCTL_OIDS: tuple[str, ...] = (
+    "hw.memsize",
+    "hw.ncpu",
+    "hw.product",
+    "hw.pagesize",
+    "kern.osversion",
+    "kern.boottime",
+    "kern.bootargs",
+    "kern.zizhan_inject_apps",
+    "kern.zizhan_cam_ctrl",
+    "vm.pages",
+    "vm.page_free_count",
+    "vm.page_speculative_count",
+    "vm.page_pageable_internal_count",
+    "vm.compressor_bytes_used",
+    "vm.memory_pressure",
+)
+
+PRIVATE_IPV4_RE = re.compile(
+    r"(?<![\d.])(?:10(?:\.\d{1,3}){3}"
+    r"|192" + r"\.168(?:\.\d{1,3}){2}"
+    r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?![\d.])"
+)
+HOST_HOME_PATH_RE = re.compile(
+    chr(47) + r"(?:Users|home)" + chr(47) + r"[^/\s\"':]+"
+)
+BUILDER_TAG_RE = re.compile(r";\s*[A-Za-z0-9._-]+:ios-obj/")
+
+
+def _load_sibling_module(module_name: str, filename: str) -> Any:
+    mod_path = MAC_DIR / filename
+    spec = importlib.util.spec_from_file_location(module_name, mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load sibling module {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def sanitize_label(label: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", label.strip()).strip("-")
+    return cleaned or "snap"
+
+
+def load_secrets(token_file: str | None, src: Path) -> tuple[str, list[str]]:
+    secrets: list[str] = []
+    env_tok = os.environ.get("ZIZHAN_DBG_TOKEN", "").strip()
+    if env_tok:
+        secrets.append(env_tok)
+    file_tok = ""
+    cand = Path(token_file) if token_file else (src / "work/.zizhan-dbg-token")
+    try:
+        if cand.is_file():
+            file_tok = cand.read_text(encoding="utf-8", errors="ignore").strip()
+            if file_tok:
+                secrets.append(file_tok)
+    except OSError:
+        pass
+    active_token = env_tok or file_tok
+    dedup = [s for s in dict.fromkeys(secrets) if len(s) >= 4]
+    return active_token, dedup
+
+
+def scrub_text(text: str, src: Path, secrets: Sequence[str] = ()) -> str:
+    out = text
+    for sec in secrets:
+        if sec and len(sec) >= 4:
+            out = out.replace(sec, "<REDACTED_TOKEN>")
+    repo_s = str(REPO)
+    src_s = str(src)
+    if repo_s:
+        out = out.replace(repo_s, "$REPO")
+    if src_s:
+        out = out.replace(src_s, "$ZIZHAN_SRC")
+    home_s = str(Path.home())
+    if home_s and home_s != "/":
+        out = out.replace(home_s, "$HOME")
+
+    out = HOST_HOME_PATH_RE.sub("$HOME", out)
+    out = BUILDER_TAG_RE.sub("; <BUILDER>:ios-obj/", out)
+    try:
+        cur_user = getpass.getuser().strip()
+    except Exception:
+        cur_user = ""
+    if cur_user and len(cur_user) >= 2 and cur_user not in ("root", "runner", "ubuntu"):
+        out = re.sub(rf"\b{re.escape(cur_user)}\b", "<USER>", out)
+
+    out = PRIVATE_IPV4_RE.sub("<LAN_IP>", out)
+    return out
+
+
+class DebugdHttpClient:
+    """Short-lived `Connection: close` HTTP client for `:8089`."""
+
+    def __init__(self, host: str, port: int, token: str, timeout: float):
+        if ":" in host and not host.startswith("["):
+            h_part, p_part = host.rsplit(":", 1)
+            if p_part.isdigit():
+                host, port = h_part, int(p_part)
+        self.host = host
+        self.port = port
+        self.base = f"http://{host}:{port}"
+        self.token = token
+        self.timeout = timeout
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        url = self.base + path
+        if params:
+            q = {k: str(v) for k, v in params.items() if v is not None}
+            if q:
+                url += "?" + urllib.parse.urlencode(q)
+        headers = {"Connection": "close"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(url, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return int(resp.status), hdrs, body
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read()
+            hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            return int(exc.code), hdrs, err_body
+
+
+def _fetch_klog_tail(
+    client: DebugdHttpClient,
+    zone: int,
+    known_total: int | None,
+    tail_bytes: int,
+) -> tuple[bytes, int]:
+    """Fetch up to `tail_bytes` from `/api/klog` in 64 KiB chunks."""
+    if tail_bytes <= 0:
+        return b"", 0
+    if known_total is None:
+        st_code, hdrs0, raw0 = client.request("GET", "/api/klog", {"zone": zone, "since": 0, "max": 1})
+        if st_code != 200:
+            raise RuntimeError(f"HTTP {st_code} probing klog zone={zone}")
+        known_total = int(hdrs0.get("x-zizhan-total-seq", "0") or 0)
+
+    since = max(0, known_total - tail_bytes)
+    buf = bytearray()
+    dropped = 0
+    loops = 0
+    max_loops = max(4, (tail_bytes // 65536) + 4)
+    while loops < max_loops:
+        loops += 1
+        code, hdrs, chunk = client.request(
+            "GET", "/api/klog", {"zone": zone, "since": since, "max": 65536}
+        )
+        if code != 200:
+            raise RuntimeError(f"HTTP {code} reading klog zone={zone} since={since}")
+        if hdrs.get("x-zizhan-dropped") == "1":
+            dropped += 1
+        buf.extend(chunk)
+        next_seq = int(hdrs.get("x-zizhan-next-seq", str(since + len(chunk))) or 0)
+        total_seq = int(hdrs.get("x-zizhan-total-seq", str(next_seq)) or 0)
+        if next_seq <= since or next_seq >= total_seq or len(buf) >= tail_bytes + 65536:
+            break
+        since = next_seq
+    return bytes(buf), dropped
+
+
+def _parse_numeric_sysctl(val: Any) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    s = str(val).strip()
+    m = re.match(r"^(-?\d+)", s)
+    return int(m.group(1)) if m else None
+
+
+def _derive_vm_summary(sysctls: dict[str, Any], klog_text: str) -> dict[str, Any]:
+    page_size = _parse_numeric_sysctl(sysctls.get("hw.pagesize")) or 4096
+    memsize = _parse_numeric_sysctl(sysctls.get("hw.memsize"))
+    free_pages = _parse_numeric_sysctl(sysctls.get("vm.page_free_count"))
+    spec_pages = _parse_numeric_sysctl(sysctls.get("vm.page_speculative_count")) or 0
+    comp_bytes = _parse_numeric_sysctl(sysctls.get("vm.compressor_bytes_used"))
+    pressure = _parse_numeric_sysctl(sysctls.get("vm.memory_pressure"))
+
+    watermarks: list[str] = []
+    for ln in klog_text.splitlines():
+        if "exceeded mem limit:" in ln or "JETSAM_REASON_" in ln or "crossed memory high watermark" in ln:
+            watermarks.append(ln.strip()[:200])
+
+    return {
+        "page_size_bytes": page_size,
+        "hw_memsize_mib": round(memsize / (1024.0 * 1024.0), 1) if memsize else None,
+        "free_plus_spec_mib": (
+            round(((free_pages + spec_pages) * page_size) / (1024.0 * 1024.0), 1)
+            if free_pages is not None
+            else None
+        ),
+        "compressor_used_mib": round(comp_bytes / (1024.0 * 1024.0), 1) if comp_bytes is not None else None,
+        "memory_pressure": pressure,
+        "recent_watermark_events": watermarks[-8:],
+    }
+
+
+def _combine_xnulog(console_bytes: bytes, pmsg_bytes: bytes) -> bytes:
+    if console_bytes.startswith(b"XNULOG v1"):
+        return console_bytes
+    parts = [
+        b"XNULOG v1 (zizhan klog: reason 5, flush 1)\n",
+        f"===== CONSOLE @85200000 sig=5a4c4f47 start=0 size={len(console_bytes):x} =====\n".encode("ascii"),
+        console_bytes,
+    ]
+    if pmsg_bytes:
+        if not console_bytes.endswith(b"\n"):
+            parts.append(b"\n")
+        parts.append(
+            f"===== DIAG @85400000 sig=5a4c4f47 start=0 size={len(pmsg_bytes):x} =====\n".encode("ascii")
+        )
+        parts.append(pmsg_bytes)
+    return b"".join(parts)
+
+
+def collect_snapshot(
+    out_dir: Path,
+    label: str,
+    src: Path,
+    host: str = "",
+    port: int = 8089,
+    token_file: str | None = None,
+    timeout: float = 5.0,
+    tail_console: int = 131072,
+    tail_pmsg: int = 65536,
+    keepalive: bool = False,
+    dry_run: bool = False,
+    mock_dir: Path | None = None,
+    dsc_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Execute the 4-step telemetry collection and run doctor + crash-triage in memory."""
+    out_resolved = out_dir.resolve()
+    repo_resolved = REPO.resolve()
+    if out_resolved == repo_resolved or repo_resolved in out_resolved.parents:
+        raise SystemExit("SECURITY_ERROR: Telemetry outputs must stay outside the git repository")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    token, secrets = load_secrets(token_file, src)
+    t_start = time.monotonic()
+    captured_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+    steps: list[dict[str, Any]] = []
+    status_obj: dict[str, Any] = {}
+    sysctls_obj: dict[str, Any] = {}
+    absent_oids: list[str] = []
+    console_bytes = b""
+    pmsg_bytes = b""
+
+    if dry_run:
+        for step_id, desc in (
+            ("status", "GET /api/status"),
+            ("sysctl", f"GET /api/sysctl ({len(TELEMETRY_SYSCTL_OIDS)} whitelisted OIDs)"),
+            ("klog_console", f"GET /api/klog?zone=0 (tail={tail_console} B)"),
+            ("klog_pmsg", f"GET /api/klog?zone=1 (tail={tail_pmsg} B)"),
+        ):
+            steps.append({"step": step_id, "status": "SKIP", "detail": f"dry-run: {desc}", "duration_ms": 0.0})
+        doc = {
+            "schema": SCHEMA,
+            "label": label,
+            "mode": "dry_run",
+            "captured_at": captured_at,
+            "overall_status": "SKIP",
+            "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+            "steps": steps,
+            "device_status": None,
+            "sysctls": {},
+            "absent_sysctl_oids": [],
+            "vm_summary": None,
+            "doctor_summary": None,
+            "crash_triage": None,
+        }
+        _write_outputs(out_dir, doc, src, secrets)
+        return doc
+
+    if mock_dir is not None:
+        # Offline deterministic replay from a local directory
+        s0 = time.monotonic()
+        st_path = mock_dir / "status.json"
+        if st_path.is_file():
+            try:
+                status_obj = json.loads(st_path.read_text(encoding="utf-8"))
+                if isinstance(status_obj, dict) and status_obj:
+                    steps.append({"step": "status", "status": "PASS", "detail": "mock status.json", "duration_ms": round((time.monotonic() - s0) * 1000.0, 1)})
+                else:
+                    steps.append({"step": "status", "status": "FAIL", "detail": "empty status.json", "duration_ms": 0.1})
+            except (OSError, json.JSONDecodeError) as exc:
+                steps.append({"step": "status", "status": "FAIL", "detail": f"corrupt status.json: {exc}", "duration_ms": 0.1})
+        else:
+            steps.append({"step": "status", "status": "FAIL", "detail": "missing status.json", "duration_ms": 0.1})
+
+        sc_path = mock_dir / "sysctls.json"
+        if sc_path.is_file():
+            try:
+                raw_sc = json.loads(sc_path.read_text(encoding="utf-8"))
+                if isinstance(raw_sc, dict):
+                    for oid in TELEMETRY_SYSCTL_OIDS:
+                        if oid in raw_sc and raw_sc[oid] is not None:
+                            sysctls_obj[oid] = raw_sc[oid]
+                        else:
+                            sysctls_obj[oid] = None
+                            absent_oids.append(oid)
+                    steps.append({"step": "sysctl", "status": "PASS", "detail": f"mock sysctls ({len(TELEMETRY_SYSCTL_OIDS) - len(absent_oids)} present)", "duration_ms": 0.1})
+                else:
+                    steps.append({"step": "sysctl", "status": "FAIL", "detail": "invalid sysctls.json", "duration_ms": 0.1})
+            except (OSError, json.JSONDecodeError) as exc:
+                steps.append({"step": "sysctl", "status": "FAIL", "detail": str(exc), "duration_ms": 0.1})
+        else:
+            steps.append({"step": "sysctl", "status": "SKIP", "detail": "no sysctls.json in mock_dir", "duration_ms": 0.0})
+
+        kl_path = mock_dir / "klog.txt"
+        if kl_path.is_file():
+            console_bytes = kl_path.read_bytes()
+            if len(console_bytes) > 0:
+                steps.append({"step": "klog_console", "status": "PASS", "detail": f"{len(console_bytes)} B", "duration_ms": 0.2})
+            else:
+                steps.append({"step": "klog_console", "status": "FAIL", "detail": "0 B klog.txt", "duration_ms": 0.1})
+        else:
+            steps.append({"step": "klog_console", "status": "FAIL", "detail": "missing klog.txt", "duration_ms": 0.1})
+
+        pm_path = mock_dir / "pmsg.txt"
+        if pm_path.is_file():
+            pmsg_bytes = pm_path.read_bytes()
+            steps.append({"step": "klog_pmsg", "status": "PASS", "detail": f"{len(pmsg_bytes)} B", "duration_ms": 0.1})
+        else:
+            steps.append({"step": "klog_pmsg", "status": "SKIP", "detail": "no pmsg.txt", "duration_ms": 0.0})
+        mode_name = "mock_dir"
+    else:
+        if not host:
+            raise SystemExit("Pass --host <ip>, set ZIZHAN_HOST=<ip>, or use --dry-run / --mock-dir")
+        cli = DebugdHttpClient(host=host, port=port, token=token, timeout=timeout)
+        mode_name = "live_http"
+
+        if keepalive:
+            try:
+                cli.request("POST", "/api/keepalive", {"seconds": 360})
+            except Exception:
+                pass
+
+        # Step 1: /api/status
+        t0 = time.monotonic()
+        try:
+            code, _, raw = cli.request("GET", "/api/status")
+            dt = round((time.monotonic() - t0) * 1000.0, 1)
+            if code != 200 or not raw:
+                steps.append({"step": "status", "status": "FAIL", "detail": f"HTTP {code} ({len(raw)} B)", "duration_ms": dt})
+            else:
+                parsed = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed, dict) or "uptime_ms" not in parsed:
+                    steps.append({"step": "status", "status": "FAIL", "detail": "missing uptime_ms in /api/status", "duration_ms": dt})
+                else:
+                    status_obj = parsed
+                    (out_dir / "status.json").write_text(
+                        scrub_text(json.dumps(status_obj, indent=2) + "\n", src, secrets),
+                        encoding="utf-8",
+                    )
+                    steps.append({"step": "status", "status": "PASS", "detail": f"uptime_ms={status_obj.get('uptime_ms')}", "duration_ms": dt})
+        except (OSError, socket.timeout, urllib.error.URLError, json.JSONDecodeError) as exc:
+            steps.append({"step": "status", "status": "FAIL", "detail": scrub_text(str(exc), src, secrets), "duration_ms": round((time.monotonic() - t0) * 1000.0, 1)})
+
+        # Step 2: whitelisted /api/sysctl reads
+        t0 = time.monotonic()
+        sc_errors: list[str] = []
+        for oid in TELEMETRY_SYSCTL_OIDS:
+            try:
+                code, _, raw = cli.request("GET", "/api/sysctl", {"name": oid})
+                if code == 200 and raw:
+                    obj = json.loads(raw.decode("utf-8"))
+                    val = obj.get("value")
+                    sysctls_obj[oid] = scrub_text(val, src, secrets) if isinstance(val, str) else val
+                elif code == 404:
+                    sysctls_obj[oid] = None
+                    absent_oids.append(oid)
+                else:
+                    sc_errors.append(f"{oid}:HTTP_{code}")
+            except (OSError, socket.timeout, urllib.error.URLError, json.JSONDecodeError) as exc:
+                sc_errors.append(f"{oid}:{exc}")
+        dt = round((time.monotonic() - t0) * 1000.0, 1)
+        if sc_errors:
+            steps.append({"step": "sysctl", "status": "FAIL", "detail": scrub_text("; ".join(sc_errors[:3]), src, secrets), "duration_ms": dt})
+        else:
+            present_n = len(TELEMETRY_SYSCTL_OIDS) - len(absent_oids)
+            steps.append({"step": "sysctl", "status": "PASS", "detail": f"{present_n}/{len(TELEMETRY_SYSCTL_OIDS)} OIDs read ({len(absent_oids)} absent 404)", "duration_ms": dt})
+
+        # Step 3: /api/klog zone=0 (CONSOLE)
+        t0 = time.monotonic()
+        try:
+            tot0 = int(status_obj["klog_total_bytes"]) if "klog_total_bytes" in status_obj else None
+            console_bytes, dropped0 = _fetch_klog_tail(cli, zone=0, known_total=tot0, tail_bytes=tail_console)
+            dt = round((time.monotonic() - t0) * 1000.0, 1)
+            if len(console_bytes) == 0:
+                steps.append({"step": "klog_console", "status": "FAIL", "detail": "0 B console klog", "duration_ms": dt})
+            else:
+                (out_dir / "klog-console.txt").write_text(
+                    scrub_text(console_bytes.decode("latin-1", errors="replace"), src, secrets),
+                    encoding="utf-8",
+                )
+                steps.append(
+                    {
+                        "step": "klog_console",
+                        "status": "PASS",
+                        "detail": f"{len(console_bytes)} B (dropped={dropped0}, sha256={hashlib.sha256(console_bytes).hexdigest()[:12]})",
+                        "duration_ms": dt,
+                    }
+                )
+        except Exception as exc:
+            steps.append({"step": "klog_console", "status": "FAIL", "detail": scrub_text(str(exc), src, secrets), "duration_ms": round((time.monotonic() - t0) * 1000.0, 1)})
+
+        # Step 4: /api/klog zone=1 (DIAG / pmsg)
+        t0 = time.monotonic()
+        try:
+            tot1 = int(status_obj["pmsg_bytes"]) if "pmsg_bytes" in status_obj else None
+            if tot1 == 0:
+                pmsg_bytes = b""
+                steps.append({"step": "klog_pmsg", "status": "PASS", "detail": "0 B (pmsg_bytes=0)", "duration_ms": round((time.monotonic() - t0) * 1000.0, 1)})
+            else:
+                pmsg_bytes, dropped1 = _fetch_klog_tail(cli, zone=1, known_total=tot1, tail_bytes=tail_pmsg)
+                dt = round((time.monotonic() - t0) * 1000.0, 1)
+                if pmsg_bytes:
+                    (out_dir / "klog-pmsg.txt").write_text(
+                        scrub_text(pmsg_bytes.decode("latin-1", errors="replace"), src, secrets),
+                        encoding="utf-8",
+                    )
+                steps.append({"step": "klog_pmsg", "status": "PASS", "detail": f"{len(pmsg_bytes)} B (dropped={dropped1})", "duration_ms": dt})
+        except Exception as exc:
+            steps.append({"step": "klog_pmsg", "status": "FAIL", "detail": scrub_text(str(exc), src, secrets), "duration_ms": round((time.monotonic() - t0) * 1000.0, 1)})
+
+    doctor_mod = _load_sibling_module("zizhan_klog_doctor", "zizhan-klog-doctor.py")
+    triage_mod = _load_sibling_module("zizhan_crash_triage", "zizhan-crash-triage.py")
+
+    doctor_doc: dict[str, Any] | None = None
+    triage_doc: dict[str, Any] | None = None
+    klog_text_combined = ""
+    if console_bytes:
+        combined_buf = _combine_xnulog(console_bytes, pmsg_bytes)
+        doctor_doc = doctor_mod.analyze_klog(combined_buf, label=label)
+        klog_text_combined = (console_bytes + b"\n" + pmsg_bytes).decode("latin-1", errors="replace")
+        sym = triage_mod.AdaptiveSymbolizer(dsc_dir=dsc_dir)
+        raw_crashes = triage_mod.parse_log_crashes(klog_text_combined, source_name="live_klog")
+        triage_doc = triage_mod.triage_records(raw_crashes, sym)
+
+    vm_summary = _derive_vm_summary(sysctls_obj, klog_text_combined)
+    any_step_fail = any(s["status"] == "FAIL" for s in steps)
+    redline_fail = bool(doctor_doc and doctor_doc.get("overall_verdict") == "FAIL")
+    overall_status = "FAIL" if (any_step_fail or not console_bytes or redline_fail) else "PASS"
+
+    doc = {
+        "schema": SCHEMA,
+        "label": label,
+        "mode": mode_name,
+        "captured_at": captured_at,
+        "overall_status": overall_status,
+        "step_failures": [s["step"] for s in steps if s["status"] == "FAIL"],
+        "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+        "steps": steps,
+        "device_status": status_obj or None,
+        "sysctls": sysctls_obj,
+        "absent_sysctl_oids": absent_oids,
+        "vm_summary": vm_summary,
+        "doctor_summary": doctor_doc,
+        "crash_triage": triage_doc,
+    }
+    _write_outputs(out_dir, doc, src, secrets)
+    return doc
+
+
+def _render_snapshot_markdown(doc: dict[str, Any]) -> str:
+    lines = [
+        f"# `zizhan` 便携实时遥测快照（`{doc['label']}`）",
+        "",
+        f"- **综合结论**：**`{doc['overall_status']}`**（模式：`{doc['mode']}`，耗时：`{doc['elapsed_ms']}` ms，时间：`{doc['captured_at']}`）",
+        "",
+        "## 1. 采证步骤状态",
+        "",
+        "| 步骤 | 状态 | 耗时 (ms) | 详情 |",
+        "| --- | :---: | ---: | --- |",
+    ]
+    for st in doc["steps"]:
+        det = str(st["detail"]).replace("|", "\\|")
+        lines.append(f"| `{st['step']}` | **`{st['status']}`** | {st['duration_ms']} | {det} |")
+
+    dev = doc.get("device_status") or {}
+    if dev:
+        up_s = int(dev.get("uptime_ms", 0)) // 1000
+        lines.extend(
+            [
+                "",
+                "## 2. 实时设备状态与内存水位",
+                "",
+                f"- **运行与看门狗**：`uptime={up_s}s`，`autoreset_rem={dev.get('autoreset_rem_s')}s`",
+                f"- **电池与温控档位**：`{dev.get('batt_soc_pct')}%` (`{dev.get('batt_mv')} mV`, `{dev.get('batt_ma')} mA`, charging=`{dev.get('batt_charging')}`)，thermal CPU=`{dev.get('cpu_thermal_lvl')}` / GPU=`{dev.get('gpu_thermal_lvl')}`",
+                f"- **面板状态**：`lid_closed={dev.get('lid_closed')}`，`outer_view={dev.get('outer_active_view')}`，`inner_pwr={dev.get('inner_display_pwr')}`",
+            ]
+        )
+    vm = doc.get("vm_summary") or {}
+    if vm and (vm.get("hw_memsize_mib") is not None or vm.get("free_plus_spec_mib") is not None):
+        lines.append(
+            f"- **VM 水位 (`sysctl`)**：`hw.memsize={vm.get('hw_memsize_mib')} MiB`，空闲+投机页=`{vm.get('free_plus_spec_mib')} MiB`，压缩池=`{vm.get('compressor_used_mib')} MiB`，压力等级=`{vm.get('memory_pressure')}`"
+        )
+
+    doc_sum = doc.get("doctor_summary") or {}
+    if doc_sum and not doc_sum.get("error"):
+        rl = doc_sum.get("redlines") or {}
+        vp = doc_sum.get("vpu") or {}
+        sl = doc_sum.get("sleep") or {}
+        lines.extend(
+            [
+                "",
+                "## 3. `klog` 医生与崩溃快筛",
+                "",
+                f"- **8 类红线门禁**：**`{rl.get('verdict')}`**（命中 `{rl.get('total_redline_hits')}` 条）",
+                f"- **深睡与 VPU**：`asleep_ms={sl.get('asleep_ms_total')}` ms (`cpu_off_fail={sl.get('cpu_off_fail')}`)，VPU=`{vp.get('vt_verdict')}` (`zc_frames={vp.get('zc_frames')}`)",
+            ]
+        )
+    tri = doc.get("crash_triage") or {}
+    if tri:
+        lines.append(f"- **窗口崩溃捕获**：`{tri.get('crash_count', 0)}` 条（分布：`{tri.get('categories_summary') or {}}`）")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _write_outputs(out_dir: Path, doc: dict[str, Any], src: Path, secrets: Sequence[str]) -> None:
+    clean_json = scrub_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", src, secrets)
+    clean_md = scrub_text(_render_snapshot_markdown(doc), src, secrets)
+    (out_dir / "snapshot.json").write_text(clean_json, encoding="utf-8")
+    (out_dir / "snapshot.md").write_text(clean_md, encoding="utf-8")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Zero-daemon portable telemetry snapshotter over :8089.")
+    p.add_argument("--host", default=os.environ.get("ZIZHAN_HOST", ""), help="Phone LAN IP (or host:port)")
+    p.add_argument("--port", type=int, default=8089, help="zizhand HTTP port (default: 8089)")
+    p.add_argument("--token-file", default=None, help="Bearer token file (default: $ZIZHAN_SRC/work/.zizhan-dbg-token)")
+    p.add_argument("--label", default="telemetry", help="Run label for output folder")
+    p.add_argument("--out-dir", default="", help="Output directory (default: $ZIZHAN_SRC/logs/telemetry/<ts>-<label>)")
+    p.add_argument("--timeout", type=float, default=5.0, help="Per-request HTTP timeout seconds")
+    p.add_argument("--tail-console", type=int, default=131072, help="Max console klog tail bytes (default: 131072)")
+    p.add_argument("--tail-pmsg", type=int, default=65536, help="Max diag/pmsg tail bytes (default: 65536)")
+    p.add_argument("--keepalive", action="store_true", help="Extend pong_autoreset lease before snapshot (off by default)")
+    p.add_argument("--dry-run", action="store_true", help="Offline rehearsal emitting SKIP steps without network I/O")
+    p.add_argument("--mock-dir", default="", help="Offline directory containing status.json / sysctls.json / klog.txt")
+    p.add_argument("--dsc-dir", default=os.environ.get("ZIZHAN_DSC_DIR", ""), help="Optional DSC_DIR for crash symbolication")
+    p.add_argument("--quiet", action="store_true", help="Suppress Markdown stdout output")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    src = Path(os.environ.get("ZIZHAN_SRC", str(REPO.parent)))
+    lbl = sanitize_label(args.label)
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+    else:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        out_dir = src / "logs/telemetry" / f"{ts}-{lbl}"
+
+    doc = collect_snapshot(
+        out_dir=out_dir,
+        label=lbl,
+        src=src,
+        host=args.host.strip(),
+        port=args.port,
+        token_file=args.token_file,
+        timeout=args.timeout,
+        tail_console=args.tail_console,
+        tail_pmsg=args.tail_pmsg,
+        keepalive=args.keepalive,
+        dry_run=args.dry_run,
+        mock_dir=Path(args.mock_dir) if args.mock_dir else None,
+        dsc_dir=Path(args.dsc_dir) if args.dsc_dir else None,
+    )
+    if not args.quiet:
+        sys.stdout.write((out_dir / "snapshot.md").read_text(encoding="utf-8"))
+    if doc["overall_status"] == "FAIL":
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

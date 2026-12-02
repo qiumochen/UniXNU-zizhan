@@ -1,0 +1,1102 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Structured klog health doctor and single-variable A/B comparator for MIX Fold 2 (zizhan).
+
+Pure Python 3 standard library, host-only, read-only, zero kernel or userland modifications.
+
+Features:
+  1. Single-log 8-dimension health check (`boot_milestones`, `gpu_fence`, `dcvs`, `wifi`,
+     `battery_thermal`, `sleep`, `vpu`, and 8 zero-tolerance `redlines`).
+  2. Automatic `XNULOG v1` (`CONSOLE` + `DIAG`) splitting, multi-boot tail boundary detection,
+     and explicit `ring_wrapped` reporting when the 2 MiB console ring overwrote early boot.
+  3. `--baseline <klogA> --candidate <klogB>` single-variable A/B diff report with `boot-args`
+     control-hygiene verification and directional regression grading.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import sys
+from typing import Any, Sequence
+
+REPO = Path(__file__).resolve().parents[3]
+SCHEMA = "zizhan-klog-doctor-v1"
+
+PRIVATE_IPV4_RE = re.compile(
+    r"(?<![\d.])(?:10(?:\.\d{1,3}){3}"
+    r"|192" + r"\.168(?:\.\d{1,3}){2}"
+    r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?![\d.])"
+)
+HOST_HOME_PATH_RE = re.compile(
+    chr(47) + r"(?:Users|home)" + chr(47) + r"[^/\s\"':]+"
+)
+BUILDER_TAG_RE = re.compile(r";\s*[A-Za-z0-9._-]+:ios-obj/")
+
+
+def scrub_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Redact tokens, host user paths, builder tags, and RFC1918 LAN IPs."""
+    out = text
+    env_tok = os.environ.get("ZIZHAN_DBG_TOKEN", "").strip()
+    secrets = [s for s in (*extra_secrets, env_tok) if s and len(s) >= 4]
+    for sec in secrets:
+        out = out.replace(sec, "<REDACTED_TOKEN>")
+
+    repo_s = str(REPO)
+    if repo_s:
+        out = out.replace(repo_s, "$REPO")
+    src_env = os.environ.get("ZIZHAN_SRC", "").strip()
+    if src_env:
+        out = out.replace(src_env, "$ZIZHAN_SRC")
+    home_s = str(Path.home())
+    if home_s and home_s != "/":
+        out = out.replace(home_s, "$HOME")
+
+    out = HOST_HOME_PATH_RE.sub("$HOME", out)
+    out = BUILDER_TAG_RE.sub("; <BUILDER>:ios-obj/", out)
+    try:
+        cur_user = getpass.getuser().strip()
+    except Exception:
+        cur_user = ""
+    if cur_user and len(cur_user) >= 2 and cur_user not in ("root", "runner", "ubuntu"):
+        out = re.sub(rf"\b{re.escape(cur_user)}\b", "<USER>", out)
+
+    out = PRIVATE_IPV4_RE.sub("<LAN_IP>", out)
+    return out
+
+
+def _median(vals: Sequence[float | int]) -> float | None:
+    return round(float(statistics.median(vals)), 2) if vals else None
+
+
+def _p90(vals: Sequence[float | int]) -> float | None:
+    if not vals:
+        return None
+    ordered = sorted(float(v) for v in vals)
+    idx = min(len(ordered) - 1, int(len(ordered) * 0.9))
+    return round(ordered[idx], 2)
+
+
+def split_xnulog_zones(raw_text: str) -> dict[str, Any]:
+    """Split `klog.py` `XNULOG v1` text into header metadata, `CONSOLE`, and `DIAG`."""
+    hdr_m = re.match(r"^XNULOG v1 \(zizhan klog: reason (\d+), flush (\d+)\)", raw_text)
+    reason_map = {1: "deadline", 2: "panic", 3: "flip-mark", 4: "power-key", 5: "periodic"}
+    header = None
+    if hdr_m:
+        r_code = int(hdr_m.group(1))
+        header = {
+            "reason_code": r_code,
+            "reason_name": reason_map.get(r_code, f"reason-{r_code}"),
+            "flushes": int(hdr_m.group(2)),
+        }
+
+    zone_re = re.compile(
+        r"^===== (CONSOLE|DIAG) @([0-9a-fA-F]+) sig=([0-9a-fA-F]+) "
+        r"start=([0-9a-fA-F]+) size=([0-9a-fA-F]+) =====$",
+        re.M,
+    )
+    matches = list(zone_re.finditer(raw_text))
+    if not matches:
+        return {"header": header, "console": raw_text, "diag": "", "zones_present": []}
+
+    zones: dict[str, str] = {}
+    meta: list[dict[str, Any]] = []
+    for idx, m in enumerate(matches):
+        name = m.group(1)
+        body_start = m.end()
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+        zones[name] = raw_text[body_start:body_end].lstrip("\r\n")
+        meta.append(
+            {
+                "name": name,
+                "phys_hex": f"0x{m.group(2).lower()}",
+                "sig_hex": f"0x{m.group(3).lower()}",
+                "start_hex": f"0x{m.group(4).lower()}",
+                "size_bytes": int(m.group(5), 16),
+            }
+        )
+    return {
+        "header": header,
+        "console": zones.get("CONSOLE", ""),
+        "diag": zones.get("DIAG", ""),
+        "zones_present": meta,
+    }
+
+
+def _parse_boot_args_dict(boot_args_str: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for tok in boot_args_str.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k == "epoch":
+                continue
+            out[k] = v
+        else:
+            out[tok] = "1"
+    return out
+
+
+def _extract_boot_milestones(lines: list[str], ring_wrapped: bool) -> dict[str, Any]:
+    joined = "\n".join(lines)
+    ram_m = re.search(r"(?i)\bpong ram:\s*(\d+)\s+owned banks,\s*(\d+)\s+MiB managed", joined)
+    boot_args_m = re.search(r"boot-args\s*=\s*([^\r\n]+)", joined)
+    boot_args_raw = scrub_text(boot_args_m.group(1).strip()) if boot_args_m else ""
+
+    cpus_booted = {
+        int(m.group(1))
+        for m in re.finditer(r"ArmCpu:\s+CPU\s+(\d+)\s+first boot completed", joined)
+    }
+    if re.search(r"ArmCpu:\s+start boot CPU", joined):
+        cpus_booted.add(0)
+
+    cntv_s: float | None = None
+    cntv_m = re.search(
+        r"ArmCpu:\s+boot CPU running with GICv3/CNTV\b[^\r\n]*?\bnow=(0x[0-9a-fA-F]+)\s+freq=(0x[0-9a-fA-F]+)",
+        joined,
+    )
+    if cntv_m:
+        now_ticks = int(cntv_m.group(1), 16)
+        freq_hz = int(cntv_m.group(2), 16)
+        if freq_hz > 0:
+            cntv_s = round(now_ticks / freq_hz, 3)
+
+    sb_up_m = re.search(r"PONG_AUTORESET:\s+SpringBoard up at (\d+)s", joined)
+    sb_up_s = int(sb_up_m.group(1)) if sb_up_m else None
+
+    data_m = re.search(r"Pong init:\s+writable Data ready,\s+created=(\d+)\s+seed-errors=(\d+)", joined)
+    pool_m = re.search(
+        r"PONG DBUF:\s+panel pool (0x[0-9a-fA-F]+) \((\d+) MiB[^\)]*\):\s*(\d+) buffers,\s*(\d+)/(\d+) canvas slots",
+        joined,
+    )
+
+    stage_defs = (
+        ("xnu_banner", r"Darwin Kernel Version \S+"),
+        ("armcpu_boot", r"ArmCpu:\s+start boot CPU"),
+        ("armcpu_8cores", r"ArmCpu:\s+CPU 7 first boot completed"),
+        ("init_data_ready", r"Pong init:\s+writable Data ready"),
+        ("launchd_exec", r"Pong init:\s+exec original /sbin/launchd\.ios"),
+        ("backboardd_adapter", r"Pong iPadOS18 adapter:\s+backboardd \(22H374\)"),
+        ("springboard_adapter", r"Pong iPadOS18 adapter:\s+SpringBoard \(22H374\)"),
+        ("first_frame_window", r"MiniIOMobileFramebuffer:\s+\d+ frames in 5\d\d\d ms"),
+    )
+    stages: dict[str, Any] = {}
+    for name, pat in stage_defs:
+        rx = re.compile(pat)
+        hit_line = next((idx + 1 for idx, ln in enumerate(lines) if rx.search(ln)), None)
+        if hit_line is not None:
+            stages[name] = {"status": "OBSERVED", "line": hit_line}
+        elif ring_wrapped and name != "first_frame_window":
+            stages[name] = {"status": "UNKNOWN_RING_WRAPPED", "line": None}
+        else:
+            stages[name] = {"status": "MISSING", "line": None}
+
+    return {
+        "ring_wrapped": ring_wrapped,
+        "boot_args": boot_args_raw,
+        "boot_args_map": _parse_boot_args_dict(boot_args_raw),
+        "owned_banks": int(ram_m.group(1)) if ram_m else None,
+        "managed_ram_mib": int(ram_m.group(2)) if ram_m else None,
+        "cpus_online_observed": len(cpus_booted) if cpus_booted else (None if ring_wrapped else 0),
+        "armcpu_cntv_since_pon_s": cntv_s,
+        "springboard_up_s": sb_up_s,
+        "data_seed_errors": int(data_m.group(2)) if data_m else None,
+        "panel_pool_mib": int(pool_m.group(2)) if pool_m else None,
+        "canvas_slots_total": int(pool_m.group(5)) if pool_m else None,
+        "stages": stages,
+    }
+
+
+def _extract_gpu_fence(full_text: str) -> dict[str, Any]:
+    zc_re = re.compile(
+        r"PONG ZC (\S+):\s+frames (\d+) in-place (\d+),\s+"
+        r"fence wait avg (\d+) max (\d+) us \(timeouts (\d+), mode (\d+) saved (\d+)\),\s+"
+        r"latch wait avg (\d+) max (\d+) us \(timeouts (\d+)\)"
+    )
+    zc_hits = list(zc_re.finditer(full_text))
+    zc_last = None
+    if zc_hits:
+        # Prefer 'deadline' tag if present, else last emitted summary
+        chosen = next((m for m in reversed(zc_hits) if m.group(1) == "deadline"), zc_hits[-1])
+        frames = int(chosen.group(2))
+        in_place = int(chosen.group(3))
+        zc_last = {
+            "tag": chosen.group(1),
+            "frames": frames,
+            "in_place": in_place,
+            "in_place_pct": round(100.0 * in_place / frames, 1) if frames > 0 else 0.0,
+            "fence_wait_avg_us": int(chosen.group(4)),
+            "fence_wait_max_us": int(chosen.group(5)),
+            "fence_timeouts": int(chosen.group(6)),
+            "fence_mode": int(chosen.group(7)),
+            "fence_saved": int(chosen.group(8)),
+            "latch_wait_avg_us": int(chosen.group(9)),
+            "latch_wait_max_us": int(chosen.group(10)),
+            "latch_timeouts": int(chosen.group(11)),
+        }
+
+    live_hits = list(
+        re.finditer(
+            r"PONG FENCE live ([^:\r\n]+):\s+observed=(\d+)\s+submitted=(\d+)\s+retired=(\d+)",
+            full_text,
+        )
+    )
+    live_cp = None
+    if live_hits:
+        lm = live_hits[-1]
+        sub, ret = int(lm.group(3)), int(lm.group(4))
+        live_cp = {
+            "when": lm.group(1).strip(),
+            "observed": int(lm.group(2)),
+            "submitted": sub,
+            "retired": ret,
+            "all_retired": (int(lm.group(2)) == 1 and sub == ret),
+        }
+
+    snap_hits = list(
+        re.finditer(
+            r"PONG FENCE (?!live\b|timeouts\b|age\b)([^:\r\n]+):\s+waits (\d+) timeouts (\d+),"
+            r"[^\r\n]*?wait snapshot submitted (\d+) completed (\d+)",
+            full_text,
+        )
+    )
+    wait_snapshot = None
+    if snap_hits:
+        sm = snap_hits[-1]
+        wait_snapshot = {
+            "when": sm.group(1).strip(),
+            "waits": int(sm.group(2)),
+            "raw_timeouts": int(sm.group(3)),
+            "snapshot_submitted": int(sm.group(4)),
+            "snapshot_completed": int(sm.group(5)),
+        }
+
+    kind_hits = list(
+        re.finditer(
+            r"PONG FENCE timeouts by requested wait ([^:\r\n]+):\s+"
+            r"none (\d+), <=1 ms (\d+), <=20 ms (\d+), longer (\d+)",
+            full_text,
+        )
+    )
+    real_wait_timeouts = None
+    zero_wait_polls = None
+    if kind_hits:
+        km = kind_hits[-1]
+        zero_wait_polls = int(km.group(2))
+        real_wait_timeouts = int(km.group(3)) + int(km.group(4)) + int(km.group(5))
+
+    frames_5s = [
+        int(x) for x in re.findall(r"MiniIOMobileFramebuffer:\s+(\d+) frames in 5\d\d\d ms", full_text)
+    ]
+    return {
+        "zc": zc_last,
+        "live_cp": live_cp,
+        "wait_snapshot": wait_snapshot,
+        "zero_wait_poll_timeouts": zero_wait_polls,
+        "real_wait_timeouts": real_wait_timeouts,
+        "slot_none_free": full_text.count("canvas slot NONE FREE"),
+        "frames_5s_windows": len(frames_5s),
+        "frames_5s_median": _median(frames_5s),
+        "frames_5s_p90": _p90(frames_5s),
+    }
+
+
+def _extract_dcvs(console_text: str) -> dict[str, Any]:
+    dcvs_re = re.compile(
+        r"PONG GPU DCVS:\s+busy (\d+)%, level (\d+) \((\d+) MHz\), "
+        r"% of 10 s at levels 3/6/9/11/13: (\d+)/(\d+)/(\d+)/(\d+)/(\d+), "
+        r"(\d+) changes, (\d+) failed, boosts touch (\d+) wake (\d+)"
+    )
+    rows = [tuple(int(g) for g in m.groups()) for m in dcvs_re.finditer(console_text)]
+    gpu_summary: dict[str, Any] | None = None
+    if rows:
+        n = len(rows)
+        gpu_summary = {
+            "samples": n,
+            "busy_median_pct": _median([r[0] for r in rows]),
+            "busy_p90_pct": _p90([r[0] for r in rows]),
+            "mhz_median": _median([r[2] for r in rows]),
+            "mhz_max": max(r[2] for r in rows),
+            "residency_mean_pct": {
+                "L3": round(sum(r[3] for r in rows) / n, 1),
+                "L6": round(sum(r[4] for r in rows) / n, 1),
+                "L9": round(sum(r[5] for r in rows) / n, 1),
+                "L11": round(sum(r[6] for r in rows) / n, 1),
+                "L13": round(sum(r[7] for r in rows) / n, 1),
+            },
+            "total_changes": rows[-1][8],
+            "failed_transitions": max(r[9] for r in rows),
+            "touch_boosts": rows[-1][10],
+            "wake_boosts": rows[-1][11],
+        }
+
+    cpu_rows = re.findall(
+        r"Pong CPU:\s+load 30s busy% ([\d ]+) clock (\d+)/(\d+)/(\d+) MHz",
+        console_text,
+    )
+    cpu_summary = None
+    if cpu_rows:
+        mean_busies = []
+        for busy_s, _, _, _ in cpu_rows:
+            vals = [int(v) for v in busy_s.split()]
+            if vals:
+                mean_busies.append(sum(vals) / len(vals))
+        cpu_summary = {
+            "windows_30s": len(cpu_rows),
+            "avg_core_busy_median_pct": _median(mean_busies),
+            "cluster_mhz_median": [
+                _median([int(r[1]) for r in cpu_rows]),
+                _median([int(r[2]) for r in cpu_rows]),
+                _median([int(r[3]) for r in cpu_rows]),
+            ],
+        }
+    return {"gpu": gpu_summary, "cpu": cpu_summary}
+
+
+def _extract_wifi(console_text: str) -> dict[str, Any]:
+    rt_re = re.compile(
+        r"PongWifi:\s+runtime state=(\d+) scans=(\d+) BSS=(\d+) frames=(\d+)"
+        r"(?: MSI=(\d+))?(?: receiver=([0-9a-fA-F]+))?(?: dma-mib=(\d+))?"
+    )
+    rt_hits = list(rt_re.finditer(console_text))
+    mhi_re = re.compile(
+        r"PongWifi:\s+MHI dev_state (-?\d+) pm (0x[0-9a-fA-F]+) M0 (\d+) M2 (\d+) M3 (\d+) "
+        r"dev_wake (-?\d+) pending (\d+) wake_set (\d+)"
+    )
+    mhi_hits = list(mhi_re.finditer(console_text))
+    keys_hits = list(
+        re.finditer(
+            r"wifi:\s+keys installed [^\r\n]*?\(tx acked (\d+), not acked (\d+), dropped (\d+)",
+            console_text,
+        )
+    )
+    https_hits = list(
+        re.finditer(r"Pong WiFi18:\s+HTTPS test PASS status=(2\d\d) bytes=(\d+) error=0", console_text)
+    )
+    dhcp_hits = re.findall(r"wifi-net:\s+in arp (\d+) ip4 (\d+) dhcp (\d+)", console_text)
+    err_lines = len(
+        re.findall(
+            r"PongWifi\[[34]\]:|PongWifi:\s+(?:ath11k start failed=|owned SMMU fault=|association test FAIL)",
+            console_text,
+        )
+    )
+
+    out: dict[str, Any] = {
+        "observed": bool(rt_hits or mhi_hits or https_hits or dhcp_hits),
+        "error_lines": err_lines,
+        "https_2xx_count": len(https_hits),
+        "https_rx_bytes": sum(int(m.group(2)) for m in https_hits),
+    }
+    if rt_hits:
+        last = rt_hits[-1]
+        out.update(
+            {
+                "last_state": int(last.group(1)),
+                "scans": int(last.group(2)),
+                "bss": int(last.group(3)),
+                "rx_frames": int(last.group(4)),
+                "msi_count": int(last.group(5)) if last.group(5) is not None else None,
+                "dma_mib": int(last.group(7)) if last.group(7) is not None else None,
+            }
+        )
+    if mhi_hits:
+        lm = mhi_hits[-1]
+        out["mhi"] = {
+            "dev_state": int(lm.group(1)),
+            "m0": int(lm.group(3)),
+            "m2": int(lm.group(4)),
+            "m3": int(lm.group(5)),
+        }
+    if keys_hits:
+        tx_ack = sum(int(m.group(1)) for m in keys_hits)
+        tx_nack = sum(int(m.group(2)) for m in keys_hits)
+        tx_drop = sum(int(m.group(3)) for m in keys_hits)
+        out["tx_key_stats"] = {"acked": tx_ack, "not_acked": tx_nack, "dropped": tx_drop}
+    if dhcp_hits:
+        out["dhcp_in"] = int(dhcp_hits[-1][2])
+        out["ip4_in"] = int(dhcp_hits[-1][1])
+    return out
+
+
+def _extract_battery_and_thermal(console_text: str) -> dict[str, Any]:
+    ev_re = re.compile(
+        r"ZIZHAN_DISPLAY_POWER:\s+(?P<res>PASS|FAIL)\s+target=(?P<tgt>on|off)"
+        r"|PongBattery:\s+(?P<pct>\d+)%\s+(?P<mv>\d+)mV\s+(?P<ma>-?\d+)mA\s+"
+        r"temp\s+(?P<temp>-?\d+)\s+flags\s+0x\w+\s+usb\s+(?P<usb>-?\d+)"
+        r"(?:[^\r\n]*?\bin\s+(?P<vin>-?\d+)mV\s+(?P<iin>-?\d+)mA)?"
+    )
+    disp_state = "on"
+    since_trans = 0
+    cur_buckets: dict[str, list[int]] = collections.defaultdict(list)
+    mw_buckets: dict[str, list[int]] = collections.defaultdict(list)
+    socs: list[int] = []
+    batt_temps_raw: list[int] = []
+
+    for m in ev_re.finditer(console_text):
+        if m.group("res"):
+            if m.group("res") == "PASS":
+                disp_state = m.group("tgt")
+                since_trans = 0
+            continue
+        pct = int(m.group("pct"))
+        mv = int(m.group("mv"))
+        ma = int(m.group("ma"))
+        temp_raw = int(m.group("temp"))
+        usb = int(m.group("usb"))
+        socs.append(pct)
+        batt_temps_raw.append(temp_raw)
+        since_trans += 1
+        key = f"display_{disp_state}_usb_{usb}"
+        # Drop the very first immediate post-transition reading when multiple samples exist in window
+        cur_buckets[key].append(ma)
+        if m.group("vin") is not None:
+            vin = int(m.group("vin"))
+            iin = int(m.group("iin"))
+            mw = (mv * (-ma)) // 1000 + ((vin * iin) // 1000 if vin > 0 and iin > 0 else 0)
+            mw_buckets[key].append(mw)
+
+    steady: dict[str, Any] = {}
+    for key in sorted(cur_buckets):
+        c_list = cur_buckets[key]
+        trimmed_c = c_list[1:] if len(c_list) >= 4 else c_list
+        entry: dict[str, Any] = {
+            "samples": len(c_list),
+            "steady_ma_median": _median(trimmed_c),
+            "steady_ma_p90": _p90(trimmed_c),
+        }
+        if key in mw_buckets:
+            p_list = mw_buckets[key]
+            trimmed_p = p_list[1:] if len(p_list) >= 4 else p_list
+            entry["steady_mw_median"] = _median(trimmed_p)
+            entry["steady_mw_p90"] = _p90(trimmed_p)
+        steady[key] = entry
+
+    sleep_batt = [
+        (int(ma), int(mw))
+        for ma, mw in re.findall(
+            r"ZIZHAN_SLEEP_BATT:[^\r\n]*?\bdeep_sleep_ma=(\d+)\s+deep_sleep_mw=(\d+)",
+            console_text,
+        )
+    ]
+    therm_summaries = [
+        (int(c), int(g), int(cc), int(gc))
+        for c, g, cc, gc in re.findall(
+            r"ZIZHAN_THERMAL:\s+summary\s+max_cpu=(\d+)\s+max_gpu=(\d+)\s+cap=(\d+)/(\d+)",
+            console_text,
+        )
+    ]
+    therm_samples = [
+        (int(c), int(g))
+        for c, g in re.findall(
+            r"ZIZHAN_THERMAL:\s+sample\b[^\r\n]*?\bmax_cpu=(\d+)\s+max_gpu=(\d+)[^\r\n]*?\breason=NONE",
+            console_text,
+        )
+    ]
+
+    max_cpu_c: float | None = None
+    max_gpu_c: float | None = None
+    capped_windows = 0
+    if therm_summaries:
+        max_cpu_c = round(max(r[0] for r in therm_summaries) / 1000.0, 1)
+        max_gpu_c = round(max(r[1] for r in therm_summaries) / 1000.0, 1)
+        capped_windows = sum(1 for r in therm_summaries if r[2] > 0 or r[3] > 0)
+    elif therm_samples:
+        max_cpu_c = round(max(r[0] for r in therm_samples) / 1000.0, 1)
+        max_gpu_c = round(max(r[1] for r in therm_samples) / 1000.0, 1)
+
+    batt_temp_c_max: float | None = None
+    if batt_temps_raw:
+        raw_hi = max(batt_temps_raw)
+        # PongBattery reports 0.01 C (e.g. 2870 = 28.70 C) on Xiaomi FG, or 0.1 C if < 1000
+        batt_temp_c_max = round(raw_hi / 100.0 if raw_hi >= 1000 else raw_hi / 10.0, 2)
+
+    return {
+        "soc_start_pct": socs[0] if socs else None,
+        "soc_end_pct": socs[-1] if socs else None,
+        "batt_temp_max_c": batt_temp_c_max,
+        "steady_buckets": steady,
+        "deep_sleep_mw_median": _median([x[1] for x in sleep_batt]),
+        "deep_sleep_ma_median": _median([x[0] for x in sleep_batt]),
+        "tsens_max_cpu_c": max_cpu_c,
+        "tsens_max_gpu_c": max_gpu_c,
+        "thermal_capped_windows": capped_windows,
+        "thermal_total_windows": len(therm_summaries),
+    }
+
+
+def _extract_sleep(console_text: str) -> dict[str, Any]:
+    woke_re = re.compile(
+        r"ZIZHAN_SLEEP:\s+WOKE\s+source=(\S+)\s+intid=(\d+)\s+asleep_ms=(\d+)\s+"
+        r"entries=(\d+)\s+ticks=(\d+)\s+wdt_pings=(\d+)\s+spurious=(\d+)\s+"
+        r"masked=(\d+)\s+cpu_off_fail=(\d+)"
+    )
+    wokes = list(woke_re.finditer(console_text))
+    asleep_list = [int(m.group(3)) for m in wokes]
+    cpu_off_fails = sum(int(m.group(9)) for m in wokes)
+    spurious_tot = sum(int(m.group(7)) for m in wokes)
+    masked_tot = sum(int(m.group(8)) for m in wokes)
+    wdt_pings_tot = sum(int(m.group(6)) for m in wokes)
+
+    offline_rows = re.findall(
+        r"ZIZHAN_CPU_OFFLINE:\s+display (off|on) -> (exit|start) cpus([^\r\n]*?) offline_mask=(\w+) in (\d+) ms",
+        console_text,
+    )
+    offline_failed = sum(1 for r in offline_rows if re.search(r"\d+:(?!0\b)-?\d+", r[2]))
+    exit_ms = [int(r[4]) for r in offline_rows if r[1] == "exit"]
+    start_ms = [int(r[4]) for r in offline_rows if r[1] == "start"]
+
+    return {
+        "wake_count": len(wokes),
+        "asleep_ms_total": sum(asleep_list),
+        "asleep_ms_max": max(asleep_list) if asleep_list else 0,
+        "wdt_pings_total": wdt_pings_tot,
+        "spurious_total": spurious_tot,
+        "masked_total": masked_tot,
+        "cpu_off_fail": cpu_off_fails,
+        "cpu_offline_transitions": len(offline_rows),
+        "cpu_offline_failed": offline_failed,
+        "cpu_exit_median_ms": _median(exit_ms),
+        "cpu_start_median_ms": _median(start_ms),
+    }
+
+
+def _extract_vpu(console_text: str) -> dict[str, Any]:
+    pm_off_hits = list(
+        re.finditer(
+            r"ZIZHAN_VPU_SERVICE:\s+PM_OFF\s+ons=(\d+)\s+offs=(\d+)\s+auto=(\d+)\s+"
+            r"sleep=(\d+)\s+pas_x0=(-?\d+)\s+fsr=(0x[0-9a-fA-F]+)\s+q=(-?\d+)",
+            console_text,
+        )
+    )
+    h1080_hits = list(
+        re.finditer(
+            r"ZIZHAN_VT_BENCH18:\s+H264_1080P_DONE\b[^\r\n]*?\bp50_us=(\d+)\s+p90_us=(\d+)\s+fps=([\d.]+)",
+            console_text,
+        )
+    )
+    e1080_hits = list(
+        re.finditer(
+            r"ZIZHAN_VT_BENCH18:\s+HEVC_1080P_DONE\b[^\r\n]*?\bp50_us=(\d+)\s+p90_us=(\d+)\s+fps=([\d.]+)",
+            console_text,
+        )
+    )
+    vt_pass_hits = list(
+        re.finditer(
+            r"ZIZHAN_VT_BENCH18:\s+PASS\b[^\r\n]*?\bzc_frames=(\d+)\s+bounce_frames=(\d+)"
+            r"[^\r\n]*?\bons=(\d+)\s+offs=(\d+)\s+auto_offs=(\d+)\s+pas_x0=(-?\d+)"
+            r"[^\r\n]*?\bquarantine=(\d+)",
+            console_text,
+        )
+    )
+    vt_fail = bool(re.search(r"ZIZHAN_VT_BENCH18:\s+FAIL\b", console_text))
+    vt_skip = bool(re.search(r"ZIZHAN_VT_BENCH18:\s+SKIP\b", console_text))
+    enc_hits = list(
+        re.finditer(
+            r"ZIZHAN_VT_ENC_BENCH18:\s+(?:H264_1080P_DONE|PASS)\b[^\r\n]*?\bfps=([\d.]+)",
+            console_text,
+        )
+    )
+
+    quarantine_vals = [int(m.group(7)) for m in pm_off_hits] + [int(m.group(7)) for m in vt_pass_hits]
+    for qm in re.finditer(r"ZIZHAN_(?:VPU|VT)[A-Z0-9_]*:[^\r\n]*?\bquarantine=(\d+)", console_text):
+        quarantine_vals.append(int(qm.group(1)))
+
+    verdict = "ABSENT"
+    if vt_fail:
+        verdict = "FAIL"
+    elif vt_pass_hits:
+        verdict = "PASS"
+    elif vt_skip:
+        verdict = "SKIP"
+    elif pm_off_hits:
+        verdict = "SERVICE_ONLY"
+
+    out: dict[str, Any] = {
+        "vt_verdict": verdict,
+        "quarantine_max": max(quarantine_vals) if quarantine_vals else 0,
+        "pm_offs": int(pm_off_hits[-1].group(2)) if pm_off_hits else 0,
+        "auto_offs": int(pm_off_hits[-1].group(3)) if pm_off_hits else 0,
+        "pas_x0_failures": sum(1 for m in pm_off_hits if int(m.group(5)) != 0),
+        "zc_frames": int(vt_pass_hits[-1].group(1)) if vt_pass_hits else None,
+        "bounce_frames": int(vt_pass_hits[-1].group(2)) if vt_pass_hits else None,
+        "h264_1080p_fps": float(h1080_hits[-1].group(3)) if h1080_hits else None,
+        "h264_1080p_p50_us": int(h1080_hits[-1].group(1)) if h1080_hits else None,
+        "h264_1080p_p90_us": int(h1080_hits[-1].group(2)) if h1080_hits else None,
+        "hevc_1080p_fps": float(e1080_hits[-1].group(3)) if e1080_hits else None,
+        "hevc_1080p_p50_us": int(e1080_hits[-1].group(1)) if e1080_hits else None,
+        "hevc_1080p_p90_us": int(e1080_hits[-1].group(2)) if e1080_hits else None,
+        "enc_1080p_fps": float(enc_hits[-1].group(1)) if enc_hits else None,
+    }
+    return out
+
+
+def _extract_redlines(lines: list[str], allow_jetsam_proc: str | None = None) -> dict[str, Any]:
+    allow_rx = re.compile(allow_jetsam_proc) if allow_jetsam_proc else None
+    rules: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("panic", re.compile(r"panic\(cpu \d+|Debugger called:|Invalid kernel stack pointer")),
+        ("serror", re.compile(r"\bSError\b|Asynchronous SError|Unhandled implementation")),
+        (
+            "data_abort",
+            re.compile(r"Kernel data abort|\bData Abort\b|synchronous exception[^\r\n]*\bESR\b"),
+        ),
+        ("vmfault", re.compile(r"\bVMFAULT\b|pong_panel_map_error")),
+        (
+            "smmu_fault",
+            re.compile(
+                r"SMMU FAULT|owned SMMU fault=|SMMU quarantine|"
+                r"ZIZHAN_[A-Z0-9_]+:[^\r\n]*\b(?:quarantine=[1-9]\d*|q=[1-9]\d*)\b"
+            ),
+        ),
+        (
+            "irq_storm",
+            re.compile(r"IRQ storm|empty-IRQ storm persisted|\bA2HWD\b|watchdog_fired=[1-9]"),
+        ),
+        (
+            "jetsam",
+            re.compile(
+                r"JETSAM_REASON_\w+|memorystatus_kill_top_process|"
+                r"memorystatus:\s+killing_specific_process|"
+                r"killed process \S+[^\r\n]*\[jetsam\]|"
+                r"exceeded mem limit:[^\r\n]*\((?:fatal|InactiveHard|ActiveHard)\)"
+            ),
+        ),
+        (
+            "watchdog",
+            re.compile(
+                r"(?:kernel|userspace|WDT|Gunyah|hardware)\s+watchdog timeout|"
+                r"watchdogd[^\r\n]*watchdog timeout|\b0x8badf00d\b|"
+                r"Spinlock timeout|TLB invalidation IPI timeout|\bNMIPI\b|"
+                r"firmware initialization exceeded deadline|"
+                r"ZIZHAN_DEBUGD:\s+SpringBoard trial timed out"
+            ),
+        ),
+    )
+
+    categories: dict[str, Any] = {}
+    total_hits = 0
+    for cat, rx in rules:
+        cat_hits: list[dict[str, Any]] = []
+        for idx, raw_line in enumerate(lines, 1):
+            if not rx.search(raw_line):
+                continue
+            if cat == "jetsam" and allow_rx and allow_rx.search(raw_line):
+                continue
+            cat_hits.append({"line": idx, "text": scrub_text(raw_line.strip())[:220]})
+        total_hits += len(cat_hits)
+        categories[cat] = {
+            "count": len(cat_hits),
+            "first_line": cat_hits[0]["line"] if cat_hits else None,
+            "samples": cat_hits[:5],
+        }
+
+    soft_watermarks = sum(
+        1 for ln in lines if "exceeded mem limit:" in ln and "(non-fatal)" in ln
+    )
+    return {
+        "verdict": "PASS" if total_hits == 0 else "FAIL",
+        "total_redline_hits": total_hits,
+        "non_fatal_soft_watermarks": soft_watermarks,
+        "categories": categories,
+    }
+
+
+def analyze_klog(
+    raw_bytes: bytes,
+    label: str = "klog",
+    allow_jetsam_proc: str | None = None,
+) -> dict[str, Any]:
+    """Parse one `klog` byte buffer into the canonical 8-dimension doctor report."""
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    raw_text = raw_bytes.decode("latin-1", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    if not raw_bytes or not raw_text.strip():
+        return {
+            "schema": SCHEMA,
+            "label": label,
+            "bytes": len(raw_bytes),
+            "sha256": digest,
+            "overall_verdict": "FAIL",
+            "error": "empty_or_whitespace_klog",
+            "redlines": {"verdict": "FAIL", "total_redline_hits": 0, "categories": {}},
+        }
+
+    split = split_xnulog_zones(raw_text)
+    console_all = split["console"]
+    diag_text = split["diag"]
+    all_lines = console_all.splitlines()
+
+    # Slice to the last cold-boot boundary if multiple boots exist in console
+    boot_starts = [i for i, ln in enumerate(all_lines) if "Darwin Kernel Version" in ln]
+    prior_panics = 0
+    if boot_starts:
+        start_idx = boot_starts[-1]
+        prev_boot = boot_starts[-2] if len(boot_starts) >= 2 else -1
+        lookback = max(prev_boot + 1, start_idx - 32)
+        for pre_i in range(lookback, start_idx):
+            if "pong ram:" in all_lines[pre_i].lower() or "darwinboot" in all_lines[pre_i].lower():
+                start_idx = pre_i
+                break
+        if start_idx > 0:
+            prior_panics = sum(1 for ln in all_lines[:start_idx] if "panic(cpu " in ln)
+        cur_lines = all_lines[start_idx:]
+        ring_wrapped = False
+    else:
+        cur_lines = all_lines
+        ring_wrapped = True
+
+    cur_console = "\n".join(cur_lines)
+    combined_for_gpu = cur_console + ("\n" + diag_text if diag_text else "")
+
+    boot = _extract_boot_milestones(cur_lines, ring_wrapped)
+    gpu_fence = _extract_gpu_fence(combined_for_gpu)
+    dcvs = _extract_dcvs(cur_console)
+    wifi = _extract_wifi(cur_console)
+    batt = _extract_battery_and_thermal(cur_console)
+    sleep = _extract_sleep(cur_console)
+    vpu = _extract_vpu(cur_console)
+    redlines = _extract_redlines(cur_lines, allow_jetsam_proc=allow_jetsam_proc)
+    if sleep["cpu_off_fail"] > 0 and redlines["verdict"] == "PASS":
+        overall = "FAIL"
+    else:
+        overall = "PASS" if redlines["verdict"] == "PASS" else "FAIL"
+
+    return {
+        "schema": SCHEMA,
+        "label": label,
+        "bytes": len(raw_bytes),
+        "lines": len(cur_lines),
+        "sha256": digest,
+        "xnulog_header": split["header"],
+        "zones": split["zones_present"],
+        "prior_boot_panics": prior_panics,
+        "overall_verdict": overall,
+        "boot_milestones": boot,
+        "gpu_fence": gpu_fence,
+        "dcvs": dcvs,
+        "wifi": wifi,
+        "battery_thermal": batt,
+        "sleep": sleep,
+        "vpu": vpu,
+        "redlines": redlines,
+    }
+
+
+def _dig(doc: dict[str, Any], path: Sequence[str]) -> float | int | None:
+    cur: Any = doc
+    for p in path:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(p)
+    return cur if isinstance(cur, (int, float)) and not isinstance(cur, bool) else None
+
+
+def compare_klogs(base_doc: dict[str, Any], cand_doc: dict[str, Any]) -> dict[str, Any]:
+    """Compare baseline A and candidate B across control hygiene, metrics, and redlines."""
+    base_args = base_doc.get("boot_milestones", {}).get("boot_args_map", {})
+    cand_args = cand_doc.get("boot_milestones", {}).get("boot_args_map", {})
+    all_keys = sorted(set(base_args) | set(cand_args))
+    changed_args = {
+        k: {"baseline": base_args.get(k), "candidate": cand_args.get(k)}
+        for k in all_keys
+        if base_args.get(k) != cand_args.get(k)
+    }
+    if len(changed_args) == 0:
+        hygiene = "IDENTICAL_ARGS"
+    elif len(changed_args) == 1:
+        hygiene = "SINGLE_VARIABLE"
+    else:
+        hygiene = "MULTI_VARIABLE_WARNING"
+
+    warnings: list[str] = []
+    if hygiene == "MULTI_VARIABLE_WARNING":
+        warnings.append(
+            f"检测到 {len(changed_args)} 项启动参数同时变化（非严格单变量对照）：{', '.join(changed_args)}"
+        )
+    if base_doc.get("boot_milestones", {}).get("ring_wrapped") or cand_doc.get("boot_milestones", {}).get("ring_wrapped"):
+        warnings.append("至少一轮日志发生了 2 MiB 控制台环形缓冲区回绕（早期启动指标不可直接对比）")
+
+    # (metric_id, label, path, direction: "lower"|"higher", rel_pct_thresh, abs_noise_floor)
+    specs: tuple[tuple[str, str, tuple[str, ...], str, float, float], ...] = (
+        ("springboard_up_s", "SpringBoard 启动耗时 (s)", ("boot_milestones", "springboard_up_s"), "lower", 10.0, 2.0),
+        ("managed_ram_mib", "受管物理内存 (MiB)", ("boot_milestones", "managed_ram_mib"), "higher", 1.0, 16.0),
+        ("fence_wait_avg_us", "GPU Fence 平均等待 (us)", ("gpu_fence", "zc", "fence_wait_avg_us"), "lower", 15.0, 15.0),
+        ("fence_wait_max_us", "GPU Fence 峰值等待 (us)", ("gpu_fence", "zc", "fence_wait_max_us"), "lower", 20.0, 500.0),
+        ("fence_timeouts", "ZC Fence 超时次数", ("gpu_fence", "zc", "fence_timeouts"), "lower", 1.0, 0.5),
+        ("gpu_dcvs_changes", "GPU DCVS 变频次数", ("dcvs", "gpu", "total_changes"), "lower", 15.0, 5.0),
+        ("wifi_rx_frames", "Wi-Fi 接收帧数", ("wifi", "rx_frames"), "higher", 15.0, 20.0),
+        ("steady_off_usb0_mw", "熄屏纯电池稳态功耗 (mW)", ("battery_thermal", "steady_buckets", "display_off_usb_0", "steady_mw_median"), "lower", 10.0, 50.0),
+        ("tsens_max_cpu_c", "TSENS CPU 峰值温度 (°C)", ("battery_thermal", "tsens_max_cpu_c"), "lower", 8.0, 3.0),
+        ("asleep_ms_total", "平台深睡累计时长 (ms)", ("sleep", "asleep_ms_total"), "higher", 10.0, 5000.0),
+        ("vpu_h264_1080p_fps", "VPU 1080p H.264 硬解 (fps)", ("vpu", "h264_1080p_fps"), "higher", 10.0, 5.0),
+        ("vpu_hevc_1080p_fps", "VPU 1080p HEVC 硬解 (fps)", ("vpu", "hevc_1080p_fps"), "higher", 10.0, 5.0),
+        ("vpu_zc_frames", "VPU 零拷贝帧数 (zc_frames)", ("vpu", "zc_frames"), "higher", 5.0, 2.0),
+    )
+
+    metrics_diff: list[dict[str, Any]] = []
+    regressed_metrics: list[str] = []
+    for mid, title, path, direction, pct_th, abs_floor in specs:
+        va = _dig(base_doc, path)
+        vb = _dig(cand_doc, path)
+        if va is None or vb is None:
+            metrics_diff.append(
+                {
+                    "id": mid,
+                    "title": title,
+                    "baseline": va,
+                    "candidate": vb,
+                    "delta": None,
+                    "delta_pct": None,
+                    "status": "INCOMPARABLE",
+                }
+            )
+            continue
+        delta = round(float(vb) - float(va), 3)
+        delta_pct = round(100.0 * delta / abs(float(va)), 2) if va != 0 else (0.0 if delta == 0 else None)
+        status = "NEUTRAL"
+        if abs(delta) > abs_floor:
+            if direction == "lower":
+                if delta_pct is not None and delta_pct >= pct_th:
+                    status = "REGRESSED"
+                elif delta_pct is not None and delta_pct <= -10.0:
+                    status = "IMPROVED"
+                elif va == 0 and delta > abs_floor:
+                    status = "REGRESSED"
+            else:
+                if delta_pct is not None and delta_pct <= -pct_th:
+                    status = "REGRESSED"
+                elif delta_pct is not None and delta_pct >= 10.0:
+                    status = "IMPROVED"
+        if status == "REGRESSED":
+            regressed_metrics.append(mid)
+        metrics_diff.append(
+            {
+                "id": mid,
+                "title": title,
+                "baseline": va,
+                "candidate": vb,
+                "delta": delta,
+                "delta_pct": delta_pct,
+                "status": status,
+            }
+        )
+
+    base_rl = base_doc.get("redlines", {}).get("categories", {})
+    cand_rl = cand_doc.get("redlines", {}).get("categories", {})
+    redline_diff: dict[str, Any] = {}
+    blocker_regressions: list[str] = []
+    for cat in sorted(set(base_rl) | set(cand_rl)):
+        ca = int(base_rl.get(cat, {}).get("count", 0))
+        cb = int(cand_rl.get(cat, {}).get("count", 0))
+        if cb > 0 and cb > ca:
+            st_s = "BLOCKER_REGRESSION"
+            blocker_regressions.append(cat)
+        elif cb > 0:
+            st_s = "PERSISTENT_REDLINE"
+            blocker_regressions.append(cat)
+        elif ca > 0 and cb == 0:
+            st_s = "FIXED"
+        else:
+            st_s = "CLEAN"
+        redline_diff[cat] = {"baseline": ca, "candidate": cb, "status": st_s}
+
+    overall = "FAIL" if blocker_regressions or cand_doc.get("overall_verdict") == "FAIL" else "PASS"
+    return {
+        "schema": f"{SCHEMA}-ab",
+        "overall_verdict": overall,
+        "control_hygiene": hygiene,
+        "changed_boot_args": changed_args,
+        "warnings": warnings,
+        "baseline": {"label": base_doc.get("label"), "sha256": base_doc.get("sha256"), "bytes": base_doc.get("bytes")},
+        "candidate": {"label": cand_doc.get("label"), "sha256": cand_doc.get("sha256"), "bytes": cand_doc.get("bytes")},
+        "metrics_diff": metrics_diff,
+        "regressed_metrics": regressed_metrics,
+        "redline_diff": redline_diff,
+        "blocker_regressions": blocker_regressions,
+    }
+
+
+def render_single_markdown(doc: dict[str, Any]) -> str:
+    if doc.get("error"):
+        return f"# `klog` 体检报告（`{doc['label']}`）\n\n- **结论**：**`FAIL`**（`{doc['error']}`）\n"
+    bm = doc["boot_milestones"]
+    gf = doc["gpu_fence"]
+    zc = gf.get("zc") or {}
+    lcp = gf.get("live_cp") or {}
+    dc = (doc["dcvs"].get("gpu") or {})
+    wf = doc["wifi"]
+    bt = doc["battery_thermal"]
+    sl = doc["sleep"]
+    vp = doc["vpu"]
+    rl = doc["redlines"]
+
+    lines = [
+        f"# `klog` 结构化体检报告（`{doc['label']}`）",
+        "",
+        f"- **综合结论**：**`{doc['overall_verdict']}`**（红线门禁：`{rl['verdict']}`，命中 `{rl['total_redline_hits']}` 条）",
+        f"- **日志摘要**：`{doc['bytes']}` B，`{doc['lines']}` 行，`SHA-256={doc['sha256'][:16]}…`，控制台回绕=`{bm['ring_wrapped']}`",
+        "",
+        "## 1. 八维核心指标总览",
+        "",
+        "| 维度 | 核心观测值 |",
+        "| --- | --- |",
+        (
+            f"| **冷启动里程碑** | 受管内存 `{bm['managed_ram_mib']}` MiB (`{bm['owned_banks']}` banks), "
+            f"在线核 `{bm['cpus_online_observed']}`, CNTV `{bm['armcpu_cntv_since_pon_s']}` s, "
+            f"`SpringBoard` 就绪 `{bm['springboard_up_s']}` s, Data 错误 `{bm['data_seed_errors']}` |"
+        ),
+        (
+            f"| **GPU Fence 与帧** | ZC `{zc.get('frames')}` 帧 (in-place `{zc.get('in_place_pct')}`%), "
+            f"fence avg=`{zc.get('fence_wait_avg_us')}` / max=`{zc.get('fence_wait_max_us')}` us (timeouts=`{zc.get('fence_timeouts')}`), "
+            f"live CP `{lcp.get('retired')}/{lcp.get('submitted')}`, 真实超时 `{gf.get('real_wait_timeouts')}`, 缺槽 `{gf.get('slot_none_free')}` |"
+        ),
+        (
+            f"| **DCVS 调频驻留** | GPU 样本 `{dc.get('samples')}`, busy med=`{dc.get('busy_median_pct')}`%, "
+            f"MHz med=`{dc.get('mhz_median')}`, 变频 `{dc.get('total_changes')}` 次 (失败 `{dc.get('failed_transitions')}`) |"
+        ),
+        (
+            f"| **Wi-Fi 状态** | state=`{wf.get('last_state')}`, RX 帧=`{wf.get('rx_frames')}`, "
+            f"HTTPS 2xx=`{wf.get('https_2xx_count')}`, 错误行=`{wf.get('error_lines')}` |"
+        ),
+        (
+            f"| **电池与温控** | 电量 `{bt.get('soc_start_pct')}% -> {bt.get('soc_end_pct')}%`, "
+            f"深睡功耗 med=`{bt.get('deep_sleep_mw_median')}` mW, "
+            f"TSENS 峰值 CPU=`{bt.get('tsens_max_cpu_c')}` °C / GPU=`{bt.get('tsens_max_gpu_c')}` °C (限频窗 `{bt.get('thermal_capped_windows')}`) |"
+        ),
+        (
+            f"| **深睡与核离线** | 唤醒 `{sl['wake_count']}` 次, `asleep_ms` 累计=`{sl['asleep_ms_total']}` ms, "
+            f"`cpu_off_fail`=`{sl['cpu_off_fail']}`, 离线切换 `{sl['cpu_offline_transitions']}` 次 (失败 `{sl['cpu_offline_failed']}`) |"
+        ),
+        (
+            f"| **VPU 硬解/硬编** | 状态=`{vp['vt_verdict']}`, `zc_frames`=`{vp['zc_frames']}`, "
+            f"1080p H.264=`{vp['h264_1080p_fps']}` fps (`p50={vp['h264_1080p_p50_us']}` us), "
+            f"1080p HEVC=`{vp['hevc_1080p_fps']}` fps (`p50={vp['hevc_1080p_p50_us']}` us), "
+            f"`auto_offs`=`{vp['auto_offs']}`, `quarantine`=`{vp['quarantine_max']}` |"
+        ),
+        "",
+        "## 2. 零容忍红线门禁（8 项）",
+        "",
+        "| 红线类别 | 命中次数 | 首次出现行 | 样本摘要 |",
+        "| --- | ---: | ---: | --- |",
+    ]
+    for cat, info in rl["categories"].items():
+        sample_s = info["samples"][0]["text"].replace("|", "\\|") if info["samples"] else "-"
+        fl = str(info["first_line"]) if info["first_line"] is not None else "-"
+        lines.append(f"| `{cat}` | **{info['count']}** | {fl} | {sample_s} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_ab_markdown(ab: dict[str, Any]) -> str:
+    lines = [
+        f"# `klog` 单变量 A/B 对比报告（`{ab['baseline']['label']}` vs `{ab['candidate']['label']}`）",
+        "",
+        f"- **综合门禁**：**`{ab['overall_verdict']}`**",
+        f"- **控制变量审计**：`{ab['control_hygiene']}`",
+        f"- **基线 A**：`{ab['baseline']['label']}` (`{ab['baseline']['bytes']}` B, `{str(ab['baseline']['sha256'])[:12]}…`)",
+        f"- **候选 B**：`{ab['candidate']['label']}` (`{ab['candidate']['bytes']}` B, `{str(ab['candidate']['sha256'])[:12]}…`)",
+    ]
+    if ab["warnings"]:
+        lines.append("")
+        lines.append("> [!WARNING]")
+        for w in ab["warnings"]:
+            lines.append(f"> - {w}")
+    if ab["changed_boot_args"]:
+        lines.extend(["", "## 1. 启动参数差异（除 `epoch=` 外）", "", "| 参数 | 基线 A | 候选 B |", "| --- | --- | --- |"])
+        for k, pair in ab["changed_boot_args"].items():
+            lines.append(f"| `{k}` | `{pair['baseline']}` | `{pair['candidate']}` |")
+
+    lines.extend(
+        [
+            "",
+            "## 2. 核心指标 A/B 对比",
+            "",
+            "| 指标 | 基线 A | 候选 B | 绝对差 (B-A) | 相对变化 | 判定 |",
+            "| --- | ---: | ---: | ---: | ---: | --- |",
+        ]
+    )
+    for row in ab["metrics_diff"]:
+        pct_s = f"{row['delta_pct']:+.1f}%" if row["delta_pct"] is not None else "-"
+        d_s = f"{row['delta']:+g}" if row["delta"] is not None else "-"
+        lines.append(
+            f"| {row['title']} | `{row['baseline']}` | `{row['candidate']}` | `{d_s}` | `{pct_s}` | **`{row['status']}`** |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 3. 零容忍红线对比",
+            "",
+            "| 红线类别 | 基线 A | 候选 B | 状态 |",
+            "| --- | ---: | ---: | --- |",
+        ]
+    )
+    for cat, info in ab["redline_diff"].items():
+        lines.append(f"| `{cat}` | {info['baseline']} | {info['candidate']} | **`{info['status']}`** |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Structured klog doctor and single-variable A/B comparator.")
+    p.add_argument("klog", nargs="?", help="Path to single klog file (omit when using --baseline/--candidate)")
+    p.add_argument("--baseline", help="Baseline klog A path for A/B comparison")
+    p.add_argument("--candidate", help="Candidate klog B path for A/B comparison")
+    p.add_argument("--label", help="Custom label in single-log mode")
+    p.add_argument("--allow-jetsam-proc", default=None, help="Regex of controlled test processes exempted from Jetsam redline")
+    p.add_argument("--json", dest="json_out", help="Write structured JSON report to path")
+    p.add_argument("--md", dest="md_out", help="Write Markdown summary report to path")
+    p.add_argument("--strict", action="store_true", help="Exit 1 on metric regressions in A/B mode as well as redlines")
+    p.add_argument("--quiet", action="store_true", help="Suppress Markdown stdout printing")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    ab_mode = bool(args.baseline or args.candidate)
+    if ab_mode:
+        if not (args.baseline and args.candidate) or args.klog:
+            parser.error("Use either <klog> OR both --baseline <A> --candidate <B>")
+        pa, pb = Path(args.baseline), Path(args.candidate)
+        if not pa.is_file() or not pb.is_file():
+            parser.error("Both --baseline and --candidate must be existing files")
+        doc_a = analyze_klog(pa.read_bytes(), label=pa.stem, allow_jetsam_proc=args.allow_jetsam_proc)
+        doc_b = analyze_klog(pb.read_bytes(), label=pb.stem, allow_jetsam_proc=args.allow_jetsam_proc)
+        payload = compare_klogs(doc_a, doc_b)
+        md_text = render_ab_markdown(payload)
+        rc = 0 if payload["overall_verdict"] == "PASS" else 1
+        if args.strict and payload["regressed_metrics"]:
+            rc = 1
+    else:
+        if not args.klog:
+            parser.error("Pass <klog> or --baseline <A> --candidate <B>")
+        pk = Path(args.klog)
+        if not pk.is_file():
+            parser.error(f"klog file not found: {pk}")
+        doc = analyze_klog(pk.read_bytes(), label=args.label or pk.stem, allow_jetsam_proc=args.allow_jetsam_proc)
+        payload = doc
+        md_text = render_single_markdown(doc)
+        rc = 0 if doc["overall_verdict"] == "PASS" else 1
+
+    clean_json = scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    clean_md = scrub_text(md_text)
+    if args.json_out:
+        out_j = Path(args.json_out)
+        out_j.parent.mkdir(parents=True, exist_ok=True)
+        out_j.write_text(clean_json, encoding="utf-8")
+    if args.md_out:
+        out_m = Path(args.md_out)
+        out_m.parent.mkdir(parents=True, exist_ok=True)
+        out_m.write_text(clean_md, encoding="utf-8")
+    if not args.quiet:
+        sys.stdout.write(clean_md)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

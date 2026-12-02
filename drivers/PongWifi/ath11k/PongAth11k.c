@@ -18,7 +18,6 @@ void pong_ath11k_pci_exit(void);
 int mhi_init_hook(void);
 int nw_qrtr_mhi_register(void);
 void nw_qrtr_mhi_unregister(void);
-void lx_irq_raise_all(void);
 
 struct nw_wifi_stats nw_wifi_stats;
 static int running;
@@ -80,8 +79,13 @@ int nw_wifi_step(void)
 {
     if (!running) return 0;
     const unsigned frames = nw_wifi_stats.frames;
-    if (firmware_error) return firmware_error;
-    lx_irq_raise_all(); lx_pump();
+    if (firmware_error) {
+        return firmware_error;
+    }
+    /* zizhan P0-1: rely on lx_pump()'s pong_wifi_irq_due(t) (local RC MsiStatus
+     * W1C + zizhan_wifi_raise_ms fallback) so idle 5 ms passes do not force ~16
+     * cross-PCIe BAR MMIO handler reads and break ASPM L1 residency. */
+    lx_pump();
     if (firmware_error) return firmware_error;
     if (registered_hw && registered_hw == nw_wifi_hw()) {
         struct ath11k *ar = registered_hw->priv;

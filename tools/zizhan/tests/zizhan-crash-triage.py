@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Deterministic host unit tests for tools/zizhan/mac/zizhan-crash-triage.py."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[3]
+TRIAGE = REPO / "tools/zizhan/mac/zizhan-crash-triage.py"
+
+
+def build_synthetic_macho64(
+    text_vmaddr: int,
+    uuid_hex: str,
+    symbols: list[tuple[int, str]],
+    text_vmsize: int = 0x10000,
+) -> bytes:
+    """Synthesize a valid little-endian arm64 MH_MAGIC_64 binary with __TEXT, LC_UUID, and LC_SYMTAB."""
+    # Build string table + nlist_64 array
+    strtab = bytearray(b"\x00")
+    symtab = bytearray()
+    for rel_off, sym_name in symbols:
+        strx = len(strtab)
+        raw_name = sym_name.encode("utf-8") + b"\x00"
+        strtab.extend(raw_name)
+        # nlist_64: n_strx(I), n_type(B=0x0f N_SECT|N_EXT), n_sect(B=1), n_desc(H=0), n_value(Q)
+        symtab.extend(struct.pack("<IBBHQ", strx, 0x0F, 1, 0, text_vmaddr + rel_off))
+    while len(strtab) % 8:
+        strtab.append(0)
+
+    # Commands: LC_SEGMENT_64 (__TEXT, 1 section, 152 B) + LC_UUID (24 B) + LC_SYMTAB (24 B) = 200 B
+    code_off = 0x400
+    symoff = 0x800
+    stroff = symoff + len(symtab)
+    total_len = max(0x1000, stroff + len(strtab))
+
+    seg_cmd = bytearray(152)
+    struct.pack_into("<II", seg_cmd, 0, 0x19, 152)
+    seg_cmd[8:14] = b"__TEXT"
+    struct.pack_into("<QQQQII", seg_cmd, 24, text_vmaddr, text_vmsize, 0, total_len, 5, 5)
+    struct.pack_into("<II", seg_cmd, 64, 1, 0)
+    # section_64 at offset 72
+    seg_cmd[72:78] = b"__text"
+    seg_cmd[88:94] = b"__TEXT"
+    struct.pack_into("<QQIIIIIIII", seg_cmd, 104, text_vmaddr + code_off, 0x400, code_off, 2, 0, 0, 0x80000400, 0, 0, 0)
+
+    uuid_bytes = bytes.fromhex(uuid_hex.replace("-", ""))
+    uuid_cmd = struct.pack("<II16s", 0x1B, 24, uuid_bytes)
+    sym_cmd = struct.pack("<IIIIII", 0x02, 24, symoff, len(symbols), stroff, len(strtab))
+
+    cmds = bytes(seg_cmd) + uuid_cmd + sym_cmd
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 3, len(cmds), 0x85, 0)
+
+    buf = bytearray(total_len)
+    buf[0:32] = hdr
+    buf[32 : 32 + len(cmds)] = cmds
+    buf[symoff : symoff + len(symtab)] = symtab
+    buf[stroff : stroff + len(strtab)] = strtab
+    return bytes(buf)
+
+
+class CrashTriageHostTests(unittest.TestCase):
+    def _run_triage(self, args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env.pop("ZIZHAN_DSC_DIR", None)
+        env.pop("ZIZHAN_DSC", None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(TRIAGE), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+        )
+
+    def test_ips_v2_dual_space_and_uuid_warning(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-ips-") as td:
+            td_p = Path(td)
+            dsc_dir = td_p / "dsc"
+            (dsc_dir / "System/Library/PrivateFrameworks").mkdir(parents=True)
+            uikit_p = dsc_dir / "System/Library/PrivateFrameworks/UIKitCore"
+            uikit_uuid = "11111111222233334444555566667777"
+            uikit_p.write_bytes(
+                build_synthetic_macho64(0x190000000, uikit_uuid, [(0x1000, "_UIApplicationMainLoop")])
+            )
+
+            app_p = td_p / "ReaderApp"
+            app_uuid = "aaaaaaaabbbbccccddddeeeeffffffff"
+            app_p.write_bytes(
+                build_synthetic_macho64(0x100000000, app_uuid, [(0x800, "_reader_parse_chapter")])
+            )
+
+            cache_slide = 0x11D20000
+            app_slide = 0x4A8000
+            ips_hdr = {"app_name": "ReaderApp", "timestamp": "2026-12-02 02:00:00", "os_version": "iPhone OS 18.7.10 (22H374)", "bug_type": "309"}
+            ips_body = {
+                "procName": "ReaderApp",
+                "pid": 432,
+                "bundleInfo": {"CFBundleIdentifier": "com.example.reader"},
+                "sharedCache": {"base": 0x180000000 + cache_slide, "size": 0x40000000},
+                "exception": {"type": "EXC_BAD_ACCESS", "signal": "SIGSEGV", "codes": "0x0000000000000001, 0x0000000000000010"},
+                "faultingThread": 0,
+                "usedImages": [
+                    {"base": 0x100000000 + app_slide, "size": 0x10000, "name": "ReaderApp", "uuid": app_uuid, "source": "A"},
+                    {"base": 0x190000000 + cache_slide, "size": 0x10000, "name": "UIKitCore", "uuid": uikit_uuid, "source": "P"},
+                ],
+                "threads": [
+                    {
+                        "frames": [
+                            {"imageIndex": 0, "imageOffset": 0x818},
+                            {"imageIndex": 1, "imageOffset": 0x1024},
+                        ]
+                    }
+                ],
+            }
+            ips_p = td_p / "ReaderApp-2026.ips"
+            ips_p.write_text(json.dumps(ips_hdr) + "\n" + json.dumps(ips_body) + "\n", encoding="utf-8")
+            out_j = td_p / "out.json"
+
+            res = self._run_triage([str(ips_p), "--dsc-dir", str(dsc_dir), "--binary", str(app_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 1)
+            c0 = doc["crashes"][0]
+            self.assertEqual(c0["category"], "SIGSEGV_BAD_ACCESS")
+            self.assertEqual(c0["fault_addr"], "0x10")
+            self.assertIn("ReaderApp: reader_parse_chapter + 0x18", c0["frames"][0]["symbol"])
+            self.assertIn("UIKitCore: UIApplicationMainLoop + 0x24", c0["frames"][1]["symbol"])
+            self.assertEqual(doc["warnings"], [])
+
+            # Trigger UUID mismatch warning
+            ips_body["usedImages"][0]["uuid"] = "99999999999999999999999999999999"
+            ips_p.write_text(json.dumps(ips_hdr) + "\n" + json.dumps(ips_body) + "\n", encoding="utf-8")
+            self._run_triage([str(ips_p), "--dsc-dir", str(dsc_dir), "--binary", str(app_p), "--json", str(out_j), "--quiet"])
+            doc_warn = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertTrue(any("UUID_MISMATCH_WARNING" in w for w in doc_warn["warnings"]))
+
+    def test_pong_ui_exception_abort_and_app18_fatal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-klog-") as td:
+            td_p = Path(td)
+            dsc_dir = td_p / "dsc"
+            dsc_dir.mkdir()
+            (dsc_dir / "CoreFoundation").write_bytes(
+                build_synthetic_macho64(0x185000000, "22222222333344445555666677778888", [(0x900, "___exceptionPreprocess")])
+            )
+            app_p = td_p / "MyReader"
+            app_p.write_bytes(
+                build_synthetic_macho64(0x100000000, "33333333444455556666777788889999", [(0x500, "_my_reader_open_book")])
+            )
+
+            slide = 0x10000000
+            klog_text = "\n".join(
+                [
+                    f"Pong UI crash: kbd[122] exception=6 code=0x1/0x0 pc=0x{0x185000910 + slide:x} lr=0x{0x185000904 + slide:x} sp=0x16fdff100 cache_slide=0x{slide:x}",
+                    "Pong UI crash: x0 text=NSInvalidArgumentException: nil dictionary key",
+                    f"Pong UI crash: frame0 lr=0x{0x185000920 + slide:x}",
+                    f"Pong UI crash: DemoCam[301] abort ns=6 code=0x4 pc=0x{0x185000900 + slide:x} lr=0x{0x185000900 + slide:x} sp=0x16fdfe000 cache_slide=0x{slide:x} why=Symbol not found: _FigCaptureSourceCopySources",
+                    f"Zizhan App18 MyReader image=/var/containers/Bundle/Application/UUID/MyReader.app/MyReader slide=4a8000 cache=0x{0x180000000 + slide:x} bytes=40000",
+                    f"Zizhan App18 fatal signal=11 pc={0x100000514 + 0x4a8000:x} lr={0x185000908 + slide:x} sp=16fdf0000 x0=4",
+                ]
+            )
+            log_p = td_p / "klog.txt"
+            log_p.write_text(klog_text + "\n", encoding="utf-8")
+            out_j = td_p / "triage.json"
+
+            res = self._run_triage([str(log_p), "--dsc-dir", str(dsc_dir), "--binary", str(app_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 3)
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+
+            self.assertEqual(by_proc["kbd"]["category"], "ABORT_OR_WATCHDOG")
+            self.assertIn("NSInvalidArgumentException", by_proc["kbd"]["register_texts"][0])
+            self.assertIn("CoreFoundation: __exceptionPreprocess + 0x10", by_proc["kbd"]["frames"][0]["symbol"])
+
+            self.assertEqual(by_proc["DemoCam"]["category"], "DYLD_MISSING_SYMBOL")
+            self.assertIn("_FigCaptureSourceCopySources", by_proc["DemoCam"]["summary"])
+
+            self.assertEqual(by_proc["MyReader"]["category"], "SIGSEGV_BAD_ACCESS")
+            self.assertIn("MyReader: my_reader_open_book + 0x14", by_proc["MyReader"]["frames"][0]["symbol"])
+
+    def test_jetsam_codesign_metal_vt_kernel_and_no_dsc_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-cats-") as td:
+            td_p = Path(td)
+
+            # 1. Jetsam 298 .ips
+            jet_p = td_p / "JetsamEvent.ips"
+            jet_p.write_text(
+                json.dumps({"bug_type": "298", "timestamp": "2026-12-02"})
+                + "\n"
+                + json.dumps(
+                    {
+                        "memoryStatus": {"pageSize": 16384},
+                        "processes": [{"name": "HeavyGame", "pid": 701, "rpages": 65536, "reason": "per-process-limit"}],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 2. Metal, VideoToolbox, Codesign, and Kernel Panic in log
+            kern_bin = td_p / "mach.development"
+            kern_bin.write_bytes(
+                build_synthetic_macho64(0xFFFFFE0007000000, "44444444555566667777888899990000", [(0x1200, "_zizhan_smmu_panic")])
+            )
+            dsc_dir = td_p / "dsc"
+            dsc_dir.mkdir()
+            (dsc_dir / "libvulkan_freedreno.dylib").write_bytes(
+                build_synthetic_macho64(0x195000000, "55555555666677778888999900001111", [(0x600, "_tu_CreateGraphicsPipelines")])
+            )
+            (dsc_dir / "VideoToolboxParavirtualizationSupport").write_bytes(
+                build_synthetic_macho64(0x198000000, "66666666777788889999000011112222", [(0x700, "_vtpv_decode_frame")])
+            )
+
+            log_p = td_p / "mixed.log"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: UnsignedApp[401] exception=1 code=0x32/0x100004000 pc=0x100004000 lr=0x100004000 sp=0x16fdff000 cache_slide=0x0",
+                        "Pong UI crash: Game3D[402] exception=1 code=0x1/0x20 pc=0x195000608 lr=0x195000600 sp=0x16fdff000 cache_slide=0x0",
+                        "Pong UI crash: PlayerApp[403] exception=1 code=0x1/0x30 pc=0x198000710 lr=0x198000700 sp=0x16fdff000 cache_slide=0x0",
+                        f"panic(cpu 1 caller 0x{0xFFFFFE0007001208 + 0x100000:x}): SMMU unhandled context fault",
+                        "Kernel slide: 0x0000000000100000",
+                        f"lr: 0x{0xFFFFFE0007001204 + 0x100000:x} fp: 0xfffffe8000111000",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            out_j = td_p / "cats.json"
+            res = self._run_triage(
+                [str(jet_p), str(log_p), "--dsc-dir", str(dsc_dir), "--kernel", str(kern_bin), "--json", str(out_j), "--quiet"]
+            )
+            self.assertEqual(res.returncode, 0)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertEqual(by_proc["HeavyGame"]["category"], "JETSAM_OOM")
+            self.assertAlmostEqual(by_proc["HeavyGame"]["footprint_mib"], 1024.0)
+            self.assertEqual(by_proc["UnsignedApp"]["category"], "SANDBOX_OR_CODESIGN")
+            self.assertEqual(by_proc["Game3D"]["category"], "METAL_GPU")
+            self.assertEqual(by_proc["PlayerApp"]["category"], "VIDEOTOOLBOX_MEDIA")
+            self.assertEqual(by_proc["kernel_task"]["category"], "ABORT_OR_WATCHDOG")
+            self.assertIn("zizhan_smmu_panic + 0x8", by_proc["kernel_task"]["frames"][0]["symbol"])
+
+            # Graceful degradation when NO DSC is configured at all
+            no_dsc_j = td_p / "no-dsc.json"
+            res_nodsc = self._run_triage([str(log_p), "--json", str(no_dsc_j), "--quiet"])
+            self.assertEqual(res_nodsc.returncode, 0)
+            doc_nodsc = json.loads(no_dsc_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc_nodsc["symbolication_tier"], "unsymbolicated_offset")
+            self.assertFalse(doc_nodsc["dsc_configured"])
+
+
+if __name__ == "__main__":
+    unittest.main()

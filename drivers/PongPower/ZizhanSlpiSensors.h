@@ -185,7 +185,7 @@ inline uint32_t poll_sleep_ms(const QuiesceState &q, bool fast_bringup) {
   if (fast_bringup) {
     return 1u;
   }
-  return q.quiesced ? 250u : 10u;
+  return q.quiesced ? 250u : 25u;
 }
 
 inline uint32_t isqrt64(uint64_t x) {

@@ -18,7 +18,10 @@ enum {
     PONG_WIFI_FALLBACK_IDLE_MS      = 20u,
     PONG_WIFI_FALLBACK_RAISE_MS     = 25u,
     PONG_WIFI_WAKE_BOOST_MS         = 2000u,
-    PONG_WIFI_SLEEP_DRAIN_WAIT_MS   = 150u
+    PONG_WIFI_SLEEP_DRAIN_WAIT_MS   = 150u,
+    PONG_WIFI_BUSY_BURST_MAX        = 16u,
+    PONG_WIFI_BUSY_BUDGET_US        = 500u,
+    PONG_WIFI_UNASSOC_IDLE_MIN_MS   = 25u
 };
 
 typedef struct {
@@ -153,6 +156,132 @@ static inline uint32_t pong_wifi_effective_raise_ms(uint32_t base_raise_ms,
         eff = PONG_WIFI_FALLBACK_RAISE_MS;
     }
     return eff;
+}
+
+static inline uint32_t pong_wifi_effective_idle_ms_state(uint32_t base_idle_ms,
+                                                         int display_off,
+                                                         int wake_boost,
+                                                         int msi_masked,
+                                                         int unassoc_idle)
+{
+    uint32_t eff = pong_wifi_effective_idle_ms(base_idle_ms, display_off, wake_boost, msi_masked);
+    if (unassoc_idle && !wake_boost && !msi_masked && eff < PONG_WIFI_UNASSOC_IDLE_MIN_MS) {
+        eff = PONG_WIFI_UNASSOC_IDLE_MIN_MS;
+    }
+    return eff;
+}
+
+typedef struct {
+    uint64_t last_raise_ms;
+    uint32_t seen_arrivals;
+    uint32_t dbi_w1c_wakes;
+    uint32_t fallback_raises;
+    uint8_t initialized;
+} PongWifiIrqGate;
+
+static inline void pong_wifi_irq_gate_init(PongWifiIrqGate *gate)
+{
+    if (gate) {
+        memset(gate, 0, sizeof(*gate));
+    }
+}
+
+/* zizhan P0-1: decides whether lx_pump() raises emulated ath11k/MHI interrupts.
+ *  - legacy_or_force != 0 (zizhan_wifi_legacy_step=1, cold init, or sleep drain):
+ *    raises immediately.
+ *  - msi_arrivals != gate->seen_arrivals (GIC SPI140 MSI delivered): raises immediately.
+ *  - msi_arrivals == 0 && dbi_msi_status != 0 (local SoC RC DBI 0x830 latched endpoint
+ *    MSI bits without waking SPI140): sets *w1c_out = dbi_msi_status for local W1C clear
+ *    without crossing the PCIe link, and raises immediately.
+ *  - Otherwise raises only after eff_raise_ms (100 ms screen-on / 500 ms screen-off). */
+static inline int pong_wifi_irq_gate_due(PongWifiIrqGate *gate,
+                                         uint64_t now_ms,
+                                         uint32_t msi_arrivals,
+                                         uint32_t dbi_msi_status,
+                                         uint32_t eff_raise_ms,
+                                         int legacy_or_force,
+                                         uint32_t *w1c_out)
+{
+    if (w1c_out) {
+        *w1c_out = 0u;
+    }
+    if (!gate) {
+        return 1;
+    }
+    if (legacy_or_force) {
+        gate->seen_arrivals = msi_arrivals;
+        gate->last_raise_ms = now_ms;
+        gate->initialized = 1u;
+        return 1;
+    }
+    if (msi_arrivals != gate->seen_arrivals) {
+        gate->seen_arrivals = msi_arrivals;
+        gate->last_raise_ms = now_ms;
+        gate->initialized = 1u;
+        return 1;
+    }
+    if (msi_arrivals == 0u && dbi_msi_status != 0u) {
+        if (w1c_out) {
+            *w1c_out = dbi_msi_status;
+        }
+        gate->dbi_w1c_wakes++;
+        gate->last_raise_ms = now_ms;
+        gate->initialized = 1u;
+        return 1;
+    }
+    if (!gate->initialized || (now_ms - gate->last_raise_ms) >= (uint64_t)eff_raise_ms) {
+        gate->fallback_raises++;
+        gate->last_raise_ms = now_ms;
+        gate->initialized = 1u;
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint32_t streak;
+    uint64_t burst_start_us;
+} PongWifiBusyBudget;
+
+static inline void pong_wifi_busy_reset(PongWifiBusyBudget *b)
+{
+    if (b) {
+        b->streak = 0u;
+        b->burst_start_us = 0ull;
+    }
+}
+
+/* zizhan P0-1: allows up to 16 inline drain steps (bounded by 500 us) while RX/TX
+ * rings remain busy before yielding via IOSleep(1). */
+static inline int pong_wifi_busy_should_yield(PongWifiBusyBudget *b,
+                                              int busy,
+                                              uint64_t now_us,
+                                              int legacy_step)
+{
+    if (!b || !busy) {
+        if (b) {
+            b->streak = 0u;
+            b->burst_start_us = 0ull;
+        }
+        return 0;
+    }
+    if (legacy_step) {
+        b->streak = 0u;
+        b->burst_start_us = 0ull;
+        return 1;
+    }
+    if (b->streak == 0u) {
+        b->burst_start_us = now_us;
+    }
+    b->streak++;
+    if (b->streak >= PONG_WIFI_BUSY_BURST_MAX ||
+        (now_us >= b->burst_start_us &&
+         (now_us - b->burst_start_us) >= (uint64_t)PONG_WIFI_BUSY_BUDGET_US)) {
+        b->streak = 0u;
+        b->burst_start_us = 0ull;
+        return 1;
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

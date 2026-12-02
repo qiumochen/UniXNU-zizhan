@@ -32,6 +32,7 @@
 #include <stdarg.h>
 #include <errno.h>
 #include <stdlib.h>
+#include "zizhan-bt-virt-open18.h"
 
 CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
 
@@ -179,12 +180,43 @@ static int bt_tty_open(int flags)
     }
     return fd;
 }
-/* bt-39: HCI init (0x1001c2374) fails after VSC init; log the HCI bytes bluetoothd writes and reads on the VIRT fds. */
+/* bt-39: HCI init (0x1001c2374) fails after VSC init; log the HCI bytes bluetoothd writes and reads on the VIRT fds
+ * when explicitly enabled via zizhan_bt_oilog=1 / zizhan_bt_hcilog=1 or ZIZHAN_BT_OILOG=1 / ZIZHAN_BT_HCILOG=1. */
 static int bt_virt_tx_fd = -1, bt_virt_rx_fd = -1;
+static int bt_hci_log_enabled;
 static unsigned bt_hci_logged;
+
+static int bt_has_bootarg_flag(const char *args, const char *key_eq_val)
+{
+    if (!args || !key_eq_val || !*key_eq_val) {
+        return 0;
+    }
+    const size_t len = strlen(key_eq_val);
+    const char *p = args;
+    while ((p = strstr(p, key_eq_val)) != NULL) {
+        const int left_ok = (p == args || p[-1] == ' ' || p[-1] == '\t');
+        const char right = p[len];
+        const int right_ok = (right == '\0' || right == ' ' || right == '\t');
+        if (left_ok && right_ok) {
+            return 1;
+        }
+        p += len;
+    }
+    return 0;
+}
+
+static int bt_env_enabled(const char *name)
+{
+    const char *v = getenv(name);
+    if (!v) {
+        return 0;
+    }
+    return v[0] == '1' && v[1] == '\0';
+}
+
 static void bt_hci_log(const char *dir, const void *buf, ssize_t n)
 {
-    if (n <= 0 || bt_hci_logged >= 600) {
+    if (!bt_hci_log_enabled || n <= 0 || bt_hci_logged >= 600) {
         return;
     }
     bt_hci_logged++;
@@ -236,29 +268,29 @@ static ssize_t bt_read(int fd, void *buf, size_t n)
     }
     return r;
 }
+static ZizhanBtVirtState g_bt_virt = {-1, -1, -1};
+static int bt_tty_open_cb(int open_flags, void *ctx)
+{
+    (void)ctx;
+    return bt_tty_open(open_flags);
+}
 static int bt_virt_open(const char *path, int flags)
 {
-    static int write_fd = -1;
-    size_t n = strlen(BT_VIRT_NAME);
-    if (strncmp(path, BT_VIRT_NAME, n) != 0) {
+    int fd = zizhan_bt_virt_open_with(&g_bt_virt, BT_VIRT_NAME, path, flags, bt_tty_open_cb, NULL);
+    if (fd == -2) {
         return -2;
     }
-    int fd = -1;
-    if (strcmp(path + n, "-in") == 0) {
-        fd = bt_tty_open(O_WRONLY);
-        write_fd = fd;
-        bt_virt_tx_fd = fd;
-    } else if (strcmp(path + n, "-out") == 0) {
-        fd = bt_tty_open(O_RDONLY | (flags & O_NONBLOCK));
-        if (fd < 0 && write_fd >= 0) {
-            fd = dup(write_fd);   /* a second open was refused: share the description (flags are shared too) */
-        }
-        bt_virt_rx_fd = fd;
-    } else {
-        return -2;
-    }
+    bt_virt_tx_fd = g_bt_virt.tx_fd;
+    bt_virt_rx_fd = g_bt_virt.rx_fd;
     fprintf(stderr, "Zizhan BT: VIRT %s -> %s fd=%d\n", path, BT_TTY, fd);
     return fd;
+}
+static int bt_close(int fd)
+{
+    zizhan_bt_virt_note_close(&g_bt_virt, fd);
+    bt_virt_tx_fd = g_bt_virt.tx_fd;
+    bt_virt_rx_fd = g_bt_virt.rx_fd;
+    return close(fd);
 }
 static int bt_open(const char *path, int flags, ...)
 {
@@ -416,8 +448,8 @@ static void *bt_vse_watch(void *arg)
 /*
  * bt-41: HCI init ends with "Bluetooth error - restarting" right after the last command succeeds, so the reason is a
  * local check. bluetoothd's own OI log functions (printf-like: fmt in x0, the rest on the stack) are internal, so with
- * code signing enforcement off the constructor patches their entries with a jump to bt_oi_log, which prints the format
- * and its arguments (%s as text, every other conversion, including OI's %!, as a number). zizhan_bt_oilog=0 disables.
+ * code signing enforcement off the constructor patches their entries with a jump to bt_oi_log when explicitly requested
+ * via zizhan_bt_oilog=1 or ZIZHAN_BT_OILOG=1 (default off since PERF-02A P0-6 to avoid __TEXT COW dirty pages and log spam).
  */
 #define BT_OI_LOG_A 0x100280db8ULL   /* "Searching for transport", "Bluetooth error - restarting { ... }" */
 #define BT_OI_LOG_B 0x10003aa9cULL
@@ -529,7 +561,12 @@ __attribute__((constructor)) static void bt_transport(void)
     }
     setenv("BT_HCI_TRANSPORT", name, 1);
     fprintf(stderr, "Zizhan BT: bluetoothd BT_HCI_TRANSPORT=%s\n", name);
-    if (strstr(args, "zizhan_bt_oilog=0") == NULL) {
+    const int oilog_on = bt_env_enabled("ZIZHAN_BT_OILOG") ||
+                         bt_has_bootarg_flag(args, "zizhan_bt_oilog=1");
+    bt_hci_log_enabled = oilog_on ||
+                         bt_env_enabled("ZIZHAN_BT_HCILOG") ||
+                         bt_has_bootarg_flag(args, "zizhan_bt_hcilog=1");
+    if (oilog_on) {
         bt_oi_hook();
     }
     /* The watch thread samples every 0.2 ms for 180 s: a diagnostic only (build with -DBT_WATCH=1). bluetoothd cannot read
@@ -595,6 +632,7 @@ __attribute__((used)) static const struct {
     {(const void *)bt_stat, (const void *)stat},
     {(const void *)bt_fopen, (const void *)fopen},
     {(const void *)bt_open, (const void *)open},
+    {(const void *)bt_close, (const void *)close},
     {(const void *)bt_exit, (const void *)exit},
     {(const void *)bt_write, (const void *)write},
     {(const void *)bt_read, (const void *)read},

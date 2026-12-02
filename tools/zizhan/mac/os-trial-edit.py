@@ -32,10 +32,13 @@ from pathlib import Path
 
 os.environ["PATH"] = "/opt/homebrew/bin:" + os.environ.get("PATH", "")   # adb, fastboot, uhubctl
 ROOT = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan")).resolve()
-REPO = ROOT / "UniXNU-zizhan"
+SCRIPT_REPO = Path(__file__).resolve().parents[3]
+REPO = ROOT / "UniXNU-zizhan" if (ROOT / "UniXNU-zizhan/scripts").is_dir() else SCRIPT_REPO
 TRIALS = ROOT / "work/userland-22H374"
 RUN_TEMPLATE = ROOT / "work/m1-firstsound/run-daily-10.sh"
+sys.path.insert(0, str(SCRIPT_REPO / "scripts"))
 sys.path.insert(0, str(REPO / "tools/zizhan/mac"))
+from zizhan_boot_guards import validate_trial_name, verify_battery_temp_tenths  # noqa: E402
 import install_pinned as install  # noqa: E402  (CHUNK, manifest, ADB)
 
 
@@ -104,12 +107,35 @@ def build_init(out):
     run(fixed, env=dict(os.environ, DEVELOPER_DIR=dev))
 
 
+ACTIVE_DEVICE_WRITERS = (
+    "cycle.sh ",
+    "cycle-resume.sh ",
+    "when-back.sh ",
+    "fastboot-boot.sh ",
+    "install_pinned.py --",
+    "app01-cycle-v2.py",
+)
+
+
+def check_guard_state(ps_text, battery_tenths=None, allow_hot=False):
+    if any(m in ps_text for m in ACTIVE_DEVICE_WRITERS):
+        raise ValueError("a device round or writer is running")
+    if not allow_hot:
+        verify_battery_temp_tenths(battery_tenths)
+
+
 def guard():
     if subprocess.run(["bash", str(REPO / "tools/zizhan/mac/adb-visible.sh")], env=dict(os.environ, ZIZHAN_SRC=str(ROOT))).returncode:
         sys.exit("Android adb device required")
     ps = subprocess.check_output(["ps", "-axo", "command"], text=True)
-    if any(m in ps for m in ("cycle.sh ", "install_pinned.py --", "app01-cycle-v2.py")):
-        sys.exit("a device round or writer is running")
+    adb_bin = os.environ.get("ADB_BIN", "adb")
+    batt = subprocess.run([adb_bin, "shell", "dumpsys", "battery"], capture_output=True, text=True, check=False)
+    m = re.search(r"(?m)^\s*temperature:\s*(-?[0-9]+)", batt.stdout or "")
+    temp_str = m.group(1) if m else None
+    try:
+        check_guard_state(ps, temp_str, allow_hot=(os.environ.get("ZIZHAN_ALLOW_HOT_START") == "1"))
+    except ValueError as exc:
+        sys.exit(str(exc))
 
 
 def edit_image(image, snippet, ui=None, init=None):
@@ -183,6 +209,13 @@ def main():
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--activate", action="store_true")
     a = ap.parse_args()
+    try:
+        if a.reinstall:
+            validate_trial_name(a.reinstall, allow_reinstall=True)
+        elif a.new:
+            validate_trial_name(a.new, allow_reinstall=False)
+    except ValueError as exc:
+        sys.exit(str(exc))
     _, env = template_env()
     guard()
     if a.reinstall:

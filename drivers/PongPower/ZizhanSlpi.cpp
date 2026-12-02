@@ -232,6 +232,7 @@ void pdmHandle(uint32_t srcNode, uint32_t srcPort, const uint8_t *q, uint32_t n)
  * registry, accel and ambient_light, stream the accelerometer at 10 Hz and log it; nothing is written to the sensor registry. */
 constexpr uint32_t kSnsService = 400, kSnsClientPort = 0x4004;
 uint32_t gSlpiMode, gAlsAutoBright, gGyroWant, gMagWant, gBaroWant, gHingeWant = 1, gProxWant = 1, gSlpiQuiesce = 1;
+uint32_t gSlpiDiag, gSlpiFrpcUc, gSlpiPollMs;
 uint32_t gImuRot = zizhan_slpi_sensors::kDefaultImuRot, gHingeSimStartS;
 volatile int32_t gProxNearState = 0, gProxSimState = -1, gAlsLuxMilliExport = -1;
 volatile int32_t gHingeClosedState = -1, gHingeSimState = -1, gHingeDegMilliExport = -1;
@@ -782,7 +783,57 @@ void faults(const char *when) {
         rd(gSmmu, 0x48), rd(gSmmu, 0x50), rd(gSmmu, 0x54), rd(gSmmu, 0x58), rd(gSmmu, 0x44), rd(gSmmu, 0x40), rd(gSmmu, cb + 0x58),
         rd(gSmmu, cb + 0x64), rd(gSmmu, cb + 0x60));
 }
-void put64(uint64_t at, uint64_t v) { wr(gBuf, at, uint32_t(v)); wr(gBuf, at + 4, uint32_t(v >> 32)); }
+/* Write-Combine (Normal-NC) safe aligned helpers: never call bzero/dc zva on non-cacheable mappings,
+ * and coalesce metadata/payload transfers behind a single dsb sy barrier per FastRPC call. */
+void frpcWr32(uint64_t at, uint32_t v) {
+  *reinterpret_cast<volatile uint32_t *>(gBuf.va + at) = v;
+}
+void put64(uint64_t at, uint64_t v) {
+  *reinterpret_cast<volatile uint64_t *>(gBuf.va + at) = v;
+}
+void frpcZero4(uint64_t at, uint64_t bytes) {
+  uint64_t i = 0;
+  for (; ((at + i) & 7ull) == 0ull && i + 8ull <= bytes; i += 8ull) {
+    *reinterpret_cast<volatile uint64_t *>(gBuf.va + at + i) = 0ull;
+  }
+  for (; i + 4ull <= bytes; i += 4ull) {
+    *reinterpret_cast<volatile uint32_t *>(gBuf.va + at + i) = 0u;
+  }
+  for (; i < bytes; ++i) {
+    gBuf.va[at + i] = 0u;
+  }
+}
+void frpcCopyTo(uint64_t at, const uint8_t *src, uint32_t len) {
+  uint32_t k = 0;
+  for (; ((at + k) & 7ull) == 0ull && k + 8u <= len; k += 8u) {
+    uint64_t w = 0;
+    memcpy(&w, src + k, 8);
+    *reinterpret_cast<volatile uint64_t *>(gBuf.va + at + k) = w;
+  }
+  for (; ((at + k) & 3ull) == 0ull && k + 4u <= len; k += 4u) {
+    uint32_t w = 0;
+    memcpy(&w, src + k, 4);
+    *reinterpret_cast<volatile uint32_t *>(gBuf.va + at + k) = w;
+  }
+  for (; k < len; ++k) {
+    gBuf.va[at + k] = src[k];
+  }
+}
+void frpcCopyFrom(uint8_t *dst, uint64_t at, uint32_t len) {
+  __asm__ volatile("dsb sy" ::: "memory");
+  uint32_t k = 0;
+  for (; ((at + k) & 7ull) == 0ull && k + 8u <= len; k += 8u) {
+    const uint64_t w = *reinterpret_cast<const volatile uint64_t *>(gBuf.va + at + k);
+    memcpy(dst + k, &w, 8);
+  }
+  for (; ((at + k) & 3ull) == 0ull && k + 4u <= len; k += 4u) {
+    const uint32_t w = *reinterpret_cast<const volatile uint32_t *>(gBuf.va + at + k);
+    memcpy(dst + k, &w, 4);
+  }
+  for (; k < len; ++k) {
+    dst[k] = gBuf.va[at + k];
+  }
+}
 struct Arg { void *p; uint32_t len; };
 /* One synchronous invocation; returns the remote retval, or a negative local error. */
 uint64_t gLastCtx, gLastAt[16];
@@ -799,25 +850,35 @@ int invoke(uint32_t clientId, uint32_t handle, uint32_t sc, const Arg *in, unsig
 int invokeAt(uint64_t base, uint32_t clientId, uint32_t handle, uint32_t sc, const Arg *in, unsigned nin, Arg *out, unsigned nout, uint32_t timeoutMs) {
   const unsigned n = nin + nout;
   const uint64_t meta = (16 + 8 + 16) * uint64_t(n) + 8 * 16 + 4 * 64 + 4;
-  for (uint64_t i = 0; i < ((meta + 3) & ~3ull); i += 4) wr(gBuf, base + i, 0);
+  frpcZero4(base, (meta + 3) & ~3ull);
   uint64_t off = base + ((meta + 127) & ~127ull), at[16] = {};
-  if (n > 16) return -2;
+  if (n > 16) {
+    return -2;
+  }
   for (unsigned i = 0; i < n; ++i) {
     const uint32_t len = i < nin ? in[i].len : out[i - nin].len;
     const uint64_t ra = base + 16ull * i, li = base + 16ull * n + 8ull * i, pg = base + 24ull * n + 16ull * i;
-    wr(gBuf, li + 4, i);
-    if (!len) continue;
+    frpcWr32(li + 4, i);
+    if (!len) {
+      continue;
+    }
     off = (off + 127) & ~127ull;
-    if (off + len > kBufSize) return -3;
+    if (off + len > kBufSize) {
+      return -3;
+    }
     at[i] = off;
     put64(ra, uint64_t(uintptr_t(gBuf.va + off))); put64(ra + 8, len);
-    wr(gBuf, li, 1);
+    frpcWr32(li, 1);
     const uint64_t first = (kBufPa + off) & ~0xfffull, last = (kBufPa + off + len - 1) & ~0xfffull;
     put64(pg, (uint64_t(gSidCb) << 32) | first); put64(pg + 8, last - first + 0x1000);
-    if (i < nin) { const uint8_t *src = static_cast<const uint8_t *>(in[i].p); for (uint32_t k = 0; k < len; ++k) gBuf.va[off + k] = src[k]; }
+    if (i < nin && in[i].p) {
+      frpcCopyTo(off, static_cast<const uint8_t *>(in[i].p), len);
+    }
     off += len;
   }
-  for (unsigned i = 0; i < 16; ++i) gLastAt[i] = at[i];
+  for (unsigned i = 0; i < 16; ++i) {
+    gLastAt[i] = at[i];
+  }
   __asm__ volatile("dsb sy" ::: "memory");
   struct __attribute__((packed)) { int32_t client; int32_t tid; uint64_t ctx; uint32_t handle, sc; uint64_t addr, size; } msg = {
       int32_t(clientId), gCallTid, (gCtxSeq++ << 8) | gPd, handle, sc, (uint64_t(gSidCb) << 32) | (kBufPa + base), (off - base + 0xfff) & ~0xfffull};
@@ -829,7 +890,9 @@ int invokeAt(uint64_t base, uint32_t clientId, uint32_t handle, uint32_t sc, con
     rc = qcom_glink_send(&gGlink, gCh, &msg, sizeof msg);
   }
   if (rc != QcomGlinkOk) { IOLog("ZIZHAN_SLPI: fastrpc send rc=%d\n", rc); return -4; }
-  if (!timeoutMs) return 0;
+  if (!timeoutMs) {
+    return 0;
+  }
   const uint64_t t0 = nowMs();
   auto mine = [&](int32_t *ret) { for (auto &e : gDoneTab) if (e.used && e.ctx == msg.ctx) { *ret = e.ret; e.used = false; return true; } return false; };
   int32_t ret = 0;
@@ -838,9 +901,10 @@ int invokeAt(uint64_t base, uint32_t clientId, uint32_t handle, uint32_t sc, con
   while (!(got = mine(&ret)) && nowMs() - t0 < timeoutMs) { glinkService(); serviceListeners(); IOSleep(1); }
   if (!got) { IOLog("ZIZHAN_SLPI: fastrpc handle=%u sc=%x timeout (rsp=%u ctx=%llx)\n", handle, sc, gRsp ? 1u : 0u, gRspCtx); return -5; }
   for (unsigned i = nin; i < n; ++i) {
-    if (!at[i]) continue;
-    uint8_t *dst = static_cast<uint8_t *>(out[i - nin].p);
-    for (uint32_t k = 0; k < out[i - nin].len; ++k) dst[k] = gBuf.va[at[i] + k];
+    if (!at[i] || !out[i - nin].p) {
+      continue;
+    }
+    frpcCopyFrom(static_cast<uint8_t *>(out[i - nin].p), at[i], out[i - nin].len);
   }
   return ret;
 }
@@ -955,9 +1019,8 @@ void serve(Listener &l, int32_t ret) {
     return;
   }
   // unpack: in buffers, then the out lengths
-  const volatile uint8_t *seq = gBuf.va + l.at[3];
   static uint8_t inCopy[kSeqCap];
-  for (uint32_t i = 0; i < need; ++i) inCopy[i] = seq[i];
+  frpcCopyFrom(inCopy, l.at[3], need);
   const uint8_t *inP[8] = {};
   uint32_t inLen[8] = {}, outLen[8] = {}, pos = 0;
   bool bad = false;
@@ -1077,7 +1140,10 @@ void glinkStart() {
   gGlinkOn = gIpcrtr != nullptr;
   if (gSlpiMode >= 3) {
     zizhan_frpc::gCh = qcom_glink_channel(&gGlink, "fastrpcglink-apps-dsp", 0x400, 4, zizhan_frpc::gChStore, &zizhan_frpc::kClient, nullptr, 0);
-    if (!mapWin(zizhan_frpc::gBuf, zizhan_frpc::kBufPa, zizhan_frpc::kBufSize, kIOMapInhibitCache)) IOLog("ZIZHAN_SLPI: fastrpc buffer map failed\n");
+    const IOOptionBits frpcCache = gSlpiFrpcUc ? kIOMapInhibitCache : kIOMapWriteCombineCache;
+    if (!mapWin(zizhan_frpc::gBuf, zizhan_frpc::kBufPa, zizhan_frpc::kBufSize, frpcCache)) {
+      IOLog("ZIZHAN_SLPI: fastrpc buffer map failed\n");
+    }
   }
   IOLog("ZIZHAN_SLPI: glink start desc=%u tx=%u channel=%u\n", dsz, tsz, gGlinkOn ? 1u : 0u);
 }
@@ -1273,11 +1339,15 @@ again:
     unmapWin(metaWin);
     const uint64_t phys = kMetaBase;
     const ScmResult sup = scm(0x07u /* PAS_IS_SUPPORTED */, qcom_scm_args(1, 0, 0, 0), kPas, 0, 0);
-    {   // which PAS ids does the secure world accept from this VM? (ADSP = 1 is known to boot)
+    if (gSlpiDiag) {   // opt-in diagnostic: which PAS ids does the secure world accept from this VM?
       uint64_t yes = 0, err = 0;
       for (unsigned id = 0; id < 48; ++id) {
         const ScmResult q = scm(0x07u, qcom_scm_args(1, 0, 0, 0), id, 0, 0);
-        if (q.x0) err |= 1ull << id; else if (q.x1) yes |= 1ull << id;
+        if (q.x0) {
+          err |= 1ull << id;
+        } else if (q.x1) {
+          yes |= 1ull << id;
+        }
       }
       IOLog("ZIZHAN_SLPI: pas_supported_mask=%llx error_mask=%llx\n", yes, err);
     }
@@ -1483,7 +1553,11 @@ again:
       break;
     }
     const bool fastBringup = !cycle && !gAccelOn && !gQuiesce.quiesced && (now - t0 < 15000);
-    IOSleep(zizhan_slpi_sensors::poll_sleep_ms(gQuiesce, fastBringup));
+    uint32_t sleepMs = zizhan_slpi_sensors::poll_sleep_ms(gQuiesce, fastBringup);
+    if (!fastBringup && !gQuiesce.quiesced && gSlpiPollMs >= 2u && gSlpiPollMs <= 250u) {
+      sleepMs = gSlpiPollMs;
+    }
+    IOSleep(sleepMs);
   }
   stage = 27;
 out:
@@ -1602,6 +1676,9 @@ extern "C" void zizhan_slpi_start(void) {
   (void)PE_parse_boot_argn("zizhan_hinge", &gHingeWant, sizeof gHingeWant);
   (void)PE_parse_boot_argn("zizhan_prox", &gProxWant, sizeof gProxWant);
   (void)PE_parse_boot_argn("zizhan_slpi_quiesce", &gSlpiQuiesce, sizeof gSlpiQuiesce);
+  (void)PE_parse_boot_argn("zizhan_slpi_diag", &gSlpiDiag, sizeof gSlpiDiag);
+  (void)PE_parse_boot_argn("zizhan_slpi_frpc_uc", &gSlpiFrpcUc, sizeof gSlpiFrpcUc);
+  (void)PE_parse_boot_argn("zizhan_slpi_poll_ms", &gSlpiPollMs, sizeof gSlpiPollMs);
   // pong_adsp=2 boots the audio DSP: its worker then owns the mailbox and the mutex and this one asks it. pong_adsp=1 only
   // surveys and opens nothing, which leaves no owner to ask and no safe second opener.
   (void)PE_parse_boot_argn("pong_adsp", &adsp, sizeof adsp);

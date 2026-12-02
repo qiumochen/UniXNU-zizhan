@@ -88,33 +88,71 @@ def audit_zizhan_ipcc(raw):
     return {'base': 0x0ed18000, 'bytes': 0x1000, 'gic_intid': 261}
 
 
+_ZIZHAN_NOMAP_AND_STATIC_HAZARDS = (
+    (0x80000000, 0x80600000), (0x80600000, 0x80640000),
+    (0x80640000, 0x80800000),  # XBL RAMDUMP (non-WB Conv)
+    (0x80800000, 0x80860000), (0x80860000, 0x80880000), (0x80880000, 0x808A0000),
+    (0x808A0000, 0x808E0000), (0x808E0000, 0x808E4000), (0x808E4000, 0x808F4000),
+    (0x80900000, 0x80B00000), (0x80B00000, 0x80C00000), (0x80C00000, 0x85200000),
+    (0x85200000, 0x85700000), (0x85700000, 0x85E00000), (0x88000000, 0x89900000),
+    (0x89900000, 0x8B900000), (0x8B900000, 0x8B910000), (0x8B910000, 0x8B91A000),
+    (0x8B91A000, 0x8B91C000), (0x8BA00000, 0x8BB80000), (0x8BB80000, 0x8BBE0000),
+    (0x8BBE0000, 0x8BC00000), (0x8BC00000, 0x9EE00000), (0x9EE00000, 0x9F500000),
+    (0x9F500000, 0x9FD00000), (0x9FD00000, 0xA2E00000), (0xA6B80000, 0xA6E00000),
+    (0xA6E00000, 0xA6E40000), (0xA6F00000, 0xA7000000),
+    (0xA7000000, 0xA8000000),  # UEFI Core guard (FD / Stack / PageTables / RtData / 0xa75ff000 / region28)
+    (0xB8000000, 0xBAB00000), (0xE0000000, 0xE0600000), (0xE0600000, 0xE0A00000),
+    (0xE0A00000, 0xE0B00000), (0xE55F3000, 0xE55FC000), (0xE55FC000, 0xE5600000),
+    (0xE5600000, 0xE5700000), (0xE8800000, 0xE8900000), (0xE8900000, 0xE9B00000),
+    (0xE9B00000, 0xEA000000),
+    (0xEA000000, 0xF4600000),   # Physical hole #1 (TZApps 166 MiB)
+    (0x830000000, 0x840000000), # Gunyah HYP Reserved + physical holes #2/#3
+)
+
+
 def audit_zizhan_tier1(chosen):
     raw = chosen.get('zizhan-memory-tier1')
     if raw is None or len(raw) != 24:
         raise ValueError('zizhan-memory-tier1: expected 24-byte <QQQ> contract')
     version, guard_base, guard_bytes = struct.unpack('<QQQ', raw)
-    if (version, guard_base, guard_bytes) != (1, 0x880000000, 0x10000):
+    if version not in (1, 2) or (guard_base, guard_bytes) != (0x880000000, 0x10000):
         raise ValueError('zizhan-memory-tier1: unexpected version or M3 high guard window')
     allowed = chosen.get('pong-allocatable-ram')
     if not allowed or len(allowed) % 16 != 0 or len(allowed) // 16 > 64:
         raise ValueError('zizhan-memory-tier1: invalid /chosen/pong-allocatable-ram payload')
     prev_end = 0
     total = 0
+    low_banks = 0
+    high_banks = 0
     for off in range(0, len(allowed), 16):
         base, size = struct.unpack_from('<QQ', allowed, off)
         end = base + size
         if size <= 0 or ((base | size) & 0x3fff) != 0:
             raise ValueError('zizhan-memory-tier1: unaligned or empty RAM bank')
-        if base < 0x100000000 or end > 0x1000000000:
-            raise ValueError('zizhan-memory-tier1: RAM bank outside [4 GiB, 64 GiB)')
+        if version == 1:
+            if base < 0x100000000 or end > 0x1000000000:
+                raise ValueError('zizhan-memory-tier1: RAM bank outside [4 GiB, 64 GiB)')
+            high_banks += 1
+        else:
+            in_low = 0x80000000 <= base and end <= 0x100000000
+            in_high = 0x800000000 <= base and end <= 0x1000000000
+            if not (in_low or in_high):
+                raise ValueError('zizhan-memory-tier1: Tier 2 RAM bank outside [2 GiB, 4 GiB) U [32 GiB, 64 GiB)')
+            if in_low:
+                low_banks += 1
+            else:
+                high_banks += 1
         if base < prev_end:
             raise ValueError('zizhan-memory-tier1: unsorted or overlapping RAM banks')
         if max(base, guard_base) < min(end, guard_base + guard_bytes):
             raise ValueError('zizhan-memory-tier1: RAM bank overlaps M3 high magic guard')
-        if max(base, 0x830000000) < min(end, 0x840000000):
-            raise ValueError('zizhan-memory-tier1: RAM bank overlaps Gunyah HYP Reserved')
+        for hb, he in _ZIZHAN_NOMAP_AND_STATIC_HAZARDS:
+            if max(base, hb) < min(end, he):
+                raise ValueError(f'zizhan-memory-tier1: RAM bank [{base:#x}, {end:#x}) overlaps hazard [{hb:#x}, {he:#x})')
         prev_end = end
         total += size
+    if version == 2 and (low_banks == 0 or high_banks == 0):
+        raise ValueError('zizhan-memory-tier1: version=2 requires both <4 GiB and >=4 GiB RAM banks')
     return {'version': version, 'banks': len(allowed) // 16, 'bytes': total,
             'm3_high_guard_base': guard_base, 'm3_high_guard_bytes': guard_bytes}
 
@@ -199,7 +237,8 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
         if actual_auth_blob is not None and hashlib.sha256(actual_auth_blob).hexdigest() != expected_auth_blob:
             raise ValueError('DT system-volume-auth-blob hash differs from boot manifest')
         expected_profile = description.get('memory_profile', 'baseline')
-        actual_profile = 'zizhan-tier1' if tier1_audit is not None else 'baseline'
+        actual_profile = (f"zizhan-tier{tier1_audit['version']}"
+                          if tier1_audit is not None else 'baseline')
         if expected_profile != actual_profile:
             raise ValueError('DT memory profile disagrees with boot manifest')
         dev_args = {'pong_allow_unauthenticated_root=1', 'cs_enforcement_disable=1',
@@ -276,6 +315,8 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
                        'AMFI policy cell', '20G81 SystemVolume auth blob',
                        'DRAM cell widths', 'Pong timer cell', 'ephemeral Data RAMDisk range']}
     if tier1_audit is not None:
-        summary['memory_profile'] = 'zizhan-tier1'
+        summary['memory_profile'] = f"zizhan-tier{tier1_audit['version']}"
         summary['zizhan_tier1'] = tier1_audit
+        if tier1_audit['version'] == 2:
+            summary['zizhan_tier2'] = tier1_audit
     return summary

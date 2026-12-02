@@ -1,0 +1,1508 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Unified crash harvester, adaptive 22H374 symbolizer, and root-cause card generator for zizhan.
+
+Pure Python 3 standard library, host-only, read-only, zero kernel or userland modifications.
+
+Supported crash inputs (5 formats normalized into `CrashRecord` IR):
+  1. iOS 18 `.ips` JSON v2 (`bug_type` 309 crash, 298 Jetsam, 210 kernel panic) & text `.crash`
+  2. XNU `Pong UI crash: <proc>[<pid>] exception=...` (`0001` / `0024` / `0029`) + register text
+  3. XNU `Pong UI crash: <proc>[<pid>] abort ns=...` (`0033` `abort_with_payload`)
+  4. Userland `Zizhan App18 <proc> image=...` + `Zizhan App18 fatal signal=...` + `dyld` / `Jetsam`
+  5. Darwin 24 XNU kernel `panic(cpu ...)` + `Kernel slide:` + `lr: ... fp: ...` backtraces
+
+Adaptive symbolication across 3 address spaces:
+  - Space 1 (`22H374` `dyld_shared_cache`, `unslid >= 0x180000000` or `source == "P"`):
+    `DSC_DIR` (`.dscsym-index.json`) -> `$ZIZHAN_DSC` (`ipsw dyld a2s`) -> `<Image> + 0x<offset>`
+  - Space 2 (App / nested `.dylib` / `libpong-ui18.dylib`, `0x100000000 <= addr < 0x180000000`):
+    UUID-verified local Mach-O via `llvm-symbolizer` -> `atos` -> pure-Python `LC_SYMTAB` -> offset
+  - Space 3 (XNU kernel `>= 0xfffffe0000000000`):
+    `--kernel` Mach-O via `llvm-symbolizer` -> `atos` -> pure-Python `LC_SYMTAB` -> offset
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+from typing import Any, Sequence
+
+REPO = Path(__file__).resolve().parents[3]
+SCHEMA = "zizhan-crash-triage-v1"
+
+MH_MAGIC_64 = 0xFEEDFACF
+FAT_MAGIC = 0xCAFEBABE
+FAT_MAGIC_64 = 0xCAFEBABF
+CPU_TYPE_ARM64 = 0x0100000C
+LC_SYMTAB = 0x02
+LC_SEGMENT_64 = 0x19
+LC_UUID = 0x1B
+
+DSC_BASE_VA = 0x180000000
+APP_DEFAULT_BASE_VA = 0x100000000
+KERNEL_MIN_VA = 0xFFFFFE0000000000
+
+MACH_EXC_NAMES = {
+    1: "EXC_BAD_ACCESS",
+    2: "EXC_BAD_INSTRUCTION",
+    3: "EXC_ARITHMETIC",
+    5: "EXC_SOFTWARE",
+    6: "EXC_BREAKPOINT",
+    10: "EXC_CRASH",
+    11: "EXC_RESOURCE",
+    12: "EXC_GUARD",
+}
+
+SIGNAL_NAMES = {
+    4: "SIGILL",
+    5: "SIGTRAP",
+    6: "SIGABRT",
+    9: "SIGKILL",
+    10: "SIGBUS",
+    11: "SIGSEGV",
+}
+
+ABORT_NS_NAMES = {
+    1: "JETSAM",
+    6: "DYLD",
+    7: "LIBXPC",
+    9: "SANDBOX",
+    10: "SPRINGBOARD",
+    15: "RUNNINGBOARD",
+    18: "CODESIGNING",
+    22: "WATCHDOG",
+}
+
+PRIVATE_IPV4_RE = re.compile(
+    r"(?<![\d.])(?:10(?:\.\d{1,3}){3}"
+    r"|192" + r"\.168(?:\.\d{1,3}){2}"
+    r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?![\d.])"
+)
+HOST_HOME_PATH_RE = re.compile(
+    chr(47) + r"(?:Users|home)" + chr(47) + r"[^/\s\"':]+"
+)
+BUILDER_TAG_RE = re.compile(r";\s*[A-Za-z0-9._-]+:ios-obj/")
+
+
+def scrub_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Redact tokens, host user paths, builder tags, and RFC1918 LAN IPs."""
+    out = text
+    env_tok = os.environ.get("ZIZHAN_DBG_TOKEN", "").strip()
+    secrets = [s for s in (*extra_secrets, env_tok) if s and len(s) >= 4]
+    for sec in secrets:
+        out = out.replace(sec, "<REDACTED_TOKEN>")
+
+    repo_s = str(REPO)
+    if repo_s:
+        out = out.replace(repo_s, "$REPO")
+    src_env = os.environ.get("ZIZHAN_SRC", "").strip()
+    if src_env:
+        out = out.replace(src_env, "$ZIZHAN_SRC")
+    home_s = str(Path.home())
+    if home_s and home_s != "/":
+        out = out.replace(home_s, "$HOME")
+
+    out = HOST_HOME_PATH_RE.sub("$HOME", out)
+    out = BUILDER_TAG_RE.sub("; <BUILDER>:ios-obj/", out)
+    try:
+        cur_user = getpass.getuser().strip()
+    except Exception:
+        cur_user = ""
+    if cur_user and len(cur_user) >= 2 and cur_user not in ("root", "runner", "ubuntu"):
+        out = re.sub(rf"\b{re.escape(cur_user)}\b", "<USER>", out)
+
+    out = PRIVATE_IPV4_RE.sub("<LAN_IP>", out)
+    return out
+
+
+def _norm_uuid(u: str | None) -> str:
+    if not u:
+        return ""
+    return u.replace("-", "").strip().lower()
+
+
+def _parse_int(val: Any, default: int = 0) -> int:
+    if val is None:
+        return default
+    if isinstance(val, int):
+        return val
+    s = str(val).strip()
+    if not s or s == "(null)":
+        return default
+    try:
+        return int(s, 16) if s.startswith(("0x", "0X")) else int(s, 0)
+    except ValueError:
+        try:
+            return int(s, 16)
+        except ValueError:
+            return default
+
+
+class MachOImageInfo:
+    """Lightweight pure-Python Mach-O 64 reader (`__TEXT`, `LC_UUID`, `LC_SYMTAB`)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.name = path.name
+        self.uuid: str = ""
+        self.text_vmaddr: int = 0
+        self.text_vmsize: int = 0
+        self.valid: bool = False
+        self._sym_addrs: list[int] = []
+        self._sym_names: list[str] = []
+        self._load()
+
+    def _select_arm64_slice(self, data: bytes) -> bytes | None:
+        if len(data) < 32:
+            return None
+        be_magic = struct.unpack_from(">I", data, 0)[0]
+        le_magic = struct.unpack_from("<I", data, 0)[0]
+        if le_magic == MH_MAGIC_64:
+            return data
+        if be_magic == FAT_MAGIC and len(data) >= 8:
+            nfat = struct.unpack_from(">I", data, 4)[0]
+            pos = 8
+            for _ in range(min(nfat, 16)):
+                if pos + 20 > len(data):
+                    break
+                cputype, _, offset, size, _ = struct.unpack_from(">IIIII", data, pos)
+                if cputype == CPU_TYPE_ARM64 and offset + size <= len(data):
+                    return data[offset : offset + size]
+                pos += 20
+        elif be_magic == FAT_MAGIC_64 and len(data) >= 8:
+            nfat = struct.unpack_from(">I", data, 4)[0]
+            pos = 8
+            for _ in range(min(nfat, 16)):
+                if pos + 32 > len(data):
+                    break
+                cputype, _, offset, size, _, _ = struct.unpack_from(">IIQQII", data, pos)
+                if cputype == CPU_TYPE_ARM64 and offset + size <= len(data):
+                    return data[offset : offset + size]
+                pos += 32
+        return None
+
+    def _load(self) -> None:
+        try:
+            raw = self.path.read_bytes()
+        except OSError:
+            return
+        sl = self._select_arm64_slice(raw)
+        if sl is None or len(sl) < 32:
+            return
+        magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", sl, 0)
+        if magic != MH_MAGIC_64 or 32 + sizeofcmds > len(sl):
+            return
+
+        off = 32
+        symtab_params: tuple[int, int, int, int] | None = None
+        for _ in range(ncmds):
+            if off + 8 > 32 + sizeofcmds:
+                break
+            cmd, cmdsize = struct.unpack_from("<II", sl, off)
+            if cmdsize < 8 or off + cmdsize > 32 + sizeofcmds:
+                break
+            if cmd == LC_SEGMENT_64 and cmdsize >= 72:
+                seg = sl[off + 8 : off + 24].split(b"\x00", 1)[0]
+                vmaddr, vmsize = struct.unpack_from("<QQ", sl, off + 24)
+                if seg == b"__TEXT":
+                    self.text_vmaddr = vmaddr
+                    self.text_vmsize = vmsize
+            elif cmd == LC_UUID and cmdsize >= 24:
+                self.uuid = sl[off + 8 : off + 24].hex().lower()
+            elif cmd == LC_SYMTAB and cmdsize >= 24:
+                symtab_params = struct.unpack_from("<IIII", sl, off + 8)
+            off += cmdsize
+
+        if self.text_vmsize == 0:
+            return
+        self.valid = True
+
+        if symtab_params is not None:
+            symoff, nsyms, stroff, strsize = symtab_params
+            if symoff + nsyms * 16 <= len(sl) and stroff + strsize <= len(sl):
+                strtab = sl[stroff : stroff + strsize]
+                pairs: list[tuple[int, str]] = []
+                for idx in range(nsyms):
+                    n_strx, n_type, _, _, n_value = struct.unpack_from("<IBBHQ", sl, symoff + idx * 16)
+                    # Keep non-STAB section symbols (N_SECT = 0x0e) with non-zero virtual address
+                    if (n_type & 0xE0) != 0 or (n_type & 0x0E) != 0x0E or n_value == 0:
+                        continue
+                    if n_strx >= len(strtab):
+                        continue
+                    end = strtab.find(b"\x00", n_strx)
+                    raw_sym = strtab[n_strx : (end if end >= 0 else min(len(strtab), n_strx + 256))]
+                    sym_s = raw_sym.decode("utf-8", errors="replace").strip()
+                    if not sym_s or sym_s == "<redacted>":
+                        continue
+                    if sym_s.startswith("_") and not sym_s.startswith("__Z"):
+                        sym_s = sym_s[1:]
+                    pairs.append((n_value, sym_s))
+                pairs.sort(key=lambda x: x[0])
+                self._sym_addrs = [p[0] for p in pairs]
+                self._sym_names = [p[1] for p in pairs]
+
+    def lookup_symtab(self, target_va: int) -> str | None:
+        if not self._sym_addrs:
+            return None
+        if not (self.text_vmaddr <= target_va < self.text_vmaddr + max(self.text_vmsize, 0x1000)):
+            return None
+        pos = bisect.bisect_right(self._sym_addrs, target_va) - 1
+        if pos < 0:
+            return None
+        sym_va = self._sym_addrs[pos]
+        delta = target_va - sym_va
+        if delta > 0x200000:
+            return None
+        name = self._sym_names[pos]
+        return f"{name} + 0x{delta:x}" if delta else name
+
+
+class AdaptiveSymbolizer:
+    """Dual/triple address-space symbolizer with graceful no-DSC fallback."""
+
+    def __init__(
+        self,
+        dsc_dir: Path | None = None,
+        dsc_file: Path | None = None,
+        app_dirs: Sequence[Path] = (),
+        binaries: Sequence[Path] = (),
+        kernel_path: Path | None = None,
+    ):
+        self.dsc_dir = dsc_dir if (dsc_dir and dsc_dir.is_dir()) else None
+        self.dsc_file = dsc_file if (dsc_file and dsc_file.is_file()) else None
+        self.dsc_rows: list[list[Any]] = []
+        self._macho_cache: dict[Path, MachOImageInfo] = {}
+        self.app_by_uuid: dict[str, MachOImageInfo] = {}
+        self.app_by_name: dict[str, MachOImageInfo] = {}
+        self.kernel_info: MachOImageInfo | None = None
+        self.warnings: list[str] = []
+        self.tiers_used: set[str] = set()
+
+        self._llvm_sym = shutil.which("llvm-symbolizer")
+        self._atos = shutil.which("atos") if sys.platform == "darwin" else None
+        self._ipsw = shutil.which("ipsw")
+
+        if self.dsc_dir is not None:
+            self.dsc_rows = self._load_or_build_dsc_index(self.dsc_dir)
+
+        for b in binaries:
+            self._register_app_binary(b)
+        for d in app_dirs:
+            if d.is_file():
+                self._register_app_binary(d)
+            elif d.is_dir():
+                for root, _, files in os.walk(d):
+                    for fn in files:
+                        if fn.endswith((".plist", ".png", ".car", ".nib", ".strings", ".json")):
+                            continue
+                        self._register_app_binary(Path(root) / fn)
+
+        if kernel_path and kernel_path.is_file():
+            ki = self._get_macho(kernel_path)
+            if ki.valid:
+                self.kernel_info = ki
+
+    def _get_macho(self, path: Path) -> MachOImageInfo:
+        resolved = path.resolve()
+        info = self._macho_cache.get(resolved)
+        if info is None:
+            info = MachOImageInfo(resolved)
+            self._macho_cache[resolved] = info
+        return info
+
+    def _register_app_binary(self, path: Path) -> None:
+        info = self._get_macho(path)
+        if not info.valid:
+            return
+        if info.uuid:
+            self.app_by_uuid[info.uuid] = info
+        self.app_by_name[info.name] = info
+
+    def _load_or_build_dsc_index(self, dsc_dir: Path) -> list[list[Any]]:
+        idx_path = dsc_dir / ".dscsym-index.json"
+        if idx_path.is_file():
+            try:
+                loaded = json.loads(idx_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    return loaded
+            except (OSError, json.JSONDecodeError):
+                pass
+        rows: list[list[Any]] = []
+        for root, _, files in os.walk(dsc_dir):
+            for fn in files:
+                if fn.startswith("."):
+                    continue
+                p = Path(root) / fn
+                info = self._get_macho(p)
+                if info.valid and info.text_vmaddr >= DSC_BASE_VA:
+                    rel = os.path.relpath(p, dsc_dir)
+                    rows.append([info.text_vmaddr, info.text_vmaddr + info.text_vmsize, rel])
+        rows.sort(key=lambda r: r[0])
+        try:
+            idx_path.write_text(json.dumps(rows), encoding="utf-8")
+        except OSError:
+            pass
+        return rows
+
+    def _find_dsc_row(self, unslid_va: int) -> list[Any] | None:
+        lo, hi = 0, len(self.dsc_rows)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self.dsc_rows[mid][0] <= unslid_va:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo > 0 and self.dsc_rows[lo - 1][0] <= unslid_va < self.dsc_rows[lo - 1][1]:
+            return self.dsc_rows[lo - 1]
+        return None
+
+    def _external_or_symtab(self, info: MachOImageInfo, target_va: int) -> tuple[str | None, str | None]:
+        # 1. Try pure-Python LC_SYMTAB first if available? Wait: llvm-symbolizer gives file:line when DWARF is embedded;
+        #    let's try llvm-symbolizer -> pure-Python LC_SYMTAB -> atos so fast deterministic local symbols always resolve!
+        if self._llvm_sym:
+            try:
+                res = subprocess.run(
+                    [self._llvm_sym, "--demangle", "--functions=linkage", f"--obj={info.path}", hex(target_va)],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                )
+                lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+                if lines and not lines[0].startswith("??"):
+                    fn_name = lines[0]
+                    if fn_name.startswith("_") and not fn_name.startswith("__Z"):
+                        fn_name = fn_name[1:]
+                    loc = lines[1] if len(lines) > 1 and not lines[1].startswith("??:") else ""
+                    self.tiers_used.add("llvm_symbolizer")
+                    return (f"{fn_name} ({Path(loc).name})" if loc else fn_name), "llvm_symbolizer"
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        sym_py = info.lookup_symtab(target_va)
+        if sym_py:
+            self.tiers_used.add("python_lc_symtab")
+            return sym_py, "python_lc_symtab"
+
+        if self._atos:
+            try:
+                res = subprocess.run(
+                    [self._atos, "-o", str(info.path), "-l", hex(info.text_vmaddr), hex(target_va)],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                out = res.stdout.strip().splitlines()
+                if out:
+                    cand = out[0].strip()
+                    if cand and not re.fullmatch(r"0x[0-9a-fA-F]+", cand):
+                        self.tiers_used.add("atos")
+                        return cand, "atos"
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        return None, None
+
+    def symbolize_frame(
+        self,
+        addr: int,
+        cache_slide: int = 0,
+        kernel_slide: int = 0,
+        app_slide: int | None = None,
+        proc_name: str = "",
+        proc_image_path: str = "",
+        used_images: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, Any]:
+        """Symbolize one virtual address across kernel, DSC (`22H374`), or App/dylib space."""
+        # 1. Kernel address space
+        if addr >= KERNEL_MIN_VA:
+            unslid = addr - kernel_slide if kernel_slide else addr
+            if self.kernel_info is not None:
+                sym, tier = self._external_or_symtab(self.kernel_info, unslid)
+                if sym:
+                    return {
+                        "addr": f"0x{addr:x}",
+                        "unslid": f"0x{unslid:x}",
+                        "space": "kernel",
+                        "image": self.kernel_info.name,
+                        "symbol": f"{self.kernel_info.name}: {sym}",
+                        "tier": tier,
+                    }
+            self.tiers_used.add("unsymbolicated_offset")
+            return {
+                "addr": f"0x{addr:x}",
+                "unslid": f"0x{unslid:x}",
+                "space": "kernel",
+                "image": "kernel",
+                "symbol": f"kernel + 0x{unslid:x}",
+                "tier": "unsymbolicated_offset",
+            }
+
+        # Check `.ips` usedImages table if available
+        matched_img: dict[str, Any] | None = None
+        for im in used_images:
+            base = _parse_int(im.get("base"), 0)
+            size = _parse_int(im.get("size"), 0)
+            if base > 0 and size > 0 and base <= addr < base + size:
+                matched_img = im
+                break
+        if matched_img is None and used_images:
+            # Find closest preceding base within 64 MiB when size == 0
+            preceding = [im for im in used_images if 0 < _parse_int(im.get("base"), 0) <= addr]
+            if preceding:
+                best = max(preceding, key=lambda x: _parse_int(x.get("base"), 0))
+                if addr - _parse_int(best.get("base"), 0) < 0x4000000:
+                    matched_img = best
+
+        img_source = (matched_img or {}).get("source", "")
+        img_uuid = _norm_uuid((matched_img or {}).get("uuid"))
+        img_name = (
+            (matched_img or {}).get("name")
+            or (Path((matched_img or {}).get("path", "")).name if (matched_img or {}).get("path") else "")
+        )
+        img_base = _parse_int((matched_img or {}).get("base"), 0)
+
+        unslid_dsc = addr - cache_slide if addr >= DSC_BASE_VA + cache_slide else addr
+        is_dsc = (img_source == "P") or (matched_img is None and addr >= DSC_BASE_VA and unslid_dsc >= DSC_BASE_VA)
+
+        # 2. App / nested dylib / libpong-ui18 space
+        if not is_dsc:
+            cand_info: MachOImageInfo | None = None
+            if img_uuid and img_uuid in self.app_by_uuid:
+                cand_info = self.app_by_uuid[img_uuid]
+            else:
+                lookup_names = [n for n in (img_name, Path(proc_image_path).name, proc_name) if n]
+                for nm in lookup_names:
+                    if nm in self.app_by_name:
+                        cand_info = self.app_by_name[nm]
+                        break
+                if cand_info is not None and img_uuid and cand_info.uuid and img_uuid != cand_info.uuid:
+                    warn = (
+                        f"UUID_MISMATCH_WARNING: {cand_info.name} crash uuid={img_uuid[:12]}… "
+                        f"!= local uuid={cand_info.uuid[:12]}…"
+                    )
+                    if warn not in self.warnings:
+                        self.warnings.append(warn)
+
+            if img_base > 0:
+                load_base = img_base
+            elif app_slide is not None:
+                base_va = cand_info.text_vmaddr if cand_info else APP_DEFAULT_BASE_VA
+                load_base = base_va + app_slide
+            else:
+                load_base = cand_info.text_vmaddr if cand_info else APP_DEFAULT_BASE_VA
+
+            offset = addr - load_base if addr >= load_base else addr
+            if cand_info is not None and addr >= load_base:
+                target_va = cand_info.text_vmaddr + offset
+                sym, tier = self._external_or_symtab(cand_info, target_va)
+                if sym:
+                    return {
+                        "addr": f"0x{addr:x}",
+                        "unslid": f"0x{target_va:x}",
+                        "space": "app",
+                        "image": cand_info.name,
+                        "symbol": f"{cand_info.name}: {sym}",
+                        "tier": tier,
+                    }
+
+            pre_sym = (matched_img or {}).get("_frame_pre_symbol")
+            disp_img = img_name or (cand_info.name if cand_info else None) or Path(proc_image_path).name or proc_name or "app_image"
+            self.tiers_used.add("ips_embedded" if pre_sym else "unsymbolicated_offset")
+            return {
+                "addr": f"0x{addr:x}",
+                "unslid": f"0x{APP_DEFAULT_BASE_VA + offset:x}" if offset >= 0 else f"0x{addr:x}",
+                "space": "app",
+                "image": disp_img,
+                "symbol": f"{disp_img}: {pre_sym}" if pre_sym else f"{disp_img} + 0x{max(0, offset):x}",
+                "tier": "ips_embedded" if pre_sym else "unsymbolicated_offset",
+            }
+
+        # 3. 22H374 dyld_shared_cache space
+        if self.dsc_dir is not None and self.dsc_rows:
+            row = self._find_dsc_row(unslid_dsc)
+            if row is not None:
+                lib_rel = str(row[2])
+                lib_path = self.dsc_dir / lib_rel
+                info = self._get_macho(lib_path)
+                if info.valid:
+                    if img_uuid and info.uuid and img_uuid != info.uuid:
+                        warn = (
+                            f"UUID_MISMATCH_WARNING: DSC {info.name} crash uuid={img_uuid[:12]}… "
+                            f"!= local DSC_DIR uuid={info.uuid[:12]}…"
+                        )
+                        if warn not in self.warnings:
+                            self.warnings.append(warn)
+                    sym, tier = self._external_or_symtab(info, unslid_dsc)
+                    if sym:
+                        return {
+                            "addr": f"0x{addr:x}",
+                            "unslid": f"0x{unslid_dsc:x}",
+                            "space": "dsc",
+                            "image": info.name,
+                            "symbol": f"{info.name}: {sym}",
+                            "tier": f"dsc_dir_{tier}",
+                        }
+                lib_base_name = Path(lib_rel).name
+                off_in_lib = unslid_dsc - int(row[0])
+                self.tiers_used.add("unsymbolicated_offset")
+                return {
+                    "addr": f"0x{addr:x}",
+                    "unslid": f"0x{unslid_dsc:x}",
+                    "space": "dsc",
+                    "image": lib_base_name,
+                    "symbol": f"{lib_base_name} + 0x{off_in_lib:x}",
+                    "tier": "unsymbolicated_offset",
+                }
+
+        if self.dsc_file is not None and self._ipsw:
+            try:
+                res = subprocess.run(
+                    [self._ipsw, "dyld", "a2s", str(self.dsc_file), hex(unslid_dsc)],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                out_s = res.stdout.strip()
+                if res.returncode == 0 and out_s:
+                    self.tiers_used.add("ipsw_dsc")
+                    return {
+                        "addr": f"0x{addr:x}",
+                        "unslid": f"0x{unslid_dsc:x}",
+                        "space": "dsc",
+                        "image": img_name or "dyld_shared_cache",
+                        "symbol": out_s.splitlines()[-1].strip(),
+                        "tier": "ipsw_dsc",
+                    }
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        disp_dsc_img = img_name or "dyld_shared_cache"
+        off_dsc = (addr - img_base) if img_base > 0 and addr >= img_base else (unslid_dsc - DSC_BASE_VA)
+        self.tiers_used.add("unsymbolicated_offset")
+        return {
+            "addr": f"0x{addr:x}",
+            "unslid": f"0x{unslid_dsc:x}",
+            "space": "dsc",
+            "image": disp_dsc_img,
+            "symbol": f"{disp_dsc_img} + 0x{max(0, off_dsc):x}",
+            "tier": "unsymbolicated_offset",
+        }
+
+
+def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, Any]]:
+    """Parse iOS 18 `.ips` JSON v2 (header line + payload JSON) into raw CrashRecord dicts."""
+    stripped = text.lstrip()
+    if not stripped.startswith("{"):
+        return []
+    nl = stripped.find("\n")
+    if nl < 0:
+        return []
+    first_line = stripped[:nl].strip()
+    rest = stripped[nl + 1 :].strip()
+    if not rest.startswith("{"):
+        return []
+    try:
+        hdr = json.loads(first_line)
+        body = json.loads(rest)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(hdr, dict) or not isinstance(body, dict):
+        return []
+
+    bug_type = str(hdr.get("bug_type", body.get("bug_type", "")))
+    ts = str(hdr.get("timestamp", body.get("captureTime", "")))
+    os_ver = str(hdr.get("os_version", ""))
+
+    # 1. JetsamEvent (`bug_type == "298"`)
+    if bug_type == "298" or ("memoryStatus" in body and "processes" in body and "threads" not in body):
+        page_size = int(body.get("memoryStatus", {}).get("pageSize", 16384) or 16384)
+        killed = [p for p in body.get("processes", []) if isinstance(p, dict) and p.get("reason")]
+        target = killed[0] if killed else {}
+        proc_name = str(target.get("name") or body.get("largestProcess") or hdr.get("app_name") or "unknown")
+        rpages = int(target.get("rpages", 0) or 0)
+        footprint_mib = round((rpages * page_size) / (1024.0 * 1024.0), 2) if rpages else None
+        reason = str(target.get("reason", "jetsam"))
+        return [
+            {
+                "source_kind": "ips_jetsam_298",
+                "source_file": source_name,
+                "bug_type": "298",
+                "os_version": os_ver,
+                "timestamp": ts,
+                "process": proc_name,
+                "bundle_id": str(target.get("coalitionName") or ""),
+                "pid": int(target.get("pid", 0) or 0),
+                "exception_type": "EXC_RESOURCE",
+                "signal": "SIGKILL",
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": 1,
+                "abort_ns_name": "JETSAM",
+                "abort_code": 0,
+                "abort_reason": f"Jetsam kill reason={reason} footprint={footprint_mib} MiB",
+                "footprint_mib": footprint_mib,
+                "jetsam_reason": reason,
+                "cache_slide": 0,
+                "kernel_slide": 0,
+                "app_slide": None,
+                "proc_image_path": "",
+                "used_images": [],
+                "raw_frames": [],
+                "register_texts": [],
+                "asi": [],
+            }
+        ]
+
+    # 2. Kernel Panic `.ips` (`bug_type == "210"`)
+    if bug_type == "210" or "panicString" in body:
+        pstr = str(body.get("panicString", ""))
+        recs = parse_log_crashes(pstr, source_name=source_name)
+        if recs:
+            for r in recs:
+                r["source_kind"] = "ips_panic_210"
+                r["timestamp"] = ts
+            return recs
+
+    # 3. Process Crash `.ips` (`bug_type == "309"` or standard JSON crash)
+    proc_name = str(body.get("procName") or hdr.get("app_name") or "unknown")
+    bundle_id = str((body.get("bundleInfo") or {}).get("CFBundleIdentifier") or body.get("coalitionName") or "")
+    pid = int(body.get("pid", 0) or 0)
+    exc = body.get("exception") or {}
+    term = body.get("termination") or {}
+    sc = body.get("sharedCache") or {}
+    sc_base = _parse_int(sc.get("base"), 0)
+    sc_slide = _parse_int(sc.get("slide"), -1)
+    if sc_slide < 0:
+        sc_slide = (sc_base - DSC_BASE_VA) if sc_base >= DSC_BASE_VA else 0
+
+    used_images = [im for im in (body.get("usedImages") or []) if isinstance(im, dict)]
+    fault_idx = int(body.get("faultingThread", 0) or 0)
+    threads = body.get("threads") or []
+    t_obj = threads[fault_idx] if 0 <= fault_idx < len(threads) else (threads[0] if threads else {})
+
+    raw_frames: list[dict[str, Any]] = []
+    for idx, fr in enumerate((t_obj.get("frames") or [])[:24]):
+        if not isinstance(fr, dict):
+            continue
+        im_idx = fr.get("imageIndex")
+        im_off = _parse_int(fr.get("imageOffset"), 0)
+        addr = im_off
+        im_dict = used_images[im_idx] if isinstance(im_idx, int) and 0 <= im_idx < len(used_images) else None
+        if im_dict is not None:
+            addr = _parse_int(im_dict.get("base"), 0) + im_off
+        pre_sym = None
+        if fr.get("symbol"):
+            sym_loc = fr.get("symbolLocation")
+            pre_sym = f"{fr['symbol']} + {sym_loc}" if sym_loc is not None else str(fr["symbol"])
+        raw_frames.append({"label": f"#{idx}", "addr": addr, "pre_symbol": pre_sym, "image": im_dict})
+
+    codes_str = str(exc.get("codes", ""))
+    hex_codes = [ _parse_int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+", codes_str) ]
+    fault_addr = hex_codes[1] if len(hex_codes) >= 2 else None
+
+    asi_list: list[str] = []
+    asi_raw = body.get("asi")
+    if isinstance(asi_raw, dict):
+        for k, vals in asi_raw.items():
+            if isinstance(vals, list):
+                asi_list.extend(f"{k}: {v}" for v in vals)
+            else:
+                asi_list.append(f"{k}: {vals}")
+    elif isinstance(asi_raw, list):
+        asi_list.extend(str(x) for x in asi_raw)
+
+    term_ns_raw = term.get("namespace")
+    ns_num = _parse_int(term_ns_raw, 0) if isinstance(term_ns_raw, (int, str)) and str(term_ns_raw).isdigit() else 0
+    ns_name = ABORT_NS_NAMES.get(ns_num, str(term_ns_raw or ""))
+    reasons_s = "; ".join(str(x) for x in (term.get("reasons") or []))
+    abort_reason = " — ".join(x for x in (str(term.get("indicator") or ""), reasons_s, str(exc.get("subtype") or "")) if x)
+
+    return [
+        {
+            "source_kind": "ips_v2",
+            "source_file": source_name,
+            "bug_type": bug_type or "309",
+            "os_version": os_ver,
+            "timestamp": ts,
+            "process": proc_name,
+            "bundle_id": bundle_id,
+            "pid": pid,
+            "exception_type": str(exc.get("type") or ""),
+            "signal": str(exc.get("signal") or ""),
+            "mach_codes": hex_codes,
+            "fault_addr": fault_addr,
+            "abort_ns": ns_num,
+            "abort_ns_name": ns_name,
+            "abort_code": _parse_int(term.get("code"), 0),
+            "abort_reason": abort_reason,
+            "footprint_mib": None,
+            "jetsam_reason": None,
+            "cache_slide": sc_slide,
+            "kernel_slide": 0,
+            "app_slide": None,
+            "proc_image_path": str(body.get("procPath") or ""),
+            "used_images": used_images,
+            "raw_frames": raw_frames,
+            "register_texts": [],
+            "asi": asi_list,
+        }
+    ]
+
+
+def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, Any]]:
+    """Extract crashes across Pong UI exception/abort, Zizhan App18 fatal, dyld/Jetsam, and kernel panic."""
+    records: list[dict[str, Any]] = []
+    seen_sigs: set[tuple[Any, ...]] = set()
+
+    # Pre-index `Zizhan App18 <proc> image=<path> slide=<hex> cache=<ptr> bytes=<hex>` metadata
+    app18_meta: list[tuple[int, str, str, int, int]] = []
+    for m in re.finditer(
+        r"Zizhan App18\s+(\S+)\s+image=(\S+)\s+slide=(?:0x)?([0-9a-fA-F]+)\s+cache=(\S+)",
+        text,
+    ):
+        proc = m.group(1)
+        img_path = m.group(2)
+        slide = int(m.group(3), 16)
+        cache_raw = _parse_int(m.group(4), 0)
+        c_slide = (cache_raw - DSC_BASE_VA) if cache_raw >= DSC_BASE_VA else cache_raw
+        app18_meta.append((m.start(), proc, img_path, slide, c_slide))
+
+    # 1. XNU `Pong UI crash: <proc>[<pid>] exception=...`
+    exc_re = re.compile(
+        r"Pong UI crash:\s+(\S+)\[(\d+)\]\s+exception=(\d+)\s+code=(\S+)\s+"
+        r"pc=0x([0-9a-fA-F]+)\s+lr=0x([0-9a-fA-F]+)\s+sp=0x([0-9a-fA-F]+)\s+cache_slide=0x([0-9a-fA-F]+)"
+    )
+    for m in exc_re.finditer(text):
+        proc, pid_s, exc_s, code_s, pc_s, lr_s, _, slide_s = m.groups()
+        pid = int(pid_s)
+        exc_num = int(exc_s)
+        pc, lr, c_slide = int(pc_s, 16), int(lr_s, 16), int(slide_s, 16)
+        sig_key = ("pong_exc", proc, exc_num, pc, lr)
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+
+        code_parts = [_parse_int(x, 0) for x in code_s.split("/")]
+        fault_addr = code_parts[1] if len(code_parts) >= 2 and exc_num == 1 else None
+
+        # Slice window up to next `Pong UI crash: <proc>[<pid>] (?:exception|abort)` header
+        tail = text[m.end() : m.end() + 4096]
+        nxt = re.search(r"Pong UI crash:\s+\S+\[\d+\]\s+(?:exception|abort)=", tail)
+        win = tail[: nxt.start()] if nxt else tail
+
+        reg_texts = [
+            f"x{rm.group(1)}: {rm.group(2).strip()}"
+            for rm in re.finditer(r"Pong UI crash:\s+x(\d+)\s+text=([^\r\n]+)", win)
+        ]
+        raw_frames = [{"label": "pc", "addr": pc}, {"label": "lr", "addr": lr}]
+        for fm in re.finditer(r"Pong UI crash:\s+frame(\d+)\s+lr=0x([0-9a-fA-F]+)", win):
+            raw_frames.append({"label": f"#{fm.group(1)}", "addr": int(fm.group(2), 16)})
+
+        app_sl, img_p = _match_app18_meta(app18_meta, m.start(), proc, pc)
+        records.append(
+            {
+                "source_kind": "pong_ui_exception",
+                "source_file": source_name,
+                "bug_type": "309",
+                "os_version": "22H374",
+                "timestamp": "",
+                "process": proc,
+                "bundle_id": "",
+                "pid": pid,
+                "exception_type": MACH_EXC_NAMES.get(exc_num, f"EXC_{exc_num}"),
+                "signal": "SIGSEGV" if exc_num == 1 else ("SIGTRAP" if exc_num == 6 else "SIGILL"),
+                "mach_codes": code_parts,
+                "fault_addr": fault_addr,
+                "abort_ns": 0,
+                "abort_ns_name": "",
+                "abort_code": 0,
+                "abort_reason": reg_texts[0] if reg_texts else "",
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": c_slide,
+                "kernel_slide": 0,
+                "app_slide": app_sl,
+                "proc_image_path": img_p,
+                "used_images": [],
+                "raw_frames": raw_frames,
+                "register_texts": reg_texts,
+                "asi": [],
+            }
+        )
+
+    # 2. XNU `Pong UI crash: <proc>[<pid>] abort ns=...` (`0033`)
+    abt_re = re.compile(
+        r"Pong UI crash:\s+(\S+)\[(\d+)\]\s+abort\s+ns=(\d+)\s+code=0x([0-9a-fA-F]+)\s+"
+        r"pc=0x([0-9a-fA-F]+)\s+lr=0x([0-9a-fA-F]+)\s+sp=0x([0-9a-fA-F]+)\s+cache_slide=0x([0-9a-fA-F]+)"
+        r"(?:\s+why=([^\r\n]*))?"
+    )
+    aborted_pids: set[int] = set()
+    for m in abt_re.finditer(text):
+        proc, pid_s, ns_s, code_s, pc_s, lr_s, _, slide_s, why_s = m.groups()
+        pid, ns_num, abt_code = int(pid_s), int(ns_s), int(code_s, 16)
+        pc, lr, c_slide = int(pc_s, 16), int(lr_s, 16), int(slide_s, 16)
+        aborted_pids.add(pid)
+        sig_key = ("pong_abort", proc, ns_num, abt_code, pc)
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+
+        tail = text[m.end() : m.end() + 4096]
+        nxt = re.search(r"Pong UI crash:\s+\S+\[\d+\]\s+(?:exception|abort)", tail)
+        win = tail[: nxt.start()] if nxt else tail
+        raw_frames = [{"label": "pc", "addr": pc}, {"label": "lr", "addr": lr}]
+        for fm in re.finditer(r"Pong UI crash:\s+frame(\d+)\s+lr=0x([0-9a-fA-F]+)", win):
+            raw_frames.append({"label": f"#{fm.group(1)}", "addr": int(fm.group(2), 16)})
+
+        app_sl, img_p = _match_app18_meta(app18_meta, m.start(), proc, pc)
+        records.append(
+            {
+                "source_kind": "pong_ui_abort",
+                "source_file": source_name,
+                "bug_type": "309",
+                "os_version": "22H374",
+                "timestamp": "",
+                "process": proc,
+                "bundle_id": "",
+                "pid": pid,
+                "exception_type": "EXC_CRASH",
+                "signal": "SIGABRT",
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": ns_num,
+                "abort_ns_name": ABORT_NS_NAMES.get(ns_num, f"NS_{ns_num}"),
+                "abort_code": abt_code,
+                "abort_reason": (why_s or "").strip(),
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": c_slide,
+                "kernel_slide": 0,
+                "app_slide": app_sl,
+                "proc_image_path": img_p,
+                "used_images": [],
+                "raw_frames": raw_frames,
+                "register_texts": [],
+                "asi": [why_s.strip()] if why_s and why_s.strip() else [],
+            }
+        )
+
+    # 3. Userland `Zizhan App18 fatal signal=<sig> pc=<hex> lr=<hex> sp=<hex> ...`
+    fat_re = re.compile(
+        r"Zizhan App18 fatal signal=(\d+)\s+pc=(?:0x)?([0-9a-fA-F]+)\s+"
+        r"lr=(?:0x)?([0-9a-fA-F]+)\s+sp=(?:0x)?([0-9a-fA-F]+)"
+        r"(?:\s+x0=(?:0x)?([0-9a-fA-F]+))?"
+    )
+    for m in fat_re.finditer(text):
+        sig_num = int(m.group(1))
+        pc = int(m.group(2), 16)
+        lr = int(m.group(3), 16)
+        x0 = int(m.group(5), 16) if m.group(5) else None
+
+        # Match preceding `Zizhan App18 <proc> image=...`
+        proc = "App18"
+        img_p = ""
+        app_sl: int | None = None
+        c_slide = 0
+        preceding = [row for row in app18_meta if row[0] <= m.start()]
+        if preceding:
+            # Prefer a record whose [0x100000000 + slide, +256MiB) covers pc
+            addr_hit = [
+                row for row in reversed(preceding)
+                if APP_DEFAULT_BASE_VA + row[3] <= pc < APP_DEFAULT_BASE_VA + row[3] + 0x10000000
+            ]
+            chosen = addr_hit[0] if addr_hit else preceding[-1]
+            _, proc, img_p, app_sl, c_slide = chosen
+
+        sig_key = ("app18_fatal", proc, sig_num, pc, lr)
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+
+        sig_name = SIGNAL_NAMES.get(sig_num, f"SIG{sig_num}")
+        exc_name = "EXC_BAD_ACCESS" if sig_num in (10, 11) else ("EXC_BREAKPOINT" if sig_num == 5 else "EXC_CRASH")
+        records.append(
+            {
+                "source_kind": "zizhan_app18_fatal",
+                "source_file": source_name,
+                "bug_type": "309",
+                "os_version": "22H374",
+                "timestamp": "",
+                "process": proc,
+                "bundle_id": "",
+                "pid": 0,
+                "exception_type": exc_name,
+                "signal": sig_name,
+                "mach_codes": [],
+                "fault_addr": x0 if sig_num in (10, 11) and x0 is not None and x0 < 0x10000 else None,
+                "abort_ns": 0,
+                "abort_ns_name": "",
+                "abort_code": 0,
+                "abort_reason": "",
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": c_slide,
+                "kernel_slide": 0,
+                "app_slide": app_sl,
+                "proc_image_path": img_p,
+                "used_images": [],
+                "raw_frames": [{"label": "pc", "addr": pc}, {"label": "lr", "addr": lr}],
+                "register_texts": [],
+                "asi": [],
+            }
+        )
+
+    # 4. Standalone `dyld[<pid>]: Symbol not found: ...` / `Library not loaded: ...`
+    dyld_re = re.compile(
+        r"(?:(?P<proc>[A-Za-z0-9._-]+)\[(?P<pid1>\d+)\][^\r\n]*?)?"
+        r"dyld(?:\[(?P<pid2>\d+)\])?:\s+(?P<kind>Symbol not found|Library not loaded):\s+(?P<target>[^\r\n]+)"
+    )
+    for m in dyld_re.finditer(text):
+        pid = int(m.group("pid2") or m.group("pid1") or 0)
+        if pid and pid in aborted_pids:
+            continue
+        proc = m.group("proc") or "dyld_target"
+        kind_s = m.group("kind")
+        target_s = m.group("target").strip()
+        tail_lines = text[m.end() : m.end() + 512].splitlines()[:3]
+        ref_from = ""
+        for ln in tail_lines:
+            rm = re.search(r"Referenced from:\s*(?:<[0-9A-Fa-f-]+>\s*)?(\S+)", ln)
+            if rm:
+                ref_from = rm.group(1)
+                if proc == "dyld_target":
+                    proc = Path(ref_from).name
+                break
+        sig_key = ("dyld_log", proc, kind_s, target_s)
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+        records.append(
+            {
+                "source_kind": "dyld_error_log",
+                "source_file": source_name,
+                "bug_type": "309",
+                "os_version": "22H374",
+                "timestamp": "",
+                "process": proc,
+                "bundle_id": "",
+                "pid": pid,
+                "exception_type": "EXC_CRASH",
+                "signal": "SIGABRT",
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": 6,
+                "abort_ns_name": "DYLD",
+                "abort_code": 4 if "Symbol" in kind_s else 1,
+                "abort_reason": f"{kind_s}: {target_s}" + (f" (from {ref_from})" if ref_from else ""),
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": 0,
+                "kernel_slide": 0,
+                "app_slide": None,
+                "proc_image_path": ref_from,
+                "used_images": [],
+                "raw_frames": [],
+                "register_texts": [],
+                "asi": [f"{kind_s}: {target_s}"],
+            }
+        )
+
+    # 5. Standalone `JETSAM_REASON_*` or `memorystatus` fatal kills in klog
+    jet_re = re.compile(
+        r"(?:memorystatus:\s+killing_specific_process\s+pid\s+(?P<pid1>\d+)\s+\[(?P<proc1>[^\]]+)\][^\r\n]*?(?P<reason1>JETSAM_REASON_\w+|\S+))|"
+        r"(?:killed process (?P<proc2>\S+)\s*\[(?P<pid2>\d+)\][^\r\n]*?(?P<reason2>JETSAM_REASON_\w+|\[jetsam\]))|"
+        r"(?:(?P<proc3>[A-Za-z0-9._-]+)\[(?P<pid3>\d+)\][^\r\n]*?(?P<reason3>JETSAM_REASON_\w+))"
+    )
+    for m in jet_re.finditer(text):
+        proc = m.group("proc1") or m.group("proc2") or m.group("proc3") or "unknown"
+        pid = int(m.group("pid1") or m.group("pid2") or m.group("pid3") or 0)
+        reason = m.group("reason1") or m.group("reason2") or m.group("reason3") or "JETSAM"
+        sig_key = ("klog_jetsam", proc, pid, reason)
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+        records.append(
+            {
+                "source_kind": "klog_jetsam",
+                "source_file": source_name,
+                "bug_type": "298",
+                "os_version": "22H374",
+                "timestamp": "",
+                "process": proc,
+                "bundle_id": "",
+                "pid": pid,
+                "exception_type": "EXC_RESOURCE",
+                "signal": "SIGKILL",
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": 1,
+                "abort_ns_name": "JETSAM",
+                "abort_code": 0,
+                "abort_reason": reason,
+                "footprint_mib": None,
+                "jetsam_reason": reason,
+                "cache_slide": 0,
+                "kernel_slide": 0,
+                "app_slide": None,
+                "proc_image_path": "",
+                "used_images": [],
+                "raw_frames": [],
+                "register_texts": [],
+                "asi": [],
+            }
+        )
+
+    # 6. XNU Kernel `panic(cpu <N> caller 0x...): <msg>`
+    panic_re = re.compile(r"panic\(cpu (\d+) caller 0x([0-9a-fA-F]+)\):\s*([^\r\n]+)")
+    for m in panic_re.finditer(text):
+        caller = int(m.group(2), 16)
+        msg = m.group(3).strip()
+        sig_key = ("kernel_panic", caller, msg[:80])
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+
+        win = text[m.start() : m.end() + 4096]
+        ks_m = re.search(r"Kernel slide:\s+0x([0-9a-fA-F]+)", win)
+        k_slide = int(ks_m.group(1), 16) if ks_m else 0
+        raw_frames = [{"label": "caller", "addr": caller}]
+        for idx, fm in enumerate(re.finditer(r"lr:\s+0x([0-9a-fA-F]+)\s+fp:\s+0x([0-9a-fA-F]+)", win)):
+            raw_frames.append({"label": f"#{idx}", "addr": int(fm.group(1), 16)})
+
+        records.append(
+            {
+                "source_kind": "kernel_panic",
+                "source_file": source_name,
+                "bug_type": "210",
+                "os_version": "22H374",
+                "timestamp": "",
+                "process": "kernel_task",
+                "bundle_id": "com.apple.kernel",
+                "pid": 0,
+                "exception_type": "KERNEL_PANIC",
+                "signal": "PANIC",
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": 0,
+                "abort_ns_name": "KERNEL",
+                "abort_code": 0,
+                "abort_reason": msg,
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": 0,
+                "kernel_slide": k_slide,
+                "app_slide": None,
+                "proc_image_path": "",
+                "used_images": [],
+                "raw_frames": raw_frames,
+                "register_texts": [],
+                "asi": [msg],
+            }
+        )
+
+    return records
+
+
+def _match_app18_meta(
+    app18_meta: Sequence[tuple[int, str, str, int, int]],
+    pos: int,
+    proc: str,
+    pc: int,
+) -> tuple[int | None, str]:
+    cands = [r for r in app18_meta if r[0] <= pos and r[1] == proc]
+    if not cands:
+        return None, ""
+    return cands[-1][3], cands[-1][2]
+
+
+def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) -> tuple[str, str, str]:
+    """Return `(category, summary_detail, remediation_hint)` across the 7 canonical categories."""
+    ns = int(rec.get("abort_ns") or 0)
+    ns_name = str(rec.get("abort_ns_name") or "").upper()
+    exc = str(rec.get("exception_type") or "").upper()
+    sig = str(rec.get("signal") or "").upper()
+    reason = str(rec.get("abort_reason") or "")
+    asi_joined = " | ".join(rec.get("asi") or [])
+    reg_joined = " | ".join(rec.get("register_texts") or [])
+    codes = rec.get("mach_codes") or []
+    blob = " ".join([reason, asi_joined, reg_joined])
+
+    # 1. DYLD_MISSING_SYMBOL
+    if (
+        ns == 6
+        or ns_name == "DYLD"
+        or "Symbol not found:" in blob
+        or "Library not loaded:" in blob
+    ):
+        sym_m = re.search(r"(?:Symbol not found|Library not loaded):\s*([^\s|;]+)", blob)
+        missing = sym_m.group(1) if sym_m else (reason or "dyld link failure")
+        return (
+            "DYLD_MISSING_SYMBOL",
+            f"动态链接缺失符号或框架：`{missing}`",
+            "核查 `22H374` iPadOS 共享缓存是否缺少 iOS 专有私有框架/符号，或在 `libpong-ui18.dylib` 按需补齐弱桩。",
+        )
+
+    # 2. JETSAM_OOM
+    if (
+        str(rec.get("bug_type")) == "298"
+        or ns == 1
+        or ns_name == "JETSAM"
+        or rec.get("jetsam_reason")
+        or "JETSAM_REASON_" in blob
+    ):
+        fp = rec.get("footprint_mib")
+        fp_s = f"（峰值 `{fp}` MiB）" if fp is not None else ""
+        jr = rec.get("jetsam_reason") or reason or "memorystatus kill"
+        return (
+            "JETSAM_OOM",
+            f"Jetsam 内存强杀：`{jr}`{fp_s}",
+            "对比 `9728 MiB` / Tier 1 `9984 MiB` 受管物理内存与进程 `MemoryLimit`（守护进程检查 `Version4.Daemon.Override`）。",
+        )
+
+    # 3. SANDBOX_OR_CODESIGN
+    is_cs_err = (exc == "EXC_BAD_ACCESS" and codes and codes[0] in (0x32, 50))
+    if (
+        is_cs_err
+        or exc == "EXC_GUARD"
+        or ns in (9, 18)
+        or ns_name in ("SANDBOX", "CODESIGNING")
+        or any(k in blob for k in ("KERN_CODESIGN_ERROR", "CS_INVALID", "cryptid", "code signature invalid", "Sandbox:"))
+    ):
+        return (
+            "SANDBOX_OR_CODESIGN",
+            f"代码签名/未脱壳页面或沙盒权限拦截（`{exc or ns_name}` `{reason[:96]}`）",
+            "确认 IPA 所有主二进制与嵌套 `.dylib`/`.appex` 均已脱壳 (`cryptid==0`) 且完成 4K/16K Ad-hoc 重签及受限 Entitlement 裁剪。",
+        )
+
+    top_syms = " ".join(
+        f"{fr.get('image', '')} {fr.get('symbol', '')}" for fr in sym_frames[:6]
+    )
+
+    # 4. METAL_GPU
+    if any(
+        tok in top_syms
+        for tok in (
+            "PongMetal",
+            "metal2vulkan",
+            "vulkan_freedreno",
+            "AGXMetal",
+            "CAMetalLayer",
+            "MTLRender",
+            "tu_device",
+        )
+    ):
+        top0 = sym_frames[0]["symbol"] if sym_frames else "Metal stack"
+        return (
+            "METAL_GPU",
+            f"Metal/Turnip 图形栈崩溃：`{top0}`",
+            "排查 `metal2vulkan` 格式映射、描述符集上限、ASTC 纹理解码或 `PongAdreno` BO/fence 状态。",
+        )
+
+    # 5. VIDEOTOOLBOX_MEDIA
+    if any(
+        tok in top_syms
+        for tok in (
+            "VideoToolbox",
+            "VideoToolboxParavirtualizationSupport",
+            "CoreMedia",
+            "AVFoundation",
+            "ZizhanVtParavirt",
+            "avcap18",
+            "FigCapture",
+        )
+    ):
+        top0 = sym_frames[0]["symbol"] if sym_frames else "Media stack"
+        return (
+            "VIDEOTOOLBOX_MEDIA",
+            f"音视频/相机管线异常：`{top0}`",
+            "核对 `ZIZHAN_VPU_SERVICE` 1080p 硬解会话边界、`>1080p`/10-bit 软解回退或 `avcap18` 虚拟相机桥状态。",
+        )
+
+    # 6. SIGSEGV_BAD_ACCESS
+    if exc == "EXC_BAD_ACCESS" or sig in ("SIGSEGV", "SIGBUS"):
+        far = rec.get("fault_addr")
+        if far is not None and far < 0x10000:
+            kind = f"空指针解引用 (`far=0x{far:x}`)"
+        elif "objc_msgSend" in top_syms:
+            kind = f"`objc_msgSend` 野指针/已释放对象 (`far={hex(far) if far is not None else 'unknown'}`)"
+        else:
+            kind = f"非法内存访问 (`far={hex(far) if far is not None else 'unknown'}`)"
+        return (
+            "SIGSEGV_BAD_ACCESS",
+            kind,
+            "对照首帧符号与寄存器 `x0..x3` 检查 nil 返回值（如未实现的硬件服务句柄）或内存越界。",
+        )
+
+    # 7. ABORT_OR_WATCHDOG
+    abt_code = int(rec.get("abort_code") or 0)
+    if abt_code == 0x8BADF00D or "8badf00d" in blob.lower() or ns == 22 or ns_name == "WATCHDOG":
+        detail = f"主线程同步看门狗超时 (`0x8badf00d`)：`{reason[:120]}`"
+        hint = "使用 `zctl.py sample <proc> 3` 抓取主线程内核等待栈，排查死锁或同步 IPC 阻塞。"
+    elif exc == "KERNEL_PANIC":
+        detail = f"XNU 内核 Panic：`{reason[:140]}`"
+        hint = "结合 `--kernel` 还原调用栈并核查 `zizhan-klog-doctor.py` 的 SMMU/SError/Data Abort 上下文。"
+    else:
+        snippet = reason or reg_joined or asi_joined or f"{exc}/{sig}"
+        detail = f"断言中止或未捕获异常：`{snippet[:140]}`"
+        hint = "检查 `NSException` / Swift `EXC_BREAKPOINT` 触发条件及对应系统守护进程 XPC 服务返回。"
+    return ("ABORT_OR_WATCHDOG", detail, hint)
+
+
+def triage_records(
+    raw_records: Sequence[dict[str, Any]],
+    symbolizer: AdaptiveSymbolizer,
+    proc_filter: str | None = None,
+) -> dict[str, Any]:
+    """Symbolize and classify a list of raw crash dicts into the `zizhan-crash-triage-v1` document."""
+    proc_rx = re.compile(proc_filter) if proc_filter else None
+    cards: list[dict[str, Any]] = []
+    by_category: dict[str, int] = {}
+
+    for rec in raw_records:
+        proc = str(rec.get("process") or "unknown")
+        if proc_rx and not (proc_rx.search(proc) or proc_rx.search(str(rec.get("bundle_id") or ""))):
+            continue
+
+        used_imgs = rec.get("used_images") or []
+        sym_frames: list[dict[str, Any]] = []
+        for rf in rec.get("raw_frames") or []:
+            addr = int(rf["addr"])
+            frame_imgs = used_imgs
+            if rf.get("image") is not None:
+                im_copy = dict(rf["image"])
+                if rf.get("pre_symbol"):
+                    im_copy["_frame_pre_symbol"] = rf["pre_symbol"]
+                frame_imgs = [im_copy]
+            sf = symbolizer.symbolize_frame(
+                addr=addr,
+                cache_slide=int(rec.get("cache_slide") or 0),
+                kernel_slide=int(rec.get("kernel_slide") or 0),
+                app_slide=rec.get("app_slide"),
+                proc_name=proc,
+                proc_image_path=str(rec.get("proc_image_path") or ""),
+                used_images=frame_imgs,
+            )
+            sf["label"] = rf.get("label", "#")
+            sym_frames.append(sf)
+
+        cat, summary, hint = classify_crash(rec, sym_frames)
+        by_category[cat] = by_category.get(cat, 0) + 1
+        top_symbol = sym_frames[0]["symbol"] if sym_frames else None
+        card_tiers = sorted({sf["tier"] for sf in sym_frames}) if sym_frames else ["no_frames"]
+        primary_tier = (
+            card_tiers[0]
+            if len(card_tiers) == 1
+            else ("mixed_" + "+".join(card_tiers))
+        )
+
+        cards.append(
+            {
+                "process": proc,
+                "bundle_id": rec.get("bundle_id") or None,
+                "pid": rec.get("pid") or 0,
+                "source_kind": rec.get("source_kind"),
+                "source_file": scrub_text(str(rec.get("source_file") or "")),
+                "timestamp": rec.get("timestamp") or None,
+                "category": cat,
+                "summary": scrub_text(summary),
+                "remediation_hint": hint,
+                "exception_type": rec.get("exception_type") or None,
+                "signal": rec.get("signal") or None,
+                "fault_addr": f"0x{rec['fault_addr']:x}" if rec.get("fault_addr") is not None else None,
+                "abort_namespace": rec.get("abort_ns_name") or None,
+                "abort_reason": scrub_text(str(rec.get("abort_reason") or "")) or None,
+                "footprint_mib": rec.get("footprint_mib"),
+                "cache_slide": f"0x{int(rec.get('cache_slide') or 0):x}",
+                "app_slide": f"0x{rec['app_slide']:x}" if rec.get("app_slide") is not None else None,
+                "symbolication_tier": (
+                    "unsymbolicated_offset"
+                    if card_tiers == ["unsymbolicated_offset"]
+                    else primary_tier
+                ),
+                "top_symbol": top_symbol,
+                "register_texts": [scrub_text(x) for x in (rec.get("register_texts") or [])],
+                "frames": sym_frames,
+            }
+        )
+
+    tiers_all = sorted(symbolizer.tiers_used) if symbolizer.tiers_used else ["none"]
+    overall_tier = (
+        "unsymbolicated_offset"
+        if tiers_all == ["unsymbolicated_offset"]
+        else ("+".join(tiers_all))
+    )
+    return {
+        "schema": SCHEMA,
+        "crash_count": len(cards),
+        "symbolication_tier": overall_tier,
+        "dsc_configured": bool(symbolizer.dsc_dir or symbolizer.dsc_file),
+        "warnings": [scrub_text(w) for w in symbolizer.warnings],
+        "categories_summary": by_category,
+        "crashes": cards,
+    }
+
+
+def collect_inputs(paths: Sequence[Path]) -> list[dict[str, Any]]:
+    """Harvest crash records from `.ips` files, `.crash` files, `klog` files, or directories."""
+    files: list[Path] = []
+    for p in paths:
+        if p.is_file():
+            files.append(p)
+        elif p.is_dir():
+            cands = [
+                fp
+                for fp in p.rglob("*")
+                if fp.is_file()
+                and (
+                    fp.name.endswith((".ips", ".ips.ca.synced", ".crash", ".txt", ".log"))
+                )
+            ]
+            cands.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            files.extend(cands)
+
+    all_raw: list[dict[str, Any]] = []
+    for fp in files:
+        try:
+            text = fp.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        if fp.name.endswith((".ips", ".ips.ca.synced")) or text.lstrip().startswith('{"app_name"') or text.lstrip().startswith('{"bug_type"'):
+            ips_recs = parse_ips_file(text, source_name=fp.name)
+            if ips_recs:
+                all_raw.extend(ips_recs)
+                continue
+        all_raw.extend(parse_log_crashes(text, source_name=fp.name))
+    return all_raw
+
+
+def render_triage_markdown(doc: dict[str, Any]) -> str:
+    lines = [
+        "# 崩溃抓取与 `22H374` 符号化根因报告",
+        "",
+        f"- **捕获崩溃总数**：**`{doc['crash_count']}`**",
+        f"- **符号化层级**：`{doc['symbolication_tier']}`（本地 `DSC` 已配置：`{doc['dsc_configured']}`）",
+    ]
+    if doc["categories_summary"]:
+        cats_s = ", ".join(f"`{k}`={v}" for k, v in sorted(doc["categories_summary"].items()))
+        lines.append(f"- **归因分布**：{cats_s}")
+    if doc["warnings"]:
+        lines.append("")
+        lines.append("> [!WARNING]")
+        for w in doc["warnings"]:
+            lines.append(f"> - {w}")
+
+    if not doc["crashes"]:
+        lines.extend(["", "_未检测到崩溃、Jetsam 或 Panic 记录。_", ""])
+        return "\n".join(lines)
+
+    for idx, c in enumerate(doc["crashes"], 1):
+        proc_hdr = f"`{c['process']}[{c['pid']}]`" + (f" (`{c['bundle_id']}`)" if c.get("bundle_id") else "")
+        lines.extend(
+            [
+                "",
+                f"## 卡片 {idx}：`{c['category']}` — {proc_hdr}",
+                "",
+                f"- **来源**：`{c['source_kind']}` (`{c['source_file']}`)",
+                f"- **根因摘要**：{c['summary']}",
+                f"- **异常/信号**：`{c.get('exception_type') or '-'}` / `{c.get('signal') or '-'}`"
+                + (f" (`fault_addr={c['fault_addr']}`)" if c.get("fault_addr") else "")
+                + f"，`cache_slide={c['cache_slide']}`"
+                + (f"，`app_slide={c['app_slide']}`" if c.get("app_slide") else ""),
+                f"- **排障建议**：{c['remediation_hint']}",
+            ]
+        )
+        if c.get("register_texts"):
+            lines.append("- **寄存器可读文本**：")
+            for rt in c["register_texts"][:4]:
+                lines.append(f"  - `{rt}`")
+        if c.get("frames"):
+            lines.extend(
+                [
+                    "",
+                    "| 帧 | 虚拟地址 | 未滑移地址 | 空间 | 符号 / 模块偏移 |",
+                    "| --- | --- | --- | --- | --- |",
+                ]
+            )
+            for fr in c["frames"][:16]:
+                sym_clean = str(fr["symbol"]).replace("|", "\\|")
+                lines.append(
+                    f"| `{fr['label']}` | `{fr['addr']}` | `{fr['unslid']}` | `{fr['space']}` | `{sym_clean}` |"
+                )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Unified crash parser and adaptive 22H374 symbolizer.")
+    p.add_argument("inputs", nargs="*", help="Crash/klog files or directories (.ips, .txt, .log)")
+    p.add_argument("--input", action="append", default=[], help="Additional input file or directory")
+    p.add_argument("--proc", default=None, help="Regex filter on process name or bundle ID")
+    p.add_argument(
+        "--dsc-dir",
+        default=os.environ.get("ZIZHAN_DSC_DIR", ""),
+        help="Extracted 22H374 dyld_shared_cache directory (with or without .dscsym-index.json)",
+    )
+    p.add_argument(
+        "--dsc-file",
+        default=os.environ.get("ZIZHAN_DSC", ""),
+        help="Unextracted dyld_shared_cache file for `ipsw dyld a2s` fallback",
+    )
+    p.add_argument("--app-dir", action="append", default=[], help="Directory of unpacked .app / .dSYM / .dylib binaries")
+    p.add_argument("--binary", action="append", default=[], help="Explicit Mach-O binary path for symbolication")
+    p.add_argument("--kernel", default="", help="Optional XNU kernel Mach-O path for kernel panic backtraces")
+    p.add_argument("--json", dest="json_out", help="Write structured JSON triage report to path")
+    p.add_argument("--md", dest="md_out", help="Write Markdown root-cause cards to path")
+    p.add_argument("--fail-on-crash", action="store_true", help="Exit 1 when crash_count > 0")
+    p.add_argument("--quiet", action="store_true", help="Suppress Markdown stdout output")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    raw_paths = [Path(x) for x in (*args.inputs, *args.input) if x]
+    if not raw_paths:
+        parser.error("Provide at least one input file or directory")
+    missing = [str(p) for p in raw_paths if not p.exists()]
+    if missing:
+        parser.error(f"Input path does not exist: {missing[0]}")
+
+    sym = AdaptiveSymbolizer(
+        dsc_dir=Path(args.dsc_dir) if args.dsc_dir else None,
+        dsc_file=Path(args.dsc_file) if args.dsc_file else None,
+        app_dirs=[Path(x) for x in args.app_dir if x],
+        binaries=[Path(x) for x in args.binary if x],
+        kernel_path=Path(args.kernel) if args.kernel else None,
+    )
+    raw_recs = collect_inputs(raw_paths)
+    doc = triage_records(raw_recs, sym, proc_filter=args.proc)
+    md_text = render_triage_markdown(doc)
+
+    clean_json = scrub_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    clean_md = scrub_text(md_text)
+    if args.json_out:
+        out_j = Path(args.json_out)
+        out_j.parent.mkdir(parents=True, exist_ok=True)
+        out_j.write_text(clean_json, encoding="utf-8")
+    if args.md_out:
+        out_m = Path(args.md_out)
+        out_m.parent.mkdir(parents=True, exist_ok=True)
+        out_m.write_text(clean_md, encoding="utf-8")
+    if not args.quiet:
+        sys.stdout.write(clean_md)
+
+    if args.fail_on_crash and doc["crash_count"] > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

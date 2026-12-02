@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import stat
 import subprocess
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 LABEL = 'org.unixnu.zizhan.wifi-service'
@@ -13,6 +15,16 @@ DAEMON = 'System/Library/LaunchDaemons/' + LABEL + '.plist'
 CACHE = 'System/Library/xpc/launchd.plist'
 PROGRAM = 'pong/wifi-service18'
 NAMER_INFO = 'System/Library/SystemConfiguration/InterfaceNamer.bundle/Info.plist'
+WIFI_SERVICE_JETSAM_KIB = 16384
+WIFI_SERVICE_JETSAM_MIB = 16
+WIFI_SERVICE_ENTITLEMENTS = {
+    'com.apple.private.memorystatus': True,
+}
+WIFI_SERVICE_JETSAM_OVERRIDE = {
+    'ActiveSoftMemoryLimit': WIFI_SERVICE_JETSAM_MIB,
+    'InactiveHardMemoryLimit': WIFI_SERVICE_JETSAM_MIB,
+    'JetsamPriority': 140,
+}
 
 
 def stage_interface_namer(root, original_root=None):
@@ -42,8 +54,43 @@ def compile_service(output, developer):
         '-isysroot', sdk, '-Os', '-fobjc-arc', '-fblocks', '-Wall', '-Wextra', '-Werror',
         '-framework', 'Foundation', '-Wl,-no_fixup_chains', str(HERE / 'wifi-service18.m'),
         '-o', str(output)], env=env, check=True)
-    subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', str(output)], check=True)
+    with tempfile.NamedTemporaryFile(prefix='wifi-service18-ent-', suffix='.plist', delete=False) as tf:
+        ent_path = Path(tf.name)
+        tf.write(plistlib.dumps(WIFI_SERVICE_ENTITLEMENTS, fmt=plistlib.FMT_XML))
+    try:
+        subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096',
+                        '--entitlements', str(ent_path), str(output)], check=True)
+    finally:
+        ent_path.unlink(missing_ok=True)
     subprocess.run(['codesign', '--verify', '--strict', str(output)], check=True)
+
+
+def stage_jetsam_override(root, label=LABEL, override=None):
+    spec = dict(WIFI_SERVICE_JETSAM_OVERRIDE if override is None else override)
+    for jp_file in sorted(Path(root).glob('System/Library/LaunchDaemons/com.apple.jetsamproperties.*.plist')):
+        if not jp_file.is_file():
+            continue
+        st = jp_file.stat()
+        jp = plistlib.loads(jp_file.read_bytes())
+        if not isinstance(jp, dict):
+            continue
+        v4 = jp.setdefault('Version4', {})
+        if not isinstance(v4, dict):
+            v4 = {}
+            jp['Version4'] = v4
+        daemon = v4.setdefault('Daemon', {})
+        if not isinstance(daemon, dict):
+            daemon = {}
+            v4['Daemon'] = daemon
+        ov = daemon.setdefault('Override', {})
+        if not isinstance(ov, dict):
+            ov = {}
+            daemon['Override'] = ov
+        ov[label] = dict(spec)
+        jp_file.write_bytes(plistlib.dumps(jp, fmt=plistlib.FMT_BINARY))
+        os.chmod(jp_file, stat.S_IMODE(st.st_mode))
+        if os.geteuid() == 0:
+            os.chown(jp_file, st.st_uid, st.st_gid)
 
 
 def stage_service(root, binary, original_root=None):
@@ -56,9 +103,22 @@ def stage_service(root, binary, original_root=None):
     if version.is_file() and plistlib.loads(version.read_bytes()).get('ProductBuildVersion') != '22H374':
         raise RuntimeError('refusing to stage on a different OS build')
     stage_interface_namer(root, original_root)
-    job = {'Label': LABEL, 'ProgramArguments': ['/' + PROGRAM], 'RunAtLoad': True,
-           'UserName': 'root', 'GroupName': 'wheel', 'StandardErrorPath': '/dev/console',
-           'ExitTimeOut': 3}
+    job = {
+        'Label': LABEL,
+        'ProgramArguments': ['/' + PROGRAM],
+        'RunAtLoad': True,
+        'KeepAlive': {'SuccessfulExit': False},
+        'ThrottleInterval': 5,
+        'POSIXSpawnType': 'Interactive',
+        'JetsamProperties': {
+            'JetsamMemoryLimit': WIFI_SERVICE_JETSAM_KIB,
+            'JetsamPriority': 18,
+        },
+        'UserName': 'root',
+        'GroupName': 'wheel',
+        'StandardErrorPath': '/dev/console',
+        'ExitTimeOut': 3,
+    }
     job_path = root / DAEMON
     if job_path.exists() and plistlib.loads(job_path.read_bytes()).get('Label') != LABEL:
         raise RuntimeError('Wi-Fi job path is already owned by a different service')
@@ -85,6 +145,7 @@ def stage_service(root, binary, original_root=None):
         raise RuntimeError('stock wifid canonical plist missing')
     native_file.write_bytes(plistlib.dumps(native_job, fmt=plistlib.FMT_BINARY))
     cache_path.write_bytes(plistlib.dumps(cache, fmt=plistlib.FMT_BINARY))
+    stage_jetsam_override(root, LABEL, WIFI_SERVICE_JETSAM_OVERRIDE)
     assert plistlib.loads(job_path.read_bytes()) == plistlib.loads(cache_path.read_bytes())['LaunchDaemons']['/' + DAEMON]
 
 

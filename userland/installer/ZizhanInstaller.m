@@ -20,6 +20,7 @@
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -948,9 +949,11 @@ static BOOL launch_bundle_id(NSString *bid) {
             ((BOOL(*)(id, SEL, id, id))objc_msgSend)(ws, sUninst, bid, nil);
         }
     }
-    SEL sRebuild = sel_registerName("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:");
-    if (ws && [ws respondsToSelector:sRebuild]) {
-        ((BOOL(*)(id, SEL, BOOL, BOOL, BOOL))objc_msgSend)(ws, sRebuild, NO, NO, YES);
+    if (zizhan_ipa_uninstall_needs_ls_rebuild(miDone ? 1 : 0, ws != nil ? 1 : 0)) {
+        SEL sRebuild = sel_registerName("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:");
+        if ([ws respondsToSelector:sRebuild]) {
+            ((BOOL(*)(id, SEL, BOOL, BOOL, BOOL))objc_msgSend)(ws, sRebuild, NO, NO, YES);
+        }
     }
     pthread_mutex_unlock(&gInstallerOpMutex);
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1188,19 +1191,47 @@ static pid_t find_process_pid_by_name(const char *proc_name) {
     return -1;
 }
 
-static void pin_zizhan_apps_to_springboard_page1(void) {
-    NSArray<NSString *> *targets = @[@"com.zizhan.installer", @"com.zizhan.demoapp", @"com.zizhan.compatsuite"];
-    NSArray<NSString *> *plistPaths = @[
-        @"/private/var/mobile/Library/SpringBoard/IconState.plist",
-        @"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist"
-    ];
+static void fsync_file_and_parent_dir(NSString *path) {
+    if (!path || path.length == 0) {
+        return;
+    }
+    int ffd = open([path fileSystemRepresentation], O_RDONLY);
+    if (ffd >= 0) {
+        (void)fsync(ffd);
+        close(ffd);
+    }
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    if (dir && dir.length > 0) {
+        int dfd = open([dir fileSystemRepresentation], O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            (void)fsync(dfd);
+            close(dfd);
+        }
+    }
+}
+
+static BOOL rewrite_springboard_icon_state_paths(
+    NSArray<NSString *> *plistPaths,
+    NSArray<NSString *> *targets,
+    BOOL applyMobileOwner)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
     BOOL updatedAny = NO;
+    BOOL sawCandidate = NO;
     for (NSString *path in plistPaths) {
+        if (![fm fileExistsAtPath:path]) {
+            continue;
+        }
+        sawCandidate = YES;
         NSDictionary *orig = [NSDictionary dictionaryWithContentsOfFile:path];
-        if (![orig isKindOfClass:[NSDictionary class]]) continue;
+        if (![orig isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
         NSMutableDictionary *root = [orig mutableCopy];
         NSArray *lists = root[@"iconLists"];
-        if (![lists isKindOfClass:[NSArray class]] || lists.count == 0) continue;
+        if (![lists isKindOfClass:[NSArray class]] || lists.count == 0) {
+            continue;
+        }
 
         NSMutableArray *newLists = [NSMutableArray arrayWithCapacity:lists.count];
         for (id pg in lists) {
@@ -1212,6 +1243,9 @@ static void pin_zizhan_apps_to_springboard_page1(void) {
                 [newLists addObject:pg];
             }
         }
+        if (![newLists[0] isKindOfClass:[NSMutableArray class]]) {
+            continue;
+        }
         NSMutableArray *page0 = newLists[0];
         /* Insert right after widgets on Page 1 so all 3 icons appear immediately on unlock */
         NSUInteger insIdx = 0;
@@ -1222,7 +1256,9 @@ static void pin_zizhan_apps_to_springboard_page1(void) {
             [page0 insertObject:targets[(NSUInteger)i] atIndex:insIdx];
         }
         /* Move any overflow string icons beyond Page 1 capacity (17 items incl. 5 widgets) onto Page 2 */
-        if (newLists.count < 2) [newLists addObject:[NSMutableArray array]];
+        if (newLists.count < 2 || ![newLists[1] isKindOfClass:[NSMutableArray class]]) {
+            [newLists insertObject:[NSMutableArray array] atIndex:1];
+        }
         NSMutableArray *page1 = newLists[1];
         while (page0.count > 17 && [page0.lastObject isKindOfClass:[NSString class]]) {
             id moved = page0.lastObject;
@@ -1235,18 +1271,57 @@ static void pin_zizhan_apps_to_springboard_page1(void) {
                                                                    options:0
                                                                      error:nil];
         if (bplist && [bplist writeToFile:path atomically:YES]) {
-            chown([path fileSystemRepresentation], 501, 501);
-            chmod([path fileSystemRepresentation], 0644);
+            if (applyMobileOwner) {
+                (void)chown([path fileSystemRepresentation], 501, 501);
+            }
+            (void)chmod([path fileSystemRepresentation], 0644);
+            fsync_file_and_parent_dir(path);
             updatedAny = YES;
         }
     }
+    if (!sawCandidate) {
+        fprintf(stderr, "ZIZHAN_IPA_INSTALLER: PIN_PAGE1 SKIP IconState.plist not generated yet\n");
+    }
+    return updatedAny;
+}
+
+static void restart_springboard_gracefully(pid_t sbPid) {
+    if (sbPid <= 1) {
+        return;
+    }
+    const unsigned kMaxTermSteps = 20u; /* 20 * 100 ms = 2.0 s graceful SIGTERM window */
+    for (unsigned step = 0u; step <= kMaxTermSteps; ++step) {
+        int sig = zizhan_ipa_sb_restart_signal_for_step(step, kMaxTermSteps);
+        if (sig == ZIZHAN_IPA_SB_RESTART_SIGTERM) {
+            if (kill(sbPid, SIGTERM) != 0) {
+                return;
+            }
+        } else if (sig == ZIZHAN_IPA_SB_RESTART_SIGKILL) {
+            (void)kill(sbPid, SIGKILL);
+            return;
+        } else {
+            if (kill(sbPid, 0) != 0) {
+                return;
+            }
+        }
+        usleep(100000);
+    }
+}
+
+static void pin_zizhan_apps_to_springboard_page1(void) {
+    NSArray<NSString *> *targets = @[@"com.zizhan.installer", @"com.zizhan.demoapp", @"com.zizhan.compatsuite"];
+    NSArray<NSString *> *plistPaths = @[
+        @"/private/var/mobile/Library/SpringBoard/IconState.plist",
+        @"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist"
+    ];
+    BOOL updatedAny = rewrite_springboard_icon_state_paths(plistPaths, targets, YES);
     fprintf(stderr, "ZIZHAN_IPA_INSTALLER: PIN_PAGE1 updated=%d\n", (int)updatedAny);
     fflush(stderr);
     if (updatedAny) {
         pid_t sbPid = find_process_pid_by_name("SpringBoard");
-        fprintf(stderr, "ZIZHAN_IPA_INSTALLER: restarting SpringBoard pid=%d to reload Page 1 icons\n", (int)sbPid);
+        fprintf(stderr, "ZIZHAN_IPA_INSTALLER: restarting SpringBoard pid=%d (graceful SIGTERM->SIGKILL) to reload Page 1 icons\n", (int)sbPid);
         fflush(stderr);
-        if (sbPid > 1) kill(sbPid, SIGKILL);
+        restart_springboard_gracefully(sbPid);
     }
 }
 

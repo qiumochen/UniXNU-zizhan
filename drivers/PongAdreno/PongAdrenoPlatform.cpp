@@ -426,6 +426,7 @@ extern "C" void pong_fence_report_if_changed(void) __attribute__((weak));
 #endif
 static volatile uint32_t gDcvsWake = 0;
 static volatile uint32_t gDcvsZeroBus = 0;
+static volatile uint32_t gDcvsSlowPoll = 0;
 static unsigned dcvsMHz(unsigned level) {return PongAdrenoPowerLevels[13-level].hz/1000000;}
 static void dcvs(void *,wait_result_t)
 {
@@ -433,12 +434,17 @@ static void dcvs(void *,wait_result_t)
     (void)PE_parse_boot_argn("pong_gpu_max_level",&bootTop,sizeof(bootTop));
     (void)PE_parse_boot_argn("pong_gpu_dcvs_min",&bootFloor,sizeof(bootFloor));
     (void)PE_parse_boot_argn("pong_gpu_dcvs_boost_ms",&boostMs,sizeof(boostMs));
-    /* UX-04/POWER-07: the wake boost asks for twice the current clock (at least 578 MHz). On an idle home screen the live Clock
-     * icon wakes the GPU ~10 times a second, before the previous boost has decayed, so the doubling climbs to the top level
-     * (stby-wifi5: busy 0%, ~10% of the time at each of levels 6/9/11/13, 2% at the floor). pong_gpu_dcvs_wake_mhz=<MHz> boosts
-     * to that fixed clock instead (1 = no wake boost); 0 (default) keeps the doubling. */
-    unsigned wakeMhz=0;
+    /* UX-04/POWER-07/P0-5: pong_gpu_dcvs_wake_mhz=<MHz> forces a fixed wake clock (1 = no wake boost);
+     * 0 (default) gates doubling behind touch or >=1.5 ms heavy render work so 3% background micro-submits
+     * stay at the floor instead of ratcheting 324 -> 645..900 MHz. pong_gpu_dcvs_legacy_wake=1 restores
+     * unconditional doubling; pong_gpu_dcvs_ms=<4..250> overrides adaptive 16/80 ms display-on polling. */
+    unsigned wakeMhz=0,legacyWake=0,pollMsArg=0;
     (void)PE_parse_boot_argn("pong_gpu_dcvs_wake_mhz",&wakeMhz,sizeof(wakeMhz));
+    (void)PE_parse_boot_argn("pong_gpu_dcvs_legacy_wake",&legacyWake,sizeof(legacyWake));
+    (void)PE_parse_boot_argn("pong_gpu_dcvs_ms",&pollMsArg,sizeof(pollMsArg));
+    if(pollMsArg!=0u && (pollMsArg<4u || pollMsArg>250u)) {
+        pollMsArg=16u;
+    }
     /* POWER-08: with the display off the GPU still wakes ~24 times a second at 0 % busy (vs-a), and each wake boosts to
      * >= 578 MHz (nominal voltage) for 50 ms, so it never rests at the floor. While the display is off the governor holds
      * pong_gpu_off_level (default 1: 220 MHz, low SVS); 0 keeps the display-on policy. */
@@ -450,7 +456,12 @@ static void dcvs(void *,wait_result_t)
     if(bootFloor>bootTop) {bootFloor=bootTop;}
     unsigned top=bootTop,floor=bootFloor;
     auto levelFor=[&](uint64_t mhz){unsigned l=1;while(l<top && dcvsMHz(l)<mhz){++l;}return l;};
-    auto done=[]{__atomic_store_n(&gDcvsZeroBus,0u,__ATOMIC_RELEASE);thread_terminate(current_thread());thread_block(THREAD_CONTINUE_NULL);};
+    auto done=[]{
+        __atomic_store_n(&gDcvsZeroBus,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&gDcvsSlowPoll,0u,__ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        thread_block(THREAD_CONTINUE_NULL);
+    };
     if(PongAdrenoGmuEnableBusyCounter(&gmu)) {record("SKIP DCVS busy counter",1);done();return;}
     uint64_t lastBusy=0;
     if(PongAdrenoGmuBusyTicks(&gmu,&lastBusy)) {record("SKIP DCVS busy read",1);done();return;}
@@ -463,11 +474,15 @@ static void dcvs(void *,wait_result_t)
     nanoseconds_to_absolutetime(uint64_t(boostMs)*1000000ull,&boostAbs);
     nanoseconds_to_absolutetime(50000000ull,&wakeAbs);
     uint32_t touches=&pong_touch_activity?pong_touch_activity:0;
-    unsigned down=0,hold=0,changes=0,failed=0,touchBoosts=0,wakeBoosts=0;
-    bool idle=false,moved=false,inOffState=false;
+    unsigned down=0,hold=0,changes=0,failed=0,touchBoosts=0,wakeBoosts=0,wakeBoostMhz=578u;
+    bool idle=false,moved=false,inOffState=false,wakePending=false;
     record("DCVS started (sheng governor)",0,(uint64_t(floor)<<32)|top,cur);
     for(;;) {
-        const unsigned waitMs=zizhan_gpu_dcvs_sleep_ms(inOffState?1:0,idle?1:0,cur,floor,sleepZeroBus,curBus);
+        unsigned waitMs=zizhan_gpu_dcvs_sleep_ms(inOffState?1:0,idle?1:0,cur,floor,sleepZeroBus,curBus);
+        if(!inOffState && pollMsArg!=0u) {
+            waitMs=pollMsArg;
+        }
+        __atomic_store_n(&gDcvsSlowPoll,waitMs>ZIZHAN_GPU_DCVS_POLL_ACTIVE_MS?1u:0u,__ATOMIC_RELEASE);
         if(!__atomic_exchange_n(&gDcvsWake,0u,__ATOMIC_ACQ_REL)) {
             assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gDcvsWake)),
                                 THREAD_UNINT,waitMs,kMillisecondScale);
@@ -477,6 +492,7 @@ static void dcvs(void *,wait_result_t)
             thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gDcvsWake,0u,__ATOMIC_RELEASE);
         }
+        __atomic_store_n(&gDcvsSlowPoll,0u,__ATOMIC_RELEASE);
         const unsigned thermal=(&pong_gpu_thermal_level)?
             __atomic_load_n(&pong_gpu_thermal_level,__ATOMIC_ACQUIRE):0;
         const unsigned thermalTop=thermal>12u?1u:13u-thermal;
@@ -546,18 +562,42 @@ static void dcvs(void *,wait_result_t)
             absolutetime_to_nanoseconds(t-idleSince,&idleNs);
             if(idleNs>=80000000ull)want=floor;
         }
-        if(active)idleSince=t;
-        if(!active && want==floor)idle=true;
-        if(active && idle) {idle=false;wakeEnd=t+wakeAbs;++wakeBoosts;}
+        if(active) {
+            idleSince=t;
+        } else {
+            wakePending=false;
+        }
+        if(!active && want==floor) {
+            idle=true;
+        }
         if(boostAbs && &pong_touch_activity && pong_touch_activity!=touches) {
             touches=pong_touch_activity;
-            if(t>=touchEnd)++touchBoosts;
+            if(t>=touchEnd) {
+                ++touchBoosts;
+            }
             touchEnd=t+boostAbs;
         }
-        if(t<touchEnd)want=top;
-        else if(t<wakeEnd) {
-            const unsigned wake=levelFor(wakeMhz?wakeMhz:(dcvsMHz(cur)*2>578?dcvsMHz(cur)*2:578));
-            if(want<wake)want=wake;
+        if(active && (idle || wakePending)) {
+            const bool wasIdle=idle;
+            idle=false;
+            const unsigned targetMhz=zizhan_gpu_dcvs_wake_target_mhz(
+                wakeMhz,legacyWake?1:0,(t<touchEnd)?1:0,busyNs,dcvsMHz(cur),dcvsMHz(floor));
+            if(targetMhz!=0u) {
+                wakeBoostMhz=targetMhz;
+                wakeEnd=t+wakeAbs;
+                ++wakeBoosts;
+                wakePending=false;
+            } else {
+                wakePending=wasIdle;
+            }
+        }
+        if(t<touchEnd) {
+            want=top;
+        } else if(t<wakeEnd) {
+            const unsigned wake=levelFor(wakeBoostMhz);
+            if(want<wake) {
+                want=wake;
+            }
         }
         if(want<floor) {want=floor;}
         if(want>top) {want=top;}
@@ -625,7 +665,9 @@ extern "C" void pong_gpu_dcvs_wake(void)
 }
 extern "C" void pong_gpu_dcvs_on_submit(void)
 {
-    if(__atomic_load_n(&gDcvsZeroBus,__ATOMIC_ACQUIRE)!=0u) {
+    if(__atomic_load_n(&gDcvsZeroBus,__ATOMIC_ACQUIRE)!=0u ||
+       __atomic_load_n(&gDcvsSlowPoll,__ATOMIC_ACQUIRE)!=0u) {
+        __atomic_store_n(&gDcvsSlowPoll,0u,__ATOMIC_RELEASE);
         pong_gpu_dcvs_wake();
     }
 }

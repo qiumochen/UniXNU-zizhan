@@ -227,6 +227,9 @@ STATIC_ASSERT (EFI_MEMORY_WB == ZIZHAN_EFI_MEMORY_WB, "EFI_MEMORY_WB bit");
 STATIC_ASSERT (PONG_RAM_MAX == ZIZHAN_RAM_MAX_BANKS, "PONG_RAM_MAX match");
 STATIC_ASSERT (PONG_RAM_WIRE_SIZE == ZIZHAN_RAM_WIRE_BYTES, "PONG_RAM_WIRE_SIZE match");
 STATIC_ASSERT (sizeof (PONG_RAM_BANK) == sizeof (struct zizhan_ram_bank), "PONG_RAM_BANK ABI");
+STATIC_ASSERT (ZIZHAN_HIGH_RAM_FLOOR == 0x100000000ULL, "ClaimPongRam >= 4 GiB floor");
+STATIC_ASSERT (ZIZHAN_LOW_RAM_FLOOR == 0x80000000ULL, "Tier 2 low DRAM floor");
+STATIC_ASSERT (ZIZHAN_L2_BLOCK_MASK == (BLOCK_SIZE - 1ULL), "Tier 2 2 MiB L2 block mask");
 
 STATIC
 BOOLEAN
@@ -584,7 +587,7 @@ ClaimPongRam (CONST UINT8 *Tree, EFI_MEMORY_DESCRIPTOR *Map, UINTN MapSize, UINT
     for (I = 0; I < mRamAllowedCount; I++) {
       UINT64 Base = U64 (Tree + mRamAllowedOffset + I * 16);
       UINT64 Bytes = U64 (Tree + mRamAllowedOffset + I * 16 + 8);
-      UINT64 Start = MAX (MAX (Base, D->PhysicalStart), 0x100000000ULL);
+      UINT64 Start = MAX (MAX (Base, D->PhysicalStart), ZIZHAN_HIGH_RAM_FLOOR);
       UINT64 Stop = MIN (Base + Bytes, D->PhysicalStart + EFI_PAGES_TO_SIZE (D->NumberOfPages));
       if (Stop > Start && Stop - Start > Largest) { Largest = Stop - Start; PoolEnd = Stop; }
     }
@@ -601,7 +604,7 @@ ClaimPongRam (CONST UINT8 *Tree, EFI_MEMORY_DESCRIPTOR *Map, UINTN MapSize, UINT
       UINT64 Base = U64 (Tree + mRamAllowedOffset + I * 16);
       UINT64 Bytes = U64 (Tree + mRamAllowedOffset + I * 16 + 8);
       UINT64 Start, Stop;
-      Start = MAX (MAX (Base, D->PhysicalStart), 0x100000000ULL); Stop = MIN (Base + Bytes, End);
+      Start = MAX (MAX (Base, D->PhysicalStart), ZIZHAN_HIGH_RAM_FLOOR); Stop = MIN (Base + Bytes, End);
       if (Start >= Stop) { continue; }
       if (Start < PoolEnd && PoolStart < Stop) { Stop = PoolStart; }
       if (Start >= Stop) { continue; }
@@ -673,6 +676,8 @@ BootOnce (
   EFI_PHYSICAL_ADDRESS            M3GuardAddress = 0;
   BOOLEAN                         M3GuardOwned = FALSE;
   BOOLEAN                         Tier1Active = FALSE;
+  UINT32                          ActiveMemTier = 0;
+  UINT64                          TierContractVer = 0;
   UINT64                          Tier1GuardBase = 0;
   UINT64                          Tier1GuardBytes = 0;
   UINT64                          ArgsAddress;
@@ -766,13 +771,14 @@ BootOnce (
   if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &WindowSize, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if (mZizhanTier1Offset != MAX_UINTN) {
     if ((mRamWireOffset == MAX_UINTN) || (mRamAllowedOffset == MAX_UINTN) ||
-        !zizhan_tier1_contract_valid ((CONST UINT8 *)Tree, (UINT64)TreeSize, (UINT64)mZizhanTier1Offset,
-                                      (UINT64)mRamAllowedOffset, (UINT64)mRamAllowedCount,
-                                      &Tier1GuardBase, &Tier1GuardBytes)) {
+        !zizhan_mem_contract_valid ((CONST UINT8 *)Tree, (UINT64)TreeSize, (UINT64)mZizhanTier1Offset,
+                                    (UINT64)mRamAllowedOffset, (UINT64)mRamAllowedCount,
+                                    &TierContractVer, &Tier1GuardBase, &Tier1GuardBytes)) {
       Status = EFI_COMPROMISED_DATA;
       goto Fail;
     }
-    if (zizhan_tier1_cmdline_enabled (CommandLine) != 0) {
+    ActiveMemTier = (UINT32)zizhan_effective_mem_tier (TierContractVer, CommandLine);
+    if (ActiveMemTier > 0U) {
       Tier1Active = TRUE;
     }
   }
@@ -908,7 +914,7 @@ BootOnce (
   Stage = L"MEMORY MAP";
   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
   if (EFI_ERROR (Status)) { goto Fail; }
-  if (mRamWireOffset != MAX_UINTN && AsciiStrStr (CommandLine, "pong_ram_banks=0") == NULL) {
+  if (mRamWireOffset != MAX_UINTN && zizhan_pong_ram_banks_disabled (CommandLine) == 0) {
     Stage = L"EXTRA RAM";
     DiagDrawVideo (Stage, 0, Video);
     Owned[0] = (PONG_RAM_BANK){Address, WindowSize}; OwnedCount = 1;
@@ -922,7 +928,10 @@ BootOnce (
     Args->MemorySizeActual = WritePongRam (TreeAddress, Owned, OwnedCount);
     Print (L"DARWINBOOT24: %u owned RAM banks, %lu MiB usable before kernel reservations\n",
            (UINT32)OwnedCount, Args->MemorySizeActual >> 20);
-    if (Tier1Active) {
+    if (ActiveMemTier >= 2U) {
+      Print (L"DARWINBOOT24: %a (%a) armed (M3 high guard 0x%lx+0x%lx, <4G 2M-aligned + high WB reclaim)\n",
+             "zizhan-tier2", "zizhan_mem_tier=2", Tier1GuardBase, Tier1GuardBytes);
+    } else if (Tier1Active) {
       Print (L"DARWINBOOT24: zizhan-tier1 armed (M3 high guard 0x%lx+0x%lx, post-ExitBootServices WB reclaim)\n",
              Tier1GuardBase, Tier1GuardBytes);
     }
@@ -1000,7 +1009,8 @@ BootOnce (
           PanelAddress,
           PanelAddress ? (UINT64)EFI_PAGES_TO_SIZE (PANEL_POOL_PAGES) : 0ULL,
           AudioAddress,
-          AudioAddress ? 65536ULL : 0ULL
+          AudioAddress ? 65536ULL : 0ULL,
+          CommandLine
         );
         OwnedCount = (UINTN)FinalCount;
       }

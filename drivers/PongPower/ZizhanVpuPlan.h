@@ -208,6 +208,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_rpmh_select_restore(int have_prev, uint32_t pre
 #define ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS          0xb000cu
 #define ZIZHAN_VPU_WRAPPER_INTR_A2H                 (1u << 2)
 #define ZIZHAN_VPU_WRAPPER_INTR_A2HWD               (1u << 3)
+#define ZIZHAN_VPU_WRAPPER_INTR_HOST_UNMASK         (ZIZHAN_VPU_WRAPPER_INTR_A2H | ZIZHAN_VPU_WRAPPER_INTR_A2HWD)
+#define ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK           (~ZIZHAN_VPU_WRAPPER_INTR_HOST_UNMASK)
 #define ZIZHAN_VPU_REG_WRAPPER_INTR_MASK            0xb0010u
 #define ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_CTRL         0xb0054u
 #define ZIZHAN_VPU_REG_WRAPPER_DBG_LPI_STATUS       0xb0058u
@@ -1370,11 +1372,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_vidc_preset_and_boot(const ZizhanVpuMmioOps *vi
     if (!zizhan_vpu_mmio_valid(vidc_io) || max_polls == 0u) {
         return -1;
     }
-    /* Preset register: WRAPPER_CORE_CLOCK_CONFIG (0xb0088) = 0 + unmask A2HCPU / A2HWD */
+    /* Preset register: WRAPPER_CORE_CLOCK_CONFIG (0xb0088) = 0 + mask all ~0xCu bits at
+     * WRAPPER_INTR_MASK (0xb0010) so ONLY A2H (BIT(2)) and A2HWD (BIT(3)) drive GIC INTID 206. */
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_CORE_CLOCK_CONFIG, 0u);
-    const uint32_t imask = vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
+    (void)vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK,
-                     imask & ~(ZIZHAN_VPU_WRAPPER_INTR_A2H | ZIZHAN_VPU_WRAPPER_INTR_A2HWD));
+                     ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK);
+    (void)vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
 
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_UC_REGION_ADDR, queue_iova);
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_UC_REGION_SIZE, uc_region_size);

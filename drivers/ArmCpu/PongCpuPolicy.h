@@ -4,13 +4,120 @@
  * Pong DT. No SCMI/Oryon addresses, boost modes or foreign thermal trips.
  */
 #pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+    ZIZHAN_L3_TAIL_HOLD_MS = 800u,
+    ZIZHAN_L3_IDLE_SETTLE_MS = 1000u,
+    ZIZHAN_L3_ACTIVE_LOAD_PCT = 30u,
+    ZIZHAN_L3_IDLE_LOAD_PCT = 15u,
+    ZIZHAN_L3_IDLE_FLOOR_KHZ = 614400u,
+    ZIZHAN_L3_MID_FLOOR_KHZ = 960000u,
+    ZIZHAN_L3_STEP_DOWN_MAX = 4u,
+    ZIZHAN_CPU_POLL_ON_MS = 32u,
+    ZIZHAN_CPU_POLL_OFF_MS = 100u,
+};
+
+static inline unsigned zizhan_l3_resolve_mode(unsigned requested_mode, unsigned fixed_override)
+{
+    if (fixed_override != 0u) {
+        return 1u;
+    }
+    return requested_mode <= 3u ? requested_mode : 3u;
+}
+
+static inline unsigned zizhan_l3_row_at_least(const unsigned *l3_khz, unsigned l3_levels, uint64_t want_khz)
+{
+    if (!l3_khz || l3_levels == 0u) {
+        return 0u;
+    }
+    unsigned row = l3_levels - 1u;
+    for (unsigned i = 0u; i < l3_levels; ++i) {
+        if (l3_khz[i] >= want_khz) {
+            row = i;
+            break;
+        }
+    }
+    return row;
+}
+
+static inline unsigned zizhan_l3_adaptive_row(const unsigned *l3_khz,
+                                              unsigned l3_levels,
+                                              unsigned cur_row,
+                                              bool boosted,
+                                              uint64_t since_touch_ms,
+                                              unsigned max_cluster_load,
+                                              unsigned fastest_share_permille,
+                                              bool display_off,
+                                              bool thermal_throttled)
+{
+    if (!l3_khz || l3_levels == 0u) {
+        return 0u;
+    }
+    const unsigned top_row = l3_levels - 1u;
+    const unsigned safe_cur = cur_row < l3_levels ? cur_row : top_row;
+    const uint64_t cap_khz = l3_khz[top_row];
+    const uint64_t prop_khz = (cap_khz * (uint64_t)fastest_share_permille) / 1000ull;
+    const unsigned prop_row = zizhan_l3_row_at_least(l3_khz, l3_levels, prop_khz);
+
+    if (thermal_throttled) {
+        return prop_row;
+    }
+    if (boosted || since_touch_ms <= (uint64_t)ZIZHAN_L3_TAIL_HOLD_MS ||
+        max_cluster_load >= ZIZHAN_L3_ACTIVE_LOAD_PCT) {
+        return top_row;
+    }
+    if (display_off) {
+        return safe_cur > ZIZHAN_L3_STEP_DOWN_MAX ? (safe_cur - ZIZHAN_L3_STEP_DOWN_MAX) : 0u;
+    }
+    if (since_touch_ms > (uint64_t)ZIZHAN_L3_IDLE_SETTLE_MS &&
+        max_cluster_load < ZIZHAN_L3_IDLE_LOAD_PCT) {
+        const unsigned idle_row = zizhan_l3_row_at_least(l3_khz, l3_levels, ZIZHAN_L3_IDLE_FLOOR_KHZ);
+        if (safe_cur <= idle_row) {
+            return idle_row;
+        }
+        const unsigned diff = safe_cur - idle_row;
+        return diff > ZIZHAN_L3_STEP_DOWN_MAX ? (safe_cur - ZIZHAN_L3_STEP_DOWN_MAX) : idle_row;
+    }
+    const unsigned mid_row = zizhan_l3_row_at_least(l3_khz, l3_levels, ZIZHAN_L3_MID_FLOOR_KHZ);
+    unsigned hold_row = safe_cur < mid_row ? mid_row : safe_cur;
+    if (prop_row > hold_row) {
+        hold_row = prop_row;
+    }
+    return hold_row;
+}
+
+static inline uint32_t zizhan_cpu_policy_wait_ms(int legacy_poll, int display_power)
+{
+    if (legacy_poll != 0) {
+        return 8u;
+    }
+    return (display_power == 0) ? ZIZHAN_CPU_POLL_OFF_MS : ZIZHAN_CPU_POLL_ON_MS;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#if !defined(ZIZHAN_CPU_POLICY_HOST_TEST)
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "../ArmDTPlatform/ZizhanThermalPolicy.h"
 extern "C" uint64_t pong_cpu_idle_mach(unsigned int);
+extern "C" kern_return_t clear_wait(thread_t, wait_result_t);
+extern "C" void (*pong_touch_activity_hook)(void) __attribute__((weak));
+extern "C" int zizhan_display_power_state(void) __attribute__((weak));
+extern "C" unsigned pong_thermal_domain_count(void);
+extern "C" void pong_cpu_policy_on_touch(void);
 /* zizhan touch boost (docs/progress/2026-11-01-120hz-and-cadence.md section 8): bsd/dev/pong_fts.c counts every touch report, real
  * or pong_touch_synth. A gesture's first frames were computed at the idle clock while the load windows ramped (at most doubling
  * per 32 ms): SpringBoard's main thread ran 200-300 ms before an app-open zoom moved. As data-a-live's fuxi_perf (0097) does on
@@ -44,11 +151,14 @@ struct Domain {
  * row and stays unused). The earlier 1804800 / 2496000 were the Nothing Phone (2)'s lower clocks.
  * boot-args pong_cpu_cap0 / pong_cpu_cap4 / pong_cpu_cap7=<kHz> override a domain's cap (e.g. the old values for an A/B). */
 static Domain domains[]={{0,4,2016000},{4,3,2745600},{7,1,2995200}};
+static volatile uint32_t gLiveDomains;
 static Domain l3{0,0,0};
 static IOMemoryMap *pdmem_map;
 static IOLock *gPolicyLock;
 static volatile uint32_t gSleepFloor;
-static unsigned gL3Mode = 1;
+static volatile uint32_t gTouchWakeSeq;
+static volatile uint32_t gTouchWaiter;
+static unsigned gL3Mode = 3;
 static unsigned thermalLevel()
 {
     if(!&pong_cpu_thermal_level)return 0;
@@ -220,23 +330,38 @@ static void worker(void *,wait_result_t)
          unsigned khz=0;
          if(PE_parse_boot_argn(names[i],&khz,sizeof khz) && khz>=300000 && khz<=domains[i].cap_khz){domains[i].cap_khz=khz;}
      }}
-    unsigned live=0;for(unsigned i=0;i<3;++i)live+=prepare(domains[i],i);
+    unsigned live=0;
+    for(unsigned i=0;i<3;++i) {
+        live+=prepare(domains[i],i);
+    }
+    __atomic_store_n(&gLiveDomains,live,__ATOMIC_RELEASE);
     if(!live){IOLog("Pong CPU: EPSS skipped: no valid native LUT\n");stop();}
-    unsigned l3Mode=1;PE_parse_boot_argn("pong_l3",&l3Mode,sizeof l3Mode);
+    unsigned l3Mode=3u,l3Fixed=0u,legacyPoll=0u;
+    (void)PE_parse_boot_argn("pong_l3",&l3Mode,sizeof l3Mode);
+    (void)PE_parse_boot_argn("pong_cpu_l3",&l3Mode,sizeof l3Mode);
+    (void)PE_parse_boot_argn("zizhan_l3_fixed",&l3Fixed,sizeof l3Fixed);
+    (void)PE_parse_boot_argn("zizhan_cpu_poll_legacy",&legacyPoll,sizeof legacyPoll);
+    l3Mode=zizhan_l3_resolve_mode(l3Mode,l3Fixed);
     gL3Mode=l3Mode;
-    if(!prepareL3())IOLog("Pong CPU: L3 not voted (unmapped, invalid LUT or disabled)\n");
+    if(!prepareL3()){IOLog("Pong CPU: L3 not voted (unmapped, invalid LUT or disabled)\n");}
     unsigned probeOn=0;PE_parse_boot_argn("pong_cpu_probe",&probeOn,sizeof probeOn);
-    if(probeOn)probe();
-    if(l3Mode==1)voteL3(l3.levels-1);
-    if(!l3Mode)l3.live=false;
-    uint64_t idle[8];for(unsigned c=0;c<8;++c)idle[c]=pong_cpu_idle_mach(c);
+    if(probeOn){probe();}
+    if(l3Mode==1 || l3Mode==3){voteL3(l3.levels-1);}
+    if(!l3Mode){l3.live=false;}
+    if(&pong_touch_activity_hook) {
+        __atomic_store_n(&pong_touch_activity_hook,pong_cpu_policy_on_touch,__ATOMIC_RELEASE);
+    }
+    IOLog("Pong CPU: policy ready l3Mode=%u l3Fixed=%u poll=%s\n",
+        l3Mode,l3Fixed?1u:0u,legacyPoll?"legacy-8ms":"touch-event-32ms");
+    uint64_t idle[8];for(unsigned c=0;c<8;++c){idle[c]=pong_cpu_idle_mach(c);}
     uint64_t stamp=mach_absolute_time();
     unsigned boostMs=400;PE_parse_boot_argn("pong_cpu_boost_ms",&boostMs,sizeof boostMs);
-    uint64_t boostTicks=0,boostUntil=0,boosts=0,boostedTicks=0,reportAt=0,stateSum[3]{},stateN=0,l3Sum=0,l3N=0;
+    uint64_t boostTicks=0,boostUntil=0,lastTouchAt=0,boosts=0,boostedTicks=0,reportAt=0,stateSum[3]{},stateN=0,l3Sum=0,l3N=0;
     /* POWER-03 diagnostic (pong_cpu_load_log=1): per-CPU busy and per-domain clock, averaged over each 30 s report window */
     unsigned loadLog=0;PE_parse_boot_argn("pong_cpu_load_log",&loadLog,sizeof loadLog);
     uint64_t busySum[8]{},busyN=0,khzSum[3]{};nanoseconds_to_absolutetime(uint64_t(boostMs)*1000000ull,&boostTicks);
     uint32_t touches=&pong_touch_activity?pong_touch_activity:0;
+    uint32_t seenTouchSeq=__atomic_load_n(&gTouchWakeSeq,__ATOMIC_ACQUIRE);
     bool l3Thermal=false;
     unsigned lastThermal=0;
     for(unsigned tick=0;;++tick) {
@@ -245,11 +370,33 @@ static void worker(void *,wait_result_t)
             stamp=mach_absolute_time();
             continue;
         }
-        // 8 ms: a touch is seen within a frame or so; the load policy below still runs every 32 ms
-        IOSleep(8);
+        if(legacyPoll) {
+            IOSleep(8);
+        } else {
+            const int disp=&zizhan_display_power_state?zizhan_display_power_state():1;
+            const uint32_t waitMs=zizhan_cpu_policy_wait_ms(0,disp);
+            const uint64_t beforeWait=mach_absolute_time();
+            const bool armTouchWake=(boostMs!=0u) && (beforeWait>=boostUntil || (boostUntil-beforeWait)<=(boostTicks/2u));
+            if(armTouchWake) {
+                __atomic_store_n(&gTouchWaiter,1u,__ATOMIC_SEQ_CST);
+                assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTouchWakeSeq)),
+                    THREAD_UNINT,waitMs,kMillisecondScale);
+                if(__atomic_load_n(&gTouchWakeSeq,__ATOMIC_SEQ_CST)!=seenTouchSeq ||
+                   (&pong_touch_activity && pong_touch_activity!=touches)) {
+                    clear_wait(current_thread(),THREAD_AWAKENED);
+                } else {
+                    thread_block(THREAD_CONTINUE_NULL);
+                }
+                __atomic_store_n(&gTouchWaiter,0u,__ATOMIC_RELEASE);
+            } else {
+                IOSleep(waitMs);
+            }
+        }
+        seenTouchSeq=__atomic_load_n(&gTouchWakeSeq,__ATOMIC_ACQUIRE);
         if(boostMs && &pong_touch_activity && pong_touch_activity!=touches) {
             touches=pong_touch_activity;
             const uint64_t at=mach_absolute_time();
+            lastTouchAt=at;
             if(at>=boostUntil) {
                 ++boosts;
                 lockPolicy();
@@ -259,18 +406,32 @@ static void worker(void *,wait_result_t)
                             setTop(d);
                         }
                     }
-                    if(l3Mode==2 && !thermalLevel()) {
+                    if((l3Mode==2 || l3Mode==3) && !thermalLevel()) {
                         voteL3(l3.levels-1);
                     }
                     __asm__ volatile("dsb oshst":::"memory");
                 }
                 unlockPolicy();
+            } else if(l3Mode==3 && l3.live && !thermalLevel() && l3.regs[0x90/4]!=l3.levels-1) {
+                lockPolicy();
+                if(!__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
+                    voteL3(l3.levels-1);
+                }
+                unlockPolicy();
             }
             boostUntil=at+boostTicks;
         }
-        if(tick%4)continue;
-        const uint64_t now=mach_absolute_time(),elapsed=now-stamp;stamp=now;
-        if(!elapsed)continue;
+        if(legacyPoll && (tick%4)) {
+            continue;
+        }
+        const uint64_t now=mach_absolute_time(),rawElapsed=now-stamp;
+        if(!legacyPoll && ticksToNs(rawElapsed)<24000000ull) {
+            continue;
+        }
+        const uint64_t elapsed=rawElapsed;stamp=now;
+        if(!elapsed) {
+            continue;
+        }
         const bool boosted=now<boostUntil;
         const unsigned thermalLevelNow=thermalLevel();
         const bool thermalNow=thermalLevelNow!=0;
@@ -308,12 +469,14 @@ static void worker(void *,wait_result_t)
             ++busyN;for(unsigned c=0;c<8;++c)busySum[c]+=busy[c];
             for(unsigned i=0;i<3;++i)if(domains[i].live)khzSum[i]+=stateKhz(domains[i]);
         }
+        unsigned maxClusterLoad=0u;
         for(auto &d:domains)if(d.live) {
             unsigned load=0;bool sampled=false;
             for(unsigned c=d.first;c<d.first+d.count;++c)if(valid[c]) {
-                sampled=true;if(busy[c]>load)load=busy[c];
+                sampled=true;if(busy[c]>load){load=busy[c];}
             }
-            if(!sampled)continue;
+            if(!sampled){continue;}
+            if(load>maxClusterLoad){maxClusterLoad=load;}
             const unsigned current=d.regs[0x320/4];
             if(current>=d.levels){d.live=false;continue;}
             unsigned freq=d.khz[current];if(!freq)freq=d.cap_khz;
@@ -365,30 +528,42 @@ static void worker(void *,wait_result_t)
             if(l3Mode==1 && l3Thermal && !thermalNow) {
                 voteL3(l3.levels-1);
             }
-            if((l3Mode==2 || (l3Mode==1 && thermalNow)) && l3.live) {
-                uint64_t want=l3.cap_khz;
-                if(!boosted || thermalNow) {
-                    unsigned share=0;   /* per mille of its cap, fastest domain */
-                    for(auto &d:domains) {
-                        if(d.live) {
-                            const unsigned current=d.regs[0x320/4];
-                            const unsigned khz=current<d.levels && d.khz[current]?d.khz[current]:d.cap_khz;
-                            const unsigned s=unsigned(uint64_t(khz)*1000/d.cap_khz);
-                            if(s>share) {
-                                share=s;
-                            }
+            if(l3.live && (l3Mode==2 || l3Mode==3 || (l3Mode==1 && thermalNow))) {
+                unsigned share=0;   /* per mille of its cap, fastest domain */
+                for(auto &d:domains) {
+                    if(d.live && d.cap_khz) {
+                        const unsigned current=d.regs[0x320/4];
+                        const unsigned khz=current<d.levels && d.khz[current]?d.khz[current]:d.cap_khz;
+                        const unsigned s=unsigned(uint64_t(khz)*1000/d.cap_khz);
+                        if(s>share) {
+                            share=s;
                         }
                     }
-                    want=uint64_t(l3.cap_khz)*share/1000;
                 }
-                unsigned level=l3.levels-1;
-                for(unsigned i=0;i<l3.levels;++i) {
-                    if(l3.khz[i]>=want) {
-                        level=i;
-                        break;
+                if(l3Mode==3) {
+                    const uint64_t sinceTouchMs=(lastTouchAt && now>=lastTouchAt)
+                        ? (ticksToNs(now-lastTouchAt)/1000000ull)
+                        : UINT64_MAX;
+                    const bool dispOff=&zizhan_display_power_state && zizhan_display_power_state()==0;
+                    const unsigned curL3=l3.regs[0x90/4];
+                    const unsigned nextL3=zizhan_l3_adaptive_row(
+                        l3.khz,l3.levels,curL3,boosted,sinceTouchMs,
+                        maxClusterLoad,share,dispOff,thermalNow);
+                    voteL3(nextL3);
+                } else {
+                    uint64_t want=l3.cap_khz;
+                    if(!boosted || thermalNow) {
+                        want=uint64_t(l3.cap_khz)*share/1000;
                     }
+                    unsigned level=l3.levels-1;
+                    for(unsigned i=0;i<l3.levels;++i) {
+                        if(l3.khz[i]>=want) {
+                            level=i;
+                            break;
+                        }
+                    }
+                    voteL3(level);
                 }
-                voteL3(level);
             }
         }
         unlockPolicy();
@@ -412,6 +587,17 @@ static void start()
         IOLog("Pong CPU: optional EPSS worker unavailable %d\n",result);
     }
 }
+}
+extern "C" unsigned pong_thermal_domain_count(void)
+{
+    return __atomic_load_n(&PongCpuPolicy::gLiveDomains,__ATOMIC_ACQUIRE);
+}
+extern "C" void pong_cpu_policy_on_touch(void)
+{
+    __atomic_add_fetch(&PongCpuPolicy::gTouchWakeSeq,1u,__ATOMIC_SEQ_CST);
+    if(__atomic_load_n(&PongCpuPolicy::gTouchWaiter,__ATOMIC_SEQ_CST)!=0u) {
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&PongCpuPolicy::gTouchWakeSeq)));
+    }
 }
 extern "C" void pong_cpu_policy_set_sleep(int asleep)
 {
@@ -494,3 +680,4 @@ extern "C" void pong_cpu_policy_set_sleep(int asleep)
     }
     unlockPolicy();
 }
+#endif /* !ZIZHAN_CPU_POLICY_HOST_TEST */

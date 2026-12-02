@@ -3,6 +3,7 @@
  * Static init; the build selects the matching restore and runtime UI adapter.
  */
 #include "mini.h"
+#include "zizhan-tz-wake18.h"
 #ifndef PONG_NATIVE_APFS18
 #error This init belongs to the native Darwin24 APFS recipe
 #endif
@@ -302,47 +303,21 @@ prepare_runtime_paths(void)
     }
     /* Boot-arg pong_tz=<Area/City> (e.g. Asia/Shanghai): the restore's Data volume keeps iOS's factory zone
      * (America/Los_Angeles, sbar-1 showed 07:14 at 15:14 UTC) and nothing on this board sets it from location.
-     * The link is only replaced when the zone exists and differs, so a zone chosen later in Settings is kept
-     * until the boot-arg changes. */
+     * The link and Managed .GlobalPreferences.plist (AppleTimeZone) are updated together once the zoneinfo file
+     * is verified, keeping libc localtime and Foundation/Calendar timezones consistent across wake cycles. */
     {
-        char args[4096] = {0}, tz[64] = {0}, want[128] = "/var/db/timezone/zoneinfo/", have[128] = {0};
-        char file[128] = "/usr/share/zoneinfo.default/";
+        char args[4096] = {0}, tz[64] = {0}, have[128] = {0};
         size_t len = sizeof(args);
         if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
             args[sizeof(args) - 1] = 0;
-            for (char *p = args; *p;) {
-                while (*p == ' ') {
-                    p++;
-                }
-                if (strncmp(p, "pong_tz=", 8) == 0) {
-                    size_t n = 0;
-                    p += 8;
-                    while (p[n] && p[n] != ' ' && p[n] != '.' && n + 1 < sizeof(tz)) {
-                        tz[n] = p[n];
-                        n++;
-                    }
-                    if (p[n] && p[n] != ' ') {
-                        tz[0] = 0;   /* too long, or a dot: not a zone name */
-                    }
-                    break;
-                }
-                while (*p && *p != ' ') {
-                    p++;
-                }
-            }
-        }
-        if (tz[0] && strlen(want) + strlen(tz) < sizeof(want) && strlen(file) + strlen(tz) < sizeof(file)) {
-            memcpy(want + strlen(want), tz, strlen(tz) + 1);
-            memcpy(file + strlen(file), tz, strlen(tz) + 1);
-            if (stat(file, &st) == 0) {
+            if (zizhan_tz_parse_bootarg(args, tz, sizeof(tz))) {
                 ssize_t got = readlink(local, have, sizeof(have) - 1);
-                if (got < 0 || strcmp(have, want) != 0) {
-                    (void)unlink(local);
-                    if (symlink(want, local) == 0) {
-                        printf("Pong init: timezone %s (was %s)\n", tz, got < 0 ? "unset" : have);
-                    } else {
-                        printf("Pong init: timezone %s failed: errno=%d\n", tz, errno);
-                    }
+                int sync_rc = zizhan_tz_sync_root("", tz, 1);
+                if (sync_rc < 0) {
+                    printf("Pong init: timezone %s failed: errno=%d\n", tz, errno);
+                } else if (sync_rc & (ZIZHAN_TZ_SYNC_LINK_UPDATED | ZIZHAN_TZ_SYNC_PLIST_WROTE)) {
+                    printf("Pong init: timezone %s synced (flags=0x%x, was %s)\n",
+                           tz, sync_rc, got < 0 ? "unset" : have);
                 }
             }
         }

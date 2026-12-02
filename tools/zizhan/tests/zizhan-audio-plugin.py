@@ -1,34 +1,207 @@
 #!/usr/bin/env python3
-"""ZizhanAudio HAL bundle: compile for iOS 18 like userland/build-ipados18.py and check its protocol; macOS host only."""
+"""ZizhanAudio HAL bundle: verify protocol, deep-sleep/ADSP wake watermark resync (C ASan/UBSan), and iOS 18 bundle compile."""
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-R=Path(__file__).resolve().parents[3]
-source=(R/"userland/ZizhanAudioPlugIn.c").read_text()
+
+R = Path(__file__).resolve().parents[3]
+source = (R / "userland/ZizhanAudioPlugIn.c").read_text()
+
 # Protocol checks (docs/plan/2026-11-17-zizhan-audio-service.md): presence is the valid v2 page, IO waits
 # for Running, the watermark is published only after the copy loop, and nothing uses the Pong ABI.
-assert "ShengAudio" not in source.replace("UniXNU-sheng","") and "SHENG_AUDIO" not in source
-assert "ZizhanAudioOutputReady" not in source,"the bundle must not gate on (or set) Ready"
+assert "ShengAudio" not in source.replace("UniXNU-sheng", "") and "SHENG_AUDIO" not in source
+assert "ZizhanAudioOutputReady" not in source, "the bundle must not gate on (or set) Ready"
 assert "zizhan_audio_control_valid(gControl)" in source and "!running()" in source
-io=source[source.index("static OSStatus DoIOOperation"):source.index("static OSStatus EndIOOperation")]
-assert io.index("toS16(src[2 * i + 1]")<io.index("zizhan_audio_publish_written(gControl, t)"),"watermark after the copy"
-assert "t > written" in io,"watermark never moves backwards"
-assert re.search(r'void \*ZizhanAudio_Create\(',source) and "PongAudio_Create" not in source
+io = source[source.index("static OSStatus DoIOOperation"):source.index("static OSStatus EndIOOperation")]
+assert io.index("toS16(src[2 * i + 1]") < io.index("zizhan_audio_publish_written(gControl, t)"), "watermark after the copy"
+assert "t > written" in io, "watermark never moves backwards"
+assert "RequestDeviceConfigurationChange" not in io, "RT IO thread must never call RequestDeviceConfigurationChange"
+assert re.search(r'void \*ZizhanAudio_Create\(', source) and "PongAudio_Create" not in source
+
+# D2-08: Cross-platform C ASan/UBSan test of ZizhanAudioWakeSync.h (runs on both Linux GCC/Clang and macOS)
+wake_harness = r"""
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include "ZizhanAudioWakeSync.h"
+
+typedef struct {
+    ZizhanAudioControl ctrl;
+    ZizhanAudioHalSyncState st;
+    uint32_t done;
+} AudioRaceCtx;
+
+static void *clock_reader_thread(void *arg)
+{
+    AudioRaceCtx *ctx = (AudioRaceCtx *)arg;
+    uint64_t s_time = 0ull, h_time = 0ull, seed = 0ull;
+    for (unsigned i = 0u; i < 4000u; ++i) {
+        uint64_t now = __atomic_load_n(&ctx->ctrl.out_anchor_host, __ATOMIC_ACQUIRE) + 480ull * 400ull;
+        zizhan_audio_hal_get_zero_timestamp(&ctx->ctrl, &ctx->st, now, 400.0, &s_time, &h_time, &seed);
+        assert(seed >= 1ull);
+        if (__atomic_load_n(&ctx->done, __ATOMIC_ACQUIRE) != 0u) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+int main(void)
+{
+    ZizhanAudioControl ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.magic = ZIZHAN_AUDIO_MAGIC;
+    ctrl.version = ZIZHAN_AUDIO_VERSION;
+    ctrl.rate = ZIZHAN_AUDIO_RATE;
+    ctrl.out_channels = ZIZHAN_AUDIO_OUT_CHANNELS;
+    ctrl.in_channels = ZIZHAN_AUDIO_IN_CHANNELS;
+    ctrl.period_frames = ZIZHAN_AUDIO_PERIOD_FRAMES;
+    ctrl.ring_frames = ZIZHAN_AUDIO_RING_FRAMES;
+    ctrl.lead_frames = ZIZHAN_AUDIO_LEAD_FRAMES;
+    ctrl.ticks_per_frame_q32 = 400ull << 32; /* 400 ticks/frame (19.2 MHz / 48 kHz) */
+    ctrl.state = ZizhanAudioOutputRunning;
+    ctrl.out_anchor_host = 1000000ull;
+    ctrl.out_seq = 2u;
+
+    const double tpf = 400.0;
+    ZizhanAudioHalSyncState st;
+    memset(&st, 0, sizeof(st));
+
+    /* 1. Initial StartIO sync */
+    zizhan_audio_hal_sync_start(&ctrl, &st, 1000000ull + 960ull * 400ull, tpf);
+    assert(st.clock_initialized == 1u && st.io_initialized == 1u);
+    assert(st.clock_out_seq == 2u && st.io_out_seq == 2u);
+    assert(st.zero_origin == 960ull);
+    assert(st.zero_seed == 1ull);
+
+    /* Steady streaming advances out_written to 480000 frames (10 s) */
+    zizhan_audio_publish_written(&ctrl, 480000ull);
+    uint64_t t1 = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 480000ull, 480u, 1000000ull + 480000ull * 400ull, tpf);
+    assert(t1 == 480000ull);
+    zizhan_audio_publish_written(&ctrl, t1 + 480ull);
+
+    /* 2. Deep-sleep wake / ADSP restart Case A (DoIOOperation first): kernel resets out_written=0, out_seq=4 */
+    ctrl.out_seq = 3u; /* odd update */
+    ctrl.out_anchor_host = 900000000ull;
+    zizhan_audio_publish_written(&ctrl, 0ull);
+    ctrl.out_seq = 4u; /* even committed */
+
+    uint64_t wake_now = 900000000ull + 480ull * 400ull;
+    uint64_t t2 = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 480480ull, 480u, wake_now, tpf);
+    assert(st.clock_out_seq == 4u && st.io_out_seq == 4u);
+    assert(st.zero_seed == 2ull);
+    assert(t2 == 480ull);
+    uint64_t cur_w = 0ull;
+    assert(zizhan_audio_written_stable(&ctrl, &cur_w) && (t2 + 480ull) > cur_w);
+    zizhan_audio_publish_written(&ctrl, t2 + 480ull);
+    assert(zizhan_audio_written_stable(&ctrl, &cur_w) && cur_w == 960ull);
+
+    /* 3. Deep-sleep wake Case B: out_written stayed at 960000 while audiomxd sent stale sampleTime=960 -> no silent stall! */
+    ctrl.out_seq = 6u;
+    ctrl.out_anchor_host = 950000000ull;
+    zizhan_audio_publish_written(&ctrl, 960000ull);
+    uint64_t t3 = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 960ull, 480u, 950000000ull + 480ull * 400ull, tpf);
+    assert(st.clock_out_seq == 6u && st.io_out_seq == 6u);
+    assert(st.zero_seed == 3ull);
+    assert(t3 == 960000ull);
+    assert(zizhan_audio_written_stable(&ctrl, &cur_w) && (t3 + 480ull) > cur_w);
+    zizhan_audio_publish_written(&ctrl, t3 + 480ull);
+    assert(zizhan_audio_written_stable(&ctrl, &cur_w) && cur_w == 960480ull);
+
+    /* 4. Gate A P1 regression: GetZeroTimeStamp observes new out_seq=8 FIRST (with out_written=0),
+     * followed by DoIOOperation carrying a stale pre-seed mSampleTime=960960 -> MUST NOT pollute out_written! */
+    uint64_t pre_wake_ts_sample = 0ull, pre_wake_ts_host = 0ull, pre_wake_seed = 0ull;
+    zizhan_audio_hal_get_zero_timestamp(&ctrl, &st, 950000000ull + 960480ull * 400ull, tpf,
+                                        &pre_wake_ts_sample, &pre_wake_ts_host, &pre_wake_seed);
+
+    ctrl.out_seq = 7u;
+    ctrl.out_anchor_host = 1200000000ull;
+    zizhan_audio_publish_written(&ctrl, 0ull);
+    ctrl.out_seq = 8u;
+
+    uint64_t gzt_now = 1200000000ull + 480ull * 400ull;
+    uint64_t post_wake_ts_sample = 0ull, post_wake_ts_host = 0ull, post_wake_seed = 0ull;
+    zizhan_audio_hal_get_zero_timestamp(&ctrl, &st, gzt_now, tpf,
+                                        &post_wake_ts_sample, &post_wake_ts_host, &post_wake_seed);
+    assert(st.clock_out_seq == 8u && st.io_out_seq == 6u); /* io_out_seq stays independent! */
+    assert(post_wake_ts_sample == 480ull);
+    assert(post_wake_seed > pre_wake_seed);
+    assert(st.zero_seed == 4ull);
+
+    /* Now DoIOOperation arrives with stale pre-wake sampleTime=960960: cursor resets to 480 (NOT 960960!) */
+    uint64_t t4 = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 960960ull, 480u, gzt_now, tpf);
+    assert(t4 == 480ull);
+    assert(st.io_out_seq == 8u);
+    assert(st.zero_seed == 4ull); /* no redundant double seed bump */
+
+    /* Second pre-seed queued cycle while written==0 (seq_changed==0, cursor > zero_origin + RING_FRAMES) ALSO resets to 480! */
+    uint64_t t4_second = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 961440ull, 480u, gzt_now, tpf);
+    assert(t4_second == 480ull);
+    zizhan_audio_publish_written(&ctrl, t4_second + 480ull);
+    assert(zizhan_audio_written_stable(&ctrl, &cur_w) && cur_w == 960ull);
+
+    /* 5. Concurrent GetZeroTimeStamp + DoIOOperation across out_seq transitions */
+    AudioRaceCtx race;
+    memset(&race, 0, sizeof(race));
+    race.ctrl = ctrl;
+    zizhan_audio_hal_sync_start(&race.ctrl, &race.st, 1200000000ull + 480ull * 400ull, tpf);
+    pthread_t reader_tid;
+    assert(pthread_create(&reader_tid, NULL, clock_reader_thread, &race) == 0);
+    for (uint32_t step = 1u; step <= 200u; ++step) {
+        uint32_t next_seq = 10u + step * 2u;
+        __atomic_store_n(&race.ctrl.out_anchor_host, 1200000000ull + (uint64_t)step * 1000000ull, __ATOMIC_RELEASE);
+        zizhan_audio_publish_written(&race.ctrl, 0ull);
+        __atomic_store_n(&race.ctrl.out_seq, next_seq, __ATOMIC_RELEASE);
+        uint64_t io_now = 1200000000ull + (uint64_t)step * 1000000ull + 480ull * 400ull;
+        uint64_t cur = zizhan_audio_hal_reconcile_write_cursor(&race.ctrl, &race.st, 900000ull, 480u, io_now, tpf);
+        assert(cur == 480ull);
+    }
+    __atomic_store_n(&race.done, 1u, __ATOMIC_RELEASE);
+    assert(pthread_join(reader_tid, NULL) == 0);
+
+    puts("PASS zizhan-audio-wake-sync: split clock/IO out_seq, GetZeroTimeStamp-first safety, and atomic zero_origin/seed");
+    return 0;
+}
+"""
+
+cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
+if cc:
+    with tempfile.TemporaryDirectory(prefix="zizhan-audio-wake-") as td:
+        c_file = Path(td) / "wake_sync_test.c"
+        exe_file = Path(td) / "wake_sync_test"
+        c_file.write_text(wake_harness)
+        subprocess.run([
+            cc, "-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", "-Werror=misleading-indentation",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            "-I" + str(R / "userland"), "-I" + str(R / "drivers/PongPower"),
+            str(c_file), "-o", str(exe_file),
+        ], check=True, timeout=30)
+        subprocess.run([str(exe_file)], check=True, timeout=10)
+
 if not shutil.which("xcrun"):
-    print("zizhan-audio-plugin.py: protocol PASS; compile SKIP (no xcrun)");sys.exit(0)
-sdk=subprocess.check_output(["xcrun","--sdk","iphoneos","--show-sdk-path"],text=True).strip()
-mac=subprocess.check_output(["xcrun","--sdk","macosx","--show-sdk-path"],text=True).strip()
+    print("zizhan-audio-plugin.py: protocol + wake-sync PASS; compile SKIP (no xcrun)")
+    sys.exit(0)
+
+sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+mac = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
 with tempfile.TemporaryDirectory(prefix="zizhan-audio-plugin-") as temp:
-    inc=Path(temp)/"CoreAudio";inc.mkdir()
-    for name in ("AudioServerPlugIn.h","AudioHardwareBase.h"):
-        shutil.copyfile(Path(mac)/"System/Library/Frameworks/CoreAudio.framework/Headers"/name,inc/name)
-    out=Path(temp)/"ZizhanAudio"
-    subprocess.run(["xcrun","clang","-target","arm64-apple-ios18.0","-isysroot",sdk,"-Os","-fblocks","-bundle","-fvisibility=hidden",
-        "-Wall","-Wextra","-Werror","-Wl,-no_fixup_chains","-I"+temp,"-I"+str(R/"drivers/PongPower"),
-        "-framework","CoreFoundation","-framework","IOKit",str(R/"userland/ZizhanAudioPlugIn.c"),"-o",str(out)],check=True,timeout=120)
-    syms=subprocess.check_output(["xcrun","nm","-gU",str(out)],text=True)
-    assert "_ZizhanAudio_Create" in syms and "_PongAudio_Create" not in syms,syms
-print("zizhan-audio-plugin.py: PASS (protocol + iOS 18 bundle compile)")
+    inc = Path(temp) / "CoreAudio"
+    inc.mkdir()
+    for name in ("AudioServerPlugIn.h", "AudioHardwareBase.h"):
+        shutil.copyfile(Path(mac) / "System/Library/Frameworks/CoreAudio.framework/Headers" / name, inc / name)
+    out = Path(temp) / "ZizhanAudio"
+    subprocess.run([
+        "xcrun", "clang", "-target", "arm64-apple-ios18.0", "-isysroot", sdk, "-Os", "-fblocks", "-bundle",
+        "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror", "-Wl,-no_fixup_chains",
+        "-I" + temp, "-I" + str(R / "userland"), "-I" + str(R / "drivers/PongPower"),
+        "-framework", "CoreFoundation", "-framework", "IOKit",
+        str(R / "userland/ZizhanAudioPlugIn.c"), "-o", str(out),
+    ], check=True, timeout=120)
+    syms = subprocess.check_output(["xcrun", "nm", "-gU", str(out)], text=True)
+    assert "_ZizhanAudio_Create" in syms and "_PongAudio_Create" not in syms, syms
+print("zizhan-audio-plugin.py: PASS (protocol + wake-sync + iOS 18 bundle compile)")

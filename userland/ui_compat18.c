@@ -44,6 +44,9 @@
 #include "zizhan-cllocation18.h"
 #include "zizhan-ipa-install18.h"
 #include "zizhan-debugd18.h"
+#define ZIZHAN_TZ_WAKE_UI18 1
+#include "zizhan-ui-proc-policy18.h"
+#include "zizhan-tz-wake18.h"
 
 static bool software_composition;
 static bool scanout_format;
@@ -3270,38 +3273,155 @@ static unsigned long parse_orient_array_mask(CFTypeRef arr)
     }
     return mask;
 }
+struct zizhan_scene_orient_abi {
+    Class dev_cls;
+    SEL s_cur_dev;
+    SEL s_idiom;
+    int has_cur_dev;
+    Class sb_handle_cls;
+    SEL s_exists;
+    SEL s_uics;
+    SEL s_supp;
+    SEL s_app;
+    SEL s_cur_ori;
+    SEL s_supports;
+    SEL s_resp;
+    SEL s_get_ori;
+    SEL s_set_ori;
+    int handle_abi_ok;
+    Class ui_app_cls;
+    SEL s_shared_app;
+    SEL s_active_ori;
+    int has_shared_app;
+};
+
+static const struct zizhan_scene_orient_abi *zizhan_get_scene_orient_abi(void)
+{
+    static struct zizhan_scene_orient_abi c;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        c.dev_cls = objc_lookUpClass("UIDevice");
+        c.s_cur_dev = sel_registerName("currentDevice");
+        c.s_idiom = sel_registerName("userInterfaceIdiom");
+        c.has_cur_dev = (c.dev_cls && method_abi(class_getClassMethod(c.dev_cls, c.s_cur_dev), "@", 0, "")) ? 1 : 0;
+
+        c.sb_handle_cls = objc_lookUpClass("SBDeviceApplicationSceneHandle");
+        c.s_exists = sel_registerName("sceneIfExists");
+        c.s_uics = sel_registerName("uiClientSettings");
+        c.s_supp = sel_registerName("supportedInterfaceOrientations");
+        c.s_app = sel_registerName("application");
+        c.s_cur_ori = sel_registerName("currentInterfaceOrientation");
+        c.s_supports = sel_registerName("_mainSceneSupportsInterfaceOrientation:");
+        c.s_resp = sel_registerName("respondsToSelector:");
+        c.s_get_ori = sel_registerName("interfaceOrientation");
+        c.s_set_ori = sel_registerName("setInterfaceOrientation:");
+        c.handle_abi_ok = (c.sb_handle_cls &&
+            method_abi(class_getInstanceMethod(c.sb_handle_cls, c.s_exists), "@", 0, "") &&
+            method_abi(class_getInstanceMethod(c.sb_handle_cls, c.s_app), "@", 0, "") &&
+            method_abi(class_getInstanceMethod(c.sb_handle_cls, c.s_cur_ori), "qQ", 0, "") &&
+            method_abi(class_getInstanceMethod(c.sb_handle_cls, c.s_supports), "Bc", 1, "q")) ? 1 : 0;
+
+        c.ui_app_cls = objc_lookUpClass("UIApplication");
+        c.s_shared_app = sel_registerName("sharedApplication");
+        c.s_active_ori = sel_registerName("activeInterfaceOrientation");
+        c.has_shared_app = (c.ui_app_cls &&
+            method_abi(class_getClassMethod(c.ui_app_cls, c.s_shared_app), "@", 0, "")) ? 1 : 0;
+    });
+    return &c;
+}
+
+static void zizhan_query_lock_manager(int *locked_out, long *lock_ori_out)
+{
+    static Class cached_lcls;
+    static SEL s_locked, s_lori;
+    static int has_locked, has_lori;
+    int locked = 0;
+    long lock_ori = 0;
+    id lm = singleton("SBOrientationLockManager");
+    if (lm) {
+        Class lcls = object_getClass(lm);
+        if (lcls != cached_lcls) {
+            s_locked = sel_registerName("isUserLocked");
+            s_lori = sel_registerName("userLockOrientation");
+            has_locked = method_abi(class_getInstanceMethod(lcls, s_locked), "Bc", 0, "") ? 1 : 0;
+            has_lori = method_abi(class_getInstanceMethod(lcls, s_lori), "qQ", 0, "") ? 1 : 0;
+            cached_lcls = lcls;
+        }
+        if (has_locked) {
+            locked = (int)((BOOL(*)(id, SEL))objc_msgSend)(lm, s_locked);
+        }
+        if (has_lori) {
+            lock_ori = ((long(*)(id, SEL))objc_msgSend)(lm, s_lori);
+        }
+    }
+    if (locked_out) {
+        *locked_out = locked;
+    }
+    if (lock_ori_out) {
+        *lock_ori_out = lock_ori;
+    }
+}
+
 static unsigned long zizhan_main_scene_supported_orientations(id self,SEL selector)
 {
     unsigned long orig=scene_supp_mask_original?scene_supp_mask_original(self,selector):0;
-    if((orig&0x1eUL)==0x1eUL)return orig;
-    Class dev_cls=objc_lookUpClass("UIDevice");
-    SEL s_cur=sel_registerName("currentDevice"),s_idiom=sel_registerName("userInterfaceIdiom");
-    id dev=(dev_cls && method_abi(class_getClassMethod(dev_cls,s_cur),"@",0,""))?
-        ((id(*)(Class,SEL))objc_msgSend)(dev_cls,s_cur):nil;
-    long idiom=(dev && method_abi(class_getInstanceMethod(object_getClass(dev),s_idiom),"qQ",0,""))?
-        ((long(*)(id,SEL))objc_msgSend)(dev,s_idiom):0;
-    if(idiom!=1)return orig;
-    Class hcls=object_getClass(self);
-    SEL s_exists=sel_registerName("sceneIfExists"),s_uics=sel_registerName("uiClientSettings");
-    SEL s_supp=sel_registerName("supportedInterfaceOrientations");
-    id scene=(hcls && method_abi(class_getInstanceMethod(hcls,s_exists),"@",0,""))?
-        ((id(*)(id,SEL))objc_msgSend)(self,s_exists):nil;
-    int has_client=0;
-    if(scene && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(scene,sel_registerName("respondsToSelector:"),s_uics)) {
-        id uics=((id(*)(id,SEL))objc_msgSend)(scene,s_uics);
-        if(uics && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(uics,sel_registerName("respondsToSelector:"),s_supp)) {
-            unsigned long cm=((unsigned long(*)(id,SEL))objc_msgSend)(uics,s_supp);
-            if(cm!=0)has_client=1;
+    if((orig&0x1eUL)==0x1eUL) {
+        return orig;
+    }
+    const struct zizhan_scene_orient_abi *abi = zizhan_get_scene_orient_abi();
+    static Class cached_dev_inst_cls;
+    static int has_dev_idiom;
+    id dev = abi->has_cur_dev ? ((id(*)(Class,SEL))objc_msgSend)(abi->dev_cls, abi->s_cur_dev) : nil;
+    long idiom = 0;
+    if (dev) {
+        Class dcls = object_getClass(dev);
+        if (dcls != cached_dev_inst_cls) {
+            has_dev_idiom = method_abi(class_getInstanceMethod(dcls, abi->s_idiom), "qQ", 0, "") ? 1 : 0;
+            cached_dev_inst_cls = dcls;
+        }
+        if (has_dev_idiom) {
+            idiom = ((long(*)(id,SEL))objc_msgSend)(dev, abi->s_idiom);
         }
     }
-    if(has_client)return orig;
-    SEL s_app=sel_registerName("application"),s_classic=sel_registerName("isClassic");
-    id app=(hcls && method_abi(class_getInstanceMethod(hcls,s_app),"@",0,""))?
-        ((id(*)(id,SEL))objc_msgSend)(self,s_app):nil;
-    if(!app)return orig;
-    int is_classic=method_abi(class_getInstanceMethod(object_getClass(app),s_classic),"Bc",0,"")?
-        (int)((BOOL(*)(id,SEL))objc_msgSend)(app,s_classic):0;
-    if(is_classic)return orig;
+    if(idiom!=1) {
+        return orig;
+    }
+    Class hcls=object_getClass(self);
+    const int fast_h = (abi->handle_abi_ok && hcls == abi->sb_handle_cls) ? 1 : 0;
+    id scene=(fast_h || (hcls && method_abi(class_getInstanceMethod(hcls,abi->s_exists),"@",0,"")))?
+        ((id(*)(id,SEL))objc_msgSend)(self,abi->s_exists):nil;
+    int has_client=0;
+    if(scene && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(scene,abi->s_resp,abi->s_uics)) {
+        id uics=((id(*)(id,SEL))objc_msgSend)(scene,abi->s_uics);
+        if(uics && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(uics,abi->s_resp,abi->s_supp)) {
+            unsigned long cm=((unsigned long(*)(id,SEL))objc_msgSend)(uics,abi->s_supp);
+            if(cm!=0) {
+                has_client=1;
+            }
+        }
+    }
+    if(has_client) {
+        return orig;
+    }
+    id app=(fast_h || (hcls && method_abi(class_getInstanceMethod(hcls,abi->s_app),"@",0,"")))?
+        ((id(*)(id,SEL))objc_msgSend)(self,abi->s_app):nil;
+    if(!app) {
+        return orig;
+    }
+    static Class cached_sbapp_cls;
+    static SEL s_classic_sel;
+    static int has_classic_abi;
+    Class app_cls = object_getClass(app);
+    if (app_cls != cached_sbapp_cls) {
+        s_classic_sel = sel_registerName("isClassic");
+        has_classic_abi = method_abi(class_getInstanceMethod(app_cls, s_classic_sel), "Bc", 0, "") ? 1 : 0;
+        cached_sbapp_cls = app_cls;
+    }
+    int is_classic=has_classic_abi?
+        (int)((BOOL(*)(id,SEL))objc_msgSend)(app,s_classic_sel):0;
+    if(is_classic) {
+        return orig;
+    }
     unsigned long ipad_mask=0;int has_any=1;
     id cached=objc_getAssociatedObject(app,&scene_pad_mask_key);
     if(cached && CFGetTypeID((CFTypeRef)cached)==CFNumberGetTypeID()) {
@@ -3337,58 +3457,72 @@ static unsigned long zizhan_main_scene_supported_orientations(id self,SEL select
 }
 static void query_sb_orient_state(id handle,long *live_out,int *locked_out,long *lock_ori_out,long *active_ori_out)
 {
+    const struct zizhan_scene_orient_abi *abi = zizhan_get_scene_orient_abi();
     long live=0,lock_ori=0,active_ori=0;
     int locked=0;
     if(handle) {
         Class hcls=object_getClass(handle);
-        SEL s_cur=sel_registerName("currentInterfaceOrientation");
-        if(hcls && method_abi(class_getInstanceMethod(hcls,s_cur),"qQ",0,""))
-            live=((long(*)(id,SEL))objc_msgSend)(handle,s_cur);
+        if((abi->handle_abi_ok && hcls==abi->sb_handle_cls) ||
+           (hcls && method_abi(class_getInstanceMethod(hcls,abi->s_cur_ori),"qQ",0,""))) {
+            live=((long(*)(id,SEL))objc_msgSend)(handle,abi->s_cur_ori);
+        }
     }
-    id lm=singleton("SBOrientationLockManager");
-    if(lm) {
-        Class lcls=object_getClass(lm);
-        SEL s_locked=sel_registerName("isUserLocked"),s_lori=sel_registerName("userLockOrientation");
-        if(method_abi(class_getInstanceMethod(lcls,s_locked),"Bc",0,""))
-            locked=(int)((BOOL(*)(id,SEL))objc_msgSend)(lm,s_locked);
-        if(method_abi(class_getInstanceMethod(lcls,s_lori),"qQ",0,""))
-            lock_ori=((long(*)(id,SEL))objc_msgSend)(lm,s_lori);
-    }
-    Class acls=objc_lookUpClass("UIApplication");
-    id app=(acls && method_abi(class_getClassMethod(acls,sel_registerName("sharedApplication")),"@",0,""))?
-        ((id(*)(Class,SEL))objc_msgSend)(acls,sel_registerName("sharedApplication")):nil;
+    zizhan_query_lock_manager(&locked, &lock_ori);
+    id app=abi->has_shared_app?
+        ((id(*)(Class,SEL))objc_msgSend)(abi->ui_app_cls,abi->s_shared_app):nil;
     if(app) {
-        SEL s_active=sel_registerName("activeInterfaceOrientation");
-        if(method_abi(class_getInstanceMethod(object_getClass(app),s_active),"qQ",0,""))
-            active_ori=((long(*)(id,SEL))objc_msgSend)(app,s_active);
+        static Class cached_app_inst_cls;
+        static int has_active_ori;
+        Class app_cls = object_getClass(app);
+        if (app_cls != cached_app_inst_cls) {
+            has_active_ori = method_abi(class_getInstanceMethod(app_cls, abi->s_active_ori), "qQ", 0, "") ? 1 : 0;
+            cached_app_inst_cls = app_cls;
+        }
+        if(has_active_ori) {
+            active_ori=((long(*)(id,SEL))objc_msgSend)(app,abi->s_active_ori);
+        }
     }
-    if(live_out)*live_out=live;
-    if(locked_out)*locked_out=locked;
-    if(lock_ori_out)*lock_ori_out=lock_ori;
-    if(active_ori_out)*active_ori_out=active_ori;
+    if(live_out) {
+        *live_out=live;
+    }
+    if(locked_out) {
+        *locked_out=locked;
+    }
+    if(lock_ori_out) {
+        *lock_ori_out=lock_ori;
+    }
+    if(active_ori_out) {
+        *active_ori_out=active_ori;
+    }
 }
 static long zizhan_default_interface_orientation(id self,SEL selector)
 {
+    const struct zizhan_scene_orient_abi *abi = zizhan_get_scene_orient_abi();
     long orig=scene_default_orient_original?scene_default_orient_original(self,selector):0;
     long live=0,lock_ori=0,active_ori=0;int locked=0,sup=0;
     query_sb_orient_state(self,&live,&locked,&lock_ori,&active_ori);
     long cand=zizhan_scene_orient_candidate(1,live!=0,locked,lock_ori,active_ori);
     Class hcls=object_getClass(self);
-    SEL s_supports=sel_registerName("_mainSceneSupportsInterfaceOrientation:");
-    if(cand>=1 && cand<=4 && hcls && method_abi(class_getInstanceMethod(hcls,s_supports),"Bc",1,"q"))
-        sup=(int)((BOOL(*)(id,SEL,long))objc_msgSend)(self,s_supports,cand);
+    if(cand>=1 && cand<=4 &&
+       ((abi->handle_abi_ok && hcls==abi->sb_handle_cls) ||
+        (hcls && method_abi(class_getInstanceMethod(hcls,abi->s_supports),"Bc",1,"q")))) {
+        sup=(int)((BOOL(*)(id,SEL,long))objc_msgSend)(self,abi->s_supports,cand);
+    }
     return zizhan_scene_launch_orient_override(1,live,orig,locked,lock_ori,active_ori,sup);
 }
 static long zizhan_launching_interface_orientation(id self,SEL selector,long req_ori)
 {
+    const struct zizhan_scene_orient_abi *abi = zizhan_get_scene_orient_abi();
     long orig=scene_launching_orient_original?scene_launching_orient_original(self,selector,req_ori):req_ori;
     long live=0,lock_ori=0,active_ori=0;int locked=0,sup=0;
     query_sb_orient_state(self,&live,&locked,&lock_ori,&active_ori);
     long cand=zizhan_scene_orient_candidate(1,live!=0,locked,lock_ori,active_ori);
     Class hcls=object_getClass(self);
-    SEL s_supports=sel_registerName("_mainSceneSupportsInterfaceOrientation:");
-    if(cand>=1 && cand<=4 && hcls && method_abi(class_getInstanceMethod(hcls,s_supports),"Bc",1,"q"))
-        sup=(int)((BOOL(*)(id,SEL,long))objc_msgSend)(self,s_supports,cand);
+    if(cand>=1 && cand<=4 &&
+       ((abi->handle_abi_ok && hcls==abi->sb_handle_cls) ||
+        (hcls && method_abi(class_getInstanceMethod(hcls,abi->s_supports),"Bc",1,"q")))) {
+        sup=(int)((BOOL(*)(id,SEL,long))objc_msgSend)(self,abi->s_supports,cand);
+    }
     long out=zizhan_scene_launch_orient_override(1,live,orig,locked,lock_ori,active_ori,sup);
     if(out!=orig && __atomic_fetch_add(&scene_orient_logs,1,__ATOMIC_RELAXED)<24) {
         fprintf(stderr,"Zizhan scene18: launch container orientation %ld -> %ld (req=%ld locked=%d lock_ori=%ld active=%ld)\n",
@@ -3398,55 +3532,38 @@ static long zizhan_launching_interface_orientation(id self,SEL selector,long req
 }
 static void zizhan_modify_scene_settings(id self,SEL selector,id settings,id ctx,id entity)
 {
-    SEL s_exists=sel_registerName("sceneIfExists");
-    SEL s_resp=sel_registerName("respondsToSelector:");
-    SEL s_get_ori=sel_registerName("interfaceOrientation");
-    SEL s_set_ori=sel_registerName("setInterfaceOrientation:");
-    SEL s_supports=sel_registerName("_mainSceneSupportsInterfaceOrientation:");
+    const struct zizhan_scene_orient_abi *abi = zizhan_get_scene_orient_abi();
     Class hcls=object_getClass(self);
+    const int fast_h = (abi->handle_abi_ok && hcls == abi->sb_handle_cls) ? 1 : 0;
     int exists=1;
-    if(hcls && method_abi(class_getInstanceMethod(hcls,s_exists),"@",0,"")) {
-        exists=((id(*)(id,SEL))objc_msgSend)(self,s_exists)!=nil;
+    if(fast_h || (hcls && method_abi(class_getInstanceMethod(hcls,abi->s_exists),"@",0,""))) {
+        exists=((id(*)(id,SEL))objc_msgSend)(self,abi->s_exists)!=nil;
     }
     long chosen=0,before=-1,lock_ori=0,active_ori=0;
     int locked=0,sup=-1;
     if(!exists && settings &&
-       ((BOOL(*)(id,SEL,SEL))objc_msgSend)(settings,s_resp,s_get_ori) &&
-       ((BOOL(*)(id,SEL,SEL))objc_msgSend)(settings,s_resp,s_set_ori)) {
-        before=((long(*)(id,SEL))objc_msgSend)(settings,s_get_ori);
-        id lm=singleton("SBOrientationLockManager");
-        if(lm) {
-            Class lcls=object_getClass(lm);
-            SEL s_locked=sel_registerName("isUserLocked"),s_lori=sel_registerName("userLockOrientation");
-            if(method_abi(class_getInstanceMethod(lcls,s_locked),"Bc",0,""))
-                locked=(int)((BOOL(*)(id,SEL))objc_msgSend)(lm,s_locked);
-            if(method_abi(class_getInstanceMethod(lcls,s_lori),"qQ",0,""))
-                lock_ori=((long(*)(id,SEL))objc_msgSend)(lm,s_lori);
-        }
-        Class acls=objc_lookUpClass("UIApplication");
-        id app=(acls && method_abi(class_getClassMethod(acls,sel_registerName("sharedApplication")),"@",0,""))?
-            ((id(*)(Class,SEL))objc_msgSend)(acls,sel_registerName("sharedApplication")):nil;
-        if(app) {
-            SEL s_active=sel_registerName("activeInterfaceOrientation");
-            if(method_abi(class_getInstanceMethod(object_getClass(app),s_active),"qQ",0,""))
-                active_ori=((long(*)(id,SEL))objc_msgSend)(app,s_active);
-        }
+       ((BOOL(*)(id,SEL,SEL))objc_msgSend)(settings,abi->s_resp,abi->s_get_ori) &&
+       ((BOOL(*)(id,SEL,SEL))objc_msgSend)(settings,abi->s_resp,abi->s_set_ori)) {
+        before=((long(*)(id,SEL))objc_msgSend)(settings,abi->s_get_ori);
+        query_sb_orient_state(NULL,&chosen,&locked,&lock_ori,&active_ori);
+        chosen=0;
         long cand=zizhan_scene_orient_candidate(1,exists,locked,lock_ori,active_ori);
         sup=0;
-        if(cand>=1 && cand<=4 && method_abi(class_getInstanceMethod(hcls,s_supports),"Bc",1,"q")) {
-            sup=(int)((BOOL(*)(id,SEL,long))objc_msgSend)(self,s_supports,cand);
+        if(cand>=1 && cand<=4 &&
+           (fast_h || method_abi(class_getInstanceMethod(hcls,abi->s_supports),"Bc",1,"q"))) {
+            sup=(int)((BOOL(*)(id,SEL,long))objc_msgSend)(self,abi->s_supports,cand);
         }
         chosen=zizhan_scene_orient_apply(cand,before,sup);
         if(chosen) {
-            ((void(*)(id,SEL,long))objc_msgSend)(settings,s_set_ori,chosen);
+            ((void(*)(id,SEL,long))objc_msgSend)(settings,abi->s_set_ori,chosen);
         }
     }
     scene_orient_original(self,selector,settings,ctx,entity);
     if(chosen && settings) {
-        long after=((long(*)(id,SEL))objc_msgSend)(settings,s_get_ori);
+        long after=((long(*)(id,SEL))objc_msgSend)(settings,abi->s_get_ori);
         if(after!=chosen) {
-            ((void(*)(id,SEL,long))objc_msgSend)(settings,s_set_ori,chosen);
-            after=((long(*)(id,SEL))objc_msgSend)(settings,s_get_ori);
+            ((void(*)(id,SEL,long))objc_msgSend)(settings,abi->s_set_ori,chosen);
+            after=((long(*)(id,SEL))objc_msgSend)(settings,abi->s_get_ori);
         }
         if(__atomic_fetch_add(&scene_orient_logs,1,__ATOMIC_RELAXED)<16) {
             fprintf(stderr,"Zizhan scene18: cold launch initial orientation %ld -> %ld (after=%ld locked=%d lock_ori=%ld active=%ld)\n",
@@ -3505,41 +3622,84 @@ static void apply_boot_orientation_lock(void *context)
 }
 
 static int zizhan_cam_ctl_query(void);
+static int zizhan_cam_ctl_query_fast(void)
+{
+    static int mib[4];
+    static size_t mib_len = 0;
+    static int mib_tried = 0;
+    if (!mib_tried) {
+        size_t n = 4;
+        if (sysctlnametomib("kern.zizhan_cam_ctrl", mib, &n) == 0 && n > 0 && n <= 4) {
+            mib_len = n;
+        }
+        mib_tried = 1;
+    }
+    if (mib_len > 0) {
+        int out = 0;
+        size_t out_sz = sizeof(out);
+        if (sysctl(mib, (u_int)mib_len, &out, &out_sz, NULL, 0) == 0) {
+            return out;
+        }
+    }
+    return zizhan_cam_ctl_query();
+}
 static void cover_orient_lock_watch(void *unused)
 {
     (void)unused;
     static int was_closed=0;
     static int saved_state=0;
-    const int q=zizhan_cam_ctl_query();
+    static int fast_poll=-1;
+    if(fast_poll<0) {
+        fast_poll=boot_option("zizhan_cover_fast_poll=1")?1:0;
+    }
+    const int q=zizhan_cam_ctl_query_fast();
     const int closed=(int)(((uint32_t)q>>6)&1u);
+    /* P1-6: In normal unfolded inner-screen steady state (!closed && !was_closed && !saved_state),
+     * skip all ObjC singleton/method_abi heap reflection and relax poll to 1500 ms (vs 300 ms). */
+    if(!closed && !was_closed && !saved_state) {
+        const int64_t delay_ns=(fast_poll?300:1500)*(int64_t)NSEC_PER_MSEC;
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,delay_ns),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
+        return;
+    }
     id lm=singleton("SBOrientationLockManager");
     if(lm) {
+        static Class cached_lcls;
+        static SEL s_locked, s_lori, s_lock, s_unlock;
+        static int has_locked, has_lori, has_lock, has_unlock;
         Class lcls=object_getClass(lm);
-        SEL s_locked=sel_registerName("isUserLocked");
-        SEL s_lori=sel_registerName("userLockOrientation");
-        SEL s_lock=sel_registerName("lock:");
-        SEL s_unlock=sel_registerName("unlock");
+        if(lcls!=cached_lcls) {
+            s_locked=sel_registerName("isUserLocked");
+            s_lori=sel_registerName("userLockOrientation");
+            s_lock=sel_registerName("lock:");
+            s_unlock=sel_registerName("unlock");
+            has_locked=method_abi(class_getInstanceMethod(lcls,s_locked),"Bc",0,"")?1:0;
+            has_lori=method_abi(class_getInstanceMethod(lcls,s_lori),"qQ",0,"")?1:0;
+            has_lock=method_abi(class_getInstanceMethod(lcls,s_lock),"v",1,"q")?1:0;
+            has_unlock=method_abi(class_getInstanceMethod(lcls,s_unlock),"v",0,"")?1:0;
+            cached_lcls=lcls;
+        }
         int locked=0;
         long lock_ori=0;
-        if(method_abi(class_getInstanceMethod(lcls,s_locked),"Bc",0,"")) {
+        if(has_locked) {
             locked=(int)((BOOL(*)(id,SEL))objc_msgSend)(lm,s_locked);
         }
-        if(method_abi(class_getInstanceMethod(lcls,s_lori),"qQ",0,"")) {
+        if(has_lori) {
             lock_ori=((long(*)(id,SEL))objc_msgSend)(lm,s_lori);
         }
         const int act=zizhan_cover_orient_lock_step(1,closed,&was_closed,&saved_state,locked,lock_ori);
-        if(act==1 && method_abi(class_getInstanceMethod(lcls,s_lock),"v",1,"q")) {
+        if(act==1 && has_lock) {
             ((void(*)(id,SEL,long))objc_msgSend)(lm,s_lock,1L);
             fprintf(stderr,"Zizhan scene18: cover folded -> locked portrait (wori=1, saved=%d)\n",saved_state);
-        } else if(act==-1 && method_abi(class_getInstanceMethod(lcls,s_unlock),"v",0,"")) {
+        } else if(act==-1 && has_unlock) {
             ((void(*)(id,SEL))objc_msgSend)(lm,s_unlock);
             fprintf(stderr,"Zizhan scene18: cover unfolded -> restored free IMU orientation\n");
-        } else if(act>=11 && act<=14 && method_abi(class_getInstanceMethod(lcls,s_lock),"v",1,"q")) {
+        } else if(act>=11 && act<=14 && has_lock) {
             ((void(*)(id,SEL,long))objc_msgSend)(lm,s_lock,(long)(act-10));
             fprintf(stderr,"Zizhan scene18: cover unfolded -> restored user lock=%d\n",act-10);
         }
     }
-    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
+    const int64_t next_ns=((closed || fast_poll)?300:1500)*(int64_t)NSEC_PER_MSEC;
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,next_ns),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
 }
 
 /* Stage 5: Read-only notifyd GNSS -> CoreLocation bridge. Avoids synchronous XPC hangs on
@@ -4458,30 +4618,40 @@ static void zizhan_app_sandbox_image(const struct mach_header *header, intptr_t 
 
 static bool is_core_daemon_or_shell(const char *name)
 {
-    static const char *const kCore[]={
-        "SpringBoard","backboardd","Preferences","containermanagerd","containermanagerd_system",
-        "usermanagerd","lsd","installd","pkd","runningboardd","PosterBoard","Photos","weatherd"
-    };
-    for(unsigned i=0;i<sizeof(kCore)/sizeof(kCore[0]);i++)
-        if(!strcmp(name,kCore[i]))return true;
-    return false;
+    return zizhan_ui18_is_core_daemon_or_shell(name);
 }
 
 __attribute__((constructor)) static void pong_ui18_start(void)
 {
     const char *name=getprogname();
-    if(!name)return;
+    if(!name) {
+        return;
+    }
     if(geteuid()==0 && !boot_option("zizhan_inject_apps=0")) {
         uint32_t one=1;
         (void)sysctlbyname("kern.zizhan_inject_apps",NULL,NULL,&one,sizeof(one));
     }
     if(!strcmp(name,"weatherd")) {
-        if(boot_option("zizhan_net_diag=1")){app_network_start(name);app_weather_start();}
+        if(boot_option("zizhan_net_diag=1")) {
+            app_network_start(name);
+            app_weather_start();
+        }
         return;
     }
     if(!strcmp(name,"InputUI")) {
         zizhan_assistant_defaults();
         return;
+    }
+    photos_process=zizhan_ui18_is_photos_process(name);
+    if(photos_process) {
+        static dispatch_once_t photosOnce;
+        dispatch_once(&photosOnce, ^{
+            fprintf(stderr,"Pong UI18: Photos adapter loaded (%s)\n",name);
+            for(uint32_t i=0,n=_dyld_image_count();i<n;i++) {
+                photos_context_image(_dyld_get_image_header(i),_dyld_get_image_vmaddr_slide(i));
+            }
+            _dyld_register_func_for_add_image(photos_context_image);
+        });
     }
     if(!is_core_daemon_or_shell(name)) {
         (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
@@ -4492,28 +4662,26 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         _dyld_register_func_for_add_image(zizhan_cllocation_image);
         _dyld_register_func_for_add_image(zizhan_avcapture_image);
         _dyld_register_func_for_add_image(zizhan_app_sandbox_image);
-        if(boot_option("zizhan_app_diag=1"))app_diag_start(name);
+        if(boot_option("zizhan_app_diag=1")) {
+            app_diag_start(name);
+        }
         if(boot_option("zizhan_net_diag=1")) {
             app_network_start(name);
-            if(!strcmp(name,"Weather"))app_weather_start();
+            if(!strcmp(name,"Weather")) {
+                app_weather_start();
+            }
         }
         return;
     }
-    if(!strcmp(name,"SpringBoard") && boot_option("zizhan_app_diag=1"))app_diag_start(name);
+    if(!strcmp(name,"SpringBoard") && boot_option("zizhan_app_diag=1")) {
+        app_diag_start(name);
+    }
     if(strcmp(name,"backboardd")==0 && boot_option("pong_backlight_diag=1")) {
         struct sigaction action={0};action.sa_sigaction=backboard_fatal;
         action.sa_flags=SA_SIGINFO|SA_RESETHAND;sigemptyset(&action.sa_mask);
         (void)sigaction(SIGSEGV,&action,NULL);(void)sigaction(SIGBUS,&action,NULL);(void)sigaction(SIGABRT,&action,NULL);
     }
     phone_ui_process=!strcmp(name,"Preferences") || !strcmp(name,"SpringBoard");
-    photos_process=!strcmp(name,"Photos");
-    if(photos_process) {
-        fprintf(stderr,"Pong UI18: Photos adapter loaded\n");
-        for(uint32_t i=0,n=_dyld_image_count();i<n;i++)
-            photos_context_image(_dyld_get_image_header(i),_dyld_get_image_vmaddr_slide(i));
-        _dyld_register_func_for_add_image(photos_context_image);
-        return;
-    }
     gestalt_process=phone_ui_process || !strcmp(name,"backboardd");
     // Install the capability answer before status-provider +initialize can
     // cache it during the regular all-images callback below.
@@ -4578,6 +4746,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     if(strcmp(name,"SpringBoard")==0) {
         springboard_process=true;
         zizhan_assistant_defaults();
+        zizhan_sb_install_wake_clock_sync();
         if(zizhan_boot_uint_nonzero("zizhan_debugd=")) {
             static int zdbg_sb_tok;
             (void)notify_register_dispatch(ZIZHAN_DBG_DARWIN_NOTIFY,&zdbg_sb_tok,dispatch_get_main_queue(),^(int t){

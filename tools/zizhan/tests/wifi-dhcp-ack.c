@@ -50,4 +50,50 @@ int main(void) {
   assert(!pong_wifi_dhcp_fields(b,250,mac,&lease) && !lease.version);
   b[240]=121; b[241]=0; memcpy(b+242,options+1,sizeof(options)-1);
   assert(pong_wifi_dhcp_fields(b,241+sizeof options,mac,&lease)==5 && !lease.version);
+
+  /* F-02: DHCP timeline from link-on to the first ACK of that link. */
+  struct pong_wifi_dhcp_timeline tl={0};
+  pong_wifi_dhcp_timeline_packet(&tl,true,1,5);            /* before link-on: ignored */
+  assert(!tl.out_total);
+  pong_wifi_dhcp_timeline_link(&tl,true,1000);
+  assert(tl.links==1 && pong_wifi_dhcp_timeline_class(&tl)==PONG_WIFI_DHCP_PENDING);
+  pong_wifi_dhcp_timeline_packet(&tl,true,1,1010);
+  pong_wifi_dhcp_timeline_packet(&tl,false,2,1020);
+  pong_wifi_dhcp_timeline_packet(&tl,true,3,1030);
+  pong_wifi_dhcp_timeline_packet(&tl,false,5,1250);
+  assert(tl.acked && tl.ack_ms==250 && pong_wifi_dhcp_timeline_class(&tl)==PONG_WIFI_DHCP_DIRECT);
+  pong_wifi_dhcp_timeline_packet(&tl,true,3,9000);           /* renewals do not move it */
+  assert(tl.out_total==2 && tl.ack_ms==250);
+  /* The attended pattern, out 6 / in 2, case A: four DISCOVERs lost before the OFFER. */
+  pong_wifi_dhcp_timeline_link(&tl,false,20000);
+  pong_wifi_dhcp_timeline_link(&tl,true,30000);
+  assert(tl.links==2 && !tl.acked && !tl.out_total);
+  for(unsigned i=0;i<5;++i) { pong_wifi_dhcp_timeline_packet(&tl,true,1,30000+i*1000); }
+  pong_wifi_dhcp_timeline_packet(&tl,false,2,34100);
+  pong_wifi_dhcp_timeline_packet(&tl,true,3,34110);
+  pong_wifi_dhcp_timeline_packet(&tl,false,5,34200);
+  assert(tl.out_total==6 && tl.out_discover==5 && tl.in_offer==1 && tl.ack_ms==4200);
+  assert(pong_wifi_dhcp_timeline_class(&tl)==PONG_WIFI_DHCP_LOST_DISCOVER);
+  /* Case B: INIT-REBOOT of a lease from another network, ignored by the server, then INIT. */
+  pong_wifi_dhcp_timeline_link(&tl,false,40000);
+  pong_wifi_dhcp_timeline_link(&tl,true,50000);
+  for(unsigned i=0;i<4;++i) { pong_wifi_dhcp_timeline_packet(&tl,true,3,50000+i*1000); }
+  pong_wifi_dhcp_timeline_packet(&tl,true,1,58000);
+  pong_wifi_dhcp_timeline_packet(&tl,false,2,58050);
+  pong_wifi_dhcp_timeline_packet(&tl,true,3,58060);
+  pong_wifi_dhcp_timeline_packet(&tl,false,5,58100);
+  assert(tl.first_out_type==3 && tl.out_request==5 && tl.out_discover==1 && tl.ack_ms==8100);
+  assert(pong_wifi_dhcp_timeline_class(&tl)==PONG_WIFI_DHCP_STALE_REBOOT);
+  assert(!strcmp(pong_wifi_dhcp_delay_name(PONG_WIFI_DHCP_STALE_REBOOT),"stale-init-reboot"));
+  /* A NAKed INIT-REBOOT is the same class. */
+  pong_wifi_dhcp_timeline_link(&tl,false,60000);
+  pong_wifi_dhcp_timeline_link(&tl,true,61000);
+  pong_wifi_dhcp_timeline_packet(&tl,true,3,61010);
+  pong_wifi_dhcp_timeline_packet(&tl,false,6,61020);
+  pong_wifi_dhcp_timeline_packet(&tl,true,1,61030);
+  pong_wifi_dhcp_timeline_packet(&tl,false,2,61040);
+  pong_wifi_dhcp_timeline_packet(&tl,true,3,61050);
+  pong_wifi_dhcp_timeline_packet(&tl,false,5,61060);
+  assert(tl.in_nak==1 && pong_wifi_dhcp_timeline_class(&tl)==PONG_WIFI_DHCP_STALE_REBOOT);
+  assert(tl.links==4);
 }

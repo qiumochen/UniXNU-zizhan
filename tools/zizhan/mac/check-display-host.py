@@ -38,6 +38,9 @@ def main():
                         "-I", str(ROOT / "drivers/PongAdreno"),
                         str(ROOT / "tools/zizhan/tests/cover-seqlock.c"), "-o", str(seqlock)], check=True)
         subprocess.run([str(seqlock)], check=True, timeout=15)
+    cxx = os.environ.get("CXX") or ("clang++" if Path(args.cc).name.startswith("clang") else "c++")
+    subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/outer-geometry.py")],
+                   check=True, timeout=120, env={**os.environ, "CXX": cxx})
 
 
 if __name__ == "__main__":

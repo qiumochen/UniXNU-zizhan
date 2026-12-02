@@ -108,6 +108,7 @@ struct StreamSession {
   bool isCphy = false;
   uint8_t cphyLanes = 4u;
   uint16_t csiLaneAssign = 0x3210u;
+  uint8_t imageVc = 0u;
 
   MmioWin gccCam, vote, wrap, se, camcc, cci0, csiphy, tpg1, csid, vfe, carveout;
   MmioWin pm_en, vana, extra, vdig, mclk, rst, pad0, pad1, i2c0, i2c1;
@@ -240,6 +241,28 @@ struct StreamSession {
           bestDac, bestSharp, minSharp == 0xffffffffu ? 0u : minSharp);
   }
 
+  bool waitImx766Frame(unsigned budgetMs) {
+    for (unsigned ms = 0; ms < budgetMs && !zizhan_sleep_in_progress(); ++ms) {
+      IOSleep(1);
+      if (csid.r(0x8cu) & 0x6u) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static void logImx766Diag(unsigned ci, unsigned prof, unsigned settle, ZizhanCsidFail why,
+                            const ZizhanCsidSnapshot &s) {
+    ZizhanCsidRxDiag d;
+    zizhan_csid_rx_decode(s.rx_irq, s.unmap_hdr0, &d);
+    IOLog("ZIZHAN_CAM_STREAM: IMX766 DIAG try=%u prof=%u settle=0x%x class=%s rx_irq=0x%x sot=0x%x eot=0x%x "
+          "unmap=vc%u/dt0x%x/wc%u hdr1=0x%x cap_long=0x%x cap_cphy=0x%x pkts=%u crc=%u top=0x%x "
+          "buf_done=0x%x rdi0=0x%x bytes=%u/%u\n",
+          ci, prof, settle, zizhan_csid_fail_name(why), s.rx_irq, d.sot_lanes, d.eot_lanes,
+          d.unmapped_vc, d.unmapped_dt, d.unmapped_wc, s.unmap_hdr1, s.cap_long0, s.cap_cphy,
+          s.total_pkts, s.crc_err, s.top_irq, s.buf_done, s.rdi_irq, s.bytes_ping, s.bytes_pong);
+  }
+
   bool openHardware(int wantHwPos) {
     teardown();
     if (zizhan_sleep_in_progress()) {
@@ -258,6 +281,7 @@ struct StreamSession {
     isCphy        = isMain766;
     cphyLanes     = isMain766 ? 3u : 4u;
     csiLaneAssign = isMain766 ? 0x0210u : 0x3210u;
+    imageVc       = 0u;
     cciMaster     = isMain766 ? 0u : 1u;
     mclkRcg       = isMain766 ? 0x15038u : (isFront596 ? 0x1508cu : 0x1501cu);
     mclkCbcr      = isMain766 ? 0x15050u : (isFront596 ? 0x150a4u : 0x15034u);
@@ -500,21 +524,44 @@ struct StreamSession {
         (void)zizhan_csid_lite_reset(&csidOps);
         zizhan_vfe_lite_wm0_start(&vfeOps, kOvSlot0Iova, rawH, rawStride, addrShifted);
         csiLaneAssign = cphyCands[ci].lanes;
-        zizhan_csid_lite_start_rdi0_ex(&csidOps, csiphyId, 3u, csiLaneAssign, 0, 1);
+        imageVc = 0u;
+        zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 0, 1, imageVc);
+        zizhan_csid_lite_arm_diag(&csidOps, imageVc, 1);
         (void)zizhan_cci_write16_u8_m(&cciOps, 0u, cciAddr, 0x0100u, 0x01u);
         streaming = true;
-        for (unsigned ms = 0; ms < 160 && !zizhan_sleep_in_progress(); ++ms) {
-          IOSleep(1);
-          if (csid.r(0x8cu) & 0x6u) {
-            gotFirst = true;
-            sCachedCphyProf = cphyCands[ci].prof;
-            sCachedCphySettle = cphyCands[ci].settle;
-            IOLog("ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED prof=%u settle=0x%x lanes=0x%x rx_irq=0x%x\n",
-                  cphyCands[ci].prof, cphyCands[ci].settle, csiLaneAssign, csid.r(0x9cu));
-            break;
+        gotFirst = waitImx766Frame(160u);
+        if (!gotFirst && !zizhan_sleep_in_progress()) {
+          /* F-05: rx_irq=0x400077 says all three trios saw SOT/EOT with no PHY error and that a long
+           * packet matched no path (UNMAPPED_VC_DT). Name the exact stage from the CSID capture
+           * registers instead of guessing, and retry once only when the hardware shows full RAW10
+           * image lines on a different VC. Every other class keeps the OV13B10 fallback. */
+          ZizhanCsidSnapshot snap;
+          zizhan_csid_lite_snapshot(&csidOps, &snap);
+          uint8_t remapVc = 0u;
+          const ZizhanCsidFail why = zizhan_csid_classify(&snap, 3u, imageVc, rawStride, &remapVc);
+          logImx766Diag(ci, cphyCands[ci].prof, cphyCands[ci].settle, why, snap);
+          if (why == ZIZHAN_CSID_FAIL_VC_REMAP) {
+            zizhan_csid_lite_stop_rdi0(&csidOps);
+            zizhan_vfe_lite_wm0_stop(&vfeOps);
+            (void)zizhan_csid_lite_reset(&csidOps);
+            zizhan_vfe_lite_wm0_start(&vfeOps, kOvSlot0Iova, rawH, rawStride, addrShifted);
+            imageVc = remapVc;
+            zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 0, 1, imageVc);
+            zizhan_csid_lite_arm_diag(&csidOps, imageVc, 1);
+            gotFirst = waitImx766Frame(160u);
+            if (!gotFirst) {
+              zizhan_csid_lite_snapshot(&csidOps, &snap);
+              logImx766Diag(ci, cphyCands[ci].prof, cphyCands[ci].settle,
+                            zizhan_csid_classify(&snap, 3u, imageVc, rawStride, nullptr), snap);
+              imageVc = 0u;
+            }
           }
         }
         if (gotFirst) {
+          sCachedCphyProf = cphyCands[ci].prof;
+          sCachedCphySettle = cphyCands[ci].settle;
+          IOLog("ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED prof=%u settle=0x%x lanes=0x%x vc=%u rx_irq=0x%x\n",
+                cphyCands[ci].prof, cphyCands[ci].settle, csiLaneAssign, imageVc, csid.r(0x9cu));
           break;
         }
       }
@@ -684,7 +731,7 @@ struct StreamSession {
       zizhan_vfe_lite_wm0_stop(&vfeOps);
       (void)zizhan_csid_lite_reset(&csidOps);
       zizhan_vfe_lite_wm0_start(&vfeOps, dstIova, rawH, rawStride, addrShifted);
-      zizhan_csid_lite_start_rdi0_ex(&csidOps, csiphyId, cphyLanes, csiLaneAssign, 0, isCphy ? 1 : 0);
+      zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, cphyLanes, csiLaneAssign, 0, isCphy ? 1 : 0, imageVc);
       return false;
     }
 

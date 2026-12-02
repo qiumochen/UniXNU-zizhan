@@ -24,6 +24,8 @@ on:
       - 'tools/zizhan/tests/brightness-curve.py'
       - 'tools/zizhan/tests/dsi-lease.c'
       - 'tools/zizhan/tests/cover-seqlock.c'
+      - 'drivers/ArmDTPlatform/ZizhanOuter*'
+      - 'tools/zizhan/tests/outer-geometry.*'
       - '!**/*.md'
       - '!**/*.rst'
   pull_request:
@@ -50,6 +52,8 @@ on:
       - 'tools/zizhan/tests/brightness-curve.py'
       - 'tools/zizhan/tests/dsi-lease.c'
       - 'tools/zizhan/tests/cover-seqlock.c'
+      - 'drivers/ArmDTPlatform/ZizhanOuter*'
+      - 'tools/zizhan/tests/outer-geometry.*'
       - '!**/*.md'
       - '!**/*.rst'
   workflow_dispatch:

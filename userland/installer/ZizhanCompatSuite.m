@@ -87,7 +87,8 @@ static void tone_aq_callback(void *inUserData, AudioQueueRef inAQ, AudioQueueBuf
     AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
 }
 
-static void play_test_chime_48k(void) {
+/* Returns the AudioQueueNewOutput / AudioQueueStart status (0 = the queue is running). */
+static OSStatus play_test_chime_48k(void) {
     AudioStreamBasicDescription fmt = {0};
     fmt.mSampleRate = 48000.0;
     fmt.mFormatID = kAudioFormatLinearPCM;
@@ -99,12 +100,15 @@ static void play_test_chime_48k(void) {
     fmt.mBitsPerChannel = 16;
 
     ZizhanToneState *st = (ZizhanToneState *)calloc(1, sizeof(ZizhanToneState));
-    if (!st) return;
+    if (!st) {
+        return kAudio_MemFullError;
+    }
     st->totalSamples = 52800u; /* 1.1 seconds @ 48 kHz */
     AudioQueueRef q = NULL;
-    if (AudioQueueNewOutput(&fmt, tone_aq_callback, st, NULL, kCFRunLoopCommonModes, 0, &q) != noErr || !q) {
+    OSStatus made = AudioQueueNewOutput(&fmt, tone_aq_callback, st, NULL, kCFRunLoopCommonModes, 0, &q);
+    if (made != noErr || !q) {
         free(st);
-        return;
+        return made != noErr ? made : kAudio_ParamError;
     }
     st->queue = q;
     for (int b = 0; b < 3; ++b) {
@@ -113,7 +117,41 @@ static void play_test_chime_48k(void) {
             tone_aq_callback(st, q, buf);
         }
     }
-    AudioQueueStart(q, NULL);
+    OSStatus started = AudioQueueStart(q, NULL);
+    if (started != noErr) {
+        /* Not running: no callback will dispose of it. */
+        AudioQueueDispose(q, true);
+        free(st);
+    }
+    return started;
+}
+
+/* F-06 (12-02 attended): the first earpiece tap ran setMode:VoiceChat + AudioQueueStart on an inactive
+ * session and audiomxd never called StartIO; errors were discarded, so the app could not tell. The
+ * session is now activated explicitly before the queue starts (the receiver/speaker kernel arming
+ * happens in setMode/overrideOutputAudioPort, before that start), every status is logged, and a
+ * refused start is retried once after re-activating. */
+static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSString *mode,
+                                  AVAudioSessionPortOverride port) {
+    NSError *catErr = nil, *modeErr = nil, *portErr = nil, *actErr = nil;
+    BOOL catOk = [avas setCategory:category error:&catErr];
+    BOOL modeOk = [avas setMode:mode error:&modeErr];
+    BOOL portOk = [avas overrideOutputAudioPort:port error:&portErr];
+    BOOL active = [avas setActive:YES error:&actErr];
+    OSStatus started = play_test_chime_48k();
+    int retried = 0;
+    if (started != noErr) {
+        retried = 1;
+        NSError *again = nil;
+        (void)[avas setActive:NO withOptions:0 error:nil];
+        active = [avas setActive:YES error:&again];
+        if (again) {
+            actErr = again;
+        }
+        started = play_test_chime_48k();
+    }
+    return [NSString stringWithFormat:@"category=%d mode=%d(%@) port=%d active=%d(%ld) aq_start=%d retried=%d",
+            (int)catOk, (int)modeOk, avas.mode, (int)portOk, (int)active, (long)actErr.code, (int)started, retried];
 }
 
 @interface ZizhanCompatController : UIViewController <AVCapturePhotoCaptureDelegate, AVCaptureMetadataOutputObjectsDelegate, WKNavigationDelegate>
@@ -459,20 +497,16 @@ static void play_test_chime_48k(void) {
 
 - (void)onTapEarpiece {
     AVAudioSession *avas = [AVAudioSession sharedInstance];
-    [avas setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
-    [avas setMode:AVAudioSessionModeVoiceChat error:nil];
-    [avas overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:nil];
-    play_test_chime_48k();
-    [self appendInfo:@"已切至顶部微缝听筒 (CS35L41 0x40) 并播放 1.1s 提示音，请贴近手机顶端聆听"];
+    NSString *status = suite_play_chime(avas, AVAudioSessionCategoryPlayAndRecord, AVAudioSessionModeVoiceChat,
+                                        AVAudioSessionPortOverrideNone);
+    [self appendInfo:[NSString stringWithFormat:@"已切至顶部微缝听筒 (CS35L41 0x40) 并播放 1.1s 提示音，请贴近手机顶端聆听 [%@]", status]];
 }
 
 - (void)onTapSpeaker {
     AVAudioSession *avas = [AVAudioSession sharedInstance];
-    [avas setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
-    [avas setMode:AVAudioSessionModeDefault error:nil];
-    [avas overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:nil];
-    play_test_chime_48k();
-    [self appendInfo:@"已恢复双扬声器立体声外放 (0x40+0x42) 并播放 1.1s 提示音"];
+    NSString *status = suite_play_chime(avas, AVAudioSessionCategoryPlayAndRecord, AVAudioSessionModeDefault,
+                                        AVAudioSessionPortOverrideSpeaker);
+    [self appendInfo:[NSString stringWithFormat:@"已恢复双扬声器立体声外放 (0x40+0x42) 并播放 1.1s 提示音 [%@]", status]];
 }
 
 - (void)onTapRerun {

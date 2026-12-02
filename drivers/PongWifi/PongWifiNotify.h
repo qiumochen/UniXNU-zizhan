@@ -42,6 +42,9 @@ static inline void pong_wifi_notification_reset(struct pong_wifi_notification_qu
  * data link turns on, and KEV_DL_LINK_ON is last. ipconfigd and wifid act on link-on (lease
  * reuse, "firstIPUpdateAfterSSIDTransition"), so they must already see the new network. A failed
  * join only reports association-done and never turns the link on. */
+/* zizhan_wifi_notify_legacy=1 (boot argument, read once at interface start) restores the order shipped
+ * before F-02 for device A/B runs and a one-argument fallback: KEV_DL_LINK_ON first, then
+ * association-done, SSID, BSSID, link quality and RSN completion. Absent or 0 = the F-02 order. */
 enum pong_wifi_assoc_step {
     PONG_WIFI_STEP_ASSOC_DONE = 1,
     PONG_WIFI_STEP_SSID_CHANGED,
@@ -51,9 +54,26 @@ enum pong_wifi_assoc_step {
     PONG_WIFI_STEP_LINK_ON
 };
 #define PONG_WIFI_ASSOC_STEPS_MAX 6
-static inline unsigned pong_wifi_assoc_sequence(bool ok, bool keyed, enum pong_wifi_assoc_step out[PONG_WIFI_ASSOC_STEPS_MAX])
+static inline unsigned pong_wifi_assoc_sequence(bool ok, bool keyed, bool legacy,
+                                                enum pong_wifi_assoc_step out[PONG_WIFI_ASSOC_STEPS_MAX])
 {
     unsigned n = 0;
+    if (legacy) {
+        if (ok) {
+            out[n++] = PONG_WIFI_STEP_LINK_ON;
+        }
+        out[n++] = PONG_WIFI_STEP_ASSOC_DONE;
+        if (!ok) {
+            return n;
+        }
+        out[n++] = PONG_WIFI_STEP_SSID_CHANGED;
+        out[n++] = PONG_WIFI_STEP_BSSID_CHANGED;
+        out[n++] = PONG_WIFI_STEP_LINK_CHANGED;
+        if (keyed) {
+            out[n++] = PONG_WIFI_STEP_RSN_DONE;
+        }
+        return n;
+    }
     out[n++] = PONG_WIFI_STEP_ASSOC_DONE;
     if (!ok) {
         return n;

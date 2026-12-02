@@ -223,6 +223,38 @@ int main(void) {
         }
     }
 
+    /* Gate A white point: the span uses the black level the pixel path subtracts, so the digital gain
+     * (white point) of one frame is the same at 1x and at 15x analog gain, where luminance coring is
+     * at its maximum; the old black+coring span raised the 15x gain by 18 codes of headroom. */
+    {
+        const uint16_t w = 340u, h = 192u, stride = 432u;
+        uint8_t *raw = calloc((size_t)stride * h, 1u);
+        uint8_t *out = calloc((size_t)w * h * 4u, 1u);
+        assert(raw && out);
+        const Rgb sens = {0.50, 1.0, 0.62};
+        const Rgb gray = {0.40, 0.40, 0.40};
+        fill_uniform(raw, w, h, stride, ZIZHAN_BAYER_GRBG, gray, sens, 620.0);
+        uint32_t d1 = 0u, d15 = 0u;
+        (void)zizhan_cam_isp_raw10_to_bgra_ex(raw, w, h, stride, ZIZHAN_BAYER_GRBG, 90, 0, 0, 64u, 480u, 420u,
+                                              256u, 1, &d1, out, h, w, NULL, NULL, NULL, NULL);
+        (void)zizhan_cam_isp_raw10_to_bgra_ex(raw, w, h, stride, ZIZHAN_BAYER_GRBG, 90, 0, 0, 64u, 480u, 420u,
+                                              3840u, 1, &d15, out, h, w, NULL, NULL, NULL, NULL);
+        if (d1 == 0u || d1 != d15) {
+            fprintf(stderr, "FAIL white point depends on coring: dgain 1x=%u 15x=%u\n", d1, d15);
+            abort();
+        }
+        /* The white reference rows (raw green 64 + 0.95 * 620) map to full scale: span = peak - 64. */
+        const uint32_t expect_lo = (65025u * 256u) / (uint32_t)(0.95 * 620.0 + 16.0);
+        const uint32_t expect_hi = (65025u * 256u) / (uint32_t)(0.95 * 620.0 - 16.0);
+        if (d1 < expect_lo || d1 > expect_hi) {
+            fprintf(stderr, "FAIL white point dgain=%u outside %u..%u\n", d1, expect_lo, expect_hi);
+            abort();
+        }
+        free(raw);
+        free(out);
+        ++g_cases;
+    }
+
     /* Resolution: a 6-pixel stripe chart must survive the 90 deg OV13B10 path with real contrast. */
     for (int order = 0; order < 4; ++order) {
         const double mod = stripe_modulation(order);

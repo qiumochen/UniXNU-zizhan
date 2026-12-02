@@ -49,10 +49,29 @@ def check_source() -> None:
             raise AssertionError("brace-less control statement: " + stripped)
 
 
+def slot_assert_unit() -> str:
+    """NativeAdrenoPublish.cpp's slot-count static_assert with the real NativeAdrenoMaxClients enum, so the
+    host (CI GCC included) compiles the exact comparison the kernel build sees (Gate A -Werror=enum-compare)."""
+    pub = (ROOT / "drivers/PongAdreno/submit/NativeAdrenoPublish.cpp").read_text(encoding="utf-8")
+    asserts = re.findall(r"static_assert\([^;]*zizhan_gpu_windows::kSlots[^;]*\);", pub, flags=re.S)
+    assert len(asserts) == 1, asserts
+    assert "static_cast<unsigned>(zizhan_gpu_windows::kSlots)==static_cast<unsigned>(NativeAdrenoMaxClients)" in asserts[0]
+    uc = (ROOT / "drivers/PongAdreno/submit/NativeAdrenoUserClient.h").read_text(encoding="utf-8")
+    enum = re.search(r"enum : unsigned \{NativeAdrenoMaxClients=\d+\};", uc)
+    assert enum, "NativeAdrenoMaxClients declaration changed"
+    return ('#include "ZizhanGpuWindows.h"\n' + enum.group(0) + "\n" + asserts[0] + "\n"
+            "unsigned zizhan_slot_assert_unit() { return NativeAdrenoMaxClients; }\n")
+
+
 def main() -> None:
     check_source()
     cxx = find_cxx()
     with tempfile.TemporaryDirectory(prefix="zizhan-gpu-windows-") as td:
+        unit = Path(td) / "slot-assert.cpp"
+        unit.write_text(slot_assert_unit(), encoding="utf-8")
+        subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wenum-compare",
+                        "-I" + str(ROOT / "drivers/PongAdreno/submit"), "-c", str(unit), "-o", str(Path(td) / "slot-assert.o")],
+                       check=True, timeout=60)
         binary = Path(td) / "gpu-windows"
         subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wmisleading-indentation",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",

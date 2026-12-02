@@ -57,6 +57,7 @@
 - `setMode:` 和 `setCategory:mode:options:` / `…routeSharingPolicy…` 收到 VoiceChat 时：先向内核发 RECEIVER（保证 StartIO 前已经布防），再把 **Default** 交给 AVAudioSession（就是第二次点能启动 IO 的那种会话），getter `mode` 对该会话返回 AVFAudio 自己的 `AVAudioSessionModeVoiceChat` 常量。Override Speaker 仍然优先；切回 Default 恢复双扬。
 - AVFAudio 的便捷 setter 会转调完整 setter。用线程局部深度计数保证只有最外层调用做决策；嵌套调用只把 VoiceChat 映射为 Default，不动内核路由。`setCategory:error:` 和 `setCategory:withOptions:error:` 以透传方式挂上深度标记。
 - 回退：`zizhan_voicechat_native=1` 让 VoiceChat 原样透传（内核仍按 VoiceChat 布防听筒）。
+- 12-03 Gate A 更新：上面两种回退现在都不会安装对应的钩子；听筒只在本进程进入或离开 VoiceChat 时才写，setter 失败时撤回。见 [12-03 Gate A 修复](2026-12-03-gate-a-fixes.md)。
 - 兼容套件：顺序改为类别、模式、端口、显式 `setActive:YES`，然后启动队列。启动失败时释放队列，重新激活后重试一次。`ZIZHAN_COMPATSUITE: ACTION …[category= mode=(…) port= active=(code) aq_start= retried=]` 写出每一步的实际结果。
 
 **已知限制**：功放的 receiver / stereo 只在 StartIO 布防时读取一次（`ZizhanCs35l41.c daemon_amp_arm`）。会话进行中切换模式，要等下一次 StartIO 才生效（22:52:05 那次实际仍是双扬布防）。改成运行中重布防需要修改内核并做功放时序验证，本次不做。

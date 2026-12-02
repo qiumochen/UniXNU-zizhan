@@ -45,6 +45,8 @@ extern "C" unsigned nw_wifi_channel_list(unsigned *, unsigned);
 extern "C" int nw_wifi_rssi_limits(int *,int *);
 extern "C" volatile uint64_t pong_wifi_progress[3];
 static bool gProgressDiagnostic;
+// zizhan_wifi_notify_legacy=1: the pre-F-02 join notification order (PongWifiNotify.h).
+static bool gNotifyLegacy;
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void pong_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
 
@@ -212,9 +214,10 @@ void deliver_notifications(thread_call_param_t,thread_call_param_t) {
       break;
     case NotifyScan:post_event(kEvScanDone,nullptr,0);break;
     case NotifyAssociate: {
-      // F-02: identity and RSN completion first, KEV_DL_LINK_ON last (see PongWifiNotify.h).
+      // F-02: identity and RSN completion first, KEV_DL_LINK_ON last (see PongWifiNotify.h);
+      // zizhan_wifi_notify_legacy=1 keeps the old link-on-first order.
       pong_wifi_assoc_step steps[PONG_WIFI_ASSOC_STEPS_MAX];
-      const unsigned count=pong_wifi_assoc_sequence(event.result==NW_RES_OK,event.keyed!=0,steps);
+      const unsigned count=pong_wifi_assoc_sequence(event.result==NW_RES_OK,event.keyed!=0,gNotifyLegacy,steps);
       for(unsigned i=0;i<count;++i) {
         switch(steps[i]) {
         case PONG_WIFI_STEP_ASSOC_DONE:post_event(kEvAssocDone,nullptr,0);break;
@@ -229,7 +232,8 @@ void deliver_notifications(thread_call_param_t,thread_call_param_t) {
         case PONG_WIFI_STEP_LINK_ON:post_link(true);break;
         }
       }
-      log(6,"wifi-net: association notifications delivered result %d (link-on last)",event.result);
+      log(6,"wifi-net: association notifications delivered result %d (%s)",event.result,
+          gNotifyLegacy?"legacy link-on first":"link-on last");
       break;
     }
     case NotifyLost: {
@@ -1000,6 +1004,11 @@ extern "C" void pong_wifi_net_start(const uint8_t mac[6]) {
   if (!pong_wifi_net_prepare()) { log(3, "wifi-net: event setup unavailable"); return; }
   memcpy(gMac, mac, 6);
   uint32_t diagnostic=0;gProgressDiagnostic=PE_parse_boot_argn("pong_wifi_diag",&diagnostic,sizeof diagnostic)&&diagnostic==1;
+  uint32_t legacy = 0;
+  gNotifyLegacy = PE_parse_boot_argn("zizhan_wifi_notify_legacy", &legacy, sizeof(legacy)) && legacy == 1;
+  if (gNotifyLegacy) {
+    log(5, "wifi-net: zizhan_wifi_notify_legacy=1, join notifications use the pre-F-02 order");
+  }
   uint32_t test = 0, cycle = 0;
   gCycleTest = PE_parse_boot_argn("pong_wifi_test", &test, sizeof(test)) && test == 1 &&
       PE_parse_boot_argn("pong_wifi_cycle", &cycle, sizeof(cycle)) && cycle == 1;

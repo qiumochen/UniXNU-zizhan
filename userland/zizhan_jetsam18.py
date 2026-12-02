@@ -23,6 +23,8 @@ Limits only grow (an existing larger value or -1 = unlimited is kept). The machi
 """
 from __future__ import annotations
 
+import plistlib
+from pathlib import Path
 from typing import Iterable
 
 LIMIT_KEYS = (
@@ -93,6 +95,24 @@ def angel_daemon_policy(angel_override: dict, label: str) -> dict:
         if soft:
             policy['InactiveHardMemoryLimit'] = -1 if -1 in soft else max(soft)
     return policy
+
+
+def angel_labels(root: Path) -> set[str]:
+    """Labels of the stock launch angels under root (System/Library/LaunchAngels).
+
+    Both build paths (userland/build-ipados18.py jobs() and the jobs-refresh
+    sync_refreshed_launchdaemons()) take their angel set from here, so a refreshed OS
+    gets exactly the Daemon mirror a fresh build produces."""
+    labels: set[str] = set()
+    for f in sorted((Path(root) / 'System/Library/LaunchAngels').glob('*.plist')):
+        try:
+            angel = plistlib.loads(f.read_bytes().lstrip())
+        except Exception:
+            continue
+        if isinstance(angel, dict):
+            label = angel.get('Label', f.stem)
+            labels.add(label if isinstance(label, str) and label else f.stem)
+    return labels
 
 
 def apply(jp: dict, angel_labels: Iterable[str] = ()) -> dict:

@@ -115,7 +115,9 @@ struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
  * zizhan F-01/F-03a split (ZizhanGpuWindows.h): backboardd 768 MiB (peak 367 recorded), WebKit's GPU
  * process 512 MiB, SBRendererService 384 MiB, one 256 MiB, three ~170 MiB and nine 128 MiB windows. */
 static const zizhan_gpu_windows::Window (&kClientWindows)[NativeAdrenoMaxClients]=zizhan_gpu_windows::kWindows;
-static_assert(zizhan_gpu_windows::kSlots==NativeAdrenoMaxClients);
+/* Both sides are anonymous-enum constants: compare as integers (GCC -Werror=enum-compare). */
+static_assert(static_cast<unsigned>(zizhan_gpu_windows::kSlots)==static_cast<unsigned>(NativeAdrenoMaxClients),
+              "one window per native client slot");
 
 namespace {
 void shiftName(char names[3][17]) {

@@ -22,6 +22,7 @@
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -3911,7 +3912,8 @@ static IMP gOrigNotifOccurred;
 static IMP gOrigAudioSetMode;
 static IMP gOrigAudioOverridePort;
 static IMP gOrigWinLayout;
-static bool gVoiceChatModeActive;
+/* This process's VoiceChat receiver ownership; written by any thread that sets a session mode. */
+static _Atomic bool gVoiceChatModeActive;
 /* F-03b / F-06 AVAudioSession policy (zizhan-audio-session18.h). */
 static IMP gOrigAudioSetCategoryModeOptions;
 static IMP gOrigAudioSetCategoryModePolicy;
@@ -3919,7 +3921,9 @@ static IMP gOrigAudioRoutePolicy;
 static IMP gOrigAudioMode;
 static IMP gOrigAudioSetCategory;
 static IMP gOrigAudioSetCategoryOptions;
-static bool gAudioSessionVoiceHooks;
+static _Atomic bool gAudioSessionVoiceHooks;
+/* Whether every hook this process planned (zizhan_audio_hook_plan) is in place. */
+static _Atomic bool gAudioHooksComplete;
 /* AVFAudio's convenience setters forward to the full setter: only the outermost hooked call decides. */
 static __thread unsigned gAudioHookDepth;
 /* Last AVAudioSession each decision applied to (accessed with __atomic builtins). */
@@ -4398,23 +4402,46 @@ static void zizhan_avas_note_voice(id self, const char *mode, bool mapped, BOOL 
     __atomic_store_n(&gAudioVoiceMapped, mapped, __ATOMIC_RELEASE);
     if (was != mapped || !ok) {
         fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s mode=%s voicechat_as_default=%d ok=%d receiver=%d\n",
-                getprogname(), mode ? mode : "(nil)", mapped ? 1 : 0, ok ? 1 : 0, gVoiceChatModeActive ? 1 : 0);
+                getprogname(), mode ? mode : "(nil)", mapped ? 1 : 0, ok ? 1 : 0,
+                atomic_load(&gVoiceChatModeActive) ? 1 : 0);
     }
 }
 
-/* Applies the VoiceChat decision for a mode about to be set; returns the mode for AVAudioSession. */
-static id zizhan_avas_prepare_mode(id mode, const char *m, bool *mapped) {
+/* Applies the VoiceChat decision for a mode about to be set; returns the mode for AVAudioSession.
+ * *was receives this process's receiver state before the call, for zizhan_avas_undo_mode. */
+static id zizhan_avas_prepare_mode(id mode, const char *m, bool *mapped, bool *was) {
     *mapped = zizhan_audio_map_voice_chat(m, boot_option("zizhan_voicechat_native=1"));
-    /* Arm the kernel speaker/receiver first: StartIO reads it when it arms the amplifiers. */
-    gVoiceChatModeActive = zizhan_audio_mode_is_voice_chat(m);
-    (void)zizhan_cam_ctl_write(zizhan_audio_receiver_cmd_for_mode(m));
+    const bool now = zizhan_audio_mode_is_voice_chat(m);
+    *was = atomic_exchange(&gVoiceChatModeActive, now);
+    /* Arm the kernel speaker/receiver first: StartIO reads it when it arms the amplifiers. Only a
+     * process entering or leaving its own VoiceChat writes the global route. */
+    const int cmd = zizhan_audio_receiver_transition(*was, now);
+    if (cmd) {
+        (void)zizhan_cam_ctl_write(cmd);
+    }
     return *mapped ? zizhan_avas_mode_constant(false) : mode;
+}
+
+/* The real setter refused the mode: restore the receiver state and kernel route this call changed,
+ * unless another thread has set a mode since (then that newer decision stands). */
+static void zizhan_avas_undo_mode(const char *m, bool was) {
+    const bool now = zizhan_audio_mode_is_voice_chat(m);
+    bool expected = now;
+    if (!atomic_compare_exchange_strong(&gVoiceChatModeActive, &expected, was)) {
+        return;
+    }
+    const int cmd = zizhan_audio_receiver_rollback(was, now);
+    if (cmd) {
+        (void)zizhan_cam_ctl_write(cmd);
+    }
+    fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s mode=%s refused; receiver %d -> %d restored\n",
+            getprogname(), m ? m : "(nil)", now ? 1 : 0, was ? 1 : 0);
 }
 
 /* A nested (forwarded) call may carry the VoiceChat our mode getter reported: keep the session at
  * Default, without touching the kernel route or the recorded decision. */
 static id zizhan_avas_nested_mode(id mode) {
-    if (gAudioSessionVoiceHooks &&
+    if (atomic_load(&gAudioSessionVoiceHooks) &&
         zizhan_audio_map_voice_chat(zizhan_avas_utf8(mode), boot_option("zizhan_voicechat_native=1"))) {
         return zizhan_avas_mode_constant(false);
     }
@@ -4429,18 +4456,25 @@ static BOOL zizhan_avas_set_mode(id self, SEL _cmd, id mode, id *err) {
     }
     const char *m = zizhan_avas_utf8(mode);
     bool mapped = false;
-    id effective = zizhan_avas_prepare_mode(mode, m, &mapped);
+    bool was = false;
+    id effective = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
     gAudioHookDepth++;
     BOOL ok = gOrigAudioSetMode ? ((BOOL(*)(id, SEL, id, id *))gOrigAudioSetMode)(self, _cmd, effective, err) : YES;
     gAudioHookDepth--;
+    if (!ok) {
+        zizhan_avas_undo_mode(m, was);
+    }
     zizhan_avas_note_voice(self, m, mapped && ok, ok);
     return ok;
 }
 
 static BOOL zizhan_avas_override_port(id self, SEL _cmd, unsigned long port, id *err) {
     BOOL ok = gOrigAudioOverridePort ? ((BOOL(*)(id, SEL, unsigned long, id *))gOrigAudioOverridePort)(self, _cmd, port, err) : YES;
-    if (!gAudioHookDepth) {
-        (void)zizhan_cam_ctl_write(zizhan_audio_receiver_cmd_for_port(gVoiceChatModeActive, port));
+    if (ok && !gAudioHookDepth) {
+        const int cmd = zizhan_audio_receiver_cmd_for_port(atomic_load(&gVoiceChatModeActive), port);
+        if (cmd) {
+            (void)zizhan_cam_ctl_write(cmd);
+        }
     }
     return ok;
 }
@@ -4472,12 +4506,16 @@ static BOOL zizhan_avas_set_category_mode_options(id self, SEL _cmd, id category
     }
     const char *m = zizhan_avas_utf8(mode);
     bool mapped = false;
-    id effective = zizhan_avas_prepare_mode(mode, m, &mapped);
+    bool was = false;
+    id effective = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
     gAudioHookDepth++;
     BOOL ok = gOrigAudioSetCategoryModeOptions
         ? ((BOOL(*)(id, SEL, id, id, unsigned long, id *))gOrigAudioSetCategoryModeOptions)(self, _cmd, category, effective, options, err)
         : YES;
     gAudioHookDepth--;
+    if (!ok) {
+        zizhan_avas_undo_mode(m, was);
+    }
     zizhan_avas_note_voice(self, m, mapped && ok, ok);
     return ok;
 }
@@ -4496,8 +4534,10 @@ static BOOL zizhan_avas_set_category_mode_policy(id self, SEL _cmd, id category,
     id effective_mode = mode;
     const char *m = zizhan_avas_utf8(mode);
     bool mapped = false;
-    if (gAudioSessionVoiceHooks) {
-        effective_mode = zizhan_avas_prepare_mode(mode, m, &mapped);
+    bool was = false;
+    const bool voice_hooks = atomic_load(&gAudioSessionVoiceHooks);
+    if (voice_hooks) {
+        effective_mode = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
     }
     gAudioHookDepth++;
     BOOL ok = gOrigAudioSetCategoryModePolicy
@@ -4505,12 +4545,15 @@ static BOOL zizhan_avas_set_category_mode_policy(id self, SEL _cmd, id category,
               self, _cmd, category, effective_mode, effective_policy, options, err)
         : YES;
     gAudioHookDepth--;
+    if (voice_hooks && !ok) {
+        zizhan_avas_undo_mode(m, was);
+    }
     const uintptr_t memory = ok ? zizhan_audio_route_memory(policy, effective_policy) : 0u;
     const bool changed = __atomic_load_n(&gAudioRouteSession, __ATOMIC_ACQUIRE) != (void *)self ||
                          __atomic_load_n(&gAudioRouteMemory, __ATOMIC_ACQUIRE) != memory;
     __atomic_store_n(&gAudioRouteSession, (void *)self, __ATOMIC_RELEASE);
     __atomic_store_n(&gAudioRouteMemory, memory, __ATOMIC_RELEASE);
-    if (gAudioSessionVoiceHooks) {
+    if (voice_hooks) {
         zizhan_avas_note_voice(self, m, mapped && ok, ok);
     }
     if (changed || !ok) {
@@ -4539,55 +4582,78 @@ static id zizhan_avas_mode(id self, SEL _cmd) {
     return actual;
 }
 
-/* Installs the AVAudioSession hooks once AVFAudio is loaded (WebKit soft-links it). voice selects the
- * app-process set (VoiceChat mapping + kernel receiver arming); the WebKit GPU process takes only the
- * route-sharing policy. Callers hold no lock; the install runs under gAudioSessionInstallLock. */
+/* Installs the AVAudioSession hooks once AVFAudio is loaded (WebKit soft-links it). app_process selects
+ * the app set (kernel receiver arming + VoiceChat mapping); the WebKit GPU process takes only the
+ * route-sharing policy. Opt-outs remove hooks (zizhan_audio_hook_plan), they never install pass-through
+ * ones. Returns false while a planned method is still missing (AVFAudio not loaded yet). Callers hold no
+ * lock; the install runs under gAudioSessionInstallLock. */
 static pthread_mutex_t gAudioSessionInstallLock = PTHREAD_MUTEX_INITIALIZER;
-static void zizhan_audio_session_policy(bool voice) {
+static unsigned zizhan_audio_session_plan(bool app_process) {
+    return zizhan_audio_hook_plan(app_process, boot_option("zizhan_voicechat_native=1"),
+                                  boot_option("zizhan_longform_route=1"));
+}
+
+static bool zizhan_avas_hook(Class cls, const char *selector, IMP replacement, IMP *original) {
+    if (*original) {
+        return true;
+    }
+    Method m = class_getInstanceMethod(cls, sel_registerName(selector));
+    if (!m) {
+        return false;
+    }
+    *original = method_setImplementation(m, replacement);
+    return true;
+}
+
+static bool zizhan_audio_session_policy(bool app_process) {
+    if (atomic_load(&gAudioHooksComplete)) {
+        return true;
+    }
+    const unsigned plan = zizhan_audio_session_plan(app_process);
+    if (!plan) {
+        atomic_store(&gAudioHooksComplete, true);
+        return true;
+    }
     Class avasCls = objc_lookUpClass("AVAudioSession");
     if (!avasCls) {
-        return;
+        return false;
     }
     pthread_mutex_lock(&gAudioSessionInstallLock);
-    Method m;
-    if (voice) {
-        gAudioSessionVoiceHooks = true;
-        if (!gOrigAudioSetMode && (m = class_getInstanceMethod(avasCls, sel_registerName("setMode:error:")))) {
-            gOrigAudioSetMode = method_setImplementation(m, (IMP)zizhan_avas_set_mode);
-        }
-        if (!gOrigAudioOverridePort && (m = class_getInstanceMethod(avasCls, sel_registerName("overrideOutputAudioPort:error:")))) {
-            gOrigAudioOverridePort = method_setImplementation(m, (IMP)zizhan_avas_override_port);
-        }
-        if (!gOrigAudioSetCategoryModeOptions &&
-            (m = class_getInstanceMethod(avasCls, sel_registerName("setCategory:mode:options:error:")))) {
-            gOrigAudioSetCategoryModeOptions = method_setImplementation(m, (IMP)zizhan_avas_set_category_mode_options);
-        }
-        if (!gOrigAudioMode && (m = class_getInstanceMethod(avasCls, sel_registerName("mode")))) {
-            gOrigAudioMode = method_setImplementation(m, (IMP)zizhan_avas_mode);
-        }
-        if (!gOrigAudioSetCategory && (m = class_getInstanceMethod(avasCls, sel_registerName("setCategory:error:")))) {
-            gOrigAudioSetCategory = method_setImplementation(m, (IMP)zizhan_avas_set_category);
-        }
-        if (!gOrigAudioSetCategoryOptions &&
-            (m = class_getInstanceMethod(avasCls, sel_registerName("setCategory:withOptions:error:")))) {
-            gOrigAudioSetCategoryOptions = method_setImplementation(m, (IMP)zizhan_avas_set_category_options);
-        }
+    bool all = true;
+    if (plan & ZIZHAN_AVAS_HOOK_VOICE_MAP) {
+        /* Set before any setter is replaced, so the first hooked call already maps. */
+        atomic_store(&gAudioSessionVoiceHooks, true);
     }
-    if (!gOrigAudioSetCategoryModePolicy &&
-        (m = class_getInstanceMethod(avasCls, sel_registerName("setCategory:mode:routeSharingPolicy:options:error:")))) {
-        gOrigAudioSetCategoryModePolicy = method_setImplementation(m, (IMP)zizhan_avas_set_category_mode_policy);
+    if (plan & ZIZHAN_AVAS_HOOK_RECEIVER) {
+        all &= zizhan_avas_hook(avasCls, "setMode:error:", (IMP)zizhan_avas_set_mode, &gOrigAudioSetMode);
+        all &= zizhan_avas_hook(avasCls, "overrideOutputAudioPort:error:", (IMP)zizhan_avas_override_port,
+                                &gOrigAudioOverridePort);
     }
-    if (!gOrigAudioRoutePolicy && (m = class_getInstanceMethod(avasCls, sel_registerName("routeSharingPolicy")))) {
-        gOrigAudioRoutePolicy = method_setImplementation(m, (IMP)zizhan_avas_route_policy);
+    if (plan & ZIZHAN_AVAS_HOOK_VOICE_MAP) {
+        all &= zizhan_avas_hook(avasCls, "setCategory:mode:options:error:", (IMP)zizhan_avas_set_category_mode_options,
+                                &gOrigAudioSetCategoryModeOptions);
+        all &= zizhan_avas_hook(avasCls, "mode", (IMP)zizhan_avas_mode, &gOrigAudioMode);
+        all &= zizhan_avas_hook(avasCls, "setCategory:error:", (IMP)zizhan_avas_set_category, &gOrigAudioSetCategory);
+        all &= zizhan_avas_hook(avasCls, "setCategory:withOptions:error:", (IMP)zizhan_avas_set_category_options,
+                                &gOrigAudioSetCategoryOptions);
     }
+    if (plan & ZIZHAN_AVAS_HOOK_ROUTE_SETTER) {
+        all &= zizhan_avas_hook(avasCls, "setCategory:mode:routeSharingPolicy:options:error:",
+                                (IMP)zizhan_avas_set_category_mode_policy, &gOrigAudioSetCategoryModePolicy);
+    }
+    if (plan & ZIZHAN_AVAS_HOOK_ROUTE_GETTER) {
+        all &= zizhan_avas_hook(avasCls, "routeSharingPolicy", (IMP)zizhan_avas_route_policy, &gOrigAudioRoutePolicy);
+    }
+    atomic_store(&gAudioHooksComplete, all);
     pthread_mutex_unlock(&gAudioSessionInstallLock);
+    return all;
 }
 
 static void zizhan_webkit_gpu_audio_image(const struct mach_header *header, intptr_t slide) {
     (void)header;
     (void)slide;
-    if (!gOrigAudioSetCategoryModePolicy || !gOrigAudioRoutePolicy) {
-        zizhan_audio_session_policy(false);
+    if (!atomic_load(&gAudioHooksComplete)) {
+        (void)zizhan_audio_session_policy(false);
     }
 }
 
@@ -4827,7 +4893,7 @@ static void zizhan_app_sandbox_compat_policy(void) {
         }
     }
     /* App processes: VoiceChat/receiver mapping and the long-form route policy (F-03b / F-06). */
-    zizhan_audio_session_policy(true);
+    (void)zizhan_audio_session_policy(true);
     pthread_mutex_unlock(&gPolicyInstallLock);
 }
 
@@ -4853,9 +4919,15 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     }
     if(zizhan_audio_is_webkit_gpu_process(name)) {
         /* F-03b: WebKit's GPU process owns Safari's AVAudioSession. Only the route-sharing hook runs
-         * here (AVFAudio is soft-linked, so it is installed when the image arrives); nothing else. */
-        zizhan_audio_session_policy(false);
-        _dyld_register_func_for_add_image(zizhan_webkit_gpu_audio_image);
+         * here (AVFAudio is soft-linked, so it is installed when the image arrives); nothing else.
+         * zizhan_webkit_gpu_inject=0 normally keeps this library out of the process (init); if the
+         * kernel list still named it, nothing is installed. zizhan_longform_route=1 plans no hook. */
+        if(boot_option("zizhan_webkit_gpu_inject=0") || !zizhan_audio_session_plan(false)) {
+            return;
+        }
+        if(!zizhan_audio_session_policy(false)) {
+            _dyld_register_func_for_add_image(zizhan_webkit_gpu_audio_image);
+        }
         return;
     }
     if(!strcmp(name,"weatherd")) {

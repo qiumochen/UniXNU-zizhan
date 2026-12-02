@@ -7,7 +7,10 @@
 //   - compatibility suite, cold first earpiece tap: setMode:VoiceChat -> kernel receiver armed before the
 //     start, AVAudioSession given Default, the app reads VoiceChat back; overrideOutputAudioPort:None keeps
 //     the receiver, Speaker wins; the speaker tap returns to stereo;
-//   - opt-outs zizhan_longform_route=1 / zizhan_voicechat_native=1 restore the stock values.
+//   - opt-outs zizhan_longform_route=1 / zizhan_voicechat_native=1 restore the stock values and remove their
+//     hooks (zizhan_audio_hook_plan);
+//   - Gate A: a refused setter undoes its receiver change; an unrelated app's Default never drops another
+//     app's earpiece back to the speaker (the kernel route is one global setting).
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,10 +25,38 @@ typedef struct {
     const char *actual_mode;
     uintptr_t route_memory;        /* gAudioRouteMemory for this session */
     int voice_mapped;              /* gAudioVoiceMapped for this session */
-    int receiver_active;           /* gVoiceChatModeActive */
-    int kernel_cmd;                /* last kernel speaker/receiver command */
+    int receiver_active;           /* gVoiceChatModeActive (per process) */
     unsigned set_calls;            /* calls that reached the real setter */
 } Session;
+
+/* The kernel speaker/receiver route: one global value shared by every process (0 = never written). */
+static int g_kernel_cmd;
+
+static void kernel_write(int cmd)
+{
+    if (cmd) {
+        g_kernel_cmd = cmd;
+    }
+}
+
+/* ui_compat18.c zizhan_avas_prepare_mode: returns the receiver state before the call. */
+static int prepare(Session *s, const char *mode)
+{
+    const int was = s->receiver_active;
+    s->receiver_active = zizhan_audio_mode_is_voice_chat(mode);
+    kernel_write(zizhan_audio_receiver_transition(was != 0, s->receiver_active != 0));
+    return was;
+}
+
+/* ui_compat18.c zizhan_avas_undo_mode after the real setter returned NO. */
+static void undo(Session *s, const char *mode, int was)
+{
+    const int now = zizhan_audio_mode_is_voice_chat(mode);
+    if (s->receiver_active == now) {
+        s->receiver_active = was;
+        kernel_write(zizhan_audio_receiver_rollback(was != 0, now != 0));
+    }
+}
 
 static void set_category_mode_policy(Session *s, const char *mode, unsigned long policy, int native_long_form,
                                      int voice_hooks, int native_voice)
@@ -35,8 +66,7 @@ static void set_category_mode_policy(Session *s, const char *mode, unsigned long
     int mapped = 0;
     if (voice_hooks) {
         mapped = zizhan_audio_map_voice_chat(mode, native_voice != 0);
-        s->receiver_active = zizhan_audio_mode_is_voice_chat(mode);
-        s->kernel_cmd = zizhan_audio_receiver_cmd_for_mode(mode);
+        (void)prepare(s, mode);
         effective_mode = mapped ? ZIZHAN_AUDIO_MODE_DEFAULT : mode;
     }
     s->actual_policy = effective;
@@ -46,14 +76,23 @@ static void set_category_mode_policy(Session *s, const char *mode, unsigned long
     s->set_calls++;
 }
 
-static void set_mode(Session *s, const char *mode, int native_voice)
+/* setter_ok = what the real AVAudioSession setter returned. */
+static void set_mode_result(Session *s, const char *mode, int native_voice, int setter_ok)
 {
     const int mapped = zizhan_audio_map_voice_chat(mode, native_voice != 0);
-    s->receiver_active = zizhan_audio_mode_is_voice_chat(mode);
-    s->kernel_cmd = zizhan_audio_receiver_cmd_for_mode(mode);
+    const int was = prepare(s, mode);
+    if (!setter_ok) {
+        undo(s, mode, was);
+        return;
+    }
     s->actual_mode = mapped ? ZIZHAN_AUDIO_MODE_DEFAULT : mode;
     s->voice_mapped = mapped;
     s->set_calls++;
+}
+
+static void set_mode(Session *s, const char *mode, int native_voice)
+{
+    set_mode_result(s, mode, native_voice, 1);
 }
 
 /* AVFAudio forwarding a convenience setter (setCategory:error:) to the full setter with the mode its
@@ -66,7 +105,7 @@ static void nested_forward(Session *s, const char *getter_mode, int native_voice
 
 static void override_port(Session *s, unsigned long port)
 {
-    s->kernel_cmd = zizhan_audio_receiver_cmd_for_port(s->receiver_active != 0, port);
+    kernel_write(zizhan_audio_receiver_cmd_for_port(s->receiver_active != 0, port));
 }
 
 static unsigned long reported_policy(const Session *s)
@@ -125,13 +164,14 @@ static void check_webkit_sequence(void)
     Session s;
     memset(&s, 0, sizeof s);
     s.actual_mode = ZIZHAN_AUDIO_MODE_DEFAULT;
+    g_kernel_cmd = 0;
     for (int update = 0; update < 6; ++update) {
         webkit_update(&s, ZIZHAN_ROUTE_SHARING_LONG_FORM_AUDIO, 0);
         assert(s.actual_policy == ZIZHAN_ROUTE_SHARING_DEFAULT);       /* startable route */
         assert(reported_policy(&s) == ZIZHAN_ROUTE_SHARING_LONG_FORM_AUDIO);
     }
     assert(s.set_calls == 1u);                                            /* no reconfiguration churn */
-    assert(s.kernel_cmd == 0);                                            /* GPU process never arms the receiver */
+    assert(g_kernel_cmd == 0);                                            /* GPU process never arms the receiver */
     /* Playback stops: WebKit falls back to Ambient/Default policy. */
     webkit_update(&s, ZIZHAN_ROUTE_SHARING_DEFAULT, 0);
     assert(s.set_calls == 2u && s.actual_policy == ZIZHAN_ROUTE_SHARING_DEFAULT && reported_policy(&s) == 0ul);
@@ -155,34 +195,34 @@ static void check_earpiece_sequence(void)
     memset(&s, 0, sizeof s);
     s.actual_mode = ZIZHAN_AUDIO_MODE_DEFAULT;
     set_mode(&s, ZIZHAN_AUDIO_MODE_VOICE_CHAT, 0);
-    assert(s.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);              /* armed before the queue starts */
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);              /* armed before the queue starts */
     assert(strcmp(s.actual_mode, ZIZHAN_AUDIO_MODE_DEFAULT) == 0);       /* the startable session mode */
     assert(strcmp(reported_mode(&s), ZIZHAN_AUDIO_MODE_VOICE_CHAT) == 0);
     override_port(&s, 0ul);                                              /* AVAudioSessionPortOverrideNone */
-    assert(s.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
     override_port(&s, ZIZHAN_AUDIO_PORT_OVERRIDE_SPEAKER);              /* Speaker wins even in VoiceChat */
-    assert(s.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
     override_port(&s, 0ul);
-    assert(s.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
 
     /* The app re-sets its category (setCategory:error:) mid-call: the forwarded full-setter call carries
      * the reported VoiceChat; the session stays at Default and the receiver stays armed. */
     override_port(&s, 0ul);
     nested_forward(&s, reported_mode(&s), 0);
     assert(strcmp(s.actual_mode, ZIZHAN_AUDIO_MODE_DEFAULT) == 0 && s.voice_mapped && s.receiver_active);
-    assert(s.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
     assert(strcmp(reported_mode(&s), ZIZHAN_AUDIO_MODE_VOICE_CHAT) == 0);
 
     /* 22:52:02 speaker tap: Default mode + Speaker override -> stereo, nothing mapped. */
     set_mode(&s, ZIZHAN_AUDIO_MODE_DEFAULT, 0);
-    assert(s.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER && !s.voice_mapped && !s.receiver_active);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER && !s.voice_mapped && !s.receiver_active);
     assert(strcmp(reported_mode(&s), ZIZHAN_AUDIO_MODE_DEFAULT) == 0);
     override_port(&s, 0ul);
-    assert(s.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
 
     /* 22:52:05 earpiece again: same result as the cold tap (no dependence on a running session). */
     set_mode(&s, ZIZHAN_AUDIO_MODE_VOICE_CHAT, 0);
-    assert(s.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER && s.voice_mapped);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER && s.voice_mapped);
     assert(strcmp(s.actual_mode, ZIZHAN_AUDIO_MODE_DEFAULT) == 0);
 
     /* setCategory:mode:routeSharingPolicy:options:error: from an app takes both decisions. */
@@ -190,14 +230,81 @@ static void check_earpiece_sequence(void)
     memset(&app, 0, sizeof app);
     set_category_mode_policy(&app, ZIZHAN_AUDIO_MODE_VOICE_CHAT, ZIZHAN_ROUTE_SHARING_LONG_FORM_VIDEO, 0, 1, 0);
     assert(app.actual_policy == ZIZHAN_ROUTE_SHARING_DEFAULT && reported_policy(&app) == ZIZHAN_ROUTE_SHARING_LONG_FORM_VIDEO);
-    assert(app.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER && strcmp(reported_mode(&app), ZIZHAN_AUDIO_MODE_VOICE_CHAT) == 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER && strcmp(reported_mode(&app), ZIZHAN_AUDIO_MODE_VOICE_CHAT) == 0);
 
     /* Opt-out: VoiceChat reaches AVAudioSession; the kernel receiver is still armed. */
     Session native;
     memset(&native, 0, sizeof native);
     set_mode(&native, ZIZHAN_AUDIO_MODE_VOICE_CHAT, 1);
     assert(strcmp(native.actual_mode, ZIZHAN_AUDIO_MODE_VOICE_CHAT) == 0 && !native.voice_mapped);
-    assert(native.kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+}
+
+static void check_gate_a_receiver(void)
+{
+    /* Transitions: entering VoiceChat arms, leaving it disarms, a non-owner writes nothing. */
+    assert(zizhan_audio_receiver_transition(false, true) == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+    assert(zizhan_audio_receiver_transition(true, true) == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+    assert(zizhan_audio_receiver_transition(true, false) == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+    assert(zizhan_audio_receiver_transition(false, false) == 0);
+    assert(zizhan_audio_receiver_rollback(false, true) == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+    assert(zizhan_audio_receiver_rollback(true, false) == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+    assert(zizhan_audio_receiver_rollback(true, true) == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+    assert(zizhan_audio_receiver_rollback(false, false) == 0);
+    assert(zizhan_audio_receiver_cmd_for_port(false, ZIZHAN_AUDIO_PORT_OVERRIDE_SPEAKER) == 0);
+    assert(zizhan_audio_receiver_cmd_for_port(false, 0ul) == 0);
+
+    /* A refused setMode:VoiceChat undoes the receiver it armed: the route returns to the speaker and the
+     * process does not believe it owns the receiver (a later override None keeps the speaker). */
+    Session app;
+    memset(&app, 0, sizeof app);
+    app.actual_mode = ZIZHAN_AUDIO_MODE_DEFAULT;
+    g_kernel_cmd = ZIZHAN_CAM_CMD_AUDIO_SPEAKER;
+    set_mode_result(&app, ZIZHAN_AUDIO_MODE_VOICE_CHAT, 0, 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER && !app.receiver_active && app.set_calls == 0u);
+    assert(strcmp(app.actual_mode, ZIZHAN_AUDIO_MODE_DEFAULT) == 0);
+    override_port(&app, 0ul);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+
+    /* Inside a call, a refused switch to Default keeps the earpiece armed. */
+    set_mode(&app, ZIZHAN_AUDIO_MODE_VOICE_CHAT, 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER && app.receiver_active);
+    set_mode_result(&app, ZIZHAN_AUDIO_MODE_DEFAULT, 0, 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER && app.receiver_active);
+
+    /* An unrelated app (music player, game) sets Default, overrides to the speaker and re-sets Default
+     * while the first app is on the earpiece: the global route is left alone. */
+    Session other;
+    memset(&other, 0, sizeof other);
+    other.actual_mode = ZIZHAN_AUDIO_MODE_DEFAULT;
+    set_mode(&other, ZIZHAN_AUDIO_MODE_DEFAULT, 0);
+    override_port(&other, ZIZHAN_AUDIO_PORT_OVERRIDE_SPEAKER);
+    set_category_mode_policy(&other, ZIZHAN_AUDIO_MODE_DEFAULT, ZIZHAN_ROUTE_SHARING_LONG_FORM_AUDIO, 0, 1, 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+    /* The call ends: its owner returns the route to the speaker. */
+    set_mode(&app, ZIZHAN_AUDIO_MODE_DEFAULT, 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER && !app.receiver_active);
+}
+
+static void check_hook_plan(void)
+{
+    const unsigned all_app = ZIZHAN_AVAS_HOOK_RECEIVER | ZIZHAN_AVAS_HOOK_VOICE_MAP |
+                             ZIZHAN_AVAS_HOOK_ROUTE_SETTER | ZIZHAN_AVAS_HOOK_ROUTE_GETTER;
+    /* Defaults: app processes take everything, the WebKit GPU process only the route policy. */
+    assert(zizhan_audio_hook_plan(true, false, false) == all_app);
+    assert(zizhan_audio_hook_plan(false, false, false) == (ZIZHAN_AVAS_HOOK_ROUTE_SETTER | ZIZHAN_AVAS_HOOK_ROUTE_GETTER));
+    /* zizhan_longform_route=1: the GPU process gets no hook at all; an app keeps the full setter only for
+     * its VoiceChat mapping and never the route getter. */
+    assert(zizhan_audio_hook_plan(false, false, true) == 0u);
+    assert(zizhan_audio_hook_plan(false, true, true) == 0u);
+    assert(zizhan_audio_hook_plan(true, false, true) ==
+           (ZIZHAN_AVAS_HOOK_RECEIVER | ZIZHAN_AVAS_HOOK_VOICE_MAP | ZIZHAN_AVAS_HOOK_ROUTE_SETTER));
+    /* zizhan_voicechat_native=1: none of the four mapping hooks; the route hooks are unaffected. */
+    assert(zizhan_audio_hook_plan(true, true, false) ==
+           (ZIZHAN_AVAS_HOOK_RECEIVER | ZIZHAN_AVAS_HOOK_ROUTE_SETTER | ZIZHAN_AVAS_HOOK_ROUTE_GETTER));
+    assert(zizhan_audio_hook_plan(false, true, false) == (ZIZHAN_AVAS_HOOK_ROUTE_SETTER | ZIZHAN_AVAS_HOOK_ROUTE_GETTER));
+    /* Both opt-outs: exactly the pre-pack-A setMode/overrideOutputAudioPort pair. */
+    assert(zizhan_audio_hook_plan(true, true, true) == ZIZHAN_AVAS_HOOK_RECEIVER);
 }
 
 static void check_names(void)
@@ -223,7 +330,9 @@ int main(void)
     check_route_policy();
     check_webkit_sequence();
     check_earpiece_sequence();
+    check_gate_a_receiver();
+    check_hook_plan();
     check_names();
-    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, opt-outs");
+    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, opt-outs remove hooks");
     return 0;
 }

@@ -420,10 +420,11 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
             noise_cor = 18u;
         }
     }
-    const int32_t eff_black = (int32_t)black_level + (int32_t)noise_cor;
-
-    /* Floor span at 220 so dark-room scenes aren't over-boosted into snow; smooth dgain across frames. */
-    uint32_t span = ((int32_t)peak > eff_black + 220) ? (uint32_t)((int32_t)peak - eff_black) : 220u;
+    /* White point over the same black level the pixel path subtracts below (noise_cor only cores
+     * luminance after white balance, it does not shift the signal), so a peak quad maps to full scale.
+     * Floor span at 220 so dark-room scenes aren't over-boosted into snow; smooth dgain across frames. */
+    const int32_t span_black = (int32_t)black_level;
+    uint32_t span = ((int32_t)peak > span_black + 220) ? (uint32_t)((int32_t)peak - span_black) : 220u;
     if (span > 959u) {
         span = 959u;
     }

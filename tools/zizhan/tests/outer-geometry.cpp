@@ -126,6 +126,36 @@ static void test_blits_stay_inside_viewport() {
   CHECK(rows == kInnerH);
   CHECK(fb[size_t(kFullBottomRuleY) * kPanelW] == kSentinel);
   CHECK(fb[size_t(kFullPillY) * kPanelW + 100u] == kSentinel);
+
+  // Gate A: the clip follows the viewport bottom edge, not a fixed row count. A start row inside the
+  // viewport writes only down to that edge; a start row outside either viewport writes nothing.
+  CHECK(viewport_rows_from(kFullY0, kFullY0, kFullH) == kFullH);
+  CHECK(viewport_rows_from(kDesktopY0, kDesktopY0, kDesktopH) == kDesktopH);
+  CHECK(viewport_rows_from(kFullY0 - 1u, kFullY0, kFullH) == 0u);
+  CHECK(viewport_rows_from(kFullY0 + kFullH, kFullY0, kFullH) == 0u);
+  CHECK(viewport_rows_from(kFullY0 + kFullH - 1u, kFullY0, kFullH) == 1u);
+  CHECK(viewport_rows_from(0xffffffffu, kFullY0, kFullH) == 0u);
+  struct Shift { bool full; uint32_t y0; uint32_t vp_y0; uint32_t vp_h; };
+  const Shift shifts[] = {
+      {true, kFullY0 + 100u, kFullY0, kFullH},
+      {false, kDesktopY0 + 50u, kDesktopY0, kDesktopH},
+      {true, kFullBottomRuleY, kFullY0, kFullH},
+      {false, kLockPillY0, kDesktopY0, kDesktopH},
+      {true, kPanelH, kFullY0, kFullH},
+  };
+  for (const Shift &c : shifts) {
+    std::fill(fb.begin(), fb.end(), kSentinel);
+    rows = c.full ? blit_1to1_crop_bgra(reinterpret_cast<const uint8_t *>(src.data()), sw * 4u, sw, sh,
+                                        kFullDefaultCropX, dst, kPanelW * 4u, c.y0)
+                  : blit_2to1_bgra(reinterpret_cast<const uint8_t *>(src.data()), sw * 4u, sw, sh, dst,
+                                   kPanelW * 4u, c.y0);
+    const uint32_t end = c.vp_y0 + c.vp_h;
+    CHECK(rows == (c.y0 >= c.vp_y0 && c.y0 < end ? end - c.y0 : 0u));
+    for (uint32_t y = 0; y < kPanelH; ++y) {
+      const bool written = rows != 0u && y >= c.y0 && y < end;
+      CHECK((fb[size_t(y) * kPanelW + 7u] == kSentinel) == !written);
+    }
+  }
 }
 
 // F-07 root cause, as a measurable property: iOS lays SpringBoard out on a 1080x958 pt (2160x1916

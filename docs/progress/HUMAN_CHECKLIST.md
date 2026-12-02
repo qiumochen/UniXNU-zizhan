@@ -7,6 +7,7 @@
 2. Safari 播 B 站视频**有声**，音量键有效（F-03b）；klog 中出现 `ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU … route_policy=1->0` 和 `StartIO result=0`。
 3. 冷启兼容套件后**第一次**点“顶部听筒试音”就从听筒出声；再点双扬，恢复立体声（F-06）。
 4. 如果第 2 或第 3 项仍然无声，分别用 `zizhan_longform_route=1`、`zizhan_voicechat_native=1` 做 A/B 对照，并保留 klog。
+5. 如果 Safari 有声视频导致 `com.apple.WebKit.GPU` 崩溃或被沙盒拒绝，用 `zizhan_webkit_gpu_inject=0` 让它不再加载 UI 库（见 [12-03 Gate A 修复](2026-12-03-gate-a-fixes.md)）。Wi-Fi 入网后 DHCP 变慢或不上线时，用 `zizhan_wifi_notify_legacy=1` 对照旧的通知顺序，并保留 `wifi-net: dhcp link#` 日志。
 
 ## 2026-12-01 晚间：`VPU-04` 1080p 硬解在场体验与 `m3-hardened-build-1201`（`direct=0`）两步零写入 RAM 预演
 

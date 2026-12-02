@@ -170,6 +170,29 @@ class RenderJetsamTests(unittest.TestCase):
                              ["InactiveHardMemoryLimit"], 1024)
             self.assertIn("com.apple.InputUI", jp["Version4"]["Daemon"]["Override"])
 
+            # P2 (Gate A): both paths derive the angel set from the same helper.
+            self.assertEqual(zj.angel_labels(source), {"com.apple.MediaRemoteUI", "com.apple.ClockAngel"})
+            fresh = plistlib.loads(
+                (out / "overlay/System/Library/LaunchDaemons/com.apple.jetsamproperties.J171.plist").read_bytes())
+            # An overlay whose jetsam file was not produced by jobs() (stock content) must still be brought
+            # to exactly the jobs() policy, including angels absent from the stock Angel section (ClockAngel).
+            stock_overlay = base / "stock-overlay"
+            (stock_overlay / "LaunchDaemons").mkdir(parents=True)
+            (stock_overlay / "LaunchDaemons/com.apple.jetsamproperties.J171.plist").write_bytes(
+                plistlib.dumps(stock_like(), fmt=plistlib.FMT_BINARY))
+            for labels, expect_clock in (((), False), (zj.angel_labels(source), True)):
+                for old in target.glob("*.plist"):
+                    old.unlink()
+                build.sync_refreshed_launchdaemons(
+                    target, mounted / "System/Library/xpc/launchd.plist",
+                    stock_overlay / "LaunchDaemons", out / "overlay/System/Library/xpc/launchd.plist",
+                    set_root_owner=False, angel_labels=labels)
+                refreshed = plistlib.loads((target / "com.apple.jetsamproperties.J171.plist").read_bytes())
+                daemon = refreshed["Version4"]["Daemon"]["Override"]
+                self.assertEqual("com.apple.ClockAngel" in daemon, expect_clock)
+                if expect_clock:
+                    self.assertEqual(refreshed, fresh)
+
 
 if __name__ == "__main__":
     unittest.main()

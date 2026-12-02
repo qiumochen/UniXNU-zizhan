@@ -540,14 +540,7 @@ def jobs(root, cryptex, overlay, out, app_cryptex=None, service_policy=None):
     # Launch angels are loaded from LaunchDaemons below, so launchd applies Daemon Jetsam policy
     # to them (12-02: MediaRemoteUI and InputUI killed at the Daemon Global 6 MB). Their labels
     # get their own Angel policy mirrored into the Daemon section (zizhan_jetsam18.apply).
-    angel_labels = set()
-    for f in sorted((root / 'System/Library/LaunchAngels').glob('*.plist')):
-        try:
-            angel = plistlib.loads(f.read_bytes().lstrip())
-        except Exception:
-            continue
-        if isinstance(angel, dict):
-            angel_labels.add(angel.get('Label', f.stem))
+    angel_labels = zizhan_jetsam18.angel_labels(root)
     for folder in ('LaunchDaemons', 'LaunchAngels'):
         for f in sorted((root / 'System/Library' / folder).glob('*.plist')):
             job = plistlib.loads(f.read_bytes().lstrip())
@@ -1466,8 +1459,12 @@ def stage_jobs(a):
     print(json.dumps(counts, indent=2))
 
 
-def sync_refreshed_launchdaemons(target, cache_target, overlay_daemons, overlay_cache, *, set_root_owner=True):
-    """Replace stock LaunchDaemons and launchd cache while preserving org.unixnu.zizhan.* jobs and Jetsam overrides."""
+def sync_refreshed_launchdaemons(target, cache_target, overlay_daemons, overlay_cache, *, set_root_owner=True,
+                                 angel_labels=()):
+    """Replace stock LaunchDaemons and launchd cache while preserving org.unixnu.zizhan.* jobs and Jetsam overrides.
+
+    angel_labels must be the same set jobs() used (zizhan_jetsam18.angel_labels(os_root)), so the
+    refreshed Jetsam policy mirrors every launch angel into the Daemon section exactly like a fresh build."""
     preserved_jobs = {}
     preserved_jetsam = {}
     for existing in sorted(target.glob('*.plist')):
@@ -1510,7 +1507,7 @@ def sync_refreshed_launchdaemons(target, cache_target, overlay_daemons, overlay_
             ov.setdefault('org.unixnu.zizhan.wifi-service', dict(WIFI_SERVICE_JETSAM_OVERRIDE))
             for k, v in preserved_jetsam.items():
                 ov[k] = dict(v)
-        zizhan_jetsam18.apply(jp)
+        zizhan_jetsam18.apply(jp, angel_labels)
         put_plist(jp_file, jp)
         if set_root_owner:
             os.chown(jp_file, 0, 0)
@@ -1578,6 +1575,7 @@ def refresh_jobs(a):
             out / 'overlay/System/Library/LaunchDaemons',
             out / 'overlay/System/Library/xpc/launchd.plist',
             set_root_owner=True,
+            angel_labels=zizhan_jetsam18.angel_labels(a.os_root),
         )
         original = root / 'pong/stock-config/launchd.original'
         if not original.exists():

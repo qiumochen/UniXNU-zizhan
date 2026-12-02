@@ -46,7 +46,7 @@ int main(void)
      * the data link turns on; KEV_DL_LINK_ON is the last step. Open networks skip RSN. A failed
      * join never turns the link on. */
     enum pong_wifi_assoc_step steps[PONG_WIFI_ASSOC_STEPS_MAX];
-    unsigned n = pong_wifi_assoc_sequence(true, true, steps);
+    unsigned n = pong_wifi_assoc_sequence(true, true, false, steps);
     const enum pong_wifi_assoc_step keyed[] = {
         PONG_WIFI_STEP_ASSOC_DONE, PONG_WIFI_STEP_SSID_CHANGED, PONG_WIFI_STEP_BSSID_CHANGED,
         PONG_WIFI_STEP_LINK_CHANGED, PONG_WIFI_STEP_RSN_DONE, PONG_WIFI_STEP_LINK_ON
@@ -55,14 +55,46 @@ int main(void)
     for (unsigned i = 0; i < n; ++i) {
         assert(steps[i] == keyed[i]);
     }
-    n = pong_wifi_assoc_sequence(true, false, steps);
+    n = pong_wifi_assoc_sequence(true, false, false, steps);
     assert(n == 5 && steps[3] == PONG_WIFI_STEP_LINK_CHANGED && steps[4] == PONG_WIFI_STEP_LINK_ON);
     for (unsigned i = 0; i < n; ++i) {
         assert(steps[i] != PONG_WIFI_STEP_RSN_DONE);
     }
-    n = pong_wifi_assoc_sequence(false, true, steps);
+    n = pong_wifi_assoc_sequence(false, true, false, steps);
     assert(n == 1 && steps[0] == PONG_WIFI_STEP_ASSOC_DONE);
+    /* zizhan_wifi_notify_legacy=1: the pre-F-02 order, KEV_DL_LINK_ON first, then the same events. */
+    n = pong_wifi_assoc_sequence(true, true, true, steps);
+    const enum pong_wifi_assoc_step legacy_keyed[] = {
+        PONG_WIFI_STEP_LINK_ON, PONG_WIFI_STEP_ASSOC_DONE, PONG_WIFI_STEP_SSID_CHANGED,
+        PONG_WIFI_STEP_BSSID_CHANGED, PONG_WIFI_STEP_LINK_CHANGED, PONG_WIFI_STEP_RSN_DONE
+    };
+    assert(n == sizeof(legacy_keyed) / sizeof(legacy_keyed[0]));
+    for (unsigned i = 0; i < n; ++i) {
+        assert(steps[i] == legacy_keyed[i]);
+    }
+    n = pong_wifi_assoc_sequence(true, false, true, steps);
+    assert(n == 5 && steps[0] == PONG_WIFI_STEP_LINK_ON && steps[1] == PONG_WIFI_STEP_ASSOC_DONE &&
+           steps[4] == PONG_WIFI_STEP_LINK_CHANGED);
+    n = pong_wifi_assoc_sequence(false, true, true, steps);
+    assert(n == 1 && steps[0] == PONG_WIFI_STEP_ASSOC_DONE);
+    /* Both orders deliver the same set of events; only LINK_ON moves. */
+    for (int ok = 0; ok < 2; ++ok) {
+        for (int key = 0; key < 2; ++key) {
+            enum pong_wifi_assoc_step a[PONG_WIFI_ASSOC_STEPS_MAX], b[PONG_WIFI_ASSOC_STEPS_MAX];
+            const unsigned na = pong_wifi_assoc_sequence(ok != 0, key != 0, false, a);
+            const unsigned nb = pong_wifi_assoc_sequence(ok != 0, key != 0, true, b);
+            assert(na == nb);
+            unsigned seen_a = 0, seen_b = 0;
+            for (unsigned i = 0; i < na; ++i) {
+                seen_a |= 1u << a[i];
+                seen_b |= 1u << b[i];
+            }
+            assert(seen_a == seen_b);
+            assert(!ok || (a[na - 1] == PONG_WIFI_STEP_LINK_ON && b[0] == PONG_WIFI_STEP_LINK_ON));
+        }
+    }
     puts("PASS: notification FIFO preserves link edges, bounds occupancy and removes stale completions on failure");
     puts("PASS: join delivery publishes SSID/BSSID/RSN before KEV_DL_LINK_ON, failures never link on");
+    puts("PASS: zizhan_wifi_notify_legacy=1 restores link-on first with the same event set");
     return 0;
 }

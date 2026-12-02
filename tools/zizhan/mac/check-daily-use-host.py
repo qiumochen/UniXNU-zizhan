@@ -31,6 +31,8 @@ def main():
         "zizhan-gpu-windows.py",
         "zizhan-jetsam-render.py",
         "zizhan-audio-session18.py",
+        # Gate A: zizhan_webkit_gpu_inject=0 runtime switch for the WebKit GPU injection.
+        "zizhan-inject18.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

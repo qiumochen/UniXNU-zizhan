@@ -648,6 +648,15 @@ inline uint32_t scale_bgra_q8(uint32_t c, uint32_t scale_q8) {
   return 0xff000000u | rb | g;
 }
 
+/* Rows a blit starting at panel row dst_y0 may write inside its viewport [vp_y0, vp_y0 + vp_h):
+ * up to the viewport's bottom edge, 0 when dst_y0 is outside it. Both blits clip with this, so the
+ * rules and pills below a viewport are never overdrawn whatever the source height or start row. */
+inline constexpr uint32_t viewport_rows_from(uint32_t dst_y0, uint32_t vp_y0, uint32_t vp_h) {
+  return (dst_y0 < vp_y0 || dst_y0 - vp_y0 >= vp_h) ? 0u : vp_y0 + vp_h - dst_y0;
+}
+static_assert(uint32_t(kDesktopY0) + uint32_t(kDesktopH) <= uint32_t(kPanelH), "2:1 viewport leaves the panel");
+static_assert(uint32_t(kFullY0) + uint32_t(kFullH) <= uint32_t(kPanelH), "1:1 viewport leaves the panel");
+
 /* 2:1 SWAR box-filtered downscale of a 2160x1916 BGRA8 frame into a 1080x958 region on the 1080x2520 cover FB. */
 inline unsigned blit_2to1_bgra(const uint8_t *src, uint32_t src_stride, uint32_t src_w, uint32_t src_h,
                                volatile uint8_t *dst_fb, uint32_t dst_stride, uint32_t dst_y0,
@@ -660,15 +669,13 @@ inline unsigned blit_2to1_bgra(const uint8_t *src, uint32_t src_stride, uint32_t
   if (out_w > kPanelW) {
     out_w = kPanelW;
   }
-  if (dst_y0 >= kPanelH) {
+  /* F-07: stay inside the 1080x958 viewport kDesktopY0..kDesktopY0+kDesktopH (lock pills below it). */
+  const uint32_t room = viewport_rows_from(dst_y0, kDesktopY0, kDesktopH);
+  if (room == 0u) {
     return 0;
   }
-  if (out_h > kPanelH - dst_y0) {
-    out_h = kPanelH - dst_y0;
-  }
-  /* F-07: never write past the 1080x958 viewport (separator at 1741, pills at 1900+). */
-  if (out_h > kDesktopH) {
-    out_h = kDesktopH;
+  if (out_h > room) {
+    out_h = room;
   }
   const bool dim = scale_q8 < 256u;
   for (uint32_t y = 0; y < out_h; ++y) {
@@ -711,18 +718,16 @@ inline unsigned blit_1to1_crop_bgra(const uint8_t *src, uint32_t src_stride, uin
   if (!src || !dst_fb || src_w < kPanelW || src_h < 1u || src_stride < src_w * 4u || dst_stride < kPanelW * 4u) {
     return 0;
   }
-  if (dst_y0 >= kPanelH) {
+  /* F-07: a source taller than 1916 rows (rotation transition, other scanout mode) must not overdraw
+   * the bottom rule and the 5-pill bar below the 1080x1916 viewport kFullY0..kFullY0+kFullH. */
+  const uint32_t room = viewport_rows_from(dst_y0, kFullY0, kFullH);
+  if (room == 0u) {
     return 0;
   }
   const uint32_t x0 = (crop_x0 + kPanelW <= src_w) ? crop_x0 : ((src_w - kPanelW) / 2u);
   uint32_t out_h = src_h;
-  if (out_h > kPanelH - dst_y0) {
-    out_h = kPanelH - dst_y0;
-  }
-  /* F-07: a source taller than 1916 rows (rotation transition, other scanout mode) must not
-   * overdraw the bottom rule and the 5-pill bar below the 1080x1916 viewport. */
-  if (out_h > kFullH) {
-    out_h = kFullH;
+  if (out_h > room) {
+    out_h = room;
   }
   const bool dim = scale_q8 < 256u;
   for (uint32_t y = 0; y < out_h; ++y) {

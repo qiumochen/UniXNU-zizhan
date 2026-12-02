@@ -28,37 +28,73 @@ def section(text: str, start: str, end: str) -> str:
 def check_ui_compat() -> None:
     ui = read("userland/ui_compat18.c")
     assert '#include "zizhan-audio-session18.h"' in ui
-    # WebKit GPU process: early, minimal branch before any other per-process policy.
+    # WebKit GPU process: early, minimal branch before any other per-process policy; the injection switch and
+    # an empty plan (zizhan_longform_route=1) return before anything is installed.
     ctor = section(ui, "__attribute__((constructor)) static void pong_ui18_start(void)", "if(!strcmp(name,\"weatherd\"))")
-    gpu = section(ctor, "if(zizhan_audio_is_webkit_gpu_process(name))", "return;")
-    assert "zizhan_audio_session_policy(false);" in gpu
+    gpu = section(ctor, "if(zizhan_audio_is_webkit_gpu_process(name))", "\n    }\n")
+    assert gpu.index('if(boot_option("zizhan_webkit_gpu_inject=0") || !zizhan_audio_session_plan(false)) {') < \
+        gpu.index("if(!zizhan_audio_session_policy(false)) {")
     assert "_dyld_register_func_for_add_image(zizhan_webkit_gpu_audio_image);" in gpu
     for forbidden in ("dup2", "zizhan_app_sandbox_compat_policy", "zizhan_cllocation", "zizhan_avcapture", "sysctlbyname"):
         assert forbidden not in gpu, forbidden
-    # Installer: route-sharing setter + getter always; VoiceChat set only for app processes.
-    install = section(ui, "static void zizhan_audio_session_policy(bool voice) {", "static void zizhan_webkit_gpu_audio_image")
-    voice = section(install, "if (voice) {", "\n    }\n")
-    for selector in ("setMode:error:", "overrideOutputAudioPort:error:", "setCategory:mode:options:error:", '"mode"',
-                     '"setCategory:error:"', '"setCategory:withOptions:error:"'):
-        assert selector in voice, selector
-    tail = install[install.index("\n    }\n", install.index("if (voice) {")):]
-    assert "setCategory:mode:routeSharingPolicy:options:error:" in tail and '"routeSharingPolicy"' in tail
+    # Installer: each hook group only when zizhan_audio_hook_plan asks for it (opt-outs install nothing).
+    install = section(ui, "static bool zizhan_audio_session_policy(bool app_process) {", "static void zizhan_webkit_gpu_audio_image")
+    assert install.count("method_setImplementation") == 0, "all replacements go through zizhan_avas_hook"
+    hook = section(ui, "static bool zizhan_avas_hook(", "static bool zizhan_audio_session_policy(")
+    assert hook.count("method_setImplementation") == 1
+    plan_fn = section(ui, "static unsigned zizhan_audio_session_plan(bool app_process) {", "static bool zizhan_avas_hook(")
+    assert 'boot_option("zizhan_voicechat_native=1")' in plan_fn and 'boot_option("zizhan_longform_route=1")' in plan_fn
+    groups = {
+        "ZIZHAN_AVAS_HOOK_RECEIVER": ('"setMode:error:"', '"overrideOutputAudioPort:error:"'),
+        "ZIZHAN_AVAS_HOOK_VOICE_MAP": ('"setCategory:mode:options:error:"', '"mode"', '"setCategory:error:"',
+                                       '"setCategory:withOptions:error:"'),
+        "ZIZHAN_AVAS_HOOK_ROUTE_SETTER": ('"setCategory:mode:routeSharingPolicy:options:error:"',),
+        "ZIZHAN_AVAS_HOOK_ROUTE_GETTER": ('"routeSharingPolicy"',),
+    }
+    for flag, selectors in groups.items():
+        start = install.rindex(f"if (plan & {flag}) {{")  # the hook block (VOICE_MAP also has an earlier flag store)
+        block = install[start:install.index("\n    }\n", start)]
+        for selector in selectors:
+            assert selector in block, (flag, selector)
+            assert install.count(selector) == 1, selector
+    assert install.index("ZIZHAN_AVAS_HOOK_VOICE_MAP) {\n        /* Set before") < install.index("if (plan & ZIZHAN_AVAS_HOOK_RECEIVER)")
+    assert "if (!plan) {" in install and "atomic_load(&gAudioHooksComplete)" in install
     assert "pthread_mutex_lock(&gAudioSessionInstallLock);" in install and "pthread_mutex_unlock(&gAudioSessionInstallLock);" in install
     # App processes install through the existing app-compat policy (no duplicate old hook block).
     compat = section(ui, "static void zizhan_app_sandbox_compat_policy(void) {", "static void zizhan_app_sandbox_image")
-    assert "zizhan_audio_session_policy(true);" in compat
+    assert "(void)zizhan_audio_session_policy(true);" in compat
     assert compat.count("setMode:error:") == 0, "old inline setMode hook must be gone"
     # Kernel receiver arming happens before the real setter (StartIO reads it when it arms the amps).
-    prep = section(ui, "static id zizhan_avas_prepare_mode(", "static BOOL zizhan_avas_set_mode(")
-    assert prep.index("zizhan_cam_ctl_write(zizhan_audio_receiver_cmd_for_mode(m))") < prep.index("return *mapped")
+    prep = section(ui, "static id zizhan_avas_prepare_mode(", "static void zizhan_avas_undo_mode(")
+    assert "*was = atomic_exchange(&gVoiceChatModeActive, now);" in prep
+    assert prep.index("zizhan_audio_receiver_transition(*was, now)") < prep.index("zizhan_cam_ctl_write(cmd)") < \
+        prep.index("return *mapped")
+    # Gate A: the receiver state is atomic, a refused setter undoes its kernel change (only if no newer one).
+    assert "static _Atomic bool gVoiceChatModeActive;" in ui
+    assert "gVoiceChatModeActive =" not in ui, "plain stores to the shared receiver state"
+    undo = section(ui, "static void zizhan_avas_undo_mode(", "static id zizhan_avas_nested_mode(")
+    assert "atomic_compare_exchange_strong(&gVoiceChatModeActive, &expected, was)" in undo
+    assert undo.index("atomic_compare_exchange_strong") < undo.index("zizhan_audio_receiver_rollback(was, now)")
     setmode = section(ui, "static BOOL zizhan_avas_set_mode(", "static BOOL zizhan_avas_override_port(")
     assert setmode.index("zizhan_avas_prepare_mode(") < setmode.index("gOrigAudioSetMode)(self, _cmd, effective, err)")
     port = section(ui, "static BOOL zizhan_avas_override_port(", "static BOOL zizhan_avas_set_category_mode_options(")
-    assert "zizhan_audio_receiver_cmd_for_port(gVoiceChatModeActive, port)" in port
+    assert "zizhan_audio_receiver_cmd_for_port(atomic_load(&gVoiceChatModeActive), port)" in port
+    assert "if (ok && !gAudioHookDepth) {" in port, "a refused override leaves the kernel route alone"
+    for start, end, guard in (
+            ("static BOOL zizhan_avas_set_mode(", "static BOOL zizhan_avas_override_port(", "if (!ok) {"),
+            ("static BOOL zizhan_avas_set_category_mode_options(", "static BOOL zizhan_avas_set_category_mode_policy(",
+             "if (!ok) {"),
+            ("static BOOL zizhan_avas_set_category_mode_policy(", "static unsigned long zizhan_avas_route_policy(",
+             "if (voice_hooks && !ok) {")):
+        body = section(ui, start, end)
+        rollback = section(body, guard, "\n    }\n")
+        assert "zizhan_avas_undo_mode(m, was);" in rollback, start
+        assert body.index("gAudioHookDepth--;") < body.index(guard), start
     policy = section(ui, "static BOOL zizhan_avas_set_category_mode_policy(", "static unsigned long zizhan_avas_route_policy(")
     assert 'zizhan_audio_effective_route_policy(policy, boot_option("zizhan_longform_route=1"))' in policy
     assert "effective_mode, effective_policy, options, err" in policy
-    assert "if (gAudioSessionVoiceHooks) {" in policy, "GPU process must not arm the kernel receiver"
+    assert "const bool voice_hooks = atomic_load(&gAudioSessionVoiceHooks);" in policy and "if (voice_hooks) {" in policy, \
+        "GPU process must not arm the kernel receiver"
     assert 'boot_option("zizhan_voicechat_native=1")' in ui
     # Reentrancy: AVFAudio's convenience setters forward to the full setter; only the outermost hooked call
     # decides, nested calls keep the session at Default without touching the kernel route.

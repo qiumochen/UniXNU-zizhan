@@ -29,7 +29,7 @@ class IpaInstall18Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="zizhan-ipa-test-") as td:
             exe = Path(td) / "ipa-install18"
             subprocess.run(
-                [cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                [cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Werror=misleading-indentation",
                  "-fsanitize=address,undefined", str(src), "-o", str(exe)],
                 check=True,
             )
@@ -166,6 +166,138 @@ int main(int argc, char **argv) {{
                 timeout=30,
             )
             subprocess.run([str(bin_p), str(stage_p)], check=True, timeout=15)
+
+    def test_d2_07_uninstall_ls_guard_and_iconstate_fsync_macos(self):
+        if sys.platform != "darwin" or not shutil.which("xcrun"):
+            return
+        inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
+        # Verify uninstallBundleID: guards _LSPrivateRebuild... with zizhan_ipa_uninstall_needs_ls_rebuild
+        uninst_slice = inst_m[inst_m.index("- (void)uninstallBundleID:"):inst_m.index("- (BOOL)installIpaAtPath:")]
+        self.assertIn("zizhan_ipa_uninstall_needs_ls_rebuild(miDone ? 1 : 0, ws != nil ? 1 : 0)", uninst_slice)
+
+        fn_fsync = extract_c_func(inst_m, "static void fsync_file_and_parent_dir(")
+        fn_rewrite = extract_c_func(inst_m, "static BOOL rewrite_springboard_icon_state_paths(")
+
+        objc_src = f"""
+#import <Foundation/Foundation.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <assert.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "zizhan-ipa-install18.h"
+
+{fn_fsync}
+{fn_rewrite}
+
+@interface MockLSWorkspace : NSObject
+@property (nonatomic, assign) int rebuildCalls;
+@property (nonatomic, assign) int uninstallCalls;
+@end
+
+@implementation MockLSWorkspace
+- (BOOL)uninstallApplication:(NSString *)bid withOptions:(NSDictionary *)opts {{
+    (void)bid; (void)opts;
+    self.uninstallCalls += 1;
+    return YES;
+}}
+- (BOOL)_LSPrivateRebuildApplicationDatabasesForSystemApps:(BOOL)sys internal:(BOOL)intl user:(BOOL)usr {{
+    (void)sys; (void)intl; (void)usr;
+    self.rebuildCalls += 1;
+    return YES;
+}}
+@end
+
+static void run_uninstall_tail(BOOL miDone, id ws, NSString *bid) {{
+    if (!miDone && ws) {{
+        SEL sUninst = sel_registerName("uninstallApplication:withOptions:");
+        if ([ws respondsToSelector:sUninst]) {{
+            ((BOOL(*)(id, SEL, id, id))objc_msgSend)(ws, sUninst, bid, nil);
+        }}
+    }}
+    if (zizhan_ipa_uninstall_needs_ls_rebuild(miDone ? 1 : 0, ws != nil ? 1 : 0)) {{
+        SEL sRebuild = sel_registerName("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:");
+        if ([ws respondsToSelector:sRebuild]) {{
+            ((BOOL(*)(id, SEL, BOOL, BOOL, BOOL))objc_msgSend)(ws, sRebuild, NO, NO, YES);
+        }}
+    }}
+}}
+
+int main(int argc, char **argv) {{
+    @autoreleasepool {{
+        assert(argc == 2);
+        NSString *root = [NSString stringWithUTF8String:argv[1]];
+        NSArray<NSString *> *targets = @[@"com.zizhan.installer", @"com.zizhan.demoapp", @"com.zizhan.compatsuite"];
+
+        /* 1. miDone=YES -> 0 LS rebuild calls; miDone=NO -> 1 LS rebuild call */
+        MockLSWorkspace *ws = [[MockLSWorkspace alloc] init];
+        run_uninstall_tail(YES, ws, @"com.example.a");
+        assert(ws.uninstallCalls == 0 && ws.rebuildCalls == 0);
+        run_uninstall_tail(NO, ws, @"com.example.b");
+        assert(ws.uninstallCalls == 1 && ws.rebuildCalls == 1);
+
+        /* 2. Missing IconState.plist -> clean SKIP returning NO */
+        NSString *missingPath = [root stringByAppendingPathComponent:@"MissingIconState.plist"];
+        assert(rewrite_springboard_icon_state_paths(@[missingPath], targets, NO) == NO);
+
+        /* 3. Corrupt IconState.plist -> clean fallback returning NO */
+        NSString *corruptPath = [root stringByAppendingPathComponent:@"CorruptIconState.plist"];
+        [@"not-a-plist-binary" writeToFile:corruptPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        assert(rewrite_springboard_icon_state_paths(@[corruptPath], targets, NO) == NO);
+
+        /* 4. Valid IconState.plist with 1 widget + 16 icons -> pins 3 targets after widget & overflows 2 icons to Page 2 */
+        NSMutableArray *p0 = [NSMutableArray array];
+        [p0 addObject:@{{@"widgetIdentifier": @"com.apple.weather"}}];
+        for (int i = 0; i < 16; ++i) {{
+            [p0 addObject:[NSString stringWithFormat:@"com.stock.app%d", i]];
+        }}
+        NSDictionary *validDict = @{{@"iconLists": @[p0]}};
+        NSString *validPath = [root stringByAppendingPathComponent:@"IconState.plist"];
+        NSData *raw = [NSPropertyListSerialization dataWithPropertyList:validDict
+                                                                 format:NSPropertyListBinaryFormat_v1_0
+                                                                options:0 error:nil];
+        assert([raw writeToFile:validPath atomically:YES]);
+        assert(rewrite_springboard_icon_state_paths(@[validPath], targets, NO) == YES);
+
+        NSDictionary *after = [NSDictionary dictionaryWithContentsOfFile:validPath];
+        NSArray *lists = after[@"iconLists"];
+        assert(lists.count == 2);
+        NSArray *afterP0 = lists[0];
+        NSArray *afterP1 = lists[1];
+        assert(afterP0.count == 17);
+        assert([afterP0[1] isEqualToString:@"com.zizhan.installer"]);
+        assert([afterP0[2] isEqualToString:@"com.zizhan.demoapp"]);
+        assert([afterP0[3] isEqualToString:@"com.zizhan.compatsuite"]);
+        assert(afterP1.count == 3);
+    }}
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-d207-") as td:
+            td_p = Path(td)
+            src_m = td_p / "d207_test.m"
+            bin_p = td_p / "d207_test"
+            stage_p = td_p / "stage"
+            stage_p.mkdir()
+            src_m.write_text(objc_src, encoding="utf-8")
+            subprocess.run(
+                ["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+                 "-I" + str(REPO / "userland"), str(src_m), "-framework", "Foundation", "-o", str(bin_p)],
+                check=True,
+                timeout=30,
+            )
+            subprocess.run([str(bin_p), str(stage_p)], check=True, timeout=15)
+
+            # Also verify full ZizhanInstaller.m compiles cleanly against ARM64 iOS 18 SDK (-Werror)
+            sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+            subprocess.run(
+                ["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios18.0",
+                 "-isysroot", sdk, "-Os", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
+                 "-c", str(REPO / "userland/installer/ZizhanInstaller.m"), "-o", str(td_p / "ZizhanInstaller.o")],
+                check=True,
+                timeout=60,
+            )
 
 
 if __name__ == "__main__":

@@ -259,6 +259,16 @@ static void test_zip_relpath_and_upload_sanitizers(void) {
     assert(zizhan_ipa_sanitize_app_group_id(".", grp, sizeof(grp)) == 0);
     assert(zizhan_ipa_sanitize_app_group_id("..", grp, sizeof(grp)) == 0);
     assert(zizhan_ipa_sanitize_app_group_id("../Shared", grp, sizeof(grp)) == 0);
+
+    /* 4. D2-07: Uninstall LS rebuild gate & graceful SpringBoard SIGTERM->SIGKILL schedule */
+    assert(zizhan_ipa_uninstall_needs_ls_rebuild(1, 1) == 0); /* miDone=YES -> 0 redundant LS rebuilds */
+    assert(zizhan_ipa_uninstall_needs_ls_rebuild(0, 1) == 1); /* miDone=NO  -> 1 fallback LS rebuild */
+    assert(zizhan_ipa_uninstall_needs_ls_rebuild(0, 0) == 0); /* no workspace -> 0 */
+    assert(zizhan_ipa_sb_restart_signal_for_step(0u, 20u) == ZIZHAN_IPA_SB_RESTART_SIGTERM);
+    for (unsigned step = 1u; step < 20u; ++step) {
+        assert(zizhan_ipa_sb_restart_signal_for_step(step, 20u) == ZIZHAN_IPA_SB_RESTART_POLL);
+    }
+    assert(zizhan_ipa_sb_restart_signal_for_step(20u, 20u) == ZIZHAN_IPA_SB_RESTART_SIGKILL);
 }
 
 int main(void) {

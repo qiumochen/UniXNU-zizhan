@@ -29,7 +29,8 @@ if not cc:
 with tempfile.TemporaryDirectory(prefix="zizhan-battmgr-") as tmp:
     bin_path = Path(tmp) / "sheng-battmgr"
     subprocess.run([
-        cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+        cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Werror=misleading-indentation",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
         "-I" + str(ROOT / "drivers/PongPower"),
         str(ROOT / "drivers/PongPower/ShengBattmgr.c"),
         str(ROOT / "tools/zizhan/tests/sheng-battmgr.c"),

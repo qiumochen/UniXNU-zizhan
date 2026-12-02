@@ -21,10 +21,13 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
+#include "ZizhanBatteryPolicy.h"
 }
 
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
@@ -46,12 +49,23 @@ extern "C" {volatile int32_t native_charger_stats[16];}
 
 namespace {
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 64;
-// zizhan_batt_ms=<5000..60000>: a faster refresh for power measurement rounds (POWER-05); the default stays one minute.
+static ZizhanBatteryTempSlot gBatteryTempSlot;
+
+uint64_t monoSecNow() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000000ull;
+}
+
+// zizhan_batt_ms=<5000..60000>: a faster refresh for power measurement rounds (POWER-05); the default stays one minute
+// when unplugged/sleeping, and 15 s when USB-online and awake (DAILY-02 T-2).
 uint32_t refreshMs() {
     static uint32_t ms;
     if (!ms) {
         uint32_t v = kRefreshMs;
-        if (!PE_parse_boot_argn("zizhan_batt_ms", &v, sizeof v) || v < 5000 || v > kRefreshMs) { v = kRefreshMs; }
+        if (!PE_parse_boot_argn("zizhan_batt_ms", &v, sizeof v) || v < 5000 || v > kRefreshMs) {
+            v = kRefreshMs;
+        }
         ms = v;
     }
     return ms;
@@ -69,17 +83,21 @@ class AppleSmartBattery : public IOPMPowerSource {
     IOSimpleLock *ringLock = nullptr;
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
     uint32_t ringHead = 0, ringCount = 0;
-    volatile uint32_t channelUp = 0, channelChanged = 0, forceRefresh = 0;
-    bool wasUp = false, published = false, healthDiagLogged = false;
-    uint8_t boardGet = 1;
+    volatile uint32_t channelUp = 0, channelChanged = 0, forceRefresh = 0, pendingThermReq = 0, syncedThermState = 0;
+    bool wasUp = false, published = false, healthDiagLogged = false, usbOnline = false;
+    uint8_t boardGet = ShengBmBoardZizhan;
     int bootVoltageMv = 0;
     uint32_t refreshes = 0;
     ShengBattmgr bm;
     uint32_t sdpLimit = 0;
+    uint32_t fccLimitUa = 0;
     ShengAdspChannel *channel = nullptr;
 
     static void dspState(void *context, int up) {
         AppleSmartBattery *self = static_cast<AppleSmartBattery *>(context);
+        if (!up) {
+            zizhan_batt_temp_mark_adsp_down(&gBatteryTempSlot);
+        }
         __atomic_store_n(&self->channelUp, up ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&self->channelChanged, 1u, __ATOMIC_RELEASE);
         self->inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -206,6 +224,11 @@ class AppleSmartBattery : public IOPMPowerSource {
         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1 ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
+        usbOnline = s.external != 0;
+        if (__atomic_load_n(&channelUp, __ATOMIC_ACQUIRE) != 0u) {
+            zizhan_batt_temp_publish(&gBatteryTempSlot, s.temperature / 10, monoSecNow(), s.external, s.charging, s.temperature_valid);
+        }
+        refresh->setTimeoutMS(zizhan_batt_poll_interval_ms(refreshMs(), s.external, 1));
         recordRaw();
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
         if (!published) {
@@ -276,7 +299,14 @@ class AppleSmartBattery : public IOPMPowerSource {
         native_battery_stats[14] = (native_battery_stats[14] & 0xffff) | (int32_t)(bm.ignored << 16);
     }
     void handle(int result) {
-        if (result == BmCycleDone) publish();
+        if (result == BmCycleDone) {
+            publish();
+        }
+        if (bm.chg_therm_synced) {
+            __atomic_store_n(&syncedThermState, static_cast<uint32_t>(bm.chg_therm_applied) + 1u, __ATOMIC_RELEASE);
+        } else if (bm.chg_therm_tries >= 3u) {
+            __atomic_store_n(&syncedThermState, static_cast<uint32_t>(bm.chg_therm_wanted) + 1u, __ATOMIC_RELEASE);
+        }
         pump();
         counters();
     }
@@ -294,8 +324,28 @@ class AppleSmartBattery : public IOPMPowerSource {
                 self->pump();
                 self->refresh->setTimeoutMS(refreshMs());
             }
-            if (!up && self->wasUp) {self->setBatteryInstalled(false);self->setExternalConnected(false);self->setIsCharging(false);self->updateStatus();self->request->cancelTimeout(); sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit; self->bm.board_get = self->boardGet;}
+            if (!up && self->wasUp) {
+                zizhan_batt_temp_mark_adsp_down(&gBatteryTempSlot);
+                __atomic_store_n(&self->syncedThermState, 0u, __ATOMIC_RELEASE);
+                self->usbOnline = false;
+                self->setBatteryInstalled(false);
+                self->setExternalConnected(false);
+                self->setIsCharging(false);
+                self->updateStatus();
+                self->request->cancelTimeout();
+                sheng_battmgr_init(&self->bm);
+                self->bm.sdp_limit_ua = self->sdpLimit;
+                self->bm.board_get = self->boardGet;
+                (void)sheng_battmgr_set_fcc_limit_ua(&self->bm, self->fccLimitUa);
+            }
             self->wasUp = up;
+        }
+        const uint32_t thermReq = __atomic_exchange_n(&self->pendingThermReq, 0u, __ATOMIC_ACQ_REL);
+        if (thermReq != 0u && self->wasUp) {
+            const uint8_t wantedLvl = static_cast<uint8_t>((thermReq - 1u) & 0xffu);
+            if (sheng_battmgr_set_thermal_level(&self->bm, wantedLvl) == 0) {
+                self->pump();
+            }
         }
         const uint32_t forced = __atomic_exchange_n(&self->forceRefresh, 0u, __ATOMIC_ACQ_REL);
         if (forced && self->wasUp) {
@@ -329,19 +379,30 @@ class AppleSmartBattery : public IOPMPowerSource {
     }
     static void refreshAction(OSObject *owner, IOTimerEventSource *sender) {
         AppleSmartBattery *self = OSDynamicCast(AppleSmartBattery, owner);
-        if (!self || !self->wasUp) return;
+        if (!self || !self->wasUp) {
+            return;
+        }
         sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
-        sender->setTimeoutMS(refreshMs());
+        sender->setTimeoutMS(zizhan_batt_poll_interval_ms(refreshMs(), self->usbOnline ? 1 : 0, 1));
     }
 
 public:
     bool startBattery() {
         sheng_battmgr_init(&bm);
-        uint32_t ma = 0, bg = 1;
-        if (PE_parse_boot_argn("pong_usb_sdp_ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
-        (void)PE_parse_boot_argn("zizhan_batt_board", &bg, sizeof bg);
-        boardGet = bg ? 1 : 0;
+        uint32_t ma = 0, bg = ShengBmBoardZizhan, chgMa = 0;
+        if (PE_parse_boot_argn("pong_usb_sdp_ma", &ma, sizeof ma)) {
+            bm.sdp_limit_ua = zizhan_batt_clamp_current_ma_to_ua(ma);
+        }
+        if (PE_parse_boot_argn("zizhan_chg_ma", &chgMa, sizeof chgMa) && chgMa != 0u) {
+            fccLimitUa = zizhan_batt_clamp_current_ma_to_ua(chgMa);
+            (void)sheng_battmgr_set_fcc_limit_ua(&bm, fccLimitUa);
+        }
+        if (PE_parse_boot_argn("zizhan_batt_board", &bg, sizeof bg)) {
+            boardGet = (bg == 0u) ? ShengBmBoardOff : (bg == 1u ? ShengBmBoardSheng : ShengBmBoardZizhan);
+        } else {
+            boardGet = ShengBmBoardZizhan;
+        }
         bm.board_get = boardGet;
         sdpLimit = bm.sdp_limit_ua;
         loop = IOWorkLoop::workLoop();
@@ -360,8 +421,27 @@ public:
         return true;
     }
     int triggerImmediateRefresh(int slow) {
-        if (!inbox || !__atomic_load_n(&channelUp, __ATOMIC_ACQUIRE)) return -1;
+        if (!inbox || !__atomic_load_n(&channelUp, __ATOMIC_ACQUIRE)) {
+            return -1;
+        }
         __atomic_store_n(&forceRefresh, slow ? 2u : 1u, __ATOMIC_RELEASE);
+        inbox->interruptOccurred(nullptr, nullptr, 0);
+        return 0;
+    }
+    int requestThermalLevel(uint8_t level) {
+        if (zizhan_batt_write_guard(SHENG_BATTMGR_OP_BATTERY_SET, ZIZHAN_BM_PROP_CHG_CTRL_LIM, (int32_t)level) !=
+            ZIZHAN_BATT_WRITE_OK) {
+            return -1;
+        }
+        if (!inbox || !__atomic_load_n(&channelUp, __ATOMIC_ACQUIRE)) {
+            return -1;
+        }
+        const uint32_t targetState = static_cast<uint32_t>(level) + 1u;
+        if (__atomic_load_n(&syncedThermState, __ATOMIC_ACQUIRE) == targetState &&
+            __atomic_load_n(&pendingThermReq, __ATOMIC_ACQUIRE) == 0u) {
+            return 0;
+        }
+        __atomic_store_n(&pendingThermReq, targetState, __ATOMIC_RELEASE);
         inbox->interruptOccurred(nullptr, nullptr, 0);
         return 0;
     }
@@ -371,6 +451,18 @@ static AppleSmartBattery *gBatteryInstance;
 
 extern "C" int pong_battery_request_refresh(int slow) {
     return gBatteryInstance ? gBatteryInstance->triggerImmediateRefresh(slow) : -1;
+}
+
+extern "C" void pong_battery_note_adsp_down(void) {
+    zizhan_batt_temp_mark_adsp_down(&gBatteryTempSlot);
+}
+
+extern "C" int pong_battery_thermal_snapshot(ZizhanBatteryTempSnapshot *out) {
+    return zizhan_batt_temp_read(&gBatteryTempSlot, out) ? 0 : -1;
+}
+
+extern "C" int pong_battery_set_thermal_level(uint8_t level) {
+    return gBatteryInstance ? gBatteryInstance->requestThermalLevel(level) : -1;
 }
 
 extern "C" int pong_battery_gauge_snapshot(int32_t *charge_uah, int32_t *volt_mv, int32_t *curr_ma, uint32_t *cycles) {

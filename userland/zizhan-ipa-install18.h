@@ -683,6 +683,32 @@ static inline int zizhan_ipa_sanitize_app_group_id(const char *gid, char *safe, 
     return 1;
 }
 
+/* DAILY-02 (D2-07): Pure-C LaunchServices rebuild gate and SpringBoard graceful restart schedule.
+ * MIInstallerClient uninstall already synchronizes lsd & SpringBoard; only legacy fallback needs
+ * _LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:. */
+static inline int zizhan_ipa_uninstall_needs_ls_rebuild(int mi_done, int has_workspace) {
+    if (mi_done != 0 || has_workspace == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+enum {
+    ZIZHAN_IPA_SB_RESTART_POLL    = 0,
+    ZIZHAN_IPA_SB_RESTART_SIGTERM = 15,
+    ZIZHAN_IPA_SB_RESTART_SIGKILL = 9
+};
+
+static inline int zizhan_ipa_sb_restart_signal_for_step(unsigned step_100ms, unsigned max_term_steps) {
+    if (step_100ms == 0u) {
+        return ZIZHAN_IPA_SB_RESTART_SIGTERM;
+    }
+    if (step_100ms < max_term_steps) {
+        return ZIZHAN_IPA_SB_RESTART_POLL;
+    }
+    return ZIZHAN_IPA_SB_RESTART_SIGKILL;
+}
+
 #ifdef __cplusplus
 }
 #endif

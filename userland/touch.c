@@ -230,6 +230,14 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 	CFDictionarySetValue(properties, CFSTR("Product"), name);
 	CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
+	if (page == 1 && usage == 6) {
+		CFNumberRef ansi_country = number(33);
+		if (ansi_country != NULL) {
+			CFDictionarySetValue(properties, CFSTR("CountryCode"), ansi_country);
+			CFRelease(ansi_country);
+		}
+		CFDictionarySetValue(properties, CFSTR("StandardType"), zero);
+	}
 	if (display) {
 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
 	}

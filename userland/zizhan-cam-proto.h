@@ -126,24 +126,57 @@ static inline int zizhan_cam_ae_step(ZizhanCamAeState *ae, uint16_t measured_mea
     return changed;
 }
 
-/* Compute clamped Gray-World AWB red & blue gains (Q8, 256 = 1.0x) from Bayer channel means. */
-static inline void zizhan_cam_awb_gains(uint16_t mean_r, uint16_t mean_g, uint16_t mean_b,
-                                        uint16_t black_level, uint16_t *r_q8_out, uint16_t *b_q8_out) {
+/* F-05 / CAM-04: Gray-World AWB gain range. Raw CMOS Bayer data behind an IR-cut filter needs
+ * roughly 1.6x..2.6x red/blue gain in daylight and up to ~3x blue gain under warm indoor light.
+ * The former 0.55x..1.8x clamp could not neutralise that raw green bias, so indoor frames stayed
+ * green. Q8: 128 = 0.5x .. 1024 = 4.0x. */
+enum {
+    ZIZHAN_CAM_AWB_MIN_Q8 = 128u,
+    ZIZHAN_CAM_AWB_MAX_Q8 = 1024u
+};
+
+/* Per-sensor neutral prior used when a frame has too little signal for Gray-World statistics
+ * (dark rooms, lens covered). Falling back to 1.0x/1.0x renders raw sensor data, which is green.
+ * These are typical D50 raw gains for RGB Bayer CMOS modules and are a documented assumption
+ * until per-module OTP/Chromatix calibration is wired in; Gray-World replaces them as soon as the
+ * scene carries usable signal. */
+static inline void zizhan_cam_awb_prior(int hw_pos, uint16_t *r_q8_out, uint16_t *b_q8_out)
+{
+    uint16_t rq = 480u, bq = 420u;          /* OV13B10 ultra-wide (hw_pos 4) */
+    if (hw_pos == 1 || hw_pos == 2) {       /* Sony IMX766 main / IMX596 front */
+        rq = 500u;
+        bq = 440u;
+    }
+    if (r_q8_out) { *r_q8_out = rq; }
+    if (b_q8_out) { *b_q8_out = bq; }
+}
+
+/* Gray-World AWB with an explicit prior for low-signal frames. */
+static inline void zizhan_cam_awb_gains_prior(uint16_t mean_r, uint16_t mean_g, uint16_t mean_b,
+                                              uint16_t black_level, uint16_t prior_r_q8, uint16_t prior_b_q8,
+                                              uint16_t *r_q8_out, uint16_t *b_q8_out) {
     const int32_t r = (int32_t)mean_r - (int32_t)black_level;
     const int32_t g = (int32_t)mean_g - (int32_t)black_level;
     const int32_t b = (int32_t)mean_b - (int32_t)black_level;
-    uint32_t rq = 256u, bq = 256u;
-    /* Require >= 24 raw10 counts above pedestal so dark-room readout noise stays neutral (256, 256). */
-    if (g >= 24 && r >= 12 && b >= 12) {
+    uint32_t rq = prior_r_q8 ? prior_r_q8 : 256u;
+    uint32_t bq = prior_b_q8 ? prior_b_q8 : 256u;
+    /* Require >= 24 raw10 counts above pedestal so dark-room readout noise keeps the prior. */
+    if (g >= 24 && r >= 6 && b >= 6) {
         rq = (uint32_t)((g * 256) / r);
         bq = (uint32_t)((g * 256) / b);
-        if (rq < 140u) { rq = 140u; }
-        if (rq > 460u) { rq = 460u; }
-        if (bq < 140u) { bq = 140u; }
-        if (bq > 460u) { bq = 460u; }
     }
+    if (rq < ZIZHAN_CAM_AWB_MIN_Q8) { rq = ZIZHAN_CAM_AWB_MIN_Q8; }
+    if (rq > ZIZHAN_CAM_AWB_MAX_Q8) { rq = ZIZHAN_CAM_AWB_MAX_Q8; }
+    if (bq < ZIZHAN_CAM_AWB_MIN_Q8) { bq = ZIZHAN_CAM_AWB_MIN_Q8; }
+    if (bq > ZIZHAN_CAM_AWB_MAX_Q8) { bq = ZIZHAN_CAM_AWB_MAX_Q8; }
     if (r_q8_out) { *r_q8_out = (uint16_t)rq; }
     if (b_q8_out) { *b_q8_out = (uint16_t)bq; }
+}
+
+/* Compatibility wrapper: neutral 1.0x prior (only for callers without sensor identity). */
+static inline void zizhan_cam_awb_gains(uint16_t mean_r, uint16_t mean_g, uint16_t mean_b,
+                                        uint16_t black_level, uint16_t *r_q8_out, uint16_t *b_q8_out) {
+    zizhan_cam_awb_gains_prior(mean_r, mean_g, mean_b, black_level, 256u, 256u, r_q8_out, b_q8_out);
 }
 
 /* Fast integer sqrt for gamma ~2.0 (maps 0..65535 -> 0..255, zero FPU in kernel). */
@@ -180,28 +213,47 @@ enum {
     ZIZHAN_BAYER_GBRG = 3
 };
 
-/* Decode one 2x2 Bayer quad in native sensor coordinates (qx, qy even) BEFORE any rotation/mirroring,
- * guaranteeing R/G/B Bayer parity is 100% invariant under 90/180/270 deg transpose and H/V flips. */
-static inline void zizhan_cam_read_quad_rgb(
-    const uint8_t *raw10, uint16_t src_stride, uint16_t qx, uint16_t qy,
+/* One MIPI RAW10 pixel at any (x, y): 4 pixels share 5 bytes, byte 4 carries the 2 LSBs. */
+static inline uint16_t zizhan_cam_raw10_px(const uint8_t *row, uint16_t x)
+{
+    const uint8_t *g = row + (size_t)(x >> 2) * 5u;
+    const unsigned k = x & 3u;
+    return (uint16_t)(((uint32_t)g[k] << 2) | ((g[4] >> (k * 2u)) & 3u));
+}
+
+/* CFA order seen by a 2x2 window whose origin is (x, y). With the enum above, moving the origin by
+ * one column swaps the columns (GRBG<->RGGB, BGGR<->GBRG = order ^ 1) and moving it by one row swaps
+ * the rows (GRBG<->BGGR, RGGB<->GBRG = order ^ 2). Getting this phase wrong by one pixel reads R/B
+ * sites as G and turns the whole frame green or magenta. */
+static inline int zizhan_cam_bayer_phase(int bayer_order, uint32_t x, uint32_t y)
+{
+    return (bayer_order & 3) ^ (int)(x & 1u) ^ (int)((y & 1u) << 1);
+}
+
+/* Decode one 2x2 Bayer window in native sensor coordinates BEFORE any rotation/mirroring.
+ * (x, y) may be odd: the CFA phase is derived from the window origin, so R/G/B parity is invariant
+ * under 90/180/270 deg transposes, mirrors and odd crop offsets. Caller guarantees x+1 < width
+ * and y+1 < height. */
+static inline void zizhan_cam_read_window_rgb(
+    const uint8_t *raw10, uint16_t src_stride, uint16_t x, uint16_t y,
     int bayer_order, uint16_t *r_out, uint16_t *g_out, uint16_t *b_out)
 {
-    const uint8_t *b0 = raw10 + (size_t)qy * src_stride + (size_t)(qx >> 2) * 5u;
-    const uint8_t *b1 = b0 + src_stride;
-    const unsigned sub = qx & 2u;
-    const uint16_t p00 = (uint16_t)(((uint32_t)b0[sub + 0u] << 2) | ((b0[4] >> (sub * 2u)) & 3u));
-    const uint16_t p01 = (uint16_t)(((uint32_t)b0[sub + 1u] << 2) | ((b0[4] >> (sub * 2u + 2u)) & 3u));
-    const uint16_t p10 = (uint16_t)(((uint32_t)b1[sub + 0u] << 2) | ((b1[4] >> (sub * 2u)) & 3u));
-    const uint16_t p11 = (uint16_t)(((uint32_t)b1[sub + 1u] << 2) | ((b1[4] >> (sub * 2u + 2u)) & 3u));
-    if (bayer_order == ZIZHAN_BAYER_RGGB) {
+    const uint8_t *row0 = raw10 + (size_t)y * src_stride;
+    const uint8_t *row1 = row0 + src_stride;
+    const uint16_t p00 = zizhan_cam_raw10_px(row0, x);
+    const uint16_t p01 = zizhan_cam_raw10_px(row0, (uint16_t)(x + 1u));
+    const uint16_t p10 = zizhan_cam_raw10_px(row1, x);
+    const uint16_t p11 = zizhan_cam_raw10_px(row1, (uint16_t)(x + 1u));
+    const int order = zizhan_cam_bayer_phase(bayer_order, x, y);
+    if (order == ZIZHAN_BAYER_RGGB) {
         *r_out = p00;
         *g_out = (uint16_t)((p01 + p10 + 1u) >> 1);
         *b_out = p11;
-    } else if (bayer_order == ZIZHAN_BAYER_BGGR) {
+    } else if (order == ZIZHAN_BAYER_BGGR) {
         *b_out = p00;
         *g_out = (uint16_t)((p01 + p10 + 1u) >> 1);
         *r_out = p11;
-    } else if (bayer_order == ZIZHAN_BAYER_GBRG) {
+    } else if (order == ZIZHAN_BAYER_GBRG) {
         *g_out = (uint16_t)((p00 + p11 + 1u) >> 1);
         *b_out = p01;
         *r_out = p10;
@@ -212,28 +264,39 @@ static inline void zizhan_cam_read_quad_rgb(
     }
 }
 
-/* Spatial 2x2 Bayer-quad neighborhood filter (16 raw pixels per sample) with single-hot-quad outlier
- * rejection: halves random photon/readout noise amplitude and eliminates isolated hot/dead pixels. */
+/* Decode one even-aligned 2x2 Bayer quad (qx, qy even); kept for statistics and older callers. */
+static inline void zizhan_cam_read_quad_rgb(
+    const uint8_t *raw10, uint16_t src_stride, uint16_t qx, uint16_t qy,
+    int bayer_order, uint16_t *r_out, uint16_t *g_out, uint16_t *b_out)
+{
+    zizhan_cam_read_window_rgb(raw10, src_stride, (uint16_t)(qx & ~1u), (uint16_t)(qy & ~1u),
+                               bayer_order, r_out, g_out, b_out);
+}
+
+/* Spatial Bayer-window neighbourhood filter (4 windows at +/-step) with single-hot-window outlier
+ * rejection. step = 2 averages a 4x4 area (anti-aliasing while decimating); step = 1 averages a 3x3
+ * area (light high-gain denoise while preserving detail). */
 static inline void zizhan_cam_sample_filtered_rgb(
     const uint8_t *raw10, uint16_t eff_w, uint16_t eff_h, uint16_t src_stride,
     uint16_t qx, uint16_t qy, int bayer_order, int spatial_denoise,
     int32_t *r_out, int32_t *g_out, int32_t *b_out)
 {
     uint16_t r0, g0, b0;
-    zizhan_cam_read_quad_rgb(raw10, src_stride, qx, qy, bayer_order, &r0, &g0, &b0);
-    if (!spatial_denoise || eff_w < 8u || eff_h < 8u) {
+    zizhan_cam_read_window_rgb(raw10, src_stride, qx, qy, bayer_order, &r0, &g0, &b0);
+    if (spatial_denoise <= 0 || eff_w < 8u || eff_h < 8u) {
         *r_out = r0;
         *g_out = g0;
         *b_out = b0;
         return;
     }
-    const uint16_t qx1 = (qx + 2u < eff_w) ? (uint16_t)(qx + 2u) : qx;
-    const uint16_t qy1 = (qy + 2u < eff_h) ? (uint16_t)(qy + 2u) : qy;
+    const uint16_t step = (spatial_denoise >= 2) ? 2u : 1u;
+    const uint16_t qx1 = (qx + step + 1u < eff_w) ? (uint16_t)(qx + step) : qx;
+    const uint16_t qy1 = (qy + step + 1u < eff_h) ? (uint16_t)(qy + step) : qy;
     uint16_t r[4], g[4], b[4];
     r[0] = r0; g[0] = g0; b[0] = b0;
-    zizhan_cam_read_quad_rgb(raw10, src_stride, qx1, qy,  bayer_order, &r[1], &g[1], &b[1]);
-    zizhan_cam_read_quad_rgb(raw10, src_stride, qx,  qy1, bayer_order, &r[2], &g[2], &b[2]);
-    zizhan_cam_read_quad_rgb(raw10, src_stride, qx1, qy1, bayer_order, &r[3], &g[3], &b[3]);
+    zizhan_cam_read_window_rgb(raw10, src_stride, qx1, qy,  bayer_order, &r[1], &g[1], &b[1]);
+    zizhan_cam_read_window_rgb(raw10, src_stride, qx,  qy1, bayer_order, &r[2], &g[2], &b[2]);
+    zizhan_cam_read_window_rgb(raw10, src_stride, qx1, qy1, bayer_order, &r[3], &g[3], &b[3]);
 
     uint32_t sr = (uint32_t)r[0] + r[1] + r[2] + r[3];
     uint32_t sg = (uint32_t)g[0] + g[1] + g[2] + g[3];
@@ -265,11 +328,12 @@ static inline void zizhan_cam_sample_filtered_rgb(
 }
 
 /* CAM-04 Real-time MIPI RAW10 -> BGRA8888 Soft-ISP:
- *  - Native-coord 2x2 Bayer quad demosaic + 4-quad spatial anti-aliased denoiser + hot-pixel rejection
+ *  - Native-coord phase-aware 2x2 Bayer window demosaic at the exact source pixel; 4x4 anti-alias box
+ *    only while decimating, light 3x3 denoise at >= 8x gain, hot-window rejection
  *  - Exact physical mount rotation (rot_cw_deg = 0/90/180/270) + isotropic aspect-preserving center crop
  *  - 98th-percentile histogram white point (immune to hot pixels) + optional temporal dgain smoothing
- *  - Gain-scaled shadow noise coring, deep-shadow chroma suppression, neutral-preserving Q8 3x3 sRGB CCM,
- *    and C^0 linear-toe gamma 2.0 tone curve. */
+ *  - Black level -> white balance -> gain-scaled luminance noise coring (chroma-neutral), deep-shadow
+ *    chroma suppression, neutral-preserving Q8 3x3 sRGB CCM, and C^0 linear-toe gamma 2.0 tone curve. */
 static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
     const uint8_t *raw10, uint16_t src_w, uint16_t src_h, uint16_t src_stride,
     int bayer_order, int rot_cw_deg, int mirror_x, int flip_y,
@@ -389,7 +453,20 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
     if (crop_h < 2u) { crop_h = 2u; }
     const uint16_t crop_x0 = (uint16_t)((rot_w - crop_w) / 2u);
     const uint16_t crop_y0 = (uint16_t)((rot_h - crop_h) / 2u);
-    const int use_spatial = (eff_w >= (uint16_t)(dst_w / 2u) && eff_h >= (uint16_t)(dst_h / 2u)) ? 1 : 0;
+    /* F-05: the old renderer snapped every output pixel to an even 2x2 quad and then box-averaged four
+     * quads (a 4x4 area), so OV13B10's 768-pixel crop reached the 960-pixel output with only ~192
+     * independent samples per row. Sample a phase-aware 2x2 window at the exact source pixel instead,
+     * and keep the 4x4 anti-alias box only while decimating (>= 2 source pixels per output pixel);
+     * near 1:1 use a light 3x3 denoise only at high analog gain (>= 8x). */
+    const uint32_t step_q8 = ((uint32_t)crop_w << 8) / (uint32_t)dst_w;
+    int spatial = 0;
+    if (step_q8 >= 512u) {
+        spatial = 2;
+    } else if (eff_gain >= 2048u) {
+        spatial = 1;
+    }
+    const int32_t black = (int32_t)black_level;
+    const int32_t cor4 = (int32_t)noise_cor * 4;
 
     uint64_t luma_sum = 0;
     for (uint32_t oy = 0; oy < dst_h; ++oy) {
@@ -412,22 +489,41 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
                 sx = (uint16_t)((eff_w - 1u) - (ry < eff_w ? ry : (uint16_t)(eff_w - 1u)));
                 sy = rx;
             }
-            uint16_t qx = (uint16_t)(sx & ~1u);
-            uint16_t qy = (uint16_t)(sy & ~1u);
+            uint16_t qx = sx;
+            uint16_t qy = sy;
             if (qx + 2u > eff_w) { qx = (uint16_t)(eff_w - 2u); }
             if (qy + 2u > eff_h) { qy = (uint16_t)(eff_h - 2u); }
 
             int32_t rv = 0, gv = 0, bv = 0;
             zizhan_cam_sample_filtered_rgb(raw10, eff_w, eff_h, src_stride, qx, qy,
-                                           bayer_order, use_spatial, &rv, &gv, &bv);
+                                           bayer_order, spatial, &rv, &gv, &bv);
 
-            rv -= eff_black; if (rv < 0) { rv = 0; }
-            gv -= eff_black; if (gv < 0) { gv = 0; }
-            bv -= eff_black; if (bv < 0) { bv = 0; }
+            /* Black level first (per channel, same pedestal), then white balance. */
+            rv -= black; if (rv < 0) { rv = 0; }
+            gv -= black; if (gv < 0) { gv = 0; }
+            bv -= black; if (bv < 0) { bv = 0; }
 
             int32_t rw = (int32_t)(((uint32_t)rv * awb_r_q8) >> 8);
             int32_t gw = gv;
             int32_t bw = (int32_t)(((uint32_t)bv * awb_b_q8) >> 8);
+
+            /* F-05: gain-scaled noise coring on luminance AFTER white balance. The former code added
+             * the coring offset to the per-channel black level before WB, which removed a much larger
+             * fraction of the weak raw R/B signal than of G and turned every high-gain indoor frame
+             * green. Scaling all three channels by one factor keeps chroma ratios unchanged. */
+            if (cor4 > 0) {
+                const int32_t y4 = rw + 2 * gw + bw;
+                if (y4 <= cor4) {
+                    rw = 0;
+                    gw = 0;
+                    bw = 0;
+                } else {
+                    const int32_t f_q8 = ((y4 - cor4) << 8) / y4;
+                    rw = (rw * f_q8) >> 8;
+                    gw = (gw * f_q8) >> 8;
+                    bw = (bw * f_q8) >> 8;
+                }
+            }
 
             /* Suppress false-colour chroma speckles in deep shadows (gw < 24). */
             if (gw < 24) {
@@ -492,8 +588,10 @@ static inline void zizhan_cam_temporal_denoise_bgra(
     }
     const uint32_t gain = (analog_gain_q8 >= 256u) ? analog_gain_q8 : 256u;
     uint32_t th_lo = 10u + ((gain - 256u) * 16u) / 3840u;
-    if (th_lo > 28u) { th_lo = 28u; }
-    const uint32_t th_hi = th_lo * 2u + 8u;
+    if (th_lo > 20u) { th_lo = 20u; }
+    /* F-05: the 50% blend band used to reach 2 * th_lo + 8 (up to 60 levels at 15x gain), smearing
+     * every slowly moving hand-held edge. Keep the half blend to a narrow band just above noise. */
+    const uint32_t th_hi = th_lo + 8u;
 
     for (uint16_t y = 0; y < h; ++y) {
         uint8_t *cur = bgra_io + (size_t)y * stride;

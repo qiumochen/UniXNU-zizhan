@@ -97,6 +97,62 @@ int main(void) {
     zizhan_csid_lite_stop_rdi0(&csid_ops);
     assert((csid.regs[0x500u / 4] & 0x80000000u) == 0u);
 
+    /* 3b. F-05 IMX766 CSID diagnostics (cam_ife_csid_lite680.h layout). */
+    zizhan_csid_lite_start_rdi0_vc(&csid_ops, 0u, 3u, 0x0210u, 0, 1, 2u);
+    assert(((csid.regs[0x500u / 4] >> 22) & 0x1fu) == 2u);              /* RDI_CFG0 VC */
+    assert(((csid.regs[0x500u / 4] >> 16) & 0x3fu) == ZIZHAN_CAM_DT_RAW10);
+    zizhan_csid_lite_arm_diag(&csid_ops, 0u, 1);
+    /* LONG_EN | DT 0x2b << 4 | VC 0 << 10 | CPHY_EN | DT 0x2b << 20 | VC 0 << 26 */
+    assert(csid.regs[0x208u / 4] == (1u | (0x2bu << 4) | (1u << 2) | (0x2bu << 20)));
+    assert(zizhan_csid_rx_capture_ctrl(3u, 0x2bu, 0) == (1u | (0x2bu << 4) | (3u << 10)));
+    assert((csid.regs[0xf0u / 4] & ZIZHAN_CSID_RDI_INPUT_SOF) && (csid.regs[0xf0u / 4] & ZIZHAN_CSID_RDI_RUP_DONE));
+    {
+        /* The attended-run value: trios 0..2 SOT+EOT, no PHY error, UNMAPPED_VC_DT. */
+        ZizhanCsidRxDiag d;
+        zizhan_csid_rx_decode(0x400077u, (0x12u << 16) | 2560u, &d);
+        assert(d.sot_lanes == 7u && d.eot_lanes == 7u && !d.phy_error && d.unmapped && !d.mmapped);
+        assert(d.unmapped_dt == 0x12u && d.unmapped_vc == 0u && d.unmapped_wc == 2560u);
+
+        ZizhanCsidSnapshot s;
+        uint8_t vc = 0xffu;
+        memset(&s, 0, sizeof(s));
+        /* (a) only embedded data seen unmapped, nothing on VC0/RAW10: no remap, name the stage */
+        s.rx_irq = 0x400077u;
+        s.unmap_hdr0 = (0x12u << 16) | 2560u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_NO_IMAGE_DT && vc == 0xffu);
+        /* (b) RAW10 full lines on VC1, none on VC0: remap to VC1 */
+        s.unmap_hdr0 = (1u << 22) | (0x2bu << 16) | 2560u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_VC_REMAP && vc == 1u);
+        /* (b') PDAF (DT 0x30) on VC1 never remaps */
+        vc = 0xffu;
+        s.unmap_hdr0 = (1u << 22) | (0x30u << 16) | 2560u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_NO_IMAGE_DT && vc == 0xffu);
+        /* (c) VC0 RAW10 lines arrive but wider than the write-master stride (e.g. DOL line info) */
+        s.cap_long0 = (0x2bu << 16) | 2600u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_LINE_WIDTH);
+        /* (d) right lines, RDI0 overflow / CCIF violation */
+        s.cap_long0 = (0x2bu << 16) | 2560u;
+        s.rdi_irq = ZIZHAN_CSID_RDI_INPUT_SOF | ZIZHAN_CSID_RDI_CCIF_VIOL;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_RDI_OVERFLOW);
+        /* (e) height violation */
+        s.rdi_irq = ZIZHAN_CSID_RDI_INPUT_SOF | ZIZHAN_CSID_RDI_HEIGHT_VIOL;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_FRAME_GEOMETRY);
+        /* (f) RDI0 accepted bytes, no buf_done: VFE-lite write master */
+        s.rdi_irq = ZIZHAN_CSID_RDI_INPUT_SOF | ZIZHAN_CSID_RDI_INPUT_EOF;
+        s.bytes_ping = 2560u * 1536u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_WRITE_MASTER);
+        /* (g) buf_done wins; missing trio and CRC errors are link classes */
+        s.buf_done = 0x2u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_NONE);
+        s.buf_done = 0u;
+        s.rx_irq = 0x400033u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_NO_LINK);
+        s.rx_irq = 0x480077u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_PHY_ERROR);
+        assert(strcmp(zizhan_csid_fail_name(ZIZHAN_CSID_FAIL_VC_REMAP), "vc-remap") == 0);
+    }
+    zizhan_csid_lite_stop_rdi0(&csid_ops);
+
     ZizhanCamCcOps vfe_ops = {&vfe, fake_rd, fake_wr, fake_pause, 100};
     zizhan_vfe_lite_wm0_start(&vfe_ops, 0x9f500000u, 768u, 1712u, 0);
     assert(vfe.regs[0x404u / 4] == 0x9f500000u && vfe.regs[0x400u / 4] == 1u);

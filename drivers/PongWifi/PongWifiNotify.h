@@ -37,4 +37,34 @@ static inline void pong_wifi_notification_reset(struct pong_wifi_notification_qu
 {
     q->first = q->count = 0;
 }
+/* F-02: delivery order for a successful join, as IO80211 drivers do it: the network identity
+ * (SSID, BSSID), link quality and, for WPA2, the completed RSN handshake are published before the
+ * data link turns on, and KEV_DL_LINK_ON is last. ipconfigd and wifid act on link-on (lease
+ * reuse, "firstIPUpdateAfterSSIDTransition"), so they must already see the new network. A failed
+ * join only reports association-done and never turns the link on. */
+enum pong_wifi_assoc_step {
+    PONG_WIFI_STEP_ASSOC_DONE = 1,
+    PONG_WIFI_STEP_SSID_CHANGED,
+    PONG_WIFI_STEP_BSSID_CHANGED,
+    PONG_WIFI_STEP_LINK_CHANGED,
+    PONG_WIFI_STEP_RSN_DONE,
+    PONG_WIFI_STEP_LINK_ON
+};
+#define PONG_WIFI_ASSOC_STEPS_MAX 6
+static inline unsigned pong_wifi_assoc_sequence(bool ok, bool keyed, enum pong_wifi_assoc_step out[PONG_WIFI_ASSOC_STEPS_MAX])
+{
+    unsigned n = 0;
+    out[n++] = PONG_WIFI_STEP_ASSOC_DONE;
+    if (!ok) {
+        return n;
+    }
+    out[n++] = PONG_WIFI_STEP_SSID_CHANGED;
+    out[n++] = PONG_WIFI_STEP_BSSID_CHANGED;
+    out[n++] = PONG_WIFI_STEP_LINK_CHANGED;
+    if (keyed) {
+        out[n++] = PONG_WIFI_STEP_RSN_DONE;
+    }
+    out[n++] = PONG_WIFI_STEP_LINK_ON;
+    return n;
+}
 #endif

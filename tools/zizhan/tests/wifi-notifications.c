@@ -42,6 +42,27 @@ int main(void)
     assert(pong_wifi_notification_push(&q, failure));
     assert(pong_wifi_notification_pop(&q, &out) && out.kind == 5);
     assert(!pong_wifi_notification_pop(&q, &out));
+    /* F-02: a successful WPA2 join publishes identity, link quality and RSN completion before
+     * the data link turns on; KEV_DL_LINK_ON is the last step. Open networks skip RSN. A failed
+     * join never turns the link on. */
+    enum pong_wifi_assoc_step steps[PONG_WIFI_ASSOC_STEPS_MAX];
+    unsigned n = pong_wifi_assoc_sequence(true, true, steps);
+    const enum pong_wifi_assoc_step keyed[] = {
+        PONG_WIFI_STEP_ASSOC_DONE, PONG_WIFI_STEP_SSID_CHANGED, PONG_WIFI_STEP_BSSID_CHANGED,
+        PONG_WIFI_STEP_LINK_CHANGED, PONG_WIFI_STEP_RSN_DONE, PONG_WIFI_STEP_LINK_ON
+    };
+    assert(n == sizeof(keyed) / sizeof(keyed[0]));
+    for (unsigned i = 0; i < n; ++i) {
+        assert(steps[i] == keyed[i]);
+    }
+    n = pong_wifi_assoc_sequence(true, false, steps);
+    assert(n == 5 && steps[3] == PONG_WIFI_STEP_LINK_CHANGED && steps[4] == PONG_WIFI_STEP_LINK_ON);
+    for (unsigned i = 0; i < n; ++i) {
+        assert(steps[i] != PONG_WIFI_STEP_RSN_DONE);
+    }
+    n = pong_wifi_assoc_sequence(false, true, steps);
+    assert(n == 1 && steps[0] == PONG_WIFI_STEP_ASSOC_DONE);
     puts("PASS: notification FIFO preserves link edges, bounds occupancy and removes stale completions on failure");
+    puts("PASS: join delivery publishes SSID/BSSID/RSN before KEV_DL_LINK_ON, failures never link on");
     return 0;
 }

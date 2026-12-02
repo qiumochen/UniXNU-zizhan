@@ -123,11 +123,17 @@ lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gCycleTest;
 struct pong_wifi_lease_tracker gLease;
+struct pong_wifi_dhcp_timeline gDhcpTimeline;
 
 uint64_t lease_clock() {
   uint64_t ns = 0;
   absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
   return ns / 1000000000ull;
+}
+uint64_t lease_clock_ms() {
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+  return ns / 1000000ull;
 }
 
 bool gPower = true;
@@ -165,6 +171,7 @@ void post_link(bool up) {
   if (!gIf) return;
   lck_mtx_lock(gLock);
   if (gLease.up != up) pong_wifi_lease_link(&gLease, up);
+  pong_wifi_dhcp_timeline_link(&gDhcpTimeline, up, lease_clock_ms());
   lck_mtx_unlock(gLock);
   ifnet_set_flags(gIf, up ? IFF_RUNNING : 0, IFF_RUNNING);
   struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
@@ -204,17 +211,27 @@ void deliver_notifications(thread_call_param_t,thread_call_param_t) {
       if(event.result&NotifyPower)post_event(kEvPowerChanged,nullptr,0);
       break;
     case NotifyScan:post_event(kEvScanDone,nullptr,0);break;
-    case NotifyAssociate:
-      if(event.result==NW_RES_OK)post_link(true);
-      post_event(kEvAssocDone,nullptr,0);
-      if(event.result==NW_RES_OK) {
-        post_event(kEvSsidChanged,nullptr,0);post_event(kEvBssidChanged,nullptr,0);
-        link_event link={};link.rssi=event.rssi;link.noise=static_cast<uint16_t>(-95);link.snr=static_cast<uint16_t>(event.rssi+95);
-        post_event(kEvLinkChanged,&link,sizeof link);
-        if(event.keyed)post_event(kEvRsnHandshakeDone,nullptr,0);
+    case NotifyAssociate: {
+      // F-02: identity and RSN completion first, KEV_DL_LINK_ON last (see PongWifiNotify.h).
+      pong_wifi_assoc_step steps[PONG_WIFI_ASSOC_STEPS_MAX];
+      const unsigned count=pong_wifi_assoc_sequence(event.result==NW_RES_OK,event.keyed!=0,steps);
+      for(unsigned i=0;i<count;++i) {
+        switch(steps[i]) {
+        case PONG_WIFI_STEP_ASSOC_DONE:post_event(kEvAssocDone,nullptr,0);break;
+        case PONG_WIFI_STEP_SSID_CHANGED:post_event(kEvSsidChanged,nullptr,0);break;
+        case PONG_WIFI_STEP_BSSID_CHANGED:post_event(kEvBssidChanged,nullptr,0);break;
+        case PONG_WIFI_STEP_LINK_CHANGED: {
+          link_event link={};link.rssi=event.rssi;link.noise=static_cast<uint16_t>(-95);link.snr=static_cast<uint16_t>(event.rssi+95);
+          post_event(kEvLinkChanged,&link,sizeof link);
+          break;
+        }
+        case PONG_WIFI_STEP_RSN_DONE:post_event(kEvRsnHandshakeDone,nullptr,0);break;
+        case PONG_WIFI_STEP_LINK_ON:post_link(true);break;
+        }
       }
-      log(6,"wifi-net: association notifications delivered result %d",event.result);
+      log(6,"wifi-net: association notifications delivered result %d (link-on last)",event.result);
       break;
+    }
     case NotifyLost: {
       post_link(false);link_event link={};link.down=1;link.involuntary=1;link.reason=static_cast<uint32_t>(event.result);
       post_event(kEvLinkChanged,&link,sizeof link);break;
@@ -275,6 +292,7 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
       if (mt && ((out && sp == 68 && dp == 67) || (!out && sp == 67 && dp == 68))) {
         lck_mtx_lock(gLock);
         pong_wifi_lease_packet(&gLease, out, mt, b, &lease, lease_clock());
+        pong_wifi_dhcp_timeline_packet(&gDhcpTimeline, out, mt, lease_clock_ms());
         lck_mtx_unlock(gLock);
       }
     }
@@ -912,6 +930,12 @@ void log_traffic() {
   log(6, "wifi-net: tx %s", tx);
   log(6, "wifi-net: in arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsIn.arp, gKindsIn.ip4, gKindsIn.dhcp, gKindsIn.ip6, gKindsIn.other);
   log(6, "wifi-net: out arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsOut.arp, gKindsOut.ip4, gKindsOut.dhcp, gKindsOut.ip6, gKindsOut.other);
+  lck_mtx_lock(gLock);
+  const pong_wifi_dhcp_timeline dt = gDhcpTimeline;
+  lck_mtx_unlock(gLock);
+  log(6, "wifi-net: dhcp link#%u %s first-out %u out %u (discover %u request %u) in offer %u nak %u ack-after %llu ms",
+      dt.links, pong_wifi_dhcp_delay_name(pong_wifi_dhcp_timeline_class(&dt)), dt.first_out_type, dt.out_total,
+      dt.out_discover, dt.out_request, dt.in_offer, dt.in_nak, static_cast<unsigned long long>(dt.ack_ms));
   log(6, "wifi-net: input stalls %u, kicks %u, cleared after a kick %u, longest %u s", gStall.count, gStall.kicks, gStall.cleared, gStall.longest);
   log(6, "wifi-net: rx no buffer %u, chained %u, longest frame %u", gRxNoBuffer, gRxChains, gRxLongest);
 }

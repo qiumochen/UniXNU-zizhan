@@ -350,14 +350,17 @@ static inline int zizhan_csid_lite_reset(const ZizhanCamCcOps *csid) {
     return -2;
 }
 
-static inline void zizhan_csid_lite_start_rdi0_ex(const ZizhanCamCcOps *csid, uint8_t csiphy_id,
-                                                  uint8_t lanes, uint16_t lane_assign, int use_tpg, int is_cphy) {
+static inline void zizhan_csid_lite_start_rdi0_vc(const ZizhanCamCcOps *csid, uint8_t csiphy_id,
+                                                  uint8_t lanes, uint16_t lane_assign, int use_tpg, int is_cphy,
+                                                  uint8_t vc) {
     if (!csid || !csid->read || !csid->write) return;
     const uint8_t ln = (lanes >= 1u && lanes <= 4u) ? lanes : (is_cphy ? 3u : 4u);
     csid->write(csid->context, 0x544u, 0u);         /* FRM_DROP_PERIOD(0) */
+    /* RDI_CFG0: TIMESTAMP_EN | TIMESTAMP_STB_SEL | DECODE_FORMAT[15:12] | DT[21:16] | VC[26:22] */
     const uint32_t rdi_cfg0 = (1u << 6) | (1u << 8) |
                               (ZIZHAN_CAM_DEC_PAYLOAD << 12) |
-                              (ZIZHAN_CAM_DT_RAW10 << 16);
+                              (ZIZHAN_CAM_DT_RAW10 << 16) |
+                              ((uint32_t)(vc & 0x1fu) << 22);
     csid->write(csid->context, 0x500u, rdi_cfg0);
     /* RDI_CFG1: TIMESTAMP_STB_FRAME | BYTE_CNTR | TIMESTAMP | DROP_H/V | CROP_H/V | PIX_STORE | PACKING_MIPI */
     csid->write(csid->context, 0x510u, (1u << 0) | (1u << 2) | (1u << 4) | (0xfu << 5) | (1u << 10) | (1u << 15));
@@ -378,6 +381,74 @@ static inline void zizhan_csid_lite_start_rdi0_ex(const ZizhanCamCcOps *csid, ui
     /* RUP + AUP for RDI0, then resume RDI0 at frame boundary */
     csid->write(csid->context, 0x018u, (1u << 4) | (1u << 20));
     csid->write(csid->context, 0x504u, 1u);
+}
+
+static inline void zizhan_csid_lite_start_rdi0_ex(const ZizhanCamCcOps *csid, uint8_t csiphy_id,
+                                                  uint8_t lanes, uint16_t lane_assign, int use_tpg, int is_cphy) {
+    zizhan_csid_lite_start_rdi0_vc(csid, csiphy_id, lanes, lane_assign, use_tpg, is_cphy, 0u);
+}
+
+/* F-05: CSID-680 CSI2 RX diagnostics (cam_ife_csid680.h csi2 reg info / ver2 rx irq table):
+ * +0x9c/+0xa0/+0xa4 RX IRQ status/mask/clear, +0x210 CAP_UNMAP_LONG_PKT_HDR_0 (WC[15:0],
+ * DT[21:16], VC[26:22]), +0x240 total packets, +0x248 total CRC errors. RX IRQ bits:
+ * 0..3 DLn_EOT, 4..7 DLn_SOT, 8 LONG_PKT, 9 SHORT_PKT, 10 CPHY_PKT_HDR, 11 CPHY_EOT_RECEPTION,
+ * 12 CPHY_SOT_RECEPTION, 13 CPHY_PH_CRC, 14 WARNING_ECC, 15..18 LANEn_FIFO_OVERFLOW, 19 CRC,
+ * 20 ECC, 21 MMAPPED_VC_DT, 22 UNMAPPED_VC_DT, 23 STREAM_UNDERFLOW, 24 UNBOUNDED_FRAME. */
+enum {
+    ZIZHAN_CSID_RX_IRQ_STATUS      = 0x9cu,
+    ZIZHAN_CSID_RX_IRQ_MASK        = 0xa0u,
+    ZIZHAN_CSID_RX_IRQ_CLEAR       = 0xa4u,
+    ZIZHAN_CSID_RX_UNMAP_HDR0      = 0x210u,
+    ZIZHAN_CSID_RX_TOTAL_PKTS      = 0x240u,
+    ZIZHAN_CSID_RX_TOTAL_CRC_ERR   = 0x248u,
+    ZIZHAN_CSID_RX_IRQ_ALL         = 0x01ffffffu,
+    ZIZHAN_CSID_RX_PHY_ERR_MASK    = 0x001ff800u, /* bits 11..20 */
+    ZIZHAN_CSID_RX_UNMAPPED        = 1u << 22
+};
+
+typedef struct {
+    uint8_t sot_lanes;      /* DL0..3 SOT seen */
+    uint8_t eot_lanes;      /* DL0..3 EOT seen */
+    uint8_t phy_error;      /* any C-PHY header/CRC/ECC/FIFO error */
+    uint8_t unmapped;       /* a long packet matched no enabled path */
+    uint8_t mmapped;        /* a long packet matched more than one path */
+    uint8_t underflow;
+    uint8_t unbounded;
+    uint8_t unmapped_vc;
+    uint8_t unmapped_dt;
+    uint16_t unmapped_wc;
+} ZizhanCsidRxDiag;
+
+static inline void zizhan_csid_rx_decode(uint32_t rx_irq, uint32_t unmap_hdr0, ZizhanCsidRxDiag *d) {
+    if (!d) return;
+    memset(d, 0, sizeof(*d));
+    d->eot_lanes = (uint8_t)(rx_irq & 0xfu);
+    d->sot_lanes = (uint8_t)((rx_irq >> 4) & 0xfu);
+    d->phy_error = (rx_irq & ZIZHAN_CSID_RX_PHY_ERR_MASK) ? 1u : 0u;
+    d->mmapped = (rx_irq >> 21) & 1u;
+    d->unmapped = (rx_irq >> 22) & 1u;
+    d->underflow = (rx_irq >> 23) & 1u;
+    d->unbounded = (rx_irq >> 24) & 1u;
+    if (d->unmapped) {
+        d->unmapped_wc = (uint16_t)(unmap_hdr0 & 0xffffu);
+        d->unmapped_dt = (uint8_t)((unmap_hdr0 >> 16) & 0x3fu);
+        d->unmapped_vc = (uint8_t)((unmap_hdr0 >> 22) & 0x1fu);
+    }
+}
+
+/* Return 1 and the virtual channel to program when the link is clean on every expected lane and the
+ * hardware-captured unmapped packet is exactly the expected image line (RAW10 DT, one full packed
+ * line of word count) on a different VC. Embedded data (DT 0x12), PDAF (DT 0x30) or short
+ * lines never trigger a remap: they are expected side streams, not the image. */
+static inline int zizhan_csid_rx_image_vc(const ZizhanCsidRxDiag *d, uint8_t lanes, uint8_t cur_vc,
+                                          uint16_t line_bytes, uint8_t *out_vc) {
+    if (!d || !out_vc || lanes < 1u || lanes > 4u) return 0;
+    const uint8_t want = (uint8_t)((1u << lanes) - 1u);
+    if ((d->sot_lanes & want) != want || (d->eot_lanes & want) != want || d->phy_error) return 0;
+    if (!d->unmapped || d->unmapped_dt != ZIZHAN_CAM_DT_RAW10 || d->unmapped_wc != line_bytes) return 0;
+    if (d->unmapped_vc == cur_vc) return 0;
+    *out_vc = d->unmapped_vc;
+    return 1;
 }
 
 static inline void zizhan_csid_lite_start_rdi0(const ZizhanCamCcOps *csid, uint8_t csiphy_id,

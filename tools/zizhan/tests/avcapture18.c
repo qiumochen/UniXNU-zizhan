@@ -68,9 +68,10 @@ static void test_awb_and_isp_bgra(void) {
 
     uint16_t rq = 256u, bq = 256u;
     zizhan_cam_awb_gains(r10, g10, b10, 64u, &rq, &bq);
-    /* Expected: rq = 200*256/300 = 170, bq = 200*256/100 = 460 (clamped) */
+    /* Expected: rq = 200*256/300 = 170, bq = 200*256/100 = 512 (F-05: 2.0x is inside the 0.5x..4x
+     * range; the former 1.8x clamp left this warm scene uncorrected) */
     assert(rq >= 168u && rq <= 172u);
-    assert(bq == 460u);
+    assert(bq == 512u);
 
     const uint16_t luma = zizhan_cam_isp_raw10_to_bgra(
         raw, sw, sh, stride, ZIZHAN_BAYER_GRBG, 0, 0,

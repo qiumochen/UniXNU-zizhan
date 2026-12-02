@@ -248,6 +248,8 @@ struct StreamSession {
     hwPos = wantHwPos;
     smoothDgainQ8 = 0u;
     temporalValid = 0;
+    /* F-05: start from the sensor's neutral prior, not 1.0x/1.0x (raw Bayer data is green). */
+    zizhan_cam_awb_prior(wantHwPos, &awbR, &awbB);
     const bool isMain766 = (wantHwPos == 1);
     const bool isFront596 = (wantHwPos == 2);
 
@@ -735,8 +737,9 @@ struct StreamSession {
       flags |= ZIZHAN_CAM_FLAG_QR_STAMP;
     }
 
-    uint16_t tgtR = 256u, tgtB = 256u;
-    zizhan_cam_awb_gains(r10, g10, b10, ae.black_level, &tgtR, &tgtB);
+    uint16_t tgtR = 256u, tgtB = 256u, priorR = 256u, priorB = 256u;
+    zizhan_cam_awb_prior(hwPos, &priorR, &priorB);
+    zizhan_cam_awb_gains_prior(r10, g10, b10, ae.black_level, priorR, priorB, &tgtR, &tgtB);
     awbR = uint16_t((uint32_t(awbR) * 3u + tgtR) >> 2);
     awbB = uint16_t((uint32_t(awbB) * 3u + tgtB) >> 2);
     if ((slotIdx % 3u) == 2u && zizhan_cam_ae_step(&ae, mean10)) {

@@ -62,8 +62,9 @@ typedef struct {
     int32_t limit_result;
     /* DAILY-02: non-persistent ADSP RAM BC_BATTERY_STATUS_SET (0x31) soft votes:
      * prop 10 (chg_therm_wanted 0..15) and opt-in prop 12 (fcc_limit_ua 500000..3000000 uA). */
-    uint8_t chg_therm_wanted, chg_therm_applied, chg_therm_due;
+    uint8_t chg_therm_wanted, chg_therm_applied, chg_therm_due, chg_therm_synced, chg_therm_tries;
     uint8_t batt_set_in_flight, batt_set_prop;
+    uint8_t fcc_due, fcc_tries;
     uint32_t fcc_limit_ua, fcc_applied_ua;
     uint32_t batt_sets;
     int32_t batt_set_result;

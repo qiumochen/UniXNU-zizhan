@@ -176,21 +176,26 @@ static inline int zizhan_thermal_ext_arbitrate(
     if (!soc_cfg || !batt_cfg || !st || !sample) {
         return ZizhanThermalInvalid;
     }
-    /* Fold cpuss-0..3 peak into a synthetic copy's cpu-1-0 slot if cpuss is hotter,
-     * so zizhan_thermal_step applies identical hysteresis and clock semantics. */
+    /* Fold extended CPU sensors (13 cores + cpuss-0..3) into a synthetic copy's cpu-1-0 slot
+     * via zizhan_thermal_scan_cpu_ext so a transient VALID==0 on any sensor never masks an
+     * over-temperature peak on another sensor while keeping cpu_all==0 to block premature release. */
     ZizhanThermalSample merged = *sample;
-    for (unsigned c = 0u; c < ZizhanThermalCpuClusterSensors; ++c) {
-        unsigned idx = 1u + c;
-        if (merged.bank_valid[0] && (merged.valid_mask[0] & (uint16_t)(1u << idx))) {
-            int32_t t_cluster = merged.temp_mc[0][idx];
-            if (!(merged.valid_mask[0] & (uint16_t)(1u << 5u)) || t_cluster > merged.temp_mc[0][5u]) {
-                merged.valid_mask[0] |= (uint16_t)(1u << 5u);
-                merged.temp_mc[0][5u] = t_cluster;
-            }
-        } else {
-            /* Missing cluster sensor blocks premature release just like missing core sensor */
-            merged.valid_mask[0] &= (uint16_t)~(1u << 5u);
+    int32_t ext_max = INT32_MIN;
+    int ext_all = 0, ext_any = 0;
+    zizhan_thermal_scan_cpu_ext(sample, &ext_max, &ext_all, &ext_any);
+    if (ext_all) {
+        merged.valid_mask[0] |= (uint16_t)(1u << 5u);
+        merged.temp_mc[0][5u] = ext_max;
+    } else if (ext_any && ext_max >= soc_cfg->cpu_clamp_mc) {
+        if (!merged.bank_valid[0]) {
+            merged.valid_mask[0] = 0u;
         }
+        merged.bank_valid[0] = 1u;
+        merged.valid_mask[0] |= (uint16_t)(1u << 5u);
+        merged.temp_mc[0][5u] = ext_max;
+        merged.valid_mask[0] &= (uint16_t)~(1u << 6u);
+    } else {
+        merged.valid_mask[0] &= (uint16_t)~(1u << 5u);
     }
 
     int rc = zizhan_thermal_step(soc_cfg, &st->soc, &merged);

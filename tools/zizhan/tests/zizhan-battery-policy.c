@@ -2,6 +2,7 @@
 #include "../../../drivers/PongPower/ZizhanBatteryPolicy.h"
 #include "../../../drivers/ArmDTPlatform/ZizhanThermalExtended.h"
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -69,10 +70,84 @@ static void test_poll_cadence_and_seqlock_snapshot(void)
     assert(snap.valid == 1u && snap.adsp_ready == 1u);
     assert(snap.temp_deci_c == 423 && snap.mono_sec == 100ull && snap.usb_online == 1u);
 
-    /* ADSP SSR invalidates snapshot immediately */
+    /* ADSP SSR invalidates snapshot immediately without touching seq */
+    uint32_t seq_before_down = __atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE);
     zizhan_batt_temp_mark_adsp_down(&slot);
+    uint32_t seq_after_down = __atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE);
+    assert(seq_before_down == seq_after_down && (seq_after_down & 1u) == 0u);
     assert(zizhan_batt_temp_read(&slot, &snap) == 1);
     assert(snap.adsp_ready == 0u && snap.valid == 0u);
+}
+
+typedef struct {
+    ZizhanBatteryTempSlot slot;
+    uint32_t stop;
+} SeqlockRaceCtx;
+
+static void *seqlock_writer_thread(void *arg)
+{
+    SeqlockRaceCtx *ctx = (SeqlockRaceCtx *)arg;
+    for (uint32_t i = 1u; i <= 20000u; ++i) {
+        int32_t temp = 300 + (int32_t)(i % 150u);
+        uint64_t ts = 1000ull + (uint64_t)i;
+        zizhan_batt_temp_publish(&ctx->slot, temp, ts, 1, 1, 1);
+    }
+    __atomic_store_n(&ctx->stop, 1u, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void *seqlock_ssr_thread(void *arg)
+{
+    SeqlockRaceCtx *ctx = (SeqlockRaceCtx *)arg;
+    uint32_t count = 0u;
+    while (__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE) == 0u || count < 2000u) {
+        zizhan_batt_temp_mark_adsp_down(&ctx->slot);
+        ++count;
+        if (count >= 25000u && __atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE) != 0u) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void *seqlock_reader_thread(void *arg)
+{
+    SeqlockRaceCtx *ctx = (SeqlockRaceCtx *)arg;
+    uint32_t reads = 0u;
+    while (__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE) == 0u || reads < 2000u) {
+        ZizhanBatteryTempSnapshot snap;
+        if (zizhan_batt_temp_read(&ctx->slot, &snap)) {
+            if (snap.adsp_ready == 0u) {
+                assert(snap.valid == 0u);
+            }
+            if (snap.mono_sec >= 1001ull) {
+                int32_t expected_temp = 300 + (int32_t)((snap.mono_sec - 1000ull) % 150ull);
+                assert(snap.temp_deci_c == expected_temp);
+            }
+            ++reads;
+        }
+        if (reads >= 25000u && __atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE) != 0u) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void test_cross_thread_adsp_down_preserves_seqlock(void)
+{
+    SeqlockRaceCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    pthread_t tw, ts, tr;
+    assert(pthread_create(&tw, NULL, seqlock_writer_thread, &ctx) == 0);
+    assert(pthread_create(&ts, NULL, seqlock_ssr_thread, &ctx) == 0);
+    assert(pthread_create(&tr, NULL, seqlock_reader_thread, &ctx) == 0);
+    assert(pthread_join(tw, NULL) == 0);
+    assert(pthread_join(ts, NULL) == 0);
+    assert(pthread_join(tr, NULL) == 0);
+
+    uint32_t final_seq = __atomic_load_n(&ctx.slot.seq, __ATOMIC_ACQUIRE);
+    assert((final_seq & 1u) == 0u);
+    assert(final_seq == 40000u); /* Exactly 20000 single-writer publishes * 2, zero interference from adsp_down */
 }
 
 static void test_battery_thermal_coupling_and_ssr_staleness(void)
@@ -174,14 +249,52 @@ static void test_extended_tsens_and_boot_gate(void)
     assert(zizhan_thermal_ext_arbitrate(&soc_cfg, &batt_cfg, &ext, &s, &cool_batt, 2ull) == ZizhanThermalFresh);
     assert(ext.aux_cpu_level == 4u && ext.aux_gpu_level == 4u);
     assert(ext.effective_gpu_level == 4u);
+
+    /* Gate A P0 regression: transient VALID==0 on cpuss-3 (tsens0[4]) while cpuss-0 (tsens0[1])
+     * is over-temperature (94.0 C >= 90.0 C) MUST still clamp immediately AND keep cpu_all==0
+     * to block premature release until all 17 extended CPU sensors are valid again. */
+    ZizhanThermalExtState p0_ext;
+    zizhan_thermal_ext_init(&p0_ext);
+    s.temp_mc[1][8] = 45000;
+    s.temp_mc[0][1] = 94000; /* cpuss-0 hot */
+    s.valid_mask[0] = (uint16_t)(0xffffu & ~(1u << 4u)); /* cpuss-3 transient VALID==0 */
+    s.time_us = 3000000ull;
+    assert(zizhan_thermal_ext_arbitrate(&soc_cfg, &batt_cfg, &p0_ext, &s, &cool_batt, 3ull) == ZizhanThermalFresh);
+    assert(p0_ext.soc.cpu_level == 4u && p0_ext.effective_cpu_level == 4u);
+
+    /* Even if cpuss-0 cools to 45.0 C, missing cpuss-3 VALID==0 must block premature release across 5 fresh ticks */
+    s.temp_mc[0][1] = 45000;
+    for (unsigned tick = 1u; tick <= 5u; ++tick) {
+        s.time_us = 3000000ull + (uint64_t)tick * 1000000ull;
+        assert(zizhan_thermal_ext_arbitrate(&soc_cfg, &batt_cfg, &p0_ext, &s, &cool_batt, 3ull + tick) == ZizhanThermalFresh);
+        assert(p0_ext.soc.cpu_level == 4u && p0_ext.effective_cpu_level == 4u);
+    }
+
+    /* Once cpuss-3 regains VALID==1 (all 17 sensors valid & cool), 3 fresh ticks step down cleanly */
+    s.valid_mask[0] = 0xffffu;
+    for (unsigned tick = 6u; tick <= 8u; ++tick) {
+        s.time_us = 3000000ull + (uint64_t)tick * 1000000ull;
+        assert(zizhan_thermal_ext_arbitrate(&soc_cfg, &batt_cfg, &p0_ext, &s, &cool_batt, 3ull + tick) == ZizhanThermalFresh);
+    }
+    assert(p0_ext.soc.cpu_level == 3u && p0_ext.effective_cpu_level == 3u);
+
+    /* Bank-0 transient invalidation while bank-1 cpu-0-0 (tsens1[1]=93.0 C) is hot still clamps CPU without bogus GPU clamp */
+    s.bank_valid[0] = 0u;
+    s.valid_mask[0] = 0xffffu; /* stale mask bits when bank_valid[0]==0 must not trigger GPU */
+    s.temp_mc[0][14] = 99000;
+    s.temp_mc[1][1] = 93000;
+    s.time_us = 12000000ull;
+    assert(zizhan_thermal_ext_arbitrate(&soc_cfg, &batt_cfg, &p0_ext, &s, &cool_batt, 12ull) == ZizhanThermalFresh);
+    assert(p0_ext.soc.cpu_level == 7u && p0_ext.soc.gpu_level == 0u);
 }
 
 int main(void)
 {
     test_write_safety_guardrails();
     test_poll_cadence_and_seqlock_snapshot();
+    test_cross_thread_adsp_down_preserves_seqlock();
     test_battery_thermal_coupling_and_ssr_staleness();
     test_extended_tsens_and_boot_gate();
-    puts("PASS zizhan-battery-policy: HARD NO-GO blocks, 0x31 prop=10/12 bounds, 45s SSR skip, and cpuss/aux TSENS arbitration");
+    puts("PASS zizhan-battery-policy: HARD NO-GO blocks, 0x31 prop=10/12 bounds, cross-thread seqlock, and transient-VALID/cpuss/aux TSENS arbitration");
     return 0;
 }

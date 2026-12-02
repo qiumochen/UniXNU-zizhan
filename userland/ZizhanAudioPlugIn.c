@@ -513,22 +513,18 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
 }
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)o; (void)client;
-    if (!ready()) return kAudioHardwareNotRunningError;
+    if (!ready()) {
+        return kAudioHardwareNotRunningError;
+    }
     // HAL queries this clock while discovering an idle device too. The
     // shared anchor is established when the physical service is published.
-    uint32_t seq;
-    uint64_t anchor;
-    zizhan_audio_hal_read_anchor(gControl, &seq, &anchor);
-    const uint64_t now = mach_absolute_time();
-    if (gHalSync.initialized && seq != gHalSync.observed_out_seq) {
-        zizhan_audio_hal_sync_start(gControl, &gHalSync, now, gHostTicksPerFrame);
-    }
-    const Float64 period = gHostTicksPerFrame * ZIZHAN_AUDIO_RING_FRAMES;
-    const uint64_t origin = anchor + (uint64_t)((Float64)gHalSync.zero_origin * gHostTicksPerFrame);
-    const uint64_t wraps = now > origin ? (uint64_t)((Float64)(now - origin) / period) : 0;
-    *sampleTime = (Float64)(gHalSync.zero_origin + wraps * ZIZHAN_AUDIO_RING_FRAMES);
-    *hostTime = origin + (uint64_t)((Float64)wraps * period);
-    *seed = 1 + seq / 2 + gHalSync.zero_seed;
+    uint64_t st_sample = 0ull, st_host = 0ull, st_seed = 0ull;
+    zizhan_audio_hal_get_zero_timestamp(
+        gControl, &gHalSync, mach_absolute_time(), gHostTicksPerFrame,
+        &st_sample, &st_host, &st_seed);
+    *sampleTime = (Float64)st_sample;
+    *hostTime = st_host;
+    *seed = st_seed;
     return 0;
 }
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
@@ -562,13 +558,9 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     if (!ready()) return kAudioHardwareNotRunningError;
     if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream) {
         const Float32 *src = main;
-        uint64_t prev_seed = gHalSync.zero_seed;
         uint64_t t = zizhan_audio_hal_reconcile_write_cursor(
             gControl, &gHalSync, (uint64_t)info->mOutputTime.mSampleTime, frames,
             mach_absolute_time(), gHostTicksPerFrame);
-        if (gHalSync.zero_seed != prev_seed && gHost) {
-            gHost->RequestDeviceConfigurationChange(gHost, kDevice, 0, NULL);
-        }
         const Float32 gain = gVolume;
         const Boolean active = atomic_load(&gOutActive);
         for (UInt32 i = 0; i < frames; ++i, ++t) {

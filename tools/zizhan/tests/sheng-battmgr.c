@@ -24,6 +24,13 @@ static void make_reply(uint8_t out[24], uint32_t opcode, uint32_t prop, int32_t 
     put32(out + 20, result);
 }
 
+static void make_set_ack16(uint8_t out[16], uint32_t opcode, uint32_t resp_status) {
+    put32(out + 0, SHENG_BATTMGR_OWNER);
+    put32(out + 4, SHENG_BATTMGR_TYPE_REQUEST);
+    put32(out + 8, opcode);
+    put32(out + 12, resp_status);
+}
+
 static void answer_cycle(ShengBattmgr *b, int board_ok) {
     uint8_t req[SHENG_BATTMGR_REQUEST_BYTES], rep[24];
     unsigned steps = 0;
@@ -205,19 +212,107 @@ int main(void) {
     assert(s.raw_mah == 3255); /* NOT truncated to 3 mAh! */
     assert(s.adapter_watts == 67);
 
-    /* Non-persistent BC_BATTERY_STATUS_SET (0x31) prop=10 stepped thermal level */
+    /* Non-persistent BC_BATTERY_STATUS_SET (0x31) prop=10 stepped thermal level + 16B PMIC GLINK ACK + level-0 idempotency */
     assert(sheng_battmgr_set_thermal_level(&bz, 16u) < 0); /* >= 16 rejected */
     assert(sheng_battmgr_set_thermal_level(&bz, 5u) == 0);
     {
-        uint8_t set_req[SHENG_BATTMGR_REQUEST_BYTES], set_rep[24];
+        uint8_t set_req[SHENG_BATTMGR_REQUEST_BYTES], ack16[16];
         assert(sheng_battmgr_next(&bz, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
         assert(le32(set_req + 8) == SHENG_BATTMGR_OP_BATTERY_SET);
         assert(le32(set_req + 16) == 10u && le32(set_req + 20) == 5u);
-        make_reply(set_rep, SHENG_BATTMGR_OP_BATTERY_SET, 10u, 5, 0);
-        assert(sheng_battmgr_receive(&bz, set_rep, sizeof set_rep) == BmAnswer);
-        assert(bz.chg_therm_applied == 5u && bz.batt_sets == 1u);
+        /* Short 12-byte frame is rejected without clearing batt_set_in_flight */
+        make_set_ack16(ack16, SHENG_BATTMGR_OP_BATTERY_SET, 0u);
+        assert(sheng_battmgr_receive(&bz, ack16, 12u) == BmIgnored);
+        assert(bz.batt_set_in_flight == 1u);
+        /* Authentic 16-byte PMIC GLINK ACK succeeds */
+        assert(sheng_battmgr_receive(&bz, ack16, sizeof ack16) == BmAnswer);
+        assert(bz.chg_therm_applied == 5u && bz.chg_therm_synced == 1u && bz.batt_sets == 1u);
+
+        /* Step back down to 0 via 16B ACK, then verify 60x 1 Hz level-0 calls emit ZERO 0x31 packets */
+        assert(sheng_battmgr_set_thermal_level(&bz, 0u) == 0);
+        assert(sheng_battmgr_next(&bz, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(le32(set_req + 16) == 10u && le32(set_req + 20) == 0u);
+        assert(sheng_battmgr_receive(&bz, ack16, sizeof ack16) == BmAnswer);
+        assert(bz.chg_therm_applied == 0u && bz.chg_therm_synced == 1u && bz.batt_sets == 2u);
+        for (unsigned tick = 0u; tick < 60u; ++tick) {
+            assert(sheng_battmgr_set_thermal_level(&bz, 0u) == 0);
+            assert(bz.chg_therm_due == 0u);
+            assert(sheng_battmgr_next(&bz, set_req) == 0u);
+        }
+        assert(bz.batt_sets == 2u);
     }
 
-    printf("PASS sheng-battmgr: Xiaomi SM8475/SM8550 OEM maps, adaptive BmCharge mAh/uAh, 0x31 soft thermal vote, and timeout recovery\n");
+    /* 6. Cold-boot level-0 idempotency + post-cycle fcc_limit_ua with fcc_tries < 3 cap (never starves b->cursor) */
+    {
+        ShengBattmgr bf;
+        uint8_t set_req[SHENG_BATTMGR_REQUEST_BYTES], ack16[16];
+        sheng_battmgr_init(&bf);
+        bf.board_get = ShengBmBoardZizhan;
+
+        /* Cold-boot level 0 syncs at most once, then stays silent at 1 Hz */
+        assert(sheng_battmgr_set_thermal_level(&bf, 0u) == 0);
+        assert(sheng_battmgr_next(&bf, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        make_set_ack16(ack16, SHENG_BATTMGR_OP_BATTERY_SET, 0u);
+        assert(sheng_battmgr_receive(&bf, ack16, sizeof ack16) == BmAnswer);
+        for (unsigned tick = 0u; tick < 10u; ++tick) {
+            assert(sheng_battmgr_set_thermal_level(&bf, 0u) == 0);
+            assert(sheng_battmgr_next(&bf, set_req) == 0u);
+        }
+
+        /* Configure fcc_limit_ua=1500000 uA: does NOT fire before a cycle completes */
+        assert(sheng_battmgr_set_fcc_limit_ua(&bf, 1500000u) == 0);
+        assert(bf.fcc_due == 0u);
+        assert(sheng_battmgr_next(&bf, set_req) == 0u);
+
+        /* Try 1 after Cycle 1: 16B NACK (status=22) does not immediately re-queue or block Cycle 2 */
+        sheng_battmgr_refresh(&bf, 1);
+        answer_cycle(&bf, 1);
+        assert(bf.cycles_done == 1u && bf.fcc_due == 1u);
+        assert(sheng_battmgr_next(&bf, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(le32(set_req + 8) == SHENG_BATTMGR_OP_BATTERY_SET && le32(set_req + 16) == 12u && le32(set_req + 20) == 1500000u);
+        make_set_ack16(ack16, SHENG_BATTMGR_OP_BATTERY_SET, 22u);
+        assert(sheng_battmgr_receive(&bf, ack16, sizeof ack16) == BmAnswer);
+        assert(bf.fcc_tries == 1u && bf.fcc_applied_ua == 0u && bf.fcc_due == 0u);
+        assert(sheng_battmgr_next(&bf, set_req) == 0u);
+
+        /* Try 2 after Cycle 2: timeout does not block Cycle 3 */
+        sheng_battmgr_refresh(&bf, 0);
+        answer_cycle(&bf, 1);
+        assert(bf.cycles_done == 2u && bf.fcc_due == 1u);
+        assert(sheng_battmgr_next(&bf, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        sheng_battmgr_timeout(&bf);
+        assert(bf.fcc_tries == 2u && bf.batt_set_in_flight == 0u && bf.fcc_due == 0u);
+
+        /* Try 3 after Cycle 3: 16B NACK hits fcc_tries == 3 cap */
+        sheng_battmgr_refresh(&bf, 0);
+        answer_cycle(&bf, 1);
+        assert(bf.cycles_done == 3u && bf.fcc_due == 1u);
+        assert(sheng_battmgr_next(&bf, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(sheng_battmgr_receive(&bf, ack16, sizeof ack16) == BmAnswer);
+        assert(bf.fcc_tries == 3u && bf.fcc_applied_ua == 0u);
+
+        /* Cycles 4 & 5 run completely unblocked with zero further 0x31 prop=12 retries */
+        sheng_battmgr_refresh(&bf, 0);
+        answer_cycle(&bf, 1);
+        assert(bf.cycles_done == 4u && bf.fcc_due == 0u);
+        assert(sheng_battmgr_next(&bf, set_req) == 0u);
+        sheng_battmgr_refresh(&bf, 0);
+        answer_cycle(&bf, 1);
+        assert(bf.cycles_done == 5u && bf.fcc_due == 0u);
+
+        /* Changing fcc_limit_ua to a new value (2000000 uA) resets tries and applies cleanly via 16B ACK */
+        assert(sheng_battmgr_set_fcc_limit_ua(&bf, 2000000u) == 0);
+        assert(bf.fcc_tries == 0u);
+        sheng_battmgr_refresh(&bf, 0);
+        answer_cycle(&bf, 1);
+        assert(bf.fcc_due == 1u);
+        assert(sheng_battmgr_next(&bf, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(le32(set_req + 20) == 2000000u);
+        make_set_ack16(ack16, SHENG_BATTMGR_OP_BATTERY_SET, 0u);
+        assert(sheng_battmgr_receive(&bf, ack16, sizeof ack16) == BmAnswer);
+        assert(bf.fcc_applied_ua == 2000000u);
+    }
+
+    printf("PASS sheng-battmgr: Xiaomi SM8475/SM8550 OEM maps, 16B ACK, level-0 idempotency, fcc_tries<3 cap, and timeout recovery\n");
     return 0;
 }

@@ -144,7 +144,14 @@ int sheng_battmgr_set_thermal_level(ShengBattmgr *b, uint8_t level)
     if (rc != ZIZHAN_BATT_WRITE_OK) {
         return rc;
     }
-    b->chg_therm_wanted = level;
+    if (b->chg_therm_wanted != level) {
+        b->chg_therm_wanted = level;
+        b->chg_therm_tries = 0u;
+    }
+    if ((b->chg_therm_synced && b->chg_therm_applied == level) || b->chg_therm_tries >= 3u) {
+        b->chg_therm_due = 0u;
+        return 0;
+    }
     b->chg_therm_due = 1u;
     return 0;
 }
@@ -156,13 +163,20 @@ int sheng_battmgr_set_fcc_limit_ua(ShengBattmgr *b, uint32_t fcc_ua)
     }
     if (fcc_ua == 0u) {
         b->fcc_limit_ua = 0u;
+        b->fcc_applied_ua = 0u;
+        b->fcc_due = 0u;
+        b->fcc_tries = 0u;
         return 0;
     }
     int rc = zizhan_batt_write_guard(SHENG_BATTMGR_OP_BATTERY_SET, ZIZHAN_BM_PROP_CHG_CURRENT, (int32_t)fcc_ua);
     if (rc != ZIZHAN_BATT_WRITE_OK) {
         return rc;
     }
-    b->fcc_limit_ua = fcc_ua;
+    if (b->fcc_limit_ua != fcc_ua) {
+        b->fcc_limit_ua = fcc_ua;
+        b->fcc_tries = 0u;
+        b->fcc_due = 0u;
+    }
     return 0;
 }
 
@@ -171,19 +185,27 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
     if (b->in_flight || b->limit_in_flight || b->batt_set_in_flight) {
         return 0;
     }
-    if (b->chg_therm_due && (b->chg_therm_wanted != b->chg_therm_applied || b->chg_therm_wanted == 0u)) {
-        if (zizhan_batt_encode_thermal_level_req(b->chg_therm_wanted, out) == SHENG_BATTMGR_REQUEST_BYTES) {
+    if (b->chg_therm_due) {
+        if ((!b->chg_therm_synced || b->chg_therm_wanted != b->chg_therm_applied) &&
+            b->chg_therm_tries < 3u &&
+            zizhan_batt_encode_thermal_level_req(b->chg_therm_wanted, out) == SHENG_BATTMGR_REQUEST_BYTES) {
             b->chg_therm_due = 0u;
+            b->chg_therm_tries++;
             b->batt_set_in_flight = 1u;
             b->batt_set_prop = ZIZHAN_BM_PROP_CHG_CTRL_LIM;
             return SHENG_BATTMGR_REQUEST_BYTES;
         }
         b->chg_therm_due = 0u;
     }
-    if (b->fcc_limit_ua != 0u && b->fcc_applied_ua != b->fcc_limit_ua) {
-        if (zizhan_batt_encode_set_request(
-                SHENG_BATTMGR_OP_BATTERY_SET, ZIZHAN_BM_PROP_CHG_CURRENT, (int32_t)b->fcc_limit_ua, out) ==
+    if (b->fcc_due) {
+        if (b->fcc_limit_ua == 0u || b->fcc_applied_ua == b->fcc_limit_ua || b->fcc_tries >= 3u ||
+            zizhan_batt_encode_set_request(
+                SHENG_BATTMGR_OP_BATTERY_SET, ZIZHAN_BM_PROP_CHG_CURRENT, (int32_t)b->fcc_limit_ua, out) !=
             (int)SHENG_BATTMGR_REQUEST_BYTES) {
+            b->fcc_due = 0u;
+        } else {
+            b->fcc_due = 0u;
+            b->fcc_tries++;
             b->batt_set_in_flight = 1u;
             b->batt_set_prop = ZIZHAN_BM_PROP_CHG_CURRENT;
             return SHENG_BATTMGR_REQUEST_BYTES;
@@ -245,13 +267,28 @@ static void check_limit(ShengBattmgr *b)
     b->limit_due = want;
 }
 
+/* After a cycle: schedule opt-in FCC soft limit if not yet applied, bounded to three tries so b->cursor never starves. */
+static void check_fcc(ShengBattmgr *b)
+{
+    if (!b->fcc_limit_ua || b->fcc_tries >= 3u) {
+        return;
+    }
+    if (b->fcc_applied_ua == b->fcc_limit_ua) {
+        return;
+    }
+    b->fcc_due = 1u;
+}
+
 /* Ends the cycle when the cursor ran past the last field; starts the remembered one. Returns 1 when a cycle ended. */
 static int finish(ShengBattmgr *b)
 {
-    if (b->cursor == NO_CYCLE || b->cursor < BmFields) return 0;
+    if (b->cursor == NO_CYCLE || b->cursor < BmFields) {
+        return 0;
+    }
     b->cursor = NO_CYCLE;
     b->cycles_done++;
     check_limit(b);
+    check_fcc(b);
     if (b->refresh_wanted) {
         const int slow = b->refresh_wanted == 2;
         b->refresh_wanted = 0;
@@ -305,7 +342,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         return BmEnabled;
     }
     if (opcode == SHENG_BATTMGR_OP_BATTERY_SET) {
-        if (!b->batt_set_in_flight || length < 20) {
+        if (!b->batt_set_in_flight || length < 16) {
             b->ignored++;
             return BmIgnored;
         }
@@ -315,8 +352,11 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
             b->batt_sets++;
             if (b->batt_set_prop == ZIZHAN_BM_PROP_CHG_CTRL_LIM) {
                 b->chg_therm_applied = b->chg_therm_wanted;
+                b->chg_therm_synced = 1u;
+                b->chg_therm_tries = 0u;
             } else if (b->batt_set_prop == ZIZHAN_BM_PROP_CHG_CURRENT) {
                 b->fcc_applied_ua = b->fcc_limit_ua;
+                b->fcc_tries = 0u;
             }
         }
         b->batt_set_in_flight = 0u;

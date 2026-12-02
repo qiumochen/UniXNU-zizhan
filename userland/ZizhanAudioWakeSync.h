@@ -20,8 +20,10 @@ extern "C" {
 typedef struct {
     uint64_t zero_origin;
     uint64_t zero_seed;
-    uint32_t observed_out_seq;
-    uint8_t initialized;
+    uint32_t clock_out_seq;
+    uint32_t io_out_seq;
+    uint8_t clock_initialized;
+    uint8_t io_initialized;
 } ZizhanAudioHalSyncState;
 
 static inline void zizhan_audio_hal_read_anchor(
@@ -67,6 +69,22 @@ static inline uint64_t zizhan_audio_hal_elapsed_frames(
     return (uint64_t)((double)(now_host - anchor_host) / ticks_per_frame);
 }
 
+static inline void zizhan_audio_hal_rebase_clock(
+    ZizhanAudioHalSyncState *st,
+    uint32_t seq,
+    uint64_t anchor,
+    uint64_t written,
+    uint64_t now_host,
+    double ticks_per_frame)
+{
+    uint64_t elapsed = zizhan_audio_hal_elapsed_frames(now_host, anchor, ticks_per_frame);
+    uint64_t origin = elapsed > written ? elapsed : written;
+    __atomic_store_n(&st->zero_origin, origin, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->clock_initialized, 1u, __ATOMIC_RELEASE);
+    (void)__atomic_add_fetch(&st->zero_seed, 1ull, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&st->clock_out_seq, seq, __ATOMIC_RELEASE);
+}
+
 static inline void zizhan_audio_hal_sync_start(
     const volatile ZizhanAudioControl *c,
     ZizhanAudioHalSyncState *st,
@@ -79,22 +97,61 @@ static inline void zizhan_audio_hal_sync_start(
     uint32_t seq = 0u;
     uint64_t anchor = 0ull;
     zizhan_audio_hal_read_anchor(c, &seq, &anchor);
-    uint64_t elapsed = zizhan_audio_hal_elapsed_frames(now_host, anchor, ticks_per_frame);
     uint64_t written = 0ull;
     if (!zizhan_audio_written_stable(c, &written)) {
         written = 0ull;
     }
-    st->zero_origin = elapsed > written ? elapsed : written;
-    st->observed_out_seq = seq;
-    st->initialized = 1u;
-    st->zero_seed += 1ull;
+    zizhan_audio_hal_rebase_clock(st, seq, anchor, written, now_host, ticks_per_frame);
+    __atomic_store_n(&st->io_out_seq, seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->io_initialized, 1u, __ATOMIC_RELEASE);
+}
+
+/* Lock-free GetZeroTimeStamp helper: updates only `clock_out_seq` (never `io_out_seq`),
+ * so `GetZeroTimeStamp` observing a new `out_seq` before `DoIOOperation` never masks
+ * `DoIOOperation`'s write-cursor resynchronization or allows stale sampleTime writes. */
+static inline void zizhan_audio_hal_get_zero_timestamp(
+    const volatile ZizhanAudioControl *c,
+    ZizhanAudioHalSyncState *st,
+    uint64_t now_host,
+    double ticks_per_frame,
+    uint64_t *sample_time_out,
+    uint64_t *host_time_out,
+    uint64_t *seed_out)
+{
+    uint32_t seq = 0u;
+    uint64_t anchor = 0ull;
+    zizhan_audio_hal_read_anchor(c, &seq, &anchor);
+    if (st &&
+        __atomic_load_n(&st->clock_initialized, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&st->clock_out_seq, __ATOMIC_ACQUIRE) != seq) {
+        uint64_t written = 0ull;
+        if (!zizhan_audio_written_stable(c, &written)) {
+            written = 0ull;
+        }
+        zizhan_audio_hal_rebase_clock(st, seq, anchor, written, now_host, ticks_per_frame);
+    }
+    uint64_t z_origin = st ? __atomic_load_n(&st->zero_origin, __ATOMIC_ACQUIRE) : 0ull;
+    uint64_t z_seed = st ? __atomic_load_n(&st->zero_seed, __ATOMIC_ACQUIRE) : 0ull;
+    double period = ticks_per_frame * (double)ZIZHAN_AUDIO_RING_FRAMES;
+    uint64_t origin_host = anchor + (uint64_t)((double)z_origin * ticks_per_frame);
+    uint64_t wraps = (now_host > origin_host && period > 0.0)
+                     ? (uint64_t)((double)(now_host - origin_host) / period)
+                     : 0ull;
+    if (sample_time_out) {
+        *sample_time_out = z_origin + wraps * (uint64_t)ZIZHAN_AUDIO_RING_FRAMES;
+    }
+    if (host_time_out) {
+        *host_time_out = origin_host + (uint64_t)((double)wraps * period);
+    }
+    if (seed_out) {
+        *seed_out = 1ull + (uint64_t)(seq / 2u) + z_seed;
+    }
 }
 
 /* Reconciles the HAL write frame cursor before copying samples into the ring.
- * Detects kernel `out_seq` transitions (deep-sleep wake / ADSP restart) or
- * backward sampleTime skew relative to `out_written`, realigns `zero_origin`,
- * increments `zero_seed` so CoreAudio audiomxd refreshes its clock mapping, and
- * returns a contiguous starting sample index `t >= written`. */
+ * Tracks `io_out_seq` independently of `GetZeroTimeStamp`, uses atomic loads/stores
+ * on shared `zero_origin` / `zero_seed`, and guards against both initial `out_seq`
+ * resets and any subsequent pre-seed stale `sampleTime` when `written == 0`. */
 static inline uint64_t zizhan_audio_hal_reconcile_write_cursor(
     const volatile ZizhanAudioControl *c,
     ZizhanAudioHalSyncState *st,
@@ -116,23 +173,28 @@ static inline uint64_t zizhan_audio_hal_reconcile_write_cursor(
         written = 0ull;
     }
 
-    int seq_changed = (!st->initialized || seq != st->observed_out_seq) ? 1 : 0;
+    uint8_t io_init = __atomic_load_n(&st->io_initialized, __ATOMIC_ACQUIRE);
+    uint32_t prev_io_seq = __atomic_load_n(&st->io_out_seq, __ATOMIC_ACQUIRE);
+    int seq_changed = (!io_init || seq != prev_io_seq) ? 1 : 0;
     if (seq_changed) {
-        uint64_t elapsed = zizhan_audio_hal_elapsed_frames(now_host, anchor, ticks_per_frame);
-        st->zero_origin = elapsed > written ? elapsed : written;
-        st->observed_out_seq = seq;
-        st->initialized = 1u;
-        st->zero_seed += 1ull;
+        if (__atomic_load_n(&st->clock_initialized, __ATOMIC_ACQUIRE) == 0u ||
+            __atomic_load_n(&st->clock_out_seq, __ATOMIC_ACQUIRE) != seq) {
+            zizhan_audio_hal_rebase_clock(st, seq, anchor, written, now_host, ticks_per_frame);
+        }
+        __atomic_store_n(&st->io_out_seq, seq, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->io_initialized, 1u, __ATOMIC_RELEASE);
     }
 
+    uint64_t zero_origin = __atomic_load_n(&st->zero_origin, __ATOMIC_ACQUIRE);
     uint64_t cursor = requested_sample_time;
-    if (seq_changed && written == 0ull) {
-        cursor = st->zero_origin;
+    if ((seq_changed && written == 0ull) ||
+        (have_written && written == 0ull && cursor > zero_origin + ZIZHAN_AUDIO_RING_FRAMES)) {
+        cursor = zero_origin;
     } else if (have_written && cursor + (uint64_t)frames <= written) {
         cursor = written;
         if (!seq_changed && written - requested_sample_time > ZIZHAN_AUDIO_RING_FRAMES) {
-            st->zero_origin = written;
-            st->zero_seed += 1ull;
+            __atomic_store_n(&st->zero_origin, written, __ATOMIC_RELEASE);
+            (void)__atomic_add_fetch(&st->zero_seed, 1ull, __ATOMIC_ACQ_REL);
         }
     }
     return cursor;

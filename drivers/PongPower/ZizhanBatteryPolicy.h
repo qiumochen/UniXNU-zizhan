@@ -193,15 +193,16 @@ typedef struct {
 } ZizhanBatteryTempSnapshot;
 
 typedef struct {
-    volatile uint32_t seq;
-    volatile int32_t temp_deci_c;
-    volatile uint64_t mono_sec;
-    volatile uint8_t usb_online;
-    volatile uint8_t charging;
-    volatile uint8_t adsp_ready;
-    volatile uint8_t valid;
+    uint32_t seq;
+    uint32_t adsp_ready;
+    int32_t temp_deci_c;
+    uint64_t mono_sec;
+    uint8_t usb_online;
+    uint8_t charging;
+    uint8_t valid;
 } ZizhanBatteryTempSlot;
 
+/* Single-writer publish: MUST be called only on AppleSmartBattery's serialized IOWorkLoop. */
 static inline void zizhan_batt_temp_publish(
     ZizhanBatteryTempSlot *slot,
     int32_t temp_deci_c,
@@ -214,26 +215,26 @@ static inline void zizhan_batt_temp_publish(
         return;
     }
     uint32_t s = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&slot->seq, s + 1u, __ATOMIC_RELEASE);
-    slot->temp_deci_c = temp_deci_c;
-    slot->mono_sec = mono_sec;
-    slot->usb_online = usb_online ? 1u : 0u;
-    slot->charging = charging ? 1u : 0u;
-    slot->adsp_ready = 1u;
-    slot->valid = temp_valid ? 1u : 0u;
-    __atomic_store_n(&slot->seq, s + 2u, __ATOMIC_RELEASE);
+    uint32_t odd = (s & ~1u) + 1u;
+    __atomic_store_n(&slot->seq, odd, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&slot->temp_deci_c, temp_deci_c, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->mono_sec, mono_sec, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->usb_online, usb_online ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->charging, charging ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->valid, temp_valid ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->seq, odd + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->adsp_ready, 1u, __ATOMIC_RELEASE);
 }
 
+/* Async SSR / channel-down invalidation: safe from any interrupt or DSP callback thread
+ * because it writes only the independent atomic adsp_ready flag and never touches seq. */
 static inline void zizhan_batt_temp_mark_adsp_down(ZizhanBatteryTempSlot *slot)
 {
     if (!slot) {
         return;
     }
-    uint32_t s = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&slot->seq, s + 1u, __ATOMIC_RELEASE);
-    slot->adsp_ready = 0u;
-    slot->valid = 0u;
-    __atomic_store_n(&slot->seq, s + 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->adsp_ready, 0u, __ATOMIC_RELEASE);
 }
 
 static inline int zizhan_batt_temp_read(const ZizhanBatteryTempSlot *slot, ZizhanBatteryTempSnapshot *out)
@@ -246,16 +247,20 @@ static inline int zizhan_batt_temp_read(const ZizhanBatteryTempSlot *slot, Zizha
         if ((s1 & 1u) != 0u) {
             continue;
         }
+        uint32_t ready1 = __atomic_load_n(&slot->adsp_ready, __ATOMIC_ACQUIRE);
         ZizhanBatteryTempSnapshot snap;
-        snap.temp_deci_c = slot->temp_deci_c;
-        snap.mono_sec = slot->mono_sec;
-        snap.usb_online = slot->usb_online;
-        snap.charging = slot->charging;
-        snap.adsp_ready = slot->adsp_ready;
-        snap.valid = slot->valid;
+        snap.temp_deci_c = __atomic_load_n(&slot->temp_deci_c, __ATOMIC_RELAXED);
+        snap.mono_sec = __atomic_load_n(&slot->mono_sec, __ATOMIC_RELAXED);
+        snap.usb_online = __atomic_load_n(&slot->usb_online, __ATOMIC_RELAXED);
+        snap.charging = __atomic_load_n(&slot->charging, __ATOMIC_RELAXED);
+        uint8_t raw_valid = __atomic_load_n(&slot->valid, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint32_t s2 = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
         if (s1 == s2) {
+            uint32_t ready2 = __atomic_load_n(&slot->adsp_ready, __ATOMIC_ACQUIRE);
+            uint8_t ready = (ready1 != 0u && ready2 != 0u) ? 1u : 0u;
+            snap.adsp_ready = ready;
+            snap.valid = ready ? raw_valid : 0u;
             *out = snap;
             return 1;
         }

@@ -83,7 +83,7 @@ class AppleSmartBattery : public IOPMPowerSource {
     IOSimpleLock *ringLock = nullptr;
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
     uint32_t ringHead = 0, ringCount = 0;
-    volatile uint32_t channelUp = 0, channelChanged = 0, forceRefresh = 0, pendingThermReq = 0;
+    volatile uint32_t channelUp = 0, channelChanged = 0, forceRefresh = 0, pendingThermReq = 0, syncedThermState = 0;
     bool wasUp = false, published = false, healthDiagLogged = false, usbOnline = false;
     uint8_t boardGet = ShengBmBoardZizhan;
     int bootVoltageMv = 0;
@@ -225,7 +225,9 @@ class AppleSmartBattery : public IOPMPowerSource {
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1 ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         usbOnline = s.external != 0;
-        zizhan_batt_temp_publish(&gBatteryTempSlot, s.temperature / 10, monoSecNow(), s.external, s.charging, s.temperature_valid);
+        if (__atomic_load_n(&channelUp, __ATOMIC_ACQUIRE) != 0u) {
+            zizhan_batt_temp_publish(&gBatteryTempSlot, s.temperature / 10, monoSecNow(), s.external, s.charging, s.temperature_valid);
+        }
         refresh->setTimeoutMS(zizhan_batt_poll_interval_ms(refreshMs(), s.external, 1));
         recordRaw();
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
@@ -297,7 +299,14 @@ class AppleSmartBattery : public IOPMPowerSource {
         native_battery_stats[14] = (native_battery_stats[14] & 0xffff) | (int32_t)(bm.ignored << 16);
     }
     void handle(int result) {
-        if (result == BmCycleDone) publish();
+        if (result == BmCycleDone) {
+            publish();
+        }
+        if (bm.chg_therm_synced) {
+            __atomic_store_n(&syncedThermState, static_cast<uint32_t>(bm.chg_therm_applied) + 1u, __ATOMIC_RELEASE);
+        } else if (bm.chg_therm_tries >= 3u) {
+            __atomic_store_n(&syncedThermState, static_cast<uint32_t>(bm.chg_therm_wanted) + 1u, __ATOMIC_RELEASE);
+        }
         pump();
         counters();
     }
@@ -317,6 +326,7 @@ class AppleSmartBattery : public IOPMPowerSource {
             }
             if (!up && self->wasUp) {
                 zizhan_batt_temp_mark_adsp_down(&gBatteryTempSlot);
+                __atomic_store_n(&self->syncedThermState, 0u, __ATOMIC_RELEASE);
                 self->usbOnline = false;
                 self->setBatteryInstalled(false);
                 self->setExternalConnected(false);
@@ -426,7 +436,12 @@ public:
         if (!inbox || !__atomic_load_n(&channelUp, __ATOMIC_ACQUIRE)) {
             return -1;
         }
-        __atomic_store_n(&pendingThermReq, static_cast<uint32_t>(level) + 1u, __ATOMIC_RELEASE);
+        const uint32_t targetState = static_cast<uint32_t>(level) + 1u;
+        if (__atomic_load_n(&syncedThermState, __ATOMIC_ACQUIRE) == targetState &&
+            __atomic_load_n(&pendingThermReq, __ATOMIC_ACQUIRE) == 0u) {
+            return 0;
+        }
+        __atomic_store_n(&pendingThermReq, targetState, __ATOMIC_RELEASE);
         inbox->interruptOccurred(nullptr, nullptr, 0);
         return 0;
     }

@@ -3089,10 +3089,124 @@ extern "C" int zizhan_vpu_kern_update_nal_params(void *owner_tag,
     }
     IOLockLock(gVpuLock);
     VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
-    if (!slot) {
+    if (!slot || !gHw || !gHw->hfiInitialized) {
         IOLockUnlock(gVpuLock);
-        return ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
+        return slot ? ZIZHAN_VPU_STATUS_ERR_BAD_STATE : ZIZHAN_VPU_STATUS_ERR_NOT_FOUND;
     }
+
+    /* [Gate B 6.0] When 22H374 switches CMFormatDescription dimensions in-place on an already
+     * streaming session ('dcan' -> 'dfin' -> 'dfrm(fdsc)'), perform a zero-allocation in-slot
+     * HFI session reset (STOP+CLOSE -> evict old MiniIOSurface SMMU entries & reset nextSurfIova ->
+     * OPEN+CONFIGURE on a fresh HFI session_id while keeping slot->sessionId, 180 MiB DMA buffers,
+     * base SMMU mappings, and PM active_sessions untouched) so the new resolution enters cleanly
+     * via the deterministic FirstIpsc zero-copy path without mid-stream OPSC/Backward stalls! */
+    if (slot->multi.hfi.output_started != 0 &&
+        width >= ZIZHAN_VPU_MIN_DIM && width <= slot->layout.max_coded_width &&
+        height >= ZIZHAN_VPU_MIN_DIM && height <= slot->layout.max_coded_height &&
+        (width != slot->multi.hfi.crop_width || height != slot->multi.hfi.crop_height)) {
+        auto *reinitCfg = static_cast<ZizhanVpuConfigArgs *>(
+            IOMallocData(sizeof(ZizhanVpuConfigArgs)));
+        if (!reinitCfg) {
+            IOLockUnlock(gVpuLock);
+            return ZIZHAN_VPU_STATUS_ERR_NO_MEMORY;
+        }
+        const uint32_t slotIdx = slot->slotIndex;
+        const uint32_t savedCodec = slot->multi.abi_codec;
+        const uint32_t savedPixFmt = slot->multi.pixel_format;
+        const uint32_t savedOrder = slot->multi.output_order;
+        const uint32_t openFlags =
+            (savedOrder == ZIZHAN_VPU_ORDER_DECODE) ? ZIZHAN_VPU_OPEN_FLAG_DECODE_ORDER : 0u;
+
+        ZizhanVpuMultiIo closeIo{};
+        fillMultiIoLocked(gHw, &closeIo, false);
+        int usePreemptCb = 0;
+        uint32_t closePolls = kCmdPollLimit;
+        zizhan_vpu_close_select_io_policy(
+            __atomic_load_n(&gSleepPreemptDeadlineMs, __ATOMIC_ACQUIRE),
+            zizhan_sleep_in_progress(),
+            kCmdPollLimit,
+            kSleepCmdPollLimit,
+            &usePreemptCb,
+            &closePolls);
+        closeIo.sleep_in_progress = (usePreemptCb != 0) ? sleepPreemptExpiredCb : nullptr;
+        closeIo.owner_aborted = nullptr;
+        closeIo.owner_abort_ctx = nullptr;
+        closeIo.cmd_poll_limit = closePolls;
+
+        const int closeRc = zizhan_vpu_multi_close(&slot->multi, &closeIo, &slot->layout);
+        if (slot->multi.hfi.hfi_error_code != 0u) {
+            gLastHfiErr = slot->multi.hfi.hfi_error_code;
+            const volatile uint8_t *sfrBase =
+                reinterpret_cast<const volatile uint8_t *>(gHw->queueBuf.va) + ZIZHAN_IRIS_SFR_OFFSET;
+            zizhan_vpu_extract_sfr_tail(sfrBase, gHw->fwVersion, gLastSfrTail);
+        }
+        bool otherActive = false;
+        for (uint32_t j = 0u; j < ZIZHAN_VPU_MAX_HW_SESSIONS; ++j) {
+            if (j != slotIdx && gSessions[j] && gSessions[j]->inUse) {
+                otherActive = true;
+                break;
+            }
+        }
+        const int faultAct = zizhan_vpu_close_fault_action(
+            closeRc,
+            slot->multi.hfi.sys_error,
+            watchdogFiredCb(nullptr),
+            otherActive ? 1 : 0);
+        if (faultAct != ZIZHAN_VPU_CLOSE_FAULT_NONE) {
+            IOFreeData(reinitCfg, sizeof(ZizhanVpuConfigArgs));
+            closeSlotLocked(slotIdx, true);
+            IOLockUnlock(gVpuLock);
+            return (closeRc < 0) ? closeRc : ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
+        }
+        if (evictSessionSurfaceCacheLocked(slot, true)) {
+            IOFreeData(reinitCfg, sizeof(ZizhanVpuConfigArgs));
+            closeSlotLocked(slotIdx, true);
+            IOLockUnlock(gVpuLock);
+            return ZIZHAN_VPU_STATUS_ERR_QUARANTINED;
+        }
+
+        bzero(slot->inputRingBuf.va, ZIZHAN_VPU_INPUT_RING_BYTES);
+        cleanToPoc(slot->inputRingBuf.va, ZIZHAN_VPU_INPUT_RING_BYTES);
+
+        uint32_t newHfiSid = gNextSessionId++;
+        if (newHfiSid == 0u) {
+            newHfiSid = gNextSessionId++;
+        }
+        ZizhanVpuMultiIo io{};
+        fillMultiIoLocked(gHw, &io);
+        io.owner_aborted = slot->ownerAbortFn;
+        io.owner_abort_ctx = slot->ownerAbortCtx;
+
+        int rrc = zizhan_vpu_multi_open(
+            &slot->multi, newHfiSid, savedCodec,
+            ZIZHAN_VPU_MAX_WIDTH, ZIZHAN_VPU_MAX_HEIGHT,
+            openFlags, &io, &slot->layout);
+        if (rrc == ZIZHAN_VPU_STATUS_OK) {
+            bzero(reinitCfg, sizeof(*reinitCfg));
+            reinitCfg->abi_version = ZIZHAN_VPU_ABI_VERSION;
+            reinitCfg->session_id = newHfiSid;
+            reinitCfg->nal_format = nal_format;
+            reinitCfg->pixel_format = savedPixFmt;
+            reinitCfg->output_order = savedOrder;
+            reinitCfg->width = width;
+            reinitCfg->height = height;
+            reinitCfg->extradata_bytes = extradata_bytes;
+            if (extradata_bytes > 0u) {
+                zizhan_vpu_mem_copy_local(reinitCfg->extradata, extradata, extradata_bytes);
+            }
+            uint32_t minBufs = 0u;
+            rrc = zizhan_vpu_multi_configure(
+                &slot->multi, reinitCfg, &io, &slot->layout,
+                reinterpret_cast<volatile uint8_t *>(slot->decodeBuf.va), &minBufs);
+        }
+        IOFreeData(reinitCfg, sizeof(ZizhanVpuConfigArgs));
+        if (rrc != ZIZHAN_VPU_STATUS_OK) {
+            closeSlotLocked(slotIdx, true);
+        }
+        IOLockUnlock(gVpuLock);
+        return rrc;
+    }
+
     const int rc = zizhan_vpu_nal_configure(
         &slot->multi.nal, slot->multi.abi_codec, nal_format, extradata, extradata_bytes);
     if (rc == ZIZHAN_VPU_STATUS_OK &&
@@ -3274,10 +3388,11 @@ extern "C" int zizhan_vpu_kern_decode_bitstream(void *owner_tag,
         rc != ZIZHAN_VPU_STATUS_ERR_ABORTED &&
         !slot->loggedDecodeFail) {
         slot->loggedDecodeFail = true;
-        IOLog("ZIZHAN_VPU_SERVICE: decode FAIL sess=%u fid=%llu rc=%d hfi=0x%x pkt=0x%x out=%d sfr=\"%.40s\"\n",
+        IOLog("ZIZHAN_VPU_SERVICE: decode FAIL sess=%u fid=%llu rc=%d hfi=0x%x pkt=0x%x out=%d qraw=%u zc=%d sfr=\"%.36s\"\n",
               session_id, static_cast<unsigned long long>(frame_id), rc,
               slot->multi.hfi.hfi_error_code, slot->multi.hfi.last_rx_pkt_type,
-              slot->multi.hfi.output_started, gLastSfrTail);
+              slot->multi.hfi.output_started, slot->multi.hfi.queued_raw_count,
+              slot->multi.zero_copy_mode, gLastSfrTail);
     }
     IOLockUnlock(gVpuLock);
     return rc;
@@ -3337,24 +3452,12 @@ extern "C" int zizhan_vpu_kern_needs_hw_drain(void *owner_tag, uint32_t session_
     }
     IOLockLock(gVpuLock);
     VpuSessionSlot *slot = findOwnedSlotLocked(owner_tag, session_id);
-    int needs = 0;
-    if (slot && gHw && gHw->hfiInitialized &&
-        slot->multi.ready_count == 0u &&
-        slot->multi.drain_completed == 0 &&
-        zizhan_vpu_multi_drain_already_idle(&slot->multi) == 0) {
-        if (slot->multi.hfi.input_started != 0) {
-            ZizhanVpuMultiIo io{};
-            fillMultiIoLocked(gHw, &io);
-            io.owner_aborted = slot->ownerAbortFn;
-            io.owner_abort_ctx = slot->ownerAbortCtx;
-            (void)zizhan_vpu_multi_poll(&io, &slot->layout, &slot->multi);
-        }
-        if (slot->multi.ready_count == 0u &&
-            slot->multi.drain_completed == 0 &&
-            zizhan_vpu_multi_drain_already_idle(&slot->multi) == 0) {
-            needs = 1;
-        }
-    }
+    const int needs = (slot &&
+                       slot->multi.ready_count == 0u &&
+                       slot->multi.drain_completed == 0 &&
+                       zizhan_vpu_multi_drain_already_idle(&slot->multi) == 0)
+                          ? 1
+                          : 0;
     IOLockUnlock(gVpuLock);
     return needs;
 }

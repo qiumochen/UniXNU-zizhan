@@ -59,8 +59,8 @@ constexpr uint32_t kMaxWorkQueueDepth     = 64u;
 constexpr uint32_t kMaxPendingOutMsgs     = 128u;
 constexpr size_t   kReplyScratchBytes     = ZIZHAN_VTPV_MAX_HOST_MSG_BYTES;
 constexpr size_t   kPlistScratchBytes     = 4096u;
-constexpr uint32_t kGuestReplyTimeoutMs   = 800u;
-constexpr uint32_t kVtDfrmTotalBudgetMs   = 1200u; /* Strictly < 2147.5 ms SendAndWaitForReply cap */
+constexpr uint32_t kGuestReplyTimeoutMs   = 1500u;
+constexpr uint32_t kVtDfrmTotalBudgetMs   = 1800u; /* Strictly < 2147.5 ms SendAndWaitForReply cap */
 constexpr uint32_t kVtDfrmPassMaxMs       = 1000u;
 constexpr uint32_t kVtDfrmPassMinMs       = 100u;
 constexpr uint32_t kVtWorkKindSleepPreempt = 0x534c5050u; /* 'SLPP' internal worker wakeup */
@@ -945,10 +945,21 @@ public:
                     s->pixelFormat = sbuf.fdsc.pixel_format;
                     s->hasSavedFormat = true;
                     if (!s->needReopenAfterSleep && s->vpuSessionId != 0u) {
+                        if (fdscResChanged &&
+                            zizhan_vpu_kern_is_output_started(s, s->vpuSessionId) != 0) {
+                            drainPendingFrameMetaOnWorker(s, ZIZHAN_VTPV_ERR_OK);
+                        }
                         const int urc = zizhan_vpu_kern_update_nal_params(
                             s, s->vpuSessionId, s->savedFormat.width, s->savedFormat.height,
                             s->savedFormat.nal_format,
                             s->savedExtradata, s->savedFormat.extradata_bytes);
+                        if (urc == ZIZHAN_VPU_STATUS_ERR_NOT_FOUND ||
+                            urc == ZIZHAN_VPU_STATUS_ERR_SLEEPING) {
+                            handleSleepPreemptOnWorker(s);
+                            emitDroppedFrameToGuest(
+                                s, guestFrm, dfl, msg->request_id, ZIZHAN_VTPV_ERR_OK, it);
+                            return;
+                        }
                         if (urc != ZIZHAN_VPU_STATUS_OK) {
                             vtErr = vpuStatusToVtErr(urc);
                             errStep = 2u;

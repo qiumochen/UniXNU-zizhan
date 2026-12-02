@@ -798,6 +798,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
                 st->drain_last_seen = 1;
                 ms->drain_completed = 1;
                 ms->drain_inflight = 0;
+            } else if (pkt_type == ZIZHAN_HFI_INFO_FLAG_PSC_LAST) {
+                /* Output-port PSC_LAST marker; keep distinct from session errors */
             } else if (pkt_type == ZIZHAN_HFI_INFO_UNSUPPORTED) {
                 st->hfi_error_code = pkt_type;
                 return ZIZHAN_VPU_DEC_ERR_UNSUPPORTED_STREAM;
@@ -809,7 +811,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
                 } else {
                     raw_noshow = 1;
                 }
-            } else if (pkt_sz >= 36u) {
+            } else if (pkt_sz >= 36u && pkt_port == ZIZHAN_HFI_PORT_BITSTREAM) {
                 const uint32_t v0 = zizhan_vpu_le32_get(p + 32u);
                 if (pkt_type == ZIZHAN_HFI_PROP_BITSTREAM_RESOLUTION) {
                     st->src_subcr.bitstream_resolution = v0;
@@ -834,11 +836,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
                     st->src_subcr.level = v0;
                 } else if (pkt_type == ZIZHAN_HFI_PROP_TIER) {
                     st->src_subcr.tier = v0;
-                } else if (pkt_type == ZIZHAN_HFI_PROP_PICTURE_TYPE &&
-                           pkt_port != ZIZHAN_HFI_PORT_BITSTREAM) {
-                    msg_pic_type = v0;
-                    st->picture_type = v0;
                 }
+            } else if (pkt_sz >= 36u &&
+                       pkt_type == ZIZHAN_HFI_PROP_PICTURE_TYPE &&
+                       pkt_port != ZIZHAN_HFI_PORT_BITSTREAM) {
+                const uint32_t v0 = zizhan_vpu_le32_get(p + 32u);
+                msg_pic_type = v0;
+                st->picture_type = v0;
             }
         }
         off += pkt_sz;
@@ -1021,7 +1025,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
                         st->output_done = 1;
                     }
                 } else {
-                    if ((b.flags & ZIZHAN_HFI_BUF_FW_FLAG_LAST) == 0u &&
+                    if ((b.flags & (ZIZHAN_HFI_BUF_FW_FLAG_LAST |
+                                    ZIZHAN_HFI_BUF_FW_FLAG_PSC_LAST)) == 0u &&
                         (raw_corrupt || raw_overflow || raw_noshow ||
                          (msg_pic_type & ZIZHAN_HFI_PICTURE_NOSHOW) != 0u)) {
                         zizhan_vpu_multi_note_frame_dropped(ms, b.timestamp);
@@ -2801,11 +2806,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_drain_step(ZizhanVpuMultiSession *ms,
             return ZIZHAN_VPU_STATUS_OK;
         }
     }
-    /* [Gate B 6.0] Harvest any already-arrived MSG_Q packets (e.g. a trailing PORT_BITSTREAM
-     * input_done that arrived microseconds after the matching DECODE_ORDER PORT_RAW output)
-     * BEFORE deciding whether HFI_CMD_DRAIN is needed! */
     if (zizhan_vpu_multi_poll(io, ly, ms) != ZIZHAN_VPU_DEC_OK) {
         ms->drain_inflight = 0;
+        out_dec->status = ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
         return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
     }
     if (zizhan_vpu_multi_pop_ready(
@@ -2837,48 +2840,6 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_drain_step(ZizhanVpuMultiSession *ms,
     if (ms->drain_completed) {
         *out_done = 1;
         return ZIZHAN_VPU_STATUS_OK;
-    }
-    /* [Gate B 6.0] In DECODE_ORDER, if every submitted frame has already emerged on PORT_RAW
-     * (frames_in <= frames_out + frames_dropped) and only the final PORT_BITSTREAM input_done
-     * packet is still in flight across NoC/MSG_Q, settle it boundedly without sending a spurious
-     * HFI_CMD_DRAIN right before an in-place DynamicIpsc format switch! */
-    if (!ms->drain_inflight &&
-        !ms->dynamic_ipsc_pending &&
-        ms->ready_count == 0u &&
-        ms->output_order == ZIZHAN_VPU_ORDER_DECODE &&
-        ms->frames_in <= (ms->frames_out + ms->frames_dropped) &&
-        !zizhan_vpu_multi_all_frames_accounted(ms)) {
-        for (uint32_t w = 0u; w < 32u && !zizhan_vpu_multi_all_frames_accounted(ms); ++w) {
-            if (zizhan_vpu_multi_poll(io, ly, ms) != ZIZHAN_VPU_DEC_OK) {
-                return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
-            }
-            if (zizhan_vpu_multi_all_frames_accounted(ms) ||
-                ms->ready_count > 0u ||
-                ms->dynamic_ipsc_pending != 0 ||
-                zizhan_vpu_multi_owner_aborted(io) ||
-                zizhan_vpu_multi_sleep_aborted(io)) {
-                break;
-            }
-            if (io->poll_pause_us) {
-                io->poll_pause_us(io->pause_ctx, 1000u);
-            }
-        }
-        if (zizhan_vpu_multi_pop_ready(
-                ms, io, ly, decode_va, shared_raw_va, shared_raw_cap, out_dec)) {
-            *out_done = 0;
-            return ZIZHAN_VPU_STATUS_OK;
-        }
-        if (ms->dynamic_ipsc_pending != 0) {
-            if (ms->zero_copy_mode == 0) {
-                const int drc = zizhan_vpu_multi_setup_output(ms, io, ly, decode_va, 1);
-                if (drc != ZIZHAN_VPU_STATUS_OK) {
-                    out_dec->status = drc;
-                    return drc;
-                }
-            } else {
-                return zizhan_vpu_multi_prepare_dynamic_zc_reconfig(ms, io, ly, out_dec);
-            }
-        }
     }
     /* [P1-R2-1] When pipeline has no in-flight frames (e.g. zero-copy DECODE_ORDER 'dfin'),
      * complete immediately in 0 polls without issuing HFI_CMD_DRAIN! */

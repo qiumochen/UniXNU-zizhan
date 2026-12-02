@@ -3342,7 +3342,18 @@ extern "C" int zizhan_vpu_kern_needs_hw_drain(void *owner_tag, uint32_t session_
         slot->multi.ready_count == 0u &&
         slot->multi.drain_completed == 0 &&
         zizhan_vpu_multi_drain_already_idle(&slot->multi) == 0) {
-        needs = 1;
+        if (slot->multi.hfi.input_started != 0) {
+            ZizhanVpuMultiIo io{};
+            fillMultiIoLocked(gHw, &io);
+            io.owner_aborted = slot->ownerAbortFn;
+            io.owner_abort_ctx = slot->ownerAbortCtx;
+            (void)zizhan_vpu_multi_poll(&io, &slot->layout, &slot->multi);
+        }
+        if (slot->multi.ready_count == 0u &&
+            slot->multi.drain_completed == 0 &&
+            zizhan_vpu_multi_drain_already_idle(&slot->multi) == 0) {
+            needs = 1;
+        }
     }
     IOLockUnlock(gVpuLock);
     return needs;

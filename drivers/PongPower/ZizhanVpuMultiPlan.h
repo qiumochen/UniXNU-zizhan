@@ -2127,6 +2127,20 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_setup_output(ZizhanVpuMultiSession *ms,
             }
         }
     }
+    if (st->queued_raw_count == 0u && ms->zero_copy_mode != 0 && ly->raw_slot_cap > 0u) {
+        /* [Gate B 6.0] Never start/resume PORT_RAW with 0 queued output buffers if guest pool
+         * surface prefetch failed or timed out during FirstIpsc/DynamicIpsc: fall back cleanly
+         * to internal PORT_RAW DMA buffers so firmware decode never stalls after HFI_CMD_RESUME! */
+        ms->zero_copy_mode = 0;
+        for (uint32_t i = 0u; i < ly->raw_slot_cap; ++i) {
+            if (zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, i) != ZIZHAN_VPU_DEC_OK) {
+                return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
+            }
+            if (ms->raw_slot_in_fw[i] != 0u) {
+                st->queued_raw_count++;
+            }
+        }
+    }
 
     if (had_ipsc && st->input_paused) {
         st->resume_acked = 0;
@@ -2787,6 +2801,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_drain_step(ZizhanVpuMultiSession *ms,
             return ZIZHAN_VPU_STATUS_OK;
         }
     }
+    /* [Gate B 6.0] Harvest any already-arrived MSG_Q packets (e.g. a trailing PORT_BITSTREAM
+     * input_done that arrived microseconds after the matching DECODE_ORDER PORT_RAW output)
+     * BEFORE deciding whether HFI_CMD_DRAIN is needed! */
+    if (zizhan_vpu_multi_poll(io, ly, ms) != ZIZHAN_VPU_DEC_OK) {
+        ms->drain_inflight = 0;
+        return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
+    }
     if (zizhan_vpu_multi_pop_ready(
             ms, io, ly, decode_va, shared_raw_va, shared_raw_cap, out_dec)) {
         if (!ms->drain_completed &&
@@ -2816,6 +2837,48 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_drain_step(ZizhanVpuMultiSession *ms,
     if (ms->drain_completed) {
         *out_done = 1;
         return ZIZHAN_VPU_STATUS_OK;
+    }
+    /* [Gate B 6.0] In DECODE_ORDER, if every submitted frame has already emerged on PORT_RAW
+     * (frames_in <= frames_out + frames_dropped) and only the final PORT_BITSTREAM input_done
+     * packet is still in flight across NoC/MSG_Q, settle it boundedly without sending a spurious
+     * HFI_CMD_DRAIN right before an in-place DynamicIpsc format switch! */
+    if (!ms->drain_inflight &&
+        !ms->dynamic_ipsc_pending &&
+        ms->ready_count == 0u &&
+        ms->output_order == ZIZHAN_VPU_ORDER_DECODE &&
+        ms->frames_in <= (ms->frames_out + ms->frames_dropped) &&
+        !zizhan_vpu_multi_all_frames_accounted(ms)) {
+        for (uint32_t w = 0u; w < 32u && !zizhan_vpu_multi_all_frames_accounted(ms); ++w) {
+            if (zizhan_vpu_multi_poll(io, ly, ms) != ZIZHAN_VPU_DEC_OK) {
+                return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
+            }
+            if (zizhan_vpu_multi_all_frames_accounted(ms) ||
+                ms->ready_count > 0u ||
+                ms->dynamic_ipsc_pending != 0 ||
+                zizhan_vpu_multi_owner_aborted(io) ||
+                zizhan_vpu_multi_sleep_aborted(io)) {
+                break;
+            }
+            if (io->poll_pause_us) {
+                io->poll_pause_us(io->pause_ctx, 1000u);
+            }
+        }
+        if (zizhan_vpu_multi_pop_ready(
+                ms, io, ly, decode_va, shared_raw_va, shared_raw_cap, out_dec)) {
+            *out_done = 0;
+            return ZIZHAN_VPU_STATUS_OK;
+        }
+        if (ms->dynamic_ipsc_pending != 0) {
+            if (ms->zero_copy_mode == 0) {
+                const int drc = zizhan_vpu_multi_setup_output(ms, io, ly, decode_va, 1);
+                if (drc != ZIZHAN_VPU_STATUS_OK) {
+                    out_dec->status = drc;
+                    return drc;
+                }
+            } else {
+                return zizhan_vpu_multi_prepare_dynamic_zc_reconfig(ms, io, ly, out_dec);
+            }
+        }
     }
     /* [P1-R2-1] When pipeline has no in-flight frames (e.g. zero-copy DECODE_ORDER 'dfin'),
      * complete immediately in 0 polls without issuing HFI_CMD_DRAIN! */

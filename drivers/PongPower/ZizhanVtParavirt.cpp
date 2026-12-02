@@ -59,8 +59,17 @@ constexpr uint32_t kMaxWorkQueueDepth     = 64u;
 constexpr uint32_t kMaxPendingOutMsgs     = 128u;
 constexpr size_t   kReplyScratchBytes     = ZIZHAN_VTPV_MAX_HOST_MSG_BYTES;
 constexpr size_t   kPlistScratchBytes     = 4096u;
-constexpr uint32_t kGuestReplyTimeoutMs   = 1500u;
+constexpr uint32_t kGuestReplyTimeoutMs   = 800u;
+constexpr uint32_t kVtDfrmTotalBudgetMs   = 1200u; /* Strictly < 2147.5 ms SendAndWaitForReply cap */
+constexpr uint32_t kVtDfrmPassMaxMs       = 1000u;
+constexpr uint32_t kVtDfrmPassMinMs       = 100u;
 constexpr uint32_t kVtWorkKindSleepPreempt = 0x534c5050u; /* 'SLPP' internal worker wakeup */
+
+static uint64_t vtNowMs() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
 
 static AppleVideoToolboxParavirtualizationDriver *gVtDriverInstance = nullptr;
 static IOLock *gVtClientsLock = nullptr;
@@ -688,6 +697,20 @@ public:
                 break;
             }
         }
+        if (!s->bounceMode && !s->needReopenAfterSleep && s->vpuSessionId != 0u &&
+            zizhan_vtpv_held_count_hw(&s->heldPool) == 0u) {
+            IOLockLock(s->lock);
+            const bool stopNow = s->stopping;
+            IOLockUnlock(s->lock);
+            if (!stopNow && zizhan_sleep_in_progress() == 0 &&
+                __atomic_load_n(&s->sleepPreempted, __ATOMIC_ACQUIRE) == 0u) {
+                /* [Gate B 6.0] If guest pool Dbuf failed or timed out before providing any
+                 * zero-copy surface (e.g. under cold-boot widget storm across DynamicIpsc),
+                 * fall back cleanly to internal PORT_RAW DMA buffers so VPU never starves! */
+                s->bounceMode = true;
+                (void)zizhan_vpu_kern_disable_zero_copy(s, s->vpuSessionId);
+            }
+        }
     }
 
     /* [P1-R2-1] Ensures at least one PORT_RAW surface is bound in VPU before draining in-flight
@@ -1019,13 +1042,31 @@ public:
         uint32_t curBsBytes = static_cast<uint32_t>(sbuf.sample_bytes);
         int vrc = ZIZHAN_VPU_STATUS_OK;
 
+        const uint64_t dfrmStartMs = vtNowMs();
         for (uint32_t pass = 0u; pass < 16u; ++pass) {
+            const uint64_t nowMs = vtNowMs();
+            const uint64_t elapsedMs = (nowMs >= dfrmStartMs) ? (nowMs - dfrmStartMs) : 0ULL;
+            if (pass > 0u && it->syncReplyPending && elapsedMs >= kVtDfrmTotalBudgetMs) {
+                break;
+            }
+            uint32_t passTimeoutMs = kVtDfrmPassMaxMs;
+            if (it->syncReplyPending) {
+                const uint64_t remMs = (elapsedMs < kVtDfrmTotalBudgetMs)
+                                           ? (kVtDfrmTotalBudgetMs - elapsedMs)
+                                           : static_cast<uint64_t>(kVtDfrmPassMinMs);
+                passTimeoutMs = (remMs > kVtDfrmPassMaxMs)
+                                    ? kVtDfrmPassMaxMs
+                                    : static_cast<uint32_t>(remMs);
+                if (passTimeoutMs < kVtDfrmPassMinMs) {
+                    passTimeoutMs = kVtDfrmPassMinMs;
+                }
+            }
             zizhan_vpu_mem_zero_local(&decOut, sizeof(decOut));
             vrc = zizhan_vpu_kern_decode_bitstream(
                 s, s->vpuSessionId, vpuFlags, tag,
                 sbuf.has_pts ? sbuf.pts_us : guestFrm,
                 curBs, curBsBytes,
-                ZIZHAN_VPU_FRAME_TIMEOUT_MS, &decOut);
+                passTimeoutMs, &decOut);
             curBs = nullptr;
             curBsBytes = 0u;
 
@@ -1595,6 +1636,8 @@ public:
             if (!fClosing) {
                 VtKernelSession *s = findSessionLocked(msg.uuid);
                 if (s) {
+                    bool returnLateSurf = false;
+                    uint8_t lateUuid[ZIZHAN_VTPV_UUID_BYTES] = {};
                     IOLockLock(s->lock);
                     if (s->pendingHostReqId == msg.request_id) {
                         int32_t gErr = 0;
@@ -1604,8 +1647,23 @@ public:
                         (void)zizhan_vtpv_get_uuid(&msg, ZIZHAN_VTPV_KEY_UUI, s->replySurfUuid);
                         s->pendingHostDone = true;
                         thread_wakeup(reinterpret_cast<event_t>(&s->pendingHostDone));
+                    } else {
+                        int32_t gErr = 0;
+                        (void)zizhan_vtpv_get_s32(&msg, ZIZHAN_VTPV_KEY_ERR, &gErr);
+                        if (gErr == 0 &&
+                            zizhan_vtpv_get_uuid(&msg, ZIZHAN_VTPV_KEY_UUI, lateUuid) == 0 &&
+                            !zizhan_vtpv_uuid_is_zero(lateUuid)) {
+                            returnLateSurf = true;
+                        }
                     }
                     IOLockUnlock(s->lock);
+                    if (returnLateSurf && fCmdScratch) {
+                        const size_t fsz = zizhan_vtpv_build_dfub(
+                            fCmdScratch->msg, kReplyScratchBytes, msg.uuid, lateUuid, 1u);
+                        if (fsz > 0u) {
+                            enqueueToGuest(fCmdScratch->msg, fsz);
+                        }
+                    }
                 }
             }
             IOLockUnlock(fClientLock);

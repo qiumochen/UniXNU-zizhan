@@ -83,6 +83,7 @@ constexpr uint32_t kHfiPollLimit        = 200u;  /* 200 * 5 ms = 1000 ms bounded
 static volatile uint32_t gProbe2Started = 0u;
 static volatile uint32_t gProbeHwBusy = 0u;
 static volatile uint32_t gVpuSmmuQuarantined = 0u;
+static volatile uint32_t gVpuSecArpQuarantined = 0u; /* Phase 5A: secure ARP pages pinned */
 
 struct MmioWin {
   IOMemoryMap *map = nullptr;
@@ -534,6 +535,29 @@ struct Probe5SessionCtx {
   uint32_t oldSmrPixel = 0u;
   uint32_t oldS2crPixel = 0u;
   bool smmuPixelDirty = false;
+
+  /* Phase 5A secure non-pixel ARP (SID 0x2184 / VMID 0xb, ZizhanVpuSecureArp.h). The three buffers
+   * below are released to XNU ONLY when secArp reports HLOS ownership; otherwise they are pinned. */
+  ZizhanVpuSecArp secArp;
+  bool secArpAttempted = false;
+  DmaBuf arpBuf;     /* 212,992 B contiguous: 204,800 B ARP + tail, whole 16 KiB XNU pages */
+  DmaBuf secTables;  /* 16 KiB contiguous: L1/L2/L3 of the SID 0x2184 context bank */
+  DmaBuf scmArgs;    /* 16 KiB contiguous, HLOS-only MP_ASSIGN argument lists */
+  uint64_t arpPa = 0ULL;
+  uint64_t secTablePa = 0ULL;
+  uint64_t scmArgsPa = 0ULL;
+  ArmSmmu4KRange secRange;
+  ArmSmmu4KConfig secLower;
+  ArmSmmu4KResult secBuilt;
+  ArmSmmu4KContextConfig secCc;
+  ZizhanCamSmmuState secSafety;
+  unsigned secBank = 0u;
+  unsigned secSlot = 0u;
+  uint32_t secOldSmr = 0u;
+  uint32_t secOldS2cr = 0u;
+  uint32_t secFsr = 0u;
+  bool fwBooted = false;
+  bool fwShutdownOk = false;
   char sfrTail[160];
 };
 
@@ -849,6 +873,351 @@ static int smmuIoBarrier(void *) {
   return 0;
 }
 
+/* ---- Phase 5A: secure non-pixel ARP glue (SID 0x2184 / VMID 0xb) ----
+ * Ownership decisions live in ZizhanVpuSecureArp.h; these callbacks only perform the MP_ASSIGN SMC and
+ * the SMMU programming of ONE extra free context bank + ONE free SMR, both under the SMMU lease. */
+static const char *secStepName(uint32_t step) {
+  switch (step) {
+  case ZIZHAN_VPU_SEC_STEP_TABLES_ASSIGN:
+    return "tbl-assign";
+  case ZIZHAN_VPU_SEC_STEP_DATA_ASSIGN:
+    return "arp-assign";
+  case ZIZHAN_VPU_SEC_STEP_SMMU_INSTALL:
+    return "smmu-install";
+  case ZIZHAN_VPU_SEC_STEP_SMMU_REMOVE:
+    return "smmu-remove";
+  case ZIZHAN_VPU_SEC_STEP_DATA_RECLAIM:
+    return "arp-reclaim";
+  case ZIZHAN_VPU_SEC_STEP_TABLES_RECLAIM:
+    return "tbl-reclaim";
+  case ZIZHAN_VPU_SEC_STEP_QUARANTINE:
+    return "quarantine";
+  case ZIZHAN_VPU_SEC_STEP_DONE:
+    return "done";
+  default:
+    return "?";
+  }
+}
+
+static void secTraceCb(void *, uint32_t step, int rc, int64_t x0) {
+  IOLog("ZIZHAN_VPU_PROBE5: SEC step=%u(%.12s) rc=%d x0=%lld\n",
+        step, secStepName(step), rc, static_cast<long long>(x0));
+}
+
+static int secAssignCb(void *ctx, uint32_t region, const uint32_t *src, uint32_t nsrc,
+                       const ZizhanVpuVmPerm *dst, uint32_t ndst, int64_t *x0Out) {
+  auto *rt = static_cast<Probe2Runtime *>(ctx);
+  if (x0Out) {
+    *x0Out = -1LL;
+  }
+  if (!rt || !rt->p5 || !src || !dst || nsrc == 0u || ndst == 0u ||
+      !rt->p5->scmArgs.va || rt->p5->scmArgsPa == 0ULL ||
+      region > ZIZHAN_VPU_SEC_REGION_DATA) {
+    return -1;
+  }
+  Probe5SessionCtx *p5 = rt->p5;
+  const bool data = (region == ZIZHAN_VPU_SEC_REGION_DATA);
+  const uint64_t memPa = data ? p5->arpPa : p5->secTablePa;
+  const uint64_t memLen = data ? ZIZHAN_VPU_SEC_ARP_BACKING_BYTES : ZIZHAN_VPU_SEC_TABLE_BYTES;
+  ZizhanVpuScmCall call;
+  size_t used = 0u;
+  if (memPa == 0ULL ||
+      zizhan_vpu_scm_assign_pack(p5->scmArgs.va, p5->scmArgs.len, p5->scmArgsPa, memPa, memLen,
+                                 src, nsrc, dst, ndst, &call, &used) != 0 ||
+      call.fn != qcom_scm_fn(ZIZHAN_VPU_SCM_SVC_MP, ZIZHAN_VPU_SCM_MP_ASSIGN)) {
+    return -1;
+  }
+  cleanToPoc(p5->scmArgs.va, used);
+  rt->lastScm = scmCall4(ZIZHAN_VPU_SCM_SVC_MP, ZIZHAN_VPU_SCM_MP_ASSIGN, call.arginfo,
+                         call.x2, call.x3, call.x4, call.x5, true);
+  if (x0Out) {
+    *x0Out = rt->lastScm.x0;
+  }
+  IOLog("ZIZHAN_VPU_PROBE5: SEC assign r=%u src=%u,%u dst=%u:%u,%u:%u pa=0x%llx x0=%lld x1=0x%llx\n",
+        region, src[0], (nsrc > 1u) ? src[1] : 0u,
+        dst[0].vmid, dst[0].perm,
+        (ndst > 1u) ? dst[1].vmid : 0u, (ndst > 1u) ? dst[1].perm : 0u,
+        static_cast<unsigned long long>(memPa),
+        static_cast<long long>(rt->lastScm.x0), static_cast<unsigned long long>(rt->lastScm.x1));
+  return (rt->lastScm.x0 == 0LL && rt->lastScm.x1 == 0ULL) ? 0 : -1;
+}
+
+/* Programs one extra free bank (never the venus_ns/pixel bank, never an enabled or S2CR-referenced
+ * one) and one free SMR for SID 0x2184 mask 0x400; refuses if any live SMR already covers 0x2184. */
+static int secSmmuInstallCb(void *ctx) {
+  auto *rt = static_cast<Probe2Runtime *>(ctx);
+  if (!rt || !rt->p5 || !rt->smmuLeaseHeld || !rt->smmuWin.va || rt->p5->secTablePa == 0ULL ||
+      rt->smmuPages == 0u) {
+    return -1;
+  }
+  Probe5SessionCtx *p5 = rt->p5;
+  const uint32_t id0 = rt->smmuWin.r32(0x20u);
+  const uint32_t id1 = rt->smmuWin.r32(0x24u);
+  const uint32_t id2 = rt->smmuWin.r32(0x28u);
+  const bool exids = ((id0 >> 8) & 1u) != 0u;
+  const uint32_t validSmr = exids ? 0u : (1u << 31);
+  const uint32_t validS2cr = exids ? (1u << 10) : 0u;
+  const uint32_t sidMask = exids ? 0xffffu : ((1u << ((id0 >> 9) & 15u)) - 1u);
+  unsigned groups = id0 & 255u;
+  unsigned banks = id1 & 255u;
+  const unsigned s2Banks = (id1 >> 16) & 255u;
+  if (groups > 120u) {
+    groups = 120u;
+  }
+  if (banks > 78u) {
+    banks = 78u;
+  }
+  if (groups == 0u || banks < 4u || s2Banks >= banks) {
+    return -1;
+  }
+  unsigned freeSlot = 0xffffffffu;
+  bool conflict = false;
+  bool usedBanks[128] = {};
+  for (unsigned i = 0u; i < groups; ++i) {
+    const uint32_t smr = rt->smmuWin.r32(0x800u + 4u * i);
+    const uint32_t s2cr = rt->smmuWin.r32(0xc00u + 4u * i);
+    const bool active = exids ? ((s2cr & validS2cr) != 0u) : ((smr & validSmr) != 0u);
+    if (!active) {
+      freeSlot = i;
+      continue;
+    }
+    if (((s2cr >> 16) & 3u) == 0u && (s2cr & 255u) < 128u) {
+      usedBanks[s2cr & 255u] = true;
+    }
+    const uint32_t entryMask = (smr >> 16) & (exids ? 0xffffu : 0x7fffu);
+    const uint32_t combinedMask = entryMask | ZIZHAN_VPU_SEC_SID_MASK;
+    if (((smr ^ ZIZHAN_VPU_SID_VENUS_SEC_NON_PIXEL) & sidMask & ~combinedMask) == 0u) {
+      conflict = true;
+    }
+  }
+  if (conflict || freeSlot == 0xffffffffu || freeSlot == rt->smmuSlot ||
+      freeSlot == p5->smmuSlotPixel) {
+    IOLog("ZIZHAN_VPU_PROBE5: SEC SMR conflict=%u slot=0x%x\n", conflict ? 1u : 0u, freeSlot);
+    return -1;
+  }
+  unsigned chosenBank = 0xffffffffu;
+  const unsigned maxBankScan = banks - s2Banks;
+  for (unsigned offTop = 0u; offTop < maxBankScan && offTop < 32u; ++offTop) {
+    const unsigned b = banks - 1u - offTop;
+    if (b < s2Banks || b >= 128u || usedBanks[b] || b == rt->smmuBank) {
+      continue;
+    }
+    const size_t cb = static_cast<size_t>(rt->smmuPages + b) * 4096u;
+    if (cb + 0x1000u > rt->smmuWin.len) {
+      continue;
+    }
+    const uint32_t sctlr = rt->smmuWin.r32(cb);
+    if (sctlr == 0xffffffffu || (sctlr & 1u) != 0u) {
+      continue;
+    }
+    chosenBank = b;
+    break;
+  }
+  if (chosenBank == 0xffffffffu) {
+    IOLog("ZIZHAN_VPU_PROBE5: SEC no free context bank banks=%u s2=%u\n", banks, s2Banks);
+    return -1;
+  }
+  for (unsigned b = s2Banks; b < banks; ++b) {
+    const size_t cb = static_cast<size_t>(rt->smmuPages + b) * 4096u;
+    if (cb + 0x30u > rt->smmuWin.len || (rt->smmuWin.r32(cb) & 1u) == 0u) {
+      continue;
+    }
+    uint64_t t0 = 0ULL;
+    uint64_t t1 = 0ULL;
+    (void)smmuIoRd64(rt, cb + 0x20u, &t0);
+    (void)smmuIoRd64(rt, cb + 0x28u, &t1);
+    if ((t0 >> 48) == ZIZHAN_VPU_SEC_ASID || (t1 >> 48) == ZIZHAN_VPU_SEC_ASID) {
+      IOLog("ZIZHAN_VPU_PROBE5: SEC ASID 0x%x busy on bank=%u\n", ZIZHAN_VPU_SEC_ASID, b);
+      return -1;
+    }
+  }
+
+  p5->secBank = chosenBank;
+  p5->secSlot = freeSlot;
+  p5->secOldSmr = rt->smmuWin.r32(0x800u + 4u * freeSlot);
+  p5->secOldS2cr = rt->smmuWin.r32(0xc00u + 4u * freeSlot);
+  p5->secCc = {};
+  p5->secCc.lower = &p5->secLower;
+  p5->secCc.lower_tables = &p5->secBuilt;
+  p5->secCc.id0 = id0;
+  p5->secCc.id2 = id2;
+  p5->secCc.asid = ZIZHAN_VPU_SEC_ASID;
+  p5->secCc.coherent_walk = 0u; /* DT secure_non_pixel_cb has no dma-coherent; tables cleaned to PoC */
+  p5->secCc.polled_faults = 1u;
+  p5->secCc.ignore_top_byte = 1u;
+  p5->secCc.shared_asid = 1u;
+
+  ArmSmmu4KIo io = {rt, rt->smmuWin.len, smmuIoRd32, smmuIoRd64, smmuIoWr32, smmuIoWr64, smmuIoBarrier, 1u};
+  ArmSmmu4KProgramResult prog{};
+  const ArmSmmu4KStatus progSt =
+      ArmSmmu4KProgramDisabledContext(&io, p5->secBank, &p5->secCc, 8192u, &prog);
+  zizhan_cam_smmu_after_program(&p5->secSafety, progSt, &prog);
+  if (progSt != ArmSmmu4KSuccess) {
+    IOLog("ZIZHAN_VPU_PROBE5: SEC SMMU program failed status=%u bank=%u phase=%u\n",
+          static_cast<unsigned>(progSt), p5->secBank, prog.phase);
+    return -1;
+  }
+  const uint32_t wantSmr = validSmr | (uint32_t(ZIZHAN_VPU_SEC_SID_MASK) << 16) |
+                           uint32_t(ZIZHAN_VPU_SID_VENUS_SEC_NON_PIXEL);
+  const uint32_t wantS2cr = p5->secBank | validS2cr;
+  zizhan_cam_smmu_note_smr_written(&p5->secSafety);
+  rt->smmuWin.w32(0xc00u + 4u * p5->secSlot, p5->secBank);
+  rt->smmuWin.w32(0x800u + 4u * p5->secSlot, wantSmr);
+  if (exids) {
+    rt->smmuWin.w32(0xc00u + 4u * p5->secSlot, wantS2cr);
+  }
+  const uint32_t gotSmr = rt->smmuWin.r32(0x800u + 4u * p5->secSlot);
+  const uint32_t gotS2cr = rt->smmuWin.r32(0xc00u + 4u * p5->secSlot);
+  if (gotSmr != wantSmr || gotS2cr != wantS2cr) {
+    IOLog("ZIZHAN_VPU_PROBE5: SEC SMR/S2CR readback mismatch smr=0x%x s2cr=0x%x\n", gotSmr, gotS2cr);
+    return -1;
+  }
+  IOLog("ZIZHAN_VPU_PROBE5: SEC SMMU bank=%u slot=%u sid=0x%x asid=0x%x walk=nc\n",
+        p5->secBank, p5->secSlot, ZIZHAN_VPU_SID_VENUS_SEC_NON_PIXEL, ZIZHAN_VPU_SEC_ASID);
+  return 0;
+}
+
+/* S2CR -> fault, disable + TLBI the owned bank, restore the SMR/S2CR; copes with a partial install.
+ * Returns 0 only when the tables can no longer be walked. */
+static int secSmmuRemoveCb(void *ctx) {
+  auto *rt = static_cast<Probe2Runtime *>(ctx);
+  if (!rt || !rt->p5) {
+    return -1;
+  }
+  Probe5SessionCtx *p5 = rt->p5;
+  if (!rt->smmuWin.va || !rt->smmuLeaseHeld) {
+    if (p5->secSafety.cb_active || p5->secSafety.smr_dirty) {
+      zizhan_cam_smmu_force_retain(&p5->secSafety);
+    }
+    return zizhan_cam_smmu_can_free_tables(&p5->secSafety) ? 0 : -1;
+  }
+  if (p5->secSafety.smr_dirty) {
+    rt->smmuWin.w32(0xc00u + 4u * p5->secSlot, 0x20000u);
+  }
+  if (p5->secSafety.cb_active) {
+    const size_t cb = static_cast<size_t>(rt->smmuPages + p5->secBank) * 4096u;
+    if (cb + 0x68u <= rt->smmuWin.len) {
+      p5->secFsr = rt->smmuWin.r32(cb + 0x58u);
+      if ((p5->secFsr & 0xc00001feu) != 0u) {
+        rt->smmuWin.w32(cb + 0x58u, p5->secFsr & 0xc00001feu);
+      }
+    }
+    ArmSmmu4KIo io = {rt, rt->smmuWin.len, smmuIoRd32, smmuIoRd64, smmuIoWr32, smmuIoWr64, smmuIoBarrier, 1u};
+    ArmSmmu4KProgramResult dis{};
+    const ArmSmmu4KStatus dst = ArmSmmu4KDisableOwnedContext(&io, p5->secBank, &p5->secCc, 4096u, &dis);
+    zizhan_cam_smmu_after_disable(&p5->secSafety, dst, &dis);
+  }
+  if (p5->secSafety.smr_dirty) {
+    rt->smmuWin.w32(0x800u + 4u * p5->secSlot, p5->secOldSmr);
+    rt->smmuWin.w32(0xc00u + 4u * p5->secSlot, p5->secOldS2cr);
+    zizhan_cam_smmu_note_smr_restored(&p5->secSafety);
+  }
+  return zizhan_cam_smmu_can_free_tables(&p5->secSafety) ? 0 : -1;
+}
+
+static ZizhanVpuSecArpOps secOps(Probe2Runtime *rt) {
+  ZizhanVpuSecArpOps ops;
+  ops.ctx = rt;
+  ops.assign = secAssignCb;
+  ops.smmu_install = secSmmuInstallCb;
+  ops.smmu_remove = secSmmuRemoveCb;
+  ops.trace = secTraceCb;
+  return ops;
+}
+
+/* Under the SMMU lease, after the venus_ns/pixel bank is live: zero + clean the ARP, build its private
+ * L1/L2/L3 (IOVA 0x01000000 -> ARP PA, NC, outer-shareable), then hand both regions to TZ and
+ * install SID 0x2184. Never touches the ARP from the CPU after this point. */
+static int secArpSetupLocked(Probe2Runtime *rt) {
+  Probe5SessionCtx *p5 = rt ? rt->p5 : nullptr;
+  if (!p5 || p5->secArpAttempted || !p5->arpBuf.va || !p5->secTables.va || !p5->scmArgs.va ||
+      p5->arpPa == 0ULL || p5->secTablePa == 0ULL || p5->scmArgsPa == 0ULL ||
+      p5->arpBuf.len != ZIZHAN_VPU_SEC_ARP_BACKING_BYTES ||
+      p5->secTables.len != ZIZHAN_VPU_SEC_TABLE_BYTES ||
+      !zizhan_vpu_sec_arp_iova_valid(p5->encLayout.arp.iova, p5->encLayout.arp.raw_bytes)) {
+    return -1;
+  }
+  zizhan_vpu_mem_zero_local(p5->arpBuf.va, p5->arpBuf.len);
+  cleanToPoc(p5->arpBuf.va, p5->arpBuf.len);
+  zizhan_vpu_mem_zero_local(p5->secTables.va, p5->secTables.len);
+  p5->secLower = {32u, 36u, p5->secTablePa, 64u};
+  p5->secRange = {p5->encLayout.arp.iova, p5->arpPa, ZIZHAN_VPU_SEC_ARP_BYTES,
+                  ArmSmmu4KRead | ArmSmmu4KWrite, 0u /* NC */, 2u /* outer-shareable */};
+  const ArmSmmu4KStatus st = ArmSmmu4KBuild(
+      &p5->secLower, &p5->secRange, 1u, reinterpret_cast<uint64_t *>(p5->secTables.va),
+      ZIZHAN_VPU_SEC_TABLE_PAGES, &p5->secBuilt);
+  if (st != ArmSmmu4KSuccess) {
+    IOLog("ZIZHAN_VPU_PROBE5: SEC ArmSmmu4KBuild failed status=%u\n", static_cast<unsigned>(st));
+    return -1;
+  }
+  cleanToPoc(p5->secTables.va, p5->secTables.len);
+  zizhan_cam_smmu_init(&p5->secSafety);
+  zizhan_vpu_sec_arp_init(&p5->secArp);
+  p5->secArpAttempted = true;
+  const ZizhanVpuSecArpOps ops = secOps(rt);
+  const int rc = zizhan_vpu_sec_arp_setup(&p5->secArp, &ops);
+  IOLog("ZIZHAN_VPU_PROBE5: SEC ARP rc=%d iova=0x%x len=%u pa=0x%llx tbl=0x%llx bank=%u slot=%u\n",
+        rc, p5->encLayout.arp.iova, p5->encLayout.arp.raw_bytes,
+        static_cast<unsigned long long>(p5->arpPa), static_cast<unsigned long long>(p5->secTablePa),
+        p5->secBank, p5->secSlot);
+  return (rc == ZIZHAN_VPU_SEC_OK) ? 0 : -1;
+}
+
+/* Under the SMMU lease, after PAS_SHUTDOWN(9) in Step 10 (or on any map-failure unwind) and before the
+ * RPMh PM_OFF votes: SID 0x2184 removed, ARP 0xb -> HLOS, tables {HLOS,0xb} -> HLOS. Idempotent. */
+static void secArpTeardownLocked(Probe2Runtime *rt) {
+  Probe5SessionCtx *p5 = rt ? rt->p5 : nullptr;
+  if (!p5 || !p5->secArpAttempted || p5->secArp.torn_down) {
+    return;
+  }
+  p5->secArp.fw_booted = p5->fwBooted ? 1 : 0;
+  p5->secArp.fw_shutdown_ok = p5->fwShutdownOk ? 1 : 0;
+  p5->secArp.hfi_queued = (p5->encState.arp_send_attempted || p5->encState.arp_queued) ? 1 : 0;
+  p5->secArp.close_acked = p5->encState.session_closed ? 1 : 0;
+  const ZizhanVpuSecArpOps ops = secOps(rt);
+  const int rc = zizhan_vpu_sec_arp_teardown(&p5->secArp, &ops);
+  IOLog("ZIZHAN_VPU_PROBE5: SEC TEARDOWN rc=%d fw=%d/%d hfi=%d cl=%d stuck=%d q=%d/%d fsr=0x%x\n",
+        rc, p5->secArp.fw_booted, p5->secArp.fw_shutdown_ok, p5->secArp.hfi_queued,
+        p5->secArp.close_acked, p5->secArp.smmu_stuck, p5->secArp.data_quarantined,
+        p5->secArp.tables_quarantined, p5->secFsr);
+}
+
+static void pinDmaBuf(DmaBuf &b) {
+  b.desc = nullptr;
+  b.prepared = false;
+  b.va = nullptr;
+  b.len = 0u;
+}
+
+/* Final release: a region goes back to XNU only when the state machine proved HLOS ownership;
+ * otherwise its IOBufferMemoryDescriptor is deliberately leaked (pinned) for the rest of the boot. */
+static void secArpReleaseBuffers(Probe2Runtime *rt) {
+  Probe5SessionCtx *p5 = rt ? rt->p5 : nullptr;
+  if (!p5) {
+    return;
+  }
+  const bool used = p5->secArpAttempted;
+  const bool dataOk = !used || (p5->secArp.torn_down && p5->secArp.data_free_ok);
+  const bool tablesOk = !used || (p5->secArp.torn_down && p5->secArp.tables_free_ok);
+  if (dataOk) {
+    p5->arpBuf.release();
+  } else if (p5->arpBuf.desc) {
+    IOLog("ZIZHAN_VPU_PROBE5: SEC quarantine arp pa=0x%llx len=0x%x\n",
+          static_cast<unsigned long long>(p5->arpPa), ZIZHAN_VPU_SEC_ARP_BACKING_BYTES);
+    __atomic_store_n(&gVpuSecArpQuarantined, 1u, __ATOMIC_RELEASE);
+    pinDmaBuf(p5->arpBuf);
+  }
+  if (tablesOk) {
+    p5->secTables.release();
+  } else if (p5->secTables.desc) {
+    IOLog("ZIZHAN_VPU_PROBE5: SEC quarantine tables pa=0x%llx len=0x%x\n",
+          static_cast<unsigned long long>(p5->secTablePa), ZIZHAN_VPU_SEC_TABLE_BYTES);
+    __atomic_store_n(&gVpuSecArpQuarantined, 1u, __ATOMIC_RELEASE);
+    pinDmaBuf(p5->secTables);
+  }
+  p5->scmArgs.release(); /* never assigned: HLOS-only */
+}
+
 static int opSmmuLeaseLock(void *ctx) {
   auto *rt = static_cast<Probe2Runtime *>(ctx);
   if (!rt || rt->smmuLeaseHeld || !pong_ufs_ready()) {
@@ -875,6 +1244,10 @@ static int opSmmuUnmapQueues(void *ctx) {
     return -1;
   }
   int rc = 0;
+  if (rt->p5) {
+    /* Phase 5A: SID 0x2184 off + VMID 0xb -> HLOS first (Step 10 runs this after PAS_SHUTDOWN(9)). */
+    secArpTeardownLocked(rt);
+  }
   if (rt->smmuInstalled || rt->smmuSafety.cb_active || rt->smmuSafety.smr_dirty) {
     if (!rt->smmuWin.va) {
       zizhan_cam_smmu_force_retain(&rt->smmuSafety);
@@ -1400,6 +1773,11 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   }
 
   rt->smmuInstalled = true;
+  if (isProbe5 && secArpSetupLocked(rt) != 0) {
+    IOLog("ZIZHAN_VPU_PROBE5: SEC setup refused, unwinding before PAS (HFI writes=0)\n");
+    (void)opSmmuUnmapQueues(rt);
+    return -1;
+  }
   zizhan_vpu_wc_zero(reinterpret_cast<volatile uint8_t *>(rt->queueBuf.va), ucRegionBytes);
   *ucVaOut = reinterpret_cast<volatile uint8_t *>(rt->queueBuf.va);
   *sfrVaOut = reinterpret_cast<volatile uint32_t *>(rt->queueBuf.va + ZIZHAN_IRIS_SFR_OFFSET);
@@ -1487,6 +1865,9 @@ static int opPasAuthAndReset(void *ctx, uint32_t pasId) {
   if (rt->carveoutWin.map != nullptr || rt->carveoutWin.va != nullptr) {
     return -1;
   }
+  if (rt->p5) {
+    rt->p5->fwBooted = true; /* conservatively live from the attempt on */
+  }
   rt->lastScm = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET,
                          qcom_scm_args(1u, 0u, 0u, 0u),
                          pasId, 0ULL, 0ULL, 0ULL, true);
@@ -1508,7 +1889,11 @@ static int opPasShutdown(void *ctx, uint32_t pasId, int64_t *scmX0Out) {
   if (scmX0Out) {
     *scmX0Out = (rt->lastScm.x0 != 0LL) ? rt->lastScm.x0 : static_cast<int64_t>(rt->lastScm.x1);
   }
-  return (rt->lastScm.x0 == 0LL && rt->lastScm.x1 == 0ULL) ? 0 : -1;
+  const bool ok = (rt->lastScm.x0 == 0LL && rt->lastScm.x1 == 0ULL);
+  if (ok && rt->p5) {
+    rt->p5->fwShutdownOk = true;
+  }
+  return ok ? 0 : -1;
 }
 
 static int opMpVideoVar(void *ctx, uint32_t cpStart, uint32_t cpSize,
@@ -1516,6 +1901,20 @@ static int opMpVideoVar(void *ctx, uint32_t cpStart, uint32_t cpSize,
   auto *rt = static_cast<Probe2Runtime *>(ctx);
   if (!rt) {
     return -1;
+  }
+  if (rt->p5) {
+    /* Phase 5A: the host-tested packer (fn 0x42000c08, arginfo 0x4) defines the register image. */
+    ZizhanVpuScmCall call;
+    if (zizhan_vpu_scm_mp_video_var_pack(cpStart, cpSize, nonpixelStart, nonpixelSize, &call) != 0 ||
+        call.fn != qcom_scm_fn(ZIZHAN_VPU_SCM_SVC_MP, ZIZHAN_VPU_SCM_MP_VIDEO_VAR)) {
+      return -1;
+    }
+    rt->lastScm = scmCall4(ZIZHAN_VPU_SCM_SVC_MP, ZIZHAN_VPU_SCM_MP_VIDEO_VAR, call.arginfo,
+                           call.x2, call.x3, call.x4, call.x5, true);
+    IOLog("ZIZHAN_VPU_PROBE5: MP_VIDEO_VAR fn=0x%x cp=0x%x+0x%x np=0x%x+0x%x x0=%lld x1=0x%llx\n",
+          call.fn, cpStart, cpSize, nonpixelStart, nonpixelSize,
+          static_cast<long long>(rt->lastScm.x0), static_cast<unsigned long long>(rt->lastScm.x1));
+    return (rt->lastScm.x0 == 0LL && rt->lastScm.x1 == 0ULL) ? 0 : -1;
   }
   /* 4 scalar VAL args fit directly into x2..x5 (MAX_QCOM_SCM_REGS == 4 -> arginfo = 4u). */
   rt->lastScm = scmCall4(ZIZHAN_VPU_SCM_SVC_MP, ZIZHAN_VPU_SCM_MP_VIDEO_VAR,
@@ -1580,6 +1979,7 @@ static int opRunProbe5Session(void *ctx, volatile uint8_t *ucVa,
   }
   ZizhanVpuEncodeRequest &ereq = rt->p5->encReq;
   zizhan_vpu_mem_zero_local(&ereq, sizeof(ereq));
+  ereq.arp_secure_ready = zizhan_vpu_sec_arp_ready(&rt->p5->secArp);
   ereq.codec = ZIZHAN_HFI_CODEC_ENCODE_AVC;
   ereq.session_id = ZIZHAN_VPU_ENC_SESSION_ID;
   ereq.layout = &rt->p5->encLayout;
@@ -2477,6 +2877,10 @@ static void runProbe5Once() {
     IOLog("ZIZHAN_VPU_PROBE5: SKIP smmu-quarantined writes=0\n");
     return;
   }
+  if (!zizhan_cam_smmu_allow_setup(&gVpuSecArpQuarantined)) {
+    IOLog("ZIZHAN_VPU_PROBE5: SKIP sec-arp-quarantined writes=0\n");
+    return;
+  }
   if (zizhan_sleep_in_progress() != 0) {
     IOLog("ZIZHAN_VPU_PROBE5: SKIP sleep-in-progress writes=0\n");
     return;
@@ -2612,6 +3016,27 @@ static void runProbe5Once() {
       break;
     }
 
+    /* Phase 5A: whole-16 KiB-page contiguous backings for the secure ARP and its private tables
+     * (both leave HLOS ownership), plus an HLOS-only MP_ASSIGN argument page. */
+    if (!rt->p5->arpBuf.allocate(ZIZHAN_VPU_SEC_ARP_BACKING_BYTES, true, false, false) ||
+        !rt->p5->secTables.allocate(ZIZHAN_VPU_SEC_TABLE_BYTES, true, false, false) ||
+        !rt->p5->scmArgs.allocate(ZIZHAN_VPU_SEC_SCM_ARGS_BYTES, true, false, false)) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=sec-arp-alloc writes=0\n");
+      break;
+    }
+    rt->p5->arpPa = rt->p5->arpBuf.contiguousPa();
+    rt->p5->secTablePa = rt->p5->secTables.contiguousPa();
+    rt->p5->scmArgsPa = rt->p5->scmArgs.contiguousPa();
+    if (rt->p5->arpPa == 0ULL || rt->p5->secTablePa == 0ULL || rt->p5->scmArgsPa == 0ULL ||
+        (rt->p5->arpPa & (ZIZHAN_VPU_SEC_XNU_PAGE - 1u)) != 0ULL ||
+        (rt->p5->secTablePa & (ZIZHAN_VPU_SEC_XNU_PAGE - 1u)) != 0ULL) {
+      IOLog("ZIZHAN_VPU_PROBE5: FAIL reason=sec-arp-pa arp=0x%llx tbl=0x%llx args=0x%llx writes=0\n",
+            static_cast<unsigned long long>(rt->p5->arpPa),
+            static_cast<unsigned long long>(rt->p5->secTablePa),
+            static_cast<unsigned long long>(rt->p5->scmArgsPa));
+      break;
+    }
+
     if (!rt->gccWin.open(ZIZHAN_VPU_GCC_VIDEO_BCR, 0x1000u) ||
         !rt->videoccWin.open(ZIZHAN_VPU_VIDEO_CC_BASE, ZIZHAN_VPU_VIDEO_CC_SIZE) ||
         !rt->vidcWin.open(ZIZHAN_VPU_VIDC_BASE, ZIZHAN_VPU_VIDC_SIZE)) {
@@ -2731,6 +3156,14 @@ static void runProbe5Once() {
             rt->p5->sfrTail);
     }
   } while (false);
+
+  /* Phase 5A backstop: if Step 10 never reached the SMMU unmap (lease unavailable), tear the secure ARP
+   * down here under our own lease; whatever is not provably HLOS-owned afterwards stays pinned. */
+  if (rt->p5->secArpAttempted && !rt->p5->secArp.torn_down && opSmmuLeaseLock(rt) == 0) {
+    secArpTeardownLocked(rt);
+    opSmmuLeaseUnlock(rt);
+  }
+  secArpReleaseBuffers(rt);
 
   rt->carveoutWin.close();
   rt->vidcWin.close();

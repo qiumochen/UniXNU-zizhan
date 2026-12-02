@@ -5,7 +5,8 @@
  *   1. Exact 6x8=48 Iris2 encoder internal, DPB (SCRATCH_2) & bitstream buffer byte formulas
  *      (128x128, 1280x720, 1920x1080 across AVC/HEVC, Stage 1/2, CBR/VBR/CQ/OFF, 8-bit/10-bit)
  *      plus integer-overflow and invalid-parameter rejection;
- *   2. 12-slice 4 KiB guard-spaced DMA IOVA layout [0x27600000, 0xe0000000), non-overlap with
+ *   2. 11-slice 4 KiB guard-spaced DMA IOVA layout [0x27600000, 0xe0000000) + the secure non-pixel
+ *      ARP descriptor (SID 0x2184, IOVA 0x01000000, Phase 5A), non-overlap with
  *      UC_REGION [0x25800000, 0x25c00000) and 50-slice ZizhanVpuDecodeLayout [0x26000000, ...),
  *      and scattered 4 KiB physical page splitting (>4 GiB <64 GiB PA);
  *   3. Solid 128x128 NV12 generator (Y=82, U=104, V=152; 24,576 B) and Annex-B H.264 encoder
@@ -14,7 +15,9 @@
  *   5. Full 10-step zizhan_vpu_probe=5 same-boot H.264 hardware encode + hardware decode loopback
  *      state machine (3-pass out-of-order [FBD, PICTURE_TYPE] response parsing, asymmetric
  *      dc cvac / dc civac callbacks, 0xA5 sentinel overwrite, +-8 pixel verification, Step 10
- *      two-phase power-off, and adversarial fault-injection / SMMU quarantine controls). */
+ *      two-phase power-off, and adversarial fault-injection / SMMU quarantine controls);
+ *   6. Phase 5A ZizhanVpuSecureArp.h: byte-exact MP_VIDEO_VAR / MP_ASSIGN SMC images and an
+ *      exhaustive secure-ARP ownership fault matrix against a TZ model (only HLOS-owned pages freed). */
 
 #include <assert.h>
 #include <inttypes.h>
@@ -24,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../../drivers/PongPower/QcomScm.h"
 #include "../../../drivers/PongPower/ZizhanVpuEncodePlan.h"
 
 /* =========================================================================
@@ -133,7 +137,8 @@ static void test_encoder_buffer_calculators_and_layout(void) {
     assert(hfi_buffer_scratch2_enc(128u, 128u, 17u, 0) == 0u);
     assert(hfi_buffer_vpss_enc(0u, 128u, 128u, 128u, 0, 0) == 0u);
 
-    /* 12-slice 4 KiB guard-spaced layout for probe=5 (128x128 AVC -> exact 2,752,512 B = 2.625 MiB) */
+    /* Phase 5A: 11-slice 4 KiB guard-spaced venus_ns/pixel layout for probe=5 (128x128 AVC ->
+     * exact 2,547,712 B); the 204,800 B ARP is a fixed secure non-pixel descriptor outside it. */
     ZizhanVpuEncodeLayout *enc_ly = (ZizhanVpuEncodeLayout *)calloc(1u, sizeof(*enc_ly));
     ZizhanVpuDecodeLayout *dec_ly = (ZizhanVpuDecodeLayout *)calloc(1u, sizeof(*dec_ly));
     assert(enc_ly != NULL && dec_ly != NULL);
@@ -142,31 +147,40 @@ static void test_encoder_buffer_calculators_and_layout(void) {
                enc_ly, ZIZHAN_VPU_ENC_IOVA_BASE, 128u, 128u,
                ZIZHAN_HFI_CODEC_ENCODE_AVC, ZIZHAN_HFI_STAGE_2, ZIZHAN_HFI_RC_VBR_CFR) == 0);
     assert(enc_ly->slice_count == ZIZHAN_VPU_ENC_BASE_SLICE_COUNT);
-    assert(enc_ly->bank0_backing_bytes == 2568192u);
+    assert(ZIZHAN_VPU_ENC_BASE_SLICE_COUNT == 11u);
+    assert(enc_ly->bank0_backing_bytes == 2363392u);
     assert(enc_ly->bank1_backing_bytes == 184320u);
-    assert(enc_ly->total_backing_bytes == 2752512u);
+    assert(enc_ly->total_backing_bytes == 2547712u);
     assert(enc_ly->iova_base == ZIZHAN_VPU_ENC_IOVA_BASE);
     assert(enc_ly->iova_end ==
-           ZIZHAN_VPU_ENC_IOVA_BASE + 2752512u + 12u * ZIZHAN_VPU_ENC_GUARD_BYTES);
+           ZIZHAN_VPU_ENC_IOVA_BASE + 2547712u + 11u * ZIZHAN_VPU_ENC_GUARD_BYTES);
+    /* Secure ARP descriptor: SID 0x2184, IOVA 0x01000000 inside [0x01000000, 0x25800000), no ns slice */
+    assert(enc_ly->arp.iova == 0x01000000u && enc_ly->arp.raw_bytes == 204800u);
+    assert(enc_ly->arp.smmu_sid == 0x2184u && enc_ly->arp.buf_type == ZIZHAN_HFI_BUFFER_ARP);
+    for (uint32_t i = 0u; i < enc_ly->slice_count; ++i) {
+        assert(enc_ly->all_slices[i].buf_type != ZIZHAN_HFI_BUFFER_ARP);
+        assert(enc_ly->all_slices[i].iova >= ZIZHAN_VPU_IOVA_BASE + ZIZHAN_IRIS_UC_REGION_SIZE);
+        assert((uint64_t)enc_ly->arp.iova + enc_ly->arp.alloc_bytes <= enc_ly->all_slices[i].iova);
+    }
     assert(zizhan_vpu_encode_layout_valid(
                enc_ly, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 1);
 
     assert(zizhan_vpu_decode_layout_init(dec_ly, ZIZHAN_VPU_DEC_IOVA_BASE) == 0);
     assert(zizhan_vpu_encode_layout_disjoint_from_decode(enc_ly, dec_ly) == 1);
 
-    /* AVC & HEVC 1920x1080 LCU-aligned layout checks (50,778,112 B = 48.43 MiB & 50,044,928 B = 47.73 MiB) */
+    /* AVC & HEVC 1920x1080 LCU-aligned venus_ns/pixel layouts (ARP excluded: 50,573,312 B & 49,840,128 B) */
     ZizhanVpuEncodeLayout *hevc_1080 = (ZizhanVpuEncodeLayout *)calloc(1u, sizeof(*hevc_1080));
     assert(hevc_1080 != NULL);
     assert(zizhan_vpu_encode_layout_init(
                hevc_1080, 0x30000000u, 1920u, 1080u,
                ZIZHAN_HFI_CODEC_ENCODE_AVC, ZIZHAN_HFI_STAGE_2, ZIZHAN_HFI_RC_VBR_CFR) == 0);
-    assert(hevc_1080->total_backing_bytes == 50778112u);
+    assert(hevc_1080->total_backing_bytes == 50573312u);
     assert(zizhan_vpu_encode_layout_valid(
                hevc_1080, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 1);
     assert(zizhan_vpu_encode_layout_init(
                hevc_1080, 0x30000000u, 1920u, 1080u,
                ZIZHAN_HFI_CODEC_ENCODE_HEVC, ZIZHAN_HFI_STAGE_2, ZIZHAN_HFI_RC_VBR_CFR) == 0);
-    assert(hevc_1080->total_backing_bytes == 50044928u);
+    assert(hevc_1080->total_backing_bytes == 49840128u);
     assert(zizhan_vpu_encode_layout_valid(
                hevc_1080, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 1);
     free(hevc_1080);
@@ -195,14 +209,28 @@ static void test_encoder_buffer_calculators_and_layout(void) {
     assert(zizhan_vpu_encode_layout_valid(
                &bad_ly, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 0);
 
+    /* Secure ARP descriptor moved into venus_ns space / wrong SID MUST be rejected */
+    bad_ly = *enc_ly;
+    bad_ly.arp.iova = ZIZHAN_VPU_ENC_IOVA_BASE;
+    assert(zizhan_vpu_encode_layout_valid(
+               &bad_ly, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 0);
+    bad_ly = *enc_ly;
+    bad_ly.arp.smmu_sid = (uint16_t)ZIZHAN_VPU_SID_VENUS_NS;
+    assert(zizhan_vpu_encode_layout_valid(
+               &bad_ly, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 0);
+    bad_ly = *enc_ly;
+    bad_ly.arp.iova = 0x25800000u - 0x1000u; /* would cross into the venus_ns pool */
+    assert(zizhan_vpu_encode_layout_valid(
+               &bad_ly, ZIZHAN_VPU_IOVA_BASE, ZIZHAN_IRIS_UC_REGION_SIZE) == 0);
+
     /* Overlapping decode layout IOVA */
     bad_ly = *enc_ly;
     bad_ly.all_slices[0].iova = dec_ly->all_slices[0].iova;
     assert(zizhan_vpu_encode_layout_disjoint_from_decode(&bad_ly, dec_ly) == 0);
 
-    /* Scattered 4 KiB physical page splitting across all 672 backing pages */
+    /* Scattered 4 KiB physical page splitting across all 622 venus_ns/pixel backing pages */
     const uint32_t total_pages = enc_ly->total_backing_bytes / 4096u;
-    assert(total_pages == 672u && total_pages <= 1024u);
+    assert(total_pages == 622u && total_pages <= 1024u);
     ZizhanVpuPhysRange *pages =
         (ZizhanVpuPhysRange *)calloc(total_pages, sizeof(ZizhanVpuPhysRange));
     ZizhanVpuIovaPhysSpan *spans =
@@ -398,18 +426,36 @@ static void test_host_port_ordering_and_drain_guards(void) {
     assert(zizhan_vpu_enc_send_buffer(
                uc_mem, st, &hdr_id, &pkt_id,
                ZIZHAN_HFI_PORT_BITSTREAM, ZIZHAN_HFI_BUFFER_ARP,
+               0u, 0x01000000u, 204800u, 0u, 0u, 0ULL, 0) == ZIZHAN_VPU_ENC_ERR_ORDER);
+    /* Phase 5A: ARP outside the secure non-pixel window, wrong size or HFI release MUST be rejected */
+    assert(zizhan_vpu_enc_send_buffer(
+               uc_mem, st, &hdr_id, &pkt_id,
+               ZIZHAN_HFI_PORT_NONE, ZIZHAN_HFI_BUFFER_ARP,
                0u, 0x27600000u, 204800u, 0u, 0u, 0ULL, 0) == ZIZHAN_VPU_ENC_ERR_ORDER);
+    assert(zizhan_vpu_enc_send_buffer(
+               uc_mem, st, &hdr_id, &pkt_id,
+               ZIZHAN_HFI_PORT_NONE, ZIZHAN_HFI_BUFFER_ARP,
+               0u, 0x01000000u, 200704u, 0u, 0u, 0ULL, 0) == ZIZHAN_VPU_ENC_ERR_ORDER);
+    assert(zizhan_vpu_enc_send_buffer(
+               uc_mem, st, &hdr_id, &pkt_id,
+               ZIZHAN_HFI_PORT_NONE, ZIZHAN_HFI_BUFFER_ARP,
+               0u, 0x01000000u, 204800u, 0u, 0u, 0ULL, 1) == ZIZHAN_VPU_ENC_ERR_ORDER);
     assert(zizhan_vpu_enc_send_buffer(
                uc_mem, st, &hdr_id, &pkt_id,
                ZIZHAN_HFI_PORT_RAW, ZIZHAN_HFI_BUFFER_BIN,
                0u, 0x27640000u, 1278464u, 0u, 0u, 0ULL, 0) == ZIZHAN_VPU_ENC_ERR_ORDER);
 
-    /* Internal buffers BEFORE START succeed */
+    /* Internal buffers BEFORE START succeed; the secure ARP carries no host flags at all */
     assert(zizhan_vpu_enc_send_buffer(
                uc_mem, st, &hdr_id, &pkt_id,
                ZIZHAN_HFI_PORT_NONE, ZIZHAN_HFI_BUFFER_ARP,
-               0u, 0x27600000u, 204800u, 0u, 0u, 0ULL, 0) == ZIZHAN_VPU_ENC_OK);
+               0u, 0x01000000u, 204800u, 0u, 0u, 0ULL, 0) == ZIZHAN_VPU_ENC_OK);
     st->arp_queued = 1;
+    /* A second ARP queue in the same session MUST be rejected (once per session) */
+    assert(zizhan_vpu_enc_send_buffer(
+               uc_mem, st, &hdr_id, &pkt_id,
+               ZIZHAN_HFI_PORT_NONE, ZIZHAN_HFI_BUFFER_ARP,
+               0u, 0x01000000u, 204800u, 0u, 0u, 0ULL, 0) == ZIZHAN_VPU_ENC_ERR_ORDER);
     assert(zizhan_vpu_enc_send_buffer(
                uc_mem, st, &hdr_id, &pkt_id,
                ZIZHAN_HFI_PORT_BITSTREAM, ZIZHAN_HFI_BUFFER_BIN,
@@ -426,7 +472,7 @@ static void test_host_port_ordering_and_drain_guards(void) {
     assert(zizhan_vpu_enc_send_buffer(
                uc_mem, st, &hdr_id, &pkt_id,
                ZIZHAN_HFI_PORT_NONE, ZIZHAN_HFI_BUFFER_ARP,
-               0u, 0x27600000u, 204800u, 0u, 0u, 0ULL, 0) == ZIZHAN_VPU_ENC_ERR_ORDER);
+               0u, 0x01000000u, 204800u, 0u, 0u, 0ULL, 0) == ZIZHAN_VPU_ENC_ERR_ORDER);
     assert(zizhan_vpu_enc_send_drain(
                uc_mem, st, &hdr_id, &pkt_id,
                ZIZHAN_HFI_PORT_BITSTREAM) == ZIZHAN_VPU_ENC_ERR_ORDER);
@@ -532,6 +578,8 @@ typedef struct {
     int enc_stop_raw_seen;
     int enc_stop_bs_seen;
     int enc_arp_released;
+    int enc_secure_prop_seen;
+    int sec_arp_not_ready;
     int enc_close_seen;
     int enc_qbuf_rejected;
     int enc_drain_rejected;
@@ -896,6 +944,12 @@ static void sim5_handle_enc_pkt(SimP5Hw *s, const uint8_t *p, uint32_t psz,
         if (ptype == ZIZHAN_HFI_PROP_CODEC) {
             assert(pport == ZIZHAN_HFI_PORT_NONE && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
             s->enc_codec = zizhan_vpu_le32_get(p + 32u);
+        } else if (ptype == ZIZHAN_HFI_PROP_SECURE) {
+            /* waipio msm_vidc_session_set_secure_mode(): non-secure session, after CODEC, before ARP */
+            assert(pport == ZIZHAN_HFI_PORT_NONE && pay_info == ZIZHAN_HFI_PAYLOAD_U32);
+            assert(zizhan_vpu_le32_get(p + 32u) == 0u);
+            assert(s->enc_codec != 0u && !s->enc_arp_set);
+            s->enc_secure_prop_seen = 1;
         } else if (ptype == ZIZHAN_HFI_PROP_LEVEL) {
             assert(pport == ZIZHAN_HFI_PORT_BITSTREAM && pay_info == ZIZHAN_HFI_PAYLOAD_U32_ENUM);
             s->enc_level = zizhan_vpu_le32_get(p + 32u);
@@ -969,15 +1023,22 @@ static void sim5_handle_enc_pkt(SimP5Hw *s, const uint8_t *p, uint32_t psz,
         assert(pay_info == ZIZHAN_HFI_PAYLOAD_STRUCTURE && psz == 96u);
         struct zizhan_hfi_buffer b;
         zizhan_vpu_hfi_decode_buffer(p + 32u, &b);
-        assert((b.flags & ZIZHAN_HFI_BUF_HOST_FLAGS_CB_NON_SECURE) != 0u);
+        if (b.type == ZIZHAN_HFI_BUFFER_ARP) {
+            /* Phase 5A: secure non-pixel ARP carries NO host buffer flags (waipio get_hfi_buffer()) */
+            assert(b.flags == 0u);
+        } else {
+            assert((b.flags & ZIZHAN_HFI_BUF_HOST_FLAGS_CB_NON_SECURE) != 0u);
+        }
 
         if ((b.flags & ZIZHAN_HFI_BUF_HOST_FLAG_RELEASE) != 0u) {
-            assert(b.type == ZIZHAN_HFI_BUFFER_ARP && pport == ZIZHAN_HFI_PORT_NONE);
+            /* ARP is never HFI-released; no encoder buffer release is expected at all. */
             s->enc_arp_released = 1;
-            sim5_emit_ack(s, ZIZHAN_VPU_ENC_SESSION_ID, ZIZHAN_HFI_CMD_BUFFER, pport);
+            assert(!"unexpected HFI buffer release from the encoder host");
         } else if (b.type == ZIZHAN_HFI_BUFFER_ARP) {
             assert(pport == ZIZHAN_HFI_PORT_NONE && !s->enc_bs_started && !s->enc_raw_started);
             assert(b.buffer_size == ZIZHAN_HFI_BUFFER_ARP_ENC);
+            assert(b.base_address == 0x01000000ULL && s->enc_secure_prop_seen == 1);
+            assert(!s->enc_arp_set);
             s->enc_arp_set = 1;
         } else if (b.type == ZIZHAN_HFI_BUFFER_BIN) {
             assert(pport == ZIZHAN_HFI_PORT_BITSTREAM && !s->enc_bs_started);
@@ -1519,6 +1580,7 @@ static int sim5_run_probe5_session(void *ctx, volatile uint8_t *uc_va,
     memset(&ereq, 0, sizeof(ereq));
     ereq.codec = ZIZHAN_HFI_CODEC_ENCODE_AVC;
     ereq.session_id = ZIZHAN_VPU_ENC_SESSION_ID;
+    ereq.arp_secure_ready = s->sec_arp_not_ready ? 0 : 1;
     ereq.layout = &s->enc_layout;
     ereq.encode_backing_va = (volatile uint8_t *)s->encode_mem;
     ereq.encode_backing_bytes = s->enc_layout.total_backing_bytes;
@@ -1709,7 +1771,10 @@ static void test_e2e_probe5_loopback_and_fault_matrix(void) {
         assert(s->enc_bs_queued == ZIZHAN_VPU_ENC_BS_SLOTS);
         assert(s->enc_drain_seen == 1);
         assert(s->enc_stop_raw_seen == 1 && s->enc_stop_bs_seen == 1);
-        assert(s->enc_arp_released == 1 && s->enc_close_seen == 1);
+        /* Phase 5A: ARP never HFI-released; it stays queued through CLOSE (Step 10 reclaims it) */
+        assert(s->enc_arp_released == 0 && s->enc_close_seen == 1);
+        assert(s->enc_secure_prop_seen == 1);
+        assert(s->enc_state.arp_queued == 1 && s->enc_state.arp_send_attempted == 1);
 
         /* Verify asymmetric cache maintenance callbacks */
         assert(s->clean_cvac_calls == 1u && s->last_cvac_bytes == 24576u);
@@ -1758,6 +1823,7 @@ static void test_e2e_probe5_loopback_and_fault_matrix(void) {
         memset(&hreq, 0, sizeof(hreq));
         hreq.codec = ZIZHAN_HFI_CODEC_ENCODE_HEVC;
         hreq.session_id = ZIZHAN_VPU_ENC_SESSION_ID;
+        hreq.arp_secure_ready = 1;
         hreq.layout = &s->enc_layout;
         hreq.encode_backing_va = (volatile uint8_t *)s->encode_mem;
         hreq.encode_backing_bytes = s->enc_layout.total_backing_bytes;
@@ -1878,12 +1944,414 @@ static void test_e2e_probe5_loopback_and_fault_matrix(void) {
     free(st);
 }
 
+/* =========================================================================
+ * 6. Phase 5A: secure non-pixel ARP (ZizhanVpuSecureArp.h)
+ *    - MP_VIDEO_VAR / MP_ASSIGN SMCCC register images and argument lists, byte-exact against
+ *      Linux qcom_scm.c (qcom_scm_mem_protect_video_var / __qcom_scm_assign_mem /
+ *      qcom_scm_assign_mem) and qcom_scm-smc.c (args[3..] behind x5);
+ *    - ownership state machine against a TZ model that enforces "src list == current owners",
+ *      exhaustively over every failure point x {reject, apply-then-error} x firmware lifecycle.
+ * ========================================================================= */
+
+static uint64_t sec_le64(const uint8_t *p) {
+    return (uint64_t)zizhan_vpu_le32_get(p) | ((uint64_t)zizhan_vpu_le32_get(p + 4) << 32);
+}
+
+static void test_secure_arp_scm_packers(void) {
+    /* Function ids / arginfo (standard call, SMC64, SiP owner; svc MP 0x0c). */
+    assert(zizhan_vpu_scm_fn_smc64_sip(0x0cu, 0x08u) == ZIZHAN_VPU_SCM_FN_MP_VIDEO_VAR);
+    assert(zizhan_vpu_scm_fn_smc64_sip(0x0cu, 0x16u) == ZIZHAN_VPU_SCM_FN_MP_ASSIGN);
+    assert(ZIZHAN_VPU_SCM_FN_MP_VIDEO_VAR == 0x42000c08u && ZIZHAN_VPU_SCM_FN_MP_ASSIGN == 0x42000c16u);
+    assert(qcom_scm_fn(ZIZHAN_VPU_SCM_SVC_MP, ZIZHAN_VPU_SCM_MP_VIDEO_VAR) == 0x42000c08u);
+    assert(qcom_scm_fn(ZIZHAN_VPU_SCM_SVC_MP, ZIZHAN_VPU_SCM_MP_ASSIGN) == 0x42000c16u);
+    const uint32_t t_assign[7] = {QCOM_SCM_RO, QCOM_SCM_VAL, QCOM_SCM_RO, QCOM_SCM_VAL,
+                                  QCOM_SCM_RO, QCOM_SCM_VAL, QCOM_SCM_VAL};
+    const uint32_t t_var[4] = {QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL};
+    assert(zizhan_vpu_scm_arginfo(7u, t_assign) == ZIZHAN_VPU_SCM_ARGINFO_MP_ASSIGN);
+    assert(zizhan_vpu_scm_arginfo(4u, t_var) == ZIZHAN_VPU_SCM_ARGINFO_MP_VIDEO_VAR);
+    assert(ZIZHAN_VPU_SCM_ARGINFO_MP_ASSIGN == 0x1117u);
+
+    /* MP_VIDEO_VAR(0, 0x25800000, 0x01000000, 0x24800000): SM8475 tz_cp_config / live DT pools. */
+    ZizhanVpuScmCall c;
+    assert(zizhan_vpu_scm_mp_video_var_pack(ZIZHAN_VPU_CP_START, ZIZHAN_VPU_CP_SIZE,
+                                            ZIZHAN_VPU_CP_NONPIXEL_START, ZIZHAN_VPU_CP_NONPIXEL_SIZE,
+                                            &c) == 0);
+    assert(c.fn == 0x42000c08u && c.arginfo == 4u);
+    assert(c.x2 == 0u && c.x3 == 0x25800000u && c.x4 == 0x01000000u && c.x5 == 0x24800000u);
+    assert(c.x4 + c.x5 == c.x2 + c.x3 && c.x2 + c.x3 == ZIZHAN_VPU_IOVA_BASE);
+    assert(zizhan_vpu_scm_mp_video_var_pack(0u, 0x25800000u, 0x01000000u, 0x24900000u, &c) != 0);
+    assert(zizhan_vpu_scm_mp_video_var_pack(0x00100000u, 0x25700000u, 0u, 0x01000000u, &c) != 0);
+    assert(zizhan_vpu_scm_mp_video_var_pack(0u, 0x25800000u, 0x01000800u, 0x24000000u, &c) != 0);
+    assert(zizhan_vpu_scm_mp_video_var_pack(0u, 0u, 0u, 0x00100000u, &c) != 0);
+    assert(zizhan_vpu_scm_mp_video_var_pack(0xfff00000u, 0x00200000u, 0xfff00000u, 0x00100000u, &c) != 0);
+    assert(zizhan_vpu_scm_mp_video_var_pack(0u, 0x25800000u, 0x01000000u, 0x24800000u, NULL) != 0);
+
+    /* Secure ARP IOVA window: exactly 204,800 B inside [0x01000000, 0x25800000). */
+    assert(zizhan_vpu_sec_arp_iova_valid(0x01000000u, 204800u) == 1);
+    assert(zizhan_vpu_sec_arp_iova_valid(0x25800000u - 204800u, 204800u) == 1);
+    assert(zizhan_vpu_sec_arp_iova_valid(0x25800000u - 200704u, 204800u) == 0);
+    assert(zizhan_vpu_sec_arp_iova_valid(0x00fff000u, 204800u) == 0);
+    assert(zizhan_vpu_sec_arp_iova_valid(0x01000800u, 204800u) == 0);
+    assert(zizhan_vpu_sec_arp_iova_valid(0x01000000u, 208896u) == 0);
+    assert(zizhan_vpu_sec_arp_iova_valid(ZIZHAN_VPU_ENC_IOVA_BASE, 204800u) == 0);
+    assert(ZIZHAN_VPU_SEC_ARP_BACKING_BYTES % 16384u == 0u &&
+           ZIZHAN_VPU_SEC_ARP_BACKING_BYTES - 204800u < 16384u);
+
+    /* MP_ASSIGN list layout, four calls of the lifecycle. */
+    uint8_t *buf = (uint8_t *)calloc(1u, ZIZHAN_VPU_SEC_SCM_ARGS_BYTES);
+    assert(buf != NULL);
+    const uint64_t buf_pa = 0x8a0000000ULL;
+    const uint64_t tbl_pa = 0x8a0010000ULL;
+    const uint64_t arp_pa = 0x8a0100000ULL;
+    size_t used = 0u;
+
+    /* (1) tables HLOS -> {HLOS RW, 0xb R} (arm_smmu_assign_table) */
+    {
+        const uint32_t src[1] = {ZIZHAN_VPU_VMID_HLOS};
+        const ZizhanVpuVmPerm dst[2] = {{3u, 6u}, {0xbu, 4u}};
+        memset(buf, 0xee, ZIZHAN_VPU_SEC_SCM_ARGS_BYTES);
+        assert(zizhan_vpu_scm_assign_pack(buf, ZIZHAN_VPU_SEC_SCM_ARGS_BYTES, buf_pa, tbl_pa, 16384u,
+                                          src, 1u, dst, 2u, &c, &used) == 0);
+        assert(used == 0x400u + 56u);
+        assert(c.fn == 0x42000c16u && c.arginfo == 0x1117u);
+        assert(c.x2 == buf_pa + 64u && c.x3 == 16u && c.x4 == buf_pa && c.x5 == buf_pa + 0x400u);
+        assert(zizhan_vpu_le32_get(buf) == 3u && zizhan_vpu_le32_get(buf + 4) == 0u);
+        assert(sec_le64(buf + 64) == tbl_pa && sec_le64(buf + 72) == 16384u);
+        assert(zizhan_vpu_le32_get(buf + 128) == 3u && zizhan_vpu_le32_get(buf + 132) == 6u);
+        assert(sec_le64(buf + 136) == 0u && zizhan_vpu_le32_get(buf + 144) == 0u &&
+               zizhan_vpu_le32_get(buf + 148) == 0u);
+        assert(zizhan_vpu_le32_get(buf + 152) == 0xbu && zizhan_vpu_le32_get(buf + 156) == 4u);
+        assert(sec_le64(buf + 0x400) == 4u && sec_le64(buf + 0x408) == buf_pa + 128u &&
+               sec_le64(buf + 0x410) == 48u && sec_le64(buf + 0x418) == 0u);
+        for (uint32_t i = 4u; i < 7u; ++i) {
+            assert(sec_le64(buf + 0x400 + 8u * i) == 0u);
+        }
+        assert(buf[0x400 + 56] == 0xee); /* nothing written past the declared window */
+    }
+    /* (2) ARP HLOS -> {0xb RW} (qcom,secure-non-pixel heap) */
+    {
+        const uint32_t src[1] = {3u};
+        const ZizhanVpuVmPerm dst[1] = {{0xbu, 6u}};
+        assert(zizhan_vpu_scm_assign_pack(buf, ZIZHAN_VPU_SEC_SCM_ARGS_BYTES, buf_pa, arp_pa,
+                                          ZIZHAN_VPU_SEC_ARP_BACKING_BYTES, src, 1u, dst, 1u,
+                                          &c, &used) == 0);
+        assert(sec_le64(buf + 64) == arp_pa && sec_le64(buf + 72) == 212992u);
+        assert(zizhan_vpu_le32_get(buf + 128) == 0xbu && zizhan_vpu_le32_get(buf + 132) == 6u);
+        assert(sec_le64(buf + 0x400) == 4u && sec_le64(buf + 0x410) == 24u);
+    }
+    /* (3) ARP {0xb} -> HLOS RWX */
+    {
+        const uint32_t src[1] = {0xbu};
+        const ZizhanVpuVmPerm dst[1] = {{3u, 7u}};
+        assert(zizhan_vpu_scm_assign_pack(buf, ZIZHAN_VPU_SEC_SCM_ARGS_BYTES, buf_pa, arp_pa,
+                                          ZIZHAN_VPU_SEC_ARP_BACKING_BYTES, src, 1u, dst, 1u,
+                                          &c, &used) == 0);
+        assert(zizhan_vpu_le32_get(buf) == 0xbu);
+        assert(zizhan_vpu_le32_get(buf + 128) == 3u && zizhan_vpu_le32_get(buf + 132) == 7u);
+    }
+    /* (4) tables {HLOS, 0xb} -> HLOS RWX (arm_smmu_unassign_table), 8 B src list still 64-aligned */
+    {
+        const uint32_t src[2] = {3u, 0xbu};
+        const ZizhanVpuVmPerm dst[1] = {{3u, 7u}};
+        assert(zizhan_vpu_scm_assign_pack(buf, ZIZHAN_VPU_SEC_SCM_ARGS_BYTES, buf_pa, tbl_pa, 16384u,
+                                          src, 2u, dst, 1u, &c, &used) == 0);
+        assert(zizhan_vpu_le32_get(buf) == 3u && zizhan_vpu_le32_get(buf + 4) == 0xbu);
+        assert(c.x2 == buf_pa + 64u && sec_le64(buf + 0x400) == 8u);
+    }
+    /* Rejections */
+    {
+        const uint32_t src1[1] = {3u};
+        const uint32_t bad_src[1] = {9u};
+        const uint32_t dup_src[2] = {3u, 3u};
+        const uint32_t three[3] = {3u, 0xbu, 9u};
+        const ZizhanVpuVmPerm ok_dst[1] = {{0xbu, 6u}};
+        const ZizhanVpuVmPerm zero_perm[1] = {{0xbu, 0u}};
+        const ZizhanVpuVmPerm big_perm[1] = {{0xbu, 8u}};
+        const ZizhanVpuVmPerm dup_dst[2] = {{0xbu, 6u}, {0xbu, 4u}};
+        const ZizhanVpuVmPerm bad_dst[1] = {{0x1fu, 6u}};
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa, 212992u, bad_src, 1u, ok_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa, 212992u, dup_src, 2u, ok_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa, 212992u, three, 3u, ok_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa, 212992u, src1, 1u, zero_perm, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa, 212992u, src1, 1u, big_perm, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa, 212992u, src1, 1u, dup_dst, 2u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa, 212992u, src1, 1u, bad_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa + 0x800u, 212992u, src1, 1u, ok_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa, 204801u, src1, 1u, ok_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa + 8u, arp_pa, 212992u, src1, 1u, ok_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 0x420u, buf_pa, arp_pa, 212992u, src1, 1u, ok_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, buf_pa, 16384u, src1, 1u, ok_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, ZIZHAN_VPU_PA_LIMIT, 4096u, src1, 1u, ok_dst, 1u, &c, &used) != 0);
+        assert(zizhan_vpu_scm_assign_pack(buf, 16384u, buf_pa, arp_pa, 212992u, src1, 1u, ok_dst, 1u, NULL, &used) != 0);
+        assert(c.fn == 0u && used == 0u); /* failed packs leave a zero register image */
+    }
+    free(buf);
+}
+
+/* TZ model: per region, the set of VMIDs with access; MP_ASSIGN succeeds only when the source list equals
+ * the current owner set exactly (the secure world's rule), then the owner set becomes the destination. */
+enum { TZ_OP_ASSIGN_TBL_FWD = 1, TZ_OP_ASSIGN_ARP_FWD, TZ_OP_INSTALL, TZ_OP_REMOVE,
+       TZ_OP_ARP_RECLAIM, TZ_OP_TBL_RECLAIM, TZ_OP_OTHER };
+enum { TZ_FAIL_NONE = 0, TZ_FAIL_REJECT = 1, TZ_FAIL_APPLY_THEN_ERROR = 2 };
+
+typedef struct {
+    uint32_t owners[2];   /* bit v = VMID v has access */
+    uint32_t perm_b[2];   /* VMID 0xb permissions */
+    int smmu_live;        /* SID 0x2184 bank can walk tables / reach the ARP */
+    int fail_op;          /* TZ_OP_* to fail (first occurrence) */
+    int fail_mode;
+    int failed_once;
+    uint32_t ops[32];
+    uint32_t nops;
+} SecTzModel;
+
+static uint32_t sec_bits(const uint32_t *v, uint32_t n) {
+    uint32_t b = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        b |= 1u << v[i];
+    }
+    return b;
+}
+
+static int sec_model_assign(void *ctx, uint32_t region, const uint32_t *src, uint32_t nsrc,
+                            const ZizhanVpuVmPerm *dst, uint32_t ndst, int64_t *x0) {
+    SecTzModel *m = (SecTzModel *)ctx;
+    assert(region <= ZIZHAN_VPU_SEC_REGION_DATA);
+    const uint32_t sb = sec_bits(src, nsrc);
+    uint32_t db = 0u;
+    uint32_t pb = 0u;
+    for (uint32_t i = 0u; i < ndst; ++i) {
+        db |= 1u << dst[i].vmid;
+        if (dst[i].vmid == ZIZHAN_VPU_VMID_CP_NON_PIXEL) {
+            pb = dst[i].perm;
+        }
+    }
+    uint32_t op = TZ_OP_OTHER;
+    if (region == ZIZHAN_VPU_SEC_REGION_TABLES && sb == (1u << 3) && db == ((1u << 3) | (1u << 0xb))) {
+        op = TZ_OP_ASSIGN_TBL_FWD;
+        /* arm_smmu_assign_table: HLOS RW, secure VMID read-only */
+        assert(dst[0].perm == 6u && pb == 4u);
+    } else if (region == ZIZHAN_VPU_SEC_REGION_DATA && sb == (1u << 3) && db == (1u << 0xb)) {
+        op = TZ_OP_ASSIGN_ARP_FWD;
+        assert(pb == 6u);
+        /* ARP may only leave HLOS once the tables that will map it are shared */
+        assert(m->owners[0] == ((1u << 3) | (1u << 0xb)));
+    } else if (region == ZIZHAN_VPU_SEC_REGION_DATA && sb == (1u << 0xb) && db == (1u << 3)) {
+        op = TZ_OP_ARP_RECLAIM;
+        assert(dst[0].perm == 7u);
+        assert(!m->smmu_live); /* never while the secure bank can still reach it */
+    } else if (region == ZIZHAN_VPU_SEC_REGION_TABLES && sb == ((1u << 3) | (1u << 0xb)) && db == (1u << 3)) {
+        op = TZ_OP_TBL_RECLAIM;
+        assert(dst[0].perm == 7u);
+        assert(!m->smmu_live);
+    }
+    assert(op != TZ_OP_OTHER);
+    assert(m->nops < 32u);
+    m->ops[m->nops++] = op;
+    const int inject = (!m->failed_once && m->fail_op == (int)op);
+    if (inject) {
+        m->failed_once = 1;
+        if (m->fail_mode == TZ_FAIL_APPLY_THEN_ERROR && m->owners[region] == sb) {
+            m->owners[region] = db;
+            m->perm_b[region] = pb;
+        }
+        *x0 = -22;
+        return -1;
+    }
+    if (m->owners[region] != sb) {
+        *x0 = -1; /* TZ rejects: source list does not match the current owners */
+        return -1;
+    }
+    m->owners[region] = db;
+    m->perm_b[region] = pb;
+    *x0 = 0;
+    return 0;
+}
+
+static int sec_model_install(void *ctx) {
+    SecTzModel *m = (SecTzModel *)ctx;
+    assert(m->nops < 32u);
+    m->ops[m->nops++] = TZ_OP_INSTALL;
+    /* Only after tables {HLOS RW, 0xb R} and ARP {0xb RW} */
+    assert(m->owners[0] == ((1u << 3) | (1u << 0xb)) && m->perm_b[0] == 4u);
+    assert(m->owners[1] == (1u << 0xb) && m->perm_b[1] == 6u);
+    m->smmu_live = 1; /* even a failing install may leave a partially written bank */
+    if (!m->failed_once && m->fail_op == TZ_OP_INSTALL) {
+        m->failed_once = 1;
+        return -1;
+    }
+    return 0;
+}
+
+static int sec_model_remove(void *ctx) {
+    SecTzModel *m = (SecTzModel *)ctx;
+    assert(m->nops < 32u);
+    m->ops[m->nops++] = TZ_OP_REMOVE;
+    if (!m->failed_once && m->fail_op == TZ_OP_REMOVE) {
+        m->failed_once = 1;
+        return -1; /* bank stays live: tables must be retained */
+    }
+    m->smmu_live = 0;
+    return 0;
+}
+
+static uint32_t sec_op_index(const SecTzModel *m, uint32_t op) {
+    for (uint32_t i = 0u; i < m->nops; ++i) {
+        if (m->ops[i] == op) {
+            return i;
+        }
+    }
+    return 0xffffffffu;
+}
+
+static void test_secure_arp_lifecycle_fault_matrix(void) {
+    const int fail_ops[] = {0, TZ_OP_ASSIGN_TBL_FWD, TZ_OP_ASSIGN_ARP_FWD, TZ_OP_INSTALL,
+                            TZ_OP_REMOVE, TZ_OP_ARP_RECLAIM, TZ_OP_TBL_RECLAIM};
+    /* lifecycle: 0 never queued, 1 queued+CLOSE acked, 2 queued+no CLOSE+PAS shutdown ok,
+     * 3 queued+no CLOSE+PAS shutdown failed (firmware may still own the ARP) */
+    uint32_t scenarios = 0u;
+    uint32_t full_returns = 0u;
+    uint32_t quarantines = 0u;
+    for (size_t fi = 0u; fi < sizeof(fail_ops) / sizeof(fail_ops[0]); ++fi) {
+        for (int mode = TZ_FAIL_REJECT; mode <= TZ_FAIL_APPLY_THEN_ERROR; ++mode) {
+            for (int life = 0; life < 4; ++life) {
+                SecTzModel m;
+                memset(&m, 0, sizeof(m));
+                m.owners[0] = 1u << 3;
+                m.owners[1] = 1u << 3;
+                m.fail_op = fail_ops[fi];
+                m.fail_mode = mode;
+                ZizhanVpuSecArpOps ops;
+                ops.ctx = &m;
+                ops.assign = sec_model_assign;
+                ops.smmu_install = sec_model_install;
+                ops.smmu_remove = sec_model_remove;
+                ops.trace = NULL;
+                ZizhanVpuSecArp a;
+                zizhan_vpu_sec_arp_init(&a);
+                const int setup_rc = zizhan_vpu_sec_arp_setup(&a, &ops);
+                if (setup_rc == ZIZHAN_VPU_SEC_OK) {
+                    assert(zizhan_vpu_sec_arp_ready(&a) == 1);
+                    assert(m.owners[0] == ((1u << 3) | (1u << 0xb)) && m.owners[1] == (1u << 0xb));
+                    assert(m.smmu_live == 1);
+                    assert(sec_op_index(&m, TZ_OP_INSTALL) > sec_op_index(&m, TZ_OP_ASSIGN_ARP_FWD));
+                    assert(sec_op_index(&m, TZ_OP_ASSIGN_ARP_FWD) > sec_op_index(&m, TZ_OP_ASSIGN_TBL_FWD));
+                    a.fw_booted = 1;
+                    a.hfi_queued = (life != 0) ? 1 : 0;
+                    a.close_acked = (life == 1) ? 1 : 0;
+                    a.fw_shutdown_ok = (life == 2) ? 1 : 0;
+                    (void)zizhan_vpu_sec_arp_teardown(&a, &ops);
+                } else {
+                    assert(zizhan_vpu_sec_arp_ready(&a) == 0);
+                    assert(a.torn_down == 1);
+                    if (life != 0) {
+                        continue; /* lifecycle variants are irrelevant once setup failed */
+                    }
+                }
+                ++scenarios;
+                const uint32_t nops_after = m.nops;
+                /* Idempotent: a second teardown issues no secure-world or SMMU operation */
+                (void)zizhan_vpu_sec_arp_teardown(&a, &ops);
+                assert(m.nops == nops_after);
+
+                /* Core safety invariant: XNU only ever gets back pages TZ says HLOS alone owns */
+                if (a.data_free_ok) {
+                    assert(m.owners[1] == (1u << 3));
+                }
+                if (a.tables_free_ok) {
+                    assert(m.owners[0] == (1u << 3) && !m.smmu_live);
+                }
+                assert(a.data_free_ok + a.data_quarantined == 1);
+                assert(a.tables_free_ok + a.tables_quarantined == 1);
+                /* Removal precedes every reclaim; data reclaim precedes tables reclaim */
+                const uint32_t i_rm = sec_op_index(&m, TZ_OP_REMOVE);
+                const uint32_t i_dr = sec_op_index(&m, TZ_OP_ARP_RECLAIM);
+                const uint32_t i_tr = sec_op_index(&m, TZ_OP_TBL_RECLAIM);
+                if (sec_op_index(&m, TZ_OP_INSTALL) != 0xffffffffu) {
+                    assert(i_rm != 0xffffffffu);
+                    assert(i_dr == 0xffffffffu || i_dr > i_rm);
+                    assert(i_tr == 0xffffffffu || i_tr > i_rm);
+                }
+                if (i_dr != 0xffffffffu && i_tr != 0xffffffffu) {
+                    assert(i_dr < i_tr);
+                }
+                if (setup_rc == ZIZHAN_VPU_SEC_OK && life == 3) {
+                    /* Firmware may still DMA into the ARP: never reclaimed, pinned instead */
+                    assert(i_dr == 0xffffffffu && a.data_quarantined == 1);
+                }
+                if (fail_ops[fi] == TZ_OP_REMOVE && setup_rc == ZIZHAN_VPU_SEC_OK) {
+                    assert(a.smmu_stuck == 1 && a.tables_quarantined == 1 && a.data_quarantined == 1);
+                    assert(i_dr == 0xffffffffu && i_tr == 0xffffffffu);
+                }
+                if (fail_ops[fi] == 0 && life != 3) {
+                    /* Happy path: 100% back to HLOS 0x3 */
+                    assert(a.data_free_ok == 1 && a.tables_free_ok == 1);
+                    assert(m.owners[0] == (1u << 3) && m.owners[1] == (1u << 3));
+                    assert(i_dr != 0xffffffffu && i_tr != 0xffffffffu);
+                }
+                if (a.data_free_ok && a.tables_free_ok) {
+                    ++full_returns;
+                } else {
+                    ++quarantines;
+                }
+            }
+        }
+    }
+    assert(scenarios >= 30u && full_returns > 0u && quarantines > 0u);
+
+    /* Setup refuses a dirty/used state and missing ops */
+    {
+        SecTzModel m;
+        memset(&m, 0, sizeof(m));
+        m.owners[0] = m.owners[1] = 1u << 3;
+        ZizhanVpuSecArpOps ops;
+        ops.ctx = &m;
+        ops.assign = sec_model_assign;
+        ops.smmu_install = sec_model_install;
+        ops.smmu_remove = sec_model_remove;
+        ops.trace = NULL;
+        ZizhanVpuSecArp a;
+        zizhan_vpu_sec_arp_init(&a);
+        a.hfi_queued = 1;
+        assert(zizhan_vpu_sec_arp_setup(&a, &ops) == ZIZHAN_VPU_SEC_ERR_ARG && m.nops == 0u);
+        zizhan_vpu_sec_arp_init(&a);
+        ops.smmu_remove = NULL;
+        assert(zizhan_vpu_sec_arp_setup(&a, &ops) == ZIZHAN_VPU_SEC_ERR_ARG && m.nops == 0u);
+        assert(zizhan_vpu_sec_arp_teardown(&a, &ops) == ZIZHAN_VPU_SEC_ERR_ARG);
+        assert(zizhan_vpu_sec_arp_ready(NULL) == 0);
+    }
+}
+
+/* probe=5 end-to-end: without a live secure ARP the encoder never opens a session (zero HFI writes),
+ * and Step 10 still powers everything off cleanly. */
+static void test_e2e_probe5_refuses_without_secure_arp(void) {
+    ZizhanVpuProbeState *st = (ZizhanVpuProbeState *)calloc(1u, sizeof(*st));
+    assert(st != NULL);
+    SimP5Hw *s = sim5_create(MOCK_P5_NORMAL_LOOPBACK);
+    s->sec_arp_not_ready = 1;
+    const int rc = run_full_probe5_sim(s, st);
+    assert(rc == ZIZHAN_VPU_ERR_HFI_SESSION && st->probe_passed == 0);
+    assert(s->enc_state.result_code == ZIZHAN_VPU_ENC_ERR_ARP_SECURE);
+    assert(strcmp(zizhan_vpu_probe5_fail_reason(s->enc_state.result_code, 0),
+                  "enc-arp-secure-not-ready") == 0);
+    assert(s->enc_open == 0 && s->enc_close_seen == 0 && s->enc_arp_set == 0);
+    assert(s->enc_state.arp_send_attempted == 0 && s->enc_state.arp_queued == 0);
+    assert(s->enc_secure_prop_seen == 0);
+    assert_step10_clean5(s, st);
+    sim5_destroy(s);
+    free(st);
+}
+
 int main(void) {
     test_encoder_buffer_calculators_and_layout();
     test_solid_nv12_and_annexb_validator();
     test_host_port_ordering_and_drain_guards();
     test_e2e_probe5_loopback_and_fault_matrix();
-    printf("PASS zizhan-vpu-encode (48 buffer formulas, 12-slice 4KiB guard layout, "
-           "Annex-B validator, port/DRAIN guards, 3-pass encode+decode loopback & Step 10)\n");
+    test_secure_arp_scm_packers();
+    test_secure_arp_lifecycle_fault_matrix();
+    test_e2e_probe5_refuses_without_secure_arp();
+    printf("PASS zizhan-vpu-encode (48 buffer formulas, 11-slice 4KiB guard layout + secure ARP, "
+           "Annex-B validator, port/DRAIN guards, 3-pass encode+decode loopback & Step 10, "
+           "MP_VIDEO_VAR/MP_ASSIGN packers, secure ARP ownership fault matrix)\n");
     return 0;
 }

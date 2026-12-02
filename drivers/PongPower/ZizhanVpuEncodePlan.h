@@ -19,6 +19,7 @@
 #define ZIZHAN_VPU_ENCODE_PLAN_H
 
 #include "ZizhanVpuDecodePlan.h"
+#include "ZizhanVpuSecureArp.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +68,12 @@ extern "C" {
 #define ZIZHAN_HFI_PICTURE_B                                0x00000004u
 
 #define ZIZHAN_HFI_BUFFER_ARP_ENC                           204800u
+ZIZHAN_VPU_STATIC_ASSERT(ZIZHAN_HFI_BUFFER_ARP_ENC == ZIZHAN_VPU_SEC_ARP_BYTES,
+                         "secure ARP size must equal HFI_BUFFER_ARP_ENC");
+/* waipio hfi_property.h HFI_PROP_SECURE (msm_vidc_session_set_secure_mode, PORT_NONE, U32). */
+#ifndef ZIZHAN_HFI_PROP_SECURE
+#define ZIZHAN_HFI_PROP_SECURE                              0x03000102u
+#endif
 #define ZIZHAN_HFI_MAX_COL_FRAME                            6u
 #define ZIZHAN_VPU_ENC_NUM_MBS_720P                         (((1280u >> 4) * (736u >> 4)))
 #define ZIZHAN_VPU_ENC_NUM_MBS_4K                           (((4096u >> 4) * (2304u >> 4)))
@@ -86,8 +93,10 @@ extern "C" {
 
 #define ZIZHAN_VPU_ENC_BS_SLOTS                             4u
 #define ZIZHAN_VPU_ENC_RAW_SLOTS                            2u
+/* Phase 5A: ARP is NOT a venus_ns slice any more (secure non-pixel SID 0x2184, see
+ * ZizhanVpuSecureArp.h), so the non-secure layout holds BIN/COMV/NON_COMV/LINE + BS + DPB + RAW. */
 #define ZIZHAN_VPU_ENC_BASE_SLICE_COUNT \
-    (1u + 4u + ZIZHAN_VPU_ENC_BS_SLOTS + 1u + ZIZHAN_VPU_ENC_RAW_SLOTS) /* 12 */
+    (4u + ZIZHAN_VPU_ENC_BS_SLOTS + 1u + ZIZHAN_VPU_ENC_RAW_SLOTS) /* 11 */
 #define ZIZHAN_VPU_ENC_MAX_SLICES                           (ZIZHAN_VPU_ENC_BASE_SLICE_COUNT + 1u)
 
 /* Encode DMA IOVA window for probe=5 starts at 0x27600000, leaving > 2.5 MiB unmapped SMMU guard
@@ -492,8 +501,11 @@ typedef struct {
     uint32_t bank1_backing_bytes;
     uint32_t slice_count;
 
-    /* Bank 0 (SID 0x2180 Non-Pixel) */
+    /* Secure non-pixel (SID 0x2184, VMID 0xb): descriptor only, never in all_slices[] nor in the
+     * venus_ns backing; its pages are owned by the probe's ZizhanVpuSecArp. */
     ZizhanVpuEncodeSlice arp;
+
+    /* Bank 0 (SID 0x2180 Non-Pixel) */
     ZizhanVpuEncodeSlice bin;
     ZizhanVpuEncodeSlice comv;
     ZizhanVpuEncodeSlice non_comv;
@@ -555,9 +567,10 @@ ZIZHAN_VPU_INLINE ZizhanVpuEncodeSlice zizhan_vpu_encode_push_slice(ZizhanVpuEnc
     return s;
 }
 
-/* Plans 12 page-aligned encode sub-buffers (ARP + BIN + COMV + NON_COMV + LINE + 4x BITSTREAM on
- * Bank 0 SID 0x2180; single-slice SCRATCH_2 DPB + 2x RAW NV12 bounce on Bank 1 SID 0x2187)
- * separated by 4 KiB unmapped SMMU guard pages (~2.625 MiB total for 128x128 H.264/HEVC). */
+/* Plans 11 page-aligned venus_ns/pixel encode sub-buffers (BIN + COMV + NON_COMV + LINE + 4x BITSTREAM
+ * on Bank 0 SID 0x2180; single-slice SCRATCH_2 DPB + 2x RAW NV12 bounce on Bank 1 SID 0x2187)
+ * separated by 4 KiB unmapped SMMU guard pages (2,547,712 B for 128x128 H.264), plus the fixed
+ * secure ARP descriptor at ZIZHAN_VPU_SEC_ARP_IOVA (SID 0x2184, 204,800 B, outside this backing). */
 ZIZHAN_VPU_INLINE int zizhan_vpu_encode_layout_init(ZizhanVpuEncodeLayout *ly,
                                                     uint32_t base_iova,
                                                     uint32_t width,
@@ -612,8 +625,16 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_layout_init(ZizhanVpuEncodeLayout *ly,
     uint32_t cur_off = 0u;
     int ovf = 0;
 
-    ly->arp = zizhan_vpu_encode_push_slice(
-        ly, arp_sz, ZIZHAN_VPU_SID_VENUS_NS, ZIZHAN_HFI_BUFFER_ARP, &cur_iova, &cur_off, &ovf);
+    if (arp_sz != ZIZHAN_VPU_SEC_ARP_BYTES ||
+        !zizhan_vpu_sec_arp_iova_valid(ZIZHAN_VPU_SEC_ARP_IOVA, arp_sz)) {
+        return -1;
+    }
+    ly->arp.iova = ZIZHAN_VPU_SEC_ARP_IOVA;
+    ly->arp.backing_offset = 0u;
+    ly->arp.raw_bytes = arp_sz;
+    ly->arp.alloc_bytes = arp_sz;
+    ly->arp.smmu_sid = (uint16_t)ZIZHAN_VPU_SID_VENUS_SEC_NON_PIXEL;
+    ly->arp.buf_type = (uint16_t)ZIZHAN_HFI_BUFFER_ARP;
     ly->bin = zizhan_vpu_encode_push_slice(
         ly, bin_sz, ZIZHAN_VPU_SID_VENUS_NS, ZIZHAN_HFI_BUFFER_BIN, &cur_iova, &cur_off, &ovf);
     ly->comv = zizhan_vpu_encode_push_slice(
@@ -659,6 +680,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_layout_valid(const ZizhanVpuEncodeLayout
     }
     if ((uint64_t)ly->bank0_backing_bytes + (uint64_t)ly->bank1_backing_bytes !=
         (uint64_t)ly->total_backing_bytes) {
+        return 0;
+    }
+    if (!zizhan_vpu_sec_arp_iova_valid(ly->arp.iova, ly->arp.raw_bytes) ||
+        ly->arp.alloc_bytes != ly->arp.raw_bytes || ly->arp.backing_offset != 0u ||
+        ly->arp.smmu_sid != ZIZHAN_VPU_SID_VENUS_SEC_NON_PIXEL ||
+        ly->arp.buf_type != ZIZHAN_HFI_BUFFER_ARP) {
         return 0;
     }
     if (!zizhan_vpu_iova_range_valid(uc_iova, uc_bytes)) {
@@ -947,7 +974,8 @@ enum ZizhanVpuEncodeErr {
     ZIZHAN_VPU_ENC_ERR_BUF_BOUNDS = -10,
     ZIZHAN_VPU_ENC_ERR_BITSTREAM_OUT = -11,
     ZIZHAN_VPU_ENC_ERR_CLOSE = -12,
-    ZIZHAN_VPU_ENC_ERR_LOOPBACK_DEC = -13
+    ZIZHAN_VPU_ENC_ERR_LOOPBACK_DEC = -13,
+    ZIZHAN_VPU_ENC_ERR_ARP_SECURE = -14
 };
 
 enum ZizhanVpuEncodeStage {
@@ -986,7 +1014,8 @@ typedef struct {
 
     int session_opened;
     int open_acked;
-    int arp_queued;
+    int arp_send_attempted; /* HFI_CMD_BUFFER(ARP) handed to the queue writer (maybe partially) */
+    int arp_queued;         /* stays 1 through CLOSE: ARP is never HFI-released (waipio/iris) */
     int internals_queued;
     int subscribe_bs_acked;
     int start_bitstream_acked;
@@ -1059,6 +1088,10 @@ typedef struct {
     uint32_t tier;
     uint32_t color_info;
     int request_sync_frame;
+
+    /* Phase 5A: 1 only when ZizhanVpuSecArp reports tables {HLOS RW, 0xb R} + ARP {0xb RW} assigned
+     * and the SID 0x2184 context bank installed; the ARP is otherwise never queued. */
+    int arp_secure_ready;
 
     uint8_t src_y;
     uint8_t src_u;
@@ -1195,10 +1228,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_enc_send_buffer(volatile uint8_t *uc_va,
         if (port != ZIZHAN_HFI_PORT_NONE) {
             return ZIZHAN_VPU_ENC_ERR_ORDER;
         }
-        if (release == 0 && (st->bitstream_started || st->raw_started)) {
-            return ZIZHAN_VPU_ENC_ERR_ORDER;
-        }
-        if (release != 0 && (st->bitstream_started || st->raw_started || !st->arp_queued)) {
+        /* Queued once before any START; never HFI-released (msm_vidc_destroy_buffers after CLOSE). */
+        if (release != 0 || st->arp_queued || st->bitstream_started || st->raw_started ||
+            !zizhan_vpu_sec_arp_iova_valid(iova, buf_size)) {
             return ZIZHAN_VPU_ENC_ERR_ORDER;
         }
     } else if (buf_type == ZIZHAN_HFI_BUFFER_BIN ||
@@ -1229,7 +1261,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_enc_send_buffer(volatile uint8_t *uc_va,
     b.data_offset = data_offset;
     b.data_size = data_size;
     b.timestamp = timestamp;
-    b.flags = ZIZHAN_HFI_BUF_HOST_FLAGS_CB_NON_SECURE |
+    /* waipio hfi_command.h has no 0x200 buffer flag; the device-verified decoder tolerates it on
+     * venus_ns/pixel buffers, but the secure non-pixel ARP carries none (get_hfi_buffer()). */
+    b.flags = ((buf_type == ZIZHAN_HFI_BUFFER_ARP) ? 0u : ZIZHAN_HFI_BUF_HOST_FLAGS_CB_NON_SECURE) |
               (release ? ZIZHAN_HFI_BUF_HOST_FLAG_RELEASE : 0u);
 
     uint8_t raw[64];
@@ -1684,6 +1718,11 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_session_run(const ZizhanVpuEncodeRequest
         st->result_code = ZIZHAN_VPU_ENC_ERR_LAYOUT;
         return st->result_code;
     }
+    /* Phase 5A: without the secure non-pixel ARP the session is never opened (zero HFI writes). */
+    if (!req->arp_secure_ready) {
+        st->result_code = ZIZHAN_VPU_ENC_ERR_ARP_SECURE;
+        return st->result_code;
+    }
 
     const int is_hevc = zizhan_vpu_enc_is_hevc(codec);
     const uint32_t lcu = zizhan_vpu_enc_lcu_for_codec(codec);
@@ -1766,6 +1805,14 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_session_run(const ZizhanVpuEncodeRequest
         uc_va, st, st->session_id, io_header_id, io_packet_id,
         ZIZHAN_HFI_PROP_CODEC, ZIZHAN_HFI_HOST_FLAGS_NONE,
         ZIZHAN_HFI_PAYLOAD_U32_ENUM, ZIZHAN_HFI_PORT_NONE, codec);
+    /* waipio msm_vidc_session_set_secure_mode(): HFI_PROP_SECURE = 0 (non-secure session) on PORT_NONE,
+     * sent once per session right after CODEC and before the ARP. */
+    if (rc == ZIZHAN_VPU_ENC_OK) {
+        rc = zizhan_vpu_enc_send_u32(
+            uc_va, st, st->session_id, io_header_id, io_packet_id,
+            ZIZHAN_HFI_PROP_SECURE, ZIZHAN_HFI_HOST_FLAGS_NONE,
+            ZIZHAN_HFI_PAYLOAD_U32, ZIZHAN_HFI_PORT_NONE, 0u);
+    }
     if (rc == ZIZHAN_VPU_ENC_OK) {
         rc = zizhan_vpu_enc_send_u32(
             uc_va, st, st->session_id, io_header_id, io_packet_id,
@@ -1827,6 +1874,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_session_run(const ZizhanVpuEncodeRequest
                 ZIZHAN_HFI_DEFAULT_HOST_MAX_BUF_COUNT);
         }
         if (rc == ZIZHAN_VPU_ENC_OK) {
+            /* Secure non-pixel ARP: IOVA 0x01000000 via SID 0x2184, pages owned by VMID 0xb. */
+            st->arp_send_attempted = 1;
             rc = zizhan_vpu_enc_send_buffer(
                 uc_va, st, io_header_id, io_packet_id,
                 ZIZHAN_HFI_PORT_NONE, ZIZHAN_HFI_BUFFER_ARP,
@@ -2135,7 +2184,10 @@ session_teardown:
             (st->hfi_error_code != 0u) ? st->hfi_error_code : (uint32_t)(-rc));
     }
 
-    /* Step E8: Unconditional STOP(PORT_RAW=2) -> STOP(PORT_BITSTREAM=1) -> ARP RELEASE -> CLOSE */
+    /* Step E8: Unconditional STOP(PORT_RAW=2) -> STOP(PORT_BITSTREAM=1) -> CLOSE.
+     * The ARP is NOT HFI-released (waipio msm_vidc / mainline iris keep it outside both port tables
+     * until msm_vidc_destroy_buffers() after CLOSE): its SID 0x2184 mapping and VMID 0xb ownership
+     * stay intact here and are only reclaimed by the probe's Step 10 secure teardown. */
     if (st->session_opened) {
         st->stage = ZIZHAN_VPU_ENC_STAGE_E8_STOP_CLOSE;
         if (st->raw_started && !st->sys_error) {
@@ -2183,25 +2235,6 @@ session_teardown:
             st->bitstream_started = 0;
         }
 
-        if (st->arp_queued && !st->sys_error) {
-            if (zizhan_vpu_enc_send_buffer(
-                    uc_va, st, io_header_id, io_packet_id,
-                    ZIZHAN_HFI_PORT_NONE, ZIZHAN_HFI_BUFFER_ARP,
-                    0u, ly->arp.iova, ly->arp.raw_bytes,
-                    0u, 0u, 0ULL, 1 /* release */) == ZIZHAN_VPU_ENC_OK) {
-                req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
-                for (uint32_t p = 0u;
-                     p < req->close_poll_limit && !st->arp_release_acked && !st->sys_error;
-                     ++p) {
-                    (void)zizhan_vpu_enc_poll_step(req, uc_va, st);
-                    if (st->arp_release_acked || st->sys_error) {
-                        break;
-                    }
-                    req->poll_pause_us(req->pause_context, 5000u);
-                }
-            }
-            st->arp_queued = 0;
-        }
 
         if (!st->sys_error) {
             if (zizhan_vpu_enc_send_pkt(
@@ -2281,6 +2314,8 @@ ZIZHAN_VPU_INLINE const char *zizhan_vpu_probe5_fail_reason(int enc_rc, int dec_
             return "enc-bitstream-invalid";
         case ZIZHAN_VPU_ENC_ERR_CLOSE:
             return "enc-close-failed";
+        case ZIZHAN_VPU_ENC_ERR_ARP_SECURE:
+            return "enc-arp-secure-not-ready";
         default:
             return "enc-failed";
         }

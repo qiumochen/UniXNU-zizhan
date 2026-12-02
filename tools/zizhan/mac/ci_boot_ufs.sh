@@ -1,7 +1,7 @@
 #!/bin/bash
 # Mac: Pong's full 22H374 package (prelink + UFS root windows + userland boot args) on the zizhan UEFI.
 # The root image lives in a pinned file on Android /data (install_pinned.py prints the 4K block).
-# usage: [CPUS=8] [PROFILE=zizhan_ipados18_gpu] [DAILY=1] [ZIZHAN_MEM_PROFILE=baseline|tier1] ci_boot_ufs.sh NAME SHNGROOT_4K [extra kernel args...]
+# usage: [CPUS=8] [PROFILE=zizhan_ipados18_gpu] [DAILY=1] [ZIZHAN_MEM_PROFILE=baseline|tier1|tier2] ci_boot_ufs.sh NAME SHNGROOT_4K [extra kernel args...]
 set -euo pipefail
 SRC=${ZIZHAN_SRC:-$HOME/zizhan}
 export PATH=$SRC/venv/bin:/opt/homebrew/bin:$PATH
@@ -39,7 +39,7 @@ while idx < len(raw_extra):
     arg = raw_extra[idx]
     if arg == "--memory-profile":
         if idx + 1 >= len(raw_extra):
-            raise SystemExit("--memory-profile requires a value (baseline or tier1)")
+            raise SystemExit("--memory-profile requires a value (baseline, tier1 or tier2)")
         mem_profile_raw = raw_extra[idx + 1]
         idx += 2
         continue
@@ -165,6 +165,9 @@ if daily:
         for tok in ("zizhan_slpi=4", "zizhan_sensors_all=1", "zizhan_als_autobright=1"):
             set_kv(args, tok)
 
+if mem_profile == "zizhan-tier2":
+    set_kv(args, "zizhan_mem_tier=2")
+
 for tok in cli_extra:
     set_kv(args, tok)
 
@@ -217,19 +220,28 @@ cmd = [
     "--identity", os.environ.get("IDENTITY", "ipad7-12"),
 ]
 if mem_profile != "baseline":
-    tier1_loader_env = os.environ.get("ZIZHAN_TIER1_LOADER")
-    if tier1_loader_env:
-        tier1_loader = Path(tier1_loader_env)
+    is_tier2 = mem_profile == "zizhan-tier2"
+    loader_env_key = "ZIZHAN_TIER2_LOADER" if is_tier2 else "ZIZHAN_TIER1_LOADER"
+    loader_env = os.environ.get(loader_env_key)
+    if loader_env:
+        opt_loader = Path(loader_env)
     else:
-        tier1_loader = Path("mac-build/darwinboot24-tier1/DarwinBoot24.efi")
+        loader_tag = "tier2" if is_tier2 else "tier1"
+        opt_loader = Path(
+            "mac-build/darwinboot24-tier2/DarwinBoot24.efi"
+            if is_tier2
+            else "mac-build/darwinboot24-tier1/DarwinBoot24.efi"
+        )
         loader_sources = (
             Path("drivers/DarwinBoot24/DarwinBootPkg/Driver/DarwinBoot.c"),
             Path("drivers/DarwinBoot24/DarwinBootPkg/Driver/ZizhanMemoryReclaim.h"),
         )
+        loader_blob = opt_loader.read_bytes() if opt_loader.is_file() else b""
         need_build = (
-            not tier1_loader.is_file()
-            or b"zizhan-memory-tier1" not in tier1_loader.read_bytes()
-            or any(s.stat().st_mtime > tier1_loader.stat().st_mtime for s in loader_sources if s.is_file())
+            not opt_loader.is_file()
+            or b"zizhan-memory-tier1" not in loader_blob
+            or (is_tier2 and b"zizhan_mem_tier=2" not in loader_blob)
+            or any(s.stat().st_mtime > opt_loader.stat().st_mtime for s in loader_sources if s.is_file())
         )
         if need_build:
             subprocess.run([
@@ -237,10 +249,10 @@ if mem_profile != "baseline":
                 "scripts/build-darwinboot24-macos.py",
                 "--edk2", str(src / "uefi-zizhan/Mu_Basecore"),
                 "--package", str(src / "UniXNU-pin/package"),
-                "--output-dir", str(src / "work/Pong-DarwinBoot24-tier1"),
-                "--artifact-dir", str(tier1_loader.parent),
+                "--output-dir", str(src / f"work/Pong-DarwinBoot24-{loader_tag}"),
+                "--artifact-dir", str(opt_loader.parent),
             ], check=True)
-    cmd += ["--memory-profile", mem_profile, "--loader", str(tier1_loader)]
+    cmd += ["--memory-profile", mem_profile, "--loader", str(opt_loader)]
 for tok in args:
     cmd += ["--kernel-arg", tok]
 if amp_ready and (audio_svc > 0 or audio_prm >= 29):

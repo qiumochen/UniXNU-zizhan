@@ -97,10 +97,80 @@ static void test_wifi02_sleep_and_dark_wake(void)
     assert(pong_wifi_effective_raise_ms(100u, 1, expired, 0) == 500u);
 }
 
+static void test_perf02a_p01_irq_gate_and_busy_budget(void)
+{
+    PongWifiIrqGate gate;
+    pong_wifi_irq_gate_init(&gate);
+    uint32_t w1c = 0u;
+
+    /* 1. Uninitialized gate raises once on cold start (t=0 ms), then suppresses inside <100 ms window */
+    assert(pong_wifi_irq_gate_due(&gate, 0ull, 0u, 0u, 100u, 0, &w1c) == 1);
+    assert(w1c == 0u && gate.initialized == 1u && gate.fallback_raises == 1u);
+    assert(pong_wifi_irq_gate_due(&gate, 5ull, 0u, 0u, 100u, 0, &w1c) == 0);
+    assert(w1c == 0u);
+    assert(pong_wifi_irq_gate_due(&gate, 99ull, 0u, 0u, 100u, 0, &w1c) == 0);
+    assert(w1c == 0u);
+    assert(pong_wifi_irq_gate_due(&gate, 100ull, 0u, 0u, 100u, 0, &w1c) == 1);
+    assert(w1c == 0u && gate.fallback_raises == 2u);
+
+    /* 2. Local SoC RC DBI MsiStatus (0x830) latches 0xc007f while SPI140 arrivals==0: immediate wake + W1C! */
+    assert(pong_wifi_irq_gate_due(&gate, 105ull, 0u, 0xc007fu, 100u, 0, &w1c) == 1);
+    assert(w1c == 0xc007fu && gate.dbi_w1c_wakes == 1u);
+    /* Subsequent idle ticks stay quiet until t + 100 ms from 105 ms */
+    assert(pong_wifi_irq_gate_due(&gate, 204ull, 0u, 0u, 100u, 0, &w1c) == 0);
+    assert(w1c == 0u);
+    assert(pong_wifi_irq_gate_due(&gate, 205ull, 0u, 0u, 100u, 0, &w1c) == 1);
+    assert(w1c == 0u && gate.fallback_raises == 3u);
+
+    /* 3. Screen-off (eff_raise_ms=500): suppressed for 499 ms when DBI MsiStatus==0, fires at +500 ms */
+    assert(pong_wifi_irq_gate_due(&gate, 704ull, 0u, 0u, 500u, 0, &w1c) == 0);
+    assert(pong_wifi_irq_gate_due(&gate, 705ull, 0u, 0u, 500u, 0, &w1c) == 1);
+
+    /* 4. Real GIC SPI140 MSI arrival: wakes immediately and NEVER touches DBI W1C (zero race with hard IRQ) */
+    assert(pong_wifi_irq_gate_due(&gate, 706ull, 1u, 0xc007fu, 100u, 0, &w1c) == 1);
+    assert(w1c == 0u && gate.seen_arrivals == 1u);
+
+    /* 5. zizhan_wifi_legacy_step=1 / pre-sleep drain force flag bypasses gate cleanly */
+    assert(pong_wifi_irq_gate_due(&gate, 707ull, 1u, 0u, 100u, 1, &w1c) == 1);
+    assert(w1c == 0u);
+
+    /* 6. Unassociated non-scanning idle floor relaxes worker poll to 25 ms while keeping 5 ms when associated */
+    assert(pong_wifi_effective_idle_ms_state(5u, 0, 0, 0, 1) == PONG_WIFI_UNASSOC_IDLE_MIN_MS);
+    assert(pong_wifi_effective_idle_ms_state(5u, 0, 0, 0, 0) == 5u);
+    assert(pong_wifi_effective_idle_ms_state(5u, 1, 0, 0, 1) == 50u);
+    assert(pong_wifi_effective_idle_ms_state(40u, 0, 0, 0, 1) == 40u);
+
+    /* 7. Bounded inline busy drain: up to 16 steps or 500 us before yielding IOSleep(1) */
+    PongWifiBusyBudget b;
+    pong_wifi_busy_reset(&b);
+    for (unsigned i = 1u; i < PONG_WIFI_BUSY_BURST_MAX; ++i) {
+        assert(pong_wifi_busy_should_yield(&b, 1, 1000ull + i * 10ull, 0) == 0);
+    }
+    assert(pong_wifi_busy_should_yield(&b, 1, 1200ull, 0) == 1);
+    assert(b.streak == 0u);
+
+    /* Time cap triggers yield at 500 us even if step count < 16 */
+    assert(pong_wifi_busy_should_yield(&b, 1, 5000ull, 0) == 0);
+    assert(pong_wifi_busy_should_yield(&b, 1, 5000ull + PONG_WIFI_BUSY_BUDGET_US - 1ull, 0) == 0);
+    assert(pong_wifi_busy_should_yield(&b, 1, 5000ull + PONG_WIFI_BUSY_BUDGET_US, 0) == 1);
+    assert(b.streak == 0u);
+
+    /* Non-busy step resets streak */
+    assert(pong_wifi_busy_should_yield(&b, 1, 8000ull, 0) == 0);
+    assert(b.streak == 1u);
+    assert(pong_wifi_busy_should_yield(&b, 0, 8010ull, 0) == 0);
+    assert(b.streak == 0u);
+
+    /* Legacy step fallback yields on the very first busy step */
+    assert(pong_wifi_busy_should_yield(&b, 1, 9000ull, 1) == 1);
+    assert(b.streak == 0u);
+}
+
 int main(void)
 {
     test_wifi01_msi_recovery();
     test_wifi02_sleep_and_dark_wake();
-    puts("PASS: Wi-Fi SPI140 MSI recovery and sleep/Dark-Wake boost verified");
+    test_perf02a_p01_irq_gate_and_busy_budget();
+    puts("PASS: Wi-Fi SPI140 MSI recovery, DBI MsiStatus gate, busy budget, and sleep/Dark-Wake boost verified");
     return 0;
 }

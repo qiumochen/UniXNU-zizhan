@@ -1,0 +1,430 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 63cc4b9..ec86413 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -885,15 +885,25 @@ ml_get_machine_mem(void)
+ 	return machine_info.memory_size;
+ }
+ 
++#if defined(PONG)
++extern void pong_console_panic_flush(void);
++#endif
++
+ __attribute__((noreturn))
+ void
+ halt_all_cpus(boolean_t reboot)
+ {
+ 	if (reboot) {
+ 		printf("MACH Reboot\n");
++#if defined(PONG)
++		pong_console_panic_flush();
++#endif
+ 		PEHaltRestart(kPERestartCPU);
+ 	} else {
+ 		printf("CPU halted\n");
++#if defined(PONG)
++		pong_console_panic_flush();
++#endif
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
+ 	while (1) {
+diff --git a/osfmk/arm64/pong_ramoops_console.h b/osfmk/arm64/pong_ramoops_console.h
+index 8887782..c7ea88d 100644
+--- a/osfmk/arm64/pong_ramoops_console.h
++++ b/osfmk/arm64/pong_ramoops_console.h
+@@ -1,8 +1,15 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ /* Minimal persistent console mirror for Pong. It does not touch VBAR, TTBR,
+  * the framebuffer, scheduler state, IOKit, or storage. */
++#if !defined(PONG_RAMOOPS_HOST_TEST)
+ #include <arm/caches_internal.h>
+ #include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#define PONG_RAMOOPS_DMB_OSHST() __asm__ volatile("dmb oshst" ::: "memory")
++#define PONG_RAMOOPS_DSB_SY() __asm__ volatile("dsb sy" ::: "memory")
++#define PONG_RAMOOPS_DMB_ISHLD() __asm__ volatile("dmb ishld" ::: "memory")
++#define PONG_RAMOOPS_CPU_PAUSE() __asm__ volatile("yield" ::: "memory")
++#endif
+ 
+ #define PONG_RAMOOPS_PHYS_BASE 0x85200000ULL
+ #define PONG_RAMOOPS_CONSOLE_BYTES 0x00200000U
+@@ -10,6 +17,7 @@
+ #define PONG_RAMOOPS_HEADER_BYTES 12U
+ #define PONG_RAMOOPS_MAGIC 0x43474244U
+ #define PONG_RAMOOPS_DATA_BYTES (PONG_RAMOOPS_CONSOLE_BYTES - PONG_RAMOOPS_HEADER_BYTES)
++#define PONG_RAMOOPS_LINEBUF_BYTES 128U
+ 
+ struct pong_ramoops_header {
+ 	volatile uint32_t sig;
+@@ -24,6 +32,11 @@ static volatile uint32_t pong_ramoops_busy;
+ static volatile uint32_t pong_diagnostic_busy;
+ static uint32_t pong_diagnostic_size;
+ static volatile uint64_t pong_ramoops_total;
++static char pong_ramoops_linebuf[PONG_RAMOOPS_LINEBUF_BYTES];
++static uint32_t pong_ramoops_linelen;
++static volatile uint32_t pong_ramoops_sync_mode;
++static volatile uint32_t pong_ramoops_panic_latched;
++static uint32_t pong_ramoops_unbuf_arg;
+ 
+ /* The second 2 MiB is Pong DT's pmsg zone. Keep a separate bounded record
+  * there so launchd's console traffic cannot evict application failure data.
+@@ -36,42 +49,72 @@ void
+ pong_ramoops_diagnostic_write(const char *text, int length)
+ {
+ 	if (!text || length <= 0 || length > 2048 || !pong_ramoops_base ||
+-	    __atomic_exchange_n(&pong_diagnostic_busy, 1, __ATOMIC_ACQUIRE)) return;
++	    __atomic_exchange_n(&pong_diagnostic_busy, 1, __ATOMIC_ACQUIRE)) {
++		return;
++	}
+ 	vm_offset_t base = pong_ramoops_base + PONG_RAMOOPS_CONSOLE_BYTES;
+ 	struct pong_ramoops_header *header = (struct pong_ramoops_header *)(uintptr_t)base;
+ 	volatile uint8_t *data = (volatile uint8_t *)(uintptr_t)(base + PONG_RAMOOPS_HEADER_BYTES);
+ 	/* Append until full; preserve the first failures rather than overwrite them. */
+ 	uint32_t count = (uint32_t)length;
+-	if (count > PONG_RAMOOPS_DATA_BYTES - pong_diagnostic_size)
++	if (count > PONG_RAMOOPS_DATA_BYTES - pong_diagnostic_size) {
+ 		count = PONG_RAMOOPS_DATA_BYTES - pong_diagnostic_size;
++	}
+ 	if (count) {
+-		for (uint32_t i = 0; i < count; i++) data[pong_diagnostic_size + i] = (uint8_t)text[i];
+-		CleanPoC_DcacheRegion_Force(base + PONG_RAMOOPS_HEADER_BYTES + pong_diagnostic_size, count);
+-		__asm__ volatile("dsb sy" ::: "memory");
++		for (uint32_t i = 0; i < count; i++) {
++			data[pong_diagnostic_size + i] = (uint8_t)text[i];
++		}
++		PONG_RAMOOPS_DMB_OSHST();
+ 		__atomic_store_n(&pong_diagnostic_size, pong_diagnostic_size + count, __ATOMIC_RELEASE);
+ 		header->start = pong_diagnostic_size;
+ 		header->size = pong_diagnostic_size;
+ 		header->sig = PONG_RAMOOPS_MAGIC;
+-		CleanPoC_DcacheRegion_Force(base, PONG_RAMOOPS_HEADER_BYTES);
+-		__asm__ volatile("dsb sy" ::: "memory");
++		PONG_RAMOOPS_DSB_SY();
+ 	}
+ 	__atomic_store_n(&pong_diagnostic_busy, 0, __ATOMIC_RELEASE);
+ }
+ 
+-void pong_ramoops_console_write(const char *, int);
+-void
+-pong_ramoops_console_write(const char *text, int length)
++static int
++pong_ramoops_try_lock(int panic_mode)
++{
++	const unsigned limit = panic_mode ? 4096U : 64U;
++	for (unsigned spin = 0; spin < limit; spin++) {
++		if (!__atomic_exchange_n(&pong_ramoops_busy, 1U, __ATOMIC_ACQUIRE)) {
++			return 1;
++		}
++		PONG_RAMOOPS_CPU_PAUSE();
++	}
++	if (panic_mode) {
++		/* Other cores are halted or we trapped mid-write: reclaim lock so panic tail is never lost. */
++		__atomic_store_n(&pong_ramoops_busy, 1U, __ATOMIC_SEQ_CST);
++		return 2;
++	}
++	return 0;
++}
++
++/*
++ * zizhan PERF-02A (P0-6): ramoops is mapped via ml_io_map_wcomb() (ARM64 Normal-NC),
++ * so CleanPoC_DcacheRegion_Force per byte is redundant and stalled all 8 cores with
++ * 7 full-system barriers per character. Order Normal-NC payload writes before header
++ * updates with dmb oshst, and drain the Write-Combining buffer once per committed
++ * line / chunk / panic write with a single dsb sy.
++ */
++static void
++pong_ramoops_console_commit_locked(const char *text, uint32_t length, int full_dsb)
+ {
+-	if (!text || length <= 0 || !pong_ramoops_base ||
+-	    __atomic_exchange_n(&pong_ramoops_busy, 1, __ATOMIC_ACQUIRE)) {
++	if (length == 0U || !pong_ramoops_base) {
+ 		return;
+ 	}
+ 
+ 	const uint32_t capacity = PONG_RAMOOPS_DATA_BYTES;
+ 	uint32_t old_size = pong_ramoops_size;
++	if (old_size > capacity) {
++		old_size = capacity;
++	}
++	uint32_t cur_start = pong_ramoops_start % capacity;
+ 	uint32_t write_at = old_size < capacity ?
+-	    (pong_ramoops_start + old_size) % capacity : pong_ramoops_start;
+-	uint32_t count = (uint32_t)length;
++	    (cur_start + old_size) % capacity : cur_start;
++	uint32_t count = length;
+ 	uint32_t skip = 0;
+ 	if (count > capacity) {
+ 		skip = count - capacity;
+@@ -93,33 +136,112 @@ pong_ramoops_console_write(const char *text, int length)
+ 		data[i] = (uint8_t)source[first + i];
+ 	}
+ 
+-	if (first) {
+-		CleanPoC_DcacheRegion_Force((vm_offset_t)(uintptr_t)(data + data_at), first);
+-	}
+-	if (second) {
+-		CleanPoC_DcacheRegion_Force((vm_offset_t)(uintptr_t)data, second);
+-	}
+-	__asm__ volatile("dsb sy" ::: "memory");
++	PONG_RAMOOPS_DMB_OSHST();
+ 
+-	uint64_t total = (uint64_t)old_size + (uint32_t)length;
++	uint64_t total = (uint64_t)old_size + (uint64_t)length;
+ 	uint32_t new_size = total >= capacity ? capacity : (uint32_t)total;
+ 	uint32_t new_start = total > capacity ?
+-	    (uint32_t)((pong_ramoops_start + total - capacity) % capacity) : pong_ramoops_start;
++	    (uint32_t)((cur_start + total - capacity) % capacity) : cur_start;
+ 	struct pong_ramoops_header *header =
+ 	    (struct pong_ramoops_header *)(uintptr_t)pong_ramoops_base;
+ 	header->start = new_start;
+ 	header->size = new_size;
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	CleanPoC_DcacheRegion_Force(pong_ramoops_base, PONG_RAMOOPS_HEADER_BYTES);
+-	__asm__ volatile("dsb sy" ::: "memory");
++	if (full_dsb) {
++		PONG_RAMOOPS_DSB_SY();
++	} else {
++		PONG_RAMOOPS_DMB_OSHST();
++	}
+ 	pong_ramoops_start = new_start;
+ 	pong_ramoops_size = new_size;
+ 	__atomic_store_n(&pong_ramoops_total,
+-	    __atomic_load_n(&pong_ramoops_total, __ATOMIC_RELAXED) + (uint64_t)(uint32_t)length,
++	    __atomic_load_n(&pong_ramoops_total, __ATOMIC_RELAXED) + (uint64_t)length,
+ 	    __ATOMIC_RELEASE);
+-	__atomic_store_n(&pong_ramoops_busy, 0, __ATOMIC_RELEASE);
+ }
+ 
++static void
++pong_ramoops_flush_linebuf_locked(void)
++{
++	uint32_t n = pong_ramoops_linelen;
++	pong_ramoops_linelen = 0U;
++	if (n > PONG_RAMOOPS_LINEBUF_BYTES) {
++		n = PONG_RAMOOPS_LINEBUF_BYTES;
++	}
++	if (n != 0U) {
++		pong_ramoops_console_commit_locked(pong_ramoops_linebuf, n, 1);
++	}
++}
++
++void pong_ramoops_console_write(const char *, int);
++void
++pong_ramoops_console_write(const char *text, int length)
++{
++	if (!text || length <= 0 || !pong_ramoops_base) {
++		return;
++	}
++	const int panic_now = (__atomic_load_n(&pong_ramoops_panic_latched, __ATOMIC_ACQUIRE) != 0U);
++	if (!pong_ramoops_try_lock(panic_now)) {
++		return;
++	}
++
++	const int sync = panic_now || (pong_ramoops_unbuf_arg != 0U) ||
++	    (__atomic_load_n(&pong_ramoops_sync_mode, __ATOMIC_ACQUIRE) != 0U);
++	if (sync || (uint32_t)length >= PONG_RAMOOPS_LINEBUF_BYTES) {
++		pong_ramoops_flush_linebuf_locked();
++		pong_ramoops_console_commit_locked(text, (uint32_t)length, 1);
++	} else {
++		for (int i = 0; i < length; i++) {
++			if (pong_ramoops_linelen >= PONG_RAMOOPS_LINEBUF_BYTES) {
++				pong_ramoops_flush_linebuf_locked();
++			}
++			char ch = text[i];
++			pong_ramoops_linebuf[pong_ramoops_linelen++] = ch;
++			if (ch == '\n' || pong_ramoops_linelen >= PONG_RAMOOPS_LINEBUF_BYTES) {
++				pong_ramoops_flush_linebuf_locked();
++			}
++		}
++	}
++
++	__atomic_store_n(&pong_ramoops_busy, 0U, __ATOMIC_RELEASE);
++}
++
++void pong_ramoops_console_set_sync(int);
++void
++pong_ramoops_console_set_sync(int sync)
++{
++	if (!sync) {
++		if (!__atomic_load_n(&pong_ramoops_panic_latched, __ATOMIC_ACQUIRE)) {
++			__atomic_store_n(&pong_ramoops_sync_mode, 0U, __ATOMIC_RELEASE);
++		}
++		return;
++	}
++	__atomic_store_n(&pong_ramoops_sync_mode, 1U, __ATOMIC_RELEASE);
++	if (!pong_ramoops_base) {
++		return;
++	}
++	if (pong_ramoops_try_lock(0)) {
++		pong_ramoops_flush_linebuf_locked();
++		PONG_RAMOOPS_DSB_SY();
++		__atomic_store_n(&pong_ramoops_busy, 0U, __ATOMIC_RELEASE);
++	}
++}
++
++void pong_ramoops_console_sync_panic(void);
++void
++pong_ramoops_console_sync_panic(void)
++{
++	__atomic_store_n(&pong_ramoops_panic_latched, 1U, __ATOMIC_SEQ_CST);
++	__atomic_store_n(&pong_ramoops_sync_mode, 1U, __ATOMIC_SEQ_CST);
++	if (!pong_ramoops_base) {
++		return;
++	}
++	if (pong_ramoops_try_lock(1)) {
++		pong_ramoops_flush_linebuf_locked();
++		PONG_RAMOOPS_DSB_SY();
++		__atomic_store_n(&pong_ramoops_busy, 0U, __ATOMIC_RELEASE);
++	}
++}
++
++int pong_ramoops_console_init(void);
+ int
+ pong_ramoops_console_init(void)
+ {
+@@ -137,15 +259,18 @@ pong_ramoops_console_init(void)
+ 	header->sig = 0;
+ 	header->start = 0;
+ 	header->size = 0;
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	CleanPoC_DcacheRegion_Force(mapped, PONG_RAMOOPS_HEADER_BYTES);
++	PONG_RAMOOPS_DMB_OSHST();
+ 	header->sig = PONG_RAMOOPS_MAGIC;
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	CleanPoC_DcacheRegion_Force(mapped, PONG_RAMOOPS_HEADER_BYTES);
+-	__asm__ volatile("dsb sy" ::: "memory");
++	PONG_RAMOOPS_DSB_SY();
+ 
+ 	pong_ramoops_start = 0;
+ 	pong_ramoops_size = 0;
++	pong_ramoops_linelen = 0;
++	__atomic_store_n(&pong_ramoops_sync_mode, 0U, __ATOMIC_RELAXED);
++	__atomic_store_n(&pong_ramoops_panic_latched, 0U, __ATOMIC_RELAXED);
++	uint32_t unbuf = 0U;
++	(void)PE_parse_boot_argn("zizhan_ramoops_unbuf", &unbuf, sizeof(unbuf));
++	pong_ramoops_unbuf_arg = (unbuf != 0U) ? 1U : 0U;
+ 	__atomic_store_n(&pong_ramoops_total, 0, __ATOMIC_RELAXED);
+ 	pong_ramoops_base = mapped;
+ 	static const char ready[] = "PONG DIAGNOSTIC v92: isolated pmsg recorder ready\n";
+@@ -227,7 +352,7 @@ pong_ramoops_read_console(uint64_t since_seq, void *dst, size_t cap,
+ 		for (size_t i = 0; i < second; i++) {
+ 			out[first + i] = data[i];
+ 		}
+-		__asm__ volatile("dmb ishld" ::: "memory");
++		PONG_RAMOOPS_DMB_ISHLD();
+ 		uint64_t tot1 = __atomic_load_n(&pong_ramoops_total, __ATOMIC_ACQUIRE);
+ 		last_tot = tot1;
+ 		if (tot1 <= (uint64_t)usable || start >= tot1 - (uint64_t)usable) {
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 4ea8603..430fe56 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -485,11 +485,31 @@ console_ring_try_empty(bool fail_fast)
+  * important for cases like panic/stackshots and going down for sleep where
+  * assumptions about the state of the system could cause hangs or nested panics.
+  */
++#if defined(PONG) && defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
++extern void pong_ramoops_console_write(const char *, int);
++extern void pong_ramoops_console_set_sync(int);
++extern void pong_ramoops_console_sync_panic(void);
++#endif
++
++#if defined(PONG)
++void pong_console_panic_flush(void);
++void
++pong_console_panic_flush(void)
++{
++#if defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
++	pong_ramoops_console_sync_panic();
++#endif
++}
++#endif
++
+ void
+ console_suspend()
+ {
+ 	console_suspended = true;
+ 	console_ring_try_empty(false);
++#if defined(PONG) && defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
++	pong_ramoops_console_set_sync(1);
++#endif
+ }
+ 
+ /**
+@@ -499,6 +519,9 @@ console_suspend()
+ void
+ console_resume()
+ {
++#if defined(PONG) && defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
++	pong_ramoops_console_set_sync(0);
++#endif
+ 	console_suspended = false;
+ }
+ 
+@@ -520,10 +543,6 @@ console_resume()
+  * @param str The string of characters to print.
+  * @param size The number of characters in `str` to print.
+  */
+-#if defined(PONG) && defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
+-extern void pong_ramoops_console_write(const char *, int);
+-#endif
+-
+ void
+ console_write(char *str, int size)
+ {
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index ca3029d..009a94f 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -162,6 +162,9 @@ SECURITY_READ_ONLY_LATE(unsigned int)    panicDebugging = FALSE;
+  * into fastboot once the panic log is complete, instead of spinning forever.
+  */
+ void (*pong_panic_reset_hook)(void) = NULL;
++#if defined(PONG)
++extern void pong_console_panic_flush(void);
++#endif
+ unsigned int    kernel_debugger_entry_count = 0;
+ 
+ #if DEVELOPMENT || DEBUG
+@@ -1325,6 +1328,9 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ void
+ panic_spin_forever(void)
+ {
++#if defined(PONG)
++	pong_console_panic_flush();
++#endif
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+@@ -1345,6 +1351,9 @@ panic_stackshot_release_lock(void)
+ static void
+ kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
+ {
++#if defined(PONG)
++	pong_console_panic_flush();
++#endif
+ 	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
+ 		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
+ 	} else {
+@@ -1651,6 +1660,9 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 	}
+ 
+ 	paniclog_append_noflush("\nPlease go to https://panic.apple.com to report this panic\n");
++#if defined(PONG)
++	pong_console_panic_flush();
++#endif
+ 	if (pong_panic_reset_hook != NULL) {
+ 		pong_panic_reset_hook();
+ 	}
+@@ -1693,6 +1705,11 @@ handle_debugger_trap(unsigned int exception, unsigned int code, unsigned int sub
+ 	kernel_debugger_entry_count = CPUDEBUGGERCOUNT;
+ 	if (kernel_debugger_entry_count > 0) {
+ 		console_suspend();
++#if defined(PONG)
++		if (CPUDEBUGGEROP != DBOP_STACKSHOT) {
++			pong_console_panic_flush();
++		}
++#endif
+ 	}
+ 
+ 	/*

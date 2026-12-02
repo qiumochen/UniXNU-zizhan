@@ -447,13 +447,10 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
   }
   nw_wifi_status st; nw_wifi_status_get(&st);
   const int type = rq.req_type;
-  // (not on the stack: the largest answer is 4824 bytes)
+  // (not on the stack: the largest answer is 4824 bytes; both callers hold gLock)
   union Out { uint8_t raw[5120]; channels_list chans; scan_result24 res; };
-  Out *outp = static_cast<Out *>(IOMallocData(sizeof(Out)));
-  if (!outp) return ENOMEM;
-  memset(outp, 0, sizeof(Out));
-  struct Free { Out *p; ~Free() { IOFreeData(p, sizeof(Out)); } } freeOut{outp};
-  Out &out = *outp;
+  static Out gSharedOut;
+  Out &out = gSharedOut;
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
@@ -516,10 +513,10 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0; return copy_out(rq, w, 24, kernel);
+  case kPower: memset(w, 0, 24); w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0; return copy_out(rq, w, 24, kernel);
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0), kernel);
   case kOpMode: return answer_value(rq, 1, kernel);   // station
-  case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 16, kernel);   // {version, lower: open system, upper: WPA2 personal or none}
+  case kAuthType: memset(w, 0, 16); w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 16, kernel);   // {version, lower: open system, upper: WPA2 personal or none}
   case kPowerSave: return answer_value(rq, 0, kernel);
   // en0 is the physical infrastructure station, not P2P/AWDL. A physical
   // interface has role zero and no virtual parent. These discovery queries
@@ -528,21 +525,22 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
   case kVirtualParent: return answer_bytes(rq, out.raw, 0, kernel);
   case kWowEnabled: return answer_value(rq, 0, kernel); // no WoW suspend path exposed
   case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
+    memset(out.raw, 0, 24);
     static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
-    for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
+    for (uint8_t b : has) { out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8)); }
     // 22H374 asks for 19 capability bytes (older clients ask for 12).
     // Preserve that negotiated extent and zero unsupported extension bits;
     // truncating the newer bitmap to 12 makes interface discovery incomplete.
     const uint32_t bytes=rq.req_len>19?19:rq.req_len;
     return answer_bytes(rq, out.raw, bytes, kernel); }
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12, kernel);
-  case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len, kernel);
-  case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6, kernel);
-  case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16, kernel);
+  case kSsid: if (st.state < NW_STA_ASSOC) { return ENOENT; } return answer_bytes(rq, st.ssid, st.ssid_len, kernel);
+  case kBssid: if (st.state < NW_STA_ASSOC) { return ENOENT; } return answer_bytes(rq, st.bssid, 6, kernel);
+  case kChannel: if (st.state < NW_STA_AUTH) { return ENOENT; } memset(w, 0, 16); w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16, kernel);
   case kRssiBounds: {
     static_assert(sizeof(int)==4,"Apple80211 signed RSSI words");
     int bounds[4]={1,0,0,0};
-    if(nw_wifi_rssi_limits(&bounds[1],&bounds[2]))return EOPNOTSUPP;
+    if(nw_wifi_rssi_limits(&bounds[1],&bounds[2])) { return EOPNOTSUPP; }
     // The station imposes no additional RSSI admission policy. Use its
     // representable floor for this legacy gate; CoreWiFi retains its own
     // -80/-90 dBm candidate quality policy and actual RSSI measurements.
@@ -552,15 +550,16 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
     return copy_out(rq,bounds,sizeof(bounds),kernel);
   }
   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
-    if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
+    if (type == kRssi && st.state != NW_STA_UP) { return ENOENT; }
     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
-    w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4, kernel); }
+    w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) { w[i] = v; } return copy_out(rq, w, 13 * 4, kernel); }
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? 54 : 0, kernel);
   case kTxPower: return answer_value(rq, 15, kernel);
-  case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "QCA6490 (ath11k/WCN6855)"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256, kernel); }
+  case kDriverVersion: case kHardwareVersion: { memset(out.raw, 0, 256); const char *v = type == kDriverVersion ? "nativewifi 1" : "QCA6490 (ath11k/WCN6855)"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256, kernel); }
   case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3, kernel); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult), kernel);
   case kSupportedChannels: case kHwSupportedChannels: {
+    memset(&out.chans, 0, sizeof(out.chans));
     out.chans.version = 1; unsigned n = 0;
     uint32_t frequencies[401];unsigned actual=nw_wifi_channel_list(frequencies,401);
     // CWFChannel compares the complete flag word for supported membership.
@@ -572,15 +571,17 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
     nw_bss_info b; const int count = nw_wifi_bss_count();
     const uint64_t sampled_ns=scan_clock_ns();
     if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
+    memset(&out.res, 0, sizeof(out.res));
     gScanCursor++; fill_result(out.res, b,sampled_ns);
     if (gResultsShown < 3) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
     return copy_out(rq, &out.res, rq.req_len>=sizeof(out.res)?sizeof(out.res):sizeof(out.res.legacy), kernel); }
   case kCurrentNetwork: {
-    if (st.state < NW_STA_ASSOC) return ENOENT;
+    if (st.state < NW_STA_ASSOC) { return ENOENT; }
     nw_bss_info b; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) {
       const uint64_t sampled_ns=scan_clock_ns();
       if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
+        memset(&out.res, 0, sizeof(out.res));
         fill_result(out.res, b,sampled_ns);
         return copy_out(rq, &out.res, rq.req_len>=sizeof(out.res)?sizeof(out.res):sizeof(out.res.legacy), kernel);
       }
@@ -613,7 +614,7 @@ errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {
     // every request with its answer, for the first few hundred; then a type's first one only
     static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
     if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
-    if (shown < 300 || first) { ++shown; log(6, "wifi-net: request %u: type %d %s len %u val %d -> %d (len %u val %d)", shown, type, set ? "set" : "get", len, val, e, local.req_len, local.req_val); }
+    if (shown < 48 || first) { ++shown; log(6, "wifi-net: request %u: type %d %s len %u val %d -> %d (len %u val %d)", shown, type, set ? "set" : "get", len, val, e, local.req_len, local.req_val); }
     lck_mtx_unlock(gLock);
     if(!e && !set && len) {
       const size_t n=local.req_len<len?local.req_len:len;
@@ -661,11 +662,13 @@ static_assert(sizeof(Apple80211MethodRequest)==0x3c30 &&
 
 class Pong80211UserClient : public IOUserClient {
   OSDeclareDefaultStructors(Pong80211UserClient);
+  IOLock *fReqLock = nullptr;
+  Apple80211MethodRequest *fPacket = nullptr;
   static uint32_t capacity(IOExternalMethodArguments *a) {
     return a->structureOutputDescriptor ? a->structureOutputDescriptorSize : a->structureOutputSize;
   }
   static bool output(IOExternalMethodArguments *a,const void *data,uint32_t bytes) {
-    if(bytes>capacity(a))return false;
+    if(bytes>capacity(a)) { return false; }
     if(a->structureOutputDescriptor) {
       // MIG supplies an unwired virtual descriptor for OOL requests.
       // writeBytes walks physical segments; it does not fault/wire pages.
@@ -673,45 +676,84 @@ class Pong80211UserClient : public IOUserClient {
       auto memory=a->structureOutputDescriptor;
       if(bytes) {
         IOReturn result=memory->prepare(kIODirectionIn);
-        if(result!=kIOReturnSuccess)return false;
+        if(result!=kIOReturnSuccess) { return false; }
         const bool copied=memory->writeBytes(0,data,bytes)==bytes;
         memory->complete(kIODirectionIn);
-        if(!copied)return false;
+        if(!copied) { return false; }
       }
       a->structureOutputDescriptorSize=bytes;
     } else {
-      if(bytes && !a->structureOutput)return false;
-      if(bytes)memcpy(a->structureOutput,data,bytes);
+      if(bytes && !a->structureOutput) { return false; }
+      if(bytes) { memcpy(a->structureOutput,data,bytes); }
       a->structureOutputSize=bytes;
     }
     return true;
   }
 public:
   bool initWithTask(task_t task,void *security,UInt32 type,OSDictionary *properties) override {
-    return type==0 && IOUserClient::initWithTask(task,security,type,properties);
+    if(type!=0 || !IOUserClient::initWithTask(task,security,type,properties)) {
+      return false;
+    }
+    fReqLock=IOLockAlloc();
+    fPacket=static_cast<Apple80211MethodRequest *>(IOMallocZeroData(sizeof(Apple80211MethodRequest)));
+    if(!fReqLock || !fPacket) {
+      return false;
+    }
+    return true;
+  }
+  void free() override {
+    if(fPacket) {
+      volatile uint8_t *bytes=reinterpret_cast<volatile uint8_t *>(fPacket);
+      for(size_t i=0;i<sizeof(*fPacket);++i) {
+        bytes[i]=0;
+      }
+      IOFreeData(fPacket,sizeof(*fPacket));
+      fPacket=nullptr;
+    }
+    if(fReqLock) {
+      IOLockFree(fReqLock);
+      fReqLock=nullptr;
+    }
+    IOUserClient::free();
   }
   IOReturn clientClose() override { terminate();return kIOReturnSuccess; }
   IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *a,
       IOExternalMethodDispatch *,OSObject *,void *) override {
-    if(!a || a->scalarInputCount || a->scalarOutputCount)return kIOReturnBadArgument;
+    if(!a || a->scalarInputCount || a->scalarOutputCount) { return kIOReturnBadArgument; }
     const uint64_t inputBytes=a->structureInputDescriptor ?
         a->structureInputDescriptor->getLength() : a->structureInputSize;
     if(selector==1 || selector==7) {
-      if(inputBytes || capacity(a)!=1)return kIOReturnBadArgument;
+      if(inputBytes || capacity(a)!=1) { return kIOReturnBadArgument; }
       // Standard ioctl tunnel implemented; Apple's separate fast-path is
       // not implemented. These describe this client, not radio abilities.
       const uint8_t supported=selector==1;
       return output(a,&supported,1)?kIOReturnSuccess:kIOReturnBadArgument;
     }
-    if(selector!=0)return kIOReturnUnsupported;
-    if(inputBytes!=sizeof(Apple80211MethodRequest) || capacity(a)>0x3c00 || !gLock)
+    if(selector!=0) { return kIOReturnUnsupported; }
+    if(inputBytes!=sizeof(Apple80211MethodRequest) || capacity(a)>0x3c00 || !gLock) {
       return kIOReturnBadArgument;
-    auto packet=static_cast<Apple80211MethodRequest *>(IOMallocData(sizeof(Apple80211MethodRequest)));
-    if(!packet)return kIOReturnNoMemory;
-    struct Free {Apple80211MethodRequest *p;~Free(){
-      auto bytes=reinterpret_cast<volatile uint8_t *>(p);
-      for(size_t i=0;i<sizeof(*p);i++)bytes[i]=0;
-      IOFreeData(p,sizeof(*p));}} release{packet};
+    }
+    if(!fReqLock || !fPacket) {
+      return kIOReturnNoMemory;
+    }
+    struct ReqLockGuard {
+      IOLock *lk;
+      explicit ReqLockGuard(IOLock *l) : lk(l) { IOLockLock(lk); }
+      ~ReqLockGuard() { IOLockUnlock(lk); }
+    } reqGuard(fReqLock);
+    Apple80211MethodRequest *packet=fPacket;
+    struct SensitiveScrub {
+      Apple80211MethodRequest *p;
+      bool scrub;
+      ~SensitiveScrub() {
+        if(scrub) {
+          volatile uint8_t *v=reinterpret_cast<volatile uint8_t *>(p);
+          for(size_t i=0;i<sizeof(*p);++i) {
+            v[i]=0;
+          }
+        }
+      }
+    } scrubGuard{packet,true};
     if(a->structureInputDescriptor) {
       // The native envelope is 15KiB, larger than MIG's in-band limit.
       // services88 read this descriptor without prepare(), which can reach
@@ -719,18 +761,21 @@ public:
       // belong to this one request, never to the radio's DMA arena.
       auto memory=a->structureInputDescriptor;
       IOReturn result=memory->prepare(kIODirectionOut);
-      if(result!=kIOReturnSuccess)return result;
+      if(result!=kIOReturnSuccess) { return result; }
       const bool copied=memory->readBytes(0,packet,sizeof(*packet))==sizeof(*packet);
       memory->complete(kIODirectionOut);
-      if(!copied)return kIOReturnNotReadable;
+      if(!copied) { return kIOReturnNotReadable; }
     } else {
-      if(!a->structureInput)return kIOReturnBadArgument;
+      if(!a->structureInput) { return kIOReturnBadArgument; }
       memcpy(packet,a->structureInput,sizeof(*packet));
     }
+    scrubGuard.scrub=(packet->command==SIOCSA80211 &&
+        (packet->request.req_type==kAssociate || packet->request.req_type==kCipherKey));
     if((packet->command!=SIOCGA80211 && packet->command!=SIOCSA80211) ||
        packet->length>sizeof(packet->bytes) ||
-       strncmp(packet->request.req_if_name,"en0",sizeof(packet->request.req_if_name)))
+       strncmp(packet->request.req_if_name,"en0",sizeof(packet->request.req_if_name))) {
       return kIOReturnBadArgument;
+    }
     const bool set=packet->command==SIOCSA80211;
     const uint32_t outCapacity=capacity(a);
     // The library puts payload length at +4 and payload at +8. The copied
@@ -739,7 +784,10 @@ public:
     const bool scalar=!set && !packet->length && outCapacity==sizeof(uint32_t);
     apple80211req rq=packet->request;
     rq.req_len=scalar?0:(packet->length ? packet->length : (!set?outCapacity:0));
-    if(!set && rq.req_len>outCapacity)return kIOReturnBadArgument;
+    if(!set && rq.req_len>outCapacity) { return kIOReturnBadArgument; }
+    if(!set && rq.req_len>0) {
+      memset(packet->bytes,0,rq.req_len);
+    }
     rq.req_data=rq.req_len?reinterpret_cast<user_addr_t>(packet->bytes):0;
     int result;
     {
@@ -749,12 +797,14 @@ public:
     static unsigned logged;static uint32_t seen[2][1024/32];
     const unsigned type=static_cast<unsigned>(rq.req_type);
     const bool first=type<1024 && !(__atomic_fetch_or(&seen[set][type/32],1u<<(type%32),__ATOMIC_RELAXED)&(1u<<(type%32)));
-    if(__atomic_fetch_add(&logged,1u,__ATOMIC_RELAXED)<96 || first || (set && (rq.req_type==kAssociate || rq.req_type==kCipherKey || rq.req_type==kAuthType)))log(6,"wifi-net: native client type %d %s bytes=%u -> %d",
-        rq.req_type,set?"set":"get",packet->length,result);
+    if(__atomic_fetch_add(&logged,1u,__ATOMIC_RELAXED)<32 || first || (set && (rq.req_type==kAssociate || rq.req_type==kCipherKey || rq.req_type==kAuthType))) {
+      log(6,"wifi-net: native client type %d %s bytes=%u -> %d",
+          rq.req_type,set?"set":"get",packet->length,result);
+    }
     // IO80211's wrapper preserves these errno values; do not turn an
     // unsupported request or failed association into a successful result.
-    if(result)return static_cast<IOReturn>(result);
-    if(set)return output(a,nullptr,0)?kIOReturnSuccess:kIOReturnBadArgument;
+    if(result) { return static_cast<IOReturn>(result); }
+    if(set) { return output(a,nullptr,0)?kIOReturnSuccess:kIOReturnBadArgument; }
     const uint32_t bytes=scalar?sizeof(rq.req_val):(rq.req_len<outCapacity?rq.req_len:outCapacity);
     return output(a,scalar?static_cast<const void *>(&rq.req_val):packet->bytes,bytes)?
         kIOReturnSuccess:kIOReturnBadArgument;

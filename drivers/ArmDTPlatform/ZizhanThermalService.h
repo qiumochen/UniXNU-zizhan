@@ -5,6 +5,41 @@
 // threshold, IRQ, reset or firmware write, and no thermal service is
 // published; the 115 C reset monitor stays the last hardware protection.
 #pragma once
+#include "ZizhanThermalPolicy.h"
+
+enum {
+  ZizhanThermalSampleLogInit = 3u,
+  ZizhanThermalSampleLogHotMc = 75000
+};
+
+static inline int zizhan_thermal_should_log_sample(
+    uint32_t samples, int status, int prev_status,
+    uint8_t cpu_level, uint8_t prev_cpu,
+    uint8_t gpu_level, uint8_t prev_gpu,
+    int complete, int prev_complete,
+    int cpu_any, int32_t cpu_max,
+    int gpu_any, int32_t gpu_max,
+    uint32_t verbose) {
+  if (verbose != 0u) {
+    return 1;
+  }
+  if (samples <= (uint32_t)ZizhanThermalSampleLogInit) {
+    return 1;
+  }
+  if (cpu_level != prev_cpu || gpu_level != prev_gpu) {
+    return 1;
+  }
+  if (status != prev_status || (!complete) != (!prev_complete)) {
+    return 1;
+  }
+  if ((cpu_any && cpu_max >= (int32_t)ZizhanThermalSampleLogHotMc) ||
+      (gpu_any && gpu_max >= (int32_t)ZizhanThermalSampleLogHotMc)) {
+    return 1;
+  }
+  return 0;
+}
+
+#if !defined(ZIZHAN_THERMAL_HOST_TEST)
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -14,7 +49,6 @@
 #include <pexpert/pexpert.h>
 #include "ZizhanDailyProfile.h"
 #include <string.h>
-#include "ZizhanThermalPolicy.h"
 #include "ZizhanTsensCore.h"
 
 extern "C" struct vnode *rootvnode;
@@ -43,6 +77,7 @@ static const unsigned LoadThreads = 4;
 static volatile uint32_t load_stop;
 static uint64_t load_deadline_abs;
 static uint32_t load_started, load_done;
+static uint32_t verbose_log;
 static ZizhanThermalLoad load;
 
 static uint64_t uptime_us(void) {
@@ -261,6 +296,8 @@ static void worker(void *, wait_result_t) {
   bool load_pending = tuning.load_seconds != 0;
   uint64_t load_wait_from = 0;
   uint32_t samples = 0, stale = 0, incomplete = 0, since_summary = 0;
+  int prev_status = ZizhanThermalFresh;
+  int prev_complete = 1;
   for (;;) {
     const uint64_t now_us = uptime_us();
     build_sample(now_us);
@@ -284,20 +321,37 @@ static void worker(void *, wait_result_t) {
     if (load_pending) {
       const int desktop = (&pong_zc_flipped_tag) ? (__atomic_load_n(&pong_zc_flipped_tag, __ATOMIC_ACQUIRE) != 0)
                                                  : (now_us >= 60000000ull);
-      if (desktop && !load_wait_from) load_wait_from = now_us;
+      if (desktop && !load_wait_from) {
+        load_wait_from = now_us;
+      }
       const int gate = zizhan_thermal_load_gate(desktop, complete, peak,
                                                 load_wait_from ? now_us - load_wait_from : 0);
-      if (gate == ZizhanThermalLoadGo) { load_pending = false; start_load(); }
-      else if (gate == ZizhanThermalLoadGiveUp) {
+      if (gate == ZizhanThermalLoadGo) {
+        load_pending = false;
+        start_load();
+      } else if (gate == ZizhanThermalLoadGiveUp) {
         load_pending = false;
         IOLog("ZIZHAN_THERMAL: load SKIP not-cool peak=%d waited_s=120\n", (int)peak);
       }
     }
     service_load(now_us, peak, hot_bank, hot_index);
-    if (status == ZizhanThermalStale) ++stale;
-    if (!complete) ++incomplete;
+    if (status == ZizhanThermalStale) {
+      ++stale;
+    }
+    if (!complete) {
+      ++incomplete;
+    }
     ++samples;
-    log_sample(status, prev_cpu, prev_gpu, cpu_max, gpu_max, cpu_any, gpu_any, complete);
+    const int complete_flag = complete ? 1 : 0;
+    if (zizhan_thermal_should_log_sample(
+            samples, status, prev_status,
+            state.cpu_level, prev_cpu, state.gpu_level, prev_gpu,
+            complete_flag, prev_complete,
+            cpu_any, cpu_max, gpu_any, gpu_max, verbose_log)) {
+      log_sample(status, prev_cpu, prev_gpu, cpu_max, gpu_max, cpu_any, gpu_any, complete);
+    }
+    prev_status = status;
+    prev_complete = complete_flag;
     if (++since_summary >= 10) {
       since_summary = 0;
       log_summary(samples, stale, incomplete, cpu_max, gpu_max, cpu_any, gpu_any);
@@ -313,6 +367,8 @@ static void worker(void *, wait_result_t) {
 
 static void start(IOService *provider) {
   uint32_t mode_arg = 0, test_cpu = 0, test_gpu = 0, load_s = 0;
+  verbose_log = 0;
+  (void)PE_parse_boot_argn("zizhan_thermal_verbose", &verbose_log, sizeof verbose_log);
   (void)PE_parse_boot_argn("zizhan_thermal_load", &load_s, sizeof load_s);
   const bool explicit_mode = PE_parse_boot_argn("zizhan_thermal", &mode_arg, sizeof mode_arg);
   if (!explicit_mode && zizhan_daily::profile_on()) {
@@ -321,8 +377,9 @@ static void start(IOService *provider) {
     test_gpu = zizhan_daily::kThermalGpuC;
   }
   if (!mode_arg) {
-    if (load_s)
+    if (load_s) {
       IOLog("ZIZHAN_THERMAL: SKIP load-without-mode load=%u\n", (unsigned)load_s);
+    }
     return;
   }
   (void)PE_parse_boot_argn("zizhan_thermal_test_cpu", &test_cpu, sizeof test_cpu);
@@ -339,8 +396,12 @@ static void start(IOService *provider) {
   OSData *data = chosen ? OSDynamicCast(OSData, chosen->getProperty("zizhan-tsens-v2"))
                         : nullptr;
   const bool valid = data && data->getLength() == sizeof(inputs);
-  if (valid) memcpy(&inputs, data->getBytesNoCopy(), sizeof(inputs));
-  if (chosen) chosen->release();
+  if (valid) {
+    memcpy(&inputs, data->getBytesNoCopy(), sizeof(inputs));
+  }
+  if (chosen) {
+    chosen->release();
+  }
   if (!valid || !zizhan_tsens::inputs_ok(inputs)) {
     IOLog("ZIZHAN_THERMAL: SKIP invalid-or-missing-board-inputs mode=%u\n",
           (unsigned)tuning.mode);
@@ -381,3 +442,4 @@ static void start(IOService *provider) {
 }
 
 } // namespace zizhan_thermal
+#endif // !defined(ZIZHAN_THERMAL_HOST_TEST)

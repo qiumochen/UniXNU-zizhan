@@ -77,6 +77,7 @@ namespace {
 IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
 volatile bool gPollerStarted=false;
+volatile uint32_t gActiveMailboxMaps=0;
 }
 class AGXDeviceUserClient;
 /* The render server's connection serves the mailbox; it is retained while set (under g.lock), so the poller never runs on a freed object. */
@@ -159,6 +160,7 @@ class AGXDeviceUserClient : public IOUserClient {
     bool live_=false;
     bool closing_=false;
     bool handoffOnly_=false;
+    bool mailboxMapped_=false;
     task_t handoffTask_=nullptr;
     bool kernel_=false;
     NativeAdrenoUserClient *core_=nullptr;   /* own core; deleted in free(), so a call that raced the close sees live_ false, never freed memory */
@@ -193,12 +195,28 @@ OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOUserClient)
 void nativeAdrenoMailboxPoller(void *,wait_result_t)
 {
     thread_set_thread_name(current_thread(),"sheng-gpu-mailbox");
+    uint32_t eager=0;
+    (void)PE_parse_boot_argn("pong_gpu_mailbox_eager",&eager,sizeof(eager));
     uint32_t last=0;
     for(;;) {
+        if(!eager && (__atomic_load_n(&gActiveMailboxMaps,__ATOMIC_ACQUIRE)==0u ||
+                      !__atomic_load_n(&gMailboxOwner,__ATOMIC_ACQUIRE))) {
+            assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gActiveMailboxMaps)),THREAD_UNINT);
+            if(__atomic_load_n(&gActiveMailboxMaps,__ATOMIC_ACQUIRE)!=0u &&
+               __atomic_load_n(&gMailboxOwner,__ATOMIC_ACQUIRE)!=nullptr) {
+                thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gActiveMailboxMaps)));
+            }
+            thread_block(THREAD_CONTINUE_NULL);
+            continue;
+        }
         IOSleep(1);
-        if(!gMailboxOwner || !gMailboxWords)continue;
+        if(!__atomic_load_n(&gMailboxOwner,__ATOMIC_ACQUIRE) || !gMailboxWords) {
+            continue;
+        }
         const uint32_t request=gMailboxWords[1];
-        if(request==last || request==gMailboxWords[2])continue;
+        if(request==last || request==gMailboxWords[2]) {
+            continue;
+        }
         last=request;
         const uint32_t method=gMailboxWords[3],in_size=gMailboxWords[5],out_size=gMailboxWords[6];
         IOReturn status=kIOReturnBadArgument;
@@ -299,7 +317,9 @@ bool AGXDeviceUserClient::mount(bool kernel)
             core->releaseAll(&g.clock,0);
         }
     }
-    /* The mailbox page and its poller serve the render server's connection only. */
+    /* The mailbox page serves the render server's connection only; zizhan P0-2 starts
+     * nativeAdrenoMailboxPoller lazily on actual NativeAdrenoMailboxType (0xC0DE) map
+     * unless pong_gpu_mailbox_eager=1 is explicitly requested. */
     if(ok && !kernel && slot==0 && !strncmp(name_,"backboardd",sizeof name_)) {
         if(!gMailbox) {
             gMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
@@ -308,13 +328,21 @@ bool AGXDeviceUserClient::mount(bool kernel)
         if(gMailboxWords) {
             memset(const_cast<uint32_t *>(gMailboxWords),0,4096);
             gMailboxWords[0]=NativeAdrenoMailboxMagic;
-            if(!gPollerStarted) {
+            uint32_t eager=0;
+            (void)PE_parse_boot_argn("pong_gpu_mailbox_eager",&eager,sizeof(eager));
+            if(eager==1 && !gPollerStarted) {
                 thread_t thread=nullptr;
-                if(kernel_thread_start(nativeAdrenoMailboxPoller,nullptr,&thread)==KERN_SUCCESS) {thread_deallocate(thread);gPollerStarted=true;}
+                if(kernel_thread_start(nativeAdrenoMailboxPoller,nullptr,&thread)==KERN_SUCCESS) {
+                    thread_deallocate(thread);
+                    gPollerStarted=true;
+                }
             }
         }
-        if(gMailboxOwner)gMailboxOwner->release();
-        retain();gMailboxOwner=this;
+        if(gMailboxOwner) {
+            gMailboxOwner->release();
+        }
+        retain();
+        __atomic_store_n(&gMailboxOwner,this,__ATOMIC_RELEASE);
     }
     IOLockUnlock(g.lock);
     if(core)delete core;
@@ -363,7 +391,16 @@ IOReturn AGXDeviceUserClient::clientClose()
     IOLockLock(g.lock);
     IOReturn status=kIOReturnSuccess;
     AGXDeviceUserClient *mailbox=nullptr;
-    if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;}
+    if(mailboxMapped_) {
+        mailboxMapped_=false;
+        if(gActiveMailboxMaps>0u) {
+            __atomic_sub_fetch(&gActiveMailboxMaps,1u,__ATOMIC_RELEASE);
+        }
+    }
+    if(gMailboxOwner==this) {
+        mailbox=gMailboxOwner;
+        __atomic_store_n(&gMailboxOwner,static_cast<AGXDeviceUserClient *>(nullptr),__ATOMIC_RELEASE);
+    }
     if(live_) {
         const uint64_t peak=core_->windowPeak();
         status=core_->releaseAll(&g.clock,2000000);
@@ -390,6 +427,16 @@ IOReturn AGXDeviceUserClient::clientClose()
 void AGXDeviceUserClient::free()
 {
     if(handoffOnly_ && handoffTask_) {pong_scanout_disconnect(handoffTask_);handoffTask_=nullptr;}
+    if(mailboxMapped_ && g.lock) {
+        IOLockLock(g.lock);
+        if(mailboxMapped_) {
+            mailboxMapped_=false;
+            if(gActiveMailboxMaps>0u) {
+                __atomic_sub_fetch(&gActiveMailboxMaps,1u,__ATOMIC_RELEASE);
+            }
+        }
+        IOLockUnlock(g.lock);
+    }
     (void)dropViews(0);
     if(views_) {IODelete(views_,View,MaxViews);views_=nullptr;}
     /* Still live only when a teardown failed: its objects stay referenced by the VM and the ring, so the core is kept, not freed. */
@@ -410,13 +457,28 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
         return kIOReturnSuccess;
     }
     if(type==NativeAdrenoMailboxType) {
-        if(live_ && gMailbox && gMailboxOwner==this) {
+        IOLockLock(g.lock);
+        if(live_ && !closing_ && gMailbox && gMailboxOwner==this) {
             gMailbox->retain();
             *memory=gMailbox;
             *options=kIOMapAnywhere;   /* ordinary cached memory: both sides are CPUs, so it is coherent */
             native_adreno_metal_diag.mb_maps=native_adreno_metal_diag.mb_maps+1;
+            if(!mailboxMapped_) {
+                mailboxMapped_=true;
+                __atomic_add_fetch(&gActiveMailboxMaps,1u,__ATOMIC_RELEASE);
+            }
+            if(!gPollerStarted) {
+                thread_t thread=nullptr;
+                if(kernel_thread_start(nativeAdrenoMailboxPoller,nullptr,&thread)==KERN_SUCCESS) {
+                    thread_deallocate(thread);
+                    gPollerStarted=true;
+                }
+            }
+            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gActiveMailboxMaps)));
+            IOLockUnlock(g.lock);
             return kIOReturnSuccess;
         }
+        IOLockUnlock(g.lock);
         return kIOReturnNotReady;
     }
     native_adreno_view_diag[0]=native_adreno_view_diag[0]+1;

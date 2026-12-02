@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[3]
@@ -19,3 +20,5 @@ with tempfile.TemporaryDirectory(prefix="zizhan-thermal-") as temp:
         print(result.stderr, end="")
     if result.returncode != 0:
         raise SystemExit(result.returncode)
+subprocess.run([sys.executable, str(root / "tools/zizhan/tests/perf02a-p0-wins.py")],
+               check=True, timeout=45)

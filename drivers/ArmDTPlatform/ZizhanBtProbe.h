@@ -6,19 +6,87 @@
  * S5 RCG 0x12e618 (CMD, CFG, M, N, D), M/S AHB branches 0x12e004/0x12e008, core 0x133280/0x13328c.
  * Nothing is written. The SE is only read when its S5 and both AHB branches report running. */
 #pragma once
+#include <stdint.h>
+#include <string.h>
+#include "ZizhanBtProtocol.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+  ZIZHAN_BT_RING_BYTES = 8192u,
+  ZIZHAN_BT_ACTIVE_POLL_MS = 2u,
+  ZIZHAN_BT_IBS_IDLE_ON_MS = 20u,   /* 50 Hz when controller is in IBS sleep & screen on */
+  ZIZHAN_BT_IBS_IDLE_OFF_MS = 25u,  /* 40 Hz when controller is in IBS sleep & screen off */
+};
+
+static inline uint32_t zizhan_bt_ibs_backoff_ms(int legacy_mode,
+                                                uint8_t ibs_asleep,
+                                                unsigned ibs_hdr_len,
+                                                unsigned rx_carry_len,
+                                                uint32_t tx_pending_bytes,
+                                                int display_power) {
+  if (legacy_mode != 0 || !ibs_asleep || ibs_hdr_len != 0u ||
+      rx_carry_len != 0u || tx_pending_bytes != 0u) {
+    return 0u;
+  }
+  return (display_power == 0) ? ZIZHAN_BT_IBS_IDLE_OFF_MS : ZIZHAN_BT_IBS_IDLE_ON_MS;
+}
+
+static inline int zizhan_bt_tx_ring_enqueue(uint8_t *ring,
+                                            uint32_t ring_cap,
+                                            volatile uint32_t *tx_head,
+                                            const volatile uint32_t *tx_tail,
+                                            volatile uint8_t *tx_was_full,
+                                            const volatile uint32_t *tx_waiter,
+                                            const uint8_t *b,
+                                            uint32_t n,
+                                            int *should_wake_out) {
+  if (should_wake_out) {
+    *should_wake_out = 0;
+  }
+  uint32_t head = __atomic_load_n(tx_head, __ATOMIC_RELAXED);
+  const uint32_t tail = __atomic_load_n(tx_tail, __ATOMIC_ACQUIRE);
+  if (!b) {
+    const uint32_t room = ring_cap - (head - tail);
+    if (!room && tx_was_full) {
+      __atomic_store_n(tx_was_full, 1u, __ATOMIC_RELEASE);
+    }
+    return (int)room;
+  }
+  uint32_t i = 0u;
+  for (; i < n && (head - tail) < ring_cap; ++i, ++head) {
+    ring[head % ring_cap] = b[i];
+  }
+  __atomic_store_n(tx_head, head, __ATOMIC_SEQ_CST);
+  if (i > 0u && tx_waiter && __atomic_load_n(tx_waiter, __ATOMIC_SEQ_CST) != 0u) {
+    if (should_wake_out) {
+      *should_wake_out = 1;
+    }
+  }
+  return (int)i;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#if !defined(ZIZHAN_BT_PROBE_HOST_TEST)
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
-#include <string.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
-#include "ZizhanBtProtocol.h"
 
 extern "C" struct vnode *rootvnode;
+extern "C" kern_return_t clear_wait(thread_t, wait_result_t);
+extern "C" int zizhan_display_power_state(void) __attribute__((weak));
 /* BT-01 step 3 (zizhan_bt_probe=4): bsd/dev/zizhan_bt_uart.c, the tty half of /dev/cu.bluetooth. Weak so this header
  * still links into kernels built without that XNU patch (mode 4 then logs SKIP). */
 extern "C" int zizhan_bt_uart_attach(int (*tx)(const uint8_t *, uint32_t)) __attribute__((weak));
@@ -70,11 +138,14 @@ static unsigned rx_bytes(Window &se, uint8_t *out, unsigned cap, unsigned wait_m
     return n;
   }
   const uint64_t end = now_us() + uint64_t(wait_ms) * 1000;
-  while (now_us() < end && n < cap) {
+  do {
     const uint32_t st = se.read(0x804);
     const uint32_t raw_wc = st & ZIZHAN_GENI_RX_STATUS_WC_MASK;
     const uint32_t words = zizhan_bt_rx_poll_words(st);
     if (!words) {
+      if (wait_ms == 0u || now_us() >= end) {
+        break;
+      }
       IOSleep(2);
       continue;
     }
@@ -83,7 +154,7 @@ static unsigned rx_bytes(Window &se, uint8_t *out, unsigned cap, unsigned wait_m
       const unsigned valid = zizhan_bt_rx_word_valid(st, w, raw_wc);
       n += zizhan_bt_rx_fifo_push_word(&rx_fifo, v, valid, out + n, cap - n);
     }
-  }
+  } while (now_us() < end && n < cap);
   return n;
 }
 static bool tx_bytes(Window &se, const uint8_t *data, unsigned len) {
@@ -226,25 +297,19 @@ static void nvm_fixup(uint8_t *d, unsigned size, uint32_t baud) {
 /* Mode 4: the tty's t_oproc copies into this single-producer ring (the tty lock serializes producers); the worker below
  * is the only consumer. tx(nullptr, 0) reports the free space, so the tty only dequeues what fits; after a full ring
  * drains, the worker kicks the tty with zizhan_bt_uart_input(nullptr, 0). */
-static bool tx_was_full;
-static uint8_t tx_ring[8192];
-static uint32_t tx_head, tx_tail;
+static volatile uint8_t tx_was_full;
+static uint8_t tx_ring[ZIZHAN_BT_RING_BYTES];
+static volatile uint32_t tx_head, tx_tail, tx_waiter;
+static uint32_t bt_ibs_legacy;
 static int uart_tx_hook(const uint8_t *b, uint32_t n) {
-  uint32_t head = __atomic_load_n(&tx_head, __ATOMIC_RELAXED);
-  const uint32_t tail = __atomic_load_n(&tx_tail, __ATOMIC_ACQUIRE);
-  if (!b) {
-    const uint32_t room = uint32_t(sizeof tx_ring) - (head - tail);
-    if (!room) {
-      __atomic_store_n(&tx_was_full, true, __ATOMIC_RELEASE);
-    }
-    return int(room);
+  int should_wake = 0;
+  const int ret = zizhan_bt_tx_ring_enqueue(
+      tx_ring, uint32_t(sizeof tx_ring), &tx_head, &tx_tail,
+      &tx_was_full, &tx_waiter, b, n, &should_wake);
+  if (should_wake) {
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&tx_head)));
   }
-  uint32_t i = 0;
-  for (; i < n && head - tail < sizeof tx_ring; ++i, ++head) {
-    tx_ring[head % sizeof tx_ring] = b[i];
-  }
-  __atomic_store_n(&tx_head, head, __ATOMIC_RELEASE);
-  return int(i);
+  return ret;
 }
 /* Host-to-controller H4 framing + vendor/extended-advertising shim (pure-C state machine in ZizhanBtProtocol.h). */
 static ZizhanBtH4Tx h4;
@@ -340,10 +405,16 @@ static void serve(Window &se) {
       tx_total += n;
       __atomic_store_n(&tx_tail, tail, __ATOMIC_RELEASE);
     }
-    if (__atomic_exchange_n(&tx_was_full, false, __ATOMIC_ACQ_REL)) {
+    if (__atomic_exchange_n(&tx_was_full, 0u, __ATOMIC_ACQ_REL)) {
       zizhan_bt_uart_input(nullptr, 0);
     }
-    const unsigned got = rx_bytes(se, serve_in, sizeof serve_in, 2);
+    const uint32_t cur_head = __atomic_load_n(&tx_head, __ATOMIC_ACQUIRE);
+    const int disp = &zizhan_display_power_state ? zizhan_display_power_state() : 1;
+    const uint32_t backoff_ms = zizhan_bt_ibs_backoff_ms(
+        bt_ibs_legacy ? 1 : 0, ibs.asleep, ibs.hdr_len, rx_fifo.rem_len,
+        cur_head - tail, disp);
+    const unsigned got = rx_bytes(se, serve_in, sizeof serve_in,
+                                  backoff_ms ? 0u : ZIZHAN_BT_ACTIVE_POLL_MS);
     if (got) {
       if (rx_logged < 24) {
         ++rx_logged;
@@ -355,6 +426,16 @@ static void serve(Window &se) {
         zizhan_bt_uart_input(serve_h4rx, k);
       }
       rx_total += got;
+    } else if (backoff_ms) {
+      __atomic_store_n(&tx_waiter, 1u, __ATOMIC_SEQ_CST);
+      assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&tx_head)),
+                          THREAD_UNINT, backoff_ms, kMillisecondScale);
+      if (__atomic_load_n(&tx_head, __ATOMIC_SEQ_CST) != tail) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+      } else {
+        thread_block(THREAD_CONTINUE_NULL);
+      }
+      __atomic_store_n(&tx_waiter, 0u, __ATOMIC_RELEASE);
     }
     if (now_us() - last_log >= 60000000ull) {
       last_log = now_us();
@@ -646,12 +727,15 @@ static void start() {
     return;
   }
   probe_mode = mode;
+  (void)PE_parse_boot_argn("zizhan_bt_ibs_legacy", &bt_ibs_legacy, sizeof bt_ibs_legacy);
   thread_t thread = THREAD_NULL;
   if (kernel_thread_start(worker, nullptr, &thread) != KERN_SUCCESS) {
     IOLog("ZIZHAN_BT_PROBE: FAIL worker-start\n");
     return;
   }
   thread_deallocate(thread);
-  IOLog("ZIZHAN_BT_PROBE: RUNNING mode=%u readonly=%u\n", mode, mode == 1 ? 1u : 0u);
+  IOLog("ZIZHAN_BT_PROBE: RUNNING mode=%u readonly=%u ibs_legacy=%u\n",
+        mode, mode == 1 ? 1u : 0u, bt_ibs_legacy ? 1u : 0u);
 }
 } // namespace zizhan_bt_probe
+#endif /* !ZIZHAN_BT_PROBE_HOST_TEST */

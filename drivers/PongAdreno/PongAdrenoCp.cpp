@@ -3,6 +3,7 @@
 #include "PongAdrenoCpProfile.h"
 #include "PongAdrenoZap.h"
 #include "ZizhanSpanCollect.h"
+#include "ZizhanZcFence.h"
 #include "submit/NativeAdrenoSmmuContext.h"
 #include "submit/NativeAdrenoCpInit.h"
 #include "submit/NativeAdrenoIrq.h"
@@ -154,7 +155,7 @@ static void interrupt(void *)
 {
     NativeAdrenoIrqResult result={};
     const IOReturn status=gpu->irq.handle(&result);
-    __atomic_fetch_add(&gpu->irq_count,1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gpu->irq_count,1,__ATOMIC_RELEASE);
     thread_wakeup(event_t(&gpu->irq_count));
     if(status || (result.flags&NativeAdrenoIrqFatal)) {
         __atomic_fetch_or(&gpu->irq_cp_status,result.cp_status,__ATOMIC_RELAXED);
@@ -163,6 +164,93 @@ static void interrupt(void *)
         gpu->ops.registers.write32(gpu->ops.registers.cookie,GEN7_RBBM_INT_0_MASK,0);
         gpu->ops.registers.barrier(gpu->ops.registers.cookie);
     }
+}
+static bool peek_fence_line(uint32_t *submitted_out,uint32_t *retired_out)
+{
+    if(!gpu || !gpu->started || gpu->poisoned || gpu->ring.poisoned()) {
+        return false;
+    }
+    volatile uint32_t *fp=gpu->ring.fencePage();
+    if(!fp || gpu->ring.fenceBytes()<64u) {
+        return false;
+    }
+    if(native_adreno_wc_enabled) {
+        asm volatile("dmb oshld":::"memory");
+    } else {
+        const uintptr_t line_va=reinterpret_cast<uintptr_t>(fp)&~uintptr_t(63);
+        asm volatile("dc ivac, %0"::"r"(line_va):"memory");
+        asm volatile("dsb sy":::"memory");
+    }
+    *submitted_out=gpu->ring.lastSubmitted();
+    *retired_out=fp[1];
+    return true;
+}
+extern "C" int pong_adreno_wait_fence_kern(uint32_t fence_mode,uint32_t swap_fence,
+    uint32_t timeout_us,int force_spin,uint32_t *target_out,uint32_t *latest_out,uint32_t *retired_out)
+{
+    uint32_t submitted=0,retired=0;
+    if(!peek_fence_line(&submitted,&retired)) {
+        return 0;
+    }
+    uint32_t target=zizhan_zc_fence::initial_target(fence_mode,swap_fence,submitted);
+    uint32_t latest=submitted;
+    if(zizhan_zc_fence::needs_wait(target,retired) && timeout_us>0u) {
+        const uint64_t t0_us=now(nullptr);
+        /* Fast <=40 us micro-poll covers short completions without context switch. */
+        for(unsigned spin=0;spin<8u;++spin) {
+            IODelay(5);
+            if(!peek_fence_line(&latest,&retired)) {
+                break;
+            }
+            target=zizhan_zc_fence::poll_target(fence_mode,target,latest);
+            if(!zizhan_zc_fence::needs_wait(target,retired) || (now(nullptr)-t0_us)>=timeout_us) {
+                break;
+            }
+        }
+        /* Event-driven sleep on SPI 332 irq_count with re-check against lost wakeups. */
+        while(zizhan_zc_fence::needs_wait(target,retired)) {
+            const uint64_t elapsed_us=now(nullptr)-t0_us;
+            if(elapsed_us>=timeout_us || gpu->poisoned || gpu->ring.poisoned()) {
+                break;
+            }
+            const bool can_sleep=!force_spin && gpu->irq_attached &&
+                ml_get_interrupts_enabled() && !ml_at_interrupt_context() && !get_preemption_level();
+            if(can_sleep) {
+                const uint32_t irq_before=__atomic_load_n(&gpu->irq_count,__ATOMIC_ACQUIRE);
+                const uint64_t rem_us=timeout_us-elapsed_us;
+                const uint32_t slice_us=rem_us<1000ull?static_cast<uint32_t>(rem_us):1000u;
+                assert_wait_timeout(event_t(&gpu->irq_count),THREAD_UNINT,slice_us,kMicrosecondScale);
+                if(!peek_fence_line(&latest,&retired)) {
+                    thread_wakeup(event_t(&gpu->irq_count));
+                    thread_block(THREAD_CONTINUE_NULL);
+                    break;
+                }
+                target=zizhan_zc_fence::poll_target(fence_mode,target,latest);
+                if(!zizhan_zc_fence::needs_wait(target,retired) ||
+                   __atomic_load_n(&gpu->irq_count,__ATOMIC_ACQUIRE)!=irq_before ||
+                   gpu->poisoned) {
+                    thread_wakeup(event_t(&gpu->irq_count));
+                }
+                thread_block(THREAD_CONTINUE_NULL);
+            } else {
+                IODelay(100);
+            }
+            if(!peek_fence_line(&latest,&retired)) {
+                break;
+            }
+            target=zizhan_zc_fence::poll_target(fence_mode,target,latest);
+        }
+    }
+    if(target_out) {
+        *target_out=target;
+    }
+    if(latest_out) {
+        *latest_out=latest;
+    }
+    if(retired_out) {
+        *retired_out=retired;
+    }
+    return 1;
 }
 static int publish_ring(void *,const volatile uint32_t *words,size_t bytes)
 {

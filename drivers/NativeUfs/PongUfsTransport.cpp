@@ -615,15 +615,100 @@ static bool deferPublish(PongUfsBlock *block) {
   gDeferred[gDeferredCount++] = block;
   return true;
 }
+static bool ufsClassHasApfs(const char *cn) {
+  if (!cn) {
+    return false;
+  }
+  for (unsigned idx = 0; idx < 128u && cn[idx] != '\0'; ++idx) {
+    if (cn[idx] == 'A' && cn[idx + 1] == 'P' &&
+        cn[idx + 2] == 'F' && cn[idx + 3] == 'S') {
+      return true;
+    }
+  }
+  return false;
+}
+static bool ufsWindowApfsReady(const char *windowKey) {
+  if (!windowKey) {
+    return false;
+  }
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSIterator *iterator = matching ? IOService::getMatchingServices(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
+  if (!iterator) {
+    return false;
+  }
+  bool ready = false;
+  while (OSObject *object = iterator->getNextObject()) {
+    IOService *media = OSDynamicCast(IOService, object);
+    if (!media || media->getProperty(kIOMediaWholeKey) == kOSBooleanTrue) {
+      continue;
+    }
+    if (!OSDynamicCast(OSString, media->getProperty("UUID")) ||
+        !OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey))) {
+      continue;
+    }
+    bool sawApfs = false;
+    bool matchedWindow = false;
+    unsigned depth = 0;
+    for (IOService *provider = media; provider && depth < 64;
+         provider = provider->getProvider(), ++depth) {
+      const OSMetaClass *mc = provider->getMetaClass();
+      const char *cn = mc ? mc->getClassName() : nullptr;
+      if (ufsClassHasApfs(cn)) {
+        sawApfs = true;
+      }
+      PongUfsBlock *block = OSDynamicCast(PongUfsBlock, provider);
+      if (block) {
+        matchedWindow = (block->getProperty(windowKey) == kOSBooleanTrue);
+        break;
+      }
+    }
+    if (sawApfs && matchedWindow) {
+      ready = true;
+      break;
+    }
+  }
+  iterator->release();
+  return ready;
+}
 static void publishDeferred(void *, wait_result_t) {
   unsigned waited = 0;
-  for (; waited < 1200 && !__atomic_load_n(&rootvnode, __ATOMIC_ACQUIRE); ++waited) IOSleep(100);
+  for (; waited < 1200 && !__atomic_load_n(&rootvnode, __ATOMIC_ACQUIRE); ++waited) {
+    IOSleep(100);
+  }
   IOLog("PONG_UFS: root %s after %u ms; publishing %u deferred windows\n",
         __atomic_load_n(&rootvnode, __ATOMIC_ACQUIRE) ? "mounted" : "still missing", waited * 100, gDeferredCount);
+  uint32_t fixedSettleMs = 0;
+  (void)PE_parse_boot_argn("pong_ufs_settle_ms", &fixedSettleMs, sizeof(fixedSettleMs));
+  if (fixedSettleMs > 5000u) {
+    fixedSettleMs = 5000u;
+  }
+  const char *prevWindowKey = nullptr;
   for (unsigned i = 0; i < gDeferredCount; ++i) {
-    if (i) IOSleep(1500);
-    IOLog("PONG_UFS: publish deferred %s window\n", gDeferred[i]->getProperty("PongSystemOSWindow") == kOSBooleanTrue
-          ? "SystemOS" : "Data");
+    const bool isSystemOS = (gDeferred[i]->getProperty("PongSystemOSWindow") == kOSBooleanTrue);
+    const char *curName = isSystemOS ? "SystemOS" : "Data";
+    if (i) {
+      if (fixedSettleMs != 0u) {
+        IOSleep(fixedSettleMs);
+      } else {
+        unsigned settleMs = 0;
+        bool prevReady = false;
+        while (settleMs < 1500u) {
+          if (ufsWindowApfsReady(prevWindowKey)) {
+            prevReady = true;
+            IOSleep(60);
+            settleMs += 60u;
+            break;
+          }
+          IOSleep(20);
+          settleMs += 20u;
+        }
+        IOLog("PONG_UFS: prior deferred window %s after %u ms before %s\n",
+              prevReady ? "APFS-ready" : "cap-reached", settleMs, curName);
+      }
+    }
+    prevWindowKey = isSystemOS ? "PongSystemOSWindow" : "PongDataWindow";
+    IOLog("PONG_UFS: publish deferred %s window\n", curName);
     gDeferred[i]->registerService();
     gDeferred[i]->release();
     gDeferred[i] = nullptr;

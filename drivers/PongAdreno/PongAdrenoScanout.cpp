@@ -7,6 +7,7 @@
 #include "ZizhanShotTiming.h"
 #include "ZizhanZcFence.h"
 #include "ZizhanCoverSeqlock.h"
+#include "ZizhanPanelVrr.h"
 #include "../PongPower/PongDsiLease.h"
 #include "../PongPower/ZizhanPanelPool.h"
 #include "../PongPower/ZizhanPanelProgram.h"
@@ -31,6 +32,8 @@ extern "C" void flush_dcache64(addr64_t addr,unsigned count,int phys);
 extern "C" int pong_klog_flush(int reason) __attribute__((weak));
 extern "C" int pong_gpu_fences(uint32_t *submitted,uint32_t *retired);   /* submit/NativeAdrenoSubmit.cpp */
 extern "C" volatile uint32_t native_adreno_io_coherent; extern "C" volatile uint32_t native_adreno_coherent_skips[4];
+extern "C" volatile uint32_t pong_touch_activity __attribute__((weak));
+extern "C" int zizhan_display_power_state(void) __attribute__((weak));
 namespace {
 IOLock *scanout_gate;
 IOMemoryDescriptor *scanout;
@@ -1055,6 +1058,159 @@ void dbRestore(void)
 }
 }
 static volatile uint32_t coverRedirect;
+static ZizhanVrrState vrrState{};
+static bool vrrBootParsed = false;
+static volatile uint32_t vrrWakeFlag = 0U;
+static volatile uint32_t vrrSleepingOff = 0U;
+static uint32_t vrrLogged = 0U;
+
+static inline event_t vrrWakeEvent(void)
+{
+    if (&pong_touch_activity) {
+        return reinterpret_cast<event_t>(const_cast<uint32_t *>(&pong_touch_activity));
+    }
+    return reinterpret_cast<event_t>(const_cast<uint32_t *>(&vrrWakeFlag));
+}
+
+static bool vrrTryLease(uint32_t owner, void *)
+{
+    return pong_dsi_try_acquire(owner);
+}
+
+static bool vrrReleaseLease(uint32_t owner, void *)
+{
+    return pong_dsi_release(owner);
+}
+
+static int vrrDoSwitch(uint32_t targetHz, bool *outMayRelease, void *)
+{
+    uint32_t strict = 0U;
+    (void)PE_parse_boot_argn("zizhan_panel_transport", &strict, sizeof(strict));
+    const uint8_t *prog = (targetHz == 120U) ? panelSwitch120 : panelSwitch60;
+    const uint32_t bytes = (targetHz == 120U)
+        ? uint32_t(sizeof(panelSwitch120))
+        : uint32_t(sizeof(panelSwitch60));
+    unsigned sent = 0U;
+    const int rc = (strict == 1U)
+        ? zizhanDsiSet(prog, bytes, false, &sent)
+        : dsiSet(prog, bytes, false, &sent);
+    *outMayRelease = zizhan_dsi::may_release(strictDsiQuarantined, dsiRd(DsiStatus));
+    if (rc == 0 && *outMayRelease) {
+        panelHzNow = targetHz;
+        uint32_t tc = 0U;
+        (void)PE_parse_boot_argn("pong_panel_tc", &tc, sizeof(tc));
+        if (tc != 0U && mode.height != 0U) {
+            const vm_offset_t b = dpuMap + intfOff[teIntf];
+            const uint32_t cfg = dpuRd(b + IntfTearSyncVsync);
+            const uint32_t count = 19200000U / (uint32_t(mode.height) * panelHzNow);
+            dpuWr(b + IntfTearSyncVsync, (cfg & ~0x7ffffU) | count);
+        }
+    }
+    return rc;
+}
+
+static void vrrWorker(void *, wait_result_t)
+{
+    for (;;) {
+        const int disp = &zizhan_display_power_state ? zizhan_display_power_state() : 1;
+        const int cov = (__atomic_load_n(&coverRedirect, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
+        const int displayOn = (disp == 1 || disp < 0) ? 1 : 0;
+        const uint32_t touchSeq = &pong_touch_activity
+            ? __atomic_load_n(&pong_touch_activity, __ATOMIC_ACQUIRE)
+            : 0U;
+        uint32_t sleepMs = 100U;
+        bool stopWorker = false;
+        if (scanout_gate != nullptr && IOLockTryLock(scanout_gate)) {
+            if (poisoned || !dbOn || !dsiMap || powerDsiQuarantined ||
+                strictDsiQuarantined || dsiFailures >= ZIZHAN_VRR_MAX_FAILURES) {
+                vrrState.quarantined = 1U;
+                stopWorker = true;
+            } else {
+                dbSettle();
+                const int flipBusy = (pending.offered || dbFlipped >= 0) ? 1 : 0;
+                const uint64_t nowUs = us(mach_absolute_time());
+                const ZizhanVrrAction act = zizhan_vrr_decide(
+                    &vrrState, nowUs, touchSeq, displayOn, cov, flipBusy);
+                if (act == ZIZHAN_VRR_ACT_TO_60 || act == ZIZHAN_VRR_ACT_TO_120) {
+                    const int liveDisp = &zizhan_display_power_state ? zizhan_display_power_state() : 1;
+                    const int liveCov = (__atomic_load_n(&coverRedirect, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
+                    if ((liveDisp == 1 || liveDisp < 0) && liveCov == 0) {
+                        const ZizhanVrrExecResult res = zizhan_vrr_execute_leased(
+                            &vrrState, act, nowUs, vrrTryLease, vrrReleaseLease, vrrDoSwitch, nullptr);
+                        if (vrrLogged < 6U || vrrState.quarantined != 0U) {
+                            vrrLogged += 1U;
+                            IOLog("PONG VRR: target=%u res=%u cur=%u to60=%llu to120=%llu skips=%llu q=%u\n",
+                                  unsigned(act), unsigned(res), vrrState.cur_hz,
+                                  (unsigned long long)vrrState.to60_count,
+                                  (unsigned long long)vrrState.to120_count,
+                                  (unsigned long long)vrrState.lease_skips,
+                                  vrrState.quarantined);
+                        }
+                    }
+                }
+                sleepMs = zizhan_vrr_next_sleep_ms(
+                    &vrrState, us(mach_absolute_time()), displayOn, cov);
+                stopWorker = (vrrState.quarantined != 0U);
+            }
+            IOLockUnlock(scanout_gate);
+        } else {
+            sleepMs = 16U;
+        }
+        if (stopWorker) {
+            thread_terminate(current_thread());
+            return;
+        }
+        const event_t ev = vrrWakeEvent();
+        if (sleepMs == 0U) {
+            __atomic_store_n(&vrrSleepingOff, 1U, __ATOMIC_SEQ_CST);
+            assert_wait(ev, THREAD_UNINT);
+            if (__atomic_exchange_n(&vrrWakeFlag, 0U, __ATOMIC_ACQ_REL) != 0U ||
+                (&pong_touch_activity && __atomic_load_n(&pong_touch_activity, __ATOMIC_ACQUIRE) != touchSeq)) {
+                thread_wakeup(ev);
+            }
+            thread_block(THREAD_CONTINUE_NULL);
+            __atomic_store_n(&vrrSleepingOff, 0U, __ATOMIC_RELEASE);
+        } else {
+            assert_wait_timeout(ev, THREAD_UNINT, sleepMs, kMillisecondScale);
+            if (__atomic_exchange_n(&vrrWakeFlag, 0U, __ATOMIC_ACQ_REL) != 0U ||
+                (&pong_touch_activity && __atomic_load_n(&pong_touch_activity, __ATOMIC_ACQUIRE) != touchSeq)) {
+                thread_wakeup(ev);
+            }
+            thread_block(THREAD_CONTINUE_NULL);
+        }
+    }
+}
+
+/* Called with scanout_gate held after panelHz() has settled. Default pong_vrr=0 is a no-op. */
+static void vrrNoteFrame(void)
+{
+    if (!vrrBootParsed) {
+        vrrBootParsed = true;
+        uint32_t want = ZIZHAN_VRR_DEFAULT_ENABLED;
+        (void)PE_parse_boot_argn("pong_vrr", &want, sizeof(want));
+        if (want == 1U && panelHzNow == 120U) {
+            const uint32_t tSeq = &pong_touch_activity
+                ? __atomic_load_n(&pong_touch_activity, __ATOMIC_ACQUIRE)
+                : 0U;
+            zizhan_vrr_init(&vrrState, 1U, 120U, us(mach_absolute_time()), tSeq);
+            thread_t thr = THREAD_NULL;
+            if (kernel_thread_start(vrrWorker, nullptr, &thr) == KERN_SUCCESS && thr != THREAD_NULL) {
+                thread_deallocate(thr);
+                IOLog("PONG VRR: opt-in enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)\n");
+            } else {
+                vrrState.enabled = 0U;
+            }
+        }
+    }
+    if (vrrState.enabled == 0U) {
+        return;
+    }
+    const int wakeFast = zizhan_vrr_note_frame(&vrrState, us(mach_absolute_time()));
+    if (wakeFast != 0 || __atomic_load_n(&vrrSleepingOff, __ATOMIC_ACQUIRE) != 0U) {
+        __atomic_store_n(&vrrWakeFlag, 1U, __ATOMIC_RELEASE);
+        thread_wakeup(vrrWakeEvent());
+    }
+}
 extern "C" void pong_scanout_initialize(uint64_t address,size_t bytes,uint32_t stride,uint32_t width,uint32_t height)
 {
     unsigned enabled=0;
@@ -1501,6 +1657,7 @@ extern "C" int pong_scanout_frame(IOMemoryDescriptor *source,size_t offset,uint3
     int target=0;
     if(dbOn && dbTest && !dbTested)dbSelfTest();
     if(dbOn && !panelDone)panelHz();
+    if(dbOn && panelDone) {vrrNoteFrame();}
     if(dbCpuOnly){IOLockUnlock(scanout_gate);return 0;}
     /* step 3.2: CoreAnimation's canvas is a pool slot: no copy, flip the pipes to it (zcFlip releases the gate) */
     if(zc>=2 && dbOn && dbPool && offset==0 && slotCount) {
@@ -1543,12 +1700,53 @@ extern "C" int pong_scanout_frame(IOMemoryDescriptor *source,size_t offset,uint3
 /* Zero-copy frame, gate held: the GPU work CoreAnimation submitted for it is at most the ring's newest fence; wait for that,
  * flip the pipes to the slot, wait for the latch (so the frame is on screen when show() returns and CoreAnimation may draw into
  * its other canvas), then account for it like a copied frame through finish() with a frame that is already done. */
+extern "C" boolean_t ml_get_interrupts_enabled(void);
+extern "C" boolean_t ml_at_interrupt_context(void);
+extern "C" int get_preemption_level(void);
+extern "C" int pong_adreno_wait_fence_kern(uint32_t fence_mode,uint32_t swap_fence,
+    uint32_t timeout_us,int force_spin,uint32_t *target_out,uint32_t *latest_out,uint32_t *retired_out);
+static uint32_t zcSpin = 0;
+static uint32_t zcLatchWaitEvent = 0;
+static void zcWaitDbLatched(uint32_t timeout_us, int force_spin)
+{
+    if (dbLatched()) {
+        return;
+    }
+    const uint64_t start = mach_absolute_time();
+    if (force_spin || !ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level() != 0) {
+        const unsigned maxPolls = (timeout_us + 99u) / 100u;
+        for (unsigned k = 0; k < maxPolls && !dbLatched(); ++k) {
+            IODelay(100);
+        }
+        return;
+    }
+    for (unsigned fast = 0; fast < 3u; ++fast) {
+        IODelay(25);
+        if (dbLatched()) {
+            return;
+        }
+    }
+    while (!dbLatched()) {
+        const uint64_t elapsed_us = us(mach_absolute_time() - start);
+        if (elapsed_us >= timeout_us) {
+            break;
+        }
+        const uint64_t rem_us = timeout_us - elapsed_us;
+        const uint32_t slice_us = rem_us < 350ull ? static_cast<uint32_t>(rem_us) : 350u;
+        assert_wait_timeout(reinterpret_cast<event_t>(&zcLatchWaitEvent), THREAD_UNINT, slice_us, kMicrosecondScale);
+        if (dbLatched()) {
+            thread_wakeup(reinterpret_cast<event_t>(&zcLatchWaitEvent));
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
 static int zcFlip(int zi,uint32_t stride)
 {
     const uint64_t z0=mach_absolute_time();
     if (!zcArgsParsed) {
         (void)PE_parse_boot_argn("pong_zc_async", &zcAsync, sizeof(zcAsync));
         (void)PE_parse_boot_argn("pong_zc_fence_mode", &zcFenceMode, sizeof(zcFenceMode));
+        (void)PE_parse_boot_argn("pong_zc_spin", &zcSpin, sizeof(zcSpin));
         zcArgsParsed = true;
     }
     const uint32_t swapFence = zcFence;
@@ -1558,20 +1756,9 @@ static int zcFlip(int zi,uint32_t stride)
     if (zi == dbShown) {
         ++zcInPlace;   /* CoreAnimation drew into the canvas on screen: that frame tore */
     }
-    uint32_t submitted = 0, retired = 0, target = 0;
+    uint32_t latest = 0, retired = 0, target = 0;
     const uint64_t f0 = mach_absolute_time();
-    if (pong_gpu_fences(&submitted, &retired)) {
-        target = zizhan_zc_fence::initial_target(zcFenceMode, swapFence, submitted);
-        unsigned k = 0;
-        uint32_t latest = submitted;
-        while (zizhan_zc_fence::needs_wait(target, retired) && k < 500) {
-            IODelay(100);
-            ++k;
-            if (!pong_gpu_fences(&latest, &retired)) {
-                break;
-            }
-            target = zizhan_zc_fence::poll_target(zcFenceMode, target, latest);
-        }
+    if (pong_adreno_wait_fence_kern(zcFenceMode, swapFence, 50000u, zcSpin ? 1 : 0, &target, &latest, &retired)) {
         if (int32_t(latest - target) > 0) {
             ++zcChasedSaved;
         }
@@ -1598,21 +1785,35 @@ static int zcFlip(int zi,uint32_t stride)
     } else {
         if(zi!=dbFlipped && zi!=dbShown) {
             if(dbFlipped>=0) {   /* keep flips in order (async: this is where the presenter waits for the TE now) */
-                const uint64_t o0=mach_absolute_time();unsigned k=0;while(k<200 && !dbLatched()){IODelay(100);++k;}
-                if(dbLatched())zcLatchedTo(pong_zc_flipped_tag);
-                dbSettle();if(zcAsync)lw=us(mach_absolute_time()-o0);
+                const uint64_t o0=mach_absolute_time();
+                zcWaitDbLatched(20000u, zcSpin ? 1 : 0);
+                if(dbLatched()) {
+                    zcLatchedTo(pong_zc_flipped_tag);
+                }
+                dbSettle();
+                if(zcAsync) {
+                    lw=us(mach_absolute_time()-o0);
+                }
             }
             dbFlip(zi);
         }
         publishCover(zi, stride);
         shotCapture(db[zi].phys,stride);
         pong_zc_flipped_tag=zcTag;   /* after the CTL_FLUSH write (dbFlip ends in a dsb) */
-        const uint64_t l0=mach_absolute_time();unsigned k=0;tMapped=l0;   /* GT c: entry, flip written, latched (async: returned) */
+        const uint64_t l0=mach_absolute_time();tMapped=l0;   /* GT c: entry, flip written, latched (async: returned) */
         if(!zcAsync) {
-            while(k<200 && !dbLatched()){IODelay(100);++k;}   /* <= 20 ms, about one 120 Hz frame plus slack */
-            lw=us(mach_absolute_time()-l0);if(!dbLatched())++zcLatchTimeouts;else zcLatchedTo(zcTag);
+            zcWaitDbLatched(20000u, zcSpin ? 1 : 0);   /* <= 20 ms, about one 120 Hz frame plus slack */
+            lw=us(mach_absolute_time()-l0);
+            if(!dbLatched()) {
+                ++zcLatchTimeouts;
+            } else {
+                zcLatchedTo(zcTag);
+            }
         }
-        zcLatchUs+=lw;if(lw>zcLatchMaxUs)zcLatchMaxUs=lw;
+        zcLatchUs+=lw;
+        if(lw>zcLatchMaxUs) {
+            zcLatchMaxUs=lw;
+        }
         dbSettle();
     }
     if(zcFrames<=4) {

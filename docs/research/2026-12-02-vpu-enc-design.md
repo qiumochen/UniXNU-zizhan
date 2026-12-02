@@ -5,6 +5,7 @@
 - **目标平台**：Xiaomi MIX Fold 2（`zizhan`，SM8475，12 GiB LPDDR5）运行 iPadOS 18.7.10（`22H374` / Darwin 24）
 - **验证级别**：`HOST_VERIFIED`（100% 基于 `22H374` `dyld_shared_cache_arm64` 反汇编、`vpu20_4v.mbn` Xtensa 机器码核验与 Linux 主线 `iris` 交叉对账；纯只读设计，零内核源码改动、零设备触碰）
 - **工程裁决**：**`VERDICT: GO`**
+- **2026-12-03 更正**：编码器 `HFI_BUFFER_ARP` 不属于 Bank 0（`SID 0x2180`），也不在 E8 中经 HFI 释放。下游 waipio `msm_vidc` 把非安全编码会话的 ARP 放在 `venus_sec_non_pixel`（`SID 0x2184`、`VMID 0xb`、IOVA `[0x01000000, 0x25800000)`），并且只在 CLOSE 之后销毁。实现与来源见 [Phase 5A 记录](../progress/2026-12-03-vpu-enc-phase5a.md)；下文 §2.3/§2.4 中对应表述以该记录为准。
 
 ---
 

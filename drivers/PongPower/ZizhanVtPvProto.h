@@ -2712,8 +2712,21 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_emit_decoded_output(
 
     ZizhanVtPvFrameMeta fm;
     if (!zizhan_vtpv_frame_meta_pop(frame_meta, dec->out_frame_id, &fm)) {
-        zizhan_vpu_mem_zero_local(&fm, sizeof(fm));
-        fm.guest_frame_ref = (int64_t)dec->out_frame_id;
+        /* [VPU-05 R2] Orphan decoded frame whose Guest token was already retired: return any
+         * bound zero-copy CVPixelBufferPool surface cleanly via 'Dfub' without emitting a bogus
+         * 'Demt(guest_frame_ref = out_frame_id)' that could collide with Guest frame tokens! */
+        if ((dec->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) {
+            uint8_t orphan_uuid[ZIZHAN_VTPV_UUID_BYTES];
+            zizhan_vpu_mem_zero_local(orphan_uuid, sizeof(orphan_uuid));
+            if (zizhan_vtpv_held_pop_hw_sid(held_pool, (uint32_t)dec->reserved[0], orphan_uuid)) {
+                const size_t fsz = zizhan_vtpv_build_dfub(
+                    msg_scratch, msg_cap, session_uuid, orphan_uuid, 1u);
+                if (fsz > 0u) {
+                    io->enqueue_to_guest(io->ctx, msg_scratch, fsz);
+                }
+            }
+        }
+        return ZIZHAN_VTPV_ERR_OK;
     }
 
     uint32_t info_flags = ((fm.guest_flags & ZIZHAN_VTPV_DEC_FLAG_ASYNC) != 0u)

@@ -448,8 +448,10 @@ typedef struct {
 
     uint32_t reg_bank_sz[2][4];
     int      bank_active[2];
+    uint32_t delayed_rel_count;
+    uint64_t dyn_dpb_iova[64];
 
-    uint32_t free_raw_slots[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
+    uint32_t free_raw_slots[64];
     uint32_t free_raw_count;
 
     /* Pending reorder queue for DISPLAY_ORDER simulation */
@@ -608,6 +610,12 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                 assert(fw->ipsc_paused == 1);
                 fw->ipsc_paused = 0;
                 fw->resume_cmd_count++;
+                while (fw->delayed_rel_count > 0u) {
+                    mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_BUFFER,
+                                     ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE,
+                                     ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u);
+                    fw->delayed_rel_count--;
+                }
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_RESUME,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
                 /* After RESUME, process any frame held during IPSC */
@@ -623,13 +631,17 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
             } else if (pkt_type == ZIZHAN_HFI_CMD_STOP) {
                 if (pkt_port == ZIZHAN_HFI_PORT_RAW) {
                     fw->free_raw_count = 0u;
+                    memset(fw->dyn_dpb_iova, 0, sizeof(fw->dyn_dpb_iova));
                 } else if (pkt_port == ZIZHAN_HFI_PORT_BITSTREAM) {
                     fw->reorder_count = 0u;
                     fw->ipsc_paused = 0;
+                    fw->delayed_rel_count = 0u;
                 }
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_STOP,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, pkt_port, NULL, 0u);
             } else if (pkt_type == ZIZHAN_HFI_CMD_CLOSE) {
+                memset(fw->dyn_dpb_iova, 0, sizeof(fw->dyn_dpb_iova));
+                fw->delayed_rel_count = 0u;
                 mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_CLOSE,
                                  ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE, 0u, NULL, 0u);
             } else if (pkt_type == ZIZHAN_HFI_CMD_DRAIN) {
@@ -668,18 +680,38 @@ static void mock_fw_process_cmds(MockIris2Fw *fw) {
                          b.base_address == fw->ly->non_comv[1].iova ||
                          b.base_address == fw->ly->line[1].iova) ? 1u : 0u;
                     if (rel) {
-                        /* Enforce SM8475 vpu20_4v.mbn exact buffer signature invariant! */
+                        /* Enforce SM8475 vpu20_4v.mbn exact buffer signature & delayed release invariant! */
                         assert(fw->reg_bank_sz[bank][kind] == b.buffer_size);
-                        mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_BUFFER,
-                                         ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE,
-                                         pkt_port, NULL, 0u);
+                        if (fw->ipsc_paused != 0) {
+                            fw->delayed_rel_count++;
+                        } else {
+                            mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_BUFFER,
+                                             ZIZHAN_HFI_FW_FLAGS_SUCCESS, ZIZHAN_HFI_PAYLOAD_NONE,
+                                             pkt_port, NULL, 0u);
+                        }
                     } else {
                         fw->reg_bank_sz[bank][kind] = b.buffer_size;
                         fw->bank_active[bank] = 1;
                     }
                 } else if (b.type == ZIZHAN_HFI_BUFFER_RAW && !rel) {
-                    assert(fw->free_raw_count < ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS);
-                    fw->free_raw_slots[fw->free_raw_count++] = b.index;
+                    assert(b.index < 64u);
+                    int dup_iova = 0;
+                    for (uint32_t j = 0u; j < 64u; ++j) {
+                        if (j != b.index && fw->dyn_dpb_iova[j] != 0ULL &&
+                            fw->dyn_dpb_iova[j] == b.base_address) {
+                            dup_iova = 1;
+                            break;
+                        }
+                    }
+                    if (dup_iova) {
+                        mock_fw_push_msg(fw, fw->open_sid, ZIZHAN_HFI_CMD_BUFFER,
+                                         ZIZHAN_HFI_FW_FLAGS_SESSION_ERROR, ZIZHAN_HFI_PAYLOAD_NONE,
+                                         pkt_port, NULL, 0u);
+                    } else {
+                        fw->dyn_dpb_iova[b.index] = b.base_address;
+                        assert(fw->free_raw_count < 64u);
+                        fw->free_raw_slots[fw->free_raw_count++] = b.index;
+                    }
                 } else if (b.type == ZIZHAN_HFI_BUFFER_BITSTREAM && !rel) {
                     assert(fw->ipsc_paused == 0);
                     /* [P0-1] Verify clean_poc was ALREADY called on this exact input slot & length BEFORE HFI_CMD_BUFFER! */

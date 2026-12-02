@@ -549,6 +549,7 @@ struct VpuSessionSlot {
     bool smmuMapped = false;
     bool forceQuarantineDma = false;
     bool deferUnmapUntilShutdown = false;
+    bool loggedDecodeFail = false;
     uint32_t slotIndex = 0u;
     uint32_t sessionId = 0u;
     uint64_t estBudgetBytes = 0ULL;
@@ -2045,6 +2046,11 @@ static void closeSlotLocked(uint32_t idx, bool armIdleTimer) {
         slot->multi.hfi.sys_error,
         watchdogFiredCb(nullptr),
         otherActive ? 1 : 0);
+    if (faultAct != ZIZHAN_VPU_CLOSE_FAULT_NONE) {
+        IOLog("ZIZHAN_VPU_SERVICE: close FAULT sess=%u rc=%d act=%d hfi=0x%x sys=%d\n",
+              slot->sessionId, closeRc, faultAct,
+              slot->multi.hfi.hfi_error_code, slot->multi.hfi.sys_error);
+    }
     if (faultAct == ZIZHAN_VPU_CLOSE_FAULT_POWER_OFF_NOW) {
         if (gIdleTimer) {
             gIdleTimer->cancelTimeout();
@@ -3276,6 +3282,17 @@ extern "C" int zizhan_vpu_kern_decode_bitstream(void *owner_tag,
         const volatile uint8_t *sfrBase =
             reinterpret_cast<const volatile uint8_t *>(gHw->queueBuf.va) + ZIZHAN_IRIS_SFR_OFFSET;
         zizhan_vpu_extract_sfr_tail(sfrBase, gHw->fwVersion, gLastSfrTail);
+    }
+    if (rc < 0 &&
+        rc != ZIZHAN_VPU_STATUS_ERR_NOT_FOUND &&
+        rc != ZIZHAN_VPU_STATUS_ERR_SLEEPING &&
+        rc != ZIZHAN_VPU_STATUS_ERR_ABORTED &&
+        !slot->loggedDecodeFail) {
+        slot->loggedDecodeFail = true;
+        IOLog("ZIZHAN_VPU_SERVICE: decode FAIL sess=%u fid=%llu rc=%d hfi=0x%x pkt=0x%x out=%d sfr=\"%.40s\"\n",
+              session_id, static_cast<unsigned long long>(frame_id), rc,
+              slot->multi.hfi.hfi_error_code, slot->multi.hfi.last_rx_pkt_type,
+              slot->multi.hfi.output_started, gLastSfrTail);
     }
     IOLockUnlock(gVpuLock);
     return rc;

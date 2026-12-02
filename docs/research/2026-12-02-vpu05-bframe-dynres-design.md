@@ -193,3 +193,21 @@
 1. **主根因（`zizhan_vtpv_scan_sdea_dict()`）**：`22H374` 在序列化内层 `SampleDescriptionExtensionAtoms`（`'idxk' = 49`）子字典时同样查询 212 项 `sIndexedKeys` 索引表，将 `"avcC"` 编码为 `'idxk' = 105 (0x0069)`、`"hvcC"` 编码为 `'idxk' = 112 (0x0070)`；新增 `ZIZHAN_VTPV_ATOM_IDXK`（`clen == 2u`，`u16le`）匹配 `105u`/`112u` 并保留 `'strk'` 兼容。
 2. **次根因 A（`zizhan_vtpv_parse_fdsc_atom()`）**：外层 `'extn'` 字典的 `FullRangeVideo` 同样采用 `'idxk' = 84 (0x0054)` 编码；补充 `(has_idxk && idxk_val == 84u)` 匹配。
 3. **次根因 B（两处 `'keyv'` 子循环 `has_key` 门控与 `CFString` / `CFNumber` 兼容）**：`22H374` 中 `CFString` **值**（如 `FormatName = "AVC Coding"`、`YCbCrMatrix` 等）同样复用 `'strk'` FourCC（不存在 `'strv'`）；在内外两层 `'keyv'` 循环引入 `has_key` 门控，仅将首个 `'idxk'`/`'strk'` 作为键解析（同时兼容结构合法的 UTF-16BE `0x60` `bplist00` 键与 IEEE-754 浮点 `0x20` `'nmbv'` 扩展项），后续作为 `CFString` 值出现的 `'strk'` 安全跳过，绝不覆写 `kstr` 或在未知键/UTF-16 字符串值上误报 `-12909`。
+
+---
+
+## 7. 第 2 轮真机 `vpu05-bframe-dynres-r2-1202` Stage 1 `idx=0` / `idx=6` `-12911` 固件根因定位与闭环（基于 `006039edd32c56c0550ed5617413cb55ad8112e0`）
+
+第 2 轮零写入真机实测 `vpu05-bframe-dynres-r2-1202`（`logs/vpu05-bframe-dynres-r2-1202.txt`）安全回 Android（`WAIT_ANDROID: PASS`、`asleep_ms = 223,373 ms`、`cpu_off_fail = 0`、`PM_OFF pas_x0=0 fsr=0x400 q=0`），**100% 消除了 `-12909`**，并在 `PM_ACTIVE` 后约 `338 ms` 暴露出 Stage 1 H.264 混合同步/异步 16 帧轮次中仅 `idx=0` 与 `idx=6` 返回 `-12911`（`cb=14/16 fails=2`、`PM_OFF auto=0`）。逆向核对 `vpu20_4v.mbn` Xtensa 机器码与 `22H374` `VideoToolbox` 反汇编后，完整定位并闭环两处固件契约根因：
+
+1. **主根因 #1 — `idx=0` 返回 `-12911`（`~338 ms` = `~88 ms` 180 MiB `decodeBuf` 分配映射 + `250 ms` 轮询超时）**：
+   - `ZizhanVpuMultiPlan.h` 的 `zizhan_vpu_multi_setup_output()` 在发送 `HFI_CMD_RESUME(PORT_BITSTREAM)` **之前**阻塞轮询 `st->release_cmd_ack_count < 4u`（`250 × 1 ms = 250 ms`）；
+   - 核对 `vpu20_4v.mbn` Xtensa 代码（`vDec_QBuf` @ `0x036a01`: `'Release buffer %x addr %x received, actual releasing is delayed'` -> `vDec_Resume_c2` @ `0x035c07`: `'Releasing delay internal buffer %x addr %x'`）：当 `PORT_BITSTREAM` 处于 `FirstIpsc` / `DynamicIpsc` 暂停态时，Iris2 对 `RELEASE` 内部缓冲区（`BIN/COMV/NON_COMV/LINE`）仅标记延迟释放而**不回发 `HFI_CMD_BUFFER (0x01000009)` ACK**，直到收到 `HFI_CMD_RESUME(PORT_BITSTREAM)` 时才在 `vDec_Resume_c2` 内先解绑 `prev_bank` 再挂载 `next_bank`（双 Bank IOVA 物理隔离无重叠）；
+   - 因此在 `HFI_CMD_RESUME` 前死等 4 个 release ACK 必然在 `idx=0` 触发 `ZIZHAN_VPU_STATUS_ERR_TIMEOUT (-111) -> -12911`（且同样会阻塞 Stage 10 `DynamicIpsc`）。修复：恢复与 `main`（`c9553c23`）及 `ZizhanVpuDecodePlan.h` 一致的单次非阻塞轮询后立即发送 `HFI_CMD_RESUME`。
+2. **主根因 #2 — `idx=6` 零耗时返回 `-12911` + `PM_OFF auto=0`（以及 Stage 9 B 帧乱序回收零拷贝安全）**：
+   - `idx=0` 超时返回时 `Au0`（`tag=1`）仍留在暂停的 `PORT_BITSTREAM` 队列且 `st->bank_queued[0]` 已被清零；`idx=1`（`Au1`，`tag=2`）再次进入 `setup_output` 时跳过等待并发出 `HFI_CMD_RESUME`，固件连续解出 `Au0` 与 `Au1`，使 `ready_fifo` 留存 1 帧错位缓存并令 **`>= 2` 个 `PORT_RAW` 槽位同时空闲**；
+   - 核对 `vpu20_4v.mbn`（`dx_h264Dec_SetBuffers` @ `0x044a04`: `'DYN_DPB:Updated/Attached buffer at Index %d'` 与 `vbuffer.c` `VBUF_AttachBuf` @ `0x0d6d44`: `'VBUF_TRACK: attach buffer duplicated:%x id:%x ref:%x'` -> `'BUFFER port %d type %d error %x'` @ `0x026984`）：Iris2 在 `DYN_DPB[b.index]` 与 `VBUF_TRACK` 中按 `IOVA` 追踪零拷贝输出表面；旧 `zizhan_vpu_multi_bind_zc_slot()` 贪心选取最小空闲 `raw_slot`，导致 `idx=5` 尾部将 `CVPixelBufferPool` 回收的 `S3` 绑到 `b.index = 1`（而 `DYN_DPB[3]` 仍登记着 `IOVA(S3)`），固件当场回发 `HFI_CMD_BUFFER(FW_FLAGS_SESSION_ERROR)`。`idx=6` 送入 `Au6`（保持 DPB 连续，故 `idx=7..15` 像素全过）后 `0 ms` 读到该 `SESSION_ERROR -> ZIZHAN_VPU_STATUS_ERR_HFI_SESSION (-110) -> -12911`；`idx=15` 尾部的表面补齐同样留下一个重复 IOVA 的 `SESSION_ERROR`，被 `dinv` 关闭会话时 `zizhan_vpu_multi_close` `0 ms` 消费而走 `ZIZHAN_VPU_CLOSE_FAULT_POWER_OFF_NOW`（`PM_OFF auto=0`）；
+   - 修复：将零拷贝槽位上限扩至 `ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS = 32u` 并引入 `ms->raw_slot_registered_iova[32]`，在整个 `PORT_RAW` 周期内将每个 `surf_iova` 与稳定的 `HFI_BUFFER_RAW` `b.index` **1:1 固定绑定**（仅在 `STOP(PORT_RAW)`、`FLUSH_RESET`、`prepare_dynamic_zc_reconfig` 时清空，并拒绝重复绑定仍在飞表面 `ZIZHAN_VPU_STATUS_ERR_BUSY`），同时消除 Stage 9 B 帧显示重排乱序归还表面时的同类隐患。
+3. **防御性收口与低噪故障诊断日志**：
+   - `zizhan_vtpv_emit_decoded_output()` 当 `zizhan_vtpv_frame_meta_pop()` 未命中（孤儿解码输出帧）时直接经 `'Dfub'` 归还零拷贝表面，绝不伪造 `guest_frame_ref` 发出悬空 `'Demt'`；`DECODE_ORDER` 增设 `zizhan_vpu_pts_has_tag()` 防止仍在 `pts_ring` 中的在飞 `cur_hw_tag` 被误判 `DROPPED`；`returnAbortedZeroCopySurfaces()` 改为循环排空；
+   - 在 `ZizhanVtParavirt.cpp`（`dfrm FAIL`）与 `ZizhanVpuService.cpp`（`decode FAIL` / `close FAULT`）补齐每会话限流 1 次、仅失败分支触发的 `<190 B` `IOLog` 精准原因码日志，正常解码路径零额外日志。

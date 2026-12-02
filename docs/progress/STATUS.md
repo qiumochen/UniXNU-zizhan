@@ -1,6 +1,6 @@
 # 当前进度与接续入口
 
-更新：2026-12-02 凌晨（UTC+8）。本页只保留**当前**状态，限一页。11-17 之前的完整台账原文在 [2026-11-17-status-archive.md](2026-11-17-status-archive.md)；规划依据见 [接手梳理与重新规划](../plan/2026-11-17-takeover-replan.md)。管理规则见 [AGENTS.md](../../AGENTS.md#progress-management)，本机操作细节在仓库外 `$ZIZHAN_SRC/work/CURRENT_HANDOFF.md`。
+更新：2026-12-02 上午（UTC+8）。本页只保留**当前**状态，限一页。11-17 之前的完整台账原文在 [2026-11-17-status-archive.md](2026-11-17-status-archive.md)；规划依据见 [接手梳理与重新规划](../plan/2026-11-17-takeover-replan.md)。管理规则见 [AGENTS.md](../../AGENTS.md#progress-management)，本机操作细节在仓库外 `$ZIZHAN_SRC/work/CURRENT_HANDOFF.md`。
 
 ## 推进规则（11-17 起）
 
@@ -40,6 +40,6 @@
 
 ## 近期分日记录索引
 
-- **2026-12-02 凌晨（Phase 4 `VPU-05` B 帧重排 + `720p↔1080p` 动态分辨率 + `SIGKILL` 恢复 + Default-ON 评估 `HOST_VERIFIED`）**：基于 `main`（`c9553c23`）完成 `22H374` `VideoToolbox` 与 `vpu20_4v.mbn` 契约校准、内核 `DynamicIpsc`/`DoNotOutputFrame`/`owner_aborted`/缺固件 `-12910` 修复及 `vt_bench18` Stage 9..11 压测（默认门控保持 OFF） → [12-02 VPU-05 设计](../research/2026-12-02-vpu05-bframe-dynres-design.md)。
+- **2026-12-02 上午（Phase 4 `VPU-05` R1/R2 实机校准闭环 `HOST_VERIFIED`）**：`r1`/`r2-1202` 连续验证深睡 `222,884`/`223,373 ms` 且 `006039ed` 100% 消除 `-12909`；定位并修复 `r2` Stage 1 `idx=0`/`idx=6` `-12911` 两处 `vpu20_4v.mbn` 固件契约（`RESUME` 前延迟释放 ACK 与 `DYN_DPB[b.index]` `1:1` `surf_iova` 固定绑定，保持默认 OFF，待 R3 实机验真） → [12-02 VPU-05 设计](../research/2026-12-02-vpu05-bframe-dynres-design.md)。
 - **2026-12-01 晚间（`main` 晋升 `c9553c23`：Gate B 5.0 同核联跑终验 `gateb5-combined-1201` `PASS`）**：合拢 `U-04 Tier 2`（`d83ebdc1`）、`XNU 0050`（`494828cd`）与 `VPU-04`（`7b9cdecc`），完成同核真机终验 `gateb5-combined-1201`（Stage 1..8 `zc_frames=80`、1080p H.264 `183.5 fps` / HEVC `177.4 fps`、深睡 `233,894 ms` `PASS`） → [12-01 Tier 2 调研](../research/2026-12-01-u04-tier2-reclaim.md)。
 - **2026-11-28 至 12-01 凌晨**：`VPU-01..03b` 全栈验真、`OUTER-04`/`05` & `CAM-04` & `DBG-01`、`<1 W` 深睡、`64 GiB` 根卷 → [11-30 VPU-03b 桥接](../research/2026-11-30-vpu03-videotoolbox-bridge.md)、[11-29 VPU-01 设计](../research/2026-11-29-upstream-delta-and-vpu01.md)、[11-28 主机修复](2026-11-28-outer-cover-and-cam04-host.md)。

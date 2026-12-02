@@ -24,6 +24,8 @@ extern "C" {
 
 #define ZIZHAN_VPU_MULTI_MAX_DPB_SLOTS      20u
 #define ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS      12u
+/* Up to 32 pinned zero-copy MiniIOSurface slots (<= ZIZHAN_HFI_DEFAULT_HOST_MAX_BUF_COUNT = 64) */
+#define ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS       32u
 #define ZIZHAN_VPU_MULTI_PTS_RING_SIZE      256u
 /* 4 input slots + 1 persist + 8 bank0/1 + 20 dpb + 12 raw = 45 max guard-spaced slices */
 #define ZIZHAN_VPU_MULTI_MAX_SLICES \
@@ -382,20 +384,21 @@ typedef struct {
     int      last_parse_err;     /* [P1-2] Latched per-session parse error from shared MSG_Q demux */
     int      zero_copy_mode;     /* 1 when PORT_RAW slots bind directly to MiniIOSurface IOVAs */
     uint32_t ipsc_count;
-    uint32_t aborted_zc_sids[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
+    uint32_t aborted_zc_sids[ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS];
     uint32_t aborted_zc_count;
 
     /* 4-slot input ring ownership */
     uint8_t  in_slot_busy[ZIZHAN_VPU_INPUT_SLOT_COUNT];
     uint32_t next_in_slot;
 
-    /* PORT_RAW buffer slot ownership, zero-copy MiniIOSurface IOVA overrides & ready FIFO */
-    uint8_t  raw_slot_in_fw[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
-    uint8_t  raw_slot_requeue_pending[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
-    uint32_t raw_slot_override_iova[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
-    uint32_t raw_slot_override_bytes[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
-    uint32_t raw_slot_override_sid[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
-    ZizhanVpuReadyFrame ready_fifo[ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS];
+    /* PORT_RAW buffer slot ownership, DYN_DPB[index] pinned zero-copy IOVAs & ready FIFO */
+    uint8_t  raw_slot_in_fw[ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS];
+    uint8_t  raw_slot_requeue_pending[ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS];
+    uint32_t raw_slot_registered_iova[ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS];
+    uint32_t raw_slot_override_iova[ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS];
+    uint32_t raw_slot_override_bytes[ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS];
+    uint32_t raw_slot_override_sid[ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS];
+    ZizhanVpuReadyFrame ready_fifo[ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS];
     uint32_t ready_head;
     uint32_t ready_tail;
     uint32_t ready_count;
@@ -541,6 +544,22 @@ ZIZHAN_VPU_INLINE void zizhan_vpu_pts_lookup(ZizhanVpuMultiSession *ms,
     }
     *out_frame_id = hw_tag;
     *out_pts_us = (int64_t)hw_tag;
+}
+
+ZIZHAN_VPU_INLINE int zizhan_vpu_pts_has_tag(const ZizhanVpuMultiSession *ms, uint64_t hw_tag) {
+    if (!ms || hw_tag == 0ULL) {
+        return 0;
+    }
+    const uint32_t idx = (uint32_t)(hw_tag % ZIZHAN_VPU_MULTI_PTS_RING_SIZE);
+    if (ms->pts_ring[idx].valid && ms->pts_ring[idx].hw_tag == hw_tag) {
+        return 1;
+    }
+    for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_PTS_RING_SIZE; ++i) {
+        if (ms->pts_ring[i].valid && ms->pts_ring[i].hw_tag == hw_tag) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 ZIZHAN_VPU_INLINE void zizhan_vpu_pts_discard(ZizhanVpuMultiSession *ms, uint64_t hw_tag) {
@@ -947,10 +966,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
                     zizhan_vpu_multi_note_frame_dropped(ms, b.timestamp);
                 }
             } else if (b.type == ZIZHAN_HFI_BUFFER_RAW && pkt_port == ZIZHAN_HFI_PORT_RAW) {
-                if (b.index >= ly->raw_slot_cap) {
+                if (b.index >= ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS) {
                     return ZIZHAN_VPU_DEC_ERR_BUF_BOUNDS;
                 }
                 const int slot_zc = (ms->raw_slot_override_iova[b.index] != 0u) ? 1 : 0;
+                if (!slot_zc && b.index >= ly->raw_slot_cap) {
+                    return ZIZHAN_VPU_DEC_ERR_BUF_BOUNDS;
+                }
                 const uint32_t exp_iova =
                     slot_zc ? ms->raw_slot_override_iova[b.index] : ly->raw[b.index].iova;
                 const uint32_t cap =
@@ -968,7 +990,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
                 if (b.data_size > 0u) {
                     if (raw_corrupt || raw_overflow || raw_noshow ||
                         (msg_pic_type & ZIZHAN_HFI_PICTURE_NOSHOW) != 0u ||
-                        ms->ready_count >= ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS) {
+                        ms->ready_count >= ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS) {
                         zizhan_vpu_multi_note_frame_dropped(ms, b.timestamp);
                         ms->raw_slot_requeue_pending[b.index] = 1u;
                     } else {
@@ -994,7 +1016,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_parse_msg(const uint8_t *msg,
                             ms->raw_slot_override_bytes[b.index] = 0u;
                             ms->raw_slot_override_sid[b.index] = 0u;
                         }
-                        ms->ready_tail = (ms->ready_tail + 1u) % ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS;
+                        ms->ready_tail = (ms->ready_tail + 1u) % ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS;
                         ms->ready_count++;
                         st->output_done = 1;
                     }
@@ -1196,7 +1218,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_wait_fail_status(const ZizhanVpuMultiIo *
 ZIZHAN_VPU_INLINE int zizhan_vpu_multi_slot_in_ready_fifo(const ZizhanVpuMultiSession *ms,
                                                           uint32_t slot) {
     for (uint32_t i = 0u; i < ms->ready_count; ++i) {
-        const uint32_t idx = (ms->ready_head + i) % ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS;
+        const uint32_t idx = (ms->ready_head + i) % ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS;
         if (ms->ready_fifo[idx].is_zero_copy == 0u && ms->ready_fifo[idx].slot == slot) {
             return 1;
         }
@@ -1210,7 +1232,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_requeue_raw_slot(const ZizhanVpuMultiIo *
                                                         volatile uint8_t *decode_va,
                                                         ZizhanVpuMultiSession *ms,
                                                         uint32_t slot) {
-    if (slot >= ly->raw_slot_cap || ms->raw_slot_in_fw[slot] != 0u) {
+    if (slot >= ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS || ms->raw_slot_in_fw[slot] != 0u) {
         return ZIZHAN_VPU_DEC_OK;
     }
     if (ms->raw_slot_override_iova[slot] == 0u && zizhan_vpu_multi_slot_in_ready_fifo(ms, slot)) {
@@ -1232,11 +1254,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_requeue_raw_slot(const ZizhanVpuMultiIo *
         if (rc == ZIZHAN_VPU_DEC_OK) {
             ms->raw_slot_in_fw[slot] = 1u;
             ms->raw_slot_requeue_pending[slot] = 0u;
+            ms->raw_slot_registered_iova[slot] = ms->raw_slot_override_iova[slot];
         }
         return rc;
     }
-    if (ms->zero_copy_mode != 0) {
-        /* Wait until caller binds a fresh MiniIOSurface IOVA to this slot */
+    if (ms->zero_copy_mode != 0 || slot >= ly->raw_slot_cap) {
+        /* Wait until caller binds a fresh MiniIOSurface IOVA (or ignore ZC-only slot >= raw_slot_cap) */
         return ZIZHAN_VPU_DEC_OK;
     }
     if (raw_sz > ly->raw[slot].alloc_bytes) {
@@ -1251,11 +1274,17 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_requeue_raw_slot(const ZizhanVpuMultiIo *
     if (rc == ZIZHAN_VPU_DEC_OK) {
         ms->raw_slot_in_fw[slot] = 1u;
         ms->raw_slot_requeue_pending[slot] = 0u;
+        ms->raw_slot_registered_iova[slot] = ly->raw[slot].iova;
     }
     return rc;
 }
 
-/* Binds a mapped MiniIOSurface IOVA to a free PORT_RAW slot (and submits immediately if started) */
+/* Binds a mapped MiniIOSurface IOVA to a free PORT_RAW slot (and submits immediately if started).
+ * [VPU-05 R2] Pins each surf_iova to a stable HFI_BUFFER_RAW b.index across the entire PORT_RAW
+ * epoch: SM8475 vpu20_4v.mbn (dx_h264Dec_SetBuffers@0x044a04 + VBUF_AttachBuf@0x0d6d44) tracks
+ * attached output buffers in DYN_DPB[b.index] and VBUF_TRACK by base_address; submitting a recycled
+ * surf_iova under a different b.index while its old b.index still holds surf_iova triggers
+ * 'VBUF_TRACK: attach buffer duplicated' -> HFI_ERR_SESSION (-12911)! */
 ZIZHAN_VPU_INLINE int zizhan_vpu_multi_bind_zc_slot(ZizhanVpuMultiSession *ms,
                                                     const ZizhanVpuMultiIo *io,
                                                     const ZizhanVpuMultiLayout *ly,
@@ -1269,16 +1298,39 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_bind_zc_slot(ZizhanVpuMultiSession *ms,
         return ZIZHAN_VPU_STATUS_ERR_BAD_ARG;
     }
     uint32_t chosen = 0xffffffffu;
-    for (uint32_t i = 0u; i < ly->raw_slot_cap; ++i) {
-        if (ms->raw_slot_in_fw[i] == 0u && ms->raw_slot_override_iova[i] == 0u) {
+    for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS; ++i) {
+        if (ms->raw_slot_registered_iova[i] == surf_iova) {
+            if (ms->raw_slot_in_fw[i] != 0u || ms->raw_slot_override_iova[i] != 0u) {
+                return ZIZHAN_VPU_STATUS_ERR_BUSY;
+            }
             chosen = i;
             break;
         }
     }
     if (chosen == 0xffffffffu) {
+        for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS; ++i) {
+            if (ms->raw_slot_registered_iova[i] == 0u &&
+                ms->raw_slot_in_fw[i] == 0u &&
+                ms->raw_slot_override_iova[i] == 0u) {
+                chosen = i;
+                break;
+            }
+        }
+    }
+    if (chosen == 0xffffffffu) {
+        for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS; ++i) {
+            if (ms->raw_slot_in_fw[i] == 0u && ms->raw_slot_override_iova[i] == 0u) {
+                chosen = i;
+                break;
+            }
+        }
+    }
+    if (chosen == 0xffffffffu) {
         return ZIZHAN_VPU_STATUS_ERR_BUSY;
     }
+    const uint32_t prev_reg = ms->raw_slot_registered_iova[chosen];
     ms->zero_copy_mode = 1;
+    ms->raw_slot_registered_iova[chosen] = surf_iova;
     ms->raw_slot_override_iova[chosen] = surf_iova;
     ms->raw_slot_override_bytes[chosen] = surf_bytes;
     ms->raw_slot_override_sid[chosen] = surf_sid;
@@ -1287,6 +1339,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_bind_zc_slot(ZizhanVpuMultiSession *ms,
     }
     if (ms->hfi.output_started && !ms->dynamic_ipsc_pending) {
         if (zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, chosen) != ZIZHAN_VPU_DEC_OK) {
+            ms->raw_slot_registered_iova[chosen] = prev_reg;
             ms->raw_slot_override_iova[chosen] = 0u;
             ms->raw_slot_override_bytes[chosen] = 0u;
             ms->raw_slot_override_sid[chosen] = 0u;
@@ -1334,7 +1387,7 @@ ZIZHAN_VPU_INLINE void zizhan_vpu_multi_reclaim_orphan_raw_slots(const ZizhanVpu
         return;
     }
     int rang = 0;
-    for (uint32_t s = 0u; s < ly->raw_slot_cap; ++s) {
+    for (uint32_t s = 0u; s < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS; ++s) {
         if (ms->raw_slot_requeue_pending[s] != 0u) {
             ms->raw_slot_requeue_pending[s] = 0u;
             if (zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, s) == ZIZHAN_VPU_DEC_OK) {
@@ -1728,11 +1781,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_prepare_dynamic_zc_reconfig(ZizhanVpuMult
         }
         st->output_started = 0;
     }
-    for (uint32_t i = 0u; i < ly->raw_slot_cap; ++i) {
+    for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS; ++i) {
         ms->raw_slot_in_fw[i] = 0u;
         ms->raw_slot_requeue_pending[i] = 0u;
+        ms->raw_slot_registered_iova[i] = 0u;
         if (ms->raw_slot_override_sid[i] != 0u &&
-            ms->aborted_zc_count < ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS) {
+            ms->aborted_zc_count < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS) {
             ms->aborted_zc_sids[ms->aborted_zc_count++] = ms->raw_slot_override_sid[i];
         }
         ms->raw_slot_override_iova[i] = 0u;
@@ -1781,19 +1835,24 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_setup_output(ZizhanVpuMultiSession *ms,
             return zizhan_vpu_multi_wait_fail_status(io, wrc);
         }
         st->output_started = 0;
-        for (uint32_t i = 0u; i < ly->raw_slot_cap; ++i) {
+        for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS; ++i) {
             ms->raw_slot_in_fw[i] = 0u;
             ms->raw_slot_requeue_pending[i] = 0u;
+            ms->raw_slot_registered_iova[i] = 0u;
         }
     }
 
     const uint32_t prev_bank = ms->active_bank;
     const uint32_t next_bank = (prev_bank ^ 1u);
     if (had_ipsc) {
+        /* [VPU-05 R2] SM8475 vpu20_4v.mbn vDec_QBuf@0x036a01 ('Release buffer %x addr %x received,
+         * actual releasing is delayed') defers internal BIN/COMV/NON_COMV/LINE release while
+         * PORT_BITSTREAM is paused in FirstIpsc/DynamicIpsc until vDec_Resume_c2@0x035c07
+         * ('Releasing delay internal buffer %x addr %x' on HFI_CMD_RESUME)! Never block waiting
+         * for release_cmd_ack_count < 4 before HFI_CMD_RESUME (which caused the 250 ms idx=0
+         * -12911 timeout); Bank0 <-> Bank1 ping-pong uses disjoint IOVAs, and RESUME detaches
+         * prev_bank before attaching next_bank synchronously before resume_acked! */
         const int had_prev_bank = st->bank_queued[prev_bank];
-        if (had_prev_bank) {
-            st->release_cmd_ack_count = 0;
-        }
         rc = zizhan_vpu_multi_queue_internals(
             io->uc_va, ms, ly, prev_bank, 1 /* release */, io->io_header_id, io->io_packet_id);
         if (rc != ZIZHAN_VPU_DEC_OK) {
@@ -1801,23 +1860,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_setup_output(ZizhanVpuMultiSession *ms,
         }
         if (had_prev_bank) {
             io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
-            for (uint32_t i = 0u; i < io->cmd_poll_limit && st->release_cmd_ack_count < 4; ++i) {
-                if (zizhan_vpu_multi_poll(io, ly, ms) != ZIZHAN_VPU_DEC_OK) {
-                    return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
-                }
-                if (st->release_cmd_ack_count >= 4) {
-                    break;
-                }
-                if (zizhan_vpu_multi_owner_aborted(io)) {
-                    return ZIZHAN_VPU_STATUS_ERR_ABORTED;
-                }
-                if (zizhan_vpu_multi_sleep_aborted(io)) {
-                    return ZIZHAN_VPU_STATUS_ERR_SLEEPING;
-                }
-                io->poll_pause_us(io->pause_ctx, 2000u);
-            }
-            if (st->release_cmd_ack_count < 4) {
-                return ZIZHAN_VPU_STATUS_ERR_TIMEOUT;
+            if (zizhan_vpu_multi_poll(io, ly, ms) != ZIZHAN_VPU_DEC_OK) {
+                return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
             }
         }
     }
@@ -2038,22 +2082,28 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_setup_output(ZizhanVpuMultiSession *ms,
         }
         st->queued_dpb_count = i + 1u;
     }
-    for (uint32_t i = 0u; i < ly->raw_slot_cap; ++i) {
+    st->queued_raw_count = 0u;
+    for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS; ++i) {
         if (ms->raw_slot_override_iova[i] != 0u && raw_sz > ms->raw_slot_override_bytes[i]) {
             /* [P0-4] DynamicIpsc grew resolution past pre-bound ZC surface: retire override to bounce */
             if (ms->raw_slot_override_sid[i] != 0u &&
-                ms->aborted_zc_count < ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS) {
+                ms->aborted_zc_count < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS) {
                 ms->aborted_zc_sids[ms->aborted_zc_count++] = ms->raw_slot_override_sid[i];
             }
+            ms->raw_slot_registered_iova[i] = 0u;
             ms->raw_slot_override_iova[i] = 0u;
             ms->raw_slot_override_bytes[i] = 0u;
             ms->raw_slot_override_sid[i] = 0u;
             ms->zero_copy_mode = 0;
         }
-        if (zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, i) != ZIZHAN_VPU_DEC_OK) {
-            return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
+        if (ms->raw_slot_override_iova[i] != 0u || i < ly->raw_slot_cap) {
+            if (zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, i) != ZIZHAN_VPU_DEC_OK) {
+                return ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
+            }
+            if (ms->raw_slot_in_fw[i] != 0u) {
+                st->queued_raw_count++;
+            }
         }
-        st->queued_raw_count = i + 1u;
     }
 
     if (had_ipsc && st->input_paused) {
@@ -2092,7 +2142,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_pop_ready(ZizhanVpuMultiSession *ms,
         return 0;
     }
     const ZizhanVpuReadyFrame rf = ms->ready_fifo[ms->ready_head];
-    ms->ready_head = (ms->ready_head + 1u) % ZIZHAN_VPU_MULTI_MAX_RAW_SLOTS;
+    ms->ready_head = (ms->ready_head + 1u) % ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS;
     ms->ready_count--;
 
     uint64_t fid = 0ULL;
@@ -2141,7 +2191,8 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_pop_ready(ZizhanVpuMultiSession *ms,
     ms->frames_out++;
     /* [P0-4] When zero_copy_mode == 0 (including mid-stream fallback after retiring an in-flight
      * ZC slot whose override was already cleared), recycle the slot into internal ly->raw[slot]! */
-    if (ms->hfi.output_started && !ms->dynamic_ipsc_pending && ms->zero_copy_mode == 0) {
+    if (ms->hfi.output_started && !ms->dynamic_ipsc_pending &&
+        ms->zero_copy_mode == 0 && rf.slot < ly->raw_slot_cap) {
         if (zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, rf.slot) == ZIZHAN_VPU_DEC_OK) {
             io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
         }
@@ -2168,6 +2219,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_decode_frame(ZizhanVpuMultiSession *ms,
     }
     zizhan_vpu_mem_zero_local(out, sizeof(*out));
     const uint64_t prev_dropped = ms->frames_dropped;
+    uint64_t cur_hw_tag = 0ULL;
 
     if (args->bitstream_bytes > 0u) {
         if (!user_bitstream || !annexb_scratch) {
@@ -2228,6 +2280,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_decode_frame(ZizhanVpuMultiSession *ms,
         }
 
         const uint64_t tag = ms->next_hw_tag++;
+        cur_hw_tag = tag;
         zizhan_vpu_pts_record(ms, tag, args->frame_id, args->pts_us);
         ms->in_slot_busy[chosen_slot] = 1u;
         ms->next_in_slot = (chosen_slot + 1u) % ZIZHAN_VPU_INPUT_SLOT_COUNT;
@@ -2356,8 +2409,10 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_decode_frame(ZizhanVpuMultiSession *ms,
             return zrc;
         }
         if (ms->output_order == ZIZHAN_VPU_ORDER_DECODE &&
-            (ms->frames_dropped > prev_dropped ||
-             (args->bitstream_bytes > 0u && zizhan_vpu_multi_all_frames_accounted(ms)))) {
+            ((cur_hw_tag != 0ULL)
+                 ? (!zizhan_vpu_pts_has_tag(ms, cur_hw_tag) ||
+                    (ms->frames_dropped > prev_dropped && zizhan_vpu_multi_all_frames_accounted(ms)))
+                 : (ms->frames_dropped > prev_dropped))) {
             out->out_flags |= ZIZHAN_VPU_OUT_FLAG_DROPPED;
             out->status = ZIZHAN_VPU_STATUS_NEED_MORE;
             return ZIZHAN_VPU_STATUS_NEED_MORE;
@@ -2589,9 +2644,10 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_flush(ZizhanVpuMultiSession *ms,
         for (uint32_t i = 0u; i < ZIZHAN_VPU_INPUT_SLOT_COUNT; ++i) {
             ms->in_slot_busy[i] = 0u;
         }
-        for (uint32_t i = 0u; i < ly->raw_slot_cap; ++i) {
+        for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS; ++i) {
             ms->raw_slot_in_fw[i] = 0u;
             ms->raw_slot_requeue_pending[i] = 0u;
+            ms->raw_slot_registered_iova[i] = 0u;
         }
         for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_PTS_RING_SIZE; ++i) {
             ms->pts_ring[i].valid = 0;
@@ -2657,8 +2713,10 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_flush(ZizhanVpuMultiSession *ms,
                     ZIZHAN_HFI_PORT_RAW, ZIZHAN_HFI_BUFFER_DPB,
                     i, ly->dpb[i].iova, dpb_sz, 0u, 0u, 0ULL, 0);
             }
-            for (uint32_t i = 0u; i < ly->raw_slot_cap; ++i) {
-                (void)zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, i);
+            for (uint32_t i = 0u; i < ZIZHAN_VPU_MULTI_MAX_ZC_SLOTS; ++i) {
+                if (ms->raw_slot_override_iova[i] != 0u || i < ly->raw_slot_cap) {
+                    (void)zizhan_vpu_multi_requeue_raw_slot(io, ly, decode_va, ms, i);
+                }
             }
             io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
         }

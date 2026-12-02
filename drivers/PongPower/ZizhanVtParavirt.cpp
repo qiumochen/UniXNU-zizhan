@@ -146,6 +146,7 @@ struct VtKernelSession {
     bool bounceMode = false;
     bool hasSavedFormat = false;
     bool needReopenAfterSleep = false;
+    bool loggedFrameErr = false;
     uint32_t sleepPreempted = 0u;
     uint32_t stoppingFlag = 0u;
 
@@ -413,15 +414,20 @@ public:
         if (!s || !s->client || s->vpuSessionId == 0u) {
             return;
         }
-        const uint32_t n = zizhan_vpu_kern_pop_aborted_zc_sids(
-            s, s->vpuSessionId, s->workerAbortedSids, ZIZHAN_VTPV_MAX_HELD_SURFACES);
         uint32_t packCount = 0u;
-        for (uint32_t i = 0u; i < n; ++i) {
-            if (zizhan_vtpv_held_pop_hw_sid(
-                    &s->heldPool,
-                    s->workerAbortedSids[i],
-                    s->workerUuidPack + packCount * ZIZHAN_VTPV_UUID_BYTES)) {
-                ++packCount;
+        for (uint32_t iter = 0u; iter < 8u; ++iter) {
+            const uint32_t n = zizhan_vpu_kern_pop_aborted_zc_sids(
+                s, s->vpuSessionId, s->workerAbortedSids, ZIZHAN_VTPV_MAX_HELD_SURFACES);
+            if (n == 0u) {
+                break;
+            }
+            for (uint32_t i = 0u; i < n && packCount < ZIZHAN_VTPV_MAX_HELD_SURFACES; ++i) {
+                if (zizhan_vtpv_held_pop_hw_sid(
+                        &s->heldPool,
+                        s->workerAbortedSids[i],
+                        s->workerUuidPack + packCount * ZIZHAN_VTPV_UUID_BYTES)) {
+                    ++packCount;
+                }
             }
         }
         if (packCount > 0u) {
@@ -797,6 +803,7 @@ public:
                 s->started = false;
             }
             zizhan_vpu_mem_zero_local(s->frameMeta, sizeof(s->frameMeta));
+            s->loggedFrameErr = false;
 
             /* [P1-3] Cache format + extradata before open so WillSleep preemption can hot-reopen */
             s->savedFormat = fd;
@@ -836,6 +843,21 @@ public:
         }
     }
 
+    static void logDfrmFailOnce(VtKernelSession *s,
+                                uint32_t step,
+                                uint64_t tag,
+                                int64_t guestFrm,
+                                int32_t vtErr,
+                                int vrc) {
+        if (!s || s->loggedFrameErr || vtErr == ZIZHAN_VTPV_ERR_OK) {
+            return;
+        }
+        s->loggedFrameErr = true;
+        IOLog("ZIZHAN_VPU_VT: dfrm FAIL sess=%u step=%u tag=%llu frm=%lld vt_err=%d vrc=%d\n",
+              s->vpuSessionId, step, static_cast<unsigned long long>(tag),
+              static_cast<long long>(guestFrm), static_cast<int>(vtErr), vrc);
+    }
+
     static void handleWorkerDfrm(VtKernelSession *s, VtWorkItem *it, const ZizhanVtPvMessage *msg) {
         int64_t guestFrm = 0LL;
         uint32_t dfl = 0u;
@@ -851,6 +873,8 @@ public:
         }
 
         int32_t vtErr = ZIZHAN_VTPV_ERR_OK;
+        uint32_t errStep = 1u;
+        int errVrc = 0;
         if (!s->started || s->invalidated ||
             (s->vpuSessionId == 0u && !s->needReopenAfterSleep)) {
             vtErr = ZIZHAN_VTPV_ERR_INVALID_SESSION;
@@ -867,6 +891,7 @@ public:
         if (vtErr == ZIZHAN_VTPV_ERR_OK && sbuf.has_fdsc != 0) {
             if (s->hasSavedFormat && sbuf.fdsc.abi_codec != s->savedFormat.abi_codec) {
                 vtErr = ZIZHAN_VTPV_ERR_UNSUPPORTED_FORMAT;
+                errStep = 2u;
             } else {
                 fdscResChanged =
                     s->hasSavedFormat &&
@@ -903,6 +928,8 @@ public:
                             s->savedExtradata, s->savedFormat.extradata_bytes);
                         if (urc != ZIZHAN_VPU_STATUS_OK) {
                             vtErr = vpuStatusToVtErr(urc);
+                            errStep = 2u;
+                            errVrc = urc;
                         }
                     }
                 }
@@ -919,6 +946,8 @@ public:
                 &s->savedNalProbe, sbuf.sample_ptr, sbuf.sample_bytes);
             if (syncRc < 0) {
                 vtErr = ZIZHAN_VTPV_ERR_BAD_DATA;
+                errStep = 3u;
+                errVrc = syncRc;
             } else if (syncRc == 0) {
                 emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, ZIZHAN_VTPV_ERR_OK, it);
                 return;
@@ -931,11 +960,14 @@ public:
                 }
                 if (rrc != ZIZHAN_VPU_STATUS_OK) {
                     vtErr = vpuStatusToVtErr(rrc);
+                    errStep = 3u;
+                    errVrc = rrc;
                 }
             }
         }
 
         if (vtErr != ZIZHAN_VTPV_ERR_OK) {
+            logDfrmFailOnce(s, errStep, 0ULL, guestFrm, vtErr, errVrc);
             emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, vtErr, it);
             return;
         }
@@ -1003,7 +1035,10 @@ public:
                 if (decOut.out_frame_id == tag) {
                     it->syncReplyPending = false;
                 }
-                (void)emitDecodedOutput(s, &decOut);
+                const int erc = emitDecodedOutput(s, &decOut);
+                if (erc != ZIZHAN_VTPV_ERR_OK && erc != -1) {
+                    logDfrmFailOnce(s, 5u, decOut.out_frame_id, guestFrm, erc, 0);
+                }
                 continue;
             }
 
@@ -1061,6 +1096,7 @@ public:
                 return;
             }
             const int32_t ferr = vpuStatusToVtErr(vrc);
+            logDfrmFailOnce(s, 4u, tag, guestFrm, ferr, vrc);
             emitDroppedFrameToGuest(s, guestFrm, dfl, msg->request_id, ferr, it);
             return;
         }
@@ -1090,7 +1126,10 @@ public:
             if (decOut.out_frame_id == tag) {
                 it->syncReplyPending = false; /* emitDecodedOutput guarantees sync dfrm reply */
             }
-            (void)emitDecodedOutput(s, &decOut);
+            const int erc = emitDecodedOutput(s, &decOut);
+            if (erc != ZIZHAN_VTPV_ERR_OK && erc != -1) {
+                logDfrmFailOnce(s, 5u, decOut.out_frame_id, guestFrm, erc, 0);
+            }
             replenishZeroCopySurfaces(s);
         } else if ((decOut.out_flags & ZIZHAN_VPU_OUT_FLAG_DROPPED) != 0u) {
             /* [P1-1] Firmware dropped this AU under DECODE_ORDER (NO_OUTPUT / corrupt): retire tag

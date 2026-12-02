@@ -79,19 +79,19 @@ enum : uint32_t {
  * pill can never be drawn in one place and hit-tested in another. Vertical stack, top to bottom:
  *   status strip (clear 128..192) | rule 217..219 | viewport 220..2136 | rule 2138..2140 |
  *   5-pill bar drawn 2212..2268, touch band 2180..2300 | bottom safe area (rounded corners). */
-enum : uint32_t {
-  kFullStatusY = 136,
-  kFullStatusClearY0 = 128,
-  kFullStatusClearH = 64,
-  kFullTopRuleY = 217,
-  kFullBottomRuleY = 2138,
-  kFullRuleH = 2,
-  kFullPillY = 2212,
-  kFullPillH = 56,
-  kFullPillCount = 5,
-  kCornerSafeX = 32,   /* keep pills clear of the panel's rounded corner / curved edge */
-  kCornerSafeBottom = 180,
-};
+/* constexpr values, not another anonymous enum: GCC -Wenum-compare rejects comparing two
+ * different anonymous enums, and these are checked against kPanelH/kFullY0 below. */
+static constexpr uint32_t kFullStatusY = 136;
+static constexpr uint32_t kFullStatusClearY0 = 128;
+static constexpr uint32_t kFullStatusClearH = 64;
+static constexpr uint32_t kFullTopRuleY = 217;
+static constexpr uint32_t kFullBottomRuleY = 2138;
+static constexpr uint32_t kFullRuleH = 2;
+static constexpr uint32_t kFullPillY = 2212;
+static constexpr uint32_t kFullPillH = 56;
+static constexpr uint32_t kFullPillCount = 5;
+static constexpr uint32_t kCornerSafeX = 32;      /* keep pills clear of the rounded corner / curved edge */
+static constexpr uint32_t kCornerSafeBottom = 180;
 
 struct PillSpan {
   uint16_t x0;  /* inclusive */
@@ -120,16 +120,16 @@ inline constexpr bool full_layout_valid() {
   if (kFullStatusClearY0 + kFullStatusClearH > kFullTopRuleY) {
     return false;
   }
-  if (kFullTopRuleY + kFullRuleH > kFullY0 || kFullY0 + kFullH > kFullBottomRuleY) {
+  if (kFullTopRuleY + kFullRuleH > uint32_t(kFullY0) || uint32_t(kFullY0) + uint32_t(kFullH) > kFullBottomRuleY) {
     return false;
   }
-  if (kFullBottomRuleY + kFullRuleH > kFullBarY0 || kFullBarY0 > kFullPillY ||
-      kFullPillY + kFullPillH > kFullBarY1 || kFullBarY1 + kCornerSafeBottom > kPanelH) {
+  if (kFullBottomRuleY + kFullRuleH > uint32_t(kFullBarY0) || uint32_t(kFullBarY0) > kFullPillY ||
+      kFullPillY + kFullPillH > uint32_t(kFullBarY1) || uint32_t(kFullBarY1) + kCornerSafeBottom > uint32_t(kPanelH)) {
     return false;
   }
   for (uint32_t i = 0; i < kFullPillCount; ++i) {
     const PillSpan &p = kFullPills[i];
-    if (p.x0 >= p.x1 || p.x0 < kCornerSafeX || p.x1 + kCornerSafeX > kPanelW) {
+    if (p.x0 >= p.x1 || uint32_t(p.x0) < kCornerSafeX || uint32_t(p.x1) + kCornerSafeX > uint32_t(kPanelW)) {
       return false;
     }
     if (i > 0u && kFullPills[i - 1u].x1 >= p.x0) {
@@ -142,7 +142,7 @@ static_assert(full_layout_valid(), "1:1-full cover layout overlaps or leaves the
 
 inline BarAction full_pill_at(uint32_t px) {
   for (const PillSpan &p : kFullPills) {
-    if (px >= p.x0 && px <= p.x1) {
+    if (px >= uint32_t(p.x0) && px <= uint32_t(p.x1)) {
       return p.action;
     }
   }

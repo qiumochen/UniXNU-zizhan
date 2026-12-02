@@ -42,23 +42,23 @@ static void test_layout_table() {
   uint32_t covered = 0;
   for (uint32_t i = 0; i < kFullPillCount; ++i) {
     const PillSpan &p = kFullPills[i];
-    CHECK(p.x0 >= kCornerSafeX && p.x1 + kCornerSafeX <= kPanelW);
-    CHECK(p.x1 - p.x0 >= 180u);  // >= ~11 mm finger target on the 418 ppi cover panel
-    covered += p.x1 - p.x0;
+    CHECK(uint32_t(p.x0) >= kCornerSafeX && uint32_t(p.x1) + kCornerSafeX <= uint32_t(kPanelW));
+    CHECK(uint32_t(p.x1) - uint32_t(p.x0) >= 180u);  // >= ~11 mm finger target on the 418 ppi cover panel
+    covered += uint32_t(p.x1) - uint32_t(p.x0);
     if (i > 0u) {
       CHECK(kFullPills[i - 1u].x1 < p.x0);
     }
   }
   CHECK(covered >= (kPanelW * 80u) / 100u);
   // Symmetric margins: the bar is horizontally centred on the panel.
-  CHECK(kFullPills[0].x0 + kFullPills[kFullPillCount - 1u].x1 == kPanelW);
+  CHECK(uint32_t(kFullPills[0].x0) + uint32_t(kFullPills[kFullPillCount - 1u].x1) == uint32_t(kPanelW));
   // Order of actions is part of the user-visible contract.
   CHECK(kFullPills[0].action == BarAction::VolDown);
   CHECK(kFullPills[1].action == BarAction::Home);
   CHECK(kFullPills[2].action == BarAction::ZoomToggle);
   CHECK(kFullPills[3].action == BarAction::ClockLock);
   CHECK(kFullPills[4].action == BarAction::VolUp);
-  CHECK(pill_center_x(kFullPills[2]) == kPanelW / 2u);
+  CHECK(pill_center_x(kFullPills[2]) == uint32_t(kPanelW) / 2u);
 }
 
 static void test_hit_test_matches_table() {

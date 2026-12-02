@@ -15,6 +15,7 @@ Paths in the notes refer to the author's workspace:
 
 ## 最新交接
 
+- [2026-12-03 日用收敛候选终验 `daily-polish-1203`](2026-12-03-daily-polish-1203.md)：`430385d3` 双配置编译、64G 根卷刷新为 `daily-polish-v37-64g`、全静音真机实测 `PASS`（GPU 池 1024 MiB、Stages 1..11、深睡 219.6 s、8/8 红线 0）；在场镜像 `next-daily-polish-attended-1203` 仅离线打包。
 - [2026-12-02 日用修补包 A](2026-12-02-daily-fix-pack-a.md)：F-01 / F-03a 核验与补测；F-03b（Safari 视频改用 Default 路由共享）；F-06（VoiceChat 改用 Default 会话并先布防听筒）；HAL 客户端诊断。主机验证，待在场。
 - [2026-11-17 UI-STATUS-03 电池右上工作UI](2026-11-17-ui-status-03.md)：无诊断917B UI-only包、wholeOS读回、Home+电池设置页135×120全宽采样；当前安装statusbar-work-v1，weather回退保留。
 - [2026-11-17 音频单图实机 A/B](2026-11-17-audio-graph-device.md)：MFC/SAL/TDM + WR_SHMEM→MFC 双图生命周期、真实MAP、4×480零数据V2DONE；AMP/BST/TX保持关闭。

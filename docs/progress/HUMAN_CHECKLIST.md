@@ -1,17 +1,29 @@
 # 待人工验证清单
 
-## 2026-12-02 深夜：日用修补包 A（F-01 / F-03a / F-03b / F-06）在场复验
+## 2026-12-03：日用收敛候选在场验收（主验收镜像 `next-daily-polish-attended-1203`）
 
-先把本分支的用户态（`libpong-ui18`、`ZizhanAudio.driver`、兼容套件、`init` 注入名单）和 `9fa837c` 的 GPU 窗口内核一起打包，再在场复验。细则见 [修补包 A 记录](2026-12-02-daily-fix-pack-a.md#待用户在场验收加入-human_checklist)：
-1. 控制中心拖动亮度、反复开合 10 次，SpringBoard 不重启（F-01）；Safari 刷 B 站 5 分钟以上，不闪黑（F-03a）。
-2. Safari 播 B 站视频**有声**，音量键有效（F-03b）；klog 中出现 `ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU … route_policy=1->0` 和 `StartIO result=0`。
-3. 冷启兼容套件后**第一次**点“顶部听筒试音”就从听筒出声；再点双扬，恢复立体声（F-06）。
-4. 如果第 2 或第 3 项仍然无声，分别用 `zizhan_longform_route=1`、`zizhan_voicechat_native=1` 做 A/B 对照，并保留 klog。
-5. 如果 Safari 有声视频导致 `com.apple.WebKit.GPU` 崩溃或被沙盒拒绝，用 `zizhan_webkit_gpu_inject=0` 让它不再加载 UI 库（见 [12-03 Gate A 修复](2026-12-03-gate-a-fixes.md)）。Wi-Fi 入网后 DHCP 变慢或不上线时，用 `zizhan_wifi_notify_legacy=1` 对照旧的通知顺序，并保留 `wifi-net: dhcp link#` 日志。
+- **镜像位置**：`$ZIZHAN_SRC/out/next-daily-polish-attended-1203/pong-xnu-initial.img`（`1b85d3401b9f…`，GPU 核 `a2bdbd019815…`，源码 `430385d3`）。它挂载机内已刷新的 `daily-polish-v37-64g` 64 GiB 根卷，有声/马达/外屏/三摄/debugd 打开，`pong_autoreset=1800`（30 分钟自动回 fastboot），长按电源键 3 秒随时回 fastboot。同核静音镜像已通过无人值守轮次 `daily-polish-1203`（见 [12-03 记录](2026-12-03-daily-polish-1203.md)）。
+- **在场一键临时启动（零分区写入，只在用户在场时执行）**：
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-daily-polish-attended-1203/pong-xnu-initial.img" \
+    next-daily-polish-attended-1203 1950
+  ```
+- **先做一步**：手机里已安装的「兼容套件验证」是旧版。进系统后用「IPA 安装器」从 `/pong/ipas/ZizhanCompatSuite-16k.ipa` 重装，第 3 项才是新版行为。
+- **验收要点**（细则见 [修补包 A 记录](2026-12-02-daily-fix-pack-a.md#待用户在场验收加入-human_checklist)、[修补包 B 记录](2026-12-02-fix-cam-outer-wifi.md)）：
+  1. 控制中心拖动亮度、反复开合 10 次，SpringBoard 不重启（F-01）；Safari 刷 B 站 5 分钟以上，不闪黑（F-03a）。
+  2. Safari 播 B 站视频**有声**，音量键有效（F-03b）；klog 中出现 `ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU … route_policy=1->0` 和 `StartIO result=0`。
+  3. 冷启兼容套件后**第一次**点“顶部听筒试音”就从听筒出声；再点双扬，恢复立体声（F-06）。
+  4. 合盖看外屏：主屏 Dock 和小组件完整显示、比例正确（F-02）；打开相机看主摄颜色与清晰度，klog 有 `IMX766 DIAG class=`（F-05）。
+  5. 如果第 2 或第 3 项仍然无声，分别用 `zizhan_longform_route=1`、`zizhan_voicechat_native=1` 做 A/B 对照，并保留 klog。
+  6. 如果 Safari 有声视频导致 `com.apple.WebKit.GPU` 崩溃或被沙盒拒绝，用 `zizhan_webkit_gpu_inject=0` 让它不再加载 UI 库（见 [12-03 Gate A 修复](2026-12-03-gate-a-fixes.md)）。Wi-Fi 入网后 DHCP 变慢或不上线时，用 `zizhan_wifi_notify_legacy=1` 对照旧的通知顺序，并保留 `wifi-net: dhcp link#` 日志。
+  7. 一并完成 `OUTER-04`/`05` 外屏合盖交互、`CAM-04` 三摄成像、`M1` 双扬/听筒/马达主观签收与 1080p 硬解播放体感（检查细则同下方 12-01 与 11-28 清单）。
+- **回退**：根卷回到上一版用 `os-trial-edit.py --reinstall vpu05-v36-64g`（需手机在 Android、无轮次运行）；旧在场镜像 `out/next-defaulton-attended-1202` 保留，但它挂的是同一个根卷。
 
 ## 2026-12-01 晚间：`VPU-04` 1080p 硬解在场体验与 `m3-hardened-build-1201`（`direct=0`）两步零写入 RAM 预演
 
-### 1. 新版全功能在场体验镜像（`VPU-04` 1080p 硬解 + `XNU 0050` + 有声双扬/听筒/触感 + 外屏/三摄）
+### 1. 旧版在场体验镜像（已由上方 12-03 镜像取代；机内根卷现为 `daily-polish-v37-64g`，下列根卷描述仅为历史）
 - **镜像位置**：`$ZIZHAN_SRC/out/next-vpu04-isphysmem-attended-1201/pong-xnu-initial.img`（挂载机内已激活 `vpu04-v35-64g` 64 GiB 根卷，`pong_autoreset=1800` 30 分钟看门狗自动回退，长按电源键 3 秒随时退回 `fastboot`）。
 - **在场一键临时启动（零分区写入）**：
   ```bash

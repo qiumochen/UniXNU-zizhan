@@ -33,6 +33,7 @@ from wifi_service_stage import (
     stage_service as stage_wifi_service,
 )
 from service_policy18 import resolve as resolve_service_policy, validate as validate_service_policy, identity as service_policy_identity
+import zizhan_jetsam18
 
 VERIFY_IMAGES = False
 BUILD_PLAN_FORMAT = 'pong-userland-22H374-v1'
@@ -536,6 +537,17 @@ def jobs(root, cryptex, overlay, out, app_cryptex=None, service_policy=None):
     dest.mkdir(parents=True, exist_ok=True)
     for old in dest.glob('*.plist'): old.unlink()
     records, resources, selected = [], [], set()
+    # Launch angels are loaded from LaunchDaemons below, so launchd applies Daemon Jetsam policy
+    # to them (12-02: MediaRemoteUI and InputUI killed at the Daemon Global 6 MB). Their labels
+    # get their own Angel policy mirrored into the Daemon section (zizhan_jetsam18.apply).
+    angel_labels = set()
+    for f in sorted((root / 'System/Library/LaunchAngels').glob('*.plist')):
+        try:
+            angel = plistlib.loads(f.read_bytes().lstrip())
+        except Exception:
+            continue
+        if isinstance(angel, dict):
+            angel_labels.add(angel.get('Label', f.stem))
     for folder in ('LaunchDaemons', 'LaunchAngels'):
         for f in sorted((root / 'System/Library' / folder).glob('*.plist')):
             job = plistlib.loads(f.read_bytes().lstrip())
@@ -552,6 +564,7 @@ def jobs(root, cryptex, overlay, out, app_cryptex=None, service_policy=None):
                 if isinstance(override, dict):
                     override.setdefault('com.apple.sleepd', dict(WIFI_SERVICE_JETSAM_OVERRIDE))
                     override.setdefault('org.unixnu.zizhan.wifi-service', dict(WIFI_SERVICE_JETSAM_OVERRIDE))
+                zizhan_jetsam18.apply(job, angel_labels)
                 put_plist(dest / f.name, job)
                 resources.append(f.relative_to(root).as_posix())
                 continue
@@ -1497,6 +1510,7 @@ def sync_refreshed_launchdaemons(target, cache_target, overlay_daemons, overlay_
             ov.setdefault('org.unixnu.zizhan.wifi-service', dict(WIFI_SERVICE_JETSAM_OVERRIDE))
             for k, v in preserved_jetsam.items():
                 ov[k] = dict(v)
+        zizhan_jetsam18.apply(jp)
         put_plist(jp_file, jp)
         if set_root_owner:
             os.chown(jp_file, 0, 0)

@@ -9,6 +9,7 @@
 #include "submit/NativeAdrenoIrq.h"
 #include "submit/NativeAdrenoPwrup.h"
 #include "submit/AdrenoPM4.h"
+#include "submit/ZizhanGpuWindows.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -458,8 +459,13 @@ IOReturn PongAdrenoCpPrepare(const PongCpOps *ops)
      * zizhan (12 GiB, UX-03): a full 256 MiB pool sends BOs to scattered 4 KiB spans whose BoAlloc/BoFree took 40-77 ms
      * during app-exit animations, so up to 1024 MiB may be asked for; the halving keeps a smaller pool if that fails. */
     unsigned pool=256;PE_parse_boot_argn("pong_gpu_pool_mib",&pool,sizeof(pool));
+    /* zizhan F-03a (12-02 attended): Safari/bilibili kept the 768 MiB pool at 755 MiB in use and sent
+     * BoAlloc to scattered spans (20k-52k spans, 44 ms max). The packager now asks for 1024 MiB (the
+     * 11-20 pool-1024 run reserved it at 9728 MiB). A failed contiguous request first steps down
+     * 128 MiB at a time to 512 MiB (zizhan_gpu_pool_next), so a miss at 1024 cannot fall to 512 when
+     * 896 or 768 is still available; only then the old halving to 16 MiB. */
     if(pool>1024)pool=1024;
-    for(unsigned mib=pool;mib>=16;mib>>=1)
+    for(unsigned mib=pool;mib>=16;mib=zizhan_gpu_pool_next(mib))
         if(!NativeAdrenoMemory::reservePool(gpu->output_bits,size_t(mib)<<20))break;
     if(NativeAdrenoMemory::poolBytes()) {
         const auto status=NativeAdrenoMemory::writeCombinePool();

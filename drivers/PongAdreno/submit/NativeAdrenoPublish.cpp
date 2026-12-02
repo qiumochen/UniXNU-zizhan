@@ -20,6 +20,7 @@
 #include <string.h>
 #include <kern/thread.h>
 #include "NativeAdrenoUserClient.h"
+#include "ZizhanGpuWindows.h"
 #include "../PongAdrenoScanout.h"
 extern "C" const NativeAdrenoStatus *pong_adreno_native_status(void);
 extern "C" bool pong_adreno_native_healthy(void);
@@ -110,19 +111,11 @@ volatile uint32_t native_adreno_mount_fail[4];
 struct NativeAdrenoAskerRecord {char name[20]; uint32_t reads;};
 struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
 }
-/* Preserve the working 32-bit client layout. backboardd needs its 1 GiB
- * window for the compositor; the other processes keep their original
- * disjoint windows above the boot firmware/CP reservation. */
-static const struct {uint64_t start,bytes;} kClientWindows[NativeAdrenoMaxClients]={
-    {0x20000000ull,0x40000000ull},{0x60000000ull,0x0AAA9000ull},
-    {0x6AAA9000ull,0x0AAA9000ull},{0x75552000ull,0x0AAA9000ull},
-    {0x80000000ull,0x10000000ull},{0x90000000ull,0x10000000ull},
-    {0xA0000000ull,0x10000000ull},{0xB0000000ull,0x10000000ull},
-    {0xC0000000ull,0x08000000ull},{0xC8000000ull,0x08000000ull},
-    {0xD0000000ull,0x08000000ull},{0xD8000000ull,0x08000000ull},
-    {0xE0000000ull,0x08000000ull},{0xE8000000ull,0x08000000ull},
-    {0xF0000000ull,0x08000000ull},{0xF8000000ull,0x08000000ull}};
-static_assert(sizeof(kClientWindows)/sizeof(kClientWindows[0])==NativeAdrenoMaxClients);
+/* The same 32-bit client address space as before, above the boot firmware/CP reservation, with the
+ * zizhan F-01/F-03a split (ZizhanGpuWindows.h): backboardd 768 MiB (peak 367 recorded), WebKit's GPU
+ * process 512 MiB, SBRendererService 384 MiB, one 256 MiB, three ~170 MiB and nine 128 MiB windows. */
+static const zizhan_gpu_windows::Window (&kClientWindows)[NativeAdrenoMaxClients]=zizhan_gpu_windows::kWindows;
+static_assert(zizhan_gpu_windows::kSlots==NativeAdrenoMaxClients);
 
 namespace {
 void shiftName(char names[3][17]) {
@@ -281,20 +274,11 @@ bool AGXDeviceUserClient::mount(bool kernel)
     unsigned slot=NativeAdrenoMaxClients;
     if(kernel)slot=g.kernel_client?NativeAdrenoMaxClients:0;
     else {
-        if(!strncmp(name_,"backboardd",sizeof name_) && !g.slots[0])slot=0;
-        /* The 256 MiB windows (slots 4-7) go to WebKit's GPU process first: in a 128/170 MiB window Safari's page
-         * textures failed with OutOfMemory(Device) (user-ipad-1, a black baidu.com). Everyone else takes slots 1-3 and
-         * 8-15 first and the 256 MiB ones last. */
-        const bool web=!strncmp(name_,"com.apple.WebKit",16);
-        static const uint8_t kOther[]={1,2,3,8,9,10,11,12,13,14,15,4,5,6,7};
-        static const uint8_t kWeb[]={4,5,6,7,1,2,3,8,9,10,11,12,13,14,15};
-        static_assert(sizeof kOther==NativeAdrenoMaxClients-1 && sizeof kWeb==NativeAdrenoMaxClients-1);
-        const uint8_t *order=web?kWeb:kOther;
-        for(unsigned i=0;slot==NativeAdrenoMaxClients && i<NativeAdrenoMaxClients-1;++i) {
-            if(!g.slots[order[i]]) {
-                slot=order[i];
-            }
-        }
+        /* zizhan F-01/F-03a (ZizhanGpuWindows.h): WebKit's GPU process searches the 512/384/256 MiB windows
+         * first (a 256 MiB window peaked at 254 MiB, then OutOfMemory(Device) and a Metal pipeline abort: the
+         * Safari black flash), SBRendererService the 384 MiB one (Control Center blur: 126 of 128 MiB, imports
+         * refused). Everyone else takes the ~170 and 128 MiB windows first and the large ones last. */
+        slot=zizhan_gpu_windows::pick(name_,g.slots);
     }
     const IOReturn opened=slot<NativeAdrenoMaxClients?core->open(NativeAdrenoAbiVersion,g.vm,g.submit,g.ring,g.input_bits,g.output_bits):kIOReturnNoSpace;
     if(opened!=kIOReturnSuccess) {native_adreno_mount_fail[0]=slot<NativeAdrenoMaxClients?2:1;native_adreno_mount_fail[1]=uint32_t(opened);native_adreno_mount_fail[2]=slot;native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;}

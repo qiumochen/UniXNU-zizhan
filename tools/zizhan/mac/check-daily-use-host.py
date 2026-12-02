@@ -27,6 +27,10 @@ def main():
         "tz-wake-sync.py",
         "photos-proc-match.py",
         "zizhan-battery-policy.py",
+        # Daily fix pack A (F-01 / F-03a / F-03b / F-06, 12-02 attended).
+        "zizhan-gpu-windows.py",
+        "zizhan-jetsam-render.py",
+        "zizhan-audio-session18.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

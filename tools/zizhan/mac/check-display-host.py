@@ -38,6 +38,8 @@ def main():
                         "-I", str(ROOT / "drivers/PongAdreno"),
                         str(ROOT / "tools/zizhan/tests/cover-seqlock.c"), "-o", str(seqlock)], check=True)
         subprocess.run([str(seqlock)], check=True, timeout=15)
+    # F-01 / F-03a: per-client GPU IOVA windows and BO-pool fallback (drivers/PongAdreno/submit/ZizhanGpuWindows.h).
+    subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/zizhan-gpu-windows.py")], check=True, timeout=120)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,13 @@
 # 待人工验证清单
 
+## 2026-12-02 深夜：日用修补包 A（F-01 / F-03a / F-03b / F-06）在场复验
+
+先把本分支的用户态（`libpong-ui18`、`ZizhanAudio.driver`、兼容套件、`init` 注入名单）和 `9fa837c` 的 GPU 窗口内核一起打包，再在场复验。细则见 [修补包 A 记录](2026-12-02-daily-fix-pack-a.md#待用户在场验收加入-human_checklist)：
+1. 控制中心拖动亮度、反复开合 10 次，SpringBoard 不重启（F-01）；Safari 刷 B 站 5 分钟以上，不闪黑（F-03a）。
+2. Safari 播 B 站视频**有声**，音量键有效（F-03b）；klog 中出现 `ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU … route_policy=1->0` 和 `StartIO result=0`。
+3. 冷启兼容套件后**第一次**点“顶部听筒试音”就从听筒出声；再点双扬，恢复立体声（F-06）。
+4. 如果第 2 或第 3 项仍然无声，分别用 `zizhan_longform_route=1`、`zizhan_voicechat_native=1` 做 A/B 对照，并保留 klog。
+
 ## 2026-12-01 晚间：`VPU-04` 1080p 硬解在场体验与 `m3-hardened-build-1201`（`direct=0`）两步零写入 RAM 预演
 
 ### 1. 新版全功能在场体验镜像（`VPU-04` 1080p 硬解 + `XNU 0050` + 有声双扬/听筒/触感 + 外屏/三摄）

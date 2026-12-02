@@ -15,6 +15,7 @@ Paths in the notes refer to the author's workspace:
 
 ## 最新交接
 
+- [2026-12-02 日用修补包 A](2026-12-02-daily-fix-pack-a.md)：F-01 / F-03a 核验与补测；F-03b（Safari 视频改用 Default 路由共享）；F-06（VoiceChat 改用 Default 会话并先布防听筒）；HAL 客户端诊断。主机验证，待在场。
 - [2026-11-17 UI-STATUS-03 电池右上工作UI](2026-11-17-ui-status-03.md)：无诊断917B UI-only包、wholeOS读回、Home+电池设置页135×120全宽采样；当前安装statusbar-work-v1，weather回退保留。
 - [2026-11-17 音频单图实机 A/B](2026-11-17-audio-graph-device.md)：MFC/SAL/TDM + WR_SHMEM→MFC 双图生命周期、真实MAP、4×480零数据V2DONE；AMP/BST/TX保持关闭。
 - [2026-11-17 音频有限运行时入口实机](2026-11-17-audio-runtime-device.md)：mode38 控制页生产者水位、Ready门控、欠载拒填、4×480 ring批次V2DONE、stop排空与清理；未接HAL/未出声。

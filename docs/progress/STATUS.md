@@ -41,6 +41,7 @@
 
 ## 近期分日记录索引
 
+- **2026-12-02 深夜（日用修补包 A，分支 `wip/2026-12-02-fix-gpu-pool-safari-audio`，`HOST_VERIFIED` / 待在场）**：在 `9fa837c` 的 GPU 窗口、BO 池 1024 MiB 和 Jetsam 修复（F-01 / F-03a）之上，接入之前没进 CI 的两个测试并补齐 `porting.toml`。F-03b：WebKit 有声视频使用 LongFormAudio 路由共享，在本移植上拿不到可启动的路由，改为 Default；钩子只装在 `com.apple.WebKit.GPU`，可用 `zizhan_longform_route=1` 回退。F-06：VoiceChat 改用 Default 会话，并先由内核布防听筒；兼容套件显式激活会话并记录每一步状态，可用 `zizhan_voicechat_native=1` 回退。HAL 增加客户端和被拒属性的诊断日志 → [12-02 修补包 A](2026-12-02-daily-fix-pack-a.md)。
 - **2026-12-02 晚间（`Default-ON` `VPU-05` + `U-04 Tier 1` 零附加参数真机实测 `defaulton-vpu05-tier1-1202` `PASS`）**：不设 `ZIZHAN_MEM_PROFILE`、不传 `zizhan_vpu_*`（`chosen-bootargs` 缩短 `37 B`），实测默认 `5 banks / 9,983.94 MiB`、`SpringBoard 6 s`、`VPU-05` Stages 1..11 `zc_frames=169`、深睡 `221,606 ms`、`8/8` 红线 = `0`，离线备好 `out/next-defaulton-attended-1202` → [12-02 VPU-05](../research/2026-12-02-vpu05-bframe-dynres-design.md)、[12-01 Tier 2](../research/2026-12-01-u04-tier2-reclaim.md)。
 - **2026-12-02 下午（`main` 晋升 `2d7be2d0`：Gate B 6.0 `gateb6-combined-1202` 五合一终验 `PASS`）**：合拢 Phase 4 六分支并完成同槽 HFI 热重配与 `ZizhanSleep` 空闲计时修复，`SpringBoard 6 s`、`VPU-05` Stages 1..11 `zc_frames=171`、深睡 `227,638 ms` → [12-02 PERF](../research/2026-12-02-perf01-audit-plan.md)。
 - **2026-11-28 至 12-01 晚间**：Gate B 5.0（`c9553c23`：`XNU 0050 + VPU-04`）、`VPU-01..03b`、`OUTER-04`/`05` & `CAM-04` & `DBG-01`、`<1 W` 深睡、`64 GiB` 根卷 → [11-30 VPU-03b](../research/2026-11-30-vpu03-videotoolbox-bridge.md)、[11-29 VPU-01](../research/2026-11-29-upstream-delta-and-vpu01.md)。

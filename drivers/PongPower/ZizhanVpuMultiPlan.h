@@ -1114,6 +1114,36 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_dispatch_msg_queue(
     return first_sys_err;
 }
 
+/* Shared Iris2 WRAPPER_INTR_STATUS handler for GIC INTID 206 ISR, Step 8 SYS_INIT & session polls:
+ *   - Writes 1u to CPU_CS_A2HSOFTINTCLR iff BIT(2) (A2H) is asserted;
+ *   - Treats ONLY BIT(3) (A2HWD) as a hardware watchdog fault (0x05000001), masking BIT(3) and
+ *     ~0xCu at WRAPPER_INTR_MASK to suppress level-triggered IRQ storms;
+ *   - Never misclassifies benign VCODEC/sub-block status bits (~0xCu) as SYS_ERROR, while
+ *     re-enforcing ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK (~0xCu) if WRAPPER_INTR_MASK ever drifted;
+ *   - Returns 1 iff BIT(3) (A2HWD) fired, else 0. */
+ZIZHAN_VPU_INLINE int zizhan_vpu_handle_wrapper_intr(const ZizhanVpuMmioOps *vidc_io) {
+    const uint32_t intr = vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS);
+    if ((intr & ZIZHAN_VPU_WRAPPER_INTR_A2H) != 0u) {
+        vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_CPU_CS_A2HSOFTINTCLR, 1u);
+    }
+    if ((intr & ZIZHAN_VPU_WRAPPER_INTR_A2HWD) != 0u) {
+        const uint32_t cur_mask = vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
+        vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK,
+                         cur_mask | ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK | ZIZHAN_VPU_WRAPPER_INTR_A2HWD);
+        (void)vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
+        return 1;
+    }
+    if ((intr & ~ZIZHAN_VPU_WRAPPER_INTR_HOST_UNMASK) != 0u) {
+        const uint32_t cur_mask = vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
+        if ((cur_mask & ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK) != ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK) {
+            vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK,
+                             cur_mask | ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK);
+            (void)vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
+        }
+    }
+    return 0;
+}
+
 ZIZHAN_VPU_INLINE int zizhan_vpu_multi_poll(const ZizhanVpuMultiIo *io,
                                             const ZizhanVpuMultiLayout *ly,
                                             ZizhanVpuMultiSession *ms) {
@@ -1122,15 +1152,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_poll(const ZizhanVpuMultiIo *io,
         ms->hfi.hfi_error_code = ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT;
         return ZIZHAN_VPU_DEC_ERR_SYS_ERR;
     }
-    const uint32_t intr = io->vidc_io.read32(io->vidc_io.context, ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS);
-    if ((intr & ZIZHAN_VPU_WRAPPER_INTR_A2H) != 0u) {
-        io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_CPU_CS_A2HSOFTINTCLR, 1u);
-    }
-    const uint32_t other_intr = intr & ~ZIZHAN_VPU_WRAPPER_INTR_A2H;
-    if (other_intr != 0u) {
-        const uint32_t cur_mask = io->vidc_io.read32(io->vidc_io.context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
-        io->vidc_io.write32(io->vidc_io.context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK, cur_mask | other_intr);
-        (void)io->vidc_io.read32(io->vidc_io.context, ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
+    if (zizhan_vpu_handle_wrapper_intr(&io->vidc_io) != 0) {
         ms->hfi.sys_error = 1;
         ms->hfi.hfi_error_code = ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT;
         return ZIZHAN_VPU_DEC_ERR_SYS_ERR;

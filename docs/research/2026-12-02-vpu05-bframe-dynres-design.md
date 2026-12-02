@@ -211,3 +211,14 @@
 3. **防御性收口与低噪故障诊断日志**：
    - `zizhan_vtpv_emit_decoded_output()` 当 `zizhan_vtpv_frame_meta_pop()` 未命中（孤儿解码输出帧）时直接经 `'Dfub'` 归还零拷贝表面，绝不伪造 `guest_frame_ref` 发出悬空 `'Demt'`；`DECODE_ORDER` 增设 `zizhan_vpu_pts_has_tag()` 防止仍在 `pts_ring` 中的在飞 `cur_hw_tag` 被误判 `DROPPED`；`returnAbortedZeroCopySurfaces()` 改为循环排空；
    - 在 `ZizhanVtParavirt.cpp`（`dfrm FAIL`）与 `ZizhanVpuService.cpp`（`decode FAIL` / `close FAULT`）补齐每会话限流 1 次、仅失败分支触发的 `<190 B` `IOLog` 精准原因码日志，正常解码路径零额外日志。
+
+---
+
+## 8. 第 3 轮真机 `vpu05-bframe-dynres-r3-1202` `WRAPPER_INTR_STATUS` 非 `A2HWD` 位误报 `0x05000001` 修复（基于 `a0983957dad4985d6014dee6d1194a99cfafc214`）
+
+第 3 轮零写入真机实测 `vpu05-bframe-dynres-r3-1202`（`logs/vpu05-bframe-dynres-r3-1202.txt`）**100% 消除了 Stage 1 `-12911`**，跑通 **Stages 1..8 全绿**（1080p H.264 `185.7 fps`、HEVC `205.4 fps`）与 **Stage 9 第 1 子轮 H.264 720p B 帧重排 12/12 全绿**，深睡 `asleep_ms = 224,846 ms` 且 8/8 红线全绿；仅在 Stage 9 第 2 子轮 HEVC 720p B 帧 `sess=9 fid=2` 命中 1 次 `hfi=0x5000001 pkt=0x1000009 out=1 sfr="Init SFR msg, NOT an error "`（同轮 `fid=3..12` 共 11 帧零误差通过）：
+
+1. **精确根因**：`ZizhanVpuMultiPlan.h`（`zizhan_vpu_multi_poll`）与 `ZizhanVpuService.cpp`（`vpuSpiIrq` 及 Step 8 `SYS_INIT` 轮询）使用 `(intr & ~ZIZHAN_VPU_WRAPPER_INTR_A2H) != 0u` 判定看门狗硬故障，将 HEVC 硬件管线在帧间/切片完成时正常置位的非 `A2H`/`A2HWD` 子模块状态位误判为 `0x05000001`（`ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT`）；而 `ZizhanVpuDecodePlan.h` 与上游 `IrisVpu.c`（`qcom_iris_vpu_watchdog`）仅判定 **`BIT(3)`（`ZIZHAN_VPU_WRAPPER_INTR_A2HWD`）**。
+2. **闭环修复**：
+   - 在 `ZizhanVpuPlan.h` 定义 `ZIZHAN_VPU_WRAPPER_INTR_HOST_UNMASK = A2H | A2HWD`（`0xCu`）与 `ZIZHAN_VPU_WRAPPER_INTR_HOST_MASK = ~0xCu`（`0xfffffff3u`），`zizhan_vpu_vidc_preset_and_boot()` 初始化 `WRAPPER_INTR_MASK` 时显式写入 `0xfffffff3u`，确保 GIC `INTID 206` 仅放行 `BIT(2)`（`A2H`）与 `BIT(3)`（`A2HWD`），屏蔽全部 `~0xCu` 子模块杂位；
+   - 在 `ZizhanVpuMultiPlan.h` 抽离统一内联助手 `zizhan_vpu_handle_wrapper_intr()` 供 `vpuSpiIrq`、Step 8 `SYS_INIT` 与 `zizhan_vpu_multi_poll()` 共用：仅当 `BIT(2)`（`A2H`）置位时写 `CPU_CS_A2HSOFTINTCLR = 1u` 清除对应软中断；**仅当 `BIT(3)`（`A2HWD`）置位时**才判定看门狗硬故障 `0x05000001` 并在 `WRAPPER_INTR_MASK` 屏蔽 `BIT(3)` 防中断风暴，对 `BIT(0)`/`BIT(1)`/`BIT(4)`/`BIT(8)`/`BIT(30)` 等非 `A2HWD` 状态位绝不误报 `SYS_ERROR`。

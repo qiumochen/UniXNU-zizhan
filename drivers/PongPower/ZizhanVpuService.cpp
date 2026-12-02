@@ -729,23 +729,16 @@ static int sleepPreemptExpiredCb(void *) {
 
 /* [P0-2] Race-free INTID 206 ISR under leaf IOSimpleLockLockDisableInterrupt:
  *   - Never touches unclocked/unmapped MMIO or freed VpuHwRuntime (gIrqHw cleared before PAS_SHUTDOWN);
- *   - Clears A2H softint on normal messages; masks non-A2H (including A2HWD) at WRAPPER_INTR_MASK
- *     immediately to prevent a level-triggered interrupt storm while latching gIrqWatchdogFired=1. */
+ *   - Clears A2H (BIT(2)) softint on normal messages; latches gIrqWatchdogFired=1 and masks A2HWD
+ *     ONLY on BIT(3) (A2HWD), ignoring benign non-A2H/A2HWD sub-block status bits (~0xCu). */
 static void vpuSpiIrq(void *) {
     if (gIrqLock) {
         const IOInterruptState irqSt = IOSimpleLockLockDisableInterrupt(gIrqLock);
         VpuHwRuntime *hw = gIrqHw;
         if (hw && hw->hwBooted && hw->clocksEnabled && hw->vidcWin.va) {
-            const uint32_t st = hw->vidcWin.r32(ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS);
-            if ((st & ZIZHAN_VPU_WRAPPER_INTR_A2H) != 0u) {
-                hw->vidcWin.w32(ZIZHAN_VPU_REG_CPU_CS_A2HSOFTINTCLR, 1u);
-            }
-            const uint32_t other = st & ~ZIZHAN_VPU_WRAPPER_INTR_A2H;
-            if (other != 0u) {
+            const ZizhanVpuMmioOps vidcIo = {&hw->vidcWin, mmioReadCb, mmioWriteCb, nullptr};
+            if (zizhan_vpu_handle_wrapper_intr(&vidcIo) != 0) {
                 __atomic_store_n(&gIrqWatchdogFired, 1u, __ATOMIC_RELEASE);
-                const uint32_t curMask = hw->vidcWin.r32(ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
-                hw->vidcWin.w32(ZIZHAN_VPU_REG_WRAPPER_INTR_MASK, curMask | other);
-                (void)hw->vidcWin.r32(ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
             }
         }
         IOSimpleLockUnlockEnableInterrupt(gIrqLock, irqSt);
@@ -1890,15 +1883,7 @@ static int powerOnHardwareLocked() {
                 ev.error_type = ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT;
                 break;
             }
-            const uint32_t intr = hw->vidcWin.r32(ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS);
-            if ((intr & ZIZHAN_VPU_WRAPPER_INTR_A2H) != 0u) {
-                hw->vidcWin.w32(ZIZHAN_VPU_REG_CPU_CS_A2HSOFTINTCLR, 1u);
-            }
-            const uint32_t otherIntr = intr & ~ZIZHAN_VPU_WRAPPER_INTR_A2H;
-            if (otherIntr != 0u) {
-                const uint32_t curMask = hw->vidcWin.r32(ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
-                hw->vidcWin.w32(ZIZHAN_VPU_REG_WRAPPER_INTR_MASK, curMask | otherIntr);
-                (void)hw->vidcWin.r32(ZIZHAN_VPU_REG_WRAPPER_INTR_MASK);
+            if (zizhan_vpu_handle_wrapper_intr(&vidcIo) != 0) {
                 ev.sys_error = 1;
                 ev.error_type = ZIZHAN_HFI_SYS_ERROR_WD_TIMEOUT;
                 break;

@@ -930,12 +930,16 @@ static void cb_slider_telemetry_policy(void)
             cb_telemetry_container_ivar_off, add_m ? 1 : 0, fill_m ? 1 : 0);
 }
 
-/* 22H374 CoreMotion CLOrientationNotifier::sendConfiguration() null-device guard (zizhan-cb-cm-guard18.h).
+/* 22H374 CoreMotion & locationd CLOrientationNotifier::sendConfiguration() null-device guard
+ * (zizhan-cb-cm-guard18.h). locationd statically links its own copy of CLOrientationNotifier,
+ * so both CoreMotion.framework and /usr/libexec/locationd are patched independently.
  * Opt-out: zizhan_coremotion_guard=0. */
 static void (*coremotion18_send_config_original)(void *);
 static atomic_bool coremotion18_installed;
+static void (*locationd18_send_config_original)(void *);
+static atomic_bool locationd18_installed;
 
-static void coremotion18_send_config(void *notifier)
+static void coremotion18_send_config_common(void *notifier, void (*orig)(void *), const char *tag)
 {
     uintptr_t dev = 0;
     if (notifier) {
@@ -943,76 +947,241 @@ static void coremotion18_send_config(void *notifier)
     }
     if (zizhan_coremotion_should_skip_send_config(false, (uintptr_t)notifier, dev)) {
         static unsigned skipped;
-        if (__atomic_fetch_add(&skipped, 1u, __ATOMIC_RELAXED) < 8u) {
+        if (__atomic_fetch_add(&skipped, 1u, __ATOMIC_RELAXED) < 12u) {
             fprintf(stderr,
-                    "ZIZHAN_COREMOTION: skipped sendConfiguration with null orientation device (proc=%s)\n",
-                    getprogname() ? getprogname() : "?");
+                    "ZIZHAN_COREMOTION: skipped sendConfiguration with null orientation device (proc=%s src=%s)\n",
+                    getprogname() ? getprogname() : "?", tag ? tag : "cm");
         }
         return;
     }
-    coremotion18_send_config_original(notifier);
+    if (orig) {
+        orig(notifier);
+    }
+}
+
+static void coremotion18_send_config(void *notifier)
+{
+    coremotion18_send_config_common(notifier, coremotion18_send_config_original, "CoreMotion");
+}
+
+static void locationd18_send_config(void *notifier)
+{
+    coremotion18_send_config_common(notifier, locationd18_send_config_original, "locationd");
+}
+
+static void coremotion18_patch_target(
+    const struct mach_header *header, intptr_t slide,
+    uintptr_t offset, uintptr_t deref_rel,
+    const uint32_t expected[4],
+    bool (*matcher)(const uint32_t *, const uint32_t *),
+    atomic_bool *installed_flag,
+    void (**orig_slot)(void *),
+    void (*replacement_fn)(void *),
+    const char *label)
+{
+    const struct mach_header_64 *h = (const void *)header;
+    const uintptr_t entry = (uintptr_t)header + offset;
+    const uintptr_t deref_site = entry + deref_rel;
+    if (!executable_image_range(h, slide, entry, sizeof(uint32_t) * 4u) ||
+        !executable_image_range(h, slide, deref_site, sizeof(ZIZHAN_CM_22H374_DEREF_EXPECTED)) ||
+        !matcher((const uint32_t *)entry, (const uint32_t *)deref_site)) {
+        return;
+    }
+    if (atomic_exchange_explicit(installed_flag, true, memory_order_acq_rel)) {
+        return;
+    }
+    vm_address_t trampoline = 0;
+    if (vm_allocate(mach_task_self(), &trampoline, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        atomic_store_explicit(installed_flag, false, memory_order_release);
+        return;
+    }
+    uint32_t back[] = {0x58000050, 0xd61f0200, (uint32_t)(entry + 16), (uint32_t)((entry + 16) >> 32)};
+    memcpy((void *)trampoline, expected, sizeof(uint32_t) * 4u);
+    memcpy((void *)(trampoline + 16), back, sizeof(back));
+    sys_icache_invalidate((void *)trampoline, 32);
+    if (vm_protect(mach_task_self(), trampoline, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        (void)vm_deallocate(mach_task_self(), trampoline, vm_page_size);
+        atomic_store_explicit(installed_flag, false, memory_order_release);
+        return;
+    }
+    const uintptr_t replacement = (uintptr_t)replacement_fn;
+    const uint32_t jump[] = {0x58000050, 0xd61f0200, (uint32_t)replacement, (uint32_t)(replacement >> 32)};
+    *orig_slot = (void(*)(void *))trampoline;
+    if (!install_compositor_code(header, slide, offset, expected,
+                                 jump, sizeof(uint32_t) * 4u, label)) {
+        *orig_slot = NULL;
+        (void)vm_deallocate(mach_task_self(), trampoline, vm_page_size);
+        atomic_store_explicit(installed_flag, false, memory_order_release);
+    }
 }
 
 static void coremotion18_image(const struct mach_header *header, intptr_t slide)
 {
-    if (atomic_load_explicit(&coremotion18_installed, memory_order_acquire) ||
-        header->magic != MH_MAGIC_64 || boot_option("zizhan_coremotion_guard=0")) {
+    if (header->magic != MH_MAGIC_64 || boot_option("zizhan_coremotion_guard=0")) {
+        return;
+    }
+    const bool cm_done = atomic_load_explicit(&coremotion18_installed, memory_order_acquire);
+    const bool loc_done = atomic_load_explicit(&locationd18_installed, memory_order_acquire);
+    if (cm_done && loc_done) {
         return;
     }
     const struct mach_header_64 *h = (const void *)header;
     const struct load_command *lc = (const void *)(h + 1);
     const char *end = (const char *)lc + h->sizeofcmds;
-    bool matched = false;
+    bool matched_cm = false;
+    bool matched_loc = false;
     for (uint32_t i = 0; i < h->ncmds; i++) {
         if ((const char *)lc + sizeof(*lc) > end || lc->cmdsize < sizeof(*lc) ||
             lc->cmdsize > (size_t)(end - (const char *)lc)) {
             return;
         }
-        if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command) &&
-            !memcmp(((const struct uuid_command *)lc)->uuid, ZIZHAN_CM_22H374_UUID, sizeof(ZIZHAN_CM_22H374_UUID))) {
-            matched = true;
+        if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command)) {
+            const uint8_t *u = ((const struct uuid_command *)lc)->uuid;
+            if (!cm_done && !memcmp(u, ZIZHAN_CM_22H374_UUID, sizeof(ZIZHAN_CM_22H374_UUID))) {
+                matched_cm = true;
+            }
+            if (!loc_done && !memcmp(u, ZIZHAN_LOC_22H374_UUID, sizeof(ZIZHAN_LOC_22H374_UUID))) {
+                matched_loc = true;
+            }
         }
         lc = (const void *)((const char *)lc + lc->cmdsize);
     }
-    if (!matched) {
+    if (matched_cm) {
+        coremotion18_patch_target(header, slide,
+            (uintptr_t)ZIZHAN_CM_22H374_SEND_CONFIG_OFF,
+            (uintptr_t)ZIZHAN_CM_22H374_DEREF_REL_OFF,
+            ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED,
+            zizhan_coremotion_code_matches,
+            &coremotion18_installed,
+            &coremotion18_send_config_original,
+            coremotion18_send_config,
+            "CoreMotion sendConfiguration null-device guard");
+    }
+    if (matched_loc) {
+        coremotion18_patch_target(header, slide,
+            (uintptr_t)ZIZHAN_LOC_22H374_SEND_CONFIG_OFF,
+            (uintptr_t)ZIZHAN_LOC_22H374_DEREF_REL_OFF,
+            ZIZHAN_LOC_22H374_SEND_CONFIG_EXPECTED,
+            zizhan_locationd_code_matches,
+            &locationd18_installed,
+            &locationd18_send_config_original,
+            locationd18_send_config,
+            "locationd sendConfiguration null-device guard");
+    }
+}
+
+/* CAMetalLayer & Metal descriptor extended-range pixelFormat clamp for AegirPoster on SDR iPad7,12
+ * (zizhan-cb-cm-guard18.h). Clamps CAMetalLayer (including RGBA16Float) and Metal pipeline/texture
+ * descriptors (BGRA10_XR/BGR10_XR *_sRGB -> BGRA8Unorm[_sRGB]) so NUNICalliopeResourceManager builds
+ * valid Vulkan-backed render pipelines instead of failing with pipelineState == nil.
+ * Opt-out: zizhan_cametal_xr_guard=0. */
+static atomic_bool cametal_xr_layer_installed;
+static atomic_bool cametal_xr_rp_installed;
+static atomic_bool cametal_xr_tex_installed;
+static atomic_bool cametal_xr_tile_installed;
+static IMP cametal_xr_set_pf_original;
+static IMP cametal_xr_rp_set_pf_original;
+static IMP cametal_xr_tex_set_pf_original;
+static IMP cametal_xr_tile_set_pf_original;
+
+static void cametal_xr_log_clamp(const char *kind, uint64_t pf, uint64_t mapped)
+{
+    static unsigned clamped;
+    if (__atomic_fetch_add(&clamped, 1u, __ATOMIC_RELAXED) < 8u) {
+        fprintf(stderr, "ZIZHAN_CAMETAL_XR: clamped %s pixelFormat %llu -> %llu (proc=%s)\n",
+                kind, (unsigned long long)pf, (unsigned long long)mapped,
+                getprogname() ? getprogname() : "?");
+    }
+}
+
+static void cametal_xr_set_pixel_format(id self, SEL _cmd, uint64_t pf)
+{
+    const uint64_t mapped = zizhan_cametal_xr_fallback_format(false, pf);
+    if (mapped != pf) {
+        cametal_xr_log_clamp("layer", pf, mapped);
+    }
+    if (cametal_xr_set_pf_original) {
+        ((void(*)(id, SEL, uint64_t))cametal_xr_set_pf_original)(self, _cmd, mapped);
+    }
+}
+
+static void cametal_xr_rp_set_pixel_format(id self, SEL _cmd, uint64_t pf)
+{
+    const uint64_t mapped = zizhan_mtl_xr_fallback_format(false, pf);
+    if (mapped != pf) {
+        cametal_xr_log_clamp("rp", pf, mapped);
+    }
+    if (cametal_xr_rp_set_pf_original) {
+        ((void(*)(id, SEL, uint64_t))cametal_xr_rp_set_pf_original)(self, _cmd, mapped);
+    }
+}
+
+static void cametal_xr_tex_set_pixel_format(id self, SEL _cmd, uint64_t pf)
+{
+    const uint64_t mapped = zizhan_mtl_xr_fallback_format(false, pf);
+    if (mapped != pf) {
+        cametal_xr_log_clamp("tex", pf, mapped);
+    }
+    if (cametal_xr_tex_set_pf_original) {
+        ((void(*)(id, SEL, uint64_t))cametal_xr_tex_set_pf_original)(self, _cmd, mapped);
+    }
+}
+
+static void cametal_xr_tile_set_pixel_format(id self, SEL _cmd, uint64_t pf)
+{
+    const uint64_t mapped = zizhan_mtl_xr_fallback_format(false, pf);
+    if (mapped != pf) {
+        cametal_xr_log_clamp("tile", pf, mapped);
+    }
+    if (cametal_xr_tile_set_pf_original) {
+        ((void(*)(id, SEL, uint64_t))cametal_xr_tile_set_pf_original)(self, _cmd, mapped);
+    }
+}
+
+static void cametal_xr_swizzle_one(const char *cls_name, SEL sel, IMP repl,
+                                   atomic_bool *flag, IMP *orig_out)
+{
+    if (atomic_load_explicit(flag, memory_order_acquire)) {
         return;
     }
-    const uintptr_t offset = (uintptr_t)ZIZHAN_CM_22H374_SEND_CONFIG_OFF;
-    const uintptr_t entry = (uintptr_t)header + offset;
-    const uintptr_t deref_site = entry + (uintptr_t)ZIZHAN_CM_22H374_DEREF_REL_OFF;
-    if (!executable_image_range(h, slide, entry, sizeof(ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED)) ||
-        !executable_image_range(h, slide, deref_site, sizeof(ZIZHAN_CM_22H374_DEREF_EXPECTED)) ||
-        !zizhan_coremotion_code_matches((const uint32_t *)entry, (const uint32_t *)deref_site)) {
+    Class cls = objc_lookUpClass(cls_name);
+    if (!cls) {
         return;
     }
-    if (atomic_exchange_explicit(&coremotion18_installed, true, memory_order_acq_rel)) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
         return;
     }
-    vm_address_t trampoline = 0;
-    if (vm_allocate(mach_task_self(), &trampoline, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
-        atomic_store_explicit(&coremotion18_installed, false, memory_order_release);
+    if (atomic_exchange_explicit(flag, true, memory_order_acq_rel)) {
         return;
     }
-    uint32_t back[] = {0x58000050, 0xd61f0200, (uint32_t)(entry + 16), (uint32_t)((entry + 16) >> 32)};
-    memcpy((void *)trampoline, ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED,
-           sizeof(ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED));
-    memcpy((void *)(trampoline + 16), back, sizeof(back));
-    sys_icache_invalidate((void *)trampoline, 32);
-    if (vm_protect(mach_task_self(), trampoline, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
-        (void)vm_deallocate(mach_task_self(), trampoline, vm_page_size);
-        atomic_store_explicit(&coremotion18_installed, false, memory_order_release);
+    *orig_out = method_setImplementation(m, repl);
+}
+
+static void cametal_xr_policy(void)
+{
+    if (boot_option("zizhan_cametal_xr_guard=0")) {
         return;
     }
-    const uintptr_t replacement = (uintptr_t)coremotion18_send_config;
-    const uint32_t jump[] = {0x58000050, 0xd61f0200, (uint32_t)replacement, (uint32_t)(replacement >> 32)};
-    coremotion18_send_config_original = (void(*)(void *))trampoline;
-    if (!install_compositor_code(header, slide, offset, ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED,
-                                 jump, sizeof(ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED),
-                                 "CoreMotion sendConfiguration null-device guard")) {
-        coremotion18_send_config_original = NULL;
-        (void)vm_deallocate(mach_task_self(), trampoline, vm_page_size);
-        atomic_store_explicit(&coremotion18_installed, false, memory_order_release);
-    }
+    SEL sel = sel_registerName("setPixelFormat:");
+    cametal_xr_swizzle_one("CAMetalLayer", sel, (IMP)cametal_xr_set_pixel_format,
+                           &cametal_xr_layer_installed, &cametal_xr_set_pf_original);
+    cametal_xr_swizzle_one("MTLRenderPipelineColorAttachmentDescriptorInternal", sel,
+                           (IMP)cametal_xr_rp_set_pixel_format,
+                           &cametal_xr_rp_installed, &cametal_xr_rp_set_pf_original);
+    cametal_xr_swizzle_one("MTLTextureDescriptorInternal", sel,
+                           (IMP)cametal_xr_tex_set_pixel_format,
+                           &cametal_xr_tex_installed, &cametal_xr_tex_set_pf_original);
+    cametal_xr_swizzle_one("MTLTileRenderPipelineColorAttachmentDescriptorInternal", sel,
+                           (IMP)cametal_xr_tile_set_pixel_format,
+                           &cametal_xr_tile_installed, &cametal_xr_tile_set_pf_original);
+}
+
+static void cametal_xr_image(const struct mach_header *header, intptr_t slide)
+{
+    (void)header;
+    (void)slide;
+    cametal_xr_policy();
 }
 
 /* This build's generated deviceSupportsDynamicIsland getter calls
@@ -5138,6 +5307,23 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     }
     if(!strcmp(name,"InputUI")) {
         zizhan_assistant_defaults();
+        return;
+    }
+    if(!strcmp(name,"locationd")) {
+        setvbuf(stderr,NULL,_IONBF,0);
+        if(!boot_option("zizhan_coremotion_guard=0")) {
+            for(uint32_t i=0,n=_dyld_image_count();i<n;i++) {
+                coremotion18_image(_dyld_get_image_header(i),_dyld_get_image_vmaddr_slide(i));
+            }
+            _dyld_register_func_for_add_image(coremotion18_image);
+        }
+        return;
+    }
+    if(!strcmp(name,"AegirPoster")) {
+        if(!boot_option("zizhan_cametal_xr_guard=0")) {
+            cametal_xr_policy();
+            _dyld_register_func_for_add_image(cametal_xr_image);
+        }
         return;
     }
     photos_process=zizhan_ui18_is_photos_process(name);

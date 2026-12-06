@@ -51,6 +51,26 @@ static const uint32_t ZIZHAN_CM_22H374_DEREF_EXPECTED[2] = {
     0xf9400008U  /* ldr x8, [x0]          */
 };
 
+/* Exact 22H374 /usr/libexec/locationd Mach-O UUID: 140DD416-ACF5-3587-8D13-867B7AB4D70B.
+ * locationd statically links its own copy of CLOrientationNotifier::sendConfiguration()
+ * (__TEXT base = 0x100000000, entry = 0x10040eb70, null deref at +0xdc = 0x10040ec4c,
+ * same +0x180 hidDriverInterface field offset as CoreMotion.framework). */
+static const uint8_t ZIZHAN_LOC_22H374_UUID[16] = {
+    0x14, 0x0d, 0xd4, 0x16, 0xac, 0xf5, 0x35, 0x87,
+    0x8d, 0x13, 0x86, 0x7b, 0x7a, 0xb4, 0xd7, 0x0b
+};
+
+#define ZIZHAN_LOC_22H374_SEND_CONFIG_OFF  0x40eb70ULL
+#define ZIZHAN_LOC_22H374_DEREF_REL_OFF    0xdcULL
+
+/* Four pure stack-prologue instructions at 0x10040eb70 (no PC-relative instructions). */
+static const uint32_t ZIZHAN_LOC_22H374_SEND_CONFIG_EXPECTED[4] = {
+    0xd101c3ffU, /* sub sp, sp, #0x70          */
+    0xa9035ff8U, /* stp x24, x23, [sp, #0x30]  */
+    0xa90457f6U, /* stp x22, x21, [sp, #0x40]  */
+    0xa9054ff4U  /* stp x20, x19, [sp, #0x50]  */
+};
+
 /* Virtual HID service open-wait budget in tenths of a second (5.0s vs old 2.0s).
  * Prevents touch.c from tearing down and recreating "Zizhan device orientation"
  * while backboardd is still finishing event-server bring-up. */
@@ -111,6 +131,67 @@ static inline bool zizhan_coremotion_code_matches(
         }
     }
     return true;
+}
+
+static inline bool zizhan_locationd_code_matches(
+    const uint32_t *entry_words,
+    const uint32_t *deref_words)
+{
+    if (!entry_words || !deref_words) {
+        return false;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        if (entry_words[i] != ZIZHAN_LOC_22H374_SEND_CONFIG_EXPECTED[i]) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        if (deref_words[i] != ZIZHAN_CM_22H374_DEREF_EXPECTED[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* 3. CAMetalLayer extended-range pixelFormat fallback (AegirPoster / ClockKitUI on SDR iPad7,12):
+ *    -[NUNIAstronomyVistaView initWithFrame:configuration:] -> -[CLKUIMetalQuadView initWithFrame:...]
+ *    calls -[CAMetalLayer setPixelFormat:] with BGRA10_XR/BGR10_XR/RGBA16Float, which raises
+ *    CAMetalLayerInvalid ('unsupported extended range format') on SDR displays. Map XR formats to
+ *    their matching 8-bit SDR counterparts so ClockKitUI builds a matching render pipeline.
+ *    Opt-out: zizhan_cametal_xr_guard=0. */
+#define ZIZHAN_MTL_PF_BGRA8_UNORM      80ULL
+#define ZIZHAN_MTL_PF_BGRA8_UNORM_SRGB 81ULL
+#define ZIZHAN_MTL_PF_RGBA16_FLOAT     115ULL
+#define ZIZHAN_MTL_PF_BGRA10_XR        552ULL
+#define ZIZHAN_MTL_PF_BGRA10_XR_SRGB   553ULL
+#define ZIZHAN_MTL_PF_BGR10_XR         554ULL
+#define ZIZHAN_MTL_PF_BGR10_XR_SRGB    555ULL
+
+static inline uint64_t zizhan_mtl_xr_fallback_format(bool guard_disabled, uint64_t pixel_format)
+{
+    if (guard_disabled) {
+        return pixel_format;
+    }
+    if (pixel_format == ZIZHAN_MTL_PF_BGRA10_XR_SRGB ||
+        pixel_format == ZIZHAN_MTL_PF_BGR10_XR_SRGB) {
+        return ZIZHAN_MTL_PF_BGRA8_UNORM_SRGB;
+    }
+    if (pixel_format == ZIZHAN_MTL_PF_BGRA10_XR ||
+        pixel_format == ZIZHAN_MTL_PF_BGR10_XR) {
+        return ZIZHAN_MTL_PF_BGRA8_UNORM;
+    }
+    return pixel_format;
+}
+
+static inline uint64_t zizhan_cametal_xr_fallback_format(bool guard_disabled, uint64_t pixel_format)
+{
+    if (guard_disabled) {
+        return pixel_format;
+    }
+    if (pixel_format == ZIZHAN_MTL_PF_RGBA16_FLOAT) {
+        return ZIZHAN_MTL_PF_BGRA8_UNORM;
+    }
+    return zizhan_mtl_xr_fallback_format(false, pixel_format);
 }
 
 #endif

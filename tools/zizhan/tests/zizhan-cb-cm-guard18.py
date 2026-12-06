@@ -39,9 +39,14 @@ def check_wiring() -> None:
     assert 'boot_option("zizhan_coremotion_guard=0")' in cm
     assert "ZIZHAN_CM_22H374_UUID" in cm
     assert "ZIZHAN_CM_22H374_SEND_CONFIG_OFF" in cm
-    assert "zizhan_coremotion_code_matches(" in cm
+    assert "zizhan_coremotion_code_matches" in cm
+    assert "ZIZHAN_LOC_22H374_UUID" in cm
+    assert "ZIZHAN_LOC_22H374_SEND_CONFIG_OFF" in cm
+    assert "zizhan_locationd_code_matches" in cm
     assert "zizhan_coremotion_should_skip_send_config(" in cm
     assert "install_compositor_code(" in cm
+    assert 'boot_option("zizhan_cametal_xr_guard=0")' in cm
+    assert "zizhan_cametal_xr_fallback_format(" in cm
 
     # Enforce braced control statements in newly added code (-Werror=misleading-indentation).
     for block in (cb, cm):

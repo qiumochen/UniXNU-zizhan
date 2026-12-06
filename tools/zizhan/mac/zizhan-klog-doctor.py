@@ -851,8 +851,10 @@ def analyze_klog(
     diag_text = split["diag"]
     all_lines = console_all.splitlines()
 
-    # Slice to the last cold-boot boundary if multiple boots exist in console
-    boot_starts = [i for i, ln in enumerate(all_lines) if "Darwin Kernel Version" in ln]
+    # Slice to the last cold-boot boundary if multiple boots exist in console.
+    # Anchor at line start so a panic dump's "Kernel version: Darwin Kernel Version ..." line
+    # never falsely slices away the pre-panic boot log.
+    boot_starts = [i for i, ln in enumerate(all_lines) if ln.lstrip().startswith("Darwin Kernel Version")]
     prior_panics = 0
     if boot_starts:
         start_idx = boot_starts[-1]

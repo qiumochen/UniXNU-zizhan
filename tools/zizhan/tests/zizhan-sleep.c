@@ -242,6 +242,44 @@ static void test_zizhan_sleep_plan(void)
     assert(w[0] == 0xc0390003u && w[1] == 0xff000051u);
     zizhan_dsi_dcs_dbv_words(0x0133u, 1, w);
     assert(w[0] == 0xc0390003u && w[1] == 0xff330151u);
+
+    /* 2026-12-06 Sleep/Wake hang race regression:
+     * Power key or display-on arriving during the kIOMessageSystemWillSleep -> ON_STATE->SLEEP_STATE window
+     * MUST cancel sleep cleanly before tasks_system_suspend(), distinguish aborted vs completed sleep in
+     * kIOMessageSystemHasPoweredOn, and ignore the follow-up Dark->Full HasPoweredOn notification. */
+    {
+        /* Clean display-off sleep: no abort */
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortNone);
+        /* Display-power disabled (-1) must NOT spuriously abort */
+        assert(zizhan_sleep_should_abort(1, -1, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortNone);
+        /* Guard opt-out (zizhan_sleep_cancel_guard=0) disables abort */
+        assert(zizhan_sleep_should_abort(0, 1, 1, 1, 1, 1, 1, 1) == ZizhanSleepAbortNone);
+        /* Display turned ON (1) or transitioning (2) during WILL_SLEEP wait -> abort */
+        assert(zizhan_sleep_should_abort(1, 1, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortDisplayOn);
+        assert(zizhan_sleep_should_abort(1, 2, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortDisplayOn);
+        assert(strcmp(zizhan_sleep_abort_name(ZizhanSleepAbortDisplayOn), "display-on") == 0);
+        /* Physical power key pressed before backboardd finishes selector 12 -> abort */
+        assert(zizhan_sleep_should_abort(1, 0, 1, 0, 0, 0, 0, 0) == ZizhanSleepAbortPowerKey);
+        assert(strcmp(zizhan_sleep_abort_name(ZizhanSleepAbortPowerKey), "power-key") == 0);
+        /* Display-wake signal latched -> abort */
+        assert(zizhan_sleep_should_abort(1, 0, 0, 1, 0, 0, 0, 0) == ZizhanSleepAbortWakeSignal);
+        assert(strcmp(zizhan_sleep_abort_name(ZizhanSleepAbortWakeSignal), "wake-signal") == 0);
+        /* Cover clock / audio / camera / VPU becoming busy during WILL_SLEEP wait -> abort */
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 1, 0, 0, 0) == ZizhanSleepAbortCoverHold);
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 1, 0, 0) == ZizhanSleepAbortAudioBusy);
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 1, 0) == ZizhanSleepAbortCamBusy);
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 0, 1) == ZizhanSleepAbortVpuBusy);
+        assert(strcmp(zizhan_sleep_abort_name(ZizhanSleepAbortCamBusy), "cam-busy") == 0);
+        assert(strcmp(zizhan_sleep_abort_name(99), "none") == 0);
+
+        /* HasPoweredOn dispatch:
+         * 1. Aborted sleep (was_sleeping=1, entries unchanged 1->1) -> ZizhanWakeActionAborted
+         * 2. Follow-up Dark->Full HasPoweredOn (was_sleeping=0) -> ZizhanWakeActionIgnore
+         * 3. Completed hardware sleep (was_sleeping=1, entries advanced 1->2) -> ZizhanWakeActionWoke */
+        assert(zizhan_sleep_has_powered_on_action(1u, 1u, 1u) == ZizhanWakeActionAborted);
+        assert(zizhan_sleep_has_powered_on_action(0u, 1u, 1u) == ZizhanWakeActionIgnore);
+        assert(zizhan_sleep_has_powered_on_action(1u, 1u, 2u) == ZizhanWakeActionWoke);
+    }
 }
 
 int main(void)

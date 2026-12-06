@@ -48,9 +48,11 @@ extern volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 int zizhan_pmrd_boot_complete(void);
 int zizhan_pmrd_request_sleep(void);
 void zizhan_pmrd_claim_wake(const char *reason, int user_active);
+void zizhan_pmrd_set_sleep_cancel_hook(int (*hook)(void)) __attribute__((weak));
 
 int pong_buttons_ready(void);
 int pong_buttons_sleep_check(void);
+uint32_t pong_buttons_power_seq(void) __attribute__((weak));
 void pong_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 int zizhan_display_power_state(void);
 extern volatile uint32_t pong_zc_flipped_tag __attribute__((weak));
@@ -72,6 +74,7 @@ int zizhan_vpu_sleep_busy(void);
 void zizhan_vpu_sleep_preempt(void);
 void zizhan_vpu_sleep_wake(void);
 int zizhan_sleep_in_progress(void);
+void zizhan_sleep_on_display_wake(void);
 void pong_gpu_dcvs_wake(void);
 }
 
@@ -94,17 +97,26 @@ static volatile int gWakeSource;
 static volatile uint32_t gTickCount;
 static volatile uint32_t gWdtPingsInSleep;
 static volatile uint32_t gSleepInProgress;
+static volatile uint32_t gSleepRequestArmed;
+static volatile uint32_t gSubsystemsSleeping;
+static volatile uint32_t gSleepAbortRequested;
+static volatile uint32_t gPowerSeqAtSleepReq;
+static volatile uint32_t gEntriesAtWillSleep;
+static volatile int gAbortReason;
 static volatile uint32_t gHoldLegacy;
 static volatile uint32_t gWakeCompletedCount;
+static volatile uint32_t gAbortCompletedCount;
 static volatile uint64_t gSleepEntryCntv;
 static volatile uint64_t gLastAsleepMs;
 static uint32_t gAutoSleepS = 4;
 static uint32_t gWakeAfterS = 0;
 static uint32_t gCycles = 0;
+static uint32_t gRaceTestCycles = 0;
 static uint32_t gStartDelayS = 15;
 static uint32_t gAwakeBetweenS = 8;
 static uint32_t gAbWindowS = 0;
 static uint32_t gWakeLightDisplay = 1;
+static uint32_t gSleepCancelGuard = 1;
 
 static uint32_t tlmmRead(uint32_t gpio, uint32_t off) {
   uint32_t v;
@@ -183,7 +195,12 @@ static int boardShouldWake(uint32_t intid) {
 static int boardTick() {
   const uint32_t idx = gTickCount++;
   const int deadlineSoon = pong_boot_reset::deadline_due_soon(8u) ? 1 : 0;
-  const int pwr = pong_buttons_sleep_check();
+  const uint32_t seqNow = pong_buttons_power_seq ? pong_buttons_power_seq() : 0u;
+  const int lateAbort = gSleepCancelGuard &&
+                        (zizhan_display_power_state() > 0 ||
+                         seqNow != __atomic_load_n(&gPowerSeqAtSleepReq, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&gSleepAbortRequested, __ATOMIC_ACQUIRE) != 0u);
+  const int pwr = lateAbort ? 1 : pong_buttons_sleep_check();
   const int lid = gTlmm ? zizhan_sleep_lid_changed(tlmmRead(ZIZHAN_SLEEP_LID_GPIO, kIo), gGpio62ClosedAtSleep) : 0;
   int doPing = 0;
   const int src = zizhan_sleep_tick_plan(idx, gTickMs, deadlineSoon, pwr, lid, &doPing);
@@ -240,13 +257,126 @@ static void lightDisplayAfterWake(void *arg, wait_result_t) {
   thread_block(THREAD_CONTINUE_NULL);
 }
 
+static int evalAbortReason() {
+  const int disp = zizhan_display_power_state();
+  const uint32_t seqNow = pong_buttons_power_seq ? pong_buttons_power_seq() : 0u;
+  const int seqChanged = (seqNow != __atomic_load_n(&gPowerSeqAtSleepReq, __ATOMIC_ACQUIRE)) ? 1 : 0;
+  const int wakeSig = (__atomic_load_n(&gSleepAbortRequested, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+  const int coverHold = zizhan_cover_autosleep_blocked(
+      effectiveLidClosedNow(), zizhan_outer_clock_awake(), (gCycles > 0 || gRaceTestCycles > 0 || gAbWindowS >= 15) ? 1 : 0);
+  return zizhan_sleep_should_abort(
+      gSleepCancelGuard ? 1 : 0,
+      disp,
+      seqChanged,
+      wakeSig,
+      coverHold,
+      zizhan_audio_sleep_busy(),
+      zizhan_cam_sleep_busy(),
+      zizhan_vpu_sleep_busy());
+}
+
+static void restoreSubsystemsIdempotent(bool wakeOuterToClock, bool releaseCpuOffline) {
+  if (__atomic_exchange_n(&gSubsystemsSleeping, 0u, __ATOMIC_ACQ_REL) != 0u) {
+    zizhan_standby_rpmh_sleep(0);
+    pong_cpu_policy_set_sleep(0);
+    pong_gpu_dcvs_wake();
+    pong_wifi_set_system_sleep(0);
+    zizhan_mpss_set_system_sleep(0);
+    zizhan_vpu_sleep_wake();
+    if (wakeOuterToClock) {
+      zizhan_outer_wake_to_clock();
+    } else {
+      zizhan_outer_panel_sleep(0);
+    }
+  }
+  if (releaseCpuOffline) {
+    zizhan_cpu_offline::finish_system_wake();
+  }
+}
+
+static int shouldCancelSleep() {
+  const int reason = evalAbortReason();
+  if (reason == ZizhanSleepAbortNone) {
+    return 0;
+  }
+  __atomic_store_n(&gAbortReason, reason, __ATOMIC_RELEASE);
+  __atomic_store_n(&gSleepAbortRequested, 1u, __ATOMIC_RELEASE);
+  restoreSubsystemsIdempotent(false, true);
+  const uint32_t seqNow = pong_buttons_power_seq ? pong_buttons_power_seq() : 0u;
+  IOLog("ZIZHAN_SLEEP: CANCEL_SLEEP reason=%s disp=%d pwr_seq=%u->%u\n",
+        zizhan_sleep_abort_name(reason),
+        zizhan_display_power_state(),
+        __atomic_load_n(&gPowerSeqAtSleepReq, __ATOMIC_ACQUIRE),
+        seqNow);
+  return 1;
+}
+
+static int requestPlatformSleep() {
+  const uint32_t seq = pong_buttons_power_seq ? pong_buttons_power_seq() : 0u;
+  __atomic_store_n(&gPowerSeqAtSleepReq, seq, __ATOMIC_RELEASE);
+  __atomic_store_n(&gSleepAbortRequested, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gAbortReason, ZizhanSleepAbortNone, __ATOMIC_RELEASE);
+  __atomic_store_n(&gSleepRequestArmed, 1u, __ATOMIC_RELEASE);
+  const int rc = zizhan_pmrd_request_sleep();
+  if (rc != 0) {
+    __atomic_store_n(&gSleepRequestArmed, 0u, __ATOMIC_RELEASE);
+  }
+  return rc;
+}
+
+static void onDisplayWake() {
+  if (!gSleepCancelGuard) {
+    return;
+  }
+  const bool active = (__atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE) != 0u) ||
+                      (__atomic_load_n(&gSleepRequestArmed, __ATOMIC_ACQUIRE) != 0u);
+  if (!active) {
+    return;
+  }
+  __atomic_store_n(&gAbortReason, ZizhanSleepAbortDisplayOn, __ATOMIC_RELEASE);
+  const uint32_t prevAbort = __atomic_exchange_n(&gSleepAbortRequested, 1u, __ATOMIC_ACQ_REL);
+  const bool restored = (__atomic_load_n(&gSubsystemsSleeping, __ATOMIC_ACQUIRE) != 0u);
+  restoreSubsystemsIdempotent(false, true);
+  if (prevAbort == 0u || restored) {
+    IOLog("ZIZHAN_SLEEP: ABORT_ON_DISPLAY_ON restored=%d in_prog=%u armed=%u\n",
+          restored ? 1 : 0,
+          __atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&gSleepRequestArmed, __ATOMIC_ACQUIRE));
+  }
+}
+
 static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
   switch (message) {
-  case kIOMessageSystemWillSleep:
+  case kIOMessageSystemWillSleep: {
+    __atomic_store_n(&gEntriesAtWillSleep, armcpu_sleep_stats.entries, __ATOMIC_RELEASE);
+    const uint32_t armed = __atomic_exchange_n(&gSleepRequestArmed, 0u, __ATOMIC_ACQ_REL);
+    if (!armed) {
+      const uint32_t seq = pong_buttons_power_seq ? pong_buttons_power_seq() : 0u;
+      __atomic_store_n(&gPowerSeqAtSleepReq, seq, __ATOMIC_RELEASE);
+      __atomic_store_n(&gSleepAbortRequested, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&gAbortReason, ZizhanSleepAbortNone, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&gSleepInProgress, 1u, __ATOMIC_RELEASE);
+    const int abortNow = evalAbortReason();
+    if (abortNow != ZizhanSleepAbortNone) {
+      __atomic_store_n(&gAbortReason, abortNow, __ATOMIC_RELEASE);
+      __atomic_store_n(&gSleepAbortRequested, 1u, __ATOMIC_RELEASE);
+      IOLog("ZIZHAN_SLEEP: WILL_SLEEP_ABORT_PENDING reason=%s disp=%d\n",
+            zizhan_sleep_abort_name(abortNow), zizhan_display_power_state());
+      break;
+    }
     zizhan_vpu_sleep_preempt();
     for (unsigned w = 0u; w < 120u && (zizhan_cam_sleep_busy() != 0 || zizhan_vpu_sleep_busy() != 0); ++w) {
       IOSleep(5);
+    }
+    const int abortPostPreempt = evalAbortReason();
+    if (abortPostPreempt != ZizhanSleepAbortNone) {
+      zizhan_vpu_sleep_wake();
+      __atomic_store_n(&gAbortReason, abortPostPreempt, __ATOMIC_RELEASE);
+      __atomic_store_n(&gSleepAbortRequested, 1u, __ATOMIC_RELEASE);
+      IOLog("ZIZHAN_SLEEP: WILL_SLEEP_ABORT_PENDING reason=%s disp=%d\n",
+            zizhan_sleep_abort_name(abortPostPreempt), zizhan_display_power_state());
+      break;
     }
     gWakeSource = ZizhanWakeNone;
     gGpio62ClosedAtSleep = tlmmGpio62Closed();
@@ -260,39 +390,32 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     zizhan_outer_panel_sleep(1);
     pong_cpu_policy_set_sleep(1);
     zizhan_standby_rpmh_sleep(1);
+    __atomic_store_n(&gSubsystemsSleeping, 1u, __ATOMIC_RELEASE);
     IOLog("ZIZHAN_SLEEP: WILL_SLEEP lid=%s power_key_ready=%d wake_after=%us tick_ms=%u\n",
           gLidClosedAtSleep ? "closed" : "open", pong_buttons_ready(), gWakeAfterS, gTickMs);
     break;
+  }
   case kIOMessageSystemWillNotSleep: {
-    const uint32_t wasSleeping = __atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE);
-    zizhan_standby_rpmh_sleep(0);
-    pong_cpu_policy_set_sleep(0);
-    pong_gpu_dcvs_wake();
-    zizhan_outer_panel_sleep(0);
-    zizhan_mpss_set_system_sleep(0);
-    pong_wifi_set_system_sleep(0);
-    zizhan_cpu_offline::finish_system_wake();
+    const uint32_t wasSleeping = __atomic_exchange_n(&gSleepInProgress, 0u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gSleepRequestArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSleepAbortRequested, 0u, __ATOMIC_RELEASE);
+    restoreSubsystemsIdempotent(false, true);
     gWakeSource = ZizhanWakeNone;
     const int lidNow = effectiveLidClosedNow();
     IOLog("ZIZHAN_SLEEP: WILL_NOT_SLEEP rollback=%u lid=%s\n",
           wasSleeping, lidNow ? "closed" : "open");
-    __atomic_store_n(&gSleepInProgress, 0u, __ATOMIC_RELEASE);
-    zizhan_vpu_sleep_wake();
     break;
   }
   case kIOMessageSystemWillPowerOn: {
-    zizhan_standby_rpmh_sleep(0);
-    pong_cpu_policy_set_sleep(0);
-    pong_gpu_dcvs_wake();
-    pong_wifi_set_system_sleep(0);
-    zizhan_mpss_set_system_sleep(0);
-    zizhan_vpu_sleep_wake();
-    const int lidNow = effectiveLidClosedNow() ? 1 : 0;
-    if (zizhan_sleep_wake_cover_clock(gWakeSource, lidNow)) {
-      zizhan_outer_wake_to_clock();
-    } else {
-      zizhan_outer_panel_sleep(0);
+    const uint32_t entriesBefore = __atomic_load_n(&gEntriesAtWillSleep, __ATOMIC_ACQUIRE);
+    const bool actuallySlept = (armcpu_sleep_stats.entries != entriesBefore);
+    if (!actuallySlept) {
+      restoreSubsystemsIdempotent(false, true);
+      break;
     }
+    const int lidNow = effectiveLidClosedNow() ? 1 : 0;
+    const bool wakeCoverClock = (zizhan_sleep_wake_cover_clock(gWakeSource, lidNow) != 0);
+    restoreSubsystemsIdempotent(wakeCoverClock, false);
     const char *why = zizhan_sleep_wake_name(armcpu_sleep_stats.last_reason, gWakeSource);
     const int userWake = zizhan_sleep_claim_user_wake(
         gWakeSource, armcpu_sleep_stats.last_reason, lidNow, gWakeLightDisplay ? 1 : 0);
@@ -300,6 +423,26 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     break;
   }
   case kIOMessageSystemHasPoweredOn: {
+    const uint32_t wasSleeping = __atomic_exchange_n(&gSleepInProgress, 0u, __ATOMIC_ACQ_REL);
+    const uint32_t entriesBefore = __atomic_load_n(&gEntriesAtWillSleep, __ATOMIC_ACQUIRE);
+    const int action = zizhan_sleep_has_powered_on_action(
+        wasSleeping, entriesBefore, armcpu_sleep_stats.entries);
+    if (action == ZizhanWakeActionIgnore) {
+      break;
+    }
+    __atomic_store_n(&gSleepRequestArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSleepAbortRequested, 0u, __ATOMIC_RELEASE);
+    if (action == ZizhanWakeActionAborted) {
+      restoreSubsystemsIdempotent(false, true);
+      gWakeSource = ZizhanWakeNone;
+      __atomic_fetch_add(&gAbortCompletedCount, 1u, __ATOMIC_ACQ_REL);
+      const int reason = __atomic_exchange_n(&gAbortReason, ZizhanSleepAbortNone, __ATOMIC_ACQ_REL);
+      IOLog("ZIZHAN_SLEEP: ABORTED reason=%s disp=%d entries=%u\n",
+            zizhan_sleep_abort_name(reason),
+            zizhan_display_power_state(),
+            armcpu_sleep_stats.entries);
+      break;
+    }
     const uint64_t asleepMs = wallMs(armcpu_sleep_stats.asleep_ticks);
     __atomic_store_n(&gLastAsleepMs, asleepMs, __ATOMIC_RELEASE);
     zizhan_cpu_offline::finish_system_wake();
@@ -328,7 +471,6 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     if (!startedLight) {
       gWakeSource = ZizhanWakeNone;
     }
-    __atomic_store_n(&gSleepInProgress, 0u, __ATOMIC_RELEASE);
     break;
   }
   default:
@@ -419,7 +561,7 @@ static void runAbBenchmark() {
   const uint32_t wakesBefore = __atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE);
   IOLog("ZIZHAN_SLEEP_AB: phase=platform_sleep start dur_s=%u q0_mah=%d v0_mv=%d i0_ma=%d\n",
         gAbWindowS, qb0, vb0, ib0);
-  const int reqRc = zizhan_pmrd_request_sleep();
+  const int reqRc = requestPlatformSleep();
   if (reqRc == 0) {
     for (unsigned w = 0; w < (gAbWindowS + 30u) * 10u; ++w) {
       if (__atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE) > wakesBefore) break;
@@ -474,7 +616,7 @@ static void runCyclesTest() {
     IOSleep(800);
     int32_t qc0 = 0, vc0 = 0, ic0 = 0, qc1 = 0, vc1 = 0, ic1 = 0;
     (void)sampleBatteryFresh(&qc0, &vc0, &ic0);
-    const int rc = zizhan_pmrd_request_sleep();
+    const int rc = requestPlatformSleep();
     for (unsigned w = 0; w < (sleepS + 25u) * 10u; ++w) {
       if (__atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE) > wakes0) break;
       IOSleep(100);
@@ -509,6 +651,114 @@ static void runCyclesTest() {
         passed, gCycles, armcpu_sleep_stats.entries, armcpu_sleep_stats.cpu_off_failures);
 }
 
+static void runRaceSelfTest() {
+  if (!waitDesktopReady()) {
+    IOLog("ZIZHAN_SLEEP_RACE: SKIP desktop-timeout\n");
+    return;
+  }
+  __atomic_store_n(&gHoldLegacy, 1u, __ATOMIC_RELEASE);
+  IOSleep(gStartDelayS * 1000u);
+  const uint32_t sleepS = gWakeAfterS ? gWakeAfterS : 12u;
+  armcpu_sleep_set_wake_after(sleepS);
+  gWakeAfterS = sleepS;
+
+  uint32_t racePassed = 0u, deepPassed = 0u;
+  for (uint32_t r = 1u; r <= gRaceTestCycles && !pong_boot_reset::deadline_due_soon(25u); ++r) {
+    /* Part 1: Trigger sleep then press power key mid-WILL_SLEEP (reproducing 2026-12-06 hang race). */
+    if (zizhan_display_power_state() != 0) {
+      postShortPowerKey();
+      for (unsigned w = 0u; w < 40u && zizhan_display_power_state() != 0; ++w) {
+        IOSleep(100);
+      }
+    }
+    IOSleep(800);
+    const uint32_t aborts0 = __atomic_load_n(&gAbortCompletedCount, __ATOMIC_ACQUIRE);
+    const uint32_t entries0 = armcpu_sleep_stats.entries;
+    const int rcRace = requestPlatformSleep();
+    for (unsigned w = 0u; w < 60u && __atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE) == 0u; ++w) {
+      IOSleep(50);
+    }
+    IOSleep(250);
+    /* Inject power key while IOPMrootDomain is in WILL_SLEEP waiting on user-space daemons. */
+    postShortPowerKey();
+    for (unsigned w = 0u; w < 220u; ++w) {
+      if (__atomic_load_n(&gAbortCompletedCount, __ATOMIC_ACQUIRE) > aborts0 &&
+          __atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE) == 0u) {
+        break;
+      }
+      /* Keep Lock Screen idle-dim timer awake while waiting for locationd PM timeout (~8-10 s). */
+      if (w > 0u && (w % 20u) == 0u) {
+        const uint32_t tx = 480u + ((w * 3u) & 0x3fu);
+        pong_touch_post(1u, 0u, tx, 500u);
+        IOSleep(60);
+        pong_touch_post(0u, 0u, tx, 500u);
+      } else {
+        IOSleep(100);
+      }
+    }
+    const uint32_t flip0 = &pong_zc_flipped_tag ? __atomic_load_n(&pong_zc_flipped_tag, __ATOMIC_ACQUIRE) : 0u;
+    pong_touch_post(1u, 0u, 520u, 520u);
+    IOSleep(60);
+    pong_touch_post(0u, 0u, 520u, 520u);
+    IOSleep(2500);
+    const uint32_t flip1 = &pong_zc_flipped_tag ? __atomic_load_n(&pong_zc_flipped_tag, __ATOMIC_ACQUIRE) : 0u;
+    const int dispOnRace = (zizhan_display_power_state() == 1) ? 1 : 0;
+    const bool abortedOk = (__atomic_load_n(&gAbortCompletedCount, __ATOMIC_ACQUIRE) > aborts0) &&
+                           (armcpu_sleep_stats.entries == entries0) &&
+                           (__atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE) == 0u);
+    const bool rOk = (rcRace == 0) && abortedOk && dispOnRace;
+    if (rOk) {
+      ++racePassed;
+    }
+    IOLog("ZIZHAN_SLEEP_RACE: round=%u/%u rc=%d aborted=%d disp_on=%d flips=%u->%u entries=%u->%u %s\n",
+          r, gRaceTestCycles, rcRace, abortedOk ? 1 : 0, dispOnRace, flip0, flip1,
+          entries0, armcpu_sleep_stats.entries, rOk ? "PASS" : "FAIL");
+
+    /* Part 2: Follow immediately with a real <1W deep sleep + timer wake to prove clean PM recovery. */
+    IOSleep(2000);
+    if (zizhan_display_power_state() != 0) {
+      postShortPowerKey();
+      for (unsigned w = 0u; w < 40u && zizhan_display_power_state() != 0; ++w) {
+        IOSleep(100);
+      }
+    }
+    IOSleep(800);
+    const uint32_t wakes0 = __atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE);
+    const int rcDeep = requestPlatformSleep();
+    for (unsigned w = 0u; w < (sleepS + 25u) * 10u; ++w) {
+      if (__atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE) > wakes0) {
+        break;
+      }
+      IOSleep(100);
+    }
+    const bool wokeOk = (__atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE) > wakes0);
+    if (zizhan_display_power_state() == 0) {
+      postShortPowerKey();
+      for (unsigned w = 0u; w < 40u && zizhan_display_power_state() != 1; ++w) {
+        IOSleep(100);
+      }
+    }
+    IOSleep(1500);
+    const int dispOnDeep = (zizhan_display_power_state() == 1) ? 1 : 0;
+    const bool dOk = (rcDeep == 0) && wokeOk && dispOnDeep;
+    if (dOk) {
+      ++deepPassed;
+    }
+    IOLog("ZIZHAN_SLEEP_RACE_DEEP: round=%u/%u rc=%d woke=%d disp_on=%d asleep_ms=%llu %s\n",
+          r, gRaceTestCycles, rcDeep, wokeOk ? 1 : 0, dispOnDeep,
+          static_cast<unsigned long long>(__atomic_load_n(&gLastAsleepMs, __ATOMIC_ACQUIRE)),
+          dOk ? "PASS" : "FAIL");
+    if (r < gRaceTestCycles) {
+      IOSleep(3000);
+    }
+  }
+  IOLog("ZIZHAN_SLEEP_RACE: DONE race_passed=%u/%u deep_passed=%u/%u entries=%u aborts=%u cpu_off_fail=%u\n",
+        racePassed, gRaceTestCycles, deepPassed, gRaceTestCycles,
+        armcpu_sleep_stats.entries,
+        __atomic_load_n(&gAbortCompletedCount, __ATOMIC_ACQUIRE),
+        armcpu_sleep_stats.cpu_off_failures);
+}
+
 static void coordinator(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zizhan_sleep");
   uint32_t rb = 0;
@@ -518,6 +768,9 @@ static void coordinator(void *, wait_result_t) {
     armcpu_spi_set_awake_enable(ZIZHAN_SLEEP_LID_INTID, false);
   }
   const int regRc = armcpu_sleep_register(&gBoard);
+  if (zizhan_pmrd_set_sleep_cancel_hook) {
+    zizhan_pmrd_set_sleep_cancel_hook(gSleepCancelGuard ? shouldCancelSleep : nullptr);
+  }
   IONotifier *notifier = nullptr;
   for (unsigned tries = 0; tries < 120 && !notifier; ++tries) {
     if (IOService::getPMRootDomain()) {
@@ -544,6 +797,8 @@ static void coordinator(void *, wait_result_t) {
 
   if (gAbWindowS >= 15) {
     runAbBenchmark();
+  } else if (gRaceTestCycles > 0) {
+    runRaceSelfTest();
   } else if (gCycles > 0) {
     runCyclesTest();
   }
@@ -553,7 +808,7 @@ static void coordinator(void *, wait_result_t) {
     IOSleep(1000);
     const int dispOff = (zizhan_display_power_state() == 0) ? 1 : 0;
     const int coverHold = zizhan_cover_autosleep_blocked(
-        effectiveLidClosedNow(), zizhan_outer_clock_awake(), (gCycles > 0 || gAbWindowS >= 15) ? 1 : 0);
+        effectiveLidClosedNow(), zizhan_outer_clock_awake(), (gCycles > 0 || gRaceTestCycles > 0 || gAbWindowS >= 15) ? 1 : 0);
     const int audioBusy = zizhan_audio_sleep_busy();
     const int camBusy = zizhan_cam_sleep_busy();
     const int vpuBusy = zizhan_vpu_sleep_busy();
@@ -562,9 +817,11 @@ static void coordinator(void *, wait_result_t) {
     if (offSeconds == 0u) {
       continue;
     }
+    const int sleepBusy = (__atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE) != 0u ||
+                           __atomic_load_n(&gSleepRequestArmed, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
     const int due = zizhan_autosleep_due_vpu(
         dispOff,
-        int(__atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE)),
+        sleepBusy,
         int(__atomic_load_n(&gHoldLegacy, __ATOMIC_ACQUIRE)),
         audioBusy,
         camBusy,
@@ -575,7 +832,7 @@ static void coordinator(void *, wait_result_t) {
     if (due) {
       offSeconds = 0;
       IOLog("ZIZHAN_SLEEP: auto-sleep triggered after %us display-off\n", gAutoSleepS);
-      (void)zizhan_pmrd_request_sleep();
+      (void)requestPlatformSleep();
     }
   }
 }
@@ -592,10 +849,15 @@ static void start(IOService *) {
     (void)PE_parse_boot_argn("platform-sleep-wake-after", &gWakeAfterS, sizeof(gWakeAfterS));
   }
   (void)PE_parse_boot_argn("zizhan_sleep_cycles", &gCycles, sizeof(gCycles));
+  (void)PE_parse_boot_argn("zizhan_sleep_race_test", &gRaceTestCycles, sizeof(gRaceTestCycles));
+  if (gRaceTestCycles > 10u) {
+    gRaceTestCycles = 10u;
+  }
   (void)PE_parse_boot_argn("zizhan_sleep_start_s", &gStartDelayS, sizeof(gStartDelayS));
   (void)PE_parse_boot_argn("zizhan_sleep_awake_s", &gAwakeBetweenS, sizeof(gAwakeBetweenS));
   (void)PE_parse_boot_argn("zizhan_sleep_ab", &gAbWindowS, sizeof(gAbWindowS));
   (void)PE_parse_boot_argn("zizhan_sleep_wake_display", &gWakeLightDisplay, sizeof(gWakeLightDisplay));
+  (void)PE_parse_boot_argn("zizhan_sleep_cancel_guard", &gSleepCancelGuard, sizeof(gSleepCancelGuard));
   if (gCycles > 50) { gCycles = 50; }
   if (gStartDelayS < 3) { gStartDelayS = 3; }
   if (gStartDelayS > 600) { gStartDelayS = 600; }
@@ -619,4 +881,8 @@ static void start(IOService *) {
 
 extern "C" int zizhan_sleep_in_progress(void) {
   return __atomic_load_n(&zizhan_sleep::gSleepInProgress, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
+extern "C" void zizhan_sleep_on_display_wake(void) {
+  zizhan_sleep::onDisplayWake();
 }

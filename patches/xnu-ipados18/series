@@ -49,3 +49,4 @@
 0050-zizhan-pong-multibank-isphysmem.patch
 0051-zizhan-ramoops-linebuf.patch
 0052-zizhan-cs4k-parallel-and-amfi-cache.patch
+0053-zizhan-sleep-cancel-race.patch

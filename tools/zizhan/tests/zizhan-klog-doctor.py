@@ -376,6 +376,28 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertGreaterEqual(doc_ch["boot_milestones"]["clock_jump_max_s"], 300000)
             self.assertTrue(any("墙钟跳变" in w for w in doc_ch["warnings"]))
 
+    def test_panic_kernel_version_line_does_not_truncate_boot_slice(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-panic-slice-") as td:
+            td_p = Path(td)
+            p = td_p / "panic.txt"
+            j = td_p / "panic.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "panic(cpu 5 caller 0xfffffff009548b3c): Sleep/Wake hang detected @IOPMrootDomain.cpp:12939",
+                        "Kernel version: Darwin Kernel Version 24.6.0: Thu Nov 26 20:53:37 CST 2026; root:ios-obj/DEVELOPMENT_ARM64_PONG",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 1)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["overall_verdict"], "FAIL")
+            self.assertEqual(doc["redlines"]["categories"]["panic"]["count"], 1)
+            # Pre-panic boot metrics must remain intact (not sliced down to the panic tail).
+            self.assertIsNotNone(doc["boot_milestones"]["managed_ram_mib"])
+            self.assertEqual(doc["boot_milestones"]["cpus_online_observed"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

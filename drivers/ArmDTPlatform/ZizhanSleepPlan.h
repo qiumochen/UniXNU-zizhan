@@ -279,4 +279,87 @@ static inline void zizhan_dsi_dcs_dbv_words(uint32_t dbv_12bit, int swapped_dbv,
     out_words[1] = 0xff000051u | (wire << 8);
 }
 
+/* Sleep-entry cancellation guard (2026-12-06 Sleep/Wake hang fix):
+ * Auto-sleep requests kIOPMSleepNow 4 s after display-off, after which IOPMrootDomain waits on user-space
+ * clients (powerd, SpringBoard, locationd) for 2..10+ s before entering ON_STATE->SLEEP_STATE. If the user
+ * presses power or wakes the display during that window, continuing into SLEEP_STATE suspends user tasks
+ * (tasks_system_suspend) over an active UI/camera/GPU session and panics after 35 s (Sleep/Wake hang).
+ * Cancel cleanly in IOPMrootDomain::askChangeDownDone() and distinguish aborted vs completed sleep in
+ * kIOMessageSystemHasPoweredOn. */
+enum zizhan_sleep_abort_reason {
+    ZizhanSleepAbortNone = 0,
+    ZizhanSleepAbortDisplayOn = 1,
+    ZizhanSleepAbortPowerKey = 2,
+    ZizhanSleepAbortWakeSignal = 3,
+    ZizhanSleepAbortCoverHold = 4,
+    ZizhanSleepAbortAudioBusy = 5,
+    ZizhanSleepAbortCamBusy = 6,
+    ZizhanSleepAbortVpuBusy = 7
+};
+
+enum zizhan_wake_action {
+    ZizhanWakeActionIgnore = 0,
+    ZizhanWakeActionAborted = 1,
+    ZizhanWakeActionWoke = 2
+};
+
+static inline const char *zizhan_sleep_abort_name(int reason)
+{
+    switch (reason) {
+    case ZizhanSleepAbortDisplayOn: return "display-on";
+    case ZizhanSleepAbortPowerKey: return "power-key";
+    case ZizhanSleepAbortWakeSignal: return "wake-signal";
+    case ZizhanSleepAbortCoverHold: return "cover-hold";
+    case ZizhanSleepAbortAudioBusy: return "audio-busy";
+    case ZizhanSleepAbortCamBusy: return "cam-busy";
+    case ZizhanSleepAbortVpuBusy: return "vpu-busy";
+    default: return "none";
+    }
+}
+
+static inline int zizhan_sleep_should_abort(int guard_enabled, int disp_state,
+                                            int power_seq_changed, int wake_signal,
+                                            int cover_hold, int audio_busy,
+                                            int cam_busy, int vpu_busy)
+{
+    if (!guard_enabled) {
+        return ZizhanSleepAbortNone;
+    }
+    if (disp_state > 0) {
+        return ZizhanSleepAbortDisplayOn;
+    }
+    if (power_seq_changed) {
+        return ZizhanSleepAbortPowerKey;
+    }
+    if (wake_signal) {
+        return ZizhanSleepAbortWakeSignal;
+    }
+    if (cover_hold) {
+        return ZizhanSleepAbortCoverHold;
+    }
+    if (audio_busy) {
+        return ZizhanSleepAbortAudioBusy;
+    }
+    if (cam_busy) {
+        return ZizhanSleepAbortCamBusy;
+    }
+    if (vpu_busy) {
+        return ZizhanSleepAbortVpuBusy;
+    }
+    return ZizhanSleepAbortNone;
+}
+
+static inline int zizhan_sleep_has_powered_on_action(uint32_t was_sleeping,
+                                                     uint32_t entries_at_will_sleep,
+                                                     uint32_t entries_now)
+{
+    if (!was_sleeping) {
+        return ZizhanWakeActionIgnore;
+    }
+    if (entries_now == entries_at_will_sleep) {
+        return ZizhanWakeActionAborted;
+    }
+    return ZizhanWakeActionWoke;
+}
+
 #endif /* ZIZHAN_SLEEP_PLAN_H */

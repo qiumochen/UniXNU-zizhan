@@ -1,6 +1,28 @@
 # 待人工验证清单
 
-## 2026-12-03：日用收敛候选在场验收（主验收镜像 `next-daily-polish-attended-1203`）
+## 2026-12-06：唤醒崩溃守卫 + Wi-Fi `direct` 首租 + 日用收敛在场验收（主验收镜像 `next-fix-cb-cm-wifi-attended-1206`）
+
+- **镜像位置**：`$ZIZHAN_SRC/out/next-fix-cb-cm-wifi-attended-1206/pong-xnu-initial.img`（`d54413b4ebbf…`，GPU 核 `fb49e105…`，源码 `4257f3aa`）。它挂载机内已刷新的 `fix-cb-cm-wifi-v38-64g` 64 GiB 根卷，包含 `CoreBrightness CBSliderCommitTelemetry` 守卫、`CoreMotion sendConfiguration` 空指针守卫、Wi-Fi `250 ms` `LINK_ON` 冷静窗与 DHCP 首租抑制 PS，有声/马达/外屏/三摄/debugd 打开，`pong_autoreset=1800`（30 分钟自动回 fastboot），长按电源键 3 秒随时回 fastboot。同核静音镜像已通过无人值守轮次 `fix-cb-cm-wifi-1206`（见 [12-06 记录](2026-12-06-fix-cb-cm-wifi.md)）。
+- **在场一键临时启动（零分区写入，只在用户在场时执行）**：
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-cb-cm-wifi-attended-1206/pong-xnu-initial.img" \
+    next-fix-cb-cm-wifi-attended-1206 1950
+  ```
+- **先做一步**：手机里已安装的「兼容套件验证」仍是旧版。进系统后用「IPA 安装器」从 `/pong/ipas/ZizhanCompatSuite-16k.ipa` 重装，听筒测试项才是新版行为。
+- **验收要点**（细则见 [12-06 记录](2026-12-06-fix-cb-cm-wifi.md)、[修补包 A 记录](2026-12-02-daily-fix-pack-a.md#待用户在场验收加入-human_checklist)、[修补包 B 记录](2026-12-02-fix-cam-outer-wifi.md)）：
+  0. **锁屏唤醒与亮度回归（本次新修）**：自动锁屏熄屏数秒后按电源键点亮并解锁，确认不再出现 8 秒冻屏或 SpringBoard 转圈重启；反复拖动控制中心亮度条不炸 `backboardd`。
+  1. 控制中心拖动亮度、反复开合 10 次，SpringBoard 不重启（F-01）；Safari 刷 B 站 5 分钟以上，不闪黑（F-03a）。
+  2. Safari 播 B 站视频**有声**，音量键有效（F-03b）；klog 中出现 `ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU … route_policy=1->0` 和 `StartIO result=0`。
+  3. 冷启兼容套件后**第一次**点“顶部听筒试音”就从听筒出声；再点双扬，恢复立体声（F-06）。
+  4. 合盖看外屏：锁屏时钟、1:1/2:1 缩放、底栏五胶囊与电源键亮灭正常（F-02 / OUTER-04 / OUTER-05）；打开相机看三摄方向、主摄颜色与清晰度，klog 有 `IMX766 DIAG class=`（F-05 / CAM-04）。
+  5. Wi-Fi 连接设置页快速拿到局域网 IP、不卡 `169.254`（klog 确认 `wifi-net: dhcp link#1 direct`）。
+  6. 异常对照开关：`zizhan_cb_telemetry_guard=0`、`zizhan_coremotion_guard=0`、`zizhan_wifi_linkon_delay_ms=0`、`zizhan_wifi_notify_legacy=1`、`zizhan_longform_route=1`、`zizhan_voicechat_native=1`、`zizhan_webkit_gpu_inject=0`。
+  7. 一并完成 `M1` 双扬/听筒/马达主观签收与 1080p 硬解播放体感。
+- **回退**：根卷回到上一版用 `os-trial-edit.py --reinstall daily-polish-v37-64g --activate`（需手机在 Android、无轮次运行）。
+
+## 2026-12-03（历史）：日用收敛候选在场验收（`next-daily-polish-attended-1203`）
 
 - **镜像位置**：`$ZIZHAN_SRC/out/next-daily-polish-attended-1203/pong-xnu-initial.img`（`1b85d3401b9f…`，GPU 核 `a2bdbd019815…`，源码 `430385d3`）。它挂载机内已刷新的 `daily-polish-v37-64g` 64 GiB 根卷，有声/马达/外屏/三摄/debugd 打开，`pong_autoreset=1800`（30 分钟自动回 fastboot），长按电源键 3 秒随时回 fastboot。同核静音镜像已通过无人值守轮次 `daily-polish-1203`（见 [12-03 记录](2026-12-03-daily-polish-1203.md)）。
 - **在场一键临时启动（零分区写入，只在用户在场时执行）**：

@@ -96,4 +96,14 @@ int main(void) {
   pong_wifi_dhcp_timeline_packet(&tl,false,5,61060);
   assert(tl.in_nak==1 && pong_wifi_dhcp_timeline_class(&tl)==PONG_WIFI_DHCP_STALE_REBOOT);
   assert(tl.links==4);
+
+  /* F-02 (lost-discover): inhibit 802.11 PS during bounded initial DHCP window until ACK. */
+  pong_wifi_dhcp_timeline_link(&tl,false,70000);
+  assert(pong_wifi_dhcp_ps_inhibit(&tl,70000)==0);
+  pong_wifi_dhcp_timeline_link(&tl,true,80000);
+  assert(pong_wifi_dhcp_ps_inhibit(&tl,80000)==1);
+  assert(pong_wifi_dhcp_ps_inhibit(&tl,80000+PONG_WIFI_DHCP_PS_HOLD_MS-1)==1);
+  assert(pong_wifi_dhcp_ps_inhibit(&tl,80000+PONG_WIFI_DHCP_PS_HOLD_MS)==0);
+  pong_wifi_dhcp_timeline_packet(&tl,false,5,81500);
+  assert(pong_wifi_dhcp_ps_inhibit(&tl,81501)==0);
 }

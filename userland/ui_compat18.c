@@ -45,6 +45,7 @@
 #include "zizhan-cllocation18.h"
 #include "zizhan-ipa-install18.h"
 #include "zizhan-debugd18.h"
+#include "zizhan-cb-cm-guard18.h"
 #define ZIZHAN_TZ_WAKE_UI18 1
 #include "zizhan-ui-proc-policy18.h"
 #include "zizhan-tz-wake18.h"
@@ -818,6 +819,202 @@ static void brightness18_image(const struct mach_header *header,intptr_t slide)
     }
 }
 
+/* 22H374 CoreBrightness CBSliderCommitTelemetry crash guard (zizhan-cb-cm-guard18.h).
+ * Opt-out: zizhan_cb_telemetry_guard=0. */
+static atomic_bool cb_telemetry_installed;
+static ptrdiff_t cb_telemetry_container_ivar_off = -1;
+static IMP cb_telemetry_add_original;
+static IMP cb_telemetry_fill_original;
+
+static bool cb_telemetry_props_unsafe(id self)
+{
+    if (!self || cb_telemetry_container_ivar_off < 0) {
+        return false;
+    }
+    id container = nil;
+    memcpy(&container, (const char *)self + cb_telemetry_container_ivar_off, sizeof(container));
+    if (!container) {
+        return false;
+    }
+    SEL copy_sel = sel_registerName("copyPropertyForKey:");
+    if (!class_respondsToSelector(object_getClass(container), copy_sel)) {
+        return false;
+    }
+    Class dict_cls = objc_lookUpClass("NSDictionary");
+    SEL is_kind = sel_registerName("isKindOfClass:");
+    SEL release_sel = sel_registerName("release");
+    if (!dict_cls) {
+        return false;
+    }
+    id brt = ((id(*)(id, SEL, id))objc_msgSend)(container, copy_sel, (id)CFSTR("DisplayBrightness"));
+    const bool has_brt = (brt != nil);
+    const bool brt_dict = has_brt &&
+        ((BOOL(*)(id, SEL, Class))objc_msgSend)(brt, is_kind, dict_cls);
+    if (brt) {
+        ((void(*)(id, SEL))objc_msgSend)(brt, release_sel);
+    }
+    id rlux = ((id(*)(id, SEL, id))objc_msgSend)(container, copy_sel, (id)CFSTR("RLuxStats"));
+    const bool has_rlux = (rlux != nil);
+    const bool rlux_dict = has_rlux &&
+        ((BOOL(*)(id, SEL, Class))objc_msgSend)(rlux, is_kind, dict_cls);
+    if (rlux) {
+        ((void(*)(id, SEL))objc_msgSend)(rlux, release_sel);
+    }
+    const bool skip = zizhan_cb_telemetry_should_skip(false, has_brt, brt_dict, has_rlux, rlux_dict);
+    if (skip) {
+        static unsigned reported;
+        if (__atomic_fetch_add(&reported, 1u, __ATOMIC_RELAXED) < 4u) {
+            fprintf(stderr,
+                    "ZIZHAN_CB_TELEMETRY: skipped non-dict property (DisplayBrightness=%d/%d RLuxStats=%d/%d)\n",
+                    has_brt ? 1 : 0, brt_dict ? 1 : 0, has_rlux ? 1 : 0, rlux_dict ? 1 : 0);
+        }
+    }
+    return skip;
+}
+
+static void cb_telemetry_add_guarded(
+    id self, SEL _cmd, int64_t ts, float slider, float apce, struct zizhan_cb_tracked_state state)
+{
+    if (cb_telemetry_props_unsafe(self)) {
+        return;
+    }
+    if (cb_telemetry_add_original) {
+        ((void(*)(id, SEL, int64_t, float, float, struct zizhan_cb_tracked_state))cb_telemetry_add_original)(
+            self, _cmd, ts, slider, apce, state);
+    }
+}
+
+static void cb_telemetry_fill_guarded(
+    id self, SEL _cmd, void *entry, int64_t ts, float slider, float apce, struct zizhan_cb_tracked_state state)
+{
+    if (cb_telemetry_props_unsafe(self)) {
+        return;
+    }
+    if (cb_telemetry_fill_original) {
+        ((void(*)(id, SEL, void *, int64_t, float, float, struct zizhan_cb_tracked_state))cb_telemetry_fill_original)(
+            self, _cmd, entry, ts, slider, apce, state);
+    }
+}
+
+static void cb_slider_telemetry_policy(void)
+{
+    if (atomic_load_explicit(&cb_telemetry_installed, memory_order_acquire)) {
+        return;
+    }
+    if (strcmp(getprogname(), "backboardd") || boot_option("zizhan_cb_telemetry_guard=0")) {
+        return;
+    }
+    Class cls = objc_lookUpClass("CBSliderCommitTelemetry");
+    if (!cls) {
+        return;
+    }
+    Ivar iv = class_getInstanceVariable(cls, "_displayContainer");
+    Method add_m = class_getInstanceMethod(
+        cls, sel_registerName("addOrUpdateEntryWithTimestamp:slider:apce:andTrackedState:"));
+    Method fill_m = class_getInstanceMethod(
+        cls, sel_registerName("fillEntry:withTimestamp:slider:apce:andTrackedState:"));
+    if (!iv || (!add_m && !fill_m)) {
+        return;
+    }
+    if (atomic_exchange_explicit(&cb_telemetry_installed, true, memory_order_acq_rel)) {
+        return;
+    }
+    cb_telemetry_container_ivar_off = ivar_getOffset(iv);
+    if (add_m) {
+        cb_telemetry_add_original = method_setImplementation(add_m, (IMP)cb_telemetry_add_guarded);
+    }
+    if (fill_m) {
+        cb_telemetry_fill_original = method_setImplementation(fill_m, (IMP)cb_telemetry_fill_guarded);
+    }
+    fprintf(stderr, "ZIZHAN_CB_TELEMETRY: installed guard on CBSliderCommitTelemetry (ivar_off=%td add=%d fill=%d)\n",
+            cb_telemetry_container_ivar_off, add_m ? 1 : 0, fill_m ? 1 : 0);
+}
+
+/* 22H374 CoreMotion CLOrientationNotifier::sendConfiguration() null-device guard (zizhan-cb-cm-guard18.h).
+ * Opt-out: zizhan_coremotion_guard=0. */
+static void (*coremotion18_send_config_original)(void *);
+static atomic_bool coremotion18_installed;
+
+static void coremotion18_send_config(void *notifier)
+{
+    uintptr_t dev = 0;
+    if (notifier) {
+        memcpy(&dev, (const char *)notifier + ZIZHAN_CM_22H374_DEV_FIELD_OFF, sizeof(dev));
+    }
+    if (zizhan_coremotion_should_skip_send_config(false, (uintptr_t)notifier, dev)) {
+        static unsigned skipped;
+        if (__atomic_fetch_add(&skipped, 1u, __ATOMIC_RELAXED) < 8u) {
+            fprintf(stderr,
+                    "ZIZHAN_COREMOTION: skipped sendConfiguration with null orientation device (proc=%s)\n",
+                    getprogname() ? getprogname() : "?");
+        }
+        return;
+    }
+    coremotion18_send_config_original(notifier);
+}
+
+static void coremotion18_image(const struct mach_header *header, intptr_t slide)
+{
+    if (atomic_load_explicit(&coremotion18_installed, memory_order_acquire) ||
+        header->magic != MH_MAGIC_64 || boot_option("zizhan_coremotion_guard=0")) {
+        return;
+    }
+    const struct mach_header_64 *h = (const void *)header;
+    const struct load_command *lc = (const void *)(h + 1);
+    const char *end = (const char *)lc + h->sizeofcmds;
+    bool matched = false;
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        if ((const char *)lc + sizeof(*lc) > end || lc->cmdsize < sizeof(*lc) ||
+            lc->cmdsize > (size_t)(end - (const char *)lc)) {
+            return;
+        }
+        if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command) &&
+            !memcmp(((const struct uuid_command *)lc)->uuid, ZIZHAN_CM_22H374_UUID, sizeof(ZIZHAN_CM_22H374_UUID))) {
+            matched = true;
+        }
+        lc = (const void *)((const char *)lc + lc->cmdsize);
+    }
+    if (!matched) {
+        return;
+    }
+    const uintptr_t offset = (uintptr_t)ZIZHAN_CM_22H374_SEND_CONFIG_OFF;
+    const uintptr_t entry = (uintptr_t)header + offset;
+    const uintptr_t deref_site = entry + (uintptr_t)ZIZHAN_CM_22H374_DEREF_REL_OFF;
+    if (!executable_image_range(h, slide, entry, sizeof(ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED)) ||
+        !executable_image_range(h, slide, deref_site, sizeof(ZIZHAN_CM_22H374_DEREF_EXPECTED)) ||
+        !zizhan_coremotion_code_matches((const uint32_t *)entry, (const uint32_t *)deref_site)) {
+        return;
+    }
+    if (atomic_exchange_explicit(&coremotion18_installed, true, memory_order_acq_rel)) {
+        return;
+    }
+    vm_address_t trampoline = 0;
+    if (vm_allocate(mach_task_self(), &trampoline, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        atomic_store_explicit(&coremotion18_installed, false, memory_order_release);
+        return;
+    }
+    uint32_t back[] = {0x58000050, 0xd61f0200, (uint32_t)(entry + 16), (uint32_t)((entry + 16) >> 32)};
+    memcpy((void *)trampoline, ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED,
+           sizeof(ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED));
+    memcpy((void *)(trampoline + 16), back, sizeof(back));
+    sys_icache_invalidate((void *)trampoline, 32);
+    if (vm_protect(mach_task_self(), trampoline, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        (void)vm_deallocate(mach_task_self(), trampoline, vm_page_size);
+        atomic_store_explicit(&coremotion18_installed, false, memory_order_release);
+        return;
+    }
+    const uintptr_t replacement = (uintptr_t)coremotion18_send_config;
+    const uint32_t jump[] = {0x58000050, 0xd61f0200, (uint32_t)replacement, (uint32_t)(replacement >> 32)};
+    coremotion18_send_config_original = (void(*)(void *))trampoline;
+    if (!install_compositor_code(header, slide, offset, ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED,
+                                 jump, sizeof(ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED),
+                                 "CoreMotion sendConfiguration null-device guard")) {
+        coremotion18_send_config_original = NULL;
+        (void)vm_deallocate(mach_task_self(), trampoline, vm_page_size);
+        atomic_store_explicit(&coremotion18_installed, false, memory_order_release);
+    }
+}
+
 /* This build's generated deviceSupportsDynamicIsland getter calls
  * MGGetBoolAnswer with this exact key. Keep every other answer native: in
  * particular this does not advertise Face ID, telephony or camera hardware.
@@ -1390,6 +1587,8 @@ static void zizhan_cllocation_policy(void);
 static void compositor_image(const struct mach_header *header,intptr_t slide)
 {
     brightness18_image(header,slide);
+    cb_slider_telemetry_policy();
+    coremotion18_image(header,slide);
     phone_gestalt_image(header,slide);
     phone_presentation();
     phone_selector_image(header,slide);

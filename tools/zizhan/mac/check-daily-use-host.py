@@ -33,6 +33,8 @@ def main():
         "zizhan-audio-session18.py",
         # Gate A: zizhan_webkit_gpu_inject=0 runtime switch for the WebKit GPU injection.
         "zizhan-inject18.py",
+        # 2026-12-06 attended wake/unlock crash guards (CoreBrightness telemetry & CoreMotion null device).
+        "zizhan-cb-cm-guard18.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

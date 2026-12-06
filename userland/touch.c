@@ -18,6 +18,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include "touch.h"
+#include "zizhan-cb-cm-guard18.h"
 #include "zizhan-oslog18.h"
 #include "zizhan-cllocation18.h"
 #define say(...) fprintf(stderr,__VA_ARGS__)
@@ -253,7 +254,7 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 		if (service == NULL) {
             sleep(1);continue;
 		}
-		for (int tenths = 0; tenths < 20 && !__atomic_load_n(&made->opened,__ATOMIC_ACQUIRE); tenths++) {
+		for (int tenths = 0; tenths < ZIZHAN_TOUCH_OPEN_TENTHS && !__atomic_load_n(&made->opened,__ATOMIC_ACQUIRE); tenths++) {
 			usleep(100000);
 		}
 		if (__atomic_load_n(&made->opened,__ATOMIC_ACQUIRE)) {

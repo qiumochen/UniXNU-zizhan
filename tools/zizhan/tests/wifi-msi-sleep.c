@@ -95,6 +95,12 @@ static void test_wifi02_sleep_and_dark_wake(void)
     assert(pong_wifi_want_ps(2u, 1, 0, expired) == 1);
     assert(pong_wifi_effective_idle_ms(5u, 1, expired, 0) == 50u);
     assert(pong_wifi_effective_raise_ms(100u, 1, expired, 0) == 500u);
+
+    /* F-02: DHCP pending inhibits 802.11 PS on display-off, but never overrides deep sleep or ps_mode=1 */
+    assert(pong_wifi_want_ps_dhcp(2u, 1, 0, 0, 1) == 0);
+    assert(pong_wifi_want_ps_dhcp(2u, 1, 0, 0, 0) == 1);
+    assert(pong_wifi_want_ps_dhcp(2u, 1, 1, 0, 1) == 1);
+    assert(pong_wifi_want_ps_dhcp(1u, 1, 0, 0, 1) == 1);
 }
 
 static void test_perf02a_p01_irq_gate_and_busy_budget(void)

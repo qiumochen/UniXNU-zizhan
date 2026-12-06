@@ -134,6 +134,16 @@ static inline int pong_wifi_want_ps(uint32_t ps_mode,
     return display_off ? 1 : 0;
 }
 
+static inline int pong_wifi_want_ps_dhcp(uint32_t ps_mode,
+                                         int display_off,
+                                         int system_asleep,
+                                         int wake_boost,
+                                         int dhcp_pending)
+{
+    return pong_wifi_want_ps(ps_mode, display_off, system_asleep,
+                             (wake_boost || dhcp_pending) ? 1 : 0);
+}
+
 static inline uint32_t pong_wifi_effective_idle_ms(uint32_t base_idle_ms,
                                                    int display_off,
                                                    int wake_boost,

@@ -192,4 +192,21 @@ static inline const char *pong_wifi_dhcp_delay_name(enum pong_wifi_dhcp_delay d)
     }
     return "unknown";
 }
+
+/* F-02 (lost-discover): while the initial DHCP exchange on a freshly brought-up link
+ * has not yet received an ACK, keep 802.11 CAM awake for a bounded window so an early
+ * display-off transition does not enable 802.11 power save and drop DHCP OFFER/ACK. */
+#define PONG_WIFI_DHCP_PS_HOLD_MS 15000ull
+
+static inline int pong_wifi_dhcp_ps_inhibit(const struct pong_wifi_dhcp_timeline *t,
+                                            uint64_t now_ms)
+{
+    if (!t || !t->up || t->acked) {
+        return 0;
+    }
+    if (now_ms < t->link_ms) {
+        return 0;
+    }
+    return (now_ms - t->link_ms) < PONG_WIFI_DHCP_PS_HOLD_MS ? 1 : 0;
+}
 #endif

@@ -11,23 +11,24 @@ int main(void)
     /* Preserve connect/down/connect edges, including their actual result
      * and key state, instead of reducing them to the last link level. */
     const struct pong_wifi_notification transitions[] = {
-        {3, 0, -42, 1}, {4, -1, 0, 0}, {3, 0, -55, 1},
-        {3, 21, 0, 1}, {3, 0, -31, 0}
+        {3, 0, -42, 1, 10}, {4, -1, 0, 0, 11}, {3, 0, -55, 1, 12},
+        {3, 21, 0, 1, 13}, {3, 0, -31, 0, 14}
     };
-    for (unsigned i = 0; i < sizeof(transitions)/sizeof(transitions[0]); ++i)
+    for (unsigned i = 0; i < sizeof(transitions)/sizeof(transitions[0]); ++i) {
         assert(pong_wifi_notification_push(&q, transitions[i]));
+    }
     for (unsigned i = 0; i < sizeof(transitions)/sizeof(transitions[0]); ++i) {
         assert(pong_wifi_notification_pop(&q, &out));
         assert(out.kind == transitions[i].kind && out.result == transitions[i].result);
-        assert(out.rssi == transitions[i].rssi && out.keyed == transitions[i].keyed);
+        assert(out.rssi == transitions[i].rssi && out.keyed == transitions[i].keyed && out.gen == transitions[i].gen);
     }
     /* Several laps exercise wrapped occupancy and full-queue refusal. */
     for (unsigned lap = 0; lap < 4; ++lap) {
         for (unsigned i = 0; i < PONG_WIFI_NOTIFY_CAPACITY; ++i) {
-            struct pong_wifi_notification event = {1, (int)(lap*100+i), 0, 0};
+            struct pong_wifi_notification event = {1, (int)(lap*100+i), 0, 0, lap * 100u + i};
             assert(pong_wifi_notification_push(&q, event));
         }
-        struct pong_wifi_notification extra = {3, 999, -20, 1};
+        struct pong_wifi_notification extra = {3, 999, -20, 1, 999};
         assert(!pong_wifi_notification_push(&q, extra));
         for (unsigned i = 0; i < PONG_WIFI_NOTIFY_CAPACITY; ++i) {
             assert(pong_wifi_notification_pop(&q, &out));
@@ -38,7 +39,7 @@ int main(void)
      * failure notification; stale success must not reappear afterward. */
     assert(pong_wifi_notification_push(&q, transitions[0]));
     pong_wifi_notification_reset(&q);
-    struct pong_wifi_notification failure = {5, 1, 0, 0};
+    struct pong_wifi_notification failure = {5, 1, 0, 0, 0};
     assert(pong_wifi_notification_push(&q, failure));
     assert(pong_wifi_notification_pop(&q, &out) && out.kind == 5);
     assert(!pong_wifi_notification_pop(&q, &out));
@@ -93,8 +94,16 @@ int main(void)
             assert(!ok || (a[na - 1] == PONG_WIFI_STEP_LINK_ON && b[0] == PONG_WIFI_STEP_LINK_ON));
         }
     }
+    /* F-02 (lost-discover): WPA2 settle delay before KEV_DL_LINK_ON. */
+    assert(pong_wifi_linkon_delay_ms(true, true, false, PONG_WIFI_LINKON_DELAY_DEFAULT_MS) == 250u);
+    assert(pong_wifi_linkon_delay_ms(true, true, false, 0u) == 0u);
+    assert(pong_wifi_linkon_delay_ms(true, true, false, 9999u) == PONG_WIFI_LINKON_DELAY_MAX_MS);
+    assert(pong_wifi_linkon_delay_ms(true, false, false, 250u) == 0u);
+    assert(pong_wifi_linkon_delay_ms(false, true, false, 250u) == 0u);
+    assert(pong_wifi_linkon_delay_ms(true, true, true, 250u) == 0u);
     puts("PASS: notification FIFO preserves link edges, bounds occupancy and removes stale completions on failure");
     puts("PASS: join delivery publishes SSID/BSSID/RSN before KEV_DL_LINK_ON, failures never link on");
     puts("PASS: zizhan_wifi_notify_legacy=1 restores link-on first with the same event set");
+    puts("PASS: WPA2 link-on settle delay respects keyed/legacy/clamp bounds");
     return 0;
 }

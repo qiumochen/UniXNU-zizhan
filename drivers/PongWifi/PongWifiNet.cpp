@@ -47,6 +47,10 @@ extern "C" volatile uint64_t pong_wifi_progress[3];
 static bool gProgressDiagnostic;
 // zizhan_wifi_notify_legacy=1: the pre-F-02 join notification order (PongWifiNotify.h).
 static bool gNotifyLegacy;
+// zizhan_wifi_linkon_delay_ms=<N>: WPA2 settle window before KEV_DL_LINK_ON (0 disables).
+static uint32_t gLinkOnDelayMs = PONG_WIFI_LINKON_DELAY_DEFAULT_MS;
+static uint32_t gAssocGen;
+static bool gLinkOnPending;
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void pong_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
 
@@ -172,6 +176,7 @@ void post_event(uint32_t code, const void *payload, size_t length) {
 void post_link(bool up) {
   if (!gIf) return;
   lck_mtx_lock(gLock);
+  gLinkOnPending = false;
   if (gLease.up != up) pong_wifi_lease_link(&gLease, up);
   pong_wifi_dhcp_timeline_link(&gDhcpTimeline, up, lease_clock_ms());
   lck_mtx_unlock(gLock);
@@ -193,9 +198,9 @@ void queue_notification_locked(pong_wifi_notification event) {
   if(!pong_wifi_notification_push(&gNotificationQueue,event)) {
     log(3,"wifi-net: notification queue overflow; interface failed");
     __atomic_store_n(&gFailed,true,__ATOMIC_RELEASE);gPower=false;
-    gAssocResult=kAssocFailed;gScanning=0;
+    gAssocResult=kAssocFailed;gScanning=0;++gAssocGen;gLinkOnPending=false;
     pong_wifi_notification_reset(&gNotificationQueue);
-    pong_wifi_notification failure={NotifyFailed,1,0,0};
+    pong_wifi_notification failure={NotifyFailed,1,0,0,0};
     pong_wifi_notification_push(&gNotificationQueue,failure);
   }
   thread_call_enter(gNotifications);
@@ -218,6 +223,9 @@ void deliver_notifications(thread_call_param_t,thread_call_param_t) {
       // zizhan_wifi_notify_legacy=1 keeps the old link-on-first order.
       pong_wifi_assoc_step steps[PONG_WIFI_ASSOC_STEPS_MAX];
       const unsigned count=pong_wifi_assoc_sequence(event.result==NW_RES_OK,event.keyed!=0,gNotifyLegacy,steps);
+      const uint32_t linkon_delay=pong_wifi_linkon_delay_ms(
+          event.result==NW_RES_OK,event.keyed!=0,gNotifyLegacy,gLinkOnDelayMs);
+      bool linkon_canceled=false;
       for(unsigned i=0;i<count;++i) {
         switch(steps[i]) {
         case PONG_WIFI_STEP_ASSOC_DONE:post_event(kEvAssocDone,nullptr,0);break;
@@ -229,11 +237,28 @@ void deliver_notifications(thread_call_param_t,thread_call_param_t) {
           break;
         }
         case PONG_WIFI_STEP_RSN_DONE:post_event(kEvRsnHandshakeDone,nullptr,0);break;
-        case PONG_WIFI_STEP_LINK_ON:post_link(true);break;
+        case PONG_WIFI_STEP_LINK_ON: {
+          if(linkon_delay>0u) {
+            IOSleep(linkon_delay);
+          }
+          lck_mtx_lock(gLock);
+          const bool stale=(__atomic_load_n(&gFailed,__ATOMIC_ACQUIRE) || gAssocGen!=event.gen);
+          if(stale) {
+            gLinkOnPending=false;
+          }
+          lck_mtx_unlock(gLock);
+          if(stale) {
+            linkon_canceled=true;
+          } else {
+            post_link(true);
+          }
+          break;
+        }
         }
       }
-      log(6,"wifi-net: association notifications delivered result %d (%s)",event.result,
-          gNotifyLegacy?"legacy link-on first":"link-on last");
+      log(6,"wifi-net: association notifications delivered result %d (%s, delay %u ms%s)",event.result,
+          gNotifyLegacy?"legacy link-on first":"link-on last",linkon_delay,
+          linkon_canceled?", link-on canceled":"");
       break;
     }
     case NotifyLost: {
@@ -248,12 +273,12 @@ void deliver_notifications(thread_call_param_t,thread_call_param_t) {
   }
 }
 void notify_locked(unsigned events) {
-  pong_wifi_notification event={NotifyControl,static_cast<int32_t>(events),0,0};
+  pong_wifi_notification event={NotifyControl,static_cast<int32_t>(events),0,0,0};
   queue_notification_locked(event);
 }
 void on_scan_done() {
   lck_mtx_lock(gLock);gScanning=0;gScanCursor=0;
-  pong_wifi_notification event={NotifyScan,0,0,0};queue_notification_locked(event);
+  pong_wifi_notification event={NotifyScan,0,0,0,0};queue_notification_locked(event);
   lck_mtx_unlock(gLock);
 }
 thread_call_t gCachedScan;
@@ -262,14 +287,17 @@ void on_connect_done(int result) {
   nw_wifi_status status={};nw_wifi_status_get(&status);
   lck_mtx_lock(gLock);
   gAssocResult=result==NW_RES_OK?kAssocOk:result==NW_RES_BAD_KEY?kAssocBadKey:result==NW_RES_TIMEOUT?kAssocTimeout:kAssocFailed;
+  const uint32_t gen=++gAssocGen;
+  gLinkOnPending=(result==NW_RES_OK);
   // NW_RES_OK follows actual key installation/STA_AUTHORIZED for WPA2.
-  pong_wifi_notification event={NotifyAssociate,result,status.signal_dbm,gKeyed?1u:0u};
+  pong_wifi_notification event={NotifyAssociate,result,status.signal_dbm,gKeyed?1u:0u,gen};
   queue_notification_locked(event);lck_mtx_unlock(gLock);
   log(6,"wifi-net: join finished: module result %d",result);
 }
 void on_link_lost(int reason) {
   log(6,"wifi-net: link lost: reason %d",reason);
-  lck_mtx_lock(gLock);pong_wifi_notification event={NotifyLost,reason,0,0};queue_notification_locked(event);lck_mtx_unlock(gLock);
+  lck_mtx_lock(gLock);++gAssocGen;gLinkOnPending=false;
+  pong_wifi_notification event={NotifyLost,reason,0,0,0};queue_notification_locked(event);lck_mtx_unlock(gLock);
 }
 
 // What the address configuration exchanges, as it crosses the interface: DHCP messages (type, transaction, offered address) and ARP, the first
@@ -476,7 +504,7 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if(rq.req_len<12)return EINVAL; if (copy_in(rq, in, sizeof in, kernel)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) {nw_wifi_disconnect();pong_wifi_wake();} notify_locked(NotifyPower); return 0; }
+    case kPower: { uint32_t in[6]; if(rq.req_len<12)return EINVAL; if (copy_in(rq, in, sizeof in, kernel)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) {++gAssocGen;gLinkOnPending=false;nw_wifi_disconnect();pong_wifi_wake();} notify_locked(NotifyPower); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if(!gPower)return ENETDOWN;
       if(rq.req_len<20)return EINVAL;
@@ -523,13 +551,13 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
       // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits
       unsigned keyLength = a.key_length;
       if (hasKey && a.key_cipher == 6 && a.key_length == 32) { static const char hex[] = "0123456789abcdef"; for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; } keyLength = 64; }
-      gAssocResult = kAssocFailed; gUserJoin = true;
+      gAssocResult = kAssocFailed; gUserJoin = true; ++gAssocGen; gLinkOnPending = false;
       log(6, "wifi-net: join: ssid length %u, bssid given %d, key length %u cipher %u", a.ssid_length, hasBssid, a.key_length, a.key_cipher);
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       if(!r)pong_wifi_wake();
       return r ? EINVAL : 0; }
-    case kDisassociate: case kDeauth: gUserJoin = true; log(6, "wifi-net: leave"); nw_wifi_disconnect();pong_wifi_wake(); notify_locked(NotifyLinkDown); return 0;
+    case kDisassociate: case kDeauth: gUserJoin = true; ++gAssocGen; gLinkOnPending = false; log(6, "wifi-net: leave"); nw_wifi_disconnect();pong_wifi_wake(); notify_locked(NotifyLinkDown); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     default: return EOPNOTSUPP;
     }
@@ -986,15 +1014,25 @@ extern "C" bool pong_wifi_net_prepare(void) {
 
 // Failure completes outstanding asynchronous requests; wifid must not wait
 // indefinitely for scan/join events from a stopped firmware dispatcher.
+extern "C" int pong_wifi_dhcp_pending(void) {
+  if (!gLock || __atomic_load_n(&gFailed, __ATOMIC_ACQUIRE)) {
+    return 0;
+  }
+  lck_mtx_lock(gLock);
+  const int pending = (gLinkOnPending || pong_wifi_dhcp_ps_inhibit(&gDhcpTimeline, lease_clock_ms())) ? 1 : 0;
+  lck_mtx_unlock(gLock);
+  return pending;
+}
+
 extern "C" void pong_wifi_net_failed(void) {
   if (!gLock) return;
   lck_mtx_lock(gLock);
   __atomic_store_n(&gFailed,true,__ATOMIC_RELEASE); gPower = false;
   bool scanning = gScanning != 0;
-  gScanning = 0; gScanCursor = 0; gAssocResult = kAssocFailed;
+  gScanning = 0; gScanCursor = 0; gAssocResult = kAssocFailed; ++gAssocGen; gLinkOnPending = false;
   if (gCachedScan) thread_call_cancel(gCachedScan);
   pong_wifi_notification_reset(&gNotificationQueue);
-  if(gIf) { pong_wifi_notification event={NotifyFailed,scanning?1:0,0,0};queue_notification_locked(event); }
+  if(gIf) { pong_wifi_notification event={NotifyFailed,scanning?1:0,0,0,0};queue_notification_locked(event); }
   lck_mtx_unlock(gLock);
 }
 
@@ -1008,6 +1046,11 @@ extern "C" void pong_wifi_net_start(const uint8_t mac[6]) {
   gNotifyLegacy = PE_parse_boot_argn("zizhan_wifi_notify_legacy", &legacy, sizeof(legacy)) && legacy == 1;
   if (gNotifyLegacy) {
     log(5, "wifi-net: zizhan_wifi_notify_legacy=1, join notifications use the pre-F-02 order");
+  }
+  uint32_t delay_arg = PONG_WIFI_LINKON_DELAY_DEFAULT_MS;
+  if (PE_parse_boot_argn("zizhan_wifi_linkon_delay_ms", &delay_arg, sizeof(delay_arg))) {
+    gLinkOnDelayMs = delay_arg > PONG_WIFI_LINKON_DELAY_MAX_MS ? PONG_WIFI_LINKON_DELAY_MAX_MS : delay_arg;
+    log(5, "wifi-net: zizhan_wifi_linkon_delay_ms=%u", gLinkOnDelayMs);
   }
   uint32_t test = 0, cycle = 0;
   gCycleTest = PE_parse_boot_argn("pong_wifi_test", &test, sizeof(test)) && test == 1 &&

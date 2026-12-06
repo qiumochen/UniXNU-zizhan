@@ -10,6 +10,7 @@ struct pong_wifi_notification {
     uint32_t kind;
     int32_t result, rssi;
     uint32_t keyed;
+    uint32_t gen;
 };
 #define PONG_WIFI_NOTIFY_CAPACITY 32
 struct pong_wifi_notification_queue {
@@ -86,5 +87,24 @@ static inline unsigned pong_wifi_assoc_sequence(bool ok, bool keyed, bool legacy
     }
     out[n++] = PONG_WIFI_STEP_LINK_ON;
     return n;
+}
+
+/* F-02 (lost-discover): after EAPOL M4 completes and PTK/GTK + STA_AUTHORIZED WMI
+ * commands are queued, give the firmware and AP a bounded settle window before
+ * posting KEV_DL_LINK_ON so ipconfigd's first DHCP DISCOVER is not dropped on an
+ * unkeyed/unready data path. Legacy mode and open networks keep 0 ms delay. */
+#define PONG_WIFI_LINKON_DELAY_DEFAULT_MS 250u
+#define PONG_WIFI_LINKON_DELAY_MAX_MS 2000u
+
+static inline uint32_t pong_wifi_linkon_delay_ms(bool ok, bool keyed, bool legacy,
+                                                 uint32_t configured_ms)
+{
+    if (!ok || !keyed || legacy) {
+        return 0u;
+    }
+    if (configured_ms > PONG_WIFI_LINKON_DELAY_MAX_MS) {
+        return PONG_WIFI_LINKON_DELAY_MAX_MS;
+    }
+    return configured_ms;
 }
 #endif

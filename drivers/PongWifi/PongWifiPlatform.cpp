@@ -25,6 +25,7 @@ void pong11_lx_irq_raise_all(void);
 void pong_wifi_net_start(const uint8_t mac[6]);
 bool pong_wifi_net_prepare(void);
 bool pong_wifi_net_has_ipv4(void);
+int pong_wifi_dhcp_pending(void);
 void pong_wifi_net_diagnostics(void);
 void pong_wifi_net_failed(void);
 int nw_wifi_firmware_error(void);
@@ -744,11 +745,12 @@ void worker(void *,wait_result_t) {
     static uint64_t aspmAt;
     if(aspmMode==1&&aspmAt!=~0ull){if(!aspmAt){aspmAt=now()+30000;}else if(now()>=aspmAt){aspmAt=~0ull;enableAspm();}}
     if(psMode==2) {
-     const int wantPs=pong_wifi_want_ps(
+     const int wantPs=pong_wifi_want_ps_dhcp(
          psMode,
          zizhan_display_power_state()==0?1:0,
          __atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0?1:0,
-         pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)));
+         pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
+         pong_wifi_dhcp_pending());
      if(wantPs!=psShown){psShown=wantPs;nw_wifi_set_ps(wantPs);}
     }
     progress(5);testNetwork(st);
@@ -828,11 +830,12 @@ extern "C" int pong_wifi_irq_due(uint64_t t) {
 // POWER-06: 802.11 station power save (build-pong-ath11k.py patches the shared nw_sta). zizhan_wifi_ps=1 always, =2 (default) while
 // the display is off (the worker follows the display and calls nw_wifi_set_ps); the wanted state at each link-up comes from here.
 extern "C" int pong_wifi_ps(void) {
- return pong_wifi_want_ps(
+ return pong_wifi_want_ps_dhcp(
      psMode,
      zizhan_display_power_state()==0?1:0,
      __atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0?1:0,
-     pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)));
+     pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
+     pong_wifi_dhcp_pending());
 }
 extern "C" void pong_wifi_set_system_sleep(int asleep) {
  if(asleep) {

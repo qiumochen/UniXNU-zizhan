@@ -102,6 +102,20 @@ rm -f "$KLOG_MARKER"
 bash "$S/UniXNU-zizhan/tools/zizhan/mac/decode-shots.sh" "$RUN" || echo "$(ts) screenshot decoding failed; inspect $L/$RUN.txt"
 rm -f "$L/$RUN.wifi-summary.txt"
 python3 "$S/UniXNU-zizhan/tools/zizhan/mac/wifi-stage.py" "$L/$RUN.txt" > "$L/$RUN.wifi-summary.txt" || { rm -f "$L/$RUN.wifi-summary.txt"; echo "$(ts) Wi-Fi summary failed; inspect $L/$RUN.txt"; }
+# Unified post-round doctor + crash-triage gate card (non-blocking unless ZIZHAN_CYCLE_STRICT_GATE=1).
+SMOKE_PY="$REPO_ROOT/tools/zizhan/mac/zizhan-pre-attended-smoke.py"
+if [ -f "$SMOKE_PY" ]; then
+  rm -f "$L/$RUN.gate-summary.md" "$L/$RUN.gate-summary.json"
+  if python3 "$SMOKE_PY" --klog-only "$L/$RUN.txt" --label "$RUN" \
+      --md "$L/$RUN.gate-summary.md" --json "$L/$RUN.gate-summary.json" --quiet; then
+    echo "$(ts) unified gate PASS (saved $L/$RUN.gate-summary.md)"
+  else
+    echo "$(ts) unified gate BLOCK (see $L/$RUN.gate-summary.md)"
+    if [ "${ZIZHAN_CYCLE_STRICT_GATE:-0}" = 1 ]; then
+      exit 9
+    fi
+  fi
+fi
 # ADB and logfs can appear before Android framework startup completes (g396).
 # Preserve fresh logs first, then require a bounded target/completion witness.
 python3 "$S/UniXNU-zizhan/tools/zizhan/mac/wait-android.py" \

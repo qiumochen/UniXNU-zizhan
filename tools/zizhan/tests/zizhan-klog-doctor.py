@@ -294,6 +294,88 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertIn("<LAN_IP>", out_txt)
             self.assertIn("<REDACTED_TOKEN>", out_txt)
 
+    def test_userland_daemon_redlines_wifi_dhcp_and_clock_jump(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-ul-") as td:
+            td_p = Path(td)
+
+            # 1. Known benign launchd noise + mild lost-discover (<=5s, <5 discovers) stays PASS with warning
+            benign_p = td_p / "benign.txt"
+            benign_j = td_p / "benign.json"
+            benign_p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "com.apple.xpc.launchd|2026-12-03 03:32:16.126465 (pid/230/com.apple.MessagesBlastDoorService.4B6E [255]) <Notice>: exited due to SIGTRAP | sent by exc handler[255]",
+                        "com.apple.xpc.launchd|2026-12-03 03:32:16.128318 (user/501/com.apple.wifip2pd) <Notice>: Service only ran for 0 seconds. Pushing respawn out by 10 seconds.",
+                        "com.apple.xpc.launchd|2026-12-03 03:32:17.000000 (user/501/com.apple.spaceattributiond) <Notice>: Service only ran for 0 seconds. Pushing respawn out by 10 seconds.",
+                        "PongWifi[6]: wifi-net: dhcp link#1 lost-discover first-out 1 out 3 (discover 2 request 1) in offer 2 nak 0 ack-after 2695 ms",
+                    ]
+                )
+            )
+            r_ben = self._run_doctor([str(benign_p), "--json", str(benign_j), "--quiet"])
+            self.assertEqual(r_ben.returncode, 0, r_ben.stderr)
+            doc_ben = json.loads(benign_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc_ben["overall_verdict"], "PASS")
+            self.assertEqual(doc_ben["redlines"]["categories"]["core_daemon_crash"]["count"], 0)
+            self.assertEqual(doc_ben["redlines"]["categories"]["launchd_throttle"]["count"], 0)
+            self.assertEqual(doc_ben["redlines"]["categories"]["wifi_dhcp_stall"]["count"], 0)
+            self.assertEqual(doc_ben["wifi"]["dhcp_lost_discover_links"], 1)
+            self.assertEqual(doc_ben["wifi"]["dhcp_ack_after_ms"], 2695)
+            self.assertTrue(any("lost-discover" in w for w in doc_ben["warnings"]))
+
+            # 2. Core daemon crash, launchd throttle, ObjC uncaught exc, severe DHCP stall, and NTP clock jump
+            ul_injections = {
+                "core_daemon_crash": "com.apple.xpc.launchd|2026-12-03 03:32:39.755922 (user/501/com.apple.backboardd [43]) <Notice>: exited due to SIGABRT | sent by backboardd[43], ran for 39926ms",
+                "launchd_throttle": "com.apple.xpc.launchd|2026-12-06 18:48:45.332919 (user/501/com.apple.backboardd) <Notice>: Service only ran for 2 seconds. Pushing respawn out by 8 seconds.",
+                "objc_uncaught_exc": "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: '-[__NSCFNumber objectForKey:]: unrecognized selector'",
+                "wifi_dhcp_stall": "PongWifi[6]: wifi-net: dhcp link#1 lost-discover first-out 1 out 8 (discover 7 request 1) in offer 2 nak 0 ack-after 23968 ms",
+            }
+            for cat, line in ul_injections.items():
+                kp = td_p / f"ul-{cat}.txt"
+                jp = td_p / f"ul-{cat}.json"
+                kp.write_bytes(build_synthetic_klog(extra_lines=[line]))
+                res = self._run_doctor([str(kp), "--json", str(jp), "--quiet"])
+                self.assertEqual(res.returncode, 1, f"expected rc=1 for {cat}")
+                doc = json.loads(jp.read_text(encoding="utf-8"))
+                self.assertEqual(doc["overall_verdict"], "FAIL")
+                self.assertEqual(doc["redlines"]["categories"][cat]["count"], 1)
+
+            # 3. Paired `*** Terminating app` + `libc++abi: terminating` counts as 1 hit (not 2)
+            pair_p = td_p / "objc-pair.txt"
+            pair_j = td_p / "objc-pair.json"
+            pair_p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: 'bad'",
+                        "*** First throw call stack:",
+                        "(0x18fb11c88 0x18d299d8c)",
+                        "libc++abi: terminating due to uncaught exception of type NSException",
+                    ]
+                )
+            )
+            r_pair = self._run_doctor([str(pair_p), "--json", str(pair_j), "--quiet"])
+            self.assertEqual(r_pair.returncode, 1)
+            doc_pair = json.loads(pair_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc_pair["redlines"]["categories"]["objc_uncaught_exc"]["count"], 1)
+
+            # 4. --allow-daemon-crash exempts controlled chaos daemon restart
+            chaos_p = td_p / "chaos.txt"
+            chaos_j = td_p / "chaos.json"
+            chaos_p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "com.apple.xpc.launchd|2026-12-03 03:32:39.000000 (user/501/com.apple.backboardd [43]) <Notice>: exited due to SIGABRT | sent by backboardd[43]",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:42.000000 (user/501/com.apple.timed [46]) <Notice>: service state: running",
+                    ]
+                )
+            )
+            r_ch = self._run_doctor(
+                [str(chaos_p), "--allow-daemon-crash", "com\\.apple\\.backboardd", "--json", str(chaos_j), "--quiet"]
+            )
+            self.assertEqual(r_ch.returncode, 0, r_ch.stderr)
+            doc_ch = json.loads(chaos_j.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(doc_ch["boot_milestones"]["clock_jump_max_s"], 300000)
+            self.assertTrue(any("墙钟跳变" in w for w in doc_ch["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -259,6 +259,71 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertEqual(doc_nodsc["symbolication_tier"], "unsymbolicated_offset")
             self.assertFalse(doc_nodsc["dsc_configured"])
 
+    def test_objc_uncaught_launchd_daemon_throttle_and_jetsam(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-objc-") as td:
+            td_p = Path(td)
+            dsc_dir = td_p / "dsc"
+            dsc_dir.mkdir()
+            (dsc_dir / "CoreBrightness").write_bytes(
+                build_synthetic_macho64(
+                    0x1B6E60000,
+                    "7777777788889999aaaabbbbccccdddd",
+                    [(0x669C, "_CBSliderCommitTelemetry_fillEntry")],
+                )
+            )
+            (dsc_dir / "CoreMotion").write_bytes(
+                build_synthetic_macho64(
+                    0x18F640000,
+                    "888888889999aaaabbbbccccddddeeee",
+                    [(0x38C0, "_CMMotionCrashTarget")],
+                )
+            )
+
+            slide = 0xD170000
+            log_p = td_p / "attended.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "com.apple.xpc.launchd|2026-12-03 03:32:17.859067 (pid/236/com.apple.MessagesBlastDoorService.4B6E [255]) <Notice>: exited due to SIGTRAP | sent by exc handler[255]",
+                        "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: '-[__NSCFNumber objectForKey:]: unrecognized selector sent to instance 0x1015fb580'",
+                        "*** First throw call stack:",
+                        f"(0x{0x1B6E667F4 + slide:x})",
+                        "libc++abi: terminating due to uncaught exception of type NSException",
+                        "com.apple.xpc.launchd|2026-12-03 03:32:39.755922 (user/501/com.apple.backboardd [43]) <Notice>: exited due to SIGABRT | sent by backboardd[43], ran for 39926ms",
+                        f"Pong UI crash: SpringBoard[364] exception=1 code=0x1/0x0 pc=0x{0x18F6439AC + slide:x} lr=0x{0x18F64399C + slide:x} sp=0x16fe24270 cache_slide=0x{slide:x}",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:45.234445 (user/501/com.apple.SpringBoard [364]) <Notice>: exited due to SIGSEGV | sent by exc handler[364], ran for 2489ms",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:45.332579 (user/501/com.apple.backboardd [357]) <Notice>: exited due to SIGSEGV | sent by exc handler[357], ran for 2769ms",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:45.332919 (user/501/com.apple.backboardd) <Notice>: Service only ran for 2 seconds. Pushing respawn out by 8 seconds.",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:47.972432 (user/501/com.apple.pluginkit.pkreporter [361]) <Notice>: exited with exit reason (namespace: 1 code: 0x7) - JETSAM_REASON_MEMORY_PERPROCESSLIMIT, ran for 5473ms",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "out.json"
+            res = self._run_triage(
+                [str(log_p), "--dsc-dir", str(dsc_dir), "--json", str(out_j), "--fail-on-crash", "--quiet"]
+            )
+            self.assertEqual(res.returncode, 1)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            # Exactly 4 deduplicated cards: backboardd[43] (objc), SpringBoard[364] (pong_ui), backboardd[357] (launchd), pkreporter[361] (jetsam)
+            self.assertEqual(doc["crash_count"], 4)
+            by_key = {(c["process"], c["pid"]): c for c in doc["crashes"]}
+            self.assertIn(("backboardd", 43), by_key)
+            self.assertEqual(by_key[("backboardd", 43)]["source_kind"], "objc_uncaught_exception")
+            self.assertIn("CoreBrightness: CBSliderCommitTelemetry_fillEntry", by_key[("backboardd", 43)]["frames"][0]["symbol"])
+
+            self.assertIn(("SpringBoard", 364), by_key)
+            self.assertEqual(by_key[("SpringBoard", 364)]["source_kind"], "pong_ui_exception")
+            self.assertIn("CoreMotion: CMMotionCrashTarget", by_key[("SpringBoard", 364)]["frames"][0]["symbol"])
+
+            self.assertIn(("backboardd", 357), by_key)
+            self.assertEqual(by_key[("backboardd", 357)]["source_kind"], "launchd_daemon_crash")
+            self.assertIn("respawn throttled +8s", by_key[("backboardd", 357)]["abort_reason"])
+
+            self.assertIn(("pkreporter", 361), by_key)
+            self.assertEqual(by_key[("pkreporter", 361)]["category"], "JETSAM_OOM")
+
 
 if __name__ == "__main__":
     unittest.main()

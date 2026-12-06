@@ -1,6 +1,33 @@
 # 待人工验证清单
 
-## 2026-12-06：唤醒崩溃守卫 + Wi-Fi `direct` 首租 + 日用收敛在场验收（主验收镜像 `next-fix-cb-cm-wifi-attended-1206`）
+## 2026-12-06 深夜（精简版，约 5–10 分钟）：全静音自动化闭环后仅剩物理与主观项（主验收镜像 `next-fix-sleep-race-attended-1206`）
+
+- **镜像位置**：`$ZIZHAN_SRC/out/next-fix-sleep-race-attended-1206/pong-xnu-initial.img`（`c374e95fb7c1…`，GPU 核 `ca5e684fe04e…`，含 `zizhan_debugd` `backboardd` `uid=501` 鉴权修复、`0053` 锁屏/唤醒睡眠取消竞态保护与 `locationd`/`CoreBrightness`/`CoreMotion`/`AegirPoster` 全部守卫）。挂载机内已刷新的 **`soak-auto-v44-64g`** 64 GiB 根卷（`libpong-ui18.dylib` `b990733f61be…` 含异步 `open_url_bg`，且**新版 `ZizhanCompatSuite` v2.2 已永久装入机内 Data 卷，无需手动重装**）；有声/马达/外屏/三摄/debugd 打开，`pong_autoreset=1800`（30 分钟自动回 fastboot），长按电源键 3 秒随时回 fastboot。
+- **在场一键临时启动（零分区写入，只在用户在场时执行）**：
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-sleep-race-attended-1206/pong-xnu-initial.img" \
+    next-fix-sleep-race-attended-1206 1950
+  ```
+- **已由真机全静音无人自动化闭环（无需人工重复测，详情见 [12-06 记录](2026-12-06-fix-cb-cm-wifi.md)）**：
+  - [x] **熄屏深睡 + 锁屏唤醒竞态窗口（3/3 轮）**：`unattended-full-soak-v2..v8-1206` 验证 `<1 W` 真深睡（`12,002 ms` `auto-wake`）+ `3.35s / 3.60s / 3.85s` 竞态窗口唤醒解锁（`CANCEL_SLEEP` + `ABORTED`），`0` 冻屏、`0` `SpringBoard`/`backboardd` 重启。
+  - [x] **控制中心亮度滑块连续 10 轮压力测试（F-01）**：`CBSliderCommitTelemetry` 守卫生效，10/10 轮滑块提交与恢复，`hot_ui_sb_execs 0 -> 0`。
+  - [x] **Safari 1080p H.264+AAC 30 s 视听与滚动压测（F-03a / F-03b 通路）**：`v6`/`v7` 实机拉流播放 + 滚动截屏 `black_shots=0/3`、`WebKit.GPU` 音频钩子与 `StartIO result=0`、`pool_fallback=False`（附注：`v3`/`v8` 捕获到偶发 `MobileSafari` 冷启 1.2s `SIGSEGV`，二次点击可正常打开，已记为后续专项跟踪项）。
+  - [x] **`ZizhanCompatSuite` v2.2 听筒/双扬冷启路由（F-06 通路，静音 `dry=1`）**：`v7`/`v8` 实测 `zizhancompat://audio/earpiece -> speaker` 首次冷启即切 `AVAudioSessionModeVoiceChat` / `Default`，双路 `aq_start=0`、`retried=0`。
+  - [x] **三摄遍历抓拍（F-05 / CAM-04 通路）**：`v7`/`v8` 实测 `zizhancompat://camera/sweep` `1x / 0.6x / front` 三摄均出 `960x720` JPEG（`pass=1`），klog 记录 `IMX766 DIAG class=rdi-overflow -> fallback to OV13B10`。
+  - [x] **外屏虚拟合盖 + 锁屏时钟截屏 + 电源键亮灭 + 展开恢复（F-02 / OUTER-04 / OUTER-05 通路）**：`v2`/`v7`/`v8` 实机截获 `540x1260` 清晰外屏时钟 PNG，电源键熄/亮外屏与展开内屏恢复均 `PASS`。
+  - [x] **Wi-Fi DHCP 首租 `direct`**：`v2`/`v3`/`v5`/`v8` 均在 `2.4–2.7 s` 内直连拿 IP（`lost-discover=0`）。
+- **仅剩需您在场 5–10 分钟人工验收的物理/主观项**：
+  1. **有声外放、顶部听筒、Safari 实声与 X 轴线性马达（`M1`）**：打开 Safari 播一段带声视频验证外放音量与实体音量键；打开「兼容套件验证」依次点 `X轴清脆震动`、`顶部听筒试音`（贴耳听顶部微缝听筒首次即响）、`双扬外放试音`（恢复立体声）。
+  2. **实体霍尔合盖外屏交互与实体电源键（`OUTER-04` / `OUTER-05`）**：物理合盖确认外屏竖屏大字时钟不乱转，双击/上滑解锁看 `1:1`/`2:1` 外屏桌面与底部五胶囊，短按物理电源键熄灭/点亮外屏（内屏不亮），物理展开恢复内屏 120 Hz。
+  3. **三摄主观画质与二维码扫码（`CAM-04`）**：在「兼容套件验证」中切 `1x 主摄` / `0.6x 超广角` / `前置镜头`，主观核验展开/合盖握持方向正立、前置镜像自然、色彩与清晰度，并对准二维码确认自动识别。
+  4. **锁屏唤醒真手复核 + 1080p 视频体感（`VPU-05`）**：实体电源键熄屏等 5–8 秒后再按电源键点亮解锁，确认真手零冻屏；顺便体验 1080p 网页视频拖动进度条流畅度与无绿边。
+  5. **（可选）M3 离电脑启动两步零写入 RAM 预演**：按下方 `m3-hardened-build-1201`（`direct=0`）说明执行，确认后再决定是否刷入 `boot_b`。
+- **异常对照开关（仅在某项出现异常时使用）**：`zizhan_sleep_cancel_guard=0`、`zizhan_cb_telemetry_guard=0`、`zizhan_coremotion_guard=0`、`zizhan_cametal_xr_guard=0`、`zizhan_wifi_linkon_delay_ms=0`、`zizhan_wifi_notify_legacy=1`、`zizhan_longform_route=1`、`zizhan_voicechat_native=1`、`zizhan_webkit_gpu_inject=0`。
+- **回退**：根卷回到上一版用 `os-trial-edit.py --reinstall fix-sleep-race-v41-64g --activate` 或 `daily-polish-v37-64g --activate`（需手机在 Android、无轮次运行）。
+
+## 2026-12-06（早期归档）：初版唤醒崩溃守卫在场验收（`next-fix-cb-cm-wifi-attended-1206`，已由上方 `next-fix-sleep-race-attended-1206` 取代）
 
 - **镜像位置**：`$ZIZHAN_SRC/out/next-fix-cb-cm-wifi-attended-1206/pong-xnu-initial.img`（`d54413b4ebbf…`，GPU 核 `fb49e105…`，源码 `4257f3aa`）。它挂载机内已刷新的 `fix-cb-cm-wifi-v38-64g` 64 GiB 根卷，包含 `CoreBrightness CBSliderCommitTelemetry` 守卫、`CoreMotion sendConfiguration` 空指针守卫、Wi-Fi `250 ms` `LINK_ON` 冷静窗与 DHCP 首租抑制 PS，有声/马达/外屏/三摄/debugd 打开，`pong_autoreset=1800`（30 分钟自动回 fastboot），长按电源键 3 秒随时回 fastboot。同核静音镜像已通过无人值守轮次 `fix-cb-cm-wifi-1206`（见 [12-06 记录](2026-12-06-fix-cb-cm-wifi.md)）。
 - **在场一键临时启动（零分区写入，只在用户在场时执行）**：

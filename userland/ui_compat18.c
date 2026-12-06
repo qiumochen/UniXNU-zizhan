@@ -2212,66 +2212,100 @@ static void open_pane(void *unused)
  * The value cannot contain spaces (boot arguments are space separated). */
 static char pending_open_url[256];
 static unsigned pending_bundle_retries;
-/* App launch must start on SpringBoard's main run loop: the same calls made
- * from a global queue returned 0 in the v14 device round, while pong_url's
- * prefs: URL (handled inside SpringBoard) still worked there. */
+/* LaunchServices URL opening goes through lsd -> FrontBoard -> back to
+ * SpringBoard's main run loop. Calling LSApplicationWorkspace synchronously on
+ * SpringBoard's main queue self-deadlocks until XPC times out (~10 s, ok=0).
+ * Run the LSApplicationWorkspace calls on a global queue (matching open_pane),
+ * and only fall back to async UIApplication openURL:options:completionHandler:
+ * on the main queue if LaunchServices rejects the URL. */
+static void open_url_bg(void *ctx)
+{
+    char *url=(char *)ctx;
+    if(!url || !url[0]) {
+        free(url);
+        return;
+    }
+    Class workspace=objc_lookUpClass("LSApplicationWorkspace");
+    id ws=workspace?((id(*)(id,SEL))objc_msgSend)((id)workspace,sel_registerName("defaultWorkspace")):nil;
+    CFURLRef target=CFURLCreateWithBytes(NULL,(const UInt8 *)url,strlen(url),kCFStringEncodingUTF8,NULL);
+    BOOL accepted=NO;
+    SEL open=sel_registerName("openSensitiveURL:withOptions:");
+    Method openMethod=ws?class_getInstanceMethod(object_getClass(ws),open):NULL;
+    fprintf(stderr,"Pong UI18: URL workspace ABI %s\n",openMethod?method_getTypeEncoding(openMethod):"unavailable");
+    if(ws && target && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),open)) {
+        accepted=((BOOL(*)(id,SEL,id,id))objc_msgSend)(ws,open,(id)target,nil);
+    }
+    fprintf(stderr,"Pong UI18: open-sensitive %s ok=%d (workspace %d bg=1)\n",url,accepted,ws!=nil);
+    if(!accepted && ws && target) {
+        SEL plain=sel_registerName("openURL:withOptions:");
+        if(((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),plain)) {
+            accepted=((BOOL(*)(id,SEL,id,id))objc_msgSend)(ws,plain,(id)target,nil);
+        }
+        fprintf(stderr,"Pong UI18: open-plain %s ok=%d (bg=1)\n",url,accepted);
+    }
+    if(!accepted && target) {
+        CFRetain(target);
+        char *url_main=strdup(url);
+        dispatch_async(dispatch_get_main_queue(),^{
+            Class uiAppCls=objc_lookUpClass("UIApplication");
+            id sb=uiAppCls?((id(*)(Class,SEL))objc_msgSend)(uiAppCls,sel_registerName("sharedApplication")):nil;
+            SEL sOpen=sel_registerName("openURL:options:completionHandler:");
+            SEL sAppOpen=sel_registerName("applicationOpenURL:");
+            Class dictCls=objc_lookUpClass("NSDictionary");
+            id emptyOpts=dictCls?((id(*)(Class,SEL))objc_msgSend)(dictCls,sel_registerName("dictionary")):nil;
+            if(sb && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(sb,sel_registerName("respondsToSelector:"),sAppOpen)) {
+                ((void(*)(id,SEL,id))objc_msgSend)(sb,sAppOpen,(id)target);
+                fprintf(stderr,"Pong UI18: open-sb-app %s dispatched\n",url_main?url_main:"");
+            } else if(sb && emptyOpts && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(sb,sel_registerName("respondsToSelector:"),sOpen)) {
+                char *cb_url=url_main?strdup(url_main):NULL;
+                void (^cb)(BOOL)=^(BOOL ok){
+                    fprintf(stderr,"Pong UI18: open-uiapp %s ok=%d\n",cb_url?cb_url:"",(int)ok);
+                    free(cb_url);
+                };
+                ((void(*)(id,SEL,id,id,id))objc_msgSend)(sb,sOpen,(id)target,emptyOpts,(id)cb);
+            }
+            CFRelease(target);
+            free(url_main);
+        });
+    }
+    if(target) {
+        CFRelease(target);
+    }
+    free(url);
+}
+
 static void open_url_on_main(void *unused)
 {
     (void)unused;
-    if(!pending_open_url[0])return;
-    Class workspace=objc_lookUpClass("LSApplicationWorkspace");
-    id ws=workspace?((id(*)(id,SEL))objc_msgSend)((id)workspace,sel_registerName("defaultWorkspace")):nil;
+    if(!pending_open_url[0]) {
+        return;
+    }
     if(!strncmp(pending_open_url,"bundle:",7) && pending_open_url[7]) {
-        SEL app=sel_registerName("openApplicationWithBundleID:");
         CFStringRef identifier=CFStringCreateWithCString(NULL,pending_open_url+7,kCFStringEncodingUTF8);
         BOOL ok=NO;
-        if(ws && identifier && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),app))
-            ok=((BOOL(*)(id,SEL,id))objc_msgSend)(ws,app,(id)identifier);
-        if(!ok && identifier) {
+        if(identifier) {
             Class uiAppCls=objc_lookUpClass("UIApplication");
             id sb=uiAppCls?((id(*)(Class,SEL))objc_msgSend)(uiAppCls,sel_registerName("sharedApplication")):nil;
             SEL sLaunch=sel_registerName("launchApplicationWithIdentifier:suspended:");
-            if(sb && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(sb,sel_registerName("respondsToSelector:"),sLaunch))
+            if(sb && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(sb,sel_registerName("respondsToSelector:"),sLaunch)) {
                 ok=((BOOL(*)(id,SEL,id,BOOL))objc_msgSend)(sb,sLaunch,(id)identifier,NO);
+            }
         }
         if(!ok && pending_bundle_retries<2) {
             pending_bundle_retries++;
             dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,open_url_on_main);
         }
-        fprintf(stderr,"Pong UI18: open-bundle %s returned=%d retry=%u (workspace %d)\n",
-            pending_open_url+7,(int)ok,pending_bundle_retries,ws!=nil);
-        if(identifier)CFRelease(identifier);
+        fprintf(stderr,"Pong UI18: open-bundle %s returned=%d retry=%u (direct=1)\n",
+            pending_open_url+7,(int)ok,pending_bundle_retries);
+        if(identifier) {
+            CFRelease(identifier);
+        }
         return;
     }
-    CFURLRef target=CFURLCreateWithBytes(NULL,(const UInt8 *)pending_open_url,strlen(pending_open_url),kCFStringEncodingUTF8,NULL);
-    BOOL accepted=NO;
-    SEL open=sel_registerName("openSensitiveURL:withOptions:");
-    Method openMethod=ws?class_getInstanceMethod(object_getClass(ws),open):NULL;
-    fprintf(stderr,"Pong UI18: URL workspace ABI %s\n",openMethod?method_getTypeEncoding(openMethod):"unavailable");
-    if(ws && target && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),open))
-        accepted=((BOOL(*)(id,SEL,id,id))objc_msgSend)(ws,open,(id)target,nil);
-    fprintf(stderr,"Pong UI18: open-sensitive %s ok=%d (workspace %d)\n",pending_open_url,accepted,ws!=nil);
-    if(!accepted && ws && target) {
-        SEL plain=sel_registerName("openURL:withOptions:");
-        if(((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),plain))
-            accepted=((BOOL(*)(id,SEL,id,id))objc_msgSend)(ws,plain,(id)target,nil);
-        fprintf(stderr,"Pong UI18: open-plain %s ok=%d\n",pending_open_url,accepted);
+    char *copy=strdup(pending_open_url);
+    if(copy) {
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),copy,open_url_bg);
     }
-    /* A false synchronous return did not mean the queued URL failed in the
-     * actual Safari video round. Never redirect a custom scheme to Safari:
-     * the old fallback covered Weather with the previous browser page. */
-    const bool web=!strncmp(pending_open_url,"http://",7) || !strncmp(pending_open_url,"https://",8);
-    const char *bundle=web?"com.apple.mobilesafari":
-        !strncmp(pending_open_url,"weather:",8)?"com.apple.weather":NULL;
-    if(!accepted && ws && bundle) {
-        SEL app=sel_registerName("openApplicationWithBundleID:");
-        CFStringRef identifier=CFStringCreateWithCString(NULL,bundle,kCFStringEncodingUTF8);
-        if(identifier && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),app))
-            accepted=((BOOL(*)(id,SEL,id))objc_msgSend)(ws,app,(id)identifier);
-        fprintf(stderr,"Pong UI18: open-app %s returned=%d; actual page requires observation\n",bundle,accepted);
-        if(identifier)CFRelease(identifier);
-    }
-    if(target)CFRelease(target);
 }
 static void open_pending_url(void *unused)
 {

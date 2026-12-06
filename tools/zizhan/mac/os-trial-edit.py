@@ -77,11 +77,15 @@ def build_ui(out):
     cmd = json.loads((TRIALS / "prepared/ui-compile-command.json").read_text())
     dev = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
     sdks = sorted(Path(dev, "Platforms/iPhoneOS.platform/Developer/SDKs").glob("iPhoneOS[0-9]*.sdk"))
+    src_userland = str(SCRIPT_REPO / "userland") + "/"
     fixed = []
     for x in cmd:
         x = re.sub(r"/Applications/Xcode[^/]*\.app/Contents/Developer", dev, x)
         if x.endswith(".sdk") and not Path(x).exists() and sdks:
             x = str(sdks[-1])
+        m = re.search(r"/userland/([^/]+\.c)$", x)
+        if m and (SCRIPT_REPO / "userland" / m.group(1)).is_file():
+            x = src_userland + m.group(1)
         fixed.append(x)
     fixed[fixed.index("-o") + 1] = str(out)
     run(fixed, env=dict(os.environ, DEVELOPER_DIR=dev))

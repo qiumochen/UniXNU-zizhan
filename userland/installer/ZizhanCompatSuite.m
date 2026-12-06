@@ -499,6 +499,8 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
     AVAudioSession *avas = [AVAudioSession sharedInstance];
     NSString *status = suite_play_chime(avas, AVAudioSessionCategoryPlayAndRecord, AVAudioSessionModeVoiceChat,
                                         AVAudioSessionPortOverrideNone);
+    fprintf(stderr, "ZIZHAN_COMPAT_AUTO: audio=earpiece status=%s\n", status.UTF8String);
+    fflush(stderr);
     [self appendInfo:[NSString stringWithFormat:@"已切至顶部微缝听筒 (CS35L41 0x40) 并播放 1.1s 提示音，请贴近手机顶端聆听 [%@]", status]];
 }
 
@@ -506,7 +508,116 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
     AVAudioSession *avas = [AVAudioSession sharedInstance];
     NSString *status = suite_play_chime(avas, AVAudioSessionCategoryPlayAndRecord, AVAudioSessionModeDefault,
                                         AVAudioSessionPortOverrideSpeaker);
+    fprintf(stderr, "ZIZHAN_COMPAT_AUTO: audio=speaker status=%s\n", status.UTF8String);
+    fflush(stderr);
     [self appendInfo:[NSString stringWithFormat:@"已恢复双扬声器立体声外放 (0x40+0x42) 并播放 1.1s 提示音 [%@]", status]];
+}
+
+- (void)runAutoCameraSweep {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (int wait = 0; wait < 80 && self.checksRunning; ++wait) {
+            usleep(100000);
+        }
+        const int tags[3] = {1, 4, 2};
+        const char *labels[3] = {"1x", "06x", "front"};
+        unsigned long bytesOut[3] = {0, 0, 0};
+        int wOut[3] = {0, 0, 0};
+        int hOut[3] = {0, 0, 0};
+        int pass = 1;
+        for (int i = 0; i < 3; ++i) {
+            const int tag = tags[i];
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                self.userPausedCam = NO;
+                [self ensureCameraRunningWithTag:tag];
+            });
+            usleep(i == 0 ? 1800000 : 1400000);
+            __block NSData *shot = nil;
+            dispatch_semaphore_t psem = dispatch_semaphore_create(0);
+            self.photoCompletion = ^(NSData *d) {
+                shot = d;
+                dispatch_semaphore_signal(psem);
+            };
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.photoOut) {
+                    [self.photoOut capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self];
+                } else {
+                    void (^cb)(NSData *) = self.photoCompletion;
+                    self.photoCompletion = nil;
+                    if (cb) {
+                        cb(nil);
+                    }
+                }
+            });
+            (void)dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
+            if (shot.length > 1024) {
+                bytesOut[i] = (unsigned long)shot.length;
+                UIImage *im = [UIImage imageWithData:shot];
+                if (im) {
+                    wOut[i] = (int)im.size.width;
+                    hOut[i] = (int)im.size.height;
+                }
+            }
+            if (bytesOut[i] <= 4096 || wOut[i] <= 0 || hOut[i] <= 0) {
+                pass = 0;
+            }
+            (void)labels[i];
+        }
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            if (self.session && self.session.isRunning) {
+                self.userPausedCam = YES;
+                [self.session stopRunning];
+            }
+            [self refreshControlHighlights];
+        });
+        fprintf(stderr,
+                "ZIZHAN_COMPAT_AUTO: camera_sweep 1x=%dx%d:%lu 06x=%dx%d:%lu front=%dx%d:%lu pass=%d\n",
+                wOut[0], hOut[0], bytesOut[0],
+                wOut[1], hOut[1], bytesOut[1],
+                wOut[2], hOut[2], bytesOut[2], pass);
+        fflush(stderr);
+    });
+}
+
+- (void)handleAutomationURL:(NSURL *)url {
+    if (!url || ![url.scheme.lowercaseString isEqualToString:@"zizhancompat"]) {
+        return;
+    }
+    NSString *host = url.host.lowercaseString ?: @"";
+    NSString *path = url.path.lowercaseString ?: @"";
+    if ([host isEqualToString:@"audio"]) {
+        if ([path containsString:@"earpiece"]) {
+            [self onTapEarpiece];
+        } else if ([path containsString:@"speaker"]) {
+            [self onTapSpeaker];
+        }
+        return;
+    }
+    if ([host isEqualToString:@"camera"]) {
+        if ([path containsString:@"sweep"]) {
+            [self runAutoCameraSweep];
+        } else if ([path containsString:@"stop"]) {
+            if (self.session && self.session.isRunning) {
+                self.userPausedCam = YES;
+                [self.session stopRunning];
+                [self refreshControlHighlights];
+            }
+            fprintf(stderr, "ZIZHAN_COMPAT_AUTO: camera_stop running=0\n");
+            fflush(stderr);
+        } else if ([path containsString:@"lens"]) {
+            int tag = 1;
+            NSString *q = url.query ?: @"";
+            if ([q containsString:@"tag=4"] || [q containsString:@"06"]) {
+                tag = 4;
+            } else if ([q containsString:@"tag=2"] || [q containsString:@"front"]) {
+                tag = 2;
+            }
+            self.userPausedCam = NO;
+            [self ensureCameraRunningWithTag:tag];
+            fprintf(stderr, "ZIZHAN_COMPAT_AUTO: camera_lens tag=%d running=%d\n",
+                    tag, (int)(self.session && self.session.isRunning));
+            fflush(stderr);
+        }
+    }
 }
 
 - (void)onTapRerun {
@@ -738,11 +849,28 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
 
 @implementation ZizhanCompatAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    (void)application; (void)launchOptions;
+    (void)application;
     self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
-    self.window.rootViewController = [[ZizhanCompatController alloc] init];
+    ZizhanCompatController *vc = [[ZizhanCompatController alloc] init];
+    self.window.rootViewController = vc;
     [self.window makeKeyAndVisible];
+    NSURL *launchURL = launchOptions[UIApplicationLaunchOptionsURLKey];
+    if ([launchURL isKindOfClass:[NSURL class]]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [vc handleAutomationURL:launchURL];
+        });
+    }
     return YES;
+}
+
+- (BOOL)application:(UIApplication *)app openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+    (void)app; (void)options;
+    ZizhanCompatController *vc = (ZizhanCompatController *)self.window.rootViewController;
+    if ([vc isKindOfClass:[ZizhanCompatController class]]) {
+        [vc handleAutomationURL:url];
+        return YES;
+    }
+    return NO;
 }
 @end
 

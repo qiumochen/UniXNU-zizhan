@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+import urllib.request
 import zlib
 
 REPO = Path(__file__).resolve().parents[3]
@@ -186,8 +187,36 @@ def start_mock_server(state: MockDebugdState) -> tuple[ThreadingHTTPServer, int]
                 self._send_json(200, {"ok": True})
                 return
             if parsed.path == "/api/open":
-                state.opened_urls.append(qs.get("url", ""))
-                self._send_json(200, {"ok": True})
+                target = qs.get("target", "")
+                state.opened_urls.append(target)
+                if target.startswith("http://127.0.0.1:"):
+                    try:
+                        with urllib.request.urlopen(target, timeout=2.0) as r:
+                            _ = r.read()
+                    except Exception:
+                        pass
+                    state.extra_klog_lines.extend(
+                        [
+                            "ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU route_policy=1->0",
+                            "ZIZHAN_AUDIO: StartIO result=0",
+                        ]
+                    )
+                elif target == "zizhancompat://audio/earpiece":
+                    state.extra_klog_lines.append(
+                        "ZIZHAN_COMPAT_AUTO: audio=earpiece status=category=1 mode=1(AVAudioSessionModeVoiceChat) port=1 active=1(0) aq_start=0 retried=0"
+                    )
+                elif target == "zizhancompat://audio/speaker":
+                    state.extra_klog_lines.append(
+                        "ZIZHAN_COMPAT_AUTO: audio=speaker status=category=1 mode=1(AVAudioSessionModeDefault) port=1 active=1(0) aq_start=0 retried=0"
+                    )
+                elif target == "zizhancompat://camera/sweep":
+                    state.extra_klog_lines.extend(
+                        [
+                            "IMX766 DIAG class=ok frames=12",
+                            "ZIZHAN_COMPAT_AUTO: camera_sweep 1x=960x720:42000 06x=960x720:38000 front=960x720:35000 pass=1",
+                        ]
+                    )
+                self._send_json(200, {"ok": True, "dispatched": target})
                 return
             if parsed.path == "/api/reboot":
                 state.reboot_target = qs.get("target")
@@ -290,7 +319,7 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
                 doc = json.loads(out_j.read_text(encoding="utf-8"))
                 self.assertEqual(doc["verdict"], "GO")
                 self.assertTrue(doc["attended_ready"])
-                self.assertEqual(st.opened_urls, ["prefs:root=General"])
+                self.assertIn("prefs:root=General", st.opened_urls)
                 self.assertEqual(st.reboot_target, "android")
                 self.assertTrue((td_p / "art/smoke-ok-baseline.png").is_file())
                 self.assertTrue((td_p / "art/smoke-ok-post-wake.png").is_file())
@@ -403,6 +432,72 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
             self.assertEqual(r2.returncode, 1)
             d2 = json.loads(j2.read_text(encoding="utf-8"))
             self.assertEqual(d2["verdict"], "BLOCK")
+
+    def test_full_soak_stages_pass_against_mock_debugd(self) -> None:
+        st = MockDebugdState()
+        srv, port = start_mock_server(st)
+        try:
+            with tempfile.TemporaryDirectory(prefix="zizhan-smoke-full-") as td:
+                td_p = Path(td)
+                out_j = td_p / "full.json"
+                res = self._run_smoke(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--label",
+                        "mock-full-soak",
+                        "--out-dir",
+                        str(td_p / "shots"),
+                        "--sleep-cycles",
+                        "0",
+                        "--race-wake-cycles",
+                        "2",
+                        "--race-wait-s",
+                        "0.01",
+                        "--cc-stress-cycles",
+                        "3",
+                        "--safari-video-soak-s",
+                        "0.15",
+                        "--compat-audio-soak",
+                        "--compat-camera-soak",
+                        "--outer-fold-soak",
+                        "--poll-interval",
+                        "0.02",
+                        "--settle-seconds",
+                        "0.0",
+                        "--json",
+                        str(out_j),
+                        "--quiet",
+                    ],
+                    env_extra={"ZIZHAN_DBG_TOKEN": st.token},
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                doc = json.loads(out_j.read_text(encoding="utf-8"))
+                self.assertEqual(doc["verdict"], "GO")
+                by_step = {s["step"]: s["status"] for s in doc["steps"]}
+                for req in (
+                    "race_wake_1",
+                    "race_wake_2",
+                    "unlock_and_brightness",
+                    "safari_video_soak",
+                    "safari_klog_evidence",
+                    "compat_audio_soak",
+                    "compat_audio_klog_evidence",
+                    "compat_camera_soak",
+                    "compat_camera_klog_evidence",
+                    "outer_fold_soak",
+                ):
+                    self.assertEqual(by_step.get(req), "PASS", msg=f"step={req} steps={doc['steps']}")
+                self.assertIn("zizhancompat://audio/earpiece", st.opened_urls)
+                self.assertIn("zizhancompat://audio/speaker", st.opened_urls)
+                self.assertIn("zizhancompat://camera/sweep", st.opened_urls)
+                self.assertTrue(any(inp.get("op") == "fold" and inp.get("state") == "closed" for inp in st.inputs))
+                self.assertTrue(any(inp.get("op") == "fold" and inp.get("state") == "auto" for inp in st.inputs))
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

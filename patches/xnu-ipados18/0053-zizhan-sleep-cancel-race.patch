@@ -101,3 +101,76 @@ index 4b9c210..e7d4512 100644
  	if (!enabled) {
  		(void)PE_parse_boot_argn("zizhan_inject_apps", &enabled, sizeof(enabled));
  		if (enabled) {
+diff --git a/bsd/dev/pong_input.c b/bsd/dev/pong_input.c
+index 1a2b3c4..5d6e7f8 100644
+--- a/bsd/dev/pong_input.c
++++ b/bsd/dev/pong_input.c
+@@ -271,45 +271,55 @@ zizhan_dbg_gate_on(void)
+     return gate != 0;
+ }
+ 
+-/* Superuser (root / backboardd) check for privileged debug OIDs (stage_ui, token, fb, klog, ctl). */
+ static bool
+-zizhan_dbg_root_authorized(void)
++zizhan_dbg_is_rootfs_platform_binary(const char *expected_path)
+ {
+     if (!zizhan_dbg_gate_on()) {
+         return false;
+     }
+-    return kauth_cred_issuser(kauth_cred_get()) != 0;
+-}
+-
+-/* Narrow MNT_ROOTFS SpringBoard check ONLY for +5s HOT_UI CONFIRM/QUERY from uid=501 SpringBoard. */
+-static bool
+-zizhan_dbg_sb_confirm_authorized(void)
+-{
+-    if (!zizhan_dbg_gate_on()) {
+-        return false;
+-    }
+     struct proc *p = current_proc();
+     if (p == PROC_NULL || !csproc_get_platform_binary(p)) {
+         return false;
+     }
+     vnode_t vp = proc_getexecutablevnode(p);
+     if (vp == NULLVP) {
+         return false;
+     }
+     mount_t mp = vnode_mount(vp);
+     bool on_rootfs = (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS) != 0);
+     if (!on_rootfs) {
+         vnode_put(vp);
+         return false;
+     }
+     char path[MAXPATHLEN] = {};
+     int plen = (int)sizeof(path);
+     int rc = vn_getpath(vp, path, &plen);
+     vnode_put(vp);
+     if (rc != 0) {
+         return false;
+     }
+-    return strcmp(path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
++    return strcmp(path, expected_path) == 0;
++}
++
++/* Superuser (root) or MNT_ROOTFS platform /usr/libexec/backboardd (runs as uid=501 mobile on 22H374)
++ * check for privileged debug OIDs (stage_ui, token, fb, klog, ctl). */
++static bool
++zizhan_dbg_root_authorized(void)
++{
++    if (!zizhan_dbg_gate_on()) {
++        return false;
++    }
++    if (kauth_cred_issuser(kauth_cred_get()) != 0) {
++        return true;
++    }
++    return zizhan_dbg_is_rootfs_platform_binary("/usr/libexec/backboardd");
++}
++
++/* Narrow MNT_ROOTFS SpringBoard check ONLY for +5s HOT_UI CONFIRM/QUERY from uid=501 SpringBoard. */
++static bool
++zizhan_dbg_sb_confirm_authorized(void)
++{
++    return zizhan_dbg_is_rootfs_platform_binary("/System/Library/CoreServices/SpringBoard.app/SpringBoard");
+ }
+ 
+ /* Stages a validated thin arm64 MH_DYLIB into the inactive root-owned ping-pong slot

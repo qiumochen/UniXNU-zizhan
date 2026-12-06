@@ -84,5 +84,31 @@
     - `ZIZHAN_CB_TELEMETRY` 与 `22H374 locationd sendConfiguration null-device guard` 命中安装（`v3` 亦记录 `SpringBoard` / `backboardd` / `locationd` 三进程跳过空指针），`locationd` 连续两轮 `0` 崩溃。
     - `zizhan-pre-attended-smoke.py --klog-only`：**`GO FOR ATTENDED`**，`klog-doctor --strict` **`0/12` 红线**，`crash-triage` **`0` 崩溃**；Wi-Fi DHCP `ack-after 2362 ms`（本轮有 1 次 `lost-discover` 告警，前轮 `v2`/`verify`/`smoke` 为 `direct`）。注：`v4` 180 s 窗口内 `PosterBoard` 未再次拉起 `AegirPoster`，其扩展 Metal 描述符降级为 `HOST_VERIFIED` 并已写入 `fix-sleep-race-v41-64g`。
 - **最新在场验收镜像（仅离线打包，未引导）**：
-  - `out/next-fix-sleep-race-attended-1206/pong-xnu-initial.img`（`102,572,032 B`，SHA-256 `c14954165cba…`，`args=984 B`，`pong_autoreset=1800`）。
-  - 人工在场实测项（实体电源键锁屏/4–10 s 窗口唤醒解锁、亮度条连拉、Safari 有声、听筒、外屏、三摄）维持 `PENDING_ATTENDED`。
+  - `out/next-fix-sleep-race-attended-1206/pong-xnu-initial.img`（`102,572,032 B`，SHA-256 `c374e95fb7c1…`，`args=943 B`，`pong_autoreset=1800`，搭载最新 GPU 核 `ca5e684fe04e…` 及可用 `zizhan_debugd=1`）。
+  - 其余纯物理与主观体感项（听筒/双扬实声、马达触感、物理霍尔合盖手感、三摄主观成像与二维码扫码、M3 RAM 预演）已收拢为精简版 5–10 分钟人工清单，维持 `PENDING_ATTENDED`。
+
+## 5. 全静音局域网 `zizhan_debugd` 实机自动化闭环（`unattended-full-soak-v2..v8-1206`）
+
+在用户放行 macOS Local Network 权限后，打通并完成了真机局域网全静音自动化闭环，消除了原清单中绝大多数可自动化重复操作，同时顺手根治了两个长期潜伏的基建问题：
+
+1. **修复 `zizhan_debugd` 历史内核鉴权缺陷（`patches/xnu-ipados18/0053-zizhan-sleep-cancel-race.patch`）**：
+   - **根因**：iPadOS `22H374` 的 `/usr/libexec/backboardd` 以 `UserName=mobile`（`uid=501`）运行，而 `0049` 的 `zizhan_dbg_root_authorized()` 仅放行 `kauth_cred_issuser()`（`uid=0`），导致 `backboardd` 调用 `sysctlbyname("kern.zizhan_dbg_token")` 恒返 `EPERM`，自 2026-11-28 以来始终输出 `ZIZHAN_DEBUGD: SKIP missing /chosen/zizhan-dbg-token`。
+   - **修复**：在 `0053` 中抽出 `zizhan_dbg_is_rootfs_platform_binary()`（严格校验 `csproc_get_platform_binary` + `MNT_ROOTFS` + 精确 `vn_getpath`）并向 `/usr/libexec/backboardd` 放行令牌读取（保持 `0049` 补丁原样不动）。重编双配置内核：CI `1a904c7676a6…`，GPU `ca5e684fe04e…`；实机首次输出 `ZIZHAN_DEBUGD: READY 0.0.0.0:8089 auth=bearer-token user_present=0`。
+2. **修复 `userland/ui_compat18.c` `open_url_on_main` 同步 XPC 自死锁**：
+   - **根因**：`LSApplicationWorkspace openSensitiveURL:withOptions:` 经 `lsd -> FrontBoard` 回调 SpringBoard 主线程，在 SpringBoard 主队列同步调用必然导致 `~10 s × 3` 阻塞自死锁并返回 `ok=0`（这也是历史上 `pong_open` 始终返回 `false` 的根因）。
+   - **修复**：`bundle:` 优先主队列直接调用 `launchApplicationWithIdentifier:suspended:`；URL 路径复制参数后异步派发到全局队列 `open_url_bg()` 执行 `LSApplicationWorkspace`，失败时回退主队列 `applicationOpenURL:` / 异步 `openURL:options:completionHandler:`。同时修复 `tools/zizhan/mac/os-trial-edit.py` 在独立 worktree 下 `--ui` 误用固定主仓路径编译的问题，经 `os-trial-edit.py soak-auto-v44-64g --ui --activate` 增量刷新 `libpong-ui18.dylib`（`b990733f61be…`，OS `926d811342be…`，整盘回读 `PASS`）。
+3. **升级 `ZizhanCompatSuite` v2.2（`zizhancompat://` 自动化 URL）与 `zizhan-pre-attended-smoke.py` `--full-soak`**：
+   - `userland/installer/{ZizhanCompatSuite.m,build-apps.sh}` 新增 `zizhancompat://audio/{earpiece,speaker}` 与 `zizhancompat://camera/{sweep,lens,stop}` 入口并记录 ASCII `ZIZHAN_COMPAT_AUTO:` 证据行；已在 `v2` 轮次经 `ZizhanInstaller` 永久升级装入机内 Data 卷（`INSTALL ... bundle=com.zizhan.compatsuite page_bytes=16384 ok=1`）。
+   - `tools/zizhan/mac/zizhan-pre-attended-smoke.py` 修正 `/api/open` `target` 字段、补齐 `/api/fold` + PNG 非黑帧亮度检测 + 本地 `ffmpeg` 1080p H.264+AAC HTTP 压测服务 + 随机 MAC DHCP 轮换子网自动探测，并将全套测试接入 `tools/zizhan/tests/zizhan-pre-attended-smoke.py`（`check-infra-app-host.py` 5/5 套件、`check-daily-use-host.py`、`check-display-host.py` 全部 `PASS`）。
+4. **真机全静音闭环证据汇总（全程 `zizhan_pulse_dry=1 zizhan_haptics_dry=1`，`user_present=0`）**：
+   - **`unattended-full-soak-v7-1206`（`1,596,162 B`，310 s，返 Android `35.3 °C`）**：**`20/20` 项交互与日志证据全部 `PASS`、`0` 崩溃**：
+     - `silence_invariant` (`user_present=0`)、`sleep_wake_1`（真深睡 `12,002 ms` `auto-wake`）、`race_wake_1..3`（`3.35s / 3.60s / 3.85s` 3/3 轮 `pwr=1 zc` 推进 `nonblack=True luma=160.3 sb=0`、`CANCEL_SLEEP` + `ABORTED`）、`unlock_and_brightness`（10/10 轮控制中心亮度滑块，`hot_ui_sb_execs 0 -> 0`）；
+     - `safari_video_soak` + `safari_klog_evidence`（30 s 1080p+AAC，`html_hits=1 mp4_hits=3 scrolls=6 black_shots=0/3`，`webkit_audio_hook=True startio_ok=True pool_fallback=False`，截屏已目视核验清晰渲染且锁屏 Now Playing 卡片可见）；
+     - `compat_audio_soak` + `compat_audio_klog_evidence`（`ZIZHAN_COMPAT_AUTO: audio=earpiece/speaker ... aq_start=0 retried=0`，截屏清晰显示完整日志）；
+     - `compat_camera_soak` + `compat_camera_klog_evidence`（`1x=960x720:27207 06x=960x720:125213 front=960x720:143730 pass=1` + `IMX766 DIAG class=rdi-overflow -> fallback to OV13B10`）；
+     - `outer_fold_soak`（`540x1260` 清晰外屏时钟截屏 + 电源键亮灭 + 展开内屏 `unfold_inner_pwr=1`）；
+     - 注：`v7` 仅因开机首次 DHCP 恰好撞上两轮 12 s 强制深睡触发 `ack-after=23251 ms` 单项门禁告警。
+   - **`unattended-full-soak-v4/v5/v6/v8-1206` 交叉验真**：
+     - `v4` / `v5` / `v6` 离线整盘 klog 门禁全部输出 **`GO FOR ATTENDED`**（**`0/12` 红线、`0` 崩溃**，Wi-Fi DHCP `2407–2735 ms`）；
+     - `v8` 验证 **`0/12` 红线**、Wi-Fi DHCP **`direct` `2668 ms / lost-discover=0`**、以及 `race_wake_1..3` / 10 轮控制中心 / 听筒+双扬 / 三摄遍历 / 外屏合盖全部复现 `PASS`。
+   - **如实记录的偶发问题（未遮掩）**：`v3`（`mobilesafari[331]`）与 `v8`（`mobilesafari[332]`）各出现 1 次 `MobileSafari` 冷启约 1.2 s 时的 `SIGSEGV`（紧随 `failed lookup: com.apple.SafariBookmarksSyncAgent` 之后；`v6`/`v7` 则零崩溃并完成 30 s 1080p 视听滚动）。人工验收若首次点开 Safari 闪退，再次点击即可正常进入，后续将用 `pong_crash_name=MobileSafari` 单独定位根因。

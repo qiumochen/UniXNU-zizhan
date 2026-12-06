@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from datetime import datetime
 import getpass
 import hashlib
 import json
@@ -379,6 +380,33 @@ def _extract_wifi(console_text: str) -> dict[str, Any]:
         re.finditer(r"Pong WiFi18:\s+HTTPS test PASS status=(2\d\d) bytes=(\d+) error=0", console_text)
     )
     dhcp_hits = re.findall(r"wifi-net:\s+in arp (\d+) ip4 (\d+) dhcp (\d+)", console_text)
+    dhcp_link_re = re.compile(
+        r"wifi-net:\s+dhcp\s+link#(\d+)\s+(\S+)\s+first-out\s+(\d+)\s+out\s+(\d+)\s+"
+        r"\(discover\s+(\d+)\s+request\s+(\d+)\)\s+in\s+offer\s+(\d+)\s+nak\s+(\d+)\s+"
+        r"ack-after\s+(\d+)\s+ms"
+    )
+    dhcp_links: dict[int, dict[str, Any]] = {}
+    lost_discover_link_ids: set[int] = set()
+    for dm in dhcp_link_re.finditer(console_text):
+        lid = int(dm.group(1))
+        status = dm.group(2)
+        if lid == 0 and status == "pending" and int(dm.group(4)) == 0:
+            continue
+        disc = int(dm.group(5))
+        req = int(dm.group(6))
+        ack_ms = int(dm.group(9))
+        if status == "lost-discover":
+            lost_discover_link_ids.add(lid)
+        dhcp_links[lid] = {
+            "link": lid,
+            "status": status,
+            "discover_tx": disc,
+            "request_tx": req,
+            "offer_rx": int(dm.group(7)),
+            "nak_rx": int(dm.group(8)),
+            "ack_after_ms": ack_ms,
+        }
+
     err_lines = len(
         re.findall(
             r"PongWifi\[[34]\]:|PongWifi:\s+(?:ath11k start failed=|owned SMMU fault=|association test FAIL)",
@@ -387,10 +415,14 @@ def _extract_wifi(console_text: str) -> dict[str, Any]:
     )
 
     out: dict[str, Any] = {
-        "observed": bool(rt_hits or mhi_hits or https_hits or dhcp_hits),
+        "observed": bool(rt_hits or mhi_hits or https_hits or dhcp_hits or dhcp_links),
         "error_lines": err_lines,
         "https_2xx_count": len(https_hits),
         "https_rx_bytes": sum(int(m.group(2)) for m in https_hits),
+        "dhcp_lost_discover_links": len(lost_discover_link_ids),
+        "dhcp_discover_tx_max": max((v["discover_tx"] for v in dhcp_links.values()), default=None),
+        "dhcp_ack_after_ms": max((v["ack_after_ms"] for v in dhcp_links.values() if v["ack_after_ms"] > 0), default=None),
+        "dhcp_status": dhcp_links[max(dhcp_links)]["status"] if dhcp_links else None,
     }
     if rt_hits:
         last = rt_hits[-1]
@@ -635,8 +667,30 @@ def _extract_vpu(console_text: str) -> dict[str, Any]:
     return out
 
 
-def _extract_redlines(lines: list[str], allow_jetsam_proc: str | None = None) -> dict[str, Any]:
+CORE_DAEMON_GROUP = (
+    r"(?:com\.apple\.(?:backboardd|SpringBoard|locationd|analyticsd|runningboardd|"
+    r"mediaserverd|audiomxd|WindowServer|powerd|thermalmonitord|wifid|bluetoothd|"
+    r"timed|configd|UserEventAgent|installd|containermanagerd|lsd|tccd|securityd|"
+    r"mediaremoted)|UIKitApplication:com\.apple\.Spotlight)"
+)
+CORE_THROTTLE_GROUP = (
+    r"com\.apple\.(?:backboardd|SpringBoard|locationd|analyticsd|runningboardd|"
+    r"mediaserverd|audiomxd|WindowServer|wifid|bluetoothd|timed|configd|UserEventAgent)"
+)
+DHCP_LINK_STALL_RE = re.compile(
+    r"wifi-net:\s+dhcp\s+link#(?P<link>[1-9]\d*)\s+(?P<status>\S+)\s+first-out\s+\d+\s+out\s+\d+\s+"
+    r"\(discover\s+(?P<disc>\d+)\s+request\s+\d+\)\s+in\s+offer\s+\d+\s+nak\s+\d+\s+"
+    r"ack-after\s+(?P<ack>\d+)\s+ms"
+)
+
+
+def _extract_redlines(
+    lines: list[str],
+    allow_jetsam_proc: str | None = None,
+    allow_daemon_crash: str | None = None,
+) -> dict[str, Any]:
     allow_rx = re.compile(allow_jetsam_proc) if allow_jetsam_proc else None
+    allow_daemon_rx = re.compile(allow_daemon_crash) if allow_daemon_crash else None
     rules: tuple[tuple[str, re.Pattern[str]], ...] = (
         ("panic", re.compile(r"panic\(cpu \d+|Debugger called:|Invalid kernel stack pointer")),
         ("serror", re.compile(r"\bSError\b|Asynchronous SError|Unhandled implementation")),
@@ -675,17 +729,62 @@ def _extract_redlines(lines: list[str], allow_jetsam_proc: str | None = None) ->
                 r"ZIZHAN_DEBUGD:\s+SpringBoard trial timed out"
             ),
         ),
+        (
+            "core_daemon_crash",
+            re.compile(
+                rf"com\.apple\.xpc\.launchd\|[^\r\n]*\b{CORE_DAEMON_GROUP}\b[^\r\n]*"
+                r"\bexited due to SIG(?:ABRT|SEGV|BUS|ILL|TRAP|SYS|FPE)\b"
+            ),
+        ),
+        (
+            "launchd_throttle",
+            re.compile(
+                rf"com\.apple\.xpc\.launchd\|[^\r\n]*\b{CORE_THROTTLE_GROUP}\b[^\r\n]*"
+                r"Pushing respawn out by \d+ seconds"
+            ),
+        ),
+        (
+            "objc_uncaught_exc",
+            re.compile(
+                r"\*\*\*\s+Terminating app due to uncaught exception\b|"
+                r"libc\+\+abi:\s+terminating due to uncaught exception\b"
+            ),
+        ),
+        ("wifi_dhcp_stall", DHCP_LINK_STALL_RE),
     )
 
     categories: dict[str, Any] = {}
     total_hits = 0
     for cat, rx in rules:
         cat_hits: list[dict[str, Any]] = []
+        last_objc_term_line = -100
+        seen_dhcp_stalls: set[tuple[int, str, int, int]] = set()
         for idx, raw_line in enumerate(lines, 1):
-            if not rx.search(raw_line):
+            m = rx.search(raw_line)
+            if not m:
                 continue
             if cat == "jetsam" and allow_rx and allow_rx.search(raw_line):
                 continue
+            if cat in ("core_daemon_crash", "launchd_throttle") and allow_daemon_rx and allow_daemon_rx.search(raw_line):
+                continue
+            if cat == "objc_uncaught_exc":
+                if "Terminating app due to uncaught exception" in raw_line:
+                    last_objc_term_line = idx
+                elif idx - last_objc_term_line <= 8:
+                    # Pair `libc++abi: terminating` directly following `*** Terminating app` as one crash
+                    continue
+            if cat == "wifi_dhcp_stall":
+                lid = int(m.group("link"))
+                status = m.group("status")
+                disc = int(m.group("disc"))
+                ack = int(m.group("ack"))
+                # Severe stall redline: ack > 10s or >=5 lost DHCP discovers; milder lost-discover surfaces as warning
+                if not (ack > 10000 or (status == "lost-discover" and disc >= 5)):
+                    continue
+                sig = (lid, status, disc, ack)
+                if sig in seen_dhcp_stalls:
+                    continue
+                seen_dhcp_stalls.add(sig)
             cat_hits.append({"line": idx, "text": scrub_text(raw_line.strip())[:220]})
         total_hits += len(cat_hits)
         categories[cat] = {
@@ -705,10 +804,32 @@ def _extract_redlines(lines: list[str], allow_jetsam_proc: str | None = None) ->
     }
 
 
+def _detect_clock_jump_s(lines: list[str]) -> int | None:
+    """Detect the largest wall-clock step observed in launchd timestamps (seconds)."""
+    ts_re = re.compile(r"com\.apple\.xpc\.launchd\|(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+")
+    prev_ts: float | None = None
+    max_jump = 0.0
+    for ln in lines:
+        m = ts_re.search(ln)
+        if not m:
+            continue
+        try:
+            cur = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+        except ValueError:
+            continue
+        if prev_ts is not None:
+            delta = abs(cur - prev_ts)
+            if delta > max_jump:
+                max_jump = delta
+        prev_ts = cur
+    return int(round(max_jump)) if max_jump >= 60.0 else None
+
+
 def analyze_klog(
     raw_bytes: bytes,
     label: str = "klog",
     allow_jetsam_proc: str | None = None,
+    allow_daemon_crash: str | None = None,
 ) -> dict[str, Any]:
     """Parse one `klog` byte buffer into the canonical 8-dimension doctor report."""
     digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -721,6 +842,7 @@ def analyze_klog(
             "sha256": digest,
             "overall_verdict": "FAIL",
             "error": "empty_or_whitespace_klog",
+            "warnings": [],
             "redlines": {"verdict": "FAIL", "total_redline_hits": 0, "categories": {}},
         }
 
@@ -752,13 +874,32 @@ def analyze_klog(
     combined_for_gpu = cur_console + ("\n" + diag_text if diag_text else "")
 
     boot = _extract_boot_milestones(cur_lines, ring_wrapped)
+    boot["clock_jump_max_s"] = _detect_clock_jump_s(cur_lines)
     gpu_fence = _extract_gpu_fence(combined_for_gpu)
     dcvs = _extract_dcvs(cur_console)
     wifi = _extract_wifi(cur_console)
     batt = _extract_battery_and_thermal(cur_console)
     sleep = _extract_sleep(cur_console)
     vpu = _extract_vpu(cur_console)
-    redlines = _extract_redlines(cur_lines, allow_jetsam_proc=allow_jetsam_proc)
+    redlines = _extract_redlines(
+        cur_lines,
+        allow_jetsam_proc=allow_jetsam_proc,
+        allow_daemon_crash=allow_daemon_crash,
+    )
+
+    warnings: list[str] = []
+    if wifi.get("dhcp_lost_discover_links", 0) > 0:
+        warnings.append(
+            f"Wi-Fi DHCP 发生 lost-discover（links={wifi['dhcp_lost_discover_links']}, "
+            f"discover_max={wifi.get('dhcp_discover_tx_max')}, ack_after={wifi.get('dhcp_ack_after_ms')} ms）"
+        )
+    elif (wifi.get("dhcp_ack_after_ms") or 0) > 5000:
+        warnings.append(f"Wi-Fi DHCP 确认偏慢（ack_after={wifi.get('dhcp_ack_after_ms')} ms > 5000 ms）")
+    if (boot.get("clock_jump_max_s") or 0) >= 3600:
+        warnings.append(
+            f"检测到大幅墙钟跳变（{boot['clock_jump_max_s']} s，常见于构建时钟到 NTP 同步），注意核查传感器/CoreMotion 稳定性"
+        )
+
     if sleep["cpu_off_fail"] > 0 and redlines["verdict"] == "PASS":
         overall = "FAIL"
     else:
@@ -774,6 +915,7 @@ def analyze_klog(
         "zones": split["zones_present"],
         "prior_boot_panics": prior_panics,
         "overall_verdict": overall,
+        "warnings": warnings,
         "boot_milestones": boot,
         "gpu_fence": gpu_fence,
         "dcvs": dcvs,
@@ -828,6 +970,7 @@ def compare_klogs(base_doc: dict[str, Any], cand_doc: dict[str, Any]) -> dict[st
         ("fence_timeouts", "ZC Fence 超时次数", ("gpu_fence", "zc", "fence_timeouts"), "lower", 1.0, 0.5),
         ("gpu_dcvs_changes", "GPU DCVS 变频次数", ("dcvs", "gpu", "total_changes"), "lower", 15.0, 5.0),
         ("wifi_rx_frames", "Wi-Fi 接收帧数", ("wifi", "rx_frames"), "higher", 15.0, 20.0),
+        ("wifi_dhcp_ack_ms", "Wi-Fi DHCP 确认耗时 (ms)", ("wifi", "dhcp_ack_after_ms"), "lower", 25.0, 500.0),
         ("steady_off_usb0_mw", "熄屏纯电池稳态功耗 (mW)", ("battery_thermal", "steady_buckets", "display_off_usb_0", "steady_mw_median"), "lower", 10.0, 50.0),
         ("tsens_max_cpu_c", "TSENS CPU 峰值温度 (°C)", ("battery_thermal", "tsens_max_cpu_c"), "lower", 8.0, 3.0),
         ("asleep_ms_total", "平台深睡累计时长 (ms)", ("sleep", "asleep_ms_total"), "higher", 10.0, 5000.0),
@@ -959,6 +1102,7 @@ def render_single_markdown(doc: dict[str, Any]) -> str:
         ),
         (
             f"| **Wi-Fi 状态** | state=`{wf.get('last_state')}`, RX 帧=`{wf.get('rx_frames')}`, "
+            f"DHCP ack=`{wf.get('dhcp_ack_after_ms')}` ms (lost-discover=`{wf.get('dhcp_lost_discover_links')}`), "
             f"HTTPS 2xx=`{wf.get('https_2xx_count')}`, 错误行=`{wf.get('error_lines')}` |"
         ),
         (
@@ -976,12 +1120,20 @@ def render_single_markdown(doc: dict[str, Any]) -> str:
             f"1080p HEVC=`{vp['hevc_1080p_fps']}` fps (`p50={vp['hevc_1080p_p50_us']}` us), "
             f"`auto_offs`=`{vp['auto_offs']}`, `quarantine`=`{vp['quarantine_max']}` |"
         ),
-        "",
-        "## 2. 零容忍红线门禁（8 项）",
-        "",
-        "| 红线类别 | 命中次数 | 首次出现行 | 样本摘要 |",
-        "| --- | ---: | ---: | --- |",
     ]
+    if doc.get("warnings"):
+        lines.extend(["", "> [!WARNING]"])
+        for w in doc["warnings"]:
+            lines.append(f"> - {w}")
+    lines.extend(
+        [
+            "",
+            f"## 2. 零容忍红线门禁（{len(rl['categories'])} 项）",
+            "",
+            "| 红线类别 | 命中次数 | 首次出现行 | 样本摘要 |",
+            "| --- | ---: | ---: | --- |",
+        ]
+    )
     for cat, info in rl["categories"].items():
         sample_s = info["samples"][0]["text"].replace("|", "\\|") if info["samples"] else "-"
         fl = str(info["first_line"]) if info["first_line"] is not None else "-"
@@ -1047,6 +1199,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--candidate", help="Candidate klog B path for A/B comparison")
     p.add_argument("--label", help="Custom label in single-log mode")
     p.add_argument("--allow-jetsam-proc", default=None, help="Regex of controlled test processes exempted from Jetsam redline")
+    p.add_argument("--allow-daemon-crash", default=None, help="Regex of controlled test daemons exempted from core_daemon_crash/launchd_throttle")
     p.add_argument("--json", dest="json_out", help="Write structured JSON report to path")
     p.add_argument("--md", dest="md_out", help="Write Markdown summary report to path")
     p.add_argument("--strict", action="store_true", help="Exit 1 on metric regressions in A/B mode as well as redlines")
@@ -1065,8 +1218,18 @@ def main(argv: list[str] | None = None) -> int:
         pa, pb = Path(args.baseline), Path(args.candidate)
         if not pa.is_file() or not pb.is_file():
             parser.error("Both --baseline and --candidate must be existing files")
-        doc_a = analyze_klog(pa.read_bytes(), label=pa.stem, allow_jetsam_proc=args.allow_jetsam_proc)
-        doc_b = analyze_klog(pb.read_bytes(), label=pb.stem, allow_jetsam_proc=args.allow_jetsam_proc)
+        doc_a = analyze_klog(
+            pa.read_bytes(),
+            label=pa.stem,
+            allow_jetsam_proc=args.allow_jetsam_proc,
+            allow_daemon_crash=args.allow_daemon_crash,
+        )
+        doc_b = analyze_klog(
+            pb.read_bytes(),
+            label=pb.stem,
+            allow_jetsam_proc=args.allow_jetsam_proc,
+            allow_daemon_crash=args.allow_daemon_crash,
+        )
         payload = compare_klogs(doc_a, doc_b)
         md_text = render_ab_markdown(payload)
         rc = 0 if payload["overall_verdict"] == "PASS" else 1
@@ -1078,7 +1241,12 @@ def main(argv: list[str] | None = None) -> int:
         pk = Path(args.klog)
         if not pk.is_file():
             parser.error(f"klog file not found: {pk}")
-        doc = analyze_klog(pk.read_bytes(), label=args.label or pk.stem, allow_jetsam_proc=args.allow_jetsam_proc)
+        doc = analyze_klog(
+            pk.read_bytes(),
+            label=args.label or pk.stem,
+            allow_jetsam_proc=args.allow_jetsam_proc,
+            allow_daemon_crash=args.allow_daemon_crash,
+        )
         payload = doc
         md_text = render_single_markdown(doc)
         rc = 0 if doc["overall_verdict"] == "PASS" else 1

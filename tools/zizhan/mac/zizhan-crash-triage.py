@@ -284,6 +284,7 @@ class AdaptiveSymbolizer:
         self.kernel_info: MachOImageInfo | None = None
         self.warnings: list[str] = []
         self.tiers_used: set[str] = set()
+        self._ipsw_cache: dict[int, tuple[str, str] | None] = {}
 
         self._llvm_sym = shutil.which("llvm-symbolizer")
         self._atos = shutil.which("atos") if sys.platform == "darwin" else None
@@ -562,26 +563,37 @@ class AdaptiveSymbolizer:
                 }
 
         if self.dsc_file is not None and self._ipsw:
-            try:
-                res = subprocess.run(
-                    [self._ipsw, "dyld", "a2s", str(self.dsc_file), hex(unslid_dsc)],
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                )
-                out_s = res.stdout.strip()
-                if res.returncode == 0 and out_s:
-                    self.tiers_used.add("ipsw_dsc")
-                    return {
-                        "addr": f"0x{addr:x}",
-                        "unslid": f"0x{unslid_dsc:x}",
-                        "space": "dsc",
-                        "image": img_name or "dyld_shared_cache",
-                        "symbol": out_s.splitlines()[-1].strip(),
-                        "tier": "ipsw_dsc",
-                    }
-            except (OSError, subprocess.SubprocessError):
-                pass
+            cached = self._ipsw_cache.get(unslid_dsc, False)
+            if cached is False:
+                cached = None
+                try:
+                    res = subprocess.run(
+                        [self._ipsw, "dyld", "a2s", "--image", str(self.dsc_file), hex(unslid_dsc)],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                    )
+                    out_s = res.stdout.strip()
+                    if res.returncode == 0 and out_s:
+                        img_m = re.search(r"^\s*>\s*(\S+)", out_s, re.M)
+                        resolved_img = Path(img_m.group(1)).name if img_m else (img_name or "dyld_shared_cache")
+                        last_line = [ln.strip() for ln in out_s.splitlines() if ln.strip()][-1]
+                        sym_m = re.match(r"^0x[0-9a-fA-F]+:\s*(.+)$", last_line)
+                        sym_body = sym_m.group(1).strip() if sym_m else last_line
+                        cached = (resolved_img, f"{resolved_img}: {sym_body}")
+                except (OSError, subprocess.SubprocessError):
+                    cached = None
+                self._ipsw_cache[unslid_dsc] = cached
+            if cached is not None:
+                self.tiers_used.add("ipsw_dsc")
+                return {
+                    "addr": f"0x{addr:x}",
+                    "unslid": f"0x{unslid_dsc:x}",
+                    "space": "dsc",
+                    "image": cached[0],
+                    "symbol": cached[1],
+                    "tier": "ipsw_dsc",
+                }
 
         disp_dsc_img = img_name or "dyld_shared_cache"
         off_dsc = (addr - img_base) if img_base > 0 and addr >= img_base else (unslid_dsc - DSC_BASE_VA)
@@ -1018,10 +1030,11 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
     jet_re = re.compile(
         r"(?:memorystatus:\s+killing_specific_process\s+pid\s+(?P<pid1>\d+)\s+\[(?P<proc1>[^\]]+)\][^\r\n]*?(?P<reason1>JETSAM_REASON_\w+|\S+))|"
         r"(?:killed process (?P<proc2>\S+)\s*\[(?P<pid2>\d+)\][^\r\n]*?(?P<reason2>JETSAM_REASON_\w+|\[jetsam\]))|"
-        r"(?:(?P<proc3>[A-Za-z0-9._-]+)\[(?P<pid3>\d+)\][^\r\n]*?(?P<reason3>JETSAM_REASON_\w+))"
+        r"(?:(?P<proc3>[A-Za-z0-9._:-]+)\s*\[(?P<pid3>\d+)\][^\r\n]*?(?P<reason3>JETSAM_REASON_\w+))"
     )
     for m in jet_re.finditer(text):
-        proc = m.group("proc1") or m.group("proc2") or m.group("proc3") or "unknown"
+        proc_raw = m.group("proc1") or m.group("proc2") or m.group("proc3") or "unknown"
+        proc = proc_raw.rsplit(".", 1)[-1] if proc_raw.startswith("com.apple.") else proc_raw
         pid = int(m.group("pid1") or m.group("pid2") or m.group("pid3") or 0)
         reason = m.group("reason1") or m.group("reason2") or m.group("reason3") or "JETSAM"
         sig_key = ("klog_jetsam", proc, pid, reason)
@@ -1104,6 +1117,172 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
                 "raw_frames": raw_frames,
                 "register_texts": [],
                 "asi": [msg],
+            }
+        )
+
+    # Infer boot-wide shared-cache slide when available (used by ObjC First throw call stacks)
+    inferred_cache_slide = 0
+    for rec in records:
+        if int(rec.get("cache_slide") or 0) > 0:
+            inferred_cache_slide = int(rec["cache_slide"])
+            break
+    if inferred_cache_slide == 0 and app18_meta:
+        for row in app18_meta:
+            if row[4] > 0:
+                inferred_cache_slide = row[4]
+                break
+
+    def _short_launchd_proc(raw_svc: str) -> str:
+        s = raw_svc.split("/")[-1]
+        if s.startswith("UIKitApplication:"):
+            s = s[len("UIKitApplication:") :]
+            s = re.sub(r"\[.*$", "", s)
+        if s.startswith("com.apple."):
+            tail = s[len("com.apple.") :]
+            # e.g. pluginkit.pkreporter -> pkreporter, backboardd -> backboardd
+            s = tail.split(".")[-1]
+        return s or raw_svc
+
+    # 7. ObjC/Foundation uncaught exception + First throw call stack
+    objc_re = re.compile(
+        r"\*\*\*\s+Terminating app due to uncaught exception '(?P<exc>[^']+)',\s*reason:\s*'(?P<reason>[^\r\n']*)'"
+    )
+    launchd_sig_re = re.compile(
+        r"com\.apple\.xpc\.launchd\|(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)\s+"
+        r"\((?P<svc>[^\s\)]+?)\s+\[(?P<pid>\d+)\]\)\s+<Notice>:\s+"
+        r"exited due to (?P<sig>SIG(?:ABRT|SEGV|BUS|ILL|TRAP|SYS|FPE))\b[^\r\n]*"
+    )
+    for m in objc_re.finditer(text):
+        exc_name = m.group("exc").strip()
+        exc_reason = m.group("reason").strip()
+        win_stack = text[m.end() : m.end() + 2048]
+        raw_frames: list[dict[str, Any]] = []
+        st_m = re.search(r"\*\*\*\s+First throw call stack:\s*\r?\n?\s*\(([^)]+)\)", win_stack)
+        if st_m:
+            for idx, addr_s in enumerate(re.findall(r"0x[0-9a-fA-F]+", st_m.group(1))[:24]):
+                raw_frames.append({"label": f"#{idx}", "addr": int(addr_s, 16)})
+
+        # Associate with the immediately following launchd SIGABRT exit when present
+        proc = "unknown"
+        pid = 0
+        ts = ""
+        bundle_id = ""
+        win_exit = text[m.end() : m.end() + 8192]
+        for lm in launchd_sig_re.finditer(win_exit):
+            if lm.group("sig") == "SIGABRT":
+                svc = lm.group("svc")
+                proc = _short_launchd_proc(svc)
+                bundle_id = svc.split("/")[-1]
+                pid = int(lm.group("pid"))
+                ts = lm.group("ts")
+                break
+
+        sig_key = ("objc_uncaught", proc, pid, exc_name, exc_reason[:80])
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+        records.append(
+            {
+                "source_kind": "objc_uncaught_exception",
+                "source_file": source_name,
+                "bug_type": "309",
+                "os_version": "22H374",
+                "timestamp": ts,
+                "process": proc,
+                "bundle_id": bundle_id,
+                "pid": pid,
+                "exception_type": exc_name,
+                "signal": "SIGABRT",
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": 0,
+                "abort_ns_name": "OBJC_EXCEPTION",
+                "abort_code": 0,
+                "abort_reason": f"{exc_name}: {exc_reason}",
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": inferred_cache_slide,
+                "kernel_slide": 0,
+                "app_slide": None,
+                "proc_image_path": "",
+                "used_images": [],
+                "raw_frames": raw_frames,
+                "register_texts": [],
+                "asi": [f"{exc_name}: {exc_reason}"],
+            }
+        )
+
+    # 8. launchd fatal signal exits for system/core daemons (not already covered by richer records)
+    covered_proc_pids = {
+        (str(r.get("process") or ""), int(r.get("pid") or 0))
+        for r in records
+        if int(r.get("pid") or 0) > 0
+    }
+    noisy_launchd_substrings = (
+        "MessagesBlastDoorService",
+        "extensionkitservice",
+        "SBRendererService",
+    )
+    throttle_re = re.compile(
+        r"com\.apple\.xpc\.launchd\|[^\r\n]*\((?P<svc>[^\s\)]+)\)\s+<Notice>:\s+"
+        r"Service only ran for \d+ seconds\.\s+Pushing respawn out by (?P<sec>\d+) seconds"
+    )
+    for lm in launchd_sig_re.finditer(text):
+        svc = lm.group("svc")
+        if any(ns in svc for ns in noisy_launchd_substrings):
+            continue
+        proc = _short_launchd_proc(svc)
+        pid = int(lm.group("pid"))
+        sig_s = lm.group("sig")
+        if (proc, pid) in covered_proc_pids:
+            continue
+        sig_key = ("launchd_sig", proc, pid, sig_s)
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+
+        # Check if launchd immediately throttled respawn for this exact service
+        throttle_s: int | None = None
+        tail_win = text[lm.end() : lm.end() + 4096]
+        for tm in throttle_re.finditer(tail_win):
+            if tm.group("svc") == svc:
+                throttle_s = int(tm.group("sec"))
+                break
+
+        exc_type = "EXC_BAD_ACCESS" if sig_s in ("SIGSEGV", "SIGBUS") else (
+            "EXC_BREAKPOINT" if sig_s == "SIGTRAP" else "EXC_CRASH"
+        )
+        reason_s = f"launchd recorded {proc}[{pid}] exited due to {sig_s}"
+        if throttle_s is not None:
+            reason_s += f" (respawn throttled +{throttle_s}s)"
+        records.append(
+            {
+                "source_kind": "launchd_daemon_crash",
+                "source_file": source_name,
+                "bug_type": "309",
+                "os_version": "22H374",
+                "timestamp": lm.group("ts"),
+                "process": proc,
+                "bundle_id": svc.split("/")[-1],
+                "pid": pid,
+                "exception_type": exc_type,
+                "signal": sig_s,
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": 0,
+                "abort_ns_name": "LAUNCHD",
+                "abort_code": 0,
+                "abort_reason": reason_s,
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": inferred_cache_slide,
+                "kernel_slide": 0,
+                "app_slide": None,
+                "proc_image_path": "",
+                "used_images": [],
+                "raw_frames": [],
+                "register_texts": [],
+                "asi": [reason_s],
             }
         )
 
@@ -1232,6 +1411,8 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
             kind = f"空指针解引用 (`far=0x{far:x}`)"
         elif "objc_msgSend" in top_syms:
             kind = f"`objc_msgSend` 野指针/已释放对象 (`far={hex(far) if far is not None else 'unknown'}`)"
+        elif rec.get("source_kind") == "launchd_daemon_crash" and reason:
+            kind = f"非法内存访问（{reason[:140]}）"
         else:
             kind = f"非法内存访问 (`far={hex(far) if far is not None else 'unknown'}`)"
         return (

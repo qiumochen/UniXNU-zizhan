@@ -13,8 +13,8 @@ import time
 
 
 class Attach:
-    def __init__(self, root, timeout=150, settle=3, max_kicks=2, kick_interval=35,
-                 initial_wait=25, clock=time.monotonic, pause=time.sleep):
+    def __init__(self, root, timeout=150, settle=3, max_kicks=2, kick_interval=50,
+                 initial_wait=35, clock=time.monotonic, pause=time.sleep):
         self.root = Path(root)
         self.clock, self.pause = clock, pause
         self.started = clock()
@@ -179,13 +179,13 @@ def main():
     parser.add_argument("--timeout", type=float, default=150)
     parser.add_argument("--settle", type=float, default=3)
     parser.add_argument("--max-kicks", type=int, default=2)
-    parser.add_argument("--kick-interval", type=float, default=35)
-    parser.add_argument("--initial-wait", type=float, default=25)
+    parser.add_argument("--kick-interval", type=float, default=50)
+    parser.add_argument("--initial-wait", type=float, default=35)
     args = parser.parse_args()
     if (not 10 <= args.timeout <= 240 or not 1 <= args.settle <= 10
-            or not 1 <= args.max_kicks <= 3 or not 1 <= args.kick_interval <= 90
+            or not 0 <= args.max_kicks <= 3 or not 1 <= args.kick_interval <= 90
             or not 1 <= args.initial_wait <= 60):
-        parser.error("timeout 10..240, settle 1..10, max-kicks 1..3, kick-interval 1..90, initial-wait 1..60")
+        parser.error("timeout 10..240, settle 1..10, max-kicks 0..3, kick-interval 1..90, initial-wait 1..60")
     work = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
     logs = work / "logs"
     logs.mkdir(parents=True, exist_ok=True)

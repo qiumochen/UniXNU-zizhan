@@ -154,92 +154,188 @@ class SmokeHttpClient:
         self.request("POST", "/api/reboot", {"target": target})
 
 
+def _decode_png_rows(raw: bytes) -> tuple[int, int, int, list[bytearray]]:
+    """Decode an 8-bit RGB/RGBA PNG into unfiltered scanlines (pure stdlib)."""
+    if not raw.startswith(PNG_MAGIC) or len(raw) < 33:
+        return 0, 0, 0, []
+    size = len(raw)
+    pos = 8
+    idat_parts: list[bytes] = []
+    width = height = 0
+    color_type = 2
+    bit_depth = 8
+    while pos + 12 <= size:
+        clen, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+        cdata_start = pos + 8
+        cdata_end = cdata_start + clen
+        if cdata_end + 4 > size:
+            break
+        if ctype == b"IHDR" and clen >= 13:
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", raw[cdata_start : cdata_start + 10])
+        elif ctype == b"IDAT":
+            idat_parts.append(raw[cdata_start:cdata_end])
+        elif ctype == b"IEND":
+            break
+        pos = cdata_end + 4
+    if width <= 0 or height <= 0 or bit_depth != 8 or color_type not in (2, 6) or not idat_parts:
+        return width, height, 0, []
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    try:
+        decomp = zlib.decompress(b"".join(idat_parts))
+    except zlib.error:
+        return width, height, 0, []
+    if len(decomp) < height * (stride + 1):
+        return width, height, 0, []
+    rows: list[bytearray] = []
+    prev_row = bytearray(stride)
+    for y in range(height):
+        r_off = y * (stride + 1)
+        ftype = decomp[r_off]
+        cur = bytearray(decomp[r_off + 1 : r_off + 1 + stride])
+        if ftype == 1:
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev_row[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev_row[i]
+                c = prev_row[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                cur[i] = (cur[i] + pr) & 0xFF
+        rows.append(cur)
+        prev_row = cur
+    return width, height, bpp, rows
+
+
+def analyze_png_region(
+    raw: bytes,
+    roi: tuple[float, float, float, float] | None = None,
+) -> dict[str, Any]:
+    """Compute luma, RGB balance, chroma saturation, sharpness, and dark-band rows in a PNG ROI."""
+    width, height, bpp, rows = _decode_png_rows(raw)
+    if width <= 0 or height <= 0 or bpp == 0 or not rows:
+        return {
+            "ok": False,
+            "width": width,
+            "height": height,
+            "mean_luma": 0.0,
+            "mean_r": 0.0,
+            "mean_g": 0.0,
+            "mean_b": 0.0,
+            "mean_chroma": 0.0,
+            "sharpness": 0.0,
+            "dark_band_rows": 0,
+            "nonblack": False,
+        }
+    rx0, ry0, rx1, ry1 = roi if roi is not None else (0.0, 0.0, 1.0, 1.0)
+    x0 = max(0, min(width - 1, int(width * rx0)))
+    x1 = max(x0 + 1, min(width, int(width * rx1)))
+    y0 = max(0, min(height - 1, int(height * ry0)))
+    y1 = max(y0 + 1, min(height, int(height * ry1)))
+    step_y = max(1, (y1 - y0) // 96)
+    step_x = max(1, (x1 - x0) // 96)
+    r_sum = g_sum = b_sum = l_sum = c_sum = non_zero = cnt = 0
+    grad_sum = grad_cnt = 0
+    dark_bands = 0
+    for y in range(y0, y1, step_y):
+        cur = rows[y]
+        prev = rows[y - 1] if y > y0 else None
+        row_l_sum = 0
+        row_cnt = 0
+        prev_l = -1
+        for x in range(x0, x1, step_x):
+            idx = x * bpp
+            r, g, b = cur[idx], cur[idx + 1], cur[idx + 2]
+            luma = (r * 3 + g * 6 + b) // 10
+            chroma = max(r, g, b) - min(r, g, b)
+            r_sum += r
+            g_sum += g
+            b_sum += b
+            l_sum += luma
+            c_sum += chroma
+            row_l_sum += luma
+            row_cnt += 1
+            cnt += 1
+            if luma >= 8:
+                non_zero += 1
+            if prev_l >= 0:
+                grad_sum += abs(luma - prev_l)
+                grad_cnt += 1
+            if prev is not None:
+                pr, pg, pb = prev[idx], prev[idx + 1], prev[idx + 2]
+                pluma = (pr * 3 + pg * 6 + pb) // 10
+                grad_sum += abs(luma - pluma)
+                grad_cnt += 1
+            prev_l = luma
+        if row_cnt > 0 and (row_l_sum / row_cnt) < 3.5:
+            dark_bands += 1
+    if cnt == 0:
+        return {
+            "ok": False,
+            "width": width,
+            "height": height,
+            "mean_luma": 0.0,
+            "mean_r": 0.0,
+            "mean_g": 0.0,
+            "mean_b": 0.0,
+            "mean_chroma": 0.0,
+            "sharpness": 0.0,
+            "dark_band_rows": 0,
+            "nonblack": False,
+        }
+    mean_luma = round(l_sum / cnt, 1)
+    nonblack = (non_zero >= max(1, cnt // 40)) and (mean_luma >= 2.0)
+    return {
+        "ok": True,
+        "width": width,
+        "height": height,
+        "mean_luma": mean_luma,
+        "mean_r": round(r_sum / cnt, 1),
+        "mean_g": round(g_sum / cnt, 1),
+        "mean_b": round(b_sum / cnt, 1),
+        "mean_chroma": round(c_sum / cnt, 1),
+        "sharpness": round(grad_sum / max(1, grad_cnt), 2),
+        "dark_band_rows": dark_bands if nonblack else 0,
+        "nonblack": nonblack,
+    }
+
+
 def validate_png_screenshot(raw: bytes) -> dict[str, Any]:
     """Check that a captured PNG is non-empty, structurally valid, and not pure black."""
     valid_magic = raw.startswith(PNG_MAGIC)
     size = len(raw)
     digest = hashlib.sha256(raw).hexdigest() if raw else ""
-    width = 0
-    height = 0
-    nonblack = False
-    mean_luma = 0.0
-    if valid_magic and size >= 33:
-        pos = 8
-        idat_parts: list[bytes] = []
-        color_type = 2
-        bit_depth = 8
-        while pos + 12 <= size:
-            clen, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
-            cdata_start = pos + 8
-            cdata_end = cdata_start + clen
-            if cdata_end + 4 > size:
-                break
-            if ctype == b"IHDR" and clen >= 13:
-                width, height, bit_depth, color_type = struct.unpack(">IIBB", raw[cdata_start : cdata_start + 10])
-            elif ctype == b"IDAT":
-                idat_parts.append(raw[cdata_start:cdata_end])
-            elif ctype == b"IEND":
-                break
-            pos = cdata_end + 4
-        if width > 0 and height > 0 and bit_depth == 8 and color_type in (2, 6) and idat_parts:
-            bpp = 3 if color_type == 2 else 4
-            stride = width * bpp
-            try:
-                decomp = zlib.decompress(b"".join(idat_parts))
-                if len(decomp) >= height * (stride + 1):
-                    # Sample up to 64 evenly-spaced rows (unfilter filter-type 0/1/2/3/4 lightweight or direct)
-                    prev_row = bytearray(stride)
-                    step_y = max(1, height // 64)
-                    sample_sum = 0
-                    sample_cnt = 0
-                    non_zero = 0
-                    for y in range(height):
-                        r_off = y * (stride + 1)
-                        ftype = decomp[r_off]
-                        cur = bytearray(decomp[r_off + 1 : r_off + 1 + stride])
-                        if ftype == 1:
-                            for i in range(bpp, stride):
-                                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
-                        elif ftype == 2:
-                            for i in range(stride):
-                                cur[i] = (cur[i] + prev_row[i]) & 0xFF
-                        elif ftype == 3:
-                            for i in range(stride):
-                                left = cur[i - bpp] if i >= bpp else 0
-                                cur[i] = (cur[i] + ((left + prev_row[i]) >> 1)) & 0xFF
-                        elif ftype == 4:
-                            for i in range(stride):
-                                a = cur[i - bpp] if i >= bpp else 0
-                                b = prev_row[i]
-                                c = prev_row[i - bpp] if i >= bpp else 0
-                                p = a + b - c
-                                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-                                cur[i] = (cur[i] + pr) & 0xFF
-                        prev_row = cur
-                        if y % step_y == 0:
-                            step_x = max(1, width // 64)
-                            for x in range(0, width, step_x):
-                                idx = x * bpp
-                                luma = (cur[idx] * 3 + cur[idx + 1] * 6 + cur[idx + 2]) // 10
-                                sample_sum += luma
-                                sample_cnt += 1
-                                if luma >= 8:
-                                    non_zero += 1
-                    if sample_cnt > 0:
-                        mean_luma = round(sample_sum / sample_cnt, 1)
-                        nonblack = (non_zero >= max(1, sample_cnt // 40)) and (mean_luma >= 2.0)
-            except zlib.error:
-                pass
+    info = analyze_png_region(raw) if (valid_magic and size >= 33) else {
+        "width": 0,
+        "height": 0,
+        "nonblack": False,
+        "mean_luma": 0.0,
+        "mean_chroma": 0.0,
+        "sharpness": 0.0,
+        "dark_band_rows": 0,
+    }
     ok = valid_magic and size >= 64
     return {
         "ok": ok,
         "bytes": size,
         "valid_png_magic": valid_magic,
-        "width": width,
-        "height": height,
-        "nonblack": nonblack,
-        "mean_luma": mean_luma,
+        "width": info["width"],
+        "height": info["height"],
+        "nonblack": info["nonblack"],
+        "mean_luma": info["mean_luma"],
+        "mean_chroma": info["mean_chroma"],
+        "sharpness": info["sharpness"],
+        "dark_band_rows": info["dark_band_rows"],
         "sha256": digest[:16],
     }
 
@@ -259,7 +355,7 @@ def _detect_local_ip_for(peer_host: str, peer_port: int) -> str:
 
 
 class LocalVideoTestServer:
-    """Ephemeral LAN HTTP server hosting a 1080p H.264+AAC HTML5 test page for Safari F-03a/F-03b."""
+    """Ephemeral LAN HTTP server hosting a 1080p H.264+AAC + danmaku + Wi-Fi 4MiB bench page."""
 
     def __init__(self, bind_host: str, advertise_host: str, duration_s: int = 20) -> None:
         self.bind_host = bind_host
@@ -270,7 +366,10 @@ class LocalVideoTestServer:
         self._thread: threading.Thread | None = None
         self.port = 0
         self.mp4_bytes = b""
-        self.hits: dict[str, int] = {"html": 0, "mp4": 0}
+        self.bench_bytes = bytes((i * 37) & 0xFF for i in range(4096)) * 1024  # 4 MiB payload
+        self.hits: dict[str, int] = {"html": 0, "mp4": 0, "bench": 0, "beacon": 0}
+        self.wifi_bench: dict[str, float] = {}
+        self.video_beacons: list[dict[str, Any]] = []
 
     def start(self) -> str:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="zizhan-safari-vid-")
@@ -302,30 +401,55 @@ class LocalVideoTestServer:
         html_doc = (
             "<!doctype html><html><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>Zizhan Safari 1080p Audio Soak</title>"
-            "<style>body{margin:0;background:#102030;color:#eef;font-family:-apple-system,sans-serif;padding:24px}"
-            "video{width:100%;max-width:960px;border-radius:12px;background:#000}"
-            ".card{margin:18px 0;padding:20px;border-radius:12px;background:linear-gradient(135deg,#1d4ed8,#0f766e);font-size:22px}</style>"
-            "</head><body><h2>Zizhan Safari F-03a/F-03b 1080p+AAC Soak</h2>"
-            "<video id='v' autoplay playsinline controls loop preload='auto'>"
+            "<title>Zizhan Safari 1080p + Danmaku + Wi-Fi Bench</title>"
+            "<style>body{margin:0;background:#102030;color:#eef;font-family:-apple-system,sans-serif;padding:16px}"
+            ".stage{position:relative;width:100%;max-width:960px;overflow:hidden;border-radius:12px;background:#000}"
+            "video{display:block;width:100%;background:#000}"
+            ".danmaku{position:absolute;top:14%;left:0;right:0;pointer-events:none;font-size:28px;font-weight:700;"
+            "color:#fff;text-shadow:0 2px 6px #000;white-space:nowrap;animation:dm 6s linear infinite}"
+            "@keyframes dm{0%{transform:translateX(100%)}100%{transform:translateX(-100%)}}"
+            "#stat{margin:10px 0;font-family:monospace;font-size:15px;color:#8ef}"
+            ".card{margin:16px 0;padding:18px;border-radius:12px;background:linear-gradient(135deg,#1d4ed8,#0f766e);font-size:20px}</style>"
+            "</head><body><h2>Zizhan Safari 1080p+AAC + Danmaku Soak</h2>"
+            "<div id='stat'>bench=running</div>"
+            "<div class='stage'><video id='v' autoplay muted playsinline controls loop preload='auto'>"
             "<source src='/test1080p.mp4' type='video/mp4'></video>"
-            "<script>const v=document.getElementById('v');"
+            "<div class='danmaku'>弹幕合成测试 · MIX Fold 2 WebKit 1080p Overlay Check</div></div>"
+            "<script>"
+            "const v=document.getElementById('v'), st=document.getElementById('stat');"
+            "function ping(q){fetch('/beacon?'+q,{cache:'no-store'}).catch(()=>{});}"
+            "(async()=>{try{const t0=performance.now();const r=await fetch('/bench-4m.bin',{cache:'no-store'});"
+            "const b=await r.arrayBuffer();const ms=Math.max(1,performance.now()-t0);"
+            "const mbps=(b.byteLength*8)/(ms*1000);st.textContent='wifi='+mbps.toFixed(2)+'Mbps ('+ms.toFixed(0)+'ms)';"
+            "ping('kind=wifi&bytes='+b.byteLength+'&ms='+ms.toFixed(1)+'&mbps='+mbps.toFixed(2));}catch(e){"
+            "ping('kind=wifi&err='+encodeURIComponent(String(e)));}})();"
+            "function reportVid(){const q=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():null;"
+            "const dec=q?(q.totalVideoFrames||0):0;"
+            "const err=v.error?('code_'+v.error.code):'';"
+            "ping('kind=video&t='+v.currentTime.toFixed(2)+'&w='+(v.videoWidth||0)+'&h='+(v.videoHeight||0)"
+            "+'&rs='+(v.readyState||0)+'&dec='+dec+'&paused='+(v.paused?1:0)+'&err='+encodeURIComponent(err));}"
+            "setInterval(reportVid,1200);setTimeout(reportVid,600);"
             "document.addEventListener('touchstart',()=>{v.muted=false;v.play().catch(()=>{});});"
             "document.addEventListener('click',()=>{v.muted=false;v.play().catch(()=>{});});"
-            "setTimeout(()=>{v.muted=false;v.play().catch(()=>{});},300);</script>"
+            "setTimeout(()=>{v.play().catch(()=>{});},250);"
+            "</script>"
             + "".join(f"<div class='card'>Scroll soak card #{i} — GPU / WebKit / Audio liveness</div>" for i in range(1, 25))
             + "</body></html>"
         ).encode("utf-8")
 
         mp4_data = self.mp4_bytes
+        bench_data = self.bench_bytes
         hits = self.hits
+        wifi_bench = self.wifi_bench
+        video_beacons = self.video_beacons
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args: object) -> None:
                 return
 
             def do_GET(self) -> None:
-                path = urllib.parse.urlsplit(self.path).path
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path
                 if path in ("/", "/video.html"):
                     hits["html"] += 1
                     self.send_response(200)
@@ -333,6 +457,48 @@ class LocalVideoTestServer:
                     self.send_header("Content-Length", str(len(html_doc)))
                     self.end_headers()
                     self.wfile.write(html_doc)
+                    return
+                if path == "/bench-4m.bin":
+                    hits["bench"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(bench_data)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(bench_data)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+                if path == "/beacon":
+                    hits["beacon"] += 1
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    kind = (qs.get("kind") or [""])[0]
+                    if kind == "wifi":
+                        try:
+                            wifi_bench["bytes"] = float((qs.get("bytes") or ["0"])[0])
+                            wifi_bench["ms"] = float((qs.get("ms") or ["0"])[0])
+                            wifi_bench["mbps"] = float((qs.get("mbps") or ["0"])[0])
+                        except ValueError:
+                            pass
+                    elif kind == "video":
+                        try:
+                            video_beacons.append(
+                                {
+                                    "t": float((qs.get("t") or ["0"])[0]),
+                                    "w": int((qs.get("w") or ["0"])[0]),
+                                    "h": int((qs.get("h") or ["0"])[0]),
+                                    "rs": int((qs.get("rs") or ["0"])[0]),
+                                    "dec": int((qs.get("dec") or ["0"])[0]),
+                                    "paused": int((qs.get("paused") or ["0"])[0]),
+                                    "err": (qs.get("err") or [""])[0],
+                                }
+                            )
+                        except ValueError:
+                            pass
+                    self.send_response(204)
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
                     return
                 if path == "/test1080p.mp4":
                     hits["mp4"] += 1
@@ -849,7 +1015,7 @@ def run_live_smoke(
         cc_cycles=cc_loops,
     )
 
-    # 3b. Optional Safari F-03a/F-03b 1080p H.264+AAC video + scroll soak (silent dry=1 safe)
+    # 3b. Optional Safari F-03a/F-03b 1080p H.264+AAC + danmaku + Wi-Fi 4MiB bench soak (silent dry=1 safe)
     safari_vid_server: LocalVideoTestServer | None = None
     if safari_video_soak_s > 0:
         try:
@@ -863,17 +1029,29 @@ def run_live_smoke(
             vid_url = safari_vid_server.start()
             client.open_url(vid_url)
             # Wait for Safari to actually request the HTML page before interacting
-            # (prevents swiping downward on Home Screen and accidentally opening Spotlight).
-            load_deadline = time.monotonic() + (12.0 if settle_s > 0 else 0.1)
+            load_deadline = time.monotonic() + (15.0 if settle_s > 0 else 0.1)
             while time.monotonic() < load_deadline and safari_vid_server.hits["html"] < 1:
                 time.sleep(0.25 if settle_s > 0 else 0.01)
             if safari_vid_server.hits["html"] >= 1:
-                # Tap center of video to satisfy WebKit user-gesture audio policy
-                client.send_input(op="tap", panel="inner", x=600, y=500, ms=60)
-            soak_end = time.monotonic() + safari_video_soak_s
+                # Wait briefly for playback to start, tap video to unmute (user gesture audio policy), capture video screenshot
+                if settle_s > 0:
+                    time.sleep(2.5)
+                client.send_input(op="tap", panel="inner", x=600, y=520, ms=60)
+                if settle_s > 0:
+                    time.sleep(2.5)
+            # Capture dedicated video-at-top screenshot BEFORE scrolling away from <video>
+            _, vraw0 = client.screenshot("inner", scale=2)
+            vsh0 = validate_png_screenshot(vraw0)
+            # Raw inner framebuffer is rotated 90 deg; upper-center video sits around x=0.14..0.46, y=0.05..0.90
+            vroi = analyze_png_region(vraw0, roi=(0.14, 0.08, 0.48, 0.88))
+            if out_dir is not None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f"{label}-safari-video.png").write_bytes(vraw0)
+
+            soak_end = time.monotonic() + max(0.0, safari_video_soak_s - (5.0 if settle_s > 0 else 0.0))
             scrolls = 0
-            black_frames = 0
-            shot_checks = 0
+            black_frames = 0 if (vsh0["ok"] and vsh0["nonblack"]) else 1
+            shot_checks = 1
             while time.monotonic() < soak_end:
                 rem = soak_end - time.monotonic()
                 time.sleep(min(max(0.1, rem), 4.0 if settle_s > 0 else 0.05))
@@ -892,15 +1070,63 @@ def run_live_smoke(
                     if out_dir is not None:
                         out_dir.mkdir(parents=True, exist_ok=True)
                         (out_dir / f"{label}-safari-{shot_checks}.png").write_bytes(sraw)
+
+            # Task-switcher swipe-up check (reproduces Bilibili swipe-up glitch check)
+            switcher_dark_bands = 0
+            if settle_s > 0 and safari_vid_server.hits["html"] >= 1:
+                client.send_input(op="swipe", panel="inner", x0=1080, y0=1890, x1=1080, y1=1100, ms=280, steps=14)
+                time.sleep(1.2)
+                _, swraw = client.screenshot("inner", scale=2)
+                swsh = validate_png_screenshot(swraw)
+                switcher_dark_bands = int(swsh.get("dark_band_rows", 0))
+                if out_dir is not None:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / f"{label}-safari-switcher.png").write_bytes(swraw)
+                # Tap back to Safari
+                client.send_input(op="tap", panel="inner", x=1080, y=950, ms=60)
+                time.sleep(0.8)
+
             st_saf = client.get_status(timeout=5.0)
             sb_saf = int(st_saf.get("hot_ui_sb_execs", 0) or 0)
-            saf_ok = (black_frames == 0) and (sb_saf == sb_execs_start) and (safari_vid_server.hits["html"] >= 1)
+            beacons = safari_vid_server.video_beacons
+            vid_t_min = min((b["t"] for b in beacons), default=0.0)
+            vid_t_max = max((b["t"] for b in beacons), default=0.0)
+            vid_dt = round(vid_t_max - vid_t_min, 2)
+            vid_w = max((b["w"] for b in beacons), default=0)
+            vid_dec = max((b["dec"] for b in beacons), default=0)
+            vid_err = next((b["err"] for b in beacons if b["err"]), "")
+            wifi_mbps = round(float(safari_vid_server.wifi_bench.get("mbps", 0.0)), 2)
+            wifi_ms = round(float(safari_vid_server.wifi_bench.get("ms", 0.0)), 1)
+
+            live_vid_ok = True
+            if settle_s > 0:
+                live_vid_ok = (
+                    (not vid_err)
+                    and (vid_w >= 640)
+                    and (vid_dt >= 1.0 or vid_t_max >= 1.5)
+                    and (vroi["mean_luma"] >= 15.0)
+                    and (vroi["mean_chroma"] >= 10.0)
+                )
+            saf_ok = (
+                (black_frames == 0)
+                and (sb_saf == sb_execs_start)
+                and (safari_vid_server.hits["html"] >= 1)
+                and live_vid_ok
+            )
             rec_step(
                 "safari_video_soak",
                 saf_ok,
-                f"dur={safari_video_soak_s:.0f}s html_hits={safari_vid_server.hits['html']} mp4_hits={safari_vid_server.hits['mp4']} scrolls={scrolls} black_shots={black_frames}/{shot_checks} sb={sb_saf}",
+                f"dur={safari_video_soak_s:.0f}s html={safari_vid_server.hits['html']} mp4={safari_vid_server.hits['mp4']} "
+                f"wifi={wifi_mbps}Mbps({wifi_ms}ms) vid={vid_w}px t={vid_t_min}->{vid_t_max}s(dt={vid_dt}s dec={vid_dec}) "
+                f"roi_luma={vroi['mean_luma']} roi_chroma={vroi['mean_chroma']} sw_bands={switcher_dark_bands} "
+                f"black={black_frames}/{shot_checks} sb={sb_saf}",
                 html_hits=safari_vid_server.hits["html"],
                 mp4_hits=safari_vid_server.hits["mp4"],
+                wifi_mbps=wifi_mbps,
+                video_dt_s=vid_dt,
+                video_width=vid_w,
+                video_roi_luma=vroi["mean_luma"],
+                video_roi_chroma=vroi["mean_chroma"],
                 black_frames=black_frames,
             )
         except Exception as exc:
@@ -909,17 +1135,22 @@ def run_live_smoke(
             if safari_vid_server is not None:
                 safari_vid_server.stop()
 
-    # 3c. Optional F-06 CompatSuite earpiece -> speaker cold-start route soak (silent dry=1 safe)
+    # 3c. Optional F-06 CompatSuite earpiece <-> speaker rapid mid-session hot-switch + cold-start soak (silent dry=1 safe)
     if compat_audio_soak:
         try:
             client.keepalive(420)
             client.open_url("unlock")
             if settle_s > 0:
                 time.sleep(min(settle_s, 0.5))
+            # Cold-start earpiece -> rapid mid-session switch to speaker (1.5s, inside active StartIO!) -> back to earpiece -> cold-start speaker
             client.open_url("zizhancompat://audio/earpiece")
-            time.sleep(max(settle_s, 6.0) if settle_s > 0 else 0.05)
+            time.sleep(1.5 if settle_s > 0 else 0.02)
             client.open_url("zizhancompat://audio/speaker")
-            time.sleep(max(settle_s, 5.0) if settle_s > 0 else 0.05)
+            time.sleep(1.5 if settle_s > 0 else 0.02)
+            client.open_url("zizhancompat://audio/earpiece")
+            time.sleep(max(settle_s, 5.5) if settle_s > 0 else 0.03)
+            client.open_url("zizhancompat://audio/speaker")
+            time.sleep(max(settle_s, 3.0) if settle_s > 0 else 0.03)
             _, ashot = client.screenshot("inner", scale=2)
             ash = validate_png_screenshot(ashot)
             if out_dir is not None:
@@ -928,12 +1159,13 @@ def run_live_smoke(
             rec_step(
                 "compat_audio_soak",
                 ash["ok"] and ash["nonblack"],
-                f"已触发 zizhancompat://audio/earpiece -> speaker (nonblack={ash['nonblack']} luma={ash['mean_luma']})",
+                f"已触发 earpiece->speaker->earpiece(会中热切) + 冷启 speaker (nonblack={ash['nonblack']} luma={ash['mean_luma']})",
             )
         except Exception as exc:
             rec_step("compat_audio_soak", False, f"CompatSuite 听筒/双扬路由自动化失败：{exc}")
 
-    # 3d. Optional F-05 / CAM-04 3-lens camera sweep soak
+    # 3d. Optional F-05 / CAM-04 3-lens camera sweep + per-lens fridge visual quality soak
+    cam_lens_metrics: dict[str, dict[str, Any]] = {}
     if compat_camera_soak:
         try:
             client.keepalive(420)
@@ -941,17 +1173,35 @@ def run_live_smoke(
             if settle_s > 0:
                 time.sleep(min(settle_s, 0.5))
             client.open_url("zizhancompat://camera/sweep")
-            # Wait for any cold-start checks + 1x (1.8s) + 0.6x (1.4s) + front (1.4s) + captures + stop
+            # Wait for any cold-start checks + 1x + 0.6x + front + captures + stop
             time.sleep(16.0 if settle_s > 0 else 0.05)
             _, cshot = client.screenshot("inner", scale=2)
             csh = validate_png_screenshot(cshot)
             if out_dir is not None:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 (out_dir / f"{label}-compat-camera.png").write_bytes(cshot)
+            if settle_s > 0:
+                # Per-lens preview capture on live fridge scene for closed-loop visual evaluation
+                cam_roi = (0.24, 0.04, 0.62, 0.51)
+                for lname, ltag in (("1x", 1), ("06x", 4), ("front", 2)):
+                    client.open_url(f"zizhancompat://camera/lens?tag={ltag}")
+                    time.sleep(3.5)
+                    _, lraw = client.screenshot("inner", scale=2)
+                    lroi = analyze_png_region(lraw, roi=cam_roi)
+                    cam_lens_metrics[lname] = lroi
+                    if out_dir is not None:
+                        (out_dir / f"{label}-cam-{lname}.png").write_bytes(lraw)
+                client.open_url("zizhancompat://camera/stop")
+                time.sleep(1.0)
+            lens_summary = " ".join(
+                f"{k}(L={v['mean_luma']} C={v['mean_chroma']} S={v['sharpness']} RGB={v['mean_r']}/{v['mean_g']}/{v['mean_b']})"
+                for k, v in cam_lens_metrics.items()
+            )
             rec_step(
                 "compat_camera_soak",
                 csh["ok"] and csh["nonblack"],
-                f"已触发 zizhancompat://camera/sweep (nonblack={csh['nonblack']} luma={csh['mean_luma']})",
+                f"已触发 camera/sweep + 三摄实景采样 {lens_summary}".strip(),
+                lens_metrics=cam_lens_metrics,
             )
         except Exception as exc:
             rec_step("compat_camera_soak", False, f"CompatSuite 三摄自动化失败：{exc}")
@@ -1069,27 +1319,33 @@ def run_live_smoke(
             has_wk_audio = bool(re.search(r"ZIZHAN_AUDIO_SESSION:.*WebKit\.GPU", klog_txt))
             has_startio = bool(re.search(r"StartIO\s+result=0", klog_txt))
             has_pool_fallback = bool(re.search(r"fell back \+[1-9]", klog_txt))
+            detach_hits = len(re.findall(r"MiniIOMobileFramebuffer:\s+swap\s+#\d+:\s+surfaces in layers\s+0x[2467]", klog_txt))
             rec_step(
                 "safari_klog_evidence",
-                (has_wk_audio or has_startio) and not has_pool_fallback,
-                f"webkit_audio_hook={has_wk_audio} startio_ok={has_startio} pool_fallback={has_pool_fallback}",
+                (has_wk_audio or has_startio) and (not has_pool_fallback) and (detach_hits == 0),
+                f"webkit_audio_hook={has_wk_audio} startio_ok={has_startio} pool_fallback={has_pool_fallback} detached_overlay_swaps={detach_hits}",
+                detached_overlay_swaps=detach_hits,
             )
         if compat_audio_soak:
             has_ear = bool(re.search(r"ZIZHAN_COMPAT_AUTO:\s+audio=earpiece\s+status=.*aq_start=0", klog_txt))
             has_spk = bool(re.search(r"ZIZHAN_COMPAT_AUTO:\s+audio=speaker\s+status=.*aq_start=0", klog_txt))
+            hot_switches = len(re.findall(r"ZIZHAN_CS35L41:\s+daemon_amp_poll\s+hot-switch", klog_txt))
             rec_step(
                 "compat_audio_klog_evidence",
                 has_ear and has_spk,
-                f"earpiece_aq0={has_ear} speaker_aq0={has_spk}",
+                f"earpiece_aq0={has_ear} speaker_aq0={has_spk} mid_session_hot_switches={hot_switches}",
+                mid_session_hot_switches=hot_switches,
             )
         if compat_camera_soak:
             m_cam = re.search(r"ZIZHAN_COMPAT_AUTO:\s+camera_sweep\s+([^\r\n]+)", klog_txt)
             cam_pass = bool(m_cam and "pass=1" in m_cam.group(1))
             has_imx = "IMX766 DIAG" in klog_txt
+            imx_native = bool(re.search(r"ZIZHAN_CAM_STREAM:\s+OPEN PASS\s+req_pos=1\s+hw_pos=1\b", klog_txt))
             rec_step(
                 "compat_camera_klog_evidence",
                 cam_pass,
-                f"{m_cam.group(1) if m_cam else 'missing camera_sweep'} imx766_diag={has_imx}",
+                f"{m_cam.group(1) if m_cam else 'missing camera_sweep'} imx766_native={imx_native} imx766_diag={has_imx}",
+                imx766_native=imx_native,
             )
         gate_res = evaluate_klog_gate(
             klog_bytes,

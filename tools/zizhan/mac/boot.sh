@@ -7,8 +7,9 @@ IMG=$1
 [ -f "$IMG" ] || { echo "NO_IMAGE"; exit 2; }
 ASK=${ZIZHAN_ASK_FILE:-}   # optional: file a phone-side photo page shows as the current request
 S=${ZIZHAN_SRC:-$HOME/zizhan}
-ATTACH="$S/UniXNU-zizhan/tools/zizhan/mac/usb-attach.py"
-[ -f "$ATTACH" ] || ATTACH="$(dirname "$0")/usb-attach.py"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ATTACH="$SCRIPT_DIR/usb-attach.py"
+[ -f "$ATTACH" ] || ATTACH="$S/UniXNU-zizhan/tools/zizhan/mac/usb-attach.py"
 python3 "$ATTACH" --enter || { echo "NO_FASTBOOT"; exit 2; }
 [ $# -ge 2 ] && [ -n "$ASK" ] && printf '%s\n' "$2" > "$ASK"
 bash "$S/fastboot-boot.sh" "$IMG" || exit 3

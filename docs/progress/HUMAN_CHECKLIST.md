@@ -1,6 +1,26 @@
 # 待人工验证清单
 
-## 2026-12-06 深夜（精简版，约 5–10 分钟）：全静音自动化闭环后仅剩物理与主观项（主验收镜像 `next-fix-sleep-race-attended-1206`）
+## 2026-12-07 深夜（外屏已签收，仅余 3 项 + M3；主验收镜像 `next-fix-1207-attended`）
+
+- **最新状态（见 [12-07 记录](2026-12-07-fix-video-spk-cam-stockcam.md)）**：
+  - [x] **外屏合盖/电源键/桌面交互（`OUTER-04` / `OUTER-05`）**：**已于 2026-12-07 在场签收 PASS**（“外屏没什么问题了”）。
+  - **机内已刷好最新 `fix-video-cam-spk-v46-64g`**（`libpong-ui18.dylib` `aaec70b6463a…`，整盘回读 `PASS`），包含：22H374 `QuartzCore` 禁用 Detached Video Overlay（防 B 站/Safari 黑屏与黑白花屏）、室内低光软 ISP 调优、以及**原版桌面 `Camera.app` UIKit 全屏取景器接管**；配套新 GPU 内核 `cc87ac11…` 包含 Wi-Fi `1 ms` 活跃突发吞吐加速、底部功放 `0x42` 会话中热切换与 `IMX766` 完整 `IFE_0 WM24` 硬件链路。
+  - **注意（23:42 `NO_FASTBOOT` 阻塞）**：手机在 `adb reboot bootloader` 后触发苹果 USB2 Hub 枚举丢失，需物理重插一次 USB 线（或手动按电源键回 Android / fastboot）。恢复连接后，可先由 Agent 补跑两轮 100% 静音实机闭环（`out/fix-1207-echo42-dry` 验底扬 TDM slot 1 + `out/fix-1207-closedloop-v1` 验 Wi-Fi Mbps / Safari 零花屏 / `IMX766 IFE_0` / 原版相机截屏），或在白天开灯且您在场时直接一键进在场验收。
+- **在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1207-attended/pong-xnu-initial.img`（`a0fe883ff567…`，`args=943 B`，GPU 核 `cc87ac11…`，有声/马达/外屏/三摄/原版相机/debugd 打开，`pong_autoreset=1800`，**仅离线打包、未引导，严禁无人值守启动**）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1207-attended/pong-xnu-initial.img" \
+    next-fix-1207-attended 1950
+  ```
+- **仅剩需您在场（白天开灯约 5 分钟）验收的主观/物理项**：
+  1. **Safari 播 B 站实测（加载速度 + 画面 + 声音）**：打开 B 站视频确认加载不再龟速缓冲、全屏与上滑任务切换器**零黑白花屏/黑屏**、且能正常听到视频声音并调实体音量键。
+  2. **底部扬声器 `0x42` 与顶部听筒切换实声（`M1`）**：打开「兼容套件验证」，先点 `顶部听筒试音`（仅顶部微缝听筒发声），紧接着点 `双扬外放试音`，贴近**机身底部扬声器开孔**确认底部清晰出声，并顺手体验 `X轴清脆震动`。
+  3. **原版桌面 `Camera.app` 与白天三摄画质（`CAM-04`）**：白天开灯直接点桌面原版「相机」图标确认不闪退、实时取景、切 `0.6x / 1x / 前置`、点白色快门保存相册；对准冰箱主观核验清晰度与色彩还原。
+  4. **（可选）M3 离电脑启动两步零写入 RAM 预演**：按下方 `m3-hardened-build-1201`（`direct=0`）说明执行。
+- **新增异常对照开关**：`zizhan_ca_detach=1`（恢复系统原 detached overlay）、`zizhan_cam_ife0=0`（跳过 `IMX766 IFE_0` 直走 `OV13B10`）、`zizhan_stock_camera=1`（关闭原版 `Camera.app` UIKit 接管）。回退 OS 窗口用 `os-trial-edit.py --reinstall soak-auto-v44-64g --activate`。
+
+## 2026-12-06 深夜（历史归档）：全静音自动化闭环与锁屏竞态验收（`next-fix-sleep-race-attended-1206`，已由上方 12-07 镜像取代）
 
 - **镜像位置**：`$ZIZHAN_SRC/out/next-fix-sleep-race-attended-1206/pong-xnu-initial.img`（`c374e95fb7c1…`，GPU 核 `ca5e684fe04e…`，含 `zizhan_debugd` `backboardd` `uid=501` 鉴权修复、`0053` 锁屏/唤醒睡眠取消竞态保护与 `locationd`/`CoreBrightness`/`CoreMotion`/`AegirPoster` 全部守卫）。挂载机内已刷新的 **`soak-auto-v44-64g`** 64 GiB 根卷（`libpong-ui18.dylib` `b990733f61be…` 含异步 `open_url_bg`，且**新版 `ZizhanCompatSuite` v2.2 已永久装入机内 Data 卷，无需手动重装**）；有声/马达/外屏/三摄/debugd 打开，`pong_autoreset=1800`（30 分钟自动回 fastboot），长按电源键 3 秒随时回 fastboot。
 - **在场一键临时启动（零分区写入，只在用户在场时执行）**：

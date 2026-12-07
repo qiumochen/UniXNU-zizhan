@@ -1798,6 +1798,21 @@ static void compositor_image(const struct mach_header *header,intptr_t slide)
     static const uint32_t bgra_format[]={0x528a4820,0x72a848e0,0xd65f03c0};
     if(!format_installed)format_installed=install_compositor_code(header,slide,
         0x184396060ULL-0x184339000ULL,format_expected,bgra_format,sizeof(format_expected),"software scanout BGRA");
+    /* MiniIOMobileFramebuffer only scans out a single linear BGRA layer 0 and skips
+     * 2-plane 420v surfaces on overlay layers 1..3 (causing black web video + bzero(fBase)
+     * glitching on Bilibili/Safari). Force QuartzCore to composite video via PongMetal
+     * onto layer 0 unless explicitly opted back in with zizhan_ca_detach=1. */
+    static bool detach_iomfb_installed;
+    static bool detach_apple_installed;
+    if(!boot_option("zizhan_ca_detach=1")) {
+        static const uint32_t ret0[]={0x52800000,0xd65f03c0}; /* mov w0, #0; ret */
+        static const uint32_t iomfb_detach_expected[]={0x52800020,0xd65f03c0};
+        static const uint32_t apple_detach_expected[]={0xd10603ff,0x6d0f33ed};
+        if(!detach_iomfb_installed)detach_iomfb_installed=install_compositor_code(header,slide,
+            0x184613280ULL-0x184339000ULL,iomfb_detach_expected,ret0,sizeof(ret0),"disable IOMFBDisplay detach");
+        if(!detach_apple_installed)detach_apple_installed=install_compositor_code(header,slide,
+            0x1844a8000ULL-0x184339000ULL,apple_detach_expected,ret0,sizeof(ret0),"disable AppleDisplay detach");
+    }
 }
 
 static id singleton(const char *name)
@@ -4301,6 +4316,7 @@ static void zizhan_loc_probe_tick(void *unused)
 }
 
 #include "zizhan-avcapture18.h"
+#include "zizhan-stock-camera18.h"
 #include "zizhan-audio-session18.h"
 
 /* --- Tier 2.1 & 2.4 (APP-03 / PERIPH-01): Third-party container sandbox, Keychain -34018 fallback,
@@ -5375,10 +5391,14 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
         zizhan_cllocation_policy();
         zizhan_avcapture_policy();
+        g_zscam_progname = name;
+        g_zscam_disabled = boot_option("zizhan_stock_camera=1");
+        zizhan_stock_camera_install(name, g_zscam_disabled);
         zizhan_camera_app_bridge_init();
         zizhan_app_sandbox_compat_policy();
         _dyld_register_func_for_add_image(zizhan_cllocation_image);
         _dyld_register_func_for_add_image(zizhan_avcapture_image);
+        _dyld_register_func_for_add_image(zizhan_stock_camera_image);
         _dyld_register_func_for_add_image(zizhan_app_sandbox_image);
         if(boot_option("zizhan_app_diag=1")) {
             app_diag_start(name);
@@ -5545,6 +5565,9 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         }
     }
     if(strcmp(name,"backboardd")==0) {
+        if(!boot_option("zizhan_ca_detach=1")) {
+            setenv("CA_DISABLE_DETACHED","1",1);
+        }
         if(!boot_option("zizhan_inject_apps=0")) {
             uint32_t one=1;
             (void)sysctlbyname("kern.zizhan_inject_apps",NULL,NULL,&one,sizeof(one));

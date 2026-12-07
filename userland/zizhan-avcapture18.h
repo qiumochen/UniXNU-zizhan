@@ -2408,9 +2408,13 @@ static void zcam_app_try_attach_window(void *unused) {
 }
 
 static void zizhan_camera_app_bridge_init(void) {
-    if (gCamAppUiInstalled || boot_option("zizhan_camera_app_ui=0")) return;
+    if (gCamAppUiInstalled || boot_option("zizhan_camera_app_ui=0") || !boot_option("zizhan_stock_camera=1")) {
+        return;
+    }
     const char *prog = getprogname();
-    if (!prog || strcmp(prog, "Camera") != 0) return;
+    if (!prog || strcmp(prog, "Camera") != 0) {
+        return;
+    }
     gCamAppUiInstalled = true;
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC),
                      dispatch_get_main_queue(), NULL, zcam_app_try_attach_window);

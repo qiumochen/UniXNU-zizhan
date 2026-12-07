@@ -141,6 +141,108 @@ static inline void zizhan_camcc_isp_clocks_off(const ZizhanCamCcOps *o) {
     o->write(o->context, 0x04u, 0u);
 }
 
+/* Configure & lock SM8475 Lucid OLE CAM_CC_PLL3 (0x3000) at 864 MHz VCO / 432 MHz OUT_EVEN
+ * (required parent_map_2 src=6 for cam_cc_ife_0_clk_src 0x11018). */
+static inline int zizhan_camcc_pll3_enable(const ZizhanCamCcOps *o) {
+    if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return ZizhanCamCcArgument; }
+    const uint32_t base = 0x3000u;
+    const uint32_t mode0 = o->read(o->context, base + 0x00u);
+    const uint32_t op0   = o->read(o->context, base + 0x04u);
+    if ((mode0 & 1u) && (op0 & 1u) && (mode0 & 0x80000000u)) {
+        o->write(o->context, base + 0x18u, o->read(o->context, base + 0x18u) | 0x3u);
+        return ZizhanCamCcOk;
+    }
+    o->write(o->context, base + 0x10u, 0x4444002du); /* L=0x2d -> 45 * 19.2 = 864 MHz */
+    o->write(o->context, base + 0x14u, 0x00000000u); /* ALPHA=0 */
+    o->write(o->context, base + 0x20u, 0x20485699u); /* CONFIG_CTL */
+    o->write(o->context, base + 0x24u, 0x00182261u); /* CONFIG_CTL_U */
+    o->write(o->context, base + 0x28u, 0x82aa299cu); /* CONFIG_CTL_U1 */
+    o->write(o->context, base + 0x18u, 0x00000400u); /* USER_CTL: post_div_even=/2 (432 MHz) */
+    o->write(o->context, base + 0x1cu, 0x00000005u); /* USER_CTL_U */
+    o->write(o->context, base + 0x2cu, 0x00000000u); /* TEST_CTL */
+    o->write(o->context, base + 0x30u, 0x00000003u); /* TEST_CTL_U */
+    o->write(o->context, base + 0x34u, 0x00009000u); /* TEST_CTL_U1 */
+    o->write(o->context, base + 0x38u, 0x00000034u); /* TEST_CTL_U2 */
+
+    o->write(o->context, base + 0x00u, o->read(o->context, base + 0x00u) & ~1u);
+    o->write(o->context, base + 0x04u, 0u);          /* STANDBY */
+    o->write(o->context, base + 0x00u, o->read(o->context, base + 0x00u) | 4u); /* PLL_RESET_N */
+    o->write(o->context, base + 0x04u, 1u);          /* PLL_RUN */
+
+    unsigned locked = 0;
+    for (unsigned i = 0; i < o->polls; ++i) {
+        if (o->read(o->context, base + 0x00u) & 0x80000000u) { locked = 1; break; }
+        o->pause_us(o->context, 10);
+    }
+    if (!locked) { return ZizhanCamCcTimeout; }
+    o->write(o->context, base + 0x18u, o->read(o->context, base + 0x18u) | 0x3u); /* MAIN + EVEN */
+    o->write(o->context, base + 0x00u, o->read(o->context, base + 0x00u) | 1u);   /* PLL_OUTCTRL */
+    return ZizhanCamCcOk;
+}
+
+static inline void zizhan_camcc_pll3_disable(const ZizhanCamCcOps *o) {
+    if (!o || !o->read || !o->write) { return; }
+    const uint32_t base = 0x3000u;
+    o->write(o->context, base + 0x00u, o->read(o->context, base + 0x00u) & ~1u);
+    o->write(o->context, base + 0x18u, o->read(o->context, base + 0x18u) & ~0x7u);
+    o->write(o->context, base + 0x04u, 0u);
+}
+
+/* Bring up full IFE_0 + CSID_0 power domain and clocks (requires titan_top_gdsc + PLL0 already on). */
+static inline int zizhan_camcc_ife0_clocks_on(const ZizhanCamCcOps *o, unsigned *stage_out) {
+    if (stage_out) { *stage_out = 0; }
+    if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return ZizhanCamCcArgument; }
+    if (zizhan_camcc_gdsc(o, 0x11004u, 1)) { return ZizhanCamCcTimeout; } /* ife_0_gdsc */
+    if (stage_out) { *stage_out = 1; }
+    if (zizhan_camcc_pll3_enable(o)) {
+        (void)zizhan_camcc_gdsc(o, 0x11004u, 0);
+        return ZizhanCamCcTimeout;
+    }
+    if (stage_out) { *stage_out = 2; }
+    /* csid_clk_src (0x13174): PLL0_MAIN/3 = 400 MHz; ife_0_clk_src (0x11018): PLL3_EVEN/1 = 432 MHz */
+    if (zizhan_camcc_rcg_cfg(o, 0x13174u, 1u, 5u) ||
+        zizhan_camcc_rcg_cfg(o, 0x11018u, 6u, 1u)) {
+        (void)zizhan_camcc_rcg_cfg(o, 0x11018u, 0u, 1u);
+        (void)zizhan_camcc_rcg_cfg(o, 0x13174u, 0u, 1u);
+        zizhan_camcc_pll3_disable(o);
+        (void)zizhan_camcc_gdsc(o, 0x11004u, 0);
+        return ZizhanCamCcTimeout;
+    }
+    if (stage_out) { *stage_out = 3; }
+    static const uint32_t branches[] = {
+        0x1318cu, /* cam_cc_csid_clk */
+        0x11048u, /* cam_cc_ife_0_fast_ahb_clk */
+        0x11038u, /* cam_cc_cpas_ife_0_clk */
+        0x11030u  /* cam_cc_ife_0_clk */
+    };
+    for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
+        if (zizhan_camcc_branch(o, branches[i], 1)) {
+            for (unsigned j = i; j-- > 0;) {
+                (void)zizhan_camcc_branch(o, branches[j], 0);
+            }
+            (void)zizhan_camcc_rcg_cfg(o, 0x11018u, 0u, 1u);
+            (void)zizhan_camcc_rcg_cfg(o, 0x13174u, 0u, 1u);
+            zizhan_camcc_pll3_disable(o);
+            (void)zizhan_camcc_gdsc(o, 0x11004u, 0);
+            return ZizhanCamCcTimeout;
+        }
+    }
+    if (stage_out) { *stage_out = 4; }
+    return ZizhanCamCcOk;
+}
+
+static inline void zizhan_camcc_ife0_clocks_off(const ZizhanCamCcOps *o) {
+    if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return; }
+    static const uint32_t branches_rev[] = { 0x11030u, 0x11038u, 0x11048u, 0x1318cu };
+    for (unsigned i = 0; i < sizeof(branches_rev) / sizeof(branches_rev[0]); ++i) {
+        (void)zizhan_camcc_branch(o, branches_rev[i], 0);
+    }
+    (void)zizhan_camcc_rcg_cfg(o, 0x11018u, 0u, 1u);
+    (void)zizhan_camcc_rcg_cfg(o, 0x13174u, 0u, 1u);
+    zizhan_camcc_pll3_disable(o);
+    (void)zizhan_camcc_gdsc(o, 0x11004u, 0);
+}
+
 /* CSIPHY 3PH v2.1.2/2.1.3 Gen2 2PH 4-lane D-PHY (regs->offset = 0x1000, camss-csiphy-3ph-1-0.c). */
 static inline uint8_t zizhan_csiphy_settle_cnt(uint64_t link_freq_hz, uint32_t timer_clk_hz) {
     if (!link_freq_hz || !timer_clk_hz) return 0x10u;
@@ -584,7 +686,7 @@ static inline ZizhanCsidFail zizhan_csid_classify(const ZizhanCsidSnapshot *s, u
     if (!s || lanes < 1u || lanes > 4u) {
         return ZIZHAN_CSID_FAIL_NO_LINK;
     }
-    if (s->buf_done & 0x6u) {
+    if (s->buf_done & (0x6u | (1u << 14))) {
         return ZIZHAN_CSID_FAIL_NONE;
     }
     ZizhanCsidRxDiag d;
@@ -676,6 +778,47 @@ static inline void zizhan_vfe_lite_wm0_start(const ZizhanCamCcOps *vfe, uint32_t
 static inline void zizhan_vfe_lite_wm0_stop(const ZizhanCamCcOps *vfe) {
     if (!vfe || !vfe->write) return;
     vfe->write(vfe->context, 0x400u, 0u);
+}
+
+/* Full VFE_0 / IFE_0 (0x0ac62000, Titan 680 v1.1 qcom,vfe680_110) RDI0 write master (WM24 at +0x2600,
+ * BUS_WR common base +0x0c00, COMP_GRP_14 = BIT(14) at +0x0c28, zero UBWC). */
+static inline void zizhan_vfe0_wm24_start(const ZizhanCamCcOps *vfe, uint32_t dst_iova,
+                                          uint16_t height, uint16_t stride, int addr_shifted) {
+    if (!vfe || !vfe->write) { return; }
+    const uint32_t frame_bytes = (uint32_t)stride * (uint32_t)height;
+    vfe->write(vfe->context, 0x0c08u, 0xffffffffu); /* BUS_WM_CGC_OVERRIDE */
+    vfe->write(vfe->context, 0x0034u, 0u);          /* TOP_IRQ0_MASK (polled) */
+    vfe->write(vfe->context, 0x0038u, 0u);          /* TOP_IRQ1_MASK (polled) */
+    vfe->write(vfe->context, 0x0c18u, 0xffffffffu); /* BUS_IRQ0_MASK (polled status) */
+    vfe->write(vfe->context, 0x0c20u, 0xffffffffu); /* BUS_IRQ0_CLEAR */
+    vfe->write(vfe->context, 0x0c30u, 1u);          /* BUS_IRQ_GLOBAL_CLEAR */
+
+    if (addr_shifted) {
+        vfe->write(vfe->context, 0x2604u, dst_iova >> 8);
+        vfe->write(vfe->context, 0x2608u, frame_bytes >> 8);
+        vfe->write(vfe->context, 0x260cu, 0x0000ffffu);
+        vfe->write(vfe->context, 0x2610u, 0u);
+        vfe->write(vfe->context, 0x2614u, 0x0000ffffu);
+    } else {
+        vfe->write(vfe->context, 0x2604u, dst_iova);
+        vfe->write(vfe->context, 0x2608u, frame_bytes);
+        vfe->write(vfe->context, 0x260cu, ((uint32_t)height << 16) | ((uint32_t)stride >> 4));
+        vfe->write(vfe->context, 0x2610u, 0u);
+        vfe->write(vfe->context, 0x2614u, stride);
+    }
+    vfe->write(vfe->context, 0x2618u, 0u);          /* PACKER_CFG: raw MIPI pass-through */
+    vfe->write(vfe->context, 0x2660u, 1u);          /* MMU_PREFETCH_CFG_EN */
+    vfe->write(vfe->context, 0x2664u, 0xffffffffu); /* MMU_PREFETCH_MAX_OFFSET */
+    vfe->write(vfe->context, 0x2638u, 0u);          /* FRAMEDROP_PERIOD */
+    vfe->write(vfe->context, 0x263cu, 1u);          /* FRAMEDROP_PATTERN */
+    vfe->write(vfe->context, 0x2630u, 0u);          /* IRQ_SUBSAMPLE_PERIOD */
+    vfe->write(vfe->context, 0x2634u, 1u);          /* IRQ_SUBSAMPLE_PATTERN */
+    vfe->write(vfe->context, 0x2600u, addr_shifted ? ((1u << 16) | 1u) : 1u);
+}
+
+static inline void zizhan_vfe0_wm24_stop(const ZizhanCamCcOps *vfe) {
+    if (!vfe || !vfe->write) { return; }
+    vfe->write(vfe->context, 0x2600u, 0u);
 }
 
 /* Mainline drivers/media/i2c/ov13b10.c 19.2 MHz MCLK -> 1120 Mbps/lane 4-lane 1364x768 RAW10 (SGRBG10). */

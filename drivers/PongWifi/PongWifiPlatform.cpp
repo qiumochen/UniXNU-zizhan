@@ -69,6 +69,8 @@ volatile int gWifiSystemAsleep=0;
 volatile int gWifiQuiesced=0;
 volatile int gWifiWorkerLoopActive=0;
 volatile uint64_t gWifiWakeBoostUntil=0;
+volatile uint64_t gWifiLastActivityMs=0;
+uint32_t gWifiLastFrames=0;
 PongWifiMsiGuard msiGuard{};
 PongWifiIrqGate irqGate{};
 extern "C" int zizhan_display_power_state(void);
@@ -735,6 +737,10 @@ void worker(void *,wait_result_t) {
     pong11_lx_irq_raise_all();
    }
    int busy=nw_wifi_step();progress(3);nw_wifi_status st={};nw_wifi_status_get(&st);progress(4);
+   if(busy || nw_wifi_stats.frames!=gWifiLastFrames) {
+    gWifiLastFrames=nw_wifi_stats.frames;
+    __atomic_store_n(&gWifiLastActivityMs,now(),__ATOMIC_RELEASE);
+   }
    if(!net&&st.channels&&st.state!=NW_STA_OFF&&nw_wifi_stats.stage>=4&&!nw_wifi_stats.last_err){bool valid=false;for(unsigned i=0;i<6;i++) {valid|=st.mac[i]!=0;}if(valid&&!(st.mac[0]&1)){initDeadline=0;net=true;
      auto chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(chosen){chosen->setProperty("mac-address-wifi0",st.mac,6);chosen->release();}
      void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!handle) {goto done;}
@@ -772,12 +778,14 @@ void worker(void *,wait_result_t) {
     pong_wifi_busy_reset(&busyBudget);
     if(!__atomic_exchange_n(&wake,0,__ATOMIC_ACQ_REL)) {
      const int unassocIdle=(net && (st.state==NW_STA_OFF || st.state==NW_STA_IDLE))?1:0;
-     const uint32_t effIdle=pong_wifi_effective_idle_ms_state(
+     const int activeBurst=pong_wifi_in_active_burst(now(),__atomic_load_n(&gWifiLastActivityMs,__ATOMIC_ACQUIRE));
+     const uint32_t effIdle=pong_wifi_effective_idle_ms_active(
          idleMs,
          zizhan_display_power_state()==0?1:0,
          pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
          __atomic_load_n(&msiGuard.masked,__ATOMIC_ACQUIRE)!=0u?1:0,
-         unassocIdle);
+         unassocIdle,
+         activeBurst);
      assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)),THREAD_UNINT,effIdle,kMillisecondScale);
      // A signal that landed between the exchange and assert_wait is not lost: wake ourselves, so the block returns at once.
      if(__atomic_load_n(&wake,__ATOMIC_ACQUIRE)){thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)));}
@@ -802,19 +810,25 @@ extern "C" bool pong_wifi_test_reconnect(void) {
  unsigned ready=1;
  return __atomic_compare_exchange_n(&testReconnectState,&ready,2,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
 }
-extern "C" void pong_wifi_wake(void) {signalWorker();}
+extern "C" void pong_wifi_wake(void) {
+ __atomic_store_n(&gWifiLastActivityMs,now(),__ATOMIC_RELEASE);
+ signalWorker();
+}
 // POWER-06 / P0-1: the shared dispatcher (lx_rt_pong.c) asks before marking every interrupt pending: at once after a real GIC MSI
-// or a latched local RC DesignWare DBI MsiStatus (0x830, W1C without crossing PCIe), otherwise once per zizhan_wifi_raise_ms,
+// or a latched local RC DesignWare DBI MsiStatus (0x830, W1C without crossing PCIe), during an active traffic burst (1 ms while
+// display is on and traffic moved within 250 ms), otherwise once per zizhan_wifi_raise_ms,
 // so idle passes stop reading the device's MHI registers over PCIe and keep ASPM L1 intact.
 extern "C" int pong_wifi_irq_due(uint64_t t) {
  const uint32_t arrived=__atomic_load_n(&msiArrivals,__ATOMIC_ACQUIRE);
  const int loopActive=__atomic_load_n(&gWifiWorkerLoopActive,__ATOMIC_ACQUIRE);
  const int sysAsleep=__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE);
- const uint32_t effRaise=pong_wifi_effective_raise_ms(
+ const int activeBurst=pong_wifi_in_active_burst(t,__atomic_load_n(&gWifiLastActivityMs,__ATOMIC_ACQUIRE));
+ const uint32_t effRaise=pong_wifi_effective_raise_ms_active(
      raiseMs,
      zizhan_display_power_state()==0?1:0,
      pong_wifi_in_wake_boost(t,__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
-     __atomic_load_n(&msiGuard.masked,__ATOMIC_ACQUIRE)!=0u?1:0);
+     __atomic_load_n(&msiGuard.masked,__ATOMIC_ACQUIRE)!=0u?1:0,
+     activeBurst);
  uint32_t dbiPending=0u;
  if(loopActive && !sysAsleep && arrived==0u && hostMmioReady && dbi.v) {
   dbiPending=dbi.r(MsiStatus);

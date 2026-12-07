@@ -499,6 +499,107 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_analyze_png_region_color_vs_dark_bands(self) -> None:
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_mod", SMOKE)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def build_png(w: int, h: int, px_fn) -> bytes:
+            def chunk(tag: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+            rows = []
+            for y in range(h):
+                row = bytearray([0])
+                for x in range(w):
+                    r, g, b = px_fn(x, y)
+                    row.extend([r & 0xFF, g & 0xFF, b & 0xFF])
+                rows.append(bytes(row))
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(b"".join(rows)))
+                + chunk(b"IEND", b"")
+            )
+
+        colorful = build_png(24, 24, lambda x, y: (220 if (x + y) % 2 == 0 else 40, 120, 30))
+        m_col = mod.analyze_png_region(colorful)
+        self.assertTrue(m_col["ok"])
+        self.assertGreater(m_col["mean_chroma"], 40.0)
+        self.assertGreater(m_col["sharpness"], 20.0)
+        self.assertEqual(m_col["dark_band_rows"], 0)
+
+        banded = build_png(24, 24, lambda x, y: (0, 0, 0) if y % 4 < 2 else (240, 240, 240))
+        m_band = mod.analyze_png_region(banded)
+        self.assertTrue(m_band["ok"])
+        self.assertGreaterEqual(m_band["dark_band_rows"], 6)
+
+    def test_detached_overlay_swap_fails_safari_klog_gate(self) -> None:
+        st = MockDebugdState(
+            extra_klog_lines=[
+                "MiniIOMobileFramebuffer: swap #123: surfaces in layers 0x2",
+            ]
+        )
+        srv, port = start_mock_server(st)
+        try:
+            with tempfile.TemporaryDirectory(prefix="zizhan-smoke-detach-") as td:
+                td_p = Path(td)
+                out_j = td_p / "detach.json"
+                res = self._run_smoke(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--label",
+                        "mock-detach-fail",
+                        "--sleep-cycles",
+                        "0",
+                        "--cc-stress-cycles",
+                        "0",
+                        "--safari-video-soak-s",
+                        "0.12",
+                        "--poll-interval",
+                        "0.02",
+                        "--settle-seconds",
+                        "0.0",
+                        "--json",
+                        str(out_j),
+                        "--quiet",
+                    ],
+                    env_extra={"ZIZHAN_DBG_TOKEN": st.token},
+                )
+                self.assertEqual(res.returncode, 1)
+                doc = json.loads(out_j.read_text(encoding="utf-8"))
+                self.assertEqual(doc["verdict"], "BLOCK")
+                by_step = {s["step"]: s["status"] for s in doc["steps"]}
+                self.assertEqual(by_step.get("safari_klog_evidence"), "FAIL")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ui_compat_stock_camera_and_detach_contracts(self) -> None:
+        ui_src = (REPO / "userland/ui_compat18.c").read_text(encoding="utf-8")
+        self.assertIn("CA_DISABLE_DETACHED", ui_src)
+        self.assertIn("zizhan_ca_detach=1", ui_src)
+        self.assertIn('#include "zizhan-stock-camera18.h"', ui_src)
+        self.assertIn("zizhan_stock_camera_install", ui_src)
+        self.assertIn("zizhan_stock_camera=1", ui_src)
+        cam_hdr = (REPO / "userland/zizhan-stock-camera18.h").read_text(encoding="utf-8")
+        for token in (
+            "CAMCaptureEngine",
+            "preheatCaptureResources",
+            "CAMApplicationDelegate",
+            "application:willFinishLaunchingWithOptions:",
+            "application:didFinishLaunchingWithOptions:",
+            "applicationDidEnterBackground:",
+            "ZIZHAN_STOCK_CAMERA: READY",
+        ):
+            self.assertIn(token, cam_hdr)
+
 
 if __name__ == "__main__":
     unittest.main()

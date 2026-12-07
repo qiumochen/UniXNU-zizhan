@@ -411,20 +411,21 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
         }
     }
 
-    /* Gain-scaled shadow noise coring above sensor black pedestal. */
+    /* Gain-scaled shadow noise coring above sensor black pedestal. Keep the cap modest (6 codes)
+     * so dim indoor scenes (20..40 codes above pedestal) retain real luminance and color. */
     const uint32_t eff_gain = (analog_gain_q8 >= 256u) ? analog_gain_q8 : 256u;
     uint32_t noise_cor = 0u;
     if (eff_gain > 320u) {
-        noise_cor = ((eff_gain - 320u) * 16u) / 3584u;
-        if (noise_cor > 18u) {
-            noise_cor = 18u;
+        noise_cor = ((eff_gain - 320u) * 6u) / 3584u;
+        if (noise_cor > 6u) {
+            noise_cor = 6u;
         }
     }
     /* White point over the same black level the pixel path subtracts below (noise_cor only cores
      * luminance after white balance, it does not shift the signal), so a peak quad maps to full scale.
-     * Floor span at 220 so dark-room scenes aren't over-boosted into snow; smooth dgain across frames. */
+     * Floor span at 80 so pitch-dark frames stay bounded while indoor scenes lift to natural luma. */
     const int32_t span_black = (int32_t)black_level;
-    uint32_t span = ((int32_t)peak > span_black + 220) ? (uint32_t)((int32_t)peak - span_black) : 220u;
+    uint32_t span = ((int32_t)peak > span_black + 80) ? (uint32_t)((int32_t)peak - span_black) : 80u;
     if (span > 959u) {
         span = 959u;
     }
@@ -463,7 +464,7 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
     int spatial = 0;
     if (step_q8 >= 512u) {
         spatial = 2;
-    } else if (eff_gain >= 2048u) {
+    } else if (eff_gain >= 3072u) {
         spatial = 1;
     }
     const int32_t black = (int32_t)black_level;
@@ -526,10 +527,11 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_ex(
                 }
             }
 
-            /* Suppress false-colour chroma speckles in deep shadows (gw < 24). */
-            if (gw < 24) {
-                rw = gw + ((rw - gw) * gw) / 24;
-                bw = gw + ((bw - gw) * gw) / 24;
+            /* Suppress false-colour chroma speckles only in near-black shadows (gw < 6) so dim
+             * indoor scenes preserve real color instead of turning monochrome. */
+            if (gw < 6) {
+                rw = gw + ((rw - gw) * gw) / 6;
+                bw = gw + ((bw - gw) * gw) / 6;
             }
 
             if (enable_ccm) {

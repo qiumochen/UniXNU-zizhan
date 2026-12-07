@@ -170,6 +170,20 @@ static void test_perf02a_p01_irq_gate_and_busy_budget(void)
     /* Legacy step fallback yields on the very first busy step */
     assert(pong_wifi_busy_should_yield(&b, 1, 9000ull, 1) == 1);
     assert(b.streak == 0u);
+
+    /* 8. Active traffic burst clamps idle/raise to 1 ms while display is ON, then restores 5/100 ms idle & 50/500 ms screen-off */
+    assert(pong_wifi_in_active_burst(1000ull, 0ull) == 0);
+    assert(pong_wifi_in_active_burst(1000ull, 900ull) == 1);
+    assert(pong_wifi_in_active_burst(1000ull + PONG_WIFI_ACTIVE_BURST_MS, 1000ull) == 0);
+    assert(pong_wifi_effective_idle_ms_active(5u, 0, 0, 0, 0, 1) == PONG_WIFI_ACTIVE_IDLE_MS);
+    assert(pong_wifi_effective_raise_ms_active(100u, 0, 0, 0, 1) == PONG_WIFI_ACTIVE_RAISE_MS);
+    /* Display off or unassoc ignores active burst so ASPM L1 power saving stays untouched */
+    assert(pong_wifi_effective_idle_ms_active(5u, 1, 0, 0, 0, 1) == 50u);
+    assert(pong_wifi_effective_raise_ms_active(100u, 1, 0, 0, 1) == 500u);
+    assert(pong_wifi_effective_idle_ms_active(5u, 0, 0, 0, 1, 1) == PONG_WIFI_UNASSOC_IDLE_MIN_MS);
+    /* Burst expired restores 5 ms / 100 ms */
+    assert(pong_wifi_effective_idle_ms_active(5u, 0, 0, 0, 0, 0) == 5u);
+    assert(pong_wifi_effective_raise_ms_active(100u, 0, 0, 0, 0) == 100u);
 }
 
 int main(void)

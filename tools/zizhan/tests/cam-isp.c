@@ -161,6 +161,23 @@ int main(void) {
     zizhan_vfe_lite_wm0_stop(&vfe_ops);
     assert(vfe.regs[0x400u / 4] == 0u);
 
+    /* 3b. Full IFE_0 / VFE_0 WM24 + CSID_0 BIT(14) buf_done + CAM_CC PLL3/IFE0 clocks */
+    {
+        ZizhanCsidSnapshot s;
+        memset(&s, 0, sizeof(s));
+        s.buf_done = (1u << 14);
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, NULL) == ZIZHAN_CSID_FAIL_NONE);
+        FakeMmio vfe0;
+        memset(&vfe0, 0, sizeof(vfe0));
+        ZizhanCamCcOps vfe0_ops = {&vfe0, fake_rd, fake_wr, fake_pause, 100};
+        zizhan_vfe0_wm24_start(&vfe0_ops, 0x9f540000u, 1536u, 2560u, 0);
+        assert(vfe0.regs[0x2604u / 4] == 0x9f540000u && vfe0.regs[0x2608u / 4] == 3932160u);
+        assert(vfe0.regs[0x260cu / 4] == ((1536u << 16) | (2560u >> 4)) && vfe0.regs[0x2614u / 4] == 2560u);
+        assert(vfe0.regs[0x2600u / 4] == 1u);
+        zizhan_vfe0_wm24_stop(&vfe0_ops);
+        assert(vfe0.regs[0x2600u / 4] == 0u);
+    }
+
     /* 4. MIPI RAW10 unpack + Bayer statistics + RGB24 downsampler */
     static uint8_t frame[160 * 32];
     memset(frame, 0, sizeof(frame));

@@ -1017,7 +1017,7 @@ static int pulse_write(void *p,uint32_t reg,uint32_t value){
   (reg==0x2084&&(value==0x2f1aa0||value==0x2f1aa3))||
   (reg==0x2018&&(value==0x3300||value==0x3320||value==0x3321))||
   (reg==0x4c00&&(value==0||value==0x08))||
-  (zizhan_amp_echo&&(zizhan_amp_pulse_flags&1u)&&c->chip==0&&((reg==0x4c20&&(value==0x08||value==out->echo_src[0]))||(reg==0x4800&&(value==0x10000||value==0x10001))))||
+  (zizhan_amp_echo&&(zizhan_amp_pulse_flags&1u)&&c->chip==((zizhan_amp_echo==2u)?1u:0u)&&((reg==0x4c20&&(value==0x08||value==out->echo_src[0]))||(reg==0x4800&&(value==0x10000||value==0x10001))))||
   (reg==0x6000&&(value==original||value==((original&~0x3ff8u)|0x3f40u)||((zizhan_amp_pulse_flags&4u)&&value==(original&~0x3ff8u))))||
   ((zizhan_amp_pulse_flags&4u)&&reg==0x6c04&&(value==0x253||value==out->pulse[c->chip].original_gain));
  if(!out->pulse_profile||!allowed||out->transport.controller_uncertain)return 0;
@@ -1033,6 +1033,10 @@ static int pulse_data(void *p){NativePulse *c=p;return c->transfer->once(c->tran
  * zizhan_audio_checkpoint=1 so the log is persisted before each pulse-profile stage.
  * NULL by default and in host tests; no effect on any other profile. */
 void (*zizhan_amp_checkpoint)(unsigned chip,unsigned stage);
+void (*zizhan_amp_hotswitch_log)(unsigned from_recv,unsigned to_recv,unsigned dry,
+ unsigned c0_armed,unsigned c1_armed,
+ uint32_t c0_2018,uint32_t c0_6000,uint32_t c0_6c04,
+ uint32_t c1_2018,uint32_t c1_4c00,uint32_t c1_6000,uint32_t c1_6c04);
 #define AMP_CHECKPOINT(chip,stage) do{if(out->pulse_profile&&zizhan_amp_checkpoint){zizhan_amp_checkpoint((chip),(stage));}}while(0)
 unsigned zizhan_amp_pulse_hold_us; /* 0 unless the kernel sets zizhan_pulse_hold=<ms> (attended only). */
 unsigned zizhan_amp_echo;
@@ -1109,10 +1113,11 @@ static int play_window(GeniI2c *bus,const ZizhanAmpClock *clock,const ZizhanAmpC
  int reason=0;
  for(unsigned chip=0;chip<2&&!reason;++chip){bus->address=chip?0x42:0x40;out->failed_chip=chip;out->failed_stage=10;
   if(zizhan_pulse_arm(&poll.io[chip],&out->pulse[chip])){reason=ZizhanAmpProtocol;}}
- // Echo (dry only): the top chip sends what it receives on ASPRX1 back on ASPTX1 (SDOUT, GPIO122).
- if(!reason&&zizhan_amp_echo&&(zizhan_amp_pulse_flags&1u)){bus->address=0x40;out->failed_chip=0;out->failed_stage=13;
+ // Echo (dry only): echo=1 top (0x40), echo=2 bottom (0x42) routes ASPRX1 back on ASPTX1 (SDOUT, GPIO122).
+ const unsigned echo_chip=(zizhan_amp_echo==2u)?1u:0u;
+ if(!reason&&zizhan_amp_echo&&(zizhan_amp_pulse_flags&1u)){bus->address=echo_chip?0x42:0x40;out->failed_chip=echo_chip;out->failed_stage=13;
   if(run_read(bus,clock,0x4c20,&out->echo_src[0],out)||run_read(bus,clock,0x4800,&out->echo_en[0],out)||run_read(bus,clock,0x4810,&out->echo_slots,out)||out->echo_en[0]!=0x10000u){reason=ZizhanAmpProtocol;}
-  else if(!pulse_write(&context[0],0x4c20,0x08)||!pulse_write(&context[0],0x4800,0x10001)||
+  else if(!pulse_write(&context[echo_chip],0x4c20,0x08)||!pulse_write(&context[echo_chip],0x4800,0x10001)||
           run_read(bus,clock,0x4c20,&out->echo_src[1],out)||run_read(bus,clock,0x4800,&out->echo_en[1],out)){reason=ZizhanAmpProtocol;}
   else{out->echo_on=out->echo_src[1]==0x08&&out->echo_en[1]==0x10001u?1u:0u;if(!out->echo_on){reason=ZizhanAmpReadback;}}}
  if(!reason){out->failed_stage=11;
@@ -1124,8 +1129,8 @@ static int play_window(GeniI2c *bus,const ZizhanAmpClock *clock,const ZizhanAmpC
   for(unsigned chip=0;chip<2;++chip){bus->address=chip?0x42:0x40;zizhan_amp_dump_reads[chip]=0;
    for(unsigned i=0;i<ZizhanAmpDumpCount;++i){if(run_read(bus,clock,zizhan_amp_dump_regs[i],&zizhan_amp_dump_values[chip][i],out)){break;}++zizhan_amp_dump_reads[chip];}}
   zizhan_amp_dump_active=0;}
- if(out->echo_on&&!out->transport.controller_uncertain){bus->address=0x40;
-  if(pulse_write(&context[0],0x4800,0x10000)&&pulse_write(&context[0],0x4c20,out->echo_src[0])&&
+ if(out->echo_on&&!out->transport.controller_uncertain){bus->address=echo_chip?0x42:0x40;
+  if(pulse_write(&context[echo_chip],0x4800,0x10000)&&pulse_write(&context[echo_chip],0x4c20,out->echo_src[0])&&
      !run_read(bus,clock,0x4c20,&out->echo_src[2],out)&&!run_read(bus,clock,0x4800,&out->echo_en[2],out)){
    out->echo_restored=out->echo_src[2]==out->echo_src[0]&&out->echo_en[2]==0x10000u?1u:0u;}
   if(!out->echo_restored&&!reason){reason=ZizhanAmpReadback;}}
@@ -1139,6 +1144,7 @@ static int play_window(GeniI2c *bus,const ZizhanAmpClock *clock,const ZizhanAmpC
 typedef struct {
  GeniI2c *bus;const ZizhanAmpClock *clock;ZizhanAmpRun *out;
  NativePulse context[2];ZizhanPulseOps io[2];int reason;
+ unsigned armed_recv_mode;
 } DaemonPoll;
 static volatile unsigned g_zizhan_receiver_mode = 0;
 void zizhan_audio_set_receiver_mode(int on) {
@@ -1146,6 +1152,23 @@ void zizhan_audio_set_receiver_mode(int on) {
 }
 int zizhan_audio_get_receiver_mode(void) {
  return (int)__atomic_load_n(&g_zizhan_receiver_mode, __ATOMIC_ACQUIRE);
+}
+static void daemon_log_state(DaemonPoll *dp,unsigned from_recv,unsigned to_recv){
+ if(!zizhan_amp_hotswitch_log||dp->out->transport.controller_uncertain||geni_i2c_busy(dp->bus)){return;}
+ uint32_t c0_2018=0,c0_6000=0,c0_6c04=0,c1_2018=0,c1_4c00=0,c1_6000=0,c1_6c04=0;
+ dp->bus->address=0x40;
+ (void)run_read(dp->bus,dp->clock,0x2018,&c0_2018,dp->out);
+ (void)run_read(dp->bus,dp->clock,0x6000,&c0_6000,dp->out);
+ (void)run_read(dp->bus,dp->clock,0x6c04,&c0_6c04,dp->out);
+ dp->bus->address=0x42;
+ (void)run_read(dp->bus,dp->clock,0x2018,&c1_2018,dp->out);
+ (void)run_read(dp->bus,dp->clock,0x4c00,&c1_4c00,dp->out);
+ (void)run_read(dp->bus,dp->clock,0x6000,&c1_6000,dp->out);
+ (void)run_read(dp->bus,dp->clock,0x6c04,&c1_6c04,dp->out);
+ zizhan_amp_hotswitch_log(from_recv,to_recv,dp->io[0].dry,
+  (dp->out->pulse[0].armed&&!dp->out->pulse[0].disabled)?1u:0u,
+  (dp->out->pulse[1].armed&&!dp->out->pulse[1].disabled)?1u:0u,
+  c0_2018,c0_6000,c0_6c04,c1_2018,c1_4c00,c1_6000,c1_6c04);
 }
 static int daemon_amp_arm(void *p){
  DaemonPoll *dp=p;ZizhanAmpRun *out=dp->out;
@@ -1176,19 +1199,65 @@ static int daemon_amp_arm(void *p){
    return 0;
   }
  }
+ dp->armed_recv_mode=recv_only;
+ daemon_log_state(dp,2u,recv_only);
  ++out->daemon_arms;return 1;
 }
 static int daemon_amp_poll(void *p){
  DaemonPoll *dp=p;ZizhanAmpRun *out=dp->out;
  if(dp->reason){return 1;}
  ++out->play_polls;
+ /* Mid-session earpiece <-> stereo hot-switch: audiomxd often keeps StartIO alive across
+  * consecutive chimes or mode toggles, so re-arm/disarm 0x42 and adjust 0x40 level live. */
+ const unsigned cur_recv=__atomic_load_n(&g_zizhan_receiver_mode,__ATOMIC_ACQUIRE);
+ if(cur_recv!=dp->armed_recv_mode){
+  const unsigned prev_recv=dp->armed_recv_mode;
+  if(cur_recv==0u){
+   /* earpiece (1) -> stereo (0): restore 0x40 full level, then arm 0x42 */
+   if(out->pulse[0].armed&&!out->pulse[0].disabled){
+    dp->bus->address=0x40;out->failed_chip=0;out->failed_stage=10;
+    out->pulse[0].attempted=5;out->pulse[0].acknowledged=5;
+    if(zizhan_pulse_set_level(&dp->io[0],&out->pulse[0],dp->io[0].android_level)){
+     dp->reason=ZizhanAmpProtocol;return 1;
+    }
+   }
+   ZizhanPulseReceipt *r1=&out->pulse[1];
+   if(!r1->armed||r1->disabled){
+    r1->attempted=5;r1->acknowledged=5;r1->enabled=0;r1->disabled=0;r1->data_ack=0;r1->complete=0;
+    r1->reason=0;r1->armed=0;r1->polls=0;r1->pcm_source=0;r1->gain_set=0;
+    dp->bus->address=0x42;out->failed_chip=1;out->failed_stage=10;
+    if(zizhan_pulse_arm(&dp->io[1],r1)){
+     dp->reason=ZizhanAmpProtocol;return 1;
+    }
+   }
+  }else{
+   /* stereo (0) -> earpiece (1): disarm 0x42 first, then attenuate 0x40 to -12 dB */
+   ZizhanPulseReceipt *r1=&out->pulse[1];
+   if(r1->armed&&!r1->disabled){
+    dp->bus->address=0x42;out->failed_chip=1;out->failed_stage=12;
+    r1->attempted=5;r1->acknowledged=5;
+    if(zizhan_pulse_disarm(&dp->io[1],r1,1)){
+     dp->reason=ZizhanAmpProtocol;return 1;
+    }
+   }
+   if(out->pulse[0].armed&&!out->pulse[0].disabled){
+    dp->bus->address=0x40;out->failed_chip=0;out->failed_stage=10;
+    out->pulse[0].attempted=5;out->pulse[0].acknowledged=5;
+    if(zizhan_pulse_set_level(&dp->io[0],&out->pulse[0],0u)){
+     dp->reason=ZizhanAmpProtocol;return 1;
+    }
+   }
+  }
+  dp->armed_recv_mode=cur_recv;
+  daemon_log_state(dp,prev_recv,cur_recv);
+ }
  if(out->play_polls==5){
   for(unsigned chip=0;chip<2;++chip){dp->bus->address=chip?0x42:0x40;
    for(unsigned i=0;i<16;++i){if(run_read(dp->bus,dp->clock,zizhan_play_snap_regs[i],&out->play_snap[chip][i],out)){break;}++out->play_snap_reads[chip];}}
  }
  for(unsigned chip=0;chip<2;++chip){
   uint32_t halo=0;dp->bus->address=chip?0x42:0x40;out->failed_chip=chip;
-  if(out->pulse[chip].armed&&zizhan_pulse_hold_check(&dp->io[chip],&out->pulse[chip])){dp->reason=ZizhanAmpProtocol;return 1;}
+  if(out->pulse[chip].armed&&!out->pulse[chip].disabled&&zizhan_pulse_hold_check(&dp->io[chip],&out->pulse[chip])){dp->reason=ZizhanAmpProtocol;return 1;}
   if(run_read(dp->bus,dp->clock,0x28007d0,&halo,out)||halo!=2){dp->reason=ZizhanAmpStateChanged;return 1;}
  }
  return 0;
@@ -1199,6 +1268,7 @@ static int daemon_amp_disarm(void *p,int data_ok){
  for(unsigned chip=2;chip-->0;){
   if(!out->pulse[chip].armed||out->pulse[chip].disabled){continue;}
   dp->bus->address=chip?0x42:0x40;out->failed_chip=chip;out->failed_stage=12;
+  out->pulse[chip].attempted=5;out->pulse[chip].acknowledged=5;
   if(zizhan_pulse_disarm(&dp->io[chip],&out->pulse[chip],ok)){bad=1;}
  }
  ++out->daemon_disarms;

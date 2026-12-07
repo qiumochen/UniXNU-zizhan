@@ -109,12 +109,24 @@ void prepare(unsigned mode,ZizhanAudioSilentReceipt *combined=nullptr,const Zizh
         unsigned hold=0;if(mode==39&&PE_parse_boot_argn("zizhan_pulse_hold",&hold,sizeof hold)&&hold>=1&&hold<=300){zizhan_amp_pulse_hold_us=hold*1000u;IOLog("ZIZHAN_AUDIO_PULSE: hold_ms=%u\n",hold);}
         unsigned play=0;if(mode==40&&!daemon_fn){if(!PE_parse_boot_argn("zizhan_audio_play_ms",&play,sizeof play)||play<100||play>2000){IOLog("ZIZHAN_AUDIO_PLAY: SKIP play_ms=%u needs=100..2000\n",play);return;}
             zizhan_amp_play_ms=play;IOLog("ZIZHAN_AUDIO_PLAY: armed play_ms=%u dry=%u\n",play,zizhan_amp_pulse_flags&1u);
-            unsigned echo=0;zizhan_amp_echo=(dry==1&&PE_parse_boot_argn("zizhan_audio_echo",&echo,sizeof echo)&&echo==1)?1u:0u;
-            if(zizhan_amp_echo)IOLog("ZIZHAN_AUDIO_ECHO: armed dry=1 top_asptx1=asprx1 din=gpio122\n");
+            unsigned echo=0;zizhan_amp_echo=(dry==1&&PE_parse_boot_argn("zizhan_audio_echo",&echo,sizeof echo)&&(echo==1||echo==2))?echo:0u;
+            if(zizhan_amp_echo){IOLog("ZIZHAN_AUDIO_ECHO: armed dry=1 chip=%u(%s) asptx1=asprx1 din=gpio122\n",zizhan_amp_echo==2u?1u:0u,zizhan_amp_echo==2u?"0x42":"0x40");}
             unsigned dump=0;zizhan_amp_dump_on=(dry==1&&PE_parse_boot_argn("zizhan_audio_ampdump",&dump,sizeof dump)&&dump==1)?1u:0u;
-            if(zizhan_amp_dump_on)IOLog("ZIZHAN_AMP_DUMP: armed dry=1 registers=228\n");
+            if(zizhan_amp_dump_on){IOLog("ZIZHAN_AMP_DUMP: armed dry=1 registers=228\n");}
             unsigned ps=0;if(dry==1&&PE_parse_boot_argn("zizhan_audio_pinsample",&ps,sizeof ps)&&ps==1){zizhan_play_pin_sample=zizhan_pin_sample::run;IOLog("ZIZHAN_PIN_SAMPLE: armed dry=1 pads=121,123,124\n");}}
         else if(mode==40&&daemon_fn){zizhan_amp_echo=0;zizhan_amp_dump_on=0;zizhan_play_pin_sample=nullptr;
+            zizhan_amp_hotswitch_log=[](unsigned from_recv,unsigned to_recv,unsigned dry_flag,
+                unsigned c0_armed,unsigned c1_armed,
+                uint32_t c0_2018,uint32_t c0_6000,uint32_t c0_6c04,
+                uint32_t c1_2018,uint32_t c1_4c00,uint32_t c1_6000,uint32_t c1_6c04){
+                if(from_recv==2u){
+                    IOLog("ZIZHAN_CS35L41: daemon_amp_arm recv=%u dry=%u armed=%u/%u 0x40(2018=%x 6000=%x 6c04=%x) 0x42(2018=%x 4c00=%x 6000=%x 6c04=%x)\n",
+                        to_recv,dry_flag,c0_armed,c1_armed,c0_2018,c0_6000,c0_6c04,c1_2018,c1_4c00,c1_6000,c1_6c04);
+                }else{
+                    IOLog("ZIZHAN_CS35L41: daemon_amp_poll hot-switch %u->%u dry=%u armed=%u/%u 0x40(2018=%x 6000=%x 6c04=%x) 0x42(2018=%x 4c00=%x 6000=%x 6c04=%x)\n",
+                        from_recv,to_recv,dry_flag,c0_armed,c1_armed,c0_2018,c0_6000,c0_6c04,c1_2018,c1_4c00,c1_6000,c1_6c04);
+                }
+            };
             IOLog("ZIZHAN_AUDIO_DAEMON_AMP: armed dry=%u lvl=%u\n",zizhan_amp_pulse_flags&1u,(zizhan_amp_pulse_flags>>2)&1u);}}
     ZizhanAmpSpeakerCalibration speaker_cal={1,sizeof(ZizhanAmpSpeakerCalibration),{0,0}};
     if(mode>=29){

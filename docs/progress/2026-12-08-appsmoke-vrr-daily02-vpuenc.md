@@ -45,7 +45,9 @@
   - 新增纯 C 规划与状态机 `drivers/PongPower/ZizhanVpuEncodePlan.h`（严格遵循 SM8475 `vpu20_4v.mbn` HFI Gen2 编码协议：独立 IOVA 窗口 `0x28000000`、VPU2 内部缓冲 `ARP/BIN/COMV/NON_COMV/LINE/DPB`、先 `START(BITSTREAM)` 后 `START(RAW)`、`DRAIN` 仅发 `PORT_RAW`、有序 `STOP->RELEASE(ARP)->CLOSE` 与 Annex-B `SPS+PPS+IDR` 校验）。
   - 接入 `ZizhanVpuBringup.h`（独立堆分配 `Probe5EncCtx`，编出码流直接喂给 `zizhan_vpu_decode_h264_probe3_run()` 做像素闭环 + 完整 Step 10 下电与 SMMU 隔离保护）和 `ZizhanVpuProbe.h`（opt-in `zizhan_vpu_probe=5`，默认关闭零影响）。
   - 新增严格协议校验主机测试 `tools/zizhan/tests/zizhan-vpu-encode.{c,py}`（macOS clang ASan/UBSan `PASS zizhan-vpu-encode`），已接入 `check-daily-use-host.py`。
-  - 静音验证镜像 `out/vpu-enc-probe5-v4/pong-xnu-initial.img`（`66f76acc…`，`cmdline=941 B`）已离线打包备齐。
+  - 静音验证镜像 `out/vpu-enc-probe5-v4/pong-xnu-initial.img`（`66f76acc…`，`cmdline=941 B`）已完成 100% 静音真机首跑（`cycle.sh` `vpu-enc-probe5-v2`，`227,714 B` ramoops klog，SHA-256 `7d45c122722c…`，手机于 `30.4 °C` 干净回安卓 `WAIT_ANDROID: PASS`）：
+    - `ZizhanVpuService` 自动让路零冲突，`probe5Thread` 成功完成固件解析、双 DMA 分配（`enc_iova=0x28000000..0x2828d000 enc_bytes=0x284000 dec_iova=0x26000000..0x272de000`）与 APPS SMMU 分配（`SMMU bank=71 slots=110,109 init_sctlr=0x1136671a`）；
+    - 在 `SMMU bank=71` 后约 `5–6 ms`（启动 `41 s`）可复现触发硬复位进 fastboot（`BootReason:2`，未打印 `ZIZHAN_VPU_PROBE5: PASS/FAIL`，`klog state=0`）。因此 **`VPU-ENC-A` 保持 `HOST_VERIFIED`（真机首跑 `FAIL` / 待加阶段面包屑与 `zizhan_vpu_wc_zero` 二分定位）**；因 `zizhan_vpu_probe=5` 默认关闭，对默认启动与 `VPU-05` 硬解零影响。
 - **跨进程 `IOSurfaceSharedEvent`（Darwin 24 ABI 取证 + 核心状态机）**：
   - 结合 `appsmoke-1208-v1` 实机 klog（`Maps`、`Photos`、`icloudmailagent` 实际命中 `MiniIOSurface` selector `36 / 40 / 41`）与 Darwin 24 `IOSurface.framework` 反汇编，精确锚定 5 个内核入口：Method `36`（`createSharedEvent`）、Async Method `40`（`addEventListener`）、Method `41`（`removeEventListener`）、Trap `6`（`waitUntilSignaledValue`）、Trap `7`（`setSignaledValue`）。
   - 新增纯 C 内核就绪核心状态机 `drivers/PongAdreno/ZizhanSharedEventPlan.h` 与主机 ASan/UBSan 测试 `tools/zizhan/tests/zizhan-shared-event.{c,py}`（`PASS zizhan-shared-event`，验证跨进程引用计数、单调递增与回滚守卫、多监听阈值派发与客户端断连清理），已接入 `check-display-host.py`（本期暂不动 `MiniIOSurface.cpp` 补丁，零回归风险）。

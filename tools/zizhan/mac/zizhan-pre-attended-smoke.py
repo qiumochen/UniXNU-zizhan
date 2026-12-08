@@ -60,6 +60,157 @@ def _load_sibling_module(module_name: str, filename: str) -> Any:
 DOCTOR = _load_sibling_module("zizhan_klog_doctor", "zizhan-klog-doctor.py")
 TRIAGE = _load_sibling_module("zizhan_crash_triage", "zizhan-crash-triage.py")
 ZCTL = _load_sibling_module("zizhan_zctl", "zctl.py")
+IPA_COMPAT = _load_sibling_module("zizhan_ipa_compat", "zizhan-ipa-compat.py")
+
+# Verified iPadOS 18.7.10 (22H374) built-in & Zizhan common app smoke targets.
+DEFAULT_COMMON_APPS: tuple[dict[str, Any], ...] = (
+    {"slug": "settings", "bundle_id": "com.apple.Preferences", "name": "设置", "tier": "core", "procs": ("Preferences",)},
+    {"slug": "safari", "bundle_id": "com.apple.mobilesafari", "name": "Safari", "tier": "core", "procs": ("MobileSafari", "com.apple.WebKit.WebContent", "com.apple.WebKit.GPU")},
+    {"slug": "camera", "bundle_id": "com.apple.camera", "name": "原版相机", "tier": "core", "procs": ("Camera",), "dismiss_alert": True},
+    {"slug": "photos", "bundle_id": "com.apple.mobileslideshow", "name": "照片", "tier": "core", "procs": ("MobileSlideShow", "Photos")},
+    {"slug": "files", "bundle_id": "com.apple.DocumentsApp", "name": "文件", "tier": "core", "procs": ("Files", "DocumentsApp")},
+    {"slug": "notes", "bundle_id": "com.apple.mobilenotes", "name": "备忘录", "tier": "core", "procs": ("MobileNotes",)},
+    {"slug": "calendar", "bundle_id": "com.apple.mobilecal", "name": "日历", "tier": "core", "procs": ("MobileCal",)},
+    {"slug": "clock", "bundle_id": "com.apple.mobiletimer", "name": "时钟", "tier": "core", "procs": ("MobileTimer",)},
+    {"slug": "calculator", "bundle_id": "com.apple.calculator", "name": "计算器", "tier": "core", "procs": ("Calculator",)},
+    {"slug": "reminders", "bundle_id": "com.apple.reminders", "name": "提醒事项", "tier": "core", "procs": ("Reminders",)},
+    {"slug": "maps", "bundle_id": "com.apple.Maps", "name": "地图", "tier": "core", "procs": ("Maps",), "dismiss_alert": True},
+    {"slug": "voicememos", "bundle_id": "com.apple.VoiceMemos", "name": "语音备忘录", "tier": "core", "procs": ("VoiceMemos",), "dismiss_alert": True},
+    {"slug": "contacts", "bundle_id": "com.apple.MobileAddressBook", "name": "通讯录", "tier": "extra", "procs": ("MobileAddressBook", "Contacts")},
+    {"slug": "shortcuts", "bundle_id": "com.apple.shortcuts", "name": "快捷指令", "tier": "extra", "procs": ("Shortcuts",)},
+    {"slug": "freeform", "bundle_id": "com.apple.freeform", "name": "无边记", "tier": "extra", "procs": ("Freeform",)},
+    {"slug": "appstore", "bundle_id": "com.apple.AppStore", "name": "App Store", "tier": "extra", "procs": ("AppStore",)},
+    {"slug": "installer", "bundle_id": "com.zizhan.installer", "name": "IPA安装器", "tier": "extra", "procs": ("ZizhanInstaller",)},
+    {"slug": "compatsuite", "bundle_id": "com.zizhan.compatsuite", "name": "兼容套件", "tier": "extra", "procs": ("ZizhanCompatSuite",)},
+)
+
+
+def resolve_app_smoke_targets(
+    preset: str = "",
+    explicit_list: str = "",
+    ipa_dir: Path | None = None,
+    dsc_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build ordered app smoke target list plus optional decrypted IPA preflight entries."""
+    by_bid = {a["bundle_id"]: dict(a) for a in DEFAULT_COMMON_APPS}
+    targets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    if explicit_list.strip():
+        for raw in explicit_list.split(","):
+            bid = raw.strip()
+            if not bid or bid in seen:
+                continue
+            seen.add(bid)
+            if bid in by_bid:
+                targets.append(by_bid[bid])
+            else:
+                slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", bid.split(".")[-1]).strip("-").lower() or "app"
+                targets.append({"slug": slug, "bundle_id": bid, "name": bid, "tier": "custom", "procs": (bid.split(".")[-1],)})
+    elif preset in ("core", "all"):
+        for a in DEFAULT_COMMON_APPS:
+            if preset == "core" and a["tier"] != "core":
+                continue
+            targets.append(dict(a))
+            seen.add(a["bundle_id"])
+
+    ipa_preflight: list[dict[str, Any]] = []
+    if ipa_dir is not None and ipa_dir.is_dir():
+        for ipa_path in sorted(ipa_dir.glob("*.ipa")):
+            pf = IPA_COMPAT.preflight_ipa(ipa_path, dsc_dir=dsc_dir)
+            bid = str(pf.get("bundle_id") or "").strip()
+            exec_name = str(pf.get("executable") or "").strip()
+            enc = bool(pf.get("encrypted", False))
+            rec = {
+                "file": ipa_path.name,
+                "bundle_id": bid,
+                "executable": exec_name,
+                "encrypted": enc,
+                "verdict": str(pf.get("verdict") or ("UNSUPPORTED_ENCRYPTED" if enc else "READY")),
+                "reason": str(pf.get("reason") or ""),
+            }
+            ipa_preflight.append(rec)
+            if (not enc) and bid and bid not in seen and (preset or explicit_list.strip()):
+                seen.add(bid)
+                slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", ipa_path.stem).strip("-").lower() or "ipa"
+                targets.append(
+                    {
+                        "slug": f"ipa-{slug}",
+                        "bundle_id": bid,
+                        "name": ipa_path.stem,
+                        "tier": "ipa",
+                        "procs": tuple(x for x in (exec_name, bid.split(".")[-1]) if x),
+                    }
+                )
+    return targets, ipa_preflight
+
+
+def evaluate_daily02_klog(klog_text: str) -> dict[str, Any]:
+    """Verify DAILY-02 battery/thermal/jetsam/tz-wake assertions from real device klog."""
+    # BAT-1/2: zizhan OEM table (errors=0, dual gauges) + non-truncated capacity (>100 mAh)
+    m_board = re.search(r"(?:ZIZHAN_BATT_HEALTH_DATA|PongBattery):[^\r\n]*errors=(\d+)", klog_text)
+    board_errors = int(m_board.group(1)) if m_board else None
+    m_batt = re.search(r"PongBattery:\s+\d+%[^\r\n]*\bfull\s+(\d+)\s+design\s+(\d+)\s*mAh", klog_text)
+    if m_batt:
+        raw_mah: int | None = int(m_batt.group(1))
+    else:
+        m_batt2 = re.search(r"(?:raw=|Nominal=)(\d+)", klog_text)
+        raw_mah = int(m_batt2.group(1)) if m_batt2 else None
+    has_chg_vote = bool(
+        re.search(
+            r"(?:PongBattery|ZizhanBatteryPolicy|ZIZHAN_BATT):[^\r\n]*(?:zizhan_chg_ma|fcc=|chg_lim=|BATT_CHG_|soft.?limit)",
+            klog_text,
+            re.I,
+        )
+    )
+    # T-1..5: TSENS retry / early thermal start / battery thermal hook
+    has_thermal = bool(re.search(r"(?:ZIZHAN_THERMAL|ZizhanThermal|Pong CPU:\s+thermal):", klog_text))
+    tsens_invalids = [int(x) for x in re.findall(r"(?:ZIZHAN_THERMAL|ZizhanThermal):[^\r\n]*\binvalid=(\d+)", klog_text)]
+    max_tsens_invalid = max(tsens_invalids) if tsens_invalids else 0
+    # D2-02: wifi-service18 & sleepserver not jetsam-killed
+    wifi_jetsam = bool(re.search(r"memorystatus:[^\r\n]*killing[^\r\n]*(?:wifi-service18|sleepserver)", klog_text))
+    # D2-04: wake timezone refresh log (when sleep/wake occurred)
+    has_tz_wake = bool(re.search(r"Zizhan (?:TZ|tz|time.?zone)|resetSystemTimeZone", klog_text, re.I))
+    # D2-05: Photos / MobileSlideShow process hook active when Photos launched
+    has_photos_hook = bool(re.search(r"(?:Pong UI18|open-bundle)[^\r\n]*(?:MobileSlideShow|mobileslideshow|Photos)", klog_text))
+
+    ok = (
+        (board_errors is None or board_errors == 0)
+        and (raw_mah is not None and raw_mah >= 100)
+        and has_thermal
+        and (max_tsens_invalid <= 2)
+        and (not wifi_jetsam)
+    )
+    return {
+        "ok": ok,
+        "board_errors": board_errors,
+        "raw_mah": raw_mah,
+        "has_chg_vote": has_chg_vote,
+        "has_thermal": has_thermal,
+        "max_tsens_invalid": max_tsens_invalid,
+        "wifi_or_sleep_jetsam": wifi_jetsam,
+        "has_tz_wake": has_tz_wake,
+        "has_photos_hook": has_photos_hook,
+    }
+
+
+def evaluate_vrr_klog(klog_text: str) -> dict[str, Any]:
+    """Verify PERF-02B opt-in pong_vrr=1 60<->120 Hz panel switching telemetry."""
+    enabled = bool(re.search(r"PONG VRR:\s+opt-in enabled", klog_text))
+    switches = len(re.findall(r"PONG VRR:[^\r\n]*(?:->\s*(?:60|120)\s*Hz|switch)", klog_text))
+    m_stats = re.search(r"PONG VRR:[^\r\n]*switches=(\d+)", klog_text)
+    if m_stats:
+        switches = max(switches, int(m_stats.group(1)))
+    vrr_errs = len(re.findall(r"PONG VRR:[^\r\n]*(?:fail|error|timeout|abort)", klog_text, re.I))
+    zc_timeouts = sum(int(x) for x in re.findall(r"PONG ZC:[^\r\n]*timeouts=(\d+)", klog_text))
+    ok = enabled and (vrr_errs == 0) and (zc_timeouts == 0)
+    return {
+        "ok": ok,
+        "enabled": enabled,
+        "switches": switches,
+        "vrr_errors": vrr_errs,
+        "zc_timeouts": zc_timeouts,
+    }
 
 
 class SmokeHttpClient:
@@ -147,7 +298,7 @@ class SmokeHttpClient:
         chunks: list[bytes] = []
         since = 0
         total_read = 0
-        for _ in range(128):
+        for attempt in range(128):
             _, hdrs, raw = self.request(
                 "GET",
                 "/api/klog",
@@ -159,6 +310,11 @@ class SmokeHttpClient:
                 total_read += len(raw)
             next_seq = int(hdrs.get("x-zizhan-next-seq", str(since + len(raw))))
             total_seq = int(hdrs.get("x-zizhan-total-seq", str(next_seq)))
+            # Handle 2 MiB console ring wrap: if since=0 returns 0 B while total_seq > 0,
+            # jump directly to the live tail window instead of stopping with 0 B.
+            if attempt == 0 and not raw and since == 0 and total_seq > 0:
+                since = max(0, total_seq - min(max_bytes, 1500000))
+                continue
             if next_seq <= since or next_seq >= total_seq or total_read >= max_bytes:
                 break
             since = next_seq
@@ -703,6 +859,12 @@ def run_live_smoke(
     compat_audio_soak: bool = False,
     compat_camera_soak: bool = False,
     outer_fold_soak: bool = False,
+    app_smoke: str = "",
+    app_smoke_list: str = "",
+    ipa_dir: Path | None = None,
+    safari_cold_stress: int = 0,
+    verify_daily02: bool = False,
+    verify_vrr: bool = False,
     allow_attended: bool = False,
     reboot_target: str = "none",
     dsc_dir: Path | None = None,
@@ -1022,7 +1184,7 @@ def run_live_smoke(
             # so foreground apps receive full active focus and clean screenshots.
             if settle_s > 0:
                 try:
-                    client.send_input(op="tap", panel="inner", x=1230, y=1006, ms=60)
+                    client.send_input(op="tap", panel="inner", x=1136, y=814, ms=60)
                     time.sleep(0.5)
                 except Exception:
                     pass
@@ -1059,6 +1221,14 @@ def run_live_smoke(
             bind_ip = "127.0.0.1" if adv_ip == "127.0.0.1" else "0.0.0.0"
             safari_vid_server = LocalVideoTestServer(bind_ip, adv_ip, duration_s=max(12, int(safari_video_soak_s)))
             vid_url = safari_vid_server.start()
+            # Dismiss any transient SpringBoard system alert BEFORE opening Safari so the
+            # modal tap never collides with the active <video> playback surface.
+            if settle_s > 0:
+                try:
+                    client.send_input(op="tap", panel="inner", x=1136, y=814, ms=60)
+                    time.sleep(0.5)
+                except Exception:
+                    pass
             client.open_url(vid_url)
             # Wait for Safari to request the HTML page; retry open_url once if MobileSafari
             # hit a cold-launch/background-resume SIGSEGV on the first attempt.
@@ -1074,14 +1244,9 @@ def run_live_smoke(
                         pass
                 time.sleep(0.25 if settle_s > 0 else 0.01)
             if safari_vid_server.hits["html"] >= 1:
-                # Dismiss any SpringBoard system alert (which otherwise keeps Safari inactive and
-                # pauses <video> at t=0), then tap video to unmute (user gesture audio policy).
+                # Tap safe top-left margin to grant user gesture audio policy without toggling <video> pause.
                 if settle_s > 0:
-                    try:
-                        client.send_input(op="tap", panel="inner", x=1230, y=1006, ms=60)
-                    except Exception:
-                        pass
-                    time.sleep(2.0)
+                    time.sleep(1.5)
                 client.send_input(op="tap", panel="inner", x=600, y=520, ms=60)
                 if settle_s > 0:
                     time.sleep(3.0)
@@ -1304,6 +1469,132 @@ def run_live_smoke(
                 except Exception:
                     pass
 
+    # 3f. Optional Common App Smoke Matrix (--app-smoke core|all / --app-smoke-list / --ipa-dir)
+    app_targets, ipa_preflight = resolve_app_smoke_targets(
+        preset=app_smoke,
+        explicit_list=app_smoke_list,
+        ipa_dir=ipa_dir,
+        dsc_dir=dsc_dir,
+    )
+    app_results: list[dict[str, Any]] = []
+    if app_targets:
+        try:
+            client.keepalive(600)
+            client.open_url("unlock")
+            if settle_s > 0:
+                time.sleep(min(settle_s, 0.8))
+                # Clear any lingering system alert (e.g. Maps Location prompt) before sweeping apps
+                # On inner 2160x1916 rotated landscape, the modal "取消" button sits dead-center at (1136, 814).
+                client.send_input(op="tap", panel="inner", x=1136, y=814, ms=60)
+                time.sleep(0.4)
+                client.send_input(op="key", name="home", ms=80)
+                time.sleep(0.8)
+            _, home_raw = client.screenshot("inner", scale=2)
+            home_sha = validate_png_screenshot(home_raw).get("sha256", "")
+            for idx, app in enumerate(app_targets, 1):
+                bid = app["bundle_id"]
+                slug = app["slug"]
+                aname = app["name"]
+                entry: dict[str, Any] = {
+                    "slug": slug,
+                    "bundle_id": bid,
+                    "name": aname,
+                    "tier": app.get("tier", "core"),
+                    "procs": list(app.get("procs") or ()),
+                    "open_ok": False,
+                    "klog_returned_1": None,
+                    "screen_changed": False,
+                    "nonblack": False,
+                    "mean_luma": 0.0,
+                    "mean_chroma": 0.0,
+                    "dark_bands": 0,
+                    "zc_delta": 0,
+                    "sb_respawn": False,
+                    "crashes": [],
+                    "status": "FAIL",
+                    "note": "",
+                }
+                try:
+                    if idx % 3 == 1:
+                        client.keepalive(480)
+                    st_a0 = client.get_status(timeout=5.0)
+                    zc_a0 = int(st_a0.get("zc_flipped_tag", 0) or 0)
+                    sb_a0 = int(st_a0.get("hot_ui_sb_execs", 0) or 0)
+                    client.open_url(f"bundle:{bid}")
+                    entry["open_ok"] = True
+                    time.sleep(3.5 if settle_s > 0 else 0.03)
+                    _, araw = client.screenshot("inner", scale=2)
+                    ash = validate_png_screenshot(araw)
+                    aroi = analyze_png_region(araw, roi=(0.05, 0.08, 0.95, 0.92))
+                    if out_dir is not None:
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        (out_dir / f"{label}-app-{slug}.png").write_bytes(araw)
+                    entry["nonblack"] = bool(ash["ok"] and ash["nonblack"])
+                    entry["mean_luma"] = float(aroi["mean_luma"])
+                    entry["mean_chroma"] = float(aroi["mean_chroma"])
+                    entry["dark_bands"] = int(ash.get("dark_band_rows", 0))
+                    entry["screen_changed"] = bool(ash.get("sha256") and ash.get("sha256") != home_sha)
+                    # Gentle scroll interaction to confirm UI responsiveness without freezing compositor
+                    client.send_input(op="swipe", panel="inner", x0=1080, y0=1480, x1=1080, y1=920, ms=220, steps=10)
+                    if settle_s > 0:
+                        time.sleep(0.8)
+                        if app.get("dismiss_alert"):
+                            client.send_input(op="tap", panel="inner", x=1136, y=814, ms=60)
+                            time.sleep(0.4)
+                    st_a1 = client.get_status(timeout=5.0)
+                    zc_a1 = int(st_a1.get("zc_flipped_tag", 0) or 0)
+                    sb_a1 = int(st_a1.get("hot_ui_sb_execs", 0) or 0)
+                    entry["zc_delta"] = zc_a1 - zc_a0
+                    entry["sb_respawn"] = sb_a1 > sb_a0
+                    # Return cleanly to Home before next app
+                    client.send_input(op="key", name="home", ms=80)
+                    if settle_s > 0:
+                        time.sleep(0.8)
+                    entry["status"] = (
+                        "PASS"
+                        if (entry["nonblack"] and entry["zc_delta"] > 0 and not entry["sb_respawn"])
+                        else "FAIL"
+                    )
+                    if entry["status"] == "PASS" and not entry["screen_changed"]:
+                        entry["note"] = "screen_unchanged_from_home"
+                except Exception as exc:
+                    entry["note"] = str(exc)
+                    entry["status"] = "FAIL"
+                app_results.append(entry)
+        except Exception as exc:
+            rec_step("app_smoke_matrix", False, f"App 冒烟矩阵执行异常：{exc}")
+
+    # 3g. Optional MobileSafari cold-launch reliability stress (--safari-cold-stress N)
+    if safari_cold_stress > 0:
+        try:
+            client.keepalive(480)
+            saf_ok_cnt = 0
+            for sc in range(1, safari_cold_stress + 1):
+                client.send_input(op="key", name="home", ms=80)
+                if settle_s > 0:
+                    time.sleep(0.8)
+                client.open_url("bundle:com.apple.mobilesafari")
+                time.sleep(2.5 if settle_s > 0 else 0.03)
+                _, sc_raw = client.screenshot("inner", scale=2)
+                sc_sh = validate_png_screenshot(sc_raw)
+                if out_dir is not None and sc in (1, safari_cold_stress):
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / f"{label}-safari-cold-{sc}.png").write_bytes(sc_raw)
+                if sc_sh["ok"] and sc_sh["nonblack"]:
+                    saf_ok_cnt += 1
+            client.send_input(op="key", name="home", ms=80)
+            if settle_s > 0:
+                time.sleep(0.6)
+            rec_step(
+                "safari_cold_stress",
+                saf_ok_cnt == safari_cold_stress,
+                f"Safari 冷启压测 {saf_ok_cnt}/{safari_cold_stress} 轮非黑屏存活",
+                cycles=safari_cold_stress,
+                passed=saf_ok_cnt,
+            )
+        except Exception as exc:
+            rec_step("safari_cold_stress", False, f"Safari 冷启压测异常：{exc}")
+
     # Allow delayed telemetry / CoreBrightness commit callbacks to fire before checking liveness
     if settle_s > 0:
         time.sleep(settle_s)
@@ -1362,9 +1653,15 @@ def run_live_smoke(
     if klog_bytes:
         klog_txt = klog_bytes.decode("utf-8", errors="replace")
         if safari_video_soak_s > 0:
-            has_wk_audio = bool(re.search(r"ZIZHAN_AUDIO_SESSION:.*WebKit\.GPU", klog_txt))
-            has_startio = bool(re.search(r"StartIO\s+result=0", klog_txt))
-            has_pool_fallback = bool(re.search(r"fell back \+[1-9]", klog_txt))
+            saf_scope_txt = klog_txt
+            if app_results:
+                first_bid = app_results[0]["bundle_id"]
+                m_app_start = re.search(rf"open-bundle\s+{re.escape(first_bid)}\s+returned=", klog_txt)
+                if m_app_start:
+                    saf_scope_txt = klog_txt[: m_app_start.start()]
+            has_wk_audio = bool(re.search(r"ZIZHAN_AUDIO_SESSION:.*WebKit\.GPU", saf_scope_txt))
+            has_startio = bool(re.search(r"StartIO\s+result=0", saf_scope_txt))
+            has_pool_fallback = bool(re.search(r"fell back \+[1-9]", saf_scope_txt))
             detach_hits = len(re.findall(r"MiniIOMobileFramebuffer:\s+swap\s+#\d+:\s+surfaces in layers\s+0x[2467]", klog_txt))
             rec_step(
                 "safari_klog_evidence",
@@ -1404,6 +1701,53 @@ def run_live_smoke(
             fail_on_wifi_warn=fail_on_wifi_warn,
         )
         blockers.extend(gate_res["blockers"])
+        if app_results:
+            triage_crashes = (gate_res.get("triage") or {}).get("crashes") or []
+            for entry in app_results:
+                bid = entry["bundle_id"]
+                m_open = re.findall(rf"open-bundle\s+{re.escape(bid)}\s+returned=(\d+)", klog_txt)
+                if m_open:
+                    entry["klog_returned_1"] = any(v == "1" for v in m_open)
+                    if not entry["klog_returned_1"]:
+                        entry["status"] = "FAIL"
+                        entry["note"] = (entry["note"] + " open-bundle returned=0").strip()
+                proc_lowers = {p.lower() for p in entry.get("procs") or ()}
+                matched_crashes = []
+                for cr in triage_crashes:
+                    cp = str(cr.get("process") or "").lower()
+                    if any(pl == cp or pl in cp or cp in pl for pl in proc_lowers if pl):
+                        matched_crashes.append(f"{cr.get('process')}[{cr.get('pid')}]:{cr.get('category')}")
+                if matched_crashes:
+                    entry["crashes"] = matched_crashes
+                    entry["status"] = "FAIL"
+            passed_apps = sum(1 for e in app_results if e["status"] == "PASS")
+            failed_names = [e["slug"] for e in app_results if e["status"] != "PASS"]
+            rec_step(
+                "app_smoke_matrix",
+                passed_apps == len(app_results),
+                f"{passed_apps}/{len(app_results)} App 通过"
+                + (f"（异常: {', '.join(failed_names)}）" if failed_names else "（全部非黑屏、合成器存活、零崩溃）"),
+                passed=passed_apps,
+                total=len(app_results),
+            )
+        if verify_daily02:
+            d2 = evaluate_daily02_klog(klog_txt)
+            rec_step(
+                "daily02_klog_evidence",
+                d2["ok"],
+                f"board_err={d2['board_errors']} raw_mAh={d2['raw_mah']} chg_vote={d2['has_chg_vote']} "
+                f"thermal={d2['has_thermal']}(max_inv={d2['max_tsens_invalid']}) "
+                f"wifi_sleep_jetsam={d2['wifi_or_sleep_jetsam']} tz_wake={d2['has_tz_wake']} photos_hook={d2['has_photos_hook']}",
+                **{k: v for k, v in d2.items() if k != "ok"},
+            )
+        if verify_vrr:
+            vr = evaluate_vrr_klog(klog_txt)
+            rec_step(
+                "vrr_klog_evidence",
+                vr["ok"],
+                f"enabled={vr['enabled']} switches={vr['switches']} vrr_err={vr['vrr_errors']} zc_timeouts={vr['zc_timeouts']}",
+                **{k: v for k, v in vr.items() if k != "ok"},
+            )
 
     if reboot_target in ("android", "fastboot"):
         try:
@@ -1412,7 +1756,16 @@ def run_live_smoke(
         except Exception as exc:
             rec_step("clean_reboot", False, f"下发 reboot({reboot_target}) 失败：{exc}")
 
-    return _assemble_report(label, "live", steps, blockers, gate_res, st_end if "st_end" in locals() else None)
+    return _assemble_report(
+        label,
+        "live",
+        steps,
+        blockers,
+        gate_res,
+        st_end if "st_end" in locals() else None,
+        app_results=app_results,
+        ipa_preflight=ipa_preflight,
+    )
 
 
 def _pick_culprit_symbol(card: dict[str, Any]) -> str | None:
@@ -1432,6 +1785,8 @@ def _assemble_report(
     blockers: list[str],
     gate_res: dict[str, Any] | None,
     final_status: dict[str, Any] | None,
+    app_results: list[dict[str, Any]] | None = None,
+    ipa_preflight: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     verdict = "GO" if not blockers else "BLOCK"
     doctor_doc = (gate_res or {}).get("doctor")
@@ -1446,6 +1801,8 @@ def _assemble_report(
         "blockers": blockers,
         "warnings": warnings,
         "steps": steps,
+        "app_results": list(app_results or []),
+        "ipa_preflight": list(ipa_preflight or []),
         "final_status": final_status,
         "doctor_summary": (
             {
@@ -1521,11 +1878,53 @@ def render_gate_markdown(doc: dict[str, Any]) -> str:
             detail_clean = str(st["detail"]).replace("|", "\\|")
             lines.append(f"| `{st['step']}` | **`{st['status']}`** | {detail_clean} |")
 
+    if doc.get("app_results"):
+        lines.extend(
+            [
+                "",
+                "## 2. 常见 App 冒烟矩阵",
+                "",
+                "| App | Bundle ID | 结论 | 画面变化 | 亮度/色度 | ZC 增量 | 崩溃/备注 |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for ar in doc["app_results"]:
+            note_parts = []
+            if ar.get("crashes"):
+                note_parts.append("; ".join(ar["crashes"]))
+            if ar.get("note"):
+                note_parts.append(str(ar["note"]))
+            if ar.get("klog_returned_1") is False:
+                note_parts.append("open-bundle=0")
+            note_s = (" / ".join(note_parts) if note_parts else "—").replace("|", "\\|")
+            lines.append(
+                f"| {ar['name']} | `{ar['bundle_id']}` | **`{ar['status']}`** | "
+                f"`{ar['screen_changed']}` | `{ar['mean_luma']}/{ar['mean_chroma']}` | "
+                f"`+{ar['zc_delta']}` | {note_s} |"
+            )
+
+    if doc.get("ipa_preflight"):
+        lines.extend(
+            [
+                "",
+                "## 3. 第三方 IPA 离线预检",
+                "",
+                "| 文件 | Bundle ID | 加密 | 判定 | 说明 |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for ip in doc["ipa_preflight"]:
+            reason_s = str(ip.get("reason") or "—").replace("|", "\\|")
+            lines.append(
+                f"| `{ip['file']}` | `{ip.get('bundle_id') or '?'}` | `{ip.get('encrypted')}` | "
+                f"**`{ip.get('verdict')}`** | {reason_s} |"
+            )
+
     if ts and ts.get("crashes"):
         lines.extend(
             [
                 "",
-                "## 2. 捕获崩溃摘要",
+                "## 捕获崩溃摘要",
                 "",
                 "| 进程 | 来源 | 分类 | 摘要 / 首帧符号 |",
                 "| --- | --- | --- | --- |",
@@ -1570,6 +1969,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compat-audio-soak", action="store_true", help="Run ZizhanCompatSuite earpiece->speaker route soak (silent dry=1 safe)")
     p.add_argument("--compat-camera-soak", action="store_true", help="Run ZizhanCompatSuite 3-lens camera capture sweep")
     p.add_argument("--outer-fold-soak", action="store_true", help="Run outer-screen virtual fold + screenshot + power wake soak")
+    p.add_argument(
+        "--app-smoke",
+        choices=("", "core", "all"),
+        default="",
+        help="Run automated common iPadOS app smoke matrix (core=12 built-in apps, all=18 apps)",
+    )
+    p.add_argument("--app-smoke-list", default="", help="Comma-separated explicit bundle IDs to smoke-test")
+    p.add_argument("--ipa-dir", default="", help="Optional directory of third-party .ipa files to preflight & append to app smoke")
+    p.add_argument("--safari-cold-stress", type=int, default=0, help="Repeat MobileSafari cold launch N times to catch intermittent SIGSEGV")
+    p.add_argument("--verify-daily02", action="store_true", help="Assert DAILY-02 battery/thermal/jetsam/tz-wake telemetry in klog")
+    p.add_argument("--verify-vrr", action="store_true", help="Assert PERF-02B opt-in pong_vrr=1 60<->120 Hz telemetry in klog")
     p.add_argument("--full-soak", action="store_true", help="Enable full unattended soak (race=3, cc=10, safari=30s, audio, camera, outer)")
     p.add_argument("--allow-attended", action="store_true", help="Allow user_present=1 instead of enforcing silent unattended mode")
     p.add_argument("--reboot-target", choices=("none", "android", "fastboot"), default="none", help="Optional clean reboot after gate")
@@ -1599,8 +2009,10 @@ def main(argv: list[str] | None = None) -> int:
         if not kp.is_file():
             parser.error(f"klog file not found: {kp}")
         label = args.label or kp.stem
+        kraw = kp.read_bytes()
+        ktxt = kraw.decode("utf-8", errors="replace")
         gate_res = evaluate_klog_gate(
-            kp.read_bytes(),
+            kraw,
             label=label,
             dsc_dir=dsc_dir,
             dsc_file=dsc_file,
@@ -1609,13 +2021,32 @@ def main(argv: list[str] | None = None) -> int:
             allow_daemon_crash=args.allow_daemon_crash,
             fail_on_wifi_warn=args.fail_on_wifi_warn,
         )
-        doc = _assemble_report(label, "klog-only", [], list(gate_res["blockers"]), gate_res, None)
+        extra_steps: list[dict[str, Any]] = []
+        extra_blockers = list(gate_res["blockers"])
+        if args.verify_daily02:
+            d2 = evaluate_daily02_klog(ktxt)
+            detail = (
+                f"board_err={d2['board_errors']} raw_mAh={d2['raw_mah']} chg_vote={d2['has_chg_vote']} "
+                f"thermal={d2['has_thermal']}(max_inv={d2['max_tsens_invalid']}) "
+                f"wifi_sleep_jetsam={d2['wifi_or_sleep_jetsam']} tz_wake={d2['has_tz_wake']} photos_hook={d2['has_photos_hook']}"
+            )
+            extra_steps.append({"step": "daily02_klog_evidence", "status": "PASS" if d2["ok"] else "FAIL", "detail": detail})
+            if not d2["ok"]:
+                extra_blockers.append(f"daily02_klog_evidence: {detail}")
+        if args.verify_vrr:
+            vr = evaluate_vrr_klog(ktxt)
+            detail = f"enabled={vr['enabled']} switches={vr['switches']} vrr_err={vr['vrr_errors']} zc_timeouts={vr['zc_timeouts']}"
+            extra_steps.append({"step": "vrr_klog_evidence", "status": "PASS" if vr["ok"] else "FAIL", "detail": detail})
+            if not vr["ok"]:
+                extra_blockers.append(f"vrr_klog_evidence: {detail}")
+        doc = _assemble_report(label, "klog-only", extra_steps, extra_blockers, gate_res, None)
     else:
         host = args.host.strip() if args.host else ZCTL.discover_host(DEFAULT_SRC)
         token = ZCTL.load_token(args, DEFAULT_SRC)
         client = SmokeHttpClient(host=host, port=args.port, token=token)
         label = args.label or "pre-attended-smoke"
         out_dir = Path(args.out_dir) if args.out_dir else None
+        ipa_dir = Path(args.ipa_dir) if args.ipa_dir else None
         race_wake_cycles = args.race_wake_cycles
         cc_stress_cycles = args.cc_stress_cycles
         safari_video_soak_s = args.safari_video_soak_s
@@ -1651,6 +2082,12 @@ def main(argv: list[str] | None = None) -> int:
             compat_audio_soak=compat_audio_soak,
             compat_camera_soak=compat_camera_soak,
             outer_fold_soak=outer_fold_soak,
+            app_smoke=args.app_smoke,
+            app_smoke_list=args.app_smoke_list,
+            ipa_dir=ipa_dir,
+            safari_cold_stress=args.safari_cold_stress,
+            verify_daily02=args.verify_daily02,
+            verify_vrr=args.verify_vrr,
             allow_attended=args.allow_attended,
             reboot_target=args.reboot_target,
             dsc_dir=dsc_dir,

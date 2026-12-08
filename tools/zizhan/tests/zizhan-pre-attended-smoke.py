@@ -634,6 +634,92 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
         finally:
             c.request = orig_req  # type: ignore[method-assign]
 
+    def test_resolve_app_smoke_presets_and_daily02_vrr_evaluators(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_mod2", SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        core, pf = mod.resolve_app_smoke_targets(preset="core")
+        self.assertEqual(len(core), 12)
+        self.assertEqual(pf, [])
+        all_apps, _ = mod.resolve_app_smoke_targets(preset="all")
+        self.assertEqual(len(all_apps), 18)
+        explicit, _ = mod.resolve_app_smoke_targets(explicit_list="com.apple.Preferences,com.example.demo")
+        self.assertEqual([a["bundle_id"] for a in explicit], ["com.apple.Preferences", "com.example.demo"])
+
+        good_klog = (
+            "PongBattery: board ok errors=0 gauges=2\n"
+            "PongBattery: cap=88% raw=3012 mAh\n"
+            "ZizhanBatteryPolicy: zizhan_chg_ma=1500 fcc=1500000\n"
+            "ZizhanThermal: temp=42.0C invalid=0\n"
+            "Zizhan TZ: resetSystemTimeZone ok\n"
+            "Pong UI18: MobileSlideShow policy active\n"
+            "PONG VRR: opt-in enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)\n"
+            "PONG VRR: 120 -> 60 Hz switches=4\n"
+            "PONG ZC: 120 frames timeouts=0\n"
+        )
+        d2 = mod.evaluate_daily02_klog(good_klog)
+        self.assertTrue(d2["ok"], d2)
+        self.assertEqual(d2["raw_mah"], 3012)
+        self.assertTrue(d2["has_chg_vote"])
+        self.assertTrue(d2["has_tz_wake"])
+        self.assertTrue(d2["has_photos_hook"])
+
+        vr = mod.evaluate_vrr_klog(good_klog)
+        self.assertTrue(vr["ok"], vr)
+        self.assertEqual(vr["switches"], 4)
+
+        bad_vrr = mod.evaluate_vrr_klog("PONG ZC: 10 frames timeouts=1\n")
+        self.assertFalse(bad_vrr["ok"])
+
+    def test_app_smoke_matrix_and_safari_cold_stress_mock(self) -> None:
+        state = MockDebugdState(
+            extra_klog_lines=[
+                "Pong UI18: open-bundle com.apple.Preferences returned=1 retry=0 (direct=1)",
+                "Pong UI18: open-bundle com.apple.calculator returned=1 retry=0 (direct=1)",
+                "Pong UI18: open-bundle com.apple.mobilesafari returned=1 retry=0 (direct=1)",
+            ]
+        )
+        srv, port = start_mock_server(state)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tdp = Path(td)
+                jout = tdp / "apps.json"
+                mout = tdp / "apps.md"
+                shots = tdp / "shots"
+                res = self._run_smoke(
+                    [
+                        "--host", "127.0.0.1",
+                        "--port", str(port),
+                        "--label", "apps-mock",
+                        "--out-dir", str(shots),
+                        "--sleep-cycles", "0",
+                        "--cc-stress-cycles", "0",
+                        "--settle-seconds", "0",
+                        "--poll-interval", "0.01",
+                        "--app-smoke-list", "com.apple.Preferences,com.apple.calculator",
+                        "--safari-cold-stress", "2",
+                        "--json", str(jout),
+                        "--md", str(mout),
+                        "--quiet",
+                    ],
+                    env_extra={"ZIZHAN_DBG_TOKEN": state.token},
+                )
+                self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+                doc = json.loads(jout.read_text(encoding="utf-8"))
+                self.assertEqual(doc["verdict"], "GO")
+                self.assertEqual(len(doc["app_results"]), 2)
+                self.assertTrue(all(a["status"] == "PASS" for a in doc["app_results"]))
+                self.assertTrue((shots / "apps-mock-app-settings.png").is_file())
+                self.assertTrue((shots / "apps-mock-app-calculator.png").is_file())
+                self.assertIn("常见 App 冒烟矩阵", mout.read_text(encoding="utf-8"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

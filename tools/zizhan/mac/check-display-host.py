@@ -27,6 +27,7 @@ def main():
     subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/shot-integrity.py")], check=True)
     subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/brightness-curve.py"),
                     "--cc", args.cc], check=True)
+    subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/zizhan-shared-event.py")], check=True)
     with tempfile.TemporaryDirectory(prefix="zizhan-display-host-") as td:
         binary = Path(td) / "dsi-lease"
         subprocess.run([args.cc, "-std=c11", "-pthread", "-Wall", "-Wextra", "-Werror",

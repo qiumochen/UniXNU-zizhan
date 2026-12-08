@@ -207,7 +207,7 @@ struct StreamSession {
       csid.w(0x14u, 1u);
       vfe.w(0x0c20u, 0xffffffffu);
       vfe.w(0x0c30u, 1u);
-      vfe.w(0x2604u, dstIova);
+      vfe.w(0x2604u, (addrShifted == 3) ? (dstIova >> 8) : dstIova);
       csid.w(0x018u, (1u << 4) | (1u << 20));
     } else {
       stopWm(&vfeOps);
@@ -554,14 +554,14 @@ struct StreamSession {
         return false;
       }
 
-      /* Sweep L18 C-PHY + VFE_0 WM24 modes (0=2D words, 1=1D MIPI RAW, 2=2D bytes; all unshifted 32-bit IOVA). */
+      /* Sweep L18 C-PHY + VFE_0 WM24 modes (0=2D words, 1=1D MIPI RAW, 3=1D shifted>>8) with BUS CGC ungate. */
       struct CphyCand { uint8_t prof; uint8_t settle; uint16_t lanes; int mode; };
       const CphyCand cphyCands[] = {
         {sCachedCphyProf != 0xffu ? sCachedCphyProf : uint8_t(1u),
          sCachedCphyProf != 0xffu ? sCachedCphySettle : uint8_t(0x15u), 0x0210u,
-         sCachedIfe0Mode >= 0 ? sCachedIfe0Mode : 1},
-        {1u, 0x15u, 0x0210u, 0},
-        {1u, 0x15u, 0x0210u, 2}
+         sCachedIfe0Mode >= 0 ? sCachedIfe0Mode : 0},
+        {1u, 0x15u, 0x0210u, 1},
+        {1u, 0x15u, 0x0210u, 3}
       };
       bool gotFirst = false;
       for (unsigned ci = 0; ci < sizeof(cphyCands) / sizeof(cphyCands[0]); ++ci) {
@@ -579,13 +579,16 @@ struct StreamSession {
         }
         (void)zizhan_csid_lite_reset(&csidOps);
         addrShifted = cphyCands[ci].mode;
+        if (useIfe0) {
+          csid.w(0x018u, 0u); /* Clear stale RUP/AUP before programming WM24 (camss-vfe.c) */
+        }
         startWm(&vfeOps, kOvSlot0Iova);
         csiLaneAssign = cphyCands[ci].lanes;
         imageVc = 0u;
         if (useIfe0) {
           zizhan_csid0_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 1, imageVc);
-          /* Re-queue IMAGE_ADDR + RUP|AUP after CSID RDI0 resume (matches camss-vfe.c vfe_enable_output_v2). */
-          vfe.w(0x2604u, kOvSlot0Iova);
+          /* Re-queue IMAGE_ADDR matching wm_mode + RUP|AUP after CSID RDI0 resume. */
+          vfe.w(0x2604u, (addrShifted == 3) ? (kOvSlot0Iova >> 8) : kOvSlot0Iova);
           csid.w(0x018u, (1u << 4) | (1u << 20));
         } else {
           zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 0, 1, imageVc);
@@ -601,9 +604,9 @@ struct StreamSession {
           const ZizhanCsidFail why = zizhan_csid_classify(&snap, 3u, imageVc, rawStride, &remapVc);
           logImx766Diag(ci, cphyCands[ci].prof, cphyCands[ci].settle, why, snap);
           if (useIfe0) {
-            IOLog("ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG mode=%d ver=0x%x bus_ver=0x%x top1=0x%x bus0=0x%x viol=0x%x ovf=0x%x szv=0x%x wm_cfg=0x%x wm_img=0x%x wm_cfg0=0x%x wm24_addr=0x%x\n",
-                  addrShifted, vfe.r(0x0000u), vfe.r(0x0c00u), vfe.r(0x0048u), vfe.r(0x0c28u),
-                  vfe.r(0x0c64u), vfe.r(0x0c68u), vfe.r(0x0c70u), vfe.r(0x2600u), vfe.r(0x2604u),
+            IOLog("ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG mode=%d ver=0x%x bus_ver=0x%x cgc=0x%x top1=0x%x bus0=0x%x bus1=0x%x viol=0x%x ovf=0x%x szv=0x%x wm_cfg=0x%x wm_img=0x%x wm_cfg0=0x%x wm24_addr=0x%x\n",
+                  addrShifted, vfe.r(0x0000u), vfe.r(0x0c00u), vfe.r(0x0c08u), vfe.r(0x0048u), vfe.r(0x0c28u),
+                  vfe.r(0x0c2cu), vfe.r(0x0c64u), vfe.r(0x0c68u), vfe.r(0x0c70u), vfe.r(0x2600u), vfe.r(0x2604u),
                   vfe.r(0x260cu), vfe.r(0x2670u));
           }
           if (why == ZIZHAN_CSID_FAIL_VC_REMAP) {
@@ -614,7 +617,7 @@ struct StreamSession {
             imageVc = remapVc;
             if (useIfe0) {
               zizhan_csid0_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 1, imageVc);
-              vfe.w(0x2604u, kOvSlot0Iova);
+              vfe.w(0x2604u, (addrShifted == 3) ? (kOvSlot0Iova >> 8) : kOvSlot0Iova);
               csid.w(0x018u, (1u << 4) | (1u << 20));
             } else {
               zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 0, 1, imageVc);
@@ -820,7 +823,7 @@ struct StreamSession {
       startWm(&vfeOps, dstIova);
       if (useIfe0) {
         zizhan_csid0_start_rdi0_vc(&csidOps, csiphyId, cphyLanes, csiLaneAssign, isCphy ? 1 : 0, imageVc);
-        vfe.w(0x2604u, dstIova);
+        vfe.w(0x2604u, (addrShifted == 3) ? (dstIova >> 8) : dstIova);
         csid.w(0x018u, (1u << 4) | (1u << 20));
       } else {
         zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, cphyLanes, csiLaneAssign, 0, isCphy ? 1 : 0, imageVc);

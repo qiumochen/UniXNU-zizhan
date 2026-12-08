@@ -817,19 +817,29 @@ static inline void zizhan_vfe_lite_wm0_stop(const ZizhanCamCcOps *vfe) {
  *   0 = camss-vfe-680 2D mode (CFG0=(h<<16)|(stride>>4), CFG=1, 32-bit direct addr)
  *   1 = bus_ver3 1D MIPI RAW mode (CFG0=0xffff, CFG=(1<<16)|1, 32-bit direct addr + stride)
  *   2 = 2D byte-width mode (CFG0=(h<<16)|stride, CFG=1, 32-bit direct addr)
- * Matches camss-vfe.c order: configure WM -> enable CFG (0x2600) -> write IMAGE_ADDR (0x2604). */
+ *   3 = bus_ver3 1D MIPI RAW shifted mode (dst_iova>>8, frame_bytes>>8, CFG0=0xffff, CFG2=0xffff, CFG=(1<<16)|1)
+ * Matches camss-vfe.c + cam_vfe680.h order: ungate BUS_WR CGC (0x0c08=0xffffffff) -> configure WM ->
+ * enable CFG (0x2600) -> write IMAGE_ADDR (0x2604). */
 static inline void zizhan_vfe0_wm24_start(const ZizhanCamCcOps *vfe, uint32_t dst_iova,
                                           uint16_t height, uint16_t stride, int wm_mode) {
     if (!vfe || !vfe->write) { return; }
     const uint32_t frame_bytes = (uint32_t)stride * (uint32_t)height;
+    vfe->write(vfe->context, 0x0c08u, 0xffffffffu); /* BUS_WM_CGC_OVERRIDE (required on full IFE_0) */
     vfe->write(vfe->context, 0x0034u, 0u);          /* TOP_IRQ0_MASK (polled) */
     vfe->write(vfe->context, 0x0038u, 0u);          /* TOP_IRQ1_MASK (polled) */
+    vfe->write(vfe->context, 0x003cu, 0xffffffffu); /* TOP_IRQ0_CLEAR */
+    vfe->write(vfe->context, 0x0040u, 0xffffffffu); /* TOP_IRQ1_CLEAR */
+    vfe->write(vfe->context, 0x0030u, 1u);          /* TOP_IRQ_GLOBAL_CLEAR */
     vfe->write(vfe->context, 0x0c18u, 0xffffffffu); /* BUS_IRQ0_MASK (polled status) */
-    vfe->write(vfe->context, 0x0c1cu, 0u);          /* BUS_IRQ1_MASK */
+    vfe->write(vfe->context, 0x0c1cu, 0xffffffffu); /* BUS_IRQ1_MASK */
     vfe->write(vfe->context, 0x0c20u, 0xffffffffu); /* BUS_IRQ0_CLEAR */
+    vfe->write(vfe->context, 0x0c24u, 0xffffffffu); /* BUS_IRQ1_CLEAR */
     vfe->write(vfe->context, 0x0c30u, 1u);          /* BUS_IRQ_GLOBAL_CLEAR */
 
     uint32_t cfg0 = ((uint32_t)height << 16) | ((uint32_t)stride >> 4);
+    uint32_t cfg2 = (uint32_t)stride;
+    uint32_t addr_val = dst_iova;
+    uint32_t incr_val = frame_bytes;
     uint32_t cfg_en = 1u;
     if (wm_mode == 1) {
         cfg0 = 0x0000ffffu;                         /* WM_IMAGE_CFG_0_DEFAULT_WIDTH (1D MIPI RAW) */
@@ -837,12 +847,18 @@ static inline void zizhan_vfe0_wm24_start(const ZizhanCamCcOps *vfe, uint32_t ds
     } else if (wm_mode == 2) {
         cfg0 = ((uint32_t)height << 16) | (uint32_t)stride;
         cfg_en = 1u;
+    } else if (wm_mode == 3) {
+        addr_val = dst_iova >> 8;
+        incr_val = frame_bytes >> 8;
+        cfg0 = 0x0000ffffu;
+        cfg2 = 0x0000ffffu;
+        cfg_en = (1u << 16) | 1u;
     }
     vfe->write(vfe->context, 0x260cu, cfg0);        /* VFE_BUS_IMAGE_CFG0 */
     vfe->write(vfe->context, 0x2610u, 0u);          /* VFE_BUS_IMAGE_CFG1 */
-    vfe->write(vfe->context, 0x2614u, stride);      /* VFE_BUS_IMAGE_CFG2 */
+    vfe->write(vfe->context, 0x2614u, cfg2);        /* VFE_BUS_IMAGE_CFG2 */
     vfe->write(vfe->context, 0x2618u, 0u);          /* PACKER_CFG: raw MIPI pass-through */
-    vfe->write(vfe->context, 0x2608u, frame_bytes); /* VFE_BUS_FRAME_INCR */
+    vfe->write(vfe->context, 0x2608u, incr_val);    /* VFE_BUS_FRAME_INCR */
     vfe->write(vfe->context, 0x2660u, 1u);          /* MMU_PREFETCH_CFG_EN */
     vfe->write(vfe->context, 0x2664u, 0xffffffffu); /* MMU_PREFETCH_MAX_OFFSET */
     vfe->write(vfe->context, 0x263cu, 1u);          /* FRAMEDROP_PATTERN */
@@ -850,7 +866,7 @@ static inline void zizhan_vfe0_wm24_start(const ZizhanCamCcOps *vfe, uint32_t ds
     vfe->write(vfe->context, 0x2634u, 1u);          /* IRQ_SUBSAMPLE_PATTERN */
     vfe->write(vfe->context, 0x2630u, 0u);          /* IRQ_SUBSAMPLE_PERIOD */
     vfe->write(vfe->context, 0x2600u, cfg_en);      /* Enable WM24 BEFORE queuing IMAGE_ADDR */
-    vfe->write(vfe->context, 0x2604u, dst_iova);    /* VFE_BUS_IMAGE_ADDR (latched on CSID RUP|AUP) */
+    vfe->write(vfe->context, 0x2604u, addr_val);    /* VFE_BUS_IMAGE_ADDR (latched on CSID RUP|AUP) */
 }
 
 static inline void zizhan_vfe0_wm24_stop(const ZizhanCamCcOps *vfe) {

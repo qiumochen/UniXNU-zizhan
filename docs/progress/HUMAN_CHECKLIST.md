@@ -1,20 +1,22 @@
 # 待人工验证清单
 
-## 2026-12-08 上午（无人静音全链路闭环已过，仅余 3 项在场主观/物理签收 + M3；主验收镜像 `next-fix-1207-attended`）
+## 2026-12-08 晚（全静音 18-App / `pong_vrr=1` / `DAILY-02` / Safari 6x 冷启均已实机闭环，仅余 3 项主观/物理签收 + M3；主验收镜像 `next-fix-1208-attended`）
 
-- **最新状态（见 [12-07/12-08 记录](2026-12-07-fix-video-spk-cam-stockcam.md)）**：
+- **最新状态（见 [12-08 晚专项记录](2026-12-08-appsmoke-vrr-daily02-vpuenc.md) 与 [12-07/12-08 记录](2026-12-07-fix-video-spk-cam-stockcam.md)）**：
   - [x] **外屏合盖/电源键/桌面交互（`OUTER-04` / `OUTER-05`）**：**已于 2026-12-07 在场签收 PASS**（“外屏没什么问题了”）。
-  - [x] **Wi-Fi 吞吐加速 + DHCP 直连（无人实机已验）**：4 MiB LAN 测速从 `1.60 Mbps` 提升至 **`18.39 Mbps`（11.5 倍）**，DHCP **`2451–2845 ms direct`（`lost-discover=0`）**。
-  - [x] **Safari 1080p 视频与弹幕零花屏（无人实机已验）**：`fix-1207-closedloop-v2` 截屏与 klog 证实 `vid=1920px, dec=31, roi_luma=95.4, roi_chroma=153.6, sw_bands=0, detached_overlay_swaps=0, pool_fallback=False`。
+  - [x] **Wi-Fi 吞吐加速 + DHCP 直连（无人实机已验）**：4 MiB LAN 测速稳定 **`17.62–21.14 Mbps`（11x+ 提升）**，DHCP `2451–2845 ms direct`。
+  - [x] **Safari 1080p 视频与弹幕零花屏 + 6 轮冷启压测（无人实机已验）**：`closedloop-v2` 与 `appsmoke-vrr-d2-ife0-v2` 实证 `vid=1920px, dec=31, sw_bands=0, detached_overlay_swaps=0, pool_fallback=False`，`safari_cold_stress` **`6/6` 轮 0 崩溃**，`(1136, 814)` 已自动清掉定位弹窗。
+  - [x] **18 款常见 App 自动化冒烟矩阵（无人实机已验）**：`appsmoke-1208-v1` 与 `appsmoke-vrr-d2-ife0-v2` 实测设置、Safari、原版相机、照片、文件、备忘录、日历、时钟、计算器、提醒事项、地图、语音备忘录、通讯录、快捷指令、无边记、App Store、IPA 安装器、兼容套件 **18/18 存活、0 崩溃**。
+  - [x] **`PERF-02B` (`pong_vrr=1`) + `DAILY-02`（无人实机已验）**：`appsmoke-vrr-d2-ife0-v2` 实测 `pong_vrr=1` 连续 **6 次 120↔60 Hz 动态切换（`res=0 skips=0 zc_timeouts=0`）**，`PongBattery` `3314/4500 mAh`，`zizhan_chg_ma=1500 -> 1450 mA` 软限流生效，`ZIZHAN_THERMAL invalid=0`，0 次核心 Jetsam 击杀。
   - [x] **底扬 `0x42` TDM slot 1 波形 + 会中热切（无人静音已验）**：`fix-1207-echo42-dry-v4` 实采 **`48,384` 帧 / `47,010` 响样本 / `maxabs=653` / `1019` 过零（精确 1.0 kHz）**，`GO FOR ATTENDED`（0 红线 0 崩溃）；`closedloop-v2` 实证听筒↔双扬会中热切 `2/2` 实时更新 `0x42`。
-  - [x] **原版 `Camera.app` 0 崩溃取景 + 白天三摄实景色彩（无人实机截屏已验）**：`open-url.png` 与三摄对冰箱实拍（`0.6x L=110.1 / S=6.68`，`1x L=94.2`，`front L=80.4`）均白平衡自然、无绿偏、无闪退（注：`IMX766` `IFE_0 WM24` 当前仍回退 `OV13B10`，不阻塞正常使用）。
-  - **机内已刷好最新 `fix-video-cam-spk-v46-64g`**（`libpong-ui18.dylib` `aaec70b6463a…`，整盘回读 `PASS`），配套最新 GPU 内核 `c94a1c29…`（含抗信标 Wi-Fi 突发、底扬热切、`echo=2` 偏移修复与 `IFE_0` 改进）。
-- **在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1207-attended/pong-xnu-initial.img`（`d2fff013e0b9…`，`args=923 B`，GPU 核 `c94a1c29…`，有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**）。
+  - [x] **原版 `Camera.app` 0 崩溃取景 + 白天三摄实景色彩（无人实机截屏已验）**：`open-url.png` 与三摄对冰箱实拍均白平衡自然、无绿偏、无闪退（`IMX766` `IFE_0 WM24` 仍 `<450 ms` 无损回退 `OV13B10`，不阻塞正常使用）。
+  - **机内已刷好最新 `fix-video-cam-spk-v46-64g`**（`libpong-ui18.dylib` `aaec70b6463a…`，整盘回读 `PASS`），配套最新 GPU 内核 **`a2569a90…`**（`gpu-v4`）。
+- **在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1208-attended/pong-xnu-initial.img`（`7185755359f0…`，`args=953 B`，GPU 核 `a2569a90…`，含已验 `pong_vrr=1` + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**）。
   ```bash
   ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
     bash "$ZIZHAN_SRC/cycle.sh" \
-    "$ZIZHAN_SRC/out/next-fix-1207-attended/pong-xnu-initial.img" \
-    next-fix-1207-attended 1950
+    "$ZIZHAN_SRC/out/next-fix-1208-attended/pong-xnu-initial.img" \
+    next-fix-1208-attended 1950
   ```
 - **仅剩需您在场（白天开灯约 5 分钟）验收的主观/物理项**：
   1. **Safari 播 B 站实测（加载速度 + 画面 + 声音）**：若桌面弹出「打开定位服务」提示先点**取消**；打开 B 站视频确认加载迅速、全屏与上滑任务切换器**零黑白花屏/黑屏**、且能正常听到视频声音并调实体音量键。

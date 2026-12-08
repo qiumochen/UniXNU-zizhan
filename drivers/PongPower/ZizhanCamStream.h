@@ -52,6 +52,7 @@ static volatile uint64_t gLeaseUntilTicks = 0;
 static uint8_t *gFrameBuf[ZIZHAN_CAM_FRAME_SLOTS] = {};
 static ZizhanCamFramePool gFramePool{};
 static uint8_t *gTemporalBuf = nullptr;
+static uint8_t *gPostScratchBuf = nullptr;
 static uint8_t sCachedCphyProf = 0xffu;
 static uint8_t sCachedCphySettle = 0x18u;
 static int sCachedIfe0Mode = -1;
@@ -554,14 +555,14 @@ struct StreamSession {
         return false;
       }
 
-      /* Sweep L18 C-PHY + VFE_0 WM24 modes (0=2D words, 1=1D MIPI RAW, 3=1D shifted>>8) with BUS CGC ungate. */
+      /* Sweep L18 C-PHY + VFE_0 WM24 modes (2=2D byte-width fixing szv=BIT(24), 4=1D byte-width stride=0, 1=1D 0xffff). */
       struct CphyCand { uint8_t prof; uint8_t settle; uint16_t lanes; int mode; };
       const CphyCand cphyCands[] = {
         {sCachedCphyProf != 0xffu ? sCachedCphyProf : uint8_t(1u),
          sCachedCphyProf != 0xffu ? sCachedCphySettle : uint8_t(0x15u), 0x0210u,
-         sCachedIfe0Mode >= 0 ? sCachedIfe0Mode : 0},
-        {1u, 0x15u, 0x0210u, 1},
-        {1u, 0x15u, 0x0210u, 3}
+         sCachedIfe0Mode >= 0 ? sCachedIfe0Mode : 2},
+        {1u, 0x15u, 0x0210u, 4},
+        {1u, 0x15u, 0x0210u, 1}
       };
       bool gotFirst = false;
       for (unsigned ci = 0; ci < sizeof(cphyCands) / sizeof(cphyCands[0]); ++ci) {
@@ -858,9 +859,9 @@ struct StreamSession {
       rotCwDeg = int(rotOverride);
     }
 
-    const uint16_t meanLuma = zizhan_cam_isp_raw10_to_bgra_ex(
+    const uint16_t meanLuma = zizhan_cam_isp_raw10_to_bgra_calibrated(
         const_cast<const uint8_t *>(rawVa), rawW, rawH, rawStride,
-        bayerOrder, rotCwDeg, mirrorX, 0,
+        hwPos, bayerOrder, rotCwDeg, mirrorX, 0,
         ae.black_level, awbR, awbB, ae.gain_q8, 1, &smoothDgainQ8,
         bgra, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H,
         &mean10, &r10, &g10, &b10);
@@ -869,6 +870,11 @@ struct StreamSession {
       zizhan_cam_temporal_denoise_bgra(
           bgra, gTemporalBuf, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H,
           ZIZHAN_CAM_OUT_STRIDE, ae.gain_q8, &temporalValid);
+    }
+    if (gPostScratchBuf) {
+      zizhan_cam_postprocess_bgra(
+          bgra, gPostScratchBuf, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H,
+          ZIZHAN_CAM_OUT_STRIDE, ae.gain_q8);
     }
 
     uint16_t flags = ZIZHAN_CAM_FLAG_OPTICAL;
@@ -883,6 +889,7 @@ struct StreamSession {
     uint16_t tgtR = 256u, tgtB = 256u, priorR = 256u, priorB = 256u;
     zizhan_cam_awb_prior(hwPos, &priorR, &priorB);
     zizhan_cam_awb_gains_prior(r10, g10, b10, ae.black_level, priorR, priorB, &tgtR, &tgtB);
+    zizhan_cam_awb_clamp_locus(hwPos, &tgtR, &tgtB);
     awbR = uint16_t((uint32_t(awbR) * 3u + tgtR) >> 2);
     awbB = uint16_t((uint32_t(awbB) * 3u + tgtB) >> 2);
     if ((slotIdx % 3u) == 2u && zizhan_cam_ae_step(&ae, mean10)) {
@@ -1046,6 +1053,9 @@ static void streamWorker(void *, wait_result_t) {
     }
     if (!gTemporalBuf) {
       gTemporalBuf = static_cast<uint8_t *>(IOMallocData(ZIZHAN_CAM_OUT_BYTES));
+    }
+    if (!gPostScratchBuf) {
+      gPostScratchBuf = static_cast<uint8_t *>(IOMallocData(ZIZHAN_CAM_OUT_BYTES));
     }
     if (!allocOk) {
       IOSleep(200);

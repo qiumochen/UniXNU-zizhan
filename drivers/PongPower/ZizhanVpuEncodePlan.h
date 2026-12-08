@@ -600,14 +600,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
     int opened = 0, bs_started = 0, raw_started = 0, arp_queued = 0;
     int rc = ZIZHAN_VPU_ENC_OK;
 
-    /* Prepare synthetic solid NV12 input frame and zero bitstream output slots */
+    /* Zero all encoder internal/bitstream/raw WC buffers safely (never non-volatile memset on WC),
+     * then fill synthetic solid NV12 input frame. */
+    zizhan_vpu_wc_zero(req->enc_backing_va, ly->total_backing_bytes);
     volatile uint8_t *raw_va = req->enc_backing_va + ly->raw.backing_offset;
     zizhan_vpu_enc_fill_nv12_solid(raw_va, w, h, req->solid_y, req->solid_u, req->solid_v);
     if (req->cache_clean_cb) {
         req->cache_clean_cb(req->cache_context, raw_va, ly->raw.alloc_bytes);
-    }
-    for (uint32_t i = 0u; i < ZIZHAN_VPU_ENC_BS_SLOTS; ++i) {
-        zizhan_vpu_mem_zero_local((void *)(req->enc_backing_va + ly->bitstream[i].backing_offset), 64u);
     }
 
     /* Step E1: HFI_CMD_OPEN + PORT_NONE properties */

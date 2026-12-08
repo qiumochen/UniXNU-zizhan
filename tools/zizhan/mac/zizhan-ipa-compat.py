@@ -959,7 +959,15 @@ def execute_single_ipa(
     if not assume_installed:
         rpc.debugd_req("POST", "/api/open", {"target": "unlock"})
         rpc.debugd_req("POST", "/api/open", {"target": "bundle:com.zizhan.installer"})
-        up_code, up_msg = rpc.stream_upload_ipa(ipa_path, f"{pf['app_slug']}.ipa")
+        # Wait briefly for ZizhanInstaller :8088 HTTP server to finish binding after launch
+        up_code, up_msg = 0, "connect_failed"
+        for _attempt in range(5):
+            try:
+                up_code, up_msg = rpc.stream_upload_ipa(ipa_path, f"{pf['app_slug']}.ipa")
+                break
+            except (ConnectionRefusedError, OSError) as exc:
+                up_code, up_msg = 0, str(exc)
+                time.sleep(1.0)
         if up_code != 200:
             res = _make_fail_result(
                 ts_slug, git_sha, os_trial, boot_flags, pf, "FAIL_ENTITLEMENT_SANDBOX",

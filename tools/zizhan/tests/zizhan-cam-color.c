@@ -264,6 +264,66 @@ int main(void) {
         }
     }
 
+    /* Track A1: Per-sensor factory dual-CT CCM row-sum invariance, Planckian locus AWB clamp,
+     * radial LSC + calibrated ISP neutral gray preservation, and chroma-only denoise. */
+    {
+        const int positions[3] = {1, 2, 4};
+        const uint16_t ratios[4][2] = {{520u, 380u}, {480u, 420u}, {440u, 520u}, {380u, 640u}};
+        for (int pi = 0; pi < 3; ++pi) {
+            for (int ri = 0; ri < 4; ++ri) {
+                int32_t ccm[9];
+                zizhan_cam_sensor_ccm_q8(positions[pi], ratios[ri][0], ratios[ri][1], ccm);
+                assert(ccm[0] + ccm[1] + ccm[2] == 256);
+                assert(ccm[3] + ccm[4] + ccm[5] == 256);
+                assert(ccm[6] + ccm[7] + ccm[8] == 256);
+                assert(ccm[0] > 256 && ccm[4] > 256 && ccm[8] > 256);
+                ++g_cases;
+            }
+            uint16_t rq = 1000u, bq = 1000u;
+            zizhan_cam_awb_clamp_locus(positions[pi], &rq, &bq);
+            assert(rq <= 832u && bq <= 832u);
+            rq = 150u; bq = 150u;
+            zizhan_cam_awb_clamp_locus(positions[pi], &rq, &bq);
+            assert(rq >= 244u && bq >= 244u);
+            ++g_cases;
+        }
+        /* Calibrated ISP neutral gray + radial LSC corner lift > center */
+        const uint16_t w = 160u, h = 120u, stride = 208u;
+        uint8_t *raw = calloc((size_t)stride * h, 1u);
+        uint8_t *out = calloc((size_t)w * h * 4u, 1u);
+        uint8_t *scr = calloc((size_t)w * h * 4u, 1u);
+        assert(raw && out && scr);
+        const Rgb sens = {0.50, 1.0, 0.60};
+        const Rgb gray = {0.35, 0.35, 0.35};
+        fill_uniform(raw, w, h, stride, ZIZHAN_BAYER_GRBG, gray, sens, 500.0);
+        uint32_t dg = 0u;
+        (void)zizhan_cam_isp_raw10_to_bgra_calibrated(raw, w, h, stride, 4, ZIZHAN_BAYER_GRBG, 0, 0, 0,
+                                                      64u, 512u, 427u, 512u, 1, &dg, out, w, h,
+                                                      NULL, NULL, NULL, NULL);
+        const uint8_t *ctr = out + ((size_t)(h / 2u) * w + (w / 2u)) * 4u;
+        const uint8_t *crn = out + ((size_t)4u * w + 4u) * 4u;
+        assert(abs((int)ctr[2] - (int)ctr[1]) <= 6 && abs((int)ctr[0] - (int)ctr[1]) <= 6);
+        assert(crn[1] >= ctr[1]); /* radial LSC lifts corners gently */
+        /* Chroma-only denoiser reduces red/blue speckle variance at high ISO while keeping Y edge */
+        for (uint16_t y = 0; y < h; ++y) {
+            for (uint16_t x = 0; x < w; ++x) {
+                uint8_t *p = out + ((size_t)y * w + x) * 4u;
+                int base = (x < w / 2u) ? 40 : 180;
+                int sp = ((x + y) & 1) ? 30 : -30;
+                int r = base + sp; if (r < 0) r = 0; if (r > 255) r = 255;
+                int b = base - sp; if (b < 0) b = 0; if (b > 255) b = 255;
+                p[0] = (uint8_t)b; p[1] = (uint8_t)base; p[2] = (uint8_t)r; p[3] = 255u;
+            }
+        }
+        zizhan_cam_postprocess_bgra(out, scr, w, h, (uint32_t)w * 4u, 2048u);
+        const uint8_t *pl = out + ((size_t)(h / 2u) * w + 20u) * 4u;
+        const uint8_t *pr = out + ((size_t)(h / 2u) * w + (w - 20u)) * 4u;
+        assert(abs((int)pl[2] - (int)pl[0]) < 24); /* chroma speckle crushed from 60 -> <24 */
+        assert((int)pr[1] - (int)pl[1] > 120);     /* sharp luminance step preserved */
+        free(raw); free(out); free(scr);
+        ++g_cases;
+    }
+
     printf("PASS zizhan-cam-color cases=%u\n", g_cases);
     return 0;
 }

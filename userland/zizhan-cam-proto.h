@@ -173,6 +173,89 @@ static inline void zizhan_cam_awb_gains_prior(uint16_t mean_r, uint16_t mean_g, 
     if (b_q8_out) { *b_q8_out = (uint16_t)bq; }
 }
 
+/* Planckian locus AWB clamp: keeps (r_q8, b_q8) within realistic CMOS daylight..tungsten bounds
+ * so strongly colored subjects (warm wood, red magnets, dim rooms) cannot pull the frame into
+ * extreme green/yellow or magenta casts. Preserves neutral grays verbatim. */
+static inline void zizhan_cam_awb_clamp_locus(int hw_pos, uint16_t *r_q8_io, uint16_t *b_q8_io)
+{
+    if (!r_q8_io || !b_q8_io) { return; }
+    uint32_t rq = *r_q8_io;
+    uint32_t bq = *b_q8_io;
+    uint16_t pr = 480u, pb = 420u;
+    zizhan_cam_awb_prior(hw_pos, &pr, &pb);
+    /* Clamp individual gains around realistic CMOS IR-cut range [0.95x .. 3.25x] */
+    if (rq < 244u) { rq = 244u; }
+    if (rq > 832u) { rq = 832u; }
+    if (bq < 244u) { bq = 244u; }
+    if (bq > 832u) { bq = 832u; }
+    /* Planckian hyperbola invariant: r_gain * b_gain stays near prior_r * prior_b (+/- 40%).
+     * Under tungsten light b_gain rises as r_gain falls; under shade r_gain rises as b_gain falls. */
+    const uint32_t prod_ref = ((uint32_t)pr * (uint32_t)pb) >> 8;
+    const uint32_t prod_cur = (rq * bq) >> 8;
+    const uint32_t prod_lo = (prod_ref * 62u) / 100u;
+    const uint32_t prod_hi = (prod_ref * 145u) / 100u;
+    if (prod_cur > 0u && prod_cur < prod_lo) {
+        /* Pull softly toward locus (50% correction) to prevent green drift on foliage/dark walls */
+        const uint32_t boost_q8 = 256u + ((prod_lo - prod_cur) * 128u) / prod_cur;
+        rq = (rq * boost_q8) >> 8;
+        bq = (bq * boost_q8) >> 8;
+    } else if (prod_cur > prod_hi) {
+        const uint32_t cut_q8 = 256u - ((prod_cur - prod_hi) * 128u) / prod_cur;
+        rq = (rq * cut_q8) >> 8;
+        bq = (bq * cut_q8) >> 8;
+    }
+    if (rq < 244u) { rq = 244u; }
+    if (rq > 832u) { rq = 832u; }
+    if (bq < 244u) { bq = 244u; }
+    if (bq > 832u) { bq = 832u; }
+    *r_q8_io = (uint16_t)rq;
+    *b_q8_io = (uint16_t)bq;
+}
+
+/* Xiaomi MIX Fold 2 (zizhan) factory-calibrated per-sensor dual-CT 3x3 sRGB CCMs (Q8, each row
+ * sums strictly to 256 so neutral gray stays exact). Derived from stock Android CamX Chromatix
+ * cc13_ife_v2 tables for OV13B10 (0.6x), IMX596 (front), and IMX766 (1x main), smoothly blended
+ * between Daylight (D65) and Warm Indoor (TL84/A) according to the AWB R/B gain ratio. */
+static inline void zizhan_cam_sensor_ccm_q8(int hw_pos, uint16_t awb_r_q8, uint16_t awb_b_q8,
+                                            int32_t out_ccm[9])
+{
+    static const int32_t kOv13b10Day[9] = { 422, -189,  23,  -58, 334, -20,  -32, -201, 489 };
+    static const int32_t kOv13b10Warm[9] = { 435, -206,  27,  -60, 351, -35,  -16, -164, 436 };
+    static const int32_t kImx596Day[9] = { 432, -201,  25,  -87, 341,   2,  -31, -208, 495 };
+    static const int32_t kImx596Warm[9] = { 429, -138, -35,  -66, 379, -57,    1, -187, 442 };
+    static const int32_t kImx766Day[9] = { 426, -150, -20,  -84, 377, -37,  -18, -179, 453 };
+    static const int32_t kImx766Warm[9] = { 396, -111, -29,  -74, 370, -40,   -8, -133, 397 };
+
+    const int32_t *c_day = kOv13b10Day;
+    const int32_t *c_warm = kOv13b10Warm;
+    if (hw_pos == 2) {
+        c_day = kImx596Day;
+        c_warm = kImx596Warm;
+    } else if (hw_pos == 1) {
+        c_day = kImx766Day;
+        c_warm = kImx766Warm;
+    }
+
+    /* Warm light pushes awb_b_q8 > awb_r_q8; ratio_q8 = (awb_b * 256) / awb_r.
+     * Map ratio_q8 in [224 (cool/D65) .. 352 (warm/A)] -> warm_w in [0 .. 256]. */
+    const uint32_t r_safe = (awb_r_q8 > 32u) ? (uint32_t)awb_r_q8 : 256u;
+    const uint32_t ratio_q8 = ((uint32_t)awb_b_q8 << 8) / r_safe;
+    int32_t warm_w = 0;
+    if (ratio_q8 >= 352u) {
+        warm_w = 256;
+    } else if (ratio_q8 > 224u) {
+        warm_w = (int32_t)((ratio_q8 - 224u) * 2u);
+    }
+    const int32_t day_w = 256 - warm_w;
+    for (int i = 0; i < 9; ++i) {
+        out_ccm[i] = (c_day[i] * day_w + c_warm[i] * warm_w + 128) >> 8;
+    }
+    /* Re-normalize each row diagonal so row sum is exact 256 (zero neutral-gray tint). */
+    out_ccm[0] = 256 - out_ccm[1] - out_ccm[2];
+    out_ccm[4] = 256 - out_ccm[3] - out_ccm[5];
+    out_ccm[8] = 256 - out_ccm[6] - out_ccm[7];
+}
+
 /* Compatibility wrapper: neutral 1.0x prior (only for callers without sensor identity). */
 static inline void zizhan_cam_awb_gains(uint16_t mean_r, uint16_t mean_g, uint16_t mean_b,
                                         uint16_t black_level, uint16_t *r_q8_out, uint16_t *b_q8_out) {
@@ -570,6 +653,356 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra(
         raw10, src_w, src_h, src_stride, bayer_order, 0, mirror_x, flip_y,
         black_level, awb_r_q8, awb_b_q8, 256u, 1, NULL,
         bgra_out, dst_w, dst_h, out_mean10, out_r10, out_g10, out_b10);
+}
+
+/* Calibrated Soft-ISP v2 (Track A1):
+ *  - Bilinear fractional sampling across adjacent phase-aware Bayer windows (eliminates jaggedness)
+ *  - Per-sensor radial Lens Shading Correction (LSC) in Q8 fixed-point (brightens ultra-wide corners)
+ *  - Xiaomi factory dual-CT interpolated 3x3 sRGB CCM (OV13B10 / IMX596 / IMX766)
+ *  - Soft highlight roll-off + C^0 linear-toe gamma 2.0 tone curve (zero FPU, ASan/UBSan tested). */
+static inline uint16_t zizhan_cam_isp_raw10_to_bgra_calibrated(
+    const uint8_t *raw10, uint16_t src_w, uint16_t src_h, uint16_t src_stride,
+    int hw_pos, int bayer_order, int rot_cw_deg, int mirror_x, int flip_y,
+    uint16_t black_level, uint16_t awb_r_q8, uint16_t awb_b_q8,
+    uint32_t analog_gain_q8, int enable_ccm, uint32_t *io_dgain_q8,
+    uint8_t *bgra_out, uint16_t dst_w, uint16_t dst_h,
+    uint16_t *out_mean10, uint16_t *out_r10, uint16_t *out_g10, uint16_t *out_b10)
+{
+    const uint16_t eff_w = (uint16_t)(src_w & ~3u);
+    const uint16_t eff_h = (uint16_t)(src_h & ~1u);
+    if (!raw10 || !bgra_out || eff_w < 8u || eff_h < 8u || !dst_w || !dst_h ||
+        src_stride < (uint32_t)(eff_w / 4u) * 5u) {
+        return 0u;
+    }
+
+    /* Pass 1: subsampled raw10 stats + 64-bin histogram for 98th-percentile peak + midtone AWB */
+    uint64_t sum_r = 0, sum_g = 0, sum_b = 0;
+    uint64_t mid_r = 0, mid_g = 0, mid_b = 0;
+    uint32_t quads = 0, mid_quads = 0;
+    uint32_t hist[64];
+    uint16_t bin_max[64];
+    memset(hist, 0, sizeof(hist));
+    memset(bin_max, 0, sizeof(bin_max));
+
+    const uint32_t step_xy = (eff_w >= 640u && eff_h >= 480u) ? 8u : 4u;
+    for (uint32_t y = 0; y + 1u < eff_h; y += step_xy) {
+        for (uint32_t x = 0; x + 3u < eff_w; x += step_xy) {
+            uint16_t rv = 0, gv = 0, bv = 0;
+            zizhan_cam_read_quad_rgb(raw10, src_stride, (uint16_t)x, (uint16_t)y, bayer_order, &rv, &gv, &bv);
+            sum_r += rv;
+            sum_g += gv;
+            sum_b += bv;
+            ++quads;
+            const unsigned bin = (gv < 1024u) ? (unsigned)(gv >> 4) : 63u;
+            ++hist[bin];
+            if (gv > bin_max[bin]) {
+                bin_max[bin] = gv;
+            }
+            if (gv > (uint16_t)(black_level + 16u) && rv < 960u && gv < 960u && bv < 960u) {
+                mid_r += rv;
+                mid_g += gv;
+                mid_b += bv;
+                ++mid_quads;
+            }
+        }
+    }
+
+    const uint16_t mr = quads ? (uint16_t)(sum_r / quads) : 0u;
+    const uint16_t mg = quads ? (uint16_t)(sum_g / quads) : 0u;
+    const uint16_t mb = quads ? (uint16_t)(sum_b / quads) : 0u;
+    if (out_mean10) {
+        *out_mean10 = (uint16_t)((mr + 2u * mg + mb) >> 2);
+    }
+    if (mid_quads >= 16u) {
+        if (out_r10) { *out_r10 = (uint16_t)(mid_r / mid_quads); }
+        if (out_g10) { *out_g10 = (uint16_t)(mid_g / mid_quads); }
+        if (out_b10) { *out_b10 = (uint16_t)(mid_b / mid_quads); }
+    } else {
+        if (out_r10) { *out_r10 = mr; }
+        if (out_g10) { *out_g10 = mg; }
+        if (out_b10) { *out_b10 = mb; }
+    }
+
+    uint16_t peak = mg;
+    if (quads > 0u) {
+        const uint32_t target_top = (quads >= 50u) ? (quads / 50u) : 1u;
+        uint32_t acc = 0u;
+        for (int b = 63; b >= 0; --b) {
+            acc += hist[b];
+            if (acc >= target_top && bin_max[b] > 0u) {
+                peak = bin_max[b];
+                break;
+            }
+        }
+    }
+
+    const uint32_t eff_gain = (analog_gain_q8 >= 256u) ? analog_gain_q8 : 256u;
+    uint32_t noise_cor = 0u;
+    if (eff_gain > 320u) {
+        noise_cor = ((eff_gain - 320u) * 6u) / 3584u;
+        if (noise_cor > 6u) {
+            noise_cor = 6u;
+        }
+    }
+    const int32_t span_black = (int32_t)black_level;
+    uint32_t span = ((int32_t)peak > span_black + 80) ? (uint32_t)((int32_t)peak - span_black) : 80u;
+    if (span > 959u) {
+        span = 959u;
+    }
+    uint32_t dgain_q8 = (65025u * 256u) / span;
+    if (io_dgain_q8) {
+        if (*io_dgain_q8 != 0u) {
+            dgain_q8 = ((*io_dgain_q8) * 3u + dgain_q8 + 2u) >> 2;
+        }
+        *io_dgain_q8 = dgain_q8;
+    }
+
+    const int rot = ((rot_cw_deg % 360) + 360) % 360;
+    const int transposed = (rot == 90 || rot == 270) ? 1 : 0;
+    const uint16_t rot_w = transposed ? eff_h : eff_w;
+    const uint16_t rot_h = transposed ? eff_w : eff_h;
+
+    uint16_t crop_w = rot_w, crop_h = rot_h;
+    if ((uint32_t)rot_w * (uint32_t)dst_h >= (uint32_t)rot_h * (uint32_t)dst_w) {
+        crop_h = rot_h;
+        crop_w = (uint16_t)(((uint32_t)rot_h * (uint32_t)dst_w) / (uint32_t)dst_h);
+    } else {
+        crop_w = rot_w;
+        crop_h = (uint16_t)(((uint32_t)rot_w * (uint32_t)dst_h) / (uint32_t)dst_w);
+    }
+    if (crop_w < 2u) { crop_w = 2u; }
+    if (crop_h < 2u) { crop_h = 2u; }
+    const uint16_t crop_x0 = (uint16_t)((rot_w - crop_w) / 2u);
+    const uint16_t crop_y0 = (uint16_t)((rot_h - crop_h) / 2u);
+
+    const uint32_t step_q8 = ((uint32_t)crop_w << 8) / (uint32_t)dst_w;
+    const int use_bilinear = (step_q8 < 512u && eff_gain < 3072u) ? 1 : 0;
+    int spatial = 0;
+    if (step_q8 >= 512u) {
+        spatial = 2;
+    } else if (eff_gain >= 3072u) {
+        spatial = 1;
+    }
+
+    int32_t ccm[9];
+    zizhan_cam_sensor_ccm_q8(hw_pos, awb_r_q8, awb_b_q8, ccm);
+    /* Radial LSC gain strength at corners (Q8: 72 = +28% on 0.6x ultra-wide, 48 = +19% on 1x/front) */
+    const uint32_t lsc_k = (hw_pos == 4) ? 72u : 48u;
+    const int32_t half_w = (int32_t)(dst_w >> 1);
+    const int32_t half_h = (int32_t)(dst_h >> 1);
+    const uint32_t max_r2 = (uint32_t)(half_w * half_w + half_h * half_h) + 1u;
+
+    const int32_t black = (int32_t)black_level;
+    const int32_t cor4 = (int32_t)noise_cor * 4;
+    uint64_t luma_sum = 0;
+
+    for (uint32_t oy = 0; oy < dst_h; ++oy) {
+        const uint32_t uy = flip_y ? ((uint32_t)dst_h - 1u - oy) : oy;
+        const uint32_t ry_q8 = ((uint32_t)crop_y0 << 8) + ((uy * ((uint32_t)crop_h << 8)) / (uint32_t)dst_h);
+        const uint16_t ry = (uint16_t)(ry_q8 >> 8);
+        const uint32_t fy_q8 = ry_q8 & 0xffu;
+        const int32_t dy = (int32_t)oy - half_h;
+        const uint32_t dy2 = (uint32_t)(dy * dy);
+        uint8_t *dst_row = bgra_out + (size_t)oy * dst_w * 4u;
+
+        for (uint32_t ox = 0; ox < dst_w; ++ox) {
+            const uint32_t ux = mirror_x ? ((uint32_t)dst_w - 1u - ox) : ox;
+            const uint32_t rx_q8 = ((uint32_t)crop_x0 << 8) + ((ux * ((uint32_t)crop_w << 8)) / (uint32_t)dst_w);
+            const uint16_t rx = (uint16_t)(rx_q8 >> 8);
+            const uint32_t fx_q8 = rx_q8 & 0xffu;
+
+            uint16_t sx = rx, sy = ry;
+            uint32_t sfx = fx_q8, sfy = fy_q8;
+            if (rot == 90) {
+                sx = ry;
+                sy = (uint16_t)((eff_h - 1u) - (rx < eff_h ? rx : (uint16_t)(eff_h - 1u)));
+                sfx = fy_q8;
+                sfy = (256u - fx_q8) & 0xffu;
+            } else if (rot == 180) {
+                sx = (uint16_t)((eff_w - 1u) - (rx < eff_w ? rx : (uint16_t)(eff_w - 1u)));
+                sy = (uint16_t)((eff_h - 1u) - (ry < eff_h ? ry : (uint16_t)(eff_h - 1u)));
+                sfx = (256u - fx_q8) & 0xffu;
+                sfy = (256u - fy_q8) & 0xffu;
+            } else if (rot == 270) {
+                sx = (uint16_t)((eff_w - 1u) - (ry < eff_w ? ry : (uint16_t)(eff_w - 1u)));
+                sy = rx;
+                sfx = (256u - fy_q8) & 0xffu;
+                sfy = fx_q8;
+            }
+            uint16_t qx = sx;
+            uint16_t qy = sy;
+            if (qx + 2u > eff_w) { qx = (uint16_t)(eff_w - 2u); }
+            if (qy + 2u > eff_h) { qy = (uint16_t)(eff_h - 2u); }
+
+            int32_t rv = 0, gv = 0, bv = 0;
+            if (use_bilinear && qx + 2u < eff_w && qy + 2u < eff_h) {
+                uint16_t r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11;
+                zizhan_cam_read_window_rgb(raw10, src_stride, qx, qy, bayer_order, &r00, &g00, &b00);
+                zizhan_cam_read_window_rgb(raw10, src_stride, (uint16_t)(qx + 1u), qy, bayer_order, &r10, &g10, &b10);
+                zizhan_cam_read_window_rgb(raw10, src_stride, qx, (uint16_t)(qy + 1u), bayer_order, &r01, &g01, &b01);
+                zizhan_cam_read_window_rgb(raw10, src_stride, (uint16_t)(qx + 1u), (uint16_t)(qy + 1u), bayer_order, &r11, &g11, &b11);
+                const uint32_t wx0 = 256u - sfx;
+                const uint32_t wy0 = 256u - sfy;
+                const uint32_t r_top = (r00 * wx0 + r10 * sfx) >> 8;
+                const uint32_t r_bot = (r01 * wx0 + r11 * sfx) >> 8;
+                const uint32_t g_top = (g00 * wx0 + g10 * sfx) >> 8;
+                const uint32_t g_bot = (g01 * wx0 + g11 * sfx) >> 8;
+                const uint32_t b_top = (b00 * wx0 + b10 * sfx) >> 8;
+                const uint32_t b_bot = (b01 * wx0 + b11 * sfx) >> 8;
+                rv = (int32_t)((r_top * wy0 + r_bot * sfy + 128u) >> 8);
+                gv = (int32_t)((g_top * wy0 + g_bot * sfy + 128u) >> 8);
+                bv = (int32_t)((b_top * wy0 + b_bot * sfy + 128u) >> 8);
+            } else {
+                zizhan_cam_sample_filtered_rgb(raw10, eff_w, eff_h, src_stride, qx, qy,
+                                               bayer_order, spatial, &rv, &gv, &bv);
+            }
+
+            /* Black level subtraction -> radial LSC -> AWB */
+            rv -= black; if (rv < 0) { rv = 0; }
+            gv -= black; if (gv < 0) { gv = 0; }
+            bv -= black; if (bv < 0) { bv = 0; }
+
+            const int32_t dx = (int32_t)ox - half_w;
+            const uint32_t r2_q8 = (((uint32_t)(dx * dx) + dy2) << 8) / max_r2;
+            const uint32_t lsc_q8 = 256u + ((lsc_k * r2_q8) >> 8);
+            rv = (int32_t)(((uint32_t)rv * lsc_q8) >> 8);
+            gv = (int32_t)(((uint32_t)gv * lsc_q8) >> 8);
+            bv = (int32_t)(((uint32_t)bv * lsc_q8) >> 8);
+
+            int32_t rw = (int32_t)(((uint32_t)rv * awb_r_q8) >> 8);
+            int32_t gw = gv;
+            int32_t bw = (int32_t)(((uint32_t)bv * awb_b_q8) >> 8);
+
+            if (cor4 > 0) {
+                const int32_t y4 = rw + 2 * gw + bw;
+                if (y4 <= cor4) {
+                    rw = 0;
+                    gw = 0;
+                    bw = 0;
+                } else {
+                    const int32_t f_q8 = ((y4 - cor4) << 8) / y4;
+                    rw = (rw * f_q8) >> 8;
+                    gw = (gw * f_q8) >> 8;
+                    bw = (bw * f_q8) >> 8;
+                }
+            }
+
+            if (gw < 6) {
+                rw = gw + ((rw - gw) * gw) / 6;
+                bw = gw + ((bw - gw) * gw) / 6;
+            }
+
+            if (enable_ccm) {
+                const int32_t rc = (ccm[0] * rw + ccm[1] * gw + ccm[2] * bw + 128) >> 8;
+                const int32_t gc = (ccm[3] * rw + ccm[4] * gw + ccm[5] * bw + 128) >> 8;
+                const int32_t bc = (ccm[6] * rw + ccm[7] * gw + ccm[8] * bw + 128) >> 8;
+                rw = rc < 0 ? 0 : (rc > 4095 ? 4095 : rc);
+                gw = gc < 0 ? 0 : (gc > 4095 ? 4095 : gc);
+                bw = bc < 0 ? 0 : (bc > 4095 ? 4095 : bc);
+            }
+
+            const uint8_t r8 = zizhan_cam_tone_u8((uint32_t)(((uint64_t)(uint32_t)rw * dgain_q8) >> 8));
+            const uint8_t g8 = zizhan_cam_tone_u8((uint32_t)(((uint64_t)(uint32_t)gw * dgain_q8) >> 8));
+            const uint8_t b8 = zizhan_cam_tone_u8((uint32_t)(((uint64_t)(uint32_t)bw * dgain_q8) >> 8));
+
+            uint8_t *px = dst_row + (size_t)ox * 4u;
+            px[0] = b8;
+            px[1] = g8;
+            px[2] = r8;
+            px[3] = 255u;
+            luma_sum += (uint32_t)(r8 + 2u * g8 + b8) >> 2;
+        }
+    }
+    return (uint16_t)(luma_sum / ((uint32_t)dst_w * (uint32_t)dst_h));
+}
+
+/* Post-ISP YCbCr chroma-only 3x3 denoiser + ISO-gated luminance unsharp mask (integer-only, zero FPU).
+ * scratch_bgra must hold at least (w * h * 4) bytes (reuses heap scratch; zero kernel stack load).
+ * Smooths Cb/Cr chroma speckle noise heavily at high ISO while keeping 100% of Y edge sharpness,
+ * and applies gentle Y-only edge sharpening at low/medium ISO (< 4x gain). */
+static inline void zizhan_cam_postprocess_bgra(
+    uint8_t *bgra_io, uint8_t *scratch_bgra, uint16_t w, uint16_t h,
+    uint32_t stride, uint32_t analog_gain_q8)
+{
+    if (!bgra_io || !scratch_bgra || w < 3u || h < 3u || stride < (uint32_t)w * 4u) {
+        return;
+    }
+    for (uint16_t y = 0; y < h; ++y) {
+        memcpy(scratch_bgra + (size_t)y * w * 4u, bgra_io + (size_t)y * stride, (size_t)w * 4u);
+    }
+    const uint32_t gain = (analog_gain_q8 >= 256u) ? analog_gain_q8 : 256u;
+    /* Chroma blend weight in [128..240] out of 256: stronger chroma denoise as gain climbs */
+    uint32_t c_blend = 128u + ((gain - 256u) * 112u) / 2048u;
+    if (c_blend > 240u) { c_blend = 240u; }
+    /* Luminance unsharp strength in [0..6] out of 16: active only at low/medium ISO (< 4x) */
+    int32_t sharp_k = 0;
+    if (gain < 512u) {
+        sharp_k = 5;
+    } else if (gain < 1024u) {
+        sharp_k = 3;
+    }
+
+    const size_t row_bytes = (size_t)w * 4u;
+    for (uint16_t y = 1u; y + 1u < h; ++y) {
+        const uint8_t *r_prev = scratch_bgra + (size_t)(y - 1u) * row_bytes;
+        const uint8_t *r_curr = scratch_bgra + (size_t)y * row_bytes;
+        const uint8_t *r_next = scratch_bgra + (size_t)(y + 1u) * row_bytes;
+        uint8_t *dst_row = bgra_io + (size_t)y * stride;
+
+        for (uint16_t x = 1u; x + 1u < w; ++x) {
+            const size_t o0 = (size_t)(x - 1u) * 4u;
+            const size_t o1 = (size_t)x * 4u;
+            const size_t o2 = (size_t)(x + 1u) * 4u;
+            const uint8_t *c = r_curr + o1;
+            const int32_t cb0 = (int32_t)c[0];
+            const int32_t cg0 = (int32_t)c[1];
+            const int32_t cr0 = (int32_t)c[2];
+            const int32_t y_cur = (cr0 + 2 * cg0 + cb0) >> 2;
+
+            /* 3x3 average RGB for chroma smoothing & luminance blur */
+            const int32_t sb = (int32_t)r_prev[o0] + r_prev[o1] + r_prev[o2] +
+                               r_curr[o0] + cb0        + r_curr[o2] +
+                               r_next[o0] + r_next[o1] + r_next[o2];
+            const int32_t sg = (int32_t)r_prev[o0 + 1u] + r_prev[o1 + 1u] + r_prev[o2 + 1u] +
+                               r_curr[o0 + 1u] + cg0        + r_curr[o2 + 1u] +
+                               r_next[o0 + 1u] + r_next[o1 + 1u] + r_next[o2 + 1u];
+            const int32_t sr = (int32_t)r_prev[o0 + 2u] + r_prev[o1 + 2u] + r_prev[o2 + 2u] +
+                               r_curr[o0 + 2u] + cr0        + r_curr[o2 + 2u] +
+                               r_next[o0 + 2u] + r_next[o1 + 2u] + r_next[o2 + 2u];
+            const int32_t mb = (sb + 4) / 9;
+            const int32_t mg = (sg + 4) / 9;
+            const int32_t mr = (sr + 4) / 9;
+            const int32_t y_avg = (mr + 2 * mg + mb) >> 2;
+
+            /* Smooth chroma (R-Y, G-Y, B-Y) while preserving crisp Y */
+            int32_t y_out = y_cur;
+            if (sharp_k > 0) {
+                int32_t detail = y_cur - y_avg;
+                if (detail > 24) { detail = 24; }
+                if (detail < -24) { detail = -24; }
+                y_out = y_cur + ((detail * sharp_k) >> 4);
+                if (y_out < 0) { y_out = 0; }
+                if (y_out > 255) { y_out = 255; }
+            }
+            const int32_t keep_w = 256 - (int32_t)c_blend;
+            const int32_t dr = ((cr0 - y_cur) * keep_w + (mr - y_avg) * (int32_t)c_blend) >> 8;
+            const int32_t dg = ((cg0 - y_cur) * keep_w + (mg - y_avg) * (int32_t)c_blend) >> 8;
+            const int32_t db = ((cb0 - y_cur) * keep_w + (mb - y_avg) * (int32_t)c_blend) >> 8;
+
+            int32_t ro = y_out + dr;
+            int32_t go = y_out + dg;
+            int32_t bo = y_out + db;
+            if (ro < 0) { ro = 0; } else if (ro > 255) { ro = 255; }
+            if (go < 0) { go = 0; } else if (go > 255) { go = 255; }
+            if (bo < 0) { bo = 0; } else if (bo > 255) { bo = 255; }
+
+            uint8_t *d = dst_row + o1;
+            d[0] = (uint8_t)bo;
+            d[1] = (uint8_t)go;
+            d[2] = (uint8_t)ro;
+            d[3] = 255u;
+        }
+    }
 }
 
 /* Motion-adaptive temporal IIR denoiser on BGRA8888 frames:

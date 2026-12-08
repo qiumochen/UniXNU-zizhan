@@ -755,29 +755,45 @@ static void handle_http_client(int cfd) {
 
 static void *http_server_thread(void *unused) {
     (void)unused;
-    int sfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sfd < 0) {
-        return NULL;
-    }
-    int flags = fcntl(sfd, F_GETFD);
-    if (flags >= 0) {
-        (void)fcntl(sfd, F_SETFD, flags | FD_CLOEXEC);
-    }
-    int yes = 1;
-    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(8088);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(sfd, 8) != 0) {
-        close(sfd);
-        return NULL;
-    }
-    fprintf(stderr, "ZIZHAN_IPA_INSTALLER: v2 HTTP streaming upload server listening on 0.0.0.0:8088 (max=12GiB)\n");
+    /* Re-bind loop: iOS runningboardd background suspension defuncts open listening sockets
+     * (necp/so_defunct -> accept() fails with EBADF/EINVAL/ENOTCONN). Re-creating the socket
+     * after foreground resume keeps :8088 reachable across app switches. */
     for (;;) {
-        int cfd = accept(sfd, NULL, NULL);
-        if (cfd >= 0) {
-            handle_http_client(cfd);
+        int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (sfd < 0) {
+            usleep(500000);
+            continue;
+        }
+        int flags = fcntl(sfd, F_GETFD);
+        if (flags >= 0) {
+            (void)fcntl(sfd, F_SETFD, flags | FD_CLOEXEC);
+        }
+        int yes = 1;
+        setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(8088);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(sfd, 8) != 0) {
+            close(sfd);
+            usleep(1000000);
+            continue;
+        }
+        fprintf(stderr, "ZIZHAN_IPA_INSTALLER: v2 HTTP streaming upload server listening on 0.0.0.0:8088 (max=12GiB)\n");
+        fflush(stderr);
+        for (;;) {
+            int cfd = accept(sfd, NULL, NULL);
+            if (cfd >= 0) {
+                handle_http_client(cfd);
+            } else {
+                int err = errno;
+                if (err == EINTR) {
+                    continue;
+                }
+                close(sfd);
+                usleep(500000);
+                break;
+            }
         }
     }
 }

@@ -853,6 +853,10 @@ static inline void zizhan_vfe0_wm24_start(const ZizhanCamCcOps *vfe, uint32_t ds
         cfg0 = 0x0000ffffu;
         cfg2 = 0x0000ffffu;
         cfg_en = (1u << 16) | 1u;
+    } else if (wm_mode == 4) {
+        cfg0 = ((uint32_t)height << 16) | (uint32_t)stride;
+        cfg2 = 0u;
+        cfg_en = (1u << 16) | 1u;
     }
     vfe->write(vfe->context, 0x260cu, cfg0);        /* VFE_BUS_IMAGE_CFG0 */
     vfe->write(vfe->context, 0x2610u, 0u);          /* VFE_BUS_IMAGE_CFG1 */

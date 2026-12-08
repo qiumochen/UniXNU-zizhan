@@ -1277,6 +1277,10 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   }
 
   rt->smmuInstalled = true;
+  if (isProbe5) {
+    IOLog("ZIZHAN_VPU_PROBE5: STEP smmu_ok bank=%u ranges=%lu tbl_pages=%zu\n",
+          rt->smmuBank, static_cast<unsigned long>(rangeCount), rt->smmuBuilt.table_pages);
+  }
   zizhan_vpu_wc_zero(reinterpret_cast<volatile uint8_t *>(rt->queueBuf.va), ucRegionBytes);
   *ucVaOut = reinterpret_cast<volatile uint8_t *>(rt->queueBuf.va);
   *sfrVaOut = reinterpret_cast<volatile uint32_t *>(rt->queueBuf.va + ZIZHAN_IRIS_SFR_OFFSET);
@@ -1438,6 +1442,9 @@ static int opRunDecodeSession(void *ctx, volatile uint8_t *ucVa,
   dreq.pause_context = rt;
   if (rt->p3->probeMode == 5u && rt->p3->p5 != nullptr) {
     Probe5EncCtx *p5 = rt->p3->p5;
+    IOLog("ZIZHAN_VPU_PROBE5: STEP session_enter enc_va=0x%llx enc_len=0x%zx\n",
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p5->encBuf.va)),
+          p5->encBuf.len);
     ZizhanVpuEncodeRequest ereq{};
     ereq.layout = &p5->layout;
     ereq.enc_backing_va = reinterpret_cast<volatile uint8_t *>(p5->encBuf.va);
@@ -1461,6 +1468,9 @@ static int opRunDecodeSession(void *ctx, volatile uint8_t *ucVa,
     ereq.out_bitstream_cap = sizeof(p5->bsOut);
     const int erc = zizhan_vpu_encode_probe5_run(
         &ereq, ucVa, ioHeaderId, ioPacketId, &p5->wireScratch, &p5->encState);
+    IOLog("ZIZHAN_VPU_PROBE5: STEP enc_done rc=%d st=%u err=0x%x bs=%u ebd=%d fbd=%d\n",
+          erc, p5->encState.fail_stage, p5->encState.first_error_code,
+          p5->encState.bs_bytes, p5->encState.ebd_received, p5->encState.fbd_received);
     if (erc != ZIZHAN_VPU_ENC_OK) {
       return erc;
     }

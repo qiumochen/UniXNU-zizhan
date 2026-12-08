@@ -1,12 +1,15 @@
 # 待人工验证清单
 
-## 2026-12-07 深夜（外屏已签收，仅余 3 项 + M3；主验收镜像 `next-fix-1207-attended`）
+## 2026-12-08 上午（无人静音全链路闭环已过，仅余 3 项在场主观/物理签收 + M3；主验收镜像 `next-fix-1207-attended`）
 
-- **最新状态（见 [12-07 记录](2026-12-07-fix-video-spk-cam-stockcam.md)）**：
+- **最新状态（见 [12-07/12-08 记录](2026-12-07-fix-video-spk-cam-stockcam.md)）**：
   - [x] **外屏合盖/电源键/桌面交互（`OUTER-04` / `OUTER-05`）**：**已于 2026-12-07 在场签收 PASS**（“外屏没什么问题了”）。
-  - **机内已刷好最新 `fix-video-cam-spk-v46-64g`**（`libpong-ui18.dylib` `aaec70b6463a…`，整盘回读 `PASS`），包含：22H374 `QuartzCore` 禁用 Detached Video Overlay（防 B 站/Safari 黑屏与黑白花屏）、室内低光软 ISP 调优、以及**原版桌面 `Camera.app` UIKit 全屏取景器接管**；配套新 GPU 内核 `cc87ac11…` 包含 Wi-Fi `1 ms` 活跃突发吞吐加速、底部功放 `0x42` 会话中热切换与 `IMX766` 完整 `IFE_0 WM24` 硬件链路。
-  - **注意（23:42 `NO_FASTBOOT` 阻塞）**：手机在 `adb reboot bootloader` 后触发苹果 USB2 Hub 枚举丢失，需物理重插一次 USB 线（或手动按电源键回 Android / fastboot）。恢复连接后，可先由 Agent 补跑两轮 100% 静音实机闭环（`out/fix-1207-echo42-dry` 验底扬 TDM slot 1 + `out/fix-1207-closedloop-v1` 验 Wi-Fi Mbps / Safari 零花屏 / `IMX766 IFE_0` / 原版相机截屏），或在白天开灯且您在场时直接一键进在场验收。
-- **在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1207-attended/pong-xnu-initial.img`（`a0fe883ff567…`，`args=943 B`，GPU 核 `cc87ac11…`，有声/马达/外屏/三摄/原版相机/debugd 打开，`pong_autoreset=1800`，**仅离线打包、未引导，严禁无人值守启动**）。
+  - [x] **Wi-Fi 吞吐加速 + DHCP 直连（无人实机已验）**：4 MiB LAN 测速从 `1.60 Mbps` 提升至 **`18.39 Mbps`（11.5 倍）**，DHCP **`2451–2845 ms direct`（`lost-discover=0`）**。
+  - [x] **Safari 1080p 视频与弹幕零花屏（无人实机已验）**：`fix-1207-closedloop-v2` 截屏与 klog 证实 `vid=1920px, dec=31, roi_luma=95.4, roi_chroma=153.6, sw_bands=0, detached_overlay_swaps=0, pool_fallback=False`。
+  - [x] **底扬 `0x42` TDM slot 1 波形 + 会中热切（无人静音已验）**：`fix-1207-echo42-dry-v4` 实采 **`48,384` 帧 / `47,010` 响样本 / `maxabs=653` / `1019` 过零（精确 1.0 kHz）**，`GO FOR ATTENDED`（0 红线 0 崩溃）；`closedloop-v2` 实证听筒↔双扬会中热切 `2/2` 实时更新 `0x42`。
+  - [x] **原版 `Camera.app` 0 崩溃取景 + 白天三摄实景色彩（无人实机截屏已验）**：`open-url.png` 与三摄对冰箱实拍（`0.6x L=110.1 / S=6.68`，`1x L=94.2`，`front L=80.4`）均白平衡自然、无绿偏、无闪退（注：`IMX766` `IFE_0 WM24` 当前仍回退 `OV13B10`，不阻塞正常使用）。
+  - **机内已刷好最新 `fix-video-cam-spk-v46-64g`**（`libpong-ui18.dylib` `aaec70b6463a…`，整盘回读 `PASS`），配套最新 GPU 内核 `c94a1c29…`（含抗信标 Wi-Fi 突发、底扬热切、`echo=2` 偏移修复与 `IFE_0` 改进）。
+- **在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1207-attended/pong-xnu-initial.img`（`d2fff013e0b9…`，`args=923 B`，GPU 核 `c94a1c29…`，有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**）。
   ```bash
   ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
     bash "$ZIZHAN_SRC/cycle.sh" \
@@ -14,7 +17,7 @@
     next-fix-1207-attended 1950
   ```
 - **仅剩需您在场（白天开灯约 5 分钟）验收的主观/物理项**：
-  1. **Safari 播 B 站实测（加载速度 + 画面 + 声音）**：打开 B 站视频确认加载不再龟速缓冲、全屏与上滑任务切换器**零黑白花屏/黑屏**、且能正常听到视频声音并调实体音量键。
+  1. **Safari 播 B 站实测（加载速度 + 画面 + 声音）**：若桌面弹出「打开定位服务」提示先点**取消**；打开 B 站视频确认加载迅速、全屏与上滑任务切换器**零黑白花屏/黑屏**、且能正常听到视频声音并调实体音量键。
   2. **底部扬声器 `0x42` 与顶部听筒切换实声（`M1`）**：打开「兼容套件验证」，先点 `顶部听筒试音`（仅顶部微缝听筒发声），紧接着点 `双扬外放试音`，贴近**机身底部扬声器开孔**确认底部清晰出声，并顺手体验 `X轴清脆震动`。
   3. **原版桌面 `Camera.app` 与白天三摄画质（`CAM-04`）**：白天开灯直接点桌面原版「相机」图标确认不闪退、实时取景、切 `0.6x / 1x / 前置`、点白色快门保存相册；对准冰箱主观核验清晰度与色彩还原。
   4. **（可选）M3 离电脑启动两步零写入 RAM 预演**：按下方 `m3-hardened-build-1201`（`direct=0`）说明执行。

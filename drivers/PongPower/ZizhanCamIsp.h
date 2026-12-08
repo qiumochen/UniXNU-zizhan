@@ -494,6 +494,37 @@ static inline void zizhan_csid_lite_start_rdi0_ex(const ZizhanCamCcOps *csid, ui
     zizhan_csid_lite_start_rdi0_vc(csid, csiphy_id, lanes, lane_assign, use_tpg, is_cphy, 0u);
 }
 
+/* Full CSID_0 (0x0acb7000, qcom,csid680_110) RDI0 stream configuration matching mainline camss-csid-680.c:
+ * unlike CSID-lite, omit undocumented CFG0 bits 6/8 and CFG1 bit 10, resume RDI0, then issue RUP|AUP. */
+static inline void zizhan_csid0_start_rdi0_vc(const ZizhanCamCcOps *csid, uint8_t csiphy_id,
+                                              uint8_t lanes, uint16_t lane_assign, int is_cphy, uint8_t vc) {
+    if (!csid || !csid->read || !csid->write) {
+        return;
+    }
+    const uint8_t ln = (lanes >= 1u && lanes <= 4u) ? lanes : (is_cphy ? 3u : 4u);
+    csid->write(csid->context, 0x544u, 0u);         /* FRM_DROP_PERIOD(0) */
+    const uint32_t rdi_cfg0 = (ZIZHAN_CAM_DEC_PAYLOAD << 12) |
+                              (ZIZHAN_CAM_DT_RAW10 << 16) |
+                              ((uint32_t)(vc & 0x1fu) << 22);
+    csid->write(csid->context, 0x500u, rdi_cfg0);
+    /* RDI_CFG1: TIMESTAMP_STB_FRAME | BYTE_CNTR | TIMESTAMP | DROP_H/V | CROP_H/V | PACKING_MIPI */
+    csid->write(csid->context, 0x510u, (1u << 0) | (1u << 2) | (1u << 4) | (0xfu << 5) | (1u << 15));
+    csid->write(csid->context, 0x54cu, 0u);         /* IRQ_SUBSAMPLE_PERIOD */
+    csid->write(csid->context, 0x548u, 1u);         /* IRQ_SUBSAMPLE_PATTERN */
+    csid->write(csid->context, 0x504u, 0u);         /* HALT_AT_FRAME_BOUNDARY */
+    csid->write(csid->context, 0x500u, rdi_cfg0 | 0x80000000u);
+
+    uint32_t rx0 = ((uint32_t)(ln - 1u)) | ((uint32_t)lane_assign << 4) |
+                   ((uint32_t)(csiphy_id + 1u) << 20);
+    if (is_cphy) {
+        rx0 |= (1u << 24);                          /* CSI2_RX_CFG0_PHY_TYPE_SEL = 1 (C-PHY) */
+    }
+    csid->write(csid->context, 0x200u, rx0);        /* CSI2_RX_CFG0 */
+    csid->write(csid->context, 0x204u, (vc > 3u) ? 5u : 1u); /* ECC_EN | optional VC_MODE */
+    csid->write(csid->context, 0x504u, 1u);         /* RESUME_AT_FRAME_BOUNDARY */
+    csid->write(csid->context, 0x018u, (1u << 4) | (1u << 20)); /* RDI0 RUP | AUP */
+}
+
 /* F-05: CSID-680 CSI2 RX diagnostics (cam_ife_csid680.h csi2 reg info / ver2 rx irq table):
  * +0x9c/+0xa0/+0xa4 RX IRQ status/mask/clear, +0x210 CAP_UNMAP_LONG_PKT_HDR_0 (WC[15:0],
  * DT[21:16], VC[26:22]), +0x240 total packets, +0x248 total CRC errors. RX IRQ bits:
@@ -781,39 +812,45 @@ static inline void zizhan_vfe_lite_wm0_stop(const ZizhanCamCcOps *vfe) {
 }
 
 /* Full VFE_0 / IFE_0 (0x0ac62000, Titan 680 v1.1 qcom,vfe680_110) RDI0 write master (WM24 at +0x2600,
- * BUS_WR common base +0x0c00, COMP_GRP_14 = BIT(14) at +0x0c28, zero UBWC). */
+ * BUS_WR common base +0x0c00, COMP_GRP_14 = BIT(14) at +0x0c28, zero UBWC).
+ * wm_mode:
+ *   0 = camss-vfe-680 2D mode (CFG0=(h<<16)|(stride>>4), CFG=1, 32-bit direct addr)
+ *   1 = bus_ver3 1D MIPI RAW mode (CFG0=0xffff, CFG=(1<<16)|1, 32-bit direct addr + stride)
+ *   2 = 2D byte-width mode (CFG0=(h<<16)|stride, CFG=1, 32-bit direct addr)
+ * Matches camss-vfe.c order: configure WM -> enable CFG (0x2600) -> write IMAGE_ADDR (0x2604). */
 static inline void zizhan_vfe0_wm24_start(const ZizhanCamCcOps *vfe, uint32_t dst_iova,
-                                          uint16_t height, uint16_t stride, int addr_shifted) {
+                                          uint16_t height, uint16_t stride, int wm_mode) {
     if (!vfe || !vfe->write) { return; }
     const uint32_t frame_bytes = (uint32_t)stride * (uint32_t)height;
-    vfe->write(vfe->context, 0x0c08u, 0xffffffffu); /* BUS_WM_CGC_OVERRIDE */
     vfe->write(vfe->context, 0x0034u, 0u);          /* TOP_IRQ0_MASK (polled) */
     vfe->write(vfe->context, 0x0038u, 0u);          /* TOP_IRQ1_MASK (polled) */
     vfe->write(vfe->context, 0x0c18u, 0xffffffffu); /* BUS_IRQ0_MASK (polled status) */
+    vfe->write(vfe->context, 0x0c1cu, 0u);          /* BUS_IRQ1_MASK */
     vfe->write(vfe->context, 0x0c20u, 0xffffffffu); /* BUS_IRQ0_CLEAR */
     vfe->write(vfe->context, 0x0c30u, 1u);          /* BUS_IRQ_GLOBAL_CLEAR */
 
-    if (addr_shifted) {
-        vfe->write(vfe->context, 0x2604u, dst_iova >> 8);
-        vfe->write(vfe->context, 0x2608u, frame_bytes >> 8);
-        vfe->write(vfe->context, 0x260cu, 0x0000ffffu);
-        vfe->write(vfe->context, 0x2610u, 0u);
-        vfe->write(vfe->context, 0x2614u, 0x0000ffffu);
-    } else {
-        vfe->write(vfe->context, 0x2604u, dst_iova);
-        vfe->write(vfe->context, 0x2608u, frame_bytes);
-        vfe->write(vfe->context, 0x260cu, ((uint32_t)height << 16) | ((uint32_t)stride >> 4));
-        vfe->write(vfe->context, 0x2610u, 0u);
-        vfe->write(vfe->context, 0x2614u, stride);
+    uint32_t cfg0 = ((uint32_t)height << 16) | ((uint32_t)stride >> 4);
+    uint32_t cfg_en = 1u;
+    if (wm_mode == 1) {
+        cfg0 = 0x0000ffffu;                         /* WM_IMAGE_CFG_0_DEFAULT_WIDTH (1D MIPI RAW) */
+        cfg_en = (1u << 16) | 1u;                   /* MODE_MIPI_RAW | EN */
+    } else if (wm_mode == 2) {
+        cfg0 = ((uint32_t)height << 16) | (uint32_t)stride;
+        cfg_en = 1u;
     }
+    vfe->write(vfe->context, 0x260cu, cfg0);        /* VFE_BUS_IMAGE_CFG0 */
+    vfe->write(vfe->context, 0x2610u, 0u);          /* VFE_BUS_IMAGE_CFG1 */
+    vfe->write(vfe->context, 0x2614u, stride);      /* VFE_BUS_IMAGE_CFG2 */
     vfe->write(vfe->context, 0x2618u, 0u);          /* PACKER_CFG: raw MIPI pass-through */
+    vfe->write(vfe->context, 0x2608u, frame_bytes); /* VFE_BUS_FRAME_INCR */
     vfe->write(vfe->context, 0x2660u, 1u);          /* MMU_PREFETCH_CFG_EN */
     vfe->write(vfe->context, 0x2664u, 0xffffffffu); /* MMU_PREFETCH_MAX_OFFSET */
-    vfe->write(vfe->context, 0x2638u, 0u);          /* FRAMEDROP_PERIOD */
     vfe->write(vfe->context, 0x263cu, 1u);          /* FRAMEDROP_PATTERN */
-    vfe->write(vfe->context, 0x2630u, 0u);          /* IRQ_SUBSAMPLE_PERIOD */
+    vfe->write(vfe->context, 0x2638u, 0u);          /* FRAMEDROP_PERIOD */
     vfe->write(vfe->context, 0x2634u, 1u);          /* IRQ_SUBSAMPLE_PATTERN */
-    vfe->write(vfe->context, 0x2600u, addr_shifted ? ((1u << 16) | 1u) : 1u);
+    vfe->write(vfe->context, 0x2630u, 0u);          /* IRQ_SUBSAMPLE_PERIOD */
+    vfe->write(vfe->context, 0x2600u, cfg_en);      /* Enable WM24 BEFORE queuing IMAGE_ADDR */
+    vfe->write(vfe->context, 0x2604u, dst_iova);    /* VFE_BUS_IMAGE_ADDR (latched on CSID RUP|AUP) */
 }
 
 static inline void zizhan_vfe0_wm24_stop(const ZizhanCamCcOps *vfe) {

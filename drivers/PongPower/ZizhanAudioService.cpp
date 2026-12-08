@@ -57,7 +57,8 @@ void selftest(void *,wait_result_t){
  /* zizhan_amp_lvl=1 also plays both channels in phase (R=-L made the two speakers push against each other). */
  {unsigned lvl=0;gSelftestInPhase=PE_parse_boot_argn("zizhan_amp_lvl",&lvl,sizeof lvl)&&lvl==1;}
  IOLog("ZIZHAN_AUDIO_SELFTEST: amp=%d in_phase=%d\n",int(gSelftestAmp),gSelftestInPhase?1:0);
- IOSleep(30000);auto c=control();auto ring=gRing?static_cast<int16_t *>(gRing->getBytesNoCopy()):nullptr;
+ unsigned echoMode=0;(void)PE_parse_boot_argn("zizhan_audio_echo",&echoMode,sizeof echoMode);
+ IOSleep((echoMode==1u||echoMode==2u)?14000:30000);auto c=control();auto ring=gRing?static_cast<int16_t *>(gRing->getBytesNoCopy()):nullptr;
  unsigned produced=0,waited=0;const int started=c&&ring&&zizhan_handoff_request_start(&gHandoff);
  IOLog("ZIZHAN_AUDIO_SELFTEST: start accepted=%d owner=%u\n",started,gHandoff.owner);
  if(started){

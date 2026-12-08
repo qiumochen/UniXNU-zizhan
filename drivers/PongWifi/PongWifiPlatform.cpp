@@ -737,8 +737,13 @@ void worker(void *,wait_result_t) {
     pong11_lx_irq_raise_all();
    }
    int busy=nw_wifi_step();progress(3);nw_wifi_status st={};nw_wifi_status_get(&st);progress(4);
-   if(busy || nw_wifi_stats.frames!=gWifiLastFrames) {
+   const uint32_t frameDelta=nw_wifi_stats.frames-gWifiLastFrames;
+   if(frameDelta!=0u) {
     gWifiLastFrames=nw_wifi_stats.frames;
+   }
+   /* Only arm active burst on actual busy work or multi-frame RX bursts (>=4 frames),
+    * not on periodic 100 ms AP beacons so idle ASPM L1 and DHCP stay undisturbed. */
+   if(busy || frameDelta>=4u) {
     __atomic_store_n(&gWifiLastActivityMs,now(),__ATOMIC_RELEASE);
    }
    if(!net&&st.channels&&st.state!=NW_STA_OFF&&nw_wifi_stats.stage>=4&&!nw_wifi_stats.last_err){bool valid=false;for(unsigned i=0;i<6;i++) {valid|=st.mac[i]!=0;}if(valid&&!(st.mac[0]&1)){initDeadline=0;net=true;

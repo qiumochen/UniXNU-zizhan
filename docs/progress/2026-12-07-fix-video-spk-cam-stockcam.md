@@ -41,8 +41,40 @@
     2. 静音全闭环包 `out/fix-1207-closedloop-v1/pong-xnu-initial.img`（`7df387a07ce8…`，`args=942 B`，`dry=1`，`zizhan_debugd=1`）
     3. **在场验收包 `out/next-fix-1207-attended/pong-xnu-initial.img`**（`a0fe883ff567…`，`args=943 B`，`pong_autoreset=1800`，`zizhan_audio_attended=1 zizhan_user_present=1 zizhan_amp_lvl=1 zizhan_haptics_dry=0 zizhan_debugd=1`，**仅离线打包、未引导**）
 
-## 待下次手机重连后的单命令闭环
+## 2026-12-08 白天无人值守全链路实机闭环（100% 静音，4 轮二次修复与硬件铁证）
 
-手机物理重插/手动回 Android 或 fastboot 后：
-1. 先跑两轮 100% 静音实机闭环（验证 `0x42` TDM slot 1 回环、Wi-Fi 4 MiB 吞吐 `Mbps`、Safari 1080p+弹幕零花屏/零 detached swaps、`IMX766 IFE_0 WM24` 抓帧、原版 `Camera.app` 截屏与 `MobileSafari` 3 次冷启稳定性）。
-2. 白天开灯且用户在场时，一键引导 `out/next-fix-1207-attended/pong-xnu-initial.img` 验收：B 站实播、底部扬声器实声、原版 `Camera.app` + 三摄对冰箱清晰度/色彩主观签收。
+继 12-07 23:42 触发 `NO_FASTBOOT` 后，系统日志证实 Xiaomi MIX Fold 2 ABL 在空闲 fastboot 约 20 分钟后会自动回退原厂 Android（零人工重插）。本轮围绕首轮实机暴露出的 4 个细节完成二次定点修复、双配置重编与全套 100% 静音（`zizhan_pulse_dry=1 zizhan_haptics_dry=1`）真机实测：
+
+### 二次定点修复（基线 `1b71effd4930` 之上）
+1. **Wi-Fi 活跃突发抗信标干扰**（`drivers/PongWifi/{PongWifiMsi.h,PongWifiPlatform.cpp}`）：首轮实测暴露 `frames != lastFrames` 会被 100 ms AP 信标常驻触发导致 3 轮 DHCP `17–24 s lost-discover`。改为仅在 `busy != 0`、单次多帧突发（`frameDelta >= 4`）或 `pong_wifi_wake()` TX 时进入 `120 ms` 窗口，周期调优为 `2 ms / 2 ms`（500 Hz），兼顾高吞吐、首租直连与空闲 ASPM L1 省电。
+2. **底扬 `0x42` TDM slot 1 静音回环捕获闭环**（`drivers/PongPower/{ZizhanAudioPrm.cpp,ZizhanAudioService.cpp}`）：
+   - `ZizhanAudioPrm.cpp:1052` 补齐 `echo == 2` 开启 TDM TX 捕获图；`ZizhanAudioPrm.cpp:464` 修正 `AR_OP_READ_DONE` V2 把 `+20` 处微秒时间戳误当 `offset` 导致丢弃全部回环包的旧 Bug（改为 `offset=0` 对齐 `cap_handle`）。
+   - `ZizhanAudioService.cpp:60` 在 `zizhan_audio_echo=1/2` 诊断轮把 `selftest` 启动延时从 `30 s` 提前至 `14 s`，避开系统启动音提前抢占/释放 `gHandoff`。
+3. **`IMX766` `IFE_0 WM24` 写序与 `CSID_0` 对齐**（`drivers/PongPower/{ZizhanCamIsp.h,ZizhanCamStream.h}`、`tools/zizhan/tests/cam-isp.c`）：新增专用于全功能 `CSID_0` 的 `zizhan_csid0_start_rdi0_vc()`（按主线 `camss-csid-680.c` 去除 `0x500` 位 6/8 与 `0x510` 位 10），`zizhan_vfe0_wm24_start()` 改为先置 `0x2600` 使能再写 `0x2604` 并在 `CSID_0` resume 后补发 `RUP|AUP`，支持 3 种非移位 32-bit IOVA 模式（`mode=1` 1D MIPI RAW / `mode=0` 2D words / `mode=2` 2D bytes）并扩展 `IFE0_DIAG` 硬件版本与阴影寄存器回读。
+4. **无人准入闸门 4 项基建修复**（`tools/zizhan/mac/zizhan-pre-attended-smoke.py`、`tools/zizhan/tests/zizhan-pre-attended-smoke.py`）：
+   - 新增 `SmokeHttpClient.set_host()`，修复 `_scan_lan_debugd` 发现新 IP 后未刷新 `self.base` 的 Bug；
+   - `send_input` 对唤醒过渡期瞬态 `HTTP 409` 增加有界 3 次重试（`0.5 s` 退避）；
+   - `--open-url` 后自动保存 `{label}-open-url.png` 供原版 `Camera.app` 视觉检验；
+   - `safari_video_soak` 在 `7 s` 未收到 HTML 时自动重试一次 `open_url`（抵御偶发 `MobileSafari` 后台唤醒 `SIGSEGV`），并在打开前点按系统定位服务弹窗「取消」位置以免阻塞前台焦点。
+
+### 双配置编译、主机全套回归与真机实证（2026-12-08 10:05–11:12 CST）
+- **双配置内核编译（隔离 APFS 克隆树，`JOBS=4`）**：`PASS`
+  - CI `pong_ipados18_ci_defconfig`：`409ddfa3b09d52220b26ab3f7b93d4e90769dd78a6d0b38e6c6688fdd4aae02d`
+  - GPU `zizhan_ipados18_gpu_defconfig`：`c94a1c293765391308eeeb5003b89590a4014a9251445beba118df9342f4ac8f`
+- **5/5 主机回归套件**：`zizhan-pre-attended-smoke.py`（**9/9**）、`check-infra-app-host.py`、`check-wifi-host.py`、`check-display-host.py`、`check-daily-use-host.py` **全部 PASS**。
+- **静音 Round 1c/1d（`fix-1207-echo42-dry-v3` & `v4`，100% 静音 `dry=1`）**：
+  - 统一门禁 **`GO FOR ATTENDED`**（**`0/12` 红线、`0` 崩溃**），Wi-Fi DHCP 全面恢复 **`2451 ms direct (lost-discover=0)`**（`v3`）/ `2458 ms`（`v4`）。
+  - **底扬 `0x42` TDM slot 1 硬件波形铁证（`v4`）**：`ZIZHAN_AUDIO_ECHO: capture reads=25 read_dones=24 status=0 bytes=193536 frames=48384 loud=47010/0/0/0 maxabs=653/1/0/0 nonzero=48057/23047/0/0 toggles0=1019`（`1019 / 2 / 0.504 s ≈ 1.01 kHz`，精确命中 `amp=512` 1 kHz 测试波，`0x42` 寄存器 `2018=3300 4800=10001 4820=401 4c00=32 6000=a67c 6c04=b3`）。
+- **静音 Round 2b（`fix-1207-closedloop-v2`，100% 静音 `dry=1`，`2,030,736 B` 实时 klog + 全套 PNG）**：
+  - **门禁与稳定性**：`klog-doctor PASS`（**`0/12` 红线、`0` 崩溃**）、Wi-Fi DHCP **`2845 ms direct (lost-discover=0)`**、`sleep_wake_1` / `race_wake_1` / `race_wake_2` / `unlock_and_brightness (3x)` / `compositor_alive`（`zc 680 -> 6857`）/ `no_springboard_respawn (0 -> 0)` **全过**。
+  - **Wi-Fi 4 MiB 吞吐**：**`18.39 Mbps`（`1825 ms`）**，较修复前 `1.60 Mbps`（`20971 ms`）提升 **11.5 倍**，峰值 `1757 frames/s`。
+  - **Safari 1080p 视频 + 弹幕 + 零花屏**：实机截屏验证全彩 1080p 彩条与中文弹幕叠加清晰锐利（`vid=1920px, dec=31, roi_luma=95.4, roi_chroma=153.6, sw_bands=0, black=0/4`），`safari_klog_evidence PASS`（`webkit_audio_hook=True, startio_ok=True, pool_fallback=False, detached_overlay_swaps=0`），Iris2 VPU 硬件激活（`ZIZHAN_VPU_SERVICE: PM_ACTIVE`）+ `120 fps` 零超时合成。唯一导致 `safari_video_soak` `video_dt_s=0.0` 的原因已由截屏直接抓证：桌面启动时弹出系统「打开定位服务以允许地图确定位置」模态框遮挡前台焦点导致 `<video>` 暂停在 `00:00:00.000`（已向 `zizhan-pre-attended-smoke.py` 补入「取消」点按逻辑；后续 `v3` 重跑在 `11:14` 遇 `NO_FASTBOOT` 停手，待约 `11:34` ABL 自动回安卓）。
+  - **底扬 `0x42` 会中热切换**：`compat_audio_klog_evidence PASS`（`earpiece_aq0=True, speaker_aq0=True, mid_session_hot_switches=2`，实证 `1->0` 与 `0->1` 实时写入 `0x42 0x2018/0x4c00/0x6000/0x6c04`）。
+  - **原版 `Camera.app` + 白天三摄实景画质**：`open-url.png` 视觉确认原版 `com.apple.camera` 零崩溃弹出完整 UIKit 全屏取景器（`0.6x / 1x / 前置 / AF / 快门`）；三摄对真实冰箱实拍（`0.6x L=110.1 S=6.68 RGB=112.0/110.8/104.9`、`1x L=94.2 RGB=97.4/94.3/88.0`、`front L=80.4 RGB=83.6/81.0/71.2`）白平衡中性、红花磁贴与文字清晰、无绿偏。
+  - **`IMX766` 原生 `IFE_0 WM24` 诚实边界**：干净 `CSID_0` 与写序调整后 `IMAGE_SIZE_VIOLATION` 已全清（`szv=0x0`），`VFE_0`（`ver=0x30000000, bus_ver=0x20020000`）收到 RDI0 SOF+EOF（`top1=0x300`），但 `WM24` 仍停在 `wm_img=0x9f540000 -> wm24_addr=0x0`、`viol=BIT(24)`，按设计 `<450 ms` 无损回退 `OV13B10`（`imx766_native=False`，不卡死、不闪退）。
+- **最新离线在场验收镜像（已更新至 GPU 核 `c94a1c29…`，仅离线打包、未引导）**：
+  - `out/next-fix-1207-attended/pong-xnu-initial.img`（`d2fff013e0b9…`，`args=923 B`，`zizhan_audio_attended=1 zizhan_user_present=1 zizhan_amp_lvl=1 zizhan_haptics_dry=0 zizhan_debugd=1`）。
+
+## 待用户在场 5 分钟主观签收
+
+手机约 `11:34` 自动回原厂 Android 后，白天开灯且您在场时，一键引导 `out/next-fix-1207-attended/pong-xnu-initial.img` 验收：B 站实播流畅度/无花屏/有声、底扬 `0x42` 贴孔实声与听筒切换、原版 `Camera.app` 交互与三摄主观画质。

@@ -174,8 +174,23 @@ int main(void) {
         assert(vfe0.regs[0x2604u / 4] == 0x9f540000u && vfe0.regs[0x2608u / 4] == 3932160u);
         assert(vfe0.regs[0x260cu / 4] == ((1536u << 16) | (2560u >> 4)) && vfe0.regs[0x2614u / 4] == 2560u);
         assert(vfe0.regs[0x2600u / 4] == 1u);
+        zizhan_vfe0_wm24_start(&vfe0_ops, 0x9f540000u, 1536u, 2560u, 1);
+        assert(vfe0.regs[0x2604u / 4] == 0x9f540000u && vfe0.regs[0x2608u / 4] == 3932160u);
+        assert(vfe0.regs[0x260cu / 4] == 0x0000ffffu && vfe0.regs[0x2614u / 4] == 2560u);
+        assert(vfe0.regs[0x2600u / 4] == ((1u << 16) | 1u));
+        zizhan_vfe0_wm24_start(&vfe0_ops, 0x9f540000u, 1536u, 2560u, 2);
+        assert(vfe0.regs[0x2604u / 4] == 0x9f540000u && vfe0.regs[0x260cu / 4] == ((1536u << 16) | 2560u));
+        assert(vfe0.regs[0x2600u / 4] == 1u);
         zizhan_vfe0_wm24_stop(&vfe0_ops);
         assert(vfe0.regs[0x2600u / 4] == 0u);
+        FakeMmio csid0;
+        memset(&csid0, 0, sizeof(csid0));
+        ZizhanCamCcOps csid0_ops = {&csid0, fake_rd, fake_wr, fake_pause, 100};
+        zizhan_csid0_start_rdi0_vc(&csid0_ops, 0u, 3u, 0x0210u, 1, 0u);
+        assert((csid0.regs[0x500u / 4] & ((1u << 6) | (1u << 8))) == 0u);
+        assert((csid0.regs[0x500u / 4] & 0x80000000u) != 0u);
+        assert((csid0.regs[0x510u / 4] & (1u << 10)) == 0u);
+        assert(csid0.regs[0x504u / 4] == 1u && csid0.regs[0x018u / 4] == ((1u << 4) | (1u << 20)));
     }
 
     /* 4. MIPI RAW10 unpack + Bayer statistics + RGB24 downsampler */

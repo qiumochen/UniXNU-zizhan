@@ -322,6 +322,7 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
                 self.assertIn("prefs:root=General", st.opened_urls)
                 self.assertEqual(st.reboot_target, "android")
                 self.assertTrue((td_p / "art/smoke-ok-baseline.png").is_file())
+                self.assertTrue((td_p / "art/smoke-ok-open-url.png").is_file())
                 self.assertTrue((td_p / "art/smoke-ok-post-wake.png").is_file())
                 self.assertTrue((td_p / "art/smoke-ok.klog.txt").is_file())
                 # Ensure token never leaks into JSON or Markdown
@@ -599,6 +600,39 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
             "ZIZHAN_STOCK_CAMERA: READY",
         ):
             self.assertIn(token, cam_hdr)
+
+    def test_client_set_host_and_409_retry(self) -> None:
+        import importlib.util
+        import io
+        import urllib.error
+
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_mod", SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        c = mod.SmokeHttpClient("10.0.0.1", 8089, "tok")
+        self.assertEqual(c.base, "http://10.0.0.1:8089")
+        c.set_host("10.0.0.42")
+        self.assertEqual(c.host, "10.0.0.42")
+        self.assertEqual(c.base, "http://10.0.0.42:8089")
+
+        calls = {"n": 0}
+        orig_req = c.request
+
+        def flaky_req(method: str, path: str, params: dict[str, object] | None = None, timeout: float | None = None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError("http://x", 409, "Conflict", {}, io.BytesIO(b"busy"))
+            return 200, {}, b'{"ok":true}'
+
+        c.request = flaky_req  # type: ignore[method-assign]
+        try:
+            out = c.send_input(op="swipe", panel="inner")
+            self.assertTrue(out["ok"])
+            self.assertEqual(calls["n"], 2)
+        finally:
+            c.request = orig_req  # type: ignore[method-assign]
 
 
 if __name__ == "__main__":

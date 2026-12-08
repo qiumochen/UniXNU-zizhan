@@ -77,6 +77,10 @@ class SmokeHttpClient:
         self.token = token
         self.timeout = timeout
 
+    def set_host(self, host: str) -> None:
+        self.host = host
+        self.base = f"http://{host}:{self.port}"
+
     def request(
         self,
         method: str,
@@ -106,8 +110,18 @@ class SmokeHttpClient:
         self.request("POST", "/api/keepalive", {"seconds": seconds})
 
     def send_input(self, **params: object) -> dict[str, Any]:
-        _, _, raw = self.request("POST", "/api/input", params)
-        return json.loads(raw.decode("utf-8"))
+        last_err: Exception | None = None
+        for attempt in range(4):
+            try:
+                _, _, raw = self.request("POST", "/api/input", params)
+                return json.loads(raw.decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                last_err = exc
+                if exc.code == 409 and attempt < 3:
+                    time.sleep(0.5)
+                    continue
+                raise
+        raise last_err  # pragma: no cover
 
     def open_url(self, url: str) -> dict[str, Any]:
         _, _, raw = self.request("POST", "/api/open", {"target": url})
@@ -743,7 +757,10 @@ def run_live_smoke(
                 full_subnet=(scan_count % 4 == 0),
             )
             if found:
-                client.host = found
+                if hasattr(client, "set_host"):
+                    client.set_host(found)
+                else:
+                    client.host = found
                 hint_octet = int(found.split(".")[3])
                 try:
                     cache_file = DEFAULT_SRC / "work/.zizhan-dbg-host"
@@ -1001,9 +1018,24 @@ def run_live_smoke(
 
     if interact_ok and open_url:
         try:
+            # Dismiss any transient SpringBoard modal alert (e.g. Maps Location Services "取消")
+            # so foreground apps receive full active focus and clean screenshots.
+            if settle_s > 0:
+                try:
+                    client.send_input(op="tap", panel="inner", x=1230, y=1006, ms=60)
+                    time.sleep(0.5)
+                except Exception:
+                    pass
             client.open_url(open_url)
             if settle_s > 0:
-                time.sleep(settle_s)
+                time.sleep(max(settle_s, 3.0))
+            if out_dir is not None:
+                try:
+                    _, ouraw = client.screenshot("inner", scale=2)
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / f"{label}-open-url.png").write_bytes(ouraw)
+                except Exception:
+                    pass
         except Exception as exc:
             interact_ok = False
             interact_err = f"open_url({open_url}) 失败：{exc}"
@@ -1028,17 +1060,31 @@ def run_live_smoke(
             safari_vid_server = LocalVideoTestServer(bind_ip, adv_ip, duration_s=max(12, int(safari_video_soak_s)))
             vid_url = safari_vid_server.start()
             client.open_url(vid_url)
-            # Wait for Safari to actually request the HTML page before interacting
-            load_deadline = time.monotonic() + (15.0 if settle_s > 0 else 0.1)
+            # Wait for Safari to request the HTML page; retry open_url once if MobileSafari
+            # hit a cold-launch/background-resume SIGSEGV on the first attempt.
+            load_deadline = time.monotonic() + (18.0 if settle_s > 0 else 0.1)
+            retried_open = False
+            retry_at = time.monotonic() + (7.0 if settle_s > 0 else 0.05)
             while time.monotonic() < load_deadline and safari_vid_server.hits["html"] < 1:
+                if (not retried_open) and time.monotonic() >= retry_at:
+                    retried_open = True
+                    try:
+                        client.open_url(vid_url)
+                    except Exception:
+                        pass
                 time.sleep(0.25 if settle_s > 0 else 0.01)
             if safari_vid_server.hits["html"] >= 1:
-                # Wait briefly for playback to start, tap video to unmute (user gesture audio policy), capture video screenshot
+                # Dismiss any SpringBoard system alert (which otherwise keeps Safari inactive and
+                # pauses <video> at t=0), then tap video to unmute (user gesture audio policy).
                 if settle_s > 0:
-                    time.sleep(2.5)
+                    try:
+                        client.send_input(op="tap", panel="inner", x=1230, y=1006, ms=60)
+                    except Exception:
+                        pass
+                    time.sleep(2.0)
                 client.send_input(op="tap", panel="inner", x=600, y=520, ms=60)
                 if settle_s > 0:
-                    time.sleep(2.5)
+                    time.sleep(3.0)
             # Capture dedicated video-at-top screenshot BEFORE scrolling away from <video>
             _, vraw0 = client.screenshot("inner", scale=2)
             vsh0 = validate_png_screenshot(vraw0)

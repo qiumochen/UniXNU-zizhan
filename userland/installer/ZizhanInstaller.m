@@ -1573,7 +1573,9 @@ static long current_boot_epoch_sec(void) {
 
 @implementation ZizhanInstallerAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    (void)application; (void)launchOptions;
+    (void)launchOptions;
+    /* Keep screen awake while ZizhanInstaller serves :8088 for multi-hundred-MB / GB IPA uploads. */
+    application.idleTimerDisabled = YES;
     self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     UINavigationController *nav = [[UINavigationController alloc]
         initWithRootViewController:[[ZizhanInstallerController alloc] initWithStyle:UITableViewStyleInsetGrouped]];

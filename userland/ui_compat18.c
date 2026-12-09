@@ -2581,7 +2581,8 @@ static id zizhan_mi_validate_and_copy(id cls,SEL selector,id url,id options,id *
         if(sref && k_sigid && *k_sigid)CFDictionarySetValue(info,*k_sigid,sref);
         if(sref)CFRelease(sref);
 
-        int stype=6; /* 22H374 libmis AdHoc=6 -> MICodeSignerType=5 */
+        /* 22H374 libmis: 1 -> MICodeSignerTypeAdHoc(1); 6 maps to LocalSigningKey(5) which requires app-management-domain. */
+        int stype=1;
         CFNumberRef ntype=CFNumberCreate(NULL,kCFNumberIntType,&stype);
         if(ntype && k_stype && *k_stype)CFDictionarySetValue(info,*k_stype,ntype);
         if(ntype)CFRelease(ntype);

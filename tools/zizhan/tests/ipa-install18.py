@@ -299,6 +299,15 @@ int main(int argc, char **argv) {{
                 timeout=60,
             )
 
+    def test_installd_adhoc_signer_type_not_local_key(self):
+        ui_c = (REPO / "userland/ui_compat18.c").read_text(encoding="utf-8")
+        fn = extract_c_func(ui_c, "static id zizhan_mi_validate_and_copy(")
+        # 22H374 InstalledContentLibrary maps MIS signer type 6 -> MICodeSignerTypeLocalSigningKey (5),
+        # which rejects third-party IPAs lacking com.apple.developer.app-management-domain.
+        # AdHoc is 1 (MICodeSignerTypeAdHoc).
+        self.assertIn("int stype=1;", fn)
+        self.assertNotIn("int stype=6;", fn)
+
 
 if __name__ == "__main__":
     unittest.main()

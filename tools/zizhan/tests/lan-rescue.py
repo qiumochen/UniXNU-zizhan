@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host unit tests for tools/zizhan/mac/lan-rescue.py."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = ROOT / "tools/zizhan/mac/lan-rescue.py"
+
+
+def main() -> None:
+    expected_token = "unit-test-lan-rescue-token-123456"
+    seen: list[tuple[str, str]] = []
+
+    class MockRescueHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def _check_auth(self) -> bool:
+            if self.headers.get("Authorization") != f"Bearer {expected_token}":
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"unauthorized"}\n')
+                return False
+            return True
+
+        def do_GET(self) -> None:
+            if not self._check_auth():
+                return
+            seen.append(("GET", self.path))
+            if self.path == "/status":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    b'{"ok":true,"device":"zizhan","usb_state":"CONFIGURED","batt_pct":98}\n'
+                )
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            if not self._check_auth():
+                return
+            seen.append(("POST", self.path))
+            if self.path in ("/usb-reset", "/adb-tcp", "/reboot", "/reboot-bootloader"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                payload = json.dumps({"ok": True, "action": self.path.lstrip("/")}).encode()
+                self.wfile.write(payload + b"\n")
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MockRescueHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="zizhan-lan-rescue-") as td:
+            root = Path(td)
+            tok_file = root / "token"
+            tok_file.write_text(expected_token + "\n", encoding="utf-8")
+            bad_tok = root / "bad-token"
+            bad_tok.write_text("wrong-token\n", encoding="utf-8")
+
+            # Verify ProxyHandler({}) ignores poisoned HTTP_PROXY env vars.
+            env = dict(
+                os.environ,
+                ZIZHAN_SRC=str(root),
+                HTTP_PROXY="http://127.0.0.1:9",
+                http_proxy="http://127.0.0.1:9",
+            )
+
+            # 1. Valid token -> status 200
+            r_ok = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "status",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(tok_file),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+            doc = json.loads(r_ok.stdout)
+            assert doc["host"] == "127.0.0.1"
+            assert doc["status"]["device"] == "zizhan"
+
+            # 2. Wrong token -> rejected cleanly (non-zero)
+            r_bad = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "status",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(bad_tok),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_bad.returncode == 1, r_bad.stdout + r_bad.stderr
+
+            # 3. POST /usb-reset and /reboot-bootloader
+            for action in ("usb-reset", "reboot-bootloader"):
+                r_act = subprocess.run(
+                    [
+                        "python3",
+                        str(SCRIPT),
+                        action,
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--token-file",
+                        str(tok_file),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert r_act.returncode == 0, r_act.stdout + r_act.stderr
+                adoc = json.loads(r_act.stdout)
+                assert adoc["http"] == 200 and adoc["response"]["ok"] is True
+
+            assert ("POST", "/usb-reset") in seen
+            assert ("POST", "/reboot-bootloader") in seen
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    print("lan-rescue host test: PASS")
+
+
+if __name__ == "__main__":
+    main()

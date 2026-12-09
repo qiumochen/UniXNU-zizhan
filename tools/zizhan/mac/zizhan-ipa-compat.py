@@ -756,8 +756,9 @@ class LiveDeviceRpc:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, headers=headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=self.timeout) as resp:
                 return int(resp.status), {k.lower(): v for k, v in resp.headers.items()}, resp.read()
         except urllib.error.HTTPError as exc:
             return int(exc.code), {}, exc.read()
@@ -963,7 +964,7 @@ def execute_single_ipa(
         up_code, up_msg = 0, "connect_failed"
         for _attempt in range(5):
             try:
-                up_code, up_msg = rpc.stream_upload_ipa(ipa_path, f"{pf['app_slug']}.ipa")
+                up_code, up_msg = rpc.stream_upload_ipa(ipa_path, "00-current.ipa")
                 break
             except (ConnectionRefusedError, OSError) as exc:
                 up_code, up_msg = 0, str(exc)
@@ -977,7 +978,8 @@ def execute_single_ipa(
             return res
 
         if auto_tap_installer:
-            rpc.debugd_req("POST", "/api/input", {"op": "tap", "panel": "inner", "x": 540, "y": 420, "ms": 60})
+            time.sleep(1.5)
+            rpc.debugd_req("POST", "/api/input", {"op": "tap", "panel": "inner", "x": 656, "y": 956, "ms": 60})
 
         inst_deadline = time.monotonic() + install_timeout
         inst_logs = bytearray()

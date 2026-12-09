@@ -58,4 +58,35 @@
   3. 启动 `overnight-1209-v6` 时在 `adb reboot bootloader` 后触发 Mac Studio 后置 USB-A 约 1/10 概率的 `AppleUSB20HubPort` fastboot 枚举丢失（单次 VBUS 循环未重附着），依规立即停手避免循环重试，手机处于安全状态待物理重插 USB 后继续 `v6` 验证与 5 款脱壳 IPA 实测。
 - **离线备齐镜像（均 `cmdline <= 1000 B`）**：
   - 静音 `v6` 全量验证镜像：`out/overnight-1209-v6/pong-xnu-initial.img`（`1e773c905c32…`，`cmdline=1000 B`，`dry=1`）
-  - **在场验收镜像（仅离线打包，未引导，严禁无人值守启动）**：`out/next-fix-1209-attended/pong-xnu-initial.img`（`1ca29ba919b8…`，`cmdline=971 B`，GPU 核 `59b85c3f…`，含新标定 Soft-ISP v2、`IOSurfaceSharedEvent` Selector 36/38 共享页、`pong_vrr=1`、`zizhan_audio_attended=1`）
+  - 静音 `v7` 全量验证镜像（新增 `thid_should_crash=0`）：`out/overnight-1209-v7/pong-xnu-initial.img`（`c9fbb296f16b…`，`cmdline=972 B`，`dry=1`）
+  - **在场验收镜像（仅离线打包，未引导，严禁无人值守启动）**：`out/next-fix-1209-attended/pong-xnu-initial.img`（`7b90e89243bf…`，GPU 核 `59b85c3f…`，含新标定 Soft-ISP v2、`IOSurfaceSharedEvent` Selector 36/38 共享页、`thid_should_crash=0`、`pong_vrr=1`、`zizhan_audio_attended=1`）
+
+## 4. 上午实机续跑与 5 款真实脱壳中文 App 实测闭环（08:21–09:23 CST）
+
+### 4.1 Android 端局域网双通道常驻自救守护（实机冷重启验证通过）
+- 为避免后续无人值守再受 Mac 后置 USB 枚举偶发丢失阻断，在手机 Android 侧（仅 `/data/adb/`，零系统分区写入）部署 KernelSU `late_start` 自启动双通道救援服务：
+  - `:8090` 局域网 HTTP 自救接口（强制校验 RFC1918 来源 + 256-bit Bearer Token；无鉴权返回 `401`），支持 `GET /status`、`POST /usb-reset`（免重启软复位 `a600000.dwc3` USB gadget + `adbd`）、`POST /adb-tcp`、`POST /reboot`、`POST /reboot-bootloader`。
+  - `:5555` RSA 鉴权 Wireless ADB 备用通道。
+- 仓库新增零硬编码宿主机客户端 `tools/zizhan/mac/lan-rescue.py`（动态 ARP 发现 + `ProxyHandler({})` 绕过本地代理）与主机单测 `tools/zizhan/tests/lan-rescue.py`（已接入 `check-daily-use-host.py`），并将 `lan-rescue.py recover-usb` 接入 `tools/zizhan/mac/boot.sh` 作为 fastboot 附着失败时的自动恢复链。
+- 实机验证：从 iPadOS 执行 `reboot target=android` 完整冷重启后，Android 开机 28 s 内自动拉起 `:8090` 与 `:5555`，`lan-rescue.py status` 直接返回 `200 OK`。
+
+### 4.2 `overnight-1209-v6` 实机门禁：`Maps` 修复达 `18/18` App 全通 + `IOSurfaceSharedEvent` 实机打通
+- `overnight-1209-v6`（GPU 核 `59b85c3f…`，100% 静音）在真机上跑通：
+  - **`0054` `IOSurfaceSharedEvent` Selector 36 + 38 + 共享 4 KiB 原子页硅上实证**：早期启动日志直接捕获 `IOSurfaceSharedEvent created eid=1..3` 与 `IOSurfaceSharedEvent lookup eid=1..3 va=0x100ebe000..010`；`selector 38 not implemented` 彻底清零。
+  - **18/18 系统 App 冒烟全通过、0 崩溃、0 红线**：此前 `v5` 黑屏的 `Maps`（`com.apple.Maps`）本轮正常渲染高德地图底图与权限弹窗（`L=197.1/9.1, ZC=+136`）；`klog-doctor` 0 红线、`crash-triage` 0 崩溃、`DAILY-02` PASS、`Safari` 3/3 冷启与 1080p 弹幕全彩解码（`dec=31, roi_chroma=198.4, wifi=16.76 Mbps`）。
+  - 早期启动日志同样实证 `PONG VRR: opt-in enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)` 6 次 120↔60 Hz 切换（`res=0, skips=0`）。
+
+### 4.3 5 款真实脱壳中文 App 实机侧载与冷启实测 + 两大通用兼容根因修复
+- **根因 1（`installd` `orig_ok=0` 误判 local key）**：首次上传未签名的真实脱壳包 `kumone-netease.ipa` 时，实机捕获 `MIInstallerClient` 报错 `was signed with a local key but did not specify either the com.apple.developer.app-management-domain entitlement`。反汇编 22H374 `InstalledContentLibrary.framework`（`-[MICodeSigningVerifier _getMICodeSignerTypeFromMISInfoDict:...]` 与 `MICodeSigningInfo`）证实：`libmis` `kMISValidationInfoSignerType=6` 映射为 `MICodeSignerTypeLocalSigningKey (5)`，而 **`AdHoc` 应为 `1`（`MICodeSignerTypeAdHoc`）**。已修复 `userland/ui_compat18.c`（`int stype=1;`），并在 `tools/zizhan/tests/ipa-install18.py` 补齐防回退单测；同时为 `ZizhanInstaller.m` 增加 `application.idleTimerDisabled = YES` 防止大包上传期间 60 s 自动锁屏中断 `:8088`，并修正 `zizhan-ipa-compat.py` Row 0 点击坐标 `(656, 956)` 与 LAN 代理绕过。
+- **根因 2（第三方崩溃 SDK 触发 `OS_REASON_GUARD 0x2000000600000000`）**：首轮实机冷启 `SenPlayer` 与 `小红书` 均在初始化 Firebase Crashlytics / 崩溃捕获 SDK 调用 `task_set_exception_ports` 时被 XNU `osfmk/kern/ipc_tt.c` 以 `kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE` 强制 SIGKILL。核对 XNU 源码确认 `TUNABLE(bool, thid_should_crash, "thid_should_crash", true)` 支持直接通过启动参数 **`thid_should_crash=0`** 放行。已将 `thid_should_crash=0` 纳入 `tools/zizhan/mac/ci_boot_ufs.sh` 默认参数并在 `overnight-1209-v7` 实机验证生效。
+- **5 款脱壳中文 App 实机结果汇总（`overnight-1209-v7`，`thid_should_crash=0`）**：
+
+| App | Bundle ID | 体积 | 实机安装 | `v7` 冷启实测 | 关键观测与根因 |
+| --- | --- | --- | --- | --- | --- |
+| **Kumone（网易云音乐）** | `sb.moe.kumone` | 8.4 MB | **`PASS` (`ok=1`)** | **`PASS_ALIVE_RENDERED`** | 完整侧边栏 + Wi-Fi 实载首页歌单封面 + `AVAudioSessionCategoryPlayback ok=1` + Adreno GPU 渲染，0 崩溃 |
+| **Bilibili（哔哩哔哩）** | `tv.danmaku.bilianime` | 252 MB | **`PASS` (`ok=1`)** | **`PASS_ALIVE_RENDERED`** | 10 个 App Extensions 全签过装；冷启完整渲染隐私协议页与主界面，`zc_delta=+306`，0 崩溃 |
+| **小红书** | `com.xingin.discover` | 185 MB | **`PASS` (`ok=1`)** | **`PASS_ALIVE_RENDERED`** | **`thid_should_crash=0` 直接修复**（`v6` 秒退 → `v7` 完整渲染隐私保护弹窗与系统定位权限弹窗，`zc_delta=+211`，0 崩溃） |
+| **SenPlayer** | `com.wuziqi.SenPlayer` | 71 MB | **`PASS` (`ok=1`)** | `FAIL_ENTITLEMENT` (`SIGABRT` @ 651 ms) | 已过 Crashlytics（不再触发 `OS_REASON_GUARD`），随后因裸 Ad-hoc 签名未带 CloudKit `icloud-container-identifiers` entitlement 抛出 `CKException: containerIdentifier can not be nil`（后续补签时保留/注入 CloudKit entitlement 即可） |
+| **微信（WeChat）** | `com.tencent.xin` | 347 MB | **`PASS` (`ok=1`, 17.4 s)** | `FAIL_MACH_PORT_GUARD` (`0x20000002` @ 2.88 s) | 成功加载 Flutter/Cronet/FFmpeg/OpenSSL/WidgetExt、弹出系统通知权限框并打开 Adreno GPU slot 13 与 Turnip Metal；于 2.88 s 触发 `GUARD_TYPE_MACH_PORT / kGUARD_EXC_MOD_REFS (0x2000000200003703)`（伴随第三方注入插件 `zds` 日志），待后续针对性定位 |
+
+- **全量宿主机套件**：`check-daily-use-host.py`（含新增 `lan-rescue.py` 与 `ipa-install18.py` 4/4）、`check-display-host.py`、`check-infra-app-host.py`（5/5）全部 PASS；手机已安全重启回 Android（`batt=100%`, `30.8 °C`, USB + LAN `:8090`/`:5555` 双通道在线）。

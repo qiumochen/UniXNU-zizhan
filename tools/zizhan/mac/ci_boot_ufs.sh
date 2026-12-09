@@ -105,6 +105,7 @@ for tok in (
     "vm_compression_limit=1048576",
     "ml-timeout-lock-panic-scale=40",
     "interrupt-masked-debug-mode=1",
+    "thid_should_crash=0",
 ):
     set_kv(args, tok)
 

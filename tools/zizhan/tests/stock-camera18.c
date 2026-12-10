@@ -56,6 +56,48 @@ int main(void) {
     assert(zscam_build_rec_path("/tmp", 6u, pbuf, 16u) == 0); /* undersized buffer rejected */
     assert(zscam_build_rec_path("/tmp", 6u, NULL, sizeof(pbuf)) == 0);
 
-    printf("PASS stock-camera18 host tests\n");
+    /* DU-183: Disk headroom (<512 MiB), max-frames (900) and 60s duration stop gates */
+    assert(zscam_rec_stop_reason(ZSCAM_REC_MIN_FREE_BYTES, 0u, 0ull) == ZSCAM_STOP_NONE);
+    assert(zscam_rec_stop_reason(ZSCAM_REC_MIN_FREE_BYTES - 1ull, 0u, 0ull) == ZSCAM_STOP_LOW_DISK);
+    assert(zscam_rec_stop_reason(0ull, 50u, 1000000ull) == ZSCAM_STOP_LOW_DISK);
+    assert(zscam_rec_stop_reason(2ull << 30, ZSCAM_REC_MAX_FRAMES - 1u, ZSCAM_REC_MAX_DURATION_US - 1ull) == ZSCAM_STOP_NONE);
+    assert(zscam_rec_stop_reason(2ull << 30, ZSCAM_REC_MAX_FRAMES, 1000000ull) == ZSCAM_STOP_MAX_FRAMES);
+    assert(zscam_rec_stop_reason(2ull << 30, 100u, ZSCAM_REC_MAX_DURATION_US) == ZSCAM_STOP_MAX_DURATION);
+    /* Low-disk takes priority over frame/duration caps */
+    assert(zscam_rec_stop_reason(100ull << 20, ZSCAM_REC_MAX_FRAMES, ZSCAM_REC_MAX_DURATION_US) == ZSCAM_STOP_LOW_DISK);
+
+    /* DU-181: End-to-end 15 fps MJPEG + 48 kHz silent LPCM timeline monotonicity & drift */
+    zavmux_state_t mux;
+    zavmux_init(&mux, 1000000ull, true);
+    uint64_t prev_vpts = 0ull;
+    uint64_t prev_apts = 0ull;
+    for (uint32_t f = 0u; f < 300u; ++f) { /* 20 s full-rate simulation */
+        uint64_t now_us = 1000000ull + (uint64_t)f * 66667ull;
+        uint64_t vpts = zscam_rec_pts_us(now_us, 1000000ull, prev_vpts, f);
+        if (f > 0u) {
+            assert(vpts > prev_vpts);
+        }
+        prev_vpts = vpts;
+        mux.video_frames = f + 1u;
+        mux.last_video_pts_us = vpts;
+
+        uint32_t nsamp = zscam_rec_audio_samples_due(vpts, mux.audio_samples);
+        assert(nsamp > 0u && nsamp <= (ZAVMUX_AUDIO_SAMPLE_RATE / 4u));
+        uint64_t apts = 0ull;
+        assert(zavmux_accept_audio_chunk(&mux, nsamp, &apts));
+        if (f > 0u) {
+            assert(apts > prev_apts);
+        }
+        prev_apts = apts;
+        assert(zavmux_audio_chunk_bytes(nsamp) == nsamp * 2u);
+        assert(zavmux_drift_within_budget(&mux));
+    }
+    /* Verify 20 s emitted ~960,000 samples (within +-1 frame = +-3200 samples) */
+    assert(mux.audio_samples >= 956000ull && mux.audio_samples <= 965000ull);
+    /* Already-caught-up audio returns 0 samples due; huge jump clamps to 0.25 s */
+    assert(zscam_rec_audio_samples_due(0ull, 5000ull) == 0u);
+    assert(zscam_rec_audio_samples_due(10000000ull, 0ull) == (ZAVMUX_AUDIO_SAMPLE_RATE / 4u));
+
+    printf("PASS stock-camera18 host tests (incl. DU-181 dual-track + DU-183 stop gates)\n");
     return 0;
 }

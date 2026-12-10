@@ -19,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 static void test_pure_c_limits_patch_and_preserve(void)
 {
@@ -52,6 +54,45 @@ static void test_pure_c_limits_patch_and_preserve(void)
     }
     assert(zizhan_photos_mtl_limits_resolve(raw_populated, false) == (const void *)raw_populated);
     assert(zizhan_mtl_lim_read_u32(raw_populated, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 8192u);
+}
+
+static void test_readonly_page_partial_and_pool_fuzz(void)
+{
+    /* NULL input must return NULL safely. */
+    assert(zizhan_photos_mtl_limits_resolve(NULL, false) == NULL);
+
+    /* Read-only mmap page: any accidental in-place mutation would SIGSEGV immediately. */
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    if (pg < ZIZHAN_MTL_LIMITS_COPY_BYTES) {
+        pg = 4096u;
+    }
+    void *ro_page = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(ro_page != MAP_FAILED);
+    memset(ro_page, 0, ZIZHAN_MTL_LIMITS_COPY_BYTES);
+    /* Non-power-of-two partial limits: W2D=3000 preserved, missing H2D/3D/Cube patched to defaults. */
+    zizhan_mtl_lim_write_u32((uint8_t *)ro_page, ZIZHAN_MTL_LIM_OFF_TEX_W2D, 3000u);
+    zizhan_mtl_lim_write_u32((uint8_t *)ro_page, 0x0cu, 0xdeadbeefu);
+    assert(mprotect(ro_page, pg, PROT_READ) == 0);
+
+    const void *ro_patched = zizhan_photos_mtl_limits_resolve(ro_page, false);
+    assert(ro_patched != NULL && ro_patched != ro_page);
+    assert(zizhan_mtl_lim_read_u32(ro_patched, 0x0cu) == 0xdeadbeefu);
+    assert(zizhan_mtl_lim_read_u32(ro_patched, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 3000u);
+    assert(zizhan_mtl_lim_read_u32(ro_patched, ZIZHAN_MTL_LIM_OFF_TEX_H2D) == 16384u);
+    assert(zizhan_mtl_lim_read_u32(ro_patched, ZIZHAN_MTL_LIM_OFF_TEX_W3D) == 2048u);
+    assert(zizhan_mtl_lim_read_u32(ro_patched, ZIZHAN_MTL_LIM_OFF_TEX_CUBE) == 16384u);
+    assert(munmap(ro_page, pg) == 0);
+
+    /* Overflowing the internal limits cache (>16 distinct device structs) must stay safe & valid. */
+    uint8_t many[24][ZIZHAN_MTL_LIMITS_COPY_BYTES];
+    for (unsigned i = 0u; i < 24u; ++i) {
+        memset(many[i], 0, ZIZHAN_MTL_LIMITS_COPY_BYTES);
+        zizhan_mtl_lim_write_u32(many[i], 0x10u, 0x1000u + i);
+        const void *res = zizhan_photos_mtl_limits_resolve(many[i], false);
+        assert(res != NULL);
+        assert(zizhan_mtl_lim_read_u32(res, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 16384u);
+        assert(zizhan_mtl_lim_read_u32(res, ZIZHAN_MTL_LIM_OFF_TEX_H2D) == 16384u);
+    }
 }
 
 #if defined(__APPLE__)
@@ -272,6 +313,9 @@ static void test_objc_runtime_vk_mps_guard(void)
     assert(msg_bool0((id)vkCls, sDevSup) == 0);
     assert(msg_u64_0((id)vkCls, sTypes) == 0u);
     assert(msg_can((id)puCls, sCan, 1, nil, nil) == 0);
+    /* Empty/NULL spec safety (DU-184) */
+    assert(zizhan_photos_patch_vk_mps_guard_specs(NULL, 0u, false) == 0u);
+    assert(zizhan_photos_patch_mtl_limits_names(NULL, 0u, false) == 0u);
 }
 #endif
 
@@ -282,6 +326,7 @@ int main(void)
     test_objc_runtime_hierarchy_and_concurrency();
     test_objc_runtime_vk_mps_guard();
 #endif
-    puts("PASS photos-mtl-limits: _MTLDevice & NativeBridgeMetalDevice limits + VisionKit/MPS guard race-free");
+    test_readonly_page_partial_and_pool_fuzz();
+    puts("PASS photos-mtl-limits: _MTLDevice & NativeBridgeMetalDevice limits + RO-page/pool fuzz + VisionKit/MPS guard");
     return 0;
 }

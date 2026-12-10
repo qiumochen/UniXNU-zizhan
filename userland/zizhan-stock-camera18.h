@@ -16,13 +16,24 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "zizhan-sw-avmux18.h"
+
 enum {
     ZSCAM_MODE_PHOTO = 0,
     ZSCAM_MODE_VIDEO = 1,
 };
 
-#define ZSCAM_REC_MIN_INTERVAL_US 62000ull /* ~15 fps pacing cap for zero-VPU sw-mjpeg-passthrough */
-#define ZSCAM_REC_MAX_FRAMES      900u     /* 60 s safety cap (~15 fps) */
+enum {
+    ZSCAM_STOP_NONE = 0,
+    ZSCAM_STOP_LOW_DISK = 1,
+    ZSCAM_STOP_MAX_FRAMES = 2,
+    ZSCAM_STOP_MAX_DURATION = 3,
+};
+
+#define ZSCAM_REC_MIN_INTERVAL_US 62000ull        /* ~15 fps pacing cap for zero-VPU sw-mjpeg-passthrough */
+#define ZSCAM_REC_MAX_FRAMES      900u            /* 60 s safety cap (~15 fps) */
+#define ZSCAM_REC_MAX_DURATION_US 60000000ull     /* 60 s hard segment cap (DU-183) */
+#define ZSCAM_REC_MIN_FREE_BYTES  (512ull << 20)  /* 512 MiB disk headroom floor (DU-183) */
 
 static inline int zscam_mode_toggle_allowed(int rec_active) {
     return rec_active ? 0 : 1;
@@ -97,6 +108,37 @@ static inline int zscam_build_rec_path(const char *tmp_dir, unsigned seq,
     return 1;
 }
 
+/* DU-183: Disk headroom (<512 MiB), max-frame (900) and max-duration (60 s) stop gate. */
+static inline int zscam_rec_stop_reason(uint64_t free_bytes, uint32_t frame_count,
+                                        uint64_t elapsed_us) {
+    if (free_bytes < ZSCAM_REC_MIN_FREE_BYTES) {
+        return ZSCAM_STOP_LOW_DISK;
+    }
+    if (frame_count >= ZSCAM_REC_MAX_FRAMES) {
+        return ZSCAM_STOP_MAX_FRAMES;
+    }
+    if (elapsed_us >= ZSCAM_REC_MAX_DURATION_US) {
+        return ZSCAM_STOP_MAX_DURATION;
+    }
+    return ZSCAM_STOP_NONE;
+}
+
+/* DU-181: Compute how many 48 kHz mono LPCM samples are needed to stay aligned with
+ * the video timeline (clamped to ZAVMUX_AUDIO_SAMPLE_RATE / 4 per video tick so
+ * dry=1 silent PCM tracks emit valid zero-PCM chunks with <= 20 ms drift). */
+static inline uint32_t zscam_rec_audio_samples_due(uint64_t video_pts_us,
+                                                   uint64_t emitted_samples) {
+    uint64_t target_samples = ((video_pts_us + 66667ull) * ZAVMUX_AUDIO_SAMPLE_RATE) / 1000000ull;
+    if (target_samples <= emitted_samples) {
+        return 0u;
+    }
+    uint64_t delta = target_samples - emitted_samples;
+    if (delta > (ZAVMUX_AUDIO_SAMPLE_RATE / 4u)) {
+        delta = (ZAVMUX_AUDIO_SAMPLE_RATE / 4u);
+    }
+    return (uint32_t)delta;
+}
+
 #ifndef ZIZHAN_STOCK_CAMERA_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -105,7 +147,21 @@ static inline int zscam_build_rec_path(const char *tmp_dir, unsigned seq,
 #include <dispatch/dispatch.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <stdlib.h>
+#include <sys/statvfs.h>
 #include <time.h>
+
+typedef struct {
+    double mSampleRate;
+    uint32_t mFormatID;
+    uint32_t mFormatFlags;
+    uint32_t mBytesPerPacket;
+    uint32_t mFramesPerPacket;
+    uint32_t mBytesPerFrame;
+    uint32_t mChannelsPerFrame;
+    uint32_t mBitsPerChannel;
+    uint32_t mReserved;
+} zscam_asbd_t;
 
 typedef struct {
     int64_t value;
@@ -158,9 +214,13 @@ typedef struct {
     dispatch_queue_t rec_queue;
     id rec_writer;
     id rec_input;
+    id rec_audio_input;
     void *rec_vfmt; /* CMVideoFormatDescriptionRef */
+    void *rec_afmt; /* CMAudioFormatDescriptionRef */
     id rec_path;    /* NSString */
     id rec_last_thumb; /* UIImage */
+    zavmux_state_t rec_avmux;
+    char rec_dir_buf[256];
 } ZizhanStockCamState;
 
 static ZizhanStockCamState g_zscam;
@@ -687,6 +747,10 @@ static void zscam_rec_release_writer_locked(void) {
         ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_input, sel_registerName("release"));
         g_zscam.rec_input = nil;
     }
+    if (g_zscam.rec_audio_input) {
+        ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_audio_input, sel_registerName("release"));
+        g_zscam.rec_audio_input = nil;
+    }
     if (g_zscam.rec_writer) {
         ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_writer, sel_registerName("release"));
         g_zscam.rec_writer = nil;
@@ -694,6 +758,10 @@ static void zscam_rec_release_writer_locked(void) {
     if (g_zscam.rec_vfmt) {
         CFRelease((CFTypeRef)g_zscam.rec_vfmt);
         g_zscam.rec_vfmt = NULL;
+    }
+    if (g_zscam.rec_afmt) {
+        CFRelease((CFTypeRef)g_zscam.rec_afmt);
+        g_zscam.rec_afmt = NULL;
     }
     if (g_zscam.rec_path) {
         ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_path, sel_registerName("release"));
@@ -703,6 +771,15 @@ static void zscam_rec_release_writer_locked(void) {
         ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_last_thumb, sel_registerName("release"));
         g_zscam.rec_last_thumb = nil;
     }
+}
+
+static uint64_t zscam_free_disk_bytes(const char *dir_path) {
+    struct statvfs st;
+    const char *p = (dir_path && dir_path[0] == '/') ? dir_path : "/tmp";
+    if (statvfs(p, &st) != 0) {
+        return UINT64_MAX;
+    }
+    return (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
 }
 
 static void zscam_rec_stop(void) {
@@ -717,9 +794,12 @@ static void zscam_rec_stop(void) {
     dispatch_async(g_zscam.rec_queue, ^{
         id writer = g_zscam.rec_writer;
         id input  = g_zscam.rec_input;
+        id ainput = g_zscam.rec_audio_input;
         id path   = g_zscam.rec_path;
         id thumb  = g_zscam.rec_last_thumb;
         unsigned frames = g_zscam.rec_frames;
+        uint64_t asamples = g_zscam.rec_avmux.audio_samples;
+        int64_t drift_ms = zavmux_drift_ms(&g_zscam.rec_avmux);
         int lens = g_zscam.active_tag;
         if (!writer || !input || !path || frames == 0u) {
             fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO abort frames=%u lens=%d\n", frames, lens);
@@ -736,6 +816,10 @@ static void zscam_rec_stop(void) {
             ((id(*)(id, SEL))objc_msgSend)(thumb, sel_registerName("retain"));
         }
         ((void(*)(id, SEL))objc_msgSend)(input, sel_registerName("markAsFinished"));
+        if (ainput) {
+            ((void(*)(id, SEL))objc_msgSend)(ainput, sel_registerName("markAsFinished"));
+        }
+        g_zscam.rec_avmux.active = false;
         zscam_rec_release_writer_locked();
 
         void (^done_blk)(void) = ^{
@@ -772,8 +856,8 @@ static void zscam_rec_stop(void) {
                     g_zscam.saved_videos++;
                     zscam_update_ui();
                     fprintf(stderr,
-                            "ZIZHAN_STOCK_CAMERA: VIDEO saved=%luB frames=%u lens=%d codec=sw-mjpeg-passthrough count=%u\n",
-                            fsize, frames, lens, g_zscam.saved_videos);
+                            "ZIZHAN_STOCK_CAMERA: VIDEO saved=%luB frames=%u pcm_samples=%llu drift_ms=%lld lens=%d codec=sw-mjpeg-lpcm-passthrough count=%u\n",
+                            fsize, frames, (unsigned long long)asamples, (long long)drift_ms, lens, g_zscam.saved_videos);
                     fflush(stderr);
                     if (thumb) {
                         ((void(*)(id, SEL))objc_msgSend)(thumb, sel_registerName("release"));
@@ -824,8 +908,22 @@ static void zscam_rec_start(void) {
                     ns_tmp, sel_registerName("UTF8String"));
             }
         }
+        const char *safe_dir = (tdir && tdir[0] == '/' && strstr(tdir, "..") == NULL) ? tdir : "/tmp";
+        snprintf(g_zscam.rec_dir_buf, sizeof(g_zscam.rec_dir_buf), "%s", safe_dir);
+        uint64_t free_b = zscam_free_disk_bytes(g_zscam.rec_dir_buf);
+        if (zscam_rec_stop_reason(free_b, 0u, 0ull) == ZSCAM_STOP_LOW_DISK) {
+            fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO refused low_disk=%lluB (<512MiB)\n",
+                    (unsigned long long)free_b);
+            fflush(stderr);
+            __atomic_store_n(&g_zscam.rec_active, 0, __ATOMIC_RELEASE);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                zscam_update_ui();
+            });
+            return;
+        }
+        zavmux_init(&g_zscam.rec_avmux, g_zscam.rec_start_us, true);
         char pbuf[512];
-        if (!zscam_build_rec_path(tdir, seq, pbuf, sizeof(pbuf))) {
+        if (!zscam_build_rec_path(safe_dir, seq, pbuf, sizeof(pbuf))) {
             snprintf(pbuf, sizeof(pbuf), "/tmp/zizhan_cam_rec_%u.mov", seq);
         }
         id path = zscam_nsstr(pbuf);
@@ -842,7 +940,7 @@ static void zscam_rec_start(void) {
     });
     __atomic_store_n(&g_zscam.rec_active, 1, __ATOMIC_RELEASE);
     zscam_update_ui();
-    fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO start seq=%u lens=%d codec=sw-mjpeg-passthrough\n",
+    fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO start seq=%u lens=%d codec=sw-mjpeg-lpcm-passthrough\n",
             seq, g_zscam.active_tag);
     fflush(stderr);
 }
@@ -862,6 +960,7 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
     typedef size_t (*SizePBfn)(void *);
     typedef void *(*BasePBfn)(void *);
     typedef int32_t (*FmtCreateFn)(CFAllocatorRef, uint32_t, int32_t, int32_t, CFDictionaryRef, void **);
+    typedef int32_t (*AudFmtCreateFn)(CFAllocatorRef, const zscam_asbd_t *, size_t, const void *, size_t, const void *, CFDictionaryRef, void **);
     typedef int32_t (*BlockCreateFn)(CFAllocatorRef, void *, size_t, CFAllocatorRef, const void *, size_t, size_t, uint32_t, void **);
     typedef int32_t (*BlockReplaceFn)(const void *, void *, size_t, size_t);
     typedef int32_t (*SampleCreateFn)(CFAllocatorRef, void *, void *, long, long, const zscam_cmtiming_t *, long, const size_t *, void **);
@@ -873,20 +972,21 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
     const char *cv_fw = "/System/Library/Frameworks/CoreVideo.framework/CoreVideo";
     const char *io_fw = "/System/Library/Frameworks/ImageIO.framework/ImageIO";
 
-    GetImgBufFn fn_get_ib     = (GetImgBufFn)zscam_dlsym_fw("CMSampleBufferGetImageBuffer", cm_fw);
-    LockPBfn    fn_lock_pb    = (LockPBfn)zscam_dlsym_fw("CVPixelBufferLockBaseAddress", cv_fw);
-    LockPBfn    fn_unlock_pb  = (LockPBfn)zscam_dlsym_fw("CVPixelBufferUnlockBaseAddress", cv_fw);
-    SizePBfn    fn_pb_w       = (SizePBfn)zscam_dlsym_fw("CVPixelBufferGetWidth", cv_fw);
-    SizePBfn    fn_pb_h       = (SizePBfn)zscam_dlsym_fw("CVPixelBufferGetHeight", cv_fw);
-    SizePBfn    fn_pb_bpr     = (SizePBfn)zscam_dlsym_fw("CVPixelBufferGetBytesPerRow", cv_fw);
-    BasePBfn    fn_pb_base    = (BasePBfn)zscam_dlsym_fw("CVPixelBufferGetBaseAddress", cv_fw);
-    FmtCreateFn fn_fmt_create = (FmtCreateFn)zscam_dlsym_fw("CMVideoFormatDescriptionCreate", cm_fw);
-    BlockCreateFn  fn_bb_new  = (BlockCreateFn)zscam_dlsym_fw("CMBlockBufferCreateWithMemoryBlock", cm_fw);
-    BlockReplaceFn fn_bb_rep  = (BlockReplaceFn)zscam_dlsym_fw("CMBlockBufferReplaceDataBytes", cm_fw);
-    SampleCreateFn fn_sb_new  = (SampleCreateFn)zscam_dlsym_fw("CMSampleBufferCreateReady", cm_fw);
-    ImgDstCreateFn fn_dst_new = (ImgDstCreateFn)zscam_dlsym_fw("CGImageDestinationCreateWithData", io_fw);
-    ImgDstAddFn    fn_dst_add = (ImgDstAddFn)zscam_dlsym_fw("CGImageDestinationAddImage", io_fw);
-    ImgDstFinFn    fn_dst_fin = (ImgDstFinFn)zscam_dlsym_fw("CGImageDestinationFinalize", io_fw);
+    GetImgBufFn fn_get_ib      = (GetImgBufFn)zscam_dlsym_fw("CMSampleBufferGetImageBuffer", cm_fw);
+    LockPBfn    fn_lock_pb     = (LockPBfn)zscam_dlsym_fw("CVPixelBufferLockBaseAddress", cv_fw);
+    LockPBfn    fn_unlock_pb   = (LockPBfn)zscam_dlsym_fw("CVPixelBufferUnlockBaseAddress", cv_fw);
+    SizePBfn    fn_pb_w        = (SizePBfn)zscam_dlsym_fw("CVPixelBufferGetWidth", cv_fw);
+    SizePBfn    fn_pb_h        = (SizePBfn)zscam_dlsym_fw("CVPixelBufferGetHeight", cv_fw);
+    SizePBfn    fn_pb_bpr      = (SizePBfn)zscam_dlsym_fw("CVPixelBufferGetBytesPerRow", cv_fw);
+    BasePBfn    fn_pb_base     = (BasePBfn)zscam_dlsym_fw("CVPixelBufferGetBaseAddress", cv_fw);
+    FmtCreateFn fn_fmt_create  = (FmtCreateFn)zscam_dlsym_fw("CMVideoFormatDescriptionCreate", cm_fw);
+    AudFmtCreateFn fn_afmt_new = (AudFmtCreateFn)zscam_dlsym_fw("CMAudioFormatDescriptionCreate", cm_fw);
+    BlockCreateFn  fn_bb_new   = (BlockCreateFn)zscam_dlsym_fw("CMBlockBufferCreateWithMemoryBlock", cm_fw);
+    BlockReplaceFn fn_bb_rep   = (BlockReplaceFn)zscam_dlsym_fw("CMBlockBufferReplaceDataBytes", cm_fw);
+    SampleCreateFn fn_sb_new   = (SampleCreateFn)zscam_dlsym_fw("CMSampleBufferCreateReady", cm_fw);
+    ImgDstCreateFn fn_dst_new  = (ImgDstCreateFn)zscam_dlsym_fw("CGImageDestinationCreateWithData", io_fw);
+    ImgDstAddFn    fn_dst_add  = (ImgDstAddFn)zscam_dlsym_fw("CGImageDestinationAddImage", io_fw);
+    ImgDstFinFn    fn_dst_fin  = (ImgDstFinFn)zscam_dlsym_fw("CGImageDestinationFinalize", io_fw);
 
     if (!fn_get_ib || !fn_lock_pb || !fn_unlock_pb || !fn_pb_w || !fn_pb_h || !fn_pb_bpr ||
         !fn_pb_base || !fn_fmt_create || !fn_bb_new || !fn_bb_rep || !fn_sb_new ||
@@ -907,13 +1007,14 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
         return;
     }
 
-    /* Lazy-init AVAssetWriter + JPEG passthrough input (outputSettings: nil -> 0 VTCompressionSession!) */
+    /* Lazy-init AVAssetWriter + JPEG + 48kHz LPCM passthrough inputs (outputSettings: nil -> 0 VTCompressionSession!) */
     if (!g_zscam.rec_writer) {
         Class w_cls   = objc_lookUpClass("AVAssetWriter");
         Class in_cls  = objc_lookUpClass("AVAssetWriterInput");
         Class url_cls = objc_lookUpClass("NSURL");
         id qt_type    = zscam_str_const("AVFileTypeQuickTimeMovie");
         id vid_media  = zscam_str_const("AVMediaTypeVideo");
+        id aud_media  = zscam_str_const("AVMediaTypeAudio");
         if (!w_cls || !in_cls || !url_cls || !qt_type || !vid_media || !g_zscam.rec_path) {
             fn_unlock_pb(pb, 1ull);
             return;
@@ -942,8 +1043,41 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
         }
         ((void(*)(id, SEL, BOOL))objc_msgSend)(vin, sel_registerName("setExpectsMediaDataInRealTime:"), YES);
         ((void(*)(id, SEL, id))objc_msgSend)(writer, sel_registerName("addInput:"), vin);
+
+        /* DU-181: Optional 48 kHz 16-bit mono LPCM passthrough audio track (zero silent PCM under dry=1). */
+        id ain = nil;
+        void *afmt = NULL;
+        if (fn_afmt_new && aud_media) {
+            zscam_asbd_t asbd;
+            memset(&asbd, 0, sizeof(asbd));
+            asbd.mSampleRate = (double)ZAVMUX_AUDIO_SAMPLE_RATE;
+            asbd.mFormatID = 0x6c70636du; /* 'lpcm' */
+            asbd.mFormatFlags = 0x0000000cu; /* kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked */
+            asbd.mBytesPerPacket = ZAVMUX_AUDIO_CHANNELS * ZAVMUX_AUDIO_BYTES_PER_SAMPLE;
+            asbd.mFramesPerPacket = 1u;
+            asbd.mBytesPerFrame = ZAVMUX_AUDIO_CHANNELS * ZAVMUX_AUDIO_BYTES_PER_SAMPLE;
+            asbd.mChannelsPerFrame = ZAVMUX_AUDIO_CHANNELS;
+            asbd.mBitsPerChannel = ZAVMUX_AUDIO_BYTES_PER_SAMPLE * 8u;
+            if (fn_afmt_new(kCFAllocatorDefault, &asbd, 0u, NULL, 0u, NULL, NULL, &afmt) == 0 && afmt) {
+                id cand_ain = ((id(*)(Class, SEL, id, id, void *))objc_msgSend)(
+                    in_cls, sel_registerName("assetWriterInputWithMediaType:outputSettings:sourceFormatHint:"),
+                    aud_media, nil, afmt);
+                if (cand_ain && ((BOOL(*)(id, SEL, id))objc_msgSend)(writer, sel_registerName("canAddInput:"), cand_ain)) {
+                    ((void(*)(id, SEL, BOOL))objc_msgSend)(cand_ain, sel_registerName("setExpectsMediaDataInRealTime:"), YES);
+                    ((void(*)(id, SEL, id))objc_msgSend)(writer, sel_registerName("addInput:"), cand_ain);
+                    ain = cand_ain;
+                } else {
+                    CFRelease((CFTypeRef)afmt);
+                    afmt = NULL;
+                }
+            }
+        }
+
         if (!((BOOL(*)(id, SEL))objc_msgSend)(writer, sel_registerName("startWriting"))) {
             CFRelease((CFTypeRef)vfmt);
+            if (afmt) {
+                CFRelease((CFTypeRef)afmt);
+            }
             fn_unlock_pb(pb, 1ull);
             return;
         }
@@ -952,10 +1086,16 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
             writer, sel_registerName("startSessionAtSourceTime:"), tzero);
         ((id(*)(id, SEL))objc_msgSend)(writer, sel_registerName("retain"));
         ((id(*)(id, SEL))objc_msgSend)(vin, sel_registerName("retain"));
+        if (ain) {
+            ((id(*)(id, SEL))objc_msgSend)(ain, sel_registerName("retain"));
+        }
         g_zscam.rec_writer = writer;
         g_zscam.rec_input = vin;
+        g_zscam.rec_audio_input = ain;
         g_zscam.rec_vfmt = vfmt;
+        g_zscam.rec_afmt = afmt;
         g_zscam.rec_start_us = now_us;
+        zavmux_init(&g_zscam.rec_avmux, now_us, ain != nil);
     }
 
     if (!((BOOL(*)(id, SEL))objc_msgSend)(g_zscam.rec_input, sel_registerName("isReadyForMoreMediaData"))) {
@@ -1020,6 +1160,52 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
                         g_zscam.rec_frames++;
                         g_zscam.rec_last_frame_us = now_us;
                         g_zscam.rec_last_pts_us = pts_us;
+                        g_zscam.rec_avmux.video_frames = g_zscam.rec_frames;
+                        g_zscam.rec_avmux.last_video_pts_us = pts_us;
+
+                        /* DU-181: Emit matched silent 48 kHz mono 16-bit LPCM chunk on dry=1 path. */
+                        if (g_zscam.rec_audio_input && g_zscam.rec_afmt &&
+                            ((BOOL(*)(id, SEL))objc_msgSend)(
+                                g_zscam.rec_audio_input, sel_registerName("isReadyForMoreMediaData"))) {
+                            uint32_t nsamp = zscam_rec_audio_samples_due(pts_us, g_zscam.rec_avmux.audio_samples);
+                            uint64_t apts = 0ull;
+                            if (nsamp > 0u && zavmux_accept_audio_chunk(&g_zscam.rec_avmux, nsamp, &apts)) {
+                                size_t abytes = (size_t)zavmux_audio_chunk_bytes(nsamp);
+                                void *zbuf = calloc(1u, abytes);
+                                void *abb = NULL;
+                                if (zbuf && fn_bb_new(kCFAllocatorDefault, NULL, abytes, kCFAllocatorDefault,
+                                                      NULL, 0u, abytes, 0u, &abb) == 0 && abb) {
+                                    if (fn_bb_rep(zbuf, abb, 0u, abytes) == 0) {
+                                        zscam_cmtiming_t ati;
+                                        ati.duration.value = 1;
+                                        ati.duration.timescale = (int32_t)ZAVMUX_AUDIO_SAMPLE_RATE;
+                                        ati.duration.flags = 1u;
+                                        ati.duration.epoch = 0;
+                                        ati.presentationTimeStamp.value = (int64_t)apts;
+                                        ati.presentationTimeStamp.timescale = (int32_t)ZAVMUX_AUDIO_SAMPLE_RATE;
+                                        ati.presentationTimeStamp.flags = 1u;
+                                        ati.presentationTimeStamp.epoch = 0;
+                                        ati.decodeTimeStamp.value = 0;
+                                        ati.decodeTimeStamp.timescale = 0;
+                                        ati.decodeTimeStamp.flags = 0u;
+                                        ati.decodeTimeStamp.epoch = 0;
+                                        size_t ssz = (size_t)(ZAVMUX_AUDIO_CHANNELS * ZAVMUX_AUDIO_BYTES_PER_SAMPLE);
+                                        void *asb = NULL;
+                                        if (fn_sb_new(kCFAllocatorDefault, abb, g_zscam.rec_afmt,
+                                                      (long)nsamp, 1, &ati, 1, &ssz, &asb) == 0 && asb) {
+                                            ((BOOL(*)(id, SEL, void *))objc_msgSend)(
+                                                g_zscam.rec_audio_input, sel_registerName("appendSampleBuffer:"), asb);
+                                            CFRelease((CFTypeRef)asb);
+                                        }
+                                    }
+                                    CFRelease((CFTypeRef)abb);
+                                }
+                                if (zbuf) {
+                                    free(zbuf);
+                                }
+                            }
+                        }
+
                         if (g_zscam.rec_frames == 1u) {
                             Class im_cls = objc_lookUpClass("UIImage");
                             if (im_cls) {
@@ -1039,7 +1225,18 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
                                 zscam_update_ui();
                             });
                         }
-                        if (g_zscam.rec_frames >= ZSCAM_REC_MAX_FRAMES) {
+                        /* DU-183: Disk headroom (<512 MiB every 15 frames), max-frames & 60 s segment cap. */
+                        uint64_t free_b = ((g_zscam.rec_frames % 15u) == 0u)
+                            ? zscam_free_disk_bytes(g_zscam.rec_dir_buf)
+                            : UINT64_MAX;
+                        uint64_t elapsed_us = (now_us >= g_zscam.rec_start_us) ? (now_us - g_zscam.rec_start_us) : 0ull;
+                        int stop_why = zscam_rec_stop_reason(free_b, g_zscam.rec_frames, elapsed_us);
+                        if (stop_why != ZSCAM_STOP_NONE) {
+                            fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO auto-stop reason=%d frames=%u elapsed_ms=%llu free_mib=%llu\n",
+                                    stop_why, g_zscam.rec_frames,
+                                    (unsigned long long)(elapsed_us / 1000ull),
+                                    (unsigned long long)(free_b == UINT64_MAX ? 0ull : (free_b >> 20)));
+                            fflush(stderr);
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 zscam_rec_stop();
                             });

@@ -324,6 +324,50 @@ static void check_names(void)
     assert(!zizhan_audio_is_webkit_gpu_process(NULL));
 }
 
+static void check_multi_app_silent_focus_and_interruption(void)
+{
+    /* DU-185: 5 concurrent third-party/system apps (WebKit.GPU, Bilibili, Kumone, SenPlayer, WeChat)
+     * competing for AVAudioSession focus + OS interruption + recovery under dry=1. */
+    Session webkit, bilibili, kumone, senplayer, wechat;
+    memset(&webkit, 0, sizeof webkit);
+    memset(&bilibili, 0, sizeof bilibili);
+    memset(&kumone, 0, sizeof kumone);
+    memset(&senplayer, 0, sizeof senplayer);
+    memset(&wechat, 0, sizeof wechat);
+    webkit.actual_mode = ZIZHAN_AUDIO_MODE_DEFAULT;
+    bilibili.actual_mode = ZIZHAN_AUDIO_MODE_DEFAULT;
+    kumone.actual_mode = ZIZHAN_AUDIO_MODE_DEFAULT;
+    senplayer.actual_mode = ZIZHAN_AUDIO_MODE_DEFAULT;
+    wechat.actual_mode = ZIZHAN_AUDIO_MODE_DEFAULT;
+    g_kernel_cmd = ZIZHAN_CAM_CMD_AUDIO_SPEAKER;
+
+    /* 1. Bilibili + WebKit start LongFormVideo / LongFormAudio playback -> downgraded to Default without churn. */
+    set_category_mode_policy(&bilibili, ZIZHAN_AUDIO_MODE_DEFAULT, ZIZHAN_ROUTE_SHARING_LONG_FORM_VIDEO, 0, 1, 0);
+    webkit_update(&webkit, ZIZHAN_ROUTE_SHARING_LONG_FORM_AUDIO, 0);
+    webkit_update(&webkit, ZIZHAN_ROUTE_SHARING_LONG_FORM_AUDIO, 0);
+    assert(bilibili.actual_policy == ZIZHAN_ROUTE_SHARING_DEFAULT);
+    assert(reported_policy(&bilibili) == ZIZHAN_ROUTE_SHARING_LONG_FORM_VIDEO);
+    assert(webkit.set_calls == 1u);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+
+    /* 2. WeChat starts a VoiceChat call -> receiver armed; Kumone/SenPlayer background category switches must NOT clobber receiver. */
+    set_category_mode_policy(&wechat, ZIZHAN_AUDIO_MODE_VOICE_CHAT, ZIZHAN_ROUTE_SHARING_DEFAULT, 0, 1, 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER && wechat.receiver_active);
+    set_category_mode_policy(&kumone, ZIZHAN_AUDIO_MODE_DEFAULT, ZIZHAN_ROUTE_SHARING_LONG_FORM_AUDIO, 0, 1, 0);
+    set_category_mode_policy(&senplayer, ZIZHAN_AUDIO_MODE_DEFAULT, ZIZHAN_ROUTE_SHARING_LONG_FORM_VIDEO, 0, 1, 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+
+    /* 3. Transient interruption refuses WeChat mode exit -> receiver stays safely armed until accepted. */
+    set_mode_result(&wechat, ZIZHAN_AUDIO_MODE_DEFAULT, 0, 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER && wechat.receiver_active);
+
+    /* 4. Interruption ends, WeChat leaves VoiceChat -> speaker restored cleanly; SenPlayer & Kumone keep LongForm read-back. */
+    set_mode(&wechat, ZIZHAN_AUDIO_MODE_DEFAULT, 0);
+    assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER && !wechat.receiver_active);
+    assert(reported_policy(&kumone) == ZIZHAN_ROUTE_SHARING_LONG_FORM_AUDIO);
+    assert(reported_policy(&senplayer) == ZIZHAN_ROUTE_SHARING_LONG_FORM_VIDEO);
+}
+
 int main(void)
 {
     check_constants();
@@ -333,6 +377,7 @@ int main(void)
     check_gate_a_receiver();
     check_hook_plan();
     check_names();
-    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, opt-outs remove hooks");
+    check_multi_app_silent_focus_and_interruption();
+    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, opt-outs remove hooks");
     return 0;
 }

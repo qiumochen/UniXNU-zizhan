@@ -110,6 +110,8 @@ static volatile uint32_t gAbortCompletedCount;
 static volatile uint64_t gSleepEntryCntv;
 static volatile uint64_t gLastAsleepMs;
 static uint32_t gAutoSleepS = 4;
+static uint32_t gAutoSleepCooldownS = 0;
+static uint32_t gAutoSleepPostBusyS = 4;
 static uint32_t gWakeAfterS = 0;
 static uint32_t gCycles = 0;
 static uint32_t gRaceTestCycles = 0;
@@ -811,17 +813,23 @@ static void coordinator(void *, wait_result_t) {
     runCyclesTest();
   }
 
-  uint32_t offSeconds = 0;
+  ZizhanAutosleepGuard autoGuard = {0u, 0u, 0};
+  uint32_t seenWakeCount = __atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE);
   for (;;) {
     IOSleep(1000);
+    const uint32_t wakeNow = __atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE);
+    if (wakeNow != seenWakeCount) {
+      seenWakeCount = wakeNow;
+      zizhan_autosleep_guard_on_wake(&autoGuard, gAutoSleepCooldownS);
+    }
     const int dispOff = (zizhan_display_power_state() == 0) ? 1 : 0;
     const int coverHold = zizhan_cover_autosleep_blocked(
         effectiveLidClosedNow(), zizhan_outer_clock_awake(), (gCycles > 0 || gRaceTestCycles > 0 || gAbWindowS >= 15) ? 1 : 0);
     const int audioBusy = zizhan_audio_sleep_busy();
     const int camBusy = zizhan_cam_sleep_busy();
     const int vpuBusy = zizhan_vpu_sleep_busy();
-    offSeconds = zizhan_autosleep_step_idle_seconds(
-        dispOff, coverHold, audioBusy, camBusy, vpuBusy, offSeconds);
+    const uint32_t offSeconds = zizhan_autosleep_guard_step(
+        &autoGuard, dispOff, coverHold, audioBusy, camBusy, vpuBusy, gAutoSleepPostBusyS);
     if (offSeconds == 0u) {
       continue;
     }
@@ -838,7 +846,7 @@ static void coordinator(void *, wait_result_t) {
         offSeconds,
         gAutoSleepS);
     if (due) {
-      offSeconds = 0;
+      autoGuard.off_seconds = 0u;
       IOLog("ZIZHAN_SLEEP: auto-sleep triggered after %us display-off\n", gAutoSleepS);
       (void)requestPlatformSleep();
     }
@@ -853,6 +861,12 @@ static void start(IOService *) {
   }
   gBoard.tick_ms = gTickMs;
   (void)PE_parse_boot_argn("zizhan_autosleep_s", &gAutoSleepS, sizeof(gAutoSleepS));
+  if (PE_parse_boot_argn("zizhan_autosleep_cooldown_s", &gAutoSleepCooldownS, sizeof(gAutoSleepCooldownS))) {
+    if (gAutoSleepCooldownS > 60U) { gAutoSleepCooldownS = 60U; }
+  }
+  if (PE_parse_boot_argn("zizhan_autosleep_post_busy_s", &gAutoSleepPostBusyS, sizeof(gAutoSleepPostBusyS))) {
+    if (gAutoSleepPostBusyS > 30U) { gAutoSleepPostBusyS = 30U; }
+  }
   if (!PE_parse_boot_argn("zizhan_sleep_wake_s", &gWakeAfterS, sizeof(gWakeAfterS))) {
     (void)PE_parse_boot_argn("platform-sleep-wake-after", &gWakeAfterS, sizeof(gWakeAfterS));
   }

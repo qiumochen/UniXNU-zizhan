@@ -582,8 +582,11 @@ def _extract_sleep(console_text: str) -> dict[str, Any]:
     exit_ms = [int(r[4]) for r in offline_rows if r[1] == "exit"]
     start_ms = [int(r[4]) for r in offline_rows if r[1] == "start"]
 
+    will_sleeps = len(re.findall(r"ZIZHAN_SLEEP:\s+WILL_SLEEP\b", console_text))
+
     return {
         "wake_count": len(wokes),
+        "will_sleep_count": will_sleeps,
         "asleep_ms_total": sum(asleep_list),
         "asleep_ms_max": max(asleep_list) if asleep_list else 0,
         "wdt_pings_total": wdt_pings_tot,
@@ -598,13 +601,29 @@ def _extract_sleep(console_text: str) -> dict[str, Any]:
 
 
 def _extract_compat_guards(console_text: str) -> dict[str, Any]:
-    """Extract Carbon R1/R2 & DU-121 daily-use compatibility guard telemetry."""
+    """Extract Carbon R1/R2, DU-121 & DU-122 daily-use compatibility guard telemetry."""
     photos_slots = len(re.findall(r"Photos MTLDevice limits guard installed on ", console_text))
     photos_patched = len(re.findall(r"MTLDevice limits patched maxTex2D=16384x16384", console_text))
     photos_zero_ctx = len(re.findall(r"Photos PXCreateContext size=0\.000x0\.000", console_text))
     photos_vk_guards = len(re.findall(r"Photos VisionKit/MPS guard installed on ", console_text))
     ipc_nonfatal = len(re.findall(r"Pong UI guard:[^\r\n]*\bfatal=0\b", console_text))
     ipc_fatal = len(re.findall(r"Pong UI guard:[^\r\n]*\bfatal=1\b", console_text))
+
+    video_matches = list(
+        re.finditer(
+            r"ZIZHAN_COMPAT_VIDEO:\s+ok=(\d+)\s+codec=(\S+)\s+frames=(\d+)\s+bytes=(\d+)\s+"
+            r"tracks=(\d+)\s+dur=([0-9.]+)\s+photos_ok=(\d+)",
+            console_text,
+        )
+    )
+    sw_video_ok = 0
+    sw_video_codec: str | None = None
+    sw_video_photos_ok = 0
+    if video_matches:
+        last_v = video_matches[-1]
+        sw_video_ok = int(last_v.group(1))
+        sw_video_codec = last_v.group(2)
+        sw_video_photos_ok = int(last_v.group(7))
 
     probe5_status = "ABSENT"
     if re.search(r"ZIZHAN_VPU_PROBE5:\s+PASS\b", console_text):
@@ -623,6 +642,9 @@ def _extract_compat_guards(console_text: str) -> dict[str, Any]:
         "photos_vk_mps_guards": photos_vk_guards,
         "ipc_3p_guard_nonfatal": ipc_nonfatal,
         "ipc_3p_guard_fatal": ipc_fatal,
+        "sw_video_record_ok": sw_video_ok,
+        "sw_video_record_codec": sw_video_codec,
+        "sw_video_record_photos_ok": sw_video_photos_ok,
         "vpu_probe5_status": probe5_status,
     }
 

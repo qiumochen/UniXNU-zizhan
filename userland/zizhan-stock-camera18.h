@@ -10,22 +10,108 @@
 #ifndef ZIZHAN_STOCK_CAMERA18_H
 #define ZIZHAN_STOCK_CAMERA18_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+enum {
+    ZSCAM_MODE_PHOTO = 0,
+    ZSCAM_MODE_VIDEO = 1,
+};
+
+#define ZSCAM_REC_MIN_INTERVAL_US 62000ull /* ~15 fps pacing cap for zero-VPU sw-mjpeg-passthrough */
+#define ZSCAM_REC_MAX_FRAMES      900u     /* 60 s safety cap (~15 fps) */
+
+static inline int zscam_mode_toggle_allowed(int rec_active) {
+    return rec_active ? 0 : 1;
+}
+
+static inline int zscam_rec_should_accept_frame(int rec_active, uint32_t frame_count,
+                                                uint64_t now_us, uint64_t last_frame_us) {
+    if (!rec_active || frame_count >= ZSCAM_REC_MAX_FRAMES) {
+        return 0;
+    }
+    if (frame_count == 0u) {
+        return 1;
+    }
+    if (now_us < last_frame_us) {
+        return 0;
+    }
+    return (now_us - last_frame_us) >= ZSCAM_REC_MIN_INTERVAL_US ? 1 : 0;
+}
+
+static inline uint64_t zscam_rec_pts_us(uint64_t now_us, uint64_t start_us,
+                                        uint64_t last_pts_us, uint32_t frame_index) {
+    if (frame_index == 0u) {
+        return 0ull;
+    }
+    uint64_t pts = (now_us > start_us) ? (now_us - start_us) : 0ull;
+    if (pts <= last_pts_us) {
+        pts = last_pts_us + 1000ull;
+    }
+    return pts;
+}
+
+static inline void zscam_status_format(char *buf, size_t cap, int active_tag, int mode,
+                                       int rec_active, unsigned saved_photos,
+                                       unsigned saved_videos, unsigned rec_frames,
+                                       uint64_t rec_elapsed_ms) {
+    if (!buf || cap == 0u) {
+        return;
+    }
+    const char *lname = (active_tag == 4) ? "0.6x 超广角" :
+                        (active_tag == 2) ? "前置自拍" : "1x 主摄";
+    if (mode == ZSCAM_MODE_VIDEO) {
+        if (rec_active) {
+            unsigned ds = (unsigned)(rec_elapsed_ms / 100ull);
+            snprintf(buf, cap, "REC %u.%us · %s · %u帧", ds / 10u, ds % 10u, lname, rec_frames);
+        } else {
+            snprintf(buf, cap, "MIX Fold 2 · %s · 录像 %u 段", lname, saved_videos);
+        }
+    } else {
+        snprintf(buf, cap, "MIX Fold 2 · %s · 已拍 %u 张", lname, saved_photos);
+    }
+}
+
+#ifndef ZIZHAN_STOCK_CAMERA_HOST_TEST
+
+#include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <dlfcn.h>
 #include <dispatch/dispatch.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
+#include <time.h>
+
+typedef struct {
+    int64_t value;
+    int32_t timescale;
+    uint32_t flags;
+    int64_t epoch;
+} zscam_cmtime_t;
+
+typedef struct {
+    zscam_cmtime_t duration;
+    zscam_cmtime_t presentationTimeStamp;
+    zscam_cmtime_t decodeTimeStamp;
+} zscam_cmtiming_t;
 
 typedef struct {
     bool installed;
     bool running_desired;
     int active_tag; /* 1 = 1x back, 4 = 0.6x ultra-wide, 2 = front */
+    int mode;       /* ZSCAM_MODE_PHOTO / ZSCAM_MODE_VIDEO */
+    int rec_active; /* atomic 0/1 */
     unsigned saved_count;
+    unsigned saved_videos;
     unsigned qr_count;
+    unsigned rec_seq;
+    unsigned rec_frames;
+    uint64_t rec_start_us;
+    uint64_t rec_last_frame_us;
+    uint64_t rec_last_pts_us;
     id window;
     id vc;
     id preview_host;
@@ -39,15 +125,40 @@ typedef struct {
     id btn_front;
     id btn_shutter_ring;
     id btn_shutter;
+    id btn_mode;
     id btn_af;
     id thumb_view;
     id session;
     id photo_out;
+    id video_out;
     id meta_out;
     id active_dev;
+    dispatch_queue_t rec_queue;
+    id rec_writer;
+    id rec_input;
+    void *rec_vfmt; /* CMVideoFormatDescriptionRef */
+    id rec_path;    /* NSString */
+    id rec_last_thumb; /* UIImage */
 } ZizhanStockCamState;
 
 static ZizhanStockCamState g_zscam;
+
+static inline uint64_t zscam_mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static inline void *zscam_dlsym_fw(const char *sym, const char *fw_path) {
+    void *p = dlsym(RTLD_DEFAULT, sym);
+    if (!p && fw_path) {
+        void *h = dlopen(fw_path, RTLD_LAZY | RTLD_GLOBAL);
+        if (h) {
+            p = dlsym(h, sym);
+        }
+    }
+    return p;
+}
 
 static inline id zscam_nsstr(const char *s) {
     Class c = objc_lookUpClass("NSString");
@@ -86,13 +197,25 @@ static void zscam_update_ui(void) {
     if (!g_zscam.vc) {
         return;
     }
-    const char *lname = (g_zscam.active_tag == 4) ? "0.6x 超广角" :
-                        (g_zscam.active_tag == 2) ? "前置自拍" : "1x 主摄";
+    int rec_on = __atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE);
+    uint64_t elapsed_ms = 0ull;
+    if (rec_on && g_zscam.rec_start_us > 0ull) {
+        uint64_t now = zscam_mono_us();
+        if (now > g_zscam.rec_start_us) {
+            elapsed_ms = (now - g_zscam.rec_start_us) / 1000ull;
+        }
+    }
     char buf[128];
-    snprintf(buf, sizeof(buf), "MIX Fold 2 · %s · 已拍 %u 张", lname, g_zscam.saved_count);
+    zscam_status_format(buf, sizeof(buf), g_zscam.active_tag, g_zscam.mode, rec_on,
+                        g_zscam.saved_count, g_zscam.saved_videos, g_zscam.rec_frames, elapsed_ms);
     if (g_zscam.status_label) {
         ((void(*)(id, SEL, id))objc_msgSend)(
             g_zscam.status_label, sel_registerName("setText:"), zscam_nsstr(buf));
+        id st_bg = (g_zscam.mode == ZSCAM_MODE_VIDEO && rec_on)
+            ? zscam_color(0.76, 0.12, 0.14, 0.88)
+            : zscam_color(0.06, 0.07, 0.10, 0.72);
+        ((void(*)(id, SEL, id))objc_msgSend)(
+            g_zscam.status_label, sel_registerName("setBackgroundColor:"), st_bg);
     }
     id active_bg = zscam_color(0.98, 0.80, 0.08, 1.0);
     id idle_bg   = zscam_color(0.14, 0.16, 0.20, 0.82);
@@ -110,6 +233,27 @@ static void zscam_update_ui(void) {
         ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
             btns[i], sel_registerName("setTitleColor:forState:"),
             sel ? dark_txt : light_txt, 0ul);
+    }
+    if (g_zscam.btn_mode) {
+        const char *mtxt = (g_zscam.mode == ZSCAM_MODE_VIDEO) ? "录像" : "照片";
+        ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
+            g_zscam.btn_mode, sel_registerName("setTitle:forState:"), zscam_nsstr(mtxt), 0ul);
+        ((void(*)(id, SEL, id))objc_msgSend)(
+            g_zscam.btn_mode, sel_registerName("setBackgroundColor:"),
+            (g_zscam.mode == ZSCAM_MODE_VIDEO) ? zscam_color(0.86, 0.20, 0.20, 0.92)
+                                               : zscam_color(0.18, 0.22, 0.30, 0.88));
+    }
+    if (g_zscam.btn_shutter) {
+        id sh_col = (g_zscam.mode == ZSCAM_MODE_VIDEO)
+            ? zscam_color(0.94, 0.20, 0.20, 0.98)
+            : zscam_color(1.0, 1.0, 1.0, 0.96);
+        ((void(*)(id, SEL, id))objc_msgSend)(
+            g_zscam.btn_shutter, sel_registerName("setBackgroundColor:"), sh_col);
+        id slyr = ((id(*)(id, SEL))objc_msgSend)(g_zscam.btn_shutter, sel_registerName("layer"));
+        if (slyr) {
+            CGFloat rad = (g_zscam.mode == ZSCAM_MODE_VIDEO && rec_on) ? 10.0 : 30.0;
+            ((void(*)(id, SEL, CGFloat))objc_msgSend)(slyr, sel_registerName("setCornerRadius:"), rad);
+        }
     }
 }
 
@@ -222,6 +366,39 @@ static void zscam_setup_session(void) {
         sel_registerName("init"));
     if (((BOOL(*)(id, SEL, id))objc_msgSend)(g_zscam.session, sel_registerName("canAddOutput:"), g_zscam.photo_out)) {
         ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.session, sel_registerName("addOutput:"), g_zscam.photo_out);
+    }
+    Class vdo_cls = objc_lookUpClass("AVCaptureVideoDataOutput");
+    Class dict_cls = objc_lookUpClass("NSDictionary");
+    Class num_cls = objc_lookUpClass("NSNumber");
+    if (vdo_cls && dict_cls && num_cls) {
+        g_zscam.rec_queue = dispatch_queue_create("com.zizhan.stockcam.rec", DISPATCH_QUEUE_SERIAL);
+        g_zscam.video_out = ((id(*)(id, SEL))objc_msgSend)(
+            ((id(*)(Class, SEL))objc_msgSend)(vdo_cls, sel_registerName("alloc")),
+            sel_registerName("init"));
+        id fmt_key = zscam_str_const("kCVPixelBufferPixelFormatTypeKey");
+        if (!fmt_key) {
+            void *p = zscam_dlsym_fw("kCVPixelBufferPixelFormatTypeKey",
+                                     "/System/Library/Frameworks/CoreVideo.framework/CoreVideo");
+            fmt_key = p ? *(id *)p : nil;
+        }
+        if (fmt_key && g_zscam.video_out) {
+            id bgra_num = ((id(*)(Class, SEL, unsigned int))objc_msgSend)(
+                num_cls, sel_registerName("numberWithUnsignedInt:"), 0x42475241u /* kCVPixelFormatType_32BGRA */);
+            id vsettings = ((id(*)(Class, SEL, id, id))objc_msgSend)(
+                dict_cls, sel_registerName("dictionaryWithObject:forKey:"), bgra_num, fmt_key);
+            ((void(*)(id, SEL, id))objc_msgSend)(
+                g_zscam.video_out, sel_registerName("setVideoSettings:"), vsettings);
+        }
+        if (g_zscam.video_out && g_zscam.rec_queue) {
+            ((void(*)(id, SEL, BOOL))objc_msgSend)(
+                g_zscam.video_out, sel_registerName("setAlwaysDiscardsLateVideoFrames:"), YES);
+            ((void(*)(id, SEL, id, dispatch_queue_t))objc_msgSend)(
+                g_zscam.video_out, sel_registerName("setSampleBufferDelegate:queue:"),
+                g_zscam.vc, g_zscam.rec_queue);
+            if (((BOOL(*)(id, SEL, id))objc_msgSend)(g_zscam.session, sel_registerName("canAddOutput:"), g_zscam.video_out)) {
+                ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.session, sel_registerName("addOutput:"), g_zscam.video_out);
+            }
+        }
     }
     if (meta_cls) {
         g_zscam.meta_out = ((id(*)(id, SEL))objc_msgSend)(
@@ -338,16 +515,18 @@ static void zscam_vc_viewDidLoad(id self, SEL _cmd) {
     g_zscam.btn_06    = zscam_make_btn("0.6x", self, sel_registerName("zscamOnLens:"), 4l, 15.0);
     g_zscam.btn_1x    = zscam_make_btn("1x",   self, sel_registerName("zscamOnLens:"), 1l, 15.0);
     g_zscam.btn_front = zscam_make_btn("前置", self, sel_registerName("zscamOnLens:"), 2l, 15.0);
-    g_zscam.btn_af    = zscam_make_btn("AF",   self, sel_registerName("zscamOnAf"),   10l, 15.0);
+    g_zscam.btn_mode  = zscam_make_btn("照片", self, sel_registerName("zscamOnMode"),  30l, 14.0);
+    g_zscam.btn_af    = zscam_make_btn("AF",   self, sel_registerName("zscamOnAf"),   10l, 14.0);
+    ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.btn_mode, sel_registerName("setBackgroundColor:"), zscam_color(0.18, 0.22, 0.30, 0.88));
     ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.btn_af, sel_registerName("setBackgroundColor:"), zscam_color(0.18, 0.22, 0.30, 0.88));
 
-    id pill_btns[4] = {g_zscam.btn_06, g_zscam.btn_1x, g_zscam.btn_front, g_zscam.btn_af};
-    for (int i = 0; i < 4; ++i) {
+    id pill_btns[5] = {g_zscam.btn_06, g_zscam.btn_1x, g_zscam.btn_front, g_zscam.btn_mode, g_zscam.btn_af};
+    for (int i = 0; i < 5; ++i) {
         if (!pill_btns[i]) {
             continue;
         }
         id lyr = ((id(*)(id, SEL))objc_msgSend)(pill_btns[i], sel_registerName("layer"));
-        ((void(*)(id, SEL, CGFloat))objc_msgSend)(lyr, sel_registerName("setCornerRadius:"), (CGFloat)18.0);
+        ((void(*)(id, SEL, CGFloat))objc_msgSend)(lyr, sel_registerName("setCornerRadius:"), (CGFloat)16.0);
         ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.dock_view, sel_registerName("addSubview:"), pill_btns[i]);
     }
 
@@ -464,10 +643,15 @@ static void zscam_vc_layout(id self, SEL _cmd) {
             g_zscam.btn_shutter, sel_registerName("setFrame:"),
             CGRectMake(cx - 30.0, sh_y + 8.0, 60.0, 60.0));
     }
+    if (g_zscam.btn_mode) {
+        ((void(*)(id, SEL, CGRect))objc_msgSend)(
+            g_zscam.btn_mode, sel_registerName("setFrame:"),
+            CGRectMake(cx + 68.0, sh_y + 2.0, 62.0, 32.0));
+    }
     if (g_zscam.btn_af) {
         ((void(*)(id, SEL, CGRect))objc_msgSend)(
             g_zscam.btn_af, sel_registerName("setFrame:"),
-            CGRectMake(cx + 68.0, sh_y + 20.0, 62.0, 36.0));
+            CGRectMake(cx + 68.0, sh_y + 40.0, 62.0, 32.0));
     }
     if (g_zscam.thumb_view) {
         ((void(*)(id, SEL, CGRect))objc_msgSend)(
@@ -476,10 +660,383 @@ static void zscam_vc_layout(id self, SEL _cmd) {
     }
 }
 
+static void zscam_rec_release_writer_locked(void) {
+    if (g_zscam.rec_input) {
+        ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_input, sel_registerName("release"));
+        g_zscam.rec_input = nil;
+    }
+    if (g_zscam.rec_writer) {
+        ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_writer, sel_registerName("release"));
+        g_zscam.rec_writer = nil;
+    }
+    if (g_zscam.rec_vfmt) {
+        CFRelease((CFTypeRef)g_zscam.rec_vfmt);
+        g_zscam.rec_vfmt = NULL;
+    }
+    if (g_zscam.rec_path) {
+        ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_path, sel_registerName("release"));
+        g_zscam.rec_path = nil;
+    }
+    if (g_zscam.rec_last_thumb) {
+        ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_last_thumb, sel_registerName("release"));
+        g_zscam.rec_last_thumb = nil;
+    }
+}
+
+static void zscam_rec_stop(void) {
+    int was_active = __atomic_exchange_n(&g_zscam.rec_active, 0, __ATOMIC_ACQ_REL);
+    if (!was_active) {
+        return;
+    }
+    zscam_update_ui();
+    if (!g_zscam.rec_queue) {
+        return;
+    }
+    dispatch_async(g_zscam.rec_queue, ^{
+        id writer = g_zscam.rec_writer;
+        id input  = g_zscam.rec_input;
+        id path   = g_zscam.rec_path;
+        id thumb  = g_zscam.rec_last_thumb;
+        unsigned frames = g_zscam.rec_frames;
+        int lens = g_zscam.active_tag;
+        if (!writer || !input || !path || frames == 0u) {
+            fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO abort frames=%u lens=%d\n", frames, lens);
+            fflush(stderr);
+            zscam_rec_release_writer_locked();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                zscam_update_ui();
+            });
+            return;
+        }
+        ((id(*)(id, SEL))objc_msgSend)(writer, sel_registerName("retain"));
+        ((id(*)(id, SEL))objc_msgSend)(path, sel_registerName("retain"));
+        if (thumb) {
+            ((id(*)(id, SEL))objc_msgSend)(thumb, sel_registerName("retain"));
+        }
+        ((void(*)(id, SEL))objc_msgSend)(input, sel_registerName("markAsFinished"));
+        zscam_rec_release_writer_locked();
+
+        void (^done_blk)(void) = ^{
+            long st = ((long(*)(id, SEL))objc_msgSend)(writer, sel_registerName("status"));
+            Class fm_cls = objc_lookUpClass("NSFileManager");
+            unsigned long fsize = 0ul;
+            if (fm_cls) {
+                id fm = ((id(*)(Class, SEL))objc_msgSend)(fm_cls, sel_registerName("defaultManager"));
+                id err = nil;
+                id attrs = ((id(*)(id, SEL, id, id *))objc_msgSend)(
+                    fm, sel_registerName("attributesOfItemAtPath:error:"), path, &err);
+                if (attrs) {
+                    id sz_obj = ((id(*)(id, SEL, id))objc_msgSend)(
+                        attrs, sel_registerName("objectForKey:"), zscam_nsstr("NSFileSize"));
+                    if (sz_obj) {
+                        fsize = ((unsigned long(*)(id, SEL))objc_msgSend)(
+                            sz_obj, sel_registerName("unsignedLongLongValue"));
+                    }
+                }
+            }
+            if (st == 2l /* AVAssetWriterStatusCompleted */ && fsize > 1024ul) {
+                typedef void (*SaveVidFn)(id, id, SEL, void *);
+                SaveVidFn save_vid = (SaveVidFn)zscam_dlsym_fw(
+                    "UISaveVideoAtPathToSavedPhotosAlbum",
+                    "/System/Library/Frameworks/UIKit.framework/UIKit");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (thumb && g_zscam.thumb_view) {
+                        ((void(*)(id, SEL, id))objc_msgSend)(
+                            g_zscam.thumb_view, sel_registerName("setImage:"), thumb);
+                    }
+                    if (save_vid) {
+                        save_vid(path, nil, NULL, NULL);
+                    }
+                    g_zscam.saved_videos++;
+                    zscam_update_ui();
+                    fprintf(stderr,
+                            "ZIZHAN_STOCK_CAMERA: VIDEO saved=%luB frames=%u lens=%d codec=sw-mjpeg-passthrough count=%u\n",
+                            fsize, frames, lens, g_zscam.saved_videos);
+                    fflush(stderr);
+                    if (thumb) {
+                        ((void(*)(id, SEL))objc_msgSend)(thumb, sel_registerName("release"));
+                    }
+                    ((void(*)(id, SEL))objc_msgSend)(path, sel_registerName("release"));
+                    ((void(*)(id, SEL))objc_msgSend)(writer, sel_registerName("release"));
+                });
+            } else {
+                fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO fail status=%ld bytes=%lu frames=%u\n",
+                        st, fsize, frames);
+                fflush(stderr);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    zscam_update_ui();
+                    if (thumb) {
+                        ((void(*)(id, SEL))objc_msgSend)(thumb, sel_registerName("release"));
+                    }
+                    ((void(*)(id, SEL))objc_msgSend)(path, sel_registerName("release"));
+                    ((void(*)(id, SEL))objc_msgSend)(writer, sel_registerName("release"));
+                });
+            }
+        };
+        ((void(*)(id, SEL, void (^)(void)))objc_msgSend)(
+            writer, sel_registerName("finishWritingWithCompletionHandler:"), done_blk);
+    });
+}
+
+static void zscam_rec_start(void) {
+    if (!g_zscam.rec_queue || __atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    g_zscam.rec_seq++;
+    unsigned seq = g_zscam.rec_seq;
+    g_zscam.rec_frames = 0u;
+    g_zscam.rec_start_us = zscam_mono_us();
+    g_zscam.rec_last_frame_us = 0ull;
+    g_zscam.rec_last_pts_us = 0ull;
+    dispatch_async(g_zscam.rec_queue, ^{
+        zscam_rec_release_writer_locked();
+        char pbuf[256];
+        snprintf(pbuf, sizeof(pbuf), "/tmp/zizhan_cam_rec_%u.mov", seq);
+        id path = zscam_nsstr(pbuf);
+        if (path) {
+            ((id(*)(id, SEL))objc_msgSend)(path, sel_registerName("retain"));
+            g_zscam.rec_path = path;
+            Class fm_cls = objc_lookUpClass("NSFileManager");
+            if (fm_cls) {
+                id fm = ((id(*)(Class, SEL))objc_msgSend)(fm_cls, sel_registerName("defaultManager"));
+                ((BOOL(*)(id, SEL, id, id *))objc_msgSend)(
+                    fm, sel_registerName("removeItemAtPath:error:"), path, NULL);
+            }
+        }
+    });
+    __atomic_store_n(&g_zscam.rec_active, 1, __ATOMIC_RELEASE);
+    zscam_update_ui();
+    fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO start seq=%u lens=%d codec=sw-mjpeg-passthrough\n",
+            seq, g_zscam.active_tag);
+    fflush(stderr);
+}
+
+static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn) {
+    (void)self; (void)_cmd; (void)output; (void)conn;
+    if (!sbuf || !__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint64_t now_us = zscam_mono_us();
+    if (!zscam_rec_should_accept_frame(1, g_zscam.rec_frames, now_us, g_zscam.rec_last_frame_us)) {
+        return;
+    }
+
+    typedef void *(*GetImgBufFn)(void *);
+    typedef int (*LockPBfn)(void *, uint64_t);
+    typedef size_t (*SizePBfn)(void *);
+    typedef void *(*BasePBfn)(void *);
+    typedef int32_t (*FmtCreateFn)(CFAllocatorRef, uint32_t, int32_t, int32_t, CFDictionaryRef, void **);
+    typedef int32_t (*BlockCreateFn)(CFAllocatorRef, void *, size_t, CFAllocatorRef, const void *, size_t, size_t, uint32_t, void **);
+    typedef int32_t (*BlockReplaceFn)(const void *, void *, size_t, size_t);
+    typedef int32_t (*SampleCreateFn)(CFAllocatorRef, void *, void *, long, long, const zscam_cmtiming_t *, long, const size_t *, void **);
+    typedef void *(*ImgDstCreateFn)(CFMutableDataRef, CFStringRef, size_t, CFDictionaryRef);
+    typedef void (*ImgDstAddFn)(void *, CGImageRef, CFDictionaryRef);
+    typedef bool (*ImgDstFinFn)(void *);
+
+    const char *cm_fw = "/System/Library/Frameworks/CoreMedia.framework/CoreMedia";
+    const char *cv_fw = "/System/Library/Frameworks/CoreVideo.framework/CoreVideo";
+    const char *io_fw = "/System/Library/Frameworks/ImageIO.framework/ImageIO";
+
+    GetImgBufFn fn_get_ib     = (GetImgBufFn)zscam_dlsym_fw("CMSampleBufferGetImageBuffer", cm_fw);
+    LockPBfn    fn_lock_pb    = (LockPBfn)zscam_dlsym_fw("CVPixelBufferLockBaseAddress", cv_fw);
+    LockPBfn    fn_unlock_pb  = (LockPBfn)zscam_dlsym_fw("CVPixelBufferUnlockBaseAddress", cv_fw);
+    SizePBfn    fn_pb_w       = (SizePBfn)zscam_dlsym_fw("CVPixelBufferGetWidth", cv_fw);
+    SizePBfn    fn_pb_h       = (SizePBfn)zscam_dlsym_fw("CVPixelBufferGetHeight", cv_fw);
+    SizePBfn    fn_pb_bpr     = (SizePBfn)zscam_dlsym_fw("CVPixelBufferGetBytesPerRow", cv_fw);
+    BasePBfn    fn_pb_base    = (BasePBfn)zscam_dlsym_fw("CVPixelBufferGetBaseAddress", cv_fw);
+    FmtCreateFn fn_fmt_create = (FmtCreateFn)zscam_dlsym_fw("CMVideoFormatDescriptionCreate", cm_fw);
+    BlockCreateFn  fn_bb_new  = (BlockCreateFn)zscam_dlsym_fw("CMBlockBufferCreateWithMemoryBlock", cm_fw);
+    BlockReplaceFn fn_bb_rep  = (BlockReplaceFn)zscam_dlsym_fw("CMBlockBufferReplaceDataBytes", cm_fw);
+    SampleCreateFn fn_sb_new  = (SampleCreateFn)zscam_dlsym_fw("CMSampleBufferCreateReady", cm_fw);
+    ImgDstCreateFn fn_dst_new = (ImgDstCreateFn)zscam_dlsym_fw("CGImageDestinationCreateWithData", io_fw);
+    ImgDstAddFn    fn_dst_add = (ImgDstAddFn)zscam_dlsym_fw("CGImageDestinationAddImage", io_fw);
+    ImgDstFinFn    fn_dst_fin = (ImgDstFinFn)zscam_dlsym_fw("CGImageDestinationFinalize", io_fw);
+
+    if (!fn_get_ib || !fn_lock_pb || !fn_unlock_pb || !fn_pb_w || !fn_pb_h || !fn_pb_bpr ||
+        !fn_pb_base || !fn_fmt_create || !fn_bb_new || !fn_bb_rep || !fn_sb_new ||
+        !fn_dst_new || !fn_dst_add || !fn_dst_fin) {
+        return;
+    }
+
+    void *pb = fn_get_ib(sbuf);
+    if (!pb || fn_lock_pb(pb, 1ull /* kCVPixelBufferLock_ReadOnly */) != 0) {
+        return;
+    }
+    size_t w = fn_pb_w(pb);
+    size_t h = fn_pb_h(pb);
+    size_t bpr = fn_pb_bpr(pb);
+    const void *base = fn_pb_base(pb);
+    if (!base || w < 16u || h < 16u || bpr < w * 4u) {
+        fn_unlock_pb(pb, 1ull);
+        return;
+    }
+
+    /* Lazy-init AVAssetWriter + JPEG passthrough input (outputSettings: nil -> 0 VTCompressionSession!) */
+    if (!g_zscam.rec_writer) {
+        Class w_cls   = objc_lookUpClass("AVAssetWriter");
+        Class in_cls  = objc_lookUpClass("AVAssetWriterInput");
+        Class url_cls = objc_lookUpClass("NSURL");
+        id qt_type    = zscam_str_const("AVFileTypeQuickTimeMovie");
+        id vid_media  = zscam_str_const("AVMediaTypeVideo");
+        if (!w_cls || !in_cls || !url_cls || !qt_type || !vid_media || !g_zscam.rec_path) {
+            fn_unlock_pb(pb, 1ull);
+            return;
+        }
+        id url = ((id(*)(Class, SEL, id))objc_msgSend)(url_cls, sel_registerName("fileURLWithPath:"), g_zscam.rec_path);
+        id err = nil;
+        id writer = ((id(*)(Class, SEL, id, id, id *))objc_msgSend)(
+            w_cls, sel_registerName("assetWriterWithURL:fileType:error:"), url, qt_type, &err);
+        void *vfmt = NULL;
+        int32_t fst = fn_fmt_create(kCFAllocatorDefault, 0x6a706567u /* 'jpeg' */,
+                                    (int32_t)w, (int32_t)h, NULL, &vfmt);
+        if (!writer || fst != 0 || !vfmt) {
+            if (vfmt) {
+                CFRelease((CFTypeRef)vfmt);
+            }
+            fn_unlock_pb(pb, 1ull);
+            return;
+        }
+        id vin = ((id(*)(Class, SEL, id, id, void *))objc_msgSend)(
+            in_cls, sel_registerName("assetWriterInputWithMediaType:outputSettings:sourceFormatHint:"),
+            vid_media, nil, vfmt);
+        if (!vin || !((BOOL(*)(id, SEL, id))objc_msgSend)(writer, sel_registerName("canAddInput:"), vin)) {
+            CFRelease((CFTypeRef)vfmt);
+            fn_unlock_pb(pb, 1ull);
+            return;
+        }
+        ((void(*)(id, SEL, BOOL))objc_msgSend)(vin, sel_registerName("setExpectsMediaDataInRealTime:"), YES);
+        ((void(*)(id, SEL, id))objc_msgSend)(writer, sel_registerName("addInput:"), vin);
+        if (!((BOOL(*)(id, SEL))objc_msgSend)(writer, sel_registerName("startWriting"))) {
+            CFRelease((CFTypeRef)vfmt);
+            fn_unlock_pb(pb, 1ull);
+            return;
+        }
+        zscam_cmtime_t tzero = {0, 1000000, 1u /* kCMTimeFlags_Valid */, 0};
+        ((void(*)(id, SEL, zscam_cmtime_t))objc_msgSend)(
+            writer, sel_registerName("startSessionAtSourceTime:"), tzero);
+        ((id(*)(id, SEL))objc_msgSend)(writer, sel_registerName("retain"));
+        ((id(*)(id, SEL))objc_msgSend)(vin, sel_registerName("retain"));
+        g_zscam.rec_writer = writer;
+        g_zscam.rec_input = vin;
+        g_zscam.rec_vfmt = vfmt;
+        g_zscam.rec_start_us = now_us;
+    }
+
+    if (!((BOOL(*)(id, SEL))objc_msgSend)(g_zscam.rec_input, sel_registerName("isReadyForMoreMediaData"))) {
+        fn_unlock_pb(pb, 1ull);
+        return;
+    }
+
+    /* Encode BGRA pixel buffer to JPEG via pure-SW ImageIO CGImageDestination */
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, base, bpr * h, NULL);
+    CGImageRef cgimg = (cs && dp)
+        ? CGImageCreate(w, h, 8u, 32u, bpr, cs,
+                        (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little),
+                        dp, NULL, false, kCGRenderingIntentDefault)
+        : NULL;
+    CFMutableDataRef jpg = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    bool jpg_ok = false;
+    if (cgimg && jpg) {
+        void *dst = fn_dst_new(jpg, CFSTR("public.jpeg"), 1u, NULL);
+        if (dst) {
+            fn_dst_add(dst, cgimg, NULL);
+            jpg_ok = fn_dst_fin(dst);
+            CFRelease((CFTypeRef)dst);
+        }
+    }
+    if (cgimg) {
+        CGImageRelease(cgimg);
+    }
+    if (dp) {
+        CGDataProviderRelease(dp);
+    }
+    if (cs) {
+        CGColorSpaceRelease(cs);
+    }
+    fn_unlock_pb(pb, 1ull);
+
+    if (jpg_ok && jpg && CFDataGetLength(jpg) > 128) {
+        const UInt8 *jbytes = CFDataGetBytePtr(jpg);
+        size_t jlen = (size_t)CFDataGetLength(jpg);
+        void *bb = NULL;
+        if (fn_bb_new(kCFAllocatorDefault, NULL, jlen, kCFAllocatorDefault, NULL, 0u, jlen, 0u, &bb) == 0 && bb) {
+            if (fn_bb_rep(jbytes, bb, 0u, jlen) == 0) {
+                uint64_t pts_us = zscam_rec_pts_us(now_us, g_zscam.rec_start_us,
+                                                   g_zscam.rec_last_pts_us, g_zscam.rec_frames);
+                zscam_cmtiming_t ti;
+                ti.duration.value = 66667;
+                ti.duration.timescale = 1000000;
+                ti.duration.flags = 1u;
+                ti.duration.epoch = 0;
+                ti.presentationTimeStamp.value = (int64_t)pts_us;
+                ti.presentationTimeStamp.timescale = 1000000;
+                ti.presentationTimeStamp.flags = 1u;
+                ti.presentationTimeStamp.epoch = 0;
+                ti.decodeTimeStamp.value = 0;
+                ti.decodeTimeStamp.timescale = 0;
+                ti.decodeTimeStamp.flags = 0u; /* kCMTimeInvalid */
+                ti.decodeTimeStamp.epoch = 0;
+                void *out_sb = NULL;
+                if (fn_sb_new(kCFAllocatorDefault, bb, g_zscam.rec_vfmt, 1, 1, &ti, 1, &jlen, &out_sb) == 0 && out_sb) {
+                    if (((BOOL(*)(id, SEL, void *))objc_msgSend)(
+                            g_zscam.rec_input, sel_registerName("appendSampleBuffer:"), out_sb)) {
+                        g_zscam.rec_frames++;
+                        g_zscam.rec_last_frame_us = now_us;
+                        g_zscam.rec_last_pts_us = pts_us;
+                        if (g_zscam.rec_frames == 1u) {
+                            Class im_cls = objc_lookUpClass("UIImage");
+                            if (im_cls) {
+                                id th = ((id(*)(Class, SEL, id))objc_msgSend)(
+                                    im_cls, sel_registerName("imageWithData:"), (id)jpg);
+                                if (th) {
+                                    ((id(*)(id, SEL))objc_msgSend)(th, sel_registerName("retain"));
+                                    if (g_zscam.rec_last_thumb) {
+                                        ((void(*)(id, SEL))objc_msgSend)(g_zscam.rec_last_thumb, sel_registerName("release"));
+                                    }
+                                    g_zscam.rec_last_thumb = th;
+                                }
+                            }
+                        }
+                        if ((g_zscam.rec_frames % 5u) == 0u || g_zscam.rec_frames == 1u) {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                zscam_update_ui();
+                            });
+                        }
+                        if (g_zscam.rec_frames >= ZSCAM_REC_MAX_FRAMES) {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                zscam_rec_stop();
+                            });
+                        }
+                    }
+                    CFRelease((CFTypeRef)out_sb);
+                }
+            }
+            CFRelease((CFTypeRef)bb);
+        }
+    }
+    if (jpg) {
+        CFRelease(jpg);
+    }
+}
+
+static void zscam_on_mode(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    if (!zscam_mode_toggle_allowed(__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE))) {
+        return;
+    }
+    g_zscam.mode = (g_zscam.mode == ZSCAM_MODE_PHOTO) ? ZSCAM_MODE_VIDEO : ZSCAM_MODE_PHOTO;
+    zscam_update_ui();
+    fprintf(stderr, "ZIZHAN_STOCK_CAMERA: MODE=%s\n",
+            (g_zscam.mode == ZSCAM_MODE_VIDEO) ? "video" : "photo");
+    fflush(stderr);
+}
+
 static void zscam_on_lens(id self, SEL _cmd, id sender) {
     (void)self;
     (void)_cmd;
-    if (!sender) {
+    if (!sender || !zscam_mode_toggle_allowed(__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE))) {
         return;
     }
     int tag = (int)((long(*)(id, SEL))objc_msgSend)(sender, sel_registerName("tag"));
@@ -509,6 +1066,14 @@ static void zscam_on_af(id self, SEL _cmd) {
 
 static void zscam_on_shutter(id self, SEL _cmd) {
     (void)_cmd;
+    if (g_zscam.mode == ZSCAM_MODE_VIDEO) {
+        if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+            zscam_rec_stop();
+        } else {
+            zscam_rec_start();
+        }
+        return;
+    }
     if (!g_zscam.photo_out) {
         return;
     }
@@ -601,10 +1166,13 @@ static Class zscam_register_vc_class(void) {
     class_addMethod(cls, sel_registerName("viewDidLoad"), (IMP)zscam_vc_viewDidLoad, "v@:");
     class_addMethod(cls, sel_registerName("viewDidLayoutSubviews"), (IMP)zscam_vc_layout, "v@:");
     class_addMethod(cls, sel_registerName("zscamOnLens:"), (IMP)zscam_on_lens, "v@:@");
+    class_addMethod(cls, sel_registerName("zscamOnMode"), (IMP)zscam_on_mode, "v@:");
     class_addMethod(cls, sel_registerName("zscamOnAf"), (IMP)zscam_on_af, "v@:");
     class_addMethod(cls, sel_registerName("zscamOnShutter"), (IMP)zscam_on_shutter, "v@:");
     class_addMethod(cls, sel_registerName("captureOutput:didFinishProcessingPhoto:error:"),
                     (IMP)zscam_photo_done, "v@:@@@");
+    class_addMethod(cls, sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:"),
+                    (IMP)zscam_video_sample, "v@:@^v@");
     class_addMethod(cls, sel_registerName("captureOutput:didOutputMetadataObjects:fromConnection:"),
                     (IMP)zscam_meta_done, "v@:@@@");
     objc_registerClassPair(cls);
@@ -666,6 +1234,9 @@ static void zscam_app_active(id self, SEL _cmd, id app) {
 
 static void zscam_app_background(id self, SEL _cmd, id app) {
     (void)self; (void)_cmd; (void)app;
+    if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+        zscam_rec_stop();
+    }
     g_zscam.running_desired = false;
     if (g_zscam.session && ((BOOL(*)(id, SEL))objc_msgSend)(g_zscam.session, sel_registerName("isRunning"))) {
         ((void(*)(id, SEL))objc_msgSend)(g_zscam.session, sel_registerName("stopRunning"));
@@ -730,5 +1301,7 @@ static void zizhan_stock_camera_image(const struct mach_header *header, intptr_t
         zizhan_stock_camera_install(g_zscam_progname, false);
     }
 }
+
+#endif /* !ZIZHAN_STOCK_CAMERA_HOST_TEST */
 
 #endif /* ZIZHAN_STOCK_CAMERA18_H */

@@ -431,6 +431,8 @@ class KlogDoctorHostTests(unittest.TestCase):
                 "Pong UI18: Photos VisionKit/MPS guard installed on +[VKCImageAnalyzer deviceSupportsImageAnalysis]",
                 "Pong UI18: Photos VisionKit/MPS guard installed on +[PUOneUpVisualImageAnalyzingController canPerformAnalysisWithEnabled:browsingViewModel:assetViewModel:]",
                 "Pong UI guard: WeChat[449] reason=0x200000 code=0x2020000000003603 fatal=0",
+                "ZIZHAN_COMPAT_VIDEO: ok=1 codec=sw-mjpeg-passthrough frames=30 bytes=1553545 tracks=1 dur=2.00 photos_ok=1 err=none",
+                "ZIZHAN_SLEEP: WILL_SLEEP lid=open power_key_ready=1 wake_after=15s tick_ms=250",
                 "ZIZHAN_VPU_PROBE5: STEP E4_start_raw_ack val=0x5",
                 "ZIZHAN_VPU_PROBE5: STEP E5_queue_raw_ring val=0x28088000",
             ]
@@ -445,7 +447,11 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(cg["photos_vk_mps_guards"], 2)
             self.assertEqual(cg["ipc_3p_guard_nonfatal"], 1)
             self.assertEqual(cg["ipc_3p_guard_fatal"], 0)
+            self.assertEqual(cg["sw_video_record_ok"], 1)
+            self.assertEqual(cg["sw_video_record_codec"], "sw-mjpeg-passthrough")
+            self.assertEqual(cg["sw_video_record_photos_ok"], 1)
             self.assertEqual(cg["vpu_probe5_status"], "STEP:E5_queue_raw_ring")
+            self.assertEqual(doc["sleep"]["will_sleep_count"], 1)
 
 
 if __name__ == "__main__":

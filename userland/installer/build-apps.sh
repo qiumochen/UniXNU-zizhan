@@ -71,6 +71,8 @@ def write_plist(app_dir: pathlib.Path, disp: str, exe: str, bid: str, url_scheme
   <key>CFBundleVersion</key><string>4</string>
 {url_block}  <key>LSRequiresIPhoneOS</key><true/>
   <key>NSCameraUsageDescription</key><string>验证 MIX Fold 2 系统级三摄预览、对焦与扫码</string>
+  <key>NSPhotoLibraryAddUsageDescription</key><string>保存零 VPU 兼容套件录制的视频与照片至系统相册</string>
+  <key>NSPhotoLibraryUsageDescription</key><string>读取并写入系统相册媒体用于兼容性验证</string>
   <key>NSLocationWhenInUseUsageDescription</key><string>验证 MIX Fold 2 CoreLocation GNSS 定位</string>
   <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
   <key>NSAppTransportSecurity</key>

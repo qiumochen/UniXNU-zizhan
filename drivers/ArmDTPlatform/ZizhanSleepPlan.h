@@ -362,4 +362,62 @@ static inline int zizhan_sleep_has_powered_on_action(uint32_t was_sleeping,
     return ZizhanWakeActionWoke;
 }
 
+/* DU-155: Guard against high-frequency auto-sleep churn colliding with background camera/VPU/audio
+ * teardown (observed on DU-80 R7 after 52 back-to-back 15 s timer wakes + camera/stop -> 30 s
+ * IOPMrootDomain hang). Normal display-off sleep (no subsystem activity, wake_cooldown_s=0) stays
+ * at the exact existing autosleep_s (4 s) for <1 W deep sleep; after a subsystem busy 1 -> 0 edge,
+ * hold off auto-sleep for post_busy_settle_s extra seconds before counting autosleep_s. */
+typedef struct {
+    uint32_t off_seconds;
+    uint32_t cooldown_rem_s;
+    int prev_subsys_busy;
+} ZizhanAutosleepGuard;
+
+static inline void zizhan_autosleep_guard_on_wake(ZizhanAutosleepGuard *g, uint32_t wake_cooldown_s)
+{
+    if (!g) {
+        return;
+    }
+    g->off_seconds = 0u;
+    if (wake_cooldown_s > g->cooldown_rem_s) {
+        g->cooldown_rem_s = wake_cooldown_s;
+    }
+}
+
+static inline uint32_t zizhan_autosleep_guard_step(ZizhanAutosleepGuard *g, int display_off,
+                                                   int cover_hold, int audio_busy,
+                                                   int cam_busy, int vpu_busy,
+                                                   uint32_t post_busy_settle_s)
+{
+    if (!g) {
+        return 0u;
+    }
+    const int busy_now = (audio_busy || cam_busy || vpu_busy) ? 1 : 0;
+    if (busy_now) {
+        g->prev_subsys_busy = 1;
+        g->off_seconds = 0u;
+        return 0u;
+    }
+    if (g->prev_subsys_busy) {
+        g->prev_subsys_busy = 0;
+        if (post_busy_settle_s > g->cooldown_rem_s) {
+            g->cooldown_rem_s = post_busy_settle_s;
+        }
+    }
+    if (!display_off || cover_hold) {
+        g->off_seconds = 0u;
+        if (!display_off) {
+            g->cooldown_rem_s = 0u;
+        }
+        return 0u;
+    }
+    if (g->cooldown_rem_s > 0u) {
+        g->cooldown_rem_s--;
+        g->off_seconds = 0u;
+        return 0u;
+    }
+    g->off_seconds = zizhan_autosleep_step_idle_seconds(1, 0, 0, 0, 0, g->off_seconds);
+    return g->off_seconds;
+}
+
 #endif /* ZIZHAN_SLEEP_PLAN_H */

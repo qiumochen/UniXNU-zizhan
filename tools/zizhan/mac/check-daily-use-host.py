@@ -35,11 +35,14 @@ def main():
         "zizhan-inject18.py",
         # 2026-12-06 attended wake/unlock crash guards (CoreBrightness telemetry & CoreMotion null device).
         "zizhan-cb-cm-guard18.py",
-        # Phase 4/5/6 unified regression orchestrator, OS-trial idempotency, repo hygiene & ISP A/B gate (DU-105/106/119/123).
+        # Phase 4/5/6/7 unified regression orchestrator, OS-trial idempotency, repo hygiene, ISP A/B, stock-cam rec, gyro/mag HID & klog-doctor gates.
         "daily-use-regression.py",
         "os-trial-idempotency.py",
         "repo-hygiene.py",
         "zizhan-isp-ab-compare.py",
+        "stock-camera18.py",
+        "hid-gyro-mag.py",
+        "zizhan-klog-doctor.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

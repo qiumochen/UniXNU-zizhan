@@ -280,6 +280,35 @@ static void test_zizhan_sleep_plan(void)
         assert(zizhan_sleep_has_powered_on_action(0u, 1u, 1u) == ZizhanWakeActionIgnore);
         assert(zizhan_sleep_has_powered_on_action(1u, 1u, 2u) == ZizhanWakeActionWoke);
     }
+
+    /* DU-155: High-frequency auto-sleep churn & post-subsystem teardown cooldown guard */
+    {
+        /* Normal display-off sleep (no subsystem busy, wake_cooldown=0) fires at exact 4 s */
+        ZizhanAutosleepGuard g = {0u, 0u, 0};
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 1u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 2u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 3u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 4u);
+
+        /* Background camera teardown (cam_busy 1 -> 0) holds off 4 s settle + 4 s idle = 8 s */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 1, 0, 4u) == 0u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* settle 4->3 */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* settle 3->2 */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* settle 2->1 */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* settle 1->0 */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 1u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 2u);
+
+        /* Post-wake cooldown throttles tight timer-wake loops, and display-on clears cooldown */
+        zizhan_autosleep_guard_on_wake(&g, 3u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* rem 3->2 */
+        assert(zizhan_autosleep_guard_step(&g, 0, 0, 0, 0, 0, 4u) == 0u); /* display ON clears cooldown */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 1u); /* immediate normal countdown */
+
+        /* Null pointer safety */
+        zizhan_autosleep_guard_on_wake(NULL, 5u);
+        assert(zizhan_autosleep_guard_step(NULL, 1, 0, 0, 0, 0, 4u) == 0u);
+    }
 }
 
 int main(void)

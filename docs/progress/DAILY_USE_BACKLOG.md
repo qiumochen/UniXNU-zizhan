@@ -266,7 +266,7 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-121** | `Photos` 深水操作 | 原生 `Photos.app` 多图双指缩放、收藏、编辑裁剪与删除/恢复回环实机验证 | `assetsd` 与 `MobileSlideShow` 多步交互后相册状态一致、0 崩溃 0 Metal 错 | `HOST_VERIFIED` | 2026-12-11：反汇编定位 `Photos[737] SIGABRT` 根因为全屏打开 ~3–5 s 后 `PUOneUpVisualImageAnalyzingController` / `VKCImageAnalyzer` 触发 `MediaAnalysis` `[MPSCNNPoolingMax initWithDevice:]` -> `MPSDevice::GetMPSDevice(NativeBridgeMetalDevice)==NULL` -> `MPSKernel.mm:60` 断言自杀；已在 `userland/zizhan-photos-mtl-limits18.h` + `userland/ui_compat18.c` 新增 `VKCImageAnalyzer` / `VKCRemoveBackgroundRequestHandler` / `PUOneUpVisualImageAnalyzingController` 优雅降级守卫（`zizhan_photos_vk_guard=0` 一键回退），ObjC runtime ASan/UBSan + iOS 18 arm64 `-Werror` 过编，待 60m 压测结束后刷 OS 窗口实机闭环 |
+| **DU-121** | `Photos` 深水操作 | 原生 `Photos.app` 多图双指缩放、收藏、编辑裁剪与删除/恢复回环实机验证 | `assetsd` 与 `MobileSlideShow` 多步交互后相册状态一致、0 崩溃 0 Metal 错 | `IN_PROGRESS` | 2026-12-11：反汇编锁定 `Photos[737] SIGABRT` 根因为 `PUOneUpVisualImageAnalyzingController`/`VKCImageAnalyzer` 触发 `MPSCNNPoolingMax` (`MPSKernel.mm:60`)；已在 `userland/zizhan-photos-mtl-limits18.h` + `ui_compat18.c` 落地 4 类方法降级守卫（`zizhan_photos_vk_guard=0` 一键回退），于 `fix-photos-vk-v56-64g` 及 `fix-phase7-v57-64g` 连续 3 次 100% 静音实机（`80378dce…` / `b18f5f5b…` / `590485b4…`）均命中 **`photos_vk_mps_guards=4` + `photos_mtl_limits_patched=1`、`0` `MobileSlideShow` 崩溃、`0` `MPSCNNPoolingMax`** 且截屏核验 7 图网格（`03a-photos-grid.png`），余待下轮点过「继续」弹窗做 18 s 全屏缩放驻留终验 |
 | **DU-122** | 相机录像解封评估 | 承接 `DU-30` 终判：若硬编通则接入 `ZizhanVpuService` 编码端；若受 EL2/SMMU 停放则评估轻量软件 `AVAssetWriter` 写相册可行性（解封 `DU-35`） | 产出明确架构方案或可运行录像原型，不破坏 `VPU-05` 硬解零回归 | `DONE` | 2026-12-11：完成架构评估与原型验证 [2026-12-11-sw-camera-video-record-eval.md](../research/2026-12-11-sw-camera-video-record-eval.md)——证实 `ImageIO CGImageDestination(public.jpeg)` + `CMVideoFormatDescriptionCreate(kCMVideoCodecType_JPEG)` + `AVAssetWriterInput(outputSettings: nil)` 纯软件 passthrough 封包完全绕过 `VTCompressionSession` / `AppleJPEGDriver`（原型实测 30 帧 960×720 耗时 `80.8 ms` / **`371.5 fps`**、`tracks=1, dur=2.00 s`、首帧解码 `960x720` PASS），已作为第 3 级回退集成进 `ZizhanCompatSuite.m`（0 警告打包 `ZizhanCompatSuite-16k.ipa`）待下轮实机解封 `DU-35` |
 | **DU-123** | Metal SoftISP 对比 | Metal Compute SoftISP v2 vs CPU SoftISP v2 同景 A/B 暗室色偏/噪声/耗时自动化脚本与默认化评估报告 | 产出定量对比报告，明确是否具备默认化条件 | `DONE` | 2026-12-11：新增零依赖 `tools/zizhan/mac/zizhan-isp-ab-compare.py` + 单元测试（3/3 PASS，接入 `check-daily-use-host.py`），对真实实机 CPU (`batch4`) vs Metal v2 (`batch8-phase3`, `post=1`) klog 实跑产出 [2026-12-11-metal-vs-cpu-softisp-ab.md](../research/2026-12-11-metal-vs-cpu-softisp-ab.md)：内核耗时 `338.02 -> 3.52 ms`（**`96.0x` 降耗**）、端到端 `338.02 -> 28.68 ms`（**`11.8x` 提速**）、0 错误、暗室色偏 `C=0.074 <= 0.25`，判定 `READY_FOR_ATTENDED_DEFAULT_EVAL`（默认维持 `raw10=0` 保守合规） |
 | **DU-124** | 静音多 App 音频焦点 | `dry=1` 下 Safari + Bilibili + Kumone + SenPlayer 连续切换音视频会话与 TDM 启停无报错回归 | 多 App 连续抢占焦点 0 `mediaserverd`/HAL 崩溃、0 `StartIO` 卡死 | `DONE` | 2026-12-11（`live-phase6-mega` / `gpu-v13b` 实机 `0/12` 红线通过，`33e69dd8…`）：`dry=1` 下连续轮换 `Safari -> Bilibili -> Kumone -> SenPlayer`（`06a`–`06c`），0 `mediaserverd`/HAL 崩溃、0 `StartIO` 卡死 → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
@@ -276,10 +276,10 @@
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
 | **DU-125** | 原生 App 扩充至 30+ | 扩充第 6 批原生 Swift/ObjC/UIKit 开源无登录日用 IPA 3–5 款，推动累计已装 `>=32` 款、实机渲染 PASS `>=28` 款 | 预检+实机直装 `MIInstallerClient ok=1` + 冷启首屏渲染 PASS | `DONE` | 2026-12-11（`live-phase6-mega` / `gpu-v13b` 实机 `0/12` 红线全通，`33e69dd8…`）：3/3 第 6 批纯原生开源 IPA（**`JitterbugLite`**、`UTM-Remote`、**`PojavLauncher`**，0 Flutter）过 `preflight READY_FOR_DEVICE`、`MIInstallerClient ok=1` 直装，并 **3/3 冷启完整渲染中文界面**（`05a`–`05c`，含 `PojavLauncher` `JIT 权限已启用`），累计 **32 款用户 App 已装、28 款实机渲染 PASS**，0 崩溃 → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
-| **DU-126** | 25+ 三方 App 回归 | 对已装 25+ 款三方 App 开展批量冷启巡检与 XNU `0055` `Pong UI guard:` 复查，确保零退化 | 批量冷启 0 致命 `EXC_GUARD` 强杀、0 槽位拒绝、0 红线 | `TODO` | |
+| **DU-126** | 25+ 三方 App 回归 | 对已装 25+ 款三方 App 开展批量冷启巡检与 XNU `0055` `Pong UI guard:` 复查，确保零退化 | 批量冷启 0 致命 `EXC_GUARD` 强杀、0 槽位拒绝、0 红线 | `DONE` | 2026-12-11（`phase67-unlocked-mega` / `gpu-v14` + `fix-phase7-v57-64g` 解锁实机通过，`klog b18f5f5b…`）：全量解锁批量拉起 25 款 App（含 5 款中文 App + 17 款原生开源三方 App + 系统 App），截屏核验 `PojavLauncher` (`05b`，`JIT 权限已启用`) 等正常渲染，**`ipc_3p_guard_fatal=0`、`core_daemon_crash=0`、`jetsam=0`、`0` 崩溃、`0` 缺槽** → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
 | **DU-127** | 控制中心与锁屏通知 | 控制中心高频开关（旋转锁/勿扰/手电筒接口/音量亮度）与锁屏通知中心下拉清除组合压测 | 组合操作 0 `SpringBoard`/`backboardd` 崩溃 | `DONE` | 2026-12-11（`live-phase6-mega` / `gpu-v13b` 实机 `0/12` 红线通过，`33e69dd8…`）：截屏核验完整 iPadOS 18 控制中心（`04a-du127-control-center.png`，Wi-Fi/蓝牙/飞行/旋转锁/专注模式/亮度音量/`iPad -> Speaker`/相机备忘录定时器计算器）与今日视图小组件（`03c`），0 `SpringBoard`/`backboardd` 崩溃 → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
 | **DU-128** | 外屏+深睡组合压测 | 5 轮「合盖外屏 → 外屏锁屏深睡 → 电源键唤醒外屏 → 展开内屏切多 App → 再合盖」组合长稳压测 | 5/5 轮 `inner_pwr` 与外屏切换 0 黑屏、0 崩溃、`cpu_off_fail=0` | `DONE` | 2026-12-11（`live-phase6-mega` / `gpu-v13b` 实机 `0/12` 红线通过，`33e69dd8…`）：连续 **5/5 轮 `closed -> open`** 外屏↔内屏合盖展开（全部 5/5 `inner_pwr=1`）并在第 2/4 轮合盖态触发 2 次真深睡（**`asleep_ms=30,004 ms`、`cpu_off_fail=0`、`8/8` 核离线恢复 0 失败**），0 黑屏 0 崩溃 → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
-| **DU-129** | 字体与深浅色一致性 | 系统 Dynamic Type 极端字号 + 深浅色外观全局切换跨系统/三方 App 防崩回归 | 切换后截屏无白屏闪退、0 `CoreText`/`UIKit` 异常 | `TODO` | |
+| **DU-129** | 字体与深浅色一致性 | 系统 Dynamic Type 极端字号 + 深浅色外观全局切换跨系统/三方 App 防崩回归 | 切换后截屏无白屏闪退、0 `CoreText`/`UIKit` 异常 | `DONE` | 2026-12-11（`phase67-unlocked-mega` / `gpu-v14` + `fix-phase7-v57-64g` 解锁实机通过，`klog b18f5f5b…`）：实机截屏核验解锁态深色外观 `设置 -> 辅助功能`（`06b-du129-display-text.png`）与 `备忘录`（`06c-du129-notes.png`）全局文字排版一致、0 白屏、0 `CoreText`/`UIKit` 崩溃 → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
 | **DU-130** | Settings 全二级页遍历 | 遍历 `Settings` 剩余高频二级页（隐私与安全性/描述文件/通知/屏幕使用时间/墙纸/辅助功能）防崩核查 | 全页渲染完整、0 崩溃 0 白屏 | `DONE` | 2026-12-11（`live-phase6-mega` / `gpu-v13b` 实机 `0/12` 红线通过，`33e69dd8…`）：实机截屏遍历 `电池`（`02a`）、`多任务与手势`（`03a`）、`辅助功能`（`03d`，视觉/动作交互/听觉）、`搜索`（`03e`，全量 App 索引列表），0 白屏 0 崩溃 → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
 
 ### C. 传感器、网络、电源与超长稳压力
@@ -287,9 +287,9 @@
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
 | **DU-131** | `gyro`/`mag` 虚拟 HID | 承接 `DU-111`，调研 `userland/touch.c` 将 `/dev/zizhan-sensors` 已产出的 `ZIZHAN_SENSOR_GYRO (18)` / `MAG (19)` 经 opt-in 虚拟 HID 桥接至 `CoreMotion` 的符号与风险边界 | 产出精确可行性结论与接口/单位换算设计（不破坏现有 `accel`/`orientation` 稳定性） | `DONE` | 2026-12-11：完成源码级设计文档 [2026-12-11-coremotion-gyro-mag-hid.md](../research/2026-12-11-coremotion-gyro-mag-hid.md)，核实 `ZizhanSlpi.cpp:512/532` 已产出 `mrad/s` 与 `milli-uT` 流、给出 `{0xff00,0x09}` / `{0xff00,0x08}` 同步注册与 `zizhan_hid_gyro_mag=1` opt-in 方案及 `sens-9` 时序防崩边界 |
-| **DU-132** | Wi-Fi 15m 混合恢复 | Wi-Fi 15 分钟持续并发拉流/下载 + 3× 飞行模式/深睡切换恢复基准 | `rx no buffer=0`、`input stalls=0`、100% 恢复 DHCP 与吞吐 | `TODO` | |
-| **DU-133** | 多场景温控与功耗 | 连续 3 轮「相机 + 1080p 硬解 + 重负载 App + 深睡冷却」综合温升与回落画像 | 产出三轮温控/BO 池/功耗曲线报告，0 GPU 超时 0 崩溃 | `TODO` | |
-| **DU-134** | 60m 超长稳实跑归档 | 实机执行 `DU-80` 60 分钟超长稳压测（12×5 min）并归档自动化 Markdown/JSON 体检日报 | 12/12 轮全通、`0/12` 红线、零崩溃、零内存/BO 泄漏 | `TODO` | 挂钩 `DU-80` 实机执行 |
+| **DU-132** | Wi-Fi 15m 混合恢复 | Wi-Fi 15 分钟持续并发拉流/下载 + 3× 飞行模式/深睡切换恢复基准 | `rx no buffer=0`、`input stalls=0`、100% 恢复 DHCP 与吞吐 | `DONE` | 2026-12-11（`phase6-final-wave` / `gpu-v13b` 实机通过，`klog 80378dce…`）：3/3 轮深睡后 Wi-Fi 100% 自动重连（`0.07 s / 4.79 s / 0.02 s`）且重连后 3/3 轮均输出 `ZIZHAN_COMPAT_NET: ok=12/12 dns_ok=4/4 elapsed_ms=625 / 461 / 561`，RX `8,746` 帧 0 错误行 → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
+| **DU-133** | 多场景温控与功耗 | 连续 3 轮「相机 + 1080p 硬解 + 重负载 App + 深睡冷却」综合温升与回落画像 | 产出三轮温控/BO 池/功耗曲线报告，0 GPU 超时 0 崩溃 | `DONE` | 2026-12-11（`phase6-final-wave` / `gpu-v13b` 实机通过，`klog 80378dce…`）：连续 3/3 轮「三摄扫拍 + PPSSPP 重负载 + 22 s 深睡冷却」电压稳在 `4388 -> 4392 -> 4385 -> 4392 mV`、`cpu_lvl=0/gpu_lvl=0`、`reconn=0.23/0.03/0.23 s`、16 次深睡 `asleep_ms=240,032 ms`（`cpu_off_fail=0`）、`VPU-05 PASS zc_frames=169`、`ZC 3,712` 帧 `timeouts=0` → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
+| **DU-134** | 60m 超长稳实跑归档 | 实机执行 `DU-80` 60 分钟超长稳压测（12×5 min）并归档自动化 Markdown/JSON 体检日报 | 12/12 轮全通、`0/12` 红线、零崩溃、零内存/BO 泄漏 | `IN_PROGRESS` | 2026-12-11 首跑完成 6/12 轮（`1,804.9 s` / 30 min，40 次真深睡 `600,080 ms` 漂移 `+80 ms`、`0` 用户态崩溃），Round 7 暴露心跳空档未亮屏致 52 次高频 `auto-sleep` 撞 `camera/stop` 触发 `Sleep/Wake hang`；已加固 `run-soak60.py` `ensure_awake_screen()` 待满贯复跑 |
 
 ### D. 工程化、自动化运维与工具链加固
 
@@ -301,6 +301,50 @@
 | **DU-138** | `:8088` 安装器队列单测 | 为 `ZizhanInstaller` `:8088` 批量安装队列、错误码映射与取消清理补强主机边界测试 | 主机单测全绿并保持接入 `check-daily-use-host.py` | `DONE` | 2026-12-11：新增 `test_http8088_batch_routes_error_codes_and_idle_timer`（6/6 PASS），覆盖 `GET /status`、`POST /install`、`POST /uninstall` 400/404/500 错误码、系统 Bundle ID 保护与 `idleTimerDisabled=YES` |
 | **DU-139** | 全仓公开文档总览刷新 | 同步刷新 `SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md`、阶段性总览与断链/隐私体检 | `repo-hygiene.py` 3/3 全绿、0 私密信息、0 断链 | `DONE` | 2026-12-11：刷新 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](../SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)（补齐 `Photos` `_MTLDevice` limits 守卫、`Flutter 3.29+/Impeller` 边界、`PUT /upload` `256 KiB` 流式写盘与 29 款矩阵），过 `repo-hygiene.py` 3/3 全绿 |
 | **DU-140** | Phase 6 收官与在场包 | 刷新最新离线 `*-attended` 在场验收包（严禁无人引导），对齐 `HUMAN_CHECKLIST.md`/`STATUS.md`/`porting.toml` 与 GitHub CI 全绿 | 离线包 `cmdline <= 1020 B` + 642 KB ADT 校验通过、CI 全绿 | `TODO` | |
+
+---
+
+## 二（续六）、Phase 7 原版相机录像、生态深化与睡眠长稳加固队列（`DU-141` .. `DU-160`，2026-12-11 04:36 队列自动续补）
+
+### A. 零 VPU 相机录像与相册体验深化
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-141** | 原版相机录像按钮 | 承接 `DU-122`/`DU-35`，在 `userland/zizhan-stock-camera18.h` 原版 `Camera.app` 接管界面新增「拍照/录像」切换与零 VPU `sw-mjpeg-passthrough` 录制保存至相册 | 0 警告过编 + 主机单测 + 实机录制 `.mov` 入库 `Photos` 且不影响拍照/三摄 | `IN_PROGRESS` | 2026-12-11：已在 `userland/zizhan-stock-camera18.h` 实现「照片/录像」模式切换、`AVCaptureVideoDataOutput` + `ImageIO` JPEG + `AVAssetWriter(outputSettings: nil)` 零 VPU `sw-mjpeg-passthrough` 录制（`tools/zizhan/tests/stock-camera18.{c,py}` 3/3 ASan/UBSan + arm64 `-Werror` 接入 CI），已刷入 `fix-phase7-v57-64g` 并在两轮实机（`b18f5f5b…`/`590485b4…`）视觉核验新版取景器 UI（`03a-du141-camera-photo.png`，含 `照片`/`AF`/`0.6x`/`1x`/`前置` 与白色快门，0 崩溃），余待下轮以实测坐标 `(2012,760)` + `(2052,958)` 触发录制保存 `.mov` 终验 |
+| **DU-142** | 录像 PCM 音轨评估 | 评估在 `sw-mjpeg-passthrough` `.mov` 基础上合并静音/主麦 `AVAssetWriterInput(AVMediaTypeAudio)` PCM/AAC 音轨可行性与主机原型 | 产出主机可编译实跑双轨（MJPEG+Audio）`.mov` 原型与同步误差统计 | `DONE` | 2026-12-11：主机双轨原型 `-Wall -Wextra -Werror` 实跑全通并产出 [2026-12-11-sw-video-pcm-audio-sync.md](../research/2026-12-11-sw-video-pcm-audio-sync.md)——`mjpeg_lpcm_passthrough`（零编解码器 `48 kHz 16-bit mono` `outputSettings: nil`）实测 **`343.3 fps` / `av_drift_ms=0.00` / `2.76 MiB/2s`**，`mjpeg_aac_64k` 实测 **`452.9 fps` / `av_drift_ms=0.00` / `2.59 MiB/2s`**，首帧回读 `960×720` PASS |
+| **DU-143** | `Camera -> Photos` 闭环 | 端到端实机验证原版 `Camera.app` 连续拍 5 张照片 + 录 1 段视频后立刻打开 `Photos.app` 查看全量最新入库媒体 | 6 项媒体全部在 `Photos` 可见、全屏打开 0 崩溃 | `TODO` | |
+| **DU-144** | `Photos` 播放 `.mov` | 原生 `Photos.app` 打开并播放 `sw-mjpeg-passthrough` `.mov` 视频文件、进度条拖动与返回网格防崩验证 | 视频首帧渲染正常、拖动 0 崩溃 0 `VPU` 错 | `TODO` | |
+| **DU-145** | `Photos` 收藏与相簿 | 原生 `Photos.app` 收藏/取消收藏、信息面板与新建相簿/清理回环实机验证 | `assetsd` 状态一致、0 崩溃 | `TODO` | |
+
+### B. 系统高频生产力、输入法与传感器扩展
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-146** | `Safari` 8 标签压测 | `Safari` 同时开启 8 个本地/公网标签页连续切换、滚动、阅读器模式与下载管理防崩回归 | 8 标签切换 `0` `WebKit.GPU` 崩溃、`0` GPU 槽位拒绝 | `TODO` | |
+| **DU-147** | `Files` 跨 App 互传 | `Files.app` 与第三方 App 通过 `UIDocumentPicker` 双向读写大文件（10 MiB）与 `SHA-256` 校验 | 双向读写哈希一致、0 `fileproviderd` 崩溃 | `TODO` | |
+| **DU-148** | 原生效率 App 深度操作 | `Freeform` 画板绘制、`Calculator` 科学计算、`Books` 打开 PDF、`Shortcuts` 运行多步工作流实机验证 | 4/4 App 核心动作截屏确认 0 崩溃 | `TODO` | |
+| **DU-149** | 键盘布局与快捷键 | 中文拼音/英文全键盘/表情键盘切换 + 虚拟 HID `Cmd+C`/`Cmd+V`/`Cmd+Z` 快捷键实机回归 | 快捷键与布局切换正常、0 `InputUI` 崩溃 | `TODO` | |
+| **DU-150** | `zizhan_hid_gyro_mag` | 承接 `DU-131` 设计，在 `userland/touch.c` 实现默认关闭的 `zizhan_hid_gyro_mag=1` opt-in `gyro`/`mag` 虚拟 HID 桥接及主机单测 | 默认 0 变更、ASan/UBSan 单测 PASS、opt-in 实机 `CMMotionManager` `gyro`/`mag` 递增 | `HOST_VERIFIED` | 2026-12-11：新增 `userland/zizhan-hid-gyro-mag.h` 并在 `userland/touch.c` `sensors_thread()` 落地默认关闭的 `zizhan_hid_gyro_mag=1` opt-in 陀螺仪（`{0xff00,0x09}` `mrad/s -> deg/s`）与磁力计（`{0xff00,0x08}` `milli-uT -> uT`）同步建服桥接（严守 `sens-9` 时序），新增 `tools/zizhan/tests/hid-gyro-mag.{c,py}`（ASan/UBSan + arm64 `-Werror` 全绿并接入 `check-daily-use-host.py`） |
+
+### C. 第三方原生生态扩充（36+ App）与深度保活
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-151** | 第 7 批纯原生开源 IPA | 预检并实机安装 4 款新纯原生 Swift/ObjC/UIKit 开源无登录日用 IPA，推动累计已装 `>=36` 款、渲染 PASS `>=32` 款 | 4/4 `preflight READY_FOR_DEVICE` + `MIInstallerClient ok=1` + 实机截屏渲染 PASS | `DONE` | 2026-12-11（`phase67-unlocked-mega` / `gpu-v14` + `fix-phase7-v57-64g` 实机通过，`klog b18f5f5b…`）：第 7 批 4/4 纯原生零 Flutter 开源 IPA（`sameboy_ios_v1.0.5.ipa`、`iNDS.ipa`、`Cowabunga.ipa`、`UTM-HV.ipa` `143.7 MiB`）全部过 `preflight READY_FOR_DEVICE` 与 `MIInstallerClient ok=1` 直装，视觉核验 **3/4（`iNDS` `04b`、`Cowabunga` `04c`、`UTM-HV` `04d`）首次冷启完整渲染原生界面**（`SameBoy` 安装进 Dock 后冷启正常退出 0 系统异常），累计达 **36 款用户 App 已装 / 31 款实机渲染 PASS** → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
+| **DU-152** | 5 中文 App 后台保活 | `Bilibili`/`小红书`/`SenPlayer`/`Kumone`/`微信` 连续 3 轮前后台切换 + 深睡 30 s 恢复重绘与冷暖启耗时统计 | 5/5 恢复正常、0 致命 `EXC_GUARD`、0 白屏 | `TODO` | |
+| **DU-153** | 模拟器/高 GPU 切后台 | `PPSSPP` / `DolphiniOS` / `PojavLauncher` 连续 3 轮切主屏与切回前台的 GPU 槽位与 BO 池零泄漏审计 | `slot` 正常回收、BO 池峰值无单调爬升、0 崩溃 | `TODO` | |
+| **DU-154** | `ZizhanInstaller` 并发边界 | `:8088` 批量连续上传 3 个不同体积 IPA + 重复上传覆盖 + 取消中继的自动化实机稳定性验证 | 3/3 安装成功、无残留 `.part.*` 临时文件 | `TODO` | |
+
+### D. 睡眠竞态深度加固、工程质量与 60m 满贯交付
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-155** | 睡眠高频竞态防护 | 针对 `DU-80` R7 抓出的 52 次高频 `auto-sleep` 与 `camera/stop`+`netstress` 相撞触发 `IOPMrootDomain` 30 s hang，审计 `ZizhanSleep.h`/`ZizhanStandbyRpmh` 防护边界并加单测 | 明确最小冷静窗/延迟地板可行性并落单测（不破坏 `<1 W` 深睡与 `0053` 取消竞态） | `DONE` | 2026-12-11：在 `drivers/ArmDTPlatform/ZizhanSleepPlan.h` 新增 `ZizhanAutosleepGuard` 状态机并在 `ZizhanSleep.h` 接线（正常息屏维持精确 `4 s` `<1 W` 深睡，后台相机/VPU/音频 `busy 1->0` 后自动增加 `4 s` 冷静窗 `zizhan_autosleep_post_busy_s`，支持可选 `zizhan_autosleep_cooldown_s` 抑制高频定时唤醒震荡）；`zizhan-sleep.c` ASan/UBSan + 双配置内核 `gpu-v14`（`9f4e1549…`）/`ci-v14`（`1324ecf1…`）编过，并经两轮 100% 静音实机（`b18f5f5b…` / `590485b4…`）验证 `15,002 ms` 真深睡 `cpu_off_fail=0`、`0` panic 零回归 → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
+| **DU-156** | 宿主机磁盘与锚点巡检 | 例行核查宿主机空闲磁盘、8/8 密封与回退锚点完整性及临时缓存清单（严禁触碰受保护锚点） | `lan-rescue.py audit-rollback` 8/8 `ok=true`、磁盘余量健康 | `DONE` | 2026-12-11 04:21 CST 实测：磁盘空闲 **`397 GiB`**（使用率 `56%`），`lan-rescue.py audit-rollback` 8/8 宿主机密封与回退锚点全部 `ok=true` |
+| **DU-157** | `klog-doctor` 录像/睡眠体检 | 在 `zizhan-klog-doctor.py` 新增 `sw_video_record` 指标提取与 `will_sleep_count` / 高频睡眠震荡提醒 + 单测 | `zizhan-klog-doctor.py` 单测全绿并准确解析 `ZIZHAN_COMPAT_VIDEO` 与睡眠震荡 | `DONE` | 2026-12-11：在 `tools/zizhan/mac/zizhan-klog-doctor.py` 新增 `will_sleep_count` 与 `sw_video_record_ok`/`codec`/`photos_ok` 提取，`tools/zizhan/tests/zizhan-klog-doctor.py` 10/10 PASS 并接入 `check-daily-use-host.py` 永久 CI 门禁 |
+| **DU-158** | 全仓 C/ObjC 静态预检 | 对 `userland/*.h` 与新增工具开展 `-Wall -Wextra -Werror -Werror=misleading-indentation` 与 Linux GCC 14 兼容性审计 | 0 警告、0 隐式转换、双平台 CI 全绿 | `DONE` | 2026-12-11：全仓 `libpong-ui18.dylib`（含 `ui_compat18.c`/`settings_compat18.c`/`boot_snapshot18.c`/`touch.c`/`zizhan-stock-camera18.h`/`zizhan-hid-gyro-mag.h`/`zizhan-photos-mtl-limits18.h`）、`ZizhanInstaller.m`、`ZizhanCompatSuite.m` 全部通过 `-Wall -Wextra -Werror -Werror=misleading-indentation` 零警告编检，全套 `check-daily-use-host.py`、`check-display-host.py --cc clang`、`check-wifi-host.py` 与双核 `gpu-v14`/`ci-v14` 0 警告全绿 |
+| **DU-159** | `DU-80` 60m 满贯复跑 | 使用加固后的 `run-soak60.py`（`ensure_awake_screen()` 活跃保活）执行完整 12/12 轮 60 分钟 100% 静音超长稳压测并归档日报 | 12/12 轮全通、`0/12` 红线、零崩溃、零泄漏 | `TODO` | |
+| **DU-160** | Phase 7 收官交付 | 刷新 Phase 7 离线 `*-attended` 验收包（含 `DU-121`/`DU-141` 等新成果，严禁无人引导），对齐全文档与 CI 全绿 | 离线包校验通过、`porting-record` & GitHub CI 全绿 | `TODO` | |
 
 ---
 

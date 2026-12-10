@@ -1,0 +1,173 @@
+zizhan DU-03: restore stock 3P pinned-port & EXC_GUARD policy for container IPAs and trace Mach port guards.
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1833,6 +1833,28 @@
+ 	    proc_is_simulated(p),
+ 	    load_result.ip_platform,
+ 	    load_result.lr_sdk);
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++	{
++		static int zizhan_3p_ipc_cfg = -1;
++		int cfg = os_atomic_load(&zizhan_3p_ipc_cfg, acquire);
++		if (__improbable(cfg < 0)) {
++			uint32_t en = 1;
++			(void)PE_parse_boot_argn("zizhan_3p_ipc_policy", &en, sizeof(en));
++			cfg = (en != 0) ? 1 : 0;
++			os_atomic_store(&zizhan_3p_ipc_cfg, cfg, release);
++		}
++		if (cfg != 0 && imgp->ip_strings != NULL &&
++		    strncmp(imgp->ip_strings, EXECUTABLE_KEY, sizeof(EXECUTABLE_KEY) - 1) == 0) {
++			const char *ep = imgp->ip_strings + (sizeof(EXECUTABLE_KEY) - 1);
++			const char kPfx1[] = "/private/var/containers/Bundle/Application/";
++			const char kPfx2[] = "/var/containers/Bundle/Application/";
++			if (strncmp(ep, kPfx1, sizeof(kPfx1) - 1) == 0 ||
++			    strncmp(ep, kPfx2, sizeof(kPfx2) - 1) == 0) {
++				task_apply_zizhan_3p_ipc_policy(task);
++			}
++		}
++	}
++#endif
+ 
+ 	error = exec_add_apple_strings(imgp, &load_result, task);     /* copies out main thread port */
+ 
+--- a/osfmk/arm64/pong_ui_exception.c
++++ b/osfmk/arm64/pong_ui_exception.c
+@@ -119,6 +119,59 @@
+ 		fp = frame[0];
+ 	}
+ }
++
++/* zizhan DU-03: capture user PC/LR/slide and bounded frame chain at mach_port_guard_ast() (no IPC spinlocks held)
++ * for fatal GUARD_TYPE_MACH_PORT exceptions and non-fatal 3P pinned-port kGUARD_EXC_MOD_REFS_NON_FATAL (0x200000). */
++void pong_mach_port_guard_trace(uint64_t code, uint64_t subcode, unsigned reason, bool fatal);
++void
++pong_mach_port_guard_trace(uint64_t code, uint64_t subcode, unsigned reason, bool fatal)
++{
++	static unsigned fatal_records;
++	static unsigned soft_pinned_records;
++
++	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0) {
++		return;
++	}
++	if (fatal) {
++		if (__atomic_fetch_add(&fatal_records, 1, __ATOMIC_RELAXED) >= 8u) {
++			return;
++		}
++	} else if (reason == (1u << 21)) { /* kGUARD_EXC_MOD_REFS_NON_FATAL */
++		if (__atomic_fetch_add(&soft_pinned_records, 1, __ATOMIC_RELAXED) >= 8u) {
++			return;
++		}
++	} else {
++		return;
++	}
++	thread_t thread = current_thread();
++	task_t task = get_threadtask(thread);
++	struct proc *proc = get_bsdtask_info(task);
++	const arm_saved_state_t *state = get_user_regs(thread);
++	if (task == kernel_task || proc == NULL || state == NULL || !is_saved_state64(state)) {
++		return;
++	}
++	vm_shared_region_t region = vm_shared_region_get(task);
++	uint32_t slide = region ? region->sr_slide : 0;
++	if (region) {
++		vm_shared_region_deallocate(region);
++	}
++	printf("Pong UI guard: %s[%d] reason=0x%x code=0x%llx subcode=0x%llx fatal=%d pc=0x%llx lr=0x%llx sp=0x%llx cache_slide=0x%x\n",
++	    proc_name_address(proc), proc_pid(proc), reason, (unsigned long long)code, (unsigned long long)subcode,
++	    fatal ? 1 : 0, (unsigned long long)get_saved_state_pc(state), (unsigned long long)get_saved_state_lr(state),
++	    (unsigned long long)get_saved_state_sp(state), slide);
++	uint64_t fp = get_saved_state_fp(state), sp = get_saved_state_sp(state), frame[2];
++	for (unsigned depth = 0; depth < 8u; depth++) {
++		if (fp < sp || fp - sp > 1024 * 1024 || fp >= MACH_VM_MAX_ADDRESS - sizeof(frame) ||
++		    (fp & 15) || copyin(fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		printf("Pong UI guard: frame%u lr=0x%llx\n", depth, (unsigned long long)frame[1]);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++}
+ /*
+  * zizhan UX-06 diagnostic (boot-arg zizhan_sample=<ms>, driven by the synthetic taps in bsd/dev/pong_fts.c): the app-launch
+  * tap stalls the panel ~200 ms (ux-n1). Every step_us the first thread of the task (SpringBoard's main thread) is sampled:
+--- a/osfmk/ipc/ipc_policy.c
++++ b/osfmk/ipc/ipc_policy.c
+@@ -52,6 +52,12 @@
+ #include <sys/reason.h>
+ 
+ #include <libkern/coreanalytics/coreanalytics.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++extern void pong_mach_port_guard_trace(uint64_t code, uint64_t subcode, unsigned reason, bool fatal);
++#endif
+ 
+ extern int  proc_isinitproc(struct proc *p);
+ extern bool proc_is_simulated(struct proc *);
+@@ -859,11 +865,20 @@
+ 		if (task_exception_notify(EXC_GUARD, code, subcode, fatal) == KERN_SUCCESS) {
+ 			flags |= PX_PSIGNAL;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++		pong_mach_port_guard_trace((uint64_t)code, (uint64_t)subcode, reason, true);
++#endif
+ 		exit_with_mach_exception(get_bsdtask_info(task), info, flags);
+ 	} else {
+ 		/*
+ 		 * Mach port guards controlled by task settings.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++		pong_mach_port_guard_trace((uint64_t)code, (uint64_t)subcode, reason,
++		    (behavior & TASK_EXC_GUARD_MP_DELIVER) != 0 &&
++		    (behavior & TASK_EXC_GUARD_MP_FATAL) != 0 &&
++		    (reason <= MAX_OPTIONAL_kGUARD_EXC_CODE));
++#endif
+ 
+ 		/* Is delivery enabled */
+ 		if ((behavior & TASK_EXC_GUARD_MP_DELIVER) == 0) {
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -9318,7 +9318,29 @@
+ 
+ 	task_set_immovable_pinned(task);
+ 	main_thread_set_immovable_pinned(main_thread);
++}
++
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++/*
++ * zizhan DU-03 (WeChat login flow 0x2000000200003a03 kGUARD_EXC_MOD_REFS):
++ * MiniAMFI stamps CS_PLATFORM_BINARY on ad-hoc resigned binaries so dyld and
++ * system services accept them without a trust cache, which makes
++ * task_is_hardened_binary(task) true for sideloaded 3rd-party container IPAs
++ * and applies 1st-party TASK_CONTROL_PORT_PINNED_HARD + fatal EXC_GUARD instead
++ * of stock iPadOS 18 3rd-party TASK_CONTROL_PORT_PINNED_SOFT + 3P EXC_GUARD.
++ * Restore stock 3P task_exc_guard and 3P control-port options for container apps
++ * while keeping CS_PLATFORM_BINARY and immovable/pinned port allocation intact.
++ */
++void
++task_apply_zizhan_3p_ipc_policy(task_t task)
++{
++	task_control_port_options_t opts;
++
++	task->task_exc_guard = ((task_exc_guard_default >> TASK_EXC_GUARD_THIRD_PARTY_DEFAULT_SHIFT) & TASK_EXC_GUARD_ALL);
++	opts = (ipc_control_port_options & ICP_OPTIONS_3P_MASK) >> ICP_OPTIONS_3P_SHIFT;
++	task_set_control_port_options(task, opts);
+ }
++#endif
+ 
+ kern_return_t
+ task_get_exc_guard_behavior(
+--- a/osfmk/kern/task.h
++++ b/osfmk/kern/task.h
+@@ -995,6 +995,8 @@
+ extern void     task_set_platform_binary(
+ 	task_t task,
+ 	boolean_t is_platform);
++
++extern void     task_apply_zizhan_3p_ipc_policy(task_t task);
+ 
+ #if XNU_TARGET_OS_OSX
+ #if DEVELOPMENT || DEBUG

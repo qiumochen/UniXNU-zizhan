@@ -51,3 +51,4 @@
 0052-zizhan-cs4k-parallel-and-amfi-cache.patch
 0053-zizhan-sleep-cancel-race.patch
 0054-zizhan-iosurface-shared-event.patch
+0055-zizhan-3p-container-ipc-guard-policy.patch

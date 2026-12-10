@@ -16,6 +16,7 @@ PATCH_0049 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0049-zi
 PATCH_0050 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0050-zizhan-pong-multibank-isphysmem.patch"
 PATCH_0051 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0051-zizhan-ramoops-linebuf.patch"
 PATCH_0052 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0052-zizhan-cs4k-parallel-and-amfi-cache.patch"
+PATCH_0055 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0055-zizhan-3p-container-ipc-guard-policy.patch"
 
 
 class XnuPatchFormatTests(unittest.TestCase):
@@ -272,6 +273,110 @@ class XnuPatchFormatTests(unittest.TestCase):
     def test_perf02b_boot_power_suite(self):
         runner = Path(__file__).resolve().parent / "perf02b-boot-power.py"
         subprocess.run([sys.executable, str(runner)], check=True, timeout=120)
+
+    def test_3p_container_ipc_guard_policy_patch_and_model(self):
+        text = PATCH_0055.read_text()
+        files = {}
+        cur = None
+        for line in text.splitlines():
+            if line.startswith("--- a/"):
+                cur = line[6:]
+                files[cur] = []
+            elif line.startswith("+++ b/"):
+                continue
+            elif line.startswith("@@ ") and cur:
+                start = int(re.match(r"@@ -(\d+)", line)[1])
+                while len(files[cur]) < start - 1:
+                    files[cur].append(f"/* unused context {len(files[cur])} */")
+            elif cur and line.startswith((" ", "-")):
+                files[cur].append(line[1:])
+        originals = {rel: "\n".join(src) + "\n" for rel, src in files.items()}
+        with tempfile.TemporaryDirectory(prefix="zizhan-3p-ipc-patch-") as td:
+            for rel, content in originals.items():
+                p = Path(td) / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
+            for flags in (["--check", "--whitespace=error"], [], ["--reverse", "--check"], ["--reverse"]):
+                subprocess.run(["git", "apply", *flags, str(PATCH_0055)], cwd=td, check=True,
+                               capture_output=True, timeout=10)
+            for rel, content in originals.items():
+                self.assertEqual((Path(td) / rel).read_text(), content)
+
+            # Behavioral C verification of 3P container path matching and PINNED_HARD -> PINNED_SOFT transition.
+            c_src = Path(td) / "model.c"
+            c_exe = Path(td) / "model"
+            c_src.write_text(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#define EXECUTABLE_KEY "executable_path="
+#define TASK_CONTROL_PORT_PINNED_SOFT    0x01u
+#define TASK_CONTROL_PORT_PINNED_HARD    0x02u
+#define TASK_CONTROL_PORT_IMMOVABLE_HARD 0x08u
+#define ICP_OPTIONS_1P_MASK              0x0fu
+#define ICP_OPTIONS_3P_MASK              0xf0u
+#define ICP_OPTIONS_3P_SHIFT             4u
+/* Darwin 24 iOS default: ICP_OPTIONS_IMMOVABLE_ALL_HARD (0x88) | PINNED_1P_HARD (0x02) | PINNED_3P_SOFT (0x10) */
+#define IPC_CONTROL_PORT_OPTIONS_DEFAULT 0x9au
+#define kGUARD_EXC_MOD_REFS              2u
+#define kGUARD_EXC_MOD_REFS_NON_FATAL    (1u << 21)
+
+static bool wants_3p_ipc_policy(int cfg, const char *ip_strings) {
+    if (cfg != 0 && ip_strings != NULL &&
+        strncmp(ip_strings, EXECUTABLE_KEY, sizeof(EXECUTABLE_KEY) - 1) == 0) {
+        const char *ep = ip_strings + (sizeof(EXECUTABLE_KEY) - 1);
+        const char kPfx1[] = "/private/var/containers/Bundle/Application/";
+        const char kPfx2[] = "/var/containers/Bundle/Application/";
+        if (strncmp(ep, kPfx1, sizeof(kPfx1) - 1) == 0 ||
+            strncmp(ep, kPfx2, sizeof(kPfx2) - 1) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t effective_ctrl_opts(int cfg, const char *ip_strings, uint32_t tunable) {
+    uint32_t opts = tunable & ICP_OPTIONS_1P_MASK; /* MiniAMFI CS_PLATFORM_BINARY initial classification */
+    if (wants_3p_ipc_policy(cfg, ip_strings)) {
+        opts = (tunable & ICP_OPTIONS_3P_MASK) >> ICP_OPTIONS_3P_SHIFT;
+    }
+    return opts;
+}
+
+static unsigned pinned_guard_flavor(uint32_t ctrl_opts) {
+    bool hard = (ctrl_opts & TASK_CONTROL_PORT_PINNED_HARD) != 0u;
+    return hard ? kGUARD_EXC_MOD_REFS : kGUARD_EXC_MOD_REFS_NON_FATAL;
+}
+
+int main(void) {
+    const char *wechat = "executable_path=/private/var/containers/Bundle/Application/B2E7C022/WeChat.app/WeChat";
+    const char *wechat_ext = "executable_path=/var/containers/Bundle/Application/B2E7C022/WeChat.app/PlugIns/Widget.appex/Widget";
+    const char *sb = "executable_path=/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+    const char *cam = "executable_path=/Applications/Camera.app/Camera";
+
+    /* Without fix (cfg=0), MiniAMFI CS_PLATFORM_BINARY forces 1P PINNED_HARD -> fatal kGUARD_EXC_MOD_REFS (2) */
+    uint32_t wc_old = effective_ctrl_opts(0, wechat, IPC_CONTROL_PORT_OPTIONS_DEFAULT);
+    assert(wc_old == (TASK_CONTROL_PORT_IMMOVABLE_HARD | TASK_CONTROL_PORT_PINNED_HARD));
+    assert(pinned_guard_flavor(wc_old) == kGUARD_EXC_MOD_REFS);
+
+    /* With fix (cfg=1 default), WeChat & its appex get stock iOS 18 3P PINNED_SOFT -> non-fatal 0x200000 */
+    uint32_t wc_new = effective_ctrl_opts(1, wechat, IPC_CONTROL_PORT_OPTIONS_DEFAULT);
+    assert(wc_new == (TASK_CONTROL_PORT_IMMOVABLE_HARD | TASK_CONTROL_PORT_PINNED_SOFT));
+    assert(pinned_guard_flavor(wc_new) == kGUARD_EXC_MOD_REFS_NON_FATAL);
+    assert(wants_3p_ipc_policy(1, wechat_ext));
+
+    /* 1P system daemons & /Applications stay on 1P PINNED_HARD */
+    assert(effective_ctrl_opts(1, sb, IPC_CONTROL_PORT_OPTIONS_DEFAULT) == wc_old);
+    assert(effective_ctrl_opts(1, cam, IPC_CONTROL_PORT_OPTIONS_DEFAULT) == wc_old);
+    assert(!wants_3p_ipc_policy(1, NULL));
+    return 0;
+}
+""")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            str(c_src), "-o", str(c_exe)], check=True, timeout=20)
+            subprocess.run([str(c_exe)], check=True, timeout=10)
 
 
 if __name__ == "__main__":

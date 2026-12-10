@@ -1,0 +1,215 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* DU-08 Host ASan/UBSan unit test for userland/zizhan-photos-mtl-limits18.h.
+ *
+ * Reproduces the exact 22H374 Photos.app / PongMetal runtime class topology:
+ *   1. Abstract base class ("Mock_MTLDevice") implements ONLY -limits (self + 0x8) and does NOT
+ *      implement -newTextureWithDescriptor:, leaving +0x80..+0x9c zeroed when -initLimits is a no-op.
+ *   2. Wrapper class ("MockMTLToolsDevice") implements BOTH -limits and -newTextureWithDescriptor:
+ *      and is already loaded when Tungsten initializes.
+ *   3. Concrete class ("MockNativeBridgeMetalDevice") is dynamically registered LATER via
+ *      objc_allocateClassPair(Mock_MTLDevice, ...) without overriding -limits.
+ *   4. Subclass ("MockOverrideMetalDevice") overrides -limits with its own distinct Method/IMP.
+ *   5. 8 concurrent pthreads hammer -[device limits] 8,000 times each to verify zero data races
+ *      and strictly non-zero 2D/3D/Cube/Layers limits on every single read.
+ */
+#include "../../../userland/zizhan-photos-mtl-limits18.h"
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void test_pure_c_limits_patch_and_preserve(void)
+{
+    uint8_t raw_zero[ZIZHAN_MTL_LIMITS_COPY_BYTES];
+    memset(raw_zero, 0, sizeof(raw_zero));
+    /* Sentinel non-zero fields outside +0x80..+0x9c must be preserved verbatim. */
+    zizhan_mtl_lim_write_u32(raw_zero, 0x10u, 0x12345678u);
+    zizhan_mtl_lim_write_u32(raw_zero, 0x118u, 8u);
+
+    const void *patched = zizhan_photos_mtl_limits_resolve(raw_zero, false);
+    assert(patched != NULL && patched != (const void *)raw_zero);
+    assert(zizhan_mtl_lim_read_u32(patched, 0x10u) == 0x12345678u);
+    assert(zizhan_mtl_lim_read_u32(patched, 0x118u) == 8u);
+    assert(zizhan_mtl_lim_read_u32(patched, ZIZHAN_MTL_LIM_OFF_TEX_W1D) == 16384u);
+    assert(zizhan_mtl_lim_read_u32(patched, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 16384u);
+    assert(zizhan_mtl_lim_read_u32(patched, ZIZHAN_MTL_LIM_OFF_TEX_H2D) == 16384u);
+    assert(zizhan_mtl_lim_read_u32(patched, ZIZHAN_MTL_LIM_OFF_TEX_W3D) == 2048u);
+    assert(zizhan_mtl_lim_read_u32(patched, ZIZHAN_MTL_LIM_OFF_TEX_H3D) == 2048u);
+    assert(zizhan_mtl_lim_read_u32(patched, ZIZHAN_MTL_LIM_OFF_TEX_D3D) == 2048u);
+    assert(zizhan_mtl_lim_read_u32(patched, ZIZHAN_MTL_LIM_OFF_TEX_CUBE) == 16384u);
+    assert(zizhan_mtl_lim_read_u32(patched, ZIZHAN_MTL_LIM_OFF_TEX_LAYERS) == 2048u);
+
+    /* Second resolve on the same source pointer must hit write-once cache slot identically. */
+    assert(zizhan_photos_mtl_limits_resolve(raw_zero, false) == patched);
+
+    /* Already-populated hardware limits struct must pass through untouched without copying. */
+    uint8_t raw_populated[ZIZHAN_MTL_LIMITS_COPY_BYTES];
+    memset(raw_populated, 0, sizeof(raw_populated));
+    for (size_t i = 0u; i < 8u; ++i) {
+        zizhan_mtl_lim_write_u32(raw_populated, kZizhanMtlTextureLimitFields[i].offset, 8192u);
+    }
+    assert(zizhan_photos_mtl_limits_resolve(raw_populated, false) == (const void *)raw_populated);
+    assert(zizhan_mtl_lim_read_u32(raw_populated, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 8192u);
+}
+
+#if defined(__APPLE__)
+static uint8_t g_mock_base_limits[ZIZHAN_MTL_LIMITS_COPY_BYTES];
+static uint8_t g_mock_tools_limits[ZIZHAN_MTL_LIMITS_COPY_BYTES];
+static uint8_t g_mock_override_limits[ZIZHAN_MTL_LIMITS_COPY_BYTES];
+
+static const void *mock_base_limits_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return g_mock_base_limits;
+}
+
+static const void *mock_tools_limits_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return g_mock_tools_limits;
+}
+
+static const void *mock_override_limits_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return g_mock_override_limits;
+}
+
+static id mock_new_tex_imp(id self, SEL _cmd, id desc)
+{
+    (void)self;
+    (void)_cmd;
+    return desc;
+}
+
+typedef struct {
+    id dev_a;
+    id dev_b;
+} ThreadArg;
+
+static void *concurrent_limits_worker(void *arg)
+{
+    const ThreadArg *ta = (const ThreadArg *)arg;
+    SEL sLim = sel_registerName("limits");
+    const void *(*msg_limits)(id, SEL) = (const void *(*)(id, SEL))objc_msgSend;
+    for (unsigned iter = 0u; iter < 8000u; ++iter) {
+        id target = ((iter & 1u) == 0u) ? ta->dev_a : ta->dev_b;
+        const void *lim = msg_limits(target, sLim);
+        assert(lim != NULL);
+        assert(zizhan_mtl_lim_read_u32(lim, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 16384u);
+        assert(zizhan_mtl_lim_read_u32(lim, ZIZHAN_MTL_LIM_OFF_TEX_H2D) == 16384u);
+        assert(zizhan_mtl_lim_read_u32(lim, ZIZHAN_MTL_LIM_OFF_TEX_W3D) == 2048u);
+        assert(zizhan_mtl_lim_read_u32(lim, ZIZHAN_MTL_LIM_OFF_TEX_CUBE) == 16384u);
+    }
+    return NULL;
+}
+
+static void test_objc_runtime_hierarchy_and_concurrency(void)
+{
+    memset(g_mock_base_limits, 0, sizeof(g_mock_base_limits));
+    memset(g_mock_tools_limits, 0, sizeof(g_mock_tools_limits));
+    memset(g_mock_override_limits, 0, sizeof(g_mock_override_limits));
+    zizhan_mtl_lim_write_u32(g_mock_base_limits, 0x04u, 0xaabbccddu);
+    zizhan_mtl_lim_write_u32(g_mock_override_limits, 0x04u, 0x55667788u);
+
+    Class nsObj = objc_getClass("NSObject");
+    assert(nsObj != Nil);
+    SEL sLim = sel_registerName("limits");
+    SEL sTex = sel_registerName("newTextureWithDescriptor:");
+    SEL sNew = sel_registerName("new");
+
+    /* 1. T=0 (Tungsten load): MockMTLToolsDevice (has both -limits and -newTextureWithDescriptor:)
+     *    and Mock_MTLDevice (has ONLY -limits, NO -newTextureWithDescriptor:) exist, while
+     *    MockNativeBridgeMetalDevice has NOT been registered yet! */
+    Class toolsCls = objc_allocateClassPair(nsObj, "MockMTLToolsDevice", 0);
+    assert(toolsCls != Nil);
+    assert(class_addMethod(toolsCls, sLim, (IMP)mock_tools_limits_imp, "r^v16@0:8"));
+    assert(class_addMethod(toolsCls, sTex, (IMP)mock_new_tex_imp, "@24@0:8@16"));
+    objc_registerClassPair(toolsCls);
+
+    Class baseCls = objc_allocateClassPair(nsObj, "Mock_MTLDevice", 0);
+    assert(baseCls != Nil);
+    assert(class_addMethod(baseCls, sLim, (IMP)mock_base_limits_imp, "r^v16@0:8"));
+    objc_registerClassPair(baseCls);
+
+    const char *const phase1_names[] = {
+        "MockMTLToolsDevice",
+        "MockNativeBridgeMetalDevice",
+        "Mock_MTLDevice",
+    };
+    const uint32_t h1 = zizhan_photos_patch_mtl_limits_names(phase1_names, 3u, false);
+    assert(h1 == 2u); /* Both MockMTLToolsDevice AND Mock_MTLDevice hooked independently! */
+
+    /* 2. T=9s (MTLCreateSystemDefaultDevice): MockNativeBridgeMetalDevice is dynamically allocated
+     *    inheriting -limits from Mock_MTLDevice, plus a second class overriding -limits. */
+    Class nbCls = objc_allocateClassPair(baseCls, "MockNativeBridgeMetalDevice", 0);
+    assert(nbCls != Nil);
+    assert(class_addMethod(nbCls, sTex, (IMP)mock_new_tex_imp, "@24@0:8@16"));
+    objc_registerClassPair(nbCls);
+
+    Class ovrCls = objc_allocateClassPair(baseCls, "MockOverrideMetalDevice", 0);
+    assert(ovrCls != Nil);
+    assert(class_addMethod(ovrCls, sLim, (IMP)mock_override_limits_imp, "r^v16@0:8"));
+    objc_registerClassPair(ovrCls);
+
+    /* Re-running patch must NOT double-swizzle inherited MockNativeBridgeMetalDevice Method,
+     * and MUST cleanly hook MockOverrideMetalDevice's distinct Method in its own slot. */
+    const char *const phase2_names[] = {
+        "MockMTLToolsDevice",
+        "MockNativeBridgeMetalDevice",
+        "Mock_MTLDevice",
+        "MockOverrideMetalDevice",
+    };
+    const uint32_t h2 = zizhan_photos_patch_mtl_limits_names(phase2_names, 4u, false);
+    assert(h2 == 4u);
+
+    id (*msg_new)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    const void *(*msg_limits)(id, SEL) = (const void *(*)(id, SEL))objc_msgSend;
+    void (*msg_release)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+
+    id nbDev = msg_new((id)nbCls, sNew);
+    id ovrDev = msg_new((id)ovrCls, sNew);
+    assert(nbDev != nil && ovrDev != nil);
+
+    const void *nbLim = msg_limits(nbDev, sLim);
+    assert(nbLim != NULL);
+    assert(zizhan_mtl_lim_read_u32(nbLim, 0x04u) == 0xaabbccddu);
+    assert(zizhan_mtl_lim_read_u32(nbLim, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 16384u);
+    assert(zizhan_mtl_lim_read_u32(nbLim, ZIZHAN_MTL_LIM_OFF_TEX_H2D) == 16384u);
+    assert(zizhan_mtl_lim_read_u32(nbLim, ZIZHAN_MTL_LIM_OFF_TEX_W3D) == 2048u);
+
+    const void *ovrLim = msg_limits(ovrDev, sLim);
+    assert(ovrLim != NULL);
+    assert(zizhan_mtl_lim_read_u32(ovrLim, 0x04u) == 0x55667788u);
+    assert(zizhan_mtl_lim_read_u32(ovrLim, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 16384u);
+
+    /* 3. 8-thread concurrent stress test across inherited and overridden device instances. */
+    pthread_t tids[8];
+    ThreadArg ta = { nbDev, ovrDev };
+    for (unsigned i = 0u; i < 8u; ++i) {
+        assert(pthread_create(&tids[i], NULL, concurrent_limits_worker, &ta) == 0);
+    }
+    for (unsigned i = 0u; i < 8u; ++i) {
+        assert(pthread_join(tids[i], NULL) == 0);
+    }
+
+    SEL sRel = sel_registerName("release");
+    msg_release(nbDev, sRel);
+    msg_release(ovrDev, sRel);
+}
+#endif
+
+int main(void)
+{
+    test_pure_c_limits_patch_and_preserve();
+#if defined(__APPLE__)
+    test_objc_runtime_hierarchy_and_concurrency();
+#endif
+    puts("PASS photos-mtl-limits: _MTLDevice & NativeBridgeMetalDevice limits patched race-free");
+    return 0;
+}

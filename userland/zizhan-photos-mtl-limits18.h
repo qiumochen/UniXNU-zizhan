@@ -1,0 +1,292 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#ifndef ZIZHAN_PHOTOS_MTL_LIMITS18_H
+#define ZIZHAN_PHOTOS_MTL_LIMITS18_H
+
+/* 22H374 (iPadOS 18.7.10) Photos.app / Tungsten PXGMetalTextureConverter MTLDevice limits guard.
+ *
+ * Root cause of DU-08 (Photos.app SIGABRT at 0x1b640891c / unslid 0x1a833491c in PhotosUICore
+ * __190-[PXGTextureManager _lookupLock_requestTexturesForSpritesInRange:...]_block_invoke_2 + 0x58):
+ *   1. PongMetal dynamically registers class "NativeBridgeMetalDevice" as a subclass of "_MTLDevice"
+ *      on first MTLCreateSystemDefaultDevice() (NativeBridgeMetalFrontend.mm:1931), overrides
+ *      -initLimits as an empty no-op, and inherits -[_MTLDevice limits] (0x182472fb0: self + 0x8),
+ *      leaving all texture limit fields zero.
+ *   2. Earlier class scanning required BOTH -limits and -newTextureWithDescriptor: on the same class.
+ *      Abstract base "_MTLDevice" implements -limits without -newTextureWithDescriptor:, while
+ *      "NativeBridgeMetalDevice" does not exist yet when Tungsten loads at process start. The scanner
+ *      therefore matched unused "MTLToolsDevice" and latched photos_mtl_limits_guard_installed=true,
+ *      so -[_MTLDevice limits] was never hooked, _PXGMaxTextureSize stayed 0x0, _transparentTexture
+ *      stayed nil, and PXGTextureManager passed nil to -[__NSSetM addObject:].
+ *
+ * Verified 22H374 Metal.framework -[_MTLDevice initLimits] (0x18242f638..0x18242f658) offsets
+ * relative to the pointer returned by -[_MTLDevice limits] (self + 0x8):
+ *   +0x80: maxTextureWidth1D       = 16384
+ *   +0x84: maxTextureWidth2D       = 16384
+ *   +0x88: maxTextureHeight2D      = 16384
+ *   +0x8c: maxTextureWidth3D       = 2048
+ *   +0x90: maxTextureHeight3D      = 2048
+ *   +0x94: maxTextureDepth3D       = 2048
+ *   +0x98: maxTextureDimensionCube = 16384
+ *   +0x9c: maxTextureLayers        = 2048
+ */
+
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define ZIZHAN_MTL_LIMITS_COPY_BYTES      512u
+#define ZIZHAN_MTL_LIMITS_CACHE_SLOTS     16u
+#define ZIZHAN_MTL_LIMITS_MAX_HOOKS       8u
+
+#define ZIZHAN_MTL_LIM_OFF_TEX_W1D        0x80u
+#define ZIZHAN_MTL_LIM_OFF_TEX_W2D        0x84u
+#define ZIZHAN_MTL_LIM_OFF_TEX_H2D        0x88u
+#define ZIZHAN_MTL_LIM_OFF_TEX_W3D        0x8cu
+#define ZIZHAN_MTL_LIM_OFF_TEX_H3D        0x90u
+#define ZIZHAN_MTL_LIM_OFF_TEX_D3D        0x94u
+#define ZIZHAN_MTL_LIM_OFF_TEX_CUBE       0x98u
+#define ZIZHAN_MTL_LIM_OFF_TEX_LAYERS     0x9cu
+
+#define ZIZHAN_MTL_LIM_DEFAULT_2D         16384u
+#define ZIZHAN_MTL_LIM_DEFAULT_3D         2048u
+
+typedef struct {
+    uint32_t offset;
+    uint32_t fallback_value;
+} ZizhanMtlLimitField;
+
+static const ZizhanMtlLimitField kZizhanMtlTextureLimitFields[8] = {
+    { ZIZHAN_MTL_LIM_OFF_TEX_W1D,    ZIZHAN_MTL_LIM_DEFAULT_2D },
+    { ZIZHAN_MTL_LIM_OFF_TEX_W2D,    ZIZHAN_MTL_LIM_DEFAULT_2D },
+    { ZIZHAN_MTL_LIM_OFF_TEX_H2D,    ZIZHAN_MTL_LIM_DEFAULT_2D },
+    { ZIZHAN_MTL_LIM_OFF_TEX_W3D,    ZIZHAN_MTL_LIM_DEFAULT_3D },
+    { ZIZHAN_MTL_LIM_OFF_TEX_H3D,    ZIZHAN_MTL_LIM_DEFAULT_3D },
+    { ZIZHAN_MTL_LIM_OFF_TEX_D3D,    ZIZHAN_MTL_LIM_DEFAULT_3D },
+    { ZIZHAN_MTL_LIM_OFF_TEX_CUBE,   ZIZHAN_MTL_LIM_DEFAULT_2D },
+    { ZIZHAN_MTL_LIM_OFF_TEX_LAYERS, ZIZHAN_MTL_LIM_DEFAULT_3D },
+};
+
+static inline uint32_t zizhan_mtl_lim_read_u32(const void *base, uint32_t off)
+{
+    uint32_t v = 0u;
+    memcpy(&v, (const uint8_t *)base + off, sizeof(v));
+    return v;
+}
+
+static inline void zizhan_mtl_lim_write_u32(void *base, uint32_t off, uint32_t v)
+{
+    memcpy((uint8_t *)base + off, &v, sizeof(v));
+}
+
+static inline bool zizhan_mtl_limits_needs_patch(const void *lim)
+{
+    if (!lim) {
+        return false;
+    }
+    for (size_t i = 0u; i < sizeof(kZizhanMtlTextureLimitFields) / sizeof(kZizhanMtlTextureLimitFields[0]); ++i) {
+        if (zizhan_mtl_lim_read_u32(lim, kZizhanMtlTextureLimitFields[i].offset) == 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline void zizhan_mtl_limits_apply_defaults(uint8_t dst[ZIZHAN_MTL_LIMITS_COPY_BYTES], const void *src)
+{
+    memcpy(dst, src, ZIZHAN_MTL_LIMITS_COPY_BYTES);
+    for (size_t i = 0u; i < sizeof(kZizhanMtlTextureLimitFields) / sizeof(kZizhanMtlTextureLimitFields[0]); ++i) {
+        const uint32_t off = kZizhanMtlTextureLimitFields[i].offset;
+        if (zizhan_mtl_lim_read_u32(dst, off) == 0u) {
+            zizhan_mtl_lim_write_u32(dst, off, kZizhanMtlTextureLimitFields[i].fallback_value);
+        }
+    }
+}
+
+typedef struct {
+    const void *src;
+    uint8_t buf[ZIZHAN_MTL_LIMITS_COPY_BYTES] __attribute__((aligned(16)));
+} ZizhanMtlLimitsCacheEntry;
+
+static ZizhanMtlLimitsCacheEntry g_zizhan_mtl_lim_cache[ZIZHAN_MTL_LIMITS_CACHE_SLOTS];
+static uint32_t g_zizhan_mtl_lim_cache_count;
+static bool g_zizhan_mtl_lim_logged;
+static pthread_mutex_t g_zizhan_mtl_lim_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Thread-safe, write-once cached resolver: published cache slots are never mutated again,
+ * eliminating data races across concurrent PXGTextureManager worker queues while never writing
+ * into potentially read-only __DATA_CONST backing structs. */
+static inline const void *zizhan_photos_mtl_limits_resolve(const void *lim, bool log_stderr)
+{
+    if (!lim) {
+        return NULL;
+    }
+    const uint32_t ready = __atomic_load_n(&g_zizhan_mtl_lim_cache_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0u; i < ready; ++i) {
+        if (g_zizhan_mtl_lim_cache[i].src == lim) {
+            return g_zizhan_mtl_lim_cache[i].buf;
+        }
+    }
+    if (!zizhan_mtl_limits_needs_patch(lim)) {
+        return lim;
+    }
+
+    const void *result = lim;
+    pthread_mutex_lock(&g_zizhan_mtl_lim_lock);
+    const uint32_t count = __atomic_load_n(&g_zizhan_mtl_lim_cache_count, __ATOMIC_RELAXED);
+    bool found = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (g_zizhan_mtl_lim_cache[i].src == lim) {
+            result = g_zizhan_mtl_lim_cache[i].buf;
+            found = true;
+            break;
+        }
+    }
+    if (!found && count < ZIZHAN_MTL_LIMITS_CACHE_SLOTS) {
+        ZizhanMtlLimitsCacheEntry *slot = &g_zizhan_mtl_lim_cache[count];
+        zizhan_mtl_limits_apply_defaults(slot->buf, lim);
+        slot->src = lim;
+        __atomic_store_n(&g_zizhan_mtl_lim_cache_count, count + 1u, __ATOMIC_RELEASE);
+        result = slot->buf;
+        if (log_stderr && !g_zizhan_mtl_lim_logged) {
+            g_zizhan_mtl_lim_logged = true;
+            fprintf(stderr,
+                "Pong UI18: MTLDevice limits patched maxTex2D=%ux%u maxTex3D=%u cube=%u\n",
+                (unsigned)zizhan_mtl_lim_read_u32(slot->buf, ZIZHAN_MTL_LIM_OFF_TEX_W2D),
+                (unsigned)zizhan_mtl_lim_read_u32(slot->buf, ZIZHAN_MTL_LIM_OFF_TEX_H2D),
+                (unsigned)zizhan_mtl_lim_read_u32(slot->buf, ZIZHAN_MTL_LIM_OFF_TEX_W3D),
+                (unsigned)zizhan_mtl_lim_read_u32(slot->buf, ZIZHAN_MTL_LIM_OFF_TEX_CUBE));
+        }
+    } else if (!found && count > 0u) {
+        result = g_zizhan_mtl_lim_cache[0].buf;
+    }
+    pthread_mutex_unlock(&g_zizhan_mtl_lim_lock);
+    return result;
+}
+
+#if defined(__APPLE__)
+#include <objc/message.h>
+#include <objc/runtime.h>
+
+typedef const void *(*ZizhanMtlLimitsFn)(id, SEL);
+
+typedef struct {
+    Method method;
+    Class cls;
+    ZizhanMtlLimitsFn orig_imp;
+} ZizhanMtlLimitsHookSlot;
+
+static ZizhanMtlLimitsHookSlot g_zizhan_mtl_lim_hooks[ZIZHAN_MTL_LIMITS_MAX_HOOKS];
+static uint32_t g_zizhan_mtl_lim_hook_count;
+static pthread_mutex_t g_zizhan_mtl_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const void *zizhan_photos_mtl_device_limits_imp(id self, SEL _cmd)
+{
+    ZizhanMtlLimitsFn orig = NULL;
+    if (self) {
+        Method cur_m = class_getInstanceMethod(object_getClass(self), _cmd);
+        const uint32_t n = __atomic_load_n(&g_zizhan_mtl_lim_hook_count, __ATOMIC_ACQUIRE);
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (g_zizhan_mtl_lim_hooks[i].method == cur_m) {
+                orig = g_zizhan_mtl_lim_hooks[i].orig_imp;
+                break;
+            }
+        }
+        if (!orig) {
+            Class c = object_getClass(self);
+            while (c && !orig) {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    if (g_zizhan_mtl_lim_hooks[i].cls == c) {
+                        orig = g_zizhan_mtl_lim_hooks[i].orig_imp;
+                        break;
+                    }
+                }
+                c = class_getSuperclass(c);
+            }
+        }
+    }
+    const void *lim = orig ? orig(self, _cmd) : NULL;
+    return zizhan_photos_mtl_limits_resolve(lim, true);
+}
+
+/* Hooks -limits on a specific class without requiring -newTextureWithDescriptor: (critical for
+ * abstract base _MTLDevice, which NativeBridgeMetalDevice inherits -limits from). Deduplicates by
+ * Objective-C Method pointer so subclasses inheriting an already-hooked Method are never
+ * double-swizzled into infinite recursion, while subclasses defining their own -limits get a
+ * dedicated orig_imp slot. */
+static inline bool zizhan_photos_hook_mtl_limits_class(Class cls, bool log_stderr)
+{
+    if (!cls) {
+        return false;
+    }
+    SEL sLim = sel_registerName("limits");
+    Method mLim = class_getInstanceMethod(cls, sLim);
+    if (!mLim) {
+        return false;
+    }
+
+    bool installed = false;
+    pthread_mutex_lock(&g_zizhan_mtl_hook_lock);
+    const uint32_t n = __atomic_load_n(&g_zizhan_mtl_lim_hook_count, __ATOMIC_RELAXED);
+    bool already = (method_getImplementation(mLim) == (IMP)zizhan_photos_mtl_device_limits_imp);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (g_zizhan_mtl_lim_hooks[i].method == mLim) {
+            already = true;
+            break;
+        }
+    }
+    if (already) {
+        installed = true;
+    } else if (n < ZIZHAN_MTL_LIMITS_MAX_HOOKS) {
+        ZizhanMtlLimitsFn prev = (ZizhanMtlLimitsFn)method_setImplementation(
+            mLim, (IMP)zizhan_photos_mtl_device_limits_imp);
+        g_zizhan_mtl_lim_hooks[n].method = mLim;
+        g_zizhan_mtl_lim_hooks[n].cls = cls;
+        g_zizhan_mtl_lim_hooks[n].orig_imp = prev;
+        __atomic_store_n(&g_zizhan_mtl_lim_hook_count, n + 1u, __ATOMIC_RELEASE);
+        installed = true;
+        if (log_stderr) {
+            fprintf(stderr,
+                "Pong UI18: Photos MTLDevice limits guard installed on %s (slot=%u)\n",
+                class_getName(cls), (unsigned)n);
+        }
+    }
+    pthread_mutex_unlock(&g_zizhan_mtl_hook_lock);
+    return installed;
+}
+
+static inline uint32_t zizhan_photos_patch_mtl_limits_names(
+    const char *const *names, size_t name_count, bool log_stderr)
+{
+    uint32_t hits = 0u;
+    for (size_t i = 0u; i < name_count; ++i) {
+        if (!names[i]) {
+            continue;
+        }
+        Class c = objc_lookUpClass(names[i]);
+        if (c && zizhan_photos_hook_mtl_limits_class(c, log_stderr)) {
+            ++hits;
+        }
+    }
+    return hits;
+}
+
+static inline void zizhan_photos_patch_mtl_limits_default(bool log_stderr)
+{
+    static const char *const kMtlDeviceClasses[] = {
+        "_MTLDevice",
+        "NativeBridgeMetalDevice",
+        "NBDevice",
+        "NBMTLDevice",
+        "AGXDevice",
+        "MTLToolsDevice",
+    };
+    (void)zizhan_photos_patch_mtl_limits_names(
+        kMtlDeviceClasses,
+        sizeof(kMtlDeviceClasses) / sizeof(kMtlDeviceClasses[0]),
+        log_stderr);
+}
+#endif /* defined(__APPLE__) */
+
+#endif /* ZIZHAN_PHOTOS_MTL_LIMITS18_H */

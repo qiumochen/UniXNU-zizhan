@@ -46,6 +46,7 @@
 #include "zizhan-ipa-install18.h"
 #include "zizhan-debugd18.h"
 #include "zizhan-cb-cm-guard18.h"
+#include "zizhan-photos-mtl-limits18.h"
 #define ZIZHAN_TZ_WAKE_UI18 1
 #include "zizhan-ui-proc-policy18.h"
 #include "zizhan-tz-wake18.h"
@@ -1685,14 +1686,18 @@ static CGSize photos_context_size(CGSize size,const char *name,const void *retur
     return size;
 }
 
+static void photos_patch_mtl_limits_if_needed(void);
+
 static CGContextRef photos_create_context(CGSize size,BOOL opaque,uintptr_t color_space,BOOL extended)
 {
+    photos_patch_mtl_limits_if_needed();
     return ((PhotosContextFn)photos_context_original)(
         photos_context_size(size,"PXCreateContext",__builtin_return_address(0)),opaque,color_space,extended);
 }
 
 static CGContextRef photos_create_context_automatic(CGSize size,BOOL opaque,uintptr_t format_range)
 {
+    photos_patch_mtl_limits_if_needed();
     return ((PhotosAutomaticFormatFn)photos_automatic_format_original)(
         photos_context_size(size,"PXCreateContextWithAutomaticFormat",__builtin_return_address(0)),opaque,format_range);
 }
@@ -1732,14 +1737,22 @@ static bool photos_context_entry(const struct mach_header *header,intptr_t slide
 
 typedef float __attribute__((ext_vector_type(4))) zizhan_float4;
 typedef id (*PhotosCreateTexFn)(id,SEL,CGImageRef,zizhan_float4,float,uint64_t,id *);
-typedef const void *(*PhotosMtlLimitsFn)(id,SEL);
+typedef id (*PhotosTransparentTexFn)(id,SEL);
 static PhotosCreateTexFn photos_metal_create_tex_original;
-static PhotosMtlLimitsFn photos_mtl_limits_original;
+static PhotosTransparentTexFn photos_metal_transparent_tex_original;
 static bool photos_metal_tex_guard_installed;
-static bool photos_mtl_limits_guard_installed;
-static bool photos_mtl_limits_patched_logged;
 static bool nb_render_encoder_depth_clip_patched;
 static unsigned photos_metal_tex_fallback_reports;
+
+static void photos_patch_mtl_limits_if_needed(void)
+{
+    zizhan_photos_patch_mtl_limits_default(true);
+}
+
+static const void *photos_mtl_device_limits(id self,SEL _cmd)
+{
+    return zizhan_photos_mtl_device_limits_imp(self,_cmd);
+}
 
 static void nb_render_encoder_set_depth_clip_mode_noop(id self,SEL _cmd,uint64_t mode)
 {
@@ -1750,6 +1763,9 @@ static void nb_render_encoder_set_depth_clip_mode_noop(id self,SEL _cmd,uint64_t
 
 static void nb_render_encoder_patch_if_needed(void)
 {
+    if(photos_process) {
+        photos_patch_mtl_limits_if_needed();
+    }
     if(nb_render_encoder_depth_clip_patched) {
         return;
     }
@@ -1771,34 +1787,6 @@ static void nb_render_encoder_image(const struct mach_header *header,intptr_t sl
     (void)header;
     (void)slide;
     nb_render_encoder_patch_if_needed();
-}
-
-static const void *photos_mtl_device_limits(id self,SEL _cmd)
-{
-    static uint8_t patched_limits[512] __attribute__((aligned(16)));
-    const void *lim=photos_mtl_limits_original?photos_mtl_limits_original(self,_cmd):NULL;
-    if(lim) {
-        /* Tungsten _PXGMaxTextureSize reads 2D max texture width/height uint32_t pair at
-         * offsets +0x84/+0x88 of -[MTLDevice limits]. Turnip NBDevice leaves them 0, causing
-         * PXCreateContext(0x0) and PXGMetalTextureConverter nil failures. Copy into writable
-         * static storage so we never mutate read-only __DATA_CONST segments. */
-        uint32_t w2d=0u,h2d=0u;
-        memcpy(&w2d,(const uint8_t *)lim+0x84u,sizeof(w2d));
-        memcpy(&h2d,(const uint8_t *)lim+0x88u,sizeof(h2d));
-        if(w2d==0u || h2d==0u) {
-            memcpy(patched_limits,lim,sizeof(patched_limits));
-            w2d=16384u;
-            h2d=16384u;
-            memcpy(patched_limits+0x84u,&w2d,sizeof(w2d));
-            memcpy(patched_limits+0x88u,&h2d,sizeof(h2d));
-            if(!photos_mtl_limits_patched_logged) {
-                photos_mtl_limits_patched_logged=true;
-                fprintf(stderr,"Pong UI18: NBDevice limits maxTex2D patched 0x0 -> 16384x16384\n");
-            }
-            return patched_limits;
-        }
-    }
-    return lim;
 }
 
 static BOOL photos_metal_has_extended_color_target(id self,SEL _cmd)
@@ -1844,58 +1832,34 @@ static CGImageRef photos_make_srgb_bgra8_cgimage(CGImageRef src)
     return out;
 }
 
-static void photos_patch_mtl_limits_if_needed(void)
+static _Thread_local bool photos_in_transparent_recovery;
+
+static id photos_metal_transparent_texture(id self,SEL _cmd)
 {
-    if(photos_mtl_limits_guard_installed) {
-        return;
+    photos_patch_mtl_limits_if_needed();
+    if(!photos_metal_transparent_tex_original) {
+        return nil;
     }
-    SEL sLim=sel_registerName("limits");
-    SEL sTex=sel_registerName("newTextureWithDescriptor:");
-    /* Try known Turnip / Metal device class names first, then scan loaded classes
-     * for any concrete MTLDevice class responding to both newTextureWithDescriptor: and limits. */
-    static const char *const kDeviceNames[]={"NBDevice","NBMTLDevice","AGXDevice","_MTLDevice"};
-    Class mcls=Nil;
-    for(size_t i=0;i<sizeof(kDeviceNames)/sizeof(kDeviceNames[0]);++i) {
-        Class c=objc_lookUpClass(kDeviceNames[i]);
-        if(c && class_getInstanceMethod(c,sLim) && class_getInstanceMethod(c,sTex)) {
-            mcls=c;
-            break;
-        }
-    }
-    if(!mcls) {
-        unsigned int ncls=0;
-        Class *list=objc_copyClassList(&ncls);
-        if(list) {
-            for(unsigned int i=0;i<ncls;++i) {
-                Class c=list[i];
-                const char *cn=class_getName(c);
-                if(!cn || !strstr(cn,"Device")) {
-                    continue;
-                }
-                if(class_getInstanceMethod(c,sLim) && class_getInstanceMethod(c,sTex)) {
-                    mcls=c;
-                    break;
-                }
+    id tex=photos_metal_transparent_tex_original(self,_cmd);
+    if(!tex && self && !photos_in_transparent_recovery) {
+        SEL sInitTrans=sel_registerName("_createTransparentTexture");
+        if(class_respondsToSelector(object_getClass(self),sInitTrans)) {
+            photos_in_transparent_recovery=true;
+            id rebuilt=((id(*)(id,SEL))objc_msgSend)(self,sInitTrans);
+            photos_in_transparent_recovery=false;
+            tex=photos_metal_transparent_tex_original(self,_cmd);
+            if(!tex && rebuilt) {
+                tex=rebuilt;
             }
-            free(list);
         }
     }
-    if(!mcls) {
-        return;
-    }
-    Method mLim=class_getInstanceMethod(mcls,sLim);
-    if(mLim) {
-        photos_mtl_limits_original=(PhotosMtlLimitsFn)method_setImplementation(
-            mLim,(IMP)photos_mtl_device_limits);
-        photos_mtl_limits_guard_installed=true;
-        fprintf(stderr,"Pong UI18: Photos MTLDevice limits maxTex2D guard installed on %s\n",
-            class_getName(mcls));
-    }
+    return tex;
 }
 
 static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef image,
     zizhan_float4 transform,float alpha,uint64_t options,id *error)
 {
+    (void)photos_mtl_device_limits;
     photos_patch_mtl_limits_if_needed();
     if(!photos_metal_create_tex_original) {
         return nil;
@@ -1930,7 +1894,7 @@ static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef i
             CGImageRelease(tiny);
         }
     }
-    if(!tex && self) {
+    if(!tex && self && !photos_in_transparent_recovery) {
         SEL sTrans=sel_registerName("transparentTexture");
         if(class_respondsToSelector(object_getClass(self),sTrans)) {
             tex=((id(*)(id,SEL))objc_msgSend)(self,sTrans);
@@ -1953,13 +1917,19 @@ static void photos_metal_texture_guard_install(void)
     if(mExt) {
         (void)method_setImplementation(mExt,(IMP)photos_metal_has_extended_color_target);
     }
+    SEL sTrans=sel_registerName("transparentTexture");
+    Method mTrans=class_getInstanceMethod(cls,sTrans);
+    if(mTrans) {
+        photos_metal_transparent_tex_original=(PhotosTransparentTexFn)method_setImplementation(
+            mTrans,(IMP)photos_metal_transparent_texture);
+    }
     SEL sCreate=sel_registerName("createTextureFromCGImage:transform:alpha:options:error:");
     Method mCreate=class_getInstanceMethod(cls,sCreate);
     if(mCreate) {
         photos_metal_create_tex_original=(PhotosCreateTexFn)method_setImplementation(
             mCreate,(IMP)photos_metal_create_texture_from_cgimage);
         photos_metal_tex_guard_installed=true;
-        fprintf(stderr,"Pong UI18: Photos PXGMetalTextureConverter guard installed (hasExtendedColorTarget=NO + sRGB BGRA8 retry)\n");
+        fprintf(stderr,"Pong UI18: Photos PXGMetalTextureConverter guard installed (hasExtendedColorTarget=NO + sRGB BGRA8 + transparentTexture recovery)\n");
     }
 }
 

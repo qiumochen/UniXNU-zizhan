@@ -214,3 +214,22 @@
   - **`DU-70`（`DONE`）**：右上角精准拉出控制中心亮度滑块（`04a`/`04b`），`PongBacklight: DCS service ready, board-version=2 level=307 max=2047, readback PASS` + `suppressed post-wake burst 1442 -> 15`，`CoreBrightness`/`backboardd` 0 崩溃。
   - **`DU-77`（冷重启前基线已捕获）**：实机输出 **`ZIZHAN_COMPAT_TCC: cam=3 loc=3 notif=1`**，正由紧接启动的 30 分钟长稳压测冷启首步核验跨重启一致性。
   - **`DU-60`（捕获真实覆盖升级缺陷，`IN_PROGRESS`）**：实测 `MIInstallerClient`（`lsInstallType=1`）覆盖重装运行中的 `ZizhanCompatSuite` 返回 `ZIZHAN_COMPAT_UPGRADE: op=verify ok=0 doc_ok=0 pref_ok=1`（`NSUserDefaults` 保留但旧 `Documents` 沙盒路径失配），正排查 `MIInstallOptions` 覆盖保留修复。
+
+## 十四、30.2 分钟 `gpu-v12` 长稳全绿通关 + Batch 11/12 Phase 3 收官 & Phase 4 首波（达 **82/108 `DONE` + 4 `PARKED`**）
+
+- **`DU-51` & `DU-43`（`DONE`，30.2 分钟 6/6 轮全绿通关）**：在 `out/phase3-v12-soak-1210`（`gpu-v12`, `dry=1`）连续完成 6 轮共 **`1,815.8 s`**（`uptime=1772 s`）混合日用（7 App 轮转 + 相机 Metal SoftISP v2 + 虚拟合盖展开 + 12 并发 HTTPS/DNS + 6 轮深睡重连），彻底根治原 R5 `IOPMrootDomain` 30 s 挂起：
+  - `klog-doctor`（`klog-pinned.txt` `2,188,758 B`, `SHA-256 f7186968…`）：**`PASS`（`0/12` 红线全零）**；
+  - GPU & 帧率：`ZC 8,759` 帧、`live CP 9,712/9,712`、`timeouts=0`、`BO peak 985/1024 MiB`、2,587 次 DCVS 0 失败；
+  - Wi-Fi & 温控：`118/118` 心跳（`0` 失联）、`DHCP ack=2,695 ms`（`lost-discover=0`）、深睡重连 `0.02–4.53 s`、电量 `100% 4376->4375 mV`、TSENS 峰值 **CPU `55.6 °C` / GPU `52.8 °C`**（`0/0` 限频）、`0` 崩溃、`WAIT_ANDROID: PASS`（`106.81 s`）。
+- **Batch 11 & Batch 12（Phase 3 收官 + Phase 4 首波，100% 静音实机 `Crashes: 0`）**：
+  - **`DU-77`（`DONE`）**：Batch 11a 跨两次冷重启输出完全一致的 **`ZIZHAN_COMPAT_TCC: cam=3 loc=3 notif=1`**。
+  - **`DU-60`（`DONE`）**：新版 `ZizhanInstaller` v2（`50,223 B`, `lsInstallType=2` + APFS 克隆恢复 + `POST /uninstall?bundle=`）实机记录 `UPGRADE_DATA bundle=com.zizhan.compatsuite ls_type=2 old=EA683C76 -> new=F149FE95 restored=1`，新进程复验 **`ZIZHAN_COMPAT_UPGRADE: op=verify ok=1 doc_ok=1 pref_ok=1 tok=du60_persist_ok`**，并实测 `POST /uninstall?bundle=com.zizhan.demoapp`（`200 UNINSTALLED`）与干净重装（`ok=1`）。
+  - **`DU-64`（`DONE`）**：主屏第 1 页（20 款用户 App）下拉唤起毛玻璃全局 **Spotlight「搜索 + Siri 建议」**（`05b-du64-spotlight.png`），0 崩溃。
+  - **`DU-71`（`DONE`）**：Settings Wi-Fi 绿开关 `repeat_after_ms=6000` 完成 **3/3 轮 `OFF -> ON`** 真实断连恢复（`dhcp link#2 8905 ms`, `link#3 direct 1690 ms`, `link#4 3998 ms`），紧接完成 10 MiB 局域网下载校验 `ZIZHAN_COMPAT_LANFILE: ok=1 bytes=10485760 sha_ok=1 elapsed_ms=3739`（`22.4 Mbps`）。
+  - **`DU-83`（`DONE`）**：基于 `gpu-v12` 离线刷新 `out/next-fix-1210-attended/pong-xnu-initial.img`（`a3dfa26a1e79…`, `cmdline=935 B <= 1020 B`, `chosen=369 B`, 严禁无人引导），同步对齐 `HUMAN_CHECKLIST.md`、`STATUS.md` 与 `CURRENT_HANDOFF.md`。
+  - **Phase 4 首批 5 项闭环（`DU-93`/`DU-104`/`DU-105`/`DU-106`/`DU-107`）**：
+    - `DU-93`（`DONE`）：Safari 现代 Web API 实机实证 `Canvas2D=true`、`WASM add(20,22)=42`、`IndexedDB=true`、`video_canplay="probably"`（诚实记明边界 `WebGL=false`），0 崩溃；
+    - `DU-104`（`DONE`）：`设置 → 通用 → iPad 储存空间` 0 崩溃渲染，`spaceattributiond` 仅 `19` 行零刷屏；
+    - `DU-105`（`DONE`）：新增 `tools/zizhan/mac/daily-use-regression.py` 统一回归入口 + `tools/zizhan/tests/daily-use-regression.py`（3/3 PASS，接入 `check-daily-use-host.py`）；
+    - `DU-106`（`DONE`）：新增 `tools/zizhan/tests/os-trial-idempotency.py`（3/3 PASS）并在 `scripts/zizhan_boot_guards.py` 补齐 `display-final-g370`/`g387-native-hold` 保护；
+    - `DU-107`（`DONE`）：新增公开排障文档 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](../SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。

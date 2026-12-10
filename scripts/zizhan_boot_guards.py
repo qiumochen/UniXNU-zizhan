@@ -53,6 +53,8 @@ PROTECTED_TRIAL_NAMES = frozenset({
     "decrypted",
     "restore",
     "template",
+    "display-final-g370",
+    "g387-native-hold",
     "vpu04-v35-64g",
     "vpu03b2-v34-64g",
     "next-cand-v28-64g",

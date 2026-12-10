@@ -1,14 +1,14 @@
 # 待人工验证清单
 
-## 2026-12-10（最新 Phase 1+2 收官在场验收：`next-fix-1210-attended`，`gpu-v10` + Carbon `0055` 微信/三方容器 3P 策略 + 26 槽位 GPU + 12 款三方 App + Metal SoftISP v2 暗室 `C=0.074` + `fix-photos-v53-64g`）
+## 2026-12-10 晚（最新 Phase 3 收官在场验收：`next-fix-1210-attended`，`gpu-v12` 30.2 分钟长稳 `0/12` 红线验真 + Carbon `0055` + `0056` ramoops 节流 + `DU-73` 真电量 + 20 款用户 App + `fix-phase3-v54-64g`）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md) 与 [12-10 全日闭环记录](2026-12-10-daily-use-sideload-apps.md)）**：
-  - [x] **已刷入机内 OS 窗口 `fix-photos-v53-64g`**（OS `3e51fa490ede`，UI `5d249e01cec3…`，整盘回读 `PASS`）：包含 `installd stype=1`（原版脱壳 IPA 免手工重签直装）、流式 4K 重签保留 XML+DER 双 entitlements（修复 `SenPlayer` CloudKit `CKException`）、`thid_should_crash=0`（修复小红书）、`Maps` `setDepthClipMode:` stub（0 崩溃）、`DU-52` 10 GB RAM Jetsam 扩容及最新 `ZizhanInstaller` v2/`:8088` 批量接口（`zctl.py install` 5/5 PASS）与 `ZizhanCompatSuite` v3.2；**5 款中文商业 App（`Kumone` / `Bilibili` / `小红书` / `SenPlayer` / `微信`）+ 7 款开源无登录工具 App（`Aidoku` / `Feather` / `iSH` / `Yattee` / `Paperback` / `iTorrent` / `Delta`）共 12 款第三方 App 实机渲染通过**。
+  - [x] **已刷入机内 OS 窗口 `fix-phase3-v54-64g`**（OS `b484638fa02a`，UI `5d249e01cec3…`，整盘回读 `PASS`）：包含 `installd stype=1`、流式 4K 重签保留 XML+DER 双 entitlements、`DU-59` `cd_ident != bundle_id` 自动对齐重签、`DU-60` 覆盖升级保数据（`lsInstallType=2` + APFS 克隆保护）、`thid_should_crash=0`、`Maps` 0 崩溃、`DU-52` 10 GB RAM Jetsam 扩容及最新 `ZizhanInstaller` v2/`:8088` 与 `ZizhanCompatSuite` Phase 3；**5 款中文商业 App（`Kumone` / `Bilibili` / `小红书` / `SenPlayer` / `微信`）+ 12 款开源无登录工具 App（`Aidoku` / `Feather` / `PPSSPP` / `iSH` / `Yattee` / `Paperback` / `iTorrent` / `Delta` / `LiveContainer` / `Sulfur` / `Streamyfin` / `Hiddify`）等共 20 款用户 App 实机装通 0 崩溃**。
+  - [x] **`gpu-v12` 30.2 分钟全量长稳压测 `PASS`（`0/12` 红线）**：在 `PongCpuPolicy.h`/`ZizhanSleep.h` 将 CPU/L3 睡眠降频后移至 `boardPrepare()` 根治重脏页 `IOPMrootDomain` 30 s 挂起，并新增 XNU `0056` ramoops 无害刷屏节流（`lskdd` `44.4% -> 5` 行）与 `DU-73` 真电量 `100% charging=0`；实机 6/6 轮 30.2 分钟（`1,815.8 s`）`ZC 8,759` 帧、`live CP 9,712/9,712`、`118/118` Wi-Fi 心跳（`0` 失联、`DHCP ack=2,695 ms`、`lost-discover=0`）、TSENS 峰值 CPU `55.6 °C`/GPU `52.8 °C`（`0/0` 限频）、`0` 崩溃、`0/12` 红线。
   - [x] **Carbon 第 1 轮 XNU `0055`（第三方容器原生 3P IPC/EXC_GUARD 策略）实机验真**：实机命中并拦下微信 `Pong UI guard: WeChat[449] reason=0x200000 fatal=0` + 4 层 FP 栈回溯，彻底根治原 70.25 s `kGUARD_EXC_MOD_REFS` 强杀，进程持续存活 >9 分钟 0 强杀（保留 `zizhan_3p_ipc_policy=0` 一键回退）。
-  - [x] **Adreno 26 槽位并发扩容 + `U-04 Tier 2` (`10,207 MiB`) 回归通过**：`NativeAdrenoMaxClients` `16 -> 26` + `KindLight` 64 MiB 后台优先档，14/14 App 连续切换驻留与 `zizhan_mem_tier=2` 共存 **`0` 黑屏、`0` 槽位拒绝、`0` Jetsam**。
-  - [x] **Adreno 730 Metal Compute SoftISP v2 双 Pass（无人实机已验）**：预编译 22,364 B Metal 2.4 `MTLB` AIR 经 `newLibraryWithData:` 在 Adreno 730 连续渲染 420+ 帧 `post=1`（`16.1–33.1 ms/帧`，3×3 YCbCr 色度降噪 + ISO 门控锐化），暗室中心实测 **`C=0.074`**（`<=0.20`），三摄+快门+左下角 `54×54` 缩略图 0 错误（默认仍安全保持 CPU SoftISP v2，可在场对比 `zizhan_cam_raw10=1`）。
-  - [x] **全面日用与长稳实机验证**：外屏 3 轮折叠 / Safari 5 站点 / 16 轮深睡 / Wi-Fi 3× 开关重连 + 10 MiB 局域网校验（19.3 Mbps）+ 12 并发 HTTPS/DNS / 蓝牙 245 IBS / VRR `0` 跳帧 / 备忘录中文拼音选词上屏 / 辅助功能二级页 / 控制中心+Shortcuts+今日视图 / VPU-05 11 阶段 + 4K 软解回退 / `DU-55` 回退链自检全绿。
-- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1210-attended/pong-xnu-initial.img`（`5ab5cd075a09…`，GPU 核 `gpu-v10` `e2586f84…` 含 `0055`，`cmdline=974 B`，`chosen=358 B`，`pong_vrr=1` + `thid_should_crash=0` + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**）。
+  - [x] **Adreno 26 槽位并发扩容 + `U-04 Tier 2` (`10,207 MiB`) + Metal Compute SoftISP v2 20× 切镜头长稳通过**：`NativeAdrenoMaxClients` `16 -> 26`，14/14 App 并发驻留与 `zizhan_mem_tier=2` 共存 `0` 黑屏、`0` 槽位拒绝；Adreno 730 Metal SoftISP v2 双 Pass 连续 750+ 帧（20× 三摄切换 + 3 连拍，暗室 `C=0.074`，`METAL_ERRS=0`；默认仍保持 CPU SoftISP v2，可在场对比 `zizhan_cam_raw10=1`）。
+  - [x] **全面日用与系统生态实机验证**：外屏合盖深睡展开 / 5 款原生生产力 App / `Files` 本地文件夹+ZIP 解压 / `Safari` HTML+PDF / 12 KB+图片富剪贴板 / `TCC.db` 跨冷重启持久化（`cam=3 loc=3 notif=1`）/ 控制中心亮度与背光 DCS 回读 / 10 分钟轻日用温升画像（CPU 54.8 °C 0 限频）/ 备忘录中文拼音选词上屏 / VPU-05 11 阶段 + 4K 软解回退 / `DU-55` 回退链自检全绿。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1210-attended/pong-xnu-initial.img`（`a3dfa26a1e79…`，GPU 核 `gpu-v12` `a0d3d567…` 含 `0055` + `0056` + `DU-51` 睡眠降频后移 + `DU-73` 真电量，`cmdline=935 B <= 1020 B`，`chosen=369 B`，`pong_vrr=1` + `thid_should_crash=0` + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**）。
   ```bash
   ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
     bash "$ZIZHAN_SRC/cycle.sh" \
@@ -19,7 +19,7 @@
   1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
   2. **（5 min）CAM-04 白天实景画质与 VRR 观感（`PARK-02` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` + 快门保存并看左下角缩略图；顺手滑动主屏/Safari 确认 `pong_vrr=1` 120↔60 Hz 切档人眼顺滑无闪烁。
   3. **（5 min 可选）扩展物理项**：微信扫码登录态体验（`PARK-06`，`0055` 已消除 70.25 s 闪退）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）与 M3 离电脑启动两步零写入 RAM 预演（`PARK-04`）。
-- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-photos-v52-64g --activate` 或 `fix-du34-photos-v51-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-photos-v53-64g --activate` 或 `fix-du34-photos-v51-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
 
 ## 2026-12-08 晚（历史归档，已由上方 `next-fix-1210-attended` 取代）
 

@@ -57,6 +57,8 @@ typedef struct {
     char     team_id[32];
     uint32_t entitlements_off; /* relative to file start (0 if none) */
     uint32_t entitlements_len;
+    uint32_t der_entitlements_off; /* relative to file start (0 if none) */
+    uint32_t der_entitlements_len;
 } ZizhanMachoReport;
 
 /* --- Compact RFC 6234 SHA-256 (for real CDHash & ad-hoc page hashing) --- */
@@ -274,6 +276,9 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
                         } else if (bmagic == 0xfade7171u && blen > 8u) { /* CSMAGIC_EMBEDDED_ENTITLEMENTS */
                             out->entitlements_off = slice_off + dataoff + boff + 8u;
                             out->entitlements_len = blen - 8u;
+                        } else if (bmagic == 0xfade7172u && blen > 8u) { /* CSMAGIC_EMBEDDED_DER_ENTITLEMENTS */
+                            out->der_entitlements_off = slice_off + dataoff + boff + 8u;
+                            out->der_entitlements_len = blen - 8u;
                         }
                     }
                     if (best_cd_len >= 44u) {
@@ -313,13 +318,125 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
     return ZIZHAN_IPA_OK;
 }
 
+/* Sample-verify existing SHA-256 CodeDirectory code-slot hashes against the Mach-O slice.
+ * Decrypted App Store IPAs mutate page 0 (cryptid -> 0) and decrypted __TEXT pages while leaving
+ * the stale LC_CODE_SIGNATURE behind. Returns 1 only when a SHA-256 CodeDirectory exists and all
+ * sampled code pages match; returns 0 when unsigned, SHA-1-only, malformed, or hash-mismatched. */
+static inline int zizhan_macho_code_sig_valid_sample(const uint8_t *buf, size_t len,
+                                                     const ZizhanMachoReport *rep) {
+    if (!buf || !rep || !rep->has_code_sig) {
+        return 0;
+    }
+    if ((uint64_t)rep->slice_offset + (uint64_t)rep->slice_size > len) {
+        return 0;
+    }
+    if ((uint64_t)rep->cs_offset + (uint64_t)rep->cs_size > rep->slice_size || rep->cs_size < 12u) {
+        return 0;
+    }
+    const uint8_t *mh = buf + rep->slice_offset;
+    const uint8_t *sb = mh + rep->cs_offset;
+    if (zizhan_ipa_be32(sb) != 0xfade0cc0u) {
+        return 0;
+    }
+    const uint32_t sb_len = zizhan_ipa_be32(sb + 4u);
+    const uint32_t sb_cnt = zizhan_ipa_be32(sb + 8u);
+    if (sb_len > rep->cs_size || sb_cnt > 64u || 12ull + (uint64_t)sb_cnt * 8ull > sb_len) {
+        return 0;
+    }
+
+    uint32_t best_cd_off = 0u, best_cd_len = 0u;
+    uint8_t best_htype = 0u;
+    for (uint32_t b = 0u; b < sb_cnt; ++b) {
+        const uint32_t btype = zizhan_ipa_be32(sb + 12u + b * 8u);
+        const uint32_t boff  = zizhan_ipa_be32(sb + 16u + b * 8u);
+        if (boff + 8u > sb_len) {
+            continue;
+        }
+        const uint32_t bmagic = zizhan_ipa_be32(sb + boff);
+        const uint32_t blen   = zizhan_ipa_be32(sb + boff + 4u);
+        if (blen < 44u || (uint64_t)boff + (uint64_t)blen > sb_len) {
+            continue;
+        }
+        if (bmagic == 0xfade0c02u) {
+            const uint8_t htype = sb[boff + 37u];
+            if (!best_cd_len || (htype == 2u && best_htype != 2u) || btype == 0x1000u) {
+                best_cd_off = boff;
+                best_cd_len = blen;
+                best_htype = htype;
+            }
+        }
+    }
+    if (!best_cd_len || best_htype != 2u) {
+        return 0;
+    }
+
+    const uint8_t *cd = sb + best_cd_off;
+    const uint32_t hash_off  = zizhan_ipa_be32(cd + 16u);
+    const uint32_t n_slots   = zizhan_ipa_be32(cd + 28u);
+    const uint32_t code_lim  = zizhan_ipa_be32(cd + 32u);
+    const uint8_t  hash_sz   = cd[36u];
+    const uint8_t  page_sh   = cd[39u];
+    if (hash_sz != 32u || page_sh < 12u || page_sh > 14u || n_slots == 0u) {
+        return 0;
+    }
+    if (code_lim == 0u || code_lim > rep->slice_size) {
+        return 0;
+    }
+    if ((uint64_t)hash_off + (uint64_t)n_slots * 32ull > best_cd_len) {
+        return 0;
+    }
+    const size_t page_sz = (size_t)1u << page_sh;
+
+    uint32_t sample_pages[6];
+    unsigned n_samples = 0u;
+    sample_pages[n_samples++] = 0u;
+    if (n_slots > 1u) {
+        sample_pages[n_samples++] = 1u;
+    }
+    if (n_slots > 2u) {
+        sample_pages[n_samples++] = n_slots / 2u;
+    }
+    if (n_slots > 3u) {
+        sample_pages[n_samples++] = n_slots - 1u;
+    }
+    if (rep->has_encryption_info && rep->cryptoff < code_lim) {
+        const uint32_t cp = (uint32_t)((size_t)rep->cryptoff / page_sz);
+        if (cp < n_slots) {
+            sample_pages[n_samples++] = cp;
+        }
+    }
+
+    for (unsigned s = 0u; s < n_samples; ++s) {
+        const uint32_t p = sample_pages[s];
+        const size_t poff = (size_t)p * page_sz;
+        if (poff >= code_lim) {
+            return 0;
+        }
+        const size_t plen = (poff + page_sz <= code_lim) ? page_sz : (code_lim - poff);
+        uint8_t digest[32];
+        zizhan_ipa_sha256(mh + poff, plen, digest);
+        if (memcmp(digest, cd + hash_off + (size_t)p * 32u, 32u) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Compute exact SuperBlob byte bound needed to append an Ad-hoc 4 KiB SHA-256 signature
- * with embedded XML entitlements (application-identifier, keychain-access-groups, application-groups). */
-static inline size_t zizhan_macho_adhoc_blob_bound(size_t code_limit, const char *ident) {
+ * with embedded XML (slot 5) and optional DER (slot 7) entitlements. */
+static inline size_t zizhan_macho_adhoc_blob_bound_ex(size_t code_limit, const char *ident,
+                                                      size_t ent_xml_len, size_t der_ent_len) {
     const size_t id_len = (ident && ident[0]) ? (strlen(ident) + 1u) : 18u;
     const size_t n_slots = (code_limit + 4095u) / 4096u;
-    const size_t cd_len = 88u + ((id_len + 3u) & ~3u) + 5u * 32u + n_slots * 32u;
-    return 28u + cd_len + 640u + 64u;
+    const size_t n_spec = (der_ent_len > 0u) ? 7u : 5u;
+    const size_t cd_len = 88u + ((id_len + 3u) & ~3u) + n_spec * 32u + n_slots * 32u;
+    const size_t ent_cap = (ent_xml_len > 0u) ? ent_xml_len : 640u;
+    const size_t der_cap = (der_ent_len > 0u) ? (8u + der_ent_len) : 0u;
+    return 36u + cd_len + 8u + ent_cap + der_cap + 64u;
+}
+
+static inline size_t zizhan_macho_adhoc_blob_bound(size_t code_limit, const char *ident) {
+    return zizhan_macho_adhoc_blob_bound_ex(code_limit, ident, 0u, 0u);
 }
 
 static inline size_t zizhan_ipa_build_default_entitlements_xml(const char *sig_id, char *out, size_t cap) {
@@ -338,31 +455,52 @@ static inline size_t zizhan_ipa_build_default_entitlements_xml(const char *sig_i
     size_t id_len = 0u;
     while (sig_id && sig_id[id_len] && id_len < 96u) {
         const char c = sig_id[id_len];
-        if (c == '<' || c == '>' || c == '&' || c == '"') break;
+        if (c == '<' || c == '>' || c == '&' || c == '"') {
+            break;
+        }
         ++id_len;
     }
-    if (!out || cap < pfx_len + id_len + mid_len + 1u) return 0u;
+    if (!out || cap < pfx_len + id_len + mid_len + 1u) {
+        return 0u;
+    }
     memcpy(out, kPfx, pfx_len);
-    if (id_len) memcpy(out + pfx_len, sig_id, id_len);
+    if (id_len) {
+        memcpy(out + pfx_len, sig_id, id_len);
+    }
     memcpy(out + pfx_len + id_len, kMid, mid_len);
     out[pfx_len + id_len + mid_len] = '\0';
     return pfx_len + id_len + mid_len;
 }
 
-/* Sign an unsigned thin arm64 Mach-O buffer with an Ad-hoc 4 KiB SHA-256 CodeDirectory +
- * embedded XML Entitlements (CSSLOT_ENTITLEMENTS=5, hashed into special slot -5).
- * `buf` must have capacity `>= cur_len + zizhan_macho_adhoc_blob_bound(cur_len, ident)`.
+/* Sign an unsigned or stale-signature thin arm64 Mach-O buffer with an Ad-hoc 4 KiB SHA-256
+ * CodeDirectory + embedded XML Entitlements (CSSLOT_ENTITLEMENTS=5, special slot -5) and
+ * optional embedded DER Entitlements (CSSLOT_DER_ENTITLEMENTS=7, special slot -7, required by
+ * Darwin 24 csops/SecTaskCopyValueForEntitlement such as CloudKit container identifiers).
+ * Neither `custom_ent_xml` nor `custom_der_ent` may alias `buf`.
  * Returns 0 and writes `*new_len_out` on success. */
-static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_t buf_cap,
-                                             const char *ident, size_t *new_len_out) {
-    if (!buf || !new_len_out || cur_len < 64u) return ZIZHAN_IPA_ERR_ARGS;
+static inline int zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+    uint8_t *buf, size_t cur_len, size_t buf_cap, const char *ident,
+    const uint8_t *custom_ent_xml, size_t custom_ent_len,
+    const uint8_t *custom_der_ent, size_t custom_der_len,
+    size_t *new_len_out) {
+    if (!buf || !new_len_out || cur_len < 64u) {
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
     if (zizhan_ipa_le32(buf) != 0xfeedfacfu || zizhan_ipa_le32(buf + 4u) != 0x0100000cu) {
         return ZIZHAN_IPA_ERR_NOT_MACHO;
+    }
+    if (custom_ent_len > 65536u || (custom_ent_len > 0u && !custom_ent_xml)) {
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+    if (custom_der_len > 65536u || (custom_der_len > 0u && !custom_der_ent)) {
+        return ZIZHAN_IPA_ERR_ARGS;
     }
     const char *sig_id = (ident && ident[0]) ? ident : "com.zizhan.adhoc";
     const uint32_t ncmds      = zizhan_ipa_le32(buf + 16u);
     const uint32_t sizeofcmds = zizhan_ipa_le32(buf + 20u);
-    if (32ull + sizeofcmds > cur_len) return ZIZHAN_IPA_ERR_TRUNCATED;
+    if (32ull + sizeofcmds > cur_len) {
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
 
     uint32_t linkedit_cmd_off = 0;
     uint32_t cs_cmd_off = 0;
@@ -373,7 +511,9 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
     for (uint32_t i = 0; i < ncmds; ++i) {
         const uint32_t cmd     = zizhan_ipa_le32(buf + off);
         const uint32_t cmdsize = zizhan_ipa_le32(buf + off + 4u);
-        if (cmdsize < 8u || off + cmdsize > 32u + sizeofcmds) return ZIZHAN_IPA_ERR_TRUNCATED;
+        if (cmdsize < 8u || off + cmdsize > 32u + sizeofcmds) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
         if (cmd == 0x19u && cmdsize >= 72u) { /* LC_SEGMENT_64 */
             if (memcmp(buf + off + 8u, "__LINKEDIT\0", 11u) == 0) {
                 linkedit_cmd_off = off;
@@ -384,7 +524,9 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
                 if (72ull + (uint64_t)nsects * 80ull <= cmdsize) {
                     for (uint32_t s = 0; s < nsects; ++s) {
                         const uint32_t soff = zizhan_ipa_le32(buf + off + 72u + s * 80u + 48u);
-                        if (soff > 0u && soff < first_sect_fileoff) first_sect_fileoff = soff;
+                        if (soff > 0u && soff < first_sect_fileoff) {
+                            first_sect_fileoff = soff;
+                        }
                     }
                 }
             }
@@ -393,31 +535,48 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
         }
         off += cmdsize;
     }
-    if (!linkedit_cmd_off) return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    if (!linkedit_cmd_off) {
+        return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    }
 
     size_t code_limit = cur_len;
     if (cs_cmd_off) {
         const uint32_t old_off = zizhan_ipa_le32(buf + cs_cmd_off + 8u);
-        if (old_off >= 64u && old_off <= cur_len) code_limit = old_off;
+        if (old_off >= 64u && old_off <= cur_len) {
+            code_limit = old_off;
+        }
     } else {
-        if (32u + sizeofcmds + 16u > first_sect_fileoff) return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
+        if (32u + sizeofcmds + 16u > first_sect_fileoff) {
+            return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
+        }
     }
+    const int has_der = (custom_der_ent != NULL && custom_der_len > 0u) ? 1 : 0;
     /* Align code_limit up to 16 bytes inside __LINKEDIT */
     const size_t aligned_limit = (code_limit + 15u) & ~15u;
     const size_t id_len = strlen(sig_id) + 1u;
     const size_t id_padded = (id_len + 3u) & ~3u;
-    const uint32_t n_special = 5u; /* CSSLOT_ENTITLEMENTS = 5 */
+    const uint32_t n_special = has_der ? 7u : 5u; /* slot 5 = XML, slot 7 = DER */
     const uint32_t n_slots = (uint32_t)((aligned_limit + 4095u) / 4096u);
     const uint32_t cd_hdr_len = 88u; /* CS_CodeDirectory v0x20400 */
     const uint32_t hash_off = cd_hdr_len + (uint32_t)id_padded + n_special * 32u;
     const uint32_t cd_len = hash_off + n_slots * 32u;
 
-    char ent_xml[640];
-    const uint32_t ent_xml_len = (uint32_t)zizhan_ipa_build_default_entitlements_xml(sig_id, ent_xml, sizeof(ent_xml));
+    char default_ent_xml[640];
+    const uint8_t *ent_src = custom_ent_xml;
+    uint32_t ent_xml_len = (uint32_t)custom_ent_len;
+    if (!ent_src || ent_xml_len == 0u) {
+        ent_xml_len = (uint32_t)zizhan_ipa_build_default_entitlements_xml(
+            sig_id, default_ent_xml, sizeof(default_ent_xml));
+        ent_src = (const uint8_t *)default_ent_xml;
+    }
     const uint32_t ent_blob_len = 8u + ent_xml_len;
-    const uint32_t sb_hdr_len = 28u; /* SuperBlob(12) + 2 * BlobIndex(8) */
-    const uint32_t sb_len = sb_hdr_len + cd_len + ent_blob_len;
-    if (!ent_xml_len || aligned_limit + sb_len > buf_cap) return ZIZHAN_IPA_ERR_ARGS;
+    const uint32_t der_blob_len = has_der ? (8u + (uint32_t)custom_der_len) : 0u;
+    const uint32_t sb_cnt = has_der ? 3u : 2u;
+    const uint32_t sb_hdr_len = 12u + sb_cnt * 8u;
+    const uint32_t sb_len = sb_hdr_len + cd_len + ent_blob_len + der_blob_len;
+    if (!ent_xml_len || aligned_limit + sb_len > buf_cap) {
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
 
     if (aligned_limit > code_limit) {
         memset(buf + code_limit, 0, aligned_limit - code_limit);
@@ -436,27 +595,41 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
     /* Update __LINKEDIT filesize and vmsize BEFORE hashing page 0! */
     const uint64_t le_fileoff = zizhan_ipa_le64(buf + linkedit_cmd_off + 40u);
     const uint64_t new_total  = aligned_limit + sb_len;
-    if (new_total < le_fileoff) return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    if (new_total < le_fileoff) {
+        return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    }
     const uint64_t le_filesz  = new_total - le_fileoff;
     const uint64_t le_vmsz    = (le_filesz + 16383ull) & ~16383ull;
     zizhan_ipa_put_le64(buf + linkedit_cmd_off + 32u, le_vmsz);
     zizhan_ipa_put_le64(buf + linkedit_cmd_off + 48u, le_filesz);
 
-    /* Write SuperBlob + CodeDirectory v0x20400 + CSMAGIC_EMBEDDED_ENTITLEMENTS */
+    /* Write SuperBlob + CodeDirectory v0x20400 + XML Entitlements (+ optional DER Entitlements) */
     uint8_t *sb = buf + aligned_limit;
     memset(sb, 0, sb_len);
     zizhan_ipa_put_be32(sb + 0u,  0xfade0cc0u); /* CSMAGIC_EMBEDDED_SIGNATURE */
     zizhan_ipa_put_be32(sb + 4u,  sb_len);
-    zizhan_ipa_put_be32(sb + 8u,  2u);          /* count = 2 */
+    zizhan_ipa_put_be32(sb + 8u,  sb_cnt);
     zizhan_ipa_put_be32(sb + 12u, 0u);          /* CSSLOT_CODEDIRECTORY */
     zizhan_ipa_put_be32(sb + 16u, sb_hdr_len);
     zizhan_ipa_put_be32(sb + 20u, 5u);          /* CSSLOT_ENTITLEMENTS */
     zizhan_ipa_put_be32(sb + 24u, sb_hdr_len + cd_len);
+    if (has_der) {
+        zizhan_ipa_put_be32(sb + 28u, 7u);      /* CSSLOT_DER_ENTITLEMENTS */
+        zizhan_ipa_put_be32(sb + 32u, sb_hdr_len + cd_len + ent_blob_len);
+    }
 
     uint8_t *eb = sb + sb_hdr_len + cd_len;
     zizhan_ipa_put_be32(eb + 0u, 0xfade7171u);  /* CSMAGIC_EMBEDDED_ENTITLEMENTS */
     zizhan_ipa_put_be32(eb + 4u, ent_blob_len);
-    memcpy(eb + 8u, ent_xml, ent_xml_len);
+    memcpy(eb + 8u, ent_src, ent_xml_len);
+
+    uint8_t *deb = NULL;
+    if (has_der) {
+        deb = sb + sb_hdr_len + cd_len + ent_blob_len;
+        zizhan_ipa_put_be32(deb + 0u, 0xfade7172u); /* CSMAGIC_EMBEDDED_DER_ENTITLEMENTS */
+        zizhan_ipa_put_be32(deb + 4u, der_blob_len);
+        memcpy(deb + 8u, custom_der_ent, custom_der_len);
+    }
 
     uint8_t *cd = sb + sb_hdr_len;
     zizhan_ipa_put_be32(cd + 0u,  0xfade0c02u); /* CSMAGIC_CODEDIRECTORY */
@@ -465,7 +638,7 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
     zizhan_ipa_put_be32(cd + 12u, 0x00000002u); /* CS_ADHOC */
     zizhan_ipa_put_be32(cd + 16u, hash_off);    /* hashOffset */
     zizhan_ipa_put_be32(cd + 20u, cd_hdr_len);  /* identOffset */
-    zizhan_ipa_put_be32(cd + 24u, n_special);   /* nSpecialSlots = 5 */
+    zizhan_ipa_put_be32(cd + 24u, n_special);   /* nSpecialSlots = 5 or 7 */
     zizhan_ipa_put_be32(cd + 28u, n_slots);     /* nCodeSlots */
     zizhan_ipa_put_be32(cd + 32u, (uint32_t)aligned_limit); /* codeLimit */
     cd[36u] = 32u;                              /* hashSize = 32 (SHA-256) */
@@ -488,6 +661,10 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
     memcpy(cd + cd_hdr_len, sig_id, id_len);
     /* Special slot -5 (CSSLOT_ENTITLEMENTS) sits at hash_off - 5 * 32 */
     zizhan_ipa_sha256(eb, ent_blob_len, cd + hash_off - 5u * 32u);
+    if (has_der && deb) {
+        /* Special slot -7 (CSSLOT_DER_ENTITLEMENTS) sits at hash_off - 7 * 32 */
+        zizhan_ipa_sha256(deb, der_blob_len, cd + hash_off - 7u * 32u);
+    }
     for (uint32_t p = 0; p < n_slots; ++p) {
         const size_t poff = (size_t)p * 4096u;
         const size_t plen = (poff + 4096u <= aligned_limit) ? 4096u : (aligned_limit - poff);
@@ -496,6 +673,19 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
 
     *new_len_out = new_total;
     return ZIZHAN_IPA_OK;
+}
+
+static inline int zizhan_macho_sign_adhoc_4k_with_entitlements(
+    uint8_t *buf, size_t cur_len, size_t buf_cap, const char *ident,
+    const uint8_t *custom_ent_xml, size_t custom_ent_len, size_t *new_len_out) {
+    return zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+        buf, cur_len, buf_cap, ident, custom_ent_xml, custom_ent_len, NULL, 0u, new_len_out);
+}
+
+static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_t buf_cap,
+                                             const char *ident, size_t *new_len_out) {
+    return zizhan_macho_sign_adhoc_4k_with_entitlements_der(buf, cur_len, buf_cap, ident,
+                                                            NULL, 0u, NULL, 0u, new_len_out);
 }
 
 /* Validate and normalize a ZIP entry relative path into `out` (stripping harmless '.'

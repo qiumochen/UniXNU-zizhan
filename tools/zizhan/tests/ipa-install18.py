@@ -40,6 +40,7 @@ class IpaInstall18Tests(unittest.TestCase):
         if sys.platform != "darwin" or not shutil.which("xcrun"):
             return
         inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
+        fn_stream = extract_c_func(inst_m, "static int resign_thin_macho_file_streaming(")
         fn_inspect = extract_c_func(inst_m, "static int inspect_or_sign_macho_file(")
         fn_rec = extract_c_func(inst_m, "static BOOL sign_nested_bundles_recursive(")
         fn_top = extract_c_func(inst_m, "static BOOL sign_nested_bundles_in_app(")
@@ -47,10 +48,13 @@ class IpaInstall18Tests(unittest.TestCase):
         objc_src = f"""
 #import <Foundation/Foundation.h>
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "zizhan-ipa-install18.h"
 
+{fn_stream}
 {fn_inspect}
 {fn_rec}
 {fn_top}

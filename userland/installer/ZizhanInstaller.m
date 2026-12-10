@@ -248,6 +248,294 @@ static bool extract_zip_to_dir(NSString *ipaPath, NSString *destDir, NSString **
     return ok && extractedFiles > 0;
 }
 
+static int resign_thin_macho_file_streaming(NSString *binPath, const char *ident,
+                                            const uint8_t *customEnt, size_t customEntLen,
+                                            const uint8_t *customDer, size_t customDerLen) {
+    int fd = open([binPath fileSystemRepresentation], O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 64) {
+        close(fd);
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+    const size_t curLen = (size_t)st.st_size;
+    const size_t hdrCap = curLen < 65536u ? curLen : 65536u;
+    uint8_t *hdr = (uint8_t *)malloc(hdrCap);
+    if (!hdr) {
+        close(fd);
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+    size_t hdrGot = 0u;
+    while (hdrGot < hdrCap) {
+        ssize_t r = pread(fd, hdr + hdrGot, hdrCap - hdrGot, (off_t)hdrGot);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            free(hdr);
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        hdrGot += (size_t)r;
+    }
+    if (zizhan_ipa_le32(hdr) != 0xfeedfacfu || zizhan_ipa_le32(hdr + 4u) != 0x0100000cu) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_NOT_MACHO;
+    }
+    const uint32_t ncmds = zizhan_ipa_le32(hdr + 16u);
+    const uint32_t sizeofcmds = zizhan_ipa_le32(hdr + 20u);
+    if (32ull + (uint64_t)sizeofcmds > hdrCap) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+
+    uint32_t linkedit_cmd_off = 0u;
+    uint32_t cs_cmd_off = 0u;
+    uint32_t first_sect_fileoff = (uint32_t)curLen;
+    uint64_t text_fileoff = 0ull, text_filesize = 0ull;
+    uint32_t off = 32u;
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        const uint32_t cmd = zizhan_ipa_le32(hdr + off);
+        const uint32_t cmdsize = zizhan_ipa_le32(hdr + off + 4u);
+        if (cmdsize < 8u || off + cmdsize > 32u + sizeofcmds) {
+            free(hdr);
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        if (cmd == 0x19u && cmdsize >= 72u) {
+            if (memcmp(hdr + off + 8u, "__LINKEDIT\0", 11u) == 0) {
+                linkedit_cmd_off = off;
+            } else if (memcmp(hdr + off + 8u, "__TEXT\0", 7u) == 0) {
+                text_fileoff = zizhan_ipa_le64(hdr + off + 40u);
+                text_filesize = zizhan_ipa_le64(hdr + off + 48u);
+                const uint32_t nsects = zizhan_ipa_le32(hdr + off + 64u);
+                if (72ull + (uint64_t)nsects * 80ull <= cmdsize) {
+                    for (uint32_t s = 0u; s < nsects; ++s) {
+                        const uint32_t soff = zizhan_ipa_le32(hdr + off + 72u + s * 80u + 48u);
+                        if (soff > 0u && soff < first_sect_fileoff) {
+                            first_sect_fileoff = soff;
+                        }
+                    }
+                }
+            }
+        } else if (cmd == 0x1du && cmdsize == 16u) {
+            cs_cmd_off = off;
+        }
+        off += cmdsize;
+    }
+    if (!linkedit_cmd_off) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    }
+
+    size_t code_limit = curLen;
+    if (cs_cmd_off) {
+        const uint32_t old_off = zizhan_ipa_le32(hdr + cs_cmd_off + 8u);
+        if (old_off >= 64u && old_off <= curLen) {
+            code_limit = old_off;
+        }
+    } else {
+        if (32u + sizeofcmds + 16u > first_sect_fileoff || 32u + sizeofcmds + 16u > hdrCap) {
+            free(hdr);
+            close(fd);
+            return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
+        }
+    }
+
+    const char *sig_id = (ident && ident[0]) ? ident : "com.zizhan.adhoc";
+    const int has_der = (customDer != NULL && customDerLen > 0u && customDerLen <= 65536u) ? 1 : 0;
+    const size_t aligned_limit = (code_limit + 15u) & ~15u;
+    const size_t id_len = strlen(sig_id) + 1u;
+    const size_t id_padded = (id_len + 3u) & ~3u;
+    const uint32_t n_special = has_der ? 7u : 5u;
+    const uint32_t n_slots = (uint32_t)((aligned_limit + 4095u) / 4096u);
+    const uint32_t cd_hdr_len = 88u;
+    const uint32_t hash_off = cd_hdr_len + (uint32_t)id_padded + n_special * 32u;
+    const uint32_t cd_len = hash_off + n_slots * 32u;
+
+    char default_ent_xml[640];
+    const uint8_t *ent_src = customEnt;
+    uint32_t ent_xml_len = (uint32_t)customEntLen;
+    if (!ent_src || ent_xml_len == 0u) {
+        ent_xml_len = (uint32_t)zizhan_ipa_build_default_entitlements_xml(
+            sig_id, default_ent_xml, sizeof(default_ent_xml));
+        ent_src = (const uint8_t *)default_ent_xml;
+    }
+    const uint32_t ent_blob_len = 8u + ent_xml_len;
+    const uint32_t der_blob_len = has_der ? (8u + (uint32_t)customDerLen) : 0u;
+    const uint32_t sb_cnt = has_der ? 3u : 2u;
+    const uint32_t sb_hdr_len = 12u + sb_cnt * 8u;
+    const uint32_t sb_len = sb_hdr_len + cd_len + ent_blob_len + der_blob_len;
+    if (!ent_xml_len || aligned_limit > 0xfffffff0ull) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+
+    if (!cs_cmd_off) {
+        cs_cmd_off = 32u + sizeofcmds;
+        zizhan_ipa_put_le32(hdr + cs_cmd_off, 0x1du);
+        zizhan_ipa_put_le32(hdr + cs_cmd_off + 4u, 16u);
+        zizhan_ipa_put_le32(hdr + 16u, ncmds + 1u);
+        zizhan_ipa_put_le32(hdr + 20u, sizeofcmds + 16u);
+    }
+    zizhan_ipa_put_le32(hdr + cs_cmd_off + 8u, (uint32_t)aligned_limit);
+    zizhan_ipa_put_le32(hdr + cs_cmd_off + 12u, sb_len);
+
+    const uint64_t le_fileoff = zizhan_ipa_le64(hdr + linkedit_cmd_off + 40u);
+    const uint64_t new_total = aligned_limit + sb_len;
+    if (new_total < le_fileoff) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    }
+    const uint64_t le_filesz = new_total - le_fileoff;
+    const uint64_t le_vmsz = (le_filesz + 16383ull) & ~16383ull;
+    zizhan_ipa_put_le64(hdr + linkedit_cmd_off + 32u, le_vmsz);
+    zizhan_ipa_put_le64(hdr + linkedit_cmd_off + 48u, le_filesz);
+
+    const uint32_t filetype = zizhan_ipa_le32(hdr + 12u);
+    const size_t hdrWriteLen = 32u + zizhan_ipa_le32(hdr + 20u);
+    size_t hw = 0u;
+    while (hw < hdrWriteLen) {
+        ssize_t w = pwrite(fd, hdr + hw, hdrWriteLen - hw, (off_t)hw);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            free(hdr);
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        hw += (size_t)w;
+    }
+    free(hdr);
+
+    if (aligned_limit > code_limit) {
+        uint8_t zeros[16] = {0};
+        const size_t pad = aligned_limit - code_limit;
+        if (pwrite(fd, zeros, pad, (off_t)code_limit) != (ssize_t)pad) {
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+    }
+
+    uint8_t *sb = (uint8_t *)calloc(1u, sb_len);
+    uint8_t *ioBuf = (uint8_t *)malloc(262144u);
+    if (!sb || !ioBuf) {
+        free(sb);
+        free(ioBuf);
+        close(fd);
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+
+    zizhan_ipa_put_be32(sb + 0u,  0xfade0cc0u);
+    zizhan_ipa_put_be32(sb + 4u,  sb_len);
+    zizhan_ipa_put_be32(sb + 8u,  sb_cnt);
+    zizhan_ipa_put_be32(sb + 12u, 0u);
+    zizhan_ipa_put_be32(sb + 16u, sb_hdr_len);
+    zizhan_ipa_put_be32(sb + 20u, 5u);
+    zizhan_ipa_put_be32(sb + 24u, sb_hdr_len + cd_len);
+    if (has_der) {
+        zizhan_ipa_put_be32(sb + 28u, 7u);
+        zizhan_ipa_put_be32(sb + 32u, sb_hdr_len + cd_len + ent_blob_len);
+    }
+
+    uint8_t *eb = sb + sb_hdr_len + cd_len;
+    zizhan_ipa_put_be32(eb + 0u, 0xfade7171u);
+    zizhan_ipa_put_be32(eb + 4u, ent_blob_len);
+    memcpy(eb + 8u, ent_src, ent_xml_len);
+
+    uint8_t *deb = NULL;
+    if (has_der) {
+        deb = sb + sb_hdr_len + cd_len + ent_blob_len;
+        zizhan_ipa_put_be32(deb + 0u, 0xfade7172u);
+        zizhan_ipa_put_be32(deb + 4u, der_blob_len);
+        memcpy(deb + 8u, customDer, customDerLen);
+    }
+
+    uint8_t *cd = sb + sb_hdr_len;
+    zizhan_ipa_put_be32(cd + 0u,  0xfade0c02u);
+    zizhan_ipa_put_be32(cd + 4u,  cd_len);
+    zizhan_ipa_put_be32(cd + 8u,  0x00020400u);
+    zizhan_ipa_put_be32(cd + 12u, 0x00000002u);
+    zizhan_ipa_put_be32(cd + 16u, hash_off);
+    zizhan_ipa_put_be32(cd + 20u, cd_hdr_len);
+    zizhan_ipa_put_be32(cd + 24u, n_special);
+    zizhan_ipa_put_be32(cd + 28u, n_slots);
+    zizhan_ipa_put_be32(cd + 32u, (uint32_t)aligned_limit);
+    cd[36u] = 32u;
+    cd[37u] = 2u;
+    cd[38u] = 0u;
+    cd[39u] = 12u;
+    zizhan_ipa_put_be32(cd + 64u, (uint32_t)(text_fileoff >> 32));
+    zizhan_ipa_put_be32(cd + 68u, (uint32_t)text_fileoff);
+    zizhan_ipa_put_be32(cd + 72u, (uint32_t)(text_filesize >> 32));
+    zizhan_ipa_put_be32(cd + 76u, (uint32_t)text_filesize);
+    zizhan_ipa_put_be32(cd + 84u, filetype == 2u ? 1u : 0u);
+    memcpy(cd + cd_hdr_len, sig_id, id_len);
+    zizhan_ipa_sha256(eb, ent_blob_len, cd + hash_off - 5u * 32u);
+    if (has_der && deb) {
+        zizhan_ipa_sha256(deb, der_blob_len, cd + hash_off - 7u * 32u);
+    }
+
+    uint32_t p = 0u;
+    while (p < n_slots) {
+        const size_t chunkStart = (size_t)p * 4096u;
+        const size_t rem = aligned_limit - chunkStart;
+        const size_t want = rem < 262144u ? rem : 262144u;
+        size_t got = 0u;
+        while (got < want) {
+            ssize_t r = pread(fd, ioBuf + got, want - got, (off_t)(chunkStart + got));
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            if (r <= 0) {
+                free(sb);
+                free(ioBuf);
+                close(fd);
+                return ZIZHAN_IPA_ERR_TRUNCATED;
+            }
+            got += (size_t)r;
+        }
+        size_t boff = 0u;
+        while (boff < want && p < n_slots) {
+            const size_t plen = (want - boff) >= 4096u ? 4096u : (want - boff);
+            zizhan_ipa_sha256(ioBuf + boff, plen, cd + hash_off + (size_t)p * 32u);
+            boff += plen;
+            ++p;
+        }
+    }
+    free(ioBuf);
+
+    size_t sw = 0u;
+    while (sw < sb_len) {
+        ssize_t w = pwrite(fd, sb + sw, sb_len - sw, (off_t)(aligned_limit + sw));
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            free(sb);
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        sw += (size_t)w;
+    }
+    free(sb);
+    if (ftruncate(fd, (off_t)new_total) != 0) {
+        close(fd);
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+    (void)fchmod(fd, 0755);
+    close(fd);
+    return ZIZHAN_IPA_OK;
+}
+
 static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, ZizhanMachoReport *repOut, NSString **errOut) {
     struct stat lst;
     if (lstat([binPath fileSystemRepresentation], &lst) != 0 || !S_ISREG(lst.st_mode)) {
@@ -307,34 +595,83 @@ static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, Ziz
         }
         return rc;
     }
-    if (!rep.has_code_sig) {
-        if (rep.slice_offset != 0) {
-            if (errOut) {
-                *errOut = @"Universal 胖二进制缺少签名，请先执行 lipo 提取 arm64 或对其签名";
-            }
-            return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
+    const bool needResign = (!rep.has_code_sig) ||
+        (!zizhan_macho_code_sig_valid_sample((const uint8_t *)data.bytes, data.length, &rep));
+    if (needResign) {
+        /* Preserve embedded XML (slot 5) AND DER (slot 7) entitlements (e.g. CloudKit
+         * container identifiers read via csops CS_OPS_DER_ENTITLEMENTS_BLOB in Darwin 24). */
+        NSData *savedEnt = nil;
+        if (rep.entitlements_off != 0u && rep.entitlements_len > 0u &&
+            rep.entitlements_len <= 65536u &&
+            (uint64_t)rep.entitlements_off + (uint64_t)rep.entitlements_len <= data.length) {
+            savedEnt = [NSData dataWithBytes:((const uint8_t *)data.bytes + rep.entitlements_off)
+                                      length:rep.entitlements_len];
         }
-        const char *ident = bundleId.length ? [bundleId UTF8String] : "com.zizhan.adhoc";
-        size_t cap = data.length + zizhan_macho_adhoc_blob_bound(data.length, ident);
-        NSMutableData *mut = [NSMutableData dataWithLength:cap];
+        NSData *savedDer = nil;
+        if (rep.der_entitlements_off != 0u && rep.der_entitlements_len > 0u &&
+            rep.der_entitlements_len <= 65536u &&
+            (uint64_t)rep.der_entitlements_off + (uint64_t)rep.der_entitlements_len <= data.length) {
+            savedDer = [NSData dataWithBytes:((const uint8_t *)data.bytes + rep.der_entitlements_off)
+                                      length:rep.der_entitlements_len];
+        }
+        const char *ident = rep.signing_id[0] ? rep.signing_id :
+                            (bundleId.length ? [bundleId UTF8String] : "com.zizhan.adhoc");
         bool signedOk = false;
-        if (mut) {
-            memcpy(mut.mutableBytes, data.bytes, data.length);
-            size_t newLen = 0;
-            int src = zizhan_macho_sign_adhoc_4k((uint8_t *)mut.mutableBytes, data.length, cap, ident, &newLen);
+        if (rep.slice_offset == 0u) {
+            /* Stream-sign thin arm64 binaries in-place (~5 MiB RAM even for 600 MiB apps). */
+            data = nil;
+            int src = resign_thin_macho_file_streaming(
+                binPath, ident,
+                savedEnt ? (const uint8_t *)savedEnt.bytes : NULL,
+                savedEnt ? savedEnt.length : 0u,
+                savedDer ? (const uint8_t *)savedDer.bytes : NULL,
+                savedDer ? savedDer.length : 0u);
             if (src == ZIZHAN_IPA_OK) {
-                mut.length = newLen;
-                if ([mut writeToFile:binPath atomically:YES]) {
-                    (void)chmod([binPath fileSystemRepresentation], 0755);
-                    if (zizhan_macho_inspect((const uint8_t *)mut.bytes, mut.length, &rep) == ZIZHAN_IPA_OK && rep.has_code_sig) {
-                        signedOk = true;
+                NSData *verifyData = [NSData dataWithContentsOfFile:binPath options:NSDataReadingMappedIfSafe error:nil];
+                if (verifyData &&
+                    zizhan_macho_inspect((const uint8_t *)verifyData.bytes, verifyData.length, &rep) == ZIZHAN_IPA_OK &&
+                    rep.has_code_sig &&
+                    zizhan_macho_code_sig_valid_sample((const uint8_t *)verifyData.bytes, verifyData.length, &rep)) {
+                    signedOk = true;
+                }
+            }
+        } else {
+            if ((uint64_t)rep.slice_offset + (uint64_t)rep.slice_size > data.length || rep.slice_size < 64u) {
+                if (errOut) {
+                    *errOut = @"Universal 胖二进制 arm64 切片范围无效";
+                }
+                return ZIZHAN_IPA_ERR_TRUNCATED;
+            }
+            const uint8_t *slicePtr = (const uint8_t *)data.bytes + rep.slice_offset;
+            const size_t sliceLen = rep.slice_size;
+            size_t cap = sliceLen + zizhan_macho_adhoc_blob_bound_ex(sliceLen, ident, savedEnt.length, savedDer.length);
+            NSMutableData *mut = [NSMutableData dataWithLength:cap];
+            if (mut) {
+                memcpy(mut.mutableBytes, slicePtr, sliceLen);
+                size_t newLen = 0;
+                int src = zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+                    (uint8_t *)mut.mutableBytes, sliceLen, cap, ident,
+                    savedEnt ? (const uint8_t *)savedEnt.bytes : NULL,
+                    savedEnt ? savedEnt.length : 0u,
+                    savedDer ? (const uint8_t *)savedDer.bytes : NULL,
+                    savedDer ? savedDer.length : 0u,
+                    &newLen);
+                if (src == ZIZHAN_IPA_OK) {
+                    mut.length = newLen;
+                    if ([mut writeToFile:binPath atomically:YES]) {
+                        (void)chmod([binPath fileSystemRepresentation], 0755);
+                        if (zizhan_macho_inspect((const uint8_t *)mut.bytes, mut.length, &rep) == ZIZHAN_IPA_OK &&
+                            rep.has_code_sig &&
+                            zizhan_macho_code_sig_valid_sample((const uint8_t *)mut.bytes, mut.length, &rep)) {
+                            signedOk = true;
+                        }
                     }
                 }
             }
         }
         if (!signedOk) {
             if (errOut) {
-                *errOut = @"未签名 Mach-O 自动补签 4K Ad-hoc 签名失败（Mach-O header 空隙不足或磁盘已满）";
+                *errOut = @"脱壳 Mach-O 自动补签 4K Ad-hoc 签名失败（Mach-O header 空隙不足或磁盘已满）";
             }
             return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
         }

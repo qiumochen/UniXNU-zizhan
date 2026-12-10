@@ -271,11 +271,85 @@ static void test_zip_relpath_and_upload_sanitizers(void) {
     assert(zizhan_ipa_sb_restart_signal_for_step(20u, 20u) == ZIZHAN_IPA_SB_RESTART_SIGKILL);
 }
 
+static void test_corrupt_sig_resign_preserves_cloudkit_entitlements(void) {
+    /* Simulate a decrypted App Store Mach-O (like SenPlayer) carrying a stale 16 KiB
+     * CodeDirectory whose page 0 hash no longer matches after cryptid -> 0, plus a >640 B
+     * CloudKit XML entitlements blob that must survive 4 KiB Ad-hoc re-signing verbatim. */
+    static const char kCloudKitEnt[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"https://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>N43L2KH7JD.com.wuziqi.SenPlayer</string>"
+        "<key>aps-environment</key><string>production</string>"
+        "<key>com.apple.developer.icloud-container-environment</key><string>Production</string>"
+        "<key>com.apple.developer.icloud-container-identifiers</key>"
+        "<array><string>iCloud.com.wuziqi.SenPlayer</string></array>"
+        "<key>com.apple.developer.icloud-services</key><array><string>CloudKit</string></array>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.com.wuziqi.SenPlayer</string></array>"
+        "<key>com.apple.developer.networking.multicast</key><true/>"
+        "<key>com.apple.developer.team-identifier</key><string>N43L2KH7JD</string>"
+        "</dict></plist>";
+    const size_t ent_len = strlen(kCloudKitEnt);
+    assert(ent_len > 640u);
+
+    uint8_t bin[49152];
+    const size_t base_len = 0x4200u;
+    build_synthetic_macho64(bin, base_len, 1, 0u);
+    /* Also verify DER entitlements (CSSLOT_DER_ENTITLEMENTS=7, 0xfade7172) survive re-signing verbatim */
+    static const uint8_t kMockDer[16] = {
+        0x30u, 0x0eu, 0x02u, 0x01u, 0x01u, 0x31u, 0x09u, 0x30u,
+        0x07u, 0x0cu, 0x05u, 'c', 'l', 'o', 'u', 'd'
+    };
+    size_t signed_len = 0;
+    assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+        bin, base_len, sizeof(bin), "com.wuziqi.SenPlayer",
+        (const uint8_t *)kCloudKitEnt, ent_len,
+        kMockDer, sizeof(kMockDer), &signed_len) == ZIZHAN_IPA_OK);
+
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bin, signed_len, &rep) == ZIZHAN_IPA_OK);
+    assert(zizhan_macho_code_sig_valid_sample(bin, signed_len, &rep) == 1);
+    assert(rep.entitlements_len == ent_len);
+    assert(memcmp(bin + rep.entitlements_off, kCloudKitEnt, ent_len) == 0);
+    assert(rep.der_entitlements_len == sizeof(kMockDer));
+    assert(memcmp(bin + rep.der_entitlements_off, kMockDer, sizeof(kMockDer)) == 0);
+
+    /* Mutate a byte in page 0 to emulate decryption modifying LC_ENCRYPTION_INFO cryptid */
+    bin[0x400] ^= 0x5au;
+    assert(zizhan_macho_inspect(bin, signed_len, &rep) == ZIZHAN_IPA_OK);
+    assert(zizhan_macho_code_sig_valid_sample(bin, signed_len, &rep) == 0);
+
+    /* Copy saved XML + DER entitlements out before re-signing in-place */
+    uint8_t saved_ent[1024];
+    uint8_t saved_der[64];
+    assert(rep.entitlements_len < sizeof(saved_ent));
+    assert(rep.der_entitlements_len < sizeof(saved_der));
+    memcpy(saved_ent, bin + rep.entitlements_off, rep.entitlements_len);
+    memcpy(saved_der, bin + rep.der_entitlements_off, rep.der_entitlements_len);
+
+    size_t resigned_len = 0;
+    assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+        bin, signed_len, sizeof(bin), rep.signing_id,
+        saved_ent, rep.entitlements_len,
+        saved_der, rep.der_entitlements_len, &resigned_len) == ZIZHAN_IPA_OK);
+
+    ZizhanMachoReport rep2;
+    assert(zizhan_macho_inspect(bin, resigned_len, &rep2) == ZIZHAN_IPA_OK);
+    assert(rep2.has_code_sig == 1u && rep2.cd_page_bytes == 4096u);
+    assert(zizhan_macho_code_sig_valid_sample(bin, resigned_len, &rep2) == 1);
+    assert(rep2.entitlements_len == ent_len);
+    assert(memcmp(bin + rep2.entitlements_off, kCloudKitEnt, ent_len) == 0);
+    assert(rep2.der_entitlements_len == sizeof(kMockDer));
+    assert(memcmp(bin + rep2.der_entitlements_off, kMockDer, sizeof(kMockDer)) == 0);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
     test_adhoc_4k_sign_and_re_inspect();
     test_16k_pagesize_and_entitlements_inspect();
+    test_corrupt_sig_resign_preserves_cloudkit_entitlements();
     test_zip_relpath_and_upload_sanitizers();
     puts("PASS ipa-install18");
     return 0;

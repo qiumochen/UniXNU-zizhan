@@ -910,6 +910,59 @@ static inline int zizhan_ipa_sb_restart_signal_for_step(unsigned step_100ms, uns
     return ZIZHAN_IPA_SB_RESTART_SIGKILL;
 }
 
+/* DU-60: Overwrite upgrade LSInstallType selector (2=Update when already installed, 1=Initial),
+ * data-container UUID-change detector for atomic Documents/Preferences preservation, and
+ * HTTP /uninstall bundle-ID safety gate (blocks com.apple.* and com.zizhan.installer). */
+static inline uint32_t zizhan_ipa_ls_install_type(int already_installed) {
+    if (already_installed != 0) {
+        return 2u;
+    }
+    return 1u;
+}
+
+static inline int zizhan_ipa_needs_data_restore(const char *old_data_path, const char *new_data_path) {
+    if (!old_data_path || old_data_path[0] != '/' || !new_data_path || new_data_path[0] != '/') {
+        return 0;
+    }
+    if (strcmp(old_data_path, new_data_path) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int zizhan_ipa_uninstall_bundle_allowed(const char *bid) {
+    if (!bid || bid[0] == '\0') {
+        return 0;
+    }
+    if (strncmp(bid, "com.apple.", 10u) == 0 || strcmp(bid, "com.zizhan.installer") == 0) {
+        return 0;
+    }
+    size_t len = 0u;
+    int has_dot = 0;
+    for (size_t i = 0u; bid[i] != '\0'; ++i) {
+        const char c = bid[i];
+        const int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+        if (!ok) {
+            return 0;
+        }
+        if (c == '.') {
+            has_dot = 1;
+            if (i == 0u || bid[i - 1u] == '.') {
+                return 0;
+            }
+        }
+        ++len;
+        if (len >= 128u) {
+            return 0;
+        }
+    }
+    if (len < 3u || !has_dot || bid[len - 1u] == '.') {
+        return 0;
+    }
+    return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

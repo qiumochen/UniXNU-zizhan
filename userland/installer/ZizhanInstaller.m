@@ -800,6 +800,7 @@ static BOOL sign_nested_bundles_in_app(NSString *appDir, NSString *fallbackBid, 
 @property (nonatomic, copy) NSString *statusMessage;
 @property (nonatomic, assign) BOOL opBusy;
 - (void)reloadAll;
+- (void)uninstallBundleID:(NSString *)bid;
 @end
 
 static ZizhanInstallerController *gMainController;
@@ -1173,6 +1174,52 @@ static void handle_http_client(int cfd) {
         return;
     }
 
+    if (strncmp(hdr, "POST /uninstall", 15) == 0 && (hdr[15] == ' ' || hdr[15] == '?')) {
+        char bidBuf[160];
+        bidBuf[0] = '\0';
+        const char savedAfterHdr = hdrEnd[4];
+        hdrEnd[4] = '\0';
+        const char *reqEol = strstr(hdr, "\r\n");
+        const char *qMark = (reqEol && hdr + 15 < reqEol && hdr[15] == '?') ? (hdr + 16) : NULL;
+        if (qMark) {
+            const char *reqSp = memchr(qMark, ' ', (size_t)(reqEol - qMark));
+            const char *qEnd = reqSp ? reqSp : reqEol;
+            const char *p = qMark;
+            while (p < qEnd) {
+                const char *amp = memchr(p, '&', (size_t)(qEnd - p));
+                const char *segEnd = amp ? amp : qEnd;
+                if ((size_t)(segEnd - p) >= 7u && memcmp(p, "bundle=", 7u) == 0) {
+                    size_t blen = (size_t)(segEnd - (p + 7));
+                    if (blen >= sizeof(bidBuf)) {
+                        blen = sizeof(bidBuf) - 1u;
+                    }
+                    memcpy(bidBuf, p + 7, blen);
+                    bidBuf[blen] = '\0';
+                    break;
+                }
+                if (!amp) {
+                    break;
+                }
+                p = amp + 1;
+            }
+        }
+        hdrEnd[4] = savedAfterHdr;
+
+        if (!zizhan_ipa_uninstall_bundle_allowed(bidBuf) || !gMainController) {
+            send_http_text(cfd, 400, "Bad Request", "拒绝卸载无效或受保护的 Bundle ID");
+            close(cfd);
+            return;
+        }
+        NSString *bidStr = [NSString stringWithUTF8String:bidBuf];
+        pthread_mutex_lock(&gHttpInstallLock);
+        [gMainController uninstallBundleID:bidStr];
+        pthread_mutex_unlock(&gHttpInstallLock);
+        NSString *msg = [NSString stringWithFormat:@"UNINSTALLED:%@", bidStr];
+        send_http_text(cfd, 200, "OK", msg.UTF8String);
+        close(cfd);
+        return;
+    }
+
     send_http_text(cfd, 405, "Method Not Allowed", "Unsupported HTTP endpoint");
     close(cfd);
 }
@@ -1500,11 +1547,55 @@ static BOOL launch_bundle_id(NSString *bid) {
 
     Class wsCls = objc_lookUpClass("LSApplicationWorkspace");
     id ws = wsCls ? ((id(*)(Class, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace")) : nil;
+    /* DU-60: Detect existing installation & snapshot Data container (APFS clone) before
+     * overwrite install so Documents/Library survive even if installd allocates a fresh UUID. */
+    BOOL alreadyInstalled = NO;
+    NSString *oldDataPath = nil;
+    NSString *upgradeBakDir = nil;
+    Class proxyCls = objc_lookUpClass("LSApplicationProxy");
+    SEL sProxyForId = sel_registerName("applicationProxyForIdentifier:");
+    SEL sIsInst = sel_registerName("isInstalled");
+    SEL sDataUrl = sel_registerName("dataContainerURL");
+    if (proxyCls && [proxyCls respondsToSelector:sProxyForId]) {
+        id proxy = ((id(*)(Class, SEL, id))objc_msgSend)(proxyCls, sProxyForId, bundleID);
+        if (proxy && [proxy respondsToSelector:sIsInst] &&
+            ((BOOL(*)(id, SEL))objc_msgSend)(proxy, sIsInst)) {
+            alreadyInstalled = YES;
+            if ([proxy respondsToSelector:sDataUrl]) {
+                NSURL *durl = ((id(*)(id, SEL))objc_msgSend)(proxy, sDataUrl);
+                if ([durl isKindOfClass:[NSURL class]] && durl.path.length) {
+                    oldDataPath = durl.path;
+                }
+            }
+        }
+    }
+    if (alreadyInstalled && oldDataPath.length) {
+        NSString *oldDocs = [oldDataPath stringByAppendingPathComponent:@"Documents"];
+        NSString *oldLib = [oldDataPath stringByAppendingPathComponent:@"Library"];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:oldDocs isDirectory:&isDir] && isDir) {
+            upgradeBakDir = [NSString stringWithFormat:@"/private/var/mobile/Documents/IPAs/.upgrade-bak-%@",
+                             [[NSUUID UUID] UUIDString]];
+            if ([fm createDirectoryAtPath:upgradeBakDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+                (void)[fm copyItemAtPath:oldDocs
+                                  toPath:[upgradeBakDir stringByAppendingPathComponent:@"Documents"]
+                                   error:nil];
+                if ([fm fileExistsAtPath:oldLib isDirectory:&isDir] && isDir) {
+                    (void)[fm copyItemAtPath:oldLib
+                                      toPath:[upgradeBakDir stringByAppendingPathComponent:@"Library"]
+                                       error:nil];
+                }
+            } else {
+                upgradeBakDir = nil;
+            }
+        }
+    }
     NSURL *appURL = [NSURL fileURLWithPath:appDir isDirectory:YES];
     NSError *instErr = nil;
     NSDictionary *resInfo = nil;
     BOOL ok = NO;
     BOOL usedMiClient = NO;
+    const uint32_t lsInstallType = zizhan_ipa_ls_install_type(alreadyInstalled ? 1 : 0);
 
     (void)dlopen("/System/Library/PrivateFrameworks/InstalledContentLibrary.framework/InstalledContentLibrary", RTLD_LAZY);
     (void)dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_LAZY);
@@ -1528,12 +1619,12 @@ static BOOL launch_bundle_id(NSString *bid) {
         SEL sUsr = sel_registerName("setUserInitiated:");
         SEL sLoc = sel_registerName("setAllowLocalProvisioned:");
         SEL sCln = sel_registerName("setPerformAPFSClone:");
-        if ([miOpts respondsToSelector:sTgt]) ((void(*)(id, SEL, NSUInteger))objc_msgSend)(miOpts, sTgt, 1u);
-        if ([miOpts respondsToSelector:sLs])  ((void(*)(id, SEL, NSUInteger))objc_msgSend)(miOpts, sLs, 1u);
-        if ([miOpts respondsToSelector:sBid]) ((void(*)(id, SEL, id))objc_msgSend)(miOpts, sBid, bundleID);
-        if ([miOpts respondsToSelector:sUsr]) ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sUsr, YES);
-        if ([miOpts respondsToSelector:sLoc]) ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sLoc, YES);
-        if ([miOpts respondsToSelector:sCln]) ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sCln, NO);
+        if ([miOpts respondsToSelector:sTgt]) { ((void(*)(id, SEL, NSUInteger))objc_msgSend)(miOpts, sTgt, 1u); }
+        if ([miOpts respondsToSelector:sLs])  { ((void(*)(id, SEL, NSUInteger))objc_msgSend)(miOpts, sLs, (NSUInteger)lsInstallType); }
+        if ([miOpts respondsToSelector:sBid]) { ((void(*)(id, SEL, id))objc_msgSend)(miOpts, sBid, bundleID); }
+        if ([miOpts respondsToSelector:sUsr]) { ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sUsr, YES); }
+        if ([miOpts respondsToSelector:sLoc]) { ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sLoc, YES); }
+        if ([miOpts respondsToSelector:sCln]) { ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sCln, NO); }
         if (client && ident && [client respondsToSelector:sInstUrl]) {
             __block BOOL miOk = NO;
             __block NSError *miErr = nil;
@@ -1594,6 +1685,59 @@ static BOOL launch_bundle_id(NSString *bid) {
             }
         }
         fflush(stderr);
+    }
+
+    if (upgradeBakDir.length) {
+        if (ok && proxyCls && [proxyCls respondsToSelector:sProxyForId]) {
+            NSString *newDataPath = nil;
+            id proxy2 = ((id(*)(Class, SEL, id))objc_msgSend)(proxyCls, sProxyForId, bundleID);
+            if (proxy2 && [proxy2 respondsToSelector:sDataUrl]) {
+                NSURL *durl2 = ((id(*)(id, SEL))objc_msgSend)(proxy2, sDataUrl);
+                if ([durl2 isKindOfClass:[NSURL class]] && durl2.path.length) {
+                    newDataPath = durl2.path;
+                }
+            }
+            BOOL restored = NO;
+            if (newDataPath.length) {
+                NSString *bakDocs = [upgradeBakDir stringByAppendingPathComponent:@"Documents"];
+                NSString *dstDocs = [newDataPath stringByAppendingPathComponent:@"Documents"];
+                NSArray *bakItems = [fm contentsOfDirectoryAtPath:bakDocs error:nil];
+                NSArray *dstItems = [fm contentsOfDirectoryAtPath:dstDocs error:nil];
+                const int needByPath = zizhan_ipa_needs_data_restore(oldDataPath.UTF8String, newDataPath.UTF8String);
+                const BOOL needByEmpty = (bakItems.count > 0 && dstItems.count == 0);
+                if (needByPath || needByEmpty) {
+                    [fm createDirectoryAtPath:dstDocs withIntermediateDirectories:YES attributes:nil error:nil];
+                    for (NSString *entry in bakItems) {
+                        NSString *srcItem = [bakDocs stringByAppendingPathComponent:entry];
+                        NSString *dstItem = [dstDocs stringByAppendingPathComponent:entry];
+                        if (![fm fileExistsAtPath:dstItem]) {
+                            (void)[fm copyItemAtPath:srcItem toPath:dstItem error:nil];
+                        }
+                    }
+                    NSString *bakPrefs = [[upgradeBakDir stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:@"Preferences"];
+                    NSString *dstPrefs = [[newDataPath stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:@"Preferences"];
+                    NSArray *prefItems = [fm contentsOfDirectoryAtPath:bakPrefs error:nil];
+                    if (prefItems.count > 0) {
+                        [fm createDirectoryAtPath:dstPrefs withIntermediateDirectories:YES attributes:nil error:nil];
+                        for (NSString *entry in prefItems) {
+                            NSString *srcItem = [bakPrefs stringByAppendingPathComponent:entry];
+                            NSString *dstItem = [dstPrefs stringByAppendingPathComponent:entry];
+                            if (![fm fileExistsAtPath:dstItem]) {
+                                (void)[fm copyItemAtPath:srcItem toPath:dstItem error:nil];
+                            }
+                        }
+                    }
+                    restored = YES;
+                }
+            }
+            fprintf(stderr, "ZIZHAN_IPA_INSTALLER: UPGRADE_DATA bundle=%s ls_type=%u old=%s new=%s restored=%d\n",
+                    [bundleID UTF8String], lsInstallType,
+                    oldDataPath ? [oldDataPath UTF8String] : "none",
+                    newDataPath ? [newDataPath UTF8String] : "none",
+                    (int)restored);
+            fflush(stderr);
+        }
+        [fm removeItemAtPath:upgradeBakDir error:nil];
     }
 
     fprintf(stderr, "ZIZHAN_IPA_INSTALLER: INSTALL ipa=%s bundle=%s page_bytes=%u ok=%d err=%s\n",

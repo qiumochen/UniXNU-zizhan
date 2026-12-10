@@ -269,6 +269,23 @@ static void test_zip_relpath_and_upload_sanitizers(void) {
         assert(zizhan_ipa_sb_restart_signal_for_step(step, 20u) == ZIZHAN_IPA_SB_RESTART_POLL);
     }
     assert(zizhan_ipa_sb_restart_signal_for_step(20u, 20u) == ZIZHAN_IPA_SB_RESTART_SIGKILL);
+    /* 5. DU-60: Overwrite upgrade LSInstallType, data-restore trigger & /uninstall safety gate */
+    assert(zizhan_ipa_ls_install_type(0) == 1u);
+    assert(zizhan_ipa_ls_install_type(1) == 2u);
+    assert(zizhan_ipa_needs_data_restore("/var/mobile/Containers/Data/Application/AAA",
+                                         "/var/mobile/Containers/Data/Application/AAA") == 0);
+    assert(zizhan_ipa_needs_data_restore("/var/mobile/Containers/Data/Application/AAA",
+                                         "/var/mobile/Containers/Data/Application/BBB") == 1);
+    assert(zizhan_ipa_needs_data_restore(NULL, "/var/mobile/Containers/Data/Application/BBB") == 0);
+    assert(zizhan_ipa_needs_data_restore("relative/path", "/var/mobile/Containers/Data/Application/BBB") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("com.zizhan.compatsuite") == 1);
+    assert(zizhan_ipa_uninstall_bundle_allowed("org.ppsspp.ppsspp") == 1);
+    assert(zizhan_ipa_uninstall_bundle_allowed("com.apple.mobilesafari") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("com.zizhan.installer") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("../etc") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("nodot") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed(NULL) == 0);
 }
 
 static void test_corrupt_sig_resign_preserves_cloudkit_entitlements(void) {

@@ -29,6 +29,7 @@
 #import <ImageIO/ImageIO.h>
 #import <Photos/Photos.h>
 #import <UserNotifications/UserNotifications.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <math.h>
 #include <netdb.h>
 #include <sqlite3.h>
@@ -721,8 +722,11 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             }
             unsigned long long fsz = [[[NSFileManager defaultManager] attributesOfItemAtPath:mp4Path error:nil] fileSize];
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:outURL options:nil];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
             NSUInteger tracks = [asset tracksWithMediaType:AVMediaTypeVideo].count;
             double dur = CMTimeGetSeconds(asset.duration);
+#pragma clang diagnostic pop
             __block BOOL photosOk = NO;
             if (ok && fsz > 4096) {
                 dispatch_semaphore_t psem = dispatch_semaphore_create(0);
@@ -896,6 +900,68 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
                 (void)[avas setActive:NO error:&e];
             }
             fprintf(stderr, "ZIZHAN_COMPAT_AUDIOFOCUS: cycles=3/3 err_count=%d\n", errs);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"lanfile"]) {
+        /* DU-41: Local/LAN HTTP large-file download -> Documents write -> SHA-256 readback verify. */
+        NSURLComponents *uc = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        NSString *dlUrlStr = nil;
+        NSString *wantSha = nil;
+        for (NSURLQueryItem *qi in uc.queryItems) {
+            if ([qi.name isEqualToString:@"url"]) { dlUrlStr = qi.value; }
+            else if ([qi.name isEqualToString:@"sha256"]) { wantSha = qi.value.lowercaseString; }
+        }
+        NSURL *dlUrl = dlUrlStr.length ? [NSURL URLWithString:dlUrlStr] : nil;
+        if (!dlUrl) {
+            fprintf(stderr, "ZIZHAN_COMPAT_LANFILE: ok=0 err=missing_url\n");
+            fflush(stderr);
+            return;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+            cfg.timeoutIntervalForRequest = 30.0;
+            cfg.timeoutIntervalForResource = 60.0;
+            NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSData *dlData = nil;
+            __block NSError *dlErr = nil;
+            __block NSInteger httpCode = 0;
+            [[sess dataTaskWithURL:dlUrl completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                dlData = d;
+                dlErr = e;
+                if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+                    httpCode = ((NSHTTPURLResponse *)r).statusCode;
+                }
+                dispatch_semaphore_signal(sem);
+            }] resume];
+            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 65 * NSEC_PER_SEC));
+            [sess invalidateAndCancel];
+
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *dstPath = [docs stringByAppendingPathComponent:@"du41-lanfile.bin"];
+            BOOL writeOk = NO, readOk = NO, shaOk = NO;
+            NSMutableString *gotHex = [NSMutableString stringWithCapacity:64];
+            if (!dlErr && httpCode == 200 && dlData.length > 0 && dstPath.length > 0) {
+                writeOk = [dlData writeToFile:dstPath atomically:YES];
+                NSData *rb = writeOk ? [NSData dataWithContentsOfFile:dstPath] : nil;
+                if (rb && rb.length == dlData.length) {
+                    readOk = YES;
+                    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                    CC_SHA256(rb.bytes, (CC_LONG)rb.length, digest);
+                    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+                        [gotHex appendFormat:@"%02x", digest[i]];
+                    }
+                    shaOk = (!wantSha.length || [gotHex isEqualToString:wantSha]);
+                }
+            }
+            uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+            fprintf(stderr, "ZIZHAN_COMPAT_LANFILE: ok=%d http=%ld bytes=%lu write=%d read=%d sha_ok=%d sha=%s elapsed_ms=%llu err=%s\n",
+                    (int)(writeOk && readOk && shaOk), (long)httpCode, (unsigned long)dlData.length,
+                    (int)writeOk, (int)readOk, (int)shaOk, gotHex.UTF8String,
+                    (unsigned long long)ms, dlErr ? dlErr.localizedDescription.UTF8String : "none");
             fflush(stderr);
         });
         return;

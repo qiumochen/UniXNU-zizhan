@@ -150,6 +150,44 @@ def main() -> None:
 
             assert ("POST", "/usb-reset") in seen
             assert ("POST", "/reboot-bootloader") in seen
+
+            # 4. audit-rollback fails on empty ZIZHAN_SRC and passes once all protected anchors exist
+            r_audit_fail = subprocess.run(
+                ["python3", str(SCRIPT), "audit-rollback"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_audit_fail.returncode == 1, r_audit_fail.stdout + r_audit_fail.stderr
+            fdoc = json.loads(r_audit_fail.stdout)
+            assert fdoc["ok"] is False
+
+            for rel in (
+                "UniXNU-zizhan",
+                "uefi-zizhan",
+                "out/video-8",
+                "work/m3-standalone-1129",
+                "work/m3-hardened-build-1201",
+                "backup",
+                "work/userland-22H374/prepared",
+            ):
+                d = root / rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / ".keep").write_text("ok\n", encoding="utf-8")
+            (root / "work/CURRENT_HANDOFF.md").write_text("# handoff\n", encoding="utf-8")
+
+            r_audit_ok = subprocess.run(
+                ["python3", str(SCRIPT), "audit-rollback"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_audit_ok.returncode == 0, r_audit_ok.stdout + r_audit_ok.stderr
+            odoc = json.loads(r_audit_ok.stdout)
+            assert odoc["ok"] is True
+            assert len(odoc["host_anchors"]) == 8
     finally:
         srv.shutdown()
         srv.server_close()

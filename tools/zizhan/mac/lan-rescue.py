@@ -132,16 +132,121 @@ def usb_device_visible() -> bool:
     return False
 
 
+HOST_PROTECTED_ANCHORS: tuple[tuple[str, str], ...] = (
+    ("UniXNU-zizhan", "dir"),
+    ("uefi-zizhan", "dir"),
+    ("out/video-8", "dir"),
+    ("work/m3-standalone-1129", "dir"),
+    ("work/m3-hardened-build-1201", "dir"),
+    ("backup", "dir"),
+    ("work/CURRENT_HANDOFF.md", "file"),
+    ("work/userland-22H374/prepared", "dir"),
+)
+
+
+def audit_rollback(
+    src_root: Path,
+    *,
+    check_device: bool = False,
+    port: int = DEFAULT_PORT,
+    token: str = "",
+    explicit_host: str = "",
+) -> dict:
+    """Verify host sealed/rollback anchors and optional Android dual-root + LAN rescue health."""
+    host_checks: list[dict] = []
+    ok = True
+    for rel, kind in HOST_PROTECTED_ANCHORS:
+        p = src_root / rel
+        if kind == "dir":
+            present = p.is_dir() and any(p.iterdir())
+        else:
+            present = p.is_file() and p.stat().st_size > 0
+        host_checks.append({"path": rel, "kind": kind, "ok": present})
+        if not present:
+            ok = False
+
+    report: dict = {"ok": ok, "host_anchors": host_checks}
+    if not check_device:
+        return report
+
+    device_report: dict = {"adb_ok": False, "lan_rescue_ok": False, "roots": {}, "scripts": {}}
+    try:
+        out = subprocess.check_output(
+            [
+                "adb",
+                "shell",
+                "su -c 'stat -c \"%n %s\" /data/hackios/root.img /data/hackios/root-64g.img "
+                "/data/adb/service.d/99-zizhan-lan-rescue.sh /data/adb/zizhan-lan-rescue-handler.sh 2>/dev/null || true'",
+            ],
+            text=True,
+            timeout=10,
+        )
+        device_report["adb_ok"] = True
+        sizes: dict[str, int] = {}
+        for line in out.splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[1].isdigit():
+                sizes[parts[0]] = int(parts[1])
+        root_19 = sizes.get("/data/hackios/root.img", 0)
+        root_64 = sizes.get("/data/hackios/root-64g.img", 0)
+        device_report["roots"] = {
+            "root.img": {"bytes": root_19, "ok": root_19 >= 18 * 1024**3},
+            "root-64g.img": {"bytes": root_64, "ok": root_64 >= 59 * 1024**3},
+        }
+        s1 = sizes.get("/data/adb/service.d/99-zizhan-lan-rescue.sh", 0)
+        s2 = sizes.get("/data/adb/zizhan-lan-rescue-handler.sh", 0)
+        device_report["scripts"] = {
+            "99-zizhan-lan-rescue.sh": {"bytes": s1, "ok": s1 > 0},
+            "zizhan-lan-rescue-handler.sh": {"bytes": s2, "ok": s2 > 0},
+        }
+        if not (
+            device_report["roots"]["root.img"]["ok"]
+            and device_report["roots"]["root-64g.img"]["ok"]
+            and device_report["scripts"]["99-zizhan-lan-rescue.sh"]["ok"]
+            and device_report["scripts"]["zizhan-lan-rescue-handler.sh"]["ok"]
+        ):
+            ok = False
+    except (OSError, subprocess.SubprocessError) as exc:
+        device_report["adb_error"] = str(exc)
+        ok = False
+
+    if token:
+        found = discover_host(port, token, explicit_host)
+        if found is not None:
+            device_report["lan_rescue_ok"] = True
+            device_report["lan_status"] = found[1]
+        else:
+            ok = False
+
+    report["device"] = device_report
+    report["ok"] = ok
+    return report
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "action",
-        choices=("status", "usb-reset", "adb-tcp", "reboot", "reboot-bootloader", "recover-usb"),
+        choices=("status", "usb-reset", "adb-tcp", "reboot", "reboot-bootloader", "recover-usb", "audit-rollback"),
     )
     ap.add_argument("--host", default="", help="Explicit phone LAN IP (default: auto-discover via ARP)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--token-file", type=Path, default=default_token_file())
+    ap.add_argument("--check-device", action="store_true", help="Also verify Android dual roots + LAN rescue daemon")
     args = ap.parse_args()
+
+    if args.action == "audit-rollback":
+        src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+        tok = load_token(args.token_file) if args.check_device else ""
+        rep = audit_rollback(
+            src_root,
+            check_device=args.check_device,
+            port=args.port,
+            token=tok,
+            explicit_host=args.host,
+        )
+        print(json.dumps(rep, ensure_ascii=False))
+        return 0 if rep["ok"] else 1
 
     token = load_token(args.token_file)
     if not token:

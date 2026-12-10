@@ -159,6 +159,113 @@ class TestZctlHealth(unittest.TestCase):
         self.assertIn("DemoApp", text)
         self.assertIn("-[Demo crash]", text)
 
+    def test_install_cli_batch_mock_servers(self) -> None:
+        state = {"queued": ["Preloaded.ipa"], "uploaded": [], "installed": [], "last_name": "", "installing": False}
+
+        class _MockInstallerHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/status":
+                    raw = json.dumps(
+                        {
+                            "ok": True,
+                            "installing": state["installing"],
+                            "last_install_name": state["last_name"],
+                            "last_install_ok": True,
+                            "queued_ipas": state["queued"],
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen > 0:
+                    _ = self.rfile.read(clen)
+                if self.path == "/upload":
+                    fname = self.headers.get("X-Filename", "")
+                    state["uploaded"].append(fname)
+                    if fname and fname not in state["queued"]:
+                        state["queued"].append(fname)
+                    raw = b'{"ok":true,"uploaded":true}\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path.startswith("/install?name="):
+                    fname = self.path.split("name=", 1)[1]
+                    state["installed"].append(fname)
+                    state["last_name"] = fname
+                    state["installing"] = False
+                    raw = b'{"ok":true,"started":true}\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        dbg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockDebugdHandler)
+        inst_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockInstallerHandler)
+        dbg_port = dbg_srv.server_address[1]
+        inst_port = inst_srv.server_address[1]
+        threading.Thread(target=dbg_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=inst_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p1 = Path(td) / "Preloaded.ipa"
+                p2 = Path(td) / "NewTool.ipa"
+                p1.write_bytes(b"PK\x03\x04preloaded")
+                p2.write_bytes(b"PK\x03\x04newtool")
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ZCTL_PATH),
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(dbg_port),
+                        "--no-keepalive",
+                        "install",
+                        "--installer-port",
+                        str(inst_port),
+                        "--launch-wait",
+                        "0",
+                        "--poll-interval",
+                        "0.05",
+                        "--json",
+                        str(p1),
+                        str(p2),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=20,
+                )
+                doc = json.loads(proc.stdout)
+                self.assertEqual(doc["schema"], "zizhan-install-batch-v1")
+                self.assertTrue(doc["ok"])
+                self.assertEqual(doc["count"], 2)
+                self.assertEqual(state["uploaded"], ["NewTool.ipa"])
+                self.assertEqual(state["installed"], ["Preloaded.ipa", "NewTool.ipa"])
+        finally:
+            dbg_srv.shutdown()
+            dbg_srv.server_close()
+            inst_srv.shutdown()
+            inst_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

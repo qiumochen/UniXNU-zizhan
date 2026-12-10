@@ -326,6 +326,115 @@ def format_health_human(rep: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _installer_http(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 120.0,
+) -> tuple[int, str]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    hdrs = {"Connection": "close"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(f"http://{host}:{port}{path}", data=body, headers=hdrs, method=method)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), exc.read().decode("utf-8", errors="replace")
+    except OSError as exc:
+        return 0, str(exc)
+
+
+def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
+    cli.maybe_keepalive(not args.no_keepalive)
+    if not args.no_launch:
+        cli.json_req("POST", "/api/open", {"target": "bundle:com.zizhan.installer"})
+        if args.launch_wait > 0:
+            time.sleep(args.launch_wait)
+
+    code, st_raw = _installer_http(cli.host, args.installer_port, "GET", "/status", timeout=8.0)
+    if code != 200:
+        print(f"ERROR: ZizhanInstaller :{args.installer_port} /status returned http={code}: {st_raw[:160]}", file=sys.stderr)
+        return 2
+    try:
+        st_doc = json.loads(st_raw)
+    except ValueError:
+        print(f"ERROR: ZizhanInstaller :{args.installer_port} /status is not JSON (upgrade installer first)", file=sys.stderr)
+        return 2
+    queued = set(st_doc.get("queued_ipas") or [])
+
+    results: list[dict[str, object]] = []
+    all_ok = True
+    for raw_path in args.ipas:
+        p = Path(raw_path)
+        if not p.is_file():
+            results.append({"name": p.name, "ok": False, "error": "file_not_found"})
+            all_ok = False
+            continue
+        rname = p.name
+        uploaded = False
+        if args.force_upload or rname not in queued:
+            uc, ur = _installer_http(
+                cli.host,
+                args.installer_port,
+                "POST",
+                "/upload",
+                body=p.read_bytes(),
+                headers={"X-Filename": rname, "Content-Type": "application/octet-stream"},
+                timeout=max(60.0, args.install_timeout),
+            )
+            if uc != 200:
+                results.append({"name": rname, "ok": False, "step": "upload", "http": uc, "detail": ur[:160]})
+                all_ok = False
+                continue
+            uploaded = True
+        q = urllib.parse.urlencode({"name": rname})
+        ic, ir = _installer_http(cli.host, args.installer_port, "POST", f"/install?{q}", timeout=15.0)
+        if ic != 200:
+            results.append({"name": rname, "ok": False, "step": "install_start", "http": ic, "detail": ir[:160]})
+            all_ok = False
+            continue
+        deadline = time.monotonic() + args.install_timeout
+        last_status: dict[str, object] = {}
+        while time.monotonic() < deadline:
+            time.sleep(args.poll_interval)
+            sc, sb = _installer_http(cli.host, args.installer_port, "GET", "/status", timeout=8.0)
+            if sc == 200:
+                try:
+                    last_status = json.loads(sb)
+                except ValueError:
+                    pass
+                if last_status.get("installing") is False and last_status.get("last_install_name") == rname:
+                    break
+        ok = (
+            last_status.get("installing") is False
+            and last_status.get("last_install_name") == rname
+            and bool(last_status.get("last_install_ok", True))
+        )
+        if not ok:
+            all_ok = False
+        results.append(
+            {
+                "name": rname,
+                "uploaded": uploaded,
+                "ok": ok,
+                "status": last_status,
+            }
+        )
+
+    out = {"schema": "zizhan-install-batch-v1", "ok": all_ok, "count": len(results), "results": results}
+    if args.json:
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    else:
+        for item in results:
+            print(f"[{'PASS' if item['ok'] else 'FAIL'}] {item['name']} (uploaded={item.get('uploaded', False)})")
+    return 0 if all_ok else 1
+
+
 def cmd_health(cli: ZizhanClient, args: argparse.Namespace) -> int:
     cli.maybe_keepalive(not args.no_keepalive)
     st = cli.json_req("GET", "/api/status")
@@ -592,6 +701,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hl.add_argument("--tail-bytes", type=int, default=2 * 1024 * 1024, help="Max tail klog bytes (0 = full)")
     sp_hl.add_argument("--label", default="live-health", help="Report label")
 
+    sp_in = sub.add_parser("install", help="Upload and batch-install one or more IPAs via ZizhanInstaller :8088")
+    sp_in.add_argument("ipas", nargs="+", help="Local .ipa file paths")
+    sp_in.add_argument("--installer-port", type=int, default=8088, help="ZizhanInstaller HTTP port (default: 8088)")
+    sp_in.add_argument("--no-launch", action="store_true", help="Do not launch com.zizhan.installer before calling :8088")
+    sp_in.add_argument("--launch-wait", type=float, default=3.0, help="Seconds to wait after launching installer")
+    sp_in.add_argument("--force-upload", action="store_true", help="Upload even if filename is already in queued_ipas")
+    sp_in.add_argument("--install-timeout", type=float, default=35.0, help="Max seconds to wait per IPA install")
+    sp_in.add_argument("--poll-interval", type=float, default=1.5, help="Status poll interval in seconds")
+    sp_in.add_argument("--json", action="store_true", help="Print machine-readable JSON batch summary")
+
     return p
 
 
@@ -608,6 +727,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(cli, args)
     if args.cmd == "health":
         return cmd_health(cli, args)
+    if args.cmd == "install":
+        return cmd_install(cli, args)
     if args.cmd == "log":
         return cmd_log(cli, args)
     if args.cmd == "shot":

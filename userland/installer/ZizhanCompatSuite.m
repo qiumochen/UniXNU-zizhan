@@ -24,8 +24,13 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreLocation/CoreLocation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
+#import <Photos/Photos.h>
 #import <UserNotifications/UserNotifications.h>
 #include <math.h>
+#include <netdb.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <sys/sysctl.h>
@@ -645,6 +650,254 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             fprintf(stderr, "ZIZHAN_COMPAT_AUTO: share_presented=1 file=%s\n", sharePath.UTF8String);
             fflush(stderr);
         }];
+        return;
+    }
+    if ([host isEqualToString:@"record"]) {
+        /* DU-35: 720p H.264 MP4 recording via AVAssetWriter -> verify playable tracks + PHPhotoLibrary save. */
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *mp4Path = [docDir stringByAppendingPathComponent:@"zizhan-du35-rec.mp4"];
+            [[NSFileManager defaultManager] removeItemAtPath:mp4Path error:nil];
+            NSURL *outURL = [NSURL fileURLWithPath:mp4Path];
+            NSError *werr = nil;
+            AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:outURL fileType:AVFileTypeMPEG4 error:&werr];
+            NSDictionary *vSettings = @{
+                AVVideoCodecKey: AVVideoCodecTypeH264,
+                AVVideoWidthKey: @960,
+                AVVideoHeightKey: @720,
+            };
+            AVAssetWriterInput *vin = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vSettings];
+            vin.expectsMediaDataInRealTime = NO;
+            NSDictionary *pbAttrs = @{
+                (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                (id)kCVPixelBufferWidthKey: @960,
+                (id)kCVPixelBufferHeightKey: @720,
+            };
+            AVAssetWriterInputPixelBufferAdaptor *adaptor =
+                [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:vin
+                                                                                 sourcePixelBufferAttributes:pbAttrs];
+            BOOL ok = NO;
+            int framesWritten = 0;
+            if (writer && vin && [writer canAddInput:vin]) {
+                [writer addInput:vin];
+                if ([writer startWriting]) {
+                    [writer startSessionAtSourceTime:kCMTimeZero];
+                    for (int f = 0; f < 30; ++f) {
+                        while (!vin.isReadyForMoreMediaData) {
+                            usleep(5000);
+                        }
+                        CVPixelBufferRef pb = NULL;
+                        CVReturn cr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb);
+                        if (cr == kCVReturnSuccess && pb) {
+                            CVPixelBufferLockBaseAddress(pb, 0);
+                            uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+                            size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+                            for (int y = 0; y < 720; ++y) {
+                                uint8_t *row = base + (size_t)y * bpr;
+                                uint8_t g = (uint8_t)((y + f * 8) & 255);
+                                for (int x = 0; x < 960; ++x) {
+                                    row[x * 4 + 0] = (uint8_t)((x + f * 6) & 255);
+                                    row[x * 4 + 1] = g;
+                                    row[x * 4 + 2] = (uint8_t)(200 - (g >> 1));
+                                    row[x * 4 + 3] = 255;
+                                }
+                            }
+                            CVPixelBufferUnlockBaseAddress(pb, 0);
+                            CMTime pts = CMTimeMake(f, 15);
+                            if ([adaptor appendPixelBuffer:pb withPresentationTime:pts]) {
+                                ++framesWritten;
+                            }
+                            CVPixelBufferRelease(pb);
+                        }
+                    }
+                    [vin markAsFinished];
+                    dispatch_semaphore_t fsem = dispatch_semaphore_create(0);
+                    [writer finishWritingWithCompletionHandler:^{
+                        dispatch_semaphore_signal(fsem);
+                    }];
+                    (void)dispatch_semaphore_wait(fsem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+                    ok = (writer.status == AVAssetWriterStatusCompleted && framesWritten >= 25);
+                }
+            }
+            unsigned long long fsz = [[[NSFileManager defaultManager] attributesOfItemAtPath:mp4Path error:nil] fileSize];
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:outURL options:nil];
+            NSUInteger tracks = [asset tracksWithMediaType:AVMediaTypeVideo].count;
+            double dur = CMTimeGetSeconds(asset.duration);
+            __block BOOL photosOk = NO;
+            if (ok && fsz > 4096) {
+                dispatch_semaphore_t psem = dispatch_semaphore_create(0);
+                [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                    [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:outURL];
+                } completionHandler:^(BOOL success, NSError *perr) {
+                    (void)perr;
+                    photosOk = success;
+                    dispatch_semaphore_signal(psem);
+                }];
+                (void)dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
+            }
+            fprintf(stderr, "ZIZHAN_COMPAT_VIDEO: ok=%d frames=%d bytes=%llu tracks=%lu dur=%.2f photos_ok=%d err=%s\n",
+                    (int)ok, framesWritten, fsz, (unsigned long)tracks, dur, (int)photosOk,
+                    writer.error ? writer.error.localizedDescription.UTF8String : "none");
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"af"]) {
+        /* DU-36: Tap-to-focus / AE point-of-interest + QR metadata pipeline verification. */
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            AVCaptureDevice *d1x = [self deviceForLensTag:1];
+            BOOL afOk = NO, aeOk = NO;
+            if (d1x) {
+                NSError *cerr = nil;
+                if ([d1x lockForConfiguration:&cerr]) {
+                    if ([d1x isFocusPointOfInterestSupported]) {
+                        d1x.focusPointOfInterest = CGPointMake(0.5, 0.5);
+                    }
+                    if ([d1x isFocusModeSupported:AVCaptureFocusModeAutoFocus]) {
+                        d1x.focusMode = AVCaptureFocusModeAutoFocus;
+                        afOk = YES;
+                    }
+                    if ([d1x isExposurePointOfInterestSupported]) {
+                        d1x.exposurePointOfInterest = CGPointMake(0.5, 0.5);
+                        aeOk = YES;
+                    }
+                    [d1x unlockForConfiguration];
+                }
+            }
+            BOOL qrSup = (self.metaOut != nil);
+            fprintf(stderr, "ZIZHAN_COMPAT_AF: af_ok=%d ae_ok=%d qr_meta_ready=%d\n",
+                    (int)afOk, (int)aeOk, (int)qrSup);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"netstress"]) {
+        /* DU-42: Concurrent NSURLSession HTTPS/TLS/HTTP2 + getaddrinfo DNS regression. */
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            NSArray<NSString *> *urls = @[
+                @"https://www.apple.com/library/test/success.html",
+                @"https://www.baidu.com/",
+                @"https://captive.apple.com/hotspot-detect.html",
+                @"https://www.bing.com/",
+            ];
+            __block int okCnt = 0;
+            dispatch_group_t grp = dispatch_group_create();
+            NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+            cfg.timeoutIntervalForRequest = 10.0;
+            NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+            for (int i = 0; i < 12; ++i) {
+                dispatch_group_enter(grp);
+                NSURL *u = [NSURL URLWithString:urls[i % urls.count]];
+                NSURLSessionDataTask *tk = [sess dataTaskWithURL:u completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                    NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
+                    if (!e && hr.statusCode >= 200 && hr.statusCode < 400 && d.length > 0) {
+                        __sync_fetch_and_add(&okCnt, 1);
+                    }
+                    dispatch_group_leave(grp);
+                }];
+                [tk resume];
+            }
+            int dnsOk = 0;
+            const char *hosts[4] = {"www.apple.com", "www.baidu.com", "www.bing.com", "captive.apple.com"};
+            for (int i = 0; i < 4; ++i) {
+                struct addrinfo hints = {0}, *res = NULL;
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                if (getaddrinfo(hosts[i], "443", &hints, &res) == 0 && res) {
+                    ++dnsOk;
+                    freeaddrinfo(res);
+                }
+            }
+            (void)dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+            [sess invalidateAndCancel];
+            uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+            fprintf(stderr, "ZIZHAN_COMPAT_NET: ok=%d/12 dns_ok=%d/4 elapsed_ms=%llu\n",
+                    okCnt, dnsOk, (unsigned long long)ms);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"media"]) {
+        /* DU-50: Silent multimedia format regression (JPEG/PNG/GIF/HEIC + AAC/MP3/FLAC/Opus AudioConverter). */
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(NULL, 64, 64, 8, 64 * 4, cs,
+                (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
+            CGContextSetRGBFillColor(ctx, 0.25, 0.65, 0.90, 1.0);
+            CGContextFillRect(ctx, CGRectMake(0, 0, 64, 64));
+            CGImageRef cg = CGBitmapContextCreateImage(ctx);
+            CGContextRelease(ctx);
+            CGColorSpaceRelease(cs);
+            NSArray<NSString *> *utis = @[@"public.jpeg", @"public.png", @"com.compuserve.gif", @"public.heic"];
+            int imgOk = 0;
+            for (NSString *uti in utis) {
+                NSMutableData *buf = [NSMutableData data];
+                CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)buf, (__bridge CFStringRef)uti, 1, NULL);
+                if (dst && cg) {
+                    CGImageDestinationAddImage(dst, cg, NULL);
+                    if (CGImageDestinationFinalize(dst) && buf.length > 32) {
+                        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)buf, NULL);
+                        CGImageRef dec = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
+                        if (dec && CGImageGetWidth(dec) == 64 && CGImageGetHeight(dec) == 64) {
+                            ++imgOk;
+                        }
+                        if (dec) CGImageRelease(dec);
+                        if (src) CFRelease(src);
+                    }
+                }
+                if (dst) CFRelease(dst);
+            }
+            if (cg) CGImageRelease(cg);
+
+            AudioStreamBasicDescription pcm = {0};
+            pcm.mSampleRate = 48000.0;
+            pcm.mFormatID = kAudioFormatLinearPCM;
+            pcm.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+            pcm.mBytesPerPacket = 4;
+            pcm.mFramesPerPacket = 1;
+            pcm.mBytesPerFrame = 4;
+            pcm.mChannelsPerFrame = 2;
+            pcm.mBitsPerChannel = 16;
+
+            const AudioFormatID codecs[4] = {
+                kAudioFormatMPEG4AAC, kAudioFormatMPEGLayer3, kAudioFormatFLAC, kAudioFormatOpus
+            };
+            int audioOk = 0;
+            for (int i = 0; i < 4; ++i) {
+                AudioStreamBasicDescription inFmt = {0};
+                inFmt.mSampleRate = 48000.0;
+                inFmt.mFormatID = codecs[i];
+                inFmt.mChannelsPerFrame = 2;
+                AudioConverterRef conv = NULL;
+                if (AudioConverterNew(&inFmt, &pcm, &conv) == noErr && conv) {
+                    ++audioOk;
+                    AudioConverterDispose(conv);
+                }
+            }
+            fprintf(stderr, "ZIZHAN_COMPAT_MEDIA: img_ok=%d/4 audio_codecs=%d/4\n", imgOk, audioOk);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"audiofocus"]) {
+        /* DU-49: Silent (dry=1) multi-category AVAudioSession focus & route switching cycles. */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AVAudioSession *avas = [AVAudioSession sharedInstance];
+            int errs = 0;
+            for (int c = 0; c < 3; ++c) {
+                NSError *e = nil;
+                if (![avas setCategory:AVAudioSessionCategoryPlayback error:&e]) { ++errs; }
+                if (![avas setActive:YES error:&e]) { ++errs; }
+                if (![avas setCategory:AVAudioSessionCategoryAmbient error:&e]) { ++errs; }
+                if (![avas setCategory:AVAudioSessionCategoryPlayAndRecord error:&e]) { ++errs; }
+                (void)[avas setMode:AVAudioSessionModeVoiceChat error:&e];
+                (void)[avas setMode:AVAudioSessionModeDefault error:&e];
+                (void)[avas setActive:NO error:&e];
+            }
+            fprintf(stderr, "ZIZHAN_COMPAT_AUDIOFOCUS: cycles=3/3 err_count=%d\n", errs);
+            fflush(stderr);
+        });
         return;
     }
     if ([host isEqualToString:@"camera"]) {

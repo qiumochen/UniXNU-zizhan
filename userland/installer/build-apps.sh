@@ -179,7 +179,8 @@ rm -f "$OUT_DIR/ZizhanDemoApp-16k.ipa"
 
 # 3. Build & 16K-sign bare third-party ZizhanCompatSuite-16k.ipa ("兼容套件验证")
 "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=18.0 -fobjc-arc -O2 \
-  -framework Foundation -framework UIKit -framework CoreGraphics -framework Metal -framework Security -framework WebKit \
+  -framework Foundation -framework UIKit -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework ImageIO \
+  -framework Metal -framework Photos -framework Security -framework WebKit \
   -framework AVFoundation -framework AudioToolbox -framework CoreLocation -framework QuartzCore -framework UserNotifications -lsqlite3 \
   "$SCRIPT_DIR/ZizhanCompatSuite.m" -o "$OUT_DIR/suite_stage/Payload/ZizhanCompatSuite.app/ZizhanCompatSuite"
 "$CODESIGN" -f -s - --pagesize 16384 "$OUT_DIR/suite_stage/Payload/ZizhanCompatSuite.app"

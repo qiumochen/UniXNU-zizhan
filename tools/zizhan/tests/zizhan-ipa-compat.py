@@ -441,10 +441,11 @@ class IpaCompatHostTests(unittest.TestCase):
                 )
                 r2 = self._run_compat([*common, "--run-id", "r2-vpu", "--git-sha", "sha2222", "--ui-steps", str(ui_steps_p)])
                 self.assertEqual(r2.returncode, 0, r2.stderr)
-                r2_res = json.loads((work_dir / "runs/r2-vpu-synthapp/result.json").read_text(encoding="utf-8"))
+                r2_dir = work_dir / "runs/r2-vpu-SynthApp"
+                r2_res = json.loads((r2_dir / "result.json").read_text(encoding="utf-8"))
                 self.assertEqual(r2_res["ui_steps_executed"], 3)
                 self.assertEqual(r2_res["ui_steps_ok"], 3)
-                self.assertTrue((work_dir / "runs/r2-vpu-synthapp/ui-03-after-scroll.png").is_file())
+                self.assertTrue((r2_dir / "ui-03-after-scroll.png").is_file())
                 mat2 = json.loads((work_dir / "compat-matrix.json").read_text(encoding="utf-8"))
                 app_entry2 = next(iter(mat2["apps"].values()))
                 self.assertEqual(app_entry2["latest_verdict"], "PASS_ALIVE_RENDERED")

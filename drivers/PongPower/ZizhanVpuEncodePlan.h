@@ -57,10 +57,28 @@ extern "C" {
 #define ZIZHAN_VPU_ENC_IOVA_BASE                    0x28000000u
 #define ZIZHAN_VPU_ENC_GUARD_BYTES                  4096u
 #define ZIZHAN_VPU_ENC_ARP_SIZE                     204800u /* 200 KiB */
-#define ZIZHAN_VPU_ENC_MAX_SLOTS                    12u
+#define ZIZHAN_VPU_ENC_DPB_SLOTS                    4u
+#define ZIZHAN_VPU_ENC_MAX_SLOTS                    16u
 #define ZIZHAN_VPU_ENC_BS_SLOTS                     2u
 #define ZIZHAN_VPU_ENC_MAX_BS_OUT                   65536u
 #define ZIZHAN_VPU_ENC_PIPES                        4u
+
+/* Extra Venus encoder / non-pixel APPS_SMMU StreamIDs from pong.dts apps_smmu qcom,actlr (L18635)
+ * and qcom,vidc@aa00000 context banks (L20042-20076):
+ *   - 0x2184 (mask 0x0400): secure_non_pixel_cb — HFI_BUFFER_ARP & VenusVencCCECopy (attr 0x40)
+ *   - 0x2182 (mask 0x0400): VenusVencCCECopy non-pixel window (attr 0x00010020 @ 0x911e6)
+ *   - 0x2181 (mask 0x0404): secure_bitstream_cb (covers 0x2181/0x2185, encoder window 0x11/0x51)
+ *   - 0x2183 (mask 0x0400): secure_pixel_cb
+ * Non-secure decode (VPU-05) only touches 0x2180 and 0x2187; leaving 0x2184/0x2182 unmapped under
+ * APPS_SMMU sCR0=0x200406 (USFCFG=1, GFIE=1) triggers an immediate TZ global fault warm reset on
+ * Frame 0 encoder DMA (E5). Mapped ONLY under zizhan_vpu_probe=5. */
+#define ZIZHAN_VPU_SID_VENUS_SEC_BS                 0x2181u
+#define ZIZHAN_VPU_SID_VENUS_ENC_CCE                0x2182u
+#define ZIZHAN_VPU_SID_VENUS_SEC_PIX                0x2183u
+#define ZIZHAN_VPU_SID_VENUS_SEC_NP                 0x2184u
+#define ZIZHAN_VPU_SID_VENUS_SEC_BS_MASK            0x0404u
+#define ZIZHAN_VPU_ENC_EXTRA_SID_COUNT              4u
+#define ZIZHAN_VPU_ENC_SMMU_MAX_GROUPS              120u
 
 #define ZIZHAN_VPU_ENC_OK                           0
 #define ZIZHAN_VPU_ENC_ERR_ARG                     -1
@@ -160,14 +178,125 @@ ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_enc_line_size(uint32_t width, uint32_t hei
     return zizhan_vpu_align_u32(sz, 4096u);
 }
 
-ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_enc_dpb_scratch2_size(uint32_t width, uint32_t height) {
-    /* VPU2 C2 single contiguous DPB/SCRATCH2 block sliced by firmware into 4 QC08C recon frames + 4 KiB */
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_enc_dpb_frame_size(uint32_t width, uint32_t height) {
+    /* Per-slot QC08C recon frame size matching msm_vidc_encoder_dpb_size_iris2 (0x30b4) */
     const uint32_t qc08c = zizhan_vpu_h264d_dpb_qc08c_size(width, height);
-    return zizhan_vpu_align_u32(qc08c * 4u + 4096u, 4096u);
+    return zizhan_vpu_align_u32(qc08c, 4096u);
+}
+
+ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_enc_dpb_scratch2_size(uint32_t width, uint32_t height) {
+    return zizhan_vpu_enc_dpb_frame_size(width, height) * ZIZHAN_VPU_ENC_DPB_SLOTS;
 }
 
 ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_enc_raw_nv12_size(uint32_t width, uint32_t height) {
     return zizhan_vpu_h264d_raw_nv12_size(width, height);
+}
+
+/* =========================================================================
+ * 2b. Pure-C APPS_SMMU Extra Encoder StreamID Slot Planner (Probe 5 Only)
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t slot[ZIZHAN_VPU_ENC_EXTRA_SID_COUNT];
+    uint32_t want_smr[ZIZHAN_VPU_ENC_EXTRA_SID_COUNT];
+    uint16_t sid[ZIZHAN_VPU_ENC_EXTRA_SID_COUNT];
+    uint16_t mask[ZIZHAN_VPU_ENC_EXTRA_SID_COUNT];
+    uint32_t already_active_mask;
+    uint32_t planned_mask;
+    uint32_t bind_count;
+} ZizhanVpuEncSmrPlan;
+
+ZIZHAN_VPU_INLINE void zizhan_vpu_enc_plan_extra_smrs(uint32_t groups,
+                                                      int exids,
+                                                      uint32_t sid_mask_hw,
+                                                      const uint32_t *smr_regs,
+                                                      const uint32_t *s2cr_regs,
+                                                      uint32_t reserved_slot_ns,
+                                                      uint32_t reserved_slot_pix,
+                                                      ZizhanVpuEncSmrPlan *out_plan) {
+    static const uint16_t kExtraSids[ZIZHAN_VPU_ENC_EXTRA_SID_COUNT] = {
+        ZIZHAN_VPU_SID_VENUS_SEC_NP,
+        ZIZHAN_VPU_SID_VENUS_ENC_CCE,
+        ZIZHAN_VPU_SID_VENUS_SEC_BS,
+        ZIZHAN_VPU_SID_VENUS_SEC_PIX,
+    };
+    static const uint16_t kExtraMasks[ZIZHAN_VPU_ENC_EXTRA_SID_COUNT] = {
+        ZIZHAN_VPU_SID_MASK,
+        ZIZHAN_VPU_SID_MASK,
+        ZIZHAN_VPU_SID_VENUS_SEC_BS_MASK,
+        ZIZHAN_VPU_SID_MASK,
+    };
+    if (!out_plan) {
+        return;
+    }
+    zizhan_vpu_mem_zero_local(out_plan, sizeof(*out_plan));
+    for (uint32_t k = 0u; k < ZIZHAN_VPU_ENC_EXTRA_SID_COUNT; ++k) {
+        out_plan->slot[k] = 0xffffffffu;
+        out_plan->sid[k] = kExtraSids[k];
+        out_plan->mask[k] = kExtraMasks[k];
+    }
+    if (!smr_regs || !s2cr_regs || groups == 0u) {
+        return;
+    }
+    if (groups > ZIZHAN_VPU_ENC_SMMU_MAX_GROUPS) {
+        groups = ZIZHAN_VPU_ENC_SMMU_MAX_GROUPS;
+    }
+    const uint32_t valid_smr = (exids != 0) ? 0u : (1u << 31);
+    const uint32_t valid_s2cr = (exids != 0) ? (1u << 10) : 0u;
+    const uint32_t entry_mask_cap = (exids != 0) ? 0xffffu : 0x7fffu;
+
+    for (uint32_t k = 0u; k < ZIZHAN_VPU_ENC_EXTRA_SID_COUNT; ++k) {
+        const uint32_t target_sid = (uint32_t)kExtraSids[k];
+        const uint32_t target_mask = (uint32_t)kExtraMasks[k];
+        int covered = 0;
+        for (uint32_t i = 0u; i < groups; ++i) {
+            if (i == reserved_slot_ns || i == reserved_slot_pix) {
+                continue;
+            }
+            const int active = (exids != 0)
+                                   ? ((s2cr_regs[i] & valid_s2cr) != 0u)
+                                   : ((smr_regs[i] & valid_smr) != 0u);
+            if (!active) {
+                continue;
+            }
+            const uint32_t entry_mask = (smr_regs[i] >> 16) & entry_mask_cap;
+            const uint32_t combined_mask = entry_mask | target_mask;
+            if (((smr_regs[i] ^ target_sid) & sid_mask_hw & ~combined_mask) == 0u) {
+                covered = 1;
+                break;
+            }
+        }
+        if (covered) {
+            out_plan->already_active_mask |= (1u << k);
+            continue;
+        }
+        for (uint32_t rev = groups; rev > 0u; --rev) {
+            const uint32_t i = rev - 1u;
+            if (i == reserved_slot_ns || i == reserved_slot_pix) {
+                continue;
+            }
+            int taken = 0;
+            for (uint32_t prev = 0u; prev < k; ++prev) {
+                if (out_plan->slot[prev] == i) {
+                    taken = 1;
+                    break;
+                }
+            }
+            if (taken) {
+                continue;
+            }
+            const int active = (exids != 0)
+                                   ? ((s2cr_regs[i] & valid_s2cr) != 0u)
+                                   : ((smr_regs[i] & valid_smr) != 0u);
+            if (!active) {
+                out_plan->slot[k] = i;
+                out_plan->want_smr[k] = valid_smr | (target_mask << 16) | target_sid;
+                out_plan->planned_mask |= (1u << k);
+                ++out_plan->bind_count;
+                break;
+            }
+        }
+    }
 }
 
 /* =========================================================================
@@ -188,6 +317,7 @@ typedef struct {
     ZizhanVpuDecodeSlice non_comv;
     ZizhanVpuDecodeSlice line;
     ZizhanVpuDecodeSlice dpb;
+    ZizhanVpuDecodeSlice dpb_slots[ZIZHAN_VPU_ENC_DPB_SLOTS];
     ZizhanVpuDecodeSlice bitstream[ZIZHAN_VPU_ENC_BS_SLOTS];
     ZizhanVpuDecodeSlice raw;
     ZizhanVpuDecodeSlice slots[ZIZHAN_VPU_ENC_MAX_SLOTS];
@@ -240,7 +370,13 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_enc_layout_init(ZizhanVpuEncodeLayout *ly,
         ly, &cur_iova, &cur_back, zizhan_vpu_enc_non_comv_size(width, height, ZIZHAN_VPU_ENC_PIPES, codec));
     ly->line = zizhan_vpu_enc_push_slice(
         ly, &cur_iova, &cur_back, zizhan_vpu_enc_line_size(width, height, ZIZHAN_VPU_ENC_PIPES, codec));
-    ly->dpb = zizhan_vpu_enc_push_slice(ly, &cur_iova, &cur_back, zizhan_vpu_enc_dpb_scratch2_size(width, height));
+    {
+        const uint32_t dpb_one = zizhan_vpu_enc_dpb_frame_size(width, height);
+        for (uint32_t i = 0u; i < ZIZHAN_VPU_ENC_DPB_SLOTS; ++i) {
+            ly->dpb_slots[i] = zizhan_vpu_enc_push_slice(ly, &cur_iova, &cur_back, dpb_one);
+        }
+        ly->dpb = ly->dpb_slots[0];
+    }
     const uint32_t bs_sz = zizhan_vpu_enc_bitstream_size(width, height, rc_type);
     for (uint32_t i = 0u; i < ZIZHAN_VPU_ENC_BS_SLOTS; ++i) {
         ly->bitstream[i] = zizhan_vpu_enc_push_slice(ly, &cur_iova, &cur_back, bs_sz);
@@ -303,11 +439,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_enc_build_iova_spans(const ZizhanVpuEncodeLayou
         uint32_t rem = ly->slots[s].alloc_bytes;
         uint32_t dst_iova = ly->slots[s].iova;
         while (rem > 0u) {
-            if (pg_idx >= backing_page_count || n >= max_out_spans) {
+            if (pg_idx >= backing_page_count || n >= max_out_spans ||
+                backing_pages[pg_idx].bytes <= (uint64_t)pg_off) {
                 return ZIZHAN_VPU_ENC_ERR_LAYOUT;
             }
-            const uint32_t avail = backing_pages[pg_idx].bytes - pg_off;
-            const uint32_t take = (avail < rem) ? avail : rem;
+            const uint64_t avail64 = backing_pages[pg_idx].bytes - (uint64_t)pg_off;
+            const uint32_t take = (avail64 < (uint64_t)rem) ? (uint32_t)avail64 : rem;
             out_spans[n].iova = dst_iova;
             out_spans[n].pa = backing_pages[pg_idx].pa + (uint64_t)pg_off;
             out_spans[n].bytes = take;
@@ -779,14 +916,20 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
                                        ly->non_comv.iova, ly->non_comv.alloc_bytes, 0u, 0u, 0ull, 0) != ZIZHAN_VPU_DEC_OK ||
             zizhan_vpu_dec_send_buffer(uc_va, wire_scratch, io_hdr_id, io_pkt_id,
                                        ZIZHAN_HFI_PORT_BITSTREAM, ZIZHAN_HFI_BUFFER_LINE, 0u,
-                                       ly->line.iova, ly->line.alloc_bytes, 0u, 0u, 0ull, 0) != ZIZHAN_VPU_DEC_OK ||
-            zizhan_vpu_dec_send_buffer(uc_va, wire_scratch, io_hdr_id, io_pkt_id,
-                                       ZIZHAN_HFI_PORT_BITSTREAM, ZIZHAN_HFI_BUFFER_DPB, 0u,
-                                       ly->dpb.iova, ly->dpb.alloc_bytes, 0u, 0u, 0ull, 0) != ZIZHAN_VPU_DEC_OK) {
+                                       ly->line.iova, ly->line.alloc_bytes, 0u, 0u, 0ull, 0) != ZIZHAN_VPU_DEC_OK) {
             rc = ZIZHAN_VPU_ENC_ERR_CMD_WRITE;
             goto cleanup;
         }
-        zizhan_vpu_enc_emit_step(req, "E3_bs_bufs_queued", ly->dpb.iova);
+        for (uint32_t d = 0u; d < ZIZHAN_VPU_ENC_DPB_SLOTS; ++d) {
+            if (zizhan_vpu_dec_send_buffer(uc_va, wire_scratch, io_hdr_id, io_pkt_id,
+                                           ZIZHAN_HFI_PORT_BITSTREAM, ZIZHAN_HFI_BUFFER_DPB, d,
+                                           ly->dpb_slots[d].iova, ly->dpb_slots[d].alloc_bytes,
+                                           0u, 0u, 0ull, 0) != ZIZHAN_VPU_DEC_OK) {
+                rc = ZIZHAN_VPU_ENC_ERR_CMD_WRITE;
+                goto cleanup;
+            }
+        }
+        zizhan_vpu_enc_emit_step(req, "E3_bs_bufs_queued", ly->dpb_slots[0].iova);
     }
 
     /* Step E4: Subscribe PICTURE_TYPE + START(BITSTREAM) + START(RAW) */
@@ -877,7 +1020,27 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
     zizhan_vpu_enc_emit_step(req, "E5_queue_raw_ring", ly->raw.iova);
     zizhan_vpu_enc_ring_doorbell(req);
 
-    /* Step E7: Issue DRAIN on PORT_RAW (required by venc_c2Drain) and wait for EBD + FBD */
+    /* Phase 1 poll: let Frame 0 IDR encode complete (EBD + FBD) without slamming HFI_CMD_DRAIN
+     * into CMD_Q concurrently with venc_c2QBuf / Frame 0 DMA startup. */
+    {
+        const uint32_t pre_drain_lim = (poll_lim > 4u) ? (poll_lim / 2u) : poll_lim;
+        for (uint32_t p = 0u; p < pre_drain_lim && (!est->fbd_received || !est->ebd_received); ++p) {
+            const int pr = zizhan_vpu_enc_poll_once(req, uc_va, wire_scratch, est,
+                                                    &open_ack, &start_bs_ack, &start_raw_ack,
+                                                    &stop_raw_ack, &stop_bs_ack, &close_ack,
+                                                    &fbd_off, &fbd_len);
+            if (pr < 0) {
+                rc = ZIZHAN_VPU_ENC_ERR_FW_ERROR;
+                goto cleanup;
+            }
+            if (pr == 0 && req->poll_pause_us) {
+                req->poll_pause_us(req->pause_context, 2000u);
+            }
+        }
+    }
+
+    /* Step E6/E7: Issue DRAIN on PORT_RAW (required by venc_c2Drain) after Frame 0 or pre-drain
+     * window and wait for EBD + FBD + drain completion. */
     est->fail_stage = 6u;
     if (zizhan_vpu_dec_send_pkt(uc_va, wire_scratch, ZIZHAN_VPU_ENC_SESSION_ID, io_hdr_id, io_pkt_id,
                                 ZIZHAN_HFI_CMD_DRAIN,
@@ -887,9 +1050,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
         rc = ZIZHAN_VPU_ENC_ERR_CMD_WRITE;
         goto cleanup;
     }
+    zizhan_vpu_enc_emit_step(req, "E6_drain_ring", (uint32_t)est->fbd_received);
     zizhan_vpu_enc_ring_doorbell(req);
 
-    for (uint32_t p = 0u; p < poll_lim && (!est->fbd_received || !est->ebd_received); ++p) {
+    for (uint32_t p = 0u;
+         p < poll_lim && (!est->fbd_received || !est->ebd_received || !est->drain_done);
+         ++p) {
         const int pr = zizhan_vpu_enc_poll_once(req, uc_va, wire_scratch, est,
                                                 &open_ack, &start_bs_ack, &start_raw_ack,
                                                 &stop_raw_ack, &stop_bs_ack, &close_ack,

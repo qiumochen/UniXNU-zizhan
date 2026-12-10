@@ -27,6 +27,7 @@ def main() -> int:
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-Werror=misleading-indentation",
             "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
             f"-I{DRIVERS_POWER}",

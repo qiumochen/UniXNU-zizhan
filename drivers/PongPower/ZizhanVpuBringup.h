@@ -474,6 +474,23 @@ struct Probe5EncCtx {
   ZizhanVpuIovaPhysSpan encSpans[2048u];
   uint32_t encSpanCount = 0u;
   uint8_t bsOut[ZIZHAN_VPU_ENC_MAX_BS_OUT];
+  ZizhanVpuEncSmrPlan smrPlan{};
+  uint32_t smrSnap[ZIZHAN_VPU_ENC_SMMU_MAX_GROUPS]{};
+  uint32_t s2crSnap[ZIZHAN_VPU_ENC_SMMU_MAX_GROUPS]{};
+  uint32_t oldExtraSmr[ZIZHAN_VPU_ENC_EXTRA_SID_COUNT]{};
+  uint32_t oldExtraS2cr[ZIZHAN_VPU_ENC_EXTRA_SID_COUNT]{};
+  bool extraSmrDirty[ZIZHAN_VPU_ENC_EXTRA_SID_COUNT]{};
+  uint32_t boundExtraMask = 0u;
+  uint32_t skippedRoMask = 0u;
+
+  bool anyExtraSmrDirty() const {
+    for (uint32_t k = 0u; k < ZIZHAN_VPU_ENC_EXTRA_SID_COUNT; ++k) {
+      if (extraSmrDirty[k]) {
+        return true;
+      }
+    }
+    return false;
+  }
 };
 
 /* Optional heap-only VPU-02 / VPU-03a / VPU-ENC-A extension allocated solely when
@@ -857,11 +874,30 @@ static int opSmmuUnmapQueues(void *ctx) {
       if (rt->p3 && rt->p3->smmuPixelDirty) {
         rt->smmuWin.w32(0xc00u + 4u * rt->p3->smmuSlotPixel, 0x20000u);
       }
+      if (rt->p3 && rt->p3->probeMode == 5u && rt->p3->p5 != nullptr) {
+        Probe5EncCtx *p5 = rt->p3->p5;
+        for (uint32_t k = 0u; k < ZIZHAN_VPU_ENC_EXTRA_SID_COUNT; ++k) {
+          if (p5->extraSmrDirty[k] && p5->smrPlan.slot[k] < ZIZHAN_VPU_ENC_SMMU_MAX_GROUPS) {
+            rt->smmuWin.w32(0xc00u + 4u * p5->smrPlan.slot[k], 0x20000u);
+          }
+        }
+      }
       if (rt->smmuSafety.cb_active) {
         const ArmSmmu4KStatus dst = ArmSmmu4KDisableOwnedContext(&io, rt->smmuBank, &rt->smmuCc, 4096u, &dis);
         zizhan_cam_smmu_after_disable(&rt->smmuSafety, dst, &dis);
         if (dst != ArmSmmu4KSuccess) {
           rc = -1;
+        }
+      }
+      if (rt->p3 && rt->p3->probeMode == 5u && rt->p3->p5 != nullptr) {
+        Probe5EncCtx *p5 = rt->p3->p5;
+        for (uint32_t k = 0u; k < ZIZHAN_VPU_ENC_EXTRA_SID_COUNT; ++k) {
+          if (p5->extraSmrDirty[k] && p5->smrPlan.slot[k] < ZIZHAN_VPU_ENC_SMMU_MAX_GROUPS) {
+            const uint32_t sl = p5->smrPlan.slot[k];
+            rt->smmuWin.w32(0x800u + 4u * sl, p5->oldExtraSmr[k]);
+            rt->smmuWin.w32(0xc00u + 4u * sl, p5->oldExtraS2cr[k]);
+            p5->extraSmrDirty[k] = false;
+          }
         }
       }
       if (rt->p3 && rt->p3->smmuPixelDirty) {
@@ -970,6 +1006,13 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   if (isProbe3) {
     rt->p3->smmuPixelDirty = false;
   }
+  if (isProbe5) {
+    for (uint32_t k = 0u; k < ZIZHAN_VPU_ENC_EXTRA_SID_COUNT; ++k) {
+      rt->p3->p5->extraSmrDirty[k] = false;
+    }
+    rt->p3->p5->boundExtraMask = 0u;
+    rt->p3->p5->skippedRoMask = 0u;
+  }
   if (!rt->smmuWin.open(ZIZHAN_VPU_APPS_SMMU_BASE, ZIZHAN_VPU_APPS_SMMU_SIZE)) {
     return -1;
   }
@@ -1017,6 +1060,10 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   for (unsigned i = 0u; i < groups; ++i) {
     const uint32_t smr = rt->smmuWin.r32(0x800u + 4u * i);
     const uint32_t s2cr = rt->smmuWin.r32(0xc00u + 4u * i);
+    if (isProbe5 && i < ZIZHAN_VPU_ENC_SMMU_MAX_GROUPS) {
+      rt->p3->p5->smrSnap[i] = smr;
+      rt->p3->p5->s2crSnap[i] = s2cr;
+    }
     const bool active = exids ? ((s2cr & validS2cr) != 0u) : ((smr & validSmr) != 0u);
     if (!active) {
       freeSlotPrev = freeSlot;
@@ -1276,10 +1323,43 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
     }
   }
 
+  if (isProbe5) {
+    Probe5EncCtx *p5 = rt->p3->p5;
+    zizhan_vpu_enc_plan_extra_smrs(groups, exids ? 1 : 0, sidMask,
+                                   p5->smrSnap, p5->s2crSnap,
+                                   rt->smmuSlot, rt->p3->smmuSlotPixel,
+                                   &p5->smrPlan);
+    for (uint32_t k = 0u; k < ZIZHAN_VPU_ENC_EXTRA_SID_COUNT; ++k) {
+      const uint32_t sl = p5->smrPlan.slot[k];
+      if (sl >= groups) {
+        continue;
+      }
+      p5->oldExtraSmr[k] = rt->smmuWin.r32(0x800u + 4u * sl);
+      p5->oldExtraS2cr[k] = rt->smmuWin.r32(0xc00u + 4u * sl);
+      p5->extraSmrDirty[k] = true;
+      rt->smmuWin.w32(0xc00u + 4u * sl, rt->smmuBank);
+      rt->smmuWin.w32(0x800u + 4u * sl, p5->smrPlan.want_smr[k]);
+      if (exids) {
+        rt->smmuWin.w32(0xc00u + 4u * sl, wantS2cr);
+      }
+      if (rt->smmuWin.r32(0x800u + 4u * sl) != p5->smrPlan.want_smr[k] ||
+          rt->smmuWin.r32(0xc00u + 4u * sl) != wantS2cr) {
+        rt->smmuWin.w32(0x800u + 4u * sl, p5->oldExtraSmr[k]);
+        rt->smmuWin.w32(0xc00u + 4u * sl, p5->oldExtraS2cr[k]);
+        p5->extraSmrDirty[k] = false;
+        p5->skippedRoMask |= (1u << k);
+      } else {
+        p5->boundExtraMask |= (1u << k);
+      }
+    }
+  }
+
   rt->smmuInstalled = true;
   if (isProbe5) {
-    IOLog("ZIZHAN_VPU_PROBE5: STEP smmu_ok bank=%u ranges=%lu tbl_pages=%zu\n",
-          rt->smmuBank, static_cast<unsigned long>(rangeCount), rt->smmuBuilt.table_pages);
+    const Probe5EncCtx *p5 = rt->p3->p5;
+    IOLog("ZIZHAN_VPU_PROBE5: STEP smmu_ok bank=%u ranges=%lu tbl_pages=%zu enc_sids=0x%x pre_sids=0x%x ro_sids=0x%x\n",
+          rt->smmuBank, static_cast<unsigned long>(rangeCount), rt->smmuBuilt.table_pages,
+          p5->boundExtraMask, p5->smrPlan.already_active_mask, p5->skippedRoMask);
   }
   zizhan_vpu_wc_zero(reinterpret_cast<volatile uint8_t *>(rt->queueBuf.va), ucRegionBytes);
   *ucVaOut = reinterpret_cast<volatile uint8_t *>(rt->queueBuf.va);
@@ -2607,6 +2687,7 @@ static void runProbe5Once() {
       rt->state.smmu_quarantined != 0 ||
       rt->smmuInstalled ||
       rt->p3->smmuPixelDirty ||
+      (rt->p3->p5 != nullptr && rt->p3->p5->anyExtraSmrDirty()) ||
       !zizhan_cam_smmu_can_free_tables(&rt->smmuSafety) ||
       __atomic_load_n(&gVpuSmmuQuarantined, __ATOMIC_ACQUIRE) != 0u) {
     __atomic_store_n(&gVpuSmmuQuarantined, 1u, __ATOMIC_RELEASE);

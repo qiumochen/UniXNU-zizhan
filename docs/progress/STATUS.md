@@ -1,6 +1,6 @@
 # 当前进度与接续入口
 
-更新：2026-12-09 上午（UTC+8）。本页只保留**当前**状态，限一页。11-17 之前的完整台账原文在 [2026-11-17-status-archive.md](2026-11-17-status-archive.md)；规划依据见 [接手梳理与重新规划](../plan/2026-11-17-takeover-replan.md)。管理规则见 [AGENTS.md](../../AGENTS.md#progress-management)，本机操作细节在仓库外 `$ZIZHAN_SRC/work/CURRENT_HANDOFF.md`。
+更新：2026-12-10（UTC+8）。本页只保留**当前**状态，限一页。面向日常使用的 33 项适配总台账见 [DAILY_USE_BACKLOG.md](DAILY_USE_BACKLOG.md)；11-17 之前的完整台账原文在 [2026-11-17-status-archive.md](2026-11-17-status-archive.md)；规划依据见 [接手梳理与重新规划](../plan/2026-11-17-takeover-replan.md)。管理规则见 [AGENTS.md](../../AGENTS.md#progress-management)，本机操作细节在仓库外 `$ZIZHAN_SRC/work/CURRENT_HANDOFF.md`。
 
 ## 推进规则（11-17 起）
 

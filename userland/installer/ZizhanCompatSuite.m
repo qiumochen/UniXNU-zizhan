@@ -1608,6 +1608,207 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
         });
         return;
     }
+    if ([host isEqualToString:@"fullsmoke"]) {
+        /* DU-190: Unified one-shot smoke route chaining Keychain, AppGroup, SQLite, WebKit,
+         * Pasteboard, Notify, FileOps, SWVideo, and TCC into a single JSON summary line. */
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            /* 1. Keychain */
+            NSDictionary *qDel = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                                   (__bridge id)kSecAttrService: @"com.zizhan.compatsuite.fullsmoke",
+                                   (__bridge id)kSecAttrAccount: @"k1"};
+            SecItemDelete((__bridge CFDictionaryRef)qDel);
+            NSMutableDictionary *qAdd = [qDel mutableCopy];
+            qAdd[(__bridge id)kSecValueData] = [@"smoke-v1" dataUsingEncoding:NSUTF8StringEncoding];
+            OSStatus kcAdd = SecItemAdd((__bridge CFDictionaryRef)qAdd, NULL);
+            NSMutableDictionary *qGet = [qDel mutableCopy];
+            qGet[(__bridge id)kSecReturnData] = @YES;
+            CFTypeRef kcRef = NULL;
+            OSStatus kcGet = SecItemCopyMatching((__bridge CFDictionaryRef)qGet, &kcRef);
+            NSData *kcData = (__bridge_transfer NSData *)kcRef;
+            SecItemDelete((__bridge CFDictionaryRef)qDel);
+            BOOL okKeychain = (kcAdd == 0 && kcGet == 0 && [kcData isEqualToData:qAdd[(__bridge id)kSecValueData]]);
+
+            /* 2. AppGroup */
+            NSURL *agURL = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:@"group.com.zizhan.shared"];
+            BOOL okAppGroup = NO;
+            if (agURL) {
+                NSString *agPath = [agURL.path stringByAppendingPathComponent:@"fullsmoke.txt"];
+                if ([@"ag-ok" writeToFile:agPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+                    NSString *rd = [NSString stringWithContentsOfFile:agPath encoding:NSUTF8StringEncoding error:nil];
+                    okAppGroup = [rd isEqualToString:@"ag-ok"];
+                }
+            }
+
+            /* 3. SQLite WAL */
+            NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            [[NSFileManager defaultManager] createDirectoryAtPath:docDir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *dbPath = [docDir stringByAppendingPathComponent:@"fullsmoke.sqlite3"];
+            sqlite3 *db = NULL;
+            BOOL okSqlite = NO;
+            if (sqlite3_open([dbPath fileSystemRepresentation], &db) == SQLITE_OK && db) {
+                sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS fs(k INT, v TEXT); DELETE FROM fs; INSERT INTO fs VALUES(1,'ok');", NULL, NULL, NULL);
+                sqlite3_stmt *st = NULL;
+                if (sqlite3_prepare_v2(db, "SELECT v FROM fs WHERE k=1;", -1, &st, NULL) == SQLITE_OK && st) {
+                    if (sqlite3_step(st) == SQLITE_ROW) {
+                        const char *t = (const char *)sqlite3_column_text(st, 0);
+                        okSqlite = (t && strcmp(t, "ok") == 0);
+                    }
+                    sqlite3_finalize(st);
+                }
+                sqlite3_close(db);
+            }
+
+            /* 4. WebKit */
+            for (int i = 0; i < 20 && !self.webKitDone; ++i) {
+                usleep(100000);
+            }
+            BOOL okWebKit = self.webKitDone;
+
+            /* 5. Pasteboard */
+            __block BOOL okPasteboard = NO;
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                UIPasteboard *pb = [UIPasteboard generalPasteboard];
+                NSString *tok = @"zizhan-fullsmoke-pb";
+                pb.string = tok;
+                okPasteboard = [pb.string isEqualToString:tok];
+            });
+
+            /* 6. Local Notification */
+            __block BOOL okNotify = NO;
+            dispatch_semaphore_t nsem = dispatch_semaphore_create(0);
+            UNUserNotificationCenter *nc = [UNUserNotificationCenter currentNotificationCenter];
+            nc.delegate = self;
+            UNMutableNotificationContent *ncnt = [[UNMutableNotificationContent alloc] init];
+            ncnt.title = @"FullSmoke";
+            ncnt.body = @"DU-190";
+            UNTimeIntervalNotificationTrigger *ntrig = [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:60.0 repeats:NO];
+            UNNotificationRequest *nreq = [UNNotificationRequest requestWithIdentifier:@"zizhan.fullsmoke" content:ncnt trigger:ntrig];
+            [nc addNotificationRequest:nreq withCompletionHandler:^(NSError *nerr) {
+                okNotify = (nerr == nil);
+                [[UNUserNotificationCenter currentNotificationCenter]
+                    removePendingNotificationRequestsWithIdentifiers:@[@"zizhan.fullsmoke"]];
+                dispatch_semaphore_signal(nsem);
+            }];
+            (void)dispatch_semaphore_wait(nsem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+
+            /* 7. FileOps (create + SHA-256 verify + cleanup) */
+            NSString *fPath = [docDir stringByAppendingPathComponent:@"fullsmoke_blob.bin"];
+            NSMutableData *blob = [NSMutableData dataWithLength:65536];
+            uint8_t *bp = (uint8_t *)blob.mutableBytes;
+            for (size_t i = 0; i < 65536; ++i) {
+                bp[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+            }
+            BOOL okFileOps = NO;
+            if ([blob writeToFile:fPath atomically:YES]) {
+                NSData *rd = [NSData dataWithContentsOfFile:fPath];
+                if (rd && rd.length == blob.length) {
+                    unsigned char h1[CC_SHA256_DIGEST_LENGTH], h2[CC_SHA256_DIGEST_LENGTH];
+                    CC_SHA256(blob.bytes, (CC_LONG)blob.length, h1);
+                    CC_SHA256(rd.bytes, (CC_LONG)rd.length, h2);
+                    okFileOps = (memcmp(h1, h2, sizeof(h1)) == 0);
+                }
+                [[NSFileManager defaultManager] removeItemAtPath:fPath error:nil];
+            }
+
+            /* 8. SWVideo (zero-VPU AVAssetWriter JPEG passthrough 3-frame mov) */
+            NSString *movPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"fullsmoke_swvid.mov"];
+            [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
+            BOOL okSwVideo = NO;
+            NSError *werr = nil;
+            AVAssetWriter *wr = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:movPath]
+                                                         fileType:AVFileTypeQuickTimeMovie error:&werr];
+            CMVideoFormatDescriptionRef vfmt = NULL;
+            if (wr && CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_JPEG, 160, 120, NULL, &vfmt) == noErr && vfmt) {
+                AVAssetWriterInput *vin = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                                             outputSettings:nil sourceFormatHint:vfmt];
+                if (vin && [wr canAddInput:vin]) {
+                    [wr addInput:vin];
+                    if ([wr startWriting]) {
+                        [wr startSessionAtSourceTime:kCMTimeZero];
+                        NSMutableData *rgba = [NSMutableData dataWithLength:160u * 120u * 4u];
+                        memset(rgba.mutableBytes, 0x80, rgba.length);
+                        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                        CGDataProviderRef dp = CGDataProviderCreateWithCFData((__bridge CFDataRef)rgba);
+                        CGImageRef cg = (cs && dp) ? CGImageCreate(160, 120, 8, 32, 160 * 4, cs,
+                                                                   (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big),
+                                                                   dp, NULL, false, kCGRenderingIntentDefault) : NULL;
+                        NSMutableData *jpg = [NSMutableData data];
+                        if (cg) {
+                            CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpg, CFSTR("public.jpeg"), 1, NULL);
+                            if (dst) {
+                                CGImageDestinationAddImage(dst, cg, NULL);
+                                (void)CGImageDestinationFinalize(dst);
+                                CFRelease(dst);
+                            }
+                            CGImageRelease(cg);
+                        }
+                        if (dp) { CGDataProviderRelease(dp); }
+                        if (cs) { CGColorSpaceRelease(cs); }
+                        for (int fi = 0; fi < 3 && jpg.length > 64; ++fi) {
+                            CMBlockBufferRef bb = NULL;
+                            if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, jpg.length, kCFAllocatorDefault,
+                                                                   NULL, 0, jpg.length, 0, &bb) == noErr && bb) {
+                                if (CMBlockBufferReplaceDataBytes(jpg.bytes, bb, 0, jpg.length) == noErr) {
+                                    CMSampleTimingInfo ti = {
+                                        .duration = CMTimeMake(1, 15),
+                                        .presentationTimeStamp = CMTimeMake(fi, 15),
+                                        .decodeTimeStamp = kCMTimeInvalid
+                                    };
+                                    size_t sz = jpg.length;
+                                    CMSampleBufferRef sb = NULL;
+                                    if (CMSampleBufferCreateReady(kCFAllocatorDefault, bb, vfmt, 1, 1, &ti, 1, &sz, &sb) == noErr && sb) {
+                                        [vin appendSampleBuffer:sb];
+                                        CFRelease(sb);
+                                    }
+                                }
+                                CFRelease(bb);
+                            }
+                        }
+                        [vin markAsFinished];
+                        dispatch_semaphore_t wsem = dispatch_semaphore_create(0);
+                        [wr finishWritingWithCompletionHandler:^{
+                            dispatch_semaphore_signal(wsem);
+                        }];
+                        (void)dispatch_semaphore_wait(wsem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
+                        NSDictionary *ma = [[NSFileManager defaultManager] attributesOfItemAtPath:movPath error:nil];
+                        okSwVideo = (wr.status == AVAssetWriterStatusCompleted && [ma[NSFileSize] unsignedLongLongValue] > 512ull);
+                    }
+                }
+                CFRelease(vfmt);
+            }
+            [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
+
+            /* 9. TCC permissions query (Camera + Location) */
+            AVAuthorizationStatus camAuth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            BOOL okTcc = (camAuth != AVAuthorizationStatusRestricted && [CLLocationManager locationServicesEnabled]);
+
+            NSDictionary *checks = @{
+                @"keychain": @(okKeychain),
+                @"appgroup": @(okAppGroup),
+                @"sqlite": @(okSqlite),
+                @"webkit": @(okWebKit),
+                @"pasteboard": @(okPasteboard),
+                @"notify": @(okNotify),
+                @"fileops": @(okFileOps),
+                @"swvideo": @(okSwVideo),
+                @"tcc": @(okTcc)
+            };
+            int passed = (int)okKeychain + (int)okAppGroup + (int)okSqlite + (int)okWebKit +
+                         (int)okPasteboard + (int)okNotify + (int)okFileOps + (int)okSwVideo + (int)okTcc;
+            NSDictionary *summary = @{
+                @"ok": @(passed == 9),
+                @"passed": @(passed),
+                @"total": @9,
+                @"checks": checks
+            };
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:summary options:0 error:nil];
+            NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":false}";
+            fprintf(stderr, "ZIZHAN_COMPAT_FULLSMOKE: %s\n", js.UTF8String);
+            fflush(stderr);
+            [self appendInfo:[NSString stringWithFormat:@"FULLSMOKE %d/9: %@", passed, js]];
+        });
+        return;
+    }
     if ([host isEqualToString:@"camera"]) {
         if ([path containsString:@"sweep"]) {
             [self runAutoCameraSweep];

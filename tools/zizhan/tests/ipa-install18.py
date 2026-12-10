@@ -324,15 +324,20 @@ int main(int argc, char **argv) {{
         self.assertIn("(void)unlink([part fileSystemRepresentation]);", inst_m)
 
     def test_http8088_batch_routes_error_codes_and_idle_timer(self):
-        # DU-138: Verify :8088 HTTP status/install/uninstall routes enforce explicit 400/404/500
-        # error codes, protect system bundle IDs from uninstall, and keep idleTimerDisabled=YES.
+        # DU-138 / DU-189: Verify :8088 HTTP status/install/uninstall routes enforce standardized
+        # JSON error codes (400/404/409/411/413/500/507), disk headroom precheck, trylock mutex,
+        # protect system bundle IDs from uninstall, and keep idleTimerDisabled=YES.
         inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
         self.assertIn('strncmp(hdr, "GET /status", 11) == 0', inst_m)
         self.assertIn('strncmp(hdr, "POST /install", 13) == 0', inst_m)
         self.assertIn('strncmp(hdr, "POST /uninstall", 15) == 0', inst_m)
-        self.assertIn('send_http_text(cfd, 400, "Bad Request"', inst_m)
-        self.assertIn('send_http_text(cfd, 404, "Not Found"', inst_m)
-        self.assertIn('send_http_text(cfd, 500, "Internal Server Error"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 400, "Bad Request"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 404, "Not Found"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 409, "Conflict"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 507, "Insufficient Storage"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 500, "Internal Server Error"', inst_m)
+        self.assertIn("pthread_mutex_trylock(&gHttpInstallLock)", inst_m)
+        self.assertIn("zizhan_ipa_disk_headroom_ok(", inst_m)
         self.assertIn('拒绝卸载无效或受保护的 Bundle ID', inst_m)
         self.assertIn("application.idleTimerDisabled = YES;", inst_m)
 

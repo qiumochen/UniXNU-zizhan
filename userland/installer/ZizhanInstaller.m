@@ -838,6 +838,43 @@ static void send_http_text(int cfd, int status, const char *reason, const char *
     }
 }
 
+static void send_http_json_err(int cfd, int status, const char *reason, const char *msg) {
+    const char *code = zizhan_ipa_http_err_code(status);
+    NSDictionary *obj = @{
+        @"ok": @NO,
+        @"status": @(status),
+        @"code": [NSString stringWithUTF8String:code],
+        @"error": msg ? [NSString stringWithUTF8String:msg] : @"unknown"
+    };
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    const char *body = jd ? (const char *)jd.bytes : "{\"ok\":false,\"code\":\"ERR_INSTALL_FAILED\"}";
+    const size_t bodyLen = jd ? jd.length : strlen(body);
+    char hdr[256];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 %d %s\r\n"
+                      "Content-Type: application/json; charset=utf-8\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      status, reason, bodyLen);
+    if (hn > 0) {
+        send_http_all(cfd, hdr, (size_t)hn < sizeof(hdr) ? (size_t)hn : (sizeof(hdr) - 1u));
+    }
+    if (bodyLen > 0u) {
+        send_http_all(cfd, body, bodyLen);
+    }
+}
+
+static uint64_t installer_free_disk_bytes(NSString *dirPath) {
+    struct statvfs st;
+    const char *p = dirPath.length ? [dirPath fileSystemRepresentation] : "/private/var/mobile/Documents";
+    if (statvfs(p, &st) != 0) {
+        if (statvfs("/private/var/mobile", &st) != 0) {
+            return UINT64_MAX;
+        }
+    }
+    return (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
+}
+
 /* --- LAN HTTP Streaming IPA Upload Server v2 (port 8088, up to 12 GiB) --- */
 static void cleanup_stale_upload_parts(void) {
     NSString *dir = @"/private/var/mobile/Documents/IPAs";
@@ -908,7 +945,7 @@ static void handle_http_client(int cfd) {
         return;
     }
     if (!hdrEnd || memchr(hdr, '\0', (size_t)(hdrEnd - hdr)) != NULL) {
-        send_http_text(cfd, 400, "Bad Request", "请求头格式无效或过长");
+        send_http_json_err(cfd, 400, "Bad Request", "请求头格式无效或过长");
         close(cfd);
         return;
     }
@@ -923,7 +960,20 @@ static void handle_http_client(int cfd) {
             }
         }
         [ipas sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-        NSDictionary *obj = @{@"ok": @YES, @"queued_ipas": ipas, @"count": @(ipas.count)};
+        BOOL busy = NO;
+        if (pthread_mutex_trylock(&gHttpInstallLock) == 0) {
+            pthread_mutex_unlock(&gHttpInstallLock);
+        } else {
+            busy = YES;
+        }
+        uint64_t freeBytes = installer_free_disk_bytes(dir);
+        NSDictionary *obj = @{
+            @"ok": @YES,
+            @"queued_ipas": ipas,
+            @"count": @(ipas.count),
+            @"busy": @(busy),
+            @"free_bytes": @(freeBytes == UINT64_MAX ? 0ull : freeBytes)
+        };
         NSData *jd = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
         NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":true,\"queued_ipas\":[]}";
         send_http_text(cfd, 200, "OK", js.UTF8String);
@@ -997,12 +1047,12 @@ static void handle_http_client(int cfd) {
         hdrEnd[4] = savedAfterHdr;
 
         if (contentLenRc < 0 || contentLen > kMaxUpload) {
-            send_http_text(cfd, 413, "Payload Too Large", "上传失败：文件超过 12 GiB 上限");
+            send_http_json_err(cfd, 413, "Payload Too Large", "上传失败：文件超过 12 GiB 上限");
             close(cfd);
             return;
         }
         if (contentLenRc == 0 || contentLen <= 0) {
-            send_http_text(cfd, 411, "Length Required", "上传失败：缺少有效的 Content-Length");
+            send_http_json_err(cfd, 411, "Length Required", "上传失败：缺少有效的 Content-Length");
             close(cfd);
             return;
         }
@@ -1014,6 +1064,12 @@ static void handle_http_client(int cfd) {
 
         NSString *dir = @"/private/var/mobile/Documents/IPAs";
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        uint64_t freeBytes = installer_free_disk_bytes(dir);
+        if (!zizhan_ipa_disk_headroom_ok(freeBytes, (uint64_t)contentLen)) {
+            send_http_json_err(cfd, 507, "Insufficient Storage", "上传失败：设备磁盘可用空间不足（需预留 >=256 MiB）");
+            close(cfd);
+            return;
+        }
         NSString *safeName = [NSString stringWithUTF8String:fname];
         if (!safeName.length) {
             safeName = @"uploaded.ipa";
@@ -1136,7 +1192,7 @@ static void handle_http_client(int cfd) {
         hdrEnd[4] = savedAfterHdr;
 
         if (fname[0] == '\0' || !gMainController) {
-            send_http_text(cfd, 400, "Bad Request", "缺少有效 name 参数或控制器未就绪");
+            send_http_json_err(cfd, 400, "Bad Request", "缺少有效 name 参数或控制器未就绪");
             close(cfd);
             return;
         }
@@ -1144,11 +1200,23 @@ static void handle_http_client(int cfd) {
         NSString *safeName = [NSString stringWithUTF8String:fname];
         NSString *ipaPath = [dir stringByAppendingPathComponent:safeName];
         if (![[NSFileManager defaultManager] isReadableFileAtPath:ipaPath]) {
-            send_http_text(cfd, 404, "Not Found", "待安装 IPA 不存在");
+            send_http_json_err(cfd, 404, "Not Found", "待安装 IPA 不存在");
             close(cfd);
             return;
         }
-        pthread_mutex_lock(&gHttpInstallLock);
+        struct stat ipaSt;
+        uint64_t ipaSize = (stat([ipaPath fileSystemRepresentation], &ipaSt) == 0 && ipaSt.st_size > 0)
+            ? (uint64_t)ipaSt.st_size : 0ull;
+        if (!zizhan_ipa_disk_headroom_ok(installer_free_disk_bytes(dir), ipaSize * 2ull)) {
+            send_http_json_err(cfd, 507, "Insufficient Storage", "安装取消：磁盘可用空间不足以解压安装");
+            close(cfd);
+            return;
+        }
+        if (pthread_mutex_trylock(&gHttpInstallLock) != 0) {
+            send_http_json_err(cfd, 409, "Conflict", "安装器正忙：已有并发安装/卸载任务执行中");
+            close(cfd);
+            return;
+        }
         NSString *bid = nil;
         NSString *err = nil;
         SEL instSel = NSSelectorFromString(@"installIpaAtPath:installedBundleOut:errorMessage:");
@@ -1162,8 +1230,7 @@ static void handle_http_client(int cfd) {
             NSString *msg = [NSString stringWithFormat:@"INSTALLED:%@", bid ?: @"unknown"];
             send_http_text(cfd, 200, "OK", msg.UTF8String);
         } else {
-            NSString *msg = [NSString stringWithFormat:@"INSTALL_FAIL:%@", err ?: @"unknown"];
-            send_http_text(cfd, 500, "Internal Server Error", msg.UTF8String);
+            send_http_json_err(cfd, 500, "Internal Server Error", err ? err.UTF8String : "install failed");
         }
         close(cfd);
         return;
@@ -1201,12 +1268,16 @@ static void handle_http_client(int cfd) {
         hdrEnd[4] = savedAfterHdr;
 
         if (!zizhan_ipa_uninstall_bundle_allowed(bidBuf) || !gMainController) {
-            send_http_text(cfd, 400, "Bad Request", "拒绝卸载无效或受保护的 Bundle ID");
+            send_http_json_err(cfd, 400, "Bad Request", "拒绝卸载无效或受保护的 Bundle ID");
             close(cfd);
             return;
         }
         NSString *bidStr = [NSString stringWithUTF8String:bidBuf];
-        pthread_mutex_lock(&gHttpInstallLock);
+        if (pthread_mutex_trylock(&gHttpInstallLock) != 0) {
+            send_http_json_err(cfd, 409, "Conflict", "安装器正忙：已有并发安装/卸载任务执行中");
+            close(cfd);
+            return;
+        }
         [gMainController uninstallBundleID:bidStr];
         pthread_mutex_unlock(&gHttpInstallLock);
         NSString *msg = [NSString stringWithFormat:@"UNINSTALLED:%@", bidStr];
@@ -1215,7 +1286,7 @@ static void handle_http_client(int cfd) {
         return;
     }
 
-    send_http_text(cfd, 405, "Method Not Allowed", "Unsupported HTTP endpoint");
+    send_http_json_err(cfd, 405, "Method Not Allowed", "Unsupported HTTP endpoint");
     close(cfd);
 }
 

@@ -200,6 +200,7 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         "cryptid": 0,
         "signed": False,
         "code_sig_page_bytes": None,
+        "cd_ident": None,
         "can_adhoc_sign_4k": False,
         "header_pad_bytes": 0,
         "entitlement_keys": [],
@@ -321,7 +322,15 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
                     if b_off + 8 > len(sb):
                         continue
                     b_magic, b_len = struct.unpack_from(">II", sb, b_off)
-                    if b_magic == CSMAGIC_CODEDIRECTORY and b_off + 37 <= len(sb):
+                    if b_magic == CSMAGIC_CODEDIRECTORY and b_off + 40 <= len(sb):
+                        page_shift = sb[b_off + 39] if sb[b_off + 39] > 0 else sb[b_off + 36]
+                        res["code_sig_page_bytes"] = (1 << page_shift) if 0 < page_shift <= 20 else 0
+                        ident_off = struct.unpack_from(">I", sb, b_off + 20)[0]
+                        if 40 <= ident_off < b_len and b_off + ident_off < len(sb):
+                            raw_id = sb[b_off + ident_off : b_off + b_len].split(b"\x00", 1)[0]
+                            if raw_id:
+                                res["cd_ident"] = raw_id.decode("utf-8", errors="replace")
+                    elif b_magic == CSMAGIC_CODEDIRECTORY and b_off + 37 <= len(sb):
                         page_shift = sb[b_off + 36]
                         res["code_sig_page_bytes"] = (1 << page_shift) if 0 < page_shift <= 20 else 0
                     elif b_magic == CSMAGIC_EMBEDDED_ENTITLEMENTS and b_off + b_len <= len(sb) and b_len > 8:
@@ -394,6 +403,103 @@ def _discover_macho_members(zf: zipfile.ZipFile, app_prefix: str, main_exec: str
     return targets
 
 
+PRIVATE_ENTITLEMENT_PREFIXES = (
+    "com.apple.private.",
+    "com.apple.developer.kernel.",
+    "com.apple.springboard.",
+)
+PRIVATE_ENTITLEMENT_EXACT = frozenset(
+    {
+        "platform-application",
+        "task_for_pid-allow",
+        "dynamic-codesigning",
+        "com.apple.security.iokit-user-client-class",
+    }
+)
+INJECTED_DYLIB_PATTERNS = (
+    "mobilesubstrate",
+    "cydiasubstrate",
+    "tweakinject",
+    "ellekit",
+    "libhooker",
+    "libsubstitute",
+    "frida",
+    "/zds",
+    "zds.dylib",
+    "libzds",
+)
+
+
+def _is_private_entitlement(key: str) -> bool:
+    return key in PRIVATE_ENTITLEMENT_EXACT or any(key.startswith(p) for p in PRIVATE_ENTITLEMENT_PREFIXES)
+
+
+def _discover_expected_bundle_ids(
+    zf: zipfile.ZipFile, app_prefix: str, main_exec: str, main_bundle_id: str
+) -> dict[str, str]:
+    """Map main binary and nested `.appex`/`.xpc` executables to their Info.plist CFBundleIdentifier."""
+    expected: dict[str, str] = {f"{app_prefix}{main_exec}": main_bundle_id}
+    names_set = set(zf.namelist())
+    for name in sorted(names_set):
+        if not name.startswith(app_prefix) or not name.endswith("/Info.plist"):
+            continue
+        rel = name[len(app_prefix) :]
+        parts = rel.split("/")
+        if len(parts) < 2 or not (parts[-2].endswith(".appex") or parts[-2].endswith(".xpc")):
+            continue
+        try:
+            pl = plistlib.loads(zf.read(name))
+        except Exception:
+            continue
+        if not isinstance(pl, dict):
+            continue
+        bid = str(pl.get("CFBundleIdentifier") or "").strip()
+        exe = str(pl.get("CFBundleExecutable") or "").strip() or parts[-2].rsplit(".", 1)[0]
+        if bid and exe:
+            b_prefix = name[: -len("Info.plist")]
+            expected[f"{b_prefix}{exe}"] = bid
+    return expected
+
+
+def _compute_compat_grade(item: dict[str, Any]) -> str:
+    if item.get("static_status") != "READY_FOR_DEVICE":
+        return "F_REJECTED"
+    if item.get("flutter_impeller") or item.get("unweakened_injected_dylibs"):
+        return "C_HIGH_RISK"
+    if item.get("warnings"):
+        return "B_READY_WITH_WARNINGS"
+    return "A_NATIVE_READY"
+
+
+def format_preflight_report_zh(items: Sequence[dict[str, Any]]) -> str:
+    """Format a graded Chinese compatibility preflight report for one or more IPAs (DU-187)."""
+    grade_zh = {
+        "A_NATIVE_READY": "A 级（纯原生即装即用）",
+        "B_READY_WITH_WARNINGS": "B 级（可装，含可处理提示）",
+        "C_HIGH_RISK": "C 级（高风险：Flutter/注入库）",
+        "F_REJECTED": "F 级（静态拦截，不可直装）",
+    }
+    lines = [
+        "# IPA 静态兼容性分级预检报告",
+        "",
+        "| IPA | Bundle ID | 最低 iOS | 引擎 | 分级 | 状态 | 风险提示 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for it in items:
+        grade = str(it.get("compat_grade") or _compute_compat_grade(it))
+        eng = ",".join(it.get("engine_tags") or []) or "UIKit/Native"
+        warns = list(it.get("warnings") or [])
+        if it.get("reject_reason"):
+            warns.insert(0, str(it["reject_reason"]))
+        warn_str = "; ".join(warns[:4]) if warns else "无"
+        lines.append(
+            f"| `{it.get('ipa_name', '')}` | `{it.get('bundle_id') or '-'}` | `{it.get('min_os') or '-'}` "
+            f"| `{eng}` | {grade_zh.get(grade, grade)} | `{it.get('static_status')}` | {warn_str} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]:
     """Run pure-host static preflight on a single `.ipa` without writing extracted files."""
     digest = sha256_file(ipa_path)
@@ -405,12 +511,14 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         "ipa_sha256": f"sha256:{digest}",
         "ipa_bytes": ipa_path.stat().st_size,
         "static_status": "REJECTED",
+        "compat_grade": "F_REJECTED",
         "verdict_code": None,
         "reject_reason": None,
         "bundle_id": None,
         "executable": None,
         "version": None,
         "min_os": None,
+        "min_os_ok": False,
         "device_family": [],
         "required_capabilities": [],
         "arm64": False,
@@ -418,6 +526,10 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         "encrypted_binaries": [],
         "code_sig_page_bytes": None,
         "entitlement_keys": [],
+        "private_entitlements": [],
+        "flutter_impeller": False,
+        "unweakened_injected_dylibs": [],
+        "cd_ident_mismatches": [],
         "frameworks": [],
         "engine_tags": [],
         "warnings": [],
@@ -494,9 +606,12 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         if _parse_os_version(min_os) > TARGET_MAX_OS:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
             base["reject_reason"] = f"MIN_OS_UNSUPPORTED:{min_os}>18.7.10"
+            base["min_os_ok"] = False
             return base
+        base["min_os_ok"] = True
 
         targets = _discover_macho_members(zf, app_prefix, exec_name)
+        expected_bids = _discover_expected_bundle_ids(zf, app_prefix, exec_name, bundle_id)
         names_set = set(zf.namelist())
         if targets[0][0] not in names_set:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
@@ -507,9 +622,17 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         engines: set[str] = set()
         warnings: list[str] = []
         all_entitlements: set[str] = set()
+        priv_entitlements: set[str] = set()
+        injected_dylibs: list[str] = []
+        cd_mismatches: list[dict[str, str]] = []
         encrypted_bins: list[str] = []
         padding_fail: str | None = None
         arch_fail: str | None = None
+
+        if any("Flutter.framework/" in nm or "App.framework/" in nm for nm in names_set):
+            engines.add("Flutter")
+        if plist_obj.get("FLTEnableImpeller") is True:
+            engines.add("Flutter")
 
         for idx, (member, _) in enumerate(targets):
             if member not in names_set:
@@ -531,6 +654,14 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                 base["arm64"] = bool(m_info["has_arm64"])
                 base["code_sig_page_bytes"] = m_info["code_sig_page_bytes"]
 
+            exp_bid = expected_bids.get(member)
+            cd_id = m_info.get("cd_ident")
+            if exp_bid and cd_id and cd_id != exp_bid:
+                cd_mismatches.append({"binary": rel, "cd_ident": str(cd_id), "bundle_id": exp_bid})
+                w_cd = f"WARN_CD_IDENT_MISMATCH:{rel}"
+                if w_cd not in warnings:
+                    warnings.append(w_cd)
+
             if m_info["is_arm64e"] and "WARN_ARM64E_ABI" not in warnings:
                 warnings.append("WARN_ARM64E_ABI")
 
@@ -542,6 +673,9 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                 padding_fail = padding_fail or f"UNSIGNED_NO_4K_PAD:{rel}(pad={m_info['header_pad_bytes']}B,fat={m_info['is_fat']})"
 
             all_entitlements.update(m_info["entitlement_keys"])
+            for ek in m_info["entitlement_keys"]:
+                if _is_private_entitlement(ek):
+                    priv_entitlements.add(ek)
             if "UnityFramework" in rel:
                 engines.add("Unity")
             if "Flutter.framework" in rel:
@@ -549,6 +683,7 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
 
             for dl in m_info["linked_dylibs"]:
                 dp = str(dl["path"])
+                dp_low = dp.lower()
                 is_weak = bool(dl["weak"])
                 fw_m = re.search(r"/([^/]+)\.framework/", dp)
                 short = fw_m.group(1) if fw_m else Path(dp).name
@@ -561,6 +696,13 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                     engines.add("Flutter")
                 elif short == "WebKit":
                     engines.add("WKWebView")
+
+                if not is_weak and any(pat in dp_low for pat in INJECTED_DYLIB_PATTERNS):
+                    if short not in injected_dylibs:
+                        injected_dylibs.append(short)
+                    w_inj = f"WARN_UNWEAKENED_INJECTED_DYLIB:{short}"
+                    if w_inj not in warnings:
+                        warnings.append(w_inj)
 
                 if short == "CoreMotion" and "WARN_COREMOTION" not in warnings:
                     warnings.append("WARN_COREMOTION")
@@ -579,6 +721,15 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                     if w_pf not in warnings:
                         warnings.append(w_pf)
 
+        if "Flutter" in engines:
+            base["flutter_impeller"] = True
+            if "WARN_FLUTTER_IMPELLER" not in warnings:
+                warnings.append("WARN_FLUTTER_IMPELLER")
+        for pek in sorted(priv_entitlements):
+            w_pe = f"WARN_PRIVATE_ENTITLEMENT:{pek}"
+            if w_pe not in warnings:
+                warnings.append(w_pe)
+
         for cap in base["required_capabilities"]:
             if cap in ("telephony", "sms") and "WARN_TELEPHONY_CAPABILITY" not in warnings:
                 warnings.append("WARN_TELEPHONY_CAPABILITY")
@@ -589,6 +740,9 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
 
         base["encrypted_binaries"] = encrypted_bins
         base["entitlement_keys"] = sorted(all_entitlements)
+        base["private_entitlements"] = sorted(priv_entitlements)
+        base["unweakened_injected_dylibs"] = injected_dylibs
+        base["cd_ident_mismatches"] = cd_mismatches
         base["frameworks"] = sorted(fw_set)
         base["engine_tags"] = sorted(engines)
         base["warnings"] = warnings
@@ -596,17 +750,21 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         if encrypted_bins:
             base["verdict_code"] = "FAIL_ENCRYPTED_IPA"
             base["reject_reason"] = f"FAIRPLAY_CRYPTID_NONZERO:{','.join(encrypted_bins)}"
+            base["compat_grade"] = _compute_compat_grade(base)
             return base
         if arch_fail or not base["arm64"]:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
             base["reject_reason"] = arch_fail or "NO_ARM64_SLICE"
+            base["compat_grade"] = _compute_compat_grade(base)
             return base
         if padding_fail:
             base["verdict_code"] = "FAIL_CODESIGN_PADDING"
             base["reject_reason"] = padding_fail
+            base["compat_grade"] = _compute_compat_grade(base)
             return base
 
         base["static_status"] = "READY_FOR_DEVICE"
+        base["compat_grade"] = _compute_compat_grade(base)
         return base
 
 
@@ -1394,6 +1552,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pf.add_argument("--work-dir", default="", help="External work dir (default: $ZIZHAN_SRC/work/ipa-compat)")
     sp_pf.add_argument("--dsc-dir", default=os.environ.get("ZIZHAN_DSC_DIR", ""), help="Optional extracted DSC_DIR")
     sp_pf.add_argument("--out", default="", help="Optional preflight JSON output path (must be outside repo)")
+    sp_pf.add_argument("--report-zh", action="store_true", help="Print graded Chinese compatibility report")
     sp_pf.add_argument("--quiet", action="store_true")
 
     # 2. run
@@ -1444,7 +1603,10 @@ def main(argv: list[str] | None = None) -> int:
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", src), encoding="utf-8")
         if not args.quiet:
-            sys.stdout.write(scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", src))
+            if getattr(args, "report_zh", False):
+                sys.stdout.write(scrub_text(format_preflight_report_zh(items), src))
+            else:
+                sys.stdout.write(scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", src))
         return 0 if all(it["static_status"] == "READY_FOR_DEVICE" for it in items) else 1
 
     if args.subcmd == "run":

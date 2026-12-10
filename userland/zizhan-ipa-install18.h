@@ -77,6 +77,10 @@ static inline uint32_t zizhan_ipa_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+static inline uint64_t zizhan_ipa_be64(const uint8_t *p) {
+    return ((uint64_t)zizhan_ipa_be32(p) << 32) | (uint64_t)zizhan_ipa_be32(p + 4);
+}
+
 static inline void zizhan_ipa_put_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24);
     p[1] = (uint8_t)(v >> 16);
@@ -188,19 +192,26 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
     const uint32_t magic_be = zizhan_ipa_be32(buf);
     const uint32_t magic_le = zizhan_ipa_le32(buf);
 
-    if (magic_be == 0xcafebabeu) {
+    if (magic_be == 0xcafebabeu || magic_be == 0xcafebabfu) {
+        const int is_fat64 = (magic_be == 0xcafebabfu);
+        const size_t entry_sz = is_fat64 ? 32u : 20u;
         const uint32_t nfat = zizhan_ipa_be32(buf + 4u);
-        if (nfat == 0u || nfat > 16u || 8u + (size_t)nfat * 20u > len) return ZIZHAN_IPA_ERR_TRUNCATED;
+        if (nfat == 0u || nfat > 16u || 8u + (size_t)nfat * entry_sz > len) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
         int found = 0;
         for (uint32_t i = 0; i < nfat; ++i) {
-            const uint8_t *fa = buf + 8u + (size_t)i * 20u;
+            const uint8_t *fa = buf + 8u + (size_t)i * entry_sz;
             const uint32_t cputype = zizhan_ipa_be32(fa);
-            const uint32_t foff    = zizhan_ipa_be32(fa + 8u);
-            const uint32_t fsize   = zizhan_ipa_be32(fa + 12u);
+            const uint64_t foff  = is_fat64 ? zizhan_ipa_be64(fa + 8u)  : (uint64_t)zizhan_ipa_be32(fa + 8u);
+            const uint64_t fsize = is_fat64 ? zizhan_ipa_be64(fa + 16u) : (uint64_t)zizhan_ipa_be32(fa + 12u);
             if (cputype == 0x0100000cu) { /* CPU_TYPE_ARM64 */
-                if (fsize < 32u || (uint64_t)foff + (uint64_t)fsize > len) return ZIZHAN_IPA_ERR_TRUNCATED;
-                slice_off = foff;
-                slice_len = fsize;
+                if (fsize < 32ull || foff > (uint64_t)len || fsize > (uint64_t)len - foff ||
+                    foff > 0xffffffffull || fsize > 0xffffffffull) {
+                    return ZIZHAN_IPA_ERR_TRUNCATED;
+                }
+                slice_off = (uint32_t)foff;
+                slice_len = (uint32_t)fsize;
                 found = 1;
                 break;
             }
@@ -1018,6 +1029,30 @@ static inline int zizhan_ipa_upload_name_safe(const char *safe_name) {
         }
     }
     return 1;
+}
+
+/* DU-189: Disk headroom precheck for :8088 upload & install (requires payload + 256 MiB reserve). */
+#define ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES (256ull << 20)
+
+static inline int zizhan_ipa_disk_headroom_ok(uint64_t free_bytes, uint64_t payload_bytes) {
+    if (payload_bytes > UINT64_MAX - ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES) {
+        return 0;
+    }
+    return (free_bytes >= payload_bytes + ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES) ? 1 : 0;
+}
+
+/* DU-189: Canonical :8088 JSON error codes mapped from HTTP status. */
+static inline const char *zizhan_ipa_http_err_code(int http_status) {
+    switch (http_status) {
+        case 400: return "ERR_BAD_REQUEST";
+        case 404: return "ERR_NOT_FOUND";
+        case 405: return "ERR_METHOD_NOT_ALLOWED";
+        case 409: return "ERR_BUSY_INSTALL_IN_PROGRESS";
+        case 411: return "ERR_LENGTH_REQUIRED";
+        case 413: return "ERR_PAYLOAD_TOO_LARGE";
+        case 507: return "ERR_INSUFFICIENT_STORAGE";
+        default:  return "ERR_INSTALL_FAILED";
+    }
 }
 
 #ifdef __cplusplus

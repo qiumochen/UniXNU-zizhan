@@ -49,6 +49,7 @@ def build_macho_arm64(
     armv7_32bit: bool = False,
     dylibs: list[str] | None = None,
     entitlements: dict[str, object] | None = None,
+    cd_ident: str | None = None,
 ) -> bytes:
     """Synthesize a minimal Mach-O binary for IPA static & runtime compatibility testing."""
     if armv7_32bit:
@@ -90,9 +91,14 @@ def build_macho_arm64(
     cs_blob = b""
     cs_off = 0x1800
     if signed_page_shift is not None:
-        cd = bytearray(44)
+        ident_b = (cd_ident.encode("utf-8") + b"\x00") if cd_ident else b""
+        cd = bytearray(44 + len(ident_b))
         struct.pack_into(">II", cd, 0, 0xFADE0C02, len(cd))
+        if ident_b:
+            struct.pack_into(">I", cd, 20, 44)
+            cd[44 : 44 + len(ident_b)] = ident_b
         cd[36] = signed_page_shift
+        cd[39] = signed_page_shift
         blobs: list[tuple[int, bytes]] = [(0, bytes(cd))]
         if entitlements:
             ent_xml = plistlib.dumps(entitlements, fmt=plistlib.FMT_XML)
@@ -511,6 +517,80 @@ class IpaCompatHostTests(unittest.TestCase):
         )
         cands = mod.parse_arp_oui_candidates(sample_arp)
         self.assertEqual(cands, ["10.0.0.25", "10.0.0.21"])
+
+    def test_du187_graded_preflight_flutter_priv_injected_cd_ident(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+
+            # 1. Pure native A-grade IPA
+            write_synthetic_ipa(ipa_dir / "01-native.ipa", app_name="NativeApp", bundle_id="com.example.native")
+
+            # 2. High-risk C-grade IPA: Flutter.framework + unweakened libzds.dylib
+            flut_bin = build_macho_arm64(
+                dylibs=[
+                    "@rpath/Flutter.framework/Flutter",
+                    "@executable_path/Frameworks/libzds.dylib",
+                ],
+                cd_ident="com.example.flut",
+            )
+            write_synthetic_ipa(
+                ipa_dir / "02-flutter.ipa",
+                app_name="FlutApp",
+                bundle_id="com.example.flut",
+                main_bin=flut_bin,
+                extra_entries=[("Payload/FlutApp.app/Frameworks/Flutter.framework/Info.plist", b"{}", None)],
+            )
+
+            # 3. Warning B-grade IPA: private entitlement + .appex cd_ident mismatch
+            priv_main = build_macho_arm64(
+                entitlements={"application-identifier": "TEAM.com.example.priv", "com.apple.private.tcc.allow": ["kTCCServiceCamera"]},
+                cd_ident="com.example.priv",
+            )
+            ext_info = plistlib.dumps(
+                {"CFBundleIdentifier": "com.example.priv.widget", "CFBundleExecutable": "WidgetExt"},
+                fmt=plistlib.FMT_BINARY,
+            )
+            ext_bin = build_macho_arm64(cd_ident="wrong.stale.widget.id")
+            write_synthetic_ipa(
+                ipa_dir / "03-priv-ext.ipa",
+                app_name="PrivApp",
+                bundle_id="com.example.priv",
+                main_bin=priv_main,
+                extra_entries=[
+                    ("Payload/PrivApp.app/PlugIns/WidgetExt.appex/Info.plist", ext_info, None),
+                    ("Payload/PrivApp.app/PlugIns/WidgetExt.appex/WidgetExt", ext_bin, None),
+                ],
+            )
+
+            out_json = work_dir / "pf.json"
+            r = self._run_compat(["preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir), "--out", str(out_json), "--report-zh"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("IPA 静态兼容性分级预检报告", r.stdout)
+            self.assertIn("A 级", r.stdout)
+            self.assertIn("B 级", r.stdout)
+            self.assertIn("C 级", r.stdout)
+
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            by_name = {it["ipa_name"]: it for it in doc["items"]}
+            self.assertEqual(by_name["01-native.ipa"]["compat_grade"], "A_NATIVE_READY")
+            self.assertFalse(by_name["01-native.ipa"]["flutter_impeller"])
+
+            fl = by_name["02-flutter.ipa"]
+            self.assertEqual(fl["compat_grade"], "C_HIGH_RISK")
+            self.assertTrue(fl["flutter_impeller"])
+            self.assertIn("WARN_FLUTTER_IMPELLER", fl["warnings"])
+            self.assertIn("libzds.dylib", fl["unweakened_injected_dylibs"])
+            self.assertIn("WARN_UNWEAKENED_INJECTED_DYLIB:libzds.dylib", fl["warnings"])
+
+            pr = by_name["03-priv-ext.ipa"]
+            self.assertEqual(pr["compat_grade"], "B_READY_WITH_WARNINGS")
+            self.assertIn("com.apple.private.tcc.allow", pr["private_entitlements"])
+            self.assertEqual(len(pr["cd_ident_mismatches"]), 1)
+            self.assertEqual(pr["cd_ident_mismatches"][0]["cd_ident"], "wrong.stale.widget.id")
+            self.assertEqual(pr["cd_ident_mismatches"][0]["bundle_id"], "com.example.priv.widget")
 
 
 if __name__ == "__main__":

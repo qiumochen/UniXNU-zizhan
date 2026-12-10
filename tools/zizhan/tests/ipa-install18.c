@@ -407,6 +407,90 @@ static void test_http8088_content_length_and_part_guards(void) {
     assert(zizhan_ipa_upload_name_safe("a..b.ipa") == 0);
     assert(zizhan_ipa_upload_name_safe("dir/a.ipa") == 0);
     assert(zizhan_ipa_upload_name_safe("") == 0);
+
+    /* DU-189: Disk headroom & canonical JSON error code mapping */
+    assert(zizhan_ipa_disk_headroom_ok(1ull << 30, 100ull << 20) == 1);
+    assert(zizhan_ipa_disk_headroom_ok(ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES + 1024ull, 1024ull) == 1);
+    assert(zizhan_ipa_disk_headroom_ok(ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES + 1023ull, 1024ull) == 0);
+    assert(zizhan_ipa_disk_headroom_ok(UINT64_MAX, UINT64_MAX) == 0); /* overflow guard */
+    assert(strcmp(zizhan_ipa_http_err_code(400), "ERR_BAD_REQUEST") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(404), "ERR_NOT_FOUND") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(409), "ERR_BUSY_INSTALL_IN_PROGRESS") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(411), "ERR_LENGTH_REQUIRED") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(413), "ERR_PAYLOAD_TOO_LARGE") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(507), "ERR_INSUFFICIENT_STORAGE") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(500), "ERR_INSTALL_FAILED") == 0);
+}
+
+static void test_fat64_and_multi_plugin_der_xml_fuzz(void) {
+    /* DU-188: Verify 64-bit FAT_MAGIC_64 (0xcafebabf) slice extraction, overflow rejection,
+     * and multi-extension (PlugIns appex) independent DER + XML entitlements preservation. */
+    const size_t base_len = 0x4200u;
+    const size_t cap = base_len + 16384u;
+    uint8_t *ext_bins[3];
+    const char *ext_ids[3] = {
+        "com.example.host.widget",
+        "com.example.host.share",
+        "com.example.host.notif",
+    };
+    static const uint8_t kDerTemplates[3][14] = {
+        { 0x30u, 0x0cu, 0x0cu, 0x0au, 'w','i','d','g','e','t','_','d','e','r' },
+        { 0x30u, 0x0cu, 0x0cu, 0x0au, 's','h','a','r','e','_','_','d','e','r' },
+        { 0x30u, 0x0cu, 0x0cu, 0x0au, 'n','o','t','i','f','_','_','d','e','r' },
+    };
+
+    for (unsigned idx = 0u; idx < 3u; ++idx) {
+        ext_bins[idx] = (uint8_t *)calloc(1u, cap);
+        assert(ext_bins[idx] != NULL);
+        build_synthetic_macho64(ext_bins[idx], base_len, 1, 0u);
+        char xml[256];
+        snprintf(xml, sizeof(xml),
+                 "<?xml version=\"1.0\"?><plist><dict><key>application-identifier</key>"
+                 "<string>TEAM.%s</string></dict></plist>", ext_ids[idx]);
+        size_t slen = 0u;
+        assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+            ext_bins[idx], base_len, cap, ext_ids[idx],
+            (const uint8_t *)xml, strlen(xml),
+            kDerTemplates[idx], sizeof(kDerTemplates[idx]), &slen) == ZIZHAN_IPA_OK);
+
+        /* Wrap slice inside a FAT_MAGIC_64 (0xcafebabf) universal binary (x86_64 + arm64) */
+        const size_t fat_off = 0x1000u;
+        const size_t fat_len = fat_off + slen;
+        uint8_t *fat64 = (uint8_t *)calloc(1u, fat_len);
+        assert(fat64 != NULL);
+        zizhan_ipa_put_be32(fat64 + 0u, 0xcafebabfu);
+        zizhan_ipa_put_be32(fat64 + 4u, 2u);
+        /* arch 0: x86_64 (32 bytes) */
+        zizhan_ipa_put_be32(fat64 + 8u, 0x01000007u);
+        zizhan_ipa_put_be32(fat64 + 16u, 0u);
+        zizhan_ipa_put_be32(fat64 + 20u, 0x200u);
+        zizhan_ipa_put_be32(fat64 + 24u, 0u);
+        zizhan_ipa_put_be32(fat64 + 28u, 64u);
+        /* arch 1: arm64 (32 bytes at offset +40) */
+        zizhan_ipa_put_be32(fat64 + 40u, 0x0100000cu);
+        zizhan_ipa_put_be32(fat64 + 48u, 0u);
+        zizhan_ipa_put_be32(fat64 + 52u, (uint32_t)fat_off);
+        zizhan_ipa_put_be32(fat64 + 56u, 0u);
+        zizhan_ipa_put_be32(fat64 + 60u, (uint32_t)slen);
+        memcpy(fat64 + fat_off, ext_bins[idx], slen);
+
+        ZizhanMachoReport frep;
+        assert(zizhan_macho_inspect(fat64, fat_len, &frep) == ZIZHAN_IPA_OK);
+        assert(frep.slice_offset == fat_off && frep.slice_size == slen);
+        assert(strcmp(frep.signing_id, ext_ids[idx]) == 0);
+        assert(frep.entitlements_len == strlen(xml));
+        assert(memcmp(fat64 + frep.entitlements_off, xml, strlen(xml)) == 0);
+        assert(frep.der_entitlements_len == sizeof(kDerTemplates[idx]));
+        assert(memcmp(fat64 + frep.der_entitlements_off, kDerTemplates[idx], sizeof(kDerTemplates[idx])) == 0);
+
+        /* Overflowing 64-bit FAT offset must return ZIZHAN_IPA_ERR_TRUNCATED cleanly */
+        zizhan_ipa_put_be32(fat64 + 48u, 0x00000001u); /* >4 GiB slice offset */
+        ZizhanMachoReport bad;
+        assert(zizhan_macho_inspect(fat64, fat_len, &bad) == ZIZHAN_IPA_ERR_TRUNCATED);
+
+        free(fat64);
+        free(ext_bins[idx]);
+    }
 }
 
 int main(void) {
@@ -418,6 +502,7 @@ int main(void) {
     test_ident_mismatch_forces_resign();
     test_zip_relpath_and_upload_sanitizers();
     test_http8088_content_length_and_part_guards();
+    test_fat64_and_multi_plugin_der_xml_fuzz();
     puts("PASS ipa-install18");
     return 0;
 }

@@ -203,3 +203,14 @@
   - **`DU-59`（`DONE`）**：经 `zctl.py install --force-upload` 实机直装 `PPSSPP-iOS-v2.0.ipa`（`MIInstallerClient bundle=org.ppsspp.ppsspp ok=1 page_bytes=4096`，验证 `cd_ident != bundle_id` 自动重签对齐生效），冷启触发 iPadOS 18「游戏模式 打开」横幅 + `SceneDelegate: Launching PPSSPP` + `PONG ADRENO slot 13` + `2048x1536 @2.0x`（同轮补齐 `Feather.ipa` 达 **19 款用户 App** 已装），0 崩溃。
   - **`DU-67`（`DONE`）**：原版 `Camera.app` 截屏验证 `MIX Fold 2 · 1x 主摄 · 已拍 3 张` 胶囊状态栏、`0.6x/1x/前置` 三摄切换按钮、`AF` 键、实点快门 3 连拍与缩略图点击 0 崩溃。
   - 另顺手复验 `ZIZHAN_COMPAT_LANFILE: ok=1 bytes=10485760 sha_ok=1 elapsed_ms=3906`（`21.5 Mbps`），并已在 `work/phase2-suite/` 重编最新 Phase 3 `ZizhanCompatSuite-16k.ipa`（`48,764 B`）待下一轮一次性闭环 `DU-60/63/64/65/68/70/71/77/79` 及完整 30 分钟 `DU-51`/`DU-43` 长稳压测。
+
+## 十三、Batch 10c 实机验证（`gpu-v12` + 新版 Phase 3 `ZizhanCompatSuite-16k.ipa`，+5 项闭环达 **69/83 `DONE` + 4 `PARKED`**）
+
+- **100% 静音实机（`out/phase3-v12-soak-1210`, `uptime=195 s`, `zc_tag=3389`, `Crashes: 0`, `WAIT_ANDROID: PASS` `73.02 s`）**：
+  - **`DU-63`（`DONE`）**：强传新版 Phase 3 `ZizhanCompatSuite-16k.ipa`（`48,764 B`）成功（`installed_user=20`），实机执行 `zizhancompat://fileops` 输出 **`ZIZHAN_COMPAT_FILEOPS: ok=1 mkdir=1 rename=1 zip_bytes=579 unzip_ok=1 del=1`** + 原生 `Files.app` 拉起渲染，0 崩溃。
+  - **`DU-79`（`DONE`）**：实机执行 `zizhancompat://clipboard` 输出 **`ZIZHAN_COMPAT_CLIPBOARD: ok=1 text_ok=1 text_len=12288 img_ok=1 img_w=64 img_h=64`**（12 KB 大文本 + 64×64 PNG 图像跨进程剪贴板读写全通），0 `pasted` 崩溃。
+  - **`DU-65`（`DONE`）**：Safari 完整渲染本地 HTML（`05a-du65-safari-html.png`）与原生 PDFKit PDF（`05b-du65-safari-pdf.png` 显示 `Zizhan DU-65 PDF OK`，服务端实收 `hits={'html': 2, 'pdf': 1}`），标签历史保持完好，0 崩溃。
+  - **`DU-68`（`DONE`）**：跨 SpringBoard、Safari HTML/PDF、Settings、Camera、SenPlayer、Notes、Bilibili 及外屏 `1080×2520` 全套布局截屏核验比例端正、无拉伸无撕裂黑边，0 崩溃。
+  - **`DU-70`（`DONE`）**：右上角精准拉出控制中心亮度滑块（`04a`/`04b`），`PongBacklight: DCS service ready, board-version=2 level=307 max=2047, readback PASS` + `suppressed post-wake burst 1442 -> 15`，`CoreBrightness`/`backboardd` 0 崩溃。
+  - **`DU-77`（冷重启前基线已捕获）**：实机输出 **`ZIZHAN_COMPAT_TCC: cam=3 loc=3 notif=1`**，正由紧接启动的 30 分钟长稳压测冷启首步核验跨重启一致性。
+  - **`DU-60`（捕获真实覆盖升级缺陷，`IN_PROGRESS`）**：实测 `MIInstallerClient`（`lsInstallType=1`）覆盖重装运行中的 `ZizhanCompatSuite` 返回 `ZIZHAN_COMPAT_UPGRADE: op=verify ok=0 doc_ok=0 pref_ok=1`（`NSUserDefaults` 保留但旧 `Documents` 沙盒路径失配），正排查 `MIInstallOptions` 覆盖保留修复。

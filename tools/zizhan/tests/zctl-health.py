@@ -273,6 +273,30 @@ class TestZctlHealth(unittest.TestCase):
             inst_srv.shutdown()
             inst_srv.server_close()
 
+    def test_physical_en_prefix_skips_virtual_tun_and_formats_legacy_mah(self) -> None:
+        zctl = _load_zctl()
+        sample_ifcfg = (
+            "lo0: flags=8049<UP,LOOPBACK>\n"
+            "\tinet 127.0.0.1 netmask 0xff000000\n"
+            "utun4: flags=8051<UP,POINTOPOINT>\n"
+            "\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xffff0000\n"
+            "en0: flags=8863<UP,BROADCAST,SMART>\n"
+            "\tinet 169.254.12.34 netmask 0xffff0000\n"
+            "\tinet 198.18.0.5 netmask 0xffff0000\n"
+            "\tinet 10.20.30.40 netmask 0xffffff00\n"
+            "en1: flags=8863<UP,BROADCAST,SMART>\n"
+            "\tinet 172.16.8.9 netmask 0xffffff00\n"
+        )
+        self.assertEqual(zctl._parse_physical_en_prefixes(sample_ifcfg), ["10.20.30.", "172.16.8."])
+
+        legacy_st = dict(_MockDebugdHandler.status_payload)
+        legacy_st["batt_soc_pct"] = 3372
+        legacy_st["batt_charging"] = 107
+        txt = zctl.format_status_human(legacy_st)
+        self.assertIn("3372 mAh", txt)
+        self.assertIn("samples=107", txt)
+        self.assertNotIn("3372%", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

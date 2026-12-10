@@ -398,6 +398,27 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertIsNotNone(doc["boot_milestones"]["managed_ram_mib"])
             self.assertEqual(doc["boot_milestones"]["cpus_online_observed"], 8)
 
+    def test_top_emitters_ranks_spam_sources(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-emitters-") as td:
+            td_p = Path(td)
+            p = td_p / "spam.txt"
+            j = td_p / "spam.json"
+            spam_lines = [
+                "com.apple.xpc.launchd|2026-12-10 12:00:00.000000 (system/com.apple.lskdd [99]) <Notice>: exited due to exit(92)",
+            ] * 15 + [
+                "2026-12-10 12:00:01.000 bili-universal[401:9001] [info] noisy app log line",
+            ] * 6
+            p.write_bytes(build_synthetic_klog(extra_lines=spam_lines))
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            emitters = doc["top_emitters"]
+            self.assertGreaterEqual(len(emitters), 2)
+            self.assertEqual(emitters[0]["source"], "launchd:com.apple.lskdd")
+            self.assertEqual(emitters[0]["lines"], 15)
+            sources = [e["source"] for e in emitters]
+            self.assertIn("nslog:bili-universal", sources)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -344,12 +344,38 @@ static void test_corrupt_sig_resign_preserves_cloudkit_entitlements(void) {
     assert(memcmp(bin + rep2.der_entitlements_off, kMockDer, sizeof(kMockDer)) == 0);
 }
 
+static void test_ident_mismatch_forces_resign(void) {
+    /* DU-59: GitHub Actions ad-hoc IPAs (e.g. PPSSPP) sign with cd_ident="PPSSPP" while
+     * Info.plist declares CFBundleIdentifier="org.ppsspp.ppsspp", which installd rejects. */
+    uint8_t bin[49152];
+    const size_t base_len = 0x4200u;
+    build_synthetic_macho64(bin, base_len, 1, 0u);
+    size_t signed_len = 0;
+    assert(zizhan_macho_sign_adhoc_4k(bin, base_len, sizeof(bin), "PPSSPP", &signed_len) == ZIZHAN_IPA_OK);
+
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bin, signed_len, &rep) == ZIZHAN_IPA_OK);
+    assert(zizhan_macho_code_sig_valid_sample(bin, signed_len, &rep) == 1);
+    assert(zizhan_ipa_ident_mismatch(&rep, "org.ppsspp.ppsspp") == 1);
+    assert(zizhan_ipa_ident_mismatch(&rep, "PPSSPP") == 0);
+    assert(zizhan_ipa_ident_mismatch(&rep, NULL) == 0);
+    assert(zizhan_ipa_ident_mismatch(&rep, "") == 0);
+
+    size_t resigned_len = 0;
+    assert(zizhan_macho_sign_adhoc_4k(bin, signed_len, sizeof(bin), "org.ppsspp.ppsspp", &resigned_len) == ZIZHAN_IPA_OK);
+    ZizhanMachoReport rep2;
+    assert(zizhan_macho_inspect(bin, resigned_len, &rep2) == ZIZHAN_IPA_OK);
+    assert(strcmp(rep2.signing_id, "org.ppsspp.ppsspp") == 0);
+    assert(zizhan_ipa_ident_mismatch(&rep2, "org.ppsspp.ppsspp") == 0);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
     test_adhoc_4k_sign_and_re_inspect();
     test_16k_pagesize_and_entitlements_inspect();
     test_corrupt_sig_resign_preserves_cloudkit_entitlements();
+    test_ident_mismatch_forces_resign();
     test_zip_relpath_and_upload_sanitizers();
     puts("PASS ipa-install18");
     return 0;

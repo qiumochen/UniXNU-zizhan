@@ -422,6 +422,17 @@ static inline int zizhan_macho_code_sig_valid_sample(const uint8_t *buf, size_t 
     return 1;
 }
 
+static inline int zizhan_ipa_ident_mismatch(const ZizhanMachoReport *rep,
+                                            const char *expected_bundle_id) {
+    if (!rep || !expected_bundle_id || !expected_bundle_id[0]) {
+        return 0;
+    }
+    if (!rep->has_code_sig || !rep->signing_id[0]) {
+        return 0;
+    }
+    return strcmp(rep->signing_id, expected_bundle_id) != 0 ? 1 : 0;
+}
+
 /* Compute exact SuperBlob byte bound needed to append an Ad-hoc 4 KiB SHA-256 signature
  * with embedded XML (slot 5) and optional DER (slot 7) entitlements. */
 static inline size_t zizhan_macho_adhoc_blob_bound_ex(size_t code_limit, const char *ident,

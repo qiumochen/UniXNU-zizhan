@@ -536,7 +536,8 @@ static int resign_thin_macho_file_streaming(NSString *binPath, const char *ident
     return ZIZHAN_IPA_OK;
 }
 
-static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, ZizhanMachoReport *repOut, NSString **errOut) {
+static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, BOOL requireIdentMatch,
+                                      ZizhanMachoReport *repOut, NSString **errOut) {
     struct stat lst;
     if (lstat([binPath fileSystemRepresentation], &lst) != 0 || !S_ISREG(lst.st_mode)) {
         if (errOut) {
@@ -595,7 +596,10 @@ static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, Ziz
         }
         return rc;
     }
+    const bool identMismatch = requireIdentMatch && bundleId.length &&
+        zizhan_ipa_ident_mismatch(&rep, [bundleId UTF8String]);
     const bool needResign = (!rep.has_code_sig) ||
+        identMismatch ||
         (!zizhan_macho_code_sig_valid_sample((const uint8_t *)data.bytes, data.length, &rep));
     if (needResign) {
         /* Preserve embedded XML (slot 5) AND DER (slot 7) entitlements (e.g. CloudKit
@@ -614,8 +618,9 @@ static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, Ziz
             savedDer = [NSData dataWithBytes:((const uint8_t *)data.bytes + rep.der_entitlements_off)
                                       length:rep.der_entitlements_len];
         }
-        const char *ident = rep.signing_id[0] ? rep.signing_id :
-                            (bundleId.length ? [bundleId UTF8String] : "com.zizhan.adhoc");
+        const char *ident = (identMismatch && bundleId.length) ? [bundleId UTF8String] :
+                            (rep.signing_id[0] ? rep.signing_id :
+                            (bundleId.length ? [bundleId UTF8String] : "com.zizhan.adhoc"));
         bool signedOk = false;
         if (rep.slice_offset == 0u) {
             /* Stream-sign thin arm64 binaries in-place (~5 MiB RAM even for 600 MiB apps). */
@@ -710,7 +715,7 @@ static BOOL sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbac
             }
             if ([sub hasSuffix:@".dylib"] && S_ISREG(st.st_mode)) {
                 NSString *subErr = nil;
-                int rc = inspect_or_sign_macho_file(p, fallbackBid, NULL, &subErr);
+                int rc = inspect_or_sign_macho_file(p, fallbackBid, NO, NULL, &subErr);
                 if (rc != ZIZHAN_IPA_OK) {
                     if (errOut) {
                         *errOut = [NSString stringWithFormat:@"嵌套动态库 %@ 校验失败：%@",
@@ -750,7 +755,9 @@ static BOOL sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbac
                             continue;
                         }
                         NSString *subErr = nil;
-                        int rc = inspect_or_sign_macho_file(fp, fbid, NULL, &subErr);
+                        const BOOL reqExtId = ([sub hasSuffix:@".appex"] || [sub hasSuffix:@".xpc"]) &&
+                            [finfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]];
+                        int rc = inspect_or_sign_macho_file(fp, fbid, reqExtId, NULL, &subErr);
                         if (isResourceBundle && rc == ZIZHAN_IPA_ERR_NOT_MACHO) {
                             /* Pure resource .bundle with non-Mach-O payload file: skip without chmod 0755 */
                             continue;
@@ -1464,7 +1471,7 @@ static BOOL launch_bundle_id(NSString *bid) {
     NSString *execPath = [appDir stringByAppendingPathComponent:execName];
     ZizhanMachoReport rep;
     memset(&rep, 0, sizeof(rep));
-    int mrc = inspect_or_sign_macho_file(execPath, bundleID, &rep, &errMsg);
+    int mrc = inspect_or_sign_macho_file(execPath, bundleID, YES, &rep, &errMsg);
     if (mrc != ZIZHAN_IPA_OK) {
         fprintf(stderr, "ZIZHAN_IPA_INSTALLER: REJECT ipa=%s bundle=%s rc=%d cryptid=%u reason=%s\n",
                 [ipaPath UTF8String], [bundleID UTF8String], mrc, rep.cryptid,

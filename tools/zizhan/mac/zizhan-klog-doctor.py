@@ -804,6 +804,59 @@ def _extract_redlines(
     }
 
 
+def _extract_top_emitters(lines: Sequence[str], top_n: int = 8) -> list[dict[str, Any]]:
+    """DU-75: Rank top klog emitters by byte share to surface ramoops spam sources."""
+    line_cnt: dict[str, int] = {}
+    byte_cnt: dict[str, int] = {}
+    total_bytes = 0
+    launchd_re = re.compile(r"com\.apple\.xpc\.launchd\|[^\r\n]*?\(([^)\[]+)")
+    nslog_re = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+\s+([^\s\[:]+)\[")
+    for ln in lines:
+        sz = len(ln) + 1
+        total_bytes += sz
+        if "com.apple.lskdd" in ln:
+            key = "launchd:com.apple.lskdd"
+        elif "com.apple.wifip2pd" in ln:
+            key = "launchd:com.apple.wifip2pd"
+        elif "com.apple.spaceattributiond" in ln:
+            key = "launchd:com.apple.spaceattributiond"
+        elif "MessagesBlastDoorService" in ln:
+            key = "launchd:MessagesBlastDoorService"
+        elif "WiFiUsageApplicationSession" in ln:
+            key = "wifid:WiFiUsageApplicationSession"
+        elif "native-metal: no device answer" in ln:
+            key = "Turnip:native-metal"
+        elif "PongWifi" in ln:
+            key = "kernel:PongWifi"
+        elif "ZIZHAN_SLPI:" in ln:
+            key = "kernel:ZIZHAN_SLPI"
+        elif "PONG GPU DCVS:" in ln:
+            key = "kernel:PONG_GPU_DCVS"
+        elif "PONG GPU BO:" in ln:
+            key = "kernel:PONG_GPU_BO"
+        elif "com.apple.xpc.launchd|" in ln:
+            m = launchd_re.search(ln)
+            key = "launchd:" + (m.group(1).strip() if m else "other")
+        else:
+            nm = nslog_re.match(ln)
+            if nm:
+                key = "nslog:" + nm.group(1)
+            else:
+                key = ln.split(":", 1)[0].strip()[:36] or "blank"
+        line_cnt[key] = line_cnt.get(key, 0) + 1
+        byte_cnt[key] = byte_cnt.get(key, 0) + sz
+    ranked = sorted(byte_cnt.items(), key=lambda kv: kv[1], reverse=True)[:top_n]
+    return [
+        {
+            "source": k,
+            "bytes": b,
+            "lines": line_cnt[k],
+            "pct": round(100.0 * b / total_bytes, 1) if total_bytes > 0 else 0.0,
+        }
+        for k, b in ranked
+    ]
+
+
 def _detect_clock_jump_s(lines: list[str]) -> int | None:
     """Detect the largest wall-clock step observed in launchd timestamps (seconds)."""
     ts_re = re.compile(r"com\.apple\.xpc\.launchd\|(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+")
@@ -926,6 +979,7 @@ def analyze_klog(
         "sleep": sleep,
         "vpu": vpu,
         "redlines": redlines,
+        "top_emitters": _extract_top_emitters(cur_lines),
     }
 
 

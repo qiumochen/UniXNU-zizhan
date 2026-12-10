@@ -994,6 +994,111 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
         });
         return;
     }
+    if ([host isEqualToString:@"fileops"]) {
+        /* DU-63: Local folder create -> write -> rename -> zlib compress/decompress -> delete */
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+            NSString *dir = [docs stringByAppendingPathComponent:@"du63-folder"];
+            [fm removeItemAtPath:dir error:nil];
+            BOOL mkOk = [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSMutableData *payload = [NSMutableData dataWithLength:65536];
+            uint8_t *buf = (uint8_t *)payload.mutableBytes;
+            for (NSUInteger i = 0; i < payload.length; ++i) {
+                buf[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+            }
+            NSString *p1 = [dir stringByAppendingPathComponent:@"orig.bin"];
+            NSString *p2 = [dir stringByAppendingPathComponent:@"renamed.bin"];
+            NSString *pz = [dir stringByAppendingPathComponent:@"archive.zlib"];
+            BOOL wrOk = mkOk && [payload writeToFile:p1 atomically:YES];
+            BOOL rnOk = wrOk && [fm moveItemAtPath:p1 toPath:p2 error:nil];
+            NSData *comp = rnOk ? [payload compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil] : nil;
+            BOOL compWrOk = (comp && comp.length > 0 && [comp writeToFile:pz atomically:YES]);
+            NSData *compRd = compWrOk ? [NSData dataWithContentsOfFile:pz] : nil;
+            NSData *decomp = compRd ? [compRd decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil] : nil;
+            BOOL unzipOk = (decomp != nil && [decomp isEqualToData:payload]);
+            BOOL delOk = [fm removeItemAtPath:dir error:nil] && ![fm fileExistsAtPath:dir];
+            BOOL allOk = (mkOk && wrOk && rnOk && compWrOk && unzipOk && delOk);
+            fprintf(stderr, "ZIZHAN_COMPAT_FILEOPS: ok=%d mkdir=%d rename=%d zip_bytes=%lu unzip_ok=%d del=%d\n",
+                    (int)allOk, (int)mkOk, (int)rnOk, (unsigned long)(comp ? comp.length : 0),
+                    (int)unzipOk, (int)delOk);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"clipboard"]) {
+        /* DU-79: Large text (16 KB) + PNG image UIPasteboard roundtrip */
+        NSMutableString *big = [NSMutableString stringWithCapacity:16384];
+        for (int i = 0; i < 512; ++i) {
+            [big appendFormat:@"ZizhanPaste#%03d_中文剪贴板测试|", i];
+        }
+        UIPasteboard *pb = [UIPasteboard generalPasteboard];
+        pb.string = big;
+        NSString *gotStr = pb.string ?: @"";
+        BOOL textOk = [gotStr isEqualToString:big];
+
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(64, 64), YES, 1.0);
+        [[UIColor colorWithRed:0.15 green:0.55 blue:0.85 alpha:1.0] setFill];
+        UIRectFill(CGRectMake(0, 0, 64, 64));
+        UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        pb.image = img;
+        UIImage *gotImg = pb.image;
+        int iw = gotImg ? (int)gotImg.size.width : 0;
+        int ih = gotImg ? (int)gotImg.size.height : 0;
+        BOOL imgOk = (iw == 64 && ih == 64);
+        /* Restore big text so subsequent Notes paste sees text */
+        pb.string = big;
+        fprintf(stderr, "ZIZHAN_COMPAT_CLIPBOARD: ok=%d text_ok=%d text_len=%lu img_ok=%d img_w=%d img_h=%d\n",
+                (int)(textOk && imgOk), (int)textOk, (unsigned long)gotStr.length,
+                (int)imgOk, iw, ih);
+        fflush(stderr);
+        return;
+    }
+    if ([host isEqualToString:@"upgrade"]) {
+        /* DU-60: Overwrite upgrade sandbox preservation (Documents + Library/Preferences) */
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        NSString *op = @"verify";
+        NSString *tok = @"du60_default";
+        for (NSURLQueryItem *qi in comps.queryItems) {
+            if ([qi.name isEqualToString:@"op"] && qi.value.length) {
+                op = qi.value;
+            } else if ([qi.name isEqualToString:@"tok"] && qi.value.length) {
+                tok = qi.value;
+            }
+        }
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+        [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *spath = [docs stringByAppendingPathComponent:@"du60-upgrade-sentinel.txt"];
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        if ([op isEqualToString:@"write"]) {
+            BOOL wr = [tok writeToFile:spath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [ud setObject:tok forKey:@"du60_sentinel"];
+            BOOL syn = [ud synchronize];
+            fprintf(stderr, "ZIZHAN_COMPAT_UPGRADE: op=write ok=%d doc=%d pref=%d tok=%s\n",
+                    (int)(wr && syn), (int)wr, (int)syn, tok.UTF8String);
+        } else {
+            NSString *gotDoc = [NSString stringWithContentsOfFile:spath encoding:NSUTF8StringEncoding error:nil] ?: @"";
+            NSString *gotPref = [ud stringForKey:@"du60_sentinel"] ?: @"";
+            BOOL docOk = [gotDoc isEqualToString:tok];
+            BOOL prefOk = [gotPref isEqualToString:tok];
+            fprintf(stderr, "ZIZHAN_COMPAT_UPGRADE: op=verify ok=%d doc_ok=%d pref_ok=%d tok=%s\n",
+                    (int)(docOk && prefOk), (int)docOk, (int)prefOk, tok.UTF8String);
+        }
+        fflush(stderr);
+        return;
+    }
+    if ([host isEqualToString:@"tcccheck"]) {
+        /* DU-77: TCC authorization persistence check across reboots */
+        AVAuthorizationStatus camSt = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+        CLAuthorizationStatus locSt = [[[CLLocationManager alloc] init] authorizationStatus];
+        [[UNUserNotificationCenter currentNotificationCenter] getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+            fprintf(stderr, "ZIZHAN_COMPAT_TCC: cam=%ld loc=%d notif=%ld\n",
+                    (long)camSt, (int)locSt, (long)settings.authorizationStatus);
+            fflush(stderr);
+        }];
+        return;
+    }
     if ([host isEqualToString:@"camera"]) {
         if ([path containsString:@"sweep"]) {
             [self runAutoCameraSweep];

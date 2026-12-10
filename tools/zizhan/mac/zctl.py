@@ -7,6 +7,7 @@ local 256-bit bearer token in `$ZIZHAN_SRC/work/.zizhan-dbg-token` (never commit
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from datetime import datetime
 import importlib.util
 import ipaddress
@@ -14,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -52,18 +54,110 @@ def _discover_arp_oui_rfc1918() -> list[str]:
     return cands
 
 
-def discover_host(src: Path) -> str:
+def _parse_physical_en_prefixes(ifconfig_text: str) -> list[str]:
+    """Extract /24 prefixes from physical en* IPv4 interfaces, excluding loopback/link-local/Surge 198.18."""
+    prefixes: list[str] = []
+    cur = None
+    for line in ifconfig_text.splitlines():
+        m = re.match(r"^([a-z0-9]+):", line)
+        if m:
+            cur = m.group(1)
+            continue
+        if cur and cur.startswith("en"):
+            im = re.search(r"\binet (\d+\.\d+\.\d+\.\d+)\b", line)
+            if not im:
+                continue
+            ip = im.group(1)
+            if ip.startswith(("127.", "169.254.", "198.18.", "198.19.")):
+                continue
+            try:
+                addr = ipaddress.IPv4Address(ip)
+            except ValueError:
+                continue
+            if addr.is_private:
+                pfx = ".".join(ip.split(".")[:3]) + "."
+                if pfx not in prefixes:
+                    prefixes.append(pfx)
+    return prefixes
+
+
+def _probe_debugd_live(ip: str, port: int = 8089, token: str = "") -> bool:
+    s = socket.socket()
+    s.settimeout(0.25)
+    try:
+        if s.connect_ex((ip, port)) != 0:
+            return False
+    except OSError:
+        return False
+    finally:
+        s.close()
+    if not token:
+        return True
+    try:
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            f"http://{ip}:{port}/api/status",
+            headers={"Authorization": f"Bearer {token}", "Connection": "close"},
+            method="GET",
+        )
+        with op.open(req, timeout=2.0) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _save_host_caches(src: Path, ip: str) -> None:
+    for rel in ("work/.zizhan-debugd-host", "work/.zizhan-dbg-host"):
+        p = src / rel
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(ip + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def discover_host(src: Path, port: int = 8089) -> str:
     env_host = os.environ.get("ZIZHAN_HOST", "").strip()
     if env_host:
         return env_host
-    arp_cands = _discover_arp_oui_rfc1918()
-    if arp_cands:
-        return arp_cands[0]
-    cache_file = src / "work/.zizhan-dbg-host"
-    if cache_file.is_file():
-        cached = cache_file.read_text(errors="ignore").strip()
-        if cached and not cached.startswith(("127.", "localhost", "::1")):
-            return cached
+    tok = os.environ.get("ZIZHAN_DBG_TOKEN", "").strip()
+    if not tok:
+        tok_file = src / "work/.zizhan-dbg-token"
+        if tok_file.is_file():
+            tok = tok_file.read_text(errors="ignore").strip()
+
+    fast_cands: list[str] = []
+    for rel in ("work/.zizhan-debugd-host", "work/.zizhan-dbg-host"):
+        cf = src / rel
+        if cf.is_file():
+            cached = cf.read_text(errors="ignore").strip()
+            if cached and not cached.startswith(("127.", "localhost", "::1", "198.18.", "198.19.")):
+                if cached not in fast_cands:
+                    fast_cands.append(cached)
+    for ip in _discover_arp_oui_rfc1918():
+        if not ip.startswith(("198.18.", "198.19.")) and ip not in fast_cands:
+            fast_cands.append(ip)
+
+    for ip in fast_cands:
+        if _probe_debugd_live(ip, port=port, token=tok):
+            _save_host_caches(src, ip)
+            return ip
+
+    # Fallback: bounded parallel /24 scan on physical en* interfaces (skips Surge TUN 198.18.x.x)
+    try:
+        ifcfg = subprocess.check_output(["/sbin/ifconfig"], text=True, timeout=3)
+    except Exception:
+        ifcfg = ""
+    for pfx in _parse_physical_en_prefixes(ifcfg):
+        ips = [f"{pfx}{i}" for i in range(1, 255) if f"{pfx}{i}" not in fast_cands]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=48) as ex:
+            for ip, ok in zip(ips, ex.map(lambda h: _probe_debugd_live(h, port=port, token=tok), ips)):
+                if ok:
+                    _save_host_caches(src, ip)
+                    return ip
+
+    if fast_cands:
+        return fast_cands[0]
     logs_dir = src / "logs"
     if logs_dir.is_dir():
         ip_re = re.compile(r"PongWifi: runtime\b.*?\bip=(\d+\.\d+\.\d+\.\d+)")
@@ -78,7 +172,7 @@ def discover_host(src: Path) -> str:
                 return matches[-1]
     raise SystemExit(
         "Cannot determine phone LAN IP; pass --host <ip> or set ZIZHAN_HOST=<ip> "
-        f"(or write {cache_file})"
+        f"(or write {src / 'work/.zizhan-dbg-host'})"
     )
 
 
@@ -192,11 +286,17 @@ def format_status_human(st: dict[str, object]) -> str:
     hot_s = {0: "stock(/pong/libpong-ui18.dylib)", 1: "confirmed(hot-ui)", 2: "trial(5s-pending)"}.get(
         hot_v, str(hot_v)
     )
+    soc_raw = st.get("batt_soc_pct")
+    chg_raw = st.get("batt_charging")
+    if isinstance(soc_raw, int) and soc_raw > 100:
+        batt_str = f"{soc_raw} mAh  {st.get('batt_mv')} mV  {st.get('batt_ma')} mA  samples={chg_raw}"
+    else:
+        batt_str = f"{soc_raw}%  {st.get('batt_mv')} mV  {st.get('batt_ma')} mA  charging={chg_raw}"
     return "\n".join(
         [
             f"Uptime:        {up_s}s  (klog={st.get('klog_total_bytes')} B, pmsg={st.get('pmsg_bytes')} B)",
             f"Watchdog:      rem={st.get('autoreset_rem_s')}s  pings={st.get('autoreset_pings')}",
-            f"Battery:       {st.get('batt_soc_pct')}%  {st.get('batt_mv')} mV  {st.get('batt_ma')} mA  charging={st.get('batt_charging')}",
+            f"Battery:       {batt_str}",
             f"Panels:        lid={lid_s} (hall={ovr_s})  outer={view_s} ({st.get('outer_w')}x{st.get('outer_h')})  "
             f"inner_pwr={st.get('inner_display_pwr')} zc_tag={st.get('zc_flipped_tag')} ({st.get('inner_w')}x{st.get('inner_h')})",
             f"Thermal:       cpu={st.get('cpu_thermal_lvl')}  gpu={st.get('gpu_thermal_lvl')}  user_present={st.get('user_present')}",

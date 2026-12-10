@@ -186,12 +186,12 @@ class TestZctlHealth(unittest.TestCase):
                 self.send_response(404)
                 self.end_headers()
 
-            def do_POST(self) -> None:
+            def do_PUT(self) -> None:
                 clen = int(self.headers.get("Content-Length", "0"))
                 if clen > 0:
                     _ = self.rfile.read(clen)
-                if self.path == "/upload":
-                    fname = self.headers.get("X-Filename", "")
+                if self.path.startswith("/upload?name="):
+                    fname = self.path.split("name=", 1)[1]
                     state["uploaded"].append(fname)
                     if fname and fname not in state["queued"]:
                         state["queued"].append(fname)
@@ -202,6 +202,13 @@ class TestZctlHealth(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(raw)
                     return
+                self.send_response(405)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen > 0:
+                    _ = self.rfile.read(clen)
                 if self.path.startswith("/install?name="):
                     fname = self.path.split("name=", 1)[1]
                     state["installed"].append(fname)

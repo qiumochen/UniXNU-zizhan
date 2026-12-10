@@ -654,73 +654,96 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
         return;
     }
     if ([host isEqualToString:@"record"]) {
-        /* DU-35: 720p H.264 MP4 recording via AVAssetWriter -> verify playable tracks + PHPhotoLibrary save. */
+        /* DU-35: 720p video recording via AVAssetWriter (tries H.264 MP4 first, falls back to
+         * Motion JPEG MOV when hardware H.264 VPU encoder is unavailable) -> verify tracks + PHPhotoLibrary save. */
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-            NSString *mp4Path = [docDir stringByAppendingPathComponent:@"zizhan-du35-rec.mp4"];
-            [[NSFileManager defaultManager] removeItemAtPath:mp4Path error:nil];
-            NSURL *outURL = [NSURL fileURLWithPath:mp4Path];
-            NSError *werr = nil;
-            AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:outURL fileType:AVFileTypeMPEG4 error:&werr];
-            NSDictionary *vSettings = @{
-                AVVideoCodecKey: AVVideoCodecTypeH264,
-                AVVideoWidthKey: @960,
-                AVVideoHeightKey: @720,
-            };
-            AVAssetWriterInput *vin = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vSettings];
-            vin.expectsMediaDataInRealTime = NO;
-            NSDictionary *pbAttrs = @{
-                (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-                (id)kCVPixelBufferWidthKey: @960,
-                (id)kCVPixelBufferHeightKey: @720,
-            };
-            AVAssetWriterInputPixelBufferAdaptor *adaptor =
-                [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:vin
-                                                                                 sourcePixelBufferAttributes:pbAttrs];
+            NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+            [[NSFileManager defaultManager] createDirectoryAtPath:docDir withIntermediateDirectories:YES attributes:nil error:nil];
             BOOL ok = NO;
             int framesWritten = 0;
-            if (writer && vin && [writer canAddInput:vin]) {
-                [writer addInput:vin];
-                if ([writer startWriting]) {
-                    [writer startSessionAtSourceTime:kCMTimeZero];
-                    for (int f = 0; f < 30; ++f) {
-                        while (!vin.isReadyForMoreMediaData) {
-                            usleep(5000);
-                        }
-                        CVPixelBufferRef pb = NULL;
-                        CVReturn cr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb);
-                        if (cr == kCVReturnSuccess && pb) {
-                            CVPixelBufferLockBaseAddress(pb, 0);
-                            uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
-                            size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-                            for (int y = 0; y < 720; ++y) {
-                                uint8_t *row = base + (size_t)y * bpr;
-                                uint8_t g = (uint8_t)((y + f * 8) & 255);
-                                for (int x = 0; x < 960; ++x) {
-                                    row[x * 4 + 0] = (uint8_t)((x + f * 6) & 255);
-                                    row[x * 4 + 1] = g;
-                                    row[x * 4 + 2] = (uint8_t)(200 - (g >> 1));
-                                    row[x * 4 + 3] = 255;
+            NSString *usedCodec = @"h264";
+            NSString *outPath = [docDir stringByAppendingPathComponent:@"zizhan-du35-rec.mp4"];
+            NSURL *outURL = [NSURL fileURLWithPath:outPath];
+            NSError *lastErr = nil;
+
+            NSArray<NSDictionary *> *attempts = @[
+                @{@"codec": AVVideoCodecTypeH264, @"ftype": AVFileTypeMPEG4, @"ext": @"mp4", @"name": @"h264"},
+                @{@"codec": AVVideoCodecTypeJPEG, @"ftype": AVFileTypeQuickTimeMovie, @"ext": @"mov", @"name": @"mjpeg"},
+            ];
+            for (NSDictionary *att in attempts) {
+                usedCodec = att[@"name"];
+                outPath = [docDir stringByAppendingPathComponent:[NSString stringWithFormat:@"zizhan-du35-rec.%@", att[@"ext"]]];
+                [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+                outURL = [NSURL fileURLWithPath:outPath];
+                NSError *werr = nil;
+                AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:outURL fileType:att[@"ftype"] error:&werr];
+                NSDictionary *vSettings = @{
+                    AVVideoCodecKey: att[@"codec"],
+                    AVVideoWidthKey: @960,
+                    AVVideoHeightKey: @720,
+                };
+                AVAssetWriterInput *vin = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vSettings];
+                vin.expectsMediaDataInRealTime = NO;
+                NSDictionary *pbAttrs = @{
+                    (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                    (id)kCVPixelBufferWidthKey: @960,
+                    (id)kCVPixelBufferHeightKey: @720,
+                };
+                AVAssetWriterInputPixelBufferAdaptor *adaptor =
+                    [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:vin
+                                                                                     sourcePixelBufferAttributes:pbAttrs];
+                framesWritten = 0;
+                if (writer && vin && [writer canAddInput:vin]) {
+                    [writer addInput:vin];
+                    if ([writer startWriting]) {
+                        [writer startSessionAtSourceTime:kCMTimeZero];
+                        for (int f = 0; f < 30; ++f) {
+                            while (!vin.isReadyForMoreMediaData) {
+                                usleep(5000);
+                            }
+                            CVPixelBufferRef pb = NULL;
+                            CVReturn cr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb);
+                            if (cr == kCVReturnSuccess && pb) {
+                                CVPixelBufferLockBaseAddress(pb, 0);
+                                uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+                                size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+                                for (int y = 0; y < 720; ++y) {
+                                    uint8_t *row = base + (size_t)y * bpr;
+                                    uint8_t g = (uint8_t)((y + f * 8) & 255);
+                                    for (int x = 0; x < 960; ++x) {
+                                        row[x * 4 + 0] = (uint8_t)((x + f * 6) & 255);
+                                        row[x * 4 + 1] = g;
+                                        row[x * 4 + 2] = (uint8_t)(200 - (g >> 1));
+                                        row[x * 4 + 3] = 255;
+                                    }
                                 }
+                                CVPixelBufferUnlockBaseAddress(pb, 0);
+                                CMTime pts = CMTimeMake(f, 15);
+                                if ([adaptor appendPixelBuffer:pb withPresentationTime:pts]) {
+                                    ++framesWritten;
+                                }
+                                CVPixelBufferRelease(pb);
                             }
-                            CVPixelBufferUnlockBaseAddress(pb, 0);
-                            CMTime pts = CMTimeMake(f, 15);
-                            if ([adaptor appendPixelBuffer:pb withPresentationTime:pts]) {
-                                ++framesWritten;
-                            }
-                            CVPixelBufferRelease(pb);
                         }
+                        [vin markAsFinished];
+                        dispatch_semaphore_t fsem = dispatch_semaphore_create(0);
+                        [writer finishWritingWithCompletionHandler:^{
+                            dispatch_semaphore_signal(fsem);
+                        }];
+                        (void)dispatch_semaphore_wait(fsem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+                        ok = (writer.status == AVAssetWriterStatusCompleted && framesWritten >= 25);
+                        lastErr = writer.error;
+                    } else {
+                        lastErr = writer.error;
                     }
-                    [vin markAsFinished];
-                    dispatch_semaphore_t fsem = dispatch_semaphore_create(0);
-                    [writer finishWritingWithCompletionHandler:^{
-                        dispatch_semaphore_signal(fsem);
-                    }];
-                    (void)dispatch_semaphore_wait(fsem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-                    ok = (writer.status == AVAssetWriterStatusCompleted && framesWritten >= 25);
+                } else {
+                    lastErr = werr;
+                }
+                if (ok) {
+                    break;
                 }
             }
-            unsigned long long fsz = [[[NSFileManager defaultManager] attributesOfItemAtPath:mp4Path error:nil] fileSize];
+            unsigned long long fsz = [[[NSFileManager defaultManager] attributesOfItemAtPath:outPath error:nil] fileSize];
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:outURL options:nil];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -739,9 +762,9 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
                 }];
                 (void)dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
             }
-            fprintf(stderr, "ZIZHAN_COMPAT_VIDEO: ok=%d frames=%d bytes=%llu tracks=%lu dur=%.2f photos_ok=%d err=%s\n",
-                    (int)ok, framesWritten, fsz, (unsigned long)tracks, dur, (int)photosOk,
-                    writer.error ? writer.error.localizedDescription.UTF8String : "none");
+            fprintf(stderr, "ZIZHAN_COMPAT_VIDEO: ok=%d codec=%s frames=%d bytes=%llu tracks=%lu dur=%.2f photos_ok=%d err=%s\n",
+                    (int)ok, usedCodec.UTF8String, framesWritten, fsz, (unsigned long)tracks, dur, (int)photosOk,
+                    lastErr ? lastErr.localizedDescription.UTF8String : "none");
             fflush(stderr);
         });
         return;
@@ -940,12 +963,17 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 65 * NSEC_PER_SEC));
             [sess invalidateAndCancel];
 
-            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+            [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
             NSString *dstPath = [docs stringByAppendingPathComponent:@"du41-lanfile.bin"];
             BOOL writeOk = NO, readOk = NO, shaOk = NO;
             NSMutableString *gotHex = [NSMutableString stringWithCapacity:64];
             if (!dlErr && httpCode == 200 && dlData.length > 0 && dstPath.length > 0) {
-                writeOk = [dlData writeToFile:dstPath atomically:YES];
+                writeOk = [dlData writeToFile:dstPath atomically:NO];
+                if (!writeOk) {
+                    dstPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"du41-lanfile.bin"];
+                    writeOk = [dlData writeToFile:dstPath atomically:NO];
+                }
                 NSData *rb = writeOk ? [NSData dataWithContentsOfFile:dstPath] : nil;
                 if (rb && rb.length == dlData.length) {
                     readOk = YES;

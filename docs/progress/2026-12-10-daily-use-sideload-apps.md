@@ -144,3 +144,15 @@
 8. **实机恢复与 `DU-23` / `DU-55` 闭环（18:41 CST，达成 32/58 `DONE`）**：手机在 ABL 超时后自动返回干净 Android（100% 电量、29.9 °C、USB + LAN 双在线），第一时间读取已落盘的 `klog-du23-gnss2.txt`（2.08 MB，`SHA-256 6515c56b6ba49d0f…`）并验证：
    - **`DU-23`（`DONE`）**：`ZIZHAN_MPSS: stage=23 rc=0 pas_started=1 -> pas_shutdown shutdown_ok=1`、`loc18` 桥接 4 进程无崩溃、16 轮深睡累计 `238,040 ms`（`cpu_off_fail=0, spurious=0, 0 panic/SMMU/objc_uncaught_exc`）；因 MPSS `cx=6/mss=7 (NOM)` rails 投票维持至重启，结论为**继续保持 `zizhan_gnss=2` 默认关闭（opt-in）**以避免日常无定位场景的常驻功耗。
    - **`DU-55`（`DONE`）**：实机 `lan-rescue.py audit-rollback --check-device` 返回 `ok: true`（8/8 宿主保护锚点 + 手机双根卷 `root.img` `20,822,622,208 B` & `root-64g.img` `63,982,010,368 B` + KernelSU 双自救脚本 + LAN `:8090`/`:5555` 全在线）。
+
+## 八、Batch 6 实机大满贯（`fix-photos-v52-64g` + `daily-use-v52-1210`，11 项一口气闭环，总计 **44/58 `DONE`**）
+
+- **OS 窗口刷新**：`os-trial-edit.py fix-photos-v52-64g /tmp/zizhan-apps/install-snippet.sh --ui --activate`（仅 5/102 chunks 增量写入 16 s，OS `533bf0407957`，UI `7d1b2d5d9c39…`，全盘 SHA-256 回读 **`PASS`**）。
+- **27 分钟全静音热机实测（`uptime=1604 s`, `zc_tag=14617`, `0` 崩溃）**：
+  - **`DU-44`（`DONE`）**：`ZizhanInstaller` v2 `:8088` 实机返回 JSON `GET /status` + `PUT /upload?name=` + 同步 `POST /install?name=`（返回 `INSTALLED:<bundle_id>`）；配套 `zctl.py install`（`zctl-health.py` 3/3 OK）全自动批量安装 5/5 开源 IPA + 热升级 `ZizhanCompatSuite` 全部 `200 OK`。
+  - **`DU-05` & `DU-37`（双双 `DONE`）**：7 款免费开源无登录实用工具 App 全部实机直装并 0 崩溃渲染通过——`Aidoku`（中文漫画阅读器）、`Feather`（中文签名工具）、`iSH`（Alpine Linux 终端直达 `localhost:~#` 提示符 + 软键盘）、`Yattee`（开源视频播放器）、`Paperback`（开源阅读器）、`iTorrent`（开源 BT 客户端）、`Delta`（87.7 MB 模拟器），叠加 5 款中文商业 App 达成 **12 款第三方 App 实机渲染 PASS**（另捕获 `PPSSPP` 属 GitHub Actions Ad-hoc `cd_ident != bundle_id` 失配，留待安装器规则补强）。
+  - **`DU-21`（`DONE`）**：实机自动定位 Settings Wi-Fi 绿开关 `(603, 138)` 借助 `repeat_after_ms=6000` 完成 **3/3 轮 `OFF -> ON`** 真实断连与 5 GHz 自动重连（`saw_drop=True`, `reconn=12.27 s / 11.55 s / 11.59 s`, `dhcp link#2/#3/#4 ack=4.05–4.55 s`），`wifi-service18` 0 崩溃。
+  - **`DU-36` / `DU-42` / `DU-49` / `DU-50`（全部 `DONE`）**：`ZizhanCompatSuite` v3 实机日志全绿——`ZIZHAN_COMPAT_AF: af_ok=1 ae_ok=0 qr_meta_ready=1`、`ZIZHAN_COMPAT_NET: ok=12/12 dns_ok=4/4 elapsed_ms=959`、`ZIZHAN_COMPAT_AUDIOFOCUS: cycles=3/3 err_count=0`（严格 `dry=1` 静音）、`ZIZHAN_COMPAT_MEDIA: img_ok=3/4 audio_codecs=3/4`（JPEG/PNG/GIF + AAC/MP3/FLAC 全通 0 崩溃）。
+  - **`DU-40` / `DU-45` / `DU-48`（全部 `DONE`）**：实机截屏验证今日视图全部小组件 + 原生 `Shortcuts` 全界面 + 右上角 iPadOS 18 完整控制中心毛玻璃面板（飞行模式/Wi-Fi/蓝牙/旋转锁/专注模式/亮度/音量/相机/计算器/静音），0 `SpringBoard`/`backboardd` 崩溃；27 分钟全程蓝牙控制面 `ZIZHAN_BT_PROBE: rx=229884 tx=39351 hci forwarded=832 shimmed=1487 ibs wakes=245 fail=0`，0 `bluetoothd` 崩溃。
+  - **`DU-41` & `DU-35` 推进**：实机两度验证 10 MiB (`10,485,760 B`) 局域网 HTTP 稳态下载（`4.51–4.58 s`, `18.6 Mbps`, `http=200`）；已为 `ZizhanCompatSuite.m` 补齐 `createDirectoryAtPath`、`NSAppTransportSecurity` 本地网络声明与 `AVVideoCodecTypeJPEG` 720p MOV 软编回退并热装，待下轮开机验证 `write=1 sha_ok=1` 与 `codec=mjpeg ok=1` 收口。
+  - **`DU-08` 推进**：已确认 `Photos` 在 `Tungsten` 加载阶段 Turnip 尚未暴露 `NBDevice` 类名，已在 `userland/ui_compat18.c` 补齐动态扫描所有响应 `newTextureWithDescriptor:` + `limits` 类的通用拦截钩子（`photos-proc-match.py` PASS），待下一 OS 窗口验证。

@@ -378,13 +378,14 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
         rname = p.name
         uploaded = False
         if args.force_upload or rname not in queued:
+            uq = urllib.parse.urlencode({"name": rname})
             uc, ur = _installer_http(
                 cli.host,
                 args.installer_port,
-                "POST",
-                "/upload",
+                "PUT",
+                f"/upload?{uq}",
                 body=p.read_bytes(),
-                headers={"X-Filename": rname, "Content-Type": "application/octet-stream"},
+                headers={"Content-Type": "application/octet-stream"},
                 timeout=max(60.0, args.install_timeout),
             )
             if uc != 200:
@@ -393,28 +394,15 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
                 continue
             uploaded = True
         q = urllib.parse.urlencode({"name": rname})
-        ic, ir = _installer_http(cli.host, args.installer_port, "POST", f"/install?{q}", timeout=15.0)
-        if ic != 200:
-            results.append({"name": rname, "ok": False, "step": "install_start", "http": ic, "detail": ir[:160]})
-            all_ok = False
-            continue
-        deadline = time.monotonic() + args.install_timeout
-        last_status: dict[str, object] = {}
-        while time.monotonic() < deadline:
-            time.sleep(args.poll_interval)
-            sc, sb = _installer_http(cli.host, args.installer_port, "GET", "/status", timeout=8.0)
-            if sc == 200:
-                try:
-                    last_status = json.loads(sb)
-                except ValueError:
-                    pass
-                if last_status.get("installing") is False and last_status.get("last_install_name") == rname:
-                    break
-        ok = (
-            last_status.get("installing") is False
-            and last_status.get("last_install_name") == rname
-            and bool(last_status.get("last_install_ok", True))
+        ic, ir = _installer_http(
+            cli.host,
+            args.installer_port,
+            "POST",
+            f"/install?{q}",
+            timeout=max(60.0, args.install_timeout),
         )
+        ok = (ic == 200) and (ir.startswith("INSTALLED:") or '"ok":true' in ir.replace(" ", ""))
+        bundle_id = ir.split("INSTALLED:", 1)[1].strip() if "INSTALLED:" in ir else ""
         if not ok:
             all_ok = False
         results.append(
@@ -422,7 +410,9 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
                 "name": rname,
                 "uploaded": uploaded,
                 "ok": ok,
-                "status": last_status,
+                "http": ic,
+                "bundle_id": bundle_id,
+                "detail": ir[:200],
             }
         )
 

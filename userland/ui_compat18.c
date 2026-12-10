@@ -1844,9 +1844,59 @@ static CGImageRef photos_make_srgb_bgra8_cgimage(CGImageRef src)
     return out;
 }
 
+static void photos_patch_mtl_limits_if_needed(void)
+{
+    if(photos_mtl_limits_guard_installed) {
+        return;
+    }
+    SEL sLim=sel_registerName("limits");
+    SEL sTex=sel_registerName("newTextureWithDescriptor:");
+    /* Try known Turnip / Metal device class names first, then scan loaded classes
+     * for any concrete MTLDevice class responding to both newTextureWithDescriptor: and limits. */
+    static const char *const kDeviceNames[]={"NBDevice","NBMTLDevice","AGXDevice","_MTLDevice"};
+    Class mcls=Nil;
+    for(size_t i=0;i<sizeof(kDeviceNames)/sizeof(kDeviceNames[0]);++i) {
+        Class c=objc_lookUpClass(kDeviceNames[i]);
+        if(c && class_getInstanceMethod(c,sLim) && class_getInstanceMethod(c,sTex)) {
+            mcls=c;
+            break;
+        }
+    }
+    if(!mcls) {
+        unsigned int ncls=0;
+        Class *list=objc_copyClassList(&ncls);
+        if(list) {
+            for(unsigned int i=0;i<ncls;++i) {
+                Class c=list[i];
+                const char *cn=class_getName(c);
+                if(!cn || !strstr(cn,"Device")) {
+                    continue;
+                }
+                if(class_getInstanceMethod(c,sLim) && class_getInstanceMethod(c,sTex)) {
+                    mcls=c;
+                    break;
+                }
+            }
+            free(list);
+        }
+    }
+    if(!mcls) {
+        return;
+    }
+    Method mLim=class_getInstanceMethod(mcls,sLim);
+    if(mLim) {
+        photos_mtl_limits_original=(PhotosMtlLimitsFn)method_setImplementation(
+            mLim,(IMP)photos_mtl_device_limits);
+        photos_mtl_limits_guard_installed=true;
+        fprintf(stderr,"Pong UI18: Photos MTLDevice limits maxTex2D guard installed on %s\n",
+            class_getName(mcls));
+    }
+}
+
 static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef image,
     zizhan_float4 transform,float alpha,uint64_t options,id *error)
 {
+    photos_patch_mtl_limits_if_needed();
     if(!photos_metal_create_tex_original) {
         return nil;
     }
@@ -1891,18 +1941,7 @@ static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef i
 
 static void photos_metal_texture_guard_install(void)
 {
-    if(!photos_mtl_limits_guard_installed) {
-        Class mcls=objc_lookUpClass("NBDevice");
-        if(mcls) {
-            Method mLim=class_getInstanceMethod(mcls,sel_registerName("limits"));
-            if(mLim) {
-                photos_mtl_limits_original=(PhotosMtlLimitsFn)method_setImplementation(
-                    mLim,(IMP)photos_mtl_device_limits);
-                photos_mtl_limits_guard_installed=true;
-                fprintf(stderr,"Pong UI18: Photos NBDevice limits maxTex2D guard installed\n");
-            }
-        }
-    }
+    photos_patch_mtl_limits_if_needed();
     if(photos_metal_tex_guard_installed) {
         return;
     }

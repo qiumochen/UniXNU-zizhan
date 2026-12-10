@@ -34,6 +34,8 @@ def main() -> None:
         "transparentTexture",
         "nb_render_encoder_set_depth_clip_mode_noop",
         "zizhan-photos-mtl-limits18.h",
+        "zizhan_photos_patch_vk_mps_guard_default",
+        "zizhan_photos_vk_guard=0",
     ):
         assert needle in ui_src, f"missing Photos/Metal guard {needle!r} in ui_compat18.c"
     for needle in (
@@ -41,6 +43,8 @@ def main() -> None:
         "NativeBridgeMetalDevice",
         "ZIZHAN_MTL_LIM_OFF_TEX_W2D",
         "ZIZHAN_MTL_LIM_OFF_TEX_W3D",
+        "VKCImageAnalyzer",
+        "PUOneUpVisualImageAnalyzingController",
     ):
         assert needle in mtl_hdr, f"missing {needle!r} in zizhan-photos-mtl-limits18.h"
 

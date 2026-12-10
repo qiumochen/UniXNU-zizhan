@@ -428,6 +428,8 @@ class KlogDoctorHostTests(unittest.TestCase):
                 "Pong UI18: Photos MTLDevice limits guard installed on _MTLDevice (slot=0)",
                 "Pong UI18: Photos MTLDevice limits guard installed on MTLToolsDevice (slot=1)",
                 "Pong UI18: MTLDevice limits patched maxTex2D=16384x16384 maxTex3D=2048 cube=16384",
+                "Pong UI18: Photos VisionKit/MPS guard installed on +[VKCImageAnalyzer deviceSupportsImageAnalysis]",
+                "Pong UI18: Photos VisionKit/MPS guard installed on +[PUOneUpVisualImageAnalyzingController canPerformAnalysisWithEnabled:browsingViewModel:assetViewModel:]",
                 "Pong UI guard: WeChat[449] reason=0x200000 code=0x2020000000003603 fatal=0",
                 "ZIZHAN_VPU_PROBE5: STEP E4_start_raw_ack val=0x5",
                 "ZIZHAN_VPU_PROBE5: STEP E5_queue_raw_ring val=0x28088000",
@@ -440,6 +442,7 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(cg["photos_mtl_guard_slots"], 2)
             self.assertEqual(cg["photos_mtl_limits_patched"], 1)
             self.assertEqual(cg["photos_zero_ctx_hits"], 0)
+            self.assertEqual(cg["photos_vk_mps_guards"], 2)
             self.assertEqual(cg["ipc_3p_guard_nonfatal"], 1)
             self.assertEqual(cg["ipc_3p_guard_fatal"], 0)
             self.assertEqual(cg["vpu_probe5_status"], "STEP:E5_queue_raw_ring")

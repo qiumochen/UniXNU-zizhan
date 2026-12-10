@@ -598,10 +598,11 @@ def _extract_sleep(console_text: str) -> dict[str, Any]:
 
 
 def _extract_compat_guards(console_text: str) -> dict[str, Any]:
-    """Extract Carbon R1/R2 daily-use compatibility guard telemetry (DU-08/0055/DU-30)."""
+    """Extract Carbon R1/R2 & DU-121 daily-use compatibility guard telemetry."""
     photos_slots = len(re.findall(r"Photos MTLDevice limits guard installed on ", console_text))
     photos_patched = len(re.findall(r"MTLDevice limits patched maxTex2D=16384x16384", console_text))
     photos_zero_ctx = len(re.findall(r"Photos PXCreateContext size=0\.000x0\.000", console_text))
+    photos_vk_guards = len(re.findall(r"Photos VisionKit/MPS guard installed on ", console_text))
     ipc_nonfatal = len(re.findall(r"Pong UI guard:[^\r\n]*\bfatal=0\b", console_text))
     ipc_fatal = len(re.findall(r"Pong UI guard:[^\r\n]*\bfatal=1\b", console_text))
 
@@ -619,6 +620,7 @@ def _extract_compat_guards(console_text: str) -> dict[str, Any]:
         "photos_mtl_guard_slots": photos_slots,
         "photos_mtl_limits_patched": photos_patched,
         "photos_zero_ctx_hits": photos_zero_ctx,
+        "photos_vk_mps_guards": photos_vk_guards,
         "ipc_3p_guard_nonfatal": ipc_nonfatal,
         "ipc_3p_guard_fatal": ipc_fatal,
         "vpu_probe5_status": probe5_status,

@@ -747,6 +747,125 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
                     break;
                 }
             }
+            if (!ok) {
+                /* DU-122: Zero-VPU software passthrough MJPEG (.mov) via ImageIO CGImageDestination +
+                 * AVAssetWriterInput(outputSettings: nil), bypassing VTCompressionSession / AppleJPEGDriver. */
+                usedCodec = @"sw-mjpeg-passthrough";
+                outPath = [docDir stringByAppendingPathComponent:@"zizhan-du35-rec-sw.mov"];
+                [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+                outURL = [NSURL fileURLWithPath:outPath];
+                framesWritten = 0;
+                const int W = 960, H = 720, FPS = 15;
+                CMVideoFormatDescriptionRef jfmt = NULL;
+                OSStatus fst = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_JPEG, W, H, NULL, &jfmt);
+                NSError *swErr = nil;
+                AVAssetWriter *swWriter = (fst == noErr && jfmt)
+                    ? [AVAssetWriter assetWriterWithURL:outURL fileType:AVFileTypeQuickTimeMovie error:&swErr]
+                    : nil;
+                AVAssetWriterInput *swIn = (swWriter && jfmt)
+                    ? [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                         outputSettings:nil
+                                                       sourceFormatHint:jfmt]
+                    : nil;
+                if (swIn) {
+                    swIn.expectsMediaDataInRealTime = NO;
+                }
+                if (swWriter && swIn && [swWriter canAddInput:swIn]) {
+                    [swWriter addInput:swIn];
+                    if ([swWriter startWriting]) {
+                        [swWriter startSessionAtSourceTime:kCMTimeZero];
+                        uint8_t *bgra = (uint8_t *)calloc((size_t)W * (size_t)H * 4u, 1u);
+                        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                        CFStringRef jpegUTI = (__bridge CFStringRef)@"public.jpeg";
+                        NSDictionary *jOpts = @{ (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.75 };
+                        if (bgra && cs) {
+                            for (int f = 0; f < 30; ++f) {
+                                for (int y = 0; y < H; ++y) {
+                                    uint8_t *row = bgra + (size_t)y * (size_t)W * 4u;
+                                    uint8_t g = (uint8_t)((y + f * 8) & 255);
+                                    for (int x = 0; x < W; ++x) {
+                                        row[x * 4 + 0] = (uint8_t)((x + f * 6) & 255);
+                                        row[x * 4 + 1] = g;
+                                        row[x * 4 + 2] = (uint8_t)(200 - (g >> 1));
+                                        row[x * 4 + 3] = 255;
+                                    }
+                                }
+                                CGContextRef ctx = CGBitmapContextCreate(bgra, (size_t)W, (size_t)H, 8, (size_t)W * 4u, cs,
+                                    (uint32_t)kCGImageAlphaPremultipliedFirst | (uint32_t)kCGBitmapByteOrder32Little);
+                                CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+                                if (ctx) {
+                                    CGContextRelease(ctx);
+                                }
+                                if (!img) {
+                                    break;
+                                }
+                                NSMutableData *jdata = [NSMutableData dataWithCapacity:65536];
+                                CGImageDestinationRef dst = CGImageDestinationCreateWithData(
+                                    (__bridge CFMutableDataRef)jdata, jpegUTI, 1, NULL);
+                                BOOL jOk = NO;
+                                if (dst) {
+                                    CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)jOpts);
+                                    jOk = CGImageDestinationFinalize(dst);
+                                    CFRelease(dst);
+                                }
+                                CGImageRelease(img);
+                                if (!jOk || jdata.length < 128) {
+                                    break;
+                                }
+                                CMBlockBufferRef bbuf = NULL;
+                                OSStatus bst = CMBlockBufferCreateWithMemoryBlock(
+                                    kCFAllocatorDefault, NULL, jdata.length,
+                                    kCFAllocatorDefault, NULL, 0, jdata.length, 0, &bbuf);
+                                if (bst == noErr && bbuf) {
+                                    bst = CMBlockBufferReplaceDataBytes(jdata.bytes, bbuf, 0, jdata.length);
+                                }
+                                CMSampleTimingInfo timing = {
+                                    .duration = CMTimeMake(1, FPS),
+                                    .presentationTimeStamp = CMTimeMake(f, FPS),
+                                    .decodeTimeStamp = kCMTimeInvalid,
+                                };
+                                size_t sz = jdata.length;
+                                CMSampleBufferRef sbuf = NULL;
+                                if (bst == noErr && bbuf) {
+                                    bst = CMSampleBufferCreateReady(
+                                        kCFAllocatorDefault, bbuf, jfmt, 1, 1, &timing, 1, &sz, &sbuf);
+                                }
+                                if (bbuf) {
+                                    CFRelease(bbuf);
+                                }
+                                if (bst == noErr && sbuf) {
+                                    while (!swIn.isReadyForMoreMediaData) {
+                                        usleep(2000);
+                                    }
+                                    if ([swIn appendSampleBuffer:sbuf]) {
+                                        ++framesWritten;
+                                    }
+                                    CFRelease(sbuf);
+                                }
+                            }
+                        }
+                        if (cs) {
+                            CGColorSpaceRelease(cs);
+                        }
+                        free(bgra);
+                        [swIn markAsFinished];
+                        dispatch_semaphore_t swSem = dispatch_semaphore_create(0);
+                        [swWriter finishWritingWithCompletionHandler:^{
+                            dispatch_semaphore_signal(swSem);
+                        }];
+                        (void)dispatch_semaphore_wait(swSem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+                        ok = (swWriter.status == AVAssetWriterStatusCompleted && framesWritten >= 25);
+                        lastErr = swWriter.error;
+                    } else {
+                        lastErr = swWriter.error;
+                    }
+                } else {
+                    lastErr = swErr;
+                }
+                if (jfmt) {
+                    CFRelease(jfmt);
+                }
+            }
             unsigned long long fsz = [[[NSFileManager defaultManager] attributesOfItemAtPath:outPath error:nil] fileSize];
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:outURL options:nil];
 #pragma clang diagnostic push

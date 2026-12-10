@@ -1,6 +1,27 @@
 # 待人工验证清单
 
-## 2026-12-10 晚（最新 Phase 3 收官在场验收：`next-fix-1210-attended`，`gpu-v12` 30.2 分钟长稳 `0/12` 红线验真 + Carbon `0055` + `0056` ramoops 节流 + `DU-73` 真电量 + 20 款用户 App + `fix-phase3-v54-64g`）
+## 2026-12-11（最新 Phase 4–6 在场验收：`next-fix-1211-attended`，`gpu-v13b` + `fix-carbon-r2-v55-64g` 原生 `Photos.app` 全屏通关 + `DU-88` 30m 待机 10/10 + 32 款用户 App）
+
+- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[12-11 记录](2026-12-11-carbon-r2-and-phase6.md) 与 [12-10 全日闭环记录](2026-12-10-daily-use-sideload-apps.md)）**：
+  - [x] **已刷入机内 OS 窗口 `fix-carbon-r2-v55-64g`**（OS `966b8410a4b4`，`libpong-ui18.dylib` `61716e9686f9…`，整盘回读 `PASS`）：集成 Carbon 第 2 轮 **`DU-08` 原生 `Photos.app` `_MTLDevice` limits 补丁**（实机零崩溃渲染图库网格与单图全屏浏览，`maxTex2D=16384x16384`，`0/12` 红线）、`installd stype=1`、流式 4K 重签 XML+DER 双 entitlements、`cd_ident != bundle_id` 对齐、`DU-60` 覆盖升级保数据、`thid_should_crash=0`、`Maps` 0 崩溃与 10 GB RAM Jetsam 扩容；**实机已装 32 款用户 App（含 5/5 中文商业 App 与 23 款开源原生实用工具），28/28 原生与混合应用冷启渲染 PASS**（4 款 Flutter 3.29+ Impeller 边界见 `DU-109`）。
+  - [x] **`gpu-v13b`（`947eb30e…`）+ `gpu-v12` 全场景无人长稳闭环**：
+    - **`DU-88` 30 分钟纯息屏待机 10/10 PASS**：累计深睡 `1,800,020 ms`（30 分钟总漂移仅 **`+20 ms` / `11 ppm`**）、`spurious=0`、`cpu_off_fail=0`、CPU 离线 `22/22`、掉压仅 **`1 mV`（`4381 -> 4380 mV`）**、0 崩溃；
+    - **`DU-51`/`DU-43` 30.2 分钟混合压测 + `DU-87` 20.5 分钟高 GPU 温升压测 + `DU-84` 5/5 连续冷启（100%）+ `DU-128` 5/5 折叠合盖与合盖深睡**：全部 `0/12` 红线、0 崩溃、0 限频；
+    - **Carbon 第 1 轮 XNU `0055`（3P 容器 IPC/EXC_GUARD 策略）实机验真**：根治微信 70.25 s `kGUARD_EXC_MOD_REFS` 强杀，存活 >9 分钟；`VPU-05` 1080p H.264/HEVC 零拷贝硬解全场景零回归（`zc_frames=169`, `quarantine=0`）。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1211-attended/pong-xnu-initial.img`（`9cb070520c61…`，GPU 核 **`gpu-v13b`** `947eb30e…`，**完整 `642,536 B` ADT**，`cmdline=986 B <= 1020 B`，`chosen=357 B <= 1020 B`，含 `pong_vrr=1` + `thid_should_crash=0` + `0055` + `0056` + `DU-51` 睡眠降频后移 + `DU-73` 真电量 + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1211-attended/pong-xnu-initial.img" \
+    next-fix-1211-attended 1950
+  ```
+- **精简 15 分钟在场主观/物理签收剧本（其余 124+ 项均已无人自动化验真）**：
+  1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
+  2. **（5 min）CAM-04 白天实景画质、原生 `Photos.app` 与 VRR 观感（`PARK-02` / `DU-08` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` + 快门保存；打开原版桌面 `Photos.app` 查看刚拍照片与全屏大图浏览；滑动主屏/Safari 确认 `pong_vrr=1` 120↔60 Hz 切档顺滑无闪烁。
+  3. **（5 min 可选）扩展物理项**：微信扫码登录态体验（`PARK-06`，`0055` 已消除 70.25 s 闪退）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）与 M3 离电脑启动两步零写入 RAM 预演（`PARK-04`）。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-phase3-v54-64g --activate` 或 `fix-photos-v53-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+
+## 2026-12-10 晚（历史归档，已由上方 `next-fix-1211-attended` 取代：`next-fix-1210-attended`，`gpu-v12` + `fix-phase3-v54-64g`）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md) 与 [12-10 全日闭环记录](2026-12-10-daily-use-sideload-apps.md)）**：
   - [x] **已刷入机内 OS 窗口 `fix-phase3-v54-64g`**（OS `b484638fa02a`，UI `5d249e01cec3…`，整盘回读 `PASS`）：包含 `installd stype=1`、流式 4K 重签保留 XML+DER 双 entitlements、`DU-59` `cd_ident != bundle_id` 自动对齐重签、`DU-60` 覆盖升级保数据（`lsInstallType=2` + APFS 克隆保护）、`thid_should_crash=0`、`Maps` 0 崩溃、`DU-52` 10 GB RAM Jetsam 扩容及最新 `ZizhanInstaller` v2/`:8088` 与 `ZizhanCompatSuite` Phase 3；**5 款中文商业 App（`Kumone` / `Bilibili` / `小红书` / `SenPlayer` / `微信`）+ 12 款开源无登录工具 App（`Aidoku` / `Feather` / `PPSSPP` / `iSH` / `Yattee` / `Paperback` / `iTorrent` / `Delta` / `LiveContainer` / `Sulfur` / `Streamyfin` / `Hiddify`）等共 20 款用户 App 实机装通 0 崩溃**。

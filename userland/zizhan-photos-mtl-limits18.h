@@ -287,6 +287,104 @@ static inline void zizhan_photos_patch_mtl_limits_default(bool log_stderr)
         sizeof(kMtlDeviceClasses) / sizeof(kMtlDeviceClasses[0]),
         log_stderr);
 }
+
+/* DU-121: Photos.app OneUp full-screen viewer triggers VisionKitCore / MediaAnalysis background
+ * image analysis ~3-5 s after opening a full-screen photo, which invokes
+ * -[MPSCNNPoolingMax initWithDevice:] -> MPSDevice::GetMPSDevice(NativeBridgeMetalDevice) == NULL
+ * -> MPSKernel.mm:60 SIGABRT on non-Apple Turnip/Vulkan Metal devices.
+ *
+ * Gracefully disable background Visual Look Up / Live Text / Subject Lifting inside Photos.app via
+ * Apple's own capability class methods (returning NO / 0) so full-screen browsing, zoom, favorites,
+ * editing and deletion stay 100% crash-free. Opt-out: zizhan_photos_vk_guard=0. */
+typedef struct {
+    const char *class_name;
+    const char *selector_name;
+    bool returns_u64;
+} ZizhanPhotosVkGuardSpec;
+
+static pthread_mutex_t g_zizhan_vk_guard_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static signed char zizhan_photos_vk_return_no(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return 0;
+}
+
+static signed char zizhan_photos_vk_can_perform_no(id self, SEL _cmd, signed char enabled, id a, id b)
+{
+    (void)self;
+    (void)_cmd;
+    (void)enabled;
+    (void)a;
+    (void)b;
+    return 0;
+}
+
+static uint64_t zizhan_photos_vk_return_zero_u64(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return 0u;
+}
+
+static inline uint32_t zizhan_photos_patch_vk_mps_guard_specs(
+    const ZizhanPhotosVkGuardSpec *specs, size_t spec_count, bool log_stderr)
+{
+    if (!specs || spec_count == 0u) {
+        return 0u;
+    }
+    uint32_t installed = 0u;
+    pthread_mutex_lock(&g_zizhan_vk_guard_lock);
+    for (size_t i = 0u; i < spec_count; ++i) {
+        if (!specs[i].class_name || !specs[i].selector_name) {
+            continue;
+        }
+        Class cls = objc_lookUpClass(specs[i].class_name);
+        if (!cls) {
+            continue;
+        }
+        SEL sel = sel_registerName(specs[i].selector_name);
+        Method m = class_getClassMethod(cls, sel);
+        if (!m) {
+            continue;
+        }
+        IMP target = NULL;
+        if (specs[i].returns_u64) {
+            target = (IMP)zizhan_photos_vk_return_zero_u64;
+        } else if (strchr(specs[i].selector_name, ':') != NULL) {
+            target = (IMP)zizhan_photos_vk_can_perform_no;
+        } else {
+            target = (IMP)zizhan_photos_vk_return_no;
+        }
+        if (method_getImplementation(m) == target) {
+            ++installed;
+            continue;
+        }
+        (void)method_setImplementation(m, target);
+        ++installed;
+        if (log_stderr) {
+            fprintf(stderr,
+                "Pong UI18: Photos VisionKit/MPS guard installed on +[%s %s]\n",
+                specs[i].class_name, specs[i].selector_name);
+        }
+    }
+    pthread_mutex_unlock(&g_zizhan_vk_guard_lock);
+    return installed;
+}
+
+static inline uint32_t zizhan_photos_patch_vk_mps_guard_default(bool log_stderr)
+{
+    static const ZizhanPhotosVkGuardSpec kVkSpecs[] = {
+        { "VKCImageAnalyzer", "deviceSupportsImageAnalysis", false },
+        { "VKCImageAnalyzer", "supportedAnalysisTypes", true },
+        { "VKCRemoveBackgroundRequestHandler", "isSupported", false },
+        { "PUOneUpVisualImageAnalyzingController",
+          "canPerformAnalysisWithEnabled:browsingViewModel:assetViewModel:", false },
+    };
+    return zizhan_photos_patch_vk_mps_guard_specs(
+        kVkSpecs, sizeof(kVkSpecs) / sizeof(kVkSpecs[0]), log_stderr);
+}
 #endif /* defined(__APPLE__) */
 
 #endif /* ZIZHAN_PHOTOS_MTL_LIMITS18_H */

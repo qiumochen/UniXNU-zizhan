@@ -202,6 +202,77 @@ static void test_objc_runtime_hierarchy_and_concurrency(void)
     msg_release(nbDev, sRel);
     msg_release(ovrDev, sRel);
 }
+
+static signed char mock_vk_yes(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return 1;
+}
+
+static uint64_t mock_vk_types_all(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return 0x3fu;
+}
+
+static signed char mock_pu_can_perform_yes(id self, SEL _cmd, signed char en, id a, id b)
+{
+    (void)self;
+    (void)_cmd;
+    (void)a;
+    (void)b;
+    return en;
+}
+
+static void test_objc_runtime_vk_mps_guard(void)
+{
+    Class nsObj = objc_getClass("NSObject");
+    assert(nsObj != Nil);
+
+    Class vkCls = objc_allocateClassPair(nsObj, "MockVKCImageAnalyzer", 0);
+    assert(vkCls != Nil);
+    Class vkMeta = object_getClass((id)vkCls);
+    SEL sDevSup = sel_registerName("deviceSupportsImageAnalysis");
+    SEL sTypes = sel_registerName("supportedAnalysisTypes");
+    assert(class_addMethod(vkMeta, sDevSup, (IMP)mock_vk_yes, "c16@0:8"));
+    assert(class_addMethod(vkMeta, sTypes, (IMP)mock_vk_types_all, "Q16@0:8"));
+    objc_registerClassPair(vkCls);
+
+    Class puCls = objc_allocateClassPair(nsObj, "MockPUOneUpVisualImageAnalyzingController", 0);
+    assert(puCls != Nil);
+    Class puMeta = object_getClass((id)puCls);
+    SEL sCan = sel_registerName("canPerformAnalysisWithEnabled:browsingViewModel:assetViewModel:");
+    assert(class_addMethod(puMeta, sCan, (IMP)mock_pu_can_perform_yes, "c40@0:8c16@24@32"));
+    objc_registerClassPair(puCls);
+
+    signed char (*msg_bool0)(id, SEL) = (signed char (*)(id, SEL))objc_msgSend;
+    uint64_t (*msg_u64_0)(id, SEL) = (uint64_t (*)(id, SEL))objc_msgSend;
+    signed char (*msg_can)(id, SEL, signed char, id, id) =
+        (signed char (*)(id, SEL, signed char, id, id))objc_msgSend;
+
+    /* Pre-guard baseline returns YES / 0x3f. */
+    assert(msg_bool0((id)vkCls, sDevSup) == 1);
+    assert(msg_u64_0((id)vkCls, sTypes) == 0x3fu);
+    assert(msg_can((id)puCls, sCan, 1, nil, nil) == 1);
+
+    const ZizhanPhotosVkGuardSpec specs[] = {
+        { "MockVKCImageAnalyzer", "deviceSupportsImageAnalysis", false },
+        { "MockVKCImageAnalyzer", "supportedAnalysisTypes", true },
+        { "MockMissingRemoveBgHandler", "isSupported", false },
+        { "MockPUOneUpVisualImageAnalyzingController",
+          "canPerformAnalysisWithEnabled:browsingViewModel:assetViewModel:", false },
+    };
+    assert(zizhan_photos_patch_vk_mps_guard_specs(specs, 4u, false) == 3u);
+    /* Second pass must be idempotent. */
+    assert(zizhan_photos_patch_vk_mps_guard_specs(specs, 4u, false) == 3u);
+
+    /* Post-guard: all VisionKit/MediaAnalysis entrypoints gracefully report unsupported. */
+    assert(msg_bool0((id)vkCls, sDevSup) == 0);
+    assert(msg_u64_0((id)vkCls, sTypes) == 0u);
+    assert(msg_can((id)puCls, sCan, 1, nil, nil) == 0);
+}
 #endif
 
 int main(void)
@@ -209,7 +280,8 @@ int main(void)
     test_pure_c_limits_patch_and_preserve();
 #if defined(__APPLE__)
     test_objc_runtime_hierarchy_and_concurrency();
+    test_objc_runtime_vk_mps_guard();
 #endif
-    puts("PASS photos-mtl-limits: _MTLDevice & NativeBridgeMetalDevice limits patched race-free");
+    puts("PASS photos-mtl-limits: _MTLDevice & NativeBridgeMetalDevice limits + VisionKit/MPS guard race-free");
     return 0;
 }

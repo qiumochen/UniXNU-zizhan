@@ -40,6 +40,7 @@ typedef struct {
     id btn_shutter_ring;
     id btn_shutter;
     id btn_af;
+    id thumb_view;
     id session;
     id photo_out;
     id meta_out;
@@ -366,6 +367,22 @@ static void zscam_vc_viewDidLoad(id self, SEL _cmd) {
     ((void(*)(id, SEL, CGFloat))objc_msgSend)(slyr, sel_registerName("setCornerRadius:"), (CGFloat)30.0);
     ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.dock_view, sel_registerName("addSubview:"), g_zscam.btn_shutter);
 
+    Class ivcls = objc_lookUpClass("UIImageView");
+    if (ivcls) {
+        g_zscam.thumb_view = ((id(*)(id, SEL))objc_msgSend)(
+            ((id(*)(Class, SEL))objc_msgSend)(ivcls, sel_registerName("alloc")), sel_registerName("init"));
+        if (g_zscam.thumb_view) {
+            ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.thumb_view, sel_registerName("setBackgroundColor:"), zscam_color(0.14, 0.16, 0.20, 0.85));
+            ((void(*)(id, SEL, long))objc_msgSend)(g_zscam.thumb_view, sel_registerName("setContentMode:"), 2l); /* ScaleAspectFill */
+            ((void(*)(id, SEL, BOOL))objc_msgSend)(g_zscam.thumb_view, sel_registerName("setClipsToBounds:"), YES);
+            id tlyr = ((id(*)(id, SEL))objc_msgSend)(g_zscam.thumb_view, sel_registerName("layer"));
+            ((void(*)(id, SEL, CGFloat))objc_msgSend)(tlyr, sel_registerName("setCornerRadius:"), (CGFloat)10.0);
+            ((void(*)(id, SEL, CGFloat))objc_msgSend)(tlyr, sel_registerName("setBorderWidth:"), (CGFloat)1.5);
+            ((void(*)(id, SEL, CGColorRef))objc_msgSend)(tlyr, sel_registerName("setBorderColor:"), wcg);
+            ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.dock_view, sel_registerName("addSubview:"), g_zscam.thumb_view);
+        }
+    }
+
     Class tap_cls = objc_lookUpClass("UITapGestureRecognizer");
     if (tap_cls) {
         id tap = ((id(*)(id, SEL, id, SEL))objc_msgSend)(
@@ -452,6 +469,11 @@ static void zscam_vc_layout(id self, SEL _cmd) {
             g_zscam.btn_af, sel_registerName("setFrame:"),
             CGRectMake(cx + 68.0, sh_y + 20.0, 62.0, 36.0));
     }
+    if (g_zscam.thumb_view) {
+        ((void(*)(id, SEL, CGRect))objc_msgSend)(
+            g_zscam.thumb_view, sel_registerName("setFrame:"),
+            CGRectMake(cx - 126.0, sh_y + 11.0, 54.0, 54.0));
+    }
 }
 
 static void zscam_on_lens(id self, SEL _cmd, id sender) {
@@ -521,6 +543,9 @@ static void zscam_photo_done(id self, SEL _cmd, id output, id photo, id err) {
         id img = im_cls ? ((id(*)(Class, SEL, id))objc_msgSend)(im_cls, sel_registerName("imageWithData:"), data) : nil;
         typedef void (*SaveFn)(id, id, SEL, void *);
         SaveFn save_fn = (SaveFn)dlsym(RTLD_DEFAULT, "UIImageWriteToSavedPhotosAlbum");
+        if (img && g_zscam.thumb_view) {
+            ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.thumb_view, sel_registerName("setImage:"), img);
+        }
         if (img && save_fn) {
             save_fn(img, nil, NULL, NULL);
         }

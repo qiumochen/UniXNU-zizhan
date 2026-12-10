@@ -26,6 +26,8 @@ enum {
     ZIZHAN_CAM_CMD_HAPTIC_BASE    = 0x100, /* 0x101..0x107 -> PM8350B LRA haptic patterns 1..7 */
     ZIZHAN_CAM_CMD_AUDIO_SPEAKER  = 0x200, /* Dual CS35L41 stereo speaker mode */
     ZIZHAN_CAM_CMD_AUDIO_RECEIVER = 0x201, /* Top CS35L41 0x40 earpiece receiver mode (-12 dB) */
+    ZIZHAN_CAM_CMD_RAW10_OFF      = 0x300, /* Deliver kernel CPU SoftISP v2 BGRA8888 (default) */
+    ZIZHAN_CAM_CMD_RAW10_ON       = 0x301, /* Deliver packed MIPI RAW10 + stats for Metal GPU ISP */
     ZIZHAN_CAM_OUT_W              = 960u,
     ZIZHAN_CAM_OUT_H              = 720u,
     ZIZHAN_CAM_OUT_STRIDE         = 960u * 4u,
@@ -38,7 +40,8 @@ enum {
     ZIZHAN_CAM_FLAG_QR_STAMP    = (1u << 1),
     ZIZHAN_CAM_FLAG_FALLBACK    = (1u << 2),
     ZIZHAN_CAM_FLAG_MAIN_IMX766 = (1u << 3),
-    ZIZHAN_CAM_FLAG_AF_LOCKED   = (1u << 4)
+    ZIZHAN_CAM_FLAG_AF_LOCKED   = (1u << 4),
+    ZIZHAN_CAM_FLAG_RAW10       = (1u << 5)  /* payload is MIPI RAW10; reserved[0..9] carries ISP meta */
 };
 
 typedef struct {
@@ -653,6 +656,143 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra(
         raw10, src_w, src_h, src_stride, bayer_order, 0, mirror_x, flip_y,
         black_level, awb_r_q8, awb_b_q8, 256u, 1, NULL,
         bgra_out, dst_w, dst_h, out_mean10, out_r10, out_g10, out_b10);
+}
+
+/* Pack/unpack RAW10 Metal-ISP metadata in ZizhanCamFrameHeader::reserved[0..9] (zero ABI break). */
+typedef struct {
+    uint8_t  hw_pos;
+    uint8_t  bayer_order;
+    uint16_t rot_cw_deg;
+    uint8_t  mirror_x;
+    uint16_t black_level;
+    uint32_t dgain_q8;
+} ZizhanCamRaw10Meta;
+
+static inline void zizhan_cam_hdr_pack_raw10_meta(ZizhanCamFrameHeader *hdr,
+                                                  int hw_pos, int bayer_order, int rot_cw_deg,
+                                                  int mirror_x, uint16_t black_level, uint32_t dgain_q8) {
+    if (!hdr) {
+        return;
+    }
+    const int rot = ((rot_cw_deg % 360) + 360) % 360;
+    hdr->reserved[0] = (uint8_t)(hw_pos & 0xff);
+    hdr->reserved[1] = (uint8_t)(bayer_order & 3);
+    hdr->reserved[2] = (uint8_t)((rot / 90) & 3);
+    hdr->reserved[3] = (uint8_t)(mirror_x ? 1u : 0u);
+    hdr->reserved[4] = (uint8_t)(black_level & 0xffu);
+    hdr->reserved[5] = (uint8_t)((black_level >> 8) & 0xffu);
+    hdr->reserved[6] = (uint8_t)(dgain_q8 & 0xffu);
+    hdr->reserved[7] = (uint8_t)((dgain_q8 >> 8) & 0xffu);
+    hdr->reserved[8] = (uint8_t)((dgain_q8 >> 16) & 0xffu);
+    hdr->reserved[9] = (uint8_t)((dgain_q8 >> 24) & 0xffu);
+}
+
+static inline ZizhanCamRaw10Meta zizhan_cam_hdr_unpack_raw10_meta(const ZizhanCamFrameHeader *hdr) {
+    ZizhanCamRaw10Meta m;
+    memset(&m, 0, sizeof(m));
+    if (!hdr) {
+        m.black_level = 64u;
+        m.dgain_q8 = 17360u;
+        return m;
+    }
+    m.hw_pos      = hdr->reserved[0];
+    m.bayer_order = hdr->reserved[1] & 3u;
+    m.rot_cw_deg  = (uint16_t)((uint32_t)(hdr->reserved[2] & 3u) * 90u);
+    m.mirror_x    = hdr->reserved[3] ? 1u : 0u;
+    m.black_level = (uint16_t)((uint16_t)hdr->reserved[4] | ((uint16_t)hdr->reserved[5] << 8));
+    m.dgain_q8    = (uint32_t)hdr->reserved[6] |
+                    ((uint32_t)hdr->reserved[7] << 8) |
+                    ((uint32_t)hdr->reserved[8] << 16) |
+                    ((uint32_t)hdr->reserved[9] << 24);
+    if (m.black_level == 0u) {
+        m.black_level = 64u;
+    }
+    if (m.dgain_q8 == 0u) {
+        m.dgain_q8 = 17360u;
+    }
+    return m;
+}
+
+/* Subsampled RAW10 AE/AWB stats + smoothed dgain_q8 without CPU debayer (for Metal GPU ISP path). */
+static inline uint32_t zizhan_cam_raw10_stats(
+    const uint8_t *raw10, uint16_t src_w, uint16_t src_h, uint16_t src_stride,
+    int bayer_order, uint16_t black_level, uint32_t *io_dgain_q8,
+    uint16_t *out_mean10, uint16_t *out_r10, uint16_t *out_g10, uint16_t *out_b10)
+{
+    const uint16_t eff_w = (uint16_t)(src_w & ~3u);
+    const uint16_t eff_h = (uint16_t)(src_h & ~1u);
+    if (!raw10 || eff_w < 8u || eff_h < 8u || src_stride < (uint32_t)(eff_w / 4u) * 5u) {
+        return 17360u;
+    }
+    uint64_t sum_r = 0, sum_g = 0, sum_b = 0;
+    uint64_t mid_r = 0, mid_g = 0, mid_b = 0;
+    uint32_t quads = 0, mid_quads = 0;
+    uint32_t hist[64];
+    uint16_t bin_max[64];
+    memset(hist, 0, sizeof(hist));
+    memset(bin_max, 0, sizeof(bin_max));
+    const uint32_t step_xy = (eff_w >= 640u && eff_h >= 480u) ? 16u : 4u;
+    for (uint32_t y = 0; y + 1u < eff_h; y += step_xy) {
+        for (uint32_t x = 0; x + 3u < eff_w; x += step_xy) {
+            uint16_t rv = 0, gv = 0, bv = 0;
+            zizhan_cam_read_quad_rgb(raw10, src_stride, (uint16_t)x, (uint16_t)y, bayer_order, &rv, &gv, &bv);
+            sum_r += rv;
+            sum_g += gv;
+            sum_b += bv;
+            ++quads;
+            const unsigned bin = (gv < 1024u) ? (unsigned)(gv >> 4) : 63u;
+            ++hist[bin];
+            if (gv > bin_max[bin]) {
+                bin_max[bin] = gv;
+            }
+            if (gv > (uint16_t)(black_level + 16u) && rv < 960u && gv < 960u && bv < 960u) {
+                mid_r += rv;
+                mid_g += gv;
+                mid_b += bv;
+                ++mid_quads;
+            }
+        }
+    }
+    const uint16_t mr = quads ? (uint16_t)(sum_r / quads) : 0u;
+    const uint16_t mg = quads ? (uint16_t)(sum_g / quads) : 0u;
+    const uint16_t mb = quads ? (uint16_t)(sum_b / quads) : 0u;
+    if (out_mean10) {
+        *out_mean10 = (uint16_t)((mr + 2u * mg + mb) >> 2);
+    }
+    if (mid_quads >= 16u) {
+        if (out_r10) { *out_r10 = (uint16_t)(mid_r / mid_quads); }
+        if (out_g10) { *out_g10 = (uint16_t)(mid_g / mid_quads); }
+        if (out_b10) { *out_b10 = (uint16_t)(mid_b / mid_quads); }
+    } else {
+        if (out_r10) { *out_r10 = mr; }
+        if (out_g10) { *out_g10 = mg; }
+        if (out_b10) { *out_b10 = mb; }
+    }
+    uint16_t peak = mg;
+    if (quads > 0u) {
+        const uint32_t target_top = (quads >= 50u) ? (quads / 50u) : 1u;
+        uint32_t acc = 0u;
+        for (int b = 63; b >= 0; --b) {
+            acc += hist[b];
+            if (acc >= target_top && bin_max[b] > 0u) {
+                peak = bin_max[b];
+                break;
+            }
+        }
+    }
+    const int32_t span_black = (int32_t)black_level;
+    uint32_t span = ((int32_t)peak > span_black + 80) ? (uint32_t)((int32_t)peak - span_black) : 80u;
+    if (span > 959u) {
+        span = 959u;
+    }
+    uint32_t dgain_q8 = (65025u * 256u) / span;
+    if (io_dgain_q8) {
+        if (*io_dgain_q8 != 0u) {
+            dgain_q8 = ((*io_dgain_q8) * 3u + dgain_q8 + 2u) >> 2;
+        }
+        *io_dgain_q8 = dgain_q8;
+    }
+    return dgain_q8;
 }
 
 /* Calibrated Soft-ISP v2 (Track A1):

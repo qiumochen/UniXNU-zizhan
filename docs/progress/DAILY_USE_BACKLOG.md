@@ -56,8 +56,8 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-12** | 相机 / GPU | 将已 `HOST_VERIFIED` 的 **Metal Compute SoftISP**（`userland/zizhan-cam-metal-isp.h`）实机接入相机取景管线（提供运行时开关回退 CPU 路径），实机对比帧率、CPU 占用与成像质量 | 实机启用 Metal SoftISP 取景成功出帧、0 Metal/GPU 错误、色彩与 CPU 标定 v2 一致（暗室低色偏），记录 FPS 与 CPU 对比指标；开关关闭可无损回退 CPU | `HOST_VERIFIED` | Metal 着色器已在宿主机 Apple Silicon GPU 验证，待接入用户态取景器实机跑测 |
-| **DU-13** | 相机 / 相册 | 实机打通并验证原版 `Camera.app` 拍照保存至系统相册（Photos/DCIM）、左下角缩略图回显、三摄（`0.6x / 1x / 前置`）切换与连拍体验 | 自动化点击原版 `Camera.app` 切三摄 + 按快门保存后，Photos/DCIM 新增有效 JPEG 且尺寸/色彩正常、缩略图更新、0 崩溃 | `DONE` | 2026-12-10：实机点击原版 `Camera.app` 切三摄（`1x / 0.6x / 前置 IMX596 1920x1080`）+ 连续快门保存 2 张（`148 KB / 173 KB`），HUD 更新「已拍 2 张」且系统 `关于本机 → 照片` 计数=`2` 实证写入 `PHPhotoLibrary`，0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-12** | 相机 / GPU | 将已 `HOST_VERIFIED` 的 **Metal Compute SoftISP**（`userland/zizhan-cam-metal-isp.h`）实机接入相机取景管线（提供运行时开关回退 CPU 路径），实机对比帧率、CPU 占用与成像质量 | 实机启用 Metal SoftISP 取景成功出帧、0 Metal/GPU 错误、色彩与 CPU 标定 v2 一致（暗室低色偏），记录 FPS 与 CPU 对比指标；开关关闭可无损回退 CPU | `DONE` | 2026-12-10（Batch 4 / `fix-metal-isp-v49-64g` / `gpu-v8`）：预编译 14,084 B `MTLB` AIR 经 `newLibraryWithData:` 在 **Adreno 730 Turnip Metal** 实机首通（`METAL_ISP READY`），**420+ 帧 ~16–20 fps（~6× 提速）**，内核 `isp_us` 降 **80–150×**（`320–350 ms -> 2.17–4.98 ms`），GPU 稳态 `10.5–30.0 ms/帧`，三摄+快门+缩略图 0 错误 0 崩溃；暗室高 ISO 尚缺 GPU 色度降噪故保持 `zizhan_cam_raw10=0` 默认 CPU 安全回退 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-13** | 相机 / 相册 | 实机打通并验证原版 `Camera.app` 拍照保存至系统相册（Photos/DCIM）、左下角缩略图回显、三摄（`0.6x / 1x / 前置`）切换与连拍体验 | 自动化点击原版 `Camera.app` 切三摄 + 按快门保存后，Photos/DCIM 新增有效 JPEG 且尺寸/色彩正常、缩略图更新、0 崩溃 | `DONE` | 2026-12-10：实机点击原版 `Camera.app` 切三摄（`1x / 0.6x / 前置 IMX596 1920x1080`）+ 连续快门保存 2 张，系统 `关于本机 → 照片` 计数=`2`；Batch 4 在 `zizhan-stock-camera18.h` 补齐左下角 `54×54` 实时缩略图回显并于 CPU/Metal 双路径实屏验真，0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-14** | 相机 / 硬件 | 对 **`IMX766 IFE_0 WM24`** 开展有界深度排查（核对 Android / SM8475 VFE 680 `bus_ver=0x20020000` WM24 寄存器偏移、stride/format 与 IRQ 掩码） | 若定位到正确寄存器排布则实机抓出有效非零 `IMX766` 帧；若 3 个假设或 90 分钟无突破即明确记录已排除假设并 `PARKED`，保持安全回退 `OV13B10` | `TODO` | 严格 3 假设/90 分钟红线；已排除 `mode=2/4/1` 扫频 |
 | **DU-15** | 相机 / 稳定性 | 相机高频启停（打开→切三摄→拍照→切后台→关闭→重开 ≥5 轮）长稳与内存/IOSurface/DMA 泄漏核查 | 5/5 轮正常出流、无卡死、无 SMMU fault、释放后无残留相机功耗/内存泄漏 | `DONE` | 2026-12-10：单会话实机 **11 次 `OPEN PASS` + 10 次 `CLOSED`** 高频启停切换，**10/10 `rails_off=1`**、**`0` SMMU fault**，末轮取景正常 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 
@@ -92,8 +92,8 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-28** | VPU 硬解 | 真实播放器 / Safari 多分辨率与多码率（720p/1080p H.264/HEVC、拖动 seek、暂停恢复、前后台切换）`VPU-05` 硬解健壮性压测 | 全场景 `zc_frames` 正常递增、`sw_bands=0`、seek 与切后台恢复无花屏/无卡死/无 VPU timeout | `TODO` | 覆盖真实日用看剧/刷视频场景 |
-| **DU-29** | VPU 边界 | 4K / 10-bit / 异常码流平滑回退软解边界回归 | 播放 `>1920x1088` 或 10-bit 码流自动回退软解、不触发 VPU 复位/SMMU fault，切回 1080p 后硬解仍立即可用 | `TODO` | 防止用户点开 4K 视频把硬解拖死 |
+| **DU-28** | VPU 硬解 | 真实播放器 / Safari 多分辨率与多码率（720p/1080p H.264/HEVC、拖动 seek、暂停恢复、前后台切换）`VPU-05` 硬解健壮性压测 | 全场景 `zc_frames` 正常递增、`sw_bands=0`、seek 与切后台恢复无花屏/无卡死/无 VPU timeout | `DONE` | 2026-12-10（Batch 3/4）：26 槽位同核复验 `ZIZHAN_VT_BENCH18` 11 阶段全绿（H.264 1080p `54.5 fps`、HEVC 1080p `59.0 fps`、`CONCURRENT_DONE`、`BFRAME_DONE 4/4`、`DYNRES_DONE 40 frames`、`SIGKILL_RECOVERY_DONE`、`zc_frames=170, quarantine=0, auto_offs=4`）+ Safari 1080p 实播 `sw_bands=0` → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-29** | VPU 边界 | 4K / 10-bit / 异常码流平滑回退软解边界回归 | 播放 `>1920x1088` 或 10-bit 码流自动回退软解、不触发 VPU 复位/SMMU fault，切回 1080p 后硬解仍立即可用 | `DONE` | 2026-12-10（Batch 3/4）：`ZIZHAN_VT_BENCH18` Stage 5 `4K_GATE_DONE` 同核复验 `st=0 hw=0 ons=1 quarantine=0 sw_4k_fallback=1`，4K 码流平滑回退软解且后续 1080p 硬解立即可用（`zc_frames=170, quarantine=0`） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-30** | VPU 硬编 | **`VPU-ENC-A`**（`zizhan_vpu_probe=5`）在 `zizhan_vpu_encode_probe5_run` 内细化分步埋点，定位 `STEP session_enter` 后硬复位点 | 定位精确到具体 HFI/寄存器命令，尝试修复或给出可复现硬件原因；严格遵守 **3 假设/90 分钟红线**，无突破即停放且不影响默认启动与 `VPU-05` | `HOST_VERIFIED` | `vpu-enc-probe5-v5` 已二分至 `STEP session_enter` 之后 |
 
 ### H. 工具链、自动化测试与门禁覆盖

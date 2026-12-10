@@ -88,3 +88,27 @@
 
 1. **`Photos` (`Tungsten`) 点击空对象异常（`DU-08` 保持 `IN_PROGRESS`）**：`klog-batch3-soak.txt` 行 14811–14812 显示 `Photos` 触发 `PXCreateContext 0x0 -> 1x1` 钳制后，点击图库时抛出 `NSInvalidArgumentException: *** -[__NSSetM addObject:]: object cannot be nil`；同时分享表单因自动锁屏未截到，待后续针对性复现并评估 `ui_compat18.c` 防护。
 2. **`WebKit.GPU` 单进程 Jetsam 上限（纳入 `DU-27`）**：5 个重载门户/视频标签页并行 64 s 后 `com.apple.WebKit.GPU` 触发 1 次 `JETSAM_REASON_MEMORY_PERPROCESSLIMIT`（自动无感拉起），纳入 `DU-27` 内存与 Jetsam 专项核查。
+
+---
+
+## 6. Batch 4：Adreno 730 Turnip Metal Compute SoftISP 实机首通（`DU-12` 帧率 6× 提速 + 内核耗时降 80–150×）+ 相机左下角实拍缩略图 + `VPU-05` 11 阶段与 4K 软解回退验真（`DU-28`/`DU-29`，累计 21/33）
+
+安全口径：100% 静音无人值守（`zizhan_pulse_dry=1 zizhan_haptics_dry=1`，`user_present=False`），双核构建（`ci-v8` `18,026,120 B` `sha256=478a83794915…` / `gpu-v8` `45,485,200 B` `sha256=2f1ca772ec58…`），OS 窗口经 `os-trial-edit.py` 刷新为 **`fix-metal-isp-v49-64g`**（OS `4b4b5a2747aa`，`libpong-ui18.dylib` `114c44500228…`，整盘回读 `PASS`），含默认关闭 CPU 对照镜像 `out/daily-use-metalisp-1210`（`ee0e9a80…`，`cmdline=973 B`）与 opt-in Metal 实测镜像 `out/daily-use-metalisp-on-1210`（`f25455ee…`，`cmdline=973 B`，`zizhan_cam_raw10=1 zizhan_cam_metal_isp=1`），结束后清洁重启回 Android。
+
+### 6.1 技术改动与关键突破（`DU-12` + `DU-13` 缩略图收口）
+
+- **Turnip `metal2vulkan` 预编译 AIR `.metallib` 通道打通**：确认 `NativeBridgeMetalFrontend.mm` 明确拒绝运行时源码编译（`newLibraryWithSource:` 返回 `Metal source is not compiled on this device`），必须经 `newLibraryWithData:error:` 装载预编译 `MTLB` AIR 字节流。现直接用 `kZizhanCamMetalIspMsl`（`MTLLanguageVersion2_4`）在 macOS 编译生成 **14,084 字节 `MTLB`（`sha256=a945d0be…`）** 嵌入 `userland/zizhan-cam-metal-isp-lib.h`，由 `userland/zizhan-avcapture18.h` 动态 `dlopen(Metal.framework)` 优先走 `newLibraryWithData:`，保留 `newLibraryWithSource:` 二级路径与无缝 CPU SoftISP v2 三级自动回退。
+- **零分配内核 RAW10 透传（默认关闭，opt-in `zizhan_cam_raw10=1`）**：
+  - `userland/zizhan-cam-proto.h`：在保留位 `reserved[0..9]` 无 ABI 破坏地打包 `ZizhanCamRaw10Meta`（新增 `ZIZHAN_CAM_FLAG_RAW10=(1u<<5)`、`ZIZHAN_CAM_CMD_RAW10_OFF=0x300` / `ON=0x301` 与 `zizhan_cam_raw10_stats()`）。
+  - `drivers/PongPower/ZizhanCamStream.h`：默认 `gRaw10Mode=0`（100% 保持既有 CPU SoftISP v2）；开启 `zizhan_cam_raw10=1` 时复用 `gFrameBuf` 零额外分配直接透传 MIPI RAW10 与实算统计，并记录 `raw10=%u isp_us=%llu` 耗时遥测。
+  - `userland/zizhan-avcapture18.h`：将 `zcam_convert_raw10_to_bgra()` 同时接入实时取景/视频/QR 管线（`zcam_pump_tick`）与快门 JPEG 拍照管线（`zcam_pout_capture`）。
+- **原版 `Camera.app` 左下角实拍缩略图**：`userland/zizhan-stock-camera18.h` 新增 `54×54` 白框圆角缩略图组件 `g_zscam.thumb_view`，在 `zscam_photo_done` 拍照完成后实时刷新。
+- **主机回归**：`cam-metal-isp.py`（补齐 `MTLB` `newLibraryWithData:` GPU 实跑断言）、`zizhan-cam-color.py`（209 用例 + RAW10 元数据/统计一致性）、`avcapture18.py`、`cam-isp.py`、`check-daily-use-host.py`、`check-display-host.py` 全绿。
+
+### 6.2 Adreno 730 实机 A/B 对比与 `DU-28`/`DU-29` 核验证据
+
+| 任务 ID | 结论 | 实机核验证据摘要 |
+| --- | --- | --- |
+| **DU-12** | **`DONE`（实机 opt-in 首通，CPU 默认回退完好）** | **Phase A（默认 CPU SoftISP v2，`raw10=0`）**：内核 `ZIZHAN_CAM_ISP` 耗时 **`320.0–349.7 ms/帧`**（~2.9 fps），实屏验真左下角 `54×54` 缩略图回显正常（`du12-2-cpu-after-shutter-thumb.jpg`）。<br>**Phase B（Adreno 730 Turnip Metal Compute SoftISP，`raw10=1`）**：日志首现 `Zizhan avcap18: METAL_ISP READY dev=Turnip Adreno (TM) 725 out=960x720`，27 秒内于 Adreno GPU 连续渲染 **420+ 帧（~16–20 fps，取景帧率提升约 6×）**；内核 `isp_us` 骤降 **80–150×**（`OV13B10 2.17–4.98 ms`、`IMX596 1920×1080 6.72–8.71 ms`）；GPU 稳态单帧（完整 5×5 MHC 去马赛克 + LSC + 双色温 CCM + sRGB OETF + 回读）仅 **`10.5–30.0 ms`**（`#60 10.46 ms / #90 14.08 ms / #120 15.24 ms / #210 17.94 ms / #420 21.44 ms`）；三摄（`1x / 0.6x / 前置`）+ 2 次快门（`371 KB / 514 KB`）+ 左下角缩略图实屏全通，`0` Metal 错误、`0` 崩溃。<br>**诚实画质说明**：暗室高增益（`dgain=12.79x`）下当前 Metal 着色器尚未实现 CPU SoftISP v2 的高 ISO 色度 3×3 与时域降噪，暗部彩色颗粒较 CPU v2 明显，因此继续保持 `zizhan_cam_raw10=0` 默认安全回退，待后续补齐 GPU 色度降噪及用户在场白天主观对比后再评估默认开启。 |
+| **DU-28** | **`DONE`** | `VPU-05` 1080p H.264/HEVC 多分辨率/并发/B 帧重排/动态分辨率切换/强杀恢复全链路在 Batch 3 同核复验（`klog-batch3-soak.txt` `ZIZHAN_VT_BENCH18` 11 阶段全绿：`H264_1080P_DONE 54.5 fps`、`HEVC_1080P_DONE 59.0 fps`、`CONCURRENT_DONE`、`BFRAME_DONE 4/4`、`DYNRES_DONE 40 frames`、`SIGKILL_RECOVERY_DONE`、`zc_frames=170, quarantine=0, auto_offs=4`），并与 Safari 1080p 实播（`sw_bands=0`）形成完整硬解健壮性证据。 |
+| **DU-29** | **`DONE`** | `ZIZHAN_VT_BENCH18` Stage 5 `4K_GATE_DONE` 在 Batch 3 同核复验通过：`st=0 hw=0 ons=1 quarantine=0 sw_4k_fallback=1`——`>1920×1088` 码流自动平滑回退软解、不触发 VPU 复位/SMMU fault，且紧接着的 Stage 6–11 1080p 硬解立即可用（`zc_frames=170, quarantine=0`）。 |

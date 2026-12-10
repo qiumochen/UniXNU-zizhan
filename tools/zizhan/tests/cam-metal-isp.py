@@ -14,6 +14,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 HDR = ROOT / "userland" / "zizhan-cam-metal-isp.h"
+LIB_HDR = ROOT / "userland" / "zizhan-cam-metal-isp-lib.h"
 
 
 def main() -> int:
@@ -53,6 +54,7 @@ def main() -> int:
                 f'#include <stdint.h>\n'
                 f'#include <stdio.h>\n'
                 f'#include "{HDR}"\n'
+                f'#include "{LIB_HDR}"\n'
                 "static void pack_raw10_const(uint8_t *buf, uint32_t w, uint32_t h, uint32_t stride, uint16_t v) {\n"
                 "    uint8_t hi = (uint8_t)(v >> 2);\n"
                 "    uint8_t lo = (uint8_t)(v & 3u);\n"
@@ -71,7 +73,13 @@ def main() -> int:
                 "        if (!dev) { printf(\"SKIP_NO_MTL_DEV\\n\"); return 0; }\n"
                 "        NSError *err = nil;\n"
                 "        NSString *src = [NSString stringWithUTF8String:kZizhanCamMetalIspMsl];\n"
-                "        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];\n"
+                "        assert(sizeof(kZizhanCamMetalIspMetallib) > 1024u);\n"
+                "        assert(kZizhanCamMetalIspMetallib[0] == 'M' && kZizhanCamMetalIspMetallib[1] == 'T' &&\n"
+                "               kZizhanCamMetalIspMetallib[2] == 'L' && kZizhanCamMetalIspMetallib[3] == 'B');\n"
+                "        dispatch_data_t dd = dispatch_data_create(kZizhanCamMetalIspMetallib, sizeof(kZizhanCamMetalIspMetallib),\n"
+                "                                                  nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);\n"
+                "        id<MTLLibrary> lib = [dev newLibraryWithData:dd error:&err];\n"
+                "        if (!lib) { lib = [dev newLibraryWithSource:src options:nil error:&err]; }\n"
                 "        if (!lib) {\n"
                 "            fprintf(stderr, \"MSL compile failed: %s\\n\", err.localizedDescription.UTF8String);\n"
                 "            return 2;\n"

@@ -48,6 +48,7 @@ static volatile int gDesiredMode = 0;   /* 0=off, 1=back_1x, 2=front, 3=back_qr,
 static volatile int gActiveSensor = 0;  /* 0=off, 1=imx766, 2=imx596, 4=ov13b10 */
 static volatile int gCamHwInFlight = 0; /* >0 across openHardware, fallback, streaming, and teardown */
 static volatile int gAfRequested = 0;
+static volatile int gRaw10Mode = 0;
 static volatile uint64_t gLeaseUntilTicks = 0;
 static uint8_t *gFrameBuf[ZIZHAN_CAM_FRAME_SLOTS] = {};
 static ZizhanCamFramePool gFramePool{};
@@ -859,28 +860,44 @@ struct StreamSession {
       rotCwDeg = int(rotOverride);
     }
 
-    const uint16_t meanLuma = zizhan_cam_isp_raw10_to_bgra_calibrated(
-        const_cast<const uint8_t *>(rawVa), rawW, rawH, rawStride,
-        hwPos, bayerOrder, rotCwDeg, mirrorX, 0,
-        ae.black_level, awbR, awbB, ae.gain_q8, 1, &smoothDgainQ8,
-        bgra, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H,
-        &mean10, &r10, &g10, &b10);
+    const uint64_t ispT0 = readCntvct();
+    const size_t rawFrameBytes = size_t(rawStride) * size_t(rawH);
+    const bool useRaw10 = (__atomic_load_n(&gRaw10Mode, __ATOMIC_ACQUIRE) != 0) &&
+                          !stampQr && (rawFrameBytes > 0u) && (rawFrameBytes <= ZIZHAN_CAM_OUT_BYTES);
+    uint16_t meanLuma = 0u;
+    if (useRaw10) {
+      (void)zizhan_cam_raw10_stats(
+          const_cast<const uint8_t *>(rawVa), rawW, rawH, rawStride,
+          bayerOrder, ae.black_level, &smoothDgainQ8,
+          &mean10, &r10, &g10, &b10);
+      memcpy(bgra, const_cast<const uint8_t *>(rawVa), rawFrameBytes);
+      meanLuma = uint16_t((mean10 > ae.black_level) ? ((mean10 - ae.black_level) >> 2) : 0u);
+    } else {
+      meanLuma = zizhan_cam_isp_raw10_to_bgra_calibrated(
+          const_cast<const uint8_t *>(rawVa), rawW, rawH, rawStride,
+          hwPos, bayerOrder, rotCwDeg, mirrorX, 0,
+          ae.black_level, awbR, awbB, ae.gain_q8, 1, &smoothDgainQ8,
+          bgra, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H,
+          &mean10, &r10, &g10, &b10);
 
-    if (gTemporalBuf) {
-      zizhan_cam_temporal_denoise_bgra(
-          bgra, gTemporalBuf, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H,
-          ZIZHAN_CAM_OUT_STRIDE, ae.gain_q8, &temporalValid);
+      if (gTemporalBuf) {
+        zizhan_cam_temporal_denoise_bgra(
+            bgra, gTemporalBuf, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H,
+            ZIZHAN_CAM_OUT_STRIDE, ae.gain_q8, &temporalValid);
+      }
+      if (gPostScratchBuf) {
+        zizhan_cam_postprocess_bgra(
+            bgra, gPostScratchBuf, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H,
+            ZIZHAN_CAM_OUT_STRIDE, ae.gain_q8);
+      }
     }
-    if (gPostScratchBuf) {
-      zizhan_cam_postprocess_bgra(
-          bgra, gPostScratchBuf, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H,
-          ZIZHAN_CAM_OUT_STRIDE, ae.gain_q8);
-    }
+    const uint64_t ispUs = ((readCntvct() - ispT0) * 1000000ull) / readCntfrq();
 
     uint16_t flags = ZIZHAN_CAM_FLAG_OPTICAL;
     if (hwPos != reqPos) { flags |= ZIZHAN_CAM_FLAG_FALLBACK; }
     if (hwPos == 1) { flags |= ZIZHAN_CAM_FLAG_MAIN_IMX766; }
     if (afLocked) { flags |= ZIZHAN_CAM_FLAG_AF_LOCKED; }
+    if (useRaw10) { flags |= ZIZHAN_CAM_FLAG_RAW10; }
     if (stampQr) {
       zizhan_cam_stamp_test_qr(bgra, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H);
       flags |= ZIZHAN_CAM_FLAG_QR_STAMP;
@@ -896,8 +913,9 @@ struct StreamSession {
       applySensorAe();
     }
     if (slotIdx == 15u || (slotIdx > 0u && (slotIdx % 45u) == 0u)) {
-      IOLog("ZIZHAN_CAM_ISP: req=%d hw=%d raw_rgb=%u/%u/%u mean10=%u luma8=%u exp=%u gain_q8=%u awb=%u/%u dgain_q8=%u\n",
-            reqPos, hwPos, r10, g10, b10, mean10, meanLuma, ae.exposure_lines, ae.gain_q8, awbR, awbB, smoothDgainQ8);
+      IOLog("ZIZHAN_CAM_ISP: req=%d hw=%d raw10=%u isp_us=%llu raw_rgb=%u/%u/%u mean10=%u luma8=%u exp=%u gain_q8=%u awb=%u/%u dgain_q8=%u\n",
+            reqPos, hwPos, useRaw10 ? 1u : 0u, (unsigned long long)ispUs,
+            r10, g10, b10, mean10, meanLuma, ae.exposure_lines, ae.gain_q8, awbR, awbB, smoothDgainQ8);
     }
 
     uint64_t tsNs = 0;
@@ -907,9 +925,9 @@ struct StreamSession {
     hdr.magic          = ZIZHAN_CAM_MAGIC;
     hdr.version        = ZIZHAN_CAM_VERSION;
     hdr.sensor_pos     = uint16_t(reqPos);
-    hdr.width          = ZIZHAN_CAM_OUT_W;
-    hdr.height         = ZIZHAN_CAM_OUT_H;
-    hdr.stride         = ZIZHAN_CAM_OUT_STRIDE;
+    hdr.width          = useRaw10 ? rawW : ZIZHAN_CAM_OUT_W;
+    hdr.height         = useRaw10 ? rawH : ZIZHAN_CAM_OUT_H;
+    hdr.stride         = useRaw10 ? rawStride : ZIZHAN_CAM_OUT_STRIDE;
     hdr.exposure_lines = ae.exposure_lines;
     hdr.analog_gain_q8 = ae.gain_q8;
     hdr.awb_r_q8       = awbR;
@@ -919,6 +937,9 @@ struct StreamSession {
     hdr.flags          = flags;
     hdr.af_dac         = afDac;
     hdr.timestamp_ns   = tsNs;
+    if (useRaw10) {
+      zizhan_cam_hdr_pack_raw10_meta(&hdr, hwPos, bayerOrder, rotCwDeg, mirrorX, ae.black_level, smoothDgainQ8);
+    }
 
     uint32_t seq = 0u;
     IOLockLock(gLock);
@@ -1157,6 +1178,12 @@ static int camCtrl(int cmd) {
     IOLog("ZIZHAN_RECEIVER_MODE: mode=%s (%d)\n", rcv ? "earpiece-top-0x40" : "stereo-speaker", rcv);
     return 0;
   }
+  if (cmd == ZIZHAN_CAM_CMD_RAW10_OFF || cmd == ZIZHAN_CAM_CMD_RAW10_ON) {
+    const int on = (cmd == ZIZHAN_CAM_CMD_RAW10_ON) ? 1 : 0;
+    __atomic_store_n(&gRaw10Mode, on, __ATOMIC_RELEASE);
+    IOLog("ZIZHAN_CAM_STREAM: raw10_mode=%d\n", on);
+    return 0;
+  }
   if (cmd < 0 || cmd > 4) {
     return EINVAL;
   }
@@ -1242,9 +1269,13 @@ static void start() {
   if (!gLock) {
     return;
   }
+  uint32_t raw10Boot = 0u;
+  (void)PE_parse_boot_argn("zizhan_cam_raw10", &raw10Boot, sizeof(raw10Boot));
+  __atomic_store_n(&gRaw10Mode, raw10Boot ? 1 : 0, __ATOMIC_RELEASE);
   zizhan_cam_pool_init(&gFramePool);
   zizhan_cam_register(camCtrl, camFrame);
-  IOLog("ZIZHAN_CAM_STREAM: registered 960x720 3-camera + AF + haptics + receiver sysctl service (idle=0mW)\n");
+  IOLog("ZIZHAN_CAM_STREAM: registered 960x720 3-camera + AF + haptics + receiver sysctl service (idle=0mW raw10=%u)\n",
+        raw10Boot ? 1u : 0u);
 }
 
 } // namespace zizhan_cam_stream

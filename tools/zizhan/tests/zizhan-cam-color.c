@@ -320,6 +320,20 @@ int main(void) {
         const uint8_t *pr = out + ((size_t)(h / 2u) * w + (w - 20u)) * 4u;
         assert(abs((int)pl[2] - (int)pl[0]) < 24); /* chroma speckle crushed from 60 -> <24 */
         assert((int)pr[1] - (int)pl[1] > 120);     /* sharp luminance step preserved */
+
+        /* DU-12 RAW10 passthrough metadata pack/unpack + stats parity with calibrated SoftISP */
+        ZizhanCamFrameHeader hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        zizhan_cam_hdr_pack_raw10_meta(&hdr, 4, ZIZHAN_BAYER_GRBG, 270, 1, 64u, 208080u);
+        ZizhanCamRaw10Meta meta = zizhan_cam_hdr_unpack_raw10_meta(&hdr);
+        assert(meta.hw_pos == 4u && meta.bayer_order == ZIZHAN_BAYER_GRBG &&
+               meta.rot_cw_deg == 270u && meta.mirror_x == 1u &&
+               meta.black_level == 64u && meta.dgain_q8 == 208080u);
+        uint16_t m10 = 0, r10 = 0, g10 = 0, b10 = 0;
+        uint32_t dg_stats = 0u;
+        uint32_t ret_dg = zizhan_cam_raw10_stats(raw, w, h, stride, ZIZHAN_BAYER_GRBG, 64u, &dg_stats,
+                                                 &m10, &r10, &g10, &b10);
+        assert(ret_dg == dg_stats && dg_stats == dg && m10 > 64u && g10 > 64u);
         free(raw); free(out); free(scr);
         ++g_cases;
     }

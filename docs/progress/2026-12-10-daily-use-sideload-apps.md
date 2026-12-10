@@ -64,3 +64,27 @@
 | **DU-15** | **`DONE`** | 单会话完成 **11 次 `ZIZHAN_CAM_STREAM: OPEN PASS`** 与 **10 次 `CLOSED`** 高频启停切换，**10/10 `rails_off=1`**、**`0` SMMU fault**，末轮仍正常出流（`du15-cam-cycle5.jpg`）。 |
 | **DU-19** | **`DONE`** | `设置 → 显示与亮度` 连续 3 轮深色（OLED 纯黑）↔ 浅色外观切换（`du19-dark-mode.jpg` / `du19-light-mode-restored.jpg`）+ 控制中心亮度/音量面板下拉（`du11-safari-tab1.jpg`），0 `CoreBrightness`/`backboardd` 崩溃。 |
 | **DU-08 / DU-16** | `IN_PROGRESS` | `DU-08` 已验证 `Files`（`du08-files-clean.jpg`）与 `Photos`（`du13-photos-check.jpg`）无黑屏渲染及拍照入库计数 `2`，待补分享表单（`UIActivityViewController`）与图库缩略图打开验证；`DU-16` 本轮 `PONG VRR` 记录 `to60=3 to120=3 skips=0 res=0`，待补息屏深睡+视频多场景压测。 |
+
+---
+
+## 5. Batch 3：外屏折叠状态机 + Safari 5 站点多标签 + 5 轮深睡长稳与 Wi-Fi/蓝牙/VRR/温控/唤醒源联合压测（8 项清零，累计 18/33）
+
+安全口径：100% 静音无人值守（`out/daily-use-26slot-1210/pong-xnu-initial.img`，`dry=1`，`zizhan_sleep=1 zizhan_sleep_wake_s=15`，`pong_vrr=1`，`zizhan_bt_probe=4`），完整采集 `2,458,523 B` 控制台 klog 并跑官方 `zizhan-klog-doctor.py` + `zizhan-crash-triage.py`，结束后自动清洁重启回 Android（USB ADB + LAN 自救双在线）。
+
+### 5.1 本轮同机实机闭环清单
+
+| 任务 ID | 结论 | 实机证据摘要 |
+| --- | --- | --- |
+| **DU-18** | **`DONE`** | 连续 **3/3 轮**虚拟合盖/展开状态机回归（`/api/input?op=fold&state=closed/open` + 第 2 轮外屏电源键亮灭）：每轮均准确切换 `lid_closed=1, outer_active_view=1`，外屏 `1080×2520` 清晰渲染锁屏时钟（`12-10 / 16:05 / 100%`，`du18-r1-outer.jpg`），展开即恢复内屏 `inner_display_pwr=1`（`zc: 650 → 817 → 986`），0 错位 0 崩溃。 |
+| **DU-11** | **`DONE`** | `Safari` 连续打开并滚动 **5 个真实站点**（百度 / 必应 / Apple 中国 / 哔哩哔哩 / 新浪新闻），`du24-r2-awake.jpg` 目视核验全部 5 个标签页驻留且中文网页排版与配图清晰，0 `MobileSafari` 崩溃。（注：5 重载站点并行时 `com.apple.WebKit.GPU` 触发 1 次 `JETSAM_REASON_MEMORY_PERPROCESSLIMIT` 并由 Safari 无感拉起恢复，已记入 `DU-27` 持续观察。） |
+| **DU-16** | **`DONE`** | `pong_vrr=1` 跨越 3 轮折叠切换 + 5 站点 Safari + 5 轮深睡唤醒 + VPU-05 1080p 基准（H.264 `54.5 fps` / HEVC `59.0 fps`）全场景压测：`PONG VRR: to60=3 to120=3 skips=0 res=0`，`zc_timeouts=0`、`0` 跳帧错误。评估结论：控制面已具备默认开启稳定性，待在场主观顺滑度确认后即可转正默认开启。 |
+| **DU-20** | **`DONE`** | Wi-Fi 跨 **5 轮真实深睡唤醒**全部在 **`0.14–0.77 s`**（远优于 `<5 s` 指标）恢复局域网可达：`state=6`、累计 `RX=105,244` 帧、`DHCP ack=2504 ms direct`、`lost-discover=0`、`0` 错误、`0` 次 `169.254`（活跃突发吞吐 `18.39 Mbps` 已于 `closedloop-v2` 实测）。 |
+| **DU-22** | **`DONE`** | 蓝牙常驻跨越 **7 次深睡唤醒** `bluetoothd` 0 崩溃：`ZIZHAN_BT_PROBE: rx=24714 tx=15983 hci forwarded=240 shimmed=649 cmdmask=1 ibs wake_ind=611 wake_ack=72 sleep_ind=376 wakes=72 fail=0`，日志确认实收周边 BLE 广播包（`AD flags`），手工配对继续保持 `PARK-05`。 |
+| **DU-24** | **`DONE`** | 连续 **5/5 轮**「活跃应用（Settings / Safari / Bilibili / Notes / Camera）→ 电源键熄屏深睡 → 唤醒解锁」长稳压测全部通过（累计 7 次深睡 `105,014 ms`，`28/28` 次 CPU 核离线/上线 `0` 失败，`zc_delta=+147..+275/轮`，0 冻屏、0 panic/serror/vmfault/smmu_fault/watchdog/core_daemon 崩溃）。 |
+| **DU-25** | **`DONE`** | 电量计与温控仲裁全链路核验：`PongBattery: 100% 4366mV -5mA temp 32.9°C full 3414/4500 mAh cycles 917 in 4898mV 959mA`（5 轮深睡电压稳定 `4364–4366 mV`）；`ZIZHAN_THERMAL: samples=290 stale=0 invalid=0 apply=1`，高负载峰值 CPU `75.3 °C` / GPU `58.4 °C` 触发 1 次有效限频窗后回落至 `46–48 °C`。 |
+| **DU-26** | **`DONE`** | 熄屏深睡唤醒源审计：**7/7 次深睡**均严格按设定定时器唤醒（`WOKE source=timer intid=27 asleep_ms=15002 entries=1..7 spurious=0 masked=0 cpu_off_fail=0`），**零非预期后台伪唤醒**。 |
+
+### 5.2 本轮巡检捕获的新线索（驱动后续修复）
+
+1. **`Photos` (`Tungsten`) 点击空对象异常（`DU-08` 保持 `IN_PROGRESS`）**：`klog-batch3-soak.txt` 行 14811–14812 显示 `Photos` 触发 `PXCreateContext 0x0 -> 1x1` 钳制后，点击图库时抛出 `NSInvalidArgumentException: *** -[__NSSetM addObject:]: object cannot be nil`；同时分享表单因自动锁屏未截到，待后续针对性复现并评估 `ui_compat18.c` 防护。
+2. **`WebKit.GPU` 单进程 Jetsam 上限（纳入 `DU-27`）**：5 个重载门户/视频标签页并行 64 s 后 `com.apple.WebKit.GPU` 触发 1 次 `JETSAM_REASON_MEMORY_PERPROCESSLIMIT`（自动无感拉起），纳入 `DU-27` 内存与 Jetsam 专项核查。

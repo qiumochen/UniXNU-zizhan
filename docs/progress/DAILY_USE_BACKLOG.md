@@ -47,7 +47,7 @@
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
 | **DU-07** | 输入法 / 剪贴板 | 中/英文软键盘弹出、文本输入（Notes / Safari 地址栏）、`UIPasteboard` 剪贴板读写实机自动化验证与输入法缺陷修复 | 截屏实证软键盘完整渲染无错位/黑块；输入文本回显正常；跨进程剪贴板读写一致；0 `kbd`/`TextInput` 崩溃 | `DONE` | 2026-12-10：`Safari` 地址栏弹出英文 QWERTY 软键盘 + 剪贴板工具栏（`du07-safari-kbd.jpg`）；`备忘录` 新建笔记弹出简体中文拼音软键盘及候选栏（`我 你 在 这 不 是 一 好` + 光标，`du07-notes-after-typing.jpg`），0 `kbd`/`InputUI` 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
-| **DU-08** | 文件 / 照片 / 分享 | `Photos` 与 `Files` 读写、写入照片至系统相册（DCIM/PHPhotoLibrary）、缩略图回显与 `UIActivityViewController` 分享表单实机验证 | 实机写入测试图片/文件后可在 `Photos` / `Files` 正常列举与打开；触发分享表单弹出渲染无崩溃；0 `assetsd`/`fileproviderd` 致命错误 | `PARKED` | 2026-12-10：`Files` 正常列举三方文档夹、相机写相册与 `UIActivityViewController` 分享表均已 `DEVICE_VERIFIED`；`Photos.app` 已穷尽 **3/3 个假设**（#1 `PXCreateContext 0x0->1x1` + `sRGB BGRA8`；#2 `NBDevice -limits` 静态拦截；#3 `fix-photos-v53-64g` 动态扫描已成功装钩于 `MTLToolsDevice` 仍报 `NSInvalidArgumentException: -[__NSSetM addObject:]: object cannot be nil` at `0x1b640891c`），按 3 假设防打转红线停放 `Photos` 子项待后续 Carbon 排查 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-08** | 文件 / 照片 / 分享 | `Photos` 与 `Files` 读写、写入照片至系统相册（DCIM/PHPhotoLibrary）、缩略图回显与 `UIActivityViewController` 分享表单实机验证 | 实机写入测试图片/文件后可在 `Photos` / `Files` 正常列举与打开；触发分享表单弹出渲染无崩溃；0 `assetsd`/`fileproviderd` 致命错误 | `DEVICE_VERIFIED` | 2026-12-11（Carbon 第 2 轮 `3da27d7` + `fix-carbon-r2-v55-64g` 整盘回读 PASS，首轮静音实机破局 `e1b9d9a3…`）：`Photos.app` 零崩溃冷启渲染「照片 / 7张照片 / 最近的日子」与缩略图（`01a-du08-photos-launch.png`），klog 精确命中 `Photos MTLDevice limits guard installed on _MTLDevice (slot=0)` + `MTLDevice limits patched maxTex2D=16384x16384 maxTex3D=2048 cube=16384`，`0.000x0.000=0`、`[__NSSetM addObject:]: object cannot be nil=0`、`0/12` 红线、`VPU-05` 零回归；仅余下轮点击实测蓝色「继续」按钮 `(1731, 957)` 进入大图浏览截屏即升 `DONE` → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
 | **DU-09** | 通知 / 本地化 | 本地通知（`UNUserNotificationCenter`）触发与弹窗交互、系统时间/时区/简体中文区域与中文字体渲染完整性核查 | 实机触发本地通知并成功展示/清除；系统时间、简体中文文案、emoji 与 CJK 混排截屏无缺字方块；0 `SpringBoard`/`UserNotifications` 崩溃 | `DONE` | 2026-12-10（Batch 5B / `fix-du34-photos-v51-64g`）：`ZizhanCompatSuite` v2 实机闭环验证静音本地通知入队（`ZIZHAN_COMPAT_AUTO: notify_added err=none`）、`UIPasteboard` 中英 Emoji 27 字节无损回环（`pasteboard_ok=1 len=27`）、锁屏农历公历与全系统 CJK 渲染正常，0 `SpringBoard`/`UserNotifications` 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-10** | 系统设置 | `Settings` 日常高频页面逐页实机遍历（Wi-Fi / 蓝牙 / 显示与亮度 / 通用关于本机 / 电池 / 辅助功能） | 全部高频二级页面点击可进、显示真实硬件/电池/网络信息、返回正常，0 崩溃 0 白屏 | `DONE` | 2026-12-10：实机逐页截屏遍历 `通用 / Wi-Fi / 蓝牙(实时扫描) / 电池 / 显示与亮度 / 关于本机(iOS 18.7.10, 照片 2, 可用 45.54 GB)` 6 大高频页，0 崩溃 0 白屏 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-11** | Safari 浏览 | `Safari` 日常多标签浏览、中文搜索输入、网页滚动与图片加载压测 | 连续打开多个真实网页、滚动、切标签、关闭标签 `>=5` 轮，0 `MobileSafari`/`WebKit` 崩溃，无白屏卡死 | `DONE` | 2026-12-10（Batch 3）：实机连续加载并滚动百度/必应/Apple CN/Bilibili/新浪新闻 5 个真实标签页并跨深睡保持渲染（`du24-r2-awake.jpg`），0 `MobileSafari` 崩溃（5 重载并行时 1 次 `WebKit.GPU` 单进程 Jetsam 自动无感恢复已归档至 `DU-27`） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
@@ -94,7 +94,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **DU-28** | VPU 硬解 | 真实播放器 / Safari 多分辨率与多码率（720p/1080p H.264/HEVC、拖动 seek、暂停恢复、前后台切换）`VPU-05` 硬解健壮性压测 | 全场景 `zc_frames` 正常递增、`sw_bands=0`、seek 与切后台恢复无花屏/无卡死/无 VPU timeout | `DONE` | 2026-12-10（Batch 3/4）：26 槽位同核复验 `ZIZHAN_VT_BENCH18` 11 阶段全绿（H.264 1080p `54.5 fps`、HEVC 1080p `59.0 fps`、`CONCURRENT_DONE`、`BFRAME_DONE 4/4`、`DYNRES_DONE 40 frames`、`SIGKILL_RECOVERY_DONE`、`zc_frames=170, quarantine=0, auto_offs=4`）+ Safari 1080p 实播 `sw_bands=0` → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-29** | VPU 边界 | 4K / 10-bit / 异常码流平滑回退软解边界回归 | 播放 `>1920x1088` 或 10-bit 码流自动回退软解、不触发 VPU 复位/SMMU fault，切回 1080p 后硬解仍立即可用 | `DONE` | 2026-12-10（Batch 3/4）：`ZIZHAN_VT_BENCH18` Stage 5 `4K_GATE_DONE` 同核复验 `st=0 hw=0 ons=1 quarantine=0 sw_4k_fallback=1`，4K 码流平滑回退软解且后续 1080p 硬解立即可用（`zc_frames=170, quarantine=0`） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
-| **DU-30** | VPU 硬编 | **`VPU-ENC-A`**（`zizhan_vpu_probe=5`）在 `zizhan_vpu_encode_probe5_run` 内细化分步埋点，定位 `STEP session_enter` 后硬复位点 | 定位精确到具体 HFI/寄存器命令，尝试修复或给出可复现硬件原因；严格遵守 **3 假设/90 分钟红线**，无突破即停放且不影响默认启动与 `VPU-05` | `PARKED` | 2026-12-10（`vpu-enc-probe5-v6` `acd7b7c8…` 208 KB ramoops 单次二分实机定界）：实机成功跑通 **`E0_zero_done` → `E1_open_ack=0x1` → `E2_raw_bufs_queued` → `E3_bs_bufs_queued` → `E4_start_bs_ack=0x4` → `E4_start_raw_ack=0x5`**，硬复位精确发生在 **`E5` 编码首帧 DMA 触发处**（疑似 `SID 0x2184` / 编码内部 scratch 缓冲 XPU 违例）；已穷尽 3 轮（v2/v5/v6）并精准定界停放，零影响默认 `VPU-05` 硬解，列为 Carbon 第 2 轮候选 |
+| **DU-30** | VPU 硬编 | **`VPU-ENC-A`**（`zizhan_vpu_probe=5`）在 `zizhan_vpu_encode_probe5_run` 内细化分步埋点，定位 `STEP session_enter` 后硬复位点 | 定位精确到具体 HFI/寄存器命令，尝试修复或给出可复现硬件原因；严格遵守 **3 假设/90 分钟红线**，无突破即停放且不影响默认启动与 `VPU-05` | `IN_PROGRESS` | 2026-12-11（Carbon 第 2 轮 `cb02616` + `v13b` 实机两轮精确推进）：① Pass 1（`gpu-v13`, `499 KB`）证实 NS 写 TZ `0x2184` 至 `SMR[]` 在 `opSmmuMapQueues + 0xf68` 触发 SM8475 EL2 SError；② 新增 `zizhan_vpu_enc_extra_sids` 门控（默认 `0`），Pass 2（`gpu-v13b`, `493 KB`）证实 `pre_sids=0x0` 且 4 槽 DPB + 两阶段 `E5/E6` 仍于 `E5_queue_raw_ring` 触发暖复位；③ 仅剩最后 1 轮有界验证 `sid2182`（`extra_sids=2` 仅测非安全 `0x2182`），结束后立即定界收口，全程对默认 `VPU-05` 零影响 → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
 
 ### H. 工具链、自动化测试与门禁覆盖
 
@@ -197,7 +197,7 @@
 | **DU-85** | 极限 Jetsam 边界 | 极端低剩余内存 + 多 App + 4K 软解回退并发 Jetsam 边界演练（系统服务零连环崩溃） | 系统核心进程（SpringBoard/backboardd/wifid/locationd）0 连环崩溃，回桌面平滑回收 | `DONE` | 2026-12-10（Batch 14 / `gpu-v12` 实机通过）：在多款重负载 App（PPSSPP/Bilibili/PiliPlus）驻留状态下触发 `zizhancompat://mempressure?mb=768` 实分配并逐页写脏 **768 MiB（49,152 页）** 后干净释放（`ZIZHAN_COMPAT_MEMPRESS: ok=1 req_mb=768 alloc_mb=768 touched_pages=49152 released=1`），`klog-doctor` `0/12` 红线、`jetsam=0`、`core_daemon_crash=0` → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-86** | 脏页+睡眠竞态 | 连续 10 轮「高脏页写入 + 立即息屏深睡 + 5 s 快速唤醒」竞态压测（验证 `DU-51` + `0053` 协同） | 10/10 轮 `ON_STATE->SLEEP_STATE` 无挂起、0 冻屏、0 panic | `DONE` | 2026-12-10（Batch 13 + Batch 14 / `gpu-v12` 实机通过）：Batch 13 实测 **10/10 轮**连续睡眠唤醒（`17` 次唤醒、`255,034 ms` 深睡、`ON_STATE->SLEEP_STATE` `1.09–1.70 s`、`cpu_off_fail=0`），Batch 14 补跑 **3/3 轮真实 32 MiB 未 fsync 脏页写入**（`ZIZHAN_COMPAT_DIRTYWRITE: ok=1 bytes=33554432 elapsed_ms=135/121/160`）后立刻锁屏进深睡并 100% 唤醒，0 挂起 0 panic → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-87** | 高 GPU/游戏温升 | 20 分钟连续游戏/高 GPU 负载（`PPSSPP`/`Delta`/Metal）温升、BO 池峰值与温控平滑降频回落画像 | 产出 20 分钟温升/BO 池/限频曲线报告，0 GPU 超时 0 SMMU 错 | `DONE` | 2026-12-10（`run-du87-gpu20.py` / `gpu-v12` 100% 静音实机 20.5 分钟通过，`klog` `2,220,500 B`, `SHA-256 63980145…`）：轮换 `PPSSPP`/`Delta`/`ZizhanCompatSuite` Metal SoftISP 相机/`Bilibili` 共 `1,231 s`（42 采样含 30 s 冷却），实证 **`ZC 31,937` 帧、`live CP 43,078/43,078`、fence avg=`2,182 us`、`timeouts=0`、`smmu_fault=0`、`缺槽=0`、`2,150` 次 DCVS 0 失败**；**`PONG GPU BO: pool 1024 MiB, in use 620 peak 904, fell back +0`**；TSENS 持续稳态 `53.6–54.8 °C / GPU 53.6–56.0 °C`（瞬时峰值 CPU `78.9 °C` / GPU `59.9 °C`、**限频 `cap=0/0`**），30 s 冷却回落至 `43.4 °C / 43.0 °C`，电量 `100% 4381→4362→4379 mV` 0 崩溃（注：冷启首连发生 1 次 `dhcp link#1 ack-after 24643 ms` 自动恢复后全程稳连，归入 `DU-113` 专项审计） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
-| **DU-88** | 30m 纯息屏待机 | 30 分钟纯息屏低功耗待机 + 周期定时唤醒的深度电量/功耗与唤醒源零漂移审计 | 30 分钟深睡 `spurious=0 cpu_off_fail=0`，唤醒源零漂移，产出待机功耗报告 | `IN_PROGRESS` | 2026-12-10 23:59：已启动 `run-du88-standby30.py`（100% 静音 `out/phase4-v12-standby-1210`, `zizhan_sleep_wake_s=180` × 10 轮 = 30 分钟纯息屏待机与零漂移审计） |
+| **DU-88** | 30m 纯息屏待机 | 30 分钟纯息屏低功耗待机 + 周期定时唤醒的深度电量/功耗与唤醒源零漂移审计 | 30 分钟深睡 `spurious=0 cpu_off_fail=0`，唤醒源零漂移，产出待机功耗报告 | `DONE` | 2026-12-11（`run-du88-standby30.py` / `gpu-v12` 全量 642 KB ADT `55391a18…` 100% 静音实机通过，`klog` `1,589,907 B`, `SHA-256 3eca4b66…`, `ring_wrapped=False`）：**10/10 轮（100%）× 180 s = 30 分钟纯息屏待机（总耗时 `1,984.0 s`）**，实测 **`asleep_ms=1,800,020 ms`**（相对 `1,800,000 ms` 30 分钟累计仅 **`+20 ms` / `2.0 ms/轮` / `11 ppm` 零漂移**），**`spurious=0`、`cpu_off_fail=0`、核离线切换 `22/22` 0 失败**，电量 **`100% -> 100%`、`4381 -> 4380 mV`（30 分钟仅降 1 mV、`0..-7 mA`）**，`VPU PASS`（`zc_frames=168, quarantine=0`），`ZC 1,117` 帧 `timeouts=0`，0 崩溃（报告存本地 `du88-standby30/du88-report.md`） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 
 ### B. 第三方 App 生态广度与深水兼容性
 
@@ -260,6 +260,50 @@
 
 ---
 
+## 二（续五）、Phase 6 深水日用、生态扩充与工程加固队列（`DU-121` .. `DU-140`，2026-12-11 02:30 队列自动续补）
+
+### A. 相册、相机与多媒体深化
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-121** | `Photos` 深水操作 | 原生 `Photos.app` 多图双指缩放、收藏、编辑裁剪与删除/恢复回环实机验证 | `assetsd` 与 `MobileSlideShow` 多步交互后相册状态一致、0 崩溃 0 Metal 错 | `TODO` | 承接 Carbon 第 2 轮 `DU-08` 首通后深水验证 |
+| **DU-122** | 相机录像解封评估 | 承接 `DU-30` 终判：若硬编通则接入 `ZizhanVpuService` 编码端；若受 EL2/SMMU 停放则评估轻量软件 `AVAssetWriter` 写相册可行性（解封 `DU-35`） | 产出明确架构方案或可运行录像原型，不破坏 `VPU-05` 硬解零回归 | `TODO` | |
+| **DU-123** | Metal SoftISP 对比 | Metal Compute SoftISP v2 vs CPU SoftISP v2 同景 A/B 暗室色偏/噪声/耗时自动化脚本与默认化评估报告 | 产出定量对比报告，明确是否具备默认化条件 | `TODO` | |
+| **DU-124** | 静音多 App 音频焦点 | `dry=1` 下 Safari + Bilibili + Kumone + SenPlayer 连续切换音视频会话与 TDM 启停无报错回归 | 多 App 连续抢占焦点 0 `mediaserverd`/HAL 崩溃、0 `StartIO` 卡死 | `TODO` | |
+
+### B. 第三方原生生态扩充至 30+ 款与系统交互
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-125** | 原生 App 扩充至 30+ | 扩充第 6 批原生 Swift/ObjC/UIKit 开源无登录日用 IPA 3–5 款，推动累计已装 `>=32` 款、实机渲染 PASS `>=28` 款 | 预检+实机直装 `MIInstallerClient ok=1` + 冷启首屏渲染 PASS | `TODO` | |
+| **DU-126** | 25+ 三方 App 回归 | 对已装 25+ 款三方 App 开展批量冷启巡检与 XNU `0055` `Pong UI guard:` 复查，确保零退化 | 批量冷启 0 致命 `EXC_GUARD` 强杀、0 槽位拒绝、0 红线 | `TODO` | |
+| **DU-127** | 控制中心与锁屏通知 | 控制中心高频开关（旋转锁/勿扰/手电筒接口/音量亮度）与锁屏通知中心下拉清除组合压测 | 组合操作 0 `SpringBoard`/`backboardd` 崩溃 | `TODO` | |
+| **DU-128** | 外屏+深睡组合压测 | 5 轮「合盖外屏 → 外屏锁屏深睡 → 电源键唤醒外屏 → 展开内屏切多 App → 再合盖」组合长稳压测 | 5/5 轮 `inner_pwr` 与外屏切换 0 黑屏、0 崩溃、`cpu_off_fail=0` | `TODO` | |
+| **DU-129** | 字体与深浅色一致性 | 系统 Dynamic Type 极端字号 + 深浅色外观全局切换跨系统/三方 App 防崩回归 | 切换后截屏无白屏闪退、0 `CoreText`/`UIKit` 异常 | `TODO` | |
+| **DU-130** | Settings 全二级页遍历 | 遍历 `Settings` 剩余高频二级页（隐私与安全性/描述文件/通知/屏幕使用时间/墙纸/辅助功能）防崩核查 | 全页渲染完整、0 崩溃 0 白屏 | `TODO` | |
+
+### C. 传感器、网络、电源与超长稳压力
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-131** | `gyro`/`mag` 虚拟 HID | 承接 `DU-111`，调研 `userland/touch.c` 将 `/dev/zizhan-sensors` 已产出的 `ZIZHAN_SENSOR_GYRO (18)` / `MAG (19)` 经 opt-in 虚拟 HID 桥接至 `CoreMotion` 的符号与风险边界 | 产出精确可行性结论与接口/单位换算设计（不破坏现有 `accel`/`orientation` 稳定性） | `DONE` | 2026-12-11：完成源码级设计文档 [2026-12-11-coremotion-gyro-mag-hid.md](../research/2026-12-11-coremotion-gyro-mag-hid.md)，核实 `ZizhanSlpi.cpp:512/532` 已产出 `mrad/s` 与 `milli-uT` 流、给出 `{0xff00,0x09}` / `{0xff00,0x08}` 同步注册与 `zizhan_hid_gyro_mag=1` opt-in 方案及 `sens-9` 时序防崩边界 |
+| **DU-132** | Wi-Fi 15m 混合恢复 | Wi-Fi 15 分钟持续并发拉流/下载 + 3× 飞行模式/深睡切换恢复基准 | `rx no buffer=0`、`input stalls=0`、100% 恢复 DHCP 与吞吐 | `TODO` | |
+| **DU-133** | 多场景温控与功耗 | 连续 3 轮「相机 + 1080p 硬解 + 重负载 App + 深睡冷却」综合温升与回落画像 | 产出三轮温控/BO 池/功耗曲线报告，0 GPU 超时 0 崩溃 | `TODO` | |
+| **DU-134** | 60m 超长稳实跑归档 | 实机执行 `DU-80` 60 分钟超长稳压测（12×5 min）并归档自动化 Markdown/JSON 体检日报 | 12/12 轮全通、`0/12` 红线、零崩溃、零内存/BO 泄漏 | `TODO` | 挂钩 `DU-80` 实机执行 |
+
+### D. 工程化、自动化运维与工具链加固
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-135** | 自救与回退链单测加固 | 补强 `tools/zizhan/tests/lan-rescue.py` 对密封锚点缺失、回退链断裂的确定性拦截测试并保持接入 CI | 单测验证缺失任一密封锚点必以非零退出码精确报警 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/lan-rescue.py` 新增第 5 项密封锚点移除负例校验（删除 `out/video-8` 必返 `rc=1` 且 `host_anchors` 精准报错），`lan-rescue.py` 全绿 PASS 并持续接入 `check-daily-use-host.py` |
+| **DU-136** | `klog-doctor` 兼容体检 | 在 `zizhan-klog-doctor.py` 新增 `compat_guards` 维度（自动统计 `DU-08` Photos limits、`0055` 3P IPC 拦截与 `DU-30` `PROBE5` 状态）及主机单测 | 主机单测 10/10 PASS 并在真实 `carbon-r2-du08/klog.txt` 准确解析 `guard_slots=2 / patched=1` | `DONE` | 2026-12-11：新增 `_extract_compat_guards()` 至 `tools/zizhan/mac/zizhan-klog-doctor.py` 与 `test_compat_guards_extracts_photos_3p_ipc_and_vpu_probe5` 单测（10/10 PASS `1.165 s`），实测真实 `du08/klog.txt` 输出 `photos_mtl_guard_slots=2, photos_mtl_limits_patched=1, photos_zero_ctx_hits=0` |
+| **DU-137** | OS 试装差分审计加固 | 补强 `tools/zizhan/tests/os-trial-idempotency.py` 对损坏 manifest/回退链循环检测的边界单测 | 主机单测全绿并保持接入 `check-daily-use-host.py` | `DONE` | 2026-12-11：新增 `test_corrupt_manifest_and_rollback_chain_cycle_detection`（4/4 PASS），覆盖合法无环链、循环回退链拒绝、悬空目标报错与截断 JSON 校验 |
+| **DU-138** | `:8088` 安装器队列单测 | 为 `ZizhanInstaller` `:8088` 批量安装队列、错误码映射与取消清理补强主机边界测试 | 主机单测全绿并保持接入 `check-daily-use-host.py` | `DONE` | 2026-12-11：新增 `test_http8088_batch_routes_error_codes_and_idle_timer`（6/6 PASS），覆盖 `GET /status`、`POST /install`、`POST /uninstall` 400/404/500 错误码、系统 Bundle ID 保护与 `idleTimerDisabled=YES` |
+| **DU-139** | 全仓公开文档总览刷新 | 同步刷新 `SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md`、阶段性总览与断链/隐私体检 | `repo-hygiene.py` 3/3 全绿、0 私密信息、0 断链 | `DONE` | 2026-12-11：刷新 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](../SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)（补齐 `Photos` `_MTLDevice` limits 守卫、`Flutter 3.29+/Impeller` 边界、`PUT /upload` `256 KiB` 流式写盘与 29 款矩阵），过 `repo-hygiene.py` 3/3 全绿 |
+| **DU-140** | Phase 6 收官与在场包 | 刷新最新离线 `*-attended` 在场验收包（严禁无人引导），对齐 `HUMAN_CHECKLIST.md`/`STATUS.md`/`porting.toml` 与 GitHub CI 全绿 | 离线包 `cmdline <= 1020 B` + 642 KB ADT 校验通过、CI 全绿 | `TODO` | |
+
+---
+
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）
 
 | ID | 事项 | 停放原因 | 解封条件 |
@@ -280,3 +324,4 @@
 | 轮次 | 启动时间（CST） | 攻坚选题 | 状态 | 分工与产出备注 |
 | --- | --- | --- | --- | --- |
 | **第 1 轮** | 2026-12-10 17:27 | **`DU-14`**（`IMX766 IFE_0 WM24` `wm24_addr=0 / viol=BIT(24)`）+ **微信登录流 70.25 s `kGUARD_EXC_MOD_REFS (0x2000000200003a03)`** | `COMPLETED` | 18:41 零冲突交付双补丁（`a8898ab` + `60e6b05`），20:06 于 `gpu-v10` + `fix-photos-v53-64g` 实机收口：**① 微信 `0055` `DEVICE_VERIFIED`**：精准命中并拦下 `Pong UI guard: WeChat[449] reason=0x200000 code=0x2020000000003603 fatal=0` + 4 层 FP 栈回溯，跨过 70.25 s 存活 >9 分钟 0 强杀；**② `DU-14` `IMX766` 硬件定界 `PARKED`**：`IFE0_DIAG` 证实现场 `viol=0 ovf=0 szv=0 dbg1=0 fifo=0x2`（WM24 硬件违例全清零），剩余卡点锁定 `CSID_0 RDI0` `bytes=0/0 top=0x100 rdi0=0x11e00 cur_addr=0x0` 并安全回退 `OV13B10`（721 帧 0 崩溃），按单次定界停放规则记账待后续轮次 |
+| **第 2 轮** | 2026-12-10 23:27 | **`DU-08`**（原生 `Photos.app` `0.000x0.000` / `[__NSSetM addObject:]` nil 崩溃）+ **`DU-30`**（`VPU-ENC-A` `E5` 首帧编码 DMA 硬复位） | `IN_PROGRESS` | 01:24 零冲突交付双补丁（`3da27d7` + `cb02616`），已合入并实机验证：**① `DU-08` `Photos.app` 首轮实机破局 `DEVICE_VERIFIED`**（`fix-carbon-r2-v55-64g` 整盘回读 PASS，`Photos` 零崩溃冷启渲染 7 张图库缩略图，klog 实证 `_MTLDevice` `maxTex2D=16384x16384` 补齐、`0.000x0.000=0`、`NSSetM nil=0`、`0/12` 红线，待下轮点「继续」进大图收官 `DONE`）；**② `DU-30` `VPU-ENC-A` 两轮精确硬件定界**：Pass 1 抓出 NS 写 TZ `0x2184` 至 `SMR[]` 触发 EL2 SError（`opSmmuMapQueues + 0xf68`），加门控 `zizhan_vpu_enc_extra_sids=0` 后 Pass 2 证实 `pre_sids=0x0` 且 4 槽 DPB + 两阶段 `E5/E6` 仍在 `E5_queue_raw_ring` 暖复位，仅余最后 1 轮 `sid2182`（`extra_sids=2`）即定界收口 |

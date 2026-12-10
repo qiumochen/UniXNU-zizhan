@@ -188,6 +188,22 @@ def main() -> None:
             odoc = json.loads(r_audit_ok.stdout)
             assert odoc["ok"] is True
             assert len(odoc["host_anchors"]) == 8
+
+            # 5. Removing any single sealed anchor must make audit-rollback fail deterministically
+            import shutil
+            shutil.rmtree(root / "out/video-8")
+            r_audit_missing = subprocess.run(
+                ["python3", str(SCRIPT), "audit-rollback"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_audit_missing.returncode == 1, r_audit_missing.stdout + r_audit_missing.stderr
+            mdoc = json.loads(r_audit_missing.stdout)
+            assert mdoc["ok"] is False
+            bad = [a for a in mdoc["host_anchors"] if not a["ok"]]
+            assert any("video-8" in str(a.get("path", "")) or "video-8" in str(a.get("name", "")) for a in bad), bad
     finally:
         srv.shutdown()
         srv.server_close()

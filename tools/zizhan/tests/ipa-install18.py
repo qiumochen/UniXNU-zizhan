@@ -323,6 +323,19 @@ int main(int argc, char **argv) {{
         self.assertIn("if (ioOk && written == contentLen && fsync(fd) == 0)", inst_m)
         self.assertIn("(void)unlink([part fileSystemRepresentation]);", inst_m)
 
+    def test_http8088_batch_routes_error_codes_and_idle_timer(self):
+        # DU-138: Verify :8088 HTTP status/install/uninstall routes enforce explicit 400/404/500
+        # error codes, protect system bundle IDs from uninstall, and keep idleTimerDisabled=YES.
+        inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
+        self.assertIn('strncmp(hdr, "GET /status", 11) == 0', inst_m)
+        self.assertIn('strncmp(hdr, "POST /install", 13) == 0', inst_m)
+        self.assertIn('strncmp(hdr, "POST /uninstall", 15) == 0', inst_m)
+        self.assertIn('send_http_text(cfd, 400, "Bad Request"', inst_m)
+        self.assertIn('send_http_text(cfd, 404, "Not Found"', inst_m)
+        self.assertIn('send_http_text(cfd, 500, "Internal Server Error"', inst_m)
+        self.assertIn('拒绝卸载无效或受保护的 Bundle ID', inst_m)
+        self.assertIn("application.idleTimerDisabled = YES;", inst_m)
+
 
 if __name__ == "__main__":
     unittest.main()

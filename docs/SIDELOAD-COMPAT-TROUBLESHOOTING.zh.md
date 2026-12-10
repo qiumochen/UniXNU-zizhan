@@ -19,13 +19,15 @@
 - **XML + DER 双 Entitlement 完整保留**：重签前提取并原样回写 `CSSLOT_ENTITLEMENTS (5, 0xfade7171)` 与 `CSSLOT_DER_ENTITLEMENTS (7, 0xfade7172)`，避免 CloudKit（`com.apple.developer.icloud-container-identifiers`）、App Groups、Multicast 等权限丢失。
 - **`cd_ident != CFBundleIdentifier` 自动对齐**：针对部分 CI 构建 IPA（如主二进制以工程名而非 Bundle ID 签名），由 `zizhan_ipa_ident_mismatch()` 检测并强制对齐至 `Info.plist` 中的 `CFBundleIdentifier`。
 - **覆盖升级保数据**：检测到目标 `bundleID` 已安装时，自动切换 `MIInstallOptions.lsInstallType = 2`（Update），并在安装前对现有 Data 容器的 `Documents/` 与 `Library/Preferences/` 做 APFS 克隆保护；若 `installd` 分配了新容器 UUID 则自动无缝回填。
-- **`:8088` 局域网批量接口**：支持 `GET /status`、`PUT /upload?name=<ipa>`（最高 12 GiB 流式写盘）、`POST /install?name=<ipa>` 与受保护的 `POST /uninstall?bundle=<bid>`（显式拒绝 `com.apple.*` 与 `com.zizhan.installer`），内置后台挂起后 socket 重绑与 `idleTimerDisabled = YES` 防锁屏。
+- **`:8088` 局域网批量接口**：支持 `GET /status`、`PUT /upload?name=<ipa>`（`256 KiB` 恒定内存流式写盘，最高 `12 GiB`，`O_CREAT|O_EXCL|O_NOFOLLOW` `.part.<uuid>` 原子 `fsync+rename`，任意中断自动清理分片）、`POST /install?name=<ipa>` 与受保护的 `POST /uninstall?bundle=<bid>`（显式拒绝 `com.apple.*` 与 `com.zizhan.installer`），内置后台挂起后 socket 重绑与 `idleTimerDisabled = YES` 防锁屏。
 
 ### 2. `installd` 与内核侧兼容开关
 - **`installd` 签名类型修正（`userland/ui_compat18.c`）**：22H374 `InstalledContentLibrary.framework` 中 `orig_ok=0` 路径使用 `stype=1`（`MICodeSignerTypeAdHoc`），使原版脱壳 IPA 免手工重签即可直接由 `MIInstallerClient` 接纳。
 - **`thid_should_crash=0`（默认开启）**：解除第三方崩溃收集 SDK（如 Crashlytics 等）调用 `task_set_exception_ports` 时触发的 `OS_REASON_GUARD 0x2000000600000000`（`kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE`）启动秒退。
 - **XNU `0055`（第三方容器原生 3P IPC/EXC_GUARD 策略，默认开启）**：`MiniAMFI` 赋予的 `CS_PLATFORM_BINARY` 会导致 Darwin 24 误把第三方 App 当作 Apple 一方进程施加 `TASK_CONTROL_PORT_PINNED_HARD` 强杀；`0055` 精确针对 `/private/var/containers/Bundle/Application/` 路径恢复原生 3P `TASK_CONTROL_PORT_PINNED_SOFT (0x09)` 策略，并在非致命拦截时打印 `Pong UI guard:` 8 层帧指针栈回溯（回退开关：`zizhan_3p_ipc_policy=0`）。
+- **`_MTLDevice` / `NativeBridgeMetalDevice` 纹理上限守卫（`userland/zizhan-photos-mtl-limits18.h`）**：在 `Photos.app` 与使用 `-[MTLDevice limits]` 的图形组件中，将 Turnip `NBDevice` 原本为 0 的 1D/2D/3D/Cube 纹理上限原子补齐至 `16384×16384` / `2048` / `16384`，消除 `0.000×0.000` 空纹理崩溃；可通过 `zizhan-klog-doctor.py` 的 `compat_guards` 字段自动核验。
 - **Adreno 26 槽位 GPU 并发与 10 GB Jetsam 调优**：`NativeAdrenoMaxClients` 扩容至 26 槽位，配合 `zizhan_jetsam18.py` 针对 `WebKit.GPU`/`Networking` 与 10 GB RAM 放宽阈值，支持 14+ 系统与第三方 App 同时驻留零黑屏。
+- **已知渲染引擎边界（Flutter 3.29+ / Impeller）**：纯原生 Swift/ObjC/UIKit/SwiftUI/SDL/Metal-2D 应用均稳定渲染（已实机装通 29 款、冷启渲染 PASS 25 款）；但 Flutter 3.29+ 已移除 `FLTEnableImpeller=false` 并强制通过 Impeller 调用 `-[MTLDevice supportsFamily:]`，当前 Turnip `NBDevice` 未暴露 Apple GPU Family tile-shader/framebuffer-fetch 扩展，会导致此类 Flutter `Runner` 在前台建 surface 后约 `3.3 s` 触发 `SIGABRT`。
 
 ---
 
@@ -59,4 +61,6 @@
 | `MIInstallerClient` 拒绝安装且 `cd_ident != CFBundleIdentifier` | 外部 CI Ad-hoc 签名 ID 与 `Info.plist` 不一致 | 使用包含 `zizhan_ipa_ident_mismatch()` 的 `ZizhanInstaller` v2 重装 |
 | `Connection refused` on `:8088` | 设备处于锁屏状态或 `ZizhanInstaller` 尚未切至前台 | 先解锁屏幕并拉起 `com.zizhan.installer`，等待 `:8088` 就绪后重试 |
 | 覆盖重装后 `Documents/` 数据清空 | 旧版安装器误传 `lsInstallType=1` 触发新建容器 UUID | 升级至含 `DU-60` 修复（`lsInstallType=2` + APFS 克隆恢复）的 `ZizhanInstaller` v2 |
-| `zctl.py` 无法自动发现手机 `:8089` | 宿主机存在代理虚拟网卡（如 `198.18.x.x`）或旧 IP 缓存失效 | 确认使用新版 `zctl.py`（自动跳过 TUN 网卡与失效缓存），或显式传入 `--host <LAN_IP>` |
+| `zctl.py` 无法自动发现手机 `:8089` | 宿主机存在代理虚拟网卡（如 `198.18.x.x`）或旧 IP 缓存失效 | 确认使用新版 `zctl.py`（自动跳过 TUN 网卡与失效缓存、`require_live=True`），或显式传入 `--host <LAN_IP>` |
+| Flutter 3.29+ 应用前台 ~3.3 s `SIGABRT` | 强制 Impeller 调用 `-[MTLDevice supportsFamily:]` 需 Apple GPU Family tile/framebuffer-fetch 扩展 | 属上游 Turnip Metal 桥已知边界；同类场景优先选用纯原生 Swift/ObjC/UIKit 替代应用 |
+| `Photos.app` 启动报 `0.000x0.000` 或 `[__NSSetM addObject:]: object cannot be nil` | 旧版 `libpong-ui18.dylib` 未挂钩 `_MTLDevice -limits` | 升级至含 `zizhan-photos-mtl-limits18.h` 的 OS 窗口并通过 `zizhan-klog-doctor.py` 核验 `photos_mtl_limits_patched >= 1` |

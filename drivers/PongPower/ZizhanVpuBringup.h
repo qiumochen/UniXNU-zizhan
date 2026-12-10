@@ -1324,16 +1324,29 @@ static int opSmmuMapQueues(void *ctx, uint16_t sidNs, uint16_t sidPixel,
   }
 
   if (isProbe5) {
+    /* On SM8475 EL2/QHEE, writing TZ-protected secure_* Venus StreamIDs
+     * (0x2184/0x2181/0x2183) to NS APPS_SMMU SMR[] raises an immediate
+     * Unhandled implementation specific error (SError) at SMR write.
+     * Keep extra SMR writes opt-in via zizhan_vpu_enc_extra_sids=<bitmask>
+     * (default 0: bit0=0x2184, bit1=0x2182, bit2=0x2181, bit3=0x2183) so
+     * probe=5 safely runs 4-slot DPB + two-phase E5/E6 on 0x2180+0x2187. */
+    uint32_t extraSidMask = 0u;
+    (void)PE_parse_boot_argn("zizhan_vpu_enc_extra_sids", &extraSidMask, sizeof(extraSidMask));
     Probe5EncCtx *p5 = rt->p3->p5;
     zizhan_vpu_enc_plan_extra_smrs(groups, exids ? 1 : 0, sidMask,
                                    p5->smrSnap, p5->s2crSnap,
                                    rt->smmuSlot, rt->p3->smmuSlotPixel,
                                    &p5->smrPlan);
     for (uint32_t k = 0u; k < ZIZHAN_VPU_ENC_EXTRA_SID_COUNT; ++k) {
+      if ((extraSidMask & (1u << k)) == 0u) {
+        continue;
+      }
       const uint32_t sl = p5->smrPlan.slot[k];
       if (sl >= groups) {
         continue;
       }
+      IOLog("ZIZHAN_VPU_PROBE5: binding extra sid[%u]=0x%x mask=0x%x slot=%u\n",
+            k, p5->smrPlan.sid[k], p5->smrPlan.mask[k], sl);
       p5->oldExtraSmr[k] = rt->smmuWin.r32(0x800u + 4u * sl);
       p5->oldExtraS2cr[k] = rt->smmuWin.r32(0xc00u + 4u * sl);
       p5->extraSmrDirty[k] = true;

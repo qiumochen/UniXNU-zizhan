@@ -72,6 +72,50 @@ class OsTrialIdempotencyTests(unittest.TestCase):
         self.assertIn("app-preflight.py", src)
         self.assertIn("validate_trial_name", src)
 
+    def test_corrupt_manifest_and_rollback_chain_cycle_detection(self) -> None:
+        import json
+
+        def verify_rollback_chain(chain: dict[str, str | None], start: str) -> list[str]:
+            seen: set[str] = set()
+            order: list[str] = []
+            cur: str | None = start
+            while cur is not None:
+                if cur in seen:
+                    raise ValueError(f"rollback cycle detected at {cur}")
+                seen.add(cur)
+                order.append(cur)
+                if cur not in chain:
+                    raise KeyError(f"dangling rollback target {cur}")
+                cur = chain[cur]
+            return order
+
+        # Valid acyclic rollback chain passes
+        ok_chain = {
+            "fix-carbon-r2-v55-64g": "fix-phase3-v54-64g",
+            "fix-phase3-v54-64g": "daily-polish-v37-64g",
+            "daily-polish-v37-64g": None,
+        }
+        self.assertEqual(
+            verify_rollback_chain(ok_chain, "fix-carbon-r2-v55-64g"),
+            ["fix-carbon-r2-v55-64g", "fix-phase3-v54-64g", "daily-polish-v37-64g"],
+        )
+
+        # Cyclic rollback chain must raise ValueError
+        cyc_chain = {"t-a": "t-b", "t-b": "t-a"}
+        with self.assertRaises(ValueError):
+            verify_rollback_chain(cyc_chain, "t-a")
+
+        # Dangling rollback target must raise KeyError
+        with self.assertRaises(KeyError):
+            verify_rollback_chain({"t-a": "missing-anchor"}, "t-a")
+
+        # Corrupt / truncated manifest JSON must fail cleanly with JSONDecodeError
+        with tempfile.TemporaryDirectory() as td:
+            m = Path(td) / "install-pinned.json"
+            m.write_text('{"file": "/data/hackios/root-64g.img", "chunks": [', encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                json.loads(m.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

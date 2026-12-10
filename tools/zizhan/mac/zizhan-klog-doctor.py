@@ -597,6 +597,34 @@ def _extract_sleep(console_text: str) -> dict[str, Any]:
     }
 
 
+def _extract_compat_guards(console_text: str) -> dict[str, Any]:
+    """Extract Carbon R1/R2 daily-use compatibility guard telemetry (DU-08/0055/DU-30)."""
+    photos_slots = len(re.findall(r"Photos MTLDevice limits guard installed on ", console_text))
+    photos_patched = len(re.findall(r"MTLDevice limits patched maxTex2D=16384x16384", console_text))
+    photos_zero_ctx = len(re.findall(r"Photos PXCreateContext size=0\.000x0\.000", console_text))
+    ipc_nonfatal = len(re.findall(r"Pong UI guard:[^\r\n]*\bfatal=0\b", console_text))
+    ipc_fatal = len(re.findall(r"Pong UI guard:[^\r\n]*\bfatal=1\b", console_text))
+
+    probe5_status = "ABSENT"
+    if re.search(r"ZIZHAN_VPU_PROBE5:\s+PASS\b", console_text):
+        probe5_status = "PASS"
+    elif re.search(r"ZIZHAN_VPU_PROBE5:\s+FAIL\b", console_text):
+        probe5_status = "FAIL"
+    else:
+        steps = re.findall(r"ZIZHAN_VPU_PROBE5:\s+STEP\s+(\S+)", console_text)
+        if steps:
+            probe5_status = f"STEP:{steps[-1]}"
+
+    return {
+        "photos_mtl_guard_slots": photos_slots,
+        "photos_mtl_limits_patched": photos_patched,
+        "photos_zero_ctx_hits": photos_zero_ctx,
+        "ipc_3p_guard_nonfatal": ipc_nonfatal,
+        "ipc_3p_guard_fatal": ipc_fatal,
+        "vpu_probe5_status": probe5_status,
+    }
+
+
 def _extract_vpu(console_text: str) -> dict[str, Any]:
     pm_off_hits = list(
         re.finditer(
@@ -978,6 +1006,7 @@ def analyze_klog(
         "battery_thermal": batt,
         "sleep": sleep,
         "vpu": vpu,
+        "compat_guards": _extract_compat_guards(cur_console),
         "redlines": redlines,
         "top_emitters": _extract_top_emitters(cur_lines),
     }

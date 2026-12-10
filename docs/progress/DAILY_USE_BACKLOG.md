@@ -133,7 +133,7 @@
 | **DU-54** | 内存 Tier 2 回归 | `U-04 Tier 2`（`zizhan_mem_tier=2`, `10,207.94 MiB`）与 26 槽位 GPU 兼容回归 | 静音实机验证 `10,207.94 MiB` 与 26 槽位 GPU 同核共存 0 错误 | `HOST_VERIFIED` | 2026-12-10：已基于 `gpu-v9` 离线打包校验 `out/daily-use-tier2-1210`（`zizhan-tier2`, `cmdline=991 B <= 1020 B`, `chosen=377 B`, `dry=1`），待实机恢复后验证 |
 | **DU-55** | 自救与回退加固 | Android 局域网自救与回退链自检加固 | `lan-rescue.py` 单测与回退链锚点健康核查脚本全绿 | `DONE` | 2026-12-10：`lan-rescue.py` 新增 `audit-rollback --check-device`（主机单测 PASS）；实机核查全绿 `ok=true`（8/8 宿主密封锚点 + 双根卷 `root.img` 20.82 GB & `root-64g.img` 63.98 GB + KernelSU 双自救脚本 + LAN `:8090`/`:5555` 全在线） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-56** | 静态分析加固 | 新增代码全量 Clang/GCC14 ASan/UBSan 静态分析加固 | 新增/修改 C/ObjC 模块在 `-Wall -Wextra -Werror -fsanitize=address,undefined` 零告警零缺陷 | `DONE` | 2026-12-10：`zizhan-vpu-encode.c`、`zizhan-cam-color.c`（209 例）、`ipa-install18.c`、`photos-proc-match.c`、`zizhan-debugd.py` 全部在 Clang ASan+UBSan `-Wall -Wextra -Werror` 下 PASS，arm64 iOS18 `libpong-ui.dylib` `-Werror` 零警告过编 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
-| **DU-57** | 仓库对齐清理 | 全仓库文档 / 开关 / `porting.toml` 深度对齐清理 | `porting-record.py check`、隐私扫描、开关文档与 `STATUS.md` 一页规范全绿 | `TODO` | Phase 2 末期总对齐 |
+| **DU-57** | 仓库对齐清理 | 全仓库文档 / 开关 / `porting.toml` 深度对齐清理 | `porting-record.py check`、隐私扫描、开关文档与 `STATUS.md` 一页规范全绿 | `DONE` | 2026-12-10：全仓审计通过——`porting.toml` 16/16 areas 对齐且 `porting-record.py check` 全绿、`docs/progress` 0 断链、`tools/zizhan`+`scripts` 254 个 Python 文件 0 语法错、`STATUS.md` 严格 55 行一页、`HUMAN_CHECKLIST.md` 同步至 `fix-photos-v52-64g` 15 分钟精简剧本、全仓无个人主目录路径或私网 IP 泄露 |
 | **DU-58** | Phase 1+2 终验交付 | 汇总 Phase 1+2 全部 `DEVICE_VERIFIED` 成果刷新离线 attended 验收包与 15 分钟精简人工剧本 | 产出最新校验通过的离线 `*-attended` 镜像与精简 15 分钟人工剧本（严禁无人值守引导） | `TODO` | Phase 2 收官交付 |
 
 ---

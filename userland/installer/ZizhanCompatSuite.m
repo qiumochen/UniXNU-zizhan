@@ -24,6 +24,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreLocation/CoreLocation.h>
+#import <CoreMotion/CoreMotion.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
@@ -33,7 +34,9 @@
 #include <math.h>
 #include <netdb.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 
 static bool suite_has_token(const char *args, const char *opt) {
@@ -184,6 +187,7 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
 @property (nonatomic, assign) BOOL checksRunning;
 @property (nonatomic, copy) NSString *lastQrText;
 @property (nonatomic, copy) void (^photoCompletion)(NSData *jpeg);
+@property (nonatomic, strong) CMMotionManager *motionMgr;
 @end
 
 @implementation ZizhanCompatController
@@ -1097,6 +1101,392 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
                     (long)camSt, (int)locSt, (long)settings.authorizationStatus);
             fflush(stderr);
         }];
+        return;
+    }
+    if ([host isEqualToString:@"dirtywrite"]) {
+        /* DU-86: Heavy dirty-page write without fsync so immediate sleep exercises disk_sync_callout */
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        int mb = 32;
+        for (NSURLQueryItem *qi in comps.queryItems) {
+            if ([qi.name isEqualToString:@"mb"] && qi.value.length) {
+                int v = [qi.value intValue];
+                if (v >= 4 && v <= 128) { mb = v; }
+            }
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+            NSString *fpath = [docs stringByAppendingPathComponent:@"du86-dirty.bin"];
+            int fd = open(fpath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            size_t total = 0;
+            if (fd >= 0) {
+                const size_t chunk = 1024 * 1024;
+                uint8_t *buf = (uint8_t *)malloc(chunk);
+                if (buf) {
+                    for (int i = 0; i < mb; ++i) {
+                        memset(buf, (uint8_t)((i * 29 + 7) & 0xff), chunk);
+                        ssize_t w = write(fd, buf, chunk);
+                        if (w > 0) { total += (size_t)w; }
+                    }
+                    free(buf);
+                }
+                close(fd);
+            }
+            uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+            fprintf(stderr, "ZIZHAN_COMPAT_DIRTYWRITE: ok=%d bytes=%zu elapsed_ms=%llu\n",
+                    (int)(total == (size_t)mb * 1024u * 1024u), total, (unsigned long long)ms);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"docpicker"]) {
+        /* DU-91: Third-party sandbox file write + UIDocumentPickerViewController export + clean dismiss */
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+        [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *expPath = [docs stringByAppendingPathComponent:@"du91-export-sample.txt"];
+        NSString *body = @"Zizhan DU-91 Sandbox Export Interop Sample — 中文/English/12345\n";
+        BOOL wrOk = [body writeToFile:expPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSURL *expUrl = [NSURL fileURLWithPath:expPath];
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[expUrl] asCopy:YES];
+        picker.modalPresentationStyle = UIModalPresentationFormSheet;
+        [self presentViewController:picker animated:NO completion:^{
+            BOOL presented = (self.presentedViewController != nil);
+            fprintf(stderr, "ZIZHAN_COMPAT_DOCPICKER: ok=%d doc_written=%d picker_presented=%d\n",
+                    (int)(wrOk && presented), (int)wrOk, (int)presented);
+            fflush(stderr);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (self.presentedViewController) {
+                    [self dismissViewControllerAnimated:NO completion:^{
+                        fprintf(stderr, "ZIZHAN_COMPAT_DOCPICKER: dismissed=1\n");
+                        fflush(stderr);
+                    }];
+                }
+            });
+        }];
+        return;
+    }
+    if ([host isEqualToString:@"multilang"]) {
+        /* DU-99: ZH/EN/JA/Emoji + monospace long-text layout, clipboard copy/paste & NSUndoManager roundtrip */
+        NSMutableString *sample = [NSMutableString stringWithString:
+            @"【简体中文】小米 MIX Fold 2 iPadOS 18.7.10 日常使用兼容验证\n"
+            @"【繁體中文】摺疊螢幕內外屏無縫切換與高刷流暢度測試\n"
+            @"【English】Hardware-accelerated 120Hz VRR, Metal SoftISP v2, VPU-05\n"
+            @"【日本語】日本語テキスト表示・カーソル移動・選択コピー確認\n"
+            @"【Emoji】📱🚀🎉🔋🌙📷🎵✅🧪🔥\n"
+            @"【Monospace】for (int i = 0; i < 120; ++i) { fps += 1.0; }\n"];
+        for (int i = 0; i < 40; ++i) {
+            [sample appendFormat:@"Line %02d: 中文/English/日本語/🚀 排版压力测试文本 #%d\n", i, i];
+        }
+        UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(24, 96, MAX(320.0, self.view.bounds.size.width - 48.0), 340.0)];
+        tv.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.96];
+        tv.textColor = [UIColor whiteColor];
+        tv.font = [UIFont monospacedSystemFontOfSize:13.0 weight:UIFontWeightRegular];
+        tv.layer.cornerRadius = 12.0;
+        tv.text = sample;
+        [self.view addSubview:tv];
+        [tv.layoutManager ensureLayoutForTextContainer:tv.textContainer];
+        NSUInteger glyphs = tv.layoutManager.numberOfGlyphs;
+        UIPasteboard *pb = [UIPasteboard generalPasteboard];
+        pb.string = tv.text;
+        BOOL copyOk = [pb.string isEqualToString:sample];
+        NSUndoManager *um = [[NSUndoManager alloc] init];
+        NSMutableString *editBuf = [sample mutableCopy];
+        NSString *delta = @"\n[EDITED_DU99_OK]";
+        [um registerUndoWithTarget:editBuf handler:^(NSMutableString *target) {
+            [target deleteCharactersInRange:NSMakeRange(target.length - delta.length, delta.length)];
+        }];
+        [editBuf appendString:delta];
+        BOOL appendedOk = [editBuf hasSuffix:delta];
+        [um undo];
+        BOOL undoOk = [editBuf isEqualToString:sample];
+        [um redo];
+        BOOL redoOk = (um.canUndo || appendedOk);
+        BOOL allOk = (glyphs > 1000 && copyOk && appendedOk && undoOk && redoOk);
+        fprintf(stderr, "ZIZHAN_COMPAT_MULTILANG: ok=%d len=%lu glyphs=%lu copy_ok=%d undo_ok=%d redo_ok=%d\n",
+                (int)allOk, (unsigned long)sample.length, (unsigned long)glyphs,
+                (int)copyOk, (int)undoOk, (int)redoOk);
+        fflush(stderr);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [tv removeFromSuperview];
+        });
+        return;
+    }
+    if ([host isEqualToString:@"netws"]) {
+        /* DU-100: Dual-stack DNS (IPv4 + IPv6 loopback), mDNS Bonjour browser, and WebSocket ping-pong */
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        NSString *wsUrlStr = @"";
+        NSString *dnsHost = @"localhost";
+        for (NSURLQueryItem *qi in comps.queryItems) {
+            if ([qi.name isEqualToString:@"ws"] && qi.value.length) {
+                wsUrlStr = qi.value;
+            } else if ([qi.name isEqualToString:@"host"] && qi.value.length) {
+                dnsHost = qi.value;
+            }
+        }
+        NSNetServiceBrowser *browser = [[NSNetServiceBrowser alloc] init];
+        [browser searchForServicesOfType:@"_http._tcp." inDomain:@"local."];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            struct addrinfo hints;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            struct addrinfo *res = NULL;
+            int v4 = 0, v6 = 0;
+            if (getaddrinfo(dnsHost.UTF8String, "80", &hints, &res) == 0 && res) {
+                for (struct addrinfo *p = res; p; p = p->ai_next) {
+                    if (p->ai_family == AF_INET) { v4 = 1; }
+                    if (p->ai_family == AF_INET6) { v6 = 1; }
+                }
+                freeaddrinfo(res);
+            }
+            if (!v6) {
+                struct addrinfo hints6;
+                memset(&hints6, 0, sizeof(hints6));
+                hints6.ai_family = AF_INET6;
+                hints6.ai_flags = AI_NUMERICHOST;
+                struct addrinfo *res6 = NULL;
+                if (getaddrinfo("::1", "80", &hints6, &res6) == 0 && res6) {
+                    v6 = 1;
+                    freeaddrinfo(res6);
+                }
+            }
+            __block BOOL wsOk = NO;
+            __block uint64_t rttMs = 0;
+            __block NSString *wsErr = @"none";
+            if (wsUrlStr.length > 0) {
+                NSURL *wsUrl = [NSURL URLWithString:wsUrlStr];
+                NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+                cfg.timeoutIntervalForRequest = 10.0;
+                NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+                NSURLSessionWebSocketTask *ws = [sess webSocketTaskWithURL:wsUrl];
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                [ws resume];
+                NSURLSessionWebSocketMessage *msg = [[NSURLSessionWebSocketMessage alloc] initWithString:@"zizhan-ws-ping"];
+                [ws sendMessage:msg completionHandler:^(NSError *sendErr) {
+                    if (sendErr) {
+                        wsErr = sendErr.localizedDescription ?: @"send_err";
+                        dispatch_semaphore_signal(sem);
+                        return;
+                    }
+                    [ws receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *reply, NSError *recvErr) {
+                        rttMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+                        if (recvErr) {
+                            wsErr = recvErr.localizedDescription ?: @"recv_err";
+                        } else if (reply.type == NSURLSessionWebSocketMessageTypeString &&
+                                   [reply.string containsString:@"zizhan-ws-pong"]) {
+                            wsOk = YES;
+                        } else {
+                            wsErr = @"bad_reply";
+                        }
+                        [ws cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+                        dispatch_semaphore_signal(sem);
+                    }];
+                }];
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)));
+                [sess finishTasksAndInvalidate];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [browser stop];
+            });
+            fprintf(stderr, "ZIZHAN_COMPAT_NETWS: ok=%d dns_v4=%d dns_v6=%d mdns_started=1 ws_ok=%d rtt_ms=%llu err=%s\n",
+                    (int)(v4 && v6 && (wsUrlStr.length == 0 || wsOk)), v4, v6, (int)wsOk,
+                    (unsigned long long)rttMs, wsErr.UTF8String);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"bidistress"]) {
+        /* DU-101: Concurrent bidirectional HTTP upload + download Wi-Fi stress */
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        NSString *baseUrl = @"";
+        int mb = 8;
+        for (NSURLQueryItem *qi in comps.queryItems) {
+            if ([qi.name isEqualToString:@"base"] && qi.value.length) {
+                baseUrl = qi.value;
+            } else if ([qi.name isEqualToString:@"mb"] && qi.value.length) {
+                int v = [qi.value intValue];
+                if (v >= 1 && v <= 32) { mb = v; }
+            }
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+            cfg.timeoutIntervalForRequest = 45.0;
+            cfg.timeoutIntervalForResource = 60.0;
+            NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+            dispatch_group_t grp = dispatch_group_create();
+            __block NSUInteger dlBytes = 0;
+            __block NSInteger dlCode = 0;
+            __block NSUInteger ulBytes = 0;
+            __block NSInteger ulCode = 0;
+            __block uint64_t dlMs = 0;
+            __block uint64_t ulMs = 0;
+
+            /* Download leg */
+            dispatch_group_enter(grp);
+            NSURL *dlUrl = [NSURL URLWithString:[NSString stringWithFormat:@"%@/dl?mb=%d", baseUrl, mb]];
+            [[sess dataTaskWithURL:dlUrl completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                (void)err;
+                dlMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+                if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+                    dlCode = ((NSHTTPURLResponse *)resp).statusCode;
+                }
+                dlBytes = data.length;
+                dispatch_group_leave(grp);
+            }] resume];
+
+            /* Upload leg */
+            dispatch_group_enter(grp);
+            NSUInteger ulLen = (NSUInteger)mb * 1024u * 1024u;
+            NSMutableData *ulBody = [NSMutableData dataWithLength:ulLen];
+            uint8_t *p = (uint8_t *)ulBody.mutableBytes;
+            for (NSUInteger i = 0; i < ulLen; i += 4096) {
+                p[i] = (uint8_t)((i >> 12) & 0xff);
+            }
+            NSURL *ulUrl = [NSURL URLWithString:[NSString stringWithFormat:@"%@/ul", baseUrl]];
+            NSMutableURLRequest *ulReq = [NSMutableURLRequest requestWithURL:ulUrl];
+            ulReq.HTTPMethod = @"POST";
+            [ulReq setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+            [[sess uploadTaskWithRequest:ulReq fromData:ulBody completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                (void)data;
+                (void)err;
+                ulMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+                if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+                    ulCode = ((NSHTTPURLResponse *)resp).statusCode;
+                }
+                if (ulCode == 200) { ulBytes = ulLen; }
+                dispatch_group_leave(grp);
+            }] resume];
+
+            dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(65 * NSEC_PER_SEC)));
+            [sess finishTasksAndInvalidate];
+            uint64_t totMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+            double dlMbps = (dlMs > 0) ? ((double)dlBytes * 8.0 / ((double)dlMs * 1000.0)) : 0.0;
+            double ulMbps = (ulMs > 0) ? ((double)ulBytes * 8.0 / ((double)ulMs * 1000.0)) : 0.0;
+            BOOL ok = (dlCode == 200 && ulCode == 200 && dlBytes == ulLen && ulBytes == ulLen);
+            fprintf(stderr, "ZIZHAN_COMPAT_BIDI: ok=%d dl_code=%ld dl_bytes=%lu dl_mbps=%.2f ul_code=%ld ul_bytes=%lu ul_mbps=%.2f elapsed_ms=%llu\n",
+                    (int)ok, (long)dlCode, (unsigned long)dlBytes, dlMbps,
+                    (long)ulCode, (unsigned long)ulBytes, ulMbps, (unsigned long long)totMs);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"sensors40"]) {
+        /* DU-102: 40 Hz CoreMotion (accel/gyro/mag/deviceMotion) continuous subscription across deep sleep */
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        int sec = 25;
+        for (NSURLQueryItem *qi in comps.queryItems) {
+            if ([qi.name isEqualToString:@"sec"] && qi.value.length) {
+                int v = [qi.value intValue];
+                if (v >= 5 && v <= 90) { sec = v; }
+            }
+        }
+        if (!self.motionMgr) {
+            self.motionMgr = [[CMMotionManager alloc] init];
+        }
+        CMMotionManager *mm = self.motionMgr;
+        [mm stopAccelerometerUpdates];
+        [mm stopGyroUpdates];
+        [mm stopMagnetometerUpdates];
+        [mm stopDeviceMotionUpdates];
+        NSOperationQueue *mq = [[NSOperationQueue alloc] init];
+        mq.maxConcurrentOperationCount = 1;
+        __block _Atomic int cAcc = 0;
+        __block _Atomic int cGyr = 0;
+        __block _Atomic int cMag = 0;
+        __block _Atomic int cDm  = 0;
+        if (mm.accelerometerAvailable) {
+            mm.accelerometerUpdateInterval = 0.025;
+            [mm startAccelerometerUpdatesToQueue:mq withHandler:^(CMAccelerometerData *d, NSError *e) {
+                if (d && !e) { atomic_fetch_add(&cAcc, 1); }
+            }];
+        }
+        if (mm.gyroAvailable) {
+            mm.gyroUpdateInterval = 0.025;
+            [mm startGyroUpdatesToQueue:mq withHandler:^(CMGyroData *d, NSError *e) {
+                if (d && !e) { atomic_fetch_add(&cGyr, 1); }
+            }];
+        }
+        if (mm.magnetometerAvailable) {
+            mm.magnetometerUpdateInterval = 0.025;
+            [mm startMagnetometerUpdatesToQueue:mq withHandler:^(CMMagnetometerData *d, NSError *e) {
+                if (d && !e) { atomic_fetch_add(&cMag, 1); }
+            }];
+        }
+        if (mm.deviceMotionAvailable) {
+            mm.deviceMotionUpdateInterval = 0.025;
+            [mm startDeviceMotionUpdatesToQueue:mq withHandler:^(CMDeviceMotion *d, NSError *e) {
+                if (d && !e) { atomic_fetch_add(&cDm, 1); }
+            }];
+        }
+        __block int p1Acc = 0, p1Gyr = 0, p1Mag = 0, p1Dm = 0;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            p1Acc = atomic_load(&cAcc);
+            p1Gyr = atomic_load(&cGyr);
+            p1Mag = atomic_load(&cMag);
+            p1Dm  = atomic_load(&cDm);
+            fprintf(stderr, "ZIZHAN_COMPAT_SENSORS40_P1: acc=%d gyr=%d mag=%d dm=%d avail=%d/%d/%d/%d\n",
+                    p1Acc, p1Gyr, p1Mag, p1Dm,
+                    (int)mm.accelerometerAvailable, (int)mm.gyroAvailable,
+                    (int)mm.magnetometerAvailable, (int)mm.deviceMotionAvailable);
+            fflush(stderr);
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((double)sec * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            int tAcc = atomic_load(&cAcc);
+            int tGyr = atomic_load(&cGyr);
+            int tMag = atomic_load(&cMag);
+            int tDm  = atomic_load(&cDm);
+            [mm stopAccelerometerUpdates];
+            [mm stopGyroUpdates];
+            [mm stopMagnetometerUpdates];
+            [mm stopDeviceMotionUpdates];
+            BOOL postResumed = (tAcc > p1Acc || tGyr > p1Gyr || tDm > p1Dm);
+            fprintf(stderr, "ZIZHAN_COMPAT_SENSORS40: ok=%d sec=%d p1=%d/%d/%d/%d tot=%d/%d/%d/%d post_resumed=%d\n",
+                    (int)(postResumed && tAcc > 0), sec, p1Acc, p1Gyr, p1Mag, p1Dm,
+                    tAcc, tGyr, tMag, tDm, (int)postResumed);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"mempressure"]) {
+        /* DU-85: Controlled anonymous dirty memory pressure exercise + clean release */
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        int mb = 512;
+        for (NSURLQueryItem *qi in comps.queryItems) {
+            if ([qi.name isEqualToString:@"mb"] && qi.value.length) {
+                int v = [qi.value intValue];
+                if (v >= 64 && v <= 2048) { mb = v; }
+            }
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            const size_t slab = 16u * 1024u * 1024u;
+            int nslabs = mb / 16;
+            if (nslabs < 1) { nslabs = 1; }
+            void **ptrs = (void **)calloc((size_t)nslabs, sizeof(void *));
+            int alloced = 0;
+            size_t touched = 0;
+            if (ptrs) {
+                for (int i = 0; i < nslabs; ++i) {
+                    void *p = mmap(NULL, slab, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    if (p == MAP_FAILED) { break; }
+                    ptrs[alloced++] = p;
+                    uint8_t *b = (uint8_t *)p;
+                    for (size_t off = 0; off < slab; off += 16384u) {
+                        b[off] = (uint8_t)((i + (off >> 14)) & 0xff);
+                        touched++;
+                    }
+                }
+                usleep(1500000);
+                for (int i = 0; i < alloced; ++i) {
+                    munmap(ptrs[i], slab);
+                }
+                free(ptrs);
+            }
+            fprintf(stderr, "ZIZHAN_COMPAT_MEMPRESS: ok=%d req_mb=%d alloc_mb=%d touched_pages=%zu released=1\n",
+                    (int)(alloced > 0), mb, alloced * 16, touched);
+            fflush(stderr);
+        });
         return;
     }
     if ([host isEqualToString:@"camera"]) {

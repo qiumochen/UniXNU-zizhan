@@ -116,7 +116,7 @@ def _save_host_caches(src: Path, ip: str) -> None:
             pass
 
 
-def discover_host(src: Path, port: int = 8089) -> str:
+def discover_host(src: Path, port: int = 8089, require_live: bool = False) -> str:
     env_host = os.environ.get("ZIZHAN_HOST", "").strip()
     if env_host:
         return env_host
@@ -156,6 +156,8 @@ def discover_host(src: Path, port: int = 8089) -> str:
                     _save_host_caches(src, ip)
                     return ip
 
+    if require_live:
+        return ""
     if fast_cands:
         return fast_cands[0]
     logs_dir = src / "logs"

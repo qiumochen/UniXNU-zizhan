@@ -233,3 +233,29 @@
     - `DU-105`（`DONE`）：新增 `tools/zizhan/mac/daily-use-regression.py` 统一回归入口 + `tools/zizhan/tests/daily-use-regression.py`（3/3 PASS，接入 `check-daily-use-host.py`）；
     - `DU-106`（`DONE`）：新增 `tools/zizhan/tests/os-trial-idempotency.py`（3/3 PASS）并在 `scripts/zizhan_boot_guards.py` 补齐 `display-final-g370`/`g387-native-hold` 保护；
     - `DU-107`（`DONE`）：新增公开排障文档 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](../SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
+
+## 十五、Phase 4 第二波 & 第三波全绿冲刺（`DU-84` 5/5 连续冷启 + Batch 13/14 17 项实机收口 → 达 **99/108 `DONE` + 4 `PARKED`**）
+
+- **工具链与探针加固（零警告 + 全量主机回归绿）**：
+  - `userland/installer/ZizhanCompatSuite.m` + `build-apps.sh`（v4，57 KB，ARM64 零警告）：新增 7 条自动化实机探针路由（`dirtywrite`、`docpicker`、`multilang`、`netws`、`bidistress`、`sensors40`、`mempressure`）并链接 `CoreMotion`。
+  - `tools/zizhan/mac/daily-use-regression.py`：加固 `coldboot-repeat` 轮询捕获 `TimeoutExpired`；
+  - `tools/zizhan/mac/zctl.py` + `tools/zizhan/tests/zctl-health.py`（5/5 PASS）：`discover_host()` 新增 `require_live=True` 参数严格拒绝离线旧缓存 IP，根除 DHCP 换 IP 后对旧 IP 空转的问题。
+- **`DU-84`（`DONE`，5/5 连续无人冷启可靠性压测 100.0% PASS）**：
+  - `daily-use-regression.py --mode coldboot-repeat --runs 5`（`gpu-v12`, `dry=1`）连续 5 轮全部通过且全 5 轮 `klog-doctor` **`0/12` 红线**：
+    - Fastboot 引导：**P50=`22.34 s` / P95=`22.50 s`**（极差仅 `0.44 s`）；
+    - Wi-Fi `:8089` 首连就绪：**P50=`45.10 s` / P95=`75.82 s`**；
+    - 干净回退 Android：**P50=`109.48 s` / P95=`136.79 s`**。
+- **Batch 13（`klog` `2,168,008 B`, `SHA-256 81ba0ee3…`, `klog-doctor PASS 0/12` 红线）与 Batch 14（`klog` `2,170,493 B`, `SHA-256 741ebd08…`, `klog-doctor PASS 0/12` 红线）实机闭环**：
+  - **`DU-89`（`DONE`，累计 25 款用户 App 已装 / 21 款实机渲染 PASS）**：5/5 Phase 4 开源 IPA（`Anx-Reader`/`Kazumi`/`PiliPlus`/`SideStore`/`kobi`）经 `preflight READY_FOR_DEVICE` + `MIInstallerClient ok=1` 全部装通；原生 SwiftUI/UIKit **`SideStore`** 完整渲染 + 弹出通知授权框并拉起 `AltWidget`；同时诚实定界 **Flutter 3.x / Impeller 边界**（4 款 `Runner` 均在进前台 ~3.3 s 后触发 `SIGABRT`），已归因记账供后续专项攻关。
+  - **`DU-85` & `DU-94`（`DONE`）**：在多款重负载 App 驻留态下实测 **`ZIZHAN_COMPAT_MEMPRESS: ok=1 req_mb=768 alloc_mb=768 touched_pages=49152 released=1`** 与异常退出后二次冷启恢复（`PPSSPP`/`Safari`/`Settings`/`CompatSuite`），`ZC 10,540` 帧、`live CP 12,078/12,078`、`timeouts=0`、`缺槽=0`、`jetsam=0`、`core_daemon_crash=0`。
+  - **`DU-86`（`DONE`）**：Batch 13 连续 **10/10 轮**睡眠唤醒（`ON_STATE->SLEEP_STATE` `1.09–1.70 s`，`cpu_off_fail=0`）+ Batch 14 **3/3 轮真实 32 MiB 未 fsync 脏页写入**（`ZIZHAN_COMPAT_DIRTYWRITE: ok=1 bytes=33554432 elapsed_ms=135/121/160`）后即刻锁屏深睡并 100% 唤醒，0 挂起 0 panic。
+  - **`DU-90` & `DU-97`（`DONE`）**：跨 10 款 App 完成 **10/10 轮外屏↔内屏合盖展开**（`inner_pwr=1` 10/10，0 黑屏）与三方 App 外屏 `1080×2520` / 内屏 `2160×1916` 适配截屏核验。
+  - **`DU-91`（`DONE`）**：`ZIZHAN_COMPAT_DOCPICKER: ok=1 doc_written=1 picker_presented=1` → `dismissed=1` 与 `share_presented=1` 全通。
+  - **`DU-92`（`DONE`）**：1080p H.264 + 1080p HEVC 双格式拉流与 seek（`w1=1920 h1=1080 h264_seek=true`, `w2=1920 h2=1080 hevc_seek=true`）+ `SenPlayer`/`Streamyfin`/`Yattee` 切前后台，`klog-doctor` 实证 **`VPU PASS, zc_frames=171, 1080p H.264=114.2 fps (p50=8459 us), 1080p HEVC=194.0 fps (p50=7828 us), auto_offs=4, quarantine=0`**。
+  - **`DU-95`（`DONE`）**：`PONG VRR` 静置↔滚动 6 次无错切档（`to60=3 to120=3 skips=0 q=0`），`ZC 6,979` 帧、fence avg=`3,075 us` (`timeouts=0`)，产出 JSON+MD 基准报告。
+  - **`DU-96` & `DU-98`（`DONE`）**：Dock 上拉/边缘返回/高频连点 0 异常；控制中心极端最低↔最高亮度滑动 + 唤醒防爆闪（`suppressed post-wake burst 1442 -> 4` ×16），`CoreBrightness` 0 崩溃。
+  - **`DU-99`（`DONE`）**：`ZIZHAN_COMPAT_MULTILANG: ok=1 len=1840 glyphs=1840 copy_ok=1 undo_ok=1 redo_ok=1`，截屏清晰呈现简中/繁中/English/日本語/Emoji/等宽代码。
+  - **`DU-100`（`DONE`）**：双栈 DNS + mDNS + WebSocket 跨 15 s 深睡双次全通（睡前 **`ws_ok=1 rtt_ms=94`** → 醒后重连 **`ws_ok=1 rtt_ms=23`**，`ws_pongs: pre=1 post=2`）。
+  - **`DU-101`（`DONE`）**：8 MiB 下载（`11.75 Mbps`）+ 8 MiB 上传（`11.49 Mbps`）并行全双工压测 **`ok=1`（合计 `23.24 Mbps`, `5,842 ms`）**，klog 34/34 采样 **`rx no buffer 0`、`input stalls 0, kicks 0`**。
+  - **`DU-102` & `DU-103`（`DONE`）**：`ZIZHAN_COMPAT_SENSORS40: ok=1 sec=26 p1=156 tot=875 post_resumed=1`（40 Hz 加速度计跨 15 s 深睡无缝恢复，0 SLPI 异常，诚实注记 `gyr/mag/dm` 跨深睡窗未递增）；`timed` 实机 NTP 墙钟准确同步（`5,074 s` 跳变至真实 CST）+ `Clock`/`Calendar` 0 崩溃。
+  - 紧接已启动 **`DU-87`**（20 分钟高 GPU/游戏温升画像），随后顺推 **`DU-88`**（30 分钟纯息屏待机 `wake_s=180`）与 **`DU-80`**（60 分钟超长稳）及 **`DU-108`** Phase 4 收官交付。

@@ -169,15 +169,18 @@ def run_coldboot_repeat(
         t_wifi0 = time.monotonic()
         wifi_ready = False
         status_out = ""
-        while time.monotonic() - t_wifi0 < 120.0:
-            s_res = subprocess.run(
-                [sys.executable, str(mac_dir / "zctl.py"), "status"],
-                capture_output=True, text=True, timeout=15,
-            )
-            if s_res.returncode == 0 and "Uptime:" in s_res.stdout:
-                wifi_ready = True
-                status_out = s_res.stdout.strip()
-                break
+        while time.monotonic() - t_wifi0 < 140.0:
+            try:
+                s_res = subprocess.run(
+                    [sys.executable, str(mac_dir / "zctl.py"), "status"],
+                    capture_output=True, text=True, timeout=25,
+                )
+                if s_res.returncode == 0 and "Uptime:" in s_res.stdout:
+                    wifi_ready = True
+                    status_out = s_res.stdout.strip()
+                    break
+            except subprocess.TimeoutExpired:
+                pass
             time.sleep(2.0)
         t_wifi = round(time.monotonic() - t_wifi0, 2)
         rec["wifi_ready"] = wifi_ready

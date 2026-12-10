@@ -297,6 +297,26 @@ class TestZctlHealth(unittest.TestCase):
         self.assertIn("samples=107", txt)
         self.assertNotIn("3372%", txt)
 
+    def test_discover_host_require_live_skips_stale_cache(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            (src / "work").mkdir(parents=True)
+            (src / "work/.zizhan-dbg-host").write_text("10.255.255.254\n", encoding="utf-8")
+            orig_probe = zctl._probe_debugd_live
+            orig_arp = zctl._discover_arp_oui_rfc1918
+            orig_pfx = zctl._parse_physical_en_prefixes
+            try:
+                zctl._probe_debugd_live = lambda ip, port=8089, token="": False
+                zctl._discover_arp_oui_rfc1918 = lambda: []
+                zctl._parse_physical_en_prefixes = lambda text: []
+                self.assertEqual(zctl.discover_host(src, require_live=True), "")
+                self.assertEqual(zctl.discover_host(src, require_live=False), "10.255.255.254")
+            finally:
+                zctl._probe_debugd_live = orig_probe
+                zctl._discover_arp_oui_rfc1918 = orig_arp
+                zctl._parse_physical_en_prefixes = orig_pfx
+
 
 if __name__ == "__main__":
     unittest.main()

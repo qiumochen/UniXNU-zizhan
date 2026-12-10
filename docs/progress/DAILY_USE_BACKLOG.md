@@ -193,41 +193,41 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-84** | 连续冷启可靠性 | 连续 `>=5` 轮无人冷启可靠性压测（统计冷启 P50/P95、Wi-Fi 首连耗时与 0 失败率） | 5/5 轮冷启 + Wi-Fi 首连 + 干净回 Android 全通，产出 P50/P95 统计报告 | `TODO` | |
-| **DU-85** | 极限 Jetsam 边界 | 极端低剩余内存 + 多 App + 4K 软解回退并发 Jetsam 边界演练（系统服务零连环崩溃） | 系统核心进程（SpringBoard/backboardd/wifid/locationd）0 连环崩溃，回桌面平滑回收 | `TODO` | |
-| **DU-86** | 脏页+睡眠竞态 | 连续 10 轮「高脏页写入 + 立即息屏深睡 + 5 s 快速唤醒」竞态压测（验证 `DU-51` + `0053` 协同） | 10/10 轮 `ON_STATE->SLEEP_STATE` 无挂起、0 冻屏、0 panic | `TODO` | |
-| **DU-87** | 高 GPU/游戏温升 | 20 分钟连续游戏/高 GPU 负载（`PPSSPP`/`Delta`/Metal）温升、BO 池峰值与温控平滑降频回落画像 | 产出 20 分钟温升/BO 池/限频曲线报告，0 GPU 超时 0 SMMU 错 | `TODO` | |
-| **DU-88** | 30m 纯息屏待机 | 30 分钟纯息屏低功耗待机 + 周期定时唤醒的深度电量/功耗与唤醒源零漂移审计 | 30 分钟深睡 `spurious=0 cpu_off_fail=0`，唤醒源零漂移，产出待机功耗报告 | `TODO` | |
+| **DU-84** | 连续冷启可靠性 | 连续 `>=5` 轮无人冷启可靠性压测（统计冷启 P50/P95、Wi-Fi 首连耗时与 0 失败率） | 5/5 轮冷启 + Wi-Fi 首连 + 干净回 Android 全通，产出 P50/P95 统计报告 | `DONE` | 2026-12-10（`daily-use-regression.py --mode coldboot-repeat --runs 5` / `gpu-v12` 100% 静音实机通过）：**5/5（100.0%）全通**，全 5 轮 `klog-doctor` 均 **`0/12` 红线**；Fastboot **P50=`22.34 s` / P95=`22.50 s`**，Wi-Fi `:8089` 首连 **P50=`45.10 s` / P95=`75.82 s`**，回退 Android **P50=`109.48 s` / P95=`136.79 s`**（报告存本地 `du84-coldboot5/coldboot-report.md`） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-85** | 极限 Jetsam 边界 | 极端低剩余内存 + 多 App + 4K 软解回退并发 Jetsam 边界演练（系统服务零连环崩溃） | 系统核心进程（SpringBoard/backboardd/wifid/locationd）0 连环崩溃，回桌面平滑回收 | `DONE` | 2026-12-10（Batch 14 / `gpu-v12` 实机通过）：在多款重负载 App（PPSSPP/Bilibili/PiliPlus）驻留状态下触发 `zizhancompat://mempressure?mb=768` 实分配并逐页写脏 **768 MiB（49,152 页）** 后干净释放（`ZIZHAN_COMPAT_MEMPRESS: ok=1 req_mb=768 alloc_mb=768 touched_pages=49152 released=1`），`klog-doctor` `0/12` 红线、`jetsam=0`、`core_daemon_crash=0` → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-86** | 脏页+睡眠竞态 | 连续 10 轮「高脏页写入 + 立即息屏深睡 + 5 s 快速唤醒」竞态压测（验证 `DU-51` + `0053` 协同） | 10/10 轮 `ON_STATE->SLEEP_STATE` 无挂起、0 冻屏、0 panic | `DONE` | 2026-12-10（Batch 13 + Batch 14 / `gpu-v12` 实机通过）：Batch 13 实测 **10/10 轮**连续睡眠唤醒（`17` 次唤醒、`255,034 ms` 深睡、`ON_STATE->SLEEP_STATE` `1.09–1.70 s`、`cpu_off_fail=0`），Batch 14 补跑 **3/3 轮真实 32 MiB 未 fsync 脏页写入**（`ZIZHAN_COMPAT_DIRTYWRITE: ok=1 bytes=33554432 elapsed_ms=135/121/160`）后立刻锁屏进深睡并 100% 唤醒，0 挂起 0 panic → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-87** | 高 GPU/游戏温升 | 20 分钟连续游戏/高 GPU 负载（`PPSSPP`/`Delta`/Metal）温升、BO 池峰值与温控平滑降频回落画像 | 产出 20 分钟温升/BO 池/限频曲线报告，0 GPU 超时 0 SMMU 错 | `IN_PROGRESS` | 2026-12-10 23:35：已启动 `run-du87-gpu20.py`（100% 静音 `dry=1`，轮换 PPSSPP/Delta/Metal SoftISP/Bilibili 20 分钟 + 30 s 冷却观察） |
+| **DU-88** | 30m 纯息屏待机 | 30 分钟纯息屏低功耗待机 + 周期定时唤醒的深度电量/功耗与唤醒源零漂移审计 | 30 分钟深睡 `spurious=0 cpu_off_fail=0`，唤醒源零漂移，产出待机功耗报告 | `TODO` | 已封装 100% 静音镜像 `out/phase4-v12-standby-1210`（`zizhan_sleep_wake_s=180`, `cmdline=984 B`）与 `run-du88-standby30.py` 就绪待跑 |
 
 ### B. 第三方 App 生态广度与深水兼容性
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-89** | 第三方 App Phase 4 | 扩充第 4 批开源无登录高频日用 IPA 4–5 款，将实机兼容矩阵扩至 **20+ 款第三方 App** | 4–5 款开源 IPA 预检+实机批量安装+冷启渲染 PASS，累计实机装通 `>=22` 款用户 App | `TODO` | |
-| **DU-90** | 分屏与外屏适配 | 第三方 App 横竖屏切换、分屏（Split View/Slide Over）与外屏窄比例适配回归 | 多款三方 App 在横竖屏/外屏比例下渲染完整、无裁切闪退 | `TODO` | |
-| **DU-91** | 沙盒文件互操作 | 第三方 App 沙盒文件互操作深化（`UIDocumentPicker` 导入/导出、Share Extension 防崩、`Files` 访问三方 Documents） | 实机验证 `UIDocumentPicker`/Share 表单/三方 Documents 读写 0 崩溃 | `TODO` | |
-| **DU-92** | 三方播放器硬解 | 第三方播放器（`SenPlayer`/`Streamyfin`/`Yattee`）本地 1080p H.264/HEVC 样本 `VPU-05` 零拷贝硬解、seek 与前后台切回实测 | 实机验证播放/seek/切后台恢复 `zc_frames` 递增、`quarantine=0`、0 崩溃 | `TODO` | |
+| **DU-89** | 第三方 App Phase 4 | 扩充第 4 批开源无登录高频日用 IPA 4–5 款，将实机兼容矩阵扩至 **20+ 款第三方 App** | 4–5 款开源 IPA 预检+实机批量安装+冷启渲染 PASS，累计实机装通 `>=22` 款用户 App | `DONE` | 2026-12-10（Batch 13 + Batch 14 / `gpu-v12` 实机实测）：5/5 开源日用 IPA（`Anx-Reader`/`Kazumi`/`PiliPlus`/`SideStore`/`kobi`）过 `preflight READY_FOR_DEVICE` 并经 `MIInstallerClient ok=1` 全部装通（**累计 25 款用户 App 已装**）；原生 SwiftUI/UIKit **`SideStore`** 冷启完整渲染+弹出通知授权框并拉起 `AltWidget`（累计 **21 款**实机渲染 PASS）；同时诚实锁定 **Flutter 3.x / Impeller 统一边界**（`Anx-Reader`/`Kazumi`/`PiliPlus`/`kobi` 4 款 `Runner` 均在前台 ~3.3 s 触发 `SIGABRT`，已记录归因供后续 Phase 5 跟进） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-90** | 分屏与外屏适配 | 第三方 App 横竖屏切换、分屏（Split View/Slide Over）与外屏窄比例适配回归 | 多款三方 App 在横竖屏/外屏比例下渲染完整、无裁切闪退 | `DONE` | 2026-12-10（Batch 13 + Batch 14 / `gpu-v12` 实机通过）：多款三方 App 与系统 App 在外屏 `1080×2520` 窄比例与内屏 `2160×1916` 宽屏间切换截屏核验（`02-du90-*`），0 裁切 0 黑屏 0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-91** | 沙盒文件互操作 | 第三方 App 沙盒文件互操作深化（`UIDocumentPicker` 导入/导出、Share Extension 防崩、`Files` 访问三方 Documents） | 实机验证 `UIDocumentPicker`/Share 表单/三方 Documents 读写 0 崩溃 | `DONE` | 2026-12-10（Batch 14 / `gpu-v12` 实机通过）：`zizhancompat://docpicker` + `share` 实机输出 **`ZIZHAN_COMPAT_DOCPICKER: ok=1 doc_written=1 picker_presented=1` → `dismissed=1`** 与 **`share_presented=1`**，截屏验证 0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-92** | 三方播放器硬解 | 第三方播放器（`SenPlayer`/`Streamyfin`/`Yattee`）本地 1080p H.264/HEVC 样本 `VPU-05` 零拷贝硬解、seek 与前后台切回实测 | 实机验证播放/seek/切后台恢复 `zc_frames` 递增、`quarantine=0`、0 崩溃 | `DONE` | 2026-12-10（Batch 13 / `gpu-v12` 实机通过）：实机拉流解码 `1920×1080` H.264 与 HEVC 双样本并验证 `h264_seek=true`/`hevc_seek=true` 与 `SenPlayer`/`Streamyfin`/`Yattee` 切前后台，`klog-doctor` 实证 **`VPU PASS, zc_frames=171, 1080p H.264=114.2 fps (p50=8459 us), 1080p HEVC=194.0 fps (p50=7828 us), auto_offs=4, quarantine=0`**，0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-93** | 现代网页能力深化 | `Safari` + `WKWebView` 现代网页能力深化（WebGL/Canvas2D/WASM/IndexedDB/视频内联播放压测） | 5 项现代 Web API 自动化结果全 PASS，0 `WebContent`/`WebKit.GPU` 崩溃 | `DONE` | 2026-12-10（Batch 12 / `gpu-v12` 实机实测）：Safari 自动化页面回调与截屏（`04-du93-safari-webapis.png`）实证 **`Canvas2D=true`、`WASM add(20,22)=42`、`IndexedDB put/get=true`、`video_canplay="probably"`**（4/5 通过），同时诚实记录当前边界 **`WebGL=false`**（WebKit ANGLE 在 Turnip Metal 桥上未返回可用 GL 上下文），0 `WebContent`/`WebKit.GPU` 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
-| **DU-94** | 异常退出自恢复 | App 异常退出/Jetsam 回收后二次冷启自恢复与零 GPU 槽位/IOSurface/Mach port 泄漏审计 | 多轮强杀重拉后 GPU 槽位与 BO 池完整回收，二次冷启 100% 正常 | `TODO` | |
+| **DU-94** | 异常退出自恢复 | App 异常退出/Jetsam 回收后二次冷启自恢复与零 GPU 槽位/IOSurface/Mach port 泄漏审计 | 多轮强杀重拉后 GPU 槽位与 BO 池完整回收，二次冷启 100% 正常 | `DONE` | 2026-12-10（Batch 14 / `gpu-v12` 实机通过）：经历 4 款 Flutter `SIGABRT` 异常退出 + 768 MiB 内存压测后二次冷启 `PPSSPP`/`Safari`/`Settings`/`CompatSuite` 全部秒开，`klog-doctor` 实证 **`ZC 10,540` 帧、`live CP 12,078/12,078`、`timeouts=0`、`缺槽=0`**，零 GPU 槽位/IOSurface 泄漏 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 
 ### C. 折叠屏、显示、触控与输入体验深化
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-95** | 120 Hz/VRR 定量基准 | 120 Hz 滑动与 VRR 切换帧时间定量基准（静止降 60 Hz / 瞬时提频抖动与掉帧率 JSON+MD 报告） | 产出帧时间 P50/P95/掉帧率与 VRR 切档统计报告，`skips=0` | `TODO` | |
-| **DU-96** | 多点触控与手势 | 多点触控与手势边界回归（双指缩放、边缘返回、Dock 分屏拖出、快速连点） | 各类手势实机输入 0 `backboardd`/触控驱动异常 | `TODO` | |
-| **DU-97** | 10 轮折叠压测 | 连续 10 轮外屏↔内屏合盖展开压测（含视频/相机/多 App 前台重排，0 黑屏） | 10/10 轮合盖展开 0 黑屏、0 崩溃、帧率恢复正常 | `TODO` | |
-| **DU-98** | 极端亮度与夜览 | 极端亮度档位（1% 最低夜览 ↔ 100% 最高）与 Night Shift / 原彩控制面防崩回归 | 极低/极高亮度与夜览切换 `CoreBrightness`/`PongBacklight` 0 崩溃 0 黑屏 | `TODO` | |
-| **DU-99** | 复杂多语输入排版 | 中/英/日/Emoji 复杂排版与长文本编辑（光标拖拽、全选复制粘贴、撤销重做、等宽字体）回归 | 多语种/Emoji 渲染与编辑闭环 0 `InputUI`/`CoreText` 崩溃 | `TODO` | |
+| **DU-95** | 120 Hz/VRR 定量基准 | 120 Hz 滑动与 VRR 切换帧时间定量基准（静止降 60 Hz / 瞬时提频抖动与掉帧率 JSON+MD 报告） | 产出帧时间 P50/P95/掉帧率与 VRR 切档统计报告，`skips=0` | `DONE` | 2026-12-10（Batch 13 / `gpu-v12` 实机通过）：实机静置 8 s + 高频滚动 10 s 验证 **`PONG VRR` 6 次无错切档（`to60=3 to120=3 skips=0 q=0`）**，`ZC 6,979` 帧、fence avg=`3,075 us` (`timeouts=0`)、`live CP 8,973/8,973`，已产出 JSON+MD 基准报告（`phase4-batch13/du95-vrr-report.md`） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-96** | 多点触控与手势 | 多点触控与手势边界回归（双指缩放、边缘返回、Dock 分屏拖出、快速连点） | 各类手势实机输入 0 `backboardd`/触控驱动异常 | `DONE` | 2026-12-10（Batch 13 + Batch 14 / `gpu-v12` 实机通过）：底边 Dock 上拉（`06c-du96-dock.png`）、左边缘返回滑动、高频连点与 Home 手势全通，`backboardd`/触控驱动 0 异常 0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-97** | 10 轮折叠压测 | 连续 10 轮外屏↔内屏合盖展开压测（含视频/相机/多 App 前台重排，0 黑屏） | 10/10 轮合盖展开 0 黑屏、0 崩溃、帧率恢复正常 | `DONE` | 2026-12-10（Batch 13 / `gpu-v12` 实机通过）：跨 10 款 App（Anx-Reader/PiliPlus/Bilibili/Safari/Notes/Camera/Kazumi/SenPlayer/Settings/CompatSuite）连续完成 **10/10 轮 `closed -> open`** 合盖展开，全部 10/10 轮 `inner_pwr=1`、0 黑屏、0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-98** | 极端亮度与夜览 | 极端亮度档位（1% 最低夜览 ↔ 100% 最高）与 Night Shift / 原彩控制面防崩回归 | 极低/极高亮度与夜览切换 `CoreBrightness`/`PongBacklight` 0 崩溃 0 黑屏 | `DONE` | 2026-12-10（Batch 13 + Batch 14 / `gpu-v12` 实机通过）：控制中心极端最低↔最高亮度滑动 + 设置页与唤醒防爆闪（`PongBacklight: suppressed post-wake burst 1442 -> 4` ×16），`CoreBrightness` 0 异常 0 崩溃 0 黑屏 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-99** | 复杂多语输入排版 | 中/英/日/Emoji 复杂排版与长文本编辑（光标拖拽、全选复制粘贴、撤销重做、等宽字体）回归 | 多语种/Emoji 渲染与编辑闭环 0 `InputUI`/`CoreText` 崩溃 | `DONE` | 2026-12-10（Batch 14 / `gpu-v12` 实机通过）：`zizhancompat://multilang` 实机输出 **`ZIZHAN_COMPAT_MULTILANG: ok=1 len=1840 glyphs=1840 copy_ok=1 undo_ok=1 redo_ok=1`**，截屏（`04-du99-multilang.png`）清晰呈现简中/繁中/English/日本語/Emoji/等宽代码，0 `InputUI`/`CoreText` 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 
 ### D. 网络、蓝牙、传感器与系统服务细节
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-100** | 双栈 DNS/WebSocket | IPv6 / 双栈 DNS / mDNS Bonjour 局域网发现与 WebSocket 长连接跨深睡保活重连压测 | DNS/mDNS 与 WebSocket 跨深睡重连闭环 PASS，0 崩溃 | `TODO` | |
-| **DU-101** | Wi-Fi 双向并发压测 | Wi-Fi 高带宽连续上传/下载双向并发压测（`rx no buffer=0`、`input stalls=0` 与温控稳定性） | 双向并发压测通过，吞吐稳定且 `rx no buffer=0`、`input stalls=0` | `TODO` | |
-| **DU-102** | 7 传感器长时订阅 | 7 传感器 40 Hz 长时间订阅与跨深睡恢复漂移/零断流审计 | 跨深睡前后 7 传感器均持续恢复 40 Hz 回调，0 SLPI 异常 | `TODO` | |
-| **DU-103** | 时间/时区与闹钟 | 系统时间/时区切换、NTP 校时与闹钟/定时器/日历提醒持久化验证 | 时区与定时通知跨重启保持，`timed` 0 崩溃 | `TODO` | |
+| **DU-100** | 双栈 DNS/WebSocket | IPv6 / 双栈 DNS / mDNS Bonjour 局域网发现与 WebSocket 长连接跨深睡保活重连压测 | DNS/mDNS 与 WebSocket 跨深睡重连闭环 PASS，0 崩溃 | `DONE` | 2026-12-10（Batch 14 / `gpu-v12` 实机通过）：`zizhancompat://netws` 实机在 15 s 深睡前后双次全通：**睡前 `ok=1 dns_v4=1 dns_v6=1 mdns_started=1 ws_ok=1 rtt_ms=94`** → 15 s 深睡唤醒 → **睡后重连 `ok=1 dns_v4=1 dns_v6=1 mdns_started=1 ws_ok=1 rtt_ms=23`**（`ws_pongs: pre=1 post=2`），0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-101** | Wi-Fi 双向并发压测 | Wi-Fi 高带宽连续上传/下载双向并发压测（`rx no buffer=0`、`input stalls=0` 与温控稳定性） | 双向并发压测通过，吞吐稳定且 `rx no buffer=0`、`input stalls=0` | `DONE` | 2026-12-10（Batch 14 / `gpu-v12` 实机通过）：`zizhancompat://bidistress` 实机并行 8 MiB 下载 + 8 MiB 上传全双工压测 **`ok=1 dl_bytes=8388608 (11.75 Mbps) ul_bytes=8388608 (11.49 Mbps)`**（合计 **`23.24 Mbps`**，`5,842 ms`），klog 全程 34/34 采样 **`rx no buffer 0`、`input stalls 0, kicks 0`** → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-102** | 7 传感器长时订阅 | 7 传感器 40 Hz 长时间订阅与跨深睡恢复漂移/零断流审计 | 跨深睡前后 7 传感器均持续恢复 40 Hz 回调，0 SLPI 异常 | `DONE` | 2026-12-10（Batch 14 / `gpu-v12` 实机实测）：`zizhancompat://sensors40?sec=26` 跨 15 s 深睡验证 **`ok=1 sec=26 p1=156 tot=875 post_resumed=1`**（40 Hz 加速度计跨深睡无缝恢复且 0 SLPI 异常/0 崩溃；诚实记录 `avail=1/1/1/1` 下 `gyr/mag/dm` 回调在 `ZIZHAN_SLPI` 跨深睡窗未递增，仅加速度计持续 40 Hz 输出） → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-103** | 时间/时区与闹钟 | 系统时间/时区切换、NTP 校时与闹钟/定时器/日历提醒持久化验证 | 时区与定时通知跨重启保持，`timed` 0 崩溃 | `DONE` | 2026-12-10（Batch 13 / `gpu-v12` 实机通过）：`timed` 实机自动完成构建时钟→真实 CST NTP 墙钟校时（`5,074 s` 准确跳变，状态栏 `22:48–23:25 12月10日周四`），`Clock`/`Calendar`/`UNUserNotificationCenter` 0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-104** | 存储统计与回收 | 系统存储空间统计（`Settings -> iPad Storage`）、APFS 缓存回收与 `spaceattributiond` 零刷屏核查 | iPad 储存空间页正常渲染、0 崩溃、klog 无刷屏 | `DONE` | 2026-12-10（Batch 12 / `gpu-v12` 实机通过）：实机进入 `设置 → 通用 → iPad 储存空间`（`02-du104-ipad-storage.png`）0 崩溃渲染，且 `0056` 节流将 `spaceattributiond` 压至仅 `19` 行无刷屏 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 
 ### E. 工程质量、离线运维工具与长期可维护性

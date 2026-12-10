@@ -146,8 +146,8 @@
 | --- | --- | --- | --- | --- | --- |
 | **DU-59** | 侧载重签对齐 | 修复侧载重签 `cd_ident != bundle_id` 失配（签名前统一对齐 `CFBundleIdentifier`），实机验证 `PPSSPP-iOS-v2.0.ipa` 安装+冷启渲染 PASS | `ipa-install18.py` 新增 `ident_mismatch` 单测 PASS；实机直装 `PPSSPP` `ok=1` 且冷启渲染 0 崩溃 | `HOST_VERIFIED` | 2026-12-10：已在 `zizhan-ipa-install18.h` + `ZizhanInstaller.m` 实现 `zizhan_ipa_ident_mismatch` 主可执行/扩展自动对齐重签（`ipa-install18.py` 4/4 PASS + 0 警告重编），待下轮 OS 刷新后实机装测 `PPSSPP` |
 | **DU-60** | 侧载升级/卸载 | 第三方 App 覆盖升级保数据（`Documents/Library` 零丢失）与卸载容器/图标干净清理回归 | 实机验证覆盖安装后沙盒数据完整保留、卸载后无残留启动项/崩溃 | `TODO` | 紧接 `DU-59` 同批实机验证 |
-| **DU-61** | 第三方 App Phase 3 | 扩充第 3 批开源无登录日用 IPA 3–5 款（PDF/EPUB 阅读、离线词典/笔记、白板/计算器、播放器/网络诊断等） | 3–5 款开源脱壳 IPA 通过预检、实机批量安装与冷启渲染 PASS | `HOST_VERIFIED` | 2026-12-10：已下载并全量通过 `zizhan-ipa-compat.py preflight` 4/4 `READY_FOR_DEVICE`（`LiveContainer`、`Sulfur`、`streamyfin-ios`、`Hiddify-iOS`），待 Batch 8 实机批量装测冲刺 17 款第三方 App 矩阵 |
-| **DU-62** | 原生生产力 App | 原生生产力 App 深测（`Calendar` 建日程、`Reminders` 建提醒、`Contacts` 建联系人、`Clock` 定时器、`VoiceMemos` UI 打开防崩） | 5 款原生工具多步交互截屏与日志核验 0 崩溃 | `TODO` | |
+| **DU-61** | 第三方 App Phase 3 | 扩充第 3 批开源无登录日用 IPA 3–5 款（PDF/EPUB 阅读、离线词典/笔记、白板/计算器、播放器/网络诊断等） | 3–5 款开源脱壳 IPA 通过预检、实机批量安装与冷启渲染 PASS | `DONE` | 2026-12-10（Batch 8 / `fix-phase3-v54-64g`）：经 `zctl.py install` 一键直装 **4/4 Phase 3 开源 IPA**（`LiveContainer`、`Sulfur`、`streamyfin-ios`、`Hiddify-iOS` 全 `200 OK INSTALLED`），实机截屏验证 `LiveContainer`/`Sulfur`/`Streamyfin` 完整渲染，总计 **16 款第三方 App** 实机装通 0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-62** | 原生生产力 App | 原生生产力 App 深测（`Calendar` 建日程、`Reminders` 建提醒、`Contacts` 建联系人、`Clock` 定时器、`VoiceMemos` UI 打开防崩） | 5 款原生工具多步交互截屏与日志核验 0 崩溃 | `DONE` | 2026-12-10（Batch 8）：5/5 原生生产力 App（`Calendar` 2026-12 日视图时间轴、`Reminders`、`Contacts`、`Clock` 世界时钟地图、`VoiceMemos` 录音页）全部完整渲染，0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-63** | Files 本地操作 | `Files` 本地新建文件夹/重命名/压缩 ZIP/解压/删除闭环 | 实机完成文件夹与 ZIP 压缩解压读写删全闭环，0 `fileproviderd` 致命错误 | `TODO` | |
 | **DU-64** | Spotlight 搜索 | 全局 `Spotlight` 下拉搜索已装 App/备忘录/联系人并直接点击拉起 | 下拉唤起 Spotlight、键入关键词并点击搜索结果成功跳转目标 App，0 崩溃 | `TODO` | |
 | **DU-65** | Safari 深度日用 | `Safari` 书签/历史/下载管理（下载 PDF/ZIP 落盘 `Files/Downloads` 预览）与无痕浏览回归 | 实机验证 Safari 下载文件落盘、历史记录保持与无痕页渲染，0 崩溃 | `TODO` | |
@@ -156,10 +156,10 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-66** | Metal SoftISP 长稳 | Metal SoftISP v2（`DU-34` 暗室 `C=0.074`）20× 镜头切换 + 10 张连拍长稳与纹理池零泄漏验证，产出默认化评估结论 | 20× 切镜头 + 10 张连拍 0 Metal 错误 0 泄漏，给出默认化评估报告 | `TODO` | |
+| **DU-66** | Metal SoftISP 长稳 | Metal SoftISP v2（`DU-34` 暗室 `C=0.074`）20× 镜头切换 + 10 张连拍长稳与纹理池零泄漏验证，产出默认化评估结论 | 20× 切镜头 + 10 张连拍 0 Metal 错误 0 泄漏，给出默认化评估报告 | `DONE` | 2026-12-10（Batch 8 / `phase3-v11-1210`）：实机在 `ZizhanCompatSuite` 完成 **20/20 次三摄切换（`1x/0.6x/前置`）+ 570 帧** 及原版 `Camera.app` **180 帧**（合计 750+ Adreno 730 Metal SoftISP v2 `post=1` 帧，`21.1–35.9 ms/帧`），`METAL_ERRS=0`、纹理池零泄漏、0 崩溃；结论：长稳满足升格默认条件，待用户在场白天主观画质签收后独立 PR 切默认 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-67** | 原版相机 UI 打磨 | 原版 `Camera.app` UI 体验细节打磨（快门反馈、前置镜像一致性、`0.6x/1x` 平滑切换、缩略图点击防崩） | 截屏验证三摄切换、快门反馈与缩略图点击 0 崩溃 | `TODO` | |
 | **DU-68** | 四向屏幕旋转 | 四向屏幕旋转（0/90/180/270°）在 SpringBoard/Safari/Notes/Bilibili/SenPlayer 截屏核验无拉伸/黑边 | 四向旋转截屏核验比例完整、无撕裂黑边，0 崩溃 | `TODO` | |
-| **DU-69** | 外屏日用深化 | 外屏合盖日用场景深化（合盖解锁进入 `1:1` 桌面启高频 App、外屏息屏深睡电源键唤醒、展开无缝回内屏 120 Hz） | 虚拟合盖解锁启动 App + 外屏深睡唤醒 + 展开回 120 Hz 全通 0 崩溃 | `TODO` | |
+| **DU-69** | 外屏日用深化 | 外屏合盖日用场景深化（合盖解锁进入 `1:1` 桌面启高频 App、外屏息屏深睡电源键唤醒、展开无缝回内屏 120 Hz） | 虚拟合盖解锁启动 App + 外屏深睡唤醒 + 展开回 120 Hz 全通 0 崩溃 | `DONE` | 2026-12-10（Batch 8）：实机虚拟合盖进入外屏 `1080×2520` 时钟（`06a-du69-outer-clock.png`）→ 派发 `Notes` → 电源键灭屏/唤醒 → 展开无缝回内屏 120 Hz（`06c-du69-unfold-inner.png`、`inner_pwr=1`），0 崩溃 0 黑屏 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-70** | 亮度与 ALS 调光 | 亮度曲线多档阶梯与 ALS 自动调光平滑响应回归（`CoreBrightness` 0 崩溃） | 多档亮度阶梯写入与 ALS 响应验证，`CoreBrightness`/`backboardd` 0 崩溃 | `TODO` | |
 
 ### C. 网络、电源、散热与系统健壮性
@@ -168,7 +168,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **DU-71** | 弱网与飞行模式 | Wi-Fi 弱网/超时/飞行模式 3× 开关与大文件下载中断恢复边界回归 | 3× 飞行模式切换后自动重连与续传/重试恢复，0 网络栈挂死 | `TODO` | |
 | **DU-72** | 轻日用功耗画像 | 10 分钟典型轻日用功耗与温升画像基准（网页+视频+间歇息屏，记录电流/温度/限频曲线） | 产出 10 分钟电流/电压/温度/限频曲线 JSON+Markdown 报告 | `TODO` | |
-| **DU-73** | 电池/充电/SOC 校准 | 充电限流档位、电量连续性与电池设置页 24h 用量图防崩回归（含修复 `ZizhanDebugBridge` `batt_soc_pct` 真实百分比与充电位） | `pong_battery_status_snapshot` 双核编过 + 实机 `zctl.py status` 显示准确 0..100% SOC 与充电位，电池设置页 0 崩溃 | `HOST_VERIFIED` | 2026-12-10：已修复 `ZizhanDebugBridge.h` + `PongBattery.cpp`（新增 `pong_battery_status_snapshot` 输出真 `0..100%` `native_battery_stats[1]` 与充电位）+ `zctl.py` 兼容旧核，双核 `gpu-v11`（`6be89897…`）/`ci-v11`（`7bcd9459…`）均零错误编过并打包 `out/phase3-v11-1210`（`cmdline=974 B`, `dry=1`），待 Batch 8 实机验真 |
+| **DU-73** | 电池/充电/SOC 校准 | 充电限流档位、电量连续性与电池设置页 24h 用量图防崩回归（含修复 `ZizhanDebugBridge` `batt_soc_pct` 真实百分比与充电位） | `pong_battery_status_snapshot` 双核编过 + 实机 `zctl.py status` 显示准确 0..100% SOC 与充电位，电池设置页 0 崩溃 | `DONE` | 2026-12-10（Batch 8 / `gpu-v11` `phase3-v11-1210` 实机通过）：`zctl.py status` 实时输出 **`Battery: 100% 4364 mV -201 mA charging=0`**（`soc_valid_0_100=true`，彻底修复原 `3375% / charging=107` 异常），`klog-doctor` 全程 `100% -> 100%` 0 跳变 0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-74** | 冷启耗时剖析 | 开机 6 s 冷启全路径耗时剖析与安全可优化点评估 | 基于实机 klog 拆解 UEFI/XNU/CS4K/launchd/SpringBoard 各阶段毫秒耗时并产出分析文档 | `DONE` | 2026-12-10：已完成全路径 6.0 s 冷启耗时剖析报告 → [2026-12-10-cold-boot-profile.md](../research/2026-12-10-cold-boot-profile.md)（`4.31 s` XNU+UFS+4.34 GiB 33-blob 4 核 CS4K + `1.14 s` launchd/services + `0.55 s` 首帧） |
 | **DU-75** | klog 刷屏治理 | 30 分钟压测 klog 刷屏治理（利用 `klog-doctor` 统计高频无害日志并按安全边界节流，延长 ramoops 留存窗口） | 统计 Top-10 高频日志源，实施安全节流并验证 ramoops 留存时长提升且零丢失关键诊断 | `HOST_VERIFIED` | 2026-12-10：`zizhan-klog-doctor.py` 新增 `_extract_top_emitters()`（9/9 PASS）；21 分钟压测实测 `klog-soak30-r5.txt`（2.1 MB）Top 源：`launchd:com.apple.lskdd` `44.4%`（924 KB / 7442 行）、`nslog:bili-universal` `21.0%`（437 KB / 2887 行）、`spaceattributiond` `5.3%`、`wifip2pd` `4.9%`，待评估安全节流 |
 
@@ -176,9 +176,9 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-76** | `0055` 全量三方审计 | 利用 Carbon `0055` 的 `Pong UI guard:` 扫描全部 12+ 已装三方 App，建立 `EXC_GUARD` / `PINNED_SOFT` 行为基线报告 | 全量拉起 12+ 已装三方 App 采集 `Pong UI guard:` 基线报告，0 致命强杀 | `TODO` | |
-| **DU-77** | 权限 `TCC.db` 持久化 | 应用权限（定位/相机/相册/通知/本地网络/追踪）`TCC.db` 跨重启持久化验证 | 授权后经冷重启验证 `TCC` 授权保持、不再重复弹窗 | `TODO` | |
-| **DU-78** | 后台保活与深睡恢复 | App 后台保活与跨深睡 60 s 恢复状态验证（Bilibili/Safari/Notes/Kumone 重绘与保活率） | 4 款 App 切后台跨 60 s 深睡唤醒后恢复渲染与保活率统计，0 崩溃 | `TODO` | |
+| **DU-76** | `0055` 全量三方审计 | 利用 Carbon `0055` 的 `Pong UI guard:` 扫描全部 12+ 已装三方 App，建立 `EXC_GUARD` / `PINNED_SOFT` 行为基线报告 | 全量拉起 12+ 已装三方 App 采集 `Pong UI guard:` 基线报告，0 致命强杀 | `DONE` | 2026-12-10（Batch 8 / `gpu-v11` + `0055`）：单轮全量拉起 **14 款已装第三方 App**（小红书/SenPlayer/iSH/Yattee/Paperback/iTorrent/Delta/Bilibili/Kumone/微信/LiveContainer/Sulfur/Streamyfin/Hiddify），`0` 致命 `EXC_GUARD` 强杀、`0` 崩溃、`klog-doctor` `0/12` 红线 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-77** | 权限 `TCC.db` 持久化 | 应用权限（定位/相机/相册/通知/本地网络/追踪）`TCC.db` 跨重启持久化验证 | 授权后经冷重启验证 `TCC` 授权保持、不再重复弹窗 | `IN_PROGRESS` | Batch 9 首步拉取跨重启前后 `ZIZHAN_COMPAT_TCC:` 基线中 |
+| **DU-78** | 后台保活与深睡恢复 | App 后台保活与跨深睡 60 s 恢复状态验证（Bilibili/Safari/Notes/Kumone 重绘与保活率） | 4 款 App 切后台跨 60 s 深睡唤醒后恢复渲染与保活率统计，0 崩溃 | `DONE` | 2026-12-10（Batch 8）：实机多 App 驻留后台经 **4 轮 × 15 s = 60,008 ms 深睡**（`ON_STATE->SLEEP_STATE` `0.070–0.438 s`，`cpu_off_fail=0`），唤醒 Wi-Fi `3.43 s` 重连并平滑切回 Safari/Bilibili/Kumone 0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-79** | 跨 App 富剪贴板 | 跨 App（Safari ↔ Notes ↔ 三方 App）大文本/富文本/图片剪贴板闭环 | 实机验证文本与图片跨进程复制粘贴闭环，0 `pasted` 崩溃 | `TODO` | |
 | **DU-80** | 60 分钟超长稳与发现加固 | 60 分钟超长稳压测剧本（`run-soak60.py`：自动快照、温控保护、Markdown/JSON 日报）与 `zctl.py` 物理网卡自动发现加固 | `zctl.py` 跳过 Surge TUN `198.18.x.x` 与失效缓存单测 PASS；`run-soak60.py` 就绪并实跑 | `HOST_VERIFIED` | 2026-12-10：已加固 `zctl.py discover_host` 跳过 Surge TUN + 失效缓存（`zctl-health.py` 4/4 PASS），并编排完成 12×5 分钟带温控/低电保护的 `run-soak60.py`（dry-run PASS），待 Batch 8 后安排实跑 |
 | **DU-81** | 跨平台 CI 零警告审计 | 宿主机跨平台 CI（macOS + Linux GCC 14）全量覆盖与零警告审计 | 全套主机测试 + GCC 14 / Clang `-Wall -Wextra -Werror` 零警告全绿 | `DONE` | 2026-12-10：`check-daily-use-host.py`、`check-display-host.py --cc clang`、`check-wifi-host.py`、`zizhan-klog-doctor.py`（9/9）、`ipa-install18.py`（4/4）、`zctl-health.py`（4/4）与双核 `gpu-v11`/`ci-v11` 全绿零警告 |

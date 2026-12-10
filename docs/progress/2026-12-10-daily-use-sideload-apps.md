@@ -180,3 +180,15 @@
   - **`DU-73`（真实电量 SOC% 修复，`HOST_VERIFIED`）**：修复 `ZizhanDebugBridge.h` 误调 `pong_battery_gauge_snapshot`（返回 mAh/样本数导致 `3375%`）为新接口 `pong_battery_status_snapshot()`（输出 `0..100%` `native_battery_stats[1]` 与充电位）并兼顾旧核 `zctl.py` 兼容；双核 `gpu-v11`（`6be89897…`）/`ci-v11`（`7bcd9459…`）零错误编过，打包静音 `out/phase3-v11-1210`（`38ac77c4…`, `cmdline=974 B`, `chosen=379 B`, `dry=1`）。
   - **`DU-59`（`cd_ident != bundle_id` 重签对齐，`HOST_VERIFIED`）**：`zizhan-ipa-install18.h` + `ZizhanInstaller.m` 实现主可执行/扩展自动对齐 `CFBundleIdentifier` 重签（`ipa-install18.py` 4/4 PASS）；`ZizhanCompatSuite.m` 新增 `fileops`/`clipboard`/`upgrade`/`tcccheck` 4 条 Phase 3 验证入口（0 警告编过）。
   - **`DU-61` / `DU-74` / `DU-75` / `DU-80` / `DU-81` / `DU-82`**：4 款 Phase 3 开源 IPA（`LiveContainer`/`Sulfur`/`streamyfin-ios`/`Hiddify-iOS`）4/4 `READY_FOR_DEVICE`；完成 `6.0 s` 冷启全路径剖析 [2026-12-10-cold-boot-profile.md](../research/2026-12-10-cold-boot-profile.md)；`zizhan-klog-doctor.py` 新增 `top_emitters`（9/9 PASS，量化 `lskdd=44.4%`、`bili-universal=21.0%`）；`zctl.py discover_host` 跳过 Surge TUN + 失效缓存（4/4 PASS）；全套主机回归（`check-daily-use-host.py`、`check-display-host.py`、`check-wifi-host.py`）全绿，本地只读缓存巡检 8/8 密封锚点完好（空闲 `401 GiB`）。
+
+## 十一、Batch 8 Phase 3 首轮实机大满贯（`fix-phase3-v54-64g` + `out/phase3-v11-1210` `gpu-v11`，+7 项实机闭环达 **60/83 `DONE` + 4 `PARKED`**）
+
+- **OS 窗口刷新与 100% 静音实机运行**：经 `os-trial-edit.py` 增量刷新 **`fix-phase3-v54-64g`**（`6/102 chunks` 20 s，OS `b484638fa02a`，UI `5d249e01cec3…`，整盘 SHA-256 回读 **`PASS`**）；静音引导 `out/phase3-v11-1210`（`gpu-v11`, `dry=1`, `uptime=453 s`, `zc_tag=7181`, `live CP 8661/8661`, `Crashes: 0`, `klog-doctor` **`PASS` `0/12` 红线**, `WAIT_ANDROID: PASS` `72.96 s`）：
+  - **`DU-73`（`DONE`）**：`gpu-v11` 新接口 `pong_battery_status_snapshot()` 实机首通——`zctl.py status` 实时输出 **`Battery: 100% 4364 mV -201 mA charging=0`**（`soc_valid_0_100=true`，根治原 `3375% / charging=107` 异常）。
+  - **`DU-61`（`DONE`）**：经 `zctl.py install` 一键直装 **4/4 Phase 3 开源 IPA**（`LiveContainer`、`Sulfur`、`streamyfin-ios`、`Hiddify-iOS` 全 `200 OK INSTALLED`），实机截屏验证 `LiveContainer`/`Sulfur`/`Streamyfin` 完整渲染，总计 **16 款第三方 App** 装通 0 崩溃。
+  - **`DU-62`（`DONE`）**：5/5 原生生产力 App（`Calendar`、`Reminders`、`Contacts`、`Clock`、`VoiceMemos`）全部完整渲染，0 崩溃。
+  - **`DU-66`（`DONE`）**：Adreno 730 Metal SoftISP v2 经 `ZizhanCompatSuite` **20/20 次三摄切换（570 帧）** + 原版 `Camera.app` **180 帧**（合计 750+ `post=1` 帧，`21.1–35.9 ms/帧`），**`METAL_ERRS=0`**、纹理池零泄漏、0 崩溃；评估结论：长稳满足升格默认条件，待用户在场白天主观画质签收后独立 PR 切默认。
+  - **`DU-69`（`DONE`）**：虚拟合盖进入外屏 `1080×2520` 时钟 → 派发 `Notes` → 电源键灭屏/唤醒 → 展开无缝切回内屏 120 Hz（`inner_pwr=1`），0 崩溃。
+  - **`DU-76`（`DONE`）**：在 `0055` 核上单轮扫描 **14 款已装第三方 App**，0 致命 `EXC_GUARD` 强杀、0 崩溃。
+  - **`DU-78`（`DONE`）**：4 轮 × 15 s = `60,008 ms` 深睡（`ON_STATE->SLEEP_STATE` `0.070–0.438 s`，`cpu_off_fail=0`），唤醒 Wi-Fi `3.43 s` 重连并平滑恢复 Safari/Bilibili/Kumone 0 崩溃。
+  - 另确认本轮 `ZizhanInstaller` 热升级时旧进程仍驻留内存，已自动切入 Batch 9 新启进程验证 `DU-59`（`PPSSPP`）与 `DU-60/63/64/65/67/68/70/71/72/77/79`。

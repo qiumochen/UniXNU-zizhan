@@ -270,6 +270,39 @@ class BootPackagingGuardsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "safety gate"):
             mod.check_guard_state("zsh\n", battery_tenths="430")
 
+    def test_du197_cmdline_1020_and_full_adt_budget(self):
+        # DU-197: Enforce strict <=1020B ci_boot_ufs.sh cmdline ceiling & verify chosen-bootargs
+        # + full-ADT (>=600 KB) packaging gate across scripts.
+        ci_boot = (ROOT / "tools/zizhan/mac/ci_boot_ufs.sh").read_text(encoding="utf-8")
+        self.assertIn("1020", ci_boot)
+        self.assertIn("zizhan-sensors-fs", ci_boot)
+        self.assertIn("zizhan-bt-rampatch", ci_boot)
+        self.assertIn("zizhan-bt-nvm", ci_boot)
+        # Strict 1020B boundary check on validate_boot_args_bounds
+        res_ok = guards.validate_boot_args_bounds("k" * 1020, [], max_cmdline=1020)
+        self.assertEqual(res_ok["cmdline_bytes"], 1020)
+        with self.assertRaises(ValueError):
+            guards.validate_boot_args_bounds("k" * 1021, [], max_cmdline=1020)
+        # Full ADT size threshold helper in daily-use-regression.py
+        spec = importlib.util.spec_from_file_location("daily_use_reg", ROOT / "tools/zizhan/mac/daily-use-regression.py")
+        assert spec is not None and spec.loader is not None
+        reg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reg)
+        with tempfile.TemporaryDirectory(prefix="zizhan-du197-adt-") as td:
+            out_dir = Path(td) / "stage/EFI/UniXNU"
+            out_dir.mkdir(parents=True)
+            img = Path(td) / "pong-xnu-initial.img"
+            img.write_bytes(b"zizhan_pulse_dry=1 pong_autoreset=300\x00")
+            # Truncated 62 KB ADT must be flagged by check_unattended_image_safe
+            (out_dir / "kernel.macho.adt").write_bytes(b"\x00" * 62000)
+            ok_bad, reason_bad = reg.check_unattended_image_safe(img)
+            self.assertFalse(ok_bad)
+            self.assertIn("truncated ADT", reason_bad)
+            # Full 642 KB clean ADT must pass
+            (out_dir / "kernel.macho.adt").write_bytes(b"\x00" * 642532)
+            ok_good, _ = reg.check_unattended_image_safe(img)
+            self.assertTrue(ok_good)
+
 
 if __name__ == "__main__":
     unittest.main()

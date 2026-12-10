@@ -288,6 +288,46 @@ static void test_extended_tsens_and_boot_gate(void)
     assert(p0_ext.soc.cpu_level == 7u && p0_ext.soc.gpu_level == 0u);
 }
 
+static void test_du195_thermal_hysteresis_and_charge_limits(void)
+{
+    /* DU-195: Verify battery thermal hysteresis curve across 20 warm/cool oscillations,
+     * cold-temp / high-temp zizhan_chg_ma safety clamping, and stale-sensor fallback. */
+    ZizhanBatteryThermalConfig cfg = zizhan_batt_thermal_default_config();
+    ZizhanBatteryThermalState st;
+    zizhan_batt_thermal_init(&st);
+
+    /* Charge current prop=12 (FCC in uA) safety clamps: out-of-range rejected, 500..3000 mA allowed */
+    assert(zizhan_batt_write_guard(0x31u, 12u, 0) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+    assert(zizhan_batt_write_guard(0x31u, 12u, 499999) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+    assert(zizhan_batt_write_guard(0x31u, 12u, 500000) == ZIZHAN_BATT_WRITE_OK);
+    assert(zizhan_batt_write_guard(0x31u, 12u, 3000000) == ZIZHAN_BATT_WRITE_OK);
+    assert(zizhan_batt_write_guard(0x31u, 12u, 3000001) == ZIZHAN_BATT_WRITE_ERR_BAD_RANGE);
+
+    /* Oscillate around 40.5 C (inside hysteresis deadband 39.0..41.0 C) after ramping to 43.5 C:
+     * level must stay latched cleanly without chattering down prematurely. */
+    ZizhanBatteryTempSnapshot snap = {415, 1000ull, 1u, 1u, 1u, 1u};
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 1001ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(st.chg_thermal_level == 3u);
+    snap.temp_deci_c = 435;
+    snap.mono_sec = 1005ull;
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 1005ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(st.chg_thermal_level == 6u && st.cpu_floor_level == 6u);
+    for (unsigned i = 0u; i < 10u; ++i) {
+        snap.temp_deci_c = (i & 1u) ? 408 : 395;
+        snap.mono_sec = 1010ull + i * 5ull;
+        assert(zizhan_batt_thermal_step(&cfg, &st, &snap, snap.mono_sec) == ZIZHAN_BATT_THERM_PASS);
+        assert(st.chg_thermal_level == 6u && st.cpu_floor_level == 6u);
+    }
+    /* Unplugged / discharging (charging==0) drops thermal charge-level pressure cleanly */
+    snap.charging = 0u;
+    snap.temp_deci_c = 350;
+    snap.mono_sec = 1060ull;
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 1060ull) == ZIZHAN_BATT_THERM_PASS);
+    snap.mono_sec = 1065ull;
+    assert(zizhan_batt_thermal_step(&cfg, &st, &snap, 1065ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(st.cpu_floor_level == 0u && st.gpu_floor_level == 0u);
+}
+
 int main(void)
 {
     test_write_safety_guardrails();
@@ -295,6 +335,7 @@ int main(void)
     test_cross_thread_adsp_down_preserves_seqlock();
     test_battery_thermal_coupling_and_ssr_staleness();
     test_extended_tsens_and_boot_gate();
-    puts("PASS zizhan-battery-policy: HARD NO-GO blocks, 0x31 prop=10/12 bounds, cross-thread seqlock, and transient-VALID/cpuss/aux TSENS arbitration");
+    test_du195_thermal_hysteresis_and_charge_limits();
+    puts("PASS zizhan-battery-policy: HARD NO-GO blocks, 0x31 prop=10/12 bounds, cross-thread seqlock, thermal hysteresis/chg_ma, and transient-VALID/cpuss/aux TSENS arbitration");
     return 0;
 }

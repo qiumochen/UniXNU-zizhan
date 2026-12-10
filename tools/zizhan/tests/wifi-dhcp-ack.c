@@ -106,4 +106,37 @@ int main(void) {
   assert(pong_wifi_dhcp_ps_inhibit(&tl,80000+PONG_WIFI_DHCP_PS_HOLD_MS)==0);
   pong_wifi_dhcp_timeline_packet(&tl,false,5,81500);
   assert(pong_wifi_dhcp_ps_inhibit(&tl,81501)==0);
+
+  /* DU-193: DHCP T1/T2 renewal, AP disconnect/reconnect burst (10 cycles) & truncated-option fuzz */
+  struct pong_wifi_lease_tracker rt={0};
+  for(unsigned cyc=0;cyc<10;++cyc){
+    pong_wifi_lease_link(&rt,true);
+    unsigned char rq[8]={1,0,0,0,(unsigned char)(20+cyc),0,0,0};
+    unsigned char ackp[280];
+    memcpy(ackp,b,sizeof ackp);
+    memcpy(ackp+240,options,sizeof options);
+    ackp[4]=rq[4];
+    struct pong_wifi_lease l_init={0};
+    assert(pong_wifi_dhcp_fields(ackp,240+sizeof options,mac,&l_init)==5);
+    pong_wifi_lease_packet(&rt,true,3,rq,&l_init,100+cyc*100);
+    pong_wifi_lease_packet(&rt,false,5,ackp,&l_init,101+cyc*100);
+    /* T1 renewal (halfway through 30 s lease) updates lease sequence seamlessly */
+    rq[4]=ackp[4]=(unsigned char)(40+cyc);
+    struct pong_wifi_lease l_t1=l_init;
+    l_t1.dns[0][3]=(unsigned char)(10+cyc);
+    pong_wifi_lease_packet(&rt,true,3,rq,&l_init,116+cyc*100);
+    pong_wifi_lease_packet(&rt,false,5,ackp,&l_t1,117+cyc*100);
+    struct pong_wifi_lease snap_t1=pong_wifi_lease_snapshot(&rt,140+cyc*100);
+    assert(snap_t1.version==PONG_WIFI_LEASE_VERSION && snap_t1.dns[0][3]==(unsigned char)(10+cyc));
+    /* T2 expiry clears stale lease cleanly */
+    assert(!pong_wifi_lease_snapshot(&rt,148+cyc*100).version);
+    /* AP disconnect invalidates active lease immediately */
+    pong_wifi_lease_link(&rt,false);
+    assert(!pong_wifi_lease_snapshot(&rt,120+cyc*100).version);
+  }
+  /* Truncated / malformed DHCP packet lengths must never OOB read */
+  for(size_t tlen=0;tlen<248;++tlen){
+    struct pong_wifi_lease tmp={0};
+    (void)pong_wifi_dhcp_fields(b,tlen,mac,&tmp);
+  }
 }

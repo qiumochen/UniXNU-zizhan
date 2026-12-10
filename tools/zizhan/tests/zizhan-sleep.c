@@ -334,6 +334,48 @@ static void test_zizhan_sleep_plan(void)
             /* Display-on reset clears all pending counters cleanly */
             assert(zizhan_autosleep_guard_step(&fg, 0, 0, 0, 0, 0, settle) == 0u);
         }
+
+        /* DU-192: 1000-cycle formal state-machine fuzz (WILL_SLEEP / CANCEL / boardPrepare / WAKE,
+         * uint32_t entry-counter wraparound, post_busy_s / cooldown saturation & clock wrap). */
+        ZizhanAutosleepGuard fz = {0u, 0u, 0};
+        uint32_t entries = 0xfffffff0u; /* crosses 32-bit wrap boundary during fuzz */
+        uint32_t state = 0x13579bdfu;
+        for (unsigned iter = 0u; iter < 1000u; ++iter) {
+            state = state * 1664525u + 1013904223u;
+            const int disp_off = (int)((state >> 0) & 1u);
+            const int audio_b  = (int)((state >> 1) & 1u);
+            const int cam_b    = (int)((state >> 2) & 1u);
+            const int vpu_b    = (int)((state >> 3) & 1u);
+            const int pkey     = (int)((state >> 4) & 1u);
+            const int wake_sig = (int)((state >> 5) & 1u);
+            const int cover_h  = (int)((state >> 6) & 1u);
+            const unsigned settle = ((iter % 100u) == 99u) ? 60u : ((state >> 8) & 7u);
+            unsigned idle = zizhan_autosleep_guard_step(&fz, disp_off, 0, audio_b, cam_b, vpu_b, settle);
+            if (!disp_off || audio_b || cam_b || vpu_b) {
+                assert(idle == 0u);
+            }
+            /* Model WILL_SLEEP -> abort check -> boardPrepare / WAKE transition */
+            const int abort_r = zizhan_sleep_should_abort(1, disp_off ? 0 : 1, pkey, wake_sig,
+                                                          cover_h, audio_b, cam_b, vpu_b);
+            if (!disp_off || pkey || wake_sig || cover_h || audio_b || cam_b || vpu_b) {
+                assert(abort_r != ZizhanSleepAbortNone);
+                /* Cancelled sleep leaves entries unchanged -> HasPoweredOn classifies as Aborted */
+                assert(zizhan_sleep_has_powered_on_action(1u, entries, entries) == ZizhanWakeActionAborted);
+                assert(zizhan_sleep_has_powered_on_action(0u, entries, entries) == ZizhanWakeActionIgnore);
+            } else {
+                assert(abort_r == ZizhanSleepAbortNone);
+                const uint32_t before = entries;
+                entries = entries + 1u; /* intentional uint32_t wrap check */
+                assert(zizhan_sleep_has_powered_on_action(1u, before, entries) == ZizhanWakeActionWoke);
+                zizhan_autosleep_guard_on_wake(&fz, (state >> 12) & 3u);
+            }
+        }
+        /* Extreme post_busy_s saturation & clock-wrap safety */
+        ZizhanAutosleepGuard sat = {0u, 0u, 0};
+        assert(zizhan_autosleep_guard_step(&sat, 1, 0, 0, 1, 0, ~0u) == 0u);
+        assert(zizhan_autosleep_guard_step(&sat, 1, 0, 0, 0, 0, ~0u) == 0u);
+        assert(zizhan_autosleep_guard_step(&sat, 0, 0, 0, 0, 0, ~0u) == 0u); /* display ON clears even ~0u */
+        assert(zizhan_autosleep_guard_step(&sat, 1, 0, 0, 0, 0, 4u) == 1u);
     }
 }
 

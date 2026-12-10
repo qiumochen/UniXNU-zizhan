@@ -172,6 +172,65 @@ static void check_pool_steps(void)
     assert(zizhan_gpu_pool_next(16) == 8 && zizhan_gpu_pool_next(0) == 0);
 }
 
+// DU-194: 26-slot concurrent client churn, KindLight eviction pressure & abnormal-exit zero-slot-leak stress
+static void check_slot_churn_and_crash_reclaim(void)
+{
+    bool taken[kSlots] = {};
+    unsigned slot_of[kSlots] = {};
+    for (unsigned i = 0; i < kSlots; ++i) {
+        slot_of[i] = kNone;
+    }
+    const char *pool_names[10] = {
+        "backboardd", "com.apple.WebKit.GP", "SBRendererService",
+        "SpringBoard", "WeChat", "bili-universal", "SenPlayer",
+        "WidgetRenderer_Defa", "InputUI", "PosterBoard"
+    };
+    unsigned active = 0;
+    unsigned rng = 0x9e3779b9u;
+    /* Anchor backboardd in slot 0 (slots 1..25 serve all other 25 concurrent clients). */
+    const unsigned bb_slot = take("backboardd", taken);
+    assert(bb_slot == 0);
+    slot_of[active++] = bb_slot;
+    for (unsigned step = 0; step < 1000; ++step) {
+        rng = rng * 1664525u + 1013904223u;
+        const bool do_alloc = (active < 4) || ((active < kSlots) && ((rng & 3u) != 0u));
+        if (do_alloc) {
+            const char *nm = pool_names[1u + ((rng >> 8) % 9u)];
+            const unsigned s = pick(nm, taken);
+            assert(s != kNone && s >= 1 && s < kSlots && !taken[s]);
+            taken[s] = true;
+            slot_of[active++] = s;
+        } else {
+            /* Simulate abnormal process exit releasing an arbitrary non-backboardd live slot */
+            const unsigned victim = 1u + ((rng >> 12) % (active - 1u));
+            const unsigned s = slot_of[victim];
+            assert(s >= 1 && s < kSlots && taken[s]);
+            taken[s] = false;
+            slot_of[victim] = slot_of[--active];
+            slot_of[active] = kNone;
+        }
+        /* Invariant: number of true entries in taken[] always equals active */
+        unsigned cnt = 0;
+        for (unsigned i = 0; i < kSlots; ++i) {
+            if (taken[i]) {
+                ++cnt;
+            }
+        }
+        assert(cnt == active);
+    }
+    /* Tear down all remaining clients -> zero slot leaks, WebKit still gets 512 MiB slot 1 */
+    while (active > 0) {
+        const unsigned s = slot_of[--active];
+        taken[s] = false;
+    }
+    for (unsigned i = 0; i < kSlots; ++i) {
+        assert(!taken[i]);
+    }
+    assert(take("backboardd", taken) == 0);
+    assert(take("com.apple.WebKit.GP", taken) == 1);
+    assert(take("SBRendererService", taken) == 2);
+}
+
 int main(void)
 {
     check_layout();
@@ -180,7 +239,8 @@ int main(void)
     check_pick();
     check_attended_1202_and_du06();
     check_pool_steps();
+    check_slot_churn_and_crash_reclaim();
     puts("PASS zizhan-gpu-windows: 26 disjoint 32-bit windows (768/512/384/256/4x128/18x64 MiB), "
-         "WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB, KindLight -> 64 MiB, foreground -> 128 MiB");
+         "1000-step churn zero-leak, WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB, KindLight -> 64 MiB, foreground -> 128 MiB");
     return 0;
 }

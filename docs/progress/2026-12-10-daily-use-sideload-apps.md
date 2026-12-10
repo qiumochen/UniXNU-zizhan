@@ -259,3 +259,18 @@
   - **`DU-101`（`DONE`）**：8 MiB 下载（`11.75 Mbps`）+ 8 MiB 上传（`11.49 Mbps`）并行全双工压测 **`ok=1`（合计 `23.24 Mbps`, `5,842 ms`）**，klog 34/34 采样 **`rx no buffer 0`、`input stalls 0, kicks 0`**。
   - **`DU-102` & `DU-103`（`DONE`）**：`ZIZHAN_COMPAT_SENSORS40: ok=1 sec=26 p1=156 tot=875 post_resumed=1`（40 Hz 加速度计跨 15 s 深睡无缝恢复，0 SLPI 异常，诚实注记 `gyr/mag/dm` 跨深睡窗未递增）；`timed` 实机 NTP 墙钟准确同步（`5,074 s` 跳变至真实 CST）+ `Clock`/`Calendar` 0 崩溃。
   - 紧接已启动 **`DU-87`**（20 分钟高 GPU/游戏温升画像），随后顺推 **`DU-88`**（30 分钟纯息屏待机 `wake_s=180`）与 **`DU-80`**（60 分钟超长稳）及 **`DU-108`** Phase 4 收官交付。
+
+## 十六、`DU-87` 20.5 分钟高 GPU 温升画像实机 PASS + Phase 5 续补与 6 项深度定界/加固（达 **106/120 `DONE` + 4 `PARKED`**）
+
+- **`DU-87`（`DONE`，20.5 分钟高 GPU/游戏持续负载温升与 BO 池画像，`klog` `2,220,500 B`, `SHA-256 63980145…`）**：
+  - 100% 静音实机连续 `1,231 s`（42 采样含末尾 30 s 冷却）轮换 `PPSSPP` / `Delta` / `ZizhanCompatSuite` Metal SoftISP 1x 相机 / `Bilibili`：
+  - **GPU & BO 池**：**`ZC 31,937` 帧（in-place `0.3%`）**、**`live CP 43,078/43,078`**、fence avg=`2,182 us`、`timeouts=0`、`smmu_fault=0`、`缺槽=0`、`2,150` 次 DCVS 0 失败；**`PONG GPU BO: pool 1024 MiB, in use 620 peak 904, fell back +0`**；
+  - **温控与冷却**：持续稳态 `CPU 53.6–54.8 °C / GPU 53.6–56.0 °C`（瞬时峰值 `78.9 °C / 59.9 °C`、**限频 `cap=0/0`**），30 s 冷却平滑回落至 **`43.4 °C / 43.0 °C`**，电量 `100%` (`4381→4362→4379 mV`)，0 崩溃。
+- **Phase 5 自动续补（`DU-109..DU-120`）与 6 项纯主机精准定界/工程加固**：
+  - **`DU-109`（`DONE`，Flutter 3.x / Impeller 定界）**：静态剖析 `Anx-Reader` `Flutter.framework` 证实 Flutter 3.29+ 已移除 `FLTEnableImpeller=false`（强制 Impeller）并调用 `-[MTLDevice supportsFamily:]`；Turnip `NBDevice` 未暴露 Apple GPU Family tile/framebuffer-fetch 扩展导致 4 款 Flutter `Runner` 前台 ~3.3 s 统一 `SIGABRT`（原生 Swift/ObjC/UIKit/SDL 应用全通）。
+  - **`DU-111`（`DONE`，CoreMotion 多轴定界）**：`ZizhanSlpi.cpp` 内核已采集 7 传感器，而 `userland/touch.c` `sensors_thread()` 当前仅向用户态发布 3 个虚拟 `IOHIDEventService`（`orientation {0x20,0x8a}`、`ambient light`、`accelerometer`），解释了 `DU-102` 仅 `accel` 40 Hz 跨深睡递增。
+  - **`DU-112`（`DONE`，WebKit WebGL 定界）**：iPadOS 18 WebKit 通过 `com.apple.WebKit.GPU` ANGLE Metal 后端检测 Apple GPU Family 特性集，在 Turnip 上安全返回 `null`（0 崩溃），`Canvas2D`/`WASM`/`IndexedDB`/硬解 `<video>` 全通。
+  - **`DU-113`（`DONE`，36 次独立启动 DHCP `link#1` 定量审计）**：`36/36`（**100%**）拿租成功，`ack_ms` **min=`2,408 ms` / P50=`2,711 ms` / P90=`24,643 ms` / max=`26,188 ms`**（61.1% 在 `2.4–3.3 s` 内完成，38.9% 遇 AP 4-way 握手窗经 iOS `configd` 指数退避 10–26 s 自动恢复，稳态吞吐 `18.39–23.24 Mbps` / `rx no buffer=0` / `input stalls=0`）。
+  - **`DU-114`（`DONE`，大 IPA 流式上传审计与单测）**：核实 `ZizhanInstaller.m` `PUT /upload` `256 KiB` 恒定内存流式写盘、`O_CREAT|O_EXCL|O_NOFOLLOW` `.part.<uuid>`、`fsync+rename` 与中断 `unlink` 闭环，新增 `ipa-install18.py::test_streaming_upload_invariants_and_part_cleanup`（5/5 PASS）。
+  - **`DU-119`（`DONE`，全仓工具与文档自动化体检门禁）**：新增 `tools/zizhan/tests/repo-hygiene.py`（3/3 PASS：270 `.py` 0 语法错、1,192 文件 0 私密路径/局域网 IP 泄露、171 文档 594 内链 0 断链）并永久接入 `check-daily-use-host.py`。
+  - **封装教训与纠偏**：首次手工封装 `out/phase4-v12-standby-1210` 漏带 `zizhan-dbg-token` 等 chosen blobs（ADT 仅 `17,772 B`）；已按 `ci_boot_ufs.sh` 规范补齐全部 5 项 chosen blobs + CS35L41 + BT node 重新封装（`55391a189053…`, **完整 `642,556 B` ADT**, `cmdline=984 B`, `zizhan_sleep_wake_s=180`, 100% 静音 `dry=1`），并预下载 4 款纯原生 Swift/ObjC 开源 IPA（`AltStore`/`Antrag`/`StikDebug`/`DolphiniOS`）待 `DU-88` / `DU-110` 实机推进。

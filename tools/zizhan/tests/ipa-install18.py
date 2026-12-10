@@ -312,6 +312,17 @@ int main(int argc, char **argv) {{
         self.assertIn("int stype=1;", fn)
         self.assertNotIn("int stype=6;", fn)
 
+    def test_streaming_upload_invariants_and_part_cleanup(self):
+        # DU-114: Verify ZizhanInstaller :8088 PUT /upload uses constant-RAM streaming (256 KiB chunk),
+        # safe O_CREAT|O_EXCL|O_NOFOLLOW .part.<uuid> temp files, atomic fsync+rename on exact
+        # written==contentLen, and guaranteed unlink(part) on interrupted/partial uploads.
+        inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
+        self.assertIn("const long long kMaxUpload = (12LL << 30);", inst_m)
+        self.assertIn("const size_t kChunk = 262144;", inst_m)
+        self.assertIn("O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC", inst_m)
+        self.assertIn("if (ioOk && written == contentLen && fsync(fd) == 0)", inst_m)
+        self.assertIn("(void)unlink([part fileSystemRepresentation]);", inst_m)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host repository hygiene gate (DU-119):
+  1. Compiles all tracked Python files (`py_compile`) to guarantee 0 syntax errors.
+  2. Scans all tracked text files for accidental host-private paths or LAN IPs.
+  3. Checks all tracked Markdown docs for broken internal relative links.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import py_compile
+import re
+import subprocess
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[3]
+
+PRIVATE_RE = re.compile(r"(/Users/[A-Za-z0-9._-]+|192\.168\.31\.\d+)")
+LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)")
+
+
+def _git_ls_files(*patterns: str) -> list[str]:
+    cmd = ["git", "-C", str(REPO), "ls-files", *patterns]
+    out = subprocess.check_output(cmd, text=True, timeout=20)
+    return [ln for ln in out.splitlines() if ln.strip()]
+
+
+class TestRepoHygiene(unittest.TestCase):
+    def test_all_tracked_python_files_compile(self) -> None:
+        py_files = _git_ls_files("*.py")
+        self.assertGreater(len(py_files), 50)
+        errors: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            for rel in py_files:
+                src = REPO / rel
+                if not src.is_file():
+                    continue
+                cfile = Path(td) / (rel.replace("/", "_") + "c")
+                try:
+                    py_compile.compile(str(src), cfile=str(cfile), doraise=True)
+                except py_compile.PyCompileError as exc:
+                    errors.append(f"{rel}: {exc}")
+        self.assertEqual(errors, [], f"Python syntax errors found: {errors[:5]}")
+
+    def test_zero_private_paths_or_lan_ips_in_tracked_files(self) -> None:
+        files = _git_ls_files()
+        self.assertGreater(len(files), 100)
+        hits: list[str] = []
+        for rel in files:
+            if rel == "tools/zizhan/tests/repo-hygiene.py":
+                continue
+            p = REPO / rel
+            if not p.is_file() or p.stat().st_size > 2_000_000:
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for idx, ln in enumerate(txt.splitlines(), 1):
+                if PRIVATE_RE.search(ln):
+                    hits.append(f"{rel}:{idx}: {ln.strip()[:100]}")
+        self.assertEqual(hits, [], f"Private paths or LAN IPs leaked: {hits[:5]}")
+
+    def test_zero_broken_internal_markdown_links(self) -> None:
+        md_files = _git_ls_files("docs/*.md", "README*.md")
+        self.assertGreater(len(md_files), 20)
+        broken: list[str] = []
+        for rel in md_files:
+            p = REPO / rel
+            if not p.is_file():
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            for m in LINK_RE.finditer(txt):
+                target = m.group(1).strip()
+                if not target or target.startswith(("http://", "https://", "mailto:", "file://", "#")):
+                    continue
+                resolved = (p.parent / target).resolve()
+                if not resolved.exists():
+                    broken.append(f"{rel} -> {target}")
+        self.assertEqual(broken, [], f"Broken internal markdown links: {broken[:10]}")
+
+
+if __name__ == "__main__":
+    unittest.main()

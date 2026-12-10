@@ -456,7 +456,13 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
         if args.launch_wait > 0:
             time.sleep(args.launch_wait)
 
-    code, st_raw = _installer_http(cli.host, args.installer_port, "GET", "/status", timeout=8.0)
+    code, st_raw = 0, ""
+    for attempt in range(5):
+        code, st_raw = _installer_http(cli.host, args.installer_port, "GET", "/status", timeout=8.0)
+        if code == 200:
+            break
+        if attempt < 4:
+            time.sleep(2.0)
     if code != 200:
         print(f"ERROR: ZizhanInstaller :{args.installer_port} /status returned http={code}: {st_raw[:160]}", file=sys.stderr)
         return 2

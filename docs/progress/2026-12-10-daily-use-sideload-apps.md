@@ -192,3 +192,14 @@
   - **`DU-76`（`DONE`）**：在 `0055` 核上单轮扫描 **14 款已装第三方 App**，0 致命 `EXC_GUARD` 强杀、0 崩溃。
   - **`DU-78`（`DONE`）**：4 轮 × 15 s = `60,008 ms` 深睡（`ON_STATE->SLEEP_STATE` `0.070–0.438 s`，`cpu_off_fail=0`），唤醒 Wi-Fi `3.43 s` 重连并平滑恢复 Safari/Bilibili/Kumone 0 崩溃。
   - 另确认本轮 `ZizhanInstaller` 热升级时旧进程仍驻留内存，已自动切入 Batch 9 新启进程验证 `DU-59`（`PPSSPP`）与 `DU-60/63/64/65/67/68/70/71/72/77/79`。
+
+## 十二、Batch 9 & Batch 10b 实机验证与 `gpu-v12` 内核修复（+4 项闭环达 **64/83 `DONE` + 4 `PARKED`**）
+
+- **`DU-72`（10 分钟轻日用功耗与温升画像，`DONE`）**：在 `gpu-v11` 静音实机上完成 `742 s`（10+ 分钟）网页/系统切换/间歇深睡混合基准：10/10 分钟 `100% 4377–4378 mV 0 mA charging=0`，TSENS 峰值 **CPU `54.8 °C` / GPU `49.7 °C`**、**温控限频 `0/0`**，4×15 s = `60,008 ms` 深睡（`cpu_off_fail=0`），`ZC 5,042` 帧、`live CP 6,275/6,275`、0 崩溃，干净 `WAIT_ANDROID: PASS`（`72.89 s`）。
+- **`gpu-v12`（`a0d3d567…`）/ `ci-v12`（`ec2738d0…`）双项内核修复 + 3 大主机套件全绿**：
+  1. **`DU-51` `IOPMrootDomain` 30 s 睡眠挂起修复**：在 `drivers/ArmCpu/PongCpuPolicy.h` 新增无锁 `pong_cpu_policy_enter_sleep_floor_irqoff()`，在 `drivers/ArmDTPlatform/ZizhanSleep.h` 将 CPU/L3 300 MHz 睡眠降频从 `kIOMessageSystemWillSleep` 后移至 `boardPrepare()`（`IOCPUSleepKernel` 内 `disk_sync_callout -> sync_internal()` 与核离线完成后，`zizhan_sleep_cpu_early=1` 可回退旧时序）；Batch 10 实机 5/5 轮 `ON_STATE->SLEEP_STATE` 全部仅耗时 **`65–306 ms`**。
+  2. **`DU-75`（`DONE`）ramoops 高频刷屏节流（`0056-zizhan-ramoops-spam-throttle.patch`）**：在 `osfmk/arm64/pong_ramoops_console.h` 对 3 个无害高频 launchd 重启源（`com.apple.lskdd` 44.4% / `spaceattributiond` 5.3% / `wifip2pd` 4.9%）实施首 16 行放行 + 1/64 节流（`SIG`/`panic`/panic 态永不压制、`zizhan_klog_filter=0` 一键关闭、`perf02a-p0-wins.py` ASan/UBSan PASS）；Batch 10 & Batch 10b 两轮实机（263–271 s）均证实 `com.apple.lskdd` 降至仅 5 行、`ring_wrapped=False`，完整保留从第 1 行起的全部启动日志。
+- **Batch 10b（`out/phase3-v12-soak-1210`, `gpu-v12`, `dry=1`, `uptime=271 s`, `Crashes: 0`, `WAIT_ANDROID: PASS` `73.06 s`）**：
+  - **`DU-59`（`DONE`）**：经 `zctl.py install --force-upload` 实机直装 `PPSSPP-iOS-v2.0.ipa`（`MIInstallerClient bundle=org.ppsspp.ppsspp ok=1 page_bytes=4096`，验证 `cd_ident != bundle_id` 自动重签对齐生效），冷启触发 iPadOS 18「游戏模式 打开」横幅 + `SceneDelegate: Launching PPSSPP` + `PONG ADRENO slot 13` + `2048x1536 @2.0x`（同轮补齐 `Feather.ipa` 达 **19 款用户 App** 已装），0 崩溃。
+  - **`DU-67`（`DONE`）**：原版 `Camera.app` 截屏验证 `MIX Fold 2 · 1x 主摄 · 已拍 3 张` 胶囊状态栏、`0.6x/1x/前置` 三摄切换按钮、`AF` 键、实点快门 3 连拍与缩略图点击 0 崩溃。
+  - 另顺手复验 `ZIZHAN_COMPAT_LANFILE: ok=1 bytes=10485760 sha_ok=1 elapsed_ms=3906`（`21.5 Mbps`），并已在 `work/phase2-suite/` 重编最新 Phase 3 `ZizhanCompatSuite-16k.ipa`（`48,764 B`）待下一轮一次性闭环 `DU-60/63/64/65/68/70/71/77/79` 及完整 30 分钟 `DU-51`/`DU-43` 长稳压测。

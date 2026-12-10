@@ -82,6 +82,7 @@ def main() -> None:
     p0001 = (ROOT / "patches/xnu-ipados18/0001-pong-darwin24.patch").read_text(encoding="utf-8")
     p0049 = (ROOT / "patches/xnu-ipados18/0049-zizhan-live-debug-bridge.patch").read_text(encoding="utf-8")
     p0051 = (ROOT / "patches/xnu-ipados18/0051-zizhan-ramoops-linebuf.patch").read_text(encoding="utf-8")
+    p0056 = (ROOT / "patches/xnu-ipados18/0056-zizhan-ramoops-spam-throttle.patch").read_text(encoding="utf-8")
     assert "CleanPoC_DcacheRegion_Force" not in p0051.split("+++ b/osfmk/arm64/pong_ramoops_console.h")[1].split("diff --git")[0] or (
         "\n-\tCleanPoC_DcacheRegion_Force" in p0051
     )
@@ -93,6 +94,7 @@ def main() -> None:
             extract_file_patch(p0001, rel),
             extract_file_patch(p0049, rel),
             extract_file_patch(p0051, rel),
+            extract_file_patch(p0056, rel),
         )):
             pf = td_p / f"step_{idx}.patch"
             pf.write_text(sub, encoding="utf-8")

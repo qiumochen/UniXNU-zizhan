@@ -58,6 +58,7 @@ int zizhan_display_power_state(void);
 extern volatile uint32_t pong_zc_flipped_tag __attribute__((weak));
 
 void pong_cpu_policy_set_sleep(int asleep);
+void pong_cpu_policy_enter_sleep_floor_irqoff(void);
 void zizhan_standby_rpmh_sleep(int low);
 void pong_wifi_set_system_sleep(int asleep);
 void zizhan_mpss_set_system_sleep(int asleep);
@@ -161,6 +162,9 @@ static int effectiveLidClosedNow() {
 static void boardPrepare() {
   gWakeSource = ZizhanWakeNone;
   gTickCount = 0;
+  /* Drop CPU/L3 to sleep floor here (after disk_sync_callout + tasks_system_suspend complete)
+   * so heavy APFS dirty-page flushes never hit IOPMrootDomain's 30 s sleep watchdog at 300 MHz. */
+  pong_cpu_policy_enter_sleep_floor_irqoff();
   if (!gTlmm) { return; }
   for (uint32_t i = 0; i < ZIZHAN_SLEEP_GPIO_COUNT; ++i) {
     gSavedCfg[i] = zizhan_sleep_pin_usable(i) ? tlmmRead(i, kIntrCfg) : 0u;
@@ -388,7 +392,11 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     pong_wifi_set_system_sleep(1);
     zizhan_mpss_set_system_sleep(1);
     zizhan_outer_panel_sleep(1);
-    pong_cpu_policy_set_sleep(1);
+    uint32_t cpuEarly = 0u;
+    (void)PE_parse_boot_argn("zizhan_sleep_cpu_early", &cpuEarly, sizeof(cpuEarly));
+    if (cpuEarly != 0u) {
+      pong_cpu_policy_set_sleep(1);
+    }
     zizhan_standby_rpmh_sleep(1);
     __atomic_store_n(&gSubsystemsSleeping, 1u, __ATOMIC_RELEASE);
     IOLog("ZIZHAN_SLEEP: WILL_SLEEP lid=%s power_key_ready=%d wake_after=%us tick_ms=%u\n",

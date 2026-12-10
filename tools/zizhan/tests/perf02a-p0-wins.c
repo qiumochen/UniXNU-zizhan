@@ -201,6 +201,27 @@ static void test_p06_ramoops_linebuf_and_panic_flush(void)
     pong_ramoops_console_write(&x, 1);
     assert(g_count_dsb_sy == 1ull);
     assert(__atomic_load_n(&pong_ramoops_total, __ATOMIC_ACQUIRE) == 1ull);
+
+    /* 9. DU-75: 0056 spam throttle keeps first 16 + 1/64 lskdd lines, never suppresses SIG/panic/normal */
+    reset_ramoops_fixture(0, 0u);
+    const char *spam = "com.apple.xpc.launchd|2026-12-10 12:00:00 (user/501/com.apple.lskdd [99]) <Notice>: exited due to exit(92)\n";
+    const size_t slen = strlen(spam);
+    for (int i = 0; i < 128; ++i) {
+        pong_ramoops_console_write(spam, (int)slen);
+    }
+    /* First 16 + #64 + #128 = 18 lines committed, 110 lines dropped */
+    assert(pong_ramoops_spam_dropped == 110ull);
+    assert(__atomic_load_n(&pong_ramoops_total, __ATOMIC_ACQUIRE) == 18ull * (uint64_t)slen);
+    /* SIGABRT line on same daemon is NEVER suppressed */
+    const char *sig_ln = "com.apple.xpc.launchd|2026-12-10 12:00:01 (user/501/com.apple.lskdd [99]) <Notice>: exited due to SIGABRT\n";
+    uint64_t pre_sig = __atomic_load_n(&pong_ramoops_total, __ATOMIC_ACQUIRE);
+    pong_ramoops_console_write(sig_ln, (int)strlen(sig_ln));
+    assert(__atomic_load_n(&pong_ramoops_total, __ATOMIC_ACQUIRE) == pre_sig + strlen(sig_ln));
+    /* Opt-out zizhan_klog_filter=0 passes every line */
+    pong_ramoops_filter_off_arg = 1u;
+    uint64_t pre_optout = __atomic_load_n(&pong_ramoops_total, __ATOMIC_ACQUIRE);
+    pong_ramoops_console_write(spam, (int)slen);
+    assert(__atomic_load_n(&pong_ramoops_total, __ATOMIC_ACQUIRE) == pre_optout + slen);
 }
 
 /* P0-4a UFS deferred window readiness poll model matching PongUfsTransport.cpp::publishDeferred */

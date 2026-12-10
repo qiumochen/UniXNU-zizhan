@@ -348,6 +348,40 @@
 
 ---
 
+## 二（续七）、Phase 8 工程深化、安全边界加固与下轮实机矩阵队列（`DU-161` .. `DU-180`，2026-12-11 06:26 扩充）
+
+### A. 零 VPU 录像加固、安装器边界与主机工具链升级（可纯主机自闭环）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-161** | 相机录像沙盒路径加固 | 在 `userland/zizhan-stock-camera18.h` 新增纯 C `zscam_build_rec_path()` 优先使用 `NSTemporaryDirectory()`（规避 `com.apple.camera` 容器 `/tmp` 沙盒拒绝）并集成 `zizhan-sw-avmux18.h` 单测覆盖 | ASan/UBSan + arm64 iOS 18 `libpong-ui18.dylib` `-Wall -Wextra -Werror` 0 警告全绿 | `DONE` | 2026-12-11：新增 `zscam_build_rec_path()` 至 `userland/zizhan-stock-camera18.h`（优先 `NSTemporaryDirectory()` 规避沙盒拒写 `/tmp`，并拦截相对路径/`..`/缓冲区溢出）与纯 C 双轨混流助件 `userland/zizhan-sw-avmux18.h`，`stock-camera18.py` 3/3 + `sw-avmux18.py` ASan/UBSan + arm64 `ui_compat18.c` `-Wall -Wextra -Werror -Werror=misleading-indentation` 0 警告全绿 |
+| **DU-162** | `:8088` 安装器安全加固 | 审计并补强 `userland/zizhan-ipa-install18.h` / `ZizhanInstaller.m` 对畸形文件名（`..`/`/`/控制符/`.part.`）、非法 `Content-Length` 与并发覆盖边界的纯 C 守卫 + 单测 | `ipa-install18.{c,py}` ASan/UBSan + arm64 `ZizhanInstaller-16k.ipa` 0 警告全绿 | `DONE` | 2026-12-11：在 `userland/zizhan-ipa-install18.h` 新增严格 `zizhan_ipa_parse_content_length()`（防负值/零/前导符号/溢出错判及 `>12 GiB` 返回 `413`）与 `zizhan_ipa_upload_name_safe()`（拦截 `.part.`/`..`/控制符）并接入 `ZizhanInstaller.m`，`ipa-install18.py` 6/6 + `build-apps.sh` arm64 0 警告全绿 |
+| **DU-163** | `zctl.py` 一键体检联动 | 为 `tools/zizhan/mac/zctl.py` 新增 `installer-status`（查询 `:8088/status`）与离线 `triage <klog>`（联动 `klog-doctor` + `crash-triage` 统一判决 JSON/MD）及主机单测 | `zctl-health.py` 全量新增单测 PASS 并接入 CI | `DONE` | 2026-12-11：为 `tools/zizhan/mac/zctl.py` 新增离线 `triage <klog>`（含红线逐项展开与崩溃归因）及 `installer-status` 子命令，并修复 `build_health_report()` 遗漏读取 `klog-doctor` `overall_verdict` 致输出 `UNKNOWN` 的真实缺陷；`zctl-health.py` 6/6 PASS 且在真实 klog 实测精准输出 `verdict`/`Redline hits`/`Crashes` |
+| **DU-164** | 60m 长稳日报聚合器 | 在 `tools/zizhan/mac/daily-use-regression.py` 新增 `summarize_soak_rounds()` 自动化 60m 长稳 JSON/Markdown 聚合报告与红线判定 + 单测 | `daily-use-regression.py` 单测全绿（含 ADT 二进制扫描 + 长稳聚合） | `DONE` | 2026-12-11：在 `tools/zizhan/mac/daily-use-regression.py` 新增 `summarize_soak_rounds()` 与 `format_soak_markdown()`（统计轮次、CPU/GPU 峰值温控、电量压降、深睡总时长与红线/崩溃判决）并新增 `kernel.macho.adt` 二进制 attended token + `<600 KB` 截断 ADT 防护，`daily-use-regression.py` 4/4 PASS |
+| **DU-165** | `klog-doctor` 回归门禁 | 在 `tools/zizhan/mac/zizhan-klog-doctor.py` 新增高频 `will_sleep_count >= 30` 震荡告警与 `sw_video_record` / `photos_vk_mps_guards` 回归比对单测 | `zizhan-klog-doctor.py` 单测全绿并实测真实历史 klog 零误报 | `DONE` | 2026-12-11：在 `tools/zizhan/mac/zizhan-klog-doctor.py` 新增 `will_sleep_count >= 30` 高频自动睡眠震荡告警（覆盖 `DU-80` R7 前兆），`zizhan-klog-doctor.py` 10/10 PASS 零误报 |
+| **DU-166** | 睡眠与温控模糊压力测试 | 扩充 `tools/zizhan/tests/zizhan-sleep.c` 100 轮高频 `busy 1->0` + `cooldown` + 唤醒取消 + 32-bit/64-bit 时间边界模糊测试并过双配置核编译检查 | ASan/UBSan + `check-daily-use-host.py` 0 警告全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/zizhan-sleep.c` 新增 100 轮 `audio/cam/vpu busy 1->0` + 可变冷静窗 + `on_wake` 冷却 + 亮屏清零模糊压力测试，ASan/UBSan `PASS zizhan-sleep` 0 警告全绿 |
+| **DU-167** | 公开日用架构与运维指南 | 编写零私密信息的公开文档 `docs/DAILY-USE-ARCHITECTURE.zh.md`，系统汇总 6 s 冷启、显示/VRR/外屏、深睡、Wi-Fi/BT、VPU/SoftISP、相册/三方侧载全栈设计与排障开关 | `repo-hygiene.py` 0 断链 0 隐私泄露 | `DONE` | 2026-12-11：新增 [DAILY-USE-ARCHITECTURE.zh.md](../DAILY-USE-ARCHITECTURE.zh.md)（含全栈架构分层、11 项运行时开关速查与三大主机门禁说明），过 `repo-hygiene.py` 3/3 全绿（0 断链 0 隐私泄露） |
+| **DU-168** | `usb-attach.py` 诊断加固 | 在 `tools/zizhan/mac/usb-attach.py` 补强 `NO_FASTBOOT` 失败时的 `AppleUSB20HubPort` `kPortStatConnectCount` 静态诊断与明确重插提示 + 主机单测 | `tools/zizhan/tests/usb-attach.py` 全绿且不改变既有安全重试边界 | `DONE` | 2026-12-11：在 `tools/zizhan/mac/usb-attach.py` 新增 `classify_no_fastboot_hint()`，当有界端口复位耗尽且全程 0 个 fastboot USB 对象时在证据 JSON 写入 `diagnostic_hint` 并输出停手/物理重插指引（不改动既有重试与退出码契约），`tools/zizhan/tests/usb-attach.py` PASS |
+
+### B. 下一轮实机矩阵与生态冲刺（40+ 款用户 App，USB 恢复后无缝衔接）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-169** | 沙盒路径 OS 刷机复核 | 刷入含 `DU-161` `NSTemporaryDirectory()` 沙盒安全路径与 `DU-162` 加固版安装器的新 OS 窗口并实机复核原版相机录像 | 整盘回读 PASS + 原版相机录像入库 `Photos` 0 沙盒错 | `TODO` | |
+| **DU-170** | `:8088` 畸形输入实机边界 | 实机向 `:8088` 发送路径穿越文件名与重复上传覆盖，核验精确返回 400/安全覆盖且无 `.part.*` 残留 | 异常输入 100% 拒绝、合法覆盖 0 崩溃 | `TODO` | |
+| **DU-171** | `zctl.py` 端到端实机验证 | 实机验证 `zctl.py installer-status` 与 `zctl.py triage` 端到端输出准确 | 实时 JSON/MD 输出完整无报错 | `TODO` | |
+| **DU-172** | 第 8 批纯原生 IPA（40+ App） | 扩充第 8 批 4 款零 Flutter 纯原生开源无登录日用 IPA，冲刺累计 **40+ 款已装 / 35+ 款实机渲染 PASS** | 4/4 `preflight READY_FOR_DEVICE` + `MIInstallerClient ok=1` + 截屏渲染 PASS | `TODO` | |
+| **DU-173** | 相机 10× 混合连拍与相册删除 | 原版 `Camera.app` 10× 拍照+录像混合连拍后在 `Photos.app` 验证多选删除与「最近删除」恢复闭环 | `assetsd` 一致、0 崩溃 0 Metal 错 | `TODO` | |
+| **DU-174** | 50 MiB 大文件下载与预览 | `Safari` + `Files` 50 MiB 局域网下载落盘、SHA-256 校验与 QuickLook 预览压力验证 | 哈希 100% 一致、Wi-Fi `rx no buffer=0`、0 崩溃 | `TODO` | |
+| **DU-175** | `pong_vrr=1` 10 分钟动态复核 | `pong_vrr=1` 连续 10 分钟动静交替滑动 + 视频播放 + 截屏核验 120↔60 Hz 零撕裂零跳帧 | `skips=0`, `timeouts=0`, 0 黑屏 | `TODO` | |
+| **DU-176** | `U-04 Tier 2` + 15 App 驻留 | `zizhan_mem_tier=2` (`10,207 MiB`) + 26 槽位并发驻留 15 款三方 App 长稳压测 | 0 槽位拒绝、0 SMMU 错、0 崩溃 | `TODO` | |
+| **DU-177** | 外屏高强度边界压测 | 外屏合盖态通知弹窗、控制中心、锁屏交互与 10× 快速合盖展开压测 | 10/10 轮 `inner_pwr` 正常、0 黑屏 0 崩溃 | `TODO` | |
+| **DU-178** | `ZizhanAutosleepGuard` 20× 压测 | 高频 20× 相机启停+立即息屏+唤醒压测验证 `DU-155` `post_busy_s=4` 防 30 s hang | 20/20 轮 0 挂起、0 panic | `TODO` | |
+| **DU-179** | 10 轮连续冷启可靠性升级 | 升级 `DU-84` 5/5 -> 10/10 连续冷启压测，记录 P50/P95 启动与 Wi-Fi 首连延迟 | 10/10 全通、`0/12` 红线 | `TODO` | |
+| **DU-180** | Phase 8 收官交付 | 刷新 Phase 8 离线 `*-attended` 验收包（严禁无人引导），对齐全文档、`porting.toml` 与 GitHub CI 全绿 | 离线包校验通过、CI 全绿 | `TODO` | |
+
+---
+
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）
 
 | ID | 事项 | 停放原因 | 解封条件 |

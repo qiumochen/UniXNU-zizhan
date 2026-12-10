@@ -119,6 +119,19 @@ def run_enter_second_kick():
         fail_ev = json.loads(next((root / "logs").glob("usb-attach-*.json")).read_text())
         assert fail_ev["reason"] == "PORT_RECOVERY_FAILED"
 
+        # DU-168: Exhausted kicks with 0 fastboot objects emits diagnostic_hint
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("usb_attach_mod", SCRIPT)
+        ua = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ua)
+        hint = ua.classify_no_fastboot_hint(
+            [{"phase": "recovery_begin", "attempt": 1}, {"phase": "usb", "fastboot_objects": 0}],
+            "NO_FASTBOOT",
+            True,
+        )
+        assert "0 fastboot USB objects" in hint and "replug" in hint, hint
+        assert ua.classify_no_fastboot_hint([], "READY", True) == ""
+
 
 def main():
     run_case(0x4ee7, "phone\tdevice", 2)

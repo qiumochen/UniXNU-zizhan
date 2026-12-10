@@ -963,6 +963,63 @@ static inline int zizhan_ipa_uninstall_bundle_allowed(const char *bid) {
     return 1;
 }
 
+/* DU-162: Strict HTTP Content-Length parser for :8088 streaming uploads.
+ * Rejects empty, negative, zero, leading '+'/'-', non-digit junk, overflow,
+ * and payloads exceeding max_bytes (12 GiB). Returns 1 on valid length, 0 on invalid, -1 on > max_bytes. */
+static inline int zizhan_ipa_parse_content_length(const char *val, int64_t max_bytes, int64_t *out_len) {
+    if (!val || !out_len || max_bytes <= 0) {
+        return 0;
+    }
+    while (*val == ' ' || *val == '\t') {
+        ++val;
+    }
+    if (*val < '0' || *val > '9') {
+        return 0;
+    }
+    int64_t acc = 0;
+    int overflow = 0;
+    while (*val >= '0' && *val <= '9') {
+        const int d = (int)(*val - '0');
+        if (acc > (INT64_MAX - d) / 10) {
+            overflow = 1;
+        } else {
+            acc = acc * 10 + d;
+        }
+        ++val;
+    }
+    while (*val == ' ' || *val == '\t') {
+        ++val;
+    }
+    if (*val != '\0' && *val != '\r' && *val != '\n') {
+        return 0;
+    }
+    if (overflow || acc > max_bytes) {
+        return -1;
+    }
+    if (acc <= 0) {
+        return 0;
+    }
+    *out_len = acc;
+    return 1;
+}
+
+/* DU-162: Rejects names containing ".part." so uploads cannot collide with atomic temp files. */
+static inline int zizhan_ipa_upload_name_safe(const char *safe_name) {
+    if (!safe_name || safe_name[0] == '\0' || safe_name[0] == '.') {
+        return 0;
+    }
+    if (strstr(safe_name, "..") != NULL || strstr(safe_name, ".part.") != NULL) {
+        return 0;
+    }
+    for (size_t i = 0u; safe_name[i] != '\0'; ++i) {
+        const unsigned char c = (unsigned char)safe_name[i];
+        if (c < 0x20u || c == 0x7fu || c == '/' || c == '\\') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

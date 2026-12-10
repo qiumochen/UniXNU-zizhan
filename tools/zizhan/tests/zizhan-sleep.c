@@ -308,6 +308,32 @@ static void test_zizhan_sleep_plan(void)
         /* Null pointer safety */
         zizhan_autosleep_guard_on_wake(NULL, 5u);
         assert(zizhan_autosleep_guard_step(NULL, 1, 0, 0, 0, 0, 4u) == 0u);
+
+        /* DU-166: 100-cycle deterministic stress/fuzz across busy 1->0, cooldown & cancel-sleep */
+        ZizhanAutosleepGuard fg = {0u, 0u, 0};
+        for (unsigned cyc = 0u; cyc < 100u; ++cyc) {
+            const int audio_b = ((cyc % 3u) == 0u) ? 1 : 0;
+            const int cam_b   = ((cyc % 5u) == 0u) ? 1 : 0;
+            const int vpu_b   = ((cyc % 7u) == 0u) ? 1 : 0;
+            const int any_b   = (audio_b || cam_b || vpu_b) ? 1 : 0;
+            const unsigned settle = (cyc % 4u) + 1u;
+            /* Busy tick always holds idle counter at 0 */
+            if (any_b) {
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, audio_b, cam_b, vpu_b, settle) == 0u);
+                /* Immediate 1->0 drop MUST hold for exactly `settle` ticks before counting */
+                for (unsigned s = 0u; s < settle; ++s) {
+                    assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 0u);
+                }
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 1u);
+            } else {
+                zizhan_autosleep_guard_on_wake(&fg, 2u);
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 0u);
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 0u);
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 1u);
+            }
+            /* Display-on reset clears all pending counters cleanly */
+            assert(zizhan_autosleep_guard_step(&fg, 0, 0, 0, 0, 0, settle) == 0u);
+        }
     }
 }
 

@@ -101,6 +101,26 @@ class DailyUseRegressionTests(unittest.TestCase):
             )
             self.assertEqual(res2.returncode, 2)
 
+    def test_summarize_soak_rounds_and_markdown(self) -> None:
+        good_rounds = [
+            {"ok": True, "cpu_c": 54.2, "gpu_c": 51.0, "batt_pct": 100 - (i // 4), "asleep_ms": 60000, "crashes": 0, "redlines": 0}
+            for i in range(12)
+        ]
+        s = mod.summarize_soak_rounds(good_rounds, target_rounds=12)
+        self.assertEqual(s["verdict"], "PASS")
+        self.assertEqual(s["passed_rounds"], 12)
+        self.assertEqual(s["total_sleep_ms"], 720000)
+        md = mod.format_soak_markdown(s)
+        self.assertIn("PASS", md)
+        self.assertIn("12/12", md)
+
+        # Thermal redline or crash must fail verdict
+        hot_rounds = list(good_rounds)
+        hot_rounds[5] = dict(hot_rounds[5], cpu_c=85.5)
+        s2 = mod.summarize_soak_rounds(hot_rounds, target_rounds=12, max_temp_c=82.0)
+        self.assertEqual(s2["verdict"], "FAIL")
+        self.assertFalse(s2["thermal_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

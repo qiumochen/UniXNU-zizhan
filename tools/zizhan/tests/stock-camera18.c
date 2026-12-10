@@ -41,6 +41,21 @@ int main(void) {
     zscam_status_format(NULL, 16u, 1, ZSCAM_MODE_PHOTO, 0, 0u, 0u, 0u, 0ull);
     zscam_status_format(buf, 0u, 1, ZSCAM_MODE_PHOTO, 0, 0u, 0u, 0u, 0ull);
 
+    /* Sandbox-safe temporary path builder (DU-161) */
+    char pbuf[256];
+    assert(zscam_build_rec_path("/private/var/mobile/Containers/Data/Application/UUID/tmp/", 3u, pbuf, sizeof(pbuf)) == 1);
+    assert(strcmp(pbuf, "/private/var/mobile/Containers/Data/Application/UUID/tmp/zizhan_cam_rec_3.mov") == 0);
+    assert(zscam_build_rec_path("/var/tmp///", 1u, pbuf, sizeof(pbuf)) == 1);
+    assert(strcmp(pbuf, "/var/tmp/zizhan_cam_rec_1.mov") == 0);
+    assert(zscam_build_rec_path(NULL, 2u, pbuf, sizeof(pbuf)) == 1);
+    assert(strcmp(pbuf, "/tmp/zizhan_cam_rec_2.mov") == 0);
+    assert(zscam_build_rec_path("relative/path", 4u, pbuf, sizeof(pbuf)) == 1);
+    assert(strcmp(pbuf, "/tmp/zizhan_cam_rec_4.mov") == 0);
+    assert(zscam_build_rec_path("/var/../etc", 5u, pbuf, sizeof(pbuf)) == 1);
+    assert(strcmp(pbuf, "/tmp/zizhan_cam_rec_5.mov") == 0);
+    assert(zscam_build_rec_path("/tmp", 6u, pbuf, 16u) == 0); /* undersized buffer rejected */
+    assert(zscam_build_rec_path("/tmp", 6u, NULL, sizeof(pbuf)) == 0);
+
     printf("PASS stock-camera18 host tests\n");
     return 0;
 }

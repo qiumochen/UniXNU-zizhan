@@ -452,6 +452,21 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(cg["sw_video_record_photos_ok"], 1)
             self.assertEqual(cg["vpu_probe5_status"], "STEP:E5_queue_raw_ring")
             self.assertEqual(doc["sleep"]["will_sleep_count"], 1)
+            self.assertFalse(any("高频自动睡眠震荡" in w for w in doc.get("warnings", [])))
+
+            # DU-165: >=30 WILL_SLEEP events emit a high-churn warning without breaking PASS redlines
+            p_churn = td_p / "churn.txt"
+            j_churn = td_p / "churn.json"
+            churn_lines = [
+                f"ZIZHAN_SLEEP: WILL_SLEEP lid=open power_key_ready=1 wake_after=15s tick_ms=250 #{i}"
+                for i in range(32)
+            ]
+            p_churn.write_bytes(build_synthetic_klog(extra_lines=churn_lines))
+            r2 = self._run_doctor([str(p_churn), "--json", str(j_churn), "--quiet"])
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            doc2 = json.loads(j_churn.read_text(encoding="utf-8"))
+            self.assertEqual(doc2["sleep"]["will_sleep_count"], 32)
+            self.assertTrue(any("高频自动睡眠震荡" in w for w in doc2.get("warnings", [])))
 
 
 if __name__ == "__main__":

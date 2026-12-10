@@ -173,6 +173,20 @@ class Attach:
         return False
 
 
+def classify_no_fastboot_hint(events, reason, entered):
+    """Return an actionable diagnostic hint when fastboot never enumerated across bounded kicks (DU-168)."""
+    if reason != "NO_FASTBOOT" or not entered:
+        return ""
+    kicks = [e for e in events if e.get("phase") == "recovery_begin"]
+    seen_fb = any((e.get("fastboot_objects") or 0) > 0 for e in events if e.get("phase") == "usb")
+    if kicks and not seen_fb:
+        return (
+            f"0 fastboot USB objects observed across {len(kicks)} bounded port cycle(s); "
+            "stop USB retries (ABL auto-returns to Android in ~17-20 min) and physically replug rear USB-A if recurring"
+        )
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--enter", action="store_true", help="reboot Android; allow bounded recorded-port cycles")
@@ -196,13 +210,19 @@ def main():
     try:
         passed = attach.enter() if args.enter else attach.wait_ready(args.timeout)
     finally:
+        hint = "" if passed else classify_no_fastboot_hint(attach.events, attach.reason, args.enter)
         with os.fdopen(descriptor, "w") as stream:
-            json.dump(dict(status="PASS" if passed else "FAIL" if args.enter else "SKIP",
+            payload = dict(status="PASS" if passed else "FAIL" if args.enter else "SKIP",
                            reason=attach.reason, entered=args.enter,
                            recorded_at=datetime.now().astimezone().isoformat(),
-                           serial=attach.serial, events=attach.events), stream, indent=2)
+                           serial=attach.serial, events=attach.events)
+            if hint:
+                payload["diagnostic_hint"] = hint
+            json.dump(payload, stream, indent=2)
             stream.write("\n")
     print(f"USB attach {'PASS' if passed else attach.reason}; evidence={name}")
+    if hint:
+        print(f"USB attach hint: {hint}")
     return 0 if passed else 2
 
 

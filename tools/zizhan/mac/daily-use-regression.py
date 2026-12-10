@@ -119,6 +119,65 @@ def summarize_latencies(values: list[float]) -> dict[str, float | int]:
     }
 
 
+def summarize_soak_rounds(
+    rounds: list[dict[str, Any]],
+    *,
+    target_rounds: int = 12,
+    max_temp_c: float = 82.0,
+    min_batt_pct: int = 25,
+) -> dict[str, Any]:
+    """Aggregate 30m/60m endurance soak round snapshots into a pass/fail verdict (DU-164)."""
+    completed = len(rounds)
+    passed = sum(1 for r in rounds if r.get("ok", False))
+    cpu_temps = [float(r["cpu_c"]) for r in rounds if "cpu_c" in r and r["cpu_c"] is not None]
+    gpu_temps = [float(r["gpu_c"]) for r in rounds if "gpu_c" in r and r["gpu_c"] is not None]
+    batt_pcts = [int(r["batt_pct"]) for r in rounds if "batt_pct" in r and r["batt_pct"] is not None]
+    total_sleep_ms = sum(int(r.get("asleep_ms", 0)) for r in rounds)
+    total_crashes = sum(int(r.get("crashes", 0)) for r in rounds)
+    total_redlines = sum(int(r.get("redlines", 0)) for r in rounds)
+    peak_cpu_c = round(max(cpu_temps), 1) if cpu_temps else 0.0
+    peak_gpu_c = round(max(gpu_temps), 1) if gpu_temps else 0.0
+    min_seen_batt = min(batt_pcts) if batt_pcts else 100
+    batt_drop = (batt_pcts[0] - batt_pcts[-1]) if len(batt_pcts) >= 2 else 0
+    thermal_ok = (peak_cpu_c <= max_temp_c) and (peak_gpu_c <= max_temp_c)
+    batt_ok = min_seen_batt >= min_batt_pct
+    verdict = (
+        "PASS"
+        if (passed >= target_rounds and total_crashes == 0 and total_redlines == 0 and thermal_ok and batt_ok)
+        else "FAIL"
+    )
+    return {
+        "schema": "zizhan-soak-summary-v1",
+        "verdict": verdict,
+        "target_rounds": target_rounds,
+        "completed_rounds": completed,
+        "passed_rounds": passed,
+        "peak_cpu_c": peak_cpu_c,
+        "peak_gpu_c": peak_gpu_c,
+        "min_batt_pct": min_seen_batt,
+        "batt_drop_pct": batt_drop,
+        "total_sleep_ms": total_sleep_ms,
+        "total_crashes": total_crashes,
+        "total_redlines": total_redlines,
+        "thermal_ok": thermal_ok,
+        "batt_ok": batt_ok,
+    }
+
+
+def format_soak_markdown(summary: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            f"# Zizhan Endurance Soak Summary ({summary['verdict']})",
+            "",
+            f"- Rounds: `{summary['passed_rounds']}/{summary['target_rounds']}` (completed `{summary['completed_rounds']}`)",
+            f"- Peak Thermal: CPU `{summary['peak_cpu_c']} C` / GPU `{summary['peak_gpu_c']} C` (`thermal_ok={summary['thermal_ok']}`)",
+            f"- Battery: min `{summary['min_batt_pct']}%`, drop `{summary['batt_drop_pct']}%` (`batt_ok={summary['batt_ok']}`)",
+            f"- Total Deep Sleep: `{summary['total_sleep_ms']} ms`",
+            f"- Crashes / Redlines: `{summary['total_crashes']}` / `{summary['total_redlines']}`",
+        ]
+    ) + "\n"
+
+
 def build_execution_plan(
     mode: str,
     image: Path | None,

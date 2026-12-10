@@ -389,7 +389,7 @@ def build_health_report(status: dict[str, object], klog_bytes: bytes, label: str
     triage = triage_mod.triage_records(raw_crashes, sym)
     cards = triage.get("cards", [])
     redlines = doc.get("redlines", {})
-    verdict = str(doc.get("verdict", "UNKNOWN"))
+    verdict = str(doc.get("overall_verdict") or doc.get("verdict") or "UNKNOWN")
     return {
         "schema": "zizhan-health-v1",
         "verdict": verdict,
@@ -449,6 +449,49 @@ def _installer_http(
         return int(exc.code), exc.read().decode("utf-8", errors="replace")
     except OSError as exc:
         return 0, str(exc)
+
+
+def cmd_installer_status(cli: ZizhanClient, args: argparse.Namespace) -> int:
+    code, raw = _installer_http(cli.host, args.installer_port, "GET", "/status", timeout=8.0)
+    if code != 200:
+        print(f"ERROR: ZizhanInstaller :{args.installer_port} /status returned http={code}: {raw[:160]}", file=sys.stderr)
+        return 2
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = {"ok": False, "raw": raw}
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        q = data.get("queued_ipas", []) if isinstance(data, dict) else []
+        inst = data.get("installed", []) if isinstance(data, dict) else []
+        busy = data.get("busy", False) if isinstance(data, dict) else False
+        print(f"ZizhanInstaller :{args.installer_port}  busy={busy}  queued_ipas={len(q)}  installed={len(inst)}")
+    return 0
+
+
+def cmd_triage(args: argparse.Namespace) -> int:
+    kp = Path(args.klog)
+    if not kp.is_file():
+        print(f"ERROR: klog not found: {kp}", file=sys.stderr)
+        return 2
+    raw = kp.read_bytes()
+    rep = build_health_report({"offline": True, "source": kp.name}, raw, label=args.label or kp.stem)
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+    else:
+        print(f"=== Zizhan Offline Triage ({kp.name}, verdict={rep.get('verdict')}) ===")
+        print(f"Klog bytes:    {rep.get('klog_bytes')} B")
+        rl = rep.get("redlines") if isinstance(rep.get("redlines"), dict) else {}
+        print(f"Redline hits:  {rl.get('total_redline_hits', 0)}")
+        cats = rl.get("categories") if isinstance(rl.get("categories"), dict) else {}
+        for cname, cinfo in cats.items():
+            if isinstance(cinfo, dict) and int(cinfo.get("count", 0)) > 0:
+                print(f"  * {cname}: {cinfo.get('count')}")
+        print(f"Crashes:       {rep.get('crash_count')}")
+        for c in rep.get("crashes", []):
+            print(f"  - [{c.get('category')}] {c.get('process')} ({c.get('signal')}): {c.get('top_frame') or c.get('summary') or '?'}")
+    return 0 if rep.get("verdict") != "FAIL" else 1
 
 
 def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
@@ -809,12 +852,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp_in.add_argument("--poll-interval", type=float, default=1.5, help="Status poll interval in seconds")
     sp_in.add_argument("--json", action="store_true", help="Print machine-readable JSON batch summary")
 
+    sp_is = sub.add_parser("installer-status", help="Query ZizhanInstaller :8088 /status")
+    sp_is.add_argument("--installer-port", type=int, default=8088, help="ZizhanInstaller HTTP port (default: 8088)")
+    sp_is.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+
+    sp_tr = sub.add_parser("triage", help="Offline combined klog-doctor + crash-triage report on a saved klog")
+    sp_tr.add_argument("klog", help="Path to saved klog text file")
+    sp_tr.add_argument("--label", default="", help="Optional report label")
+    sp_tr.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cmd == "triage":
+        return cmd_triage(args)
     src = DEFAULT_SRC
     host = args.host or discover_host(src)
     token = load_token(args, src)
@@ -825,6 +879,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(cli, args)
     if args.cmd == "health":
         return cmd_health(cli, args)
+    if args.cmd == "installer-status":
+        return cmd_installer_status(cli, args)
     if args.cmd == "install":
         return cmd_install(cli, args)
     if args.cmd == "log":

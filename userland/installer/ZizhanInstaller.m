@@ -964,22 +964,14 @@ static void handle_http_client(int cfd) {
     if (strncmp(hdr, "PUT /upload", 11) == 0 &&
         (hdr[11] == ' ' || hdr[11] == '?')) {
         const long long kMaxUpload = (12LL << 30); /* 12 GiB streaming ceiling */
-        long long contentLen = -1;
+        int64_t contentLen = -1;
+        int contentLenRc = 0;
         /* Temporarily NUL-terminate headers at hdrEnd+4 while preserving buffered body bytes */
         const char savedAfterHdr = hdrEnd[4];
         hdrEnd[4] = '\0';
         const char *cl = strcasestr(hdr, "\r\nContent-Length:");
         if (cl) {
-            cl += 17;
-            while (*cl == ' ' || *cl == '\t') {
-                ++cl;
-            }
-            errno = 0;
-            char *clEnd = NULL;
-            long long parsed = strtoll(cl, &clEnd, 10);
-            if (errno == 0 && clEnd != cl && (*clEnd == '\r' || *clEnd == ' ' || *clEnd == '\t')) {
-                contentLen = parsed;
-            }
+            contentLenRc = zizhan_ipa_parse_content_length(cl + 17, (int64_t)kMaxUpload, &contentLen);
         }
         char fname[160];
         memcpy(fname, "uploaded.ipa", 13u);
@@ -1004,15 +996,18 @@ static void handle_http_client(int cfd) {
         }
         hdrEnd[4] = savedAfterHdr;
 
-        if (contentLen <= 0) {
+        if (contentLenRc < 0 || contentLen > kMaxUpload) {
+            send_http_text(cfd, 413, "Payload Too Large", "上传失败：文件超过 12 GiB 上限");
+            close(cfd);
+            return;
+        }
+        if (contentLenRc == 0 || contentLen <= 0) {
             send_http_text(cfd, 411, "Length Required", "上传失败：缺少有效的 Content-Length");
             close(cfd);
             return;
         }
-        if (contentLen > kMaxUpload) {
-            send_http_text(cfd, 413, "Payload Too Large", "上传失败：文件超过 12 GiB 上限");
-            close(cfd);
-            return;
+        if (!zizhan_ipa_upload_name_safe(fname)) {
+            memcpy(fname, "uploaded.ipa", 13u);
         }
         struct timeval tvBody = { .tv_sec = 30, .tv_usec = 0 };
         (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tvBody, sizeof(tvBody));

@@ -386,6 +386,29 @@ static void test_ident_mismatch_forces_resign(void) {
     assert(zizhan_ipa_ident_mismatch(&rep2, "org.ppsspp.ppsspp") == 0);
 }
 
+static void test_http8088_content_length_and_part_guards(void) {
+    /* DU-162: strict Content-Length parsing & .part. filename rejection */
+    const int64_t kMax = (12LL << 30);
+    int64_t out = -1;
+    assert(zizhan_ipa_parse_content_length("  1048576\r\n", kMax, &out) == 1 && out == 1048576);
+    assert(zizhan_ipa_parse_content_length("12884901888", kMax, &out) == 1 && out == kMax);
+    assert(zizhan_ipa_parse_content_length("12884901889\r\n", kMax, &out) == -1);
+    assert(zizhan_ipa_parse_content_length("999999999999999999999999\r\n", kMax, &out) == -1);
+    assert(zizhan_ipa_parse_content_length("0\r\n", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length("-5\r\n", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length("+100\r\n", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length("123abc\r\n", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length("", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length(NULL, kMax, &out) == 0);
+
+    assert(zizhan_ipa_upload_name_safe("DemoApp.ipa") == 1);
+    assert(zizhan_ipa_upload_name_safe(".hidden.ipa") == 0);
+    assert(zizhan_ipa_upload_name_safe("evil.part.123.ipa") == 0);
+    assert(zizhan_ipa_upload_name_safe("a..b.ipa") == 0);
+    assert(zizhan_ipa_upload_name_safe("dir/a.ipa") == 0);
+    assert(zizhan_ipa_upload_name_safe("") == 0);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -394,6 +417,7 @@ int main(void) {
     test_corrupt_sig_resign_preserves_cloudkit_entitlements();
     test_ident_mismatch_forces_resign();
     test_zip_relpath_and_upload_sanitizers();
+    test_http8088_content_length_and_part_guards();
     puts("PASS ipa-install18");
     return 0;
 }

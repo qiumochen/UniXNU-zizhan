@@ -317,6 +317,57 @@ class TestZctlHealth(unittest.TestCase):
                 zctl._discover_arp_oui_rfc1918 = orig_arp
                 zctl._parse_physical_en_prefixes = orig_pfx
 
+    def test_offline_triage_and_installer_status(self) -> None:
+        # 1) Offline triage runs without touching any network host
+        with tempfile.TemporaryDirectory() as td:
+            kp = Path(td) / "sample.klog"
+            kp.write_bytes(_MockDebugdHandler.klog_payload)
+            proc = subprocess.run(
+                [sys.executable, str(ZCTL_PATH), "triage", str(kp), "--json"],
+                capture_output=True, text=True, check=False, timeout=20,
+            )
+            self.assertIn(proc.returncode, (0, 1))
+            rep = json.loads(proc.stdout)
+            self.assertEqual(rep["schema"], "zizhan-health-v1")
+            self.assertTrue(rep["status"]["offline"])
+            self.assertEqual(rep["klog_bytes"], len(_MockDebugdHandler.klog_payload))
+            self.assertIn(rep["verdict"], ("PASS", "FAIL"))
+
+        # 2) installer-status queries mock :8088 /status
+        class _InstStatusHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = json.dumps({"ok": True, "busy": False, "queued_ipas": ["A.ipa"], "installed": ["com.a.b", "com.c.d"]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InstStatusHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            proc2 = subprocess.run(
+                [
+                    sys.executable, str(ZCTL_PATH),
+                    "--host", "127.0.0.1",
+                    "installer-status",
+                    "--installer-port", str(port),
+                    "--json",
+                ],
+                capture_output=True, text=True, check=True, timeout=15,
+            )
+            st = json.loads(proc2.stdout)
+            self.assertTrue(st["ok"])
+            self.assertEqual(len(st["installed"]), 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

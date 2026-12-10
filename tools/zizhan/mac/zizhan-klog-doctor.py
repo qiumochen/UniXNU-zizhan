@@ -1006,6 +1006,11 @@ def analyze_klog(
         warnings.append(
             f"检测到大幅墙钟跳变（{boot['clock_jump_max_s']} s，常见于构建时钟到 NTP 同步），注意核查传感器/CoreMotion 稳定性"
         )
+    if (sleep.get("will_sleep_count") or 0) >= 30:
+        warnings.append(
+            f"检测到高频自动睡眠震荡（will_sleep_count={sleep['will_sleep_count']} >= 30），"
+            "请确认长稳轮次保持亮屏或已启用 ZizhanAutosleepGuard（DU-155）防 IOPMrootDomain 竞态"
+        )
 
     if sleep["cpu_off_fail"] > 0 and redlines["verdict"] == "PASS":
         overall = "FAIL"

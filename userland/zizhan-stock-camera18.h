@@ -75,6 +75,28 @@ static inline void zscam_status_format(char *buf, size_t cap, int active_tag, in
     }
 }
 
+static inline int zscam_build_rec_path(const char *tmp_dir, unsigned seq,
+                                       char *out, size_t out_sz) {
+    if (!out || out_sz < 32u) {
+        return 0;
+    }
+    const char *base = (tmp_dir && tmp_dir[0] == '/') ? tmp_dir : "/tmp";
+    if (strstr(base, "..") != NULL) {
+        base = "/tmp";
+    }
+    size_t blen = strlen(base);
+    while (blen > 1u && base[blen - 1u] == '/') {
+        blen--;
+    }
+    int n = snprintf(out, out_sz, "%.*s/zizhan_cam_rec_%u.mov",
+                     (int)blen, base, seq);
+    if (n <= 0 || (size_t)n >= out_sz) {
+        out[0] = '\0';
+        return 0;
+    }
+    return 1;
+}
+
 #ifndef ZIZHAN_STOCK_CAMERA_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -790,8 +812,22 @@ static void zscam_rec_start(void) {
     g_zscam.rec_last_pts_us = 0ull;
     dispatch_async(g_zscam.rec_queue, ^{
         zscam_rec_release_writer_locked();
-        char pbuf[256];
-        snprintf(pbuf, sizeof(pbuf), "/tmp/zizhan_cam_rec_%u.mov", seq);
+        const char *tdir = NULL;
+        typedef id (*NsTmpDirFn)(void);
+        NsTmpDirFn fn_tmp = (NsTmpDirFn)zscam_dlsym_fw(
+            "NSTemporaryDirectory",
+            "/System/Library/Frameworks/Foundation.framework/Foundation");
+        if (fn_tmp) {
+            id ns_tmp = fn_tmp();
+            if (ns_tmp) {
+                tdir = ((const char *(*)(id, SEL))objc_msgSend)(
+                    ns_tmp, sel_registerName("UTF8String"));
+            }
+        }
+        char pbuf[512];
+        if (!zscam_build_rec_path(tdir, seq, pbuf, sizeof(pbuf))) {
+            snprintf(pbuf, sizeof(pbuf), "/tmp/zizhan_cam_rec_%u.mov", seq);
+        }
         id path = zscam_nsstr(pbuf);
         if (path) {
             ((id(*)(id, SEL))objc_msgSend)(path, sel_registerName("retain"));

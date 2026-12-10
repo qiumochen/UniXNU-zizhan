@@ -47,6 +47,26 @@ class DailyUseRegressionTests(unittest.TestCase):
             ok3, msg3 = mod.check_unattended_image_safe(simg)
             self.assertTrue(ok3, msg3)
 
+            # Truncated ADT (<600 KB) must be rejected
+            stage_dir = sil / "stage/EFI/UniXNU"
+            stage_dir.mkdir(parents=True)
+            adt = stage_dir / "kernel.macho.adt"
+            adt.write_bytes(b"\x00" * 62616)
+            ok4, msg4 = mod.check_unattended_image_safe(simg)
+            self.assertFalse(ok4)
+            self.assertIn("truncated ADT", msg4)
+
+            # Full-size ADT carrying embedded attended token must be rejected
+            adt.write_bytes(b"\x00" * 640000 + b"zizhan_audio_attended=1\x00")
+            ok5, msg5 = mod.check_unattended_image_safe(simg)
+            self.assertFalse(ok5)
+            self.assertIn("zizhan_audio_attended=1", msg5)
+
+            # Full-size clean silent ADT passes
+            adt.write_bytes(b"\x00" * 640000 + b"zizhan_pulse_dry=1 zizhan_haptics_dry=1\x00")
+            ok6, msg6 = mod.check_unattended_image_safe(simg)
+            self.assertTrue(ok6, msg6)
+
     def test_latency_summary(self) -> None:
         s = mod.summarize_latencies([10.0, 20.0, 30.0, 40.0, 50.0])
         self.assertEqual(s["count"], 5)

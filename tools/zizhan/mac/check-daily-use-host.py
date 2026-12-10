@@ -41,6 +41,7 @@ def main():
         "repo-hygiene.py",
         "zizhan-isp-ab-compare.py",
         "stock-camera18.py",
+        "sw-avmux18.py",
         "hid-gyro-mag.py",
         "zizhan-klog-doctor.py",
     ):

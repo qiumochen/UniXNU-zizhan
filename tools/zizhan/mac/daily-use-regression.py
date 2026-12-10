@@ -67,6 +67,9 @@ MODE_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+MIN_FULL_ADT_BYTES = 600_000
+
+
 def check_unattended_image_safe(image_path: Path) -> tuple[bool, str]:
     """Verify an image directory/file does not enable attended audio/haptics flags."""
     name_l = str(image_path).lower()
@@ -85,6 +88,18 @@ def check_unattended_image_safe(image_path: Path) -> tuple[bool, str]:
         for tok in UNATTENDED_FORBIDDEN_TOKENS:
             if tok in txt:
                 return False, f"refused forbidden unattended token '{tok}' in {fp.name}"
+
+    adt_file = out_dir / "stage/EFI/UniXNU/kernel.macho.adt"
+    if adt_file.is_file():
+        raw = adt_file.read_bytes()
+        for tok in UNATTENDED_FORBIDDEN_TOKENS:
+            if tok.encode("ascii") in raw:
+                return False, f"refused forbidden unattended token '{tok}' embedded in {adt_file.name}"
+        if len(raw) < MIN_FULL_ADT_BYTES:
+            return (
+                False,
+                f"refused truncated ADT ({len(raw)} B < {MIN_FULL_ADT_BYTES} B; missing sensors/BT blobs): {adt_file.name}",
+            )
     return True, "ok"
 
 

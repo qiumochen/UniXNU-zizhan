@@ -274,3 +274,8 @@
   - **`DU-114`（`DONE`，大 IPA 流式上传审计与单测）**：核实 `ZizhanInstaller.m` `PUT /upload` `256 KiB` 恒定内存流式写盘、`O_CREAT|O_EXCL|O_NOFOLLOW` `.part.<uuid>`、`fsync+rename` 与中断 `unlink` 闭环，新增 `ipa-install18.py::test_streaming_upload_invariants_and_part_cleanup`（5/5 PASS）。
   - **`DU-119`（`DONE`，全仓工具与文档自动化体检门禁）**：新增 `tools/zizhan/tests/repo-hygiene.py`（3/3 PASS：270 `.py` 0 语法错、1,192 文件 0 私密路径/局域网 IP 泄露、171 文档 594 内链 0 断链）并永久接入 `check-daily-use-host.py`。
   - **封装教训与纠偏**：首次手工封装 `out/phase4-v12-standby-1210` 漏带 `zizhan-dbg-token` 等 chosen blobs（ADT 仅 `17,772 B`）；已按 `ci_boot_ufs.sh` 规范补齐全部 5 项 chosen blobs + CS35L41 + BT node 重新封装（`55391a189053…`, **完整 `642,556 B` ADT**, `cmdline=984 B`, `zizhan_sleep_wake_s=180`, 100% 静音 `dry=1`），并预下载 4 款纯原生 Swift/ObjC 开源 IPA（`AltStore`/`Antrag`/`StikDebug`/`DolphiniOS`）待 `DU-88` / `DU-110` 实机推进。
+- **Batch 15（2026-12-11 00:59，`klog` `1,465,127 B`, `SHA-256 763c051c…`, `klog-doctor PASS 0/12` 红线，`ring_wrapped=False`，`DHCP ack=2,676 ms` 直连）**：
+  - **`DU-110`（`DONE`）**：4/4 纯原生 Swift/ObjC/Metal Phase 5 IPA（`AltStore`/`Antrag`/`StikDebug`/`DolphiniOS`）全部 `MIInstallerClient ok=1` 直装并 **4/4 首屏完整渲染**（`DolphiniOS` 触发 iPadOS 18「游戏模式 打开」），**累计已装 29 款用户 App、25 款实机渲染 PASS**，0 崩溃（反向印证 `DU-109` Flutter/Impeller 边界结论）。
+  - **`DU-116`（`DONE`）**：跨冷重启实证 `PASS 2. KEYCHAIN: add=0 get=0 upd=0 del=0`（0 `-34018`）、`PASS 3. APPGROUP: rw=1`、`PASS 4. SQLITE: wal_rw=1`。
+  - **`DU-118`（`DONE`）**：`Files.app` 完整渲染 + `DU-63`/`DU-65` 多格式读写与原生 PDFKit 预览 0 崩溃。
+  - `DU-115`/`DU-117` 因 `AltStore` 本地网络弹窗遮挡触控留待 `DU-88` 后补测；当前 `DU-88`（30 分钟纯息屏待机 10×180 s）正在实机推进中。

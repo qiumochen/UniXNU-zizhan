@@ -186,9 +186,21 @@ struct StreamSession {
     return (csid.r(0x8cu) & 0x6u) != 0u;
   }
 
+  uint32_t activeIfe0ConsumedIova(uint32_t fallbackIova) const {
+    if (!useIfe0 || !vfe.va) {
+      return fallbackIova;
+    }
+    const uint32_t consumed = vfe.r(0x2670u); /* ADDR_STATUS_0: last_consumed_addr (cam_vfe_bus_ver3.c:2677) */
+    if (consumed == kOvSlot0Iova || consumed == kOvSlot1Iova) {
+      return consumed;
+    }
+    return fallbackIova;
+  }
+
   void startWm(const ZizhanCamCcOps *vfeOps, uint32_t dstIova) {
     if (useIfe0) {
-      zizhan_vfe0_wm24_start(vfeOps, dstIova, rawH, rawStride, addrShifted);
+      const uint32_t altIova = (dstIova == kOvSlot0Iova) ? kOvSlot1Iova : kOvSlot0Iova;
+      zizhan_vfe0_wm24_start_dual(vfeOps, dstIova, altIova, rawH, rawStride, addrShifted);
     } else {
       zizhan_vfe_lite_wm0_start(vfeOps, dstIova, rawH, rawStride, addrShifted);
     }
@@ -205,11 +217,20 @@ struct StreamSession {
   bool waitNextRawFrame(uint32_t dstIova, unsigned timeoutMs) {
     ZizhanCamCcOps vfeOps = {&vfe, zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
     if (useIfe0) {
+      csid.w(0x018u, 0u); /* csid_rup_complete -> csid_reg_update_clear (camss-csid-680.c:364) */
       csid.w(0x94u, 0xffffffffu);
       csid.w(0x14u, 1u);
       vfe.w(0x0c20u, 0xffffffffu);
       vfe.w(0x0c30u, 1u);
-      vfe.w(0x2604u, (addrShifted == 3) ? (dstIova >> 8) : dstIova);
+      const uint32_t fifoCnt = vfe.r(0x2678u) & 0xfu; /* ADDR_STATUS_2: fifo_cnt */
+      const uint32_t push0 = (addrShifted == 3) ? (dstIova >> 8) : dstIova;
+      if (fifoCnt < 2u) {
+        vfe.w(0x2604u, push0);
+        if (fifoCnt == 0u) {
+          const uint32_t alt = (dstIova == kOvSlot0Iova) ? kOvSlot1Iova : kOvSlot0Iova;
+          vfe.w(0x2604u, (addrShifted == 3) ? (alt >> 8) : alt);
+        }
+      }
       csid.w(0x018u, (1u << 4) | (1u << 20));
     } else {
       stopWm(&vfeOps);
@@ -229,11 +250,12 @@ struct StreamSession {
   }
 
   void runAutofocusSweep() {
-    if (hwPos != 1 || !haveVcm || !streaming) return;
+    if (hwPos != 1 || !haveVcm || !streaming) {
+      return;
+    }
     static const uint16_t kCoarse[5] = {180u, 320u, 460u, 600u, 740u};
     uint16_t bestDac = afDac ? afDac : 460u;
     uint32_t bestSharp = 0u, minSharp = 0xffffffffu;
-    volatile uint8_t *rawVa = carveout.va + (kOvSlot1Iova - kCamCarveoutPa);
 
     for (unsigned i = 0; i < 5u; ++i) {
       if (zizhan_sleep_in_progress()) {
@@ -246,6 +268,8 @@ struct StreamSession {
       if (!waitNextRawFrame(kOvSlot1Iova, 90u)) {
         continue;
       }
+      const uint32_t readyIova = activeIfe0ConsumedIova(kOvSlot1Iova);
+      volatile uint8_t *rawVa = carveout.va + (readyIova - kCamCarveoutPa);
       const uint32_t sh = zizhan_cam_raw10_sharpness(
           const_cast<const uint8_t *>(rawVa), rawW, rawH, rawStride);
       if (sh >= bestSharp) { bestSharp = sh; bestDac = kCoarse[i]; }
@@ -267,6 +291,8 @@ struct StreamSession {
       if (!waitNextRawFrame(kOvSlot1Iova, 90u)) {
         continue;
       }
+      const uint32_t readyIova = activeIfe0ConsumedIova(kOvSlot1Iova);
+      volatile uint8_t *rawVa = carveout.va + (readyIova - kCamCarveoutPa);
       const uint32_t sh = zizhan_cam_raw10_sharpness(
           const_cast<const uint8_t *>(rawVa), rawW, rawH, rawStride);
       if (sh > bestSharp) { bestSharp = sh; bestDac = fine[i]; }
@@ -556,14 +582,16 @@ struct StreamSession {
         return false;
       }
 
-      /* Sweep L18 C-PHY + VFE_0 WM24 modes (2=2D byte-width fixing szv=BIT(24), 4=1D byte-width stride=0, 1=1D 0xffff). */
+      /* Sweep L18 C-PHY + VFE_0 WM24 canonical line-based 16-byte word modes (cam_vfe680.h WM24 .line_based=1,
+       * CFG0 = (1536<<16)|(2560>>4) = 0x060000a0, CFG = 1, 2-buffer FIFO pre-queue, CAM_CC_IFE_0_BCR reset):
+       *   0 = CSID_0 DECODE_PAYLOAD (0xf) + PACKING_MIPI (camss-csid-680.c + camss-vfe-680.c)
+       *   5 = CSID_0 DECODE_RAW10 (0x2) + PACKING_MIPI (Qualcomm CamX cam_ife_csid_common.c:244,290). */
       struct CphyCand { uint8_t prof; uint8_t settle; uint16_t lanes; int mode; };
       const CphyCand cphyCands[] = {
         {sCachedCphyProf != 0xffu ? sCachedCphyProf : uint8_t(1u),
          sCachedCphyProf != 0xffu ? sCachedCphySettle : uint8_t(0x15u), 0x0210u,
-         sCachedIfe0Mode >= 0 ? sCachedIfe0Mode : 2},
-        {1u, 0x15u, 0x0210u, 4},
-        {1u, 0x15u, 0x0210u, 1}
+         (sCachedIfe0Mode == 0 || sCachedIfe0Mode == 5) ? sCachedIfe0Mode : 0},
+        {1u, 0x15u, 0x0210u, 5}
       };
       bool gotFirst = false;
       for (unsigned ci = 0; ci < sizeof(cphyCands) / sizeof(cphyCands[0]); ++ci) {
@@ -574,24 +602,25 @@ struct StreamSession {
         zizhan_csid_lite_stop_rdi0(&csidOps);
         stopWm(&vfeOps);
         zizhan_csiphy_dphy_disable(&phyOps);
+        if (useIfe0 && camcc.va) {
+          (void)zizhan_camcc_ife0_bcr_reset(&ccOps);
+        }
         const uint32_t hwVer = zizhan_csiphy_cphy_enable(&phyOps, cphyCands[ci].settle, cphyCands[ci].prof);
         (void)hwVer;
-        if (useIfe0 && csidTop.va) {
-          csidTop.w(0x000u, 0x00000101u); /* OUTPUT_IFE_EN (BIT8) | INTERNAL_CSID (BIT0) */
-        }
         (void)zizhan_csid_lite_reset(&csidOps);
+        if (useIfe0 && csidTop.va) {
+          csidTop.w(0x000u, 0x00000101u); /* OUTPUT_IFE_EN (BIT8) | INTERNAL_CSID (BIT0) after CSID reset */
+        }
         addrShifted = cphyCands[ci].mode;
         if (useIfe0) {
-          csid.w(0x018u, 0u); /* Clear stale RUP/AUP before programming WM24 (camss-vfe.c) */
+          csid.w(0x018u, 0u); /* Clear stale RUP/AUP before programming WM24 (camss-vfe.c:528) */
         }
         startWm(&vfeOps, kOvSlot0Iova);
         csiLaneAssign = cphyCands[ci].lanes;
         imageVc = 0u;
         if (useIfe0) {
-          zizhan_csid0_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 1, imageVc);
-          /* Re-queue IMAGE_ADDR matching wm_mode + RUP|AUP after CSID RDI0 resume. */
-          vfe.w(0x2604u, (addrShifted == 3) ? (kOvSlot0Iova >> 8) : kOvSlot0Iova);
-          csid.w(0x018u, (1u << 4) | (1u << 20));
+          zizhan_csid0_start_rdi0_vc_ex(&csidOps, csiphyId, 3u, csiLaneAssign, 1, imageVc,
+                                        (addrShifted == 5) ? 1 : 0);
         } else {
           zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 0, 1, imageVc);
         }
@@ -606,21 +635,30 @@ struct StreamSession {
           const ZizhanCsidFail why = zizhan_csid_classify(&snap, 3u, imageVc, rawStride, &remapVc);
           logImx766Diag(ci, cphyCands[ci].prof, cphyCands[ci].settle, why, snap);
           if (useIfe0) {
-            IOLog("ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG mode=%d ver=0x%x bus_ver=0x%x cgc=0x%x top1=0x%x bus0=0x%x bus1=0x%x viol=0x%x ovf=0x%x szv=0x%x wm_cfg=0x%x wm_img=0x%x wm_cfg0=0x%x wm24_addr=0x%x\n",
-                  addrShifted, vfe.r(0x0000u), vfe.r(0x0c00u), vfe.r(0x0c08u), vfe.r(0x0048u), vfe.r(0x0c28u),
+            IOLog("ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG mode=%d ver=0x%x bus_ver=0x%x cgc=0x%x csid_top=0x%x top1=0x%x bus0=0x%x bus1=0x%x viol=0x%x ovf=0x%x szv=0x%x wm_cfg=0x%x wm_img=0x%x wm_cfg0=0x%x wm24_addr=0x%x st1=0x%x fifo=0x%x cur_addr=0x%x dbg1=0x%x\n",
+                  addrShifted, vfe.r(0x0000u), vfe.r(0x0c00u), vfe.r(0x0c08u),
+                  csidTop.va ? csidTop.r(0x000u) : 0u, vfe.r(0x0048u), vfe.r(0x0c28u),
                   vfe.r(0x0c2cu), vfe.r(0x0c64u), vfe.r(0x0c68u), vfe.r(0x0c70u), vfe.r(0x2600u), vfe.r(0x2604u),
-                  vfe.r(0x260cu), vfe.r(0x2670u));
+                  vfe.r(0x260cu), vfe.r(0x2670u), vfe.r(0x2674u), vfe.r(0x2678u), vfe.r(0x267cu), vfe.r(0x2688u));
           }
           if (why == ZIZHAN_CSID_FAIL_VC_REMAP) {
             zizhan_csid_lite_stop_rdi0(&csidOps);
             stopWm(&vfeOps);
+            if (useIfe0 && camcc.va) {
+              (void)zizhan_camcc_ife0_bcr_reset(&ccOps);
+            }
             (void)zizhan_csid_lite_reset(&csidOps);
+            if (useIfe0 && csidTop.va) {
+              csidTop.w(0x000u, 0x00000101u);
+            }
+            if (useIfe0) {
+              csid.w(0x018u, 0u);
+            }
             startWm(&vfeOps, kOvSlot0Iova);
             imageVc = remapVc;
             if (useIfe0) {
-              zizhan_csid0_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 1, imageVc);
-              vfe.w(0x2604u, (addrShifted == 3) ? (kOvSlot0Iova >> 8) : kOvSlot0Iova);
-              csid.w(0x018u, (1u << 4) | (1u << 20));
+              zizhan_csid0_start_rdi0_vc_ex(&csidOps, csiphyId, 3u, csiLaneAssign, 1, imageVc,
+                                            (addrShifted == 5) ? 1 : 0);
             } else {
               zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, 3u, csiLaneAssign, 0, 1, imageVc);
             }
@@ -638,9 +676,10 @@ struct StreamSession {
           sCachedCphyProf = cphyCands[ci].prof;
           sCachedCphySettle = cphyCands[ci].settle;
           sCachedIfe0Mode = cphyCands[ci].mode;
-          IOLog("ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=%u mode=%d prof=%u settle=0x%x lanes=0x%x vc=%u rx_irq=0x%x bd=0x%x bus0=0x%x wm24=0x%x\n",
+          IOLog("ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=%u mode=%d prof=%u settle=0x%x lanes=0x%x vc=%u rx_irq=0x%x bd=0x%x bus0=0x%x wm24=0x%x fifo=0x%x\n",
                 useIfe0 ? 1u : 0u, addrShifted, cphyCands[ci].prof, cphyCands[ci].settle, csiLaneAssign,
-                imageVc, csid.r(0x9cu), csid.r(0x8cu), useIfe0 ? vfe.r(0x0c28u) : 0u, useIfe0 ? vfe.r(0x2670u) : 0u);
+                imageVc, csid.r(0x9cu), csid.r(0x8cu), useIfe0 ? vfe.r(0x0c28u) : 0u,
+                useIfe0 ? vfe.r(0x2670u) : 0u, useIfe0 ? vfe.r(0x2678u) : 0u);
           break;
         }
       }
@@ -798,11 +837,11 @@ struct StreamSession {
       }
     }
 
-    ZizhanCamCcOps csidOps = {&csid, zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
-    ZizhanCamCcOps vfeOps  = {&vfe,  zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
+    ZizhanCamCcOps ccOps   = {&camcc, zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
+    ZizhanCamCcOps csidOps = {&csid,  zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
+    ZizhanCamCcOps vfeOps  = {&vfe,   zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
 
     const uint32_t dstIova = (slotIdx & 1u) ? kOvSlot1Iova : kOvSlot0Iova;
-    volatile uint8_t *rawVa = carveout.va + (dstIova - kCamCarveoutPa);
 
     bool done = (slotIdx == 0u) && bufDoneReady();
     if (!done) {
@@ -821,17 +860,27 @@ struct StreamSession {
     if (!done) {
       zizhan_csid_lite_stop_rdi0(&csidOps);
       stopWm(&vfeOps);
+      if (useIfe0 && camcc.va) {
+        (void)zizhan_camcc_ife0_bcr_reset(&ccOps);
+      }
       (void)zizhan_csid_lite_reset(&csidOps);
+      if (useIfe0 && csidTop.va) {
+        csidTop.w(0x000u, 0x00000101u);
+      }
+      if (useIfe0) {
+        csid.w(0x018u, 0u);
+      }
       startWm(&vfeOps, dstIova);
       if (useIfe0) {
-        zizhan_csid0_start_rdi0_vc(&csidOps, csiphyId, cphyLanes, csiLaneAssign, isCphy ? 1 : 0, imageVc);
-        vfe.w(0x2604u, (addrShifted == 3) ? (dstIova >> 8) : dstIova);
-        csid.w(0x018u, (1u << 4) | (1u << 20));
+        zizhan_csid0_start_rdi0_vc_ex(&csidOps, csiphyId, cphyLanes, csiLaneAssign, isCphy ? 1 : 0, imageVc,
+                                      (addrShifted == 5) ? 1 : 0);
       } else {
         zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, cphyLanes, csiLaneAssign, 0, isCphy ? 1 : 0, imageVc);
       }
       return false;
     }
+    const uint32_t readyIova = activeIfe0ConsumedIova(dstIova);
+    volatile uint8_t *rawVa = carveout.va + (readyIova - kCamCarveoutPa);
 
     uint32_t writeEpoch = 0u;
     IOLockLock(gLock);

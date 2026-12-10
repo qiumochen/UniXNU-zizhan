@@ -324,6 +324,47 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertIn(("pkreporter", 361), by_key)
             self.assertEqual(by_key[("pkreporter", 361)]["category"], "JETSAM_OOM")
 
+    def test_objc_exception_dual_anchor_slide_inference(self) -> None:
+        """Infer 22H374 DSC slide from __exceptionPreprocess + _objc_exception_throw when no cache_slide log exists."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-slide-") as td:
+            td_p = Path(td)
+            dsc_dir = td_p / "dsc"
+            (dsc_dir / "System/Library/PrivateFrameworks").mkdir(parents=True)
+            px_p = dsc_dir / "System/Library/PrivateFrameworks/PhotosUICore"
+            px_p.write_bytes(
+                build_synthetic_macho64(
+                    0x1A8334000,
+                    "7777777788889999aaaabbbbccccdddd",
+                    [(0x8C4, "_PXGTextureManager_block_invoke_2")],
+                )
+            )
+            slide = 0x1B928000
+            f0 = 0x1829A1BE8 + 0xA0 + slide
+            f1 = 0x180129D44 + 0x48 + slide
+            f3 = 0x1A83348C4 + 0x58 + slide
+            log_p = td_p / "photos_exc.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: '*** -[__NSSetM addObject:]: object cannot be nil'",
+                        "*** First throw call stack:",
+                        f"(0x{f0:x} 0x{f1:x} 0x{0x1828C9814 + slide:x} 0x{f3:x})",
+                        "libc++abi: terminating due to uncaught exception of type NSException",
+                        "com.apple.xpc.launchd|2026-12-10 16:07:05.812923 (user/501/UIKitApplication:com.apple.mobileslideshow[fc16][rb-legacy] [473]) <Notice>: exited due to SIGABRT | sent by Photos[473], ran for 6987ms",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "out.json"
+            res = self._run_triage([str(log_p), "--dsc-dir", str(dsc_dir), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 1)
+            c = doc["crashes"][0]
+            self.assertEqual(c["cache_slide"], f"0x{slide:x}")
+            self.assertIn("PhotosUICore: PXGTextureManager_block_invoke_2", c["frames"][3]["symbol"])
+
 
 if __name__ == "__main__":
     unittest.main()

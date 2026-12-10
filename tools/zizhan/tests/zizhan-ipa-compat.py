@@ -426,10 +426,25 @@ class IpaCompatHostTests(unittest.TestCase):
                 self.assertEqual(app_entry["latest_verdict"], "FAIL_MEDIA_CAMERA_SENSOR")
                 self.assertEqual(app_entry["delta_vs_prev"], "NEW")
 
-                # Run 2: Healthy survival + rendered gradient PNG -> PASS_ALIVE_RENDERED (FIXED!)
+                # Run 2: Healthy survival + rendered gradient PNG + scripted multi-step UI -> PASS_ALIVE_RENDERED (FIXED!)
                 rig.scenario = "pass"
-                r2 = self._run_compat([*common, "--run-id", "r2-vpu", "--git-sha", "sha2222"])
+                ui_steps_p = td_p / "ui-steps.json"
+                ui_steps_p.write_text(
+                    json.dumps(
+                        [
+                            {"op": "tap", "panel": "inner", "x": 540, "y": 480, "ms": 50},
+                            {"op": "swipe", "panel": "inner", "x0": 540, "y0": 800, "x1": 540, "y1": 300, "ms": 120, "steps": 6},
+                            {"op": "shot", "label": "after-scroll"},
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                r2 = self._run_compat([*common, "--run-id", "r2-vpu", "--git-sha", "sha2222", "--ui-steps", str(ui_steps_p)])
                 self.assertEqual(r2.returncode, 0, r2.stderr)
+                r2_res = json.loads((work_dir / "runs/r2-vpu-synthapp/result.json").read_text(encoding="utf-8"))
+                self.assertEqual(r2_res["ui_steps_executed"], 3)
+                self.assertEqual(r2_res["ui_steps_ok"], 3)
+                self.assertTrue((work_dir / "runs/r2-vpu-synthapp/ui-03-after-scroll.png").is_file())
                 mat2 = json.loads((work_dir / "compat-matrix.json").read_text(encoding="utf-8"))
                 app_entry2 = next(iter(mat2["apps"].values()))
                 self.assertEqual(app_entry2["latest_verdict"], "PASS_ALIVE_RENDERED")
@@ -477,6 +492,24 @@ class IpaCompatHostTests(unittest.TestCase):
             inst_srv.server_close()
             dbg_srv.shutdown()
             dbg_srv.server_close()
+
+    def test_arp_oui_candidate_discovery(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("zizhan_ipa_compat", COMPAT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sample_arp = "\n".join(
+            [
+                "? (10.0.0.1) at aa:bb:cc:dd:ee:ff on en0 ifscope [ethernet]",
+                "? (10.0.0.21) at 0:3:7f:12:34:56 on en0 ifscope [ethernet]",
+                "? (10.0.0.25) at 00:03:7f:12:34:56 on en0 ifscope [ethernet]",
+                "? (8.8.8.8) at 0:3:7f:aa:bb:cc on en0 ifscope [ethernet]",
+            ]
+        )
+        cands = mod.parse_arp_oui_candidates(sample_arp)
+        self.assertEqual(cands, ["10.0.0.25", "10.0.0.21"])
 
 
 if __name__ == "__main__":

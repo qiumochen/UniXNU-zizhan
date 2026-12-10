@@ -1416,6 +1416,12 @@ static void wcDrainBarrierCb(void *, volatile void *, size_t) {
   __asm__ volatile("dsb sy" ::: "memory");
 }
 
+static void probe5StepLogCb(void *ctx, const char *step, uint32_t detail) {
+  (void)ctx;
+  IOLog("ZIZHAN_VPU_PROBE5: STEP %s val=0x%x\n", step ? step : "?", detail);
+  IOSleep(2u);
+}
+
 static int opRunDecodeSession(void *ctx, volatile uint8_t *ucVa,
                               const volatile uint8_t *sfrVa,
                               uint32_t *ioHeaderId, uint32_t *ioPacketId) {
@@ -1464,6 +1470,8 @@ static int opRunDecodeSession(void *ctx, volatile uint8_t *ucVa,
     ereq.pause_context = rt;
     ereq.cache_clean_cb = wcDrainBarrierCb;
     ereq.cache_inv_cb = wcDrainBarrierCb;
+    ereq.step_cb = probe5StepLogCb;
+    ereq.step_context = rt;
     ereq.out_bitstream = p5->bsOut;
     ereq.out_bitstream_cap = sizeof(p5->bsOut);
     const int erc = zizhan_vpu_encode_probe5_run(

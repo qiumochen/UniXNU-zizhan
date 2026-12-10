@@ -410,6 +410,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_h264_enc_bitstream_valid(const uint8_t *bs, siz
  * ========================================================================= */
 
 typedef void (*ZizhanVpuCacheOpFn)(void *ctx, volatile void *va, size_t bytes);
+typedef void (*ZizhanVpuEncStepCb)(void *ctx, const char *step, uint32_t detail);
 
 typedef struct {
     const ZizhanVpuEncodeLayout *layout;
@@ -431,9 +432,18 @@ typedef struct {
     ZizhanVpuCacheOpFn cache_clean_cb;
     ZizhanVpuCacheOpFn cache_inv_cb;
     void *cache_context;
+    ZizhanVpuEncStepCb step_cb;
+    void *step_context;
     uint8_t *out_bitstream;
     uint32_t out_bitstream_cap;
 } ZizhanVpuEncodeRequest;
+
+ZIZHAN_VPU_INLINE void zizhan_vpu_enc_emit_step(const ZizhanVpuEncodeRequest *req,
+                                                const char *step, uint32_t detail) {
+    if (req && req->step_cb && step) {
+        req->step_cb(req->step_context, step, detail);
+    }
+}
 
 typedef struct {
     int result_code;
@@ -602,15 +612,18 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
 
     /* Zero all encoder internal/bitstream/raw WC buffers safely (never non-volatile memset on WC),
      * then fill synthetic solid NV12 input frame. */
+    zizhan_vpu_enc_emit_step(req, "E0_zero_enter", ly->total_backing_bytes);
     zizhan_vpu_wc_zero(req->enc_backing_va, ly->total_backing_bytes);
     volatile uint8_t *raw_va = req->enc_backing_va + ly->raw.backing_offset;
     zizhan_vpu_enc_fill_nv12_solid(raw_va, w, h, req->solid_y, req->solid_u, req->solid_v);
     if (req->cache_clean_cb) {
         req->cache_clean_cb(req->cache_context, raw_va, ly->raw.alloc_bytes);
     }
+    zizhan_vpu_enc_emit_step(req, "E0_zero_done", ly->raw.iova);
 
     /* Step E1: HFI_CMD_OPEN + PORT_NONE properties */
     est->fail_stage = 1u;
+    zizhan_vpu_enc_emit_step(req, "E1_open_send", ZIZHAN_VPU_ENC_SESSION_ID);
     if (zizhan_vpu_dec_send_u32(uc_va, wire_scratch, 0u, io_hdr_id, io_pkt_id,
                                 ZIZHAN_HFI_CMD_OPEN,
                                 ZIZHAN_HFI_HOST_FLAGS_RESPONSE_REQUIRED | ZIZHAN_HFI_HOST_FLAGS_INTR_REQUIRED,
@@ -638,6 +651,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
         goto cleanup;
     }
     opened = 1;
+    zizhan_vpu_enc_emit_step(req, "E1_open_ack", est->rx_pkt_count);
 
     /* PORT_NONE: CODEC, STAGE, PIPE */
     if (zizhan_vpu_dec_send_u32(uc_va, wire_scratch, ZIZHAN_VPU_ENC_SESSION_ID, io_hdr_id, io_pkt_id,
@@ -686,6 +700,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
         goto cleanup;
     }
     arp_queued = 1;
+    zizhan_vpu_enc_emit_step(req, "E2_raw_arp_queued", ly->arp.iova);
 
     /* Step E3: PORT_BITSTREAM properties + internal buffers (BIN, COMV, NON_COMV, LINE, DPB) */
     est->fail_stage = 3u;
@@ -771,6 +786,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
             rc = ZIZHAN_VPU_ENC_ERR_CMD_WRITE;
             goto cleanup;
         }
+        zizhan_vpu_enc_emit_step(req, "E3_bs_bufs_queued", ly->dpb.iova);
     }
 
     /* Step E4: Subscribe PICTURE_TYPE + START(BITSTREAM) + START(RAW) */
@@ -788,6 +804,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
             rc = ZIZHAN_VPU_ENC_ERR_CMD_WRITE;
             goto cleanup;
         }
+        zizhan_vpu_enc_emit_step(req, "E4_start_bs_ring", 0u);
         zizhan_vpu_enc_ring_doorbell(req);
         for (uint32_t p = 0u; p < poll_lim && !start_bs_ack; ++p) {
             const int pr = zizhan_vpu_enc_poll_once(req, uc_va, wire_scratch, est,
@@ -807,6 +824,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
             goto cleanup;
         }
         bs_started = 1;
+        zizhan_vpu_enc_emit_step(req, "E4_start_bs_ack", est->rx_pkt_count);
 
         if (zizhan_vpu_dec_send_pkt(uc_va, wire_scratch, ZIZHAN_VPU_ENC_SESSION_ID, io_hdr_id, io_pkt_id,
                                     ZIZHAN_HFI_CMD_START,
@@ -835,6 +853,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
             goto cleanup;
         }
         raw_started = 1;
+        zizhan_vpu_enc_emit_step(req, "E4_start_raw_ack", est->rx_pkt_count);
     }
 
     /* Step E5 + E6: Queue output BITSTREAM slots, then queue 1 NV12 RAW input frame */
@@ -855,6 +874,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_encode_probe5_run(const ZizhanVpuEncodeRequest 
         rc = ZIZHAN_VPU_ENC_ERR_CMD_WRITE;
         goto cleanup;
     }
+    zizhan_vpu_enc_emit_step(req, "E5_queue_raw_ring", ly->raw.iova);
     zizhan_vpu_enc_ring_doorbell(req);
 
     /* Step E7: Issue DRAIN on PORT_RAW (required by venc_c2Drain) and wait for EBD + FBD */

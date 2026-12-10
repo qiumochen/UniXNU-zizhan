@@ -797,6 +797,7 @@ static BOOL sign_nested_bundles_in_app(NSString *appDir, NSString *fallbackBid, 
 
 static ZizhanInstallerController *gMainController;
 static pthread_mutex_t gInstallerOpMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gHttpInstallLock = PTHREAD_MUTEX_INITIALIZER;
 
 static void send_http_all(int cfd, const char *buf, size_t len) {
     size_t off = 0u;
@@ -900,6 +901,24 @@ static void handle_http_client(int cfd) {
     }
     if (!hdrEnd || memchr(hdr, '\0', (size_t)(hdrEnd - hdr)) != NULL) {
         send_http_text(cfd, 400, "Bad Request", "请求头格式无效或过长");
+        close(cfd);
+        return;
+    }
+
+    if (strncmp(hdr, "GET /status", 11) == 0 && (hdr[11] == ' ' || hdr[11] == '?')) {
+        NSString *dir = @"/private/var/mobile/Documents/IPAs";
+        NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] ?: @[];
+        NSMutableArray<NSString *> *ipas = [NSMutableArray array];
+        for (NSString *it in items) {
+            if ([it.lowercaseString hasSuffix:@".ipa"] && ![it hasPrefix:@"."]) {
+                [ipas addObject:it];
+            }
+        }
+        [ipas sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+        NSDictionary *obj = @{@"ok": @YES, @"queued_ipas": ipas, @"count": @(ipas.count)};
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+        NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":true,\"queued_ipas\":[]}";
+        send_http_text(cfd, 200, "OK", js.UTF8String);
         close(cfd);
         return;
     }
@@ -1086,6 +1105,67 @@ static void handle_http_client(int cfd) {
         close(cfd);
         return;
     }
+
+    if (strncmp(hdr, "POST /install", 13) == 0 && (hdr[13] == ' ' || hdr[13] == '?')) {
+        char fname[160];
+        fname[0] = '\0';
+        const char savedAfterHdr = hdrEnd[4];
+        hdrEnd[4] = '\0';
+        const char *reqEol = strstr(hdr, "\r\n");
+        const char *qMark = (reqEol && hdr + 13 < reqEol && hdr[13] == '?') ? (hdr + 14) : NULL;
+        if (qMark) {
+            const char *reqSp = memchr(qMark, ' ', (size_t)(reqEol - qMark));
+            const char *qEnd = reqSp ? reqSp : reqEol;
+            const char *p = qMark;
+            while (p < qEnd) {
+                const char *amp = memchr(p, '&', (size_t)(qEnd - p));
+                const char *segEnd = amp ? amp : qEnd;
+                if ((size_t)(segEnd - p) >= 5u && memcmp(p, "name=", 5u) == 0) {
+                    zizhan_ipa_sanitize_upload_name(p + 5, (size_t)(segEnd - (p + 5)), fname, sizeof(fname));
+                    break;
+                }
+                if (!amp) {
+                    break;
+                }
+                p = amp + 1;
+            }
+        }
+        hdrEnd[4] = savedAfterHdr;
+
+        if (fname[0] == '\0' || !gMainController) {
+            send_http_text(cfd, 400, "Bad Request", "缺少有效 name 参数或控制器未就绪");
+            close(cfd);
+            return;
+        }
+        NSString *dir = @"/private/var/mobile/Documents/IPAs";
+        NSString *safeName = [NSString stringWithUTF8String:fname];
+        NSString *ipaPath = [dir stringByAppendingPathComponent:safeName];
+        if (![[NSFileManager defaultManager] isReadableFileAtPath:ipaPath]) {
+            send_http_text(cfd, 404, "Not Found", "待安装 IPA 不存在");
+            close(cfd);
+            return;
+        }
+        pthread_mutex_lock(&gHttpInstallLock);
+        NSString *bid = nil;
+        NSString *err = nil;
+        SEL instSel = NSSelectorFromString(@"installIpaAtPath:installedBundleOut:errorMessage:");
+        BOOL ok = ((BOOL(*)(id, SEL, NSString *, NSString *__autoreleasing *, NSString *__autoreleasing *))objc_msgSend)(
+            gMainController, instSel, ipaPath, &bid, &err);
+        pthread_mutex_unlock(&gHttpInstallLock);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [gMainController reloadAll];
+        });
+        if (ok) {
+            NSString *msg = [NSString stringWithFormat:@"INSTALLED:%@", bid ?: @"unknown"];
+            send_http_text(cfd, 200, "OK", msg.UTF8String);
+        } else {
+            NSString *msg = [NSString stringWithFormat:@"INSTALL_FAIL:%@", err ?: @"unknown"];
+            send_http_text(cfd, 500, "Internal Server Error", msg.UTF8String);
+        }
+        close(cfd);
+        return;
+    }
+
     send_http_text(cfd, 405, "Method Not Allowed", "Unsupported HTTP endpoint");
     close(cfd);
 }

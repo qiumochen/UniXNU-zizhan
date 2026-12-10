@@ -1144,6 +1144,28 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
         return s or raw_svc
 
     # 7. ObjC/Foundation uncaught exception + First throw call stack
+    # 22H374 dyld_shared_cache unslid anchors for automatic 16K-aligned slide inference
+    # when no prior Pong UI crash reported cache_slide=0x... in the same boot log:
+    #   CoreFoundation:__exceptionPreprocess = 0x1829a1be8 (frame #0)
+    #   libobjc.A.dylib:_objc_exception_throw = 0x180129d44 (frame #1)
+    _CF_EXC_PREPROCESS_22H374 = 0x1829A1BE8
+    _OBJC_EXC_THROW_22H374 = 0x180129D44
+
+    def _infer_objc_exception_slide(frames: list[dict[str, Any]]) -> int:
+        if len(frames) < 2:
+            return 0
+        a0 = int(frames[0].get("addr") or 0)
+        a1 = int(frames[1].get("addr") or 0)
+        if a0 <= _CF_EXC_PREPROCESS_22H374 or a1 <= _OBJC_EXC_THROW_22H374:
+            return 0
+        s0 = (a0 - _CF_EXC_PREPROCESS_22H374) & ~0x3FFF
+        s1 = (a1 - _OBJC_EXC_THROW_22H374) & ~0x3FFF
+        off0 = (a0 - s0) - _CF_EXC_PREPROCESS_22H374
+        off1 = (a1 - s1) - _OBJC_EXC_THROW_22H374
+        if s0 == s1 and 0 < s0 < 0x100000000 and 0 <= off0 < 0x200 and 0 <= off1 < 0x200:
+            return s0
+        return 0
+
     objc_re = re.compile(
         r"\*\*\*\s+Terminating app due to uncaught exception '(?P<exc>[^']+)',\s*reason:\s*'(?P<reason>[^\r\n']*)'"
     )
@@ -1181,6 +1203,7 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
         if sig_key in seen_sigs:
             continue
         seen_sigs.add(sig_key)
+        rec_slide = inferred_cache_slide or _infer_objc_exception_slide(raw_frames)
         records.append(
             {
                 "source_kind": "objc_uncaught_exception",
@@ -1201,7 +1224,7 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
                 "abort_reason": f"{exc_name}: {exc_reason}",
                 "footprint_mib": None,
                 "jetsam_reason": None,
-                "cache_slide": inferred_cache_slide,
+                "cache_slide": rec_slide,
                 "kernel_slide": 0,
                 "app_slide": None,
                 "proc_image_path": "",

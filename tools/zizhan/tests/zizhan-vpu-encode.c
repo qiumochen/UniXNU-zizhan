@@ -293,6 +293,19 @@ static void test_annexb_validator(void) {
     assert(zizhan_vpu_h264_enc_bitstream_valid(kZizhanVpuH264Idr128x128, 34u) == 0);
 }
 
+typedef struct {
+    unsigned count;
+    const char *names[16];
+} StepLog;
+
+static void mock_step_cb(void *ctx, const char *step, uint32_t detail) {
+    (void)detail;
+    StepLog *sl = (StepLog *)ctx;
+    if (sl && sl->count < 16u) {
+        sl->names[sl->count++] = step;
+    }
+}
+
 static void test_probe5_state_machine(void) {
     ZizhanVpuEncodeLayout ly;
     assert(zizhan_vpu_enc_layout_init(&ly, ZIZHAN_VPU_ENC_IOVA_BASE,
@@ -331,6 +344,10 @@ static void test_probe5_state_machine(void) {
     req.vidc_io.write32 = mock_vidc_write;
     req.vidc_io.delay_us = mock_delay_us;
     req.poll_pause_us = mock_delay_us;
+    StepLog sl;
+    memset(&sl, 0, sizeof(sl));
+    req.step_cb = mock_step_cb;
+    req.step_context = &sl;
     req.out_bitstream = out_bs;
     req.out_bitstream_cap = sizeof(out_bs);
 
@@ -339,6 +356,9 @@ static void test_probe5_state_machine(void) {
     ZizhanVpuEncodeState est;
     const int rc = zizhan_vpu_encode_probe5_run(&req, uc, &hdr_id, &pkt_id, &wire, &est);
     assert(rc == ZIZHAN_VPU_ENC_OK);
+    assert(sl.count == 10u);
+    assert(strcmp(sl.names[0], "E0_zero_enter") == 0);
+    assert(strcmp(sl.names[9], "E5_queue_raw_ring") == 0);
     assert(fw.protocol_error == 0);
     assert(fw.opened && fw.bs_started && fw.raw_started);
     assert(fw.saw_drain_raw && fw.saw_stop_raw && fw.saw_stop_bs && fw.saw_arp_release && fw.closed);

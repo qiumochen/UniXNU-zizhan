@@ -21,6 +21,18 @@ def main() -> None:
     extra_procs = set(m.group(1).split())
     assert "Photos" in extra_procs and "MobileSlideShow" in extra_procs, extra_procs
 
+    ui_src = (ROOT / "userland/ui_compat18.c").read_text()
+    for needle in (
+        "PXGMetalTextureConverter",
+        "photos_metal_has_extended_color_target",
+        "photos_metal_create_texture_from_cgimage",
+        "photos_make_srgb_bgra8_cgimage",
+        "photos_mtl_device_limits",
+        "transparentTexture",
+        "nb_render_encoder_set_depth_clip_mode_noop",
+    ):
+        assert needle in ui_src, f"missing Photos/Metal guard {needle!r} in ui_compat18.c"
+
     cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
     if not cc:
         raise SystemExit("no C compiler available")

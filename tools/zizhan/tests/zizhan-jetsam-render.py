@@ -166,8 +166,12 @@ class RenderJetsamTests(unittest.TestCase):
                 out / "overlay/System/Library/LaunchDaemons", out / "overlay/System/Library/xpc/launchd.plist",
                 set_root_owner=False)
             jp = plistlib.loads((target / "com.apple.jetsamproperties.J171.plist").read_bytes())
-            self.assertEqual(jp["Version4"]["XPCService"]["Override"]["com.apple.WebKit.GPU"]
-                             ["InactiveHardMemoryLimit"], 1024)
+            self.assertGreaterEqual(jp["Version4"]["XPCService"]["Override"]["com.apple.WebKit.GPU"]
+                                    ["InactiveHardMemoryLimit"], 1536)
+            self.assertEqual(jp["Version4"]["XPCService"]["Override"]["com.apple.WebKit.Networking"]
+                             ["ActiveSoftMemoryLimit"], 384)
+            self.assertEqual(jp["Version4"]["XPCService"]["Override"]["com.apple.photos.ImageConversionService"]
+                             ["ActiveSoftMemoryLimit"], 512)
             self.assertIn("com.apple.InputUI", jp["Version4"]["Daemon"]["Override"])
 
             # P2 (Gate A): both paths derive the angel set from the same helper.

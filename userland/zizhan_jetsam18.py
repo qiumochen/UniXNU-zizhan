@@ -35,16 +35,27 @@ LIMIT_KEYS = (
 ANGEL_POLICY_KEYS = LIMIT_KEYS + ('ThreadLimit', 'EnablePressuredExit', 'LogicalWritesLimit', 'JetsamPriority')
 
 # (category, label) -> override. Values in MB, as the stock file.
+# DU-52: sized for 10 GB managed RAM (U-04 Tier 1/2) + 5 heavy Safari tabs + Photos/Camera.
 RENDER_OVERRIDES = {
     ('XPCService', 'com.apple.springboard.SBRendererService'): {
         'ActiveSoftMemoryLimit': 768, 'InactiveHardMemoryLimit': 512,
     },
     ('XPCService', 'com.apple.WebKit.GPU'): {
-        'ActiveSoftMemoryLimit': 1024, 'InactiveHardMemoryLimit': 1024, 'JetsamPriority': 90,
+        'ActiveSoftMemoryLimit': 1536, 'InactiveHardMemoryLimit': 1536, 'ActiveHardMemoryLimit': -1,
+        'JetsamPriority': 90,
+    },
+    ('XPCService', 'com.apple.WebKit.Networking'): {
+        'ActiveSoftMemoryLimit': 384, 'InactiveHardMemoryLimit': 256,
     },
     ('Extension', 'com.apple.web-browser-engine.gpu'): {
-        'ActiveSoftMemoryLimit': 1024, 'InactiveHardMemoryLimit': 1024, 'ActiveHardMemoryLimit': -1,
+        'ActiveSoftMemoryLimit': 1536, 'InactiveHardMemoryLimit': 1536, 'ActiveHardMemoryLimit': -1,
         'JetsamPriority': 90,
+    },
+    ('Extension', 'com.apple.web-browser-engine.networking'): {
+        'ActiveSoftMemoryLimit': 384, 'InactiveHardMemoryLimit': 256,
+    },
+    ('XPCService', 'com.apple.photos.ImageConversionService'): {
+        'ActiveSoftMemoryLimit': 512, 'InactiveHardMemoryLimit': 384,
     },
     ('Angel', 'com.apple.MediaRemoteUI'): {
         'ActiveSoftMemoryLimit': 300, 'InactiveSoftMemoryLimit': 300,

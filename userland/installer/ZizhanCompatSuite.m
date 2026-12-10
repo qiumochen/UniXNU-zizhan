@@ -24,6 +24,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreLocation/CoreLocation.h>
+#import <UserNotifications/UserNotifications.h>
 #include <math.h>
 #include <sqlite3.h>
 #include <stdio.h>
@@ -154,7 +155,7 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             (int)catOk, (int)modeOk, avas.mode, (int)portOk, (int)active, (long)actErr.code, (int)started, retried];
 }
 
-@interface ZizhanCompatController : UIViewController <AVCapturePhotoCaptureDelegate, AVCaptureMetadataOutputObjectsDelegate, WKNavigationDelegate>
+@interface ZizhanCompatController : UIViewController <AVCapturePhotoCaptureDelegate, AVCaptureMetadataOutputObjectsDelegate, WKNavigationDelegate, UNUserNotificationCenterDelegate>
 @property (nonatomic, strong) UILabel *headerLabel;
 @property (nonatomic, strong) UIButton *rerunBtn;
 @property (nonatomic, strong) UITextView *logView;
@@ -592,6 +593,60 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
         }
         return;
     }
+    if ([host isEqualToString:@"notify"]) {
+        /* DU-09: Silent UNUserNotificationCenter local notification + UIPasteboard CJK/Emoji check. */
+        NSString *sample = @"Zizhan 日用剪贴板校验 ✅ 2026-12-10";
+        UIPasteboard.generalPasteboard.string = sample;
+        NSString *readback = UIPasteboard.generalPasteboard.string ?: @"";
+        BOOL pbOk = [readback isEqualToString:sample];
+        fprintf(stderr, "ZIZHAN_COMPAT_AUTO: pasteboard_ok=%d len=%lu\n",
+                (int)pbOk, (unsigned long)readback.length);
+        fflush(stderr);
+
+        UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+        center.delegate = self;
+        [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionBadge)
+                              completionHandler:^(BOOL granted, NSError *err) {
+            fprintf(stderr, "ZIZHAN_COMPAT_AUTO: notify_auth granted=%d err=%s\n",
+                    (int)granted, err ? err.localizedDescription.UTF8String : "none");
+            fflush(stderr);
+            UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+            content.title = @"Zizhan 日用通知验证";
+            content.body = @"简体中文与 Emoji 本地通知横幅正常 ✅";
+            content.sound = nil; /* Strict unattended silence */
+            UNTimeIntervalNotificationTrigger *trig =
+                [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:1.0 repeats:NO];
+            UNNotificationRequest *req =
+                [UNNotificationRequest requestWithIdentifier:@"zizhan.du09.notify"
+                                                     content:content
+                                                     trigger:trig];
+            [center addNotificationRequest:req withCompletionHandler:^(NSError *addErr) {
+                fprintf(stderr, "ZIZHAN_COMPAT_AUTO: notify_added err=%s\n",
+                        addErr ? addErr.localizedDescription.UTF8String : "none");
+                fflush(stderr);
+            }];
+        }];
+        return;
+    }
+    if ([host isEqualToString:@"share"]) {
+        /* DU-08: Present UIActivityViewController sharing a local UTF-8 file + CJK text. */
+        NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *sharePath = [docDir stringByAppendingPathComponent:@"zizhan-share-test.txt"];
+        NSString *body = @"Zizhan iPadOS 18 本地文件与分享表单验证 ✅\n";
+        [body writeToFile:sharePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSURL *fileURL = [NSURL fileURLWithPath:sharePath];
+        UIActivityViewController *avc =
+            [[UIActivityViewController alloc] initWithActivityItems:@[body, fileURL]
+                                              applicationActivities:nil];
+        avc.popoverPresentationController.sourceView = self.view;
+        avc.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX(self.view.bounds), 140.0, 1.0, 1.0);
+        [self presentViewController:avc animated:YES completion:^{
+            fprintf(stderr, "ZIZHAN_COMPAT_AUTO: share_presented=1 file=%s\n", sharePath.UTF8String);
+            fflush(stderr);
+        }];
+        return;
+    }
     if ([host isEqualToString:@"camera"]) {
         if ([path containsString:@"sweep"]) {
             [self runAutoCameraSweep];
@@ -618,6 +673,17 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             fflush(stderr);
         }
     }
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    (void)center;
+    fprintf(stderr, "ZIZHAN_COMPAT_AUTO: notify_will_present id=%s title=%s\n",
+            notification.request.identifier.UTF8String ?: "",
+            notification.request.content.title.UTF8String ?: "");
+    fflush(stderr);
+    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
 }
 
 - (void)onTapRerun {

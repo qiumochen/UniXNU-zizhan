@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host unit tests for DU-44 (`zctl.py health` one-click klog-doctor + crash-triage report)."""
+from __future__ import annotations
+
+import http.server
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+REPO = Path(__file__).resolve().parents[3]
+ZCTL_PATH = REPO / "tools/zizhan/mac/zctl.py"
+
+
+def _load_zctl():
+    spec = importlib.util.spec_from_file_location("zctl_under_test", ZCTL_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _MockDebugdHandler(http.server.BaseHTTPRequestHandler):
+    klog_payload = (
+        b"[    1.000] PongWifi: runtime ip=10.0.0.2\n"
+        b"[   12.345] *** Terminating app due to uncaught exception 'NSInvalidArgumentException', "
+        b"reason: '-[__NSSetM addObject:]: object cannot be nil'\n"
+        b"[   12.346] *** First throw call stack:\n"
+        b"[   12.347] (0x19e2c9be8 0x19ba51d44)\n"
+        b"[   12.348] Process DemoApp [1234] crashed with SIGABRT\n"
+    )
+    status_payload = {
+        "ok": True,
+        "uptime_ms": 120000,
+        "klog_total_bytes": len(klog_payload),
+        "pmsg_bytes": 0,
+        "autoreset_rem_s": 300,
+        "autoreset_pings": 5,
+        "lid_closed": 0,
+        "hall_override": -1,
+        "outer_active_view": 0,
+        "inner_display_pwr": 1,
+        "zc_flipped_tag": 420,
+        "batt_soc_pct": 92,
+        "batt_mv": 4210,
+        "batt_ma": 0,
+        "batt_charging": 1,
+        "cpu_thermal_lvl": 0,
+        "gpu_thermal_lvl": 0,
+        "hot_ui_state": 0,
+        "hot_ui_rollbacks": 0,
+        "hot_ui_sb_execs": 0,
+        "inner_w": 2160,
+        "inner_h": 1916,
+        "outer_w": 1080,
+        "outer_h": 2520,
+        "user_present": False,
+    }
+
+    def log_message(self, format: str, *args) -> None:
+        return
+
+    def do_GET(self) -> None:
+        if self.path.startswith("/api/status"):
+            raw = json.dumps(self.status_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if self.path.startswith("/api/klog"):
+            raw = self.klog_payload
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("X-Zizhan-Next-Seq", str(len(raw)))
+            self.send_header("X-Zizhan-Total-Seq", str(len(raw)))
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        raw = b'{"ok":true}\n'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class TestZctlHealth(unittest.TestCase):
+    def test_health_cli_mock_server_and_save_dir(self) -> None:
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockDebugdHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                save_dir = Path(td) / "out"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ZCTL_PATH),
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--no-keepalive",
+                        "health",
+                        "--json",
+                        "--save-dir",
+                        str(save_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=20,
+                )
+                rep = json.loads(proc.stdout)
+                self.assertEqual(rep["schema"], "zizhan-health-v1")
+                self.assertEqual(rep["status"]["zc_flipped_tag"], 420)
+                self.assertEqual(rep["klog_bytes"], len(_MockDebugdHandler.klog_payload))
+                self.assertTrue((save_dir / "status.json").is_file())
+                self.assertTrue((save_dir / "klog.txt").is_file())
+                self.assertTrue((save_dir / "health.json").is_file())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_format_health_human(self) -> None:
+        zctl = _load_zctl()
+        rep = {
+            "schema": "zizhan-health-v1",
+            "verdict": "PASS",
+            "status": _MockDebugdHandler.status_payload,
+            "klog_bytes": 1234,
+            "crash_count": 1,
+            "crashes": [
+                {
+                    "process": "DemoApp",
+                    "signal": "SIGABRT",
+                    "category": "objc_exception",
+                    "summary": "nil object",
+                    "top_frame": "-[Demo crash]",
+                }
+            ],
+        }
+        text = zctl.format_health_human(rep)
+        self.assertIn("verdict=PASS", text)
+        self.assertIn("DemoApp", text)
+        self.assertIn("-[Demo crash]", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

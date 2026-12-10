@@ -34,9 +34,48 @@ typedef struct {
     float    awb_b;       /* blue gain (e.g. 1.65) */
     float    dgain;       /* exposure white-point digital gain */
     float    lsc_k;       /* radial corner lift (e.g. 0.28 for 0.6x, 0.19 for 1x/front) */
-    float    sharp_k;     /* luminance unsharp weight (0.0 at high ISO .. 0.30 at low ISO) */
+    float    sharp_k;     /* luminance unsharp weight (0.0 at high ISO .. 0.3125 at low ISO) */
     float    ccm[9];      /* row-major 3x3 sRGB CCM (each row sums to 1.0) */
+    float    chroma_blend;/* Pass-2 3x3 YCbCr chroma denoise blend [0.50 .. 0.94] */
+    float    luma_coring; /* Pass-1 F-05 chroma-neutral luminance coring floor (0..0.02) */
 } ZizhanCamMetalIspParams;
+
+/* Compute ISO-adaptive Metal SoftISP v2 post-processing weights matching CPU SoftISP v2:
+ *  - chroma_blend in [0.50 .. 0.9375]: heavy 3x3 Cb/Cr speckle suppression at high ISO
+ *  - sharp_k in {0.3125 (<2x), 0.1875 (<4x), 0.0 (>=4x)}: Y-only unsharp mask at low/mid ISO
+ *  - luma_coring in [0.0 .. 0.0156]: F-05 chroma-neutral dark noise floor above 2x gain */
+static inline void zizhan_cam_metal_isp_fill_iso_params(
+    uint32_t analog_gain_q8, float *out_chroma_blend, float *out_sharp_k, float *out_luma_coring)
+{
+    const uint32_t gain = (analog_gain_q8 >= 256u) ? analog_gain_q8 : 256u;
+    uint32_t c_blend_q8 = 128u + ((gain - 256u) * 112u) / 2048u;
+    if (c_blend_q8 > 240u) {
+        c_blend_q8 = 240u;
+    }
+    float sharp_k = 0.0f;
+    if (gain < 512u) {
+        sharp_k = 5.0f / 16.0f;
+    } else if (gain < 1024u) {
+        sharp_k = 3.0f / 16.0f;
+    }
+    float coring = 0.0f;
+    if (gain > 512u) {
+        float excess = (float)(gain - 512u) / 3584.0f;
+        if (excess > 1.0f) {
+            excess = 1.0f;
+        }
+        coring = excess * (16.0f / 1023.0f);
+    }
+    if (out_chroma_blend) {
+        *out_chroma_blend = (float)c_blend_q8 / 256.0f;
+    }
+    if (out_sharp_k) {
+        *out_sharp_k = sharp_k;
+    }
+    if (out_luma_coring) {
+        *out_luma_coring = coring;
+    }
+}
 
 static const char kZizhanCamMetalIspMsl[] =
     "#include <metal_stdlib>\n"
@@ -58,6 +97,8 @@ static const char kZizhanCamMetalIspMsl[] =
     "    float lsc_k;\n"
     "    float sharp_k;\n"
     "    float ccm[9];\n"
+    "    float chroma_blend;\n"
+    "    float luma_coring;\n"
     "};\n"
     "\n"
     "inline float raw10_at(device const uchar *raw, constant ZizhanIspParams &p, int x, int y) {\n"
@@ -154,13 +195,66 @@ static const char kZizhanCamMetalIspMsl[] =
     "    float r2 = clamp(dot(uv, uv) * 0.5f, 0.0f, 1.0f);\n"
     "    rgb *= (1.0f + p.lsc_k * r2);\n"
     "\n"
-    "    /* AWB + Factory dual-CT 3x3 CCM */\n"
+    "    /* AWB + F-05 chroma-neutral luminance coring + deep-shadow chroma suppression */\n"
     "    rgb *= float3(p.awb_r, 1.0f, p.awb_b);\n"
+    "    if (p.luma_coring > 0.0f) {\n"
+    "        float y = (rgb.x + 2.0f * rgb.y + rgb.z) * 0.25f;\n"
+    "        if (y <= p.luma_coring) {\n"
+    "            rgb = float3(0.0f);\n"
+    "        } else {\n"
+    "            rgb *= (y - p.luma_coring) / y;\n"
+    "        }\n"
+    "    }\n"
+    "    const float sh_th = 6.0f / 1023.0f;\n"
+    "    if (rgb.y < sh_th) {\n"
+    "        float k = clamp(rgb.y / sh_th, 0.0f, 1.0f);\n"
+    "        rgb.x = rgb.y + (rgb.x - rgb.y) * k;\n"
+    "        rgb.z = rgb.y + (rgb.z - rgb.y) * k;\n"
+    "    }\n"
+    "    /* Factory dual-CT 3x3 CCM */\n"
     "    float3 ccm_rgb;\n"
     "    ccm_rgb.x = p.ccm[0] * rgb.x + p.ccm[1] * rgb.y + p.ccm[2] * rgb.z;\n"
     "    ccm_rgb.y = p.ccm[3] * rgb.x + p.ccm[4] * rgb.y + p.ccm[5] * rgb.z;\n"
     "    ccm_rgb.z = p.ccm[6] * rgb.x + p.ccm[7] * rgb.y + p.ccm[8] * rgb.z;\n"
     "    float3 out_rgb = srgb_oetf(ccm_rgb * p.dgain);\n"
+    "    outTex.write(half4(half(out_rgb.x), half(out_rgb.y), half(out_rgb.z), half(1.0h)), gid);\n"
+    "}\n"
+    "\n"
+    "/* Pass 2 (DU-34): GPU YCbCr 3x3 chroma-only denoiser + ISO-gated luminance unsharp mask.\n"
+    " * Mirrors CPU SoftISP v2 (zizhan_cam_postprocess_bgra) in one fast texture pass on Adreno 730. */\n"
+    "kernel void zizhan_postprocess_ycbcr_metal(\n"
+    "    texture2d<half, access::read>  inTex  [[texture(0)]],\n"
+    "    texture2d<half, access::write> outTex [[texture(1)]],\n"
+    "    constant ZizhanIspParams &p           [[buffer(0)]],\n"
+    "    uint2 gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (gid.x >= p.dst_w || gid.y >= p.dst_h) { return; }\n"
+    "    int w = int(p.dst_w);\n"
+    "    int h = int(p.dst_h);\n"
+    "    int cx = int(gid.x);\n"
+    "    int cy = int(gid.y);\n"
+    "    float3 c = float3(inTex.read(gid).rgb);\n"
+    "    float3 sum = float3(0.0f);\n"
+    "    for (int dy = -1; dy <= 1; ++dy) {\n"
+    "        int ny = clamp(cy + dy, 0, h - 1);\n"
+    "        for (int dx = -1; dx <= 1; ++dx) {\n"
+    "            int nx = clamp(cx + dx, 0, w - 1);\n"
+    "            sum += float3(inTex.read(uint2(uint(nx), uint(ny))).rgb);\n"
+    "        }\n"
+    "    }\n"
+    "    float3 m = sum * (1.0f / 9.0f);\n"
+    "    float y_cur = (c.x + 2.0f * c.y + c.z) * 0.25f;\n"
+    "    float y_avg = (m.x + 2.0f * m.y + m.z) * 0.25f;\n"
+    "    float y_out = y_cur;\n"
+    "    if (p.sharp_k > 0.0f) {\n"
+    "        float detail = clamp(y_cur - y_avg, -(24.0f / 255.0f), (24.0f / 255.0f));\n"
+    "        y_out = clamp(y_cur + detail * p.sharp_k, 0.0f, 1.0f);\n"
+    "    }\n"
+    "    float cb = clamp(p.chroma_blend, 0.0f, 0.95f);\n"
+    "    float3 chroma_cur = c - float3(y_cur);\n"
+    "    float3 chroma_avg = m - float3(y_avg);\n"
+    "    float3 chroma_out = mix(chroma_cur, chroma_avg, cb);\n"
+    "    float3 out_rgb = clamp(float3(y_out) + chroma_out, 0.0f, 1.0f);\n"
     "    outTex.write(half4(half(out_rgb.x), half(out_rgb.y), half(out_rgb.z), half(1.0h)), gid);\n"
     "}\n";
 

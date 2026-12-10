@@ -28,6 +28,7 @@ from pathlib import Path
 import plistlib
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -736,6 +737,77 @@ def analyze_png_screenshot(data: bytes) -> dict[str, Any]:
     }
 
 
+def parse_arp_oui_candidates(arp_text: str, oui_prefixes: Sequence[str] = ("0:3:7f:", "00:03:7f:")) -> list[str]:
+    """Extract RFC1918 IPv4 candidates matching Qualcomm ath11k OUI, sorted newest-DHCP-first."""
+    found: set[str] = set()
+    for line in arp_text.splitlines():
+        low = line.lower()
+        if not any(p in low for p in oui_prefixes):
+            continue
+        m = re.search(r"\((\d{1,3}(?:\.\d{1,3}){3})\)", line)
+        if m and PRIVATE_IPV4_RE.fullmatch(m.group(1)):
+            found.add(m.group(1))
+    return sorted(found, key=lambda ip: tuple(int(x) for x in ip.split(".")), reverse=True)
+
+
+def discover_debugd_host(token: str, debugd_port: int = 8089, arp_text: str | None = None) -> str:
+    """Fast `<1 s` LAN discovery via local ARP cache OUI `0:3:7f` -> `/api/status` probe."""
+    if arp_text is None:
+        try:
+            arp_text = subprocess.check_output(["arp", "-an"], text=True, timeout=3.0)
+        except (OSError, subprocess.SubprocessError):
+            arp_text = ""
+    for ip in parse_arp_oui_candidates(arp_text):
+        rpc = LiveDeviceRpc(ip, 8088, debugd_port, token, timeout=1.5)
+        try:
+            st, _, raw = rpc.debugd_req("GET", "/api/status")
+            if st == 200 and b"uptime_ms" in raw:
+                return ip
+        except Exception:
+            continue
+    return ""
+
+
+def _run_ui_steps(
+    rpc: LiveDeviceRpc,
+    steps: Sequence[dict[str, Any]],
+    app_run_dir: Path,
+) -> tuple[int, int]:
+    """Execute scripted UI interaction steps (`tap`, `swipe`, `key`, `sleep`, `shot`)."""
+    executed = 0
+    ok_count = 0
+    for idx, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            continue
+        op = str(step.get("op") or "").strip().lower()
+        executed += 1
+        if op == "sleep":
+            dur = max(0.0, min(float(step.get("seconds", 0.5)), 30.0))
+            time.sleep(dur)
+            ok_count += 1
+        elif op in ("tap", "swipe", "key"):
+            params: dict[str, Any] = {"op": op}
+            for k in ("panel", "x", "y", "x0", "y0", "x1", "y1", "ms", "steps", "name", "repeat_after_ms"):
+                if k in step and step[k] is not None:
+                    params[k] = step[k]
+            code, _, _ = rpc.debugd_req("POST", "/api/input", params)
+            if code == 200:
+                ok_count += 1
+            after_s = max(0.0, min(float(step.get("wait_s", 0.0)), 15.0))
+            if after_s > 0.0:
+                time.sleep(after_s)
+        elif op == "shot":
+            label = re.sub(r"[^A-Za-z0-9._-]+", "-", str(step.get("label") or f"step-{idx:02d}")).strip("-")
+            panel = str(step.get("panel") or "inner")
+            code, _, raw = rpc.debugd_req(
+                "GET", "/api/screenshot", {"panel": panel, "scale": 2, "format": "png", "quality": 85}
+            )
+            if code == 200 and raw:
+                (app_run_dir / f"ui-{idx:02d}-{label}.png").write_bytes(raw)
+                ok_count += 1
+    return executed, ok_count
+
+
 class LiveDeviceRpc:
     """Thin wrapper over `:8088` (`ZizhanInstaller` v2) and `:8089` (`zizhand`)."""
 
@@ -864,6 +936,7 @@ def execute_single_ipa(
     git_sha: str = "unknown",
     os_trial: str = "unknown",
     boot_flags: str = "default",
+    ui_steps: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run full 4-stage pipeline (Preflight -> Stage/Launch -> Attribution -> Artifacts) for one `.ipa`."""
     assert_outside_repo(work_dir, "work-dir")
@@ -1046,6 +1119,17 @@ def execute_single_ipa(
             break
         time.sleep(min(poll_interval, max(0.02, survive_seconds - elapsed)))
 
+    # Optional scripted multi-step UI interaction before final screenshot & triage
+    ui_steps_executed = 0
+    ui_steps_ok = 0
+    if not crashed_early and ui_steps:
+        ui_steps_executed, ui_steps_ok = _run_ui_steps(rpc, ui_steps, app_run_dir)
+        k_code, k_hdrs, k_chunk = rpc.debugd_req("GET", "/api/klog", {"zone": 0, "since": launch_cursor, "max": 65536})
+        if k_code == 200 and k_chunk:
+            win_logs.extend(k_chunk)
+            if crash_marker_re.search(win_logs.decode("latin-1", errors="replace")):
+                crashed_early = True
+
     win_text = win_logs.decode("latin-1", errors="replace")
     (app_run_dir / "window-klog.txt").write_text(scrub_text(win_text, src, [token]), encoding="utf-8")
 
@@ -1128,6 +1212,8 @@ def execute_single_ipa(
         "content_rows": png_stats.get("content_rows", 0),
         "sampled_on_hang": sampled_on_hang,
         "crash_top_symbol": crash_top_symbol,
+        "ui_steps_executed": ui_steps_executed,
+        "ui_steps_ok": ui_steps_ok,
     }
     _save_run_result(app_run_dir, res, src, token)
     return res
@@ -1330,6 +1416,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--git-sha", default="unknown", help="Kernel/repo Git SHA tag for matrix history")
     sp_run.add_argument("--os-trial", default="unknown", help="OS image tag for matrix history")
     sp_run.add_argument("--boot-flags", default="default", help="Boot arguments tag for matrix history")
+    sp_run.add_argument("--ui-steps", default="", help="Optional JSON file of scripted UI steps (tap/swipe/key/sleep/shot)")
     sp_run.add_argument("--quiet", action="store_true")
 
     # 3. matrix
@@ -1370,13 +1457,24 @@ def main(argv: list[str] | None = None) -> int:
             if tf.is_file():
                 tok = tf.read_text(encoding="utf-8", errors="ignore").strip()
         dsc_p = Path(args.dsc_dir) if args.dsc_dir else None
+        ui_steps_list: list[dict[str, Any]] = []
+        if args.ui_steps:
+            loaded_steps = json.loads(Path(args.ui_steps).read_text(encoding="utf-8"))
+            if not isinstance(loaded_steps, list):
+                raise SystemExit("--ui-steps JSON must be a list of step objects")
+            ui_steps_list = loaded_steps
+        resolved_host = args.host.strip()
+        if resolved_host.lower() == "auto" and not args.dry_run:
+            resolved_host = discover_debugd_host(tok, debugd_port=args.debugd_port)
+            if not resolved_host:
+                raise SystemExit("Unable to auto-discover phone debugd host via ARP OUI 0:3:7f")
         results: list[dict[str, Any]] = []
         for p in ipas:
             r = execute_single_ipa(
                 ipa_path=p,
                 work_dir=work_dir,
                 src=src,
-                host=args.host.strip(),
+                host=resolved_host,
                 installer_port=args.installer_port,
                 debugd_port=args.debugd_port,
                 token=tok,
@@ -1391,6 +1489,7 @@ def main(argv: list[str] | None = None) -> int:
                 git_sha=args.git_sha,
                 os_trial=args.os_trial,
                 boot_flags=args.boot_flags,
+                ui_steps=ui_steps_list,
             )
             results.append(r)
 

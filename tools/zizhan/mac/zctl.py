@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import importlib.util
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -25,10 +27,38 @@ REPO = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO.parent)))
 
 
+def _discover_arp_oui_rfc1918() -> list[str]:
+    try:
+        out = subprocess.check_output(["arp", "-an"], text=True, timeout=3)
+    except Exception:
+        return []
+    cands: list[str] = []
+    for line in out.splitlines():
+        low = line.lower()
+        if "0:3:7f:" not in low and "00:03:7f:" not in low:
+            continue
+        m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)", line)
+        if not m:
+            continue
+        ip = m.group(1)
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
+        if addr.is_private and not addr.is_link_local and not addr.is_loopback:
+            if ip not in cands:
+                cands.append(ip)
+    cands.sort(key=lambda s: [int(x) for x in s.split(".")], reverse=True)
+    return cands
+
+
 def discover_host(src: Path) -> str:
     env_host = os.environ.get("ZIZHAN_HOST", "").strip()
     if env_host:
         return env_host
+    arp_cands = _discover_arp_oui_rfc1918()
+    if arp_cands:
+        return arp_cands[0]
     cache_file = src / "work/.zizhan-dbg-host"
     if cache_file.is_file():
         cached = cache_file.read_text(errors="ignore").strip()
@@ -215,6 +245,103 @@ def compile_local_ui_dylib(src: Path) -> Path:
     subprocess.run(cmd, check=True, timeout=120)
     subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", str(dst)], check=True, timeout=30)
     return dst
+
+
+def _load_sibling_module(script_name: str):
+    path = Path(__file__).resolve().parent / script_name
+    spec = importlib.util.spec_from_file_location(script_name.replace("-", "_").replace(".py", ""), path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def fetch_klog_bytes(cli: ZizhanClient, tail_bytes: int = 2 * 1024 * 1024) -> bytes:
+    st = cli.json_req("GET", "/api/status")
+    total = int(st.get("klog_total_bytes", 0))
+    since = max(0, total - tail_bytes) if tail_bytes > 0 and total > tail_bytes else 0
+    chunks: list[bytes] = []
+    got = 0
+    for _ in range(256):
+        _, hdrs, raw = cli.request("GET", "/api/klog", {"since": since, "zone": 0, "max": 65536})
+        if raw:
+            chunks.append(raw)
+            got += len(raw)
+        next_seq = int(hdrs.get("x-zizhan-next-seq", str(since + len(raw))))
+        total_seq = int(hdrs.get("x-zizhan-total-seq", str(next_seq)))
+        if next_seq <= since or next_seq >= total_seq or (tail_bytes > 0 and got >= tail_bytes):
+            break
+        since = next_seq
+    return b"".join(chunks)
+
+
+def build_health_report(status: dict[str, object], klog_bytes: bytes, label: str = "live-health") -> dict[str, object]:
+    doctor_mod = _load_sibling_module("zizhan-klog-doctor.py")
+    triage_mod = _load_sibling_module("zizhan-crash-triage.py")
+    doc = doctor_mod.analyze_klog(klog_bytes, label=label)
+    klog_text = klog_bytes.decode("latin-1", errors="replace")
+    raw_crashes = triage_mod.parse_log_crashes(klog_text, source_name=label)
+    sym = triage_mod.AdaptiveSymbolizer(None)
+    triage = triage_mod.triage_records(raw_crashes, sym)
+    cards = triage.get("cards", [])
+    redlines = doc.get("redlines", {})
+    verdict = str(doc.get("verdict", "UNKNOWN"))
+    return {
+        "schema": "zizhan-health-v1",
+        "verdict": verdict,
+        "status": status,
+        "klog_bytes": len(klog_bytes),
+        "doctor_verdict": verdict,
+        "redlines": redlines,
+        "crash_count": len(cards),
+        "crashes": [
+            {
+                "process": c.get("process"),
+                "signal": c.get("signal"),
+                "category": c.get("category"),
+                "summary": c.get("summary"),
+                "top_frame": (c.get("frames") or [{}])[0].get("symbol") if c.get("frames") else None,
+            }
+            for c in cards[:16]
+        ],
+    }
+
+
+def format_health_human(rep: dict[str, object]) -> str:
+    st = rep.get("status") if isinstance(rep.get("status"), dict) else {}
+    lines = [
+        f"=== Zizhan Health Report (verdict={rep.get('verdict')}) ===",
+        format_status_human(st),
+        f"Klog bytes:    {rep.get('klog_bytes')} B",
+        f"Crashes:       {rep.get('crash_count')}",
+    ]
+    crashes = rep.get("crashes") if isinstance(rep.get("crashes"), list) else []
+    for c in crashes:
+        lines.append(
+            f"  - [{c.get('category')}] {c.get('process')} ({c.get('signal')}): "
+            f"{c.get('top_frame') or c.get('summary') or '?'}"
+        )
+    return "\n".join(lines)
+
+
+def cmd_health(cli: ZizhanClient, args: argparse.Namespace) -> int:
+    cli.maybe_keepalive(not args.no_keepalive)
+    st = cli.json_req("GET", "/api/status")
+    klog_bytes = fetch_klog_bytes(cli, tail_bytes=args.tail_bytes)
+    rep = build_health_report(st, klog_bytes, label=args.label)
+    if args.save_dir:
+        out_dir = Path(args.save_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "status.json").write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "klog.txt").write_bytes(klog_bytes)
+        (out_dir / "health.json").write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+    else:
+        print(format_health_human(rep))
+    return 0
 
 
 def cmd_status(cli: ZizhanClient, args: argparse.Namespace) -> int:
@@ -459,6 +586,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_web = sub.add_parser("web", help="Print or open the single-page Web Remote Console")
     sp_web.add_argument("--no-open", action="store_true", help="Only print URL without opening browser")
 
+    sp_hl = sub.add_parser("health", help="Grab live status+klog and run klog-doctor + crash-triage report")
+    sp_hl.add_argument("--json", action="store_true", help="Print machine-readable JSON report")
+    sp_hl.add_argument("--save-dir", default=None, help="Directory to save status.json, klog.txt, health.json")
+    sp_hl.add_argument("--tail-bytes", type=int, default=2 * 1024 * 1024, help="Max tail klog bytes (0 = full)")
+    sp_hl.add_argument("--label", default="live-health", help="Report label")
+
     return p
 
 
@@ -473,6 +606,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "status":
         return cmd_status(cli, args)
+    if args.cmd == "health":
+        return cmd_health(cli, args)
     if args.cmd == "log":
         return cmd_log(cli, args)
     if args.cmd == "shot":

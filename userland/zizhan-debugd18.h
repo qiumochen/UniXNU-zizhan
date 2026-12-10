@@ -995,6 +995,27 @@ static bool zdbg_is_public_static_get(const char *method, const char *path) {
            strcmp(path, "/favicon.ico") == 0;
 }
 
+typedef struct {
+    ZizhanDbgCtlReq req;
+    uint32_t delay_ms;
+} ZdbgDelayedInput;
+
+static void *zdbg_delayed_input_thread(void *arg) {
+    ZdbgDelayedInput *di = (ZdbgDelayedInput *)arg;
+    if (di) {
+        uint32_t ms = di->delay_ms;
+        if (ms > 15000u) {
+            ms = 15000u;
+        }
+        usleep((useconds_t)ms * 1000u);
+        ZizhanDbgStatusResp st2;
+        memset(&st2, 0, sizeof(st2));
+        (void)zdbg_backend_ctl(&di->req, &st2);
+        free(di);
+    }
+    return NULL;
+}
+
 static void zdbg_handle_http(int fd, const char *method, const char *path,
                              const char *query, const char *hdrs,
                              const uint8_t *body, size_t body_len) {
@@ -1236,6 +1257,20 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"input_failed\",\"errno\":%d}\n", rc);
             zdbg_send_json(fd, (rc == EAGAIN || rc == EBUSY) ? 409 : 500, "Error", j);
             return;
+        }
+        int64_t repeat_ms = zdbg_query_i64(query, "repeat_after_ms", 0);
+        if (repeat_ms >= 500 && repeat_ms <= 15000) {
+            ZdbgDelayedInput *di = (ZdbgDelayedInput *)malloc(sizeof(*di));
+            if (di) {
+                di->req = creq;
+                di->delay_ms = (uint32_t)repeat_ms;
+                pthread_t dt;
+                if (pthread_create(&dt, NULL, zdbg_delayed_input_thread, di) == 0) {
+                    pthread_detach(dt);
+                } else {
+                    free(di);
+                }
+            }
         }
         char json[1024];
         zdbg_format_status_json(&st, json, sizeof(json));

@@ -1730,18 +1730,215 @@ static bool photos_context_entry(const struct mach_header *header,intptr_t slide
     return true;
 }
 
+typedef float __attribute__((ext_vector_type(4))) zizhan_float4;
+typedef id (*PhotosCreateTexFn)(id,SEL,CGImageRef,zizhan_float4,float,uint64_t,id *);
+typedef const void *(*PhotosMtlLimitsFn)(id,SEL);
+static PhotosCreateTexFn photos_metal_create_tex_original;
+static PhotosMtlLimitsFn photos_mtl_limits_original;
+static bool photos_metal_tex_guard_installed;
+static bool photos_mtl_limits_guard_installed;
+static bool photos_mtl_limits_patched_logged;
+static bool nb_render_encoder_depth_clip_patched;
+static unsigned photos_metal_tex_fallback_reports;
+
+static void nb_render_encoder_set_depth_clip_mode_noop(id self,SEL _cmd,uint64_t mode)
+{
+    (void)self;
+    (void)_cmd;
+    (void)mode;
+}
+
+static void nb_render_encoder_patch_if_needed(void)
+{
+    if(nb_render_encoder_depth_clip_patched) {
+        return;
+    }
+    Class cls=objc_lookUpClass("NBRenderEncoder");
+    if(!cls) {
+        return;
+    }
+    SEL sel=sel_registerName("setDepthClipMode:");
+    if(!class_respondsToSelector(cls,sel)) {
+        if(class_addMethod(cls,sel,(IMP)nb_render_encoder_set_depth_clip_mode_noop,"v24@0:8Q16")) {
+            fprintf(stderr,"Pong UI18: NBRenderEncoder setDepthClipMode: no-op stub installed\n");
+        }
+    }
+    nb_render_encoder_depth_clip_patched=true;
+}
+
+static void nb_render_encoder_image(const struct mach_header *header,intptr_t slide)
+{
+    (void)header;
+    (void)slide;
+    nb_render_encoder_patch_if_needed();
+}
+
+static const void *photos_mtl_device_limits(id self,SEL _cmd)
+{
+    static uint8_t patched_limits[512] __attribute__((aligned(16)));
+    const void *lim=photos_mtl_limits_original?photos_mtl_limits_original(self,_cmd):NULL;
+    if(lim) {
+        /* Tungsten _PXGMaxTextureSize reads 2D max texture width/height uint32_t pair at
+         * offsets +0x84/+0x88 of -[MTLDevice limits]. Turnip NBDevice leaves them 0, causing
+         * PXCreateContext(0x0) and PXGMetalTextureConverter nil failures. Copy into writable
+         * static storage so we never mutate read-only __DATA_CONST segments. */
+        uint32_t w2d=0u,h2d=0u;
+        memcpy(&w2d,(const uint8_t *)lim+0x84u,sizeof(w2d));
+        memcpy(&h2d,(const uint8_t *)lim+0x88u,sizeof(h2d));
+        if(w2d==0u || h2d==0u) {
+            memcpy(patched_limits,lim,sizeof(patched_limits));
+            w2d=16384u;
+            h2d=16384u;
+            memcpy(patched_limits+0x84u,&w2d,sizeof(w2d));
+            memcpy(patched_limits+0x88u,&h2d,sizeof(h2d));
+            if(!photos_mtl_limits_patched_logged) {
+                photos_mtl_limits_patched_logged=true;
+                fprintf(stderr,"Pong UI18: NBDevice limits maxTex2D patched 0x0 -> 16384x16384\n");
+            }
+            return patched_limits;
+        }
+    }
+    return lim;
+}
+
+static BOOL photos_metal_has_extended_color_target(id self,SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return NO;
+}
+
+static CGImageRef photos_make_srgb_bgra8_cgimage(CGImageRef src)
+{
+    size_t w=src?CGImageGetWidth(src):0;
+    size_t h=src?CGImageGetHeight(src):0;
+    if(w==0 || h==0) {
+        w=1;
+        h=1;
+        src=NULL;
+    }
+    if(w>4096) {
+        w=4096;
+    }
+    if(h>4096) {
+        h=4096;
+    }
+    CGColorSpaceRef cs=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if(!cs) {
+        cs=CGColorSpaceCreateDeviceRGB();
+    }
+    if(!cs) {
+        return NULL;
+    }
+    CGContextRef ctx=CGBitmapContextCreate(NULL,w,h,8,0,cs,
+        (uint32_t)kCGImageAlphaPremultipliedFirst | (uint32_t)kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if(!ctx) {
+        return NULL;
+    }
+    if(src) {
+        CGContextDrawImage(ctx,CGRectMake(0.0,0.0,(CGFloat)w,(CGFloat)h),src);
+    }
+    CGImageRef out=CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return out;
+}
+
+static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef image,
+    zizhan_float4 transform,float alpha,uint64_t options,id *error)
+{
+    if(!photos_metal_create_tex_original) {
+        return nil;
+    }
+    id tex=photos_metal_create_tex_original(self,_cmd,image,transform,alpha,options,error);
+    if(tex) {
+        return tex;
+    }
+    if(__atomic_fetch_add(&photos_metal_tex_fallback_reports,1,__ATOMIC_RELAXED)<8) {
+        size_t w=image?CGImageGetWidth(image):0;
+        size_t h=image?CGImageGetHeight(image):0;
+        size_t bpc=image?CGImageGetBitsPerComponent(image):0;
+        uint32_t info=image?(uint32_t)CGImageGetBitmapInfo(image):0;
+        fprintf(stderr,"Pong UI18: Photos PXGMetalTextureConverter nil (%zux%zu bpc=%zu info=0x%x); retry sRGB BGRA8\n",
+            w,h,bpc,info);
+    }
+    CGImageRef norm=photos_make_srgb_bgra8_cgimage(image);
+    if(norm) {
+        if(error) {
+            *error=nil;
+        }
+        tex=photos_metal_create_tex_original(self,_cmd,norm,transform,alpha,options,error);
+        CGImageRelease(norm);
+    }
+    if(!tex && image!=NULL) {
+        CGImageRef tiny=photos_make_srgb_bgra8_cgimage(NULL);
+        if(tiny) {
+            if(error) {
+                *error=nil;
+            }
+            tex=photos_metal_create_tex_original(self,_cmd,tiny,transform,alpha,options,error);
+            CGImageRelease(tiny);
+        }
+    }
+    if(!tex && self) {
+        SEL sTrans=sel_registerName("transparentTexture");
+        if(class_respondsToSelector(object_getClass(self),sTrans)) {
+            tex=((id(*)(id,SEL))objc_msgSend)(self,sTrans);
+        }
+    }
+    return tex;
+}
+
+static void photos_metal_texture_guard_install(void)
+{
+    if(!photos_mtl_limits_guard_installed) {
+        Class mcls=objc_lookUpClass("NBDevice");
+        if(mcls) {
+            Method mLim=class_getInstanceMethod(mcls,sel_registerName("limits"));
+            if(mLim) {
+                photos_mtl_limits_original=(PhotosMtlLimitsFn)method_setImplementation(
+                    mLim,(IMP)photos_mtl_device_limits);
+                photos_mtl_limits_guard_installed=true;
+                fprintf(stderr,"Pong UI18: Photos NBDevice limits maxTex2D guard installed\n");
+            }
+        }
+    }
+    if(photos_metal_tex_guard_installed) {
+        return;
+    }
+    Class cls=objc_getClass("PXGMetalTextureConverter");
+    if(!cls) {
+        return;
+    }
+    Method mExt=class_getInstanceMethod(cls,sel_registerName("hasExtendedColorTarget"));
+    if(mExt) {
+        (void)method_setImplementation(mExt,(IMP)photos_metal_has_extended_color_target);
+    }
+    SEL sCreate=sel_registerName("createTextureFromCGImage:transform:alpha:options:error:");
+    Method mCreate=class_getInstanceMethod(cls,sCreate);
+    if(mCreate) {
+        photos_metal_create_tex_original=(PhotosCreateTexFn)method_setImplementation(
+            mCreate,(IMP)photos_metal_create_texture_from_cgimage);
+        photos_metal_tex_guard_installed=true;
+        fprintf(stderr,"Pong UI18: Photos PXGMetalTextureConverter guard installed (hasExtendedColorTarget=NO + sRGB BGRA8 retry)\n");
+    }
+}
+
 static void photos_context_image(const struct mach_header *header,intptr_t slide)
 {
     static const uint32_t automatic_expected[]={0xd10283ff,0x6d0523e9,0xa9065ff8,0xa90757f6};
     static const uint32_t context_expected[]={0xd10183ff,0x6d0123e9,0xa9025ff8,0xa90357f6};
-    if(!photos_automatic_format_installed)
+    if(!photos_automatic_format_installed) {
         photos_automatic_format_installed=photos_context_entry(header,slide,
             "PXCreateContextWithAutomaticFormat",(IMP)photos_create_context_automatic,
             &photos_automatic_format_original,automatic_expected,"Photos automatic context size");
-    if(!photos_context_installed)
+    }
+    if(!photos_context_installed) {
         photos_context_installed=photos_context_entry(header,slide,
             "PXCreateContext",(IMP)photos_create_context,
             &photos_context_original,context_expected,"Photos context size");
+    }
+    photos_metal_texture_guard_install();
 }
 
 /* 22H374 QuartzCore, UUID FAF7D7EA-18F0-3C2D-816C-AC56D16C40A3.
@@ -5401,6 +5598,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         _dyld_register_func_for_add_image(zizhan_avcapture_image);
         _dyld_register_func_for_add_image(zizhan_stock_camera_image);
         _dyld_register_func_for_add_image(zizhan_app_sandbox_image);
+        _dyld_register_func_for_add_image(nb_render_encoder_image);
         if(boot_option("zizhan_app_diag=1")) {
             app_diag_start(name);
         }

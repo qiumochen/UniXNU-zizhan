@@ -1,6 +1,26 @@
 # 待人工验证清单
 
-## 2026-12-08 晚（全静音 18-App / `pong_vrr=1` / `DAILY-02` / Safari 6x 冷启均已实机闭环，仅余 3 项主观/物理签收 + M3；主验收镜像 `next-fix-1208-attended`）
+## 2026-12-10（最新日用收敛在场验收：`next-fix-1210-attended`，26 槽位 GPU + 5/5 中文 App + `Photos` 渲染修复 + Metal Compute SoftISP + `fix-photos-dbg-v50-64g`）
+
+- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md) 与 [12-10 全日闭环记录](2026-12-10-daily-use-sideload-apps.md)）**：
+  - [x] **侧载与 5/5 第三方中文 App（无人实机已验）**：`fix-photos-dbg-v50-64g`（OS `50877b745fce`，UI `83cb6cf2d156…`，整盘回读 `PASS`）包含 `installd stype=1`（原版脱壳 IPA 免手工重签直装）、流式 4K 重签保留 XML+DER 双 entitlements（修复 `SenPlayer` CloudKit `CKException`）、`thid_should_crash=0`（修复小红书），**`Kumone` / `Bilibili` / `小红书` / `SenPlayer` / `微信` 5/5 冷启渲染与多步 UI 交互通过**。
+  - [x] **Adreno 26 槽位并发扩容（无人实机已验）**：`NativeAdrenoMaxClients` `16 -> 26` + `KindLight` 64 MiB 后台优先档，11+ App 连续切换 **`0` 黑屏、`0` 槽位拒绝 (`0xe00002d5`)、`0` Jetsam**。
+  - [x] **Adreno 730 Metal Compute SoftISP 首通（无人实机已验，默认仍走 CPU 标定 v2）**：预编译 14,084 B `MTLB` AIR 经 `newLibraryWithData:` 在 Adreno 730 连续渲染 420+ 帧（~16–20 fps，6× 提速，内核耗时降 80–150×），三摄+快门+左下角 `54×54` 缩略图全通；因暗室高 ISO 尚缺 GPU 色度降噪，默认保持 CPU SoftISP v2 安全路径（可用 `zizhan_cam_raw10=1` 在场对比）。
+  - [x] **外屏 3 轮折叠 / Safari 5 站点 / 5 轮深睡长稳 / Wi-Fi `<0.8 s` 唤醒重连 / 蓝牙 72/72 IBS / VRR `0` 跳帧 / 温控 `invalid=0` / `0` 伪唤醒 / VPU-05 11 阶段 + 4K 软解回退（无人实机已验）**。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1210-attended/pong-xnu-initial.img`（`2dfbda5f1357…`，GPU 核 `gpu-v9` `a672848d…`，`pong_vrr=1` + `thid_should_crash=0` + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1210-attended/pong-xnu-initial.img" \
+    next-fix-1210-attended 1950
+  ```
+- **仅剩需您在场主观/物理签收项（其余均已无人自动化验真）**：
+  1. **M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与音量键；「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（确认机身底部 `0x42` 清晰出声）→ `X轴清脆震动`。
+  2. **CAM-04 白天实景画质（`PARK-02`）**：白天开灯直接点原版桌面 `Camera.app` 切三摄 + 快门保存并看左下角缩略图与 `Photos` 图库还原度（可选对照 `zizhan_cam_raw10=1` 体验 16–20 fps Metal 取景流畅度）。
+  3. **（可选）GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）、第三方 App 登录态体验（`PARK-06`）与 M3 离电脑启动两步零写入 RAM 预演（`PARK-04`）**。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-metal-isp-v49-64g --activate` 或 `fix-compat-v47-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+
+## 2026-12-08 晚（历史归档，已由上方 `next-fix-1210-attended` 取代）
 
 - **最新状态（见 [12-08 晚专项记录](2026-12-08-appsmoke-vrr-daily02-vpuenc.md) 与 [12-07/12-08 记录](2026-12-07-fix-video-spk-cam-stockcam.md)）**：
   - [x] **外屏合盖/电源键/桌面交互（`OUTER-04` / `OUTER-05`）**：**已于 2026-12-07 在场签收 PASS**（“外屏没什么问题了”）。

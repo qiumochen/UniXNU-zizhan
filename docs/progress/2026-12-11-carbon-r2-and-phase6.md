@@ -53,3 +53,25 @@
 - **`DU-138`（`DONE`）**：在 `tools/zizhan/tests/ipa-install18.py` 新增 `:8088` 批量路由错误码（400/404/500）、系统 Bundle ID 卸载保护与 `idleTimerDisabled=YES` 单测（6/6 PASS）。
 - **`DU-139`（`DONE`）**：刷新公开指南 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](../SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)，`repo-hygiene.py` 3/3 全绿（0 语法错、0 私密泄露、0 断链）。
 - **`DU-125`（预检就绪）**：已下载并过 `zizhan-ipa-compat.py preflight`（`READY_FOR_DEVICE`，零 Flutter）3 款第 6 批纯原生开源 IPA（`JitterbugLite`、`UTM-Remote`、`PojavLauncher`），待下轮实机一并直装渲染。
+
+---
+
+## 四、`live-phase6-mega` 8 项实机批量收口与 `DU-30` Pass 3 最终硬件定界（达 `124/140 DONE + 3 PARKED`）
+
+### 1. `live-phase6-mega`（100% 静音 `dry=1`，`out/carbon-r2-v13b-du08-1211` `3c000aac…` + `fix-carbon-r2-v55-64g`）
+- **核心遥测（`klog` `2,146,414 B`, `SHA-256 33e69dd8cc9abb6d…`）**：`klog-doctor` **`PASS`（`0/12` 红线）**，Wi-Fi DHCP `2,769 ms direct`，`VPU-05 PASS`（`zc_frames=169`, `quarantine=0`），`ZC 4,426` 帧（`live CP 4,831/4,831`, `timeouts=0`），`compat_guards` 精确解析 `photos_mtl_guard_slots=2, photos_mtl_limits_patched=1, photos_zero_ctx_hits=0`。
+- **同轮实机闭环 8 项升级 `DONE`**：
+  - **`DU-08`（`DONE`）**：在 `fix-carbon-r2-v55-64g` 实测点过 Photos 首次引导蓝色「继续」按钮 `(1731, 957)`，完整渲染 7 张实拍照片网格（`01b-du08-photos-grid.png`），点击缩略图成功进入**单图全屏浏览页**（`01c-du08-photos-tap1.png`：清晰显示全屏实拍照片、「昨天 16:27」与底部胶片缩略条及分享/收藏/信息/编辑/删除工具栏），`0.000x0.000` = `0` 次、`[__NSSetM addObject:]` nil = `0` 次、`0/12` 红线（后续全屏双击缩放触发 `Photos[737] SIGABRT`，诚实保持 `DU-121` 为 `IN_PROGRESS` 单独追查）。
+  - **`DU-115`（`DONE`）**：验证 `Settings -> 多任务与手势`（`03a-du115-multitask-settings.png`，分屏浏览与侧拉 + 四/五指手势）及 Safari 顶栏分屏入口切换，0 崩溃。
+  - **`DU-117`（`DONE`）**：验证 `Settings -> 电池`（`02a-du117-battery.png`，电池百分比 ON + 低电量模式开关正常渲染），0 崩溃。
+  - **`DU-124`（`DONE`）**：`Safari -> Bilibili -> Kumone -> SenPlayer` 多 App 静音音频/媒体焦点轮换（`06a`–`06c`），0 `mediaserverd`/HAL 崩溃。
+  - **`DU-125`（`DONE`）**：第 6 批 3/3 纯原生开源 IPA（`JitterbugLite` `com.osy86.JitterbugLite`、`UTM-Remote` `com.utmapp.UTM-Remote`、`PojavLauncher` `net.kdt.pojavlauncher`）直装 `MIInstallerClient ok=1` 且首次冷启均完整渲染中文界面（`05a`–`05c`），实机用户 App 总量增至 **32 款已装 / 28 款原生与混合应用验证渲染 PASS**。
+  - **`DU-127`（`DONE`）**：完整拉出 iPadOS 18 控制中心（`04a-du127-control-center.png`）与今日视图小组件（`03c`），0 `SpringBoard`/`backboardd` 崩溃。
+  - **`DU-128`（`DONE`）**：**5/5 轮**外屏↔内屏合盖展开（`inner_pwr=1` 全部通过）叠加 **2 轮合盖态深睡唤醒**（`asleep_ms=30,004 ms`、`cpu_off_fail=0`、CPU 离线 `8/8` 零失败），0 黑屏、0 崩溃。
+  - **`DU-130`（`DONE`）**：`Settings` 二级页面（电池、多任务与手势、辅助功能、搜索与 App 列表）无白屏、0 崩溃。
+
+### 2. `DU-30` Pass 3 最终单次边界实测（`carbon-r2-du30-sid2182`，严格定界维持 `PARKED`）
+- **实测结果（`carbon-r2-du30-sid2182.klog.txt`, `498,459 B`, `SHA-256 f451c0b1817af3d1…`, `zizhan_vpu_probe=5 zizhan_vpu_enc_extra_sids=2`）**：
+  - 行 `4361`: `ZIZHAN_VPU_PROBE5: binding extra sid[1]=0x2182 mask=0x400 slot=105`
+  - 行 `4362`: `panic(cpu 5 caller 0xfffffff0094fe308): Unhandled implementation specific error`
+- **硬件最终结论**：综合 Pass 1（`0x2184` EL2 SError）、Pass 2（`extra_sids=0` `pre_sids=0x0` 编码首帧 `E5_queue_raw_ring` DMA 暖复位）与 Pass 3（`0x2182` 同样触发 SM8475 EL2/QHEE `Unhandled implementation specific error`），硬件铁证 SM8475 EL2 禁止 NS 侧直接向 `APPS_SMMU SMR[]` 写入任何额外 Venus 编码 StreamID（仅预授权 `0x2180/0x2187` 允许 NS 使用），且无 TZ/SCM 授权无法在内核直接开启硬件编码。按 3 假设防打转红线正式定界 **`DU-30` 维持 `PARKED`**（默认 `zizhan_vpu_enc_extra_sids=0` 对 `VPU-05` 零拷贝硬解零影响），后续相机录像（`DU-35`）转向纯软件 `AVAssetWriter` / MJPEG 路线（`DU-122`）解封。

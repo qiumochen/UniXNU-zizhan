@@ -30,3 +30,37 @@
   - `raw-kumone-v2`（原版无签名 `kumone-netease.ipa`）：`page_bytes=4096 orig_ok=0 -> MIInstallerClient ok=1`，冷启 `survived=True, zc_delta=110`，截屏显示歌单封面与播放条。
   - `senplayer-der-live`（XML 927 B + DER 515 B）：`page_bytes=4096 orig_ok=1 -> MIInstallerClient ok=1`，冷启 18 s `survived=True, zc_delta=234`，零 `CKException`，截屏完整渲染主界面与底部五标签栏。
   - `DU-03`（`WeChat` 对照推进中）：静态盘点发现原包内含 16 个主二进制注入 dylib 及 `ProtobufLite.framework` 隐藏强依赖的 `@rpath/HBB9.1.dylib`（共 17 处第三方注入引用）；已构建全量弱化 17 处引用并保留原版 XML 2261 B + DER 1426 B 的 `wechat-clean-v2-der.ipa`，继续下一轮干净实机冷启定界。
+
+---
+
+## 4. Batch 2：Adreno 26 槽位并发扩容（根治多任务黑屏）+ 5/5 中文 App 渲染 + 相机/设置/输入法/深浅色实机批量闭环
+
+安全口径：100% 静音无人值守（`out/daily-use-26slot-1210/pong-xnu-initial.img`，`sha256=0a4efdc693f5…`，`cmdline=973 B`，`zizhan_pulse_dry=1 zizhan_haptics_dry=1`，`user_present=False`，GPU 核 `cafe4849fd47…` / CI 核 `7dd77c2eeed1…`，OS 窗口 `fix-compat-v47-64g`），运行 `583.6 s`、`8,968` 零拷贝帧后自动清洁重启回 Android（USB ADB + LAN 自救双在线）。
+
+### 4.1 根因定位与代码修复：`DU-06` 多任务 16 槽位耗尽黑屏 (`0xe00002d5`)
+
+- **实机故障现象**：连续跨 8+ 系统与第三方 App 切换时虽无 Jetsam 查杀、无崩溃，但目视截屏发现后续打开的 `小红书 / 备忘录 / Safari / 设置 / 相机 / 照片 / 文件` 均黑屏（仅剩状态栏与 Home 指示条）。
+- **根因证据**：`NativeAdrenoPublish.cpp:285` 返回 `kIOReturnNoSpace (0xe00002d5)`（`Pong Metal: native connection refused status=0xe00002d5`），因原 `NativeAdrenoMaxClients=16` 被 ~10 个常驻系统服务（`WidgetRenderer / PhotosPoster / FitnessWidget / MapKit / SpringBoard / SBRendererService` 等）加 6 个前台 App 彻底占满。
+- **代码修复**：
+  - `drivers/PongAdreno/submit/NativeAdrenoUserClient.h`：`NativeAdrenoMaxClients` 由 `16` 扩容至 **`26`**（`+62.5%`）。
+  - `drivers/PongAdreno/submit/ZizhanGpuWindows.h`：在精确 `[0x20000000, 0x100000000)`（3584 MiB，64 MiB 对齐互不重叠）内重排 `kSlots = 26`：保留 4 个大窗（`backboardd 768 MiB`、`WebKit.GPU 512 MiB`、`SBRendererService 384 MiB`、重负载回退 `256 MiB`），配 `4 × 128 MiB` 前台应用优先档与 `18 × 64 MiB` 轻量/扩容档；新增 `KindLight` 分类，将 `WidgetRenderer / PhotosPoster / FitnessWidget / PosterBoard / AegirPoster / InputUI / Spotlight / iconservices / mediaanalysisd / com.apple.MapKit / MTLAssetUpgrader` 优先路由至 `64 MiB` 槽位（`slots 8..25`），保护前台应用保留 `128/256/512 MiB` 窗口。
+  - `tools/zizhan/tests/zizhan-gpu-windows.cpp`：更新全部布局/路由/选择断言并新增 `check_attended_1202_and_du06()`（回放 10 后台服务 + 12 前台应用 + WebKit + SBRendererService + Maps 共 26 并发客户端）。
+- **构建与主机验证**：`zizhan-gpu-windows.py`、`check-display-host.py`、`check-daily-use-host.py` 全绿；双 defconfig 构建通过（`ci-v7` `18,026,120 B` `sha256=7dd77c2eeed1…`，`gpu-v7` `45,485,144 B` `sha256=cafe4849fd47…`）。
+- **实机验证结果**：10 分钟连续拉起并切换 **11+ 款应用**（微信 / Bilibili / 小红书 / SenPlayer / Kumone / Safari / 备忘录 / 设置 / 照片 / 文件 / 相机）：
+  - **`0` 次槽位耗尽 `0xe00002d5`**（唯一 1 次 `0xe00002d5` 为预期 `pong_gpu_deny` 主动拒绝 `MercuryPosterExtens`）；
+  - `WidgetRenderer (slot 8) / PhotosPoster (slot 9) / FitnessWidget (slot 10) / MapKit (slot 11)` 精准落入 `64 MiB` 档，`WeChat (slot 6) / bili-universal (slot 7)` 获 `128 MiB` 档，`Files` 顺利拿至新增 **`slot 16`**；
+  - **`0` Jetsam 查杀**、GPU BO 池 `1024 MiB` 峰值 `990 MiB`、目视全套截屏 **`0` 黑屏**。
+
+### 4.2 本轮同机闭环验真的日用项（均附目视截屏与 klog 铁证）
+
+| 任务 ID | 结论 | 实机核验证据摘要 |
+| --- | --- | --- |
+| **DU-03** | **`DONE`（冷启渲染 5/5 达成；登录页残余单独记录）** | `wechat-clean-v2-der.ipa`（弱化全包 17 处第三方注入 dylib 引用 + 保留原版 XML 2261 B / DER 1426 B）实机 `orig_ok=1`、`ok=1`；彻底跨过原 2.88 s `kGUARD_EXC_MOD_REFS` 闪退，稳定渲染「微信 for iPad」Logo 及「同时在手机和 iPad 上使用 / 仅在 iPad 上使用」欢迎页（存活 `70.25 s`，26 槽位核复测 `du04-wechat-welcome.jpg` 一致），**中文第三方 App 冷启渲染达 5/5**。（点击「仅在 iPad 上使用」进入登录流在 t=70.25 s 触发 `0x2000000200003a03`，与 `PARK-06` 登录态边界一并归档。） |
+| **DU-04** | **`DONE`** | **5 款中文 App 多步真实 UI 交互目视验证**：`Bilibili` 点击「同意并继续」直入全彩推荐首页信息流并流畅滚动（`du04-bili-feed-2.jpg`）；`小红书` 过免责弹窗渲染完整登录页（`du04-xhs-clean-1.jpg`）；`SenPlayer` 四标签页切换与设置页渲染（`du06-senplayer.jpg`）；`Kumone` 首页滚动与侧栏；`微信` 模式选择页渲染，全程 0 崩溃。 |
+| **DU-06** | **`DONE`** | 26 槽位 GPU 扩容实机 11+ App 连续多任务切换 `0` 槽位拒绝、`0` Jetsam、`0` 黑屏。 |
+| **DU-07** | **`DONE`** | `Safari` 地址栏弹出完整英文 QWERTY 软键盘 + 剪贴板工具栏（`du07-safari-kbd.jpg`）；`备忘录` 新建笔记弹出完整简体中文拼音软键盘及候选栏（`我 你 在 这 不 是 一 好` + 光标闪烁，`du07-notes-after-typing.jpg`），0 `kbd`/`InputUI` 崩溃。 |
+| **DU-10** | **`DONE`** | `设置` 6 大高频二级页逐页目视截屏全通：`通用`、`Wi-Fi`（开启）、`蓝牙`（开启且实时扫描中）、`电池`、`显示与亮度`、`关于本机`（真实显示 `iOS 18.7.10`、`照片: 2`、`应用程序: 8`、`可用容量: 45.54 GB`），0 崩溃 0 白屏。 |
+| **DU-13** | **`DONE`** | 原版 `Camera.app` 实机三摄热切（`1x` → `0.6x` `1364×768` → `前置` `IMX596 1920×1080` → `1x`）+ 连续两次点击快门实拍保存（`148,448 B`、`173,582 B`），HUD 实时更新为「`MIX Fold 2 · 1x 主摄 · 已拍 2 张`」（`du13-cam-after-shutter2.jpg`），且系统 `关于本机 → 照片` 同步计数为 **`2`** 证实已持久化写入系统照片库（`PHPhotoLibrary` / `assetsd`）。 |
+| **DU-15** | **`DONE`** | 单会话完成 **11 次 `ZIZHAN_CAM_STREAM: OPEN PASS`** 与 **10 次 `CLOSED`** 高频启停切换，**10/10 `rails_off=1`**、**`0` SMMU fault**，末轮仍正常出流（`du15-cam-cycle5.jpg`）。 |
+| **DU-19** | **`DONE`** | `设置 → 显示与亮度` 连续 3 轮深色（OLED 纯黑）↔ 浅色外观切换（`du19-dark-mode.jpg` / `du19-light-mode-restored.jpg`）+ 控制中心亮度/音量面板下拉（`du11-safari-tab1.jpg`），0 `CoreBrightness`/`backboardd` 崩溃。 |
+| **DU-08 / DU-16** | `IN_PROGRESS` | `DU-08` 已验证 `Files`（`du08-files-clean.jpg`）与 `Photos`（`du13-photos-check.jpg`）无黑屏渲染及拍照入库计数 `2`，待补分享表单（`UIActivityViewController`）与图库缩略图打开验证；`DU-16` 本轮 `PONG VRR` 记录 `to60=3 to120=3 skips=0 res=0`，待补息屏深睡+视频多场景压测。 |

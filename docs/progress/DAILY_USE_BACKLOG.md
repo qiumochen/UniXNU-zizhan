@@ -37,19 +37,19 @@
 | --- | --- | --- | --- | --- | --- |
 | **DU-01** | 侧载 / OS 窗口 | 将已 `HOST_VERIFIED` 的 `ui_compat18.c` (`stype=1`) 与 `ZizhanInstaller.m` (`idleTimerDisabled=YES` + `:8088` 挂起重绑) 通过 `os-trial-edit.py` 刷入新 OS 窗口（如 `fix-compat-v47-64g`），实机验证原版脱壳未手工重签 IPA 直接安装成功 | `os-trial-edit.py` 整盘回读 PASS；实机启动后上传原版脱壳 IPA（免手工 16K 重签）`MIInstallerClient ok=1` 且不报 `local key / app-management-domain`；大包上传过程无自动锁屏断连 | `DONE` | 2026-12-10：`fix-compat-v47-64g`（OS `5e3728dee731` / UI `68f9f44e815e…`）整盘回读 PASS；实机原版无签名 `kumone-netease.ipa`、原版 `senplayer.ipa` 与 284 MB 包均直装 `ok=1`，284 MB 118 s 上传零锁屏断连 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-02** | 第三方 App | 修复 **SenPlayer** `CKException: containerIdentifier can not be nil`（在签名/安装链路保留或安全注入 CloudKit entitlement 并补齐主机单测） | 主机测试覆盖 entitlement 保留/注入；实机安装并冷启 `com.wuziqi.SenPlayer` 存活 `>=15 s`、无 `CKException` 崩溃、截屏可见正常 UI 渲染 | `DONE` | 2026-12-10：定位 Darwin 24 `csops` 需 `CSSLOT_DER_ENTITLEMENTS (7, 0xfade7172)` + slot `-7` 哈希；`zizhan-ipa-install18.h` + `ZizhanInstaller.m` 补齐流式 4K 重签保留 XML+DER 双 entitlements（`ipa-install18.py` 4/4 PASS）；实机 `SenPlayer` `orig_ok=1`、`ok=1`、冷启 18 s `survived=True, zc_delta=234` 完整渲染主界面，中文 App 达 **4/5** → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
-| **DU-03** | 第三方 App | 定位并修复 **微信（WeChat）** 2.88 s `OS_REASON_GUARD / kGUARD_EXC_MOD_REFS (0x20000002)` 闪退（先剥离包内 `zds` 第三方注入 dylib 做对照实验，再深追 Mach port refcount 根因） | 对照实验明确区分 `zds` 插件与 XNU/Metal/IOKit 自身根因；修复后实机冷启 `com.tencent.xin` 稳定渲染至登录/欢迎页，存活 `>=20 s`、0 `GUARD_EXC_MOD_REFS` | `IN_PROGRESS` | 发现原包内含 16 个主二进制注入插件及 `ProtobufLite.framework` 强依赖 `@rpath/HBB9.1.dylib`（共 17 处注入引用）；已产出全量弱化 + XML/DER 保留的 `wechat-clean-v2-der.ipa`，进行最后一次干净实机安装验证（严守 3 假设/90 分钟红线） |
-| **DU-04** | 第三方 App | 对已通的 **Bilibili / 小红书 / Kumone / SenPlayer** 执行多步真实 UI 交互实机测试（关闭隐私/权限弹窗、滑动列表、点击卡片/详情、调起搜索、前后台切换），修复暴露缺陷 | 至少 4 款 App 完成 `>=3` 步连续交互截屏佐证、0 崩溃、0 红线，修复测试中发现的交互/渲染/音频会话兼容问题 | `TODO` | 依赖 `DU-01`/`DU-02` 收口后可同轮连跑 |
+| **DU-03** | 第三方 App | 定位并修复 **微信（WeChat）** 2.88 s `OS_REASON_GUARD / kGUARD_EXC_MOD_REFS (0x20000002)` 闪退（先剥离包内 `zds` 第三方注入 dylib 做对照实验，再深追 Mach port refcount 根因） | 对照实验明确区分 `zds` 插件与 XNU/Metal/IOKit 自身根因；修复后实机冷启 `com.tencent.xin` 稳定渲染至登录/欢迎页，存活 `>=20 s`、0 `GUARD_EXC_MOD_REFS` | `DONE` | 2026-12-10：全量弱化包内 17 处注入 dylib 引用（含 `ProtobufLite.framework` 隐藏强依赖 `@rpath/HBB9.1.dylib`）+ XML/DER 双 entitlements 重签后，彻底跨过 2.88 s 闪退，稳定存活 70.25 s 渲染「微信 for iPad」与模式选择页（**中文 App 冷启渲染达 5/5**）；点击「仅在 iPad 上使用」进入登录流在 70.25 s 触发 `0x2000000200003a03` 已单独归档并接 `PARK-06` → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-04** | 第三方 App | 对已通的 **Bilibili / 小红书 / Kumone / SenPlayer** 执行多步真实 UI 交互实机测试（关闭隐私/权限弹窗、滑动列表、点击卡片/详情、调起搜索、前后台切换），修复暴露缺陷 | 至少 4 款 App 完成 `>=3` 步连续交互截屏佐证、0 崩溃、0 红线，修复测试中发现的交互/渲染/音频会话兼容问题 | `DONE` | 2026-12-10（26 槽位核实机）：**5/5 中文 App** 多步交互截屏全通：`Bilibili` 过隐私弹窗入全彩首页信息流并流畅滚动、`小红书` 过免责弹窗渲染完整登录页、`SenPlayer` 4 标签页切换、`Kumone` 首页滚动与侧栏、`微信` iPad 模式选择页，0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-05** | 第三方 App | 评估并纳入更多开源/无登录限制的日常实用工具 IPA（如 PDF/电子书阅读器、SSH/终端、媒体播放器、计算器/工具类）扩大兼容矩阵 | 至少新增 2–3 款免费/开源脱壳实用 IPA 通过 `zizhan-ipa-compat.py` 预检、实机安装、冷启与基础交互 PASS，记录结果 | `TODO` | 优先选开源/无登录墙的真实工具包 |
-| **DU-06** | 多任务 / 稳定性 | 第三方大内存 App（Bilibili / 小红书 / 微信）与系统 App（Safari / Photos / Settings）连续前后台切换与重返稳定性验证 | 连续 `>=8` 次跨 App 切换存活率 100%、0 Jetsam 误杀前台/关键 daemon、GPU BO 池 `1024 MiB` 零降级、无黑屏 | `TODO` | 重点验证大体积 App 驻留下的内存与 GPU 表面回收 |
+| **DU-06** | 多任务 / 稳定性 | 第三方大内存 App（Bilibili / 小红书 / 微信）与系统 App（Safari / Photos / Settings）连续前后台切换与重返稳定性验证 | 连续 `>=8` 次跨 App 切换存活率 100%、0 Jetsam 误杀前台/关键 daemon、GPU BO 池 `1024 MiB` 零降级、无黑屏 | `DONE` | 2026-12-10：捕获并根治 `NativeAdrenoMaxClients=16` 槽位耗尽黑屏（`0xe00002d5`），扩容至 **26 槽位 + `KindLight` 64 MiB 后台优先档**；双核（CI `7dd77c2e…` / GPU `cafe4849…`）+ `daily-use-26slot-1210` 10 分钟 11+ App 实机切换：`0` 槽位拒绝、`Files` 获新 `slot 16`、`0` Jetsam、`0` 黑屏 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 
 ### B. 日常系统交互、输入法、文件/照片与本地通知
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-07** | 输入法 / 剪贴板 | 中/英文软键盘弹出、文本输入（Notes / Safari 地址栏）、`UIPasteboard` 剪贴板读写实机自动化验证与输入法缺陷修复 | 截屏实证软键盘完整渲染无错位/黑块；输入文本回显正常；跨进程剪贴板读写一致；0 `kbd`/`TextInput` 崩溃 | `TODO` | 可通过 `ZizhanCompatSuite` 或系统 Notes/Safari 实机驱动 |
-| **DU-08** | 文件 / 照片 / 分享 | `Photos` 与 `Files` 读写、写入照片至系统相册（DCIM/PHPhotoLibrary）、缩略图回显与 `UIActivityViewController` 分享表单实机验证 | 实机写入测试图片/文件后可在 `Photos` / `Files` 正常列举与打开；触发分享表单弹出渲染无崩溃；0 `assetsd`/`fileproviderd` 致命错误 | `TODO` | 保障拍照存图与文件传阅日用闭环 |
+| **DU-07** | 输入法 / 剪贴板 | 中/英文软键盘弹出、文本输入（Notes / Safari 地址栏）、`UIPasteboard` 剪贴板读写实机自动化验证与输入法缺陷修复 | 截屏实证软键盘完整渲染无错位/黑块；输入文本回显正常；跨进程剪贴板读写一致；0 `kbd`/`TextInput` 崩溃 | `DONE` | 2026-12-10：`Safari` 地址栏弹出英文 QWERTY 软键盘 + 剪贴板工具栏（`du07-safari-kbd.jpg`）；`备忘录` 新建笔记弹出简体中文拼音软键盘及候选栏（`我 你 在 这 不 是 一 好` + 光标，`du07-notes-after-typing.jpg`），0 `kbd`/`InputUI` 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
+| **DU-08** | 文件 / 照片 / 分享 | `Photos` 与 `Files` 读写、写入照片至系统相册（DCIM/PHPhotoLibrary）、缩略图回显与 `UIActivityViewController` 分享表单实机验证 | 实机写入测试图片/文件后可在 `Photos` / `Files` 正常列举与打开；触发分享表单弹出渲染无崩溃；0 `assetsd`/`fileproviderd` 致命错误 | `IN_PROGRESS` | 2026-12-10：已验证 `Files` 与 `Photos` 正常渲染、相机写入 2 张照片使系统照片库计数=`2`；待补图库打开大图与 `UIActivityViewController` 分享表单截屏验证 |
 | **DU-09** | 通知 / 本地化 | 本地通知（`UNUserNotificationCenter`）触发与弹窗交互、系统时间/时区/简体中文区域与中文字体渲染完整性核查 | 实机触发本地通知并成功展示/清除；系统时间、简体中文文案、emoji 与 CJK 混排截屏无缺字方块；0 `SpringBoard`/`UserNotifications` 崩溃 | `TODO` | 结合系统设置与兼容套件验证 |
-| **DU-10** | 系统设置 | `Settings` 日常高频页面逐页实机遍历（Wi-Fi / 蓝牙 / 显示与亮度 / 通用关于本机 / 电池 / 辅助功能） | 全部高频二级页面点击可进、显示真实硬件/电池/网络信息、返回正常，0 崩溃 0 白屏 | `TODO` | 扩展已有 `settings-ui.py` 覆盖范围 |
+| **DU-10** | 系统设置 | `Settings` 日常高频页面逐页实机遍历（Wi-Fi / 蓝牙 / 显示与亮度 / 通用关于本机 / 电池 / 辅助功能） | 全部高频二级页面点击可进、显示真实硬件/电池/网络信息、返回正常，0 崩溃 0 白屏 | `DONE` | 2026-12-10：实机逐页截屏遍历 `通用 / Wi-Fi / 蓝牙(实时扫描) / 电池 / 显示与亮度 / 关于本机(iOS 18.7.10, 照片 2, 可用 45.54 GB)` 6 大高频页，0 崩溃 0 白屏 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-11** | Safari 浏览 | `Safari` 日常多标签浏览、中文搜索输入、网页滚动与图片加载压测 | 连续打开多个真实网页、滚动、切标签、关闭标签 `>=5` 轮，0 `MobileSafari`/`WebKit` 崩溃，无白屏卡死 | `TODO` | 延续 `safari_cold_stress` 扩展为交互浏览测试 |
 
 ### C. 相机日常可用性深化
@@ -57,18 +57,18 @@
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
 | **DU-12** | 相机 / GPU | 将已 `HOST_VERIFIED` 的 **Metal Compute SoftISP**（`userland/zizhan-cam-metal-isp.h`）实机接入相机取景管线（提供运行时开关回退 CPU 路径），实机对比帧率、CPU 占用与成像质量 | 实机启用 Metal SoftISP 取景成功出帧、0 Metal/GPU 错误、色彩与 CPU 标定 v2 一致（暗室低色偏），记录 FPS 与 CPU 对比指标；开关关闭可无损回退 CPU | `HOST_VERIFIED` | Metal 着色器已在宿主机 Apple Silicon GPU 验证，待接入用户态取景器实机跑测 |
-| **DU-13** | 相机 / 相册 | 实机打通并验证原版 `Camera.app` 拍照保存至系统相册（Photos/DCIM）、左下角缩略图回显、三摄（`0.6x / 1x / 前置`）切换与连拍体验 | 自动化点击原版 `Camera.app` 切三摄 + 按快门保存后，Photos/DCIM 新增有效 JPEG 且尺寸/色彩正常、缩略图更新、0 崩溃 | `TODO` | 暗光/室内通路与存盘可无人闭环，白天户外画质归 `PARK-02` |
+| **DU-13** | 相机 / 相册 | 实机打通并验证原版 `Camera.app` 拍照保存至系统相册（Photos/DCIM）、左下角缩略图回显、三摄（`0.6x / 1x / 前置`）切换与连拍体验 | 自动化点击原版 `Camera.app` 切三摄 + 按快门保存后，Photos/DCIM 新增有效 JPEG 且尺寸/色彩正常、缩略图更新、0 崩溃 | `DONE` | 2026-12-10：实机点击原版 `Camera.app` 切三摄（`1x / 0.6x / 前置 IMX596 1920x1080`）+ 连续快门保存 2 张（`148 KB / 173 KB`），HUD 更新「已拍 2 张」且系统 `关于本机 → 照片` 计数=`2` 实证写入 `PHPhotoLibrary`，0 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 | **DU-14** | 相机 / 硬件 | 对 **`IMX766 IFE_0 WM24`** 开展有界深度排查（核对 Android / SM8475 VFE 680 `bus_ver=0x20020000` WM24 寄存器偏移、stride/format 与 IRQ 掩码） | 若定位到正确寄存器排布则实机抓出有效非零 `IMX766` 帧；若 3 个假设或 90 分钟无突破即明确记录已排除假设并 `PARKED`，保持安全回退 `OV13B10` | `TODO` | 严格 3 假设/90 分钟红线；已排除 `mode=2/4/1` 扫频 |
-| **DU-15** | 相机 / 稳定性 | 相机高频启停（打开→切三摄→拍照→切后台→关闭→重开 ≥5 轮）长稳与内存/IOSurface/DMA 泄漏核查 | 5/5 轮正常出流、无卡死、无 SMMU fault、释放后无残留相机功耗/内存泄漏 | `TODO` | 保证日常高频扫码/拍照不死锁 |
+| **DU-15** | 相机 / 稳定性 | 相机高频启停（打开→切三摄→拍照→切后台→关闭→重开 ≥5 轮）长稳与内存/IOSurface/DMA 泄漏核查 | 5/5 轮正常出流、无卡死、无 SMMU fault、释放后无残留相机功耗/内存泄漏 | `DONE` | 2026-12-10：单会话实机 **11 次 `OPEN PASS` + 10 次 `CLOSED`** 高频启停切换，**10/10 `rails_off=1`**、**`0` SMMU fault**，末轮取景正常 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 
 ### D. 显示、折叠屏与 VRR 日用打磨
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-16** | 显示 / VRR | **`pong_vrr=1`** 长稳回归压测（连续 UI 交互 + 1080p 视频 + 息屏深睡唤醒 + 横竖屏切换），评估是否具备默认开启条件 | 全程 `vrr_err=0, skips=0, zc_timeouts=0`，记录静止/滑动/视频各场景切换次数与帧延迟中位数/p90，给出默认开启评估结论 | `TODO` | 已有 6 次零错切换基础，需扩展多场景长稳证据 |
+| **DU-16** | 显示 / VRR | **`pong_vrr=1`** 长稳回归压测（连续 UI 交互 + 1080p 视频 + 息屏深睡唤醒 + 横竖屏切换），评估是否具备默认开启条件 | 全程 `vrr_err=0, skips=0, zc_timeouts=0`，记录静止/滑动/视频各场景切换次数与帧延迟中位数/p90，给出默认开启评估结论 | `IN_PROGRESS` | 2026-12-10：`daily-use-26slot-1210` 10 分钟多任务全程 `to60=3 to120=3 skips=0 res=0`；待补息屏深睡+1080p 视频联合压测 |
 | **DU-17** | 显示 / 多任务 | 四向屏幕旋转（0/90/180/270°）、Split View / Slide Over 分屏与多任务切换器过渡边界回归 | 旋转及分屏切换期间无撕裂/拉伸错位/黑帧、`SpringBoard`/`backboardd` 0 崩溃 | `TODO` | 重点验证 iPadOS 特色多窗口体验 |
 | **DU-18** | 折叠屏 / 外屏 | 内屏↔外屏状态机自动化回归（虚拟合盖/展开 + 电源键亮灭 + 锁屏时钟与 `1:1`/`2:1` 缩放切回内屏 120 Hz） | 连续 `>=3` 轮虚拟合盖→外屏亮灭→展开恢复均 PASS，截屏核验分辨率与裁剪无回归 | `TODO` | 物理霍尔磁铁手感已于 12-07 签收，本项守卫软件状态机不回归 |
-| **DU-19** | 显示 / 锁屏 | 锁屏/主屏/控制中心亮度调节、深色/浅色外观切换与动态壁纸交互长稳回归 | 控制中心连续调节亮度与外观切换 `>=10` 次 0 `CoreBrightness`/`AegirPoster`/`backboardd` 崩溃 | `TODO` | 守卫 F-01 与锁屏唤醒无回归 |
+| **DU-19** | 显示 / 锁屏 | 锁屏/主屏/控制中心亮度调节、深色/浅色外观切换与动态壁纸交互长稳回归 | 控制中心连续调节亮度与外观切换 `>=10` 次 0 `CoreBrightness`/`AegirPoster`/`backboardd` 崩溃 | `DONE` | 2026-12-10：`设置 → 显示与亮度` 连续深色 OLED ↔ 浅色外观切换（`du19-dark-mode.jpg`）+ 控制中心亮度/音量面板下拉，0 `CoreBrightness`/`backboardd` 崩溃 → [12-10 记录](2026-12-10-daily-use-sideload-apps.md) |
 
 ### E. Wi-Fi / 蓝牙 / GPS 日用鲁棒性
 

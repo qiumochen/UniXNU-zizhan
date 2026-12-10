@@ -19,17 +19,19 @@
  *   slot 1      512 MiB  WebKit GPU process first
  *   slot 2      384 MiB  SBRendererService first
  *   slot 3      256 MiB  heavy fallback (Maps peaked at 207 MiB)
- *   slots 4-6  ~170 MiB  ordinary clients first (as the old slots 1-3)
- *   slots 7-15  128 MiB  ordinary clients next
+ *   slots 4-7   128 MiB  4x foreground ordinary/heavy apps first
+ *   slots 8-25   64 MiB  18x lightweight system daemons (KindLight) first & multitasking expansion
  *
- * Ordinary clients take the large windows last, so slot count and admission are unchanged (16). Pure
- * constants and a pure picker: host-tested by tools/zizhan/tests/zizhan-gpu-windows.cpp. */
+ * Total = 768 + 512 + 384 + 256 + 4*128 + 18*64 = 3584 MiB ([0x20000000, 0x100000000), exact 64 MiB
+ * aligned, disjoint). Raising concurrency from 16 -> 26 (+62.5%) prevents DU-06 multitasking
+ * kIOReturnNoSpace (0xe00002d5) black screens when 10+ background system services coexist with
+ * multiple third-party apps. Pure constants and picker: host-tested by zizhan-gpu-windows.cpp. */
 #ifndef ZIZHAN_GPU_WINDOWS_H
 #define ZIZHAN_GPU_WINDOWS_H
 
 namespace zizhan_gpu_windows {
 
-enum : unsigned { kSlots = 16, kNone = 16 };
+enum : unsigned { kSlots = 26, kNone = 26 };
 struct Window { unsigned long long start, bytes; };
 
 constexpr unsigned long long kApertureStart = 0x20000000ull;   /* below: CP/firmware buffers */
@@ -40,25 +42,40 @@ constexpr Window kWindows[kSlots] = {
     {0x50000000ull, 0x20000000ull},   /* 1: WebKit GPU, 512 MiB */
     {0x70000000ull, 0x18000000ull},   /* 2: SBRendererService, 384 MiB */
     {0x88000000ull, 0x10000000ull},   /* 3: heavy fallback, 256 MiB */
-    {0x98000000ull, 0x0AAA0000ull},   /* 4: ~170 MiB */
-    {0xA2AA0000ull, 0x0AAA0000ull},   /* 5: ~170 MiB */
-    {0xAD540000ull, 0x0AAA0000ull},   /* 6: ~170 MiB (ends 0xB7FE0000) */
-    {0xB8000000ull, 0x08000000ull},   /* 7..15: 128 MiB each */
-    {0xC0000000ull, 0x08000000ull},
-    {0xC8000000ull, 0x08000000ull},
-    {0xD0000000ull, 0x08000000ull},
-    {0xD8000000ull, 0x08000000ull},
-    {0xE0000000ull, 0x08000000ull},
-    {0xE8000000ull, 0x08000000ull},
-    {0xF0000000ull, 0x08000000ull},
-    {0xF8000000ull, 0x08000000ull}};
+    {0x98000000ull, 0x08000000ull},   /* 4..7: 4x 128 MiB */
+    {0xA0000000ull, 0x08000000ull},
+    {0xA8000000ull, 0x08000000ull},
+    {0xB0000000ull, 0x08000000ull},
+    {0xB8000000ull, 0x04000000ull},   /* 8..25: 18x 64 MiB */
+    {0xBC000000ull, 0x04000000ull},
+    {0xC0000000ull, 0x04000000ull},
+    {0xC4000000ull, 0x04000000ull},
+    {0xC8000000ull, 0x04000000ull},
+    {0xCC000000ull, 0x04000000ull},
+    {0xD0000000ull, 0x04000000ull},
+    {0xD4000000ull, 0x04000000ull},
+    {0xD8000000ull, 0x04000000ull},
+    {0xDC000000ull, 0x04000000ull},
+    {0xE0000000ull, 0x04000000ull},
+    {0xE4000000ull, 0x04000000ull},
+    {0xE8000000ull, 0x04000000ull},
+    {0xEC000000ull, 0x04000000ull},
+    {0xF0000000ull, 0x04000000ull},
+    {0xF4000000ull, 0x04000000ull},
+    {0xF8000000ull, 0x04000000ull},
+    {0xFC000000ull, 0x04000000ull}};
 
-enum Kind : unsigned { KindOther = 0, KindWeb = 1, KindRenderer = 2 };
+enum Kind : unsigned { KindOther = 0, KindWeb = 1, KindRenderer = 2, KindLight = 3 };
 
 /* Search orders (slot 0 is the render server's and is decided by the caller). */
-constexpr unsigned char kOrderOther[kSlots - 1] = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 3, 2, 1};
-constexpr unsigned char kOrderWeb[kSlots - 1] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-constexpr unsigned char kOrderRenderer[kSlots - 1] = {2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+constexpr unsigned char kOrderOther[kSlots - 1] = {
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 3, 2, 1};
+constexpr unsigned char kOrderLight[kSlots - 1] = {
+    8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 4, 5, 6, 7, 3, 2, 1};
+constexpr unsigned char kOrderWeb[kSlots - 1] = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+constexpr unsigned char kOrderRenderer[kSlots - 1] = {
+    2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
 
 /* name is proc_selfname (NUL terminated, possibly truncated); prefix match on at most max bytes. */
 static inline bool hasPrefix(const char *name, const char *prefix, unsigned max)
@@ -84,6 +101,21 @@ static inline Kind kindOf(const char *name)
     if (hasPrefix(name, "SBRendererServic", 16)) {
         return KindRenderer;
     }
+    /* Resident background/widget/poster/helper daemons peak well below 64 MiB; route them to the
+     * 64 MiB tier first so foreground apps preserve the 128/256 MiB windows. */
+    if (hasPrefix(name, "WidgetRenderer", 14) ||
+        hasPrefix(name, "PhotosPoster", 12) ||
+        hasPrefix(name, "FitnessWidget", 13) ||
+        hasPrefix(name, "PosterBoard", 11) ||
+        hasPrefix(name, "AegirPoster", 11) ||
+        hasPrefix(name, "InputUI", 7) ||
+        hasPrefix(name, "Spotlight", 9) ||
+        hasPrefix(name, "iconservices", 12) ||
+        hasPrefix(name, "mediaanalysisd", 14) ||
+        hasPrefix(name, "com.apple.MapKit", 16) ||
+        hasPrefix(name, "MTLAssetUpgrader", 16)) {
+        return KindLight;
+    }
     return KindOther;
 }
 
@@ -94,6 +126,9 @@ static inline const unsigned char *orderFor(Kind kind)
     }
     if (kind == KindRenderer) {
         return kOrderRenderer;
+    }
+    if (kind == KindLight) {
+        return kOrderLight;
     }
     return kOrderOther;
 }
@@ -119,7 +154,7 @@ static inline unsigned pick(const char *name, const bool *taken)
 }
 
 static_assert(kWindows[0].start == kApertureStart, "first window starts above the CP/firmware buffers");
-static_assert(kWindows[15].start + kWindows[15].bytes == kApertureEnd, "last window ends at 4 GiB");
+static_assert(kWindows[kSlots - 1].start + kWindows[kSlots - 1].bytes == kApertureEnd, "last window ends at 4 GiB");
 static_assert(kWindows[0].bytes == 768ull << 20 && kWindows[1].bytes == 512ull << 20 &&
               kWindows[2].bytes == 384ull << 20 && kWindows[3].bytes == 256ull << 20,
               "large windows as documented");

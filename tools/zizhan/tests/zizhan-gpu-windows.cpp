@@ -32,9 +32,9 @@ static void check_layout(void)
     // 12-02 klog peaks must fit with headroom in the windows the clients now search first.
     assert(kWindows[1].bytes > (254ull << 20) + (128ull << 20));   // WebKit GPU
     assert(kWindows[2].bytes > 2ull * (126ull << 20));             // SBRendererService
-    // Every ordinary-client window keeps at least the old minimum (128 MiB).
+    // Every client window keeps at least 64 MiB (slots 0..7 keep >= 128 MiB).
     for (unsigned i = 0; i < kSlots; ++i) {
-        assert(kWindows[i].bytes >= (128ull << 20));
+        assert(kWindows[i].bytes >= (i < 8 ? (128ull << 20) : (64ull << 20)));
     }
 }
 
@@ -50,7 +50,7 @@ static unsigned take(const char *name, bool *taken)
 
 static void check_orders(void)
 {
-    const unsigned char *orders[3] = {kOrderOther, kOrderWeb, kOrderRenderer};
+    const unsigned char *orders[4] = {kOrderOther, kOrderLight, kOrderWeb, kOrderRenderer};
     for (const unsigned char *order : orders) {
         bool seen[kSlots] = {};
         for (unsigned i = 0; i < kSlots - 1; ++i) {
@@ -68,7 +68,12 @@ static void check_kinds(void)
     assert(kindOf("com.apple.WebKit") == KindWeb);
     assert(kindOf("SBRendererService") == KindRenderer);
     assert(kindOf("SBRendererServic") == KindRenderer);       // 16-character p_comm
+    assert(kindOf("WidgetRenderer_Defa") == KindLight);
+    assert(kindOf("PosterBoard") == KindLight);
+    assert(kindOf("InputUI") == KindLight);
+    assert(kindOf("mediaanalysisd-serv") == KindLight);
     assert(kindOf("SpringBoard") == KindOther);
+    assert(kindOf("WeChat") == KindOther);
     assert(kindOf("com.apple.WebKi") == KindOther);
     assert(kindOf("SBRenderer") == KindOther);
     assert(kindOf("") == KindOther);
@@ -81,18 +86,19 @@ static void check_pick(void)
     // Render server first, exact name only.
     assert(pick("backboardd2", taken) != 0);
     assert(take("backboardd", taken) == 0);
-    // A second render-server connection searches as an ordinary client.
+    // A second render-server connection searches as an ordinary client (slot 4 = 128 MiB).
     assert(pick("backboardd", taken) == 4);
     // WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB.
     assert(take("com.apple.WebKit.GP", taken) == 1);
     assert(take("SBRendererService", taken) == 2);
-    // A second WebKit GPU process (another app's WKWebView) -> 256 MiB, then the ~170 MiB windows.
+    // A second WebKit GPU process -> 256 MiB, then 128 MiB slots.
     assert(take("com.apple.WebKit.GP", taken) == 3);
     assert(take("com.apple.WebKit.GP", taken) == 4);
-    // Ordinary clients continue with the ~170 MiB windows, then 128 MiB.
+    // Foreground apps take remaining 128 MiB slots (5, 6, 7), while KindLight takes 64 MiB (8+).
     assert(take("SpringBoard", taken) == 5);
-    assert(take("WidgetRenderer_Defa", taken) == 6);
-    for (unsigned s = 7; s < kSlots; ++s) {
+    assert(take("WeChat", taken) == 6);
+    assert(take("bili-universal", taken) == 7);
+    for (unsigned s = 8; s < kSlots; ++s) {
         assert(take("FitnessWidget", taken) == s);
     }
     assert(pick("Maps", taken) == kNone);
@@ -106,27 +112,39 @@ static void check_pick(void)
     assert(take("SBRendererService", t2) == 3);
 }
 
-// The 12-02 attended occupancy: 14 live clients before Control Center opened. Ordinary clients must not
-// take the 512/384/256 MiB windows while a smaller one is free, so SBRendererService and WebKit still land
-// in a window larger than the peaks that failed.
-static void check_attended_1202(void)
+// Replay DU-06 multitasking stress: 10 resident system daemons + 8 foreground apps + WebKit +
+// SBRendererService (21 live clients total) must all be admitted without hitting kIOReturnNoSpace,
+// while KindLight daemons stay in the 64 MiB tier so foreground apps keep 128/256/512 MiB windows.
+static void check_attended_1202_and_du06(void)
 {
     bool taken[kSlots] = {};
     assert(take("backboardd", taken) == 0);
-    const char *ordinary[] = {"SpringBoard", "WidgetRenderer_Defa", "PhotosPosterProvide", "FitnessWidget",
-                              "PosterBoard", "InputUI", "Spotlight", "iconservicesagent", "MobileSafari",
-                              "mediaanalysisd-serv", "com.apple.MapKit.Sn", "Preferences"};
-    for (const char *name : ordinary) {
+    const char *light[] = {"WidgetRenderer_Defa", "PhotosPosterProvide", "FitnessWidget",
+                           "PosterBoard", "InputUI", "Spotlight", "iconservicesagent",
+                           "mediaanalysisd-serv", "com.apple.MapKit.Sn", "MTLAssetUpgraderD"};
+    for (const char *name : light) {
         const unsigned slot = take(name, taken);
-        assert(slot >= 4 && slot < kSlots);
+        assert(slot >= 8 && slot < kSlots);
     }
-    assert(!taken[1] && !taken[2] && !taken[3]);
+    // All 4 foreground 128 MiB windows plus 512/384/256 MiB large windows remain free!
+    assert(!taken[1] && !taken[2] && !taken[3] && !taken[4] && !taken[5] && !taken[6] && !taken[7]);
     const unsigned web = take("com.apple.WebKit.GP", taken);
     const unsigned renderer = take("SBRendererService", taken);
     assert(web == 1 && renderer == 2);
     assert(kWindows[web].bytes == 512ull << 20 && kWindows[renderer].bytes == 384ull << 20);
-    // One more ordinary client still gets admitted (into the 256 MiB fallback).
-    assert(take("MediaRemoteUI", taken) == 3);
+
+    const char *apps[] = {"SpringBoard", "WeChat", "bili-universal", "discover",
+                          "SenPlayer", "Kumone", "Camera", "MobileSafari",
+                          "Preferences", "MobileNotes", "MobileSlideShow", "Files"};
+    for (unsigned i = 0; i < sizeof(apps) / sizeof(apps[0]); ++i) {
+        const unsigned slot = take(apps[i], taken);
+        assert(slot != kNone);
+        if (i < 4) {
+            assert(slot >= 4 && slot <= 7 && kWindows[slot].bytes == (128ull << 20));
+        }
+    }
+    // Still room for 1 more client (slot 3 = 256 MiB heavy fallback) before kSlots=26 is full.
+    assert(take("Maps", taken) == 3);
     assert(pick("Stocks", taken) == kNone);
 }
 
@@ -160,9 +178,9 @@ int main(void)
     check_orders();
     check_kinds();
     check_pick();
-    check_attended_1202();
+    check_attended_1202_and_du06();
     check_pool_steps();
-    puts("PASS zizhan-gpu-windows: 16 disjoint 32-bit windows (768/512/384/256/3x170/9x128 MiB), "
-         "WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB, ordinary clients take large windows last");
+    puts("PASS zizhan-gpu-windows: 26 disjoint 32-bit windows (768/512/384/256/4x128/18x64 MiB), "
+         "WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB, KindLight -> 64 MiB, foreground -> 128 MiB");
     return 0;
 }

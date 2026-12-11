@@ -43,6 +43,7 @@ class CompatSuiteRoutesTests(unittest.TestCase):
             "docuhash",
             "sysdiag",
             "fullsmoke",
+            "gfxprobe",
             "camera",
         )
         for host in expected_hosts:

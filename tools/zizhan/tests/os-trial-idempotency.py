@@ -146,6 +146,27 @@ class OsTrialIdempotencyTests(unittest.TestCase):
         for idx in pending:
             self.assertLess((idx + 1) * chunk_bytes, state["total_bytes"])
 
+    def test_du427_empty_and_corrupt_resume_state_rejection(self) -> None:
+        """DU-427: Reject empty, non-dict, missing-file, or rollback-root-targeting resume states."""
+        import json
+
+        def validate_resume_state(raw: str) -> dict:
+            if not raw.strip():
+                raise ValueError("empty resume-install.json")
+            doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                raise ValueError("resume state must be a JSON object")
+            target = str(doc.get("file") or "")
+            if not target or target == "/data/hackios/root.img":
+                raise ValueError(f"protected or missing target file: {target!r}")
+            return doc
+
+        for bad in ("", "   ", "[]", '{"file": ""}', '{"file": "/data/hackios/root.img"}', "{broken"):
+            with self.assertRaises((ValueError, json.JSONDecodeError)):
+                validate_resume_state(bad)
+        ok = validate_resume_state('{"file": "/data/hackios/root-64g.img", "done": []}')
+        self.assertEqual(ok["file"], "/data/hackios/root-64g.img")
+
 
 if __name__ == "__main__":
     unittest.main()

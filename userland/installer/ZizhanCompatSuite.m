@@ -1937,6 +1937,62 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
         });
         return;
     }
+    if ([host isEqualToString:@"gfxprobe"]) {
+        /* DU-421: Probe 1D 21504x1 L008 IOSurfaceCreate (XNU 0057) and MTLDevice.architecture (DU-395/DU-413). */
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            BOOL okSurf1D = NO;
+            void *ioH = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_LAZY);
+            if (ioH) {
+                typedef CFTypeRef (*IOSurfCreateFn)(CFDictionaryRef);
+                IOSurfCreateFn createFn = (IOSurfCreateFn)dlsym(ioH, "IOSurfaceCreate");
+                if (createFn) {
+                    NSDictionary *props = @{
+                        @"IOSurfaceWidth": @21504,
+                        @"IOSurfaceHeight": @1,
+                        @"IOSurfaceBytesPerElement": @1,
+                        @"IOSurfacePixelFormat": @(0x4c303038u),
+                    };
+                    CFTypeRef surf = createFn((__bridge CFDictionaryRef)props);
+                    if (surf) {
+                        okSurf1D = YES;
+                        CFRelease(surf);
+                    }
+                }
+            }
+            NSString *archName = @"nil";
+            BOOL okArch = NO;
+            void *mtlH = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+            if (mtlH) {
+                typedef id (*MtlCreateFn)(void);
+                MtlCreateFn devFn = (MtlCreateFn)dlsym(mtlH, "MTLCreateSystemDefaultDevice");
+                id dev = devFn ? devFn() : nil;
+                SEL sArch = sel_registerName("architecture");
+                if (dev && [dev respondsToSelector:sArch]) {
+                    id arch = ((id (*)(id, SEL))objc_msgSend)(dev, sArch);
+                    SEL sName = sel_registerName("name");
+                    if (arch && [arch respondsToSelector:sName]) {
+                        id nm = ((id (*)(id, SEL))objc_msgSend)(arch, sName);
+                        if ([nm isKindOfClass:[NSString class]] && [(NSString *)nm length] > 0) {
+                            archName = (NSString *)nm;
+                            okArch = YES;
+                        }
+                    }
+                }
+            }
+            NSDictionary *rep = @{
+                @"ok": @(okSurf1D && okArch),
+                @"iosurface_21504x1_l008": @(okSurf1D),
+                @"mtl_arch_ok": @(okArch),
+                @"mtl_arch_name": archName
+            };
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:rep options:0 error:nil];
+            NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":false}";
+            fprintf(stderr, "ZIZHAN_COMPAT_GFXPROBE: %s\n", js.UTF8String);
+            fflush(stderr);
+            [self appendInfo:[NSString stringWithFormat:@"GFXPROBE: %@", js]];
+        });
+        return;
+    }
     if ([host isEqualToString:@"camera"]) {
         if ([path containsString:@"sweep"]) {
             [self runAutoCameraSweep];

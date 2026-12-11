@@ -287,9 +287,25 @@ def main() -> None:
             assert sdoc["usb_cooldown"]["recommended_action"] == "reboot_android_and_cooldown"
             assert any("heavy_adb_in_same_android_boot" in x for x in sdoc["usb_cooldown"]["reasons"])
 
-            # Clean Android reboot (uptime 1200s < heavy ADB age 2500s) clears same_boot_heavy_adb
-            r_clean = subprocess.run(
+            # DU-551: Clean Android reboot with short uptime (1200s < 2400s) clears same_boot_heavy_adb
+            # but STILL advises waiting until >=40m quiet Android residence (n8epji3i failed at 474s)
+            r_short = subprocess.run(
                 ["python3", str(SCRIPT), "preflight-host", "--android-uptime", "1200"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_short.returncode == 0, r_short.stdout + r_short.stderr
+            shdoc = json.loads(r_short.stdout)
+            assert shdoc["usb_cooldown"]["same_boot_heavy_adb"] is False, shdoc["usb_cooldown"]
+            assert shdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False, shdoc["usb_cooldown"]
+            assert shdoc["usb_cooldown"]["recommended_action"] == "wait"
+            assert any("short_android_uptime" in x for x in shdoc["usb_cooldown"]["reasons"])
+
+            # Clean Android reboot with >=40m quiet uptime (2450s < heavy ADB age 2500s) is ready
+            r_clean = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--android-uptime", "2450"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -300,6 +316,28 @@ def main() -> None:
             assert cldoc["usb_cooldown"]["same_boot_heavy_adb"] is False, cldoc["usb_cooldown"]
             assert cldoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True, cldoc["usb_cooldown"]
             assert cldoc["usb_cooldown"]["recommended_action"] == "ready"
+
+            # DU-551: 0-byte in-flight usb-attach log must NOT mask a prior FAIL/NO_FASTBOOT log (<3600s)
+            ua_fail = root / "logs/usb-attach-prior-fail.json"
+            ua_fail.write_text(json.dumps({"status": "FAIL", "reason": "NO_FASTBOOT"}), encoding="utf-8")
+            os.utime(ua_fail, (now_s - 1500, now_s - 1500))
+            ua_empty = root / "logs/usb-attach-inflight-empty.json"
+            ua_empty.write_bytes(b"")
+            os.utime(ua_empty, (now_s - 1, now_s - 1))
+            r_mask = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_mask.returncode == 0, r_mask.stdout + r_mask.stderr
+            mdoc = json.loads(r_mask.stdout)
+            assert mdoc["usb_cooldown"]["last_usb_attach_reason"] == "NO_FASTBOOT", mdoc["usb_cooldown"]
+            assert mdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False
+            assert mdoc["usb_cooldown"]["recommended_wait_s"] > 1800.0
+            ua_fail.unlink()
+            ua_empty.unlink()
 
             # Offline (without --android-uptime): reboot marker newer than heavy ADB also clears same_boot_heavy_adb
             rb_m = root / "work/.zizhan-last-android-reboot"

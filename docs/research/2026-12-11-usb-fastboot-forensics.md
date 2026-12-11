@@ -92,9 +92,11 @@
        - **`sm0ac9_2`（`15:35`）**：新重启（无重 ADB）+ **46.2 min** → **PASS**
        - **`rufu99ui`（`16:30`）**：新重启（无重 ADB）+ **46.4 min**（`first_adb=b0f5da20 device`）→ **PASS**
        - **`h4lxcnu3`（`17:21`）**：新重启（无重 ADB）+ 46.2 min，但启动前宿主机侧 **`first_adb` 已为空**（连有线 Android ADB 已先期掉线，且 `lan_usb_reset` 未能拉回有线 ADB）→ **FAIL（`NO_FASTBOOT`，严格零重试熔断）**
-       - **决定性结论更新（6 轮干净重启完整对照）**：
-         - 启动前有线 `adb devices` 在线（`b0f5da20 device`）+ 干净重启零重 ADB + `>=42 min`：**`5/5 = 100% PASS`**（`2t141glz`/`q2svk2xj`/`96j_es5v`/`sm0ac9_2`/`rufu99ui`）；
-         - 启动前宿主机有线 `adb devices` 已离线（`h4lxcnu3`）：`lan_usb_reset` 无法重建宿主机 USB 端口枚举，盲目切入 ABL 必然 `NO_FASTBOOT`（`0/1`），应先核验有线 USB 链路或物理重插后再进 ABL。
-     - **修正后的精准操作纪律（已固化入 `lan-rescue.py preflight-host` `DU-431` 与 `os-trial-edit.py --reboot-android-after` `DU-438`）**：
+       - **`n8epji3i`（`17:48`）**：ABL 自动回落后有线 `first_adb=b0f5da20 device` 自动恢复、无重 ADB（`last_heavy_adb_age=73 min`），但**当前新 Android 会话驻留仅 `uptime_s=474 s`（7.9 min < 40 min）** → **FAIL（`NO_FASTBOOT`，`ZIZHAN_BOOT_NO_RETRY=1` 零重试熔断）**；并同步暴露两处工具缺陷（`usb-attach.py` 先 `mkstemp()` 后调 `collect_cooldown_advisory()` 致新建 0 B 文件遮蔽上一次 `NO_FASTBOOT` 记录；`lan-rescue.py` 原 `NO_FASTBOOT` 窗口 `1200 s` 未覆盖 ABL 回落后的 40 min Android 冷静驻留，均已在 `DU-551` 根治）。
+       - **决定性结论更新（8 轮完整三因子必要充分矩阵 `2×2×2`）**：
+         - **三因子全满足**（① `same_boot_heavy_adb=False` + ② 启动前有线 `adb devices` 在线 + ③ 当前干净 Android 会话静置 `uptime_s >= 2400 s` / 40–58 min）：**`5/5 = 100% PASS`**（`2t141glz`/`q2svk2xj`/`96j_es5v`/`sm0ac9_2`/`rufu99ui`）；
+         - **缺任一因子均失败（`0/3`）**：缺①（`1f7qtzut` 42.9 min 同会话重 ADB）、缺②（`h4lxcnu3` 46.2 min 有线先期掉线）、缺③（`n8epji3i` 7.9 min 短驻留）全部 `NO_FASTBOOT`。
+     - **修正后的精准操作纪律（已固化入 `lan-rescue.py preflight-host --check-wired-adb` `DU-431`/`DU-538`/`DU-551`、`usb-attach.py --require-usb-adb` `DU-536` 与 `os-trial-edit.py --reboot-android-after --wait-fresh-android` `DU-438`/`DU-537`）**：
        1. 仅等待 ≥40 分钟不足以清除**同一次 Android 会话**内大流量 ADB 留下的 USB-A/DWC3 锁存；必须以一次**干净的 Android 重启**（或 ABL 回落）开启新的无重负载 ADB 会话；
-       2. `os-trial-edit.py` 刷盘后若需在同一天继续实机引导，应立即执行一次 `lan-rescue.py reboot`（写入 `.zizhan-last-android-reboot` 标记），再在新会话内安静等待 ≥40–45 分钟后走 `--pre-reset-dwc3`，避免在未重启的同会话内白白消耗一次 ABL 回落窗口。
+       2. 即使有线 ADB 已恢复且距离上次重 ADB 超过 70 分钟，ABL 回落或干净重启后的**当前 Android 会话**仍必须静置满 **`uptime_s >= 2400–2700 s`（40–45 min）**（`NO_FASTBOOT` 后总窗口按 `3600 s` = 20 min ABL + 40 min 驻留计算）；
+       3. `os-trial-edit.py` 刷盘后若需在同一天继续实机引导，应立即执行 `lan-rescue.py reboot` + `wait-android.py --max-uptime 60`，再在新会话内安静等待 ≥40–45 分钟并确认有线 `adb devices` 在线后，以 `ZIZHAN_PRE_USB_RESET=1 ZIZHAN_REQUIRE_USB_ADB=1 ZIZHAN_BOOT_NO_RETRY=1` 走 `--pre-reset-dwc3`。

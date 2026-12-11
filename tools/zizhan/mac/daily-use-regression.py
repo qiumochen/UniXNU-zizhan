@@ -679,6 +679,9 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
     kick_recov = 0
     pre_reset_runs = 0
     pre_reset_pass = 0
+    link_down_prevented = 0
+    advisory_ready_runs = 0
+    advisory_ready_pass = 0
     cur_fail_streak = 0
     max_fail_streak = 0
     for p in sorted(log_paths, key=lambda x: x.stat().st_mtime if x.is_file() else 0):
@@ -689,7 +692,15 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
         if not isinstance(doc, dict):
             continue
         status_s = str(doc.get("status") or "").upper()
+        reason_s = str(doc.get("reason") or "")
         ok = bool(doc.get("ok")) if "ok" in doc else (status_s in ("PASS", "READY", "OK"))
+        if reason_s == "USB_HOST_LINK_DOWN":
+            link_down_prevented += 1
+        adv = doc.get("cooldown_advisory") if isinstance(doc.get("cooldown_advisory"), dict) else {}
+        if adv.get("recommended_action") == "ready":
+            advisory_ready_runs += 1
+            if ok:
+                advisory_ready_pass += 1
         evs = doc.get("events") if isinstance(doc.get("events"), list) else []
         rs = doc.get("recovery_summary") if isinstance(doc.get("recovery_summary"), dict) else {}
         used_pre_reset = bool(rs.get("pre_reset_dwc3")) or any(
@@ -751,6 +762,9 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
         "pre_reset_runs": pre_reset_runs,
         "pre_reset_pass_count": pre_reset_pass,
         "pre_reset_pass_rate_pct": round((pre_reset_pass * 100.0 / pre_reset_runs), 1) if pre_reset_runs > 0 else 0.0,
+        "usb_host_link_down_prevented": link_down_prevented,
+        "advisory_ready_runs": advisory_ready_runs,
+        "advisory_ready_pass_count": advisory_ready_pass,
         "max_fail_streak": max_fail_streak,
         "streak_alert": max_fail_streak >= 2,
         "dt_to_fastboot_s": dt_stats,
@@ -769,6 +783,7 @@ def format_usb_trend_markdown(summary: dict[str, Any]) -> str:
             f"| 总轮数 / 通过 | `{summary['pass_count']}/{summary['total_runs']}` (`{summary['pass_rate_pct']}%`) |",
             f"| `kicks=0` 一次直通 | `{summary['kicks0_pass_count']}` |",
             f"| `pre_reset_dwc3` 路径通过 | `{summary.get('pre_reset_pass_count', 0)}/{summary.get('pre_reset_runs', 0)}` (`{summary.get('pre_reset_pass_rate_pct', 0.0)}%`) |",
+            f"| 冷静门控 `ready` / 拦截盲踢 `USB_HOST_LINK_DOWN` | `{summary.get('advisory_ready_pass_count', 0)}/{summary.get('advisory_ready_runs', 0)}` / `{summary.get('usb_host_link_down_prevented', 0)}` |",
             f"| `usbkick` 恢复次数 / 总次数 | `{summary['kick_recoveries']}/{summary['total_kicks']}` |",
             f"| `dt_to_fastboot_s` P50 / P95 / Max | `{dt.get('p50')}` / `{dt.get('p95')}` / `{dt.get('max')}` s |",
             f"| 最大连续失败 / 熔断告警 | `{summary['max_fail_streak']}` (`alert={summary['streak_alert']}`) |",

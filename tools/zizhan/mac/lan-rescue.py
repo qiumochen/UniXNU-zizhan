@@ -441,12 +441,13 @@ def assess_usb_cooldown(
     min_cooldown_s: float = 1800.0,
     android_uptime_s: float | None = None,
     wired_adb_present: bool | None = None,
+    min_android_uptime_s: float = 2400.0,
 ) -> dict[str, Any]:
-    """DU-364/DU-365/DU-431: Read-only USB-A fastboot cooldown advisor based on recent heavy ADB OS-trial
-    readbacks, clean Android reboot markers, and usb-attach logs.
-    Controlled 4-run forensics (2t141glz/q2svk2xj PASS vs k_jbvo6l/1f7qtzut FAIL) showed heavy ADB
-    in the SAME Android boot (without an intervening reboot or ABL return) latches USB-A fastboot even
-    after >40m wait; clean post-reboot sessions with >=40m quiet cooldown passed 2/2."""
+    """DU-364/DU-365/DU-431/DU-538/DU-551: Read-only 3-factor USB-A fastboot cooldown advisor.
+    Controlled 8-run forensics (5/5 PASS vs 0/3 FAIL) established 3 necessary conditions for
+    zero-replug fastboot: (1) same_boot_heavy_adb=False, (2) wired_adb_present=True, and
+    (3) >=40m (2400s) quiet residence in the current clean Android boot (n8epji3i failed at
+    uptime_s=474s despite wired ADB + clean boot)."""
     now = time.time() if now_ts is None else float(now_ts)
     last_adb_path = None
     last_adb_age_s: float | None = None
@@ -466,17 +467,21 @@ def assess_usb_cooldown(
     last_usb_mtime: float | None = None
     logs_dir = src_root / "logs"
     if logs_dir.is_dir():
-        u_logs = list(logs_dir.glob("usb-attach-*.json"))
-        if u_logs:
-            newest_u = max(u_logs, key=lambda p: p.stat().st_mtime)
-            last_usb_mtime = newest_u.stat().st_mtime
-            last_usb_age_s = max(0.0, round(now - last_usb_mtime, 1))
+        u_logs = sorted(logs_dir.glob("usb-attach-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for cand_u in u_logs:
             try:
-                ud = json.loads(newest_u.read_text(encoding="utf-8", errors="replace"))
+                if cand_u.stat().st_size == 0:
+                    continue
+                ud = json.loads(cand_u.read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(ud, dict) or not ud.get("status"):
+                    continue
+                last_usb_mtime = cand_u.stat().st_mtime
+                last_usb_age_s = max(0.0, round(now - last_usb_mtime, 1))
                 last_usb_status = ud.get("status")
                 last_usb_reason = ud.get("reason")
+                break
             except (OSError, json.JSONDecodeError):
-                pass
+                continue
 
     last_clean_reboot_mtime: float | None = None
     reboot_marker = src_root / "work" / ".zizhan-last-android-reboot"
@@ -506,11 +511,16 @@ def assess_usb_cooldown(
         wait_s = max(wait_s, rem)
         reasons.append(f"recent_heavy_adb_os_trial({last_adb_age_s}s<{int(min_cooldown_s)}s)")
     if last_usb_status == "FAIL" and last_usb_reason == "NO_FASTBOOT" and last_usb_age_s is not None:
-        abl_window_s = 1200.0
+        # DU-551: ~20m ABL auto-return + 40m quiet Android residence = 3600s total window.
+        abl_window_s = 3600.0
         if last_usb_age_s < abl_window_s:
             rem = round(abl_window_s - last_usb_age_s, 1)
             wait_s = max(wait_s, rem)
             reasons.append(f"recent_no_fastboot_abl_return({last_usb_age_s}s<{int(abl_window_s)}s)")
+    if android_uptime_s is not None and android_uptime_s >= 0 and android_uptime_s < min_android_uptime_s:
+        rem = round(min_android_uptime_s - float(android_uptime_s), 1)
+        wait_s = max(wait_s, rem)
+        reasons.append(f"short_android_uptime({int(android_uptime_s)}s<{int(min_android_uptime_s)}s)")
     if same_boot_heavy_adb:
         reasons.append("heavy_adb_in_same_android_boot(reboot_android_then_cooldown)")
     if wired_adb_present is False:

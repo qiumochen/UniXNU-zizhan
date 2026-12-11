@@ -349,9 +349,10 @@ def main():
     work = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
     logs = work / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(prefix="usb-attach-", suffix=".json", dir=logs)
     tools_dir = Path(__file__).resolve().parent
+    # DU-551: Snapshot cooldown advisory BEFORE mkstemp() so the new 0-byte log never shadows the previous attach log.
     cooldown_advisory = collect_cooldown_advisory(tools_dir)
+    descriptor, name = tempfile.mkstemp(prefix="usb-attach-", suffix=".json", dir=logs)
     attach = Attach(tools_dir, args.timeout, args.settle,
                     args.max_kicks, args.kick_interval, args.initial_wait,
                     pre_reset_dwc3=args.pre_reset_dwc3,

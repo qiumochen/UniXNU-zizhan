@@ -290,6 +290,25 @@ class DailyUseRegressionTests(unittest.TestCase):
         self.assertEqual(len(plan2["waves"]), 1)
         self.assertIn("DU-495", plan2["waves"][0]["items"])
 
+    def test_du554_usb_trend_advisory_and_link_down(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "usb-attach-1.json"
+            p2 = Path(td) / "usb-attach-2.json"
+            p1.write_text(
+                json.dumps({"status": "PASS", "reason": "READY", "cooldown_advisory": {"recommended_action": "ready"}}),
+                encoding="utf-8",
+            )
+            p2.write_text(
+                json.dumps({"status": "FAIL", "reason": "USB_HOST_LINK_DOWN", "cooldown_advisory": {"recommended_action": "check_wired_usb_or_replug"}}),
+                encoding="utf-8",
+            )
+            doc = mod.aggregate_usb_attach_trends([p1, p2])
+            self.assertEqual(doc["usb_host_link_down_prevented"], 1)
+            self.assertEqual(doc["advisory_ready_runs"], 1)
+            self.assertEqual(doc["advisory_ready_pass_count"], 1)
+            md = mod.format_usb_trend_markdown(doc)
+            self.assertIn("USB_HOST_LINK_DOWN", md)
+
 
 if __name__ == "__main__":
     unittest.main()

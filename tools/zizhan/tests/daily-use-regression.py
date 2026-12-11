@@ -281,10 +281,14 @@ class DailyUseRegressionTests(unittest.TestCase):
     def test_du483_wave_100apps_catalog_plan(self) -> None:
         ids = [w["id"] for w in mod.WAVE_CATALOG]
         self.assertIn("wave-100apps", ids)
+        self.assertIn("wave-du495-v66", ids)
         plan = mod.plan_verification_waves("wave-100apps", None, Path("/tmp/du483-out"))
         self.assertEqual(len(plan["waves"]), 1)
         self.assertEqual(plan["waves"][0]["id"], "wave-100apps")
         self.assertIn("DU-473", plan["waves"][0]["items"])
+        plan2 = mod.plan_verification_waves("wave-du495-v66", None, Path("/tmp/du514-out"))
+        self.assertEqual(len(plan2["waves"]), 1)
+        self.assertIn("DU-495", plan2["waves"][0]["items"])
 
 
 if __name__ == "__main__":

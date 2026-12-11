@@ -131,6 +131,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": False,
     },
     {
+        "id": "wave-du495-v66",
+        "title": "fix-phase24-v66-64g Global Metal Guard + Photos Alert/Zoom/MOV + 91/100 Recheck (DU-491/DU-495/DU-497)",
+        "items": ["DU-121", "DU-144", "DU-145", "DU-491", "DU-495", "DU-497", "DU-506", "DU-511"],
+        "estimated_min": 8,
+        "needs_special_image": False,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

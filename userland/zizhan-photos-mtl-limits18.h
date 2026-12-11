@@ -713,6 +713,32 @@ static signed char zizhan_mtl_device_has_uma_yes(id self, SEL _cmd)
     return 1;
 }
 
+/* DU-511: Runtime floor for -[_MTLDevice maxThreadgroupMemoryLength] (Adreno 730 Vulkan
+ * maxComputeSharedMemorySize = 32 KiB; prevents divide-by-zero / compute-kernel rejection). */
+static pthread_mutex_t g_zizhan_mtl_tg_lock = PTHREAD_MUTEX_INITIALIZER;
+static ZizhanMtlMaxBufHookSlot g_zizhan_mtl_tg_hooks[ZIZHAN_MTL_ARCH_MAX_HOOKS];
+static uint32_t g_zizhan_mtl_tg_hook_count = 0u;
+
+static uint64_t zizhan_mtl_device_max_tg_mem_imp(id self, SEL _cmd)
+{
+    ZizhanMtlMaxBufFn orig = NULL;
+    const uint32_t n = __atomic_load_n(&g_zizhan_mtl_tg_hook_count, __ATOMIC_ACQUIRE);
+    if (self && n > 0u) {
+        Class c = object_getClass(self);
+        while (c != Nil && !orig) {
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (g_zizhan_mtl_tg_hooks[i].cls == c) {
+                    orig = g_zizhan_mtl_tg_hooks[i].orig_imp;
+                    break;
+                }
+            }
+            c = class_getSuperclass(c);
+        }
+    }
+    uint64_t raw = orig ? orig(self, _cmd) : 0ull;
+    return (raw >= 16384ull) ? raw : 32768ull;
+}
+
 static inline bool zizhan_mtl_hook_max_buffer_and_uma_class(Class cls, bool log_stderr)
 {
     if (!cls) {
@@ -758,6 +784,31 @@ static inline bool zizhan_mtl_hook_max_buffer_and_uma_class(Class cls, bool log_
         pthread_mutex_unlock(&g_zizhan_mtl_mb_lock);
         any = true;
     }
+    SEL sTg = sel_registerName("maxThreadgroupMemoryLength");
+    Method mTg = class_getInstanceMethod(cls, sTg);
+    if (mTg) {
+        pthread_mutex_lock(&g_zizhan_mtl_tg_lock);
+        const uint32_t nt = __atomic_load_n(&g_zizhan_mtl_tg_hook_count, __ATOMIC_RELAXED);
+        bool alreadyTg = (method_getImplementation(mTg) == (IMP)zizhan_mtl_device_max_tg_mem_imp);
+        for (uint32_t i = 0u; i < nt; ++i) {
+            if (g_zizhan_mtl_tg_hooks[i].method == mTg) {
+                alreadyTg = true;
+                break;
+            }
+        }
+        if (alreadyTg) {
+            any = true;
+        } else if (nt < ZIZHAN_MTL_ARCH_MAX_HOOKS) {
+            ZizhanMtlMaxBufFn prevTg = (ZizhanMtlMaxBufFn)method_getImplementation(mTg);
+            g_zizhan_mtl_tg_hooks[nt].method = mTg;
+            g_zizhan_mtl_tg_hooks[nt].cls = cls;
+            g_zizhan_mtl_tg_hooks[nt].orig_imp = prevTg;
+            __atomic_store_n(&g_zizhan_mtl_tg_hook_count, nt + 1u, __ATOMIC_RELEASE);
+            (void)method_setImplementation(mTg, (IMP)zizhan_mtl_device_max_tg_mem_imp);
+            any = true;
+        }
+        pthread_mutex_unlock(&g_zizhan_mtl_tg_lock);
+    }
     return any;
 }
 
@@ -794,6 +845,14 @@ static inline uint64_t zizhan_mtl_safe_max_buffer_bytes(uint64_t reported_bytes)
         return reported_bytes;
     }
     return 256ull << 20; /* 256 MiB safe single-allocation floor */
+}
+
+static inline uint64_t zizhan_mtl_safe_threadgroup_mem_bytes(uint64_t reported_bytes)
+{
+    if (reported_bytes >= 16384ull) {
+        return reported_bytes;
+    }
+    return 32768ull; /* 32 KiB matching Adreno 730 Vulkan maxComputeSharedMemorySize */
 }
 
 #endif /* ZIZHAN_PHOTOS_MTL_LIMITS18_H */

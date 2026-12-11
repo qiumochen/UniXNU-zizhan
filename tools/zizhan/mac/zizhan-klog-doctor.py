@@ -989,15 +989,21 @@ def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
     ms_re = re.compile(
         r"MiniIOSurface:\s+create failed\s+(0x[0-9a-fA-F]+):\s+(\d+)x(\d+)\s+format\s+(0x[0-9a-fA-F]+)"
     )
-    minisurf_failures = [
-        {
+    minisurf_failures: list[dict[str, Any]] = []
+    minisurf_zero_dim_rejected = 0
+    for m in ms_re.finditer(console_text):
+        w_val = int(m.group(2))
+        h_val = int(m.group(3))
+        if w_val == 0 and h_val == 0:
+            # DU-513: Legitimate kernel rejection of 0x0 surface requests is not an XNU 0057 1D bug.
+            minisurf_zero_dim_rejected += 1
+            continue
+        minisurf_failures.append({
             "ret": m.group(1),
-            "width": int(m.group(2)),
-            "height": int(m.group(3)),
+            "width": w_val,
+            "height": h_val,
             "format": m.group(4),
-        }
-        for m in ms_re.finditer(console_text)
-    ]
+        })
 
     mtl_arch_nil_count = len(re.findall(r"Target device architecture is nil", console_text))
     return {
@@ -1005,6 +1011,7 @@ def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
         "metal_oom_procs": oom_procs,
         "window_64m_near_oom": window_near_oom,
         "minisurf_create_failed": minisurf_failures,
+        "minisurf_zero_dim_rejected": minisurf_zero_dim_rejected,
         "mtl_arch_nil_count": mtl_arch_nil_count,
     }
 

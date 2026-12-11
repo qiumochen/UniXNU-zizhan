@@ -1026,6 +1026,28 @@
 
 ---
 
+## 二（续二十三）、Phase 25 Metal Compute 共享内存兜底、零误报诊断与实机长稳冲刺（`DU-511` .. `DU-525`，2026-12-11 自动续补）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-511** | `userland/zizhan-photos-mtl-limits18.h` + `ZizhanCompatSuite` 补齐 `-[_MTLDevice maxThreadgroupMemoryLength]`（`32 KiB` Adreno 730 兜底） | 为计算着色器/游戏/AI App 补齐 `<16 KiB` 兜底 `32 KiB` 共享内存上限，并在 `gfxprobe` 输出 `mtl_tg_mem_bytes` + ASan/UBSan 单测 | `photos-proc-match` + `build-apps.sh` + arm64 `-Werror` PASS | `DONE` | 2026-12-11：在 `zizhan-photos-mtl-limits18.h` 落地 `zizhan_mtl_device_max_tg_mem_imp`（`>=16 KiB` 保原值，否则兜底 `32768 B`）与 `zizhan_mtl_safe_threadgroup_mem_bytes()`，在 `ZizhanCompatSuite.m` `gfxprobe` 输出 `mtl_tg_mem_bytes`，`photos-proc-match` + `build-apps.sh` + arm64 `-Werror` 全绿 |
+| **DU-512** | `userland/zizhan-ipa-install18.h` 畸形/截断 ZIP EOCD 与路径穿越模糊测试加固 | 验证损坏压缩包、非法 `../` 与超长 comment 均安全拒收零越界零崩 | `ipa-install18.py` ASan/UBSan PASS | `TODO` | |
+| **DU-513** | `tools/zizhan/mac/zizhan-klog-doctor.py` 精准区分 `MiniIOSurface 0x0` 合法拒收与真实非零创建失败 | 将 `0x0` 合法拒绝单独计入 `minisurf_zero_dim_rejected` 消除 XNU `0057` 误告警 + 单测 | `zizhan-klog-doctor.py` 15/15 PASS | `DONE` | 2026-12-11：在 `zizhan-klog-doctor.py` 拆出 `minisurf_zero_dim_rejected`，实测 `wave-du458` 告警清零（`minisurf_create_failed=[]`, `zero_dim_rejected=2`），`zizhan-klog-doctor.py` 15/15 PASS |
+| **DU-514** | `tools/zizhan/mac/daily-use-regression.py` 编排 `wave-du495-v66` 并备齐端到端剧本 `run-wave-du495-v66.py` | 封装 `fix-phase24-v66-64g` 全局 Metal + Photos 弹窗/缩放/视频 + `pocket8`/`TrollStoreRemoteHelper` 91/100 补拍剧本 + dry-run/单测 | `daily-use-regression.py` 10/10 + dry-run PASS | `DONE` | 2026-12-11：新建并 dry-run 验通 `work/ipa-compat-1210/run-wave-du495-v66.py`（带 3 次超时熔断），在 `daily-use-regression.py` `WAVE_CATALOG` 新增 `wave-du495-v66`，`tests/daily-use-regression.py` 10/10 PASS |
+| **DU-515** | `userland/zizhan-stock-camera18.h` 音频静音缓冲与录像异常中断原子清理深度单测 | 验证中途 OOM/磁盘满/切镜后无残留半成品临时 `.mov` 与锁死状态 | `stock-camera18.py` + `sw-avmux18.py` PASS | `TODO` | |
+| **DU-516** | `userland/ui_compat18.c` `UIPasteboard` / `UNUserNotificationCenter` 跨进程并发防崩与空参边界审计 | 复核系统权限弹窗与后台触发本地通知边界，确保 0 空指针 0 死锁 | arm64 `-Werror` + 主机回归 PASS | `TODO` | |
+| **DU-517** | `tools/zizhan/mac/zctl.py` `verify-wave` 增加 `mtl_tg_mem_bytes >= 16384` 与 `fullsmoke` 结果自动汇总 | 让单次 `verify-wave` 同时报告 `gfxprobe` 6 项断言与 `fullsmoke` 9 项明细 | `zctl-health.py` PASS | `TODO` | |
+| **DU-518** | 实机波次 `DU-492`（`DU-150` `out/phase7-v14-gyromag-silent` 陀螺仪/磁力计虚拟 HID 桥）验收与归档 | `~16:27 CST` 满 45m 冷静窗后单次静音实机验证并干净回落 Android | 0 红线 + 陀螺/磁力计数据流 PASS | `TODO` | `task-9216` 定时触发 |
+| **DU-519** | 实机刷盘 `DU-494`（`os-trial-edit.py fix-phase24-v66-64g --ui --activate --reboot-android-after`） | 将 `DU-474`/`475`/`477`/`478`/`480`/`491`/`497`/`500`/`506`/`511` 全部落盘整盘回读并干净重启开启 45m 冷静窗 | whole-OS SHA-256 回读 PASS + 干净重启 | `TODO` | 紧接 `DU-518` 回落 Android 后执行 |
+| **DU-520** | 实机波次 `DU-495`（`run-wave-du495-v66.py`：`gfxprobe` 6/6 全绿 + Photos 全屏缩放/视频 + 91/100 补拍） | 在 `fix-phase24-v66-64g` 干净冷静窗单次静音实机闭环 | `verify-wave PASS` + `gfxprobe_checks.all_ok=True` | `TODO` | 排在 `DU-519` 干净冷静窗后 |
+| **DU-521** | 实机波次 `DU-493`（`DU-80`/`DU-393` 60 分钟满贯长稳压测 `run-soak60.py`） | 60 分钟 12×5m 混合高强度日用，产出零红线时序日报 | 60m 0 红线 0 失联 0 OOM | `TODO` | 排在 `DU-520` 后或同波次后段 |
+| **DU-522** | 公开文档（`APP-COMPAT-MATRIX.zh.md`/`DAILY-USE-READINESS-SUMMARY.zh.md`/`COMPAT-FIXES-INDEX.zh.md`）同步实机闭环成果 | 0 断链 0 隐私泄露 中英口径一致 | `repo-hygiene.py` 5/5 PASS | `TODO` | |
+| **DU-523** | 双核 `gpu-v21`/`ci-v21` 增量编译与离线 `*-attended` 包同步校验（按需） | `cmdline <= 1020 B`, `ADT > 600 KB`, `dups=[]`, attended 拒启 `rc=2` | 双核+双包全绿 | `TODO` | |
+| **DU-524** | Phase 25 全量三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `porting-record` 16/16 终审 | 100% PASS | 100% PASS | `TODO` | |
+| **DU-525** | Phase 25 收官与自动续补 Phase 26（保持活跃队列 >=5 项不断档） | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿 | GitHub CI 全绿，无缝续跑 | `TODO` | |
+
+---
+
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）
 
 | ID | 事项 | 停放原因 | 解封条件 |

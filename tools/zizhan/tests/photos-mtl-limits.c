@@ -558,11 +558,14 @@ static void test_du480_mtl_max_buffer_and_uma_guard(void)
     assert(zCls != Nil);
     assert(class_addMethod(zCls, sMb, (IMP)mock_ws_zero_imp, "Q16@0:8"));
     assert(class_addMethod(zCls, sUma, (IMP)mock_uma_no_imp, "c16@0:8"));
+    SEL sTg = sel_registerName("maxThreadgroupMemoryLength");
+    assert(class_addMethod(zCls, sTg, (IMP)mock_ws_zero_imp, "Q16@0:8"));
     objc_registerClassPair(zCls);
 
     Class okCls = objc_allocateClassPair(nsObj, "MockOkBufDevice", 0);
     assert(okCls != Nil);
     assert(class_addMethod(okCls, sMb, (IMP)mock_ws_512m_imp, "Q16@0:8"));
+    assert(class_addMethod(okCls, sTg, (IMP)mock_ws_512m_imp, "Q16@0:8"));
     objc_registerClassPair(okCls);
 
     assert(zizhan_mtl_hook_max_buffer_and_uma_class(zCls, false));
@@ -579,7 +582,9 @@ static void test_du480_mtl_max_buffer_and_uma_guard(void)
     assert(zDev != nil && okDev != nil);
     assert(msg_u64(zDev, sMb) == (256ull << 20));
     assert(msg_bool(zDev, sUma) == 1);
+    assert(msg_u64(zDev, sTg) == 32768ull);
     assert(msg_u64(okDev, sMb) == (512ull << 20));
+    assert(msg_u64(okDev, sTg) == (512ull << 20));
     msg_rel(zDev, sRel);
     msg_rel(okDev, sRel);
 }
@@ -604,6 +609,9 @@ int main(void)
     assert(zizhan_mtl_safe_max_buffer_bytes(0ull) == (256ull << 20));
     assert(zizhan_mtl_safe_max_buffer_bytes(4ull << 20) == (256ull << 20));
     assert(zizhan_mtl_safe_max_buffer_bytes(512ull << 20) == (512ull << 20));
+    assert(zizhan_mtl_safe_threadgroup_mem_bytes(0ull) == 32768ull);
+    assert(zizhan_mtl_safe_threadgroup_mem_bytes(4096ull) == 32768ull);
+    assert(zizhan_mtl_safe_threadgroup_mem_bytes(65536ull) == 65536ull);
     puts("PASS photos-mtl-limits: _MTLDevice & NativeBridgeMetalDevice limits + RO-page/pool fuzz + VisionKit/MPS & CoreML/Metal capacity guard");
     return 0;
 }

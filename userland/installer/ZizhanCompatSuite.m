@@ -2020,6 +2020,7 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             BOOL okArch = NO;
             uint64_t wsBytes = 0ull;
             uint64_t maxBufBytes = 0ull;
+            uint64_t tgMemBytes = 0ull;
             BOOL hasUma = NO;
             void *mtlH = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
             if (mtlH) {
@@ -2050,6 +2051,10 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
                 if (dev && [dev respondsToSelector:sUma]) {
                     hasUma = ((BOOL (*)(id, SEL))objc_msgSend)(dev, sUma);
                 }
+                SEL sTg = sel_registerName("maxThreadgroupMemoryLength");
+                if (dev && [dev respondsToSelector:sTg]) {
+                    tgMemBytes = ((uint64_t (*)(id, SEL))objc_msgSend)(dev, sTg);
+                }
             }
             NSDictionary *rep = @{
                 @"ok": @(okSurf1D && okArch),
@@ -2058,6 +2063,7 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
                 @"mtl_arch_name": archName,
                 @"mtl_workset_bytes": @(wsBytes),
                 @"mtl_max_buf_bytes": @(maxBufBytes),
+                @"mtl_tg_mem_bytes": @(tgMemBytes),
                 @"mtl_has_uma": @(hasUma)
             };
             NSData *jd = [NSJSONSerialization dataWithJSONObject:rep options:0 error:nil];

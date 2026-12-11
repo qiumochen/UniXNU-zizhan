@@ -582,6 +582,27 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertTrue(any("0057" in w for w in doc["warnings"]))
             self.assertTrue(any("NBDevice -architecture" in w for w in doc["warnings"]))
 
+    def test_du513_zero_dim_minisurface_does_not_false_warn(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du513-") as td:
+            td_p = Path(td)
+            p = td_p / "zero_dim.txt"
+            j = td_p / "zero_dim.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "MiniIOSurface: create failed 0xe00002c2: 0x0 format 0x0 alloc 0",
+                        "MiniIOSurface: create failed 0xe00002c2: 0x0 format 0x0 alloc 0",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            ga = doc["gpu_surface_anomalies"]
+            self.assertEqual(ga["minisurf_create_failed"], [])
+            self.assertEqual(ga["minisurf_zero_dim_rejected"], 2)
+            self.assertFalse(any("0057" in w for w in doc["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -766,7 +766,10 @@ class TestZctlHealth(unittest.TestCase):
             (wd / "klog.txt").write_text(
                 "Darwin Kernel Version 24.6.0\n"
                 "ZIZHAN_CAM_STREAM: IMX766 DIAG try=0 rdi0=0x813f90 bytes=0/0\n"
-                "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG2 mode=0 fifo=0x1 cur_addr=0x9f540040\n",
+                "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG2 mode=0 fifo=0x1 cur_addr=0x9f540040\n"
+                "ZIZHAN_STANDBY_BW: sleep-sync-boost -> MM0=6247d09f:1\n"
+                "[System Event] [100000000] [INFO] [Subsystem: iopmrd] [Event: Start Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 10, msg 5, tag 1\n"
+                "[System Event] [109600000] [INFO] [Subsystem: iopmrd] [Event: Finish Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 10, msg 5, tag 1\n",
                 encoding="utf-8",
             )
             (wd / "soak60-checkpoint.json").write_text(
@@ -787,6 +790,10 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(rep["soak60_summary"]["rounds_completed"], 12)
             self.assertEqual(rep["soak60_summary"]["batt_mv_delta"], -20)
             self.assertEqual(rep["soak60_summary"]["max_cpu_thermal_lvl"], 1)
+            self.assertEqual(rep["sleep_health"]["sleep_sync_boost_count"], 1)
+            self.assertEqual(rep["sleep_health"]["sleep_trans_count"], 1)
+            self.assertAlmostEqual(rep["sleep_health"]["sleep_trans_max_s"], 0.5, places=2)
+            self.assertEqual(rep["sleep_health"]["sleep_trans_unfinished"], 0)
 
 
 if __name__ == "__main__":

@@ -822,6 +822,16 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
     )
     anomalies = klog_doc.get("gpu_surface_anomalies") if isinstance(klog_doc, dict) else {}
     camera_imx766 = klog_doc.get("camera_imx766") if isinstance(klog_doc, dict) else {}
+    sleep_obj = klog_doc.get("sleep") if isinstance(klog_doc, dict) else {}
+    sleep_health = {
+        "wake_count": int(sleep_obj.get("wake_count") or 0) if isinstance(sleep_obj, dict) else 0,
+        "sleep_sync_boost_count": int(sleep_obj.get("sleep_sync_boost_count") or 0) if isinstance(sleep_obj, dict) else 0,
+        "sleep_trans_count": int(sleep_obj.get("sleep_trans_count") or 0) if isinstance(sleep_obj, dict) else 0,
+        "sleep_trans_max_s": float(sleep_obj.get("sleep_trans_max_s") or 0.0) if isinstance(sleep_obj, dict) else 0.0,
+        "sleep_trans_over_5s": int(sleep_obj.get("sleep_trans_over_5s") or 0) if isinstance(sleep_obj, dict) else 0,
+        "sleep_trans_unfinished": int(sleep_obj.get("sleep_trans_unfinished") or 0) if isinstance(sleep_obj, dict) else 0,
+        "sleep_aborted_count": int(sleep_obj.get("sleep_aborted_count") or 0) if isinstance(sleep_obj, dict) else 0,
+    }
     soak60_summary: dict[str, object] | None = None
     soak_p = wave_dir / "soak60-checkpoint.json"
     if soak_p.is_file():
@@ -858,6 +868,7 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         "non_fatal_boot_dhcp_only": non_fatal_boot_dhcp_only,
         "gpu_surface_anomalies": anomalies or {},
         "camera_imx766": camera_imx766 or {},
+        "sleep_health": sleep_health,
         "probes": probes,
         "warnings": warnings,
         "shot_count": len(shots),

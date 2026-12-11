@@ -152,6 +152,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": False,
     },
     {
+        "id": "wave-soak60-v22",
+        "title": "gpu-v22 (phase32-v22-silent, DU-616 RPMh deferred sleep floor) + fix-phase28-v67-64g 60-Minute Endurance Soak",
+        "items": ["DU-80", "DU-568", "DU-586", "DU-596", "DU-612", "DU-616"],
+        "estimated_min": 65,
+        "needs_special_image": False,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

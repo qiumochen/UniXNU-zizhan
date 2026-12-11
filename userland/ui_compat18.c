@@ -4753,6 +4753,85 @@ static CFStringRef zizhan_kc_item_key(CFDictionaryRef dict) {
     return res;
 }
 
+static bool zizhan_kc_is_plist_safe(CFTypeRef v, unsigned depth) {
+    if (!v || depth > 8u) {
+        return false;
+    }
+    const CFTypeID tid = CFGetTypeID(v);
+    if (tid == CFStringGetTypeID() || tid == CFDataGetTypeID() ||
+        tid == CFNumberGetTypeID() || tid == CFBooleanGetTypeID() ||
+        tid == CFDateGetTypeID()) {
+        return true;
+    }
+    if (tid == CFArrayGetTypeID()) {
+        const CFIndex n = CFArrayGetCount((CFArrayRef)v);
+        for (CFIndex i = 0; i < n; ++i) {
+            if (!zizhan_kc_is_plist_safe(CFArrayGetValueAtIndex((CFArrayRef)v, i), depth + 1u)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (tid == CFDictionaryGetTypeID()) {
+        const CFIndex n = CFDictionaryGetCount((CFDictionaryRef)v);
+        if (n == 0) {
+            return true;
+        }
+        if (n > 256) {
+            return false;
+        }
+        const void *ks[64], *vs[64];
+        const void **kbuf = (n <= 64) ? ks : (const void **)malloc((size_t)n * sizeof(void *));
+        const void **vbuf = (n <= 64) ? vs : (const void **)malloc((size_t)n * sizeof(void *));
+        bool ok = false;
+        if (kbuf && vbuf) {
+            CFDictionaryGetKeysAndValues((CFDictionaryRef)v, kbuf, vbuf);
+            ok = true;
+            for (CFIndex i = 0; i < n; ++i) {
+                if (!kbuf[i] || CFGetTypeID(kbuf[i]) != CFStringGetTypeID() ||
+                    !zizhan_kc_is_plist_safe(vbuf[i], depth + 1u)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (n > 64) {
+            free((void *)kbuf);
+            free((void *)vbuf);
+        }
+        return ok;
+    }
+    return false;
+}
+
+/* Strip non-plist CF values (e.g. SecAccessControlRef / LAContext) so CFPropertyListCreateData
+ * never fails with NULL / errSecNotAvailable (-25291) for modern biometric-aware apps (DU-354). */
+static void zizhan_kc_strip_non_plist(CFMutableDictionaryRef dict) {
+    if (!dict) {
+        return;
+    }
+    const CFIndex n = CFDictionaryGetCount(dict);
+    if (n <= 0) {
+        return;
+    }
+    const void *ks[64], *vs[64];
+    const void **kbuf = (n <= 64) ? ks : (const void **)malloc((size_t)n * sizeof(void *));
+    const void **vbuf = (n <= 64) ? vs : (const void **)malloc((size_t)n * sizeof(void *));
+    if (kbuf && vbuf) {
+        CFDictionaryGetKeysAndValues(dict, kbuf, vbuf);
+        for (CFIndex i = 0; i < n; ++i) {
+            if (!kbuf[i] || CFGetTypeID(kbuf[i]) != CFStringGetTypeID() ||
+                !zizhan_kc_is_plist_safe(vbuf[i], 0u)) {
+                CFDictionaryRemoveValue(dict, kbuf[i]);
+            }
+        }
+    }
+    if (n > 64) {
+        free((void *)kbuf);
+        free((void *)vbuf);
+    }
+}
+
 static OSStatus zizhan_hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     OSStatus st = gOrigSecItemAdd ? gOrigSecItemAdd(attributes, result) : -34018;
     if (st != -34018 && st != -25291) {
@@ -4783,6 +4862,7 @@ static OSStatus zizhan_hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *re
         if (entry) {
             CFDictionaryRemoveValue(entry, CFSTR("r_Data"));
             CFDictionaryRemoveValue(entry, CFSTR("r_Attributes"));
+            zizhan_kc_strip_non_plist(entry);
             CFDictionarySetValue(store, k, entry);
             if (zizhan_kc_save_locked(store)) {
                 outSt = 0;
@@ -4826,10 +4906,19 @@ static OSStatus zizhan_hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef
                 CFTypeRef rData = CFDictionaryGetValue(query, CFSTR("r_Data"));
                 CFTypeRef rAttr = CFDictionaryGetValue(query, CFSTR("r_Attributes"));
                 CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
-                if (rData == kCFBooleanTrue && rAttr != kCFBooleanTrue && vData) {
-                    *result = CFRetain(vData);
+                CFTypeRef mLimit = CFDictionaryGetValue(query, CFSTR("m_Limit"));
+                const bool wantAll = (mLimit && CFGetTypeID(mLimit) == CFStringGetTypeID() &&
+                                      CFStringCompare((CFStringRef)mLimit, CFSTR("m_LimitAll"), 0) == kCFCompareEqualTo);
+                CFTypeRef item = (rData == kCFBooleanTrue && rAttr != kCFBooleanTrue && vData)
+                    ? CFRetain(vData)
+                    : (CFTypeRef)CFDictionaryCreateCopy(NULL, entry);
+                if (wantAll && item) {
+                    const void *vals[1] = { item };
+                    CFArrayRef arr = CFArrayCreate(NULL, vals, 1, &kCFTypeArrayCallBacks);
+                    CFRelease(item);
+                    *result = arr;
                 } else {
-                    *result = CFDictionaryCreateCopy(NULL, entry);
+                    *result = item;
                 }
             }
         }
@@ -4884,6 +4973,7 @@ static OSStatus zizhan_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef
                         free((void *)uvals);
                     }
                 }
+                zizhan_kc_strip_non_plist(upd);
                 CFDictionarySetValue(store, k, upd);
                 CFRelease(upd);
                 if (zizhan_kc_save_locked(store)) {
@@ -4953,7 +5043,10 @@ static id zizhan_app_group_url(id self, SEL _cmd, id groupId) {
     if (orig) {
         return orig;
     }
-    const char *gid = groupId ? ((const char *(*)(id, SEL))objc_msgSend)(groupId, sel_registerName("UTF8String")) : NULL;
+    if (!groupId || CFGetTypeID((CFTypeRef)groupId) != CFStringGetTypeID()) {
+        return nil;
+    }
+    const char *gid = ((const char *(*)(id, SEL))objc_msgSend)(groupId, sel_registerName("UTF8String"));
     char safe[192];
     if (!zizhan_ipa_sanitize_app_group_id(gid, safe, sizeof(safe))) {
         return nil;
@@ -5009,7 +5102,7 @@ static void zizhan_hap_notif(id self, SEL _cmd, long ntype) {
  * keeps the Default session mode while the kernel arms the top receiver, and the getters report what
  * the caller asked for. Opt-outs: zizhan_longform_route=1, zizhan_voicechat_native=1. */
 static const char *zizhan_avas_utf8(id value) {
-    if (!value) {
+    if (!value || CFGetTypeID((CFTypeRef)value) != CFStringGetTypeID()) {
         return NULL;
     }
     return ((const char *(*)(id, SEL))objc_msgSend)(value, sel_registerName("UTF8String"));
@@ -5312,12 +5405,16 @@ static void zizhan_app_win_layout(id self, SEL _cmd) {
     static int queryInitialized = 0;
     static int cachedOuterView = 0;
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!queryInitialized || nowNs - lastQueryNs >= 500000000ull) {
-        queryInitialized = 1;
-        lastQueryNs = nowNs;
-        cachedOuterView = (zizhan_cam_ctl_query() >> 4) & 3;
+    const uint64_t prevNs = __atomic_load_n(&lastQueryNs, __ATOMIC_RELAXED);
+    const int inited = __atomic_load_n(&queryInitialized, __ATOMIC_ACQUIRE);
+    int curOuter = __atomic_load_n(&cachedOuterView, __ATOMIC_RELAXED);
+    if (!inited || nowNs < prevNs || nowNs - prevNs >= 500000000ull) {
+        curOuter = (zizhan_cam_ctl_query() >> 4) & 3;
+        __atomic_store_n(&cachedOuterView, curOuter, __ATOMIC_RELAXED);
+        __atomic_store_n(&lastQueryNs, nowNs, __ATOMIC_RELAXED);
+        __atomic_store_n(&queryInitialized, 1, __ATOMIC_RELEASE);
     }
-    const bool fit916 = (cachedOuterView == 3);
+    const bool fit916 = (curOuter == 3);
     const bool wasFit = objc_getAssociatedObject(self, &kDidFitKey) != nil;
     if (!fit916 && !wasFit) {
         return;

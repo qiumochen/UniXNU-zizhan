@@ -1,19 +1,19 @@
 # 待人工验证清单
 
-## 2026-12-11（最新 Phase 16 在场验收：`next-fix-1211-v17-attended`，`gpu-v17` + `fix-phase16-v63-64g` + 75 款生态矩阵 / 实机 66 款安装 / 57 款渲染 PASS）
+## 2026-12-11（最新 Phase 17 在场验收：`next-fix-1211-v18-attended`，`gpu-v18` + `fix-phase16-v63-64g` + 80 款生态矩阵 / 实机 66 款安装 / 57 款渲染 PASS）
 
-- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[75 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
-  - [x] **零物理拔插 Fastboot 突破 + `combo-bc` 实机满贯验收（`klog 481bb21d…` + `ace247b7…`，`12/12` 零容忍红线 = 0）**：长冷静窗下 `lan_pre_reset_dwc3` + `lan_reboot_bootloader` + `1× usbkick` 在 `3.1 s` 内无拔插恢复 `product: zizhan`；单次静音引导一举实机闭环 **`DU-146`**（Safari 8 标签）、**`DU-147`**（10 MiB 局域网传输 + `UIDocumentPicker` + Files）、**`DU-148`**（4 原生效率 App）、**`DU-149`**（多语言/撤销重做）、**`DU-152`/`153`**（5 中文商业 + 3 重 GPU 跨深睡 `0.11 s` 重连）、**`DU-154`**（`:8088` 3 连覆盖升级）、**`DU-174`**（50 MiB 局域网下载 SHA-256 `21.6 s`），以及 **Wave C 新装 30/34 款纯原生开源 App**，叠加第 15 批 5 款预检就绪包，使生态矩阵跃升至 **75 款（66 已安装 / 57 目视渲染 PASS）**！
-  - [x] **已刷入机内 OS 窗口 `fix-phase16-v63-64g`**（仅经 ADB `os-trial-edit.py` 增量 `6/102` 分块，OS `e2df430b8214 -> 10c32483a973`，`libpong-ui18.dylib` `cc8f2453bf78…`，整盘 SHA-256 回读 `PASS`）：在前序 `fix-phase15-v62-64g`（`DU-318` 缓冲区/未初始化栈修复 + `.framework` `cd_ident` 对齐 + `SIGPIPE` 忽略）基础上，新增 **`DU-338` 未展开宏 `$(PRODUCT_BUNDLE_IDENTIFIER)` 安全清洗** 与 **`DU-341` 录像中切镜头自动 `zscam_rec_stop()` 优雅落盘**。
-  - [x] **`gpu-v17`（`3ebbd7b884db…`）/`ci-v17`（`dc8fb14cb26e…`）双核最新**：合入 `ZizhanSlpiSensors.h` `step_quiesce()` 无符号时钟回拨下溢修复（Phase 16 无内核源码改动）；同步离线打包 `out/phase15-v17-silent`（`702c4980a2e3…`，100% 静音）与下方在场验收包。
-- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1211-v17-attended/pong-xnu-initial.img`（`161c93c06641…`，GPU 核 **`gpu-v17`** `3ebbd7b884db…`，**完整 `642,576 B` ADT**，`cmdline=943 B <= 1020 B`，`chosen=399 B <= 1020 B`，含 `thid_should_crash=0` + `0055` + `0056` + `DU-51` 睡眠降频后移 + `DU-155` `ZizhanAutosleepGuard` + `DU-297` SLPI 时钟回拨保护 + `DU-73` 真电量 + Metal SoftISP v2 + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**，且经 `daily-use-regression.py` 强制拒绝校验 `rc=2`）。
+- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[80 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
+  - [x] **零物理拔插 Fastboot 突破 + `combo-bc` 实机满贯验收（`klog 481bb21d…` + `ace247b7…`，`12/12` 零容忍红线 = 0）**：长冷静窗下 `lan_pre_reset_dwc3` + `lan_reboot_bootloader` + `1× usbkick` 在 `3.1 s` 内无拔插恢复 `product: zizhan`；单次静音引导一举实机闭环 **`DU-146..154`**、**`DU-174`**（50 MiB SHA-256 `21.6 s`）与 **Wave C 新装 30/34 款纯原生开源 App**，叠加第 15–16 批 10 款预检就绪包，生态矩阵正式突破 **80 款（66 已安装 / 57 目视渲染 PASS）**！
+  - [x] **已刷入机内 OS 窗口 `fix-phase16-v63-64g`**（仅经 ADB `os-trial-edit.py` 增量 `6/102` 分块，OS `10c32483a973`，`libpong-ui18.dylib` `cc8f2453bf78…`，整盘 SHA-256 回读 `PASS`）：含 `DU-318` 缓冲区修复、`.framework cd_ident` 对齐、`DU-338` 未展开宏清洗、`SIGPIPE` 忽略与 `DU-341` 录像切镜安全停录；Phase 17 源码新增 `DU-354` Keychain 非 plist 过滤 / `kSecMatchLimitAll` 数组返回、`DU-355` `${...}` 宏清洗、`DU-358` 内存告警停录与 `DU-363` 音频 HAL 空指针保护（待长冷静窗实机波次后再刷 `fix-phase17-v64-64g`）。
+  - [x] **`gpu-v18`（`5375f4de216c…`）/`ci-v18`（`dd6e81b2cec9…`）最新双核编过**：合入 `DU-359` `ZizhanSlpiSensors.h` `milli_from_f32` `e==20` 单调钳位与 `step_autobright` 时钟回拨防卡死真实修复；同步离线打包 `out/phase17-v18-silent`（`dfb4b72a6374…`，`cmdline=961 B`, `ADT=642,556 B`, `dups=[]`, 100% 静音）与下方在场验收包。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1211-v18-attended/pong-xnu-initial.img`（`718be938118d…`，GPU 核 **`gpu-v18`** `5375f4de216c…`，**完整 `642,576 B` ADT**，`cmdline=942 B <= 1020 B`，`dups=[]`，`chosen=399 B <= 1020 B`，含 `thid_should_crash=0` + `0055` + `0056` + `DU-51` 睡眠降频后移 + `DU-155` `ZizhanAutosleepGuard` + `DU-297`/`DU-359` SLPI 时钟回拨与单调保护 + `DU-73` 真电量 + Metal SoftISP v2 + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**，且经 `daily-use-regression.py` 强制拒绝校验 `rc=2`）。
   ```bash
   ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
     bash "$ZIZHAN_SRC/cycle.sh" \
-    "$ZIZHAN_SRC/out/next-fix-1211-v17-attended/pong-xnu-initial.img" \
-    next-fix-1211-v17-attended 1950
+    "$ZIZHAN_SRC/out/next-fix-1211-v18-attended/pong-xnu-initial.img" \
+    next-fix-1211-v18-attended 1950
   ```
-- **精简 15 分钟在场主观/物理签收剧本（其余 320+ 项均已无人实机/主机门禁验真）**：
+- **精简 15 分钟在场主观/物理签收剧本（其余 335+ 项均已无人实机/主机门禁验真）**：
   1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
   2. **（5 min）CAM-04 白天实景画质、原版相机双轨录像、原生 `Photos.app` 与 VRR 观感（`PARK-02` / `DU-08` / `DU-141` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` 拍照并切「录像」模式录一段短视频入库；打开原版桌面 `Photos.app` 查看刚拍照片/视频与全屏缩放浏览。
   3. **（5 min 可选）扩展物理项**：微信扫码登录态体验（`PARK-06`，`0055` 已消除 70.25 s 闪退）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）与 M3 离电脑启动两步零写入 RAM 预演（`PARK-04`）。

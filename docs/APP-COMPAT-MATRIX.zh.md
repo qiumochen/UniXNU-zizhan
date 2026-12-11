@@ -1,6 +1,6 @@
 # 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **75 款第三方 / 用户态应用**（含 **66 款已实机安装**、其中 **57 款实机首屏及交互渲染 `DEVICE_RENDER_PASS`**、**4 款嵌套 `.framework` `cd_ident`/未展开宏失配已在 `ZizhanInstaller.m` 根治刷入 `fix-phase16-v63-64g` 待复测**，以及 **第 15 批 5 款高实用纯原生 IPA 已完成 `READY_FOR_DEVICE` 预检**），并明确记录渲染引擎与系统能力边界。
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **80 款第三方 / 用户态应用**（含 **66 款已实机安装**、其中 **57 款实机首屏及交互渲染 `DEVICE_RENDER_PASS`**、**4 款嵌套 `.framework` `cd_ident`/未展开宏失配已在 `ZizhanInstaller.m` 根治刷入 `fix-phase16-v63-64g` 待复测**，以及 **第 15–16 批 10 款高实用纯原生 IPA 已完成新版 `zizhan-ipa-compat.py` `READY_FOR_DEVICE` 预检**），并明确记录渲染引擎与系统能力边界。
 
 - 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
 - 日常主力机就绪度总览见 [DAILY-USE-READINESS-SUMMARY.zh.md](DAILY-USE-READINESS-SUMMARY.zh.md)。
@@ -12,17 +12,17 @@
 
 | 维度 | 数量 | 说明 |
 | --- | ---: | --- |
-| **矩阵总计** | **75 款** | 5 款中文商业 App + 3 款自研设施 App + 67 款开源日用/工具/影音/模拟器 App（含第 8–14 批 34 款 Wave C 实机验证 + 第 15 批 5 款预检就绪） |
+| **矩阵总计** | **80 款** | 5 款中文商业 App + 3 款自研设施 App + 72 款开源日用/工具/影音/模拟器 App（含第 8–14 批 34 款 Wave C 实机验证 + 第 15–16 批 10 款预检就绪） |
 | **实机已安装（`MIInstallerClient ok=1`）** | **66 款** | 原 36 款 + Wave C 新装 30/34 款，均经 `ZizhanInstaller` v2（流式 4K Ad-hoc 重签 + XML/DER 双 entitlements + `cd_ident` 对齐）直装 |
 | **实机冷启渲染 PASS** | **57 款** | 原 31 款 + Wave C 实机目视与像素双核验 26 款（`klog` 12/12 零容忍红线 = 0、0 GPU 缺槽、0 核心守护进程崩溃） |
 | **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（已安装，前台 ~3.3 s `SIGABRT`，已定界） |
 | **已安装但需复测 / 已知早退（纯原生）** | **5 款** | `SameBoy`（`sdk 27.1` 缺失 `@rpath/libswiftCoreMedia.dylib`）；`misaka`（`DU-335` 实锤 6.14 s KFD 利用链自断言）；`TrollApps` / `WDBRemoveThreeAppLimit` / `ControlConfig`（`ok=1` 已装，Wave C 截屏时被前台通知弹窗遮挡待清弹窗复核） |
-| **待复测安装（嵌套 `.framework` 签名与宏展开已修）** | **4 款** | `Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`（Wave C 实机暴露 `Frameworks/*.framework` `cd_ident` 与 `$(PRODUCT_BUNDLE_IDENTIFIER)` 未展开宏，已在 `ZizhanInstaller.m` `reqExtId` + `DU-338` 宏清洗根治并刷入 `fix-phase16-v63-64g`） |
-| **第 15 批预检就绪待装（`READY_FOR_DEVICE`）** | **5 款** | `winston` / `LiLite` / `LBox` / `IPAID` / `ForgeSign`（`DU-339` 零 Flutter 纯原生、0 BundleID 冲突，A/B 级全绿待 Wave B2 上机） |
+| **待复测安装（嵌套 `.framework` 签名与宏展开已修）** | **4 款** | `Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`（Wave C 实机暴露 `Frameworks/*.framework` `cd_ident` 与 `$(PRODUCT_BUNDLE_IDENTIFIER)` 未展开宏，已在 `ZizhanInstaller.m` `reqExtId` + `DU-338`/`DU-355` `$(...)`/`${...}` 宏清洗根治并刷入 `fix-phase16-v63-64g`） |
+| **第 15–16 批预检就绪待装（`READY_FOR_DEVICE`）** | **10 款** | 第 15 批 5 款（`winston`/`LiLite`/`LBox`/`IPAID`/`ForgeSign`）+ 第 16 批 5 款（`BatteryInfo`/`Antoine`/`MuffinStore`/`SuperIcons`/`TrollNonce`，均零 Flutter、零缺失 `@rpath`、0 冲突） |
 
 ---
 
-## 二、75 款应用兼容总表
+## 二、80 款应用兼容总表
 
 ### A. 中文主流商业 App（5 款 — 5/5 实机安装 + 5/5 渲染与深水交互 PASS）
 
@@ -133,6 +133,16 @@
 | 73 | **LBox** (`Lolendor.LBox`) | 实用工具箱 | 原生 SwiftUI / UIKit（iOS 17.6） | 第 15 批（`DU-339`） | `READY_FOR_DEVICE` | A 级预检全绿，零 Flutter、0 私有权限冲突 |
 | 74 | **IPAID** (`com.shplash.ipaid`, `2.0`) | 包管理 / 分析工具 | 原生 Swift / UIKit（iOS 14.0） | 第 15 批（`DU-339`） | `READY_FOR_DEVICE` | A 级预检全绿，零 Flutter、兼容 iOS 18.7 |
 | 75 | **ForgeSign** (`com.forgesign.mobile`, `2.8.9`) | 签名与开发工具 | 原生 Swift / UIKit（iOS 16.0） | 第 15 批（`DU-339`） | `READY_FOR_DEVICE` | A 级预检全绿（自动剔除预检不通过的 `min_os=26.0` `PixAP` 与 `UNSIGNED_NO_4K_PAD` `PopcornTimeiOS`） |
+
+### H. 第 16 批高实用纯原生开源 App（5 款 — `DU-357` 升级版静态预检 `5/5 READY_FOR_DEVICE`，80 款生态达成）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 预检与兼容结论 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 76 | **BatteryInfo** (`com.developlab.BatteryInfo`, `1.2.2`) | 电池健康信息 | 原生 Swift / UIKit（iOS 12.2） | 第 16 批（`DU-357`） | `READY_FOR_DEVICE` | 零 Flutter、0 冲突，通过升级版 `zizhan-ipa-compat.py` 预检 |
+| 77 | **Antoine** (`com.serena.Antoine`, `1.3`) | 系统日志查看器 | 原生 Swift / UIKit（iOS 13.0） | 第 16 批（`DU-357`） | `READY_FOR_DEVICE` | 零 Flutter、0 冲突，主包 `cd_ident` 由安装器自动对齐 |
+| 78 | **MuffinStore** (`dev.mineek.muffinstore`, `1.3`) | 应用版本工具 | 原生 ObjC/Swift / UIKit | 第 16 批（`DU-357`） | `READY_FOR_DEVICE` | 零 Flutter、0 冲突，通过升级版预检 |
+| 79 | **SuperIcons** (`com.huami.SuperIcons`, `2.1-4`) | 图标定制工具 | 原生 Swift / UIKit（iOS 14.0） | 第 16 批（`DU-357`） | `READY_FOR_DEVICE` | 零 Flutter、0 冲突，通过升级版预检 |
+| 80 | **TrollNonce** (`com.opa334.trollnonce`, `1.1.2`) | 系统实用工具 | 原生 ObjC / UIKit | 第 16 批（`DU-357`） | `READY_FOR_DEVICE` | 零 Flutter、0 冲突（同步靠 `WARN_MISSING_RPATH_DYLIB` 自动拦截缺失 `Geranium.debug.dylib` 的候选包） |
 
 ---
 

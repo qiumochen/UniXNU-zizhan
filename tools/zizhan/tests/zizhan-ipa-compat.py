@@ -750,6 +750,52 @@ class IpaCompatHostTests(unittest.TestCase):
             self.assertEqual(doc["min_os_distribution"], {"15.0": 2, "16.0": 1})
             self.assertIn("Bundle ID 重复与版本冲突", out_md.read_text(encoding="utf-8"))
 
+    def test_du356_nested_framework_cd_ident_and_unexpanded_macro(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du356-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            fw_plist = plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "$(PRODUCT_BUNDLE_IDENTIFIER)",
+                    "CFBundleExecutable": "SSZipArchive",
+                }
+            )
+            fw_bin = build_macho_arm64(cd_ident="SSZipArchive.unsigned")
+            fw2_plist = plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "org.example.LibFoo",
+                    "CFBundleExecutable": "LibFoo",
+                }
+            )
+            fw2_bin = build_macho_arm64(cd_ident="arm64-apple")
+            write_synthetic_ipa(
+                ipa_dir / "nested_fw.ipa",
+                app_name="NestedFw",
+                bundle_id="com.example.nestedfw",
+                main_bin=build_macho_arm64(cd_ident="com.example.nestedfw"),
+                extra_entries=[
+                    ("Payload/NestedFw.app/Frameworks/SSZipArchive.framework/Info.plist", fw_plist, None),
+                    ("Payload/NestedFw.app/Frameworks/SSZipArchive.framework/SSZipArchive", fw_bin, None),
+                    ("Payload/NestedFw.app/Frameworks/LibFoo.framework/Info.plist", fw2_plist, None),
+                    ("Payload/NestedFw.app/Frameworks/LibFoo.framework/LibFoo", fw2_bin, None),
+                ],
+            )
+            out_json = work_dir / "du356.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertEqual(item["static_status"], "READY_FOR_DEVICE")
+            self.assertEqual(item["compat_grade"], "B_READY_WITH_WARNINGS")
+            self.assertIn("WARN_UNEXPANDED_XCODE_MACRO:Frameworks/SSZipArchive.framework/SSZipArchive", item["warnings"])
+            self.assertIn("WARN_CD_IDENT_MISMATCH:Frameworks/LibFoo.framework/LibFoo", item["warnings"])
+            self.assertEqual(len(item["unexpanded_macros"]), 1)
+            self.assertGreaterEqual(len(item["cd_ident_mismatches"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

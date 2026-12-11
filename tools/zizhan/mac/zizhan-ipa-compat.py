@@ -448,7 +448,7 @@ def _is_private_entitlement(key: str) -> bool:
 def _discover_expected_bundle_ids(
     zf: zipfile.ZipFile, app_prefix: str, main_exec: str, main_bundle_id: str
 ) -> dict[str, str]:
-    """Map main binary and nested `.appex`/`.xpc` executables to their Info.plist CFBundleIdentifier."""
+    """Map main binary and nested `.framework`/`.appex`/`.xpc` executables to their Info.plist CFBundleIdentifier."""
     expected: dict[str, str] = {f"{app_prefix}{main_exec}": main_bundle_id}
     names_set = set(zf.namelist())
     for name in sorted(names_set):
@@ -456,7 +456,11 @@ def _discover_expected_bundle_ids(
             continue
         rel = name[len(app_prefix) :]
         parts = rel.split("/")
-        if len(parts) < 2 or not (parts[-2].endswith(".appex") or parts[-2].endswith(".xpc")):
+        if len(parts) < 2 or not (
+            parts[-2].endswith(".framework")
+            or parts[-2].endswith(".appex")
+            or parts[-2].endswith(".xpc")
+        ):
             continue
         try:
             pl = plistlib.loads(zf.read(name))
@@ -588,6 +592,7 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         "flutter_impeller": False,
         "unweakened_injected_dylibs": [],
         "cd_ident_mismatches": [],
+        "unexpanded_macros": [],
         "frameworks": [],
         "frameworks_bytes": 0,
         "frameworks_share_pct": 0.0,
@@ -702,6 +707,7 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         priv_entitlements: set[str] = set()
         injected_dylibs: list[str] = []
         cd_mismatches: list[dict[str, str]] = []
+        unexpanded_macros: list[dict[str, str]] = []
         encrypted_bins: list[str] = []
         padding_fail: str | None = None
         arch_fail: str | None = None
@@ -740,6 +746,11 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
 
             exp_bid = expected_bids.get(member)
             cd_id = m_info.get("cd_ident")
+            if exp_bid and "$(" in exp_bid:
+                unexpanded_macros.append({"binary": rel, "bundle_id": exp_bid})
+                w_mac = f"WARN_UNEXPANDED_XCODE_MACRO:{rel}"
+                if w_mac not in warnings:
+                    warnings.append(w_mac)
             if exp_bid and cd_id and cd_id != exp_bid:
                 cd_mismatches.append({"binary": rel, "cd_ident": str(cd_id), "bundle_id": exp_bid})
                 w_cd = f"WARN_CD_IDENT_MISMATCH:{rel}"
@@ -835,6 +846,7 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         base["private_entitlements"] = sorted(priv_entitlements)
         base["unweakened_injected_dylibs"] = injected_dylibs
         base["cd_ident_mismatches"] = cd_mismatches
+        base["unexpanded_macros"] = unexpanded_macros
         base["frameworks"] = sorted(fw_set)
         base["missing_rpath_dylibs"] = sorted(missing_rpath)
         base["engine_tags"] = sorted(engines)

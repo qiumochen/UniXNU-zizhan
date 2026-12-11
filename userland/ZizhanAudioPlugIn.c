@@ -628,8 +628,13 @@ static inline int16_t toS16(Float32 v) {
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)o; (void)client; (void)secondary;
-    if (!ready()) return kAudioHardwareNotRunningError;
+    if (!ready() || !main || !info) {
+        return kAudioHardwareNotRunningError;
+    }
     if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream) {
+        if (!gOut) {
+            return kAudioHardwareNotRunningError;
+        }
         const Float32 *src = main;
         uint64_t t = zizhan_audio_hal_reconcile_write_cursor(
             gControl, &gHalSync, (uint64_t)info->mOutputTime.mSampleTime, frames,

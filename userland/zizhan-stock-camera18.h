@@ -1490,6 +1490,15 @@ static void zscam_app_background(id self, SEL _cmd, id app) {
     }
 }
 
+static void zscam_app_mem_warn(id self, SEL _cmd, id app) {
+    (void)self; (void)_cmd; (void)app;
+    if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+        fprintf(stderr, "ZIZHAN_STOCK_CAMERA: memory warning while recording -> graceful stop\n");
+        fflush(stderr);
+        zscam_rec_stop();
+    }
+}
+
 static void zscam_app_noop(id self, SEL _cmd, id app) {
     (void)self; (void)_cmd; (void)app;
 }
@@ -1527,6 +1536,8 @@ static void zizhan_stock_camera_install(const char *progname, bool disabled) {
                         (IMP)zscam_app_background, "v@:@");
     class_replaceMethod(del, sel_registerName("applicationWillTerminate:"),
                         (IMP)zscam_app_background, "v@:@");
+    class_replaceMethod(del, sel_registerName("applicationDidReceiveMemoryWarning:"),
+                        (IMP)zscam_app_mem_warn, "v@:@");
     class_replaceMethod(del, sel_registerName("applicationWillResignActive:"),
                         (IMP)zscam_app_noop, "v@:@");
     class_replaceMethod(del, sel_registerName("window"),

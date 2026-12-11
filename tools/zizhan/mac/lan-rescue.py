@@ -410,8 +410,64 @@ def audit_rollback(
     return report
 
 
+def assess_usb_cooldown(src_root: Path, now_ts: float | None = None, min_cooldown_s: float = 1800.0) -> dict[str, Any]:
+    """DU-364/DU-365: Read-only USB-A fastboot cooldown advisor based on recent heavy ADB OS-trial
+    readbacks and usb-attach logs (2t141glz PASS after 56m vs 6x3i9xh4/k_jbvo6l FAIL after 2-9m)."""
+    now = time.time() if now_ts is None else float(now_ts)
+    last_adb_path = None
+    last_adb_age_s: float | None = None
+    u_dir = src_root / "work" / "userland-22H374"
+    if u_dir.is_dir():
+        cands = list(u_dir.glob("*.preflight.json"))
+        if cands:
+            newest = max(cands, key=lambda p: p.stat().st_mtime)
+            last_adb_path = newest.name
+            last_adb_age_s = max(0.0, round(now - newest.stat().st_mtime, 1))
+
+    last_usb_status = None
+    last_usb_reason = None
+    last_usb_age_s: float | None = None
+    logs_dir = src_root / "logs"
+    if logs_dir.is_dir():
+        u_logs = list(logs_dir.glob("usb-attach-*.json"))
+        if u_logs:
+            newest_u = max(u_logs, key=lambda p: p.stat().st_mtime)
+            last_usb_age_s = max(0.0, round(now - newest_u.stat().st_mtime, 1))
+            try:
+                ud = json.loads(newest_u.read_text(encoding="utf-8", errors="replace"))
+                last_usb_status = ud.get("status")
+                last_usb_reason = ud.get("reason")
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    wait_s = 0.0
+    reasons: list[str] = []
+    if last_adb_age_s is not None and last_adb_age_s < min_cooldown_s:
+        rem = round(min_cooldown_s - last_adb_age_s, 1)
+        wait_s = max(wait_s, rem)
+        reasons.append(f"recent_heavy_adb_os_trial({last_adb_age_s}s<{int(min_cooldown_s)}s)")
+    if last_usb_status == "FAIL" and last_usb_reason == "NO_FASTBOOT" and last_usb_age_s is not None:
+        abl_window_s = 1200.0
+        if last_usb_age_s < abl_window_s:
+            rem = round(abl_window_s - last_usb_age_s, 1)
+            wait_s = max(wait_s, rem)
+            reasons.append(f"recent_no_fastboot_abl_return({last_usb_age_s}s<{int(abl_window_s)}s)")
+
+    return {
+        "safe_for_fastboot_without_replug": wait_s <= 0.0,
+        "recommended_wait_s": wait_s,
+        "min_heavy_adb_cooldown_s": min_cooldown_s,
+        "last_heavy_adb_file": last_adb_path,
+        "last_heavy_adb_age_s": last_adb_age_s,
+        "last_usb_attach_status": last_usb_status,
+        "last_usb_attach_reason": last_usb_reason,
+        "last_usb_attach_age_s": last_usb_age_s,
+        "reasons": reasons,
+    }
+
+
 def preflight_host(src_root: Path, min_free_gib: float = 10.0) -> dict[str, Any]:
-    """DU-287: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes)."""
+    """DU-287/DU-364: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, USB cooldown)."""
     import shutil
 
     diag = offline_diagnose(src_root)
@@ -433,6 +489,7 @@ def preflight_host(src_root: Path, min_free_gib: float = 10.0) -> dict[str, Any]
         "tools": tools_found,
         "host_anchors": diag["host_anchors"],
         "handoff_consistency": diag["handoff_consistency"],
+        "usb_cooldown": assess_usb_cooldown(src_root),
     }
 
 

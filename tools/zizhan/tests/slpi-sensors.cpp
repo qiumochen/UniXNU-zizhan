@@ -217,6 +217,32 @@ static void test_du297_monotonic_clock_rewind_and_burst_isolation() {
   assert(hs.transitions == 20u);
 }
 
+static void test_du359_f32_monotonic_clamp_and_autobright_rewind() {
+  /* DU-359 bug 1: e==20 large mantissa previously returned 2,097,151,875 while e==21 returned 2,000,000,000. */
+  const uint32_t max_e20_pos = (147u << 23) | 0x7fffffu; /* ~2.097e6 */
+  const uint32_t min_e21_pos = (148u << 23);             /* 2.097152e6 */
+  assert(milli_from_f32(max_e20_pos) == 2000000000);
+  assert(milli_from_f32(min_e21_pos) == 2000000000);
+  assert(milli_from_f32(max_e20_pos | 0x80000000u) == -2000000000);
+  assert(milli_from_f32(0x7fc00000u) == 0); /* qNaN */
+  assert(milli_from_f32(0x7f800000u) == 0); /* +Inf */
+  assert(milli_from_f32(0xff800000u) == 0); /* -Inf */
+
+  /* DU-359 bug 2: step_autobright clock rewind must re-anchor candidate_since_ms instead of wedging forever. */
+  AutoBrightness ab{};
+  uint32_t out = 0;
+  assert(step_autobright(ab, 30000, 700, 10000, &out));
+  /* Start bright candidate at t=50000 ms */
+  assert(!step_autobright(ab, 1000000, out, 50000, &out));
+  assert(ab.candidate_since_ms == 50000ull);
+  /* Clock rewinds to t=5000 ms -> re-anchors candidate_since_ms to 5000 instead of wedging until 52500 */
+  assert(!step_autobright(ab, 1000000, out, 5000, &out));
+  assert(ab.candidate_since_ms == 5000ull);
+  /* 2500 ms after re-anchored timestamp -> converges cleanly */
+  assert(step_autobright(ab, 1000000, out, 7500, &out));
+  assert(out == lux_to_dbv(1000000));
+}
+
 int main() {
   test_milli_f32();
   test_autobright_hysteresis_and_override();
@@ -226,6 +252,7 @@ int main() {
   test_imu_rotation_alignment();
   test_du244_sensor_stall_and_clock_wrap_isolation();
   test_du297_monotonic_clock_rewind_and_burst_isolation();
+  test_du359_f32_monotonic_clamp_and_autobright_rewind();
   printf("slpi-sensors: PASS\n");
   return 0;
 }

@@ -242,6 +242,27 @@ def main() -> None:
             assert pfdoc["ok"] is True and pfdoc["disk_ok"] is True
             assert pfdoc["tools"]["python3"] is True
             assert pfdoc["handoff_consistency"]["checked"] == 1
+            assert pfdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True
+
+            # DU-364/DU-365: Recent heavy ADB preflight.json + recent NO_FASTBOOT advise cooldown
+            (root / "work/userland-22H374").mkdir(parents=True, exist_ok=True)
+            (root / "work/userland-22H374/fix-test.preflight.json").write_text("{}", encoding="utf-8")
+            (root / "logs").mkdir(parents=True, exist_ok=True)
+            (root / "logs/usb-attach-test.json").write_text(
+                json.dumps({"status": "FAIL", "reason": "NO_FASTBOOT"}), encoding="utf-8"
+            )
+            r_cd = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_cd.returncode == 0, r_cd.stdout + r_cd.stderr
+            cddoc = json.loads(r_cd.stdout)
+            assert cddoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False
+            assert cddoc["usb_cooldown"]["recommended_wait_s"] > 1000.0
+            assert len(cddoc["usb_cooldown"]["reasons"]) == 2
 
             # Tampered SHA-256 in CURRENT_HANDOFF.md must fail audit-rollback
             (root / "work/CURRENT_HANDOFF.md").write_text(

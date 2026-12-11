@@ -14,9 +14,46 @@ REPO = Path(__file__).resolve().parents[3]
 def extract_c_func(text: str, sig: str) -> str:
     start = text.index(sig)
     begin = text.index("{", start)
-    depth, end = 1, begin + 1
-    while depth:
-        depth += (text[end] == "{") - (text[end] == "}")
+    depth, end, n = 1, begin + 1, len(text)
+    in_str = None
+    in_line_comment = False
+    in_block_comment = False
+    while depth and end < n:
+        ch = text[end]
+        nxt = text[end + 1] if end + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            end += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                end += 2
+            else:
+                end += 1
+            continue
+        if in_str:
+            if ch == "\\":
+                end += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            end += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            end += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            end += 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            end += 1
+            continue
+        depth += (ch == "{") - (ch == "}")
         end += 1
     return text[start:end]
 

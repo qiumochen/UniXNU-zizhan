@@ -75,12 +75,12 @@ static void test_du208_als_hysteresis_and_low_ramp(void) {
 
   /* Large lux jump starts 2500 ms candidate debounce */
   assert(!zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 20000, &out));
-  /* Clock step-back must NOT underflow and prematurely commit */
+  /* Clock step-back must NOT underflow and prematurely commit, and re-anchors candidate_since_ms (DU-359) */
   assert(!zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 19000, &out));
-  /* Still within 2500 ms debounce */
-  assert(!zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 22499, &out));
+  /* Still within 2500 ms debounce from re-anchored 19000 */
+  assert(!zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 21499, &out));
   /* Commits cleanly at >= 2500 ms */
-  assert(zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 22500, &out));
+  assert(zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 21500, &out));
   assert(out == 700u);
 
   /* Low-brightness 1%..15% (DBV 56..310) monotonic smooth ramp limiter */

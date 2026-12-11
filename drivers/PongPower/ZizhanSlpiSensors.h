@@ -24,7 +24,10 @@ inline int32_t milli_from_f32(uint32_t bits) {
   }
   const uint64_t m = uint64_t(bits & 0x7fffffu) | 0x800000ull;
   const uint64_t scaled = m * 1000ull;
-  const uint64_t v = (e >= 23) ? (scaled << (e - 23)) : (scaled >> (23 - e));
+  uint64_t v = (e >= 23) ? (scaled << (e - 23)) : (scaled >> (23 - e));
+  if (v > 2000000000ull) {
+    v = 2000000000ull;
+  }
   return (bits >> 31) ? -int32_t(v) : int32_t(v);
 }
 
@@ -117,7 +120,11 @@ inline bool step_autobright(AutoBrightness &ab, int32_t lux_milli, uint32_t curr
     ab.candidate_since_ms = now_ms;
     return false;
   }
-  if (now_ms < ab.candidate_since_ms || (now_ms - ab.candidate_since_ms) < 2500ull) {
+  if (now_ms < ab.candidate_since_ms) {
+    ab.candidate_since_ms = now_ms;
+    return false;
+  }
+  if ((now_ms - ab.candidate_since_ms) < 2500ull) {
     return false;
   }
   ab.last_set_bl = want;

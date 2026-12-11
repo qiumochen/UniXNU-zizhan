@@ -183,7 +183,9 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         gVolume = v < 0 ? 0 : v > 1 ? 1 : v;
         AudioObjectPropertyAddress changed[2] = {{kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                                                  {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
-        gHost->PropertiesChanged(gHost, kVolume, 2, changed);
+        if (gHost) {
+            gHost->PropertiesChanged(gHost, kVolume, 2, changed);
+        }
         return 0;
     }
     if(o==kOutStream && a->mSelector==kAudioStreamPropertyIsActive) {

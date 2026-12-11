@@ -225,6 +225,24 @@ def run_tiered_lan_recovery():
         ev = json.loads(sorted((root / "logs").glob("usb-attach-*.json"))[-1].read_text())
         assert ev["reason"] == "READY"
         assert any(e.get("phase") == "lan_reboot_bootloader" and e.get("reason") == "adb_reboot_failed" for e in ev["events"])
+        rs = ev.get("recovery_summary") or {}
+        assert rs.get("needs_physical_replug") is False
+        assert rs.get("recommended_cooldown_s") == 15
+        assert "lan_reboot_bootloader" in (rs.get("lan_actions") or [])
+
+        # DU-238: wedged NO_FASTBOOT summary recommends 18m ABL cooldown + physical replug
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("usb_attach_mod", str(SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        wedged = mod.build_recovery_summary(
+            [{"phase": "recovery_begin"}, {"phase": "usb", "fastboot_objects": 0}, {"phase": "recovery_begin"}],
+            "NO_FASTBOOT", True, False,
+        )
+        assert wedged["kicks"] == 2
+        assert wedged["needs_physical_replug"] is True
+        assert wedged["recommended_cooldown_s"] == 1080
 
 
 def main():

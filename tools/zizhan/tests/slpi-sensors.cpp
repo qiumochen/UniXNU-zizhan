@@ -157,6 +157,26 @@ static void test_imu_rotation_alignment() {
   assert(out[0] == INT32_MAX && out[1] == 10 && out[2] == -5);
 }
 
+static void test_du244_sensor_stall_and_clock_wrap_isolation() {
+  /* DU-244: Invalid/stalled hinge & pressure readings must never corrupt active posture or ALS */
+  HingeFoldState hs{};
+  assert(step_hinge_fold(hs, 178000));
+  assert(hs.closed == 0);
+  /* 20 stalled/invalid hinge samples (<-5 deg or >190 deg) leave posture intact */
+  for (int i = 0; i < 20; ++i) {
+    assert(!step_hinge_fold(hs, -6000 - i * 100));
+    assert(!step_hinge_fold(hs, 200000 + i * 1000));
+  }
+  assert(hs.closed == 0 && hs.transitions == 0);
+  /* Stalled 0-Pa barometer never passes plausibility; valid 101325 Pa immediately recovers */
+  assert(!pressure_plausible_pa(pressure_to_pa(0)));
+  assert(!pressure_plausible_pa(pressure_to_pa(-5000)));
+  assert(pressure_plausible_pa(pressure_to_pa(101325000)));
+  /* ALS negative/stalled lux safely defaults to full brightness scale (256/256) */
+  assert(outer_cover_scale_q8(-1) == 256u);
+  assert(outer_cover_scale_q8(INT32_MIN) == 256u);
+}
+
 int main() {
   test_milli_f32();
   test_autobright_hysteresis_and_override();
@@ -164,6 +184,7 @@ int main() {
   test_mag_pressure_and_hinge_helpers();
   test_hinge_fold_hysteresis();
   test_imu_rotation_alignment();
+  test_du244_sensor_stall_and_clock_wrap_isolation();
   printf("slpi-sensors: PASS\n");
   return 0;
 }

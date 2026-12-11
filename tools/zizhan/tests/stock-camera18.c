@@ -98,6 +98,42 @@ int main(void) {
     assert(zscam_rec_audio_samples_due(0ull, 5000ull) == 0u);
     assert(zscam_rec_audio_samples_due(10000000ull, 0ull) == (ZAVMUX_AUDIO_SAMPLE_RATE / 4u));
 
-    printf("PASS stock-camera18 host tests (incl. DU-181 dual-track + DU-183 stop gates)\n");
+    /* DU-242: 5 consecutive multi-lens sessions with mid-record switch block & interrupt seal */
+    const int lenses[5] = {1, 4, 2, 1, 2};
+    const int degs[5] = {0, 90, 270, 180, 0};
+    for (unsigned s = 0u; s < 5u; ++s) {
+        int lens = lenses[s];
+        int front = (lens == 2) ? 1 : 0;
+        /* Switching lens while recording is strictly blocked */
+        assert(zscam_mode_toggle_allowed(1) == 0);
+        zavmux_tkhd_matrix_t xf;
+        zavmux_build_tkhd_transform(degs[s], front != 0, 960u, 720u, &xf);
+        bool mirrored = false;
+        assert(zavmux_parse_tkhd_rotation_deg(xf.qt_matrix, &mirrored) == degs[s]);
+        assert(mirrored == (front != 0));
+
+        zavmux_state_t sm;
+        uint64_t t0 = 5000000ull + (uint64_t)s * 3000000ull;
+        zavmux_init(&sm, t0, true);
+        uint64_t pv = 0ull;
+        for (uint32_t k = 0u; k < 20u; ++k) {
+            uint64_t now = t0 + (uint64_t)k * 66667ull;
+            assert(zscam_rec_should_accept_frame(1, k, now, k ? (now - 66667ull) : 0ull) == 1);
+            uint64_t vp = zscam_rec_pts_us(now, t0, pv, k);
+            pv = vp;
+            sm.video_frames = k + 1u;
+            sm.last_video_pts_us = vp;
+            uint32_t ns = zscam_rec_audio_samples_due(vp, sm.audio_samples);
+            uint64_t ap = 0ull;
+            if (ns > 0u) {
+                assert(zavmux_accept_audio_chunk(&sm, ns, &ap));
+            }
+            assert(zavmux_drift_within_budget(&sm));
+        }
+        /* After interrupt/stop, mode toggle is immediately re-enabled */
+        assert(zscam_mode_toggle_allowed(0) == 1);
+    }
+
+    printf("PASS stock-camera18 host tests (incl. DU-181 dual-track + DU-183 stop gates + DU-242 multi-lens)\n");
     return 0;
 }

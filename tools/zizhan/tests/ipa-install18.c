@@ -538,6 +538,32 @@ static void test_du218_plist_utf8_and_symlink_fuzz(void) {
     assert(zizhan_ipa_nested_symlink_safe("Frameworks/A", "") == 0);
 }
 
+static void test_du239_batch16_sequential_resign_and_headroom(void) {
+    /* DU-239: Simulate 16 consecutive IPA re-signs (mirroring Wave C 14+ app blitz)
+     * verifying zero stale state, unique bundle IDs, and cumulative disk headroom checks. */
+    uint8_t bin[49152];
+    const size_t base_len = 0x4200u;
+    uint64_t avail = 4ull << 30; /* 4 GiB remaining */
+    for (unsigned idx = 0u; idx < 16u; ++idx) {
+        char bid[64];
+        snprintf(bid, sizeof(bid), "com.zizhan.batch16.app%02u", idx);
+        uint64_t payload = (uint64_t)(10u + idx * 5u) << 20;
+        assert(zizhan_ipa_disk_headroom_ok(avail, payload) == 1);
+        avail -= payload;
+
+        build_synthetic_macho64(bin, base_len, 1, 0u);
+        size_t slen = 0u;
+        assert(zizhan_macho_sign_adhoc_4k(bin, base_len, sizeof(bin), bid, &slen) == ZIZHAN_IPA_OK);
+        ZizhanMachoReport rep;
+        assert(zizhan_macho_inspect(bin, slen, &rep) == ZIZHAN_IPA_OK);
+        assert(strcmp(rep.signing_id, bid) == 0);
+        assert(zizhan_macho_code_sig_valid_sample(bin, slen, &rep) == 1);
+        assert(zizhan_ipa_ident_mismatch(&rep, bid) == 0);
+    }
+    /* Exhausted disk headroom must reject cleanly before extraction */
+    assert(zizhan_ipa_disk_headroom_ok(ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES - 1u, 1024u) == 0);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -549,6 +575,7 @@ int main(void) {
     test_http8088_content_length_and_part_guards();
     test_fat64_and_multi_plugin_der_xml_fuzz();
     test_du218_plist_utf8_and_symlink_fuzz();
+    test_du239_batch16_sequential_resign_and_headroom();
     puts("PASS ipa-install18");
     return 0;
 }

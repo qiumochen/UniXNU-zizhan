@@ -1549,9 +1549,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pf = sub.add_parser("preflight", help="Pure-host static Mach-O / cryptid / Info.plist preflight")
     sp_pf.add_argument("--ipa", default="", help="Single .ipa file path")
     sp_pf.add_argument("--ipa-dir", default="", help="Directory of .ipa files (default: $ZIZHAN_IPA_DIR)")
+    sp_pf.add_argument("--batch-dir", default="", help="Recursively scan directory of .ipa files for batch matrix export (DU-246)")
     sp_pf.add_argument("--work-dir", default="", help="External work dir (default: $ZIZHAN_SRC/work/ipa-compat)")
     sp_pf.add_argument("--dsc-dir", default=os.environ.get("ZIZHAN_DSC_DIR", ""), help="Optional extracted DSC_DIR")
     sp_pf.add_argument("--out", default="", help="Optional preflight JSON output path (must be outside repo)")
+    sp_pf.add_argument("--export-md", default="", help="Optional Markdown compatibility table export path (must be outside repo)")
     sp_pf.add_argument("--report-zh", action="store_true", help="Print graded Chinese compatibility report")
     sp_pf.add_argument("--quiet", action="store_true")
 
@@ -1595,16 +1597,34 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.subcmd == "preflight":
         out_p = assert_outside_repo(args.out, "out") if args.out else (work_dir / "preflight.json")
-        ipas = _resolve_ipa_inputs(args.ipa or None, args.ipa_dir or None, src)
+        md_p = assert_outside_repo(args.export_md, "export-md") if getattr(args, "export_md", "") else None
+        if getattr(args, "batch_dir", ""):
+            bdir = Path(args.batch_dir)
+            ipas = sorted(p for p in bdir.rglob("*.ipa") if p.is_file()) if bdir.is_dir() else []
+        else:
+            ipas = _resolve_ipa_inputs(args.ipa or None, args.ipa_dir or None, src)
         dsc_p = Path(args.dsc_dir) if args.dsc_dir else None
         items = [preflight_ipa(p, dsc_dir=dsc_p) for p in ipas]
-        payload = {"schema": PREFLIGHT_SCHEMA, "count": len(items), "items": items}
+        grade_counts: dict[str, int] = {
+            "A_NATIVE_READY": 0,
+            "B_READY_WITH_WARNINGS": 0,
+            "C_HIGH_RISK": 0,
+            "F_REJECTED": 0,
+        }
+        for it in items:
+            g = str(it.get("compat_grade") or "F_REJECTED")
+            grade_counts[g] = grade_counts.get(g, 0) + 1
+        payload = {"schema": PREFLIGHT_SCHEMA, "count": len(items), "grade_counts": grade_counts, "items": items}
         if out_p is not None:
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", src), encoding="utf-8")
+        md_text = scrub_text(format_preflight_report_zh(items), src)
+        if md_p is not None:
+            md_p.parent.mkdir(parents=True, exist_ok=True)
+            md_p.write_text(md_text, encoding="utf-8")
         if not args.quiet:
             if getattr(args, "report_zh", False):
-                sys.stdout.write(scrub_text(format_preflight_report_zh(items), src))
+                sys.stdout.write(md_text)
             else:
                 sys.stdout.write(scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", src))
         return 0 if all(it["static_status"] == "READY_FOR_DEVICE" for it in items) else 1

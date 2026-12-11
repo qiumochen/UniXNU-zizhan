@@ -241,6 +241,25 @@ def classify_no_fastboot_hint(events, reason, entered):
     return ""
 
 
+def build_recovery_summary(events, reason, entered, passed):
+    """Build structured recovery metadata & cooldown recommendation (DU-238)."""
+    kicks = sum(1 for e in events if e.get("phase") == "recovery_begin")
+    seen_fb = any((e.get("fastboot_objects") or 0) > 0 for e in events if e.get("phase") == "usb")
+    lan_phases = [
+        e.get("phase")
+        for e in events
+        if str(e.get("phase", "")).startswith("lan_")
+    ]
+    wedged = (not passed) and entered and reason == "NO_FASTBOOT" and kicks > 0 and not seen_fb
+    return {
+        "kicks": kicks,
+        "seen_fastboot_objects": seen_fb,
+        "lan_actions": lan_phases,
+        "needs_physical_replug": wedged,
+        "recommended_cooldown_s": 1080 if wedged else 15,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--enter", action="store_true", help="reboot Android; allow bounded recorded-port cycles")
@@ -265,11 +284,12 @@ def main():
         passed = attach.enter() if args.enter else attach.wait_ready(args.timeout)
     finally:
         hint = "" if passed else classify_no_fastboot_hint(attach.events, attach.reason, args.enter)
+        summary = build_recovery_summary(attach.events, attach.reason, args.enter, passed)
         with os.fdopen(descriptor, "w") as stream:
             payload = dict(status="PASS" if passed else "FAIL" if args.enter else "SKIP",
                            reason=attach.reason, entered=args.enter,
                            recorded_at=datetime.now().astimezone().isoformat(),
-                           serial=attach.serial, events=attach.events)
+                           serial=attach.serial, recovery_summary=summary, events=attach.events)
             if hint:
                 payload["diagnostic_hint"] = hint
             json.dump(payload, stream, indent=2)

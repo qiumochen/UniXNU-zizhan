@@ -414,6 +414,16 @@ def _extract_wifi(console_text: str) -> dict[str, Any]:
         )
     )
 
+    ack_ms_max = max((v["ack_after_ms"] for v in dhcp_links.values() if v["ack_after_ms"] > 0), default=None)
+    if ack_ms_max is None:
+        dhcp_tier = None
+    elif ack_ms_max <= 4000:
+        dhcp_tier = "direct_fast"
+    elif ack_ms_max <= 15000:
+        dhcp_tier = "backoff_ok"
+    else:
+        dhcp_tier = "slow_recovery"
+
     out: dict[str, Any] = {
         "observed": bool(rt_hits or mhi_hits or https_hits or dhcp_hits or dhcp_links),
         "error_lines": err_lines,
@@ -421,7 +431,8 @@ def _extract_wifi(console_text: str) -> dict[str, Any]:
         "https_rx_bytes": sum(int(m.group(2)) for m in https_hits),
         "dhcp_lost_discover_links": len(lost_discover_link_ids),
         "dhcp_discover_tx_max": max((v["discover_tx"] for v in dhcp_links.values()), default=None),
-        "dhcp_ack_after_ms": max((v["ack_after_ms"] for v in dhcp_links.values() if v["ack_after_ms"] > 0), default=None),
+        "dhcp_ack_after_ms": ack_ms_max,
+        "dhcp_tier": dhcp_tier,
         "dhcp_status": dhcp_links[max(dhcp_links)]["status"] if dhcp_links else None,
     }
     if rt_hits:
@@ -736,6 +747,11 @@ DHCP_LINK_STALL_RE = re.compile(
 )
 
 
+TELEMETRY_DAEMON_RE = re.compile(
+    r"com\.apple\.(?:analyticsd|audioanalyticsd|awdd|osanalyticshelper)\b"
+)
+
+
 def _extract_redlines(
     lines: list[str],
     allow_jetsam_proc: str | None = None,
@@ -807,6 +823,8 @@ def _extract_redlines(
 
     categories: dict[str, Any] = {}
     total_hits = 0
+    ui_core_crash_hits = 0
+    telemetry_bg_crash_hits = 0
     for cat, rx in rules:
         cat_hits: list[dict[str, Any]] = []
         last_objc_term_line = -100
@@ -837,6 +855,11 @@ def _extract_redlines(
                 if sig in seen_dhcp_stalls:
                     continue
                 seen_dhcp_stalls.add(sig)
+            if cat == "core_daemon_crash":
+                if TELEMETRY_DAEMON_RE.search(raw_line):
+                    telemetry_bg_crash_hits += 1
+                else:
+                    ui_core_crash_hits += 1
             cat_hits.append({"line": idx, "text": scrub_text(raw_line.strip())[:220]})
         total_hits += len(cat_hits)
         categories[cat] = {
@@ -852,6 +875,10 @@ def _extract_redlines(
         "verdict": "PASS" if total_hits == 0 else "FAIL",
         "total_redline_hits": total_hits,
         "non_fatal_soft_watermarks": soft_watermarks,
+        "daemon_crash_breakdown": {
+            "ui_core_hits": ui_core_crash_hits,
+            "telemetry_bg_hits": telemetry_bg_crash_hits,
+        },
         "categories": categories,
     }
 

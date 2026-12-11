@@ -139,4 +139,24 @@ int main(void) {
     struct pong_wifi_lease tmp={0};
     (void)pong_wifi_dhcp_fields(b,tlen,mac,&tmp);
   }
+
+  /* DU-245: 10s+ slow DHCP ACK (Wave A 10861ms backoff) & roaming BSSID link-bounce boundary */
+  pong_wifi_dhcp_timeline_link(&tl,false,200000);
+  pong_wifi_dhcp_timeline_link(&tl,true,201000);
+  pong_wifi_dhcp_timeline_packet(&tl,true,1,201050);
+  pong_wifi_dhcp_timeline_packet(&tl,true,1,203050);
+  pong_wifi_dhcp_timeline_packet(&tl,true,1,207050);
+  pong_wifi_dhcp_timeline_packet(&tl,true,1,211800);
+  pong_wifi_dhcp_timeline_packet(&tl,false,2,211830);
+  pong_wifi_dhcp_timeline_packet(&tl,true,3,211840);
+  pong_wifi_dhcp_timeline_packet(&tl,false,5,211861);
+  assert(tl.out_discover==4 && tl.ack_ms==10861);
+  assert(pong_wifi_dhcp_timeline_class(&tl)==PONG_WIFI_DHCP_LOST_DISCOVER);
+  assert(pong_wifi_dhcp_ps_inhibit(&tl,211862)==0);
+  /* Rapid roaming link bounce resets counters cleanly and re-arms bounded PS hold */
+  pong_wifi_dhcp_timeline_link(&tl,false,220000);
+  assert(pong_wifi_dhcp_ps_inhibit(&tl,220001)==0);
+  pong_wifi_dhcp_timeline_link(&tl,true,220500);
+  assert(pong_wifi_dhcp_ps_inhibit(&tl,220500)==1);
+  assert(pong_wifi_dhcp_ps_inhibit(&tl,220500+PONG_WIFI_DHCP_PS_HOLD_MS)==0);
 }

@@ -468,6 +468,43 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(doc2["sleep"]["will_sleep_count"], 32)
             self.assertTrue(any("高频自动睡眠震荡" in w for w in doc2.get("warnings", [])))
 
+    def test_du240_daemon_crash_breakdown_and_dhcp_tier(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-du240-") as td:
+            td_p = Path(td)
+            p = td_p / "tele.txt"
+            j = td_p / "tele.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "wifi-net: dhcp link#1 direct first-out 1 out 2 (discover 1 request 1) in offer 1 nak 0 ack-after 2711 ms",
+                        "com.apple.xpc.launchd|2026-12-11 08:46:21 (system/com.apple.analyticsd [305]) <Notice>: exited due to SIGSEGV | ran for 1846ms",
+                        "com.apple.xpc.launchd|2026-12-11 08:46:24 (system/com.apple.SpringBoard [55]) <Notice>: exited due to SIGABRT | ran for 5000ms",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 1)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["wifi"]["dhcp_tier"], "direct_fast")
+            bd = doc["redlines"]["daemon_crash_breakdown"]
+            self.assertEqual(bd["telemetry_bg_hits"], 1)
+            self.assertEqual(bd["ui_core_hits"], 1)
+
+            # Backoff tier (10861 ms) and slow_recovery tier (24643 ms)
+            for tag, ack_ms, expected in [("backoff", 10861, "backoff_ok"), ("slow", 24643, "slow_recovery")]:
+                p2 = td_p / f"{tag}.txt"
+                j2 = td_p / f"{tag}.json"
+                p2.write_bytes(
+                    build_synthetic_klog(
+                        extra_lines=[
+                            f"wifi-net: dhcp link#1 lost-discover first-out 1 out 5 (discover 4 request 1) in offer 1 nak 0 ack-after {ack_ms} ms"
+                        ]
+                    )
+                )
+                self._run_doctor([str(p2), "--json", str(j2), "--quiet"])
+                d2 = json.loads(j2.read_text(encoding="utf-8"))
+                self.assertEqual(d2["wifi"]["dhcp_tier"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

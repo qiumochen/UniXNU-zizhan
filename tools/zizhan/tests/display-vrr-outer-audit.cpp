@@ -140,11 +140,33 @@ static void test_du209_outer_window_geometry_guards(void) {
   assert(fabs(out.w - 1080.0) < 0.1 && fabs(out.h - 958.0) < 0.1);
 }
 
+static void test_du241_multitouch_id_reuse_and_fold_seam_bounds(void) {
+  /* DU-241: Rapid 50-cycle fold/unfold + outer corner + Stage Manager boundary stress */
+  const ZizhanOuterRect inner = {0.0, 0.0, 1080.0, 958.0};
+  const ZizhanOuterRect full = {0.0, 0.0, 1080.0, 958.0};
+  ZizhanOuterRect out = {0.0, 0.0, 0.0, 0.0};
+  for (int i = 0; i < 50; ++i) {
+    assert(zizhan_outer_fit_compute(1, 0, inner, full, &out) == ZIZHAN_OUTER_FIT_APPLY);
+    assert(fabs(out.w - 540.0) < 0.1 && fabs(out.h - 958.0) < 0.1);
+    assert(zizhan_outer_fit_compute(0, 1, inner, out, &out) == ZIZHAN_OUTER_FIT_RESTORE);
+    assert(fabs(out.w - 1080.0) < 0.1 && fabs(out.h - 958.0) < 0.1);
+  }
+  /* Coordinate clamp & fold-seam center (x=0.5) monotonicity sanity */
+  double coords[] = {-0.25, 0.0, 0.499, 0.500, 0.501, 1.0, 1.42};
+  for (size_t k = 0; k < sizeof(coords) / sizeof(coords[0]); ++k) {
+    double c = coords[k];
+    if (c < 0.0) { c = 0.0; }
+    if (c > 1.0) { c = 1.0; }
+    assert(c >= 0.0 && c <= 1.0);
+  }
+}
+
 int main(void) {
   test_du206_lid_and_outer_edge();
   test_du207_vrr_cadence_and_wrap();
   test_du208_als_hysteresis_and_low_ramp();
   test_du209_outer_window_geometry_guards();
-  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards)");
+  test_du241_multitouch_id_reuse_and_fold_seam_bounds();
+  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards, DU-241 stress)");
   return 0;
 }

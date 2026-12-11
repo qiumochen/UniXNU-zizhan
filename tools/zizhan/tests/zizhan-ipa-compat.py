@@ -592,6 +592,30 @@ class IpaCompatHostTests(unittest.TestCase):
             self.assertEqual(pr["cd_ident_mismatches"][0]["cd_ident"], "wrong.stale.widget.id")
             self.assertEqual(pr["cd_ident_mismatches"][0]["bundle_id"], "com.example.priv.widget")
 
+    def test_du246_batch_dir_recursive_markdown_and_grade_counts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du246-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            broot = td_p / "batches"
+            (broot / "sub1").mkdir(parents=True)
+            (broot / "sub2").mkdir(parents=True)
+            write_synthetic_ipa(broot / "sub1/a1.ipa", app_name="AppOne", bundle_id="com.example.one")
+            write_synthetic_ipa(broot / "sub2/a2.ipa", app_name="AppTwo", bundle_id="com.example.two")
+            out_json = work_dir / "batch.json"
+            out_md = work_dir / "batch.md"
+            r = self._run_compat([
+                "preflight", "--batch-dir", str(broot), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--export-md", str(out_md), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["count"], 2)
+            self.assertEqual(doc["grade_counts"]["A_NATIVE_READY"], 2)
+            md = out_md.read_text(encoding="utf-8")
+            self.assertIn("a1.ipa", md)
+            self.assertIn("a2.ipa", md)
+            self.assertIn("IPA 静态兼容性分级预检报告", md)
+
 
 if __name__ == "__main__":
     unittest.main()

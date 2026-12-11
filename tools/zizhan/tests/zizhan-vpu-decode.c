@@ -1805,12 +1805,43 @@ static void test_du214_malformed_bitstream_and_4k_fuzz(void) {
     assert(zizhan_vpu_h264d_bin_size(0u, 0u, 4u) == 0u);
 }
 
+static void test_du243_multistream_h264_hevc_alternating_churn(void) {
+    ZizhanVpuProbeState *st = (ZizhanVpuProbeState *)calloc(1u, sizeof(*st));
+    assert(st != NULL);
+    /* 6 alternating H.264 <-> HEVC full decode sessions must tear down cleanly with 0 quarantine */
+    for (unsigned i = 0u; i < 6u; ++i) {
+        const uint32_t codec = (i & 1u) ? ZIZHAN_HFI_CODEC_DECODE_HEVC : ZIZHAN_HFI_CODEC_DECODE_AVC;
+        SimP3Hw *s = sim_create_codec(MOCK_DEC_NORMAL_IPSC, codec);
+        assert(run_full_probe3_sim(s, st) == ZIZHAN_VPU_OK);
+        assert(st->probe_passed == 1);
+        assert(st->smmu_quarantined == 0);
+        assert_step10_clean(s, st);
+        sim_destroy(s);
+    }
+    /* Alternating timeout/fault session followed by clean recovery session must not leak state */
+    {
+        SimP3Hw *s_bad = sim_create_codec(MOCK_DEC_TIMEOUT_NO_FRAME, ZIZHAN_HFI_CODEC_DECODE_AVC);
+        assert(run_full_probe3_sim(s_bad, st) == ZIZHAN_VPU_ERR_HFI_SESSION);
+        assert(st->probe_passed == 0 && st->smmu_quarantined == 0);
+        assert_step10_clean(s_bad, st);
+        sim_destroy(s_bad);
+
+        SimP3Hw *s_ok = sim_create_codec(MOCK_DEC_NORMAL_IPSC, ZIZHAN_HFI_CODEC_DECODE_HEVC);
+        assert(run_full_probe3_sim(s_ok, st) == ZIZHAN_VPU_OK);
+        assert(st->probe_passed == 1 && st->smmu_quarantined == 0);
+        assert_step10_clean(s_ok, st);
+        sim_destroy(s_ok);
+    }
+    free(st);
+}
+
 int main(void) {
     test_bitstream_validator();
     test_buffer_calculators_and_layout();
     test_e2e_decode_and_fault_matrix();
     test_hevc_probe4_e2e_and_fault_matrix();
     test_du214_malformed_bitstream_and_4k_fuzz();
+    test_du243_multistream_h264_hevc_alternating_churn();
     printf("PASS zizhan-vpu-decode\n");
     return 0;
 }

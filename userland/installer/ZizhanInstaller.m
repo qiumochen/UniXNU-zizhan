@@ -923,6 +923,28 @@ static uint64_t installer_free_disk_bytes(NSString *dirPath) {
 }
 
 /* --- LAN HTTP Streaming IPA Upload Server v2 (port 8088, up to 12 GiB) --- */
+static pthread_mutex_t gActiveJobLock = PTHREAD_MUTEX_INITIALIZER;
+static char gActiveJobName[160];
+
+static void set_active_job_name(const char *name) {
+    pthread_mutex_lock(&gActiveJobLock);
+    if (name && name[0] != '\0') {
+        snprintf(gActiveJobName, sizeof(gActiveJobName), "%s", name);
+    } else {
+        gActiveJobName[0] = '\0';
+    }
+    pthread_mutex_unlock(&gActiveJobLock);
+}
+
+static NSString *copy_active_job_name(void) {
+    char buf[160];
+    pthread_mutex_lock(&gActiveJobLock);
+    memcpy(buf, gActiveJobName, sizeof(buf));
+    pthread_mutex_unlock(&gActiveJobLock);
+    buf[sizeof(buf) - 1u] = '\0';
+    return [NSString stringWithUTF8String:buf] ?: @"";
+}
+
 static void cleanup_stale_upload_parts(void) {
     NSString *dir = @"/private/var/mobile/Documents/IPAs";
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -1029,13 +1051,16 @@ static void handle_http_client(int cfd) {
             busy = YES;
         }
         uint64_t freeBytes = installer_free_disk_bytes(dir);
+        uint64_t safeFree = (freeBytes == UINT64_MAX) ? 0ull : freeBytes;
         NSDictionary *obj = @{
             @"ok": @YES,
             @"queued_ipas": ipas,
             @"queued_sizes": sizes,
             @"count": @(ipas.count),
             @"busy": @(busy),
-            @"free_bytes": @(freeBytes == UINT64_MAX ? 0ull : freeBytes)
+            @"active_job": copy_active_job_name(),
+            @"free_bytes": @(safeFree),
+            @"free_mb": @(safeFree / (1024ull * 1024ull))
         };
         NSData *jd = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
         NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":true,\"queued_ipas\":[]}";
@@ -1291,11 +1316,16 @@ static void handle_http_client(int cfd) {
             close(cfd);
             return;
         }
+        set_active_job_name(fname);
         NSString *bid = nil;
         NSString *err = nil;
-        SEL instSel = NSSelectorFromString(@"installIpaAtPath:installedBundleOut:errorMessage:");
-        BOOL ok = ((BOOL(*)(id, SEL, NSString *, NSString *__autoreleasing *, NSString *__autoreleasing *))objc_msgSend)(
-            gMainController, instSel, ipaPath, &bid, &err);
+        BOOL ok = NO;
+        @autoreleasepool {
+            SEL instSel = NSSelectorFromString(@"installIpaAtPath:installedBundleOut:errorMessage:");
+            ok = ((BOOL(*)(id, SEL, NSString *, NSString *__autoreleasing *, NSString *__autoreleasing *))objc_msgSend)(
+                gMainController, instSel, ipaPath, &bid, &err);
+        }
+        set_active_job_name("");
         pthread_mutex_unlock(&gHttpInstallLock);
         dispatch_async(dispatch_get_main_queue(), ^{
             [gMainController reloadAll];

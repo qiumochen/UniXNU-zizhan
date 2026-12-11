@@ -314,6 +314,37 @@ static void check_photos_256m_multitask_isolation(void)
     assert(sw >= 8 && kWindows[sw].bytes == (64ull << 20));
 }
 
+static void check_du441_100_cycle_heavy_app_never_downgrades(void)
+{
+    bool taken[kSlots] = {};
+    assert(take("backboardd", taken) == 0);
+    assert(take("com.apple.WebKit.GP", taken) == 1);
+    assert(take("SBRendererService", taken) == 2);
+    for (unsigned cycle = 0u; cycle < 100u; ++cycle) {
+        /* Saturate 20 ordinary apps + widgets */
+        unsigned tmp[20];
+        unsigned cnt = 0u;
+        for (unsigned i = 0u; i < 20u; ++i) {
+            const unsigned s = take((i & 1u) ? "Bilibili" : "ThirdPartyApp", taken);
+            if (s != kNone) {
+                assert(s != 3u); /* slot 3 reserved for KindHeavy */
+                tmp[cnt++] = s;
+            }
+        }
+        /* Photos or Maps alternating must ALWAYS land on slot 3 (256 MiB), never 64 MiB */
+        const char *heavy = (cycle & 1u) ? "Maps" : "Photos";
+        const unsigned sh = take(heavy, taken);
+        assert(sh == 3u && kWindows[sh].bytes == (256ull << 20));
+        taken[sh] = false;
+        /* Crash-reclaim half or all ordinary slots */
+        for (unsigned i = 0u; i < cnt; ++i) {
+            taken[tmp[i]] = false;
+        }
+    }
+    /* High-priority UI/WebKit slots 0..2 stayed intact across all 100 cycles */
+    assert(taken[0] && taken[1] && taken[2] && !taken[3]);
+}
+
 int main(void)
 {
     check_layout();
@@ -325,6 +356,7 @@ int main(void)
     check_slot_churn_and_crash_reclaim();
     check_du260_oom_degradation_priority();
     check_photos_256m_multitask_isolation();
+    check_du441_100_cycle_heavy_app_never_downgrades();
     puts("PASS zizhan-gpu-windows: 26 disjoint 32-bit windows (768/512/384/256/4x128/18x64 MiB), "
          "1000-step churn + DU-260 OOM priority + Photos 256 MiB KindHeavy zero-leak, "
          "WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB");

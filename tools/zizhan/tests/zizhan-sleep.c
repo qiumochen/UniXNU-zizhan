@@ -417,6 +417,32 @@ static void test_zizhan_sleep_plan(void)
         }
         assert(sim_wokes == 12u && sim_aborts == 4u && sim_entries == 12u);
     }
+
+    /* DU-444: 24-hour virtual standby (96 x 15 min periodic RTC wakes, zero drift/overflow/starvation) */
+    {
+        ZizhanAutosleepGuard g = {0};
+        uint32_t entries = 0u;
+        for (unsigned w = 0u; w < 96u; ++w) {
+            /* Brief 3 s background Wi-Fi/NTP check on wake, then idle 4 s back to deep sleep */
+            zizhan_autosleep_guard_on_wake(&g, 2u);
+            for (unsigned b = 0u; b < 3u; ++b) {
+                assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 1, 0, 4u) == 0u);
+            }
+            /* 4 s post_busy_s guard holds idle_t at 0, then 4 idle ticks reach idle_t == 4 */
+            for (unsigned c = 0u; c < 4u; ++c) {
+                assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u);
+            }
+            unsigned idle_t = 0u;
+            for (unsigned t = 0u; t < 4u; ++t) {
+                idle_t = zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u);
+            }
+            assert(idle_t == 4u);
+            assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortNone);
+            const uint32_t prev = entries++;
+            assert(zizhan_sleep_has_powered_on_action(1u, prev, entries) == ZizhanWakeActionWoke);
+        }
+        assert(entries == 96u);
+    }
 }
 
 int main(void)

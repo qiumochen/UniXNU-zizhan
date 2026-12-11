@@ -50,6 +50,7 @@ def build_macho_arm64(
     dylibs: list[str] | None = None,
     entitlements: dict[str, object] | None = None,
     cd_ident: str | None = None,
+    sdk_version: tuple[int, int, int] | None = None,
 ) -> bytes:
     """Synthesize a minimal Mach-O binary for IPA static & runtime compatibility testing."""
     if armv7_32bit:
@@ -75,6 +76,13 @@ def build_macho_arm64(
     # 2. Optional LC_ENCRYPTION_INFO_64 (0x2c, 24 B)
     if cryptid != 0:
         cmds.extend(struct.pack("<IIIIII", 0x2C, 24, 0x800, 0x800, cryptid, 0))
+        ncmds += 1
+
+    # 2b. Optional LC_BUILD_VERSION (0x32, 24 B) for SDK version checks (DU-293)
+    if sdk_version is not None:
+        sdk_u32 = ((sdk_version[0] & 0xFFFF) << 16) | ((sdk_version[1] & 0xFF) << 8) | (sdk_version[2] & 0xFF)
+        minos_u32 = (16 << 16)
+        cmds.extend(struct.pack("<IIIIII", 0x32, 24, 2, minos_u32, sdk_u32, 0))
         ncmds += 1
 
     # 3. LC_LOAD_DYLIB entries
@@ -653,6 +661,45 @@ class IpaCompatHostTests(unittest.TestCase):
             self.assertGreater(it["frameworks_share_pct"], 0.0)
             self.assertIn("libswiftCoreMedia.dylib", it["missing_rpath_dylibs"])
             self.assertIn("WARN_MISSING_RPATH_DYLIB:libswiftCoreMedia.dylib", it["warnings"])
+
+    def test_du293_high_sdk_empty_frameworks_warning(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du293-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            # 1. High SDK (27.1.0) with empty Frameworks/ -> emits WARN_HIGH_SDK_NO_FRAMEWORKS:27.1.0
+            hi_bin = build_macho_arm64(sdk_version=(27, 1, 0), cd_ident="com.example.hisdk")
+            write_synthetic_ipa(ipa_dir / "hisdk.ipa", app_name="HiSdk", bundle_id="com.example.hisdk", main_bin=hi_bin)
+            # 2. High SDK (27.1.0) WITH bundled Frameworks/ -> no empty-frameworks warning
+            write_synthetic_ipa(
+                ipa_dir / "hisdk_fw.ipa",
+                app_name="HiSdkFw",
+                bundle_id="com.example.hisdkfw",
+                main_bin=build_macho_arm64(sdk_version=(27, 1, 0), cd_ident="com.example.hisdkfw"),
+                extra_entries=[("Payload/HiSdkFw.app/Frameworks/Compat.dylib", b"\x00" * 512, None)],
+            )
+            # 3. Normal iOS 18.2.0 SDK with empty Frameworks/ -> A-grade clean
+            write_synthetic_ipa(
+                ipa_dir / "ios18.ipa",
+                app_name="Ios18",
+                bundle_id="com.example.ios18",
+                main_bin=build_macho_arm64(sdk_version=(18, 2, 0), cd_ident="com.example.ios18"),
+            )
+            out_json = work_dir / "sdk.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_name = {it["ipa_name"]: it for it in json.loads(out_json.read_text(encoding="utf-8"))["items"]}
+            self.assertEqual(by_name["hisdk.ipa"]["sdk_version"], "27.1.0")
+            self.assertIn("WARN_HIGH_SDK_NO_FRAMEWORKS:27.1.0", by_name["hisdk.ipa"]["warnings"])
+            self.assertEqual(by_name["hisdk.ipa"]["compat_grade"], "B_READY_WITH_WARNINGS")
+            self.assertEqual(by_name["hisdk_fw.ipa"]["sdk_version"], "27.1.0")
+            self.assertNotIn("WARN_HIGH_SDK_NO_FRAMEWORKS:27.1.0", by_name["hisdk_fw.ipa"]["warnings"])
+            self.assertEqual(by_name["ios18.ipa"]["sdk_version"], "18.2.0")
+            self.assertEqual(by_name["ios18.ipa"]["compat_grade"], "A_NATIVE_READY")
 
 
 if __name__ == "__main__":

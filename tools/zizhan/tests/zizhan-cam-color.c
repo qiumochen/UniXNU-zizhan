@@ -387,6 +387,68 @@ int main(void) {
         ++g_cases;
     }
 
+    /* DU-300: Black-level > pixel underflow clamp, saturated white (1023) neutrality,
+     * and odd destination crop dimensions (161x119 / 333x187) across all 4 rotations. */
+    {
+        const uint16_t w = 340u, h = 192u, stride = 432u;
+        uint8_t *raw = (uint8_t *)calloc((size_t)stride * h, 1u);
+        uint8_t *out = (uint8_t *)calloc(333u * 187u * 4u, 1u);
+        assert(raw && out);
+
+        /* 1. Underflow clamp: raw pixel = 20 < black_level = 64 -> must clamp to 0 (never wrap to 255) */
+        for (unsigned y = 0u; y < h; ++y) {
+            for (unsigned x = 0u; x < w; ++x) {
+                put_px(raw, stride, x, y, 20u);
+            }
+        }
+        uint32_t dg = 0u;
+        (void)zizhan_cam_isp_raw10_to_bgra_calibrated(
+            raw, w, h, stride, 4, ZIZHAN_BAYER_GRBG, 0, 0, 0,
+            64u, 480u, 420u, 256u, 1, &dg, out, 161u, 119u,
+            NULL, NULL, NULL, NULL);
+        for (unsigned i = 0u; i < 161u * 119u; ++i) {
+            assert(out[i * 4u + 0u] <= 4u && out[i * 4u + 1u] <= 4u && out[i * 4u + 2u] <= 4u);
+            assert(out[i * 4u + 3u] == 255u);
+        }
+        ++g_cases;
+
+        /* 2. Saturated white (1023 on all pixels): must output bright neutral white without magenta wrap */
+        for (unsigned y = 0u; y < h; ++y) {
+            for (unsigned x = 0u; x < w; ++x) {
+                put_px(raw, stride, x, y, 1023u);
+            }
+        }
+        dg = 0u;
+        (void)zizhan_cam_isp_raw10_to_bgra_calibrated(
+            raw, w, h, stride, 4, ZIZHAN_BAYER_GRBG, 0, 0, 0,
+            64u, 256u, 256u, 256u, 1, &dg, out, 161u, 119u,
+            NULL, NULL, NULL, NULL);
+        const Mean wm = center_mean(out, 161u, 119u);
+        assert(wm.r >= 220.0 && wm.g >= 220.0 && wm.b >= 220.0);
+        assert(abs((int)wm.r - (int)wm.g) <= 8 && abs((int)wm.b - (int)wm.g) <= 8);
+        ++g_cases;
+
+        /* 3. Odd destination crops (161x119 & 333x187) across all 4 rotations without OOB */
+        const Rgb gray = {0.40, 0.40, 0.40};
+        const Rgb sens = {0.50, 1.00, 0.62};
+        fill_uniform(raw, w, h, stride, ZIZHAN_BAYER_GRBG, gray, sens, 500.0);
+        const uint16_t dims[2][2] = {{161u, 119u}, {333u, 187u}};
+        for (int di = 0; di < 2; ++di) {
+            for (int rot = 0; rot < 360; rot += 90) {
+                dg = 0u;
+                (void)zizhan_cam_isp_raw10_to_bgra_calibrated(
+                    raw, w, h, stride, 4, ZIZHAN_BAYER_GRBG, rot, (rot / 90) & 1, 0,
+                    64u, 512u, 420u, 512u, 1, &dg, out, dims[di][0], dims[di][1],
+                    NULL, NULL, NULL, NULL);
+                const uint8_t *last = out + ((size_t)dims[di][0] * dims[di][1] - 1u) * 4u;
+                assert(last[3] == 255u);
+                ++g_cases;
+            }
+        }
+        free(raw);
+        free(out);
+    }
+
     printf("PASS zizhan-cam-color cases=%u\n", g_cases);
     return 0;
 }

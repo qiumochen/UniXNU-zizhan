@@ -191,6 +191,10 @@ inline QuiesceAction step_quiesce(QuiesceState &q, bool enabled, int display_sta
       q.off_since_ms = now_ms;
       return QuiesceAction::None;
     }
+    if (now_ms < q.off_since_ms) {
+      q.off_since_ms = now_ms;
+      return QuiesceAction::None;
+    }
     if (now_ms - q.off_since_ms >= 500ull) {
       q.pending_off = false;
       q.quiesced = true;

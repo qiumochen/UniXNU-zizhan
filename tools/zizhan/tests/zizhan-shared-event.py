@@ -16,7 +16,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="zizhan-se-") as td:
         exe = Path(td) / "zizhan-shared-event"
         cmd = [
-            cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            cc, "-std=c11", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             f"-I{INC}", str(SRC), "-o", str(exe),
         ]

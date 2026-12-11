@@ -177,6 +177,46 @@ static void test_du244_sensor_stall_and_clock_wrap_isolation() {
   assert(outer_cover_scale_q8(INT32_MIN) == 256u);
 }
 
+static void test_du297_monotonic_clock_rewind_and_burst_isolation() {
+  /* 1. Quiesce clock rewind must NOT underflow (now_ms - off_since_ms) into spurious Pause */
+  QuiesceState q{};
+  assert(step_quiesce(q, true, 0, 10000ull) == QuiesceAction::None);
+  assert(step_quiesce(q, true, 0, 9500ull) == QuiesceAction::None);
+  assert(!q.quiesced && q.pauses == 0 && q.off_since_ms == 9500ull);
+  assert(step_quiesce(q, true, 0, 9900ull) == QuiesceAction::None);
+  assert(!q.quiesced && q.pauses == 0);
+  assert(step_quiesce(q, true, 0, 10000ull) == QuiesceAction::Pause);
+  assert(q.quiesced && q.pauses == 1);
+  assert(step_quiesce(q, true, 1, 10050ull) == QuiesceAction::Resume);
+  assert(!q.quiesced && q.resumes == 1);
+
+  /* 2. AutoBrightness clock rewind & huge forward jump near UINT64_MAX */
+  AutoBrightness ab{};
+  uint32_t target = 0u;
+  assert(step_autobright(ab, 200000, 1024, 50000ull, &target));
+  assert(!step_autobright(ab, 1000000, 700, 60000ull, &target));
+  /* Clock jumps backward to 55000 -> must NOT falsely satisfy 2500 ms debounce */
+  assert(!step_autobright(ab, 1000000, 700, 55000ull, &target));
+  assert(ab.updates == 1u);
+  /* Valid forward advance to 63000 -> commits cleanly */
+  assert(step_autobright(ab, 1000000, 700, 63000ull, &target));
+  assert(ab.updates == 2u && target == 1180u);
+
+  /* 3. 1,000-sample FIFO burst with alternating invalid spikes leaves hinge state consistent */
+  HingeFoldState hs{};
+  assert(step_hinge_fold(hs, 175000));
+  for (unsigned i = 0; i < 1000u; ++i) {
+    if ((i % 50u) == 25u) {
+      assert(step_hinge_fold(hs, hs.closed ? 160000 : 10000));
+    } else if ((i % 7u) == 0u) {
+      assert(!step_hinge_fold(hs, 300000)); /* out-of-range spike ignored */
+    } else {
+      (void)step_hinge_fold(hs, hs.closed ? 20000 : 170000);
+    }
+  }
+  assert(hs.transitions == 20u);
+}
+
 int main() {
   test_milli_f32();
   test_autobright_hysteresis_and_override();
@@ -185,6 +225,7 @@ int main() {
   test_hinge_fold_hysteresis();
   test_imu_rotation_alignment();
   test_du244_sensor_stall_and_clock_wrap_isolation();
+  test_du297_monotonic_clock_rewind_and_burst_isolation();
   printf("slpi-sensors: PASS\n");
   return 0;
 }

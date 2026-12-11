@@ -668,6 +668,78 @@ static void test_du273_concurrent_install_mutex_and_part_cleanup(void) {
     assert(zizhan_ipa_part_is_stale(1048576u, 1048576u, 1, 300u, 300u) == 1); /* idle timeout */
 }
 
+static void test_du294_deep_appex_paths_and_oversized_codedirectory_fuzz(void) {
+    /* 1. Deep nested .appex + .framework path (>256 B) sanitizer & output buffer truncation guard */
+    char deep_path[384];
+    snprintf(
+        deep_path, sizeof(deep_path),
+        "./Payload/LongContainerApp.app/PlugIns/WidgetExtension.appex/Frameworks/"
+        "NestedSubFrameworkA.framework/Frameworks/NestedSubFrameworkB.framework/"
+        "Frameworks/NestedSubFrameworkC.framework/Resources/zh-Hans.lproj/"
+        "Localizable_deep_extension_payload_0123456789abcdef.strings");
+    assert(strlen(deep_path) > 256u);
+    assert(zizhan_ipa_safe_zip_relpath(deep_path) == 1);
+    char cleaned[384];
+    assert(zizhan_ipa_clean_zip_relpath(deep_path, cleaned, sizeof(cleaned)) == 1);
+    assert(strncmp(cleaned, "Payload/LongContainerApp.app/", 29u) == 0);
+    /* Undersized output buffer must cleanly refuse instead of truncating silently */
+    char tiny[32];
+    assert(zizhan_ipa_clean_zip_relpath(deep_path, tiny, sizeof(tiny)) == -1);
+    /* Deep traversal hidden after 6 valid segments must still be rejected */
+    assert(zizhan_ipa_safe_zip_relpath(
+        "Payload/App.app/PlugIns/Ext.appex/Frameworks/A.framework/../../../../evil") == 0);
+
+    /* 2. Oversized CodeDirectory header fields (nCodeSlots=0x7fffffff, identOffset OOB, length > sb_len) */
+    const size_t base_len = 0x4200u;
+    const size_t cap = 65536u;
+    uint8_t *bin = (uint8_t *)calloc(1u, cap);
+    assert(bin != NULL);
+    build_synthetic_macho64(bin, base_len, 1, 0u);
+    size_t slen = 0u;
+    assert(zizhan_macho_sign_adhoc_4k(bin, base_len, cap, "com.zizhan.du294", &slen) == ZIZHAN_IPA_OK);
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bin, slen, &rep) == ZIZHAN_IPA_OK);
+    assert(rep.has_code_sig == 1u);
+
+    /* Locate CodeDirectory inside SuperBlob and fuzz length/identOffset/nCodeSlots */
+    uint8_t *sb = bin + rep.cs_offset;
+    const uint32_t cd_off = zizhan_ipa_be32(sb + 16u);
+    uint8_t *cd = sb + cd_off;
+    const uint32_t orig_len = zizhan_ipa_be32(cd + 4u);
+    const uint32_t orig_ident_off = zizhan_ipa_be32(cd + 20u);
+    const uint32_t orig_ncodeslots = zizhan_ipa_be32(cd + 28u);
+
+    /* Case A: identOffset beyond CodeDirectory length -> no OOB read, empty signing_id */
+    zizhan_ipa_put_be32(cd + 20u, 0xffffff00u);
+    ZizhanMachoReport r_ident;
+    assert(zizhan_macho_inspect(bin, slen, &r_ident) == ZIZHAN_IPA_OK);
+    assert(r_ident.signing_id[0] == '\0');
+    zizhan_ipa_put_be32(cd + 20u, orig_ident_off);
+
+    /* Case B: huge nCodeSlots (0x7fffffff) -> sample validator must reject without OOB */
+    zizhan_ipa_put_be32(cd + 28u, 0x7fffffffu);
+    ZizhanMachoReport r_slots;
+    assert(zizhan_macho_inspect(bin, slen, &r_slots) == ZIZHAN_IPA_OK);
+    assert(zizhan_macho_code_sig_valid_sample(bin, slen, &r_slots) == 0);
+    zizhan_ipa_put_be32(cd + 28u, orig_ncodeslots);
+
+    /* Case C: CodeDirectory length exceeding SuperBlob length -> safely ignored */
+    zizhan_ipa_put_be32(cd + 4u, 0x80000000u);
+    ZizhanMachoReport r_biglen;
+    assert(zizhan_macho_inspect(bin, slen, &r_biglen) == ZIZHAN_IPA_OK);
+    assert(r_biglen.has_code_sig == 0u);
+    zizhan_ipa_put_be32(cd + 4u, orig_len);
+
+    /* Case D: Monotonic adhoc blob bound up to 256 MiB binaries (no 32-bit truncation) */
+    const size_t b_1m = zizhan_macho_adhoc_blob_bound(1u << 20, "com.zizhan.du294");
+    const size_t b_64m = zizhan_macho_adhoc_blob_bound(64u << 20, "com.zizhan.du294");
+    const size_t b_256m = zizhan_macho_adhoc_blob_bound(256u << 20, "com.zizhan.du294");
+    assert(b_1m < b_64m && b_64m < b_256m);
+    assert(b_256m >= (65536u * 32u));
+
+    free(bin);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -682,6 +754,7 @@ int main(void) {
     test_du239_batch16_sequential_resign_and_headroom();
     test_du257_oversized_entitlements_and_codesig_overflow_fuzz();
     test_du273_concurrent_install_mutex_and_part_cleanup();
+    test_du294_deep_appex_paths_and_oversized_codedirectory_fuzz();
     puts("PASS ipa-install18");
     return 0;
 }

@@ -505,6 +505,28 @@ class KlogDoctorHostTests(unittest.TestCase):
                 d2 = json.loads(j2.read_text(encoding="utf-8"))
                 self.assertEqual(d2["wifi"]["dhcp_tier"], expected)
 
+    def test_du303_compat_suite_markers_and_md_export(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-du303-") as td:
+            td_p = Path(td)
+            p = td_p / "compat_ok.txt"
+            j = td_p / "compat_ok.json"
+            m = td_p / "compat_ok.md"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        'ZIZHAN_COMPAT_FULLSMOKE: {"ok":true,"passed":9,"total":9}',
+                        'ZIZHAN_COMPAT_SYSDIAG: {"ok":1,"free_mib":32000,"ram_mib":9728,"cpus":8}',
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--md", str(m), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["overall_verdict"], "PASS")
+            md = m.read_text(encoding="utf-8")
+            self.assertIn("PASS", md)
+            self.assertGreater(len(md), 200)
+
 
 if __name__ == "__main__":
     unittest.main()

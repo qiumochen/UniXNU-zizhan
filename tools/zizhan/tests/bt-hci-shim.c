@@ -353,6 +353,77 @@ int main(void) {
     assert(fuzz_rxp.state == 0u);
   }
 
+  /* 10. DU-298: 1,000-packet mixed BLE HCI Event + ACL fragmentation & IBS interleave fuzz */
+  {
+    MockBridge mb3;
+    ZizhanBtIbs ibs3;
+    ZizhanBtRxPatch rxp3;
+    memset(&mb3, 0, sizeof(mb3));
+    memset(&ibs3, 0, sizeof(ibs3));
+    memset(&rxp3, 0, sizeof(rxp3));
+
+    unsigned total_ev = 0u, total_acl = 0u;
+    static const unsigned kFrags[4] = {1u, 3u, 7u, 19u};
+    for (unsigned pkt = 0u; pkt < 1000u; ++pkt) {
+      uint8_t wire[128];
+      uint8_t expect[128];
+      unsigned wlen = 0u, elen = 0u;
+
+      if ((pkt & 3u) == 0u) {
+        wire[wlen++] = 0xfeu; /* SLEEP_IND between frames */
+        wire[wlen++] = 0xfdu; /* WAKE_IND -> must emit 0xfc */
+      }
+      if ((pkt & 1u) == 0u) {
+        /* BLE LE Meta Event (0x04 0x3e plen ...) containing 0xfc/0xfd/0xfe payload bytes */
+        const unsigned plen = 4u + (pkt % 48u);
+        expect[0] = 0x04u;
+        expect[1] = 0x3eu;
+        expect[2] = (uint8_t)plen;
+        for (unsigned j = 0u; j < plen; ++j) {
+          expect[3u + j] = (j % 5u == 0u) ? (uint8_t)(0xfcu + (j % 3u)) : (uint8_t)((pkt + j) & 0xffu);
+        }
+        elen = 3u + plen;
+        ++total_ev;
+      } else {
+        /* BLE ACL Data packet (0x02 handle_lo handle_hi len_lo len_hi ...) */
+        const unsigned dlen = 5u + (pkt % 64u);
+        expect[0] = 0x02u;
+        expect[1] = 0x40u;
+        expect[2] = 0x20u;
+        expect[3] = (uint8_t)(dlen & 0xffu);
+        expect[4] = (uint8_t)(dlen >> 8);
+        for (unsigned j = 0u; j < dlen; ++j) {
+          expect[5u + j] = (uint8_t)((pkt * 13u + j) & 0xffu);
+        }
+        elen = 5u + dlen;
+        ++total_acl;
+      }
+      memcpy(wire + wlen, expect, elen);
+      wlen += elen;
+      if ((pkt & 3u) == 0u) {
+        wire[wlen++] = 0xfcu; /* WAKE_ACK */
+      }
+
+      /* Feed through IBS in odd fragments and verify 100% byte-exact reassembly + RX patcher safety */
+      uint8_t clean_buf[128];
+      unsigned clean_len = 0u;
+      const unsigned fsz = kFrags[pkt & 3u];
+      for (unsigned off = 0u; off < wlen; off += fsz) {
+        unsigned chunk = (off + fsz <= wlen) ? fsz : (wlen - off);
+        mb3.uart_len = 0u;
+        unsigned got = zizhan_bt_ibs_rx(&ibs3, mock_uart_tx, &mb3, wire + off, chunk, clean_buf + clean_len);
+        assert(clean_len + got <= sizeof(clean_buf));
+        clean_len += got;
+      }
+      assert(clean_len == elen);
+      assert(memcmp(clean_buf, expect, elen) == 0);
+      zizhan_bt_rx_patch(&rxp3, clean_buf, clean_len);
+    }
+    assert(total_ev == 500u && total_acl == 500u);
+    assert(ibs3.sleep_ind == 250u && ibs3.wake_ind == 250u && ibs3.wake_ack == 250u);
+    assert(rxp3.state == 0u);
+  }
+
   printf("PASS bt-hci-shim\n");
   return 0;
 }

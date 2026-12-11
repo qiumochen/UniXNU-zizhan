@@ -60,7 +60,9 @@ CPU_TYPE_ARM64 = 0x0100000C
 LC_SEGMENT_64 = 0x19
 LC_CODE_SIGNATURE = 0x1D
 LC_ENCRYPTION_INFO = 0x21
+LC_VERSION_MIN_IPHONEOS = 0x25
 LC_ENCRYPTION_INFO_64 = 0x2C
+LC_BUILD_VERSION = 0x32
 LC_LOAD_DYLIB = 0x0C
 LC_LOAD_WEAK_DYLIB = 0x80000018
 LC_REEXPORT_DYLIB = 0x8000001F
@@ -205,6 +207,7 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         "header_pad_bytes": 0,
         "entitlement_keys": [],
         "linked_dylibs": [],
+        "sdk_version": None,
         "error": None,
     }
     if len(data) < 32:
@@ -292,6 +295,14 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         elif cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
             cs_off, cs_size = struct.unpack_from("<II", arm64_slice, off + 8)
             cs_range = (cs_off, cs_size)
+        elif cmd == LC_BUILD_VERSION and cmdsize >= 24:
+            sdk_raw = struct.unpack_from("<I", arm64_slice, off + 16)[0]
+            if sdk_raw != 0:
+                res["sdk_version"] = f"{(sdk_raw >> 16) & 0xFFFF}.{(sdk_raw >> 8) & 0xFF}.{sdk_raw & 0xFF}"
+        elif cmd == LC_VERSION_MIN_IPHONEOS and cmdsize >= 16:
+            sdk_raw = struct.unpack_from("<I", arm64_slice, off + 12)[0]
+            if sdk_raw != 0 and res["sdk_version"] is None:
+                res["sdk_version"] = f"{(sdk_raw >> 16) & 0xFFFF}.{(sdk_raw >> 8) & 0xFF}.{sdk_raw & 0xFF}"
         elif cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB) and cmdsize >= 24:
             str_off = struct.unpack_from("<I", arm64_slice, off + 8)[0]
             if 8 <= str_off < cmdsize:
@@ -519,6 +530,7 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         "version": None,
         "min_os": None,
         "min_os_ok": False,
+        "sdk_version": None,
         "device_family": [],
         "required_capabilities": [],
         "arm64": False,
@@ -672,6 +684,13 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
             if idx == 0:
                 base["arm64"] = bool(m_info["has_arm64"])
                 base["code_sig_page_bytes"] = m_info["code_sig_page_bytes"]
+                base["sdk_version"] = m_info.get("sdk_version")
+                if base["sdk_version"]:
+                    sdk_t = _parse_os_version(str(base["sdk_version"]))
+                    if sdk_t >= (26, 0, 0) and fw_uncomp == 0:
+                        w_sdk = f"WARN_HIGH_SDK_NO_FRAMEWORKS:{base['sdk_version']}"
+                        if w_sdk not in warnings:
+                            warnings.append(w_sdk)
 
             exp_bid = expected_bids.get(member)
             cd_id = m_info.get("cd_ident")

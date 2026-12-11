@@ -720,6 +720,28 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_du305_daily02_klog_negative_and_preset_bounds(self) -> None:
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_du305", SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Missing battery / invalid thermal sensor must fail evaluate_daily02_klog
+        bad_thermal = (
+            "PongBattery: board ok errors=1 gauges=0\n"
+            "ZizhanThermal: temp=42.0C invalid=3\n"
+        )
+        res_bad = mod.evaluate_daily02_klog(bad_thermal)
+        self.assertFalse(res_bad["ok"])
+
+        # Empty klog must fail both daily02 and VRR evaluators
+        self.assertFalse(mod.evaluate_daily02_klog("")["ok"])
+        self.assertFalse(mod.evaluate_vrr_klog("")["ok"])
+
+        # Explicit whitespace-padded bundle IDs trim cleanly
+        explicit, _ = mod.resolve_app_smoke_targets(explicit_list=" com.apple.Preferences , com.apple.mobilesafari ")
+        self.assertEqual([a["bundle_id"] for a in explicit], ["com.apple.Preferences", "com.apple.mobilesafari"])
+
 
 if __name__ == "__main__":
     unittest.main()

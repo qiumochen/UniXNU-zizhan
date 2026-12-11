@@ -1159,6 +1159,29 @@ static void test_slpi_hash_and_sensor_poll(void)
     assert(zizhan_slpi_sensors::poll_sleep_ms(q, false) == 250U);
 }
 
+static void test_du301_clock_wrap_and_policy_boundaries(void)
+{
+    /* 1. BT IBS backoff & CPU policy boundary invariants */
+    assert(zizhan_bt_ibs_backoff_ms(0, 1, 0, 0, 0, 1) >= 1U);
+    assert(zizhan_bt_ibs_backoff_ms(1, 0, 0, 0, 0, 0) == 0U);
+    assert(zizhan_cpu_policy_wait_ms(0, 1) >= zizhan_cpu_policy_wait_ms(1, 1));
+
+    /* 2. VRR decide safety under large/near-wrap monotonic timestamps */
+    ZizhanVrrState st{};
+    zizhan_vrr_init(&st, 1U, 120U, UINT64_MAX - 100000ULL, 5U);
+    assert(zizhan_vrr_decide(&st, UINT64_MAX - 50000ULL, 5U, 1, 0, 0) == ZIZHAN_VRR_ACT_NONE);
+    assert(zizhan_vrr_decide(&st, UINT64_MAX - 200000ULL, 5U, 1, 0, 0) == ZIZHAN_VRR_ACT_NONE);
+    assert(zizhan_vrr_next_sleep_ms(&st, UINT64_MAX - 50000ULL, 1, 0) > 0U);
+
+    /* 3. SLPI quiesce clock-rewind immunity (DU-297) */
+    zizhan_slpi_sensors::QuiesceState q{};
+    assert(zizhan_slpi_sensors::step_quiesce(q, true, 0, 5000ULL) == zizhan_slpi_sensors::QuiesceAction::None);
+    assert(zizhan_slpi_sensors::step_quiesce(q, true, 0, 4200ULL) == zizhan_slpi_sensors::QuiesceAction::None);
+    assert(!q.quiesced && q.pauses == 0U);
+    assert(zizhan_slpi_sensors::step_quiesce(q, true, 0, 4700ULL) == zizhan_slpi_sensors::QuiesceAction::Pause);
+    assert(q.quiesced && q.pauses == 1U);
+}
+
 int main(void)
 {
     test_sha256_nist_vector();
@@ -1169,6 +1192,7 @@ int main(void)
     test_cpu_l3_tail_window_policy();
     test_vrr_state_machine_and_lease();
     test_slpi_hash_and_sensor_poll();
+    test_du301_clock_wrap_and_policy_boundaries();
     puts("PASS perf02b-boot-power");
     return 0;
 }

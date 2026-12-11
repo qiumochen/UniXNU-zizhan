@@ -303,6 +303,35 @@ class BootPackagingGuardsTests(unittest.TestCase):
             ok_good, _ = reg.check_unattended_image_safe(img)
             self.assertTrue(ok_good)
 
+    def test_du302_unattended_image_silence_matrix(self):
+        spec = importlib.util.spec_from_file_location("daily_use_reg_du302", ROOT / "tools/zizhan/mac/daily-use-regression.py")
+        assert spec is not None and spec.loader is not None
+        reg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reg)
+        with tempfile.TemporaryDirectory(prefix="zizhan-du302-") as td:
+            out_dir = Path(td) / "stage/EFI/UniXNU"
+            out_dir.mkdir(parents=True)
+            (out_dir / "kernel.macho.adt").write_bytes(b"\x00" * 642532)
+            img = Path(td) / "pong-xnu-initial.img"
+            # Every audible / live-haptics flag must be refused for unattended boots
+            for bad_tok in (
+                b"zizhan_audio_attended=1",
+                b"zizhan_user_present=1",
+                b"zizhan_pulse_dry=0",
+                b"zizhan_haptics_dry=0",
+            ):
+                img.write_bytes(b"zizhan_pulse_dry=1 pong_autoreset=300 " + bad_tok + b"\x00")
+                ok, reason = reg.check_unattended_image_safe(img)
+                self.assertFalse(ok, f"Expected refusal for {bad_tok!r}, got ok")
+                self.assertTrue(len(reason) > 0)
+            # Missing pong_autoreset must be refused by verify_boot_image_autoreset
+            img.write_bytes(
+                b"ANDROID!" + b"\x00" * 4096 +
+                b'version = 1\n[[entry]]\nargs = "-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1"\n'
+            )
+            with self.assertRaisesRegex(ValueError, "pong_autoreset"):
+                guards.verify_boot_image_autoreset(img)
+
 
 if __name__ == "__main__":
     unittest.main()

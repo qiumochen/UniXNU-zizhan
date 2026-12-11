@@ -273,6 +273,41 @@ class TelemetrySnapHostTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_du304_unauthorized_401_and_missing_mock_dir(self) -> None:
+        secret_tok = "zdbg_du304_secret_token_xyz"
+        wrong_tok = "zdbg_du304_wrong_token_abc"
+        state = _MockDebugdState(secret_tok, b"Darwin Kernel Version 24.6.0\n", b"")
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="zizhan-snap-du304-") as td:
+                td_p = Path(td)
+                tok_f = td_p / "bad_tok"
+                tok_f.write_text(wrong_tok, encoding="utf-8")
+                out_401 = td_p / "out401"
+                res = self._run_snap([
+                    "--host", "127.0.0.1",
+                    "--port", str(port),
+                    "--token-file", str(tok_f),
+                    "--out-dir", str(out_401),
+                    "--quiet",
+                ])
+                self.assertNotEqual(res.returncode, 0)
+                if (out_401 / "snapshot.json").is_file():
+                    txt = (out_401 / "snapshot.json").read_text(encoding="utf-8")
+                    self.assertNotIn(wrong_tok, txt)
+                # Missing mock-dir must fail cleanly with non-zero rc
+                res_missing = self._run_snap([
+                    "--mock-dir", str(td_p / "does-not-exist"),
+                    "--out-dir", str(td_p / "out-miss"),
+                    "--quiet",
+                ])
+                self.assertNotEqual(res_missing.returncode, 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

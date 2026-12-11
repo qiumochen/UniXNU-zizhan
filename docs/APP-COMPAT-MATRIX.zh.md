@@ -1,6 +1,6 @@
 # 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **60 款第三方 / 用户态应用**（含 **36 款已实机安装**、其中 **31 款实机首屏及交互渲染 PASS**，以及 **24 款第 8/9/10/11/12 批纯原生离线预检 `READY_FOR_DEVICE`** 待实机装测），并明确记录渲染引擎与系统能力边界。
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **65 款第三方 / 用户态应用**（含 **36 款已实机安装**、其中 **31 款实机首屏及交互渲染 PASS**，以及 **29 款第 8/9/10/11/12/13 批纯原生离线预检 `READY_FOR_DEVICE`** 待实机装测），并明确记录渲染引擎与系统能力边界。
 
 - 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
 - 日常主力机就绪度总览见 [DAILY-USE-READINESS-SUMMARY.zh.md](DAILY-USE-READINESS-SUMMARY.zh.md)。
@@ -12,16 +12,16 @@
 
 | 维度 | 数量 | 说明 |
 | --- | ---: | --- |
-| **矩阵总计** | **60 款** | 5 款中文商业 App + 3 款自研设施 App + 28 款开源已装 App + 24 款纯原生预检就绪 App |
+| **矩阵总计** | **65 款** | 5 款中文商业 App + 3 款自研设施 App + 28 款开源已装 App + 29 款纯原生预检就绪 App |
 | **实机已安装（`MIInstallerClient ok=1`）** | **36 款** | 均经 `ZizhanInstaller` v2（流式 4K Ad-hoc 重签 + XML/DER 双 entitlements + `cd_ident` 对齐）直装 |
 | **实机冷启渲染 PASS** | **31 款** | 0 致命 `EXC_GUARD` 强杀、0 GPU 缺槽、0 核心守护进程崩溃 |
 | **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（已安装，前台 ~3.3 s `SIGABRT`，已定界） |
 | **已定位早退原因（纯原生）** | **1 款** | `SameBoy`（`DU-275` 静态逆向实锤：Xcode `sdk 27.1` 硬链接 `@rpath/libswiftCoreMedia.dylib` 且包内 `Frameworks/` 为空） |
-| **第 8 / 9 / 10 / 11 / 12 批离线预检 `READY_FOR_DEVICE`** | **24 款** | 全量零 Flutter 纯原生开源 IPA，过 `zizhan-ipa-compat.py preflight --batch-dir` 静检，待下一轮实机安装 |
+| **第 8–13 批离线预检 `READY_FOR_DEVICE`** | **29 款** | 全量零 Flutter 纯原生开源 IPA/TIPA，过 `zizhan-ipa-compat.py preflight --batch-dir` 静检，待下一轮实机安装 |
 
 ---
 
-## 二、60 款应用兼容总表
+## 二、65 款应用兼容总表
 
 ### A. 中文主流商业 App（5 款 — 5/5 实机安装 + 5/5 渲染与深水交互 PASS）
 
@@ -84,7 +84,7 @@
 | 35 | **UTM-HV** | 虚拟机（143.7 MiB） | 原生 SwiftUI / QEMU | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 百 MB 级大包流式直装 `ok=1`，首次冷启完整渲染原生界面 |
 | 36 | **SameBoy** | GB/GBC 模拟器 | 原生 C/ObjC + UIKit | 第 7 批（`DU-151`/`DU-275`） | `INSTALLED_EARLY_EXIT` | 直装 `ok=1` 并入 Dock，0 系统崩溃；`DU-275` 静态逆向实锤主二进制以 `sdk 27.1` 硬链接 `@rpath/libswiftCoreMedia.dylib` 且包内 `Frameworks/` 为空（同时声明 `UISupportsDocumentBrowser=true`），已纳入 `zizhan-ipa-compat.py` `WARN_MISSING_RPATH_DYLIB` 自动预检 |
 
-### F. 第 8 / 9 / 10 / 11 / 12 批纯原生离线预检就绪 App（24 款 — 24/24 零 Flutter `READY_FOR_DEVICE`，待下轮实机装测）
+### F. 第 8–13 批纯原生离线预检就绪 App（29 款 — 29/29 零 Flutter `READY_FOR_DEVICE`，待下轮实机装测）
 
 | # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 静态预检等级 | 静态预检结论 |
 | ---: | --- | --- | --- | --- | --- | --- |
@@ -112,15 +112,22 @@
 | 58 | **AirTroller** (`1.1.1`) | 局域网探索工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 12 批（`DU-271`） | **B 级** `READY_FOR_DEVICE` | `net.sourceloc.AirTroller`，iOS 14.0，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
 | 59 | **TrollTools** (`3.0`) | 系统定制工具箱 | 原生 SwiftUI / UIKit（零 Flutter） | 第 12 批（`DU-271`） | **B 级** `READY_FOR_DEVICE` | `net.sourceloc.TrollTools`，iOS 14.0，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
 | 60 | **DynamicCowTS** (`2.0`) | 界面定制工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 12 批（`DU-271`） | **B 级** `READY_FOR_DEVICE` | `com.matteozappia.DynamicCowTS`，iOS 16.0，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
+| 61 | **ParcelPal** (`1.3.0`) | 快递/包裹追踪 | 原生 SwiftUI / WKWebView（零 Flutter） | 第 13 批（`DU-291`） | **B 级** `READY_FOR_DEVICE` | `com.macxk.Box`，iOS 15.0，零 Flutter、零缺失 `@rpath`，含 `WARN_HIGH_SDK_NO_FRAMEWORKS:27.2.0` 提示 |
+| 62 | **WDBRemoveThreeAppLimit** (`1.0`) | 系统实用工具 | 原生 Swift / UIKit（零 Flutter） | 第 13 批（`DU-291`） | **A 级** `READY_FOR_DEVICE` | `com.worthdoingbadly.WDBRemoveThreeAppLimit`，iOS 15.0，零 Flutter、零风险提示 |
+| 63 | **iosdm** (`1.0`) | 下载管理器 | 原生 Swift / UIKit（零 Flutter） | 第 13 批（`DU-291`） | **B 级** `READY_FOR_DEVICE` | `com.iosdm.downloader`，iOS 15.0，零 Flutter、零缺失 `@rpath`，含 `WARN_HIGH_SDK_NO_FRAMEWORKS:26.5.0` 提示 |
+| 64 | **AppStorePlus** (`2.3.15`) | 版本/商店查询工具 | 原生 ObjC / UIKit（零 Flutter） | 第 13 批（`DU-291`） | **B 级** `READY_FOR_DEVICE` | `com.cokepokes.AppStorePlus`（`.tipa`），iOS 12.0，零 Flutter、`ZizhanInstaller` 自动对齐 `cd_ident` |
+| 65 | **Evyrest** (`0.1`) | 开发者/图标工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 13 批（`DU-291`） | **B 级** `READY_FOR_DEVICE` | `net.sourceloc.evyrest`（`.tipa`），iOS 15.0，零 Flutter、`ZizhanInstaller` 自动对齐 `cd_ident` |
 
 ---
 
 ## 三、预检自动拦截示例与避坑建议
 
-升级后的 `tools/zizhan/mac/zizhan-ipa-compat.py --preflight-only --report-zh` 会在上机前自动识别以下 5 类高风险特征：
+升级后的 `tools/zizhan/mac/zizhan-ipa-compat.py --preflight-only --report-zh` 会在上机前自动识别以下 7 类高风险特征：
 
 1. **Flutter 3.29+ / Impeller 框架（`Flutter.framework`）**：直接标红提示上游 Turnip `NBDevice` 缺失 Apple GPU Family tile-shader 扩展，推荐选择同类纯原生 Swift/ObjC 替代品。
-2. **最低系统版本高于 `18.7`**：例如 `EhPanda`（声明 `MinimumOSVersion=27.0`）会被直接分级拦截为 `F` 级。
+2. **最低系统版本高于 `18.7`**：例如 `EhPanda 3.1.0`（声明 `MinimumOSVersion=27.0`）会被直接分级拦截为 `F` 级。
 3. **未签名或坏片 FAT Mach-O 依赖**：例如含未签名 Universal `WebRTC.framework` 的候选包会在预检阶段标记风险。
 4. **未弱化第三方注入 dylib**（`zds` / `Substrate` / `ElleKit` 等）：提前告警可能引发 `dyld` 缺失或 `kGUARD_EXC_MOD_REFS`，提醒清理或弱化引用。
 5. **主程序或 `.appex` 扩展 `cd_ident != CFBundleIdentifier`**：提前标注将由 `ZizhanInstaller` v2 的 `zizhan_ipa_ident_mismatch()` 在安装时自动对齐。
+6. **缺失内嵌的强链接 `@rpath/*.dylib`（`WARN_MISSING_RPATH_DYLIB`）**：例如 `SameBoy` 强链接 `@rpath/libswiftCoreMedia.dylib` 但包内 `Frameworks/` 为空，避免上机后 `dyld` 早退。
+7. **超高编译 SDK 且空 `Frameworks/`（`WARN_HIGH_SDK_NO_FRAMEWORKS`）**：解析 `LC_BUILD_VERSION` / `LC_VERSION_MIN_IPHONEOS`，对 `sdk >= 26.0` 且无内嵌框架的候选包提前发出跨 SDK 符号风险提示。

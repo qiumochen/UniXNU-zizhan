@@ -81,6 +81,19 @@ class TestRepoHygiene(unittest.TestCase):
                     broken.append(f"{rel} -> {target}")
         self.assertEqual(broken, [], f"Broken internal markdown links: {broken[:10]}")
 
+    def test_all_tracked_shell_scripts_syntax(self) -> None:
+        sh_files = _git_ls_files("tools/zizhan/mac/*.sh", "scripts/*.sh")
+        self.assertGreater(len(sh_files), 5)
+        errors: list[str] = []
+        for rel in sh_files:
+            p = REPO / rel
+            if not p.is_file():
+                continue
+            r = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True, timeout=15)
+            if r.returncode != 0:
+                errors.append(f"{rel}: {r.stderr.strip()}")
+        self.assertEqual(errors, [], f"Shell syntax errors found: {errors[:5]}")
+
 
 if __name__ == "__main__":
     unittest.main()

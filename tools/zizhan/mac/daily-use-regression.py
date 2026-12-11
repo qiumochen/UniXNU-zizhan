@@ -31,7 +31,9 @@ from typing import Any
 UNATTENDED_FORBIDDEN_TOKENS = (
     "zizhan_audio_attended=1",
     "zizhan_user_present=1",
+    "zizhan_pulse_dry=0",
     "zizhan_haptics_dry=0",
+    "zizhan_tone_x=1",
 )
 
 MODE_SPECS: dict[str, dict[str, Any]] = {
@@ -164,6 +166,12 @@ def check_unattended_image_safe(image_path: Path) -> tuple[bool, str]:
                 False,
                 f"refused truncated ADT ({len(raw)} B < {MIN_FULL_ADT_BYTES} B; missing sensors/BT blobs): {adt_file.name}",
             )
+
+    if image_path.is_file():
+        img_raw = image_path.read_bytes()
+        for tok in UNATTENDED_FORBIDDEN_TOKENS:
+            if tok.encode("ascii") in img_raw:
+                return False, f"refused forbidden unattended token '{tok}' embedded in {image_path.name}"
     return True, "ok"
 
 

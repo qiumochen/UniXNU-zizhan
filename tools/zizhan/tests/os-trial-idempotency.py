@@ -192,6 +192,22 @@ class OsTrialIdempotencyTests(unittest.TestCase):
             )
             self.assertEqual(mod.reboot_android_for_clean_usb_cooldown(stub), 0)
             self.assertEqual(out_f.read_text(encoding="utf-8"), "reboot")
+            # Default script resolution (lan_rescue_script=None) must resolve to mac/lan-rescue.py without NameError
+            called = []
+            orig_run = mod.subprocess.run
+            try:
+                def fake_run(cmd, **kw):
+                    called.append(cmd)
+                    class R:
+                        returncode = 0
+                    return R()
+                mod.subprocess.run = fake_run
+                self.assertEqual(mod.reboot_android_for_clean_usb_cooldown(None), 0)
+            finally:
+                mod.subprocess.run = orig_run
+            self.assertEqual(len(called), 1)
+            self.assertTrue(str(called[0][1]).endswith("tools/zizhan/mac/lan-rescue.py"))
+            self.assertEqual(called[0][2], "reboot")
 
 
 if __name__ == "__main__":

@@ -206,7 +206,7 @@ def reboot_android_for_clean_usb_cooldown(lan_rescue_script=None):
     """DU-438: Trigger a clean Android reboot via lan-rescue.py after heavy ADB OS-trial writes
     so the next >=40m quiet cooldown runs in a zero-heavy-ADB Android session (writes
     work/.zizhan-last-android-reboot marker)."""
-    script = Path(lan_rescue_script) if lan_rescue_script else (HERE / "lan-rescue.py")
+    script = Path(lan_rescue_script) if lan_rescue_script else (Path(__file__).resolve().parent / "lan-rescue.py")
     if not script.is_file():
         log(f"WARN: lan-rescue script missing ({script}); skipping post-install Android reboot")
         return 1

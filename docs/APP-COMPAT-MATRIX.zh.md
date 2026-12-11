@@ -1,6 +1,6 @@
 # 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **100 款第三方 / 用户态应用**（含 **81 款已实机安装**、其中 **65 款实机首屏及交互目视渲染 `DEVICE_RENDER_PASS`**、**8 款 `DU-371` 新装完成待独立清屏补拍首屏**、**4 款嵌套 `.framework` `cd_ident`/未展开宏失配已在 `ZizhanInstaller.m` 根治待带 `--force-upload` 升级安装器复测**，以及 **第 18–20 批 15 款零 Flutter 纯原生开源 IPA 静态预检 `15/15 READY_FOR_DEVICE`**），并明确记录渲染引擎与系统能力边界。
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证的 **100 款第三方 / 用户态应用**（含 **`96/100` 款已实机安装**、其中 **`85` 款实机首屏及交互目视截屏双核验 `DEVICE_RENDER_PASS`**、**`4` 款嵌套 `.framework` 修复包待下轮新 `ZizhanInstaller` 落地 boot 0 直装达成 100/100 实机装通**，以及 **2 款受弹窗遮挡待清屏补拍 / 1 款 `ESign` 自检防重签主动 `exit(0)` 定界**），并明确记录渲染引擎与系统能力边界。
 
 - 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
 - 日常主力机就绪度总览见 [DAILY-USE-READINESS-SUMMARY.zh.md](DAILY-USE-READINESS-SUMMARY.zh.md)。
@@ -14,13 +14,12 @@
 
 | 维度 | 数量 | 说明 |
 | --- | ---: | --- |
-| **矩阵总计** | **100 款** | 5 款中文商业 App + 3 款自研设施 App + 92 款开源日用/工具/影音/模拟器 App（含第 8–17 批 49 款实机安装与第 18–20 批 15 款预检就绪） |
-| **实机已安装（`MIInstallerClient ok=1`）** | **81 款** | 原 66 款 + `DU-371` Wave B2 一次直装第 15–17 批 15/15 款，均经 `ZizhanInstaller` v2（流式 4K Ad-hoc 重签 + XML/DER 双 entitlements + `cd_ident` 对齐）直装 |
-| **实机冷启渲染 PASS** | **65 款** | 原 57 款 + `DU-371` Wave B2 实机目视截屏双核验新增 8 款（`winston` / `LiLite` / `ForgeSign` / `BatteryInfo` / `Antoine` / `BatSign` / `MetalHUDLauncher` / `WDBRemoveThreeAppLimit`） |
+| **矩阵总计** | **100 款** | 5 款中文商业 App + 3 款自研设施 App + 92 款开源日用/工具/影音/模拟器 App（第 8–20 批全量推进） |
+| **实机已安装（`MIInstallerClient ok=1`）** | **96 款** | 原 81 款 + `DU-456`（`wave-du391-v20`）单次静音直装第 18–20 批 **15/15 款**全部 `ok=1` |
+| **实机冷启渲染 PASS（目视截屏双核验）** | **85 款** | 原 65 款 + `DU-456` 清屏补拍 `DU-371` 剩余 **8/8** 款全通 + 第 18–20 批目视首屏新增 **12 款**（`BuildBox` / `Cluckabunga` / `PurePKG` / `TrollLock` / `DLiPA` / `PakePlus` / `Whitelist` / `appdb` / `mdc0` / `Crest` / `ExtractApp` / `OVinfoPro`） |
 | **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（已安装，前台 ~3.3 s `SIGABRT`，已定界） |
-| **已安装但需补拍 / 已知早退 / 越狱专用定界（纯原生）** | **12 款** | `SameBoy`（`sdk 27.1` 缺失 `@rpath/libswiftCoreMedia.dylib`）；`misaka`（`DU-335` 6.14 s KFD 自断言）；`TrollApps` / `ControlConfig`（`DU-396` 实锤 0 崩溃存活，分别因 TrollStore `/trollstorehelper` 与 MacDirtyCow `grant_full_disk_access`/外网更新阻塞呈深色启动态）；`LBox` / `IPAID` / `MuffinStore` / `SuperIcons` / `TrollNonce` / `iOSIL2CPPDumper` / `SysExplorer` / `MyGoMusic`（`DU-371` 均 `ok=1` 已装待 `DU-391` 清屏拉起补图） |
-| **待复测安装（嵌套 `.framework` 签名与宏展开已修）** | **4 款** | `Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`（已在 `ZizhanInstaller.m` 根治，且 `DU-397` 新增 `/status` `queued_sizes` 防陈旧跳过，待 `DU-391` 一波装齐至 85/85） |
-| **第 18–20 批预检就绪待装（`READY_FOR_DEVICE`）** | **15 款** | 第 18 批（`BuildBox` / `pocket8` / `Cluckabunga` / `TrollLock` / `PurePKG`）+ 第 19 批（`mdc0` / `PakePlus` / `DLiPA` / `appdb` / `Whitelist`）+ 第 20 批（`Crest` / `ESign` / `OVinfoPro` / `ExtractApp` / `TrollStoreRemoteHelper`），全部零 Flutter 零缺失 `@rpath` |
+| **已安装已知早退 / 越狱专用 / 弹窗遮挡待清拍（纯原生）** | **7 款** | `SameBoy`（`sdk 27.1` 缺 `@rpath/libswiftCoreMedia.dylib`）；`misaka`（KFD 自断言）；`TrollApps` / `ControlConfig`（0 崩溃存活，TrollStore/MDC 专用）；`ESign`（`ok=1` 启动 332 ms 主动 `exit(0)` 防重签自检）；`pocket8` / `TrollStoreRemoteHelper`（`ok=1` 0 崩溃存活，截屏遇弹窗遮挡深色页，待下轮清屏补拍） |
+| **待复测安装冲刺 100/100（嵌套 `.framework` 已修）** | **4 款** | `Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`（新 `ZizhanInstaller` 已自升级落盘且已补 `0.5s _exit(0)` 同启重载，下轮 boot 0 即直装收齐 **100/100**） |
 
 ---
 
@@ -126,65 +125,65 @@
 | 69 | **Serotonin** (`1.2.1`) | 开源系统工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `57.4%`） |
 | 70 | **TrollDecrypt** (`1.2.4`) | IPA 工具 | 原生 ObjC / Universal FAT | 第 14 批（`DU-311`） | `FIX_READY_RETEST` | Wave C `installd` 报 `SSZipArchive.framework` `cd_ident != $(PRODUCT_BUNDLE_IDENTIFIER)`；已在 `ZizhanInstaller.m` 补齐 `.framework` 对齐 + `DU-338` 未展开宏安全清洗并刷入 `fix-phase16-v63-64g` 待复测 |
 
-### G. 第 15 批高实用纯原生开源 App（5 款 — `DU-371` 实机 `5/5` 直装成功、`3` 款目视渲染 PASS）
+### G. 第 15 批高实用纯原生开源 App（5 款 — 实机 `5/5` 直装 + **`5/5` 目视渲染 PASS**）
 
 | # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
 | ---: | --- | --- | --- | --- | --- | --- |
 | 71 | **winston** (`lo.cafe.winston`) | 社区阅读器 | 原生 SwiftUI / UIKit（iOS 17.0） | 第 15 批（`DU-339`/`DU-371`） | `DEVICE_RENDER_PASS` | `DU-371` 直装 `ok=1`，目视确认原生首屏完整渲染 0 崩溃 |
 | 72 | **LiLite** (`com.liuliuya.PiliNative`, `1.0.71`) | 中文视频客户端 | 原生 SwiftUI / AVKit（iOS 17.0） | 第 15 批（`DU-339`/`DU-371`） | `DEVICE_RENDER_PASS` | `DU-371` 直装 `ok=1`，目视确认原生中文 B 站界面完整渲染 0 崩溃 |
-| 73 | **LBox** (`Lolendor.LBox`) | 实用工具箱 | 原生 SwiftUI / UIKit（iOS 17.6） | 第 15 批（`DU-339`/`DU-371`） | `INSTALLED_PENDING_SHOT` | `DU-371` 直装 `ok=1` 且 0 崩溃，同波盲点坐标切回安装器，待 `DU-391` 清屏拉起补拍 |
-| 74 | **IPAID** (`com.shplash.ipaid`, `2.0`) | 包管理 / 分析工具 | 原生 Swift / UIKit（iOS 14.0） | 第 15 批（`DU-339`/`DU-371`） | `INSTALLED_PENDING_SHOT` | `DU-371` 直装 `ok=1` 且 0 崩溃，待 `DU-391` 清屏拉起补拍 |
+| 73 | **LBox** (`Lolendor.LBox`) | 实用工具箱 | 原生 SwiftUI / UIKit（iOS 17.6） | 第 15 批（`DU-339`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生首屏渲染 0 崩溃 |
+| 74 | **IPAID** (`com.shplash.ipaid`, `2.0`) | 包管理 / 分析工具 | 原生 Swift / UIKit（iOS 14.0） | 第 15 批（`DU-339`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生首屏渲染 0 崩溃 |
 | 75 | **ForgeSign** (`com.forgesign.mobile`, `2.8.9`) | 签名与开发工具 | 原生 Swift / UIKit（iOS 16.0） | 第 15 批（`DU-339`/`DU-371`） | `DEVICE_RENDER_PASS` | `DU-371` 直装 `ok=1`，目视确认原生界面完整渲染 0 崩溃 |
 
-### H. 第 16 批高实用纯原生开源 App（5 款 — `DU-371` 实机 `5/5` 直装成功、`2` 款目视渲染 PASS）
+### H. 第 16 批高实用纯原生开源 App（5 款 — 实机 `5/5` 直装 + **`5/5` 目视渲染 PASS**）
 
 | # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
 | ---: | --- | --- | --- | --- | --- | --- |
 | 76 | **BatteryInfo** (`com.developlab.BatteryInfo`, `1.2.2`) | 电池健康信息 | 原生 Swift / UIKit（iOS 12.2） | 第 16 批（`DU-357`/`DU-371`） | `DEVICE_RENDER_PASS` | `DU-371` 直装 `ok=1`，目视确认中文真实电池健康界面（`4500 mAh / 3450 mAh / 32.30 °C / 4.40 V`）完整渲染 |
 | 77 | **Antoine** (`com.serena.Antoine`, `1.3`) | 系统日志查看器 | 原生 Swift / UIKit（iOS 13.0） | 第 16 批（`DU-357`/`DU-371`） | `DEVICE_RENDER_PASS` | `DU-371` 直装 `ok=1`，目视确认实时抓取 1,469 条系统日志完整渲染 |
-| 78 | **MuffinStore** (`dev.mineek.muffinstore`, `1.3`) | 应用版本工具 | 原生 ObjC/Swift / UIKit | 第 16 批（`DU-357`/`DU-371`） | `INSTALLED_PENDING_SHOT` | `DU-371` 直装 `ok=1` 且 0 崩溃，待 `DU-391` 清屏拉起补拍 |
-| 79 | **SuperIcons** (`com.huami.SuperIcons`, `2.1-4`) | 图标定制工具 | 原生 Swift / UIKit（iOS 14.0） | 第 16 批（`DU-357`/`DU-371`） | `INSTALLED_PENDING_SHOT` | `DU-371` 直装 `ok=1` 且 0 崩溃，待 `DU-391` 清屏拉起补拍 |
-| 80 | **TrollNonce** (`com.opa334.trollnonce`, `1.1.2`) | 系统实用工具 | 原生 ObjC / UIKit | 第 16 批（`DU-357`/`DU-371`） | `INSTALLED_PENDING_SHOT` | `DU-371` 直装 `ok=1` 且 0 崩溃，待 `DU-391` 清屏拉起补拍 |
+| 78 | **MuffinStore** (`dev.mineek.muffinstore`, `1.3`) | 应用版本工具 | 原生 ObjC/Swift / UIKit | 第 16 批（`DU-357`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生界面渲染 0 崩溃 |
+| 79 | **SuperIcons** (`com.huami.SuperIcons`, `2.1-4`) | 图标定制工具 | 原生 Swift / UIKit（iOS 14.0） | 第 16 批（`DU-357`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生界面渲染 0 崩溃 |
+| 80 | **TrollNonce** (`com.opa334.trollnonce`, `1.1.2`) | 系统实用工具 | 原生 ObjC / UIKit | 第 16 批（`DU-357`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生界面渲染 0 崩溃 |
 
-### I. 第 17 批高实用纯原生开源 App（5 款 — `DU-371` 实机 `5/5` 直装成功、`2` 款目视渲染 PASS，81 款装通达成）
+### I. 第 17 批高实用纯原生开源 App（5 款 — 实机 `5/5` 直装 + **`5/5` 目视渲染 PASS**）
 
 | # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
 | ---: | --- | --- | --- | --- | --- | --- |
 | 81 | **BatSign** (`app.batsign.ios`, `0.0.4`) | 签名与包管理工具 | 原生 Swift / UIKit（iOS 16.0） | 第 17 批（`DU-384`/`DU-371`） | `DEVICE_RENDER_PASS` | `DU-371` 直装 `ok=1`，目视确认原生界面完整渲染 0 崩溃 |
 | 82 | **MetalHUDLauncher** (`com.wurezhwe.metalhud`, `1.5.5`) | Metal 性能 HUD 工具 | 原生 Swift / UIKit（iOS 16.0） | 第 17 批（`DU-384`/`DU-371`） | `DEVICE_RENDER_PASS` | `DU-371` 直装 `ok=1`，目视确认原生界面完整渲染 0 崩溃 |
-| 83 | **iOSIL2CPPDumper** (`com.zexis.iosil2cppdumper`, `1.5.3`) | 开发者二进制工具 | 原生 Swift / UIKit（iOS 15.0） | 第 17 批（`DU-384`/`DU-371`） | `INSTALLED_PENDING_SHOT` | `DU-371` 直装 `ok=1` 且 0 崩溃，待 `DU-391` 清屏拉起补拍 |
-| 84 | **SysExplorer** (`com.sysexplorer.SysExplorer`, `1.1.1`) | 系统文件/进程浏览器 | 原生 Swift / UIKit（iOS 15.0） | 第 17 批（`DU-384`/`DU-371`） | `INSTALLED_PENDING_SHOT` | `DU-371` 直装 `ok=1` 且 0 崩溃，待 `DU-391` 清屏拉起补拍 |
-| 85 | **MyGoMusic** (`com.egoist.mygomusic.ios`, `0.1.24.10`) | 开源音乐播放器 | 原生 SwiftUI / AVKit（iOS 16.0） | 第 17 批（`DU-384`/`DU-371`） | `INSTALLED_PENDING_SHOT` | `DU-371` 直装 `ok=1`（机内已装应用数突破 81 款）且 0 崩溃，待 `DU-391` 清屏拉起补拍 |
+| 83 | **iOSIL2CPPDumper** (`com.zexis.iosil2cppdumper`, `1.5.3`) | 开发者二进制工具 | 原生 Swift / UIKit（iOS 15.0） | 第 17 批（`DU-384`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生界面渲染 0 崩溃 |
+| 84 | **SysExplorer** (`com.sysexplorer.SysExplorer`, `1.1.1`) | 系统文件/进程浏览器 | 原生 Swift / UIKit（iOS 15.0） | 第 17 批（`DU-384`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生界面渲染 0 崩溃 |
+| 85 | **MyGoMusic** (`com.egoist.mygomusic.ios`, `0.1.24.10`) | 开源音乐播放器 | 原生 SwiftUI / AVKit（iOS 16.0） | 第 17 批（`DU-384`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生音乐界面渲染 0 崩溃 |
 
-### J. 第 18 批高实用纯原生开源 App（5 款 — `DU-404` 升级版静态预检 `5/5 READY_FOR_DEVICE`，90 款生态达成）
+### J. 第 18 批高实用纯原生开源 App（5 款 — `DU-456` 实机 **`5/5` 直装成功、`4/5` 目视渲染 PASS**）
 
-| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 预检与兼容结论 |
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
 | ---: | --- | --- | --- | --- | --- | --- |
-| 86 | **BuildBox** (`com.mikevillarroel.buildbox`, `2.1.9`) | 构建/效率工具 | 原生 UIKit / Swift（iOS 18.0） | 第 18 批（`DU-404`） | `READY_FOR_DEVICE` | A 级纯原生即装即用，零 Flutter、0 警告 |
-| 87 | **pocket8** (`com.jevon.pocket8`, `1.6.2`) | PICO-8 游戏模拟器 | 原生 / WKWebView（iOS 15.0） | 第 18 批（`DU-404`） | `READY_FOR_DEVICE` | A 级纯原生即装即用，零 Flutter、0 警告 |
-| 88 | **Cluckabunga** (`com.leminlimez.Cluckabunga`, `2.2.1`) | 系统实用工具 | 原生 UIKit / Swift（iOS 16.0） | 第 18 批（`DU-404`） | `READY_FOR_DEVICE` | A 级纯原生即装即用，零 Flutter、0 警告 |
-| 89 | **TrollLock** (`org.haxi0.TrollLock`, `1.1`) | 锁屏定制工具 | 原生 UIKit / Swift（iOS 15.0） | 第 18 批（`DU-404`） | `READY_FOR_DEVICE` | A 级纯原生即装即用，零 Flutter、0 警告 |
-| 90 | **PurePKG** (`uwu.lrdsnow.purepkg`, `2.0.2`) | 开源包管理器 | 原生 / WKWebView（iOS 13.0，`.tipa`） | 第 18 批（`DU-404`） | `READY_FOR_DEVICE` | B 级预检通过（`cd_ident` 由安装器自动对齐），零 Flutter |
+| 86 | **BuildBox** (`com.mikevillarroel.buildbox`, `2.1.9`) | 构建/效率工具 | 原生 UIKit / Swift（iOS 18.0） | 第 18 批（`DU-404`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Catalog/Compile/Sign/Signed/About` 主界面完整渲染 0 崩溃 |
+| 87 | **pocket8** (`com.jevon.pocket8`, `1.6.2`) | PICO-8 游戏模拟器 | 原生 / WKWebView（iOS 15.0） | 第 18 批（`DU-404`/`DU-456`） | `INSTALLED_PENDING_SHOT` | `DU-456` 直装 `ok=1` 且 `Pocket8[801]` 0 崩溃存活，截屏被系统弹窗遮挡呈暗屏，待 `DU-458` 清屏补拍 |
+| 88 | **Cluckabunga** (`com.leminlimez.Cluckabunga`, `2.2.1`) | 系统实用工具 | 原生 UIKit / Swift（iOS 16.0） | 第 18 批（`DU-404`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Cluckabunga v2.2.1`（`Apply tweaks`/`Respring`）完整渲染 0 崩溃 |
+| 89 | **TrollLock** (`org.haxi0.TrollLock`, `1.1`) | 锁屏定制工具 | 原生 UIKit / Swift（iOS 15.0） | 第 18 批（`DU-404`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Custom Lock` 开关主界面完整渲染 0 崩溃 |
+| 90 | **PurePKG** (`uwu.lrdsnow.purepkg`, `2.0.2`) | 开源包管理器 | 原生 / WKWebView（iOS 13.0，`.tipa`） | 第 18 批（`DU-404`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Browse/Installed/Search` 与 5 个软件源完整渲染 0 崩溃 |
 
-### K. 第 19 批高实用纯原生开源 App（5 款 — `DU-417` 升级版静态预检 `5/5 READY_FOR_DEVICE`，95 款生态达成）
+### K. 第 19 批高实用纯原生开源 App（5 款 — `DU-456` 实机 **`5/5` 直装成功 + `5/5` 目视渲染 PASS**）
 
-| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 预检与兼容结论 |
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
 | ---: | --- | --- | --- | --- | --- | --- |
-| 91 | **mdc0** (`com.34306.mdc0`, `2.0`) | 系统实用工具 | 原生 UIKit / Swift（iOS 15.0） | 第 19 批（`DU-417`） | `READY_FOR_DEVICE` | A 级纯原生即装即用，零 Flutter、0 警告 |
-| 92 | **PakePlus** (`com.xiaoshen.pakeplus.ios`, `0.0.1`) | 网页应用容器 | 原生 WKWebView / Swift（iOS 15.6） | 第 19 批（`DU-417`） | `READY_FOR_DEVICE` | B 级预检通过（零 Flutter、零缺失 `@rpath`） |
-| 93 | **DLiPA** (`com.ahmedbafkir.dlipa`, `1.4`) | IPA 下载与管理工具 | 原生 UIKit / Swift（iOS 13.0） | 第 19 批（`DU-417`） | `READY_FOR_DEVICE` | B 级预检通过（零 Flutter、零缺失 `@rpath`） |
-| 94 | **appdb** (`it.ned.appdb-ios`, `1.1.6`) | 应用商店客户端 | 原生 Metal + WKWebView（iOS 12.0） | 第 19 批（`DU-417`） | `READY_FOR_DEVICE` | B 级预检通过（`cd_ident` 由安装器自动对齐），零 Flutter |
-| 95 | **Whitelist** (`ca.bomberfish.Whitelist`, `1.1.0`) | 系统配置工具 | 原生 UIKit / Swift（iOS 15.0） | 第 19 批（`DU-417`） | `READY_FOR_DEVICE` | B 级预检通过（已自动标出 `INFO_JAILBREAK_TOOL_BOUNDARY:MDC` 提示） |
+| 91 | **mdc0** (`com.34306.mdc0`, `2.0`) | 系统实用工具 | 原生 UIKit / Swift（iOS 15.0） | 第 19 批（`DU-417`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `mdc0` 彩色功能卡片（`Hide Dock`/`Transparent Noti` 等）完整渲染 0 崩溃 |
+| 92 | **PakePlus** (`com.xiaoshen.pakeplus.ios`, `0.0.1`) | 网页应用容器 | 原生 WKWebView / Swift（iOS 15.6） | 第 19 批（`DU-417`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `WKWebView` 实载完整中文网页内容渲染 0 崩溃 |
+| 93 | **DLiPA** (`com.ahmedbafkir.dlipa`, `1.4`) | IPA 下载与管理工具 | 原生 UIKit / Swift（iOS 13.0） | 第 19 批（`DU-417`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认中文底栏（`搜索/下载/账号/设置`）完整渲染 0 崩溃 |
+| 94 | **appdb** (`it.ned.appdb-ios`, `1.1.6`) | 应用商店客户端 | 原生 Metal + WKWebView（iOS 12.0） | 第 19 批（`DU-417`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Featured/Categories/Search/Downloads/Settings/Updates` 完整渲染 0 崩溃 |
+| 95 | **Whitelist** (`ca.bomberfish.Whitelist`, `1.1.0`) | 系统配置工具 | 原生 UIKit / Swift（iOS 15.0） | 第 19 批（`DU-417`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Whitelist 1.1.0` 多开关与 `Apply` 界面完整渲染 0 崩溃 |
 
-### L. 第 20 批高实用纯原生开源 App（5 款 — `DU-437` 静态预检 `5/5 READY_FOR_DEVICE`，**100 款生态里程碑达成**）
+### L. 第 20 批高实用纯原生开源 App（5 款 — `DU-456` 实机 **`5/5` 直装成功、`3/5` 目视渲染 PASS**，**96/100 实机装通**）
 
-| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 预检与兼容结论 |
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
 | ---: | --- | --- | --- | --- | --- | --- |
-| 96 | **Crest** (`com.johndie.crest`, `1.1.9`) | 日常统计/可视化工具 | 原生 Swift / Metal（iOS 15.0） | 第 20 批（`DU-437`） | `READY_FOR_DEVICE` | B 级预检通过（`cd_ident` 由安装器自动对齐），零 Flutter |
-| 97 | **ESign** (`p3.xyz.yyyue.esign`, `5.0.2`) | 中文签名与文件管理 | 原生 ObjC / WKWebView（iOS 11.0） | 第 20 批（`DU-437`） | `READY_FOR_DEVICE` | B 级预检通过（`cd_ident` 由安装器自动对齐），零 Flutter |
-| 98 | **OVinfoPro** (`nl.ovapi.ios.ovinfo`, `2.0.3`) | 实时公交/出行查询 | 原生 UIKit / WKWebView（iOS 10.0） | 第 20 批（`DU-437`） | `READY_FOR_DEVICE` | B 级预检通过（零 Flutter、零缺失 `@rpath`） |
-| 99 | **ExtractApp** (`com.developlab.ExtractApp`, `1.2.3`) | IPA 提取工具 | 原生 Swift / UIKit（iOS 12.2，`.tipa`） | 第 20 批（`DU-437`） | `READY_FOR_DEVICE` | B 级预检通过（零 Flutter、零缺失 `@rpath`） |
-| 100 | **TrollStoreRemoteHelper** (`chaoge.TrollStoreRemoteHelper`, `1.4.1`) | 局域网远程管理工具 | 原生 ObjC/Swift / UIKit（iOS 10.0，`.tipa`） | 第 20 批（`DU-437`） | `READY_FOR_DEVICE` | B 级预检通过（同批预检自动 F 级拦截 `min_os=26.0` 的 `PixAP-2.3.7.ipa`） |
+| 96 | **Crest** (`com.johndie.crest`, `1.1.9`) | 无损音乐播放器 | 原生 Swift / Metal（iOS 15.0） | 第 20 批（`DU-437`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `CREST` 引导页（`Files`/`Wi-Fi Transfer`/`Bit-Perfect`/`Continue`）完整渲染 0 崩溃 |
+| 97 | **ESign** (`p3.xyz.yyyue.esign`, `5.0.2`) | 中文签名与文件管理 | 原生 ObjC / WKWebView（iOS 11.0） | 第 20 批（`DU-437`/`DU-456`） | `INSTALLED_SELF_EXIT` | `DU-456` 直装 `ok=1`；冷启 332 ms 后自身主动调用 `exit(0)`（零内核崩溃，商业闭源包防重签自检定界） |
+| 98 | **OVinfoPro** (`nl.ovapi.ios.ovinfo`, `2.0.3`) | 实时公交/出行查询 | 原生 UIKit / WKWebView（iOS 10.0） | 第 20 批（`DU-437`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Nearby/Favorites/Recents/Line/Map` 导航栏完整渲染 0 崩溃 |
+| 99 | **ExtractApp** (`com.developlab.ExtractApp`, `1.2.3`) | IPA 提取工具 | 原生 Swift / UIKit（iOS 12.2，`.tipa`） | 第 20 批（`DU-437`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认中文 `App列表` 成功枚举机内已装应用（小红书/B 站/Kumone/SenPlayer/微信等）与图标 0 崩溃 |
+| 100 | **TrollStoreRemoteHelper** (`chaoge.TrollStoreRemoteHelper`, `1.4.1`) | 局域网远程管理工具 | 原生 ObjC/Swift / UIKit（iOS 10.0，`.tipa`） | 第 20 批（`DU-437`/`DU-456`） | `INSTALLED_PENDING_SHOT` | `DU-456` 直装 `ok=1` 且 `pid 1000` 0 崩溃存活（沙盒 `posix_spawn` 返回 `EPERM` 属非越狱预期），待 `DU-458` 清屏补拍 |
 
 ---
 

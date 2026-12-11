@@ -1337,6 +1337,15 @@ static void handle_http_client(int cfd) {
             send_http_json_err(cfd, 500, "Internal Server Error", err ? err.UTF8String : "install failed");
         }
         close(cfd);
+        if (ok && [bid isEqualToString:@"com.zizhan.installer"]) {
+            /* DU-458: Exit cleanly after HTTP 200 so launchd/SpringBoard starts the newly
+             * installed ZizhanInstaller binary on next open instead of keeping the old image
+             * bound to :8088 inside the same boot. */
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                _exit(0);
+            });
+        }
         return;
     }
 

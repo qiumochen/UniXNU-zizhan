@@ -88,6 +88,7 @@
        - `q2svk2xj`（`12:16`）：干净重启后 Android 会话（**同次零重 ADB**）+ 42 min 冷静 → **PASS**（2× `usbkick`）
        - `k_jbvo6l`（`11:16`）：同次重负载 ADB（无重启）+ 3 min → **FAIL**（`NO_FASTBOOT`）
        - `1f7qtzut`（`13:29`）：同次重负载 ADB（无重启）+ 42.9 min → **FAIL**（`NO_FASTBOOT`）
-     - **修正后的精准操作纪律（已固化入 `lan-rescue.py preflight-host` `DU-431`）**：
+       - **`96j_es5v`（`14:31`）**：新重启（无重 ADB）+ **45.1 min** → **PASS**（**连续 `3/3 = 100%` 免拔插验证成功！** 5 轮 2×2 受控实验确证：干净重启零重 ADB + ≥42 min = **3/3 PASS** vs 同次重 ADB 未重启 = **0/2 FAIL**）
+     - **修正后的精准操作纪律（已固化入 `lan-rescue.py preflight-host` `DU-431` 与 `os-trial-edit.py --reboot-android-after` `DU-438`）**：
        1. 仅等待 ≥40 分钟不足以清除**同一次 Android 会话**内大流量 ADB 留下的 USB-A/DWC3 锁存；必须以一次**干净的 Android 重启**（或 ABL 回落）开启新的无重负载 ADB 会话；
-       2. `os-trial-edit.py` 刷盘后若需在同一天继续实机引导，应立即执行一次 `lan-rescue.py reboot`（写入 `.zizhan-last-android-reboot` 标记），再在新会话内安静等待 ≥40 分钟后走 `--pre-reset-dwc3`，避免在未重启的同会话内白白消耗一次 ABL 回落窗口。
+       2. `os-trial-edit.py` 刷盘后若需在同一天继续实机引导，应立即执行一次 `lan-rescue.py reboot`（写入 `.zizhan-last-android-reboot` 标记），再在新会话内安静等待 ≥40–45 分钟后走 `--pre-reset-dwc3`，避免在未重启的同会话内白白消耗一次 ABL 回落窗口。

@@ -482,6 +482,77 @@ static void test_du561_internet_password_key_class_and_combined_pref(void)
     CFRelease(store);
 }
 
+static void test_du572_certificate_identity_and_malformed_query_guard(void)
+{
+    CFMutableDictionaryRef store = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const uint8_t issrBytes[] = { 0x30, 0x0a, 0xca, 0x01 };
+    const uint8_t slnr1Bytes[] = { 0x00, 0x01 };
+    const uint8_t slnr2Bytes[] = { 0x00, 0x02 };
+    const uint8_t cert1Der[] = { 0x30, 0x82, 0x01, 0x01 };
+    const uint8_t cert2Der[] = { 0x30, 0x82, 0x02, 0x02 };
+    CFDataRef dIssr = CFDataCreate(NULL, issrBytes, sizeof(issrBytes));
+    CFDataRef dSlnr1 = CFDataCreate(NULL, slnr1Bytes, sizeof(slnr1Bytes));
+    CFDataRef dSlnr2 = CFDataCreate(NULL, slnr2Bytes, sizeof(slnr2Bytes));
+    CFDataRef dC1 = CFDataCreate(NULL, cert1Der, sizeof(cert1Der));
+    CFDataRef dC2 = CFDataCreate(NULL, cert2Der, sizeof(cert2Der));
+
+    /* Two certificates from same issuer with distinct serial numbers must NOT collide */
+    CFMutableDictionaryRef c1 = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(c1, CFSTR("class"), CFSTR("cert"));
+    CFDictionarySetValue(c1, CFSTR("issr"), dIssr);
+    CFDictionarySetValue(c1, CFSTR("slnr"), dSlnr1);
+    CFDictionarySetValue(c1, CFSTR("v_Data"), dC1);
+    CFStringRef k1 = zizhan_kc_item_key(c1);
+    assert(CFStringCompare(k1, CFSTR("cert|300aca01||0001"), 0) == kCFCompareEqualTo);
+    CFDictionarySetValue(store, k1, c1);
+
+    CFMutableDictionaryRef c2 = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(c2, CFSTR("class"), CFSTR("cert"));
+    CFDictionarySetValue(c2, CFSTR("issr"), dIssr);
+    CFDictionarySetValue(c2, CFSTR("slnr"), dSlnr2);
+    CFDictionarySetValue(c2, CFSTR("v_Data"), dC2);
+    CFStringRef k2 = zizhan_kc_item_key(c2);
+    assert(CFStringCompare(k2, CFSTR("cert|300aca01||0002"), 0) == kCFCompareEqualTo);
+    CFDictionarySetValue(store, k2, c2);
+    assert(CFDictionaryGetCount(store) == 2);
+
+    /* Query by issuer with m_LimitAll -> returns both certs; delete by issr+slnr2 -> removes only c2 */
+    CFMutableDictionaryRef qAll = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qAll, CFSTR("class"), CFSTR("cert"));
+    CFDictionarySetValue(qAll, CFSTR("issr"), dIssr);
+    CFDictionarySetValue(qAll, CFSTR("m_Limit"), CFSTR("m_LimitAll"));
+    CFDictionarySetValue(qAll, CFSTR("r_Data"), kCFBooleanTrue);
+    CFTypeRef res = NULL;
+    assert(zizhan_kc_copy_matching_store(store, qAll, &res));
+    assert(res != NULL && CFGetTypeID(res) == CFArrayGetTypeID());
+    assert(CFArrayGetCount((CFArrayRef)res) == 2);
+    CFRelease(res);
+
+    CFDictionarySetValue(qAll, CFSTR("slnr"), dSlnr2);
+    assert(zizhan_kc_delete_matching_store(store, qAll) == 1);
+    assert(CFDictionaryGetCount(store) == 1);
+
+    /* Malformed non-dictionary arguments safely return false without crashing */
+    assert(!zizhan_kc_query_matches_entry((CFDictionaryRef)CFSTR("not-a-dict"), c1));
+    assert(!zizhan_kc_query_matches_entry(qAll, (CFDictionaryRef)CFSTR("not-a-dict")));
+
+    CFRelease(qAll);
+    CFRelease(k2);
+    CFRelease(c2);
+    CFRelease(k1);
+    CFRelease(c1);
+    CFRelease(dC2);
+    CFRelease(dC1);
+    CFRelease(dSlnr2);
+    CFRelease(dSlnr1);
+    CFRelease(dIssr);
+    CFRelease(store);
+}
+
 int main(void)
 {
     test_item_key();
@@ -491,6 +562,7 @@ int main(void)
     test_du478_wildcard_store_scan_and_sync_flags();
     test_du497_access_group_and_partial_update();
     test_du561_internet_password_key_class_and_combined_pref();
+    test_du572_certificate_identity_and_malformed_query_guard();
     printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef+combined, atag/klbl/kcls, inet srvr/port, wildcard sync/dp, agrp/partial-update)\n");
     return 0;
 }

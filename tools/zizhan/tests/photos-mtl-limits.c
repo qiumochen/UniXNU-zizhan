@@ -661,6 +661,13 @@ static void test_du565_du566_workset_add_and_mps_kernel_guard(void)
         assert(allocObj2 != nil);
         id initRes2 = msg_init_dev(allocObj2, sel_registerName("initWithDevice:"), nil);
         assert(initRes2 == nil);
+
+        /* DU-571: Verify copyWithZone:device: guard returns nil for unsupported device */
+        SEL sCopyZone = sel_registerName("copyWithZone:device:");
+        Method mCopyZone = class_getInstanceMethod(kernelCls, sCopyZone);
+        if (mCopyZone) {
+            assert(method_getImplementation(mCopyZone) == (IMP)zizhan_mps_kernel_copy_zone_device_imp);
+        }
     }
 }
 #endif
@@ -678,7 +685,7 @@ int main(void)
     test_du565_du566_workset_add_and_mps_kernel_guard();
 #endif
     test_readonly_page_partial_and_pool_fuzz();
-    /* DU-217: Non-zero Metal working-set / max-buffer capacity floors */
+    /* DU-217 / DU-571: Non-zero Metal working-set / max-buffer / threadgroup capacity floors */
     assert(zizhan_mtl_safe_working_set_bytes(0ull) == (1024ull << 20));
     assert(zizhan_mtl_safe_working_set_bytes(32ull << 20) == (1024ull << 20));
     assert(zizhan_mtl_safe_working_set_bytes(4096ull << 20) == (4096ull << 20));
@@ -688,6 +695,12 @@ int main(void)
     assert(zizhan_mtl_safe_threadgroup_mem_bytes(0ull) == 32768ull);
     assert(zizhan_mtl_safe_threadgroup_mem_bytes(4096ull) == 32768ull);
     assert(zizhan_mtl_safe_threadgroup_mem_bytes(65536ull) == 65536ull);
+    ZizhanMtlSize3 tgZero = { 0ull, 0ull, 0ull };
+    ZizhanMtlSize3 tgSafe = zizhan_mtl_safe_max_threads_per_tg(tgZero);
+    assert(tgSafe.width == 1024ull && tgSafe.height == 1024ull && tgSafe.depth == 64ull);
+    ZizhanMtlSize3 tgOk = { 512ull, 512ull, 32ull };
+    ZizhanMtlSize3 tgKeep = zizhan_mtl_safe_max_threads_per_tg(tgOk);
+    assert(tgKeep.width == 512ull && tgKeep.height == 512ull && tgKeep.depth == 32ull);
     puts("PASS photos-mtl-limits: _MTLDevice & NativeBridgeMetalDevice limits + RO-page/pool fuzz + VisionKit/MPS & CoreML/Metal capacity guard");
     return 0;
 }

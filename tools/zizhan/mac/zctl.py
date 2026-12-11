@@ -741,7 +741,22 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         doc_mod = _load_sibling_module("zizhan-klog-doctor.py")
         klog_doc = doc_mod.analyze_klog(raw_bytes, label=wave_dir.name)
         probes = _extract_wave_probes(raw_bytes.decode("utf-8", errors="replace"))
-    redlines = int(((klog_doc.get("redlines") or {}) if isinstance(klog_doc, dict) else {}).get("total_redline_hits") or 0)
+    redline_obj = (klog_doc.get("redlines") or {}) if isinstance(klog_doc, dict) else {}
+    redlines = int(redline_obj.get("total_redline_hits") or 0)
+    raw_cats = redline_obj.get("categories") if isinstance(redline_obj, dict) else {}
+    redline_categories: dict[str, int] = {}
+    if isinstance(raw_cats, dict):
+        for cname, cinfo in raw_cats.items():
+            cnt = int(cinfo.get("count") or 0) if isinstance(cinfo, dict) else 0
+            if cnt > 0:
+                redline_categories[str(cname)] = cnt
+    wifi_obj = (klog_doc.get("wifi") or {}) if isinstance(klog_doc, dict) else {}
+    dhcp_recovered = int(wifi_obj.get("dhcp_ack_after_ms") or 0) > 0
+    non_fatal_boot_dhcp_only = (
+        redlines > 0
+        and list(redline_categories.keys()) == ["wifi_dhcp_stall"]
+        and dhcp_recovered
+    )
     anomalies = klog_doc.get("gpu_surface_anomalies") if isinstance(klog_doc, dict) else {}
     verdict = "PASS" if (klog_p.is_file() and klog_doc.get("overall_verdict") == "PASS" and redlines == 0) else (
         "NO_KLOG" if not klog_p.is_file() else "FAIL"
@@ -756,6 +771,8 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         "verdict": verdict,
         "klog_bytes": klog_p.stat().st_size if klog_p.is_file() else 0,
         "redline_hits": redlines,
+        "redline_categories": redline_categories,
+        "non_fatal_boot_dhcp_only": non_fatal_boot_dhcp_only,
         "gpu_surface_anomalies": anomalies or {},
         "probes": probes,
         "warnings": warnings,

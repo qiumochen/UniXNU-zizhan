@@ -110,16 +110,24 @@ static inline CFStringRef zizhan_kc_item_key(CFDictionaryRef dict)
             }
         }
     }
-    /* DU-453/DU-561: For kSecClassKey / kSecClassCertificate items without svce/srvr/acct/sdmn,
-     * disambiguate via kSecAttrApplicationTag ("atag") or kSecAttrApplicationLabel ("klbl"),
-     * kSecAttrLabel ("labl"), and kSecAttrKeyClass ("kcls"). */
+    /* DU-453/DU-561/DU-572: For kSecClassKey / kSecClassCertificate / kSecClassIdentity items
+     * without svce/srvr/acct/sdmn, disambiguate via atag/klbl/issr/pkhh, labl, and kcls/slnr. */
     if (!parts[1][0] && !parts[2][0] && !parts[3][0]) {
         zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("atag")), parts[1], sizeof(parts[1]));
         if (!parts[1][0]) {
             zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("klbl")), parts[1], sizeof(parts[1]));
         }
+        if (!parts[1][0]) {
+            zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("issr")), parts[1], sizeof(parts[1]));
+        }
+        if (!parts[1][0]) {
+            zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("pkhh")), parts[1], sizeof(parts[1]));
+        }
         zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("labl")), parts[2], sizeof(parts[2]));
         zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("kcls")), parts[3], sizeof(parts[3]));
+        if (!parts[3][0]) {
+            zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("slnr")), parts[3], sizeof(parts[3]));
+        }
     }
     /* DU-497: Preserve 4-part key format when kSecAttrAccessGroup ("agrp") is absent,
      * and append "|<agrp>" when present so distinct access groups never collide. */
@@ -324,15 +332,18 @@ static inline CFTypeRef zizhan_kc_format_copy_result(CFDictionaryRef query, CFDi
 
 static inline bool zizhan_kc_query_matches_entry(CFDictionaryRef query, CFDictionaryRef entry)
 {
-    if (!query || !entry) {
+    if (!query || !entry ||
+        CFGetTypeID(query) != CFDictionaryGetTypeID() ||
+        CFGetTypeID(entry) != CFDictionaryGetTypeID()) {
         return false;
     }
-    const CFStringRef filterKeys[13] = {
+    const CFStringRef filterKeys[17] = {
         CFSTR("class"), CFSTR("svce"), CFSTR("acct"), CFSTR("sdmn"),
         CFSTR("atag"), CFSTR("labl"), CFSTR("agrp"), CFSTR("gena"),
-        CFSTR("srvr"), CFSTR("port"), CFSTR("ptcl"), CFSTR("klbl"), CFSTR("kcls")
+        CFSTR("srvr"), CFSTR("port"), CFSTR("ptcl"), CFSTR("klbl"), CFSTR("kcls"),
+        CFSTR("issr"), CFSTR("slnr"), CFSTR("pkhh"), CFSTR("subj")
     };
-    for (unsigned i = 0; i < 13u; ++i) {
+    for (unsigned i = 0; i < 17u; ++i) {
         CFTypeRef qv = CFDictionaryGetValue(query, filterKeys[i]);
         if (!qv) {
             continue;

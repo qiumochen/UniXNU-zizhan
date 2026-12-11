@@ -666,6 +666,37 @@ class TestZctlHealth(unittest.TestCase):
             self.assertTrue(pr["gfxprobe_checks"]["all_ok"])
             self.assertEqual(pr["fullsmoke_summary"], {"passed": 3, "total": 4, "failed_keys": ["notify"]})
 
+    def test_du573_verify_wave_redline_breakdown_and_dhcp_only_flag(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Boot-time DHCP lost-discover that recovered with ACK -> redline_categories + non_fatal_boot_dhcp_only=True
+            w_dhcp = Path(td) / "wave_dhcp"
+            w_dhcp.mkdir(parents=True)
+            (w_dhcp / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "wifi-net: dhcp link#1 lost-discover first-out 1 out 6 (discover 5 request 1) in offer 1 nak 0 ack-after 18071 ms\n",
+                encoding="utf-8",
+            )
+            rep_d = zctl.verify_wave_dir(w_dhcp)
+            self.assertEqual(rep_d["verdict"], "FAIL")
+            self.assertEqual(rep_d["redline_hits"], 1)
+            self.assertEqual(rep_d["redline_categories"], {"wifi_dhcp_stall": 1})
+            self.assertTrue(rep_d["non_fatal_boot_dhcp_only"])
+
+            # 2) Real panic + DHCP stall -> non_fatal_boot_dhcp_only=False
+            w_panic = Path(td) / "wave_panic"
+            w_panic.mkdir(parents=True)
+            (w_panic / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "wifi-net: dhcp link#1 lost-discover first-out 1 out 6 (discover 5 request 1) in offer 1 nak 0 ack-after 18071 ms\n"
+                "panic(cpu 0 caller 0xffffff8000001234): test panic\n",
+                encoding="utf-8",
+            )
+            rep_p = zctl.verify_wave_dir(w_panic)
+            self.assertEqual(rep_p["verdict"], "FAIL")
+            self.assertFalse(rep_p["non_fatal_boot_dhcp_only"])
+            self.assertIn("panic", rep_p["redline_categories"])
+
 
 if __name__ == "__main__":
     unittest.main()

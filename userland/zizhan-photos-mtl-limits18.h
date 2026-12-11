@@ -846,11 +846,13 @@ static inline void zizhan_mtl_patch_max_buffer_and_uma_default(bool log_stderr)
  * Opt-out: zizhan_mps_guard=0 (or zizhan_photos_vk_guard=0). */
 typedef id (*ZizhanMpsInitDevFn)(id, SEL, id);
 typedef id (*ZizhanMpsInitCoderDevFn)(id, SEL, id, id);
+typedef id (*ZizhanMpsCopyZoneDevFn)(id, SEL, void *, id);
 typedef signed char (*ZizhanMpsSupportsFn)(id);
 
 static pthread_mutex_t g_zizhan_mps_guard_lock = PTHREAD_MUTEX_INITIALIZER;
 static ZizhanMpsInitDevFn g_zizhan_mps_orig_init_dev;
 static ZizhanMpsInitCoderDevFn g_zizhan_mps_orig_init_coder_dev;
+static ZizhanMpsCopyZoneDevFn g_zizhan_mps_orig_copy_zone_dev;
 static uint32_t g_zizhan_mps_guard_installed;
 static uint32_t g_zizhan_mps_block_logged;
 
@@ -910,6 +912,21 @@ static id zizhan_mps_kernel_init_with_coder_device_imp(id self, SEL _cmd, id cod
     return orig ? orig(self, _cmd, coder, device) : nil;
 }
 
+static id zizhan_mps_kernel_copy_zone_device_imp(id self, SEL _cmd, void *zone, id device)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+            fprintf(stderr,
+                "Pong UI18: MPSKernel copyWithZone:device: blocked unsupported Metal device (%s) on %s -> nil\n",
+                device ? object_getClassName(device) : "nil",
+                self ? object_getClassName(self) : "nil");
+        }
+        return nil;
+    }
+    ZizhanMpsCopyZoneDevFn orig = __atomic_load_n(&g_zizhan_mps_orig_copy_zone_dev, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, zone, device) : nil;
+}
+
 static inline bool zizhan_mps_patch_kernel_init_guard(bool log_stderr)
 {
     if (__atomic_load_n(&g_zizhan_mps_guard_installed, __ATOMIC_ACQUIRE) != 0u) {
@@ -941,6 +958,15 @@ static inline bool zizhan_mps_patch_kernel_init_guard(bool log_stderr)
             if (curC != (IMP)zizhan_mps_kernel_init_with_coder_device_imp) {
                 __atomic_store_n(&g_zizhan_mps_orig_init_coder_dev, (ZizhanMpsInitCoderDevFn)curC, __ATOMIC_RELEASE);
                 (void)method_setImplementation(mCoder, (IMP)zizhan_mps_kernel_init_with_coder_device_imp);
+            }
+        }
+        SEL sCopy = sel_registerName("copyWithZone:device:");
+        Method mCopy = class_getInstanceMethod(mpsCls, sCopy);
+        if (mCopy) {
+            IMP curCp = method_getImplementation(mCopy);
+            if (curCp != (IMP)zizhan_mps_kernel_copy_zone_device_imp) {
+                __atomic_store_n(&g_zizhan_mps_orig_copy_zone_dev, (ZizhanMpsCopyZoneDevFn)curCp, __ATOMIC_RELEASE);
+                (void)method_setImplementation(mCopy, (IMP)zizhan_mps_kernel_copy_zone_device_imp);
             }
         }
         if (installed) {
@@ -979,6 +1005,27 @@ static inline uint64_t zizhan_mtl_safe_threadgroup_mem_bytes(uint64_t reported_b
         return reported_bytes;
     }
     return 32768ull; /* 32 KiB matching Adreno 730 Vulkan maxComputeSharedMemorySize */
+}
+
+typedef struct {
+    uint64_t width;
+    uint64_t height;
+    uint64_t depth;
+} ZizhanMtlSize3;
+
+static inline ZizhanMtlSize3 zizhan_mtl_safe_max_threads_per_tg(ZizhanMtlSize3 reported)
+{
+    ZizhanMtlSize3 out = reported;
+    if (out.width < 64ull) {
+        out.width = 1024ull;
+    }
+    if (out.height < 64ull) {
+        out.height = 1024ull;
+    }
+    if (out.depth < 16ull) {
+        out.depth = 64ull;
+    }
+    return out;
 }
 
 #endif /* ZIZHAN_PHOTOS_MTL_LIMITS18_H */

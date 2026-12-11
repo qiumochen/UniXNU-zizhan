@@ -629,6 +629,29 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(sv["hid_compass_samples"], 1)
             self.assertEqual(sv["coremotion_gyr_max"], 467)
 
+    def test_du569_mps_kernel_guard_and_assert_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du569-") as td:
+            td_p = Path(td)
+            p = td_p / "mps.txt"
+            j = td_p / "mps.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "Pong UI18: MPSKernel initWithDevice: guard installed (init=1 coder=1)",
+                        "Pong UI18: MPSKernel initWithDevice: blocked unsupported Metal device (NativeBridgeMetalDevice) on MPSCNNPoolingMax -> nil",
+                        "/Library/Caches/com.apple.xbs/Sources/MetalPerformanceShaders/MPSCore/Filters/MPSKernel.mm:60: failed assertion `[MPSCNNPoolingMax initWithDevice:] Failed to get MPSDevice.'",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            ga = doc["gpu_surface_anomalies"]
+            self.assertEqual(ga["mps_guard_installed"], 1)
+            self.assertEqual(ga["mps_init_blocked"], 1)
+            self.assertEqual(ga["mps_assert_abort_count"], 1)
+            self.assertTrue(any("MPSKernel" in w and "DU-565" in w for w in doc["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1006,6 +1006,12 @@ def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
         })
 
     mtl_arch_nil_count = len(re.findall(r"Target device architecture is nil", console_text))
+    mps_guard_installed = len(re.findall(r"MPSKernel initWithDevice:\s+guard installed", console_text))
+    mps_init_blocked = len(
+        re.findall(r"MPSKernel initWithDevice:\s+blocked unsupported Metal device", console_text)
+    )
+    mps_assert_re = re.compile(r"MPSKernel\.mm:\d+:\s+failed assertion|Failed to get MPSDevice\.")
+    mps_assert_abort_count = sum(1 for ln in console_text.splitlines() if mps_assert_re.search(ln))
     return {
         "metal_oom_count": oom_count,
         "metal_oom_procs": oom_procs,
@@ -1013,6 +1019,9 @@ def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
         "minisurf_create_failed": minisurf_failures,
         "minisurf_zero_dim_rejected": minisurf_zero_dim_rejected,
         "mtl_arch_nil_count": mtl_arch_nil_count,
+        "mps_guard_installed": mps_guard_installed,
+        "mps_init_blocked": mps_init_blocked,
+        "mps_assert_abort_count": mps_assert_abort_count,
     }
 
 
@@ -1144,6 +1153,11 @@ def analyze_klog(
         warnings.append(
             f"检测到 MTLLoader `Target device architecture is nil` 断言（count={gpu_anomalies['mtl_arch_nil_count']}），"
             "请核查 NativeBridgeMetalFrontend NBDevice -architecture 修复"
+        )
+    if gpu_anomalies.get("mps_assert_abort_count", 0) > 0:
+        warnings.append(
+            f"检测到 MetalPerformanceShaders `Failed to get MPSDevice` 断言（count={gpu_anomalies['mps_assert_abort_count']}），"
+            "请核查 DU-565 全局 MPSKernel initWithDevice: 守卫（zizhan_mps_guard!=0）"
         )
 
     if sleep["cpu_off_fail"] > 0 and redlines["verdict"] == "PASS":

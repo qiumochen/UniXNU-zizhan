@@ -132,9 +132,16 @@ WAVE_CATALOG: list[dict[str, Any]] = [
     },
     {
         "id": "wave-du495-v66",
-        "title": "fix-phase24-v66-64g Global Metal Guard + Photos Alert/Zoom/MOV + 91/100 Recheck (DU-491/DU-495/DU-497)",
-        "items": ["DU-121", "DU-144", "DU-145", "DU-491", "DU-495", "DU-497", "DU-506", "DU-511"],
+        "title": "fix-phase24-v66-64g Global Metal Guard + Photos Alert/Zoom/MOV + 90/100 Recheck (DU-491/DU-495/DU-497)",
+        "items": ["DU-121", "DU-144", "DU-145", "DU-491", "DU-495", "DU-497", "DU-506", "DU-511", "DU-557"],
         "estimated_min": 8,
+        "needs_special_image": False,
+    },
+    {
+        "id": "wave-du567-v67",
+        "title": "fix-phase28-v67-64g 6/6 GFXPROBE + 9/9 FULLSMOKE + Photos DU-121 MPSKernel Guard / DU-144 MOV / DU-145 Fav",
+        "items": ["DU-121", "DU-144", "DU-145", "DU-561", "DU-565", "DU-566", "DU-567"],
+        "estimated_min": 6,
         "needs_special_image": False,
     },
     {

@@ -289,6 +289,10 @@ class DailyUseRegressionTests(unittest.TestCase):
         plan2 = mod.plan_verification_waves("wave-du495-v66", None, Path("/tmp/du514-out"))
         self.assertEqual(len(plan2["waves"]), 1)
         self.assertIn("DU-495", plan2["waves"][0]["items"])
+        self.assertIn("wave-du567-v67", ids)
+        plan3 = mod.plan_verification_waves("wave-du567-v67", None, Path("/tmp/du570-out"))
+        self.assertEqual(len(plan3["waves"]), 1)
+        self.assertIn("DU-567", plan3["waves"][0]["items"])
 
     def test_du554_usb_trend_advisory_and_link_down(self) -> None:
         with tempfile.TemporaryDirectory() as td:

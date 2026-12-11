@@ -155,6 +155,49 @@ class ApnsProtoTests(unittest.TestCase):
         self.assertEqual(len(doc["fields"]), 2)
         self.assertEqual(doc["trailing_bytes"], 0)
 
+    def test_du696_session_state_machine_full_lifecycle(self) -> None:
+        sm = mod.ApnsSessionStateMachine()
+        self.assertEqual(sm.state, "IDLE")
+        with self.assertRaises(ValueError):
+            sm.send_keepalive()
+        conn = sm.start_connect(state=1)
+        self.assertEqual(sm.state, "CONNECTING")
+        self.assertEqual(conn[0], mod.CMD_CONNECT)
+
+        # Fragmented ConnectAck + KeepAliveAck + SendMessageAck + Notification
+        tok = bytes(range(32))
+        ack_conn = mod.encode_frame(mod.CMD_CONNECT_ACK, [(1, b"\x00"), (3, tok), (4, b"\x10\x00")])
+        evs = sm.feed_server_bytes(ack_conn[:4])
+        self.assertEqual(evs, [])
+        evs = sm.feed_server_bytes(ack_conn[4:])
+        self.assertEqual(sm.state, "CONNECTED")
+        self.assertEqual(sm.device_token, tok)
+        self.assertEqual(evs[0]["accepted"], True)
+
+        flt = sm.send_filter(["com.zizhan.compatsuite", "com.apple.ess"])
+        self.assertEqual(flt[0], mod.CMD_FILTER)
+        self.assertEqual(len(sm.enabled_topic_hashes), 2)
+
+        sm.send_keepalive()
+        sm.send_message("com.zizhan.compatsuite", b'{"aps":{"alert":"hi"}}', b"\xde\xad\xbe\xef")
+        self.assertIn("deadbeef", sm.pending_acks)
+
+        server_burst = (
+            mod.build_keepalive_ack_frame()
+            + mod.encode_frame(mod.CMD_SEND_MESSAGE_ACK, [(4, b"\xde\xad\xbe\xef"), (8, b"\x00")])
+            + mod.encode_frame(
+                mod.CMD_NOTIFICATION,
+                [(1, mod.topic_hash("com.zizhan.compatsuite")), (3, b"hello-push"), (4, b"\x00\x00\x00\x07")],
+            )
+        )
+        evs2 = sm.feed_server_bytes(server_burst)
+        self.assertEqual(len(evs2), 3)
+        self.assertEqual(sm.keepalive_acked, 1)
+        self.assertNotIn("deadbeef", sm.pending_acks)
+        self.assertEqual(sm.acked_messages["deadbeef"], 0)
+        self.assertEqual(len(sm.notifications), 1)
+        self.assertEqual(sm.notifications[0]["payload_bytes"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

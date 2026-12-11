@@ -1318,6 +1318,17 @@
 | **DU-693** | `DU-689` 实机收口后刷新离线 `*-attended` 验收包与 `DU-160`/`DU-180`/`DU-640` 交付校验（严禁无人引导） | 最新离线在场包 `dry-run rc=2` 守卫 PASS | 零误启风险、文档与 `HUMAN_CHECKLIST.md` 对齐 | `TODO` | 严守 100% 静音红线 |
 | **DU-694** | Phase 40 全套主机回归 + `repo-hygiene` 5/5 + `porting-record` 16/16 提交推送过 GitHub CI，并自动续补 Phase 41 保持活跃队列 >=5 项不断档 | 全套 CI 全绿，无缝续跑 | GitHub CI 全绿 | `TODO` | 持续推进不停线 |
 
+### Phase 41：46m 冷静窗并行深度审计与 E2/E3 协议加固（`DU-695` .. `DU-700`，6 项）
+
+| ID | 任务与目标 | 预期产出 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-695** | 全局 `userland/` 后台 GCD/pthread 回调 ObjC `autoreleasePool` 泄漏审计与修复 | 修复 `ZizhanInstaller.m` `:8088` 永驻 `http_server_thread` 缺 `@autoreleasepool` 永久内存泄漏与 `zizhan-avcapture18.h` `AVCaptureVideoDataOutput` 代理回调缺 `objc_autoreleasePoolPush/Pop` | `avcapture18.py` / `build-apps.sh` / arm64 `-Werror` 0 警告 | `DONE` | 2026-12-12：已逐一审计全 `userland/` 后台线程与 GCD timer，补齐 `ZizhanInstaller.m:1437` `@autoreleasepool` 与 `zizhan-avcapture18.h:1440` `objc_autoreleasePoolPush/Pop`（arm64 0 警告通过） |
+| **DU-696** | 深化 `tools/zizhan/mac/zizhan-apns-proto.py`（试验 E2）：新增 `ApnsSessionStateMachine` 离线双向会话状态机（`IDLE -> CONNECTING -> CONNECTED` + `Filter` / `KeepAlive` / `SendMessage` / `Notification` 分片重组）+ 单测 | 完整可验证离线 APNs Courier 会话状态机 | `tests/zizhan-apns-proto.py` 9/9 PASS | `DONE` | 2026-12-12：新增 `ApnsSessionStateMachine` 复用 `topic_hash`/`build_filter_frame` 并增补 `test_du696_session_state_machine_full_lifecycle`（9/9 PASS） |
+| **DU-697** | 加固 `tools/zizhan/mac/zizhan-notify-relay.py`（试验 E3）：对齐 `zizhan-debugd18.h:1301` `char target[224]` 223 B 上限，新增按完整 Unicode 码点边界截断防 `%XX` 截半乱码 + 单测 | 任意超长中文/Emoji 通知恒 `<= 223 B` 且无损 UTF-8 解码 | `tests/zizhan-notify-relay.py` 4/4 PASS | `DONE` | 2026-12-12：审计 `zizhan-debugd18.h` 发现 `char target[224]` 硬上限，新增 `MAX_DEBUGD_TARGET_BYTES=223` + `_truncate_encoded_utf8()` 与 `test_du697_utf8_cjk_emoji_budget_truncation`（4/4 PASS） |
+| **DU-698** | 升级 `tools/zizhan/mac/zctl.py` `verify-wave` 透出 `wifi_dhcp_health`（`boot_only`/`runtime_links`/`repeat`）、`gpu_bo_pool` 与 `e3_notify_ok_ids`（`ZIZHAN_COMPAT_NOTIFY: OK`）+ 单测 | `wave-phase40-v68` 一键结构化验真 E3 与 Wi-Fi/BO 指标 | `tests/zctl-health.py` 22/22 PASS | `DONE` | 2026-12-12：`zctl.py` 新增 `e3_notify_ok_ids`/`wifi_dhcp_health`/`gpu_bo_pool` 与 `test_du698_verify_wave_e3_notify_wifi_dhcp_and_bo_pool`（22/22 PASS） |
+| **DU-699** | 深度审计 `userland/zizhan-sw-avmux18.h` 长时录像 32-bit 溢出与 16.16 定点 `tkhd` 旋转矩阵边界 | 确认 64-bit PTS / 60 s 上限 / `<=32767` 钳位零溢出 | 审计确认无隐患 | `DONE` | 2026-12-12：逐行审计 `zizhan-sw-avmux18.h`（264 行）确认 64-bit 时间戳、`ZAVMUX_MAX_VIDEO_FRAMES=900`、`cw/ch<=32767` 定点防溢出全部完备 |
+| **DU-700** | 审计 `docs/APP-COMPAT-MATRIX.zh.md` 100 款矩阵中 10 款非渲染应用边界，核查有无可由用户态兼容层安全解锁项 | 确认 10/10 均属引擎/缺 dylib/越狱/反重签硬边界 | 无遗漏系统兼容缺陷 | `DONE` | 2026-12-12：逐一复核 4 Flutter/Impeller + `SameBoy` 缺 `@rpath/libswiftCoreMedia.dylib` + 4 越狱/反重签 + `TrollStoreRemoteHelper` `posix_spawn EPERM`，均无系统层漏网缺陷 |
+
 ---
 
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）

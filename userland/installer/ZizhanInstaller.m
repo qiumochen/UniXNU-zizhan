@@ -1434,7 +1434,9 @@ static void *http_server_thread(void *unused) {
         for (;;) {
             int cfd = accept(sfd, NULL, NULL);
             if (cfd >= 0) {
-                handle_http_client(cfd);
+                @autoreleasepool {
+                    handle_http_client(cfd);
+                }
             } else {
                 int err = errno;
                 if (err == EINTR) {

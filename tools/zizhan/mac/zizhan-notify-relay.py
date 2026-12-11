@@ -29,6 +29,8 @@ WT = Path(__file__).resolve().parents[3]
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 MAX_TITLE_CHARS = 120
 MAX_BODY_CHARS = 512
+# Matches `char target[224]` in userland/zizhan-debugd18.h `/api/open?target=...`.
+MAX_DEBUGD_TARGET_BYTES = 223
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -49,22 +51,66 @@ def sanitize_text(text: str, limit: int) -> str:
     return cleaned[:limit]
 
 
-def build_notify_url(title: str, body: str, notif_id: str = "") -> str:
-    """Build a safe zizhancompat://notify URL with UTF-8 percent-encoded query parameters."""
+def _truncate_encoded_utf8(text: str, max_encoded_bytes: int) -> str:
+    """Truncate text on whole Unicode codepoint boundaries so percent-encoded length <= max_encoded_bytes."""
+    if max_encoded_bytes <= 0 or not text:
+        return ""
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        enc = urllib.parse.quote(ch, safe="")
+        if used + len(enc) > max_encoded_bytes:
+            break
+        out.append(ch)
+        used += len(enc)
+    return "".join(out)
+
+
+def build_notify_url(
+    title: str,
+    body: str,
+    notif_id: str = "",
+    *,
+    max_target_bytes: int = MAX_DEBUGD_TARGET_BYTES,
+) -> str:
+    """Build a safe zizhancompat://notify URL guaranteed <= max_target_bytes (no mid-percent truncation)."""
     t = sanitize_text(title, MAX_TITLE_CHARS)
     b = sanitize_text(body, MAX_BODY_CHARS)
     if not t and not b:
         raise ValueError("title and body cannot both be empty")
-    params: dict[str, str] = {}
-    if t:
-        params["title"] = t
-    if b:
-        params["body"] = b
-    if notif_id:
-        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", notif_id)[:64]
-        if safe_id:
-            params["id"] = safe_id
-    return "zizhancompat://notify?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", notif_id)[:32] if notif_id else ""
+
+    def _render(tv: str, bv: str, iv: str) -> str:
+        params: dict[str, str] = {}
+        if tv:
+            params["title"] = tv
+        if bv:
+            params["body"] = bv
+        if iv:
+            params["id"] = iv
+        return "zizhancompat://notify?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+    url = _render(t, b, safe_id)
+    if len(url) <= max_target_bytes:
+        return url
+
+    # Reserve overhead for prefix + keys + id, then split remaining encoded budget between title & body.
+    id_part = f"&id={safe_id}" if safe_id else ""
+    overhead = len("zizhancompat://notify?") + len(id_part)
+    if t and b:
+        overhead += len("title=&body=")
+        avail = max(0, max_target_bytes - overhead)
+        t_budget = min(len(urllib.parse.quote(t, safe="")), max(18, avail // 3))
+        t = _truncate_encoded_utf8(t, t_budget)
+        b_budget = max(0, avail - len(urllib.parse.quote(t, safe="")))
+        b = _truncate_encoded_utf8(b, b_budget)
+    elif t:
+        overhead += len("title=")
+        t = _truncate_encoded_utf8(t, max(0, max_target_bytes - overhead))
+    else:
+        overhead += len("body=")
+        b = _truncate_encoded_utf8(b, max(0, max_target_bytes - overhead))
+    return _render(t, b, safe_id)
 
 
 def send_notification(

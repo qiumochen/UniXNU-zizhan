@@ -815,6 +815,33 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(sh["pmrd_hang"]["suspend"]["name"], "ZizhanCompatSuite")
             self.assertEqual(len(sh["pmrd_slow_events"]), 1)
 
+    def test_du698_verify_wave_e3_notify_wifi_dhcp_and_bo_pool(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave-phase40-v68"
+            wd.mkdir(parents=True)
+            dhcp_ln = "PongWifi[6]: wifi-net: dhcp link#1 lost-discover first-out 1 out 6 (discover 5 request 1) in offer 1 nak 0 ack-after 17666 ms"
+            (wd / "klog.txt").write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        dhcp_ln,
+                        dhcp_ln,
+                        "ZIZHAN_COMPAT_NOTIFY: OK id=du660-live-01 title_len=14 body_len=26 silent=1",
+                        "PONG GPU BO: m2 50 x 100 us (max 500) m3 80 x 200 us (max 800); pool 1024 MiB, in use 320 peak 512, pooled +50 fell back +0, scattered +0 (0 spans)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            self.assertTrue(rep["non_fatal_boot_dhcp_only"])
+            self.assertTrue(rep["wifi_dhcp_health"]["boot_only_lost_discover"])
+            self.assertEqual(rep["wifi_dhcp_health"]["runtime_lost_discover_links"], 0)
+            self.assertEqual(rep["wifi_dhcp_health"]["summary_repeat_lines"], 1)
+            self.assertEqual(rep["probes"]["e3_notify_ok_ids"], ["du660-live-01"])
+            self.assertEqual(rep["gpu_bo_pool"]["peak_mib"], 512)
+
 
 if __name__ == "__main__":
     unittest.main()

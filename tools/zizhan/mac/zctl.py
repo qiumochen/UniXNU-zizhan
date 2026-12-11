@@ -670,10 +670,12 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
     mi_ok: list[str] = []
     mi_fail: list[str] = []
     voluntary_exit0: list[dict[str, object]] = []
+    e3_notify_ok_ids: list[str] = []
     re_mi = re.compile(r"MIInstallerClient\s+bundle=(\S+)\s+ok=(\d)")
     re_exit0 = re.compile(
         r"UIKitApplication:([^\[\s]+)\[[^\]]+\][^\n]*exited due to exit\(0\),\s*ran for\s*(\d+)ms"
     )
+    re_e3_notify = re.compile(r"ZIZHAN_COMPAT_NOTIFY:\s+OK\b[^\n]*?\bid=([^\s]+)")
     for line in klog_text.splitlines():
         if "ZIZHAN_COMPAT_GFXPROBE:" in line:
             raw = line.split("ZIZHAN_COMPAT_GFXPROBE:", 1)[1].strip()
@@ -710,6 +712,9 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
             ran_ms = int(m_ex.group(2))
             if ran_ms < 2000:
                 voluntary_exit0.append({"bundle_id": m_ex.group(1), "ran_ms": ran_ms})
+        m_en = re_e3_notify.search(line)
+        if m_en:
+            e3_notify_ok_ids.append(m_en.group(1))
     gfxprobe_checks: dict[str, object] | None = None
     if isinstance(gfxprobe, dict):
         arch_name = str(gfxprobe.get("mtl_arch_name") or "").strip()
@@ -772,6 +777,7 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
         "mi_install_fail_count": len(mi_fail),
         "mi_install_fail_bundles": mi_fail,
         "voluntary_exit0_procs": voluntary_exit0,
+        "e3_notify_ok_ids": e3_notify_ok_ids,
     }
 
 
@@ -819,7 +825,15 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         redlines > 0
         and list(redline_categories.keys()) == ["wifi_dhcp_stall"]
         and dhcp_recovered
+        and int(wifi_obj.get("dhcp_runtime_lost_discover_links") or 0) == 0
     )
+    wifi_dhcp_health = {
+        "boot_only_lost_discover": bool(wifi_obj.get("dhcp_boot_only_lost_discover")),
+        "runtime_lost_discover_links": int(wifi_obj.get("dhcp_runtime_lost_discover_links") or 0),
+        "summary_repeat_lines": int(wifi_obj.get("dhcp_summary_repeat_lines") or 0),
+        "ack_after_ms": wifi_obj.get("dhcp_ack_after_ms"),
+    }
+    gpu_bo_pool = klog_doc.get("gpu_bo_pool") if isinstance(klog_doc, dict) else None
     anomalies = klog_doc.get("gpu_surface_anomalies") if isinstance(klog_doc, dict) else {}
     camera_imx766 = klog_doc.get("camera_imx766") if isinstance(klog_doc, dict) else {}
     sleep_obj = klog_doc.get("sleep") if isinstance(klog_doc, dict) else {}
@@ -868,7 +882,9 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         "redline_hits": redlines,
         "redline_categories": redline_categories,
         "non_fatal_boot_dhcp_only": non_fatal_boot_dhcp_only,
+        "wifi_dhcp_health": wifi_dhcp_health,
         "gpu_surface_anomalies": anomalies or {},
+        "gpu_bo_pool": gpu_bo_pool,
         "camera_imx766": camera_imx766 or {},
         "sleep_health": sleep_health,
         "probes": probes,

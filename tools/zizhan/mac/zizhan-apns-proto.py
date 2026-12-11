@@ -271,6 +271,80 @@ class CourierStreamDecoder:
         return len(self._buf)
 
 
+class ApnsSessionStateMachine:
+    """DU-696: Pure-host offline APNs Courier bidirectional session state machine.
+
+    Tracks IDLE -> CONNECTING -> CONNECTED transitions, subscribed topic filters,
+    keep-alive counters, pending message ACKs, and received push notifications without
+    touching Apple servers or real device credentials.
+    """
+
+    def __init__(self) -> None:
+        self.state: str = "IDLE"
+        self.device_token: bytes = b""
+        self.enabled_topic_hashes: list[str] = []
+        self.keepalive_sent: int = 0
+        self.keepalive_acked: int = 0
+        self.pending_acks: dict[str, int] = {}
+        self.acked_messages: dict[str, int] = {}
+        self.notifications: list[dict[str, Any]] = []
+        self.decoder = CourierStreamDecoder()
+
+    def start_connect(self, *, device_token: bytes = b"", state: int = 1) -> bytes:
+        if self.state != "IDLE":
+            raise ValueError(f"cannot connect from state {self.state}")
+        self.state = "CONNECTING"
+        return build_connect_frame(device_token=device_token, state=state)
+
+    def send_filter(self, enabled_topics: list[str], paused_topics: list[str] | None = None) -> bytes:
+        if self.state != "CONNECTED" or not self.device_token:
+            raise ValueError("must be CONNECTED with a device_token before sending Filter")
+        self.enabled_topic_hashes = [topic_hash(t).hex() for t in enabled_topics]
+        return build_filter_frame(enabled_topics, paused_topics, token=self.device_token)
+
+    def send_keepalive(self) -> bytes:
+        if self.state != "CONNECTED":
+            raise ValueError("must be CONNECTED to send KeepAlive")
+        self.keepalive_sent += 1
+        return build_keepalive_frame()
+
+    def send_message(self, topic: str, payload: bytes, msg_id: bytes) -> bytes:
+        if self.state != "CONNECTED" or not self.device_token:
+            raise ValueError("must be CONNECTED with a device_token before SendMessage")
+        self.pending_acks[msg_id.hex()] = len(payload)
+        return build_send_message_frame(topic, payload, msg_id=msg_id, token=self.device_token)
+
+    def feed_server_bytes(self, chunk: bytes) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        for cmd, items in self.decoder.feed(chunk):
+            raw_frame = encode_frame(cmd, items)
+            if cmd == CMD_CONNECT_ACK:
+                parsed = parse_connect_ack(raw_frame)
+                if parsed["accepted"]:
+                    self.state = "CONNECTED"
+                    if parsed["token_hex"]:
+                        self.device_token = bytes.fromhex(parsed["token_hex"])
+                else:
+                    self.state = "REJECTED"
+                events.append(parsed)
+            elif cmd == CMD_KEEP_ALIVE_ACK:
+                self.keepalive_acked += 1
+                events.append({"cmd": CMD_NAMES[CMD_KEEP_ALIVE_ACK], "acked": self.keepalive_acked})
+            elif cmd == CMD_SEND_MESSAGE_ACK:
+                parsed = parse_send_message_ack(raw_frame)
+                mid = parsed["message_id_hex"]
+                self.pending_acks.pop(mid, None)
+                self.acked_messages[mid] = parsed["status"]
+                events.append(parsed)
+            elif cmd == CMD_NOTIFICATION:
+                parsed = parse_notification_frame(raw_frame)
+                self.notifications.append(parsed)
+                events.append(parsed)
+            else:
+                events.append({"cmd": CMD_NAMES.get(cmd, f"Unknown(0x{cmd:02x})"), "fields": len(items)})
+        return events
+
+
 def inspect_frame_hex(hex_str: str) -> dict[str, Any]:
     raw = bytes.fromhex(hex_str.strip())
     cmd, items, rem = decode_frame(raw)

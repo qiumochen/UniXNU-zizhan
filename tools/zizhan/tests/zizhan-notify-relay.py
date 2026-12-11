@@ -185,6 +185,25 @@ class NotifyRelayTests(unittest.TestCase):
         # Oldest ("a") evicted at max_entries=2
         self.assertTrue(d.allow("a", now=113.0))
 
+    def test_du697_utf8_cjk_emoji_budget_truncation(self) -> None:
+        long_title = "中继长标题验证" * 10
+        long_body = "这是一段超长的中文与表情符号通知内容🎉🚀用于验证不会截断百分号编码" * 5
+        url = mod.build_notify_url(long_title, long_body, notif_id="du697-live-01")
+        self.assertLessEqual(len(url), mod.MAX_DEBUGD_TARGET_BYTES)
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query, strict_parsing=True)
+        self.assertIn("title", qs)
+        self.assertIn("body", qs)
+        self.assertEqual(qs["id"], ["du697-live-01"])
+        # Decoded UTF-8 must be valid prefix with zero replacement chars
+        self.assertNotIn("\ufffd", qs["title"][0])
+        self.assertNotIn("\ufffd", qs["body"][0])
+        self.assertTrue(long_title.startswith(qs["title"][0]))
+        self.assertTrue(long_body.startswith(qs["body"][0]))
+        # Also test exact DU-660 live payload fits well inside 223 B
+        live_url = mod.build_notify_url("Zizhan推送验证", "E3静音中文横幅直达测试", notif_id="du660-live-01")
+        self.assertLessEqual(len(live_url), mod.MAX_DEBUGD_TARGET_BYTES)
+
 
 if __name__ == "__main__":
     unittest.main()

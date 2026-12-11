@@ -1438,10 +1438,12 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
                             ((id(*)(id, SEL))objc_msgSend)(outObj, sel_registerName("retain"));
                             dispatched = true;
                             dispatch_async(q, ^{
+                                void *delPool = objc_autoreleasePoolPush();
                                 ((void(*)(id, SEL, id, ZCamCMSampleBufferRef, id))objc_msgSend)(del, sCb, outObj, sbuf, nil);
                                 CFRelease((CFTypeRef)sbuf);
                                 ((void(*)(id, SEL))objc_msgSend)(outObj, sel_registerName("release"));
                                 ((void(*)(id, SEL))objc_msgSend)(del, sel_registerName("release"));
+                                objc_autoreleasePoolPop(delPool);
                             });
                         }
                         CFRelease((CFTypeRef)fmt);

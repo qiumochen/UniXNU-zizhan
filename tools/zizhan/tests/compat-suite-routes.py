@@ -97,6 +97,10 @@ class CompatSuiteRoutesTests(unittest.TestCase):
         ):
             self.assertIn(key, self.src)
 
+    def test_du629_camera_sweep_honors_stop_cancel(self) -> None:
+        self.assertIn("__atomic_store_n(&g_sweep_cancel, 1, __ATOMIC_RELEASE)", self.src)
+        self.assertIn("__atomic_load_n(&g_sweep_cancel, __ATOMIC_ACQUIRE)", self.src)
+
 
 if __name__ == "__main__":
     unittest.main()

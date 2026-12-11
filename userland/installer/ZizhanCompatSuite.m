@@ -526,9 +526,15 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
     [self appendInfo:[NSString stringWithFormat:@"已恢复双扬声器立体声外放 (0x40+0x42) 并播放 1.1s 提示音 [%@]", status]];
 }
 
+static volatile int g_sweep_cancel = 0;
+
 - (void)runAutoCameraSweep {
+    __atomic_store_n(&g_sweep_cancel, 0, __ATOMIC_RELEASE);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         for (int wait = 0; wait < 80 && self.checksRunning; ++wait) {
+            if (__atomic_load_n(&g_sweep_cancel, __ATOMIC_ACQUIRE)) {
+                return;
+            }
             usleep(100000);
         }
         const int tags[3] = {1, 4, 2};
@@ -538,12 +544,36 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
         int hOut[3] = {0, 0, 0};
         int pass = 1;
         for (int i = 0; i < 3; ++i) {
+            if (__atomic_load_n(&g_sweep_cancel, __ATOMIC_ACQUIRE) || self.userPausedCam) {
+                pass = 0;
+                break;
+            }
             const int tag = tags[i];
+            __block BOOL aborted = NO;
             dispatch_sync(dispatch_get_main_queue(), ^{
+                if (__atomic_load_n(&g_sweep_cancel, __ATOMIC_ACQUIRE)) {
+                    aborted = YES;
+                    return;
+                }
                 self.userPausedCam = NO;
                 [self ensureCameraRunningWithTag:tag];
             });
-            usleep(i == 0 ? 1800000 : 1400000);
+            if (aborted) {
+                pass = 0;
+                break;
+            }
+            const int steps = (i == 0) ? 18 : 14;
+            for (int s = 0; s < steps; ++s) {
+                if (__atomic_load_n(&g_sweep_cancel, __ATOMIC_ACQUIRE) || self.userPausedCam) {
+                    aborted = YES;
+                    break;
+                }
+                usleep(100000);
+            }
+            if (aborted) {
+                pass = 0;
+                break;
+            }
             __block NSData *shot = nil;
             dispatch_semaphore_t psem = dispatch_semaphore_create(0);
             self.photoCompletion = ^(NSData *d) {
@@ -2078,8 +2108,9 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
         if ([path containsString:@"sweep"]) {
             [self runAutoCameraSweep];
         } else if ([path containsString:@"stop"]) {
+            __atomic_store_n(&g_sweep_cancel, 1, __ATOMIC_RELEASE);
+            self.userPausedCam = YES;
             if (self.session && self.session.isRunning) {
-                self.userPausedCam = YES;
                 [self.session stopRunning];
                 [self refreshControlHighlights];
             }

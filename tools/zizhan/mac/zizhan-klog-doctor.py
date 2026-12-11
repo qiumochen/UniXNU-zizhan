@@ -621,6 +621,72 @@ def _extract_sleep(console_text: str) -> dict[str, Any]:
             if dt >= 0:
                 trans_durations_s.append(round(dt / 19_200_000.0, 3))
 
+    pmrd_hang: dict[str, Any] = {}
+    rd_m = re.search(
+        r"PMRD_HANG_RD:\s+phase=(0x[0-9a-fA-F]+)\s+traceData=(0x[0-9a-fA-F]+)\s+powerState=(\d+)\s+"
+        r"diskSync=(\d+)\s+diskSyncMs=(\d+)\s+willNotifyStage=(\d+)\s+willNotifyMs=(\d+)",
+        console_text,
+    )
+    if rd_m:
+        pmrd_hang["rd"] = {
+            "phase": rd_m.group(1),
+            "trace_data": rd_m.group(2),
+            "power_state": int(rd_m.group(3)),
+            "disk_sync": int(rd_m.group(4)),
+            "disk_sync_ms": int(rd_m.group(5)),
+            "will_notify_stage": int(rd_m.group(6)),
+            "will_notify_ms": int(rd_m.group(7)),
+        }
+    svc_m = re.search(
+        r"PMRD_HANG_SVC:\s+me=(\S+)\s+state=(\d+)\s+drvCall=(0x[0-9a-fA-F]+)\s+drvBusy=(\d+)\s+"
+        r"pendingAcks=(\d+)\s+calloutSvc=(\S+)\s+calloutDrv=(\S+)\s+calloutReason=(0x[0-9a-fA-F]+)\s+calloutMs=(\d+)",
+        console_text,
+    )
+    if svc_m:
+        pmrd_hang["svc"] = {
+            "me": svc_m.group(1),
+            "state": int(svc_m.group(2)),
+            "drv_call": svc_m.group(3),
+            "drv_busy": int(svc_m.group(4)),
+            "pending_acks": int(svc_m.group(5)),
+            "callout_svc": svc_m.group(6),
+            "callout_drv": svc_m.group(7),
+            "callout_reason": svc_m.group(8),
+            "callout_ms": int(svc_m.group(9)),
+        }
+    susp_m = re.search(
+        r"PMRD_HANG_SUSPEND:\s+active=(\d+)\s+count=(\d+)\s+pid=(-?\d+)\s+name=(\S+)\s+elapsed_ms=(\d+)",
+        console_text,
+    )
+    if susp_m:
+        pmrd_hang["suspend"] = {
+            "active": int(susp_m.group(1)),
+            "count": int(susp_m.group(2)),
+            "pid": int(susp_m.group(3)),
+            "name": susp_m.group(4),
+            "elapsed_ms": int(susp_m.group(5)),
+        }
+    blocked_list = []
+    for bm in re.finditer(
+        r"PMRD_HANG_BLOCKED\[\d+/\d+\]:\s+name=(\S+)\s+state=(\d+)\s+drvCall=(0x[0-9a-fA-F]+)\s+"
+        r"drvBusy=(\d+)\s+pendingAcks=(\d+)",
+        console_text,
+    ):
+        blocked_list.append({
+            "name": bm.group(1),
+            "state": int(bm.group(2)),
+            "drv_call": bm.group(3),
+            "drv_busy": int(bm.group(4)),
+            "pending_acks": int(bm.group(5)),
+        })
+    if blocked_list:
+        pmrd_hang["blocked"] = blocked_list
+
+    slow_events = [
+        m.group(1).strip()
+        for m in re.finditer(r"ZIZHAN_PMRD_SLOW:\s+([^\r\n]+)", console_text)
+    ]
+
     return {
         "wake_count": len(wokes),
         "will_sleep_count": will_sleeps,
@@ -630,6 +696,8 @@ def _extract_sleep(console_text: str) -> dict[str, Any]:
         "sleep_trans_unfinished": len(pending_start),
         "sleep_trans_max_s": max(trans_durations_s) if trans_durations_s else 0.0,
         "sleep_trans_over_5s": sum(1 for d in trans_durations_s if d >= 5.0),
+        "pmrd_hang": pmrd_hang or None,
+        "pmrd_slow_events": slow_events,
         "asleep_ms_total": sum(asleep_list),
         "asleep_ms_max": max(asleep_list) if asleep_list else 0,
         "wdt_pings_total": wdt_pings_tot,

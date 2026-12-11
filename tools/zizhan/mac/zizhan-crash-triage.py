@@ -1495,11 +1495,24 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
     top_syms = " ".join(f"{fr.get('image', '')} {fr.get('symbol', '')}" for fr in sym_frames[:8])
     blob = " ".join([exc, reason, asi_joined, reg_joined, top_syms])
 
-    # 1. SError / EL2 Hardware Abort & IOPMrootDomain Sleep/Wake Hang (DU-618)
-    if any(k in blob for k in ("Sleep/Wake hang detected", "IOPMrootDomain.cpp:12948", "ON_STATE->SLEEP_STATE")):
+    # 1. SError / EL2 Hardware Abort & IOPMrootDomain Sleep/Wake Hang (DU-618 / DU-625)
+    if any(k in blob for k in ("Sleep/Wake hang detected", "IOPMrootDomain.cpp:12948", "ON_STATE->SLEEP_STATE", "PMRD_HANG_RD:", "PMRD_HANG_SVC:", "PMRD_HANG_SUSPEND:")):
+        details: list[str] = []
+        susp_m = re.search(r"PMRD_HANG_SUSPEND:\s+active=(\d+)\s+count=(\d+)\s+pid=(-?\d+)\s+name=(\S+)\s+elapsed_ms=(\d+)", blob)
+        if susp_m and int(susp_m.group(1)) != 0:
+            details.append(f"tasks_system_suspend 卡在 pid={susp_m.group(3)} ({susp_m.group(4)}) elapsed={susp_m.group(5)}ms")
+        svc_m = re.search(r"PMRD_HANG_SVC:\s+me=(\S+)\s+state=(\d+)\s+drvCall=(0x[0-9a-fA-F]+)\s+drvBusy=(\d+)\s+pendingAcks=(\d+)\s+calloutSvc=(\S+)\s+calloutDrv=(\S+)", blob)
+        if svc_m:
+            details.append(f"svc={svc_m.group(1)} state={svc_m.group(2)} acks={svc_m.group(5)} callout={svc_m.group(6)}/{svc_m.group(7)}")
+        rd_m = re.search(r"PMRD_HANG_RD:\s+phase=(0x[0-9a-fA-F]+)\s+traceData=(0x[0-9a-fA-F]+)\s+powerState=(\d+)\s+diskSync=(\d+)\s+diskSyncMs=(\d+)\s+willNotifyStage=(\d+)", blob)
+        if rd_m:
+            details.append(f"phase={rd_m.group(1)} diskSync={rd_m.group(4)}({rd_m.group(5)}ms) willNotifyStage={rd_m.group(6)}")
+        suffix = f" [0058 取证: {'; '.join(details)}]" if details else ""
         return (
             "SleepWake",
-            "命中 IOPMrootDomain 30 s Sleep/Wake hang 看门狗（disk_sync_callout 落盘超时）：确认内核已合入 DU-51（CPU/L3 降频后移）与 DU-616（gpu-v22+ ZizhanStandbyRpmh 延迟至 ArmDTPlatform::sleepKernel() 降频、WILL_SLEEP 先执行 sleep-sync-boost 恢复 DDR/SNOC/CX/MX），并检查 `klog-doctor` `sleep_trans_max_s`。",
+            "命中 IOPMrootDomain 35 s Sleep/Wake hang 看门狗（`WATCHDOG_SLEEP_TIMEOUT`）："
+            "确认已含 DU-616（`sleep-sync-boost` + `ArmDTPlatform::sleepKernel()` 延迟降频）与 `0058-zizhan-pmrd-hang-forensics.patch`，"
+            "并结合 `PMRD_HANG_RD` / `PMRD_HANG_SVC` / `PMRD_HANG_BLOCKED` / `PMRD_HANG_SUSPEND` 与 `klog-doctor` `sleep_health.pmrd_hang` 定位阻塞阶段/驱动/进程。" + suffix,
         )
     if any(k in blob for k in ("SError", "0xbf000000", "Asynchronous External Abort", "SMMU", "0x2184", "0x2182", "EL2")):
         return (

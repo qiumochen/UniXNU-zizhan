@@ -708,6 +708,39 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(sl["sleep_trans_over_5s"], 1)
             self.assertTrue(any("DU-616" in w for w in doc["warnings"]))
 
+    def test_du624_pmrd_hang_forensics_and_slow_events(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "klog.txt"
+            j = Path(td) / "out.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "ZIZHAN_PMRD_SLOW: task_suspend pid=320 name=ZizhanCompatSuite ms=1420",
+                        "PMRD_HANG_SVC: me=IOPMrootDomain state=10 drvCall=0x3 drvBusy=1 pendingAcks=0 calloutSvc=IOPMrootDomain calloutDrv=- calloutReason=0x3 calloutMs=35012",
+                        "PMRD_HANG_BLOCKED[0/1]: name=AppleAPFSContainer state=4 drvCall=0x1 drvBusy=0 pendingAcks=1",
+                        "PMRD_HANG_SUSPEND: active=1 count=42 pid=320 name=ZizhanCompatSuite elapsed_ms=34990",
+                        "PMRD_HANG_RD: phase=0x14 traceData=0x0 powerState=9 diskSync=0 diskSyncMs=0 willNotifyStage=2 willNotifyMs=35001",
+                        "panic(cpu 5 caller 0xfffffff009554e48): Sleep/Wake hang detected @IOPMrootDomain.cpp:12948",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 1, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            sl = doc["sleep"]
+            hang = sl["pmrd_hang"]
+            self.assertIsNotNone(hang)
+            self.assertEqual(hang["rd"]["phase"], "0x14")
+            self.assertEqual(hang["rd"]["will_notify_stage"], 2)
+            self.assertEqual(hang["svc"]["me"], "IOPMrootDomain")
+            self.assertEqual(hang["svc"]["callout_ms"], 35012)
+            self.assertEqual(hang["suspend"]["pid"], 320)
+            self.assertEqual(hang["suspend"]["name"], "ZizhanCompatSuite")
+            self.assertEqual(len(hang["blocked"]), 1)
+            self.assertEqual(hang["blocked"][0]["name"], "AppleAPFSContainer")
+            self.assertEqual(len(sl["pmrd_slow_events"]), 1)
+            self.assertIn("ZizhanCompatSuite", sl["pmrd_slow_events"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

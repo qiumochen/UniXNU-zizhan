@@ -511,6 +511,27 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertIn("DU-616", c["remediation_hint"])
             self.assertIn("sleep-sync-boost", c["remediation_hint"])
 
+    def test_du625_pmrd_hang_forensics_guidance(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du625-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du625.txt"
+            log_p.write_text(
+                "panic(cpu 5 caller 0xfffffff009554e48): Sleep/Wake hang detected @IOPMrootDomain.cpp:12948 "
+                "PMRD_HANG_SUSPEND: active=1 count=42 pid=320 name=ZizhanCompatSuite elapsed_ms=34990 "
+                "PMRD_HANG_RD: phase=0x14 traceData=0x0 powerState=9 diskSync=0 diskSyncMs=0 willNotifyStage=2 willNotifyMs=35001\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du625.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 1)
+            c = doc["crashes"][0]
+            self.assertEqual(c["triage_family"], "SleepWake")
+            self.assertIn("0058-zizhan-pmrd-hang-forensics.patch", c["remediation_hint"])
+            self.assertIn("ZizhanCompatSuite", c["remediation_hint"])
+            self.assertIn("willNotifyStage=2", c["remediation_hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

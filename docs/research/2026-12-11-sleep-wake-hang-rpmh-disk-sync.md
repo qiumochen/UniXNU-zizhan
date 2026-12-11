@@ -51,3 +51,21 @@ panic(cpu 6 caller 0xfffffff009552b40): Sleep/Wake hang detected @IOPMrootDomain
 - **主机 ASan/UBSan**：`tools/zizhan/tests/zizhan-sleep.py` 新增 `test_rpmh_deferred_sleep()`（含 NULL 安全、正常双段、提前取消零冗余写、旧参数回退及 1000 步确定性状态机模糊测试）PASS。
 - **全量主机套件**：`check-display-host.py`、`check-wifi-host.py`、`check-daily-use-host.py`、`zizhan-klog-doctor.py`（19/19，含真实 R1 日志复核 `max_s=16.34, unfinished=1, aborted=2`）、`zizhan-crash-triage.py`（10/10）、`static-audit-shorten.py`（60/60）、`xnu-patch-format.py`（12/12）全部 PASS。
 - **双核编译与打包**：`ci-v22` 与 `gpu-v22`（`JOBS=4`）0 警告编过，离线备齐 100% 静音 `out/phase32-v22-silent`（`preflight-cycle/dry-run rc=0`）与在场 `out/next-fix-1211-v22-attended`（`dry-run rc=2`）。
+
+## 五、2026-12-11 21:58 CST `gpu-v22` 实机证伪（假设 1/3）与三份 klog 交叉取证（`DU-623`）
+
+在 `21:49–21:58 CST` 满 46 分钟冷静窗后完成连续第 9 次三因子免拔插 Fastboot（`9/9 = 100%`）并实跑 `out/phase32-v22-silent`（`gpu-v22`，含 `DU-616`），获得**决定性证伪证据**（零比特翻转 UFS klog `1,763,722 B`）：
+
+1. **假设 1（RPMh 总线/电压降频拖慢 `disk_sync_callout`）实机证伪为主因（但保留 `DU-616` 作为清洁睡眠状态机优化）**：
+   - `v22` 在 Sleep #1（`0.22 s`）、Sleep #2（`0.09 s`）正常完成两段式 `sleep-sync-boost` + `ArmDTPlatform::sleepKernel()` `system-sleep`；
+   - Sleep #3（`run-soak60.py` Round 1 后）`WILL_SLEEP` **已成功把全部 5 条总线与 `CX/MX` 恢复全速**（`ZIZHAN_STANDBY_BW: sleep-sync-boost`），且 `Start Power State Trans.` → `DK: allowPowerChange` 之后的全部 **`35.047 s`** 内 **`PONG_UFS IO` 计数 100% 冻结（`OS n=28966, SystemOS n=22580, Data n=79083, busy=0ms`，零磁盘 I/O）**；
+   - 核查 XNU `bsd/vfs/vfs_syscalls.c` 进一步确认 `sync_timeout_seconds = 5`，`sync_internal()` 自身不可能阻塞 35 s；而 `IOServicePMPrivate.h:495` 定义 ARM64 `WATCHDOG_SLEEP_TIMEOUT = 35` s（精确匹配 `v21` `35.089 s` 与 `v22` `35.047 s`）。
+2. **三份独立实机挂死 klog（`klog-r7` / `v21` / `v22`）交叉符号化铁证**：
+   - 三次挂死均在 `DK: allowPowerChange` 后 `launchd` 立即停止拉起 `lskdd`（PID 1 已冻结），却在 `t = 35.0 s` panic 瞬间仍有 1–2 颗核心持续运行内核态路径：
+     - **`klog-r7`（`v13b`, UUID `148BB32C-…`, 精确符号化）**：`CORE 3 PC = _sysctl_root + 0x10c`, `LR = _sysctl_root + 0x148`（`bl _strlcat`，仅在 `!from_kernel && !string_is_canonical` 时执行，**100% 证实 `t = 35.0 s` 仍有用户态进程在执行数字 `sysctl()`**）；
+     - **`v22`（UUID `D5B8353F-…`, 精确符号化）**：`CORE 2 = _lck_rw_done + 0xfc`、`CORE 4 = _lck_rw_lock_shared + 0x44`（与 `sysctl_geometry_lock` 读写锁路径一致）；
+     - **`v21`（UUID `D6EAD297-…`, 精确符号化）**：`CORE 4 = _lck_mtx_lock + 0x3c`、`CORE 5 = _lck_mtx_lock_contended + 0x338`。
+   - **推论**：在 `ON_STATE->SLEEP_STATE` 期间，`tasks_system_suspend(TRUE)` 尚未全部完成（或在其之前的某 `IOServicePM` 阶段/单进程 `task_suspend_internal -> task_wait_locked` 发生阻塞），由于 ARM64 上游 `IOPMrootDomain::sleepWakeDebugTrig(true)` 删去了全部阶段转储，导致现场盲飞。
+3. **假设 2 前置精确取证补丁（`DU-623` → `patches/xnu-ipados18/0058-zizhan-pmrd-hang-forensics.patch`，编入 `gpu-v23` / `ci-v23`）**：
+   - 在零正常路径开销前提下，为 `IOService::watchdog_timer_expired`、`IOPMrootDomain::sleepWakeDebugTrig`、`disk_sync_callout`、`willNotifyPowerChildren` 与 `osfmk/kern/task.c` `tasks_system_suspend` 增加结构化阶段/驱动/进程遥测（`PMRD_HANG_RD` / `PMRD_HANG_SVC` / `PMRD_HANG_BLOCKED` / `PMRD_HANG_SUSPEND` + 任何 `>= 500 ms` 慢阶段自动打印 `ZIZHAN_PMRD_SLOW:`）；
+   - 配套升级 `zizhan-klog-doctor.py`（`DU-624`）与 `zizhan-crash-triage.py`（`DU-625`），于下一 46 分钟冷静窗实跑 `out/phase33-v23-silent` 直接一锤定音锁定精确阻塞阶段/驱动/PID。

@@ -1,0 +1,296 @@
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index d432a26..dac5fa5 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -1144,6 +1144,13 @@ IOPMrootDomain::updateTasksSuspend(int newTasksSuspended, int newAOTTasksSuspend
+ 
+ //******************************************************************************
+ 
++#if defined(__arm64__)
++static volatile uint32_t gZizhanDiskSyncActive = 0;
++static volatile uint64_t gZizhanDiskSyncStart = 0;
++static volatile uint32_t gZizhanWillNotifyStage = 0;
++static volatile uint64_t gZizhanWillNotifyStart = 0;
++#endif
++
+ static void
+ disk_sync_callout( thread_call_param_t p0, thread_call_param_t p1 )
+ {
+@@ -1154,7 +1161,23 @@ disk_sync_callout( thread_call_param_t p0, thread_call_param_t p1 )
+ 	DLOG("disk_sync_callout ps=%u\n", powerState);
+ 
+ 	if (ON_STATE == powerState) {
++#if defined(__arm64__)
++		uint64_t z_sync_t0 = mach_absolute_time();
++		__atomic_store_n(&gZizhanDiskSyncStart, z_sync_t0, __ATOMIC_RELEASE);
++		__atomic_store_n(&gZizhanDiskSyncActive, 1u, __ATOMIC_RELEASE);
++#endif
+ 		sync_internal();
++#if defined(__arm64__)
++		__atomic_store_n(&gZizhanDiskSyncActive, 0u, __ATOMIC_RELEASE);
++		{
++			uint64_t z_sync_ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - z_sync_t0, &z_sync_ns);
++			if (z_sync_ns >= 500ull * NSEC_PER_MSEC) {
++				IOLog("ZIZHAN_PMRD_SLOW: disk_sync ms=%llu\n",
++				    (unsigned long long)(z_sync_ns / NSEC_PER_MSEC));
++			}
++		}
++#endif
+ 
+ #if HIBERNATION
+ 		// Block sleep until trim issued on previous wake path is completed.
+@@ -4200,7 +4223,15 @@ void
+ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+ {
+ 	if (SLEEP_STATE == newPowerState) {
++#if defined(__arm64__)
++		uint64_t z_wn_t0 = mach_absolute_time();
++		__atomic_store_n(&gZizhanWillNotifyStart, z_wn_t0, __ATOMIC_RELEASE);
++		__atomic_store_n(&gZizhanWillNotifyStage, 1u, __ATOMIC_RELEASE);
++#endif
+ 		notifierThread = current_thread();
++#if defined(__arm64__)
++		__atomic_store_n(&gZizhanWillNotifyStage, 2u, __ATOMIC_RELEASE);
++#endif
+ 		if (updateTasksSuspend(kTasksSuspendSuspended, kTasksSuspendNoChange)) {
+ 			AbsoluteTime deadline;
+ 
+@@ -4273,6 +4304,17 @@ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+ 		}
+ 
+ 		notifierThread = NULL;
++#if defined(__arm64__)
++		__atomic_store_n(&gZizhanWillNotifyStage, 0u, __ATOMIC_RELEASE);
++		{
++			uint64_t z_wn_ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - z_wn_t0, &z_wn_ns);
++			if (z_wn_ns >= 500ull * NSEC_PER_MSEC) {
++				IOLog("ZIZHAN_PMRD_SLOW: willNotifyPowerChildren ms=%llu\n",
++				    (unsigned long long)(z_wn_ns / NSEC_PER_MSEC));
++			}
++		}
++#endif
+ 	}
+ }
+ 
+@@ -12945,6 +12987,28 @@ IOPMrootDomain::sleepWakeDebugTrig(bool restart)
+ 		if (gSwdPanic == 0) {
+ 			return;
+ 		}
++#if defined(__arm64__)
++		{
++			uint64_t now = mach_absolute_time();
++			uint32_t dsAct = __atomic_load_n(&gZizhanDiskSyncActive, __ATOMIC_ACQUIRE);
++			uint64_t dsT0 = __atomic_load_n(&gZizhanDiskSyncStart, __ATOMIC_ACQUIRE);
++			uint32_t wnSt = __atomic_load_n(&gZizhanWillNotifyStage, __ATOMIC_ACQUIRE);
++			uint64_t wnT0 = __atomic_load_n(&gZizhanWillNotifyStart, __ATOMIC_ACQUIRE);
++			uint64_t dsNs = 0, wnNs = 0;
++			if (dsAct && dsT0 && now > dsT0) {
++				absolutetime_to_nanoseconds(now - dsT0, &dsNs);
++			}
++			if (wnSt && wnT0 && now > wnT0) {
++				absolutetime_to_nanoseconds(now - wnT0, &wnNs);
++			}
++			IOLog("PMRD_HANG_RD: phase=0x%x traceData=0x%x powerState=%lu diskSync=%u diskSyncMs=%llu willNotifyStage=%u willNotifyMs=%llu\n",
++			    pmTracer ? pmTracer->getTracePhase() : 0u,
++			    pmTracer ? pmTracer->getTraceData() : 0u,
++			    (unsigned long)getPowerState(),
++			    dsAct, (unsigned long long)(dsNs / NSEC_PER_MSEC),
++			    wnSt, (unsigned long long)(wnNs / NSEC_PER_MSEC));
++		}
++#endif
+ 		panic("Sleep/Wake hang detected");
+ 		return;
+ 	}
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index fe88940..49e8319 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -4146,11 +4146,26 @@ IOService::actionDriverCalloutDone(
+ 	return kIOReturnSuccess;
+ }
+ 
++#if defined(__arm64__)
++extern "C" void zizhan_pmrd_dump_sys_suspend(void);
++static const char * volatile gZizhanPmCalloutSvc = NULL;
++static const char * volatile gZizhanPmCalloutDrv = NULL;
++static volatile uint32_t gZizhanPmCalloutReason = 0;
++static volatile uint64_t gZizhanPmCalloutStart = 0;
++#endif
++
+ void
+ IOService::pmDriverCallout( IOService * from,
+     __unused thread_call_param_t p)
+ {
+ 	assert(from);
++#if defined(__arm64__)
++	uint64_t z_pm_t0 = mach_absolute_time();
++	__atomic_store_n(&gZizhanPmCalloutSvc, from->fName ? from->fName : "?", __ATOMIC_RELEASE);
++	__atomic_store_n(&gZizhanPmCalloutDrv, from->fControllingDriver ? from->fControllingDriver->getName() : "-", __ATOMIC_RELEASE);
++	__atomic_store_n(&gZizhanPmCalloutReason, from->fDriverCallReason, __ATOMIC_RELEASE);
++	__atomic_store_n(&gZizhanPmCalloutStart, z_pm_t0, __ATOMIC_RELEASE);
++#endif
+ 	from->startDriverCalloutTimer();
+ 	switch (from->fDriverCallReason) {
+ 	case kDriverCallSetPowerState:
+@@ -4171,6 +4186,19 @@ IOService::pmDriverCallout( IOService * from,
+ 		    from->fDriverCallReason);
+ 	}
+ 	from->stopDriverCalloutTimer();
++#if defined(__arm64__)
++	{
++		uint64_t z_pm_ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - z_pm_t0, &z_pm_ns);
++		if (z_pm_ns >= 500ull * NSEC_PER_MSEC) {
++			const char *z_drv = __atomic_load_n(&gZizhanPmCalloutDrv, __ATOMIC_ACQUIRE);
++			IOLog("ZIZHAN_PMRD_SLOW: callout reason=0x%x svc=%s drv=%s ms=%llu\n",
++			    from->fDriverCallReason, from->fName ? from->fName : "?",
++			    z_drv ? z_drv : "-", (unsigned long long)(z_pm_ns / NSEC_PER_MSEC));
++		}
++		__atomic_store_n(&gZizhanPmCalloutReason, 0u, __ATOMIC_RELEASE);
++	}
++#endif
+ 
+ 	gIOPMWorkLoop->runAction(actionDriverCalloutDone,
+ 	    /* target */ from,
+@@ -4306,6 +4334,9 @@ IOService::driverInformPowerChange( void )
+ 			    PACK_2X32(VALUE(this->getRegistryEntryID()), VALUE(driver->getRegistryEntryID())),
+ 			    PACK_2X32(VALUE(powerState), VALUE(fDriverCallReason)));
+ 
++#if defined(__arm64__)
++			__atomic_store_n(&gZizhanPmCalloutDrv, driver ? driver->getName() : "-", __ATOMIC_RELEASE);
++#endif
+ 			if (fDriverCallReason == kDriverCallInformPreChange) {
+ 				OUR_PMLogFuncStart(kPMLogInformDriverPreChange, (uintptr_t) this, powerState);
+ 				clock_get_uptime(&informee->startTime);
+@@ -5874,6 +5905,46 @@ IOService::watchdog_timer_expired( thread_call_param_t arg0, thread_call_param_t
+ 		return;
+ 	}
+ 
++#if defined(__arm64__)
++	{
++		uint64_t z_now = mach_absolute_time();
++		const char *z_c_svc = __atomic_load_n(&gZizhanPmCalloutSvc, __ATOMIC_ACQUIRE);
++		const char *z_c_drv = __atomic_load_n(&gZizhanPmCalloutDrv, __ATOMIC_ACQUIRE);
++		uint32_t z_c_rsn = __atomic_load_n(&gZizhanPmCalloutReason, __ATOMIC_ACQUIRE);
++		uint64_t z_c_t0 = __atomic_load_n(&gZizhanPmCalloutStart, __ATOMIC_ACQUIRE);
++		uint64_t z_c_ns = 0;
++		if (z_c_rsn && z_c_t0 && z_now > z_c_t0) {
++			absolutetime_to_nanoseconds(z_now - z_c_t0, &z_c_ns);
++		}
++		IOLog("PMRD_HANG_SVC: me=%s state=%u drvCall=0x%x drvBusy=%u pendingAcks=%u calloutSvc=%s calloutDrv=%s calloutReason=0x%x calloutMs=%llu\n",
++		    me->fName ? me->fName : "?",
++		    (unsigned)me->fMachineState,
++		    (unsigned)me->fDriverCallReason,
++		    me->fDriverCallBusy ? 1u : 0u,
++		    (unsigned)me->fHeadNotePendingAcks,
++		    z_c_svc ? z_c_svc : "-",
++		    z_c_drv ? z_c_drv : "-",
++		    z_c_rsn,
++		    (unsigned long long)(z_c_ns / NSEC_PER_MSEC));
++		IOLockLock(me->fWatchdogLock);
++		if (me->fBlockedArray) {
++			unsigned int bc = me->fBlockedArray->getCount();
++			for (unsigned int bi = 0; bi < bc && bi < 8u; ++bi) {
++				IOService *bo = OSDynamicCast(IOService, me->fBlockedArray->getObject(bi));
++				if (bo && bo->pwrMgt) {
++					IOLog("PMRD_HANG_BLOCKED[%u/%u]: name=%s state=%u drvCall=0x%x drvBusy=%u pendingAcks=%u\n",
++					    bi, bc, bo->getName(),
++					    (unsigned)bo->fMachineState,
++					    (unsigned)bo->fDriverCallReason,
++					    bo->fDriverCallBusy ? 1u : 0u,
++					    (unsigned)bo->fHeadNotePendingAcks);
++				}
++			}
++		}
++		IOLockUnlock(me->fWatchdogLock);
++		zizhan_pmrd_dump_sys_suspend();
++	}
++#endif
+ 	gIOPMWatchDogThread = current_thread();
+ 	getPMRootDomain()->sleepWakeDebugTrig(true);
+ 	gIOPMWatchDogThread = NULL;
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index eb46334..033869e 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -3268,6 +3268,32 @@ task_terminate_internal(
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(__arm64__)
++static volatile uint32_t zizhan_sys_suspend_active = 0;
++static volatile uint32_t zizhan_sys_suspend_count = 0;
++static volatile int zizhan_sys_suspend_pid = -1;
++static volatile uint64_t zizhan_sys_suspend_task_start = 0;
++static char zizhan_sys_suspend_name[32] = "";
++
++extern void zizhan_pmrd_dump_sys_suspend(void);
++void
++zizhan_pmrd_dump_sys_suspend(void)
++{
++	uint32_t active = __atomic_load_n(&zizhan_sys_suspend_active, __ATOMIC_ACQUIRE);
++	uint32_t count = __atomic_load_n(&zizhan_sys_suspend_count, __ATOMIC_ACQUIRE);
++	int pid = __atomic_load_n(&zizhan_sys_suspend_pid, __ATOMIC_ACQUIRE);
++	uint64_t start = __atomic_load_n(&zizhan_sys_suspend_task_start, __ATOMIC_ACQUIRE);
++	uint64_t now = mach_absolute_time();
++	uint64_t ns = 0;
++	if (start != 0 && now > start) {
++		absolutetime_to_nanoseconds(now - start, &ns);
++	}
++	printf("PMRD_HANG_SUSPEND: active=%u count=%u pid=%d name=%s elapsed_ms=%llu\n",
++	    active, count, pid, zizhan_sys_suspend_name[0] ? zizhan_sys_suspend_name : "-",
++	    (unsigned long long)(ns / NSEC_PER_MSEC));
++}
++#endif
++
+ void
+ tasks_system_suspend(boolean_t suspend)
+ {
+@@ -3279,12 +3305,45 @@ tasks_system_suspend(boolean_t suspend)
+ 	lck_mtx_lock(&tasks_threads_lock);
+ 	assert(tasks_suspend_state != suspend);
+ 	tasks_suspend_state = suspend;
++#if defined(__arm64__)
++	__atomic_store_n(&zizhan_sys_suspend_count, 0u, __ATOMIC_RELEASE);
++	__atomic_store_n(&zizhan_sys_suspend_pid, -1, __ATOMIC_RELEASE);
++	zizhan_sys_suspend_name[0] = '\0';
++	__atomic_store_n(&zizhan_sys_suspend_task_start, mach_absolute_time(), __ATOMIC_RELEASE);
++	__atomic_store_n(&zizhan_sys_suspend_active, suspend ? 1u : 2u, __ATOMIC_RELEASE);
++#endif
+ 	queue_iterate(&tasks, task, task_t, tasks) {
+ 		if (task == kernel_task) {
+ 			continue;
+ 		}
++#if defined(__arm64__)
++		int z_pid = task_pid(task);
++		void *z_bsd = get_bsdtask_info(task);
++		const char *z_pname = z_bsd ? proc_name_address((struct proc *)z_bsd) : "nobsd";
++		uint64_t z_t0 = mach_absolute_time();
++		if (suspend) {
++			__atomic_store_n(&zizhan_sys_suspend_pid, z_pid, __ATOMIC_RELEASE);
++			strlcpy(zizhan_sys_suspend_name, z_pname ? z_pname : "?", sizeof(zizhan_sys_suspend_name));
++			__atomic_store_n(&zizhan_sys_suspend_task_start, z_t0, __ATOMIC_RELEASE);
++			__atomic_fetch_add(&zizhan_sys_suspend_count, 1u, __ATOMIC_ACQ_REL);
++		}
++#endif
+ 		suspend ? task_suspend_internal(task) : task_resume_internal(task);
++#if defined(__arm64__)
++		if (suspend) {
++			uint64_t z_dt = mach_absolute_time() - z_t0;
++			uint64_t z_ns = 0;
++			absolutetime_to_nanoseconds(z_dt, &z_ns);
++			if (z_ns >= 500ull * NSEC_PER_MSEC) {
++				printf("ZIZHAN_PMRD_SLOW: task_suspend pid=%d name=%s ms=%llu\n",
++				    z_pid, z_pname ? z_pname : "?", (unsigned long long)(z_ns / NSEC_PER_MSEC));
++			}
++		}
++#endif
+ 	}
++#if defined(__arm64__)
++	__atomic_store_n(&zizhan_sys_suspend_active, 0u, __ATOMIC_RELEASE);
++#endif
+ 	lck_mtx_unlock(&tasks_threads_lock);
+ }
+ 

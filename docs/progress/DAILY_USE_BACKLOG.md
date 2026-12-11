@@ -431,6 +431,60 @@
 
 ---
 
+## 二（续八）、Phase 10 深度打磨与 50 款生态冲刺队列（`DU-206` .. `DU-230`，纯主机/离线 + ADB 增量）
+
+### A. 折叠屏、显示、VRR、触控与外屏源码深化
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-206** | 触控与外屏状态机深化 | 深度审计 `userland/touch.c` 与外屏/内屏状态机（合盖霍尔/角度去抖、120 Hz ↔ 外屏 60 Hz 切换边界、边缘误触过滤），补强边界处理与 ASan/UBSan 状态机单测 | ASan/UBSan 单测全绿，0 越界 0 警告 | `DONE` | 2026-12-11：加固 `drivers/ArmDTPlatform/ZizhanLidPolicy.h` 时钟回拨防 uint64 下溢击穿 1500 ms 冷却窗（并补齐单行 `if` 花括号），加固 `userland/touch.c` `send_touch()` 合法事件类型过滤与 `[0.0, 1.0]` 坐标夹紧（arm64 `-Werror -Wshorten-64-to-32` 0 警告，`outer-touch.py` + `display-vrr-outer-audit.py` ASan/UBSan PASS） |
+| **DU-207** | `PONG VRR` 滞回与锁定策略 | 审查 `PONG VRR`（`120 <-> 60 Hz`）帧率判定窗口与视频 24/30/60 fps 锁定滞回策略（防止视频播放或低速滑动频繁抖动），补齐滞回与平滑锁定主机单测 | ASan/UBSan 单测覆盖 24/30/60/120 fps 与防抖边界全绿 | `DONE` | 2026-12-11：在 `drivers/PongAdreno/ZizhanPanelVrr.h` 补齐 `uint64_t` 饱和加法防溢出保护与纯 C 视频帧率滞回助件 `zizhan_vrr_classify_cadence()` / `zizhan_vrr_should_hold_60hz_video()`（精准区分 24/30/60 fps 视频稳态与 >69 fps 动画、保持默认 `ZIZHAN_VRR_DEFAULT_ENABLED=0`），`perf02b-boot-power.py` + `display-vrr-outer-audit.py` ASan/UBSan PASS |
+| **DU-208** | 低亮 Gamma 与 ALS 防闪烁 | 审计 `CoreBrightness` / `PongBacklight` 低亮度（1%–15%）Gamma 曲线与 ALS 自动亮度防闪烁滞回算法，补强低亮平滑过渡逻辑与主机单测 | `brightness-curve.py` 与低亮/ALS 滞回单测全绿 | `DONE` | 2026-12-11：修复 `drivers/PongPower/ZizhanSlpiSensors.h` `step_autobright()` 时钟回拨下溢击穿 2500 ms 防闪烁滞回窗，新增低亮 1%–15%（DBV 56..310）平滑限速步进助件 `step_low_brightness_ramp()`，`brightness-curve.py` + `slpi-sensors.py` + `display-vrr-outer-audit.py` 全绿 |
+| **DU-209** | `ui_compat18` 窗口几何守卫 | 审计 `userland/ui_compat18.c` 中 Stage Manager / Split View / 外屏窄比例（`1080×2520`）窗口几何与零尺寸保护边界，消除潜在空指针/越界异常并补齐单测 | 纯 C 几何守卫单测 ASan/UBSan + arm64 `-Werror` 0 警告 | `DONE` | 2026-12-11：抽出纯 C 窗口几何守卫 `userland/zizhan-outer-fit18.h`（拒绝零尺寸/NaN/Inf、保护 Stage Manager / Split View 非全屏自由窗口不被覆写、兼容原生 `1080×2520` 外屏与失效 bounds 安全恢复 `1080×958`）并接入 `userland/ui_compat18.c` `zizhan_app_win_layout()`，arm64 `-Werror -Wshorten-64-to-32` 0 警告 + `display-vrr-outer-audit.py` ASan/UBSan PASS |
+| **DU-210** | Display CI 跨平台接入 | 将上述显示/VRR/背光/外屏新增用例纳入 `check-display-host.py`，确认 Clang + GCC 14 跨平台零警告通过 | `check-display-host.py` 全绿且 GitHub CI 绿灯 | `DONE` | 2026-12-11：新增 `tools/zizhan/tests/display-vrr-outer-audit.{cpp,py}`（Clang `-Wshorten-64-to-32` + GCC 14 兼容）并正式接入 `tools/zizhan/mac/check-display-host.py`，全套 `check-display-host.py --cc clang` + `static-audit-shorten.py` 45 目标全绿 |
+
+### B. 音频路由、蓝牙共存、通知与多媒体管线深度打磨
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-211** | 音频路由与 `dry=1` 静音锁 | 审计底扬 `0x42`/顶听筒/主麦 TDM 路由与 `dry=1` 静音保护不变量（任何异常打断、深睡唤醒恢复均严守静音锁、无死锁），补强纯 C 路由状态机单测 | `cs35l41-*` / `zizhan-audio-session18.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-212** | 蓝牙 IBS/HCI 重同步与模糊 | 审计蓝牙 `bt.dylib` / IBS 3 Mbps 退避与深睡唤醒 HCI 重同步、长时扫描事件队列防溢出边界，补齐 HCI 协议解析与畸形包模糊单测 | `bt-hci-shim.py` / `bt-virt-open.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-213** | 录像四向 `tkhd` 旋转矩阵 | 完善 `userland/zizhan-sw-avmux18.h` 与 `userland/zizhan-stock-camera18.h` 录像方向元数据（QuickTime `tkhd` 旋转矩阵，覆盖竖拍/横拍/前置镜像方向正确性），补齐四向旋转 `.mov` 元数据生成与解析单测 | `sw-avmux18.py` / `stock-camera18.py` ASan/UBSan + arm64 `-Werror` 全绿 | `TODO` | |
+| **DU-214** | `VPU-05` 畸形码流模糊测试 | 扩充 `VPU-05` 解码器畸形码流模糊测试（截断 NAL、非法 SPS/PPS、4K/10-bit/分辨率突变边界），确保 0 越界、0 quarantine 误触发 | `zizhan-vpu-decode.py` / `zizhan-vt-pv.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-215** | 通知/定时器跨深睡 RTC 对齐 | 审计本地通知/定时器/闹钟跨深睡 RTC 唤醒对齐与 `SpringBoard` 锁屏交互边界，补齐主机校验单测 | `tz-wake-sync.py` / `zizhan-sleep.py` ASan/UBSan 全绿 | `TODO` | |
+
+### C. 第三方 App 生态扩充（50 款矩阵）与系统兼容层逆向增强
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-216** | 第 10 批 5 款纯原生 IPA（50 款） | 扩充第 10 批 5 款零 Flutter 纯原生无登录开源日用 IPA（Markdown/代码编辑、漫画/电子书、离线工具、音频/播客、网络诊断等），全部通过新版 `zizhan-ipa-compat.py` 分级预检 `READY_FOR_DEVICE`（总矩阵冲至 50 款用户 App） | 5/5 零 Flutter + `preflight --report-zh READY_FOR_DEVICE` | `TODO` | |
+| **DU-217** | `22H374` Metal/CoreML/MPS 守卫 | 只读审计 `22H374` 本地解密系统镜像，结合 `DU-08`/`DU-121` 经验系统排查高频三方 App 易触发的 Metal/CoreML/MPS 缺失 selector 或 nil 返回点，在 `ui_compat18.c` 补齐精准防崩守卫与单测 | 纯主机 ObjC/C ASan/UBSan 单测 + arm64 `-Werror` 0 警告 | `TODO` | |
+| **DU-218** | `ipa-install18` plist/符号链接加固 | 增强 `userland/zizhan-ipa-install18.h` 对二进制/XML `Info.plist`、中文 `CFBundleDisplayName` 与嵌套 `.appex`/`.framework` 符号链接安全的边界处理 + ASan/UBSan 模糊单测 | `ipa-install18.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-219** | `CompatSuite` BLE/CJK/大文件 | 扩展 `ZizhanCompatSuite` 增加 BLE 只读枚举探针、CJK/Emoji 字体渲染校验与 `UIDocumentPicker` 大文件哈希校验路由，arm64 iOS18 零警告重编 | arm64 `ZizhanCompatSuite-16k.ipa` 0 警告过编 | `TODO` | |
+| **DU-220** | ADB 增量刷入 `fix-phase10-v60` | 在 `DU-206`/`DU-213`/`DU-217`/`DU-218` 全量主机门禁全绿后，仅经 ADB 执行一次 `os-trial-edit.py` 增量刷新至 `fix-phase10-v60-64g` 并通过 `app-preflight.py` 整盘回读 PASS（严禁进 fastboot） | 整盘 SHA-256 回读 `PASS`，手机保持干净 Android | `TODO` | |
+
+### D. 启动/内存/运维可靠性与公开交付物深化
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-221** | `U-04` 内存与 10 GB Jetsam 审计 | 深度审计 `U-04 Tier 1`/`Tier 2` 内存布局与 `jetsamproperties` 10 GB 配额边界，扩充 `zizhan-jetsam-render.py` 全量进程阈值合理性校验 | `zizhan-jetsam-render.py` + `zizhan-memory-map.py` 全绿 | `TODO` | |
+| **DU-222** | 6 s 冷启零风险优化评估 | 复查 `DU-74` 6 s 冷启剖析报告中的 CS4K 验签与 `launchd` 早期服务路径，产出零风险冷启优化评估（如有 100% 零风险主机可验项则落地过双核） | 产出严谨分析/证据或零风险双核过编项 | `TODO` | |
+| **DU-223** | 运维脚本异常降级单测 | 为 `tools/zizhan/mac/` 核心运维脚本（`zctl.py`/`os-trial-edit.py`/`lan-rescue.py`/`daily-use-regression.py`/`zizhan-ipa-compat.py`）补齐断网/超时/残缺 JSON/权限异常降级单测 | 全部工具链单测全绿 | `TODO` | |
+| **DU-224** | 50 款矩阵 + 主力机就绪报告 | 更新公开 `docs/APP-COMPAT-MATRIX.zh.md` 至 50 款矩阵，并新增公开「日常使用主力机就绪度总览报告」`docs/DAILY-USE-READINESS-SUMMARY.zh.md`（零私密信息，系统汇总 12 大子系统实机证据与待在场签收项） | `repo-hygiene.py` 3/3 全绿（0 断链 0 隐私泄露） | `TODO` | |
+| **DU-225** | 本地 `work/` 磁盘缓存只读审计 | 只读审计本地 `$ZIZHAN_SRC/work/` 磁盘占用与过时缓存，输出 `work/cache-audit-1211.md` 保留/可清理建议清单（严格保护全部密封锚点与回退链，不删任何受保护资产） | 输出精确分项占用与保护清单，0 受保护资产改动 | `TODO` | |
+
+### E. USB 恢复一键实机剧本准备与 Phase 10 收官
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-226** | USB 恢复一键分波实机剧本 | 将待实机验证项（Phase 7/8/9/10）编排为模块化的「USB 恢复后一键分波实机验收剧本」（含前置体检、连续超时熔断、100% 静音守卫、自动日报汇总）并通过 dry-run 语法/单测校验 | dry-run + 单测全绿，支持一键按波次执行 | `TODO` | |
+| **DU-227** | 双核 `gpu-v16`/`ci-v16` 增量编 | 双 defconfig 内核最新增量编译验证（`gpu-v16` / `ci-v16`，`JOBS=4`）+ 全仓 `static-audit-shorten.py` & `xnu-patch-format.py` 零警告通过 | 双核 0 错误编过 + 静态审计全绿 | `TODO` | |
+| **DU-228** | `gpu-v16` 静音待命+在场双包 | 基于 `gpu-v16` 离线打包并静态校验 100% 静音待命镜像与最新离线 `*-attended` 在场验收包（`cmdline <= 1020 B`、ADT 完整性与 attended 误启拦截 `rc=2` 全检，严禁无人引导） | 642 KB 完整 ADT + `cmdline <= 1020 B` + attended 拒绝 `rc=2` | `TODO` | |
+| **DU-229** | 全仓库质量与安全门禁终审 | 全仓库质量与安全门禁终审（三大全量主机套件、`repo-hygiene.py` 0 断链 0 隐私泄露、`porting-record.py check` 16/16 全绿） | 全部主机套件与门禁 100% PASS | `TODO` | |
+| **DU-230** | Phase 10 收官并自动续补 Phase 11 | Phase 10 收官同步刷新 `STATUS.md`（一页规范）、`HUMAN_CHECKLIST.md`、`CURRENT_HANDOFF.md` 并推送确认 GitHub CI 全绿，然后按规则继续自动续补 Phase 11 不停线 | GitHub Actions 全绿，无缝续跑 Phase 11 | `TODO` | |
+
+---
+
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）
 
 | ID | 事项 | 停放原因 | 解封条件 |

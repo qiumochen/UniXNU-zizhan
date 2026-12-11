@@ -117,7 +117,7 @@ inline bool step_autobright(AutoBrightness &ab, int32_t lux_milli, uint32_t curr
     ab.candidate_since_ms = now_ms;
     return false;
   }
-  if (now_ms - ab.candidate_since_ms < 2500ull) {
+  if (now_ms < ab.candidate_since_ms || (now_ms - ab.candidate_since_ms) < 2500ull) {
     return false;
   }
   ab.last_set_bl = want;
@@ -129,6 +129,33 @@ inline bool step_autobright(AutoBrightness &ab, int32_t lux_milli, uint32_t curr
     *target_out = want;
   }
   return true;
+}
+
+/* DU-208: Smooth per-tick DBV ramp limiter for the perceptual low-brightness band
+ * (1%..15% slider ~= DBV 56..310 on L18 4..2047 scale) to prevent visible low-end
+ * step flicker while converging monotonically to target_bl. */
+inline uint32_t step_low_brightness_ramp(uint32_t current_bl, uint32_t target_bl) {
+  if (target_bl < 4u) {
+    target_bl = 4u;
+  } else if (target_bl > 2047u) {
+    target_bl = 2047u;
+  }
+  if (current_bl < 4u) {
+    current_bl = 4u;
+  } else if (current_bl > 2047u) {
+    current_bl = 2047u;
+  }
+  if (current_bl == target_bl) {
+    return target_bl;
+  }
+  const bool in_low_band = (current_bl <= 310u || target_bl <= 310u);
+  const uint32_t max_step = in_low_band ? 24u : 128u;
+  if (target_bl > current_bl) {
+    const uint32_t delta = target_bl - current_bl;
+    return current_bl + (delta > max_step ? max_step : delta);
+  }
+  const uint32_t delta = current_bl - target_bl;
+  return current_bl - (delta > max_step ? max_step : delta);
 }
 
 enum class QuiesceAction : uint8_t {

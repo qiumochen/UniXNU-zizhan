@@ -42,6 +42,7 @@
 #include "zizhan-weather-observer18.h"
 #include "zizhan-statusbar18.h"
 #include "zizhan-scene-orient18.h"
+#include "zizhan-outer-fit18.h"
 #include "zizhan-cllocation18.h"
 #include "zizhan-ipa-install18.h"
 #include "zizhan-debugd18.h"
@@ -5315,23 +5316,22 @@ static void zizhan_app_win_layout(id self, SEL _cmd) {
     CGRect sb = screen ? ((CGRect(*)(id, SEL))objc_msgSend)(screen, sel_registerName("bounds"))
                        : CGRectMake(0.0, 0.0, 1080.0, 958.0);
     CGRect f = ((CGRect(*)(id, SEL))objc_msgSend)(self, sel_registerName("frame"));
-    const CGRect targetFit = CGRectMake(270.0, 0.0, 540.0, 958.0);
-    if (fit916) {
-        const bool isMainFullWin = wasFit ||
-            (f.size.width >= sb.size.width - 2.0 && f.size.height >= sb.size.height - 2.0 &&
-             sb.size.width >= 900.0 && sb.size.height >= 900.0);
-        if (isMainFullWin &&
-            (f.origin.x != targetFit.origin.x || f.origin.y != targetFit.origin.y ||
-             f.size.width != targetFit.size.width || f.size.height != targetFit.size.height)) {
-            objc_setAssociatedObject(self, &kDidFitKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
-            objc_setAssociatedObject(self, &kInFitLayoutKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
-            ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), targetFit);
-            objc_setAssociatedObject(self, &kInFitLayoutKey, nil, OBJC_ASSOCIATION_ASSIGN);
-        }
-    } else if (wasFit) {
+    const ZizhanOuterRect sbRect = {sb.origin.x, sb.origin.y, sb.size.width, sb.size.height};
+    const ZizhanOuterRect fRect = {f.origin.x, f.origin.y, f.size.width, f.size.height};
+    ZizhanOuterRect targetRect = {0.0, 0.0, 0.0, 0.0};
+    const ZizhanOuterFitAction act = zizhan_outer_fit_compute(
+        fit916 ? 1 : 0, wasFit ? 1 : 0, sbRect, fRect, &targetRect);
+    if (act == ZIZHAN_OUTER_FIT_APPLY) {
+        const CGRect targetFit = CGRectMake(targetRect.x, targetRect.y, targetRect.w, targetRect.h);
+        objc_setAssociatedObject(self, &kDidFitKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(self, &kInFitLayoutKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+        ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), targetFit);
+        objc_setAssociatedObject(self, &kInFitLayoutKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    } else if (act == ZIZHAN_OUTER_FIT_RESTORE) {
+        const CGRect restoreRect = CGRectMake(targetRect.x, targetRect.y, targetRect.w, targetRect.h);
         objc_setAssociatedObject(self, &kDidFitKey, nil, OBJC_ASSOCIATION_ASSIGN);
         objc_setAssociatedObject(self, &kInFitLayoutKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
-        ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), sb);
+        ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), restoreRect);
         objc_setAssociatedObject(self, &kInFitLayoutKey, nil, OBJC_ASSOCIATION_ASSIGN);
     }
 }

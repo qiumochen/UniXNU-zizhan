@@ -15,12 +15,21 @@ enum class Action : uint8_t { None, PressSleep, PressWake, SkipBusy, SkipCooldow
 /* display: 0 off, 1 on, 2 transitioning (ZizhanDisplayState). */
 inline Action decide(bool transition, bool closed, int display, uint64_t now_ms,
                      bool pressed_before, uint64_t last_press_ms) {
-  if (!transition) return Action::None;
-  if (display == 2) return Action::SkipBusy;
+  if (!transition) {
+    return Action::None;
+  }
+  if (display == 2) {
+    return Action::SkipBusy;
+  }
   const bool want_sleep = closed && display == 1;
   const bool want_wake = !closed && display == 0;
-  if (!want_sleep && !want_wake) return Action::None;
-  if (pressed_before && now_ms - last_press_ms < ZizhanLidCooldownMs) return Action::SkipCooldown;
+  if (!want_sleep && !want_wake) {
+    return Action::None;
+  }
+  if (pressed_before &&
+      (now_ms < last_press_ms || (now_ms - last_press_ms) < ZizhanLidCooldownMs)) {
+    return Action::SkipCooldown;
+  }
   return want_sleep ? Action::PressSleep : Action::PressWake;
 }
 inline const char *name(Action a) {

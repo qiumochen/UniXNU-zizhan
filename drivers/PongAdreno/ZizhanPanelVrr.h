@@ -34,6 +34,15 @@ enum {
 #define ZIZHAN_VRR_IDLE_DOWN_US 600000ULL
 #define ZIZHAN_VRR_MIN_DWELL_US 200000ULL
 #define ZIZHAN_VRR_FAST_GAP_US  20000ULL
+#define ZIZHAN_VRR_VIDEO60_MIN_GAP_US 14500ULL
+
+typedef enum ZizhanVrrCadence {
+    ZIZHAN_VRR_CADENCE_STATIC = 0,
+    ZIZHAN_VRR_CADENCE_VIDEO_24 = 24,
+    ZIZHAN_VRR_CADENCE_VIDEO_30 = 30,
+    ZIZHAN_VRR_CADENCE_VIDEO_60 = 60,
+    ZIZHAN_VRR_CADENCE_HIGH_120 = 120
+} ZizhanVrrCadence;
 
 typedef enum ZizhanVrrAction {
     ZIZHAN_VRR_ACT_NONE = 0,
@@ -193,6 +202,54 @@ static inline ZizhanVrrAction zizhan_vrr_decide(
     return ZIZHAN_VRR_ACT_NONE;
 }
 
+static inline uint64_t zizhan_vrr_sat_add_u64(uint64_t a, uint64_t b)
+{
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
+/*
+ * DU-207: Classify observed frame-to-frame interval into steady video cadences
+ * (24 / 30 / 60 fps) vs high-frame-rate UI animation (> ~69 fps, < 14.5 ms).
+ * Pure helper usable for video playback 60 Hz lock hysteresis without perturbing
+ * the existing default-off VRR contract.
+ */
+static inline ZizhanVrrCadence zizhan_vrr_classify_cadence(uint64_t gap_us)
+{
+    if (gap_us == 0ULL || gap_us >= ZIZHAN_VRR_IDLE_DOWN_US) {
+        return ZIZHAN_VRR_CADENCE_STATIC;
+    }
+    if (gap_us < ZIZHAN_VRR_VIDEO60_MIN_GAP_US) {
+        return ZIZHAN_VRR_CADENCE_HIGH_120;
+    }
+    if (gap_us <= 22000ULL) {
+        return ZIZHAN_VRR_CADENCE_VIDEO_60;
+    }
+    if (gap_us <= 38000ULL) {
+        return ZIZHAN_VRR_CADENCE_VIDEO_30;
+    }
+    if (gap_us <= 50000ULL) {
+        return ZIZHAN_VRR_CADENCE_VIDEO_24;
+    }
+    return ZIZHAN_VRR_CADENCE_STATIC;
+}
+
+static inline int zizhan_vrr_should_hold_60hz_video(
+    uint64_t gap_us,
+    uint32_t consecutive_video_frames,
+    int touch_recent)
+{
+    if (touch_recent != 0) {
+        return 0;
+    }
+    const ZizhanVrrCadence cad = zizhan_vrr_classify_cadence(gap_us);
+    if (cad == ZIZHAN_VRR_CADENCE_VIDEO_24 ||
+        cad == ZIZHAN_VRR_CADENCE_VIDEO_30 ||
+        cad == ZIZHAN_VRR_CADENCE_VIDEO_60) {
+        return (consecutive_video_frames >= 4U) ? 1 : 0;
+    }
+    return 0;
+}
+
 static inline uint32_t zizhan_vrr_next_sleep_ms(
     const ZizhanVrrState *st,
     uint64_t now_us,
@@ -211,9 +268,9 @@ static inline uint32_t zizhan_vrr_next_sleep_ms(
         }
         return 1000U;
     }
-    uint64_t target_us = st->last_flip_us + ZIZHAN_VRR_IDLE_DOWN_US;
-    const uint64_t touch_due = st->last_touch_us + ZIZHAN_VRR_IDLE_DOWN_US;
-    const uint64_t dwell_due = st->last_switch_us + ZIZHAN_VRR_MIN_DWELL_US;
+    uint64_t target_us = zizhan_vrr_sat_add_u64(st->last_flip_us, ZIZHAN_VRR_IDLE_DOWN_US);
+    const uint64_t touch_due = zizhan_vrr_sat_add_u64(st->last_touch_us, ZIZHAN_VRR_IDLE_DOWN_US);
+    const uint64_t dwell_due = zizhan_vrr_sat_add_u64(st->last_switch_us, ZIZHAN_VRR_MIN_DWELL_US);
     if (touch_due > target_us) {
         target_us = touch_due;
     }
@@ -223,7 +280,8 @@ static inline uint32_t zizhan_vrr_next_sleep_ms(
     if (now_us >= target_us) {
         return 25U;
     }
-    const uint64_t rem_ms = (target_us - now_us + 999ULL) / 1000ULL;
+    const uint64_t delta_us = target_us - now_us;
+    const uint64_t rem_ms = (delta_us > (UINT64_MAX - 999ULL)) ? 600ULL : ((delta_us + 999ULL) / 1000ULL);
     if (rem_ms < 20ULL) {
         return 20U;
     }

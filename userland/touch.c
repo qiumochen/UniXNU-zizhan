@@ -282,12 +282,26 @@ send_touch(IOHIDServiceClientRef screen, const struct pong_touch *t)
 	bool any = false;
 	unsigned f = t->finger;
 
-	if (f >= MAX_FINGERS || (t->type != PONG_TOUCH_DOWN && !fingers[f].touching)) {
+	if (f >= MAX_FINGERS ||
+	    (t->type != PONG_TOUCH_DOWN && t->type != PONG_TOUCH_MOVE && t->type != PONG_TOUCH_UP) ||
+	    (t->type != PONG_TOUCH_DOWN && !fingers[f].touching)) {
 		return;
 	}
 	fingers[f].touching = t->type != PONG_TOUCH_UP;
-	fingers[f].x = t->x / 65535.0;
-	fingers[f].y = t->y / 65535.0;
+	double nx = (double)t->x / 65535.0;
+	double ny = (double)t->y / 65535.0;
+	if (nx < 0.0) {
+		nx = 0.0;
+	} else if (nx > 1.0) {
+		nx = 1.0;
+	}
+	if (ny < 0.0) {
+		ny = 0.0;
+	} else if (ny > 1.0) {
+		ny = 1.0;
+	}
+	fingers[f].x = nx;
+	fingers[f].y = ny;
 	if (t->type == PONG_TOUCH_DOWN) {
 		fingers[f].edge = fingers[f].x < EDGE_SIDE || fingers[f].x > 1 - EDGE_SIDE || fingers[f].y < EDGE_TOP ||
 		    fingers[f].y > 1 - EDGE_BOTTOM;

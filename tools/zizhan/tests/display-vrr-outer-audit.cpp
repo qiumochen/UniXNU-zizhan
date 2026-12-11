@@ -1,0 +1,150 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* DU-206..DU-210: Host ASan/UBSan audit for lid cooldown clock-wrap, outer touch
+ * edge boundaries, VRR 24/30/60/120 fps cadence hysteresis, ALS anti-flicker &
+ * low-brightness ramp, and outer-screen/Split-View/zero-size window guards. */
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "ZizhanLidPolicy.h"
+#include "ZizhanOuterTouchPlan.h"
+#include "ZizhanPanelVrr.h"
+#include "ZizhanSlpiSensors.h"
+#include "zizhan-outer-fit18.h"
+
+static void test_du206_lid_and_outer_edge(void) {
+  /* Normal close/open transitions & busy display guard */
+  assert(zizhan_lid::decide(true, true, 1, 5000, false, 0) == zizhan_lid::Action::PressSleep);
+  assert(zizhan_lid::decide(true, false, 0, 7000, true, 5000) == zizhan_lid::Action::PressWake);
+  assert(zizhan_lid::decide(true, true, 2, 9000, false, 0) == zizhan_lid::Action::SkipBusy);
+  /* Cooldown within 1500 ms */
+  assert(zizhan_lid::decide(true, true, 1, 6000, true, 5000) == zizhan_lid::Action::SkipCooldown);
+  /* Clock step-back must NEVER underflow uint64_t and bypass cooldown */
+  assert(zizhan_lid::decide(true, true, 1, 4000, true, 5000) == zizhan_lid::Action::SkipCooldown);
+  assert(zizhan_lid::decide(true, false, 0, 0, true, UINT64_MAX - 10ULL) == zizhan_lid::Action::SkipCooldown);
+
+  /* Outer 1:1 pill bar corner safe margins (curved edge accidental-touch rejection) */
+  assert(zizhan_outer_touch::full_layout_valid());
+  assert(zizhan_outer_touch::full_pill_at(0u) == zizhan_outer_touch::BarAction::None);
+  assert(zizhan_outer_touch::full_pill_at(31u) == zizhan_outer_touch::BarAction::None);
+  assert(zizhan_outer_touch::full_pill_at(1079u) == zizhan_outer_touch::BarAction::None);
+  assert(zizhan_outer_touch::full_pill_at(1045u) == zizhan_outer_touch::BarAction::None);
+  assert(zizhan_outer_touch::full_pill_at(100u) == zizhan_outer_touch::BarAction::VolDown);
+  assert(zizhan_outer_touch::full_pill_at(300u) == zizhan_outer_touch::BarAction::Home);
+  assert(zizhan_outer_touch::full_pill_at(540u) == zizhan_outer_touch::BarAction::ZoomToggle);
+}
+
+static void test_du207_vrr_cadence_and_wrap(void) {
+  assert(ZIZHAN_VRR_DEFAULT_ENABLED == 0U);
+  /* 24 / 30 / 60 fps video cadences vs 120 fps animation */
+  assert(zizhan_vrr_classify_cadence(41667ULL) == ZIZHAN_VRR_CADENCE_VIDEO_24);
+  assert(zizhan_vrr_classify_cadence(33333ULL) == ZIZHAN_VRR_CADENCE_VIDEO_30);
+  assert(zizhan_vrr_classify_cadence(16667ULL) == ZIZHAN_VRR_CADENCE_VIDEO_60);
+  assert(zizhan_vrr_classify_cadence(8333ULL) == ZIZHAN_VRR_CADENCE_HIGH_120);
+  assert(zizhan_vrr_classify_cadence(11111ULL) == ZIZHAN_VRR_CADENCE_HIGH_120);
+  assert(zizhan_vrr_classify_cadence(700000ULL) == ZIZHAN_VRR_CADENCE_STATIC);
+
+  /* Hold 60 Hz only after >=4 steady video frames AND no recent touch */
+  assert(zizhan_vrr_should_hold_60hz_video(41667ULL, 3U, 0) == 0);
+  assert(zizhan_vrr_should_hold_60hz_video(41667ULL, 4U, 0) == 1);
+  assert(zizhan_vrr_should_hold_60hz_video(33333ULL, 5U, 0) == 1);
+  assert(zizhan_vrr_should_hold_60hz_video(16667ULL, 6U, 0) == 1);
+  assert(zizhan_vrr_should_hold_60hz_video(16667ULL, 6U, 1) == 0);
+  assert(zizhan_vrr_should_hold_60hz_video(8333ULL, 10U, 0) == 0);
+
+  /* Saturating u64 sleep timer near UINT64_MAX must never overflow */
+  ZizhanVrrState st;
+  zizhan_vrr_init(&st, 1U, 120U, UINT64_MAX - 50000ULL, 1U);
+  const uint32_t ms = zizhan_vrr_next_sleep_ms(&st, UINT64_MAX - 10000ULL, 1, 0);
+  assert(ms >= 20U && ms <= 600U);
+
+  /* Cover redirect immediately suppresses inner-panel VRR switching */
+  assert(zizhan_vrr_decide(&st, UINT64_MAX, 2U, 1, 1, 0) == ZIZHAN_VRR_ACT_NONE);
+}
+
+static void test_du208_als_hysteresis_and_low_ramp(void) {
+  zizhan_slpi_sensors::AutoBrightness ab;
+  uint32_t out = 0;
+  /* Seed at dark room 2 lux -> DBV 120 */
+  assert(zizhan_slpi_sensors::step_autobright(ab, 2000, 400, 10000, &out));
+  assert(out == 120u);
+
+  /* Small ambient flicker (<25% lux shift) must not trigger update */
+  assert(!zizhan_slpi_sensors::step_autobright(ab, 2300, 120, 15000, &out));
+
+  /* Large lux jump starts 2500 ms candidate debounce */
+  assert(!zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 20000, &out));
+  /* Clock step-back must NOT underflow and prematurely commit */
+  assert(!zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 19000, &out));
+  /* Still within 2500 ms debounce */
+  assert(!zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 22499, &out));
+  /* Commits cleanly at >= 2500 ms */
+  assert(zizhan_slpi_sensors::step_autobright(ab, 200000, 120, 22500, &out));
+  assert(out == 700u);
+
+  /* Low-brightness 1%..15% (DBV 56..310) monotonic smooth ramp limiter */
+  uint32_t cur = 56u;
+  int steps = 0;
+  while (cur < 300u && steps < 32) {
+    const uint32_t nxt = zizhan_slpi_sensors::step_low_brightness_ramp(cur, 300u);
+    assert(nxt > cur && (nxt - cur) <= 24u);
+    cur = nxt;
+    ++steps;
+  }
+  assert(cur == 300u && steps > 4);
+  /* Downward ramp back into dark room DBV 56 */
+  steps = 0;
+  while (cur > 56u && steps < 32) {
+    const uint32_t nxt = zizhan_slpi_sensors::step_low_brightness_ramp(cur, 56u);
+    assert(nxt < cur && (cur - nxt) <= 24u);
+    cur = nxt;
+    ++steps;
+  }
+  assert(cur == 56u);
+  /* Clamping extremes */
+  assert(zizhan_slpi_sensors::step_low_brightness_ramp(0u, 0u) == 4u);
+  assert(zizhan_slpi_sensors::step_low_brightness_ramp(3000u, 3000u) == 2047u);
+}
+
+static void test_du209_outer_window_geometry_guards(void) {
+  ZizhanOuterRect out = {0.0, 0.0, 0.0, 0.0};
+  const ZizhanOuterRect inner = {0.0, 0.0, 1080.0, 958.0};
+  const ZizhanOuterRect full = {0.0, 0.0, 1080.0, 958.0};
+
+  /* Zero-size and NaN/Inf bounds/frames must be safely ignored */
+  assert(zizhan_outer_fit_compute(1, 0, {0.0, 0.0, 0.0, 0.0}, full, &out) == ZIZHAN_OUTER_FIT_NOOP);
+  assert(zizhan_outer_fit_compute(1, 0, inner, {0.0, 0.0, 0.0, 958.0}, &out) == ZIZHAN_OUTER_FIT_NOOP);
+  assert(zizhan_outer_fit_compute(1, 0, {0.0, 0.0, NAN, 958.0}, full, &out) == ZIZHAN_OUTER_FIT_NOOP);
+  assert(zizhan_outer_fit_compute(1, 0, inner, {0.0, 0.0, INFINITY, 958.0}, &out) == ZIZHAN_OUTER_FIT_NOOP);
+
+  /* Stage Manager / Split View / Slide Over floating windows must NEVER be clobbered */
+  const ZizhanOuterRect splitLeft = {0.0, 0.0, 535.0, 958.0};
+  const ZizhanOuterRect stageFloat = {120.0, 80.0, 720.0, 680.0};
+  assert(zizhan_outer_fit_compute(1, 0, inner, splitLeft, &out) == ZIZHAN_OUTER_FIT_NOOP);
+  assert(zizhan_outer_fit_compute(1, 0, inner, stageFloat, &out) == ZIZHAN_OUTER_FIT_NOOP);
+
+  /* Native tall outer panel (1080x2520) needs no cropping */
+  const ZizhanOuterRect tallOuter = {0.0, 0.0, 1080.0, 2520.0};
+  assert(zizhan_outer_fit_compute(1, 0, tallOuter, tallOuter, &out) == ZIZHAN_OUTER_FIT_NOOP);
+
+  /* Inner fullscreen window fits centered 540x958 strip, idempotent once applied */
+  assert(zizhan_outer_fit_compute(1, 0, inner, full, &out) == ZIZHAN_OUTER_FIT_APPLY);
+  assert(fabs(out.x - 270.0) < 0.1 && fabs(out.w - 540.0) < 0.1 && fabs(out.h - 958.0) < 0.1);
+  assert(zizhan_outer_fit_compute(1, 1, inner, out, &out) == ZIZHAN_OUTER_FIT_NOOP);
+
+  /* Unfold restores fullscreen; invalid screen bounds fall back to safe 1080x958 */
+  assert(zizhan_outer_fit_compute(0, 1, inner, {270.0, 0.0, 540.0, 958.0}, &out) == ZIZHAN_OUTER_FIT_RESTORE);
+  assert(fabs(out.w - 1080.0) < 0.1 && fabs(out.h - 958.0) < 0.1);
+  assert(zizhan_outer_fit_compute(0, 1, {0.0, 0.0, 0.0, 0.0}, {270.0, 0.0, 540.0, 958.0}, &out) == ZIZHAN_OUTER_FIT_RESTORE);
+  assert(fabs(out.w - 1080.0) < 0.1 && fabs(out.h - 958.0) < 0.1);
+}
+
+int main(void) {
+  test_du206_lid_and_outer_edge();
+  test_du207_vrr_cadence_and_wrap();
+  test_du208_als_hysteresis_and_low_ramp();
+  test_du209_outer_window_geometry_guards();
+  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards)");
+  return 0;
+}

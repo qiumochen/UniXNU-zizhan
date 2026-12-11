@@ -109,6 +109,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": False,
     },
     {
+        "id": "combo-bc",
+        "title": "Merged Wave B + Wave C in ONE Silent Boot (DU-254: cuts ABL transitions 2-4x)",
+        "items": ["DU-121", "DU-143", "DU-144", "DU-145", "DU-146", "DU-147", "DU-148", "DU-149", "DU-152", "DU-153", "DU-154", "DU-170", "DU-171", "DU-172", "DU-174", "DU-231", "DU-232"],
+        "estimated_min": 14,
+        "needs_special_image": False,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

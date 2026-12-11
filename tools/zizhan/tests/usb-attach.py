@@ -246,6 +246,29 @@ def run_tiered_lan_recovery():
         assert wedged["kicks"] == 2
         assert wedged["needs_physical_replug"] is True
         assert wedged["recommended_cooldown_s"] == 1080
+        assert wedged["dt_to_fastboot_s"] is None
+
+        # DU-252: dt_to_fastboot_s calculation & --pre-reset-dwc3 opt-in path
+        fast_ok = mod.build_recovery_summary(
+            [{"seconds": 9.0, "phase": "reboot_dispatched"}, {"seconds": 16.3, "phase": "usb", "fastboot_objects": 1}],
+            "READY", True, True,
+        )
+        assert fast_ok["dt_to_fastboot_s"] == 7.3
+
+        lan_log.unlink()
+        plist.write_bytes(plistlib.dumps([]))
+        before_pre = set((root / "logs").glob("usb-attach-*.json"))
+        res3 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--pre-reset-dwc3", "--initial-wait", "2",
+             "--timeout", "15", "--settle", "1", "--max-kicks", "1", "--kick-interval", "1"],
+            env=dict(base_env, ADB_PRESENT="1", ZIZHAN_PRE_RESET_SETTLE_S="0.2"),
+            capture_output=True, text=True, timeout=25,
+        )
+        assert res3.returncode == 0, res3.stdout + res3.stderr
+        actions3 = lan_log.read_text().splitlines()
+        assert actions3 == ["usb-reset", "reboot-bootloader"], actions3
+        ev3 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_pre)[0].read_text())
+        assert any(e.get("phase") == "lan_pre_reset_dwc3" and e.get("ok") is True for e in ev3["events"])
 
 
 def main():

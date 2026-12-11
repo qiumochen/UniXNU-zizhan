@@ -1,0 +1,60 @@
+# 后置 USB-A Fastboot 偶发未枚举（`NO_FASTBOOT`）35 轮取证与无侵入式缓解报告
+
+日期：2026-12-11（UTC+8）  
+来源：2026-12-10 22:33 至 2026-12-11 09:13 连续 35 轮真实 `usb-attach-*.json` 日志与 `usbkick.sh`/`boot.sh`/`cycle.sh` 源码审计  
+时效：适用于 Apple Silicon 宿主机后置 USB-A（`05ac:8009` USB2 + `05ac:800a` USB3 伴侣集线器）连接 SM8475（`zizhan`）ABL Fastboot（`18d1:d00d`）
+
+> **一句话结论**：35 轮连续实测中 **25/35（71.4%）** 在 `kicks=0`、`7.3–14.6 s` 内一次枚举成功；10 轮 `NO_FASTBOOT` 失败均**并非**由 `cycle.sh`/`ramoops-dump.img` 触发（`04:33–09:10` 全程走 `boot.sh` + `/api/reboot?target=android` 暖复位），且 `usbkick.sh` 端口电源循环在伴侣集线器共享 VBUS 上恢复率为 **0/20（0.0%）**；可通过「合并多波次单次启动（`combo-bc`）+ 可选 Android 侧 `dwc3` 软解绑预热（`--pre-reset-dwc3`）+ 45 s 被动等待窗 + 0 对象限 1 次 kick」无侵入式显著降低复现概率。
+
+---
+
+## 一、35 轮实测时间线与定量统计
+
+对 2026-12-10 22:33 至 2026-12-11 09:13 的 35 份连续 `usb-attach-*.json` 统计结果如下：
+
+| 指标 | 实测值 | 说明 |
+| --- | ---: | --- |
+| 总尝试轮次 | `35` | 覆盖多轮无人值守实机闭环与物理重插前后 |
+| 成功轮次（`PASS READY`） | **`25 / 35`（71.4%）** | 全部 25 次成功均为 **`kicks=0`**（无需端口循环） |
+| 成功耗时 `dt_fb`（`reboot_dispatched` → 首个 `fb=1`） | P50 **`7.3 s`** / P90 `12.5 s` / max `14.6 s` | `21/25` 为 `7.3 s`，`4/25` 出现退避至 `9.4–14.6 s` |
+| 失败轮次（`FAIL NO_FASTBOOT`） | `10 / 35`（28.6%） | 全部全程观测到 `0` 个 `18d1:d00d` USB 对象 |
+| `usbkick.sh kick` 实际恢复率 | **`0 / 20`（0.0%）** | 10 轮失败 × 2 次 `uhubctl -a cycle -d 3` 无一恢复 |
+| 无物理拔插自恢复次数 | **`3` 次** | `01:43→02:00`、`02:07→02:23`、`03:04→03:20` 在 ABL 约 17 分钟自动回落 Android 后直接恢复 |
+
+### 典型簇状对照（排除 `cycle.sh` / `ramoops-dump.img` 误判）
+
+1. **连续稳定段**：
+   - `22:33`..`01:00`：**13/13 连续 PASS**（全部 `dt_fb = 7.3 s`）；
+   - `03:20`..`05:19`：**7/7 连续 PASS**（无物理拔插自恢复后连续成功 7 轮，`dt_fb = 7.3–14.6 s`）。
+2. **首次 `NO_FASTBOOT` 触发窗口**：
+   - `01:38 PASS (9.4 s)` → 5 分钟后 `01:43 FAIL`；
+   - `05:19 PASS (7.3 s)` → 6 分钟后 `05:25 FAIL` → `05:46 FAIL` → `06:05 FAIL`；
+   - `08:38 PASS (7.3 s)`（`fastboot reboot`）→ `08:45 PASS (9.4 s)`（Wave A `/api/reboot?target=android`）→ 7 分钟后 `08:52 FAIL` → 18 分钟回落 Android 仅 `uptime_s=32 s` 立即重试 `09:10 FAIL`。
+3. **关键排错结论**：
+   - `04:33`..`09:10` 全部使用 `boot.sh` + iOS 调试桥 `POST /api/reboot?target=android`（`PongBootReset.h` `resetNow()` 暖复位），**全程未调用 `cycle.sh` 或 `ramoops-dump.img`**，因此可直接排除 `ramoops-dump.img` 回落节奏为诱因。
+
+---
+
+## 二、硬件根因机理
+
+1. **ABL 最小 `UsbConfigDxe` 握手脆弱性**：
+   - iOS 运行期不驱动 `a600000.dwc3` 与 `pm8350b` Type-C DRP；暖复位回 Android 时 Linux `dwc3-qcom` + `phy-qcom-qusb2` 会执行完整软件复位（`DCTL.CSFTRST`），因此 Android ADB（`18d1:4ee7`）在所有失败簇中均 **100% 正常枚举**。
+   - 但当 Android 仅短暂驻留（或连续紧邻暖复位）随即执行 `adb reboot bootloader` 时，SM8475 ABL 精简 `UsbConfigDxe`（`18d1:d00d`）与宿主机 `AppleUSB20HubPort` 偶发 HS chirp 握手失败（`Port 1: 0100 power`，`CONNECTION=0`）。
+2. **为什么 `usbkick.sh` 恢复率为 `0/20`**：
+   - Apple Silicon 后置 USB-A 端口由一对伴侣集线器共享物理电源：`05ac:8009`（USB2 `Port 1: 0100 power`）与 `05ac:800a`（USB3 `Port 1: 02a0 power 5gbps Rx.Detect`）。
+   - `uhubctl -l <usb2-hub> -p 1 -a cycle -d 3` 虽然能切换逻辑端口状态，但在该伴侣集线器组合上不会将手机侧 5 V VBUS 物理断电到 `pm8350b` Type-C detach 阈值以下，因此 ABL 看不到热插拔事件，自然不会重新拉高 D+ 发起枚举。
+3. **为什么紧邻失败后的连发更容易形成连败簇**：
+   - 失败后连续执行 2 次无效 `usbkick` 会把每次尝试拉长至 150 s，且 ABL 17 分钟超时自动回 Android 后（如 `uptime_s=32 s`）若不让 `dwc3` / `AppleUSB20HubPort` 冷静解绑即刻再发 `adb reboot bootloader`，往往继续命中 `NO_FASTBOOT`（`02:28→02:46→03:04`、`05:25→05:46→06:05`、`08:52→09:10`）。
+
+---
+
+## 三、四项无侵入式缓解方案（主机已落地 + 单测覆盖）
+
+1. **合并实机波次、压降 ABL 切换次数 3–4×（`DU-254`）**：
+   - 在 `tools/zizhan/mac/daily-use-regression.py --mode waves` 新增 `combo-bc` 合并波次，单次 100% 静音引导内顺序完成 Wave B（日用交互/相册/Safari/Files/中文 5 App）与 Wave C（Batch 8/9/10 纯原生安装 + 50 MiB 下载）后再统一回落 Android，大幅减少 `adb reboot bootloader` 次数。
+2. **可选进 Bootloader 前 Android 侧 `dwc3` 软解绑（`DU-252`）**：
+   - 在 `tools/zizhan/mac/usb-attach.py` 新增默认关闭的 `--pre-reset-dwc3`（或环境变量 `ZIZHAN_PRE_USB_RESET=1`），在 `adb reboot bootloader` 前先经局域网 `lan-rescue.py usb-reset` 对 `a600000.dwc3` 执行一次干净的 `UDC` 解绑→重绑并冷静等待，降低残留 D+/D- 状态带入 ABL 的概率。
+3. **延长被动等待窗 & 限制 0 对象无效 kick（`DU-252`）**：
+   - 将 `usb-attach.py` 默认被动等待窗 `--initial-wait` 由 `35 s` 扩至 `45 s`（充分覆盖实测 `14.6 s` 长尾重连）；新增可选 `--zero-fb-max-kicks` 并在证据 JSON 的 `recovery_summary` 中输出精确 `dt_to_fastboot_s`、`needs_physical_replug` 与 `recommended_cooldown_s`。
+4. **严格熔断与伴侣集线器安全校验（`DU-238` / `DU-253`）**：
+   - 连续 2 次 `NO_FASTBOOT`（0 fastboot 对象）立即停手，等待 ABL 约 17–20 分钟自动回落 Android 后核验电量/温度，并由操作者做一次 3–5 秒物理拔插后置 USB-A 彻底清零 `AppleUSB20HubPort` 与 `pm8350b` VBUS 状态；同时以纯主机夹具单测 `tools/zizhan/tests/usbkick-companion.py` 固化伴侣集线器异物占用保护。

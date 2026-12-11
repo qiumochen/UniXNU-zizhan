@@ -48,6 +48,7 @@ def main():
         "zizhan-ipa-compat.py",
         "static-audit-shorten.py",
         "mac-tooling-resilience.py",
+        "usbkick-companion.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

@@ -14,7 +14,8 @@ import time
 
 class Attach:
     def __init__(self, root, timeout=150, settle=3, max_kicks=2, kick_interval=50,
-                 initial_wait=35, clock=time.monotonic, pause=time.sleep):
+                 initial_wait=45, clock=time.monotonic, pause=time.sleep,
+                 pre_reset_dwc3=False, zero_fb_max_kicks=0):
         self.root = Path(root)
         self.clock, self.pause = clock, pause
         self.started = clock()
@@ -23,6 +24,8 @@ class Attach:
         self.max_kicks = max_kicks
         self.kick_interval = kick_interval
         self.initial_wait = initial_wait
+        self.pre_reset_dwc3 = bool(pre_reset_dwc3)
+        self.zero_fb_max_kicks = int(zero_fb_max_kicks)
         self.serial = os.environ.get("ANDROID_SERIAL")
         self.events = []
         self.previous = None
@@ -183,6 +186,15 @@ class Attach:
             result = self.command(["bash", str(self.root / "usbkick.sh"), "remember"], 10)
             port_recorded = result is not None and result.returncode == 0
             self.event("recovery_port", recorded=port_recorded)
+            if self.pre_reset_dwc3:
+                rescue = self.lan_rescue_cmd()
+                if rescue is not None:
+                    ur = self.command(rescue + ["usb-reset"], 10)
+                    ur_ok = ur is not None and ur.returncode == 0
+                    self.event("lan_pre_reset_dwc3", ok=ur_ok)
+                    if ur_ok:
+                        settle_s = float(os.environ.get("ZIZHAN_PRE_RESET_SETTLE_S", "6"))
+                        self.pause(max(0.0, min(settle_s, max(0.0, self.deadline - self.clock()))))
             result = self.command(adb + ["-s", self.serial, "reboot", "bootloader"], 30)
             if result is None or result.returncode:
                 rescue = self.lan_rescue_cmd()
@@ -196,8 +208,12 @@ class Attach:
                     return False
         else:
             # Check if a recovery port was already recorded earlier; remember is best-effort.
-            port_file = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan")) / "work" / "usb-port"
-            port_recorded = port_file.is_file() or (self.root / "usbkick.sh").is_file()
+            src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+            port_recorded = (
+                (src_root / "logs" / "phone-port.txt").is_file()
+                or (src_root / "work" / "usb-port").is_file()
+                or (self.root / "usbkick.sh").is_file()
+            )
 
         self.previous = None
         self.event("reboot_dispatched", via="lan" if used_lan_reboot else "adb")
@@ -208,7 +224,11 @@ class Attach:
         if not port_recorded:
             self.reason = "NO_RECORDED_RECOVERY_PORT"
             return False
-        for attempt in range(1, self.max_kicks + 1):
+        seen_any_fb = any((e.get("fastboot_objects") or 0) > 0 for e in self.events if e.get("phase") == "usb")
+        eff_kicks = self.max_kicks
+        if not seen_any_fb and self.zero_fb_max_kicks > 0:
+            eff_kicks = min(eff_kicks, self.zero_fb_max_kicks)
+        for attempt in range(1, eff_kicks + 1):
             if self.clock() >= self.deadline:
                 break
             self.event("recovery_begin", attempt=attempt)
@@ -218,7 +238,7 @@ class Attach:
                 return False
             self.previous = None
             window = (max(0, self.deadline - self.clock())
-                      if attempt == self.max_kicks
+                      if attempt == eff_kicks
                       else min(self.kick_interval, max(0, self.deadline - self.clock())))
             if self.wait_ready(window):
                 return True
@@ -242,9 +262,15 @@ def classify_no_fastboot_hint(events, reason, entered):
 
 
 def build_recovery_summary(events, reason, entered, passed):
-    """Build structured recovery metadata & cooldown recommendation (DU-238)."""
+    """Build structured recovery metadata & cooldown recommendation (DU-238 / DU-252)."""
     kicks = sum(1 for e in events if e.get("phase") == "recovery_begin")
     seen_fb = any((e.get("fastboot_objects") or 0) > 0 for e in events if e.get("phase") == "usb")
+    t_reb = next((e.get("seconds") for e in events if e.get("phase") == "reboot_dispatched"), None)
+    t_fb1 = next(
+        (e.get("seconds") for e in events if e.get("phase") == "usb" and (e.get("fastboot_objects") or 0) > 0),
+        None,
+    )
+    dt_fb = round(float(t_fb1) - float(t_reb), 3) if (t_reb is not None and t_fb1 is not None and t_fb1 >= t_reb) else None
     lan_phases = [
         e.get("phase")
         for e in events
@@ -254,6 +280,7 @@ def build_recovery_summary(events, reason, entered, passed):
     return {
         "kicks": kicks,
         "seen_fastboot_objects": seen_fb,
+        "dt_to_fastboot_s": dt_fb,
         "lan_actions": lan_phases,
         "needs_physical_replug": wedged,
         "recommended_cooldown_s": 1080 if wedged else 15,
@@ -267,18 +294,25 @@ def main():
     parser.add_argument("--settle", type=float, default=3)
     parser.add_argument("--max-kicks", type=int, default=2)
     parser.add_argument("--kick-interval", type=float, default=50)
-    parser.add_argument("--initial-wait", type=float, default=35)
+    parser.add_argument("--initial-wait", type=float, default=45)
+    parser.add_argument("--pre-reset-dwc3", action="store_true",
+                        default=os.environ.get("ZIZHAN_PRE_USB_RESET", "0") == "1",
+                        help="opt-in: detach/rebind Android dwc3 over LAN before adb reboot bootloader (DU-252)")
+    parser.add_argument("--zero-fb-max-kicks", type=int, default=0,
+                        help="optional cap on kicks when 0 fastboot USB objects were seen (0 = use --max-kicks)")
     args = parser.parse_args()
     if (not 10 <= args.timeout <= 240 or not 1 <= args.settle <= 10
             or not 0 <= args.max_kicks <= 3 or not 1 <= args.kick_interval <= 90
-            or not 1 <= args.initial_wait <= 60):
-        parser.error("timeout 10..240, settle 1..10, max-kicks 0..3, kick-interval 1..90, initial-wait 1..60")
+            or not 1 <= args.initial_wait <= 60 or not 0 <= args.zero_fb_max_kicks <= 3):
+        parser.error("timeout 10..240, settle 1..10, max-kicks 0..3, kick-interval 1..90, initial-wait 1..60, zero-fb-max-kicks 0..3")
     work = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
     logs = work / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix="usb-attach-", suffix=".json", dir=logs)
     attach = Attach(Path(__file__).resolve().parent, args.timeout, args.settle,
-                    args.max_kicks, args.kick_interval, args.initial_wait)
+                    args.max_kicks, args.kick_interval, args.initial_wait,
+                    pre_reset_dwc3=args.pre_reset_dwc3,
+                    zero_fb_max_kicks=args.zero_fb_max_kicks)
     passed = False
     try:
         passed = attach.enter() if args.enter else attach.wait_ready(args.timeout)

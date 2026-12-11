@@ -197,6 +197,17 @@ class DailyUseRegressionTests(unittest.TestCase):
             self.assertIn("Zizhan 分波实机验收报告 (PASS)", md)
             self.assertIn("wave-a", md)
 
+            # DU-254: combo-bc merged wave reduces ABL transitions in a single silent boot
+            res_combo = subprocess.run(
+                [sys.executable, str(SCRIPT), "--mode", "waves", "--wave", "combo-bc", "--image", str(simg), "--dry-run", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            dc = json.loads(res_combo.stdout)
+            self.assertEqual(dc["wave_plan"]["wave_count"], 1)
+            self.assertEqual(dc["wave_plan"]["waves"][0]["id"], "combo-bc")
+            self.assertIn("DU-172", dc["wave_plan"]["waves"][0]["items"])
+            self.assertIn("DU-121", dc["wave_plan"]["waves"][0]["items"])
+
 
 if __name__ == "__main__":
     unittest.main()

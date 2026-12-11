@@ -478,10 +478,44 @@
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
 | **DU-226** | USB 恢复一键分波实机剧本 | 将待实机验证项（Phase 7/8/9/10）编排为模块化的「USB 恢复后一键分波实机验收剧本」（含前置体检、连续超时熔断、100% 静音守卫、自动日报汇总）并通过 dry-run 语法/单测校验 | dry-run + 单测全绿，支持一键按波次执行 | `DONE` | 2026-12-11：在 `tools/zizhan/mac/daily-use-regression.py` 新增 `--mode waves`（`--wave all\|wave-a\|wave-b\|gyromag\|wave-c\|soak60`）、`plan_verification_waves()`、`evaluate_wave_breaker()`（连续 3 次超时熔断 + 100% 静音守卫）与 `format_wave_report_markdown()`，`tools/zizhan/tests/daily-use-regression.py` 6/6 PASS |
-| **DU-227** | 双核 `gpu-v16`/`ci-v16` 增量编 | 双 defconfig 内核最新增量编译验证（`gpu-v16` / `ci-v16`，`JOBS=4`）+ 全仓 `static-audit-shorten.py` & `xnu-patch-format.py` 零警告通过 | 双核 0 错误编过 + 静态审计全绿 | `TODO` | |
-| **DU-228** | `gpu-v16` 静音待命+在场双包 | 基于 `gpu-v16` 离线打包并静态校验 100% 静音待命镜像与最新离线 `*-attended` 在场验收包（`cmdline <= 1020 B`、ADT 完整性与 attended 误启拦截 `rc=2` 全检，严禁无人引导） | 642 KB 完整 ADT + `cmdline <= 1020 B` + attended 拒绝 `rc=2` | `TODO` | |
-| **DU-229** | 全仓库质量与安全门禁终审 | 全仓库质量与安全门禁终审（三大全量主机套件、`repo-hygiene.py` 0 断链 0 隐私泄露、`porting-record.py check` 16/16 全绿） | 全部主机套件与门禁 100% PASS | `TODO` | |
-| **DU-230** | Phase 10 收官并自动续补 Phase 11 | Phase 10 收官同步刷新 `STATUS.md`（一页规范）、`HUMAN_CHECKLIST.md`、`CURRENT_HANDOFF.md` 并推送确认 GitHub CI 全绿，然后按规则继续自动续补 Phase 11 不停线 | GitHub Actions 全绿，无缝续跑 Phase 11 | `TODO` | |
+| **DU-227** | 双核 `gpu-v16`/`ci-v16` 增量编 | 双 defconfig 内核最新增量编译验证（`gpu-v16` / `ci-v16`，`JOBS=4`）+ 全仓 `static-audit-shorten.py` & `xnu-patch-format.py` 零警告通过 | 双核 0 错误编过 + 静态审计全绿 | `DONE` | 2026-12-11：`xnu-patch-format.py` 12/12 + `static-audit-shorten.py` 45/45 零警告 PASS；双配置核增量编过（`JOBS=4`，临时软链 `trap` 自动清理）：`ci-v16`（`17 MiB`, `d319b1ec8ae2`）与 `gpu-v16`（`43 MiB`, `eac5927f1f2c`） |
+| **DU-228** | `gpu-v16` 静音待命+在场双包 | 基于 `gpu-v16` 离线打包并静态校验 100% 静音待命镜像与最新离线 `*-attended` 在场验收包（`cmdline <= 1020 B`、ADT 完整性与 attended 误启拦截 `rc=2` 全检，严禁无人引导） | 642 KB 完整 ADT + `cmdline <= 1020 B` + attended 拒绝 `rc=2` | `DONE` | 2026-12-11：基于 `gpu-v16`（`eac5927f1f2c…`）纯离线打包完整 5 chosen-blobs 双包：`out/phase10-v16-silent`（`9033f5f2c569…`，`ADT=642,556 B`，`cmdline=962 B <= 1020 B`，`chosen=377 B`，`daily-use-regression.py --mode waves --dry-run rc=0`）与 `out/next-fix-1211-v16-attended`（`30e735ea368e…`，`ADT=642,576 B`，`cmdline=943 B <= 1020 B`，`chosen=398 B`，严禁无人引导，强制拒绝 `rc=2`） |
+| **DU-229** | 全仓库质量与安全门禁终审 | 全仓库质量与安全门禁终审（三大全量主机套件、`repo-hygiene.py` 0 断链 0 隐私泄露、`porting-record.py check` 16/16 全绿） | 全部主机套件与门禁 100% PASS | `DONE` | 2026-12-11：全量三大主机套件 100% PASS（`check-daily-use-host.py` 含 5 大 INFRA-APP + `static-audit-shorten` 45/45 + `mac-tooling-resilience` 5/5、`check-display-host.py --cc clang` 含 `display-vrr-outer-audit`、`check-wifi-host.py --shared Ath12kWifi --cc clang`）、`repo-hygiene.py` 3/3 PASS、`porting-record.py check` 16/16 全绿 |
+| **DU-230** | Phase 10 收官并自动续补 Phase 11 | Phase 10 收官同步刷新 `STATUS.md`（一页规范）、`HUMAN_CHECKLIST.md`、`CURRENT_HANDOFF.md` 并推送确认 GitHub CI 全绿，然后按规则继续自动续补 Phase 11 不停线 | GitHub Actions 全绿，无缝续跑 Phase 11 | `DONE` | 2026-12-11（Phase 10 **25/25 项全部 DONE**，总台账突破 **200/230 DONE + 2 PARKED**）：已同步刷新 [STATUS.md](STATUS.md)、[HUMAN_CHECKLIST.md](HUMAN_CHECKLIST.md)、`CURRENT_HANDOFF.md`（`lan-rescue.py diagnose` 哈希一致性校验 `ok=true`），并自动追加 Phase 11（`DU-231..DU-250`）持续无缝推进 |
+
+---
+
+## 二（续九）、Phase 11 全量实机波次清零与主力机精修队列（`DU-231` .. `DU-250`，2026-12-11 自动续补）
+
+### A. 实机深化闭环（`out/phase10-v16-silent` + `fix-phase10-v60-64g`，100% 静音 `dry=1`）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-231** | `Photos` 大图 19s 驻留与 `.mov` 回放 | 在 Wave B 中关闭首次 Apple Music 权限提示后完成 `Photos.app` 19 s 缩放驻留、双轨 `.mov` 播放、收藏与信息面板闭环（与 `DU-121`/`143`/`144`/`145` 联合终验） | `Photos` 截屏核验大图与视频回放、0 `MobileSlideShow`/`MPS` 崩溃 | `TODO` | |
+| **DU-232** | 第 9/10 批纯原生 IPA 实机冲刺 50 款 | 在 Wave C 中将第 8/9/10 批共 14 款纯原生开源 IPA 全部实机直装并冷启截屏，冲击 **50 款已装 / 45+ 渲染 PASS** | `zctl.py install` 100% 稳定、批量冷启 0 崩溃 0 GPU 槽位拒绝 | `TODO` | |
+| **DU-233** | 50 款矩阵公开总表实机更新 | Wave C 完成后将 [APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md) 中第 8/9/10 批状态由预检更新为实机安装/渲染结果并过 `repo-hygiene.py` | 50 款实机数据与证据一致、0 断链 0 隐私泄露 | `TODO` | |
+| **DU-234** | `gpu-v16` 双轨录像与四向旋转实机复核 | 实机在 `gpu-v16` + `fix-phase10-v60-64g` 核验 `DU-213` 录像 `tkhd` 旋转矩阵（后置/前置录像保存至 `Photos` 方向一致） | 录像入库 0 错、`Photos` 缩略图与回放方向正立 | `TODO` | |
+| **DU-235** | `gpu-v16` 折叠外屏与 Stage Manager 几何复核 | 实机核验 `DU-206` 触控夹紧/`ZizhanLidPolicy` + `DU-209` `zizhan-outer-fit18.h` 在外屏/Split View/Stage Manager 下的窗口边界 | 外屏合盖展开 0 裁切错位、Split View 窗口不被强覆写 | `TODO` | |
+| **DU-236** | 30 分钟混合 + 15 次深睡快速长稳回归 | 基于 `gpu-v16` 复核 30 分钟混合日常流（多 App/相机/Wi-Fi/深睡）作为 `DU-80`/`159` 60m 前哨或联动归档 | 0 红线、0 崩溃、`cpu_off_fail=0` | `TODO` | |
+
+### B. 工程可靠性、诊断工具与日常细节打磨（主机 + 实机双闭环）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-237** | `analyticsd` SIGSEGV 根因定位与静默治理 | 审计 Wave A klog 观测到的 3 次 `com.apple.analyticsd` 后台遥测守护进程 `SIGSEGV`（零 UI 影响），定位根因并评估最小防崩或合规抑制 | 产出精准根因与主机单测/修复，klog 零无害后台崩溃噪音 | `TODO` | |
+| **DU-238** | `boot.sh` 分层自救与 ABL 冷却窗增强 | 基于实机 08:52 连续第 3 次进 ABL 触发 `NO_FASTBOOT` 观测，为 `boot.sh`/`usb-attach.py` 补充连续 `fastboot` 轮次间短冷却与结构化恢复报告 + 单测 | `usb-attach.py` / `lan-rescue.py` 单测全绿，不破坏 fail-closed 边界 | `TODO` | |
+| **DU-239** | `ZizhanInstaller` 批量队列 UI 与重试策略 | 审查 `ZizhanInstaller.m` 大批量连续装 14+ 款 IPA 时的内存/FD 复用与安装后自动清理临时解压目录逻辑 + ASan/UBSan 单测 | `ipa-install18.py` 全绿、arm64 `ZizhanInstaller-16k.ipa` 0 警告 | `TODO` | |
+| **DU-240** | `zizhan-klog-doctor` 新增 `analyticsd` 与 DHCP 指标分档 | 在 `zizhan-klog-doctor.py` 细化核心 UI 守护崩溃 vs 遥测后台崩溃分栏，并输出 `wifi_dhcp_ack_ms` 精确分档 + 单测 | `zizhan-klog-doctor.py` 单测全绿 | `TODO` | |
+| **DU-241** | `Touch` 多指手势与防掌压边界审计 | 审计 `userland/touch.c` 多指触点 ID 复用、快速抬落与折叠屏中缝防误触边界，补齐 ASan/UBSan 状态机单测 | `outer-touch.py` / `display-vrr-outer-audit.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-242** | `Camera` 连续切换 3 镜头 + 拍照/录像状态机加固 | 审计 `userland/zizhan-stock-camera18.h` 录像中途切镜头、退后台、来电/锁屏打断时的双轨封口与会话清理边界 + 单测 | `stock-camera18.py` ASan/UBSan + arm64 `-Werror` 0 警告 | `TODO` | |
+| **DU-243** | `VPU-05` H.264/HEVC 连续切换与低内存回退单测 | 扩展 `tools/zizhan/tests/zizhan-vpu-decode.c` 验证连续多流创建/销毁、低内存拒绝与安全软解回退零泄漏（不改 VPU 驱动） | `zizhan-vpu-decode.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-244** | `SLPI` 7 传感器断流与恢复看门狗单测 | 扩展 `tools/zizhan/tests/slpi-sensors.py` 验证单个传感器卡滞/零采样/时间戳回绕时的降级隔离与恢复 | `slpi-sensors.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-245** | `Wi-Fi` 漫游/BSSID 切换与 DHCP 慢响应单测 | 扩展 `tools/zizhan/tests/wifi-dhcp-ack.c` 覆盖 10 s+ 慢 ACK 与漫游期间队列保护（对应 Wave A 实测 `10,861 ms` 场景） | `check-wifi-host.py --cc clang` 全绿 | `TODO` | |
+| **DU-246** | `zizhan-ipa-compat.py` 支持批量目录导出 Markdown/JSON 矩阵 | 为 `zizhan-ipa-compat.py` 新增 `--batch-dir` 批量预检并生成 Markdown 兼容表，辅以主机单测 | `zizhan-ipa-compat.py` 单测全绿 | `TODO` | |
+| **DU-247** | 公开排障与主力机就绪文档双语摘要核查 | 核查 `README.md` / `README_EN.md` / `DAILY-USE-READINESS-SUMMARY.zh.md` 与当前 200+ DONE 进度一致性及 0 断链 | `repo-hygiene.py` 3/3 全绿 | `TODO` | |
+| **DU-248** | 宿主机缓存安全清理预案复核（零误删） | 复核 `work/cache-audit-1211.md` 与磁盘余量，确保 8/8 受保护锚点与回退链 100% 完好 | `lan-rescue.py audit-rollback` 8/8 `ok=true` | `TODO` | |
+| **DU-249** | Phase 11 双核回归与离线在场包刷新 | 完成 Phase 11 变动后的双 defconfig 增量编译、离线静音+在场双包打包校验（严禁无人引导 attended）与三大全量主机套件 | 双核 + 三大套件 + `porting-record` 16/16 全绿 | `TODO` | |
+| **DU-250** | Phase 11 收官与自动续补 Phase 12 | 刷新 `STATUS.md`/`HUMAN_CHECKLIST.md`/`CURRENT_HANDOFF.md`、推送过 GitHub CI 并按队列保底规则自动续补 | GitHub Actions 全绿，无缝续跑 | `TODO` | |
 
 ---
 

@@ -270,6 +270,24 @@ def run_tiered_lan_recovery():
         ev3 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_pre)[0].read_text())
         assert any(e.get("phase") == "lan_pre_reset_dwc3" and e.get("ok") is True for e in ev3["events"])
 
+        # Case 4: --zero-fb-max-kicks 0 strictly executes 0 kicks when 0 fastboot objects appear (is not None fix)
+        lan_log.unlink()
+        plist.write_bytes(plistlib.dumps([]))
+        before_z0 = set((root / "logs").glob("usb-attach-*.json"))
+        # Disable LAN reboot-bootloader fake plist injection so 0 fastboot objects stay 0
+        lan_mock.write_text("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LAN_LOG\"\nexit 0\n")
+        res4 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--initial-wait", "1",
+             "--timeout", "10", "--settle", "1", "--max-kicks", "2",
+             "--zero-fb-max-kicks", "0", "--kick-interval", "1"],
+            env=dict(base_env, ADB_PRESENT="1"),
+            capture_output=True, text=True, timeout=25,
+        )
+        assert res4.returncode == 2, res4.stdout + res4.stderr
+        ev4 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_z0)[0].read_text())
+        assert ev4["reason"] == "NO_FASTBOOT"
+        assert (ev4.get("recovery_summary") or {}).get("kicks") == 0, ev4.get("recovery_summary")
+
 
 def main():
     run_case(0x4ee7, "phone\tdevice", 2)

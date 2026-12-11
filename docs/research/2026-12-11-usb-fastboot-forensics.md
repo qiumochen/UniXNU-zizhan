@@ -58,3 +58,14 @@
    - 将 `usb-attach.py` 默认被动等待窗 `--initial-wait` 由 `35 s` 扩至 `45 s`（充分覆盖实测 `14.6 s` 长尾重连）；新增可选 `--zero-fb-max-kicks` 并在证据 JSON 的 `recovery_summary` 中输出精确 `dt_to_fastboot_s`、`needs_physical_replug` 与 `recommended_cooldown_s`。
 4. **严格熔断与伴侣集线器安全校验（`DU-238` / `DU-253`）**：
    - 连续 2 次 `NO_FASTBOOT`（0 fastboot 对象）立即停手，等待 ABL 约 17–20 分钟自动回落 Android 后核验电量/温度，并由操作者做一次 3–5 秒物理拔插后置 USB-A 彻底清零 `AppleUSB20HubPort` 与 `pm8350b` VBUS 状态；同时以纯主机夹具单测 `tools/zizhan/tests/usbkick-companion.py` 固化伴侣集线器异物占用保护。
+
+---
+
+## 四、2026-12-11 10:25 CST 实机逆转验证（零物理拔插恢复 `PASS`）
+
+在 09:28 自动回落 Android 冷静停留 57 分钟（`100%`、`26.6 °C`，全程未做物理拔插）后，经监工授权执行单次有界验证 `usb-attach.py --enter --pre-reset-dwc3 --initial-wait 45`（证据 `logs/usb-attach-2t141glz.json`）：
+
+1. **实测恢复链路**：`lan-rescue usb-reset`（`lan_pre_reset_dwc3 ok=true`）软解绑/重绑 `a600000.dwc3` → 自动回退 `lan_reboot_bootloader` 进入 ABL → 45 s 被动等待后执行 **1× `usbkick`** → **3.1 s 内直接枚举 `18d1:d00d` 并返回 `product: zizhan`**（`dt_to_fastboot_s = 51.807 s`，`STATUS: PASS`，`Sending 'boot.img' (100168 KB) OKAY [2.429s]`），随后零故障引导 100% 静音 `out/phase10-v16-silent` 进入 `combo-bc`！
+2. **结论修正与固化**：
+   - 此前 35 轮中 `usbkick` 恢复率 `0/20` 仅发生在**未经 `lan_pre_reset_dwc3` + `lan_reboot_bootloader` 干净解绑**的传统 `adb reboot bootloader` 失败簇；在先经局域网软重置 `dwc3` 并走局域网切进 bootloader 后，1 次 `usbkick` 即可零拔插唤醒 `AppleUSB20HubPort` 枚举！
+   - 已在 `tools/zizhan/mac/boot.sh` 默认开启 `--pre-reset-dwc3`（当 `lan-rescue.py` 存在且 `ZIZHAN_PRE_USB_RESET!=0`），并在 `tools/zizhan/mac/usb-attach.py` 修复 `--zero-fb-max-kicks 0` 边界判断（由 `> 0` 修正为 `is not None`）并补齐 `tools/zizhan/tests/usb-attach.py` Case 4 单测。

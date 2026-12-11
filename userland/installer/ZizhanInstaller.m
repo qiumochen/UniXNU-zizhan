@@ -755,8 +755,11 @@ static BOOL sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbac
                             continue;
                         }
                         NSString *subErr = nil;
-                        const BOOL reqExtId = ([sub hasSuffix:@".appex"] || [sub hasSuffix:@".xpc"]) &&
-                            [finfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]];
+                        /* installd strictly verifies cd_ident == CFBundleIdentifier for nested .framework,
+                         * .appex, and .xpc bundles (caught live on Streamer/Asspp/AppStorePlus/TrollDecrypt). */
+                        const BOOL reqExtId = ([sub hasSuffix:@".framework"] || [sub hasSuffix:@".appex"] || [sub hasSuffix:@".xpc"]) &&
+                            [finfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] &&
+                            ((NSString *)finfo[@"CFBundleIdentifier"]).length > 0;
                         int rc = inspect_or_sign_macho_file(fp, fbid, reqExtId, NULL, &subErr);
                         if (isResourceBundle && rc == ZIZHAN_IPA_ERR_NOT_MACHO) {
                             /* Pure resource .bundle with non-Mach-O payload file: skip without chmod 0755 */
@@ -944,8 +947,17 @@ static void handle_http_client(int cfd) {
         close(cfd);
         return;
     }
-    if (!hdrEnd || memchr(hdr, '\0', (size_t)(hdrEnd - hdr)) != NULL) {
-        send_http_json_err(cfd, 400, "Bad Request", "请求头格式无效或过长");
+    if (!hdrEnd) {
+        if (used + 1u >= sizeof(hdr)) {
+            send_http_json_err(cfd, 431, "Request Header Fields Too Large", "请求头过长（上限 4 KiB）");
+        } else {
+            send_http_json_err(cfd, 400, "Bad Request", "请求头格式无效或超时");
+        }
+        close(cfd);
+        return;
+    }
+    if (memchr(hdr, '\0', (size_t)(hdrEnd - hdr)) != NULL) {
+        send_http_json_err(cfd, 400, "Bad Request", "请求头包含非法空字节");
         close(cfd);
         return;
     }
@@ -955,7 +967,8 @@ static void handle_http_client(int cfd) {
         NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] ?: @[];
         NSMutableArray<NSString *> *ipas = [NSMutableArray array];
         for (NSString *it in items) {
-            if ([it.lowercaseString hasSuffix:@".ipa"] && ![it hasPrefix:@"."]) {
+            NSString *low = it.lowercaseString;
+            if (([low hasSuffix:@".ipa"] || [low hasSuffix:@".tipa"]) && ![it hasPrefix:@"."]) {
                 [ipas addObject:it];
             }
         }
@@ -1020,8 +1033,13 @@ static void handle_http_client(int cfd) {
         const char savedAfterHdr = hdrEnd[4];
         hdrEnd[4] = '\0';
         const char *cl = strcasestr(hdr, "\r\nContent-Length:");
+        bool dupContentLen = false;
         if (cl) {
-            contentLenRc = zizhan_ipa_parse_content_length(cl + 17, (int64_t)kMaxUpload, &contentLen);
+            if (strcasestr(cl + 17, "\r\nContent-Length:") != NULL) {
+                dupContentLen = true;
+            } else {
+                contentLenRc = zizhan_ipa_parse_content_length(cl + 17, (int64_t)kMaxUpload, &contentLen);
+            }
         }
         char fname[160];
         memcpy(fname, "uploaded.ipa", 13u);
@@ -1046,6 +1064,11 @@ static void handle_http_client(int cfd) {
         }
         hdrEnd[4] = savedAfterHdr;
 
+        if (dupContentLen) {
+            send_http_json_err(cfd, 400, "Bad Request", "上传失败：检测到重复的 Content-Length 请求头");
+            close(cfd);
+            return;
+        }
         if (contentLenRc < 0 || contentLen > kMaxUpload) {
             send_http_json_err(cfd, 413, "Payload Too Large", "上传失败：文件超过 12 GiB 上限");
             close(cfd);
@@ -1079,7 +1102,7 @@ static void handle_http_client(int cfd) {
                           [NSString stringWithFormat:@".%@.part.%@", safeName, [[NSUUID UUID] UUIDString]]];
         int fd = open([part fileSystemRepresentation], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
         if (fd < 0) {
-            send_http_text(cfd, 500, "Internal Server Error", "上传失败：无法创建临时文件（请检查磁盘空间）");
+            send_http_json_err(cfd, 500, "Internal Server Error", "上传失败：无法创建临时文件（请检查磁盘空间）");
             close(cfd);
             return;
         }
@@ -1160,7 +1183,7 @@ static void handle_http_client(int cfd) {
             close(fd);
         }
         (void)unlink([part fileSystemRepresentation]);
-        send_http_text(cfd, 400, "Bad Request", "上传未完成或写入中断，已清理临时分片");
+        send_http_json_err(cfd, 400, "Bad Request", "上传未完成或写入中断，已清理临时分片");
         close(cfd);
         return;
     }
@@ -1191,13 +1214,14 @@ static void handle_http_client(int cfd) {
         }
         hdrEnd[4] = savedAfterHdr;
 
-        if (fname[0] == '\0' || !gMainController) {
+        NSString *safeName = (fname[0] != '\0' && zizhan_ipa_upload_name_safe(fname))
+            ? [NSString stringWithUTF8String:fname] : nil;
+        if (!safeName.length || !gMainController) {
             send_http_json_err(cfd, 400, "Bad Request", "缺少有效 name 参数或控制器未就绪");
             close(cfd);
             return;
         }
         NSString *dir = @"/private/var/mobile/Documents/IPAs";
-        NSString *safeName = [NSString stringWithUTF8String:fname];
         NSString *ipaPath = [dir stringByAppendingPathComponent:safeName];
         if (![[NSFileManager defaultManager] isReadableFileAtPath:ipaPath]) {
             send_http_json_err(cfd, 404, "Not Found", "待安装 IPA 不存在");
@@ -2220,6 +2244,8 @@ static long current_boot_epoch_sec(void) {
 @end
 
 int main(int argc, char *argv[]) {
+    /* Ignore SIGPIPE so closed :8088 HTTP client sockets can never terminate the installer. */
+    signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([ZizhanInstallerAppDelegate class]));
     }

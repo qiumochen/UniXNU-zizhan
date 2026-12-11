@@ -1054,6 +1054,7 @@ static inline const char *zizhan_ipa_http_err_code(int http_status) {
         case 409: return "ERR_BUSY_INSTALL_IN_PROGRESS";
         case 411: return "ERR_LENGTH_REQUIRED";
         case 413: return "ERR_PAYLOAD_TOO_LARGE";
+        case 431: return "ERR_REQUEST_HEADER_FIELDS_TOO_LARGE";
         case 507: return "ERR_INSUFFICIENT_STORAGE";
         default:  return "ERR_INSTALL_FAILED";
     }

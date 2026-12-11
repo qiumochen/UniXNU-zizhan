@@ -1,6 +1,6 @@
 # 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **65 款第三方 / 用户态应用**（含 **36 款已实机安装**、其中 **31 款实机首屏及交互渲染 PASS**，以及 **29 款第 8/9/10/11/12/13 批纯原生离线预检 `READY_FOR_DEVICE`** 待实机装测），并明确记录渲染引擎与系统能力边界。
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **70 款第三方 / 用户态应用**（含 **66 款已实机安装**、其中 **57 款实机首屏及交互渲染 `DEVICE_RENDER_PASS`**，以及 **4 款已定位嵌套 `.framework` `cd_ident` 失配并已在 `ZizhanInstaller.m` 修复待复测**），并明确记录渲染引擎与系统能力边界。
 
 - 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
 - 日常主力机就绪度总览见 [DAILY-USE-READINESS-SUMMARY.zh.md](DAILY-USE-READINESS-SUMMARY.zh.md)。
@@ -12,16 +12,16 @@
 
 | 维度 | 数量 | 说明 |
 | --- | ---: | --- |
-| **矩阵总计** | **65 款** | 5 款中文商业 App + 3 款自研设施 App + 28 款开源已装 App + 29 款纯原生预检就绪 App |
-| **实机已安装（`MIInstallerClient ok=1`）** | **36 款** | 均经 `ZizhanInstaller` v2（流式 4K Ad-hoc 重签 + XML/DER 双 entitlements + `cd_ident` 对齐）直装 |
-| **实机冷启渲染 PASS** | **31 款** | 0 致命 `EXC_GUARD` 强杀、0 GPU 缺槽、0 核心守护进程崩溃 |
+| **矩阵总计** | **70 款** | 5 款中文商业 App + 3 款自研设施 App + 62 款开源日用/工具/影音/模拟器 App（含第 8–14 批 34 款 Wave C 实机验证） |
+| **实机已安装（`MIInstallerClient ok=1`）** | **66 款** | 原 36 款 + Wave C 新装 30/34 款，均经 `ZizhanInstaller` v2（流式 4K Ad-hoc 重签 + XML/DER 双 entitlements + `cd_ident` 对齐）直装 |
+| **实机冷启渲染 PASS** | **57 款** | 原 31 款 + Wave C 实机目视与像素双核验 26 款（`klog` 12/12 零容忍红线 = 0、0 GPU 缺槽、0 核心守护进程崩溃） |
 | **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（已安装，前台 ~3.3 s `SIGABRT`，已定界） |
-| **已定位早退原因（纯原生）** | **1 款** | `SameBoy`（`DU-275` 静态逆向实锤：Xcode `sdk 27.1` 硬链接 `@rpath/libswiftCoreMedia.dylib` 且包内 `Frameworks/` 为空） |
-| **第 8–13 批离线预检 `READY_FOR_DEVICE`** | **29 款** | 全量零 Flutter 纯原生开源 IPA/TIPA，过 `zizhan-ipa-compat.py preflight --batch-dir` 静检，待下一轮实机安装 |
+| **已安装但需复测 / 已知早退（纯原生）** | **5 款** | `SameBoy`（`sdk 27.1` 缺失 `@rpath/libswiftCoreMedia.dylib`）；`misaka`（冷启 6.1 s `SIGABRT`）；`TrollApps` / `WDBRemoveThreeAppLimit` / `ControlConfig`（`ok=1` 已装，Wave C 截屏时被前台通知弹窗遮挡待清弹窗复核） |
+| **待复测安装（嵌套 `.framework` `cd_ident` 失配，已修）** | **4 款** | `Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`（Wave C 实机暴露 `Frameworks/*.framework` `cd_ident != CFBundleIdentifier`，已在 `ZizhanInstaller.m` `reqExtId` 补齐 `.framework` 对齐，刷入 `fix-phase15-v62-64g` 后下轮复测） |
 
 ---
 
-## 二、65 款应用兼容总表
+## 二、70 款应用兼容总表
 
 ### A. 中文主流商业 App（5 款 — 5/5 实机安装 + 5/5 渲染与深水交互 PASS）
 
@@ -84,39 +84,44 @@
 | 35 | **UTM-HV** | 虚拟机（143.7 MiB） | 原生 SwiftUI / QEMU | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 百 MB 级大包流式直装 `ok=1`，首次冷启完整渲染原生界面 |
 | 36 | **SameBoy** | GB/GBC 模拟器 | 原生 C/ObjC + UIKit | 第 7 批（`DU-151`/`DU-275`） | `INSTALLED_EARLY_EXIT` | 直装 `ok=1` 并入 Dock，0 系统崩溃；`DU-275` 静态逆向实锤主二进制以 `sdk 27.1` 硬链接 `@rpath/libswiftCoreMedia.dylib` 且包内 `Frameworks/` 为空（同时声明 `UISupportsDocumentBrowser=true`），已纳入 `zizhan-ipa-compat.py` `WARN_MISSING_RPATH_DYLIB` 自动预检 |
 
-### F. 第 8–13 批纯原生离线预检就绪 App（29 款 — 29/29 零 Flutter `READY_FOR_DEVICE`，待下轮实机装测）
+### F. 第 8–14 批纯原生开源 App（34 款 — Wave C 实机 `30/34` 安装成功、`26` 款确认渲染 PASS、`4` 款已根治嵌套 `.framework` 签名待复测）
 
-| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 静态预检等级 | 静态预检结论 |
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与根因备注 |
 | ---: | --- | --- | --- | --- | --- | --- |
-| 37 | **DebToIPA** (`1.1.1`) | 包转换工具 | 原生 Swift / UIKit（零 Flutter） | 第 8 批（`DU-172`） | `READY_FOR_DEVICE` | `cryptid=0`，`arm64` 完备，待实机安装验证 |
-| 38 | **ModMyIPA** (`1.0.2`) | IPA 编辑工具 | 原生 Swift / UIKit（零 Flutter） | 第 8 批（`DU-172`） | `READY_FOR_DEVICE` | `cryptid=0`，`arm64` 完备，待实机安装验证 |
-| 39 | **SideInstaller** | 安装辅助工具 | 原生 Swift / UIKit（零 Flutter） | 第 8 批（`DU-172`） | `READY_FOR_DEVICE` | `cryptid=0`，`arm64` 完备，待实机安装验证 |
-| 40 | **WDBFontOverwrite** | 字体工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 8 批（`DU-172`） | `READY_FOR_DEVICE` | `cryptid=0`，`arm64` 完备，待实机安装验证 |
-| 41 | **PureKFD** | 插件/定制工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **A 级** `READY_FOR_DEVICE` | 零 Flutter、零未弱化注入、`cd_ident` 一致 |
-| 42 | **WQGuard** (`1.3.6`) | 网络/安全工具 | 原生 Swift / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **A 级** `READY_FOR_DEVICE` | 零 Flutter、零未弱化注入、`cd_ident` 一致 |
-| 43 | **Streamer-iOS** (`1.3.2`) | 媒体播放器 | 原生 Swift / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **B 级** `READY_FOR_DEVICE` | 零 Flutter、`min_os` 兼容，含扩展待 `ZizhanInstaller` 自动重签 |
-| 44 | **Derootifier** (`1.3`) | 包转换工具 | 原生 Swift / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **B 级** `READY_FOR_DEVICE` | 零 Flutter，`ZizhanInstaller` 流式重签兼容 |
-| 45 | **Nugget** | 系统工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **B 级** `READY_FOR_DEVICE` | 零 Flutter，`ZizhanInstaller` 流式重签兼容 |
-| 46 | **Asspp** (`4.2.2`) | 应用管理工具 | 原生 Swift / Metal（零 Flutter） | 第 10 批（`DU-216`） | **A 级** `READY_FOR_DEVICE` | `wiki.qaq.Asspp`，iOS 17.0，零 Flutter、零风险提示 |
-| 47 | **KSign** | 签名/管理工具 | 原生 Swift / WKWebView（零 Flutter） | 第 10 批（`DU-216`） | **A 级** `READY_FOR_DEVICE` | `nya.asami.ksign`，iOS 16.0，零 Flutter、零风险提示 |
-| 48 | **TrollBox16** | 多功能工具箱 | 原生 Swift / UIKit（零 Flutter） | 第 10 批（`DU-216`） | **A 级** `READY_FOR_DEVICE` | `live.cclerc.trollbox`，iOS 14.0，零 Flutter、零风险提示 |
-| 49 | **TrollInstallerX** (`1.0.3`) | 系统工具 | 原生 ObjC/Swift / UIKit（零 Flutter） | 第 10 批（`DU-216`） | **A 级** `READY_FOR_DEVICE` | `com.Alfie.TrollInstallerX`，iOS 14.0，零 Flutter、零风险提示 |
-| 50 | **misaka** (`8.2.4`) | 定制工具 | 原生 Swift / Metal + WKWebView | 第 10 批（`DU-216`） | **B 级** `READY_FOR_DEVICE` | `com.straight-tamago.misakaRS`，iOS 15.0，已检出 `cd_ident` 差异将由 `ZizhanInstaller` 自动对齐 |
-| 51 | **EhPanda** (`2.7.8`) | 漫画/图册阅读器 | 原生 SwiftUI / WKWebView（零 Flutter） | 第 11 批（`DU-255`） | **A 级** `READY_FOR_DEVICE` | `app.ehpanda`，iOS 17.0（避开 `3.1.0` `min_os=27.0` 拦截），零 Flutter、零风险提示 |
-| 52 | **NineAnimator** (`1.2.7`) | 开源影音播放器 | 原生 Swift / WKWebView（零 Flutter） | 第 11 批（`DU-255`） | **A 级** `READY_FOR_DEVICE` | `com.marcuszhou.NineAnimator`，iOS 12.0，零 Flutter、零风险提示 |
-| 53 | **Protokolle** (`1.2.0`) | 系统日志查看器 | 原生 SwiftUI / UIKit（零 Flutter） | 第 11 批（`DU-255`） | **A 级** `READY_FOR_DEVICE` | `thewonderofyou.syslog`，iOS 16.0，零 Flutter、零风险提示 |
-| 54 | **Helium** (`3.2.5`) | 系统状态悬浮窗 | 原生 SwiftUI / UIKit（零 Flutter） | 第 11 批（`DU-255`） | **B 级** `READY_FOR_DEVICE` | `com.leemin.helium`，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
-| 55 | **TrollSpeed** (`2.0.13`) | 实时网速悬浮窗 | 原生 ObjC/Swift / UIKit（零 Flutter） | 第 11 批（`DU-255`） | **B 级** `READY_FOR_DEVICE` | `ch.xxtou.hudapp`，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
-| 56 | **TrollFools** (`4.4-257`) | 插件管理工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 12 批（`DU-271`） | **B 级** `READY_FOR_DEVICE` | `wiki.qaq.TrollFools`，iOS 14.0，零 Flutter、零未弱化注入 |
-| 57 | **TrollApps** (`2.3`) | 开源应用目录 | 原生 SwiftUI / UIKit（零 Flutter） | 第 12 批（`DU-271`） | **B 级** `READY_FOR_DEVICE` | `org.resonance.store`，iOS 14.0，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
-| 58 | **AirTroller** (`1.1.1`) | 局域网探索工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 12 批（`DU-271`） | **B 级** `READY_FOR_DEVICE` | `net.sourceloc.AirTroller`，iOS 14.0，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
-| 59 | **TrollTools** (`3.0`) | 系统定制工具箱 | 原生 SwiftUI / UIKit（零 Flutter） | 第 12 批（`DU-271`） | **B 级** `READY_FOR_DEVICE` | `net.sourceloc.TrollTools`，iOS 14.0，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
-| 60 | **DynamicCowTS** (`2.0`) | 界面定制工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 12 批（`DU-271`） | **B 级** `READY_FOR_DEVICE` | `com.matteozappia.DynamicCowTS`，iOS 16.0，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
-| 61 | **ParcelPal** (`1.3.0`) | 快递/包裹追踪 | 原生 SwiftUI / WKWebView（零 Flutter） | 第 13 批（`DU-291`） | **B 级** `READY_FOR_DEVICE` | `com.macxk.Box`，iOS 15.0，零 Flutter、零缺失 `@rpath`，含 `WARN_HIGH_SDK_NO_FRAMEWORKS:27.2.0` 提示 |
-| 62 | **WDBRemoveThreeAppLimit** (`1.0`) | 系统实用工具 | 原生 Swift / UIKit（零 Flutter） | 第 13 批（`DU-291`） | **A 级** `READY_FOR_DEVICE` | `com.worthdoingbadly.WDBRemoveThreeAppLimit`，iOS 15.0，零 Flutter、零风险提示 |
-| 63 | **iosdm** (`1.0`) | 下载管理器 | 原生 Swift / UIKit（零 Flutter） | 第 13 批（`DU-291`） | **B 级** `READY_FOR_DEVICE` | `com.iosdm.downloader`，iOS 15.0，零 Flutter、零缺失 `@rpath`，含 `WARN_HIGH_SDK_NO_FRAMEWORKS:26.5.0` 提示 |
-| 64 | **AppStorePlus** (`2.3.15`) | 版本/商店查询工具 | 原生 ObjC / UIKit（零 Flutter） | 第 13 批（`DU-291`） | **B 级** `READY_FOR_DEVICE` | `com.cokepokes.AppStorePlus`（`.tipa`），iOS 12.0，零 Flutter、`ZizhanInstaller` 自动对齐 `cd_ident` |
-| 65 | **Evyrest** (`0.1`) | 开发者/图标工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 13 批（`DU-291`） | **B 级** `READY_FOR_DEVICE` | `net.sourceloc.evyrest`（`.tipa`），iOS 15.0，零 Flutter、`ZizhanInstaller` 自动对齐 `cd_ident` |
+| 37 | **DebToIPA** (`1.1.1`) | 包转换工具 | 原生 Swift / UIKit | 第 8 批（`DU-172`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机截屏完整渲染大标题与导入按钮 |
+| 38 | **ModMyIPA** (`1.0.2`) | IPA 编辑工具 | 原生 Swift / UIKit | 第 8 批（`DU-172`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机截屏完整渲染暗色主界面与操作菜单 |
+| 39 | **SideInstaller** | 安装辅助工具 | 原生 Swift / UIKit | 第 8 批（`DU-172`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.8%`） |
+| 40 | **WDBFontOverwrite** | 字体工具 | 原生 SwiftUI / UIKit | 第 8 批（`DU-172`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `50.6%`） |
+| 41 | **PureKFD** | 插件/定制工具 | 原生 SwiftUI / UIKit | 第 9 批（`DU-186`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `20.4%`） |
+| 42 | **WQGuard** (`1.3.6`) | 网络/安全工具 | 原生 Swift / UIKit | 第 9 批（`DU-186`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `43.8%`） |
+| 43 | **Streamer-iOS** (`1.3.2`) | 媒体播放器 | 原生 Swift / UIKit | 第 9 批（`DU-186`） | `FIX_READY_RETEST` | Wave C `installd` 报 `Libswscale.framework` `cd_ident (arm64-apple) != Libswscale`；已在 `ZizhanInstaller.m` 补齐 `.framework` 对齐，刷入 `v62` 后复测 |
+| 44 | **Derootifier** (`1.3`) | 包转换工具 | 原生 Swift / UIKit | 第 9 批（`DU-186`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `16.9%`） |
+| 45 | **Nugget** | 系统工具 | 原生 SwiftUI / UIKit | 第 9 批（`DU-186`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `37.8%`） |
+| 46 | **Asspp** (`4.2.2`) | 应用管理工具 | 原生 Swift / Metal | 第 10 批（`DU-216`） | `FIX_READY_RETEST` | Wave C `installd` 报 `libssl.framework` `cd_ident (arm64-apple) != wiki.qaq.openssl-spm.libssl`；已在 `ZizhanInstaller.m` 修复待复测 |
+| 47 | **KSign** | 签名/管理工具 | 原生 Swift / WKWebView | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏并入桌面/Dock |
+| 48 | **TrollBox16** | 多功能工具箱 | 原生 Swift / UIKit | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `12.5%`） |
+| 49 | **TrollInstallerX** (`1.0.3`) | 系统工具 | 原生 ObjC/Swift / UIKit | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.8%`） |
+| 50 | **misaka** (`8.2.4`) | 定制工具 | 原生 Swift / Metal + WKWebView | 第 10 批（`DU-216`） | `INSTALLED_CRASH_6S` | Wave C 直装 `ok=1`，冷启弹出通知授权后于 `6.14 s` 自身 `SIGABRT`（0 系统影响） |
+| 51 | **EhPanda** (`2.7.8`) | 漫画/图册阅读器 | 原生 SwiftUI / WKWebView | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染 0 崩溃 |
+| 52 | **NineAnimator** (`1.2.7`) | 开源影音播放器 | 原生 Swift / WKWebView | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认紫色欢迎页与 Continue 按钮完整渲染 |
+| 53 | **Protokolle** (`1.2.0`) | 系统日志查看器 | 原生 SwiftUI / UIKit | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.4%`） |
+| 54 | **Helium** (`3.2.5`) | 系统状态悬浮窗 | 原生 SwiftUI / UIKit | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染 0 崩溃 |
+| 55 | **TrollSpeed** (`2.0.13`) | 实时网速悬浮窗 | 原生 ObjC/Swift / UIKit | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染（外区覆盖 `8.9%`） |
+| 56 | **TrollFools** (`4.4-257`) | 插件管理工具 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认中英文免责声明页完整渲染 |
+| 57 | **TrollApps** (`2.3`) | 开源应用目录 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`） | `INSTALLED_RECHECK` | Wave C 直装 `ok=1` 且 0 崩溃，截屏受前台通知弹窗遮挡呈暗背景，待清弹窗复核 |
+| 58 | **AirTroller** (`1.1.1`) | 局域网探索工具 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认 `AirTroller` 标题与搜索状态页完整渲染 |
+| 59 | **TrollTools** (`3.0`) | 系统定制工具箱 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `16.3%`） |
+| 60 | **DynamicCowTS** (`2.0`) | 界面定制工具 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `26.6%`） |
+| 61 | **ParcelPal** (`1.3.0`) | 快递/包裹追踪 | 原生 SwiftUI / WKWebView | 第 13 批（`DU-291`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机正常渲染 0 崩溃 |
+| 62 | **WDBRemoveThreeAppLimit** (`1.0`) | 系统实用工具 | 原生 Swift / UIKit | 第 13 批（`DU-291`） | `INSTALLED_RECHECK` | Wave C 直装 `ok=1` 且 0 崩溃，截屏受前台通知弹窗遮挡，待清弹窗复核 |
+| 63 | **iosdm** (`1.0`) | 下载管理器 | 原生 Swift / UIKit | 第 13 批（`DU-291`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染（外区覆盖 `5.0%`） |
+| 64 | **AppStorePlus** (`2.3.15`) | 版本/商店查询工具 | 原生 ObjC / UIKit | 第 13 批（`DU-291`） | `FIX_READY_RETEST` | Wave C `installd` 报 `ASPUL13.framework` `cd_ident (ASPUL13) != com.cokepokes.AppStorePlus.ASPUL13`；已在 `ZizhanInstaller.m` 修复待复测 |
+| 65 | **Evyrest** (`0.1`) | 开发者/图标工具 | 原生 SwiftUI / UIKit | 第 13 批（`DU-291`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.0%`） |
+| 66 | **ControlConfig** (`0.1.0`) | 控制中心定制工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`） | `INSTALLED_RECHECK` | Wave C 直装 `ok=1` 且 0 崩溃，截屏受通知弹窗遮挡，待清弹窗复核 |
+| 67 | **Dopamine** (`3.0.13`) | 开源系统工具 | 原生 ObjC/Swift / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认 `Dopamine iOS 15.0-18.7.1 (arm64)` 中文主界面完整渲染 |
+| 68 | **Picasso** (`3.1`) | 主题/美化工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认暗色绿主题 `Welcome Version 3.1` 登录/导航页完整渲染 |
+| 69 | **Serotonin** (`1.2.1`) | 开源系统工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `57.4%`） |
+| 70 | **TrollDecrypt** (`1.2.4`) | IPA 工具 | 原生 ObjC / Universal FAT | 第 14 批（`DU-311`） | `FIX_READY_RETEST` | Wave C `installd` 报 `SSZipArchive.framework` `cd_ident != $(PRODUCT_BUNDLE_IDENTIFIER)`；已在 `ZizhanInstaller.m` 补齐 `.framework` 对齐待复测 |
 
 ---
 

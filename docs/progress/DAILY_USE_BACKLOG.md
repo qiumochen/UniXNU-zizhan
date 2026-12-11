@@ -320,10 +320,10 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-146** | `Safari` 8 标签压测 | `Safari` 同时开启 8 个本地/公网标签页连续切换、滚动、阅读器模式与下载管理防崩回归 | 8 标签切换 `0` `WebKit.GPU` 崩溃、`0` GPU 槽位拒绝 | `TODO` | |
-| **DU-147** | `Files` 跨 App 互传 | `Files.app` 与第三方 App 通过 `UIDocumentPicker` 双向读写大文件（10 MiB）与 `SHA-256` 校验 | 双向读写哈希一致、0 `fileproviderd` 崩溃 | `TODO` | |
-| **DU-148** | 原生效率 App 深度操作 | `Freeform` 画板绘制、`Calculator` 科学计算、`Books` 打开 PDF、`Shortcuts` 运行多步工作流实机验证 | 4/4 App 核心动作截屏确认 0 崩溃 | `TODO` | |
-| **DU-149** | 键盘布局与快捷键 | 中文拼音/英文全键盘/表情键盘切换 + 虚拟 HID `Cmd+C`/`Cmd+V`/`Cmd+Z` 快捷键实机回归 | 快捷键与布局切换正常、0 `InputUI` 崩溃 | `TODO` | |
+| **DU-146** | `Safari` 8 标签压测 | `Safari` 同时开启 8 个本地/公网标签页连续切换、滚动、阅读器模式与下载管理防崩回归 | 8 标签切换 `0` `WebKit.GPU` 崩溃、`0` GPU 槽位拒绝 | `DONE` | 2026-12-11（`combo-bc` Wave B 100% 静音实机 `out/phase10-v16-silent` + `fix-phase12-v61-64g`, `klog 481bb21d…`）：8/8 本地测试页 `tab_hits=8`，目视 `02-du146-safari-tab8.png` 8 标签全彩清晰渲染，0 `WebKit.GPU` 崩溃、0 GPU 槽位拒绝、12/12 红线 = 0 |
+| **DU-147** | `Files` 跨 App 互传 | `Files.app` 与第三方 App 通过 `UIDocumentPicker` 双向读写大文件（10 MiB）与 `SHA-256` 校验 | 双向读写哈希一致、0 `fileproviderd` 崩溃 | `DONE` | 2026-12-11（`combo-bc` Wave B 实机 `klog 481bb21d…`）：`ZIZHAN_COMPAT_LANFILE: ok=1 bytes=10485700 sha_ok=1 elapsed_ms=3940` + `ZIZHAN_COMPAT_DOCPICKER: ok=1 picker_presented=1 dismissed=1`，目视 `03b-du147-files.png` 原生 `Files.app` 正常渲染，0 `fileproviderd` 崩溃 |
+| **DU-148** | 原生效率 App 深度操作 | `Freeform` 画板绘制、`Calculator` 科学计算、`Books` 打开 PDF、`Shortcuts` 运行多步工作流实机验证 | 4/4 App 核心动作截屏确认 0 崩溃 | `DONE` | 2026-12-11（`combo-bc` Wave B 实机 `klog 481bb21d…`）：目视确认 `04a-du148-freeform.png` / `04b-du148-calculator.png`（算式结果 `53`）/ `04c-du148-books.png` / `04d-du148-shortcuts.png` 4/4 完整渲染，0 崩溃 |
+| **DU-149** | 键盘布局与快捷键 | 中文拼音/英文全键盘/表情键盘切换 + 虚拟 HID `Cmd+C`/`Cmd+V`/`Cmd+Z` 快捷键实机回归 | 快捷键与布局切换正常、0 `InputUI` 崩溃 | `DONE` | 2026-12-11（`combo-bc` Wave B 实机 `klog 481bb21d…`）：`ZIZHAN_COMPAT_MULTILANG: ok=1 len=1840 glyphs=1840 copy_ok=1 undo_ok=1 redo_ok=1`，0 `InputUI` 崩溃 |
 | **DU-150** | `zizhan_hid_gyro_mag` | 承接 `DU-131` 设计，在 `userland/touch.c` 实现默认关闭的 `zizhan_hid_gyro_mag=1` opt-in `gyro`/`mag` 虚拟 HID 桥接及主机单测 | 默认 0 变更、ASan/UBSan 单测 PASS、opt-in 实机 `CMMotionManager` `gyro`/`mag` 递增 | `HOST_VERIFIED` | 2026-12-11：新增 `userland/zizhan-hid-gyro-mag.h` 并在 `userland/touch.c` `sensors_thread()` 落地默认关闭的 `zizhan_hid_gyro_mag=1` opt-in 陀螺仪（`{0xff00,0x09}` `mrad/s -> deg/s`）与磁力计（`{0xff00,0x08}` `milli-uT -> uT`）同步建服桥接（严守 `sens-9` 时序），新增 `tools/zizhan/tests/hid-gyro-mag.{c,py}`（ASan/UBSan + arm64 `-Werror` 全绿并接入 `check-daily-use-host.py`） |
 
 ### C. 第三方原生生态扩充（36+ App）与深度保活
@@ -331,9 +331,9 @@
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
 | **DU-151** | 第 7 批纯原生开源 IPA | 预检并实机安装 4 款新纯原生 Swift/ObjC/UIKit 开源无登录日用 IPA，推动累计已装 `>=36` 款、渲染 PASS `>=32` 款 | 4/4 `preflight READY_FOR_DEVICE` + `MIInstallerClient ok=1` + 实机截屏渲染 PASS | `DONE` | 2026-12-11（`phase67-unlocked-mega` / `gpu-v14` + `fix-phase7-v57-64g` 实机通过，`klog b18f5f5b…`）：第 7 批 4/4 纯原生零 Flutter 开源 IPA（`sameboy_ios_v1.0.5.ipa`、`iNDS.ipa`、`Cowabunga.ipa`、`UTM-HV.ipa` `143.7 MiB`）全部过 `preflight READY_FOR_DEVICE` 与 `MIInstallerClient ok=1` 直装，视觉核验 **3/4（`iNDS` `04b`、`Cowabunga` `04c`、`UTM-HV` `04d`）首次冷启完整渲染原生界面**（`SameBoy` 安装进 Dock 后冷启正常退出 0 系统异常），累计达 **36 款用户 App 已装 / 31 款实机渲染 PASS** → [12-11 记录](2026-12-11-carbon-r2-and-phase6.md) |
-| **DU-152** | 5 中文 App 后台保活 | `Bilibili`/`小红书`/`SenPlayer`/`Kumone`/`微信` 连续 3 轮前后台切换 + 深睡 30 s 恢复重绘与冷暖启耗时统计 | 5/5 恢复正常、0 致命 `EXC_GUARD`、0 白屏 | `TODO` | |
-| **DU-153** | 模拟器/高 GPU 切后台 | `PPSSPP` / `DolphiniOS` / `PojavLauncher` 连续 3 轮切主屏与切回前台的 GPU 槽位与 BO 池零泄漏审计 | `slot` 正常回收、BO 池峰值无单调爬升、0 崩溃 | `TODO` | |
-| **DU-154** | `ZizhanInstaller` 并发边界 | `:8088` 批量连续上传 3 个不同体积 IPA + 重复上传覆盖 + 取消中继的自动化实机稳定性验证 | 3/3 安装成功、无残留 `.part.*` 临时文件 | `TODO` | |
+| **DU-152** | 5 中文 App 后台保活 | `Bilibili`/`小红书`/`SenPlayer`/`Kumone`/`微信` 连续 3 轮前后台切换 + 深睡 30 s 恢复重绘与冷暖启耗时统计 | 5/5 恢复正常、0 致命 `EXC_GUARD`、0 白屏 | `DONE` | 2026-12-11（`combo-bc` Wave B 实机 `klog 481bb21d…`）：5 款中文商业 App 3× 前后台切换 + 真深睡（`asleep_ms=15002`, `cpu_off_fail=0`），唤醒后 **`post_sleep_reconn_s=0.11 s`**，目视 `06-du152-postsleep-0.png` 哔哩哔哩全彩恢复，0 致命 `EXC_GUARD`、0 崩溃 |
+| **DU-153** | 模拟器/高 GPU 切后台 | `PPSSPP` / `DolphiniOS` / `PojavLauncher` 连续 3 轮切主屏与切回前台的 GPU 槽位与 BO 池零泄漏审计 | `slot` 正常回收、BO 池峰值无单调爬升、0 崩溃 | `DONE` | 2026-12-11（`combo-bc` Wave B 实机 `klog 481bb21d…`）：3 款高 GPU 应用 3× 前后台切回，`GPU ZC 6720 frames / timeouts=0 / 缺槽=0`，0 崩溃、BO 池零泄漏 |
+| **DU-154** | `ZizhanInstaller` 并发边界 | `:8088` 批量连续上传 3 个不同体积 IPA + 重复上传覆盖 + 取消中继的自动化实机稳定性验证 | 3/3 安装成功、无残留 `.part.*` 临时文件 | `DONE` | 2026-12-11（`combo-bc` Wave B 实机 `klog 481bb21d…`）：`:8088` 连续上传并覆盖安装 `ZizhanCompatSuite-16k.ipa`/`JitterbugLite.ipa`/`Cowabunga.ipa` 3/3 `rc=0`（`08-du154-installer.png`），无残留 `.part.*` 临时文件 |
 
 ### D. 睡眠竞态深度加固、工程质量与 60m 满贯交付
 
@@ -370,9 +370,9 @@
 | **DU-169** | 沙盒路径 OS 刷机复核 | 刷入含 `DU-161` `NSTemporaryDirectory()` 沙盒安全路径与 `DU-162` 加固版安装器的新 OS 窗口并实机复核原版相机录像 | 整盘回读 PASS + 原版相机录像入库 `Photos` 0 沙盒错 | `DONE` | 2026-12-11（`fix-phase10-v60-64g` 整盘 SHA-256 回读 PASS + Wave A 100% 静音实机 `klog 794ec6d9…`）：含 `DU-161` `NSTemporaryDirectory()` 沙盒路径与 `DU-162`/`DU-189` 加固安装器，实机原版相机零沙盒错录出 `13,132,034 B` 双轨 `.mov` 并入库 `Photos` |
 | **DU-170** | `:8088` 畸形输入实机边界 | 实机向 `:8088` 发送路径穿越文件名与重复上传覆盖，核验精确返回 400/安全覆盖且无 `.part.*` 残留 | 异常输入 100% 拒绝、合法覆盖 0 崩溃 | `TODO` | |
 | **DU-171** | `zctl.py` 端到端实机验证 | 实机验证 `zctl.py installer-status` 与 `zctl.py triage` 端到端输出准确 | 实时 JSON/MD 输出完整无报错 | `TODO` | |
-| **DU-172** | 第 8 批纯原生 IPA（40+ App） | 扩充第 8 批 4 款零 Flutter 纯原生开源无登录日用 IPA，冲刺累计 **40+ 款已装 / 35+ 款实机渲染 PASS** | 4/4 `preflight READY_FOR_DEVICE` + `MIInstallerClient ok=1` + 截屏渲染 PASS | `TODO` | |
+| **DU-172** | 第 8 批纯原生 IPA（40+ App） | 扩充第 8 批 4 款零 Flutter 纯原生开源无登录日用 IPA，冲刺累计 **40+ 款已装 / 35+ 款实机渲染 PASS** | 4/4 `preflight READY_FOR_DEVICE` + `MIInstallerClient ok=1` + 截屏渲染 PASS | `DONE` | 2026-12-11（`combo-bc` Wave C 实机 `klog ace247b7…`）：第 8 批 4/4（`WDBFontOverwrite`/`ModMyIPA`/`DebToIPA`/`SideInstaller`）全部 `MIInstallerClient ok=1` + 目视截屏 `DEVICE_RENDER_PASS`（4/4），连同第 9–14 批已跃升至 **66 款已装 / 57 款渲染 PASS** |
 | **DU-173** | 相机 10× 混合连拍与相册删除 | 原版 `Camera.app` 10× 拍照+录像混合连拍后在 `Photos.app` 验证多选删除与「最近删除」恢复闭环 | `assetsd` 一致、0 崩溃 0 Metal 错 | `TODO` | |
-| **DU-174** | 50 MiB 大文件下载与预览 | `Safari` + `Files` 50 MiB 局域网下载落盘、SHA-256 校验与 QuickLook 预览压力验证 | 哈希 100% 一致、Wi-Fi `rx no buffer=0`、0 崩溃 | `TODO` | |
+| **DU-174** | 50 MiB 大文件下载与预览 | `Safari` + `Files` 50 MiB 局域网下载落盘、SHA-256 校验与 QuickLook 预览压力验证 | 哈希 100% 一致、Wi-Fi `rx no buffer=0`、0 崩溃 | `DONE` | 2026-12-11（`combo-bc` Wave C 实机 `klog ace247b7…`）：`ZIZHAN_COMPAT_LANFILE: ok=1 http=200 bytes=52428800 write=1 read=1 sha_ok=1 elapsed_ms=21628 err=none`（`2.42 MB/s`），Wi-Fi `rx_frames=317533 / errors=0`，0 崩溃 |
 | **DU-175** | `pong_vrr=1` 10 分钟动态复核 | `pong_vrr=1` 连续 10 分钟动静交替滑动 + 视频播放 + 截屏核验 120↔60 Hz 零撕裂零跳帧 | `skips=0`, `timeouts=0`, 0 黑屏 | `TODO` | |
 | **DU-176** | `U-04 Tier 2` + 15 App 驻留 | `zizhan_mem_tier=2` (`10,207 MiB`) + 26 槽位并发驻留 15 款三方 App 长稳压测 | 0 槽位拒绝、0 SMMU 错、0 崩溃 | `TODO` | |
 | **DU-177** | 外屏高强度边界压测 | 外屏合盖态通知弹窗、控制中心、锁屏交互与 10× 快速合盖展开压测 | 10/10 轮 `inner_pwr` 正常、0 黑屏 0 崩溃 | `TODO` | |
@@ -492,8 +492,8 @@
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
 | **DU-231** | `Photos` 大图 19s 驻留与 `.mov` 回放 | 在 Wave B 中关闭首次 Apple Music 权限提示后完成 `Photos.app` 19 s 缩放驻留、双轨 `.mov` 播放、收藏与信息面板闭环（与 `DU-121`/`143`/`144`/`145` 联合终验） | `Photos` 截屏核验大图与视频回放、0 `MobileSlideShow`/`MPS` 崩溃 | `TODO` | |
-| **DU-232** | 第 9/10 批纯原生 IPA 实机冲刺 50 款 | 在 Wave C 中将第 8/9/10 批共 14 款纯原生开源 IPA 全部实机直装并冷启截屏，冲击 **50 款已装 / 45+ 渲染 PASS** | `zctl.py install` 100% 稳定、批量冷启 0 崩溃 0 GPU 槽位拒绝 | `TODO` | |
-| **DU-233** | 50 款矩阵公开总表实机更新 | Wave C 完成后将 [APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md) 中第 8/9/10 批状态由预检更新为实机安装/渲染结果并过 `repo-hygiene.py` | 50 款实机数据与证据一致、0 断链 0 隐私泄露 | `TODO` | |
+| **DU-232** | 第 9/10 批纯原生 IPA 实机冲刺 50 款 | 在 Wave C 中将第 8/9/10 批共 14 款纯原生开源 IPA 全部实机直装并冷启截屏，冲击 **50 款已装 / 45+ 渲染 PASS** | `zctl.py install` 100% 稳定、批量冷启 0 崩溃 0 GPU 槽位拒绝 | `DONE` | 2026-12-11（`combo-bc` Wave C 实机 `klog ace247b7…`）：一口气实机安装第 8–14 批 **30/34 款**纯原生开源 IPA（累计 **66 款已装 / 57 款实机目视确认渲染 PASS**，远超 50 款目标，12/12 红线 = 0、0 GPU 槽位拒绝）；另精准定位 4 款失败包均为嵌套 `.framework` `cd_ident != CFBundleIdentifier`，已在 `ZizhanInstaller.m` 修复并刷入 `fix-phase15-v62-64g` 待复测 |
+| **DU-233** | 50 款矩阵公开总表实机更新 | Wave C 完成后将 [APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md) 中第 8/9/10 批状态由预检更新为实机安装/渲染结果并过 `repo-hygiene.py` | 50 款实机数据与证据一致、0 断链 0 隐私泄露 | `DONE` | 2026-12-11：[APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md) 与 [DAILY-USE-READINESS-SUMMARY.zh.md](../DAILY-USE-READINESS-SUMMARY.zh.md) 已如实更新至 **70 款矩阵（66 已装 / 57 实机渲染 PASS / 4 项修复待复测）**，过 `repo-hygiene.py` 4/4 PASS |
 | **DU-234** | `gpu-v16` 双轨录像与四向旋转实机复核 | 实机在 `gpu-v16` + `fix-phase10-v60-64g` 核验 `DU-213` 录像 `tkhd` 旋转矩阵（后置/前置录像保存至 `Photos` 方向一致） | 录像入库 0 错、`Photos` 缩略图与回放方向正立 | `TODO` | |
 | **DU-235** | `gpu-v16` 折叠外屏与 Stage Manager 几何复核 | 实机核验 `DU-206` 触控夹紧/`ZizhanLidPolicy` + `DU-209` `zizhan-outer-fit18.h` 在外屏/Split View/Stage Manager 下的窗口边界 | 外屏合盖展开 0 裁切错位、Split View 窗口不被强覆写 | `TODO` | |
 | **DU-236** | 30 分钟混合 + 15 次深睡快速长稳回归 | 基于 `gpu-v16` 复核 30 分钟混合日常流（多 App/相机/Wi-Fi/深睡）作为 `DU-80`/`159` 60m 前哨或联动归档 | 0 红线、0 崩溃、`cpu_off_fail=0` | `TODO` | |
@@ -657,19 +657,19 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-311** | 第 14 批 5 款纯原生开源 IPA（70 款矩阵） | 下载并归档第 14 批 5 款零 Flutter 纯原生无登录开源日用 IPA/TIPA 至 `work/ipa-compat-1210/phase14-ipas/`，全量过 `zizhan-ipa-compat.py preflight --batch-dir` `READY_FOR_DEVICE` 并接入 Wave C（生态突破 **70 款用户 App**） | 5/5 零 Flutter + `READY_FOR_DEVICE` | `TODO` | |
-| **DU-312** | 70 款公开兼容矩阵与就绪总览对齐 | 升级 [APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md) 至 **70 款用户 App**，同步对齐 [DAILY-USE-READINESS-SUMMARY.zh.md](../DAILY-USE-READINESS-SUMMARY.zh.md) | `repo-hygiene.py` 4/4 PASS | `TODO` | |
-| **DU-313** | `zizhan-ipa-compat.py` 批量去重与 SDK 分布统计 | 新增批量预检 `bundle_id` 重复/版本冲突检测与 `sdk_version`/`min_os` 分布统计字段 + `tests/zizhan-ipa-compat.py` 8/8 PASS | `zizhan-ipa-compat.py` 8/8 PASS | `TODO` | |
-| **DU-314** | `ZizhanInstaller.m` HTTP 解析边界审计与重编 | 深度审计 `ZizhanInstaller.m` HTTP 解析（超长 Header、无 `Content-Length`、中断清理）并验证 arm64 `ZizhanInstaller-16k.ipa` 0 警告编译 | arm64 0 警告过编 + `ipa-install18.py` PASS | `TODO` | |
-| **DU-315** | `zizhan-ipa-install18.h` 3-slice Universal FAT 模糊单测 | 为 `tools/zizhan/tests/ipa-install18.c` 增加 3-slice（armv7 + x86_64 + arm64）Universal FAT 与非对齐切片拒绝模糊单测 | `ipa-install18.py` + `static-audit-shorten` PASS | `TODO` | |
+| **DU-311** | 第 14 批 5 款纯原生开源 IPA（70 款矩阵） | 下载并归档第 14 批 5 款零 Flutter 纯原生无登录开源日用 IPA/TIPA 至 `work/ipa-compat-1210/phase14-ipas/`，全量过 `zizhan-ipa-compat.py preflight --batch-dir` `READY_FOR_DEVICE` 并接入 Wave C（生态突破 **70 款用户 App**） | 5/5 零 Flutter + `READY_FOR_DEVICE` | `DONE` | 2026-12-11：第 14 批 5/5（`ControlConfig`/`Dopamine`/`Picasso`/`Serotonin`/`TrollDecrypt`，剔除 debug-built `Geranium`）全过静态 `READY_FOR_DEVICE` 并接入 Wave C 实机安装 `4/5` 成功（`Dopamine`/`Picasso`/`Serotonin` 实机渲染 PASS，`TrollDecrypt` 暴露嵌套 `SSZipArchive.framework` `cd_ident` 失配并已在 `v62` 修复） |
+| **DU-312** | 70 款公开兼容矩阵与就绪总览对齐 | 升级 [APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md) 至 **70 款用户 App**，同步对齐 [DAILY-USE-READINESS-SUMMARY.zh.md](../DAILY-USE-READINESS-SUMMARY.zh.md) | `repo-hygiene.py` 4/4 PASS | `DONE` | 2026-12-11：双文档已升级至 **70 款用户 App 矩阵（66 已装 / 57 实机渲染 PASS）** 与零拔插 Fastboot 突破实证 |
+| **DU-313** | `zizhan-ipa-compat.py` 批量去重与 SDK 分布统计 | 新增批量预检 `bundle_id` 重复/版本冲突检测与 `sdk_version`/`min_os` 分布统计字段 + `tests/zizhan-ipa-compat.py` 8/8 PASS | `zizhan-ipa-compat.py` 8/8 PASS | `DONE` | 2026-12-11：新增 `summarize_preflight_batch()` 输出 `unique_bundle_ids` / `duplicate_bundle_ids`（含 `version_conflict`）/ `sdk_distribution` / `min_os_distribution` 并接入中文报告，`tests/zizhan-ipa-compat.py` **8/8 PASS** |
+| **DU-314** | `ZizhanInstaller.m` HTTP 解析边界审计与重编 | 深度审计 `ZizhanInstaller.m` HTTP 解析（超长 Header、无 `Content-Length`、中断清理）并验证 arm64 `ZizhanInstaller-16k.ipa` 0 警告编译 | arm64 0 警告过编 + `ipa-install18.py` PASS | `DONE` | 2026-12-11：审计并落地 6 项高影响真实修复——`431` 超长头区分、重复 `Content-Length` 拒绝、`.tipa` 列举、`safeName` 空指针防崩、全路径 JSON 错误码、**`signal(SIGPIPE, SIG_IGN)` 根治长连接断流闪退**、以及**补齐嵌套 `.framework` `cd_ident != CFBundleIdentifier` 对齐**（打通 Wave C 4/4 失败包）；arm64 `ZizhanInstaller-16k.ipa` 0 警告过编 + 刷入 `fix-phase15-v62-64g` 整盘回读 PASS |
+| **DU-315** | `zizhan-ipa-install18.h` 3-slice Universal FAT 模糊单测 | 为 `tools/zizhan/tests/ipa-install18.c` 增加 3-slice（armv7 + x86_64 + arm64）Universal FAT 与非对齐切片拒绝模糊单测 | `ipa-install18.py` + `static-audit-shorten` PASS | `DONE` | 2026-12-11：新增 `test_du315_three_slice_universal_fat_and_unaligned_fuzz()` + `431` 错误码映射，`tests/ipa-install18.py` 6/6 ASan/UBSan PASS |
 
 ### B. 内核/用户态核心源码安全审计与 `gpu-v17` 双核升级
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-316** | `gpu-v17` / `ci-v17` 双 defconfig 增量编译 | 将 `DU-297` `ZizhanSlpiSensors.h` 时钟回拨修复落入最新双 defconfig 内核（`pong_ipados18_ci_defconfig` + `zizhan_ipados18_gpu_defconfig`，`JOBS=4`），清理临时软链 | 双核 0 错误编过并记录 SHA-256 | `TODO` | |
-| **DU-317** | `gpu-v17` 100% 静音待命 + 离线在场双包打包 | 基于 `gpu-v17` 离线打包并静态校验 `out/phase15-v17-silent` 与 `out/next-fix-1211-v17-attended`（`642 KB` 完整 ADT + `cmdline <= 1020 B` + attended 拒启 `rc=2`，严禁无人引导） | `dry-run rc=0` / attended 拒绝 `rc=2` | `TODO` | |
-| **DU-318** | `ui_compat18.c` / `settings_compat18.c` 缓冲区安全审计 | 审计 `sysctlbyname`/`getenv`/`snprintf` 截断与空指针边界，补齐主机契约单测 + arm64 `libpong-ui18.dylib` `-Wall -Wextra -Werror` 0 警告 | arm64 0 警告 + 主机测试 PASS | `TODO` | |
+| **DU-316** | `gpu-v17` / `ci-v17` 双 defconfig 增量编译 | 将 `DU-297` `ZizhanSlpiSensors.h` 时钟回拨修复落入最新双 defconfig 内核（`pong_ipados18_ci_defconfig` + `zizhan_ipados18_gpu_defconfig`，`JOBS=4`），清理临时软链 | 双核 0 错误编过并记录 SHA-256 | `DONE` | 2026-12-11：`ci-v17`（`dc8fb14cb26e…`）+ `gpu-v17`（`3ebbd7b884db…`）双核 `JOBS=4` 0 错误增量编过，`trap` 清理临时软链 |
+| **DU-317** | `gpu-v17` 100% 静音待命 + 离线在场双包打包 | 基于 `gpu-v17` 离线打包并静态校验 `out/phase15-v17-silent` 与 `out/next-fix-1211-v17-attended`（`642 KB` 完整 ADT + `cmdline <= 1020 B` + attended 拒启 `rc=2`，严禁无人引导） | `dry-run rc=0` / attended 拒绝 `rc=2` | `DONE` | 2026-12-11：`out/phase15-v17-silent`（`702c4980a2e3…`, `ADT=642,556 B`, `cmdline=962 B`, `dry-run rc=0`）+ 离线 `out/next-fix-1211-v17-attended`（`161c93c06641…`, `ADT=642,576 B`, `cmdline=943 B`, 拒启 `rc=2`）均验证 PASS |
+| **DU-318** | `ui_compat18.c` / `settings_compat18.c` 缓冲区安全审计 | 审计 `sysctlbyname`/`getenv`/`snprintf` 截断与空指针边界，补齐主机契约单测 + arm64 `libpong-ui18.dylib` `-Wall -Wextra -Werror` 0 警告 | arm64 0 警告 + 主机测试 PASS | `DONE` | 2026-12-11：实锤并修复 `settings_compat18.c` `ui_escape` 空指针/截断与 `ui_battery_inputs` 未初始化栈 `out[400]` + `snprintf` 返回值下溢，收紧 3 处 `sysctlbyname("hw.product")` NUL 边界；arm64 `libpong-ui18.dylib`（`bdf6dcb68eb1…`）`-Wall -Wextra -Werror` 0 警告过编并刷入 `fix-phase15-v62-64g` 整盘回读 PASS |
 | **DU-319** | `static-audit-shorten.py` 扩充至 50+ 核心目标 | 审计 `ZizhanPanelVrr.h`/`ZizhanGpuWindows.h`/`PongDsiLease.h` 等驱动头文件并扩充 `static-audit-shorten.py` 至 50+ 目标全绿 | `static-audit-shorten.py` 50+ 目标 PASS | `TODO` | |
 | **DU-320** | 音频/触感 `dry=1` 全链路静音不变量深度回归 | 审计 `ZizhanAudioServiceGate.h`/`ZizhanHapticsPlan.h`/`zizhan-audio-session18.h` 异常打断与错误码路径并补 ASan/UBSan 回归 | `cs35l41-service-gate` + `zizhan-haptics` + `zizhan-audio-session18` PASS | `TODO` | |
 
@@ -687,7 +687,7 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-326** | `HUMAN_CHECKLIST.md` 同步 `gpu-v17` 离线在场包与 70 款矩阵 | 更新 `docs/progress/HUMAN_CHECKLIST.md` 同步最新 `gpu-v17` 离线在场包 SHA-256 与 15 分钟精简剧本 | `repo-hygiene.py` 4/4 PASS | `TODO` | |
+| **DU-326** | `HUMAN_CHECKLIST.md` 同步 `gpu-v17` 离线在场包与 70 款矩阵 | 更新 `docs/progress/HUMAN_CHECKLIST.md` 同步最新 `gpu-v17` 离线在场包 SHA-256 与 15 分钟精简剧本 | `repo-hygiene.py` 4/4 PASS | `DONE` | 2026-12-11：[HUMAN_CHECKLIST.md](HUMAN_CHECKLIST.md) 已同步 `next-fix-1211-v17-attended`（`161c93c06641…`）、`fix-phase15-v62-64g`、零拔插 Fastboot 突破与 70 款矩阵（66 已装 / 57 实机渲染 PASS） |
 | **DU-327** | 手机只读健康巡检 + `lan-rescue preflight-host` | 只读核查 Android 电量/温度/无线自救（严禁碰 fastboot）+ `lan-rescue.py preflight-host` 校验 8/8 锚点与 100% 哈希一致 | `preflight-host ok=true` | `TODO` | |
 | **DU-328** | `DAILY-USE-ARCHITECTURE.zh.md` 同步最新安全防线说明 | 补充 `ZizhanSlpiSensors` 时钟回拨修复、`daily-use-regression.py` 镜像级静音扫描与 CI 防超时治理说明 | `repo-hygiene.py` 4/4 PASS | `TODO` | |
 | **DU-329** | Phase 15 全量三大主机套件 + 50+ 静态审计 + `porting-record` 终审 | 实跑三大主机套件 + `static-audit-shorten` (50+) + `xnu-patch-format` + `repo-hygiene` (4/4) + `porting-record` (16/16) | 100% PASS | `TODO` | |

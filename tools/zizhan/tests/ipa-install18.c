@@ -418,6 +418,7 @@ static void test_http8088_content_length_and_part_guards(void) {
     assert(strcmp(zizhan_ipa_http_err_code(409), "ERR_BUSY_INSTALL_IN_PROGRESS") == 0);
     assert(strcmp(zizhan_ipa_http_err_code(411), "ERR_LENGTH_REQUIRED") == 0);
     assert(strcmp(zizhan_ipa_http_err_code(413), "ERR_PAYLOAD_TOO_LARGE") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(431), "ERR_REQUEST_HEADER_FIELDS_TOO_LARGE") == 0);
     assert(strcmp(zizhan_ipa_http_err_code(507), "ERR_INSUFFICIENT_STORAGE") == 0);
     assert(strcmp(zizhan_ipa_http_err_code(500), "ERR_INSTALL_FAILED") == 0);
 }
@@ -740,6 +741,60 @@ static void test_du294_deep_appex_paths_and_oversized_codedirectory_fuzz(void) {
     free(bin);
 }
 
+static void test_du315_three_slice_universal_fat_and_unaligned_fuzz(void) {
+    /* DU-315: 3-slice Universal FAT (armv7 + x86_64 + arm64) extraction & unaligned slice rejection */
+    const size_t slice_len = 0x4200u;
+    const size_t cap = 0x20000u;
+    uint8_t *fat = (uint8_t *)calloc(1u, cap);
+    assert(fat != NULL);
+
+    /* FAT_MAGIC (0xcafebabe), nfat_arch = 3 */
+    zizhan_ipa_put_be32(fat + 0u, 0xcafebabeu);
+    zizhan_ipa_put_be32(fat + 4u, 3u);
+
+    /* Arch 0: armv7 (cputype=12, cpusubtype=9) at 0x4000, size 0x1000 */
+    zizhan_ipa_put_be32(fat + 8u, 12u);
+    zizhan_ipa_put_be32(fat + 12u, 9u);
+    zizhan_ipa_put_be32(fat + 16u, 0x4000u);
+    zizhan_ipa_put_be32(fat + 20u, 0x1000u);
+    zizhan_ipa_put_be32(fat + 24u, 12u);
+
+    /* Arch 1: x86_64 (cputype=0x01000007, cpusubtype=3) at 0x8000, size 0x1000 */
+    zizhan_ipa_put_be32(fat + 28u, 0x01000007u);
+    zizhan_ipa_put_be32(fat + 32u, 3u);
+    zizhan_ipa_put_be32(fat + 36u, 0x8000u);
+    zizhan_ipa_put_be32(fat + 40u, 0x1000u);
+    zizhan_ipa_put_be32(fat + 44u, 12u);
+
+    /* Arch 2: arm64 (cputype=0x0100000c, cpusubtype=0) at 0xc000, size slice_len */
+    const uint32_t arm64_off = 0xc000u;
+    zizhan_ipa_put_be32(fat + 48u, 0x0100000cu);
+    zizhan_ipa_put_be32(fat + 52u, 0u);
+    zizhan_ipa_put_be32(fat + 56u, arm64_off);
+    zizhan_ipa_put_be32(fat + 60u, (uint32_t)slice_len);
+    zizhan_ipa_put_be32(fat + 64u, 14u);
+
+    build_synthetic_macho64(fat + arm64_off, slice_len, 1, 0u);
+    const size_t total_len = arm64_off + slice_len;
+
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(fat, total_len, &rep) == ZIZHAN_IPA_OK);
+    assert(rep.cputype == 0x0100000cu);
+    assert(rep.slice_offset == arm64_off);
+    assert(rep.slice_size == slice_len);
+
+    /* Unaligned / truncated arm64 slice offset pointing past EOF must be rejected cleanly */
+    zizhan_ipa_put_be32(fat + 56u, (uint32_t)(total_len - 13u));
+    ZizhanMachoReport rep_bad;
+    assert(zizhan_macho_inspect(fat, total_len, &rep_bad) != ZIZHAN_IPA_OK);
+
+    /* Slice offset overlapping FAT header (offset=3, unaligned) -> invalid Mach-O magic rejected */
+    zizhan_ipa_put_be32(fat + 56u, 3u);
+    assert(zizhan_macho_inspect(fat, total_len, &rep_bad) != ZIZHAN_IPA_OK);
+
+    free(fat);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -755,6 +810,7 @@ int main(void) {
     test_du257_oversized_entitlements_and_codesig_overflow_fuzz();
     test_du273_concurrent_install_mutex_and_part_cleanup();
     test_du294_deep_appex_paths_and_oversized_codedirectory_fuzz();
+    test_du315_three_slice_universal_fat_and_unaligned_fuzz();
     puts("PASS ipa-install18");
     return 0;
 }

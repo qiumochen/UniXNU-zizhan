@@ -168,10 +168,14 @@ def check_unattended_image_safe(image_path: Path) -> tuple[bool, str]:
             )
 
     if image_path.is_file():
+        import re as _re
         img_raw = image_path.read_bytes()
-        for tok in UNATTENDED_FORBIDDEN_TOKENS:
-            if tok.encode("ascii") in img_raw:
-                return False, f"refused forbidden unattended token '{tok}' embedded in {image_path.name}"
+        # Scan only embedded unixnu.toml args="..." strings, not kernel .rodata literals (e.g. help/log strings).
+        for m in _re.finditer(rb'args\s*=\s*"([^"\r\n]+)"', img_raw):
+            args_txt = m.group(1).decode("utf-8", errors="ignore")
+            for tok in UNATTENDED_FORBIDDEN_TOKENS:
+                if tok in args_txt:
+                    return False, f"refused forbidden unattended token '{tok}' in {image_path.name} args"
     return True, "ok"
 
 

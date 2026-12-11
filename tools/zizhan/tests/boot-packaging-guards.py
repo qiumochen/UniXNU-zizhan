@@ -320,10 +320,17 @@ class BootPackagingGuardsTests(unittest.TestCase):
                 b"zizhan_pulse_dry=0",
                 b"zizhan_haptics_dry=0",
             ):
-                img.write_bytes(b"zizhan_pulse_dry=1 pong_autoreset=300 " + bad_tok + b"\x00")
+                img.write_bytes(b'version = 1\n[[entry]]\nargs = "zizhan_pulse_dry=1 pong_autoreset=300 ' + bad_tok + b'"\n')
                 ok, reason = reg.check_unattended_image_safe(img)
                 self.assertFalse(ok, f"Expected refusal for {bad_tok!r}, got ok")
                 self.assertTrue(len(reason) > 0)
+            # Kernel .rodata log string containing zizhan_user_present=1 outside args="..." must NOT false-positive
+            img.write_bytes(
+                b'version = 1\n[[entry]]\nargs = "zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=300"\n'
+                b"ZIZHAN_CAM_PROBE: SKIP mode=%u needs zizhan_user_present=1\x00"
+            )
+            ok_rodata, reason_rodata = reg.check_unattended_image_safe(img)
+            self.assertTrue(ok_rodata, f"Unexpected refusal on kernel rodata literal: {reason_rodata}")
             # Missing pong_autoreset must be refused by verify_boot_image_autoreset
             img.write_bytes(
                 b"ANDROID!" + b"\x00" * 4096 +

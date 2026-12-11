@@ -720,10 +720,24 @@ static const char *ui_text(id object,const char *selector)
 /* The console path drops the top bit of every byte: non-ASCII UTF-8 goes out as \xHH (tools/zizhan/mac/settings-ui.py decodes it). */
 static const char *ui_escape(const char *text,char *out,size_t size)
 {
+    if(!out || size==0) {
+        return "";
+    }
+    if(!text) {
+        out[0]='\0';
+        return out;
+    }
     size_t k=0;
     for(const unsigned char *p=(const unsigned char *)text;*p && k+5<size;p++) {
-        if(*p>=0x20 && *p<0x7f && *p!='\\')out[k++]=(char)*p;
-        else k+=(size_t)snprintf(out+k,size-k,"\\x%02x",*p);
+        if(*p>=0x20 && *p<0x7f && *p!='\\') {
+            out[k++]=(char)*p;
+        } else {
+            int n=snprintf(out+k,size-k,"\\x%02x",*p);
+            if(n<0 || (size_t)n>=size-k) {
+                break;
+            }
+            k+=(size_t)n;
+        }
     }
     out[k]='\0';return out;
 }
@@ -809,14 +823,19 @@ static void ui_battery_inputs(unsigned pass)
     if(!c)return;
     const char *ints[]={"getManagementState","getBatteryHealthServiceState","getBatteryHealthServiceFlags","isQMaxUnknown",
                         "genuineBatteryStatus","batteryDataUnavailable","deviceSupportsCPMS"};
-    char out[400];size_t k=0;
+    char out[400]="";size_t k=0;
     for(unsigned i=0;i<sizeof(ints)/sizeof(ints[0]);i++) {
         SEL sel=sel_registerName(ints[i]);
-        if(!class_getClassMethod(c,sel))continue;
+        if(!class_getClassMethod(c,sel)) {
+            continue;
+        }
         const bool boolean=!strncmp(ints[i],"is",2) || !strncmp(ints[i],"device",6) || !strncmp(ints[i],"battery",7);
         const long value=boolean?(long)((BOOL(*)(id,SEL))objc_msgSend)((id)c,sel):(long)((int(*)(id,SEL))objc_msgSend)((id)c,sel);
-        k+=(size_t)snprintf(out+k,sizeof(out)-k,"%s=%ld ",ints[i],value);
-        if(k>=sizeof(out))break;
+        int n=snprintf(out+k,sizeof(out)-k,"%s=%ld ",ints[i],value);
+        if(n<0 || (size_t)n>=sizeof(out)-k) {
+            break;
+        }
+        k+=(size_t)n;
     }
     SEL percent=sel_registerName("getBatteryMaximumCapacityPercentWithError:");
     if(class_getClassMethod(c,percent)) {
@@ -961,7 +980,7 @@ void pong_settings18_start(void)
         for(unsigned i=0;i<4;i++)dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)at[i]*NSEC_PER_SEC),dispatch_get_main_queue(),
             (void *)(uintptr_t)(i+1),ui_dump);
     }
-    char product[64]={0};size_t size=sizeof(product);
+    char product[64]={0};size_t size=sizeof(product)-1;
     phone_identity=sysctlbyname("hw.product",product,&size,NULL,0)==0 && !strcmp(product,"iPhone17,1");
     void (*set)(void(*)(id))=dlsym(RTLD_DEFAULT,"NSSetUncaughtExceptionHandler");
     void (*(*get)(void))(id)=dlsym(RTLD_DEFAULT,"NSGetUncaughtExceptionHandler");

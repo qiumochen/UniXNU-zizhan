@@ -482,6 +482,42 @@ def _compute_compat_grade(item: dict[str, Any]) -> str:
     return "A_NATIVE_READY"
 
 
+def summarize_preflight_batch(items: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize batch bundle-ID duplicates/version conflicts and SDK/min-OS distributions (DU-313)."""
+    by_bid: dict[str, list[dict[str, Any]]] = {}
+    sdk_dist: dict[str, int] = {}
+    min_os_dist: dict[str, int] = {}
+    for it in items:
+        bid = str(it.get("bundle_id") or "").strip()
+        if bid:
+            by_bid.setdefault(bid, []).append(it)
+        sdk_key = str(it.get("sdk_version") or "unknown")
+        sdk_dist[sdk_key] = sdk_dist.get(sdk_key, 0) + 1
+        min_key = str(it.get("min_os") or "unknown")
+        min_os_dist[min_key] = min_os_dist.get(min_key, 0) + 1
+
+    duplicates: list[dict[str, Any]] = []
+    for bid in sorted(by_bid):
+        group = by_bid[bid]
+        if len(group) > 1:
+            versions = sorted({str(x.get("version") or "unknown") for x in group})
+            duplicates.append(
+                {
+                    "bundle_id": bid,
+                    "count": len(group),
+                    "ipas": [str(x.get("ipa_name") or "") for x in group],
+                    "versions": versions,
+                    "version_conflict": len(versions) > 1,
+                }
+            )
+    return {
+        "unique_bundle_ids": len(by_bid),
+        "duplicate_bundle_ids": duplicates,
+        "sdk_distribution": dict(sorted(sdk_dist.items())),
+        "min_os_distribution": dict(sorted(min_os_dist.items())),
+    }
+
+
 def format_preflight_report_zh(items: Sequence[dict[str, Any]]) -> str:
     """Format a graded Chinese compatibility preflight report for one or more IPAs (DU-187)."""
     grade_zh = {
@@ -507,6 +543,16 @@ def format_preflight_report_zh(items: Sequence[dict[str, Any]]) -> str:
             f"| `{it.get('ipa_name', '')}` | `{it.get('bundle_id') or '-'}` | `{it.get('min_os') or '-'}` "
             f"| `{eng}` | {grade_zh.get(grade, grade)} | `{it.get('static_status')}` | {warn_str} |"
         )
+    batch_stats = summarize_preflight_batch(items)
+    if batch_stats["duplicate_bundle_ids"]:
+        lines.append("")
+        lines.append("## Bundle ID 重复与版本冲突")
+        for dup in batch_stats["duplicate_bundle_ids"]:
+            flag = "版本冲突" if dup["version_conflict"] else "同版本重复"
+            lines.append(
+                f"- `{dup['bundle_id']}` ({flag}, {dup['count']} 个): "
+                f"{', '.join(dup['ipas'])} / versions={', '.join(dup['versions'])}"
+            )
     lines.append("")
     return "\n".join(lines)
 
@@ -1667,7 +1713,17 @@ def main(argv: list[str] | None = None) -> int:
         for it in items:
             g = str(it.get("compat_grade") or "F_REJECTED")
             grade_counts[g] = grade_counts.get(g, 0) + 1
-        payload = {"schema": PREFLIGHT_SCHEMA, "count": len(items), "grade_counts": grade_counts, "items": items}
+        batch_summary = summarize_preflight_batch(items)
+        payload = {
+            "schema": PREFLIGHT_SCHEMA,
+            "count": len(items),
+            "grade_counts": grade_counts,
+            "unique_bundle_ids": batch_summary["unique_bundle_ids"],
+            "duplicate_bundle_ids": batch_summary["duplicate_bundle_ids"],
+            "sdk_distribution": batch_summary["sdk_distribution"],
+            "min_os_distribution": batch_summary["min_os_distribution"],
+            "items": items,
+        }
         if out_p is not None:
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", src), encoding="utf-8")

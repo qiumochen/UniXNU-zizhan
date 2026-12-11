@@ -423,9 +423,13 @@ PHONE_FACTORY(3)
 #undef PHONE_FACTORY
 static void phone_presentation(void)
 {
-    if(!phone_ui_process || statusbar_factory_count)return;
-    char product[64]={0};size_t size=sizeof(product);
-    if(sysctlbyname("hw.product",product,&size,NULL,0) || strcmp(product,"iPhone17,1"))return;
+    if(!phone_ui_process || statusbar_factory_count) {
+        return;
+    }
+    char product[64]={0};size_t size=sizeof(product)-1;
+    if(sysctlbyname("hw.product",product,&size,NULL,0) || strcmp(product,"iPhone17,1")) {
+        return;
+    }
     phone_remove_diagnostic_item();
     zizhan_pad_provider=zizhan_statusbar_provider("_UIStatusBarVisualProvider_Pad","ZizhanStatusBar18InnerPad");
     Class base=objc_lookUpClass("_UIStatusBarVisualProvider_DynamicSplitMedium");
@@ -1231,8 +1235,10 @@ static void phone_gestalt_image(const struct mach_header *header,intptr_t slide)
         lc=(const void *)((const char *)lc+lc->cmdsize);
     }
     if(!matched)return;
-    char product[64]={0};size_t size=sizeof(product);
-    if(sysctlbyname("hw.product",product,&size,NULL,0))return;
+    char product[64]={0};size_t size=sizeof(product)-1;
+    if(sysctlbyname("hw.product",product,&size,NULL,0)) {
+        return;
+    }
     gestalt_identity=!strcmp(product,"iPhone17,1")?1:(!strcmp(product,"iPad7,12")?2:0);
     if(!gestalt_identity)return;
     const uintptr_t offset=0xf00,entry=(uintptr_t)header+offset;

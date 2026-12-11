@@ -144,13 +144,14 @@ def write_synthetic_ipa(
     app_name: str = "SynthApp",
     bundle_id: str = "com.example.synthapp",
     min_os: str = "16.0",
+    version: str = "1.2.0",
     main_bin: bytes | None = None,
     extra_entries: list[tuple[str, bytes, int | None]] | None = None,
 ) -> Path:
     info = {
         "CFBundleIdentifier": bundle_id,
         "CFBundleExecutable": app_name,
-        "CFBundleShortVersionString": "1.2.0",
+        "CFBundleShortVersionString": version,
         "CFBundleVersion": "42",
         "MinimumOSVersion": min_os,
         "UIDeviceFamily": [1, 2],
@@ -700,6 +701,54 @@ class IpaCompatHostTests(unittest.TestCase):
             self.assertNotIn("WARN_HIGH_SDK_NO_FRAMEWORKS:27.1.0", by_name["hisdk_fw.ipa"]["warnings"])
             self.assertEqual(by_name["ios18.ipa"]["sdk_version"], "18.2.0")
             self.assertEqual(by_name["ios18.ipa"]["compat_grade"], "A_NATIVE_READY")
+
+    def test_du313_batch_dedup_and_sdk_distribution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du313-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            bdir = td_p / "batch"
+            bdir.mkdir()
+            write_synthetic_ipa(
+                bdir / "dup_v1.ipa",
+                app_name="DupOne",
+                bundle_id="com.example.dup",
+                min_os="15.0",
+                version="1.0.0",
+                main_bin=build_macho_arm64(sdk_version=(17, 5, 0), cd_ident="com.example.dup"),
+            )
+            write_synthetic_ipa(
+                bdir / "dup_v2.ipa",
+                app_name="DupTwo",
+                bundle_id="com.example.dup",
+                min_os="16.0",
+                version="2.0.0",
+                main_bin=build_macho_arm64(sdk_version=(18, 2, 0), cd_ident="com.example.dup"),
+            )
+            write_synthetic_ipa(
+                bdir / "uniq.ipa",
+                app_name="Uniq",
+                bundle_id="com.example.uniq",
+                min_os="15.0",
+                version="1.2.0",
+                main_bin=build_macho_arm64(sdk_version=(18, 2, 0), cd_ident="com.example.uniq"),
+            )
+            out_json = work_dir / "batch.json"
+            out_md = work_dir / "batch.md"
+            r = self._run_compat([
+                "preflight", "--batch-dir", str(bdir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--export-md", str(out_md), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["unique_bundle_ids"], 2)
+            self.assertEqual(len(doc["duplicate_bundle_ids"]), 1)
+            dup = doc["duplicate_bundle_ids"][0]
+            self.assertEqual(dup["bundle_id"], "com.example.dup")
+            self.assertTrue(dup["version_conflict"])
+            self.assertEqual(dup["versions"], ["1.0.0 (42)", "2.0.0 (42)"])
+            self.assertEqual(doc["sdk_distribution"], {"17.5.0": 1, "18.2.0": 2})
+            self.assertEqual(doc["min_os_distribution"], {"15.0": 2, "16.0": 1})
+            self.assertIn("Bundle ID 重复与版本冲突", out_md.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

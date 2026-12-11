@@ -25,7 +25,7 @@ class Attach:
         self.kick_interval = kick_interval
         self.initial_wait = initial_wait
         self.pre_reset_dwc3 = bool(pre_reset_dwc3)
-        self.zero_fb_max_kicks = int(zero_fb_max_kicks)
+        self.zero_fb_max_kicks = None if zero_fb_max_kicks is None else int(zero_fb_max_kicks)
         self.serial = os.environ.get("ANDROID_SERIAL")
         self.events = []
         self.previous = None
@@ -226,7 +226,7 @@ class Attach:
             return False
         seen_any_fb = any((e.get("fastboot_objects") or 0) > 0 for e in self.events if e.get("phase") == "usb")
         eff_kicks = self.max_kicks
-        if not seen_any_fb and self.zero_fb_max_kicks > 0:
+        if not seen_any_fb and self.zero_fb_max_kicks is not None:
             eff_kicks = min(eff_kicks, self.zero_fb_max_kicks)
         for attempt in range(1, eff_kicks + 1):
             if self.clock() >= self.deadline:
@@ -298,12 +298,13 @@ def main():
     parser.add_argument("--pre-reset-dwc3", action="store_true",
                         default=os.environ.get("ZIZHAN_PRE_USB_RESET", "0") == "1",
                         help="opt-in: detach/rebind Android dwc3 over LAN before adb reboot bootloader (DU-252)")
-    parser.add_argument("--zero-fb-max-kicks", type=int, default=0,
-                        help="optional cap on kicks when 0 fastboot USB objects were seen (0 = use --max-kicks)")
+    parser.add_argument("--zero-fb-max-kicks", type=int, default=None,
+                        help="optional cap on kicks when 0 fastboot USB objects were seen (0 = skip kicks; omitted = use --max-kicks)")
     args = parser.parse_args()
     if (not 10 <= args.timeout <= 240 or not 1 <= args.settle <= 10
             or not 0 <= args.max_kicks <= 3 or not 1 <= args.kick_interval <= 90
-            or not 1 <= args.initial_wait <= 60 or not 0 <= args.zero_fb_max_kicks <= 3):
+            or not 1 <= args.initial_wait <= 60
+            or (args.zero_fb_max_kicks is not None and not 0 <= args.zero_fb_max_kicks <= 3)):
         parser.error("timeout 10..240, settle 1..10, max-kicks 0..3, kick-interval 1..90, initial-wait 1..60, zero-fb-max-kicks 0..3")
     work = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
     logs = work / "logs"

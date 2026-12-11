@@ -83,14 +83,18 @@ static inline ZizhanOuterFitAction zizhan_outer_fit_compute(
     if (screen_bounds.h > screen_bounds.w * 1.8) {
         return ZIZHAN_OUTER_FIT_NOOP;
     }
+    /* DU-714: Never halve an already-small screen bounds (even when was_fit!=0),
+     * ensuring target_w can never fall below zizhan_outer_rect_valid() minimum. */
+    if (screen_bounds.w < 900.0 || screen_bounds.h < 900.0) {
+        return ZIZHAN_OUTER_FIT_NOOP;
+    }
     /* Preserve Stage Manager / Split View / Slide Over non-fullscreen windows. */
     const int is_full_win =
         (was_fit != 0) ||
         (fabs(cur_frame.x - screen_bounds.x) <= 4.0 &&
          fabs(cur_frame.y - screen_bounds.y) <= 4.0 &&
          cur_frame.w >= screen_bounds.w - 2.0 &&
-         cur_frame.h >= screen_bounds.h - 2.0 &&
-         screen_bounds.w >= 900.0 && screen_bounds.h >= 900.0);
+         cur_frame.h >= screen_bounds.h - 2.0);
     if (!is_full_win) {
         return ZIZHAN_OUTER_FIT_NOOP;
     }
@@ -100,6 +104,9 @@ static inline ZizhanOuterFitAction zizhan_outer_fit_compute(
     target.y = screen_bounds.y;
     target.w = target_w;
     target.h = screen_bounds.h;
+    if (!zizhan_outer_rect_valid(target)) {
+        return ZIZHAN_OUTER_FIT_NOOP;
+    }
     if (zizhan_outer_rects_equal(cur_frame, target)) {
         return ZIZHAN_OUTER_FIT_NOOP;
     }

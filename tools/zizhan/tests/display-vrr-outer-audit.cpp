@@ -213,6 +213,21 @@ static void test_du691_rapid_10x_fold_unfold_with_lockscreen_banner(void) {
   }
 }
 
+static void test_du714_small_screen_and_was_fit_bounds(void) {
+  /* DU-714: Even when was_fit==1, compact/transient screen_bounds (<900 pt) must
+   * NEVER be halved into an invalid sub-64pt strip; unfold still restores safely. */
+  const ZizhanOuterRect tiny_scr = {0.0, 0.0, 100.0, 100.0};
+  const ZizhanOuterRect mid_scr = {0.0, 0.0, 600.0, 800.0};
+  const ZizhanOuterRect prev_fit = {270.0, 0.0, 540.0, 958.0};
+  ZizhanOuterRect out = {-1.0, -1.0, -1.0, -1.0};
+  assert(zizhan_outer_fit_compute(1, 1, tiny_scr, prev_fit, &out) == ZIZHAN_OUTER_FIT_NOOP);
+  assert(zizhan_outer_fit_compute(1, 1, mid_scr, prev_fit, &out) == ZIZHAN_OUTER_FIT_NOOP);
+  /* Unfold with valid compact screen still restores cleanly to screen_bounds */
+  assert(zizhan_outer_fit_compute(0, 1, mid_scr, prev_fit, &out) == ZIZHAN_OUTER_FIT_RESTORE);
+  assert(zizhan_outer_rect_valid(out) == 1);
+  assert(fabs(out.w - 600.0) < 0.1 && fabs(out.h - 800.0) < 0.1);
+}
+
 int main(void) {
   test_du206_lid_and_outer_edge();
   test_du207_vrr_cadence_and_wrap();
@@ -221,6 +236,7 @@ int main(void) {
   test_du241_multitouch_id_reuse_and_fold_seam_bounds();
   test_du282_1000_random_window_geometry_fuzz();
   test_du691_rapid_10x_fold_unfold_with_lockscreen_banner();
-  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards, DU-241/DU-282 1000-fuzz, DU-691 10x fold/banner)");
+  test_du714_small_screen_and_was_fit_bounds();
+  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards, DU-241/DU-282 1000-fuzz, DU-691 10x fold/banner, DU-714 small-screen bounds)");
   return 0;
 }

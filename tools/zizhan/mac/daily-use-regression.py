@@ -187,6 +187,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": False,
     },
     {
+        "id": "wave-phase43-cam-burst-apps15",
+        "title": "gpu-v24 (phase37-v24-silent) + fix-phase40-v68b-64g: 10x Mixed Camera Burst (DU-173), 15-App Resident BO Check (DU-176), 5x ZizhanAutosleepGuard Stress (DU-178) & Final gfxprobe (DU-234/DU-715)",
+        "items": ["DU-173", "DU-176", "DU-178", "DU-234", "DU-711", "DU-715"],
+        "estimated_min": 12,
+        "needs_special_image": False,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

@@ -52,6 +52,7 @@ def main():
         "sysctl-no-eagain.py",
         "zizhan-apns-proto.py",
         "zizhan-notify-relay.py",
+        "run-wave-phase43.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

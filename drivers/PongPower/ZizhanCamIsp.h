@@ -189,22 +189,10 @@ static inline void zizhan_camcc_pll3_disable(const ZizhanCamCcOps *o) {
     o->write(o->context, base + 0x04u, 0u);
 }
 
-/* Pulse CAM_CC_IFE_0_BCR (+0x11000, BIT(0), camcc-sm8450.c:2895) to hardware-reset VFE_0 / IFE_0.
- * VFE_680 has no internal software reset register (+0x0030 is TOP_IRQ_CMD); pulsing IFE_0_BCR clears
- * wedged CCIF state, BUS_WR address FIFOs, and sticky violation status across retries/sessions. */
-static inline int zizhan_camcc_ife0_bcr_reset(const ZizhanCamCcOps *o) {
-    if (!o || !o->read || !o->write || !o->pause_us) {
-        return ZizhanCamCcArgument;
-    }
-    const uint32_t cur = o->read(o->context, 0x11000u);
-    o->write(o->context, 0x11000u, cur | 1u);
-    o->pause_us(o->context, 20);
-    o->write(o->context, 0x11000u, cur & ~1u);
-    o->pause_us(o->context, 20);
-    return ZizhanCamCcOk;
-}
-
-/* Bring up full IFE_0 + CSID_0 power domain and clocks (requires titan_top_gdsc + PLL0 already on). */
+/* Bring up full IFE_0 + CSID_0 power domain and clocks (requires titan_top_gdsc + PLL0 already on).
+ * Note: SM8475 VFE_0 (cam_vfe_top_ver4.c:708 / camss-vfe-680.c:111 / zizhan-live.dts cam_vfe0) has no
+ * BCR reset; hot-pulsing CAM_CC_IFE_0_BCR (+0x11000) while clocks/GDSC are active desynchronizes the
+ * CSID_0 <-> IFE_0 RUP/CCIF bridge so RDI0 RUP_DONE (BIT 23) never latches (rdi0=0x11e00, bytes=0/0). */
 static inline int zizhan_camcc_ife0_clocks_on(const ZizhanCamCcOps *o, unsigned *stage_out) {
     if (stage_out) { *stage_out = 0; }
     if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return ZizhanCamCcArgument; }
@@ -243,7 +231,6 @@ static inline int zizhan_camcc_ife0_clocks_on(const ZizhanCamCcOps *o, unsigned 
             return ZizhanCamCcTimeout;
         }
     }
-    (void)zizhan_camcc_ife0_bcr_reset(o);
     if (stage_out) { *stage_out = 4; }
     return ZizhanCamCcOk;
 }
@@ -258,6 +245,17 @@ static inline void zizhan_camcc_ife0_clocks_off(const ZizhanCamCcOps *o) {
     (void)zizhan_camcc_rcg_cfg(o, 0x13174u, 0u, 1u);
     zizhan_camcc_pll3_disable(o);
     (void)zizhan_camcc_gdsc(o, 0x11004u, 0);
+}
+
+/* Power-cycle ife_0_gdsc (+0x11004) with branch clocks gated off first to hardware-reset VFE_0 / IFE_0
+ * cleanly between retry candidates without hot-pulsing CAM_CC_IFE_0_BCR. */
+static inline int zizhan_camcc_ife0_gdsc_reset(const ZizhanCamCcOps *o) {
+    if (!o || !o->read || !o->write || !o->pause_us || !o->polls) {
+        return ZizhanCamCcArgument;
+    }
+    zizhan_camcc_ife0_clocks_off(o);
+    o->pause_us(o->context, 50);
+    return zizhan_camcc_ife0_clocks_on(o, NULL);
 }
 
 /* CSIPHY 3PH v2.1.2/2.1.3 Gen2 2PH 4-lane D-PHY (regs->offset = 0x1000, camss-csiphy-3ph-1-0.c). */
@@ -514,11 +512,14 @@ static inline void zizhan_csid_lite_start_rdi0_ex(const ZizhanCamCcOps *csid, ui
 /* Full CSID_0 (0x0acb7000, qcom,csid680_110) RDI0 stream configuration matching Qualcomm
  * cam_ife_csid_hw_ver2.c + camss-csid-680.c:
  *  - omit CSID-lite CFG0 bits 6/8 and CFG1 bit 10;
- *  - keep DROP_H/V | CROP_H/V (CFG1 bits 8:5) cleared when crop/drop windows are unused, and initialize
- *    drop periods/patterns and ERR_RECOVERY_CFG0 (+0x514 = 0x9);
- *  - support both DECODE_PAYLOAD (0xf, decode_raw10=0) and CamX native DECODE_RAW10 (0x2, decode_raw10=1)
- *    with PACKING_MIPI (BIT(15));
- *  - assert RUP|AUP (+0x018) BEFORE resuming RDI0 (+0x504 = 1, RESUME_AT_FRAME_BOUNDARY). */
+ *  - decode_raw10=1 (CamX native C-PHY RAW10, cam_ife_csid_common.c:244,290 + cam_ife_csid_hw_ver2.c:3246-3312):
+ *    DECODE_RAW10 (0x2) + PACKING_MIPI (BIT 15), crop/drop bits 8:5 cleared, ERR_RECOVERY_CFG0 (+0x514 = 0x9)
+ *    written after PATH_EN (BIT 31);
+ *  - decode_raw10=0 (camss-csid-680.c:234-311 payload pass-through):
+ *    DECODE_PAYLOAD (0xf) + PACKING_MIPI (BIT 15) + default pass-through CROP/DROP (0xf << 5);
+ *  - enable FORMAT_MEASURE_EN (CFG1 BIT 3, +0x580 = 0x1f) so +0x588/+0x58c report measured lines/words;
+ *  - never write +0x540 (aliased in cam_ife_csid680.h:617-618), only zero FRM_DROP_PERIOD (+0x544 = 0);
+ *  - assert RUP|AUP (+0x018 = 0x100010) then resume RDI0 (+0x504 = 1, RESUME_AT_FRAME_BOUNDARY). */
 static inline void zizhan_csid0_start_rdi0_vc_ex(const ZizhanCamCcOps *csid, uint8_t csiphy_id,
                                                  uint8_t lanes, uint16_t lane_assign, int is_cphy,
                                                  uint8_t vc, int decode_raw10) {
@@ -527,23 +528,25 @@ static inline void zizhan_csid0_start_rdi0_vc_ex(const ZizhanCamCcOps *csid, uin
     }
     const uint8_t ln = (lanes >= 1u && lanes <= 4u) ? lanes : (is_cphy ? 3u : 4u);
     const uint32_t dec_fmt = decode_raw10 ? ZIZHAN_CAM_DEC_RAW10 : ZIZHAN_CAM_DEC_PAYLOAD;
-    csid->write(csid->context, 0x504u, 0u);         /* HALT_AT_FRAME_BOUNDARY while programming */
-    csid->write(csid->context, 0x514u, 0x9u);       /* ERR_RECOVERY_CFG0 (cam_ife_csid_hw_ver2.c:3294) */
-    csid->write(csid->context, 0x540u, 1u);         /* FRM_DROP_PATTERN */
-    csid->write(csid->context, 0x544u, 0u);         /* FRM_DROP_PERIOD(0) */
-    csid->write(csid->context, 0x548u, 1u);         /* IRQ_SUBSAMPLE_PATTERN */
-    csid->write(csid->context, 0x54cu, 0u);         /* IRQ_SUBSAMPLE_PERIOD */
-    csid->write(csid->context, 0x558u, 1u);         /* PIX_DROP_PATTERN */
-    csid->write(csid->context, 0x55cu, 0u);         /* PIX_DROP_PERIOD */
-    csid->write(csid->context, 0x560u, 1u);         /* LINE_DROP_PATTERN */
-    csid->write(csid->context, 0x564u, 0u);         /* LINE_DROP_PERIOD */
+    csid->write(csid->context, 0x544u, 0u);         /* FRM_DROP_PERIOD(0) (camss-csid-680.c:248) */
     const uint32_t rdi_cfg0 = (dec_fmt << 12) |
                               (ZIZHAN_CAM_DT_RAW10 << 16) |
                               ((uint32_t)(vc & 0x1fu) << 22);
     csid->write(csid->context, 0x500u, rdi_cfg0);
-    /* RDI_CFG1: TIMESTAMP_STB_FRAME | BYTE_CNTR | TIMESTAMP | PACKING_MIPI (crop/drop disabled) */
-    csid->write(csid->context, 0x510u, (1u << 0) | (1u << 2) | (1u << 4) | (1u << 15));
+    /* RDI_CFG1: TIMESTAMP_STB_FRAME | BYTE_CNTR | FORMAT_MEASURE_EN | TIMESTAMP | PACKING_MIPI */
+    uint32_t rdi_cfg1 = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 15);
+    if (!decode_raw10) {
+        rdi_cfg1 |= (0xfu << 5);                    /* camss-csid-680.c default pass-through CROP/DROP */
+    }
+    csid->write(csid->context, 0x510u, rdi_cfg1);
+    csid->write(csid->context, 0x54cu, 0u);         /* IRQ_SUBSAMPLE_PERIOD */
+    csid->write(csid->context, 0x548u, 1u);         /* IRQ_SUBSAMPLE_PATTERN */
+    csid->write(csid->context, 0x504u, 0u);         /* HALT_AT_FRAME_BOUNDARY before PATH_EN */
     csid->write(csid->context, 0x500u, rdi_cfg0 | 0x80000000u);
+    if (decode_raw10) {
+        csid->write(csid->context, 0x514u, 0x9u);   /* ERR_RECOVERY_CFG0 after PATH_EN (cam_ife_csid_hw_ver2.c:3294) */
+    }
+    csid->write(csid->context, 0x580u, 0x1fu);      /* FORMAT_MEASURE_CFG0 (cam_ife_csid_hw_ver2.c:3310) */
 
     uint32_t rx0 = ((uint32_t)(ln - 1u)) | ((uint32_t)lane_assign << 4) |
                    ((uint32_t)(csiphy_id + 1u) << 20);
@@ -863,10 +866,10 @@ static inline void zizhan_vfe0_wm24_start_dual(const ZizhanCamCcOps *vfe, uint32
                                                int wm_mode) {
     if (!vfe || !vfe->write) { return; }
     const uint32_t frame_bytes = (uint32_t)stride * (uint32_t)height;
-    vfe->write(vfe->context, 0x0018u, 0xffffffffu); /* TOP core_cgc_ovd_0 (cam_vfe680_110.h:34) */
-    vfe->write(vfe->context, 0x001cu, 0xffffffffu); /* TOP core_cgc_ovd_1 (cam_vfe680_110.h:35) */
-    vfe->write(vfe->context, 0x0020u, 0xffffffffu); /* TOP ahb_cgc_ovd (cam_vfe680_110.h:36) */
-    vfe->write(vfe->context, 0x0c08u, 0xffffffffu); /* BUS_WM_CGC_OVERRIDE (required on full IFE_0) */
+    /* Only ungate BUS_WM_CGC_OVERRIDE (+0x0c08, 28 WMs = 0x07ffffff/0x0fffffff; camss-vfe-gen3.c:30).
+     * Never write undocumented VFE_0 TOP +0x0018/+0x001c/+0x0020 (untouched by cam_vfe_top_ver4.c & camss). */
+    vfe->write(vfe->context, 0x0c08u, 0x07ffffffu); /* BUS_WM_CGC_OVERRIDE (WM0..WM26 incl. WM24) */
+    vfe->write(vfe->context, 0x0cdcu, 0u);          /* BUS_WR TEST_BUS_CTRL */
     vfe->write(vfe->context, 0x0034u, 0u);          /* TOP_IRQ0_MASK (polled) */
     vfe->write(vfe->context, 0x0038u, 0u);          /* TOP_IRQ1_MASK (polled) */
     vfe->write(vfe->context, 0x003cu, 0xffffffffu); /* TOP_IRQ0_CLEAR */

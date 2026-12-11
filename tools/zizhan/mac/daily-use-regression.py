@@ -651,9 +651,18 @@ def format_wave_report_markdown(plan: dict[str, Any], results: list[dict[str, An
     return "\n".join(lines)
 
 
-def summarize_soak_checkpoints(checkpoints: list[dict[str, Any]], max_temp_c: float = 42.0) -> dict[str, Any]:
-    """DU-323: Summarize incremental 60m soak checkpoints (resume offset, peak temp, battery delta, alert)."""
-    if not checkpoints:
+def summarize_soak_checkpoints(
+    checkpoints: list[dict[str, Any]] | dict[str, Any],
+    max_temp_c: float = 42.0,
+    max_thermal_lvl: int = 3,
+) -> dict[str, Any]:
+    """DU-323/DU-606: Summarize incremental 60m soak checkpoints (supports both legacy temp_c/batt_pct
+    and live run-soak60.py soak60-checkpoint.json series with batt_soc_pct/batt_mv/cpu_thermal_lvl)."""
+    if isinstance(checkpoints, dict):
+        items = checkpoints.get("series") if isinstance(checkpoints.get("series"), list) else []
+    else:
+        items = checkpoints or []
+    if not items:
         return {
             "schema": "zizhan-soak-ckpt-v1",
             "count": 0,
@@ -661,23 +670,49 @@ def summarize_soak_checkpoints(checkpoints: list[dict[str, Any]], max_temp_c: fl
             "resume_round": 1,
             "peak_temp_c": None,
             "batt_delta_pct": 0,
+            "batt_mv_delta": 0,
+            "max_cpu_thermal_lvl": 0,
+            "max_gpu_thermal_lvl": 0,
+            "max_reconnect_s": 0.0,
+            "hb_fail_total": 0,
             "thermal_alert": False,
             "verdict": "EMPTY",
         }
-    temps = [float(c["temp_c"]) for c in checkpoints if isinstance(c.get("temp_c"), (int, float))]
-    batts = [int(c["batt_pct"]) for c in checkpoints if isinstance(c.get("batt_pct"), (int, float))]
-    ok_rounds = [int(c.get("round", idx + 1)) for idx, c in enumerate(checkpoints) if c.get("ok", True)]
+    temps = [float(c["temp_c"]) for c in items if isinstance(c.get("temp_c"), (int, float))]
+    batts = [
+        int(c["batt_pct"]) if isinstance(c.get("batt_pct"), (int, float)) else int(c["batt_soc_pct"])
+        for c in items
+        if isinstance(c.get("batt_pct"), (int, float)) or isinstance(c.get("batt_soc_pct"), (int, float))
+    ]
+    mvs = [int(c["batt_mv"]) for c in items if isinstance(c.get("batt_mv"), (int, float))]
+    cpu_lvls = [int(c["cpu_thermal_lvl"]) for c in items if isinstance(c.get("cpu_thermal_lvl"), (int, float))]
+    gpu_lvls = [int(c["gpu_thermal_lvl"]) for c in items if isinstance(c.get("gpu_thermal_lvl"), (int, float))]
+    reconns = [float(c["reconnect_s"]) for c in items if isinstance(c.get("reconnect_s"), (int, float))]
+    hb_fails = [int(c["hb_fail"]) for c in items if isinstance(c.get("hb_fail"), (int, float))]
+    ok_rounds = [int(c.get("round", idx + 1)) for idx, c in enumerate(items) if c.get("ok", True)]
     peak_temp = max(temps) if temps else None
     batt_delta = (batts[-1] - batts[0]) if len(batts) >= 2 else 0
-    thermal_alert = (peak_temp is not None) and (peak_temp >= max_temp_c)
-    all_ok = len(ok_rounds) == len(checkpoints) and not thermal_alert
+    mv_delta = (mvs[-1] - mvs[0]) if len(mvs) >= 2 else 0
+    max_cpu_lvl = max(cpu_lvls) if cpu_lvls else 0
+    max_gpu_lvl = max(gpu_lvls) if gpu_lvls else 0
+    thermal_alert = (
+        (peak_temp is not None and peak_temp >= max_temp_c)
+        or max_cpu_lvl >= max_thermal_lvl
+        or max_gpu_lvl >= max_thermal_lvl
+    )
+    all_ok = len(ok_rounds) == len(items) and not thermal_alert
     return {
         "schema": "zizhan-soak-ckpt-v1",
-        "count": len(checkpoints),
+        "count": len(items),
         "completed_rounds": len(ok_rounds),
         "resume_round": (max(ok_rounds) + 1) if ok_rounds else 1,
         "peak_temp_c": round(peak_temp, 2) if peak_temp is not None else None,
         "batt_delta_pct": batt_delta,
+        "batt_mv_delta": mv_delta,
+        "max_cpu_thermal_lvl": max_cpu_lvl,
+        "max_gpu_thermal_lvl": max_gpu_lvl,
+        "max_reconnect_s": round(max(reconns), 2) if reconns else 0.0,
+        "hb_fail_total": max(hb_fails) if hb_fails else 0,
         "thermal_alert": thermal_alert,
         "verdict": "PASS" if all_ok else "WARN",
     }

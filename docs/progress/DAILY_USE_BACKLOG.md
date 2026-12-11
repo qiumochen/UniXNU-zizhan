@@ -1166,7 +1166,24 @@
 | **DU-602** | `tools/zizhan/tests/boot-packaging-guards.py` 扩展校验 `out/phase30-v21-silent`、`out/carbon-r3-du14-v21-silent` 与 `out/next-fix-1211-v21-attended` 全部静态门禁 | 确认 0 重复键、`cmdline <= 1020 B`、`ADT > 600 KB`、attended 拒启 `rc=2` | `boot-packaging-guards.py` PASS | `DONE` | 2026-12-11：`boot-packaging-guards.py` 8/8 PASS + 全部 3 套 `v21` 镜像静态校验全绿（`rc=0`/`rc=0`/`rc=2`, `dups=[]`, `ADT=642 KB`） |
 | **DU-603** | 只读审计 `$ZIZHAN_SRC/work/` 与 `$ZIZHAN_SRC/out/` 磁盘占用趋势并更新只读空间报告（严守密封锚点与回退链零删除） | `lan-rescue.py preflight-host` 8/8 锚点与 6/6 哈希 100% 一致，余量 `>350 GiB` | `preflight-host ok=true` | `DONE` | 2026-12-11：`lan-rescue.py preflight-host` 返回 `ok=true, free_disk_gib=387.09, anchors=8/8 ok, handoff=6/6 ok` |
 | **DU-604** | Phase 31 全量三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `repo-hygiene` + `porting-record` 16/16 终审 | 100% PASS | 100% PASS | `TODO` | |
-| **DU-605** | Phase 31 收官与自动续补 Phase 32（保持活跃队列 >=5 项不断档） | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿 | GitHub CI 全绿，无缝续跑 | `TODO` | |
+| **DU-605** | Phase 31 收官与自动续补 Phase 32（保持活跃队列 >=5 项不断档） | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿 | GitHub CI 全绿，无缝续跑 | `TODO` | Phase 32（`DU-606..DU-615`）已先行自动续补 |
+
+---
+
+## 二（续三十）、Phase 32 长稳数据联动、息屏发现加固与收尾优化（`DU-606` .. `DU-615`，2026-12-11 自动续补）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-606** | `tools/zizhan/mac/daily-use-regression.py` 对齐 `run-soak60.py` 实盘 `soak60-checkpoint.json` 字段 | 兼容 `{"series": [...]}` 与 `batt_soc_pct`/`batt_mv`/`cpu_thermal_lvl`/`gpu_thermal_lvl`/`reconnect_s`/`hb_fail`，输出 `batt_mv_delta` 等时序汇总 + 单测 | `daily-use-regression.py` 12/12 PASS | `DONE` | 2026-12-11：升级 `summarize_soak_checkpoints()` 向下兼容并新增 `test_du606_soak60_live_series_schema`，12/12 PASS |
+| **DU-607** | `tools/zizhan/mac/zctl.py` `verify-wave` 自动透传 `camera_imx766` 与解析 `soak60-checkpoint.json` | 让 60m 长稳与相机波次一键输出完整 `verify-wave.json` + 单测 | `zctl-health.py` 20/20 PASS | `DONE` | 2026-12-11：升级 `verify_wave_dir()` 透传 `camera_imx766` 并输出 `soak60_summary`，`tests/zctl-health.py` 20/20 PASS |
+| **DU-608** | 修复 `tools/zizhan/mac/zctl.py` `/24` 兜底扫描 `0.25 s` 超时漏扫息屏换新 DHCP IP 缺陷 | `wave-soak60` 实测手机息屏且 DHCP 分配新 IP 时 `0.25 s` 漏扫；提升 `/24` 扫描至 `0.8 s × 64` 并发（~3.2 s 全扫完且兼容 3 参数 mock） | `zctl-health.py` 20/20 PASS | `DONE` | 2026-12-11：实盘抓获 `same_as_cache=False` 息屏漏扫缺陷并修复 `zctl.py` `/24` 并发探测超时至 `0.8 s × 64` |
+| **DU-609** | 双核 `gpu-v21b` / `ci-v21b` 按需重编（含 `DU-591` `IFE0_DIAG` 拆行，仅在需要时）与离线双包静态门禁对齐 | 双核 0 警告、离线包 `cmdline <= 1020 B`、`ADT > 600 KB`、`rc=0`/`rc=2` | 静态门禁全绿 | `TODO` | 排在 60m 长稳完成后按需评估 |
+| **DU-610** | 审计 `userland/zizhan-sw-avmux18.h` 异常 `timescale=0`/超大帧计数防溢出保护与单测 | 验证零除零、零溢出、ASan/UBSan 全绿 | `sw-avmux18.py` + `stock-camera18.py` PASS | `TODO` | 纯主机可推进 |
+| **DU-611** | 审计 `userland/zizhan-ipa-install18.h` 异常 Mach-O `ncmds`/`sizeofcmds` 越界与超大 plist 防御 | 验证畸形 Mach-O 头安全拒收零越界 | `ipa-install18.py` ASan/UBSan PASS | `TODO` | 纯主机可推进 |
+| **DU-612** | 60 分钟满贯压测（`DU-596`）实机收口：复核 `soak60-report.md`、`verify-wave.json`、12 轮截图与 `WAIT_ANDROID PASS` | 12/12 轮、0 红线/非致命分级清晰、0 崩溃 0 OOM、干净回落 Android | 实机完整归档 PASS | `TODO` | `task-10690` 运行中（`20:53 CST` 起跑） |
+| **DU-613** | 同步更新 `README.md` / `README_EN.md` / `DAILY-USE-READINESS-SUMMARY.zh.md` / `HUMAN_CHECKLIST.md` 纳入 60m 满贯长稳、`8/8` 免拔插与 `6/6 GFXPROBE` | 0 断链 0 隐私泄露 中英口径一致 | `repo-hygiene.py` 5/5 PASS | `TODO` | 排在 `DU-612` 完成后 |
+| **DU-614** | Phase 32 全量三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `porting-record` 16/16 终审 | 100% PASS | 100% PASS | `TODO` | |
+| **DU-615** | Phase 32 收官与自动续补 Phase 33（保持活跃队列 >=5 项不断档） | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿 | GitHub CI 全绿，无缝续跑 | `TODO` | |
 
 ---
 

@@ -168,8 +168,16 @@ def discover_host(src: Path, port: int = 8089, require_live: bool = False) -> st
         ifcfg = ""
     for pfx in _parse_physical_en_prefixes(ifcfg):
         ips = [f"{pfx}{i}" for i in range(1, 255) if f"{pfx}{i}" not in fast_cands]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=48) as ex:
-            for ip, ok in zip(ips, ex.map(lambda h: _probe_debugd_live(h, port=port, token=tok), ips)):
+        # DU-608: 0.8 s connect timeout with 64 workers catches sleeping iOS on a newly assigned
+        # DHCP IP (~3.2 s worst-case for a /24) where 0.25 s missed power-save wake jitter.
+        def _probe_scan(h: str) -> bool:
+            try:
+                return _probe_debugd_live(h, port=port, token=tok, connect_timeout=0.8)
+            except TypeError:
+                return _probe_debugd_live(h, port=port, token=tok)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+            for ip, ok in zip(ips, ex.map(_probe_scan, ips)):
                 if ok:
                     _save_host_caches(src, ip)
                     return ip
@@ -813,6 +821,26 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         and dhcp_recovered
     )
     anomalies = klog_doc.get("gpu_surface_anomalies") if isinstance(klog_doc, dict) else {}
+    camera_imx766 = klog_doc.get("camera_imx766") if isinstance(klog_doc, dict) else {}
+    soak60_summary: dict[str, object] | None = None
+    soak_p = wave_dir / "soak60-checkpoint.json"
+    if soak_p.is_file():
+        try:
+            sdoc = json.loads(soak_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(sdoc, dict) and isinstance(sdoc.get("series"), list):
+                ser = sdoc["series"]
+                mvs = [int(x["batt_mv"]) for x in ser if isinstance(x, dict) and isinstance(x.get("batt_mv"), (int, float))]
+                clvls = [int(x["cpu_thermal_lvl"]) for x in ser if isinstance(x, dict) and isinstance(x.get("cpu_thermal_lvl"), (int, float))]
+                glvls = [int(x["gpu_thermal_lvl"]) for x in ser if isinstance(x, dict) and isinstance(x.get("gpu_thermal_lvl"), (int, float))]
+                soak60_summary = {
+                    "rounds_completed": int(sdoc.get("rounds_completed") or len(ser)),
+                    "rounds_target": int(sdoc.get("rounds_target") or 12),
+                    "batt_mv_delta": (mvs[-1] - mvs[0]) if len(mvs) >= 2 else 0,
+                    "max_cpu_thermal_lvl": max(clvls) if clvls else 0,
+                    "max_gpu_thermal_lvl": max(glvls) if glvls else 0,
+                }
+        except ValueError:
+            pass
     verdict = "PASS" if (klog_p.is_file() and klog_doc.get("overall_verdict") == "PASS" and redlines == 0) else (
         "NO_KLOG" if not klog_p.is_file() else "FAIL"
     )
@@ -820,7 +848,7 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
     gchk = probes.get("gfxprobe_checks") if isinstance(probes, dict) else None
     if isinstance(gchk, dict) and not gchk.get("all_ok"):
         warnings.append("gfxprobe_failed:" + ",".join(str(x) for x in (gchk.get("failed_checks") or [])))
-    return {
+    out_rep: dict[str, object] = {
         "schema": "zizhan-verify-wave-v1",
         "wave": wave_dir.name,
         "verdict": verdict,
@@ -829,6 +857,7 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         "redline_categories": redline_categories,
         "non_fatal_boot_dhcp_only": non_fatal_boot_dhcp_only,
         "gpu_surface_anomalies": anomalies or {},
+        "camera_imx766": camera_imx766 or {},
         "probes": probes,
         "warnings": warnings,
         "shot_count": len(shots),
@@ -837,6 +866,9 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         "tiny_shots": tiny_shots,
         "shots": shots,
     }
+    if soak60_summary is not None:
+        out_rep["soak60_summary"] = soak60_summary
+    return out_rep
 
 
 def cmd_verify_wave(args: argparse.Namespace) -> int:

@@ -317,6 +317,32 @@ class DailyUseRegressionTests(unittest.TestCase):
             md = mod.format_usb_trend_markdown(doc)
             self.assertIn("USB_HOST_LINK_DOWN", md)
 
+    def test_du606_soak60_live_series_schema(self) -> None:
+        ckpt_doc = {
+            "rounds_completed": 3,
+            "rounds_target": 12,
+            "series": [
+                {"round": 1, "batt_soc_pct": 100, "batt_mv": 4410, "cpu_thermal_lvl": 0, "gpu_thermal_lvl": 0, "reconnect_s": 0.4, "hb_fail": 0},
+                {"round": 2, "batt_soc_pct": 99, "batt_mv": 4395, "cpu_thermal_lvl": 1, "gpu_thermal_lvl": 0, "reconnect_s": 1.2, "hb_fail": 0},
+                {"round": 3, "batt_soc_pct": 98, "batt_mv": 4380, "cpu_thermal_lvl": 1, "gpu_thermal_lvl": 1, "reconnect_s": 0.9, "hb_fail": 0},
+            ],
+        }
+        s = mod.summarize_soak_checkpoints(ckpt_doc)
+        self.assertEqual(s["completed_rounds"], 3)
+        self.assertEqual(s["resume_round"], 4)
+        self.assertEqual(s["batt_delta_pct"], -2)
+        self.assertEqual(s["batt_mv_delta"], -30)
+        self.assertEqual(s["max_cpu_thermal_lvl"], 1)
+        self.assertEqual(s["max_gpu_thermal_lvl"], 1)
+        self.assertAlmostEqual(s["max_reconnect_s"], 1.2)
+        self.assertFalse(s["thermal_alert"])
+        self.assertEqual(s["verdict"], "PASS")
+
+        hot_doc = {"series": ckpt_doc["series"] + [{"round": 4, "batt_soc_pct": 97, "batt_mv": 4360, "cpu_thermal_lvl": 3, "gpu_thermal_lvl": 2}]}
+        s2 = mod.summarize_soak_checkpoints(hot_doc)
+        self.assertTrue(s2["thermal_alert"])
+        self.assertEqual(s2["verdict"], "WARN")
+
 
 if __name__ == "__main__":
     unittest.main()

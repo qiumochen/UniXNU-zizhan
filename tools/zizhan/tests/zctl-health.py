@@ -758,6 +758,36 @@ class TestZctlHealth(unittest.TestCase):
                 if orig_env is not None:
                     os.environ["ZIZHAN_HOST"] = orig_env
 
+    def test_du607_verify_wave_includes_camera_imx766_and_soak60_summary(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave-soak60"
+            wd.mkdir(parents=True)
+            (wd / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "ZIZHAN_CAM_STREAM: IMX766 DIAG try=0 rdi0=0x813f90 bytes=0/0\n"
+                "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG2 mode=0 fifo=0x1 cur_addr=0x9f540040\n",
+                encoding="utf-8",
+            )
+            (wd / "soak60-checkpoint.json").write_text(
+                json.dumps({
+                    "rounds_completed": 12,
+                    "rounds_target": 12,
+                    "series": [
+                        {"round": 1, "batt_mv": 4400, "cpu_thermal_lvl": 0, "gpu_thermal_lvl": 0},
+                        {"round": 12, "batt_mv": 4380, "cpu_thermal_lvl": 1, "gpu_thermal_lvl": 0},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertTrue(rep["camera_imx766"]["imx766_rup_done_seen"])
+            self.assertTrue(rep["camera_imx766"]["imx766_cur_addr_nonzero"])
+            self.assertEqual(rep["soak60_summary"]["rounds_completed"], 12)
+            self.assertEqual(rep["soak60_summary"]["batt_mv_delta"], -20)
+            self.assertEqual(rep["soak60_summary"]["max_cpu_thermal_lvl"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

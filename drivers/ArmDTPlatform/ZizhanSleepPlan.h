@@ -420,4 +420,108 @@ static inline uint32_t zizhan_autosleep_guard_step(ZizhanAutosleepGuard *g, int 
     return g->off_seconds;
 }
 
+/* DU-616: Deferred RPMh bus & CX/MX sleep floor state machine.
+ * During ON_STATE->SLEEP_STATE, IOPMrootDomain runs disk_sync_callout() (sync_internal()) under a
+ * 30 s Sleep/Wake hang watchdog. Keep full DDR/SNOC bandwidth (MC0/SH0/SN2/SN7) and CX/MX voltage
+ * active across disk_sync_callout by boosting in WILL_SLEEP (prepare) and dropping to the <1 W
+ * deep-sleep floor in ArmDTPlatform::sleepKernel() right before IOCPUSleepKernel() (commit). */
+typedef struct {
+    int sleep_active;
+    int floor_pending;
+    int bus_low;
+    int cx_low;
+} ZizhanRpmhSleepState;
+
+typedef struct {
+    int raise_cx;
+    int raise_bus;
+    int lower_bus;
+    int lower_cx;
+    int bump_wake_gen;
+} ZizhanRpmhSleepActions;
+
+static inline ZizhanRpmhSleepActions zizhan_rpmh_sleep_prepare(ZizhanRpmhSleepState *s,
+                                                               int has_bus_low,
+                                                               int has_cx_low)
+{
+    ZizhanRpmhSleepActions act = {0, 0, 0, 0, 0};
+    if (!s || s->sleep_active) {
+        return act;
+    }
+    if (has_cx_low || s->cx_low) {
+        act.raise_cx = 1;
+    }
+    if (has_bus_low || s->bus_low) {
+        act.raise_bus = 1;
+    }
+    s->sleep_active = 1;
+    s->floor_pending = 1;
+    s->bus_low = 0;
+    s->cx_low = 0;
+    return act;
+}
+
+static inline ZizhanRpmhSleepActions zizhan_rpmh_sleep_commit(ZizhanRpmhSleepState *s,
+                                                              unsigned sleep_bw_mask,
+                                                              uint32_t sleep_cx)
+{
+    ZizhanRpmhSleepActions act = {0, 0, 0, 0, 0};
+    if (!s || !s->sleep_active || !s->floor_pending) {
+        return act;
+    }
+    s->floor_pending = 0;
+    if ((sleep_bw_mask & 3u) != 0u) {
+        act.lower_bus = 1;
+        s->bus_low = 1;
+    }
+    if (sleep_cx > 0u) {
+        act.lower_cx = 1;
+        s->cx_low = 1;
+    }
+    return act;
+}
+
+static inline ZizhanRpmhSleepActions zizhan_rpmh_sleep_early(ZizhanRpmhSleepState *s,
+                                                             unsigned sleep_bw_mask,
+                                                             uint32_t sleep_cx)
+{
+    ZizhanRpmhSleepActions act = {0, 0, 0, 0, 0};
+    if (!s || s->sleep_active) {
+        return act;
+    }
+    s->sleep_active = 1;
+    s->floor_pending = 0;
+    if ((sleep_bw_mask & 3u) != 0u) {
+        act.lower_bus = 1;
+        s->bus_low = 1;
+    }
+    if (sleep_cx > 0u) {
+        act.lower_cx = 1;
+        s->cx_low = 1;
+    }
+    return act;
+}
+
+static inline ZizhanRpmhSleepActions zizhan_rpmh_sleep_wake(ZizhanRpmhSleepState *s,
+                                                            int has_bus_low,
+                                                            int has_cx_low)
+{
+    ZizhanRpmhSleepActions act = {0, 0, 0, 0, 0};
+    if (!s || !s->sleep_active) {
+        return act;
+    }
+    if (s->cx_low || has_cx_low) {
+        act.raise_cx = 1;
+    }
+    if (s->bus_low || has_bus_low) {
+        act.raise_bus = 1;
+    }
+    s->sleep_active = 0;
+    s->floor_pending = 0;
+    s->bus_low = 0;
+    s->cx_low = 0;
+    act.bump_wake_gen = 1;
+    return act;
+}
+
 #endif /* ZIZHAN_SLEEP_PLAN_H */

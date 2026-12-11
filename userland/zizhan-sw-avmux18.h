@@ -53,6 +53,9 @@ static inline bool zavmux_accept_video_frame(zavmux_state_t *st, uint64_t now_us
     }
     uint64_t rel_us = (now_us >= st->start_us) ? (now_us - st->start_us) : 0ull;
     if (st->video_frames > 0u) {
+        if (st->last_video_pts_us > UINT64_MAX - ZAVMUX_MIN_VIDEO_GAP_US) {
+            return false;
+        }
         if (rel_us < st->last_video_pts_us + ZAVMUX_MIN_VIDEO_GAP_US) {
             return false;
         }
@@ -88,9 +91,12 @@ static inline uint32_t zavmux_samples_due_clamped(const zavmux_state_t *st, uint
     if (st->audio_samples >= ZAVMUX_MAX_AUDIO_SAMPLES) {
         return 0u;
     }
-    uint64_t target_samples = ((video_pts_us + 66667ull) * ZAVMUX_AUDIO_SAMPLE_RATE) / 1000000ull;
-    if (target_samples > ZAVMUX_MAX_AUDIO_SAMPLES) {
-        target_samples = ZAVMUX_MAX_AUDIO_SAMPLES;
+    uint64_t target_samples = ZAVMUX_MAX_AUDIO_SAMPLES;
+    if (video_pts_us <= 60000000ull) {
+        target_samples = ((video_pts_us + 66667ull) * ZAVMUX_AUDIO_SAMPLE_RATE) / 1000000ull;
+        if (target_samples > ZAVMUX_MAX_AUDIO_SAMPLES) {
+            target_samples = ZAVMUX_MAX_AUDIO_SAMPLES;
+        }
     }
     if (target_samples <= st->audio_samples) {
         return 0u;
@@ -182,8 +188,10 @@ static inline void zavmux_build_tkhd_transform(int deg_cw, bool front_mirror,
     }
     const int rot = zavmux_norm_deg(deg_cw);
     double a = 1.0, b = 0.0, c = 0.0, d = 1.0, tx = 0.0, ty = 0.0;
-    const double w = (double)width;
-    const double h = (double)height;
+    const uint32_t cw = (width > 32767u) ? 32767u : width;
+    const uint32_t ch = (height > 32767u) ? 32767u : height;
+    const double w = (double)cw;
+    const double h = (double)ch;
     if (rot == 90) {
         a = 0.0; b = 1.0; c = -1.0; d = 0.0; tx = h; ty = 0.0;
     } else if (rot == 180) {

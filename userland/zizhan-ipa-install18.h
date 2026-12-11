@@ -244,10 +244,14 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
     uint32_t off = 32u;
     const uint32_t end = 32u + sizeofcmds;
     for (uint32_t i = 0; i < ncmds; ++i) {
-        if (off + 8u > end) return ZIZHAN_IPA_ERR_TRUNCATED;
+        if (off > end || end - off < 8u) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
         const uint32_t cmd     = zizhan_ipa_le32(mh + off);
         const uint32_t cmdsize = zizhan_ipa_le32(mh + off + 4u);
-        if (cmdsize < 8u || off + cmdsize > end) return ZIZHAN_IPA_ERR_TRUNCATED;
+        if (cmdsize < 8u || cmdsize > end - off) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
 
         if (cmd == 0x2cu || cmd == 0x21u) { /* LC_ENCRYPTION_INFO_64 (0x2c) or LC_ENCRYPTION_INFO (0x21) */
             if (cmdsize < 20u) return ZIZHAN_IPA_ERR_TRUNCATED;
@@ -364,7 +368,7 @@ static inline int zizhan_macho_code_sig_valid_sample(const uint8_t *buf, size_t 
     for (uint32_t b = 0u; b < sb_cnt; ++b) {
         const uint32_t btype = zizhan_ipa_be32(sb + 12u + b * 8u);
         const uint32_t boff  = zizhan_ipa_be32(sb + 16u + b * 8u);
-        if (boff + 8u > sb_len) {
+        if ((uint64_t)boff + 8ull > sb_len) {
             continue;
         }
         const uint32_t bmagic = zizhan_ipa_be32(sb + boff);
@@ -524,7 +528,7 @@ static inline int zizhan_macho_sign_adhoc_4k_with_entitlements_der(
     const char *sig_id = (ident && ident[0]) ? ident : "com.zizhan.adhoc";
     const uint32_t ncmds      = zizhan_ipa_le32(buf + 16u);
     const uint32_t sizeofcmds = zizhan_ipa_le32(buf + 20u);
-    if (32ull + sizeofcmds > cur_len) {
+    if (ncmds > 4096u || 32ull + (uint64_t)sizeofcmds > cur_len) {
         return ZIZHAN_IPA_ERR_TRUNCATED;
     }
 
@@ -534,10 +538,14 @@ static inline int zizhan_macho_sign_adhoc_4k_with_entitlements_der(
     uint64_t text_fileoff = 0, text_filesize = 0;
 
     uint32_t off = 32u;
+    const uint32_t end = 32u + sizeofcmds;
     for (uint32_t i = 0; i < ncmds; ++i) {
+        if (off > end || end - off < 8u) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
         const uint32_t cmd     = zizhan_ipa_le32(buf + off);
         const uint32_t cmdsize = zizhan_ipa_le32(buf + off + 4u);
-        if (cmdsize < 8u || off + cmdsize > 32u + sizeofcmds) {
+        if (cmdsize < 8u || cmdsize > end - off) {
             return ZIZHAN_IPA_ERR_TRUNCATED;
         }
         if (cmd == 0x19u && cmdsize >= 72u) { /* LC_SEGMENT_64 */

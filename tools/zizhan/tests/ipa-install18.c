@@ -829,6 +829,26 @@ static void test_du512_zip_eocd_and_traversal_fuzz(void) {
     assert(zizhan_ipa_safe_zip_relpath("./Payload/App.app/Info.plist") == 1);
 }
 
+static void test_du611_macho_cmdsize_wrap_rejected(void) {
+    /* Crafted arm64 Mach-O where cmdsize = 0xfffffff0 would wrap 32 + cmdsize -> 16 <= end
+     * if checked with `off + cmdsize > end` instead of `cmdsize > end - off`. */
+    uint8_t bad[128];
+    memset(bad, 0, sizeof(bad));
+    zizhan_ipa_put_le32(bad + 0u, 0xfeedfacfu);
+    zizhan_ipa_put_le32(bad + 4u, 0x0100000cu);
+    zizhan_ipa_put_le32(bad + 12u, 2u);
+    zizhan_ipa_put_le32(bad + 16u, 1u);   /* ncmds = 1 */
+    zizhan_ipa_put_le32(bad + 20u, 64u);  /* sizeofcmds = 64 */
+    zizhan_ipa_put_le32(bad + 32u, 0x19u);
+    zizhan_ipa_put_le32(bad + 36u, 0xfffffff0u); /* wrapping cmdsize */
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bad, sizeof(bad), &rep) == ZIZHAN_IPA_ERR_TRUNCATED);
+    size_t out_len = 0u;
+    assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+               bad, sizeof(bad), sizeof(bad), "com.test.bad",
+               NULL, 0u, NULL, 0u, &out_len) == ZIZHAN_IPA_ERR_TRUNCATED);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -846,6 +866,7 @@ int main(void) {
     test_du294_deep_appex_paths_and_oversized_codedirectory_fuzz();
     test_du315_three_slice_universal_fat_and_unaligned_fuzz();
     test_du512_zip_eocd_and_traversal_fuzz();
+    test_du611_macho_cmdsize_wrap_rejected();
     puts("PASS ipa-install18");
     return 0;
 }

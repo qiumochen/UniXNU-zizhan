@@ -64,6 +64,8 @@ int32_t zizhan_slpi_hinge_deg_milli(void) { return -1; }
 void zizhan_slpi_set_hinge_sim(int) {}
 volatile int32_t native_battery_stats[16] = {};
 void zizhan_standby_rpmh_sleep(int) {}
+void zizhan_standby_rpmh_prepare_sleep(void) {}
+void zizhan_standby_rpmh_commit_sleep(void) {}
 void zizhan_mpss_set_system_sleep(int) {}
 int pong_battery_request_refresh(int) { return -1; }
 int pong_battery_gauge_snapshot(int32_t *, int32_t *, int32_t *, uint32_t *) { return -1; }
@@ -108,6 +110,7 @@ public:
   const char *excludeList (void) override;
   long getGMTTimeOfDay (void) override;
   void setGMTTimeOfDay (long seconds) override;
+  void sleepKernel (void) override;
 private:
   long fCalendarOffset;
   bool hasNVRAMProxy (IOService *provider);
@@ -134,6 +137,12 @@ void ArmDTPlatform::setGMTTimeOfDay (long seconds)
   clock_usec_t microseconds;
   clock_get_system_microtime (&uptime, &microseconds);
   __atomic_store_n (&fCalendarOffset, seconds - (long) uptime, __ATOMIC_RELEASE);
+}
+
+void ArmDTPlatform::sleepKernel (void)
+{
+  zizhan_sleep::on_sleep_kernel_enter ();
+  IODTPlatformExpert::sleepKernel ();
 }
 
 // Serialized empty name lists: XNU's processTopLevel() treats a null pointer

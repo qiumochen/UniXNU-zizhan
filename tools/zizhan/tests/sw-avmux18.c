@@ -145,6 +145,21 @@ int main(void) {
         assert(ed >= -2 && ed <= 2);
     }
 
+    /* DU-610: Extreme uint64 PTS / huge tkhd dimensions never overflow or trigger UBSan. */
+    {
+        zavmux_state_t s;
+        zavmux_init(&s, 0ull, true);
+        uint64_t pts = 0ull;
+        assert(zavmux_accept_video_frame(&s, UINT64_MAX - 10ull, &pts));
+        assert(!zavmux_accept_video_frame(&s, UINT64_MAX, &pts));
+        uint32_t due = zavmux_samples_due_clamped(&s, UINT64_MAX);
+        assert(due == (ZAVMUX_AUDIO_SAMPLE_RATE / 4u));
+        zavmux_tkhd_matrix_t m;
+        zavmux_build_tkhd_transform(180, true, 0x7fffffffu, 0x7fffffffu, &m);
+        bool mir = false;
+        assert(zavmux_parse_tkhd_rotation_deg(m.qt_matrix, &mir) == 180 && mir);
+    }
+
     printf("PASS sw-avmux18: 30 video frames + 100 LPCM chunks + 8 tkhd + 30m segmented mux (drift=%lld ms)\n",
            (long long)drift);
     return 0;

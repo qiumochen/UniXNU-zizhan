@@ -60,6 +60,8 @@ extern volatile uint32_t pong_zc_flipped_tag __attribute__((weak));
 void pong_cpu_policy_set_sleep(int asleep);
 void pong_cpu_policy_enter_sleep_floor_irqoff(void);
 void zizhan_standby_rpmh_sleep(int low);
+void zizhan_standby_rpmh_prepare_sleep(void);
+void zizhan_standby_rpmh_commit_sleep(void);
 void pong_wifi_set_system_sleep(int asleep);
 void zizhan_mpss_set_system_sleep(int asleep);
 void zizhan_outer_panel_sleep(int asleep);
@@ -399,7 +401,13 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
     if (cpuEarly != 0u) {
       pong_cpu_policy_set_sleep(1);
     }
-    zizhan_standby_rpmh_sleep(1);
+    uint32_t rpmhEarly = 0u;
+    (void)PE_parse_boot_argn("zizhan_sleep_rpmh_early", &rpmhEarly, sizeof(rpmhEarly));
+    if (rpmhEarly != 0u) {
+      zizhan_standby_rpmh_sleep(1);
+    } else {
+      zizhan_standby_rpmh_prepare_sleep();
+    }
     __atomic_store_n(&gSubsystemsSleeping, 1u, __ATOMIC_RELEASE);
     IOLog("ZIZHAN_SLEEP: WILL_SLEEP lid=%s power_key_ready=%d wake_after=%us tick_ms=%u\n",
           gLidClosedAtSleep ? "closed" : "open", pong_buttons_ready(), gWakeAfterS, gTickMs);
@@ -850,6 +858,12 @@ static void coordinator(void *, wait_result_t) {
       IOLog("ZIZHAN_SLEEP: auto-sleep triggered after %us display-off\n", gAutoSleepS);
       (void)requestPlatformSleep();
     }
+  }
+}
+
+static void on_sleep_kernel_enter() {
+  if (__atomic_load_n(&gSubsystemsSleeping, __ATOMIC_ACQUIRE) != 0u) {
+    zizhan_standby_rpmh_commit_sleep();
   }
 }
 

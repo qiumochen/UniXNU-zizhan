@@ -445,10 +445,120 @@ static void test_zizhan_sleep_plan(void)
     }
 }
 
+static void test_rpmh_deferred_sleep(void)
+{
+    /* NULL safety */
+    ZizhanRpmhSleepActions a = zizhan_rpmh_sleep_prepare(NULL, 1, 1);
+    assert(!a.raise_cx && !a.raise_bus && !a.lower_bus && !a.lower_cx && !a.bump_wake_gen);
+    a = zizhan_rpmh_sleep_commit(NULL, 3u, 32u);
+    assert(!a.lower_bus && !a.lower_cx);
+    a = zizhan_rpmh_sleep_early(NULL, 3u, 32u);
+    assert(!a.lower_bus && !a.lower_cx);
+    a = zizhan_rpmh_sleep_wake(NULL, 1, 1);
+    assert(!a.raise_cx && !a.raise_bus && !a.bump_wake_gen);
+
+    /* Case 1: Display-off lowered buses -> WILL_SLEEP boosts back for disk_sync_callout ->
+     * sleepKernel() commits deep-sleep floor -> wake restores CX + bus. */
+    ZizhanRpmhSleepState s = {0, 0, 0, 0};
+    a = zizhan_rpmh_sleep_prepare(&s, 1, 0);
+    assert(a.raise_cx == 0 && a.raise_bus == 1 && a.lower_bus == 0 && a.lower_cx == 0);
+    assert(s.sleep_active == 1 && s.floor_pending == 1 && s.bus_low == 0 && s.cx_low == 0);
+
+    /* Double prepare is idempotent. */
+    a = zizhan_rpmh_sleep_prepare(&s, 1, 1);
+    assert(!a.raise_cx && !a.raise_bus && !a.lower_bus && !a.lower_cx);
+
+    /* Commit right before IOCPUSleepKernel drops bus & CX. */
+    a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+    assert(a.lower_bus == 1 && a.lower_cx == 1 && !a.raise_cx && !a.raise_bus);
+    assert(s.sleep_active == 1 && s.floor_pending == 0 && s.bus_low == 1 && s.cx_low == 1);
+
+    /* Double commit is idempotent. */
+    a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+    assert(!a.lower_bus && !a.lower_cx);
+
+    /* Wake restores CX + bus and bumps wake_gen. */
+    a = zizhan_rpmh_sleep_wake(&s, 1, 1);
+    assert(a.raise_cx == 1 && a.raise_bus == 1 && a.bump_wake_gen == 1);
+    assert(s.sleep_active == 0 && s.floor_pending == 0 && s.bus_low == 0 && s.cx_low == 0);
+
+    /* Double wake is a clean no-op. */
+    a = zizhan_rpmh_sleep_wake(&s, 0, 0);
+    assert(!a.raise_cx && !a.raise_bus && !a.bump_wake_gen);
+
+    /* Case 2: Display-off lowered BOTH bus and CX (gTarget > 0) -> prepare raises both. */
+    memset(&s, 0, sizeof(s));
+    a = zizhan_rpmh_sleep_prepare(&s, 1, 1);
+    assert(a.raise_cx == 1 && a.raise_bus == 1 && s.floor_pending == 1);
+    /* Sleep aborted before sleepKernel() -> wake clears active with 0 redundant RPMh writes. */
+    a = zizhan_rpmh_sleep_wake(&s, 0, 0);
+    assert(a.raise_cx == 0 && a.raise_bus == 0 && a.bump_wake_gen == 1);
+    assert(s.sleep_active == 0 && s.floor_pending == 0);
+    /* Stale commit after abort is ignored. */
+    a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+    assert(!a.lower_bus && !a.lower_cx);
+
+    /* Case 3: Fast sleep before display-off lowered bus -> prepare does 0 writes, commit lowers. */
+    memset(&s, 0, sizeof(s));
+    a = zizhan_rpmh_sleep_prepare(&s, 0, 0);
+    assert(a.raise_cx == 0 && a.raise_bus == 0 && s.floor_pending == 1);
+    a = zizhan_rpmh_sleep_commit(&s, 0u, 32u);
+    assert(a.lower_bus == 0 && a.lower_cx == 1);
+    a = zizhan_rpmh_sleep_wake(&s, 0, 1);
+    assert(a.raise_cx == 1 && a.raise_bus == 0 && a.bump_wake_gen == 1);
+
+    /* Case 4: Legacy zizhan_sleep_rpmh_early=1 path. */
+    memset(&s, 0, sizeof(s));
+    a = zizhan_rpmh_sleep_early(&s, 3u, 32u);
+    assert(a.lower_bus == 1 && a.lower_cx == 1 && s.sleep_active == 1 && s.floor_pending == 0);
+    a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+    assert(a.lower_bus == 0 && a.lower_cx == 0);
+    a = zizhan_rpmh_sleep_wake(&s, 1, 1);
+    assert(a.raise_cx == 1 && a.raise_bus == 1 && a.bump_wake_gen == 1);
+
+    /* Case 5: 1000-step deterministic fuzz preserving hardware bus/CX invariants. */
+    uint32_t rng = 0x616u;
+    int hw_bus_low = 0, hw_cx_low = 0;
+    memset(&s, 0, sizeof(s));
+    for (unsigned step = 0u; step < 1000u; ++step) {
+        rng = rng * 1664525u + 1013904223u;
+        const unsigned op = (rng >> 16) % 5u;
+        if (op == 0u && !s.sleep_active) {
+            /* Display-off standby lowers bus/CX. */
+            hw_bus_low = (rng & 1u) ? 1 : 0;
+            hw_cx_low = (rng & 2u) ? 1 : 0;
+        } else if (op == 1u) {
+            a = zizhan_rpmh_sleep_prepare(&s, hw_bus_low, hw_cx_low);
+            if (a.raise_cx) { hw_cx_low = 0; }
+            if (a.raise_bus) { hw_bus_low = 0; }
+            /* Whenever floor_pending is set (disk_sync_callout window), hardware MUST be high! */
+            if (s.floor_pending) {
+                assert(hw_bus_low == 0 && hw_cx_low == 0);
+            }
+        } else if (op == 2u) {
+            a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+            if (a.lower_bus) { hw_bus_low = 1; }
+            if (a.lower_cx) { hw_cx_low = 1; }
+        } else if (op == 3u) {
+            a = zizhan_rpmh_sleep_wake(&s, hw_bus_low, hw_cx_low);
+            if (a.raise_cx) { hw_cx_low = 0; }
+            if (a.raise_bus) { hw_bus_low = 0; }
+            if (a.bump_wake_gen) {
+                assert(hw_bus_low == 0 && hw_cx_low == 0 && s.sleep_active == 0 && s.floor_pending == 0);
+            }
+        } else {
+            a = zizhan_rpmh_sleep_early(&s, 3u, 32u);
+            if (a.lower_bus) { hw_bus_low = 1; }
+            if (a.lower_cx) { hw_cx_low = 1; }
+        }
+    }
+}
+
 int main(void)
 {
     test_armcpu_sleep();
     test_zizhan_sleep_plan();
+    test_rpmh_deferred_sleep();
     puts("PASS zizhan-sleep");
     return 0;
 }

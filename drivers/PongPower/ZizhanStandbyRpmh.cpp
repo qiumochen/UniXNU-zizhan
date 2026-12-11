@@ -34,7 +34,8 @@ namespace {
 constexpr uint64_t kCmdDb = 0x80860000, kCmdDbSize = 0x20000, kRsc = 0x17a20000, kRscSize = 0x10000;
 constexpr unsigned kTcsBase = 0xd00, kTcsStride = 0x2a0, kCmdStride = 20, kTcsCount = 7;
 IOLock *gStandbyLock;
-bool gReady, gSleepActive;
+bool gReady, gCxLow;
+ZizhanRpmhSleepState gSleepState;
 uint32_t gWakeGen;
 uint8_t *gDb;
 QcomRpmhResource gCx, gMx;
@@ -195,6 +196,10 @@ void applyBusMask(unsigned low_bits, const char *reason) {
 
 uint64_t us() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000; }
 
+bool anyBusLow() {
+  return gBus[0].is_low || gBus[1].is_low || gBus[2].is_low || gBus[3].is_low || gBus[4].is_low;
+}
+
 void applyTarget(bool low, uint32_t targetLevel) {
   uint32_t cx = 0, mx = 0;
   const uint32_t level = low ? targetLevel : 0xffffffffu;
@@ -203,6 +208,7 @@ void applyTarget(bool low, uint32_t targetLevel) {
   bool ok = found;
   if (ok && low) { ok = pong_rpmh_vote(gCx.address, cx) && pong_rpmh_vote(gMx.address, mx); }
   if (ok && !low) { ok = pong_rpmh_vote(gMx.address, mx) && pong_rpmh_vote(gCx.address, cx); }
+  if (ok) { gCxLow = low; }
   IOLog("ZIZHAN_STANDBY_RPMH: display %s -> cx idx %u level %u, mx idx %u level %u, ok=%d in %llu us\n", low ? "off" : "on",
         cx, unsigned(gCx.levels[cx]), mx, unsigned(gMx.levels[mx]), ok ? 1 : 0, (unsigned long long)(us() - t0));
   if (gDump) { dump(low ? "standby" : "resume"); }
@@ -253,17 +259,15 @@ void worker(void *, wait_result_t) {
   for (;;) {
     IOSleep(500);
     if (gStandbyLock) { IOLockLock(gStandbyLock); }
-    if (gSleepActive) {
+    if (gSleepState.sleep_active) {
       if (gStandbyLock) { IOLockUnlock(gStandbyLock); }
       continue;
     }
     if (seenWakeGen != gWakeGen) {
       seenWakeGen = gWakeGen;
-      if (zizhan_display_power_state() == 0) {
-        offFor = 0;
-        curMask = 0;
-        low = false;
-      }
+      offFor = 0;
+      curMask = 0;
+      low = false;
     }
     if (zizhan_display_power_state() == 0) {
       if (++offFor == 6 && !low && (gTarget || gBw)) {   // off for 3 s (CPU offline acts at 2 s)
@@ -308,6 +312,33 @@ void worker(void *, wait_result_t) {
 }
 }  // namespace
 
+extern "C" void zizhan_standby_rpmh_prepare_sleep(void) {
+  if (!gStandbyLock) { gStandbyLock = IOLockAlloc(); }
+  if (!gStandbyLock) { return; }
+  IOLockLock(gStandbyLock);
+  if (ensureReady()) {
+    const ZizhanRpmhSleepActions act =
+        zizhan_rpmh_sleep_prepare(&gSleepState, anyBusLow() ? 1 : 0, gCxLow ? 1 : 0);
+    if (act.raise_cx) { applyTarget(false, gSleepCx); }
+    if (act.raise_bus) { applyBusMask(0u, "sleep-sync-boost"); }
+  }
+  IOLockUnlock(gStandbyLock);
+}
+
+extern "C" void zizhan_standby_rpmh_commit_sleep(void) {
+  if (!gStandbyLock) { return; }
+  uint32_t sleepBw = 0;
+  (void)zizhan_daily::arg("zizhan_standby_bw", &sleepBw, zizhan_daily::kStandbyBw);
+  IOLockLock(gStandbyLock);
+  if (ensureReady()) {
+    const ZizhanRpmhSleepActions act =
+        zizhan_rpmh_sleep_commit(&gSleepState, sleepBw & 3u, gSleepCx);
+    if (act.lower_bus) { applyBusMask(sleepBw & 3u, "system-sleep"); }
+    if (act.lower_cx) { applyTarget(true, gSleepCx); }
+  }
+  IOLockUnlock(gStandbyLock);
+}
+
 extern "C" void zizhan_standby_rpmh_sleep(int low) {
   if (!gStandbyLock) { gStandbyLock = IOLockAlloc(); }
   if (!gStandbyLock) { return; }
@@ -315,17 +346,17 @@ extern "C" void zizhan_standby_rpmh_sleep(int low) {
   (void)zizhan_daily::arg("zizhan_standby_bw", &sleepBw, zizhan_daily::kStandbyBw);
   IOLockLock(gStandbyLock);
   if (ensureReady()) {
-    if (low && !gSleepActive) {
-      if (sleepBw & 3u) { applyBusMask(sleepBw & 3u, "system-sleep"); }
-      if (gSleepCx > 0) { applyTarget(true, gSleepCx); }
-      gSleepActive = true;
-    } else if (!low && gSleepActive) {
-      if (gSleepCx > 0) { applyTarget(false, gSleepCx); }
-      if (gBus[0].is_low || gBus[1].is_low || gBus[2].is_low || gBus[3].is_low || gBus[4].is_low) {
-        applyBusMask(0u, "system-wake");
-      }
-      gSleepActive = false;
-      ++gWakeGen;
+    if (low) {
+      const ZizhanRpmhSleepActions act =
+          zizhan_rpmh_sleep_early(&gSleepState, sleepBw & 3u, gSleepCx);
+      if (act.lower_bus) { applyBusMask(sleepBw & 3u, "system-sleep"); }
+      if (act.lower_cx) { applyTarget(true, gSleepCx); }
+    } else {
+      const ZizhanRpmhSleepActions act =
+          zizhan_rpmh_sleep_wake(&gSleepState, anyBusLow() ? 1 : 0, gCxLow ? 1 : 0);
+      if (act.raise_cx) { applyTarget(false, gSleepCx); }
+      if (act.raise_bus) { applyBusMask(0u, "system-wake"); }
+      if (act.bump_wake_gen) { ++gWakeGen; }
     }
   }
   IOLockUnlock(gStandbyLock);

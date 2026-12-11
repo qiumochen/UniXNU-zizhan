@@ -377,6 +377,56 @@ static inline bool zizhan_kc_copy_matching_store(CFDictionaryRef store, CFDictio
     return found;
 }
 
+/* DU-478b: Delete all entries in store matching query (exact key / v_PersistentRef first,
+ * else filtered wildcard scan such as kSecClass + kSecAttrService without acct during logout). */
+static inline CFIndex zizhan_kc_delete_matching_store(CFMutableDictionaryRef store, CFDictionaryRef query)
+{
+    if (!store || !query) {
+        return 0;
+    }
+    CFStringRef exactKey = zizhan_kc_item_key(query);
+    if (exactKey) {
+        if (CFDictionaryContainsKey(store, exactKey)) {
+            CFDictionaryRemoveValue(store, exactKey);
+            CFRelease(exactKey);
+            return 1;
+        }
+        CFRelease(exactKey);
+    }
+    const CFIndex n = CFDictionaryGetCount(store);
+    if (n <= 0) {
+        return 0;
+    }
+    const void *ks[64], *vs[64];
+    const void **kbuf = (n <= 64) ? ks : (const void **)malloc((size_t)n * sizeof(void *));
+    const void **vbuf = (n <= 64) ? vs : (const void **)malloc((size_t)n * sizeof(void *));
+    CFIndex removed = 0;
+    if (kbuf && vbuf) {
+        CFDictionaryGetKeysAndValues(store, kbuf, vbuf);
+        CFMutableArrayRef toDel = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+        if (toDel) {
+            for (CFIndex i = 0; i < n; ++i) {
+                CFTypeRef ev = vbuf[i];
+                if (kbuf[i] && ev && CFGetTypeID(ev) == CFDictionaryGetTypeID() &&
+                    zizhan_kc_query_matches_entry(query, (CFDictionaryRef)ev)) {
+                    CFArrayAppendValue(toDel, kbuf[i]);
+                }
+            }
+            const CFIndex dn = CFArrayGetCount(toDel);
+            for (CFIndex i = 0; i < dn; ++i) {
+                CFDictionaryRemoveValue(store, CFArrayGetValueAtIndex(toDel, i));
+                ++removed;
+            }
+            CFRelease(toDel);
+        }
+    }
+    if (n > 64) {
+        free((void *)kbuf);
+        free((void *)vbuf);
+    }
+    return removed;
+}
+
 static inline bool zizhan_kc_query_wants_sync_or_dp(CFDictionaryRef dict)
 {
     if (!dict) {

@@ -263,6 +263,13 @@ static void test_du478_wildcard_store_scan_and_sync_flags(void)
     assert(!zizhan_kc_copy_matching_store(store, qAll, &resNone));
     assert(resNone == NULL);
 
+    /* Wildcard SecItemDelete by svce + sync="syna" removes both alice and bob */
+    CFDictionarySetValue(qAll, CFSTR("svce"), CFSTR("com.app.auth"));
+    CFDictionarySetValue(qAll, CFSTR("sync"), CFSTR("syna"));
+    assert(zizhan_kc_delete_matching_store(store, qAll) == 2);
+    assert(CFDictionaryGetCount(store) == 0);
+    assert(zizhan_kc_delete_matching_store(store, qAll) == 0);
+
     CFRelease(qAll);
     CFRelease(k2);
     CFRelease(e2);

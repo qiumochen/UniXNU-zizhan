@@ -1978,6 +1978,8 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             NSString *archName = @"nil";
             BOOL okArch = NO;
             uint64_t wsBytes = 0ull;
+            uint64_t maxBufBytes = 0ull;
+            BOOL hasUma = NO;
             void *mtlH = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
             if (mtlH) {
                 typedef id (*MtlCreateFn)(void);
@@ -1999,13 +2001,23 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
                 if (dev && [dev respondsToSelector:sWs]) {
                     wsBytes = ((uint64_t (*)(id, SEL))objc_msgSend)(dev, sWs);
                 }
+                SEL sMb = sel_registerName("maxBufferLength");
+                if (dev && [dev respondsToSelector:sMb]) {
+                    maxBufBytes = ((uint64_t (*)(id, SEL))objc_msgSend)(dev, sMb);
+                }
+                SEL sUma = sel_registerName("hasUnifiedMemory");
+                if (dev && [dev respondsToSelector:sUma]) {
+                    hasUma = ((BOOL (*)(id, SEL))objc_msgSend)(dev, sUma);
+                }
             }
             NSDictionary *rep = @{
                 @"ok": @(okSurf1D && okArch),
                 @"iosurface_21504x1_l008": @(okSurf1D),
                 @"mtl_arch_ok": @(okArch),
                 @"mtl_arch_name": archName,
-                @"mtl_workset_bytes": @(wsBytes)
+                @"mtl_workset_bytes": @(wsBytes),
+                @"mtl_max_buf_bytes": @(maxBufBytes),
+                @"mtl_has_uma": @(hasUma)
             };
             NSData *jd = [NSJSONSerialization dataWithJSONObject:rep options:0 error:nil];
             NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":false}";

@@ -4817,7 +4817,8 @@ static OSStatus zizhan_hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef
 
 static OSStatus zizhan_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrsToUpdate) {
     OSStatus st = gOrigSecItemUpdate ? gOrigSecItemUpdate(query, attrsToUpdate) : -34018;
-    if (st != -34018 && st != -25291 && st != -25300) {
+    const bool syncFallback = (st == -50 || st == -25308) && zizhan_kc_query_wants_sync_or_dp(query);
+    if (st != -34018 && st != -25291 && st != -25300 && !syncFallback) {
         return st;
     }
     if (!query || !attrsToUpdate) {
@@ -4876,7 +4877,8 @@ static OSStatus zizhan_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef
 
 static OSStatus zizhan_hook_SecItemDelete(CFDictionaryRef query) {
     OSStatus st = gOrigSecItemDelete ? gOrigSecItemDelete(query) : -34018;
-    if (st != -34018 && st != -25291 && st != -25300) {
+    const bool syncFallback = (st == -50 || st == -25308) && zizhan_kc_query_wants_sync_or_dp(query);
+    if (st != -34018 && st != -25291 && st != -25300 && !syncFallback) {
         return st;
     }
     if (!query) {
@@ -4885,16 +4887,11 @@ static OSStatus zizhan_hook_SecItemDelete(CFDictionaryRef query) {
     int lfd = zizhan_kc_lock_acquire();
     bool readErr = false;
     CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
-    CFStringRef k = zizhan_kc_item_key(query);
     OSStatus outSt = -25300;
-    if (store && k && !readErr && CFDictionaryContainsKey(store, k)) {
-        CFDictionaryRemoveValue(store, k);
+    if (store && !readErr && zizhan_kc_delete_matching_store(store, query) > 0) {
         if (zizhan_kc_save_locked(store)) {
             outSt = 0;
         }
-    }
-    if (k) {
-        CFRelease(k);
     }
     if (store) {
         CFRelease(store);

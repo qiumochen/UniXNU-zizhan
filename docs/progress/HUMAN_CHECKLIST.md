@@ -1,6 +1,24 @@
 # 待人工验证清单
 
-## 2026-12-11（最新 Phase 28/29 在场验收：`next-fix-1211-v20-attended`，`gpu-v20` + `fix-phase28-v67-64g` + 🏆 `100/100` 实机装通 / `90` 款目视渲染 PASS + `fullsmoke 9/9` + `DU-150` 40 Hz 陀螺仪 + `6/6` 三因子免拔插）
+## 2026-12-11（最新 Phase 30/31 在场验收：`next-fix-1211-v21-attended`，`gpu-v21` + `fix-phase28-v67-64g` + 🏆 `100/100` 实机装通 / `90` 款目视渲染 PASS + `gfxprobe 6/6` + `fullsmoke 9/9` + `Photos` 20s 缩放/`.mov` 全通 + `7/7` 三因子免拔插）
+
+- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[100 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md)、[图形栈真因复盘](../research/2026-12-11-photos-gpu-window-oom-and-85apps.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
+  - [x] **实机大满贯闭环 `wave-du567-v67`（`gpu-v21` `79443044…` / `ci-v21` `cdd51b12…` + `fix-phase28-v67-64g` 整盘回读 PASS，`usb-attach-kwhwmikl.json PASS` 达成 `7/7 = 100%` 三因子零拔插）**：① **`ZIZHAN_COMPAT_GFXPROBE 6/6 ALL-GREEN`**（`applegpu_g9p` + `mtl_workset_bytes=268,435,456` + `4 GiB maxBuf` + `UMA=true` + `32 KiB` + `iosurface_21504x1_l008=true`）；② **`ZIZHAN_COMPAT_FULLSMOKE 9/9 ALL-GREEN`**；③ **原生 `Photos.app` `DU-121` 20 秒全屏放大（`klog` 实锤 `DU-565` 精准拦截 `MPSCNNPoolingMax -> nil`, `mps_assert_abort_count=0`, `slot 3 256 MiB`, `metal_oom=0`）与 `DU-144` 原版相机双轨 `.mov` 流畅循环播放全通 0 崩溃**；④ **Carbon 第 3 轮 `DU-14` `IMX766` 首度点亮 `RUP_DONE=1` + `fifo=0x1` + `cur_addr=0x9f5400xx` DMA 启动**（默认 `ife0=0` 零回归）。
+  - [x] **🏆 `100/100`（100%）第三方应用实机装通 / `90` 款目视截屏渲染 `DEVICE_RENDER_PASS` + `DU-150` 40 Hz 陀螺仪直通 `CoreMotion`**（机内 OS 窗口 **`fix-phase28-v67-64g`** 整盘 SHA-256 回读 PASS，`OS 686f5bd2de1d`，`libpong-ui18.dylib 1d76e229fb324f33…`）。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1211-v21-attended/pong-xnu-initial.img`（`96e5b9110fc6…`，GPU 核 **`gpu-v21`** `79443044b431…`，**完整 `642,576 B` ADT**，`cmdline=942 B <= 1020 B`，`dups=[]`，`chosen=398 B <= 1020 B`，含 `thid_should_crash=0` + `0055` + `0056` + `0057` + Carbon R3 `af957b8`（默认 `ife0=0` 零回归）+ `DU-51` 睡眠降频后移 + `DU-155` `ZizhanAutosleepGuard` + `DU-297`/`DU-359` SLPI 保护 + `KindHeavy` `Photos 256 MiB` 窗口 + `DU-73` 真电量 + Metal SoftISP v2 + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**，且经 `daily-use-regression.py` 强制拒绝校验 `rc=2`）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1211-v21-attended/pong-xnu-initial.img" \
+    next-fix-1211-v21-attended 1950
+  ```
+- **精简 15 分钟在场主观/物理签收剧本（其余 540+ 项均已无人实机/主机门禁验真）**：
+  1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
+  2. **（5 min）CAM-04 白天实景画质、原版相机双轨录像、原生 `Photos.app` 与 VRR 观感（`PARK-02` / `DU-08` / `DU-121` / `DU-141` / `DU-144` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` 拍照并切「录像」模式录一段短视频入库；打开原版桌面 `Photos.app` 查看刚拍照片/视频与全屏缩放浏览。
+  3. **（5 min 可选）扩展物理项**：微信扫码登录态体验（`PARK-06`，`0055` 已消除 70.25 s 闪退）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）与 M3 离电脑启动两步零写入 RAM 预演（`PARK-04`）。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-phase24-v66-64g --activate` 或 `fix-phase17-v64-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+
+## 2026-12-11（历史归档，已由上方 `next-fix-1211-v21-attended` 取代：`next-fix-1211-v20-attended`，`gpu-v20` + `fix-phase28-v67-64g`）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[100 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md)、[图形栈真因复盘](../research/2026-12-11-photos-gpu-window-oom-and-85apps.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
   - [x] **实机捕获图形栈与 Photos 根因全部根治入盘（`gpu-v20` `84f97c91…` / `ci-v20` `c483739f…` 双核 + `fix-phase28-v67-64g` 整盘回读 PASS）**：① `ZizhanGpuWindows KindHeavy` 实机保障 `Photos` 固定 `slot 3 256 MiB`（`peak 149/256 MiB`, 0 OOM）；② XNU `0057-zizhan-minisurf-1d-width.patch` 实机 `ZIZHAN_COMPAT_GFXPROBE` 证 `iosurface_21504x1_l008=true`；③ `DU-565` 全局 `MPSKernel initWithDevice:`/`initWithCoder:device:` 守卫根治 `Photos` 全屏缩放 12.04 s `MPSKernel.mm:60 SIGABRT`；④ `DU-491`/`DU-511`/`DU-566` 补齐全局 `MTLDevice` `applegpu_g9p` + `class_addMethod 256 MiB` `workingSet` + `4 GiB maxBuf` + `UMA=YES` + `32 KiB` 共享内存；⑤ `DU-561` 补齐 Keychain `inet`/`klbl`/`kcls` 与组合 `v_PersistentRef`。

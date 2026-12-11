@@ -644,12 +644,15 @@ struct StreamSession {
           const ZizhanCsidFail why = zizhan_csid_classify(&snap, 3u, imageVc, rawStride, &remapVc);
           logImx766Diag(ci, cphyCands[ci].prof, cphyCands[ci].settle, why, snap);
           if (useIfe0) {
-            IOLog("ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG mode=%d ver=0x%x bus_ver=0x%x cgc=0x%x csid_top=0x%x top1=0x%x bus0=0x%x bus1=0x%x viol=0x%x ovf=0x%x szv=0x%x wm_cfg=0x%x wm_img=0x%x wm_cfg0=0x%x wm24_addr=0x%x st1=0x%x fifo=0x%x cur_addr=0x%x dbg1=0x%x halt_st=0x%x camif0=0x%x fmeas0=0x%x fmeas1=0x%x\n",
+            IOLog("ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG mode=%d ver=0x%x bus_ver=0x%x cgc=0x%x csid_top=0x%x top1=0x%x bus0=0x%x bus1=0x%x viol=0x%x ovf=0x%x szv=0x%x\n",
                   addrShifted, vfe.r(0x0000u), vfe.r(0x0c00u), vfe.r(0x0c08u),
                   csidTop.va ? csidTop.r(0x000u) : 0u, vfe.r(0x0048u), vfe.r(0x0c28u),
-                  vfe.r(0x0c2cu), vfe.r(0x0c64u), vfe.r(0x0c68u), vfe.r(0x0c70u), vfe.r(0x2600u), vfe.r(0x2604u),
-                  vfe.r(0x260cu), vfe.r(0x2670u), vfe.r(0x2674u), vfe.r(0x2678u), vfe.r(0x267cu), vfe.r(0x2688u),
-                  csid.r(0x568u), csid.r(0x53cu), csid.r(0x588u), csid.r(0x58cu));
+                  vfe.r(0x0c2cu), vfe.r(0x0c64u), vfe.r(0x0c68u), vfe.r(0x0c70u));
+            IOLog("ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG2 mode=%d wm_cfg=0x%x wm_img=0x%x wm_cfg0=0x%x wm24_addr=0x%x st1=0x%x fifo=0x%x cur_addr=0x%x dbg1=0x%x halt_st=0x%x camif0=0x%x fmeas0=0x%x fmeas1=0x%x\n",
+                  addrShifted, vfe.r(0x2600u), vfe.r(0x2604u), vfe.r(0x260cu),
+                  vfe.r(0x2670u), vfe.r(0x2674u), vfe.r(0x2678u), vfe.r(0x267cu),
+                  vfe.r(0x2688u), csid.r(0x568u), csid.r(0x53cu), csid.r(0x588u),
+                  csid.r(0x58cu));
           }
           if (why == ZIZHAN_CSID_FAIL_VC_REMAP) {
             zizhan_csid_lite_stop_rdi0(&csidOps);

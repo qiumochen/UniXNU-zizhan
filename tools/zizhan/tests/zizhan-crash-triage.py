@@ -412,6 +412,35 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertEqual(doc["families_summary"]["EXC_GUARD"], 1)
             self.assertEqual(doc["families_summary"]["SError"], 1)
 
+    def test_du265_telemetry_bg_and_exc_resource(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-du265-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du265.klog"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: analyticsd[215] exception=1 code=0x1/0x10 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: HeavyApp[310] exception=11 code=0x1/0x2 pc=0x182000010 lr=0x182000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=EXC_RESOURCE RESOURCE_TYPE_MEMORY high watermark exceeded",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du265.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertEqual(by_proc["analyticsd"]["category"], "TELEMETRY_BG_CRASH")
+            self.assertEqual(by_proc["analyticsd"]["triage_family"], "TelemetryBG")
+            self.assertIn("后台遥测", by_proc["analyticsd"]["remediation_hint"])
+            self.assertEqual(by_proc["HeavyApp"]["category"], "EXC_RESOURCE")
+            self.assertEqual(by_proc["HeavyApp"]["triage_family"], "EXC_RESOURCE")
+            self.assertIn("jetsamproperties", by_proc["HeavyApp"]["remediation_hint"])
+            self.assertEqual(doc["families_summary"]["TelemetryBG"], 1)
+            self.assertEqual(doc["families_summary"]["EXC_RESOURCE"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

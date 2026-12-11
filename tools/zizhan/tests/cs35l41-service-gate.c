@@ -106,5 +106,10 @@ int main(void){
   assert(zizhan_handoff_reset(&h)&&h.phase==ZizhanHandoffIdle&&!zizhan_handoff_stopping(&h));
  }
  assert(h.sessions==100u);
+ /* DU-263: Burst dry=1 rate-limit / brownout-reset silence invariant across 256 rapid stop/start attempts */
+ for(unsigned b=0u;b<256u;++b){
+  assert(zizhan_audio_dry_lock_allows_hw_output(1,(b&1u)?1:0,(b&2u)?1:0)==0);
+  assert(zizhan_audio_dry_lock_allows_hw_output(0,0,(b&1u)?1:0)==0);
+ }
  puts("cs35l41-service-gate: PASS");return 0;
 }

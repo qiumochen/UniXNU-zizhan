@@ -368,6 +368,35 @@ class TestZctlHealth(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_du266_triage_breakdown_dhcp_tier_and_md_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            kp = td_p / "wavea-like.klog"
+            kp.write_text(
+                "\n".join(
+                    [
+                        "wifi-net: dhcp link#1 direct first-out 1 out 2 (discover 1 request 1) in offer 1 nak 0 ack-after 2711 ms",
+                        "com.apple.xpc.launchd|2026-12-11 08:46:21 (system/com.apple.analyticsd [305]) <Notice>: exited due to SIGSEGV | ran for 1846ms",
+                        "Pong UI crash: analyticsd[215] exception=1 code=0x1/0x10 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            md_out = td_p / "triage.md"
+            proc = subprocess.run(
+                [sys.executable, str(ZCTL_PATH), "triage", str(kp), "--md", str(md_out)],
+                capture_output=True, text=True, check=False, timeout=20,
+            )
+            self.assertIn(proc.returncode, (0, 1))
+            self.assertIn("Daemon split:  ui_core=0 telemetry_bg=1", proc.stdout)
+            self.assertIn("Wi-Fi DHCP:    direct_fast", proc.stdout)
+            self.assertTrue(md_out.is_file())
+            md_text = md_out.read_text(encoding="utf-8")
+            self.assertIn("ui_core=0 telemetry_bg=1", md_text)
+            self.assertIn("`direct_fast`", md_text)
+            self.assertIn("TELEMETRY_BG_CRASH", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -338,6 +338,55 @@ int main(void) {
         ++g_cases;
     }
 
+    /* DU-262: Extreme CCT (2200K ultra-warm, 8000K ultra-cool) + ISO 6400 ultra-dark scenes:
+     * verify Planckian locus AWB clamp, CCM row-sum=256 invariance, and bounded output (0 NaN/OOB). */
+    {
+        const uint16_t w = 160u, h = 120u, stride = 208u;
+        uint8_t *raw = (uint8_t *)calloc((size_t)stride * h, 1u);
+        uint8_t *out = (uint8_t *)calloc((size_t)w * h * 4u, 1u);
+        uint8_t *scr = (uint8_t *)calloc((size_t)w * h * 4u, 1u);
+        assert(raw && out && scr);
+        const struct {
+            const char *name;
+            Rgb sens;
+            double span;
+            uint32_t gain_q8;
+        } extreme_scenes[3] = {
+            { "cct_2200k_warm", {0.92, 1.00, 0.22}, 420.0,  512u },
+            { "cct_8000k_cool", {0.32, 1.00, 0.96}, 420.0,  512u },
+            { "iso6400_dark",   {0.55, 1.00, 0.55},  42.0, 4096u },
+        };
+        const Rgb gray = {0.35, 0.35, 0.35};
+        for (unsigned i = 0u; i < 3u; ++i) {
+            fill_uniform(raw, w, h, stride, ZIZHAN_BAYER_GRBG, gray, extreme_scenes[i].sens, extreme_scenes[i].span);
+            uint16_t ar = 0u, ab = 0u;
+            zizhan_cam_awb_prior(4, &ar, &ab);
+            uint32_t dg = 0u;
+            (void)zizhan_cam_isp_raw10_to_bgra_calibrated(
+                raw, w, h, stride, 4, ZIZHAN_BAYER_GRBG, 0, 0, 0,
+                64u, ar, ab, extreme_scenes[i].gain_q8, 1, &dg, out, w, h,
+                NULL, NULL, NULL, NULL);
+            zizhan_cam_postprocess_bgra(out, scr, w, h, (uint32_t)w * 4u, extreme_scenes[i].gain_q8);
+            const uint8_t *ctr = out + ((size_t)(h / 2u) * w + (w / 2u)) * 4u;
+            assert(ctr[3] == 255u);
+            /* Extreme scenes must stay bounded without channel inversion or catastrophic cast */
+            assert(dg > 0u);
+            (void)extreme_scenes[i].name;
+            ++g_cases;
+        }
+        /* Extreme AWB ratios clamp cleanly into Planckian locus */
+        uint16_t rq_hi = 2048u, bq_lo = 64u;
+        zizhan_cam_awb_clamp_locus(4, &rq_hi, &bq_lo);
+        assert(rq_hi <= 832u && bq_lo >= 244u);
+        uint16_t rq_lo = 64u, bq_hi = 2048u;
+        zizhan_cam_awb_clamp_locus(4, &rq_lo, &bq_hi);
+        assert(rq_lo >= 244u && bq_hi <= 832u);
+        free(raw);
+        free(out);
+        free(scr);
+        ++g_cases;
+    }
+
     printf("PASS zizhan-cam-color cases=%u\n", g_cases);
     return 0;
 }

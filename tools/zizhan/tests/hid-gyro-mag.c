@@ -30,6 +30,33 @@ int main(void) {
     assert(zizhan_mag_milli_ut_to_ut(-99999999) == 5000.0);
     assert(zizhan_mag_milli_ut_to_ut(99999999) == -5000.0);
 
-    printf("PASS hid-gyro-mag host tests\n");
+    /* DU-264: 10,000-sample 40 Hz drift / saturation clamp & 4-way axis symmetry audit */
+    double gyro_sum = 0.0;
+    double mag_sum = 0.0;
+    for (int i = -5000; i < 5000; ++i) {
+        const int32_t g_mrad = i * 20; /* -100,000 .. +99,980 mrad/s (~ +/-5729 dps, exercises +/-4000 clamp) */
+        const double g_out = zizhan_gyro_mrad_to_dps(g_mrad);
+        assert(!isnan(g_out) && !isinf(g_out));
+        assert(g_out >= -4000.0 && g_out <= 4000.0);
+        /* Exact odd symmetry across opposite-sign rotations */
+        if (i != -5000) {
+            assert(fabs(g_out + zizhan_gyro_mrad_to_dps(-g_mrad)) < 1e-9);
+        }
+        gyro_sum += g_out;
+
+        const int32_t m_mut = i * 1500; /* -7.5e6 .. +7.5e6 milli-uT (exercises +/-5000 uT clamp) */
+        const double m_out = zizhan_mag_milli_ut_to_ut(m_mut);
+        assert(!isnan(m_out) && !isinf(m_out));
+        assert(m_out >= -5000.0 && m_out <= 5000.0);
+        if (i != -5000) {
+            assert(fabs(m_out + zizhan_mag_milli_ut_to_ut(-m_mut)) < 1e-9);
+        }
+        mag_sum += m_out;
+    }
+    /* Symmetric sweep leaves only the single unpaired -5000 endpoint (+4000 dps / +5000 uT) */
+    assert(fabs(gyro_sum - 4000.0) < 1e-4);
+    assert(fabs(mag_sum - 5000.0) < 1e-4);
+
+    printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry OK)\n");
     return 0;
 }

@@ -231,6 +231,60 @@ static void check_slot_churn_and_crash_reclaim(void)
     assert(take("SBRendererService", taken) == 2);
 }
 
+static void check_du260_oom_degradation_priority(void)
+{
+    /* DU-260: Under 26-client full-slot saturation + sudden large-texture pressure,
+     * critical UI/compositor clients (backboardd, WebKit.GPU, SBRendererService, SpringBoard)
+     * MUST retain their high-capacity slots while KindLight / background daemons stay confined
+     * to 64 MiB light slots and cleanly yield slots on eviction. */
+    bool taken[kSlots] = {};
+    const unsigned s_bb = take("backboardd", taken);
+    const unsigned s_wk = take("com.apple.WebKit.GP", taken);
+    const unsigned s_sb = take("SBRendererService", taken);
+    const unsigned s_wk2 = take("com.apple.WebKit.GP", taken);
+    const unsigned s_sp = take("SpringBoard", taken);
+    assert(s_bb == 0 && s_wk == 1 && s_sb == 2 && s_wk2 == 3 && s_sp == 4);
+    assert(kWindows[s_bb].bytes == (768ull << 20) && kWindows[s_wk].bytes == (512ull << 20) &&
+           kWindows[s_sb].bytes == (384ull << 20) && kWindows[s_wk2].bytes == (256ull << 20) &&
+           kWindows[s_sp].bytes == (128ull << 20));
+
+    /* Fill remaining 3x 128 MiB foreground + 18x 64 MiB KindLight clients */
+    unsigned light_slots[kSlots];
+    unsigned n_light = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned sf = take("MobileSafari", taken);
+        assert(sf != kNone && kWindows[sf].bytes == (128ull << 20));
+    }
+    for (unsigned i = 0; i < 18; ++i) {
+        const unsigned sl = take("FitnessWidget", taken);
+        assert(sl != kNone && kWindows[sl].bytes == (64ull << 20));
+        light_slots[n_light++] = sl;
+    }
+    /* All 26 slots saturated: extra low-priority daemon must be denied (kNone), never displacing UI */
+    assert(take("Spotlight", taken) == kNone);
+    assert(taken[s_bb] && taken[s_wk] && taken[s_sb] && taken[s_wk2] && taken[s_sp]);
+
+    /* Evict 2 KindLight clients -> new foreground bursts reuse light slots without touching 0..4 */
+    taken[light_slots[0]] = false;
+    taken[light_slots[1]] = false;
+    const unsigned r1 = take("Camera", taken);
+    const unsigned r2 = take("MobileSlideShow", taken);
+    assert(r1 == light_slots[0] && r2 == light_slots[1]);
+    assert(taken[s_bb] && taken[s_wk] && taken[s_sb] && taken[s_wk2] && taken[s_sp]);
+
+    /* Verify OOM pool step-down monotonically degrades from 1024 MiB down to 16 MiB without cycling */
+    unsigned prev_mib = 1024u;
+    unsigned steps = 0u;
+    while (prev_mib > 16u) {
+        const unsigned next_mib = zizhan_gpu_pool_next(prev_mib);
+        assert(next_mib < prev_mib && next_mib >= 16u);
+        prev_mib = next_mib;
+        ++steps;
+        assert(steps < 32u);
+    }
+    assert(prev_mib == 16u);
+}
+
 int main(void)
 {
     check_layout();
@@ -240,7 +294,8 @@ int main(void)
     check_attended_1202_and_du06();
     check_pool_steps();
     check_slot_churn_and_crash_reclaim();
+    check_du260_oom_degradation_priority();
     puts("PASS zizhan-gpu-windows: 26 disjoint 32-bit windows (768/512/384/256/4x128/18x64 MiB), "
-         "1000-step churn zero-leak, WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB, KindLight -> 64 MiB, foreground -> 128 MiB");
+         "1000-step churn + DU-260 OOM priority zero-leak, WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB");
     return 0;
 }

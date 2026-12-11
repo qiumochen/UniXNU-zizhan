@@ -395,8 +395,14 @@ def build_health_report(status: dict[str, object], klog_bytes: bytes, label: str
     raw_crashes = triage_mod.parse_log_crashes(klog_text, source_name=label)
     sym = triage_mod.AdaptiveSymbolizer(None)
     triage = triage_mod.triage_records(raw_crashes, sym)
-    cards = triage.get("cards", [])
+    cards = triage.get("crashes") or triage.get("cards") or []
     redlines = doc.get("redlines", {})
+    wifi_info = doc.get("wifi", {}) if isinstance(doc.get("wifi"), dict) else {}
+    breakdown = (
+        redlines.get("daemon_crash_breakdown", {})
+        if isinstance(redlines, dict) and isinstance(redlines.get("daemon_crash_breakdown"), dict)
+        else {}
+    )
     verdict = str(doc.get("overall_verdict") or doc.get("verdict") or "UNKNOWN")
     return {
         "schema": "zizhan-health-v1",
@@ -405,18 +411,51 @@ def build_health_report(status: dict[str, object], klog_bytes: bytes, label: str
         "klog_bytes": len(klog_bytes),
         "doctor_verdict": verdict,
         "redlines": redlines,
+        "daemon_crash_breakdown": breakdown,
+        "wifi": wifi_info,
+        "dhcp_tier": wifi_info.get("dhcp_tier"),
         "crash_count": len(cards),
         "crashes": [
             {
                 "process": c.get("process"),
                 "signal": c.get("signal"),
                 "category": c.get("category"),
+                "triage_family": c.get("triage_family"),
                 "summary": c.get("summary"),
                 "top_frame": (c.get("frames") or [{}])[0].get("symbol") if c.get("frames") else None,
             }
             for c in cards[:16]
         ],
     }
+
+
+def format_triage_markdown(rep: dict[str, object], source_name: str = "") -> str:
+    """DU-266: Format an offline triage/health summary as clean Markdown."""
+    rl = rep.get("redlines") if isinstance(rep.get("redlines"), dict) else {}
+    bd = rep.get("daemon_crash_breakdown") if isinstance(rep.get("daemon_crash_breakdown"), dict) else {}
+    dhcp_tier = rep.get("dhcp_tier") or "unknown"
+    lines = [
+        f"# Zizhan Offline Triage Report ({source_name or 'klog'})",
+        "",
+        "| 指标 | 结果 |",
+        "| --- | --- |",
+        f"| Verdict | `{rep.get('verdict')}` |",
+        f"| Klog bytes | `{rep.get('klog_bytes')} B` |",
+        f"| Redline hits | `{rl.get('total_redline_hits', 0)}` |",
+        f"| Daemon breakdown | `ui_core={bd.get('ui_core_hits', 0)} telemetry_bg={bd.get('telemetry_bg_hits', 0)}` |",
+        f"| Wi-Fi DHCP tier | `{dhcp_tier}` |",
+        f"| Crashes parsed | `{rep.get('crash_count', 0)}` |",
+        "",
+    ]
+    crashes = rep.get("crashes") if isinstance(rep.get("crashes"), list) else []
+    if crashes:
+        lines.append("## Crashes")
+        for c in crashes:
+            lines.append(
+                f"- `[{c.get('category')}]` **{c.get('process')}** (`{c.get('signal')}`): "
+                f"{c.get('top_frame') or c.get('summary') or '?'}"
+            )
+    return "\n".join(lines) + "\n"
 
 
 def format_health_human(rep: dict[str, object]) -> str:
@@ -485,13 +524,23 @@ def cmd_triage(args: argparse.Namespace) -> int:
         return 2
     raw = kp.read_bytes()
     rep = build_health_report({"offline": True, "source": kp.name}, raw, label=args.label or kp.stem)
+    if getattr(args, "md", ""):
+        md_path = Path(args.md)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(format_triage_markdown(rep, source_name=kp.name), encoding="utf-8")
     if args.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
     else:
         print(f"=== Zizhan Offline Triage ({kp.name}, verdict={rep.get('verdict')}) ===")
         print(f"Klog bytes:    {rep.get('klog_bytes')} B")
         rl = rep.get("redlines") if isinstance(rep.get("redlines"), dict) else {}
+        bd = rep.get("daemon_crash_breakdown") if isinstance(rep.get("daemon_crash_breakdown"), dict) else {}
         print(f"Redline hits:  {rl.get('total_redline_hits', 0)}")
+        print(
+            f"Daemon split:  ui_core={bd.get('ui_core_hits', 0)} "
+            f"telemetry_bg={bd.get('telemetry_bg_hits', 0)}"
+        )
+        print(f"Wi-Fi DHCP:    {rep.get('dhcp_tier') or 'unknown'}")
         cats = rl.get("categories") if isinstance(rl.get("categories"), dict) else {}
         for cname, cinfo in cats.items():
             if isinstance(cinfo, dict) and int(cinfo.get("count", 0)) > 0:
@@ -867,6 +916,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tr = sub.add_parser("triage", help="Offline combined klog-doctor + crash-triage report on a saved klog")
     sp_tr.add_argument("klog", help="Path to saved klog text file")
     sp_tr.add_argument("--label", default="", help="Optional report label")
+    sp_tr.add_argument("--md", default="", help="Optional path to export Markdown triage summary")
     sp_tr.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
     return p

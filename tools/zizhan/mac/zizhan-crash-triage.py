@@ -1427,6 +1427,32 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
             "核对 `ZIZHAN_VPU_SERVICE` 1080p 硬解会话边界、`>1080p`/10-bit 软解回退或 `avcap18` 虚拟相机桥状态。",
         )
 
+    # 5b. DU-265: EXC_RESOURCE (CPU/Memory/Wakeups resource limit exception)
+    if exc == "EXC_RESOURCE" or any(
+        k in blob for k in ("EXC_RESOURCE", "RESOURCE_TYPE_MEMORY", "RESOURCE_TYPE_CPU", "wakeups_resource")
+    ):
+        return (
+            "EXC_RESOURCE",
+            f"命中系统资源阈值异常 (`EXC_RESOURCE`)：`{reason[:120] or asi_joined[:120] or exc}`",
+            "检查 `jetsamproperties` 内存/CPU 配额或高频定时器唤醒源（如 `ZizhanSleep` / 传感器采样率），避免后台进程触发资源保护。",
+        )
+
+    # 5c. DU-265: Non-interactive Apple background telemetry daemon crash (aligned with klog-doctor telemetry_bg_hits)
+    proc_lower = str(rec.get("process") or "").lower()
+    if exc != "KERNEL_PANIC" and proc_lower in (
+        "analyticsd",
+        "osanalyticshelper",
+        "symptomsd",
+        "diagnosticd",
+        "reportcrash",
+        "powerloghelperd",
+    ):
+        return (
+            "TELEMETRY_BG_CRASH",
+            f"Apple 后台遥测守护进程 `{rec.get('process')}` 非交互崩溃（不阻断 UI 与内核主链路）",
+            "与 `zizhan-klog-doctor.py` `daemon_crash_breakdown.telemetry_bg_hits` 对齐：属无害后台遥测进程（如 `analyticsd` 在 NTP 校时后退出），无需作为主界面故障处理。",
+        )
+
     # 6. SIGSEGV_BAD_ACCESS
     if exc == "EXC_BAD_ACCESS" or sig in ("SIGSEGV", "SIGBUS"):
         far = rec.get("fault_addr")
@@ -1506,6 +1532,17 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
         return (
             "ObjC",
             "命中 Objective-C 未捕获异常：若为 `CKException` 请确认 `ZizhanInstaller` v2 保留 Slot 5+7 XML/DER entitlements；若为 `unrecognized selector`/`nil` 请检查 `libpong-ui18.dylib` 对应框架钩子。",
+        )
+    # 7. DU-265: EXC_RESOURCE & Background Telemetry Daemon
+    if category == "EXC_RESOURCE" or exc == "EXC_RESOURCE":
+        return (
+            "EXC_RESOURCE",
+            "命中资源限额异常（`EXC_RESOURCE`）：核查 `jetsamproperties` 10 GB 配额或后台高频唤醒定时器。",
+        )
+    if category == "TELEMETRY_BG_CRASH":
+        return (
+            "TelemetryBG",
+            "Apple 后台遥测守护进程（如 `analyticsd`）非交互异常，不影响用户交互与内核稳定。",
         )
     return ("Other", "")
 

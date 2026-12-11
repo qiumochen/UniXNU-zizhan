@@ -376,6 +376,46 @@ static void test_zizhan_sleep_plan(void)
         assert(zizhan_autosleep_guard_step(&sat, 1, 0, 0, 0, 0, ~0u) == 0u);
         assert(zizhan_autosleep_guard_step(&sat, 0, 0, 0, 0, 0, ~0u) == 0u); /* display ON clears even ~0u */
         assert(zizhan_autosleep_guard_step(&sat, 1, 0, 0, 0, 0, 4u) == 1u);
+
+        /* DU-261: 12 x 5-min (60m) virtual timeline simulation interleaving camera/VPU/Wi-Fi wakes,
+         * post_busy_s=4 teardown guard, and 0053 cancel-sleep windows (0 deadlock, 0 starvation). */
+        ZizhanAutosleepGuard sim = {0u, 0u, 0};
+        uint32_t sim_entries = 0u;
+        unsigned sim_wokes = 0u;
+        unsigned sim_aborts = 0u;
+        for (unsigned seg = 0u; seg < 12u; ++seg) {
+            /* Phase A: Active burst (camera on even seg, VPU on odd seg) -> display turns off */
+            const int cam_active = ((seg & 1u) == 0u) ? 1 : 0;
+            const int vpu_active = ((seg & 1u) == 1u) ? 1 : 0;
+            assert(zizhan_autosleep_guard_step(&sim, 0, 0, 0, cam_active, vpu_active, 4u) == 0u);
+            /* Display off while subsystem still tearing down -> held at 0 */
+            assert(zizhan_autosleep_guard_step(&sim, 1, 0, 0, cam_active, vpu_active, 4u) == 0u);
+            /* Subsystem finishes -> post_busy_s=4 must hold idle=0 for exact 4 ticks */
+            for (unsigned h = 0u; h < 4u; ++h) {
+                assert(zizhan_autosleep_guard_step(&sim, 1, 0, 0, 0, 0, 4u) == 0u);
+            }
+            /* Every 3rd segment injects a 0053 power-key cancel-sleep race during WILL_SLEEP */
+            if ((seg % 3u) == 0u) {
+                assert(zizhan_sleep_should_abort(1, 0, 1, 0, 0, 0, 0, 0) == ZizhanSleepAbortPowerKey);
+                assert(zizhan_sleep_has_powered_on_action(1u, sim_entries, sim_entries) == ZizhanWakeActionAborted);
+                ++sim_aborts;
+                /* Screen turns ON briefly then OFF again */
+                assert(zizhan_autosleep_guard_step(&sim, 0, 0, 0, 0, 0, 4u) == 0u);
+            }
+            /* Idle countdown reaches 4 s without starvation */
+            unsigned idle_t = 0u;
+            for (unsigned tick = 0u; tick < 4u; ++tick) {
+                idle_t = zizhan_autosleep_guard_step(&sim, 1, 0, 0, 0, 0, 4u);
+            }
+            assert(idle_t == 4u);
+            assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortNone);
+            const uint32_t prev = sim_entries++;
+            assert(zizhan_sleep_has_powered_on_action(1u, prev, sim_entries) == ZizhanWakeActionWoke);
+            assert(zizhan_sleep_has_powered_on_action(0u, sim_entries, sim_entries) == ZizhanWakeActionIgnore);
+            zizhan_autosleep_guard_on_wake(&sim, 2u);
+            ++sim_wokes;
+        }
+        assert(sim_wokes == 12u && sim_aborts == 4u && sim_entries == 12u);
     }
 }
 

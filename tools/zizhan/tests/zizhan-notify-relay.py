@@ -44,6 +44,22 @@ class NotifyRelayTests(unittest.TestCase):
             def log_message(self, fmt: str, *args: object) -> None:
                 return
 
+            def do_GET(self) -> None:
+                if self.headers.get("Authorization") != f"Bearer {token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/api/status"):
+                    body = b'{"ok":true,"uptime_ms":123456,"batt_soc_pct":98}\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
             def do_POST(self) -> None:
                 if self.headers.get("Authorization") != f"Bearer {token}":
                     self.send_response(401)
@@ -70,6 +86,7 @@ class NotifyRelayTests(unittest.TestCase):
             device_host="127.0.0.1",
             device_port=dbg_port,
             device_token=token,
+            dedupe_s=30.0,
         )
         relay_port = relay.server_address[1]
         th_relay = threading.Thread(target=relay.serve_forever, daemon=True)
@@ -124,11 +141,49 @@ class NotifyRelayTests(unittest.TestCase):
                     self.assertTrue(doc["ok"])
                 self.assertEqual(len(received), 2)
                 self.assertIn("relay-1", received[1])
+
+                # 3. Duplicate within dedupe window is suppressed cleanly without hitting device again
+                dup_req = urllib.request.Request(
+                    f"http://127.0.0.1:{relay_port}/notify",
+                    data=json.dumps({"title": "中继通知", "body": "来自宿主机 E3", "id": "relay-1"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                    method="POST",
+                )
+                with opener.open(dup_req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    doc_dup = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(doc_dup["ok"])
+                    self.assertTrue(doc_dup.get("deduplicated"))
+                self.assertEqual(len(received), 2)
+
+                # 4. CLI check-ready verifies :8089 status without sending any notification
+                r_chk = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT), "check-ready",
+                        "--host", "127.0.0.1", "--port", str(dbg_port),
+                        "--token-file", str(tok_f),
+                    ],
+                    capture_output=True, text=True, check=True, timeout=15,
+                )
+                chk = json.loads(r_chk.stdout)
+                self.assertTrue(chk["ok"])
+                self.assertEqual(chk["uptime_ms"], 123456)
+                self.assertEqual(len(received), 2)
         finally:
             relay.shutdown()
             relay.server_close()
             dbg.shutdown()
             dbg.server_close()
+
+    def test_deduplicator_window_and_capacity(self) -> None:
+        d = mod.NotificationDeduplicator(window_s=10.0, max_entries=2)
+        self.assertTrue(d.allow("a", now=100.0))
+        self.assertFalse(d.allow("a", now=105.0))
+        self.assertTrue(d.allow("a", now=110.5))
+        self.assertTrue(d.allow("b", now=111.0))
+        self.assertTrue(d.allow("c", now=112.0))
+        # Oldest ("a") evicted at max_entries=2
+        self.assertTrue(d.allow("a", now=113.0))
 
 
 if __name__ == "__main__":

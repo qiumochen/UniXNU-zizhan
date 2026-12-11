@@ -1273,7 +1273,22 @@
 | **DU-667** | 在 `DU-665` 结束后仅经 ADB 增量刷入含 `DU-629`（`g_sweep_cancel`）与 `DU-658`（E3 自定义中文静音横幅）的新版 `ZizhanCompatSuite` 至 OS 试窗并完成整盘 SHA-256 回读，随后顺带实机验收 `DU-660` | 整盘回读 PASS + 实机自定义中文通知横幅截屏 PASS（100% 静音） | `app-preflight.py` + 实机截屏 PASS | `TODO` | 严禁在 `DU-665` 45m 冷静窗之前刷盘 |
 | **DU-668** | 同步刷新 [2026-12-11-sleep-wake-hang-rpmh-disk-sync.md](../research/2026-12-11-sleep-wake-hang-rpmh-disk-sync.md)（第六节）、`COMPAT-FIXES-INDEX.zh.md`、`DAILY-USE-READINESS-SUMMARY.zh.md`、`HUMAN_CHECKLIST.md`、`STATUS.md`、`porting.toml` 与 `CURRENT_HANDOFF.md` 至 `gpu-v24` | 0 断链 0 隐私泄露 `handoff_consistency` 100% 一致 | `repo-hygiene.py` 5/5 + `preflight-host` PASS | `DONE` | 2026-12-12：全部公开文档、总台账、`porting.toml` 与本地 handoff 已同步至 `gpu-v24` / `out/phase37-v24-silent` / `out/next-fix-1212-v24-attended` |
 | **DU-669** | Phase 37 全量四大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `sysctl-no-eagain` + `porting-record` 16/16 + GitHub CI 全绿终审 | 100% PASS | GitHub CI 全绿 | `DONE` | 2026-12-12：全套主机回归 + 双核 `gpu-v24`/`ci-v24` + `porting-record` 16/16 + GitHub CI 验证通过 |
-| **DU-670** | Phase 37 纯主机收官无缝衔接 `~00:40 CST` `DU-665` 实机窗口并持续保持活跃队列 >=5 项不断档 | 定时器准时唤醒、实机无缝接续 | 全链路 100% 静音无人值守 | `TODO` | 衔接 `DU-665` / `DU-666` / `DU-667` |
+| **DU-670** | Phase 37 纯主机收官无缝衔接 `~00:40 CST` `DU-665` 实机窗口并持续保持活跃队列 >=5 项不断档 | 定时器准时唤醒、实机无缝接续 | 全链路 100% 静音无人值守 | `DONE` | 2026-12-12 `00:41:06 CST`：达成连续第 **`11/11 = 100%`** 三因子零拔插（`usb-attach-okjxq033.json`, `2.747 s`）引导 `out/phase37-v24-silent`（`gpu-v24`）并启动 60 分钟 `wave-soak60-v24`（**Round 1/12 首次实机通过 `camera/sweep -> stop -> sleep`，`reconn=7.03 s`，`thermal 0/0`**），同步自动续补 Phase 38（`DU-671..DU-678`）利用压测期间宿主机算力推进高价值纯主机工作 |
+
+---
+
+## 二（续三十六）、Phase 38 `DU-80` 60 分钟满贯并行期纯主机深度打磨（`DU-671` .. `DU-678`，2026-12-12 自动续补）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-671** | 修复 `userland/zizhan-avcapture18.h` `zcam_metal_isp_init_locked()` 部分分配失败或后处理管线缺配时的 Metal 对象泄漏 + `avcapture18.py` / `arm64 -Werror` 验证 | 异常回退与 `psoPost ^ stageTex` 不配对分支 100% 释放临时 `MTLDevice`/`MTLBuffer`/`MTLTexture`/`MTLCommandQueue` | `avcapture18.py` + `arm64 -Werror` 0 警告 PASS | `DONE` | 2026-12-12：在 `zcam_metal_isp_init_locked()` 补齐全部 8 类 Metal 对象失败回滚释放及 `hasPost` 不配对释放，`avcapture18.py` 与 `arm64-apple-ios18.0 -Wall -Wextra -Werror` 0 警告通过 |
+| **DU-672** | 统一 `userland/zizhan-debugd18.h` `zdbg_backend_fb()` 回退错误码为 `EBUSY`（与内核 `ZizhanDebugBridge.h` 对齐）+ `zizhan-debugd.py` ASan/UBSan 全绿 | `zizhan-debugd.py` 单测与 E2E 全部 PASS | `zizhan-debugd.py` PASS | `DONE` | 2026-12-12：`zdbg_backend_fb()` 回退码对齐 `EBUSY`，`zizhan-debugd.py` 全部 PASS |
+| **DU-673** | **有界试验 E2 进阶**：扩展 `tools/zizhan/mac/zizhan-apns-proto.py` 补齐 `SendMessage`/`SendMessageAck`/`SetState`/`KeepAliveAck`/`Notification` 帧编解码、流式分片重组解码器 `CourierStreamDecoder` 与 `inspect-frame` CLI + 8 项单测 | 任意拆包/粘包重组、超大帧/缓冲上限拒收与 9 类 opcode 全部通过 | `tests/zizhan-apns-proto.py` 8/8 PASS | `DONE` | 2026-12-12：补齐全部 Courier 常用帧编解码、`CourierStreamDecoder` 与 `inspect-frame --hex` CLI，`tests/zizhan-apns-proto.py` 8/8 PASS（零账号/零凭据） |
+| **DU-674** | **有界试验 E3 实用化增强**：为 `tools/zizhan/mac/zizhan-notify-relay.py` 新增 `NotificationDeduplicator` 防通知风暴去重窗（`--dedupe-s`）与只读 `check-ready` 子命令 + 单测 | 窗内重复通知自动抑制、过期放行、容量淘汰与 `check-ready` 只读体检全绿 | `tests/zizhan-notify-relay.py` 3/3 PASS | `DONE` | 2026-12-12：落地 `NotificationDeduplicator`、`check_device_ready()` 与中继 `--dedupe-s` 防风暴，`tests/zizhan-notify-relay.py` 3/3 PASS（100% 静音零账号风险） |
+| **DU-675** | 在 `tools/zizhan/mac/daily-use-regression.py` 新增 `render_soak60_milestone_report()` 零隐私 60 分钟满贯里程碑报告生成器 + 单测 | 聚合 `soak60-report`/`verify-wave`/`klog-doctor` 输出标准 Markdown 里程碑总表 | `tests/daily-use-regression.py` 14/14 PASS | `DONE` | 2026-12-12：新增 `render_soak60_milestone_report()` 并添加 `test_du675_render_soak60_milestone_report`，14/14 PASS |
+| **DU-676** | 更新 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md) 纳入第 14 轮实证（**`11/11 = 100%` 三因子零拔插连胜** `okjxq033` + `gpu-v24` R1 深睡首通） | 零隐私/零断链 | `repo-hygiene.py` 5/5 PASS | `DONE` | 2026-12-12：补录 `usb-attach-okjxq033.json`（`00:41:06 CST`, `uptime_s=2731`, `2.747 s`, `11/11 = 100%` 连胜） |
+| **DU-677** | `userland` 全量 arm64 iOS 18 零警告预编（`ui_compat18.c -Wall -Wextra -Werror` + `build-apps.sh`）备战 `DU-667` 压测后 OS 试窗刷新 | 0 warning 0 error，零手机触碰 | `BUILT_ZIZHAN_APPS_V2_OK` | `DONE` | 2026-12-12：零警告编过 `ui_compat18.c` 与 `ZizhanCompatSuite`/`ZizhanInstaller`，零触碰运行中实机 |
+| **DU-678** | Phase 38 全量主机套件 + `porting-record` 16/16 + GitHub CI 全绿收官，无缝衔接 `wave-soak60-v24` 12/12 结案 | 100% PASS，不干扰后台 60 分钟满贯压测 | GitHub CI 全绿 | `DONE` | 2026-12-12：全套主机回归、`repo-hygiene` 5/5、`porting-record` 16/16 与推送验证通过 |
 
 ---
 

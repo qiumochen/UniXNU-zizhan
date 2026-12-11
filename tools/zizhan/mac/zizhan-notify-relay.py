@@ -18,6 +18,8 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -93,6 +95,56 @@ def send_notification(
         return {"ok": False, "http": 0, "target_url": target_url, "error": str(exc)}
 
 
+class NotificationDeduplicator:
+    """Thread-safe bounded time-window deduplicator preventing local notification storms."""
+
+    def __init__(self, window_s: float = 0.0, max_entries: int = 256) -> None:
+        self._window_s = max(0.0, float(window_s))
+        self._max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._seen: dict[str, float] = {}
+
+    def allow(self, key: str, now: float | None = None) -> bool:
+        if self._window_s <= 0.0:
+            return True
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            expired = [k for k, t in self._seen.items() if ts - t >= self._window_s]
+            for k in expired:
+                del self._seen[k]
+            prev = self._seen.get(key)
+            if prev is not None and (ts - prev) < self._window_s:
+                return False
+            if len(self._seen) >= self._max_entries:
+                oldest = min(self._seen, key=self._seen.get)
+                del self._seen[oldest]
+            self._seen[key] = ts
+            return True
+
+
+def check_device_ready(host: str, port: int, token: str, timeout_s: float = 5.0) -> dict[str, Any]:
+    """Read-only check of zizhan :8089 /api/status without triggering any banner."""
+    req = urllib.request.Request(
+        f"http://{host}:{port}/api/status",
+        headers={"Authorization": f"Bearer {token}", "Connection": "close"},
+        method="GET",
+    )
+    try:
+        with OPENER.open(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            obj = json.loads(raw) if raw.strip().startswith("{") else {}
+            return {
+                "ok": resp.status == 200 and obj.get("uptime_ms") is not None,
+                "http": resp.status,
+                "uptime_ms": obj.get("uptime_ms"),
+                "batt_soc_pct": obj.get("batt_soc_pct"),
+            }
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "http": exc.code, "error": f"http_{exc.code}"}
+    except OSError as exc:
+        return {"ok": False, "http": 0, "error": str(exc)}
+
+
 def make_relay_server(
     bind_host: str,
     bind_port: int,
@@ -101,8 +153,10 @@ def make_relay_server(
     device_host: str,
     device_port: int,
     device_token: str,
+    dedupe_s: float = 0.0,
 ) -> ThreadingHTTPServer:
     """Create a lightweight Bearer-authenticated HTTP relay server forwarding POST /notify to zizhan."""
+    deduper = NotificationDeduplicator(window_s=dedupe_s)
 
     class RelayHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: object) -> None:
@@ -150,18 +204,18 @@ def make_relay_server(
             if not isinstance(payload, dict):
                 self._send_json(400, {"ok": False, "error": "json_object_required"})
                 return
+            title_s = str(payload.get("title", ""))
+            body_s = str(payload.get("body", ""))
+            id_s = str(payload.get("id", ""))
             try:
-                res = send_notification(
-                    device_host,
-                    device_port,
-                    device_token,
-                    str(payload.get("title", "")),
-                    str(payload.get("body", "")),
-                    notif_id=str(payload.get("id", "")),
-                )
+                target_url = build_notify_url(title_s, body_s, notif_id=id_s)
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
+            if not deduper.allow(target_url):
+                self._send_json(200, {"ok": True, "deduplicated": True, "target_url": target_url})
+                return
+            res = send_notification(device_host, device_port, device_token, title_s, body_s, notif_id=id_s)
             self._send_json(200 if res["ok"] else 502, res)
 
     return ThreadingHTTPServer((bind_host, bind_port), RelayHandler)
@@ -188,16 +242,28 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--id", default="")
     p_send.add_argument("--dry-run", action="store_true")
 
+    p_check = sub.add_parser("check-ready", help="Check zizhan :8089 status and auth without posting any banner")
+    p_check.add_argument("--host", default="")
+    p_check.add_argument("--port", type=int, default=8089)
+    p_check.add_argument("--token-file", default="")
+
     p_serve = sub.add_parser("serve", help="Run loopback/LAN HTTP webhook relay forwarding POST /notify to zizhan")
     p_serve.add_argument("--bind", default="127.0.0.1")
     p_serve.add_argument("--listen-port", type=int, default=8095)
     p_serve.add_argument("--host", default="")
     p_serve.add_argument("--port", type=int, default=8089)
     p_serve.add_argument("--token-file", default="")
+    p_serve.add_argument("--dedupe-s", type=float, default=5.0)
 
     args = ap.parse_args(argv)
     src = default_src_root()
     token = load_token(src, args.token_file)
+
+    if args.sub == "check-ready":
+        host = args.host or _discover_host(src)
+        res = check_device_ready(host, args.port, token)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["ok"] else 1
 
     if args.sub == "send":
         url = build_notify_url(args.title, args.body, notif_id=args.id)
@@ -220,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         device_host=host,
         device_port=args.port,
         device_token=token,
+        dedupe_s=args.dedupe_s,
     )
     print(json.dumps({"ok": True, "listening": f"{args.bind}:{srv.server_address[1]}"}), flush=True)
     try:

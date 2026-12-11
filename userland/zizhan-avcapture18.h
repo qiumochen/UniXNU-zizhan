@@ -917,18 +917,31 @@ static void zcam_metal_isp_init_locked(void) {
     }
     ((void(*)(id, SEL))objc_msgSend)(lib, sel_registerName("release"));
     if (!pso || !queue || !rawBuf || !paramBuf || !outTex || !gZCamMetalIsp.bgra_scratch) {
+        if (outTex) { ((void(*)(id, SEL))objc_msgSend)(outTex, sel_registerName("release")); }
+        if (stageTex) { ((void(*)(id, SEL))objc_msgSend)(stageTex, sel_registerName("release")); }
+        if (paramBuf) { ((void(*)(id, SEL))objc_msgSend)(paramBuf, sel_registerName("release")); }
+        if (rawBuf) { ((void(*)(id, SEL))objc_msgSend)(rawBuf, sel_registerName("release")); }
+        if (queue) { ((void(*)(id, SEL))objc_msgSend)(queue, sel_registerName("release")); }
+        if (psoPost) { ((void(*)(id, SEL))objc_msgSend)(psoPost, sel_registerName("release")); }
+        if (pso) { ((void(*)(id, SEL))objc_msgSend)(pso, sel_registerName("release")); }
+        ((void(*)(id, SEL))objc_msgSend)(dev, sel_registerName("release"));
         gZCamMetalIsp.init_state = -1;
         fprintf(stderr, "Zizhan avcap18: METAL_ISP pipeline/resource alloc failed -> CPU fallback\n");
         fflush(stderr);
         return;
     }
+    const bool hasPost = (psoPost != nil && stageTex != nil);
+    if (!hasPost) {
+        if (psoPost) { ((void(*)(id, SEL))objc_msgSend)(psoPost, sel_registerName("release")); psoPost = nil; }
+        if (stageTex) { ((void(*)(id, SEL))objc_msgSend)(stageTex, sel_registerName("release")); stageTex = nil; }
+    }
     gZCamMetalIsp.dev = dev;
     gZCamMetalIsp.pso = pso;
-    gZCamMetalIsp.pso_post = (psoPost && stageTex) ? psoPost : nil;
+    gZCamMetalIsp.pso_post = psoPost;
     gZCamMetalIsp.queue = queue;
     gZCamMetalIsp.raw_buf = rawBuf;
     gZCamMetalIsp.param_buf = paramBuf;
-    gZCamMetalIsp.stage_tex = (psoPost && stageTex) ? stageTex : nil;
+    gZCamMetalIsp.stage_tex = stageTex;
     gZCamMetalIsp.out_tex = outTex;
     gZCamMetalIsp.init_state = 1;
     id dname = ((id(*)(id, SEL))objc_msgSend)(dev, sel_registerName("name"));

@@ -413,7 +413,7 @@ static int zdbg_backend_fb(const ZizhanDbgFbReq *req, ZizhanDbgFbHdr *hdr,
 #else
     size_t total = 0;
     if (sysctlbyname("kern.zizhan_dbg_fb", NULL, &total, (void *)(uintptr_t)req, sizeof(*req)) != 0) {
-        return errno ? errno : EAGAIN;
+        return errno ? errno : EBUSY;
     }
     if (total < sizeof(*hdr) || total > (32u + 4096u * 4096u * 4u)) {
         return EIO;

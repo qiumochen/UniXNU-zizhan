@@ -388,6 +388,43 @@ class DailyUseRegressionTests(unittest.TestCase):
             )
             self.assertTrue(json.loads(cli_ok.stdout)["ok"])
 
+    def test_du675_render_soak60_milestone_report(self) -> None:
+        soak = {
+            "rounds_completed": 12,
+            "rounds_target": 12,
+            "elapsed_s": 3612.4,
+            "abort_reason": "",
+            "hb_ok": 180,
+            "hb_fail": 0,
+            "thermal_pauses": 0,
+            "series": [
+                {
+                    "round": i,
+                    "elapsed_s": round(i * 301.0, 1),
+                    "batt_soc_pct": 100,
+                    "batt_mv": 4386 - i,
+                    "cpu_thermal_lvl": 0,
+                    "gpu_thermal_lvl": 0,
+                    "zc_pre": i * 100,
+                    "zc_post": i * 100 + 850,
+                    "reconnect_s": 6.5 + (i % 3) * 0.5,
+                    "hb_fail": 0,
+                }
+                for i in range(1, 13)
+            ],
+        }
+        vw = {
+            "redlines": {"nonzero_count": 0},
+            "sleep_health": {"sleep_trans_max_s": 0.31, "sleep_trans_unfinished": 0},
+        }
+        kd = {"cloud_daemons": {"running_count": 8}}
+        md = mod.render_soak60_milestone_report(soak, verify_wave=vw, klog_doctor=kd, kernel_tag="gpu-v24")
+        self.assertIn("`PASS`", md)
+        self.assertIn("`12/12`", md)
+        self.assertIn("`8/8`", md)
+        self.assertIn("非零红线 `0`", md)
+        self.assertIn("| 12 |", md)
+
 
 if __name__ == "__main__":
     unittest.main()

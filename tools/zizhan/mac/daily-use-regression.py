@@ -783,6 +783,78 @@ def summarize_soak_checkpoints(
     }
 
 
+def render_soak60_milestone_report(
+    soak_report: dict[str, Any],
+    *,
+    verify_wave: dict[str, Any] | None = None,
+    klog_doctor: dict[str, Any] | None = None,
+    kernel_tag: str = "gpu-v24",
+    os_trial: str = "fix-phase28-v67-64g",
+) -> str:
+    """DU-675: Render a clean, zero-privacy Markdown milestone report for a completed 60-min soak."""
+    series = soak_report.get("series") if isinstance(soak_report.get("series"), list) else []
+    rounds_done = int(soak_report.get("rounds_completed") or len(series))
+    rounds_target = int(soak_report.get("rounds_target") or 12)
+    elapsed_s = float(soak_report.get("elapsed_s") or 0.0)
+    abort_reason = str(soak_report.get("abort_reason") or "")
+    summary = summarize_soak_checkpoints(soak_report)
+    reconns = sorted(float(s["reconnect_s"]) for s in series if isinstance(s.get("reconnect_s"), (int, float)))
+    reconn_p50 = reconns[len(reconns) // 2] if reconns else 0.0
+    reconn_max = max(reconns) if reconns else 0.0
+    mvs = [int(s["batt_mv"]) for s in series if isinstance(s.get("batt_mv"), (int, float))]
+    mv_start = mvs[0] if mvs else 0
+    mv_end = mvs[-1] if mvs else 0
+
+    redlines = None
+    sleep_max_s = None
+    sleep_unfinished = None
+    cloud_running = None
+    if isinstance(verify_wave, dict):
+        rl = verify_wave.get("redlines")
+        if isinstance(rl, dict):
+            redlines = int(rl.get("nonzero_count", 0))
+        sh = verify_wave.get("sleep_health")
+        if isinstance(sh, dict):
+            sleep_max_s = sh.get("sleep_trans_max_s")
+            sleep_unfinished = sh.get("sleep_trans_unfinished")
+    if isinstance(klog_doctor, dict):
+        if redlines is None and isinstance(klog_doctor.get("redlines"), dict):
+            redlines = sum(1 for v in klog_doctor["redlines"].values() if v)
+        cd = klog_doctor.get("cloud_daemons")
+        if isinstance(cd, dict):
+            cloud_running = cd.get("running_count")
+
+    verdict = "PASS" if (rounds_done >= rounds_target and not abort_reason and (redlines in (None, 0))) else "FAIL"
+    lines = [
+        f"# DU-80 60 分钟满贯长稳里程碑报告（{kernel_tag} / {os_trial}）",
+        "",
+        f"- **总判定**：`{verdict}`（完成轮次 `{rounds_done}/{rounds_target}`，总时长 `{elapsed_s:.1f} s`，中止原因：`{abort_reason or 'none'}`）",
+        f"- **深睡重连耗时**：P50 `{reconn_p50:.2f} s` / max `{reconn_max:.2f} s`",
+        f"- **电池电压与温控**：`{mv_start} mV -> {mv_end} mV`（Δ `{summary['batt_mv_delta']:+d} mV`），峰值温控档位 CPU `{summary['max_cpu_thermal_lvl']}` / GPU `{summary['max_gpu_thermal_lvl']}`",
+        f"- **心跳稳定性**：`hb_ok={soak_report.get('hb_ok', 0)}` / `hb_fail={soak_report.get('hb_fail', 0)}` / `thermal_pauses={soak_report.get('thermal_pauses', 0)}`",
+    ]
+    if redlines is not None:
+        lines.append(f"- **内核红线与睡眠转换**：非零红线 `{redlines}`；`sleep_trans_max_s={sleep_max_s}`、`sleep_trans_unfinished={sleep_unfinished}`")
+    if cloud_running is not None:
+        lines.append(f"- **云守护进程存活（E1）**：`{cloud_running}/8` 零崩溃常驻")
+    lines += [
+        "",
+        "| 轮次 | 累计(s) | 电压(mV) | 温控(CPU/GPU) | zc 帧增量 | 重连(s) |",
+        "| ---: | ---: | ---: | --- | ---: | ---: |",
+    ]
+    for s in series:
+        dzc = (
+            (s["zc_post"] - s["zc_pre"])
+            if isinstance(s.get("zc_post"), int) and isinstance(s.get("zc_pre"), int)
+            else 0
+        )
+        lines.append(
+            f"| {s.get('round')} | {s.get('elapsed_s')} | {s.get('batt_mv')} | "
+            f"{s.get('cpu_thermal_lvl')}/{s.get('gpu_thermal_lvl')} | +{dzc} | {s.get('reconnect_s')} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
     """DU-286: Aggregate historical usb-attach-*.json logs into pass-rate, dt_fb P50/P90, and streak alerts."""
     rows: list[dict[str, Any]] = []

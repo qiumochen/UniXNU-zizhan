@@ -1,6 +1,6 @@
 # 当前进度与接续入口
 
-更新：2026-12-12（UTC+8）。本页只保留**当前**状态，限一页。面向日常使用的 670 项适配总台账（Phase 1–37，**604 项 `DONE` + 2 `PARKED` + `PARK-07` + `DU-628` `HOST_VERIFIED` 待 `~00:40 CST` 满 45m 冷静窗实机终验 `DU-80` 60m**）见 [DAILY_USE_BACKLOG.md](DAILY_USE_BACKLOG.md)（**🏆 100 款应用总表：`100/100`（100%）实机装通 / `90` 款目视截屏渲染 PASS**，见 [APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md)、12 子系统主力机就绪报告见 [DAILY-USE-READINESS-SUMMARY.zh.md](../DAILY-USE-READINESS-SUMMARY.zh.md)、核心补丁/驱动修复索引见 [COMPAT-FIXES-INDEX.zh.md](../COMPAT-FIXES-INDEX.zh.md)）；11-17 之前的完整台账原文在 [2026-11-17-status-archive.md](2026-11-17-status-archive.md)；规划依据见 [接手梳理与重新规划](../plan/2026-11-17-takeover-replan.md)。管理规则见 [AGENTS.md](../../AGENTS.md#progress-management)，本机操作细节在仓库外 `$ZIZHAN_SRC/work/CURRENT_HANDOFF.md`。
+更新：2026-12-12（UTC+8）。本页只保留**当前**状态，限一页。面向日常使用的 678 项适配总台账（Phase 1–38，**613 项 `DONE` + 2 `PARKED` + `PARK-07` + `DU-628` `gpu-v24` 实机 60m 长稳运行中且 Round 1 深睡已首通**）见 [DAILY_USE_BACKLOG.md](DAILY_USE_BACKLOG.md)（**🏆 100 款应用总表：`100/100`（100%）实机装通 / `90` 款目视截屏渲染 PASS**，见 [APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md)、12 子系统主力机就绪报告见 [DAILY-USE-READINESS-SUMMARY.zh.md](../DAILY-USE-READINESS-SUMMARY.zh.md)、核心补丁/驱动修复索引见 [COMPAT-FIXES-INDEX.zh.md](../COMPAT-FIXES-INDEX.zh.md)）；11-17 之前的完整台账原文在 [2026-11-17-status-archive.md](2026-11-17-status-archive.md)；规划依据见 [接手梳理与重新规划](../plan/2026-11-17-takeover-replan.md)。管理规则见 [AGENTS.md](../../AGENTS.md#progress-management)，本机操作细节在仓库外 `$ZIZHAN_SRC/work/CURRENT_HANDOFF.md`。
 
 ## 推进规则（11-17 起）
 

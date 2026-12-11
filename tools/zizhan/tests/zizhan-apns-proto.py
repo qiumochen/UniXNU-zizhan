@@ -87,6 +87,74 @@ class ApnsProtoTests(unittest.TestCase):
         self.assertEqual(doc["schema"], "zizhan-apns-proto-v1")
         self.assertEqual(len(doc["topic_sha1"]), 40)
 
+    def test_send_message_ack_set_state_and_notification(self) -> None:
+        sm = mod.build_send_message_frame("com.example.chat", b'{"aps":{"alert":"hi"}}', msg_id=b"\x00\x00\x00\x2a", token=b"\x22" * 32)
+        cmd, items, rem = mod.decode_frame(sm)
+        self.assertEqual(cmd, mod.CMD_SEND_MESSAGE)
+        self.assertEqual(rem, b"")
+        self.assertEqual(dict(items)[4], b"\x00\x00\x00\x2a")
+
+        ack_raw = mod.encode_frame(mod.CMD_SEND_MESSAGE_ACK, [(4, b"\x00\x00\x00\x2a"), (8, b"\x00")])
+        ack = mod.parse_send_message_ack(ack_raw)
+        self.assertTrue(ack["accepted"])
+        self.assertEqual(ack["message_id_hex"], "0000002a")
+
+        st_raw = mod.build_set_state_frame(2, interval_s=600)
+        scmd, sitems, _ = mod.decode_frame(st_raw)
+        self.assertEqual(scmd, mod.CMD_SET_STATE)
+        self.assertEqual(dict(sitems)[1], b"\x02")
+        self.assertEqual(struct.unpack("!I", dict(sitems)[2])[0], 600)
+
+        ka_ack = mod.build_keepalive_ack_frame()
+        kcmd, kitems, _ = mod.decode_frame(ka_ack)
+        self.assertEqual(kcmd, mod.CMD_KEEP_ALIVE_ACK)
+        self.assertEqual(kitems, [])
+
+        notif_raw = mod.encode_frame(
+            mod.CMD_NOTIFICATION,
+            [(1, mod.topic_hash("com.example.chat")), (3, b"payload-bytes"), (4, b"\x01\x02\x03\x04")],
+        )
+        notif = mod.parse_notification_frame(notif_raw)
+        self.assertEqual(notif["cmd"], "Notification")
+        self.assertEqual(notif["payload_bytes"], 13)
+        self.assertEqual(notif["message_id_hex"], "01020304")
+
+    def test_stream_decoder_reassembles_fragmented_and_coalesced_frames(self) -> None:
+        stream = (
+            mod.build_connect_frame(device_token=b"\xaa" * 32, state=1)
+            + mod.build_set_state_frame(1, interval_s=300)
+            + mod.build_keepalive_frame()
+            + mod.build_keepalive_ack_frame()
+        )
+        dec = mod.CourierStreamDecoder()
+        got: list[int] = []
+        # Feed 3 bytes at a time to exercise every header/payload split boundary
+        for i in range(0, len(stream), 3):
+            for cmd, _ in dec.feed(stream[i : i + 3]):
+                got.append(cmd)
+        self.assertEqual(got, [mod.CMD_CONNECT, mod.CMD_SET_STATE, mod.CMD_KEEP_ALIVE, mod.CMD_KEEP_ALIVE_ACK])
+        self.assertEqual(dec.buffered_bytes, 0)
+
+    def test_stream_decoder_rejects_oversized_frame_and_buffer_cap(self) -> None:
+        dec = mod.CourierStreamDecoder(max_buffer_bytes=64)
+        with self.assertRaises(ValueError):
+            dec.feed(struct.pack("!BI", mod.CMD_CONNECT, mod.MAX_FRAME_PAYLOAD + 1))
+        dec2 = mod.CourierStreamDecoder(max_buffer_bytes=16)
+        with self.assertRaises(ValueError):
+            dec2.feed(b"\x00" * 17)
+
+    def test_cli_inspect_frame_hex(self) -> None:
+        frame = mod.build_set_state_frame(1, interval_s=120)
+        r = subprocess.run(
+            [sys.executable, str(SCRIPT), "inspect-frame", "--hex", frame.hex()],
+            capture_output=True, text=True, check=True, timeout=15,
+        )
+        doc = json.loads(r.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["cmd_name"], "SetState")
+        self.assertEqual(len(doc["fields"]), 2)
+        self.assertEqual(doc["trailing_bytes"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

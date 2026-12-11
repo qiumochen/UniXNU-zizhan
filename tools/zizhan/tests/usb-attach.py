@@ -214,6 +214,7 @@ def run_tiered_lan_recovery():
         # Case 2: USB ADB present but `adb reboot bootloader` fails -> LAN reboot-bootloader fallback -> READY
         lan_log.unlink()
         plist.write_bytes(plistlib.dumps([]))
+        before_logs = set((root / "logs").glob("usb-attach-*.json"))
         res2 = subprocess.run(
             ["python3", str(local_script), "--enter", "--initial-wait", "2",
              "--timeout", "15", "--settle", "1", "--max-kicks", "1", "--kick-interval", "1"],
@@ -222,7 +223,9 @@ def run_tiered_lan_recovery():
         assert res2.returncode == 0, res2.stdout + res2.stderr
         actions2 = lan_log.read_text().splitlines()
         assert actions2 == ["reboot-bootloader"], actions2
-        ev = json.loads(sorted((root / "logs").glob("usb-attach-*.json"))[-1].read_text())
+        new_logs = sorted(set((root / "logs").glob("usb-attach-*.json")) - before_logs)
+        assert len(new_logs) == 1, new_logs
+        ev = json.loads(new_logs[0].read_text())
         assert ev["reason"] == "READY"
         assert any(e.get("phase") == "lan_reboot_bootloader" and e.get("reason") == "adb_reboot_failed" for e in ev["events"])
         rs = ev.get("recovery_summary") or {}

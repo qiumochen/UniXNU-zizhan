@@ -1,6 +1,24 @@
 # 待人工验证清单
 
-## 2026-12-11（最新 Phase 6–7 在场验收：`next-fix-1211-v14-attended`，`gpu-v14` + `fix-phase7-v57-64g` 睡眠竞态加固 + 原版相机录像模式 + `Photos` VisionKit 守卫 + 36 款用户 App）
+## 2026-12-11（最新 Phase 8–9 在场验收：`next-fix-1211-v15-attended`，`gpu-v15` + `fix-phase9-v59-64g` 双轨 MJPEG+PCM 录像/磁盘保护 + FAT64 流式重签 + 45 款 App 矩阵）
+
+- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[45 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[12-11 记录](2026-12-11-carbon-r2-and-phase6.md) 与 [12-10 全日闭环记录](2026-12-10-daily-use-sideload-apps.md)）**：
+  - [x] **已刷入机内 OS 窗口 `fix-phase9-v59-64g`**（仅经 ADB `os-trial-edit.py` 增量 `7/102` 分块，OS `4d4172062660`，`libpong-ui18.dylib` `a1f6aaf548a5…`，`ZizhanInstaller-16k.ipa` `0e7271f6…`，`ZizhanCompatSuite-16k.ipa` `e2745c7e…`，整盘 SHA-256 回读 `PASS`）：集成 `DU-181`/`DU-183` 原版相机双轨 MJPEG+48 kHz LPCM 零 VPU 录制与 `<512 MiB` 磁盘/60 s 分段保护、`DU-188`/`DU-189` `ZizhanInstaller` FAT64 保留双 entitlements + `:8088` 磁盘余量/互斥锁/JSON 错误码、`DU-190` `zizhancompat://fullsmoke` 9 项一键冒烟、`DU-121` Photos VisionKit/MPS 守卫、`DU-150` opt-in `zizhan_hid_gyro_mag=1`；**累计 45 款用户 App 矩阵（36 款已实机安装 / 31 款渲染 PASS + 第 8/9 批 9 款纯原生预检 `READY_FOR_DEVICE`）**。
+  - [x] **`gpu-v15`（`999958887fa6…`）/`ci-v15`（`1a80ae173295…`）双核与 Phase 9 25/25 项纯主机深化全绿（总台账 `172/205 DONE + 3 PARKED`）**：覆盖 1000 轮睡眠/取消形式化模糊测试、DHCP T1/T2 异常恢复、26 槽位 GPU 并发压测、温控滞回/充电限流、5 场景 Metal GPU SoftISP 基准（`maxC=0.0000`）、45 目标 `-Wshorten-64-to-32` 静态零警告门禁、XNU `0001..0056` 审计、`crash-triage` 6 类归因与历史 klog 趋势汇总。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1211-v15-attended/pong-xnu-initial.img`（`60caedb3ec24…`，GPU 核 **`gpu-v15`** `999958887fa6…`，**完整 `642,576 B` ADT**，`cmdline=943 B <= 1020 B`，`chosen=399 B <= 1020 B`，含 `thid_should_crash=0` + `0055` + `0056` + `DU-51` 睡眠降频后移 + `DU-155` `ZizhanAutosleepGuard` + `DU-73` 真电量 + Metal SoftISP v2 + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**，且经 `daily-use-regression.py` 强制拒绝校验 `rc=2`）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1211-v15-attended/pong-xnu-initial.img" \
+    next-fix-1211-v15-attended 1950
+  ```
+- **精简 15 分钟在场主观/物理签收剧本（其余 172 项均已无人自动化/主机门禁验真）**：
+  1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
+  2. **（5 min）CAM-04 白天实景画质、原版相机双轨录像、原生 `Photos.app` 与 VRR 观感（`PARK-02` / `DU-08` / `DU-141` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` 拍照并切「录像」模式录一段短视频入库；打开原版桌面 `Photos.app` 查看刚拍照片/视频与全屏缩放浏览。
+  3. **（5 min 可选）扩展物理项**：微信扫码登录态体验（`PARK-06`，`0055` 已消除 70.25 s 闪退）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）与 M3 离电脑启动两步零写入 RAM 预演（`PARK-04`）。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-phase8-v58-64g --activate` 或 `fix-phase7-v57-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+
+## 2026-12-11 早（历史归档，已由上方 `next-fix-1211-v15-attended` 取代：`next-fix-1211-v14-attended`，`gpu-v14` + `fix-phase7-v57-64g`）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[12-11 记录](2026-12-11-carbon-r2-and-phase6.md) 与 [12-10 全日闭环记录](2026-12-10-daily-use-sideload-apps.md)）**：
   - [x] **已刷入机内 OS 窗口 `fix-phase7-v57-64g`**（OS `779bc8566353`，`libpong-ui18.dylib` `b3e379c5e4c2…`，整盘回读 `PASS`）：包含 Carbon 第 2 轮 **`DU-08` 原生 `Photos.app` `_MTLDevice` limits 补丁** + **`DU-121` 4 处 VisionKit/MPSCNNPoolingMax 守卫**（连续 3 次静音启动 `0` `MobileSlideShow` 崩溃、`0` `MPSCNNPoolingMax`）、**`DU-141` 原版 `Camera.app` 拍照/录像切换与零 VPU `sw-mjpeg-passthrough` 录制**、`DU-150` opt-in `zizhan_hid_gyro_mag=1` 陀螺仪/磁力计虚拟 HID 桥（默认关闭零风险）、`installd stype=1`、流式 4K 重签 XML+DER 双 entitlements、`cd_ident != bundle_id` 对齐、`DU-60` 覆盖升级保数据、`thid_should_crash=0`、`Maps` 0 崩溃与 10 GB RAM Jetsam 扩容；**实机已装 36 款用户 App（含 5/5 中文商业 App 与 27 款开源原生实用工具），31 款冷启渲染 PASS**。

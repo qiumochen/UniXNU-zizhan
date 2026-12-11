@@ -1,0 +1,110 @@
+# 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
+
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **45 款第三方 / 用户态应用**（含 **36 款已实机安装**、其中 **31 款实机首屏及交互渲染 PASS**，以及 **9 款第 8/9 批纯原生离线预检 `READY_FOR_DEVICE`** 待实机装测），并明确记录渲染引擎与系统能力边界。
+
+- 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
+- 原生系统 App（18/18 含 `Photos` / `Camera` / `Safari` / `Files` / `Settings` / `Maps` / `Notes` 等）均已实机通测，进度记录见 [docs/progress/STATUS.md](progress/STATUS.md)。
+
+---
+
+## 一、总览统计
+
+| 维度 | 数量 | 说明 |
+| --- | ---: | --- |
+| **矩阵总计** | **45 款** | 5 款中文商业 App + 3 款自研设施 App + 28 款开源已装 App + 9 款纯原生预检就绪 App |
+| **实机已安装（`MIInstallerClient ok=1`）** | **36 款** | 均经 `ZizhanInstaller` v2（流式 4K Ad-hoc 重签 + XML/DER 双 entitlements + `cd_ident` 对齐）直装 |
+| **实机冷启渲染 PASS** | **31 款** | 0 致命 `EXC_GUARD` 强杀、0 GPU 缺槽、0 核心守护进程崩溃 |
+| **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（已安装，前台 ~3.3 s `SIGABRT`，已定界） |
+| **待深入冷启退出（纯原生）** | **1 款** | `SameBoy`（已装入 Dock，冷启正常退出、0 系统异常，待二次排查） |
+| **第 8 / 第 9 批离线预检 `READY_FOR_DEVICE`** | **9 款** | 全量零 Flutter 纯原生开源 IPA，过 `zizhan-ipa-compat.py preflight` 静检，待下一轮实机安装 |
+
+---
+
+## 二、45 款应用兼容总表
+
+### A. 中文主流商业 App（5 款 — 5/5 实机安装 + 5/5 渲染与深水交互 PASS）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与关键机制 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 1 | **Bilibili**（哔哩哔哩） | 视频 / 社区 | 原生 ObjC/Swift + UIKit | 首批（`DU-04`/`DU-39`） | `DEVICE_RENDER_PASS` | 过隐私弹窗入全彩首页信息流、流畅滚动、搜索与多步 UI 交互 0 崩溃 |
+| 2 | **小红书**（RedNote） | 社区 / 图文 | 原生 ObjC/Swift + UIKit | 首批（`DU-04`/`DU-39`） | `DEVICE_RENDER_PASS` | 过免责弹窗完整渲染登录页与长滑视图 0 崩溃（登录后页归 `PARKED`） |
+| 3 | **Kumone** | 音乐客户端 | 原生 Swift/UIKit | 首批（`DU-01`/`DU-39`） | `DEVICE_RENDER_PASS` | 原版脱壳 IPA 免手工重签直装 `ok=1`；歌单、侧栏与播放控制条渲染 0 崩溃 |
+| 4 | **SenPlayer** | 媒体播放器 | 原生 Swift + CloudKit + VT | 首批（`DU-02`/`DU-39`） | `DEVICE_RENDER_PASS` | `ZizhanInstaller` 保留 XML+DER 双 entitlements 根治 `CKException`；4 标签页切换与硬解 0 崩溃 |
+| 5 | **WeChat**（微信） | 即时通讯 | 原生 ObjC/C++ + UIKit | 首批（`DU-03`/`DU-39`） | `DEVICE_RENDER_PASS` | 弱化包内 17 处第三方注入 dylib + XNU `0055` 恢复 3P `PINNED_SOFT`，跨过 70.25 s 存活 >9 分钟 0 强杀（登录态归 `PARKED`） |
+
+### B. 自研日常基础设施 App（3 款 — 3/3 实机安装 + 3/3 渲染 PASS）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与关键机制 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 6 | **ZizhanInstaller** | 侧载安装器 | 原生 ObjC + UIKit | 基础设施 | `DEVICE_RENDER_PASS` | 流式 4K 重签、FAT64 支持、XML+DER 双保留、`:8088` 流式 `PUT /upload` + 互斥锁 + 磁盘余量门禁 |
+| 7 | **ZizhanCompatSuite** | 兼容冒烟套件 | 原生 ObjC + UIKit/WebKit/AVF | 基础设施 | `DEVICE_RENDER_PASS` | 覆盖 Keychain / AppGroup / SQLite / WebKit / Pasteboard / Notify / FileOps / SWVideo / TCC 及 `zizhancompat://fullsmoke` |
+| 8 | **ZizhanDemoApp** | 硬件/UI 验证 | 原生 ObjC + UIKit | 基础设施 | `DEVICE_RENDER_PASS` | 系统基础渲染、多任务、外屏/内屏切换与手势基准验证 |
+
+### C. 第 1–3 批开源无登录工具与播放器（12 款 — 12/12 实机安装 + 12/12 渲染 PASS）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与关键机制 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 9 | **Aidoku** | 漫画阅读器 | 原生 Swift / UIKit | 第 1 批（`DU-05`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，中文原生界面完整渲染 0 崩溃 |
+| 10 | **Feather** | 签名/包管理 | 原生 Swift / UIKit | 第 1 批（`DU-05`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，原生界面渲染与浏览 0 崩溃 |
+| 11 | **iSH** | Linux 终端 | 原生 ObjC/C（x86 模拟） | 第 2 批（`DU-37`） | `DEVICE_RENDER_PASS` | Alpine Linux 完整冷启到达 `localhost:~#` 提示符 0 崩溃 |
+| 12 | **Yattee** | 视频播放器 | 原生 SwiftUI / AVKit | 第 2 批（`DU-37`） | `DEVICE_RENDER_PASS` | 主界面完整渲染、网络列表与播放入口 0 崩溃 |
+| 13 | **Paperback** | 阅读器 | 原生 Swift / UIKit | 第 2 批（`DU-37`） | `DEVICE_RENDER_PASS` | 书架与设置页完整渲染 0 崩溃 |
+| 14 | **iTorrent** | BT 下载工具 | 原生 Swift / C++ | 第 2 批（`DU-37`） | `DEVICE_RENDER_PASS` | 界面完整渲染、本地任务管理 0 崩溃 |
+| 15 | **Delta** | 多机种模拟器 | 原生 Swift / Metal / UIKit | 第 2 批（`DU-37`） | `DEVICE_RENDER_PASS` | 完整主界面渲染、20 分钟 GPU/温控压测验证 0 崩溃 |
+| 16 | **PPSSPP** | PSP 模拟器 | 原生 C++/ObjC + Metal/GLES | 第 3 批（`DU-59`） | `DEVICE_RENDER_PASS` | 修复 `cd_ident != bundle_id` 后直装 `ok=1`；触发 iPadOS 18「游戏模式」+ `2048×1536 @2.0x` 渲染 |
+| 17 | **LiveContainer** | 容器运行器 | 原生 ObjC / UIKit | 第 3 批（`DU-61`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，主界面完整渲染 0 崩溃 |
+| 18 | **Sulfur** | 实用工具 | 原生 Swift / UIKit | 第 3 批（`DU-61`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，主界面完整渲染 0 崩溃 |
+| 19 | **Streamyfin** | 媒体播放器 | 原生 / 跨端 UI | 第 3 批（`DU-61`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，完整界面渲染 0 崩溃 |
+| 20 | **Hiddify-iOS** | 网络/代理工具 | 跨端 UI + NetworkExtension | 第 3 批（`DU-61`） | `DEVICE_RENDER_PASS` | 直装 `ok=1` 并通过冷启验证 0 系统异常 |
+
+### D. 第 4 批开源 App（5 款 — 5/5 实机安装，1 款原生渲染 PASS + 4 款定界 Flutter 3.29+/Impeller）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与已知边界 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 21 | **SideStore** | 侧载商店 | 原生 SwiftUI / UIKit | 第 4 批（`DU-89`） | `DEVICE_RENDER_PASS` | 冷启完整渲染、正常弹出通知授权框并拉起 `AltWidget` |
+| 22 | **Anx-Reader** | 电子书阅读器 | **Flutter 3.29+ / Impeller** | 第 4 批（`DU-89`/`DU-109`） | `INSTALLED_IMPELLER_LIMIT` | 已装通 `ok=1`；前台 ~3.3 s `SIGABRT`（强制 Impeller 依赖 Turnip 缺失的 Apple GPU Family tile/framebuffer-fetch） |
+| 23 | **Kazumi** | 番剧播放器 | **Flutter 3.29+ / Impeller** | 第 4 批（`DU-89`/`DU-109`） | `INSTALLED_IMPELLER_LIMIT` | 同上（Flutter 3.29+ Impeller 上游 Turnip 能力边界） |
+| 24 | **PiliPlus** | B 站第三方客户端 | **Flutter 3.29+ / Impeller** | 第 4 批（`DU-89`/`DU-109`） | `INSTALLED_IMPELLER_LIMIT` | 同上（建议同场景使用已通的原生 Bilibili 客户端） |
+| 25 | **kobi** | 漫画阅读器 | **Flutter 3.29+ / Impeller** | 第 4 批（`DU-89`/`DU-109`） | `INSTALLED_IMPELLER_LIMIT` | 同上（建议同场景使用已通的原生 `Aidoku` / `Paperback`） |
+
+### E. 第 5–7 批纯原生开源 App（11 款 — 11/11 实机安装 + 10/11 渲染 PASS）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与关键机制 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 26 | **AltStore** | 侧载商店 | 原生 Swift / UIKit | 第 5 批（`DU-110`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，首屏完整渲染 0 崩溃 |
+| 27 | **Antrag** | 系统工具 | 原生 SwiftUI / UIKit | 第 5 批（`DU-110`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，首屏完整渲染 0 崩溃 |
+| 28 | **StikDebug** | 调试/开发工具 | 原生 Swift / UIKit | 第 5 批（`DU-110`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，首屏完整渲染 0 崩溃 |
+| 29 | **DolphiniOS** | Wii/GC 模拟器 | 原生 C++/ObjC + Metal | 第 5 批（`DU-110`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，首屏完整渲染并触发 iPadOS 18「游戏模式」 |
+| 30 | **JitterbugLite** | 远程调试工具 | 原生 Swift / UIKit | 第 6 批（`DU-125`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，中文原生界面完整渲染 0 崩溃 |
+| 31 | **UTM-Remote** | 虚拟机远程客户端 | 原生 SwiftUI / UIKit | 第 6 批（`DU-125`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，中文原生界面完整渲染 0 崩溃 |
+| 32 | **PojavLauncher** | Java/MC 启动器 | 原生 ObjC / Metal | 第 6 批（`DU-125`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，完整渲染中文界面且显示 `JIT 权限已启用` |
+| 33 | **iNDS** | NDS 模拟器 | 原生 ObjC/C++ + UIKit | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，首次冷启完整渲染原生界面 0 崩溃 |
+| 34 | **Cowabunga** | 系统定制工具 | 原生 SwiftUI / UIKit | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，首次冷启完整渲染原生界面 0 崩溃 |
+| 35 | **UTM-HV** | 虚拟机（143.7 MiB） | 原生 SwiftUI / QEMU | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 百 MB 级大包流式直装 `ok=1`，首次冷启完整渲染原生界面 |
+| 36 | **SameBoy** | GB/GBC 模拟器 | 原生 C/ObjC + UIKit | 第 7 批（`DU-151`） | `INSTALLED_EARLY_EXIT` | 直装 `ok=1` 并入 Dock，冷启正常退出（0 系统红线/崩溃），待后续排查自退条件 |
+
+### F. 第 8 / 第 9 批纯原生离线预检就绪 App（9 款 — 9/9 零 Flutter `READY_FOR_DEVICE`，待下轮实机装测）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 静态预检等级 | 静态预检结论 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 37 | **DebToIPA** (`1.1.1`) | 包转换工具 | 原生 Swift / UIKit（零 Flutter） | 第 8 批（`DU-172`） | `READY_FOR_DEVICE` | `cryptid=0`，`arm64` 完备，待实机安装验证 |
+| 38 | **ModMyIPA** (`1.0.2`) | IPA 编辑工具 | 原生 Swift / UIKit（零 Flutter） | 第 8 批（`DU-172`） | `READY_FOR_DEVICE` | `cryptid=0`，`arm64` 完备，待实机安装验证 |
+| 39 | **SideInstaller** | 安装辅助工具 | 原生 Swift / UIKit（零 Flutter） | 第 8 批（`DU-172`） | `READY_FOR_DEVICE` | `cryptid=0`，`arm64` 完备，待实机安装验证 |
+| 40 | **WDBFontOverwrite** | 字体工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 8 批（`DU-172`） | `READY_FOR_DEVICE` | `cryptid=0`，`arm64` 完备，待实机安装验证 |
+| 41 | **PureKFD** | 插件/定制工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **A 级** `READY_FOR_DEVICE` | 零 Flutter、零未弱化注入、`cd_ident` 一致 |
+| 42 | **WQGuard** (`1.3.6`) | 网络/安全工具 | 原生 Swift / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **A 级** `READY_FOR_DEVICE` | 零 Flutter、零未弱化注入、`cd_ident` 一致 |
+| 43 | **Streamer-iOS** (`1.3.2`) | 媒体播放器 | 原生 Swift / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **B 级** `READY_FOR_DEVICE` | 零 Flutter、`min_os` 兼容，含扩展待 `ZizhanInstaller` 自动重签 |
+| 44 | **Derootifier** (`1.3`) | 包转换工具 | 原生 Swift / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **B 级** `READY_FOR_DEVICE` | 零 Flutter，`ZizhanInstaller` 流式重签兼容 |
+| 45 | **Nugget** | 系统工具 | 原生 SwiftUI / UIKit（零 Flutter） | 第 9 批（`DU-186`） | **B 级** `READY_FOR_DEVICE` | 零 Flutter，`ZizhanInstaller` 流式重签兼容 |
+
+---
+
+## 三、预检自动拦截示例与避坑建议
+
+升级后的 `tools/zizhan/mac/zizhan-ipa-compat.py --preflight-only --report-zh` 会在上机前自动识别以下 5 类高风险特征：
+
+1. **Flutter 3.29+ / Impeller 框架（`Flutter.framework`）**：直接标红提示上游 Turnip `NBDevice` 缺失 Apple GPU Family tile-shader 扩展，推荐选择同类纯原生 Swift/ObjC 替代品。
+2. **最低系统版本高于 `18.7`**：例如 `EhPanda`（声明 `MinimumOSVersion=27.0`）会被直接分级拦截为 `F` 级。
+3. **未签名或坏片 FAT Mach-O 依赖**：例如含未签名 Universal `WebRTC.framework` 的候选包会在预检阶段标记风险。
+4. **未弱化第三方注入 dylib**（`zds` / `Substrate` / `ElleKit` 等）：提前告警可能引发 `dyld` 缺失或 `kGUARD_EXC_MOD_REFS`，提醒清理或弱化引用。
+5. **主程序或 `.appex` 扩展 `cd_ident != CFBundleIdentifier`**：提前标注将由 `ZizhanInstaller` v2 的 `zizhan_ipa_ident_mismatch()` 在安装时自动对齐。

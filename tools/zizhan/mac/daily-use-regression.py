@@ -24,6 +24,7 @@ from pathlib import Path
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -63,6 +64,12 @@ MODE_SPECS: dict[str, dict[str, Any]] = {
         "rounds": 5,
         "round_sleep_s": 20,
         "default_timeout_s": 1500,
+    },
+    "trend": {
+        "description": "Offline multi-klog historical trend aggregator (DHCP P50/P95, deep sleep, CPU/GPU peak, redlines)",
+        "rounds": 1,
+        "round_sleep_s": 0,
+        "default_timeout_s": 120,
     },
 }
 
@@ -290,8 +297,11 @@ def run_coldboot_repeat(
                 if doc_json.is_file():
                     try:
                         dj = json.loads(doc_json.read_text(encoding="utf-8"))
-                        redlines = dj.get("redlines", [])
-                        rec["redline_hits"] = sum(int(r.get("count", 0)) for r in redlines if isinstance(r, dict))
+                        redlines = dj.get("redlines")
+                        if isinstance(redlines, dict):
+                            rec["redline_hits"] = int(redlines.get("total_redline_hits") or 0)
+                        elif isinstance(redlines, list):
+                            rec["redline_hits"] = sum(int(r.get("count", 0)) for r in redlines if isinstance(r, dict))
                     except Exception:
                         pass
         rec["ok"] = bool(b_res.returncode == 0 and wifi_ready and w_res.returncode == 0)
@@ -333,10 +343,135 @@ def run_coldboot_repeat(
     return report
 
 
+def aggregate_klog_trends(klog_paths: list[Path], *, mac_dir: Path | None = None) -> dict[str, Any]:
+    """DU-200: Aggregate multi-run historical klog-doctor JSON metrics into an offline trend summary."""
+    mdir = mac_dir or Path(__file__).resolve().parent
+    doctor_py = mdir / "zizhan-klog-doctor.py"
+    rows: list[dict[str, Any]] = []
+    boot_s_vals: list[float] = []
+    dhcp_ms_vals: list[float] = []
+    sleep_ms_vals: list[float] = []
+    cpu_peak_vals: list[float] = []
+    gpu_peak_vals: list[float] = []
+    pass_count = 0
+
+    with tempfile.TemporaryDirectory(prefix="zizhan-trend-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        for idx, kp in enumerate(sorted(klog_paths)):
+            if not kp.is_file():
+                continue
+            out_json = tmp_root / f"doc-{idx}.json"
+            subprocess.run(
+                [sys.executable, str(doctor_py), str(kp), "--json", str(out_json), "--quiet"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if not out_json.is_file():
+                continue
+            try:
+                doc = json.loads(out_json.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if doc.get("error"):
+                continue
+            verdict = str(doc.get("overall_verdict") or "UNKNOWN")
+            if verdict == "PASS":
+                pass_count += 1
+            redlines = doc.get("redlines")
+            if isinstance(redlines, dict):
+                rl_hits = int(redlines.get("total_redline_hits") or 0)
+            elif isinstance(redlines, list):
+                rl_hits = sum(int(r.get("count", 0)) for r in redlines if isinstance(r, dict))
+            else:
+                rl_hits = 0
+            boot_d = doc.get("boot_milestones") or doc.get("boot") or {}
+            wifi_d = doc.get("wifi") or {}
+            sleep_d = doc.get("sleep") or {}
+            therm_d = doc.get("battery_thermal") or doc.get("thermal") or {}
+
+            sb_s = boot_d.get("springboard_up_s")
+            if sb_s is None:
+                sb_s = boot_d.get("springboard_s")
+            if isinstance(sb_s, (int, float)) and sb_s > 0:
+                boot_s_vals.append(float(sb_s))
+            dhcp_ms = wifi_d.get("dhcp_ack_after_ms")
+            if dhcp_ms is None:
+                dhcp_ms = wifi_d.get("dhcp_ack_ms")
+            if isinstance(dhcp_ms, (int, float)) and dhcp_ms > 0:
+                dhcp_ms_vals.append(float(dhcp_ms))
+            asleep_ms = sleep_d.get("asleep_ms_total")
+            if asleep_ms is None:
+                asleep_ms = sleep_d.get("total_asleep_ms") or sleep_d.get("asleep_ms") or 0
+            if isinstance(asleep_ms, (int, float)) and asleep_ms > 0:
+                sleep_ms_vals.append(float(asleep_ms))
+            cpu_c = therm_d.get("tsens_max_cpu_c")
+            if cpu_c is None:
+                cpu_c = therm_d.get("max_cpu_c")
+            if isinstance(cpu_c, (int, float)) and cpu_c > 0:
+                cpu_peak_vals.append(float(cpu_c))
+            gpu_c = therm_d.get("tsens_max_gpu_c")
+            if gpu_c is None:
+                gpu_c = therm_d.get("max_gpu_c")
+            if isinstance(gpu_c, (int, float)) and gpu_c > 0:
+                gpu_peak_vals.append(float(gpu_c))
+            rows.append(
+                {
+                    "name": kp.name,
+                    "verdict": verdict,
+                    "redline_hits": rl_hits,
+                    "springboard_s": sb_s,
+                    "dhcp_ack_ms": dhcp_ms,
+                    "asleep_ms": asleep_ms,
+                    "max_cpu_c": cpu_c,
+                    "max_gpu_c": gpu_c,
+                }
+            )
+
+    total = len(rows)
+    return {
+        "schema": "zizhan-klog-trend-v1",
+        "klog_count": total,
+        "pass_count": pass_count,
+        "pass_rate_pct": round(100.0 * pass_count / max(1, total), 1),
+        "springboard_s": summarize_latencies(boot_s_vals),
+        "dhcp_ack_ms": summarize_latencies(dhcp_ms_vals),
+        "asleep_ms": summarize_latencies(sleep_ms_vals),
+        "max_cpu_c": summarize_latencies(cpu_peak_vals),
+        "max_gpu_c": summarize_latencies(gpu_peak_vals),
+        "runs": rows,
+    }
+
+
+def format_trend_markdown(summary: dict[str, Any]) -> str:
+    """Format an offline multi-klog trend summary into a concise Markdown report (DU-200)."""
+    lines = [
+        "# 历史 klog 多轮趋势汇总报告",
+        "",
+        f"- 样本数：`{summary['klog_count']}`（PASS `{summary['pass_count']}/{summary['klog_count']}`，`{summary['pass_rate_pct']}%`）",
+        f"- 冷启 `SpringBoard`：P50=`{summary['springboard_s']['p50']} s` / P95=`{summary['springboard_s']['p95']} s`",
+        f"- Wi-Fi DHCP ACK：P50=`{summary['dhcp_ack_ms']['p50']} ms` / P95=`{summary['dhcp_ack_ms']['p95']} ms`",
+        f"- CPU / GPU 峰值温度：CPU P95=`{summary['max_cpu_c']['p95']} °C` (max `{summary['max_cpu_c']['max']} °C`) / GPU P95=`{summary['max_gpu_c']['p95']} °C` (max `{summary['max_gpu_c']['max']} °C`)",
+        f"- 深睡累计样本：count=`{summary['asleep_ms']['count']}`, max=`{summary['asleep_ms']['max']} ms`",
+        "",
+        "| 日志 | 判定 | 红线 | SpringBoard(s) | DHCP(ms) | 深睡(ms) | CPU峰值(°C) | GPU峰值(°C) |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in summary.get("runs") or []:
+        lines.append(
+            f"| `{r['name']}` | `{r['verdict']}` | {r['redline_hits']} | {r.get('springboard_s') or '-'} "
+            f"| {r.get('dhcp_ack_ms') or '-'} | {r.get('asleep_ms') or 0} | {r.get('max_cpu_c') or '-'} | {r.get('max_gpu_c') or '-'} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", choices=sorted(MODE_SPECS), default="smoke")
     ap.add_argument("--image", default="", help="Path to silent pong-xnu-initial.img")
+    ap.add_argument("--klog-dir", default="", help="Directory of historical klogs for --mode trend")
     ap.add_argument("--out-dir", default="/tmp/zizhan-daily-regression")
     ap.add_argument("--runs", type=int, default=None)
     ap.add_argument("--max-temp-c", type=float, default=82.0)
@@ -344,6 +479,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Validate safety guards & emit plan without touching device")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.mode == "trend":
+        kdir = Path(args.klog_dir) if args.klog_dir else Path(args.out_dir)
+        klogs = sorted(p for p in kdir.glob("*.txt") if p.is_file()) + sorted(p for p in kdir.glob("*.log") if p.is_file())
+        summary = aggregate_klog_trends(klogs)
+        if args.json:
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+        else:
+            print(format_trend_markdown(summary))
+        return 0 if summary["klog_count"] > 0 else 1
 
     img = Path(args.image).resolve() if args.image else None
     if img is not None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -144,6 +145,65 @@ HOST_PROTECTED_ANCHORS: tuple[tuple[str, str], ...] = (
 )
 
 
+HANDOFF_PATH_RE = re.compile(r"`(?:\$ZIZHAN_SRC/)?((?:out|work)/[A-Za-z0-9._/-]+\.(?:img|cdr|dylib|ipa|macho|pong))`")
+HANDOFF_SHA_RE = re.compile(r"\b([0-9a-f]{12,64})\b")
+
+
+def verify_handoff_hashes(src_root: Path) -> dict:
+    """DU-202: Cross-check declared local artifact SHA-256 prefixes in work/CURRENT_HANDOFF.md."""
+    handoff = src_root / "work/CURRENT_HANDOFF.md"
+    if not handoff.is_file():
+        return {"ok": False, "checked": 0, "mismatches": [{"path": "work/CURRENT_HANDOFF.md", "error": "missing"}]}
+    checked = 0
+    mismatches: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for line in handoff.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if "sha" not in line.lower() and "hash" not in line.lower() and "…" not in line and "..." not in line:
+            # Still inspect lines carrying explicit `path` + 64-hex SHA-256
+            if not re.search(r"\b[0-9a-f]{64}\b", line):
+                continue
+        paths = HANDOFF_PATH_RE.findall(line)
+        shas = [h for h in HANDOFF_SHA_RE.findall(line) if not h.isdigit()]
+        if len(paths) != 1 or not shas:
+            continue
+        rel_p = paths[0]
+        if ".." in Path(rel_p).parts:
+            continue
+        fp = src_root / rel_p
+        if not fp.is_file():
+            continue
+        expected_prefix = shas[0]
+        pair = (rel_p, expected_prefix)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        h = hashlib.sha256()
+        with fp.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        actual = h.hexdigest()
+        checked += 1
+        if not actual.startswith(expected_prefix):
+            mismatches.append({"path": rel_p, "expected_prefix": expected_prefix, "actual": actual[:16]})
+    return {"ok": len(mismatches) == 0, "checked": checked, "mismatches": mismatches}
+
+
+def offline_diagnose(src_root: Path) -> dict:
+    """DU-198: Pure-offline host + rollback + rear USB-A diagnostic summary (zero fastboot/USB calls)."""
+    audit = audit_rollback(src_root, check_device=False)
+    return {
+        "schema": "zizhan-lan-rescue-diagnose-v1",
+        "ok": audit["ok"],
+        "host_anchors": audit["host_anchors"],
+        "handoff_consistency": audit["handoff_consistency"],
+        "usb_fastboot_recovery_steps": [
+            "若 usb-attach.py 报 NO_FASTBOOT 且 kPortStatConnectCount=0，立即停止重试 fastboot/uhubctl。",
+            "先通过 lan-rescue.py status 确认手机在干净 Android 下电量与温度正常。",
+            "物理拔下后置 USB-A 或 Type-C 线缆静置 3-5 秒后再插回后置 USB-A 端口。",
+        ],
+    }
+
+
 def audit_rollback(
     src_root: Path,
     *,
@@ -165,7 +225,11 @@ def audit_rollback(
         if not present:
             ok = False
 
-    report: dict = {"ok": ok, "host_anchors": host_checks}
+    handoff_check = verify_handoff_hashes(src_root)
+    if not handoff_check["ok"]:
+        ok = False
+
+    report: dict = {"ok": ok, "host_anchors": host_checks, "handoff_consistency": handoff_check}
     if not check_device:
         return report
 
@@ -227,13 +291,19 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "action",
-        choices=("status", "usb-reset", "adb-tcp", "reboot", "reboot-bootloader", "recover-usb", "audit-rollback"),
+        choices=("status", "usb-reset", "adb-tcp", "reboot", "reboot-bootloader", "recover-usb", "audit-rollback", "diagnose"),
     )
     ap.add_argument("--host", default="", help="Explicit phone LAN IP (default: auto-discover via ARP)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--token-file", type=Path, default=default_token_file())
     ap.add_argument("--check-device", action="store_true", help="Also verify Android dual roots + LAN rescue daemon")
     args = ap.parse_args()
+
+    if args.action == "diagnose":
+        src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+        rep = offline_diagnose(src_root)
+        print(json.dumps(rep, ensure_ascii=False))
+        return 0 if rep["ok"] else 1
 
     if args.action == "audit-rollback":
         src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))

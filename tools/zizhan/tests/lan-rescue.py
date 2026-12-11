@@ -204,6 +204,47 @@ def main() -> None:
             assert mdoc["ok"] is False
             bad = [a for a in mdoc["host_anchors"] if not a["ok"]]
             assert any("video-8" in str(a.get("path", "")) or "video-8" in str(a.get("name", "")) for a in bad), bad
+
+            # 6. DU-202 & DU-198: handoff SHA-256 consistency check + offline diagnose
+            import hashlib
+            (root / "out/video-8").mkdir(parents=True, exist_ok=True)
+            img_p = root / "out/video-8/pong-xnu-initial.img"
+            img_p.write_bytes(b"zizhan-demo-image-payload")
+            good_sha = hashlib.sha256(b"zizhan-demo-image-payload").hexdigest()
+            (root / "work/CURRENT_HANDOFF.md").write_text(
+                f"- Active image: `out/video-8/pong-xnu-initial.img` SHA-256 `{good_sha[:16]}`\n",
+                encoding="utf-8",
+            )
+            r_diag = subprocess.run(
+                ["python3", str(SCRIPT), "diagnose"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_diag.returncode == 0, r_diag.stdout + r_diag.stderr
+            ddoc = json.loads(r_diag.stdout)
+            assert ddoc["ok"] is True
+            assert ddoc["handoff_consistency"]["checked"] == 1
+            assert len(ddoc["usb_fastboot_recovery_steps"]) >= 3
+
+            # Tampered SHA-256 in CURRENT_HANDOFF.md must fail audit-rollback
+            (root / "work/CURRENT_HANDOFF.md").write_text(
+                "- Active image: `out/video-8/pong-xnu-initial.img` SHA-256 `deadbeefcafe1234`\n",
+                encoding="utf-8",
+            )
+            r_tamper = subprocess.run(
+                ["python3", str(SCRIPT), "audit-rollback"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_tamper.returncode == 1, r_tamper.stdout + r_tamper.stderr
+            tdoc = json.loads(r_tamper.stdout)
+            assert tdoc["ok"] is False
+            assert tdoc["handoff_consistency"]["ok"] is False
+            assert len(tdoc["handoff_consistency"]["mismatches"]) == 1
     finally:
         srv.shutdown()
         srv.server_close()

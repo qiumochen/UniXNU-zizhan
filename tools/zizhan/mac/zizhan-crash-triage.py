@@ -1459,6 +1459,57 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
     return ("ABORT_OR_WATCHDOG", detail, hint)
 
 
+def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]], category: str) -> tuple[str, str]:
+    """DU-199: Map each crash into the 6 high-frequency zizhan families (Swift/ObjC/Metal/VisionKit/EXC_GUARD/SError)
+    plus an actionable zizhan-specific remediation guide."""
+    exc = str(rec.get("exception_type") or "").upper()
+    reason = str(rec.get("abort_reason") or "")
+    asi_joined = " | ".join(rec.get("asi") or [])
+    reg_joined = " | ".join(rec.get("register_texts") or [])
+    top_syms = " ".join(f"{fr.get('image', '')} {fr.get('symbol', '')}" for fr in sym_frames[:8])
+    blob = " ".join([exc, reason, asi_joined, reg_joined, top_syms])
+
+    # 1. SError / EL2 Hardware Abort
+    if any(k in blob for k in ("SError", "0xbf000000", "Asynchronous External Abort", "SMMU", "0x2184", "0x2182", "EL2")):
+        return (
+            "SError",
+            "命中 SM8475 EL2/SMMU 硬件异步异常（SError）：严禁向 TZ 保护的 SMR 槽位（如 0x2184/0x2182）写入 NS 上下文，核查 `zizhan_vpu_enc_extra_sids=0` 与 SMMU 映射边界。",
+        )
+    # 2. EXC_GUARD / 3P IPC Guard Policy
+    if exc == "EXC_GUARD" or any(k in blob for k in ("EXC_GUARD", "kGUARD_EXC_MOD_REFS", "0x20000002", "0x20000006", "OS_REASON_GUARD")):
+        return (
+            "EXC_GUARD",
+            "命中 Mach/IPC Guard 拦截：确认启用 XNU 补丁 `0055`（`zizhan_3p_ipc_policy=1`）恢复第三方容器 3P `PINNED_SOFT`，并确保启动参数含 `thid_should_crash=0`。",
+        )
+    # 3. VisionKit / MPS Guard
+    if any(k in blob for k in ("MPSCNNPoolingMax", "Failed to get MPSDevice", "VKCImageAnalyzer", "VKCRemoveBackground", "PUOneUpVisualImageAnalyzingController", "VisionKit")):
+        return (
+            "VisionKit",
+            "命中 Photos VisionKit/MPS 设备缺失异常：确认 OS 窗口包含 `userland/zizhan-photos-mtl-limits18.h` 的 VisionKit/MPS 能力守卫并核查 `klog-doctor` `photos_vk_mps_guards`。",
+        )
+    # 4. Metal / Turnip / Impeller
+    if category == "METAL_GPU" or any(k in blob for k in ("MTLDevice", "supportsFamily:", "Impeller", "PXGMetalTextureConverter", "0.000x0.000", "Turnip", "PongMetal", "vulkan_freedreno")):
+        return (
+            "Metal",
+            "命中 Metal/Turnip 图形栈异常：若为 `0.000x0.000` 请核验 `_MTLDevice -limits` 守卫（16384x16384）；若为 Flutter 3.29+ `Impeller` `supportsFamily:` 则属 Turnip 已知边界，建议选用纯原生应用。",
+        )
+    # 5. Swift Runtime Trap
+    if any(k in blob for k in ("libswiftCore", "swift_unexpectedError", "_swift_stdlib_reportFatalError", "Swift runtime failure", "Fatal error:")):
+        return (
+            "Swift",
+            "命中 Swift 运行时断言/强解包陷阱（`EXC_BREAKPOINT` / `SIGTRAP`）：结合 `register_texts` 与 `libswiftCore` 上层帧定位缺失的系统服务返回或未初始化的框架对象。",
+        )
+    # 6. ObjC Uncaught Exception
+    if rec.get("source_kind") == "objc_uncaught_exception" or any(
+        k in blob for k in ("NSInvalidArgumentException", "CKException", "NSInternalInconsistencyException", "objc_exception_throw", "__exceptionPreprocess")
+    ):
+        return (
+            "ObjC",
+            "命中 Objective-C 未捕获异常：若为 `CKException` 请确认 `ZizhanInstaller` v2 保留 Slot 5+7 XML/DER entitlements；若为 `unrecognized selector`/`nil` 请检查 `libpong-ui18.dylib` 对应框架钩子。",
+        )
+    return ("Other", "")
+
+
 def triage_records(
     raw_records: Sequence[dict[str, Any]],
     symbolizer: AdaptiveSymbolizer,
@@ -1468,6 +1519,7 @@ def triage_records(
     proc_rx = re.compile(proc_filter) if proc_filter else None
     cards: list[dict[str, Any]] = []
     by_category: dict[str, int] = {}
+    by_family: dict[str, int] = {}
 
     for rec in raw_records:
         proc = str(rec.get("process") or "unknown")
@@ -1497,7 +1549,11 @@ def triage_records(
             sym_frames.append(sf)
 
         cat, summary, hint = classify_crash(rec, sym_frames)
+        family, family_hint = classify_triage_family(rec, sym_frames, cat)
+        if family_hint:
+            hint = family_hint
         by_category[cat] = by_category.get(cat, 0) + 1
+        by_family[family] = by_family.get(family, 0) + 1
         top_symbol = sym_frames[0]["symbol"] if sym_frames else None
         card_tiers = sorted({sf["tier"] for sf in sym_frames}) if sym_frames else ["no_frames"]
         primary_tier = (
@@ -1515,6 +1571,7 @@ def triage_records(
                 "source_file": scrub_text(str(rec.get("source_file") or "")),
                 "timestamp": rec.get("timestamp") or None,
                 "category": cat,
+                "triage_family": family,
                 "summary": scrub_text(summary),
                 "remediation_hint": hint,
                 "exception_type": rec.get("exception_type") or None,
@@ -1549,6 +1606,7 @@ def triage_records(
         "dsc_configured": bool(symbolizer.dsc_dir or symbolizer.dsc_file),
         "warnings": [scrub_text(w) for w in symbolizer.warnings],
         "categories_summary": by_category,
+        "families_summary": by_family,
         "crashes": cards,
     }
 

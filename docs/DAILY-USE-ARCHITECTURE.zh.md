@@ -56,3 +56,29 @@
   - `tools/zizhan/mac/daily-use-regression.py`：强制拦截含 `attended` 路径或 `unixnu.toml` / `chosen-bootargs` / `kernel.macho.adt` 嵌入有声标志的镜像，以及 `<600 KB` 截断 ADT。
   - `tools/zizhan/mac/zctl.py triage <klog>`：纯离线一键联动 `zizhan-klog-doctor.py` + `zizhan-crash-triage.py` 输出红线与崩溃归因报告。
   - `tools/zizhan/tests/repo-hygiene.py`：全仓库 Python 语法编译、私密路径/局域网 IP 零泄露与公开 Markdown 内部链接断链扫描。
+
+---
+
+## 六、后置 USB-A Fastboot 偶发未枚举机理、诊断与物理恢复指引（DU-198）
+
+### 1. 现象与底层机理
+- 在 Apple Silicon / macOS 宿主机通过后置 USB-A 端口执行连续多轮 `Android -> fastboot -> iPadOS -> Android` 临时引导后，偶发出现 `adb reboot bootloader` 进入 ABL fastboot，但宿主机未枚举 `18d1:d00d`（`usb-attach.py` 返回 `NO_FASTBOOT`）。
+- 实测机理：USB 2.0 集线器端口（`AppleUSB20HubPort`）在部分主机控制器上遇到快节奏 D+ 上拉切换后，软件端口断电周期（`uhubctl -a off` / `kPowerStateOff=0ms`）未必真正拉低物理 VBUS，导致端口状态锁死在 `0x0100 power`（`kPortStatConnectCount` 停滞、`connect=0`）；此时即便手机已处于 ABL fastboot 且 D+ 上拉有效，主机端仍不会重新发起 `USB Reset`。
+- 另一方面，Android 内核的 `dwc3` USB gadget 与 ABL fastboot 使用独立初始化路径，因此在返回 Android 后，ADB 或局域网自救通道（`:8090` + `:5555`）往往仍保持完全在线。
+
+### 2. 分级诊断步骤（严禁无限重试）
+1. **停止继续调用 `fastboot` / `uhubctl`**：若 `usb-attach.py` 在有界尝试内返回 `NO_FASTBOOT` 且证据 JSON 中包含 `diagnostic_hint`（`0` 个 fastboot USB 对象），立即停止重试，避免反复切端口。
+2. **宿主机离线自检**：
+   ```bash
+   python3 tools/zizhan/mac/lan-rescue.py diagnose
+   python3 tools/zizhan/mac/lan-rescue.py status
+   ```
+   核对 8/8 密封与回退锚点完整、设备处于干净 Android 且电量/温度健康。
+3. **区分 ADB 掉线 vs Fastboot 物理锁死**：
+   - 若仅 Android 态 ADB 消失，先经局域网自救尝试 `lan-rescue.py recover-usb`（仅触发 `dwc3` gadget 软重置，不刷任何分区）；
+   - 若 Android ADB 在线但进入 fastboot 仍不枚举 `18d1:d00d`（`kPortStatConnectCount` 不增长），则属于物理端口/线缆 VBUS 锁死，需要人工物理重插。
+
+### 3. 物理恢复流程
+1. 拔下后置 USB-A 端或手机端 Type-C 线缆，静置 **3–5 秒** 让集线器端口彻底放电释放锁存；
+2. 重新插紧至**宿主机后置 USB-A 端口**（避免前排或非受控扩展坞）；
+3. 确认 `adb devices` 恢复在线后，再用有界工具 `tools/zizhan/mac/boot.sh` / `cycle.sh` 执行单次验证。

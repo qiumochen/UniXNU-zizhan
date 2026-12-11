@@ -365,6 +365,53 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertEqual(c["cache_slide"], f"0x{slide:x}")
             self.assertIn("PhotosUICore: PXGTextureManager_block_invoke_2", c["frames"][3]["symbol"])
 
+    def test_du199_six_category_classification_and_remediation(self) -> None:
+        """DU-199: Verify 6-family classification (Swift/ObjC/Metal/VisionKit/EXC_GUARD/SError) + remediation mapping."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-du199-") as td:
+            td_p = Path(td)
+            log_p = td_p / "six_families.log"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: SwiftApp[101] exception=6 code=0x1/0x0 pc=0x181000010 lr=0x181000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=Swift runtime failure: Fatal error: Unexpectedly found nil",
+                        "Pong UI crash: ObjCApp[102] exception=6 code=0x1/0x0 pc=0x182000010 lr=0x182000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=CKException: containerIdentifier can not be nil",
+                        "Pong UI crash: FlutterApp[103] exception=6 code=0x1/0x0 pc=0x183000010 lr=0x183000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=Impeller MTLDevice supportsFamily: failed",
+                        "Pong UI crash: Photos[104] exception=6 code=0x1/0x0 pc=0x184000010 lr=0x184000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=MPSCNNPoolingMax Failed to get MPSDevice",
+                        "Pong UI crash: WeChat[105] exception=12 code=0x20000002/0x3a03 pc=0x185000010 lr=0x185000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=kGUARD_EXC_MOD_REFS 0x20000002",
+                        "panic(cpu 0 caller 0xfffffe0007001000): Asynchronous External Abort SError ESR 0xbf000000 SID 0x2184",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "six.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertEqual(by_proc["SwiftApp"]["triage_family"], "Swift")
+            self.assertEqual(by_proc["ObjCApp"]["triage_family"], "ObjC")
+            self.assertIn("Slot 5+7", by_proc["ObjCApp"]["remediation_hint"])
+            self.assertEqual(by_proc["FlutterApp"]["triage_family"], "Metal")
+            self.assertIn("Impeller", by_proc["FlutterApp"]["remediation_hint"])
+            self.assertEqual(by_proc["Photos"]["triage_family"], "VisionKit")
+            self.assertIn("zizhan-photos-mtl-limits18.h", by_proc["Photos"]["remediation_hint"])
+            self.assertEqual(by_proc["WeChat"]["triage_family"], "EXC_GUARD")
+            self.assertIn("0055", by_proc["WeChat"]["remediation_hint"])
+            self.assertEqual(by_proc["kernel_task"]["triage_family"], "SError")
+            self.assertIn("0x2184", by_proc["kernel_task"]["remediation_hint"])
+            self.assertEqual(doc["families_summary"]["Swift"], 1)
+            self.assertEqual(doc["families_summary"]["ObjC"], 1)
+            self.assertEqual(doc["families_summary"]["Metal"], 1)
+            self.assertEqual(doc["families_summary"]["VisionKit"], 1)
+            self.assertEqual(doc["families_summary"]["EXC_GUARD"], 1)
+            self.assertEqual(doc["families_summary"]["SError"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

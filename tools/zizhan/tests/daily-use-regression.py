@@ -121,6 +121,35 @@ class DailyUseRegressionTests(unittest.TestCase):
         self.assertEqual(s2["verdict"], "FAIL")
         self.assertFalse(s2["thermal_ok"])
 
+    def test_du200_offline_klog_trend_aggregator(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kdir = Path(td)
+            for idx, (dhcp_ms, cpu_c, gpu_c, asleep_ms) in enumerate([(2450, 52.0, 48.0, 60000), (2810, 58.5, 51.2, 120000)], start=1):
+                (kdir / f"run{idx}.txt").write_text(
+                    "\n".join(
+                        [
+                            "Darwin Kernel Version 24.6.0: boot",
+                            f"wifi-net: dhcp link#1 direct first-out 1 out 2 (discover 1 request 1) in offer 1 nak 0 ack-after {dhcp_ms} ms",
+                            f"ZIZHAN_THERMAL: summary samples=10 max_cpu={cpu_c} max_gpu={gpu_c} cap=0/0",
+                            f"ZIZHAN_SLEEP: woke reason=2 asleep_ms={asleep_ms} ticks=240 wdt_pings=6 cpu_off_fail=0",
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), "--mode", "trend", "--klog-dir", str(kdir), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            doc = json.loads(res.stdout)
+            self.assertEqual(doc["schema"], "zizhan-klog-trend-v1")
+            self.assertEqual(doc["klog_count"], 2)
+            self.assertEqual(doc["pass_count"], 2)
+            self.assertEqual(doc["dhcp_ack_ms"]["count"], 2)
+            md = mod.format_trend_markdown(doc)
+            self.assertIn("历史 klog 多轮趋势汇总报告", md)
+            self.assertIn("run1.txt", md)
+
 
 if __name__ == "__main__":
     unittest.main()

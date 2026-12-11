@@ -2098,7 +2098,7 @@ extern "C" int zizhan_outer_inject_touch(uint8_t opcode, uint32_t px, uint32_t p
       !__atomic_load_n(&zizhan_outer_probe::outer_touch_live_up, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&zizhan_outer_probe::fold::active_view, __ATOMIC_ACQUIRE) == 0u ||
       !zizhan_outer_probe::outer_inj_lock) {
-    return EAGAIN;
+    return EBUSY; /* Never return EAGAIN into SYSCTL_PROC: userland_sysctl() loops forever on EAGAIN. */
   }
   int rc = 0;
   IOLockLock(zizhan_outer_probe::outer_inj_lock);

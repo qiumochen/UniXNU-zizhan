@@ -160,7 +160,7 @@ static int fbSnapshot(const void *req_buf, size_t req_len,
 
   if (!src_va || src_w < 64u || src_w > 4096u || src_h < 64u || src_h > 4096u ||
       src_stride < src_w * 4u || src_stride > 16384u) {
-    return EAGAIN;
+    return EBUSY; /* Never return EAGAIN into SYSCTL_PROC: userland_sysctl() loops forever on EAGAIN. */
   }
 
   const uint32_t out_w = src_w / scale;

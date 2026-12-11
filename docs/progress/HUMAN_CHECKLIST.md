@@ -1,6 +1,24 @@
 # 待人工验证清单
 
-## 2026-12-11（最新 Phase 32 在场验收：`next-fix-1211-v22-attended`，`gpu-v22` 含 `DU-616` RPMh 深睡防挂死 + `fix-phase28-v67-64g` + 🏆 `100/100` 实机装通 / `90` 款目视渲染 PASS + `gfxprobe 6/6` + `fullsmoke 9/9` + `Photos` 20s 缩放/`.mov` 全通 + `8/8` 三因子免拔插）
+## 2026-12-12（最新 Phase 37 在场验收：`next-fix-1212-v24-attended`，`gpu-v24` 根治 `userland_sysctl(EAGAIN)` 无限自旋致深睡挂死真因 + `0058` PMRD 遥测 + `fix-phase28-v67-64g` + 🏆 `100/100` 实机装通 / `90` 款目视渲染 PASS + `10/10` 三因子免拔插）
+
+- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[100 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md)、[深睡挂死根因复盘](../research/2026-12-11-sleep-wake-hang-rpmh-disk-sync.md)、[iCloud/APNs 全景调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
+  - [x] **`gpu-v24`（`6b56d430a75c…`）/`ci-v24`（`241a27bba2a0…`）落地 `DU-628` `Sleep/Wake hang` 终极根治**：`0058` 于 `v23` 实机一锤定音（`PMRD_HANG_SUSPEND: pid=300 ZizhanCompatSuit elapsed_ms=34999` + `CORE 2 = _sysctl_root + 0xf4`），证实 `0047` `sysctl_zizhan_cam_frame`（`total==0`）返回 `EAGAIN` 触发 XNU `userland_sysctl()` `while (error == EAGAIN)` 内核死循环（同步清除 `ZizhanDebugBridge.h:163` / `ZizhanOuterProbe.h:2101` 两处同类地雷并加永久静态门禁 `sysctl-no-eagain.py`）；双核 0 错误编过并备齐静音 `out/phase37-v24-silent`（`5f2a648c7620…`）。
+  - [x] **实机大满贯闭环 `wave-du567-v67`（`fix-phase28-v67-64g` 整盘回读 PASS）**：① **`ZIZHAN_COMPAT_GFXPROBE 6/6 ALL-GREEN`**；② **`ZIZHAN_COMPAT_FULLSMOKE 9/9 ALL-GREEN`**；③ **原生 `Photos.app` `DU-121` 20 秒全屏放大与 `DU-144` 双轨 `.mov` 流畅循环播放 0 崩溃**；④ **🏆 `100/100`（100%）第三方应用实机装通 / `90` 款目视截屏渲染 `DEVICE_RENDER_PASS` + `DU-150` 40 Hz 陀螺仪直通 `CoreMotion` + E1 8/8 云守护进程实机 0 崩溃（`DU-659`）**。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1212-v24-attended/pong-xnu-initial.img`（`f127297abb09…`，GPU 核 **`gpu-v24`** `6b56d430a75c…`，**完整 `642,576 B` ADT**，`cmdline=942 B <= 1020 B`，`dups=[]`，`chosen=399 B <= 1020 B`，含 `DU-628` `sysctl EAGAIN->EBUSY` 根治 + `0058` + `DU-616` RPMh 深睡降频后移 + `thid_should_crash=0` + `0055` + `0056` + `0057` + Carbon R3（默认 `ife0=0`）+ `DU-51` + `DU-155` + `DU-297`/`DU-359` + `KindHeavy` `Photos 256 MiB` + `DU-73` 真电量 + Metal SoftISP v2 + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**，经 `daily-use-regression.py` 强制拒绝校验 `rc=2`）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1212-v24-attended/pong-xnu-initial.img" \
+    next-fix-1212-v24-attended 1950
+  ```
+- **精简 15 分钟在场主观/物理签收剧本（其余 604 项均已无人实机/主机门禁验真）**：
+  1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
+  2. **（5 min）CAM-04 白天实景画质、原版相机双轨录像、原生 `Photos.app` 与 VRR 观感（`PARK-02` / `DU-08` / `DU-121` / `DU-141` / `DU-144` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` 拍照并切「录像」模式录一段短视频入库；打开原版桌面 `Photos.app` 查看刚拍照片/视频与全屏缩放浏览。
+  3. **（5 min 可选）扩展物理项与 `PARK-07` 拍板**：微信扫码登录态体验（`PARK-06`）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）、M3 离电脑启动两步零写入 RAM 预演（`PARK-04`），并审阅 [iCloud/APNs 调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 决定是否启用 `PARK-07` 测试副号路线。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-phase24-v66-64g --activate` 或 `fix-phase17-v64-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+
+## 2026-12-11（历史归档，已由上方 `next-fix-1212-v24-attended` 取代：`next-fix-1211-v22-attended`，`gpu-v22` + `fix-phase28-v67-64g`）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[100 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md)、[图形栈真因复盘](../research/2026-12-11-photos-gpu-window-oom-and-85apps.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
   - [x] **`gpu-v22`（`4dafe09cae96…`）/`ci-v22`（`765e1102a3a6…`）落地 `DU-616` 关键内核稳定修复**：在 `DU-80` 60m 首跑实机取证（`8/8` 免拔插 PASS）中精准捕获重脏页下 `ZizhanStandbyRpmh` 息屏压低 DDR/SNOC/CX/MX 阻塞 `disk_sync_callout` 触发 `Sleep/Wake hang @IOPMrootDomain.cpp:12948` 的真因，改为 `WILL_SLEEP` 提速回全带宽、于 `ArmDTPlatform::sleepKernel()` 落盘后压入 `<1 W` 深睡低谷（主机 1000 步模糊 + 四大主机套件 + 双核全绿，同步备齐静音 `out/phase32-v22-silent`）。

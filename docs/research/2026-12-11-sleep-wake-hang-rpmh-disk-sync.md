@@ -1,8 +1,8 @@
 # SM8475 深睡 `Sleep/Wake hang` 根因取证与 RPMh 降频后移修复（`DU-616`）
 
-- **日期**：2026-12-11（UTC+8）
-- **状态**：代码、1000 步 ASan/UBSan 状态机模糊单测与双核（`gpu-v22`/`ci-v22`）已验证（`HOST_VERIFIED`），待 60 分钟满贯长稳实机终验
-- **关联项**：`DU-51`、`DU-80`、`DU-616`、`DU-617`、`DU-618`
+- **日期**：2026-12-11 / 2026-12-12（UTC+8）
+- **状态**：**根因已由 `0058` 实机一锤定音并完成内核/驱动全链路根治（`gpu-v24`/`ci-v24` `HOST_VERIFIED`）**，待 `DU-80` 60 分钟满贯长稳实机终验
+- **关联项**：`DU-51`、`DU-80`、`DU-616`、`DU-623`、`DU-627`、`DU-628`、`DU-638`、`DU-663`
 
 ## 一、问题现象与实机时间线
 
@@ -69,3 +69,52 @@ panic(cpu 6 caller 0xfffffff009552b40): Sleep/Wake hang detected @IOPMrootDomain
 3. **假设 2 前置精确取证补丁（`DU-623` → `patches/xnu-ipados18/0058-zizhan-pmrd-hang-forensics.patch`，编入 `gpu-v23` / `ci-v23`）**：
    - 在零正常路径开销前提下，为 `IOService::watchdog_timer_expired`、`IOPMrootDomain::sleepWakeDebugTrig`、`disk_sync_callout`、`willNotifyPowerChildren` 与 `osfmk/kern/task.c` `tasks_system_suspend` 增加结构化阶段/驱动/进程遥测（`PMRD_HANG_RD` / `PMRD_HANG_SVC` / `PMRD_HANG_BLOCKED` / `PMRD_HANG_SUSPEND` + 任何 `>= 500 ms` 慢阶段自动打印 `ZIZHAN_PMRD_SLOW:`）；
    - 配套升级 `zizhan-klog-doctor.py`（`DU-624`）与 `zizhan-crash-triage.py`（`DU-625`），于下一 46 分钟冷静窗实跑 `out/phase33-v23-silent` 直接一锤定音锁定精确阻塞阶段/驱动/PID。
+
+## 六、2026-12-11 23:55 CST `gpu-v23` (`0058`) 一锤定音：XNU `userland_sysctl()` `EAGAIN` 无限内核自旋根因与彻底修复（`DU-628`）
+
+在 `23:47–23:55 CST` 实跑完整规范包 `out/phase33-v23-silent`（`gpu-v23`，含 `0058-zizhan-pmrd-hang-forensics.patch`），Round 1 深睡（Sleep #8，此前 7 次深睡最大耗时 `0.30 s`）复现看门狗后，`0058` 遥测在**首轮即一锤定音**（零比特翻转 UFS klog `1,589,457 B`）：
+
+```text
+Zizhan avcap18: stopRunning (ZizhanCompatSuite) delivered=29
+ZIZHAN_SLEEP: WILL_SLEEP lid=open power_key_ready=1 wake_after=15s tick_ms=250
+PMRD_HANG_SVC: me=IOPMrootDomain state=27 drvCall=0x3 drvBusy=1 pendingAcks=0 calloutSvc=IOPMrootDomain calloutDrv=IOPMrootDomain calloutReason=0x3 calloutMs=35000
+PMRD_HANG_SUSPEND: active=1 count=268 pid=300 name=ZizhanCompatSuit elapsed_ms=34999
+PMRD_HANG_RD: phase=0x13 traceData=0x0 powerState=4 diskSync=0 diskSyncMs=0 willNotifyStage=2 willNotifyMs=35001
+CORE 2: PC=0xfffffff0090c23cc (_sysctl_root + 0xf4), LR=0xfffffff0090c2420 (_sysctl_root + 0x148)
+CORE 0,1,3,5,6,7: _machine_idle + 0xf8
+```
+
+### 1. 精确数学证明（4/4 历史 panic 100% 统一解释）
+
+1. **为什么 `tasks_system_suspend()` 卡死在 `ZizhanCompatSuite[300]` 整整 `34,999 ms`**：
+   - `IOPMrootDomain::willNotifyPowerChildren()` stage 2 调用 `tasks_system_suspend(TRUE)` → `task_suspend_internal(task)` → `place_task_hold()` → `task_wait_locked(task, FALSE)` → `thread_wait(thread, until_not_runnable=FALSE)`（`osfmk/kern/sched_prim.c:1783`）。
+   - `thread_wait(thread, FALSE)` **仅**在 `thread_isoncpu(thread)` 为真时循环等待（不会等待阻塞/休眠线程）。因此 `ZizhanCompatSuite[300]` 的一个线程在 `CORE 2` 上**连续 35 秒停留在内核态未离开 CPU、未返回用户态**。
+2. **为什么该线程连续 35 秒滞留在 `_sysctl_root` 且 4 次 panic 分别命中 `_sysctl_root` / `lck_rw_*` / `lck_mtx_*`**：
+   - 核查 XNU `bsd/kern/kern_newsysctl.c:2155` `userland_sysctl()`：
+     ```c
+     do {
+         req2 = *req;
+         if (!string_is_canonical) {
+             namestring[0] = '\0';
+         }
+         error = sysctl_root(FALSE, string_is_canonical, namestring, namestringlen, name, namelen, &req2);
+     } while (error == EAGAIN);
+     ```
+   - 在 XNU `sysctl` ABI 中，**`EAGAIN` 是内核内部重试哨兵，永远不会返回给用户态**；任何 `SYSCTL_PROC` 处理函数返回 `EAGAIN`（或别名 `EWOULDBLOCK`）都会使 `userland_sysctl()` **陷入无上限、无 `thread_block()`、无 `AST_APC` 检查的内核死循环**！
+3. **三条实锤触发源**：
+   - **主触发源（`0047-zizhan-app-inject-and-cam-sysctl.patch:72` `sysctl_zizhan_cam_frame`）**：当 `ZizhanCompatSuite` 调用 `camera/stop`（`ZIZHAN_CAM_CMD_OFF` → `ZizhanCamStream.h:1277` `zizhan_cam_pool_invalidate(&gFramePool)` 清空 `published_slot`）的同时，并发 `zcam_pump_tick()` 调用 `sysctlbyname("kern.zizhan_cam_frame", ...)`，`fn(NULL, 0, 0)` 返回 `total == 0`，**`sysctl_zizhan_cam_frame` 返回 `EAGAIN`**！线程立即在内核态以 100% CPU 永动循环：`lck_rw_lock_shared(&sysctl_geometry_lock)` → `_sysctl_root` 遍历 `sysctl__kern_children`（`0x23b4..0x23e8`）→ `lck_mtx_lock(&node_lock)` → `total==0` → `EAGAIN` → `lck_rw_done` → 永无止境！
+   - **完美解释全部 4/4 历史 panic**：
+     - `v23`：`CORE 2` 命中 `_sysctl_root + 0xf4`（遍历 `SLIST` 循环），`0058` 实锤 `pid=300 ZizhanCompatSuit`；
+     - `klog-r7`：`CORE 3` 命中同一 13 指令循环 `_sysctl_root + 0x10c`（`LR = _sysctl_root + 0x148`）；
+     - `v22`：`CORE 2 = _lck_rw_done + 0xfc`、`CORE 4 = _lck_rw_lock_shared + 0x44`（`sysctl_geometry_lock` 读写锁热点）；
+     - `v21`：`CORE 4 = _lck_mtx_lock + 0x3c`、`CORE 5 = _lck_mtx_lock_contended + 0x338`（`sysctl_zizhan_cam_frame` 内 `node_lock` 竞争热点）。
+   - **顺带清除两处潜伏同类地雷**：
+     - `drivers/ArmDTPlatform/ZizhanDebugBridge.h:163`（`zizhan_dbg_fb_handler` 无帧缓冲时返回 `EAGAIN` → 直通 `sysctl_zizhan_dbg_fb`）；
+     - `drivers/ArmDTPlatform/ZizhanOuterProbe.h:2101`（`zizhan_outer_inject_touch` 开盖未就绪时返回 `EAGAIN` → 直通 `sysctl_zizhan_dbg_ctl`）。
+
+### 2. 彻底根治与永久防回归门禁（`DU-628` / `DU-663`）
+
+1. **`patches/xnu-ipados18/0047-zizhan-app-inject-and-cam-sysctl.patch`**：`sysctl_zizhan_cam_frame()` 在 `total == 0` 时改返 `EBUSY`（永不返回 `EAGAIN`）；`sysctl_zizhan_cam_ctrl()` 对 `fn(val)` 显式钳位 `rc == EAGAIN ? EBUSY : rc`。
+2. **`patches/xnu-ipados18/0049-zizhan-live-debug-bridge.patch`**：`sysctl_zizhan_dbg_fb()` 与 `sysctl_zizhan_dbg_ctl()` 对全部驱动回调返回值显式钳位 `err == EAGAIN ? EBUSY : err`。
+3. **`drivers/ArmDTPlatform/ZizhanDebugBridge.h` & `ZizhanOuterProbe.h`**：两处 `return EAGAIN;` 均改为 `return EBUSY;`（用户态 `zizhan-debugd18.h` 已将 `EBUSY` 映射为 HTTP `409`）。
+4. **永久静态门禁（`tools/zizhan/tests/sysctl-no-eagain.py`，已接入 `check-daily-use-host.py`）**：全量扫描 `patches/xnu-ipados18/*.patch` 全部自定义 `SYSCTL_PROC` 处理函数与关联驱动回调，静态强制保证零 `return EAGAIN`/`EWOULDBLOCK` 且 `0047`/`0049` 具备 `EAGAIN -> EBUSY` 兜底。

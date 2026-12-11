@@ -178,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--app-dwell-s", type=float, default=4.0)
     ap.add_argument("--thermal-cool-s", type=float, default=60.0)
     ap.add_argument("--hb-interval-s", type=float, default=10.0)
+    ap.add_argument("--initial-wait-s", type=float, default=25.0)
     ap.add_argument("--no-camera-sweep", action="store_true")
     ap.add_argument("--reboot-android", action="store_true")
     ap.add_argument("--out-dir", default="")
@@ -209,6 +210,13 @@ def main(argv: list[str] | None = None) -> int:
 
     zctl = load_zctl()
     host = args.host or zctl.discover_host(src, require_live=True)
+    if args.initial_wait_s > 0:
+        dl = time.monotonic() + args.initial_wait_s
+        while time.monotonic() < dl:
+            st0 = get_status(host, args.port, token)
+            if st0.get("uptime_ms") is not None:
+                break
+            time.sleep(min(2.0, max(0.05, args.hb_interval_s)))
     t_start = time.monotonic()
     req(host, args.port, token, "POST", "/api/keepalive?seconds=3600")
     apps = [

@@ -49,6 +49,7 @@ def main():
         "compat-suite-routes.py",
         "zizhan-keychain18.py",
         "run-soak60.py",
+        "sysctl-no-eagain.py",
         "zizhan-apns-proto.py",
         "zizhan-notify-relay.py",
     ):

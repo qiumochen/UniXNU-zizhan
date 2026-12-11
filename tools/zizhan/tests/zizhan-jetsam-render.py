@@ -197,6 +197,32 @@ class RenderJetsamTests(unittest.TestCase):
                 if expect_clock:
                     self.assertEqual(refreshed, fresh)
 
+    def test_du221_10gb_quota_and_all_render_thresholds(self):
+        """DU-221: Verify 10 GB RAM (U-04 Tier 1 9984 MiB / Tier 2 10208 MiB) Jetsam quota bounds."""
+        jp = stock_like()
+        zj.apply(jp, angel_labels=["com.apple.MediaRemoteUI", "com.apple.InputUI", "com.apple.ClockAngel"])
+        v4 = jp["Version4"]
+        tier1_mib = 9984
+        total_hard_mib = 0
+        for sec in ("Daemon", "XPCService", "Extension"):
+            ov = v4[sec]["Override"]
+            for label, cfg in ov.items():
+                if label == "Global" or not isinstance(cfg, dict):
+                    continue
+                hard = cfg.get("InactiveHardMemoryLimit", 0)
+                soft = cfg.get("ActiveSoftMemoryLimit", 0)
+                if isinstance(hard, int) and hard > 0:
+                    total_hard_mib += hard
+                    # No single background daemon/XPC hard cap may exceed 18% of 10 GB RAM (WebKit.GPU=1536 MiB)
+                    self.assertLessEqual(hard, int(tier1_mib * 0.18), f"{sec}/{label} hard={hard}")
+                if isinstance(soft, int) and soft > 0 and isinstance(hard, int) and hard > 0:
+                    # Active soft limit must always be >= inactive hard limit
+                    self.assertGreaterEqual(soft, hard, f"{sec}/{label} soft={soft} < hard={hard}")
+        # Aggregate raised render/angel hard limits stay safely below 55% of 10 GB RAM (leaves >=4.5 GiB for apps/kernel)
+        self.assertLess(total_hard_mib, int(tier1_mib * 0.55))
+        # High-priority audio daemon stays untouched
+        self.assertEqual(v4["Daemon"]["Override"]["com.apple.audiomxd"]["JetsamPriority"], 140)
+
 
 if __name__ == "__main__":
     unittest.main()

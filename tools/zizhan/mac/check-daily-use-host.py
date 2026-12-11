@@ -47,6 +47,7 @@ def main():
         "zizhan-crash-triage.py",
         "zizhan-ipa-compat.py",
         "static-audit-shorten.py",
+        "mac-tooling-resilience.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

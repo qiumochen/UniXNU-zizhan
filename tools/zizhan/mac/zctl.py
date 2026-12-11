@@ -244,6 +244,8 @@ class ZizhanClient:
             raise SystemExit(f"HTTP {exc.code} {exc.reason} on {method} {path}: {msg}") from None
         except urllib.error.URLError as exc:
             raise SystemExit(f"Connection to {self.base}{path} failed: {exc.reason}") from None
+        except (TimeoutError, OSError) as exc:
+            raise SystemExit(f"Request to {self.base}{path} failed: {exc}") from None
 
     def json_req(
         self,
@@ -254,7 +256,13 @@ class ZizhanClient:
         content_type: str | None = None,
     ) -> dict[str, object]:
         _, _, raw = self.request(method, path, params=params, body=body, content_type=content_type)
-        return json.loads(raw.decode("utf-8"))
+        try:
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"Malformed JSON response from {self.base}{path}: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise SystemExit(f"Unexpected non-object JSON response from {self.base}{path}")
+        return parsed
 
     def maybe_keepalive(self, enabled: bool, seconds: int = 360) -> None:
         if not enabled:

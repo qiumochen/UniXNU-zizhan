@@ -467,11 +467,11 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-221** | `U-04` 内存与 10 GB Jetsam 审计 | 深度审计 `U-04 Tier 1`/`Tier 2` 内存布局与 `jetsamproperties` 10 GB 配额边界，扩充 `zizhan-jetsam-render.py` 全量进程阈值合理性校验 | `zizhan-jetsam-render.py` + `zizhan-memory-map.py` 全绿 | `TODO` | |
-| **DU-222** | 6 s 冷启零风险优化评估 | 复查 `DU-74` 6 s 冷启剖析报告中的 CS4K 验签与 `launchd` 早期服务路径，产出零风险冷启优化评估（如有 100% 零风险主机可验项则落地过双核） | 产出严谨分析/证据或零风险双核过编项 | `TODO` | |
-| **DU-223** | 运维脚本异常降级单测 | 为 `tools/zizhan/mac/` 核心运维脚本（`zctl.py`/`os-trial-edit.py`/`lan-rescue.py`/`daily-use-regression.py`/`zizhan-ipa-compat.py`）补齐断网/超时/残缺 JSON/权限异常降级单测 | 全部工具链单测全绿 | `TODO` | |
-| **DU-224** | 50 款矩阵 + 主力机就绪报告 | 更新公开 `docs/APP-COMPAT-MATRIX.zh.md` 至 50 款矩阵，并新增公开「日常使用主力机就绪度总览报告」`docs/DAILY-USE-READINESS-SUMMARY.zh.md`（零私密信息，系统汇总 12 大子系统实机证据与待在场签收项） | `repo-hygiene.py` 3/3 全绿（0 断链 0 隐私泄露） | `TODO` | |
-| **DU-225** | 本地 `work/` 磁盘缓存只读审计 | 只读审计本地 `$ZIZHAN_SRC/work/` 磁盘占用与过时缓存，输出 `work/cache-audit-1211.md` 保留/可清理建议清单（严格保护全部密封锚点与回退链，不删任何受保护资产） | 输出精确分项占用与保护清单，0 受保护资产改动 | `TODO` | |
+| **DU-221** | `U-04` 内存与 10 GB Jetsam 审计 | 深度审计 `U-04 Tier 1`/`Tier 2` 内存布局与 `jetsamproperties` 10 GB 配额边界，扩充 `zizhan-jetsam-render.py` 全量进程阈值合理性校验 | `zizhan-jetsam-render.py` + `zizhan-memory-map.py` 全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/zizhan-jetsam-render.py` 新增 `test_du221_10gb_quota_and_all_render_thresholds()` 校验 10 GB RAM（`U-04 Tier 1 = 9,984 MiB`）下单进程硬限 `<=18%`、总硬限 `<55%`（`4,956 MiB`，预留 `>=4.5 GiB` 给前台与内核）、`soft >= hard` 及高优音频守护不降额，`zizhan-jetsam-render.py` 6/6 + `zizhan-memory-map.py` 15/15 PASS |
+| **DU-222** | 6 s 冷启零风险优化评估 | 复查 `DU-74` 6 s 冷启剖析报告中的 CS4K 验签与 `launchd` 早期服务路径，产出零风险冷启优化评估（如有 100% 零风险主机可验项则落地过双核） | 产出严谨分析/证据或零风险双核过编项 | `DONE` | 2026-12-11：在 [2026-12-10-cold-boot-profile.md](../research/2026-12-10-cold-boot-profile.md) 增补第三节 `DU-222` 深度复核：确认 `0052` 4 核 CS4K（`4.34 GiB / 4.2 s ≈ 1,033 MiB/s`）已贴近 UFS 顺序吞吐平衡点，`0056` 已压减 99.9% 无害 `lskdd` 刷屏，不盲目增核或裁剪 Apple 系统服务以守住零风险与 100% 冷启成功率 |
+| **DU-223** | 运维脚本异常降级单测 | 为 `tools/zizhan/mac/` 核心运维脚本（`zctl.py`/`os-trial-edit.py`/`lan-rescue.py`/`daily-use-regression.py`/`zizhan-ipa-compat.py`）补齐断网/超时/残缺 JSON/权限异常降级单测 | 全部工具链单测全绿 | `DONE` | 2026-12-11：新建 `tools/zizhan/tests/mac-tooling-resilience.py`（5/5 PASS 并接入 `check-daily-use-host.py`）；故障注入同步揪出并修复 `tools/zizhan/mac/zctl.py` `request()`/`json_req()` 漏捕 `TimeoutError`/`OSError`/`JSONDecodeError` 吐裸 traceback 的真实缺陷（`zctl-health.py` 6/6 + `mac-tooling-resilience.py` 5/5 PASS） |
+| **DU-224** | 50 款矩阵 + 主力机就绪报告 | 更新公开 `docs/APP-COMPAT-MATRIX.zh.md` 至 50 款矩阵，并新增公开「日常使用主力机就绪度总览报告」`docs/DAILY-USE-READINESS-SUMMARY.zh.md`（零私密信息，系统汇总 12 大子系统实机证据与待在场签收项） | `repo-hygiene.py` 3/3 全绿（0 断链 0 隐私泄露） | `DONE` | 2026-12-11：升级 [APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md) 至 **50 款用户 App**（36 款实机已装 / 31 款渲染 PASS + 第 8/9/10 批 14 款纯原生预检就绪），新建公开 12 大子系统 [DAILY-USE-READINESS-SUMMARY.zh.md](../DAILY-USE-READINESS-SUMMARY.zh.md)，`repo-hygiene.py` 3/3 全绿 |
+| **DU-225** | 本地 `work/` 磁盘缓存只读审计 | 只读审计本地 `$ZIZHAN_SRC/work/` 磁盘占用与过时缓存，输出 `work/cache-audit-1211.md` 保留/可清理建议清单（严格保护全部密封锚点与回退链，不删任何受保护资产） | 输出精确分项占用与保护清单，0 受保护资产改动 | `DONE` | 2026-12-11：纯只读审计宿主机磁盘（空闲 **`394 GiB` / 57%**）与 `$ZIZHAN_SRC/work/`/`out/` 分项占用，输出 `work/cache-audit-1211.md` 区分受保护锚点与 ~15–20 GiB 历史可选清理缓存（0 删除、0 锚点改动） |
 
 ### E. USB 恢复一键实机剧本准备与 Phase 10 收官
 

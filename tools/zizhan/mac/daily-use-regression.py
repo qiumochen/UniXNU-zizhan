@@ -194,6 +194,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": False,
     },
     {
+        "id": "wave-vrr10-v24",
+        "title": "gpu-v24 (phase44-v24-vrr-silent, pong_vrr=1) 10-Minute Dynamic 120<->60 Hz VRR Live Verification (DU-175/DU-723)",
+        "items": ["DU-175", "DU-723"],
+        "estimated_min": 14,
+        "needs_special_image": True,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

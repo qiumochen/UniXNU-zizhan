@@ -1368,6 +1368,7 @@
 | **DU-723** | 后续冷静窗实机复核 `DU-175`（`pong_vrr=1` 10 分钟动态 120↔60 Hz 流畅度，用 `DU-718`/`DU-720` `vrr_health` 自动验真） | `vrr_health.enabled=true, errors=0, skips_max=0` | 0 红线、0 跳帧/黑屏 | `TODO` | 排入 Phase 44 静音冷静窗 |
 | **DU-724** | 在 `DU-715`（`04:40 CST` `wave-phase43`）回落 Android 后，按需仅经 ADB 执行 `os-trial-edit.py` 增量刷新 `fix-phase43-v69-64g`（合入 `DU-695`/`DU-712`/`DU-714`/`DU-719` 用户态加固）+ 整盘回读 + 自动干净重启 Android | `whole-OS SHA-256 readback PASS` + `WAIT_ANDROID PASS` | 严守绝不破坏当前冷静窗 | `TODO` | 必须在 `wave-phase43` 之后执行 |
 | **DU-725** | Phase 44 全套门禁 + `repo-hygiene` 5/5 + `porting-record` 16/16 + GitHub CI 全绿收官，并自动续补 Phase 45 保持活跃队列 >=5 项不断档 | 全套 CI 全绿，无缝续跑 | GitHub CI 全绿 | `TODO` | 无人值守 24h 持续推进 |
+| **DU-726** | 落地 `tools/zizhan/mac/run-wave-vrr10.py` + mock 单测（接入 `check-daily-use-host.py` + `WAVE_CATALOG` `wave-vrr10-v24`）并基于 `gpu-v24` 离线打包验证 100% 静音 opt-in `pong_vrr=1` 镜像 `out/phase44-v24-vrr-silent` 备战 `DU-175`/`DU-723` | `tests/run-wave-vrr10.py` 2/2 + `642,568 B` ADT + `soak60 --dry-run rc=0` | 全量门禁 PASS（离线打包，未引导） | `DONE` | 2026-12-12：`run-wave-vrr10.py`（2/2 PASS）接入 `check-daily-use-host.py`；离线打包 `out/phase44-v24-vrr-silent/pong-xnu-initial.img`（`6e995eba…`, `cmdline=981 B`, `ADT=642,568 B`, `pong_vrr=1`, 100% 静音, `soak60 --dry-run rc=0`） |
 
 ---
 

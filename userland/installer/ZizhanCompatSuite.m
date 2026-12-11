@@ -2158,9 +2158,12 @@ static volatile int g_sweep_cancel = 0;
        willPresentNotification:(UNNotification *)notification
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
     (void)center;
-    fprintf(stderr, "ZIZHAN_COMPAT_AUTO: notify_will_present id=%s title=%s\n",
+    NSString *title = notification.request.content.title ?: @"";
+    NSString *body = notification.request.content.body ?: @"";
+    fprintf(stderr, "ZIZHAN_COMPAT_AUTO: notify_will_present id=%s title_utf8_bytes=%lu body_utf8_bytes=%lu\n",
             notification.request.identifier.UTF8String ?: "",
-            notification.request.content.title.UTF8String ?: "");
+            (unsigned long)[title lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+            (unsigned long)[body lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
     fflush(stderr);
     completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
 }

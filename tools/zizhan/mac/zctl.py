@@ -671,6 +671,9 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
     mi_fail: list[str] = []
     voluntary_exit0: list[dict[str, object]] = []
     e3_notify_ok_ids: list[str] = []
+    e3_notify_presented_ids: list[str] = []
+    outer_fold_power_pass_count = 0
+    outer_fold_close_pass_count = 0
     re_mi = re.compile(r"MIInstallerClient\s+bundle=(\S+)\s+ok=(\d)")
     re_exit0 = re.compile(
         r"UIKitApplication:([^\[\s]+)\[[^\]]+\][^\n]*exited due to exit\(0\),\s*ran for\s*(\d+)ms"
@@ -678,6 +681,7 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
     re_e3_notify = re.compile(
         r"(?:ZIZHAN_COMPAT_NOTIFY:\s+OK|ZIZHAN_COMPAT_AUTO:\s+notify_added)\b[^\n]*?\bid=([^\s]+)"
     )
+    re_e3_presented = re.compile(r"ZIZHAN_COMPAT_AUTO:\s+notify_will_present\b[^\n]*?\bid=([^\s]+)")
     for line in klog_text.splitlines():
         if "ZIZHAN_COMPAT_GFXPROBE:" in line:
             raw = line.split("ZIZHAN_COMPAT_GFXPROBE:", 1)[1].strip()
@@ -717,6 +721,13 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
         m_en = re_e3_notify.search(line)
         if m_en:
             e3_notify_ok_ids.append(m_en.group(1))
+        m_ep = re_e3_presented.search(line)
+        if m_ep:
+            e3_notify_presented_ids.append(m_ep.group(1))
+        if "ZIZHAN_OUTER_POWER: PASS" in line:
+            outer_fold_power_pass_count += 1
+            if "reason=fold-close" in line:
+                outer_fold_close_pass_count += 1
     gfxprobe_checks: dict[str, object] | None = None
     if isinstance(gfxprobe, dict):
         arch_name = str(gfxprobe.get("mtl_arch_name") or "").strip()
@@ -780,10 +791,20 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
         "mi_install_fail_bundles": mi_fail,
         "voluntary_exit0_procs": voluntary_exit0,
         "e3_notify_ok_ids": e3_notify_ok_ids,
+        "e3_notify_presented_ids": e3_notify_presented_ids,
+        "outer_fold_power_pass_count": outer_fold_power_pass_count,
+        "outer_fold_close_pass_count": outer_fold_close_pass_count,
     }
 
 
-def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
+def scale_touch_coords(x: int, y: int, from_shot_scale: int = 1) -> tuple[int, int]:
+    """DU-713: Convert screenshot pixel coords (taken with `shot --scale N`) into physical panel touch coords."""
+    if from_shot_scale < 1 or from_shot_scale > 8:
+        raise ValueError(f"from_shot_scale must be 1..8, got {from_shot_scale}")
+    return int(x) * int(from_shot_scale), int(y) * int(from_shot_scale)
+
+
+def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> dict[str, object]:
     """DU-418/DU-445: One-shot offline verification of one wave output dir (klog + triage + probes + screenshots)."""
     klog_p = wave_dir / "klog.txt"
     shots_dir = wave_dir / "shots"
@@ -869,9 +890,14 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
                 }
         except ValueError:
             pass
-    verdict = "PASS" if (klog_p.is_file() and klog_doc.get("overall_verdict") == "PASS" and redlines == 0) else (
-        "NO_KLOG" if not klog_p.is_file() else "FAIL"
-    )
+    if not klog_p.is_file():
+        verdict = "NO_KLOG"
+    elif klog_doc.get("overall_verdict") == "PASS" and redlines == 0:
+        verdict = "PASS"
+    elif allow_boot_dhcp_warn and non_fatal_boot_dhcp_only:
+        verdict = "PASS_WITH_WARNINGS"
+    else:
+        verdict = "FAIL"
     warnings = list(klog_doc.get("warnings") or []) if isinstance(klog_doc, dict) else []
     gchk = probes.get("gfxprobe_checks") if isinstance(probes, dict) else None
     if isinstance(gchk, dict) and not gchk.get("all_ok"):
@@ -903,7 +929,10 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
 
 
 def cmd_verify_wave(args: argparse.Namespace) -> int:
-    rep = verify_wave_dir(Path(args.dir))
+    rep = verify_wave_dir(
+        Path(args.dir),
+        allow_boot_dhcp_warn=bool(getattr(args, "allow_boot_dhcp_warn", False)),
+    )
     if args.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
     else:
@@ -911,7 +940,7 @@ def cmd_verify_wave(args: argparse.Namespace) -> int:
             f"verify-wave {rep['wave']}: verdict={rep['verdict']} klog={rep['klog_bytes']}B "
             f"redlines={rep['redline_hits']} shots={rep['valid_shot_count']}/{rep['shot_count']}"
         )
-    return 0 if rep["verdict"] == "PASS" else 1
+    return 0 if rep["verdict"] in ("PASS", "PASS_WITH_WARNINGS") else 1
 
 
 def cmd_report_waves(args: argparse.Namespace) -> int:
@@ -1314,6 +1343,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tap.add_argument("x", type=int)
     sp_tap.add_argument("y", type=int)
     sp_tap.add_argument("--panel", choices=("auto", "inner", "outer", "norm"), default="auto")
+    sp_tap.add_argument("--from-shot-scale", type=int, choices=(1, 2, 4), default=1,
+                        help="Multiply input coords by shot --scale factor (e.g. 2 for scale=2 PNGs)")
     sp_tap.add_argument("--ms", type=int, default=55)
 
     sp_sw = sub.add_parser("swipe", help="Inject touch swipe on inner or outer panel")
@@ -1322,6 +1353,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sw.add_argument("x1", type=int)
     sp_sw.add_argument("y1", type=int)
     sp_sw.add_argument("--panel", choices=("auto", "inner", "outer", "norm"), default="auto")
+    sp_sw.add_argument("--from-shot-scale", type=int, choices=(1, 2, 4), default=1,
+                       help="Multiply input coords by shot --scale factor (e.g. 2 for scale=2 PNGs)")
     sp_sw.add_argument("--ms", type=int, default=200)
     sp_sw.add_argument("--steps", type=int, default=12)
 
@@ -1396,6 +1429,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_vw = sub.add_parser("verify-wave", help="One-shot offline verification of a single wave directory (DU-418)")
     sp_vw.add_argument("dir", help="Wave output directory containing klog.txt and shots/")
+    sp_vw.add_argument("--allow-boot-dhcp-warn", action="store_true",
+                       help="Return PASS_WITH_WARNINGS (rc=0) when only recovered boot-only link#1 DHCP warn occurred")
     sp_vw.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
     return p
@@ -1432,26 +1467,29 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_watch(cli, args, src)
     if args.cmd == "tap":
         cli.maybe_keepalive(not args.no_keepalive)
-        st = cli.json_req("POST", "/api/input", {"op": "tap", "panel": args.panel, "x": args.x, "y": args.y, "ms": args.ms})
-        print(f"tap ({args.x}, {args.y}) panel={args.panel} -> ok (outer_view={st.get('outer_active_view')})")
+        tx, ty = scale_touch_coords(args.x, args.y, args.from_shot_scale)
+        st = cli.json_req("POST", "/api/input", {"op": "tap", "panel": args.panel, "x": tx, "y": ty, "ms": args.ms})
+        print(f"tap ({tx}, {ty}) panel={args.panel} -> ok (outer_view={st.get('outer_active_view')})")
         return 0
     if args.cmd == "swipe":
         cli.maybe_keepalive(not args.no_keepalive)
+        tx0, ty0 = scale_touch_coords(args.x0, args.y0, args.from_shot_scale)
+        tx1, ty1 = scale_touch_coords(args.x1, args.y1, args.from_shot_scale)
         st = cli.json_req(
             "POST",
             "/api/input",
             {
                 "op": "swipe",
                 "panel": args.panel,
-                "x0": args.x0,
-                "y0": args.y0,
-                "x1": args.x1,
-                "y1": args.y1,
+                "x0": tx0,
+                "y0": ty0,
+                "x1": tx1,
+                "y1": ty1,
                 "ms": args.ms,
                 "steps": args.steps,
             },
         )
-        print(f"swipe ({args.x0},{args.y0})->({args.x1},{args.y1}) panel={args.panel} -> ok")
+        print(f"swipe ({tx0},{ty0})->({tx1},{ty1}) panel={args.panel} -> ok")
         return 0
     if args.cmd == "key":
         cli.maybe_keepalive(not args.no_keepalive)

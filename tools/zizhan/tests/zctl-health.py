@@ -842,6 +842,45 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(rep["wifi_dhcp_health"]["summary_repeat_lines"], 1)
             self.assertEqual(rep["probes"]["e3_notify_ok_ids"], ["du660-live-01", "du660-live-02"])
             self.assertEqual(rep["gpu_bo_pool"]["peak_mib"], 512)
+            # DU-709: default remains strict FAIL; opt-in allow_boot_dhcp_warn returns PASS_WITH_WARNINGS
+            self.assertEqual(rep["verdict"], "FAIL")
+            rep_warn = zctl.verify_wave_dir(wd, allow_boot_dhcp_warn=True)
+            self.assertEqual(rep_warn["verdict"], "PASS_WITH_WARNINGS")
+
+    def test_du709_verify_wave_e3_presented_and_outer_fold_power_probes(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave-phase42"
+            wd.mkdir(parents=True)
+            (wd / "klog.txt").write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "ZIZHAN_COMPAT_AUTO: notify_auth granted=1 custom=1 err=none",
+                        "ZIZHAN_COMPAT_AUTO: notify_added id=du660-live-02 custom=1 err=none",
+                        "ZIZHAN_COMPAT_AUTO: notify_will_present id=du660-live-02 title_utf8_bytes=18 body_utf8_bytes=32",
+                        "ZIZHAN_OUTER_POWER: PASS target=on reason=fold-close rc=0 dbv=0x133 gpio87_edges=10 intf2_df=2 quarantine=0",
+                        "ZIZHAN_OUTER_POWER: PASS target=off reason=fold-open rc=0 dbv=0x0 gpio87_edges=0 intf2_df=0 quarantine=0",
+                        "ZIZHAN_OUTER_POWER: PASS target=on reason=fold-close rc=0 dbv=0x133 gpio87_edges=9 intf2_df=2 quarantine=0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertEqual(rep["probes"]["e3_notify_ok_ids"], ["du660-live-02"])
+            self.assertEqual(rep["probes"]["e3_notify_presented_ids"], ["du660-live-02"])
+            self.assertEqual(rep["probes"]["outer_fold_power_pass_count"], 3)
+            self.assertEqual(rep["probes"]["outer_fold_close_pass_count"], 2)
+
+    def test_du713_scale_touch_coords(self) -> None:
+        zctl = _load_zctl()
+        self.assertEqual(zctl.scale_touch_coords(109, 71, 2), (218, 142))
+        self.assertEqual(zctl.scale_touch_coords(1023, 528, 2), (2046, 1056))
+        self.assertEqual(zctl.scale_touch_coords(500, 400, 1), (500, 400))
+        with self.assertRaises(ValueError):
+            zctl.scale_touch_coords(100, 100, 0)
 
 
 if __name__ == "__main__":

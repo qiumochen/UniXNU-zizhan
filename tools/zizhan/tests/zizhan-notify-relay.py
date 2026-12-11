@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host unit tests for tools/zizhan/mac/zizhan-notify-relay.py (DU-658 / Experiment E3)."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+
+REPO = Path(__file__).resolve().parents[3]
+SCRIPT = REPO / "tools/zizhan/mac/zizhan-notify-relay.py"
+
+spec = importlib.util.spec_from_file_location("zizhan_notify_relay", str(SCRIPT))
+assert spec and spec.loader
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+
+class NotifyRelayTests(unittest.TestCase):
+    def test_build_notify_url_sanitizes_and_encodes_cjk(self) -> None:
+        url = mod.build_notify_url("测试\r\n标题\x07", "正文内容 ✅", notif_id="msg/01")
+        self.assertTrue(url.startswith("zizhancompat://notify?"))
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertEqual(q["title"][0], "测试 标题")
+        self.assertEqual(q["body"][0], "正文内容 ✅")
+        self.assertEqual(q["id"][0], "msg_01")
+        with self.assertRaises(ValueError):
+            mod.build_notify_url("   ", "\r\n")
+
+    def test_e2e_cli_send_and_http_relay_server(self) -> None:
+        token = "unit-test-notify-relay-token-abcdef"
+        received: list[str] = []
+
+        class MockDebugd(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                if self.headers.get("Authorization") != f"Bearer {token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                received.append(q.get("target", [""])[0])
+                body = b'{"ok":true}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        dbg = ThreadingHTTPServer(("127.0.0.1", 0), MockDebugd)
+        dbg_port = dbg.server_address[1]
+        th_dbg = threading.Thread(target=dbg.serve_forever, daemon=True)
+        th_dbg.start()
+
+        relay = mod.make_relay_server(
+            "127.0.0.1",
+            0,
+            relay_token=token,
+            device_host="127.0.0.1",
+            device_port=dbg_port,
+            device_token=token,
+        )
+        relay_port = relay.server_address[1]
+        th_relay = threading.Thread(target=relay.serve_forever, daemon=True)
+        th_relay.start()
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_f = Path(td) / "token"
+                tok_f.write_text(token + "\n", encoding="utf-8")
+
+                # 1. CLI dry-run + live mock send
+                r_dry = subprocess.run(
+                    [sys.executable, str(SCRIPT), "send", "--title", "E3", "--body", "横幅测试", "--dry-run"],
+                    capture_output=True, text=True, check=True, timeout=15,
+                )
+                self.assertTrue(json.loads(r_dry.stdout)["dry_run"])
+
+                r_send = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT), "send",
+                        "--host", "127.0.0.1", "--port", str(dbg_port),
+                        "--token-file", str(tok_f),
+                        "--title", "Zizhan E3", "--body", "零账号风险横幅", "--id", "e3-1",
+                    ],
+                    capture_output=True, text=True, check=True, timeout=15,
+                )
+                self.assertTrue(json.loads(r_send.stdout)["ok"])
+                self.assertEqual(len(received), 1)
+                self.assertIn("zizhancompat://notify?", received[0])
+
+                # 2. Relay HTTP server rejects unauthorized and forwards authorized JSON POST /notify
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{relay_port}/notify",
+                    data=b'{"title":"a","body":"b"}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(bad_req, timeout=5.0)
+                self.assertEqual(ctx.exception.code, 401)
+
+                good_req = urllib.request.Request(
+                    f"http://127.0.0.1:{relay_port}/notify",
+                    data=json.dumps({"title": "中继通知", "body": "来自宿主机 E3", "id": "relay-1"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                    method="POST",
+                )
+                with opener.open(good_req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    doc = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(doc["ok"])
+                self.assertEqual(len(received), 2)
+                self.assertIn("relay-1", received[1])
+        finally:
+            relay.shutdown()
+            relay.server_close()
+            dbg.shutdown()
+            dbg.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

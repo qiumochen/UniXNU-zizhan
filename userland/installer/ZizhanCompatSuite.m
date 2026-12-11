@@ -636,34 +636,55 @@ static volatile int g_sweep_cancel = 0;
         return;
     }
     if ([host isEqualToString:@"notify"]) {
-        /* DU-09: Silent UNUserNotificationCenter local notification + UIPasteboard CJK/Emoji check. */
-        NSString *sample = @"Zizhan 日用剪贴板校验 ✅ 2026-12-10";
-        UIPasteboard.generalPasteboard.string = sample;
-        NSString *readback = UIPasteboard.generalPasteboard.string ?: @"";
-        BOOL pbOk = [readback isEqualToString:sample];
-        fprintf(stderr, "ZIZHAN_COMPAT_AUTO: pasteboard_ok=%d len=%lu\n",
-                (int)pbOk, (unsigned long)readback.length);
-        fflush(stderr);
+        /* DU-09 / DU-658 (Experiment E3): Silent UNUserNotificationCenter local notification + optional query params. */
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        NSString *qTitle = nil;
+        NSString *qBody = nil;
+        NSString *qId = nil;
+        for (NSURLQueryItem *item in comps.queryItems) {
+            if ([item.name isEqualToString:@"title"] && item.value.length > 0) {
+                qTitle = item.value;
+            } else if ([item.name isEqualToString:@"body"] && item.value.length > 0) {
+                qBody = item.value;
+            } else if ([item.name isEqualToString:@"id"] && item.value.length > 0) {
+                qId = item.value;
+            }
+        }
+        BOOL isCustomRelay = (qTitle.length > 0 || qBody.length > 0);
+        if (!isCustomRelay) {
+            NSString *sample = @"Zizhan 日用剪贴板校验 ✅ 2026-12-10";
+            UIPasteboard.generalPasteboard.string = sample;
+            NSString *readback = UIPasteboard.generalPasteboard.string ?: @"";
+            BOOL pbOk = [readback isEqualToString:sample];
+            fprintf(stderr, "ZIZHAN_COMPAT_AUTO: pasteboard_ok=%d len=%lu\n",
+                    (int)pbOk, (unsigned long)readback.length);
+            fflush(stderr);
+        }
+
+        NSString *finalTitle = qTitle.length > 0 ? qTitle : @"Zizhan 日用通知验证";
+        NSString *finalBody = qBody.length > 0 ? qBody : @"简体中文与 Emoji 本地通知横幅正常 ✅";
+        NSString *finalId = qId.length > 0 ? qId : @"zizhan.du09.notify";
 
         UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
         center.delegate = self;
         [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionBadge)
                               completionHandler:^(BOOL granted, NSError *err) {
-            fprintf(stderr, "ZIZHAN_COMPAT_AUTO: notify_auth granted=%d err=%s\n",
-                    (int)granted, err ? err.localizedDescription.UTF8String : "none");
+            fprintf(stderr, "ZIZHAN_COMPAT_AUTO: notify_auth granted=%d custom=%d err=%s\n",
+                    (int)granted, (int)isCustomRelay, err ? err.localizedDescription.UTF8String : "none");
             fflush(stderr);
             UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
-            content.title = @"Zizhan 日用通知验证";
-            content.body = @"简体中文与 Emoji 本地通知横幅正常 ✅";
+            content.title = finalTitle;
+            content.body = finalBody;
             content.sound = nil; /* Strict unattended silence */
             UNTimeIntervalNotificationTrigger *trig =
                 [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:1.0 repeats:NO];
             UNNotificationRequest *req =
-                [UNNotificationRequest requestWithIdentifier:@"zizhan.du09.notify"
+                [UNNotificationRequest requestWithIdentifier:finalId
                                                      content:content
                                                      trigger:trig];
             [center addNotificationRequest:req withCompletionHandler:^(NSError *addErr) {
-                fprintf(stderr, "ZIZHAN_COMPAT_AUTO: notify_added err=%s\n",
+                fprintf(stderr, "ZIZHAN_COMPAT_AUTO: notify_added id=%s custom=%d err=%s\n",
+                        finalId.UTF8String ?: "", (int)isCustomRelay,
                         addErr ? addErr.localizedDescription.UTF8String : "none");
                 fflush(stderr);
             }];

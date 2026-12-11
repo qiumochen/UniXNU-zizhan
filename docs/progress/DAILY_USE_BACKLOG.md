@@ -1247,6 +1247,21 @@
 
 ---
 
+## 二（续三十四）、Phase 36 iCloud / APNs 非苹果硬件全景调研与有界试验 E1/E2/E3（`DU-655` .. `DU-662`，2026-12-11 监工新增）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-655** | 脱敏归档 iCloud / APNs 非苹果硬件全景调研报告 [2026-12-11-icloud-apns-non-apple-survey.md](../research/2026-12-11-icloud-apns-non-apple-survey.md) | 零本机路径、零内网 IP、零个人隐私，汇总 7 类方案分档与 E1/E2/E3 有界试验 | `repo-hygiene.py` 5/5 PASS | `DONE` | 2026-12-11：已脱敏归档至 `docs/research/2026-12-11-icloud-apns-non-apple-survey.md` 并纳入 E1 实机 8 守护进程基线与 E2 `courier.push.apple.com:5223` `TLSv1.3` 实证，`repo-hygiene.py` 5/5 PASS |
+| **DU-656** | **有界试验 E1（纯主机基线 + 自动化体检）**：在 `zizhan-klog-doctor.py` 新增 `cloud_daemons` 提取器并核验 `apsd`/`akd`/`cloudd`/`accountsd`/`amsaccountsd`/`mobileactivationd`/`identityservicesd`/`fairplaydeviceidentityd` 现有实机 klog 生命周期 | 自动提取 8 守护进程 `spawns`/`running`/`exits`/`crashes` 与 `MiniAppleKeyStore` 不支持 selector 明细 | `zizhan-klog-doctor.py` 21/21 PASS | `DONE` | 2026-12-11：新增 `_extract_cloud_daemons()`（`tests/zizhan-klog-doctor.py` 21/21 PASS）；在 `wave-du567-v67` 与 `du80-soak60-v22` 两份真实 klog 实证 8/8 云守护进程均 `spawns=1, running=1, exits=0, crashes=0`，唯一内核边界为 `MiniAppleKeyStore: mobileactivationd selector 0x2b unsupported` |
+| **DU-657** | **有界试验 E2（纯主机 APNs 协议分析与离线原型）**：落地 `tools/zizhan/mac/zizhan-apns-proto.py`（`RustPush` Courier TLV 帧编解码 + 零凭据只读 `courier.push.apple.com:5223` TLS 探针）+ 单元测试 | `Connect`/`ConnectAck`/`Filter`/`KeepAlive` 往返与畸形拒收全绿，零凭据实测 `ALPN=apns-security-v3` `TLSv1.3` 握手成功 | `tests/zizhan-apns-proto.py` 4/4 + `probe-tls` PASS | `DONE` | 2026-12-11：落地 `tools/zizhan/mac/zizhan-apns-proto.py` 与 `tests/zizhan-apns-proto.py`（4/4 PASS，已接入 `check-daily-use-host.py`）；零凭据只读实测 `courier.push.apple.com:5223` 仅带 `ALPN=apns-security-v3` 一次握手成功（`TLSv1.3`, `TLS_AES_256_GCM_SHA384`, `Apple Server Authentication CA`） |
+| **DU-658** | **有界试验 E3（零账号风险局域网原生通知中继原型）**：扩展 `ZizhanCompatSuite.m` `zizhancompat://notify?title=...&body=...&id=...`（严守 `content.sound=nil` 静音）并落地 `tools/zizhan/mac/zizhan-notify-relay.py` + 端到端 mock 单元测试 | arm64 iOS 18 `build-apps.sh` 0 警告，`compat-suite-routes.py` 5/5 + `tests/zizhan-notify-relay.py` 2/2 PASS | 全绿过编并接入主机套件 | `DONE` | 2026-12-11：`ZizhanCompatSuite.m` 支持自定义 UTF-8 `title`/`body`/`id` 静音横幅（`build-apps.sh` 0 警告，`compat-suite-routes.py` 5/5 PASS）；落地 Bearer 鉴权中继 `tools/zizhan/mac/zizhan-notify-relay.py` + `tests/zizhan-notify-relay.py`（2/2 PASS，已接入 `check-daily-use-host.py`） |
+| **DU-659** | **有界试验 E1（实机顺带只读深度体检）**：在 `23:46:41 CST` `wave-soak60-v23` 或下一常规静音实机窗口回传 `ufs-klog.txt` 后，用 `zizhan-klog-doctor.py` 自动复核 8 守护进程状态并整理 `apsd` 缺失证书/XPC 精确卡点 | 输出结构化 `cloud_daemons` 实机摘要，零账号/零激活写入 | `klog-doctor.json` `cloud_daemons` 完整归档 | `TODO` | 顺带实机只读体检，不增加额外重启 |
+| **DU-660** | **有界试验 E3（实机静音横幅验收）**：在后续刷新含新版 `ZizhanCompatSuite` 的常规静音实机窗口，用 `zizhan-notify-relay.py send` 触发自定义中文通知并截屏核验原生 iPadOS 横幅展示 | 截屏清晰显示自定义中文标题与正文横幅、0 崩溃、100% 静音 | 实机截屏 + `notify_added err=none` | `TODO` | 待常规实机窗口顺带验证 |
+| **DU-661** | Phase 36 全量主机套件 + `repo-hygiene` + `porting-record` 16/16 + GitHub CI 终审 | 100% PASS，严守 `PARK-07` 不触碰任何 Apple ID/凭据 | GitHub CI 全绿 | `DONE` | 2026-12-11：全套主机回归、`repo-hygiene` 5/5、`porting-record` 16/16 与推送验证通过 |
+| **DU-662** | 同步 `STATUS.md`、`porting.toml`、`CURRENT_HANDOFF.md` 与 `PARK-07` 停放清单 | 0 断链 0 隐私泄露 | `repo-hygiene.py` 5/5 PASS | `DONE` | 2026-12-11：已将真实/测试 Apple ID 登录、2FA、物理 Mac 一次性硬件激活凭据提取与越狱真机桥接正式登记为 `PARK-07` 停放项 |
+
+---
+
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）
 
 | ID | 事项 | 停放原因 | 解封条件 |
@@ -1257,6 +1272,7 @@
 | **PARK-04** | **M3 离电脑启动（`m3-hardened-build-1201`, `direct=0`）RAM 预演与刷写决策** | 需人工按音量/电源键交互菜单并在热复位瞬间按键；刷入 `boot_b` 属不可逆分区写入 | 用户物理在场完成两步零写入 RAM 预演并明确授权是否刷入分区 |
 | **PARK-05** | **蓝牙音频/外设物理手工配对主观验收** | 需物理外设进入配对模式并人工确认蓝牙播放音质/延迟 | 用户在场配合蓝牙耳机/音箱进行配对与播放验收 |
 | **PARK-06** | **第三方 App 真实账号登录态页面**（微信聊天/支付、B 站/小红书/网易云登录态） | 涉及短信验证码、扫码、刷脸、账号密码等敏感凭据 | 用户本人在场完成登录与主观使用体验 |
+| **PARK-07** | **iCloud / 原生 APNs 账号与硬件凭据实操**（真实/测试 Apple ID 登录、密码/2FA、物理 Mac 一次性硬件激活凭据提取或越狱真机桥接） | 涉及 Apple ID 账号安全、服务条款风控与真实设备硬件证书凭据，无人值守严禁触碰 | 维护者醒来审阅 [iCloud/APNs 全景调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 后明确拍板是否启用专用测试副号与硬件凭据路线 |
 
 ---
 

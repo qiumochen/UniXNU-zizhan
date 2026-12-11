@@ -101,6 +101,12 @@ class CompatSuiteRoutesTests(unittest.TestCase):
         self.assertIn("__atomic_store_n(&g_sweep_cancel, 1, __ATOMIC_RELEASE)", self.src)
         self.assertIn("__atomic_load_n(&g_sweep_cancel, __ATOMIC_ACQUIRE)", self.src)
 
+    def test_du658_notify_route_supports_custom_query_and_stays_silent(self) -> None:
+        self.assertIn("NSURLComponents componentsWithURL:url", self.src)
+        self.assertIn('isEqualToString:@"title"', self.src)
+        self.assertIn('isEqualToString:@"body"', self.src)
+        self.assertIn("content.sound = nil;", self.src)
+
 
 if __name__ == "__main__":
     unittest.main()

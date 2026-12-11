@@ -1324,8 +1324,56 @@ def analyze_klog(
         "camera_imx766": _extract_camera_imx766(cur_console),
         "gpu_surface_anomalies": gpu_anomalies,
         "compat_guards": _extract_compat_guards(cur_console),
+        "cloud_daemons": _extract_cloud_daemons(cur_console),
         "redlines": redlines,
         "top_emitters": _extract_top_emitters(cur_lines),
+    }
+
+
+CLOUD_DAEMONS_E1 = (
+    "apsd",
+    "akd",
+    "cloudd",
+    "accountsd",
+    "amsaccountsd",
+    "mobileactivationd",
+    "identityservicesd",
+    "fairplaydeviceidentityd",
+)
+
+
+def _extract_cloud_daemons(console_text: str) -> dict[str, Any]:
+    """DU-656 (Experiment E1): Read-only lifecycle & MiniAppleKeyStore audit of Apple cloud/push daemons."""
+    daemons: dict[str, dict[str, Any]] = {}
+    for name in CLOUD_DAEMONS_E1:
+        spawns = len(re.findall(rf"com\.apple\.{re.escape(name)} \[\d+\]\).*xpcproxy spawned", console_text))
+        running = len(re.findall(rf"com\.apple\.{re.escape(name)} \[\d+\]\).*service state: running", console_text))
+        exits = re.findall(
+            rf"com\.apple\.{re.escape(name)} \[\d+\]\).*(?:exited|SIG[A-Z0-9]+|jetsam|guard|crash)[^\r\n]*",
+            console_text,
+        )
+        aks_sels = sorted(
+            set(
+                re.findall(
+                    rf"MiniAppleKeyStore:\s+{re.escape(name)}\[\d+\]\s+selector\s+(0x[0-9a-fA-F]+)\s+unsupported",
+                    console_text,
+                )
+            )
+        )
+        crashes = len(
+            re.findall(rf"(?:Pong UI crash|Pong UI guard|EXC_GUARD)[^\r\n]*\b{re.escape(name)}\b", console_text)
+        )
+        daemons[name] = {
+            "spawns": spawns,
+            "running": running,
+            "exit_count": len(exits),
+            "crash_count": crashes,
+            "unsupported_aks_selectors": aks_sels,
+        }
+    return {
+        "daemons": daemons,
+        "running_count": sum(1 for v in daemons.values() if v["running"] > 0),
+        "total_tracked": len(CLOUD_DAEMONS_E1),
     }
 
 

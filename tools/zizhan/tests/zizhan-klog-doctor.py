@@ -741,6 +741,33 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(len(sl["pmrd_slow_events"]), 1)
             self.assertIn("ZizhanCompatSuite", sl["pmrd_slow_events"][0])
 
+    def test_du656_cloud_daemons_e1_baseline_extractor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "klog.txt"
+            j = Path(td) / "out.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "com.apple.xpc.launchd|2026-12-11 (user/501/com.apple.apsd [94]) <Notice>: xpcproxy spawned with pid 94",
+                        "com.apple.xpc.launchd|2026-12-11 (user/501/com.apple.apsd [94]) <Notice>: service state: running",
+                        "com.apple.xpc.launchd|2026-12-11 (user/501/com.apple.mobileactivationd [92]) <Notice>: xpcproxy spawned with pid 92",
+                        "com.apple.xpc.launchd|2026-12-11 (user/501/com.apple.mobileactivationd [92]) <Notice>: service state: running",
+                        "MiniAppleKeyStore: mobileactivationd[92] selector 0x2b unsupported",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            cd = doc["cloud_daemons"]
+            self.assertEqual(cd["running_count"], 2)
+            self.assertEqual(cd["daemons"]["apsd"]["running"], 1)
+            self.assertEqual(cd["daemons"]["apsd"]["exit_count"], 0)
+            self.assertEqual(cd["daemons"]["mobileactivationd"]["unsupported_aks_selectors"], ["0x2b"])
+
 
 if __name__ == "__main__":
     unittest.main()

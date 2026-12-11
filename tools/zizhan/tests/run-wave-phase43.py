@@ -106,6 +106,9 @@ class TestRunWavePhase43(unittest.TestCase):
                 self.assertTrue((out_dir / "summary.json").is_file())
                 self.assertTrue((out_dir / "klog.txt").is_file())
                 self.assertEqual(len(list((out_dir / "shots").glob("*.png"))), 8)
+                # Ensure unconditional unlock + upward swipe ran even when display_power==1
+                self.assertIn("unlock", state["opened"])
+                self.assertTrue(any("op=swipe" in q for q in state["inputs"]))
         finally:
             srv.shutdown()
             srv.server_close()

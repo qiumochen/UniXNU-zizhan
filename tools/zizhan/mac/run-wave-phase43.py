@@ -151,16 +151,33 @@ class Phase43Client:
 
 
 def ensure_awake(cli: Phase43Client, settle_s: float = 1.5) -> dict:
+    """Wake display if off AND always dismiss SpringBoard lock screen via unlock + upward swipe."""
     st = cli.get_status()
     if st.get("display_power") == 0:
         cli.open_target("wake")
         if settle_s > 0:
             time.sleep(settle_s)
-        cli.open_target("unlock")
-        if settle_s > 0:
-            time.sleep(settle_s)
-        st = cli.get_status()
-    return st
+    cli.open_target("unlock")
+    if settle_s > 0:
+        time.sleep(min(1.0, settle_s))
+    cli.req("POST", "/api/input?op=swipe&panel=inner&x0=1080&y0=1850&x1=1080&y1=400&ms=220&steps=12")
+    if settle_s > 0:
+        time.sleep(min(1.0, settle_s))
+    return cli.get_status()
+
+
+def wait_debugd_ready(cli: Phase43Client, initial_wait_s: float = 30.0) -> dict:
+    """Poll /api/status up to initial_wait_s after boot before arming the 3x circuit breaker."""
+    dl = time.monotonic() + max(0.0, initial_wait_s)
+    st: dict = {"ok": False}
+    while True:
+        st = cli.get_status(timeout=5.0, check_breaker=False)
+        if st.get("uptime_ms") is not None:
+            cli.consec_fail = 0
+            return st
+        if time.monotonic() >= dl:
+            return st
+        time.sleep(min(2.0, max(0.05, dl - time.monotonic())))
 
 
 def run_wave_phase43(
@@ -209,11 +226,11 @@ def run_wave_phase43(
         cli.open_target(f"zizhancompat://camera/lens?tag={tag}")
         cam_ops += 1
         if dwell_s > 0:
-            time.sleep(max(0.5, dwell_s))
+            time.sleep(max(1.0, dwell_s))
         cli.open_target("zizhancompat://camera/sweep")
         cam_ops += 1
         if dwell_s > 0:
-            time.sleep(max(0.5, dwell_s * 3.0))
+            time.sleep(max(10.0, dwell_s * 6.5))
         cli.open_target("zizhancompat://camera/stop")
         if dwell_s > 0:
             time.sleep(max(0.5, dwell_s * 0.5))
@@ -313,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sleep-rounds", type=int, default=5)
     ap.add_argument("--sleep-s", type=float, default=12.0)
     ap.add_argument("--dwell-s", type=float, default=1.5)
+    ap.add_argument("--initial-wait-s", type=float, default=30.0)
     ap.add_argument("--reboot-android", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -339,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
     host = args.host or zctl.discover_host(src, require_live=True)
     token = load_token(src, args.token_file)
     cli = Phase43Client(host, args.port, token)
+    if args.initial_wait_s > 0:
+        wait_debugd_ready(cli, initial_wait_s=args.initial_wait_s)
     out_dir.mkdir(parents=True, exist_ok=True)
     rep = run_wave_phase43(
         cli,

@@ -149,6 +149,36 @@ class VrrClient:
         return len(blob)
 
 
+def wait_debugd_ready(cli: VrrClient, initial_wait_s: float = 30.0) -> dict:
+    """Poll /api/status up to initial_wait_s after boot before arming the 3x circuit breaker."""
+    dl = time.monotonic() + max(0.0, initial_wait_s)
+    st: dict = {"ok": False}
+    while True:
+        st = cli.get_status(timeout=5.0, check_breaker=False)
+        if st.get("uptime_ms") is not None:
+            cli.consec_fail = 0
+            return st
+        if time.monotonic() >= dl:
+            return st
+        time.sleep(min(2.0, max(0.05, dl - time.monotonic())))
+
+
+def ensure_unlocked(cli: VrrClient, settle_s: float = 1.5) -> dict:
+    """Wake display if off and always dismiss SpringBoard lock screen via unlock + swipe."""
+    st = cli.get_status()
+    if st.get("display_power") == 0:
+        cli.open_target("wake")
+        if settle_s > 0:
+            time.sleep(min(1.5, settle_s))
+    cli.open_target("unlock")
+    if settle_s > 0:
+        time.sleep(min(1.0, settle_s))
+    cli.swipe(1080, 1850, 1080, 400, ms=220, steps=12)
+    if settle_s > 0:
+        time.sleep(min(1.0, settle_s))
+    return cli.get_status()
+
+
 def run_wave_vrr10(
     cli: VrrClient,
     out_dir: Path,
@@ -164,12 +194,7 @@ def run_wave_vrr10(
     shots_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     cli.req("POST", "/api/keepalive?seconds=1800")
-    st0 = cli.get_status()
-    if st0.get("display_power") == 0:
-        cli.open_target("wake")
-        if idle_dwell_s > 0:
-            time.sleep(min(1.5, idle_dwell_s))
-        cli.open_target("unlock")
+    ensure_unlocked(cli, settle_s=min(1.5, idle_dwell_s))
     series: list[dict[str, object]] = []
     abort_reason = ""
 
@@ -212,7 +237,7 @@ def run_wave_vrr10(
                 abort_reason = f"sleep_reconnect_lost_round_{r}"
                 break
             cli.consec_fail = 0
-            cli.open_target("unlock")
+            ensure_unlocked(cli, settle_s=min(1.0, idle_dwell_s))
         series.append({
             "round": r,
             "app": app,
@@ -267,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--active-swipes", type=int, default=4)
     ap.add_argument("--sleep-every", type=int, default=5)
     ap.add_argument("--sleep-s", type=float, default=10.0)
+    ap.add_argument("--initial-wait-s", type=float, default=30.0)
     ap.add_argument("--reboot-android", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -287,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
     host = args.host or zctl.discover_host(src, require_live=True)
     token = load_token(src, args.token_file)
     cli = VrrClient(host, args.port, token)
+    if args.initial_wait_s > 0:
+        wait_debugd_ready(cli, initial_wait_s=args.initial_wait_s)
     out_dir.mkdir(parents=True, exist_ok=True)
     rep = run_wave_vrr10(
         cli,

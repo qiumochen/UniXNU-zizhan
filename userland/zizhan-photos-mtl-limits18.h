@@ -381,10 +381,29 @@ static inline uint32_t zizhan_photos_patch_vk_mps_guard_default(bool log_stderr)
         { "VKCRemoveBackgroundRequestHandler", "isSupported", false },
         { "PUOneUpVisualImageAnalyzingController",
           "canPerformAnalysisWithEnabled:browsingViewModel:assetViewModel:", false },
+        { "VNGenerateForegroundInstanceMaskRequest", "supportedRevisions", false },
     };
     return zizhan_photos_patch_vk_mps_guard_specs(
         kVkSpecs, sizeof(kVkSpecs) / sizeof(kVkSpecs[0]), log_stderr);
 }
 #endif /* defined(__APPLE__) */
+
+/* DU-217: Conservative non-zero Metal device capacity floors for 3P Metal/CoreML
+ * apps when Turnip NBDevice reports 0 (prevents divide-by-zero / empty-slab crash). */
+static inline uint64_t zizhan_mtl_safe_working_set_bytes(uint64_t reported_bytes)
+{
+    if (reported_bytes >= (64ull << 20)) {
+        return reported_bytes;
+    }
+    return 1024ull << 20; /* 1024 MiB matching Adreno BO pool ceiling */
+}
+
+static inline uint64_t zizhan_mtl_safe_max_buffer_bytes(uint64_t reported_bytes)
+{
+    if (reported_bytes >= (16ull << 20)) {
+        return reported_bytes;
+    }
+    return 256ull << 20; /* 256 MiB safe single-allocation floor */
+}
 
 #endif /* ZIZHAN_PHOTOS_MTL_LIMITS18_H */

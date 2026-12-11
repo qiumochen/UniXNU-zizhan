@@ -327,6 +327,13 @@ int main(void)
     test_objc_runtime_vk_mps_guard();
 #endif
     test_readonly_page_partial_and_pool_fuzz();
-    puts("PASS photos-mtl-limits: _MTLDevice & NativeBridgeMetalDevice limits + RO-page/pool fuzz + VisionKit/MPS guard");
+    /* DU-217: Non-zero Metal working-set / max-buffer capacity floors */
+    assert(zizhan_mtl_safe_working_set_bytes(0ull) == (1024ull << 20));
+    assert(zizhan_mtl_safe_working_set_bytes(32ull << 20) == (1024ull << 20));
+    assert(zizhan_mtl_safe_working_set_bytes(4096ull << 20) == (4096ull << 20));
+    assert(zizhan_mtl_safe_max_buffer_bytes(0ull) == (256ull << 20));
+    assert(zizhan_mtl_safe_max_buffer_bytes(4ull << 20) == (256ull << 20));
+    assert(zizhan_mtl_safe_max_buffer_bytes(512ull << 20) == (512ull << 20));
+    puts("PASS photos-mtl-limits: _MTLDevice & NativeBridgeMetalDevice limits + RO-page/pool fuzz + VisionKit/MPS & CoreML/Metal capacity guard");
     return 0;
 }

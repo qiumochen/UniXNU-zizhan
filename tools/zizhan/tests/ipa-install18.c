@@ -493,6 +493,51 @@ static void test_fat64_and_multi_plugin_der_xml_fuzz(void) {
     }
 }
 
+static void test_du218_plist_utf8_and_symlink_fuzz(void) {
+    /* 1. Binary bplist00 vs XML vs truncated/corrupt Info.plist detection */
+    uint8_t bplist[48];
+    memset(bplist, 0, sizeof(bplist));
+    memcpy(bplist, "bplist00", 8u);
+    bplist[sizeof(bplist) - 32u + 6u] = 2u; /* offset_int_size */
+    bplist[sizeof(bplist) - 32u + 7u] = 1u; /* object_ref_size */
+    assert(zizhan_ipa_plist_detect_format(bplist, sizeof(bplist)) == 2);
+    assert(zizhan_ipa_plist_detect_format(bplist, 20u) == 0); /* truncated */
+    bplist[sizeof(bplist) - 32u + 6u] = 3u; /* invalid trailer size */
+    assert(zizhan_ipa_plist_detect_format(bplist, sizeof(bplist)) == 0);
+
+    const char *xml1 = "<?xml version=\"1.0\"?><plist version=\"1.0\"></plist>";
+    const char *xml2 = "\xef\xbb\xbf  \n<plist version=\"1.0\"></plist>";
+    assert(zizhan_ipa_plist_detect_format((const uint8_t *)xml1, strlen(xml1)) == 1);
+    assert(zizhan_ipa_plist_detect_format((const uint8_t *)xml2, strlen(xml2)) == 1);
+    assert(zizhan_ipa_plist_detect_format((const uint8_t *)"not a plist", 11u) == 0);
+    assert(zizhan_ipa_plist_detect_format(NULL, 100u) == 0);
+
+    /* 2. UTF-8 Chinese / Emoji CFBundleDisplayName sanitization + rune-safe truncation */
+    char clean[64];
+    const char *cn = "微信\n/测试\tApp🚀\\evil";
+    size_t n = zizhan_ipa_display_name_sanitize(cn, clean, sizeof(clean));
+    assert(n > 0u && strchr(clean, '\n') == NULL && strchr(clean, '/') == NULL && strchr(clean, '\\') == NULL);
+    assert(strstr(clean, "微信") != NULL && strstr(clean, "测试") != NULL && strstr(clean, "App") != NULL);
+
+    /* Tight buffer cap=8 must not split a 3-byte Chinese UTF-8 char ("微信测试" = 12 bytes) */
+    char tight[8];
+    size_t tn = zizhan_ipa_display_name_sanitize("微信测试", tight, sizeof(tight));
+    assert(tn == 6u && strcmp(tight, "微信") == 0);
+    /* Invalid lone continuation bytes skipped cleanly */
+    const char bad_utf8[] = {'A', (char)0x80, (char)0xff, 'B', '\0'};
+    assert(zizhan_ipa_display_name_sanitize(bad_utf8, clean, sizeof(clean)) == 2u && strcmp(clean, "AB") == 0);
+
+    /* 3. Nested .framework / .appex symlink escape rejection */
+    assert(zizhan_ipa_nested_symlink_safe("Frameworks/Foo.framework/Foo", "Versions/A/Foo") == 1);
+    assert(zizhan_ipa_nested_symlink_safe("PlugIns/Widget.appex/Frameworks/Lib.dylib", "../../Frameworks/Lib.dylib") == 1);
+    assert(zizhan_ipa_nested_symlink_safe("Frameworks/Foo.framework/Foo", "../../../etc/passwd") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("PlugIns/Widget.appex/Link", "/private/var/mobile/x") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("../escape/Foo", "Bar") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("Info.plist", "../outside") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("", "ok") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("Frameworks/A", "") == 0);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -503,6 +548,7 @@ int main(void) {
     test_zip_relpath_and_upload_sanitizers();
     test_http8088_content_length_and_part_guards();
     test_fat64_and_multi_plugin_der_xml_fuzz();
+    test_du218_plist_utf8_and_symlink_fuzz();
     puts("PASS ipa-install18");
     return 0;
 }

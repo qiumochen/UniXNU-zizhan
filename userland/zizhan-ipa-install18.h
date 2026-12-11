@@ -1055,6 +1055,145 @@ static inline const char *zizhan_ipa_http_err_code(int http_status) {
     }
 }
 
+/* DU-218: Detect binary (bplist00) vs XML Info.plist safely without out-of-bounds reads.
+ * Returns: 0 = invalid/truncated, 1 = XML plist, 2 = binary bplist00. */
+static inline int zizhan_ipa_plist_detect_format(const uint8_t *buf, size_t len) {
+    if (!buf || len < 8u) {
+        return 0;
+    }
+    if (len >= 40u && memcmp(buf, "bplist00", 8u) == 0) {
+        /* Binary plist trailer is 32 bytes; offset_int_size (trailer[6]) & object_ref_size (trailer[7]) must be 1..8. */
+        const uint8_t *tr = buf + (len - 32u);
+        const uint8_t off_sz = tr[6];
+        const uint8_t ref_sz = tr[7];
+        if ((off_sz == 1u || off_sz == 2u || off_sz == 4u || off_sz == 8u) &&
+            (ref_sz == 1u || ref_sz == 2u || ref_sz == 4u || ref_sz == 8u)) {
+            return 2;
+        }
+        return 0;
+    }
+    size_t i = 0u;
+    if (len >= 3u && buf[0] == 0xefu && buf[1] == 0xbbu && buf[2] == 0xbfu) {
+        i = 3u; /* UTF-8 BOM */
+    }
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+        ++i;
+    }
+    if (i + 5u <= len && memcmp(buf + i, "<?xml", 5u) == 0) {
+        return 1;
+    }
+    if (i + 6u <= len && memcmp(buf + i, "<plist", 6u) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/* DU-218: Sanitize UTF-8 CFBundleDisplayName (preserving valid multi-byte CJK/Emoji while
+ * stripping control chars & path separators, and never splitting a UTF-8 sequence on truncation). */
+static inline size_t zizhan_ipa_display_name_sanitize(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0u) {
+        return 0u;
+    }
+    out[0] = '\0';
+    if (!raw) {
+        return 0u;
+    }
+    size_t w = 0u;
+    const unsigned char *s = (const unsigned char *)raw;
+    while (*s != '\0' && w + 1u < cap) {
+        const unsigned char c = *s;
+        if (c < 0x80u) {
+            if (c >= 0x20u && c != 0x7fu && c != '/' && c != '\\') {
+                out[w++] = (char)c;
+            }
+            ++s;
+            continue;
+        }
+        size_t seq = 0u;
+        if ((c & 0xe0u) == 0xc0u) {
+            seq = 2u;
+        } else if ((c & 0xf0u) == 0xe0u) {
+            seq = 3u;
+        } else if ((c & 0xf8u) == 0xf0u) {
+            seq = 4u;
+        } else {
+            ++s;
+            continue;
+        }
+        int valid = 1;
+        for (size_t k = 1u; k < seq; ++k) {
+            if ((s[k] & 0xc0u) != 0x80u) {
+                valid = 0;
+                break;
+            }
+        }
+        if (!valid) {
+            ++s;
+            continue;
+        }
+        if (w + seq >= cap) {
+            break; /* Do not bisect a multi-byte UTF-8 rune */
+        }
+        for (size_t k = 0u; k < seq; ++k) {
+            out[w++] = (char)s[k];
+        }
+        s += seq;
+    }
+    out[w] = '\0';
+    return w;
+}
+
+/* DU-218: Verify nested .appex/.framework symlink target never escapes the extracted .app root.
+ * bundle_rel_path is relative to .app root (e.g. "Frameworks/Foo.framework/Foo");
+ * link_target is the symlink value (e.g. "Versions/A/Foo" or "../Other.framework/Other"). */
+static inline int zizhan_ipa_nested_symlink_safe(const char *bundle_rel_path, const char *link_target) {
+    if (!bundle_rel_path || !link_target || bundle_rel_path[0] == '\0' || link_target[0] == '\0') {
+        return 0;
+    }
+    if (bundle_rel_path[0] == '/' || link_target[0] == '/' || strstr(bundle_rel_path, "..") != NULL) {
+        return 0;
+    }
+    /* Compute directory depth of bundle_rel_path (number of parent dirs inside .app). */
+    int depth = 0;
+    const char *p = bundle_rel_path;
+    while (*p != '\0') {
+        if (*p == '/') {
+            ++depth;
+        }
+        ++p;
+    }
+    /* Walk link_target segments and ensure depth never drops below 0 (bundle root). */
+    const char *t = link_target;
+    while (*t != '\0') {
+        while (*t == '/') {
+            ++t;
+        }
+        if (*t == '\0') {
+            break;
+        }
+        const char *seg = t;
+        while (*t != '\0' && *t != '/') {
+            if ((unsigned char)*t < 0x20u || *t == '\\') {
+                return 0;
+            }
+            ++t;
+        }
+        const size_t slen = (size_t)(t - seg);
+        if (slen == 1u && seg[0] == '.') {
+            continue;
+        }
+        if (slen == 2u && seg[0] == '.' && seg[1] == '.') {
+            --depth;
+            if (depth < 0) {
+                return 0;
+            }
+        } else {
+            ++depth;
+        }
+    }
+    return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

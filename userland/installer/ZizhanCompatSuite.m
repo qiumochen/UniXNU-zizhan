@@ -23,6 +23,8 @@
 #import <WebKit/WebKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#include <dlfcn.h>
+#include <objc/message.h>
 #import <CoreLocation/CoreLocation.h>
 #import <CoreMotion/CoreMotion.h>
 #import <CoreMedia/CoreMedia.h>
@@ -1604,6 +1606,94 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             }
             fprintf(stderr, "ZIZHAN_COMPAT_MEMPRESS: ok=%d req_mb=%d alloc_mb=%d touched_pages=%zu released=1\n",
                     (int)(alloced > 0), mb, alloced * 16, touched);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"bleprobe"]) {
+        /* DU-219: Read-only CoreBluetooth framework/CBCentralManager state probe (dlopen-safe). */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            void *cb = dlopen("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth", RTLD_LAZY);
+            Class cmCls = NSClassFromString(@"CBCentralManager");
+            NSInteger auth = -1;
+            if (cmCls && [cmCls respondsToSelector:NSSelectorFromString(@"authorization")]) {
+                auth = ((NSInteger (*)(id, SEL))objc_msgSend)(cmCls, NSSelectorFromString(@"authorization"));
+            }
+            BOOL ok = (cb != NULL && cmCls != Nil);
+            fprintf(stderr, "ZIZHAN_COMPAT_BLEPROBE: ok=%d fw_loaded=%d cls=%d auth=%ld\n",
+                    (int)ok, (int)(cb != NULL), (int)(cmCls != Nil), (long)auth);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"cjkfont"]) {
+        /* DU-219: CJK (ZH/JP/KR) + Emoji complex layout & bitmap non-zero pixel rasterization probe. */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *sample = @"混合排版测试・日本語テスト・한국어・🚀📱🔥 0123456789";
+            UIFont *font = [UIFont systemFontOfSize:22.0];
+            NSDictionary *attrs = @{NSFontAttributeName: font, NSForegroundColorAttributeName: [UIColor blackColor]};
+            CGSize sz = [sample sizeWithAttributes:attrs];
+            int nonZeroPx = 0;
+            if (sz.width > 16.0 && sz.height > 10.0) {
+                UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+                fmt.scale = 1.0;
+                fmt.opaque = YES;
+                UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(256, 64) format:fmt];
+                UIImage *img = [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+                    [[UIColor whiteColor] setFill];
+                    [ctx fillRect:CGRectMake(0, 0, 256, 64)];
+                    [sample drawInRect:CGRectMake(4, 16, 248, 40) withAttributes:attrs];
+                }];
+                CGImageRef cg = img.CGImage;
+                if (cg) {
+                    CFDataRef raw = CGDataProviderCopyData(CGImageGetDataProvider(cg));
+                    if (raw) {
+                        const uint8_t *bytes = CFDataGetBytePtr(raw);
+                        CFIndex blen = CFDataGetLength(raw);
+                        for (CFIndex i = 0; i + 3 < blen; i += 4) {
+                            if (bytes[i] < 240u || bytes[i + 1] < 240u || bytes[i + 2] < 240u) {
+                                ++nonZeroPx;
+                            }
+                        }
+                        CFRelease(raw);
+                    }
+                }
+            }
+            BOOL ok = (sz.width > 120.0 && nonZeroPx > 100);
+            fprintf(stderr, "ZIZHAN_COMPAT_CJKFONT: ok=%d w=%.1f h=%.1f ink_px=%d\n",
+                    (int)ok, sz.width, sz.height, nonZeroPx);
+            fflush(stderr);
+        });
+        return;
+    }
+    if ([host isEqualToString:@"docuhash"]) {
+        /* DU-219: 4 MiB deterministic payload write/readback CC_SHA256 + UIDocumentPickerViewController readiness. */
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+            [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *fpath = [docs stringByAppendingPathComponent:@"du219-4m-hash.bin"];
+            const NSUInteger sz = 4u * 1024u * 1024u;
+            NSMutableData *data = [NSMutableData dataWithLength:sz];
+            uint8_t *p = (uint8_t *)data.mutableBytes;
+            for (NSUInteger i = 0; i < sz; ++i) {
+                p[i] = (uint8_t)((i * 73u + 19u) & 0xffu);
+            }
+            unsigned char d1[CC_SHA256_DIGEST_LENGTH], d2[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256(data.bytes, (CC_LONG)data.length, d1);
+            BOOL wrOk = [data writeToFile:fpath atomically:YES];
+            NSData *rb = wrOk ? [NSData dataWithContentsOfFile:fpath] : nil;
+            BOOL shaOk = NO;
+            if (rb && rb.length == sz) {
+                CC_SHA256(rb.bytes, (CC_LONG)rb.length, d2);
+                shaOk = (memcmp(d1, d2, CC_SHA256_DIGEST_LENGTH) == 0);
+            }
+            [[NSFileManager defaultManager] removeItemAtPath:fpath error:nil];
+            __block BOOL pickerClsOk = NO;
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                pickerClsOk = (NSClassFromString(@"UIDocumentPickerViewController") != Nil);
+            });
+            fprintf(stderr, "ZIZHAN_COMPAT_DOCUHASH: ok=%d bytes=%lu wr=%d sha_ok=%d picker_cls=%d\n",
+                    (int)(wrOk && shaOk && pickerClsOk), (unsigned long)sz, (int)wrOk, (int)shaOk, (int)pickerClsOk);
             fflush(stderr);
         });
         return;

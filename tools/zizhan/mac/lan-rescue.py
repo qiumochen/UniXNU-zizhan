@@ -410,11 +410,37 @@ def audit_rollback(
     return report
 
 
+def probe_wired_adb_devices(adb_bin: str | None = None, timeout: float = 4.0) -> list[str] | None:
+    """DU-538: Return connected wired USB ADB serials (excluding TCP host:port and emulators),
+    or None if adb is unavailable/timed out."""
+    import shutil
+
+    exe = adb_bin or os.environ.get("ADB_BIN") or shutil.which("adb")
+    if not exe:
+        return None
+    try:
+        res = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    serials: list[str] = []
+    for line in res.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            ser = parts[0]
+            if ":" in ser or ser.startswith("emulator-"):
+                continue
+            serials.append(ser)
+    return serials
+
+
 def assess_usb_cooldown(
     src_root: Path,
     now_ts: float | None = None,
     min_cooldown_s: float = 1800.0,
     android_uptime_s: float | None = None,
+    wired_adb_present: bool | None = None,
 ) -> dict[str, Any]:
     """DU-364/DU-365/DU-431: Read-only USB-A fastboot cooldown advisor based on recent heavy ADB OS-trial
     readbacks, clean Android reboot markers, and usb-attach logs.
@@ -487,13 +513,24 @@ def assess_usb_cooldown(
             reasons.append(f"recent_no_fastboot_abl_return({last_usb_age_s}s<{int(abl_window_s)}s)")
     if same_boot_heavy_adb:
         reasons.append("heavy_adb_in_same_android_boot(reboot_android_then_cooldown)")
+    if wired_adb_present is False:
+        reasons.append("wired_usb_adb_absent(do_not_blindly_reboot_bootloader)")
 
-    safe = (wait_s <= 0.0) and (not same_boot_heavy_adb)
+    safe = (wait_s <= 0.0) and (not same_boot_heavy_adb) and (wired_adb_present is not False)
+    if wired_adb_present is False:
+        action = "check_wired_usb_or_replug"
+    elif same_boot_heavy_adb:
+        action = "reboot_android_and_cooldown"
+    elif wait_s > 0.0:
+        action = "wait"
+    else:
+        action = "ready"
     return {
         "safe_for_fastboot_without_replug": safe,
         "recommended_wait_s": wait_s,
-        "recommended_action": "reboot_android_and_cooldown" if same_boot_heavy_adb else ("wait" if wait_s > 0.0 else "ready"),
+        "recommended_action": action,
         "same_boot_heavy_adb": same_boot_heavy_adb,
+        "wired_adb_present": wired_adb_present,
         "min_heavy_adb_cooldown_s": min_cooldown_s,
         "last_heavy_adb_file": last_adb_path,
         "last_heavy_adb_age_s": last_adb_age_s,
@@ -504,8 +541,13 @@ def assess_usb_cooldown(
     }
 
 
-def preflight_host(src_root: Path, min_free_gib: float = 10.0, android_uptime_s: float | None = None) -> dict[str, Any]:
-    """DU-287/DU-364/DU-431: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, USB cooldown)."""
+def preflight_host(
+    src_root: Path,
+    min_free_gib: float = 10.0,
+    android_uptime_s: float | None = None,
+    check_wired_adb: bool = False,
+) -> dict[str, Any]:
+    """DU-287/DU-364/DU-431/DU-538: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, USB cooldown)."""
     import shutil
 
     diag = offline_diagnose(src_root)
@@ -518,6 +560,12 @@ def preflight_host(src_root: Path, min_free_gib: float = 10.0, android_uptime_s:
         "adb": bool(shutil.which("adb")),
         "fastboot": bool(shutil.which("fastboot")),
     }
+    wired_serials: list[str] | None = None
+    wired_present: bool | None = None
+    if check_wired_adb:
+        wired_serials = probe_wired_adb_devices()
+        if wired_serials is not None:
+            wired_present = len(wired_serials) > 0
     return {
         "schema": "zizhan-host-preflight-v1",
         "ok": bool(diag["ok"] and disk_ok and tools_found["python3"]),
@@ -525,9 +573,12 @@ def preflight_host(src_root: Path, min_free_gib: float = 10.0, android_uptime_s:
         "min_free_gib": min_free_gib,
         "disk_ok": disk_ok,
         "tools": tools_found,
+        "wired_adb": {"checked": check_wired_adb, "present": wired_present, "count": len(wired_serials) if wired_serials is not None else None},
         "host_anchors": diag["host_anchors"],
         "handoff_consistency": diag["handoff_consistency"],
-        "usb_cooldown": assess_usb_cooldown(src_root, android_uptime_s=android_uptime_s),
+        "usb_cooldown": assess_usb_cooldown(
+            src_root, android_uptime_s=android_uptime_s, wired_adb_present=wired_present
+        ),
     }
 
 
@@ -542,11 +593,12 @@ def main() -> int:
     ap.add_argument("--token-file", type=Path, default=default_token_file())
     ap.add_argument("--check-device", action="store_true", help="Also verify Android dual roots + LAN rescue daemon")
     ap.add_argument("--android-uptime", type=float, default=None, help="Optional Android uptime_s for same-boot heavy-ADB detection")
+    ap.add_argument("--check-wired-adb", action="store_true", help="With preflight-host, probe local wired USB ADB devices (DU-538)")
     args = ap.parse_args()
 
     if args.action == "preflight-host":
         src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
-        rep = preflight_host(src_root, android_uptime_s=args.android_uptime)
+        rep = preflight_host(src_root, android_uptime_s=args.android_uptime, check_wired_adb=args.check_wired_adb)
         print(json.dumps(rep, ensure_ascii=False))
         return 0 if rep["ok"] else 1
 

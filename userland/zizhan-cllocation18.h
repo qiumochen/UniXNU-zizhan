@@ -70,10 +70,13 @@ static inline int zizhan_gnss_unpack(uint64_t sv, uint64_t latlon, uint64_t acca
     out->lat_e7 = (int32_t)(uint32_t)(latlon >> 32);
     out->lon_e7 = (int32_t)(uint32_t)(latlon & 0xffffffffull);
     out->hor_unc_dm = (int32_t)(uint32_t)(accalt >> 32);
+    if (out->hor_unc_dm < 0) {
+        out->hor_unc_dm = 0;
+    }
     out->alt_dm = (int32_t)(uint32_t)(accalt & 0xffffffffull);
     out->speed_cms = (int32_t)((vel >> 32) & 0xffffu);
     const uint32_t hdg = (uint32_t)((vel >> 16) & 0xffffu);
-    out->heading_ddeg = hdg > 0u ? (int32_t)(hdg - 1u) : -1;
+    out->heading_ddeg = (hdg > 0u && hdg <= 3601u) ? (int32_t)(hdg - 1u) : -1;
     out->sv_used = (uint8_t)(vel & 0xffu);
     if (out->fix_status == 0u) return 0;
     if (out->lat_e7 < -900000000 || out->lat_e7 > 900000000) return 0;

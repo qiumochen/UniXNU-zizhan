@@ -209,6 +209,19 @@ class OsTrialIdempotencyTests(unittest.TestCase):
             self.assertTrue(str(called[0][1]).endswith("tools/zizhan/mac/lan-rescue.py"))
             self.assertEqual(called[0][2], "reboot")
 
+            # DU-537: wait_fresh=True invokes wait-android.py --timeout 120 --max-uptime 60
+            wait_f = td_p / "wait-args.txt"
+            wait_stub = td_p / "stub-wait-android.py"
+            wait_stub.write_text(
+                f"import sys\nopen({str(wait_f)!r}, 'w').write(' '.join(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                mod.reboot_android_for_clean_usb_cooldown(stub, wait_android_script=wait_stub, wait_fresh=True),
+                0,
+            )
+            self.assertEqual(wait_f.read_text(encoding="utf-8"), "--timeout 120 --max-uptime 60")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,22 @@ int main(void) {
     /* Null output pointers must not crash */
     zizhan_gyro_mag_convert_vec3(100, 200, 300, 1, NULL, NULL, NULL);
 
-    printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry + DU-501 INT32 extremes OK)\n");
+    /* DU-531: Opt-in typed compass event selector (zizhan_hid_gyro_mag=2 / zizhan_compass_type=2) */
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=2") == 1);
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_slpi=4 zizhan_hid_gyro_mag=2 pong_vrr=1") == 1);
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=20") == 0);
+    assert(zizhan_hid_compass_typed_enabled(NULL) == 0);
+    assert(zizhan_hid_compass_typed_enabled("") == 0);
+    assert(zizhan_hid_compass_typed_enabled("zizhan_hid_gyro_mag=1") == 0);
+    assert(zizhan_hid_compass_typed_enabled("zizhan_compass_type=1") == 0);
+    assert(zizhan_hid_compass_typed_enabled("zizhan_compass_type=20") == 0);
+    assert(zizhan_hid_compass_typed_enabled("xzizhan_compass_type=2") == 0);
+    assert(zizhan_hid_compass_typed_enabled("zizhan_hid_gyro_mag=2") == 1);
+    assert(zizhan_hid_compass_typed_enabled("zizhan_hid_gyro_mag=1 zizhan_compass_type=2") == 1);
+    assert(zizhan_hid_compass_typed_enabled("a=1\tzizhan_compass_type=2\tb=3") == 1);
+    assert(ZIZHAN_HID_COMPASS_TYPE_CALIBRATED == 2u);
+    assert(ZIZHAN_HID_COMPASS_SUBTYPE_DEFAULT == 1u);
+
+    printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry + DU-501 extremes + DU-531 typed compass OK)\n");
     return 0;
 }

@@ -29,6 +29,14 @@ int main(void) {
     assert(zizhan_gnss_unpack(sv, zizhan_gnss_pack_latlon(0, 0), aa, vl, &snap) == 0);
     assert(zizhan_gnss_unpack(sv, zizhan_gnss_pack_latlon(950000000, 1200000000), aa, vl, &snap) == 0);
 
+    /* 4. DU-539: Corrupted heading > 3600 (hdg > 3601) maps safely to -1 and negative hor_unc_dm clamps to 0. */
+    uint64_t bad_vel = ((uint64_t)500u << 32) | ((uint64_t)4000u << 16) | 5u;
+    uint64_t bad_aa = zizhan_gnss_pack_accalt(-25, 100);
+    assert(zizhan_gnss_unpack(sv, ll, bad_aa, bad_vel, &snap) == 1);
+    assert(snap.heading_ddeg == -1);
+    assert(snap.hor_unc_dm == 0 && snap.alt_dm == 100);
+    assert(zizhan_gnss_unpack(sv, ll, aa, vl, NULL) == 0);
+
     printf("PASS cllocation18\n");
     return 0;
 }

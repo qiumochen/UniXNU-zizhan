@@ -202,17 +202,29 @@ def activate(name):
     log(f"run-daily-10.sh: NIGHT_OS_TRIAL={name} (was {env.get('NIGHT_OS_TRIAL')}), UI {ui[:12]}")
 
 
-def reboot_android_for_clean_usb_cooldown(lan_rescue_script=None):
-    """DU-438: Trigger a clean Android reboot via lan-rescue.py after heavy ADB OS-trial writes
+def reboot_android_for_clean_usb_cooldown(lan_rescue_script=None, wait_android_script=None, wait_fresh=False):
+    """DU-438/DU-537: Trigger a clean Android reboot via lan-rescue.py after heavy ADB OS-trial writes
     so the next >=40m quiet cooldown runs in a zero-heavy-ADB Android session (writes
-    work/.zizhan-last-android-reboot marker)."""
-    script = Path(lan_rescue_script) if lan_rescue_script else (Path(__file__).resolve().parent / "lan-rescue.py")
+    work/.zizhan-last-android-reboot marker). When wait_fresh=True, also wait via wait-android.py
+    --max-uptime 60 so callers never falsely match the pre-reboot Android session."""
+    here = Path(__file__).resolve().parent
+    script = Path(lan_rescue_script) if lan_rescue_script else (here / "lan-rescue.py")
     if not script.is_file():
         log(f"WARN: lan-rescue script missing ({script}); skipping post-install Android reboot")
         return 1
     log("triggering clean Android reboot via lan-rescue.py to clear same-boot heavy-ADB USB latch")
     res = subprocess.run([sys.executable, str(script), "reboot"], check=False)
-    return int(res.returncode)
+    rc = int(res.returncode)
+    if rc == 0 and wait_fresh:
+        wait_script = Path(wait_android_script) if wait_android_script else (here / "wait-android.py")
+        if wait_script.is_file():
+            log("waiting for fresh post-reboot Android session (--max-uptime 60)")
+            wres = subprocess.run(
+                [sys.executable, str(wait_script), "--timeout", "120", "--max-uptime", "60"],
+                check=False,
+            )
+            return int(wres.returncode)
+    return rc
 
 
 def main():
@@ -229,6 +241,11 @@ def main():
         "--reboot-android-after",
         action="store_true",
         help="After whole-OS readback PASS, cleanly reboot Android via lan-rescue.py to reset same-boot heavy-ADB USB state",
+    )
+    ap.add_argument(
+        "--wait-fresh-android",
+        action="store_true",
+        help="With --reboot-android-after, wait via wait-android.py --max-uptime 60 for the fresh post-reboot Android session",
     )
     a = ap.parse_args()
     try:
@@ -297,7 +314,7 @@ def main():
     if a.activate:
         activate(trial.name)
     if a.reboot_android_after:
-        reboot_android_for_clean_usb_cooldown()
+        reboot_android_for_clean_usb_cooldown(wait_fresh=a.wait_fresh_android)
 
 
 if __name__ == "__main__":

@@ -34,12 +34,24 @@ ATTACH_ARGS=(--enter)
 if [ -f "$RESCUE" ] && [ "${ZIZHAN_PRE_USB_RESET:-1}" != "0" ]; then
   ATTACH_ARGS+=(--pre-reset-dwc3)
 fi
+if [ "${ZIZHAN_REQUIRE_USB_ADB:-0}" = "1" ]; then
+  ATTACH_ARGS+=(--require-usb-adb)
+fi
+WAIT_ANDROID="$SCRIPT_DIR/wait-android.py"
 if ! python3 "$ATTACH" "${ATTACH_ARGS[@]}"; then
+  if [ "${ZIZHAN_BOOT_NO_RETRY:-0}" = "1" ]; then
+    echo "NO_FASTBOOT (ZIZHAN_BOOT_NO_RETRY=1; skipping LAN reboot retry)"
+    exit 2
+  fi
   # Tiered bounded recovery: if Android LAN rescue (:8090) is reachable, perform AT MOST ONE
   # clean Android reboot + single retry (with dwc3 LAN pre-reset) before failing closed.
   if [ -f "$RESCUE" ] && python3 "$RESCUE" status >/dev/null 2>&1; then
     if python3 "$RESCUE" reboot >/dev/null 2>&1; then
-      sleep 25
+      if [ -f "$WAIT_ANDROID" ]; then
+        python3 "$WAIT_ANDROID" --timeout 90 --max-uptime 60 >/dev/null 2>&1 || sleep 25
+      else
+        sleep 25
+      fi
       python3 "$ATTACH" "${ATTACH_ARGS[@]}" || { echo "NO_FASTBOOT (physical rear USB-A replug required)"; exit 2; }
     else
       echo "NO_FASTBOOT (LAN reboot failed; physical rear USB-A replug required)"

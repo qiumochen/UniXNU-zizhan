@@ -317,6 +317,40 @@ def main() -> None:
             assert mkdoc["usb_cooldown"]["same_boot_heavy_adb"] is False, mkdoc["usb_cooldown"]
             assert mkdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True, mkdoc["usb_cooldown"]
 
+            # DU-538: --check-wired-adb gates safe_for_fastboot_without_replug when wired USB ADB is absent
+            fake_adb = root / "fake-adb"
+            fake_adb.write_text("#!/bin/sh\necho 'List of devices attached'\necho '192.0.2.99:5555\tdevice'\n", encoding="utf-8")
+            fake_adb.chmod(0o755)
+            r_no_wired = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--check-wired-adb"],
+                env=dict(env, ADB_BIN=str(fake_adb)),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_no_wired.returncode == 0, r_no_wired.stdout + r_no_wired.stderr
+            nwdoc = json.loads(r_no_wired.stdout)
+            assert nwdoc["wired_adb"] == {"checked": True, "present": False, "count": 0}, nwdoc["wired_adb"]
+            assert nwdoc["usb_cooldown"]["wired_adb_present"] is False
+            assert nwdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False
+            assert nwdoc["usb_cooldown"]["recommended_action"] == "check_wired_usb_or_replug"
+            assert any("wired_usb_adb_absent" in x for x in nwdoc["usb_cooldown"]["reasons"])
+
+            fake_adb.write_text("#!/bin/sh\necho 'List of devices attached'\necho 'zizhan01\tdevice'\n", encoding="utf-8")
+            r_wired = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--check-wired-adb"],
+                env=dict(env, ADB_BIN=str(fake_adb)),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_wired.returncode == 0, r_wired.stdout + r_wired.stderr
+            wdoc = json.loads(r_wired.stdout)
+            assert wdoc["wired_adb"] == {"checked": True, "present": True, "count": 1}, wdoc["wired_adb"]
+            assert wdoc["usb_cooldown"]["wired_adb_present"] is True
+            assert wdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True
+            assert wdoc["usb_cooldown"]["recommended_action"] == "ready"
+
             # Tampered SHA-256 in CURRENT_HANDOFF.md must fail audit-rollback
             (root / "work/CURRENT_HANDOFF.md").write_text(
                 "- Active image: `out/video-8/pong-xnu-initial.img` SHA-256 `deadbeefcafe1234`\n",

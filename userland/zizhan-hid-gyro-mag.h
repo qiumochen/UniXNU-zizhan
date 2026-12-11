@@ -11,12 +11,18 @@
 #define ZIZHAN_HID_USAGE_COMPASS 0x08u /* kHIDUsage_AppleVendor_Compass */
 #define ZIZHAN_HID_USAGE_GYRO    0x09u /* kHIDUsage_AppleVendor_Gyro */
 
-static inline int zizhan_hid_gyro_mag_enabled(const char *bootargs)
+/* DU-531: Optional typed compass event constants for IOHIDEventCreateCompassEventWithType
+ * (type=2 calibrated/3D, subType=1 default). Enabled only when boot-args explicitly opt in
+ * via "zizhan_hid_gyro_mag=2" or "zizhan_compass_type=2", keeping the verified
+ * zizhan_hid_gyro_mag=1 baseline 100% unchanged. */
+#define ZIZHAN_HID_COMPASS_TYPE_CALIBRATED 2u
+#define ZIZHAN_HID_COMPASS_SUBTYPE_DEFAULT 1u
+
+static inline int zizhan_hid_bootarg_has_token(const char *bootargs, const char *needle)
 {
-    if (!bootargs) {
+    if (!bootargs || !needle || !needle[0]) {
         return 0;
     }
-    const char *needle = "zizhan_hid_gyro_mag=1";
     const size_t nlen = strlen(needle);
     const char *p = bootargs;
     while ((p = strstr(p, needle)) != NULL) {
@@ -29,6 +35,18 @@ static inline int zizhan_hid_gyro_mag_enabled(const char *bootargs)
         p += nlen;
     }
     return 0;
+}
+
+static inline int zizhan_hid_gyro_mag_enabled(const char *bootargs)
+{
+    return zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=1")
+        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=2");
+}
+
+static inline int zizhan_hid_compass_typed_enabled(const char *bootargs)
+{
+    return zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=2")
+        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_compass_type=2");
 }
 
 /* SLPI ZIZHAN_SENSOR_GYRO reports mrad/s in Android coordinates; iOS HID gyro expects deg/s

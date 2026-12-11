@@ -603,6 +603,32 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(ga["minisurf_zero_dim_rejected"], 2)
             self.assertFalse(any("0057" in w for w in doc["warnings"]))
 
+    def test_du547_hid_gyro_compass_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du547-") as td:
+            td_p = Path(td)
+            p = td_p / "gyromag.txt"
+            j = td_p / "gyromag.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "Zizhan sensors HID: accelerometer opened, orientation opened, ambient light opened, gyro opened, compass opened (typed2,1)",
+                        "Zizhan sensors HID: gyro -0.17 -0.46 0.06 dps",
+                        "Zizhan sensors HID: compass 77.73 29.89 -208.39 uT",
+                        "Zizhan sensors HID: gyro 0.11 -0.22 0.03 dps",
+                        "ZIZHAN_COMPAT_SENSORS: avail=1/1/1/1 acc=467 gyr=467 mag=0 dm=0",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            sv = doc["slpi_vrr"]
+            self.assertTrue(sv["hid_gyro_opened"])
+            self.assertTrue(sv["hid_compass_opened"])
+            self.assertEqual(sv["hid_gyro_samples"], 2)
+            self.assertEqual(sv["hid_compass_samples"], 1)
+            self.assertEqual(sv["coremotion_gyr_max"], 467)
+
 
 if __name__ == "__main__":
     unittest.main()

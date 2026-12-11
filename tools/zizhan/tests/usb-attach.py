@@ -323,7 +323,7 @@ def run_tiered_lan_recovery():
         res6 = subprocess.run(
             ["python3", str(local_script), "--enter", "--require-usb-adb",
              "--initial-wait", "1", "--timeout", "10", "--settle", "1", "--max-kicks", "1"],
-            env=dict(base_env, ADB_PRESENT="0"),
+            env=dict(base_env, ADB_PRESENT="0", ZIZHAN_LAN_USBRESET_WAIT_S="0.5"),
             capture_output=True, text=True, timeout=20,
         )
         assert res6.returncode == 2, res6.stdout + res6.stderr
@@ -360,6 +360,35 @@ def run_tiered_lan_recovery():
         )
         assert res_b.returncode == 0, res_b.stdout + res_b.stderr
         assert "USB-A cooldown warning: recent_heavy_adb" in res_b.stderr, res_b.stderr
+
+        # DU-537: ZIZHAN_REQUIRE_USB_ADB=1 forwards --require-usb-adb & ZIZHAN_BOOT_NO_RETRY=1 skips LAN reboot retry
+        attach_args_log = broot / "attach-args.txt"
+        (bdir / "usb-attach.py").write_text(
+            f"#!/usr/bin/env python3\nimport sys\nopen({str(attach_args_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nsys.exit(2)\n"
+        )
+        res_nr = subprocess.run(
+            ["bash", str(bdir / "boot.sh"), str(img)],
+            env=dict(os.environ, ZIZHAN_SRC=str(broot), ZIZHAN_REQUIRE_USB_ADB="1", ZIZHAN_BOOT_NO_RETRY="1"),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res_nr.returncode == 2, res_nr.stdout + res_nr.stderr
+        assert "ZIZHAN_BOOT_NO_RETRY=1" in res_nr.stdout, res_nr.stdout
+        recorded_args = attach_args_log.read_text().splitlines()
+        assert len(recorded_args) == 1 and "--require-usb-adb" in recorded_args[0], recorded_args
+
+        # DU-537: When retry IS enabled, boot.sh calls wait-android.py --timeout 90 --max-uptime 60 instead of blind sleep
+        wait_log = broot / "wait-args.txt"
+        (bdir / "lan-rescue.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        (bdir / "wait-android.py").write_text(
+            f"#!/usr/bin/env python3\nimport sys\nopen({str(wait_log)!r}, 'w').write(' '.join(sys.argv[1:]))\nsys.exit(0)\n"
+        )
+        res_r = subprocess.run(
+            ["bash", str(bdir / "boot.sh"), str(img)],
+            env=dict(os.environ, ZIZHAN_SRC=str(broot), ZIZHAN_SKIP_COOLDOWN_HINT="1"),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res_r.returncode == 2, res_r.stdout + res_r.stderr
+        assert wait_log.read_text() == "--timeout 90 --max-uptime 60", wait_log.read_text()
 
 
 def main():

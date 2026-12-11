@@ -1017,7 +1017,7 @@ def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
 
 
 def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
-    """Extract SLPI 7-sensor streaming status and PONG VRR switch counts (DU-321)."""
+    """Extract SLPI 7-sensor streaming status, VirtualHID gyro/compass telemetry, and PONG VRR switch counts (DU-321/DU-547)."""
     slpi_lines = re.findall(r"ZIZHAN_SLPI:\s+([^\r\n]+)", console_text)
     slpi_ready = any("RUNNING" in s or "READY" in s or "sensors=" in s for s in slpi_lines)
     slpi_errors = sum(1 for s in slpi_lines if "FAIL" in s or "ERR" in s or "TIMEOUT" in s)
@@ -1025,12 +1025,22 @@ def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
     vrr_errors = sum(
         1 for ln in vrr_switches if re.search(r"\bres=[1-9]|\bskips=[1-9]|fail|err", ln, re.I)
     )
+    hid_gyro_opened = bool(re.search(r"Zizhan sensors HID:[^\r\n]*\bgyro opened\b", console_text))
+    hid_compass_opened = bool(re.search(r"Zizhan sensors HID:[^\r\n]*\bcompass opened\b", console_text))
+    hid_gyro_samples = len(re.findall(r"Zizhan sensors HID:\s+gyro\s+-?\d", console_text))
+    hid_compass_samples = len(re.findall(r"Zizhan sensors HID:\s+compass\s+-?\d", console_text))
+    cm_gyr_counts = [int(m) for m in re.findall(r"\bgyr=(\d+)\b", console_text)]
     return {
         "slpi_lines": len(slpi_lines),
         "slpi_ready": slpi_ready,
         "slpi_errors": slpi_errors,
         "vrr_events": len(vrr_switches),
         "vrr_errors": vrr_errors,
+        "hid_gyro_opened": hid_gyro_opened,
+        "hid_compass_opened": hid_compass_opened,
+        "hid_gyro_samples": hid_gyro_samples,
+        "hid_compass_samples": hid_compass_samples,
+        "coremotion_gyr_max": max(cm_gyr_counts) if cm_gyr_counts else 0,
     }
 
 

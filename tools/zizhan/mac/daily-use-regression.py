@@ -180,6 +180,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": False,
     },
     {
+        "id": "wave-phase42-e3-photos-fold",
+        "title": "gpu-v24 (phase37-v24-silent) + fix-phase40-v68b-64g: Settings Notify Auth + E3 CJK Silent Banner (DU-660/DU-703), Photos Heart Favorite & Info (DU-145/DU-598/DU-704), 10x Rapid Fold/Unfold Stress (DU-177/DU-705)",
+        "items": ["DU-660", "DU-145", "DU-598", "DU-177", "DU-703", "DU-704", "DU-705"],
+        "estimated_min": 15,
+        "needs_special_image": False,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

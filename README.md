@@ -7,7 +7,7 @@
 本仓库从 Nothing Phone (2) 的 [UniXNU-pong](https://github.com/Chengdong-Yu/UniXNU-pong) 派生，保留了它的完整提交历史。两台手机都是 SM8475，所以 SoC 层、PongPlatform24 组件和大部分驱动直接沿用；zizhan 的改动在 pong `64ddf28` 之后的提交里。
 
 - 固件：[uefi-zizhan](https://github.com/qiumochen/uefi-zizhan)（uefi-pong 加 `Platforms/Xiaomi/zizhanPkg`）
-- 面向用户：[功能适配清单](docs/FEATURES.zh.md) · [主力机就绪度总览](docs/DAILY-USE-READINESS-SUMMARY.zh.md) · [65 款第三方 App 兼容矩阵](docs/APP-COMPAT-MATRIX.zh.md) · [侧载与排障指南](docs/SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)
+- 面向用户：[功能适配清单](docs/FEATURES.zh.md) · [主力机就绪度总览](docs/DAILY-USE-READINESS-SUMMARY.zh.md) · [100 款第三方 App 兼容矩阵](docs/APP-COMPAT-MATRIX.zh.md) · [侧载与排障指南](docs/SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md) · [核心兼容修复索引](docs/COMPAT-FIXES-INDEX.zh.md)
 - 当前台账：[当前进度与接续入口](docs/progress/STATUS.md) · [日用适配总台账](docs/progress/DAILY_USE_BACKLOG.md)
 - 结构化移植记录：[porting.toml](porting.toml)
 - 开发交接与 Mac 配置：[CLAUDE.md](CLAUDE.md)
@@ -21,10 +21,10 @@
 | --- | --- |
 | 启动 | `fastboot boot` 临时引导 UEFI → UniXNU 菜单（默认标题 `iPadOS 18 (zizhan)`）→ DarwinBoot24 → XNU，**默认不写任何分区**，每轮结束自动回 Android（6 s 冷启，连续 5 轮 100% 稳定）；`ci_boot_ufs.sh` 默认把板级附加参数装入 `/chosen zizhan-boot-args`，使内核命令行保持在 1020 字节以内；独立双启动候选镜像（`check-m3-standalone.py`）已完成离线与原厂备份校验，待在场 RAM 预演 |
 | CPU / 内存 | 8 核（4×A510、3×A710、1×X2）AMP 运行，频率上限对齐本机 2.02 / 2.75 / 3.00 GHz，UI 线程优先用 X2；关闭 DEVELOPMENT 调度与 UPL 调试热点（0045，SpringBoard 运行队列等待降低 32.7%）；支持 `U-04 Tier 1`（9,728 MiB）与 `Tier 2`（`zizhan_mem_tier=2`，10,207.94 MiB） |
-| 存储 / 应用生态 | 支持 Android `/data` 内非破坏性连续根镜像（原 `19.4 GiB` 保底镜像与扩展 **`64 GiB` 根卷 / `48 GiB` Data** 并存）；修复 APFS 挂根死锁（0006）、`minisandbox` 扩展令牌（0040）与 3P 容器 `PINNED_SOFT` IPC 策略（0055）；内置原生 **`IPA 安装器` v2**（`:8088` 流式直装 + 4K 重签 + XML/DER 双 entitlements + `cd_ident` 对齐）；**18/18 原生系统 App**（含 `Photos` / `Camera` / `Safari` / `Files`）全通；**65 款第三方 App 兼容矩阵**（36 款实机已装、31 款冷启与交互渲染 PASS，含 Bilibili / 小红书 / Kumone / SenPlayer / 微信 5/5 实机通测 + 29 款纯原生预检就绪） |
+| 存储 / 应用生态 | 支持 Android `/data` 内非破坏性连续根镜像（原 `19.4 GiB` 保底镜像与扩展 **`64 GiB` 根卷 / `48 GiB` Data** 并存）；修复 APFS 挂根死锁（0006）、`minisandbox` 扩展令牌（0040）、3P 容器 `PINNED_SOFT` IPC 策略（0055）与 Keychain 持久引用 / AppGroup 沙盒回退；内置原生 **`IPA 安装器` v2**（`:8088` 流式直装 + 4K 重签 + XML/DER 双 entitlements + 嵌套 `.framework` `cd_ident` 与宏清洗）；**18/18 原生系统 App**（含 `Photos` / `Camera` / `Safari` / `Files`）全通；**100 款第三方 App 兼容矩阵**（81 款实机已装、65 款冷启与交互目视渲染 PASS，含 Bilibili / 小红书 / Kumone / SenPlayer / 微信 5/5 实机通测 + 19 款纯原生修复/预检就绪） |
 | 显示 / 外屏 | 内屏 2160×1916、120 Hz DPU 零拷贝（128 MiB 面板池 6 零拷贝槽位）+ opt-in `pong_vrr=1`（`120 <-> 60 Hz`），真实 L18 DCS 背光与环境光自动调光，支持 `0°/90°/180°/270°` 四向零拷贝旋转；合盖切换外屏时钟与 `1:1` 满高外屏桌面、ST FTM5 触控及合盖/展开 10 轮零黑屏回归通过 |
 | 触摸 / 输入 | 内屏 ST FTS（GPIO 模拟 SPI）点按、滑动、多点手势正常；`iPad7,12` 身份下原生中英文（拼音）/日文/Emoji 与长文本剪贴板可用；熄屏自动停扫内屏触控并放宽按键轮询（0042）；实体音量键支持单步防连跳节流（0044） |
-| GPU / 视频硬解 | Adreno 730（Turnip + metal2vulkan），1024 MiB BO 池 + 26 槽位进程隔离（WebKit GPU 512 MiB），ASTC 与第三方容器 `pong_metal_global=1` 默认开启；**VPU-05（SM8475 Iris2）1080p H.264/HEVC 零拷贝视频硬解**已实机跑通并验证 0 SMMU 错与自动低功耗下电 |
+| GPU / 视频硬解 | Adreno 730（Turnip + metal2vulkan），1024 MiB BO 池 + 26 槽位进程隔离（WebKit GPU 512 MiB、`Photos`/`Maps` `KindHeavy` 256 MiB 专槽），ASTC 与第三方容器 `pong_metal_global=1` 默认开启；补齐 `MTLDevice` `limits`/`architecture`/`recommendedMaxWorkingSetSize` 与 XNU `0057` `MiniIOSurface` 1D 线性缓冲宽度放宽；**VPU-05（SM8475 Iris2）1080p H.264/HEVC 零拷贝视频硬解**已实机跑通并验证 0 SMMU 错与自动低功耗下电 |
 | 电池 / 深睡 / 温控 | ADSP + PMIC GLINK 实时上报双电芯电压、健康度（SOH）、循环次数与瓦数；**平台级熄屏深睡 + PMRD 取消睡眠竞态修复（0053）**，**30 分钟纯息屏待机 10/10 轮 +20 ms 零漂移（掉压 1 mV）**，**30 分钟高强度混合日用压测 6/6 轮 0 挂起/0 崩溃**；默认双组 TSENS 逐级温控与北京时间（`Asia/Shanghai`） |
 | 音频 / 麦 / 触感 | 默认装载 CoreAudio `ZizhanAudio.driver` HAL（AudioReach + 双 CS35L41 `400 kHz` 突发加载 + `VoiceChat` 顶部 `0x40` 听筒路由 + WCD9385 主麦物理录音）与 PM8350B X 轴线性马达驱动；无人值守启动默认保持静音/静振（`zizhan_pulse_dry=1 zizhan_haptics_dry=1`），`ZIZHAN_USER_PRESENT=yes` 在场启动开启真实外放与线性马达（待集中终验） |
 | Wi-Fi | 默认随 GPU 一并开启。原生 Settings 选网、保存凭据自动入网、WPA2/DHCP/HTTPS（`18.39 Mbps` 吞吐）、双栈/WebSocket、飞行模式切换及跨 30 分钟拉流与平台深睡唤醒零断流通过 |

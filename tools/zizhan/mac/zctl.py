@@ -598,10 +598,18 @@ def format_waves_markdown_zh(rep: dict[str, object]) -> str:
 
 
 def _extract_wave_probes(klog_text: str) -> dict[str, object]:
-    """DU-445: Extract ZIZHAN_COMPAT_GFXPROBE JSON, Photos GPU slot size, and Camera video markers."""
+    """DU-445/DU-481: Extract ZIZHAN_COMPAT_GFXPROBE JSON, Photos GPU slot size, Camera video,
+    MIInstallerClient install counts, and short voluntary exit(0) processes (e.g. anti-tamper)."""
     gfxprobe: dict[str, object] | None = None
     photos_slots: list[dict[str, object]] = []
     cam_video_saved = 0
+    mi_ok: list[str] = []
+    mi_fail: list[str] = []
+    voluntary_exit0: list[dict[str, object]] = []
+    re_mi = re.compile(r"MIInstallerClient\s+bundle=(\S+)\s+ok=(\d)")
+    re_exit0 = re.compile(
+        r"UIKitApplication:([^\[\s]+)\[[^\]]+\][^\n]*exited due to exit\(0\),\s*ran for\s*(\d+)ms"
+    )
     for line in klog_text.splitlines():
         if "ZIZHAN_COMPAT_GFXPROBE:" in line:
             raw = line.split("ZIZHAN_COMPAT_GFXPROBE:", 1)[1].strip()
@@ -618,10 +626,27 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
                 photos_slots.append({"slot": int(m_slot.group(1)), "mib": int(m_mib.group(1))})
         if "ZIZHAN_STOCK_CAMERA: VIDEO saved" in line:
             cam_video_saved += 1
+        m_mi = re_mi.search(line)
+        if m_mi:
+            bid, ok_flag = m_mi.group(1), m_mi.group(2)
+            if ok_flag == "1":
+                mi_ok.append(bid)
+            else:
+                mi_fail.append(bid)
+        m_ex = re_exit0.search(line)
+        if m_ex:
+            ran_ms = int(m_ex.group(2))
+            if ran_ms < 2000:
+                voluntary_exit0.append({"bundle_id": m_ex.group(1), "ran_ms": ran_ms})
     return {
         "gfxprobe": gfxprobe,
         "photos_gpu_slots": photos_slots,
         "camera_videos_saved": cam_video_saved,
+        "mi_install_ok_count": len(mi_ok),
+        "mi_install_ok_bundles": mi_ok,
+        "mi_install_fail_count": len(mi_fail),
+        "mi_install_fail_bundles": mi_fail,
+        "voluntary_exit0_procs": voluntary_exit0,
     }
 
 

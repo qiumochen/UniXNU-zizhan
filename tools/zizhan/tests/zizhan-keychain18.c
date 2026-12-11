@@ -192,12 +192,94 @@ static void test_du453_persistent_ref_numeric_limit_and_key_tag(void)
     CFRelease(kA);
 }
 
+static void test_du478_wildcard_store_scan_and_sync_flags(void)
+{
+    CFMutableDictionaryRef store = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+    const uint8_t pw1[] = { 'p', '1' };
+    const uint8_t pw2[] = { 'p', '2' };
+    CFDataRef d1 = CFDataCreate(NULL, pw1, sizeof(pw1));
+    CFDataRef d2 = CFDataCreate(NULL, pw2, sizeof(pw2));
+
+    /* Two accounts under same service: alice (sync=false), bob (sync=true) */
+    CFMutableDictionaryRef e1 = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(e1, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(e1, CFSTR("svce"), CFSTR("com.app.auth"));
+    CFDictionarySetValue(e1, CFSTR("acct"), CFSTR("alice"));
+    CFDictionarySetValue(e1, CFSTR("v_Data"), d1);
+    CFDictionarySetValue(e1, CFSTR("r_PersistentRef"), kCFBooleanTrue);
+    zizhan_kc_strip_return_flags(e1);
+    assert(!CFDictionaryContainsKey(e1, CFSTR("r_PersistentRef")));
+    CFStringRef k1 = zizhan_kc_item_key(e1);
+    CFDictionarySetValue(store, k1, e1);
+
+    CFMutableDictionaryRef e2 = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(e2, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(e2, CFSTR("svce"), CFSTR("com.app.auth"));
+    CFDictionarySetValue(e2, CFSTR("acct"), CFSTR("bob"));
+    CFDictionarySetValue(e2, CFSTR("sync"), kCFBooleanTrue);
+    CFDictionarySetValue(e2, CFSTR("nleg"), kCFBooleanTrue);
+    CFDictionarySetValue(e2, CFSTR("v_Data"), d2);
+    assert(zizhan_kc_query_wants_sync_or_dp(e2));
+    CFStringRef k2 = zizhan_kc_item_key(e2);
+    CFDictionarySetValue(store, k2, e2);
+
+    /* Query by svce-only with m_LimitAll + sync="syna" (kSecAttrSynchronizableAny) -> 2 results */
+    CFMutableDictionaryRef qAll = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qAll, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(qAll, CFSTR("svce"), CFSTR("com.app.auth"));
+    CFDictionarySetValue(qAll, CFSTR("sync"), CFSTR("syna"));
+    CFDictionarySetValue(qAll, CFSTR("m_Limit"), CFSTR("m_LimitAll"));
+    CFDictionarySetValue(qAll, CFSTR("r_Attributes"), kCFBooleanTrue);
+    CFTypeRef resAll = NULL;
+    assert(zizhan_kc_copy_matching_store(store, qAll, &resAll));
+    assert(resAll != NULL && CFGetTypeID(resAll) == CFArrayGetTypeID());
+    assert(CFArrayGetCount((CFArrayRef)resAll) == 2);
+    CFRelease(resAll);
+
+    /* Query with sync=true -> only bob (1 result) */
+    CFDictionarySetValue(qAll, CFSTR("sync"), kCFBooleanTrue);
+    CFTypeRef resSync = NULL;
+    assert(zizhan_kc_copy_matching_store(store, qAll, &resSync));
+    assert(resSync != NULL && CFGetTypeID(resSync) == CFArrayGetTypeID());
+    assert(CFArrayGetCount((CFArrayRef)resSync) == 1);
+    CFRelease(resSync);
+
+    /* Query with sync=false -> only alice (1 result) */
+    CFDictionarySetValue(qAll, CFSTR("sync"), kCFBooleanFalse);
+    CFTypeRef resLocal = NULL;
+    assert(zizhan_kc_copy_matching_store(store, qAll, &resLocal));
+    assert(resLocal != NULL && CFGetTypeID(resLocal) == CFArrayGetTypeID());
+    assert(CFArrayGetCount((CFArrayRef)resLocal) == 1);
+    CFRelease(resLocal);
+
+    /* Query non-existent service -> false */
+    CFDictionarySetValue(qAll, CFSTR("svce"), CFSTR("com.none.svc"));
+    CFTypeRef resNone = NULL;
+    assert(!zizhan_kc_copy_matching_store(store, qAll, &resNone));
+    assert(resNone == NULL);
+
+    CFRelease(qAll);
+    CFRelease(k2);
+    CFRelease(e2);
+    CFRelease(k1);
+    CFRelease(e1);
+    CFRelease(d2);
+    CFRelease(d1);
+    CFRelease(store);
+}
+
 int main(void)
 {
     test_item_key();
     test_strip_non_plist_and_serialize();
     test_match_limit_all();
     test_du453_persistent_ref_numeric_limit_and_key_tag();
-    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef, atag)\n");
+    test_du478_wildcard_store_scan_and_sync_flags();
+    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef, atag, wildcard sync/dp)\n");
     return 0;
 }

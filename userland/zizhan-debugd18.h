@@ -1284,6 +1284,12 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_target\"}\n");
             return;
         }
+        /* DU-474: Normalize optional "url:" prefix when followed by an explicit URI scheme
+         * (e.g. "url:zizhancompat://gfxprobe" -> "zizhancompat://gfxprobe") so SpringBoard
+         * never treats "url:" as an unsupported URL scheme. */
+        if (strncmp(target, "url:", 4u) == 0 && strstr(target + 4, "://") != NULL) {
+            memmove(target, target + 4, strlen(target + 4) + 1u);
+        }
         int rc = zdbg_backend_open_cmd(target);
         if (rc != 0) {
             char j[128];

@@ -528,6 +528,14 @@ static void test_objc_weak_lifecycle_and_reentrant_dealloc(void) {
     assert(g_reentrant_out_deallocs == 1u);
     assert(objc_loadWeakRetained(&g_reentrant_sess_weak) == nil);
     objc_destroyWeak(&g_reentrant_sess_weak);
+
+    /* DU-477: zcam_clamp_norm_rect clamps out-of-range, negative, oversized and NaN QR rects into [0,1]. */
+    CGRect c1 = zcam_clamp_norm_rect(CGRectMake(-0.2, 0.8, 1.5, 0.5));
+    assert(c1.origin.x == 0.0 && c1.origin.y == 0.8 && c1.size.width == 1.0 &&
+           c1.size.height > 0.199 && c1.size.height < 0.201);
+    double nan_v = 0.0 / 0.0;
+    CGRect c2 = zcam_clamp_norm_rect(CGRectMake(nan_v, -1.0, -0.5, nan_v));
+    assert(c2.origin.x == 0.0 && c2.origin.y == 0.0 && c2.size.width == 0.0 && c2.size.height == 0.0);
 }
 #endif
 

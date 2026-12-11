@@ -591,6 +591,25 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(rep["duplicate_shot_groups"], [["a.png", "b.png"]])
             self.assertEqual(rep["tiny_shots"], ["a.png", "b.png"])
 
+    def test_du481_verify_wave_counts_mi_installs_and_voluntary_exit0(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave_du481"
+            wd.mkdir(parents=True)
+            (wd / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "ZIZHAN_IPA_INSTALLER: MIInstallerClient bundle=com.a.ok1 ok=1 err=none\n"
+                "ZIZHAN_IPA_INSTALLER: MIInstallerClient bundle=com.a.ok2 ok=1 err=none\n"
+                "ZIZHAN_IPA_INSTALLER: MIInstallerClient bundle=com.b.fail ok=0 err=bad\n"
+                "com.apple.xpc.launchd|2026-12-11 14:42:08 (user/501/UIKitApplication:p3.xyz.yyyue.esign[762f][rb-legacy] [943]) <Notice>: exited due to exit(0), ran for 332ms\n",
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            pr = rep["probes"]
+            self.assertEqual(pr["mi_install_ok_count"], 2)
+            self.assertEqual(pr["mi_install_fail_count"], 1)
+            self.assertEqual(pr["voluntary_exit0_procs"], [{"bundle_id": "p3.xyz.yyyue.esign", "ran_ms": 332}])
+
 
 if __name__ == "__main__":
     unittest.main()

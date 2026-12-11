@@ -484,6 +484,33 @@ static id zcam_box_cgrect(CGRect r) {
         dataCls, sel_registerName("dataWithBytes:length:"), &r, (unsigned long)sizeof(CGRect));
 }
 
+static inline CGRect zcam_sanitize_rect(CGRect r) {
+    /* DU-477: Guard both normalized [0,1] and transformed layer-point CGRects against
+     * NaN / negative extents without clobbering pixel-space preview-layer coordinates. */
+    double x = (r.origin.x == r.origin.x) ? r.origin.x : 0.0;
+    double y = (r.origin.y == r.origin.y) ? r.origin.y : 0.0;
+    double w = (r.size.width == r.size.width && r.size.width >= 0.0) ? r.size.width : 0.0;
+    double h = (r.size.height == r.size.height && r.size.height >= 0.0) ? r.size.height : 0.0;
+    return CGRectMake(x, y, w, h);
+}
+
+static inline CGRect zcam_clamp_norm_rect(CGRect r) {
+    /* DU-477: Clamp QR/metadata normalized bounding box strictly into [0, 1] x [0, 1]
+     * and reject NaN/Inf/degenerate extents under 4-way rotation or front-camera mirror. */
+    CGRect s = zcam_sanitize_rect(r);
+    double x = s.origin.x;
+    double y = s.origin.y;
+    double w = s.size.width;
+    double h = s.size.height;
+    if (x < 0.0) { x = 0.0; }
+    if (x > 1.0) { x = 1.0; }
+    if (y < 0.0) { y = 0.0; }
+    if (y > 1.0) { y = 1.0; }
+    if (x + w > 1.0) { w = 1.0 - x; }
+    if (y + h > 1.0) { h = 1.0 - y; }
+    return CGRectMake(x, y, w, h);
+}
+
 static CGRect zcam_qr_bounds(id self, SEL _cmd) {
     (void)_cmd;
     id val = objc_getAssociatedObject(self, &kKeyQrBounds);
@@ -497,12 +524,12 @@ static CGRect zcam_qr_bounds(id self, SEL _cmd) {
             if (p) {
                 CGRect r;
                 memcpy(&r, p, sizeof(CGRect));
-                return r;
+                return zcam_sanitize_rect(r);
             }
         }
         SEL sRectVal = sel_registerName("CGRectValue");
         if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(val, sel_registerName("respondsToSelector:"), sRectVal)) {
-            return ((CGRect(*)(id, SEL))objc_msgSend)(val, sRectVal);
+            return zcam_sanitize_rect(((CGRect(*)(id, SEL))objc_msgSend)(val, sRectVal));
         }
     }
     return CGRectMake(0.65, 0.60, 0.30, 0.35);

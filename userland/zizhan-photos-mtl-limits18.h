@@ -634,6 +634,122 @@ static inline void zizhan_mtl_patch_workset_default(bool log_stderr)
         }
     }
 }
+
+/* DU-480: Runtime fallback for -[_MTLDevice maxBufferLength] (>=16 MiB floor -> 256 MiB)
+ * and -[_MTLDevice hasUnifiedMemory] (YES on Adreno 730 UMA) so Metal/CoreML/emulators
+ * never allocate 0-byte staging slabs or assume discrete VRAM transfers. */
+typedef uint64_t (*ZizhanMtlMaxBufFn)(id, SEL);
+typedef signed char (*ZizhanMtlUmaFn)(id, SEL);
+
+typedef struct {
+    Method method;
+    Class cls;
+    ZizhanMtlMaxBufFn orig_imp;
+} ZizhanMtlMaxBufHookSlot;
+
+static ZizhanMtlMaxBufHookSlot g_zizhan_mtl_mb_hooks[ZIZHAN_MTL_ARCH_MAX_HOOKS];
+static uint32_t g_zizhan_mtl_mb_hook_count;
+static pthread_mutex_t g_zizhan_mtl_mb_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t zizhan_mtl_device_max_buffer_imp(id self, SEL _cmd)
+{
+    ZizhanMtlMaxBufFn orig = NULL;
+    if (self) {
+        Method cur_m = class_getInstanceMethod(object_getClass(self), _cmd);
+        const uint32_t n = __atomic_load_n(&g_zizhan_mtl_mb_hook_count, __ATOMIC_ACQUIRE);
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (g_zizhan_mtl_mb_hooks[i].method == cur_m) {
+                orig = g_zizhan_mtl_mb_hooks[i].orig_imp;
+                break;
+            }
+        }
+        if (!orig) {
+            Class c = object_getClass(self);
+            while (c && !orig) {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    if (g_zizhan_mtl_mb_hooks[i].cls == c) {
+                        orig = g_zizhan_mtl_mb_hooks[i].orig_imp;
+                        break;
+                    }
+                }
+                c = class_getSuperclass(c);
+            }
+        }
+    }
+    uint64_t raw = orig ? orig(self, _cmd) : 0ull;
+    return (raw >= (16ull << 20)) ? raw : (256ull << 20);
+}
+
+static signed char zizhan_mtl_device_has_uma_yes(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return 1;
+}
+
+static inline bool zizhan_mtl_hook_max_buffer_and_uma_class(Class cls, bool log_stderr)
+{
+    if (!cls) {
+        return false;
+    }
+    bool any = false;
+    SEL sMb = sel_registerName("maxBufferLength");
+    Method mMb = class_getInstanceMethod(cls, sMb);
+    if (mMb) {
+        pthread_mutex_lock(&g_zizhan_mtl_mb_lock);
+        const uint32_t n = __atomic_load_n(&g_zizhan_mtl_mb_hook_count, __ATOMIC_RELAXED);
+        bool already = (method_getImplementation(mMb) == (IMP)zizhan_mtl_device_max_buffer_imp);
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (g_zizhan_mtl_mb_hooks[i].method == mMb) {
+                already = true;
+                break;
+            }
+        }
+        if (already) {
+            any = true;
+        } else if (n < ZIZHAN_MTL_ARCH_MAX_HOOKS) {
+            ZizhanMtlMaxBufFn prev = (ZizhanMtlMaxBufFn)method_getImplementation(mMb);
+            g_zizhan_mtl_mb_hooks[n].method = mMb;
+            g_zizhan_mtl_mb_hooks[n].cls = cls;
+            g_zizhan_mtl_mb_hooks[n].orig_imp = prev;
+            __atomic_store_n(&g_zizhan_mtl_mb_hook_count, n + 1u, __ATOMIC_RELEASE);
+            (void)method_setImplementation(mMb, (IMP)zizhan_mtl_device_max_buffer_imp);
+            any = true;
+            if (log_stderr) {
+                fprintf(stderr, "Pong UI18: MTLDevice maxBufferLength guard installed on %s (slot=%u)\n",
+                    class_getName(cls), (unsigned)n);
+            }
+        }
+        pthread_mutex_unlock(&g_zizhan_mtl_mb_lock);
+    }
+    SEL sUma = sel_registerName("hasUnifiedMemory");
+    Method mUma = class_getInstanceMethod(cls, sUma);
+    if (mUma) {
+        pthread_mutex_lock(&g_zizhan_mtl_mb_lock);
+        if (method_getImplementation(mUma) != (IMP)zizhan_mtl_device_has_uma_yes) {
+            (void)method_setImplementation(mUma, (IMP)zizhan_mtl_device_has_uma_yes);
+        }
+        pthread_mutex_unlock(&g_zizhan_mtl_mb_lock);
+        any = true;
+    }
+    return any;
+}
+
+static inline void zizhan_mtl_patch_max_buffer_and_uma_default(bool log_stderr)
+{
+    static const char *const kMtlBufClasses[] = {
+        "_MTLDevice",
+        "NativeBridgeMetalDevice",
+        "NBDevice",
+        "NBMTLDevice",
+    };
+    for (size_t i = 0u; i < sizeof(kMtlBufClasses) / sizeof(kMtlBufClasses[0]); ++i) {
+        Class c = objc_lookUpClass(kMtlBufClasses[i]);
+        if (c) {
+            (void)zizhan_mtl_hook_max_buffer_and_uma_class(c, log_stderr);
+        }
+    }
+}
 #endif /* defined(__APPLE__) */
 
 /* DU-217: Conservative non-zero Metal device capacity floors for 3P Metal/CoreML

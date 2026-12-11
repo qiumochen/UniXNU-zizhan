@@ -775,6 +775,16 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                         w_jb = f"INFO_JAILBREAK_TOOL_BOUNDARY:{tag}"
                         if w_jb not in warnings:
                             warnings.append(w_jb)
+                # DU-482: Non-blocking anti-tamper / mobileprovision self-verification heuristic
+                # (e.g. closed-source commercial IPAs like ESign calling exit(0) on ad-hoc team mismatch)
+                if b"embedded.mobileprovision" in raw_bin and (
+                    b"SignerIdentity" in raw_bin
+                    or b"SecCodeCopySigningInformation" in raw_bin
+                    or b"SecTaskCopyValueForEntitlement" in raw_bin
+                ):
+                    w_at = "INFO_ANTI_TAMPER_HEURISTIC:mobileprovision_check"
+                    if w_at not in warnings:
+                        warnings.append(w_at)
                 if base["sdk_version"]:
                     sdk_t = _parse_os_version(str(base["sdk_version"]))
                     if sdk_t >= (26, 0, 0) and fw_uncomp == 0:

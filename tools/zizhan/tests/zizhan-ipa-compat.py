@@ -883,6 +883,33 @@ class IpaCompatHostTests(unittest.TestCase):
             self.assertIn("DbgApp.debug.dylib", item["missing_debug_dylibs"])
             self.assertIn("WARN_XCODE16_DEBUG_DYLIB:DbgApp.debug.dylib", item["warnings"])
 
+    def test_du482_anti_tamper_mobileprovision_heuristic(self) -> None:
+        """DU-482: Non-blocking INFO_ANTI_TAMPER_HEURISTIC for mobileprovision + signing check."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du482-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            at_bin = (
+                build_macho_arm64(cd_ident="com.example.esignlike")
+                + b"\x00embedded.mobileprovision\x00SignerIdentity\x00"
+            )
+            write_synthetic_ipa(
+                ipa_dir / "at_app.ipa",
+                app_name="AtApp",
+                bundle_id="com.example.esignlike",
+                main_bin=at_bin,
+            )
+            out_json = work_dir / "du482.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertEqual(item["static_status"], "READY_FOR_DEVICE")
+            self.assertIn("INFO_ANTI_TAMPER_HEURISTIC:mobileprovision_check", item["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

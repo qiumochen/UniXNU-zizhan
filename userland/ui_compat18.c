@@ -1758,6 +1758,7 @@ static void photos_patch_mtl_limits_if_needed(void)
     if (!boot_option("zizhan_mtl_arch_guard=0")) {
         zizhan_mtl_patch_architecture_default(false);
         zizhan_mtl_patch_workset_default(false);
+        zizhan_mtl_patch_max_buffer_and_uma_default(false);
     }
     if (!boot_option("zizhan_photos_vk_guard=0")) {
         (void)zizhan_photos_patch_vk_mps_guard_default(true);
@@ -2464,9 +2465,15 @@ static void open_url_bg(void *ctx)
         free(url);
         return;
     }
+    /* DU-474/DU-476: Strip optional "url:" wrapper before an explicit URI scheme
+     * so callers passing either "scheme://..." or "url:scheme://..." succeed cleanly. */
+    const char *eff_url = url;
+    if (!strncmp(url, "url:", 4u) && strstr(url + 4, "://") != NULL) {
+        eff_url = url + 4;
+    }
     Class workspace=objc_lookUpClass("LSApplicationWorkspace");
     id ws=workspace?((id(*)(id,SEL))objc_msgSend)((id)workspace,sel_registerName("defaultWorkspace")):nil;
-    CFURLRef target=CFURLCreateWithBytes(NULL,(const UInt8 *)url,strlen(url),kCFStringEncodingUTF8,NULL);
+    CFURLRef target=CFURLCreateWithBytes(NULL,(const UInt8 *)eff_url,(CFIndex)strlen(eff_url),kCFStringEncodingUTF8,NULL);
     BOOL accepted=NO;
     SEL open=sel_registerName("openSensitiveURL:withOptions:");
     Method openMethod=ws?class_getInstanceMethod(object_getClass(ws),open):NULL;
@@ -4738,7 +4745,8 @@ static bool zizhan_kc_save_locked(CFDictionaryRef store) {
 
 static OSStatus zizhan_hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     OSStatus st = gOrigSecItemAdd ? gOrigSecItemAdd(attributes, result) : -34018;
-    if (st != -34018 && st != -25291) {
+    const bool syncFallback = (st == -50 || st == -25308) && zizhan_kc_query_wants_sync_or_dp(attributes);
+    if (st != -34018 && st != -25291 && !syncFallback) {
         return st;
     }
     if (!attributes) {
@@ -4764,20 +4772,13 @@ static OSStatus zizhan_hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *re
     } else {
         CFMutableDictionaryRef entry = CFDictionaryCreateMutableCopy(NULL, 0, attributes);
         if (entry) {
-            CFDictionaryRemoveValue(entry, CFSTR("r_Data"));
-            CFDictionaryRemoveValue(entry, CFSTR("r_Attributes"));
+            zizhan_kc_strip_return_flags(entry);
             zizhan_kc_strip_non_plist(entry);
             CFDictionarySetValue(store, k, entry);
             if (zizhan_kc_save_locked(store)) {
                 outSt = 0;
                 if (result) {
-                    CFTypeRef rData = CFDictionaryGetValue(attributes, CFSTR("r_Data"));
-                    CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
-                    if (rData == kCFBooleanTrue && vData) {
-                        *result = CFRetain(vData);
-                    } else {
-                        *result = CFRetain(entry);
-                    }
+                    *result = zizhan_kc_format_copy_result(attributes, entry);
                 }
             }
             CFRelease(entry);
@@ -4791,7 +4792,8 @@ static OSStatus zizhan_hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *re
 
 static OSStatus zizhan_hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     OSStatus st = gOrigSecItemCopyMatching ? gOrigSecItemCopyMatching(query, result) : -34018;
-    if (st != -34018 && st != -25291 && st != -25300) {
+    const bool syncFallback = (st == -50 || st == -25308) && zizhan_kc_query_wants_sync_or_dp(query);
+    if (st != -34018 && st != -25291 && st != -25300 && !syncFallback) {
         return st;
     }
     if (!query) {
@@ -4800,19 +4802,11 @@ static OSStatus zizhan_hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef
     int lfd = zizhan_kc_lock_acquire();
     bool readErr = false;
     CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
-    CFStringRef k = zizhan_kc_item_key(query);
     OSStatus outSt = -25300; /* errSecItemNotFound */
-    if (store && k && !readErr) {
-        CFDictionaryRef entry = (CFDictionaryRef)CFDictionaryGetValue(store, k);
-        if (entry && CFGetTypeID(entry) == CFDictionaryGetTypeID()) {
+    if (store && !readErr) {
+        if (zizhan_kc_copy_matching_store(store, query, result)) {
             outSt = 0;
-            if (result) {
-                *result = zizhan_kc_format_copy_result(query, entry);
-            }
         }
-    }
-    if (k) {
-        CFRelease(k);
     }
     if (store) {
         CFRelease(store);

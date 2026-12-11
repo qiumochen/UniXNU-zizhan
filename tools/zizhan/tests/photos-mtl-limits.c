@@ -496,6 +496,51 @@ static void test_du433_mtl_workset_fallback_guard(void)
     msg_rel(zDev, sRel);
     msg_rel(okDev, sRel);
 }
+static signed char mock_uma_no_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return 0;
+}
+
+static void test_du480_mtl_max_buffer_and_uma_guard(void)
+{
+    Class nsObj = objc_getClass("NSObject");
+    assert(nsObj != Nil);
+    SEL sMb = sel_registerName("maxBufferLength");
+    SEL sUma = sel_registerName("hasUnifiedMemory");
+    SEL sNew = sel_registerName("new");
+    SEL sRel = sel_registerName("release");
+
+    Class zCls = objc_allocateClassPair(nsObj, "MockZeroBufDevice", 0);
+    assert(zCls != Nil);
+    assert(class_addMethod(zCls, sMb, (IMP)mock_ws_zero_imp, "Q16@0:8"));
+    assert(class_addMethod(zCls, sUma, (IMP)mock_uma_no_imp, "c16@0:8"));
+    objc_registerClassPair(zCls);
+
+    Class okCls = objc_allocateClassPair(nsObj, "MockOkBufDevice", 0);
+    assert(okCls != Nil);
+    assert(class_addMethod(okCls, sMb, (IMP)mock_ws_512m_imp, "Q16@0:8"));
+    objc_registerClassPair(okCls);
+
+    assert(zizhan_mtl_hook_max_buffer_and_uma_class(zCls, false));
+    assert(zizhan_mtl_hook_max_buffer_and_uma_class(okCls, false));
+    assert(zizhan_mtl_hook_max_buffer_and_uma_class(zCls, false)); /* idempotent */
+
+    id (*msg_new)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    uint64_t (*msg_u64)(id, SEL) = (uint64_t (*)(id, SEL))objc_msgSend;
+    signed char (*msg_bool)(id, SEL) = (signed char (*)(id, SEL))objc_msgSend;
+    void (*msg_rel)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+
+    id zDev = msg_new((id)zCls, sNew);
+    id okDev = msg_new((id)okCls, sNew);
+    assert(zDev != nil && okDev != nil);
+    assert(msg_u64(zDev, sMb) == (256ull << 20));
+    assert(msg_bool(zDev, sUma) == 1);
+    assert(msg_u64(okDev, sMb) == (512ull << 20));
+    msg_rel(zDev, sRel);
+    msg_rel(okDev, sRel);
+}
 #endif
 
 int main(void)
@@ -507,6 +552,7 @@ int main(void)
     test_du259_concurrent_hook_install_and_calls();
     test_du413_mtl_architecture_fallback_guard();
     test_du433_mtl_workset_fallback_guard();
+    test_du480_mtl_max_buffer_and_uma_guard();
 #endif
     test_readonly_page_partial_and_pool_fuzz();
     /* DU-217: Non-zero Metal working-set / max-buffer capacity floors */

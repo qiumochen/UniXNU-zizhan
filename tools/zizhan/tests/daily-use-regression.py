@@ -278,6 +278,14 @@ class DailyUseRegressionTests(unittest.TestCase):
             md = mod.format_usb_trend_markdown(doc)
             self.assertIn("pre_reset_dwc3", md)
 
+    def test_du483_wave_100apps_catalog_plan(self) -> None:
+        ids = [w["id"] for w in mod.WAVE_CATALOG]
+        self.assertIn("wave-100apps", ids)
+        plan = mod.plan_verification_waves("wave-100apps", None, Path("/tmp/du483-out"))
+        self.assertEqual(len(plan["waves"]), 1)
+        self.assertEqual(plan["waves"][0]["id"], "wave-100apps")
+        self.assertIn("DU-473", plan["waves"][0]["items"])
+
 
 if __name__ == "__main__":
     unittest.main()

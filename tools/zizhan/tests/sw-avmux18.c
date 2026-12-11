@@ -128,6 +128,23 @@ int main(void) {
         assert(s.audio_samples == 0ull);
     }
 
+    /* DU-475: 125-frame live-like recording using zavmux_samples_due_clamped() achieves
+     * <= 2 ms true end-of-track lip-sync drift via zavmux_end_drift_ms(). */
+    {
+        zavmux_state_t s;
+        zavmux_init(&s, 5000000ull, true);
+        for (unsigned f = 0u; f < 125u; ++f) {
+            uint64_t pts = 0ull;
+            assert(zavmux_accept_video_frame(&s, 5000000ull + (uint64_t)f * 83000ull, &pts));
+            uint32_t due = zavmux_samples_due_clamped(&s, pts);
+            assert(due > 0u);
+            uint64_t apts = 0ull;
+            assert(zavmux_accept_audio_chunk(&s, due, &apts));
+        }
+        int64_t ed = zavmux_end_drift_ms(&s);
+        assert(ed >= -2 && ed <= 2);
+    }
+
     printf("PASS sw-avmux18: 30 video frames + 100 LPCM chunks + 8 tkhd + 30m segmented mux (drift=%lld ms)\n",
            (long long)drift);
     return 0;

@@ -133,6 +133,18 @@ static inline int64_t zavmux_drift_ms(const zavmux_state_t *st) {
     return a_ms - v_ms;
 }
 
+/* DU-475: True end-of-track A/V lip-sync drift comparing audio duration against
+ * video track end (last_video_pts_us + nominal 15 fps frame duration 66.667 ms).
+ * With zavmux_samples_due_clamped(), |end_drift_ms| stays within <= 2 ms. */
+static inline int64_t zavmux_end_drift_ms(const zavmux_state_t *st) {
+    if (!st || !st->audio_enabled || st->video_frames == 0u || st->audio_samples == 0ull) {
+        return 0;
+    }
+    int64_t v_end_ms = (int64_t)((st->last_video_pts_us + 66667ull) / 1000ull);
+    int64_t a_end_ms = (int64_t)((st->audio_samples * 1000ull) / ZAVMUX_AUDIO_SAMPLE_RATE);
+    return a_end_ms - v_end_ms;
+}
+
 static inline bool zavmux_drift_within_budget(const zavmux_state_t *st) {
     int64_t d = zavmux_drift_ms(st);
     return (d >= -ZAVMUX_MAX_DRIFT_MS) && (d <= ZAVMUX_MAX_DRIFT_MS);

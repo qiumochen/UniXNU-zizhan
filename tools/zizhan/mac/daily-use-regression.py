@@ -124,6 +124,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": False,
     },
     {
+        "id": "wave-100apps",
+        "title": "100/100 Installed-on-Silicon Closure + gfxprobe/fullsmoke + Photos Fullview/MOV (DU-458/DU-473)",
+        "items": ["DU-121", "DU-144", "DU-145", "DU-170", "DU-171", "DU-442", "DU-458", "DU-473"],
+        "estimated_min": 10,
+        "needs_special_image": False,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

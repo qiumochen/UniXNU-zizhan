@@ -303,6 +303,17 @@ def main() -> None:
             with urllib.request.urlopen(req_st, timeout=5) as sresp:
                 assert verify_png_bytes(sresp.read()) == (20, 15)
 
+            # DU-474: /api/open strips optional "url:" prefix before URI scheme
+            req_op = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/open?target=url%3Azizhancompat%3A%2F%2Fgfxprobe",
+                data=b"",
+                headers={"Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_op, timeout=5) as oresp:
+                oj = json.loads(oresp.read().decode("utf-8"))
+                assert oj["ok"] is True and oj["dispatched"] == "zizhancompat://gfxprobe", oj
+
             # 3f. Clean remote reboot shuts down server cleanly
             rb_out = run_zctl("reboot", "android")
             assert "android" in rb_out

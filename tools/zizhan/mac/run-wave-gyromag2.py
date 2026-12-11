@@ -117,7 +117,8 @@ class GyroMagClient:
         return c
 
     def power_sleep_wake(self, sleep_s: int) -> int:
-        q = urllib.parse.urlencode({"op": "key", "key": "power", "repeat_after_ms": str(sleep_s * 1000)})
+        ms = max(1000, min(15000, int(sleep_s) * 1000))
+        q = urllib.parse.urlencode({"op": "key", "name": "power", "ms": "80", "repeat_after_ms": str(ms)})
         c, _ = self.req("POST", f"/api/input?{q}")
         return c
 

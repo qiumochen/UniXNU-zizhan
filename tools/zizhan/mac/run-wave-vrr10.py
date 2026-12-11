@@ -220,11 +220,11 @@ def run_wave_vrr10(
             cli.shot(shots_dir / f"vrr-r{r:02d}.png")
         reconn_s = 0.0
         if sleep_every > 0 and (r % sleep_every == 0):
-            cli.req("POST", "/api/input?op=key&name=power&ms=80")
+            repeat_ms = max(1000, min(15000, int(round(max(1.0, sleep_s) * 1000.0))))
+            cli.req("POST", f"/api/input?op=key&name=power&ms=80&repeat_after_ms={repeat_ms}")
             if sleep_s > 0:
-                time.sleep(sleep_s)
+                time.sleep(sleep_s + 1.5)
             wt0 = time.monotonic()
-            cli.req("POST", "/api/input?op=key&name=power&ms=80", check_breaker=False)
             reconn_s = -1.0
             dl = time.monotonic() + max(5.0, sleep_s + 15.0)
             while time.monotonic() < dl:

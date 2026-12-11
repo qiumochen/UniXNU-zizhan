@@ -110,6 +110,7 @@ class RunWaveGyroMag2Tests(unittest.TestCase):
                     self.assertTrue(s40["post_resumed"])
                     self.assertTrue(any("target=unlock" in u for u in opened))
                     self.assertTrue(any("sensors40" in u for u in opened))
+                    self.assertTrue(any("op=key" in u and "name=power" in u and "repeat_after_ms=" in u for u in opened))
                     self.assertTrue(any("/api/reboot?target=android" in u for u in opened))
             finally:
                 mod.time.sleep = orig_sleep

@@ -679,6 +679,35 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertFalse(cam["imx766_locked_ife0"])
             self.assertEqual(cam["ov13b10_fallback_count"], 1)
 
+    def test_du617_sleep_transition_latency_and_sync_boost(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du617-") as td:
+            td_p = Path(td)
+            p = td_p / "sleep_slow.txt"
+            j = td_p / "sleep_slow.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "ZIZHAN_STANDBY_BW: sleep-sync-boost -> MM0=6247d09f:1 SN2=613c44f0:1 SN7=63af8ebe:1 MC0=6003c03e:1 SH0=6000800b:1",
+                        "[System Event] [4293956745] [INFO] [Subsystem: iopmrd] [Event: Start Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 29, msg 5, tag 510067",
+                        "ZIZHAN_SLEEP: ABORTED reason=display-on disp=1 entries=9",
+                        "[System Event] [5182153218] [INFO] [Subsystem: iopmrd] [Event: Start Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 38, msg 5, tag 640067",
+                        "[System Event] [5495888265] [INFO] [Subsystem: iopmrd] [Event: Finish Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 38, msg 5, tag 640067",
+                        "[System Event] [5780219553] [INFO] [Subsystem: iopmrd] [Event: Start Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 41, msg 5, tag 6b0067",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            sl = doc["sleep"]
+            self.assertEqual(sl["sleep_sync_boost_count"], 1)
+            self.assertEqual(sl["sleep_aborted_count"], 1)
+            self.assertEqual(sl["sleep_trans_count"], 1)
+            self.assertEqual(sl["sleep_trans_unfinished"], 1)
+            self.assertGreater(sl["sleep_trans_max_s"], 16.0)
+            self.assertEqual(sl["sleep_trans_over_5s"], 1)
+            self.assertTrue(any("DU-616" in w for w in doc["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -493,6 +493,24 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertIn("DU-565", c["remediation_hint"])
             self.assertIn("zizhan_mps_guard", c["remediation_hint"])
 
+    def test_du618_sleep_wake_hang_guidance(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du618-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du618.txt"
+            log_p.write_text(
+                "panic(cpu 6 caller 0xfffffff009552b40): Sleep/Wake hang detected @IOPMrootDomain.cpp:12948\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du618.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 1)
+            c = doc["crashes"][0]
+            self.assertEqual(c["triage_family"], "SleepWake")
+            self.assertIn("DU-616", c["remediation_hint"])
+            self.assertIn("sleep-sync-boost", c["remediation_hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

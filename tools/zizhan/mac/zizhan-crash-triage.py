@@ -1495,7 +1495,12 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
     top_syms = " ".join(f"{fr.get('image', '')} {fr.get('symbol', '')}" for fr in sym_frames[:8])
     blob = " ".join([exc, reason, asi_joined, reg_joined, top_syms])
 
-    # 1. SError / EL2 Hardware Abort
+    # 1. SError / EL2 Hardware Abort & IOPMrootDomain Sleep/Wake Hang (DU-618)
+    if any(k in blob for k in ("Sleep/Wake hang detected", "IOPMrootDomain.cpp:12948", "ON_STATE->SLEEP_STATE")):
+        return (
+            "SleepWake",
+            "命中 IOPMrootDomain 30 s Sleep/Wake hang 看门狗（disk_sync_callout 落盘超时）：确认内核已合入 DU-51（CPU/L3 降频后移）与 DU-616（gpu-v22+ ZizhanStandbyRpmh 延迟至 ArmDTPlatform::sleepKernel() 降频、WILL_SLEEP 先执行 sleep-sync-boost 恢复 DDR/SNOC/CX/MX），并检查 `klog-doctor` `sleep_trans_max_s`。",
+        )
     if any(k in blob for k in ("SError", "0xbf000000", "Asynchronous External Abort", "SMMU", "0x2184", "0x2182", "EL2")):
         return (
             "SError",

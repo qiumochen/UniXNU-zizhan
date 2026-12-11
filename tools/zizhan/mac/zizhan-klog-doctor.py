@@ -594,10 +594,42 @@ def _extract_sleep(console_text: str) -> dict[str, Any]:
     start_ms = [int(r[4]) for r in offline_rows if r[1] == "start"]
 
     will_sleeps = len(re.findall(r"ZIZHAN_SLEEP:\s+WILL_SLEEP\b", console_text))
+    sync_boosts = len(re.findall(r"ZIZHAN_STANDBY_BW:\s+sleep-sync-boost\b", console_text))
+
+    trans_re = re.compile(
+        r"(?:\[System Event\]\s+\[(\d+)\]\s+\[INFO\]\s+\[Subsystem:\s+iopmrd\]\s+"
+        r"\[Event:\s+(Start|Finish) Power State Trans\.\]\s+\(ON_STATE->SLEEP_STATE,[^\r\n]*?\bgen\s+(\d+),)"
+        r"|(ZIZHAN_SLEEP:\s+(?:ABORTED|WILL_NOT_SLEEP)\b|PMRD:\s+platform sleep cancelled)"
+    )
+    pending_start: dict[int, int] = {}
+    trans_durations_s: list[float] = []
+    aborted_count = 0
+    for m in trans_re.finditer(console_text):
+        if m.group(4):
+            aborted_count += 1
+            if pending_start:
+                latest_gen = max(pending_start)
+                pending_start.pop(latest_gen, None)
+            continue
+        tick = int(m.group(1))
+        kind = m.group(2)
+        gen = int(m.group(3))
+        if kind == "Start":
+            pending_start[gen] = tick
+        elif kind == "Finish" and gen in pending_start:
+            dt = tick - pending_start.pop(gen)
+            if dt >= 0:
+                trans_durations_s.append(round(dt / 19_200_000.0, 3))
 
     return {
         "wake_count": len(wokes),
         "will_sleep_count": will_sleeps,
+        "sleep_aborted_count": aborted_count,
+        "sleep_sync_boost_count": sync_boosts,
+        "sleep_trans_count": len(trans_durations_s),
+        "sleep_trans_unfinished": len(pending_start),
+        "sleep_trans_max_s": max(trans_durations_s) if trans_durations_s else 0.0,
+        "sleep_trans_over_5s": sum(1 for d in trans_durations_s if d >= 5.0),
         "asleep_ms_total": sum(asleep_list),
         "asleep_ms_max": max(asleep_list) if asleep_list else 0,
         "wdt_pings_total": wdt_pings_tot,
@@ -1164,6 +1196,12 @@ def analyze_klog(
         warnings.append(
             f"检测到高频自动睡眠震荡（will_sleep_count={sleep['will_sleep_count']} >= 30），"
             "请确认长稳轮次保持亮屏或已启用 ZizhanAutosleepGuard（DU-155）防 IOPMrootDomain 竞态"
+        )
+    if (sleep.get("sleep_trans_max_s") or 0.0) >= 5.0 or (sleep.get("sleep_trans_unfinished") or 0) > 0:
+        warnings.append(
+            f"检测到 ON_STATE->SLEEP_STATE 落盘延迟偏高/未完成（max_s={sleep.get('sleep_trans_max_s')}, "
+            f"over_5s={sleep.get('sleep_trans_over_5s')}, unfinished={sleep.get('sleep_trans_unfinished')}, "
+            f"sync_boost={sleep.get('sleep_sync_boost_count')}），请核查 DU-616 RPMh 深睡降频后移（gpu-v22+）"
         )
 
     gpu_anomalies = _extract_gpu_surface_anomalies(cur_console)

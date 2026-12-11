@@ -676,6 +676,8 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
     outer_fold_close_pass_count = 0
     cam_sweep_pass_count = 0
     cam_lens_switch_count = 0
+    unlock_accepted_count = 0
+    open_url_dispatched_count = 0
     re_mi = re.compile(r"MIInstallerClient\s+bundle=(\S+)\s+ok=(\d)")
     re_exit0 = re.compile(
         r"UIKitApplication:([^\[\s]+)\[[^\]]+\][^\n]*exited due to exit\(0\),\s*ran for\s*(\d+)ms"
@@ -734,6 +736,10 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
             cam_sweep_pass_count += 1
         if "ZIZHAN_COMPAT_AUTO: camera_lens" in line:
             cam_lens_switch_count += 1
+        if "Pong UI18: native home request accepted=1" in line or "Pong UI18: main queue wake completed" in line:
+            unlock_accepted_count += 1
+        if "Pong UI18: open url" in line or "ZIZHAN_COMPAT_AUTO:" in line:
+            open_url_dispatched_count += 1
     gfxprobe_checks: dict[str, object] | None = None
     if isinstance(gfxprobe, dict):
         arch_name = str(gfxprobe.get("mtl_arch_name") or "").strip()
@@ -802,6 +808,8 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
         "outer_fold_close_pass_count": outer_fold_close_pass_count,
         "cam_sweep_pass_count": cam_sweep_pass_count,
         "cam_lens_switch_count": cam_lens_switch_count,
+        "unlock_accepted_count": unlock_accepted_count,
+        "open_url_dispatched_count": open_url_dispatched_count,
     }
 
 
@@ -919,6 +927,14 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
     gchk = probes.get("gfxprobe_checks") if isinstance(probes, dict) else None
     if isinstance(gchk, dict) and not gchk.get("all_ok"):
         warnings.append("gfxprobe_failed:" + ",".join(str(x) for x in (gchk.get("failed_checks") or [])))
+    if (
+        valid_shots >= 2
+        and isinstance(probes, dict)
+        and int(probes.get("unlock_accepted_count") or 0) == 0
+        and int(probes.get("cam_sweep_pass_count") or 0) == 0
+        and len(probes.get("e3_notify_presented_ids") or []) == 0
+    ):
+        warnings.append("no_unlock_observed_in_klog")
     out_rep: dict[str, object] = {
         "schema": "zizhan-verify-wave-v1",
         "wave": wave_dir.name,

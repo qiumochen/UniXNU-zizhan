@@ -37,6 +37,14 @@ int main(void) {
     assert(snap.hor_unc_dm == 0 && snap.alt_dm == 100);
     assert(zizhan_gnss_unpack(sv, ll, aa, vl, NULL) == 0);
 
+    /* 5. DU-728: 360.0 deg heading (3600) normalizes to 0 deg [0, 360) in both pack and legacy unpack (3601). */
+    uint64_t h360_vel = zizhan_gnss_pack_vel(250, 3600, 6u);
+    assert(zizhan_gnss_unpack(sv, ll, aa, h360_vel, &snap) == 1);
+    assert(snap.heading_ddeg == 0 && snap.speed_cms == 250 && snap.sv_used == 6u);
+    uint64_t legacy_3601 = ((uint64_t)250u << 32) | ((uint64_t)3601u << 16) | 6u;
+    assert(zizhan_gnss_unpack(sv, ll, aa, legacy_3601, &snap) == 1);
+    assert(snap.heading_ddeg == 0);
+
     printf("PASS cllocation18\n");
     return 0;
 }

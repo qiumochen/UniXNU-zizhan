@@ -532,6 +532,32 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertIn("ZizhanCompatSuite", c["remediation_hint"])
             self.assertIn("willNotifyStage=2", c["remediation_hint"])
 
+    def test_du730_scanout_vrr_and_audio_bt_families(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du730-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du730.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: backboardd[110] exception=6 code=0x0/0x0 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=PongAdrenoScanout PONG VRR: target=60 timeout",
+                        "Pong UI crash: bluetoothd[215] exception=6 code=0x0/0x0 pc=0x181234100 lr=0x181234104 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=bt_compat18 IBS wake ack timeout",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du730.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertEqual(by_proc["backboardd"]["triage_family"], "ScanoutVRR")
+            self.assertIn("PongAdrenoScanout.cpp", by_proc["backboardd"]["remediation_hint"])
+            self.assertEqual(by_proc["bluetoothd"]["triage_family"], "AudioBT")
+            self.assertIn("bt.dylib", by_proc["bluetoothd"]["remediation_hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

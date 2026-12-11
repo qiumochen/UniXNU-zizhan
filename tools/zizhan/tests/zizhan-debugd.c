@@ -432,6 +432,21 @@ static void run_unit_tests(void) {
     /* Unexpected crash 4s later (no NOTE_RESTART, <15s since exec t=24000) -> auto-rollback! */
     assert(zizhan_hot_ui_step_exec(&ht, "SpringBoard", 11u, 0, 31000ull) == 0);
     assert(ht.state == ZIZHAN_HOT_UI_STATE_STOCK && ht.rollbacks == 2u);
+
+    /* 7. DU-727: Delayed input thread handles >= 1000 ms via nanosleep (zdbg_sleep_ms) without EINVAL skip */
+    {
+        int (*prev_ctl)(const ZizhanDbgCtlReq *, ZizhanDbgStatusResp *) = g_zdbg_host_ops.ctl;
+        g_zdbg_host_ops.ctl = mock_ctl;
+        ZdbgDelayedInput *di = (ZdbgDelayedInput *)calloc(1u, sizeof(*di));
+        assert(di != NULL);
+        di->req.op = ZIZHAN_DBG_OP_STATUS;
+        di->delay_ms = 1050u;
+        uint64_t t0 = zdbg_mono_ms();
+        (void)zdbg_delayed_input_thread(di);
+        uint64_t elapsed = zdbg_mono_ms() - t0;
+        assert(elapsed >= 950ull && elapsed < 4000ull);
+        g_zdbg_host_ops.ctl = prev_ctl;
+    }
 }
 
 int main(int argc, char **argv) {

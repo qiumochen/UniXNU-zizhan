@@ -1566,7 +1566,18 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "ObjC",
             "命中 Objective-C 未捕获异常：若为 `CKException` 请确认 `ZizhanInstaller` v2 保留 Slot 5+7 XML/DER entitlements；若为 `unrecognized selector`/`nil` 请检查 `libpong-ui18.dylib` 对应框架钩子。",
         )
-    # 7. DU-265: EXC_RESOURCE & Background Telemetry Daemon
+    # 7. DU-730: Scanout / VRR & Audio / Bluetooth subsystem families
+    if any(k in blob for k in ("PongAdrenoScanout", "PONG VRR:", "ZIZHAN_OUTER_POWER", "DPU_INTF", "MDP_VSYNC")):
+        return (
+            "ScanoutVRR",
+            "命中显示扫描输出/VRR/外屏切换异常：检查 `PongAdrenoScanout.cpp` VRR 切频窗口、`pong_vrr=0/1` 启动开关及 `zizhan-klog-doctor.py` 的 `vrr_health` 与 `ZIZHAN_OUTER_POWER` 诊断。",
+        )
+    if any(k in blob for k in ("ZizhanAudioPlugIn", "PongAudioPlugIn", "audiomxd", "bluetoothd", "bt_compat18", "CS35L41", "QCA6490")):
+        return (
+            "AudioBT",
+            "命中音频/蓝牙守护进程异常：核查无人值守静音保护（`zizhan_pulse_dry=1`）、`ZizhanAudioWakeSync.h` 唤醒同步及 `bt.dylib` IBS 3 Mbps 退避状态。",
+        )
+    # 8. DU-265: EXC_RESOURCE & Background Telemetry Daemon
     if category == "EXC_RESOURCE" or exc == "EXC_RESOURCE":
         return (
             "EXC_RESOURCE",

@@ -910,6 +910,40 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(rep["probes"]["cam_sweep_pass_count"], 1)
             self.assertEqual(rep["probes"]["cam_lens_switch_count"], 2)
 
+    def test_du729_verify_wave_unlock_observability(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            # Wave with multiple screenshots but zero unlock/open_url signals -> flags warning
+            w_stuck = Path(td) / "wave-stuck"
+            (w_stuck / "shots").mkdir(parents=True)
+            img = b"\x89PNG\r\n\x1a\n" + b"\x33" * 10000
+            (w_stuck / "shots" / "01.png").write_bytes(img)
+            (w_stuck / "shots" / "02.png").write_bytes(img)
+            (w_stuck / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "Pong UI18: open url zizhancompat://camera/sweep\n",
+                encoding="utf-8",
+            )
+            rep_s = zctl.verify_wave_dir(w_stuck)
+            self.assertEqual(rep_s["probes"]["unlock_accepted_count"], 0)
+            self.assertEqual(rep_s["probes"]["open_url_dispatched_count"], 1)
+            self.assertIn("no_unlock_observed_in_klog", rep_s["warnings"])
+
+            # Wave with native home unlock -> no lockscreen warning
+            w_ok = Path(td) / "wave-unlocked"
+            (w_ok / "shots").mkdir(parents=True)
+            (w_ok / "shots" / "01.png").write_bytes(img)
+            (w_ok / "shots" / "02.png").write_bytes(img)
+            (w_ok / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "Pong UI18: native home request accepted=1\n"
+                "Pong UI18: main queue wake completed backlight=1 lockscreen=1\n",
+                encoding="utf-8",
+            )
+            rep_ok = zctl.verify_wave_dir(w_ok)
+            self.assertEqual(rep_ok["probes"]["unlock_accepted_count"], 2)
+            self.assertNotIn("no_unlock_observed_in_klog", rep_ok["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

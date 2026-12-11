@@ -1020,7 +1020,8 @@ static void *zdbg_delayed_input_thread(void *arg) {
         if (ms > 15000u) {
             ms = 15000u;
         }
-        usleep((useconds_t)ms * 1000u);
+        /* DU-727: Use nanosleep-backed zdbg_sleep_ms() so delays >= 1000 ms never hit POSIX usleep() EINVAL. */
+        zdbg_sleep_ms(ms);
         ZizhanDbgStatusResp st2;
         memset(&st2, 0, sizeof(st2));
         (void)zdbg_backend_ctl(&di->req, &st2);

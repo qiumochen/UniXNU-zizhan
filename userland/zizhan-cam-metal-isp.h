@@ -261,6 +261,37 @@ static const char kZizhanCamMetalIspMsl[] =
     "    outTex.write(half4(half(out_rgb.x), half(out_rgb.y), half(out_rgb.z), half(1.0h)), gid);\n"
     "}\n";
 
+/* DU-686: Bounded in-flight main-queue preview CGImage limiter.
+ * Prevents stale 960x720 BGRA frames (~2.76 MiB each) from queuing up on the main queue
+ * when the UI thread is busy, eliminating 64 MiB GPU window OutOfMemory(Device) bursts. */
+static inline int zizhan_cam_preview_inflight_try_acquire(uint32_t *inflight, uint32_t max_inflight)
+{
+    if (!inflight || max_inflight == 0u) {
+        return 0;
+    }
+    uint32_t cur = __atomic_load_n(inflight, __ATOMIC_ACQUIRE);
+    while (cur < max_inflight) {
+        if (__atomic_compare_exchange_n(inflight, &cur, cur + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline uint32_t zizhan_cam_preview_inflight_release(uint32_t *inflight)
+{
+    if (!inflight) {
+        return 0u;
+    }
+    uint32_t cur = __atomic_load_n(inflight, __ATOMIC_ACQUIRE);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(inflight, &cur, cur - 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return cur - 1u;
+        }
+    }
+    return 0u;
+}
+
 #ifdef __cplusplus
 }
 #endif

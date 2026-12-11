@@ -794,6 +794,34 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(bp["fell_back_total"], 0)
             self.assertEqual(bp["scattered_total"], 0)
 
+    def test_du690_dhcp_boot_only_vs_runtime_lost_discover(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "boot_only.txt"
+            j = Path(td) / "boot_only.json"
+            line = "PongWifi[6]: wifi-net: dhcp link#1 lost-discover first-out 1 out 6 (discover 5 request 1) in offer 1 nak 0 ack-after 17666 ms"
+            p.write_text("\n".join(["Darwin Kernel Version 24.6.0", line, line, line]) + "\n", encoding="utf-8")
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertIn(r.returncode, (0, 1))
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            wf = doc["wifi"]
+            self.assertEqual(wf["dhcp_lost_discover_links"], 1)
+            self.assertTrue(wf["dhcp_boot_only_lost_discover"])
+            self.assertEqual(wf["dhcp_runtime_lost_discover_links"], 0)
+            self.assertEqual(wf["dhcp_summary_repeat_lines"], 2)
+            self.assertTrue(any("仅开机 link#1" in w and "周期摘要重复=2" in w for w in doc["warnings"]))
+
+            p2 = Path(td) / "runtime.txt"
+            j2 = Path(td) / "runtime.json"
+            line2 = "PongWifi[6]: wifi-net: dhcp link#2 lost-discover first-out 1 out 6 (discover 5 request 1) in offer 1 nak 0 ack-after 12000 ms"
+            p2.write_text("\n".join(["Darwin Kernel Version 24.6.0", line, line2]) + "\n", encoding="utf-8")
+            self._run_doctor([str(p2), "--json", str(j2), "--quiet"])
+            doc2 = json.loads(j2.read_text(encoding="utf-8"))
+            wf2 = doc2["wifi"]
+            self.assertEqual(wf2["dhcp_lost_discover_links"], 2)
+            self.assertFalse(wf2["dhcp_boot_only_lost_discover"])
+            self.assertEqual(wf2["dhcp_runtime_lost_discover_links"], 1)
+            self.assertTrue(any("runtime_links=1" in w for w in doc2["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,6 +66,23 @@ int main(void)
     assert(in_ui.early_exit_only == 1u && in_ui.install_assistant_defaults == 1u);
     assert(in_ui.install_app_sandbox_cover_hook == 0u);
 
+    /* 6. DU-685: Background media/photo analysis XPC daemons early-exit with MPS/Metal guards only */
+    const char *media_daemons[] = {"mediaanalysisd-service", "mediaanalysisd", "photoanalysisd"};
+    for (unsigned i = 0u; i < sizeof(media_daemons) / sizeof(media_daemons[0]); ++i) {
+        assert(zizhan_ui18_is_media_analysis_process(media_daemons[i]));
+        assert(!zizhan_ui18_is_photos_process(media_daemons[i]));
+        ZizhanUi18ProcPlan p = zizhan_ui18_classify_process(media_daemons[i]);
+        assert(p.is_core_daemon_or_shell == 1u);
+        assert(p.early_exit_only == 1u);
+        assert(p.install_app_sandbox_cover_hook == 0u);
+        assert(p.install_cllocation_hook == 0u);
+        assert(p.install_avcapture_hook == 0u);
+        assert(p.install_photos_context_hook == 0u);
+    }
+    assert(!zizhan_ui18_is_media_analysis_process(NULL));
+    assert(!zizhan_ui18_is_media_analysis_process(""));
+    assert(!zizhan_ui18_is_media_analysis_process("MobileSlideShow"));
+
     puts("PASS photos-proc-match: Photos & MobileSlideShow receive both photos_context and outer 9:16 app hooks");
     return 0;
 }

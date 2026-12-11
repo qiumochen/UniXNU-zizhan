@@ -188,6 +188,31 @@ static void test_du282_1000_random_window_geometry_fuzz(void) {
   }
 }
 
+static void test_du691_rapid_10x_fold_unfold_with_lockscreen_banner(void) {
+  /* DU-691: 10x rapid fold/unfold + rotated screen + floating notification banner protection */
+  const ZizhanOuterRect inner_land = {0.0, 0.0, 1080.0, 958.0};
+  const ZizhanOuterRect inner_port = {0.0, 0.0, 958.0, 1080.0};
+  const ZizhanOuterRect banner = {360.0, 16.0, 360.0, 110.0};
+  for (unsigned cyc = 0u; cyc < 10u; ++cyc) {
+    const ZizhanOuterRect scr = (cyc & 1u) ? inner_port : inner_land;
+    ZizhanOuterRect cur = scr;
+    ZizhanOuterRect out = {0.0, 0.0, 0.0, 0.0};
+    /* Fold: fullscreen app narrows to 50% centered strip */
+    assert(zizhan_outer_fit_compute(1, 0, scr, cur, &out) == ZIZHAN_OUTER_FIT_APPLY);
+    const double exp_w = (scr.w >= 1000.0) ? 540.0 : (scr.w * 0.5);
+    assert(fabs(out.w - exp_w) < 0.1 && fabs(out.h - scr.h) < 0.1);
+    assert(fabs(out.x - (scr.w - exp_w) * 0.5) < 0.1);
+    /* Repeated layout pass while folded is idempotent NOOP */
+    assert(zizhan_outer_fit_compute(1, 1, scr, out, &cur) == ZIZHAN_OUTER_FIT_NOOP);
+    /* Lockscreen/notification floating banner window is never clobbered while folded */
+    assert(zizhan_outer_fit_compute(1, 0, scr, banner, &cur) == ZIZHAN_OUTER_FIT_NOOP);
+    /* Unfold: restores exact full screen bounds */
+    assert(zizhan_outer_fit_compute(0, 1, scr, out, &cur) == ZIZHAN_OUTER_FIT_RESTORE);
+    assert(fabs(cur.x) < 0.1 && fabs(cur.y) < 0.1 &&
+           fabs(cur.w - scr.w) < 0.1 && fabs(cur.h - scr.h) < 0.1);
+  }
+}
+
 int main(void) {
   test_du206_lid_and_outer_edge();
   test_du207_vrr_cadence_and_wrap();
@@ -195,6 +220,7 @@ int main(void) {
   test_du209_outer_window_geometry_guards();
   test_du241_multitouch_id_reuse_and_fold_seam_bounds();
   test_du282_1000_random_window_geometry_fuzz();
-  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards, DU-241/DU-282 1000-fuzz)");
+  test_du691_rapid_10x_fold_unfold_with_lockscreen_banner();
+  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards, DU-241/DU-282 1000-fuzz, DU-691 10x fold/banner)");
   return 0;
 }

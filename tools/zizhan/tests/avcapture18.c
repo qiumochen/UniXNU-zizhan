@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "../../../userland/zizhan-cam-proto.h"
+#include "../../../userland/zizhan-cam-metal-isp.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -539,6 +540,34 @@ static void test_objc_weak_lifecycle_and_reentrant_dealloc(void) {
 }
 #endif
 
+static void test_du686_preview_inflight_limiter(void) {
+    uint32_t inflight = 0u;
+    assert(zizhan_cam_preview_inflight_try_acquire(NULL, 1u) == 0);
+    assert(zizhan_cam_preview_inflight_try_acquire(&inflight, 0u) == 0);
+    assert(zizhan_cam_preview_inflight_release(NULL) == 0u);
+    assert(zizhan_cam_preview_inflight_release(&inflight) == 0u);
+
+    /* Single preview layer cap (max=1): second frame drops cleanly until first finishes */
+    assert(zizhan_cam_preview_inflight_try_acquire(&inflight, 1u) == 1);
+    assert(inflight == 1u);
+    assert(zizhan_cam_preview_inflight_try_acquire(&inflight, 1u) == 0);
+    assert(inflight == 1u);
+    assert(zizhan_cam_preview_inflight_release(&inflight) == 0u);
+    assert(inflight == 0u);
+    /* Extra release never underflows below 0 */
+    assert(zizhan_cam_preview_inflight_release(&inflight) == 0u);
+    assert(inflight == 0u);
+
+    /* Dual preview layers cap (max=2) */
+    assert(zizhan_cam_preview_inflight_try_acquire(&inflight, 2u) == 1);
+    assert(zizhan_cam_preview_inflight_try_acquire(&inflight, 2u) == 1);
+    assert(zizhan_cam_preview_inflight_try_acquire(&inflight, 2u) == 0);
+    assert(zizhan_cam_preview_inflight_release(&inflight) == 1u);
+    assert(zizhan_cam_preview_inflight_try_acquire(&inflight, 2u) == 1);
+    assert(zizhan_cam_preview_inflight_release(&inflight) == 1u);
+    assert(zizhan_cam_preview_inflight_release(&inflight) == 0u);
+}
+
 int main(void) {
     assert(sizeof(ZizhanCamFrameHeader) == 64u);
     test_ae_closed_loop();
@@ -546,6 +575,7 @@ int main(void) {
     test_cam04_orientation_bayer_hotpixel_and_denoise();
     test_stride_guards_and_rotated_qr_bbox();
     test_ci_qr_norm_and_layer_transform_math();
+    test_du686_preview_inflight_limiter();
 #ifdef ZIZHAN_AVCAP_OBJC_TEST
     test_objc_weak_lifecycle_and_reentrant_dealloc();
 #endif

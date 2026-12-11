@@ -222,6 +222,47 @@ class OsTrialIdempotencyTests(unittest.TestCase):
             )
             self.assertEqual(wait_f.read_text(encoding="utf-8"), "--timeout 120 --max-uptime 60")
 
+    def test_du688_build_init_uses_script_repo_and_codesigns(self) -> None:
+        """DU-688: os-trial-edit.py --init must compile from SCRIPT_REPO (not sealed UniXNU-zizhan) and codesign 4K+entitlements."""
+        import importlib.util
+
+        src = (REPO / "tools/zizhan/mac/os-trial-edit.py").read_text(encoding="utf-8")
+        self.assertIn('(SCRIPT_REPO / "userland/build-ipados18.py")', src)
+        self.assertIn('SCRIPT_REPO / "userland/init-entitlements.plist"', src)
+        self.assertIn('"--pagesize", "4096", "--entitlements"', src)
+
+        spec = importlib.util.spec_from_file_location("os_trial_edit_du688", REPO / "tools/zizhan/mac/os-trial-edit.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sample_cmd = [
+            "xcrun",
+            "--sdk",
+            "iphoneos",
+            "clang",
+            "-I/old/UniXNU-zizhan/userland/libmini",
+            '-DPONG_UI_EXTRA_PROCESSES=" old"',
+            "/old/UniXNU-zizhan/userland/libmini/start.S",
+            "/old/UniXNU-zizhan/userland/libmini/mini.c",
+            "/old/UniXNU-zizhan/userland/init.c",
+            "-o",
+            "/old/out/launchd",
+        ]
+        fixed = mod.rewrite_init_compile_cmd(
+            sample_cmd,
+            script_repo=REPO,
+            dev="/Applications/Xcode.app/Contents/Developer",
+            sdks=[],
+            extra_procs="usermanagerd MobileSlideShow mediaanalysisd-service",
+            out=Path("/tmp/test-init"),
+        )
+        self.assertIn("-I" + str(REPO / "userland/libmini"), fixed)
+        self.assertIn(str(REPO / "userland/init.c"), fixed)
+        self.assertIn(str(REPO / "userland/libmini/start.S"), fixed)
+        self.assertIn(str(REPO / "userland/libmini/mini.c"), fixed)
+        self.assertIn('-DPONG_UI_EXTRA_PROCESSES=" usermanagerd MobileSlideShow mediaanalysisd-service"', fixed)
+        self.assertEqual(fixed[fixed.index("-o") + 1], "/tmp/test-init")
+
 
 if __name__ == "__main__":
     unittest.main()

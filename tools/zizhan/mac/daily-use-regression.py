@@ -173,6 +173,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": False,
     },
     {
+        "id": "wave-phase40-v68",
+        "title": "gpu-v24 (phase37-v24-silent) + fix-phase40-v68-64g: E3 CJK Silent Notify Banner (DU-660), mediaanalysisd-service MPS Guard (DU-685), 6x Camera Sweep OOM=0 & g_sweep_cancel (DU-686/DU-629), Photos Favorite (DU-145/DU-598)",
+        "items": ["DU-660", "DU-685", "DU-686", "DU-689", "DU-145", "DU-598"],
+        "estimated_min": 18,
+        "needs_special_image": False,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

@@ -5569,6 +5569,15 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         }
         return;
     }
+    if(zizhan_ui18_is_media_analysis_process(name)) {
+        if(!boot_option("zizhan_mps_guard=0")) {
+            for(uint32_t i=0,n=_dyld_image_count();i<n;i++) {
+                nb_render_encoder_image(_dyld_get_image_header(i),_dyld_get_image_vmaddr_slide(i));
+            }
+            _dyld_register_func_for_add_image(nb_render_encoder_image);
+        }
+        return;
+    }
     photos_process=zizhan_ui18_is_photos_process(name);
     if(photos_process) {
         static dispatch_once_t photosOnce;

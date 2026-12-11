@@ -92,23 +92,51 @@ def build_ui(out):
     run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", str(out)])
 
 
-def build_init(out):
-    cmd = json.loads((TRIALS / "prepared/compile-command.json").read_text())
-    dev = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
-    sdks = sorted(Path(dev, "Platforms/iPhoneOS.platform/Developer/SDKs").glob("iPhoneOS[0-9]*.sdk"))
-    extra = re.search(r"-DPONG_UI_EXTRA_PROCESSES=\" ([^\"]*)\"", (REPO / "userland/build-ipados18.py").read_text())
-    if not extra:
-        sys.exit("build-ipados18.py has no PONG_UI_EXTRA_PROCESSES")
+def rewrite_init_compile_cmd(cmd, *, script_repo, dev, sdks, extra_procs, out):
+    """Rewrite prepared/compile-command.json so --init builds from SCRIPT_REPO with current PONG_UI_EXTRA_PROCESSES."""
+    src_userland = str(Path(script_repo) / "userland") + "/"
     fixed = []
     for x in cmd:
         x = re.sub(r"/Applications/Xcode[^/]*\.app/Contents/Developer", dev, x)
         if x.endswith(".sdk") and not Path(x).exists() and sdks:
             x = str(sdks[-1])
         if x.startswith("-DPONG_UI_EXTRA_PROCESSES="):
-            x = f'-DPONG_UI_EXTRA_PROCESSES=" {extra.group(1)}"'
+            x = f'-DPONG_UI_EXTRA_PROCESSES=" {extra_procs}"'
+        elif x.startswith("-I") and "/userland/" in x:
+            rel = x.split("/userland/", 1)[1]
+            cand = Path(script_repo) / "userland" / rel
+            if cand.exists():
+                x = "-I" + str(cand)
+        elif "/userland/" in x and not x.startswith("-"):
+            rel = x.split("/userland/", 1)[1]
+            cand = Path(script_repo) / "userland" / rel
+            if cand.is_file():
+                x = src_userland + rel
         fixed.append(x)
     fixed[fixed.index("-o") + 1] = str(out)
+    return fixed
+
+
+def build_init(out):
+    cmd = json.loads((TRIALS / "prepared/compile-command.json").read_text())
+    dev = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
+    sdks = sorted(Path(dev, "Platforms/iPhoneOS.platform/Developer/SDKs").glob("iPhoneOS[0-9]*.sdk"))
+    extra = re.search(r"-DPONG_UI_EXTRA_PROCESSES=\" ([^\"]*)\"", (SCRIPT_REPO / "userland/build-ipados18.py").read_text())
+    if not extra:
+        sys.exit("build-ipados18.py has no PONG_UI_EXTRA_PROCESSES")
+    fixed = rewrite_init_compile_cmd(
+        cmd,
+        script_repo=SCRIPT_REPO,
+        dev=dev,
+        sdks=sdks,
+        extra_procs=extra.group(1),
+        out=out,
+    )
     run(fixed, env=dict(os.environ, DEVELOPER_DIR=dev))
+    ent = SCRIPT_REPO / "userland/init-entitlements.plist"
+    if not ent.is_file():
+        sys.exit(f"missing {ent}")
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--entitlements", str(ent), str(out)])
 
 
 ACTIVE_DEVICE_WRITERS = (

@@ -387,6 +387,8 @@ def _extract_wifi(console_text: str) -> dict[str, Any]:
     )
     dhcp_links: dict[int, dict[str, Any]] = {}
     lost_discover_link_ids: set[int] = set()
+    seen_dhcp_sigs: set[tuple[int, str, int, int]] = set()
+    dhcp_summary_repeat_lines = 0
     for dm in dhcp_link_re.finditer(console_text):
         lid = int(dm.group(1))
         status = dm.group(2)
@@ -395,6 +397,11 @@ def _extract_wifi(console_text: str) -> dict[str, Any]:
         disc = int(dm.group(5))
         req = int(dm.group(6))
         ack_ms = int(dm.group(9))
+        sig = (lid, status, disc, ack_ms)
+        if sig in seen_dhcp_sigs:
+            dhcp_summary_repeat_lines += 1
+        else:
+            seen_dhcp_sigs.add(sig)
         if status == "lost-discover":
             lost_discover_link_ids.add(lid)
         dhcp_links[lid] = {
@@ -424,12 +431,16 @@ def _extract_wifi(console_text: str) -> dict[str, Any]:
     else:
         dhcp_tier = "slow_recovery"
 
+    runtime_lost_links = sum(1 for lid in lost_discover_link_ids if lid > 1)
     out: dict[str, Any] = {
         "observed": bool(rt_hits or mhi_hits or https_hits or dhcp_hits or dhcp_links),
         "error_lines": err_lines,
         "https_2xx_count": len(https_hits),
         "https_rx_bytes": sum(int(m.group(2)) for m in https_hits),
         "dhcp_lost_discover_links": len(lost_discover_link_ids),
+        "dhcp_boot_only_lost_discover": bool(lost_discover_link_ids and runtime_lost_links == 0 and lost_discover_link_ids == {1}),
+        "dhcp_runtime_lost_discover_links": runtime_lost_links,
+        "dhcp_summary_repeat_lines": dhcp_summary_repeat_lines,
         "dhcp_discover_tx_max": max((v["discover_tx"] for v in dhcp_links.values()), default=None),
         "dhcp_ack_after_ms": ack_ms_max,
         "dhcp_tier": dhcp_tier,
@@ -1250,10 +1261,18 @@ def analyze_klog(
 
     warnings: list[str] = []
     if wifi.get("dhcp_lost_discover_links", 0) > 0:
-        warnings.append(
-            f"Wi-Fi DHCP 发生 lost-discover（links={wifi['dhcp_lost_discover_links']}, "
-            f"discover_max={wifi.get('dhcp_discover_tx_max')}, ack_after={wifi.get('dhcp_ack_after_ms')} ms）"
-        )
+        if wifi.get("dhcp_boot_only_lost_discover"):
+            warnings.append(
+                f"Wi-Fi DHCP 仅开机 link#1 单次 lost-discover（运行期二次断连=0, "
+                f"周期摘要重复={wifi.get('dhcp_summary_repeat_lines', 0)}, "
+                f"discover_max={wifi.get('dhcp_discover_tx_max')}, ack_after={wifi.get('dhcp_ack_after_ms')} ms）"
+            )
+        else:
+            warnings.append(
+                f"Wi-Fi DHCP 发生 lost-discover（links={wifi['dhcp_lost_discover_links']}, "
+                f"runtime_links={wifi.get('dhcp_runtime_lost_discover_links', 0)}, "
+                f"discover_max={wifi.get('dhcp_discover_tx_max')}, ack_after={wifi.get('dhcp_ack_after_ms')} ms）"
+            )
     elif (wifi.get("dhcp_ack_after_ms") or 0) > 5000:
         warnings.append(f"Wi-Fi DHCP 确认偏慢（ack_after={wifi.get('dhcp_ack_after_ms')} ms > 5000 ms）")
     if (boot.get("clock_jump_max_s") or 0) >= 3600:

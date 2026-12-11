@@ -33,6 +33,8 @@
 #if !__has_feature(objc_arc)
 OBJC_EXPORT id objc_loadWeakRetained(id *location);
 OBJC_EXPORT void objc_destroyWeak(id *location);
+OBJC_EXPORT void *objc_autoreleasePoolPush(void);
+OBJC_EXPORT void objc_autoreleasePoolPop(void *pool);
 #endif
 
 /* Lazy dynamic bindings for ImageIO / CoreVideo / CoreMedia so system daemons loading
@@ -997,6 +999,7 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
     uint64_t metalUs = 0ull;
 
     if (gZCamMetalIsp.init_state == 1) {
+        void *mtlPool = objc_autoreleasePoolPush();
         const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         void *rawPtr = ((void *(*)(id, SEL))objc_msgSend)(gZCamMetalIsp.raw_buf, sel_registerName("contents"));
         void *prmPtr = ((void *(*)(id, SEL))objc_msgSend)(gZCamMetalIsp.param_buf, sel_registerName("contents"));
@@ -1060,6 +1063,7 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
                 }
             }
         }
+        objc_autoreleasePoolPop(mtlPool);
     }
 
     if (!metalOk) {
@@ -1339,12 +1343,20 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
         fflush(stderr);
     }
 
-    /* 1. Push CGImage to all attached AVCaptureVideoPreviewLayers on main queue */
+    /* 1. Push CGImage to all attached AVCaptureVideoPreviewLayers on main queue.
+     * DU-686: Bound in-flight main-queue preview frames to avoid queuing multiple 2.76 MiB
+     * CGImages when the main thread is busy (prevents 64 MiB GPU window OutOfMemory bursts). */
+    static uint32_t gZCamPreviewInflight = 0u;
+    const uint32_t maxInflight = (nPrev > 0) ? (uint32_t)nPrev : 1u;
     const int qCtrl = zizhan_cam_ctl_query();
     const int lidClosed = (int)(((uint32_t)qCtrl >> 6) & 1u);
     const bool allowLayerRot = !boot_option("zizhan_cam_layer_rot=0");
     for (CFIndex i = 0; i < nPrev; ++i) {
-        id layer = layersSnap[i]; /* ownership of snapshot retain moves into async block */
+        id layer = layersSnap[i]; /* ownership of snapshot retain */
+        if (!zizhan_cam_preview_inflight_try_acquire(&gZCamPreviewInflight, maxInflight)) {
+            ((void(*)(id, SEL))objc_msgSend)(layer, sel_registerName("release"));
+            continue;
+        }
         CGImageRetain(cgImg);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (allowLayerRot) {
@@ -1377,6 +1389,7 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
             ((void(*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), (id)cgImg);
             CGImageRelease(cgImg);
             ((void(*)(id, SEL))objc_msgSend)(layer, sel_registerName("release"));
+            (void)zizhan_cam_preview_inflight_release(&gZCamPreviewInflight);
         });
     }
 
@@ -1860,7 +1873,9 @@ static void zcam_sess_start(id self, SEL _cmd) {
         dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC),
                                   50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(t, ^{
+            void *tickPool = objc_autoreleasePoolPush();
             zcam_pump_tick(ctx);
+            objc_autoreleasePoolPop(tickPool);
         });
         ctx->timer = t;
     }
@@ -1885,6 +1900,8 @@ static void zcam_sess_stop(id self, SEL _cmd) {
     if (!ctx) {
         return;
     }
+    id layersToClear[ZIZHAN_CAM_MAX_PREVIEW_LAYERS];
+    unsigned nLayersToClear = 0u;
     pthread_mutex_lock(&ctx->state_lock);
     if (!ctx->running) {
         pthread_mutex_unlock(&ctx->state_lock);
@@ -1897,11 +1914,28 @@ static void zcam_sess_stop(id self, SEL _cmd) {
     if (q) {
         dispatch_retain(q);
     }
+    for (unsigned i = 0u; i < ZIZHAN_CAM_MAX_PREVIEW_LAYERS; ++i) {
+        if (ctx->preview_layer_used[i]) {
+            id lyr = objc_loadWeakRetained(&ctx->preview_layers[i]);
+            if (lyr) {
+                layersToClear[nLayersToClear++] = lyr;
+            }
+        }
+    }
     pthread_mutex_unlock(&ctx->state_lock);
 
     if (t) {
         dispatch_source_cancel(t);
         dispatch_release(t);
+    }
+    /* DU-686: Drop the retained preview CGImage on stopRunning so QuartzCore immediately
+     * releases its 960x720 GPU backing texture inside 64 MiB KindLight client windows. */
+    for (unsigned i = 0u; i < nLayersToClear; ++i) {
+        id layer = layersToClear[i];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ((void(*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), nil);
+            ((void(*)(id, SEL))objc_msgSend)(layer, sel_registerName("release"));
+        });
     }
     (void)zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_OFF);
     if (q) {

@@ -944,6 +944,32 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(rep_ok["probes"]["unlock_accepted_count"], 2)
             self.assertNotIn("no_unlock_observed_in_klog", rep_ok["warnings"])
 
+    def test_du734_verify_wave_sensors40_health(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave-gm2"
+            wd.mkdir(parents=True)
+            (wd / "klog.txt").write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "Zizhan sensors HID: gyro opened compass opened compass_type=2",
+                        "ZIZHAN_COMPAT_SENSORS40: ok=1 sec=20 p1=100/98/90/80 tot=500/495/470/420 post_resumed=1",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            self.assertEqual(rep["verdict"], "PASS")
+            s40 = rep["sensors40_health"]
+            self.assertTrue(s40["hid_compass_typed_mode"])
+            self.assertEqual(s40["acc_max"], 500)
+            self.assertEqual(s40["gyr_max"], 495)
+            self.assertEqual(s40["mag_max"], 470)
+            self.assertEqual(s40["dm_max"], 420)
+            self.assertTrue(s40["post_resumed"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1161,7 +1161,24 @@ def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
     hid_compass_opened = bool(re.search(r"Zizhan sensors HID:[^\r\n]*\bcompass opened\b", console_text))
     hid_gyro_samples = len(re.findall(r"Zizhan sensors HID:\s+gyro\s+-?\d", console_text))
     hid_compass_samples = len(re.findall(r"Zizhan sensors HID:\s+compass\s+-?\d", console_text))
+    hid_compass_typed_mode = bool(
+        re.search(r"zizhan_hid_gyro_mag=2\b|Zizhan sensors HID:[^\r\n]*(?:compass_type=2|CreateCompassEventWithType|typed compass)", console_text)
+    )
+    cm_acc_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS40_P1:[^\r\n]*\bacc=(\d+)\b", console_text)]
     cm_gyr_counts = [int(m) for m in re.findall(r"\bgyr=(\d+)\b", console_text)]
+    cm_mag_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS40_P1:[^\r\n]*\bmag=(\d+)\b", console_text)]
+    cm_dm_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS40_P1:[^\r\n]*\bdm=(\d+)\b", console_text)]
+    cm_post_resumed = False
+    for m_s40 in re.finditer(
+        r"ZIZHAN_COMPAT_SENSORS40:\s+ok=(\d+)\s+sec=\d+\s+p1=\d+/\d+/\d+/\d+\s+tot=(\d+)/(\d+)/(\d+)/(\d+)\s+post_resumed=(\d+)",
+        console_text,
+    ):
+        cm_acc_counts.append(int(m_s40.group(2)))
+        cm_gyr_counts.append(int(m_s40.group(3)))
+        cm_mag_counts.append(int(m_s40.group(4)))
+        cm_dm_counts.append(int(m_s40.group(5)))
+        if int(m_s40.group(6)) != 0:
+            cm_post_resumed = True
     return {
         "slpi_lines": len(slpi_lines),
         "slpi_ready": slpi_ready,
@@ -1179,7 +1196,12 @@ def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
         "hid_compass_opened": hid_compass_opened,
         "hid_gyro_samples": hid_gyro_samples,
         "hid_compass_samples": hid_compass_samples,
+        "hid_compass_typed_mode": hid_compass_typed_mode,
+        "coremotion_acc_max": max(cm_acc_counts) if cm_acc_counts else 0,
         "coremotion_gyr_max": max(cm_gyr_counts) if cm_gyr_counts else 0,
+        "coremotion_mag_max": max(cm_mag_counts) if cm_mag_counts else 0,
+        "coremotion_dm_max": max(cm_dm_counts) if cm_dm_counts else 0,
+        "coremotion_post_resumed": cm_post_resumed,
     }
 
 

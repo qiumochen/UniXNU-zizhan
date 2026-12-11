@@ -201,6 +201,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": True,
     },
     {
+        "id": "wave-gyromag2-v24",
+        "title": "gpu-v24 (phase45-v24-gyromag2-silent, zizhan_hid_gyro_mag=2) 40 Hz CoreMotion Typed Compass Comparison (DU-543/DU-599/DU-734)",
+        "items": ["DU-543", "DU-599", "DU-734"],
+        "estimated_min": 6,
+        "needs_special_image": True,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

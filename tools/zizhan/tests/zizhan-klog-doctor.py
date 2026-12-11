@@ -851,6 +851,34 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(sv["vrr_quarantines"], 0)
             self.assertEqual(sv["vrr_errors"], 0)
 
+    def test_du734_sensors40_and_typed_compass_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "gm2.txt"
+            j = Path(td) / "gm2.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "Zizhan sensors HID: gyro opened compass opened compass_type=2",
+                        "ZIZHAN_COMPAT_SENSORS40_P1: acc=140 gyr=138 mag=120 dm=110 avail=1/1/1/1",
+                        "ZIZHAN_COMPAT_SENSORS40: ok=1 sec=20 p1=140/138/120/110 tot=680/675/590/540 post_resumed=1",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sv = json.loads(j.read_text(encoding="utf-8"))["slpi_vrr"]
+            self.assertTrue(sv["hid_gyro_opened"])
+            self.assertTrue(sv["hid_compass_opened"])
+            self.assertTrue(sv["hid_compass_typed_mode"])
+            self.assertEqual(sv["coremotion_acc_max"], 680)
+            self.assertEqual(sv["coremotion_gyr_max"], 675)
+            self.assertEqual(sv["coremotion_mag_max"], 590)
+            self.assertEqual(sv["coremotion_dm_max"], 540)
+            self.assertTrue(sv["coremotion_post_resumed"])
+
 
 if __name__ == "__main__":
     unittest.main()

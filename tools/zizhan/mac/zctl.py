@@ -882,6 +882,16 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
         "skips_max": int(slpi_vrr_obj.get("vrr_skips_max") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
         "errors": int(slpi_vrr_obj.get("vrr_errors") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
     }
+    sensors40_health = {
+        "hid_gyro_opened": bool(slpi_vrr_obj.get("hid_gyro_opened")) if isinstance(slpi_vrr_obj, dict) else False,
+        "hid_compass_opened": bool(slpi_vrr_obj.get("hid_compass_opened")) if isinstance(slpi_vrr_obj, dict) else False,
+        "hid_compass_typed_mode": bool(slpi_vrr_obj.get("hid_compass_typed_mode")) if isinstance(slpi_vrr_obj, dict) else False,
+        "acc_max": int(slpi_vrr_obj.get("coremotion_acc_max") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
+        "gyr_max": int(slpi_vrr_obj.get("coremotion_gyr_max") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
+        "mag_max": int(slpi_vrr_obj.get("coremotion_mag_max") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
+        "dm_max": int(slpi_vrr_obj.get("coremotion_dm_max") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
+        "post_resumed": bool(slpi_vrr_obj.get("coremotion_post_resumed")) if isinstance(slpi_vrr_obj, dict) else False,
+    }
     anomalies = klog_doc.get("gpu_surface_anomalies") if isinstance(klog_doc, dict) else {}
     camera_imx766 = klog_doc.get("camera_imx766") if isinstance(klog_doc, dict) else {}
     sleep_obj = klog_doc.get("sleep") if isinstance(klog_doc, dict) else {}
@@ -947,6 +957,7 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
         "gpu_surface_anomalies": anomalies or {},
         "gpu_bo_pool": gpu_bo_pool,
         "vrr_health": vrr_health,
+        "sensors40_health": sensors40_health,
         "camera_imx766": camera_imx766 or {},
         "sleep_health": sleep_health,
         "probes": probes,

@@ -1198,6 +1198,56 @@ static inline int zizhan_ipa_nested_symlink_safe(const char *bundle_rel_path, co
     return 1;
 }
 
+/* DU-273: Pure-C :8088 install concurrency mutex & interrupted .part upload staleness helpers. */
+typedef struct {
+    uint32_t busy;
+    uint32_t conflict_count;
+    uint64_t active_job_id;
+} ZizhanInstallLock;
+
+static inline int zizhan_ipa_install_lock_try_acquire(ZizhanInstallLock *lk, uint64_t job_id) {
+    if (!lk || job_id == 0u) {
+        return 0;
+    }
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&lk->busy, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&lk->conflict_count, 1u, __ATOMIC_RELAXED);
+        return 0; /* Caller returns HTTP 409 Conflict */
+    }
+    lk->active_job_id = job_id;
+    return 1;
+}
+
+static inline int zizhan_ipa_install_lock_release(ZizhanInstallLock *lk, uint64_t job_id) {
+    if (!lk || job_id == 0u) {
+        return 0;
+    }
+    if (__atomic_load_n(&lk->busy, __ATOMIC_ACQUIRE) == 0u || lk->active_job_id != job_id) {
+        return 0;
+    }
+    lk->active_job_id = 0u;
+    __atomic_store_n(&lk->busy, 0u, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static inline int zizhan_ipa_part_is_stale(
+    uint64_t expected_bytes,
+    uint64_t received_bytes,
+    int stream_eof_clean,
+    uint64_t idle_sec,
+    uint64_t max_idle_sec) {
+    if (!stream_eof_clean) {
+        return 1; /* Interrupted upload MUST unlink .part before accepting retries */
+    }
+    if (expected_bytes > 0u && received_bytes != expected_bytes) {
+        return 1; /* Truncated or oversized .part file */
+    }
+    if (max_idle_sec > 0u && idle_sec >= max_idle_sec) {
+        return 1; /* Abandoned .part older than retention window */
+    }
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -616,6 +616,44 @@ class IpaCompatHostTests(unittest.TestCase):
             self.assertIn("a2.ipa", md)
             self.assertIn("IPA 静态兼容性分级预检报告", md)
 
+    def test_du274_tipa_support_frameworks_share_and_missing_rpath(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du274-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            bdir = td_p / "tipas"
+            bdir.mkdir()
+            # .tipa package linking a missing @rpath/libswiftCoreMedia.dylib (SameBoy signature) + bundled Frameworks payload
+            mbin = build_macho_arm64(
+                dylibs=[
+                    "/System/Library/Frameworks/UIKit.framework/UIKit",
+                    "@rpath/libswiftCoreMedia.dylib",
+                ],
+                entitlements={"application-identifier": "TEAM.com.example.tipa"},
+            )
+            write_synthetic_ipa(
+                bdir / "Tool.tipa",
+                app_name="Tool",
+                bundle_id="com.example.tipa",
+                main_bin=mbin,
+                extra_entries=[
+                    ("Payload/Tool.app/Frameworks/Helper.framework/Helper", b"\x00" * 4096, None),
+                ],
+            )
+            out_json = work_dir / "tipa.json"
+            r = self._run_compat([
+                "preflight", "--batch-dir", str(bdir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["count"], 1)
+            it = doc["items"][0]
+            self.assertEqual(it["ipa_name"], "Tool.tipa")
+            self.assertEqual(it["frameworks_bytes"], 4096)
+            self.assertGreater(it["frameworks_share_pct"], 0.0)
+            self.assertIn("libswiftCoreMedia.dylib", it["missing_rpath_dylibs"])
+            self.assertIn("WARN_MISSING_RPATH_DYLIB:libswiftCoreMedia.dylib", it["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

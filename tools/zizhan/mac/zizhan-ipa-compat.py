@@ -531,6 +531,9 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         "unweakened_injected_dylibs": [],
         "cd_ident_mismatches": [],
         "frameworks": [],
+        "frameworks_bytes": 0,
+        "frameworks_share_pct": 0.0,
+        "missing_rpath_dylibs": [],
         "engine_tags": [],
         "warnings": [],
         "binaries_inspected": 0,
@@ -618,6 +621,22 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
             base["reject_reason"] = f"MISSING_MAIN_EXECUTABLE:{exec_name}"
             return base
 
+        # DU-274: Compute Frameworks/ uncompressed size share & index bundled framework/dylib basenames.
+        total_uncomp = 0
+        fw_uncomp = 0
+        bundled_rpath_names: set[str] = set()
+        fw_prefix = app_prefix + "Frameworks/"
+        for zi in zf.infolist():
+            total_uncomp += int(zi.file_size)
+            if zi.filename.startswith(fw_prefix):
+                fw_uncomp += int(zi.file_size)
+                bn = Path(zi.filename).name
+                if bn:
+                    bundled_rpath_names.add(bn)
+        base["frameworks_bytes"] = fw_uncomp
+        base["frameworks_share_pct"] = round((fw_uncomp * 100.0 / total_uncomp), 2) if total_uncomp > 0 else 0.0
+        missing_rpath: list[str] = []
+
         fw_set: set[str] = set()
         engines: set[str] = set()
         warnings: list[str] = []
@@ -688,6 +707,14 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                 fw_m = re.search(r"/([^/]+)\.framework/", dp)
                 short = fw_m.group(1) if fw_m else Path(dp).name
                 fw_set.add(short)
+                # DU-274: Flag non-weak @rpath/*.dylib missing from Payload/*.app/Frameworks/ (e.g. SameBoy libswiftCoreMedia)
+                if idx == 0 and not is_weak and dp.startswith("@rpath/") and dp_low.endswith(".dylib"):
+                    rname = Path(dp).name
+                    if rname not in bundled_rpath_names and rname not in missing_rpath:
+                        missing_rpath.append(rname)
+                        w_rp = f"WARN_MISSING_RPATH_DYLIB:{rname}"
+                        if w_rp not in warnings:
+                            warnings.append(w_rp)
                 if short in ("Metal", "MetalKit", "SceneKit"):
                     engines.add("Metal")
                 elif short == "UnityFramework":
@@ -744,6 +771,7 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         base["unweakened_injected_dylibs"] = injected_dylibs
         base["cd_ident_mismatches"] = cd_mismatches
         base["frameworks"] = sorted(fw_set)
+        base["missing_rpath_dylibs"] = sorted(missing_rpath)
         base["engine_tags"] = sorted(engines)
         base["warnings"] = warnings
 
@@ -1538,7 +1566,9 @@ def _resolve_ipa_inputs(ipa: str | None, ipa_dir: str | None, src: Path) -> list
     d = Path(raw_dir) if raw_dir else (src / "work/ipa-compat/ipas")
     if not d.is_dir():
         return []
-    return sorted(p for p in d.iterdir() if p.is_file() and p.name.lower().endswith(".ipa"))
+    return sorted(
+        p for p in d.iterdir() if p.is_file() and p.name.lower().endswith((".ipa", ".tipa"))
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1600,7 +1630,11 @@ def main(argv: list[str] | None = None) -> int:
         md_p = assert_outside_repo(args.export_md, "export-md") if getattr(args, "export_md", "") else None
         if getattr(args, "batch_dir", ""):
             bdir = Path(args.batch_dir)
-            ipas = sorted(p for p in bdir.rglob("*.ipa") if p.is_file()) if bdir.is_dir() else []
+            ipas = (
+                sorted(p for p in bdir.rglob("*") if p.is_file() and p.name.lower().endswith((".ipa", ".tipa")))
+                if bdir.is_dir()
+                else []
+            )
         else:
             ipas = _resolve_ipa_inputs(args.ipa or None, args.ipa_dir or None, src)
         dsc_p = Path(args.dsc_dir) if args.dsc_dir else None

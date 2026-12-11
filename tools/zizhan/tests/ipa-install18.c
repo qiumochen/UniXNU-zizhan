@@ -642,6 +642,32 @@ static void test_du257_oversized_entitlements_and_codesig_overflow_fuzz(void) {
     free(bin);
 }
 
+static void test_du273_concurrent_install_mutex_and_part_cleanup(void) {
+    ZizhanInstallLock lk = {0u, 0u, 0u};
+    /* Null / zero job rejected safely */
+    assert(zizhan_ipa_install_lock_try_acquire(NULL, 1u) == 0);
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 0u) == 0);
+    /* First caller acquires; second concurrent POST /install gets 409 conflict */
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 101u) == 1);
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 102u) == 0);
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 103u) == 0);
+    assert(lk.conflict_count == 2u);
+    /* Wrong job_id cannot release another job's lock */
+    assert(zizhan_ipa_install_lock_release(&lk, 102u) == 0);
+    assert(lk.busy == 1u);
+    /* Owner releases cleanly -> next job succeeds */
+    assert(zizhan_ipa_install_lock_release(&lk, 101u) == 1);
+    assert(zizhan_ipa_install_lock_release(&lk, 101u) == 0); /* double release safe */
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 202u) == 1);
+    assert(zizhan_ipa_install_lock_release(&lk, 202u) == 1);
+
+    /* .part upload staleness / interrupted stream cleanup rules */
+    assert(zizhan_ipa_part_is_stale(1048576u, 1048576u, 1, 5u, 300u) == 0);
+    assert(zizhan_ipa_part_is_stale(1048576u, 524288u, 0, 1u, 300u) == 1);  /* interrupted stream */
+    assert(zizhan_ipa_part_is_stale(1048576u, 524288u, 1, 1u, 300u) == 1);  /* truncated EOF */
+    assert(zizhan_ipa_part_is_stale(1048576u, 1048576u, 1, 300u, 300u) == 1); /* idle timeout */
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -655,6 +681,7 @@ int main(void) {
     test_du218_plist_utf8_and_symlink_fuzz();
     test_du239_batch16_sequential_resign_and_headroom();
     test_du257_oversized_entitlements_and_codesig_overflow_fuzz();
+    test_du273_concurrent_install_mutex_and_part_cleanup();
     puts("PASS ipa-install18");
     return 0;
 }

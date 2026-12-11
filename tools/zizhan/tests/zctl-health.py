@@ -647,6 +647,25 @@ class TestZctlHealth(unittest.TestCase):
             self.assertIn("mtl_has_uma=false", chk_bad["failed_checks"])
             self.assertTrue(any(w.startswith("gfxprobe_failed:") for w in rep_bad["warnings"]))
 
+    def test_du517_verify_wave_tg_mem_and_fullsmoke_summary(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave_517"
+            wd.mkdir(parents=True)
+            (wd / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                'ZIZHAN_COMPAT_GFXPROBE: {"ok":1,"iosurface_21504x1_l008":true,'
+                '"mtl_arch_name":"applegpu_g9p","mtl_workset_bytes":268435456,'
+                '"mtl_max_buf_bytes":268435456,"mtl_tg_mem_bytes":32768,"mtl_has_uma":true}\n'
+                'ZIZHAN_COMPAT_FULLSMOKE: {"passed":3,"total":4,"ok":0,"checks":{"keychain":true,"sqlite":true,"webkit":true,"notify":false}}\n',
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            pr = rep["probes"]
+            self.assertTrue(pr["gfxprobe_checks"]["mtl_tg_mem_ok"])
+            self.assertTrue(pr["gfxprobe_checks"]["all_ok"])
+            self.assertEqual(pr["fullsmoke_summary"], {"passed": 3, "total": 4, "failed_keys": ["notify"]})
+
 
 if __name__ == "__main__":
     unittest.main()

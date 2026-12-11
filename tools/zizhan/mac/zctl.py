@@ -601,6 +601,7 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
     """DU-445/DU-481: Extract ZIZHAN_COMPAT_GFXPROBE JSON, Photos GPU slot size, Camera video,
     MIInstallerClient install counts, and short voluntary exit(0) processes (e.g. anti-tamper)."""
     gfxprobe: dict[str, object] | None = None
+    fullsmoke: dict[str, object] | None = None
     photos_slots: list[dict[str, object]] = []
     cam_video_saved = 0
     mi_ok: list[str] = []
@@ -617,6 +618,14 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
                     gfxprobe = parsed
+            except json.JSONDecodeError:
+                pass
+        if "ZIZHAN_COMPAT_FULLSMOKE:" in line:
+            raw_fs = line.split("ZIZHAN_COMPAT_FULLSMOKE:", 1)[1].strip()
+            try:
+                parsed_fs = json.loads(raw_fs)
+                if isinstance(parsed_fs, dict):
+                    fullsmoke = parsed_fs
             except json.JSONDecodeError:
                 pass
         if ("Photos" in line or "MobileSlideShow" in line) and "slot " in line and "MiB" in line:
@@ -663,18 +672,36 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
             has_uma_ok = bool(gfxprobe.get("mtl_has_uma") is True)
             if not has_uma_ok:
                 failed.append("mtl_has_uma=false")
+        tg_mem_ok: bool | None = None
+        if "mtl_tg_mem_bytes" in gfxprobe:
+            tg = int(gfxprobe.get("mtl_tg_mem_bytes") or 0)
+            tg_mem_ok = tg >= 16384
+            if not tg_mem_ok:
+                failed.append(f"mtl_tg_mem_bytes={tg}")
         gfxprobe_checks = {
             "mtl_arch_valid": arch_valid,
             "mtl_workset_ok": workset_ok,
             "iosurface_1d_ok": iosurf_ok,
             "mtl_max_buf_ok": max_buf_ok,
             "mtl_has_uma_ok": has_uma_ok,
+            "mtl_tg_mem_ok": tg_mem_ok,
             "all_ok": len(failed) == 0,
             "failed_checks": failed,
+        }
+    fullsmoke_summary: dict[str, object] | None = None
+    if isinstance(fullsmoke, dict):
+        src_checks = fullsmoke.get("checks") if isinstance(fullsmoke.get("checks"), dict) else fullsmoke
+        bool_items = {k: v for k, v in src_checks.items() if isinstance(v, bool)}
+        fullsmoke_summary = {
+            "passed": sum(1 for v in bool_items.values() if v),
+            "total": len(bool_items),
+            "failed_keys": sorted(k for k, v in bool_items.items() if not v),
         }
     return {
         "gfxprobe": gfxprobe,
         "gfxprobe_checks": gfxprobe_checks,
+        "fullsmoke": fullsmoke,
+        "fullsmoke_summary": fullsmoke_summary,
         "photos_gpu_slots": photos_slots,
         "camera_videos_saved": cam_video_saved,
         "mi_install_ok_count": len(mi_ok),

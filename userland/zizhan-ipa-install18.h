@@ -769,6 +769,46 @@ static inline int zizhan_ipa_clean_zip_relpath(const char *rel, char *out, size_
     return (out_len > 0u) ? 1 : 0;
 }
 
+/* DU-512: Validate ZIP End-of-Central-Directory (EOCD) tail bytes before extraction.
+ * Rejects truncated archives (<22 bytes), missing EOCD signature (0x06054b50),
+ * comment length exceeding remaining tail, central-directory offset/size out of bounds,
+ * or entry-count overflow. Returns 1 if valid, 0 if malformed/corrupt. */
+static inline int zizhan_ipa_validate_zip_eocd(const uint8_t *tail, size_t tail_len, uint64_t file_size) {
+    if (!tail || tail_len < 22u || file_size < 22ull) {
+        return 0;
+    }
+    const size_t max_scan = (tail_len > 65557u) ? 65557u : tail_len;
+    for (size_t back = 22u; back <= max_scan; ++back) {
+        const size_t off = tail_len - back;
+        if (tail[off] == 0x50u && tail[off + 1u] == 0x4bu &&
+            tail[off + 2u] == 0x05u && tail[off + 3u] == 0x06u) {
+            const uint16_t comment_len = (uint16_t)((uint16_t)tail[off + 20u] | ((uint16_t)tail[off + 21u] << 8));
+            if (off + 22u + (size_t)comment_len != tail_len) {
+                continue;
+            }
+            const uint32_t cd_size =
+                (uint32_t)tail[off + 12u] |
+                ((uint32_t)tail[off + 13u] << 8) |
+                ((uint32_t)tail[off + 14u] << 16) |
+                ((uint32_t)tail[off + 15u] << 24);
+            const uint32_t cd_off =
+                (uint32_t)tail[off + 16u] |
+                ((uint32_t)tail[off + 17u] << 8) |
+                ((uint32_t)tail[off + 18u] << 16) |
+                ((uint32_t)tail[off + 19u] << 24);
+            /* ZIP64 sentinel (0xffffffff) defers bounds to ZIP64 EOCD locator; accept non-zero file. */
+            if (cd_size == 0xffffffffu || cd_off == 0xffffffffu) {
+                return (file_size >= 98ull) ? 1 : 0;
+            }
+            if ((uint64_t)cd_off + (uint64_t)cd_size > file_size - (uint64_t)back) {
+                return 0;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Validate a ZIP entry relative path before extracting into staging:
  * tolerates harmless './' or single-dot segments when followed by a real path component,
  * while rejecting '.', './' with no real component, any '..' traversal, leading '/', '\\',

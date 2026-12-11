@@ -795,6 +795,40 @@ static void test_du315_three_slice_universal_fat_and_unaligned_fuzz(void) {
     free(fat);
 }
 
+static void test_du512_zip_eocd_and_traversal_fuzz(void) {
+    /* 1. Valid minimal ZIP EOCD (0-byte comment, cd_off=100, cd_size=200 in 500B file) */
+    uint8_t eocd[32];
+    memset(eocd, 0, sizeof(eocd));
+    eocd[0] = 0x50u; eocd[1] = 0x4bu; eocd[2] = 0x05u; eocd[3] = 0x06u;
+    eocd[12] = 200u; /* cd_size = 200 */
+    eocd[16] = 100u; /* cd_off = 100 */
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 22u, 500ull) == 1);
+
+    /* 2. Valid EOCD with 6-byte trailing comment */
+    eocd[20] = 6u;
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 28u, 500ull) == 1);
+    /* Wrong comment length -> rejected */
+    eocd[20] = 10u;
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 28u, 500ull) == 0);
+    eocd[20] = 0u;
+
+    /* 3. Central directory overlapping EOCD or exceeding file_size -> rejected */
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 22u, 321ull) == 0); /* 100+200 > 321-22=299 */
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 22u, 322ull) == 1); /* 100+200 == 300 */
+
+    /* 4. Truncated / NULL / bad signature -> rejected */
+    assert(zizhan_ipa_validate_zip_eocd(NULL, 22u, 500ull) == 0);
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 21u, 500ull) == 0);
+    eocd[0] = 0x00u;
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 22u, 500ull) == 0);
+
+    /* 5. Nested traversal / control char / NUL-truncated paths -> rejected */
+    assert(zizhan_ipa_safe_zip_relpath("Payload/App.app/../../etc/passwd") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("Payload/App.app/sub\r\n/bad") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("Payload\\App.app\\bin") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("./Payload/App.app/Info.plist") == 1);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -811,6 +845,7 @@ int main(void) {
     test_du273_concurrent_install_mutex_and_part_cleanup();
     test_du294_deep_appex_paths_and_oversized_codedirectory_fuzz();
     test_du315_three_slice_universal_fat_and_unaligned_fuzz();
+    test_du512_zip_eocd_and_traversal_fuzz();
     puts("PASS ipa-install18");
     return 0;
 }

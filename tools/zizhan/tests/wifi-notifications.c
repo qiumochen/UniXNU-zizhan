@@ -101,9 +101,39 @@ int main(void)
     assert(pong_wifi_linkon_delay_ms(true, false, false, 250u) == 0u);
     assert(pong_wifi_linkon_delay_ms(false, true, false, 250u) == 0u);
     assert(pong_wifi_linkon_delay_ms(true, true, true, 250u) == 0u);
+    /* DU-343: Rapid 5 GHz BSSID/channel roam sequence (ch36 -> down -> ch149 ->
+     * stale-gen discard on failure -> clean ch149 re-assoc) must preserve
+     * monotonic generation order and never replay superseded link-up edges. */
+    pong_wifi_notification_reset(&q);
+    const struct pong_wifi_notification roam_seq[] = {
+        {3, 0, -48, 1, 200}, /* initial 5 GHz ch36 assoc */
+        {4, 0, 0, 0, 201},   /* fast roam disassoc */
+        {3, 0, -39, 1, 202}, /* 5 GHz ch149 new BSSID assoc */
+    };
+    for (unsigned i = 0; i < sizeof(roam_seq) / sizeof(roam_seq[0]); ++i) {
+        assert(pong_wifi_notification_push(&q, roam_seq[i]));
+    }
+    unsigned prev_gen = 0;
+    for (unsigned i = 0; i < sizeof(roam_seq) / sizeof(roam_seq[0]); ++i) {
+        assert(pong_wifi_notification_pop(&q, &out));
+        assert(out.gen > prev_gen);
+        assert(out.kind == roam_seq[i].kind && out.rssi == roam_seq[i].rssi);
+        prev_gen = out.gen;
+    }
+    /* Mid-roam link failure wipes queued stale-gen assoc before publishing down. */
+    assert(pong_wifi_notification_push(&q, roam_seq[0]));
+    pong_wifi_notification_reset(&q);
+    struct pong_wifi_notification roam_fail = {4, -1, 0, 0, 203};
+    struct pong_wifi_notification roam_recover = {3, 0, -41, 1, 204};
+    assert(pong_wifi_notification_push(&q, roam_fail));
+    assert(pong_wifi_notification_push(&q, roam_recover));
+    assert(pong_wifi_notification_pop(&q, &out) && out.kind == 4 && out.gen == 203);
+    assert(pong_wifi_notification_pop(&q, &out) && out.kind == 3 && out.gen == 204);
+    assert(!pong_wifi_notification_pop(&q, &out));
     puts("PASS: notification FIFO preserves link edges, bounds occupancy and removes stale completions on failure");
     puts("PASS: join delivery publishes SSID/BSSID/RSN before KEV_DL_LINK_ON, failures never link on");
     puts("PASS: zizhan_wifi_notify_legacy=1 restores link-on first with the same event set");
     puts("PASS: WPA2 link-on settle delay respects keyed/legacy/clamp bounds");
+    puts("PASS: DU-343 5 GHz BSSID roam preserves monotonic generation order and discards stale assoc on failure");
     return 0;
 }

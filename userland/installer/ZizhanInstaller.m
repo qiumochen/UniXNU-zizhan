@@ -727,8 +727,39 @@ static BOOL sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbac
                        ([sub hasSuffix:@".framework"] || [sub hasSuffix:@".appex"] ||
                         [sub hasSuffix:@".bundle"] || [sub hasSuffix:@".xpc"])) {
                 const BOOL isResourceBundle = [sub hasSuffix:@".bundle"];
-                NSDictionary *finfo = [NSDictionary dictionaryWithContentsOfFile:[p stringByAppendingPathComponent:@"Info.plist"]];
-                NSString *fbid = [finfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleIdentifier"] : fallbackBid;
+                NSString *fplistPath = [p stringByAppendingPathComponent:@"Info.plist"];
+                NSDictionary *finfo = [NSDictionary dictionaryWithContentsOfFile:fplistPath];
+                NSString *rawFbid = [finfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleIdentifier"] : nil;
+                /* DU-338: Some real-world .tipa frameworks ship unexpanded Xcode macros like
+                 * "$(PRODUCT_BUNDLE_IDENTIFIER)" in Info.plist; rewrite staged Info.plist to a valid
+                 * deterministic bundle ID so installd & CodeDirectory match cleanly. */
+                if (!isResourceBundle && rawFbid.length && [rawFbid containsString:@"$("]) {
+                    NSString *stem = [sub stringByDeletingPathExtension];
+                    NSMutableString *cleanStem = [NSMutableString stringWithCapacity:stem.length];
+                    for (NSUInteger ci = 0; ci < stem.length; ++ci) {
+                        unichar ch = [stem characterAtIndex:ci];
+                        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                            (ch >= '0' && ch <= '9') || ch == '-' || ch == '.') {
+                            [cleanStem appendFormat:@"%C", ch];
+                        }
+                    }
+                    if (!cleanStem.length) {
+                        [cleanStem appendString:@"framework"];
+                    }
+                    NSString *parentId = (fallbackBid.length && ![fallbackBid containsString:@"$("]) ? fallbackBid : @"com.zizhan.app";
+                    NSString *fixedBid = [NSString stringWithFormat:@"%@.%@", parentId, cleanStem];
+                    NSMutableDictionary *mutInfo = [finfo mutableCopy];
+                    mutInfo[@"CFBundleIdentifier"] = fixedBid;
+                    NSData *bplist = [NSPropertyListSerialization dataWithPropertyList:mutInfo
+                                                                                format:NSPropertyListBinaryFormat_v1_0
+                                                                               options:0
+                                                                                 error:nil];
+                    if (bplist && [bplist writeToFile:fplistPath atomically:YES]) {
+                        finfo = mutInfo;
+                        rawFbid = fixedBid;
+                    }
+                }
+                NSString *fbid = rawFbid.length ? rawFbid : fallbackBid;
                 NSString *declExe = [finfo[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleExecutable"] : nil;
                 NSString *fexe = declExe.length ? declExe : [sub stringByDeletingPathExtension];
                 /* Recurse into nested PlugIns/<ext>.appex/Frameworks/<lib> BEFORE signing outer bundle */

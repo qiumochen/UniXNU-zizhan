@@ -274,6 +274,49 @@ int main(int argc, char **argv) {{
         assert([afterP0[2] isEqualToString:@"com.zizhan.demoapp"]);
         assert([afterP0[3] isEqualToString:@"com.zizhan.compatsuite"]);
         assert(afterP1.count == 3);
+
+        /* 5. DU-344: 75-icon multi-page stress (4 pages) preserves every icon with 0 drops/duplicates */
+        NSMutableArray *mp0 = [NSMutableArray array];
+        [mp0 addObject:@{{@"widgetIdentifier": @"com.apple.clock"}}];
+        for (int i = 0; i < 16; ++i) {{
+            [mp0 addObject:[NSString stringWithFormat:@"com.user.p0.app%d", i]];
+        }}
+        NSMutableArray *mp1 = [NSMutableArray array];
+        for (int i = 0; i < 20; ++i) {{
+            [mp1 addObject:[NSString stringWithFormat:@"com.user.p1.app%d", i]];
+        }}
+        NSMutableArray *mp2 = [NSMutableArray array];
+        for (int i = 0; i < 20; ++i) {{
+            [mp2 addObject:[NSString stringWithFormat:@"com.user.p2.app%d", i]];
+        }}
+        NSMutableArray *mp3 = [NSMutableArray array];
+        for (int i = 0; i < 19; ++i) {{
+            [mp3 addObject:[NSString stringWithFormat:@"com.user.p3.app%d", i]];
+        }}
+        [mp2 addObject:@"com.zizhan.installer"];
+        NSString *multiPath = [root stringByAppendingPathComponent:@"IconState75.plist"];
+        NSData *mraw = [NSPropertyListSerialization dataWithPropertyList:@{{@"iconLists": @[mp0, mp1, mp2, mp3]}}
+                                                                  format:NSPropertyListBinaryFormat_v1_0
+                                                                 options:0 error:nil];
+        assert([mraw writeToFile:multiPath atomically:YES]);
+        assert(rewrite_springboard_icon_state_paths(@[multiPath], targets, NO) == YES);
+        NSDictionary *mafter = [NSDictionary dictionaryWithContentsOfFile:multiPath];
+        NSArray *mlists = mafter[@"iconLists"];
+        assert(mlists.count == 4);
+        NSMutableSet *seen = [NSMutableSet set];
+        NSUInteger totalStrings = 0;
+        for (NSArray *pg in mlists) {{
+            for (id item in pg) {{
+                if ([item isKindOfClass:[NSString class]]) {{
+                    assert(![seen containsObject:item]);
+                    [seen addObject:item];
+                    totalStrings++;
+                }}
+            }}
+        }}
+        /* 16 + 20 + 20 + 19 original user apps + 3 pinned zizhan targets = 78 unique string icons */
+        assert(totalStrings == 78);
+        assert([mlists[0] count] == 17);
     }}
     return 0;
 }}
@@ -340,6 +383,7 @@ int main(int argc, char **argv) {{
         self.assertIn("dupContentLen", inst_m)
         self.assertIn("signal(SIGPIPE, SIG_IGN);", inst_m)
         self.assertIn('[sub hasSuffix:@".framework"] || [sub hasSuffix:@".appex"]', inst_m)
+        self.assertIn('[rawFbid containsString:@"$("]', inst_m)
         self.assertIn("pthread_mutex_trylock(&gHttpInstallLock)", inst_m)
         self.assertIn("zizhan_ipa_disk_headroom_ok(", inst_m)
         self.assertIn('拒绝卸载无效或受保护的 Bundle ID', inst_m)

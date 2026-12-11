@@ -71,4 +71,10 @@
    - 已在 `tools/zizhan/mac/boot.sh` 默认开启 `--pre-reset-dwc3`（当 `lan-rescue.py` 存在且 `ZIZHAN_PRE_USB_RESET!=0`），并在 `tools/zizhan/mac/usb-attach.py` 修复 `--zero-fb-max-kicks 0` 边界判断（由 `> 0` 修正为 `is not None`）并补齐 `tools/zizhan/tests/usb-attach.py` Case 4 单测。
 4. **进一步 A/B 实证锁定精确竞态（`2t141glz` PASS vs `6x3i9xh4` NO_FASTBOOT，2026-12-11 10:56 CST）**：
    - 紧随其后的 `usb-attach-6x3i9xh4.json` 同样执行了 `lan_pre_reset_dwc3`（`t=6.029 s`），但原实现随后等待 `6 s` 再调用有线 `adb reboot bootloader`：在 `2t141glz`（PASS）中 `adb` 恰好在 `dwc3` 重枚举前失败（`t=12.069 s rc=1`），迫使脚本在 USB 仍断开态下走 `lan-rescue.py reboot-bootloader`（`via=lan`）并 `3.1 s` 成功恢复；而在 `6x3i9xh4`（FAIL）中 Android 在 `t=16.001 s` 重新挂起 USB ADB，`adb reboot bootloader`（`via=adb`）再次在活跃 USB 传输中途切断连接，诱发 `NO_FASTBOOT`。
-   - **根治落地**：`usb-attach.py` 在 `lan_pre_reset_dwc3 ok=True` 后将等待缩短至 `2 s`（仅待宿主机感知干净断链），**直接跳过有线 `adb reboot bootloader` 改为立即经局域网 `lan-rescue.py reboot-bootloader`（`reason="pre_reset_dwc3_direct"`）进 ABL**，彻底消除 `dwc3` 重绑后的有线断链竞态（`tools/zizhan/tests/usb-attach.py` Case 3 已加断言锁定）。
+   - **初步落地**：`usb-attach.py` 在 `lan_pre_reset_dwc3 ok=True` 后将等待缩短至 `2 s`（仅待宿主机感知干净断链），直接跳过有线 `adb reboot bootloader` 改为立即经局域网 `lan-rescue.py reboot-bootloader`（`reason="pre_reset_dwc3_direct"`）进 ABL（`tools/zizhan/tests/usb-attach.py` Case 3 已加断言锁定）。
+7. **2026-12-11 11:16 决定性 A/B 证伪实测（`usb-attach-k_jbvo6l.json`）**：
+   - 在前一次 ABL 自动回落干净 Android 仅 **2 分钟**（`uptime_s=144`）且刚刚完成 6.5 GiB 有线 ADB `os-trial-edit.py` 增量写入与整盘回读校验后，使用新版 `pre_reset_dwc3_direct`（100% 跳过 `adb reboot bootloader`，全程 `via=lan`）触发单次进入 ABL，仍复现 `NO_FASTBOOT`（`kicks=2, seen_fastboot_objects=False`），严格触发熔断零重试。
+   - **三样本交叉定界（`2t141glz` PASS vs `6x3i9xh4` FAIL vs `k_jbvo6l` FAIL）**：
+     - **已排除假设**：「仅靠跳过 `adb reboot bootloader` 即可在任意时刻无拔插进入 Fastboot」。
+     - **真实决定变量**：`2t141glz` 成功前已在干净 Android 静置冷静 **56 分钟** 且近期无大规模 ADB 传输；`6x3i9xh4`（冷静 `8.7 min` + 刚完成 ADB 整盘回读）与 `k_jbvo6l`（冷静 `2 min` + 刚完成 6.5 GiB ADB 整盘回读）均失败。这表明在 macOS 宿主机 `AppleUSB20HubPort` 刚承载完重负载 USB ADB 传输后短时间切入 ABL，宿主机端口 PHY/控制器仍处热态锁存，单纯切为 LAN 触发并不足以立即复位该硬件锁存。
+     - **固化工程策略**：① 保持 `pre_reset_dwc3_direct` 作为标准前置（避免叠加有线 `adb` 断链噪声）；② 刚经 ADB 完成 `os-trial-edit.py` 大盘回读后，优先安排纯主机工作留出 **≥30–56 分钟长冷静窗**（或待物理重插）再进 ABL；③ 一旦返回 `NO_FASTBOOT`，严格零重试，等待 ABL 约 17–20 分钟自动回落干净 Android。

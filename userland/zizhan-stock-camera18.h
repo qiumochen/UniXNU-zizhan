@@ -388,9 +388,15 @@ static id zscam_find_device(int tag) {
     return fallback;
 }
 
+static void zscam_rec_stop(void);
+
 static void zscam_switch_lens(int tag) {
     if (!g_zscam.session) {
         return;
+    }
+    /* DU-341: Cleanly finalize any active video recording before changing sensor/mirror geometry. */
+    if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+        zscam_rec_stop();
     }
     id dev = zscam_find_device(tag);
     if (!dev) {

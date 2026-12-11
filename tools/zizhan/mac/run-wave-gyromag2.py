@@ -265,7 +265,9 @@ def main(argv: list[str] | None = None) -> int:
     host = args.host.strip()
     if not host:
         zctl = load_zctl()
-        host = zctl.discover_host(args.port, token)
+        host = zctl.discover_host(src, port=args.port, require_live=True) or zctl.discover_host(src, port=args.port, require_live=False)
+    if not host:
+        raise SystemExit("unable to resolve debugd host (pass --host)")
     client = GyroMagClient(host, args.port, token)
     summary = run_wave_gyromag2(
         client,

@@ -310,7 +310,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     zctl = load_zctl()
-    host = args.host or zctl.discover_host(src, require_live=True)
+    host = args.host or zctl.discover_host(src, port=args.port, require_live=True) or zctl.discover_host(src, port=args.port, require_live=False)
+    if not host:
+        raise SystemExit("unable to resolve debugd host (pass --host)")
     token = load_token(src, args.token_file)
     cli = VrrClient(host, args.port, token)
     if args.initial_wait_s > 0:

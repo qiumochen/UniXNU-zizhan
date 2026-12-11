@@ -588,6 +588,81 @@ static void test_du480_mtl_max_buffer_and_uma_guard(void)
     msg_rel(zDev, sRel);
     msg_rel(okDev, sRel);
 }
+
+static void test_du565_du566_workset_add_and_mps_kernel_guard(void)
+{
+    Class nsObj = objc_getClass("NSObject");
+    assert(nsObj != Nil);
+    SEL sWs = sel_registerName("recommendedMaxWorkingSetSize");
+    SEL sNew = sel_registerName("new");
+    SEL sRel = sel_registerName("release");
+    id (*msg_new)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    uint64_t (*msg_u64)(id, SEL) = (uint64_t (*)(id, SEL))objc_msgSend;
+    void (*msg_rel)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+
+    /* DU-566: Base class lacking -recommendedMaxWorkingSetSize (like iOS _MTLDevice)
+     * receives it via class_addMethod and subclass inherits 256 MiB cleanly. */
+    Class noWsBase = objc_allocateClassPair(nsObj, "MockNoWsBaseDevice", 0);
+    assert(noWsBase != Nil);
+    objc_registerClassPair(noWsBase);
+    Class noWsSub = objc_allocateClassPair(noWsBase, "MockNoWsSubDevice", 0);
+    assert(noWsSub != Nil);
+    objc_registerClassPair(noWsSub);
+
+    assert(class_getInstanceMethod(noWsBase, sWs) == NULL);
+    assert(zizhan_mtl_hook_workset_class(noWsBase, false));
+    assert(zizhan_mtl_hook_workset_class(noWsBase, false)); /* idempotent */
+    id subDev = msg_new((id)noWsSub, sNew);
+    assert(subDev != nil);
+    assert(msg_u64(subDev, sWs) == (256ull << 20));
+    msg_rel(subDev, sRel);
+
+    /* DU-565: Real macOS MetalPerformanceShaders MPSKernel / MPSCNNPoolingMax initWithDevice:
+     * must return nil (NOT MPSKernel.mm:60 SIGABRT) for unsupported Turnip/mock Metal devices. */
+    void *mpsHandle = dlopen(
+        "/System/Library/Frameworks/MetalPerformanceShaders.framework/MetalPerformanceShaders",
+        RTLD_NOW | RTLD_GLOBAL);
+    if (mpsHandle && objc_lookUpClass("MPSKernel") != Nil) {
+        assert(zizhan_mps_patch_kernel_init_guard(false));
+        assert(zizhan_mps_patch_kernel_init_guard(false)); /* idempotent */
+
+        Class badDevCls = objc_allocateClassPair(nsObj, "MockUnsupportedMpsDevice", 0);
+        assert(badDevCls != Nil);
+        objc_registerClassPair(badDevCls);
+        id badDev = msg_new((id)badDevCls, sNew);
+        assert(badDev != nil);
+        assert(zizhan_mps_device_is_unsupported(badDev));
+
+        Class kernelCls = objc_lookUpClass("MPSKernel");
+        id allocObj = msg_new((id)kernelCls, sel_registerName("alloc"));
+        assert(allocObj != nil);
+        id (*msg_init_dev)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+        id initRes = msg_init_dev(allocObj, sel_registerName("initWithDevice:"), badDev);
+        assert(initRes == nil);
+
+        /* Also verify real MPSCNNPoolingMax designated initializer chains through MPSKernel
+         * and returns nil cleanly instead of MPSKernel.mm:60 SIGABRT! */
+        Class poolCls = objc_lookUpClass("MPSCNNPoolingMax");
+        if (poolCls) {
+            id allocPool = msg_new((id)poolCls, sel_registerName("alloc"));
+            assert(allocPool != nil);
+            id (*msg_init_pool)(id, SEL, id, uint64_t, uint64_t, uint64_t, uint64_t) =
+                (id (*)(id, SEL, id, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend;
+            id poolRes = msg_init_pool(
+                allocPool,
+                sel_registerName("initWithDevice:kernelWidth:kernelHeight:strideInPixelsX:strideInPixelsY:"),
+                badDev, 2u, 2u, 2u, 2u);
+            assert(poolRes == nil);
+        }
+        msg_rel(badDev, sRel);
+
+        /* Passing nil device also returns nil without aborting */
+        id allocObj2 = msg_new((id)kernelCls, sel_registerName("alloc"));
+        assert(allocObj2 != nil);
+        id initRes2 = msg_init_dev(allocObj2, sel_registerName("initWithDevice:"), nil);
+        assert(initRes2 == nil);
+    }
+}
 #endif
 
 int main(void)
@@ -600,6 +675,7 @@ int main(void)
     test_du413_mtl_architecture_fallback_guard();
     test_du433_mtl_workset_fallback_guard();
     test_du480_mtl_max_buffer_and_uma_guard();
+    test_du565_du566_workset_add_and_mps_kernel_guard();
 #endif
     test_readonly_page_partial_and_pool_fuzz();
     /* DU-217: Non-zero Metal working-set / max-buffer capacity floors */

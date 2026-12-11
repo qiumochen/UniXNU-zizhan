@@ -1762,6 +1762,9 @@ static void photos_patch_mtl_limits_if_needed(void)
     }
     if (!boot_option("zizhan_photos_vk_guard=0")) {
         (void)zizhan_photos_patch_vk_mps_guard_default(true);
+        if (!boot_option("zizhan_mps_guard=0")) {
+            (void)zizhan_mps_patch_kernel_init_guard(true);
+        }
     }
 }
 
@@ -1787,6 +1790,9 @@ static void nb_render_encoder_patch_if_needed(void)
         zizhan_mtl_patch_architecture_default(false);
         zizhan_mtl_patch_workset_default(false);
         zizhan_mtl_patch_max_buffer_and_uma_default(false);
+        if (!boot_option("zizhan_mps_guard=0")) {
+            (void)zizhan_mps_patch_kernel_init_guard(false);
+        }
     }
     if(__atomic_load_n(&nb_render_encoder_depth_clip_patched,__ATOMIC_ACQUIRE)!=0u) {
         return;

@@ -1,6 +1,6 @@
 # 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证的 **100 款第三方 / 用户态应用**——**已达成 `100/100` 款全部实机直装成功（`MIInstallerClient ok=1`，`100%` 安装通过率）**，其中 **`89` 款实机首屏及交互目视截屏双核验 `DEVICE_RENDER_PASS`**（含 5/5 中文主流商业 App、3/3 自研设施 App 与 81 款纯原生开源日用/工具/影音/模拟器 App），其余 11 款均已逐一定界为 Flutter 3.29+/Impeller 引擎边界（4 款）、`sdk 27.1` 缺失 `@rpath`（`SameBoy`）、越狱/防重签自检边界（`misaka`/`TrollApps`/`ControlConfig`/`ESign`）或待清屏补拍（`pocket8`/`TrollStoreRemoteHelper`）。
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证的 **100 款第三方 / 用户态应用**——**已达成 `100/100` 款全部实机直装成功（`MIInstallerClient ok=1`，`100%` 安装通过率）**，其中 **`90` 款实机首屏及交互目视截屏双核验 `DEVICE_RENDER_PASS`**（含 5/5 中文主流商业 App、3/3 自研设施 App 与 82 款纯原生开源日用/工具/影音/模拟器 App），其余 10 款均已逐一定界为 Flutter 3.29+/Impeller 引擎边界（4 款）、`sdk 27.1` 缺失 `@rpath`（`SameBoy`）、越狱/防重签自检边界（`misaka`/`TrollApps`/`ControlConfig`/`ESign`）或非越狱黑屏等待（`TrollStoreRemoteHelper`）。
 
 - 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
 - 日常主力机就绪度总览见 [DAILY-USE-READINESS-SUMMARY.zh.md](DAILY-USE-READINESS-SUMMARY.zh.md)。
@@ -16,9 +16,9 @@
 | --- | ---: | --- |
 | **矩阵总计** | **100 款** | 5 款中文商业 App + 3 款自研设施 App + 92 款开源日用/工具/影音/模拟器 App（第 8–20 批全量推进） |
 | **实机已安装（`MIInstallerClient ok=1`）** | **100 款（100%）** | 原 96 款 + `DU-473`（`wave-du458-100apps-v20`）以新版 `ZizhanInstaller` 一次直装最后 4 款嵌套 `.framework` 修复包（`Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`）全数 `ok=1`，**达成 `100/100` 实机装通里程碑**（剩余可用数据卷 `>34 GiB`） |
-| **实机冷启渲染 PASS（目视截屏双核验）** | **89 款** | 原 85 款 + `DU-473` 目视截屏双核验最后 4 款全部全彩首屏 `DEVICE_RENDER_PASS`（`Streamer-iOS` / `Asspp 爱啪思道` / `AppStore++` / `TrollDecrypt 解密应用`） |
+| **实机冷启渲染 PASS（目视截屏双核验）** | **90 款** | 原 89 款 + `DU-557`（`wave-du495-v66`）无遮挡复拍 **`pocket8`**（`com.jevon.pocket8`）全彩像素风 `LIBRARY / 0 CARTRIDGES / Library Setup` 主界面目视确认 `DEVICE_RENDER_PASS`（**突破 `90/100` 目视渲染里程碑**） |
 | **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（已安装，前台 ~3.3 s `SIGABRT`，已定界） |
-| **已安装已知早退 / 越狱专用 / 弹窗遮挡待清拍（纯原生）** | **7 款** | `SameBoy`（`sdk 27.1` 缺 `@rpath/libswiftCoreMedia.dylib`）；`misaka`（KFD 自断言）；`TrollApps` / `ControlConfig`（0 崩溃存活，TrollStore/MDC 专用）；`ESign`（`ok=1` 启动 332 ms 主动 `exit(0)` 防重签自检）；`pocket8` / `TrollStoreRemoteHelper`（`ok=1` 0 崩溃存活，截屏遇系统权限弹窗遮挡深色页） |
+| **已安装已知早退 / 越狱专用 / 非越狱暗屏（纯原生）** | **6 款** | `SameBoy`（`sdk 27.1` 缺 `@rpath/libswiftCoreMedia.dylib`）；`misaka`（KFD 自断言）；`TrollApps` / `ControlConfig`（0 崩溃存活，TrollStore/MDC 专用）；`ESign`（`ok=1` 启动 332 ms 主动 `exit(0)` 防重签自检）；`TrollStoreRemoteHelper`（`ok=1` 0 崩溃存活，无越狱 `posix_spawn EPERM` 后停留暗屏） |
 
 ---
 
@@ -154,12 +154,12 @@
 | 84 | **SysExplorer** (`com.sysexplorer.SysExplorer`, `1.1.1`) | 系统文件/进程浏览器 | 原生 Swift / UIKit（iOS 15.0） | 第 17 批（`DU-384`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生界面渲染 0 崩溃 |
 | 85 | **MyGoMusic** (`com.egoist.mygomusic.ios`, `0.1.24.10`) | 开源音乐播放器 | 原生 SwiftUI / AVKit（iOS 16.0） | 第 17 批（`DU-384`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 清屏复核目视确认完整原生音乐界面渲染 0 崩溃 |
 
-### J. 第 18 批高实用纯原生开源 App（5 款 — `DU-456` 实机 **`5/5` 直装成功、`4/5` 目视渲染 PASS**）
+### J. 第 18 批高实用纯原生开源 App（5 款 — `DU-456` + `DU-557` 实机 **`5/5` 直装成功、`5/5` 目视渲染 PASS**）
 
 | # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
 | ---: | --- | --- | --- | --- | --- | --- |
 | 86 | **BuildBox** (`com.mikevillarroel.buildbox`, `2.1.9`) | 构建/效率工具 | 原生 UIKit / Swift（iOS 18.0） | 第 18 批（`DU-404`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Catalog/Compile/Sign/Signed/About` 主界面完整渲染 0 崩溃 |
-| 87 | **pocket8** (`com.jevon.pocket8`, `1.6.2`) | PICO-8 游戏模拟器 | 原生 / WKWebView（iOS 15.0） | 第 18 批（`DU-404`/`DU-456`） | `INSTALLED_PENDING_SHOT` | `DU-456` 直装 `ok=1` 且 `Pocket8[801]` 0 崩溃存活，截屏被系统弹窗遮挡呈暗屏，待 `DU-458` 清屏补拍 |
+| 87 | **pocket8** (`com.jevon.pocket8`, `1.6.2`) | PICO-8 游戏模拟器 | 原生 / WKWebView（iOS 15.0） | 第 18 批（`DU-404`/`DU-456`/`DU-557`） | `DEVICE_RENDER_PASS` | `DU-557`（`wave-du495-v66`）无弹窗复拍目视确认紫色像素风 `LIBRARY / 0 CARTRIDGES / Library Setup` 完整渲染 0 崩溃（**推动目视渲染突破 `90/100`**） |
 | 88 | **Cluckabunga** (`com.leminlimez.Cluckabunga`, `2.2.1`) | 系统实用工具 | 原生 UIKit / Swift（iOS 16.0） | 第 18 批（`DU-404`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Cluckabunga v2.2.1`（`Apply tweaks`/`Respring`）完整渲染 0 崩溃 |
 | 89 | **TrollLock** (`org.haxi0.TrollLock`, `1.1`) | 锁屏定制工具 | 原生 UIKit / Swift（iOS 15.0） | 第 18 批（`DU-404`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Custom Lock` 开关主界面完整渲染 0 崩溃 |
 | 90 | **PurePKG** (`uwu.lrdsnow.purepkg`, `2.0.2`) | 开源包管理器 | 原生 / WKWebView（iOS 13.0，`.tipa`） | 第 18 批（`DU-404`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Browse/Installed/Search` 与 5 个软件源完整渲染 0 崩溃 |
@@ -182,7 +182,7 @@
 | 97 | **ESign** (`p3.xyz.yyyue.esign`, `5.0.2`) | 中文签名与文件管理 | 原生 ObjC / WKWebView（iOS 11.0） | 第 20 批（`DU-437`/`DU-456`） | `INSTALLED_SELF_EXIT` | `DU-456` 直装 `ok=1`；冷启 332 ms 后自身主动调用 `exit(0)`（零内核崩溃，商业闭源包防重签自检定界） |
 | 98 | **OVinfoPro** (`nl.ovapi.ios.ovinfo`, `2.0.3`) | 实时公交/出行查询 | 原生 UIKit / WKWebView（iOS 10.0） | 第 20 批（`DU-437`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认 `Nearby/Favorites/Recents/Line/Map` 导航栏完整渲染 0 崩溃 |
 | 99 | **ExtractApp** (`com.developlab.ExtractApp`, `1.2.3`) | IPA 提取工具 | 原生 Swift / UIKit（iOS 12.2，`.tipa`） | 第 20 批（`DU-437`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认中文 `App列表` 成功枚举机内已装应用（小红书/B 站/Kumone/SenPlayer/微信等）与图标 0 崩溃 |
-| 100 | **TrollStoreRemoteHelper** (`chaoge.TrollStoreRemoteHelper`, `1.4.1`) | 局域网远程管理工具 | 原生 ObjC/Swift / UIKit（iOS 10.0，`.tipa`） | 第 20 批（`DU-437`/`DU-456`） | `INSTALLED_PENDING_SHOT` | `DU-456` 直装 `ok=1` 且 `pid 1000` 0 崩溃存活（沙盒 `posix_spawn` 返回 `EPERM` 属非越狱预期），待 `DU-458` 清屏补拍 |
+| 100 | **TrollStoreRemoteHelper** (`chaoge.TrollStoreRemoteHelper`, `1.4.1`) | 局域网远程管理工具 | 原生 ObjC/Swift / UIKit（iOS 10.0，`.tipa`） | 第 20 批（`DU-437`/`DU-456`/`DU-557`） | `INSTALLED_TROLLSTORE_WAIT` | `DU-456` 直装 `ok=1`；`DU-557` 复核 0 崩溃存活（完成 `native-metal` 初始化后受非越狱 `posix_spawn EPERM` 限制停留暗屏，属 TrollStore 专用工具边界） |
 
 ---
 

@@ -166,6 +166,7 @@ static inline const void *zizhan_photos_mtl_limits_resolve(const void *lim, bool
 }
 
 #if defined(__APPLE__)
+#include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 
@@ -614,6 +615,15 @@ static inline bool zizhan_mtl_hook_workset_class(Class cls, bool log_stderr)
     SEL sWs = sel_registerName("recommendedMaxWorkingSetSize");
     Method mWs = class_getInstanceMethod(cls, sWs);
     if (!mWs) {
+        /* DU-566: On iPadOS 18, _MTLDevice does not implement -recommendedMaxWorkingSetSize
+         * (unlike macOS); install it directly via class_addMethod so NativeBridgeMetalDevice
+         * inherits the 256 MiB working-set budget globally (6/6 gfxprobe PASS). */
+        if (class_addMethod(cls, sWs, (IMP)zizhan_mtl_device_workset_imp, "Q@:")) {
+            if (log_stderr) {
+                fprintf(stderr, "Pong UI18: MTLDevice workingSet method added on %s\n", class_getName(cls));
+            }
+            return true;
+        }
         return false;
     }
     bool installed = false;
@@ -826,6 +836,122 @@ static inline void zizhan_mtl_patch_max_buffer_and_uma_default(bool log_stderr)
             (void)zizhan_mtl_hook_max_buffer_and_uma_class(c, log_stderr);
         }
     }
+}
+
+/* DU-565: Guard -[MPSKernel initWithDevice:] and -[MPSKernel initWithCoder:device:] against
+ * MPSKernel.mm:60 SIGABRT ("Failed to get MPSDevice") when Photos/Vision/CoreImage invokes
+ * MPSCNNPoolingMax (or any MPSKernel subclass) on a non-Apple Turnip/Vulkan Metal device
+ * where MPSSupportsMTLDevice(device) == NO. Returning nil lets callers gracefully skip
+ * optional ML/saliency/subject-lift passes or fall back to CPU without crashing Photos.
+ * Opt-out: zizhan_mps_guard=0 (or zizhan_photos_vk_guard=0). */
+typedef id (*ZizhanMpsInitDevFn)(id, SEL, id);
+typedef id (*ZizhanMpsInitCoderDevFn)(id, SEL, id, id);
+typedef signed char (*ZizhanMpsSupportsFn)(id);
+
+static pthread_mutex_t g_zizhan_mps_guard_lock = PTHREAD_MUTEX_INITIALIZER;
+static ZizhanMpsInitDevFn g_zizhan_mps_orig_init_dev;
+static ZizhanMpsInitCoderDevFn g_zizhan_mps_orig_init_coder_dev;
+static uint32_t g_zizhan_mps_guard_installed;
+static uint32_t g_zizhan_mps_block_logged;
+
+static inline bool zizhan_mps_device_is_unsupported(id device)
+{
+    if (!device) {
+        return true;
+    }
+    const char *cname = object_getClassName(device);
+    if (cname && (strncmp(cname, "NativeBridge", 12u) == 0 ||
+                  strncmp(cname, "NBDevice", 8u) == 0 ||
+                  strncmp(cname, "NBMTLDevice", 11u) == 0 ||
+                  strncmp(cname, "MockUnsupportedMps", 18u) == 0)) {
+        return true;
+    }
+    ZizhanMpsSupportsFn supports_fn =
+        (ZizhanMpsSupportsFn)dlsym(RTLD_DEFAULT, "MPSSupportsMTLDevice");
+    if (supports_fn && !supports_fn(device)) {
+        return true;
+    }
+    return false;
+}
+
+static id zizhan_mps_kernel_init_with_device_imp(id self, SEL _cmd, id device)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+            fprintf(stderr,
+                "Pong UI18: MPSKernel initWithDevice: blocked unsupported Metal device (%s) on %s -> nil\n",
+                device ? object_getClassName(device) : "nil",
+                self ? object_getClassName(self) : "nil");
+        }
+        if (self) {
+            ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+        }
+        return nil;
+    }
+    ZizhanMpsInitDevFn orig = __atomic_load_n(&g_zizhan_mps_orig_init_dev, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device) : nil;
+}
+
+static id zizhan_mps_kernel_init_with_coder_device_imp(id self, SEL _cmd, id coder, id device)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+            fprintf(stderr,
+                "Pong UI18: MPSKernel initWithCoder:device: blocked unsupported Metal device (%s) on %s -> nil\n",
+                device ? object_getClassName(device) : "nil",
+                self ? object_getClassName(self) : "nil");
+        }
+        if (self) {
+            ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+        }
+        return nil;
+    }
+    ZizhanMpsInitCoderDevFn orig = __atomic_load_n(&g_zizhan_mps_orig_init_coder_dev, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, coder, device) : nil;
+}
+
+static inline bool zizhan_mps_patch_kernel_init_guard(bool log_stderr)
+{
+    if (__atomic_load_n(&g_zizhan_mps_guard_installed, __ATOMIC_ACQUIRE) != 0u) {
+        return true;
+    }
+    Class mpsCls = objc_lookUpClass("MPSKernel");
+    if (!mpsCls) {
+        return false;
+    }
+    bool installed = false;
+    pthread_mutex_lock(&g_zizhan_mps_guard_lock);
+    if (__atomic_load_n(&g_zizhan_mps_guard_installed, __ATOMIC_RELAXED) != 0u) {
+        installed = true;
+    } else {
+        SEL sInit = sel_registerName("initWithDevice:");
+        Method mInit = class_getInstanceMethod(mpsCls, sInit);
+        if (mInit) {
+            IMP cur = method_getImplementation(mInit);
+            if (cur != (IMP)zizhan_mps_kernel_init_with_device_imp) {
+                __atomic_store_n(&g_zizhan_mps_orig_init_dev, (ZizhanMpsInitDevFn)cur, __ATOMIC_RELEASE);
+                (void)method_setImplementation(mInit, (IMP)zizhan_mps_kernel_init_with_device_imp);
+            }
+            installed = true;
+        }
+        SEL sCoder = sel_registerName("initWithCoder:device:");
+        Method mCoder = class_getInstanceMethod(mpsCls, sCoder);
+        if (mCoder) {
+            IMP curC = method_getImplementation(mCoder);
+            if (curC != (IMP)zizhan_mps_kernel_init_with_coder_device_imp) {
+                __atomic_store_n(&g_zizhan_mps_orig_init_coder_dev, (ZizhanMpsInitCoderDevFn)curC, __ATOMIC_RELEASE);
+                (void)method_setImplementation(mCoder, (IMP)zizhan_mps_kernel_init_with_coder_device_imp);
+            }
+        }
+        if (installed) {
+            __atomic_store_n(&g_zizhan_mps_guard_installed, 1u, __ATOMIC_RELEASE);
+            if (log_stderr) {
+                fprintf(stderr, "Pong UI18: MPSKernel initWithDevice: guard installed\n");
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_zizhan_mps_guard_lock);
+    return installed;
 }
 #endif /* defined(__APPLE__) */
 

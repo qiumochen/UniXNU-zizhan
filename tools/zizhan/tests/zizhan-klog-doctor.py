@@ -551,6 +551,37 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(sv["vrr_events"], 2)
             self.assertEqual(sv["vrr_errors"], 0)
 
+    def test_gpu_surface_anomalies_detection(self) -> None:
+        """DU-401: Detect Metal GPU OOM, 64 MiB near-OOM, MiniIOSurface 1D failure, and nil MTLArchitecture."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du401-") as td:
+            td_p = Path(td)
+            p = td_p / "anomalies.txt"
+            j = td_p / "anomalies.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "2026-12-11 12:24:38.275 Photos[300:3408] native-metal: texture refused: OutOfMemory(Device)",
+                        "PONG ADRENO: client Photos closed slot 21 peak 63 of 64 MiB",
+                        "MiniIOSurface: create failed 0xe00002c2: 21504x1 format 0x4c303038 alloc 0",
+                        "+[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]:685: failed assertion `Target device architecture is nil'",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            ga = doc["gpu_surface_anomalies"]
+            self.assertEqual(ga["metal_oom_count"], 1)
+            self.assertEqual(ga["metal_oom_procs"], ["Photos"])
+            self.assertEqual(len(ga["window_64m_near_oom"]), 1)
+            self.assertEqual(ga["window_64m_near_oom"][0]["peak_mib"], 63)
+            self.assertEqual(len(ga["minisurf_create_failed"]), 1)
+            self.assertEqual(ga["minisurf_create_failed"][0]["width"], 21504)
+            self.assertEqual(ga["mtl_arch_nil_count"], 1)
+            self.assertTrue(any("KindHeavy" in w for w in doc["warnings"]))
+            self.assertTrue(any("0057" in w for w in doc["warnings"]))
+            self.assertTrue(any("NBDevice -architecture" in w for w in doc["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

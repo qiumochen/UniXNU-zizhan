@@ -259,6 +259,25 @@ class DailyUseRegressionTests(unittest.TestCase):
         self.assertTrue(s_hot["thermal_alert"])
         self.assertEqual(s_hot["verdict"], "WARN")
 
+    def test_du402_usb_trend_pre_reset_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "usb-attach-a.json"
+            p2 = Path(td) / "usb-attach-b.json"
+            p1.write_text(
+                json.dumps({"status": "PASS", "events": [{"phase": "lan_pre_reset_dwc3"}], "recovery_summary": {"pre_reset_dwc3": True, "kicks": 1, "dt_to_fastboot_s": 3.1}}),
+                encoding="utf-8",
+            )
+            p2.write_text(
+                json.dumps({"status": "NO_FASTBOOT", "events": [{"phase": "lan_pre_reset_dwc3"}], "recovery_summary": {"pre_reset_dwc3": True, "kicks": 2}}),
+                encoding="utf-8",
+            )
+            doc = mod.aggregate_usb_attach_trends([p1, p2])
+            self.assertEqual(doc["pre_reset_runs"], 2)
+            self.assertEqual(doc["pre_reset_pass_count"], 1)
+            self.assertEqual(doc["pre_reset_pass_rate_pct"], 50.0)
+            md = mod.format_usb_trend_markdown(doc)
+            self.assertIn("pre_reset_dwc3", md)
+
 
 if __name__ == "__main__":
     unittest.main()

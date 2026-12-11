@@ -711,10 +711,18 @@ static void load_icons(void *unused)
 static unsigned ui_lines;
 static const char *ui_text(id object,const char *selector)
 {
+    if(!object || !selector) {
+        return NULL;
+    }
     SEL sel=sel_registerName(selector);
-    if(!((BOOL(*)(id,SEL,SEL))objc_msgSend)(object,sel_registerName("respondsToSelector:"),sel))return NULL;
+    if(!((BOOL(*)(id,SEL,SEL))objc_msgSend)(object,sel_registerName("respondsToSelector:"),sel)) {
+        return NULL;
+    }
     id text=((id(*)(id,SEL))objc_msgSend)(object,sel);
-    if(!text || !((BOOL(*)(id,SEL,Class))objc_msgSend)(text,sel_registerName("isKindOfClass:"),objc_lookUpClass("NSString")))return NULL;
+    Class nsstr=objc_lookUpClass("NSString");
+    if(!text || !nsstr || !((BOOL(*)(id,SEL,Class))objc_msgSend)(text,sel_registerName("isKindOfClass:"),nsstr)) {
+        return NULL;
+    }
     return ((const char *(*)(id,SEL))objc_msgSend)(text,sel_registerName("UTF8String"));
 }
 /* The console path drops the top bit of every byte: non-ASCII UTF-8 goes out as \xHH (tools/zizhan/mac/settings-ui.py decodes it). */
@@ -759,10 +767,14 @@ static void ui_accessibility(id element,unsigned depth,unsigned pass)
     SEL elements=sel_registerName("accessibilityElements");
     if(!((BOOL(*)(id,SEL,SEL))objc_msgSend)(element,sel_registerName("respondsToSelector:"),elements))return;
     id children=((id(*)(id,SEL))objc_msgSend)(element,elements);
-    if(!children || !((BOOL(*)(id,SEL,Class))objc_msgSend)(children,sel_registerName("isKindOfClass:"),objc_lookUpClass("NSArray")))return;
+    Class nsarr=objc_lookUpClass("NSArray");
+    if(!children || !nsarr || !((BOOL(*)(id,SEL,Class))objc_msgSend)(children,sel_registerName("isKindOfClass:"),nsarr)) {
+        return;
+    }
     const unsigned long count=((unsigned long(*)(id,SEL))objc_msgSend)(children,sel_registerName("count"));
-    for(unsigned long i=0;i<count && i<200;i++)
+    for(unsigned long i=0;i<count && i<200;i++) {
         ui_accessibility(((id(*)(id,SEL,unsigned long))objc_msgSend)(children,sel_registerName("objectAtIndex:"),i),depth+1,pass);
+    }
 }
 /* pong_pane=H: iOS 18 ignores the URL's path=BATTERY_HEALTH, so the second dump (the first still shows Settings' root) selects the
  * Battery pane's health row itself (the cell whose specifier identifier or title names the health page), the way a tap would. */
@@ -770,9 +782,16 @@ static id health_cell;
 static bool want_health;
 static void ui_walk(id view,unsigned depth,unsigned pass)
 {
-    if(!view || depth>40 || ui_lines>400)return;
-    if(((BOOL(*)(id,SEL))objc_msgSend)(view,sel_registerName("isHidden")))return;
+    if(!view || depth>40 || ui_lines>400) {
+        return;
+    }
+    if(((BOOL(*)(id,SEL))objc_msgSend)(view,sel_registerName("isHidden"))) {
+        return;
+    }
     const char *name=object_getClassName(view);
+    if(!name) {
+        name="?";
+    }
     Class label=objc_lookUpClass("UILabel"),spinner=objc_lookUpClass("UIActivityIndicatorView"),table=objc_lookUpClass("UITableView"),
           collection=objc_lookUpClass("UICollectionView"),field=objc_lookUpClass("UITextView");
     BOOL (*is)(id,SEL,Class)=(BOOL(*)(id,SEL,Class))objc_msgSend;SEL kind=sel_registerName("isKindOfClass:");

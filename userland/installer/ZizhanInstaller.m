@@ -1010,10 +1010,15 @@ static void handle_http_client(int cfd) {
         NSString *dir = @"/private/var/mobile/Documents/IPAs";
         NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] ?: @[];
         NSMutableArray<NSString *> *ipas = [NSMutableArray array];
+        NSMutableDictionary<NSString *, NSNumber *> *sizes = [NSMutableDictionary dictionary];
+        NSFileManager *fm = [NSFileManager defaultManager];
         for (NSString *it in items) {
             NSString *low = it.lowercaseString;
             if (([low hasSuffix:@".ipa"] || [low hasSuffix:@".tipa"]) && ![it hasPrefix:@"."]) {
                 [ipas addObject:it];
+                NSDictionary *attrs = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:it] error:nil];
+                unsigned long long fsz = [attrs fileSize];
+                sizes[it] = @(fsz);
             }
         }
         [ipas sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
@@ -1027,6 +1032,7 @@ static void handle_http_client(int cfd) {
         NSDictionary *obj = @{
             @"ok": @YES,
             @"queued_ipas": ipas,
+            @"queued_sizes": sizes,
             @"count": @(ipas.count),
             @"busy": @(busy),
             @"free_bytes": @(freeBytes == UINT64_MAX ? 0ull : freeBytes)

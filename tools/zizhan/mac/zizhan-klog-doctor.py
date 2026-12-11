@@ -957,6 +957,58 @@ def _detect_clock_jump_s(lines: list[str]) -> int | None:
     return int(round(max_jump)) if max_jump >= 60.0 else None
 
 
+def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
+    """DU-401: Detect Metal GPU window OOM, MiniIOSurface create failures, and nil MTLArchitecture."""
+    oom_re = re.compile(r"\b([A-Za-z0-9_.-]+)\[\d+:\d+\]\s+native-metal:[^\r\n]*?OutOfMemory\(Device\)")
+    oom_procs: list[str] = []
+    oom_count = 0
+    for m in oom_re.finditer(console_text):
+        oom_count += 1
+        p = m.group(1)
+        if p not in oom_procs:
+            oom_procs.append(p)
+    # Also catch generic native-metal OutOfMemory without prefix
+    if oom_count == 0:
+        oom_count = len(re.findall(r"native-metal:[^\r\n]*?OutOfMemory\(Device\)", console_text))
+
+    near_oom_re = re.compile(
+        r"PONG ADRENO:\s+client\s+(\S+)\s+closed\s+slot\s+(\d+)\s+peak\s+(\d+)\s+of\s+(\d+)\s+MiB"
+    )
+    window_near_oom: list[dict[str, Any]] = []
+    for m in near_oom_re.finditer(console_text):
+        peak = int(m.group(3))
+        cap = int(m.group(4))
+        if cap > 0 and cap <= 64 and peak >= cap - 8:
+            window_near_oom.append({
+                "client": m.group(1),
+                "slot": int(m.group(2)),
+                "peak_mib": peak,
+                "window_mib": cap,
+            })
+
+    ms_re = re.compile(
+        r"MiniIOSurface:\s+create failed\s+(0x[0-9a-fA-F]+):\s+(\d+)x(\d+)\s+format\s+(0x[0-9a-fA-F]+)"
+    )
+    minisurf_failures = [
+        {
+            "ret": m.group(1),
+            "width": int(m.group(2)),
+            "height": int(m.group(3)),
+            "format": m.group(4),
+        }
+        for m in ms_re.finditer(console_text)
+    ]
+
+    mtl_arch_nil_count = len(re.findall(r"Target device architecture is nil", console_text))
+    return {
+        "metal_oom_count": oom_count,
+        "metal_oom_procs": oom_procs,
+        "window_64m_near_oom": window_near_oom,
+        "minisurf_create_failed": minisurf_failures,
+        "mtl_arch_nil_count": mtl_arch_nil_count,
+    }
+
+
 def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
     """Extract SLPI 7-sensor streaming status and PONG VRR switch counts (DU-321)."""
     slpi_lines = re.findall(r"ZIZHAN_SLPI:\s+([^\r\n]+)", console_text)
@@ -1057,6 +1109,26 @@ def analyze_klog(
             "请确认长稳轮次保持亮屏或已启用 ZizhanAutosleepGuard（DU-155）防 IOPMrootDomain 竞态"
         )
 
+    gpu_anomalies = _extract_gpu_surface_anomalies(cur_console)
+    if gpu_anomalies["metal_oom_count"] > 0 or gpu_anomalies["window_64m_near_oom"]:
+        warnings.append(
+            f"检测到 Metal GPU 窗口显存耗尽/逼近上限（oom={gpu_anomalies['metal_oom_count']}, "
+            f"procs={gpu_anomalies['metal_oom_procs']}, near_64m={len(gpu_anomalies['window_64m_near_oom'])}），"
+            "请核查 ZizhanGpuWindows KindHeavy 256 MiB 槽位分配"
+        )
+    if gpu_anomalies["minisurf_create_failed"]:
+        first_ms = gpu_anomalies["minisurf_create_failed"][0]
+        warnings.append(
+            f"检测到 MiniIOSurface 创建失败（count={len(gpu_anomalies['minisurf_create_failed'])}, "
+            f"first={first_ms['width']}x{first_ms['height']} {first_ms['format']} {first_ms['ret']}），"
+            "若为 height==1 线性缓冲请核查 XNU 0057 1D 宽度补丁"
+        )
+    if gpu_anomalies["mtl_arch_nil_count"] > 0:
+        warnings.append(
+            f"检测到 MTLLoader `Target device architecture is nil` 断言（count={gpu_anomalies['mtl_arch_nil_count']}），"
+            "请核查 NativeBridgeMetalFrontend NBDevice -architecture 修复"
+        )
+
     if sleep["cpu_off_fail"] > 0 and redlines["verdict"] == "PASS":
         overall = "FAIL"
     else:
@@ -1081,6 +1153,7 @@ def analyze_klog(
         "sleep": sleep,
         "vpu": vpu,
         "slpi_vrr": _extract_slpi_vrr(cur_console),
+        "gpu_surface_anomalies": gpu_anomalies,
         "compat_guards": _extract_compat_guards(cur_console),
         "redlines": redlines,
         "top_emitters": _extract_top_emitters(cur_lines),

@@ -645,6 +645,39 @@ def cmd_triage(args: argparse.Namespace) -> int:
     return 0 if rep.get("verdict") != "FAIL" else 1
 
 
+_FIRST_PARTY_ALWAYS_REFRESH_PREFIXES = (
+    "ZizhanInstaller",
+    "ZizhanCompatSuite",
+    "ZizhanDemoApp",
+)
+
+
+def should_upload_ipa(
+    rname: str,
+    local_size: int,
+    queued: set[str],
+    queued_sizes: dict[str, object] | None,
+    force_upload: bool,
+) -> tuple[bool, str]:
+    """DU-397: Decide whether to PUT an IPA so updated local builds never silently reuse stale copies."""
+    if force_upload:
+        return True, "force_upload"
+    if rname not in queued:
+        return True, "not_queued"
+    if isinstance(queued_sizes, dict) and rname in queued_sizes:
+        try:
+            remote_size = int(queued_sizes[rname])  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return True, "invalid_remote_size"
+        if remote_size != int(local_size):
+            return True, f"size_changed:{remote_size}->{local_size}"
+        return False, "size_match"
+    # Legacy installer /status without queued_sizes: always refresh our own infra IPAs
+    if any(rname.startswith(pref) for pref in _FIRST_PARTY_ALWAYS_REFRESH_PREFIXES):
+        return True, "legacy_status_infra_refresh"
+    return False, "queued_legacy"
+
+
 def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
     cli.maybe_keepalive(not args.no_keepalive)
     if not args.no_launch:
@@ -668,6 +701,7 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
         print(f"ERROR: ZizhanInstaller :{args.installer_port} /status is not JSON (upgrade installer first)", file=sys.stderr)
         return 2
     queued = set(st_doc.get("queued_ipas") or [])
+    queued_sizes = st_doc.get("queued_sizes") if isinstance(st_doc.get("queued_sizes"), dict) else None
 
     results: list[dict[str, object]] = []
     all_ok = True
@@ -678,8 +712,10 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
             all_ok = False
             continue
         rname = p.name
+        local_size = p.stat().st_size
+        need_up, up_reason = should_upload_ipa(rname, local_size, queued, queued_sizes, bool(args.force_upload))
         uploaded = False
-        if args.force_upload or rname not in queued:
+        if need_up:
             uq = urllib.parse.urlencode({"name": rname})
             uc, ur = _installer_http(
                 cli.host,
@@ -691,7 +727,7 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
                 timeout=max(60.0, args.install_timeout),
             )
             if uc != 200:
-                results.append({"name": rname, "ok": False, "step": "upload", "http": uc, "detail": ur[:160]})
+                results.append({"name": rname, "ok": False, "step": "upload", "http": uc, "detail": ur[:160], "upload_reason": up_reason})
                 all_ok = False
                 continue
             uploaded = True

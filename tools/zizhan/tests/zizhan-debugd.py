@@ -280,6 +280,21 @@ def main() -> None:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/?token={token}", timeout=5) as wresp:
                 assert b"Zizhan Live Debug Console" in wresp.read()
 
+            # 3e-2. DU-399: Abrupt peer RST mid-response (SO_NOSIGPIPE), oversized header, unknown path
+            for _ in range(3):
+                rsock = socket.create_connection(("127.0.0.1", port), timeout=3)
+                rsock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                rsock.sendall(f"GET /api/screenshot?panel=inner&scale=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n".encode())
+                rsock.close()
+            # Oversized header & invalid path must not crash debugd
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as s_big:
+                s_big.sendall(f"GET /api/nonexistent_du399 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-Pad: {'A' * 2048}\r\n\r\n".encode())
+                resp_big = s_big.recv(512)
+                assert b"HTTP/1.1 404" in resp_big or b"HTTP/1.1 400" in resp_big, resp_big
+            # Server must still be alive and responsive after abrupt disconnects
+            st_alive = json.loads(run_zctl("status", "--json"))
+            assert st_alive["batt_soc_pct"] == 84
+
             # 3f. Clean remote reboot shuts down server cleanly
             rb_out = run_zctl("reboot", "android")
             assert "android" in rb_out

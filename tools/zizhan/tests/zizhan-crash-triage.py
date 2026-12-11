@@ -441,6 +441,34 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertEqual(doc["families_summary"]["TelemetryBG"], 1)
             self.assertEqual(doc["families_summary"]["EXC_RESOURCE"], 1)
 
+    def test_du403_metal_oom_minisurf_and_arch_nil_triage(self) -> None:
+        """DU-403: Map GPU window OOM, MiniIOSurface 1D fail, and nil MTLArchitecture to specific guidance."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du403-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du403.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: Photos[300] exception=6 code=0x0/0x0 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=native-metal: texture refused: OutOfMemory(Device)",
+                        "Pong UI crash: Spotlight[285] exception=6 code=0x0/0x0 pc=0x181234100 lr=0x181234104 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=MiniIOSurface: create failed 0xe00002c2: 21504x1 format 0x4c303038",
+                        "Pong UI crash: MTLAssetUpgraderD[350] exception=6 code=0x0/0x0 pc=0x181234200 lr=0x181234204 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=+[MTLLoader sliceIDForDevice:] failed assertion Target device architecture is nil",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du403.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertIn("KindHeavy", by_proc["Photos"]["remediation_hint"])
+            self.assertIn("0057", by_proc["Spotlight"]["remediation_hint"])
+            self.assertIn("applegpu_g9p", by_proc["MTLAssetUpgraderD"]["remediation_hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

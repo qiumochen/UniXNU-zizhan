@@ -1,6 +1,24 @@
 # 待人工验证清单
 
-## 2026-12-11（最新 Phase 18 在场验收：`next-fix-1211-v19-attended`，`gpu-v19` + `fix-phase17-v64-64g` + 85 款生态矩阵 / 实机 81 款安装 / 65 款目视渲染 PASS）
+## 2026-12-11（最新 Phase 19A 在场验收：`next-fix-1211-v20-attended`，`gpu-v20` + `fix-phase17-v64-64g` + 90 款生态矩阵 / 实机 81 款安装 / 65 款目视渲染 PASS）
+
+- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[90 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md)、[81 款实机与三大图形栈真因复盘](../research/2026-12-11-photos-gpu-window-oom-and-85apps.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
+  - [x] **三大实机捕获图形栈真因全部根治（`gpu-v20` `84f97c91…` / `ci-v20` `c483739f…` 双核编过）**：① `ZizhanGpuWindows KindHeavy` 保障 `Photos`/`MobileSlideShow`/`Maps` 在重多任务后固定分得 `slot 3 256 MiB`；② XNU `0057-zizhan-minisurf-1d-width.patch` 放宽 `MiniIOSurface` 1D `L008` 线性宽度至 16 MiB（根治 `Spotlight` `21504×1` `0xe00002c2` `SIGABRT`）；③ `NativeBridgeMetalFrontend.mm` 实现 `NBDevice -architecture` 返回 `applegpu_g9p`（根治 `MTLAssetUpgraderD` `Target device architecture is nil` 断言）。
+  - [x] **已刷入机内 OS 窗口 `fix-phase17-v64-64g`（`DU-372`）与 90 款应用生态矩阵**：整盘 SHA-256 回读 `PASS`（OS `ce740bba6ec0`，`libpong-ui18.dylib` `a3ade30dad41…`）；81 款已实机安装 / 65 款目视渲染 PASS + 第 18 批 5 款纯原生预检就绪（总矩阵 **90 款**）；`ZizhanInstaller` `/status queued_sizes` 与 `zctl.py` 大小比对防陈旧包复用已编入最新 `ZizhanInstaller-16k.ipa`。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1211-v20-attended/pong-xnu-initial.img`（`a8995decc5c4…`，GPU 核 **`gpu-v20`** `84f97c91d63f…`，**完整 `642,576 B` ADT**，`cmdline=942 B <= 1020 B`，`dups=[]`，`chosen=398 B <= 1020 B`，含 `thid_should_crash=0` + `0055` + `0056` + `0057` + `DU-51` 睡眠降频后移 + `DU-155` `ZizhanAutosleepGuard` + `DU-297`/`DU-359` SLPI 保护 + `KindHeavy` `Photos 256 MiB` 窗口 + `DU-73` 真电量 + Metal SoftISP v2 + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**，且经 `daily-use-regression.py` 强制拒绝校验 `rc=2`）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1211-v20-attended/pong-xnu-initial.img" \
+    next-fix-1211-v20-attended 1950
+  ```
+- **精简 15 分钟在场主观/物理签收剧本（其余 373 项均已无人实机/主机门禁验真）**：
+  1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
+  2. **（5 min）CAM-04 白天实景画质、原版相机双轨录像、原生 `Photos.app` 与 VRR 观感（`PARK-02` / `DU-08` / `DU-141` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` 拍照并切「录像」模式录一段短视频入库；打开原版桌面 `Photos.app` 查看刚拍照片/视频与全屏缩放浏览。
+  3. **（5 min 可选）扩展物理项**：微信扫码登录态体验（`PARK-06`，`0055` 已消除 70.25 s 闪退）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）与 M3 离电脑启动两步零写入 RAM 预演（`PARK-04`）。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-phase16-v63-64g --activate` 或 `fix-phase15-v62-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+
+## 2026-12-11（历史归档，已由上方 `next-fix-1211-v20-attended` 取代：`next-fix-1211-v19-attended`，`gpu-v19` + `fix-phase17-v64-64g`）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[85 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
   - [x] **第 2 次免拔插冷静窗实机闭环 `DU-371`（`usb-attach-q2svk2xj.json PASS` + `klog 1.98 MiB`）**：44.4 分钟静置零重负载 ADB 后单次 `pre_reset_dwc3_direct` 免拔插直入 Fastboot；一次性将第 15–17 批 **15/15 款纯原生 IPA 全部装通（累计 81 款实机已装 / 65 款目视渲染 `DEVICE_RENDER_PASS`）**，原版 `Camera.app` 实机 `REC 5.6s · 1x 主摄 · 65 帧` 稳定录制，并在实机 klog 中精准捕获多任务后 `Photos.app` 落入 `slot 21` `64 MiB` 触发 `OutOfMemory(Device)` 的真实 GPU 窗口根因。

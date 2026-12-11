@@ -1513,7 +1513,22 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "VisionKit",
             "命中 Photos VisionKit/MPS 设备缺失异常：确认 OS 窗口包含 `userland/zizhan-photos-mtl-limits18.h` 的 VisionKit/MPS 能力守卫并核查 `klog-doctor` `photos_vk_mps_guards`。",
         )
-    # 4. Metal / Turnip / Impeller
+    # 4. Metal / Turnip / Impeller / MiniIOSurface / MTLArchitecture (DU-403)
+    if any(k in blob for k in ("Target device architecture is nil", "sliceIDForDevice:")):
+        return (
+            "Metal",
+            "命中 MTLLoader `Target device architecture is nil` 断言：升级含 `NativeBridgeMetalFrontend.mm` `NBDevice -architecture`（`applegpu_g9p`）修复的 Metal 插件。",
+        )
+    if any(k in blob for k in ("MiniIOSurface: create failed", "0x4c303038", "0xe00002c2")):
+        return (
+            "Metal",
+            "命中 MiniIOSurface 创建失败（如 Spotlight `21504x1 L008` `0xe00002c2`）：核查是否已包含 XNU `0057-zizhan-minisurf-1d-width.patch` 放宽 1D 线性缓冲宽度上限。",
+        )
+    if "OutOfMemory(Device)" in blob:
+        return (
+            "Metal",
+            "命中 Metal/Adreno GPU 窗口显存耗尽（`OutOfMemory(Device)`）：核查 `ZizhanGpuWindows.h` `KindHeavy`（`Photos`/`Maps` 优先分配 `256 MiB slot 3`）是否生效。",
+        )
     if category == "METAL_GPU" or any(k in blob for k in ("MTLDevice", "supportsFamily:", "Impeller", "PXGMetalTextureConverter", "0.000x0.000", "Turnip", "PongMetal", "vulkan_freedreno")):
         return (
             "Metal",

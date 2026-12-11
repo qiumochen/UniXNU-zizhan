@@ -663,6 +663,8 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
     kicks0_pass = 0
     total_kicks = 0
     kick_recov = 0
+    pre_reset_runs = 0
+    pre_reset_pass = 0
     cur_fail_streak = 0
     max_fail_streak = 0
     for p in sorted(log_paths, key=lambda x: x.stat().st_mtime if x.is_file() else 0):
@@ -676,6 +678,14 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
         ok = bool(doc.get("ok")) if "ok" in doc else (status_s in ("PASS", "READY", "OK"))
         evs = doc.get("events") if isinstance(doc.get("events"), list) else []
         rs = doc.get("recovery_summary") if isinstance(doc.get("recovery_summary"), dict) else {}
+        used_pre_reset = bool(rs.get("pre_reset_dwc3")) or any(
+            isinstance(ev, dict) and str(ev.get("phase") or "").startswith("lan_pre_reset")
+            for ev in evs
+        )
+        if used_pre_reset:
+            pre_reset_runs += 1
+            if ok:
+                pre_reset_pass += 1
         if "kicks" in doc:
             kicks = int(doc.get("kicks") or 0)
         elif "kicks" in rs:
@@ -724,6 +734,9 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
         "kicks0_pass_count": kicks0_pass,
         "total_kicks": total_kicks,
         "kick_recoveries": kick_recov,
+        "pre_reset_runs": pre_reset_runs,
+        "pre_reset_pass_count": pre_reset_pass,
+        "pre_reset_pass_rate_pct": round((pre_reset_pass * 100.0 / pre_reset_runs), 1) if pre_reset_runs > 0 else 0.0,
         "max_fail_streak": max_fail_streak,
         "streak_alert": max_fail_streak >= 2,
         "dt_to_fastboot_s": dt_stats,
@@ -741,6 +754,7 @@ def format_usb_trend_markdown(summary: dict[str, Any]) -> str:
             "| --- | --- |",
             f"| 总轮数 / 通过 | `{summary['pass_count']}/{summary['total_runs']}` (`{summary['pass_rate_pct']}%`) |",
             f"| `kicks=0` 一次直通 | `{summary['kicks0_pass_count']}` |",
+            f"| `pre_reset_dwc3` 路径通过 | `{summary.get('pre_reset_pass_count', 0)}/{summary.get('pre_reset_runs', 0)}` (`{summary.get('pre_reset_pass_rate_pct', 0.0)}%`) |",
             f"| `usbkick` 恢复次数 / 总次数 | `{summary['kick_recoveries']}/{summary['total_kicks']}` |",
             f"| `dt_to_fastboot_s` P50 / P95 / Max | `{dt.get('p50')}` / `{dt.get('p95')}` / `{dt.get('max')}` s |",
             f"| 最大连续失败 / 熔断告警 | `{summary['max_fail_streak']}` (`alert={summary['streak_alert']}`) |",

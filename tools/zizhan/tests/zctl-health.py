@@ -508,6 +508,29 @@ class TestZctlHealth(unittest.TestCase):
             inst_srv.shutdown()
             inst_srv.server_close()
 
+    def test_should_upload_ipa_stale_size_and_infra_refresh(self) -> None:
+        zctl = _load_zctl()
+        # Same size -> reuse queued copy
+        up, rsn = zctl.should_upload_ipa("App.ipa", 1024, {"App.ipa"}, {"App.ipa": 1024}, False)
+        self.assertFalse(up)
+        self.assertEqual(rsn, "size_match")
+        # Local build changed size -> force re-upload automatically
+        up, rsn = zctl.should_upload_ipa("App.ipa", 2048, {"App.ipa"}, {"App.ipa": 1024}, False)
+        self.assertTrue(up)
+        self.assertIn("size_changed", rsn)
+        # Legacy installer without queued_sizes: always refresh first-party infra apps
+        up, rsn = zctl.should_upload_ipa("ZizhanInstaller-16k.ipa", 99999, {"ZizhanInstaller-16k.ipa"}, None, False)
+        self.assertTrue(up)
+        self.assertEqual(rsn, "legacy_status_infra_refresh")
+        # Legacy installer without queued_sizes: skip ordinary 3P IPA already queued
+        up, rsn = zctl.should_upload_ipa("ThirdParty.ipa", 5000, {"ThirdParty.ipa"}, None, False)
+        self.assertFalse(up)
+        self.assertEqual(rsn, "queued_legacy")
+        # Explicit force_upload always uploads
+        up, rsn = zctl.should_upload_ipa("App.ipa", 1024, {"App.ipa"}, {"App.ipa": 1024}, True)
+        self.assertTrue(up)
+        self.assertEqual(rsn, "force_upload")
+
 
 if __name__ == "__main__":
     unittest.main()

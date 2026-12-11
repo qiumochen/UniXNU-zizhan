@@ -263,6 +263,33 @@ class OsTrialIdempotencyTests(unittest.TestCase):
         self.assertIn('-DPONG_UI_EXTRA_PROCESSES=" usermanagerd MobileSlideShow mediaanalysisd-service"', fixed)
         self.assertEqual(fixed[fixed.index("-o") + 1], "/tmp/test-init")
 
+    def test_du721_sealed_anchors_and_trial_delta_summary(self) -> None:
+        """DU-721: check_sealed_anchors() detects missing anchors and summarize_os_trial_delta() formats OS/UI/init hashes."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("os_trial_edit_du721", REPO / "tools/zizhan/mac/os-trial-edit.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-ostrial-du721-") as td:
+            root = Path(td)
+            bad = mod.check_sealed_anchors(root)
+            self.assertFalse(bad["ok"])
+            self.assertEqual(len(bad["missing"]), len(mod.SEALED_ANCHOR_RELS))
+            for rel in mod.SEALED_ANCHOR_RELS:
+                (root / rel).mkdir(parents=True, exist_ok=True)
+            good = mod.check_sealed_anchors(root)
+            self.assertTrue(good["ok"])
+            self.assertEqual(good["missing"], [])
+
+        s1 = mod.summarize_os_trial_delta("aaaa111122223333", "bbbb444455556666", "cccc11112222", "dddd33334444", "eeee55556666")
+        self.assertIn("OS aaaa11112222->bbbb44445555", s1)
+        self.assertIn("UI cccc11112222->dddd33334444", s1)
+        self.assertIn("init eeee55556666", s1)
+        s2 = mod.summarize_os_trial_delta("aaaa11112222", "bbbb44445555", "cccc11112222", "cccc11112222")
+        self.assertIn("(unchanged)", s2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -230,6 +230,37 @@ def activate(name):
     log(f"run-daily-10.sh: NIGHT_OS_TRIAL={name} (was {env.get('NIGHT_OS_TRIAL')}), UI {ui[:12]}")
 
 
+SEALED_ANCHOR_RELS = (
+    "UniXNU-zizhan",
+    "uefi-zizhan",
+    "out/video-8",
+    "work/m3-standalone-1129",
+    "work/userland-22H374/prepared",
+)
+
+
+def check_sealed_anchors(src_root):
+    """DU-721: Verify all local sealed anchor directories remain intact before/after an OS trial edit."""
+    root = Path(src_root)
+    missing = [rel for rel in SEALED_ANCHOR_RELS if not (root / rel).exists()]
+    return {
+        "ok": len(missing) == 0,
+        "checked": len(SEALED_ANCHOR_RELS),
+        "missing": missing,
+    }
+
+
+def summarize_os_trial_delta(old_os, new_os, old_ui, new_ui, new_init=""):
+    """DU-721: Format a concise SHA-256 delta summary for OS, libpong-ui18.dylib, and optional init."""
+    parts = [
+        f"OS {str(old_os)[:12]}->{str(new_os)[:12]}",
+        f"UI {str(old_ui)[:12]}->{str(new_ui)[:12]}" + (" (unchanged)" if old_ui == new_ui else ""),
+    ]
+    if new_init:
+        parts.append(f"init {str(new_init)[:12]}")
+    return ", ".join(parts)
+
+
 def reboot_android_for_clean_usb_cooldown(lan_rescue_script=None, wait_android_script=None, wait_fresh=False):
     """DU-438/DU-537: Trigger a clean Android reboot via lan-rescue.py after heavy ADB OS-trial writes
     so the next >=40m quiet cooldown runs in a zero-heavy-ADB Android session (writes
@@ -297,10 +328,13 @@ def main():
         if a.activate:
             activate(trial.name)
         if a.reboot_android_after:
-            reboot_android_for_clean_usb_cooldown()
+            reboot_android_for_clean_usb_cooldown(wait_fresh=a.wait_fresh_android)
         return
     if not a.new or not re.fullmatch(r"[A-Za-z0-9_-]+", a.new) or (a.snippet and not a.snippet.is_file()) or not (a.snippet or a.ui or a.init):
         ap.error("NEW (letters, digits, _ -) and an existing SNIPPET and/or --ui/--init are required")
+    anchors = check_sealed_anchors(ROOT)
+    if not anchors["ok"]:
+        sys.exit(f"sealed anchor check failed; missing: {anchors['missing']}")
     src = TRIALS / (a.source or env["NIGHT_OS_TRIAL"])
     trial = TRIALS / a.new
     if trial.exists():
@@ -309,15 +343,18 @@ def main():
     state = json.loads((src / "resume-install.json").read_text())
     window = next(w for w in layout["windows"] if w["name"] == "OS")
     old_image, old_sha = Path(window["image"]), window["sha256"]
-    if sha_file(src / "libpong-ui.dylib") != env["APP01_EXPECTED_UI_SHA256"] and not a.source:
+    old_ui_sha = sha_file(src / "libpong-ui.dylib")
+    if old_ui_sha != env["APP01_EXPECTED_UI_SHA256"] and not a.source:
         sys.exit("the active trial's UI library does not match run-daily-10.sh")
     trial.mkdir()
     for name in ("libpong-ui.dylib", "wifi-service18"):
         shutil.copy2(src / name, trial / name)
     if a.ui:
         build_ui(trial / "libpong-ui.dylib")
+    init_sha = ""
     if a.init:
         build_init(trial / "init")
+        init_sha = sha_file(trial / "init")
     image = trial / "pong-ipados18-system.cdr"
     run(["cp", "-c", str(old_image), str(image)])
     edit_image(image, a.snippet, trial / "libpong-ui.dylib" if a.ui else None, trial / "init" if a.init else None)
@@ -325,7 +362,8 @@ def main():
     before, after = chunk_hashes(old_image, window["size"]), chunk_hashes(image, window["size"])
     changed = [i * install.CHUNK for i, (x, y) in enumerate(zip(before, after)) if x != y]
     new_sha = sha_file(image)
-    log(f"OS image {window['sha256'][:12]} -> {new_sha[:12]}, changed chunks {len(changed)} of {len(after)}")
+    new_ui_sha = sha_file(trial / "libpong-ui.dylib")
+    log(f"OS delta: {summarize_os_trial_delta(old_sha, new_sha, old_ui_sha, new_ui_sha, init_sha)}, changed chunks {len(changed)} of {len(after)}")
     window.update(image=str(image), sha256=new_sha)
     (trial / "ufs-layout.json").write_text(json.dumps(layout, indent=2) + "\n")
     done = {k: v for k, v in state["done"].items() if not k.startswith("OS:")}
@@ -334,7 +372,8 @@ def main():
     state.update(done=done, manifest=False)
     (trial / "resume-install.json").write_text(json.dumps(state, indent=1))
     plan = {"from_trial": src.name, "snippet": str(a.snippet), "old_os_sha256": old_sha,
-            "new_os_sha256": new_sha, "ui_sha256": sha_file(trial / "libpong-ui.dylib"),
+            "new_os_sha256": new_sha, "old_ui_sha256": old_ui_sha, "ui_sha256": new_ui_sha,
+            "init_sha256": init_sha,
             "helper_sha256": env["APP01_EXPECTED_HELPER_SHA256"], "changed_chunks": changed, "full_write": a.full,
             "installed": False, "Data_modified_offline": False}
     (trial / "prepared-only.json").write_text(json.dumps(plan, indent=2) + "\n")

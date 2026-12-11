@@ -94,7 +94,7 @@ def main() -> None:
             str(mtl_exe),
         ]
         if sys.platform == "darwin":
-            mtl_cmd.append("-lobjc")
+            mtl_cmd.extend(["-lobjc", "-framework", "Foundation", "-framework", "Metal"])
         subprocess.run(mtl_cmd, check=True, timeout=30)
         mtl_out = subprocess.check_output([str(mtl_exe)], text=True, timeout=15)
         assert "PASS photos-mtl-limits" in mtl_out, mtl_out

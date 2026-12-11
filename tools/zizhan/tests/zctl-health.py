@@ -531,6 +531,27 @@ class TestZctlHealth(unittest.TestCase):
         self.assertTrue(up)
         self.assertEqual(rsn, "force_upload")
 
+    def test_du418_verify_wave_dir_klog_and_shots(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave_demo"
+            sd = wd / "shots"
+            sd.mkdir(parents=True)
+            (sd / "01.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 2048)
+            (sd / "02.png").write_bytes(b"corrupt")
+            (wd / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "Pong UI18: SpringBoard ready\n"
+                "PONG ADRENO: client Photos closed slot 21 peak 63 of 64 MiB\n",
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            self.assertEqual(rep["schema"], "zizhan-verify-wave-v1")
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertEqual(rep["shot_count"], 2)
+            self.assertEqual(rep["valid_shot_count"], 1)
+            self.assertEqual(len(rep["gpu_surface_anomalies"]["window_64m_near_oom"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

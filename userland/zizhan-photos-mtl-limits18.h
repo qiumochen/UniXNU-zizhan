@@ -389,6 +389,149 @@ static inline uint32_t zizhan_photos_patch_vk_mps_guard_default(bool log_stderr)
     return zizhan_photos_patch_vk_mps_guard_specs(
         kVkSpecs, sizeof(kVkSpecs) / sizeof(kVkSpecs[0]), log_stderr);
 }
+
+/* DU-413: Runtime fallback for -[_MTLDevice architecture] so any process injected with
+ * libpong-ui18.dylib never receives nil from device.architecture even on older Metal plugin builds. */
+typedef id (*ZizhanMtlArchFn)(id, SEL);
+
+typedef struct {
+    Method method;
+    Class cls;
+    ZizhanMtlArchFn orig_imp;
+} ZizhanMtlArchHookSlot;
+
+#define ZIZHAN_MTL_ARCH_MAX_HOOKS 8u
+
+static pthread_mutex_t g_zizhan_mtl_arch_lock = PTHREAD_MUTEX_INITIALIZER;
+static ZizhanMtlArchHookSlot g_zizhan_mtl_arch_hooks[ZIZHAN_MTL_ARCH_MAX_HOOKS];
+static uint32_t g_zizhan_mtl_arch_hook_count = 0u;
+static id g_zizhan_mtl_fallback_arch = nil;
+static bool g_zizhan_mtl_fallback_arch_init = false;
+
+static inline id zizhan_mtl_create_fallback_architecture(void)
+{
+    pthread_mutex_lock(&g_zizhan_mtl_arch_lock);
+    if (!g_zizhan_mtl_fallback_arch_init) {
+        g_zizhan_mtl_fallback_arch_init = true;
+        Class archCls = objc_lookUpClass("MTLArchitecture");
+        if (archCls) {
+            id obj = ((id (*)(id, SEL))objc_msgSend)((id)archCls, sel_registerName("alloc"));
+            SEL sRev = sel_registerName("initWithCPUType:cpuSubtype:revision:");
+            SEL sBase = sel_registerName("initWithCPUType:cpuSubtype:");
+            SEL sResp = sel_registerName("respondsToSelector:");
+            if (obj && ((signed char (*)(id, SEL, SEL))objc_msgSend)(obj, sResp, sRev)) {
+                Class nsStr = objc_lookUpClass("NSString");
+                id rev = nsStr
+                    ? ((id (*)(id, SEL, const char *))objc_msgSend)(
+                        (id)nsStr, sel_registerName("stringWithUTF8String:"), "A0")
+                    : nil;
+                g_zizhan_mtl_fallback_arch = ((id (*)(id, SEL, int32_t, int32_t, id))objc_msgSend)(
+                    obj, sRev, (int32_t)0x1000013, (int32_t)0x51, rev);
+            } else if (obj && ((signed char (*)(id, SEL, SEL))objc_msgSend)(obj, sResp, sBase)) {
+                g_zizhan_mtl_fallback_arch = ((id (*)(id, SEL, int32_t, int32_t))objc_msgSend)(
+                    obj, sBase, (int32_t)0x1000013, (int32_t)0x51);
+            }
+        }
+    }
+    id res = g_zizhan_mtl_fallback_arch;
+    pthread_mutex_unlock(&g_zizhan_mtl_arch_lock);
+    return res;
+}
+
+static inline ZizhanMtlArchFn zizhan_mtl_find_arch_orig(id self, SEL _cmd)
+{
+    const uint32_t n = __atomic_load_n(&g_zizhan_mtl_arch_hook_count, __ATOMIC_ACQUIRE);
+    for (Class c = self ? object_getClass(self) : Nil; c != Nil; c = class_getSuperclass(c)) {
+        Method m = class_getInstanceMethod(c, _cmd);
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (g_zizhan_mtl_arch_hooks[i].method == m && g_zizhan_mtl_arch_hooks[i].orig_imp) {
+                return g_zizhan_mtl_arch_hooks[i].orig_imp;
+            }
+        }
+    }
+    return n > 0u ? g_zizhan_mtl_arch_hooks[0].orig_imp : NULL;
+}
+
+static id zizhan_mtl_device_architecture_imp(id self, SEL _cmd)
+{
+    ZizhanMtlArchFn orig = zizhan_mtl_find_arch_orig(self, _cmd);
+    if (orig) {
+        id cur = orig(self, _cmd);
+        if (cur) {
+            return cur;
+        }
+    }
+    return zizhan_mtl_create_fallback_architecture();
+}
+
+static inline bool zizhan_mtl_hook_architecture_class(Class cls, bool log_stderr)
+{
+    if (!cls) {
+        return false;
+    }
+    SEL sArch = sel_registerName("architecture");
+    Method mArch = class_getInstanceMethod(cls, sArch);
+    if (!mArch) {
+        return false;
+    }
+    bool installed = false;
+    pthread_mutex_lock(&g_zizhan_mtl_arch_lock);
+    const uint32_t n = __atomic_load_n(&g_zizhan_mtl_arch_hook_count, __ATOMIC_RELAXED);
+    bool already = (method_getImplementation(mArch) == (IMP)zizhan_mtl_device_architecture_imp);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (g_zizhan_mtl_arch_hooks[i].method == mArch) {
+            already = true;
+            break;
+        }
+    }
+    if (already) {
+        installed = true;
+    } else if (n < ZIZHAN_MTL_ARCH_MAX_HOOKS) {
+        ZizhanMtlArchFn prev = (ZizhanMtlArchFn)method_getImplementation(mArch);
+        g_zizhan_mtl_arch_hooks[n].method = mArch;
+        g_zizhan_mtl_arch_hooks[n].cls = cls;
+        g_zizhan_mtl_arch_hooks[n].orig_imp = prev;
+        __atomic_store_n(&g_zizhan_mtl_arch_hook_count, n + 1u, __ATOMIC_RELEASE);
+        (void)method_setImplementation(mArch, (IMP)zizhan_mtl_device_architecture_imp);
+        installed = true;
+        if (log_stderr) {
+            fprintf(stderr, "Pong UI18: MTLDevice architecture guard installed on %s (slot=%u)\n",
+                class_getName(cls), (unsigned)n);
+        }
+    }
+    pthread_mutex_unlock(&g_zizhan_mtl_arch_lock);
+    return installed;
+}
+
+static inline uint32_t zizhan_mtl_patch_architecture_names(
+    const char *const *names, size_t name_count, bool log_stderr)
+{
+    uint32_t hits = 0u;
+    for (size_t i = 0u; i < name_count; ++i) {
+        if (!names[i]) {
+            continue;
+        }
+        Class c = objc_lookUpClass(names[i]);
+        if (c && zizhan_mtl_hook_architecture_class(c, log_stderr)) {
+            ++hits;
+        }
+    }
+    return hits;
+}
+
+static inline void zizhan_mtl_patch_architecture_default(bool log_stderr)
+{
+    static const char *const kMtlArchClasses[] = {
+        "_MTLDevice",
+        "NativeBridgeMetalDevice",
+        "NBDevice",
+        "NBMTLDevice",
+    };
+    (void)zizhan_mtl_patch_architecture_names(
+        kMtlArchClasses,
+        sizeof(kMtlArchClasses) / sizeof(kMtlArchClasses[0]),
+        log_stderr);
+}
 #endif /* defined(__APPLE__) */
 
 /* DU-217: Conservative non-zero Metal device capacity floors for 3P Metal/CoreML

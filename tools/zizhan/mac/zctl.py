@@ -596,6 +596,55 @@ def format_waves_markdown_zh(rep: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
+    """DU-418: One-shot offline verification of one wave output dir (klog + triage + screenshots)."""
+    klog_p = wave_dir / "klog.txt"
+    shots_dir = wave_dir / "shots"
+    shots: list[dict[str, object]] = []
+    valid_shots = 0
+    if shots_dir.is_dir():
+        for sp in sorted(shots_dir.glob("*.png")):
+            sz = sp.stat().st_size
+            hdr = sp.read_bytes()[:16] if sz >= 16 else b""
+            is_img = hdr.startswith(b"\x89PNG\r\n\x1a\n") or hdr.startswith(b"\xff\xd8\xff")
+            if is_img and sz >= 1024:
+                valid_shots += 1
+            shots.append({"name": sp.name, "bytes": sz, "valid_image": is_img})
+    klog_doc: dict[str, object] = {}
+    if klog_p.is_file() and klog_p.stat().st_size > 0:
+        doc_mod = _load_sibling_module("zizhan-klog-doctor.py")
+        klog_doc = doc_mod.analyze_klog(klog_p.read_bytes(), label=wave_dir.name)
+    redlines = int(((klog_doc.get("redlines") or {}) if isinstance(klog_doc, dict) else {}).get("total_redline_hits") or 0)
+    anomalies = klog_doc.get("gpu_surface_anomalies") if isinstance(klog_doc, dict) else {}
+    verdict = "PASS" if (klog_p.is_file() and klog_doc.get("overall_verdict") == "PASS" and redlines == 0) else (
+        "NO_KLOG" if not klog_p.is_file() else "FAIL"
+    )
+    return {
+        "schema": "zizhan-verify-wave-v1",
+        "wave": wave_dir.name,
+        "verdict": verdict,
+        "klog_bytes": klog_p.stat().st_size if klog_p.is_file() else 0,
+        "redline_hits": redlines,
+        "gpu_surface_anomalies": anomalies or {},
+        "warnings": list(klog_doc.get("warnings") or []) if isinstance(klog_doc, dict) else [],
+        "shot_count": len(shots),
+        "valid_shot_count": valid_shots,
+        "shots": shots,
+    }
+
+
+def cmd_verify_wave(args: argparse.Namespace) -> int:
+    rep = verify_wave_dir(Path(args.dir))
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"verify-wave {rep['wave']}: verdict={rep['verdict']} klog={rep['klog_bytes']}B "
+            f"redlines={rep['redline_hits']} shots={rep['valid_shot_count']}/{rep['shot_count']}"
+        )
+    return 0 if rep["verdict"] == "PASS" else 1
+
+
 def cmd_report_waves(args: argparse.Namespace) -> int:
     root = Path(args.dir)
     rep = aggregate_wave_summaries(root)
@@ -1076,6 +1125,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rw.add_argument("--md", default="", help="Optional Markdown summary output path")
     sp_rw.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
+    sp_vw = sub.add_parser("verify-wave", help="One-shot offline verification of a single wave directory (DU-418)")
+    sp_vw.add_argument("dir", help="Wave output directory containing klog.txt and shots/")
+    sp_vw.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+
     return p
 
 
@@ -1086,6 +1139,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_triage(args)
     if args.cmd == "report-waves":
         return cmd_report_waves(args)
+    if args.cmd == "verify-wave":
+        return cmd_verify_wave(args)
     src = DEFAULT_SRC
     host = args.host or discover_host(src)
     token = load_token(args, src)

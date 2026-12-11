@@ -852,7 +852,41 @@
 | **DU-407** | `drivers/PongPower/ZizhanVpuPlan.h` 与解码器安全尺寸/并发边界审计 | 复核 `VPU-05` 零拷贝硬解队列边界与超规格软解回退分支，确认无 64->32 截断与越界 | `check-daily-use-host.py` PASS | `DONE` | 2026-12-11：完成 `ZizhanVpuPlan.h` 尺寸/DPB/内存估算边界复核，`zizhan-vpu-plan.py` + `zizhan-vpu-decode.py` + `zizhan-vt-pv.py`（2500× fuzz）全绿 |
 | **DU-408** | 如 `DU-394`/`DU-395` 涉及内核或用户态改动，编出最新双核 `gpu-v20`/`ci-v20` + 零重复双包 | 双 defconfig 编译 + `out/phase19-v20-silent` 与离线 `out/next-fix-1211-v20-attended`（`cmdline <= 1020 B`, `dups=[]`, `ADT > 600 KB`, `rc=0/2`） | 双核+双包全绿 | `DONE` | 2026-12-11：双核 `ci-v20`（`c483739f…`）/`gpu-v20`（`84f97c91…`，含 `KindHeavy Photos 256 MiB` + XNU `0057` 1D MiniIOSurface）`JOBS=4` 编过；零重复双包 `out/phase19-v20-silent`（`ba8bb8d1…`, `cmdline=961 B`, `ADT=642,556 B`, `rc=0`）与 `out/next-fix-1211-v20-attended`（`a8995dec…`, `cmdline=942 B`, `ADT=642,576 B`, `rc=2`）验真通过 |
 | **DU-409** | Phase 19 全量三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `repo-hygiene` + `porting-record` 终审 | 全仓无警告、无断链、零隐私泄露、16/16 `porting-record` 全绿 | 100% PASS | `DONE` | 2026-12-11：Phase 19A 全量三大主机套件 + `static-audit-shorten` 60/60 + `xnu-patch-format` 12/12 + `repo-hygiene` 4/4 + `porting-record` 16/16 全绿 |
-| **DU-410** | Phase 19 收官与自动续补 Phase 20 | 刷新 `STATUS.md`/`HUMAN_CHECKLIST.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并自动续补 Phase 20 不停线 | GitHub CI 全绿，无缝续跑 | `TODO` | 待 `13:28 CST` 实机波次 `DU-391` 闭环后统一收口 Phase 19 并续补 Phase 20 |
+| **DU-410** | Phase 19 收官与自动续补 Phase 20 | 刷新 `STATUS.md`/`HUMAN_CHECKLIST.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并自动续补 Phase 20 不停线 | GitHub CI 全绿，无缝续跑 | `TODO` | 待 `13:28 CST` 实机波次 `DU-391` 闭环后统一收口 Phase 19 |
+
+---
+
+## 二（续十八）、Phase 20 95 款纯原生生态冲刺、金属插件/相册深化与长稳收口（`DU-411` .. `DU-430`，2026-12-11 自动续补）
+
+### A. 图形栈兜底加固、实机波次增强与磁盘安全巡检
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-411** | 评估并规划 `PongAdrenoMetal.bundle` 独立无损刷新方案（零碰密封锚点） | 核查本机 `metal2vulkan` 工具链与独立 OS trial snippet 部署可行性，避免修改 `prepared/` 密封锚点 | 可行性结论落盘 | `DONE` | 2026-12-11：核查确认本机无独立 `work/gpu/` 构建树，转用 `DU-413` 运行时 `_MTLDevice -architecture` 兜底（经 `libpong-ui18.dylib` 零风险覆盖全部注入进程）并在 `NativeBridgeMetalFrontend.mm` 保持源码同步 |
+| **DU-412** | 扩展 `DU-391` 实机波次脚本覆盖 `DU-397` `queued_sizes`、8 款补拍全齐与 `Spotlight` XNU `0057` 实机验收 | 更新 `run-wave-b2-70apps-photos.py` 输出至独立目录 `wave-du391-v20`、补齐 `SuperIcons` 8/8 补拍、验证新安装器 `/status queued_sizes` 与下拉 `Spotlight` 截屏 | 脚本语法/流程就绪 | `DONE` | 2026-12-11：已更新 `work/ipa-compat-1210/run-wave-b2-70apps-photos.py` 指向独立目录 `wave-du391-v20`，供 `13:28 CST` 单次免拔插 `out/phase19-v20-silent` 波次执行 |
+| **DU-413** | `userland/zizhan-photos-mtl-limits18.h` 新增全局 `_MTLDevice -architecture` 运行时兜底守卫 | 在 `libpong-ui18.dylib` 内为 `_MTLDevice`/`NativeBridgeMetalDevice`/`NBDevice` 挂接幂等线程安全 `-architecture` fallback（返回 `applegpu_g9p`、已有非 `nil` 原样透传、`zizhan_mtl_arch_guard=0` 可退），补齐 macOS 真 `Metal.framework` ASan/UBSan 单测 | `photos-proc-match.py` + arm64 `-Werror` PASS | `DONE` | 2026-12-11：实现 `zizhan_mtl_patch_architecture_default()` 并接入 `ui_compat18.c`，`tools/zizhan/tests/photos-mtl-limits.c` 链接真实 macOS `Metal.framework` ASan/UBSan + arm64 iOS 18 `-Werror` 0 警告全绿 |
+| **DU-414** | 本地磁盘与历史缓存只读巡检（保护全部密封锚点与回退链） | 检查宿主机磁盘余量与 `out/*` 空间分布并写入 `work/cache-audit-1211-p20.md`（不误删任何受保护资产） | 只读报告落盘，空闲 > 300 GiB | `DONE` | 2026-12-11：宿主机空闲 **`389 GiB`**（57% 使用率），全部 6 大密封锚点与回退链完好，已落盘 `work/cache-audit-1211-p20.md` |
+| **DU-415** | ADB-only 增量刷入 `fix-phase19-v65-64g`（待 `DU-391` 实机回落后执行） | 将 `DU-398` `settings_compat18.c` 空指针守卫与 `DU-413` `_MTLDevice -architecture` 运行时兜底刷入 64G 根卷并整盘 SHA-256 回读 `PASS` | whole-OS SHA-256 readback PASS | `TODO` | 严格安排在 `13:28 CST` `DU-391` 实机回落后执行，不破坏当前 42m 冷静窗 |
+
+### B. 实机生态冲刺 90–95 款与专项体验深化
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-416** | 第 18 批 5 款纯原生 IPA（`BuildBox`/`pocket8`/`Cluckabunga`/`TrollLock`/`PurePKG`）实机装机与渲染冲 **90 款** | 在后续冷静窗 100% 静音实机装通第 18 批 5/5 并目视核验首屏渲染 | 90/90 实机装通 | `TODO` | 紧随 `DU-391` 之后冷静窗执行 |
+| **DU-417** | 精选并静态预检第 19 批 5 款纯原生开源日用 IPA（冲 **95 款**生态矩阵） | 扩展影音/阅读/效率/开发类零 Flutter 纯原生 IPA 5/5 `READY_FOR_DEVICE` 并更新 `APP-COMPAT-MATRIX.zh.md` | 5/5 `READY_FOR_DEVICE` | `TODO` | 纯主机可随时推进 |
+| **DU-418** | 为 `tools/zizhan/mac/zctl.py` 新增 `verify-wave` 一键波次验收汇总子命令 | 自动串联 `klog-doctor`、`crash-triage` 与截屏目录像素完整性统计，一键输出 JSON+Markdown 客观验收摘要 + 单测 | `zctl-health.py` PASS | `DONE` | 2026-12-11：新增 `verify_wave_dir()` / `cmd_verify_wave()` / `zctl.py verify-wave`，实测 `wave-b2-70apps-photos` 精准汇总 `klog=1985005B redlines=1 shots=30/30`，`zctl-health.py` 11/11 PASS |
+| **DU-419** | `userland/ui_compat18.c` `WebKit`/`WKWebView` 与 `MobileSafari` 视口/媒体兼容路径专项审计 | 复核 `com.apple.WebKit.GPU` 注入、长音频路由改写与无空指针/竞态隐患 | arm64 0 警告 + `zizhan-audio-session18.py` PASS | `TODO` | 守护 Safari/内嵌网页日用稳定 |
+| **DU-420** | 中文输入法 / CJK / Emoji 剪切板与键盘事件编码主机边界加固 | 扩充 `tools/zizhan/tests/` 对 UTF-8 4 字节 Emoji、中文标点、超长粘贴与快速连击键码的边界测试 | `check-daily-use-host.py` PASS | `TODO` | 日常中文输入可靠性保障 |
+| **DU-421** | `ZizhanCompatSuite` 扩充 `MTLDevice.architecture` 与 `MiniIOSurface 21504x1 L008` 实机自检探针 | 在 `zizhancompat://fullsmoke` 增加 1D `21504x1 L008` `IOSurfaceCreate` 与 `[MTLCreateSystemDefaultDevice() architecture].name` 实机 JSON 探针，arm64 零警告重编 | arm64 0 警告 + `compat-suite-routes.py` PASS | `TODO` | 一键实机客观测验 `DU-394`/`395`/`413` |
+| **DU-422** | Wi-Fi 长时间 DHCP 续租与 5 GHz 漫游多轮混合压力主机模拟深化 | 扩充 `check-wifi-host.py` 多 AP 切换 + 休眠唤醒并发竞态场景 | `check-wifi-host.py` PASS | `TODO` | 守护主力机网络稳定性 |
+| **DU-423** | 蓝牙 `bt_compat18.c` + `ZizhanBtHciShim.h` 畸形分片包与高频扫描回压测试深化 | 扩充 `bt-hci-shim.py` 边界模糊测试覆盖零长度/截断/乱序 HCI ACL/EVT 包 | `bt-hci-shim.py` ASan/UBSan PASS | `TODO` | 守护蓝牙常驻零崩溃 |
+| **DU-424** | 电池电量计/温控滞回与多时段充电档位状态机 1000 轮随机游走回归 | 扩充 `zizhan-battery-policy.py` 覆盖高低温反复穿越与 stale 传感器恢复 | `zizhan-battery-policy.py` PASS | `TODO` | 守护充电与温控安全 |
+| **DU-425** | 相机双轨 `zizhan-sw-avmux18.h` 异常截断恢复与 4 GiB MOV 盒上限边界保护测试 | 扩充 `sw-avmux18.py` 验证低盘/中断/长时录制边界零损坏 | `sw-avmux18.py` ASan/UBSan PASS | `TODO` | 守护日常录像不丢片 |
+| **DU-426** | `zizhan-ipa-compat.py` 增强对 KFD/MDC/TrollStore 专用依赖特征的自动识别提示 | 识别 `grant_full_disk_access` / `/trollstorehelper` / `kfd` 特征并给出 `INFO_JAILBREAK_TOOL_BOUNDARY` 提示 + 单测 | `zizhan-ipa-compat.py` PASS | `DONE` | 2026-12-11：在 `zizhan-ipa-compat.py` 新增 KFD/MDC/TrollStore 非阻断提示 `INFO_JAILBREAK_TOOL_BOUNDARY:<tag>`，实测真实 `ControlConfig` 标出 `MDC`、`TrollApps` 标出 `TrollStore`，`tests/zizhan-ipa-compat.py` 11/11 PASS |
+| **DU-427** | `os-trial-edit.py` 回退链完整性与非活跃试窗保护只读自检增强 | 扩充 `os-trial-idempotency.py` 覆盖空/损坏 `resume-install.json` 拒绝降级 | `os-trial-idempotency.py` PASS | `TODO` | 守护双根卷零误写 |
+| **DU-428** | 同步刷新双语公开 README / 兼容索引 / 95 款矩阵与主力机就绪报告 | 确保全部公开文档零断链、零隐私泄露、数据口径完全一致 | `repo-hygiene.py` 4/4 PASS | `TODO` | 公开交付物质量对齐 |
+| **DU-429** | Phase 20 全量三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `porting-record` 终审 | 全仓零警告、零断链、16/16 `porting-record` 全绿 | 100% PASS | `TODO` | 提交前强制门禁 |
+| **DU-430** | Phase 20 收官、刷新最新离线 `*-attended` 包并自动续补 Phase 21 | 刷新 `STATUS.md`/`HUMAN_CHECKLIST.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并继续自动推进 | GitHub CI 全绿，无缝续跑 | `TODO` | 保持 24h 持续推进 |
 
 ---
 

@@ -764,6 +764,17 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                 base["arm64"] = bool(m_info["has_arm64"])
                 base["code_sig_page_bytes"] = m_info["code_sig_page_bytes"]
                 base["sdk_version"] = m_info.get("sdk_version")
+                # DU-426: Flag jailbreak/exploit-only runtime markers (KFD/MDC/TrollStore) as advisory info
+                for marker, tag in (
+                    (b"grant_full_disk_access", "MDC"),
+                    (b"/trollstorehelper", "TrollStore"),
+                    (b"NOT_TROLLSTORE_MANAGED", "TrollStore"),
+                    (b"kfd->perf.dev.fd", "KFD"),
+                ):
+                    if marker in raw_bin:
+                        w_jb = f"INFO_JAILBREAK_TOOL_BOUNDARY:{tag}"
+                        if w_jb not in warnings:
+                            warnings.append(w_jb)
                 if base["sdk_version"]:
                     sdk_t = _parse_os_version(str(base["sdk_version"]))
                     if sdk_t >= (26, 0, 0) and fw_uncomp == 0:

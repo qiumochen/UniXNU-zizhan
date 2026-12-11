@@ -830,6 +830,31 @@ class IpaCompatHostTests(unittest.TestCase):
             fields = {m.get("field") for m in item["unexpanded_macros"]}
             self.assertEqual(fields, {"CFBundleExecutable", "CFBundleIdentifier"})
 
+    def test_du426_jailbreak_tool_boundary_marker_detection(self) -> None:
+        """DU-426: Flag KFD/MDC/TrollStore binary markers as advisory INFO without blocking install."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du426-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            jb_bin = build_macho_arm64(cd_ident="com.example.jbtool") + b"\x00grant_full_disk_access\x00/trollstorehelper\x00"
+            write_synthetic_ipa(
+                ipa_dir / "jb_tool.ipa",
+                app_name="JbTool",
+                bundle_id="com.example.jbtool",
+                main_bin=jb_bin,
+            )
+            out_json = work_dir / "du426.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertEqual(item["static_status"], "READY_FOR_DEVICE")
+            self.assertIn("INFO_JAILBREAK_TOOL_BOUNDARY:MDC", item["warnings"])
+            self.assertIn("INFO_JAILBREAK_TOOL_BOUNDARY:TrollStore", item["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

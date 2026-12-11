@@ -391,6 +391,62 @@ static void test_du259_concurrent_hook_install_and_calls(void)
     }
     msg_release(raceDev, sel_registerName("release"));
 }
+
+static id mock_arch_nil_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return nil;
+}
+
+static id mock_arch_passthrough_imp(id self, SEL _cmd)
+{
+    (void)_cmd;
+    return self; /* non-nil sentinel */
+}
+
+static void test_du413_mtl_architecture_fallback_guard(void)
+{
+    Class nsObj = objc_getClass("NSObject");
+    assert(nsObj != Nil);
+    SEL sArch = sel_registerName("architecture");
+    SEL sNew = sel_registerName("new");
+    SEL sRel = sel_registerName("release");
+
+    /* Mock device returning nil architecture -> guard must supply fallback (when MTLArchitecture exists)
+     * and never crash when MTLArchitecture is absent. */
+    Class nilCls = objc_allocateClassPair(nsObj, "MockNilArchDevice", 0);
+    assert(nilCls != Nil);
+    assert(class_addMethod(nilCls, sArch, (IMP)mock_arch_nil_imp, "@16@0:8"));
+    objc_registerClassPair(nilCls);
+
+    /* Mock device returning non-nil architecture -> guard must preserve original object verbatim. */
+    Class okCls = objc_allocateClassPair(nsObj, "MockOkArchDevice", 0);
+    assert(okCls != Nil);
+    assert(class_addMethod(okCls, sArch, (IMP)mock_arch_passthrough_imp, "@16@0:8"));
+    objc_registerClassPair(okCls);
+
+    const char *names[2] = { "MockNilArchDevice", "MockOkArchDevice" };
+    assert(zizhan_mtl_patch_architecture_names(names, 2u, false) == 2u);
+    /* Idempotent second install */
+    assert(zizhan_mtl_patch_architecture_names(names, 2u, false) == 2u);
+
+    id (*msg0)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    void (*msg_rel)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+    id nilDev = msg0((id)nilCls, sNew);
+    id okDev = msg0((id)okCls, sNew);
+    assert(nilDev != nil && okDev != nil);
+
+    /* Non-nil original is always preserved untouched */
+    assert(msg0(okDev, sArch) == okDev);
+    /* If Metal.framework is loaded (MTLArchitecture class present), nilDev returns non-nil fallback */
+    id got = msg0(nilDev, sArch);
+    if (objc_lookUpClass("MTLArchitecture") != Nil) {
+        assert(got != nil);
+    }
+    msg_rel(nilDev, sRel);
+    msg_rel(okDev, sRel);
+}
 #endif
 
 int main(void)
@@ -400,6 +456,7 @@ int main(void)
     test_objc_runtime_hierarchy_and_concurrency();
     test_objc_runtime_vk_mps_guard();
     test_du259_concurrent_hook_install_and_calls();
+    test_du413_mtl_architecture_fallback_guard();
 #endif
     test_readonly_page_partial_and_pool_fuzz();
     /* DU-217: Non-zero Metal working-set / max-buffer capacity floors */

@@ -317,6 +317,80 @@ static void test_objc_runtime_vk_mps_guard(void)
     assert(zizhan_photos_patch_vk_mps_guard_specs(NULL, 0u, false) == 0u);
     assert(zizhan_photos_patch_mtl_limits_names(NULL, 0u, false) == 0u);
 }
+
+/* DU-259: Concurrent hook installation + limits/VisionKit dispatch stress test. */
+typedef struct {
+    Class race_cls;
+    id race_dev;
+    Class vk_cls;
+} Du259RaceArg;
+
+static uint8_t g_mock_du259_limits[ZIZHAN_MTL_LIMITS_COPY_BYTES];
+
+static const void *mock_du259_limits_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return g_mock_du259_limits;
+}
+
+static void *du259_race_installer_worker(void *arg)
+{
+    const Du259RaceArg *ra = (const Du259RaceArg *)arg;
+    const char *const names[] = { "MockDu259RaceDevice" };
+    const ZizhanPhotosVkGuardSpec specs[] = {
+        { "MockVKCImageAnalyzer", "deviceSupportsImageAnalysis", false },
+        { "MockVKCImageAnalyzer", "supportedAnalysisTypes", true },
+    };
+    SEL sLim = sel_registerName("limits");
+    SEL sDevSup = sel_registerName("deviceSupportsImageAnalysis");
+    const void *(*msg_limits)(id, SEL) = (const void *(*)(id, SEL))objc_msgSend;
+    signed char (*msg_bool0)(id, SEL) = (signed char (*)(id, SEL))objc_msgSend;
+
+    for (unsigned i = 0u; i < 4000u; ++i) {
+        if ((i & 7u) == 0u) {
+            assert(zizhan_photos_patch_mtl_limits_names(names, 1u, false) == 1u);
+            assert(zizhan_photos_patch_vk_mps_guard_specs(specs, 2u, false) == 2u);
+        }
+        const void *lim = msg_limits(ra->race_dev, sLim);
+        assert(lim != NULL);
+        assert(zizhan_mtl_lim_read_u32(lim, 0x08u) == 0xcafebabeu);
+        assert(zizhan_mtl_lim_read_u32(lim, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 16384u);
+        assert(msg_bool0((id)ra->vk_cls, sDevSup) == 0);
+    }
+    return NULL;
+}
+
+static void test_du259_concurrent_hook_install_and_calls(void)
+{
+    memset(g_mock_du259_limits, 0, sizeof(g_mock_du259_limits));
+    zizhan_mtl_lim_write_u32(g_mock_du259_limits, 0x08u, 0xcafebabeu);
+
+    Class nsObj = objc_getClass("NSObject");
+    assert(nsObj != Nil);
+    Class raceCls = objc_allocateClassPair(nsObj, "MockDu259RaceDevice", 0);
+    assert(raceCls != Nil);
+    SEL sLim = sel_registerName("limits");
+    assert(class_addMethod(raceCls, sLim, (IMP)mock_du259_limits_imp, "r^v16@0:8"));
+    objc_registerClassPair(raceCls);
+
+    id (*msg_new)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    void (*msg_release)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+    id raceDev = msg_new((id)raceCls, sel_registerName("new"));
+    assert(raceDev != nil);
+
+    Class vkCls = objc_lookUpClass("MockVKCImageAnalyzer");
+    assert(vkCls != Nil);
+    Du259RaceArg ra = { raceCls, raceDev, vkCls };
+    pthread_t tids[8];
+    for (unsigned i = 0u; i < 8u; ++i) {
+        assert(pthread_create(&tids[i], NULL, du259_race_installer_worker, &ra) == 0);
+    }
+    for (unsigned i = 0u; i < 8u; ++i) {
+        assert(pthread_join(tids[i], NULL) == 0);
+    }
+    msg_release(raceDev, sel_registerName("release"));
+}
 #endif
 
 int main(void)
@@ -325,6 +399,7 @@ int main(void)
 #if defined(__APPLE__)
     test_objc_runtime_hierarchy_and_concurrency();
     test_objc_runtime_vk_mps_guard();
+    test_du259_concurrent_hook_install_and_calls();
 #endif
     test_readonly_page_partial_and_pool_fuzz();
     /* DU-217: Non-zero Metal working-set / max-buffer capacity floors */

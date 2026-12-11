@@ -1,6 +1,6 @@
 # 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **50 款第三方 / 用户态应用**（含 **36 款已实机安装**、其中 **31 款实机首屏及交互渲染 PASS**，以及 **14 款第 8/9/10 批纯原生离线预检 `READY_FOR_DEVICE`** 待实机装测），并明确记录渲染引擎与系统能力边界。
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证与预检的 **55 款第三方 / 用户态应用**（含 **36 款已实机安装**、其中 **31 款实机首屏及交互渲染 PASS**，以及 **19 款第 8/9/10/11 批纯原生离线预检 `READY_FOR_DEVICE`** 待实机装测），并明确记录渲染引擎与系统能力边界。
 
 - 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
 - 日常主力机就绪度总览见 [DAILY-USE-READINESS-SUMMARY.zh.md](DAILY-USE-READINESS-SUMMARY.zh.md)。
@@ -12,16 +12,16 @@
 
 | 维度 | 数量 | 说明 |
 | --- | ---: | --- |
-| **矩阵总计** | **50 款** | 5 款中文商业 App + 3 款自研设施 App + 28 款开源已装 App + 14 款纯原生预检就绪 App |
+| **矩阵总计** | **55 款** | 5 款中文商业 App + 3 款自研设施 App + 28 款开源已装 App + 19 款纯原生预检就绪 App |
 | **实机已安装（`MIInstallerClient ok=1`）** | **36 款** | 均经 `ZizhanInstaller` v2（流式 4K Ad-hoc 重签 + XML/DER 双 entitlements + `cd_ident` 对齐）直装 |
 | **实机冷启渲染 PASS** | **31 款** | 0 致命 `EXC_GUARD` 强杀、0 GPU 缺槽、0 核心守护进程崩溃 |
 | **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（已安装，前台 ~3.3 s `SIGABRT`，已定界） |
 | **待深入冷启退出（纯原生）** | **1 款** | `SameBoy`（已装入 Dock，冷启正常退出、0 系统异常，待二次排查） |
-| **第 8 / 9 / 10 批离线预检 `READY_FOR_DEVICE`** | **14 款** | 全量零 Flutter 纯原生开源 IPA，过 `zizhan-ipa-compat.py preflight` 静检，待下一轮实机安装 |
+| **第 8 / 9 / 10 / 11 批离线预检 `READY_FOR_DEVICE`** | **19 款** | 全量零 Flutter 纯原生开源 IPA，过 `zizhan-ipa-compat.py preflight --batch-dir` 静检，待下一轮实机安装 |
 
 ---
 
-## 二、45 款应用兼容总表
+## 二、55 款应用兼容总表
 
 ### A. 中文主流商业 App（5 款 — 5/5 实机安装 + 5/5 渲染与深水交互 PASS）
 
@@ -84,7 +84,7 @@
 | 35 | **UTM-HV** | 虚拟机（143.7 MiB） | 原生 SwiftUI / QEMU | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 百 MB 级大包流式直装 `ok=1`，首次冷启完整渲染原生界面 |
 | 36 | **SameBoy** | GB/GBC 模拟器 | 原生 C/ObjC + UIKit | 第 7 批（`DU-151`） | `INSTALLED_EARLY_EXIT` | 直装 `ok=1` 并入 Dock，冷启正常退出（0 系统红线/崩溃），待后续排查自退条件 |
 
-### F. 第 8 / 9 / 10 批纯原生离线预检就绪 App（14 款 — 14/14 零 Flutter `READY_FOR_DEVICE`，待下轮实机装测）
+### F. 第 8 / 9 / 10 / 11 批纯原生离线预检就绪 App（19 款 — 19/19 零 Flutter `READY_FOR_DEVICE`，待下轮实机装测）
 
 | # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 静态预检等级 | 静态预检结论 |
 | ---: | --- | --- | --- | --- | --- | --- |
@@ -102,6 +102,11 @@
 | 48 | **TrollBox16** | 多功能工具箱 | 原生 Swift / UIKit（零 Flutter） | 第 10 批（`DU-216`） | **A 级** `READY_FOR_DEVICE` | `live.cclerc.trollbox`，iOS 14.0，零 Flutter、零风险提示 |
 | 49 | **TrollInstallerX** (`1.0.3`) | 系统工具 | 原生 ObjC/Swift / UIKit（零 Flutter） | 第 10 批（`DU-216`） | **A 级** `READY_FOR_DEVICE` | `com.Alfie.TrollInstallerX`，iOS 14.0，零 Flutter、零风险提示 |
 | 50 | **misaka** (`8.2.4`) | 定制工具 | 原生 Swift / Metal + WKWebView | 第 10 批（`DU-216`） | **B 级** `READY_FOR_DEVICE` | `com.straight-tamago.misakaRS`，iOS 15.0，已检出 `cd_ident` 差异将由 `ZizhanInstaller` 自动对齐 |
+| 51 | **EhPanda** (`2.7.8`) | 漫画/图册阅读器 | 原生 SwiftUI / WKWebView（零 Flutter） | 第 11 批（`DU-255`） | **A 级** `READY_FOR_DEVICE` | `app.ehpanda`，iOS 17.0（避开 `3.1.0` `min_os=27.0` 拦截），零 Flutter、零风险提示 |
+| 52 | **NineAnimator** (`1.2.7`) | 开源影音播放器 | 原生 Swift / WKWebView（零 Flutter） | 第 11 批（`DU-255`） | **A 级** `READY_FOR_DEVICE` | `com.marcuszhou.NineAnimator`，iOS 12.0，零 Flutter、零风险提示 |
+| 53 | **Protokolle** (`1.2.0`) | 系统日志查看器 | 原生 SwiftUI / UIKit（零 Flutter） | 第 11 批（`DU-255`） | **A 级** `READY_FOR_DEVICE` | `thewonderofyou.syslog`，iOS 16.0，零 Flutter、零风险提示 |
+| 54 | **Helium** (`3.2.5`) | 系统状态悬浮窗 | 原生 SwiftUI / UIKit（零 Flutter） | 第 11 批（`DU-255`） | **B 级** `READY_FOR_DEVICE` | `com.leemin.helium`，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
+| 55 | **TrollSpeed** (`2.0.13`) | 实时网速悬浮窗 | 原生 ObjC/Swift / UIKit（零 Flutter） | 第 11 批（`DU-255`） | **B 级** `READY_FOR_DEVICE` | `ch.xxtou.hudapp`，零 Flutter，`ZizhanInstaller` 自动对齐 `cd_ident` |
 
 ---
 

@@ -1742,7 +1742,8 @@ typedef id (*PhotosTransparentTexFn)(id,SEL);
 static PhotosCreateTexFn photos_metal_create_tex_original;
 static PhotosTransparentTexFn photos_metal_transparent_tex_original;
 static bool photos_metal_tex_guard_installed;
-static bool nb_render_encoder_depth_clip_patched;
+static uint32_t nb_render_encoder_depth_clip_patched;
+static pthread_mutex_t nb_render_encoder_patch_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned photos_metal_tex_fallback_reports;
 
 static void photos_patch_mtl_limits_if_needed(void)
@@ -1770,20 +1771,23 @@ static void nb_render_encoder_patch_if_needed(void)
     if(photos_process) {
         photos_patch_mtl_limits_if_needed();
     }
-    if(nb_render_encoder_depth_clip_patched) {
+    if(__atomic_load_n(&nb_render_encoder_depth_clip_patched,__ATOMIC_ACQUIRE)!=0u) {
         return;
     }
-    Class cls=objc_lookUpClass("NBRenderEncoder");
-    if(!cls) {
-        return;
-    }
-    SEL sel=sel_registerName("setDepthClipMode:");
-    if(!class_respondsToSelector(cls,sel)) {
-        if(class_addMethod(cls,sel,(IMP)nb_render_encoder_set_depth_clip_mode_noop,"v24@0:8Q16")) {
-            fprintf(stderr,"Pong UI18: NBRenderEncoder setDepthClipMode: no-op stub installed\n");
+    pthread_mutex_lock(&nb_render_encoder_patch_lock);
+    if(__atomic_load_n(&nb_render_encoder_depth_clip_patched,__ATOMIC_RELAXED)==0u) {
+        Class cls=objc_lookUpClass("NBRenderEncoder");
+        if(cls) {
+            SEL sel=sel_registerName("setDepthClipMode:");
+            if(!class_respondsToSelector(cls,sel)) {
+                if(class_addMethod(cls,sel,(IMP)nb_render_encoder_set_depth_clip_mode_noop,"v24@0:8Q16")) {
+                    fprintf(stderr,"Pong UI18: NBRenderEncoder setDepthClipMode: no-op stub installed\n");
+                }
+            }
+            __atomic_store_n(&nb_render_encoder_depth_clip_patched,1u,__ATOMIC_RELEASE);
         }
     }
-    nb_render_encoder_depth_clip_patched=true;
+    pthread_mutex_unlock(&nb_render_encoder_patch_lock);
 }
 
 static void nb_render_encoder_image(const struct mach_header *header,intptr_t slide)

@@ -1698,6 +1698,36 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
         });
         return;
     }
+    if ([host isEqualToString:@"sysdiag"]) {
+        /* DU-258: One-shot system diagnostic JSON (free disk, RAM, screen geometry/scale, font families, CPUs). */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSDictionary *fsAttrs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:NSHomeDirectory() error:nil];
+            unsigned long long freeBytes = [fsAttrs[NSFileSystemFreeSize] unsignedLongLongValue];
+            unsigned long long totalBytes = [fsAttrs[NSFileSystemSize] unsignedLongLongValue];
+            unsigned long long ramBytes = [[NSProcessInfo processInfo] physicalMemory];
+            NSUInteger cpus = [[NSProcessInfo processInfo] activeProcessorCount];
+            UIScreen *scr = [UIScreen mainScreen];
+            CGRect bounds = scr ? scr.bounds : CGRectZero;
+            CGFloat scale = scr ? scr.scale : 0.0;
+            NSUInteger fontFamilies = [[UIFont familyNames] count];
+            BOOL ok = (ramBytes > (1024ull << 20) && bounds.size.width > 100.0 && bounds.size.height > 100.0 && fontFamilies >= 10u);
+            fprintf(stderr,
+                    "ZIZHAN_COMPAT_SYSDIAG: {\"ok\":%d,\"free_mib\":%llu,\"total_mib\":%llu,"
+                    "\"ram_mib\":%llu,\"cpus\":%lu,\"screen_w\":%.0f,\"screen_h\":%.0f,"
+                    "\"scale\":%.2f,\"font_families\":%lu}\n",
+                    (int)ok,
+                    freeBytes >> 20,
+                    totalBytes >> 20,
+                    ramBytes >> 20,
+                    (unsigned long)cpus,
+                    bounds.size.width,
+                    bounds.size.height,
+                    scale,
+                    (unsigned long)fontFamilies);
+            fflush(stderr);
+        });
+        return;
+    }
     if ([host isEqualToString:@"fullsmoke"]) {
         /* DU-190: Unified one-shot smoke route chaining Keychain, AppGroup, SQLite, WebKit,
          * Pasteboard, Notify, FileOps, SWVideo, and TCC into a single JSON summary line. */

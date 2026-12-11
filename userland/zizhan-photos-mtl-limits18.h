@@ -239,12 +239,15 @@ static inline bool zizhan_photos_hook_mtl_limits_class(Class cls, bool log_stder
     if (already) {
         installed = true;
     } else if (n < ZIZHAN_MTL_LIMITS_MAX_HOOKS) {
-        ZizhanMtlLimitsFn prev = (ZizhanMtlLimitsFn)method_setImplementation(
-            mLim, (IMP)zizhan_photos_mtl_device_limits_imp);
+        /* DU-259: Publish orig_imp and increment hook count BEFORE swapping the ObjC Method IMP so
+         * concurrent callers entering zizhan_photos_mtl_device_limits_imp can never observe a NULL
+         * orig_imp window. g_zizhan_mtl_hook_lock serializes all slot publications. */
+        ZizhanMtlLimitsFn prev = (ZizhanMtlLimitsFn)method_getImplementation(mLim);
         g_zizhan_mtl_lim_hooks[n].method = mLim;
         g_zizhan_mtl_lim_hooks[n].cls = cls;
         g_zizhan_mtl_lim_hooks[n].orig_imp = prev;
         __atomic_store_n(&g_zizhan_mtl_lim_hook_count, n + 1u, __ATOMIC_RELEASE);
+        (void)method_setImplementation(mLim, (IMP)zizhan_photos_mtl_device_limits_imp);
         installed = true;
         if (log_stderr) {
             fprintf(stderr,

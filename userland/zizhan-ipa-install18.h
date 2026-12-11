@@ -272,10 +272,14 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
                     for (uint32_t b = 0; b < sb_cnt; ++b) {
                         const uint32_t btype = zizhan_ipa_be32(sb + 12u + b * 8u);
                         const uint32_t boff  = zizhan_ipa_be32(sb + 16u + b * 8u);
-                        if (boff + 8u > sb_len) continue;
+                        if ((uint64_t)boff + 8ull > sb_len) {
+                            continue;
+                        }
                         const uint32_t bmagic = zizhan_ipa_be32(sb + boff);
                         const uint32_t blen   = zizhan_ipa_be32(sb + boff + 4u);
-                        if (blen < 8u || (uint64_t)boff + (uint64_t)blen > sb_len) continue;
+                        if (blen < 8u || (uint64_t)boff + (uint64_t)blen > sb_len) {
+                            continue;
+                        }
                         if (bmagic == 0xfade0c02u && blen >= 44u) { /* CSMAGIC_CODEDIRECTORY */
                             const uint8_t htype = sb[boff + 37u];
                             /* Prefer SHA-256 (hashType==2) CodeDirectory when multiple exist */

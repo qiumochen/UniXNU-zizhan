@@ -564,6 +564,84 @@ static void test_du239_batch16_sequential_resign_and_headroom(void) {
     assert(zizhan_ipa_disk_headroom_ok(ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES - 1u, 1024u) == 0);
 }
 
+static void test_du257_oversized_entitlements_and_codesig_overflow_fuzz(void) {
+    /* 1. Oversized XML (>16 KiB) + duplicate keys + oversized DER (>16 KiB) round-trip */
+    const size_t base_len = 0x4200u;
+    const size_t cap = 131072u;
+    uint8_t *bin = (uint8_t *)calloc(1u, cap);
+    assert(bin != NULL);
+    build_synthetic_macho64(bin, base_len, 1, 0u);
+
+    char *big_xml = (char *)calloc(1u, 24576u);
+    assert(big_xml != NULL);
+    size_t pos = (size_t)snprintf(
+        big_xml, 24576u,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>TEAM.com.zizhan.du257</string>"
+        "<key>application-identifier</key><string>TEAM.com.zizhan.du257.dup</string>");
+    for (unsigned i = 0u; i < 240u && pos + 96u < 24000u; ++i) {
+        pos += (size_t)snprintf(
+            big_xml + pos, 24576u - pos,
+            "<key>com.zizhan.du257.k%03u</key><string>v%03u_0123456789abcdef</string>",
+            i, i);
+    }
+    pos += (size_t)snprintf(big_xml + pos, 24576u - pos, "</dict></plist>");
+    assert(pos > 16384u);
+
+    const size_t der_len = 17000u;
+    uint8_t *big_der = (uint8_t *)calloc(1u, der_len);
+    assert(big_der != NULL);
+    big_der[0] = 0x30u;
+    big_der[1] = 0x82u;
+    big_der[2] = (uint8_t)((der_len - 4u) >> 8);
+    big_der[3] = (uint8_t)((der_len - 4u) & 0xffu);
+    for (size_t i = 4u; i < der_len; ++i) {
+        big_der[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+    }
+
+    size_t slen = 0u;
+    assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+        bin, base_len, cap, "com.zizhan.du257",
+        (const uint8_t *)big_xml, pos, big_der, der_len, &slen) == ZIZHAN_IPA_OK);
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bin, slen, &rep) == ZIZHAN_IPA_OK);
+    assert(rep.has_code_sig == 1u);
+    assert(rep.entitlements_len == pos);
+    assert(memcmp(bin + rep.entitlements_off, big_xml, pos) == 0);
+    assert(rep.der_entitlements_len == der_len);
+    assert(memcmp(bin + rep.der_entitlements_off, big_der, der_len) == 0);
+    assert(zizhan_macho_code_sig_valid_sample(bin, slen, &rep) == 1);
+
+    /* 2. Malformed SuperBlob slot offset 0xfffffffc (uint32 boff + 8 wraparound fuzz) */
+    uint8_t *sb = bin + rep.cs_offset;
+    zizhan_ipa_put_be32(sb + 16u, 0xfffffffcu); /* slot 0 boff wraparound */
+    ZizhanMachoReport fuzz_rep;
+    assert(zizhan_macho_inspect(bin, slen, &fuzz_rep) == ZIZHAN_IPA_OK);
+    assert(fuzz_rep.has_code_sig == 0u); /* wrapped CodeDirectory skipped safely without OOB */
+
+    /* 3. Overflowing LC_CODE_SIGNATURE dataoff + datasize must return ZIZHAN_IPA_ERR_TRUNCATED */
+    const uint32_t ncmds = zizhan_ipa_le32(bin + 16u);
+    size_t off = 32u;
+    int patched_cs = 0;
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        const uint32_t cmd = zizhan_ipa_le32(bin + off);
+        const uint32_t cmdsize = zizhan_ipa_le32(bin + off + 4u);
+        if (cmd == 0x1du && cmdsize == 16u) {
+            zizhan_ipa_put_le32(bin + off + 8u, 0xfffff000u);
+            zizhan_ipa_put_le32(bin + off + 12u, 0x2000u);
+            patched_cs = 1;
+            break;
+        }
+        off += cmdsize;
+    }
+    assert(patched_cs == 1);
+    assert(zizhan_macho_inspect(bin, slen, &fuzz_rep) == ZIZHAN_IPA_ERR_TRUNCATED);
+
+    free(big_der);
+    free(big_xml);
+    free(bin);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -576,6 +654,7 @@ int main(void) {
     test_fat64_and_multi_plugin_der_xml_fuzz();
     test_du218_plist_utf8_and_symlink_fuzz();
     test_du239_batch16_sequential_resign_and_headroom();
+    test_du257_oversized_entitlements_and_codesig_overflow_fuzz();
     puts("PASS ipa-install18");
     return 0;
 }

@@ -517,6 +517,100 @@ def cmd_installer_status(cli: ZizhanClient, args: argparse.Namespace) -> int:
     return 0
 
 
+def aggregate_wave_summaries(root_dir: Path) -> dict[str, object]:
+    """DU-322: Aggregate offline Wave A/B/C/soak summary.json & triage.json into one report."""
+    waves: list[dict[str, object]] = []
+    if root_dir.is_dir():
+        for sp in sorted(root_dir.rglob("summary.json")):
+            rel = sp.parent.name
+            try:
+                doc = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            verdict = str(doc.get("triage_verdict") or doc.get("verdict") or "UNKNOWN")
+            tp = sp.parent / "triage.json"
+            dp = sp.parent / "doctor.json"
+            redlines = 0
+            crashes = 0
+            if tp.is_file():
+                try:
+                    tdoc = json.loads(tp.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(tdoc, dict):
+                        verdict = str(tdoc.get("verdict") or verdict)
+                        rl = tdoc.get("redlines")
+                        if isinstance(rl, dict):
+                            redlines = int(rl.get("total_redline_hits") or 0)
+                        crashes = int(tdoc.get("crash_count") or 0)
+                except ValueError:
+                    pass
+            elif dp.is_file():
+                try:
+                    ddoc = json.loads(dp.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(ddoc, dict):
+                        verdict = str(ddoc.get("overall_verdict") or ddoc.get("verdict") or verdict)
+                        rl = ddoc.get("redlines")
+                        if isinstance(rl, dict):
+                            redlines = int(rl.get("total_redline_hits") or 0)
+                except ValueError:
+                    pass
+            steps = doc.get("steps")
+            step_count = len(steps) if isinstance(steps, dict) else 0
+            waves.append(
+                {
+                    "wave": rel,
+                    "verdict": verdict,
+                    "steps": step_count,
+                    "klog_bytes": int(doc.get("klog_bytes") or 0),
+                    "redlines": redlines,
+                    "crashes": crashes,
+                }
+            )
+    pass_count = sum(1 for w in waves if w["verdict"] == "PASS")
+    return {
+        "schema": "zizhan-waves-report-v1",
+        "wave_count": len(waves),
+        "pass_count": pass_count,
+        "overall_verdict": "PASS" if waves and pass_count == len(waves) else ("EMPTY" if not waves else "MIXED"),
+        "waves": waves,
+    }
+
+
+def format_waves_markdown_zh(rep: dict[str, object]) -> str:
+    lines = [
+        "# Zizhan 实机分波验收汇总报告",
+        "",
+        f"- 总波次：`{rep.get('wave_count', 0)}`（通过 `{rep.get('pass_count', 0)}` / 总体 `{rep.get('overall_verdict')}`）",
+        "",
+        "| 波次目录 | 结论 | 步骤数 | Klog 字节 | 红线命中 | 崩溃数 |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
+    ]
+    for w in rep.get("waves", []):
+        if isinstance(w, dict):
+            lines.append(
+                f"| `{w.get('wave')}` | `{w.get('verdict')}` | {w.get('steps')} "
+                f"| {w.get('klog_bytes')} | {w.get('redlines')} | {w.get('crashes')} |"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def cmd_report_waves(args: argparse.Namespace) -> int:
+    root = Path(args.dir)
+    rep = aggregate_wave_summaries(root)
+    md = format_waves_markdown_zh(rep)
+    if getattr(args, "md", ""):
+        mp = Path(args.md)
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(md, encoding="utf-8")
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+    else:
+        print(md)
+    return 0 if rep.get("overall_verdict") in ("PASS", "EMPTY") else 1
+
+
 def cmd_triage(args: argparse.Namespace) -> int:
     kp = Path(args.klog)
     if not kp.is_file():
@@ -919,6 +1013,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tr.add_argument("--md", default="", help="Optional path to export Markdown triage summary")
     sp_tr.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
+    sp_rw = sub.add_parser("report-waves", help="Offline aggregate Wave A/B/C/soak summary JSONs (DU-322)")
+    sp_rw.add_argument("dir", help="Root directory containing wave subdirs with summary.json")
+    sp_rw.add_argument("--md", default="", help="Optional Markdown summary output path")
+    sp_rw.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+
     return p
 
 
@@ -927,6 +1026,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "triage":
         return cmd_triage(args)
+    if args.cmd == "report-waves":
+        return cmd_report_waves(args)
     src = DEFAULT_SRC
     host = args.host or discover_host(src)
     token = load_token(args, src)

@@ -69,3 +69,6 @@
 2. **结论修正与固化**：
    - 此前 35 轮中 `usbkick` 恢复率 `0/20` 仅发生在**未经 `lan_pre_reset_dwc3` + `lan_reboot_bootloader` 干净解绑**的传统 `adb reboot bootloader` 失败簇；在先经局域网软重置 `dwc3` 并走局域网切进 bootloader 后，1 次 `usbkick` 即可零拔插唤醒 `AppleUSB20HubPort` 枚举！
    - 已在 `tools/zizhan/mac/boot.sh` 默认开启 `--pre-reset-dwc3`（当 `lan-rescue.py` 存在且 `ZIZHAN_PRE_USB_RESET!=0`），并在 `tools/zizhan/mac/usb-attach.py` 修复 `--zero-fb-max-kicks 0` 边界判断（由 `> 0` 修正为 `is not None`）并补齐 `tools/zizhan/tests/usb-attach.py` Case 4 单测。
+4. **进一步 A/B 实证锁定精确竞态（`2t141glz` PASS vs `6x3i9xh4` NO_FASTBOOT，2026-12-11 10:56 CST）**：
+   - 紧随其后的 `usb-attach-6x3i9xh4.json` 同样执行了 `lan_pre_reset_dwc3`（`t=6.029 s`），但原实现随后等待 `6 s` 再调用有线 `adb reboot bootloader`：在 `2t141glz`（PASS）中 `adb` 恰好在 `dwc3` 重枚举前失败（`t=12.069 s rc=1`），迫使脚本在 USB 仍断开态下走 `lan-rescue.py reboot-bootloader`（`via=lan`）并 `3.1 s` 成功恢复；而在 `6x3i9xh4`（FAIL）中 Android 在 `t=16.001 s` 重新挂起 USB ADB，`adb reboot bootloader`（`via=adb`）再次在活跃 USB 传输中途切断连接，诱发 `NO_FASTBOOT`。
+   - **根治落地**：`usb-attach.py` 在 `lan_pre_reset_dwc3 ok=True` 后将等待缩短至 `2 s`（仅待宿主机感知干净断链），**直接跳过有线 `adb reboot bootloader` 改为立即经局域网 `lan-rescue.py reboot-bootloader`（`reason="pre_reset_dwc3_direct"`）进 ABL**，彻底消除 `dwc3` 重绑后的有线断链竞态（`tools/zizhan/tests/usb-attach.py` Case 3 已加断言锁定）。

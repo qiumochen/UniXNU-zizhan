@@ -397,6 +397,39 @@ class TestZctlHealth(unittest.TestCase):
             self.assertIn("`direct_fast`", md_text)
             self.assertIn("TELEMETRY_BG_CRASH", md_text)
 
+    def test_du322_report_waves_offline_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            w1 = td_p / "wave-a"
+            w2 = td_p / "wave-b"
+            w1.mkdir()
+            w2.mkdir()
+            (w1 / "summary.json").write_text(
+                json.dumps({"triage_verdict": "PASS", "klog_bytes": 123456, "steps": {"cam": 1, "fs": 1}}),
+                encoding="utf-8",
+            )
+            (w1 / "triage.json").write_text(
+                json.dumps({"verdict": "PASS", "redlines": {"total_redline_hits": 0}, "crash_count": 0}),
+                encoding="utf-8",
+            )
+            (w2 / "summary.json").write_text(
+                json.dumps({"triage_verdict": "PASS", "klog_bytes": 654321, "steps": {"safari": 1}}),
+                encoding="utf-8",
+            )
+            md_out = td_p / "waves.md"
+            proc = subprocess.run(
+                [sys.executable, str(ZCTL_PATH), "report-waves", str(td_p), "--md", str(md_out), "--json"],
+                capture_output=True, text=True, check=True, timeout=15,
+            )
+            doc = json.loads(proc.stdout)
+            self.assertEqual(doc["schema"], "zizhan-waves-report-v1")
+            self.assertEqual(doc["wave_count"], 2)
+            self.assertEqual(doc["pass_count"], 2)
+            self.assertEqual(doc["overall_verdict"], "PASS")
+            md = md_out.read_text(encoding="utf-8")
+            self.assertIn("wave-a", md)
+            self.assertIn("wave-b", md)
+
 
 if __name__ == "__main__":
     unittest.main()

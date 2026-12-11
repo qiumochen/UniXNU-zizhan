@@ -82,3 +82,19 @@
 1. 拔下后置 USB-A 端或手机端 Type-C 线缆，静置 **3–5 秒** 让集线器端口彻底放电释放锁存；
 2. 重新插紧至**宿主机后置 USB-A 端口**（避免前排或非受控扩展坞）；
 3. 确认 `adb devices` 恢复在线后，再用有界工具 `tools/zizhan/mac/boot.sh` / `cycle.sh` 执行单次验证。
+
+---
+
+## 七、全栈安全防线与工程韧性加固（Phase 14–15）
+
+1. **驱动与内核时间/边界安全**：
+   - `drivers/PongPower/ZizhanSlpiSensors.h` `step_quiesce()` 增补 `now_ms < q.off_since_ms` 无符号回绕保护，防止系统校时/时钟回拨导致传感器静默超时误判；已随 `gpu-v17` / `ci-v17` 双核编译落袋。
+   - `tools/zizhan/tests/static-audit-shorten.py` 扩充至 **60 个核心 C/C++ 目标**（`-Wall -Wextra -Werror` + Clang `-Wshorten-64-to-32`），跨 macOS Clang 与 Ubuntu Linux GCC 14 全绿。
+2. **用户态侧载与兼容层加固**：
+   - `userland/installer/ZizhanInstaller.m`：在 `sign_nested_bundles_recursive()` 中将 `.framework` 纳入 `cd_ident == CFBundleIdentifier` 强制对齐（根治多框架第三方 IPA 安装失败），并在 `main()` 全局 `signal(SIGPIPE, SIG_IGN)`、增补 `431` 超长头区分、重复 `Content-Length` 拒绝与 `.tipa` 列举。
+   - `userland/settings_compat18.c` / `userland/ui_compat18.c`：修复 `ui_escape` 空指针/截断与 `ui_battery_inputs` 未初始化栈缓冲区及 `snprintf` 返回值下溢，收紧 `sysctlbyname("hw.product")` NUL 边界。
+3. **无人值守静音与零拔插 USB-A 自救防线**：
+   - `tools/zizhan/mac/daily-use-regression.py` 镜像级静音扫描精确解析嵌入 `args="..."` 命令行（避免内核 `.rodata` 日志字面量误报），确保任何含 `zizhan_audio_attended=1` / `zizhan_user_present=1` / `zizhan_pulse_dry=0` / `zizhan_haptics_dry=0` 的镜像在无人模式一律以 `rc=2` 拒启。
+   - `tools/zizhan/mac/usb-attach.py` + `boot.sh`：基于 `2t141glz`（PASS）vs `6x3i9xh4`（FAIL）A/B 实证，默认在 `lan_pre_reset_dwc3` 断链后 `2 s` 内直接经局域网派发 `reboot-bootloader`（`pre_reset_dwc3_direct`），避免有线 ADB 重连后中途断链诱发集线器锁存。
+4. **CI 防超时与离线诊断聚合**：
+   - `.github/workflows/daily-use-host.yml` 去除重复 INFRA-APP 子套件并将超时上调至 `10 min`，稳定约 4 分钟全绿；`zctl.py report-waves`、`zizhan-klog-doctor.py`（SLPI/VRR 指标）与 `daily-use-regression.py`（60m 长稳断点摘要）构成完整离线分析闭环。

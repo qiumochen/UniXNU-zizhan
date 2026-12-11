@@ -111,6 +111,55 @@ class MacToolingResilienceTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertNotIn("Traceback (most recent call last)", p.stderr)
 
+    def test_du324_binary_garbage_and_readonly_dir_fault_injection(self):
+        with tempfile.TemporaryDirectory(prefix="zizhan-resilience-du324-") as td:
+            td_p = Path(td)
+            garbage = td_p / "garbage.klog"
+            garbage.write_bytes(bytes(range(256)) * 64)
+            out_json = td_p / "doc.json"
+            p_doc = subprocess.run(
+                [sys.executable, str(MAC_DIR / "zizhan-klog-doctor.py"), str(garbage), "--json", str(out_json), "--quiet"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertIn(p_doc.returncode, (0, 1))
+            self.assertNotIn("Traceback (most recent call last)", p_doc.stderr)
+
+            p_tri = subprocess.run(
+                [sys.executable, str(MAC_DIR / "zizhan-crash-triage.py"), str(garbage), "--quiet"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertIn(p_tri.returncode, (0, 1))
+            self.assertNotIn("Traceback (most recent call last)", p_tri.stderr)
+
+            # Read-only directory check (skip chmod assertion if running as root)
+            ro_dir = td_p / "readonly"
+            ro_dir.mkdir()
+            ro_dir.chmod(0o555)
+            try:
+                p_ro = subprocess.run(
+                    [sys.executable, str(MAC_DIR / "zctl.py"), "report-waves", str(ro_dir), "--json"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(p_ro.returncode, 0)
+                self.assertNotIn("Traceback (most recent call last)", p_ro.stderr)
+            finally:
+                ro_dir.chmod(0o755)
+
+    def test_du324_truncated_summary_json_in_waves_degrades_cleanly(self):
+        with tempfile.TemporaryDirectory(prefix="zizhan-resilience-du324b-") as td:
+            td_p = Path(td)
+            w = td_p / "corrupt-wave"
+            w.mkdir()
+            (w / "summary.json").write_text("{broken-json", encoding="utf-8")
+            (w / "triage.json").write_text("{broken-triage", encoding="utf-8")
+            p = subprocess.run(
+                [sys.executable, str(MAC_DIR / "zctl.py"), "report-waves", str(td_p), "--json"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p.returncode, 0)
+            self.assertNotIn("Traceback (most recent call last)", p.stderr)
+            self.assertIn('"wave_count": 0', p.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

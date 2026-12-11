@@ -957,6 +957,24 @@ def _detect_clock_jump_s(lines: list[str]) -> int | None:
     return int(round(max_jump)) if max_jump >= 60.0 else None
 
 
+def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
+    """Extract SLPI 7-sensor streaming status and PONG VRR switch counts (DU-321)."""
+    slpi_lines = re.findall(r"ZIZHAN_SLPI:\s+([^\r\n]+)", console_text)
+    slpi_ready = any("RUNNING" in s or "READY" in s or "sensors=" in s for s in slpi_lines)
+    slpi_errors = sum(1 for s in slpi_lines if "FAIL" in s or "ERR" in s or "TIMEOUT" in s)
+    vrr_switches = re.findall(r"PONG VRR:[^\r\n]*?(?:switch|rate|hz|->)[^\r\n]*", console_text, re.I)
+    vrr_errors = sum(
+        1 for ln in vrr_switches if re.search(r"\bres=[1-9]|\bskips=[1-9]|fail|err", ln, re.I)
+    )
+    return {
+        "slpi_lines": len(slpi_lines),
+        "slpi_ready": slpi_ready,
+        "slpi_errors": slpi_errors,
+        "vrr_events": len(vrr_switches),
+        "vrr_errors": vrr_errors,
+    }
+
+
 def analyze_klog(
     raw_bytes: bytes,
     label: str = "klog",
@@ -1062,6 +1080,7 @@ def analyze_klog(
         "battery_thermal": batt,
         "sleep": sleep,
         "vpu": vpu,
+        "slpi_vrr": _extract_slpi_vrr(cur_console),
         "compat_guards": _extract_compat_guards(cur_console),
         "redlines": redlines,
         "top_emitters": _extract_top_emitters(cur_lines),

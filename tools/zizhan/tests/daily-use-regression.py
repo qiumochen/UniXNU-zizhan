@@ -235,6 +235,30 @@ class DailyUseRegressionTests(unittest.TestCase):
             md = mod.format_usb_trend_markdown(doc)
             self.assertIn("USB-A Fastboot 历史附着趋势报告", md)
 
+    def test_du323_soak60_checkpoint_resume_and_thermal_trend(self) -> None:
+        empty = mod.summarize_soak_checkpoints([])
+        self.assertEqual(empty["resume_round"], 1)
+        self.assertEqual(empty["verdict"], "EMPTY")
+
+        ckpts = [
+            {"round": 1, "ok": True, "temp_c": 31.2, "batt_pct": 100},
+            {"round": 2, "ok": True, "temp_c": 34.8, "batt_pct": 99},
+            {"round": 3, "ok": True, "temp_c": 37.5, "batt_pct": 98},
+        ]
+        s_ok = mod.summarize_soak_checkpoints(ckpts, max_temp_c=42.0)
+        self.assertEqual(s_ok["schema"], "zizhan-soak-ckpt-v1")
+        self.assertEqual(s_ok["completed_rounds"], 3)
+        self.assertEqual(s_ok["resume_round"], 4)
+        self.assertEqual(s_ok["peak_temp_c"], 37.5)
+        self.assertEqual(s_ok["batt_delta_pct"], -2)
+        self.assertFalse(s_ok["thermal_alert"])
+        self.assertEqual(s_ok["verdict"], "PASS")
+
+        hot = ckpts + [{"round": 4, "ok": True, "temp_c": 43.1, "batt_pct": 97}]
+        s_hot = mod.summarize_soak_checkpoints(hot, max_temp_c=42.0)
+        self.assertTrue(s_hot["thermal_alert"])
+        self.assertEqual(s_hot["verdict"], "WARN")
+
 
 if __name__ == "__main__":
     unittest.main()

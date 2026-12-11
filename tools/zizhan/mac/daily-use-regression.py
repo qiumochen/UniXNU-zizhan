@@ -623,6 +623,38 @@ def format_wave_report_markdown(plan: dict[str, Any], results: list[dict[str, An
     return "\n".join(lines)
 
 
+def summarize_soak_checkpoints(checkpoints: list[dict[str, Any]], max_temp_c: float = 42.0) -> dict[str, Any]:
+    """DU-323: Summarize incremental 60m soak checkpoints (resume offset, peak temp, battery delta, alert)."""
+    if not checkpoints:
+        return {
+            "schema": "zizhan-soak-ckpt-v1",
+            "count": 0,
+            "completed_rounds": 0,
+            "resume_round": 1,
+            "peak_temp_c": None,
+            "batt_delta_pct": 0,
+            "thermal_alert": False,
+            "verdict": "EMPTY",
+        }
+    temps = [float(c["temp_c"]) for c in checkpoints if isinstance(c.get("temp_c"), (int, float))]
+    batts = [int(c["batt_pct"]) for c in checkpoints if isinstance(c.get("batt_pct"), (int, float))]
+    ok_rounds = [int(c.get("round", idx + 1)) for idx, c in enumerate(checkpoints) if c.get("ok", True)]
+    peak_temp = max(temps) if temps else None
+    batt_delta = (batts[-1] - batts[0]) if len(batts) >= 2 else 0
+    thermal_alert = (peak_temp is not None) and (peak_temp >= max_temp_c)
+    all_ok = len(ok_rounds) == len(checkpoints) and not thermal_alert
+    return {
+        "schema": "zizhan-soak-ckpt-v1",
+        "count": len(checkpoints),
+        "completed_rounds": len(ok_rounds),
+        "resume_round": (max(ok_rounds) + 1) if ok_rounds else 1,
+        "peak_temp_c": round(peak_temp, 2) if peak_temp is not None else None,
+        "batt_delta_pct": batt_delta,
+        "thermal_alert": thermal_alert,
+        "verdict": "PASS" if all_ok else "WARN",
+    }
+
+
 def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
     """DU-286: Aggregate historical usb-attach-*.json logs into pass-rate, dt_fb P50/P90, and streak alerts."""
     rows: list[dict[str, Any]] = []

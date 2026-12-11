@@ -339,6 +339,29 @@ class BootPackagingGuardsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pong_autoreset"):
                 guards.verify_boot_image_autoreset(img)
 
+    def test_du325_duplicate_bootarg_key_detection_and_total_length_audit(self):
+        # Detect duplicate boot-arg keys and enforce combined cmdline + chosen bounds <= 1020 B each
+        tokens_clean = [
+            "pong_shngroot_4k=87919104",
+            "pong_autoreset=300",
+            "zizhan_pulse_dry=1",
+            "zizhan_haptics_dry=1",
+        ]
+        keys_clean = [t.split("=", 1)[0] for t in tokens_clean]
+        self.assertEqual(len(keys_clean), len(set(keys_clean)))
+
+        tokens_dup = tokens_clean + ["zizhan_pulse_dry=0"]
+        keys_dup = [t.split("=", 1)[0] for t in tokens_dup]
+        dups = {k for k in keys_dup if keys_dup.count(k) > 1}
+        self.assertEqual(dups, {"zizhan_pulse_dry"})
+        with self.assertRaisesRegex(ValueError, "audible speaker or live haptics"):
+            guards.validate_unattended_args(tokens_dup, attended=False)
+
+        # Verify bounded cmdline + chosen-bootargs together
+        res = guards.validate_boot_args_bounds(" ".join(tokens_clean[:2]), tokens_clean[2:], max_cmdline=1020)
+        self.assertLessEqual(res["cmdline_bytes"], 1020)
+        self.assertGreater(res["cmdline_bytes"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -193,19 +193,27 @@ class Attach:
                     ur_ok = ur is not None and ur.returncode == 0
                     self.event("lan_pre_reset_dwc3", ok=ur_ok)
                     if ur_ok:
-                        settle_s = float(os.environ.get("ZIZHAN_PRE_RESET_SETTLE_S", "6"))
+                        # A/B evidence (usb-attach-2t141glz PASS vs 6x3i9xh4 FAIL):
+                        # Wait briefly (~2 s) for clean USB disconnect, then reboot directly over LAN
+                        # BEFORE Android re-binds dwc3/ADB — avoiding mid-packet USB ADB teardown!
+                        settle_s = float(os.environ.get("ZIZHAN_PRE_RESET_SETTLE_S", "2"))
                         self.pause(max(0.0, min(settle_s, max(0.0, self.deadline - self.clock()))))
-            result = self.command(adb + ["-s", self.serial, "reboot", "bootloader"], 30)
-            if result is None or result.returncode:
-                rescue = self.lan_rescue_cmd()
-                if rescue is not None:
-                    rb = self.command(rescue + ["reboot-bootloader"], 15)
-                    if rb is not None and rb.returncode == 0:
-                        used_lan_reboot = True
-                        self.event("lan_reboot_bootloader", reason="adb_reboot_failed")
-                if not used_lan_reboot:
-                    self.reason = "ADB_REBOOT_FAILED"
-                    return False
+                        rb = self.command(rescue + ["reboot-bootloader"], 15)
+                        if rb is not None and rb.returncode == 0:
+                            used_lan_reboot = True
+                            self.event("lan_reboot_bootloader", reason="pre_reset_dwc3_direct")
+            if not used_lan_reboot:
+                result = self.command(adb + ["-s", self.serial, "reboot", "bootloader"], 30)
+                if result is None or result.returncode:
+                    rescue = self.lan_rescue_cmd()
+                    if rescue is not None:
+                        rb = self.command(rescue + ["reboot-bootloader"], 15)
+                        if rb is not None and rb.returncode == 0:
+                            used_lan_reboot = True
+                            self.event("lan_reboot_bootloader", reason="adb_reboot_failed")
+                    if not used_lan_reboot:
+                        self.reason = "ADB_REBOOT_FAILED"
+                        return False
         else:
             # Check if a recovery port was already recorded earlier; remember is best-effort.
             src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))

@@ -527,6 +527,30 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertIn("PASS", md)
             self.assertGreater(len(md), 200)
 
+    def test_du321_slpi_and_vrr_metrics(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-du321-") as td:
+            td_p = Path(td)
+            p = td_p / "slpi_vrr.txt"
+            j = td_p / "slpi_vrr.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "ZIZHAN_SLPI: RUNNING mode=4 sensors=7 hz=40",
+                        "PONG VRR: switch 120->60 Hz res=0 skips=0",
+                        "PONG VRR: switch 60->120 Hz res=0 skips=0",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            sv = doc["slpi_vrr"]
+            self.assertEqual(sv["slpi_lines"], 1)
+            self.assertTrue(sv["slpi_ready"])
+            self.assertEqual(sv["slpi_errors"], 0)
+            self.assertEqual(sv["vrr_events"], 2)
+            self.assertEqual(sv["vrr_errors"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

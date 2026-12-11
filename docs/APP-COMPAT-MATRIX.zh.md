@@ -101,7 +101,7 @@
 | 47 | **KSign** | 签名/管理工具 | 原生 Swift / WKWebView | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏并入桌面/Dock |
 | 48 | **TrollBox16** | 多功能工具箱 | 原生 Swift / UIKit | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `12.5%`） |
 | 49 | **TrollInstallerX** (`1.0.3`) | 系统工具 | 原生 ObjC/Swift / UIKit | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.8%`） |
-| 50 | **misaka** (`8.2.4`) | 定制工具 | 原生 Swift / Metal + WKWebView | 第 10 批（`DU-216`） | `INSTALLED_CRASH_6S` | Wave C 直装 `ok=1`，冷启弹出通知授权后于 `6.14 s` 自身 `SIGABRT`（0 系统影响） |
+| 50 | **misaka** (`8.2.4`) | 定制工具 | 原生 Swift / Metal + WKWebView | 第 10 批（`DU-216`） | `INSTALLED_KFD_ASSERT` | Wave C 直装 `ok=1`；`DU-335` 实锤于 `6.14 s` 主动触发 iOS 16 KFD 利用链自断言 `assert(kfd->perf.dev.fd > 0)`（非系统兼容缺陷，见 [70 款语料复盘](research/2026-12-11-flutter-impeller-and-sdk27-gaps.md)） |
 | 51 | **EhPanda** (`2.7.8`) | 漫画/图册阅读器 | 原生 SwiftUI / WKWebView | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染 0 崩溃 |
 | 52 | **NineAnimator** (`1.2.7`) | 开源影音播放器 | 原生 Swift / WKWebView | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认紫色欢迎页与 Continue 按钮完整渲染 |
 | 53 | **Protokolle** (`1.2.0`) | 系统日志查看器 | 原生 SwiftUI / UIKit | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.4%`） |

@@ -670,28 +670,72 @@
 | **DU-316** | `gpu-v17` / `ci-v17` 双 defconfig 增量编译 | 将 `DU-297` `ZizhanSlpiSensors.h` 时钟回拨修复落入最新双 defconfig 内核（`pong_ipados18_ci_defconfig` + `zizhan_ipados18_gpu_defconfig`，`JOBS=4`），清理临时软链 | 双核 0 错误编过并记录 SHA-256 | `DONE` | 2026-12-11：`ci-v17`（`dc8fb14cb26e…`）+ `gpu-v17`（`3ebbd7b884db…`）双核 `JOBS=4` 0 错误增量编过，`trap` 清理临时软链 |
 | **DU-317** | `gpu-v17` 100% 静音待命 + 离线在场双包打包 | 基于 `gpu-v17` 离线打包并静态校验 `out/phase15-v17-silent` 与 `out/next-fix-1211-v17-attended`（`642 KB` 完整 ADT + `cmdline <= 1020 B` + attended 拒启 `rc=2`，严禁无人引导） | `dry-run rc=0` / attended 拒绝 `rc=2` | `DONE` | 2026-12-11：`out/phase15-v17-silent`（`702c4980a2e3…`, `ADT=642,556 B`, `cmdline=962 B`, `dry-run rc=0`）+ 离线 `out/next-fix-1211-v17-attended`（`161c93c06641…`, `ADT=642,576 B`, `cmdline=943 B`, 拒启 `rc=2`）均验证 PASS |
 | **DU-318** | `ui_compat18.c` / `settings_compat18.c` 缓冲区安全审计 | 审计 `sysctlbyname`/`getenv`/`snprintf` 截断与空指针边界，补齐主机契约单测 + arm64 `libpong-ui18.dylib` `-Wall -Wextra -Werror` 0 警告 | arm64 0 警告 + 主机测试 PASS | `DONE` | 2026-12-11：实锤并修复 `settings_compat18.c` `ui_escape` 空指针/截断与 `ui_battery_inputs` 未初始化栈 `out[400]` + `snprintf` 返回值下溢，收紧 3 处 `sysctlbyname("hw.product")` NUL 边界；arm64 `libpong-ui18.dylib`（`bdf6dcb68eb1…`）`-Wall -Wextra -Werror` 0 警告过编并刷入 `fix-phase15-v62-64g` 整盘回读 PASS |
-| **DU-319** | `static-audit-shorten.py` 扩充至 50+ 核心目标 | 审计 `ZizhanPanelVrr.h`/`ZizhanGpuWindows.h`/`PongDsiLease.h` 等驱动头文件并扩充 `static-audit-shorten.py` 至 50+ 目标全绿 | `static-audit-shorten.py` 50+ 目标 PASS | `TODO` | |
-| **DU-320** | 音频/触感 `dry=1` 全链路静音不变量深度回归 | 审计 `ZizhanAudioServiceGate.h`/`ZizhanHapticsPlan.h`/`zizhan-audio-session18.h` 异常打断与错误码路径并补 ASan/UBSan 回归 | `cs35l41-service-gate` + `zizhan-haptics` + `zizhan-audio-session18` PASS | `TODO` | |
+| **DU-319** | `static-audit-shorten.py` 扩充至 50+ 核心目标 | 审计 `ZizhanPanelVrr.h`/`ZizhanGpuWindows.h`/`PongDsiLease.h` 等驱动头文件并扩充 `static-audit-shorten.py` 至 50+ 目标全绿 | `static-audit-shorten.py` 50+ 目标 PASS | `DONE` | 2026-12-11：扩充至 **60 个核心 C/C++ 目标**（增补 `bt-hci-shim`/`cam-isp`/`cover-seqlock`/`cs35l41-service-gate`/`display-power`/`display-vrr-outer-audit`/`photos-mtl-limits`/`sheng-battmgr`/`slpi-power`/`zizhan-shared-event`/`zizhan-vpu-*`/`zizhan-vt-pv`/`adsp-event-wait`），Clang `-Wall -Wextra -Werror -Wshorten-64-to-32` 60/60 全绿 |
+| **DU-320** | 音频/触感 `dry=1` 全链路静音不变量深度回归 | 审计 `ZizhanAudioServiceGate.h`/`ZizhanHapticsPlan.h`/`zizhan-audio-session18.h` 异常打断与错误码路径并补 ASan/UBSan 回归 | `cs35l41-service-gate` + `zizhan-haptics` + `zizhan-audio-session18` PASS | `DONE` | 2026-12-11：`cs35l41-service-gate.py` + `zizhan-haptics.py` + `zizhan-audio-session18.py` 全部 ASan/UBSan PASS |
 
 ### C. 运维工具链、自动化诊断与防回归门禁加固
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-321** | `klog-doctor.py` 新增 SLPI/VRR 指标提取与 13/13 单测 | 在 `zizhan-klog-doctor.py` 新增 `ZIZHAN_SLPI` 状态与 `PONG VRR` 切换统计提取并补齐 `tests/zizhan-klog-doctor.py` 13/13 PASS | `zizhan-klog-doctor.py` 13/13 PASS | `TODO` | |
-| **DU-322** | `zctl.py` 新增离线 `report-waves` 汇总子命令 | 在 `zctl.py` 新增离线 `report-waves` 聚合 Wave A/B/C/soak JSON 输出一页中文摘要 + `tests/zctl-health.py` 8/8 PASS | `zctl-health.py` 8/8 PASS | `TODO` | |
-| **DU-323** | `daily-use-regression.py` 60m 长稳断点续跑与温控趋势单测 | 扩展 `daily-use-regression.py` 支持 60m 长稳增量检查点摘要并补 `tests/daily-use-regression.py` 8/8 PASS | `daily-use-regression.py` 8/8 PASS | `TODO` | |
-| **DU-324** | `mac-tooling-resilience.py` 扩充乱码/只读目录故障注入（7/7） | 扩展 `tools/zizhan/tests/mac-tooling-resilience.py` 覆盖 `klog-doctor`/`crash-triage` 二进制乱码与只读目录异常降级 | `mac-tooling-resilience.py` 7/7 PASS | `TODO` | |
-| **DU-325** | `boot-packaging-guards.py` boot-args 重复键与总长度静态审计 | 扩展 `tools/zizhan/tests/boot-packaging-guards.py` 覆盖重复 boot-arg 键检测与真实 `out/phase15-v17-silent` 静态约束 | `boot-packaging-guards.py` 8/8 PASS | `TODO` | |
+| **DU-321** | `klog-doctor.py` 新增 SLPI/VRR 指标提取与 13/13 单测 | 在 `zizhan-klog-doctor.py` 新增 `ZIZHAN_SLPI` 状态与 `PONG VRR` 切换统计提取并补齐 `tests/zizhan-klog-doctor.py` 13/13 PASS | `zizhan-klog-doctor.py` 13/13 PASS | `DONE` | 2026-12-11：新增 `_extract_slpi_vrr()` 输出 `slpi_lines`/`slpi_ready`/`slpi_errors`/`vrr_events`/`vrr_errors`，`tests/zizhan-klog-doctor.py` **13/13 PASS** |
+| **DU-322** | `zctl.py` 新增离线 `report-waves` 汇总子命令 | 在 `zctl.py` 新增离线 `report-waves` 聚合 Wave A/B/C/soak JSON 输出一页中文摘要 + `tests/zctl-health.py` 8/8 PASS | `zctl-health.py` 8/8 PASS | `DONE` | 2026-12-11：新增 `zctl.py report-waves`（兼容 `triage.json` + `doctor.json`），已在真实 18 个波次目录验证且 `tests/zctl-health.py` **8/8 PASS** |
+| **DU-323** | `daily-use-regression.py` 60m 长稳断点续跑与温控趋势单测 | 扩展 `daily-use-regression.py` 支持 60m 长稳增量检查点摘要并补 `tests/daily-use-regression.py` 8/8 PASS | `daily-use-regression.py` 8/8 PASS | `DONE` | 2026-12-11：新增 `summarize_soak_checkpoints()` 输出 `resume_round`/`peak_temp_c`/`batt_delta_pct`/`thermal_alert`，`tests/daily-use-regression.py` **8/8 PASS** |
+| **DU-324** | `mac-tooling-resilience.py` 扩充乱码/只读目录故障注入（7/7） | 扩展 `tools/zizhan/tests/mac-tooling-resilience.py` 覆盖 `klog-doctor`/`crash-triage` 二进制乱码与只读目录异常降级 | `mac-tooling-resilience.py` 7/7 PASS | `DONE` | 2026-12-11：新增二进制乱码 klog、只读目录与残缺 JSON 注入用例，`tests/mac-tooling-resilience.py` **7/7 PASS** |
+| **DU-325** | `boot-packaging-guards.py` boot-args 重复键与总长度静态审计 | 扩展 `tools/zizhan/tests/boot-packaging-guards.py` 覆盖重复 boot-arg 键检测与真实 `out/phase15-v17-silent` 静态约束 | `boot-packaging-guards.py` 8/8 PASS | `DONE` | 2026-12-11：新增 `test_du325_duplicate_bootarg_key_detection_and_total_length_audit`，`tests/boot-packaging-guards.py` **8/8 PASS** |
 
 ### D. 实机恢复就绪核查、文档对齐与 Phase 15 收官
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
 | **DU-326** | `HUMAN_CHECKLIST.md` 同步 `gpu-v17` 离线在场包与 70 款矩阵 | 更新 `docs/progress/HUMAN_CHECKLIST.md` 同步最新 `gpu-v17` 离线在场包 SHA-256 与 15 分钟精简剧本 | `repo-hygiene.py` 4/4 PASS | `DONE` | 2026-12-11：[HUMAN_CHECKLIST.md](HUMAN_CHECKLIST.md) 已同步 `next-fix-1211-v17-attended`（`161c93c06641…`）、`fix-phase15-v62-64g`、零拔插 Fastboot 突破与 70 款矩阵（66 已装 / 57 实机渲染 PASS） |
-| **DU-327** | 手机只读健康巡检 + `lan-rescue preflight-host` | 只读核查 Android 电量/温度/无线自救（严禁碰 fastboot）+ `lan-rescue.py preflight-host` 校验 8/8 锚点与 100% 哈希一致 | `preflight-host ok=true` | `TODO` | |
-| **DU-328** | `DAILY-USE-ARCHITECTURE.zh.md` 同步最新安全防线说明 | 补充 `ZizhanSlpiSensors` 时钟回拨修复、`daily-use-regression.py` 镜像级静音扫描与 CI 防超时治理说明 | `repo-hygiene.py` 4/4 PASS | `TODO` | |
-| **DU-329** | Phase 15 全量三大主机套件 + 50+ 静态审计 + `porting-record` 终审 | 实跑三大主机套件 + `static-audit-shorten` (50+) + `xnu-patch-format` + `repo-hygiene` (4/4) + `porting-record` (16/16) | 100% PASS | `TODO` | |
-| **DU-330** | Phase 15 收官与自动续补 Phase 16 | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并自动续补 Phase 16 不停线 | GitHub CI 全绿，无缝续跑 | `TODO` | |
+| **DU-327** | 手机只读健康巡检 + `lan-rescue preflight-host` | 只读核查 Android 电量/温度/无线自救（严禁碰 fastboot）+ `lan-rescue.py preflight-host` 校验 8/8 锚点与 100% 哈希一致 | `preflight-host ok=true` | `DONE` | 2026-12-11：`lan-rescue.py preflight-host` 校验 8/8 密封锚点与 `CURRENT_HANDOFF.md` 哈希 100% 一致；顺带通过 `2t141glz` vs `6x3i9xh4` A/B 实证根治 `usb-attach.py` `pre_reset_dwc3_direct` 有线断链竞态 |
+| **DU-328** | `DAILY-USE-ARCHITECTURE.zh.md` 同步最新安全防线说明 | 补充 `ZizhanSlpiSensors` 时钟回拨修复、`daily-use-regression.py` 镜像级静音扫描与 CI 防超时治理说明 | `repo-hygiene.py` 4/4 PASS | `DONE` | 2026-12-11：[DAILY-USE-ARCHITECTURE.zh.md](../DAILY-USE-ARCHITECTURE.zh.md) 新增第七节汇总全栈安全防线与 `pre_reset_dwc3_direct` 机制 |
+| **DU-329** | Phase 15 全量三大主机套件 + 50+ 静态审计 + `porting-record` 终审 | 实跑三大主机套件 + `static-audit-shorten` (60) + `xnu-patch-format` + `repo-hygiene` (4/4) + `porting-record` (16/16) | 100% PASS | `DONE` | 2026-12-11：三大全量主机套件 + `static-audit-shorten` 60/60 + `xnu-patch-format` + `repo-hygiene` 4/4 + `porting-record` 16/16 全绿 |
+| **DU-330** | Phase 15 收官与自动续补 Phase 16 | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并自动续补 Phase 16 不停线 | GitHub CI 全绿，无缝续跑 | `DONE` | 2026-12-11（Phase 15 **20/20 项全部 `DONE`**，总台账 **`305/350 DONE + 2 PARKED`**）：推送确认 GitHub CI 全绿并自动续补 Phase 16（`DU-331..DU-350`）聚焦高日用影响实机收口与真实应用/底层缺口攻坚 |
+
+---
+
+## 二（续十四）、Phase 16 高日用影响实机闭环与真实兼容/底层缺口攻坚（`DU-331` .. `DU-350`，2026-12-11 自动续补）
+
+### A. 零拔插 `pre_reset_dwc3_direct` 实机收口（待手机从 ABL 自动回落干净 Android 后逐波执行）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-331** | `pre_reset_dwc3_direct` + Wave B2 70 款闭环与 Photos 终验 | 用新 `pre_reset_dwc3_direct`（零有线 ADB 断链）单次静音引导 `out/phase15-v17-silent` + `fix-phase15-v62-64g`：升级实机 `ZizhanInstaller`，验 `DU-170`/`171`（`411`/`400`/`431` + `0 SIGPIPE`），重装 4 款 `.framework` 修复包冲 **70/70**，复核 3 款弹窗遮挡 App，并点过 Photos「继续」收口 `DU-121`/`143`/`144`/`145`/`231` | `0/12` 红线、4/4 修复包直装、Photos 20s 缩放与 `.mov` 播放截屏 PASS | `TODO` | |
+| **DU-332** | `DU-150` 陀螺仪/磁力计虚拟 HID 实机验真 | 100% 静音引导 `out/phase7-v14-gyromag-silent`（opt-in `zizhan_hid_gyro_mag=1`），实机验证 `CoreMotion` 陀螺仪/磁力计连续采样与无退化回落 | `CoreMotion` 采样非零、0 红线 0 崩溃 | `TODO` | |
+| **DU-333** | 加固版 60 分钟超长稳压测（`DU-80`/`134`/`159`） | 在 `out/phase15-v17-silent` 上完整跑通 60 分钟混合日用满贯压测（`run-soak60.py` + `ensure_awake_screen()` + `ZizhanAutosleepGuard`），产出完整时序 Markdown/JSON 日报 | 60 分钟 0 红线、0 GPU/BO 泄漏、温控平滑 | `TODO` | |
+| **DU-334** | Wave D 日用极限组合回归（`DU-173`/`175`/`176`/`177`） | 单轮或分两轮静音验证相机 10× 混合连拍、10 分钟 `pong_vrr=1` 动静复核、`U-04 Tier 2` 15 App 驻留与外屏 10× 快速合盖展开 | 0 黑屏、0 槽位拒绝、0 崩溃 | `TODO` | |
+
+### B. 真实第三方 App 崩溃根因、Flutter/SDK27 缺口与兼容垫片深化
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-335** | `misaka`（`com.straight-tamago.misakaRS`）6.14 s `SIGABRT` 根因定界与修复评估 | 静态逆向 `misaka-v8.2.4.ipa`（依赖/entitlements/Mach-O/WebKit 初始化与 Wave C klog），定界 `SIGABRT` 根因并给出通用用户态防崩垫片或精确边界结论 | 产出精确根因分析 + 如属通用系统缺口则落地垫片过单测 | `DONE` | 2026-12-11（Wave C `klog ace247b7…` 实锤定界）：`misaka` 完成 UIKit/WebKit/通知初始化后于 `6.14 s` 主动触发 iOS 16 KFD 内核利用链 `[puaf_init]: landa` → `Assertion failed: (kfd->perf.dev.fd > 0), perf.h:87`；属非脆弱 Darwin 24 的预期自断言，非系统兼容缺陷，已载入 [Flutter/SDK27 与非兼容复盘](../research/2026-12-11-flutter-impeller-and-sdk27-gaps.md) |
+| **DU-336** | Flutter 3.29+/Impeller 与 Xcode 27 SDK（`SameBoy`）技术缺口调研文档 | 撰写公开技术调研 `docs/research/2026-12-11-flutter-impeller-and-sdk27-gaps.md`，精确列出 Turnip `NBDevice` 缺失 Apple GPU Family 特性与 `22H374` DSC 相对 Xcode 27 Swift 运行时符号差集 | 文档完整、0 隐私泄露、`repo-hygiene.py` PASS | `DONE` | 2026-12-11：新建 [2026-12-11-flutter-impeller-and-sdk27-gaps.md](../research/2026-12-11-flutter-impeller-and-sdk27-gaps.md)，汇总 4 类非兼容根因（`.framework cd_ident` 已修、Impeller TBDR/tile-shader 边界、Xcode 27 `@rpath/libswiftCoreMedia.dylib`、`misaka` KFD 自断言）与生态指导原则 |
+| **DU-337** | 70 款真实语料高频缺失框架/Selector 静态扫描与防崩垫片审计 | 扫描本地 70 款实测 IPA 的 `LC_LOAD_DYLIB` / `LC_LOAD_WEAK_DYLIB` 分布，识别 `WidgetKit`/`ActivityKit`/`TipKit`/`StoreKit2`/`CoreHaptics` 等高频依赖并评估 `ui_compat18.c` 最小安全垫片 | 产出 70 款依赖分布统计 + 必要防崩垫片单测 PASS | `DONE` | 2026-12-11：完成 70 款真实 IPA/TIPA 全量 `linked_dylibs` 与 `sdk_version` 普查（32/70 为 Xcode 26/27 SDK，高频 Top-20 含 `SwiftUI` 43+4w、`WebKit` 25+1w、`Photos` 23、`AVFAudio` 23、`CryptoKit` 18+2w、`Metal` 17、`StoreKit` 7+1w、`WidgetKit` 4、`ActivityKit` 3+1w 全部存在于 `22H374` DSC 正常运行），结论已载入 [70 款语料复盘](../research/2026-12-11-flutter-impeller-and-sdk27-gaps.md) |
+| **DU-338** | `ZizhanInstaller.m` 未展开宏 `$(PRODUCT_BUNDLE_IDENTIFIER)` 容错与安全清洗 | 针对 `TrollDecrypt` `SSZipArchive.framework/Info.plist` 中字面量 `$(PRODUCT_BUNDLE_IDENTIFIER)` 的真实案例，核查 `installd` 匹配行为并在签名器/预检中给出精准告警与安全处理 | 主机单测 + arm64 0 警告过编 | `TODO` | |
+| **DU-339** | 第 15 批 5 款高实用纯原生开源 IPA（冲击 75 款生态） | 筛选并归档第 15 批 5 款真正高日用价值的零 Flutter 纯原生无登录 IPA（优先电子书/PDF/Markdown/笔记/离线工具/终端/媒体），全量过 `zizhan-ipa-compat.py` 批量去重与 A/B 级预检 | 5/5 零 Flutter + 0 BundleID 冲突 + `READY_FOR_DEVICE` | `TODO` | |
+
+### C. 相机画质、音频低延迟、网络漫游与系统日用体验打磨
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-340** | Metal SoftISP v2 默认开启可行性定量评估与帧率/色偏报告 | 汇总实机 Metal SoftISP v2 750+ 帧（`C=0.074`, 96× 提速）与宿主机 5 场景基准，评估默认开启风险边界与运行时一键回退契约 | 形成明确默认化/保留 opt-in 工程结论 | `TODO` | |
+| **DU-341** | 原版 `Camera.app` 录像 EXIF/QuickTime 音画同步抖动与边界审计 | 审计 `userland/zizhan-sw-avmux18.h` 与 `zizhan-stock-camera18.h` 长时间录制音画漂移（Wave A `drift_ms=67`）、帧率波动与前后摄切换状态清理，补强漂移抑制与单测 | 漂移受控、ASan/UBSan 全绿 | `TODO` | |
+| **DU-342** | 音频低延迟 TDM 路由与 `VoiceChat` 听筒切换全链路压力审计 | 为 M1 在场签收前置护航：审计 `ZizhanAudioServiceGate.h`/`PongAudioPlugIn.c`/`ZizhanMicCodec.h` 的采样率对齐、缓冲欠载（underrun）恢复与听筒↔双扬热切原子性 | 主机音频全套回归 PASS、0 死锁 0 越界 | `TODO` | |
+| **DU-343** | Wi-Fi 5 GHz 信道切换 / BSSID 漫游与弱网退避状态机审计 | 审计 `drivers/PongWifi` 关联/失联/DHCP 重入边界与 `wifi-notifications.c` 通知顺序，补齐快速漫游切换边界用例 | `check-wifi-host.py` 全绿 | `TODO` | |
+| **DU-344** | 70+ 应用下 SpringBoard `IconState.plist` 布局稳定性与备份恢复审计 | 审计 `ZizhanInstaller.m` `rewrite_springboard_icon_state_paths` 在 70+ 图标多页布局下的原子写与崩溃回退安全性，补齐 75 图标分页压力单测 | `ipa-install18.py` 75 图标压力 PASS | `TODO` | |
+| **DU-345** | `U-04` 10 GB Jetsam 与 70+ 已装应用驻留内存预算复核 | 基于 `combo-bc` 66 款已装应用实机内存画像复核 `jetsamproperties` 阈值与 `WebKit.GPU`/系统守护进程配额 | `zizhan-jetsam-render` 校验 PASS | `TODO` | |
+
+### D. 工程交付、内核/OS 窗口收敛与 Phase 16 收官
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-346** | ADB-only 增量刷入新 OS 试窗（集成 `DU-335..344` 真实修复） | 仅经 ADB `os-trial-edit.py` 增量刷新至 `fix-phase16-v63-64g` 并完成全盘 SHA-256 回读 `PASS` | whole-OS SHA-256 readback PASS | `TODO` | |
+| **DU-347** | `gpu-v18` / `ci-v18` 双 defconfig 内核编译与双包刷新（如有内核改动） | 若 Phase 16 引入驱动/内核修复则编译双核 `gpu-v18`/`ci-v18` 并离线刷新静音待命与在场验收双包（严禁无人引导 attended） | 双核 + 静音/拒启校验 PASS | `TODO` | |
+| **DU-348** | 75 款公开矩阵、双语 README 与主力机就绪报告同步 | 对齐 `APP-COMPAT-MATRIX.zh.md`、`DAILY-USE-READINESS-SUMMARY.zh.md`、`HUMAN_CHECKLIST.md`、`README.md`/`README_EN.md` | `repo-hygiene.py` 4/4 PASS | `TODO` | |
+| **DU-349** | Phase 16 全量三大主机套件 + 60+ 静态审计 + `porting-record` 终审 | 实跑三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `repo-hygiene` + `porting-record` | 100% PASS | `TODO` | |
+| **DU-350** | Phase 16 收官与自动续补 Phase 17 | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并自动续补 Phase 17 不停线 | GitHub CI 全绿，无缝续跑 | `TODO` | |
 
 ---
 

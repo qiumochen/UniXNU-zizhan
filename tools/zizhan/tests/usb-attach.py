@@ -269,6 +269,11 @@ def run_tiered_lan_recovery():
         assert actions3 == ["usb-reset", "reboot-bootloader"], actions3
         ev3 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_pre)[0].read_text())
         assert any(e.get("phase") == "lan_pre_reset_dwc3" and e.get("ok") is True for e in ev3["events"])
+        assert any(e.get("phase") == "lan_reboot_bootloader" and e.get("reason") == "pre_reset_dwc3_direct" for e in ev3["events"])
+        assert not any(
+            e.get("phase") == "command" and e.get("tool") == "adb" and "reboot" in (e.get("arguments") or [])
+            for e in ev3["events"]
+        ), "pre-reset-dwc3 must dispatch reboot-bootloader over LAN directly without calling adb reboot"
 
         # Case 4: --zero-fb-max-kicks 0 strictly executes 0 kicks when 0 fastboot objects appear (is not None fix)
         lan_log.unlink()

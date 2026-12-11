@@ -96,4 +96,107 @@ static inline bool zavmux_drift_within_budget(const zavmux_state_t *st) {
     return (d >= -ZAVMUX_MAX_DRIFT_MS) && (d <= ZAVMUX_MAX_DRIFT_MS);
 }
 
+/* DU-213: QuickTime `tkhd` 3x3 fixed-point matrix (16.16 for a,b,c,d,tx,ty;
+ * 2.30 for u,v,w) and matching CoreGraphics CGAffineTransform components for
+ * 4-way camera recording orientation + front-camera horizontal mirror. */
+typedef struct {
+    double a;
+    double b;
+    double c;
+    double d;
+    double tx;
+    double ty;
+    int32_t qt_matrix[9]; /* [a, b, u, c, d, v, tx, ty, w] */
+} zavmux_tkhd_matrix_t;
+
+static inline int zavmux_norm_deg(int deg_cw) {
+    int m = deg_cw % 360;
+    if (m < 0) {
+        m += 360;
+    }
+    if (m == 90 || m == 180 || m == 270) {
+        return m;
+    }
+    return 0;
+}
+
+static inline void zavmux_build_tkhd_transform(int deg_cw, bool front_mirror,
+                                               uint32_t width, uint32_t height,
+                                               zavmux_tkhd_matrix_t *out) {
+    if (!out) {
+        return;
+    }
+    const int rot = zavmux_norm_deg(deg_cw);
+    double a = 1.0, b = 0.0, c = 0.0, d = 1.0, tx = 0.0, ty = 0.0;
+    const double w = (double)width;
+    const double h = (double)height;
+    if (rot == 90) {
+        a = 0.0; b = 1.0; c = -1.0; d = 0.0; tx = h; ty = 0.0;
+    } else if (rot == 180) {
+        a = -1.0; b = 0.0; c = 0.0; d = -1.0; tx = w; ty = h;
+    } else if (rot == 270) {
+        a = 0.0; b = -1.0; c = 1.0; d = 0.0; tx = 0.0; ty = w;
+    }
+    if (front_mirror) {
+        /* Mirror horizontally in source pixel space: x' = w - x -> pre-multiply by [-1 0; 0 1; w 0] */
+        const double ma = -a;
+        const double mb = -b;
+        const double mtx = a * w + tx;
+        const double mty = b * w + ty;
+        a = ma;
+        b = mb;
+        tx = mtx;
+        ty = mty;
+    }
+    out->a = a;
+    out->b = b;
+    out->c = c;
+    out->d = d;
+    out->tx = tx;
+    out->ty = ty;
+    out->qt_matrix[0] = (int32_t)(a * 65536.0);
+    out->qt_matrix[1] = (int32_t)(b * 65536.0);
+    out->qt_matrix[2] = 0;
+    out->qt_matrix[3] = (int32_t)(c * 65536.0);
+    out->qt_matrix[4] = (int32_t)(d * 65536.0);
+    out->qt_matrix[5] = 0;
+    out->qt_matrix[6] = (int32_t)(tx * 65536.0);
+    out->qt_matrix[7] = (int32_t)(ty * 65536.0);
+    out->qt_matrix[8] = 0x40000000; /* 1.0 in 2.30 fixed-point */
+}
+
+/* Parse clockwise rotation (0/90/180/270) and mirror flag back from a QuickTime tkhd 3x3 matrix. */
+static inline int zavmux_parse_tkhd_rotation_deg(const int32_t qt_matrix[9], bool *out_mirrored) {
+    if (!qt_matrix) {
+        return -1;
+    }
+    const int64_t a = qt_matrix[0] / 65536;
+    const int64_t b = qt_matrix[1] / 65536;
+    const int64_t c = qt_matrix[3] / 65536;
+    const int64_t d = qt_matrix[4] / 65536;
+    const int64_t det = a * d - b * c;
+    if (det != 1 && det != -1) {
+        return -1;
+    }
+    const bool mirrored = (det < 0);
+    if (out_mirrored) {
+        *out_mirrored = mirrored;
+    }
+    const int64_t ua = mirrored ? -a : a;
+    const int64_t ub = mirrored ? -b : b;
+    if (ua == 1 && ub == 0 && c == 0 && d == 1) {
+        return 0;
+    }
+    if (ua == 0 && ub == 1 && c == -1 && d == 0) {
+        return 90;
+    }
+    if (ua == -1 && ub == 0 && c == 0 && d == -1) {
+        return 180;
+    }
+    if (ua == 0 && ub == -1 && c == 1 && d == 0) {
+        return 270;
+    }
+    return -1;
+}
+
 #endif /* ZIZHAN_SW_AVMUX18_H */

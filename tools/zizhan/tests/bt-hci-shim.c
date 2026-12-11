@@ -307,6 +307,52 @@ int main(void) {
     assert(zizhan_bt_rx_fifo_drain_carry(&rxf, &one, 1u) == 0u);
   }
 
+  /* 9. DU-212: 20-cycle IBS deep-sleep/wake HCI resync + malformed/truncated H4 packet fuzz */
+  {
+    MockBridge mb2;
+    memset(&mb2, 0, sizeof(mb2));
+    ZizhanBtIbs ibs2;
+    memset(&ibs2, 0, sizeof(ibs2));
+    const uint8_t wake_ev[] = {0x04u, 0x0eu, 0x04u, 0x01u, 0x03u, 0x0cu, 0x00u};
+    for (unsigned cyc = 0u; cyc < 20u; ++cyc) {
+      uint8_t stream[16];
+      stream[0] = 0xfeu; /* SLEEP_IND */
+      stream[1] = 0xfdu; /* WAKE_IND */
+      memcpy(stream + 2, wake_ev, sizeof(wake_ev));
+      stream[2 + sizeof(wake_ev)] = 0xfcu; /* WAKE_ACK */
+      uint8_t out_clean[16] = {0};
+      mb2.uart_len = 0u;
+      unsigned n = zizhan_bt_ibs_rx(&ibs2, mock_uart_tx, &mb2, stream, 3u + (unsigned)sizeof(wake_ev), out_clean);
+      assert(n == sizeof(wake_ev));
+      assert(memcmp(out_clean, wake_ev, sizeof(wake_ev)) == 0);
+      assert(mb2.uart_len == 1u && mb2.uart_out[0] == 0xfcu);
+    }
+    assert(ibs2.sleep_ind == 20u && ibs2.wake_ind == 20u && ibs2.wake_ack == 20u && ibs2.acked == 1u && ibs2.asleep == 0u);
+
+    /* Fuzz malformed/unknown packet types and byte-by-byte truncated H4 TX frames without OOB */
+    ZizhanBtH4Tx fuzz_h4;
+    memset(&fuzz_h4, 0, sizeof(fuzz_h4));
+    memset(&mb2, 0, sizeof(mb2));
+    const ZizhanBtH4Ops fops = {&mb2, mock_uart_tx, mock_host_rx, mock_log_cmd};
+    const uint8_t junk[] = {0x00u, 0x05u, 0xffu, 0x01u, 0x03u, 0x0cu, 0x00u};
+    for (unsigned i = 0u; i < sizeof(junk); ++i) {
+      zizhan_bt_h4_feed(&fuzz_h4, &fops, junk + i, 1u);
+    }
+    /* Max 255-byte H4 event RX patcher chunk-by-chunk must never overflow */
+    ZizhanBtRxPatch fuzz_rxp;
+    memset(&fuzz_rxp, 0, sizeof(fuzz_rxp));
+    uint8_t max_ev[3u + 255u];
+    max_ev[0] = 0x04u;
+    max_ev[1] = 0x3eu; /* LE Meta Event */
+    max_ev[2] = 255u;
+    memset(max_ev + 3, 0x5au, 255u);
+    for (unsigned off = 0u; off < sizeof(max_ev); off += 7u) {
+      unsigned chunk = (off + 7u <= sizeof(max_ev)) ? 7u : ((unsigned)sizeof(max_ev) - off);
+      zizhan_bt_rx_patch(&fuzz_rxp, max_ev + off, chunk);
+    }
+    assert(fuzz_rxp.state == 0u);
+  }
+
   printf("PASS bt-hci-shim\n");
   return 0;
 }

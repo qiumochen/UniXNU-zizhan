@@ -57,7 +57,30 @@ int main(void) {
     cap.audio_samples = ZAVMUX_MAX_AUDIO_SAMPLES;
     assert(!zavmux_accept_audio_chunk(&cap, ZAVMUX_AUDIO_CHUNK_SAMPLES, &bad));
 
-    printf("PASS sw-avmux18: 30 video frames + 100 LPCM chunks (drift=%lld ms, bounds enforced)\n",
+    /* DU-213: 4-way QuickTime tkhd rotation x rear/front-mirror round-trip */
+    const int degs[4] = {0, 90, 180, 270};
+    for (int i = 0; i < 4; ++i) {
+        for (int mir = 0; mir <= 1; ++mir) {
+            zavmux_tkhd_matrix_t tm;
+            zavmux_build_tkhd_transform(degs[i], mir != 0, 960u, 720u, &tm);
+            assert(tm.qt_matrix[8] == 0x40000000);
+            bool parsed_mir = false;
+            int parsed_deg = zavmux_parse_tkhd_rotation_deg(tm.qt_matrix, &parsed_mir);
+            assert(parsed_deg == degs[i]);
+            assert(parsed_mir == (mir != 0));
+        }
+    }
+    /* Negative angles and malformed zero-determinant matrices */
+    {
+        zavmux_tkhd_matrix_t tm;
+        zavmux_build_tkhd_transform(-90, false, 960u, 720u, &tm);
+        bool pm = true;
+        assert(zavmux_parse_tkhd_rotation_deg(tm.qt_matrix, &pm) == 270 && !pm);
+        int32_t bad_mat[9] = {0};
+        assert(zavmux_parse_tkhd_rotation_deg(bad_mat, NULL) == -1);
+    }
+
+    printf("PASS sw-avmux18: 30 video frames + 100 LPCM chunks + 8 tkhd transforms (drift=%lld ms)\n",
            (long long)drift);
     return 0;
 }

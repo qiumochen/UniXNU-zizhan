@@ -1042,6 +1042,14 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
             return;
         }
         ((void(*)(id, SEL, BOOL))objc_msgSend)(vin, sel_registerName("setExpectsMediaDataInRealTime:"), YES);
+        /* DU-213: Write QuickTime tkhd orientation/mirror transform for front/rear lenses. */
+        {
+            zavmux_tkhd_matrix_t tm;
+            zavmux_build_tkhd_transform(0, g_zscam.active_tag == 2, (uint32_t)w, (uint32_t)h, &tm);
+            const CGAffineTransform xform = CGAffineTransformMake(
+                tm.a, tm.b, tm.c, tm.d, tm.tx, tm.ty);
+            ((void(*)(id, SEL, CGAffineTransform))objc_msgSend)(vin, sel_registerName("setTransform:"), xform);
+        }
         ((void(*)(id, SEL, id))objc_msgSend)(writer, sel_registerName("addInput:"), vin);
 
         /* DU-181: Optional 48 kHz 16-bit mono LPCM passthrough audio track (zero silent PCM under dry=1). */

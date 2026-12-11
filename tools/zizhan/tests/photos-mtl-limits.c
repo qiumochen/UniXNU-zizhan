@@ -668,6 +668,26 @@ static void test_du565_du566_workset_add_and_mps_kernel_guard(void)
         if (mCopyZone) {
             assert(method_getImplementation(mCopyZone) == (IMP)zizhan_mps_kernel_copy_zone_device_imp);
         }
+
+        /* DU-594: Verify MPSImage & MPSNDArray unsupported-device guards return nil cleanly */
+        id badDev2 = msg_new((id)badDevCls, sNew);
+        assert(badDev2 != nil);
+        id (*msg_init_dd)(id, SEL, id, id) = (id (*)(id, SEL, id, id))objc_msgSend;
+        Class imgCls = objc_lookUpClass("MPSImage");
+        if (imgCls) {
+            id allocImg = msg_new((id)imgCls, sel_registerName("alloc"));
+            assert(allocImg != nil);
+            id imgRes = msg_init_dd(allocImg, sel_registerName("initWithDevice:imageDescriptor:"), badDev2, nil);
+            assert(imgRes == nil);
+        }
+        Class ndCls = objc_lookUpClass("MPSNDArray");
+        if (ndCls) {
+            id allocNd = msg_new((id)ndCls, sel_registerName("alloc"));
+            assert(allocNd != nil);
+            id ndRes = msg_init_dd(allocNd, sel_registerName("initWithDevice:descriptor:"), badDev2, nil);
+            assert(ndRes == nil);
+        }
+        msg_rel(badDev2, sRel);
     }
 }
 #endif

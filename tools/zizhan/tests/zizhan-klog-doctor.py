@@ -652,6 +652,33 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(ga["mps_assert_abort_count"], 1)
             self.assertTrue(any("MPSKernel" in w and "DU-565" in w for w in doc["warnings"]))
 
+    def test_du592_imx766_ife0_diag_and_fallback_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du592-") as td:
+            td_p = Path(td)
+            p = td_p / "cam.txt"
+            j = td_p / "cam.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "ZIZHAN_CAM_STREAM: IMX766 DIAG try=0 prof=1 settle=0x15 class=rdi-overflow rdi0=0x893f90 bytes=0/0",
+                        "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG mode=0 ver=0x30000000 bus_ver=0x20020000 viol=0x0 ovf=0x0 szv=0x0",
+                        "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG2 mode=0 wm_cfg=0x1 wm_img=0x9f920000 fifo=0x1 cur_addr=0x9f540040 dbg1=0x0 halt_st=0x0",
+                        "ZIZHAN_CAM_STREAM: IMX766 CSIPHY0 ife0=1 rx_irq=0x400577 buf_done=0x0 -> fallback to OV13B10",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            cam = doc["camera_imx766"]
+            self.assertEqual(cam["imx766_diag_count"], 1)
+            self.assertEqual(cam["imx766_ife0_diag_count"], 2)
+            self.assertTrue(cam["imx766_rup_done_seen"])
+            self.assertTrue(cam["imx766_fifo_pop_seen"])
+            self.assertTrue(cam["imx766_cur_addr_nonzero"])
+            self.assertFalse(cam["imx766_locked_ife0"])
+            self.assertEqual(cam["ov13b10_fallback_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

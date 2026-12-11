@@ -82,9 +82,14 @@ def _parse_physical_en_prefixes(ifconfig_text: str) -> list[str]:
     return prefixes
 
 
-def _probe_debugd_live(ip: str, port: int = 8089, token: str = "") -> bool:
+def _probe_debugd_live(
+    ip: str,
+    port: int = 8089,
+    token: str = "",
+    connect_timeout: float = 0.25,
+) -> bool:
     s = socket.socket()
-    s.settimeout(0.25)
+    s.settimeout(connect_timeout)
     try:
         if s.connect_ex((ip, port)) != 0:
             return False
@@ -108,7 +113,7 @@ def _probe_debugd_live(ip: str, port: int = 8089, token: str = "") -> bool:
 
 
 def _save_host_caches(src: Path, ip: str) -> None:
-    for rel in ("work/.zizhan-debugd-host", "work/.zizhan-dbg-host"):
+    for rel in ("work/.zizhan-dbg-host", "work/.zizhan-debugd-host"):
         p = src / rel
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -128,7 +133,10 @@ def discover_host(src: Path, port: int = 8089, require_live: bool = False) -> st
             tok = tok_file.read_text(errors="ignore").strip()
 
     fast_cands: list[str] = []
-    for rel in ("work/.zizhan-debugd-host", "work/.zizhan-dbg-host"):
+    # DU-593: Prefer canonical .zizhan-dbg-host first, then legacy .zizhan-debugd-host
+    # and ARP OUI candidates; probe concurrently with a 1.5 s connect timeout so Wi-Fi
+    # power-save wake jitter never drops a valid cached host into a slow /24 scan.
+    for rel in ("work/.zizhan-dbg-host", "work/.zizhan-debugd-host"):
         cf = src / rel
         if cf.is_file():
             cached = cf.read_text(errors="ignore").strip()
@@ -139,10 +147,19 @@ def discover_host(src: Path, port: int = 8089, require_live: bool = False) -> st
         if not ip.startswith(("198.18.", "198.19.")) and ip not in fast_cands:
             fast_cands.append(ip)
 
-    for ip in fast_cands:
-        if _probe_debugd_live(ip, port=port, token=tok):
-            _save_host_caches(src, ip)
-            return ip
+    if fast_cands:
+        def _probe_fast(h: str) -> bool:
+            try:
+                return _probe_debugd_live(h, port=port, token=tok, connect_timeout=1.5)
+            except TypeError:
+                return _probe_debugd_live(h, port=port, token=tok)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(fast_cands))) as ex:
+            results = list(ex.map(_probe_fast, fast_cands))
+        for ip, ok in zip(fast_cands, results):
+            if ok:
+                _save_host_caches(src, ip)
+                return ip
 
     # Fallback: bounded parallel /24 scan on physical en* interfaces (skips Surge TUN 198.18.x.x)
     try:

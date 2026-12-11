@@ -853,6 +853,9 @@ static pthread_mutex_t g_zizhan_mps_guard_lock = PTHREAD_MUTEX_INITIALIZER;
 static ZizhanMpsInitDevFn g_zizhan_mps_orig_init_dev;
 static ZizhanMpsInitCoderDevFn g_zizhan_mps_orig_init_coder_dev;
 static ZizhanMpsCopyZoneDevFn g_zizhan_mps_orig_copy_zone_dev;
+typedef id (*ZizhanMpsInitDevDescFn)(id, SEL, id, id);
+static ZizhanMpsInitDevDescFn g_zizhan_mps_image_orig_init_dev_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_ndarray_orig_init_dev_desc;
 static uint32_t g_zizhan_mps_guard_installed;
 static uint32_t g_zizhan_mps_block_logged;
 
@@ -927,6 +930,42 @@ static id zizhan_mps_kernel_copy_zone_device_imp(id self, SEL _cmd, void *zone, 
     return orig ? orig(self, _cmd, zone, device) : nil;
 }
 
+static id zizhan_mps_image_init_dev_desc_imp(id self, SEL _cmd, id device, id desc)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+            fprintf(stderr,
+                "Pong UI18: MPSImage initWithDevice:imageDescriptor: blocked unsupported Metal device (%s) on %s -> nil\n",
+                device ? object_getClassName(device) : "nil",
+                self ? object_getClassName(self) : "nil");
+        }
+        if (self) {
+            ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+        }
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_image_orig_init_dev_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device, desc) : nil;
+}
+
+static id zizhan_mps_ndarray_init_dev_desc_imp(id self, SEL _cmd, id device, id desc)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+            fprintf(stderr,
+                "Pong UI18: MPSNDArray initWithDevice:descriptor: blocked unsupported Metal device (%s) on %s -> nil\n",
+                device ? object_getClassName(device) : "nil",
+                self ? object_getClassName(self) : "nil");
+        }
+        if (self) {
+            ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+        }
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_ndarray_orig_init_dev_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device, desc) : nil;
+}
+
 static inline bool zizhan_mps_patch_kernel_init_guard(bool log_stderr)
 {
     if (__atomic_load_n(&g_zizhan_mps_guard_installed, __ATOMIC_ACQUIRE) != 0u) {
@@ -967,6 +1006,29 @@ static inline bool zizhan_mps_patch_kernel_init_guard(bool log_stderr)
             if (curCp != (IMP)zizhan_mps_kernel_copy_zone_device_imp) {
                 __atomic_store_n(&g_zizhan_mps_orig_copy_zone_dev, (ZizhanMpsCopyZoneDevFn)curCp, __ATOMIC_RELEASE);
                 (void)method_setImplementation(mCopy, (IMP)zizhan_mps_kernel_copy_zone_device_imp);
+            }
+        }
+        /* DU-594: Also guard MPSImage and MPSNDArray factory initializers against unsupported devices */
+        Class mpsImgCls = objc_lookUpClass("MPSImage");
+        if (mpsImgCls) {
+            Method mImg = class_getInstanceMethod(mpsImgCls, sel_registerName("initWithDevice:imageDescriptor:"));
+            if (mImg) {
+                IMP curI = method_getImplementation(mImg);
+                if (curI != (IMP)zizhan_mps_image_init_dev_desc_imp) {
+                    __atomic_store_n(&g_zizhan_mps_image_orig_init_dev_desc, (ZizhanMpsInitDevDescFn)curI, __ATOMIC_RELEASE);
+                    (void)method_setImplementation(mImg, (IMP)zizhan_mps_image_init_dev_desc_imp);
+                }
+            }
+        }
+        Class mpsNdCls = objc_lookUpClass("MPSNDArray");
+        if (mpsNdCls) {
+            Method mNd = class_getInstanceMethod(mpsNdCls, sel_registerName("initWithDevice:descriptor:"));
+            if (mNd) {
+                IMP curN = method_getImplementation(mNd);
+                if (curN != (IMP)zizhan_mps_ndarray_init_dev_desc_imp) {
+                    __atomic_store_n(&g_zizhan_mps_ndarray_orig_init_dev_desc, (ZizhanMpsInitDevDescFn)curN, __ATOMIC_RELEASE);
+                    (void)method_setImplementation(mNd, (IMP)zizhan_mps_ndarray_init_dev_desc_imp);
+                }
             }
         }
         if (installed) {

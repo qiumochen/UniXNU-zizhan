@@ -728,6 +728,36 @@ class TestZctlHealth(unittest.TestCase):
             self.assertIn("仅启动DHCP慢恢复", md)
             self.assertIn("MPS断言=1", md)
 
+    def test_du593_discover_host_prefers_dbg_host_with_tolerant_timeout(self) -> None:
+        import os
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            work = src / "work"
+            work.mkdir(parents=True)
+            (work / ".zizhan-dbg-host").write_text("192.0.2.55\n", encoding="utf-8")
+            (work / ".zizhan-debugd-host").write_text("192.0.2.99\n", encoding="utf-8")
+            seen_calls: list[tuple[str, float]] = []
+
+            def fake_probe(ip: str, port: int = 8089, token: str = "", connect_timeout: float = 0.25) -> bool:
+                seen_calls.append((ip, connect_timeout))
+                return ip == "192.0.2.55"
+
+            orig_probe = zctl._probe_debugd_live
+            orig_arp = zctl._discover_arp_oui_rfc1918
+            orig_env = os.environ.pop("ZIZHAN_HOST", None)
+            try:
+                zctl._probe_debugd_live = fake_probe
+                zctl._discover_arp_oui_rfc1918 = lambda: []
+                got = zctl.discover_host(src, require_live=True)
+                self.assertEqual(got, "192.0.2.55")
+                self.assertTrue(any(ip == "192.0.2.55" and t >= 1.0 for ip, t in seen_calls))
+            finally:
+                zctl._probe_debugd_live = orig_probe
+                zctl._discover_arp_oui_rfc1918 = orig_arp
+                if orig_env is not None:
+                    os.environ["ZIZHAN_HOST"] = orig_env
+
 
 if __name__ == "__main__":
     unittest.main()

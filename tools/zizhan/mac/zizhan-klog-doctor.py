@@ -1053,6 +1053,37 @@ def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
     }
 
 
+def _extract_camera_imx766(console_text: str) -> dict[str, Any]:
+    """Extract IMX766 CSID_0 RDI0 / IFE_0 WM24 diagnostics and OV13B10 fallback telemetry (DU-592)."""
+    diag_lines = re.findall(r"ZIZHAN_CAM_STREAM:\s+IMX766\s+DIAG[^\r\n]*", console_text)
+    ife_lines = re.findall(r"ZIZHAN_CAM_STREAM:\s+IMX766\s+IFE0_DIAG2?[^\r\n]*", console_text)
+    rup_done_seen = False
+    for ln in diag_lines:
+        m = re.search(r"\brdi0=0x([0-9a-fA-F]+)\b", ln)
+        if m and (int(m.group(1), 16) & 0x800000):
+            rup_done_seen = True
+    fifo_pop_seen = False
+    cur_addr_nonzero = False
+    for ln in ife_lines:
+        mf = re.search(r"\bfifo=0x([0-9a-fA-F]+)\b", ln)
+        if mf and int(mf.group(1), 16) in (0, 1):
+            fifo_pop_seen = True
+        mc = re.search(r"\bcur_addr=0x([0-9a-fA-F]+)", ln)
+        if mc and int(mc.group(1), 16) != 0:
+            cur_addr_nonzero = True
+    locked_ife0 = bool(re.search(r"IMX766 C-PHY LOCKED[^\r\n]*\bife0=1\b", console_text))
+    fallback_count = len(re.findall(r"IMX766 CSIPHY0[^\r\n]*fallback to OV13B10", console_text))
+    return {
+        "imx766_diag_count": len(diag_lines),
+        "imx766_ife0_diag_count": len(ife_lines),
+        "imx766_rup_done_seen": rup_done_seen,
+        "imx766_fifo_pop_seen": fifo_pop_seen,
+        "imx766_cur_addr_nonzero": cur_addr_nonzero,
+        "imx766_locked_ife0": locked_ife0,
+        "ov13b10_fallback_count": fallback_count,
+    }
+
+
 def analyze_klog(
     raw_bytes: bytes,
     label: str = "klog",
@@ -1184,6 +1215,7 @@ def analyze_klog(
         "sleep": sleep,
         "vpu": vpu,
         "slpi_vrr": _extract_slpi_vrr(cur_console),
+        "camera_imx766": _extract_camera_imx766(cur_console),
         "gpu_surface_anomalies": gpu_anomalies,
         "compat_guards": _extract_compat_guards(cur_console),
         "redlines": redlines,

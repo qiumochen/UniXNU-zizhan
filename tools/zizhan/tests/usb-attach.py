@@ -133,12 +133,107 @@ def run_enter_second_kick():
         assert ua.classify_no_fastboot_hint([], "READY", True) == ""
 
 
+def run_tiered_lan_recovery():
+    """Verify tiered LAN recovery: missing USB ADB -> usb-reset -> LAN reboot-bootloader -> READY;
+    and adb reboot failure -> LAN reboot-bootloader fallback -> READY."""
+    import json
+    with tempfile.TemporaryDirectory(prefix="zizhan-usb-lan-tier-") as directory:
+        root = Path(directory)
+        script_dir = root / "mac"
+        script_dir.mkdir()
+        local_script = script_dir / "usb-attach.py"
+        local_script.write_text(SCRIPT.read_text())
+        local_script.chmod(0o700)
+
+        plist = root / "usb.plist"
+        plist.write_bytes(plistlib.dumps([]))
+        ready_plist = root / "ready.plist"
+        ready_plist.write_bytes(plistlib.dumps([{"idVendor": 0x18d1, "idProduct": 0xd00d,
+                                                 "IORegistryEntryID": 11,
+                                                 "USB Serial Number": "test-dev"}]))
+        usbkick = script_dir / "usbkick.sh"
+        usbkick.write_text("#!/bin/sh\nexit 0\n")
+        usbkick.chmod(0o700)
+
+        adb = root / "adb"
+        adb.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = devices ]; then\n"
+            "  if [ \"$ADB_PRESENT\" = 1 ]; then printf 'List of devices attached\\ntest-dev\\tdevice\\n'; else printf 'List of devices attached\\n'; fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
+        adb.chmod(0o700)
+
+        lan_log = root / "lan-actions.txt"
+        lan_mock = root / "lan-rescue-mock"
+        lan_mock.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$1\" >> \"$LAN_LOG\"\n"
+            "if [ \"$1\" = reboot-bootloader ]; then cp \"$READY_PLIST\" \"$USB_PLIST\"; fi\n"
+            "exit 0\n"
+        )
+        lan_mock.chmod(0o700)
+
+        ioreg = root / "ioreg"
+        ioreg.write_text('#!/bin/sh\ncat "$USB_PLIST"\n')
+        ioreg.chmod(0o700)
+
+        fastboot = root / "fastboot"
+        fastboot.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = devices ]; then printf 'test-dev\\tfastboot\\n'; else printf 'product: zizhan\\n'; fi\n"
+        )
+        fastboot.chmod(0o700)
+
+        base_env = dict(
+            os.environ,
+            IOREG_BIN=str(ioreg),
+            FASTBOOT_BIN=str(fastboot),
+            ADB_BIN=str(adb),
+            LAN_RESCUE_BIN=str(lan_mock),
+            LAN_LOG=str(lan_log),
+            USB_PLIST=str(plist),
+            READY_PLIST=str(ready_plist),
+            ZIZHAN_SRC=str(root),
+            ZIZHAN_LAN_USBRESET_WAIT_S="1",
+            ANDROID_SERIAL="test-dev",
+        )
+
+        # Case 1: USB ADB absent -> status -> usb-reset -> reboot-bootloader -> READY
+        res1 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--initial-wait", "2",
+             "--timeout", "15", "--settle", "1", "--max-kicks", "1", "--kick-interval", "1"],
+            env=dict(base_env, ADB_PRESENT="0"), capture_output=True, text=True, timeout=25,
+        )
+        assert res1.returncode == 0, res1.stdout + res1.stderr
+        actions1 = lan_log.read_text().splitlines()
+        assert actions1 == ["status", "usb-reset", "reboot-bootloader"], actions1
+
+        # Case 2: USB ADB present but `adb reboot bootloader` fails -> LAN reboot-bootloader fallback -> READY
+        lan_log.unlink()
+        plist.write_bytes(plistlib.dumps([]))
+        res2 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--initial-wait", "2",
+             "--timeout", "15", "--settle", "1", "--max-kicks", "1", "--kick-interval", "1"],
+            env=dict(base_env, ADB_PRESENT="1"), capture_output=True, text=True, timeout=25,
+        )
+        assert res2.returncode == 0, res2.stdout + res2.stderr
+        actions2 = lan_log.read_text().splitlines()
+        assert actions2 == ["reboot-bootloader"], actions2
+        ev = json.loads(sorted((root / "logs").glob("usb-attach-*.json"))[-1].read_text())
+        assert ev["reason"] == "READY"
+        assert any(e.get("phase") == "lan_reboot_bootloader" and e.get("reason") == "adb_reboot_failed" for e in ev["events"])
+
+
 def main():
     run_case(0x4ee7, "phone\tdevice", 2)
     run_case(0xd00d, "zizhan\tfastboot", 0)
     run_case(0xd00d, "first\tfastboot\nsecond\tfastboot", 2)
     run_enter_second_kick()
-    print("PASS: USB attach requires one stable bootloader object and recovers on second bounded kick")
+    run_tiered_lan_recovery()
+    print("PASS: USB attach requires one stable bootloader object and recovers on second bounded kick + tiered LAN fallback")
 
 
 if __name__ == "__main__":

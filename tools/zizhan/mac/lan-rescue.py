@@ -16,6 +16,8 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import socket
 import subprocess
 import sys
 import time
@@ -91,14 +93,103 @@ def http_call(host: str, port: int, token: str, method: str, path: str, timeout:
         return 0, {"ok": False, "error": str(exc)}
 
 
+def local_rfc1918_prefixes() -> list[str]:
+    """Return local physical-interface /24 RFC1918 prefixes (skipping TUN/loopback/link-local)."""
+    prefixes: list[str] = []
+    seen: set[str] = set()
+    override = os.environ.get("ZIZHAN_LAN_SUBNET_PREFIXES", "").strip()
+    if override:
+        for tok in override.split(","):
+            tok = tok.strip().rstrip(".")
+            if re.fullmatch(r"\d+\.\d+\.\d+", tok) and tok not in seen:
+                seen.add(tok)
+                prefixes.append(tok)
+        return prefixes
+    out = ""
+    for cmd in (["/sbin/ifconfig"], ["ifconfig"], ["ip", "-4", "addr"]):
+        try:
+            out = subprocess.check_output(cmd, text=True, timeout=4, stderr=subprocess.DEVNULL)
+            break
+        except (OSError, subprocess.SubprocessError):
+            continue
+    cur_iface = ""
+    for line in out.splitlines():
+        if line and not line[0].isspace():
+            cur_iface = line.split(":", 1)[0].strip()
+        if cur_iface.startswith(("lo", "utun", "awdl", "llw", "bridge", "anpi", "gif", "stf", "docker")):
+            continue
+        m = re.search(r"\binet\s+(\d+\.\d+\.\d+)\.(\d+)\b", line)
+        if not m:
+            continue
+        pref = m.group(1)
+        first = int(pref.split(".")[0])
+        second = int(pref.split(".")[1])
+        is_rfc1918 = (
+            first == 10
+            or (first == 172 and 16 <= second <= 31)
+            or (first == 192 and second == 168)
+        )
+        if is_rfc1918 and pref not in seen:
+            seen.add(pref)
+            prefixes.append(pref)
+    return prefixes
+
+
+def tcp_port_open_batch(ips: list[str], port: int, timeout: float = 0.45) -> list[str]:
+    """Lightweight non-blocking TCP pre-filter on :port to keep subnet fallback <1s."""
+    open_ips: list[str] = []
+    batch_size = 64
+    for start in range(0, len(ips), batch_size):
+        chunk = ips[start : start + batch_size]
+        socks: dict[socket.socket, str] = {}
+        try:
+            for ip in chunk:
+                try:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.setblocking(False)
+                    err = s.connect_ex((ip, port))
+                    if err == 0:
+                        open_ips.append(ip)
+                        s.close()
+                    elif err in (36, 115, 10035):  # EINPROGRESS / WSAEWOULDBLOCK
+                        socks[s] = ip
+                    else:
+                        s.close()
+                except OSError:
+                    continue
+            deadline = time.monotonic() + timeout
+            while socks and time.monotonic() < deadline:
+                rem = max(0.01, deadline - time.monotonic())
+                _, writable, _ = select.select([], list(socks.keys()), [], rem)
+                if not writable:
+                    break
+                for s in writable:
+                    ip = socks.pop(s)
+                    try:
+                        so_err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if so_err == 0:
+                            open_ips.append(ip)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+        finally:
+            for s in list(socks.keys()):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    return open_ips
+
+
 def discover_host(port: int, token: str, explicit_host: str = "") -> tuple[str, dict] | None:
     if explicit_host:
         code, body = http_call(explicit_host, port, token, "GET", "/status", timeout=2.5)
         if code == 200 and body.get("ok") and body.get("device") == "zizhan":
             return explicit_host, body
-        return None
-    candidates = arp_lan_candidates()
-    if not candidates:
         return None
 
     def probe(ip: str) -> tuple[str, dict] | None:
@@ -107,16 +198,48 @@ def discover_host(port: int, token: str, explicit_host: str = "") -> tuple[str, 
             return ip, body
         return None
 
+    def save_and_return(res: tuple[str, dict]) -> tuple[str, dict]:
+        try:
+            cf = cache_ip_file()
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            cf.write_text(res[0] + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        return res
+
+    candidates = arp_lan_candidates()
+    if candidates:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for res in pool.map(probe, candidates):
+                if res is not None:
+                    return save_and_return(res)
+
+    # Fallback: lightweight local-subnet :port pre-filter + HTTP verify when ARP table is cold.
+    if os.environ.get("ZIZHAN_LAN_SUBNET_SCAN", "1") == "0":
+        return None
+    exclude = set(candidates)
+    subnet_ips: list[str] = []
+    override_hosts = os.environ.get("ZIZHAN_LAN_FALLBACK_HOSTS", "").strip()
+    if override_hosts:
+        for ip in override_hosts.split(","):
+            ip = ip.strip()
+            if ip and ip not in exclude:
+                subnet_ips.append(ip)
+    else:
+        for pref in local_rfc1918_prefixes()[:2]:
+            for host_oct in range(1, 255):
+                ip = f"{pref}.{host_oct}"
+                if ip not in exclude:
+                    subnet_ips.append(ip)
+    if not subnet_ips:
+        return None
+    live_port_ips = tcp_port_open_batch(subnet_ips, port, timeout=0.45)
+    if not live_port_ips:
+        return None
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        for res in pool.map(probe, candidates):
+        for res in pool.map(probe, live_port_ips):
             if res is not None:
-                try:
-                    cf = cache_ip_file()
-                    cf.parent.mkdir(parents=True, exist_ok=True)
-                    cf.write_text(res[0] + "\n", encoding="utf-8")
-                except OSError:
-                    pass
-                return res
+                return save_and_return(res)
     return None
 
 

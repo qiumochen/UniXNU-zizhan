@@ -120,33 +120,87 @@ class Attach:
             self.pause(max(0, min(1, deadline - self.clock())))
         return False
 
+    def lan_rescue_cmd(self):
+        if os.environ.get("ZIZHAN_DISABLE_LAN_RESCUE") == "1":
+            return None
+        override = os.environ.get("LAN_RESCUE_BIN", "").strip()
+        if override:
+            return [override]
+        script = self.root / "lan-rescue.py"
+        if script.is_file():
+            return ["python3", str(script)]
+        return None
+
+    def list_android_devices(self, adb):
+        result = self.command(adb + ["devices"])
+        if result is None or result.returncode:
+            return None
+        devices = [parts[0] for line in result.stdout.decode(errors="replace").splitlines()
+                   if len(parts := line.split()) == 2 and parts[1] == "device"]
+        if self.serial:
+            devices = [serial for serial in devices if serial == self.serial]
+        return devices
+
     def enter(self):
         if self.wait_ready(self.settle + 2):
             return True
         if self.reason in ("AMBIGUOUS_FASTBOOT", "WRONG_PRODUCT"):
             return False
         adb = [os.environ.get("ADB_BIN", "adb")]
-        result = self.command(adb + ["devices"])
-        if result is None or result.returncode:
-            self.reason = "NO_ANDROID"
-            return False
-        devices = [parts[0] for line in result.stdout.decode(errors="replace").splitlines()
-                   if len(parts := line.split()) == 2 and parts[1] == "device"]
-        if self.serial:
-            devices = [serial for serial in devices if serial == self.serial]
-        if len(devices) != 1:
-            self.reason = "NO_UNIQUE_ANDROID"
-            return False
-        self.serial = devices[0]
-        result = self.command(["bash", str(self.root / "usbkick.sh"), "remember"], 10)
-        self.event("recovery_port", recorded=result is not None and result.returncode == 0)
-        port_recorded = result is not None and result.returncode == 0
-        result = self.command(adb + ["-s", self.serial, "reboot", "bootloader"], 30)
-        if result is None or result.returncode:
-            self.reason = "ADB_REBOOT_FAILED"
-            return False
+        devices = self.list_android_devices(adb)
+        used_lan_reboot = False
+        port_recorded = False
+
+        if devices is None or len(devices) != 1:
+            # Tiered LAN auto-recovery when USB ADB is absent:
+            # 1) probe :8090 -> soft dwc3 usb-reset + bounded wait for USB ADB;
+            # 2) if USB ADB still absent, directly trigger LAN reboot-bootloader.
+            rescue = self.lan_rescue_cmd()
+            if rescue is not None:
+                st = self.command(rescue + ["status"], 8)
+                if st is not None and st.returncode == 0:
+                    self.event("lan_rescue_online")
+                    ur = self.command(rescue + ["usb-reset"], 10)
+                    self.event("lan_usb_reset", ok=ur is not None and ur.returncode == 0)
+                    wait_s = float(os.environ.get("ZIZHAN_LAN_USBRESET_WAIT_S", "12"))
+                    usb_deadline = min(self.deadline, self.clock() + wait_s)
+                    while self.clock() < usb_deadline:
+                        devices = self.list_android_devices(adb)
+                        if devices is not None and len(devices) == 1:
+                            break
+                        self.pause(max(0, min(1.5, usb_deadline - self.clock())))
+                    if devices is None or len(devices) != 1:
+                        rb = self.command(rescue + ["reboot-bootloader"], 15)
+                        if rb is not None and rb.returncode == 0:
+                            used_lan_reboot = True
+                            self.event("lan_reboot_bootloader", reason="usb_adb_missing")
+            if not used_lan_reboot and (devices is None or len(devices) != 1):
+                self.reason = "NO_ANDROID" if devices is None else "NO_UNIQUE_ANDROID"
+                return False
+
+        if not used_lan_reboot:
+            self.serial = devices[0]
+            result = self.command(["bash", str(self.root / "usbkick.sh"), "remember"], 10)
+            port_recorded = result is not None and result.returncode == 0
+            self.event("recovery_port", recorded=port_recorded)
+            result = self.command(adb + ["-s", self.serial, "reboot", "bootloader"], 30)
+            if result is None or result.returncode:
+                rescue = self.lan_rescue_cmd()
+                if rescue is not None:
+                    rb = self.command(rescue + ["reboot-bootloader"], 15)
+                    if rb is not None and rb.returncode == 0:
+                        used_lan_reboot = True
+                        self.event("lan_reboot_bootloader", reason="adb_reboot_failed")
+                if not used_lan_reboot:
+                    self.reason = "ADB_REBOOT_FAILED"
+                    return False
+        else:
+            # Check if a recovery port was already recorded earlier; remember is best-effort.
+            port_file = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan")) / "work" / "usb-port"
+            port_recorded = port_file.is_file() or (self.root / "usbkick.sh").is_file()
+
         self.previous = None
-        self.event("reboot_dispatched")
+        self.event("reboot_dispatched", via="lan" if used_lan_reboot else "adb")
         if self.wait_ready(self.initial_wait):
             return True
         if self.reason in ("AMBIGUOUS_FASTBOOT", "WRONG_PRODUCT"):

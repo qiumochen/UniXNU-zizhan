@@ -245,6 +245,35 @@ def main() -> None:
             assert tdoc["ok"] is False
             assert tdoc["handoff_consistency"]["ok"] is False
             assert len(tdoc["handoff_consistency"]["mismatches"]) == 1
+
+            # 6. Cold-ARP subnet fallback probe (TCP pre-filter + HTTP /status + cache write)
+            cache_f = root / "work/.zizhan-lan-rescue-ip"
+            if cache_f.exists():
+                cache_f.unlink()
+            fallback_env = dict(
+                env,
+                ZIZHAN_LAN_SUBNET_SCAN="1",
+                ZIZHAN_LAN_FALLBACK_HOSTS="127.0.0.1",
+            )
+            r_fb = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "status",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(tok_file),
+                ],
+                env=fallback_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_fb.returncode == 0, r_fb.stdout + r_fb.stderr
+            fb_doc = json.loads(r_fb.stdout)
+            assert fb_doc["host"] == "127.0.0.1"
+            assert cache_f.is_file() and cache_f.read_text(encoding="utf-8").strip() == "127.0.0.1"
     finally:
         srv.shutdown()
         srv.server_close()

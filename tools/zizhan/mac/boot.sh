@@ -12,10 +12,18 @@ ATTACH="$SCRIPT_DIR/usb-attach.py"
 [ -f "$ATTACH" ] || ATTACH="$S/UniXNU-zizhan/tools/zizhan/mac/usb-attach.py"
 RESCUE="$SCRIPT_DIR/lan-rescue.py"
 if ! python3 "$ATTACH" --enter; then
-  if [ -f "$RESCUE" ] && python3 "$RESCUE" recover-usb; then
-    python3 "$ATTACH" --enter || { echo "NO_FASTBOOT"; exit 2; }
+  # Tiered bounded recovery: if Android LAN rescue (:8090) is reachable, perform AT MOST ONE
+  # clean Android reboot + single retry before failing closed (requiring physical USB-A replug).
+  if [ -f "$RESCUE" ] && python3 "$RESCUE" status >/dev/null 2>&1; then
+    if python3 "$RESCUE" reboot >/dev/null 2>&1; then
+      sleep 25
+      python3 "$ATTACH" --enter || { echo "NO_FASTBOOT (physical rear USB-A replug required)"; exit 2; }
+    else
+      echo "NO_FASTBOOT (LAN reboot failed; physical rear USB-A replug required)"
+      exit 2
+    fi
   else
-    echo "NO_FASTBOOT"
+    echo "NO_FASTBOOT (physical rear USB-A replug required)"
     exit 2
   fi
 fi

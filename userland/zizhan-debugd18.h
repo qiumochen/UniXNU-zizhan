@@ -1106,7 +1106,7 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
         char panel_s[24] = "auto", fmt_s[16] = "jpeg";
         (void)zdbg_query_param(query, "panel", panel_s, sizeof(panel_s));
         (void)zdbg_query_param(query, "format", fmt_s, sizeof(fmt_s));
-        int64_t scale = zdbg_query_i64(query, "scale", 2);
+        int64_t scale = zdbg_query_i64(query, "scale", zdbg_query_i64(query, "stride", 2));
         int64_t qual = zdbg_query_i64(query, "quality", 80);
         uint32_t panel_id = zdbg_parse_panel(panel_s);
         if (panel_id > ZIZHAN_DBG_PANEL_OUTER || (scale != 1 && scale != 2 && scale != 4)) {

@@ -138,11 +138,66 @@ static void test_match_limit_all(void)
     CFRelease(entry);
 }
 
+static void test_du453_persistent_ref_numeric_limit_and_key_tag(void)
+{
+    /* 1. kSecClassKey items with atag (CFDataRef) + labl must not collide on "keys|||" */
+    CFMutableDictionaryRef kA = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const uint8_t tagA[] = { 0xaa, 0x01 };
+    CFDataRef dTagA = CFDataCreate(NULL, tagA, sizeof(tagA));
+    CFDictionarySetValue(kA, CFSTR("class"), CFSTR("keys"));
+    CFDictionarySetValue(kA, CFSTR("atag"), dTagA);
+    CFDictionarySetValue(kA, CFSTR("labl"), CFSTR("ec-sign"));
+    CFStringRef sA = zizhan_kc_item_key(kA);
+    assert(CFStringCompare(sA, CFSTR("keys|aa01|ec-sign|"), 0) == kCFCompareEqualTo);
+
+    /* 2. r_PersistentRef returns CFDataRef that round-trips via v_PersistentRef */
+    CFMutableDictionaryRef qPref = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qPref, CFSTR("r_PersistentRef"), kCFBooleanTrue);
+    CFTypeRef pref = zizhan_kc_format_copy_result(qPref, kA);
+    assert(pref != NULL && CFGetTypeID(pref) == CFDataGetTypeID());
+
+    CFMutableDictionaryRef qLookup = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qLookup, CFSTR("v_PersistentRef"), pref);
+    CFStringRef sDecoded = zizhan_kc_item_key(qLookup);
+    assert(CFStringCompare(sDecoded, sA, 0) == kCFCompareEqualTo);
+
+    /* 3. Numeric m_Limit > 1 wraps in CFArrayRef, m_Limit == 1 stays scalar */
+    int lim5 = 5;
+    CFNumberRef n5 = CFNumberCreate(NULL, kCFNumberIntType, &lim5);
+    CFDictionarySetValue(qPref, CFSTR("m_Limit"), n5);
+    CFTypeRef arrPref = zizhan_kc_format_copy_result(qPref, kA);
+    assert(arrPref != NULL && CFGetTypeID(arrPref) == CFArrayGetTypeID());
+    assert(CFArrayGetCount((CFArrayRef)arrPref) == 1);
+    assert(CFGetTypeID(CFArrayGetValueAtIndex((CFArrayRef)arrPref, 0)) == CFDataGetTypeID());
+
+    int lim1 = 1;
+    CFNumberRef n1 = CFNumberCreate(NULL, kCFNumberIntType, &lim1);
+    CFDictionarySetValue(qPref, CFSTR("m_Limit"), n1);
+    CFTypeRef onePref = zizhan_kc_format_copy_result(qPref, kA);
+    assert(onePref != NULL && CFGetTypeID(onePref) == CFDataGetTypeID());
+
+    CFRelease(onePref);
+    CFRelease(n1);
+    CFRelease(arrPref);
+    CFRelease(n5);
+    CFRelease(sDecoded);
+    CFRelease(qLookup);
+    CFRelease(pref);
+    CFRelease(qPref);
+    CFRelease(sA);
+    CFRelease(dTagA);
+    CFRelease(kA);
+}
+
 int main(void)
 {
     test_item_key();
     test_strip_non_plist_and_serialize();
     test_match_limit_all();
-    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll)\n");
+    test_du453_persistent_ref_numeric_limit_and_key_tag();
+    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef, atag)\n");
     return 0;
 }

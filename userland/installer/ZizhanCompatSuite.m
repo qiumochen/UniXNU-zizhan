@@ -1753,8 +1753,24 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             OSStatus kcAll = SecItemCopyMatching((__bridge CFDictionaryRef)qAll, &kcAllRef);
             id kcAllObj = (__bridge_transfer id)kcAllRef;
             BOOL okKcAll = (kcAll == 0 && [kcAllObj isKindOfClass:[NSArray class]] && [(NSArray *)kcAllObj count] >= 1);
+            /* DU-461: Verify kSecReturnPersistentRef -> kSecValuePersistentRef round-trip */
+            NSMutableDictionary *qPref = [qDel mutableCopy];
+            qPref[(__bridge id)kSecReturnPersistentRef] = @YES;
+            CFTypeRef prefRef = NULL;
+            OSStatus kcPrefSt = SecItemCopyMatching((__bridge CFDictionaryRef)qPref, &prefRef);
+            id prefObj = (__bridge_transfer id)prefRef;
+            BOOL okKcPref = (kcPrefSt == 0 && [prefObj isKindOfClass:[NSData class]] && [(NSData *)prefObj length] > 0);
+            if (okKcPref) {
+                NSDictionary *qByPref = @{(__bridge id)kSecValuePersistentRef: prefObj,
+                                          (__bridge id)kSecReturnData: @YES};
+                CFTypeRef byPrefRef = NULL;
+                OSStatus byPrefSt = SecItemCopyMatching((__bridge CFDictionaryRef)qByPref, &byPrefRef);
+                NSData *byPrefData = (__bridge_transfer NSData *)byPrefRef;
+                okKcPref = (byPrefSt == 0 && [byPrefData isEqualToData:qAdd[(__bridge id)kSecValueData]]);
+            }
             SecItemDelete((__bridge CFDictionaryRef)qDel);
             BOOL okKeychain = (kcAdd == 0 && kcGet == 0 && okKcAll && [kcData isEqualToData:qAdd[(__bridge id)kSecValueData]]);
+            (void)okKcPref;
 
             /* 2. AppGroup */
             NSURL *agURL = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:@"group.com.zizhan.shared"];

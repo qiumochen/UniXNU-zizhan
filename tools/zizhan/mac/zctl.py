@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from datetime import datetime
+import hashlib
 import importlib.util
 import ipaddress
 import json
@@ -630,14 +631,22 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
     shots_dir = wave_dir / "shots"
     shots: list[dict[str, object]] = []
     valid_shots = 0
+    hash_groups: dict[str, list[str]] = {}
+    tiny_shots: list[str] = []
     if shots_dir.is_dir():
         for sp in sorted(shots_dir.glob("*.png")):
-            sz = sp.stat().st_size
-            hdr = sp.read_bytes()[:16] if sz >= 16 else b""
+            raw_sp = sp.read_bytes()
+            sz = len(raw_sp)
+            hdr = raw_sp[:16] if sz >= 16 else b""
             is_img = hdr.startswith(b"\x89PNG\r\n\x1a\n") or hdr.startswith(b"\xff\xd8\xff")
+            sha16 = hashlib.sha256(raw_sp).hexdigest()[:16] if sz > 0 else ""
             if is_img and sz >= 1024:
                 valid_shots += 1
-            shots.append({"name": sp.name, "bytes": sz, "valid_image": is_img})
+                hash_groups.setdefault(sha16, []).append(sp.name)
+                if sz < 8192:
+                    tiny_shots.append(sp.name)
+            shots.append({"name": sp.name, "bytes": sz, "valid_image": is_img, "sha16": sha16})
+    duplicate_shot_groups = [names for names in hash_groups.values() if len(names) > 1]
     klog_doc: dict[str, object] = {}
     probes: dict[str, object] = {"gfxprobe": None, "photos_gpu_slots": [], "camera_videos_saved": 0}
     if klog_p.is_file() and klog_p.stat().st_size > 0:
@@ -661,6 +670,8 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         "warnings": list(klog_doc.get("warnings") or []) if isinstance(klog_doc, dict) else [],
         "shot_count": len(shots),
         "valid_shot_count": valid_shots,
+        "duplicate_shot_groups": duplicate_shot_groups,
+        "tiny_shots": tiny_shots,
         "shots": shots,
     }
 

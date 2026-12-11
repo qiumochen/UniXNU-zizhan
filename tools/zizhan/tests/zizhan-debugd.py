@@ -295,6 +295,14 @@ def main() -> None:
             st_alive = json.loads(run_zctl("status", "--json"))
             assert st_alive["batt_soc_pct"] == 84
 
+            # DU-451: /api/screenshot accepts legacy stride= alias for scale=
+            req_st = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/screenshot?panel=inner&stride=4&format=png",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            with urllib.request.urlopen(req_st, timeout=5) as sresp:
+                assert verify_png_bytes(sresp.read()) == (20, 15)
+
             # 3f. Clean remote reboot shuts down server cleanly
             rb_out = run_zctl("reboot", "android")
             assert "android" in rb_out

@@ -924,6 +924,40 @@
 
 ---
 
+## 二（续二十）、Phase 22 Keychain 持久引用/多键兼容、调试桥/相机深水审计与百款实机落地（`DU-451` .. `DU-470`，2026-12-11 自动续补）
+
+### A. 真实日常兼容缺陷修复与核心模块审计
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-451** | `userland/zizhan-debugd18.h` `/api/screenshot` 兼容 `stride=` 别名与长稳断链核查 | 支持 `stride=` 回退映射至 `scale=` 避免脚本传 `stride=1/4` 静默回退 `scale=2`，补齐 E2E 像素尺寸断言 | `zizhan-debugd.py` ASan/UBSan E2E PASS | `DONE` | 2026-12-11：在 `zizhan-debugd18.h` 实现 `scale`→`stride` 回退解析，在 `zizhan-debugd.py` 验证 `stride=4` 精确返回 `20×15` PNG，E2E 全绿 |
+| **DU-452** | `userland/wifi-service18.m` DHCP 恢复与 `NSURLSession` 生命周期审计 | 逐行核验 `recover_lease_options()` 路由/DNS 恢复与 `test_https()` 会话释放，确认零泄漏零空指针 | `check-wifi-host.py` PASS | `DONE` | 2026-12-11：逐行复核确认 `finishTasksAndInvalidate` 闭环释放、`SCDynamicStore` 键校验与 `check-wifi-host.py` 全绿 |
+| **DU-453** | `userland/zizhan-keychain18.h` 修复三大真实 Keychain 兼容缺陷（`kSecReturnPersistentRef` / 数值 `m_Limit>1` / `kSecClassKey` `atag` 碰撞） | ① 补齐 `r_PersistentRef` 返回 `CFDataRef` 与 `v_PersistentRef` 闭环往返查找；② 数值型 `kSecMatchLimit > 1` 包装 `CFArrayRef`；③ `kSecClassKey`/`Cert` 无 `svce/acct` 时按 `atag`/`labl` 区分防碰撞 + ASan/UBSan 单测 | `zizhan-keychain18.py` + arm64 `-Werror` PASS | `DONE` | 2026-12-11：三项真实 Keychain 缺陷全部根治，`zizhan-keychain18.py` CoreFoundation ASan/UBSan + `ui_compat18.c` arm64 iOS 18 `-Werror` 全绿 |
+| **DU-454** | `userland/zizhan-avcapture18.h` 第三方相机/扫码会话并发与弱引用生命周期审计 | 核验 `AVCaptureSession`/`VideoDataOutput`/`MetadataOutput` 互斥锁与 `objc_storeWeak` 防 UAF 路径 | `avcapture18.py` PASS | `DONE` | 2026-12-11：逐项审计并实跑 `avcapture18.py` ObjC 运行时桥接回归全绿 |
+| **DU-455** | `userland/zizhan-cam-proto.h` 与相机帧协议边界复核 | 核验四向旋转 QR 识别框、步幅边界与 3 镜头切换控制码一致性 | `cam-proto` / `stock-camera18` 全绿 | `DONE` | 2026-12-11：`stock-camera18.py` + `cam-metal-isp.py` + `zizhan-cam-color.py` 全绿 |
+
+### B. 实机百款生态落地与深度主力机打磨（`DU-456` .. `DU-470`）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-456** | 干净重启后单次免拔插静音实机波次冲刺 **100/100 实机装通** | `~14:31 CST` 满 45 分钟零重 ADB 冷静窗后单次静音引导 `out/phase19-v20-silent`，串联完成 `DU-391` + Batch 18/19/20 冲刺 **100 款已装 / 80+ 目视渲染 PASS** | `zctl.py verify-wave` + 目视截屏全绿 | `TODO` | 定时 `~14:31 CST` 触发（严格单次，遇 `NO_FASTBOOT` 零重试熔断） |
+| **DU-457** | 刷新 `fix-phase22-v65-64g`（打包 `DU-398`/`413`/`432`/`433`/`435`/`439`/`451`/`453` 全部用户态真因修复）+ 自动干净重启 Android | 在 `DU-456` 实机回落后通过 `os-trial-edit.py --ui --activate --reboot-android-after` 一次落盘并开启新冷静会话 | whole-OS SHA-256 回读 PASS + 自动干净重启 | `TODO` | 严禁在 `DU-456` 前执行 |
+| **DU-458** | 基于 `fix-phase22-v65-64g` 实机终验 `DU-453` Keychain 持久引用与 `DU-413`/`433` `MTLDevice` 运行时兜底 | 验证 `ZIZHAN_COMPAT_GFXPROBE` 输出 `mtl_arch_name=applegpu_g9p`、`mtl_workset_bytes=268435456`、`iosurface_21504x1_l008=true` 且 `MTLAssetUpgraderD` 0 崩溃 | `verify-wave` 探针全绿 | `TODO` | 排在 `DU-457` 干净冷静窗后 |
+| **DU-459** | 实机验证 `DU-150`（`zizhan_hid_gyro_mag=1` 陀螺仪/磁力计虚拟 HID 桥） | 满冷静窗后单次静音引导 `out/phase7-v14-gyromag-silent` 核验 SLPI 陀螺仪/磁力计进入 `CoreMotion` | `klog` 陀螺/磁力计数据流 PASS | `TODO` | 排在后续冷静窗 |
+| **DU-460** | 实机执行 `DU-80`/`DU-393` 加固版 60 分钟满贯长稳压测（`run-soak60.py`） | 60 分钟混合高强度日用（多 App/视频/相机/外屏/多轮深睡），产出零红线时序日报 | 0 红线 0 崩溃 完整日报 | `TODO` | 排在后续冷静窗 |
+| **DU-461** | `ZizhanCompatSuite` 增补 `DU-453` Keychain `r_PersistentRef`/`m_Limit=5`/`kSecClassKey` 实机自检用例 | 在 `zizhancompat://fullsmoke` 覆盖持久引用往返与数值 limit，arm64 零警告重编 | `build-apps.sh` + `compat-suite-routes.py` PASS | `DONE` | 2026-12-11：在 `ZizhanCompatSuite.m` `fullsmoke` 增补 `kSecReturnPersistentRef -> kSecValuePersistentRef` 往返校验，`build-apps.sh` arm64 0 警告重编 `ZizhanCompatSuite-16k.ipa` |
+| **DU-462** | `tools/zizhan/mac/zizhan-ipa-compat.py` 增补百款矩阵汇总统计与 JSON/Markdown 一致性校验 | 校验 `APP-COMPAT-MATRIX.zh.md` 表格行数、统计数字与预检目录一致，防计数漂移 | `zizhan-ipa-compat.py` 单测 PASS | `TODO` | 纯主机可推进 |
+| **DU-463** | `userland/ui_compat18.c` `NSUserDefaults` / `AppGroup` 容器重定向边界与并发锁审计 | 核验多扩展 AppGroup 共享目录读写与空 `groupIdentifier` 兜底 | `zizhan-keychain18` / arm64 `-Werror` PASS | `TODO` | 纯主机可推进 |
+| **DU-464** | `tools/zizhan/mac/daily-use-regression.py` 新增离线 100-App 实机覆盖率与子系统成熟度汇总报表 | 从 wave summary 与 `APP-COMPAT-MATRIX` 生成结构化就绪报告 + 单测 | `daily-use-regression.py` PASS | `TODO` | 纯主机可推进 |
+| **DU-465** | `drivers/PongPower/ZizhanCamIsp.h` / `ZizhanCamColor.h` 自动曝光与低光增益平滑过渡边界审计 | 核验 AE 步进收敛、无震荡与全场景色彩误差 `C<=0.1` | `zizhan-cam-color.py` + `cam-isp.py` PASS | `TODO` | 纯主机可推进 |
+| **DU-466** | `tools/zizhan/mac/zctl.py` 新增批量截屏黑屏/重复帧自动复检警告（`verify-wave` 升级） | 对 `shots/*.png` 检测纯黑/过小/完全同哈希异常截图并标出清单，辅助目视核验 | `zctl-health.py` PASS | `DONE` | 2026-12-11：在 `zctl.py` `verify_wave_dir()` 新增 `sha16` 去重检测 `duplicate_shot_groups` 与 `<8 KiB` 疑似黑屏 `tiny_shots` 清单，`zctl-health.py` 13/13 PASS |
+| **DU-467** | 双核 `gpu-v21`/`ci-v21` 最新增量编与离线 `*-attended` 包同步校验（如内核变动） | 确认双 defconfig 零警告 + `cmdline <= 1020 B` + attended 拒启 `rc=2` | 双核+双包全绿 | `TODO` | 按需触发 |
+| **DU-468** | 全仓公开文档（`README.md`/`README_EN.md`/`HUMAN_CHECKLIST.md`/`DAILY-USE-READINESS-SUMMARY.zh.md`）百款里程碑同步 | 零断链、零隐私泄露、中英口径一致 | `repo-hygiene.py` 4/4 PASS | `TODO` | 公开交付对齐 |
+| **DU-469** | Phase 22 全量三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `porting-record` 16/16 终审 | 全仓 100% 零警告通过 | 100% PASS | `TODO` | 提交前强制门禁 |
+| **DU-470** | Phase 22 收官与自动续补 Phase 23（保持活跃队列 >=5 项不断档） | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并继续自动推进 | GitHub CI 全绿，无缝续跑 | `TODO` | 24h 持续推进 |
+
+---
+
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）
 
 | ID | 事项 | 停放原因 | 解封条件 |

@@ -575,6 +575,22 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(pr["photos_gpu_slots"], [{"slot": 3, "mib": 256}])
             self.assertEqual(pr["camera_videos_saved"], 1)
 
+    def test_du466_verify_wave_flags_duplicate_and_tiny_shots(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave_du466"
+            sd = wd / "shots"
+            sd.mkdir(parents=True)
+            dup_blob = b"\x89PNG\r\n\x1a\n" + b"\x11" * 2048
+            uniq_blob = b"\x89PNG\r\n\x1a\n" + b"\x22" * 16384
+            (sd / "a.png").write_bytes(dup_blob)
+            (sd / "b.png").write_bytes(dup_blob)
+            (sd / "c.png").write_bytes(uniq_blob)
+            (wd / "klog.txt").write_text("Darwin Kernel Version 24.6.0\n", encoding="utf-8")
+            rep = zctl.verify_wave_dir(wd)
+            self.assertEqual(rep["duplicate_shot_groups"], [["a.png", "b.png"]])
+            self.assertEqual(rep["tiny_shots"], ["a.png", "b.png"])
+
 
 if __name__ == "__main__":
     unittest.main()

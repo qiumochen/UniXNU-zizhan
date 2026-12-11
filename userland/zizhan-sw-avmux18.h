@@ -78,6 +78,48 @@ static inline bool zavmux_accept_audio_chunk(zavmux_state_t *st, uint32_t num_sa
     return true;
 }
 
+/* DU-432: Compute clamped 48 kHz audio samples due for a given video PTS, bounded both
+ * by the per-chunk cap (250 ms) and remaining ZAVMUX_MAX_AUDIO_SAMPLES headroom so the
+ * final frame near the 60 s segment cap never drops its tail LPCM chunk. */
+static inline uint32_t zavmux_samples_due_clamped(const zavmux_state_t *st, uint64_t video_pts_us) {
+    if (!st || !st->active || !st->audio_enabled) {
+        return 0u;
+    }
+    if (st->audio_samples >= ZAVMUX_MAX_AUDIO_SAMPLES) {
+        return 0u;
+    }
+    uint64_t target_samples = ((video_pts_us + 66667ull) * ZAVMUX_AUDIO_SAMPLE_RATE) / 1000000ull;
+    if (target_samples > ZAVMUX_MAX_AUDIO_SAMPLES) {
+        target_samples = ZAVMUX_MAX_AUDIO_SAMPLES;
+    }
+    if (target_samples <= st->audio_samples) {
+        return 0u;
+    }
+    uint64_t delta = target_samples - st->audio_samples;
+    const uint64_t max_chunk = (uint64_t)(ZAVMUX_AUDIO_SAMPLE_RATE / 4u);
+    if (delta > max_chunk) {
+        delta = max_chunk;
+    }
+    const uint64_t rem = ZAVMUX_MAX_AUDIO_SAMPLES - st->audio_samples;
+    if (delta > rem) {
+        delta = rem;
+    }
+    return (uint32_t)delta;
+}
+
+/* DU-432: Roll back a tentatively accepted audio chunk if AVAssetWriterInput
+ * appendSampleBuffer: or CMBlockBuffer creation fails, preventing permanent PTS gaps. */
+static inline void zavmux_rollback_audio_chunk(zavmux_state_t *st, uint32_t num_samples) {
+    if (!st) {
+        return;
+    }
+    if (st->audio_samples >= (uint64_t)num_samples) {
+        st->audio_samples -= (uint64_t)num_samples;
+    } else {
+        st->audio_samples = 0ull;
+    }
+}
+
 static inline uint32_t zavmux_audio_chunk_bytes(uint32_t num_samples) {
     return num_samples * ZAVMUX_AUDIO_CHANNELS * ZAVMUX_AUDIO_BYTES_PER_SAMPLE;
 }

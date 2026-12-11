@@ -1177,13 +1177,15 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
                         g_zscam.rec_avmux.video_frames = g_zscam.rec_frames;
                         g_zscam.rec_avmux.last_video_pts_us = pts_us;
 
-                        /* DU-181: Emit matched silent 48 kHz mono 16-bit LPCM chunk on dry=1 path. */
+                        /* DU-181/DU-432: Emit matched silent 48 kHz mono 16-bit LPCM chunk on dry=1 path,
+                         * clamping to segment tail headroom and rolling back audio_samples on append failure. */
                         if (g_zscam.rec_audio_input && g_zscam.rec_afmt &&
                             ((BOOL(*)(id, SEL))objc_msgSend)(
                                 g_zscam.rec_audio_input, sel_registerName("isReadyForMoreMediaData"))) {
-                            uint32_t nsamp = zscam_rec_audio_samples_due(pts_us, g_zscam.rec_avmux.audio_samples);
+                            uint32_t nsamp = zavmux_samples_due_clamped(&g_zscam.rec_avmux, pts_us);
                             uint64_t apts = 0ull;
                             if (nsamp > 0u && zavmux_accept_audio_chunk(&g_zscam.rec_avmux, nsamp, &apts)) {
+                                bool audio_ok = false;
                                 size_t abytes = (size_t)zavmux_audio_chunk_bytes(nsamp);
                                 void *zbuf = calloc(1u, abytes);
                                 void *abb = NULL;
@@ -1207,8 +1209,8 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
                                         void *asb = NULL;
                                         if (fn_sb_new(kCFAllocatorDefault, abb, g_zscam.rec_afmt,
                                                       (long)nsamp, 1, &ati, 1, &ssz, &asb) == 0 && asb) {
-                                            ((BOOL(*)(id, SEL, void *))objc_msgSend)(
-                                                g_zscam.rec_audio_input, sel_registerName("appendSampleBuffer:"), asb);
+                                            audio_ok = ((BOOL(*)(id, SEL, void *))objc_msgSend)(
+                                                g_zscam.rec_audio_input, sel_registerName("appendSampleBuffer:"), asb) != NO;
                                             CFRelease((CFTypeRef)asb);
                                         }
                                     }
@@ -1216,6 +1218,9 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
                                 }
                                 if (zbuf) {
                                     free(zbuf);
+                                }
+                                if (!audio_ok) {
+                                    zavmux_rollback_audio_chunk(&g_zscam.rec_avmux, nsamp);
                                 }
                             }
                         }

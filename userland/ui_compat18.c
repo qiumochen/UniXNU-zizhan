@@ -1757,6 +1757,7 @@ static void photos_patch_mtl_limits_if_needed(void)
     zizhan_photos_patch_mtl_limits_default(true);
     if (!boot_option("zizhan_mtl_arch_guard=0")) {
         zizhan_mtl_patch_architecture_default(false);
+        zizhan_mtl_patch_workset_default(false);
     }
     if (!boot_option("zizhan_photos_vk_guard=0")) {
         (void)zizhan_photos_patch_vk_mps_guard_default(true);

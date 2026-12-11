@@ -1581,6 +1581,11 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 // creation threw and iconservicesagent aborted while rasterizing symbol glyphs. The GPU has no memory of its own; it shares the system's.
 - (uint64_t)dedicatedMemorySize {return 0;}
 - (uint64_t)sharedMemorySize {return [NSProcessInfo processInfo].physicalMemory;}
+- (uint64_t)recommendedMaxWorkingSetSize {
+    uint64_t quarter = [NSProcessInfo processInfo].physicalMemory / 4ULL;
+    const uint64_t cap = 256ULL * 1024ULL * 1024ULL;
+    return (quarter > 0ULL && quarter < cap) ? quarter : cap;
+}
 - (BOOL)isLowPower {return NO;}
 - (BOOL)isRemovable {return NO;}
 - (BOOL)isHeadless {return NO;}

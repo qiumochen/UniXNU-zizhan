@@ -1961,6 +1961,7 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
             }
             NSString *archName = @"nil";
             BOOL okArch = NO;
+            uint64_t wsBytes = 0ull;
             void *mtlH = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
             if (mtlH) {
                 typedef id (*MtlCreateFn)(void);
@@ -1978,12 +1979,17 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
                         }
                     }
                 }
+                SEL sWs = sel_registerName("recommendedMaxWorkingSetSize");
+                if (dev && [dev respondsToSelector:sWs]) {
+                    wsBytes = ((uint64_t (*)(id, SEL))objc_msgSend)(dev, sWs);
+                }
             }
             NSDictionary *rep = @{
                 @"ok": @(okSurf1D && okArch),
                 @"iosurface_21504x1_l008": @(okSurf1D),
                 @"mtl_arch_ok": @(okArch),
-                @"mtl_arch_name": archName
+                @"mtl_arch_name": archName,
+                @"mtl_workset_bytes": @(wsBytes)
             };
             NSData *jd = [NSJSONSerialization dataWithJSONObject:rep options:0 error:nil];
             NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":false}";

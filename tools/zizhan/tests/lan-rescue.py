@@ -264,6 +264,59 @@ def main() -> None:
             assert cddoc["usb_cooldown"]["recommended_wait_s"] > 1000.0
             assert len(cddoc["usb_cooldown"]["reasons"]) == 2
 
+            # DU-431: Heavy ADB older than 40m (2500s) STILL unsafe if inside the SAME Android boot
+            # (i.e. more recent than last usb-attach OR within --android-uptime), and cleared by reboot marker
+            import time
+            now_s = time.time()
+            pf_f = root / "work/userland-22H374/fix-test.preflight.json"
+            ua_f = root / "logs/usb-attach-test.json"
+            ua_f.write_text(json.dumps({"status": "PASS", "reason": "READY"}), encoding="utf-8")
+            os.utime(ua_f, (now_s - 4200, now_s - 4200))
+            os.utime(pf_f, (now_s - 2500, now_s - 2500))
+            r_same = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--android-uptime", "3700"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_same.returncode == 0, r_same.stdout + r_same.stderr
+            sdoc = json.loads(r_same.stdout)
+            assert sdoc["usb_cooldown"]["same_boot_heavy_adb"] is True, sdoc["usb_cooldown"]
+            assert sdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False, sdoc["usb_cooldown"]
+            assert sdoc["usb_cooldown"]["recommended_action"] == "reboot_android_and_cooldown"
+            assert any("heavy_adb_in_same_android_boot" in x for x in sdoc["usb_cooldown"]["reasons"])
+
+            # Clean Android reboot (uptime 1200s < heavy ADB age 2500s) clears same_boot_heavy_adb
+            r_clean = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--android-uptime", "1200"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_clean.returncode == 0, r_clean.stdout + r_clean.stderr
+            cldoc = json.loads(r_clean.stdout)
+            assert cldoc["usb_cooldown"]["same_boot_heavy_adb"] is False, cldoc["usb_cooldown"]
+            assert cldoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True, cldoc["usb_cooldown"]
+            assert cldoc["usb_cooldown"]["recommended_action"] == "ready"
+
+            # Offline (without --android-uptime): reboot marker newer than heavy ADB also clears same_boot_heavy_adb
+            rb_m = root / "work/.zizhan-last-android-reboot"
+            rb_m.write_text(f"{int(now_s - 2000)}\n", encoding="utf-8")
+            os.utime(rb_m, (now_s - 2000, now_s - 2000))
+            r_mk = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_mk.returncode == 0, r_mk.stdout + r_mk.stderr
+            mkdoc = json.loads(r_mk.stdout)
+            assert mkdoc["usb_cooldown"]["same_boot_heavy_adb"] is False, mkdoc["usb_cooldown"]
+            assert mkdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True, mkdoc["usb_cooldown"]
+
             # Tampered SHA-256 in CURRENT_HANDOFF.md must fail audit-rollback
             (root / "work/CURRENT_HANDOFF.md").write_text(
                 "- Active image: `out/video-8/pong-xnu-initial.img` SHA-256 `deadbeefcafe1234`\n",

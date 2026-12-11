@@ -81,3 +81,13 @@
    - **2026-12-11 12:18 CST 二度零拔插正对照实证（`logs/usb-attach-q2svk2xj.json`，`PASS`）**：
      - 11:31 手机从 `k_jbvo6l` 回落干净 Android 后，严格保持 **44.4 分钟（`uptime_s=2663`）零重负载 ADB、零 fastboot** 的静置冷静窗，于 12:16 首次执行 `usb-attach.py --enter --pre-reset-dwc3`（`lan_pre_reset_dwc3` + `lan_reboot_bootloader` + `2× usbkick`），**全程零物理拔插直接恢复 `READY`**（`fastboot getvar product: zizhan` 0.002 s），成功引导 `out/phase17-v18-silent` 并跑通 `DU-371` 全流程（+15 款纯原生 IPA 达 **81 款实机已装**）后干净回落 Android（`WAIT_ANDROID PASS`）。
      - **至此因果闭环完全成立**：`2t141glz`（56m 冷静 PASS） vs `k_jbvo6l`（2m + 6.5 GiB ADB FAIL） vs `q2svk2xj`（44.4m 零重 ADB 冷静 PASS）三组对照确证：**≥40 分钟静置冷静窗 + 零重负载 ADB + `pre_reset_dwc3_direct`** 可稳定实现后置 USB-A 免物理拔插恢复。
+   - **2026-12-11 13:29 CST 第 4 组关键对照（`usb-attach-1f7qtzut.json`，`NO_FASTBOOT` 熔断）进一步精确定位决定性变量**：
+     - 本次在 `12:46:15 CST` 执行了 `os-trial-edit.py`（5 chunks + 全盘回读），随后未重启 Android 而是在**同一次 Android 启动周期内**（`uptime_s=3743`）静置等待 **42.9 分钟** 后发起 `--pre-reset-dwc3`（`usb-attach-1f7qtzut.json`），经 2 次 `usbkick` 仍返回 `NO_FASTBOOT`（已立即零重试熔断）。
+     - **四组完整对照表（2×2 因子分离）**：
+       - `2t141glz`（`10:26`）：干净重启后 Android 会话（**同次零重 ADB**）+ 58 min 冷静 → **PASS**（1× `usbkick`）
+       - `q2svk2xj`（`12:16`）：干净重启后 Android 会话（**同次零重 ADB**）+ 42 min 冷静 → **PASS**（2× `usbkick`）
+       - `k_jbvo6l`（`11:16`）：同次重负载 ADB（无重启）+ 3 min → **FAIL**（`NO_FASTBOOT`）
+       - `1f7qtzut`（`13:29`）：同次重负载 ADB（无重启）+ 42.9 min → **FAIL**（`NO_FASTBOOT`）
+     - **修正后的精准操作纪律（已固化入 `lan-rescue.py preflight-host` `DU-431`）**：
+       1. 仅等待 ≥40 分钟不足以清除**同一次 Android 会话**内大流量 ADB 留下的 USB-A/DWC3 锁存；必须以一次**干净的 Android 重启**（或 ABL 回落）开启新的无重负载 ADB 会话；
+       2. `os-trial-edit.py` 刷盘后若需在同一天继续实机引导，应立即执行一次 `lan-rescue.py reboot`（写入 `.zizhan-last-android-reboot` 标记），再在新会话内安静等待 ≥40 分钟后走 `--pre-reset-dwc3`，避免在未重启的同会话内白白消耗一次 ABL 回落窗口。

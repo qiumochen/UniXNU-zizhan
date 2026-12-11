@@ -532,6 +532,108 @@ static inline void zizhan_mtl_patch_architecture_default(bool log_stderr)
         sizeof(kMtlArchClasses) / sizeof(kMtlArchClasses[0]),
         log_stderr);
 }
+
+/* DU-433: Runtime fallback for -[_MTLDevice recommendedMaxWorkingSetSize] when
+ * PongMetal's empty -initLimits leaves it 0 (prevents Metal/CoreML/emulator
+ * cache-budget divide-by-zero or unbounded allocations hitting GPU window OOM). */
+typedef uint64_t (*ZizhanMtlWorkSetFn)(id, SEL);
+
+typedef struct {
+    Method method;
+    Class cls;
+    ZizhanMtlWorkSetFn orig_imp;
+} ZizhanMtlWorkSetHookSlot;
+
+static ZizhanMtlWorkSetHookSlot g_zizhan_mtl_ws_hooks[ZIZHAN_MTL_ARCH_MAX_HOOKS];
+static uint32_t g_zizhan_mtl_ws_hook_count;
+static pthread_mutex_t g_zizhan_mtl_ws_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t zizhan_mtl_device_workset_imp(id self, SEL _cmd)
+{
+    ZizhanMtlWorkSetFn orig = NULL;
+    if (self) {
+        Method cur_m = class_getInstanceMethod(object_getClass(self), _cmd);
+        const uint32_t n = __atomic_load_n(&g_zizhan_mtl_ws_hook_count, __ATOMIC_ACQUIRE);
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (g_zizhan_mtl_ws_hooks[i].method == cur_m) {
+                orig = g_zizhan_mtl_ws_hooks[i].orig_imp;
+                break;
+            }
+        }
+        if (!orig) {
+            Class c = object_getClass(self);
+            while (c && !orig) {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    if (g_zizhan_mtl_ws_hooks[i].cls == c) {
+                        orig = g_zizhan_mtl_ws_hooks[i].orig_imp;
+                        break;
+                    }
+                }
+                c = class_getSuperclass(c);
+            }
+        }
+    }
+    uint64_t raw = orig ? orig(self, _cmd) : 0ull;
+    if (raw >= (64ull << 20)) {
+        return raw;
+    }
+    return 256ull << 20;
+}
+
+static inline bool zizhan_mtl_hook_workset_class(Class cls, bool log_stderr)
+{
+    if (!cls) {
+        return false;
+    }
+    SEL sWs = sel_registerName("recommendedMaxWorkingSetSize");
+    Method mWs = class_getInstanceMethod(cls, sWs);
+    if (!mWs) {
+        return false;
+    }
+    bool installed = false;
+    pthread_mutex_lock(&g_zizhan_mtl_ws_lock);
+    const uint32_t n = __atomic_load_n(&g_zizhan_mtl_ws_hook_count, __ATOMIC_RELAXED);
+    bool already = (method_getImplementation(mWs) == (IMP)zizhan_mtl_device_workset_imp);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (g_zizhan_mtl_ws_hooks[i].method == mWs) {
+            already = true;
+            break;
+        }
+    }
+    if (already) {
+        installed = true;
+    } else if (n < ZIZHAN_MTL_ARCH_MAX_HOOKS) {
+        ZizhanMtlWorkSetFn prev = (ZizhanMtlWorkSetFn)method_getImplementation(mWs);
+        g_zizhan_mtl_ws_hooks[n].method = mWs;
+        g_zizhan_mtl_ws_hooks[n].cls = cls;
+        g_zizhan_mtl_ws_hooks[n].orig_imp = prev;
+        __atomic_store_n(&g_zizhan_mtl_ws_hook_count, n + 1u, __ATOMIC_RELEASE);
+        (void)method_setImplementation(mWs, (IMP)zizhan_mtl_device_workset_imp);
+        installed = true;
+        if (log_stderr) {
+            fprintf(stderr, "Pong UI18: MTLDevice workingSet guard installed on %s (slot=%u)\n",
+                class_getName(cls), (unsigned)n);
+        }
+    }
+    pthread_mutex_unlock(&g_zizhan_mtl_ws_lock);
+    return installed;
+}
+
+static inline void zizhan_mtl_patch_workset_default(bool log_stderr)
+{
+    static const char *const kMtlWsClasses[] = {
+        "_MTLDevice",
+        "NativeBridgeMetalDevice",
+        "NBDevice",
+        "NBMTLDevice",
+    };
+    for (size_t i = 0u; i < sizeof(kMtlWsClasses) / sizeof(kMtlWsClasses[0]); ++i) {
+        Class c = objc_lookUpClass(kMtlWsClasses[i]);
+        if (c) {
+            (void)zizhan_mtl_hook_workset_class(c, log_stderr);
+        }
+    }
+}
 #endif /* defined(__APPLE__) */
 
 /* DU-217: Conservative non-zero Metal device capacity floors for 3P Metal/CoreML

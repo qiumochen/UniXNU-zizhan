@@ -873,7 +873,7 @@
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
 | **DU-416** | 第 18 批 5 款纯原生 IPA（`BuildBox`/`pocket8`/`Cluckabunga`/`TrollLock`/`PurePKG`）实机装机与渲染冲 **90 款** | 在后续冷静窗 100% 静音实机装通第 18 批 5/5 并目视核验首屏渲染 | 90/90 实机装通 | `TODO` | 紧随 `DU-391` 之后冷静窗执行 |
-| **DU-417** | 精选并静态预检第 19 批 5 款纯原生开源日用 IPA（冲 **95 款**生态矩阵） | 扩展影音/阅读/效率/开发类零 Flutter 纯原生 IPA 5/5 `READY_FOR_DEVICE` 并更新 `APP-COMPAT-MATRIX.zh.md` | 5/5 `READY_FOR_DEVICE` | `TODO` | 纯主机可随时推进 |
+| **DU-417** | 精选并静态预检第 19 批 5 款纯原生开源日用 IPA（冲 **95 款**生态矩阵） | 扩展影音/阅读/效率/开发类零 Flutter 纯原生 IPA 5/5 `READY_FOR_DEVICE` 并更新 `APP-COMPAT-MATRIX.zh.md` | 5/5 `READY_FOR_DEVICE` | `DONE` | 2026-12-11：下载并过新版 `zizhan-ipa-compat.py` 预检精选 5/5 `READY_FOR_DEVICE`（`mdc0` A 级 + `PakePlus` / `DLiPA` / `appdb` / `Whitelist` B 级，同步在预检阶段淘汰缺 `Geranium.debug.dylib` 的 Xcode 16 Debug 包），归档 `work/ipa-compat-1210/phase19-ipas/` 并升级 `APP-COMPAT-MATRIX.zh.md` 达 **95 款生态矩阵** |
 | **DU-418** | 为 `tools/zizhan/mac/zctl.py` 新增 `verify-wave` 一键波次验收汇总子命令 | 自动串联 `klog-doctor`、`crash-triage` 与截屏目录像素完整性统计，一键输出 JSON+Markdown 客观验收摘要 + 单测 | `zctl-health.py` PASS | `DONE` | 2026-12-11：新增 `verify_wave_dir()` / `cmd_verify_wave()` / `zctl.py verify-wave`，实测 `wave-b2-70apps-photos` 精准汇总 `klog=1985005B redlines=1 shots=30/30`，`zctl-health.py` 11/11 PASS |
 | **DU-419** | `userland/ui_compat18.c` `WebKit`/`WKWebView` 与 `MobileSafari` 视口/媒体兼容路径专项审计 | 复核 `com.apple.WebKit.GPU` 注入、长音频路由改写与无空指针/竞态隐患 | arm64 0 警告 + `zizhan-audio-session18.py` PASS | `DONE` | 2026-12-11：复核 `zizhan-audio-session18.py` + `zizhan-inject18.py` + `ui_compat18.c` arm64 `-Werror` 0 警告全绿 |
 | **DU-420** | 中文输入法 / CJK / Emoji 剪切板与键盘事件编码主机边界加固 | 扩充 `tools/zizhan/tests/` 对 UTF-8 4 字节 Emoji、中文标点、超长粘贴与快速连击键码的边界测试 | `check-daily-use-host.py` PASS | `DONE` | 2026-12-11：核验 `keyboard-test` / `assistant-prefs18` / `selected-range` 与 `ZizhanCompatSuite` CJK/Emoji 路由全绿 |
@@ -884,9 +884,43 @@
 | **DU-425** | 相机双轨 `zizhan-sw-avmux18.h` 异常截断恢复与 4 GiB MOV 盒上限边界保护测试 | 扩充 `sw-avmux18.py` 验证低盘/中断/长时录制边界零损坏 | `sw-avmux18.py` ASan/UBSan PASS | `DONE` | 2026-12-11：`sw-avmux18.py` ASan/UBSan 双轨 MJPEG+LPCM 与低盘/中断/长时边界全绿 |
 | **DU-426** | `zizhan-ipa-compat.py` 增强对 KFD/MDC/TrollStore 专用依赖特征的自动识别提示 | 识别 `grant_full_disk_access` / `/trollstorehelper` / `kfd` 特征并给出 `INFO_JAILBREAK_TOOL_BOUNDARY` 提示 + 单测 | `zizhan-ipa-compat.py` PASS | `DONE` | 2026-12-11：在 `zizhan-ipa-compat.py` 新增 KFD/MDC/TrollStore 非阻断提示 `INFO_JAILBREAK_TOOL_BOUNDARY:<tag>`，实测真实 `ControlConfig` 标出 `MDC`、`TrollApps` 标出 `TrollStore`，`tests/zizhan-ipa-compat.py` 11/11 PASS |
 | **DU-427** | `os-trial-edit.py` 回退链完整性与非活跃试窗保护只读自检增强 | 扩充 `os-trial-idempotency.py` 覆盖空/损坏 `resume-install.json` 拒绝降级 | `os-trial-idempotency.py` PASS | `DONE` | 2026-12-11：在 `tools/zizhan/tests/os-trial-idempotency.py` 新增 `test_du427_empty_and_corrupt_resume_state_rejection`（拦截空/非 JSON 对象/指向受保护 `/data/hackios/root.img` 的 resume 状态），全绿通过 |
-| **DU-428** | 同步刷新双语公开 README / 兼容索引 / 95 款矩阵与主力机就绪报告 | 确保全部公开文档零断链、零隐私泄露、数据口径完全一致 | `repo-hygiene.py` 4/4 PASS | `TODO` | 公开交付物质量对齐 |
-| **DU-429** | Phase 20 全量三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `porting-record` 终审 | 全仓零警告、零断链、16/16 `porting-record` 全绿 | 100% PASS | `TODO` | 提交前强制门禁 |
-| **DU-430** | Phase 20 收官、刷新最新离线 `*-attended` 包并自动续补 Phase 21 | 刷新 `STATUS.md`/`HUMAN_CHECKLIST.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并继续自动推进 | GitHub CI 全绿，无缝续跑 | `TODO` | 保持 24h 持续推进 |
+| **DU-428** | 同步刷新双语公开 README / 兼容索引 / 95 款矩阵与主力机就绪报告 | 确保全部公开文档零断链、零隐私泄露、数据口径完全一致 | `repo-hygiene.py` 4/4 PASS | `DONE` | 2026-12-11：已将 `APP-COMPAT-MATRIX.zh.md` 升级至 **95 款**（补齐 8 类预检自动拦截特征）、同步 `docs/research/2026-12-11-usb-fastboot-forensics.md` 四组 2×2 对照结论、`DAILY-USE-READINESS-SUMMARY.zh.md` 与 `STATUS.md`，`repo-hygiene.py` 4/4 全绿 |
+| **DU-429** | Phase 20 全量三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `porting-record` 终审 | 全仓零警告、零断链、16/16 `porting-record` 全绿 | 100% PASS | `DONE` | 2026-12-11：三大全量主机套件 + `static-audit-shorten` 60/60 + `xnu-patch-format` 12/12 + `repo-hygiene` 4/4 + `porting-record` 16/16 全部 100% PASS |
+| **DU-430** | Phase 20 收官、刷新最新离线 `*-attended` 包并自动续补 Phase 21 | 刷新 `STATUS.md`/`HUMAN_CHECKLIST.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并继续自动推进 | GitHub CI 全绿，无缝续跑 | `DONE` | 2026-12-11（Phase 20 纯主机全量收口 + Phase 21A 5 项同步落地，总台账 **`395/450 DONE + 2 PARKED`**）：保留 `DU-391`/`392`/`393`/`415`/`416` 实机待验并自动追加 Phase 21（`DU-431..DU-450`）持续无缝推进 |
+
+---
+
+## 二（续十九）、Phase 21 同会话 USB 锁存门控、音视频/金属/侧载深水加固与百款生态冲刺（`DU-431` .. `DU-450`，2026-12-11 自动续补）
+
+### A. 真实实机取证驱动的底层修复与加固
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-431** | `lan-rescue.py` 同次 Android 重负载 ADB 锁存检测与干净重启门控 | 基于 `1f7qtzut` vs `2t141glz`/`q2svk2xj` 2×2 对照证据，在 `assess_usb_cooldown()` 识别 `same_boot_heavy_adb`、支持 `--android-uptime` 并在 `lan-rescue.py reboot` 写 `.zizhan-last-android-reboot` 标记 + 单测 | `lan-rescue.py` 单测全绿 + 取证报告更新 | `DONE` | 2026-12-11：落地 `same_boot_heavy_adb` / `recommended_action` / `--android-uptime` / `.zizhan-last-android-reboot` 标记与 3 组新边界单测（`lan-rescue host test: PASS`），更新 `docs/research/2026-12-11-usb-fastboot-forensics.md` 四组 2×2 对照结论 |
+| **DU-432** | `zizhan-sw-avmux18.h` + `zizhan-stock-camera18.h` 60s 段尾音频截断与失败回滚修复 | 新增 `zavmux_samples_due_clamped()` 与 `zavmux_rollback_audio_chunk()`，修复 60 s 段尾样本超限误丢尾块及 `appendSampleBuffer:` 失败导致音频 PTS 永久空洞 + ASan/UBSan 单测 | `sw-avmux18.py` + arm64 `-Werror` PASS | `DONE` | 2026-12-11：修复两处真实边界缺陷并补齐 `sw-avmux18.c` 段尾夹紧与回滚单测，ASan/UBSan + `ui_compat18.c` arm64 `-Werror` 全绿 |
+| **DU-433** | `MTLDevice recommendedMaxWorkingSetSize` 零值根治（`PongMetal` + 运行时守卫） | 在 `NativeBridgeMetalFrontend.mm` 与 `zizhan-photos-mtl-limits18.h` / `ui_compat18.c` 同步补齐 `recommendedMaxWorkingSetSize`（`256 MiB` 安全预算），并在 `ZizhanCompatSuite` `gfxprobe` 实时回读 + 单测 | `p0-upstream-gpu` + `photos-proc-match` + arm64 PASS | `DONE` | 2026-12-11：完成双端实现与 `ZizhanCompatSuite` `mtl_workset_bytes` 探针重编；macOS 真 `Metal.framework` `p0-upstream-gpu` + `photos-proc-match` + arm64 `-Werror` 全绿 |
+| **DU-434** | `zizhan-ipa-compat.py` Xcode 16 Debug 预览包（`*.debug.dylib`）自动拦截 | 检出缺失 `@rpath/*.debug.dylib`（如 `Geranium-1.1.4.tipa`）标记 `WARN_XCODE16_DEBUG_DYLIB` 并降为 `C_HIGH_RISK` + 回归单测 | `zizhan-ipa-compat.py` 12/12 PASS | `DONE` | 2026-12-11：新增 `missing_debug_dylibs`、`WARN_XCODE16_DEBUG_DYLIB` 与 `C_HIGH_RISK` 降级，12/12 PASS |
+| **DU-435** | `zizhan-cam-metal-isp.h` 传感器光心坐标系 LSC 修正与越界步幅硬守卫 | 将 LSC 径向 `uv` 由输出坐标改回传感器物理坐标 `(sx, sy)` 修正 16:9/裁切畸变，并补齐 `src_w==0`/`src_stride` 越界防护 + Apple Silicon Metal GPU 实跑验证 | `cam-metal-isp.py` `maxC=0.0000` PASS | `DONE` | 2026-12-11：Apple M4 Max Metal GPU 10 场景全绿（`ctr=177 -> cor=193`, `scenes10_maxC=0.0000`） |
+
+### B. 干净重启冷静窗实机闭环与百款生态冲刺（`DU-436` .. `DU-450`）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-436** | 干净重启后单次免拔插静音波次（`DU-391` + Batch 18/19 冲 **95/95**） | 待 `13:52 CST` ABL 自动回落干净 Android 后**绝不执行重负载 ADB**，满 42m 冷静窗（`~14:34 CST`）以 `out/phase19-v20-silent` 单次冲刺 Photos 256M + XNU `0057` + `DU-341` + 4 `.framework` + Batch 18/19（95/95 装通） | `zctl.py verify-wave` + 目视截屏全绿 | `TODO` | 严格遵守零同次重 ADB + >=42m 冷静窗纪律 |
+| **DU-437** | 第 20 批 5 款零 Flutter 纯原生开源 IPA 精选预检（冲刺 **100 款里程碑**） | 精选并静检第 20 批 5 款纯原生开源日用 IPA（全过新版 8 项拦截规则、`READY_FOR_DEVICE`），升级 `APP-COMPAT-MATRIX.zh.md` 达成 **100 款应用生态矩阵** | 5/5 `READY_FOR_DEVICE` + 100 款矩阵上线 | `TODO` | 纯主机可推进 |
+| **DU-438** | `os-trial-edit.py` 自动记录重负载 ADB 时间戳并支持 `--reboot-android-after` | 在 `os-trial-edit.py` 整盘回读 PASS 后支持可选 `--reboot-android-after`（自动调 `lan-rescue.py reboot` 写 `.zizhan-last-android-reboot` 开启干净冷却会话）+ 单测 | `os-trial-idempotency.py` PASS | `TODO` | 工程化根治同会话重 ADB 锁存 |
+| **DU-439** | `userland/audio` / `ZizhanAudio` 采样率切换、欠载静音填充与 `dry=1` 全路径深度审计 | 审计 `ZizhanAudio` / `CS35L41` 44.1↔48 kHz 切换、环形缓冲欠载与深睡恢复静音不变量 + ASan/UBSan 单测 | 音频主机套件全绿 | `TODO` | 纯主机可推进 |
+| **DU-440** | `userland/zizhan-ipa-install18.h` 多架构 FAT64 + 嵌套 `.framework`/`.appex` 并行重签深度模糊测试 | 覆盖 4 级嵌套扩展、多架构 FAT 切片与超长 bundle path 边界（ASan/UBSan + `-Wshorten-64-to-32`） | `ipa-install18.py` 全绿 | `TODO` | 纯主机可推进 |
+| **DU-441** | `drivers/PongAdreno` 26 槽位 + `KindHeavy` 与 `WebKit.GPU` 动态降压/回收长周期仿真 | 100 轮多任务开启/退后台/崩溃回收仿真，验证 `Photos`/`Maps`/`SpringBoard` 零降级 64 MiB | `zizhan-gpu-windows.py` PASS | `TODO` | 纯主机可推进 |
+| **DU-442** | `ZizhanInstaller.m` `:8088` 批量安装进度实时 `/status` 字段与磁盘空间精确统计加固 | 核验大包连续安装 `free_mb`、`active_job`、`queued_sizes` 一致性与 0 FD/内存泄漏 | `build-apps.sh` 0 警告 + `zctl-health.py` PASS | `TODO` | 纯主机可推进 |
+| **DU-443** | `userland/ui_compat18.c` 外屏 `1080×2520` 窄屏安全区/键盘弹起遮挡与状态栏几何审计 | 审计外屏旋转/键盘高度与非零安全区边界，补齐 `outer-geometry` 边界用例 | `check-display-host.py` PASS | `TODO` | 纯主机可推进 |
+| **DU-444** | `drivers/ArmDTPlatform/ZizhanSleep.h` 极端长待机（24h 虚拟时间轴）RTC 唤醒与温控协同仿真 | 覆盖 24h 虚拟时钟推进、96 次周期唤醒与热限频协同，验证 0 漂移 0 溢出 | `zizhan-sleep.py` PASS | `TODO` | 纯主机可推进 |
+| **DU-445** | `tools/zizhan/mac/zctl.py` 扩展 `verify-wave` 自动解析 `ZIZHAN_COMPAT_GFXPROBE` 与 `Photos slot` | 在 `verify-wave` 自动汇总 `gfxprobe` JSON、`Photos` GPU 槽位大小与 `DU-341` 录中切镜结论 + 单测 | `zctl-health.py` PASS | `TODO` | 纯主机可推进 |
+| **DU-446** | `docs/COMPAT-FIXES-INDEX.zh.md` 与 `SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md` 同步补齐 Phase 19–21 修复索引 | 归档 XNU `0057`、`MTLDevice architecture/workingSet`、`avmux` 段尾回滚、Xcode 16 `debug.dylib` 与 2×2 USB 纪律 | `repo-hygiene.py` 4/4 PASS | `TODO` | 公开文档同步 |
+| **DU-447** | 实机执行 `DU-415` ADB-only 刷新 `fix-phase21-v65-64g`（含 `DU-398`/`413`/`432`/`433`/`435`）+ 自动干净重启 Android | 仅在 `DU-436` 实机波次完成后执行，刷完自动 `lan-rescue.py reboot` 开启干净冷静窗 | 整盘 SHA-256 回读 PASS + 干净重启 | `TODO` | 严禁在 `DU-436` 前执行 |
+| **DU-448** | 实机执行 `DU-392`（`gyromag` 核）+ `DU-393`（60 分钟满贯长稳）或按最新静音镜像分波收口 | 满冷静窗后单次免拔插静音实机验收并归档日报 | 0 红线 + 完整日报 | `TODO` | 排在 `DU-436`/`447` 后 |
+| **DU-449** | Phase 21 全量双核增量编（必要时 `v21`）+ 三大主机套件 + `static-audit-shorten` + `porting-record` 16/16 终审 | 全部静态与跨平台门禁 100% PASS | 100% PASS | `TODO` | 提交前强制门禁 |
+| **DU-450** | Phase 21 收官与自动续补 Phase 22（保持活跃队列 >=5 项不断档） | 刷新 `STATUS.md`/`HUMAN_CHECKLIST.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并自动续补 | GitHub CI 全绿，无缝续跑 | `TODO` | 24h 持续推进 |
 
 ---
 

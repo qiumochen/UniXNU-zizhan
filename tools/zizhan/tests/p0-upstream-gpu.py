@@ -93,6 +93,7 @@ def check_u02_m2v_and_frontend_portable() -> None:
     assert "leaveScheduling" in frontend_mm
     assert "- (id)architecture {" in frontend_mm
     assert "0x1000013, 0x51" in frontend_mm
+    assert "- (uint64_t)recommendedMaxWorkingSetSize {" in frontend_mm
 
     c_src = r"""
 #include <assert.h>

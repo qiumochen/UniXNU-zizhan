@@ -855,6 +855,34 @@ class IpaCompatHostTests(unittest.TestCase):
             self.assertIn("INFO_JAILBREAK_TOOL_BOUNDARY:MDC", item["warnings"])
             self.assertIn("INFO_JAILBREAK_TOOL_BOUNDARY:TrollStore", item["warnings"])
 
+    def test_du434_xcode16_missing_debug_dylib_high_risk(self) -> None:
+        """DU-434: Missing @rpath/<App>.debug.dylib (Xcode 16 ENABLE_DEBUG_DYLIB=YES) must grade C_HIGH_RISK."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du434-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            dbg_bin = build_macho_arm64(
+                cd_ident="com.example.dbgapp",
+                dylibs=["@rpath/DbgApp.debug.dylib"],
+            )
+            write_synthetic_ipa(
+                ipa_dir / "dbg_app.ipa",
+                app_name="DbgApp",
+                bundle_id="com.example.dbgapp",
+                main_bin=dbg_bin,
+            )
+            out_json = work_dir / "du434.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertEqual(item["compat_grade"], "C_HIGH_RISK")
+            self.assertIn("DbgApp.debug.dylib", item["missing_debug_dylibs"])
+            self.assertIn("WARN_XCODE16_DEBUG_DYLIB:DbgApp.debug.dylib", item["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

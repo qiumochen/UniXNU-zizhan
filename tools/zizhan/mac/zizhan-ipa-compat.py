@@ -502,7 +502,7 @@ def _discover_expected_bundle_ids(
 def _compute_compat_grade(item: dict[str, Any]) -> str:
     if item.get("static_status") != "READY_FOR_DEVICE":
         return "F_REJECTED"
-    if item.get("flutter_impeller") or item.get("unweakened_injected_dylibs"):
+    if item.get("flutter_impeller") or item.get("unweakened_injected_dylibs") or item.get("missing_debug_dylibs"):
         return "C_HIGH_RISK"
     if item.get("warnings"):
         return "B_READY_WITH_WARNINGS"
@@ -821,7 +821,8 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                 fw_m = re.search(r"/([^/]+)\.framework/", dp)
                 short = fw_m.group(1) if fw_m else Path(dp).name
                 fw_set.add(short)
-                # DU-274: Flag non-weak @rpath/*.dylib missing from Payload/*.app/Frameworks/ (e.g. SameBoy libswiftCoreMedia)
+                # DU-274/DU-434: Flag non-weak @rpath/*.dylib missing from Payload/*.app/Frameworks/
+                # (e.g. SameBoy libswiftCoreMedia, or Xcode 16 ENABLE_DEBUG_DYLIB=YES *.debug.dylib).
                 if idx == 0 and not is_weak and dp.startswith("@rpath/") and dp_low.endswith(".dylib"):
                     rname = Path(dp).name
                     if rname not in bundled_rpath_names and rname not in missing_rpath:
@@ -829,6 +830,10 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                         w_rp = f"WARN_MISSING_RPATH_DYLIB:{rname}"
                         if w_rp not in warnings:
                             warnings.append(w_rp)
+                        if rname.lower().endswith(".debug.dylib"):
+                            w_dbg = f"WARN_XCODE16_DEBUG_DYLIB:{rname}"
+                            if w_dbg not in warnings:
+                                warnings.append(w_dbg)
                 if short in ("Metal", "MetalKit", "SceneKit"):
                     engines.add("Metal")
                 elif short == "UnityFramework":
@@ -887,6 +892,7 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         base["unexpanded_macros"] = unexpanded_macros
         base["frameworks"] = sorted(fw_set)
         base["missing_rpath_dylibs"] = sorted(missing_rpath)
+        base["missing_debug_dylibs"] = sorted(n for n in missing_rpath if n.lower().endswith(".debug.dylib"))
         base["engine_tags"] = sorted(engines)
         base["warnings"] = warnings
 

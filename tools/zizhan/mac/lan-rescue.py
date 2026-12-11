@@ -410,35 +410,68 @@ def audit_rollback(
     return report
 
 
-def assess_usb_cooldown(src_root: Path, now_ts: float | None = None, min_cooldown_s: float = 1800.0) -> dict[str, Any]:
-    """DU-364/DU-365: Read-only USB-A fastboot cooldown advisor based on recent heavy ADB OS-trial
-    readbacks and usb-attach logs (2t141glz PASS after 56m vs 6x3i9xh4/k_jbvo6l FAIL after 2-9m)."""
+def assess_usb_cooldown(
+    src_root: Path,
+    now_ts: float | None = None,
+    min_cooldown_s: float = 1800.0,
+    android_uptime_s: float | None = None,
+) -> dict[str, Any]:
+    """DU-364/DU-365/DU-431: Read-only USB-A fastboot cooldown advisor based on recent heavy ADB OS-trial
+    readbacks, clean Android reboot markers, and usb-attach logs.
+    Controlled 4-run forensics (2t141glz/q2svk2xj PASS vs k_jbvo6l/1f7qtzut FAIL) showed heavy ADB
+    in the SAME Android boot (without an intervening reboot or ABL return) latches USB-A fastboot even
+    after >40m wait; clean post-reboot sessions with >=40m quiet cooldown passed 2/2."""
     now = time.time() if now_ts is None else float(now_ts)
     last_adb_path = None
     last_adb_age_s: float | None = None
+    last_adb_mtime: float | None = None
     u_dir = src_root / "work" / "userland-22H374"
     if u_dir.is_dir():
         cands = list(u_dir.glob("*.preflight.json"))
         if cands:
             newest = max(cands, key=lambda p: p.stat().st_mtime)
             last_adb_path = newest.name
-            last_adb_age_s = max(0.0, round(now - newest.stat().st_mtime, 1))
+            last_adb_mtime = newest.stat().st_mtime
+            last_adb_age_s = max(0.0, round(now - last_adb_mtime, 1))
 
     last_usb_status = None
     last_usb_reason = None
     last_usb_age_s: float | None = None
+    last_usb_mtime: float | None = None
     logs_dir = src_root / "logs"
     if logs_dir.is_dir():
         u_logs = list(logs_dir.glob("usb-attach-*.json"))
         if u_logs:
             newest_u = max(u_logs, key=lambda p: p.stat().st_mtime)
-            last_usb_age_s = max(0.0, round(now - newest_u.stat().st_mtime, 1))
+            last_usb_mtime = newest_u.stat().st_mtime
+            last_usb_age_s = max(0.0, round(now - last_usb_mtime, 1))
             try:
                 ud = json.loads(newest_u.read_text(encoding="utf-8", errors="replace"))
                 last_usb_status = ud.get("status")
                 last_usb_reason = ud.get("reason")
             except (OSError, json.JSONDecodeError):
                 pass
+
+    last_clean_reboot_mtime: float | None = None
+    reboot_marker = src_root / "work" / ".zizhan-last-android-reboot"
+    if reboot_marker.is_file():
+        try:
+            last_clean_reboot_mtime = reboot_marker.stat().st_mtime
+        except OSError:
+            pass
+
+    same_boot_heavy_adb = False
+    if last_adb_mtime is not None:
+        if android_uptime_s is not None and android_uptime_s > 0:
+            android_boot_epoch = now - float(android_uptime_s)
+            if last_adb_mtime >= android_boot_epoch:
+                same_boot_heavy_adb = True
+        else:
+            latest_cycle_boundary = max(
+                t for t in (last_usb_mtime, last_clean_reboot_mtime) if t is not None
+            ) if (last_usb_mtime is not None or last_clean_reboot_mtime is not None) else None
+            if latest_cycle_boundary is not None and (last_adb_mtime - latest_cycle_boundary) > 1.0:
+                same_boot_heavy_adb = True
 
     wait_s = 0.0
     reasons: list[str] = []
@@ -452,10 +485,15 @@ def assess_usb_cooldown(src_root: Path, now_ts: float | None = None, min_cooldow
             rem = round(abl_window_s - last_usb_age_s, 1)
             wait_s = max(wait_s, rem)
             reasons.append(f"recent_no_fastboot_abl_return({last_usb_age_s}s<{int(abl_window_s)}s)")
+    if same_boot_heavy_adb:
+        reasons.append("heavy_adb_in_same_android_boot(reboot_android_then_cooldown)")
 
+    safe = (wait_s <= 0.0) and (not same_boot_heavy_adb)
     return {
-        "safe_for_fastboot_without_replug": wait_s <= 0.0,
+        "safe_for_fastboot_without_replug": safe,
         "recommended_wait_s": wait_s,
+        "recommended_action": "reboot_android_and_cooldown" if same_boot_heavy_adb else ("wait" if wait_s > 0.0 else "ready"),
+        "same_boot_heavy_adb": same_boot_heavy_adb,
         "min_heavy_adb_cooldown_s": min_cooldown_s,
         "last_heavy_adb_file": last_adb_path,
         "last_heavy_adb_age_s": last_adb_age_s,
@@ -466,8 +504,8 @@ def assess_usb_cooldown(src_root: Path, now_ts: float | None = None, min_cooldow
     }
 
 
-def preflight_host(src_root: Path, min_free_gib: float = 10.0) -> dict[str, Any]:
-    """DU-287/DU-364: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, USB cooldown)."""
+def preflight_host(src_root: Path, min_free_gib: float = 10.0, android_uptime_s: float | None = None) -> dict[str, Any]:
+    """DU-287/DU-364/DU-431: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, USB cooldown)."""
     import shutil
 
     diag = offline_diagnose(src_root)
@@ -489,7 +527,7 @@ def preflight_host(src_root: Path, min_free_gib: float = 10.0) -> dict[str, Any]
         "tools": tools_found,
         "host_anchors": diag["host_anchors"],
         "handoff_consistency": diag["handoff_consistency"],
-        "usb_cooldown": assess_usb_cooldown(src_root),
+        "usb_cooldown": assess_usb_cooldown(src_root, android_uptime_s=android_uptime_s),
     }
 
 
@@ -503,11 +541,12 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--token-file", type=Path, default=default_token_file())
     ap.add_argument("--check-device", action="store_true", help="Also verify Android dual roots + LAN rescue daemon")
+    ap.add_argument("--android-uptime", type=float, default=None, help="Optional Android uptime_s for same-boot heavy-ADB detection")
     args = ap.parse_args()
 
     if args.action == "preflight-host":
         src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
-        rep = preflight_host(src_root)
+        rep = preflight_host(src_root, android_uptime_s=args.android_uptime)
         print(json.dumps(rep, ensure_ascii=False))
         return 0 if rep["ok"] else 1
 
@@ -547,6 +586,14 @@ def main() -> int:
 
     if args.action in ("usb-reset", "adb-tcp", "reboot", "reboot-bootloader"):
         code, body = http_call(host, args.port, token, "POST", f"/{args.action}", timeout=5.0)
+        if args.action == "reboot" and code == 200 and body.get("ok"):
+            try:
+                src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+                m = src_root / "work" / ".zizhan-last-android-reboot"
+                m.parent.mkdir(parents=True, exist_ok=True)
+                m.write_text(f"{int(time.time())}\n", encoding="utf-8")
+            except OSError:
+                pass
         print(json.dumps({"host": host, "http": code, "response": body}, ensure_ascii=False))
         return 0 if code == 200 and body.get("ok") else 1
 

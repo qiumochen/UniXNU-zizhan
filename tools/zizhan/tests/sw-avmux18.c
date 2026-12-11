@@ -108,6 +108,26 @@ int main(void) {
         }
     }
 
+    /* DU-432: Tail headroom clamping at 60 s segment boundary + rollback on failed append. */
+    {
+        zavmux_state_t s;
+        zavmux_init(&s, 1000ull, true);
+        s.audio_samples = ZAVMUX_MAX_AUDIO_SAMPLES - 512ull;
+        uint32_t due = zavmux_samples_due_clamped(&s, 59950000ull);
+        assert(due == 512u);
+        uint64_t apts = 0ull;
+        assert(zavmux_accept_audio_chunk(&s, due, &apts));
+        assert(apts == ZAVMUX_MAX_AUDIO_SAMPLES - 512ull);
+        assert(s.audio_samples == ZAVMUX_MAX_AUDIO_SAMPLES);
+        assert(zavmux_samples_due_clamped(&s, 60000000ull) == 0u);
+        /* Rollback restores exact prior sample counter with no PTS gap */
+        zavmux_rollback_audio_chunk(&s, due);
+        assert(s.audio_samples == ZAVMUX_MAX_AUDIO_SAMPLES - 512ull);
+        /* Over-large rollback clamps cleanly to 0 */
+        zavmux_rollback_audio_chunk(&s, 9999999u);
+        assert(s.audio_samples == 0ull);
+    }
+
     printf("PASS sw-avmux18: 30 video frames + 100 LPCM chunks + 8 tkhd + 30m segmented mux (drift=%lld ms)\n",
            (long long)drift);
     return 0;

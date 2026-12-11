@@ -4941,14 +4941,34 @@ static id zizhan_app_group_url(id self, SEL _cmd, id groupId) {
     }
     (void)mkdir("/private/var/mobile/Containers/Shared", 0755);
     (void)mkdir("/private/var/mobile/Containers/Shared/AppGroup", 0755);
-    char full[320];
+    char full[384];
     snprintf(full, sizeof(full), "/private/var/mobile/Containers/Shared/AppGroup/%s", safe);
     (void)mkdir(full, 0770);
     struct stat st;
-    if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return nil;
+    if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode) || access(full, W_OK) != 0) {
+        /* DU-463: Fallback inside app's writable sandbox container if Shared/AppGroup is not writable */
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) {
+            return nil;
+        }
+        char base[320];
+        snprintf(base, sizeof(base), "%s/Library", home);
+        (void)mkdir(base, 0755);
+        snprintf(base, sizeof(base), "%s/Library/AppGroups", home);
+        (void)mkdir(base, 0755);
+        snprintf(full, sizeof(full), "%s/Library/AppGroups/%s", home, safe);
+        (void)mkdir(full, 0770);
+        if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            return nil;
+        }
     }
     (void)chmod(full, 0770);
+    /* Ensure standard Apple AppGroup subdirectories exist for NSUserDefaults(suiteName:) / CoreData */
+    char sub[448];
+    snprintf(sub, sizeof(sub), "%s/Library", full);
+    (void)mkdir(sub, 0770);
+    snprintf(sub, sizeof(sub), "%s/Library/Preferences", full);
+    (void)mkdir(sub, 0770);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)full, (CFIndex)strlen(full), true);
     return url ? ((id(*)(id, SEL))objc_msgSend)((id)url, sel_registerName("autorelease")) : nil;
 }

@@ -94,6 +94,19 @@ class TestRepoHygiene(unittest.TestCase):
                 errors.append(f"{rel}: {r.stderr.strip()}")
         self.assertEqual(errors, [], f"Shell syntax errors found: {errors[:5]}")
 
+    def test_du462_app_compat_matrix_row_numbering_consistency(self) -> None:
+        """DU-462: Verify docs/APP-COMPAT-MATRIX.zh.md numbered rows are contiguous 1..N and match header total."""
+        mp = REPO / "docs/APP-COMPAT-MATRIX.zh.md"
+        if not mp.is_file():
+            return
+        txt = mp.read_text(encoding="utf-8")
+        nums = [int(m.group(1)) for m in re.finditer(r"^\|\s*(\d+)\s*\|\s*\*\*", txt, re.M)]
+        self.assertGreaterEqual(len(nums), 90)
+        self.assertEqual(nums, list(range(1, len(nums) + 1)), "Non-contiguous or duplicate app row numbers")
+        hm = re.search(r"## 二、(\d+) 款应用兼容总表", txt)
+        self.assertIsNotNone(hm, "Missing section II total count header")
+        self.assertEqual(int(hm.group(1)), len(nums))
+
 
 if __name__ == "__main__":
     unittest.main()

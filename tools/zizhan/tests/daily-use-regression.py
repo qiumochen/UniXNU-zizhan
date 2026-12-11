@@ -343,6 +343,45 @@ class DailyUseRegressionTests(unittest.TestCase):
         self.assertTrue(s2["thermal_alert"])
         self.assertEqual(s2["verdict"], "WARN")
 
+    def test_du635_soak_image_bootargs_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = root / "phase33-v23-silent"
+            stage = sil / "stage/EFI/UniXNU"
+            stage.mkdir(parents=True)
+            simg = sil / "pong-xnu-initial.img"
+            simg.write_bytes(b"img")
+            (stage / "kernel.macho.adt").write_bytes(b"\x00" * 640000)
+
+            # Missing zizhan_debugd=1 and zizhan_sleep=1 must be rejected in soak60/waves modes
+            (stage / "unixnu.toml").write_text('args = "serial=3"\n', encoding="utf-8")
+            (root / "phase33-v23-silent.chosen-bootargs.txt").write_text(
+                "zizhan_pulse_dry=1 zizhan_haptics_dry=1\n", encoding="utf-8"
+            )
+            ok_bad, msg_bad = mod.check_soak_image_bootargs(simg)
+            self.assertFalse(ok_bad)
+            self.assertIn("zizhan_debugd=1", msg_bad)
+            self.assertIn("zizhan_sleep=1", msg_bad)
+
+            cli_bad = subprocess.run(
+                [sys.executable, str(SCRIPT), "--mode", "soak60", "--image", str(simg), "--dry-run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(cli_bad.returncode, 2)
+            self.assertIn("zizhan_debugd=1", cli_bad.stderr)
+
+            # Full canonical silent flags (including NUL-terminated chosen-bootargs.txt) pass soak60 and waves
+            (root / "phase33-v23-silent.chosen-bootargs.txt").write_bytes(
+                b"zizhan_debugd=1 zizhan_sleep=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1\x00"
+            )
+            ok_good, msg_good = mod.check_soak_image_bootargs(simg, require_metadata=True)
+            self.assertTrue(ok_good, msg_good)
+            cli_ok = subprocess.run(
+                [sys.executable, str(SCRIPT), "--mode", "soak60", "--image", str(simg), "--dry-run", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(cli_ok.stdout)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

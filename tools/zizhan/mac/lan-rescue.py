@@ -556,8 +556,9 @@ def preflight_host(
     min_free_gib: float = 10.0,
     android_uptime_s: float | None = None,
     check_wired_adb: bool = False,
+    auto_uptime: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """DU-287/DU-364/DU-431/DU-538: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, USB cooldown)."""
+    """DU-287/DU-364/DU-431/DU-538/DU-641: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, USB cooldown)."""
     import shutil
 
     diag = offline_diagnose(src_root)
@@ -576,7 +577,7 @@ def preflight_host(
         wired_serials = probe_wired_adb_devices()
         if wired_serials is not None:
             wired_present = len(wired_serials) > 0
-    return {
+    out: dict[str, Any] = {
         "schema": "zizhan-host-preflight-v1",
         "ok": bool(diag["ok"] and disk_ok and tools_found["python3"]),
         "free_disk_gib": free_gib,
@@ -590,6 +591,9 @@ def preflight_host(
             src_root, android_uptime_s=android_uptime_s, wired_adb_present=wired_present
         ),
     }
+    if auto_uptime is not None:
+        out["auto_uptime"] = auto_uptime
+    return out
 
 
 def main() -> int:
@@ -603,12 +607,40 @@ def main() -> int:
     ap.add_argument("--token-file", type=Path, default=default_token_file())
     ap.add_argument("--check-device", action="store_true", help="Also verify Android dual roots + LAN rescue daemon")
     ap.add_argument("--android-uptime", type=float, default=None, help="Optional Android uptime_s for same-boot heavy-ADB detection")
+    ap.add_argument("--auto-uptime", action="store_true", help="With preflight-host, query LAN rescue /status when --android-uptime is omitted (DU-641)")
     ap.add_argument("--check-wired-adb", action="store_true", help="With preflight-host, probe local wired USB ADB devices (DU-538)")
     args = ap.parse_args()
 
     if args.action == "preflight-host":
         src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
-        rep = preflight_host(src_root, android_uptime_s=args.android_uptime, check_wired_adb=args.check_wired_adb)
+        uptime_s = args.android_uptime
+        auto_meta: dict[str, Any] | None = None
+        if args.auto_uptime:
+            auto_meta = {"requested": True, "resolved": False, "uptime_s": uptime_s}
+            if uptime_s is None:
+                tok = load_token(args.token_file)
+                if tok:
+                    try:
+                        found = discover_host(args.port, tok, args.host)
+                    except Exception:
+                        found = None
+                    if found:
+                        st = found[1]
+                        raw_up = st.get("uptime_s")
+                        if raw_up is None and isinstance(st.get("status"), dict):
+                            raw_up = st["status"].get("uptime_s")
+                        if isinstance(raw_up, (int, float)) and not isinstance(raw_up, bool):
+                            uptime_s = float(raw_up)
+                            auto_meta["resolved"] = True
+                            auto_meta["uptime_s"] = uptime_s
+            else:
+                auto_meta["resolved"] = True
+        rep = preflight_host(
+            src_root,
+            android_uptime_s=uptime_s,
+            check_wired_adb=args.check_wired_adb,
+            auto_uptime=auto_meta,
+        )
         print(json.dumps(rep, ensure_ascii=False))
         return 0 if rep["ok"] else 1
 

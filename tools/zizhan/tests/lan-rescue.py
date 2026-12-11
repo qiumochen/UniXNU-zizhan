@@ -41,7 +41,7 @@ def main() -> None:
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(
-                    b'{"ok":true,"device":"zizhan","usb_state":"CONFIGURED","batt_pct":98}\n'
+                    b'{"ok":true,"device":"zizhan","usb_state":"CONFIGURED","batt_pct":98,"uptime_s":2850}\n'
                 )
                 return
             self.send_response(404)
@@ -435,6 +435,60 @@ def main() -> None:
             fb_doc = json.loads(r_fb.stdout)
             assert fb_doc["host"] == "127.0.0.1"
             assert cache_f.is_file() and cache_f.read_text(encoding="utf-8").strip() == "127.0.0.1"
+
+            # 7. DU-641: preflight-host --auto-uptime resolves status.uptime_s & falls back gracefully when offline
+            (root / "work/CURRENT_HANDOFF.md").write_text(
+                f"- Active image: `out/video-8/pong-xnu-initial.img` SHA-256 `{good_sha[:16]}`\n",
+                encoding="utf-8",
+            )
+            r_au_ok = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "preflight-host",
+                    "--auto-uptime",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(tok_file),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_au_ok.returncode == 0, r_au_ok.stdout + r_au_ok.stderr
+            au_doc = json.loads(r_au_ok.stdout)
+            assert au_doc["auto_uptime"]["requested"] is True
+            assert au_doc["auto_uptime"]["resolved"] is True
+            assert au_doc["auto_uptime"]["uptime_s"] == 2850.0
+            assert "127.0.0.1" not in r_au_ok.stdout
+
+            r_au_off = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "preflight-host",
+                    "--auto-uptime",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "1",
+                    "--token-file",
+                    str(tok_file),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_au_off.returncode == 0, r_au_off.stdout + r_au_off.stderr
+            au_off = json.loads(r_au_off.stdout)
+            assert au_off["auto_uptime"]["requested"] is True
+            assert au_off["auto_uptime"]["resolved"] is False
+            assert au_off["auto_uptime"]["uptime_s"] is None
     finally:
         srv.shutdown()
         srv.server_close()

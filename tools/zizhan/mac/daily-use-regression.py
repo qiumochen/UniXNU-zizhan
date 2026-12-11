@@ -177,6 +177,44 @@ WAVE_CATALOG: list[dict[str, Any]] = [
 
 MIN_FULL_ADT_BYTES = 600_000
 
+SOAK_REQUIRED_BOOTARG_TOKENS = (
+    "zizhan_debugd=1",
+    "zizhan_sleep=1",
+    "zizhan_pulse_dry=1",
+    "zizhan_haptics_dry=1",
+)
+
+
+def check_soak_image_bootargs(image_path: Path, *, require_metadata: bool = False) -> tuple[bool, str]:
+    """Verify packaged soak/wave silent images include debugd, sleep, and dry-silence flags (DU-635)."""
+    import re as _re
+
+    out_dir = image_path.parent if image_path.is_file() else image_path
+    inspect_files = [
+        out_dir / "stage/EFI/UniXNU/unixnu.toml",
+        out_dir.parent / f"{out_dir.name}.chosen-bootargs.txt",
+    ]
+    existing = [fp for fp in inspect_files if fp.is_file()]
+    if not existing:
+        if require_metadata:
+            return False, f"missing unixnu.toml and .chosen-bootargs.txt metadata for {out_dir.name}"
+        return True, "ok (no metadata files)"
+
+    tokens: set[str] = set()
+    for fp in existing:
+        txt = fp.read_text(encoding="utf-8", errors="ignore").replace("\x00", " ")
+        for tok in _re.split(r'[\s"\']+', txt):
+            if tok:
+                tokens.add(tok)
+
+    missing = [tok for tok in SOAK_REQUIRED_BOOTARG_TOKENS if tok not in tokens]
+    if missing:
+        return (
+            False,
+            f"refused soak/wave image missing required canonical boot-arg(s) {', '.join(missing)} in {out_dir.name}",
+        )
+    return True, "ok"
+
 
 def check_unattended_image_safe(image_path: Path) -> tuple[bool, str]:
     """Verify an image directory/file does not enable attended audio/haptics flags."""
@@ -896,6 +934,11 @@ def main(argv: list[str] | None = None) -> int:
         if not safe:
             print(f"ERROR: {reason}", file=sys.stderr)
             return 2
+        if args.mode in ("soak30", "soak60", "waves"):
+            soak_ok, soak_reason = check_soak_image_bootargs(img)
+            if not soak_ok:
+                print(f"ERROR: {soak_reason}", file=sys.stderr)
+                return 2
 
     out_dir = Path(args.out_dir)
     if args.mode == "waves":

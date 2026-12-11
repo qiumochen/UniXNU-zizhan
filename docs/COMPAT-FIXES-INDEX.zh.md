@@ -4,7 +4,7 @@
 
 ---
 
-## 一、XNU 内核补丁分组索引（`patches/xnu-ipados18/`，共 56 份：`0001..0057`，无 `0007`）
+## 一、XNU 内核补丁分组索引（`patches/xnu-ipados18/`，共 57 份：`0001..0058`，无 `0007`）
 
 | 分类 | 补丁编号与名称 | 核心作用 | 关键开关 / 回归门禁 |
 | --- | --- | --- | --- |
@@ -14,7 +14,7 @@
 | **触控、按键、外屏唤醒与深睡** | `0002-zizhan-fts`, `0010-pong-power-key-reset`, `0016-zizhan-scroll-probe`, `0018-zizhan-bounded-control-drag`, `0030-zizhan-touch-edge-drag`, `0042-zizhan-standby-input-quiesce`, `0044-zizhan-volume-key-click-pace`, `0046-zizhan-platform-sleep`, `0048-zizhan-cover-power-key`, `0053-zizhan-sleep-cancel-race` | 内/外屏触控与边缘拖拽、音量/电源键（含外屏合盖短按）、`<1 W` 真实深睡、PMRD 取消睡眠竞态修复（`0053`） | `zizhan-sleep.py`, `outer-touch.py`, `power-inject.py`, `volume-inject.py`, `hall-state.py` |
 | **蓝牙、音频与传感器** | `0008-zizhan-amp`, `0023-zizhan-bt-uart`, `0025-zizhan-bt-identity`, `0038-zizhan-sensors-device`, `0041-zizhan-audio-hal-bindfs` | CS35L41 功放与 Audio HAL bindfs、QCA6490 蓝牙 `/dev/cu.bluetooth` UART 桥、SLPI 7 传感器节点 | `cs35l41-*.py`, `bt-virt-open.py`, `bt-hci-shim.py`, `slpi-sensors.py` |
 | **第三方应用注入与安全策略** | `0031-zizhan-inject-extra`, `0040-zizhan-minisandbox-extension-issue`, `0047-zizhan-app-inject-and-cam-sysctl`, `0055-zizhan-3p-container-ipc-guard-policy` | 系统/第三方容器精准 dylib 注入、沙盒扩展签发、相机 sysctl 与第三方容器原生 3P `PINNED_SOFT` IPC 策略（根治微信等 70 s `kGUARD_EXC_MOD_REFS` 强杀） | `zizhan-inject18.py`, `photos-proc-match.py`, `zizhan-keychain18.py`（回退开关 `zizhan_3p_ipc_policy=0`） |
-| **调试、崩溃诊断与 ramoops** | `0005-pong-thread-diagnostics`, `0024-zizhan-crash-capture-bt`, `0026-zizhan-bt-syscall-trace`, `0027-zizhan-bt-stack-sample`, `0028-zizhan-cpu-exit`, `0029-zizhan-crash-name`, `0032-zizhan-bt-kctl-trace`, `0033-zizhan-bt-abort-trace`, `0034-zizhan-springboard-sample`, `0036-zizhan-sample-ipi`, `0043-zizhan-sample-proc`, `0049-zizhan-live-debug-bridge`, `0051-zizhan-ramoops-linebuf`, `0056-zizhan-ramoops-spam-throttle` | `:8089` 实时调试桥、线程/崩溃栈采样、ramoops 行缓冲与高频日志节流（延长持久化 klog 窗口） | `zizhan-debugd.py`, `zizhan-klog-doctor.py`, `zizhan-crash-triage.py`, `perf02b-boot-power.py` |
+| **调试、崩溃诊断与 ramoops** | `0005-pong-thread-diagnostics`, `0024-zizhan-crash-capture-bt`, `0026-zizhan-bt-syscall-trace`, `0027-zizhan-bt-stack-sample`, `0028-zizhan-cpu-exit`, `0029-zizhan-crash-name`, `0032-zizhan-bt-kctl-trace`, `0033-zizhan-bt-abort-trace`, `0034-zizhan-springboard-sample`, `0036-zizhan-sample-ipi`, `0043-zizhan-sample-proc`, `0049-zizhan-live-debug-bridge`, `0051-zizhan-ramoops-linebuf`, `0056-zizhan-ramoops-spam-throttle`, `0058-zizhan-pmrd-hang-forensics` | `:8089` 实时调试桥、线程/崩溃栈采样、ramoops 行缓冲与高频日志节流、以及 `IOPMrootDomain` 35 s 看门狗零正常开销精准遥测（`PMRD_HANG_RD`/`SVC`/`BLOCKED`/`SUSPEND` 与 `ZIZHAN_PMRD_SLOW`，`DU-623`） | `zizhan-debugd.py`, `zizhan-klog-doctor.py`, `zizhan-crash-triage.py`, `perf02b-boot-power.py`, `xnu-patch-format.py` |
 
 ---
 
@@ -22,7 +22,7 @@
 
 | 模块路径 | 核心职责与已修复关键问题 | 对应主机回归门禁 |
 | --- | --- | --- |
-| `drivers/ArmDTPlatform/ZizhanSleep{,Plan}.h` | `<1 W` 深睡编排与 `ZizhanAutosleepGuard`（后台相机/VPU/音频忙转闲增加 `post_busy_s=4` 冷静窗，杜绝高频自动睡眠撞车 30 s hang） | `tools/zizhan/tests/zizhan-sleep.py` |
+| `drivers/ArmDTPlatform/ZizhanSleep{,Plan}.h` + `drivers/PongPower/ZizhanStandbyRpmh.cpp` | `<1 W` 深睡编排、`ZizhanAutosleepGuard`（后台相机/VPU/音频忙转闲增加 `post_busy_s=4` 冷静窗）与 RPMh 两段式睡眠降频（`WILL_SLEEP` 先 `sleep-sync-boost` 恢复全速、`ArmDTPlatform::sleepKernel()` 再压入深睡低谷，`DU-616`） | `tools/zizhan/tests/zizhan-sleep.py` |
 | `drivers/PongAdreno/ZizhanGpuDcvs.h` & `submit/ZizhanGpuWindows.h` & `ZizhanSharedEventPlan.h` | GPU 26 槽位并发管理（新增 `KindHeavy` 保障 `Photos`/`Maps` 固定分配 `slot 3 256 MiB` 根治 64 MiB 纹理 OOM）、睡眠延迟降频（根治深睡前低频卡死）、`IOSurfaceSharedEvent` 64-bit 单调与防回退状态机 | `zizhan-gpu-windows.py`, `zizhan-shared-event.py`, `check-display-host.py` |
 | `drivers/PongMetal/NativeBridgeMetalFrontend.mm` | Turnip Vulkan-backed Metal 前端：补齐 `NBDevice -architecture`（`applegpu_g9p` `0x1000013/0x51`，`DU-395`）与 `-recommendedMaxWorkingSetSize`（`256 MiB` 安全预算上限，`DU-433`），根治 `MTLAssetUpgraderD` `nil` 断言与零工作集异常 | `tools/zizhan/tests/p0-upstream-gpu.py` |
 | `drivers/PongPower/ZizhanSlpiSensors.h` | SLPI 7 传感器（加速度/陀螺/磁力/气压/光感/距感/霍尔）解析；修复 `milli_from_f32` `e==20` 过冲与自动亮度时钟回拨重锚（`DU-359`） | `tools/zizhan/tests/slpi-sensors.py`, `check-display-host.py` |
@@ -46,7 +46,7 @@
 | `userland/wifi-service18.m` | `en0` DHCP 配置与 `SCDynamicStore` 路由/DNS 补偿；`state_key` 前缀守卫防 `NSRangeException`、`setup_session` 释放同步清 key 与 `IPv4` 字典类型校验（`DU-375`） | `check-wifi-host.py` |
 | `userland/PongAudioPlugIn.c` + `userland/ZizhanAudioPlugIn.c` + `userland/ZizhanAudioWakeSync.h` | AudioServerPlugIn 48 kHz 路由、静音门控与深睡时钟重同步；补齐 `gHost`/`DoIOOperation` 入口空指针守卫（`DU-363`）与 `ticks_per_frame <= 0` 非法步长防 UB 守卫（`DU-439`） | `zizhan-audio-plugin.py`, `cs35l41-ring.py`, `cs35l41-service-gate.py` |
 | `userland/touch.c` + `userland/zizhan-hid-gyro-mag.h` + `userland/zizhan-cllocation18.h` | 内/外屏触控桥、opt-in `zizhan_hid_gyro_mag=1`（实机首通 40 Hz 陀螺仪进 `CoreMotion`）与 `=2`/`zizhan_compass_type=2`（`IOHIDEventCreateCompassEventWithType(2,1)` 可选进阶，`DU-531`）、GNSS 航向/精度越界钳位（`DU-539`） | `outer-touch.py`, `hid-gyro-mag.py`, `cllocation18.py` |
-| `tools/zizhan/mac/{usb-attach,lan-rescue,wait-android,boot.sh,os-trial-edit,zizhan-klog-doctor}.*` | 运维自救闭环：`--require-usb-adb` / `USB_HOST_LINK_DOWN` 防盲踢（`DU-536`）、`preflight-host --check-wired-adb` 有线门控（`DU-538`）、`wait-android --max-uptime` 防重启前旧会话假通过（`DU-526`/`DU-537`）与 `klog-doctor` 零误报 0x0 过滤 + 陀螺仪遥测（`DU-513`/`DU-547`） | `usb-attach.py`, `lan-rescue.py`, `wait-android.py`, `os-trial-idempotency.py`, `zizhan-klog-doctor.py` |
+| `tools/zizhan/mac/{usb-attach,lan-rescue,wait-android,boot.sh,os-trial-edit,daily-use-regression,zizhan-klog-doctor}.*` | 运维自救闭环：`--require-usb-adb` / `USB_HOST_LINK_DOWN` 防盲踢（`DU-536`）、`preflight-host --check-wired-adb --auto-uptime` 有线与自动开机时长门控（`DU-538`/`DU-641`）、`check_soak_image_bootargs` 长稳镜像必选开关守卫（`DU-635`）、`wait-android --max-uptime` 防旧会话假通过（`DU-526`/`DU-537`）与 `klog-doctor` `0058` PMRD 遥测/零误报 0x0 过滤（`DU-513`/`DU-624`） | `usb-attach.py`, `lan-rescue.py`, `wait-android.py`, `daily-use-regression.py`, `os-trial-idempotency.py`, `zizhan-klog-doctor.py` |
 
 ---
 

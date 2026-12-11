@@ -439,6 +439,56 @@ class DailyUseRegressionTests(unittest.TestCase):
         self.assertIn("非零红线 `0`", md)
         self.assertIn("| 12 |", md)
 
+    def test_du675_render_soak60_real_v24_schema(self) -> None:
+        soak = {
+            "rounds_completed": 12,
+            "rounds_target": 12,
+            "total_duration_s": 3606.6,
+            "abort_reason": "",
+            "hb_ok": 244,
+            "hb_fail": 2,
+            "thermal_pauses": 0,
+            "series": [
+                {
+                    "round": i,
+                    "elapsed_s": round(i * 300.2, 1),
+                    "batt_soc_pct": 100,
+                    "batt_mv": 4386 if i < 8 else 4385,
+                    "cpu_thermal_lvl": 0,
+                    "gpu_thermal_lvl": 0,
+                    "zc_pre": i * 1000,
+                    "zc_post": i * 1000 + 1300,
+                    "reconnect_s": 7.03 if i == 1 else 0.13,
+                    "hb_fail": 2,
+                }
+                for i in range(1, 13)
+            ],
+        }
+        vw = {
+            "redline_hits": 1,
+            "non_fatal_boot_dhcp_only": True,
+            "sleep_health": {"sleep_trans_max_s": 0.139, "sleep_trans_unfinished": 0},
+        }
+        kd = {
+            "cloud_daemons": {"running_count": 0, "daemons": {"apsd": {"spawns": 0}}},
+            "gpu_bo_pool": {
+                "samples": 66,
+                "pool_mib": 1024,
+                "in_use_last_mib": 862,
+                "peak_mib": 1006,
+                "fell_back_total": 41,
+                "scattered_total": 41,
+            },
+            "gpu_fence": {"zc": {"fence_timeouts": 0, "latch_timeouts": 0}},
+            "dcvs": {"gpu": {"failed_transitions": 0}},
+        }
+        md = mod.render_soak60_milestone_report(soak, verify_wave=vw, klog_doctor=kd, kernel_tag="gpu-v24")
+        self.assertIn("`PASS_WITH_WARNINGS`", md)
+        self.assertIn("`3606.6 s`", md)
+        self.assertIn("仅开机单次慢 DHCP", md)
+        self.assertIn("`dcvs_failed=0`", md)
+        self.assertIn("滚动覆盖开机启动段", md)
+
 
 if __name__ == "__main__":
     unittest.main()

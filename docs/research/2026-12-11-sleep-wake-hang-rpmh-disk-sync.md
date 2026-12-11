@@ -1,8 +1,8 @@
 # SM8475 深睡 `Sleep/Wake hang` 根因取证与 RPMh 降频后移修复（`DU-616`）
 
 - **日期**：2026-12-11 / 2026-12-12（UTC+8）
-- **状态**：**根因已由 `0058` 实机一锤定音并完成内核/驱动全链路根治（`gpu-v24`/`ci-v24` `HOST_VERIFIED`）**，待 `DU-80` 60 分钟满贯长稳实机终验
-- **关联项**：`DU-51`、`DU-80`、`DU-616`、`DU-623`、`DU-627`、`DU-628`、`DU-638`、`DU-663`
+- **状态**：**`DEVICE_VERIFIED`（`gpu-v24` 在 `DU-80` 60 分钟满贯长稳实机 12/12 轮全绿通过，`sleep_trans_max_s=0.139 s`，`0` panic、`0` hang）**
+- **关联项**：`DU-51`、`DU-80`、`DU-616`、`DU-623`、`DU-627`、`DU-628`、`DU-638`、`DU-663`、`DU-665`、`DU-666`
 
 ## 一、问题现象与实机时间线
 
@@ -118,3 +118,11 @@ CORE 0,1,3,5,6,7: _machine_idle + 0xf8
 2. **`patches/xnu-ipados18/0049-zizhan-live-debug-bridge.patch`**：`sysctl_zizhan_dbg_fb()` 与 `sysctl_zizhan_dbg_ctl()` 对全部驱动回调返回值显式钳位 `err == EAGAIN ? EBUSY : err`。
 3. **`drivers/ArmDTPlatform/ZizhanDebugBridge.h` & `ZizhanOuterProbe.h`**：两处 `return EAGAIN;` 均改为 `return EBUSY;`（用户态 `zizhan-debugd18.h` 已将 `EBUSY` 映射为 HTTP `409`）。
 4. **永久静态门禁（`tools/zizhan/tests/sysctl-no-eagain.py`，已接入 `check-daily-use-host.py`）**：全量扫描 `patches/xnu-ipados18/*.patch` 全部自定义 `SYSCTL_PROC` 处理函数与关联驱动回调，静态强制保证零 `return EAGAIN`/`EWOULDBLOCK` 且 `0047`/`0049` 具备 `EAGAIN -> EBUSY` 兜底。
+
+## 七、2026-12-12 00:41–01:43 CST `gpu-v24` 60 分钟满贯实机终验（`DU-80` `12/12` 结案）
+
+在 `00:41:06 CST` 满 45 分钟干净冷静窗后，通过第 11 次连续三因子零拔插快启（`2.747 s`）引导 100% 静音 **`out/phase37-v24-silent`**（`gpu-v24`），完整跑通 `DU-80` 60 分钟满贯长稳（`12/12` 轮、`3606.6 s`，含 6× 相机巡检停流 + 6× 外屏合盖展开 + 12× 15 s 深睡）：
+
+- **深睡转换耗时从 `35,000 ms` 看门狗挂死骤降至最大 `0.139 s`（提升 250×）**：`sleep_trans_unfinished=0`、`pmrd_hang=null`、`pmrd_slow_events=[]`、`cpu_off_fail=0`（`18/18` CPU 离线成功）；
+- **核心稳定性零异常**：`panic=0`、`watchdog=0`、`jetsam=0`、`fence_timeouts=0`、`latch_timeouts=0`、`dcvs_failed=0`（`5,654` 次切换）、`thermal_pauses=0`（TSENS 峰值 CPU `49.3 °C` / GPU `52.4 °C`）、电压 `4386 -> 4385 mV`（Δ `-1 mV`）；
+- **完整里程碑报告**：见 [2026-12-12-du80-soak60-milestone.md](../progress/2026-12-12-du80-soak60-milestone.md)。

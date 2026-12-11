@@ -1213,18 +1213,24 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             creq.op = ZIZHAN_DBG_OP_TOUCH;
             creq.target = pid;
             if (strcmp(op_s, "tap") == 0) {
-                int32_t x = (int32_t)zdbg_query_i64(query, "x", 0);
-                int32_t y = (int32_t)zdbg_query_i64(query, "y", 0);
+                int64_t rx = zdbg_query_i64(query, "x", 0);
+                int64_t ry = zdbg_query_i64(query, "y", 0);
+                int32_t x = (int32_t)(rx < 0 ? 0 : (rx > 10000 ? 10000 : rx));
+                int32_t y = (int32_t)(ry < 0 ? 0 : (ry > 10000 ? 10000 : ry));
                 creq.x0 = x;
                 creq.y0 = y;
                 creq.x1 = x;
                 creq.y1 = y;
                 creq.duration_ms = zdbg_clamp_u32(zdbg_query_i64(query, "ms", 55), 10u, 5000u);
             } else {
-                creq.x0 = (int32_t)zdbg_query_i64(query, "x0", 0);
-                creq.y0 = (int32_t)zdbg_query_i64(query, "y0", 0);
-                creq.x1 = (int32_t)zdbg_query_i64(query, "x1", creq.x0);
-                creq.y1 = (int32_t)zdbg_query_i64(query, "y1", creq.y0);
+                int64_t rx0 = zdbg_query_i64(query, "x0", 0);
+                int64_t ry0 = zdbg_query_i64(query, "y0", 0);
+                creq.x0 = (int32_t)(rx0 < 0 ? 0 : (rx0 > 10000 ? 10000 : rx0));
+                creq.y0 = (int32_t)(ry0 < 0 ? 0 : (ry0 > 10000 ? 10000 : ry0));
+                int64_t rx1 = zdbg_query_i64(query, "x1", creq.x0);
+                int64_t ry1 = zdbg_query_i64(query, "y1", creq.y0);
+                creq.x1 = (int32_t)(rx1 < 0 ? 0 : (rx1 > 10000 ? 10000 : rx1));
+                creq.y1 = (int32_t)(ry1 < 0 ? 0 : (ry1 > 10000 ? 10000 : ry1));
                 creq.duration_ms = zdbg_clamp_u32(zdbg_query_i64(query, "ms", 200), 20u, 5000u);
                 creq.steps = zdbg_clamp_u32(zdbg_query_i64(query, "steps", 12), 1u, 120u);
             }

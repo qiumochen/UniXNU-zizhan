@@ -469,6 +469,30 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertIn("0057", by_proc["Spotlight"]["remediation_hint"])
             self.assertIn("applegpu_g9p", by_proc["MTLAssetUpgraderD"]["remediation_hint"])
 
+    def test_du583_mps_kernel_assert_guidance(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du583-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du583.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: Photos[742] exception=6 code=0x0/0x0 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=MPSKernel.mm:60: failed assertion `[MPSCNNPoolingMax initWithDevice:] Failed to get MPSDevice.'",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du583.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 1)
+            c = doc["crashes"][0]
+            self.assertEqual(c["triage_family"], "VisionKit")
+            self.assertIn("DU-565", c["remediation_hint"])
+            self.assertIn("zizhan_mps_guard", c["remediation_hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

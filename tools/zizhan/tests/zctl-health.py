@@ -697,6 +697,37 @@ class TestZctlHealth(unittest.TestCase):
             self.assertFalse(rep_p["non_fatal_boot_dhcp_only"])
             self.assertIn("panic", rep_p["redline_categories"])
 
+    def test_du584_report_waves_reads_verify_wave_json(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave-v67"
+            wd.mkdir(parents=True)
+            (wd / "summary.json").write_text(json.dumps({"klog_bytes": 1500000}), encoding="utf-8")
+            (wd / "verify-wave.json").write_text(
+                json.dumps({
+                    "verdict": "FAIL",
+                    "redline_hits": 1,
+                    "non_fatal_boot_dhcp_only": True,
+                    "gpu_surface_anomalies": {"mps_assert_abort_count": 1},
+                    "probes": {
+                        "gfxprobe_checks": {"all_ok": True},
+                        "fullsmoke_summary": {"passed": 9, "total": 9},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            rep = zctl.aggregate_wave_summaries(Path(td))
+            self.assertEqual(rep["wave_count"], 1)
+            w = rep["waves"][0]
+            self.assertTrue(w["gfxprobe_all_ok"])
+            self.assertEqual(w["fullsmoke"], "9/9")
+            self.assertTrue(w["non_fatal_boot_dhcp_only"])
+            self.assertEqual(w["mps_assert_abort_count"], 1)
+            md = zctl.format_waves_markdown_zh(rep)
+            self.assertIn("9/9", md)
+            self.assertIn("仅启动DHCP慢恢复", md)
+            self.assertIn("MPS断言=1", md)
+
 
 if __name__ == "__main__":
     unittest.main()

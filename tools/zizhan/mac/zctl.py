@@ -533,9 +533,34 @@ def aggregate_wave_summaries(root_dir: Path) -> dict[str, object]:
             verdict = str(doc.get("triage_verdict") or doc.get("verdict") or "UNKNOWN")
             tp = sp.parent / "triage.json"
             dp = sp.parent / "doctor.json"
+            vp = sp.parent / "verify-wave.json"
             redlines = 0
             crashes = 0
-            if tp.is_file():
+            gfxprobe_all_ok: bool | None = None
+            fullsmoke_str = "-"
+            non_fatal_dhcp_only = False
+            mps_aborts = 0
+            if vp.is_file():
+                try:
+                    vdoc = json.loads(vp.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(vdoc, dict):
+                        verdict = str(vdoc.get("verdict") or verdict)
+                        redlines = int(vdoc.get("redline_hits") or 0)
+                        non_fatal_dhcp_only = bool(vdoc.get("non_fatal_boot_dhcp_only"))
+                        ga = vdoc.get("gpu_surface_anomalies")
+                        if isinstance(ga, dict):
+                            mps_aborts = int(ga.get("mps_assert_abort_count") or 0)
+                        pr = vdoc.get("probes")
+                        if isinstance(pr, dict):
+                            gc = pr.get("gfxprobe_checks")
+                            if isinstance(gc, dict) and "all_ok" in gc:
+                                gfxprobe_all_ok = bool(gc.get("all_ok"))
+                            fs = pr.get("fullsmoke_summary")
+                            if isinstance(fs, dict) and fs.get("total"):
+                                fullsmoke_str = f"{fs.get('passed', 0)}/{fs.get('total', 0)}"
+                except ValueError:
+                    pass
+            elif tp.is_file():
                 try:
                     tdoc = json.loads(tp.read_text(encoding="utf-8", errors="replace"))
                     if isinstance(tdoc, dict):
@@ -566,6 +591,10 @@ def aggregate_wave_summaries(root_dir: Path) -> dict[str, object]:
                     "klog_bytes": int(doc.get("klog_bytes") or 0),
                     "redlines": redlines,
                     "crashes": crashes,
+                    "gfxprobe_all_ok": gfxprobe_all_ok,
+                    "fullsmoke": fullsmoke_str,
+                    "non_fatal_boot_dhcp_only": non_fatal_dhcp_only,
+                    "mps_assert_abort_count": mps_aborts,
                 }
             )
     pass_count = sum(1 for w in waves if w["verdict"] == "PASS")
@@ -584,14 +613,23 @@ def format_waves_markdown_zh(rep: dict[str, object]) -> str:
         "",
         f"- 总波次：`{rep.get('wave_count', 0)}`（通过 `{rep.get('pass_count', 0)}` / 总体 `{rep.get('overall_verdict')}`）",
         "",
-        "| 波次目录 | 结论 | 步骤数 | Klog 字节 | 红线命中 | 崩溃数 |",
-        "| --- | --- | ---: | ---: | ---: | ---: |",
+        "| 波次目录 | 结论 | 步骤数 | Klog 字节 | 红线命中 | 崩溃数 | gfxprobe | fullsmoke | 备注 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |",
     ]
     for w in rep.get("waves", []):
         if isinstance(w, dict):
+            gp = w.get("gfxprobe_all_ok")
+            gp_s = "PASS" if gp is True else ("FAIL" if gp is False else "-")
+            notes: list[str] = []
+            if w.get("non_fatal_boot_dhcp_only"):
+                notes.append("仅启动DHCP慢恢复")
+            if int(w.get("mps_assert_abort_count") or 0) > 0:
+                notes.append(f"MPS断言={w.get('mps_assert_abort_count')}")
+            note_s = "; ".join(notes) if notes else "-"
             lines.append(
                 f"| `{w.get('wave')}` | `{w.get('verdict')}` | {w.get('steps')} "
-                f"| {w.get('klog_bytes')} | {w.get('redlines')} | {w.get('crashes')} |"
+                f"| {w.get('klog_bytes')} | {w.get('redlines')} | {w.get('crashes')} "
+                f"| {gp_s} | {w.get('fullsmoke', '-')} | {note_s} |"
             )
     lines.append("")
     return "\n".join(lines)

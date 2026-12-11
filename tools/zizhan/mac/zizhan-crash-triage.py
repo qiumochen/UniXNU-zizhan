@@ -1507,11 +1507,11 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "EXC_GUARD",
             "命中 Mach/IPC Guard 拦截：确认启用 XNU 补丁 `0055`（`zizhan_3p_ipc_policy=1`）恢复第三方容器 3P `PINNED_SOFT`，并确保启动参数含 `thid_should_crash=0`。",
         )
-    # 3. VisionKit / MPS Guard
-    if any(k in blob for k in ("MPSCNNPoolingMax", "Failed to get MPSDevice", "VKCImageAnalyzer", "VKCRemoveBackground", "PUOneUpVisualImageAnalyzingController", "VisionKit")):
+    # 3. VisionKit / MPS Guard (DU-121 / DU-565 / DU-583)
+    if any(k in blob for k in ("MPSKernel.mm", "MPSCNNPoolingMax", "Failed to get MPSDevice", "VKCImageAnalyzer", "VKCRemoveBackground", "PUOneUpVisualImageAnalyzingController", "VisionKit")):
         return (
             "VisionKit",
-            "命中 Photos VisionKit/MPS 设备缺失异常：确认 OS 窗口包含 `userland/zizhan-photos-mtl-limits18.h` 的 VisionKit/MPS 能力守卫并核查 `klog-doctor` `photos_vk_mps_guards`。",
+            "命中 Photos VisionKit/MPS 设备缺失异常（如 `MPSKernel.mm:60 Failed to get MPSDevice`）：确认 OS 窗口包含 `userland/zizhan-photos-mtl-limits18.h` 的 DU-565 全局 `MPSKernel` 守卫（`zizhan_mps_guard!=0`）及 VisionKit 能力守卫，并核查 `klog-doctor` `mps_guard_installed`。",
         )
     # 4. Metal / Turnip / Impeller / MiniIOSurface / MTLArchitecture (DU-403)
     if any(k in blob for k in ("Target device architecture is nil", "sliceIDForDevice:")):

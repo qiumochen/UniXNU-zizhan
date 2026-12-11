@@ -882,6 +882,34 @@ class TestZctlHealth(unittest.TestCase):
         with self.assertRaises(ValueError):
             zctl.scale_touch_coords(100, 100, 0)
 
+    def test_du720_verify_wave_vrr_and_camera_sweep_probes(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave-p43"
+            wd.mkdir(parents=True)
+            (wd / "klog.txt").write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "PONG VRR: opt-in enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)",
+                        "PONG VRR: target=60 res=0 cur=60 to60=3 to120=2 skips=0 q=0",
+                        "ZIZHAN_COMPAT_AUTO: camera_lens tag=4 running=1",
+                        "ZIZHAN_COMPAT_AUTO: camera_lens tag=2 running=1",
+                        "ZIZHAN_COMPAT_AUTO: camera_sweep 1x=960x720:48000 06x=960x720:49000 front=960x720:47000 pass=1",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertTrue(rep["vrr_health"]["enabled"])
+            self.assertEqual(rep["vrr_health"]["to60_max"], 3)
+            self.assertEqual(rep["vrr_health"]["to120_max"], 2)
+            self.assertEqual(rep["vrr_health"]["errors"], 0)
+            self.assertEqual(rep["probes"]["cam_sweep_pass_count"], 1)
+            self.assertEqual(rep["probes"]["cam_lens_switch_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1137,14 +1137,26 @@ def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
 
 
 def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
-    """Extract SLPI 7-sensor streaming status, VirtualHID gyro/compass telemetry, and PONG VRR switch counts (DU-321/DU-547)."""
+    """Extract SLPI 7-sensor streaming status, VirtualHID gyro/compass telemetry, and PONG VRR switch counts (DU-321/DU-547/DU-718)."""
     slpi_lines = re.findall(r"ZIZHAN_SLPI:\s+([^\r\n]+)", console_text)
     slpi_ready = any("RUNNING" in s or "READY" in s or "sensors=" in s for s in slpi_lines)
     slpi_errors = sum(1 for s in slpi_lines if "FAIL" in s or "ERR" in s or "TIMEOUT" in s)
-    vrr_switches = re.findall(r"PONG VRR:[^\r\n]*?(?:switch|rate|hz|->)[^\r\n]*", console_text, re.I)
-    vrr_errors = sum(
-        1 for ln in vrr_switches if re.search(r"\bres=[1-9]|\bskips=[1-9]|fail|err", ln, re.I)
+    vrr_enabled = bool(re.search(r"PONG VRR:\s+opt-in enabled\b", console_text))
+    vrr_target_re = re.compile(
+        r"PONG VRR:\s+target=(\d+)\s+res=(\d+)\s+cur=(\d+)\s+to60=(\d+)\s+to120=(\d+)\s+skips=(\d+)\s+q=(\d+)"
     )
+    vrr_target_hits = list(vrr_target_re.finditer(console_text))
+    vrr_to60_max = max((int(m.group(4)) for m in vrr_target_hits), default=0)
+    vrr_to120_max = max((int(m.group(5)) for m in vrr_target_hits), default=0)
+    vrr_skips_max = max((int(m.group(6)) for m in vrr_target_hits), default=0)
+    vrr_res_errors = sum(1 for m in vrr_target_hits if int(m.group(2)) != 0)
+    vrr_quarantines = sum(1 for m in vrr_target_hits if int(m.group(7)) != 0)
+    vrr_legacy_switches = re.findall(r"PONG VRR:[^\r\n]*?(?:switch|rate|hz|->)[^\r\n]*", console_text, re.I)
+    vrr_legacy_errors = sum(
+        1 for ln in vrr_legacy_switches if re.search(r"\bres=[1-9]|\bskips=[1-9]|fail|err", ln, re.I)
+    )
+    vrr_events = len(vrr_target_hits) + len(vrr_legacy_switches)
+    vrr_errors = vrr_res_errors + vrr_quarantines + (1 if vrr_skips_max > 0 else 0) + vrr_legacy_errors
     hid_gyro_opened = bool(re.search(r"Zizhan sensors HID:[^\r\n]*\bgyro opened\b", console_text))
     hid_compass_opened = bool(re.search(r"Zizhan sensors HID:[^\r\n]*\bcompass opened\b", console_text))
     hid_gyro_samples = len(re.findall(r"Zizhan sensors HID:\s+gyro\s+-?\d", console_text))
@@ -1154,7 +1166,14 @@ def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
         "slpi_lines": len(slpi_lines),
         "slpi_ready": slpi_ready,
         "slpi_errors": slpi_errors,
-        "vrr_events": len(vrr_switches),
+        "vrr_enabled": vrr_enabled,
+        "vrr_target_events": len(vrr_target_hits),
+        "vrr_to60_max": vrr_to60_max,
+        "vrr_to120_max": vrr_to120_max,
+        "vrr_skips_max": vrr_skips_max,
+        "vrr_res_errors": vrr_res_errors,
+        "vrr_quarantines": vrr_quarantines,
+        "vrr_events": vrr_events,
         "vrr_errors": vrr_errors,
         "hid_gyro_opened": hid_gyro_opened,
         "hid_compass_opened": hid_compass_opened,

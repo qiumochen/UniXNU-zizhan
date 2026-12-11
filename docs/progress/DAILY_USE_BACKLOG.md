@@ -1356,6 +1356,19 @@
 | **DU-716** | 后续冷静窗可选深化波次：实机复核 `DU-175`（`pong_vrr=1` 10 分钟动态 120↔60 Hz 流畅度）与 `DU-543`/`DU-599`（opt-in `zizhan_hid_gyro_mag=2`） | 完整量化报告与 klog 证据 | 0 红线、0 跳帧/黑屏 | `TODO` | 排入 Phase 43/44 后续静音冷静窗 |
 | **DU-717** | Phase 43 全套三大主机回归 + `static-audit-shorten` + `xnu-patch-format` + `repo-hygiene` 5/5 + `porting-record` 16/16 提交推送过 GitHub CI，并自动续补 Phase 44 保持活跃队列 >=5 项不断档 | 全套 CI 全绿，无缝续跑 | GitHub CI 全绿 | `TODO` | 无人值守 24h 持续推进 |
 
+### Phase 44：VRR 诊断修复、相机 NaN/Inf 防护、844 轮预检审计与 `v69` 用户态蓄力（`DU-718` .. `DU-725`，8 项）
+
+| ID | 任务与目标 | 预期产出 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-718** | 修复 `tools/zizhan/mac/zizhan-klog-doctor.py` `_extract_slpi_vrr()` 漏匹配真实内核 `PongAdrenoScanout.cpp:1142` `PONG VRR: target=%u res=%u cur=%u to60=%llu to120=%llu skips=%llu q=%u` 的解析缺陷 + 单测 | 精准解析 `vrr_enabled`/`vrr_target_events`/`vrr_to60_max`/`vrr_to120_max`/`vrr_skips_max`/`vrr_res_errors`/`vrr_quarantines` | `tests/zizhan-klog-doctor.py` 24/24 PASS | `DONE` | 2026-12-12：修复旧正则缺 `target=` 匹配问题并补齐 `test_du718_pong_vrr_real_scanout_format`（24/24 PASS），为 `DU-175` 10m VRR 实机验收做好量化支撑 |
+| **DU-719** | 深度审计 `userland/zizhan-cam-proto.h` QR 归一化与预览层坐标映射防 `NaN`/`Inf` 边界（兼容 `-mkernel` 零 `<math.h>` 依赖）+ ASan/UBSan 单测 | 新增 `zizhan_cam_double_bounded()` 保护 `zizhan_cam_norm_qr_from_ci_bounds()` 与 `zizhan_cam_map_norm_rect_to_layer()` | `avcapture18.py` + `cam-isp.py` + `zizhan-cam-color.py` 223/223 + `static-audit-shorten` 60/60 + `arm64 -Werror` PASS | `DONE` | 2026-12-12：落地零依赖 `zizhan_cam_double_bounded()` 拦截 `NaN`/`±Inf` 防 `CALayer` 崩溃，新增 `test_du719_qr_nan_inf_bounds`，全套相机/缩短审计与 `arm64 -Werror` 全绿 |
+| **DU-720** | 升级 `tools/zizhan/mac/zctl.py` `verify-wave` 透出 `vrr_health`、`cam_sweep_pass_count` 与 `cam_lens_switch_count`，并同步修正 `run-wave-phase43.py` 100% 对齐现役机内 `ZizhanCompatSuite` 路由（`camera/lens?tag=1/4/2` + `camera/sweep`）+ 单测 | `verify-wave` 一键量化 VRR 与相机连拍切镜 | `tests/zctl-health.py` 25/25 + `tests/run-wave-phase43.py` 3/3 PASS | `DONE` | 2026-12-12：`zctl.py` 新增 `vrr_health`、`cam_sweep_pass_count`、`cam_lens_switch_count`（25/25 PASS）；修正 `run-wave-phase43.py` 对齐现役机内实装路由（3/3 PASS） |
+| **DU-721** | 审计 `tools/zizhan/mac/os-trial-edit.py` 在增量刷入前后自动校验 6 大密封锚点未变动并输出新老 `OS`/`UI`/`init` SHA-256 对比摘要 + 单测 | 强化刷盘前后可观测性与密封锚点不变量 | `tests/os-trial-idempotency.py` 全绿 | `TODO` | 46m 冷静窗纯主机完成 |
+| **DU-722** | 只读执行 `lan-rescue.py preflight-host --check-wired-adb --auto-uptime` 与 `daily-use-regression.py --mode usb-trend --usb-log-dir` 核验宿主机 8/8 密封锚点、8/8 handoff 一致性与 844 轮历史数据 | 零重负载 ADB，确认全绿就绪等待 `04:40 CST` 实机窗口 | `anchors=8/8`, `handoff=8/8`, `free=384.2 GiB` PASS | `DONE` | 2026-12-12 `04:11 CST`：实测宿主机剩余 `384.2 GiB`、密封锚点 `8/8 ok`、handoff `8/8 ok (0 mismatches)`、有线 ADB `1` 台在线、`usb-trend` `802/844 = 95.0%`（`pre_reset=13/17`） |
+| **DU-723** | 后续冷静窗实机复核 `DU-175`（`pong_vrr=1` 10 分钟动态 120↔60 Hz 流畅度，用 `DU-718`/`DU-720` `vrr_health` 自动验真） | `vrr_health.enabled=true, errors=0, skips_max=0` | 0 红线、0 跳帧/黑屏 | `TODO` | 排入 Phase 44 静音冷静窗 |
+| **DU-724** | 在 `DU-715`（`04:40 CST` `wave-phase43`）回落 Android 后，按需仅经 ADB 执行 `os-trial-edit.py` 增量刷新 `fix-phase43-v69-64g`（合入 `DU-695`/`DU-712`/`DU-714`/`DU-719` 用户态加固）+ 整盘回读 + 自动干净重启 Android | `whole-OS SHA-256 readback PASS` + `WAIT_ANDROID PASS` | 严守绝不破坏当前冷静窗 | `TODO` | 必须在 `wave-phase43` 之后执行 |
+| **DU-725** | Phase 44 全套门禁 + `repo-hygiene` 5/5 + `porting-record` 16/16 + GitHub CI 全绿收官，并自动续补 Phase 45 保持活跃队列 >=5 项不断档 | 全套 CI 全绿，无缝续跑 | GitHub CI 全绿 | `TODO` | 无人值守 24h 持续推进 |
+
 ---
 
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）

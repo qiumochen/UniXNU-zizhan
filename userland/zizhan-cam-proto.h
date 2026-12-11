@@ -1693,12 +1693,20 @@ static inline int zizhan_qr_scan_bgra(const uint8_t *bgra, uint16_t w, uint16_t 
     return 0;
 }
 
+/* Header-only freestanding finite check usable under both userland and -mkernel (DU-719). */
+static inline int zizhan_cam_double_bounded(double v) {
+    return (v == v) && (v >= -1e9) && (v <= 1e9);
+}
+
 /* Convert CoreImage bottom-left pixel bounds (CIQRCodeFeature.bounds) on an image of size
  * (img_w x img_h) into clamped top-left normalized [0..1] AVMetadataObject bounds. */
 static inline int zizhan_cam_norm_qr_from_ci_bounds(double fx, double fy, double fw, double fh,
                                                     uint32_t img_w, uint32_t img_h,
                                                     double out_norm[4]) {
-    if (!out_norm || img_w == 0u || img_h == 0u || !(fw > 0.0) || !(fh > 0.0)) {
+    if (!out_norm || img_w == 0u || img_h == 0u ||
+        !zizhan_cam_double_bounded(fx) || !zizhan_cam_double_bounded(fy) ||
+        !zizhan_cam_double_bounded(fw) || !zizhan_cam_double_bounded(fh) ||
+        !(fw > 0.0) || !(fh > 0.0)) {
         return 0;
     }
     const double dw = (double)img_w;
@@ -1739,7 +1747,13 @@ static inline int zizhan_cam_map_norm_rect_to_layer(const double norm[4],
                                                     double lx, double ly, double lw, double lh,
                                                     int gravity_mode,
                                                     double out_rect[4]) {
-    if (!norm || !out_rect || !(src_w > 0.0) || !(src_h > 0.0) || !(lw > 1.0) || !(lh > 1.0)) {
+    if (!norm || !out_rect ||
+        !zizhan_cam_double_bounded(norm[0]) || !zizhan_cam_double_bounded(norm[1]) ||
+        !zizhan_cam_double_bounded(norm[2]) || !zizhan_cam_double_bounded(norm[3]) ||
+        !zizhan_cam_double_bounded(src_w) || !zizhan_cam_double_bounded(src_h) ||
+        !zizhan_cam_double_bounded(lx) || !zizhan_cam_double_bounded(ly) ||
+        !zizhan_cam_double_bounded(lw) || !zizhan_cam_double_bounded(lh) ||
+        !(src_w > 0.0) || !(src_h > 0.0) || !(lw > 1.0) || !(lh > 1.0)) {
         return 0;
     }
     double disp_w = lw;

@@ -822,6 +822,35 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(wf2["dhcp_runtime_lost_discover_links"], 1)
             self.assertTrue(any("runtime_links=1" in w for w in doc2["warnings"]))
 
+    def test_du718_pong_vrr_real_scanout_format(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "vrr.txt"
+            j = Path(td) / "vrr.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "PONG VRR: opt-in enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)",
+                        "PONG VRR: target=60 res=0 cur=60 to60=1 to120=0 skips=0 q=0",
+                        "PONG VRR: target=120 res=0 cur=120 to60=1 to120=1 skips=0 q=0",
+                        "PONG VRR: target=60 res=0 cur=60 to60=4 to120=3 skips=0 q=0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sv = json.loads(j.read_text(encoding="utf-8"))["slpi_vrr"]
+            self.assertTrue(sv["vrr_enabled"])
+            self.assertEqual(sv["vrr_target_events"], 3)
+            self.assertEqual(sv["vrr_to60_max"], 4)
+            self.assertEqual(sv["vrr_to120_max"], 3)
+            self.assertEqual(sv["vrr_skips_max"], 0)
+            self.assertEqual(sv["vrr_res_errors"], 0)
+            self.assertEqual(sv["vrr_quarantines"], 0)
+            self.assertEqual(sv["vrr_errors"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

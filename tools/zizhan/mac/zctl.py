@@ -674,6 +674,8 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
     e3_notify_presented_ids: list[str] = []
     outer_fold_power_pass_count = 0
     outer_fold_close_pass_count = 0
+    cam_sweep_pass_count = 0
+    cam_lens_switch_count = 0
     re_mi = re.compile(r"MIInstallerClient\s+bundle=(\S+)\s+ok=(\d)")
     re_exit0 = re.compile(
         r"UIKitApplication:([^\[\s]+)\[[^\]]+\][^\n]*exited due to exit\(0\),\s*ran for\s*(\d+)ms"
@@ -728,6 +730,10 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
             outer_fold_power_pass_count += 1
             if "reason=fold-close" in line:
                 outer_fold_close_pass_count += 1
+        if "ZIZHAN_COMPAT_AUTO: camera_sweep" in line and "pass=1" in line:
+            cam_sweep_pass_count += 1
+        if "ZIZHAN_COMPAT_AUTO: camera_lens" in line:
+            cam_lens_switch_count += 1
     gfxprobe_checks: dict[str, object] | None = None
     if isinstance(gfxprobe, dict):
         arch_name = str(gfxprobe.get("mtl_arch_name") or "").strip()
@@ -794,6 +800,8 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
         "e3_notify_presented_ids": e3_notify_presented_ids,
         "outer_fold_power_pass_count": outer_fold_power_pass_count,
         "outer_fold_close_pass_count": outer_fold_close_pass_count,
+        "cam_sweep_pass_count": cam_sweep_pass_count,
+        "cam_lens_switch_count": cam_lens_switch_count,
     }
 
 
@@ -857,6 +865,15 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
         "ack_after_ms": wifi_obj.get("dhcp_ack_after_ms"),
     }
     gpu_bo_pool = klog_doc.get("gpu_bo_pool") if isinstance(klog_doc, dict) else None
+    slpi_vrr_obj = klog_doc.get("slpi_vrr") if isinstance(klog_doc, dict) else {}
+    vrr_health = {
+        "enabled": bool(slpi_vrr_obj.get("vrr_enabled")) if isinstance(slpi_vrr_obj, dict) else False,
+        "target_events": int(slpi_vrr_obj.get("vrr_target_events") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
+        "to60_max": int(slpi_vrr_obj.get("vrr_to60_max") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
+        "to120_max": int(slpi_vrr_obj.get("vrr_to120_max") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
+        "skips_max": int(slpi_vrr_obj.get("vrr_skips_max") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
+        "errors": int(slpi_vrr_obj.get("vrr_errors") or 0) if isinstance(slpi_vrr_obj, dict) else 0,
+    }
     anomalies = klog_doc.get("gpu_surface_anomalies") if isinstance(klog_doc, dict) else {}
     camera_imx766 = klog_doc.get("camera_imx766") if isinstance(klog_doc, dict) else {}
     sleep_obj = klog_doc.get("sleep") if isinstance(klog_doc, dict) else {}
@@ -913,6 +930,7 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
         "wifi_dhcp_health": wifi_dhcp_health,
         "gpu_surface_anomalies": anomalies or {},
         "gpu_bo_pool": gpu_bo_pool,
+        "vrr_health": vrr_health,
         "camera_imx766": camera_imx766 or {},
         "sleep_health": sleep_health,
         "probes": probes,

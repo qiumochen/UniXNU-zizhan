@@ -568,6 +568,21 @@ static void test_du686_preview_inflight_limiter(void) {
     assert(zizhan_cam_preview_inflight_release(&inflight) == 0u);
 }
 
+static void test_du719_qr_nan_inf_bounds(void) {
+    const double nan_v = 0.0 / 0.0;
+    const double inf_v = 1.0 / 0.0;
+    double norm[4] = {0.2, 0.2, 0.4, 0.4};
+    double rect[4] = {0.0, 0.0, 0.0, 0.0};
+    assert(zizhan_cam_norm_qr_from_ci_bounds(nan_v, 10.0, 50.0, 50.0, 960u, 720u, norm) == 0);
+    assert(zizhan_cam_norm_qr_from_ci_bounds(10.0, 10.0, inf_v, 50.0, 960u, 720u, norm) == 0);
+    assert(zizhan_cam_norm_qr_from_ci_bounds(10.0, -inf_v, 50.0, 50.0, 960u, 720u, norm) == 0);
+    const double bad_norm[4] = {0.1, nan_v, 0.3, 0.3};
+    assert(zizhan_cam_map_norm_rect_to_layer(bad_norm, 960.0, 720.0, 0.0, 0.0, 1080.0, 958.0, 0, rect) == 0);
+    assert(zizhan_cam_map_norm_rect_to_layer(norm, inf_v, 720.0, 0.0, 0.0, 1080.0, 958.0, 0, rect) == 0);
+    assert(zizhan_cam_map_norm_rect_to_layer(norm, 960.0, 720.0, nan_v, 0.0, 1080.0, 958.0, 0, rect) == 0);
+    assert(zizhan_cam_map_norm_rect_to_layer(norm, 960.0, 720.0, 0.0, 0.0, 1080.0, 958.0, 0, rect) == 1);
+}
+
 int main(void) {
     assert(sizeof(ZizhanCamFrameHeader) == 64u);
     test_ae_closed_loop();
@@ -576,6 +591,7 @@ int main(void) {
     test_stride_guards_and_rotated_qr_bbox();
     test_ci_qr_norm_and_layer_transform_math();
     test_du686_preview_inflight_limiter();
+    test_du719_qr_nan_inf_bounds();
 #ifdef ZIZHAN_AVCAP_OBJC_TEST
     test_objc_weak_lifecycle_and_reentrant_dealloc();
 #endif

@@ -202,18 +202,21 @@ def run_wave_phase43(
     if dwell_s > 0:
         time.sleep(dwell_s)
     cam_ops = 0
-    lenses = ("rear1x", "rear06x", "front")
+    # Use verified live ZizhanCompatSuite URL routes: camera/lens?tag=1/4/2 + camera/sweep (3-lens capture)
+    lens_tags = (1, 4, 2)
     for idx in range(cam_rounds):
-        lens = lenses[idx % len(lenses)]
-        cli.open_target(f"zizhancompat://camera/lens?name={lens}")
+        tag = lens_tags[idx % len(lens_tags)]
+        cli.open_target(f"zizhancompat://camera/lens?tag={tag}")
         cam_ops += 1
         if dwell_s > 0:
-            time.sleep(max(0.5, dwell_s * 0.7))
-        cli.open_target("zizhancompat://camera/photo")
+            time.sleep(max(0.5, dwell_s))
+        cli.open_target("zizhancompat://camera/sweep")
         cam_ops += 1
         if dwell_s > 0:
-            time.sleep(max(0.5, dwell_s * 0.7))
-    cli.open_target("zizhancompat://camera/stop")
+            time.sleep(max(0.5, dwell_s * 3.0))
+        cli.open_target("zizhancompat://camera/stop")
+        if dwell_s > 0:
+            time.sleep(max(0.5, dwell_s * 0.5))
     summary["cam_burst_ops"] = cam_ops
     if dwell_s > 0:
         time.sleep(dwell_s)

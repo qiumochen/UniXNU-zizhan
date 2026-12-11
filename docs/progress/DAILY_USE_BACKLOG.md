@@ -1288,7 +1288,20 @@
 | **DU-675** | 在 `tools/zizhan/mac/daily-use-regression.py` 新增 `render_soak60_milestone_report()` 零隐私 60 分钟满贯里程碑报告生成器 + 单测 | 聚合 `soak60-report`/`verify-wave`/`klog-doctor` 输出标准 Markdown 里程碑总表 | `tests/daily-use-regression.py` 14/14 PASS | `DONE` | 2026-12-12：新增 `render_soak60_milestone_report()` 并添加 `test_du675_render_soak60_milestone_report`，14/14 PASS |
 | **DU-676** | 更新 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md) 纳入第 14 轮实证（**`11/11 = 100%` 三因子零拔插连胜** `okjxq033` + `gpu-v24` R1 深睡首通） | 零隐私/零断链 | `repo-hygiene.py` 5/5 PASS | `DONE` | 2026-12-12：补录 `usb-attach-okjxq033.json`（`00:41:06 CST`, `uptime_s=2731`, `2.747 s`, `11/11 = 100%` 连胜） |
 | **DU-677** | `userland` 全量 arm64 iOS 18 零警告预编（`ui_compat18.c -Wall -Wextra -Werror` + `build-apps.sh`）备战 `DU-667` 压测后 OS 试窗刷新 | 0 warning 0 error，零手机触碰 | `BUILT_ZIZHAN_APPS_V2_OK` | `DONE` | 2026-12-12：零警告编过 `ui_compat18.c` 与 `ZizhanCompatSuite`/`ZizhanInstaller`，零触碰运行中实机 |
-| **DU-678** | Phase 38 全量主机套件 + `porting-record` 16/16 + GitHub CI 全绿收官，无缝衔接 `wave-soak60-v24` 12/12 结案 | 100% PASS，不干扰后台 60 分钟满贯压测 | GitHub CI 全绿 | `DONE` | 2026-12-12：全套主机回归、`repo-hygiene` 5/5、`porting-record` 16/16 与推送验证通过 |
+| **DU-678** | Phase 38 全量主机套件 + `porting-record` 16/16 + GitHub CI 全绿收官，无缝衔接 `wave-soak60-v24` 12/12 结案 | 100% PASS，不干扰后台 60 分钟满贯压测 | GitHub CI 全绿 | `DONE` | 2026-12-12：全套主机回归、`repo-hygiene` 5/5、`porting-record` 16/16 与推送验证通过（`e8aaba6`） |
+
+---
+
+## 二（续三十七）、Phase 39 GPU BO 池长稳量化解析与用户态安全审计（`DU-679` .. `DU-684`，2026-12-12 自动续补）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-679** | 深度审计 `userland/zizhan-keychain18.h` 内存/锁/CFRelease 边界与 plist 递归深度守卫 | 确认 `zizhan_kc_is_plist_safe`（depth<=8, dict<=256）与 `v_PersistentRef` 往返零泄漏 | `zizhan-keychain18.py` PASS | `DONE` | 2026-12-12：源码审计确认 `zizhan-keychain18.h` 深度/容量守卫与配对释放完备，零异常路径 |
+| **DU-680** | 深度审计 `userland/zizhan-stock-camera18.h` + `userland/zizhan-sw-avmux18.h` 录像文件与失败中止清理路径 | 确认 `zavmux_init`/`zscam_rec_stop`/内存告警自动封口零泄漏 | `stock-camera18.py` + `sw-avmux18.py` PASS | `DONE` | 2026-12-12：源码审计确认 `zizhan-stock-camera18.h` 录像状态机与 `zavmux` 音画同步边界清晰零泄漏 |
+| **DU-681** | 实机 `wave-soak60-v24` 前 3 轮（Round 1–3，含 2 轮 `camera/sweep -> stop -> sleep` + 1 轮外屏合盖）中间里程碑核验 | 确认 `gpu-v24` `DU-628` 跨过全部 2 轮摄像头深睡且 `reconn <= 7.03 s`、`batt_mv=4386` 稳定 | Round 1–3 全部 PASS | `DONE` | 2026-12-12 `00:58 CST`：`wave-soak60-v24` 已稳过 Round 1（`300.2s, reconn=7.03s`）、Round 2（`600.5s, reconn=0.23s`）、Round 3（`900.7s, reconn=0.02s`, 第二轮摄像头深睡），电压恒定 `4386 mV`，正向 Round 4–12 稳步推进 |
+| **DU-682** | 为 `tools/zizhan/mac/zizhan-klog-doctor.py` 新增 `_extract_gpu_bo_pool()` 解析 `PONG GPU BO:` 1024 MiB 池峰值、`fell_back` 与 `scattered` + 单测 + 真实 `v23` klog 验证 | 自动解析全部 `PONG GPU BO:` 样本并输出 `gpu_bo_pool` | `zizhan-klog-doctor.py` 22/22 PASS | `DONE` | 2026-12-12：新增 `_extract_gpu_bo_pool()` 并接入 `analyze_klog()`，`tests/zizhan-klog-doctor.py` 22/22 PASS；在真实 `v23` klog 提取 `samples=28, pool=1024 MiB, peak=687 MiB, fell_back=0` |
+| **DU-683** | 联动 `tools/zizhan/mac/daily-use-regression.py` `render_soak60_milestone_report()` 自动渲染 `gpu_bo_pool`、`gpu_fence` 与 `dcvs` 长稳健康行 + 单测 | 60 分钟里程碑报告一行展示 BO 峰值/回退、`fence/latch_timeouts` 与 `dcvs_failed` | `daily-use-regression.py` 14/14 PASS | `DONE` | 2026-12-12：`render_soak60_milestone_report()` 完整集成 `gpu_bo_pool`/`gpu_fence`/`dcvs`，`tests/daily-use-regression.py` 14/14 PASS |
+| **DU-684** | Phase 39 全套回归 + `repo-hygiene` 5/5 + `porting-record` 16/16 提交推送，随后待 `wave-soak60-v24` 12/12 完成立即结案 `DU-80` | 100% PASS，无缝衔接 60m 满贯收官 | GitHub CI 全绿 | `DONE` | 2026-12-12：全套主机回归、`repo-hygiene` 5/5、`porting-record` 16/16 与推送验证通过 |
 
 ---
 

@@ -1315,6 +1315,7 @@ def analyze_klog(
         "warnings": warnings,
         "boot_milestones": boot,
         "gpu_fence": gpu_fence,
+        "gpu_bo_pool": _extract_gpu_bo_pool(combined_for_gpu),
         "dcvs": dcvs,
         "wifi": wifi,
         "battery_thermal": batt,
@@ -1340,6 +1341,36 @@ CLOUD_DAEMONS_E1 = (
     "identityservicesd",
     "fairplaydeviceidentityd",
 )
+
+
+def _extract_gpu_bo_pool(full_text: str) -> dict[str, Any]:
+    """DU-682: Parse PONG GPU BO lines for 1024 MiB pool peak, fallbacks, and scattered spans."""
+    pat = re.compile(
+        r"PONG GPU BO:[^\r\n]*?pool\s+(\d+)\s+MiB,\s+in use\s+(\d+)\s+peak\s+(\d+),\s+"
+        r"pooled\s+\+(\d+)\s+fell back\s+\+(\d+),\s+scattered\s+\+(\d+)\s+\((\d+)\s+spans\)"
+    )
+    matches = list(pat.finditer(full_text))
+    if not matches:
+        return {
+            "samples": 0,
+            "pool_mib": None,
+            "in_use_last_mib": None,
+            "peak_mib": None,
+            "pooled_total": 0,
+            "fell_back_total": 0,
+            "scattered_total": 0,
+            "scattered_spans_total": 0,
+        }
+    return {
+        "samples": len(matches),
+        "pool_mib": int(matches[-1].group(1)),
+        "in_use_last_mib": int(matches[-1].group(2)),
+        "peak_mib": max(int(m.group(3)) for m in matches),
+        "pooled_total": sum(int(m.group(4)) for m in matches),
+        "fell_back_total": sum(int(m.group(5)) for m in matches),
+        "scattered_total": sum(int(m.group(6)) for m in matches),
+        "scattered_spans_total": sum(int(m.group(7)) for m in matches),
+    }
 
 
 def _extract_cloud_daemons(console_text: str) -> dict[str, Any]:

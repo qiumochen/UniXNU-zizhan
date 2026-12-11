@@ -768,6 +768,32 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(cd["daemons"]["apsd"]["exit_count"], 0)
             self.assertEqual(cd["daemons"]["mobileactivationd"]["unsupported_aks_selectors"], ["0x2b"])
 
+    def test_du682_gpu_bo_pool_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "klog.txt"
+            j = Path(td) / "out.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "PONG GPU BO: m2 264 x 172 us (max 9308) m3 298 x 99 us (max 2447); pool 1024 MiB, in use 299 peak 682, pooled +264 fell back +0, scattered +0 (0 spans)",
+                        "PONG GPU BO: m2 95 x 242 us (max 7577) m3 102 x 145 us (max 2599); pool 1024 MiB, in use 333 peak 687, pooled +95 fell back +0, scattered +0 (0 spans)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            bp = json.loads(j.read_text(encoding="utf-8"))["gpu_bo_pool"]
+            self.assertEqual(bp["samples"], 2)
+            self.assertEqual(bp["pool_mib"], 1024)
+            self.assertEqual(bp["in_use_last_mib"], 333)
+            self.assertEqual(bp["peak_mib"], 687)
+            self.assertEqual(bp["pooled_total"], 359)
+            self.assertEqual(bp["fell_back_total"], 0)
+            self.assertEqual(bp["scattered_total"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

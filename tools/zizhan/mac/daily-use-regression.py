@@ -809,6 +809,10 @@ def render_soak60_milestone_report(
     sleep_max_s = None
     sleep_unfinished = None
     cloud_running = None
+    bo_pool = None
+    fence_to = None
+    latch_to = None
+    dcvs_fail = None
     if isinstance(verify_wave, dict):
         rl = verify_wave.get("redlines")
         if isinstance(rl, dict):
@@ -823,6 +827,16 @@ def render_soak60_milestone_report(
         cd = klog_doctor.get("cloud_daemons")
         if isinstance(cd, dict):
             cloud_running = cd.get("running_count")
+        bp = klog_doctor.get("gpu_bo_pool")
+        if isinstance(bp, dict) and bp.get("samples"):
+            bo_pool = bp
+        zc = (klog_doctor.get("gpu_fence") or {}).get("zc")
+        if isinstance(zc, dict):
+            fence_to = zc.get("fence_timeouts")
+            latch_to = zc.get("latch_timeouts")
+        gd = (klog_doctor.get("dcvs") or {}).get("gpu")
+        if isinstance(gd, dict):
+            dcvs_fail = gd.get("failed_changes")
 
     verdict = "PASS" if (rounds_done >= rounds_target and not abort_reason and (redlines in (None, 0))) else "FAIL"
     lines = [
@@ -835,6 +849,12 @@ def render_soak60_milestone_report(
     ]
     if redlines is not None:
         lines.append(f"- **内核红线与睡眠转换**：非零红线 `{redlines}`；`sleep_trans_max_s={sleep_max_s}`、`sleep_trans_unfinished={sleep_unfinished}`")
+    if bo_pool is not None:
+        lines.append(
+            f"- **GPU BO 池与零拷贝健康**：峰值 `{bo_pool['peak_mib']}/{bo_pool['pool_mib']} MiB`（`in_use={bo_pool['in_use_last_mib']} MiB`, "
+            f"`fell_back={bo_pool['fell_back_total']}`, `scattered={bo_pool['scattered_total']}`, `samples={bo_pool['samples']}`）；"
+            f"`fence_timeouts={fence_to}` / `latch_timeouts={latch_to}` / `dcvs_failed={dcvs_fail}`"
+        )
     if cloud_running is not None:
         lines.append(f"- **云守护进程存活（E1）**：`{cloud_running}/8` 零崩溃常驻")
     lines += [

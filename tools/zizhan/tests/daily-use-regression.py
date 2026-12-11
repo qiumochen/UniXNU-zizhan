@@ -417,11 +417,25 @@ class DailyUseRegressionTests(unittest.TestCase):
             "redlines": {"nonzero_count": 0},
             "sleep_health": {"sleep_trans_max_s": 0.31, "sleep_trans_unfinished": 0},
         }
-        kd = {"cloud_daemons": {"running_count": 8}}
+        kd = {
+            "cloud_daemons": {"running_count": 8},
+            "gpu_bo_pool": {
+                "samples": 24,
+                "pool_mib": 1024,
+                "in_use_last_mib": 320,
+                "peak_mib": 687,
+                "fell_back_total": 0,
+                "scattered_total": 0,
+            },
+            "gpu_fence": {"zc": {"fence_timeouts": 0, "latch_timeouts": 0}},
+            "dcvs": {"gpu": {"failed_changes": 0}},
+        }
         md = mod.render_soak60_milestone_report(soak, verify_wave=vw, klog_doctor=kd, kernel_tag="gpu-v24")
         self.assertIn("`PASS`", md)
         self.assertIn("`12/12`", md)
         self.assertIn("`8/8`", md)
+        self.assertIn("峰值 `687/1024 MiB`", md)
+        self.assertIn("`fell_back=0`", md)
         self.assertIn("非零红线 `0`", md)
         self.assertIn("| 12 |", md)
 

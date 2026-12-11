@@ -370,10 +370,16 @@ class DailyUseRegressionTests(unittest.TestCase):
             self.assertEqual(cli_bad.returncode, 2)
             self.assertIn("zizhan_debugd=1", cli_bad.stderr)
 
-            # Full canonical silent flags (including NUL-terminated chosen-bootargs.txt) pass soak60 and waves
+            # Full canonical silent flags (including NUL-terminated chosen-bootargs.txt) without dbg-token in ADT must fail (DU-646)
             (root / "phase33-v23-silent.chosen-bootargs.txt").write_bytes(
                 b"zizhan_debugd=1 zizhan_sleep=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1\x00"
             )
+            ok_notok, msg_notok = mod.check_soak_image_bootargs(simg, require_metadata=True)
+            self.assertFalse(ok_notok)
+            self.assertIn("zizhan-dbg-token", msg_notok)
+
+            # With embedded zizhan-dbg-token in full ADT, passes soak60 and waves
+            (stage / "kernel.macho.adt").write_bytes(b"\x00" * 640000 + b"zizhan-dbg-token\x00")
             ok_good, msg_good = mod.check_soak_image_bootargs(simg, require_metadata=True)
             self.assertTrue(ok_good, msg_good)
             cli_ok = subprocess.run(

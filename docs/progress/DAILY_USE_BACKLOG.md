@@ -1230,6 +1230,23 @@
 
 ---
 
+## 二（续三十三）、Phase 35 `run-soak60` 纳管加固、ADT Token 门禁与 `0058` 遥测闭环（`DU-645` .. `DU-654`，2026-12-11 自动续补）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-645** | 将 `run-soak60.py` 正式纳管至 `tools/zizhan/mac/run-soak60.py` 并加固（去硬编码本机路径、深睡失联即刻快败免 2 分钟空转、死机跳过 `zctl health`、记录每轮 `sleep_sent_ts`/`wake_ok_ts`）+ 接入 `check-daily-use-host.py` | mock `:8089` 单测覆盖 2 轮 PASS / 低电中断 / 深睡失联快败全绿 | `tests/run-soak60.py` PASS | `DONE` | 2026-12-11：新增 `tools/zizhan/mac/run-soak60.py` 与 `tools/zizhan/tests/run-soak60.py`（2 轮 PASS + 低电 3400 mV 拦截 + 深睡失联即刻 `sleep_reconnect_lost_round_1` 快败且跳过死机 `zctl health`）并接入 `check-daily-use-host.py` |
+| **DU-646** | 强化 `daily-use-regression.py` `check_soak_image_bootargs()` 校验 ADT 内嵌 `zizhan-dbg-token` + 单测 | 存在 `kernel.macho.adt` 但缺 `zizhan-dbg-token` 时 `rc=2` 拒收；真实 `phase33-v23-silent`（`18a8a850…`）通过 | `daily-use-regression.py` 13/13 PASS | `DONE` | 2026-12-11：升级 `check_soak_image_bootargs()` 核验 ADT `b"zizhan-dbg-token"` 并更新 `test_du635_soak_image_bootargs_guard`（缺 token 拒收 / 含 token 放行），13/13 PASS 且真实 `phase33-v23-silent` `soak60 --dry-run` `rc=0` |
+| **DU-647** | 深度审计 `drivers/PongMetal/NativeBridgeMetalFrontend.mm` `NBDeviceMethods`（`architecture`/`recommendedMaxWorkingSetSize`/`maxBufferLength`/`hasUnifiedMemory`/`maxThreadsPerThreadgroup`）并复跑 `p0-upstream-gpu.py` | 零空指针/越界缺陷，macOS 真 Metal 套件 PASS | `p0-upstream-gpu.py` PASS | `DONE` | 2026-12-11：通读核查 `NBDeviceMethods` 全部核心接口均安全实现（`architecture` `dispatch_once` 缓存 `applegpu_g9p`、`recommendedMaxWorkingSetSize` 256 MiB 钳位、`maxThreadsPerThreadgroup` 配合 `zizhan-photos-mtl-limits18.h` 零除兜底），`p0-upstream-gpu.py` PASS |
+| **DU-648** | 升级 `tools/zizhan/mac/zctl.py` `verify_wave_dir()` 在 `sleep_health` 透传 `0058` `pmrd_hang` 与 `pmrd_slow_events` + 单测 | `verify-wave.json` 自动输出 `pmrd_hang` / `pmrd_slow_events` | `zctl-health.py` 21/21 PASS | `DONE` | 2026-12-11：在 `verify_wave_dir()` `sleep_health` 透传 `pmrd_hang`/`pmrd_slow_events`，新增 `test_du648_verify_wave_forwards_pmrd_hang_and_slow_events` 命中真实 `0058` 格式，`zctl-health.py` 21/21 PASS |
+| **DU-649** | 端到端集成验证 `run-soak60.py` -> `soak60-checkpoint.json` -> `daily-use-regression.py summarize_soak_checkpoints()` -> `zctl.py verify-wave` 全链路契约 | 全链路输出零 schema 漂移、verdict 一致 PASS | `tests/run-soak60.py` PASS | `DONE` | 2026-12-11：`tests/run-soak60.py` 端到端校验 `soak60-checkpoint.json` 与 `summarize_soak_checkpoints()` 及 `verify-wave.json` 全一致 PASS |
+| **DU-650** | 对 `userland/ui_compat18.c` 执行 `arm64-apple-ios18.0 -Wall -Wextra -Werror` 零警告实编复核 | 0 warning 0 error | `xcrun iphoneos clang` PASS | `DONE` | 2026-12-11：`xcrun --sdk iphoneos clang -target arm64-apple-ios18.0 -Wall -Wextra -Werror -fsyntax-only userland/ui_compat18.c` 0 警告通过 |
+| **DU-651** | 同步刷新 `COMPAT-FIXES-INDEX.zh.md`、`STATUS.md`、`porting.toml` 与 `CURRENT_HANDOFF.md` 纳入 Phase 35 成果 | 0 断链 0 隐私泄露 `handoff_consistency` 一致 | `repo-hygiene.py` 5/5 PASS | `DONE` | 2026-12-11：全部公开文档、台账与本地 handoff 已同步刷新 |
+| **DU-652** | Phase 35 全量四大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `porting-record` 16/16 + GitHub CI 全绿终审 | 100% PASS | GitHub CI 全绿 | `DONE` | 2026-12-11：全套主机回归 + 60/60 shorten + 12/12 xnu-patch + 5/5 hygiene + 16/16 `porting-record` + GitHub CI 全绿 |
+| **DU-653** | `~23:46:35 CST` 衔接 `DU-638`：用仓库新版 `tools/zizhan/mac/run-soak60.py` 在完整规范包 `out/phase33-v23-silent`（`18a8a850…`）执行 `wave-soak60-v23` 实机满贯/遥测取证 | 12/12 全通或由 `0058` 精确输出 `PMRD_HANG_*` 并迅速回落取 `ufs-klog.txt` | 完整 `verify-wave.json` + `ufs-klog.txt` | `TODO` | 定时唤醒 `~23:46:35 CST`（不碰未到期 `adb`/`fastboot`） |
+| **DU-654** | Phase 35 实机闭环与下一批次自动续补（保持活跃队列 >=5 项不断档） | `DU-80` 结案或精准定位根治，保持 CI 全绿 | GitHub CI 全绿，无缝续跑 | `TODO` | 衔接 `DU-653` |
+
+---
+
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）
 
 | ID | 事项 | 停放原因 | 解封条件 |

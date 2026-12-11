@@ -48,6 +48,7 @@ def main():
         "usbkick-companion.py",
         "compat-suite-routes.py",
         "zizhan-keychain18.py",
+        "run-soak60.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

@@ -831,6 +831,8 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         "sleep_trans_over_5s": int(sleep_obj.get("sleep_trans_over_5s") or 0) if isinstance(sleep_obj, dict) else 0,
         "sleep_trans_unfinished": int(sleep_obj.get("sleep_trans_unfinished") or 0) if isinstance(sleep_obj, dict) else 0,
         "sleep_aborted_count": int(sleep_obj.get("sleep_aborted_count") or 0) if isinstance(sleep_obj, dict) else 0,
+        "pmrd_hang": sleep_obj.get("pmrd_hang") if isinstance(sleep_obj, dict) else None,
+        "pmrd_slow_events": list(sleep_obj.get("pmrd_slow_events") or []) if isinstance(sleep_obj, dict) else [],
     }
     soak60_summary: dict[str, object] | None = None
     soak_p = wave_dir / "soak60-checkpoint.json"

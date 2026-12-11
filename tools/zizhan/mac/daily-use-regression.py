@@ -213,6 +213,12 @@ def check_soak_image_bootargs(image_path: Path, *, require_metadata: bool = Fals
             False,
             f"refused soak/wave image missing required canonical boot-arg(s) {', '.join(missing)} in {out_dir.name}",
         )
+    adt_file = out_dir / "stage/EFI/UniXNU/kernel.macho.adt"
+    if adt_file.is_file() and b"zizhan-dbg-token" not in adt_file.read_bytes():
+        return (
+            False,
+            f"refused soak/wave image missing embedded zizhan-dbg-token in {adt_file.name}",
+        )
     return True, "ok"
 
 

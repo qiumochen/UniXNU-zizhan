@@ -794,6 +794,26 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(rep["sleep_health"]["sleep_trans_count"], 1)
             self.assertAlmostEqual(rep["sleep_health"]["sleep_trans_max_s"], 0.5, places=2)
             self.assertEqual(rep["sleep_health"]["sleep_trans_unfinished"], 0)
+            self.assertIsNone(rep["sleep_health"]["pmrd_hang"])
+            self.assertEqual(rep["sleep_health"]["pmrd_slow_events"], [])
+
+    def test_du648_verify_wave_forwards_pmrd_hang_and_slow_events(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave-soak60-v23"
+            wd.mkdir(parents=True)
+            (wd / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "ZIZHAN_PMRD_SLOW: task_suspend pid=320 name=ZizhanCompatSuite ms=1420\n"
+                "PMRD_HANG_RD: phase=0x14 traceData=0x0 powerState=9 diskSync=0 diskSyncMs=0 willNotifyStage=2 willNotifyMs=35001\n"
+                "PMRD_HANG_SUSPEND: active=1 count=42 pid=320 name=ZizhanCompatSuite elapsed_ms=34990\n",
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            sh = rep["sleep_health"]
+            self.assertIsInstance(sh["pmrd_hang"], dict)
+            self.assertEqual(sh["pmrd_hang"]["suspend"]["name"], "ZizhanCompatSuite")
+            self.assertEqual(len(sh["pmrd_slow_events"]), 1)
 
 
 if __name__ == "__main__":

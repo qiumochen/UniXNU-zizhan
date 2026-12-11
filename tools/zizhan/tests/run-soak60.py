@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host unit tests for tools/zizhan/mac/run-soak60.py (DU-645 / DU-649)."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+REPO = Path(__file__).resolve().parents[3]
+SCRIPT = REPO / "tools/zizhan/mac/run-soak60.py"
+REGR = REPO / "tools/zizhan/mac/daily-use-regression.py"
+
+
+def _load_mod(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class RunSoak60Tests(unittest.TestCase):
+    def test_dry_run_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = subprocess.run(
+                [sys.executable, str(SCRIPT), "--dry-run", "--rounds", "12", "--out-dir", td, "--no-camera-sweep"],
+                capture_output=True, text=True, check=True, timeout=15,
+            )
+            doc = json.loads(r.stdout)
+            self.assertTrue(doc["ok"])
+            self.assertEqual(doc["schema"], "zizhan-du80-soak60-v1")
+            self.assertEqual(doc["rounds"], 12)
+            self.assertTrue(doc["no_camera_sweep"])
+
+    def test_mock_2round_pass_and_checkpoint_integration(self) -> None:
+        state = {
+            "token": "mock-soak60-token-0123456789abcdef",
+            "batt_mv": 4400,
+            "cpu_thermal_lvl": 0,
+            "zc_tag": 100,
+            "drop_after_power": False,
+            "power_seen": 0,
+            "reboot_requested": False,
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def _auth(self) -> bool:
+                if self.headers.get("Authorization") != f"Bearer {state['token']}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return False
+                return True
+
+            def do_GET(self) -> None:
+                if state["drop_after_power"] and state["power_seen"] > 0:
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                if not self._auth():
+                    return
+                if self.path.startswith("/api/status"):
+                    state["zc_tag"] += 15
+                    body = json.dumps({
+                        "ok": True,
+                        "uptime_ms": 60000,
+                        "inner_display_pwr": 1,
+                        "batt_soc_pct": 99,
+                        "batt_mv": state["batt_mv"],
+                        "batt_ma": -120,
+                        "cpu_thermal_lvl": state["cpu_thermal_lvl"],
+                        "gpu_thermal_lvl": 0,
+                        "zc_flipped_tag": state["zc_tag"],
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/api/klog"):
+                    if "since=0" in self.path:
+                        payload = (
+                            b"Darwin Kernel Version 24.6.0\n"
+                            b"ZIZHAN_STANDBY_BW: sleep-sync-boost -> MM0=6247d09f:1\n"
+                            b"[System Event] [100000000] [INFO] [Subsystem: iopmrd] [Event: Start Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 1, msg 1, tag 1\n"
+                            b"[System Event] [102400000] [INFO] [Subsystem: iopmrd] [Event: Finish Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 1, msg 1, tag 1\n"
+                        )
+                        self.send_response(200)
+                        self.send_header("X-Zizhan-Next-Seq", str(len(payload)))
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    else:
+                        self.send_response(200)
+                        self.send_header("X-Zizhan-Next-Seq", "0")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+                if self.path.startswith("/api/screenshot"):
+                    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 600
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                if not self._auth():
+                    return
+                if "name=power" in self.path:
+                    state["power_seen"] += 1
+                    state["batt_mv"] -= 10
+                if self.path.startswith("/api/reboot"):
+                    state["reboot_requested"] = True
+                body = b'{"ok":true}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tok_f = root / "work/.zizhan-dbg-token"
+                tok_f.parent.mkdir(parents=True)
+                tok_f.write_text(state["token"] + "\n", encoding="utf-8")
+                env = dict(os.environ, ZIZHAN_SRC=str(root))
+
+                # 1. Clean 2-round soak pass + checkpoint & verify-wave integration (DU-649)
+                out1 = root / "pass-run"
+                r1 = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT),
+                        "--host", "127.0.0.1",
+                        "--port", str(port),
+                        "--token-file", str(tok_f),
+                        "--rounds", "2",
+                        "--round-s", "0.05",
+                        "--app-dwell-s", "0",
+                        "--post-stop-s", "0",
+                        "--sleep-wait-s", "0",
+                        "--reconnect-timeout-s", "1.0",
+                        "--hb-interval-s", "0.02",
+                        "--reboot-android",
+                        "--out-dir", str(out1),
+                    ],
+                    env=env, capture_output=True, text=True, check=False, timeout=30,
+                )
+                self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+                self.assertTrue(state["reboot_requested"])
+                rep1 = json.loads((out1 / "soak60-report.json").read_text(encoding="utf-8"))
+                self.assertEqual(rep1["rounds_completed"], 2)
+                self.assertEqual(rep1["abort_reason"], "")
+                self.assertIn("sleep_sent_ts", rep1["series"][0])
+                self.assertIn("wake_ok_ts", rep1["series"][0])
+                self.assertTrue((out1 / "soak60-report.md").is_file())
+                self.assertTrue((out1 / "verify-wave.json").is_file())
+
+                # Cross-check checkpoint compatibility with daily-use-regression.py summarize_soak_checkpoints
+                regr = _load_mod("regr_soak_int", REGR)
+                ckpt = json.loads((out1 / "soak60-checkpoint.json").read_text(encoding="utf-8"))
+                summ = regr.summarize_soak_checkpoints(ckpt)
+                self.assertEqual(summ["verdict"], "PASS")
+                self.assertEqual(summ["completed_rounds"], 2)
+
+                # 2. Low-battery clean guard abort
+                state["batt_mv"] = 3400
+                state["reboot_requested"] = False
+                out2 = root / "lowbatt-run"
+                r2 = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT),
+                        "--host", "127.0.0.1",
+                        "--port", str(port),
+                        "--token-file", str(tok_f),
+                        "--rounds", "2",
+                        "--round-s", "0.05",
+                        "--app-dwell-s", "0",
+                        "--sleep-wait-s", "0",
+                        "--min-mv", "3600",
+                        "--out-dir", str(out2),
+                    ],
+                    env=env, capture_output=True, text=True, check=False, timeout=30,
+                )
+                self.assertEqual(r2.returncode, 1)
+                rep2 = json.loads((out2 / "soak60-report.json").read_text(encoding="utf-8"))
+                self.assertIn("low_battery_3400mV", rep2["abort_reason"])
+
+                # 3. Post-sleep disconnect fast-fail (skips dead-host health/klog loops)
+                state["batt_mv"] = 4300
+                state["power_seen"] = 0
+                state["drop_after_power"] = True
+                out3 = root / "drop-run"
+                r3 = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT),
+                        "--host", "127.0.0.1",
+                        "--port", str(port),
+                        "--token-file", str(tok_f),
+                        "--rounds", "2",
+                        "--round-s", "10.0",
+                        "--app-dwell-s", "0",
+                        "--post-stop-s", "0",
+                        "--sleep-wait-s", "0",
+                        "--reconnect-timeout-s", "0.25",
+                        "--out-dir", str(out3),
+                    ],
+                    env=env, capture_output=True, text=True, check=False, timeout=15,
+                )
+                self.assertEqual(r3.returncode, 1)
+                rep3 = json.loads((out3 / "soak60-report.json").read_text(encoding="utf-8"))
+                self.assertEqual(rep3["abort_reason"], "sleep_reconnect_lost_round_1")
+                self.assertEqual(rep3["klog_bytes"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -314,6 +314,21 @@ def main() -> None:
                 oj = json.loads(oresp.read().decode("utf-8"))
                 assert oj["ok"] is True and oj["dispatched"] == "zizhancompat://gfxprobe", oj
 
+            # DU-500: /api/open rejects control characters / CRLF injection with HTTP 400
+            req_bad = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/open?target=zizhancompat%3A%2F%2Fbad%0d%0ax",
+                data=b"",
+                headers={"Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_bad, timeout=5)
+                raise AssertionError("Expected HTTP 400 for CRLF /api/open target")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400, e.code
+                bj = json.loads(e.read().decode("utf-8"))
+                assert bj.get("error") == "invalid_target", bj
+
             # 3f. Clean remote reboot shuts down server cleanly
             rb_out = run_zctl("reboot", "android")
             assert "android" in rb_out

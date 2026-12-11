@@ -4833,46 +4833,11 @@ static OSStatus zizhan_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef
     int lfd = zizhan_kc_lock_acquire();
     bool readErr = false;
     CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
-    CFStringRef k = zizhan_kc_item_key(query);
     OSStatus outSt = -25300;
-    if (store && k && !readErr) {
-        CFDictionaryRef cur = (CFDictionaryRef)CFDictionaryGetValue(store, k);
-        if (cur && CFGetTypeID(cur) == CFDictionaryGetTypeID()) {
-            CFMutableDictionaryRef upd = CFDictionaryCreateMutableCopy(NULL, 0, cur);
-            if (upd) {
-                const CFIndex n = CFDictionaryGetCount(attrsToUpdate);
-                if (n > 0) {
-                    const void *stackKeys[64], *stackVals[64];
-                    const void **ukeys = stackKeys;
-                    const void **uvals = stackVals;
-                    bool heapAlloc = false;
-                    if (n > 64) {
-                        ukeys = (const void **)malloc((size_t)n * sizeof(void *));
-                        uvals = (const void **)malloc((size_t)n * sizeof(void *));
-                        heapAlloc = true;
-                    }
-                    if (ukeys && uvals) {
-                        CFDictionaryGetKeysAndValues(attrsToUpdate, ukeys, uvals);
-                        for (CFIndex i = 0; i < n; ++i) {
-                            CFDictionarySetValue(upd, ukeys[i], uvals[i]);
-                        }
-                    }
-                    if (heapAlloc) {
-                        free((void *)ukeys);
-                        free((void *)uvals);
-                    }
-                }
-                zizhan_kc_strip_non_plist(upd);
-                CFDictionarySetValue(store, k, upd);
-                CFRelease(upd);
-                if (zizhan_kc_save_locked(store)) {
-                    outSt = 0;
-                }
-            }
+    if (store && !readErr && zizhan_kc_update_matching_store(store, query, attrsToUpdate) > 0) {
+        if (zizhan_kc_save_locked(store)) {
+            outSt = 0;
         }
-    }
-    if (k) {
-        CFRelease(k);
     }
     if (store) {
         CFRelease(store);

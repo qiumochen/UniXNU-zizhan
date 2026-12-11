@@ -208,7 +208,7 @@ def run_tiered_lan_recovery():
             env=dict(base_env, ADB_PRESENT="0"), capture_output=True, text=True, timeout=25,
         )
         assert res1.returncode == 0, res1.stdout + res1.stderr
-        actions1 = lan_log.read_text().splitlines()
+        actions1 = [a for a in lan_log.read_text().splitlines() if a != "preflight-host"]
         assert actions1 == ["status", "usb-reset", "reboot-bootloader"], actions1
 
         # Case 2: USB ADB present but `adb reboot bootloader` fails -> LAN reboot-bootloader fallback -> READY
@@ -221,7 +221,7 @@ def run_tiered_lan_recovery():
             env=dict(base_env, ADB_PRESENT="1"), capture_output=True, text=True, timeout=25,
         )
         assert res2.returncode == 0, res2.stdout + res2.stderr
-        actions2 = lan_log.read_text().splitlines()
+        actions2 = [a for a in lan_log.read_text().splitlines() if a != "preflight-host"]
         assert actions2 == ["reboot-bootloader"], actions2
         new_logs = sorted(set((root / "logs").glob("usb-attach-*.json")) - before_logs)
         assert len(new_logs) == 1, new_logs
@@ -265,7 +265,7 @@ def run_tiered_lan_recovery():
             capture_output=True, text=True, timeout=25,
         )
         assert res3.returncode == 0, res3.stdout + res3.stderr
-        actions3 = lan_log.read_text().splitlines()
+        actions3 = [a for a in lan_log.read_text().splitlines() if a != "preflight-host"]
         assert actions3 == ["usb-reset", "reboot-bootloader"], actions3
         ev3 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_pre)[0].read_text())
         assert any(e.get("phase") == "lan_pre_reset_dwc3" and e.get("ok") is True for e in ev3["events"])
@@ -292,6 +292,27 @@ def run_tiered_lan_recovery():
         ev4 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_z0)[0].read_text())
         assert ev4["reason"] == "NO_FASTBOOT"
         assert (ev4.get("recovery_summary") or {}).get("kicks") == 0, ev4.get("recovery_summary")
+
+        # DU-505: cooldown_advisory snapshot recorded from lan-rescue preflight-host without blocking
+        lan_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'preflight-host':\n"
+            "    print(json.dumps({'usb_cooldown': {'safe_for_fastboot_without_replug': True, 'reason': 'clean_post_reboot_cooldown'}}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        lan_mock.chmod(0o755)
+        before_cd = set((root / "logs").glob("usb-attach-*.json"))
+        plist.write_bytes(ready_plist.read_bytes())
+        res5 = subprocess.run(
+            ["python3", str(local_script), "--timeout", "10", "--settle", "1"],
+            env=base_env,
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res5.returncode == 0, res5.stdout + res5.stderr
+        ev5 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_cd)[0].read_text())
+        assert (ev5.get("cooldown_advisory") or {}).get("reason") == "clean_post_reboot_cooldown", ev5
 
     # DU-383: boot.sh soft cooldown advisory prints warning on stderr without blocking when preflight-host flags cooldown
     boot_sh = SCRIPT.with_name("boot.sh")

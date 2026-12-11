@@ -57,6 +57,22 @@ int main(void) {
     assert(fabs(gyro_sum - 4000.0) < 1e-4);
     assert(fabs(mag_sum - 5000.0) < 1e-4);
 
-    printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry OK)\n");
+    /* DU-501: INT32_MIN / INT32_MAX signed-negation safety, tab delimiters, & vec3 conversion */
+    assert(zizhan_hid_gyro_mag_enabled("foo=1\tzizhan_hid_gyro_mag=1\tbar=2") == 1);
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=10 zizhan_hid_gyro_mag=1") == 1);
+    double gx = 0.0, gy = 0.0, gz = 0.0;
+    zizhan_gyro_mag_convert_vec3(INT32_MIN, 0, INT32_MAX, 1, &gx, &gy, &gz);
+    assert(!isnan(gx) && !isinf(gx) && gx == 4000.0);
+    assert(gy == 0.0);
+    assert(!isnan(gz) && !isinf(gz) && gz == -4000.0);
+    double mx = 0.0, my = 0.0, mz = 0.0;
+    zizhan_gyro_mag_convert_vec3(INT32_MIN, 45250, INT32_MAX, 0, &mx, &my, &mz);
+    assert(!isnan(mx) && !isinf(mx) && mx == 5000.0);
+    assert(fabs(my - (-45.25)) < 1e-6);
+    assert(!isnan(mz) && !isinf(mz) && mz == -5000.0);
+    /* Null output pointers must not crash */
+    zizhan_gyro_mag_convert_vec3(100, 200, 300, 1, NULL, NULL, NULL);
+
+    printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry + DU-501 INT32 extremes OK)\n");
     return 0;
 }

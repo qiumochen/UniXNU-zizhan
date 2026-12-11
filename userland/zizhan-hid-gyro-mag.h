@@ -58,4 +58,23 @@ static inline double zizhan_mag_milli_ut_to_ut(int32_t milli_ut)
     return v;
 }
 
+/* DU-501: Convert a 3-axis SLPI gyro or magnetometer sample safely into bounded iOS HID doubles
+ * (handles INT32_MIN/INT32_MAX without signed negation overflow and null output pointers safely). */
+static inline void zizhan_gyro_mag_convert_vec3(
+    int32_t x, int32_t y, int32_t z, int is_gyro, double *ox, double *oy, double *oz)
+{
+    double vx = is_gyro ? zizhan_gyro_mrad_to_dps(x) : zizhan_mag_milli_ut_to_ut(x);
+    double vy = is_gyro ? zizhan_gyro_mrad_to_dps(y) : zizhan_mag_milli_ut_to_ut(y);
+    double vz = is_gyro ? zizhan_gyro_mrad_to_dps(z) : zizhan_mag_milli_ut_to_ut(z);
+    if (ox) {
+        *ox = vx;
+    }
+    if (oy) {
+        *oy = vy;
+    }
+    if (oz) {
+        *oz = vz;
+    }
+}
+
 #endif /* ZIZHAN_HID_GYRO_MAG_H */

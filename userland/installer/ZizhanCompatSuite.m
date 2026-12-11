@@ -1768,8 +1768,49 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
                 NSData *byPrefData = (__bridge_transfer NSData *)byPrefRef;
                 okKcPref = (byPrefSt == 0 && [byPrefData isEqualToData:qAdd[(__bridge id)kSecValueData]]);
             }
+            /* DU-506: Verify DU-478/DU-497 wildcard svce+sync scan, partial SecItemUpdate, & wildcard delete */
+            NSDictionary *qWildBase = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                                        (__bridge id)kSecAttrService: @"com.zizhan.compatsuite.wildsmoke"};
+            SecItemDelete((__bridge CFDictionaryRef)@{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrService: @"com.zizhan.compatsuite.wildsmoke",
+                (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny,
+            });
+            NSMutableDictionary *w1 = [qWildBase mutableCopy];
+            w1[(__bridge id)kSecAttrAccount] = @"u1";
+            w1[(__bridge id)kSecAttrLabel] = @"keep-lbl";
+            w1[(__bridge id)kSecValueData] = [@"w1-v1" dataUsingEncoding:NSUTF8StringEncoding];
+            NSMutableDictionary *w2 = [qWildBase mutableCopy];
+            w2[(__bridge id)kSecAttrAccount] = @"u2";
+            w2[(__bridge id)kSecAttrSynchronizable] = @YES;
+            w2[(__bridge id)kSecValueData] = [@"w2-v1" dataUsingEncoding:NSUTF8StringEncoding];
+            OSStatus wAdd1 = SecItemAdd((__bridge CFDictionaryRef)w1, NULL);
+            OSStatus wAdd2 = SecItemAdd((__bridge CFDictionaryRef)w2, NULL);
+            OSStatus wUpd1 = SecItemUpdate((__bridge CFDictionaryRef)@{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrService: @"com.zizhan.compatsuite.wildsmoke",
+                (__bridge id)kSecAttrAccount: @"u1",
+            }, (__bridge CFDictionaryRef)@{
+                (__bridge id)kSecValueData: [@"w1-v2" dataUsingEncoding:NSUTF8StringEncoding],
+            });
+            CFTypeRef wAllRef = NULL;
+            OSStatus wScan = SecItemCopyMatching((__bridge CFDictionaryRef)@{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrService: @"com.zizhan.compatsuite.wildsmoke",
+                (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny,
+                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+                (__bridge id)kSecReturnAttributes: @YES,
+            }, &wAllRef);
+            id wAllObj = (__bridge_transfer id)wAllRef;
+            BOOL okKcWild = (wAdd1 == 0 && wAdd2 == 0 && wUpd1 == 0 && wScan == 0 &&
+                             [wAllObj isKindOfClass:[NSArray class]] && [(NSArray *)wAllObj count] >= 2);
+            SecItemDelete((__bridge CFDictionaryRef)@{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrService: @"com.zizhan.compatsuite.wildsmoke",
+                (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny,
+            });
             SecItemDelete((__bridge CFDictionaryRef)qDel);
-            BOOL okKeychain = (kcAdd == 0 && kcGet == 0 && okKcAll && [kcData isEqualToData:qAdd[(__bridge id)kSecValueData]]);
+            BOOL okKeychain = (kcAdd == 0 && kcGet == 0 && okKcAll && okKcWild && [kcData isEqualToData:qAdd[(__bridge id)kSecValueData]]);
             (void)okKcPref;
 
             /* 2. AppGroup */

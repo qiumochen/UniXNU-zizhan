@@ -295,6 +295,27 @@ def build_recovery_summary(events, reason, entered, passed):
     }
 
 
+def collect_cooldown_advisory(tools_dir: Path) -> dict | None:
+    """DU-505: Non-blocking snapshot of lan-rescue preflight-host USB cooldown state for audit logs."""
+    lan_script = Path(os.environ.get("LAN_RESCUE_BIN") or str(tools_dir / "lan-rescue.py"))
+    if not lan_script.is_file():
+        return None
+    try:
+        cmd = ["python3", str(lan_script), "preflight-host"] if lan_script.suffix == ".py" else [str(lan_script), "preflight-host"]
+        res = subprocess.run(
+            cmd,
+            capture_output=True, text=True, timeout=6, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            cd = data.get("usb_cooldown") if isinstance(data, dict) else None
+            if isinstance(cd, dict):
+                return cd
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--enter", action="store_true", help="reboot Android; allow bounded recorded-port cycles")
@@ -318,7 +339,9 @@ def main():
     logs = work / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix="usb-attach-", suffix=".json", dir=logs)
-    attach = Attach(Path(__file__).resolve().parent, args.timeout, args.settle,
+    tools_dir = Path(__file__).resolve().parent
+    cooldown_advisory = collect_cooldown_advisory(tools_dir)
+    attach = Attach(tools_dir, args.timeout, args.settle,
                     args.max_kicks, args.kick_interval, args.initial_wait,
                     pre_reset_dwc3=args.pre_reset_dwc3,
                     zero_fb_max_kicks=args.zero_fb_max_kicks)
@@ -333,6 +356,8 @@ def main():
                            reason=attach.reason, entered=args.enter,
                            recorded_at=datetime.now().astimezone().isoformat(),
                            serial=attach.serial, recovery_summary=summary, events=attach.events)
+            if cooldown_advisory is not None:
+                payload["cooldown_advisory"] = cooldown_advisory
             if hint:
                 payload["diagnostic_hint"] = hint
             json.dump(payload, stream, indent=2)

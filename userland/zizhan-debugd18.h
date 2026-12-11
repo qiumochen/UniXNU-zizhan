@@ -206,6 +206,19 @@ static void zdbg_url_decode(const char *src, size_t src_len, char *dst, size_t d
     dst[j] = '\0';
 }
 
+static bool zdbg_target_is_safe(const char *s) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0u; s[i] != '\0'; ++i) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c < 0x20u || c == 0x7fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool zdbg_query_param(const char *query, const char *key, char *out, size_t out_cap) {
     if (!query || !key || !out || out_cap == 0u) {
         return false;
@@ -1282,6 +1295,11 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
         char target[224] = "";
         if (!zdbg_query_param(query, "target", target, sizeof(target)) || target[0] == '\0') {
             zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_target\"}\n");
+            return;
+        }
+        /* DU-500: Reject control characters / CRLF injection in /api/open target. */
+        if (!zdbg_target_is_safe(target)) {
+            zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_target\"}\n");
             return;
         }
         /* DU-474: Normalize optional "url:" prefix when followed by an explicit URI scheme

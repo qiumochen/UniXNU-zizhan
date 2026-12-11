@@ -63,7 +63,7 @@ static inline CFStringRef zizhan_kc_item_key(CFDictionaryRef dict)
         const UInt8 *bytes = CFDataGetBytePtr((CFDataRef)vPref);
         const CFIndex len = CFDataGetLength((CFDataRef)vPref);
         if (bytes && len > (CFIndex)ZIZHAN_KC_PREF_PREFIX_LEN &&
-            len <= (CFIndex)(ZIZHAN_KC_PREF_PREFIX_LEN + 560u) &&
+            len <= (CFIndex)(ZIZHAN_KC_PREF_PREFIX_LEN + 704u) &&
             memcmp(bytes, ZIZHAN_KC_PREF_PREFIX, ZIZHAN_KC_PREF_PREFIX_LEN) == 0) {
             CFStringRef decoded = CFStringCreateWithBytes(
                 NULL,
@@ -91,9 +91,22 @@ static inline CFStringRef zizhan_kc_item_key(CFDictionaryRef dict)
         zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("atag")), parts[1], sizeof(parts[1]));
         zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("labl")), parts[2], sizeof(parts[2]));
     }
-    char full[560];
-    snprintf(full, sizeof(full), "%s|%s|%s|%s",
-             parts[0][0] ? parts[0] : "genp", parts[1], parts[2], parts[3]);
+    /* DU-497: Preserve 4-part key format when kSecAttrAccessGroup ("agrp") is absent,
+     * and append "|<agrp>" when present so distinct access groups never collide. */
+    char agrp[128];
+    agrp[0] = '\0';
+    CFTypeRef vAgrp = CFDictionaryGetValue(dict, CFSTR("agrp"));
+    if (vAgrp && CFGetTypeID(vAgrp) == CFStringGetTypeID()) {
+        (void)CFStringGetCString((CFStringRef)vAgrp, agrp, sizeof(agrp), kCFStringEncodingUTF8);
+    }
+    char full[704];
+    if (agrp[0]) {
+        snprintf(full, sizeof(full), "%s|%s|%s|%s|%s",
+                 parts[0][0] ? parts[0] : "genp", parts[1], parts[2], parts[3], agrp);
+    } else {
+        snprintf(full, sizeof(full), "%s|%s|%s|%s",
+                 parts[0][0] ? parts[0] : "genp", parts[1], parts[2], parts[3]);
+    }
     CFStringRef res = CFStringCreateWithCString(NULL, full, kCFStringEncodingUTF8);
     if (!res) {
         res = CFStringCreateWithCString(NULL, "genp|||", kCFStringEncodingASCII);
@@ -202,13 +215,13 @@ static inline CFTypeRef zizhan_kc_format_single_item(CFDictionaryRef query, CFDi
     CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
     if (rPref == kCFBooleanTrue && rData != kCFBooleanTrue && rAttr != kCFBooleanTrue) {
         CFStringRef keyStr = zizhan_kc_item_key(entry);
-        char kbuf[560];
+        char kbuf[704];
         kbuf[0] = '\0';
         if (keyStr) {
             (void)CFStringGetCString(keyStr, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
             CFRelease(keyStr);
         }
-        char prefBuf[600];
+        char prefBuf[744];
         int n = snprintf(prefBuf, sizeof(prefBuf), "%s%s", ZIZHAN_KC_PREF_PREFIX, kbuf);
         if (n > 0) {
             size_t ulen = ((size_t)n < sizeof(prefBuf)) ? (size_t)n : (sizeof(prefBuf) - 1u);
@@ -265,10 +278,11 @@ static inline bool zizhan_kc_query_matches_entry(CFDictionaryRef query, CFDictio
     if (!query || !entry) {
         return false;
     }
-    const CFStringRef filterKeys[6] = {
-        CFSTR("class"), CFSTR("svce"), CFSTR("acct"), CFSTR("sdmn"), CFSTR("atag"), CFSTR("labl")
+    const CFStringRef filterKeys[8] = {
+        CFSTR("class"), CFSTR("svce"), CFSTR("acct"), CFSTR("sdmn"),
+        CFSTR("atag"), CFSTR("labl"), CFSTR("agrp"), CFSTR("gena")
     };
-    for (unsigned i = 0; i < 6u; ++i) {
+    for (unsigned i = 0; i < 8u; ++i) {
         CFTypeRef qv = CFDictionaryGetValue(query, filterKeys[i]);
         if (!qv) {
             continue;
@@ -425,6 +439,119 @@ static inline CFIndex zizhan_kc_delete_matching_store(CFMutableDictionaryRef sto
         free((void *)vbuf);
     }
     return removed;
+}
+
+static inline bool zizhan_kc_merge_attrs_into_entry(CFMutableDictionaryRef entry, CFDictionaryRef attrsToUpdate)
+{
+    if (!entry || !attrsToUpdate) {
+        return false;
+    }
+    const CFIndex n = CFDictionaryGetCount(attrsToUpdate);
+    if (n > 0) {
+        const void *ks[64], *vs[64];
+        const void **ukeys = (n <= 64) ? ks : (const void **)malloc((size_t)n * sizeof(void *));
+        const void **uvals = (n <= 64) ? vs : (const void **)malloc((size_t)n * sizeof(void *));
+        if (ukeys && uvals) {
+            CFDictionaryGetKeysAndValues(attrsToUpdate, ukeys, uvals);
+            for (CFIndex i = 0; i < n; ++i) {
+                CFDictionarySetValue(entry, ukeys[i], uvals[i]);
+            }
+        }
+        if (n > 64) {
+            free((void *)ukeys);
+            free((void *)uvals);
+        }
+    }
+    zizhan_kc_strip_return_flags(entry);
+    zizhan_kc_strip_non_plist(entry);
+    return true;
+}
+
+/* DU-497: Update matching entries in store (exact key / v_PersistentRef first, else filtered
+ * scan respecting agrp/gena/sync). Preserves untouched fields (e.g. labl/gena/sync/agrp) and
+ * re-keys atomically if attrsToUpdate changes a primary-key attribute. */
+static inline CFIndex zizhan_kc_update_matching_store(
+    CFMutableDictionaryRef store, CFDictionaryRef query, CFDictionaryRef attrsToUpdate)
+{
+    if (!store || !query || !attrsToUpdate) {
+        return 0;
+    }
+    CFStringRef exactKey = zizhan_kc_item_key(query);
+    if (exactKey) {
+        CFTypeRef cur = CFDictionaryGetValue(store, exactKey);
+        if (cur && CFGetTypeID(cur) == CFDictionaryGetTypeID()) {
+            CFMutableDictionaryRef upd = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)cur);
+            if (upd) {
+                zizhan_kc_merge_attrs_into_entry(upd, attrsToUpdate);
+                CFStringRef newKey = zizhan_kc_item_key(upd);
+                if (newKey && CFStringCompare(newKey, exactKey, 0) != kCFCompareEqualTo) {
+                    CFDictionaryRemoveValue(store, exactKey);
+                    CFDictionarySetValue(store, newKey, upd);
+                } else {
+                    CFDictionarySetValue(store, exactKey, upd);
+                }
+                if (newKey) {
+                    CFRelease(newKey);
+                }
+                CFRelease(upd);
+                CFRelease(exactKey);
+                return 1;
+            }
+        }
+        CFRelease(exactKey);
+    }
+    const CFIndex n = CFDictionaryGetCount(store);
+    if (n <= 0) {
+        return 0;
+    }
+    const void *ks[64], *vs[64];
+    const void **kbuf = (n <= 64) ? ks : (const void **)malloc((size_t)n * sizeof(void *));
+    const void **vbuf = (n <= 64) ? vs : (const void **)malloc((size_t)n * sizeof(void *));
+    CFIndex updated = 0;
+    if (kbuf && vbuf) {
+        CFDictionaryGetKeysAndValues(store, kbuf, vbuf);
+        CFMutableArrayRef matchedKeys = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+        if (matchedKeys) {
+            for (CFIndex i = 0; i < n; ++i) {
+                CFTypeRef ev = vbuf[i];
+                if (kbuf[i] && ev && CFGetTypeID(ev) == CFDictionaryGetTypeID() &&
+                    zizhan_kc_query_matches_entry(query, (CFDictionaryRef)ev)) {
+                    CFArrayAppendValue(matchedKeys, kbuf[i]);
+                }
+            }
+            const CFIndex mn = CFArrayGetCount(matchedKeys);
+            for (CFIndex i = 0; i < mn; ++i) {
+                CFStringRef oldKey = (CFStringRef)CFArrayGetValueAtIndex(matchedKeys, i);
+                CFTypeRef cur = CFDictionaryGetValue(store, oldKey);
+                if (!cur || CFGetTypeID(cur) != CFDictionaryGetTypeID()) {
+                    continue;
+                }
+                CFMutableDictionaryRef upd = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)cur);
+                if (!upd) {
+                    continue;
+                }
+                zizhan_kc_merge_attrs_into_entry(upd, attrsToUpdate);
+                CFStringRef newKey = zizhan_kc_item_key(upd);
+                if (newKey && CFStringCompare(newKey, oldKey, 0) != kCFCompareEqualTo) {
+                    CFDictionaryRemoveValue(store, oldKey);
+                    CFDictionarySetValue(store, newKey, upd);
+                } else {
+                    CFDictionarySetValue(store, oldKey, upd);
+                }
+                if (newKey) {
+                    CFRelease(newKey);
+                }
+                CFRelease(upd);
+                ++updated;
+            }
+            CFRelease(matchedKeys);
+        }
+    }
+    if (n > 64) {
+        free((void *)kbuf);
+        free((void *)vbuf);
+    }
+    return updated;
 }
 
 static inline bool zizhan_kc_query_wants_sync_or_dp(CFDictionaryRef dict)

@@ -638,8 +638,43 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
             ran_ms = int(m_ex.group(2))
             if ran_ms < 2000:
                 voluntary_exit0.append({"bundle_id": m_ex.group(1), "ran_ms": ran_ms})
+    gfxprobe_checks: dict[str, object] | None = None
+    if isinstance(gfxprobe, dict):
+        arch_name = str(gfxprobe.get("mtl_arch_name") or "").strip()
+        arch_valid = bool(arch_name) and arch_name.lower() != "unknown"
+        workset_b = int(gfxprobe.get("mtl_workset_bytes") or 0)
+        workset_ok = workset_b >= (256 * 1024 * 1024)
+        iosurf_ok = bool(gfxprobe.get("iosurface_21504x1_l008") is True)
+        failed: list[str] = []
+        if not arch_valid:
+            failed.append(f"mtl_arch_name={arch_name or 'empty'}")
+        if not workset_ok:
+            failed.append(f"mtl_workset_bytes={workset_b}")
+        if not iosurf_ok:
+            failed.append("iosurface_21504x1_l008=false")
+        max_buf_ok: bool | None = None
+        if "mtl_max_buf_bytes" in gfxprobe:
+            mb = int(gfxprobe.get("mtl_max_buf_bytes") or 0)
+            max_buf_ok = mb >= (256 * 1024 * 1024)
+            if not max_buf_ok:
+                failed.append(f"mtl_max_buf_bytes={mb}")
+        has_uma_ok: bool | None = None
+        if "mtl_has_uma" in gfxprobe:
+            has_uma_ok = bool(gfxprobe.get("mtl_has_uma") is True)
+            if not has_uma_ok:
+                failed.append("mtl_has_uma=false")
+        gfxprobe_checks = {
+            "mtl_arch_valid": arch_valid,
+            "mtl_workset_ok": workset_ok,
+            "iosurface_1d_ok": iosurf_ok,
+            "mtl_max_buf_ok": max_buf_ok,
+            "mtl_has_uma_ok": has_uma_ok,
+            "all_ok": len(failed) == 0,
+            "failed_checks": failed,
+        }
     return {
         "gfxprobe": gfxprobe,
+        "gfxprobe_checks": gfxprobe_checks,
         "photos_gpu_slots": photos_slots,
         "camera_videos_saved": cam_video_saved,
         "mi_install_ok_count": len(mi_ok),
@@ -684,6 +719,10 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
     verdict = "PASS" if (klog_p.is_file() and klog_doc.get("overall_verdict") == "PASS" and redlines == 0) else (
         "NO_KLOG" if not klog_p.is_file() else "FAIL"
     )
+    warnings = list(klog_doc.get("warnings") or []) if isinstance(klog_doc, dict) else []
+    gchk = probes.get("gfxprobe_checks") if isinstance(probes, dict) else None
+    if isinstance(gchk, dict) and not gchk.get("all_ok"):
+        warnings.append("gfxprobe_failed:" + ",".join(str(x) for x in (gchk.get("failed_checks") or [])))
     return {
         "schema": "zizhan-verify-wave-v1",
         "wave": wave_dir.name,
@@ -692,7 +731,7 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         "redline_hits": redlines,
         "gpu_surface_anomalies": anomalies or {},
         "probes": probes,
-        "warnings": list(klog_doc.get("warnings") or []) if isinstance(klog_doc, dict) else [],
+        "warnings": warnings,
         "shot_count": len(shots),
         "valid_shot_count": valid_shots,
         "duplicate_shot_groups": duplicate_shot_groups,

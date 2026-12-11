@@ -280,6 +280,85 @@ static void test_du478_wildcard_store_scan_and_sync_flags(void)
     CFRelease(store);
 }
 
+static void test_du497_access_group_and_partial_update(void)
+{
+    CFMutableDictionaryRef store = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const uint8_t v1[] = { 'a', '1' };
+    const uint8_t v2[] = { 'b', '2' };
+    const uint8_t v3[] = { 'c', '3' };
+    CFDataRef d1 = CFDataCreate(NULL, v1, sizeof(v1));
+    CFDataRef d2 = CFDataCreate(NULL, v2, sizeof(v2));
+    CFDataRef d3 = CFDataCreate(NULL, v3, sizeof(v3));
+
+    /* Same svce+acct in two distinct kSecAttrAccessGroup ("agrp") values must not collide */
+    CFMutableDictionaryRef eA = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(eA, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(eA, CFSTR("svce"), CFSTR("com.shared.svc"));
+    CFDictionarySetValue(eA, CFSTR("acct"), CFSTR("tok"));
+    CFDictionarySetValue(eA, CFSTR("agrp"), CFSTR("TEAM.group.a"));
+    CFDictionarySetValue(eA, CFSTR("labl"), CFSTR("label-keep-a"));
+    CFDictionarySetValue(eA, CFSTR("v_Data"), d1);
+    CFStringRef kA = zizhan_kc_item_key(eA);
+    assert(CFStringCompare(kA, CFSTR("genp|com.shared.svc|tok||TEAM.group.a"), 0) == kCFCompareEqualTo);
+    CFDictionarySetValue(store, kA, eA);
+
+    CFMutableDictionaryRef eB = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(eB, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(eB, CFSTR("svce"), CFSTR("com.shared.svc"));
+    CFDictionarySetValue(eB, CFSTR("acct"), CFSTR("tok"));
+    CFDictionarySetValue(eB, CFSTR("agrp"), CFSTR("TEAM.group.b"));
+    CFDictionarySetValue(eB, CFSTR("v_Data"), d2);
+    CFStringRef kB = zizhan_kc_item_key(eB);
+    assert(CFStringCompare(kB, CFSTR("genp|com.shared.svc|tok||TEAM.group.b"), 0) == kCFCompareEqualTo);
+    CFDictionarySetValue(store, kB, eB);
+    assert(CFDictionaryGetCount(store) == 2);
+
+    /* Partial SecItemUpdate on group.a only changes v_Data while preserving labl and leaving group.b untouched */
+    CFMutableDictionaryRef qUpd = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qUpd, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(qUpd, CFSTR("svce"), CFSTR("com.shared.svc"));
+    CFDictionarySetValue(qUpd, CFSTR("agrp"), CFSTR("TEAM.group.a"));
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(attrs, CFSTR("v_Data"), d3);
+    CFDictionarySetValue(attrs, CFSTR("badNull"), kCFNull);
+    assert(zizhan_kc_update_matching_store(store, qUpd, attrs) == 1);
+
+    CFDictionaryRef curA = (CFDictionaryRef)CFDictionaryGetValue(store, kA);
+    assert(curA != NULL);
+    assert(CFEqual(CFDictionaryGetValue(curA, CFSTR("v_Data")), d3));
+    assert(CFEqual(CFDictionaryGetValue(curA, CFSTR("labl")), CFSTR("label-keep-a")));
+    assert(!CFDictionaryContainsKey(curA, CFSTR("badNull")));
+
+    CFDictionaryRef curB = (CFDictionaryRef)CFDictionaryGetValue(store, kB);
+    assert(curB != NULL && CFEqual(CFDictionaryGetValue(curB, CFSTR("v_Data")), d2));
+
+    /* Update that renames acct atomically re-keys store without leaving stale duplicate */
+    CFMutableDictionaryRef renameAttrs = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(renameAttrs, CFSTR("acct"), CFSTR("tok-renamed"));
+    assert(zizhan_kc_update_matching_store(store, qUpd, renameAttrs) == 1);
+    assert(CFDictionaryGetCount(store) == 2);
+    assert(!CFDictionaryContainsKey(store, kA));
+    assert(CFDictionaryContainsKey(store, CFSTR("genp|com.shared.svc|tok-renamed||TEAM.group.a")));
+
+    CFRelease(renameAttrs);
+    CFRelease(attrs);
+    CFRelease(qUpd);
+    CFRelease(kB);
+    CFRelease(eB);
+    CFRelease(kA);
+    CFRelease(eA);
+    CFRelease(d3);
+    CFRelease(d2);
+    CFRelease(d1);
+    CFRelease(store);
+}
+
 int main(void)
 {
     test_item_key();
@@ -287,6 +366,7 @@ int main(void)
     test_match_limit_all();
     test_du453_persistent_ref_numeric_limit_and_key_tag();
     test_du478_wildcard_store_scan_and_sync_flags();
-    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef, atag, wildcard sync/dp)\n");
+    test_du497_access_group_and_partial_update();
+    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef, atag, wildcard sync/dp, agrp/partial-update)\n");
     return 0;
 }

@@ -610,6 +610,43 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(pr["mi_install_fail_count"], 1)
             self.assertEqual(pr["voluntary_exit0_procs"], [{"bundle_id": "p3.xyz.yyyue.esign", "ran_ms": 332}])
 
+    def test_du504_verify_wave_gfxprobe_assertions(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Passing gfxprobe with all 5 expected Metal + IOSurface properties
+            w_ok = Path(td) / "wave_ok"
+            w_ok.mkdir(parents=True)
+            (w_ok / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                'ZIZHAN_COMPAT_GFXPROBE: {"ok":1,"iosurface_21504x1_l008":true,'
+                '"mtl_arch_name":"applegpu_g9p","mtl_workset_bytes":268435456,'
+                '"mtl_max_buf_bytes":268435456,"mtl_has_uma":true}\n',
+                encoding="utf-8",
+            )
+            rep_ok = zctl.verify_wave_dir(w_ok)
+            chk_ok = rep_ok["probes"]["gfxprobe_checks"]
+            self.assertTrue(chk_ok["all_ok"])
+            self.assertEqual(chk_ok["failed_checks"], [])
+            self.assertFalse(any(w.startswith("gfxprobe_failed:") for w in rep_ok["warnings"]))
+
+            # 2) Degraded gfxprobe (Unknown arch + 0 workset) emits structured warning
+            w_bad = Path(td) / "wave_bad"
+            w_bad.mkdir(parents=True)
+            (w_bad / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                'ZIZHAN_COMPAT_GFXPROBE: {"ok":1,"iosurface_21504x1_l008":true,'
+                '"mtl_arch_name":"Unknown","mtl_workset_bytes":0,"mtl_max_buf_bytes":0,"mtl_has_uma":false}\n',
+                encoding="utf-8",
+            )
+            rep_bad = zctl.verify_wave_dir(w_bad)
+            chk_bad = rep_bad["probes"]["gfxprobe_checks"]
+            self.assertFalse(chk_bad["all_ok"])
+            self.assertIn("mtl_arch_name=Unknown", chk_bad["failed_checks"])
+            self.assertIn("mtl_workset_bytes=0", chk_bad["failed_checks"])
+            self.assertIn("mtl_max_buf_bytes=0", chk_bad["failed_checks"])
+            self.assertIn("mtl_has_uma=false", chk_bad["failed_checks"])
+            self.assertTrue(any(w.startswith("gfxprobe_failed:") for w in rep_bad["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

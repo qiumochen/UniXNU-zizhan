@@ -410,17 +410,49 @@ def audit_rollback(
     return report
 
 
+def preflight_host(src_root: Path, min_free_gib: float = 10.0) -> dict[str, Any]:
+    """DU-287: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes)."""
+    import shutil
+
+    diag = offline_diagnose(src_root)
+    disk_target = src_root if src_root.exists() else Path.home()
+    du = shutil.disk_usage(disk_target)
+    free_gib = round(du.free / (1024**3), 2)
+    disk_ok = free_gib >= min_free_gib
+    tools_found = {
+        "python3": bool(shutil.which("python3")),
+        "adb": bool(shutil.which("adb")),
+        "fastboot": bool(shutil.which("fastboot")),
+    }
+    return {
+        "schema": "zizhan-host-preflight-v1",
+        "ok": bool(diag["ok"] and disk_ok and tools_found["python3"]),
+        "free_disk_gib": free_gib,
+        "min_free_gib": min_free_gib,
+        "disk_ok": disk_ok,
+        "tools": tools_found,
+        "host_anchors": diag["host_anchors"],
+        "handoff_consistency": diag["handoff_consistency"],
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "action",
-        choices=("status", "usb-reset", "adb-tcp", "reboot", "reboot-bootloader", "recover-usb", "audit-rollback", "diagnose"),
+        choices=("status", "usb-reset", "adb-tcp", "reboot", "reboot-bootloader", "recover-usb", "audit-rollback", "diagnose", "preflight-host"),
     )
     ap.add_argument("--host", default="", help="Explicit phone LAN IP (default: auto-discover via ARP)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--token-file", type=Path, default=default_token_file())
     ap.add_argument("--check-device", action="store_true", help="Also verify Android dual roots + LAN rescue daemon")
     args = ap.parse_args()
+
+    if args.action == "preflight-host":
+        src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+        rep = preflight_host(src_root)
+        print(json.dumps(rep, ensure_ascii=False))
+        return 0 if rep["ok"] else 1
 
     if args.action == "diagnose":
         src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))

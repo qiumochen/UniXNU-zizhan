@@ -228,6 +228,21 @@ def main() -> None:
             assert ddoc["handoff_consistency"]["checked"] == 1
             assert len(ddoc["usb_fastboot_recovery_steps"]) >= 3
 
+            # DU-287: Read-only host preflight verifies disk, python3, sealed anchors & handoff hashes
+            r_pf = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_pf.returncode == 0, r_pf.stdout + r_pf.stderr
+            pfdoc = json.loads(r_pf.stdout)
+            assert pfdoc["schema"] == "zizhan-host-preflight-v1"
+            assert pfdoc["ok"] is True and pfdoc["disk_ok"] is True
+            assert pfdoc["tools"]["python3"] is True
+            assert pfdoc["handoff_consistency"]["checked"] == 1
+
             # Tampered SHA-256 in CURRENT_HANDOFF.md must fail audit-rollback
             (root / "work/CURRENT_HANDOFF.md").write_text(
                 "- Active image: `out/video-8/pong-xnu-initial.img` SHA-256 `deadbeefcafe1234`\n",

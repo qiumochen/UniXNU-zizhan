@@ -161,12 +161,40 @@ static void test_du241_multitouch_id_reuse_and_fold_seam_bounds(void) {
   }
 }
 
+static void test_du282_1000_random_window_geometry_fuzz(void) {
+  /* DU-282: 1,000 randomized Split View / Stage Manager / outer-panel geometry & hot-switch fuzz */
+  const ZizhanOuterRect inner = {0.0, 0.0, 1080.0, 958.0};
+  uint32_t rng = 0x51a7f00du;
+  for (unsigned i = 0u; i < 1000u; ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    const int outer_active = (int)(rng & 1u);
+    const int applied = (int)((rng >> 1) & 1u);
+    const double wx = (double)((rng >> 4) % 400u);
+    const double wy = (double)((rng >> 12) % 300u);
+    const double ww = (double)(200u + ((rng >> 18) % 900u));
+    const double wh = (double)(200u + ((rng >> 22) % 800u));
+    const ZizhanOuterRect win = {wx, wy, ww, wh};
+    ZizhanOuterRect out = {-1.0, -1.0, -1.0, -1.0};
+    const int act = zizhan_outer_fit_compute(outer_active, applied, inner, win, &out);
+    assert(act == ZIZHAN_OUTER_FIT_NOOP || act == ZIZHAN_OUTER_FIT_APPLY || act == ZIZHAN_OUTER_FIT_RESTORE);
+    if (act != ZIZHAN_OUTER_FIT_NOOP) {
+      assert(isfinite(out.x) && isfinite(out.y) && isfinite(out.w) && isfinite(out.h));
+      assert(out.w >= 539.0 && out.w <= 1081.0 && out.h >= 957.0 && out.h <= 959.0);
+    }
+    /* Non-fullscreen floating window when !applied must never be clobbered on fold */
+    if (outer_active && !applied && (ww < 900.0 || wh < 850.0)) {
+      assert(act == ZIZHAN_OUTER_FIT_NOOP);
+    }
+  }
+}
+
 int main(void) {
   test_du206_lid_and_outer_edge();
   test_du207_vrr_cadence_and_wrap();
   test_du208_als_hysteresis_and_low_ramp();
   test_du209_outer_window_geometry_guards();
   test_du241_multitouch_id_reuse_and_fold_seam_bounds();
-  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards, DU-241 stress)");
+  test_du282_1000_random_window_geometry_fuzz();
+  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards, DU-241/DU-282 1000-fuzz)");
   return 0;
 }

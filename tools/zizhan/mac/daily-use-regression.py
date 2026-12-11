@@ -77,6 +77,12 @@ MODE_SPECS: dict[str, dict[str, Any]] = {
         "round_sleep_s": 0,
         "default_timeout_s": 5400,
     },
+    "usb-trend": {
+        "description": "Offline USB-A fastboot attach history trend analyzer (pass rate, dt_fb P50/P90, kick recovery, streak alert)",
+        "rounds": 1,
+        "round_sleep_s": 0,
+        "default_timeout_s": 60,
+    },
 }
 
 WAVE_CATALOG: list[dict[str, Any]] = [
@@ -605,11 +611,106 @@ def format_wave_report_markdown(plan: dict[str, Any], results: list[dict[str, An
     return "\n".join(lines)
 
 
+def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
+    """DU-286: Aggregate historical usb-attach-*.json logs into pass-rate, dt_fb P50/P90, and streak alerts."""
+    rows: list[dict[str, Any]] = []
+    dt_vals: list[float] = []
+    pass_cnt = 0
+    kicks0_pass = 0
+    total_kicks = 0
+    kick_recov = 0
+    cur_fail_streak = 0
+    max_fail_streak = 0
+    for p in sorted(log_paths, key=lambda x: x.stat().st_mtime if x.is_file() else 0):
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        status_s = str(doc.get("status") or "").upper()
+        ok = bool(doc.get("ok")) if "ok" in doc else (status_s in ("PASS", "READY", "OK"))
+        evs = doc.get("events") if isinstance(doc.get("events"), list) else []
+        rs = doc.get("recovery_summary") if isinstance(doc.get("recovery_summary"), dict) else {}
+        if "kicks" in doc:
+            kicks = int(doc.get("kicks") or 0)
+        elif "kicks" in rs:
+            kicks = int(rs.get("kicks") or 0)
+        else:
+            kicks = sum(1 for ev in evs if isinstance(ev, dict) and ev.get("phase") == "kick")
+        dt = rs.get("dt_to_fastboot_s")
+        if dt is None and evs:
+            t0 = None
+            for ev in evs:
+                if not isinstance(ev, dict):
+                    continue
+                if t0 is None and isinstance(ev.get("at"), (int, float)):
+                    t0 = float(ev["at"])
+                if ev.get("phase") in ("ready", "fastboot_ready") and ev.get("elapsed_s") is not None:
+                    dt = float(ev["elapsed_s"])
+                    break
+                fb = ev.get("fastboot")
+                if isinstance(fb, list) and len(fb) > 0 and t0 is not None and isinstance(ev.get("at"), (int, float)):
+                    dt = round(max(0.0, float(ev["at"]) - t0), 2)
+                    break
+        total_kicks += kicks
+        if ok:
+            pass_cnt += 1
+            cur_fail_streak = 0
+            if kicks == 0:
+                kicks0_pass += 1
+            else:
+                kick_recov += 1
+            if isinstance(dt, (int, float)) and dt >= 0:
+                dt_vals.append(float(dt))
+        else:
+            cur_fail_streak += 1
+            if cur_fail_streak > max_fail_streak:
+                max_fail_streak = cur_fail_streak
+        rows.append({"file": p.name, "ok": ok, "kicks": kicks, "dt_to_fastboot_s": dt})
+
+    total = len(rows)
+    dt_stats = summarize_latencies(dt_vals) if dt_vals else {"count": 0, "p50": None, "p95": None, "max": None}
+    return {
+        "schema": "zizhan-usb-trend-v1",
+        "total_runs": total,
+        "pass_count": pass_cnt,
+        "fail_count": total - pass_cnt,
+        "pass_rate_pct": round((pass_cnt * 100.0 / total), 1) if total > 0 else 0.0,
+        "kicks0_pass_count": kicks0_pass,
+        "total_kicks": total_kicks,
+        "kick_recoveries": kick_recov,
+        "max_fail_streak": max_fail_streak,
+        "streak_alert": max_fail_streak >= 2,
+        "dt_to_fastboot_s": dt_stats,
+        "runs": rows[-20:],
+    }
+
+
+def format_usb_trend_markdown(summary: dict[str, Any]) -> str:
+    dt = summary.get("dt_to_fastboot_s") or {}
+    return "\n".join(
+        [
+            "# USB-A Fastboot 历史附着趋势报告",
+            "",
+            "| 指标 | 统计值 |",
+            "| --- | --- |",
+            f"| 总轮数 / 通过 | `{summary['pass_count']}/{summary['total_runs']}` (`{summary['pass_rate_pct']}%`) |",
+            f"| `kicks=0` 一次直通 | `{summary['kicks0_pass_count']}` |",
+            f"| `usbkick` 恢复次数 / 总次数 | `{summary['kick_recoveries']}/{summary['total_kicks']}` |",
+            f"| `dt_to_fastboot_s` P50 / P95 / Max | `{dt.get('p50')}` / `{dt.get('p95')}` / `{dt.get('max')}` s |",
+            f"| 最大连续失败 / 熔断告警 | `{summary['max_fail_streak']}` (`alert={summary['streak_alert']}`) |",
+            "",
+        ]
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", choices=sorted(MODE_SPECS), default="smoke")
     ap.add_argument("--image", default="", help="Path to silent pong-xnu-initial.img")
     ap.add_argument("--klog-dir", default="", help="Directory of historical klogs for --mode trend")
+    ap.add_argument("--usb-log-dir", default="", help="Directory of usb-attach-*.json logs for --mode usb-trend")
     ap.add_argument("--wave", default="all", help="Comma-separated wave ids for --mode waves (all,wave-a,wave-b,gyromag,wave-c,soak60)")
     ap.add_argument("--out-dir", default="/tmp/zizhan-daily-regression")
     ap.add_argument("--runs", type=int, default=None)
@@ -618,6 +719,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Validate safety guards & emit plan without touching device")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.mode == "usb-trend":
+        udir = Path(args.usb_log_dir) if args.usb_log_dir else Path(args.out_dir)
+        logs = sorted(p for p in udir.glob("usb-attach-*.json") if p.is_file())
+        summary = aggregate_usb_attach_trends(logs)
+        if args.json:
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+        else:
+            print(format_usb_trend_markdown(summary))
+        return 0 if summary["total_runs"] > 0 else 1
 
     if args.mode == "trend":
         kdir = Path(args.klog_dir) if args.klog_dir else Path(args.out_dir)

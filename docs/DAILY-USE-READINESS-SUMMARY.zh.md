@@ -6,8 +6,8 @@
 本报告面向评估 Xiaomi MIX Fold 2（SM8475）运行 iPadOS 18.7.10（`22H374`）的**日常主力机就绪程度**，客观汇总 **12 大核心子系统**的实机定量证据、主机回归门禁覆盖、已知硬件/引擎边界，以及仅剩的 15 分钟人工在场签收项。
 
 - 相关总台账见 [docs/progress/DAILY_USE_BACKLOG.md](progress/DAILY_USE_BACKLOG.md)。
-- 50 款第三方应用兼容明细见 [APP-COMPAT-MATRIX.zh.md](APP-COMPAT-MATRIX.zh.md)。
-- 系统架构与排障细节见 [DAILY-USE-ARCHITECTURE.zh.md](DAILY-USE-ARCHITECTURE.zh.md) 与 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
+- 60 款第三方应用兼容明细见 [APP-COMPAT-MATRIX.zh.md](APP-COMPAT-MATRIX.zh.md)。
+- 系统架构与排障细节见 [DAILY-USE-ARCHITECTURE.zh.md](DAILY-USE-ARCHITECTURE.zh.md)、[SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md) 与 [USB-A Fastboot 35 轮取证复盘](research/2026-12-11-usb-fastboot-forensics.md)。
 
 ---
 
@@ -24,9 +24,9 @@
 | 7 | **相机、Metal SoftISP 与录像** | `NIGHT_READY` | 原版 `Camera.app` 0 崩溃取景、三摄（`0.6x`/`1x`/前置）拍照保存至系统相册与缩略图回显；**Adreno 730 Metal Compute SoftISP v2** 实机 750+ 帧（20× 切镜头，暗室色偏 `C=0.074`，96× 内核提速）；**Wave A 实机验真原版相机零 VPU 双轨 MJPEG+LPCM 录像**（`13.13 MiB`, 41 帧 + 207,055 音频样本, `drift_ms=67`, 含 `tkhd` 四向旋转矩阵与 `<512 MiB` 磁盘保护）直入 `Photos` 且 `ZizhanCompatSuite` 录像 `photos_ok=1` | `CAM-04` 白天自然光主观画质归 `PARK-02`；`IMX766` 主摄 `CSID_0 RDI0` 硬件定界停放（`DU-14`），默认 `OV13B10` 稳定回退 |
 | 8 | **视频硬件解码（`VPU-05`）** | `DAILY_READY` | `VPU-05` 1080p H.264/HEVC `VideoToolbox` 零拷贝硬解默认开启（Stages 1..11，`114–194 fps`，`quarantine=0`）；Safari 1080p 弹幕播放全彩零花屏；>1080p/10-bit 自动安全回退软解；256 组畸形码流模糊测试 0 越界 | `VPU-ENC` 硬编因 SM8475 EL2 对非安全写 Venus SMR 注入 SError 定界停放（`DU-30`），录像已改走零 VPU 软件直通方案 |
 | 9 | **系统原生应用（18/18）** | `DAILY_READY` | 18/18 原生系统 App 0 崩溃（含 `0054` 修复 `Maps`、Carbon 第 2 轮 `_MTLDevice` limits + VisionKit/MPS 守卫彻底修复原生 `Photos.app` 图库网格与全屏大图浏览、`Safari`、`Files`、`Notes` 中文拼音选词、`Settings`、`Calendar`/`Reminders`/`Contacts`/`Clock`） | `Weather` 实时预报依赖 Apple 服务端与蜂窝/位置服务不可用 |
-| 10 | **第三方 App 侧载生态（50 款）** | `DAILY_READY` | 5/5 中文商业 App（**Bilibili / 小红书 / Kumone / SenPlayer / 微信**）冷启与深水交互全通（XNU `0055` 根治微信 70.25 s `kGUARD_EXC_MOD_REFS`）；累计 **36 款已实机安装 / 31 款渲染 PASS + 14 款纯原生预检 `READY_FOR_DEVICE`**（共 **50 款**）；覆盖升级保数据（`DU-60`）、FAT64 重签与 `:8088` 并发/余量/符号链接防逃逸保护完备 | 加密 FairPlay IPA（`cryptid=1`）显式拦截；Flutter 3.29+/Impeller 强制依赖 Turnip 缺失的 Apple GPU Family 扩展（4 款已定界）；账号扫码/短信登录态归 `PARK-06` |
-| 11 | **音频与触感通路** | `SILENT_VERIFIED` | 硬件实证底扬 `0x42` TDM slot 1 收到完整 1 kHz 波形 + 听筒↔双扬会中热切 `2/2`；`dry=1` 静音锁不变量覆盖全部打断与深睡唤醒路径 | `M1` 外放实声响度、主麦人声清晰度与 X 轴马达手感需用户物理在场签收（`PARK-01`） |
-| 12 | **运维自救、回退链与 CI 门禁** | `DAILY_READY` | 非破坏性双根卷（64 GiB 活跃卷 + 19.4 GiB 完整回退卷，零 Android 分区写入）；Android `:8090`/`:5555` 局域网双通道常驻与冷 ARP 子网兜底 + 分层 `usb-attach`/`boot.sh` 自救；`klog-doctor`（12 项红线 + UI/遥测崩溃分栏 + DHCP 分档）+ `crash-triage`（6 大类归因）+ `daily-use-regression --mode waves` 分波剧本 + `static-audit-shorten`（45 目标）+ 三大主机套件 + GitHub Actions CI 全绿（已累计 **200+ 项 `DONE`**） | 后置 USB-A fastboot 偶发未枚举机理与物理重插指引已归档；M3 离电脑启动 RAM 预演归 `PARK-04` |
+| 10 | **第三方 App 侧载生态（60 款）** | `DAILY_READY` | 5/5 中文商业 App（**Bilibili / 小红书 / Kumone / SenPlayer / 微信**）冷启与深水交互全通（XNU `0055` 根治微信 70.25 s `kGUARD_EXC_MOD_REFS`）；累计 **36 款已实机安装 / 31 款渲染 PASS + 24 款零 Flutter 纯原生预检 `READY_FOR_DEVICE`**（共 **60 款**）；覆盖升级保数据（`DU-60`）、FAT64/超大 Entitlements 重签、`:8088` 原子互斥/断流 `.part` 清理与 `WARN_MISSING_RPATH_DYLIB` 自动预检完备 | 加密 FairPlay IPA（`cryptid=1`）显式拦截；Flutter 3.29+/Impeller 依赖 Turnip 缺失的 Apple GPU Family 扩展（4 款已定界）；`SameBoy` 已定位至 `sdk 27.1` 缺失 `@rpath/libswiftCoreMedia.dylib`；账号扫码/短信登录态归 `PARK-06` |
+| 11 | **音频与触感通路** | `SILENT_VERIFIED` | 硬件实证底扬 `0x42` TDM slot 1 收到完整 1 kHz 波形 + 听筒↔双扬会中热切 `2/2`；`dry=1` 静音锁不变量覆盖全部打断、256 轮连发与深睡唤醒路径 | `M1` 外放实声响度、主麦人声清晰度与 X 轴马达手感需用户物理在场签收（`PARK-01`） |
+| 12 | **运维自救、回退链与 CI 门禁** | `DAILY_READY` | 非破坏性双根卷（64 GiB 活跃卷 + 19.4 GiB 完整回退卷，零 Android 分区写入）；Android `:8090`/`:5555` 局域网双通道常驻 + 分层 `usb-attach`/`boot.sh` 自救 + `lan-rescue preflight-host`；`klog-doctor` + `crash-triage`（含 `TELEMETRY_BG_CRASH`/`EXC_RESOURCE`）+ `zctl triage --md` + `daily-use-regression --mode waves/usb-trend` + `static-audit-shorten`（45 目标）+ 三大主机套件 + GitHub Actions CI 全绿（已累计 **250+ 项 `DONE`**） | 35 轮 USB-A fastboot 取证复盘与 `combo-bc` 合并波次无侵入缓解已落地；M3 离电脑启动 RAM 预演归 `PARK-04` |
 
 ---
 

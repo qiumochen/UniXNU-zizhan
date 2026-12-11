@@ -208,6 +208,33 @@ class DailyUseRegressionTests(unittest.TestCase):
             self.assertIn("DU-172", dc["wave_plan"]["waves"][0]["items"])
             self.assertIn("DU-121", dc["wave_plan"]["waves"][0]["items"])
 
+    def test_du286_usb_attach_trend_aggregator(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            udir = Path(td)
+            samples = [
+                ("usb-attach-01.json", {"ok": True, "kicks": 0, "recovery_summary": {"dt_to_fastboot_s": 7.4}}),
+                ("usb-attach-02.json", {"ok": True, "kicks": 0, "recovery_summary": {"dt_to_fastboot_s": 11.8}}),
+                ("usb-attach-03.json", {"ok": False, "kicks": 2, "recovery_summary": {"dt_to_fastboot_s": None}}),
+                ("usb-attach-04.json", {"ok": False, "kicks": 2, "recovery_summary": {"dt_to_fastboot_s": None}}),
+            ]
+            for name, obj in samples:
+                (udir / name).write_text(json.dumps(obj), encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), "--mode", "usb-trend", "--usb-log-dir", str(udir), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            doc = json.loads(res.stdout)
+            self.assertEqual(doc["schema"], "zizhan-usb-trend-v1")
+            self.assertEqual(doc["total_runs"], 4)
+            self.assertEqual(doc["pass_count"], 2)
+            self.assertEqual(doc["kicks0_pass_count"], 2)
+            self.assertEqual(doc["total_kicks"], 4)
+            self.assertEqual(doc["kick_recoveries"], 0)
+            self.assertEqual(doc["max_fail_streak"], 2)
+            self.assertTrue(doc["streak_alert"])
+            md = mod.format_usb_trend_markdown(doc)
+            self.assertIn("USB-A Fastboot 历史附着趋势报告", md)
+
 
 if __name__ == "__main__":
     unittest.main()

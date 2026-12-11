@@ -159,4 +159,37 @@ int main(void) {
   pong_wifi_dhcp_timeline_link(&tl,true,220500);
   assert(pong_wifi_dhcp_ps_inhibit(&tl,220500)==1);
   assert(pong_wifi_dhcp_ps_inhibit(&tl,220500+PONG_WIFI_DHCP_PS_HOLD_MS)==0);
+
+  /* DU-278: 50 consecutive multi-AP BSSID roaming re-associations & DHCP renewals + malformed zero-len guard */
+  struct pong_wifi_lease_tracker roam={0};
+  for(unsigned r=0;r<50;++r){
+    const uint64_t t_ms=500000ULL+(uint64_t)r*20000ULL;
+    const uint64_t t_sec=10000ULL+(uint64_t)r*100ULL;
+    pong_wifi_dhcp_timeline_link(&tl,false,t_ms);
+    pong_wifi_lease_link(&roam,false);
+    pong_wifi_dhcp_timeline_link(&tl,true,t_ms+200ULL);
+    pong_wifi_lease_link(&roam,true);
+    assert(pong_wifi_dhcp_ps_inhibit(&tl,t_ms+200ULL)==1);
+    unsigned char rq[8]={1,0,0,0,(unsigned char)(100+(r&0x7f)),0,0,0};
+    unsigned char ackp[280];
+    memcpy(ackp,b,sizeof ackp);
+    memcpy(ackp+240,options,sizeof options);
+    ackp[4]=rq[4];
+    struct pong_wifi_lease lr={0};
+    assert(pong_wifi_dhcp_fields(ackp,240+sizeof options,mac,&lr)==5);
+    lr.dns[0][3]=(unsigned char)(10+(r%200));
+    pong_wifi_lease_packet(&roam,true,3,rq,&lr,t_sec);
+    pong_wifi_lease_packet(&roam,false,5,ackp,&lr,t_sec+1ULL);
+    pong_wifi_dhcp_timeline_packet(&tl,true,1,t_ms+250ULL);
+    pong_wifi_dhcp_timeline_packet(&tl,false,5,t_ms+400ULL);
+    assert(pong_wifi_dhcp_ps_inhibit(&tl,t_ms+401ULL)==0);
+    struct pong_wifi_lease snap_r=pong_wifi_lease_snapshot(&roam,t_sec+5ULL);
+    assert(snap_r.version==PONG_WIFI_LEASE_VERSION && snap_r.dns[0][3]==(unsigned char)(10+(r%200)));
+  }
+  /* Malformed all-zero / short frames must never mutate tracker or OOB read */
+  unsigned char zero_pkt[32];
+  memset(zero_pkt,0,sizeof zero_pkt);
+  struct pong_wifi_lease z_out={0};
+  assert(pong_wifi_dhcp_fields(zero_pkt,0,mac,&z_out)==0);
+  assert(pong_wifi_dhcp_fields(zero_pkt,sizeof zero_pkt,mac,&z_out)==0);
 }

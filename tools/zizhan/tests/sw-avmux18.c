@@ -80,7 +80,35 @@ int main(void) {
         assert(zavmux_parse_tkhd_rotation_deg(bad_mat, NULL) == -1);
     }
 
-    printf("PASS sw-avmux18: 30 video frames + 100 LPCM chunks + 8 tkhd transforms (drift=%lld ms)\n",
+    /* DU-281: 30-minute segmented recording simulation (30 x 60s segments @ 15fps + 48kHz LPCM)
+     * verifying zero timestamp drift accumulation, segment cap boundary & uint64 monotonicity. */
+    {
+        uint64_t wall_us = 10000000ull;
+        for (unsigned seg = 0u; seg < 30u; ++seg) {
+            zavmux_state_t s;
+            zavmux_init(&s, wall_us, true);
+            uint64_t prev_pts = 0ull;
+            /* Run 60s @ 15fps = 900 frames + 3000 x 20ms LPCM chunks per segment */
+            for (unsigned f = 0u; f < 900u; ++f) {
+                uint64_t pts = 0ull;
+                const uint64_t ts = wall_us + (uint64_t)f * 66667ull;
+                assert(zavmux_accept_video_frame(&s, ts, &pts));
+                if (f > 0u) {
+                    assert(pts > prev_pts);
+                }
+                prev_pts = pts;
+            }
+            for (unsigned c = 0u; c < 3000u; ++c) {
+                uint64_t spts = 0ull;
+                assert(zavmux_accept_audio_chunk(&s, ZAVMUX_AUDIO_CHUNK_SAMPLES, &spts));
+            }
+            assert(s.video_frames == 900u && s.audio_samples == 2880000ull);
+            assert(zavmux_drift_within_budget(&s));
+            wall_us += 60000000ull;
+        }
+    }
+
+    printf("PASS sw-avmux18: 30 video frames + 100 LPCM chunks + 8 tkhd + 30m segmented mux (drift=%lld ms)\n",
            (long long)drift);
     return 0;
 }

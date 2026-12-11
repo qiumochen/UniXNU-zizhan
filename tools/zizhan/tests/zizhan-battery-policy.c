@@ -328,6 +328,40 @@ static void test_du195_thermal_hysteresis_and_charge_limits(void)
     assert(st.cpu_floor_level == 0u && st.gpu_floor_level == 0u);
 }
 
+static void test_du280_all_tsens_offline_and_cold_hot_protection(void)
+{
+    /* DU-280: All-channel TSENS offline/stale fail-safe + sub-zero cold (<0 C) & >45 C hot protection. */
+    ZizhanThermalConfig soc_cfg = zizhan_thermal_default_config();
+    ZizhanBatteryThermalConfig batt_cfg = zizhan_batt_thermal_default_config();
+    ZizhanThermalExtState ext;
+    zizhan_thermal_ext_init(&ext);
+
+    ZizhanThermalSample offline;
+    memset(&offline, 0, sizeof(offline));
+    offline.time_us = 1000000ull;
+    offline.bank_valid[0] = 0u;
+    offline.bank_valid[1] = 0u;
+    offline.valid_mask[0] = 0u;
+    offline.valid_mask[1] = 0u;
+
+    /* Battery hot >45 C while all TSENS banks offline must STILL enforce battery thermal safety */
+    ZizhanBatteryTempSnapshot hot_batt = {460, 10ull, 1u, 1u, 1u, 1u};
+    (void)zizhan_thermal_ext_arbitrate(&soc_cfg, &batt_cfg, &ext, &offline, &hot_batt, 10ull);
+    assert(ext.effective_cpu_level >= 12u && ext.effective_gpu_level >= 8u);
+
+    /* Sub-zero cold battery (-5.0 C = -50 deci-C) must not trigger false over-temp CPU/GPU clamp */
+    ZizhanBatteryThermalState cold_st;
+    zizhan_batt_thermal_init(&cold_st);
+    ZizhanBatteryTempSnapshot cold_batt = {-50, 20ull, 1u, 1u, 1u, 1u};
+    assert(zizhan_batt_thermal_step(&batt_cfg, &cold_st, &cold_batt, 20ull) == ZIZHAN_BATT_THERM_PASS);
+    assert(cold_st.cpu_floor_level == 0u && cold_st.gpu_floor_level == 0u);
+
+    /* Extreme invalid/stale battery snapshot (temp_valid=0) drops to SKIP cleanly */
+    ZizhanBatteryTempSnapshot bad_batt = {999, 25ull, 0u, 1u, 1u, 1u};
+    assert(zizhan_batt_thermal_step(&batt_cfg, &cold_st, &bad_batt, 25ull) == ZIZHAN_BATT_THERM_SKIP);
+    assert(cold_st.chg_thermal_level == 0u);
+}
+
 int main(void)
 {
     test_write_safety_guardrails();
@@ -336,6 +370,7 @@ int main(void)
     test_battery_thermal_coupling_and_ssr_staleness();
     test_extended_tsens_and_boot_gate();
     test_du195_thermal_hysteresis_and_charge_limits();
-    puts("PASS zizhan-battery-policy: HARD NO-GO blocks, 0x31 prop=10/12 bounds, cross-thread seqlock, thermal hysteresis/chg_ma, and transient-VALID/cpuss/aux TSENS arbitration");
+    test_du280_all_tsens_offline_and_cold_hot_protection();
+    puts("PASS zizhan-battery-policy: HARD NO-GO blocks, 0x31 prop=10/12 bounds, cross-thread seqlock, thermal hysteresis/chg_ma, all-offline TSENS/cold-hot & transient-VALID arbitration");
     return 0;
 }

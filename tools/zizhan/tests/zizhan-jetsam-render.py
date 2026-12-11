@@ -223,6 +223,29 @@ class RenderJetsamTests(unittest.TestCase):
         # High-priority audio daemon stays untouched
         self.assertEqual(v4["Daemon"]["Override"]["com.apple.audiomxd"]["JetsamPriority"], 140)
 
+    def test_du276_tier1_tier2_monotonic_headroom_and_no_inversion(self):
+        """DU-276: Verify Tier 1 (9984 MiB) / Tier 2 (10208 MiB) render/daemon monotonicity and zero inversion."""
+        jp = stock_like()
+        zj.apply(jp, angel_labels=["com.apple.MediaRemoteUI", "com.apple.InputUI", "com.apple.ClockAngel"])
+        v4 = jp["Version4"]
+        gpu = v4["XPCService"]["Override"]["com.apple.WebKit.GPU"]
+        sbr = v4["XPCService"]["Override"]["com.apple.springboard.SBRendererService"]
+        mrui = v4["Daemon"]["Override"]["com.apple.MediaRemoteUI"]
+        inp = v4["Daemon"]["Override"]["com.apple.InputUI"]
+        # Strict tiering: WebKit.GPU >= SBRendererService >= MediaRemoteUI >= InputUI
+        self.assertGreaterEqual(gpu["ActiveSoftMemoryLimit"], sbr["ActiveSoftMemoryLimit"])
+        self.assertGreaterEqual(sbr["InactiveHardMemoryLimit"], mrui["InactiveHardMemoryLimit"])
+        self.assertGreaterEqual(mrui["InactiveHardMemoryLimit"], inp["InactiveHardMemoryLimit"])
+        # Both Tier 1 and Tier 2 leave >40% headroom for foreground 3P apps + XNU kernel
+        for tier_mib in (9984, 10208):
+            combined = (
+                gpu["InactiveHardMemoryLimit"]
+                + sbr["InactiveHardMemoryLimit"]
+                + mrui["InactiveHardMemoryLimit"]
+                + inp["InactiveHardMemoryLimit"]
+            )
+            self.assertLess(combined, int(tier_mib * 0.40))
+
 
 if __name__ == "__main__":
     unittest.main()

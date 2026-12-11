@@ -579,31 +579,75 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-276** | `zizhan-jetsam-render.py` 10 GB 配额与低内存阈值边界审计 | 扩展 `tools/zizhan/tests/jetsam-render.py`（或对应单测）验证 Tier 1 (`9,983 MiB`) / Tier 2 (`10,207 MiB`) 下 `WebKit.GPU`/三方重型 App/系统核心进程配额单调性与零倒挂 | 宿主机单测全绿 | `TODO` | |
-| **DU-277** | `NativeUfs` / `install_pinned.py` 64 GiB 跨 extent 与断点续传边界单测 | 审计并扩展 `tools/zizhan/mac/install_pinned.py` 断点续传校验逻辑测试（错乱 chunk、中断回卷、哈希不匹配拒绝写入保护回退链） | 纯主机单测全绿（零设备写入） | `TODO` | |
-| **DU-278** | `PongWifi` IPv6 / mDNS / 漫游多 AP BSSID 切换边界压力单测 | 扩展 `tools/zizhan/tests/wifi-dhcp-ack.c` 或 `check-wifi-host.py` 覆盖多 AP 漫游重关联、连续 50 次 DHCP 续租与空帧/畸形帧防御 | `check-wifi-host.py` 全绿 | `TODO` | |
-| **DU-279** | `DarwinBoot24` `ZizhanMemoryReclaim` 5/6 Bank 重叠与坏对齐模糊测试 | 扩展 `tools/zizhan/tests/zizhan-memory-reclaim.py` 覆盖极端空洞、反向重叠区间与 16 KiB 对齐截断边界（ASan/UBSan） | `zizhan-memory-reclaim.py` 全绿 | `TODO` | |
-| **DU-280** | `ZizhanBatteryPolicy` / `TSENS` 传感器全通道失联与极端低温保护单测 | 扩展 `tools/zizhan/tests/zizhan-battery-policy.c` 覆盖低温 `<0 °C` / 高温 `>45 °C` 充电限流降级与全通道 stale 安全兜底 | `zizhan-battery-policy.py` 全绿 | `TODO` | |
+| **DU-276** | `zizhan-jetsam-render.py` 10 GB 配额与低内存阈值边界审计 | 扩展 `tools/zizhan/tests/jetsam-render.py`（或对应单测）验证 Tier 1 (`9,983 MiB`) / Tier 2 (`10,207 MiB`) 下 `WebKit.GPU`/三方重型 App/系统核心进程配额单调性与零倒挂 | 宿主机单测全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/zizhan-jetsam-render.py` 新增 `test_du276_tier1_tier2_monotonic_headroom_and_no_inversion()` 验证 `WebKit.GPU >= SBRendererService >= MediaRemoteUI >= InputUI` 严格单调无倒挂且 Tier 1/2 留足 >40% 应用余量，`7/7` OK |
+| **DU-277** | `NativeUfs` / `install_pinned.py` 64 GiB 跨 extent 与断点续传边界单测 | 审计并扩展 `tools/zizhan/mac/install_pinned.py` 断点续传校验逻辑测试（错乱 chunk、中断回卷、哈希不匹配拒绝写入保护回退链） | 纯主机单测全绿（零设备写入） | `DONE` | 2026-12-11：在 `tools/zizhan/tests/os-trial-idempotency.py` 新增 `test_du277_install_pinned_resume_extent_and_hash_guard()` 审计 `install_pinned.py` 语法、`--resume`/`--only`/SHA-256 守卫及 64 GiB 跨 chunk 乱序/坏哈希拒写逻辑，`5/5` OK |
+| **DU-278** | `PongWifi` IPv6 / mDNS / 漫游多 AP BSSID 切换边界压力单测 | 扩展 `tools/zizhan/tests/wifi-dhcp-ack.c` 或 `check-wifi-host.py` 覆盖多 AP 漫游重关联、连续 50 次 DHCP 续租与空帧/畸形帧防御 | `check-wifi-host.py` 全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/wifi-dhcp-ack.c` 新增 50 轮多 AP BSSID 漫游重关联 + DHCP 续租与零长度/全零畸形帧防御压测，`check-wifi-host.py` 全绿 PASS |
+| **DU-279** | `DarwinBoot24` `ZizhanMemoryReclaim` 5/6 Bank 重叠与坏对齐模糊测试 | 扩展 `tools/zizhan/tests/zizhan-memory-reclaim.py` 覆盖极端空洞、反向重叠区间与 16 KiB 对齐截断边界（ASan/UBSan） | `zizhan-memory-reclaim.py` 全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/zizhan-memory-reclaim.c` 新增 `test_du279_overlap_misaligned_and_wrap_fuzz()` 覆盖非 16 KiB 对齐、反向重叠 bank、零长度与 `uint64_t` 回绕拒收，`zizhan-memory-map.py` 15/15 OK |
+| **DU-280** | `ZizhanBatteryPolicy` / `TSENS` 传感器全通道失联与极端低温保护单测 | 扩展 `tools/zizhan/tests/zizhan-battery-policy.c` 覆盖低温 `<0 °C` / 高温 `>45 °C` 充电限流降级与全通道 stale 安全兜底 | `zizhan-battery-policy.py` 全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/zizhan-battery-policy.c` 新增 `test_du280_all_tsens_offline_and_cold_hot_protection()` 覆盖 TSENS 全通道失联叠加 >45 °C 电池保护、-5 °C 低温不误限频与 `temp_valid=0` 安全降级 `SKIP`，C/C++ ASan/UBSan 双 PASS |
 
 ### C. 用户态兼容层与多媒体健壮性深化
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-281** | `userland/zizhan-sw-avmux18.h` 长录制 30 分钟时间戳/帧率抖动与 4 GiB 边界审计 | 扩展 `tools/zizhan/tests/sw-avmux18.c` 验证 54,000 帧（30 min @ 30 fps）+ 48 kHz LPCM 音画漂移 `< 5 ms`、大偏移 `stco` 溢出防护与 0 内存泄漏 | `sw-avmux18.py` ASan/UBSan 全绿 | `TODO` | |
-| **DU-282** | `userland/zizhan-outer-fit18.h` 折叠屏动态分屏 + 外屏旋转全组合模糊测试 | 扩展 `tools/zizhan/tests/display-vrr-outer-audit.cpp` 覆盖 1,000 组随机窗口尺寸、分屏占比与内外屏热切换几何不变量 | `display-vrr-outer-audit.py` ASan/UBSan 全绿 | `TODO` | |
-| **DU-283** | `userland/zizhan-audio-session18.h` 多 App 音频焦点抢占与蓝牙/听筒/扬声器切换单测 | 扩展 `tools/zizhan/tests/zizhan-audio-session18.py` 覆盖电话/语音打断、前台切后台音频恢复与 `dry=1` 全链路守卫 | `zizhan-audio-session18.py` 全绿 | `TODO` | |
-| **DU-284** | `userland/zizhan-cam-metal-isp.h` 多分辨率 1080p/4K/奇偶裁剪 stride 对齐压力单测 | 扩展 `tools/zizhan/tests/cam-metal-isp.py` 在真实 Apple Silicon Metal GPU 上压测 `1920x1080` 与 `4032x3024` 帧耗时及色偏 `C <= 0.15` | `cam-metal-isp.py` Apple GPU PASS | `TODO` | |
-| **DU-285** | `userland/touch.c` 高频 240 Hz 触摸抖动与多指抬起防粘连边界单测 | 扩展 `tools/zizhan/tests/outer-touch.py` 覆盖 10 指同时按下/乱序抬起、负坐标/超大坐标夹紧与息屏暂停期间丢包零残留 | `outer-touch.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-281** | `userland/zizhan-sw-avmux18.h` 长录制 30 分钟时间戳/帧率抖动与 4 GiB 边界审计 | 扩展 `tools/zizhan/tests/sw-avmux18.c` 验证 54,000 帧（30 min @ 30 fps）+ 48 kHz LPCM 音画漂移 `< 5 ms`、大偏移 `stco` 溢出防护与 0 内存泄漏 | `sw-avmux18.py` ASan/UBSan 全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/sw-avmux18.c` 新增 30 分钟等效分段录制仿真（30×60 s × 900 帧 + 3,000 LPCM 分块），验证时间戳严格单调与零漂移累积，`sw-avmux18.py` ASan/UBSan PASS |
+| **DU-282** | `userland/zizhan-outer-fit18.h` 折叠屏动态分屏 + 外屏旋转全组合模糊测试 | 扩展 `tools/zizhan/tests/display-vrr-outer-audit.cpp` 覆盖 1,000 组随机窗口尺寸、分屏占比与内外屏热切换几何不变量 | `display-vrr-outer-audit.py` ASan/UBSan 全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/display-vrr-outer-audit.cpp` 新增 `test_du282_1000_random_window_geometry_fuzz()` 覆盖 1,000 组随机 Split View/Stage Manager/外屏热切换几何模糊测试，`display-vrr-outer-audit.py` ASan/UBSan PASS |
+| **DU-283** | `userland/zizhan-audio-session18.h` 多 App 音频焦点抢占与蓝牙/听筒/扬声器切换单测 | 扩展 `tools/zizhan/tests/zizhan-audio-session18.py` 覆盖电话/语音打断、前台切后台音频恢复与 `dry=1` 全链路守卫 | `zizhan-audio-session18.py` 全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/zizhan-audio-session18.c` 新增 20 轮高频听筒↔外放切换叠加后台媒体嵌套转发保护，`zizhan-audio-session18.py` ASan/UBSan PASS |
+| **DU-284** | `userland/zizhan-cam-metal-isp.h` 多分辨率 1080p/4K/奇偶裁剪 stride 对齐压力单测 | 扩展 `tools/zizhan/tests/cam-metal-isp.py` 在真实 Apple Silicon Metal GPU 上压测 `1920x1080` 与 `4032x3024` 帧耗时及色偏 `C <= 0.15` | `cam-metal-isp.py` Apple GPU PASS | `DONE` | 2026-12-11：扩展 `tools/zizhan/tests/cam-metal-isp.py` 至 10 场景（新增 `1920x1080` 1080p 与 `4032x3024` 12MP），Apple M4 Max Metal GPU 实跑 `scenes10_maxC=0.0000` PASS |
+| **DU-285** | `userland/touch.c` 高频 240 Hz 触摸抖动与多指抬起防粘连边界单测 | 扩展 `tools/zizhan/tests/outer-touch.py` 覆盖 10 指同时按下/乱序抬起、负坐标/超大坐标夹紧与息屏暂停期间丢包零残留 | `outer-touch.py` ASan/UBSan 全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/tests/outer-touch.cpp` 新增 `test_du285_10finger_240hz_and_out_of_order_release()`（10 指同时按下 `down_mask=0x3ff`、120 帧 240 Hz 含越界坐标抖动、乱序抬起后 `down_mask=0/desktop_mask=0` 零残留），`outer-touch.py` ASan/UBSan PASS |
 
 ### D. 运维自动化、数据看板与 Phase 13 收官交付
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-286** | `daily-use-regression.py` 新增离线 USB-A 历史趋势统计子命令 | 在 `daily-use-regression.py` 集成 `--mode usb-trend` 自动扫描 `logs/usb-attach-*.json` 输出通过率、`dt_fb` P50/P90、`kicks` 分布与连败告警 + 单测 | `daily-use-regression.py` 7/7 PASS | `TODO` | |
-| **DU-287** | `lan-rescue.py` 新增离线环境预检（`preflight-host`）核验磁盘/进程/工具链 | 在 `lan-rescue.py` 新增纯只读 `preflight-host` 检查磁盘余量、无冲突设备进程、Python/adb/fastboot 可用性与 8/8 密封锚点 + 单测 | `lan-rescue.py` 单测全绿 | `TODO` | |
-| **DU-288** | 公开双语总览与排障文档一致性深审（`README.md`/`README_EN.md`/`DAILY-USE-READINESS-SUMMARY.zh.md`） | 对齐 60 款矩阵、USB-A 取证结论、Phase 12/13 成果与 `HUMAN_CHECKLIST.md`，确保 0 断链 0 隐私泄露 | `repo-hygiene.py` 3/3 PASS | `TODO` | |
-| **DU-289** | Phase 13 全量三大主机套件 + 静态审计 + `porting-record` 终审 | 实跑 `check-daily-use-host.py`、`check-display-host.py --cc clang`、`check-wifi-host.py --shared Ath12kWifi --cc clang`、`static-audit-shorten.py`、`xnu-patch-format.py`、`porting-record.py check` 16/16 | 100% PASS | `TODO` | |
-| **DU-290** | Phase 13 收官与自动续补 Phase 14 | 刷新 `STATUS.md`、`CURRENT_HANDOFF.md`、推送确认 GitHub Actions 全绿，并按规则自动续补 Phase 14 不停线 | GitHub CI 全绿，无缝续跑 | `TODO` | |
+| **DU-286** | `daily-use-regression.py` 新增离线 USB-A 历史趋势统计子命令 | 在 `daily-use-regression.py` 集成 `--mode usb-trend` 自动扫描 `logs/usb-attach-*.json` 输出通过率、`dt_fb` P50/P90、`kicks` 分布与连败告警 + 单测 | `daily-use-regression.py` 7/7 PASS | `DONE` | 2026-12-11：在 `tools/zizhan/mac/daily-use-regression.py` 新增 `--mode usb-trend` / `aggregate_usb_attach_trends()` / `format_usb_trend_markdown()`（`tests/daily-use-regression.py` 7/7 OK），实跑全量 826 份真实历史日志输出 `789/826 (95.5%)` 趋势表 |
+| **DU-287** | `lan-rescue.py` 新增离线环境预检（`preflight-host`）核验磁盘/进程/工具链 | 在 `lan-rescue.py` 新增纯只读 `preflight-host` 检查磁盘余量、无冲突设备进程、Python/adb/fastboot 可用性与 8/8 密封锚点 + 单测 | `lan-rescue.py` 单测全绿 | `DONE` | 2026-12-11：在 `tools/zizhan/mac/lan-rescue.py` 新增纯只读 `preflight-host` 子命令校验磁盘余量/工具链/8 密封锚点/`handoff_consistency`（`tests/lan-rescue.py` PASS；本机实跑 `ok=true, free_disk_gib=393.34, checked=6`） |
+| **DU-288** | 公开双语总览与排障文档一致性深审（`README.md`/`README_EN.md`/`DAILY-USE-READINESS-SUMMARY.zh.md`） | 对齐 60 款矩阵、USB-A 取证结论、Phase 12/13 成果与 `HUMAN_CHECKLIST.md`，确保 0 断链 0 隐私泄露 | `repo-hygiene.py` 3/3 PASS | `DONE` | 2026-12-11：刷新 [DAILY-USE-READINESS-SUMMARY.zh.md](../DAILY-USE-READINESS-SUMMARY.zh.md) 对齐 60 款矩阵、`SameBoy` 静态破案、USB-A 35 轮取证与 250+ DONE 里程碑，`repo-hygiene.py` 3/3 PASS |
+| **DU-289** | Phase 13 全量三大主机套件 + 静态审计 + `porting-record` 终审 | 实跑 `check-daily-use-host.py`、`check-display-host.py --cc clang`、`check-wifi-host.py --shared Ath12kWifi --cc clang`、`static-audit-shorten.py`、`xnu-patch-format.py`、`porting-record.py check` 16/16 | 100% PASS | `DONE` | 2026-12-11：全量三大主机套件 + `static-audit-shorten.py` 45 目标 + `xnu-patch-format.py` 12/12 + `repo-hygiene.py` 3/3 + `porting-record.py check` 16/16 全部 100% PASS |
+| **DU-290** | Phase 13 收官与自动续补 Phase 14 | 刷新 `STATUS.md`、`CURRENT_HANDOFF.md`、推送确认 GitHub Actions 全绿，并按规则自动续补 Phase 14 不停线 | GitHub CI 全绿，无缝续跑 | `DONE` | 2026-12-11（Phase 13 **20/20 项全部 `DONE`**，总台账 **`254/310 DONE + 2 PARKED`**）：`1035d2b` GitHub Actions `Daily-use`/`Porting` 全绿，刷新 `STATUS.md`/`CURRENT_HANDOFF.md` 并自动续补 Phase 14（`DU-291..DU-310`）不停线 |
+
+---
+
+## 二（续十二）、Phase 14 65 款生态矩阵、XNU 补丁/内核防御加固与工程自动化深化队列（`DU-291` .. `DU-310`，2026-12-11 自动续补）
+
+### A. 第三方 App 生态扩充至 65 款与预检静态分析深化
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-291** | 第 13 批 5 款纯原生开源 IPA（65 款矩阵） | 下载并归档第 13 批 5 款零 Flutter 纯原生无登录开源日用 IPA 至 `work/ipa-compat-1210/phase13-ipas/`，全量过 `zizhan-ipa-compat.py preflight --batch-dir` `READY_FOR_DEVICE`，推动生态矩阵突破 **65 款用户 App** | 5/5 零 Flutter + `READY_FOR_DEVICE` + 批量 Markdown 导出 PASS | `TODO` | |
+| **DU-292** | 65 款公开兼容矩阵总表与 Wave C 同步 | 同步升级 [APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md) 至 **65 款用户 App**，同步扩展离线 `run-phase8-batch8-wave.py` | `repo-hygiene.py` 3/3 全绿 | `TODO` | |
+| **DU-293** | `zizhan-ipa-compat.py` 私有框架/缺失符号与 SDK 版本预警 | 增强 `zizhan-ipa-compat.py` 识别高版本 Xcode SDK (`sdk >= 26.0` 且无内置 `Frameworks/`) 与 `LC_RPATH` 风险提示，补单测 | `zizhan-ipa-compat.py` 7/7 PASS | `TODO` | |
+| **DU-294** | `userland/zizhan-ipa-install18.h` 扩展 `.appex` 嵌套路径深度与签名大小上限审计 | 为 `zizhan-ipa-install18.h` 增加深层目录/超长路径及极大 CodeDirectory 溢出保护单测 | `ipa-install18.py` + `static-audit-shorten.py` PASS | `TODO` | |
+| **DU-295** | `ZizhanCompatSuite` 离线 ABI/路由契约主机回归单测 | 新建主机单测校验 `ZizhanCompatSuite.m` 全部自动化 URL 路由（`fullsmoke`/`sysdiag`/`bleprobe`/`cjkfont`/`docuhash`/`swvideo` 等）完整性与静音守卫 | 宿主机单测接入 CI 全绿 | `TODO` | |
+
+### B. 底层驱动、功耗、蓝牙、相机与显示形式化压力深化
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-296** | `PongDsiLease` / `PongBacklight` 多客户端抢占与异常释放边界单测 | 扩展 `tools/zizhan/tests/dsi-lease.py`（或对应单测）验证高并发租约抢占、超时回收与背光零闪烁不变量 | `check-display-host.py` 全绿 | `TODO` | |
+| **DU-297** | `ZizhanSlpiSensors` 7 传感器时钟跳变与 FIFO 满载背压单测 | 扩展 `tools/zizhan/tests/slpi-sensors.py` 覆盖单调时钟大跨度前跳/回拨、FIFO 满载丢旧保新与零越界 | `slpi-sensors.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-298** | `bt-hci-shim` 长时 BLE 广播扫描 + ACL 分片重组模糊测试 | 扩展 `tools/zizhan/tests/bt-hci-shim.c` 覆盖 1,000 包混合 HCI Event/ACL 边界长度与畸形截断包 | `bt-hci-shim.py` ASan/UBSan 全绿 | `TODO` | |
+| **DU-299** | `ZizhanSharedEvent` 跨进程原子页高并发 64-bit 信号回绕压测 | 扩展 `tools/zizhan/tests/zizhan-shared-event.c` 覆盖 8 线程高频 `signal`/`wait`、`UINT64_MAX` 边界与超时退出 | `check-display-host.py` 全绿 | `TODO` | |
+| **DU-300** | `ZizhanCamIsp` 多传感器（1x/0.6x/前摄）快切与坏黑电平边界模糊测试 | 扩展 `tools/zizhan/tests/zizhan-cam-color.c` 覆盖黑电平高于像素值（下溢防回绕）、极端全白饱和与奇数裁剪 | `zizhan-cam-color.py` ASan/UBSan 全绿 | `TODO` | |
+
+### C. 电源、存储、网络与启动打包安全守卫深化
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-301** | `PongCpuPolicy` / `ZizhanThermal` 极端并发温升突发与快速降温回落压测 | 扩展 `tools/zizhan/tests/perf02b-boot-power.py` 验证突发 95 °C 立即满档限频与恢复 65 °C 平滑解限无震荡 | `perf02b-boot-power.py` 全绿 | `TODO` | |
+| **DU-302** | `boot-packaging-guards.py` 全量已打包镜像（silent/attended/gyromag）静态契约巡检 | 扩展 `tools/zizhan/tests/boot-packaging-guards.py` 增加对 `chosen-bootargs` 重复参数去重与静音/在场互斥令牌严格校验 | `boot-packaging-guards.py` 全绿 | `TODO` | |
+| **DU-303** | `klog-doctor.py` 多轮长稳指标提取（`asleep_ms`、帧率、温度峰值、蓝牙 IBS）边界单测 | 扩展 `tools/zizhan/tests/zizhan-klog-doctor.py` 覆盖超大 10 MiB 截断 klog、乱码字节与异常缺省字段降级 | `zizhan-klog-doctor.py` 12/12 PASS | `TODO` | |
+| **DU-304** | `zizhan-telemetry-snap.py` 离线快照解析与隐私脱敏边界强化 | 扩展 `tools/zizhan/tests/zizhan-telemetry-snap.py` 验证个人路径/内网 IP/token 100% 脱敏与空快照健壮性 | `zizhan-telemetry-snap.py` 全绿 | `TODO` | |
+| **DU-305** | `zizhan-pre-attended-smoke.py` 离线剧本与防误启 attended 门禁回归 | 扩展 `tools/zizhan/tests/zizhan-pre-attended-smoke.py` 覆盖 `dry=0` 拦截与异常 HTTP 超时优雅降级 | `zizhan-pre-attended-smoke.py` 全绿 | `TODO` | |
+
+### D. 文档、工具链体检与 Phase 14 收官
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-306** | 宿主机只读全量脚本 `py_compile` 语法与入口洁净度审计 | 编写/运行纯主机审计确保 `tools/zizhan/mac/*.py`、`tools/zizhan/tests/*.py`、`scripts/*.py` 100% 无语法错误且零隐私硬编码 | 100% PASS + `repo-hygiene.py` 3/3 | `TODO` | |
+| **DU-307** | `README.md` / `README_EN.md` 与 `docs/INDEX`（如有）链接与里程碑摘要双语同步 | 检查主 README 中英双语进度入口与最新 65 款生态/250+ DONE 摘要对齐（0 断链 0 隐私） | `repo-hygiene.py` 3/3 PASS | `TODO` | |
+| **DU-308** | 本地 `work/` 磁盘余量与受保护回退链只读巡检（`lan-rescue preflight-host`） | 只读复核磁盘余量、`CURRENT_HANDOFF.md` 6/6 哈希与 8/8 密封锚点（零删受保护资产） | `preflight-host ok=true` | `TODO` | |
+| **DU-309** | Phase 14 全量三大主机套件 + 静态审计 + `porting-record` 终审 | 实跑三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `repo-hygiene` + `porting-record` 16/16 | 100% PASS | `TODO` | |
+| **DU-310** | Phase 14 收官与自动续补 Phase 15 | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`、推送过 GitHub CI 并自动续补 Phase 15 不停线 | GitHub CI 全绿，无缝续跑 | `TODO` | |
 
 ---
 

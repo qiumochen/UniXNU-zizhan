@@ -305,6 +305,49 @@ static void test_full_height_1to1_mode_and_zoom_toggle() {
   assert(row0[0] == 0xffabcdefu && row0[1079] == 0xff445566u);
 }
 
+static void test_du285_10finger_240hz_and_out_of_order_release() {
+  /* DU-285: 10-finger simultaneous press, 240 Hz (4 ms) high-rate jitter, out-of-order release -> 0 stuck contacts */
+  Tracker t{};
+  configure_sysinfo(t, 10800, 25200);
+  auto mk = [](uint8_t op, uint8_t fid, uint32_t rx, uint32_t ry, uint8_t out[8]) {
+    out[0] = op; out[1] = uint8_t((fid << 4) | 0x01u);
+    out[2] = uint8_t(rx); out[3] = uint8_t(rx >> 8);
+    out[4] = uint8_t(ry); out[5] = uint8_t(ry >> 8);
+    out[6] = 0x30; out[7] = 0x00;
+  };
+  uint64_t ts = 10000;
+  /* Press fingers 0..9 at valid viewport coordinates */
+  for (uint8_t fid = 0; fid < 10; ++fid) {
+    uint8_t ev[8];
+    mk(0x13, fid, 1000u + uint32_t(fid) * 700u, 8000u + uint32_t(fid) * 400u, ev);
+    StepResult s = step(t, ev, MapMode::DesktopFull1to1, ts);
+    assert(s.count == 1 && s.ops[0].x <= 65535u && s.ops[0].y <= 65535u);
+    ts += 4;
+  }
+  assert(t.down_mask == 0x03ffu && t.desktop_mask == 0x03ffu);
+  /* 240 Hz jitter sweep (120 move frames across 10 fingers, including extreme out-of-bounds raw coords) */
+  for (unsigned f = 0; f < 120; ++f) {
+    uint8_t ev[8];
+    const uint8_t fid = uint8_t(f % 10u);
+    const uint32_t rx = (f == 50) ? 65000u : (1200u + (f * 37u) % 8400u);
+    const uint32_t ry = (f == 51) ? 65000u : (5000u + (f * 53u) % 14000u);
+    mk(0x23, fid, rx, ry, ev);
+    StepResult s = step(t, ev, MapMode::DesktopFull1to1, ts);
+    for (unsigned k = 0; k < s.count; ++k) {
+      assert(s.ops[k].x <= 65535u && s.ops[k].y <= 65535u);
+    }
+    ts += 4;
+  }
+  /* Out-of-order release (evens then odds) leaves zero active touches */
+  const uint8_t order[10] = {2, 8, 4, 0, 6, 9, 3, 7, 1, 5};
+  for (unsigned i = 0; i < 10; ++i) {
+    uint8_t ev[8] = {0x33, uint8_t((order[i] << 4) | 0x01u), 0, 0, 0, 0, 0, 0};
+    (void)step(t, ev, MapMode::DesktopFull1to1, ts);
+    ts += 4;
+  }
+  assert(t.down_mask == 0u && t.desktop_mask == 0u);
+}
+
 int main() {
   test_decode_super_and_standard();
   test_viewport_and_edge_swipes();
@@ -313,6 +356,7 @@ int main() {
   test_pocket_guard_quick_bar_and_dim_blit();
   test_swipe_up_wake_and_chin_home();
   test_full_height_1to1_mode_and_zoom_toggle();
+  test_du285_10finger_240hz_and_out_of_order_release();
   printf("outer-touch: PASS\n");
   return 0;
 }

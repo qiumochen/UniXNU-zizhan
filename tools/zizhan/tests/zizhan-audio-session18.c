@@ -366,6 +366,21 @@ static void check_multi_app_silent_focus_and_interruption(void)
     assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER && !wechat.receiver_active);
     assert(reported_policy(&kumone) == ZIZHAN_ROUTE_SHARING_LONG_FORM_AUDIO);
     assert(reported_policy(&senplayer) == ZIZHAN_ROUTE_SHARING_LONG_FORM_VIDEO);
+
+    /* DU-283: Rapid 20-cycle earpiece <-> speaker port override + foreground/background preemption */
+    for (unsigned cyc = 0u; cyc < 20u; ++cyc) {
+        set_mode(&wechat, ZIZHAN_AUDIO_MODE_VOICE_CHAT, 0);
+        assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+        override_port(&wechat, ZIZHAN_AUDIO_PORT_OVERRIDE_SPEAKER);
+        assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+        override_port(&wechat, 0ul);
+        assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+        /* Background media app nested forward must preserve WeChat earpiece route */
+        nested_forward(&bilibili, ZIZHAN_AUDIO_MODE_DEFAULT, 0);
+        assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_RECEIVER);
+        set_mode(&wechat, ZIZHAN_AUDIO_MODE_DEFAULT, 0);
+        assert(g_kernel_cmd == ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+    }
 }
 
 int main(void)

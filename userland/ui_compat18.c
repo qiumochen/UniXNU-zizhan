@@ -1781,6 +1781,12 @@ static void nb_render_encoder_patch_if_needed(void)
 {
     if(photos_process) {
         photos_patch_mtl_limits_if_needed();
+    } else if (!boot_option("zizhan_mtl_arch_guard=0")) {
+        /* DU-458: Install global _MTLDevice architecture/workingSet/maxBufferLength/UMA guards
+         * across ALL injected processes (not only Photos) as soon as Metal.framework loads. */
+        zizhan_mtl_patch_architecture_default(false);
+        zizhan_mtl_patch_workset_default(false);
+        zizhan_mtl_patch_max_buffer_and_uma_default(false);
     }
     if(__atomic_load_n(&nb_render_encoder_depth_clip_patched,__ATOMIC_ACQUIRE)!=0u) {
         return;

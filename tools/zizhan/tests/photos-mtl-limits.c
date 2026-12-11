@@ -399,6 +399,37 @@ static id mock_arch_nil_imp(id self, SEL _cmd)
     return nil;
 }
 
+static const char *mock_unknown_utf8(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return "Unknown";
+}
+
+static id mock_unknown_name(id self, SEL _cmd)
+{
+    (void)_cmd;
+    return self;
+}
+
+static id mock_arch_unknown_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    static id s_unk = nil;
+    if (!s_unk) {
+        Class nsObj = objc_getClass("NSObject");
+        Class uCls = objc_allocateClassPair(nsObj, "MockUnknownArchObj", 0);
+        if (uCls) {
+            class_addMethod(uCls, sel_registerName("name"), (IMP)mock_unknown_name, "@16@0:8");
+            class_addMethod(uCls, sel_registerName("UTF8String"), (IMP)mock_unknown_utf8, "*16@0:8");
+            objc_registerClassPair(uCls);
+            s_unk = ((id (*)(id, SEL))objc_msgSend)((id)uCls, sel_registerName("new"));
+        }
+    }
+    return s_unk;
+}
+
 static id mock_arch_passthrough_imp(id self, SEL _cmd)
 {
     (void)_cmd;
@@ -426,24 +457,35 @@ static void test_du413_mtl_architecture_fallback_guard(void)
     assert(class_addMethod(okCls, sArch, (IMP)mock_arch_passthrough_imp, "@16@0:8"));
     objc_registerClassPair(okCls);
 
-    const char *names[2] = { "MockNilArchDevice", "MockOkArchDevice" };
-    assert(zizhan_mtl_patch_architecture_names(names, 2u, false) == 2u);
+    /* Mock device returning "Unknown" architecture name -> must also upgrade to applegpu_g9p fallback. */
+    Class unkCls = objc_allocateClassPair(nsObj, "MockUnknownArchDevice", 0);
+    assert(unkCls != Nil);
+    assert(class_addMethod(unkCls, sArch, (IMP)mock_arch_unknown_imp, "@16@0:8"));
+    objc_registerClassPair(unkCls);
+
+    const char *names[3] = { "MockNilArchDevice", "MockOkArchDevice", "MockUnknownArchDevice" };
+    assert(zizhan_mtl_patch_architecture_names(names, 3u, false) == 3u);
     /* Idempotent second install */
-    assert(zizhan_mtl_patch_architecture_names(names, 2u, false) == 2u);
+    assert(zizhan_mtl_patch_architecture_names(names, 3u, false) == 3u);
 
     id (*msg0)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
     void (*msg_rel)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
     id nilDev = msg0((id)nilCls, sNew);
     id okDev = msg0((id)okCls, sNew);
-    assert(nilDev != nil && okDev != nil);
+    id unkDev = msg0((id)unkCls, sNew);
+    assert(nilDev != nil && okDev != nil && unkDev != nil);
 
     /* Non-nil original is always preserved untouched */
     assert(msg0(okDev, sArch) == okDev);
-    /* If Metal.framework is loaded (MTLArchitecture class present), nilDev returns non-nil fallback */
+    /* If Metal.framework is loaded (MTLArchitecture class present), both nil & Unknown return non-Unknown fallback */
     id got = msg0(nilDev, sArch);
+    id gotUnk = msg0(unkDev, sArch);
     if (objc_lookUpClass("MTLArchitecture") != Nil) {
-        assert(got != nil);
+        assert(got != nil && gotUnk != nil);
+        assert(zizhan_mtl_arch_is_valid(got));
+        assert(zizhan_mtl_arch_is_valid(gotUnk));
     }
+    msg_rel(unkDev, sRel);
     msg_rel(nilDev, sRel);
     msg_rel(okDev, sRel);
 }

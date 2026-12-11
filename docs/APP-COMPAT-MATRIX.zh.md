@@ -1,6 +1,6 @@
 # 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证的 **100 款第三方 / 用户态应用**（含 **`96/100` 款已实机安装**、其中 **`85` 款实机首屏及交互目视截屏双核验 `DEVICE_RENDER_PASS`**、**`4` 款嵌套 `.framework` 修复包待下轮新 `ZizhanInstaller` 落地 boot 0 直装达成 100/100 实机装通**，以及 **2 款受弹窗遮挡待清屏补拍 / 1 款 `ESign` 自检防重签主动 `exit(0)` 定界**），并明确记录渲染引擎与系统能力边界。
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证的 **100 款第三方 / 用户态应用**——**已达成 `100/100` 款全部实机直装成功（`MIInstallerClient ok=1`，`100%` 安装通过率）**，其中 **`89` 款实机首屏及交互目视截屏双核验 `DEVICE_RENDER_PASS`**（含 5/5 中文主流商业 App、3/3 自研设施 App 与 81 款纯原生开源日用/工具/影音/模拟器 App），其余 11 款均已逐一定界为 Flutter 3.29+/Impeller 引擎边界（4 款）、`sdk 27.1` 缺失 `@rpath`（`SameBoy`）、越狱/防重签自检边界（`misaka`/`TrollApps`/`ControlConfig`/`ESign`）或待清屏补拍（`pocket8`/`TrollStoreRemoteHelper`）。
 
 - 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
 - 日常主力机就绪度总览见 [DAILY-USE-READINESS-SUMMARY.zh.md](DAILY-USE-READINESS-SUMMARY.zh.md)。
@@ -15,11 +15,10 @@
 | 维度 | 数量 | 说明 |
 | --- | ---: | --- |
 | **矩阵总计** | **100 款** | 5 款中文商业 App + 3 款自研设施 App + 92 款开源日用/工具/影音/模拟器 App（第 8–20 批全量推进） |
-| **实机已安装（`MIInstallerClient ok=1`）** | **96 款** | 原 81 款 + `DU-456`（`wave-du391-v20`）单次静音直装第 18–20 批 **15/15 款**全部 `ok=1` |
-| **实机冷启渲染 PASS（目视截屏双核验）** | **85 款** | 原 65 款 + `DU-456` 清屏补拍 `DU-371` 剩余 **8/8** 款全通 + 第 18–20 批目视首屏新增 **12 款**（`BuildBox` / `Cluckabunga` / `PurePKG` / `TrollLock` / `DLiPA` / `PakePlus` / `Whitelist` / `appdb` / `mdc0` / `Crest` / `ExtractApp` / `OVinfoPro`） |
+| **实机已安装（`MIInstallerClient ok=1`）** | **100 款（100%）** | 原 96 款 + `DU-473`（`wave-du458-100apps-v20`）以新版 `ZizhanInstaller` 一次直装最后 4 款嵌套 `.framework` 修复包（`Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`）全数 `ok=1`，**达成 `100/100` 实机装通里程碑**（剩余可用数据卷 `>34 GiB`） |
+| **实机冷启渲染 PASS（目视截屏双核验）** | **89 款** | 原 85 款 + `DU-473` 目视截屏双核验最后 4 款全部全彩首屏 `DEVICE_RENDER_PASS`（`Streamer-iOS` / `Asspp 爱啪思道` / `AppStore++` / `TrollDecrypt 解密应用`） |
 | **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（已安装，前台 ~3.3 s `SIGABRT`，已定界） |
-| **已安装已知早退 / 越狱专用 / 弹窗遮挡待清拍（纯原生）** | **7 款** | `SameBoy`（`sdk 27.1` 缺 `@rpath/libswiftCoreMedia.dylib`）；`misaka`（KFD 自断言）；`TrollApps` / `ControlConfig`（0 崩溃存活，TrollStore/MDC 专用）；`ESign`（`ok=1` 启动 332 ms 主动 `exit(0)` 防重签自检）；`pocket8` / `TrollStoreRemoteHelper`（`ok=1` 0 崩溃存活，截屏遇弹窗遮挡深色页，待下轮清屏补拍） |
-| **待复测安装冲刺 100/100（嵌套 `.framework` 已修）** | **4 款** | `Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`（新 `ZizhanInstaller` 已自升级落盘且已补 `0.5s _exit(0)` 同启重载，下轮 boot 0 即直装收齐 **100/100**） |
+| **已安装已知早退 / 越狱专用 / 弹窗遮挡待清拍（纯原生）** | **7 款** | `SameBoy`（`sdk 27.1` 缺 `@rpath/libswiftCoreMedia.dylib`）；`misaka`（KFD 自断言）；`TrollApps` / `ControlConfig`（0 崩溃存活，TrollStore/MDC 专用）；`ESign`（`ok=1` 启动 332 ms 主动 `exit(0)` 防重签自检）；`pocket8` / `TrollStoreRemoteHelper`（`ok=1` 0 崩溃存活，截屏遇系统权限弹窗遮挡深色页） |
 
 ---
 
@@ -96,10 +95,10 @@
 | 40 | **WDBFontOverwrite** | 字体工具 | 原生 SwiftUI / UIKit | 第 8 批（`DU-172`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `50.6%`） |
 | 41 | **PureKFD** | 插件/定制工具 | 原生 SwiftUI / UIKit | 第 9 批（`DU-186`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `20.4%`） |
 | 42 | **WQGuard** (`1.3.6`) | 网络/安全工具 | 原生 Swift / UIKit | 第 9 批（`DU-186`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `43.8%`） |
-| 43 | **Streamer-iOS** (`1.3.2`) | 媒体播放器 | 原生 Swift / UIKit | 第 9 批（`DU-186`） | `FIX_READY_RETEST` | Wave C `installd` 报 `Libswscale.framework` `cd_ident (arm64-apple) != Libswscale`；已在 `ZizhanInstaller.m` 补齐 `.framework` 对齐，刷入 `v62` 后复测 |
+| 43 | **Streamer-iOS** (`1.3.2`) | 媒体播放器 | 原生 Swift / UIKit | 第 9 批（`DU-186`/`DU-473`） | `DEVICE_RENDER_PASS` | `DU-473` 新 `ZizhanInstaller` 修复嵌套 `Libswscale.framework` `cd_ident` 后一次直装 `ok=1`，目视确认 `Select a provider`（`TMDB`/`FlixHQ`/`Akwam`/`Done`）与中文条款完整渲染 0 崩溃 |
 | 44 | **Derootifier** (`1.3`) | 包转换工具 | 原生 Swift / UIKit | 第 9 批（`DU-186`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `16.9%`） |
 | 45 | **Nugget** | 系统工具 | 原生 SwiftUI / UIKit | 第 9 批（`DU-186`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `37.8%`） |
-| 46 | **Asspp** (`4.2.2`) | 应用管理工具 | 原生 Swift / Metal | 第 10 批（`DU-216`） | `FIX_READY_RETEST` | Wave C `installd` 报 `libssl.framework` `cd_ident (arm64-apple) != wiki.qaq.openssl-spm.libssl`；已在 `ZizhanInstaller.m` 修复待复测 |
+| 46 | **Asspp** (`4.2.2`) | 应用管理工具 | 原生 Swift / Metal | 第 10 批（`DU-216`/`DU-473`） | `DEVICE_RENDER_PASS` | `DU-473` 修复嵌套 `libssl.framework` `cd_ident` 后一次直装 `ok=1`，目视确认中文「爱啪思道 `4.2.0`」（`主页/账户/搜索/下载/设置`）完整渲染 0 崩溃 |
 | 47 | **KSign** | 签名/管理工具 | 原生 Swift / WKWebView | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏并入桌面/Dock |
 | 48 | **TrollBox16** | 多功能工具箱 | 原生 Swift / UIKit | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `12.5%`） |
 | 49 | **TrollInstallerX** (`1.0.3`) | 系统工具 | 原生 ObjC/Swift / UIKit | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.8%`） |
@@ -117,13 +116,13 @@
 | 61 | **ParcelPal** (`1.3.0`) | 快递/包裹追踪 | 原生 SwiftUI / WKWebView | 第 13 批（`DU-291`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机正常渲染 0 崩溃 |
 | 62 | **WDBRemoveThreeAppLimit** (`1.0`) | 系统实用工具 | 原生 Swift / UIKit | 第 13 批（`DU-291`） | `DEVICE_RENDER_PASS` | `DU-371` 复核目视确认完整渲染原生首屏按钮与文案 0 崩溃 |
 | 63 | **iosdm** (`1.0`) | 下载管理器 | 原生 Swift / UIKit | 第 13 批（`DU-291`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染（外区覆盖 `5.0%`） |
-| 64 | **AppStorePlus** (`2.3.15`) | 版本/商店查询工具 | 原生 ObjC / UIKit | 第 13 批（`DU-291`） | `FIX_READY_RETEST` | Wave C `installd` 报 `ASPUL13.framework` `cd_ident (ASPUL13) != com.cokepokes.AppStorePlus.ASPUL13`；已在 `ZizhanInstaller.m` 修复待复测 |
+| 64 | **AppStorePlus** (`2.3.15`) | 版本/商店查询工具 | 原生 ObjC / UIKit | 第 13 批（`DU-291`/`DU-473`） | `DEVICE_RENDER_PASS` | `DU-473` 修复嵌套 `ASPUL13.framework` `cd_ident` 后一次直装 `ok=1`，目视确认 iPad 双栏 `AppStore++ 2.3.15-7`（`Search Installed Apps`）完整渲染 0 崩溃 |
 | 65 | **Evyrest** (`0.1`) | 开发者/图标工具 | 原生 SwiftUI / UIKit | 第 13 批（`DU-291`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.0%`） |
 | 66 | **ControlConfig** (`0.1.0`) | 控制中心定制工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`/`DU-396`） | `INSTALLED_MDC_WAIT` | 直装 `ok=1` 且 0 崩溃存活（输出 `ControlConfig version 0.1.0 (Alpha)`）；`DU-396` 实锤启动尝试 iOS 16.1.2 MacDirtyCow `grant_full_disk_access` 与 GitHub API 更新检查，非系统缺陷 |
 | 67 | **Dopamine** (`3.0.13`) | 开源系统工具 | 原生 ObjC/Swift / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认 `Dopamine iOS 15.0-18.7.1 (arm64)` 中文主界面完整渲染 |
 | 68 | **Picasso** (`3.1`) | 主题/美化工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认暗色绿主题 `Welcome Version 3.1` 登录/导航页完整渲染 |
 | 69 | **Serotonin** (`1.2.1`) | 开源系统工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `57.4%`） |
-| 70 | **TrollDecrypt** (`1.2.4`) | IPA 工具 | 原生 ObjC / Universal FAT | 第 14 批（`DU-311`） | `FIX_READY_RETEST` | Wave C `installd` 报 `SSZipArchive.framework` `cd_ident != $(PRODUCT_BUNDLE_IDENTIFIER)`；已在 `ZizhanInstaller.m` 补齐 `.framework` 对齐 + `DU-338` 未展开宏安全清洗并刷入 `fix-phase16-v63-64g` 待复测 |
+| 70 | **TrollDecrypt** (`1.2.4`) | IPA 工具 | 原生 ObjC / Universal FAT | 第 14 批（`DU-311`/`DU-473`） | `DEVICE_RENDER_PASS` | `DU-473` 经 `DU-338` 未展开 `$(PRODUCT_BUNDLE_IDENTIFIER)` 宏清洗 + `.framework` 对齐后一次直装 `ok=1`，目视确认中文「解密应用」完整列出机内已装应用与图标 0 崩溃（**达成 100/100 实机装通！**） |
 
 ### G. 第 15 批高实用纯原生开源 App（5 款 — 实机 `5/5` 直装 + **`5/5` 目视渲染 PASS**）
 

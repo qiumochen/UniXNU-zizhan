@@ -452,16 +452,42 @@ static inline ZizhanMtlArchFn zizhan_mtl_find_arch_orig(id self, SEL _cmd)
     return n > 0u ? g_zizhan_mtl_arch_hooks[0].orig_imp : NULL;
 }
 
+static inline bool zizhan_mtl_arch_is_valid(id arch)
+{
+    if (!arch) {
+        return false;
+    }
+    SEL sResp = sel_registerName("respondsToSelector:");
+    SEL sName = sel_registerName("name");
+    if (!((signed char (*)(id, SEL, SEL))objc_msgSend)(arch, sResp, sName)) {
+        /* Preserve synthetic/mock objects that do not implement -name */
+        return true;
+    }
+    id nm = ((id (*)(id, SEL))objc_msgSend)(arch, sName);
+    if (!nm) {
+        return false;
+    }
+    SEL sUtf8 = sel_registerName("UTF8String");
+    if (((signed char (*)(id, SEL, SEL))objc_msgSend)(nm, sResp, sUtf8)) {
+        const char *cs = ((const char *(*)(id, SEL))objc_msgSend)(nm, sUtf8);
+        if (!cs || cs[0] == '\0' || strcmp(cs, "Unknown") == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static id zizhan_mtl_device_architecture_imp(id self, SEL _cmd)
 {
     ZizhanMtlArchFn orig = zizhan_mtl_find_arch_orig(self, _cmd);
     if (orig) {
         id cur = orig(self, _cmd);
-        if (cur) {
+        if (zizhan_mtl_arch_is_valid(cur)) {
             return cur;
         }
     }
-    return zizhan_mtl_create_fallback_architecture();
+    id fb = zizhan_mtl_create_fallback_architecture();
+    return fb ? fb : (orig ? orig(self, _cmd) : nil);
 }
 
 static inline bool zizhan_mtl_hook_architecture_class(Class cls, bool log_stderr)

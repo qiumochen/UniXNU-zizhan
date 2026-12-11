@@ -150,6 +150,53 @@ class DailyUseRegressionTests(unittest.TestCase):
             self.assertIn("历史 klog 多轮趋势汇总报告", md)
             self.assertIn("run1.txt", md)
 
+    def test_du226_modular_wave_planner_breaker_and_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = root / "phase10-v16-silent"
+            sil.mkdir()
+            simg = sil / "pong-xnu-initial.img"
+            simg.write_bytes(b"img")
+
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), "--mode", "waves", "--wave", "wave-a,wave-b,wave-c", "--image", str(simg), "--dry-run", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(res.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["wave_plan"]["schema"], "zizhan-wave-plan-v1")
+            self.assertEqual(data["wave_plan"]["wave_count"], 3)
+            self.assertTrue(data["wave_plan"]["guards"]["unattended_silent_only"])
+            self.assertEqual(data["wave_plan"]["guards"]["max_consec_timeouts"], 3)
+
+            # Unknown wave rejected
+            bad = subprocess.run(
+                [sys.executable, str(SCRIPT), "--mode", "waves", "--wave", "wave-nope", "--dry-run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(bad.returncode, 2)
+
+            # Breaker & Markdown report check
+            agg_ok = mod.evaluate_wave_breaker([
+                {"id": "wave-a", "ok": True, "items": ["DU-141"], "elapsed_s": 120, "redlines": 0},
+                {"id": "wave-b", "ok": True, "items": ["DU-146"], "elapsed_s": 310, "redlines": 0},
+            ])
+            self.assertEqual(agg_ok["verdict"], "PASS")
+            self.assertFalse(agg_ok["breaker_tripped"])
+
+            agg_trip = mod.evaluate_wave_breaker([
+                {"id": "w1", "ok": False}, {"id": "w2", "ok": False}, {"id": "w3", "ok": False},
+            ], max_consec_failures=3)
+            self.assertEqual(agg_trip["verdict"], "FAIL")
+            self.assertTrue(agg_trip["breaker_tripped"])
+
+            md = mod.format_wave_report_markdown(
+                data["wave_plan"],
+                [{"id": "wave-a", "ok": True, "items": ["DU-141", "DU-35"], "elapsed_s": 180, "redlines": 0, "note": "ok"}],
+            )
+            self.assertIn("Zizhan 分波实机验收报告 (PASS)", md)
+            self.assertIn("wave-a", md)
+
 
 if __name__ == "__main__":
     unittest.main()

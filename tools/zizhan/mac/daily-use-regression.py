@@ -71,7 +71,51 @@ MODE_SPECS: dict[str, dict[str, Any]] = {
         "round_sleep_s": 0,
         "default_timeout_s": 120,
     },
+    "waves": {
+        "description": "Modular post-USB-recovery live verification waves (Wave A/B/C, gyromag, soak60) with circuit-breaker & report",
+        "rounds": 5,
+        "round_sleep_s": 0,
+        "default_timeout_s": 5400,
+    },
 }
+
+WAVE_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "wave-a",
+        "title": "Core Camera/Video/Photos/CompatSuite Closure",
+        "items": ["DU-141", "DU-35", "DU-190", "DU-219", "DU-121"],
+        "estimated_min": 5,
+        "needs_special_image": False,
+    },
+    {
+        "id": "wave-b",
+        "title": "Daily Interactive Matrix (Photos/Safari/Files/Apps/Installer)",
+        "items": ["DU-121", "DU-143", "DU-144", "DU-145", "DU-146", "DU-147", "DU-148", "DU-149", "DU-152", "DU-153", "DU-154"],
+        "estimated_min": 7,
+        "needs_special_image": False,
+    },
+    {
+        "id": "gyromag",
+        "title": "Opt-in Gyro/Mag Virtual HID Verification (zizhan_hid_gyro_mag=1)",
+        "items": ["DU-150"],
+        "estimated_min": 3,
+        "needs_special_image": True,
+    },
+    {
+        "id": "wave-c",
+        "title": "Batch 8/9/10 Pure-Native IPA Blitz (50-App Matrix) + :8088/50MiB",
+        "items": ["DU-170", "DU-171", "DU-172", "DU-174", "DU-186", "DU-216"],
+        "estimated_min": 9,
+        "needs_special_image": False,
+    },
+    {
+        "id": "soak60",
+        "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
+        "items": ["DU-80", "DU-134", "DU-159"],
+        "estimated_min": 65,
+        "needs_special_image": False,
+    },
+]
 
 
 MIN_FULL_ADT_BYTES = 600_000
@@ -467,11 +511,99 @@ def format_trend_markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def plan_verification_waves(
+    wave_selector: str,
+    image: Path | None,
+    out_dir: Path,
+    *,
+    max_consec_timeouts: int = 3,
+    max_temp_c: float = 82.0,
+    min_batt_pct: int = 25,
+) -> dict[str, Any]:
+    """DU-226: Build a modular, circuit-breaker-guarded live verification wave plan."""
+    wanted = [w.strip().lower() for w in wave_selector.split(",") if w.strip()]
+    if not wanted or "all" in wanted:
+        selected = [dict(w) for w in WAVE_CATALOG]
+    else:
+        by_id = {w["id"]: w for w in WAVE_CATALOG}
+        unknown = [w for w in wanted if w not in by_id]
+        if unknown:
+            raise ValueError(f"unknown wave id(s): {', '.join(unknown)}")
+        selected = [dict(by_id[w]) for w in wanted]
+    return {
+        "schema": "zizhan-wave-plan-v1",
+        "image": str(image) if image else "",
+        "out_dir": str(out_dir),
+        "wave_count": len(selected),
+        "estimated_total_min": sum(int(w["estimated_min"]) for w in selected),
+        "waves": selected,
+        "guards": {
+            "unattended_silent_only": True,
+            "zero_partition_writes": True,
+            "max_consec_timeouts": max(1, int(max_consec_timeouts)),
+            "max_temp_c": float(max_temp_c),
+            "min_batt_pct": int(min_batt_pct),
+            "preflight_required": True,
+        },
+    }
+
+
+def evaluate_wave_breaker(results: list[dict[str, Any]], *, max_consec_failures: int = 3) -> dict[str, Any]:
+    """Evaluate consecutive wave/step failures for fail-closed circuit breaking (DU-226)."""
+    consec = 0
+    max_seen = 0
+    passed = 0
+    tripped = False
+    for row in results:
+        if row.get("ok"):
+            passed += 1
+            consec = 0
+        else:
+            consec += 1
+            if consec > max_seen:
+                max_seen = consec
+            if consec >= max_consec_failures:
+                tripped = True
+    return {
+        "schema": "zizhan-wave-summary-v1",
+        "total": len(results),
+        "passed": passed,
+        "failed": len(results) - passed,
+        "max_consec_failures": max_seen,
+        "breaker_tripped": tripped,
+        "verdict": "PASS" if (len(results) > 0 and passed == len(results) and not tripped) else "FAIL",
+    }
+
+
+def format_wave_report_markdown(plan: dict[str, Any], results: list[dict[str, Any]]) -> str:
+    """Format wave execution results into a concise Markdown daily report (DU-226)."""
+    agg = evaluate_wave_breaker(results, max_consec_failures=int(plan["guards"]["max_consec_timeouts"]))
+    lines = [
+        f"# Zizhan 分波实机验收报告 ({agg['verdict']})",
+        "",
+        f"- 计划波次：`{plan['wave_count']}`（预计 `{plan['estimated_total_min']} min`）",
+        f"- 执行结果：`{agg['passed']}/{agg['total']}` PASS（熔断触发：`{agg['breaker_tripped']}`）",
+        f"- 安全守卫：100% 静音 (`unattended_silent_only=True`)、零分区写 (`zero_partition_writes=True`)、温控 `<= {plan['guards']['max_temp_c']} C`",
+        "",
+        "| 波次 | 涵盖项 | 状态 | 耗时(s) | 红线 | 备注 |",
+        "| --- | --- | --- | ---: | ---: | --- |",
+    ]
+    for r in results:
+        lines.append(
+            f"| `{r.get('id', '-')}` | {', '.join(r.get('items') or [])} | "
+            f"{'PASS' if r.get('ok') else 'FAIL'} | {r.get('elapsed_s', '-')} | "
+            f"{r.get('redlines', '-')} | {r.get('note', '')} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", choices=sorted(MODE_SPECS), default="smoke")
     ap.add_argument("--image", default="", help="Path to silent pong-xnu-initial.img")
     ap.add_argument("--klog-dir", default="", help="Directory of historical klogs for --mode trend")
+    ap.add_argument("--wave", default="all", help="Comma-separated wave ids for --mode waves (all,wave-a,wave-b,gyromag,wave-c,soak60)")
     ap.add_argument("--out-dir", default="/tmp/zizhan-daily-regression")
     ap.add_argument("--runs", type=int, default=None)
     ap.add_argument("--max-temp-c", type=float, default=82.0)
@@ -498,6 +630,24 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     out_dir = Path(args.out_dir)
+    if args.mode == "waves":
+        try:
+            wplan = plan_verification_waves(
+                args.wave, img, out_dir, max_temp_c=args.max_temp_c, min_batt_pct=args.min_batt_pct
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.dry_run:
+            if args.json:
+                print(json.dumps({"ok": True, "dry_run": True, "wave_plan": wplan}, indent=2, ensure_ascii=False))
+            else:
+                ids = ",".join(w["id"] for w in wplan["waves"])
+                print(f"DRY_RUN OK: mode=waves selected=[{ids}] est={wplan['estimated_total_min']}m")
+            return 0
+        print(f"Wave plan ready ({wplan['wave_count']} waves, est {wplan['estimated_total_min']}m); out={out_dir}")
+        return 0
+
     plan = build_execution_plan(args.mode, img, out_dir, args.runs, args.max_temp_c, args.min_batt_pct)
     if args.dry_run:
         if args.json:

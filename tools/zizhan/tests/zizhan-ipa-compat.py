@@ -51,6 +51,7 @@ def build_macho_arm64(
     entitlements: dict[str, object] | None = None,
     cd_ident: str | None = None,
     sdk_version: tuple[int, int, int] | None = None,
+    platform: int = 2,
 ) -> bytes:
     """Synthesize a minimal Mach-O binary for IPA static & runtime compatibility testing."""
     if armv7_32bit:
@@ -78,11 +79,12 @@ def build_macho_arm64(
         cmds.extend(struct.pack("<IIIIII", 0x2C, 24, 0x800, 0x800, cryptid, 0))
         ncmds += 1
 
-    # 2b. Optional LC_BUILD_VERSION (0x32, 24 B) for SDK version checks (DU-293)
-    if sdk_version is not None:
-        sdk_u32 = ((sdk_version[0] & 0xFFFF) << 16) | ((sdk_version[1] & 0xFF) << 8) | (sdk_version[2] & 0xFF)
+    # 2b. Optional LC_BUILD_VERSION (0x32, 24 B) for SDK version & platform checks (DU-293 / DU-562)
+    if sdk_version is not None or platform != 2:
+        sv = sdk_version or (18, 0, 0)
+        sdk_u32 = ((sv[0] & 0xFFFF) << 16) | ((sv[1] & 0xFF) << 8) | (sv[2] & 0xFF)
         minos_u32 = (16 << 16)
-        cmds.extend(struct.pack("<IIIIII", 0x32, 24, 2, minos_u32, sdk_u32, 0))
+        cmds.extend(struct.pack("<IIIIII", 0x32, 24, platform, minos_u32, sdk_u32, 0))
         ncmds += 1
 
     # 3. LC_LOAD_DYLIB entries
@@ -909,6 +911,55 @@ class IpaCompatHostTests(unittest.TestCase):
             item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
             self.assertEqual(item["static_status"], "READY_FOR_DEVICE")
             self.assertIn("INFO_ANTI_TAMPER_HEURISTIC:mobileprovision_check", item["warnings"])
+
+    def test_du562_non_ios_simulator_platform_and_missing_bundle_version(self) -> None:
+        """DU-562: Reject arm64 IOSSIMULATOR Mach-O slices and warn when CFBundleVersion is missing."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du562-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            # 1. arm64 iOS Simulator binary (platform=7) -> FAIL_ARCH_OR_MIN_OS
+            sim_bin = build_macho_arm64(cd_ident="com.example.sim", platform=7)
+            write_synthetic_ipa(
+                ipa_dir / "sim_only.ipa",
+                app_name="SimApp",
+                bundle_id="com.example.sim",
+                main_bin=sim_bin,
+            )
+            # 2. Native iOS IPA missing CFBundleVersion -> READY_FOR_DEVICE with WARN_MISSING_BUNDLE_VERSION
+            nov_ipa = ipa_dir / "no_bver.ipa"
+            with zipfile.ZipFile(nov_ipa, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "Payload/NoVer.app/Info.plist",
+                    plistlib.dumps(
+                        {
+                            "CFBundleIdentifier": "com.example.nover",
+                            "CFBundleExecutable": "NoVer",
+                            "CFBundleShortVersionString": "1.0",
+                            "MinimumOSVersion": "15.0",
+                        },
+                        fmt=plistlib.FMT_BINARY,
+                    ),
+                )
+                zf.writestr("Payload/NoVer.app/NoVer", build_macho_arm64(cd_ident="com.example.nover"))
+
+            out_json = work_dir / "du562.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            # preflight exits 1 when at least one IPA is REJECTED_STATIC (sim_only.ipa)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            by_name = {it["ipa_name"]: it for it in json.loads(out_json.read_text(encoding="utf-8"))["items"]}
+            sim = by_name["sim_only.ipa"]
+            self.assertEqual(sim["static_status"], "REJECTED")
+            self.assertEqual(sim["verdict_code"], "FAIL_ARCH_OR_MIN_OS")
+            self.assertIn("NON_IOS_PLATFORM:IOSSIMULATOR", str(sim["reject_reason"]))
+
+            nov = by_name["no_bver.ipa"]
+            self.assertEqual(nov["static_status"], "READY_FOR_DEVICE")
+            self.assertIn("WARN_MISSING_BUNDLE_VERSION", nov["warnings"])
 
 
 if __name__ == "__main__":

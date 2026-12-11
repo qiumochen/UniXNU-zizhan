@@ -359,6 +359,129 @@ static void test_du497_access_group_and_partial_update(void)
     CFRelease(store);
 }
 
+static void test_du561_internet_password_key_class_and_combined_pref(void)
+{
+    CFMutableDictionaryRef store = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const uint8_t p1[] = { 'n', 'a', 's' };
+    const uint8_t p2[] = { 'c', 'l', 'd' };
+    const uint8_t pubb[] = { 0x04, 0xaa };
+    const uint8_t prvb[] = { 0x05, 0xbb };
+    const uint8_t hashb[] = { 0xde, 0xad, 0xbe, 0xef };
+    CFDataRef d1 = CFDataCreate(NULL, p1, sizeof(p1));
+    CFDataRef d2 = CFDataCreate(NULL, p2, sizeof(p2));
+    CFDataRef dPub = CFDataCreate(NULL, pubb, sizeof(pubb));
+    CFDataRef dPrv = CFDataCreate(NULL, prvb, sizeof(prvb));
+    CFDataRef dHash = CFDataCreate(NULL, hashb, sizeof(hashb));
+    int port443 = 443;
+    int port8443 = 8443;
+    CFNumberRef n443 = CFNumberCreate(NULL, kCFNumberIntType, &port443);
+    CFNumberRef n8443 = CFNumberCreate(NULL, kCFNumberIntType, &port8443);
+
+    /* 1. Two kSecClassInternetPassword entries for the same acct on different servers/ports must not collide */
+    CFMutableDictionaryRef i1 = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(i1, CFSTR("class"), CFSTR("inet"));
+    CFDictionarySetValue(i1, CFSTR("srvr"), CFSTR("nas.example.test"));
+    CFDictionarySetValue(i1, CFSTR("acct"), CFSTR("alice"));
+    CFDictionarySetValue(i1, CFSTR("ptcl"), CFSTR("htps"));
+    CFDictionarySetValue(i1, CFSTR("port"), n443);
+    CFDictionarySetValue(i1, CFSTR("v_Data"), d1);
+    CFStringRef ki1 = zizhan_kc_item_key(i1);
+    assert(CFStringCompare(ki1, CFSTR("inet|nas.example.test|alice|htps:443"), 0) == kCFCompareEqualTo);
+    CFDictionarySetValue(store, ki1, i1);
+
+    CFMutableDictionaryRef i2 = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(i2, CFSTR("class"), CFSTR("inet"));
+    CFDictionarySetValue(i2, CFSTR("srvr"), CFSTR("nas.example.test"));
+    CFDictionarySetValue(i2, CFSTR("acct"), CFSTR("alice"));
+    CFDictionarySetValue(i2, CFSTR("ptcl"), CFSTR("htps"));
+    CFDictionarySetValue(i2, CFSTR("port"), n8443);
+    CFDictionarySetValue(i2, CFSTR("v_Data"), d2);
+    CFStringRef ki2 = zizhan_kc_item_key(i2);
+    assert(CFStringCompare(ki2, CFSTR("inet|nas.example.test|alice|htps:8443"), 0) == kCFCompareEqualTo);
+    CFDictionarySetValue(store, ki2, i2);
+    assert(CFDictionaryGetCount(store) == 2);
+
+    /* Query by srvr + port=8443 with combined r_Attributes + r_PersistentRef returns dict WITH v_PersistentRef */
+    CFMutableDictionaryRef qInet = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qInet, CFSTR("class"), CFSTR("inet"));
+    CFDictionarySetValue(qInet, CFSTR("srvr"), CFSTR("nas.example.test"));
+    CFDictionarySetValue(qInet, CFSTR("port"), n8443);
+    CFDictionarySetValue(qInet, CFSTR("r_Attributes"), kCFBooleanTrue);
+    CFDictionarySetValue(qInet, CFSTR("r_PersistentRef"), kCFBooleanTrue);
+    CFTypeRef resInet = NULL;
+    assert(zizhan_kc_copy_matching_store(store, qInet, &resInet));
+    assert(resInet != NULL && CFGetTypeID(resInet) == CFDictionaryGetTypeID());
+    CFDataRef pref = (CFDataRef)CFDictionaryGetValue((CFDictionaryRef)resInet, CFSTR("v_PersistentRef"));
+    assert(pref != NULL && CFGetTypeID(pref) == CFDataGetTypeID());
+    assert(CFEqual(CFDictionaryGetValue((CFDictionaryRef)resInet, CFSTR("v_Data")), d2));
+    /* PersistentRef round-trips back to exact key */
+    CFMutableDictionaryRef qPref = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qPref, CFSTR("v_PersistentRef"), pref);
+    CFStringRef kRound = zizhan_kc_item_key(qPref);
+    assert(CFStringCompare(kRound, ki2, 0) == kCFCompareEqualTo);
+    CFRelease(kRound);
+    CFRelease(qPref);
+    CFRelease(resInet);
+    CFRelease(qInet);
+
+    /* 2. kSecClassKey public/private pair sharing same klbl hash disambiguates via kcls */
+    CFMutableDictionaryRef kPub = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(kPub, CFSTR("class"), CFSTR("keys"));
+    CFDictionarySetValue(kPub, CFSTR("klbl"), dHash);
+    CFDictionarySetValue(kPub, CFSTR("kcls"), CFSTR("0"));
+    CFDictionarySetValue(kPub, CFSTR("v_Data"), dPub);
+    CFStringRef kkPub = zizhan_kc_item_key(kPub);
+    assert(CFStringCompare(kkPub, CFSTR("keys|deadbeef||0"), 0) == kCFCompareEqualTo);
+    CFDictionarySetValue(store, kkPub, kPub);
+
+    CFMutableDictionaryRef kPrv = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(kPrv, CFSTR("class"), CFSTR("keys"));
+    CFDictionarySetValue(kPrv, CFSTR("klbl"), dHash);
+    CFDictionarySetValue(kPrv, CFSTR("kcls"), CFSTR("1"));
+    CFDictionarySetValue(kPrv, CFSTR("v_Data"), dPrv);
+    CFStringRef kkPrv = zizhan_kc_item_key(kPrv);
+    assert(CFStringCompare(kkPrv, CFSTR("keys|deadbeef||1"), 0) == kCFCompareEqualTo);
+    CFDictionarySetValue(store, kkPrv, kPrv);
+    assert(CFDictionaryGetCount(store) == 4);
+
+    /* Query private key by klbl + kcls=1 */
+    CFMutableDictionaryRef qKey = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qKey, CFSTR("class"), CFSTR("keys"));
+    CFDictionarySetValue(qKey, CFSTR("klbl"), dHash);
+    CFDictionarySetValue(qKey, CFSTR("kcls"), CFSTR("1"));
+    CFDictionarySetValue(qKey, CFSTR("r_Data"), kCFBooleanTrue);
+    CFTypeRef resKey = NULL;
+    assert(zizhan_kc_copy_matching_store(store, qKey, &resKey));
+    assert(resKey != NULL && CFEqual(resKey, dPrv));
+    CFRelease(resKey);
+    CFRelease(qKey);
+
+    CFRelease(kkPrv);
+    CFRelease(kPrv);
+    CFRelease(kkPub);
+    CFRelease(kPub);
+    CFRelease(ki2);
+    CFRelease(i2);
+    CFRelease(ki1);
+    CFRelease(i1);
+    CFRelease(n8443);
+    CFRelease(n443);
+    CFRelease(dHash);
+    CFRelease(dPrv);
+    CFRelease(dPub);
+    CFRelease(d2);
+    CFRelease(d1);
+    CFRelease(store);
+}
+
 int main(void)
 {
     test_item_key();
@@ -367,6 +490,7 @@ int main(void)
     test_du453_persistent_ref_numeric_limit_and_key_tag();
     test_du478_wildcard_store_scan_and_sync_flags();
     test_du497_access_group_and_partial_update();
-    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef, atag, wildcard sync/dp, agrp/partial-update)\n");
+    test_du561_internet_password_key_class_and_combined_pref();
+    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef+combined, atag/klbl/kcls, inet srvr/port, wildcard sync/dp, agrp/partial-update)\n");
     return 0;
 }

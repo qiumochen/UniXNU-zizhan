@@ -36,6 +36,13 @@ static inline void zizhan_kc_format_tag_value(CFTypeRef v, char *out, size_t cap
         (void)CFStringGetCString((CFStringRef)v, out, (CFIndex)cap, kCFStringEncodingUTF8);
         return;
     }
+    if (tid == CFNumberGetTypeID()) {
+        int64_t nv = 0;
+        if (CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &nv)) {
+            snprintf(out, cap, "%lld", (long long)nv);
+        }
+        return;
+    }
     if (tid == CFDataGetTypeID()) {
         const UInt8 *bytes = CFDataGetBytePtr((CFDataRef)v);
         CFIndex len = CFDataGetLength((CFDataRef)v);
@@ -85,11 +92,34 @@ static inline CFStringRef zizhan_kc_item_key(CFDictionaryRef dict)
             (void)CFStringGetCString((CFStringRef)v, parts[i], sizeof(parts[i]), kCFStringEncodingUTF8);
         }
     }
-    /* DU-453: For kSecClassKey / kSecClassCertificate items without svce/acct/sdmn,
-     * disambiguate via kSecAttrApplicationTag ("atag", string/data) and kSecAttrLabel ("labl"). */
+    /* DU-561: For kSecClassInternetPassword ("inet"), disambiguate by kSecAttrServer ("srvr")
+     * and optional kSecAttrProtocol ("ptcl") / kSecAttrPort ("port") when svce/sdmn are absent. */
+    if (!parts[1][0]) {
+        zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("srvr")), parts[1], sizeof(parts[1]));
+        if (parts[1][0] && !parts[3][0]) {
+            char ptcl[32];
+            char port[32];
+            zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("ptcl")), ptcl, sizeof(ptcl));
+            zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("port")), port, sizeof(port));
+            if (ptcl[0] && port[0]) {
+                snprintf(parts[3], sizeof(parts[3]), "%s:%s", ptcl, port);
+            } else if (ptcl[0]) {
+                snprintf(parts[3], sizeof(parts[3]), "%s", ptcl);
+            } else if (port[0]) {
+                snprintf(parts[3], sizeof(parts[3]), "%s", port);
+            }
+        }
+    }
+    /* DU-453/DU-561: For kSecClassKey / kSecClassCertificate items without svce/srvr/acct/sdmn,
+     * disambiguate via kSecAttrApplicationTag ("atag") or kSecAttrApplicationLabel ("klbl"),
+     * kSecAttrLabel ("labl"), and kSecAttrKeyClass ("kcls"). */
     if (!parts[1][0] && !parts[2][0] && !parts[3][0]) {
         zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("atag")), parts[1], sizeof(parts[1]));
+        if (!parts[1][0]) {
+            zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("klbl")), parts[1], sizeof(parts[1]));
+        }
         zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("labl")), parts[2], sizeof(parts[2]));
+        zizhan_kc_format_tag_value(CFDictionaryGetValue(dict, CFSTR("kcls")), parts[3], sizeof(parts[3]));
     }
     /* DU-497: Preserve 4-part key format when kSecAttrAccessGroup ("agrp") is absent,
      * and append "|<agrp>" when present so distinct access groups never collide. */
@@ -204,6 +234,27 @@ static inline void zizhan_kc_strip_return_flags(CFMutableDictionaryRef entry)
     CFDictionaryRemoveValue(entry, CFSTR("r_Ref"));
 }
 
+static inline CFDataRef zizhan_kc_make_persistent_ref(CFDictionaryRef entry)
+{
+    if (!entry) {
+        return NULL;
+    }
+    CFStringRef keyStr = zizhan_kc_item_key(entry);
+    char kbuf[704];
+    kbuf[0] = '\0';
+    if (keyStr) {
+        (void)CFStringGetCString(keyStr, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
+        CFRelease(keyStr);
+    }
+    char prefBuf[744];
+    int n = snprintf(prefBuf, sizeof(prefBuf), "%s%s", ZIZHAN_KC_PREF_PREFIX, kbuf);
+    if (n > 0) {
+        size_t ulen = ((size_t)n < sizeof(prefBuf)) ? (size_t)n : (sizeof(prefBuf) - 1u);
+        return CFDataCreate(NULL, (const UInt8 *)prefBuf, (CFIndex)ulen);
+    }
+    return NULL;
+}
+
 static inline CFTypeRef zizhan_kc_format_single_item(CFDictionaryRef query, CFDictionaryRef entry)
 {
     if (!query || !entry) {
@@ -214,23 +265,21 @@ static inline CFTypeRef zizhan_kc_format_single_item(CFDictionaryRef query, CFDi
     CFTypeRef rPref = CFDictionaryGetValue(query, CFSTR("r_PersistentRef"));
     CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
     if (rPref == kCFBooleanTrue && rData != kCFBooleanTrue && rAttr != kCFBooleanTrue) {
-        CFStringRef keyStr = zizhan_kc_item_key(entry);
-        char kbuf[704];
-        kbuf[0] = '\0';
-        if (keyStr) {
-            (void)CFStringGetCString(keyStr, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
-            CFRelease(keyStr);
-        }
-        char prefBuf[744];
-        int n = snprintf(prefBuf, sizeof(prefBuf), "%s%s", ZIZHAN_KC_PREF_PREFIX, kbuf);
-        if (n > 0) {
-            size_t ulen = ((size_t)n < sizeof(prefBuf)) ? (size_t)n : (sizeof(prefBuf) - 1u);
-            return CFDataCreate(NULL, (const UInt8 *)prefBuf, (CFIndex)ulen);
-        }
-        return NULL;
+        return (CFTypeRef)zizhan_kc_make_persistent_ref(entry);
     }
-    if (rData == kCFBooleanTrue && rAttr != kCFBooleanTrue && vData) {
+    if (rData == kCFBooleanTrue && rAttr != kCFBooleanTrue && rPref != kCFBooleanTrue && vData) {
         return CFRetain(vData);
+    }
+    if (rPref == kCFBooleanTrue) {
+        CFMutableDictionaryRef out = CFDictionaryCreateMutableCopy(NULL, 0, entry);
+        if (out) {
+            CFDataRef pref = zizhan_kc_make_persistent_ref(entry);
+            if (pref) {
+                CFDictionarySetValue(out, CFSTR("v_PersistentRef"), pref);
+                CFRelease(pref);
+            }
+            return (CFTypeRef)out;
+        }
     }
     return (CFTypeRef)CFDictionaryCreateCopy(NULL, entry);
 }
@@ -278,11 +327,12 @@ static inline bool zizhan_kc_query_matches_entry(CFDictionaryRef query, CFDictio
     if (!query || !entry) {
         return false;
     }
-    const CFStringRef filterKeys[8] = {
+    const CFStringRef filterKeys[13] = {
         CFSTR("class"), CFSTR("svce"), CFSTR("acct"), CFSTR("sdmn"),
-        CFSTR("atag"), CFSTR("labl"), CFSTR("agrp"), CFSTR("gena")
+        CFSTR("atag"), CFSTR("labl"), CFSTR("agrp"), CFSTR("gena"),
+        CFSTR("srvr"), CFSTR("port"), CFSTR("ptcl"), CFSTR("klbl"), CFSTR("kcls")
     };
-    for (unsigned i = 0; i < 8u; ++i) {
+    for (unsigned i = 0; i < 13u; ++i) {
         CFTypeRef qv = CFDictionaryGetValue(query, filterKeys[i]);
         if (!qv) {
             continue;

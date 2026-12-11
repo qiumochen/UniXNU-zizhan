@@ -208,6 +208,8 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         "entitlement_keys": [],
         "linked_dylibs": [],
         "sdk_version": None,
+        "platform": None,
+        "non_ios_platform": None,
         "error": None,
     }
     if len(data) < 32:
@@ -296,7 +298,12 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
             cs_off, cs_size = struct.unpack_from("<II", arm64_slice, off + 8)
             cs_range = (cs_off, cs_size)
         elif cmd == LC_BUILD_VERSION and cmdsize >= 24:
-            sdk_raw = struct.unpack_from("<I", arm64_slice, off + 16)[0]
+            plat_raw, _minos_raw, sdk_raw = struct.unpack_from("<III", arm64_slice, off + 8)
+            if plat_raw != 0:
+                res["platform"] = int(plat_raw)
+                # PLATFORM_IOS == 2; reject simulator/macOS/tvOS/watchOS/visionOS arm64 slices (DU-562)
+                if plat_raw != 2:
+                    res["non_ios_platform"] = int(plat_raw)
             if sdk_raw != 0:
                 res["sdk_version"] = f"{(sdk_raw >> 16) & 0xFFFF}.{(sdk_raw >> 8) & 0xFF}.{sdk_raw & 0xFF}"
         elif cmd == LC_VERSION_MIN_IPHONEOS and cmdsize >= 16:
@@ -726,6 +733,8 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         fw_set: set[str] = set()
         engines: set[str] = set()
         warnings: list[str] = []
+        if not str(plist_obj.get("CFBundleVersion") or "").strip():
+            warnings.append("WARN_MISSING_BUNDLE_VERSION")
         all_entitlements: set[str] = set()
         priv_entitlements: set[str] = set()
         injected_dylibs: list[str] = []
@@ -764,6 +773,15 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                 base["arm64"] = bool(m_info["has_arm64"])
                 base["code_sig_page_bytes"] = m_info["code_sig_page_bytes"]
                 base["sdk_version"] = m_info.get("sdk_version")
+                if m_info.get("non_ios_platform") is not None:
+                    plat_names = {
+                        1: "MACOS", 3: "TVOS", 4: "WATCHOS", 6: "MACCATALYST",
+                        7: "IOSSIMULATOR", 8: "TVOSSIMULATOR", 9: "WATCHOSSIMULATOR",
+                        11: "XROS", 12: "XROSSIMULATOR",
+                    }
+                    pcode = int(m_info["non_ios_platform"])
+                    pname = plat_names.get(pcode, f"PLATFORM_{pcode}")
+                    arch_fail = arch_fail or f"NON_IOS_PLATFORM:{pname}@{rel}"
                 # DU-426: Flag jailbreak/exploit-only runtime markers (KFD/MDC/TrollStore) as advisory info
                 for marker, tag in (
                     (b"grant_full_disk_access", "MDC"),

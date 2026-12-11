@@ -37,14 +37,10 @@
 CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
 
 static char vendor[32] = "Murata";
+static pthread_once_t g_bt_vendor_once = PTHREAD_ONCE_INIT;
 
-static void read_vendor(void)
+static void read_vendor_once(void)
 {
-    static int done;
-    if (done) {
-        return;
-    }
-    done = 1;
     char args[2048];
     size_t length = sizeof(args) - 1;
     if (sysctlbyname("kern.bootargs", args, &length, NULL, 0)) {
@@ -52,7 +48,7 @@ static void read_vendor(void)
     }
     args[length < sizeof(args) ? length : sizeof(args) - 1] = 0;
     const char *p = strstr(args, "zizhan_bt_vendor=");
-    if (!p || (p != args && p[-1] != ' ')) {
+    if (!p || (p != args && p[-1] != ' ' && p[-1] != '\t')) {
         return;
     }
     p += strlen("zizhan_bt_vendor=");
@@ -64,31 +60,41 @@ static void read_vendor(void)
     vendor[n] = 0;
 }
 
+static void read_vendor(void)
+{
+    pthread_once(&g_bt_vendor_once, read_vendor_once);
+}
+
 /* 3 (default since bt-36b, 2026-11-23): the kernel probe already loaded the rampatch and NVM, and bluetoothd talks HCI over
  * the VIRT bridge; a BlueTool boot script that also sends HCI (modes 1/2) interleaves its commands and events with
  * bluetoothd's on the same controller (bt-36b: 50 bluetoothd exit(1), ~50 BlueTool kctl sessions). Mode 3 serves no-op
  * scripts so BlueTool reports success without touching the UART. */
 static int script_mode = 3;
-static void read_script_mode(void)
+static pthread_once_t g_bt_script_once = PTHREAD_ONCE_INIT;
+
+static void read_script_mode_once(void)
 {
-    static int done;
-    if (done) {
-        return;
-    }
-    done = 1;
     char args[2048];
     size_t length = sizeof(args) - 1;
-    if (sysctlbyname("kern.bootargs", args, &length, NULL, 0)) {
-        return;
-    }
-    args[length < sizeof(args) ? length : sizeof(args) - 1] = 0;
-    const char *p = strstr(args, "zizhan_bt_script=");
-    if (p && (p == args || p[-1] == ' ')) {
-        script_mode = p[strlen("zizhan_bt_script=")] - '0';
+    if (sysctlbyname("kern.bootargs", args, &length, NULL, 0) == 0) {
+        args[length < sizeof(args) ? length : sizeof(args) - 1] = 0;
+        const char *p = strstr(args, "zizhan_bt_script=");
+        if (p && (p == args || p[-1] == ' ' || p[-1] == '\t')) {
+            const char c = p[strlen("zizhan_bt_script=")];
+            const char next = c ? p[strlen("zizhan_bt_script=") + 1] : '\0';
+            if (c >= '0' && c <= '3' && (next == '\0' || next == ' ' || next == '\t')) {
+                script_mode = c - '0';
+            }
+        }
     }
     if (strcmp(getprogname(), "BlueTool") != 0) {
         script_mode = 0;   /* bluetoothd also loads this library: it keeps the real ReleaseType */
     }
+}
+
+static void read_script_mode(void)
+{
+    pthread_once(&g_bt_script_once, read_script_mode_once);
 }
 static const char *const scripts[] = {
     NULL,
@@ -223,8 +229,16 @@ static void bt_hci_log(const char *dir, const void *buf, ssize_t n)
     const uint8_t *b = buf;
     char line[3 * 24 + 1];
     int k = 0;
-    for (ssize_t i = 0; i < n && i < 24; i++) {
-        k += snprintf(line + k, sizeof(line) - (size_t)k, "%02x ", b[i]);
+    for (ssize_t i = 0; i < n && i < 24 && (size_t)k + 1 < sizeof(line); i++) {
+        int w = snprintf(line + k, sizeof(line) - (size_t)k, "%02x ", b[i]);
+        if (w <= 0) {
+            break;
+        }
+        if ((size_t)w >= sizeof(line) - (size_t)k) {
+            k = (int)(sizeof(line) - 1);
+            break;
+        }
+        k += w;
     }
     fprintf(stderr, "Zizhan HCI %s %zd: %s\n", dir, n, line);
 }
@@ -243,7 +257,7 @@ static ssize_t bt_write(int fd, const void *buf, size_t n)
      * that; the QCA6490 answers 0x11 and HCI init then fails ("Bluetooth error - restarting", exit(1)). Send 0 instead.
      */
     static const uint8_t le_host[] = {0x01, 0x6d, 0x0c, 0x02, 0x01, 0x01};
-    if (fd >= 0 && fd == bt_virt_tx_fd && n == sizeof(le_host) && memcmp(buf, le_host, sizeof(le_host)) == 0) {
+    if (buf && fd >= 0 && fd == bt_virt_tx_fd && n == sizeof(le_host) && memcmp(buf, le_host, sizeof(le_host)) == 0) {
         uint8_t fixed[sizeof(le_host)];
         memcpy(fixed, le_host, sizeof(le_host));
         fixed[5] = 0x00;
@@ -269,6 +283,7 @@ static ssize_t bt_read(int fd, void *buf, size_t n)
     return r;
 }
 static ZizhanBtVirtState g_bt_virt = {-1, -1, -1};
+static pthread_mutex_t g_bt_virt_lock = PTHREAD_MUTEX_INITIALIZER;
 static int bt_tty_open_cb(int open_flags, void *ctx)
 {
     (void)ctx;
@@ -276,20 +291,25 @@ static int bt_tty_open_cb(int open_flags, void *ctx)
 }
 static int bt_virt_open(const char *path, int flags)
 {
+    pthread_mutex_lock(&g_bt_virt_lock);
     int fd = zizhan_bt_virt_open_with(&g_bt_virt, BT_VIRT_NAME, path, flags, bt_tty_open_cb, NULL);
     if (fd == -2) {
+        pthread_mutex_unlock(&g_bt_virt_lock);
         return -2;
     }
     bt_virt_tx_fd = g_bt_virt.tx_fd;
     bt_virt_rx_fd = g_bt_virt.rx_fd;
+    pthread_mutex_unlock(&g_bt_virt_lock);
     fprintf(stderr, "Zizhan BT: VIRT %s -> %s fd=%d\n", path, BT_TTY, fd);
     return fd;
 }
 static int bt_close(int fd)
 {
+    pthread_mutex_lock(&g_bt_virt_lock);
     zizhan_bt_virt_note_close(&g_bt_virt, fd);
     bt_virt_tx_fd = g_bt_virt.tx_fd;
     bt_virt_rx_fd = g_bt_virt.rx_fd;
+    pthread_mutex_unlock(&g_bt_virt_lock);
     return close(fd);
 }
 static int bt_open(const char *path, int flags, ...)
@@ -316,17 +336,21 @@ static int bt_open(const char *path, int flags, ...)
 }
 static void log_key(CFStringRef key)
 {
+    static pthread_mutex_t seen_lock = PTHREAD_MUTEX_INITIALIZER;
     static CFMutableSetRef seen;
     if (!key || CFGetTypeID(key) != CFStringGetTypeID()) {
         return;
     }
+    pthread_mutex_lock(&seen_lock);
     if (!seen) {
         seen = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
     }
     if (!seen || CFSetContainsValue(seen, key) || CFSetGetCount(seen) >= 64) {
+        pthread_mutex_unlock(&seen_lock);
         return;
     }
     CFSetAddValue(seen, key);
+    pthread_mutex_unlock(&seen_lock);
     char name[96] = {0};
     CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
     fprintf(stderr, "Zizhan BT: MGCopyAnswer %s\n", name);
@@ -492,10 +516,14 @@ static void bt_oi_log(const char *fmt, ...)
             break;
         }
         uint64_t v = va_arg(ap, uint64_t);
+        int w;
         if (*f == 's' && v > 0x100000000ULL) {
-            k += (size_t)snprintf(out + k, sizeof(out) - k, "%.80s", (const char *)(uintptr_t)v);
+            w = snprintf(out + k, sizeof(out) - k, "%.80s", (const char *)(uintptr_t)v);
         } else {
-            k += (size_t)snprintf(out + k, sizeof(out) - k, "<%#llx>", (unsigned long long)v);
+            w = snprintf(out + k, sizeof(out) - k, "<%#llx>", (unsigned long long)v);
+        }
+        if (w > 0) {
+            k += ((size_t)w < sizeof(out) - k) ? (size_t)w : (sizeof(out) - 1 - k);
         }
     }
     va_end(ap);

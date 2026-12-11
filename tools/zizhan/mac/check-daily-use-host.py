@@ -47,6 +47,7 @@ def main():
         "mac-tooling-resilience.py",
         "usbkick-companion.py",
         "compat-suite-routes.py",
+        "zizhan-keychain18.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

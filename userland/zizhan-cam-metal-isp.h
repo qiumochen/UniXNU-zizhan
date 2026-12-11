@@ -47,7 +47,10 @@ typedef struct {
 static inline void zizhan_cam_metal_isp_fill_iso_params(
     uint32_t analog_gain_q8, float *out_chroma_blend, float *out_sharp_k, float *out_luma_coring)
 {
-    const uint32_t gain = (analog_gain_q8 >= 256u) ? analog_gain_q8 : 256u;
+    uint32_t gain = (analog_gain_q8 >= 256u) ? analog_gain_q8 : 256u;
+    if (gain > 65536u) {
+        gain = 65536u;
+    }
     uint32_t c_blend_q8 = 128u + ((gain - 256u) * 112u) / 2048u;
     if (c_blend_q8 > 240u) {
         c_blend_q8 = 240u;

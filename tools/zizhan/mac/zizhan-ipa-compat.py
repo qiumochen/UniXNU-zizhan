@@ -403,11 +403,14 @@ def _discover_macho_members(zf: zipfile.ZipFile, app_prefix: str, main_exec: str
                     exe_name = str(pl.get("CFBundleExecutable") or "").strip()
             except Exception:
                 exe_name = ""
-        if not exe_name:
-            # Fallback to bundle folder stem
+        if not exe_name or ("$(" in exe_name and ")" in exe_name) or ("${" in exe_name and "}" in exe_name):
+            # Fallback to bundle folder stem (also handles unexpanded Xcode executable macros)
             stem = b_prefix.rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
             exe_name = stem
         cand = b_prefix + exe_name
+        if cand not in names_set:
+            stem = b_prefix.rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            cand = b_prefix + stem
         if cand in names_set and cand not in seen:
             seen.add(cand)
             targets.append((cand, True))
@@ -445,11 +448,19 @@ def _is_private_entitlement(key: str) -> bool:
     return key in PRIVATE_ENTITLEMENT_EXACT or any(key.startswith(p) for p in PRIVATE_ENTITLEMENT_PREFIXES)
 
 
+def _has_xcode_macro(val: str) -> bool:
+    return ("$(" in val and ")" in val) or ("${" in val and "}" in val)
+
+
 def _discover_expected_bundle_ids(
     zf: zipfile.ZipFile, app_prefix: str, main_exec: str, main_bundle_id: str
-) -> dict[str, str]:
-    """Map main binary and nested `.framework`/`.appex`/`.xpc` executables to their Info.plist CFBundleIdentifier."""
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Map main binary and nested `.framework`/`.appex`/`.xpc` executables to their Info.plist CFBundleIdentifier,
+    and collect any unexpanded Xcode `$(...)`/`${...}` macros in CFBundleIdentifier or CFBundleExecutable (DU-356/DU-381)."""
     expected: dict[str, str] = {f"{app_prefix}{main_exec}": main_bundle_id}
+    exec_macros: list[dict[str, str]] = []
+    if _has_xcode_macro(main_exec):
+        exec_macros.append({"binary": main_exec, "field": "CFBundleExecutable", "value": main_exec})
     names_set = set(zf.namelist())
     for name in sorted(names_set):
         if not name.startswith(app_prefix) or not name.endswith("/Info.plist"):
@@ -469,11 +480,23 @@ def _discover_expected_bundle_ids(
         if not isinstance(pl, dict):
             continue
         bid = str(pl.get("CFBundleIdentifier") or "").strip()
-        exe = str(pl.get("CFBundleExecutable") or "").strip() or parts[-2].rsplit(".", 1)[0]
+        raw_exe = str(pl.get("CFBundleExecutable") or "").strip()
+        exe = raw_exe or parts[-2].rsplit(".", 1)[0]
+        if raw_exe and _has_xcode_macro(raw_exe):
+            exec_macros.append(
+                {
+                    "binary": f"{rel[:-len('Info.plist')]}{parts[-2].rsplit('.', 1)[0]}",
+                    "field": "CFBundleExecutable",
+                    "value": raw_exe,
+                }
+            )
         if bid and exe:
             b_prefix = name[: -len("Info.plist")]
             expected[f"{b_prefix}{exe}"] = bid
-    return expected
+            if raw_exe and _has_xcode_macro(raw_exe):
+                fallback_exe = parts[-2].rsplit(".", 1)[0]
+                expected[f"{b_prefix}{fallback_exe}"] = bid
+    return expected, exec_macros
 
 
 def _compute_compat_grade(item: dict[str, Any]) -> str:
@@ -677,7 +700,7 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         base["min_os_ok"] = True
 
         targets = _discover_macho_members(zf, app_prefix, exec_name)
-        expected_bids = _discover_expected_bundle_ids(zf, app_prefix, exec_name, bundle_id)
+        expected_bids, exec_macros = _discover_expected_bundle_ids(zf, app_prefix, exec_name, bundle_id)
         names_set = set(zf.namelist())
         if targets[0][0] not in names_set:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
@@ -707,7 +730,11 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         priv_entitlements: set[str] = set()
         injected_dylibs: list[str] = []
         cd_mismatches: list[dict[str, str]] = []
-        unexpanded_macros: list[dict[str, str]] = []
+        unexpanded_macros: list[dict[str, str]] = list(exec_macros)
+        for em in exec_macros:
+            w_em = f"WARN_UNEXPANDED_XCODE_MACRO:{em['binary']}"
+            if w_em not in warnings:
+                warnings.append(w_em)
         encrypted_bins: list[str] = []
         padding_fail: str | None = None
         arch_fail: str | None = None
@@ -746,8 +773,8 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
 
             exp_bid = expected_bids.get(member)
             cd_id = m_info.get("cd_ident")
-            if exp_bid and "$(" in exp_bid:
-                unexpanded_macros.append({"binary": rel, "bundle_id": exp_bid})
+            if exp_bid and _has_xcode_macro(exp_bid):
+                unexpanded_macros.append({"binary": rel, "field": "CFBundleIdentifier", "bundle_id": exp_bid})
                 w_mac = f"WARN_UNEXPANDED_XCODE_MACRO:{rel}"
                 if w_mac not in warnings:
                     warnings.append(w_mac)

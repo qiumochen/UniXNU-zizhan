@@ -1,0 +1,64 @@
+# iPadOS 18 on MIX Fold 2 核心驱动与用户态兼容修复清单
+
+本索引汇总 `UniXNU-zizhan`（Xiaomi MIX Fold 2 / `zizhan`，SM8475，iPadOS 18.7.10 / `22H374`）仓库中全部 XNU 内核补丁、核心平台驱动以及用户态兼容修复，并映射到各自的主机自动化回归门禁，便于日常维护与故障定位。
+
+---
+
+## 一、XNU 内核补丁分组索引（`patches/xnu-ipados18/`，共 55 份：`0001..0056`，无 `0007`）
+
+| 分类 | 补丁编号与名称 | 核心作用 | 关键开关 / 回归门禁 |
+| --- | --- | --- | --- |
+| **基础架构与内存/启动** | `0001-pong-darwin24`, `0003-qsort-bounded-recursion`, `0004-pong-panic-reset-hook`, `0022-zizhan-kmem-range-diagnostics`, `0035-zizhan-chosen-boot-args`, `0050-zizhan-pong-multibank-isphysmem` | Darwin 24 平台引导、多 Bank 10 GB RAM（`U-04`）、`/chosen zizhan-boot-args` 超长参数透传、有界递归防栈溢出与 panic 复位 | `kmem-range-diagnostics.py`, `zizhan-memory-map.py`, `zizhan-memory-isphysmem.py`, `boot-packaging-guards.py` |
+| **验签加速与冷启（6 s）** | `0017-zizhan-cs-cache-failure-stage`, `0019-zizhan-cs-cache-map-diagnostics`, `0052-zizhan-cs4k-parallel-and-amfi-cache` | 4 核并行 4 KiB 代码签名页哈希校验与 AMFI 缓存，将冷启压缩至 ~6 s | `perf02b-boot-power.py`, `xnu-patch-format.py` |
+| **显示、GPU、折叠屏与 120 Hz/VRR** | `0006-pong-resource-notify-during-config`, `0009-zizhan-dpu-flip-cpu-frame`, `0011-zizhan-panel-pool-canvases`, `0012-zizhan-swapwait`, `0013-zizhan-latch-async`, `0014-zizhan-fast-core`, `0015-zizhan-panel-slot-mapping`, `0020-zizhan-display-power-observer`, `0021-zizhan-display-owner-accounting`, `0037-zizhan-fast-core-move`, `0039-zizhan-swap-fence-snapshot`, `0045-zizhan-ux-hygiene-upl-fastpath`, `0054-zizhan-iosurface-shared-event` | 内屏 120 Hz / VRR、外屏合盖切换、26 槽位 GPU 并发、异步 latch/swapwait、跨进程 `IOSurfaceSharedEvent`（修复原生 `Maps`/Metal 同步） | `check-display-host.py`, `zizhan-gpu-windows.py`, `zizhan-shared-event.py`, `panel-pool.py`, `display-owner.py` |
+| **触控、按键、外屏唤醒与深睡** | `0002-zizhan-fts`, `0010-pong-power-key-reset`, `0016-zizhan-scroll-probe`, `0018-zizhan-bounded-control-drag`, `0030-zizhan-touch-edge-drag`, `0042-zizhan-standby-input-quiesce`, `0044-zizhan-volume-key-click-pace`, `0046-zizhan-platform-sleep`, `0048-zizhan-cover-power-key`, `0053-zizhan-sleep-cancel-race` | 内/外屏触控与边缘拖拽、音量/电源键（含外屏合盖短按）、`<1 W` 真实深睡、PMRD 取消睡眠竞态修复（`0053`） | `zizhan-sleep.py`, `outer-touch.py`, `power-inject.py`, `volume-inject.py`, `hall-state.py` |
+| **蓝牙、音频与传感器** | `0008-zizhan-amp`, `0023-zizhan-bt-uart`, `0025-zizhan-bt-identity`, `0038-zizhan-sensors-device`, `0041-zizhan-audio-hal-bindfs` | CS35L41 功放与 Audio HAL bindfs、QCA6490 蓝牙 `/dev/cu.bluetooth` UART 桥、SLPI 7 传感器节点 | `cs35l41-*.py`, `bt-virt-open.py`, `bt-hci-shim.py`, `slpi-sensors.py` |
+| **第三方应用注入与安全策略** | `0031-zizhan-inject-extra`, `0040-zizhan-minisandbox-extension-issue`, `0047-zizhan-app-inject-and-cam-sysctl`, `0055-zizhan-3p-container-ipc-guard-policy` | 系统/第三方容器精准 dylib 注入、沙盒扩展签发、相机 sysctl 与第三方容器原生 3P `PINNED_SOFT` IPC 策略（根治微信等 70 s `kGUARD_EXC_MOD_REFS` 强杀） | `zizhan-inject18.py`, `photos-proc-match.py`, `zizhan-keychain18.py`（回退开关 `zizhan_3p_ipc_policy=0`） |
+| **调试、崩溃诊断与 ramoops** | `0005-pong-thread-diagnostics`, `0024-zizhan-crash-capture-bt`, `0026-zizhan-bt-syscall-trace`, `0027-zizhan-bt-stack-sample`, `0028-zizhan-cpu-exit`, `0029-zizhan-crash-name`, `0032-zizhan-bt-kctl-trace`, `0033-zizhan-bt-abort-trace`, `0034-zizhan-springboard-sample`, `0036-zizhan-sample-ipi`, `0043-zizhan-sample-proc`, `0049-zizhan-live-debug-bridge`, `0051-zizhan-ramoops-linebuf`, `0056-zizhan-ramoops-spam-throttle` | `:8089` 实时调试桥、线程/崩溃栈采样、ramoops 行缓冲与高频日志节流（延长持久化 klog 窗口） | `zizhan-debugd.py`, `zizhan-klog-doctor.py`, `zizhan-crash-triage.py`, `perf02b-boot-power.py` |
+
+---
+
+## 二、核心平台驱动与算法模块（`drivers/`）
+
+| 模块路径 | 核心职责与已修复关键问题 | 对应主机回归门禁 |
+| --- | --- | --- |
+| `drivers/ArmDTPlatform/ZizhanSleep{,Plan}.h` | `<1 W` 深睡编排与 `ZizhanAutosleepGuard`（后台相机/VPU/音频忙转闲增加 `post_busy_s=4` 冷静窗，杜绝高频自动睡眠撞车 30 s hang） | `tools/zizhan/tests/zizhan-sleep.py` |
+| `drivers/PongAdreno/ZizhanGpuDcvs.h` & `ZizhanSharedEventPlan.h` | GPU 26 槽位并发管理、睡眠延迟降频（根治深睡前低频卡死）、`IOSurfaceSharedEvent` 64-bit 单调与防回退状态机 | `zizhan-gpu-windows.py`, `zizhan-shared-event.py`, `check-display-host.py` |
+| `drivers/PongPower/ZizhanSlpiSensors.h` | SLPI 7 传感器（加速度/陀螺/磁力/气压/光感/距感/霍尔）解析；修复 `milli_from_f32` `e==20` 过冲与自动亮度时钟回拨重锚（`DU-359`） | `tools/zizhan/tests/slpi-sensors.py`, `check-display-host.py` |
+| `drivers/PongPower/ZizhanBatteryPolicy.h` | 电池电量计、`500..3000 mA` 安全限流与 TSENS 多温区滞回限频策略 | `zizhan-battery-policy.py`, `thermal-policy.py`, `tsens-probe.py` |
+| `drivers/PongPower/ZizhanVpu*.h` | SM8475 IRIS2 `VPU-05` 1080p H.264/HEVC 零拷贝硬解管线（`VPU-ENC` 硬件定界停放且默认零影响） | `zizhan-vpu-plan.py`, `zizhan-vpu-decode.py`, `zizhan-vpu-service.py`, `zizhan-vt-pv.py` |
+| `drivers/PongWifi/`（配共享 `Ath12kWifi`） | QCA6490 Wi-Fi 驱动、DHCP ACK 租约捕获与 5 GHz BSSID 漫游单调代次防乱序（`DU-343`） | `tools/zizhan/mac/check-wifi-host.py` |
+
+---
+
+## 三、用户态兼容层与核心应用（`userland/`）
+
+| 模块路径 | 核心职责与已修复关键问题 | 对应主机回归门禁 |
+| --- | --- | --- |
+| `userland/ui_compat18.c` + `userland/zizhan-keychain18.h` | 系统与三方 App 注入库：`installd` `stype=1` 免重签接纳、CoreBrightness/CoreMotion/CAMetalLayer XR 守卫、Keychain 非 plist 值（`SecAccessControlRef`/`LAContext`）剥离与 `kSecMatchLimitAll` `CFArrayRef` 包装（`DU-354`/`DU-373`）、AppGroup/AVAudioSession `CFString` 校验、外屏布局原子时钟保护 | `zizhan-keychain18.py`, `zizhan-cb-cm-guard18.py`, `zizhan-audio-session18.py`, `zizhan-inject18.py` |
+| `userland/zizhan-photos-mtl-limits18.h` | 为 Turnip `NBDevice` 补齐 `_MTLDevice -limits` 1D/2D/3D/Cube 纹理上限与 VisionKit/MPS 守卫，根治原生 `Photos.app` `0.000×0.000` 与 `NSSetM nil` 崩溃 | `tools/zizhan/tests/photos-proc-match.py` |
+| `userland/zizhan-stock-camera18.h` + `userland/zizhan-sw-avmux18.h` | 原版 `Camera.app` 拍照与零 VPU 双轨 MJPEG+LPCM `.mov` 录像入库；支持 `NSTemporaryDirectory()` 沙盒路径、四向 `tkhd` 旋转矩阵、`<512 MiB` 磁盘保护、切镜自动停录（`DU-341`）与内存告警优雅停录（`DU-358`） | `stock-camera18.py`, `sw-avmux18.py`, `avcapture18.py` |
+| `userland/zizhan-cam-metal-isp.h` | Adreno 730 两段式 Metal Compute SoftISP v2（5×5 Malvar-He-Cutler 去马赛克 + LSC + CCM + YCbCr 3×3 色度降噪 + ISO 门控锐化），极端增益防 32-bit 溢出（`DU-377`） | `cam-metal-isp.py`, `zizhan-cam-color.py`, `zizhan-isp-ab-compare.py` |
+| `userland/zizhan-ipa-install18.h` + `userland/installer/ZizhanInstaller.m` | 流式 4 KiB Ad-hoc 重签（保留 XML+DER 双 Entitlements）、嵌套 `.framework`/`.appex` 未展开 `$(...)`/`${...}` Xcode 宏清洗与 `cd_ident` 对齐（`DU-338`/`DU-355`）、覆盖升级保数据与 `:8088` 并发互斥锁/磁盘检查 | `ipa-install18.py`, `tools/zizhan/tests/zizhan-ipa-compat.py` |
+| `userland/bt_compat18.c` + `userland/zizhan-bt-virt-open18.h` | `BlueTool`/`bluetoothd` VIRT 串口桥接与 `MobileGestalt` 适配；`pthread_once` 线程安全初始化、`zizhan_bt_script` 数字范围校验、`g_bt_virt_lock` 并发锁与 `snprintf` 钳位（`DU-374`） | `bt-virt-open.py`, `bt-hci-shim.py` |
+| `userland/wifi-service18.m` | `en0` DHCP 配置与 `SCDynamicStore` 路由/DNS 补偿；`state_key` 前缀守卫防 `NSRangeException`、`setup_session` 释放同步清 key 与 `IPv4` 字典类型校验（`DU-375`） | `check-wifi-host.py` |
+| `userland/PongAudioPlugIn.c` + `userland/ZizhanAudioPlugIn.c` | AudioServerPlugIn 48 kHz 路由与静音门控；补齐 `gHost` 与 `DoIOOperation` 入口空指针守卫（`DU-363`） | `zizhan-audio-plugin.py` |
+| `userland/touch.c` + `userland/zizhan-hid-gyro-mag.h` | 内/外屏触控桥与 opt-in `zizhan_hid_gyro_mag=1` 陀螺仪/磁力计虚拟 HID 服务 | `outer-touch.py`, `hid-gyro-mag.py` |
+
+---
+
+## 四、统一宿主机验证入口
+
+```bash
+# 1. 全量日用回归（含 60 目标 -Wshorten-64-to-32 静态审计、ASan/UBSan、基础设施 5 套件）
+python3 tools/zizhan/mac/check-daily-use-host.py
+
+# 2. 显示 / VRR / 外屏 / GPU DCVS / 传感器回归
+python3 tools/zizhan/mac/check-display-host.py --cc clang
+
+# 3. Wi-Fi / DHCP / 漫游回归（需指向共享 Ath12kWifi 驱动）
+python3 tools/zizhan/mac/check-wifi-host.py --shared ../sheng/drivers/Ath12kWifi --cc clang
+
+# 4. 仓库隐私与断链卫生审计
+python3 tools/zizhan/tests/repo-hygiene.py
+```

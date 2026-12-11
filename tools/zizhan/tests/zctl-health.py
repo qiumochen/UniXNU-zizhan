@@ -430,6 +430,84 @@ class TestZctlHealth(unittest.TestCase):
             self.assertIn("wave-a", md)
             self.assertIn("wave-b", md)
 
+    def test_du380_install_409_busy_bounded_retry(self) -> None:
+        state = {"post_calls": 0}
+
+        class _BusyInstallerHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/status":
+                    raw = json.dumps({"ok": True, "queued_ipas": ["BusyApp.ipa"]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen > 0:
+                    _ = self.rfile.read(clen)
+                if self.path.startswith("/install?name="):
+                    state["post_calls"] += 1
+                    if state["post_calls"] <= 2:
+                        raw = b'{"ok":false,"error":"ERR_BUSY_INSTALL_IN_PROGRESS"}\n'
+                        self.send_response(409)
+                    else:
+                        raw = b"INSTALLED:com.example.busyapp\n"
+                        self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        inst_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BusyInstallerHandler)
+        inst_port = inst_srv.server_address[1]
+        threading.Thread(target=inst_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "BusyApp.ipa"
+                p.write_bytes(b"PK\x03\x04busy")
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ZCTL_PATH),
+                        "--host",
+                        "127.0.0.1",
+                        "--no-keepalive",
+                        "install",
+                        "--no-launch",
+                        "--installer-port",
+                        str(inst_port),
+                        "--busy-retries",
+                        "3",
+                        "--busy-delay",
+                        "0",
+                        "--json",
+                        str(p),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=15,
+                )
+                doc = json.loads(proc.stdout)
+                self.assertTrue(doc["ok"])
+                self.assertEqual(state["post_calls"], 3)
+                self.assertEqual(doc["results"][0]["attempts"], 3)
+                self.assertEqual(doc["results"][0]["bundle_id"], "com.example.busyapp")
+        finally:
+            inst_srv.shutdown()
+            inst_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

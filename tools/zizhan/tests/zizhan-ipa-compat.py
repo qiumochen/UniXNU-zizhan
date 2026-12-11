@@ -796,6 +796,40 @@ class IpaCompatHostTests(unittest.TestCase):
             self.assertEqual(len(item["unexpanded_macros"]), 1)
             self.assertGreaterEqual(len(item["cd_ident_mismatches"]), 2)
 
+    def test_du381_brace_macro_and_executable_macro(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du381-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            fw_plist = plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "${PRODUCT_BUNDLE_IDENTIFIER}",
+                    "CFBundleExecutable": "$(EXECUTABLE_NAME)",
+                }
+            )
+            fw_bin = build_macho_arm64(cd_ident="com.example.bracefw")
+            write_synthetic_ipa(
+                ipa_dir / "brace_macro.ipa",
+                app_name="BraceApp",
+                bundle_id="com.example.braceapp",
+                main_bin=build_macho_arm64(cd_ident="com.example.braceapp"),
+                extra_entries=[
+                    ("Payload/BraceApp.app/Frameworks/BraceFw.framework/Info.plist", fw_plist, None),
+                    ("Payload/BraceApp.app/Frameworks/BraceFw.framework/BraceFw", fw_bin, None),
+                ],
+            )
+            out_json = work_dir / "du381.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertIn("WARN_UNEXPANDED_XCODE_MACRO:Frameworks/BraceFw.framework/BraceFw", item["warnings"])
+            fields = {m.get("field") for m in item["unexpanded_macros"]}
+            self.assertEqual(fields, {"CFBundleExecutable", "CFBundleIdentifier"})
+
 
 if __name__ == "__main__":
     unittest.main()

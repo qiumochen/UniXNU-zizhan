@@ -293,6 +293,35 @@ def run_tiered_lan_recovery():
         assert ev4["reason"] == "NO_FASTBOOT"
         assert (ev4.get("recovery_summary") or {}).get("kicks") == 0, ev4.get("recovery_summary")
 
+    # DU-383: boot.sh soft cooldown advisory prints warning on stderr without blocking when preflight-host flags cooldown
+    boot_sh = SCRIPT.with_name("boot.sh")
+    with tempfile.TemporaryDirectory(prefix="zizhan-boot-cd-") as btd:
+        broot = Path(btd)
+        bdir = broot / "tools"
+        bdir.mkdir()
+        (bdir / "boot.sh").write_text(boot_sh.read_text())
+        (bdir / "boot.sh").chmod(0o755)
+        (bdir / "lan-rescue.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'preflight-host':\n"
+            "    print(json.dumps({'usb_cooldown': {'safe_for_fastboot_without_replug': False, 'reason': 'recent_heavy_adb', 'recommended_wait_s': 1800, 'last_heavy_adb_age_s': 60, 'last_usb_attach_status': 'NO_FASTBOOT'}}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        (bdir / "usb-attach.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        (broot / "fastboot-boot.sh").write_text("#!/bin/sh\nexit 0\n")
+        (broot / "fastboot-boot.sh").chmod(0o755)
+        img = broot / "test.img"
+        img.write_bytes(b"img")
+        res_b = subprocess.run(
+            ["bash", str(bdir / "boot.sh"), str(img)],
+            env=dict(os.environ, ZIZHAN_SRC=str(broot)),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res_b.returncode == 0, res_b.stdout + res_b.stderr
+        assert "USB-A cooldown warning: recent_heavy_adb" in res_b.stderr, res_b.stderr
+
 
 def main():
     run_case(0x4ee7, "phone\tdevice", 2)

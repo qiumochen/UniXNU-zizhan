@@ -696,13 +696,31 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
                 continue
             uploaded = True
         q = urllib.parse.urlencode({"name": rname})
-        ic, ir = _installer_http(
-            cli.host,
-            args.installer_port,
-            "POST",
-            f"/install?{q}",
-            timeout=max(60.0, args.install_timeout),
-        )
+        max_busy = max(0, int(getattr(args, "busy_retries", 4)))
+        busy_delay = max(0.0, float(getattr(args, "busy_delay", 2.0)))
+        ic, ir = 0, ""
+        attempts = 0
+        for attempt in range(max_busy + 1):
+            attempts = attempt + 1
+            ic, ir = _installer_http(
+                cli.host,
+                args.installer_port,
+                "POST",
+                f"/install?{q}",
+                timeout=max(60.0, args.install_timeout),
+            )
+            if ic == 409 and attempt < max_busy:
+                if busy_delay > 0:
+                    time.sleep(busy_delay)
+                continue
+            break
+        err_code = ""
+        try:
+            ir_doc = json.loads(ir)
+            if isinstance(ir_doc, dict) and ir_doc.get("error"):
+                err_code = str(ir_doc.get("error"))
+        except ValueError:
+            pass
         ok = (ic == 200) and (ir.startswith("INSTALLED:") or '"ok":true' in ir.replace(" ", ""))
         bundle_id = ir.split("INSTALLED:", 1)[1].strip() if "INSTALLED:" in ir else ""
         if not ok:
@@ -713,6 +731,8 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
                 "uploaded": uploaded,
                 "ok": ok,
                 "http": ic,
+                "attempts": attempts,
+                "error_code": err_code,
                 "bundle_id": bundle_id,
                 "detail": ir[:200],
             }
@@ -1001,6 +1021,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_in.add_argument("--force-upload", action="store_true", help="Upload even if filename is already in queued_ipas")
     sp_in.add_argument("--install-timeout", type=float, default=35.0, help="Max seconds to wait per IPA install")
     sp_in.add_argument("--poll-interval", type=float, default=1.5, help="Status poll interval in seconds")
+    sp_in.add_argument("--busy-retries", type=int, default=4, help="Bounded retries on HTTP 409 ERR_BUSY_INSTALL_IN_PROGRESS")
+    sp_in.add_argument("--busy-delay", type=float, default=2.0, help="Backoff seconds between HTTP 409 retries")
     sp_in.add_argument("--json", action="store_true", help="Print machine-readable JSON batch summary")
 
     sp_is = sub.add_parser("installer-status", help="Query ZizhanInstaller :8088 /status")

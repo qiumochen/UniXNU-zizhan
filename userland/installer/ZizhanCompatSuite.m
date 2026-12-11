@@ -1732,21 +1732,29 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
         /* DU-190: Unified one-shot smoke route chaining Keychain, AppGroup, SQLite, WebKit,
          * Pasteboard, Notify, FileOps, SWVideo, and TCC into a single JSON summary line. */
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            /* 1. Keychain */
+            /* 1. Keychain (incl. DU-354/DU-386 kSecMatchLimitAll array + non-plist attribute filter) */
             NSDictionary *qDel = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
                                    (__bridge id)kSecAttrService: @"com.zizhan.compatsuite.fullsmoke",
                                    (__bridge id)kSecAttrAccount: @"k1"};
             SecItemDelete((__bridge CFDictionaryRef)qDel);
             NSMutableDictionary *qAdd = [qDel mutableCopy];
             qAdd[(__bridge id)kSecValueData] = [@"smoke-v1" dataUsingEncoding:NSUTF8StringEncoding];
+            qAdd[@"zizhanNonPlistProbe"] = [NSNull null];
             OSStatus kcAdd = SecItemAdd((__bridge CFDictionaryRef)qAdd, NULL);
             NSMutableDictionary *qGet = [qDel mutableCopy];
             qGet[(__bridge id)kSecReturnData] = @YES;
             CFTypeRef kcRef = NULL;
             OSStatus kcGet = SecItemCopyMatching((__bridge CFDictionaryRef)qGet, &kcRef);
             NSData *kcData = (__bridge_transfer NSData *)kcRef;
+            NSMutableDictionary *qAll = [qDel mutableCopy];
+            qAll[(__bridge id)kSecReturnData] = @YES;
+            qAll[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitAll;
+            CFTypeRef kcAllRef = NULL;
+            OSStatus kcAll = SecItemCopyMatching((__bridge CFDictionaryRef)qAll, &kcAllRef);
+            id kcAllObj = (__bridge_transfer id)kcAllRef;
+            BOOL okKcAll = (kcAll == 0 && [kcAllObj isKindOfClass:[NSArray class]] && [(NSArray *)kcAllObj count] >= 1);
             SecItemDelete((__bridge CFDictionaryRef)qDel);
-            BOOL okKeychain = (kcAdd == 0 && kcGet == 0 && [kcData isEqualToData:qAdd[(__bridge id)kSecValueData]]);
+            BOOL okKeychain = (kcAdd == 0 && kcGet == 0 && okKcAll && [kcData isEqualToData:qAdd[(__bridge id)kSecValueData]]);
 
             /* 2. AppGroup */
             NSURL *agURL = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:@"group.com.zizhan.shared"];

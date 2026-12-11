@@ -11,6 +11,25 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ATTACH="$SCRIPT_DIR/usb-attach.py"
 [ -f "$ATTACH" ] || ATTACH="$S/UniXNU-zizhan/tools/zizhan/mac/usb-attach.py"
 RESCUE="$SCRIPT_DIR/lan-rescue.py"
+# DU-383: Best-effort read-only USB cooldown soft advisory before entering ABL (non-blocking).
+if [ -f "$RESCUE" ] && [ "${ZIZHAN_SKIP_COOLDOWN_HINT:-0}" != "1" ]; then
+  python3 - "$RESCUE" <<'PY' >&2 || true
+import json, subprocess, sys
+try:
+    out = subprocess.check_output([sys.executable, sys.argv[1], "preflight-host"], text=True, timeout=6, stderr=subprocess.DEVNULL)
+    cd = (json.loads(out).get("usb_cooldown") or {})
+    if cd and not cd.get("safe_for_fastboot_without_replug", True):
+        print(
+            f"[boot.sh advisory] USB-A cooldown warning: {cd.get('reason')} "
+            f"(recommended_wait_s={cd.get('recommended_wait_s')}, "
+            f"last_heavy_adb_age_s={cd.get('last_heavy_adb_age_s')}, "
+            f"last_usb_attach={cd.get('last_usb_attach_status')})",
+            file=sys.stderr,
+        )
+except Exception:
+    pass
+PY
+fi
 ATTACH_ARGS=(--enter)
 if [ -f "$RESCUE" ] && [ "${ZIZHAN_PRE_USB_RESET:-1}" != "0" ]; then
   ATTACH_ARGS+=(--pre-reset-dwc3)

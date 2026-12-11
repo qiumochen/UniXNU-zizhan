@@ -1,6 +1,6 @@
 # 待人工验证清单
 
-## 2026-12-12（最新在场验收：`next-fix-1212-v24-attended`，`gpu-v24` 🏆 `DU-80` 60 分钟满贯 `12/12` PASS、`sleep_trans_max_s=0.139 s` + `fix-phase28-v67-64g` + 🏆 `100/100` 实机装通 / `90` 款目视渲染 PASS + `11/11` 三因子免拔插）
+## 2026-12-12（最新在场验收：`next-fix-1212-v24-attended`，`gpu-v24` 🏆 `DU-80` 60 分钟满贯 `12/12` PASS、`sleep_trans_max_s=0.139 s` + `fix-phase40-v68b-64g` + 🏆 `100/100` 实机装通 / `90` 款目视渲染 PASS + `12/12` 三因子免拔插）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[DU-80 60m 里程碑报告](2026-12-12-du80-soak60-milestone.md)、[100 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md)、[深睡挂死根因复盘](../research/2026-12-11-sleep-wake-hang-rpmh-disk-sync.md)、[iCloud/APNs 全景调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
   - [x] **🏆 `DU-80` 60 分钟满贯长稳实机 `12/12` 全绿收官（`gpu-v24` `6b56d430a75c…` + `out/phase37-v24-silent` `5f2a648c7620…`，第 11 次连续三因子零拔插 `2.747 s` PASS）**：总时长 `3606.6 s`，**`sleep_trans_max_s=0.139 s`**（较此前 `35,000 ms` `Sleep/Wake hang` 提升 250×），`panic=0`/`watchdog=0`/`pmrd_hang=null`/`thermal_pauses=0`，TSENS 峰值 CPU `49.3 °C` / GPU `52.4 °C`，电压 `4386 -> 4385 mV`（Δ `-1 mV`），`16,704` ZC 帧（`fence/latch_timeouts=0`），`5,654` DCVS 零错，4 张检查点截屏人工目视 PASS，干净重启回 Android（`45.7 s`）。
@@ -12,7 +12,7 @@
     "$ZIZHAN_SRC/out/next-fix-1212-v24-attended/pong-xnu-initial.img" \
     next-fix-1212-v24-attended 1950
   ```
-- **精简 15 分钟在场主观/物理签收剧本（其余 635 项均已无人实机/主机门禁验真）**：
+- **精简 15 分钟在场主观/物理签收剧本（其余 654 项均已无人实机/主机门禁验真）**：
   1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
   2. **（5 min）CAM-04 白天实景画质、原版相机双轨录像、原生 `Photos.app` 与 VRR 观感（`PARK-02` / `DU-08` / `DU-121` / `DU-141` / `DU-144` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` 拍照并切「录像」模式录一段短视频入库；打开原版桌面 `Photos.app` 查看刚拍照片/视频与全屏缩放浏览。
   3. **（5 min 可选）扩展物理项与 `PARK-07` 拍板**：微信扫码登录态体验（`PARK-06`）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）、M3 离电脑启动两步零写入 RAM 预演（`PARK-04`），并审阅 [iCloud/APNs 调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 决定是否启用 `PARK-07` 测试副号路线。

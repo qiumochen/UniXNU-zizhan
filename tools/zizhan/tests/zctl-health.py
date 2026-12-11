@@ -827,7 +827,8 @@ class TestZctlHealth(unittest.TestCase):
                         "Darwin Kernel Version 24.6.0",
                         dhcp_ln,
                         dhcp_ln,
-                        "ZIZHAN_COMPAT_NOTIFY: OK id=du660-live-01 title_len=14 body_len=26 silent=1",
+                        "ZIZHAN_COMPAT_AUTO: notify_added id=du660-live-01 custom=1 err=none",
+                        "ZIZHAN_COMPAT_NOTIFY: OK id=du660-live-02 title_len=14 body_len=26 silent=1",
                         "PONG GPU BO: m2 50 x 100 us (max 500) m3 80 x 200 us (max 800); pool 1024 MiB, in use 320 peak 512, pooled +50 fell back +0, scattered +0 (0 spans)",
                     ]
                 )
@@ -839,7 +840,7 @@ class TestZctlHealth(unittest.TestCase):
             self.assertTrue(rep["wifi_dhcp_health"]["boot_only_lost_discover"])
             self.assertEqual(rep["wifi_dhcp_health"]["runtime_lost_discover_links"], 0)
             self.assertEqual(rep["wifi_dhcp_health"]["summary_repeat_lines"], 1)
-            self.assertEqual(rep["probes"]["e3_notify_ok_ids"], ["du660-live-01"])
+            self.assertEqual(rep["probes"]["e3_notify_ok_ids"], ["du660-live-01", "du660-live-02"])
             self.assertEqual(rep["gpu_bo_pool"]["peak_mib"], 512)
 
 

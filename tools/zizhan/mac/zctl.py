@@ -675,7 +675,9 @@ def _extract_wave_probes(klog_text: str) -> dict[str, object]:
     re_exit0 = re.compile(
         r"UIKitApplication:([^\[\s]+)\[[^\]]+\][^\n]*exited due to exit\(0\),\s*ran for\s*(\d+)ms"
     )
-    re_e3_notify = re.compile(r"ZIZHAN_COMPAT_NOTIFY:\s+OK\b[^\n]*?\bid=([^\s]+)")
+    re_e3_notify = re.compile(
+        r"(?:ZIZHAN_COMPAT_NOTIFY:\s+OK|ZIZHAN_COMPAT_AUTO:\s+notify_added)\b[^\n]*?\bid=([^\s]+)"
+    )
     for line in klog_text.splitlines():
         if "ZIZHAN_COMPAT_GFXPROBE:" in line:
             raw = line.split("ZIZHAN_COMPAT_GFXPROBE:", 1)[1].strip()

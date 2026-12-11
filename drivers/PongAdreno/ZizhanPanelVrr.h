@@ -4,14 +4,12 @@
  * executor wrapper.
  *
  * Hardware truth & default policy:
- * - PongAdrenoScanout.cpp:1017 (`if (panelHzWant != 120) { panelDone = true; return; }`)
- *   and docs/progress/2026-11-05-display-and-backlight.md:66 confirm that
- *   g375-live-60hz only preserved the bootloader's 60 Hz mode at boot without
- *   executing runtime `panelSwitch60 <-> panelSwitch120` transitions on hardware.
- * - Therefore `pong_vrr` defaults to `0` (`ZIZHAN_VRR_DEFAULT_ENABLED = 0`),
- *   keeping the qualified static 120 Hz scanout path 100% untouched by default.
- *   Passing `pong_vrr=1` enables runtime 60/120 Hz switching for opt-in device
- *   qualification, and `pong_vrr=0` serves as the explicit fallback switch.
+ * - Qualified on hardware across wave-vrr10-v24 (10/10 dynamic active/idle
+ *   120<->60 Hz rounds + 2x deep sleep, to60=3/to120=3/skips=0/errors=0,
+ *   res=0/q=0, sleep_trans_max_s=0.167s, 3/3 unlocked screenshots PASS).
+ * - `pong_vrr` now defaults to `1` (`ZIZHAN_VRR_DEFAULT_ENABLED = 1`) under
+ *   the daily profile, with explicit `pong_vrr=0` (or `zizhan_daily=0`) as the
+ *   instant static-120 Hz fallback switch.
  */
 #ifndef ZIZHAN_PANEL_VRR_H
 #define ZIZHAN_PANEL_VRR_H
@@ -25,7 +23,7 @@ extern "C" {
 #endif
 
 enum {
-    ZIZHAN_VRR_DEFAULT_ENABLED = 0U,
+    ZIZHAN_VRR_DEFAULT_ENABLED = 1U,
     ZIZHAN_VRR_DSI_OWNER_TIMING = 1U,
     ZIZHAN_VRR_FAST_FRAMES_UP = 2U,
     ZIZHAN_VRR_MAX_FAILURES = 3U

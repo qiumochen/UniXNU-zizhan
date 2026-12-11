@@ -332,7 +332,7 @@ def check_source_invariants() -> None:
     assert "pong_touch_activity_hook" in p0052
 
     vrr = (ROOT / "drivers/PongAdreno/ZizhanPanelVrr.h").read_text(encoding="utf-8")
-    assert "ZIZHAN_VRR_DEFAULT_ENABLED = 0U" in vrr
+    assert "ZIZHAN_VRR_DEFAULT_ENABLED = 1U" in vrr
     scanout = (ROOT / "drivers/PongAdreno/PongAdrenoScanout.cpp").read_text(encoding="utf-8")
     assert '"pong_vrr"' in scanout
 
@@ -438,7 +438,7 @@ def main() -> None:
             "int main(void) {\n"
             "    ZizhanVrrState st;\n"
             "    zizhan_vrr_init(&st, ZIZHAN_VRR_DEFAULT_ENABLED, 120U, 0ULL, 0U);\n"
-            "    return (int)st.enabled + (int)zizhan_bt_ibs_backoff_ms(1, 1, 0, 0, 0, 1)\n"
+            "    return (int)(st.enabled != 1U) + (int)zizhan_bt_ibs_backoff_ms(1, 1, 0, 0, 0, 1)\n"
             "           + (int)(zizhan_cpu_policy_wait_ms(0, 1) != 32U);\n"
             "}\n",
             encoding="utf-8",

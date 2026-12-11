@@ -295,7 +295,7 @@ bool ArmDTPlatform::configure (IOService *provider)
   }
   armdt_platform_configured = 1;
   zizhan_display_power_service::init();
-  IOLog("ZIZHAN_DAILY: profile=%u (thermal=2 cpu90 gpu85, display_power=1, power_observe=1, hall_observe=2, outer_fold=1, outer_touch=1, cpu_offline=1 unless set; zizhan_daily=0 disables)\n",
+  IOLog("ZIZHAN_DAILY: profile=%u (thermal=2 cpu90 gpu85, display_power=1, power_observe=1, hall_observe=2, outer_fold=1, outer_touch=1, cpu_offline=1, sleep=1, chg_ma=1500, slpi=4, sensors_all=1, als_autobright=1, bt_probe=4, audio_svc=1, audio_cap=1, audio_prm=42, cam_raw10=1, vrr=1, inject_apps=1 unless set; zizhan_daily=0 disables)\n",
         zizhan_daily::profile_on() ? 1u : 0u);
   zizhan_tsens::start(provider);
   zizhan_thermal::start(provider);

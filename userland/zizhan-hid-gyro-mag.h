@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Opt-in virtual HID bridge helpers for SLPI gyro (mrad/s) & magnetometer (milli-uT) -> CoreMotion (DU-150).
- * Default OFF (enabled only when boot-args contain token "zizhan_hid_gyro_mag=1") to preserve the
- * verified 40 Hz accelerometer + orientation + <1 W deep-sleep baseline. */
+/* Virtual HID bridge helpers for SLPI sensors + gyro (mrad/s) & magnetometer (milli-uT) -> CoreMotion (DU-150).
+ * Default ON under daily profile (SLPI mode 4 + 40 Hz gyro/legacy compass); explicit "=0" or "zizhan_daily=0"
+ * disables cleanly. Typed compass events ("=2") remain strictly opt-in until DU-734 live verification. */
 #ifndef ZIZHAN_HID_GYRO_MAG_H
 #define ZIZHAN_HID_GYRO_MAG_H
 
@@ -37,10 +37,54 @@ static inline int zizhan_hid_bootarg_has_token(const char *bootargs, const char 
     return 0;
 }
 
+static inline int zizhan_hid_bootarg_has_key(const char *bootargs, const char *key_eq)
+{
+    if (!bootargs || !key_eq || !key_eq[0]) {
+        return 0;
+    }
+    const size_t klen = strlen(key_eq);
+    const char *p = bootargs;
+    while ((p = strstr(p, key_eq)) != NULL) {
+        const int left_ok = (p == bootargs) || (p[-1] == ' ') || (p[-1] == '\t');
+        if (left_ok) {
+            return 1;
+        }
+        p += klen;
+    }
+    return 0;
+}
+
+/* SLPI VirtualHID bridge (accel/orientation/ALS + gyro/compass):
+ * Default ON unless zizhan_daily=0, pong_adsp=1, or an explicit zizhan_slpi=<non-4> override is set.
+ * Explicit zizhan_slpi=4 or zizhan_gnss=1|2 always enables it. */
+static inline int zizhan_hid_slpi_enabled(const char *bootargs)
+{
+    if (zizhan_hid_bootarg_has_token(bootargs, "zizhan_slpi=4")
+        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_gnss=1")
+        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_gnss=2")) {
+        return 1;
+    }
+    if (zizhan_hid_bootarg_has_key(bootargs, "zizhan_slpi=")
+        || zizhan_hid_bootarg_has_token(bootargs, "pong_adsp=1")
+        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_daily=0")) {
+        return 0;
+    }
+    return 1;
+}
+
+/* CoreMotion 40 Hz gyro + legacy compass (DU-150):
+ * Default ON unless zizhan_daily=0 or an explicit zizhan_hid_gyro_mag=<non-1,non-2> override (e.g. =0) is set. */
 static inline int zizhan_hid_gyro_mag_enabled(const char *bootargs)
 {
-    return zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=1")
-        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=2");
+    if (zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=1")
+        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=2")) {
+        return 1;
+    }
+    if (zizhan_hid_bootarg_has_key(bootargs, "zizhan_hid_gyro_mag=")
+        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_daily=0")) {
+        return 0;
+    }
+    return 1;
 }
 
 static inline int zizhan_hid_compass_typed_enabled(const char *bootargs)

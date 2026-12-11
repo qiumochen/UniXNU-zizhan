@@ -1141,7 +1141,7 @@ def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
     slpi_lines = re.findall(r"ZIZHAN_SLPI:\s+([^\r\n]+)", console_text)
     slpi_ready = any("RUNNING" in s or "READY" in s or "sensors=" in s for s in slpi_lines)
     slpi_errors = sum(1 for s in slpi_lines if "FAIL" in s or "ERR" in s or "TIMEOUT" in s)
-    vrr_enabled = bool(re.search(r"PONG VRR:\s+opt-in enabled\b", console_text))
+    vrr_enabled = bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text))
     vrr_target_re = re.compile(
         r"PONG VRR:\s+target=(\d+)\s+res=(\d+)\s+cur=(\d+)\s+to60=(\d+)\s+to120=(\d+)\s+skips=(\d+)\s+q=(\d+)"
     )

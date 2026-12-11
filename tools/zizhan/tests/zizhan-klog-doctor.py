@@ -851,6 +851,21 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(sv["vrr_quarantines"], 0)
             self.assertEqual(sv["vrr_errors"], 0)
 
+            # Default-ON VRR log wording ("PONG VRR: enabled ...") also recognized
+            p2 = Path(td) / "vrr-defaulton.txt"
+            j2 = Path(td) / "vrr-defaulton.json"
+            p2.write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "PONG VRR: enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)\n"
+                "PONG VRR: target=60 res=0 cur=60 to60=1 to120=0 skips=0 q=0\n",
+                encoding="utf-8",
+            )
+            r2 = self._run_doctor([str(p2), "--json", str(j2), "--quiet"])
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            sv2 = json.loads(j2.read_text(encoding="utf-8"))["slpi_vrr"]
+            self.assertTrue(sv2["vrr_enabled"])
+            self.assertEqual(sv2["vrr_to60_max"], 1)
+
     def test_du734_sensors40_and_typed_compass_extraction(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "gm2.txt"

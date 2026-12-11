@@ -12,7 +12,9 @@
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include "../ArmDTPlatform/ZizhanDailyProfile.h"
 #include "ZizhanCamCapture.h"
 #include "ZizhanImx596Regs.h"
 #include "ZizhanImx766Regs.h"
@@ -1347,7 +1349,7 @@ static void start() {
     return;
   }
   uint32_t raw10Boot = 0u;
-  (void)PE_parse_boot_argn("zizhan_cam_raw10", &raw10Boot, sizeof(raw10Boot));
+  (void)zizhan_daily::arg("zizhan_cam_raw10", &raw10Boot, zizhan_daily::kCamRaw10);
   __atomic_store_n(&gRaw10Mode, raw10Boot ? 1 : 0, __ATOMIC_RELEASE);
   zizhan_cam_pool_init(&gFramePool);
   zizhan_cam_register(camCtrl, camFrame);

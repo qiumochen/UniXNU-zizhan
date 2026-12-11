@@ -36,7 +36,7 @@ static void test_du206_lid_and_outer_edge(void) {
 }
 
 static void test_du207_vrr_cadence_and_wrap(void) {
-  assert(ZIZHAN_VRR_DEFAULT_ENABLED == 0U);
+  assert(ZIZHAN_VRR_DEFAULT_ENABLED == 1U);
   /* 24 / 30 / 60 fps video cadences vs 120 fps animation */
   assert(zizhan_vrr_classify_cadence(41667ULL) == ZIZHAN_VRR_CADENCE_VIDEO_24);
   assert(zizhan_vrr_classify_cadence(33333ULL) == ZIZHAN_VRR_CADENCE_VIDEO_30);

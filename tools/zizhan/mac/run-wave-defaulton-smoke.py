@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""100%-silent zero-extra-feature-args Default-ON live smoke verifier (main merge gate).
+
+Exercises a kernel + OS image booted WITHOUT any newly default-ON feature boot-args
+(only safety silence zizhan_pulse_dry=1 zizhan_haptics_dry=1 + test-only zizhan_debugd=1):
+  1. Unlocks screen and captures 00-home.png.
+  2. Verifies PONG VRR active (120 Hz) -> idle (60 Hz) -> active (120 Hz) transitions.
+  3. Runs zizhancompat://fullsmoke (9/9) and zizhancompat://gfxprobe (6/6) -> 01-compat.png.
+  4. Runs zizhancompat://camera/sweep (3-lens RAW10 + Metal SoftISP v2) -> 02-camera.png.
+  5. Runs zizhancompat://sensors40?sec=15 (SLPI 40 Hz + CoreMotion gyro default-ON).
+  6. Exercises 1x deep sleep + device-local power-key wake (repeat_after_ms=10000).
+  7. Pulls klog.txt, runs zctl.py verify-wave AND checks the full Default-ON / Default-OFF
+     klog proof matrix, then cleanly reboots to Android when --reboot-android is passed.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+WT = Path(__file__).resolve().parents[3]
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def default_src_root() -> Path:
+    return Path(os.environ.get("ZIZHAN_SRC", str(Path.home() / "zizhan")))
+
+
+def load_token(src: Path, token_file: str = "") -> str:
+    tf = Path(token_file) if token_file else (src / "work/.zizhan-dbg-token")
+    if tf.is_file():
+        return tf.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def load_zctl():
+    spec = importlib.util.spec_from_file_location("zctl_defaulton", WT / "tools/zizhan/mac/zctl.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class SmokeClient:
+    def __init__(self, host: str, port: int, token: str, timeout: float = 15.0, max_consec_fail: int = 3) -> None:
+        self.host = host
+        self.port = port
+        self.token = token
+        self.timeout = timeout
+        self.max_consec_fail = max_consec_fail
+        self.consec_fail = 0
+
+    def req(self, method: str, path: str, *, timeout: float | None = None, check_breaker: bool = True) -> tuple[int, bytes]:
+        r = urllib.request.Request(
+            f"http://{self.host}:{self.port}{path}",
+            headers={"Authorization": f"Bearer {self.token}", "Connection": "close"},
+            method=method,
+        )
+        try:
+            with OPENER.open(r, timeout=timeout or self.timeout) as resp:
+                self.consec_fail = 0
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            self.consec_fail = 0
+            return e.code, e.read()
+        except OSError as e:
+            self.consec_fail += 1
+            if check_breaker and self.consec_fail >= self.max_consec_fail:
+                raise RuntimeError(f"circuit_breaker:{self.consec_fail}_consecutive_connection_failures:{e}") from e
+            return 0, str(e).encode()
+
+    def get_status(self, *, timeout: float = 10.0, check_breaker: bool = True) -> dict:
+        c, raw = self.req("GET", "/api/status", timeout=timeout, check_breaker=check_breaker)
+        if c == 200:
+            try:
+                doc = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(doc, dict):
+                    return doc
+            except json.JSONDecodeError:
+                pass
+        return {"ok": False, "http": c}
+
+    def open_target(self, target: str) -> int:
+        q = urllib.parse.urlencode({"target": target})
+        c, _ = self.req("POST", f"/api/open?{q}")
+        return c
+
+    def swipe(self, x0: int, y0: int, x1: int, y1: int, *, ms: int = 240, steps: int = 12) -> int:
+        q = urllib.parse.urlencode({
+            "op": "swipe",
+            "panel": "inner",
+            "x0": str(x0),
+            "y0": str(y0),
+            "x1": str(x1),
+            "y1": str(y1),
+            "ms": str(ms),
+            "steps": str(steps),
+        })
+        c, _ = self.req("POST", f"/api/input?{q}")
+        return c
+
+    def power_key(self, *, repeat_after_ms: int = 0) -> int:
+        params = {"op": "key", "name": "power"}
+        if repeat_after_ms > 0:
+            params["repeat_after_ms"] = str(repeat_after_ms)
+        q = urllib.parse.urlencode(params)
+        c, _ = self.req("POST", f"/api/input?{q}")
+        return c
+
+    def screenshot(self, out_path: Path) -> int:
+        c, raw = self.req("GET", "/api/screenshot?format=png", timeout=25.0)
+        if c == 200 and raw.startswith(b"\x89PNG"):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(raw)
+        return c
+
+    def klog(self, out_path: Path) -> int:
+        c, raw = self.req("GET", "/api/klog", timeout=30.0)
+        if c == 200 and raw:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(raw)
+        return c
+
+    def reboot_android(self) -> int:
+        c, _ = self.req("POST", "/api/reboot", timeout=10.0, check_breaker=False)
+        return c
+
+
+def wait_until_online(client: SmokeClient, *, max_wait_s: float = 90.0) -> dict:
+    deadline = time.monotonic() + max_wait_s
+    last = {"ok": False}
+    while time.monotonic() < deadline:
+        st = client.get_status(timeout=6.0, check_breaker=False)
+        if st.get("ok"):
+            return st
+        last = st
+        time.sleep(2.0)
+    return last
+
+
+def ensure_awake_and_unlocked(client: SmokeClient) -> None:
+    st = client.get_status(timeout=10.0, check_breaker=False)
+    if st.get("display_power") == 0:
+        client.power_key()
+        time.sleep(2.5)
+    client.open_target("unlock")
+    time.sleep(1.5)
+    client.swipe(960, 1980, 960, 620, ms=220, steps=12)
+    time.sleep(1.5)
+
+
+def check_defaulton_klog_proof(klog_text: str, verify_report: dict) -> dict:
+    """Verify every newly Default-ON feature activated and every Default-OFF feature stayed off."""
+    kd = verify_report.get("klog_doctor") or {}
+    vrr = (kd.get("slpi_vrr") or {})
+    s40 = (kd.get("sensors40_health") or {})
+    slp = (kd.get("sleep_pmrd_0058") or {})
+    cs = (kd.get("compat_suite") or {})
+
+    checks = {
+        "daily_profile_on": bool(re.search(r"ZIZHAN_DAILY:\s+profile=1\b", klog_text)),
+        "sleep_hook_and_woke": (
+            bool(re.search(r"ArmCpu:\s+platform sleep hook installed", klog_text))
+            and (slp.get("sleep_trans_count", 0) >= 1)
+            and (slp.get("sleep_trans_unfinished", 0) == 0)
+            and (slp.get("pmrd_hang") is None)
+        ),
+        "chg_ma_1500": bool(re.search(r"fcc=(?:1500000|1450000)\b|chg_ma=1500\b", klog_text)),
+        "slpi_and_gyro_40hz": (
+            bool(re.search(r"ZIZHAN_SLPI:\s+RUNNING\b", klog_text))
+            and bool(re.search(r"Zizhan sensors HID:[^\r\n]*gyro opened", klog_text))
+            and ((s40.get("gyr_total", 0) or 0) > 0)
+        ),
+        "bt_probe_mode4": bool(re.search(r"ZIZHAN_BT_PROBE:\s+RUNNING\s+mode=4\b", klog_text)),
+        "audio_service_capture_prm42_silent": (
+            bool(re.search(r"ZIZHAN_AUDIO_SERVICE:\s+published[^\r\n]*capture=[1-9]\d*", klog_text))
+            and bool(re.search(r"ZIZHAN_AUDIO_PRM:\s+RUNNING\b", klog_text))
+            and not bool(re.search(r"audio_output=1\b", klog_text))
+        ),
+        "cam_raw10_and_metal_isp": (
+            bool(re.search(r"ZIZHAN_CAM_STREAM:\s+registered[^\r\n]*raw10=1\b", klog_text))
+            and ((cs.get("cam_sweep_pass_count", 0) or 0) >= 1)
+        ),
+        "vrr_default_on_zero_err": (
+            bool(vrr.get("vrr_enabled"))
+            and ((vrr.get("vrr_to60_max", 0) or 0) >= 1)
+            and ((vrr.get("vrr_to120_max", 0) or 0) >= 1)
+            and ((vrr.get("vrr_skips_max", 0) or 0) == 0)
+            and ((vrr.get("vrr_errors", 0) or 0) == 0)
+        ),
+        "inject_apps_and_compat_all_green": (
+            bool(re.search(r"ZIZHAN_COMPAT_GFXPROBE:[^\r\n]*6/6\b", klog_text))
+            and bool(re.search(r"ZIZHAN_COMPAT_FULLSMOKE:[^\r\n]*9/9\b", klog_text))
+        ),
+        "default_off_invariants_ok": (
+            not bool(re.search(r"IMX766 C-PHY LOCKED ife0=1", klog_text))
+            and not bool(re.search(r"ZIZHAN_GNSS:\s+RUNNING", klog_text))
+            and not bool(re.search(r"ZIZHAN_MPSS:\s+RUNNING", klog_text))
+            and not bool(s40.get("hid_compass_typed_mode"))
+            and not bool(re.search(r"audio_output=1\b", klog_text))
+        ),
+    }
+    failed = [k for k, v in checks.items() if not v]
+    return {"all_pass": len(failed) == 0, "checks": checks, "failed": failed}
+
+
+def run_smoke(
+    client: SmokeClient,
+    out_dir: Path,
+    *,
+    sensors_sec: int = 15,
+    sleep_dwell_s: float = 14.0,
+    reboot_android: bool = False,
+) -> dict:
+    shots = out_dir / "shots"
+    shots.mkdir(parents=True, exist_ok=True)
+    log: dict = {"steps": [], "shots": {}}
+
+    st = wait_until_online(client, max_wait_s=90.0)
+    log["boot_status"] = st
+    if not st.get("ok"):
+        raise RuntimeError(f"debugd unreachable after boot: {st}")
+
+    # 1. Unlock + Home screenshot
+    ensure_awake_and_unlocked(client)
+    log["shots"]["00-home.png"] = client.screenshot(shots / "00-home.png")
+
+    # 2. VRR active -> idle -> active transitions
+    for target in ("bundle:com.apple.mobilesafari", "bundle:com.apple.mobilenotes"):
+        client.open_target(target)
+        time.sleep(2.5)
+        for _ in range(4):
+            client.swipe(960, 1600, 960, 750, ms=220, steps=12)
+            time.sleep(0.35)
+        time.sleep(2.5)  # idle dwell > 600 ms -> 60 Hz
+        client.swipe(960, 900, 960, 1600, ms=220, steps=12)  # wake back to 120 Hz
+        time.sleep(1.0)
+    log["steps"].append({"step": "vrr_transitions", "ok": True})
+
+    # 3. CompatSuite FULLSMOKE + GFXPROBE
+    client.open_target("zizhancompat://fullsmoke")
+    time.sleep(8.0)
+    client.open_target("zizhancompat://gfxprobe")
+    time.sleep(5.0)
+    log["shots"]["01-compat.png"] = client.screenshot(shots / "01-compat.png")
+    log["steps"].append({"step": "compat_fullsmoke_gfxprobe", "ok": True})
+
+    # 4. Camera 3-lens sweep (RAW10 + Metal SoftISP v2 default-ON)
+    client.open_target("zizhancompat://camera/sweep")
+    time.sleep(16.0)
+    log["shots"]["02-camera.png"] = client.screenshot(shots / "02-camera.png")
+    client.open_target("zizhancompat://camera/stop")
+    time.sleep(2.0)
+    log["steps"].append({"step": "camera_sweep", "ok": True})
+
+    # 5. Sensors 40 Hz CoreMotion gyro default-ON verification
+    client.open_target(f"zizhancompat://sensors40?sec={sensors_sec}")
+    time.sleep(sensors_sec + 6.0)
+    log["steps"].append({"step": "sensors40", "sec": sensors_sec, "ok": True})
+
+    # 6. 1x deep sleep + device-local wake (repeat_after_ms=10000)
+    client.power_key(repeat_after_ms=10000)
+    time.sleep(sleep_dwell_s)
+    woke = wait_until_online(client, max_wait_s=45.0)
+    log["sleep_wake_status"] = woke
+    if not woke.get("ok"):
+        raise RuntimeError(f"debugd unreachable after deep sleep wake: {woke}")
+    ensure_awake_and_unlocked(client)
+    log["shots"]["03-post-sleep.png"] = client.screenshot(shots / "03-post-sleep.png")
+    log["steps"].append({"step": "deep_sleep_wake", "ok": True})
+
+    # 7. Pull klog + verify-wave + Default-ON klog proof matrix
+    klog_path = out_dir / "klog.txt"
+    log["klog_http"] = client.klog(klog_path)
+    zctl = load_zctl()
+    verify = zctl.verify_wave_artifacts(out_dir, wave_name="wave-defaulton-main-smoke")
+    (out_dir / "verify-wave.json").write_text(json.dumps(verify, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    klog_text = klog_path.read_text(encoding="utf-8", errors="replace") if klog_path.is_file() else ""
+    proof = check_defaulton_klog_proof(klog_text, verify)
+    log["verify_verdict"] = verify.get("verdict")
+    log["defaulton_proof"] = proof
+    (out_dir / "summary.json").write_text(json.dumps(log, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if reboot_android:
+        log["reboot_http"] = client.reboot_android()
+    return log
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="100%-silent zero-extra-feature-args Default-ON live smoke verifier")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--host", default="")
+    ap.add_argument("--port", type=int, default=8089)
+    ap.add_argument("--token-file", default="")
+    ap.add_argument("--sensors-sec", type=int, default=15)
+    ap.add_argument("--sleep-dwell-s", type=float, default=14.0)
+    ap.add_argument("--reboot-android", action="store_true")
+    args = ap.parse_args(argv)
+
+    src = default_src_root()
+    zctl = load_zctl()
+    host = args.host.strip()
+    if not host:
+        host = zctl.discover_host(src, port=args.port, require_live=True) or zctl.discover_host(src, port=args.port, require_live=False)
+    if not host:
+        raise SystemExit("ERROR: could not discover iPadOS debugd host")
+    token = load_token(src, args.token_file)
+    client = SmokeClient(host, args.port, token)
+    res = run_smoke(
+        client,
+        Path(args.out_dir),
+        sensors_sec=args.sensors_sec,
+        sleep_dwell_s=args.sleep_dwell_s,
+        reboot_android=args.reboot_android,
+    )
+    print(json.dumps({"verify_verdict": res.get("verify_verdict"), "defaulton_proof": res.get("defaulton_proof")}, indent=2))
+    return 0 if res.get("defaulton_proof", {}).get("all_pass") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

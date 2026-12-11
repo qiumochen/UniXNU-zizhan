@@ -78,10 +78,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 4b9c210..e7d4512 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6200,6 +6200,22 @@ static bool
+@@ -6201,5 +6201,21 @@ static bool
  zizhan_exec_wants_app_adapter(struct image_params *imgp, const char *name, size_t namelen)
  {
- 	uint32_t enabled = zizhan_inject_apps;
 +	if (name != NULL) {
 +		if (namelen == 9 && strncmp(name, "locationd", 9) == 0) {
 +			uint32_t cm_guard = 1;
@@ -98,9 +97,9 @@ index 4b9c210..e7d4512 100644
 +			}
 +		}
 +	}
- 	if (!enabled) {
- 		(void)PE_parse_boot_argn("zizhan_inject_apps", &enabled, sizeof(enabled));
- 		if (enabled) {
+ 	if (!zizhan_inject_apps_inited) {
+ 		uint32_t arg = 1, daily = 1;
+ 		if (PE_parse_boot_argn("zizhan_inject_apps", &arg, sizeof(arg))) {
 diff --git a/bsd/dev/pong_input.c b/bsd/dev/pong_input.c
 index 1a2b3c4..5d6e7f8 100644
 --- a/bsd/dev/pong_input.c

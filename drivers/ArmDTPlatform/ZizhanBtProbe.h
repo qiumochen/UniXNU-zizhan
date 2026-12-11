@@ -79,6 +79,7 @@ static inline int zizhan_bt_tx_ring_enqueue(uint8_t *ring,
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
+#include "ZizhanDailyProfile.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
 #include <kern/clock.h>
@@ -721,7 +722,21 @@ static void worker(void *, wait_result_t) {
 
 static void start() {
   uint32_t mode = 0;
-  if (!PE_parse_boot_argn("zizhan_bt_probe", &mode, sizeof mode) || !mode) return;
+  const bool explicitMode = PE_parse_boot_argn("zizhan_bt_probe", &mode, sizeof mode);
+  if (!explicitMode) {
+    uint32_t wifiEn = 1u;
+    if (PE_parse_boot_argn("pong_wifi", &wifiEn, sizeof wifiEn) && wifiEn == 0u) {
+      IOLog("ZIZHAN_BT_PROBE: SKIP pong_wifi=0 (explicit zizhan_bt_probe required)\n");
+      return;
+    }
+    if (!zizhan_daily::profile_on()) {
+      return;
+    }
+    mode = zizhan_daily::kBtProbe;
+  }
+  if (!mode) {
+    return;
+  }
   if (mode < 1 || mode > 4) {
     IOLog("ZIZHAN_BT_PROBE: SKIP unsupported-mode=%u\n", mode);
     return;

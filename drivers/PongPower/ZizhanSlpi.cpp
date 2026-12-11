@@ -15,6 +15,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include "../ArmDTPlatform/ZizhanDailyProfile.h"
 #include <string.h>
 #include "ZizhanFat.h"
 #include "QcomGlink.h"
@@ -1660,10 +1661,24 @@ extern "C" void zizhan_slpi_start(void) {
   if (PE_parse_boot_argn("zizhan_hinge_sim", &hingeSim, sizeof hingeSim) && hingeSim >= 20u && hingeSim <= 600u) {
     gHingeSimStartS = hingeSim;
   }
-  if (!PE_parse_boot_argn("zizhan_slpi", &mode, sizeof mode) || mode < 1 || mode > 4) return;
+  const bool explicitSlpi = PE_parse_boot_argn("zizhan_slpi", &mode, sizeof mode);
+  if (!explicitSlpi) {
+    (void)PE_parse_boot_argn("zizhan_modem", &modem, sizeof modem);
+    if (modem != 0u) {
+      IOLog("ZIZHAN_SLPI: SKIP zizhan_modem=%u active (explicit zizhan_slpi required)\n", modem);
+      return;
+    }
+    if (!zizhan_daily::profile_on()) {
+      return;
+    }
+    mode = zizhan_daily::kSlpiMode;
+  }
+  if (mode < 1 || mode > 4) {
+    return;
+  }
   gSlpiMode = mode;
-  (void)PE_parse_boot_argn("zizhan_als_autobright", &gAlsAutoBright, sizeof gAlsAutoBright);
-  if (PE_parse_boot_argn("zizhan_sensors_all", &all, sizeof all) && all == 1u) {
+  (void)zizhan_daily::arg("zizhan_als_autobright", &gAlsAutoBright, zizhan_daily::kAlsAutoBright);
+  if (zizhan_daily::arg("zizhan_sensors_all", &all, zizhan_daily::kSensorsAll) && all == 1u) {
     gGyroWant = 1;
     gMagWant = 1;
     gBaroWant = 1;

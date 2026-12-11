@@ -1,8 +1,8 @@
 # Metal SoftISP v2 默认开启可行性定量评估（`DU-340`）
 
-> 日期：2026-12-11
-> 范围：Xiaomi MIX Fold 2 (`zizhan`, SM8475 / Adreno 730 Turnip) — `userland/zizhan-cam-metal-isp.h` 与 `userland/zizhan-stock-camera18.h`
-> 结论：**当前工程建议维持 `ZIZHAN_CAM_METAL_ISP=1` opt-in，待用户在场完成白天自然光实景主观画质签收（`PARK-02 / CAM-04`）后再切换默认开启**；同时保持 CPU SoftISP v2 零退化实时一键回退契约。
+> 日期：2026-12-11（2026-12-12 `main` 默认化更新）
+> 范围：Xiaomi MIX Fold 2 (`zizhan`, SM8475 / Adreno 730 Turnip) — `userland/zizhan-cam-metal-isp.h`、`userland/zizhan-avcapture18.h` 与 `userland/zizhan-stock-camera18.h`
+> 结论：经 `DU-34`（暗室 `C=0.074`）、`DU-66`（20× 切镜头）、`DU-80`（60 分钟满贯）、`DU-686`（6× 相机 515 帧 `metal_oom=0`、`BO fell_back=0`）与 `wave-phase43-v2-unlocked`（5/5 三摄 15 张真拍）多轮实机零异常验证，**`main` 默认配置已随 `zizhan_cam_raw10=1` 自动启用 Metal Compute SoftISP v2，同时保留 `zizhan_cam_metal_isp=0` 一键回退 CPU SoftISP v2、单帧失败原子回退 CPU 路径，并如实保留 `PARK-02 / CAM-04` 白天自然光实景主观画质签收项**。
 
 ---
 

@@ -24,6 +24,7 @@
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include "../ArmDTPlatform/ZizhanDailyProfile.h"
 #include <libkern/OSAtomic.h>
 extern "C" void pong_ramoops_diagnostic_write(const char *,int);
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr,vm_size_t size,uint32_t flags);
@@ -1181,13 +1182,13 @@ static void vrrWorker(void *, wait_result_t)
     }
 }
 
-/* Called with scanout_gate held after panelHz() has settled. Default pong_vrr=0 is a no-op. */
+/* Called with scanout_gate held after panelHz() has settled. Default pong_vrr=1 (daily profile); pong_vrr=0 or zizhan_daily=0 disables. */
 static void vrrNoteFrame(void)
 {
     if (!vrrBootParsed) {
         vrrBootParsed = true;
-        uint32_t want = ZIZHAN_VRR_DEFAULT_ENABLED;
-        (void)PE_parse_boot_argn("pong_vrr", &want, sizeof(want));
+        uint32_t want = 0U;
+        (void)zizhan_daily::arg("pong_vrr", &want, zizhan_daily::kPanelVrr);
         if (want == 1U && panelHzNow == 120U) {
             const uint32_t tSeq = &pong_touch_activity
                 ? __atomic_load_n(&pong_touch_activity, __ATOMIC_ACQUIRE)
@@ -1196,7 +1197,7 @@ static void vrrNoteFrame(void)
             thread_t thr = THREAD_NULL;
             if (kernel_thread_start(vrrWorker, nullptr, &thr) == KERN_SUCCESS && thr != THREAD_NULL) {
                 thread_deallocate(thr);
-                IOLog("PONG VRR: opt-in enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)\n");
+                IOLog("PONG VRR: enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)\n");
             } else {
                 vrrState.enabled = 0U;
             }

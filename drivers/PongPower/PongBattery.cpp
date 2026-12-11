@@ -24,6 +24,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include "../ArmDTPlatform/ZizhanDailyProfile.h"
 extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
@@ -394,7 +395,7 @@ public:
         if (PE_parse_boot_argn("pong_usb_sdp_ma", &ma, sizeof ma)) {
             bm.sdp_limit_ua = zizhan_batt_clamp_current_ma_to_ua(ma);
         }
-        if (PE_parse_boot_argn("zizhan_chg_ma", &chgMa, sizeof chgMa) && chgMa != 0u) {
+        if (zizhan_daily::arg("zizhan_chg_ma", &chgMa, zizhan_daily::kChgMa) && chgMa != 0u) {
             fccLimitUa = zizhan_batt_clamp_current_ma_to_ua(chgMa);
             (void)sheng_battmgr_set_fcc_limit_ua(&bm, fccLimitUa);
         }

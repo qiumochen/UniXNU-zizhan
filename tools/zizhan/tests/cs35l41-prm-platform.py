@@ -100,12 +100,17 @@ extern "C" void zizhan_amp_native_daemon_run(const ZizhanPrmState *,ZizhanAudioS
 extern "C" int zizhan_mic_codec_start(uint32_t *){abort();}
 extern "C" void zizhan_mic_codec_unmute(void){abort();}
 extern "C" void zizhan_mic_codec_stop(void){abort();}
+static bool daily_arg=false;static unsigned daily_val=0;
 static bool PE_parse_boot_argn(const char *key,void *out,size_t size){assert(size==4);unsigned value;
+ if(!strcmp(key,"zizhan_daily")){if(daily_arg){memcpy(out,&daily_val,4);return true;}return false;}
  if(!strcmp(key,"zizhan_pre_off")||!strcmp(key,"zizhan_tone_repeat")||!strcmp(key,"zizhan_pulse_dry")||!strcmp(key,"zizhan_write_ms")||!strcmp(key,"zizhan_write_flush")||!strcmp(key,"zizhan_write_probe")||!strcmp(key,"zizhan_audio_stream_ms")||!strcmp(key,"zizhan_audio_inflight")||!strcmp(key,"zizhan_audio_daemon_s")||!strcmp(key,"zizhan_audio_capture")||!strcmp(key,"zizhan_audio_cap_src")||!strcmp(key,"zizhan_audio_dec")||!strcmp(key,"zizhan_audio_loopback")||!strcmp(key,"zizhan_loop_hz"))return false;
- if(!strcmp(key,"zizhan_audio_service"))value=service_arg;else if(!strcmp(key,"zizhan_audio_attended"))value=attended;else if(!strcmp(key,"zizhan_audio_prm"))value=mode;else if(!strcmp(key,"pong_audio"))value=audio;
+ if(!strcmp(key,"zizhan_audio_service")){value=service_arg;memcpy(out,&value,4);return true;}
+ if(!strcmp(key,"zizhan_audio_prm")){value=mode;memcpy(out,&value,4);return true;}
+ if(!strcmp(key,"zizhan_audio_attended"))value=attended;else if(!strcmp(key,"pong_audio"))value=audio;
  else if(!strcmp(key,"zizhan_se15_prepare"))value=prepare_mode;else if(!strcmp(key,"zizhan_se15_observe"))value=observe_mode;else{assert(!strcmp(key,"pong_adsp"));value=adsp;}
  memcpy(out,&value,4);return value!=0;
 }
+#include "ZizhanDailyProfile.h"
 #ifdef __APPLE__
 extern "C" __attribute__((weak)) int pong_klog_flush(int){return -1;} /* ld64 rejects undefined weak refs */
 #else
@@ -337,7 +342,7 @@ with tempfile.TemporaryDirectory(prefix="zizhan-prm-platform-") as temp:
         subprocess.run([os.environ.get("CC","cc"),"-std=c11","-fsanitize=address,undefined","-I"+str(ROOT/"drivers/PongPower"),"-c",str(ROOT/"drivers/PongPower"/name),"-o",str(obj)],check=True,timeout=30)
         objects.append(str(obj))
     binary=temp/"platform"
-    subprocess.run([os.environ.get("CXX","c++"),"-std=c++17","-Wall","-Wextra","-Werror","-fsanitize=address,undefined","-I"+str(ROOT/"drivers/PongPower"),str(cpp),*objects,"-o",str(binary)],check=True,timeout=30)
+    subprocess.run([os.environ.get("CXX","c++"),"-std=c++17","-Wall","-Wextra","-Werror","-fsanitize=address,undefined","-I"+str(ROOT/"drivers/PongPower"),"-I"+str(ROOT/"drivers/ArmDTPlatform"),str(cpp),*objects,"-o",str(binary)],check=True,timeout=30)
     for case in ("off","unsupported","unsupported43","daemon-noservice","play-unattended","play-noservice","service-off","service-nostart","audio","prepare","adsp","board","lock","channel","thread","down","drop","frozen","send","reject-request","reject-release","pass","direct","native","native-ready","native-not-ready","settle-frozen","settle-drop","parameter","parameter-reject","clock","clock-pins","clock-map","clock-reject","clock-release-reject","silent","silent-ampfail","silent-cleanup","silent-timeout","silent-close","silent-observe","silent-notready","silent-rejectclock","pll-capture","tdm","tdm-open","tdm-config","tdm-start","tdm-stop","tdm-close","fsmon","global","global-run","powered-mpu","powered-run","native-frame","core-debug","native-protection","native-rates","asp-rx","asp-format","native-core","native-core-run","pcm","pcm-open","pcm-media","pcm-start","pcm-stop","pcm-close","joint","joint-stop","joint-close","dma","dma-missing","dma-lock","dma-map","dmamap","dmamap-begin","dmamap-map","dmamap-unmap","dmamap-end","dmacontrol","dmacontrol-begin","dmacontrol-end","write","write-zero","write-bad","write-timeout","write-unmap","write-end","wire","wire-claim","wire-data","wire-second","wire-reset","wire-unmap","wire-end","wire-timeout","outputoff","outputoff-config","mailbox","iv","unattended-pulse","pulse","pulse-preroll","pulse-timeout","pulse-tone-timeout","tone","tone-prepare","tone-clear"):
         subprocess.run([str(binary),case],check=True,timeout=10)
 print("PASS actual PRM platform:94 controls,defaultoff/conflicts,owned nativeframe/coredebug/TDM/HALO,graphstop/close before release,strict retention;no hardware")

@@ -5524,7 +5524,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     if(!name) {
         return;
     }
-    if(geteuid()==0 && !boot_option("zizhan_inject_apps=0")) {
+    if(geteuid()==0 && !boot_option("zizhan_inject_apps=0") && !boot_option("zizhan_daily=0")) {
         uint32_t one=1;
         (void)sysctlbyname("kern.zizhan_inject_apps",NULL,NULL,&one,sizeof(one));
     }
@@ -5771,7 +5771,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         if(!boot_option("zizhan_ca_detach=1")) {
             setenv("CA_DISABLE_DETACHED","1",1);
         }
-        if(!boot_option("zizhan_inject_apps=0")) {
+        if(!boot_option("zizhan_inject_apps=0") && !boot_option("zizhan_daily=0")) {
             uint32_t one=1;
             (void)sysctlbyname("kern.zizhan_inject_apps",NULL,NULL,&one,sizeof(one));
         }

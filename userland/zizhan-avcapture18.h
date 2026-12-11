@@ -826,7 +826,7 @@ static void zcam_metal_isp_init_locked(void) {
     if (!gZCamMetalIsp.bgra_scratch) {
         gZCamMetalIsp.bgra_scratch = (uint8_t *)malloc(ZIZHAN_CAM_OUT_BYTES);
     }
-    if (boot_option("zizhan_cam_metal_isp=0")) {
+    if (boot_option("zizhan_cam_metal_isp=0") || boot_option("zizhan_daily=0")) {
         gZCamMetalIsp.init_state = -1;
         fprintf(stderr, "Zizhan avcap18: METAL_ISP disabled by boot-arg -> CPU fallback\n");
         fflush(stderr);
@@ -1883,7 +1883,9 @@ static void zcam_sess_start(id self, SEL _cmd) {
     }
     pthread_mutex_unlock(&ctx->state_lock);
 
-    if (boot_option("zizhan_cam_metal_isp=1")) {
+    if (boot_option("zizhan_cam_metal_isp=1") ||
+        (!boot_option("zizhan_cam_raw10=0") && !boot_option("zizhan_cam_metal_isp=0") &&
+         !boot_option("zizhan_daily=0"))) {
         (void)zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_ON);
     }
     const int cmd = zcam_pos_to_cmd(pos);

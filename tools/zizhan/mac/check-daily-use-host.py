@@ -55,6 +55,8 @@ def main():
         "run-wave-phase43.py",
         "run-wave-vrr10.py",
         "run-wave-gyromag2.py",
+        "run-wave-defaulton-smoke.py",
+        "daily-profile-defaults.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

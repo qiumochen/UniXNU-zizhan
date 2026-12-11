@@ -553,11 +553,11 @@ sensors_thread(void *unused)
     char args[2048]={0};size_t bytes=sizeof(args)-1;
     if (sysctlbyname("kern.zizhan_bootargs",args,&bytes,NULL,0) && ((bytes=sizeof(args)-1),sysctlbyname("kern.bootargs",args,&bytes,NULL,0))) return NULL;
     args[sizeof(args)-1]=0;
-    /* only with the sensor DSP kept running (boot-arg zizhan_slpi=4) or GNSS active (zizhan_gnss=1|2) */
-    const char *mode=strstr(args,"zizhan_slpi=4");
-    const char *gnss=strstr(args,"zizhan_gnss=1");
-    if (!gnss) gnss=strstr(args,"zizhan_gnss=2");
-    if ((!mode || (mode!=args && mode[-1]!=' ')) && (!gnss || (gnss!=args && gnss[-1]!=' '))) return NULL;
+    /* Default ON with daily SLPI mode 4 (disabled via zizhan_slpi=0 / non-4 / pong_adsp=1 / zizhan_daily=0),
+     * or enabled explicitly by zizhan_slpi=4 / zizhan_gnss=1|2. */
+    if (!zizhan_hid_slpi_enabled(args)) {
+        return NULL;
+    }
     /*
      * Both services are made at once, the orientation device first, long before the first sample (the DSP lists its sensors
      * about a minute after the desktop). CoreMotion on the iPad7,12 identity does not compute the orientation from the

@@ -6,12 +6,27 @@
 #include <stdio.h>
 
 int main(void) {
-    /* Strict token boundary matching (default OFF) */
-    assert(zizhan_hid_gyro_mag_enabled(NULL) == 0);
-    assert(zizhan_hid_gyro_mag_enabled("") == 0);
-    assert(zizhan_hid_gyro_mag_enabled("zizhan_slpi=4 zizhan_sensors_all=1") == 0);
+    /* Default-ON daily profile for SLPI VirtualHID + 40 Hz gyro/legacy compass,
+     * with explicit =0 / non-4 / pong_adsp=1 / zizhan_daily=0 clean fallbacks. */
+    assert(zizhan_hid_slpi_enabled(NULL) == 1);
+    assert(zizhan_hid_slpi_enabled("") == 1);
+    assert(zizhan_hid_slpi_enabled("zizhan_pulse_dry=1 zizhan_haptics_dry=1") == 1);
+    assert(zizhan_hid_slpi_enabled("zizhan_slpi=4") == 1);
+    assert(zizhan_hid_slpi_enabled("zizhan_daily=0") == 0);
+    assert(zizhan_hid_slpi_enabled("zizhan_slpi=0") == 0);
+    assert(zizhan_hid_slpi_enabled("zizhan_slpi=1") == 0);
+    assert(zizhan_hid_slpi_enabled("pong_adsp=1") == 0);
+    assert(zizhan_hid_slpi_enabled("zizhan_daily=0 zizhan_slpi=4") == 1);
+    assert(zizhan_hid_slpi_enabled("zizhan_daily=0 zizhan_gnss=2") == 1);
+
+    assert(zizhan_hid_gyro_mag_enabled(NULL) == 1);
+    assert(zizhan_hid_gyro_mag_enabled("") == 1);
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_slpi=4 zizhan_sensors_all=1") == 1);
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_daily=0") == 0);
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_daily=0 zizhan_hid_gyro_mag=1") == 1);
     assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=0") == 0);
-    assert(zizhan_hid_gyro_mag_enabled("xzizhan_hid_gyro_mag=1") == 0);
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_slpi=4 zizhan_hid_gyro_mag=0 pong_vrr=1") == 0);
+    assert(zizhan_hid_gyro_mag_enabled("xzizhan_hid_gyro_mag=0") == 1);
     assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=10") == 0);
     assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=1") == 1);
     assert(zizhan_hid_gyro_mag_enabled("zizhan_slpi=4 zizhan_hid_gyro_mag=1 pong_vrr=1") == 1);

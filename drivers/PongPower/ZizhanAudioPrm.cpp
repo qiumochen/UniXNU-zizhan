@@ -9,6 +9,7 @@
 #include <kern/clock.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include "../ArmDTPlatform/ZizhanDailyProfile.h"
 #include "ShengAdsp.h"
 #include "ZizhanAudioPrm.h"
 #include "ZizhanAudioService.h"
@@ -1460,9 +1461,9 @@ void worker(void *,wait_result_t){
 }
 extern "C" void zizhan_audio_prm_probe(void){
  unsigned mode=0,audio=0,prepare=0,adsp=0,observe=0;
- if(!PE_parse_boot_argn("zizhan_audio_prm",&mode,sizeof mode)||mode<1||(mode>38&&!zizhan_service_owner_mode(mode)))return;
+ if(!zizhan_daily::arg("zizhan_audio_prm",&mode,zizhan_daily::kAudioPrm)||mode<1||(mode>38&&!zizhan_service_owner_mode(mode))){return;}
  if(zizhan_service_owner_mode(mode)){unsigned service=0;
-  if(!PE_parse_boot_argn("zizhan_audio_service",&service,sizeof service)||service!=1){IOLog("ZIZHAN_AUDIO_PRM: SKIP mode40-needs-service writes=0 finished=1\n");return;}}
+  if(!zizhan_daily::arg("zizhan_audio_service",&service,zizhan_daily::kAudioService)||service!=1){IOLog("ZIZHAN_AUDIO_PRM: SKIP mode40-needs-service writes=0 finished=1\n");return;}}
  if(mode==34||mode==41){unsigned attended=0,dry=0;PE_parse_boot_argn("zizhan_pulse_dry",&dry,sizeof dry);if((!PE_parse_boot_argn("zizhan_audio_attended",&attended,sizeof attended)||attended!=1)&&dry!=1){IOLog("ZIZHAN_AUDIO_PULSE: SKIP attended=0 no_owner=1\n");return;}}
  PE_parse_boot_argn("pong_audio",&audio,sizeof audio);PE_parse_boot_argn("zizhan_se15_prepare",&prepare,sizeof prepare);PE_parse_boot_argn("pong_adsp",&adsp,sizeof adsp);
  if(mode>=7)PE_parse_boot_argn("zizhan_se15_observe",&observe,sizeof observe);

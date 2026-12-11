@@ -1,6 +1,25 @@
 # 待人工验证清单
 
-## 2026-12-11（最新 Phase 17 在场验收：`next-fix-1211-v18-attended`，`gpu-v18` + `fix-phase16-v63-64g` + 80 款生态矩阵 / 实机 66 款安装 / 57 款渲染 PASS）
+## 2026-12-11（最新 Phase 18 在场验收：`next-fix-1211-v19-attended`，`gpu-v19` + `fix-phase17-v64-64g` + 85 款生态矩阵 / 实机 81 款安装 / 65 款目视渲染 PASS）
+
+- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[85 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
+  - [x] **第 2 次免拔插冷静窗实机闭环 `DU-371`（`usb-attach-q2svk2xj.json PASS` + `klog 1.98 MiB`）**：44.4 分钟静置零重负载 ADB 后单次 `pre_reset_dwc3_direct` 免拔插直入 Fastboot；一次性将第 15–17 批 **15/15 款纯原生 IPA 全部装通（累计 81 款实机已装 / 65 款目视渲染 `DEVICE_RENDER_PASS`）**，原版 `Camera.app` 实机 `REC 5.6s · 1x 主摄 · 65 帧` 稳定录制，并在实机 klog 中精准捕获多任务后 `Photos.app` 落入 `slot 21` `64 MiB` 触发 `OutOfMemory(Device)` 的真实 GPU 窗口根因。
+  - [x] **已刷入机内 OS 窗口 `fix-phase17-v64-64g`（`DU-372`）**：仅经 ADB `os-trial-edit.py` 增量 `5/102` 分块（OS `ce740bba6ec0`，`libpong-ui18.dylib` `a3ade30dad41…`，整盘 SHA-256 回读 `PASS`），含 `DU-354`/`DU-373` `zizhan-keychain18.h` 非 plist 过滤与 `kSecMatchLimitAll` 数组返回、`DU-358` 录像内存告警停录、`DU-376` `boot_snapshot18.c` 空指针守卫、`DU-377` Metal SoftISP 增益钳位与 `zizhan-debugd18.h` `SO_NOSIGPIPE` 套接字防护。
+  - [x] **`gpu-v19`（`963d3a74661d…`）/`ci-v19`（`585bcb18041f…`）最新双核编过**：在 `drivers/PongAdreno/submit/ZizhanGpuWindows.h` 新增 `KindHeavy` 专槽（保障 `Photos`/`MobileSlideShow`/`Maps` 在 18 应用多任务后仍固定分配 `slot 3` `256 MiB`），同步离线打包 `out/phase18-v19-silent`（`44c7e6fe7e3f…`，`cmdline=961 B`, `ADT=642,556 B`, `dups=[]`, 100% 静音 `rc=0`）与下方在场验收包。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1211-v19-attended/pong-xnu-initial.img`（`84bfff18212e…`，GPU 核 **`gpu-v19`** `963d3a74661d…`，**完整 `642,576 B` ADT**，`cmdline=942 B <= 1020 B`，`dups=[]`，`chosen=398 B <= 1020 B`，含 `thid_should_crash=0` + `0055` + `0056` + `DU-51` 睡眠降频后移 + `DU-155` `ZizhanAutosleepGuard` + `DU-297`/`DU-359` SLPI 保护 + `KindHeavy` `Photos 256 MiB` 窗口 + `DU-73` 真电量 + Metal SoftISP v2 + 有声/马达/外屏/三摄/原版相机/debugd 打开，**仅离线打包、未引导，严禁无人值守启动**，且经 `daily-use-regression.py` 强制拒绝校验 `rc=2`）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1211-v19-attended/pong-xnu-initial.img" \
+    next-fix-1211-v19-attended 1950
+  ```
+- **精简 15 分钟在场主观/物理签收剧本（其余 355+ 项均已无人实机/主机门禁验真）**：
+  1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
+  2. **（5 min）CAM-04 白天实景画质、原版相机双轨录像、原生 `Photos.app` 与 VRR 观感（`PARK-02` / `DU-08` / `DU-141` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` 拍照并切「录像」模式录一段短视频入库；打开原版桌面 `Photos.app` 查看刚拍照片/视频与全屏缩放浏览。
+  3. **（5 min 可选）扩展物理项**：微信扫码登录态体验（`PARK-06`，`0055` 已消除 70.25 s 闪退）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）与 M3 离电脑启动两步零写入 RAM 预演（`PARK-04`）。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-phase16-v63-64g --activate` 或 `fix-phase15-v62-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+
+## 2026-12-11（历史归档，已由上方 `next-fix-1211-v19-attended` 取代：`next-fix-1211-v18-attended`，`gpu-v18` + `fix-phase16-v63-64g`）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[80 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
   - [x] **零物理拔插 Fastboot 突破 + `combo-bc` 实机满贯验收（`klog 481bb21d…` + `ace247b7…`，`12/12` 零容忍红线 = 0）**：长冷静窗下 `lan_pre_reset_dwc3` + `lan_reboot_bootloader` + `1× usbkick` 在 `3.1 s` 内无拔插恢复 `product: zizhan`；单次静音引导一举实机闭环 **`DU-146..154`**、**`DU-174`**（50 MiB SHA-256 `21.6 s`）与 **Wave C 新装 30/34 款纯原生开源 App**，叠加第 15–16 批 10 款预检就绪包，生态矩阵正式突破 **80 款（66 已安装 / 57 目视渲染 PASS）**！

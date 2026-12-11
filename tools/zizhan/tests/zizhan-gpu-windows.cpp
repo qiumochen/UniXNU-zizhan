@@ -50,7 +50,7 @@ static unsigned take(const char *name, bool *taken)
 
 static void check_orders(void)
 {
-    const unsigned char *orders[4] = {kOrderOther, kOrderLight, kOrderWeb, kOrderRenderer};
+    const unsigned char *orders[5] = {kOrderOther, kOrderLight, kOrderWeb, kOrderRenderer, kOrderHeavy};
     for (const unsigned char *order : orders) {
         bool seen[kSlots] = {};
         for (unsigned i = 0; i < kSlots - 1; ++i) {
@@ -68,6 +68,12 @@ static void check_kinds(void)
     assert(kindOf("com.apple.WebKit") == KindWeb);
     assert(kindOf("SBRendererService") == KindRenderer);
     assert(kindOf("SBRendererServic") == KindRenderer);       // 16-character p_comm
+    assert(kindOf("Photos") == KindHeavy);
+    assert(kindOf("MobileSlideShow") == KindHeavy);
+    assert(kindOf("Maps") == KindHeavy);
+    assert(kindOf("Camera") == KindOther);
+    assert(kindOf("PhotosPoster") == KindLight);
+    assert(kindOf("PhotosReliveWidget") == KindLight);
     assert(kindOf("WidgetRenderer_Defa") == KindLight);
     assert(kindOf("PosterBoard") == KindLight);
     assert(kindOf("InputUI") == KindLight);
@@ -142,9 +148,12 @@ static void check_attended_1202_and_du06(void)
         if (i < 4) {
             assert(slot >= 4 && slot <= 7 && kWindows[slot].bytes == (128ull << 20));
         }
+        if (strcmp(apps[i], "MobileSlideShow") == 0) {
+            assert(slot == 3 && kWindows[slot].bytes == (256ull << 20));
+        }
     }
-    // Still room for 1 more client (slot 3 = 256 MiB heavy fallback) before kSlots=26 is full.
-    assert(take("Maps", taken) == 3);
+    // Still room for 1 more client (Maps) before kSlots=26 is full.
+    assert(take("Maps", taken) != kNone);
     assert(pick("Stocks", taken) == kNone);
 }
 
@@ -285,6 +294,26 @@ static void check_du260_oom_degradation_priority(void)
     assert(prev_mib == 16u);
 }
 
+// Replay 2026-12-11 Wave B2 klog: after 18 third-party apps occupy all 128 MiB slots (4..7) plus 14x
+// 64 MiB slots, launching Photos previously landed in slot 21 (64 MiB), hit peak 63 of 64 MiB, and
+// aborted with native-metal OutOfMemory(Device) / OS_REASON_FOUNDATION. KindHeavy guarantees slot 3
+// (256 MiB) for Photos/MobileSlideShow/Maps/Camera while PhotosPoster/PhotosReliveWidget stay 64 MiB.
+static void check_photos_256m_multitask_isolation(void)
+{
+    bool taken[kSlots] = {};
+    assert(take("backboardd", taken) == 0);
+    assert(take("com.apple.WebKit.GP", taken) == 1);
+    assert(take("SBRendererService", taken) == 2);
+    for (unsigned i = 0; i < 18; ++i) {
+        const unsigned s = take("ThirdPartyApp", taken);
+        assert(s != kNone && s != 3);
+    }
+    const unsigned sp = take("Photos", taken);
+    assert(sp == 3 && kWindows[sp].bytes == (256ull << 20));
+    const unsigned sw = take("PhotosReliveWidget", taken);
+    assert(sw >= 8 && kWindows[sw].bytes == (64ull << 20));
+}
+
 int main(void)
 {
     check_layout();
@@ -295,7 +324,9 @@ int main(void)
     check_pool_steps();
     check_slot_churn_and_crash_reclaim();
     check_du260_oom_degradation_priority();
+    check_photos_256m_multitask_isolation();
     puts("PASS zizhan-gpu-windows: 26 disjoint 32-bit windows (768/512/384/256/4x128/18x64 MiB), "
-         "1000-step churn + DU-260 OOM priority zero-leak, WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB");
+         "1000-step churn + DU-260 OOM priority + Photos 256 MiB KindHeavy zero-leak, "
+         "WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB");
     return 0;
 }

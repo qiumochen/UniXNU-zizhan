@@ -65,7 +65,7 @@ constexpr Window kWindows[kSlots] = {
     {0xF8000000ull, 0x04000000ull},
     {0xFC000000ull, 0x04000000ull}};
 
-enum Kind : unsigned { KindOther = 0, KindWeb = 1, KindRenderer = 2, KindLight = 3 };
+enum Kind : unsigned { KindOther = 0, KindWeb = 1, KindRenderer = 2, KindLight = 3, KindHeavy = 4 };
 
 /* Search orders (slot 0 is the render server's and is decided by the caller). */
 constexpr unsigned char kOrderOther[kSlots - 1] = {
@@ -76,6 +76,11 @@ constexpr unsigned char kOrderWeb[kSlots - 1] = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
 constexpr unsigned char kOrderRenderer[kSlots - 1] = {
     2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+/* Heavy native graphics apps (Photos/MobileSlideShow, Maps, Camera) search the 256 MiB slot 3
+ * first so multitasking across 15+ background apps cannot force Photos into a 64 MiB slot
+ * (2026-12-11 Wave B2 klog: Photos peak 63 of 64 MiB -> native-metal OutOfMemory(Device)). */
+constexpr unsigned char kOrderHeavy[kSlots - 1] = {
+    3, 4, 5, 6, 7, 2, 1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
 
 /* name is proc_selfname (NUL terminated, possibly truncated); prefix match on at most max bytes. */
 static inline bool hasPrefix(const char *name, const char *prefix, unsigned max)
@@ -91,6 +96,21 @@ static inline bool hasPrefix(const char *name, const char *prefix, unsigned max)
     return true;
 }
 
+static inline bool equalsExact(const char *name, const char *target)
+{
+    if (!name || !target) {
+        return false;
+    }
+    unsigned i = 0;
+    while (target[i]) {
+        if (name[i] != target[i]) {
+            return false;
+        }
+        ++i;
+    }
+    return name[i] == 0;
+}
+
 static inline Kind kindOf(const char *name)
 {
     /* WebKit's GPU process ("com.apple.WebKit.GPU", GPUExtension.appex) and any other WebKit process. */
@@ -101,10 +121,18 @@ static inline Kind kindOf(const char *name)
     if (hasPrefix(name, "SBRendererServic", 16)) {
         return KindRenderer;
     }
+    /* Heavy foreground native Metal apps (exact names so PhotosPoster / PhotosReliveWidget stay KindLight).
+     * Camera stays KindOther (verified smooth in 64 MiB) so Photos/Maps keep priority on 256 MiB slot 3. */
+    if (equalsExact(name, "Photos") ||
+        hasPrefix(name, "MobileSlideShow", 15) ||
+        equalsExact(name, "Maps")) {
+        return KindHeavy;
+    }
     /* Resident background/widget/poster/helper daemons peak well below 64 MiB; route them to the
      * 64 MiB tier first so foreground apps preserve the 128/256 MiB windows. */
     if (hasPrefix(name, "WidgetRenderer", 14) ||
         hasPrefix(name, "PhotosPoster", 12) ||
+        hasPrefix(name, "PhotosRelive", 12) ||
         hasPrefix(name, "FitnessWidget", 13) ||
         hasPrefix(name, "PosterBoard", 11) ||
         hasPrefix(name, "AegirPoster", 11) ||
@@ -126,6 +154,9 @@ static inline const unsigned char *orderFor(Kind kind)
     }
     if (kind == KindRenderer) {
         return kOrderRenderer;
+    }
+    if (kind == KindHeavy) {
+        return kOrderHeavy;
     }
     if (kind == KindLight) {
         return kOrderLight;

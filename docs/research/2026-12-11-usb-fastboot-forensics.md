@@ -77,4 +77,7 @@
    - **三样本交叉定界（`2t141glz` PASS vs `6x3i9xh4` FAIL vs `k_jbvo6l` FAIL）**：
      - **已排除假设**：「仅靠跳过 `adb reboot bootloader` 即可在任意时刻无拔插进入 Fastboot」。
      - **真实决定变量**：`2t141glz` 成功前已在干净 Android 静置冷静 **56 分钟** 且近期无大规模 ADB 传输；`6x3i9xh4`（冷静 `8.7 min` + 刚完成 ADB 整盘回读）与 `k_jbvo6l`（冷静 `2 min` + 刚完成 6.5 GiB ADB 整盘回读）均失败。这表明在 macOS 宿主机 `AppleUSB20HubPort` 刚承载完重负载 USB ADB 传输后短时间切入 ABL，宿主机端口 PHY/控制器仍处热态锁存，单纯切为 LAN 触发并不足以立即复位该硬件锁存。
-     - **固化工程策略**：① 保持 `pre_reset_dwc3_direct` 作为标准前置（避免叠加有线 `adb` 断链噪声）；② 刚经 ADB 完成 `os-trial-edit.py` 大盘回读后，优先安排纯主机工作留出 **≥30–56 分钟长冷静窗**（或待物理重插）再进 ABL；③ 一旦返回 `NO_FASTBOOT`，严格零重试，等待 ABL 约 17–20 分钟自动回落干净 Android。
+     - **固化工程策略**：① 保持 `pre_reset_dwc3_direct` 作为标准前置（避免叠加有线 `adb` 断链噪声）；② 刚经 ADB 完成 `os-trial-edit.py` 大盘回读后，优先安排纯主机工作留出 **≥40 分钟长冷静窗**（或待物理重插）再进 ABL；③ 一旦返回 `NO_FASTBOOT`，严格零重试，等待 ABL 约 17–20 分钟自动回落干净 Android。
+   - **2026-12-11 12:18 CST 二度零拔插正对照实证（`logs/usb-attach-q2svk2xj.json`，`PASS`）**：
+     - 11:31 手机从 `k_jbvo6l` 回落干净 Android 后，严格保持 **44.4 分钟（`uptime_s=2663`）零重负载 ADB、零 fastboot** 的静置冷静窗，于 12:16 首次执行 `usb-attach.py --enter --pre-reset-dwc3`（`lan_pre_reset_dwc3` + `lan_reboot_bootloader` + `2× usbkick`），**全程零物理拔插直接恢复 `READY`**（`fastboot getvar product: zizhan` 0.002 s），成功引导 `out/phase17-v18-silent` 并跑通 `DU-371` 全流程（+15 款纯原生 IPA 达 **81 款实机已装**）后干净回落 Android（`WAIT_ANDROID PASS`）。
+     - **至此因果闭环完全成立**：`2t141glz`（56m 冷静 PASS） vs `k_jbvo6l`（2m + 6.5 GiB ADB FAIL） vs `q2svk2xj`（44.4m 零重 ADB 冷静 PASS）三组对照确证：**≥40 分钟静置冷静窗 + 零重负载 ADB + `pre_reset_dwc3_direct`** 可稳定实现后置 USB-A 免物理拔插恢复。

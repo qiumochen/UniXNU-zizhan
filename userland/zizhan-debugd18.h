@@ -1681,6 +1681,10 @@ static void *zdbg_accept_loop(void *unused) {
         if (cflags >= 0) {
             (void)fcntl(cfd, F_SETFD, cflags | FD_CLOEXEC);
         }
+#ifdef SO_NOSIGPIPE
+        int nosig = 1;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
         if (__atomic_load_n(&g_zdbg_stop_flag, __ATOMIC_ACQUIRE)) {
             close(cfd);
             break;

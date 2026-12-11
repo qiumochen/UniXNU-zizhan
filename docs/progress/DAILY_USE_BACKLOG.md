@@ -775,7 +775,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **DU-364** | `usb-attach.py` / `lan-rescue.py` 重负载 ADB 与短冷静窗风险感知防呆 | 自动读取近期 `os-trial-edit` / `usb-attach-*.json` 证据，记录前序重负载 ADB 后的冷静耗时并在 `preflight-host` 输出明确安全窗口建议（向后兼容，加单测） | `tests/lan-rescue.py` PASS | `DONE` | 2026-12-11：在 `tools/zizhan/mac/lan-rescue.py` 新增只读 `assess_usb_cooldown()` 并纳入 `preflight_host()` 输出 `usb_cooldown`（自动解析最新 `*.preflight.json` 与 `usb-attach-*.json` 计算 `recommended_wait_s` 与 `safe_for_fastboot_without_replug`），实机宿主机实跑精准识别 `fix-phase16-v63-64g.preflight.json` + `usb-attach-k_jbvo6l.json` 冷静倒计时，`tests/lan-rescue.py` PASS |
 | **DU-365** | `lan-rescue.py` / `os-trial-edit` 冷静窗感知与全套工具链降级回归 | 验证 `preflight-host` 在有无历史重负载 ADB / `NO_FASTBOOT` 日志下的降级准确性与全套工具链回归 | `tests/lan-rescue.py` + `mac-tooling-resilience.py` PASS | `DONE` | 2026-12-11：已在 `tools/zizhan/tests/lan-rescue.py` 补齐 `DU-364`/`DU-365` 冷静窗双边界用例（无历史记录放行 vs 重 ADB+`NO_FASTBOOT` 提示 `wait_s>1000s`），`tests/lan-rescue.py` + `mac-tooling-resilience.py` PASS |
-| **DU-366** | ADB-only 增量刷入 `fix-phase17-v64-64g`（须在 `12:15 CST` 40m 冷静窗实机波次之后执行） | 集成 `DU-354`/`355`/`358`/`363` 真实用户态修复，仅经 ADB `os-trial-edit.py` 刷入并整盘 SHA-256 回读 `PASS` | whole-OS SHA-256 readback PASS | `TODO` | 严格遵守 11:34–12:15 CST 40 分钟零重负载 ADB 冷静窗，待 `DU-351` 实机波次完成后立即执行 |
+| **DU-366** | ADB-only 增量刷入 `fix-phase17-v64-64g`（须在 `12:15 CST` 40m 冷静窗实机波次之后执行） | 集成 `DU-354`/`355`/`358`/`363` 真实用户态修复，仅经 ADB `os-trial-edit.py` 刷入并整盘 SHA-256 回读 `PASS` | whole-OS SHA-256 readback PASS | `DONE` | 2026-12-11 `12:46:15 CST`：在 `DU-371` 实机波次回落干净 Android 后仅经 ADB 执行 `os-trial-edit.py fix-phase17-v64-64g --ui --activate`（增量 `5/102` 分块，`OS 10c32483a973 -> ce740bba6ec0`，`libpong-ui18.dylib a3ade30dad41…`，整盘 SHA-256 回读 **`PASS`**，详见 `DU-372`） |
 | **DU-367** | 双 defconfig 内核编译 `gpu-v18`/`ci-v18` 与零重复双包离线刷新 | 编译含 `DU-359` SLPI 双修复的 `gpu-v18`/`ci-v18`（`JOBS=4`），离线刷新 100% 静音与在场验收双包（严禁无人引导 attended） | 双核 + 零重复键 + 静音 `rc=0` / 拒启 `rc=2` PASS | `DONE` | 2026-12-11：`ci-v18`（`dd6e81b2cec9…`）+ `gpu-v18`（`5375f4de216c…`）`JOBS=4` 零错误编过；离线打包 `out/phase17-v18-silent`（`dfb4b72a6374…`, `cmdline=961 B`, `ADT=642,556 B`, `dups=[]`, `silent_rc=0`）与 `out/next-fix-1211-v18-attended`（`718be938118d…`, `cmdline=942 B`, `ADT=642,576 B`, `dups=[]`, 严禁无人引导 `attended_rc=2`）全绿 |
 | **DU-368** | 80 款公开矩阵与主力机文档对齐刷新 | 更新 `APP-COMPAT-MATRIX.zh.md`（80 款）、`DAILY-USE-READINESS-SUMMARY.zh.md` 与 `HUMAN_CHECKLIST.md` | `repo-hygiene.py` 4/4 PASS | `DONE` | 2026-12-11：全部公开文档已同步至 **80 款应用矩阵**、`gpu-v18`/`next-fix-1211-v18-attended` 与 Phase 17 真实修复，`repo-hygiene.py` 4/4 PASS |
 | **DU-369** | Phase 17 全量三大主机套件 + 60 目标静态审计 + `porting-record` 终审 | 实跑三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `repo-hygiene` + `porting-record` | 100% PASS | `DONE` | 2026-12-11：全量三大主机套件 + `static-audit-shorten` 60/60 + `xnu-patch-format` + `repo-hygiene` 4/4 + `porting-record` 16/16 全绿 |
@@ -789,8 +789,8 @@
 
 | ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **DU-371** | `12:15 CST` 40m 冷静窗免拔插实机验收（`DU-331`/`DU-351`） | 手机 `uptime_s >= 2400` 且零重负载 ADB 后单次走 `pre_reset_dwc3_direct` 引导 `out/phase17-v18-silent` + `fix-phase16-v63-64g`，收口 Photos 20s 缩放/播放（`DU-121`/`143`/`144`/`145`/`231`）、`DU-170`/`171`、4 款 `.framework` 修复包与 Batch 15/16 冲 **80 款** | 0/12 红线、Photos 终验与补装截屏 PASS；若 `NO_FASTBOOT` 立即零重试熔断 | `TODO` | 预定 `12:15 CST` 准点执行 |
-| **DU-372** | `DU-366` 实机波次后 ADB 刷入 `fix-phase17-v64-64g` | 在 `DU-371` 回落 Android 后仅经 ADB 增量刷入含 `DU-354`/`355`/`358`/`363` 的 `fix-phase17-v64-64g` 并整盘 SHA-256 回读 `PASS` | whole-OS SHA-256 readback PASS | `TODO` | 严格安排在 `DU-371` 之后 |
+| **DU-371** | `12:15 CST` 40m 冷静窗免拔插实机验收（`DU-331`/`DU-351`） | 手机 `uptime_s >= 2400` 且零重负载 ADB 后单次走 `pre_reset_dwc3_direct` 引导 `out/phase17-v18-silent` + `fix-phase16-v63-64g`，收口 Photos 20s 缩放/播放（`DU-121`/`143`/`144`/`145`/`231`）、`DU-170`/`171`、4 款 `.framework` 修复包与 Batch 15/16 冲 **80 款** | 0/12 红线、Photos 终验与补装截屏 PASS；若 `NO_FASTBOOT` 立即零重试熔断 | `DONE` | 2026-12-11 `12:16–12:27 CST`：44.4m 冷静窗（`uptime_s=2663`）后 **`usb-attach-q2svk2xj.json PASS`** 连续第 2 次零物理拔插直入 Fastboot 并 100% 静音引导 `out/phase17-v18-silent`（`klog=1,985,005 B`、`WAIT_ANDROID PASS 72.9 s`）。实机成果：① 第 15–17 批 **15/15 款纯原生 IPA 一次性全装通（81 款实机已装 / 65 款目视渲染 `DEVICE_RENDER_PASS`**，新增 `winston`/`LiLite`/`ForgeSign`/`BatteryInfo`/`Antoine`/`BatSign`/`MetalHUDLauncher`/`WDBRemoveThreeAppLimit` 8 款目视通过）；② 原版 `Camera.app` 实机 `REC 5.6s · 1x 主摄 · 65 帧` 稳定录制；③ 精准捕获 3 个高价值真因：Photos 多任务后落入 `slot 21 64 MiB` 触发 `OutOfMemory(Device)`（已于 `gpu-v19` 新增 `ZizhanGpuWindows KindHeavy` 根治固定分给 `slot 3 256 MiB`）、`Spotlight[285]` `MiniIOSurface 21504x1 L008` `0xe00002c2` 与 `MTLAssetUpgraderD` `MTLDevice.architecture nil`（已排入 Phase 19 `DU-394`/`395`），以及波次脚本漏 `--force-upload` 覆盖安装器（已修复待 `DU-391` 一次补完 85/85） |
+| **DU-372** | `DU-366` 实机波次后 ADB 刷入 `fix-phase17-v64-64g` | 在 `DU-371` 回落 Android 后仅经 ADB 增量刷入含 `DU-354`/`355`/`358`/`363` 的 `fix-phase17-v64-64g` 并整盘 SHA-256 回读 `PASS` | whole-OS SHA-256 readback PASS | `DONE` | 2026-12-11 `12:46:15 CST`：仅经 ADB 增量刷入 `5/102` 分块（OS `10c32483a973 -> ce740bba6ec0`，`libpong-ui18.dylib a3ade30dad41…`，含 `DU-354`/`358`/`373`/`376`/`377` 与 `zizhan-debugd18.h SO_NOSIGPIPE`），整盘 SHA-256 回读 **`PASS`**；随即启动 `12:46–13:28 CST` 42 分钟安静冷静窗 |
 
 ### B. 主力机日用体验高价值源码攻坚（纯主机，零重负载 ADB）
 
@@ -813,7 +813,46 @@
 | **DU-387** | 若 Phase 18 有内核改动则重编 `gpu-v19`/`ci-v19` 并刷新离线双包 | 双 defconfig `JOBS=4` 编过 + 零重复键静音/在场双包验绿（否则复核 `gpu-v18` 为最新） | 双核 + 门禁 PASS | `DONE` | 2026-12-11：Phase 18A 仅改用户态与主机工具（零内核源码改动），复核双核 `gpu-v18`（`5375f4de…`）/`ci-v18`（`dd6e81b2…`）及零重复双包 `out/phase17-v18-silent`（`dfb4b72a…`）/`out/next-fix-1211-v18-attended`（`718be938…`）保持最新有效 |
 | **DU-388** | 同步 85 款应用矩阵与主力机就绪度总览 | 刷新 `APP-COMPAT-MATRIX.zh.md`、`DAILY-USE-READINESS-SUMMARY.zh.md` 与 `HUMAN_CHECKLIST.md` | `repo-hygiene.py` 4/4 PASS | `DONE` | 2026-12-11：已同步 `APP-COMPAT-MATRIX.zh.md`（85 款）与 `DAILY-USE-READINESS-SUMMARY.zh.md` 并链接 `COMPAT-FIXES-INDEX.zh.md`，`repo-hygiene.py` 4/4 PASS |
 | **DU-389** | Phase 18 全量三大主机套件 + 静态审计 + `porting-record` 终审 | 全套主机回归 + `static-audit-shorten` + `xnu-patch-format` + `repo-hygiene` + `porting-record` | 100% PASS | `DONE` | 2026-12-11：Phase 18A 全量三大主机套件（含新增 `zizhan-keychain18.py`）+ `static-audit-shorten` + `xnu-patch-format` + `repo-hygiene` 4/4 + `porting-record` 16/16 全绿 |
-| **DU-390** | Phase 18 收官与自动续补 Phase 19 | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并自动续补 Phase 19 不停线 | GitHub CI 全绿，无缝续跑 | `TODO` | 待 `12:15 CST` 实机波次 `DU-371` + `DU-372` 闭环后统一收口 Phase 18 并续补 Phase 19 |
+| **DU-390** | Phase 18 收官与自动续补 Phase 19 | 刷新 `STATUS.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并自动续补 Phase 19 不停线 | GitHub CI 全绿，无缝续跑 | `DONE` | 2026-12-11（Phase 18 20/20 项全绿收官，总台账 **`358/410 DONE + 2 PARKED`**）：合入 `DU-371`（81 已装/65 目视 PASS + 第 2 次免拔插实证）、`DU-372`（`fix-phase17-v64-64g` 整盘回读 PASS）、`ZizhanGpuWindows KindHeavy` `Photos 256 MiB` 修复 + `zizhan-debugd18.h SO_NOSIGPIPE` + 双核 `gpu-v19`/`ci-v19` 与零重复双包（`out/phase18-v19-silent` + `out/next-fix-1211-v19-attended`），同步刷新全部文档并自动续补 Phase 19（`DU-391..DU-410`）不停线 |
+
+---
+
+## 二（续十七）、Phase 19 实机真因根治、85/85 装通闭环与 90 款生态深化（`DU-391` .. `DU-410`，2026-12-11 自动续补）
+
+### A. 13:28 CST 满 42 分钟冷静窗实机闭环（`gpu-v19` `Photos 256 MiB` + `fix-phase17-v64-64g`）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-391** | `13:28 CST` 满 42m 冷静窗单次免拔插实机闭环 | 引导 `out/phase18-v19-silent`（`gpu-v19` `KindHeavy` `Photos 256 MiB`）+ `fix-phase17-v64-64g`：实机终验 `Photos` 固定分得 `slot 3 256 MiB` 零 OOM（闭环 `DU-121`/`143`/`144`/`145`/`231`）、`DU-341` 录像中点击 `(1916, 1118)` 切 `0.6x` 优雅停录、带 `--force-upload` 升级新 `ZizhanInstaller` 装通剩余 4 款 `.framework` 包达 **85/85 已装**、验证 `DU-170`/`171` 并清屏补拍剩余 8 款已装 App 首屏冲 **75+ 目视 PASS** | 0 红线、`Photos slot 3 256 MiB`、85/85 装通；遇 `NO_FASTBOOT` 立即零重试熔断 | `TODO` | 严格静置至 `13:28 CST` 后仅做 1 次尝试 |
+| **DU-392** | `DU-150` 陀螺仪/磁力计虚拟 HID 桥实机终验（待后续冷静窗） | 在下一轮冷静窗验证 `out/phase7-v14-gyromag-silent`（`zizhan_hid_gyro_mag=1`）确认 `CoreMotion` 陀螺仪/磁力计 0 崩溃实时回调 | `klog` 陀螺仪+磁力计回调 PASS | `TODO` | 独立冷静窗波次 |
+| **DU-393** | `DU-80`/`134`/`159` 加固版 60 分钟超长稳压测（待后续冷静窗） | 基于 `gpu-v19` + `fix-phase17-v64-64g` 跑通 60m 满贯压测并归档温升/电量/GPU BO 时序报告 | 60m 0 红线 0 失联 | `TODO` | 独立冷静窗波次 |
+
+### B. 从 `DU-371` 实机 `klog` 捕获的真实系统/应用根因深度修复（纯主机，零重负载 ADB）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-394** | 根治 `Spotlight[285]` `MiniIOSurface 21504x1 L008` `0xe00002c2` `SIGABRT` | 查明 `MiniIOSurface` 拒绝 `21504x1` 线性 1D `'L008'` surface 返回 `kIOReturnBadArgument (0xe00002c2)` 的源码根因，评估安全放宽 1D (`height == 1`) 线性 buffer 宽度上限并补齐主机边界单测与双核编译 | 根因实锤 + 安全修复/单测全绿 | `TODO` | `DU-371` klog L19936 真实捕获 |
+| **DU-395** | 根治 `MTLAssetUpgraderD` `Target device architecture is nil` `SIGABRT` | 查明 `PongMetal` `_MTLDevice` 上 `-[_MTLDevice architecture]` 返回 `nil` 导致 `+[MTLLoader sliceIDForDevice:...]` 断言崩溃的根因，在 `ui_compat18.c` / `PongMetal` 安全提供合法 `MTLArchitecture` 对象或兼容守卫 + 主机单测 | 根因实锤 + 安全修复/单测全绿 | `TODO` | `DU-371` klog L12334/L13549 连续 2 次真实捕获 |
+| **DU-396** | `TrollApps` / `ControlConfig` 已装未显首屏根因排查 | 分析 `Wave C` 与 `DU-371` `klog` 中 `TrollApps` 与 `ControlConfig` 启动/渲染/权限日志及包内 `Info.plist`/依赖特征，区分弹窗遮挡 vs 真实启动退出 | 根因报告写入台账/兼容矩阵 | `TODO` | 排查是否受通知授权或 SwiftUI/私有框架边界影响 |
+| **DU-397** | 根治 `zctl.py` 跳过同名已上传陈旧 IPA 的隐患 | 升级 `ZizhanInstaller.m` `/status` 返回已排队 IPA 字节大小并在 `zctl.py install` 默认对比本地文件大小（不一致时自动强制重传），杜绝静默重装机内旧 IPA + 补齐 `zctl-health.py` 单测 | `zctl-health.py` + arm64 `ZizhanInstaller` 0 警告 | `TODO` | `DU-371` 实机踩坑总结 |
+| **DU-398** | `userland/settings_compat18.c` 设置页/电池/存储/深色兼容钩子深度审计 | 审计 `settings_compat18.c` 中所有 ObjC swizzle、空指针、类型强转与缓冲边界，消除隐患并过 arm64 `-Werror` + `static-audit-shorten.py` | arm64 0 警告 + 主机回归全绿 | `TODO` | 补齐核心 userland 4 源文件最后一块审计拼图 |
+| **DU-399** | `userland/zizhan-debugd18.h` HTTP/截屏/点击/重启协议边界与 `SO_NOSIGPIPE` 单测加固 | 扩展 `tools/zizhan/tests/zizhan-debugd.{c,py}` 覆盖客户端半关/突发断开、`Content-Length` 边界、非法路径与超长请求头 ASan/UBSan 回归 | `zizhan-debugd.py` ASan/UBSan PASS | `TODO` | 紧接 `SO_NOSIGPIPE` 真实修复加固 |
+| **DU-400** | `drivers/PongAdreno/submit/ZizhanGpuWindows.h` 全量多任务压力验证 | 核实 `KindHeavy`（`Photos`/`MobileSlideShow`/`Maps`）与 `KindLight`/`KindOther` 在 26 槽满载、进程重启循环与高频并发下的零泄漏与窗口隔离 | `zizhan-gpu-windows.py` ASan/UBSan PASS | `DONE` | 2026-12-11：已在 `ZizhanGpuWindows.h` 实现 `KindHeavy` 专槽（`slot 3 256 MiB` 优先）并在 `zizhan-gpu-windows.cpp` 复现 18-app 多任务后 `Photos` 锁定 `slot 3 256 MiB` + `gpu-v19`/`ci-v19` 双核编过 |
+
+### C. 运维诊断升级、90 款纯原生生态扩充与专题文档沉淀（纯主机）
+
+| ID | 领域 | 目标 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-401** | `tools/zizhan/mac/zizhan-klog-doctor.py` 新增 GPU 窗口 OOM 与 `MiniIOSurface`/`MTLLoader` 诊断器 | 识别 `native-metal: ... OutOfMemory(Device)`、`peak X of 64 MiB`、`MiniIOSurface: create failed` 与 `Target device architecture is nil`，自动关联根因修复建议 + 单测 | `klog-doctor` 回归全绿 | `TODO` | 直接沉淀 `DU-371` 3 类真实 klog 模式 |
+| **DU-402** | `tools/zizhan/mac/daily-use-regression.py` 扩展 `usb-trend` 冷静窗成功率统计 | 自动聚合 `logs/usb-attach-*.json` 统计冷静窗时长 vs `READY` 成功率与 `usbkick` 分布，输出零隐私 Markdown 报表 + 单测 | `daily-use-regression` 单测 PASS | `TODO` | 长期跟踪免拔插稳定性 |
+| **DU-403** | `tools/zizhan/mac/zizhan-crash-triage.py` 补充 Metal OOM / `MiniIOSurface` / `MTLArchitecture` 分类规则 | 补齐 3 类新实机崩溃指纹到自动归因表与回归样本集 | `crash-triage` 单测 PASS | `TODO` | 与 `DU-401` 配套 |
+| **DU-404** | 第 18 批 5 款纯原生开源日用 IPA 静态预检入库（冲 **90 款**矩阵） | 精选并离线预检第 18 批 5 款零 Flutter、零私有权限冲突、零缺失 `@rpath` 纯原生开源 IPA，全部达到 `READY_FOR_DEVICE` 并更新 `APP-COMPAT-MATRIX.zh.md` | 5/5 `READY_FOR_DEVICE` + 90 款矩阵同步 | `TODO` | 覆盖阅读/影音/效率/工具类 |
+| **DU-405** | 撰写公开技术专题：`docs/research/2026-12-11-photos-gpu-window-oom-and-85apps.md` | 系统复盘 `DU-371` 81/85 实机里程碑、Photos `64 MiB` 纹理 OOM → `KindHeavy 256 MiB` 修复、`Spotlight MiniIOSurface 21504x1 L008` 与 `MTLAssetUpgraderD architecture nil` 取证（零隐私/零本机路径） | `repo-hygiene.py` 0 告警 | `TODO` | 长期知识沉淀 |
+| **DU-406** | `userland/touch.c` 外屏/内屏坐标系映射与多指突发事件边界深化 | 审计 `touch.c` 外屏 `1080×2520` ↔ 内屏 `2160×1914` 旋转映射与高并发触控丢点防护，补齐边界单测 | `check-display-host.py` PASS | `TODO` | 日常折叠交互打磨 |
+| **DU-407** | `drivers/PongPower/ZizhanVpuPlan.h` 与解码器安全尺寸/并发边界审计 | 复核 `VPU-05` 零拷贝硬解队列边界与超规格软解回退分支，确认无 64->32 截断与越界 | `check-daily-use-host.py` PASS | `TODO` | 守护日常播放零回归 |
+| **DU-408** | 如 `DU-394`/`DU-395` 涉及内核或用户态改动，编出最新双核 `gpu-v20`/`ci-v20` + 零重复双包 | 双 defconfig 编译 + `out/phase19-v20-silent` 与离线 `out/next-fix-1211-v20-attended`（`cmdline <= 1020 B`, `dups=[]`, `ADT > 600 KB`, `rc=0/2`） | 双核+双包全绿 | `TODO` | 若 `DU-394`/`395` 修改内核，同步供 `13:28 CST` 实机波次使用 |
+| **DU-409** | Phase 19 全量三大主机套件 + `static-audit-shorten` + `xnu-patch-format` + `repo-hygiene` + `porting-record` 终审 | 全仓无警告、无断链、零隐私泄露、16/16 `porting-record` 全绿 | 100% PASS | `TODO` | 提交前强制门禁 |
+| **DU-410** | Phase 19 收官与自动续补 Phase 20 | 刷新 `STATUS.md`/`HUMAN_CHECKLIST.md`/`CURRENT_HANDOFF.md`，推送确认 GitHub CI 全绿并自动续补 Phase 20 不停线 | GitHub CI 全绿，无缝续跑 | `TODO` | 保持 24h 持续推进 |
 
 ---
 

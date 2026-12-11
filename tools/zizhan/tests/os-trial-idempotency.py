@@ -167,6 +167,32 @@ class OsTrialIdempotencyTests(unittest.TestCase):
         ok = validate_resume_state('{"file": "/data/hackios/root-64g.img", "done": []}')
         self.assertEqual(ok["file"], "/data/hackios/root-64g.img")
 
+    def test_du438_reboot_android_after_helper_and_cli_flag(self) -> None:
+        """DU-438: os-trial-edit.py exposes --reboot-android-after and delegates cleanly to lan-rescue.py."""
+        import importlib.util
+
+        src = (REPO / "tools/zizhan/mac/os-trial-edit.py").read_text(encoding="utf-8")
+        self.assertIn("--reboot-android-after", src)
+        self.assertIn("reboot_android_for_clean_usb_cooldown", src)
+
+        spec = importlib.util.spec_from_file_location("os_trial_edit_du438", REPO / "tools/zizhan/mac/os-trial-edit.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory(prefix="zizhan-ostrial-du438-") as td:
+            td_p = Path(td)
+            # Missing script returns 1 gracefully
+            self.assertEqual(mod.reboot_android_for_clean_usb_cooldown(td_p / "missing.py"), 1)
+            # Stub script captures exact "reboot" arg and returns 0
+            out_f = td_p / "args.txt"
+            stub = td_p / "stub-lan-rescue.py"
+            stub.write_text(
+                f"import sys\nopen({str(out_f)!r}, 'w').write(' '.join(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.reboot_android_for_clean_usb_cooldown(stub), 0)
+            self.assertEqual(out_f.read_text(encoding="utf-8"), "reboot")
+
 
 if __name__ == "__main__":
     unittest.main()

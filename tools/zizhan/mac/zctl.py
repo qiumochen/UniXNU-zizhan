@@ -596,8 +596,36 @@ def format_waves_markdown_zh(rep: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _extract_wave_probes(klog_text: str) -> dict[str, object]:
+    """DU-445: Extract ZIZHAN_COMPAT_GFXPROBE JSON, Photos GPU slot size, and Camera video markers."""
+    gfxprobe: dict[str, object] | None = None
+    photos_slots: list[dict[str, object]] = []
+    cam_video_saved = 0
+    for line in klog_text.splitlines():
+        if "ZIZHAN_COMPAT_GFXPROBE:" in line:
+            raw = line.split("ZIZHAN_COMPAT_GFXPROBE:", 1)[1].strip()
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    gfxprobe = parsed
+            except json.JSONDecodeError:
+                pass
+        if ("Photos" in line or "MobileSlideShow" in line) and "slot " in line and "MiB" in line:
+            m_slot = re.search(r"slot\s+(\d+)", line)
+            m_mib = re.search(r"(\d+)\s*MiB", line)
+            if m_slot and m_mib:
+                photos_slots.append({"slot": int(m_slot.group(1)), "mib": int(m_mib.group(1))})
+        if "ZIZHAN_STOCK_CAMERA: VIDEO saved" in line:
+            cam_video_saved += 1
+    return {
+        "gfxprobe": gfxprobe,
+        "photos_gpu_slots": photos_slots,
+        "camera_videos_saved": cam_video_saved,
+    }
+
+
 def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
-    """DU-418: One-shot offline verification of one wave output dir (klog + triage + screenshots)."""
+    """DU-418/DU-445: One-shot offline verification of one wave output dir (klog + triage + probes + screenshots)."""
     klog_p = wave_dir / "klog.txt"
     shots_dir = wave_dir / "shots"
     shots: list[dict[str, object]] = []
@@ -611,9 +639,12 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
                 valid_shots += 1
             shots.append({"name": sp.name, "bytes": sz, "valid_image": is_img})
     klog_doc: dict[str, object] = {}
+    probes: dict[str, object] = {"gfxprobe": None, "photos_gpu_slots": [], "camera_videos_saved": 0}
     if klog_p.is_file() and klog_p.stat().st_size > 0:
+        raw_bytes = klog_p.read_bytes()
         doc_mod = _load_sibling_module("zizhan-klog-doctor.py")
-        klog_doc = doc_mod.analyze_klog(klog_p.read_bytes(), label=wave_dir.name)
+        klog_doc = doc_mod.analyze_klog(raw_bytes, label=wave_dir.name)
+        probes = _extract_wave_probes(raw_bytes.decode("utf-8", errors="replace"))
     redlines = int(((klog_doc.get("redlines") or {}) if isinstance(klog_doc, dict) else {}).get("total_redline_hits") or 0)
     anomalies = klog_doc.get("gpu_surface_anomalies") if isinstance(klog_doc, dict) else {}
     verdict = "PASS" if (klog_p.is_file() and klog_doc.get("overall_verdict") == "PASS" and redlines == 0) else (
@@ -626,6 +657,7 @@ def verify_wave_dir(wave_dir: Path) -> dict[str, object]:
         "klog_bytes": klog_p.stat().st_size if klog_p.is_file() else 0,
         "redline_hits": redlines,
         "gpu_surface_anomalies": anomalies or {},
+        "probes": probes,
         "warnings": list(klog_doc.get("warnings") or []) if isinstance(klog_doc, dict) else [],
         "shot_count": len(shots),
         "valid_shot_count": valid_shots,

@@ -202,6 +202,19 @@ def activate(name):
     log(f"run-daily-10.sh: NIGHT_OS_TRIAL={name} (was {env.get('NIGHT_OS_TRIAL')}), UI {ui[:12]}")
 
 
+def reboot_android_for_clean_usb_cooldown(lan_rescue_script=None):
+    """DU-438: Trigger a clean Android reboot via lan-rescue.py after heavy ADB OS-trial writes
+    so the next >=40m quiet cooldown runs in a zero-heavy-ADB Android session (writes
+    work/.zizhan-last-android-reboot marker)."""
+    script = Path(lan_rescue_script) if lan_rescue_script else (HERE / "lan-rescue.py")
+    if not script.is_file():
+        log(f"WARN: lan-rescue script missing ({script}); skipping post-install Android reboot")
+        return 1
+    log("triggering clean Android reboot via lan-rescue.py to clear same-boot heavy-ADB USB latch")
+    res = subprocess.run([sys.executable, str(script), "reboot"], check=False)
+    return int(res.returncode)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("new", nargs="?")
@@ -212,6 +225,11 @@ def main():
     ap.add_argument("--ui", action="store_true")
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--activate", action="store_true")
+    ap.add_argument(
+        "--reboot-android-after",
+        action="store_true",
+        help="After whole-OS readback PASS, cleanly reboot Android via lan-rescue.py to reset same-boot heavy-ADB USB state",
+    )
     a = ap.parse_args()
     try:
         if a.reinstall:
@@ -233,6 +251,8 @@ def main():
         install_and_verify(trial, plan, sha_file(trial / "libpong-ui.dylib"), sha_file(trial / "wifi-service18"))
         if a.activate:
             activate(trial.name)
+        if a.reboot_android_after:
+            reboot_android_for_clean_usb_cooldown()
         return
     if not a.new or not re.fullmatch(r"[A-Za-z0-9_-]+", a.new) or (a.snippet and not a.snippet.is_file()) or not (a.snippet or a.ui or a.init):
         ap.error("NEW (letters, digits, _ -) and an existing SNIPPET and/or --ui/--init are required")
@@ -276,6 +296,8 @@ def main():
     install_and_verify(trial, plan, plan["ui_sha256"], plan["helper_sha256"])
     if a.activate:
         activate(trial.name)
+    if a.reboot_android_after:
+        reboot_android_for_clean_usb_cooldown()
 
 
 if __name__ == "__main__":

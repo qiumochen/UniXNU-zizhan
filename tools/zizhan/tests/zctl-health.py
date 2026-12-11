@@ -552,6 +552,29 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(rep["valid_shot_count"], 1)
             self.assertEqual(len(rep["gpu_surface_anomalies"]["window_64m_near_oom"]), 1)
 
+    def test_du445_verify_wave_extracts_gfxprobe_photos_slot_and_camera_video(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave_du445"
+            wd.mkdir(parents=True)
+            (wd / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "Pong UI18: SpringBoard ready\n"
+                'ZIZHAN_COMPAT_GFXPROBE: {"ok":true,"iosurface_21504x1_l008":true,"mtl_arch_ok":true,"mtl_arch_name":"applegpu_g9p","mtl_workset_bytes":268435456}\n'
+                "PONG ADRENO: client Photos assigned slot 3 window 256 MiB\n"
+                "ZIZHAN_STOCK_CAMERA: VIDEO saved frames=65 bytes=13764500\n",
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            self.assertEqual(rep["verdict"], "PASS")
+            pr = rep["probes"]
+            self.assertIsNotNone(pr["gfxprobe"])
+            self.assertTrue(pr["gfxprobe"]["iosurface_21504x1_l008"])
+            self.assertEqual(pr["gfxprobe"]["mtl_arch_name"], "applegpu_g9p")
+            self.assertEqual(pr["gfxprobe"]["mtl_workset_bytes"], 268435456)
+            self.assertEqual(pr["photos_gpu_slots"], [{"slot": 3, "mib": 256}])
+            self.assertEqual(pr["camera_videos_saved"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

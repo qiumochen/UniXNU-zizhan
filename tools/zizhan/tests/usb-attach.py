@@ -314,6 +314,24 @@ def run_tiered_lan_recovery():
         ev5 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_cd)[0].read_text())
         assert (ev5.get("cooldown_advisory") or {}).get("reason") == "clean_post_reboot_cooldown", ev5
 
+        # DU-536: --require-usb-adb refuses blind LAN reboot-bootloader if wired USB ADB stays absent after usb-reset
+        lan_log.unlink(missing_ok=True)
+        lan_mock.write_text("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LAN_LOG\"\nexit 0\n")
+        lan_mock.chmod(0o755)
+        plist.write_bytes(plistlib.dumps([]))
+        before_req = set((root / "logs").glob("usb-attach-*.json"))
+        res6 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--require-usb-adb",
+             "--initial-wait", "1", "--timeout", "10", "--settle", "1", "--max-kicks", "1"],
+            env=dict(base_env, ADB_PRESENT="0"),
+            capture_output=True, text=True, timeout=20,
+        )
+        assert res6.returncode == 2, res6.stdout + res6.stderr
+        ev6 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_req)[0].read_text())
+        assert ev6["reason"] == "USB_HOST_LINK_DOWN", ev6["reason"]
+        acts6 = [a for a in lan_log.read_text().splitlines() if a != "preflight-host"]
+        assert "reboot-bootloader" not in acts6, acts6
+
     # DU-383: boot.sh soft cooldown advisory prints warning on stderr without blocking when preflight-host flags cooldown
     boot_sh = SCRIPT.with_name("boot.sh")
     with tempfile.TemporaryDirectory(prefix="zizhan-boot-cd-") as btd:

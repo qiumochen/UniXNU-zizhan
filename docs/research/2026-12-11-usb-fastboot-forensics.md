@@ -90,7 +90,11 @@
        - `1f7qtzut`（`13:29`）：同次重负载 ADB（无重启）+ 42.9 min → **FAIL**（`NO_FASTBOOT`）
        - `96j_es5v`（`14:31`）：新重启（无重 ADB）+ 45.1 min → **PASS**
        - **`sm0ac9_2`（`15:35`）**：新重启（无重 ADB）+ **46.2 min** → **PASS**
-       - **`rufu99ui`（`16:30`）**：新重启（无重 ADB）+ **46.4 min**（`cooldown_advisory.recommended_action="ready"`）→ **PASS**（**连续 `5/5 = 100%` 干净重启免拔插验证成功！** 7 轮 2×2 受控实验铁律确证：干净重启零重 ADB + ≥42 min = **5/5 PASS** vs 同次重 ADB 未重启 = **0/2 FAIL**）
+       - **`rufu99ui`（`16:30`）**：新重启（无重 ADB）+ **46.4 min**（`first_adb=b0f5da20 device`）→ **PASS**
+       - **`h4lxcnu3`（`17:21`）**：新重启（无重 ADB）+ 46.2 min，但启动前宿主机侧 **`first_adb` 已为空**（连有线 Android ADB 已先期掉线，且 `lan_usb_reset` 未能拉回有线 ADB）→ **FAIL（`NO_FASTBOOT`，严格零重试熔断）**
+       - **决定性结论更新（6 轮干净重启完整对照）**：
+         - 启动前有线 `adb devices` 在线（`b0f5da20 device`）+ 干净重启零重 ADB + `>=42 min`：**`5/5 = 100% PASS`**（`2t141glz`/`q2svk2xj`/`96j_es5v`/`sm0ac9_2`/`rufu99ui`）；
+         - 启动前宿主机有线 `adb devices` 已离线（`h4lxcnu3`）：`lan_usb_reset` 无法重建宿主机 USB 端口枚举，盲目切入 ABL 必然 `NO_FASTBOOT`（`0/1`），应先核验有线 USB 链路或物理重插后再进 ABL。
      - **修正后的精准操作纪律（已固化入 `lan-rescue.py preflight-host` `DU-431` 与 `os-trial-edit.py --reboot-android-after` `DU-438`）**：
        1. 仅等待 ≥40 分钟不足以清除**同一次 Android 会话**内大流量 ADB 留下的 USB-A/DWC3 锁存；必须以一次**干净的 Android 重启**（或 ABL 回落）开启新的无重负载 ADB 会话；
        2. `os-trial-edit.py` 刷盘后若需在同一天继续实机引导，应立即执行一次 `lan-rescue.py reboot`（写入 `.zizhan-last-android-reboot` 标记），再在新会话内安静等待 ≥40–45 分钟后走 `--pre-reset-dwc3`，避免在未重启的同会话内白白消耗一次 ABL 回落窗口。

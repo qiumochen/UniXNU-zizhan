@@ -15,7 +15,7 @@ import time
 class Attach:
     def __init__(self, root, timeout=150, settle=3, max_kicks=2, kick_interval=50,
                  initial_wait=45, clock=time.monotonic, pause=time.sleep,
-                 pre_reset_dwc3=False, zero_fb_max_kicks=0):
+                 pre_reset_dwc3=False, zero_fb_max_kicks=0, require_usb_adb=False):
         self.root = Path(root)
         self.clock, self.pause = clock, pause
         self.started = clock()
@@ -26,6 +26,7 @@ class Attach:
         self.initial_wait = initial_wait
         self.pre_reset_dwc3 = bool(pre_reset_dwc3)
         self.zero_fb_max_kicks = None if zero_fb_max_kicks is None else int(zero_fb_max_kicks)
+        self.require_usb_adb = bool(require_usb_adb)
         self.serial = os.environ.get("ANDROID_SERIAL")
         self.events = []
         self.previous = None
@@ -173,6 +174,13 @@ class Attach:
                             break
                         self.pause(max(0, min(1.5, usb_deadline - self.clock())))
                     if devices is None or len(devices) != 1:
+                        if self.require_usb_adb:
+                            # DU-536 (h4lxcnu3 forensics): host USB link is already down even after
+                            # LAN dwc3 reset; refuse blind LAN reboot-bootloader so Android stays usable
+                            # instead of entering a 17-20 min unreachable ABL blackout.
+                            self.event("usb_host_link_down", reason="usb_adb_unrecovered_after_dwc3_reset")
+                            self.reason = "USB_HOST_LINK_DOWN"
+                            return False
                         rb = self.command(rescue + ["reboot-bootloader"], 15)
                         if rb is not None and rb.returncode == 0:
                             used_lan_reboot = True
@@ -329,6 +337,9 @@ def main():
                         help="opt-in: detach/rebind Android dwc3 over LAN before adb reboot bootloader (DU-252)")
     parser.add_argument("--zero-fb-max-kicks", type=int, default=None,
                         help="optional cap on kicks when 0 fastboot USB objects were seen (0 = skip kicks; omitted = use --max-kicks)")
+    parser.add_argument("--require-usb-adb", action="store_true",
+                        default=os.environ.get("ZIZHAN_REQUIRE_USB_ADB", "0") == "1",
+                        help="DU-536: refuse blind LAN reboot-bootloader if wired USB ADB remains absent after LAN usb-reset")
     args = parser.parse_args()
     if (not 10 <= args.timeout <= 240 or not 1 <= args.settle <= 10
             or not 0 <= args.max_kicks <= 3 or not 1 <= args.kick_interval <= 90
@@ -344,7 +355,8 @@ def main():
     attach = Attach(tools_dir, args.timeout, args.settle,
                     args.max_kicks, args.kick_interval, args.initial_wait,
                     pre_reset_dwc3=args.pre_reset_dwc3,
-                    zero_fb_max_kicks=args.zero_fb_max_kicks)
+                    zero_fb_max_kicks=args.zero_fb_max_kicks,
+                    require_usb_adb=args.require_usb_adb)
     passed = False
     try:
         passed = attach.enter() if args.enter else attach.wait_ready(args.timeout)

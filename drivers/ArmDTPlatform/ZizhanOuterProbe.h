@@ -24,6 +24,7 @@ extern "C" unsigned pong_volume_key_sample(uint32_t code, int down, uint32_t dt_
 extern "C" int (*zizhan_power_button_hook)(int down);
 extern "C" uint32_t pong_mfb_outer_native_enabled(void);
 extern "C" uint32_t pong_mfb_active_timing_id(void);
+extern "C" int pong_mfb_set_outer_mode(uint32_t mode);
 typedef int (*pong_outer_native_present_fn)(const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride);
 extern "C" void pong_mfb_register_outer_present(pong_outer_native_present_fn fn);
 extern "C" int zizhan_slpi_proximity_near(void);
@@ -368,6 +369,7 @@ static uint32_t direct_desktop_on_fold = 0;
 static uint32_t clock_hold_s = 12;
 static uint32_t clock_synth_hold = 0;
 static volatile uint32_t lid_closed, hud_dirty, active_view, desktop_busy, system_asleep;
+static volatile uint32_t native_frames_presented = 0u;
 static volatile uint32_t cover_power_swallowed_down, cover_power_clicks;
 static volatile uint64_t wake_req_ms, cover_power_down_ms, clock_until_ms, desktop_enter_ms;
 
@@ -984,6 +986,9 @@ static void switch_to_desktop() {
   const uint32_t target_view = desktop_target_view();
   __atomic_store_n(&active_view, target_view, __ATOMIC_RELEASE);
   sync_panel_power("clock-to-desktop");
+  if (pong_mfb_outer_native_enabled() != 0u) {
+    (void)pong_mfb_set_outer_mode(ZIZHAN_MFB_TIMING_OUTER);
+  }
   const int disp = zizhan_display_power_state ? zizhan_display_power_state() : -1;
   bool woke = false;
   if (disp == 0) {
@@ -1197,6 +1202,12 @@ static void cover_desktop_worker(void *, wait_result_t) {
       __asm__ volatile("dsb sy" ::: "memory");
       last_hud_ms = now;
     }
+    if (pong_mfb_outer_native_enabled() != 0u &&
+        pong_mfb_active_timing_id() == ZIZHAN_MFB_TIMING_OUTER &&
+        __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE) > 0u) {
+      IOSleep(20);
+      continue;
+    }
     const uint8_t *src_va = nullptr;
     uint64_t src_phys = 0;
     uint32_t src_w = 0, src_h = 0, src_stride = 0;
@@ -1250,7 +1261,6 @@ static void cover_desktop_worker(void *, wait_result_t) {
     IOSleep(idle_streak >= 8u ? 50 : 16);
   }
 }
-static volatile uint32_t native_frames_presented = 0u;
 
 static int native_outer_present(const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride) {
   if (!pixels || !init()) {
@@ -1361,6 +1371,9 @@ extern "C" void zizhan_outer_fold_show(int closed) {
         fold::draw_after_power(true, "fold-close");
       } else {
         fold::sync_panel_power("fold-close");
+        if (pong_mfb_outer_native_enabled() != 0u) {
+          (void)pong_mfb_set_outer_mode(ZIZHAN_MFB_TIMING_OUTER);
+        }
       }
     } else if (__atomic_load_n(&fold::active_view, __ATOMIC_ACQUIRE) == 1u && fold::outer_panel_on) {
       fold::draw(true);
@@ -1368,6 +1381,10 @@ extern "C" void zizhan_outer_fold_show(int closed) {
   } else {
     __atomic_store_n(&fold::cover_power_clicks, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&fold::clock_until_ms, 0ull, __ATOMIC_RELEASE);
+    if (pong_mfb_outer_native_enabled() != 0u) {
+      __atomic_store_n(&fold::native_frames_presented, 0u, __ATOMIC_RELEASE);
+      (void)pong_mfb_set_outer_mode(ZIZHAN_MFB_TIMING_INNER);
+    }
     const uint32_t prev = __atomic_exchange_n(&fold::active_view, 0u, __ATOMIC_ACQ_REL);
     for (unsigned w = 0; w < 15 && __atomic_load_n(&fold::desktop_busy, __ATOMIC_ACQUIRE); ++w) {
       IOSleep(10);

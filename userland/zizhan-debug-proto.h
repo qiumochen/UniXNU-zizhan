@@ -306,6 +306,13 @@ static inline int zizhan_dbg_sysctl_write_allowed(const char *name, const char *
             }
             return (v >= -1 && v <= 63) ? 1 : 0;
         }
+        if (strcmp(name, "kern.zizhan_outer_mode") == 0) {
+            int64_t v = 0;
+            if (!zizhan_dbg_parse_i64(val_str, &v)) {
+                return 0;
+            }
+            return (v == 1 || v == 2) ? 1 : 0;
+        }
         if (strcmp(name, "kern.zizhan_als_autobright") == 0 ||
             strcmp(name, "kern.zizhan_imu_rot") == 0 ||
             strcmp(name, "kern.zizhan_scene_diag") == 0 ||

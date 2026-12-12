@@ -322,6 +322,10 @@ static void run_unit_tests(void) {
     assert(zizhan_dbg_sysctl_name_valid("kern.zizhan_dbg_token") == 0);
     assert(zizhan_dbg_sysctl_name_valid("kern.exec_inject") == 0);
     assert(zizhan_dbg_sysctl_write_allowed("kern.zizhan_cam_ctrl", "2", 0) == 1);
+    assert(zizhan_dbg_sysctl_write_allowed("kern.zizhan_outer_mode", "1", 0) == 1);
+    assert(zizhan_dbg_sysctl_write_allowed("kern.zizhan_outer_mode", "2", 0) == 1);
+    assert(zizhan_dbg_sysctl_write_allowed("kern.zizhan_outer_mode", "0", 0) == 0);
+    assert(zizhan_dbg_sysctl_write_allowed("kern.zizhan_outer_mode", "3", 0) == 0);
     /* HIGH-3: block haptics (0x101) and speaker routing (0x201) via cam_ctrl when user_present==0! */
     assert(zizhan_dbg_sysctl_write_allowed("kern.zizhan_cam_ctrl", "0x101", 0) == 0);
     assert(zizhan_dbg_sysctl_write_allowed("kern.zizhan_cam_ctrl", "0x201", 0) == 0);

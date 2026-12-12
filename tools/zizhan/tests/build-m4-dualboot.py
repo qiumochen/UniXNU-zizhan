@@ -62,6 +62,53 @@ class BuildM4DualbootTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m4.inspect_boot_v4(v3, m4.RECOVERY_B_MAX_BYTES, require_kernel=True)
 
+    def test_stage_route2_inverted_patches_offsets_and_preserves_ramdisk(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            # Synthetic BootShimInverted.bin with ARMd header + 64-bit sentinel table
+            shim = bytearray(512)
+            shim[56:60] = b"ARMd"
+            shim[256:256 + 32] = m4.SHIM_SENTINEL
+            shim_p = tdp / "BootShimInverted.bin"
+            shim_p.write_bytes(bytes(shim))
+
+            fd_p = tdp / "UEFI.fd"
+            fd_p.write_bytes(b"\x55" * m4.UEFI_FD_SIZE)
+
+            dtb_p = tdp / "zizhan.dtb"
+            dtb_p.write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 124)
+
+            # Synthetic stock boot_b v4 with ARM64 Linux kernel + ramdisk
+            kern = bytearray(8192)
+            kern[0:2] = b"MZ"
+            kern[56:60] = b"ARMd"
+            ramdisk = b"RAMDISK_STOCK_PAYLOAD" + b"\x00" * (4096 - 21)
+            hdr = bytearray(4096)
+            hdr[0:8] = b"ANDROID!"
+            struct.pack_into("<4I", hdr, 8, len(kern), len(ramdisk), 0, 1584)
+            struct.pack_into("<I", hdr, 40, 4)
+            stock_p = tdp / "boot_b.stock.img"
+            stock_p.write_bytes(bytes(hdr) + bytes(kern) + ramdisk)
+
+            menu_p = tdp / "ZizhanMenu.efi"
+            menu_p.write_bytes(make_fake_pe_arm64())
+
+            out = tdp / "r2"
+            res = m4.stage_route2_inverted(shim_p, fd_p, dtb_p, stock_p, out, menu_p)
+            self.assertTrue(res["zero_partition_write_enforced"])
+            self.assertEqual(res["pongfat_embedded_bytes"], 0)
+            self.assertEqual(res["android_offset"] % m4.ANDROID_ALIGN, 0)
+            self.assertEqual(res["rehearsal_image"]["ramdisk_size"], len(ramdisk))
+            out_raw = (out / "m4-route2-inverted-ram-test.img").read_bytes()
+            field = out_raw[4096:4096 + res["rehearsal_image"]["kernel_size"]]
+            patched = struct.unpack_from("<6Q", field, 256)
+            self.assertEqual(patched[0], res["android_offset"])
+            self.assertEqual(patched[1], 0)
+            self.assertEqual(patched[2], 0)
+            self.assertEqual(patched[3], 0)
+            self.assertEqual(patched[4], len(kern))
+            self.assertEqual(field[res["android_offset"]:res["android_offset"] + 2], b"MZ")
+
 
 if __name__ == "__main__":
     unittest.main()

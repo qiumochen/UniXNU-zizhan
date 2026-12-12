@@ -1083,12 +1083,20 @@ static void cover_desktop_worker(void *, wait_result_t) {
               blits, idle_skips, seq_first, seq_last, first_misr, last_misr, distinct_misrs);
         __atomic_store_n(&desktop_busy, 0u, __ATOMIC_RELEASE);
       }
+      const bool o3_mode = (pong_mfb_outer_native_enabled() == 3u);
+      const int disp_now = zizhan_display_power_state ? zizhan_display_power_state() : -1;
       if (cur_view == 0u) {
-        if (pong_mfb_outer_native_enabled() == 3u) {
+        if (o3_mode) {
           switch_to_desktop();
         } else {
           wake_cover_clock("power-key-on");
         }
+      } else if (o3_mode && disp_now == 0) {
+        __atomic_store_n(&desktop_enter_ms, mono_ms(), __ATOMIC_RELEASE);
+        pong_touch_post(4u, 0u, 0, 0);
+        IOSleep(80);
+        pong_touch_post(5u, 0u, 0, 0);
+        IOLog("ZIZHAN_OUTER_FOLD: o3 power-key wake display view=%u\n", cur_view);
       } else {
         blank_cover("power-key-off");
       }

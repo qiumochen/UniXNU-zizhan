@@ -78,6 +78,8 @@ static void check_kinds(void)
     assert(kindOf("PosterBoard") == KindLight);
     assert(kindOf("InputUI") == KindLight);
     assert(kindOf("mediaanalysisd-serv") == KindLight);
+    assert(kindOf("cameracaptured") == KindLight);
+    assert(kindOf("mediaserverd") == KindLight);
     assert(kindOf("SpringBoard") == KindOther);
     assert(kindOf("WeChat") == KindOther);
     assert(kindOf("com.apple.WebKi") == KindOther);

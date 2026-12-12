@@ -75,6 +75,8 @@ class RenderJetsamTests(unittest.TestCase):
         # Unrelated entries untouched.
         self.assertEqual(v4["XPCService"]["Override"]["com.apple.WebKit.WebContent"]["InactiveHardMemoryLimit"], -1)
         self.assertEqual(v4["Daemon"]["Override"]["com.apple.audiomxd"]["InactiveHardMemoryLimit"], 50)
+        self.assertEqual(v4["Daemon"]["Override"]["com.apple.pluginkit.pkreporter"]["ActiveSoftMemoryLimit"], 32)
+        self.assertEqual(v4["Daemon"]["Override"]["com.apple.pluginkit.pkreporter"]["InactiveHardMemoryLimit"], 24)
         self.assertEqual(v4["Daemon"]["Override"]["Global"]["InactiveHardMemoryLimit"], 6)
         self.assertIn("XPCService/com.apple.springboard.SBRendererService", report["render"])
 

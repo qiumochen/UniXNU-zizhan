@@ -41,6 +41,9 @@ def check_static() -> None:
     ui = (ROOT / "userland/ui_compat18.c").read_text(encoding="utf-8")
     gpu = section(ui, "if(zizhan_audio_is_webkit_gpu_process(name)) {", "if(!strcmp(name,\"weatherd\"))")
     assert gpu.index('boot_option("zizhan_webkit_gpu_inject=0")') < gpu.index("zizhan_audio_session_policy(false)")
+    # DU-777: XNU 0047 allowlists Maps so NBRenderEncoder setDepthClipMode: guard activates cleanly.
+    p0047 = (ROOT / "patches/xnu-ipados18/0047-zizhan-app-inject-and-cam-sysctl.patch").read_text(encoding="utf-8")
+    assert 'strncmp(name, "Maps", 4) == 0' in p0047
 
 
 def compile_and_run() -> None:

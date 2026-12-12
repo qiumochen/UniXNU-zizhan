@@ -107,7 +107,7 @@ zizhan APP-02/CAM-02: gated container-app UI adapter injection and camera frame/
  #endif
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6011,6 +6011,46 @@ sysctl_exec_inject(__unused struct sysctl_oid *oidp, __unused void *arg1,
+@@ -6011,6 +6011,47 @@ sysctl_exec_inject(__unused struct sysctl_oid *oidp, __unused void *arg1,
  SYSCTL_PROC(_kern, OID_AUTO, exec_inject, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
      0, 0, sysctl_exec_inject, "A", "LIBRARY NAME... [; LIBRARY NAME...]");
  
@@ -132,6 +132,7 @@ zizhan APP-02/CAM-02: gated container-app UI adapter injection and camera frame/
 +		return false;
 +	}
 +	if ((namelen == 6 && strncmp(name, "Camera", 6) == 0) ||
++	    (namelen == 4 && strncmp(name, "Maps", 4) == 0) ||
 +	    (namelen == 8 && strncmp(name, "FaceTime", 8) == 0) ||
 +	    (namelen == 12 && strncmp(name, "MobileSafari", 12) == 0) ||
 +	    (namelen == 15 && strncmp(name, "ZizhanInstaller", 15) == 0)) {
@@ -154,7 +155,7 @@ zizhan APP-02/CAM-02: gated container-app UI adapter injection and camera frame/
  static bool
  exec_inject_env(struct image_params *imgp, char *env, size_t size)
  {
-@@ -6037,6 +6077,14 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+@@ -6037,6 +6078,14 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
  			if ((size_t)(p - word) == imgp->ip_ndp->ni_cnd.cn_namelen &&
  			    p != word && strncmp(word, name, p - word) == 0) matched = true;
  		}

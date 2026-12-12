@@ -997,6 +997,17 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_calibrated(
                                                bayer_order, spatial, &rv, &gv, &bv);
             }
 
+            /* DU-778 (DU-751): Pre-AWB 10-bit ADC saturation highlight desaturation (fixed-point mirror of Metal ISP). */
+            const int32_t raw_min10 = (rv < gv) ? ((rv < bv) ? rv : bv) : ((gv < bv) ? gv : bv);
+            uint32_t eff_awb_r_q8 = awb_r_q8;
+            uint32_t eff_awb_b_q8 = awb_b_q8;
+            if (raw_min10 > 941) {
+                uint32_t t_q8 = (uint32_t)((raw_min10 - 941) * 256) / 72u;
+                if (t_q8 > 256u) { t_q8 = 256u; }
+                eff_awb_r_q8 = ((uint32_t)awb_r_q8 * (256u - t_q8) + 256u * t_q8 + 128u) >> 8;
+                eff_awb_b_q8 = ((uint32_t)awb_b_q8 * (256u - t_q8) + 256u * t_q8 + 128u) >> 8;
+            }
+
             /* Black level subtraction -> radial LSC -> AWB */
             rv -= black; if (rv < 0) { rv = 0; }
             gv -= black; if (gv < 0) { gv = 0; }
@@ -1009,9 +1020,9 @@ static inline uint16_t zizhan_cam_isp_raw10_to_bgra_calibrated(
             gv = (int32_t)(((uint32_t)gv * lsc_q8) >> 8);
             bv = (int32_t)(((uint32_t)bv * lsc_q8) >> 8);
 
-            int32_t rw = (int32_t)(((uint32_t)rv * awb_r_q8) >> 8);
+            int32_t rw = (int32_t)(((uint32_t)rv * eff_awb_r_q8) >> 8);
             int32_t gw = gv;
-            int32_t bw = (int32_t)(((uint32_t)bv * awb_b_q8) >> 8);
+            int32_t bw = (int32_t)(((uint32_t)bv * eff_awb_b_q8) >> 8);
 
             if (cor4 > 0) {
                 const int32_t y4 = rw + 2 * gw + bw;

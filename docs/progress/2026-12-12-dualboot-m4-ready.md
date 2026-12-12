@@ -1,7 +1,7 @@
 # M4 双系统引导菜单重构就绪报告（零分区写入 / 纯主机 + 纯内存预演包）
 
 - 日期：2026-12-12（UTC+8）
-- 状态：**`ROUTE2_RAM_VERIFIED`（路线 2 倒置 0 ms 直通原生 Android 已在实机纯内存 `fastboot boot` 实证 `PASS`；路线 1 与全部主机产物校验通过；严格零物理分区写入，待补齐路线 1 纯内存预演后即可交用户在场签收落盘）**
+- 状态：**`READY_FOR_USER_FLASH`（路线 2 倒置 0 ms 直通原生 Android 已在实机纯内存 `fastboot boot` 实证 `PASS`；路线 1 1.82 MiB v4 壳体、10 KB `ZizhanMenu.efi`、Android 切换脚本与 UFS ESP 暂存校验工具全套 `HOST_VERIFIED`；严格零物理分区写入，安全边界与落盘/回退剧本全部就绪，待用户在场签收落盘）**
 - 关联文档：
   - [双系统启动菜单架构调研](../research/2026-12-12-dualboot-menu-architecture-survey.md)
   - [ABL `recovery_b` 与 UFS ESP 权限审计](../research/2026-12-12-dualboot-abl-esp-audit.md)
@@ -29,7 +29,7 @@
 | --- | --- | --- | --- | --- | --- |
 | GOP 图形菜单 EFI | `tools/zizhan/uefi/ZizhanMenu.c` + `userland/zizhan-gop-menu-layout.h` | `$ZIZHAN_SRC/work/uefi-zizhan-m4/out/ZizhanMenu.efi` | `10,240 B` / ARM64 PE32+ (`0xaa64`) | `df2f13db74550536…` | `HOST_VERIFIED` (`DU-802`) |
 | 倒置 BootShim | `tools/zizhan/uefi/BootShimInverted.S` + `userland/zizhan-bootshim-policy.h` | `$ZIZHAN_SRC/work/uefi-zizhan-m4/out/BootShimInverted.bin` | `3,583 B` / AArch64 flat bin | `257b87b0ff980572…` | `HOST_VERIFIED` (`DU-804`) |
-| **路线 1 预演包** | `tools/zizhan/mac/build-m4-dualboot.py stage-route1` | `$ZIZHAN_SRC/work/uefi-zizhan-m4/out/route1-bundle/m4-route1-recovery-rehearsal.img` | `1,904,640 B` (`1.82 MiB <= 100 MiB`, v4, `ramdisk_size=0`) | `m4-route1-manifest.json` 校验 | 待纯内存预演 (`DU-803`) |
+| **路线 1 预演包** | `tools/zizhan/mac/build-m4-dualboot.py stage-route1` | `$ZIZHAN_SRC/work/uefi-zizhan-m4/out/route1-bundle/m4-route1-recovery-rehearsal.img` | `1,904,640 B` (`1.82 MiB <= 100 MiB`, v4, `ramdisk_size=0`) | `m4-route1-manifest.json` 校验 | `HOST_VERIFIED`（`DU-803` 待在场恢复原厂 `boot_b` + 创建/写入 ESP 后首启验证，严禁无人值守裸跑触发 WDT 落回旧 M3 `boot_b`） |
 | **路线 2 预演包** | `tools/zizhan/mac/build-m4-dualboot.py stage-route2` | `$ZIZHAN_SRC/work/uefi-zizhan-m4/out/route2-bundle/m4-route2-inverted-ram-test.img` | `52,842,496 B` (`50.4 MiB`, v4, `android_offset=0x400000`, `pongfat=0`) | `6faa3dbb3c2f3c4a…` | **`DEVICE_VERIFIED` (`DU-804` 纯内存 `1.534 s` 发送 → 0 ms 直通原生 Android `21.543 s` `boot_completed=1`)** |
 | Android 一键切换脚本 | `tools/zizhan/phone/reboot-to-ipados.sh` | 同左（配套 `tools/zizhan/tests/reboot-to-ipados.py` 2/2 PASS） | POSIX sh（`--mode recovery\|sdam`, `--check-only`, `--dry-run`） | — | `HOST_VERIFIED` (`DU-805`) |
 | UFS ESP 暂存与核验 | `tools/zizhan/mac/zizhan-esp-stage.py` | 同左（配套 `tools/zizhan/tests/zizhan-esp-stage.py` 2/2 PASS） | Python 3（多槽位 `unixnu.toml` + SHA-256 清单） | — | `HOST_VERIFIED` (`DU-790`) |
@@ -47,11 +47,12 @@
    ```
    - 实测结果：`Sending 'boot.img' (51604 KB) OKAY [1.236s] / Booting OKAY [0.291s]` → 无按键、无 `0x494F` 触发位时 0 ms 直接跳入原厂 Android 内核 → `WAIT_ANDROID: PASS attempts=8 elapsed=21.543 s reason=boot_completed=1 product=zizhan`，有线 ADB（`100%`, `35.2 °C`）与局域网自救 `:8090/:5555` 全在线，彻底告别 M3 `boot_b` 暖重启死循环（零物理分区写入）。
    - 同机只读核验 PMIC nvmem 节点：`/sys/bus/nvmem/devices/spmi_sdam0/of_node -> .../qcom,pmk8350@0/sdam@7000`（`spmi_sdam0..9` 存在，`stat` 报告 `size=0`，路线 1 `recovery_b` + `reboot recovery` 仍为最稳首选）。
-2. **路线 1（1.8 MiB 极简 UEFI 壳验证，`DU-803`）**：
+2. **路线 1（1.8 MiB 极简 UEFI 壳验证，`DU-803`）— ⚠️ 无人值守安全门控（已审计）**：
+   - 经只读审计 `UniXNULib/Config.c`（`LocateHandleBuffer(gEfiSimpleFileSystemProtocolGuid)` 查找 `\EFI\UniXNU\unixnu.toml`）与 `BootShim.S`（120 s Gunyah WDT）：在严格零 UFS 分区写入的无人值守阶段，手机 UFS 上尚未创建 ESP FAT 分区，且物理 `boot_b` 仍保留旧 M3 镜像；若无人值守裸跑无 `PONGFAT` 的 1.82 MiB UEFI 壳体，120 s WDT 复位后会直接落入物理 `boot_b` 的 M3 暖重启循环。
+   - 因此路线 1 实机首启归类为**用户在场落盘前首步纯内存预演**（先在场恢复原厂 `boot_b.stock.img` 并用 `zizhan-esp-stage.py` 写入 ESP 后执行）：
    ```bash
    fastboot boot "$ZIZHAN_SRC/work/uefi-zizhan-m4/out/route1-bundle/m4-route1-recovery-rehearsal.img"
    ```
-   - 验收标准：无嵌入 `PONGFAT` 下成功启动 UEFI 壳并扫描 UFS FAT/ESP（或经 120 s WDT / `boot_b.stock.img` 安全回落原生 Android）。
 3. **Android 侧 PMIC SDAM 只读预检（`DU-805`）**：
    ```bash
    adb shell sh /data/local/tmp/reboot-to-ipados.sh --mode sdam --check-only

@@ -88,6 +88,15 @@ int main() {
   const ZizhanCaModeDesc single[1] = {{2160u, 1916u, 2u}};
   assert(zizhan_outer_native18_pick_mode_index(single, 1u, 2, 2160u, 1916u) == -1);
 
+  /* 6. DU-813 Experiment O-3 soft-reload policy */
+  assert(zizhan_outer_native_o3_should_reload(0u, 1u, 2u) == 0);
+  assert(zizhan_outer_native_o3_should_reload(1u, 1u, 2u) == 0);
+  assert(zizhan_outer_native_o3_should_reload(3u, 1u, 1u) == 0);
+  assert(zizhan_outer_native_o3_should_reload(3u, 2u, 2u) == 0);
+  assert(zizhan_outer_native_o3_should_reload(3u, 1u, 2u) == 1);
+  assert(zizhan_outer_native_o3_should_reload(3u, 2u, 1u) == 1);
+  assert(zizhan_outer_native_o3_should_reload(3u, 1u, 9u) == 0);
+
   std::puts("PASS outer-native-o1");
   return 0;
 }

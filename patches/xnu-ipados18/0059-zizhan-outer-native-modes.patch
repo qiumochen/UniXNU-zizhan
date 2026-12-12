@@ -9,7 +9,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  
  extern "C" {
  #include <console/video_console.h>
-@@ -70,11 +71,13 @@
+@@ -70,11 +71,13 @@ enum {
  	kFBMethodRequestPowerChange     = 12,
  	kFBMethodSwapSignal             = 20,
  	kFBMethodSetDisplayDevice       = 22,
@@ -23,7 +23,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	kFBMethodGetColorRemapMode      = 57,
  	kFBMethodNotifications          = 72,
  	kFBMethodChangeFrameInfo        = 73,
-@@ -99,6 +102,7 @@
+@@ -99,6 +102,7 @@ enum {
  #define SWAP_LAYERS_CLEARED     0x150
  #define SWAP_LAYERS             4
  
@@ -31,11 +31,13 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  #define kFBNotifyVSync          5
  #define kFBNotifyTypes          8
  #define kFBRefreshHz            120                     /* Pong NT37705; fb_hz may select a lower mode */
-@@ -167,6 +171,16 @@
+@@ -167,6 +171,18 @@ swapQueue(void)
   * touch takes to show (tools/latency.py; the touch's own lines: bsd/dev/redwood_input.c).
   */
  static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
 +static TUNABLE(uint32_t, gOuterNative, "zizhan_outer_native", 0);
++
++extern "C" int zizhan_o3_signal_backboardd(void);
 +
 +typedef int (*pong_outer_native_present_fn)(const uint8_t * pixels, uint32_t w, uint32_t h, uint32_t stride);
 +static pong_outer_native_present_fn gOuterPresentFn = NULL;
@@ -48,7 +50,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  
  static inline uint64_t
  micros(uint64_t absolute)
-@@ -215,6 +229,7 @@
+@@ -215,6 +231,7 @@ canDrawLinearBGRA(const MiniIOSurface * surface)
  struct RowJob;
  
  static IORegistryEntry * createDisplayNode(void);
@@ -56,7 +58,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  
  class IOMobileFramebuffer : public IOService
  {
-@@ -225,6 +240,9 @@
+@@ -225,6 +242,9 @@ public:
  	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
  	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
  	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
@@ -66,7 +68,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	MiniIOSurface * fDefaultSurface;
  	IORegistryEntry * fStartingDisplayNode; /* retained only until startup commits */
  	uint32_t        fSwapID;
-@@ -342,22 +360,55 @@
+@@ -342,22 +362,58 @@ setNumber(OSDictionary * dict, const char * key, uint64_t value)
   * 60 Hz (boot-arg fb_hz=N: at N), with one colour mode, 8-bit RGB. The identifiers are what "the current mode"
   * (block 0x40) answers with.
   */
@@ -119,7 +121,10 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +	OSDictionary * outerTiming = NULL;
  	OSDictionary * color = OSDictionary::withCapacity(8);
 -	OSArray * timings = OSArray::withCapacity(1);
-+	OSArray * timings = OSArray::withCapacity(gOuterNative ? 2 : 1);
++	const bool dualModes = (gOuterNative == 1);
++	const uint32_t pubW = (gOuterNative == 3) ? fWidth : fInnerWidth;
++	const uint32_t pubH = (gOuterNative == 3) ? fHeight : fInnerHeight;
++	OSArray * timings = OSArray::withCapacity(dualModes ? 2 : 1);
  	OSArray * colors = OSArray::withCapacity(1);
  	const uint32_t rate = refreshHz() << 16;                /* 16.16 fixed point */
  	bool success = false;
@@ -129,7 +134,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  		goto out;
  	}
  	if (!setNumber(color, "ID", kFBColorID) ||
-@@ -365,16 +416,24 @@
+@@ -365,16 +421,27 @@ IOMobileFramebuffer::publishModes(void)
  	    !setNumber(color, "Depth", 8) || !setNumber(color, "Colorimetry", 1) ||
  	    !setNumber(color, "EOTF", 1) || !setNumber(color, "DynamicRange", 0) ||
  	    !setNumber(color, "Score", 1) || !color->setObject("IsVirtual", kOSBooleanFalse) ||
@@ -146,17 +151,20 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +	    !colors->setObject(color)) {
 +		goto out;
 +	}
-+	timing = makeTimingEntry(kFBTimingID, gOuterNative ? 2 : 1, fInnerWidth, fInnerHeight, rate, colors);
++	timing = makeTimingEntry(kFBTimingID, dualModes ? 2 : 1, pubW, pubH, rate, colors);
 +	if (timing == NULL || !timings->setObject(timing)) {
 +		goto out;
 +	}
-+	if (gOuterNative != 0) {
++	if (dualModes) {
 +		outerTiming = makeTimingEntry(kFBTimingOuterID, 1, kFBOuterWidth, kFBOuterHeight, rate, colors);
 +		if (outerTiming == NULL || !timings->setObject(outerTiming)) {
 +			goto out;
 +		}
 +		IOLog("MiniIOMobileFramebuffer: zizhan_outer_native=1 dual TimingElements published (%ux%u ID=1, %ux%u ID=2)\n",
 +		    fInnerWidth, fInnerHeight, (unsigned) kFBOuterWidth, (unsigned) kFBOuterHeight);
++	} else if (gOuterNative == 3) {
++		IOLog("MiniIOMobileFramebuffer: O-3 single TimingElement published (%ux%u ID=1)\n",
++		    pubW, pubH);
 +	}
 +	if (!setProperty("TimingElements", timings)) {
 +		goto out;
@@ -164,7 +172,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	if (!setProperty("ColorElements", colors)) {
  		removeProperty("TimingElements");
  		goto out;
-@@ -383,9 +442,8 @@
+@@ -383,9 +450,8 @@ IOMobileFramebuffer::publishModes(void)
  out:
  	OSSafeReleaseNULL(timings);
  	OSSafeReleaseNULL(colors);
@@ -175,7 +183,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	OSSafeReleaseNULL(color);
  	return success;
  }
-@@ -486,6 +544,10 @@
+@@ -486,6 +552,10 @@ IOMobileFramebuffer::start(IOService * provider)
  			IOLog("MiniIOMobileFramebuffer: invalid fbscale=%u; retain native workspace\n", scale);
  		}
  	}
@@ -186,7 +194,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	fDiff = gDiff != 0;
  	fDiffLeft = fDiffTop = ~0u;
  	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
-@@ -1086,6 +1148,23 @@
+@@ -1086,6 +1156,33 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  	 * No CPU writes may race an outstanding GPU copy after a timeout. */
  	bool gpuFrame=false;
  	fLatchAsync=false;
@@ -199,6 +207,16 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +			    outerBase->info.bytesPerRow) != 0) {
 +				gpuFrame = true;
 +			}
++		} else {
++			static unsigned outerMisses = 0;
++			if (outerMisses++ < 8) {
++				IOLog("MiniIOMobileFramebuffer: outer-native miss #%u ready=%d base=%d lin=%d w=%u h=%u stride=%u\n",
++				    outerMisses, surfacesReady ? 1 : 0, outerBase ? 1 : 0,
++				    (outerBase && canDrawLinearBGRA(outerBase)) ? 1 : 0,
++				    outerBase ? outerBase->info.width : 0u,
++				    outerBase ? outerBase->info.height : 0u,
++				    outerBase ? outerBase->info.bytesPerRow : 0u);
++			}
 +		}
 +		if (gpuFrame) {
 +			fSwapsShown++;
@@ -210,7 +228,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  #if XNU_PONG_ADRENO_PLATFORM
  	if(pong_scanout_quarantined()){IOLockUnlock(fLock);return;}
  	MiniIOSurface *base=surfaces[0];
-@@ -1330,6 +1408,7 @@
+@@ -1330,6 +1427,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
  	void armVSync(void);
  
  public:
@@ -218,7 +236,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
  	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
  	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
-@@ -1366,6 +1445,13 @@
+@@ -1366,6 +1464,13 @@ IOMobileFramebufferUserClient::start(IOService * provider)
  IOReturn
  IOMobileFramebufferUserClient::clientClose(void)
  {
@@ -232,7 +250,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	if (fLock != NULL) {
  		IOLockLock(fLock);
  		fClosed = true;
-@@ -1385,6 +1471,13 @@
+@@ -1385,6 +1490,13 @@ IOMobileFramebufferUserClient::free(void)
  {
  	/* free can follow a failed start/termination without clientClose. Stop
  	 * self-rearming callbacks before cancel_wait, or they can outlive us. */
@@ -246,7 +264,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	if (fLock != NULL) {
  		IOLockLock(fLock);
  		fClosed = true;
-@@ -1431,7 +1524,13 @@
+@@ -1431,7 +1543,13 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
  		fVSyncRunning = true;
  		armVSync();
  	}
@@ -260,7 +278,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	if (old != NULL) {
  		releaseNotificationPort(old);
  	}
-@@ -1506,6 +1605,37 @@
+@@ -1506,6 +1624,37 @@ IOMobileFramebufferUserClient::vsync(void)
  	}
  }
  
@@ -298,7 +316,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  // zizhan POWER-02: default-off bounded observation; S3 executor is a separate weak hook.
  extern "C" void zizhan_display_power_observe(uint32_t,const uint64_t *,size_t) __attribute__((weak_import));
  extern "C" int zizhan_display_power_request(uint32_t,const uint64_t *,size_t) __attribute__((weak_import));
-@@ -1535,8 +1665,10 @@
+@@ -1535,8 +1684,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (args->scalarOutputCount < 2) {
  			return kIOReturnBadArgument;
  		}
@@ -309,7 +327,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  		args->scalarOutputCount = 2;
  		return kIOReturnSuccess;
  
-@@ -1571,8 +1703,44 @@
+@@ -1571,9 +1722,55 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		/* 22H374 _kern_SetDisplayDevice sends one device index. This
  		 * service is permanently attached to the existing boot panel,
  		 * device zero. No external/alternate panel can be selected. */
@@ -318,13 +336,23 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +			return kIOReturnBadArgument;
 +		}
  		return in[0] == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
-+
+ 
 +	case kFBMethodSetDigitalOutMode:
 +		if (gOuterNative == 0) {
 +			return kIOReturnUnsupported;
 +		}
 +		if (args->scalarInputCount < 2) {
 +			return kIOReturnBadArgument;
++		}
++		if (gOuterNative == 3) {
++			if (in[0] != kFBColorID || in[1] != kFBTimingID) {
++				return kIOReturnBadArgument;
++			}
++			IOLockLock(fOwner->fLock);
++			IOLog("MiniIOMobileFramebuffer: O-3 SetDigitalOutMode ack (%ux%u active=%u)\n",
++			    fOwner->fWidth, fOwner->fHeight, fOwner->fActiveTimingID);
++			IOLockUnlock(fOwner->fLock);
++			return kIOReturnSuccess;
 +		}
 +		if (in[0] != kFBColorID || (in[1] != kFBTimingID && in[1] != kFBTimingOuterID)) {
 +			return kIOReturnBadArgument;
@@ -352,10 +380,11 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +		}
 +		IOLog("MiniIOMobileFramebuffer: SetCanvasSize %ux%u\n", (unsigned) in[0], (unsigned) in[1]);
 +		return kIOReturnSuccess;
- 
++
  	case kFBMethodGetDisplayArea:
  		/* 22H374 expects an eight-byte CGFloat, not width/height integers.
-@@ -1648,7 +1816,15 @@
+ 		 * No physical-area ABI is advertised by the boot framebuffer. Let
+@@ -1648,7 +1845,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			fVSyncRunning = true;
  			armVSync();
  		}
@@ -372,16 +401,16 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  		return kIOReturnSuccess;
  
  	case kFBMethodSupportedFrameInfo:               /* in: type; out: how many, and their tags: none */
-@@ -1673,7 +1849,7 @@
+@@ -1673,7 +1878,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		bzero(args->structureOutput, args->structureOutputSize);
  		{
  			/* the current mode: its colour and timing identifiers */
 -			uint32_t ids[2] = { kFBColorID, kFBTimingID };
-+			uint32_t ids[2] = { kFBColorID, fOwner->fActiveTimingID ? fOwner->fActiveTimingID : kFBTimingID };
++			uint32_t ids[2] = { kFBColorID, (gOuterNative == 1 && fOwner->fActiveTimingID) ? fOwner->fActiveTimingID : kFBTimingID };
  
  			memcpy((uint8_t *) args->structureOutput + 4, ids, sizeof(ids));
  		}
-@@ -1770,6 +1947,79 @@
+@@ -1770,6 +1975,111 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
  	}
  }
  
@@ -391,7 +420,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +extern "C" uint32_t
 +pong_mfb_outer_native_enabled(void)
 +{
-+	return gOuterNative != 0 ? 1u : 0u;
++	return gOuterNative;
 +}
 +
 +extern "C" uint32_t
@@ -417,6 +446,38 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +	IOMobileFramebuffer * fb = __atomic_load_n(&gPrimaryFB, __ATOMIC_ACQUIRE);
 +	if (fb == NULL || fb->fLock == NULL) {
 +		return ENODEV;
++	}
++	if (gOuterNative == 3) {
++		uint32_t newW = 0, newH = 0;
++		MiniIOSurface * oldDef = NULL;
++		bool changed = false;
++		IOLockLock(fb->fLock);
++		if (fb->fActiveTimingID != timing_id) {
++			fb->fActiveTimingID = timing_id;
++			if (timing_id == kFBTimingOuterID) {
++				fb->fWidth = kFBOuterWidth;
++				fb->fHeight = kFBOuterHeight;
++			} else {
++				fb->fWidth = fb->fInnerWidth;
++				fb->fHeight = fb->fInnerHeight;
++			}
++			newW = fb->fWidth;
++			newH = fb->fHeight;
++			oldDef = fb->fDefaultSurface;
++			fb->fDefaultSurface = NULL;
++			changed = true;
++		}
++		IOLockUnlock(fb->fLock);
++		OSSafeReleaseNULL(oldDef);
++		if (!changed) {
++			return 0;
++		}
++		(void) fb->publishModes();
++		fb->setProperty("ZizhanWantedOuterMode", (unsigned long long) timing_id, 32);
++		int bpid = zizhan_o3_signal_backboardd();
++		IOLog("MiniIOMobileFramebuffer: O-3 soft-reload backboardd pid=%d -> %ux%u (timing=%u)\n",
++		    bpid, newW, newH, timing_id);
++		return 0;
 +	}
 +	IOMobileFramebufferUserClient * hp = NULL;
 +	IOLockLock(fb->fLock);
@@ -461,15 +522,15 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  void
  MiniIOMobileFramebufferStart(IOService * provider)
  {
-@@ -1782,11 +2032,13 @@
+@@ -1782,11 +2092,13 @@ MiniIOMobileFramebufferStart(IOService * provider)
  	if (!fb->start(provider)) {
  		fb->detach(provider);
  	}
-+	else {
+-#if XNU_PONG_BACKLIGHT
+ 	else {
 +		fb->setProperty("ZizhanWantedOuterMode", (unsigned long long) kFBTimingID, 32);
 +		__atomic_store_n(&gPrimaryFB, fb, __ATOMIC_RELEASE);
- #if XNU_PONG_BACKLIGHT
--	else {
++#if XNU_PONG_BACKLIGHT
  		pong_backlight_start(fb);
 -	}
  #endif
@@ -477,3 +538,42 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	fb->release();
  }
  
+diff --git a/bsd/dev/pong_input.c b/bsd/dev/pong_input.c
+--- a/bsd/dev/pong_input.c
++++ b/bsd/dev/pong_input.c
+@@ -260,6 +260,35 @@ zizhan_dbg_signal_springboard(int sig)
+     return pid;
+ }
+ 
++static int
++zizhan_o3_find_bb_cb(proc_t p, void *arg)
++{
++    char name[32] = {};
++    proc_name(proc_pid(p), name, sizeof(name));
++    if (strcmp(name, "backboardd") == 0) {
++        *(int *)arg = proc_pid(p);
++        return PROC_RETURNED_DONE;
++    }
++    return PROC_RETURNED;
++}
++
++int
++zizhan_o3_signal_backboardd(void)
++{
++    int pid = -1;
++    proc_iterate(PROC_ALLPROCLIST, zizhan_o3_find_bb_cb, &pid, NULL, NULL);
++    if (pid <= 0) {
++        return -1;
++    }
++    proc_t p = proc_find(pid);
++    if (p == PROC_NULL) {
++        return -1;
++    }
++    psignal(p, SIGTERM);
++    proc_rele(p);
++    return pid;
++}
++
+ static bool
+ zizhan_dbg_gate_on(void)
+ {

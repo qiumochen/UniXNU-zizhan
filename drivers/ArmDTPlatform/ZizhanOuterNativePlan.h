@@ -140,6 +140,22 @@ static inline int zizhan_outer_native_touch_norm(uint32_t raw_x,
   return 1;
 }
 
+/* DU-813 / Experiment O-3 policy: return 1 iff lightweight backboardd soft-reload
+ * should fire (only when zizhan_outer_native==3 and timing actually transitions
+ * between inner (1) and outer (2)). Always 0 when disabled (0) or O-1 (1). */
+static inline int zizhan_outer_native_o3_should_reload(uint32_t outer_native_cfg,
+                                                       uint32_t cur_timing_id,
+                                                       uint32_t req_timing_id)
+{
+  if (outer_native_cfg != 3u) {
+    return 0;
+  }
+  if (req_timing_id != ZIZHAN_MFB_TIMING_INNER && req_timing_id != ZIZHAN_MFB_TIMING_OUTER) {
+    return 0;
+  }
+  return (cur_timing_id != req_timing_id) ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

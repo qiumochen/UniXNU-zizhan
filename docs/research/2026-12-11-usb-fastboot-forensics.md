@@ -124,3 +124,7 @@
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **Trial #1** | 2026-12-12 23:43 | `logs/usb-attach-8p1743_d.json` | `1211.74 s`（20.2 min） | `False` | 在线（`hub 8-3 port 2`） | `1` | `52.158 s` | **`PASS`**（零拔插第 33/33 连胜，`fastboot boot 2.765 s`） |
 | **Trial #2** | 2026-12-13 01:25 | `logs/usb-attach-ec1b2hgu.json` | `1206.0 s`（20.1 min） | `False` | 在线（`hub 8-3 port 2`） | `0` | `14.559 s` | **`PASS`**（零拔插第 34/34 连胜，0 次 `usbkick` 一步直达 `fastboot`） |
+| **Trial #3** | 2026-12-13 02:25 | `logs/usb-attach-ktprs769.json` | `1265.0 s`（21.1 min） | `False` | 在线（`hub 8-3 port 2`） | `0` | `14.549 s` | **`PASS`**（零拔插第 35/35 连胜，0 次 `usbkick` 一步直达 `fastboot`） |
+| **Run #4（熔断）** | 2026-12-13 02:49 | `logs/usb-attach-d8brm6uk.json` | `1276.0 s`（21.3 min） | `False` | 在线（`hub 8-3 port 2`） | `1` | `null` | **`NO_FASTBOOT`（立即熔断！`seen_fastboot_objects=false`，绝不硬重试，已永久回退 41 min 冷静窗）** |
+
+- **规则 2A 终审结论（`3/4 = 75%`，触发硬熔断 → 立即永久回退 41 min）**：前 3 轮 20 分钟对照虽 `3/3 PASS`，但紧接第 4 轮（`02:49 CST`, `uptime_s=1276 s`, `28.6 °C`）出现 `NO_FASTBOOT`（`seen_fastboot_objects=false`）。对比 41 分钟冷静窗（`uptime_s >= 2400 s`）的 **`18/18 = 100% PASS`**，实证 20 分钟冷静窗在连续高频轮次下仍存在约 ~25% 枚举失稳风险。按规则 2A 严格执行硬熔断：**立即停止任何 20 分钟冷静窗引导，永久恢复 `uptime_s >= 2460 s`（41 分钟）干净 Android 冷静窗（`NO_FASTBOOT` 后总窗口 20 min ABL 自动回安卓 + 41 min 静置 = 61 min）**。

@@ -28,7 +28,7 @@
 - **XNU `0055`（第三方容器原生 3P IPC/EXC_GUARD 策略，默认开启）**：`MiniAMFI` 赋予的 `CS_PLATFORM_BINARY` 会导致 Darwin 24 误把第三方 App 当作 Apple 一方进程施加 `TASK_CONTROL_PORT_PINNED_HARD` 强杀；`0055` 精确针对 `/private/var/containers/Bundle/Application/` 路径恢复原生 3P `TASK_CONTROL_PORT_PINNED_SOFT (0x09)` 策略，并在非致命拦截时打印 `Pong UI guard:` 8 层帧指针栈回溯（回退开关：`zizhan_3p_ipc_policy=0`）。
 - **`_MTLDevice` / `NativeBridgeMetalDevice` 纹理上限守卫（`userland/zizhan-photos-mtl-limits18.h`）**：在 `Photos.app` 与使用 `-[MTLDevice limits]` 的图形组件中，将 Turnip `NBDevice` 原本为 0 的 1D/2D/3D/Cube 纹理上限原子补齐至 `16384×16384` / `2048` / `16384`，消除 `0.000×0.000` 空纹理崩溃；可通过 `zizhan-klog-doctor.py` 的 `compat_guards` 字段自动核验。
 - **Adreno 26 槽位 GPU 并发与 10 GB Jetsam 调优**：`NativeAdrenoMaxClients` 扩容至 26 槽位，配合 `zizhan_jetsam18.py` 针对 `WebKit.GPU`/`Networking` 与 10 GB RAM 放宽阈值，支持 14+ 系统与第三方 App 同时驻留零黑屏。
-- **已知渲染引擎边界（Flutter 3.29+ / Impeller）**：纯原生 Swift/ObjC/UIKit/SwiftUI/SDL/Metal-2D 应用均稳定渲染（累计 **80 款用户 App** 矩阵：已实机装通 66 款、目视渲染 PASS 57 款、待实机补装 14 款，详见 [APP-COMPAT-MATRIX.zh.md](APP-COMPAT-MATRIX.zh.md)）；但 Flutter 3.29+ 已移除 `FLTEnableImpeller=false` 并强制通过 Impeller 调用 `-[MTLDevice supportsFamily:]`，当前 Turnip `NBDevice` 未暴露 Apple GPU Family tile-shader/framebuffer-fetch 扩展，会导致此类 Flutter `Runner` 在前台建 surface 后约 `3.3 s` 触发 `SIGABRT`。
+- **已知渲染引擎边界（Flutter 3.29+ / Impeller）**：纯原生 Swift/ObjC/UIKit/SwiftUI/SDL/Metal-2D 应用均稳定渲染（累计 **100 款用户 App** 矩阵：已实机装通 **100/100 款**、目视截屏渲染 PASS **90 款**，详见 [APP-COMPAT-MATRIX.zh.md](APP-COMPAT-MATRIX.zh.md)）；但 Flutter 3.29+ 已移除 `FLTEnableImpeller=false` 并强制通过 Impeller 调用 `-[MTLDevice supportsFamily:]`，当前 Turnip `NBDevice` 未暴露 Apple GPU Family tile-shader/framebuffer-fetch 扩展，会导致此类 Flutter `Runner` 在前台建 surface 后约 `3.3 s` 触发 `SIGABRT`。
 
 ---
 

@@ -970,6 +970,35 @@ class TestZctlHealth(unittest.TestCase):
             self.assertEqual(s40["dm_max"], 420)
             self.assertTrue(s40["post_resumed"])
 
+    def test_du745_discover_host_overwrites_stale_cache_on_dhcp_change(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            (src / "work").mkdir(parents=True)
+            (src / "work/.zizhan-dbg-host").write_text("198.51.100.109\n", encoding="utf-8")
+            (src / "work/.zizhan-debugd-host").write_text("198.51.100.109\n", encoding="utf-8")
+            orig_probe = zctl._probe_debugd_live
+            orig_arp = zctl._discover_arp_oui_rfc1918
+            orig_pfx = zctl._parse_physical_en_prefixes
+            orig_co = zctl.subprocess.check_output
+            try:
+                zctl._discover_arp_oui_rfc1918 = lambda: ["198.51.100.126"]
+                zctl._parse_physical_en_prefixes = lambda _txt: []
+                zctl.subprocess.check_output = lambda *a, **k: ""
+                zctl._probe_debugd_live = lambda host, **_kw: host == "198.51.100.126"
+                found = zctl.discover_host(src, port=8089, require_live=True)
+                self.assertEqual(found, "198.51.100.126")
+                self.assertEqual((src / "work/.zizhan-dbg-host").read_text(encoding="utf-8").strip(), "198.51.100.126")
+                self.assertEqual((src / "work/.zizhan-debugd-host").read_text(encoding="utf-8").strip(), "198.51.100.126")
+                # When no host answers live, require_live=True must return empty string (never stale cache)
+                zctl._probe_debugd_live = lambda _host, **_kw: False
+                self.assertEqual(zctl.discover_host(src, port=8089, require_live=True), "")
+            finally:
+                zctl._probe_debugd_live = orig_probe
+                zctl._discover_arp_oui_rfc1918 = orig_arp
+                zctl._parse_physical_en_prefixes = orig_pfx
+                zctl.subprocess.check_output = orig_co
+
 
 if __name__ == "__main__":
     unittest.main()

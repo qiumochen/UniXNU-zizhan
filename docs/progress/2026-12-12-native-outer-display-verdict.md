@@ -1,48 +1,57 @@
-# 方向二收官：Xiaomi MIX Fold 2 (`zizhan`) 外屏 `1080×2520` 原生化实机对比定论（`DU-808..DU-815`）
+# 方向二阶段复盘：Xiaomi MIX Fold 2 (`zizhan`) 外屏 `1080×2520` 原生化人工实测 FAIL 根因分析与路线对比（`DU-808..DU-815`）
 
-> 日期：2026-12-12（UTC+8）
-> 范围：Phase 51 方向二（O-1 / O-2 / O-3 路线调研、内核实现、多轮 100% 静音实机验证与视觉/触控闭环终验）
-> 安全基线：**`zizhan_outer_native=0` 保持严格 opt-in 默认关闭**，已签收的传统外屏合盖桌面/时钟模式零破坏；保留 `=0` 一键回退。
+> 更新：2026-12-12 23:18 CST（UTC+8）
+> 状态：**O-3 人工实测 `FAIL`（不可用）— 已撤回此前基于自动化脚本的乐观收官结论；`DU-813`/`DU-814`/`DU-815` 撤回为 `IN_PROGRESS`，`DU-812`（O-2 不杀 `backboardd` 副屏）恢复为 `TODO` 待评估。**
+> 安全基线：**`zizhan_outer_native=0` 保持默认关闭**，已签收的传统外屏模式零受影响。
 
-## 一、一句话结论
+## 一、人工实测结论（2026-12-12 23:15 CST，Yuxuan 亲测 `next-fix-1212-v35-outer-o3-attended`）
 
-- **胜出路线：O-3（`zizhan_outer_native=3 zizhan_outer_direct=1` — 纯内核切换主 `IOMobileFramebuffer` 单 `TimingElement` + 仅轻量软重载 `backboardd`/`SpringBoard`，不断核、不断 Wi-Fi、不断内核态驱动 + 1:1 原生外屏物理触控）已通过多轮 100% 静音实机（`v33` / `v34` / `v35`）完整视觉与交互闭环验证（`DU-813` / `DU-814` `DEVICE_VERIFIED / DONE`）！**
-- **O-1（`DU-810`）已按 3/3 假设防打转上限客观定界为 `PARKED`**：iPadOS 18 `22H374` 闭源 `backboardd` / `CARenderServer` 启动期静态锁定唯一主屏 `IOMobileFramebuffer` `TimingElement`，不消费运行时双 `TimingElement` 切换与 `hotplug` 事件。
-- **O-2（`DU-812`）记为 `SUPERSEDED`（保留为远期可选）**：在 O-3 已经以 `1.84–3.05 s` 软重载（0 断网、0 重启内核、0 崩溃）、原生单栏 `Compact` UI 与 1:1 精确触控全面达成目标的前提下，不再为双 `IOMobileFramebuffer` + 闭源外接屏焦点路由额外投入高风险复杂度。
+用户在真机上亲手测试 `next-fix-1212-v35-outer-o3-attended`（`zizhan_outer_native=3 zizhan_outer_direct=1`）后，**明确判定不可用（`FAIL`）**，现场活捉 4 项严重缺陷：
 
-## 二、三条技术路线实机对比总表
+| 编号 | 现场现象 | 严重级别 | 说明 |
+| --- | --- | --- | --- |
+| **`O3-FAIL-01`** | 合盖与切回内屏均触发 `SpringBoard` 转圈重启 | **架构级阻断（P0）** | 每次切屏转圈重启桌面、丢失前台状态，日常完全不可用 |
+| **`O3-FAIL-02`** | 合盖后按外屏电源键先闪一下旧版时钟，再显示无裁剪锁屏 | **P1** | 视觉撕裂、旧 Cover Clock 状态机残留干扰 |
+| **`O3-FAIL-03`** | 外屏解锁后会反复弹回锁屏，无法正常停留在桌面 | **P0 阻断** | 解锁后几秒内被反复踢回锁屏，无法正常操作桌面 |
+| **`O3-FAIL-04`** | 切回内屏后再次 `SpringBoard` 重启，随后内屏黑屏无响应且 `:8089` 超时失联 | **P0 阻断** | 展开后整机失联/黑屏，直接破坏基本可用性 |
 
-| 维度 | 传统默认模式 (`zizhan_outer_native=0`, 默认) | O-1 动态双模式 (`DU-810`) | O-2 第二副屏实例 (`DU-812`) | **O-3 纯内核软重载 (`zizhan_outer_native=3`, 胜出)** |
-| --- | --- | --- | --- | --- |
-| 最终状态 | **默认开启（用户已签收）** | `PARKED`（3/3 假设闭环定界） | `SUPERSEDED`（已有更优解 O-3） | **`DEVICE_VERIFIED / DONE`（opt-in）** |
-| 外屏画面分辨率与布局 | 内屏 `2160×1916` 缩放居中条 + 外屏快捷栏 | 无法触发 `backboardd` 动态切换 `CanvasSize` | 需绕过闭源外接扩展屏焦点/主屏锁定与触控 `displayUUID` 绑定 | **原生满屏 `1080×2520` 竖屏**（`540×1260 pt` / 原生单栏 `Compact` 设置页，0 黑边、0 拉伸） |
-| 合盖切换体验 | 瞬时无重载（`0 s`） | — | — | 仅软重载 `backboardd`/`SpringBoard`（**`1.84–3.05 s` 重连，0 内核重启、0 Wi-Fi 断流**） |
-| 物理触控映射 | 外屏触控映射至缩略视口 + 底部快捷胶囊 | — | — | **1:1 全屏归一化直通 `Pong touch HID`**（修复 `PointerLeave` 抬手坐标归零后精准命中锁屏上滑解锁与设置子项） |
-| 深睡与电源键 | `<1 W` 深睡零故障 | 曾复现深睡唤醒阻断 | — | 实证 **`17.85 min`（`1,071,362 ms`, `cpu_off_fail=0`）深睡零故障** + `v35` 修复息屏电源键直唤桌面 |
-| 展开恢复内屏 | 瞬时回 `2160×1916 @120 Hz` | — | — | 展开 `fold=open` 自动重发 `2160×1916` `TimingElement` 并软重载回宽屏内屏 |
+### 自动化脚本 `run-wave-outer-o3.py` 的漏测盲区复盘（重要教训）
 
-## 三、O-3 关键工程突破与实机证据链
+此前 `wave-outer-o3-v35` 之所以误判通过，是因为自动化脚本存在 3 处严重验收盲区：
+1. **未测“解锁后停留桌面”**：脚本在 `03-outer-homescreen.png` 上滑解锁后仅等 `2 s` 就立刻通过 `/api/open` 强拉 `Preferences`，完全漏测了真实用户在桌面停留 15–30 s 时会被反复踢回锁屏（`O3-FAIL-03`）。
+2. **未测“物理合盖唤醒与电源键时序”**：脚本仅走 `debugd` 软件注入 `/api/input?op=fold`，未能触发真实合盖深睡唤醒路径 `zizhan_outer_wake_to_clock()`，从而漏测老时钟闪现（`O3-FAIL-02`）。
+3. **把实已复现的 `O3-FAIL-04` 误判为“进深睡”**：在 `wave-outer-o3-v35` 中，展开后的 `07-inner-restored.png` 实际就是 19 KB 主区域全黑（仅状态栏与白条），紧接着 `fetch_klog()` 即报 `TimeoutError` 且 `:8089` 彻底失联——这与用户在场复现的 **`O3-FAIL-04` 完全一致**，绝非正常深睡！
 
-1. **核心内核改动（默认 `zizhan_outer_native=0` 零影响）**：
-   - `MiniIOMobileFramebuffer`：在 `zizhan_outer_native=3` 合盖/展开时动态改写单个 `TimingElement`（`1080×2520` ↔ `2160×1916`），通过 `MiniIOSurfaceDrop` 安全释放旧尺寸缓冲并仅向 `backboardd` 发送软重载信号，内核与 `Ath12kWifi` / 蓝牙 / SLPI / UFS 保持连续在线。
-   - `ZizhanOuterProbe.h`（`v35` 终验版修复 4 处实机边界缺陷）：
-     1. **`PointerLeave` (`0x33`) 抬手坐标保真**：FTS 外屏抬手事件硬件坐标为 `(0, 0)`；改用 `tracker.last_x[d.finger], tracker.last_y[d.finger]` 投递抬手，彻底根治外屏点击/上滑在抬手瞬间瞬移左上角被 UIKit 取消的问题。
-     2. **合盖熄屏按电源键直唤 O-3 桌面**：`o3_mode == true` 且 `cur_view == 0` 时调用 `switch_to_desktop()` 而非传统 Cover Clock（`active_view=1`）。
-     3. **宽限期息屏态电源键不误关外屏**：`cur_view != 0 && display_power == 0` 时改为向 `backboardd` 投递按键唤醒并刷新 `desktop_enter_ms`，不再误入 `blank_cover("power-key-off")`。
-     4. **Respring 宽限窗口**：O-3 模式下 `off_grace_ms` 由 `15 s` 放宽至 `35 s`，防止 `SpringBoard` 冷重载期间提前息屏。
-2. **三轮实机演进与终验结果**：
-   - `wave-outer-o3-v33` / `wave-combo-du14-o3-v34`（`30/30` 零拔插）：实证 `1.84–3.05 s` 软重载不断网、600 帧原生 `1080×2520` GPU 帧、`SBFLockScreenDateView frame=0.0/0.0/540.0/1260.0`、`Preferences[408]` 启动与 `17.85 min` 深睡零故障。
-   - **`wave-outer-o3-v35`（`32/32` 零拔插，`out/outer-o3-v35-silent`，100% 静音）视觉与触控全闭环 PASS**：
-     - `01-inner-pre-fold.png`：合盖前 `2160×1916` 宽屏内屏桌面正常；
-     - `02-outer-lockscreen.png`：**满屏 `1080×2520` 原生竖屏锁屏**（日期/大号时间/右上角 Wi-Fi 与 100% 电量/底部 Home Indicator，0 黑边）；
-     - `03-outer-homescreen.png`：**1:1 外屏物理触控上滑解锁直达原生竖屏桌面**（顶部状态栏、4 列应用图标、底部 Dock 完整渲染）；
-     - `04-outer-settings.png`：**原生 `Compact` 单栏竖屏「设置」界面**（搜索框、Apple 账户、无线/通用/显示/相机/通知全单栏清晰排布）；
-     - `05-outer-settings-tapped.png`：**1:1 外屏物理触控精准点击 `(540, 1100)` 进入「Wi-Fi」子页**（`< 设置` 返回按钮、Wi-Fi 图标、网络列表开关均正常渲染，实证零坐标漂移）；
-     - `07-inner-restored.png`：展开 `fold=open` 后自动切回 `2160×1916` 宽屏内屏比例（状态栏与底部 Home Indicator 正常）。
-   - *已知客观边界（诚实记录）*：iPadOS 桌面宽屏 2×4 大尺寸 Widget 在 540 pt 窄宽下存在与邻近图标的轻微排版重叠（iPadOS 原生 SpringBoard 网格布局策略，不影响单栏 App、锁屏与设置页体验）；合盖/展开需等待 `~2–12 s` 完成 `backboardd`/`SpringBoard` 软重载，因此更适合作为 **opt-in 进阶体验模式** 与零延迟传统外屏模式并存。
+## 二、4 项缺陷的纯离线静态代码根因审计
 
-## 四、默认策略与启用方式
+对 `drivers/ArmDTPlatform/ZizhanOuterProbe.h`、`drivers/ArmDTPlatform/ZizhanHallProbe.h`、`drivers/ArmDTPlatform/ZizhanDisplayPowerService.h`、`drivers/PongAdreno/PongAdrenoScanout.cpp` 与 `patches/xnu-ipados18/0059-zizhan-outer-native-modes.patch` 逐行静态审计结果如下：
 
-- **默认基线不变（`zizhan_outer_native=0`）**：零附加参数启动保持用户已签收的零延迟传统外屏模式（无任何回归风险）。
-- **一键启用 O-3 原生外屏**：在打包或启动参数中加入 `zizhan_outer_native=3 zizhan_outer_direct=1`；如需切回传统模式只需去掉参数或显式传 `zizhan_outer_native=0`。
-- **离线在场体验包（仅供本人在场手动引导，严禁无人值守使用）**：已提供基于 `gpu-v35` 打包且显式 `pong_autoreset=0` 的默认在场包 `out/next-fix-1212-v35-attended` 与 O-3 原生外屏体验包 `out/next-fix-1212-v35-outer-o3-attended`。
+1. **`O3-FAIL-01`（合盖/展开必转圈重启 `SpringBoard`）**：
+   - **代码位置**：`patches/xnu-ipados18/0059-zizhan-outer-native-modes.patch` `L479`、`L563–577`（`pong_mfb_set_outer_mode()` 调用 `zizhan_o3_signal_backboardd()` 向 `backboardd` 发送 `SIGTERM`）。
+   - **根因**：iPadOS 18 `22H374` 闭源 `backboardd`/`CARenderServer` 在启动时静态锁定单块主 `IOMobileFramebuffer` 的分辨率，O-3 通过强杀 `backboardd` 逼迫 `launchd` 重拉 `backboardd`，连带触发 `SpringBoard` 与所有前台应用进程冷重启。**这是 O-3 路线的架构固有硬伤，单靠周边修补无法消除。**
+
+2. **`O3-FAIL-02`（合盖按电源键先闪旧版时钟再显锁屏）**：
+   - **代码位置 A**：`drivers/ArmDTPlatform/ZizhanOuterProbe.h` `L1343–1361`（`zizhan_outer_wake_to_clock()`）。合盖休眠后由物理电源键唤醒时，`ZizhanSleep` 无条件回调 `zizhan_outer_wake_to_clock()`，该函数**未判断 `pong_mfb_outer_native_enabled() == 3u`**，直接将 `active_view` 置为 `1u`（旧时钟视图）并调用 `fold::draw_after_power(true, "sleep-wake-clock")` 往外屏缓冲 `0xb8fc9900` 画出旧版时钟；随后 `native_outer_present()` 才覆盖出新锁屏，造成肉眼先闪老时钟。
+   - **代码位置 B**：`ZizhanOuterProbe.h` `L1061–1065`（开机展开态 `draw(false)`）、`L1424`（`fold-open` 关屏前 `draw(false)`）均向 `0xb8fc9900` 遗留旧封面/时钟像素，而 `switch_to_desktop()` `L988` 先亮外屏再于 `L990` 才重启 `backboardd`，重启首帧到来前外屏直接扫描出残留老时钟。
+
+3. **`O3-FAIL-03`（外屏解锁后反复弹回锁屏无法停留桌面）**：
+   - **代码位置 A（直接锁屏真凶）**：`ZizhanOuterProbe.h` `L1132–1137`（`stray_inner_on_ticks >= 50` 约 `2.0 s` 触发 `ensure_inner_asleep_while_folded()`，该函数在 `L932–936` 向 `SpringBoard` 注入一对 `pong_touch_post(4u/5u)` 物理电源键事件强制锁屏！）。当 `zizhan_outer_wake_to_clock()`（`L1359`）或任一路径将 `active_view` 置为 `1u`（非 desktop view）而 `zizhan_display_power_state() == 1` 时，每 ~2 秒就被 `ensure_inner_asleep_while_folded()` 强按一次电源键踢回锁屏！
+   - **代码位置 B（电源键状态竞态）**：`ZizhanOuterProbe.h` `L994–999` 与 `L1094–1099` 在 `disp == 0` 判定下主动注入 `pong_touch_post(4u/5u)` 电源键；而 `SIGTERM backboardd` 期间 `zizhan_display_power_state()` 与用户态真实锁屏状态短暂错步，极易在刚解锁时多注入一对电源键把刚解锁的桌面直接锁回。
+   - **代码位置 C（窄宽 Widget 布局压力）**：宽屏 2×4 大尺寸 Widget 在 `540 pt` 窄宽下严重重叠，也增加了 `SpringBoard` 异常重启回锁屏的风险。
+
+4. **`O3-FAIL-04`（切回内屏后黑屏无响应且 `:8089` 超时失联）**：
+   - **代码位置 A（展开下电触发 `ZizhanSleep` 4 秒自动深睡锁死）**：展开时 `ZizhanHallProbe.h` `L207` 先调 `zizhan_outer_fold_show(0)` → `pong_mfb_set_outer_mode(INNER)` → **`SIGTERM backboardd` + `fDefaultSurface = NULL`**；`backboardd` 退出瞬间向 `IOMobileFramebuffer` 下电（或新 `backboardd` 启动前尚未 `RequestPowerChange(1)`），使 `zizhan_display_power_state()` 变为 `0`。此时 `ZizhanHallProbe.h` `L216–227` 在更早瞬间读到 `disp_after == 1` 而未补发唤醒键，4 秒后 `ZizhanSleep` 空闲深睡即把整机拉入深睡（关闭 Wi-Fi 导致 `:8089` 彻底失联，内屏停在黑屏无唤醒源）。
+   - **代码位置 B（`coverRedirect` / `cover_mute` 展开逆序与旧缓冲回放）**：`ZizhanHallProbe.h` `L207 → L211 → L214` 先杀 `backboardd` 释放 `fDefaultSurface`，随后 `L214` 才调 `pong_scanout_set_cover_redirect(0)`，后者在 `PongAdrenoScanout.cpp` `L1621` 立刻 `dbFlip(dbShown)` 翻转旧的 `dbShown` 缓冲，存在尺寸/生命周期竞态与内屏 `cover_mute`/触控恢复时序撕裂风险。
+
+## 三、O-2（不杀 `backboardd` 第二副屏）vs O-3 修复 vs 默认基线 客观对比
+
+| 维度 | 继续修补 O-3（单 FB 杀 `backboardd`） | 探索 O-2（第二原生 `IOMobileFramebuffer` 副屏，不杀 `backboardd`） | 保持/微调已签收默认模式（`zizhan_outer_native=0`） |
+| --- | --- | --- | --- |
+| **合盖/展开是否重启 `SpringBoard`** | **必重启（`O3-FAIL-01` 架构硬伤无法根除）** | **不重启（0 转圈，双 FB 并存）** | **不重启（0 s 瞬时切换）** |
+| **现有缺陷修复难度** | `O3-FAIL-02/03/04` 属明确代码 bug 可逐一修掉，但修完仍因 `O3-FAIL-01` 体验不达标 | 天然避开 `O3-FAIL-01/04`；核心未知在闭源框架能否把锁屏/主交互焦点迁至外接副屏 `dispext0` 及 HID `displayUUID` 触控绑定 | 无架构风险；已由用户在场签收，仅外屏为缩放视图而非原生单栏 |
+| **建议投入策略** | **不建议继续为主力体验投入重工**（仅作阶段复盘留档或停放） | **值得做 1 轮严格有界（≤3 假设 / 90 分钟）最小探针**：先验证内核注册第 2 个 `IOMobileFramebuffer`（`dispext0` `1080×2520`）能否在不杀 `backboardd` 下被 `CADisplay` 枚举并输出画面；若闭源框架硬墙锁死主交互焦点则立刻停放 | **始终作为 `main` 唯一默认基线**，绝不被实验外屏模式破坏 |
+
+## 四、当前处置与后续待决策点
+
+1. 已撤回 `DU-813`/`DU-814`/`DU-815` 的 `DONE` 状态（恢复为 `IN_PROGRESS` 并标明 `ATTENDED_FAIL`），将 `DU-812`（O-2）恢复为 `TODO`；PR #6 已转为 Draft 暂停合并。
+2. 当前严格保持纯主机待命、零触碰手机，待人工验收结束并由用户/监工拍板后续方向（直接停放 O-3 转做 O-2 有界探针，或继续以默认外屏基线为主力并聚焦其余日用项）后再恢复实机推进。

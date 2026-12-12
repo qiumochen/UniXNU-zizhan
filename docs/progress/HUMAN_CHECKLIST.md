@@ -1,14 +1,14 @@
 # 待人工验证清单
 
-## 2026-12-12 晚（最新无定时在场交付包：`next-fix-1212-v35-attended` 与可选 O-3 原生外屏体验包 `next-fix-1212-v35-outer-o3-attended`，已收官方向一 M4 + 方向二外屏 `1080×2520` 原生化）
+## 2026-12-12 晚（最新无定时默认在场包：`next-fix-1212-v35-attended`；⚠️ `next-fix-1212-v35-outer-o3-attended` 经 23:15 人工实测判定 `FAIL` 不可用）
 
-- **最新核验增量（均已通过 `32/32` 零拔插静音实机与 4/4 CI 门禁）**：
+- **最新核验状态**：
   - [x] **方向一（M4 引导菜单）全量预演就绪**：路线 2 倒置 `BootShim` 实机纯内存验证 **0 ms 默认直通 Android（`21.54 s`）**；路线 1 `recovery_b` `1.82 MiB` v4 壳体 + `ZizhanMenu.efi` + `zizhan-esp-stage.py` + `reboot-to-ipados.sh` 全套备齐，严格零物理分区写入，见 [M4 交付就绪文档](2026-12-12-dualboot-m4-ready.md)。
-  - [x] **方向二（外屏 `1080×2520` 原生化）O-3 视觉与 1:1 触控全闭环 PASS（`zizhan_outer_native=0` 默认关闭零破坏）**：`wave-outer-o3-v35` 全套 7 组截屏目视验真满屏 `1080×2520` 原生锁屏、1:1 外屏物理触控上滑解锁桌面、原生 `Compact` 单栏「设置」、点击精准进入「Wi-Fi」子页与展开复原 `2160×1916` 内屏，详见 [方向二终局对比报告](2026-12-12-native-outer-display-verdict.md)。
+  - [ ] **方向二（外屏 `1080×2520` 原生化 O-3，`zizhan_outer_native=3`）— 23:15 CST 人工实测 `FAIL`（不可用，默认 `zizhan_outer_native=0` 零受影响）**：现场活捉 `O3-FAIL-01`（合盖/切内屏必转圈重启 `SpringBoard`）、`O3-FAIL-02`（按电源键先闪老时钟）、`O3-FAIL-03`（解锁反复弹回锁屏无法停留桌面）、`O3-FAIL-04`（切回内屏后黑屏无响应且 `:8089` 失联），详见 [方向二复盘与 O-2 对比报告](2026-12-12-native-outer-display-verdict.md)。
   - [x] **Phase 49 高光白点去偏色 / `Maps` 0 崩溃 / `FULLSMOKE 9/9` / DHCP 防抢睡**全部合入 `gpu-v35`（`5207f983f6cc02cc…`）+ `fix-phase49-v73-64g`。
-- **最新两份离线无定时在场镜像（显式 `pong_autoreset=0`，`preflight-cycle rc=2` 强制拒绝无人引导，仅限本人在场手动使用）**：
-  1. **主力默认基线版（`zizhan_outer_native=0` 零延迟传统外屏）**：`$ZIZHAN_SRC/out/next-fix-1212-v35-attended/pong-xnu-initial.img`（`3dc873fb3ab09b31…`，ADT `642,236 B`，`cmdline=960 B`）
-  2. **O-3 原生 `1080×2520` 外屏体验版（`zizhan_outer_native=3 zizhan_outer_direct=1`）**：`$ZIZHAN_SRC/out/next-fix-1212-v35-outer-o3-attended/pong-xnu-initial.img`（`04e3ee78901ee084…`，ADT `642,280 B`，`cmdline=960 B`）
+- **最新离线无定时在场镜像（显式 `pong_autoreset=0`，`preflight-cycle rc=2` 强制拒绝无人引导，仅限本人在场手动使用）**：
+  1. **主力默认基线版（`zizhan_outer_native=0` 零延迟传统外屏，可用）**：`$ZIZHAN_SRC/out/next-fix-1212-v35-attended/pong-xnu-initial.img`（`3dc873fb3ab09b31…`，ADT `642,236 B`，`cmdline=960 B`）
+  2. **⚠️ O-3 实验样本（`ATTENDED FAIL — 不可用，仅留复现`）**：`$ZIZHAN_SRC/out/next-fix-1212-v35-outer-o3-attended/pong-xnu-initial.img`（`04e3ee78901ee084…`，不推荐使用）
   ```bash
   ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \
     bash "$ZIZHAN_SRC/cycle.sh" \

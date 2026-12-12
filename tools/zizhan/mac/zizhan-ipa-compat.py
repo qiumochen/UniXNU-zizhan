@@ -521,6 +521,8 @@ def summarize_preflight_batch(items: Sequence[dict[str, Any]]) -> dict[str, Any]
     by_bid: dict[str, list[dict[str, Any]]] = {}
     sdk_dist: dict[str, int] = {}
     min_os_dist: dict[str, int] = {}
+    warn_counts: dict[str, int] = {}
+    reject_counts: dict[str, int] = {}
     for it in items:
         bid = str(it.get("bundle_id") or "").strip()
         if bid:
@@ -529,6 +531,13 @@ def summarize_preflight_batch(items: Sequence[dict[str, Any]]) -> dict[str, Any]
         sdk_dist[sdk_key] = sdk_dist.get(sdk_key, 0) + 1
         min_key = str(it.get("min_os") or "unknown")
         min_os_dist[min_key] = min_os_dist.get(min_key, 0) + 1
+        for w in it.get("warnings") or []:
+            w_tag = str(w).split(":", 1)[0]
+            warn_counts[w_tag] = warn_counts.get(w_tag, 0) + 1
+        rej = str(it.get("reject_reason") or "").strip()
+        if rej:
+            r_tag = rej.split(":", 1)[0]
+            reject_counts[r_tag] = reject_counts.get(r_tag, 0) + 1
 
     duplicates: list[dict[str, Any]] = []
     for bid in sorted(by_bid):
@@ -544,11 +553,21 @@ def summarize_preflight_batch(items: Sequence[dict[str, Any]]) -> dict[str, Any]
                     "version_conflict": len(versions) > 1,
                 }
             )
+    top_warnings = [
+        {"code": k, "count": v}
+        for k, v in sorted(warn_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+    top_reject_reasons = [
+        {"code": k, "count": v}
+        for k, v in sorted(reject_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
     return {
         "unique_bundle_ids": len(by_bid),
         "duplicate_bundle_ids": duplicates,
         "sdk_distribution": dict(sorted(sdk_dist.items())),
         "min_os_distribution": dict(sorted(min_os_dist.items())),
+        "top_warnings": top_warnings,
+        "top_reject_reasons": top_reject_reasons,
     }
 
 
@@ -1806,6 +1825,8 @@ def main(argv: list[str] | None = None) -> int:
             "duplicate_bundle_ids": batch_summary["duplicate_bundle_ids"],
             "sdk_distribution": batch_summary["sdk_distribution"],
             "min_os_distribution": batch_summary["min_os_distribution"],
+            "top_warnings": batch_summary["top_warnings"],
+            "top_reject_reasons": batch_summary["top_reject_reasons"],
             "items": items,
         }
         if out_p is not None:

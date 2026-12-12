@@ -198,6 +198,40 @@ class ApnsProtoTests(unittest.TestCase):
         self.assertEqual(len(sm.notifications), 1)
         self.assertEqual(sm.notifications[0]["payload_bytes"], 10)
 
+    def test_du753_100frame_chunked_burst_and_unicode_payload(self) -> None:
+        """DU-753: 100-frame mixed Courier burst sliced in 1..7B chunks decodes cleanly with zero drift."""
+        frames: list[bytes] = []
+        expected_cmds: list[int] = []
+        for i in range(100):
+            if i % 3 == 0:
+                payload = json.dumps({"aps": {"alert": f"测试推送#{i}🎉"}}, ensure_ascii=False).encode("utf-8")
+                frames.append(
+                    mod.encode_frame(
+                        mod.CMD_NOTIFICATION,
+                        [(1, mod.topic_hash("com.zizhan.compatsuite")), (3, payload), (4, struct.pack("!I", i))],
+                    )
+                )
+                expected_cmds.append(mod.CMD_NOTIFICATION)
+            elif i % 3 == 1:
+                frames.append(mod.build_keepalive_ack_frame())
+                expected_cmds.append(mod.CMD_KEEP_ALIVE_ACK)
+            else:
+                frames.append(mod.build_set_state_frame(1, interval_s=60 + i))
+                expected_cmds.append(mod.CMD_SET_STATE)
+        blob = b"".join(frames)
+        dec = mod.CourierStreamDecoder(max_buffer_bytes=len(blob) + 1024)
+        got_cmds: list[int] = []
+        pos = 0
+        step_idx = 0
+        while pos < len(blob):
+            step = (step_idx % 7) + 1
+            for cmd, _items in dec.feed(blob[pos : pos + step]):
+                got_cmds.append(cmd)
+            pos += step
+            step_idx += 1
+        self.assertEqual(got_cmds, expected_cmds)
+        self.assertEqual(dec.buffered_bytes, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

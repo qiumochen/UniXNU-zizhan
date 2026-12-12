@@ -128,6 +128,7 @@ class NotifyRelayTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     opener.open(bad_req, timeout=5.0)
                 self.assertEqual(ctx.exception.code, 401)
+                ctx.exception.close()
 
                 good_req = urllib.request.Request(
                     f"http://127.0.0.1:{relay_port}/notify",
@@ -203,6 +204,61 @@ class NotifyRelayTests(unittest.TestCase):
         # Also test exact DU-660 live payload fits well inside 223 B
         live_url = mod.build_notify_url("Zizhan推送验证", "E3静音中文横幅直达测试", notif_id="du660-live-01")
         self.assertLessEqual(len(live_url), mod.MAX_DEBUGD_TARGET_BYTES)
+
+    def test_du753_concurrent_dedupe_and_downstream_unreachable_502(self) -> None:
+        """DU-753: 8-thread concurrent dedupe safety + unreachable device returns clean 502 without crashing relay."""
+        token = "du753-concurrency-token-123456"
+        # Pick an ephemeral unused port by binding then closing
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            dead_port = s.getsockname()[1]
+
+        relay = mod.make_relay_server(
+            "127.0.0.1",
+            0,
+            relay_token=token,
+            device_host="127.0.0.1",
+            device_port=dead_port,
+            device_token=token,
+            dedupe_s=30.0,
+        )
+        relay_port = relay.server_address[1]
+        th = threading.Thread(target=relay.serve_forever, daemon=True)
+        th.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            # 1. Downstream closed -> relay returns HTTP 502 cleanly and stays alive
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{relay_port}/notify",
+                data=json.dumps({"title": "断连测试", "body": "下游关闭🚀\x00\x1b", "id": "dead-1"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(req, timeout=5.0)
+            self.assertIn(ctx.exception.code, (502, 503, 504))
+            ctx.exception.close()
+
+            # 2. Thread-safety of NotificationDeduplicator under 8 concurrent threads
+            dedupe = mod.NotificationDeduplicator(window_s=60.0, max_entries=64)
+            results: list[bool] = []
+            lock = threading.Lock()
+
+            def worker() -> None:
+                ok = dedupe.allow("same-id-du753", now=500.0)
+                with lock:
+                    results.append(ok)
+
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertEqual(sum(1 for x in results if x), 1)
+        finally:
+            relay.shutdown()
+            relay.server_close()
 
 
 if __name__ == "__main__":

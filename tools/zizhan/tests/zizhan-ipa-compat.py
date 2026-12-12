@@ -951,7 +951,8 @@ class IpaCompatHostTests(unittest.TestCase):
             ])
             # preflight exits 1 when at least one IPA is REJECTED_STATIC (sim_only.ipa)
             self.assertEqual(r.returncode, 1, r.stderr)
-            by_name = {it["ipa_name"]: it for it in json.loads(out_json.read_text(encoding="utf-8"))["items"]}
+            doc_du562 = json.loads(out_json.read_text(encoding="utf-8"))
+            by_name = {it["ipa_name"]: it for it in doc_du562["items"]}
             sim = by_name["sim_only.ipa"]
             self.assertEqual(sim["static_status"], "REJECTED")
             self.assertEqual(sim["verdict_code"], "FAIL_ARCH_OR_MIN_OS")
@@ -960,6 +961,9 @@ class IpaCompatHostTests(unittest.TestCase):
             nov = by_name["no_bver.ipa"]
             self.assertEqual(nov["static_status"], "READY_FOR_DEVICE")
             self.assertIn("WARN_MISSING_BUNDLE_VERSION", nov["warnings"])
+            # DU-756: batch top_warnings and top_reject_reasons aggregation
+            self.assertTrue(any(x["code"] == "WARN_MISSING_BUNDLE_VERSION" and x["count"] == 1 for x in doc_du562["top_warnings"]))
+            self.assertTrue(any(x["code"] == "NON_IOS_PLATFORM" and x["count"] == 1 for x in doc_du562["top_reject_reasons"]))
 
 
 if __name__ == "__main__":

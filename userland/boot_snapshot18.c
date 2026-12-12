@@ -88,6 +88,9 @@ static void *worker(void *unused)
 
 void pong_boot_snapshot_start(const char *name)
 {
+    if (!name) {
+        return;
+    }
     if(strcmp(name,"SpringBoard") && strcmp(name,"backboardd") && strcmp(name,"lsd") &&
        strcmp(name,"containermanagerd") && strcmp(name,"containermanagerd_system") &&
        strcmp(name,"runningboardd") && strcmp(name,"PosterBoard"))return;

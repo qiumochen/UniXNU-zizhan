@@ -4,6 +4,7 @@
  */
 #include "mini.h"
 #include "zizhan-tz-wake18.h"
+#include "zizhan-inject18.h"
 #ifndef PONG_NATIVE_APFS18
 #error This init belongs to the native Darwin24 APFS recipe
 #endif
@@ -452,8 +453,29 @@ configure_ui_library(void)
     if (stat(path,&st)!=0 || (st.st_mode&S_IFMT)!=S_IFREG || st.st_uid!=0) {
         puts("Pong init: UI compatibility library absent; SKIP");return;
     }
+    /* zizhan_webkit_gpu_inject=0 drops com.apple.WebKit.GPU from the list (zizhan-inject18.h), a
+     * one-boot-argument fallback should its sandbox refuse the library. Read the same way as the
+     * library's boot_option(): kern.zizhan_bootargs (patch 0035, includes /chosen zizhan-boot-args)
+     * first, then kern.bootargs. */
+    char args[4096] = {0}, list[ZIZHAN_EXEC_INJECT_MAX];
+    size_t len = sizeof(args) - 1;
+    if (sysctlbyname("kern.zizhan_bootargs", args, &len, NULL, 0) != 0) {
+        len = sizeof(args) - 1;
+        if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+            args[0] = 0;
+        }
+    }
+    args[sizeof(args) - 1] = 0;
+    const char *conf = list;
+    int dropped = zizhan_inject_filter(args, base, list, sizeof(list));
+    if (dropped < 0) {
+        conf = base;
+        puts("Pong init: injection list filter overflow; using the built-in list");
+    } else if (dropped > 0) {
+        puts("Pong init: zizhan_webkit_gpu_inject=0; " ZIZHAN_WEBKIT_GPU_PROCESS " not injected");
+    }
     /* Only the matching 22H374 runtime adapter is injected. */
-    int result=sysctlbyname("kern.exec_inject",NULL,NULL,(void *)base,strlen(base)+1);
+    int result=sysctlbyname("kern.exec_inject",NULL,NULL,(void *)conf,strlen(conf)+1);
     printf("Pong init: UI library configuration result=%d errno=%d\n",result,result?errno:0);
 }
 

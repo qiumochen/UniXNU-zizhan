@@ -18,6 +18,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include "touch.h"
+#include "zizhan-cb-cm-guard18.h"
 #include "zizhan-oslog18.h"
 #include "zizhan-cllocation18.h"
 #define say(...) fprintf(stderr,__VA_ARGS__)
@@ -56,8 +57,15 @@ static void (*IOHIDEventSetIntegerValue)(IOHIDEventRef event, uint32_t field, CF
 /* zizhan SENS-03/04: x, y, z in g; ambient light in lux */
 static IOHIDEventRef (*IOHIDEventCreateAccelerometerEvent)(CFAllocatorRef allocator, uint64_t time, double x, double y, double z,
     uint32_t options);
+static IOHIDEventRef (*IOHIDEventCreateGyroEvent)(CFAllocatorRef allocator, uint64_t time, double x, double y, double z,
+    uint32_t options);
+static IOHIDEventRef (*IOHIDEventCreateCompassEvent)(CFAllocatorRef allocator, uint64_t time, double x, double y, double z,
+    uint32_t options);
+static IOHIDEventRef (*IOHIDEventCreateCompassEventWithType)(CFAllocatorRef allocator, uint64_t time, double x, double y, double z,
+    uint32_t type, uint32_t subType, uint32_t options);
 static IOHIDEventRef (*IOHIDEventCreateAmbientLightSensorEvent)(CFAllocatorRef allocator, uint64_t time, uint32_t value,
     uint32_t options);
+#include "zizhan-hid-gyro-mag.h"
 /* an orientation event of the "CoreMotion usage" kind: usage says how the device is held */
 static IOHIDEventRef (*IOHIDEventCreateDeviceOrientationEventWithUsage)(CFAllocatorRef allocator, uint64_t time, uint32_t usage,
     uint32_t options);
@@ -253,7 +261,7 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 		if (service == NULL) {
             sleep(1);continue;
 		}
-		for (int tenths = 0; tenths < 20 && !__atomic_load_n(&made->opened,__ATOMIC_ACQUIRE); tenths++) {
+		for (int tenths = 0; tenths < ZIZHAN_TOUCH_OPEN_TENTHS && !__atomic_load_n(&made->opened,__ATOMIC_ACQUIRE); tenths++) {
 			usleep(100000);
 		}
 		if (__atomic_load_n(&made->opened,__ATOMIC_ACQUIRE)) {
@@ -276,12 +284,26 @@ send_touch(IOHIDServiceClientRef screen, const struct pong_touch *t)
 	bool any = false;
 	unsigned f = t->finger;
 
-	if (f >= MAX_FINGERS || (t->type != PONG_TOUCH_DOWN && !fingers[f].touching)) {
+	if (f >= MAX_FINGERS ||
+	    (t->type != PONG_TOUCH_DOWN && t->type != PONG_TOUCH_MOVE && t->type != PONG_TOUCH_UP) ||
+	    (t->type != PONG_TOUCH_DOWN && !fingers[f].touching)) {
 		return;
 	}
 	fingers[f].touching = t->type != PONG_TOUCH_UP;
-	fingers[f].x = t->x / 65535.0;
-	fingers[f].y = t->y / 65535.0;
+	double nx = (double)t->x / 65535.0;
+	double ny = (double)t->y / 65535.0;
+	if (nx < 0.0) {
+		nx = 0.0;
+	} else if (nx > 1.0) {
+		nx = 1.0;
+	}
+	if (ny < 0.0) {
+		ny = 0.0;
+	} else if (ny > 1.0) {
+		ny = 1.0;
+	}
+	fingers[f].x = nx;
+	fingers[f].y = ny;
 	if (t->type == PONG_TOUCH_DOWN) {
 		fingers[f].edge = fingers[f].x < EDGE_SIDE || fingers[f].x > 1 - EDGE_SIDE || fingers[f].y < EDGE_TOP ||
 		    fingers[f].y > 1 - EDGE_BOTTOM;
@@ -531,11 +553,11 @@ sensors_thread(void *unused)
     char args[2048]={0};size_t bytes=sizeof(args)-1;
     if (sysctlbyname("kern.zizhan_bootargs",args,&bytes,NULL,0) && ((bytes=sizeof(args)-1),sysctlbyname("kern.bootargs",args,&bytes,NULL,0))) return NULL;
     args[sizeof(args)-1]=0;
-    /* only with the sensor DSP kept running (boot-arg zizhan_slpi=4) or GNSS active (zizhan_gnss=1|2) */
-    const char *mode=strstr(args,"zizhan_slpi=4");
-    const char *gnss=strstr(args,"zizhan_gnss=1");
-    if (!gnss) gnss=strstr(args,"zizhan_gnss=2");
-    if ((!mode || (mode!=args && mode[-1]!=' ')) && (!gnss || (gnss!=args && gnss[-1]!=' '))) return NULL;
+    /* Default ON with daily SLPI mode 4 (disabled via zizhan_slpi=0 / non-4 / pong_adsp=1 / zizhan_daily=0),
+     * or enabled explicitly by zizhan_slpi=4 / zizhan_gnss=1|2. */
+    if (!zizhan_hid_slpi_enabled(args)) {
+        return NULL;
+    }
     /*
      * Both services are made at once, the orientation device first, long before the first sample (the DSP lists its sensors
      * about a minute after the desktop). CoreMotion on the iPad7,12 identity does not compute the orientation from the
@@ -544,26 +566,46 @@ sensors_thread(void *unused)
      * accelerometer appeared first and late, after display off/on had left a configuration to send, the notifier sent it
      * through its still missing orientation device and backboardd and SpringBoard died in CoreMotion (sens-9).
      */
-    IOHIDEventSystemClientRef client=NULL;IOHIDServiceClientRef accel=NULL,held=NULL,als=NULL;
+    const int want_gyro_mag=zizhan_hid_gyro_mag_enabled(args);
+    const int want_compass_typed=zizhan_hid_compass_typed_enabled(args);
+    IOHIDEventSystemClientRef client=NULL;IOHIDServiceClientRef accel=NULL,held=NULL,als=NULL,gyro=NULL,compass=NULL;
     const int types[]={HID_CLIENT_SIMPLE,HID_CLIENT_RATE_CONTROLLED};
     for (unsigned i=0;i<2 && !accel;i++) {
         client=IOHIDEventSystemClientCreateWithType(NULL,types[i],NULL);
-        if (!client) continue;
+        if (!client) { continue; }
         IOHIDEventSystemClientScheduleWithDispatchQueue(client,dispatch_queue_create("zizhan.sensors.hid",NULL));
-        if (IOHIDEventCreateDeviceOrientationEventWithUsage && IOHIDEventCreateVendorDefinedEvent && !held)
+        if (IOHIDEventCreateDeviceOrientationEventWithUsage && IOHIDEventCreateVendorDefinedEvent && !held) {
             held=make_service(client,"Zizhan device orientation",HID_PAGE_SENSOR,HID_USAGE_DEVICE_ORIENTATION,false);
-        if (IOHIDEventCreateAmbientLightSensorEvent && !als)
+        }
+        if (IOHIDEventCreateAmbientLightSensorEvent && !als) {
             als=make_service(client,"Zizhan ambient light",HID_PAGE_APPLE_VENDOR,HID_USAGE_AMBIENT_LIGHT,false);
+        }
+        if (want_gyro_mag && IOHIDEventCreateGyroEvent && !gyro) {
+            gyro=make_service(client,"Zizhan gyroscope",HID_PAGE_APPLE_VENDOR,ZIZHAN_HID_USAGE_GYRO,false);
+        }
+        if (want_gyro_mag && (IOHIDEventCreateCompassEvent || IOHIDEventCreateCompassEventWithType) && !compass) {
+            compass=make_service(client,"Zizhan compass",HID_PAGE_APPLE_VENDOR,ZIZHAN_HID_USAGE_COMPASS,false);
+        }
         accel=make_service(client,"Zizhan accelerometer",HID_PAGE_APPLE_VENDOR,HID_USAGE_ACCELEROMETER,false);
         if (!accel) {
+            if (compass) {IOHIDVirtualServiceClientRemove(compass);CFRelease(compass);compass=NULL;}
+            if (gyro) {IOHIDVirtualServiceClientRemove(gyro);CFRelease(gyro);gyro=NULL;}
             if (als) {IOHIDVirtualServiceClientRemove(als);CFRelease(als);als=NULL;}
             if (held) {IOHIDVirtualServiceClientRemove(held);CFRelease(held);held=NULL;}
             CFRelease(client);
         }
     }
     if (!accel) {say("Zizhan sensors HID: server did not open the accelerometer; SKIP\n");return NULL;}
-    say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s\n",
-        held?"opened":"unavailable",als?"opened":"unavailable");
+    if (want_gyro_mag) {
+        const int use_typed_compass = want_compass_typed && (IOHIDEventCreateCompassEventWithType != NULL);
+        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s, gyro %s, compass %s (%s)\n",
+            held?"opened":"unavailable",als?"opened":"unavailable",
+            gyro?"opened":"unavailable",compass?"opened":"unavailable",
+            use_typed_compass?"typed2,1":"legacy");
+    } else {
+        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s\n",
+            held?"opened":"unavailable",als?"opened":"unavailable");
+    }
     int device=-1;
     for (unsigned i=0;i<2400 && device<0;i++) {
         device=open("/dev/zizhan-sensors",O_RDONLY);
@@ -629,6 +671,42 @@ sensors_thread(void *unused)
             if (als_count++<8) say("Zizhan sensors HID: als #%u %.3f lux\n",als_count,(int32_t)sample.finger/1000.0);
             continue;
         }
+        if (sample.type==ZIZHAN_SENSOR_GYRO && gyro && IOHIDEventCreateGyroEvent) {
+            const double gx=zizhan_gyro_mrad_to_dps((int32_t)sample.finger);
+            const double gy=zizhan_gyro_mrad_to_dps((int32_t)sample.x);
+            const double gz=zizhan_gyro_mrad_to_dps((int32_t)sample.y);
+            IOHIDEventRef gev=IOHIDEventCreateGyroEvent(NULL,sample.time,gx,gy,gz,0);
+            if (gev) {
+                IOHIDEventSetIntegerValue(gev,FIELD_IS_BUILT_IN,1);
+                (void)IOHIDVirtualServiceClientDispatchEvent(gyro,gev);
+                CFRelease(gev);
+            }
+            if (aux_count++<16) {
+                say("Zizhan sensors HID: gyro %.2f %.2f %.2f dps\n",gx,gy,gz);
+            }
+            continue;
+        }
+        if (sample.type==ZIZHAN_SENSOR_MAG && compass && (IOHIDEventCreateCompassEvent || IOHIDEventCreateCompassEventWithType)) {
+            double mx=0.0,my=0.0,mz=0.0;
+            zizhan_gyro_mag_convert_vec3((int32_t)sample.finger,(int32_t)sample.x,(int32_t)sample.y,0,&mx,&my,&mz);
+            IOHIDEventRef mev=NULL;
+            if (want_compass_typed && IOHIDEventCreateCompassEventWithType) {
+                mev=IOHIDEventCreateCompassEventWithType(NULL,sample.time,mx,my,mz,
+                    ZIZHAN_HID_COMPASS_TYPE_CALIBRATED,ZIZHAN_HID_COMPASS_SUBTYPE_DEFAULT,0);
+            }
+            if (!mev && IOHIDEventCreateCompassEvent) {
+                mev=IOHIDEventCreateCompassEvent(NULL,sample.time,mx,my,mz,0);
+            }
+            if (mev) {
+                IOHIDEventSetIntegerValue(mev,FIELD_IS_BUILT_IN,1);
+                (void)IOHIDVirtualServiceClientDispatchEvent(compass,mev);
+                CFRelease(mev);
+            }
+            if (aux_count++<16) {
+                say("Zizhan sensors HID: compass %.2f %.2f %.2f uT\n",mx,my,mz);
+            }
+            continue;
+        }
         if (sample.type>=ZIZHAN_SENSOR_GYRO && sample.type<=ZIZHAN_SENSOR_PROXIMITY) {
             if (aux_count++<16) {
                 say("Zizhan sensors HID: aux type=%u a=%d b=%d c=%d\n",
@@ -667,6 +745,8 @@ sensors_thread(void *unused)
         }
         count++;
     }
+    if (compass) {IOHIDVirtualServiceClientRemove(compass);CFRelease(compass);}
+    if (gyro) {IOHIDVirtualServiceClientRemove(gyro);CFRelease(gyro);}
     if (als) {IOHIDVirtualServiceClientRemove(als);CFRelease(als);}
     if (held) {IOHIDVirtualServiceClientRemove(held);CFRelease(held);}
     close(device);IOHIDVirtualServiceClientRemove(accel);CFRelease(accel);CFRelease(client);
@@ -695,6 +775,10 @@ pong_touch_start(void)
     if (!pthread_create(&thread,NULL,input_thread,NULL)) pthread_detach(thread);
     if (IOHIDEventCreateKeyboardEvent && !pthread_create(&thread,NULL,buttons_thread,NULL)) pthread_detach(thread);
     IOHIDEventCreateAccelerometerEvent=(__typeof__(IOHIDEventCreateAccelerometerEvent))dlsym(RTLD_DEFAULT,"IOHIDEventCreateAccelerometerEvent");
+    IOHIDEventCreateGyroEvent=(__typeof__(IOHIDEventCreateGyroEvent))dlsym(RTLD_DEFAULT,"IOHIDEventCreateGyroEvent");
+    IOHIDEventCreateCompassEvent=(__typeof__(IOHIDEventCreateCompassEvent))dlsym(RTLD_DEFAULT,"IOHIDEventCreateCompassEvent");
+    IOHIDEventCreateCompassEventWithType=(__typeof__(IOHIDEventCreateCompassEventWithType))
+        dlsym(RTLD_DEFAULT,"IOHIDEventCreateCompassEventWithType");
     IOHIDEventCreateAmbientLightSensorEvent=(__typeof__(IOHIDEventCreateAmbientLightSensorEvent))
         dlsym(RTLD_DEFAULT,"IOHIDEventCreateAmbientLightSensorEvent");
     IOHIDEventCreateDeviceOrientationEventWithUsage=(__typeof__(IOHIDEventCreateDeviceOrientationEventWithUsage))

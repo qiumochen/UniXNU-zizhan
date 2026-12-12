@@ -91,6 +91,9 @@ def check_u02_m2v_and_frontend_portable() -> None:
     assert "BOOL schedulingDelivered,completionDelivered;" in frontend_mm
     assert "kRenderTargetsScope=static_cast<MTLBarrierScope>(1u<<2)" in frontend_mm
     assert "leaveScheduling" in frontend_mm
+    assert "- (id)architecture {" in frontend_mm
+    assert "0x1000013, 0x51" in frontend_mm
+    assert "- (uint64_t)recommendedMaxWorkingSetSize {" in frontend_mm
 
     c_src = r"""
 #include <assert.h>
@@ -501,6 +504,12 @@ int main(void) {
                                                                 slices:NSMakeRange(3, 1)];
         assert(texView != nil);
         assert(texView.parentRelativeLevel == 2 && texView.parentRelativeSlice == 3);
+
+        /* 7. DU-395: NBDevice -architecture returns a non-nil MTLArchitecture so MTLLoader
+         * / MTLAssetUpgraderD never asserts `Target device architecture is nil`. */
+        MTLArchitecture *arch = [dev architecture];
+        assert(arch != nil);
+        assert(arch.name != nil && [arch.name isEqualToString:@"applegpu_g9p"]);
     }
     return 0;
 }

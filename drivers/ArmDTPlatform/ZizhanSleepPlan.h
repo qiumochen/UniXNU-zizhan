@@ -279,4 +279,249 @@ static inline void zizhan_dsi_dcs_dbv_words(uint32_t dbv_12bit, int swapped_dbv,
     out_words[1] = 0xff000051u | (wire << 8);
 }
 
+/* Sleep-entry cancellation guard (2026-12-06 Sleep/Wake hang fix):
+ * Auto-sleep requests kIOPMSleepNow 4 s after display-off, after which IOPMrootDomain waits on user-space
+ * clients (powerd, SpringBoard, locationd) for 2..10+ s before entering ON_STATE->SLEEP_STATE. If the user
+ * presses power or wakes the display during that window, continuing into SLEEP_STATE suspends user tasks
+ * (tasks_system_suspend) over an active UI/camera/GPU session and panics after 35 s (Sleep/Wake hang).
+ * Cancel cleanly in IOPMrootDomain::askChangeDownDone() and distinguish aborted vs completed sleep in
+ * kIOMessageSystemHasPoweredOn. */
+enum zizhan_sleep_abort_reason {
+    ZizhanSleepAbortNone = 0,
+    ZizhanSleepAbortDisplayOn = 1,
+    ZizhanSleepAbortPowerKey = 2,
+    ZizhanSleepAbortWakeSignal = 3,
+    ZizhanSleepAbortCoverHold = 4,
+    ZizhanSleepAbortAudioBusy = 5,
+    ZizhanSleepAbortCamBusy = 6,
+    ZizhanSleepAbortVpuBusy = 7
+};
+
+enum zizhan_wake_action {
+    ZizhanWakeActionIgnore = 0,
+    ZizhanWakeActionAborted = 1,
+    ZizhanWakeActionWoke = 2
+};
+
+static inline const char *zizhan_sleep_abort_name(int reason)
+{
+    switch (reason) {
+    case ZizhanSleepAbortDisplayOn: return "display-on";
+    case ZizhanSleepAbortPowerKey: return "power-key";
+    case ZizhanSleepAbortWakeSignal: return "wake-signal";
+    case ZizhanSleepAbortCoverHold: return "cover-hold";
+    case ZizhanSleepAbortAudioBusy: return "audio-busy";
+    case ZizhanSleepAbortCamBusy: return "cam-busy";
+    case ZizhanSleepAbortVpuBusy: return "vpu-busy";
+    default: return "none";
+    }
+}
+
+static inline int zizhan_sleep_should_abort(int guard_enabled, int disp_state,
+                                            int power_seq_changed, int wake_signal,
+                                            int cover_hold, int audio_busy,
+                                            int cam_busy, int vpu_busy)
+{
+    if (!guard_enabled) {
+        return ZizhanSleepAbortNone;
+    }
+    if (disp_state > 0) {
+        return ZizhanSleepAbortDisplayOn;
+    }
+    if (power_seq_changed) {
+        return ZizhanSleepAbortPowerKey;
+    }
+    if (wake_signal) {
+        return ZizhanSleepAbortWakeSignal;
+    }
+    if (cover_hold) {
+        return ZizhanSleepAbortCoverHold;
+    }
+    if (audio_busy) {
+        return ZizhanSleepAbortAudioBusy;
+    }
+    if (cam_busy) {
+        return ZizhanSleepAbortCamBusy;
+    }
+    if (vpu_busy) {
+        return ZizhanSleepAbortVpuBusy;
+    }
+    return ZizhanSleepAbortNone;
+}
+
+static inline int zizhan_sleep_has_powered_on_action(uint32_t was_sleeping,
+                                                     uint32_t entries_at_will_sleep,
+                                                     uint32_t entries_now)
+{
+    if (!was_sleeping) {
+        return ZizhanWakeActionIgnore;
+    }
+    if (entries_now == entries_at_will_sleep) {
+        return ZizhanWakeActionAborted;
+    }
+    return ZizhanWakeActionWoke;
+}
+
+/* DU-155: Guard against high-frequency auto-sleep churn colliding with background camera/VPU/audio
+ * teardown (observed on DU-80 R7 after 52 back-to-back 15 s timer wakes + camera/stop -> 30 s
+ * IOPMrootDomain hang). Normal display-off sleep (no subsystem activity, wake_cooldown_s=0) stays
+ * at the exact existing autosleep_s (4 s) for <1 W deep sleep; after a subsystem busy 1 -> 0 edge,
+ * hold off auto-sleep for post_busy_settle_s extra seconds before counting autosleep_s. */
+typedef struct {
+    uint32_t off_seconds;
+    uint32_t cooldown_rem_s;
+    int prev_subsys_busy;
+} ZizhanAutosleepGuard;
+
+static inline void zizhan_autosleep_guard_on_wake(ZizhanAutosleepGuard *g, uint32_t wake_cooldown_s)
+{
+    if (!g) {
+        return;
+    }
+    g->off_seconds = 0u;
+    if (wake_cooldown_s > g->cooldown_rem_s) {
+        g->cooldown_rem_s = wake_cooldown_s;
+    }
+}
+
+static inline uint32_t zizhan_autosleep_guard_step(ZizhanAutosleepGuard *g, int display_off,
+                                                   int cover_hold, int audio_busy,
+                                                   int cam_busy, int vpu_busy,
+                                                   uint32_t post_busy_settle_s)
+{
+    if (!g) {
+        return 0u;
+    }
+    const int busy_now = (audio_busy || cam_busy || vpu_busy) ? 1 : 0;
+    if (busy_now) {
+        g->prev_subsys_busy = 1;
+        g->off_seconds = 0u;
+        return 0u;
+    }
+    if (g->prev_subsys_busy) {
+        g->prev_subsys_busy = 0;
+        if (post_busy_settle_s > g->cooldown_rem_s) {
+            g->cooldown_rem_s = post_busy_settle_s;
+        }
+    }
+    if (!display_off || cover_hold) {
+        g->off_seconds = 0u;
+        if (!display_off) {
+            g->cooldown_rem_s = 0u;
+        }
+        return 0u;
+    }
+    if (g->cooldown_rem_s > 0u) {
+        g->cooldown_rem_s--;
+        g->off_seconds = 0u;
+        return 0u;
+    }
+    g->off_seconds = zizhan_autosleep_step_idle_seconds(1, 0, 0, 0, 0, g->off_seconds);
+    return g->off_seconds;
+}
+
+/* DU-616: Deferred RPMh bus & CX/MX sleep floor state machine.
+ * During ON_STATE->SLEEP_STATE, IOPMrootDomain runs disk_sync_callout() (sync_internal()) under a
+ * 30 s Sleep/Wake hang watchdog. Keep full DDR/SNOC bandwidth (MC0/SH0/SN2/SN7) and CX/MX voltage
+ * active across disk_sync_callout by boosting in WILL_SLEEP (prepare) and dropping to the <1 W
+ * deep-sleep floor in ArmDTPlatform::sleepKernel() right before IOCPUSleepKernel() (commit). */
+typedef struct {
+    int sleep_active;
+    int floor_pending;
+    int bus_low;
+    int cx_low;
+} ZizhanRpmhSleepState;
+
+typedef struct {
+    int raise_cx;
+    int raise_bus;
+    int lower_bus;
+    int lower_cx;
+    int bump_wake_gen;
+} ZizhanRpmhSleepActions;
+
+static inline ZizhanRpmhSleepActions zizhan_rpmh_sleep_prepare(ZizhanRpmhSleepState *s,
+                                                               int has_bus_low,
+                                                               int has_cx_low)
+{
+    ZizhanRpmhSleepActions act = {0, 0, 0, 0, 0};
+    if (!s || s->sleep_active) {
+        return act;
+    }
+    if (has_cx_low || s->cx_low) {
+        act.raise_cx = 1;
+    }
+    if (has_bus_low || s->bus_low) {
+        act.raise_bus = 1;
+    }
+    s->sleep_active = 1;
+    s->floor_pending = 1;
+    s->bus_low = 0;
+    s->cx_low = 0;
+    return act;
+}
+
+static inline ZizhanRpmhSleepActions zizhan_rpmh_sleep_commit(ZizhanRpmhSleepState *s,
+                                                              unsigned sleep_bw_mask,
+                                                              uint32_t sleep_cx)
+{
+    ZizhanRpmhSleepActions act = {0, 0, 0, 0, 0};
+    if (!s || !s->sleep_active || !s->floor_pending) {
+        return act;
+    }
+    s->floor_pending = 0;
+    if ((sleep_bw_mask & 3u) != 0u) {
+        act.lower_bus = 1;
+        s->bus_low = 1;
+    }
+    if (sleep_cx > 0u) {
+        act.lower_cx = 1;
+        s->cx_low = 1;
+    }
+    return act;
+}
+
+static inline ZizhanRpmhSleepActions zizhan_rpmh_sleep_early(ZizhanRpmhSleepState *s,
+                                                             unsigned sleep_bw_mask,
+                                                             uint32_t sleep_cx)
+{
+    ZizhanRpmhSleepActions act = {0, 0, 0, 0, 0};
+    if (!s || s->sleep_active) {
+        return act;
+    }
+    s->sleep_active = 1;
+    s->floor_pending = 0;
+    if ((sleep_bw_mask & 3u) != 0u) {
+        act.lower_bus = 1;
+        s->bus_low = 1;
+    }
+    if (sleep_cx > 0u) {
+        act.lower_cx = 1;
+        s->cx_low = 1;
+    }
+    return act;
+}
+
+static inline ZizhanRpmhSleepActions zizhan_rpmh_sleep_wake(ZizhanRpmhSleepState *s,
+                                                            int has_bus_low,
+                                                            int has_cx_low)
+{
+    ZizhanRpmhSleepActions act = {0, 0, 0, 0, 0};
+    if (!s || !s->sleep_active) {
+        return act;
+    }
+    if (s->cx_low || has_cx_low) {
+        act.raise_cx = 1;
+    }
+    if (s->bus_low || has_bus_low) {
+        act.raise_bus = 1;
+    }
+    s->sleep_active = 0;
+    s->floor_pending = 0;
+    s->bus_low = 0;
+    s->cx_low = 0;
+    act.bump_wake_gen = 1;
+    return act;
+}
+
 #endif /* ZIZHAN_SLEEP_PLAN_H */

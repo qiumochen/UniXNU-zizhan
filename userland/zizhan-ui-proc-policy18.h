@@ -45,6 +45,24 @@ static inline bool zizhan_ui18_is_photos_process(const char *name)
     return strcmp(name, "Photos") == 0 || strcmp(name, "MobileSlideShow") == 0;
 }
 
+/* DU-685 & OBS-06: Background media/photo analysis XPC daemons and Spotlight/searchd
+ * invoke MetalPerformanceShaders (MPSCNNNeuronLinear initWithDevice:) and abort at
+ * MPSKernel.mm:60 on unsupported non-Apple Metal devices. They need ONLY the global
+ * _MTLDevice/MPSKernel guard (nb_render_encoder_image) and MUST NOT install
+ * UIKit/SpringBoard/AVCapture/outer-display hooks. */
+static inline bool zizhan_ui18_is_media_analysis_process(const char *name)
+{
+    if (!name || !name[0]) {
+        return false;
+    }
+    return strcmp(name, "mediaanalysisd-service") == 0 ||
+           strcmp(name, "mediaanalysisd") == 0 ||
+           strcmp(name, "photoanalysisd") == 0 ||
+           strcmp(name, "Spotlight") == 0 ||
+           strcmp(name, "searchd") == 0 ||
+           strcmp(name, "corespotlightd") == 0;
+}
+
 static inline bool zizhan_ui18_is_core_daemon_or_shell(const char *name)
 {
     static const char *const kCore[] = {
@@ -87,6 +105,11 @@ static inline ZizhanUi18ProcPlan zizhan_ui18_classify_process(const char *name)
     }
     if (strcmp(name, "InputUI") == 0) {
         plan.install_assistant_defaults = 1u;
+        plan.early_exit_only = 1u;
+        return plan;
+    }
+    if (zizhan_ui18_is_media_analysis_process(name)) {
+        plan.is_core_daemon_or_shell = 1u;
         plan.early_exit_only = 1u;
         return plan;
     }

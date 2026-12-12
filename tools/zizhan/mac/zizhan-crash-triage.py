@@ -284,6 +284,7 @@ class AdaptiveSymbolizer:
         self.kernel_info: MachOImageInfo | None = None
         self.warnings: list[str] = []
         self.tiers_used: set[str] = set()
+        self._ipsw_cache: dict[int, tuple[str, str] | None] = {}
 
         self._llvm_sym = shutil.which("llvm-symbolizer")
         self._atos = shutil.which("atos") if sys.platform == "darwin" else None
@@ -562,26 +563,37 @@ class AdaptiveSymbolizer:
                 }
 
         if self.dsc_file is not None and self._ipsw:
-            try:
-                res = subprocess.run(
-                    [self._ipsw, "dyld", "a2s", str(self.dsc_file), hex(unslid_dsc)],
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                )
-                out_s = res.stdout.strip()
-                if res.returncode == 0 and out_s:
-                    self.tiers_used.add("ipsw_dsc")
-                    return {
-                        "addr": f"0x{addr:x}",
-                        "unslid": f"0x{unslid_dsc:x}",
-                        "space": "dsc",
-                        "image": img_name or "dyld_shared_cache",
-                        "symbol": out_s.splitlines()[-1].strip(),
-                        "tier": "ipsw_dsc",
-                    }
-            except (OSError, subprocess.SubprocessError):
-                pass
+            cached = self._ipsw_cache.get(unslid_dsc, False)
+            if cached is False:
+                cached = None
+                try:
+                    res = subprocess.run(
+                        [self._ipsw, "dyld", "a2s", "--image", str(self.dsc_file), hex(unslid_dsc)],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                    )
+                    out_s = res.stdout.strip()
+                    if res.returncode == 0 and out_s:
+                        img_m = re.search(r"^\s*>\s*(\S+)", out_s, re.M)
+                        resolved_img = Path(img_m.group(1)).name if img_m else (img_name or "dyld_shared_cache")
+                        last_line = [ln.strip() for ln in out_s.splitlines() if ln.strip()][-1]
+                        sym_m = re.match(r"^0x[0-9a-fA-F]+:\s*(.+)$", last_line)
+                        sym_body = sym_m.group(1).strip() if sym_m else last_line
+                        cached = (resolved_img, f"{resolved_img}: {sym_body}")
+                except (OSError, subprocess.SubprocessError):
+                    cached = None
+                self._ipsw_cache[unslid_dsc] = cached
+            if cached is not None:
+                self.tiers_used.add("ipsw_dsc")
+                return {
+                    "addr": f"0x{addr:x}",
+                    "unslid": f"0x{unslid_dsc:x}",
+                    "space": "dsc",
+                    "image": cached[0],
+                    "symbol": cached[1],
+                    "tier": "ipsw_dsc",
+                }
 
         disp_dsc_img = img_name or "dyld_shared_cache"
         off_dsc = (addr - img_base) if img_base > 0 and addr >= img_base else (unslid_dsc - DSC_BASE_VA)
@@ -1018,10 +1030,11 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
     jet_re = re.compile(
         r"(?:memorystatus:\s+killing_specific_process\s+pid\s+(?P<pid1>\d+)\s+\[(?P<proc1>[^\]]+)\][^\r\n]*?(?P<reason1>JETSAM_REASON_\w+|\S+))|"
         r"(?:killed process (?P<proc2>\S+)\s*\[(?P<pid2>\d+)\][^\r\n]*?(?P<reason2>JETSAM_REASON_\w+|\[jetsam\]))|"
-        r"(?:(?P<proc3>[A-Za-z0-9._-]+)\[(?P<pid3>\d+)\][^\r\n]*?(?P<reason3>JETSAM_REASON_\w+))"
+        r"(?:(?P<proc3>[A-Za-z0-9._:-]+)\s*\[(?P<pid3>\d+)\][^\r\n]*?(?P<reason3>JETSAM_REASON_\w+))"
     )
     for m in jet_re.finditer(text):
-        proc = m.group("proc1") or m.group("proc2") or m.group("proc3") or "unknown"
+        proc_raw = m.group("proc1") or m.group("proc2") or m.group("proc3") or "unknown"
+        proc = proc_raw.rsplit(".", 1)[-1] if proc_raw.startswith("com.apple.") else proc_raw
         pid = int(m.group("pid1") or m.group("pid2") or m.group("pid3") or 0)
         reason = m.group("reason1") or m.group("reason2") or m.group("reason3") or "JETSAM"
         sig_key = ("klog_jetsam", proc, pid, reason)
@@ -1104,6 +1117,195 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
                 "raw_frames": raw_frames,
                 "register_texts": [],
                 "asi": [msg],
+            }
+        )
+
+    # Infer boot-wide shared-cache slide when available (used by ObjC First throw call stacks)
+    inferred_cache_slide = 0
+    for rec in records:
+        if int(rec.get("cache_slide") or 0) > 0:
+            inferred_cache_slide = int(rec["cache_slide"])
+            break
+    if inferred_cache_slide == 0 and app18_meta:
+        for row in app18_meta:
+            if row[4] > 0:
+                inferred_cache_slide = row[4]
+                break
+
+    def _short_launchd_proc(raw_svc: str) -> str:
+        s = raw_svc.split("/")[-1]
+        if s.startswith("UIKitApplication:"):
+            s = s[len("UIKitApplication:") :]
+            s = re.sub(r"\[.*$", "", s)
+        if s.startswith("com.apple."):
+            tail = s[len("com.apple.") :]
+            # e.g. pluginkit.pkreporter -> pkreporter, backboardd -> backboardd
+            s = tail.split(".")[-1]
+        return s or raw_svc
+
+    # 7. ObjC/Foundation uncaught exception + First throw call stack
+    # 22H374 dyld_shared_cache unslid anchors for automatic 16K-aligned slide inference
+    # when no prior Pong UI crash reported cache_slide=0x... in the same boot log:
+    #   CoreFoundation:__exceptionPreprocess = 0x1829a1be8 (frame #0)
+    #   libobjc.A.dylib:_objc_exception_throw = 0x180129d44 (frame #1)
+    _CF_EXC_PREPROCESS_22H374 = 0x1829A1BE8
+    _OBJC_EXC_THROW_22H374 = 0x180129D44
+
+    def _infer_objc_exception_slide(frames: list[dict[str, Any]]) -> int:
+        if len(frames) < 2:
+            return 0
+        a0 = int(frames[0].get("addr") or 0)
+        a1 = int(frames[1].get("addr") or 0)
+        if a0 <= _CF_EXC_PREPROCESS_22H374 or a1 <= _OBJC_EXC_THROW_22H374:
+            return 0
+        s0 = (a0 - _CF_EXC_PREPROCESS_22H374) & ~0x3FFF
+        s1 = (a1 - _OBJC_EXC_THROW_22H374) & ~0x3FFF
+        off0 = (a0 - s0) - _CF_EXC_PREPROCESS_22H374
+        off1 = (a1 - s1) - _OBJC_EXC_THROW_22H374
+        if s0 == s1 and 0 < s0 < 0x100000000 and 0 <= off0 < 0x200 and 0 <= off1 < 0x200:
+            return s0
+        return 0
+
+    objc_re = re.compile(
+        r"\*\*\*\s+Terminating app due to uncaught exception '(?P<exc>[^']+)',\s*reason:\s*'(?P<reason>[^\r\n']*)'"
+    )
+    launchd_sig_re = re.compile(
+        r"com\.apple\.xpc\.launchd\|(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)\s+"
+        r"\((?P<svc>[^\s\)]+?)\s+\[(?P<pid>\d+)\]\)\s+<Notice>:\s+"
+        r"exited due to (?P<sig>SIG(?:ABRT|SEGV|BUS|ILL|TRAP|SYS|FPE))\b[^\r\n]*"
+    )
+    for m in objc_re.finditer(text):
+        exc_name = m.group("exc").strip()
+        exc_reason = m.group("reason").strip()
+        win_stack = text[m.end() : m.end() + 2048]
+        raw_frames: list[dict[str, Any]] = []
+        st_m = re.search(r"\*\*\*\s+First throw call stack:\s*\r?\n?\s*\(([^)]+)\)", win_stack)
+        if st_m:
+            for idx, addr_s in enumerate(re.findall(r"0x[0-9a-fA-F]+", st_m.group(1))[:24]):
+                raw_frames.append({"label": f"#{idx}", "addr": int(addr_s, 16)})
+
+        # Associate with the immediately following launchd SIGABRT exit when present
+        proc = "unknown"
+        pid = 0
+        ts = ""
+        bundle_id = ""
+        win_exit = text[m.end() : m.end() + 8192]
+        for lm in launchd_sig_re.finditer(win_exit):
+            if lm.group("sig") == "SIGABRT":
+                svc = lm.group("svc")
+                proc = _short_launchd_proc(svc)
+                bundle_id = svc.split("/")[-1]
+                pid = int(lm.group("pid"))
+                ts = lm.group("ts")
+                break
+
+        sig_key = ("objc_uncaught", proc, pid, exc_name, exc_reason[:80])
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+        rec_slide = inferred_cache_slide or _infer_objc_exception_slide(raw_frames)
+        records.append(
+            {
+                "source_kind": "objc_uncaught_exception",
+                "source_file": source_name,
+                "bug_type": "309",
+                "os_version": "22H374",
+                "timestamp": ts,
+                "process": proc,
+                "bundle_id": bundle_id,
+                "pid": pid,
+                "exception_type": exc_name,
+                "signal": "SIGABRT",
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": 0,
+                "abort_ns_name": "OBJC_EXCEPTION",
+                "abort_code": 0,
+                "abort_reason": f"{exc_name}: {exc_reason}",
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": rec_slide,
+                "kernel_slide": 0,
+                "app_slide": None,
+                "proc_image_path": "",
+                "used_images": [],
+                "raw_frames": raw_frames,
+                "register_texts": [],
+                "asi": [f"{exc_name}: {exc_reason}"],
+            }
+        )
+
+    # 8. launchd fatal signal exits for system/core daemons (not already covered by richer records)
+    covered_proc_pids = {
+        (str(r.get("process") or ""), int(r.get("pid") or 0))
+        for r in records
+        if int(r.get("pid") or 0) > 0
+    }
+    noisy_launchd_substrings = (
+        "MessagesBlastDoorService",
+        "extensionkitservice",
+        "SBRendererService",
+    )
+    throttle_re = re.compile(
+        r"com\.apple\.xpc\.launchd\|[^\r\n]*\((?P<svc>[^\s\)]+)\)\s+<Notice>:\s+"
+        r"Service only ran for \d+ seconds\.\s+Pushing respawn out by (?P<sec>\d+) seconds"
+    )
+    for lm in launchd_sig_re.finditer(text):
+        svc = lm.group("svc")
+        if any(ns in svc for ns in noisy_launchd_substrings):
+            continue
+        proc = _short_launchd_proc(svc)
+        pid = int(lm.group("pid"))
+        sig_s = lm.group("sig")
+        if (proc, pid) in covered_proc_pids:
+            continue
+        sig_key = ("launchd_sig", proc, pid, sig_s)
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+
+        # Check if launchd immediately throttled respawn for this exact service
+        throttle_s: int | None = None
+        tail_win = text[lm.end() : lm.end() + 4096]
+        for tm in throttle_re.finditer(tail_win):
+            if tm.group("svc") == svc:
+                throttle_s = int(tm.group("sec"))
+                break
+
+        exc_type = "EXC_BAD_ACCESS" if sig_s in ("SIGSEGV", "SIGBUS") else (
+            "EXC_BREAKPOINT" if sig_s == "SIGTRAP" else "EXC_CRASH"
+        )
+        reason_s = f"launchd recorded {proc}[{pid}] exited due to {sig_s}"
+        if throttle_s is not None:
+            reason_s += f" (respawn throttled +{throttle_s}s)"
+        records.append(
+            {
+                "source_kind": "launchd_daemon_crash",
+                "source_file": source_name,
+                "bug_type": "309",
+                "os_version": "22H374",
+                "timestamp": lm.group("ts"),
+                "process": proc,
+                "bundle_id": svc.split("/")[-1],
+                "pid": pid,
+                "exception_type": exc_type,
+                "signal": sig_s,
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": 0,
+                "abort_ns_name": "LAUNCHD",
+                "abort_code": 0,
+                "abort_reason": reason_s,
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": inferred_cache_slide,
+                "kernel_slide": 0,
+                "app_slide": None,
+                "proc_image_path": "",
+                "used_images": [],
+                "raw_frames": [],
+                "register_texts": [],
+                "asi": [reason_s],
             }
         )
 
@@ -1225,6 +1427,32 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
             "核对 `ZIZHAN_VPU_SERVICE` 1080p 硬解会话边界、`>1080p`/10-bit 软解回退或 `avcap18` 虚拟相机桥状态。",
         )
 
+    # 5b. DU-265: EXC_RESOURCE (CPU/Memory/Wakeups resource limit exception)
+    if exc == "EXC_RESOURCE" or any(
+        k in blob for k in ("EXC_RESOURCE", "RESOURCE_TYPE_MEMORY", "RESOURCE_TYPE_CPU", "wakeups_resource")
+    ):
+        return (
+            "EXC_RESOURCE",
+            f"命中系统资源阈值异常 (`EXC_RESOURCE`)：`{reason[:120] or asi_joined[:120] or exc}`",
+            "检查 `jetsamproperties` 内存/CPU 配额或高频定时器唤醒源（如 `ZizhanSleep` / 传感器采样率），避免后台进程触发资源保护。",
+        )
+
+    # 5c. DU-265: Non-interactive Apple background telemetry daemon crash (aligned with klog-doctor telemetry_bg_hits)
+    proc_lower = str(rec.get("process") or "").lower()
+    if exc != "KERNEL_PANIC" and proc_lower in (
+        "analyticsd",
+        "osanalyticshelper",
+        "symptomsd",
+        "diagnosticd",
+        "reportcrash",
+        "powerloghelperd",
+    ):
+        return (
+            "TELEMETRY_BG_CRASH",
+            f"Apple 后台遥测守护进程 `{rec.get('process')}` 非交互崩溃（不阻断 UI 与内核主链路）",
+            "与 `zizhan-klog-doctor.py` `daemon_crash_breakdown.telemetry_bg_hits` 对齐：属无害后台遥测进程（如 `analyticsd` 在 NTP 校时后退出），无需作为主界面故障处理。",
+        )
+
     # 6. SIGSEGV_BAD_ACCESS
     if exc == "EXC_BAD_ACCESS" or sig in ("SIGSEGV", "SIGBUS"):
         far = rec.get("fault_addr")
@@ -1232,6 +1460,8 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
             kind = f"空指针解引用 (`far=0x{far:x}`)"
         elif "objc_msgSend" in top_syms:
             kind = f"`objc_msgSend` 野指针/已释放对象 (`far={hex(far) if far is not None else 'unknown'}`)"
+        elif rec.get("source_kind") == "launchd_daemon_crash" and reason:
+            kind = f"非法内存访问（{reason[:140]}）"
         else:
             kind = f"非法内存访问 (`far={hex(far) if far is not None else 'unknown'}`)"
         return (
@@ -1255,6 +1485,123 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
     return ("ABORT_OR_WATCHDOG", detail, hint)
 
 
+def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]], category: str) -> tuple[str, str]:
+    """DU-199: Map each crash into the 6 high-frequency zizhan families (Swift/ObjC/Metal/VisionKit/EXC_GUARD/SError)
+    plus an actionable zizhan-specific remediation guide."""
+    exc = str(rec.get("exception_type") or "").upper()
+    reason = str(rec.get("abort_reason") or "")
+    asi_joined = " | ".join(rec.get("asi") or [])
+    reg_joined = " | ".join(rec.get("register_texts") or [])
+    top_syms = " ".join(f"{fr.get('image', '')} {fr.get('symbol', '')}" for fr in sym_frames[:8])
+    blob = " ".join([exc, reason, asi_joined, reg_joined, top_syms])
+
+    # 1. SError / EL2 Hardware Abort & IOPMrootDomain Sleep/Wake Hang (DU-618 / DU-625)
+    if any(k in blob for k in ("Sleep/Wake hang detected", "IOPMrootDomain.cpp:12948", "ON_STATE->SLEEP_STATE", "PMRD_HANG_RD:", "PMRD_HANG_SVC:", "PMRD_HANG_SUSPEND:")):
+        details: list[str] = []
+        susp_m = re.search(r"PMRD_HANG_SUSPEND:\s+active=(\d+)\s+count=(\d+)\s+pid=(-?\d+)\s+name=(\S+)\s+elapsed_ms=(\d+)", blob)
+        if susp_m and int(susp_m.group(1)) != 0:
+            details.append(f"tasks_system_suspend 卡在 pid={susp_m.group(3)} ({susp_m.group(4)}) elapsed={susp_m.group(5)}ms")
+        svc_m = re.search(r"PMRD_HANG_SVC:\s+me=(\S+)\s+state=(\d+)\s+drvCall=(0x[0-9a-fA-F]+)\s+drvBusy=(\d+)\s+pendingAcks=(\d+)\s+calloutSvc=(\S+)\s+calloutDrv=(\S+)", blob)
+        if svc_m:
+            details.append(f"svc={svc_m.group(1)} state={svc_m.group(2)} acks={svc_m.group(5)} callout={svc_m.group(6)}/{svc_m.group(7)}")
+        rd_m = re.search(r"PMRD_HANG_RD:\s+phase=(0x[0-9a-fA-F]+)\s+traceData=(0x[0-9a-fA-F]+)\s+powerState=(\d+)\s+diskSync=(\d+)\s+diskSyncMs=(\d+)\s+willNotifyStage=(\d+)", blob)
+        if rd_m:
+            details.append(f"phase={rd_m.group(1)} diskSync={rd_m.group(4)}({rd_m.group(5)}ms) willNotifyStage={rd_m.group(6)}")
+        suffix = f" [0058 取证: {'; '.join(details)}]" if details else ""
+        return (
+            "SleepWake",
+            "命中 IOPMrootDomain 35 s Sleep/Wake hang 看门狗（`WATCHDOG_SLEEP_TIMEOUT`）："
+            "确认已含 DU-616（`sleep-sync-boost` + `ArmDTPlatform::sleepKernel()` 延迟降频）与 `0058-zizhan-pmrd-hang-forensics.patch`，"
+            "并结合 `PMRD_HANG_RD` / `PMRD_HANG_SVC` / `PMRD_HANG_BLOCKED` / `PMRD_HANG_SUSPEND` 与 `klog-doctor` `sleep_health.pmrd_hang` 定位阻塞阶段/驱动/进程。" + suffix,
+        )
+    if any(k in blob for k in ("SError", "0xbf000000", "Asynchronous External Abort", "SMMU", "0x2184", "0x2182", "EL2")):
+        return (
+            "SError",
+            "命中 SM8475 EL2/SMMU 硬件异步异常（SError）：严禁向 TZ 保护的 SMR 槽位（如 0x2184/0x2182）写入 NS 上下文，核查 `zizhan_vpu_enc_extra_sids=0` 与 SMMU 映射边界。",
+        )
+    # 2. EXC_GUARD / 3P IPC Guard Policy
+    if exc == "EXC_GUARD" or any(k in blob for k in ("EXC_GUARD", "kGUARD_EXC_MOD_REFS", "0x20000002", "0x20000006", "OS_REASON_GUARD")):
+        return (
+            "EXC_GUARD",
+            "命中 Mach/IPC Guard 拦截：确认启用 XNU 补丁 `0055`（`zizhan_3p_ipc_policy=1`）恢复第三方容器 3P `PINNED_SOFT`，并确保启动参数含 `thid_should_crash=0`。",
+        )
+    # 3. VisionKit / MPS Guard (DU-121 / DU-565 / DU-583)
+    if any(k in blob for k in ("MPSKernel.mm", "MPSCNNPoolingMax", "Failed to get MPSDevice", "VKCImageAnalyzer", "VKCRemoveBackground", "PUOneUpVisualImageAnalyzingController", "VisionKit")):
+        return (
+            "VisionKit",
+            "命中 Photos VisionKit/MPS 设备缺失异常（如 `MPSKernel.mm:60 Failed to get MPSDevice`）：确认 OS 窗口包含 `userland/zizhan-photos-mtl-limits18.h` 的 DU-565 全局 `MPSKernel` 守卫（`zizhan_mps_guard!=0`）及 VisionKit 能力守卫，并核查 `klog-doctor` `mps_guard_installed`。",
+        )
+    # 4. Metal / Turnip / Impeller / MiniIOSurface / MTLArchitecture (DU-403)
+    if any(k in blob for k in ("Target device architecture is nil", "sliceIDForDevice:")):
+        return (
+            "Metal",
+            "命中 MTLLoader `Target device architecture is nil` 断言：升级含 `NativeBridgeMetalFrontend.mm` `NBDevice -architecture`（`applegpu_g9p`）修复的 Metal 插件。",
+        )
+    if any(k in blob for k in ("MiniIOSurface: create failed", "0x4c303038", "0xe00002c2")):
+        return (
+            "Metal",
+            "命中 MiniIOSurface 创建失败（如 Spotlight `21504x1 L008` `0xe00002c2`）：核查是否已包含 XNU `0057-zizhan-minisurf-1d-width.patch` 放宽 1D 线性缓冲宽度上限。",
+        )
+    if "OutOfMemory(Device)" in blob:
+        return (
+            "Metal",
+            "命中 Metal/Adreno GPU 窗口显存耗尽（`OutOfMemory(Device)`）：核查 `ZizhanGpuWindows.h` `KindHeavy`（`Photos`/`Maps` 优先分配 `256 MiB slot 3`）是否生效。",
+        )
+    if category == "METAL_GPU" or any(k in blob for k in ("MTLDevice", "supportsFamily:", "Impeller", "PXGMetalTextureConverter", "0.000x0.000", "Turnip", "PongMetal", "vulkan_freedreno")):
+        return (
+            "Metal",
+            "命中 Metal/Turnip 图形栈异常：若为 `0.000x0.000` 请核验 `_MTLDevice -limits` 守卫（16384x16384）；若为 Flutter 3.29+ `Impeller` `supportsFamily:` 则属 Turnip 已知边界，建议选用纯原生应用。",
+        )
+    # 5. Swift Runtime Trap
+    if any(k in blob for k in ("libswiftCore", "swift_unexpectedError", "_swift_stdlib_reportFatalError", "Swift runtime failure", "Fatal error:")):
+        return (
+            "Swift",
+            "命中 Swift 运行时断言/强解包陷阱（`EXC_BREAKPOINT` / `SIGTRAP`）：结合 `register_texts` 与 `libswiftCore` 上层帧定位缺失的系统服务返回或未初始化的框架对象。",
+        )
+    # 6. ObjC Uncaught Exception
+    if rec.get("source_kind") == "objc_uncaught_exception" or any(
+        k in blob for k in ("NSInvalidArgumentException", "CKException", "NSInternalInconsistencyException", "objc_exception_throw", "__exceptionPreprocess")
+    ):
+        return (
+            "ObjC",
+            "命中 Objective-C 未捕获异常：若为 `CKException` 请确认 `ZizhanInstaller` v2 保留 Slot 5+7 XML/DER entitlements；若为 `unrecognized selector`/`nil` 请检查 `libpong-ui18.dylib` 对应框架钩子。",
+        )
+    # 7. DU-730: Scanout / VRR & Audio / Bluetooth subsystem families
+    if any(k in blob for k in ("PongAdrenoScanout", "PONG VRR:", "ZIZHAN_OUTER_POWER", "DPU_INTF", "MDP_VSYNC")):
+        return (
+            "ScanoutVRR",
+            "命中显示扫描输出/VRR/外屏切换异常：检查 `PongAdrenoScanout.cpp` VRR 切频窗口、`pong_vrr=0/1` 启动开关及 `zizhan-klog-doctor.py` 的 `vrr_health` 与 `ZIZHAN_OUTER_POWER` 诊断。",
+        )
+    if any(k in blob for k in ("ZizhanAudioPlugIn", "PongAudioPlugIn", "audiomxd", "bluetoothd", "bt_compat18", "CS35L41", "QCA6490")):
+        return (
+            "AudioBT",
+            "命中音频/蓝牙守护进程异常：核查无人值守静音保护（`zizhan_pulse_dry=1`）、`ZizhanAudioWakeSync.h` 唤醒同步及 `bt.dylib` IBS 3 Mbps 退避状态。",
+        )
+    # 7b. DU-758: Default-ON safety guard & unattended silent-lock regression alerts
+    if "audio_output=1" in blob and any(k in blob for k in ("ZIZHAN_AUDIO_DAEMON", "ZIZHAN_AUDIO_FLOW", "ZIZHAN_AUDIO_PRM", "zizhan_pulse_dry=1")):
+        return (
+            "AudioDaemonSilent",
+            "命中静音安全红线告警（检测到 `audio_output=1`）：核查是否误传 `zizhan_audio_attended=1` 或引导了 `*-attended` 镜像，确认无人值守严格保持 `zizhan_pulse_dry=1 zizhan_haptics_dry=1`。",
+        )
+    if any(k in blob for k in ("ZIZHAN_DAILY: profile=0", "IMX766 C-PHY LOCKED ife0=1", "ZIZHAN_GNSS: RUNNING", "ZIZHAN_MPSS: RUNNING")):
+        return (
+            "DefaultOnRegression",
+            "命中默认配置回归/默认关闭守卫意外激活：核查 `ZizhanDailyProfile.h` 开关、`boot-args` 与 `zizhan-klog-doctor.py` `defaulton_profile_audit` 审计结果。",
+        )
+    # 8. DU-265: EXC_RESOURCE & Background Telemetry Daemon
+    if category == "EXC_RESOURCE" or exc == "EXC_RESOURCE":
+        return (
+            "EXC_RESOURCE",
+            "命中资源限额异常（`EXC_RESOURCE`）：核查 `jetsamproperties` 10 GB 配额或后台高频唤醒定时器。",
+        )
+    if category == "TELEMETRY_BG_CRASH":
+        return (
+            "TelemetryBG",
+            "Apple 后台遥测守护进程（如 `analyticsd`）非交互异常，不影响用户交互与内核稳定。",
+        )
+    return ("Other", "")
+
+
 def triage_records(
     raw_records: Sequence[dict[str, Any]],
     symbolizer: AdaptiveSymbolizer,
@@ -1264,6 +1611,7 @@ def triage_records(
     proc_rx = re.compile(proc_filter) if proc_filter else None
     cards: list[dict[str, Any]] = []
     by_category: dict[str, int] = {}
+    by_family: dict[str, int] = {}
 
     for rec in raw_records:
         proc = str(rec.get("process") or "unknown")
@@ -1293,7 +1641,11 @@ def triage_records(
             sym_frames.append(sf)
 
         cat, summary, hint = classify_crash(rec, sym_frames)
+        family, family_hint = classify_triage_family(rec, sym_frames, cat)
+        if family_hint:
+            hint = family_hint
         by_category[cat] = by_category.get(cat, 0) + 1
+        by_family[family] = by_family.get(family, 0) + 1
         top_symbol = sym_frames[0]["symbol"] if sym_frames else None
         card_tiers = sorted({sf["tier"] for sf in sym_frames}) if sym_frames else ["no_frames"]
         primary_tier = (
@@ -1311,6 +1663,7 @@ def triage_records(
                 "source_file": scrub_text(str(rec.get("source_file") or "")),
                 "timestamp": rec.get("timestamp") or None,
                 "category": cat,
+                "triage_family": family,
                 "summary": scrub_text(summary),
                 "remediation_hint": hint,
                 "exception_type": rec.get("exception_type") or None,
@@ -1345,6 +1698,7 @@ def triage_records(
         "dsc_configured": bool(symbolizer.dsc_dir or symbolizer.dsc_file),
         "warnings": [scrub_text(w) for w in symbolizer.warnings],
         "categories_summary": by_category,
+        "families_summary": by_family,
         "crashes": cards,
     }
 

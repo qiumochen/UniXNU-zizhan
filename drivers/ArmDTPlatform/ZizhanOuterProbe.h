@@ -765,36 +765,47 @@ static void draw_zoom_pill_2to1() {
 }
 
 static void draw_full_5pill_bar() {
-  /* 5-pill bar at y=2212..2268 (inside kFullBarY0..Y1 = 2180..2300):
-   * VOL- (36..224), HOME (240..428), 2:1 ZOOM (444..636), CLOCK (652..840), VOL+ (856..1044) */
-  const unsigned py = 2212, ph = 56;
-  draw_pill_box(36, py, 188, ph);
-  rect(112, py + 26, 36, 4, 0xffe5e5eau);
-
-  draw_pill_box(240, py, 188, ph);
-  rect(320, py + 14, 28, 3, 0xffe5e5eau);
-  rect(320, py + 39, 28, 3, 0xffe5e5eau);
-  rect(320, py + 14, 3, 28, 0xffe5e5eau);
-  rect(345, py + 14, 3, 28, 0xffe5e5eau);
-
-  draw_pill_box(444, py, 192, ph);
-  digit(2, 502, py + 13, 18, 30, 4, 0xff64d2ffu);
-  rect(537, py + 20, 4, 4, 0xffe5e5eau);
-  rect(537, py + 32, 4, 4, 0xffe5e5eau);
-  digit(1, 558, py + 13, 18, 30, 4, 0xff64d2ffu);
-
-  draw_pill_box(652, py, 188, ph);
-  const unsigned cx = 730, cy = py + 12, cs = 32, ct = 3;
-  rect(cx, cy, cs, ct, 0xffd0d4dcu);
-  rect(cx, cy + cs - ct, cs, ct, 0xffd0d4dcu);
-  rect(cx, cy, ct, cs, 0xffd0d4dcu);
-  rect(cx + cs - ct, cy, ct, cs, 0xffd0d4dcu);
-  rect(cx + cs / 2 - 1, cy + 7, 3, 10, 0xffffffffu);
-  rect(cx + cs / 2 - 1, cy + 15, 9, 3, 0xffffffffu);
-
-  draw_pill_box(856, py, 188, ph);
-  rect(932, py + 26, 36, 4, 0xffe5e5eau);
-  rect(948, py + 10, 4, 36, 0xffe5e5eau);
+  /* F-07: geometry comes from zizhan_outer_touch::kFullPills / kFullPillY (the same table the touch
+   * hit-test uses); every icon is centred on its own pill instead of hand-placed literals. */
+  using namespace zizhan_outer_touch;
+  const unsigned py = kFullPillY, ph = kFullPillH;
+  for (const PillSpan &p : kFullPills) {
+    draw_pill_box(p.x0, py, unsigned(p.x1 - p.x0), ph);
+    const unsigned cx = pill_center_x(p);
+    switch (p.action) {
+    case BarAction::VolDown:
+      rect(cx - 18, py + 26, 36, 4, 0xffe5e5eau);
+      break;
+    case BarAction::Home:
+      rect(cx - 14, py + 14, 28, 3, 0xffe5e5eau);
+      rect(cx - 14, py + 39, 28, 3, 0xffe5e5eau);
+      rect(cx - 14, py + 14, 3, 28, 0xffe5e5eau);
+      rect(cx + 11, py + 14, 3, 28, 0xffe5e5eau);
+      break;
+    case BarAction::ZoomToggle:
+      digit(2, cx - 38, py + 13, 18, 30, 4, 0xff64d2ffu);
+      rect(cx - 3, py + 20, 4, 4, 0xffe5e5eau);
+      rect(cx - 3, py + 32, 4, 4, 0xffe5e5eau);
+      digit(1, cx + 18, py + 13, 18, 30, 4, 0xff64d2ffu);
+      break;
+    case BarAction::ClockLock: {
+      const unsigned cs = 32, ct = 3, bx = cx - cs / 2, by = py + 12;
+      rect(bx, by, cs, ct, 0xffd0d4dcu);
+      rect(bx, by + cs - ct, cs, ct, 0xffd0d4dcu);
+      rect(bx, by, ct, cs, 0xffd0d4dcu);
+      rect(bx + cs - ct, by, ct, cs, 0xffd0d4dcu);
+      rect(bx + cs / 2 - 1, by + 7, 3, 10, 0xffffffffu);
+      rect(bx + cs / 2 - 1, by + 15, 9, 3, 0xffffffffu);
+      break;
+    }
+    case BarAction::VolUp:
+      rect(cx - 18, py + 26, 36, 4, 0xffe5e5eau);
+      rect(cx - 2, py + 10, 4, 36, 0xffe5e5eau);
+      break;
+    case BarAction::None:
+      break;
+    }
+  }
 }
 
 static void draw_after_power(bool closed, const char *power_why) {
@@ -1142,9 +1153,9 @@ static void cover_desktop_worker(void *, wait_result_t) {
       idle_streak = 0;
       rect(0, 0, 1080, 2520, 0xff000000u);
       if (full_mode) {
-        rect(0, 217, 1080, 2, 0xff2c2c2eu);
-        rect(0, 2138, 1080, 2, 0xff2c2c2eu);
-        draw_status_strip(136, true, nullptr, nullptr, nullptr);
+        rect(0, zizhan_outer_touch::kFullTopRuleY, 1080, zizhan_outer_touch::kFullRuleH, 0xff2c2c2eu);
+        rect(0, zizhan_outer_touch::kFullBottomRuleY, 1080, zizhan_outer_touch::kFullRuleH, 0xff2c2c2eu);
+        draw_status_strip(zizhan_outer_touch::kFullStatusY, true, nullptr, nullptr, nullptr);
         if (allow_doubletap) {
           draw_full_5pill_bar();
         }
@@ -1167,7 +1178,7 @@ static void cover_desktop_worker(void *, wait_result_t) {
             allow_doubletap ? 1u : 0u);
     } else if (__atomic_exchange_n(&hud_dirty, 0u, __ATOMIC_ACQ_REL) || now - last_hud_ms >= 15000ull) {
       if (full_mode) {
-        draw_status_strip(136, true, nullptr, nullptr, nullptr);
+        draw_status_strip(zizhan_outer_touch::kFullStatusY, true, nullptr, nullptr, nullptr);
         if (allow_doubletap) {
           draw_full_5pill_bar();
         }
@@ -2087,7 +2098,7 @@ extern "C" int zizhan_outer_inject_touch(uint8_t opcode, uint32_t px, uint32_t p
       !__atomic_load_n(&zizhan_outer_probe::outer_touch_live_up, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&zizhan_outer_probe::fold::active_view, __ATOMIC_ACQUIRE) == 0u ||
       !zizhan_outer_probe::outer_inj_lock) {
-    return EAGAIN;
+    return EBUSY; /* Never return EAGAIN into SYSCTL_PROC: userland_sysctl() loops forever on EAGAIN. */
   }
   int rc = 0;
   IOLockLock(zizhan_outer_probe::outer_inj_lock);

@@ -14,9 +14,46 @@ REPO = Path(__file__).resolve().parents[3]
 def extract_c_func(text: str, sig: str) -> str:
     start = text.index(sig)
     begin = text.index("{", start)
-    depth, end = 1, begin + 1
-    while depth:
-        depth += (text[end] == "{") - (text[end] == "}")
+    depth, end, n = 1, begin + 1, len(text)
+    in_str = None
+    in_line_comment = False
+    in_block_comment = False
+    while depth and end < n:
+        ch = text[end]
+        nxt = text[end + 1] if end + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            end += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                end += 2
+            else:
+                end += 1
+            continue
+        if in_str:
+            if ch == "\\":
+                end += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            end += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            end += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            end += 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            end += 1
+            continue
+        depth += (ch == "{") - (ch == "}")
         end += 1
     return text[start:end]
 
@@ -40,6 +77,7 @@ class IpaInstall18Tests(unittest.TestCase):
         if sys.platform != "darwin" or not shutil.which("xcrun"):
             return
         inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
+        fn_stream = extract_c_func(inst_m, "static int resign_thin_macho_file_streaming(")
         fn_inspect = extract_c_func(inst_m, "static int inspect_or_sign_macho_file(")
         fn_rec = extract_c_func(inst_m, "static BOOL sign_nested_bundles_recursive(")
         fn_top = extract_c_func(inst_m, "static BOOL sign_nested_bundles_in_app(")
@@ -47,10 +85,13 @@ class IpaInstall18Tests(unittest.TestCase):
         objc_src = f"""
 #import <Foundation/Foundation.h>
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "zizhan-ipa-install18.h"
 
+{fn_stream}
 {fn_inspect}
 {fn_rec}
 {fn_top}
@@ -270,6 +311,49 @@ int main(int argc, char **argv) {{
         assert([afterP0[2] isEqualToString:@"com.zizhan.demoapp"]);
         assert([afterP0[3] isEqualToString:@"com.zizhan.compatsuite"]);
         assert(afterP1.count == 3);
+
+        /* 5. DU-344: 75-icon multi-page stress (4 pages) preserves every icon with 0 drops/duplicates */
+        NSMutableArray *mp0 = [NSMutableArray array];
+        [mp0 addObject:@{{@"widgetIdentifier": @"com.apple.clock"}}];
+        for (int i = 0; i < 16; ++i) {{
+            [mp0 addObject:[NSString stringWithFormat:@"com.user.p0.app%d", i]];
+        }}
+        NSMutableArray *mp1 = [NSMutableArray array];
+        for (int i = 0; i < 20; ++i) {{
+            [mp1 addObject:[NSString stringWithFormat:@"com.user.p1.app%d", i]];
+        }}
+        NSMutableArray *mp2 = [NSMutableArray array];
+        for (int i = 0; i < 20; ++i) {{
+            [mp2 addObject:[NSString stringWithFormat:@"com.user.p2.app%d", i]];
+        }}
+        NSMutableArray *mp3 = [NSMutableArray array];
+        for (int i = 0; i < 19; ++i) {{
+            [mp3 addObject:[NSString stringWithFormat:@"com.user.p3.app%d", i]];
+        }}
+        [mp2 addObject:@"com.zizhan.installer"];
+        NSString *multiPath = [root stringByAppendingPathComponent:@"IconState75.plist"];
+        NSData *mraw = [NSPropertyListSerialization dataWithPropertyList:@{{@"iconLists": @[mp0, mp1, mp2, mp3]}}
+                                                                  format:NSPropertyListBinaryFormat_v1_0
+                                                                 options:0 error:nil];
+        assert([mraw writeToFile:multiPath atomically:YES]);
+        assert(rewrite_springboard_icon_state_paths(@[multiPath], targets, NO) == YES);
+        NSDictionary *mafter = [NSDictionary dictionaryWithContentsOfFile:multiPath];
+        NSArray *mlists = mafter[@"iconLists"];
+        assert(mlists.count == 4);
+        NSMutableSet *seen = [NSMutableSet set];
+        NSUInteger totalStrings = 0;
+        for (NSArray *pg in mlists) {{
+            for (id item in pg) {{
+                if ([item isKindOfClass:[NSString class]]) {{
+                    assert(![seen containsObject:item]);
+                    [seen addObject:item];
+                    totalStrings++;
+                }}
+            }}
+        }}
+        /* 16 + 20 + 20 + 19 original user apps + 3 pinned zizhan targets = 78 unique string icons */
+        assert(totalStrings == 78);
+        assert([mlists[0] count] == 17);
     }}
     return 0;
 }}
@@ -298,6 +382,49 @@ int main(int argc, char **argv) {{
                 check=True,
                 timeout=60,
             )
+
+    def test_installd_adhoc_signer_type_not_local_key(self):
+        ui_c = (REPO / "userland/ui_compat18.c").read_text(encoding="utf-8")
+        fn = extract_c_func(ui_c, "static id zizhan_mi_validate_and_copy(")
+        # 22H374 InstalledContentLibrary maps MIS signer type 6 -> MICodeSignerTypeLocalSigningKey (5),
+        # which rejects third-party IPAs lacking com.apple.developer.app-management-domain.
+        # AdHoc is 1 (MICodeSignerTypeAdHoc).
+        self.assertIn("int stype=1;", fn)
+        self.assertNotIn("int stype=6;", fn)
+
+    def test_streaming_upload_invariants_and_part_cleanup(self):
+        # DU-114: Verify ZizhanInstaller :8088 PUT /upload uses constant-RAM streaming (256 KiB chunk),
+        # safe O_CREAT|O_EXCL|O_NOFOLLOW .part.<uuid> temp files, atomic fsync+rename on exact
+        # written==contentLen, and guaranteed unlink(part) on interrupted/partial uploads.
+        inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
+        self.assertIn("const long long kMaxUpload = (12LL << 30);", inst_m)
+        self.assertIn("const size_t kChunk = 262144;", inst_m)
+        self.assertIn("O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC", inst_m)
+        self.assertIn("if (ioOk && written == contentLen && fsync(fd) == 0)", inst_m)
+        self.assertIn("(void)unlink([part fileSystemRepresentation]);", inst_m)
+
+    def test_http8088_batch_routes_error_codes_and_idle_timer(self):
+        # DU-138 / DU-189: Verify :8088 HTTP status/install/uninstall routes enforce standardized
+        # JSON error codes (400/404/409/411/413/500/507), disk headroom precheck, trylock mutex,
+        # protect system bundle IDs from uninstall, and keep idleTimerDisabled=YES.
+        inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
+        self.assertIn('strncmp(hdr, "GET /status", 11) == 0', inst_m)
+        self.assertIn('strncmp(hdr, "POST /install", 13) == 0', inst_m)
+        self.assertIn('strncmp(hdr, "POST /uninstall", 15) == 0', inst_m)
+        self.assertIn('send_http_json_err(cfd, 400, "Bad Request"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 404, "Not Found"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 409, "Conflict"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 507, "Insufficient Storage"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 500, "Internal Server Error"', inst_m)
+        self.assertIn('send_http_json_err(cfd, 431, "Request Header Fields Too Large"', inst_m)
+        self.assertIn("dupContentLen", inst_m)
+        self.assertIn("signal(SIGPIPE, SIG_IGN);", inst_m)
+        self.assertIn('[sub hasSuffix:@".framework"] || [sub hasSuffix:@".appex"]', inst_m)
+        self.assertIn('[rawFbid containsString:@"$("]', inst_m)
+        self.assertIn("pthread_mutex_trylock(&gHttpInstallLock)", inst_m)
+        self.assertIn("zizhan_ipa_disk_headroom_ok(", inst_m)
+        self.assertIn('拒绝卸载无效或受保护的 Bundle ID', inst_m)
+        self.assertIn("application.idleTimerDisabled = YES;", inst_m)
 
 
 if __name__ == "__main__":

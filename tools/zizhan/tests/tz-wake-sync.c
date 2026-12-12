@@ -118,12 +118,35 @@ static void test_root_sync(const char *root)
     assert(n > 0 && strcmp(check_buf, "USER_APPLE_LANGUAGES_ZH_HANS_SENTINEL") == 0);
 }
 
+static void test_du215_multi_sleep_rtc_wake_alignment(void)
+{
+    /* Verify monotonic RTC alarm wake alignment across 24 simulated deep-sleep
+     * cycles (15 s..180 s) plus lockscreen short-wake debounce invariants. */
+    uint64_t last_sync = 0ull;
+    uint64_t now_ms = 100000ull;
+    unsigned resyncs = 0u;
+    for (unsigned cyc = 0u; cyc < 24u; ++cyc) {
+        /* 180 s deep sleep RTC wake always exceeds debounce and triggers resync */
+        now_ms += 180000ull;
+        assert(zizhan_tz_wake_should_resync(&last_sync, 180000ull, 180000ll, now_ms) == 1);
+        resyncs++;
+        /* Immediate lockscreen notification bounce (+400 ms) must be debounced */
+        now_ms += 400ull;
+        assert(zizhan_tz_wake_should_resync(&last_sync, 180000ull, 180000ll, now_ms) == 0);
+        /* Tiny 800 ms lockscreen screen-on glance (asleep < 5 s, drift < 2 s) skips churn */
+        now_ms += 2000ull;
+        assert(zizhan_tz_wake_should_resync(&last_sync, 800ull, 20ll, now_ms) == 0);
+    }
+    assert(resyncs == 24u);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     test_bootarg_parser_and_traversal_rejection();
     test_wake_resync_debounce();
+    test_du215_multi_sleep_rtc_wake_alignment();
     test_root_sync(argv[1]);
-    puts("PASS tz-wake-sync: traversal rejection, localtime + bplist00 sync, user prefs preservation, wake debounce");
+    puts("PASS tz-wake-sync: traversal rejection, localtime + bplist00 sync, user prefs preservation, wake debounce & 24x RTC alignment");
     return 0;
 }

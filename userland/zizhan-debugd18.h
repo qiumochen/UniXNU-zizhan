@@ -206,6 +206,19 @@ static void zdbg_url_decode(const char *src, size_t src_len, char *dst, size_t d
     dst[j] = '\0';
 }
 
+static bool zdbg_target_is_safe(const char *s) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0u; s[i] != '\0'; ++i) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c < 0x20u || c == 0x7fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool zdbg_query_param(const char *query, const char *key, char *out, size_t out_cap) {
     if (!query || !key || !out || out_cap == 0u) {
         return false;
@@ -400,7 +413,7 @@ static int zdbg_backend_fb(const ZizhanDbgFbReq *req, ZizhanDbgFbHdr *hdr,
 #else
     size_t total = 0;
     if (sysctlbyname("kern.zizhan_dbg_fb", NULL, &total, (void *)(uintptr_t)req, sizeof(*req)) != 0) {
-        return errno ? errno : EAGAIN;
+        return errno ? errno : EBUSY;
     }
     if (total < sizeof(*hdr) || total > (32u + 4096u * 4096u * 4u)) {
         return EIO;
@@ -995,6 +1008,28 @@ static bool zdbg_is_public_static_get(const char *method, const char *path) {
            strcmp(path, "/favicon.ico") == 0;
 }
 
+typedef struct {
+    ZizhanDbgCtlReq req;
+    uint32_t delay_ms;
+} ZdbgDelayedInput;
+
+static void *zdbg_delayed_input_thread(void *arg) {
+    ZdbgDelayedInput *di = (ZdbgDelayedInput *)arg;
+    if (di) {
+        uint32_t ms = di->delay_ms;
+        if (ms > 15000u) {
+            ms = 15000u;
+        }
+        /* DU-727: Use nanosleep-backed zdbg_sleep_ms() so delays >= 1000 ms never hit POSIX usleep() EINVAL. */
+        zdbg_sleep_ms(ms);
+        ZizhanDbgStatusResp st2;
+        memset(&st2, 0, sizeof(st2));
+        (void)zdbg_backend_ctl(&di->req, &st2);
+        free(di);
+    }
+    return NULL;
+}
+
 static void zdbg_handle_http(int fd, const char *method, const char *path,
                              const char *query, const char *hdrs,
                              const uint8_t *body, size_t body_len) {
@@ -1085,7 +1120,7 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
         char panel_s[24] = "auto", fmt_s[16] = "jpeg";
         (void)zdbg_query_param(query, "panel", panel_s, sizeof(panel_s));
         (void)zdbg_query_param(query, "format", fmt_s, sizeof(fmt_s));
-        int64_t scale = zdbg_query_i64(query, "scale", 2);
+        int64_t scale = zdbg_query_i64(query, "scale", zdbg_query_i64(query, "stride", 2));
         int64_t qual = zdbg_query_i64(query, "quality", 80);
         uint32_t panel_id = zdbg_parse_panel(panel_s);
         if (panel_id > ZIZHAN_DBG_PANEL_OUTER || (scale != 1 && scale != 2 && scale != 4)) {
@@ -1179,18 +1214,24 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             creq.op = ZIZHAN_DBG_OP_TOUCH;
             creq.target = pid;
             if (strcmp(op_s, "tap") == 0) {
-                int32_t x = (int32_t)zdbg_query_i64(query, "x", 0);
-                int32_t y = (int32_t)zdbg_query_i64(query, "y", 0);
+                int64_t rx = zdbg_query_i64(query, "x", 0);
+                int64_t ry = zdbg_query_i64(query, "y", 0);
+                int32_t x = (int32_t)(rx < 0 ? 0 : (rx > 10000 ? 10000 : rx));
+                int32_t y = (int32_t)(ry < 0 ? 0 : (ry > 10000 ? 10000 : ry));
                 creq.x0 = x;
                 creq.y0 = y;
                 creq.x1 = x;
                 creq.y1 = y;
                 creq.duration_ms = zdbg_clamp_u32(zdbg_query_i64(query, "ms", 55), 10u, 5000u);
             } else {
-                creq.x0 = (int32_t)zdbg_query_i64(query, "x0", 0);
-                creq.y0 = (int32_t)zdbg_query_i64(query, "y0", 0);
-                creq.x1 = (int32_t)zdbg_query_i64(query, "x1", creq.x0);
-                creq.y1 = (int32_t)zdbg_query_i64(query, "y1", creq.y0);
+                int64_t rx0 = zdbg_query_i64(query, "x0", 0);
+                int64_t ry0 = zdbg_query_i64(query, "y0", 0);
+                creq.x0 = (int32_t)(rx0 < 0 ? 0 : (rx0 > 10000 ? 10000 : rx0));
+                creq.y0 = (int32_t)(ry0 < 0 ? 0 : (ry0 > 10000 ? 10000 : ry0));
+                int64_t rx1 = zdbg_query_i64(query, "x1", creq.x0);
+                int64_t ry1 = zdbg_query_i64(query, "y1", creq.y0);
+                creq.x1 = (int32_t)(rx1 < 0 ? 0 : (rx1 > 10000 ? 10000 : rx1));
+                creq.y1 = (int32_t)(ry1 < 0 ? 0 : (ry1 > 10000 ? 10000 : ry1));
                 creq.duration_ms = zdbg_clamp_u32(zdbg_query_i64(query, "ms", 200), 20u, 5000u);
                 creq.steps = zdbg_clamp_u32(zdbg_query_i64(query, "steps", 12), 1u, 120u);
             }
@@ -1237,6 +1278,20 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             zdbg_send_json(fd, (rc == EAGAIN || rc == EBUSY) ? 409 : 500, "Error", j);
             return;
         }
+        int64_t repeat_ms = zdbg_query_i64(query, "repeat_after_ms", 0);
+        if (repeat_ms >= 500 && repeat_ms <= 15000) {
+            ZdbgDelayedInput *di = (ZdbgDelayedInput *)malloc(sizeof(*di));
+            if (di) {
+                di->req = creq;
+                di->delay_ms = (uint32_t)repeat_ms;
+                pthread_t dt;
+                if (pthread_create(&dt, NULL, zdbg_delayed_input_thread, di) == 0) {
+                    pthread_detach(dt);
+                } else {
+                    free(di);
+                }
+            }
+        }
         char json[1024];
         zdbg_format_status_json(&st, json, sizeof(json));
         zdbg_send_json(fd, 200, "OK", json);
@@ -1248,6 +1303,17 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
         if (!zdbg_query_param(query, "target", target, sizeof(target)) || target[0] == '\0') {
             zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_target\"}\n");
             return;
+        }
+        /* DU-500: Reject control characters / CRLF injection in /api/open target. */
+        if (!zdbg_target_is_safe(target)) {
+            zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_target\"}\n");
+            return;
+        }
+        /* DU-474: Normalize optional "url:" prefix when followed by an explicit URI scheme
+         * (e.g. "url:zizhancompat://gfxprobe" -> "zizhancompat://gfxprobe") so SpringBoard
+         * never treats "url:" as an unsupported URL scheme. */
+        if (strncmp(target, "url:", 4u) == 0 && strstr(target + 4, "://") != NULL) {
+            memmove(target, target + 4, strlen(target + 4) + 1u);
         }
         int rc = zdbg_backend_open_cmd(target);
         if (rc != 0) {
@@ -1646,6 +1712,10 @@ static void *zdbg_accept_loop(void *unused) {
         if (cflags >= 0) {
             (void)fcntl(cfd, F_SETFD, cflags | FD_CLOEXEC);
         }
+#ifdef SO_NOSIGPIPE
+        int nosig = 1;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
         if (__atomic_load_n(&g_zdbg_stop_flag, __ATOMIC_ACQUIRE)) {
             close(cfd);
             break;

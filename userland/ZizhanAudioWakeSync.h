@@ -132,8 +132,10 @@ static inline void zizhan_audio_hal_get_zero_timestamp(
     }
     uint64_t z_origin = st ? __atomic_load_n(&st->zero_origin, __ATOMIC_ACQUIRE) : 0ull;
     uint64_t z_seed = st ? __atomic_load_n(&st->zero_seed, __ATOMIC_ACQUIRE) : 0ull;
-    double period = ticks_per_frame * (double)ZIZHAN_AUDIO_RING_FRAMES;
-    uint64_t origin_host = anchor + (uint64_t)((double)z_origin * ticks_per_frame);
+    double period = (ticks_per_frame > 0.0) ? (ticks_per_frame * (double)ZIZHAN_AUDIO_RING_FRAMES) : 0.0;
+    uint64_t origin_host = (ticks_per_frame > 0.0)
+                               ? (anchor + (uint64_t)((double)z_origin * ticks_per_frame))
+                               : anchor;
     uint64_t wraps = (now_host > origin_host && period > 0.0)
                      ? (uint64_t)((double)(now_host - origin_host) / period)
                      : 0ull;

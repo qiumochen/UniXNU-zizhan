@@ -32,8 +32,8 @@ int pong_thread_sampler_trigger(const char *proc, unsigned seconds) __attribute_
 uint32_t pong_scanout_cover_snapshot(const uint8_t **va_out, uint64_t *phys_out,
                                      uint32_t *w_out, uint32_t *h_out, uint32_t *stride_out);
 int zizhan_display_power_state(void) __attribute__((weak));
-int pong_battery_gauge_snapshot(int32_t *soc_pct, int32_t *vbatt_mv,
-                                int32_t *ibatt_ma, uint32_t *charging_out);
+int pong_battery_status_snapshot(int32_t *soc_pct, int32_t *vbatt_mv,
+                                 int32_t *ibatt_ma, uint32_t *charging_out);
 extern volatile uint32_t pong_cpu_thermal_level;
 extern volatile uint32_t pong_gpu_thermal_level;
 extern volatile uint32_t pong_zc_flipped_tag;
@@ -98,7 +98,7 @@ static void fillStatus(ZizhanDbgStatusResp &st, int32_t op_rc) {
 
   int32_t soc = -1, mv = 0, ma = 0;
   uint32_t chg = 0;
-  if (pong_battery_gauge_snapshot(&soc, &mv, &ma, &chg) == 0) {
+  if (pong_battery_status_snapshot(&soc, &mv, &ma, &chg) == 0) {
     st.batt_soc_pct = soc;
     st.batt_mv = mv;
     st.batt_ma = ma;
@@ -160,7 +160,7 @@ static int fbSnapshot(const void *req_buf, size_t req_len,
 
   if (!src_va || src_w < 64u || src_w > 4096u || src_h < 64u || src_h > 4096u ||
       src_stride < src_w * 4u || src_stride > 16384u) {
-    return EAGAIN;
+    return EBUSY; /* Never return EAGAIN into SYSCTL_PROC: userland_sysctl() loops forever on EAGAIN. */
   }
 
   const uint32_t out_w = src_w / scale;

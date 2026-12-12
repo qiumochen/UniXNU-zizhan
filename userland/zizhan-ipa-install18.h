@@ -57,6 +57,8 @@ typedef struct {
     char     team_id[32];
     uint32_t entitlements_off; /* relative to file start (0 if none) */
     uint32_t entitlements_len;
+    uint32_t der_entitlements_off; /* relative to file start (0 if none) */
+    uint32_t der_entitlements_len;
 } ZizhanMachoReport;
 
 /* --- Compact RFC 6234 SHA-256 (for real CDHash & ad-hoc page hashing) --- */
@@ -73,6 +75,10 @@ static inline uint32_t zizhan_ipa_rotr32(uint32_t x, unsigned n) {
 
 static inline uint32_t zizhan_ipa_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline uint64_t zizhan_ipa_be64(const uint8_t *p) {
+    return ((uint64_t)zizhan_ipa_be32(p) << 32) | (uint64_t)zizhan_ipa_be32(p + 4);
 }
 
 static inline void zizhan_ipa_put_be32(uint8_t *p, uint32_t v) {
@@ -186,19 +192,26 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
     const uint32_t magic_be = zizhan_ipa_be32(buf);
     const uint32_t magic_le = zizhan_ipa_le32(buf);
 
-    if (magic_be == 0xcafebabeu) {
+    if (magic_be == 0xcafebabeu || magic_be == 0xcafebabfu) {
+        const int is_fat64 = (magic_be == 0xcafebabfu);
+        const size_t entry_sz = is_fat64 ? 32u : 20u;
         const uint32_t nfat = zizhan_ipa_be32(buf + 4u);
-        if (nfat == 0u || nfat > 16u || 8u + (size_t)nfat * 20u > len) return ZIZHAN_IPA_ERR_TRUNCATED;
+        if (nfat == 0u || nfat > 16u || 8u + (size_t)nfat * entry_sz > len) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
         int found = 0;
         for (uint32_t i = 0; i < nfat; ++i) {
-            const uint8_t *fa = buf + 8u + (size_t)i * 20u;
+            const uint8_t *fa = buf + 8u + (size_t)i * entry_sz;
             const uint32_t cputype = zizhan_ipa_be32(fa);
-            const uint32_t foff    = zizhan_ipa_be32(fa + 8u);
-            const uint32_t fsize   = zizhan_ipa_be32(fa + 12u);
+            const uint64_t foff  = is_fat64 ? zizhan_ipa_be64(fa + 8u)  : (uint64_t)zizhan_ipa_be32(fa + 8u);
+            const uint64_t fsize = is_fat64 ? zizhan_ipa_be64(fa + 16u) : (uint64_t)zizhan_ipa_be32(fa + 12u);
             if (cputype == 0x0100000cu) { /* CPU_TYPE_ARM64 */
-                if (fsize < 32u || (uint64_t)foff + (uint64_t)fsize > len) return ZIZHAN_IPA_ERR_TRUNCATED;
-                slice_off = foff;
-                slice_len = fsize;
+                if (fsize < 32ull || foff > (uint64_t)len || fsize > (uint64_t)len - foff ||
+                    foff > 0xffffffffull || fsize > 0xffffffffull) {
+                    return ZIZHAN_IPA_ERR_TRUNCATED;
+                }
+                slice_off = (uint32_t)foff;
+                slice_len = (uint32_t)fsize;
                 found = 1;
                 break;
             }
@@ -231,10 +244,14 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
     uint32_t off = 32u;
     const uint32_t end = 32u + sizeofcmds;
     for (uint32_t i = 0; i < ncmds; ++i) {
-        if (off + 8u > end) return ZIZHAN_IPA_ERR_TRUNCATED;
+        if (off > end || end - off < 8u) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
         const uint32_t cmd     = zizhan_ipa_le32(mh + off);
         const uint32_t cmdsize = zizhan_ipa_le32(mh + off + 4u);
-        if (cmdsize < 8u || off + cmdsize > end) return ZIZHAN_IPA_ERR_TRUNCATED;
+        if (cmdsize < 8u || cmdsize > end - off) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
 
         if (cmd == 0x2cu || cmd == 0x21u) { /* LC_ENCRYPTION_INFO_64 (0x2c) or LC_ENCRYPTION_INFO (0x21) */
             if (cmdsize < 20u) return ZIZHAN_IPA_ERR_TRUNCATED;
@@ -259,10 +276,14 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
                     for (uint32_t b = 0; b < sb_cnt; ++b) {
                         const uint32_t btype = zizhan_ipa_be32(sb + 12u + b * 8u);
                         const uint32_t boff  = zizhan_ipa_be32(sb + 16u + b * 8u);
-                        if (boff + 8u > sb_len) continue;
+                        if ((uint64_t)boff + 8ull > sb_len) {
+                            continue;
+                        }
                         const uint32_t bmagic = zizhan_ipa_be32(sb + boff);
                         const uint32_t blen   = zizhan_ipa_be32(sb + boff + 4u);
-                        if (blen < 8u || (uint64_t)boff + (uint64_t)blen > sb_len) continue;
+                        if (blen < 8u || (uint64_t)boff + (uint64_t)blen > sb_len) {
+                            continue;
+                        }
                         if (bmagic == 0xfade0c02u && blen >= 44u) { /* CSMAGIC_CODEDIRECTORY */
                             const uint8_t htype = sb[boff + 37u];
                             /* Prefer SHA-256 (hashType==2) CodeDirectory when multiple exist */
@@ -274,6 +295,9 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
                         } else if (bmagic == 0xfade7171u && blen > 8u) { /* CSMAGIC_EMBEDDED_ENTITLEMENTS */
                             out->entitlements_off = slice_off + dataoff + boff + 8u;
                             out->entitlements_len = blen - 8u;
+                        } else if (bmagic == 0xfade7172u && blen > 8u) { /* CSMAGIC_EMBEDDED_DER_ENTITLEMENTS */
+                            out->der_entitlements_off = slice_off + dataoff + boff + 8u;
+                            out->der_entitlements_len = blen - 8u;
                         }
                     }
                     if (best_cd_len >= 44u) {
@@ -313,13 +337,136 @@ static inline int zizhan_macho_inspect(const uint8_t *buf, size_t len, ZizhanMac
     return ZIZHAN_IPA_OK;
 }
 
+/* Sample-verify existing SHA-256 CodeDirectory code-slot hashes against the Mach-O slice.
+ * Decrypted App Store IPAs mutate page 0 (cryptid -> 0) and decrypted __TEXT pages while leaving
+ * the stale LC_CODE_SIGNATURE behind. Returns 1 only when a SHA-256 CodeDirectory exists and all
+ * sampled code pages match; returns 0 when unsigned, SHA-1-only, malformed, or hash-mismatched. */
+static inline int zizhan_macho_code_sig_valid_sample(const uint8_t *buf, size_t len,
+                                                     const ZizhanMachoReport *rep) {
+    if (!buf || !rep || !rep->has_code_sig) {
+        return 0;
+    }
+    if ((uint64_t)rep->slice_offset + (uint64_t)rep->slice_size > len) {
+        return 0;
+    }
+    if ((uint64_t)rep->cs_offset + (uint64_t)rep->cs_size > rep->slice_size || rep->cs_size < 12u) {
+        return 0;
+    }
+    const uint8_t *mh = buf + rep->slice_offset;
+    const uint8_t *sb = mh + rep->cs_offset;
+    if (zizhan_ipa_be32(sb) != 0xfade0cc0u) {
+        return 0;
+    }
+    const uint32_t sb_len = zizhan_ipa_be32(sb + 4u);
+    const uint32_t sb_cnt = zizhan_ipa_be32(sb + 8u);
+    if (sb_len > rep->cs_size || sb_cnt > 64u || 12ull + (uint64_t)sb_cnt * 8ull > sb_len) {
+        return 0;
+    }
+
+    uint32_t best_cd_off = 0u, best_cd_len = 0u;
+    uint8_t best_htype = 0u;
+    for (uint32_t b = 0u; b < sb_cnt; ++b) {
+        const uint32_t btype = zizhan_ipa_be32(sb + 12u + b * 8u);
+        const uint32_t boff  = zizhan_ipa_be32(sb + 16u + b * 8u);
+        if ((uint64_t)boff + 8ull > sb_len) {
+            continue;
+        }
+        const uint32_t bmagic = zizhan_ipa_be32(sb + boff);
+        const uint32_t blen   = zizhan_ipa_be32(sb + boff + 4u);
+        if (blen < 44u || (uint64_t)boff + (uint64_t)blen > sb_len) {
+            continue;
+        }
+        if (bmagic == 0xfade0c02u) {
+            const uint8_t htype = sb[boff + 37u];
+            if (!best_cd_len || (htype == 2u && best_htype != 2u) || btype == 0x1000u) {
+                best_cd_off = boff;
+                best_cd_len = blen;
+                best_htype = htype;
+            }
+        }
+    }
+    if (!best_cd_len || best_htype != 2u) {
+        return 0;
+    }
+
+    const uint8_t *cd = sb + best_cd_off;
+    const uint32_t hash_off  = zizhan_ipa_be32(cd + 16u);
+    const uint32_t n_slots   = zizhan_ipa_be32(cd + 28u);
+    const uint32_t code_lim  = zizhan_ipa_be32(cd + 32u);
+    const uint8_t  hash_sz   = cd[36u];
+    const uint8_t  page_sh   = cd[39u];
+    if (hash_sz != 32u || page_sh < 12u || page_sh > 14u || n_slots == 0u) {
+        return 0;
+    }
+    if (code_lim == 0u || code_lim > rep->slice_size) {
+        return 0;
+    }
+    if ((uint64_t)hash_off + (uint64_t)n_slots * 32ull > best_cd_len) {
+        return 0;
+    }
+    const size_t page_sz = (size_t)1u << page_sh;
+
+    uint32_t sample_pages[6];
+    unsigned n_samples = 0u;
+    sample_pages[n_samples++] = 0u;
+    if (n_slots > 1u) {
+        sample_pages[n_samples++] = 1u;
+    }
+    if (n_slots > 2u) {
+        sample_pages[n_samples++] = n_slots / 2u;
+    }
+    if (n_slots > 3u) {
+        sample_pages[n_samples++] = n_slots - 1u;
+    }
+    if (rep->has_encryption_info && rep->cryptoff < code_lim) {
+        const uint32_t cp = (uint32_t)((size_t)rep->cryptoff / page_sz);
+        if (cp < n_slots) {
+            sample_pages[n_samples++] = cp;
+        }
+    }
+
+    for (unsigned s = 0u; s < n_samples; ++s) {
+        const uint32_t p = sample_pages[s];
+        const size_t poff = (size_t)p * page_sz;
+        if (poff >= code_lim) {
+            return 0;
+        }
+        const size_t plen = (poff + page_sz <= code_lim) ? page_sz : (code_lim - poff);
+        uint8_t digest[32];
+        zizhan_ipa_sha256(mh + poff, plen, digest);
+        if (memcmp(digest, cd + hash_off + (size_t)p * 32u, 32u) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int zizhan_ipa_ident_mismatch(const ZizhanMachoReport *rep,
+                                            const char *expected_bundle_id) {
+    if (!rep || !expected_bundle_id || !expected_bundle_id[0]) {
+        return 0;
+    }
+    if (!rep->has_code_sig || !rep->signing_id[0]) {
+        return 0;
+    }
+    return strcmp(rep->signing_id, expected_bundle_id) != 0 ? 1 : 0;
+}
+
 /* Compute exact SuperBlob byte bound needed to append an Ad-hoc 4 KiB SHA-256 signature
- * with embedded XML entitlements (application-identifier, keychain-access-groups, application-groups). */
-static inline size_t zizhan_macho_adhoc_blob_bound(size_t code_limit, const char *ident) {
+ * with embedded XML (slot 5) and optional DER (slot 7) entitlements. */
+static inline size_t zizhan_macho_adhoc_blob_bound_ex(size_t code_limit, const char *ident,
+                                                      size_t ent_xml_len, size_t der_ent_len) {
     const size_t id_len = (ident && ident[0]) ? (strlen(ident) + 1u) : 18u;
     const size_t n_slots = (code_limit + 4095u) / 4096u;
-    const size_t cd_len = 88u + ((id_len + 3u) & ~3u) + 5u * 32u + n_slots * 32u;
-    return 28u + cd_len + 640u + 64u;
+    const size_t n_spec = (der_ent_len > 0u) ? 7u : 5u;
+    const size_t cd_len = 88u + ((id_len + 3u) & ~3u) + n_spec * 32u + n_slots * 32u;
+    const size_t ent_cap = (ent_xml_len > 0u) ? ent_xml_len : 640u;
+    const size_t der_cap = (der_ent_len > 0u) ? (8u + der_ent_len) : 0u;
+    return 36u + cd_len + 8u + ent_cap + der_cap + 64u;
+}
+
+static inline size_t zizhan_macho_adhoc_blob_bound(size_t code_limit, const char *ident) {
+    return zizhan_macho_adhoc_blob_bound_ex(code_limit, ident, 0u, 0u);
 }
 
 static inline size_t zizhan_ipa_build_default_entitlements_xml(const char *sig_id, char *out, size_t cap) {
@@ -338,31 +485,52 @@ static inline size_t zizhan_ipa_build_default_entitlements_xml(const char *sig_i
     size_t id_len = 0u;
     while (sig_id && sig_id[id_len] && id_len < 96u) {
         const char c = sig_id[id_len];
-        if (c == '<' || c == '>' || c == '&' || c == '"') break;
+        if (c == '<' || c == '>' || c == '&' || c == '"') {
+            break;
+        }
         ++id_len;
     }
-    if (!out || cap < pfx_len + id_len + mid_len + 1u) return 0u;
+    if (!out || cap < pfx_len + id_len + mid_len + 1u) {
+        return 0u;
+    }
     memcpy(out, kPfx, pfx_len);
-    if (id_len) memcpy(out + pfx_len, sig_id, id_len);
+    if (id_len) {
+        memcpy(out + pfx_len, sig_id, id_len);
+    }
     memcpy(out + pfx_len + id_len, kMid, mid_len);
     out[pfx_len + id_len + mid_len] = '\0';
     return pfx_len + id_len + mid_len;
 }
 
-/* Sign an unsigned thin arm64 Mach-O buffer with an Ad-hoc 4 KiB SHA-256 CodeDirectory +
- * embedded XML Entitlements (CSSLOT_ENTITLEMENTS=5, hashed into special slot -5).
- * `buf` must have capacity `>= cur_len + zizhan_macho_adhoc_blob_bound(cur_len, ident)`.
+/* Sign an unsigned or stale-signature thin arm64 Mach-O buffer with an Ad-hoc 4 KiB SHA-256
+ * CodeDirectory + embedded XML Entitlements (CSSLOT_ENTITLEMENTS=5, special slot -5) and
+ * optional embedded DER Entitlements (CSSLOT_DER_ENTITLEMENTS=7, special slot -7, required by
+ * Darwin 24 csops/SecTaskCopyValueForEntitlement such as CloudKit container identifiers).
+ * Neither `custom_ent_xml` nor `custom_der_ent` may alias `buf`.
  * Returns 0 and writes `*new_len_out` on success. */
-static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_t buf_cap,
-                                             const char *ident, size_t *new_len_out) {
-    if (!buf || !new_len_out || cur_len < 64u) return ZIZHAN_IPA_ERR_ARGS;
+static inline int zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+    uint8_t *buf, size_t cur_len, size_t buf_cap, const char *ident,
+    const uint8_t *custom_ent_xml, size_t custom_ent_len,
+    const uint8_t *custom_der_ent, size_t custom_der_len,
+    size_t *new_len_out) {
+    if (!buf || !new_len_out || cur_len < 64u) {
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
     if (zizhan_ipa_le32(buf) != 0xfeedfacfu || zizhan_ipa_le32(buf + 4u) != 0x0100000cu) {
         return ZIZHAN_IPA_ERR_NOT_MACHO;
+    }
+    if (custom_ent_len > 65536u || (custom_ent_len > 0u && !custom_ent_xml)) {
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+    if (custom_der_len > 65536u || (custom_der_len > 0u && !custom_der_ent)) {
+        return ZIZHAN_IPA_ERR_ARGS;
     }
     const char *sig_id = (ident && ident[0]) ? ident : "com.zizhan.adhoc";
     const uint32_t ncmds      = zizhan_ipa_le32(buf + 16u);
     const uint32_t sizeofcmds = zizhan_ipa_le32(buf + 20u);
-    if (32ull + sizeofcmds > cur_len) return ZIZHAN_IPA_ERR_TRUNCATED;
+    if (ncmds > 4096u || 32ull + (uint64_t)sizeofcmds > cur_len) {
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
 
     uint32_t linkedit_cmd_off = 0;
     uint32_t cs_cmd_off = 0;
@@ -370,10 +538,16 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
     uint64_t text_fileoff = 0, text_filesize = 0;
 
     uint32_t off = 32u;
+    const uint32_t end = 32u + sizeofcmds;
     for (uint32_t i = 0; i < ncmds; ++i) {
+        if (off > end || end - off < 8u) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
         const uint32_t cmd     = zizhan_ipa_le32(buf + off);
         const uint32_t cmdsize = zizhan_ipa_le32(buf + off + 4u);
-        if (cmdsize < 8u || off + cmdsize > 32u + sizeofcmds) return ZIZHAN_IPA_ERR_TRUNCATED;
+        if (cmdsize < 8u || cmdsize > end - off) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
         if (cmd == 0x19u && cmdsize >= 72u) { /* LC_SEGMENT_64 */
             if (memcmp(buf + off + 8u, "__LINKEDIT\0", 11u) == 0) {
                 linkedit_cmd_off = off;
@@ -384,7 +558,9 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
                 if (72ull + (uint64_t)nsects * 80ull <= cmdsize) {
                     for (uint32_t s = 0; s < nsects; ++s) {
                         const uint32_t soff = zizhan_ipa_le32(buf + off + 72u + s * 80u + 48u);
-                        if (soff > 0u && soff < first_sect_fileoff) first_sect_fileoff = soff;
+                        if (soff > 0u && soff < first_sect_fileoff) {
+                            first_sect_fileoff = soff;
+                        }
                     }
                 }
             }
@@ -393,31 +569,48 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
         }
         off += cmdsize;
     }
-    if (!linkedit_cmd_off) return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    if (!linkedit_cmd_off) {
+        return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    }
 
     size_t code_limit = cur_len;
     if (cs_cmd_off) {
         const uint32_t old_off = zizhan_ipa_le32(buf + cs_cmd_off + 8u);
-        if (old_off >= 64u && old_off <= cur_len) code_limit = old_off;
+        if (old_off >= 64u && old_off <= cur_len) {
+            code_limit = old_off;
+        }
     } else {
-        if (32u + sizeofcmds + 16u > first_sect_fileoff) return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
+        if (32u + sizeofcmds + 16u > first_sect_fileoff) {
+            return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
+        }
     }
+    const int has_der = (custom_der_ent != NULL && custom_der_len > 0u) ? 1 : 0;
     /* Align code_limit up to 16 bytes inside __LINKEDIT */
     const size_t aligned_limit = (code_limit + 15u) & ~15u;
     const size_t id_len = strlen(sig_id) + 1u;
     const size_t id_padded = (id_len + 3u) & ~3u;
-    const uint32_t n_special = 5u; /* CSSLOT_ENTITLEMENTS = 5 */
+    const uint32_t n_special = has_der ? 7u : 5u; /* slot 5 = XML, slot 7 = DER */
     const uint32_t n_slots = (uint32_t)((aligned_limit + 4095u) / 4096u);
     const uint32_t cd_hdr_len = 88u; /* CS_CodeDirectory v0x20400 */
     const uint32_t hash_off = cd_hdr_len + (uint32_t)id_padded + n_special * 32u;
     const uint32_t cd_len = hash_off + n_slots * 32u;
 
-    char ent_xml[640];
-    const uint32_t ent_xml_len = (uint32_t)zizhan_ipa_build_default_entitlements_xml(sig_id, ent_xml, sizeof(ent_xml));
+    char default_ent_xml[640];
+    const uint8_t *ent_src = custom_ent_xml;
+    uint32_t ent_xml_len = (uint32_t)custom_ent_len;
+    if (!ent_src || ent_xml_len == 0u) {
+        ent_xml_len = (uint32_t)zizhan_ipa_build_default_entitlements_xml(
+            sig_id, default_ent_xml, sizeof(default_ent_xml));
+        ent_src = (const uint8_t *)default_ent_xml;
+    }
     const uint32_t ent_blob_len = 8u + ent_xml_len;
-    const uint32_t sb_hdr_len = 28u; /* SuperBlob(12) + 2 * BlobIndex(8) */
-    const uint32_t sb_len = sb_hdr_len + cd_len + ent_blob_len;
-    if (!ent_xml_len || aligned_limit + sb_len > buf_cap) return ZIZHAN_IPA_ERR_ARGS;
+    const uint32_t der_blob_len = has_der ? (8u + (uint32_t)custom_der_len) : 0u;
+    const uint32_t sb_cnt = has_der ? 3u : 2u;
+    const uint32_t sb_hdr_len = 12u + sb_cnt * 8u;
+    const uint32_t sb_len = sb_hdr_len + cd_len + ent_blob_len + der_blob_len;
+    if (!ent_xml_len || aligned_limit + sb_len > buf_cap) {
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
 
     if (aligned_limit > code_limit) {
         memset(buf + code_limit, 0, aligned_limit - code_limit);
@@ -436,27 +629,41 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
     /* Update __LINKEDIT filesize and vmsize BEFORE hashing page 0! */
     const uint64_t le_fileoff = zizhan_ipa_le64(buf + linkedit_cmd_off + 40u);
     const uint64_t new_total  = aligned_limit + sb_len;
-    if (new_total < le_fileoff) return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    if (new_total < le_fileoff) {
+        return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    }
     const uint64_t le_filesz  = new_total - le_fileoff;
     const uint64_t le_vmsz    = (le_filesz + 16383ull) & ~16383ull;
     zizhan_ipa_put_le64(buf + linkedit_cmd_off + 32u, le_vmsz);
     zizhan_ipa_put_le64(buf + linkedit_cmd_off + 48u, le_filesz);
 
-    /* Write SuperBlob + CodeDirectory v0x20400 + CSMAGIC_EMBEDDED_ENTITLEMENTS */
+    /* Write SuperBlob + CodeDirectory v0x20400 + XML Entitlements (+ optional DER Entitlements) */
     uint8_t *sb = buf + aligned_limit;
     memset(sb, 0, sb_len);
     zizhan_ipa_put_be32(sb + 0u,  0xfade0cc0u); /* CSMAGIC_EMBEDDED_SIGNATURE */
     zizhan_ipa_put_be32(sb + 4u,  sb_len);
-    zizhan_ipa_put_be32(sb + 8u,  2u);          /* count = 2 */
+    zizhan_ipa_put_be32(sb + 8u,  sb_cnt);
     zizhan_ipa_put_be32(sb + 12u, 0u);          /* CSSLOT_CODEDIRECTORY */
     zizhan_ipa_put_be32(sb + 16u, sb_hdr_len);
     zizhan_ipa_put_be32(sb + 20u, 5u);          /* CSSLOT_ENTITLEMENTS */
     zizhan_ipa_put_be32(sb + 24u, sb_hdr_len + cd_len);
+    if (has_der) {
+        zizhan_ipa_put_be32(sb + 28u, 7u);      /* CSSLOT_DER_ENTITLEMENTS */
+        zizhan_ipa_put_be32(sb + 32u, sb_hdr_len + cd_len + ent_blob_len);
+    }
 
     uint8_t *eb = sb + sb_hdr_len + cd_len;
     zizhan_ipa_put_be32(eb + 0u, 0xfade7171u);  /* CSMAGIC_EMBEDDED_ENTITLEMENTS */
     zizhan_ipa_put_be32(eb + 4u, ent_blob_len);
-    memcpy(eb + 8u, ent_xml, ent_xml_len);
+    memcpy(eb + 8u, ent_src, ent_xml_len);
+
+    uint8_t *deb = NULL;
+    if (has_der) {
+        deb = sb + sb_hdr_len + cd_len + ent_blob_len;
+        zizhan_ipa_put_be32(deb + 0u, 0xfade7172u); /* CSMAGIC_EMBEDDED_DER_ENTITLEMENTS */
+        zizhan_ipa_put_be32(deb + 4u, der_blob_len);
+        memcpy(deb + 8u, custom_der_ent, custom_der_len);
+    }
 
     uint8_t *cd = sb + sb_hdr_len;
     zizhan_ipa_put_be32(cd + 0u,  0xfade0c02u); /* CSMAGIC_CODEDIRECTORY */
@@ -465,7 +672,7 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
     zizhan_ipa_put_be32(cd + 12u, 0x00000002u); /* CS_ADHOC */
     zizhan_ipa_put_be32(cd + 16u, hash_off);    /* hashOffset */
     zizhan_ipa_put_be32(cd + 20u, cd_hdr_len);  /* identOffset */
-    zizhan_ipa_put_be32(cd + 24u, n_special);   /* nSpecialSlots = 5 */
+    zizhan_ipa_put_be32(cd + 24u, n_special);   /* nSpecialSlots = 5 or 7 */
     zizhan_ipa_put_be32(cd + 28u, n_slots);     /* nCodeSlots */
     zizhan_ipa_put_be32(cd + 32u, (uint32_t)aligned_limit); /* codeLimit */
     cd[36u] = 32u;                              /* hashSize = 32 (SHA-256) */
@@ -488,6 +695,10 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
     memcpy(cd + cd_hdr_len, sig_id, id_len);
     /* Special slot -5 (CSSLOT_ENTITLEMENTS) sits at hash_off - 5 * 32 */
     zizhan_ipa_sha256(eb, ent_blob_len, cd + hash_off - 5u * 32u);
+    if (has_der && deb) {
+        /* Special slot -7 (CSSLOT_DER_ENTITLEMENTS) sits at hash_off - 7 * 32 */
+        zizhan_ipa_sha256(deb, der_blob_len, cd + hash_off - 7u * 32u);
+    }
     for (uint32_t p = 0; p < n_slots; ++p) {
         const size_t poff = (size_t)p * 4096u;
         const size_t plen = (poff + 4096u <= aligned_limit) ? 4096u : (aligned_limit - poff);
@@ -496,6 +707,19 @@ static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_
 
     *new_len_out = new_total;
     return ZIZHAN_IPA_OK;
+}
+
+static inline int zizhan_macho_sign_adhoc_4k_with_entitlements(
+    uint8_t *buf, size_t cur_len, size_t buf_cap, const char *ident,
+    const uint8_t *custom_ent_xml, size_t custom_ent_len, size_t *new_len_out) {
+    return zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+        buf, cur_len, buf_cap, ident, custom_ent_xml, custom_ent_len, NULL, 0u, new_len_out);
+}
+
+static inline int zizhan_macho_sign_adhoc_4k(uint8_t *buf, size_t cur_len, size_t buf_cap,
+                                             const char *ident, size_t *new_len_out) {
+    return zizhan_macho_sign_adhoc_4k_with_entitlements_der(buf, cur_len, buf_cap, ident,
+                                                            NULL, 0u, NULL, 0u, new_len_out);
 }
 
 /* Validate and normalize a ZIP entry relative path into `out` (stripping harmless '.'
@@ -551,6 +775,46 @@ static inline int zizhan_ipa_clean_zip_relpath(const char *rel, char *out, size_
         out[out_len < out_cap ? out_len : (out_cap - 1u)] = '\0';
     }
     return (out_len > 0u) ? 1 : 0;
+}
+
+/* DU-512: Validate ZIP End-of-Central-Directory (EOCD) tail bytes before extraction.
+ * Rejects truncated archives (<22 bytes), missing EOCD signature (0x06054b50),
+ * comment length exceeding remaining tail, central-directory offset/size out of bounds,
+ * or entry-count overflow. Returns 1 if valid, 0 if malformed/corrupt. */
+static inline int zizhan_ipa_validate_zip_eocd(const uint8_t *tail, size_t tail_len, uint64_t file_size) {
+    if (!tail || tail_len < 22u || file_size < 22ull) {
+        return 0;
+    }
+    const size_t max_scan = (tail_len > 65557u) ? 65557u : tail_len;
+    for (size_t back = 22u; back <= max_scan; ++back) {
+        const size_t off = tail_len - back;
+        if (tail[off] == 0x50u && tail[off + 1u] == 0x4bu &&
+            tail[off + 2u] == 0x05u && tail[off + 3u] == 0x06u) {
+            const uint16_t comment_len = (uint16_t)((uint16_t)tail[off + 20u] | ((uint16_t)tail[off + 21u] << 8));
+            if (off + 22u + (size_t)comment_len != tail_len) {
+                continue;
+            }
+            const uint32_t cd_size =
+                (uint32_t)tail[off + 12u] |
+                ((uint32_t)tail[off + 13u] << 8) |
+                ((uint32_t)tail[off + 14u] << 16) |
+                ((uint32_t)tail[off + 15u] << 24);
+            const uint32_t cd_off =
+                (uint32_t)tail[off + 16u] |
+                ((uint32_t)tail[off + 17u] << 8) |
+                ((uint32_t)tail[off + 18u] << 16) |
+                ((uint32_t)tail[off + 19u] << 24);
+            /* ZIP64 sentinel (0xffffffff) defers bounds to ZIP64 EOCD locator; accept non-zero file. */
+            if (cd_size == 0xffffffffu || cd_off == 0xffffffffu) {
+                return (file_size >= 98ull) ? 1 : 0;
+            }
+            if ((uint64_t)cd_off + (uint64_t)cd_size > file_size - (uint64_t)back) {
+                return 0;
+            }
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Validate a ZIP entry relative path before extracting into staging:
@@ -707,6 +971,330 @@ static inline int zizhan_ipa_sb_restart_signal_for_step(unsigned step_100ms, uns
         return ZIZHAN_IPA_SB_RESTART_POLL;
     }
     return ZIZHAN_IPA_SB_RESTART_SIGKILL;
+}
+
+/* DU-60: Overwrite upgrade LSInstallType selector (2=Update when already installed, 1=Initial),
+ * data-container UUID-change detector for atomic Documents/Preferences preservation, and
+ * HTTP /uninstall bundle-ID safety gate (blocks com.apple.* and com.zizhan.installer). */
+static inline uint32_t zizhan_ipa_ls_install_type(int already_installed) {
+    if (already_installed != 0) {
+        return 2u;
+    }
+    return 1u;
+}
+
+static inline int zizhan_ipa_needs_data_restore(const char *old_data_path, const char *new_data_path) {
+    if (!old_data_path || old_data_path[0] != '/' || !new_data_path || new_data_path[0] != '/') {
+        return 0;
+    }
+    if (strcmp(old_data_path, new_data_path) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int zizhan_ipa_uninstall_bundle_allowed(const char *bid) {
+    if (!bid || bid[0] == '\0') {
+        return 0;
+    }
+    if (strncmp(bid, "com.apple.", 10u) == 0 || strcmp(bid, "com.zizhan.installer") == 0) {
+        return 0;
+    }
+    size_t len = 0u;
+    int has_dot = 0;
+    for (size_t i = 0u; bid[i] != '\0'; ++i) {
+        const char c = bid[i];
+        const int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+        if (!ok) {
+            return 0;
+        }
+        if (c == '.') {
+            has_dot = 1;
+            if (i == 0u || bid[i - 1u] == '.') {
+                return 0;
+            }
+        }
+        ++len;
+        if (len >= 128u) {
+            return 0;
+        }
+    }
+    if (len < 3u || !has_dot || bid[len - 1u] == '.') {
+        return 0;
+    }
+    return 1;
+}
+
+/* DU-162: Strict HTTP Content-Length parser for :8088 streaming uploads.
+ * Rejects empty, negative, zero, leading '+'/'-', non-digit junk, overflow,
+ * and payloads exceeding max_bytes (12 GiB). Returns 1 on valid length, 0 on invalid, -1 on > max_bytes. */
+static inline int zizhan_ipa_parse_content_length(const char *val, int64_t max_bytes, int64_t *out_len) {
+    if (!val || !out_len || max_bytes <= 0) {
+        return 0;
+    }
+    while (*val == ' ' || *val == '\t') {
+        ++val;
+    }
+    if (*val < '0' || *val > '9') {
+        return 0;
+    }
+    int64_t acc = 0;
+    int overflow = 0;
+    while (*val >= '0' && *val <= '9') {
+        const int d = (int)(*val - '0');
+        if (acc > (INT64_MAX - d) / 10) {
+            overflow = 1;
+        } else {
+            acc = acc * 10 + d;
+        }
+        ++val;
+    }
+    while (*val == ' ' || *val == '\t') {
+        ++val;
+    }
+    if (*val != '\0' && *val != '\r' && *val != '\n') {
+        return 0;
+    }
+    if (overflow || acc > max_bytes) {
+        return -1;
+    }
+    if (acc <= 0) {
+        return 0;
+    }
+    *out_len = acc;
+    return 1;
+}
+
+/* DU-162: Rejects names containing ".part." so uploads cannot collide with atomic temp files. */
+static inline int zizhan_ipa_upload_name_safe(const char *safe_name) {
+    if (!safe_name || safe_name[0] == '\0' || safe_name[0] == '.') {
+        return 0;
+    }
+    if (strstr(safe_name, "..") != NULL || strstr(safe_name, ".part.") != NULL) {
+        return 0;
+    }
+    for (size_t i = 0u; safe_name[i] != '\0'; ++i) {
+        const unsigned char c = (unsigned char)safe_name[i];
+        if (c < 0x20u || c == 0x7fu || c == '/' || c == '\\') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* DU-189: Disk headroom precheck for :8088 upload & install (requires payload + 256 MiB reserve). */
+#define ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES (256ull << 20)
+
+static inline int zizhan_ipa_disk_headroom_ok(uint64_t free_bytes, uint64_t payload_bytes) {
+    if (payload_bytes > UINT64_MAX - ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES) {
+        return 0;
+    }
+    return (free_bytes >= payload_bytes + ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES) ? 1 : 0;
+}
+
+/* DU-189: Canonical :8088 JSON error codes mapped from HTTP status. */
+static inline const char *zizhan_ipa_http_err_code(int http_status) {
+    switch (http_status) {
+        case 400: return "ERR_BAD_REQUEST";
+        case 404: return "ERR_NOT_FOUND";
+        case 405: return "ERR_METHOD_NOT_ALLOWED";
+        case 409: return "ERR_BUSY_INSTALL_IN_PROGRESS";
+        case 411: return "ERR_LENGTH_REQUIRED";
+        case 413: return "ERR_PAYLOAD_TOO_LARGE";
+        case 431: return "ERR_REQUEST_HEADER_FIELDS_TOO_LARGE";
+        case 507: return "ERR_INSUFFICIENT_STORAGE";
+        default:  return "ERR_INSTALL_FAILED";
+    }
+}
+
+/* DU-218: Detect binary (bplist00) vs XML Info.plist safely without out-of-bounds reads.
+ * Returns: 0 = invalid/truncated, 1 = XML plist, 2 = binary bplist00. */
+static inline int zizhan_ipa_plist_detect_format(const uint8_t *buf, size_t len) {
+    if (!buf || len < 8u) {
+        return 0;
+    }
+    if (len >= 40u && memcmp(buf, "bplist00", 8u) == 0) {
+        /* Binary plist trailer is 32 bytes; offset_int_size (trailer[6]) & object_ref_size (trailer[7]) must be 1..8. */
+        const uint8_t *tr = buf + (len - 32u);
+        const uint8_t off_sz = tr[6];
+        const uint8_t ref_sz = tr[7];
+        if ((off_sz == 1u || off_sz == 2u || off_sz == 4u || off_sz == 8u) &&
+            (ref_sz == 1u || ref_sz == 2u || ref_sz == 4u || ref_sz == 8u)) {
+            return 2;
+        }
+        return 0;
+    }
+    size_t i = 0u;
+    if (len >= 3u && buf[0] == 0xefu && buf[1] == 0xbbu && buf[2] == 0xbfu) {
+        i = 3u; /* UTF-8 BOM */
+    }
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+        ++i;
+    }
+    if (i + 5u <= len && memcmp(buf + i, "<?xml", 5u) == 0) {
+        return 1;
+    }
+    if (i + 6u <= len && memcmp(buf + i, "<plist", 6u) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/* DU-218: Sanitize UTF-8 CFBundleDisplayName (preserving valid multi-byte CJK/Emoji while
+ * stripping control chars & path separators, and never splitting a UTF-8 sequence on truncation). */
+static inline size_t zizhan_ipa_display_name_sanitize(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0u) {
+        return 0u;
+    }
+    out[0] = '\0';
+    if (!raw) {
+        return 0u;
+    }
+    size_t w = 0u;
+    const unsigned char *s = (const unsigned char *)raw;
+    while (*s != '\0' && w + 1u < cap) {
+        const unsigned char c = *s;
+        if (c < 0x80u) {
+            if (c >= 0x20u && c != 0x7fu && c != '/' && c != '\\') {
+                out[w++] = (char)c;
+            }
+            ++s;
+            continue;
+        }
+        size_t seq = 0u;
+        if ((c & 0xe0u) == 0xc0u) {
+            seq = 2u;
+        } else if ((c & 0xf0u) == 0xe0u) {
+            seq = 3u;
+        } else if ((c & 0xf8u) == 0xf0u) {
+            seq = 4u;
+        } else {
+            ++s;
+            continue;
+        }
+        int valid = 1;
+        for (size_t k = 1u; k < seq; ++k) {
+            if ((s[k] & 0xc0u) != 0x80u) {
+                valid = 0;
+                break;
+            }
+        }
+        if (!valid) {
+            ++s;
+            continue;
+        }
+        if (w + seq >= cap) {
+            break; /* Do not bisect a multi-byte UTF-8 rune */
+        }
+        for (size_t k = 0u; k < seq; ++k) {
+            out[w++] = (char)s[k];
+        }
+        s += seq;
+    }
+    out[w] = '\0';
+    return w;
+}
+
+/* DU-218: Verify nested .appex/.framework symlink target never escapes the extracted .app root.
+ * bundle_rel_path is relative to .app root (e.g. "Frameworks/Foo.framework/Foo");
+ * link_target is the symlink value (e.g. "Versions/A/Foo" or "../Other.framework/Other"). */
+static inline int zizhan_ipa_nested_symlink_safe(const char *bundle_rel_path, const char *link_target) {
+    if (!bundle_rel_path || !link_target || bundle_rel_path[0] == '\0' || link_target[0] == '\0') {
+        return 0;
+    }
+    if (bundle_rel_path[0] == '/' || link_target[0] == '/' || strstr(bundle_rel_path, "..") != NULL) {
+        return 0;
+    }
+    /* Compute directory depth of bundle_rel_path (number of parent dirs inside .app). */
+    int depth = 0;
+    const char *p = bundle_rel_path;
+    while (*p != '\0') {
+        if (*p == '/') {
+            ++depth;
+        }
+        ++p;
+    }
+    /* Walk link_target segments and ensure depth never drops below 0 (bundle root). */
+    const char *t = link_target;
+    while (*t != '\0') {
+        while (*t == '/') {
+            ++t;
+        }
+        if (*t == '\0') {
+            break;
+        }
+        const char *seg = t;
+        while (*t != '\0' && *t != '/') {
+            if ((unsigned char)*t < 0x20u || *t == '\\') {
+                return 0;
+            }
+            ++t;
+        }
+        const size_t slen = (size_t)(t - seg);
+        if (slen == 1u && seg[0] == '.') {
+            continue;
+        }
+        if (slen == 2u && seg[0] == '.' && seg[1] == '.') {
+            --depth;
+            if (depth < 0) {
+                return 0;
+            }
+        } else {
+            ++depth;
+        }
+    }
+    return 1;
+}
+
+/* DU-273: Pure-C :8088 install concurrency mutex & interrupted .part upload staleness helpers. */
+typedef struct {
+    uint32_t busy;
+    uint32_t conflict_count;
+    uint64_t active_job_id;
+} ZizhanInstallLock;
+
+static inline int zizhan_ipa_install_lock_try_acquire(ZizhanInstallLock *lk, uint64_t job_id) {
+    if (!lk || job_id == 0u) {
+        return 0;
+    }
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&lk->busy, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&lk->conflict_count, 1u, __ATOMIC_RELAXED);
+        return 0; /* Caller returns HTTP 409 Conflict */
+    }
+    lk->active_job_id = job_id;
+    return 1;
+}
+
+static inline int zizhan_ipa_install_lock_release(ZizhanInstallLock *lk, uint64_t job_id) {
+    if (!lk || job_id == 0u) {
+        return 0;
+    }
+    if (__atomic_load_n(&lk->busy, __ATOMIC_ACQUIRE) == 0u || lk->active_job_id != job_id) {
+        return 0;
+    }
+    lk->active_job_id = 0u;
+    __atomic_store_n(&lk->busy, 0u, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static inline int zizhan_ipa_part_is_stale(
+    uint64_t expected_bytes,
+    uint64_t received_bytes,
+    int stream_eof_clean,
+    uint64_t idle_sec,
+    uint64_t max_idle_sec) {
+    if (!stream_eof_clean) {
+        return 1; /* Interrupted upload MUST unlink .part before accepting retries */
+    }
+    if (expected_bytes > 0u && received_bytes != expected_bytes) {
+        return 1; /* Truncated or oversized .part file */
+    }
+    if (max_idle_sec > 0u && idle_sec >= max_idle_sec) {
+        return 1; /* Abandoned .part older than retention window */
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

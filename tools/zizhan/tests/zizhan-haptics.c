@@ -64,6 +64,21 @@ int main(void) {
     assert(chn[(BR_CHNL_APID_STRIDE * 3 + BR_WDATA0) / 4] == 0x00u);
     assert(chn[(BR_CHNL_APID_STRIDE * 3 + BR_CMD) / 4] == br_cmd(BR_OP_EXT_WRITEL, 0x46u, 0));
 
+    /* 6. DU-263: Burst rate-limit / ultra-short pulses (LIGHT/MEDIUM/HEAVY) under dry=1 MUST emit
+     * zero SPMI writes across 64 consecutive triggers, and brownout/ESD fault bit 0x04 MUST abort. */
+    chn[(BR_CHNL_APID_STRIDE * 3 + BR_CMD) / 4] = 0u;
+    const uint32_t pats[3] = { ZHAP_PAT_LIGHT, ZHAP_PAT_MEDIUM, ZHAP_PAT_HEAVY };
+    for (unsigned i = 0u; i < 64u; ++i) {
+        assert(zizhan_haptics_trigger_core(&arb, obs, chn, pats[i % 3u], 1, 1, noop_pause, NULL, &rec) == ZHAP_OK_DRY);
+        assert(rec.writes_attempted == 0u);
+    }
+    assert(chn[(BR_CHNL_APID_STRIDE * 3 + BR_CMD) / 4] == 0u);
+    /* ESD / UVLO fault bit (0x04) must only issue the single 0x66 fault-clear write and halt without playing */
+    obs[(BR_OBS_APID_STRIDE * 3 + BR_RDATA0) / 4] = 0x04u;
+    assert(zizhan_haptics_trigger_core(&arb, obs, chn, ZHAP_PAT_LIGHT, 0, 1, noop_pause, NULL, &rec) == ZHAP_ERR_FAULT);
+    assert(rec.writes_attempted == 1u);
+    assert(chn[(BR_CHNL_APID_STRIDE * 3 + BR_CMD) / 4] == br_cmd(BR_OP_EXT_WRITEL, 0x66u, 0));
+
     puts("PASS zizhan-haptics");
     return 0;
 }

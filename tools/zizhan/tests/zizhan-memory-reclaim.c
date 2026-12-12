@@ -815,6 +815,42 @@ test_tier2_cmdline_downgrade_matrix (void)
           total_t2, total_t1, total_t0, total_nobanks);
 }
 
+static void
+test_du279_overlap_misaligned_and_wrap_fuzz (void)
+{
+  /* DU-279: Reverse/overlapping contract banks, 16 KiB unaligned edges & uint64 wraparound fuzz. */
+  uint8_t tree[256];
+  uint64_t t_off = 0, a_off = 0, ver = 0, gb = 0, gs = 0;
+
+  /* 1. Unaligned non-16KiB base/size in Tier 2 allowed list must be rejected */
+  {
+    struct zizhan_ram_bank bad_align[1] = {
+      { 0x800001000ULL, 0x0FFFE000ULL } /* 4 KiB aligned, NOT 16 KiB aligned */
+    };
+    put_tier1_tree (tree, &t_off, &a_off, bad_align, 1U, 2ULL, 0x880000000ULL, 0x10000ULL);
+    assert (zizhan_mem_contract_valid (tree, sizeof (tree), t_off, a_off, 1U, &ver, &gb, &gs) == 0);
+  }
+  /* 2. Reverse-ordered / overlapping banks must be rejected */
+  {
+    struct zizhan_ram_bank rev_ov[2] = {
+      { 0x840000000ULL, 0x40000000ULL },
+      { 0x800000000ULL, 0x45000000ULL }
+    };
+    put_tier1_tree (tree, &t_off, &a_off, rev_ov, 2U, 1ULL, 0x880000000ULL, 0x10000ULL);
+    assert (zizhan_tier1_contract_valid (tree, sizeof (tree), t_off, a_off, 2U, &gb, &gs) == 0);
+  }
+  /* 3. Zero-size bank & uint64_t base+size wraparound must be rejected */
+  {
+    struct zizhan_ram_bank zero_b[1] = { { 0x800000000ULL, 0ULL } };
+    put_tier1_tree (tree, &t_off, &a_off, zero_b, 1U, 1ULL, 0x880000000ULL, 0x10000ULL);
+    assert (zizhan_tier1_contract_valid (tree, sizeof (tree), t_off, a_off, 1U, &gb, &gs) == 0);
+
+    struct zizhan_ram_bank wrap_b[1] = { { 0xFFFFFFFFFFFF0000ULL, 0x20000ULL } };
+    put_tier1_tree (tree, &t_off, &a_off, wrap_b, 1U, 2ULL, 0x880000000ULL, 0x10000ULL);
+    assert (zizhan_mem_contract_valid (tree, sizeof (tree), t_off, a_off, 1U, &ver, &gb, &gs) == 0);
+  }
+}
+
 int
 main (int argc, char **argv)
 {
@@ -835,6 +871,7 @@ main (int argc, char **argv)
   test_tier2_all_39_nomap_and_holes_rejected (hazards_file);
   test_tier2_dxe_heap_fragmentation_2m_coalesce ();
   test_tier2_cmdline_downgrade_matrix ();
-  printf ("PASS zizhan-memory-reclaim: Tier1+Tier2 cmdline/contract/46-hazards/2MiB-DXE-frag/downgrade suites\n");
+  test_du279_overlap_misaligned_and_wrap_fuzz ();
+  printf ("PASS zizhan-memory-reclaim: Tier1+Tier2 cmdline/contract/46-hazards/2MiB-DXE-frag/downgrade/DU-279 fuzz suites\n");
   return 0;
 }

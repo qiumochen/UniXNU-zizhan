@@ -173,8 +173,38 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
 }
 static OSStatus CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc, const AudioServerPlugInClientInfo *c, AudioObjectID *o) {(void)d; (void)desc; (void)c; (void)o; return kAudioHardwareUnsupportedOperationError;}
 static OSStatus DestroyDevice(AudioServerPlugInDriverRef d, AudioObjectID o) {(void)d; (void)o; return kAudioHardwareUnsupportedOperationError;}
-static OSStatus AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {(void)d; (void)o; (void)c; return 0;}
-static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {(void)d; (void)o; (void)c; return 0;}
+// F-03b (12-02 attended): Safari's playback reached the device's volume but never StartIO, and nothing
+// recorded which processes the audio server attached to this device. Each attach/detach is logged with
+// the client's pid and bundle, so a session that is routed here but never starts IO is visible.
+static atomic_uint gDeviceClients;
+static void logDeviceClient(const char *what, const AudioServerPlugInClientInfo *c, unsigned clients) {
+    char bundle[96] = "?";
+    if (c && c->mBundleID) {
+        if (!CFStringGetCString(c->mBundleID, bundle, sizeof bundle, kCFStringEncodingUTF8)) {
+            bundle[0] = '?';
+            bundle[1] = 0;
+        }
+    }
+    syslog(LOG_NOTICE, "ZizhanAudio HAL: client %s id=%u pid=%d bundle=%s clients=%u io_users=%u", what,
+           c ? (unsigned)c->mClientID : 0u, c ? (int)c->mProcessID : -1, bundle, clients, atomic_load(&gIoUsers));
+}
+static OSStatus AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {
+    (void)d;
+    if (o == kDevice) {
+        logDeviceClient("add", c, atomic_fetch_add(&gDeviceClients, 1u) + 1u);
+    }
+    return 0;
+}
+static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {
+    (void)d;
+    if (o == kDevice) {
+        unsigned clients = atomic_load(&gDeviceClients);
+        while (clients && !atomic_compare_exchange_weak(&gDeviceClients, &clients, clients - 1u)) {
+        }
+        logDeviceClient("remove", c, clients ? clients - 1u : 0u);
+    }
+    return 0;
+}
 static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i) {(void)d; (void)o; (void)a; (void)i; return 0;}
 static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i) {(void)d; (void)o; (void)a; (void)i; return 0;}
 
@@ -209,7 +239,7 @@ static Float32 fromDb(Float32 db) {
     return powf(10.0f, db / 20.0f);
 }
 
-static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
+static OSStatus setPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
                                 const void *q, UInt32 size, const void *data) {
     (void)d; (void)pid; (void)qs; (void)q;
     if (o == kVolume && size >= sizeof(Float32)) {
@@ -249,6 +279,49 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     if (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate)
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
     return kAudioHardwareUnknownPropertyError;
+}
+
+// F-03b / F-06: a refused set (an unsupported rate or format asked while a session is configured) used to
+// be silent. Log each distinct refusal once, with the requested value and the requesting pid.
+static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
+                                const void *q, UInt32 size, const void *data) {
+    if (!a) {
+        return kAudioHardwareIllegalOperationError;
+    }
+    OSStatus r = setPropertyData(d, o, pid, a, qs, q, size, data);
+    if (r) {
+        static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        static struct {AudioObjectID object; UInt32 selector; OSStatus error; Float64 rate; UInt32 channels, flags;} seen[32];
+        static unsigned count;
+        Float64 rate = 0;
+        UInt32 channels = 0, flags = 0;
+        if (data && a->mSelector == kAudioDevicePropertyNominalSampleRate && size >= sizeof(Float64)) {
+            rate = *(const Float64 *)data;
+        } else if (data && size >= sizeof(AudioStreamBasicDescription) &&
+                   (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat)) {
+            const AudioStreamBasicDescription *f = data;
+            rate = f->mSampleRate;
+            channels = f->mChannelsPerFrame;
+            flags = f->mFormatFlags;
+        }
+        pthread_mutex_lock(&lock);
+        unsigned i = 0;
+        for (; i < count; i++) {
+            if (seen[i].object == o && seen[i].selector == a->mSelector && seen[i].error == r &&
+                seen[i].rate == rate && seen[i].channels == channels && seen[i].flags == flags) {
+                break;
+            }
+        }
+        if (i == count && count < 32) {
+            seen[count].object = o; seen[count].selector = a->mSelector; seen[count].error = r;
+            seen[count].rate = rate; seen[count].channels = channels; seen[count++].flags = flags;
+            UInt32 s = a->mSelector;
+            syslog(LOG_NOTICE, "ZizhanAudio HAL: set refused object=%u selector=%c%c%c%c pid=%d rate=%.0f channels=%u flags=0x%x error=%d",
+                   o, (char)(s >> 24), (char)(s >> 16), (char)(s >> 8), (char)s, (int)pid, rate, channels, flags, (int)r);
+        }
+        pthread_mutex_unlock(&lock);
+    }
+    return r;
 }
 
 static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a) {
@@ -463,7 +536,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
 
 // ---- IO ----------------------------------------------------------------------------------------------------------------------------
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
-    (void)d; (void)client;
+    (void)d;
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     OSStatus r = 0;
@@ -496,7 +569,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
     }
     if (!r) gIoUsers++;
     pthread_mutex_unlock(&gLock);
-    syslog(r?LOG_ERR:LOG_NOTICE,"ZizhanAudio HAL: StartIO result=%d",r);
+    syslog(r?LOG_ERR:LOG_NOTICE,"ZizhanAudio HAL: StartIO result=%d client=%u users=%u",r,(unsigned)client,atomic_load(&gIoUsers));
     return r;
 }
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
@@ -555,8 +628,13 @@ static inline int16_t toS16(Float32 v) {
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)o; (void)client; (void)secondary;
-    if (!ready()) return kAudioHardwareNotRunningError;
+    if (!ready() || !main || !info) {
+        return kAudioHardwareNotRunningError;
+    }
     if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream) {
+        if (!gOut) {
+            return kAudioHardwareNotRunningError;
+        }
         const Float32 *src = main;
         uint64_t t = zizhan_audio_hal_reconcile_write_cursor(
             gControl, &gHalSync, (uint64_t)info->mOutputTime.mSampleTime, frames,

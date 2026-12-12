@@ -18,6 +18,7 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include "PongDsiLease.h"
+#include "ZizhanBacklightPolicy.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void PongBacklightStaticInit(void);
@@ -273,7 +274,7 @@ class PongBacklight : public IOService {
                 reads++;
                 if (operation == ReadVerify && returned != sending) { fail("DCS brightness readback differs"); return; }
                 level = returned;
-                if (returned > 0) {
+                if (zizhan_backlight::should_record_saved_level(returned, goal)) {
                     __atomic_store_n(&lastNonZeroLevel, returned, __ATOMIC_RELEASE);
                 }
                 if (probe == 1 && operation == ReadInitial) {
@@ -338,24 +339,23 @@ class PongBacklight : public IOService {
 public:
     bool readLevelForPower(uint32_t *answer) {
         if (!answer || !published || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) return false;
-        uint32_t cur = __atomic_load_n(&level, __ATOMIC_ACQUIRE);
-        if (!cur) {
-            /* CoreBrightness fades brightness to 0 milliseconds before RequestPowerChange(0);
-             * preserve the real pre-fade DBV so unfold/wake restores the actual ambient/slider level. */
-            const uint32_t prev = __atomic_load_n(&lastNonZeroLevel, __ATOMIC_ACQUIRE);
-            if (prev) cur = prev;
-        }
-        *answer = cur;
+        const uint32_t cur = __atomic_load_n(&level, __ATOMIC_ACQUIRE);
+        const uint32_t prev = __atomic_load_n(&lastNonZeroLevel, __ATOMIC_ACQUIRE);
+        /* OBS-01: CoreBrightness fades DBV 1442 -> ... -> 4 -> 0 before RequestPowerChange(0).
+         * Never save 0 or a fade-out tail (< 48); fall back to last visible level or 307 (~15%). */
+        *answer = zizhan_backlight::resolve_power_saved_level(cur, prev);
         return true;
     }
-    bool setLevelForPower(uint32_t target, uint32_t timeout_ms) {
+    bool setLevelForPower(uint32_t target, uint32_t timeout_ms, bool armWakeClamp = true) {
         if (!published || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) return false;
         target = clamped(target);
-        if (target > 0) {
+        if (target >= zizhan_backlight::kMinSavedLevel) {
             __atomic_store_n(&lastNonZeroLevel, target, __ATOMIC_RELEASE);
+        }
+        if (zizhan_backlight::should_arm_wake_clamp(target, armWakeClamp)) {
             __atomic_store_n(&wakeClampLevel, target, __ATOMIC_RELEASE);
-            __atomic_store_n(&wakeClampUntilNs, nowNs() + 2500000000ULL, __ATOMIC_RELEASE);
-        } else {
+            __atomic_store_n(&wakeClampUntilNs, nowNs() + zizhan_backlight::kWakeClampWindowNs, __ATOMIC_RELEASE);
+        } else if (!target || armWakeClamp) {
             __atomic_store_n(&wakeClampUntilNs, 0ULL, __ATOMIC_RELEASE);
         }
         const uint64_t deadline = nowNs() + uint64_t(timeout_ms) * 1000000ULL;
@@ -514,5 +514,11 @@ extern "C" int pong_backlight_level(uint32_t *level) {
 extern "C" int pong_backlight_set(uint32_t level, uint32_t timeout_ms) {
     PongBacklight *service = __atomic_load_n(&gPublishedBacklight, __ATOMIC_ACQUIRE);
     if (!service) return -1;
-    return service->setLevelForPower(level, timeout_ms) ? 0 : -1;
+    return service->setLevelForPower(level, timeout_ms, true) ? 0 : -1;
+}
+
+extern "C" int pong_backlight_set_noclamp(uint32_t level, uint32_t timeout_ms) {
+    PongBacklight *service = __atomic_load_n(&gPublishedBacklight, __ATOMIC_ACQUIRE);
+    if (!service) return -1;
+    return service->setLevelForPower(level, timeout_ms, false) ? 0 : -1;
 }

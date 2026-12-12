@@ -13,8 +13,9 @@ import time
 
 
 class Attach:
-    def __init__(self, root, timeout=150, settle=3, max_kicks=2, kick_interval=35,
-                 initial_wait=25, clock=time.monotonic, pause=time.sleep):
+    def __init__(self, root, timeout=150, settle=3, max_kicks=2, kick_interval=50,
+                 initial_wait=45, clock=time.monotonic, pause=time.sleep,
+                 pre_reset_dwc3=False, zero_fb_max_kicks=0, require_usb_adb=False):
         self.root = Path(root)
         self.clock, self.pause = clock, pause
         self.started = clock()
@@ -23,6 +24,9 @@ class Attach:
         self.max_kicks = max_kicks
         self.kick_interval = kick_interval
         self.initial_wait = initial_wait
+        self.pre_reset_dwc3 = bool(pre_reset_dwc3)
+        self.zero_fb_max_kicks = None if zero_fb_max_kicks is None else int(zero_fb_max_kicks)
+        self.require_usb_adb = bool(require_usb_adb)
         self.serial = os.environ.get("ANDROID_SERIAL")
         self.events = []
         self.previous = None
@@ -120,33 +124,115 @@ class Attach:
             self.pause(max(0, min(1, deadline - self.clock())))
         return False
 
+    def lan_rescue_cmd(self):
+        if os.environ.get("ZIZHAN_DISABLE_LAN_RESCUE") == "1":
+            return None
+        override = os.environ.get("LAN_RESCUE_BIN", "").strip()
+        if override:
+            return [override]
+        script = self.root / "lan-rescue.py"
+        if script.is_file():
+            return ["python3", str(script)]
+        return None
+
+    def list_android_devices(self, adb):
+        result = self.command(adb + ["devices"])
+        if result is None or result.returncode:
+            return None
+        devices = [parts[0] for line in result.stdout.decode(errors="replace").splitlines()
+                   if len(parts := line.split()) == 2 and parts[1] == "device"]
+        if self.serial:
+            devices = [serial for serial in devices if serial == self.serial]
+        return devices
+
     def enter(self):
         if self.wait_ready(self.settle + 2):
             return True
         if self.reason in ("AMBIGUOUS_FASTBOOT", "WRONG_PRODUCT"):
             return False
         adb = [os.environ.get("ADB_BIN", "adb")]
-        result = self.command(adb + ["devices"])
-        if result is None or result.returncode:
-            self.reason = "NO_ANDROID"
-            return False
-        devices = [parts[0] for line in result.stdout.decode(errors="replace").splitlines()
-                   if len(parts := line.split()) == 2 and parts[1] == "device"]
-        if self.serial:
-            devices = [serial for serial in devices if serial == self.serial]
-        if len(devices) != 1:
-            self.reason = "NO_UNIQUE_ANDROID"
-            return False
-        self.serial = devices[0]
-        result = self.command(["bash", str(self.root / "usbkick.sh"), "remember"], 10)
-        self.event("recovery_port", recorded=result is not None and result.returncode == 0)
-        port_recorded = result is not None and result.returncode == 0
-        result = self.command(adb + ["-s", self.serial, "reboot", "bootloader"], 30)
-        if result is None or result.returncode:
-            self.reason = "ADB_REBOOT_FAILED"
-            return False
+        devices = self.list_android_devices(adb)
+        used_lan_reboot = False
+        port_recorded = False
+
+        if devices is None or len(devices) != 1:
+            # Tiered LAN auto-recovery when USB ADB is absent:
+            # 1) probe :8090 -> soft dwc3 usb-reset + bounded wait for USB ADB;
+            # 2) if USB ADB still absent, directly trigger LAN reboot-bootloader.
+            rescue = self.lan_rescue_cmd()
+            if rescue is not None:
+                st = self.command(rescue + ["status"], 8)
+                if st is not None and st.returncode == 0:
+                    self.event("lan_rescue_online")
+                    ur = self.command(rescue + ["usb-reset"], 10)
+                    self.event("lan_usb_reset", ok=ur is not None and ur.returncode == 0)
+                    wait_s = float(os.environ.get("ZIZHAN_LAN_USBRESET_WAIT_S", "12"))
+                    usb_deadline = min(self.deadline, self.clock() + wait_s)
+                    while self.clock() < usb_deadline:
+                        devices = self.list_android_devices(adb)
+                        if devices is not None and len(devices) == 1:
+                            break
+                        self.pause(max(0, min(1.5, usb_deadline - self.clock())))
+                    if devices is None or len(devices) != 1:
+                        if self.require_usb_adb:
+                            # DU-536 (h4lxcnu3 forensics): host USB link is already down even after
+                            # LAN dwc3 reset; refuse blind LAN reboot-bootloader so Android stays usable
+                            # instead of entering a 17-20 min unreachable ABL blackout.
+                            self.event("usb_host_link_down", reason="usb_adb_unrecovered_after_dwc3_reset")
+                            self.reason = "USB_HOST_LINK_DOWN"
+                            return False
+                        rb = self.command(rescue + ["reboot-bootloader"], 15)
+                        if rb is not None and rb.returncode == 0:
+                            used_lan_reboot = True
+                            self.event("lan_reboot_bootloader", reason="usb_adb_missing")
+            if not used_lan_reboot and (devices is None or len(devices) != 1):
+                self.reason = "NO_ANDROID" if devices is None else "NO_UNIQUE_ANDROID"
+                return False
+
+        if not used_lan_reboot:
+            self.serial = devices[0]
+            result = self.command(["bash", str(self.root / "usbkick.sh"), "remember"], 10)
+            port_recorded = result is not None and result.returncode == 0
+            self.event("recovery_port", recorded=port_recorded)
+            if self.pre_reset_dwc3:
+                rescue = self.lan_rescue_cmd()
+                if rescue is not None:
+                    ur = self.command(rescue + ["usb-reset"], 10)
+                    ur_ok = ur is not None and ur.returncode == 0
+                    self.event("lan_pre_reset_dwc3", ok=ur_ok)
+                    if ur_ok:
+                        # A/B evidence (usb-attach-2t141glz PASS vs 6x3i9xh4 FAIL):
+                        # Wait briefly (~2 s) for clean USB disconnect, then reboot directly over LAN
+                        # BEFORE Android re-binds dwc3/ADB — avoiding mid-packet USB ADB teardown!
+                        settle_s = float(os.environ.get("ZIZHAN_PRE_RESET_SETTLE_S", "2"))
+                        self.pause(max(0.0, min(settle_s, max(0.0, self.deadline - self.clock()))))
+                        rb = self.command(rescue + ["reboot-bootloader"], 15)
+                        if rb is not None and rb.returncode == 0:
+                            used_lan_reboot = True
+                            self.event("lan_reboot_bootloader", reason="pre_reset_dwc3_direct")
+            if not used_lan_reboot:
+                result = self.command(adb + ["-s", self.serial, "reboot", "bootloader"], 30)
+                if result is None or result.returncode:
+                    rescue = self.lan_rescue_cmd()
+                    if rescue is not None:
+                        rb = self.command(rescue + ["reboot-bootloader"], 15)
+                        if rb is not None and rb.returncode == 0:
+                            used_lan_reboot = True
+                            self.event("lan_reboot_bootloader", reason="adb_reboot_failed")
+                    if not used_lan_reboot:
+                        self.reason = "ADB_REBOOT_FAILED"
+                        return False
+        else:
+            # Check if a recovery port was already recorded earlier; remember is best-effort.
+            src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+            port_recorded = (
+                (src_root / "logs" / "phone-port.txt").is_file()
+                or (src_root / "work" / "usb-port").is_file()
+                or (self.root / "usbkick.sh").is_file()
+            )
+
         self.previous = None
-        self.event("reboot_dispatched")
+        self.event("reboot_dispatched", via="lan" if used_lan_reboot else "adb")
         if self.wait_ready(self.initial_wait):
             return True
         if self.reason in ("AMBIGUOUS_FASTBOOT", "WRONG_PRODUCT"):
@@ -154,7 +240,11 @@ class Attach:
         if not port_recorded:
             self.reason = "NO_RECORDED_RECOVERY_PORT"
             return False
-        for attempt in range(1, self.max_kicks + 1):
+        seen_any_fb = any((e.get("fastboot_objects") or 0) > 0 for e in self.events if e.get("phase") == "usb")
+        eff_kicks = self.max_kicks
+        if not seen_any_fb and self.zero_fb_max_kicks is not None:
+            eff_kicks = min(eff_kicks, self.zero_fb_max_kicks)
+        for attempt in range(1, eff_kicks + 1):
             if self.clock() >= self.deadline:
                 break
             self.event("recovery_begin", attempt=attempt)
@@ -164,7 +254,7 @@ class Attach:
                 return False
             self.previous = None
             window = (max(0, self.deadline - self.clock())
-                      if attempt == self.max_kicks
+                      if attempt == eff_kicks
                       else min(self.kick_interval, max(0, self.deadline - self.clock())))
             if self.wait_ready(window):
                 return True
@@ -173,36 +263,121 @@ class Attach:
         return False
 
 
+def classify_no_fastboot_hint(events, reason, entered):
+    """Return an actionable diagnostic hint when fastboot never enumerated across bounded kicks (DU-168)."""
+    if reason != "NO_FASTBOOT" or not entered:
+        return ""
+    kicks = [e for e in events if e.get("phase") == "recovery_begin"]
+    seen_fb = any((e.get("fastboot_objects") or 0) > 0 for e in events if e.get("phase") == "usb")
+    if kicks and not seen_fb:
+        return (
+            f"0 fastboot USB objects observed across {len(kicks)} bounded port cycle(s); "
+            "stop USB retries (ABL auto-returns to Android in ~17-20 min) and physically replug front USB-C if recurring"
+        )
+    return ""
+
+
+def build_recovery_summary(events, reason, entered, passed):
+    """Build structured recovery metadata & cooldown recommendation (DU-238 / DU-252)."""
+    kicks = sum(1 for e in events if e.get("phase") == "recovery_begin")
+    seen_fb = any((e.get("fastboot_objects") or 0) > 0 for e in events if e.get("phase") == "usb")
+    t_reb = next((e.get("seconds") for e in events if e.get("phase") == "reboot_dispatched"), None)
+    t_fb1 = next(
+        (e.get("seconds") for e in events if e.get("phase") == "usb" and (e.get("fastboot_objects") or 0) > 0),
+        None,
+    )
+    dt_fb = round(float(t_fb1) - float(t_reb), 3) if (t_reb is not None and t_fb1 is not None and t_fb1 >= t_reb) else None
+    lan_phases = [
+        e.get("phase")
+        for e in events
+        if str(e.get("phase", "")).startswith("lan_")
+    ]
+    wedged = (not passed) and entered and reason == "NO_FASTBOOT" and kicks > 0 and not seen_fb
+    return {
+        "kicks": kicks,
+        "seen_fastboot_objects": seen_fb,
+        "dt_to_fastboot_s": dt_fb,
+        "lan_actions": lan_phases,
+        "needs_physical_replug": wedged,
+        "recommended_cooldown_s": 1080 if wedged else 15,
+    }
+
+
+def collect_cooldown_advisory(tools_dir: Path) -> dict | None:
+    """DU-505: Non-blocking snapshot of lan-rescue preflight-host USB cooldown state for audit logs."""
+    lan_script = Path(os.environ.get("LAN_RESCUE_BIN") or str(tools_dir / "lan-rescue.py"))
+    if not lan_script.is_file():
+        return None
+    try:
+        cmd = ["python3", str(lan_script), "preflight-host"] if lan_script.suffix == ".py" else [str(lan_script), "preflight-host"]
+        res = subprocess.run(
+            cmd,
+            capture_output=True, text=True, timeout=6, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            cd = data.get("usb_cooldown") if isinstance(data, dict) else None
+            if isinstance(cd, dict):
+                return cd
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--enter", action="store_true", help="reboot Android; allow bounded recorded-port cycles")
     parser.add_argument("--timeout", type=float, default=150)
     parser.add_argument("--settle", type=float, default=3)
     parser.add_argument("--max-kicks", type=int, default=2)
-    parser.add_argument("--kick-interval", type=float, default=35)
-    parser.add_argument("--initial-wait", type=float, default=25)
+    parser.add_argument("--kick-interval", type=float, default=50)
+    parser.add_argument("--initial-wait", type=float, default=45)
+    parser.add_argument("--pre-reset-dwc3", action="store_true",
+                        default=os.environ.get("ZIZHAN_PRE_USB_RESET", "0") == "1",
+                        help="opt-in: detach/rebind Android dwc3 over LAN before adb reboot bootloader (DU-252)")
+    parser.add_argument("--zero-fb-max-kicks", type=int, default=None,
+                        help="optional cap on kicks when 0 fastboot USB objects were seen (0 = skip kicks; omitted = use --max-kicks)")
+    parser.add_argument("--require-usb-adb", action="store_true",
+                        default=os.environ.get("ZIZHAN_REQUIRE_USB_ADB", "0") == "1",
+                        help="DU-536: refuse blind LAN reboot-bootloader if wired USB ADB remains absent after LAN usb-reset")
     args = parser.parse_args()
     if (not 10 <= args.timeout <= 240 or not 1 <= args.settle <= 10
-            or not 1 <= args.max_kicks <= 3 or not 1 <= args.kick_interval <= 90
-            or not 1 <= args.initial_wait <= 60):
-        parser.error("timeout 10..240, settle 1..10, max-kicks 1..3, kick-interval 1..90, initial-wait 1..60")
+            or not 0 <= args.max_kicks <= 3 or not 1 <= args.kick_interval <= 90
+            or not 1 <= args.initial_wait <= 60
+            or (args.zero_fb_max_kicks is not None and not 0 <= args.zero_fb_max_kicks <= 3)):
+        parser.error("timeout 10..240, settle 1..10, max-kicks 0..3, kick-interval 1..90, initial-wait 1..60, zero-fb-max-kicks 0..3")
     work = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
     logs = work / "logs"
     logs.mkdir(parents=True, exist_ok=True)
+    tools_dir = Path(__file__).resolve().parent
+    # DU-551: Snapshot cooldown advisory BEFORE mkstemp() so the new 0-byte log never shadows the previous attach log.
+    cooldown_advisory = collect_cooldown_advisory(tools_dir)
     descriptor, name = tempfile.mkstemp(prefix="usb-attach-", suffix=".json", dir=logs)
-    attach = Attach(Path(__file__).resolve().parent, args.timeout, args.settle,
-                    args.max_kicks, args.kick_interval, args.initial_wait)
+    attach = Attach(tools_dir, args.timeout, args.settle,
+                    args.max_kicks, args.kick_interval, args.initial_wait,
+                    pre_reset_dwc3=args.pre_reset_dwc3,
+                    zero_fb_max_kicks=args.zero_fb_max_kicks,
+                    require_usb_adb=args.require_usb_adb)
     passed = False
     try:
         passed = attach.enter() if args.enter else attach.wait_ready(args.timeout)
     finally:
+        hint = "" if passed else classify_no_fastboot_hint(attach.events, attach.reason, args.enter)
+        summary = build_recovery_summary(attach.events, attach.reason, args.enter, passed)
         with os.fdopen(descriptor, "w") as stream:
-            json.dump(dict(status="PASS" if passed else "FAIL" if args.enter else "SKIP",
+            payload = dict(status="PASS" if passed else "FAIL" if args.enter else "SKIP",
                            reason=attach.reason, entered=args.enter,
                            recorded_at=datetime.now().astimezone().isoformat(),
-                           serial=attach.serial, events=attach.events), stream, indent=2)
+                           serial=attach.serial, recovery_summary=summary, events=attach.events)
+            if cooldown_advisory is not None:
+                payload["cooldown_advisory"] = cooldown_advisory
+            if hint:
+                payload["diagnostic_hint"] = hint
+            json.dump(payload, stream, indent=2)
             stream.write("\n")
     print(f"USB attach {'PASS' if passed else attach.reason}; evidence={name}")
+    if hint:
+        print(f"USB attach hint: {hint}")
     return 0 if passed else 2
 
 

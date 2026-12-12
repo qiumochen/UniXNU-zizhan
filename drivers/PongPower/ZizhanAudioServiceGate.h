@@ -125,4 +125,17 @@ static inline uint64_t zizhan_service_daemon_start_frame(uint64_t first_written,
  const uint64_t back=(uint64_t)cushion_periods*ZIZHAN_AUDIO_PERIOD_FRAMES;
  return newest>=fl+back?newest-back:fl;
 }
+/* DU-211: Unattended silence invariant across interrupts, sleep/wake and route
+ * changes. Hardware speaker/receiver output is strictly forbidden whenever
+ * dry_mode != 0 or attended_flag == 0, regardless of wake/resume state. */
+static inline int zizhan_audio_dry_lock_allows_hw_output(int dry_mode,int attended_flag,int waking_from_sleep){
+ (void)waking_from_sleep;
+ if(dry_mode!=0){
+  return 0;
+ }
+ if(attended_flag==0){
+  return 0;
+ }
+ return 1;
+}
 #endif

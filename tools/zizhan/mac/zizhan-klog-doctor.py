@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from datetime import datetime
 import getpass
 import hashlib
 import json
@@ -379,6 +380,40 @@ def _extract_wifi(console_text: str) -> dict[str, Any]:
         re.finditer(r"Pong WiFi18:\s+HTTPS test PASS status=(2\d\d) bytes=(\d+) error=0", console_text)
     )
     dhcp_hits = re.findall(r"wifi-net:\s+in arp (\d+) ip4 (\d+) dhcp (\d+)", console_text)
+    dhcp_link_re = re.compile(
+        r"wifi-net:\s+dhcp\s+link#(\d+)\s+(\S+)\s+first-out\s+(\d+)\s+out\s+(\d+)\s+"
+        r"\(discover\s+(\d+)\s+request\s+(\d+)\)\s+in\s+offer\s+(\d+)\s+nak\s+(\d+)\s+"
+        r"ack-after\s+(\d+)\s+ms"
+    )
+    dhcp_links: dict[int, dict[str, Any]] = {}
+    lost_discover_link_ids: set[int] = set()
+    seen_dhcp_sigs: set[tuple[int, str, int, int]] = set()
+    dhcp_summary_repeat_lines = 0
+    for dm in dhcp_link_re.finditer(console_text):
+        lid = int(dm.group(1))
+        status = dm.group(2)
+        if lid == 0 and status == "pending" and int(dm.group(4)) == 0:
+            continue
+        disc = int(dm.group(5))
+        req = int(dm.group(6))
+        ack_ms = int(dm.group(9))
+        sig = (lid, status, disc, ack_ms)
+        if sig in seen_dhcp_sigs:
+            dhcp_summary_repeat_lines += 1
+        else:
+            seen_dhcp_sigs.add(sig)
+        if status == "lost-discover":
+            lost_discover_link_ids.add(lid)
+        dhcp_links[lid] = {
+            "link": lid,
+            "status": status,
+            "discover_tx": disc,
+            "request_tx": req,
+            "offer_rx": int(dm.group(7)),
+            "nak_rx": int(dm.group(8)),
+            "ack_after_ms": ack_ms,
+        }
+
     err_lines = len(
         re.findall(
             r"PongWifi\[[34]\]:|PongWifi:\s+(?:ath11k start failed=|owned SMMU fault=|association test FAIL)",
@@ -386,11 +421,30 @@ def _extract_wifi(console_text: str) -> dict[str, Any]:
         )
     )
 
+    ack_ms_max = max((v["ack_after_ms"] for v in dhcp_links.values() if v["ack_after_ms"] > 0), default=None)
+    if ack_ms_max is None:
+        dhcp_tier = None
+    elif ack_ms_max <= 4000:
+        dhcp_tier = "direct_fast"
+    elif ack_ms_max <= 15000:
+        dhcp_tier = "backoff_ok"
+    else:
+        dhcp_tier = "slow_recovery"
+
+    runtime_lost_links = sum(1 for lid in lost_discover_link_ids if lid > 1)
     out: dict[str, Any] = {
-        "observed": bool(rt_hits or mhi_hits or https_hits or dhcp_hits),
+        "observed": bool(rt_hits or mhi_hits or https_hits or dhcp_hits or dhcp_links),
         "error_lines": err_lines,
         "https_2xx_count": len(https_hits),
         "https_rx_bytes": sum(int(m.group(2)) for m in https_hits),
+        "dhcp_lost_discover_links": len(lost_discover_link_ids),
+        "dhcp_boot_only_lost_discover": bool(lost_discover_link_ids and runtime_lost_links == 0 and lost_discover_link_ids == {1}),
+        "dhcp_runtime_lost_discover_links": runtime_lost_links,
+        "dhcp_summary_repeat_lines": dhcp_summary_repeat_lines,
+        "dhcp_discover_tx_max": max((v["discover_tx"] for v in dhcp_links.values()), default=None),
+        "dhcp_ack_after_ms": ack_ms_max,
+        "dhcp_tier": dhcp_tier,
+        "dhcp_status": dhcp_links[max(dhcp_links)]["status"] if dhcp_links else None,
     }
     if rt_hits:
         last = rt_hits[-1]
@@ -550,8 +604,111 @@ def _extract_sleep(console_text: str) -> dict[str, Any]:
     exit_ms = [int(r[4]) for r in offline_rows if r[1] == "exit"]
     start_ms = [int(r[4]) for r in offline_rows if r[1] == "start"]
 
+    will_sleeps = len(re.findall(r"ZIZHAN_SLEEP:\s+WILL_SLEEP\b", console_text))
+    sync_boosts = len(re.findall(r"ZIZHAN_STANDBY_BW:\s+sleep-sync-boost\b", console_text))
+
+    trans_re = re.compile(
+        r"(?:\[System Event\]\s+\[(\d+)\]\s+\[INFO\]\s+\[Subsystem:\s+iopmrd\]\s+"
+        r"\[Event:\s+(Start|Finish) Power State Trans\.\]\s+\(ON_STATE->SLEEP_STATE,[^\r\n]*?\bgen\s+(\d+),)"
+        r"|(ZIZHAN_SLEEP:\s+(?:ABORTED|WILL_NOT_SLEEP)\b|PMRD:\s+platform sleep cancelled)"
+    )
+    pending_start: dict[int, int] = {}
+    trans_durations_s: list[float] = []
+    aborted_count = 0
+    for m in trans_re.finditer(console_text):
+        if m.group(4):
+            aborted_count += 1
+            if pending_start:
+                latest_gen = max(pending_start)
+                pending_start.pop(latest_gen, None)
+            continue
+        tick = int(m.group(1))
+        kind = m.group(2)
+        gen = int(m.group(3))
+        if kind == "Start":
+            pending_start[gen] = tick
+        elif kind == "Finish" and gen in pending_start:
+            dt = tick - pending_start.pop(gen)
+            if dt >= 0:
+                trans_durations_s.append(round(dt / 19_200_000.0, 3))
+
+    pmrd_hang: dict[str, Any] = {}
+    rd_m = re.search(
+        r"PMRD_HANG_RD:\s+phase=(0x[0-9a-fA-F]+)\s+traceData=(0x[0-9a-fA-F]+)\s+powerState=(\d+)\s+"
+        r"diskSync=(\d+)\s+diskSyncMs=(\d+)\s+willNotifyStage=(\d+)\s+willNotifyMs=(\d+)",
+        console_text,
+    )
+    if rd_m:
+        pmrd_hang["rd"] = {
+            "phase": rd_m.group(1),
+            "trace_data": rd_m.group(2),
+            "power_state": int(rd_m.group(3)),
+            "disk_sync": int(rd_m.group(4)),
+            "disk_sync_ms": int(rd_m.group(5)),
+            "will_notify_stage": int(rd_m.group(6)),
+            "will_notify_ms": int(rd_m.group(7)),
+        }
+    svc_m = re.search(
+        r"PMRD_HANG_SVC:\s+me=(\S+)\s+state=(\d+)\s+drvCall=(0x[0-9a-fA-F]+)\s+drvBusy=(\d+)\s+"
+        r"pendingAcks=(\d+)\s+calloutSvc=(\S+)\s+calloutDrv=(\S+)\s+calloutReason=(0x[0-9a-fA-F]+)\s+calloutMs=(\d+)",
+        console_text,
+    )
+    if svc_m:
+        pmrd_hang["svc"] = {
+            "me": svc_m.group(1),
+            "state": int(svc_m.group(2)),
+            "drv_call": svc_m.group(3),
+            "drv_busy": int(svc_m.group(4)),
+            "pending_acks": int(svc_m.group(5)),
+            "callout_svc": svc_m.group(6),
+            "callout_drv": svc_m.group(7),
+            "callout_reason": svc_m.group(8),
+            "callout_ms": int(svc_m.group(9)),
+        }
+    susp_m = re.search(
+        r"PMRD_HANG_SUSPEND:\s+active=(\d+)\s+count=(\d+)\s+pid=(-?\d+)\s+name=(\S+)\s+elapsed_ms=(\d+)",
+        console_text,
+    )
+    if susp_m:
+        pmrd_hang["suspend"] = {
+            "active": int(susp_m.group(1)),
+            "count": int(susp_m.group(2)),
+            "pid": int(susp_m.group(3)),
+            "name": susp_m.group(4),
+            "elapsed_ms": int(susp_m.group(5)),
+        }
+    blocked_list = []
+    for bm in re.finditer(
+        r"PMRD_HANG_BLOCKED\[\d+/\d+\]:\s+name=(\S+)\s+state=(\d+)\s+drvCall=(0x[0-9a-fA-F]+)\s+"
+        r"drvBusy=(\d+)\s+pendingAcks=(\d+)",
+        console_text,
+    ):
+        blocked_list.append({
+            "name": bm.group(1),
+            "state": int(bm.group(2)),
+            "drv_call": bm.group(3),
+            "drv_busy": int(bm.group(4)),
+            "pending_acks": int(bm.group(5)),
+        })
+    if blocked_list:
+        pmrd_hang["blocked"] = blocked_list
+
+    slow_events = [
+        m.group(1).strip()
+        for m in re.finditer(r"ZIZHAN_PMRD_SLOW:\s+([^\r\n]+)", console_text)
+    ]
+
     return {
         "wake_count": len(wokes),
+        "will_sleep_count": will_sleeps,
+        "sleep_aborted_count": aborted_count,
+        "sleep_sync_boost_count": sync_boosts,
+        "sleep_trans_count": len(trans_durations_s),
+        "sleep_trans_unfinished": len(pending_start),
+        "sleep_trans_max_s": max(trans_durations_s) if trans_durations_s else 0.0,
+        "sleep_trans_over_5s": sum(1 for d in trans_durations_s if d >= 5.0),
+        "pmrd_hang": pmrd_hang or None,
+        "pmrd_slow_events": slow_events,
         "asleep_ms_total": sum(asleep_list),
         "asleep_ms_max": max(asleep_list) if asleep_list else 0,
         "wdt_pings_total": wdt_pings_tot,
@@ -562,6 +719,55 @@ def _extract_sleep(console_text: str) -> dict[str, Any]:
         "cpu_offline_failed": offline_failed,
         "cpu_exit_median_ms": _median(exit_ms),
         "cpu_start_median_ms": _median(start_ms),
+    }
+
+
+def _extract_compat_guards(console_text: str) -> dict[str, Any]:
+    """Extract Carbon R1/R2, DU-121 & DU-122 daily-use compatibility guard telemetry."""
+    photos_slots = len(re.findall(r"Photos MTLDevice limits guard installed on ", console_text))
+    photos_patched = len(re.findall(r"MTLDevice limits patched maxTex2D=16384x16384", console_text))
+    photos_zero_ctx = len(re.findall(r"Photos PXCreateContext size=0\.000x0\.000", console_text))
+    photos_vk_guards = len(re.findall(r"Photos VisionKit/MPS guard installed on ", console_text))
+    ipc_nonfatal = len(re.findall(r"Pong UI guard:[^\r\n]*\bfatal=0\b", console_text))
+    ipc_fatal = len(re.findall(r"Pong UI guard:[^\r\n]*\bfatal=1\b", console_text))
+
+    video_matches = list(
+        re.finditer(
+            r"ZIZHAN_COMPAT_VIDEO:\s+ok=(\d+)\s+codec=(\S+)\s+frames=(\d+)\s+bytes=(\d+)\s+"
+            r"tracks=(\d+)\s+dur=([0-9.]+)\s+photos_ok=(\d+)",
+            console_text,
+        )
+    )
+    sw_video_ok = 0
+    sw_video_codec: str | None = None
+    sw_video_photos_ok = 0
+    if video_matches:
+        last_v = video_matches[-1]
+        sw_video_ok = int(last_v.group(1))
+        sw_video_codec = last_v.group(2)
+        sw_video_photos_ok = int(last_v.group(7))
+
+    probe5_status = "ABSENT"
+    if re.search(r"ZIZHAN_VPU_PROBE5:\s+PASS\b", console_text):
+        probe5_status = "PASS"
+    elif re.search(r"ZIZHAN_VPU_PROBE5:\s+FAIL\b", console_text):
+        probe5_status = "FAIL"
+    else:
+        steps = re.findall(r"ZIZHAN_VPU_PROBE5:\s+STEP\s+(\S+)", console_text)
+        if steps:
+            probe5_status = f"STEP:{steps[-1]}"
+
+    return {
+        "photos_mtl_guard_slots": photos_slots,
+        "photos_mtl_limits_patched": photos_patched,
+        "photos_zero_ctx_hits": photos_zero_ctx,
+        "photos_vk_mps_guards": photos_vk_guards,
+        "ipc_3p_guard_nonfatal": ipc_nonfatal,
+        "ipc_3p_guard_fatal": ipc_fatal,
+        "sw_video_record_ok": sw_video_ok,
+        "sw_video_record_codec": sw_video_codec,
+        "sw_video_record_photos_ok": sw_video_photos_ok,
+        "vpu_probe5_status": probe5_status,
     }
 
 
@@ -635,8 +841,35 @@ def _extract_vpu(console_text: str) -> dict[str, Any]:
     return out
 
 
-def _extract_redlines(lines: list[str], allow_jetsam_proc: str | None = None) -> dict[str, Any]:
+CORE_DAEMON_GROUP = (
+    r"(?:com\.apple\.(?:backboardd|SpringBoard|locationd|analyticsd|runningboardd|"
+    r"mediaserverd|audiomxd|WindowServer|powerd|thermalmonitord|wifid|bluetoothd|"
+    r"timed|configd|UserEventAgent|installd|containermanagerd|lsd|tccd|securityd|"
+    r"mediaremoted)|UIKitApplication:com\.apple\.Spotlight)"
+)
+CORE_THROTTLE_GROUP = (
+    r"com\.apple\.(?:backboardd|SpringBoard|locationd|analyticsd|runningboardd|"
+    r"mediaserverd|audiomxd|WindowServer|wifid|bluetoothd|timed|configd|UserEventAgent)"
+)
+DHCP_LINK_STALL_RE = re.compile(
+    r"wifi-net:\s+dhcp\s+link#(?P<link>[1-9]\d*)\s+(?P<status>\S+)\s+first-out\s+\d+\s+out\s+\d+\s+"
+    r"\(discover\s+(?P<disc>\d+)\s+request\s+\d+\)\s+in\s+offer\s+\d+\s+nak\s+\d+\s+"
+    r"ack-after\s+(?P<ack>\d+)\s+ms"
+)
+
+
+TELEMETRY_DAEMON_RE = re.compile(
+    r"com\.apple\.(?:analyticsd|audioanalyticsd|awdd|osanalyticshelper)\b"
+)
+
+
+def _extract_redlines(
+    lines: list[str],
+    allow_jetsam_proc: str | None = None,
+    allow_daemon_crash: str | None = None,
+) -> dict[str, Any]:
     allow_rx = re.compile(allow_jetsam_proc) if allow_jetsam_proc else None
+    allow_daemon_rx = re.compile(allow_daemon_crash) if allow_daemon_crash else None
     rules: tuple[tuple[str, re.Pattern[str]], ...] = (
         ("panic", re.compile(r"panic\(cpu \d+|Debugger called:|Invalid kernel stack pointer")),
         ("serror", re.compile(r"\bSError\b|Asynchronous SError|Unhandled implementation")),
@@ -675,17 +908,69 @@ def _extract_redlines(lines: list[str], allow_jetsam_proc: str | None = None) ->
                 r"ZIZHAN_DEBUGD:\s+SpringBoard trial timed out"
             ),
         ),
+        (
+            "core_daemon_crash",
+            re.compile(
+                rf"com\.apple\.xpc\.launchd\|[^\r\n]*\b{CORE_DAEMON_GROUP}\b[^\r\n]*"
+                r"\bexited due to SIG(?:ABRT|SEGV|BUS|ILL|TRAP|SYS|FPE)\b"
+            ),
+        ),
+        (
+            "launchd_throttle",
+            re.compile(
+                rf"com\.apple\.xpc\.launchd\|[^\r\n]*\b{CORE_THROTTLE_GROUP}\b[^\r\n]*"
+                r"Pushing respawn out by \d+ seconds"
+            ),
+        ),
+        (
+            "objc_uncaught_exc",
+            re.compile(
+                r"\*\*\*\s+Terminating app due to uncaught exception\b|"
+                r"libc\+\+abi:\s+terminating due to uncaught exception\b"
+            ),
+        ),
+        ("wifi_dhcp_stall", DHCP_LINK_STALL_RE),
     )
 
     categories: dict[str, Any] = {}
     total_hits = 0
+    ui_core_crash_hits = 0
+    telemetry_bg_crash_hits = 0
     for cat, rx in rules:
         cat_hits: list[dict[str, Any]] = []
+        last_objc_term_line = -100
+        seen_dhcp_stalls: set[tuple[int, str, int, int]] = set()
         for idx, raw_line in enumerate(lines, 1):
-            if not rx.search(raw_line):
+            m = rx.search(raw_line)
+            if not m:
                 continue
             if cat == "jetsam" and allow_rx and allow_rx.search(raw_line):
                 continue
+            if cat in ("core_daemon_crash", "launchd_throttle") and allow_daemon_rx and allow_daemon_rx.search(raw_line):
+                continue
+            if cat == "objc_uncaught_exc":
+                if "Terminating app due to uncaught exception" in raw_line:
+                    last_objc_term_line = idx
+                elif idx - last_objc_term_line <= 8:
+                    # Pair `libc++abi: terminating` directly following `*** Terminating app` as one crash
+                    continue
+            if cat == "wifi_dhcp_stall":
+                lid = int(m.group("link"))
+                status = m.group("status")
+                disc = int(m.group("disc"))
+                ack = int(m.group("ack"))
+                # Severe stall redline: ack > 10s or >=5 lost DHCP discovers; milder lost-discover surfaces as warning
+                if not (ack > 10000 or (status == "lost-discover" and disc >= 5)):
+                    continue
+                sig = (lid, status, disc, ack)
+                if sig in seen_dhcp_stalls:
+                    continue
+                seen_dhcp_stalls.add(sig)
+            if cat == "core_daemon_crash":
+                if TELEMETRY_DAEMON_RE.search(raw_line):
+                    telemetry_bg_crash_hits += 1
+                else:
+                    ui_core_crash_hits += 1
             cat_hits.append({"line": idx, "text": scrub_text(raw_line.strip())[:220]})
         total_hits += len(cat_hits)
         categories[cat] = {
@@ -701,7 +986,253 @@ def _extract_redlines(lines: list[str], allow_jetsam_proc: str | None = None) ->
         "verdict": "PASS" if total_hits == 0 else "FAIL",
         "total_redline_hits": total_hits,
         "non_fatal_soft_watermarks": soft_watermarks,
+        "daemon_crash_breakdown": {
+            "ui_core_hits": ui_core_crash_hits,
+            "telemetry_bg_hits": telemetry_bg_crash_hits,
+        },
         "categories": categories,
+    }
+
+
+def _extract_top_emitters(lines: Sequence[str], top_n: int = 8) -> list[dict[str, Any]]:
+    """DU-75: Rank top klog emitters by byte share to surface ramoops spam sources."""
+    line_cnt: dict[str, int] = {}
+    byte_cnt: dict[str, int] = {}
+    total_bytes = 0
+    launchd_re = re.compile(r"com\.apple\.xpc\.launchd\|[^\r\n]*?\(([^)\[]+)")
+    nslog_re = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+\s+([^\s\[:]+)\[")
+    for ln in lines:
+        sz = len(ln) + 1
+        total_bytes += sz
+        if "com.apple.lskdd" in ln:
+            key = "launchd:com.apple.lskdd"
+        elif "com.apple.wifip2pd" in ln:
+            key = "launchd:com.apple.wifip2pd"
+        elif "com.apple.spaceattributiond" in ln:
+            key = "launchd:com.apple.spaceattributiond"
+        elif "MessagesBlastDoorService" in ln:
+            key = "launchd:MessagesBlastDoorService"
+        elif "WiFiUsageApplicationSession" in ln:
+            key = "wifid:WiFiUsageApplicationSession"
+        elif "native-metal: no device answer" in ln:
+            key = "Turnip:native-metal"
+        elif "PongWifi" in ln:
+            key = "kernel:PongWifi"
+        elif "ZIZHAN_SLPI:" in ln:
+            key = "kernel:ZIZHAN_SLPI"
+        elif "PONG GPU DCVS:" in ln:
+            key = "kernel:PONG_GPU_DCVS"
+        elif "PONG GPU BO:" in ln:
+            key = "kernel:PONG_GPU_BO"
+        elif "com.apple.xpc.launchd|" in ln:
+            m = launchd_re.search(ln)
+            key = "launchd:" + (m.group(1).strip() if m else "other")
+        else:
+            nm = nslog_re.match(ln)
+            if nm:
+                key = "nslog:" + nm.group(1)
+            else:
+                key = ln.split(":", 1)[0].strip()[:36] or "blank"
+        line_cnt[key] = line_cnt.get(key, 0) + 1
+        byte_cnt[key] = byte_cnt.get(key, 0) + sz
+    ranked = sorted(byte_cnt.items(), key=lambda kv: kv[1], reverse=True)[:top_n]
+    return [
+        {
+            "source": k,
+            "bytes": b,
+            "lines": line_cnt[k],
+            "pct": round(100.0 * b / total_bytes, 1) if total_bytes > 0 else 0.0,
+        }
+        for k, b in ranked
+    ]
+
+
+def _detect_clock_jump_s(lines: list[str]) -> int | None:
+    """Detect the largest wall-clock step observed in launchd timestamps (seconds)."""
+    ts_re = re.compile(r"com\.apple\.xpc\.launchd\|(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+")
+    prev_ts: float | None = None
+    max_jump = 0.0
+    for ln in lines:
+        m = ts_re.search(ln)
+        if not m:
+            continue
+        try:
+            cur = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+        except ValueError:
+            continue
+        if prev_ts is not None:
+            delta = abs(cur - prev_ts)
+            if delta > max_jump:
+                max_jump = delta
+        prev_ts = cur
+    return int(round(max_jump)) if max_jump >= 60.0 else None
+
+
+def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
+    """DU-401: Detect Metal GPU window OOM, MiniIOSurface create failures, and nil MTLArchitecture."""
+    oom_re = re.compile(r"\b([A-Za-z0-9_.-]+)\[\d+:\d+\]\s+native-metal:[^\r\n]*?OutOfMemory\(Device\)")
+    oom_procs: list[str] = []
+    oom_count = 0
+    for m in oom_re.finditer(console_text):
+        oom_count += 1
+        p = m.group(1)
+        if p not in oom_procs:
+            oom_procs.append(p)
+    # Also catch generic native-metal OutOfMemory without prefix
+    if oom_count == 0:
+        oom_count = len(re.findall(r"native-metal:[^\r\n]*?OutOfMemory\(Device\)", console_text))
+
+    near_oom_re = re.compile(
+        r"PONG ADRENO:\s+client\s+(\S+)\s+closed\s+slot\s+(\d+)\s+peak\s+(\d+)\s+of\s+(\d+)\s+MiB"
+    )
+    window_near_oom: list[dict[str, Any]] = []
+    for m in near_oom_re.finditer(console_text):
+        peak = int(m.group(3))
+        cap = int(m.group(4))
+        if cap > 0 and cap <= 64 and peak >= cap - 8:
+            window_near_oom.append({
+                "client": m.group(1),
+                "slot": int(m.group(2)),
+                "peak_mib": peak,
+                "window_mib": cap,
+            })
+
+    ms_re = re.compile(
+        r"MiniIOSurface:\s+create failed\s+(0x[0-9a-fA-F]+):\s+(\d+)x(\d+)\s+format\s+(0x[0-9a-fA-F]+)"
+    )
+    minisurf_failures: list[dict[str, Any]] = []
+    minisurf_zero_dim_rejected = 0
+    for m in ms_re.finditer(console_text):
+        w_val = int(m.group(2))
+        h_val = int(m.group(3))
+        if w_val == 0 and h_val == 0:
+            # DU-513: Legitimate kernel rejection of 0x0 surface requests is not an XNU 0057 1D bug.
+            minisurf_zero_dim_rejected += 1
+            continue
+        minisurf_failures.append({
+            "ret": m.group(1),
+            "width": w_val,
+            "height": h_val,
+            "format": m.group(4),
+        })
+
+    mtl_arch_nil_count = len(re.findall(r"Target device architecture is nil", console_text))
+    mps_guard_installed = len(re.findall(r"MPSKernel initWithDevice:\s+guard installed", console_text))
+    mps_init_blocked = len(
+        re.findall(r"MPSKernel initWithDevice:\s+blocked unsupported Metal device", console_text)
+    )
+    mps_assert_re = re.compile(r"MPSKernel\.mm:\d+:\s+failed assertion|Failed to get MPSDevice\.")
+    mps_assert_abort_count = sum(1 for ln in console_text.splitlines() if mps_assert_re.search(ln))
+    return {
+        "metal_oom_count": oom_count,
+        "metal_oom_procs": oom_procs,
+        "window_64m_near_oom": window_near_oom,
+        "minisurf_create_failed": minisurf_failures,
+        "minisurf_zero_dim_rejected": minisurf_zero_dim_rejected,
+        "mtl_arch_nil_count": mtl_arch_nil_count,
+        "mps_guard_installed": mps_guard_installed,
+        "mps_init_blocked": mps_init_blocked,
+        "mps_assert_abort_count": mps_assert_abort_count,
+    }
+
+
+def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
+    """Extract SLPI 7-sensor streaming status, VirtualHID gyro/compass telemetry, and PONG VRR switch counts (DU-321/DU-547/DU-718)."""
+    slpi_lines = re.findall(r"ZIZHAN_SLPI:\s+([^\r\n]+)", console_text)
+    slpi_ready = any("RUNNING" in s or "READY" in s or "sensors=" in s for s in slpi_lines)
+    slpi_errors = sum(1 for s in slpi_lines if "FAIL" in s or "ERR" in s or "TIMEOUT" in s)
+    vrr_enabled = bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text))
+    vrr_target_re = re.compile(
+        r"PONG VRR:\s+target=(\d+)\s+res=(\d+)\s+cur=(\d+)\s+to60=(\d+)\s+to120=(\d+)\s+skips=(\d+)\s+q=(\d+)"
+    )
+    vrr_target_hits = list(vrr_target_re.finditer(console_text))
+    vrr_to60_max = max((int(m.group(4)) for m in vrr_target_hits), default=0)
+    vrr_to120_max = max((int(m.group(5)) for m in vrr_target_hits), default=0)
+    vrr_skips_max = max((int(m.group(6)) for m in vrr_target_hits), default=0)
+    vrr_res_errors = sum(1 for m in vrr_target_hits if int(m.group(2)) != 0)
+    vrr_quarantines = sum(1 for m in vrr_target_hits if int(m.group(7)) != 0)
+    vrr_legacy_switches = re.findall(r"PONG VRR:[^\r\n]*?(?:switch|rate|hz|->)[^\r\n]*", console_text, re.I)
+    vrr_legacy_errors = sum(
+        1 for ln in vrr_legacy_switches if re.search(r"\bres=[1-9]|\bskips=[1-9]|fail|err", ln, re.I)
+    )
+    vrr_events = len(vrr_target_hits) + len(vrr_legacy_switches)
+    vrr_errors = vrr_res_errors + vrr_quarantines + (1 if vrr_skips_max > 0 else 0) + vrr_legacy_errors
+    hid_gyro_opened = bool(re.search(r"Zizhan sensors HID:[^\r\n]*\bgyro opened\b", console_text))
+    hid_compass_opened = bool(re.search(r"Zizhan sensors HID:[^\r\n]*\bcompass opened\b", console_text))
+    hid_gyro_samples = len(re.findall(r"Zizhan sensors HID:\s+gyro\s+-?\d", console_text))
+    hid_compass_samples = len(re.findall(r"Zizhan sensors HID:\s+compass\s+-?\d", console_text))
+    hid_compass_typed_mode = bool(
+        re.search(r"zizhan_hid_gyro_mag=2\b|Zizhan sensors HID:[^\r\n]*(?:compass_type=2|CreateCompassEventWithType|typed compass)", console_text)
+    )
+    cm_acc_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS40_P1:[^\r\n]*\bacc=(\d+)\b", console_text)]
+    cm_gyr_counts = [int(m) for m in re.findall(r"\bgyr=(\d+)\b", console_text)]
+    cm_mag_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS40_P1:[^\r\n]*\bmag=(\d+)\b", console_text)]
+    cm_dm_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS40_P1:[^\r\n]*\bdm=(\d+)\b", console_text)]
+    cm_post_resumed = False
+    for m_s40 in re.finditer(
+        r"ZIZHAN_COMPAT_SENSORS40:\s+ok=(\d+)\s+sec=\d+\s+p1=\d+/\d+/\d+/\d+\s+tot=(\d+)/(\d+)/(\d+)/(\d+)\s+post_resumed=(\d+)",
+        console_text,
+    ):
+        cm_acc_counts.append(int(m_s40.group(2)))
+        cm_gyr_counts.append(int(m_s40.group(3)))
+        cm_mag_counts.append(int(m_s40.group(4)))
+        cm_dm_counts.append(int(m_s40.group(5)))
+        if int(m_s40.group(6)) != 0:
+            cm_post_resumed = True
+    return {
+        "slpi_lines": len(slpi_lines),
+        "slpi_ready": slpi_ready,
+        "slpi_errors": slpi_errors,
+        "vrr_enabled": vrr_enabled,
+        "vrr_target_events": len(vrr_target_hits),
+        "vrr_to60_max": vrr_to60_max,
+        "vrr_to120_max": vrr_to120_max,
+        "vrr_skips_max": vrr_skips_max,
+        "vrr_res_errors": vrr_res_errors,
+        "vrr_quarantines": vrr_quarantines,
+        "vrr_events": vrr_events,
+        "vrr_errors": vrr_errors,
+        "hid_gyro_opened": hid_gyro_opened,
+        "hid_compass_opened": hid_compass_opened,
+        "hid_gyro_samples": hid_gyro_samples,
+        "hid_compass_samples": hid_compass_samples,
+        "hid_compass_typed_mode": hid_compass_typed_mode,
+        "coremotion_acc_max": max(cm_acc_counts) if cm_acc_counts else 0,
+        "coremotion_gyr_max": max(cm_gyr_counts) if cm_gyr_counts else 0,
+        "coremotion_mag_max": max(cm_mag_counts) if cm_mag_counts else 0,
+        "coremotion_dm_max": max(cm_dm_counts) if cm_dm_counts else 0,
+        "coremotion_post_resumed": cm_post_resumed,
+    }
+
+
+def _extract_camera_imx766(console_text: str) -> dict[str, Any]:
+    """Extract IMX766 CSID_0 RDI0 / IFE_0 WM24 diagnostics and OV13B10 fallback telemetry (DU-592)."""
+    diag_lines = re.findall(r"ZIZHAN_CAM_STREAM:\s+IMX766\s+DIAG[^\r\n]*", console_text)
+    ife_lines = re.findall(r"ZIZHAN_CAM_STREAM:\s+IMX766\s+IFE0_DIAG2?[^\r\n]*", console_text)
+    rup_done_seen = False
+    for ln in diag_lines:
+        m = re.search(r"\brdi0=0x([0-9a-fA-F]+)\b", ln)
+        if m and (int(m.group(1), 16) & 0x800000):
+            rup_done_seen = True
+    fifo_pop_seen = False
+    cur_addr_nonzero = False
+    for ln in ife_lines:
+        mf = re.search(r"\bfifo=0x([0-9a-fA-F]+)\b", ln)
+        if mf and int(mf.group(1), 16) in (0, 1):
+            fifo_pop_seen = True
+        mc = re.search(r"\bcur_addr=0x([0-9a-fA-F]+)", ln)
+        if mc and int(mc.group(1), 16) != 0:
+            cur_addr_nonzero = True
+    locked_ife0 = bool(re.search(r"IMX766 C-PHY LOCKED[^\r\n]*\bife0=1\b", console_text))
+    fallback_count = len(re.findall(r"IMX766 CSIPHY0[^\r\n]*fallback to OV13B10", console_text))
+    return {
+        "imx766_diag_count": len(diag_lines),
+        "imx766_ife0_diag_count": len(ife_lines),
+        "imx766_rup_done_seen": rup_done_seen,
+        "imx766_fifo_pop_seen": fifo_pop_seen,
+        "imx766_cur_addr_nonzero": cur_addr_nonzero,
+        "imx766_locked_ife0": locked_ife0,
+        "ov13b10_fallback_count": fallback_count,
     }
 
 
@@ -709,6 +1240,7 @@ def analyze_klog(
     raw_bytes: bytes,
     label: str = "klog",
     allow_jetsam_proc: str | None = None,
+    allow_daemon_crash: str | None = None,
 ) -> dict[str, Any]:
     """Parse one `klog` byte buffer into the canonical 8-dimension doctor report."""
     digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -721,6 +1253,7 @@ def analyze_klog(
             "sha256": digest,
             "overall_verdict": "FAIL",
             "error": "empty_or_whitespace_klog",
+            "warnings": [],
             "redlines": {"verdict": "FAIL", "total_redline_hits": 0, "categories": {}},
         }
 
@@ -729,8 +1262,10 @@ def analyze_klog(
     diag_text = split["diag"]
     all_lines = console_all.splitlines()
 
-    # Slice to the last cold-boot boundary if multiple boots exist in console
-    boot_starts = [i for i, ln in enumerate(all_lines) if "Darwin Kernel Version" in ln]
+    # Slice to the last cold-boot boundary if multiple boots exist in console.
+    # Anchor at line start so a panic dump's "Kernel version: Darwin Kernel Version ..." line
+    # never falsely slices away the pre-panic boot log.
+    boot_starts = [i for i, ln in enumerate(all_lines) if ln.lstrip().startswith("Darwin Kernel Version")]
     prior_panics = 0
     if boot_starts:
         start_idx = boot_starts[-1]
@@ -752,13 +1287,76 @@ def analyze_klog(
     combined_for_gpu = cur_console + ("\n" + diag_text if diag_text else "")
 
     boot = _extract_boot_milestones(cur_lines, ring_wrapped)
+    boot["clock_jump_max_s"] = _detect_clock_jump_s(cur_lines)
     gpu_fence = _extract_gpu_fence(combined_for_gpu)
     dcvs = _extract_dcvs(cur_console)
     wifi = _extract_wifi(cur_console)
     batt = _extract_battery_and_thermal(cur_console)
     sleep = _extract_sleep(cur_console)
     vpu = _extract_vpu(cur_console)
-    redlines = _extract_redlines(cur_lines, allow_jetsam_proc=allow_jetsam_proc)
+    redlines = _extract_redlines(
+        cur_lines,
+        allow_jetsam_proc=allow_jetsam_proc,
+        allow_daemon_crash=allow_daemon_crash,
+    )
+
+    warnings: list[str] = []
+    if wifi.get("dhcp_lost_discover_links", 0) > 0:
+        if wifi.get("dhcp_boot_only_lost_discover"):
+            warnings.append(
+                f"Wi-Fi DHCP 仅开机 link#1 单次 lost-discover（运行期二次断连=0, "
+                f"周期摘要重复={wifi.get('dhcp_summary_repeat_lines', 0)}, "
+                f"discover_max={wifi.get('dhcp_discover_tx_max')}, ack_after={wifi.get('dhcp_ack_after_ms')} ms）"
+            )
+        else:
+            warnings.append(
+                f"Wi-Fi DHCP 发生 lost-discover（links={wifi['dhcp_lost_discover_links']}, "
+                f"runtime_links={wifi.get('dhcp_runtime_lost_discover_links', 0)}, "
+                f"discover_max={wifi.get('dhcp_discover_tx_max')}, ack_after={wifi.get('dhcp_ack_after_ms')} ms）"
+            )
+    elif (wifi.get("dhcp_ack_after_ms") or 0) > 5000:
+        warnings.append(f"Wi-Fi DHCP 确认偏慢（ack_after={wifi.get('dhcp_ack_after_ms')} ms > 5000 ms）")
+    if (boot.get("clock_jump_max_s") or 0) >= 3600:
+        warnings.append(
+            f"检测到大幅墙钟跳变（{boot['clock_jump_max_s']} s，常见于构建时钟到 NTP 同步），注意核查传感器/CoreMotion 稳定性"
+        )
+    if (sleep.get("will_sleep_count") or 0) >= 30:
+        warnings.append(
+            f"检测到高频自动睡眠震荡（will_sleep_count={sleep['will_sleep_count']} >= 30），"
+            "请确认长稳轮次保持亮屏或已启用 ZizhanAutosleepGuard（DU-155）防 IOPMrootDomain 竞态"
+        )
+    if (sleep.get("sleep_trans_max_s") or 0.0) >= 5.0 or (sleep.get("sleep_trans_unfinished") or 0) > 0:
+        warnings.append(
+            f"检测到 ON_STATE->SLEEP_STATE 落盘延迟偏高/未完成（max_s={sleep.get('sleep_trans_max_s')}, "
+            f"over_5s={sleep.get('sleep_trans_over_5s')}, unfinished={sleep.get('sleep_trans_unfinished')}, "
+            f"sync_boost={sleep.get('sleep_sync_boost_count')}），请核查 DU-616 RPMh 深睡降频后移（gpu-v22+）"
+        )
+
+    gpu_anomalies = _extract_gpu_surface_anomalies(cur_console)
+    if gpu_anomalies["metal_oom_count"] > 0 or gpu_anomalies["window_64m_near_oom"]:
+        warnings.append(
+            f"检测到 Metal GPU 窗口显存耗尽/逼近上限（oom={gpu_anomalies['metal_oom_count']}, "
+            f"procs={gpu_anomalies['metal_oom_procs']}, near_64m={len(gpu_anomalies['window_64m_near_oom'])}），"
+            "请核查 ZizhanGpuWindows KindHeavy 256 MiB 槽位分配"
+        )
+    if gpu_anomalies["minisurf_create_failed"]:
+        first_ms = gpu_anomalies["minisurf_create_failed"][0]
+        warnings.append(
+            f"检测到 MiniIOSurface 创建失败（count={len(gpu_anomalies['minisurf_create_failed'])}, "
+            f"first={first_ms['width']}x{first_ms['height']} {first_ms['format']} {first_ms['ret']}），"
+            "若为 height==1 线性缓冲请核查 XNU 0057 1D 宽度补丁"
+        )
+    if gpu_anomalies["mtl_arch_nil_count"] > 0:
+        warnings.append(
+            f"检测到 MTLLoader `Target device architecture is nil` 断言（count={gpu_anomalies['mtl_arch_nil_count']}），"
+            "请核查 NativeBridgeMetalFrontend NBDevice -architecture 修复"
+        )
+    if gpu_anomalies.get("mps_assert_abort_count", 0) > 0:
+        warnings.append(
+            f"检测到 MetalPerformanceShaders `Failed to get MPSDevice` 断言（count={gpu_anomalies['mps_assert_abort_count']}），"
+            "请核查 DU-565 全局 MPSKernel initWithDevice: 守卫（zizhan_mps_guard!=0）"
+        )
+
     if sleep["cpu_off_fail"] > 0 and redlines["verdict"] == "PASS":
         overall = "FAIL"
     else:
@@ -774,14 +1372,138 @@ def analyze_klog(
         "zones": split["zones_present"],
         "prior_boot_panics": prior_panics,
         "overall_verdict": overall,
+        "warnings": warnings,
         "boot_milestones": boot,
         "gpu_fence": gpu_fence,
+        "gpu_bo_pool": _extract_gpu_bo_pool(combined_for_gpu),
         "dcvs": dcvs,
         "wifi": wifi,
         "battery_thermal": batt,
         "sleep": sleep,
         "vpu": vpu,
+        "slpi_vrr": _extract_slpi_vrr(cur_console),
+        "camera_imx766": _extract_camera_imx766(cur_console),
+        "gpu_surface_anomalies": gpu_anomalies,
+        "compat_guards": _extract_compat_guards(cur_console),
+        "cloud_daemons": _extract_cloud_daemons(cur_console),
+        "defaulton_profile_audit": _extract_defaulton_profile_audit(cur_console),
         "redlines": redlines,
+        "top_emitters": _extract_top_emitters(cur_lines),
+    }
+
+
+def _extract_defaulton_profile_audit(console_text: str) -> dict[str, Any]:
+    """DU-748: Audit Default-ON subsystem activation and Default-OFF safety guards from klog."""
+    default_on = {
+        "daily_profile_1": bool(re.search(r"ZIZHAN_DAILY:\s+profile=1\b", console_text)),
+        "sleep_hook": bool(re.search(r"ArmCpu:\s+platform sleep hook installed", console_text)),
+        "chg_ma_1500": bool(re.search(r"chg_ma=1500\b|fcc=(?:1500000|1450000)\b|PongBattery:[^\r\n]*\b1450mA\b", console_text)),
+        "slpi_running": bool(re.search(r"ZIZHAN_SLPI:\s+RUNNING\b", console_text)),
+        "hid_gyro_opened": bool(re.search(r"Zizhan sensors HID:[^\r\n]*\bgyro opened\b", console_text)),
+        "bt_probe_mode4": bool(re.search(r"ZIZHAN_BT_PROBE:\s+RUNNING\s+mode=4\b", console_text)),
+        "audio_service_capture": bool(re.search(r"ZIZHAN_AUDIO_SERVICE:\s+published[^\r\n]*capture=[1-9]\d*", console_text)),
+        "audio_prm_daemon_silent": (
+            bool(re.search(r"ZIZHAN_AUDIO_PRM:\s+RUNNING\b", console_text))
+            and not bool(re.search(r"audio_output=1\b", console_text))
+        ),
+        "cam_stream_raw10": bool(re.search(r"ZIZHAN_CAM_STREAM:\s+registered[^\r\n]*raw10=1\b", console_text)),
+        "panel_120hz_steady": bool(
+            re.search(r"PONG PANEL:\s+timing switch to 120 Hz\b", console_text)
+            and not re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text)
+        ),
+    }
+    default_off_clean = {
+        "no_ife0_locked": not bool(re.search(r"IMX766 C-PHY LOCKED ife0=1", console_text)),
+        "no_gnss_running": not bool(re.search(r"ZIZHAN_GNSS:\s+RUNNING\b", console_text)),
+        "no_mpss_running": not bool(re.search(r"ZIZHAN_MPSS:\s+RUNNING\b", console_text)),
+        "no_audio_output_1": not bool(re.search(r"audio_output=1\b", console_text)),
+        "no_typed_compass_2": not bool(re.search(r"zizhan_hid_gyro_mag=2\b|compass_type=2\b", console_text)),
+        "no_vrr_default_on": not bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text)),
+        "no_als_autobright_spam": not bool(re.search(r"ZIZHAN_SLPI:\s+als-autobright\b", console_text)),
+    }
+    return {
+        "default_on": default_on,
+        "default_on_count": sum(1 for v in default_on.values() if v),
+        "default_on_total": len(default_on),
+        "default_off_clean": default_off_clean,
+        "default_off_all_clean": all(default_off_clean.values()),
+    }
+
+
+CLOUD_DAEMONS_E1 = (
+    "apsd",
+    "akd",
+    "cloudd",
+    "accountsd",
+    "amsaccountsd",
+    "mobileactivationd",
+    "identityservicesd",
+    "fairplaydeviceidentityd",
+)
+
+
+def _extract_gpu_bo_pool(full_text: str) -> dict[str, Any]:
+    """DU-682: Parse PONG GPU BO lines for 1024 MiB pool peak, fallbacks, and scattered spans."""
+    pat = re.compile(
+        r"PONG GPU BO:[^\r\n]*?pool\s+(\d+)\s+MiB,\s+in use\s+(\d+)\s+peak\s+(\d+),\s+"
+        r"pooled\s+\+(\d+)\s+fell back\s+\+(\d+),\s+scattered\s+\+(\d+)\s+\((\d+)\s+spans\)"
+    )
+    matches = list(pat.finditer(full_text))
+    if not matches:
+        return {
+            "samples": 0,
+            "pool_mib": None,
+            "in_use_last_mib": None,
+            "peak_mib": None,
+            "pooled_total": 0,
+            "fell_back_total": 0,
+            "scattered_total": 0,
+            "scattered_spans_total": 0,
+        }
+    return {
+        "samples": len(matches),
+        "pool_mib": int(matches[-1].group(1)),
+        "in_use_last_mib": int(matches[-1].group(2)),
+        "peak_mib": max(int(m.group(3)) for m in matches),
+        "pooled_total": sum(int(m.group(4)) for m in matches),
+        "fell_back_total": sum(int(m.group(5)) for m in matches),
+        "scattered_total": sum(int(m.group(6)) for m in matches),
+        "scattered_spans_total": sum(int(m.group(7)) for m in matches),
+    }
+
+
+def _extract_cloud_daemons(console_text: str) -> dict[str, Any]:
+    """DU-656 (Experiment E1): Read-only lifecycle & MiniAppleKeyStore audit of Apple cloud/push daemons."""
+    daemons: dict[str, dict[str, Any]] = {}
+    for name in CLOUD_DAEMONS_E1:
+        spawns = len(re.findall(rf"com\.apple\.{re.escape(name)} \[\d+\]\).*xpcproxy spawned", console_text))
+        running = len(re.findall(rf"com\.apple\.{re.escape(name)} \[\d+\]\).*service state: running", console_text))
+        exits = re.findall(
+            rf"com\.apple\.{re.escape(name)} \[\d+\]\).*(?:exited|SIG[A-Z0-9]+|jetsam|guard|crash)[^\r\n]*",
+            console_text,
+        )
+        aks_sels = sorted(
+            set(
+                re.findall(
+                    rf"MiniAppleKeyStore:\s+{re.escape(name)}\[\d+\]\s+selector\s+(0x[0-9a-fA-F]+)\s+unsupported",
+                    console_text,
+                )
+            )
+        )
+        crashes = len(
+            re.findall(rf"(?:Pong UI crash|Pong UI guard|EXC_GUARD)[^\r\n]*\b{re.escape(name)}\b", console_text)
+        )
+        daemons[name] = {
+            "spawns": spawns,
+            "running": running,
+            "exit_count": len(exits),
+            "crash_count": crashes,
+            "unsupported_aks_selectors": aks_sels,
+        }
+    return {
+        "daemons": daemons,
+        "running_count": sum(1 for v in daemons.values() if v["running"] > 0),
+        "total_tracked": len(CLOUD_DAEMONS_E1),
     }
 
 
@@ -828,6 +1550,7 @@ def compare_klogs(base_doc: dict[str, Any], cand_doc: dict[str, Any]) -> dict[st
         ("fence_timeouts", "ZC Fence 超时次数", ("gpu_fence", "zc", "fence_timeouts"), "lower", 1.0, 0.5),
         ("gpu_dcvs_changes", "GPU DCVS 变频次数", ("dcvs", "gpu", "total_changes"), "lower", 15.0, 5.0),
         ("wifi_rx_frames", "Wi-Fi 接收帧数", ("wifi", "rx_frames"), "higher", 15.0, 20.0),
+        ("wifi_dhcp_ack_ms", "Wi-Fi DHCP 确认耗时 (ms)", ("wifi", "dhcp_ack_after_ms"), "lower", 25.0, 500.0),
         ("steady_off_usb0_mw", "熄屏纯电池稳态功耗 (mW)", ("battery_thermal", "steady_buckets", "display_off_usb_0", "steady_mw_median"), "lower", 10.0, 50.0),
         ("tsens_max_cpu_c", "TSENS CPU 峰值温度 (°C)", ("battery_thermal", "tsens_max_cpu_c"), "lower", 8.0, 3.0),
         ("asleep_ms_total", "平台深睡累计时长 (ms)", ("sleep", "asleep_ms_total"), "higher", 10.0, 5000.0),
@@ -959,6 +1682,7 @@ def render_single_markdown(doc: dict[str, Any]) -> str:
         ),
         (
             f"| **Wi-Fi 状态** | state=`{wf.get('last_state')}`, RX 帧=`{wf.get('rx_frames')}`, "
+            f"DHCP ack=`{wf.get('dhcp_ack_after_ms')}` ms (lost-discover=`{wf.get('dhcp_lost_discover_links')}`), "
             f"HTTPS 2xx=`{wf.get('https_2xx_count')}`, 错误行=`{wf.get('error_lines')}` |"
         ),
         (
@@ -976,12 +1700,20 @@ def render_single_markdown(doc: dict[str, Any]) -> str:
             f"1080p HEVC=`{vp['hevc_1080p_fps']}` fps (`p50={vp['hevc_1080p_p50_us']}` us), "
             f"`auto_offs`=`{vp['auto_offs']}`, `quarantine`=`{vp['quarantine_max']}` |"
         ),
-        "",
-        "## 2. 零容忍红线门禁（8 项）",
-        "",
-        "| 红线类别 | 命中次数 | 首次出现行 | 样本摘要 |",
-        "| --- | ---: | ---: | --- |",
     ]
+    if doc.get("warnings"):
+        lines.extend(["", "> [!WARNING]"])
+        for w in doc["warnings"]:
+            lines.append(f"> - {w}")
+    lines.extend(
+        [
+            "",
+            f"## 2. 零容忍红线门禁（{len(rl['categories'])} 项）",
+            "",
+            "| 红线类别 | 命中次数 | 首次出现行 | 样本摘要 |",
+            "| --- | ---: | ---: | --- |",
+        ]
+    )
     for cat, info in rl["categories"].items():
         sample_s = info["samples"][0]["text"].replace("|", "\\|") if info["samples"] else "-"
         fl = str(info["first_line"]) if info["first_line"] is not None else "-"
@@ -1047,6 +1779,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--candidate", help="Candidate klog B path for A/B comparison")
     p.add_argument("--label", help="Custom label in single-log mode")
     p.add_argument("--allow-jetsam-proc", default=None, help="Regex of controlled test processes exempted from Jetsam redline")
+    p.add_argument("--allow-daemon-crash", default=None, help="Regex of controlled test daemons exempted from core_daemon_crash/launchd_throttle")
     p.add_argument("--json", dest="json_out", help="Write structured JSON report to path")
     p.add_argument("--md", dest="md_out", help="Write Markdown summary report to path")
     p.add_argument("--strict", action="store_true", help="Exit 1 on metric regressions in A/B mode as well as redlines")
@@ -1065,8 +1798,18 @@ def main(argv: list[str] | None = None) -> int:
         pa, pb = Path(args.baseline), Path(args.candidate)
         if not pa.is_file() or not pb.is_file():
             parser.error("Both --baseline and --candidate must be existing files")
-        doc_a = analyze_klog(pa.read_bytes(), label=pa.stem, allow_jetsam_proc=args.allow_jetsam_proc)
-        doc_b = analyze_klog(pb.read_bytes(), label=pb.stem, allow_jetsam_proc=args.allow_jetsam_proc)
+        doc_a = analyze_klog(
+            pa.read_bytes(),
+            label=pa.stem,
+            allow_jetsam_proc=args.allow_jetsam_proc,
+            allow_daemon_crash=args.allow_daemon_crash,
+        )
+        doc_b = analyze_klog(
+            pb.read_bytes(),
+            label=pb.stem,
+            allow_jetsam_proc=args.allow_jetsam_proc,
+            allow_daemon_crash=args.allow_daemon_crash,
+        )
         payload = compare_klogs(doc_a, doc_b)
         md_text = render_ab_markdown(payload)
         rc = 0 if payload["overall_verdict"] == "PASS" else 1
@@ -1078,7 +1821,12 @@ def main(argv: list[str] | None = None) -> int:
         pk = Path(args.klog)
         if not pk.is_file():
             parser.error(f"klog file not found: {pk}")
-        doc = analyze_klog(pk.read_bytes(), label=args.label or pk.stem, allow_jetsam_proc=args.allow_jetsam_proc)
+        doc = analyze_klog(
+            pk.read_bytes(),
+            label=args.label or pk.stem,
+            allow_jetsam_proc=args.allow_jetsam_proc,
+            allow_daemon_crash=args.allow_daemon_crash,
+        )
         payload = doc
         md_text = render_single_markdown(doc)
         rc = 0 if doc["overall_verdict"] == "PASS" else 1

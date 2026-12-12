@@ -17,6 +17,9 @@ enum {
     PONG_WIFI_MSI_MAX_STRIKES       = 8u,
     PONG_WIFI_FALLBACK_IDLE_MS      = 20u,
     PONG_WIFI_FALLBACK_RAISE_MS     = 25u,
+    PONG_WIFI_ACTIVE_BURST_MS       = 120u,
+    PONG_WIFI_ACTIVE_IDLE_MS        = 2u,
+    PONG_WIFI_ACTIVE_RAISE_MS       = 2u,
     PONG_WIFI_WAKE_BOOST_MS         = 2000u,
     PONG_WIFI_SLEEP_DRAIN_WAIT_MS   = 150u,
     PONG_WIFI_BUSY_BURST_MAX        = 16u,
@@ -134,6 +137,16 @@ static inline int pong_wifi_want_ps(uint32_t ps_mode,
     return display_off ? 1 : 0;
 }
 
+static inline int pong_wifi_want_ps_dhcp(uint32_t ps_mode,
+                                         int display_off,
+                                         int system_asleep,
+                                         int wake_boost,
+                                         int dhcp_pending)
+{
+    return pong_wifi_want_ps(ps_mode, display_off, system_asleep,
+                             (wake_boost || dhcp_pending) ? 1 : 0);
+}
+
 static inline uint32_t pong_wifi_effective_idle_ms(uint32_t base_idle_ms,
                                                    int display_off,
                                                    int wake_boost,
@@ -158,6 +171,12 @@ static inline uint32_t pong_wifi_effective_raise_ms(uint32_t base_raise_ms,
     return eff;
 }
 
+static inline int pong_wifi_in_active_burst(uint64_t now_ms, uint64_t last_activity_ms)
+{
+    return (last_activity_ms != 0ull && now_ms >= last_activity_ms &&
+            (now_ms - last_activity_ms) < (uint64_t)PONG_WIFI_ACTIVE_BURST_MS) ? 1 : 0;
+}
+
 static inline uint32_t pong_wifi_effective_idle_ms_state(uint32_t base_idle_ms,
                                                          int display_off,
                                                          int wake_boost,
@@ -167,6 +186,33 @@ static inline uint32_t pong_wifi_effective_idle_ms_state(uint32_t base_idle_ms,
     uint32_t eff = pong_wifi_effective_idle_ms(base_idle_ms, display_off, wake_boost, msi_masked);
     if (unassoc_idle && !wake_boost && !msi_masked && eff < PONG_WIFI_UNASSOC_IDLE_MIN_MS) {
         eff = PONG_WIFI_UNASSOC_IDLE_MIN_MS;
+    }
+    return eff;
+}
+
+static inline uint32_t pong_wifi_effective_idle_ms_active(uint32_t base_idle_ms,
+                                                          int display_off,
+                                                          int wake_boost,
+                                                          int msi_masked,
+                                                          int unassoc_idle,
+                                                          int active_burst)
+{
+    uint32_t eff = pong_wifi_effective_idle_ms_state(base_idle_ms, display_off, wake_boost, msi_masked, unassoc_idle);
+    if (active_burst && !display_off && !unassoc_idle && eff > PONG_WIFI_ACTIVE_IDLE_MS) {
+        eff = PONG_WIFI_ACTIVE_IDLE_MS;
+    }
+    return eff;
+}
+
+static inline uint32_t pong_wifi_effective_raise_ms_active(uint32_t base_raise_ms,
+                                                           int display_off,
+                                                           int wake_boost,
+                                                           int msi_masked,
+                                                           int active_burst)
+{
+    uint32_t eff = pong_wifi_effective_raise_ms(base_raise_ms, display_off, wake_boost, msi_masked);
+    if (active_burst && !display_off && eff > PONG_WIFI_ACTIVE_RAISE_MS) {
+        eff = PONG_WIFI_ACTIVE_RAISE_MS;
     }
     return eff;
 }

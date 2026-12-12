@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SUITES: tuple[str, ...] = (
     "zizhan-klog-doctor.py",
     "zizhan-crash-triage.py",
+    "zizhan-pre-attended-smoke.py",
     "zizhan-telemetry-snap.py",
     "zizhan-ipa-compat.py",
 )

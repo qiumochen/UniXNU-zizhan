@@ -15,6 +15,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include "../ArmDTPlatform/ZizhanDailyProfile.h"
 #include <string.h>
 #include "ZizhanFat.h"
 #include "QcomGlink.h"
@@ -33,7 +34,7 @@ extern "C" int pong_adsp_slpi_load_state(int on);
 extern "C" int zizhan_display_power_state(void) __attribute__((weak));
 extern "C" int zizhan_outer_lid_closed(void) __attribute__((weak));
 extern "C" int pong_backlight_level(uint32_t *level);
-extern "C" int pong_backlight_set(uint32_t level, uint32_t timeout_ms);
+extern "C" int pong_backlight_set_noclamp(uint32_t level, uint32_t timeout_ms);
 /* SENS-03, bsd/dev/pong_input.c (XNU patch 0038): /dev/zizhan-sensors for the HID bridge in backboardd (userland/touch.c) */
 extern "C" void zizhan_sensor_post(uint32_t kind, int32_t a, int32_t b, int32_t c);
 extern "C" bool zizhan_sensors_device_ready(void);
@@ -487,7 +488,7 @@ void snsEvent(const uint8_t *d, uint32_t n) {
             uint32_t cur_bl = 0, target_bl = 0;
             if (pong_backlight_level(&cur_bl) == 0 &&
                 zizhan_slpi_sensors::step_autobright(gAutoBright, lux_m, cur_bl, nowMs(), &target_bl)) {
-              const int brc = pong_backlight_set(target_bl, 400);
+              const int brc = pong_backlight_set_noclamp(target_bl, 400);
               IOLog("ZIZHAN_SLPI: als-autobright lux_milli=%d bl %u -> %u rc=%d updates=%u\n",
                     lux_m, cur_bl, target_bl, brc, gAutoBright.updates);
             }
@@ -1660,10 +1661,24 @@ extern "C" void zizhan_slpi_start(void) {
   if (PE_parse_boot_argn("zizhan_hinge_sim", &hingeSim, sizeof hingeSim) && hingeSim >= 20u && hingeSim <= 600u) {
     gHingeSimStartS = hingeSim;
   }
-  if (!PE_parse_boot_argn("zizhan_slpi", &mode, sizeof mode) || mode < 1 || mode > 4) return;
+  const bool explicitSlpi = PE_parse_boot_argn("zizhan_slpi", &mode, sizeof mode);
+  if (!explicitSlpi) {
+    (void)PE_parse_boot_argn("zizhan_modem", &modem, sizeof modem);
+    if (modem != 0u) {
+      IOLog("ZIZHAN_SLPI: SKIP zizhan_modem=%u active (explicit zizhan_slpi required)\n", modem);
+      return;
+    }
+    if (!zizhan_daily::profile_on()) {
+      return;
+    }
+    mode = zizhan_daily::kSlpiMode;
+  }
+  if (mode < 1 || mode > 4) {
+    return;
+  }
   gSlpiMode = mode;
-  (void)PE_parse_boot_argn("zizhan_als_autobright", &gAlsAutoBright, sizeof gAlsAutoBright);
-  if (PE_parse_boot_argn("zizhan_sensors_all", &all, sizeof all) && all == 1u) {
+  (void)zizhan_daily::arg("zizhan_als_autobright", &gAlsAutoBright, zizhan_daily::kAlsAutoBright);
+  if (zizhan_daily::arg("zizhan_sensors_all", &all, zizhan_daily::kSensorsAll) && all == 1u) {
     gGyroWant = 1;
     gMagWant = 1;
     gBaroWant = 1;

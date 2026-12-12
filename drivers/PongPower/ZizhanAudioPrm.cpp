@@ -9,6 +9,7 @@
 #include <kern/clock.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include "../ArmDTPlatform/ZizhanDailyProfile.h"
 #include "ShengAdsp.h"
 #include "ZizhanAudioPrm.h"
 #include "ZizhanAudioService.h"
@@ -460,10 +461,11 @@ static int echo_receive(volatile uint8_t *dma,uint64_t tagged,const uint8_t *dat
  unsigned k=2;for(unsigned i=0;i<2;++i){if(raw.token==echo_token[i]){k=i;}}
  if(k==2){return 0;}
  auto &e=echo_stats;++e.read_dones;
- if(raw.payload_bytes>=24){
-  const uint32_t status=zizhan_tdm_le32(raw.payload),size=zizhan_tdm_le32(raw.payload+16),offset=zizhan_tdm_le32(raw.payload+20);
+ if(raw.payload_bytes>=20){
+  /* AR_OP_READ_DONE V2: +0 status, +4/+8 buf_addr, +12 handle, +16 data_size, +20/+24 timestamp_us. */
+  const uint32_t status=zizhan_tdm_le32(raw.payload),size=zizhan_tdm_le32(raw.payload+16);
   if(status){++e.status;}
-  if(size<=0x2000u&&offset<=0x2000u&&offset+size<=0x2000u){e.bytes+=size;const volatile uint8_t *d=dma+0xC000u+k*0x2000u+offset;
+  if(size<=0x2000u){e.bytes+=size;const volatile uint8_t *d=dma+0xC000u+k*0x2000u;
    for(unsigned f=0;f+4<=size;f+=4,++e.frames){   /* ACDB TX: 2ch 16-bit interleaved */
     for(unsigned c=0;c<2;++c){const int16_t v=int16_t(d[f+2*c]|(d[f+2*c+1]<<8));const unsigned a=unsigned(v<0?-v:v);
      if(a>e.maxabs[c]){e.maxabs[c]=a;}if(v){++e.nonzero[c];}if(a>=128){++e.loud[c];}
@@ -1049,7 +1051,7 @@ __attribute__((noinline)) bool graph_round(){
  if(stream_cfg){n=loop==3?zizhan_pcm_dec_cnv_config(b,sizeof b,0x7a30000du):(loop==1||loop==2)?zizhan_pcm_loopback_config(b,sizeof b,0x7a30000du,loop==1?1u:0u):zizhan_pcm_dec_cnv_config(b,sizeof b,0x7a30000du);
   if(!n||!graph_send(b,n,AR_OP_SET_CFG,0x7a30000du,ZizhanPcmPort)){return false;}++o.graph_acks;}
  IOLog("ZIZHAN_AUDIO_GRAPH: stream decoder=%u dec=%x cnv=%x\n",dec,dec?(unsigned)ZizhanPcmDecIid:0u,dec?(unsigned)ZizhanPcmCnvIid:0u);
- unsigned echo=0;if(o.mode!=41||!PE_parse_boot_argn("zizhan_audio_echo",&echo,sizeof echo)||echo!=1){echo=0;}
+ unsigned echo=0;if(o.mode!=41||!PE_parse_boot_argn("zizhan_audio_echo",&echo,sizeof echo)||(echo!=1&&echo!=2)){echo=0;}
  {unsigned dry=0;if(!PE_parse_boot_argn("zizhan_pulse_dry",&dry,sizeof dry)||dry!=1){echo=0;}}
  unsigned cap_src=2;(void)PE_parse_boot_argn("zizhan_audio_cap_src",&cap_src,sizeof cap_src);
  const bool cap_want=(o.mode==ZIZHAN_AUDIO_PRM_DAEMON_MODE&&zizhan_audio_service_capture_control()!=nullptr);
@@ -1459,9 +1461,9 @@ void worker(void *,wait_result_t){
 }
 extern "C" void zizhan_audio_prm_probe(void){
  unsigned mode=0,audio=0,prepare=0,adsp=0,observe=0;
- if(!PE_parse_boot_argn("zizhan_audio_prm",&mode,sizeof mode)||mode<1||(mode>38&&!zizhan_service_owner_mode(mode)))return;
+ if(!zizhan_daily::arg("zizhan_audio_prm",&mode,zizhan_daily::kAudioPrm)||mode<1||(mode>38&&!zizhan_service_owner_mode(mode))){return;}
  if(zizhan_service_owner_mode(mode)){unsigned service=0;
-  if(!PE_parse_boot_argn("zizhan_audio_service",&service,sizeof service)||service!=1){IOLog("ZIZHAN_AUDIO_PRM: SKIP mode40-needs-service writes=0 finished=1\n");return;}}
+  if(!zizhan_daily::arg("zizhan_audio_service",&service,zizhan_daily::kAudioService)||service!=1){IOLog("ZIZHAN_AUDIO_PRM: SKIP mode40-needs-service writes=0 finished=1\n");return;}}
  if(mode==34||mode==41){unsigned attended=0,dry=0;PE_parse_boot_argn("zizhan_pulse_dry",&dry,sizeof dry);if((!PE_parse_boot_argn("zizhan_audio_attended",&attended,sizeof attended)||attended!=1)&&dry!=1){IOLog("ZIZHAN_AUDIO_PULSE: SKIP attended=0 no_owner=1\n");return;}}
  PE_parse_boot_argn("pong_audio",&audio,sizeof audio);PE_parse_boot_argn("zizhan_se15_prepare",&prepare,sizeof prepare);PE_parse_boot_argn("pong_adsp",&adsp,sizeof adsp);
  if(mode>=7)PE_parse_boot_argn("zizhan_se15_observe",&observe,sizeof observe);

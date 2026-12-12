@@ -599,6 +599,28 @@ extern "C" void pong_cpu_policy_on_touch(void)
         thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&PongCpuPolicy::gTouchWakeSeq)));
     }
 }
+extern "C" void pong_cpu_policy_enter_sleep_floor_irqoff(void)
+{
+    using namespace PongCpuPolicy;
+    /* Called from IOCPUSleepKernel boardPrepare() on CPU 0 with secondary CPUs offline
+     * and interrupts masked, after IOPMrootDomain disk_sync_callout finishes. Lockless MMIO only. */
+    if(!__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gSleepFloor,1u,__ATOMIC_RELEASE);
+        for(auto &d:domains) {
+            if(d.live) {
+                const unsigned cur=d.regs[0x320/4];
+                d.sleep_row=cur<d.levels?cur:0u;
+                setFloor(d);
+            }
+        }
+        if(l3.live) {
+            const unsigned cur=l3.regs[0x90/4];
+            l3.sleep_row=cur<l3.levels?cur:0u;
+            voteL3(0u);
+        }
+        __asm__ volatile("dsb oshst":::"memory");
+    }
+}
 extern "C" void pong_cpu_policy_set_sleep(int asleep)
 {
     using namespace PongCpuPolicy;

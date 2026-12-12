@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""DU-175 / DU-723: 100%-silent 10-minute dynamic VRR (pong_vrr=1) live verification runner.
+
+Exercises alternating active UI scrolling/app-switching (120 Hz) and idle dwell (60 Hz)
+across ~10 minutes (default 10 x 60s rounds) plus periodic deep sleep/wake, then pulls
+klog.txt and verifies PONG VRR health via zctl.py verify-wave (vrr_health: enabled=true,
+to60_max>0, to120_max>0, skips_max==0, errors==0).
+
+Safety invariants:
+  - 100% silent unattended only (zero audio/haptics triggers).
+  - Circuit-breaks after 3 consecutive connection failures.
+  - Zero hardcoded user paths or LAN IPs.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+WT = Path(__file__).resolve().parents[3]
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+VRR_APPS: tuple[str, ...] = (
+    "bundle:com.apple.mobilesafari",
+    "bundle:com.apple.mobilenotes",
+    "bundle:com.apple.Preferences",
+    "bundle:tv.danmaku.bilianime",
+    "bundle:com.apple.mobileslideshow",
+)
+
+
+def default_src_root() -> Path:
+    return Path(os.environ.get("ZIZHAN_SRC", str(Path.home() / "zizhan")))
+
+
+def load_token(src: Path, token_file: str = "") -> str:
+    tf = Path(token_file) if token_file else (src / "work/.zizhan-dbg-token")
+    if tf.is_file():
+        return tf.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def load_zctl():
+    spec = importlib.util.spec_from_file_location("zctl_vrr10", WT / "tools/zizhan/mac/zctl.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class VrrClient:
+    """Bounded HTTP client to zizhan-debugd :8089 with 3-failure circuit breaker."""
+
+    def __init__(self, host: str, port: int, token: str, timeout: float = 15.0, max_consec_fail: int = 3) -> None:
+        self.host = host
+        self.port = port
+        self.token = token
+        self.timeout = timeout
+        self.max_consec_fail = max_consec_fail
+        self.consec_fail = 0
+
+    def req(self, method: str, path: str, *, timeout: float | None = None, check_breaker: bool = True) -> tuple[int, bytes]:
+        r = urllib.request.Request(
+            f"http://{self.host}:{self.port}{path}",
+            headers={"Authorization": f"Bearer {self.token}", "Connection": "close"},
+            method=method,
+        )
+        try:
+            with OPENER.open(r, timeout=timeout or self.timeout) as resp:
+                self.consec_fail = 0
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            self.consec_fail = 0
+            return e.code, e.read()
+        except OSError as e:
+            self.consec_fail += 1
+            if check_breaker and self.consec_fail >= self.max_consec_fail:
+                raise RuntimeError(f"circuit_breaker:{self.consec_fail}_consecutive_connection_failures:{e}") from e
+            return 0, str(e).encode()
+
+    def get_status(self, *, timeout: float = 10.0, check_breaker: bool = True) -> dict:
+        c, raw = self.req("GET", "/api/status", timeout=timeout, check_breaker=check_breaker)
+        if c == 200:
+            try:
+                doc = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(doc, dict):
+                    return doc
+            except json.JSONDecodeError:
+                pass
+        return {"ok": False, "http": c}
+
+    def open_target(self, target: str) -> int:
+        q = urllib.parse.urlencode({"target": target})
+        c, _ = self.req("POST", f"/api/open?{q}")
+        return c
+
+    def swipe(self, x0: int, y0: int, x1: int, y1: int, *, ms: int = 240, steps: int = 12) -> int:
+        q = urllib.parse.urlencode({
+            "op": "swipe",
+            "panel": "inner",
+            "x0": str(x0),
+            "y0": str(y0),
+            "x1": str(x1),
+            "y1": str(y1),
+            "ms": str(ms),
+            "steps": str(steps),
+        })
+        c, _ = self.req("POST", f"/api/input?{q}")
+        return c
+
+    def shot(self, dest: Path, *, scale: int = 2) -> int:
+        q = urllib.parse.urlencode({"panel": "inner", "scale": str(scale), "format": "png"})
+        c, data = self.req("GET", f"/api/screenshot?{q}", timeout=20.0)
+        if c == 200 and data:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            return len(data)
+        return 0
+
+    def pull_klog(self, dest: Path) -> int:
+        chunks: list[bytes] = []
+        seq = 0
+        for _ in range(256):
+            r = urllib.request.Request(
+                f"http://{self.host}:{self.port}/api/klog?since={seq}&max=65536",
+                headers={"Authorization": f"Bearer {self.token}", "Connection": "close"},
+                method="GET",
+            )
+            try:
+                with OPENER.open(r, timeout=15.0) as resp:
+                    data = resp.read()
+                    ns = resp.headers.get("X-Zizhan-Next-Seq")
+                    if data:
+                        chunks.append(data)
+                    if not data or not ns or int(ns) <= seq:
+                        break
+                    seq = int(ns)
+            except Exception:
+                break
+        blob = b"".join(chunks)
+        dest.write_bytes(blob)
+        return len(blob)
+
+
+def wait_debugd_ready(cli: VrrClient, initial_wait_s: float = 30.0, rediscover=None) -> dict:
+    """Poll /api/status up to initial_wait_s after boot before arming the 3x circuit breaker."""
+    dl = time.monotonic() + max(0.0, initial_wait_s)
+    st: dict = {"ok": False}
+    misses = 0
+    while True:
+        if cli.host:
+            st = cli.get_status(timeout=3.0, check_breaker=False)
+            if st.get("uptime_ms") is not None:
+                cli.consec_fail = 0
+                return st
+        misses += 1
+        if rediscover is not None and (not cli.host or misses % 4 == 0):
+            new_host = rediscover()
+            if new_host:
+                cli.host = new_host
+                st = cli.get_status(timeout=3.0, check_breaker=False)
+                if st.get("uptime_ms") is not None:
+                    cli.consec_fail = 0
+                    return st
+        if time.monotonic() >= dl:
+            return st
+        time.sleep(min(1.0, max(0.05, dl - time.monotonic())))
+
+
+def ensure_unlocked(cli: VrrClient, settle_s: float = 1.5) -> dict:
+    """Wake display if off and always dismiss SpringBoard lock screen via unlock + swipe."""
+    st = cli.get_status()
+    if st.get("display_power") == 0:
+        cli.open_target("wake")
+        if settle_s > 0:
+            time.sleep(min(1.5, settle_s))
+    cli.open_target("unlock")
+    if settle_s > 0:
+        time.sleep(min(1.0, settle_s))
+    cli.swipe(1080, 1850, 1080, 400, ms=220, steps=12)
+    if settle_s > 0:
+        time.sleep(min(1.0, settle_s))
+    return cli.get_status()
+
+
+def run_wave_vrr10(
+    cli: VrrClient,
+    out_dir: Path,
+    *,
+    rounds: int = 10,
+    idle_dwell_s: float = 3.0,
+    active_swipes: int = 4,
+    sleep_every: int = 5,
+    sleep_s: float = 10.0,
+    reboot_android: bool = False,
+) -> dict:
+    shots_dir = out_dir / "shots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    cli.req("POST", "/api/keepalive?seconds=1800")
+    ensure_unlocked(cli, settle_s=min(1.5, idle_dwell_s))
+    series: list[dict[str, object]] = []
+    abort_reason = ""
+
+    for r in range(1, rounds + 1):
+        app = VRR_APPS[(r - 1) % len(VRR_APPS)]
+        cli.open_target(app)
+        # Active scroll burst -> triggers 60 -> 120 Hz promotion
+        for s in range(active_swipes):
+            if s % 2 == 0:
+                cli.swipe(1080, 1400, 1080, 500)
+            else:
+                cli.swipe(1080, 500, 1080, 1400)
+            if idle_dwell_s > 0:
+                time.sleep(min(0.6, idle_dwell_s * 0.25))
+        # Idle dwell (>600 ms) -> triggers 120 -> 60 Hz drop
+        if idle_dwell_s > 0:
+            time.sleep(idle_dwell_s)
+        st = cli.get_status()
+        if st.get("uptime_ms") is None:
+            abort_reason = f"disconnect_round_{r}"
+            break
+        if r in (1, rounds // 2, rounds):
+            cli.shot(shots_dir / f"vrr-r{r:02d}.png")
+        reconn_s = 0.0
+        if sleep_every > 0 and (r % sleep_every == 0):
+            repeat_ms = max(1000, min(15000, int(round(max(1.0, sleep_s) * 1000.0))))
+            cli.req("POST", f"/api/input?op=key&name=power&ms=80&repeat_after_ms={repeat_ms}")
+            if sleep_s > 0:
+                time.sleep(sleep_s + 1.5)
+            wt0 = time.monotonic()
+            reconn_s = -1.0
+            dl = time.monotonic() + max(5.0, sleep_s + 15.0)
+            while time.monotonic() < dl:
+                sw = cli.get_status(timeout=5.0, check_breaker=False)
+                if sw.get("uptime_ms") is not None:
+                    reconn_s = round(time.monotonic() - wt0, 3)
+                    break
+                time.sleep(min(1.0, max(0.05, idle_dwell_s * 0.1)))
+            if reconn_s < 0:
+                abort_reason = f"sleep_reconnect_lost_round_{r}"
+                break
+            cli.consec_fail = 0
+            ensure_unlocked(cli, settle_s=min(1.0, idle_dwell_s))
+        series.append({
+            "round": r,
+            "app": app,
+            "batt_mv": st.get("batt_mv"),
+            "cpu_thermal_lvl": st.get("cpu_thermal_lvl"),
+            "reconn_s": reconn_s,
+        })
+
+    klog_bytes = 0
+    if not abort_reason:
+        klog_bytes = cli.pull_klog(out_dir / "klog.txt")
+        if reboot_android:
+            cli.req("POST", "/api/reboot?target=android", check_breaker=False)
+
+    zctl = load_zctl()
+    verify = zctl.verify_wave_dir(out_dir, allow_boot_dhcp_warn=True) if klog_bytes > 0 else None
+    vrr_h = (verify or {}).get("vrr_health") if isinstance(verify, dict) else None
+    rep = {
+        "schema": "zizhan-wave-vrr10-v1",
+        "wave": out_dir.name,
+        "rounds_completed": len(series),
+        "rounds_target": rounds,
+        "klog_bytes": klog_bytes,
+        "vrr_health": vrr_h,
+        "abort_reason": abort_reason,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "series": series,
+        "ok": (
+            not abort_reason
+            and len(series) == rounds
+            and klog_bytes > 0
+            and isinstance(vrr_h, dict)
+            and bool(vrr_h.get("enabled"))
+            and int(vrr_h.get("to60_max") or 0) > 0
+            and int(vrr_h.get("to120_max") or 0) > 0
+            and int(vrr_h.get("skips_max") or 0) == 0
+            and int(vrr_h.get("errors") or 0) == 0
+        ),
+    }
+    (out_dir / "summary.json").write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return rep
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="DU-175 / DU-723 10-minute silent VRR (pong_vrr=1) verifier")
+    ap.add_argument("--host", default="")
+    ap.add_argument("--port", type=int, default=8089)
+    ap.add_argument("--token-file", default="")
+    ap.add_argument("--out-dir", default="")
+    ap.add_argument("--rounds", type=int, default=10)
+    ap.add_argument("--idle-dwell-s", type=float, default=3.0)
+    ap.add_argument("--active-swipes", type=int, default=4)
+    ap.add_argument("--sleep-every", type=int, default=5)
+    ap.add_argument("--sleep-s", type=float, default=10.0)
+    ap.add_argument("--initial-wait-s", type=float, default=30.0)
+    ap.add_argument("--reboot-android", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+
+    src = default_src_root()
+    out_dir = Path(args.out_dir) if args.out_dir else (src / "work/ipa-compat-1210/wave-vrr10-v24")
+    if args.dry_run:
+        print(json.dumps({
+            "ok": True,
+            "schema": "zizhan-wave-vrr10-v1",
+            "dry_run": True,
+            "rounds": args.rounds,
+            "out_dir": str(out_dir),
+        }))
+        return 0
+
+    zctl = load_zctl()
+    pinned_host = args.host.strip()
+    host = pinned_host or zctl.discover_host(src, port=args.port, require_live=False)
+    rediscover = None if pinned_host else (lambda: zctl.discover_host(src, port=args.port, require_live=True))
+    token = load_token(src, args.token_file)
+    cli = VrrClient(host, args.port, token)
+    if args.initial_wait_s > 0:
+        wait_debugd_ready(cli, initial_wait_s=args.initial_wait_s, rediscover=rediscover)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rep = run_wave_vrr10(
+        cli,
+        out_dir,
+        rounds=args.rounds,
+        idle_dwell_s=args.idle_dwell_s,
+        active_swipes=args.active_swipes,
+        sleep_every=args.sleep_every,
+        sleep_s=args.sleep_s,
+        reboot_android=bool(args.reboot_android),
+    )
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0 if rep.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

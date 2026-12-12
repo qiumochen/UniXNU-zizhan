@@ -280,6 +280,55 @@ def main() -> None:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/?token={token}", timeout=5) as wresp:
                 assert b"Zizhan Live Debug Console" in wresp.read()
 
+            # 3e-2. DU-399: Abrupt peer RST mid-response (SO_NOSIGPIPE), oversized header, unknown path
+            for _ in range(3):
+                rsock = socket.create_connection(("127.0.0.1", port), timeout=3)
+                rsock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                rsock.sendall(f"GET /api/screenshot?panel=inner&scale=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n".encode())
+                rsock.close()
+            # Oversized header & invalid path must not crash debugd
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as s_big:
+                s_big.sendall(f"GET /api/nonexistent_du399 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-Pad: {'A' * 2048}\r\n\r\n".encode())
+                resp_big = s_big.recv(512)
+                assert b"HTTP/1.1 404" in resp_big or b"HTTP/1.1 400" in resp_big, resp_big
+            # Server must still be alive and responsive after abrupt disconnects
+            st_alive = json.loads(run_zctl("status", "--json"))
+            assert st_alive["batt_soc_pct"] == 84
+
+            # DU-451: /api/screenshot accepts legacy stride= alias for scale=
+            req_st = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/screenshot?panel=inner&stride=4&format=png",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            with urllib.request.urlopen(req_st, timeout=5) as sresp:
+                assert verify_png_bytes(sresp.read()) == (20, 15)
+
+            # DU-474: /api/open strips optional "url:" prefix before URI scheme
+            req_op = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/open?target=url%3Azizhancompat%3A%2F%2Fgfxprobe",
+                data=b"",
+                headers={"Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_op, timeout=5) as oresp:
+                oj = json.loads(oresp.read().decode("utf-8"))
+                assert oj["ok"] is True and oj["dispatched"] == "zizhancompat://gfxprobe", oj
+
+            # DU-500: /api/open rejects control characters / CRLF injection with HTTP 400
+            req_bad = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/open?target=zizhancompat%3A%2F%2Fbad%0d%0ax",
+                data=b"",
+                headers={"Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_bad, timeout=5)
+                raise AssertionError("Expected HTTP 400 for CRLF /api/open target")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400, e.code
+                bj = json.loads(e.read().decode("utf-8"))
+                assert bj.get("error") == "invalid_target", bj
+
             # 3f. Clean remote reboot shuts down server cleanly
             rb_out = run_zctl("reboot", "android")
             assert "android" in rb_out

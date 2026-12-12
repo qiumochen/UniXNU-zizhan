@@ -17,7 +17,7 @@ zizhan APP-02/CAM-02: gated container-app UI adapter injection and camera frame/
  #include <sys/systm.h>
  #include <sys/uio.h>
  #include <sys/vnode.h>
-@@ -118,4 +120,86 @@ out:
+@@ -118,4 +120,87 @@ out:
  bool pong_touch_device_ready(void) {return input_ready(0,"pong-touch");}
  bool pong_buttons_device_ready(void) {return input_ready(1,"pong-buttons");}
  bool zizhan_sensors_device_ready(void) {return input_ready(2,"zizhan-sensors");}
@@ -47,7 +47,8 @@ zizhan APP-02/CAM-02: gated container-app UI adapter injection and camera frame/
 +    if (error || req->newptr == USER_ADDR_NULL) {
 +        return error;
 +    }
-+    return fn ? fn(val) : ENXIO;
++    int rc = fn ? fn(val) : ENXIO;
++    return rc == EAGAIN ? EBUSY : rc;
 +}
 +SYSCTL_PROC(_kern, OID_AUTO, zizhan_cam_ctrl,
 +    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -69,7 +70,7 @@ zizhan APP-02/CAM-02: gated container-app UI adapter injection and camera frame/
 +    }
 +    size_t total = fn(NULL, 0, 0);
 +    if (total == 0) {
-+        return EAGAIN;
++        return EBUSY; /* Never return EAGAIN: userland_sysctl() spins forever on EAGAIN. */
 +    }
 +    if (req->oldptr == USER_ADDR_NULL) {
 +        return SYSCTL_OUT(req, NULL, total);
@@ -106,25 +107,28 @@ zizhan APP-02/CAM-02: gated container-app UI adapter injection and camera frame/
  #endif
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6011,6 +6011,43 @@ sysctl_exec_inject(__unused struct sysctl_oid *oidp, __unused void *arg1,
+@@ -6011,6 +6011,46 @@ sysctl_exec_inject(__unused struct sysctl_oid *oidp, __unused void *arg1,
  SYSCTL_PROC(_kern, OID_AUTO, exec_inject, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
      0, 0, sysctl_exec_inject, "A", "LIBRARY NAME... [; LIBRARY NAME...]");
  
-+static uint32_t zizhan_inject_apps = 0;
++static uint32_t zizhan_inject_apps = 1;
++static uint32_t zizhan_inject_apps_inited = 0;
 +SYSCTL_UINT(_kern, OID_AUTO, zizhan_inject_apps, CTLFLAG_RW | CTLFLAG_LOCKED,
 +    &zizhan_inject_apps, 0, "Inject UI adapter into container apps and camera clients");
 +
 +static bool
 +zizhan_exec_wants_app_adapter(struct image_params *imgp, const char *name, size_t namelen)
 +{
-+	uint32_t enabled = zizhan_inject_apps;
-+	if (!enabled) {
-+		(void)PE_parse_boot_argn("zizhan_inject_apps", &enabled, sizeof(enabled));
-+		if (enabled) {
-+			zizhan_inject_apps = enabled;
++	if (!zizhan_inject_apps_inited) {
++		uint32_t arg = 1, daily = 1;
++		if (PE_parse_boot_argn("zizhan_inject_apps", &arg, sizeof(arg))) {
++			zizhan_inject_apps = arg ? 1u : 0u;
++		} else if (PE_parse_boot_argn("zizhan_daily", &daily, sizeof(daily)) && daily == 0u) {
++			zizhan_inject_apps = 0u;
 +		}
++		zizhan_inject_apps_inited = 1u;
 +	}
-+	if (!enabled || name == NULL) {
++	if (!zizhan_inject_apps || name == NULL) {
 +		return false;
 +	}
 +	if ((namelen == 6 && strncmp(name, "Camera", 6) == 0) ||
@@ -150,7 +154,7 @@ zizhan APP-02/CAM-02: gated container-app UI adapter injection and camera frame/
  static bool
  exec_inject_env(struct image_params *imgp, char *env, size_t size)
  {
-@@ -6037,6 +6074,14 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+@@ -6037,6 +6077,14 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
  			if ((size_t)(p - word) == imgp->ip_ndp->ni_cnd.cn_namelen &&
  			    p != word && strncmp(word, name, p - word) == 0) matched = true;
  		}

@@ -103,4 +103,110 @@ static inline struct pong_wifi_lease pong_wifi_lease_snapshot(const struct pong_
     }
     return s;
 }
+/* F-02: what the DHCP client did between data-link up and its first ACK on this link. The
+ * attended run showed "in dhcp 2 / out dhcp 6": four client messages went unanswered before the
+ * lease, while Settings showed 169.254 for a while. Which messages they were separates the two
+ * possible causes: unanswered DISCOVERs (data path or AP not ready yet at link-on) versus
+ * unanswered REQUESTs before any DISCOVER (INIT-REBOOT of a lease from another network, which a
+ * server must ignore, RFC 2131 4.3.2). Observation only: packets are never changed or sent. */
+struct pong_wifi_dhcp_timeline {
+    uint64_t link_ms, ack_ms;
+    uint32_t links, out_total, out_discover, out_request, in_offer, in_nak;
+    uint8_t first_out_type;
+    bool up, acked;
+};
+
+static inline void pong_wifi_dhcp_timeline_link(struct pong_wifi_dhcp_timeline *t, bool up, uint64_t now_ms)
+{
+    if (up && !t->up) {
+        const uint32_t links = t->links + 1u;
+        memset(t, 0, sizeof(*t));
+        t->links = links;
+        t->link_ms = now_ms;
+    }
+    t->up = up;
+}
+
+/* Count client messages until the first ACK of this link; later renewals do not move it. */
+static inline void pong_wifi_dhcp_timeline_packet(struct pong_wifi_dhcp_timeline *t, bool out,
+    unsigned type, uint64_t now_ms)
+{
+    if (!t->up || t->acked) {
+        return;
+    }
+    if (out) {
+        if (!t->out_total) {
+            t->first_out_type = (uint8_t)type;
+        }
+        ++t->out_total;
+        if (type == 1) {
+            ++t->out_discover;
+        } else if (type == 3) {
+            ++t->out_request;
+        }
+        return;
+    }
+    if (type == 2) {
+        ++t->in_offer;
+    } else if (type == 6) {
+        ++t->in_nak;
+    } else if (type == 5) {
+        t->acked = true;
+        t->ack_ms = now_ms >= t->link_ms ? now_ms - t->link_ms : 0;
+    }
+}
+
+enum pong_wifi_dhcp_delay {
+    PONG_WIFI_DHCP_PENDING = 0,          /* no ACK yet on this link */
+    PONG_WIFI_DHCP_DIRECT,               /* ACK for the first exchange (<= 2 client messages) */
+    PONG_WIFI_DHCP_LOST_DISCOVER,        /* DISCOVERs retried before an OFFER came back */
+    PONG_WIFI_DHCP_STALE_REBOOT,         /* REQUESTs for an old lease ignored/NAKed before DISCOVER */
+    PONG_WIFI_DHCP_RETRIED               /* other retries */
+};
+
+static inline enum pong_wifi_dhcp_delay pong_wifi_dhcp_timeline_class(const struct pong_wifi_dhcp_timeline *t)
+{
+    if (!t->acked) {
+        return PONG_WIFI_DHCP_PENDING;
+    }
+    if (t->out_total <= 2u) {
+        return PONG_WIFI_DHCP_DIRECT;
+    }
+    if (t->first_out_type == 3 && (t->in_nak || t->out_request > 1u) && t->out_discover) {
+        return PONG_WIFI_DHCP_STALE_REBOOT;
+    }
+    if (t->out_discover > 1u) {
+        return PONG_WIFI_DHCP_LOST_DISCOVER;
+    }
+    return PONG_WIFI_DHCP_RETRIED;
+}
+
+static inline const char *pong_wifi_dhcp_delay_name(enum pong_wifi_dhcp_delay d)
+{
+    switch (d) {
+    case PONG_WIFI_DHCP_PENDING: return "pending";
+    case PONG_WIFI_DHCP_DIRECT: return "direct";
+    case PONG_WIFI_DHCP_LOST_DISCOVER: return "lost-discover";
+    case PONG_WIFI_DHCP_STALE_REBOOT: return "stale-init-reboot";
+    case PONG_WIFI_DHCP_RETRIED: return "retried";
+    }
+    return "unknown";
+}
+
+/* F-02 (lost-discover): while the initial DHCP exchange on a freshly brought-up link
+ * has not yet received an ACK, keep 802.11 CAM awake for a bounded window so an early
+ * display-off transition does not enable 802.11 power save and drop DHCP OFFER/ACK. */
+#define PONG_WIFI_DHCP_PS_HOLD_MS 15000ull
+
+static inline int pong_wifi_dhcp_ps_inhibit(const struct pong_wifi_dhcp_timeline *t,
+                                            uint64_t now_ms)
+{
+    if (!t || !t->up || t->acked) {
+        return 0;
+    }
+    if (now_ms < t->link_ms) {
+        return 0;
+    }
+    return (now_ms - t->link_ms) < PONG_WIFI_DHCP_PS_HOLD_MS ? 1 : 0;
+}
 #endif

@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host unit tests for tools/zizhan/mac/lan-rescue.py."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = ROOT / "tools/zizhan/mac/lan-rescue.py"
+
+
+def main() -> None:
+    expected_token = "unit-test-lan-rescue-token-123456"
+    seen: list[tuple[str, str]] = []
+
+    class MockRescueHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def _check_auth(self) -> bool:
+            if self.headers.get("Authorization") != f"Bearer {expected_token}":
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"unauthorized"}\n')
+                return False
+            return True
+
+        def do_GET(self) -> None:
+            if not self._check_auth():
+                return
+            seen.append(("GET", self.path))
+            if self.path == "/status":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    b'{"ok":true,"device":"zizhan","usb_state":"CONFIGURED","batt_pct":98,"uptime_s":2850}\n'
+                )
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            if not self._check_auth():
+                return
+            seen.append(("POST", self.path))
+            if self.path in ("/usb-reset", "/adb-tcp", "/reboot", "/reboot-bootloader"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                payload = json.dumps({"ok": True, "action": self.path.lstrip("/")}).encode()
+                self.wfile.write(payload + b"\n")
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MockRescueHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="zizhan-lan-rescue-") as td:
+            root = Path(td)
+            tok_file = root / "token"
+            tok_file.write_text(expected_token + "\n", encoding="utf-8")
+            bad_tok = root / "bad-token"
+            bad_tok.write_text("wrong-token\n", encoding="utf-8")
+
+            # Verify ProxyHandler({}) ignores poisoned HTTP_PROXY env vars.
+            env = dict(
+                os.environ,
+                ZIZHAN_SRC=str(root),
+                HTTP_PROXY="http://127.0.0.1:9",
+                http_proxy="http://127.0.0.1:9",
+            )
+
+            # 1. Valid token -> status 200
+            r_ok = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "status",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(tok_file),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+            doc = json.loads(r_ok.stdout)
+            assert doc["host"] == "127.0.0.1"
+            assert doc["status"]["device"] == "zizhan"
+
+            # 2. Wrong token -> rejected cleanly (non-zero)
+            r_bad = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "status",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(bad_tok),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_bad.returncode == 1, r_bad.stdout + r_bad.stderr
+
+            # 3. POST /usb-reset and /reboot-bootloader
+            for action in ("usb-reset", "reboot-bootloader"):
+                r_act = subprocess.run(
+                    [
+                        "python3",
+                        str(SCRIPT),
+                        action,
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--token-file",
+                        str(tok_file),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert r_act.returncode == 0, r_act.stdout + r_act.stderr
+                adoc = json.loads(r_act.stdout)
+                assert adoc["http"] == 200 and adoc["response"]["ok"] is True
+
+            assert ("POST", "/usb-reset") in seen
+            assert ("POST", "/reboot-bootloader") in seen
+
+            # 4. audit-rollback fails on empty ZIZHAN_SRC and passes once all protected anchors exist
+            r_audit_fail = subprocess.run(
+                ["python3", str(SCRIPT), "audit-rollback"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_audit_fail.returncode == 1, r_audit_fail.stdout + r_audit_fail.stderr
+            fdoc = json.loads(r_audit_fail.stdout)
+            assert fdoc["ok"] is False
+
+            for rel in (
+                "UniXNU-zizhan",
+                "uefi-zizhan",
+                "out/video-8",
+                "work/m3-standalone-1129",
+                "work/m3-hardened-build-1201",
+                "backup",
+                "work/userland-22H374/prepared",
+            ):
+                d = root / rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / ".keep").write_text("ok\n", encoding="utf-8")
+            (root / "work/CURRENT_HANDOFF.md").write_text("# handoff\n", encoding="utf-8")
+
+            r_audit_ok = subprocess.run(
+                ["python3", str(SCRIPT), "audit-rollback"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_audit_ok.returncode == 0, r_audit_ok.stdout + r_audit_ok.stderr
+            odoc = json.loads(r_audit_ok.stdout)
+            assert odoc["ok"] is True
+            assert len(odoc["host_anchors"]) == 8
+
+            # 5. Removing any single sealed anchor must make audit-rollback fail deterministically
+            import shutil
+            shutil.rmtree(root / "out/video-8")
+            r_audit_missing = subprocess.run(
+                ["python3", str(SCRIPT), "audit-rollback"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_audit_missing.returncode == 1, r_audit_missing.stdout + r_audit_missing.stderr
+            mdoc = json.loads(r_audit_missing.stdout)
+            assert mdoc["ok"] is False
+            bad = [a for a in mdoc["host_anchors"] if not a["ok"]]
+            assert any("video-8" in str(a.get("path", "")) or "video-8" in str(a.get("name", "")) for a in bad), bad
+
+            # 6. DU-202 & DU-198: handoff SHA-256 consistency check + offline diagnose
+            import hashlib
+            (root / "out/video-8").mkdir(parents=True, exist_ok=True)
+            img_p = root / "out/video-8/pong-xnu-initial.img"
+            img_p.write_bytes(b"zizhan-demo-image-payload")
+            good_sha = hashlib.sha256(b"zizhan-demo-image-payload").hexdigest()
+            (root / "work/CURRENT_HANDOFF.md").write_text(
+                f"- Active image: `out/video-8/pong-xnu-initial.img` SHA-256 `{good_sha[:16]}`\n",
+                encoding="utf-8",
+            )
+            r_diag = subprocess.run(
+                ["python3", str(SCRIPT), "diagnose"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_diag.returncode == 0, r_diag.stdout + r_diag.stderr
+            ddoc = json.loads(r_diag.stdout)
+            assert ddoc["ok"] is True
+            assert ddoc["handoff_consistency"]["checked"] == 1
+            assert len(ddoc["usb_fastboot_recovery_steps"]) >= 3
+
+            # DU-287: Read-only host preflight verifies disk, python3, sealed anchors & handoff hashes
+            r_pf = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_pf.returncode == 0, r_pf.stdout + r_pf.stderr
+            pfdoc = json.loads(r_pf.stdout)
+            assert pfdoc["schema"] == "zizhan-host-preflight-v1"
+            assert pfdoc["ok"] is True and pfdoc["disk_ok"] is True
+            assert pfdoc["tools"]["python3"] is True
+            assert pfdoc["handoff_consistency"]["checked"] == 1
+            assert pfdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True
+
+            # DU-364/DU-365: Recent heavy ADB preflight.json + recent NO_FASTBOOT advise cooldown
+            (root / "work/userland-22H374").mkdir(parents=True, exist_ok=True)
+            (root / "work/userland-22H374/fix-test.preflight.json").write_text("{}", encoding="utf-8")
+            (root / "logs").mkdir(parents=True, exist_ok=True)
+            (root / "logs/usb-attach-test.json").write_text(
+                json.dumps({"status": "FAIL", "reason": "NO_FASTBOOT"}), encoding="utf-8"
+            )
+            r_cd = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_cd.returncode == 0, r_cd.stdout + r_cd.stderr
+            cddoc = json.loads(r_cd.stdout)
+            assert cddoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False
+            assert cddoc["usb_cooldown"]["recommended_wait_s"] > 1000.0
+            assert len(cddoc["usb_cooldown"]["reasons"]) == 2
+
+            # DU-431: Heavy ADB older than 40m (2500s) STILL unsafe if inside the SAME Android boot
+            # (i.e. more recent than last usb-attach OR within --android-uptime), and cleared by reboot marker
+            import time
+            now_s = time.time()
+            pf_f = root / "work/userland-22H374/fix-test.preflight.json"
+            ua_f = root / "logs/usb-attach-test.json"
+            ua_f.write_text(json.dumps({"status": "PASS", "reason": "READY"}), encoding="utf-8")
+            os.utime(ua_f, (now_s - 4200, now_s - 4200))
+            os.utime(pf_f, (now_s - 2500, now_s - 2500))
+            r_same = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--android-uptime", "3700"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_same.returncode == 0, r_same.stdout + r_same.stderr
+            sdoc = json.loads(r_same.stdout)
+            assert sdoc["usb_cooldown"]["same_boot_heavy_adb"] is True, sdoc["usb_cooldown"]
+            assert sdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False, sdoc["usb_cooldown"]
+            assert sdoc["usb_cooldown"]["recommended_action"] == "reboot_android_and_cooldown"
+            assert any("heavy_adb_in_same_android_boot" in x for x in sdoc["usb_cooldown"]["reasons"])
+
+            # DU-551: Clean Android reboot with short uptime (1200s < 2400s) clears same_boot_heavy_adb
+            # but STILL advises waiting until >=40m quiet Android residence (n8epji3i failed at 474s)
+            r_short = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--android-uptime", "1200"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_short.returncode == 0, r_short.stdout + r_short.stderr
+            shdoc = json.loads(r_short.stdout)
+            assert shdoc["usb_cooldown"]["same_boot_heavy_adb"] is False, shdoc["usb_cooldown"]
+            assert shdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False, shdoc["usb_cooldown"]
+            assert shdoc["usb_cooldown"]["recommended_action"] == "wait"
+            assert any("short_android_uptime" in x for x in shdoc["usb_cooldown"]["reasons"])
+
+            # Clean Android reboot with >=40m quiet uptime (2450s < heavy ADB age 2500s) is ready
+            r_clean = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--android-uptime", "2450"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_clean.returncode == 0, r_clean.stdout + r_clean.stderr
+            cldoc = json.loads(r_clean.stdout)
+            assert cldoc["usb_cooldown"]["same_boot_heavy_adb"] is False, cldoc["usb_cooldown"]
+            assert cldoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True, cldoc["usb_cooldown"]
+            assert cldoc["usb_cooldown"]["recommended_action"] == "ready"
+
+            # DU-551: 0-byte in-flight usb-attach log must NOT mask a prior FAIL/NO_FASTBOOT log (<3600s)
+            ua_fail = root / "logs/usb-attach-prior-fail.json"
+            ua_fail.write_text(json.dumps({"status": "FAIL", "reason": "NO_FASTBOOT"}), encoding="utf-8")
+            os.utime(ua_fail, (now_s - 1500, now_s - 1500))
+            ua_empty = root / "logs/usb-attach-inflight-empty.json"
+            ua_empty.write_bytes(b"")
+            os.utime(ua_empty, (now_s - 1, now_s - 1))
+            r_mask = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_mask.returncode == 0, r_mask.stdout + r_mask.stderr
+            mdoc = json.loads(r_mask.stdout)
+            assert mdoc["usb_cooldown"]["last_usb_attach_reason"] == "NO_FASTBOOT", mdoc["usb_cooldown"]
+            assert mdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False
+            assert mdoc["usb_cooldown"]["recommended_wait_s"] > 1800.0
+            ua_fail.unlink()
+            ua_empty.unlink()
+
+            # Offline (without --android-uptime): reboot marker newer than heavy ADB also clears same_boot_heavy_adb
+            rb_m = root / "work/.zizhan-last-android-reboot"
+            rb_m.write_text(f"{int(now_s - 2000)}\n", encoding="utf-8")
+            os.utime(rb_m, (now_s - 2000, now_s - 2000))
+            r_mk = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_mk.returncode == 0, r_mk.stdout + r_mk.stderr
+            mkdoc = json.loads(r_mk.stdout)
+            assert mkdoc["usb_cooldown"]["same_boot_heavy_adb"] is False, mkdoc["usb_cooldown"]
+            assert mkdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True, mkdoc["usb_cooldown"]
+
+            # DU-538: --check-wired-adb gates safe_for_fastboot_without_replug when wired USB ADB is absent
+            fake_adb = root / "fake-adb"
+            fake_adb.write_text("#!/bin/sh\necho 'List of devices attached'\necho '192.0.2.99:5555\tdevice'\n", encoding="utf-8")
+            fake_adb.chmod(0o755)
+            r_no_wired = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--check-wired-adb"],
+                env=dict(env, ADB_BIN=str(fake_adb)),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_no_wired.returncode == 0, r_no_wired.stdout + r_no_wired.stderr
+            nwdoc = json.loads(r_no_wired.stdout)
+            assert nwdoc["wired_adb"] == {"checked": True, "present": False, "count": 0}, nwdoc["wired_adb"]
+            assert nwdoc["usb_cooldown"]["wired_adb_present"] is False
+            assert nwdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is False
+            assert nwdoc["usb_cooldown"]["recommended_action"] == "check_wired_usb_or_replug"
+            assert any("wired_usb_adb_absent" in x for x in nwdoc["usb_cooldown"]["reasons"])
+
+            fake_adb.write_text("#!/bin/sh\necho 'List of devices attached'\necho 'zizhan01\tdevice'\n", encoding="utf-8")
+            r_wired = subprocess.run(
+                ["python3", str(SCRIPT), "preflight-host", "--check-wired-adb"],
+                env=dict(env, ADB_BIN=str(fake_adb)),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_wired.returncode == 0, r_wired.stdout + r_wired.stderr
+            wdoc = json.loads(r_wired.stdout)
+            assert wdoc["wired_adb"] == {"checked": True, "present": True, "count": 1}, wdoc["wired_adb"]
+            assert wdoc["usb_cooldown"]["wired_adb_present"] is True
+            assert wdoc["usb_cooldown"]["safe_for_fastboot_without_replug"] is True
+            assert wdoc["usb_cooldown"]["recommended_action"] == "ready"
+
+            # Tampered SHA-256 in CURRENT_HANDOFF.md must fail audit-rollback
+            (root / "work/CURRENT_HANDOFF.md").write_text(
+                "- Active image: `out/video-8/pong-xnu-initial.img` SHA-256 `deadbeefcafe1234`\n",
+                encoding="utf-8",
+            )
+            r_tamper = subprocess.run(
+                ["python3", str(SCRIPT), "audit-rollback"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_tamper.returncode == 1, r_tamper.stdout + r_tamper.stderr
+            tdoc = json.loads(r_tamper.stdout)
+            assert tdoc["ok"] is False
+            assert tdoc["handoff_consistency"]["ok"] is False
+            assert len(tdoc["handoff_consistency"]["mismatches"]) == 1
+
+            # 6. Cold-ARP subnet fallback probe (TCP pre-filter + HTTP /status + cache write)
+            cache_f = root / "work/.zizhan-lan-rescue-ip"
+            if cache_f.exists():
+                cache_f.unlink()
+            fallback_env = dict(
+                env,
+                ZIZHAN_LAN_SUBNET_SCAN="1",
+                ZIZHAN_LAN_FALLBACK_HOSTS="127.0.0.1",
+            )
+            r_fb = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "status",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(tok_file),
+                ],
+                env=fallback_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_fb.returncode == 0, r_fb.stdout + r_fb.stderr
+            fb_doc = json.loads(r_fb.stdout)
+            assert fb_doc["host"] == "127.0.0.1"
+            assert cache_f.is_file() and cache_f.read_text(encoding="utf-8").strip() == "127.0.0.1"
+
+            # 7. DU-641: preflight-host --auto-uptime resolves status.uptime_s & falls back gracefully when offline
+            (root / "work/CURRENT_HANDOFF.md").write_text(
+                f"- Active image: `out/video-8/pong-xnu-initial.img` SHA-256 `{good_sha[:16]}`\n",
+                encoding="utf-8",
+            )
+            r_au_ok = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "preflight-host",
+                    "--auto-uptime",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(tok_file),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_au_ok.returncode == 0, r_au_ok.stdout + r_au_ok.stderr
+            au_doc = json.loads(r_au_ok.stdout)
+            assert au_doc["auto_uptime"]["requested"] is True
+            assert au_doc["auto_uptime"]["resolved"] is True
+            assert au_doc["auto_uptime"]["uptime_s"] == 2850.0
+            assert "127.0.0.1" not in r_au_ok.stdout
+
+            r_au_off = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "preflight-host",
+                    "--auto-uptime",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "1",
+                    "--token-file",
+                    str(tok_file),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert r_au_off.returncode == 0, r_au_off.stdout + r_au_off.stderr
+            au_off = json.loads(r_au_off.stdout)
+            assert au_off["auto_uptime"]["requested"] is True
+            assert au_off["auto_uptime"]["resolved"] is False
+            assert au_off["auto_uptime"]["uptime_s"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    print("lan-rescue host test: PASS")
+
+
+if __name__ == "__main__":
+    main()

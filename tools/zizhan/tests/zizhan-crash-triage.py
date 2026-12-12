@@ -259,6 +259,331 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertEqual(doc_nodsc["symbolication_tier"], "unsymbolicated_offset")
             self.assertFalse(doc_nodsc["dsc_configured"])
 
+    def test_objc_uncaught_launchd_daemon_throttle_and_jetsam(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-objc-") as td:
+            td_p = Path(td)
+            dsc_dir = td_p / "dsc"
+            dsc_dir.mkdir()
+            (dsc_dir / "CoreBrightness").write_bytes(
+                build_synthetic_macho64(
+                    0x1B6E60000,
+                    "7777777788889999aaaabbbbccccdddd",
+                    [(0x669C, "_CBSliderCommitTelemetry_fillEntry")],
+                )
+            )
+            (dsc_dir / "CoreMotion").write_bytes(
+                build_synthetic_macho64(
+                    0x18F640000,
+                    "888888889999aaaabbbbccccddddeeee",
+                    [(0x38C0, "_CMMotionCrashTarget")],
+                )
+            )
+
+            slide = 0xD170000
+            log_p = td_p / "attended.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "com.apple.xpc.launchd|2026-12-03 03:32:17.859067 (pid/236/com.apple.MessagesBlastDoorService.4B6E [255]) <Notice>: exited due to SIGTRAP | sent by exc handler[255]",
+                        "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: '-[__NSCFNumber objectForKey:]: unrecognized selector sent to instance 0x1015fb580'",
+                        "*** First throw call stack:",
+                        f"(0x{0x1B6E667F4 + slide:x})",
+                        "libc++abi: terminating due to uncaught exception of type NSException",
+                        "com.apple.xpc.launchd|2026-12-03 03:32:39.755922 (user/501/com.apple.backboardd [43]) <Notice>: exited due to SIGABRT | sent by backboardd[43], ran for 39926ms",
+                        f"Pong UI crash: SpringBoard[364] exception=1 code=0x1/0x0 pc=0x{0x18F6439AC + slide:x} lr=0x{0x18F64399C + slide:x} sp=0x16fe24270 cache_slide=0x{slide:x}",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:45.234445 (user/501/com.apple.SpringBoard [364]) <Notice>: exited due to SIGSEGV | sent by exc handler[364], ran for 2489ms",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:45.332579 (user/501/com.apple.backboardd [357]) <Notice>: exited due to SIGSEGV | sent by exc handler[357], ran for 2769ms",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:45.332919 (user/501/com.apple.backboardd) <Notice>: Service only ran for 2 seconds. Pushing respawn out by 8 seconds.",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:47.972432 (user/501/com.apple.pluginkit.pkreporter [361]) <Notice>: exited with exit reason (namespace: 1 code: 0x7) - JETSAM_REASON_MEMORY_PERPROCESSLIMIT, ran for 5473ms",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "out.json"
+            res = self._run_triage(
+                [str(log_p), "--dsc-dir", str(dsc_dir), "--json", str(out_j), "--fail-on-crash", "--quiet"]
+            )
+            self.assertEqual(res.returncode, 1)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            # Exactly 4 deduplicated cards: backboardd[43] (objc), SpringBoard[364] (pong_ui), backboardd[357] (launchd), pkreporter[361] (jetsam)
+            self.assertEqual(doc["crash_count"], 4)
+            by_key = {(c["process"], c["pid"]): c for c in doc["crashes"]}
+            self.assertIn(("backboardd", 43), by_key)
+            self.assertEqual(by_key[("backboardd", 43)]["source_kind"], "objc_uncaught_exception")
+            self.assertIn("CoreBrightness: CBSliderCommitTelemetry_fillEntry", by_key[("backboardd", 43)]["frames"][0]["symbol"])
+
+            self.assertIn(("SpringBoard", 364), by_key)
+            self.assertEqual(by_key[("SpringBoard", 364)]["source_kind"], "pong_ui_exception")
+            self.assertIn("CoreMotion: CMMotionCrashTarget", by_key[("SpringBoard", 364)]["frames"][0]["symbol"])
+
+            self.assertIn(("backboardd", 357), by_key)
+            self.assertEqual(by_key[("backboardd", 357)]["source_kind"], "launchd_daemon_crash")
+            self.assertIn("respawn throttled +8s", by_key[("backboardd", 357)]["abort_reason"])
+
+            self.assertIn(("pkreporter", 361), by_key)
+            self.assertEqual(by_key[("pkreporter", 361)]["category"], "JETSAM_OOM")
+
+    def test_objc_exception_dual_anchor_slide_inference(self) -> None:
+        """Infer 22H374 DSC slide from __exceptionPreprocess + _objc_exception_throw when no cache_slide log exists."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-slide-") as td:
+            td_p = Path(td)
+            dsc_dir = td_p / "dsc"
+            (dsc_dir / "System/Library/PrivateFrameworks").mkdir(parents=True)
+            px_p = dsc_dir / "System/Library/PrivateFrameworks/PhotosUICore"
+            px_p.write_bytes(
+                build_synthetic_macho64(
+                    0x1A8334000,
+                    "7777777788889999aaaabbbbccccdddd",
+                    [(0x8C4, "_PXGTextureManager_block_invoke_2")],
+                )
+            )
+            slide = 0x1B928000
+            f0 = 0x1829A1BE8 + 0xA0 + slide
+            f1 = 0x180129D44 + 0x48 + slide
+            f3 = 0x1A83348C4 + 0x58 + slide
+            log_p = td_p / "photos_exc.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: '*** -[__NSSetM addObject:]: object cannot be nil'",
+                        "*** First throw call stack:",
+                        f"(0x{f0:x} 0x{f1:x} 0x{0x1828C9814 + slide:x} 0x{f3:x})",
+                        "libc++abi: terminating due to uncaught exception of type NSException",
+                        "com.apple.xpc.launchd|2026-12-10 16:07:05.812923 (user/501/UIKitApplication:com.apple.mobileslideshow[fc16][rb-legacy] [473]) <Notice>: exited due to SIGABRT | sent by Photos[473], ran for 6987ms",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "out.json"
+            res = self._run_triage([str(log_p), "--dsc-dir", str(dsc_dir), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 1)
+            c = doc["crashes"][0]
+            self.assertEqual(c["cache_slide"], f"0x{slide:x}")
+            self.assertIn("PhotosUICore: PXGTextureManager_block_invoke_2", c["frames"][3]["symbol"])
+
+    def test_du199_six_category_classification_and_remediation(self) -> None:
+        """DU-199: Verify 6-family classification (Swift/ObjC/Metal/VisionKit/EXC_GUARD/SError) + remediation mapping."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-du199-") as td:
+            td_p = Path(td)
+            log_p = td_p / "six_families.log"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: SwiftApp[101] exception=6 code=0x1/0x0 pc=0x181000010 lr=0x181000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=Swift runtime failure: Fatal error: Unexpectedly found nil",
+                        "Pong UI crash: ObjCApp[102] exception=6 code=0x1/0x0 pc=0x182000010 lr=0x182000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=CKException: containerIdentifier can not be nil",
+                        "Pong UI crash: FlutterApp[103] exception=6 code=0x1/0x0 pc=0x183000010 lr=0x183000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=Impeller MTLDevice supportsFamily: failed",
+                        "Pong UI crash: Photos[104] exception=6 code=0x1/0x0 pc=0x184000010 lr=0x184000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=MPSCNNPoolingMax Failed to get MPSDevice",
+                        "Pong UI crash: WeChat[105] exception=12 code=0x20000002/0x3a03 pc=0x185000010 lr=0x185000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=kGUARD_EXC_MOD_REFS 0x20000002",
+                        "panic(cpu 0 caller 0xfffffe0007001000): Asynchronous External Abort SError ESR 0xbf000000 SID 0x2184",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "six.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertEqual(by_proc["SwiftApp"]["triage_family"], "Swift")
+            self.assertEqual(by_proc["ObjCApp"]["triage_family"], "ObjC")
+            self.assertIn("Slot 5+7", by_proc["ObjCApp"]["remediation_hint"])
+            self.assertEqual(by_proc["FlutterApp"]["triage_family"], "Metal")
+            self.assertIn("Impeller", by_proc["FlutterApp"]["remediation_hint"])
+            self.assertEqual(by_proc["Photos"]["triage_family"], "VisionKit")
+            self.assertIn("zizhan-photos-mtl-limits18.h", by_proc["Photos"]["remediation_hint"])
+            self.assertEqual(by_proc["WeChat"]["triage_family"], "EXC_GUARD")
+            self.assertIn("0055", by_proc["WeChat"]["remediation_hint"])
+            self.assertEqual(by_proc["kernel_task"]["triage_family"], "SError")
+            self.assertIn("0x2184", by_proc["kernel_task"]["remediation_hint"])
+            self.assertEqual(doc["families_summary"]["Swift"], 1)
+            self.assertEqual(doc["families_summary"]["ObjC"], 1)
+            self.assertEqual(doc["families_summary"]["Metal"], 1)
+            self.assertEqual(doc["families_summary"]["VisionKit"], 1)
+            self.assertEqual(doc["families_summary"]["EXC_GUARD"], 1)
+            self.assertEqual(doc["families_summary"]["SError"], 1)
+
+    def test_du265_telemetry_bg_and_exc_resource(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-tri-du265-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du265.klog"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: analyticsd[215] exception=1 code=0x1/0x10 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: HeavyApp[310] exception=11 code=0x1/0x2 pc=0x182000010 lr=0x182000000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=EXC_RESOURCE RESOURCE_TYPE_MEMORY high watermark exceeded",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du265.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertEqual(by_proc["analyticsd"]["category"], "TELEMETRY_BG_CRASH")
+            self.assertEqual(by_proc["analyticsd"]["triage_family"], "TelemetryBG")
+            self.assertIn("后台遥测", by_proc["analyticsd"]["remediation_hint"])
+            self.assertEqual(by_proc["HeavyApp"]["category"], "EXC_RESOURCE")
+            self.assertEqual(by_proc["HeavyApp"]["triage_family"], "EXC_RESOURCE")
+            self.assertIn("jetsamproperties", by_proc["HeavyApp"]["remediation_hint"])
+            self.assertEqual(doc["families_summary"]["TelemetryBG"], 1)
+            self.assertEqual(doc["families_summary"]["EXC_RESOURCE"], 1)
+
+    def test_du403_metal_oom_minisurf_and_arch_nil_triage(self) -> None:
+        """DU-403: Map GPU window OOM, MiniIOSurface 1D fail, and nil MTLArchitecture to specific guidance."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du403-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du403.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: Photos[300] exception=6 code=0x0/0x0 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=native-metal: texture refused: OutOfMemory(Device)",
+                        "Pong UI crash: Spotlight[285] exception=6 code=0x0/0x0 pc=0x181234100 lr=0x181234104 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=MiniIOSurface: create failed 0xe00002c2: 21504x1 format 0x4c303038",
+                        "Pong UI crash: MTLAssetUpgraderD[350] exception=6 code=0x0/0x0 pc=0x181234200 lr=0x181234204 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=+[MTLLoader sliceIDForDevice:] failed assertion Target device architecture is nil",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du403.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertIn("KindHeavy", by_proc["Photos"]["remediation_hint"])
+            self.assertIn("0057", by_proc["Spotlight"]["remediation_hint"])
+            self.assertIn("applegpu_g9p", by_proc["MTLAssetUpgraderD"]["remediation_hint"])
+
+    def test_du583_mps_kernel_assert_guidance(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du583-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du583.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: Photos[742] exception=6 code=0x0/0x0 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=MPSKernel.mm:60: failed assertion `[MPSCNNPoolingMax initWithDevice:] Failed to get MPSDevice.'",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du583.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 1)
+            c = doc["crashes"][0]
+            self.assertEqual(c["triage_family"], "VisionKit")
+            self.assertIn("DU-565", c["remediation_hint"])
+            self.assertIn("zizhan_mps_guard", c["remediation_hint"])
+
+    def test_du618_sleep_wake_hang_guidance(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du618-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du618.txt"
+            log_p.write_text(
+                "panic(cpu 6 caller 0xfffffff009552b40): Sleep/Wake hang detected @IOPMrootDomain.cpp:12948\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du618.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 1)
+            c = doc["crashes"][0]
+            self.assertEqual(c["triage_family"], "SleepWake")
+            self.assertIn("DU-616", c["remediation_hint"])
+            self.assertIn("sleep-sync-boost", c["remediation_hint"])
+
+    def test_du625_pmrd_hang_forensics_guidance(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du625-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du625.txt"
+            log_p.write_text(
+                "panic(cpu 5 caller 0xfffffff009554e48): Sleep/Wake hang detected @IOPMrootDomain.cpp:12948 "
+                "PMRD_HANG_SUSPEND: active=1 count=42 pid=320 name=ZizhanCompatSuite elapsed_ms=34990 "
+                "PMRD_HANG_RD: phase=0x14 traceData=0x0 powerState=9 diskSync=0 diskSyncMs=0 willNotifyStage=2 willNotifyMs=35001\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du625.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 1)
+            c = doc["crashes"][0]
+            self.assertEqual(c["triage_family"], "SleepWake")
+            self.assertIn("0058-zizhan-pmrd-hang-forensics.patch", c["remediation_hint"])
+            self.assertIn("ZizhanCompatSuite", c["remediation_hint"])
+            self.assertIn("willNotifyStage=2", c["remediation_hint"])
+
+    def test_du730_scanout_vrr_and_audio_bt_families(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du730-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du730.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: backboardd[110] exception=6 code=0x0/0x0 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=PongAdrenoScanout PONG VRR: target=60 timeout",
+                        "Pong UI crash: bluetoothd[215] exception=6 code=0x0/0x0 pc=0x181234100 lr=0x181234104 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=bt_compat18 IBS wake ack timeout",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du730.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertEqual(by_proc["backboardd"]["triage_family"], "ScanoutVRR")
+            self.assertIn("PongAdrenoScanout.cpp", by_proc["backboardd"]["remediation_hint"])
+            self.assertEqual(by_proc["bluetoothd"]["triage_family"], "AudioBT")
+            self.assertIn("bt.dylib", by_proc["bluetoothd"]["remediation_hint"])
+
+    def test_du758_defaulton_and_silent_audio_families(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du758-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du758.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: AudioCheck[301] exception=6 code=0x0/0x0 pc=0x181234200 lr=0x181234204 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=ZIZHAN_AUDIO_DAEMON: READY audio_output=1",
+                        "Pong UI crash: ProfileCheck[302] exception=6 code=0x0/0x0 pc=0x181234300 lr=0x181234304 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=ZIZHAN_DAILY: profile=0 unexpected fallback",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du758.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertEqual(by_proc["AudioCheck"]["triage_family"], "AudioDaemonSilent")
+            self.assertIn("zizhan_pulse_dry=1", by_proc["AudioCheck"]["remediation_hint"])
+            self.assertEqual(by_proc["ProfileCheck"]["triage_family"], "DefaultOnRegression")
+            self.assertIn("defaulton_profile_audit", by_proc["ProfileCheck"]["remediation_hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

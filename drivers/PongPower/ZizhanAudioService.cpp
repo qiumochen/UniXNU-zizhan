@@ -17,6 +17,7 @@
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include "../ArmDTPlatform/ZizhanDailyProfile.h"
 #include "ShengAudioHostClock.h"
 extern "C" {
 #include "ZizhanAudioServiceGate.h"
@@ -57,7 +58,8 @@ void selftest(void *,wait_result_t){
  /* zizhan_amp_lvl=1 also plays both channels in phase (R=-L made the two speakers push against each other). */
  {unsigned lvl=0;gSelftestInPhase=PE_parse_boot_argn("zizhan_amp_lvl",&lvl,sizeof lvl)&&lvl==1;}
  IOLog("ZIZHAN_AUDIO_SELFTEST: amp=%d in_phase=%d\n",int(gSelftestAmp),gSelftestInPhase?1:0);
- IOSleep(30000);auto c=control();auto ring=gRing?static_cast<int16_t *>(gRing->getBytesNoCopy()):nullptr;
+ unsigned echoMode=0;(void)PE_parse_boot_argn("zizhan_audio_echo",&echoMode,sizeof echoMode);
+ IOSleep((echoMode==1u||echoMode==2u)?14000:30000);auto c=control();auto ring=gRing?static_cast<int16_t *>(gRing->getBytesNoCopy()):nullptr;
  unsigned produced=0,waited=0;const int started=c&&ring&&zizhan_handoff_request_start(&gHandoff);
  IOLog("ZIZHAN_AUDIO_SELFTEST: start accepted=%d owner=%u\n",started,gHandoff.owner);
  if(started){
@@ -193,17 +195,17 @@ OSDefineMetaClassAndStructors(ZizhanAudioUserClient,IOUserClient)
 
 extern "C" void zizhan_audio_service_probe(void){
  unsigned service=0,pong=0,prm=0;
- const int has_service=PE_parse_boot_argn("zizhan_audio_service",&service,sizeof service);
+ const int has_service=zizhan_daily::arg("zizhan_audio_service",&service,zizhan_daily::kAudioService)?1:0;
  const int has_pong=PE_parse_boot_argn("pong_audio",&pong,sizeof pong);
- const int has_prm=PE_parse_boot_argn("zizhan_audio_prm",&prm,sizeof prm);
+ const int has_prm=zizhan_daily::arg("zizhan_audio_prm",&prm,zizhan_daily::kAudioPrm)?1:0;
  const unsigned gate=zizhan_service_gate(has_service,service,has_pong,pong,has_prm,prm);
  native_zizhan_audio_service[6]=(int32_t)gate;
- if(gate==ZizhanGateOff)return;
+ if(gate==ZizhanGateOff){return;}
  if(gate!=ZizhanGateStart){native_zizhan_audio_service[0]=-1;
   IOLog("ZIZHAN_AUDIO_SERVICE: SKIP gate=%u service=%u pong_audio=%u prm=%u\n",gate,service,pong,prm);return;}
  const IOOptionBits flags=IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryKernelUserShared);
  unsigned cap_want=0;
- gCaptureEnabled=PE_parse_boot_argn("zizhan_audio_capture",&cap_want,sizeof cap_want)&&cap_want==1?1:0;
+ gCaptureEnabled=zizhan_daily::arg("zizhan_audio_capture",&cap_want,zizhan_daily::kAudioCapture)&&cap_want==1?1:0;
  gControl=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,flags,ZIZHAN_AUDIO_SERVICE_CONTROL_BYTES,4096);
  gRing=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,flags,ZIZHAN_AUDIO_SERVICE_RING_BYTES,4096);
  if(gCaptureEnabled){

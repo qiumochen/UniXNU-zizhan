@@ -22,6 +22,7 @@
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,11 +42,15 @@
 #include "zizhan-weather-observer18.h"
 #include "zizhan-statusbar18.h"
 #include "zizhan-scene-orient18.h"
+#include "zizhan-outer-fit18.h"
 #include "zizhan-cllocation18.h"
 #include "zizhan-ipa-install18.h"
 #include "zizhan-debugd18.h"
+#include "zizhan-cb-cm-guard18.h"
+#include "zizhan-photos-mtl-limits18.h"
 #define ZIZHAN_TZ_WAKE_UI18 1
 #include "zizhan-ui-proc-policy18.h"
+#include "zizhan-gestalt-cam18.h"
 #include "zizhan-tz-wake18.h"
 
 static bool software_composition;
@@ -83,6 +88,7 @@ static IMP phone_prepare_original;
 static Ivar phone_provider_ivar;
 static IMP phone_layout_original;
 static bool (*phone_gestalt_bool_original)(CFStringRef);
+static CFTypeRef (*phone_gestalt_copy_original)(CFStringRef,uint32_t *);
 static CFMutableDictionaryRef (*service_matching)(const char *);
 static uint32_t (*matching_service)(uint32_t,CFDictionaryRef);
 static int (*release_service)(uint32_t);
@@ -419,9 +425,13 @@ PHONE_FACTORY(3)
 #undef PHONE_FACTORY
 static void phone_presentation(void)
 {
-    if(!phone_ui_process || statusbar_factory_count)return;
-    char product[64]={0};size_t size=sizeof(product);
-    if(sysctlbyname("hw.product",product,&size,NULL,0) || strcmp(product,"iPhone17,1"))return;
+    if(!phone_ui_process || statusbar_factory_count) {
+        return;
+    }
+    char product[64]={0};size_t size=sizeof(product)-1;
+    if(sysctlbyname("hw.product",product,&size,NULL,0) || strcmp(product,"iPhone17,1")) {
+        return;
+    }
     phone_remove_diagnostic_item();
     zizhan_pad_provider=zizhan_statusbar_provider("_UIStatusBarVisualProvider_Pad","ZizhanStatusBar18InnerPad");
     Class base=objc_lookUpClass("_UIStatusBarVisualProvider_DynamicSplitMedium");
@@ -817,6 +827,371 @@ static void brightness18_image(const struct mach_header *header,intptr_t slide)
     }
 }
 
+/* 22H374 CoreBrightness CBSliderCommitTelemetry crash guard (zizhan-cb-cm-guard18.h).
+ * Opt-out: zizhan_cb_telemetry_guard=0. */
+static atomic_bool cb_telemetry_installed;
+static ptrdiff_t cb_telemetry_container_ivar_off = -1;
+static IMP cb_telemetry_add_original;
+static IMP cb_telemetry_fill_original;
+
+static bool cb_telemetry_props_unsafe(id self)
+{
+    if (!self || cb_telemetry_container_ivar_off < 0) {
+        return false;
+    }
+    id container = nil;
+    memcpy(&container, (const char *)self + cb_telemetry_container_ivar_off, sizeof(container));
+    if (!container) {
+        return false;
+    }
+    SEL copy_sel = sel_registerName("copyPropertyForKey:");
+    if (!class_respondsToSelector(object_getClass(container), copy_sel)) {
+        return false;
+    }
+    Class dict_cls = objc_lookUpClass("NSDictionary");
+    SEL is_kind = sel_registerName("isKindOfClass:");
+    SEL release_sel = sel_registerName("release");
+    if (!dict_cls) {
+        return false;
+    }
+    id brt = ((id(*)(id, SEL, id))objc_msgSend)(container, copy_sel, (id)CFSTR("DisplayBrightness"));
+    const bool has_brt = (brt != nil);
+    const bool brt_dict = has_brt &&
+        ((BOOL(*)(id, SEL, Class))objc_msgSend)(brt, is_kind, dict_cls);
+    if (brt) {
+        ((void(*)(id, SEL))objc_msgSend)(brt, release_sel);
+    }
+    id rlux = ((id(*)(id, SEL, id))objc_msgSend)(container, copy_sel, (id)CFSTR("RLuxStats"));
+    const bool has_rlux = (rlux != nil);
+    const bool rlux_dict = has_rlux &&
+        ((BOOL(*)(id, SEL, Class))objc_msgSend)(rlux, is_kind, dict_cls);
+    if (rlux) {
+        ((void(*)(id, SEL))objc_msgSend)(rlux, release_sel);
+    }
+    const bool skip = zizhan_cb_telemetry_should_skip(false, has_brt, brt_dict, has_rlux, rlux_dict);
+    if (skip) {
+        static unsigned reported;
+        if (__atomic_fetch_add(&reported, 1u, __ATOMIC_RELAXED) < 4u) {
+            fprintf(stderr,
+                    "ZIZHAN_CB_TELEMETRY: skipped non-dict property (DisplayBrightness=%d/%d RLuxStats=%d/%d)\n",
+                    has_brt ? 1 : 0, brt_dict ? 1 : 0, has_rlux ? 1 : 0, rlux_dict ? 1 : 0);
+        }
+    }
+    return skip;
+}
+
+static void cb_telemetry_add_guarded(
+    id self, SEL _cmd, int64_t ts, float slider, float apce, struct zizhan_cb_tracked_state state)
+{
+    if (cb_telemetry_props_unsafe(self)) {
+        return;
+    }
+    if (cb_telemetry_add_original) {
+        ((void(*)(id, SEL, int64_t, float, float, struct zizhan_cb_tracked_state))cb_telemetry_add_original)(
+            self, _cmd, ts, slider, apce, state);
+    }
+}
+
+static void cb_telemetry_fill_guarded(
+    id self, SEL _cmd, void *entry, int64_t ts, float slider, float apce, struct zizhan_cb_tracked_state state)
+{
+    if (cb_telemetry_props_unsafe(self)) {
+        return;
+    }
+    if (cb_telemetry_fill_original) {
+        ((void(*)(id, SEL, void *, int64_t, float, float, struct zizhan_cb_tracked_state))cb_telemetry_fill_original)(
+            self, _cmd, entry, ts, slider, apce, state);
+    }
+}
+
+static void cb_slider_telemetry_policy(void)
+{
+    if (atomic_load_explicit(&cb_telemetry_installed, memory_order_acquire)) {
+        return;
+    }
+    if (strcmp(getprogname(), "backboardd") || boot_option("zizhan_cb_telemetry_guard=0")) {
+        return;
+    }
+    Class cls = objc_lookUpClass("CBSliderCommitTelemetry");
+    if (!cls) {
+        return;
+    }
+    Ivar iv = class_getInstanceVariable(cls, "_displayContainer");
+    Method add_m = class_getInstanceMethod(
+        cls, sel_registerName("addOrUpdateEntryWithTimestamp:slider:apce:andTrackedState:"));
+    Method fill_m = class_getInstanceMethod(
+        cls, sel_registerName("fillEntry:withTimestamp:slider:apce:andTrackedState:"));
+    if (!iv || (!add_m && !fill_m)) {
+        return;
+    }
+    if (atomic_exchange_explicit(&cb_telemetry_installed, true, memory_order_acq_rel)) {
+        return;
+    }
+    cb_telemetry_container_ivar_off = ivar_getOffset(iv);
+    if (add_m) {
+        cb_telemetry_add_original = method_setImplementation(add_m, (IMP)cb_telemetry_add_guarded);
+    }
+    if (fill_m) {
+        cb_telemetry_fill_original = method_setImplementation(fill_m, (IMP)cb_telemetry_fill_guarded);
+    }
+    fprintf(stderr, "ZIZHAN_CB_TELEMETRY: installed guard on CBSliderCommitTelemetry (ivar_off=%td add=%d fill=%d)\n",
+            cb_telemetry_container_ivar_off, add_m ? 1 : 0, fill_m ? 1 : 0);
+}
+
+/* 22H374 CoreMotion & locationd CLOrientationNotifier::sendConfiguration() null-device guard
+ * (zizhan-cb-cm-guard18.h). locationd statically links its own copy of CLOrientationNotifier,
+ * so both CoreMotion.framework and /usr/libexec/locationd are patched independently.
+ * Opt-out: zizhan_coremotion_guard=0. */
+static void (*coremotion18_send_config_original)(void *);
+static atomic_bool coremotion18_installed;
+static void (*locationd18_send_config_original)(void *);
+static atomic_bool locationd18_installed;
+
+static void coremotion18_send_config_common(void *notifier, void (*orig)(void *), const char *tag)
+{
+    uintptr_t dev = 0;
+    if (notifier) {
+        memcpy(&dev, (const char *)notifier + ZIZHAN_CM_22H374_DEV_FIELD_OFF, sizeof(dev));
+    }
+    if (zizhan_coremotion_should_skip_send_config(false, (uintptr_t)notifier, dev)) {
+        static unsigned skipped;
+        if (__atomic_fetch_add(&skipped, 1u, __ATOMIC_RELAXED) < 12u) {
+            fprintf(stderr,
+                    "ZIZHAN_COREMOTION: skipped sendConfiguration with null orientation device (proc=%s src=%s)\n",
+                    getprogname() ? getprogname() : "?", tag ? tag : "cm");
+        }
+        return;
+    }
+    if (orig) {
+        orig(notifier);
+    }
+}
+
+static void coremotion18_send_config(void *notifier)
+{
+    coremotion18_send_config_common(notifier, coremotion18_send_config_original, "CoreMotion");
+}
+
+static void locationd18_send_config(void *notifier)
+{
+    coremotion18_send_config_common(notifier, locationd18_send_config_original, "locationd");
+}
+
+static void coremotion18_patch_target(
+    const struct mach_header *header, intptr_t slide,
+    uintptr_t offset, uintptr_t deref_rel,
+    const uint32_t expected[4],
+    bool (*matcher)(const uint32_t *, const uint32_t *),
+    atomic_bool *installed_flag,
+    void (**orig_slot)(void *),
+    void (*replacement_fn)(void *),
+    const char *label)
+{
+    const struct mach_header_64 *h = (const void *)header;
+    const uintptr_t entry = (uintptr_t)header + offset;
+    const uintptr_t deref_site = entry + deref_rel;
+    if (!executable_image_range(h, slide, entry, sizeof(uint32_t) * 4u) ||
+        !executable_image_range(h, slide, deref_site, sizeof(ZIZHAN_CM_22H374_DEREF_EXPECTED)) ||
+        !matcher((const uint32_t *)entry, (const uint32_t *)deref_site)) {
+        return;
+    }
+    if (atomic_exchange_explicit(installed_flag, true, memory_order_acq_rel)) {
+        return;
+    }
+    vm_address_t trampoline = 0;
+    if (vm_allocate(mach_task_self(), &trampoline, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        atomic_store_explicit(installed_flag, false, memory_order_release);
+        return;
+    }
+    uint32_t back[] = {0x58000050, 0xd61f0200, (uint32_t)(entry + 16), (uint32_t)((entry + 16) >> 32)};
+    memcpy((void *)trampoline, expected, sizeof(uint32_t) * 4u);
+    memcpy((void *)(trampoline + 16), back, sizeof(back));
+    sys_icache_invalidate((void *)trampoline, 32);
+    if (vm_protect(mach_task_self(), trampoline, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        (void)vm_deallocate(mach_task_self(), trampoline, vm_page_size);
+        atomic_store_explicit(installed_flag, false, memory_order_release);
+        return;
+    }
+    const uintptr_t replacement = (uintptr_t)replacement_fn;
+    const uint32_t jump[] = {0x58000050, 0xd61f0200, (uint32_t)replacement, (uint32_t)(replacement >> 32)};
+    *orig_slot = (void(*)(void *))trampoline;
+    if (!install_compositor_code(header, slide, offset, expected,
+                                 jump, sizeof(uint32_t) * 4u, label)) {
+        *orig_slot = NULL;
+        (void)vm_deallocate(mach_task_self(), trampoline, vm_page_size);
+        atomic_store_explicit(installed_flag, false, memory_order_release);
+    }
+}
+
+static void coremotion18_image(const struct mach_header *header, intptr_t slide)
+{
+    if (header->magic != MH_MAGIC_64 || boot_option("zizhan_coremotion_guard=0")) {
+        return;
+    }
+    const bool cm_done = atomic_load_explicit(&coremotion18_installed, memory_order_acquire);
+    const bool loc_done = atomic_load_explicit(&locationd18_installed, memory_order_acquire);
+    if (cm_done && loc_done) {
+        return;
+    }
+    const struct mach_header_64 *h = (const void *)header;
+    const struct load_command *lc = (const void *)(h + 1);
+    const char *end = (const char *)lc + h->sizeofcmds;
+    bool matched_cm = false;
+    bool matched_loc = false;
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        if ((const char *)lc + sizeof(*lc) > end || lc->cmdsize < sizeof(*lc) ||
+            lc->cmdsize > (size_t)(end - (const char *)lc)) {
+            return;
+        }
+        if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command)) {
+            const uint8_t *u = ((const struct uuid_command *)lc)->uuid;
+            if (!cm_done && !memcmp(u, ZIZHAN_CM_22H374_UUID, sizeof(ZIZHAN_CM_22H374_UUID))) {
+                matched_cm = true;
+            }
+            if (!loc_done && !memcmp(u, ZIZHAN_LOC_22H374_UUID, sizeof(ZIZHAN_LOC_22H374_UUID))) {
+                matched_loc = true;
+            }
+        }
+        lc = (const void *)((const char *)lc + lc->cmdsize);
+    }
+    if (matched_cm) {
+        coremotion18_patch_target(header, slide,
+            (uintptr_t)ZIZHAN_CM_22H374_SEND_CONFIG_OFF,
+            (uintptr_t)ZIZHAN_CM_22H374_DEREF_REL_OFF,
+            ZIZHAN_CM_22H374_SEND_CONFIG_EXPECTED,
+            zizhan_coremotion_code_matches,
+            &coremotion18_installed,
+            &coremotion18_send_config_original,
+            coremotion18_send_config,
+            "CoreMotion sendConfiguration null-device guard");
+    }
+    if (matched_loc) {
+        coremotion18_patch_target(header, slide,
+            (uintptr_t)ZIZHAN_LOC_22H374_SEND_CONFIG_OFF,
+            (uintptr_t)ZIZHAN_LOC_22H374_DEREF_REL_OFF,
+            ZIZHAN_LOC_22H374_SEND_CONFIG_EXPECTED,
+            zizhan_locationd_code_matches,
+            &locationd18_installed,
+            &locationd18_send_config_original,
+            locationd18_send_config,
+            "locationd sendConfiguration null-device guard");
+    }
+}
+
+/* CAMetalLayer & Metal descriptor extended-range pixelFormat clamp for AegirPoster on SDR iPad7,12
+ * (zizhan-cb-cm-guard18.h). Clamps CAMetalLayer (including RGBA16Float) and Metal pipeline/texture
+ * descriptors (BGRA10_XR/BGR10_XR *_sRGB -> BGRA8Unorm[_sRGB]) so NUNICalliopeResourceManager builds
+ * valid Vulkan-backed render pipelines instead of failing with pipelineState == nil.
+ * Opt-out: zizhan_cametal_xr_guard=0. */
+static atomic_bool cametal_xr_layer_installed;
+static atomic_bool cametal_xr_rp_installed;
+static atomic_bool cametal_xr_tex_installed;
+static atomic_bool cametal_xr_tile_installed;
+static IMP cametal_xr_set_pf_original;
+static IMP cametal_xr_rp_set_pf_original;
+static IMP cametal_xr_tex_set_pf_original;
+static IMP cametal_xr_tile_set_pf_original;
+
+static void cametal_xr_log_clamp(const char *kind, uint64_t pf, uint64_t mapped)
+{
+    static unsigned clamped;
+    if (__atomic_fetch_add(&clamped, 1u, __ATOMIC_RELAXED) < 8u) {
+        fprintf(stderr, "ZIZHAN_CAMETAL_XR: clamped %s pixelFormat %llu -> %llu (proc=%s)\n",
+                kind, (unsigned long long)pf, (unsigned long long)mapped,
+                getprogname() ? getprogname() : "?");
+    }
+}
+
+static void cametal_xr_set_pixel_format(id self, SEL _cmd, uint64_t pf)
+{
+    const uint64_t mapped = zizhan_cametal_xr_fallback_format(false, pf);
+    if (mapped != pf) {
+        cametal_xr_log_clamp("layer", pf, mapped);
+    }
+    if (cametal_xr_set_pf_original) {
+        ((void(*)(id, SEL, uint64_t))cametal_xr_set_pf_original)(self, _cmd, mapped);
+    }
+}
+
+static void cametal_xr_rp_set_pixel_format(id self, SEL _cmd, uint64_t pf)
+{
+    const uint64_t mapped = zizhan_mtl_xr_fallback_format(false, pf);
+    if (mapped != pf) {
+        cametal_xr_log_clamp("rp", pf, mapped);
+    }
+    if (cametal_xr_rp_set_pf_original) {
+        ((void(*)(id, SEL, uint64_t))cametal_xr_rp_set_pf_original)(self, _cmd, mapped);
+    }
+}
+
+static void cametal_xr_tex_set_pixel_format(id self, SEL _cmd, uint64_t pf)
+{
+    const uint64_t mapped = zizhan_mtl_xr_fallback_format(false, pf);
+    if (mapped != pf) {
+        cametal_xr_log_clamp("tex", pf, mapped);
+    }
+    if (cametal_xr_tex_set_pf_original) {
+        ((void(*)(id, SEL, uint64_t))cametal_xr_tex_set_pf_original)(self, _cmd, mapped);
+    }
+}
+
+static void cametal_xr_tile_set_pixel_format(id self, SEL _cmd, uint64_t pf)
+{
+    const uint64_t mapped = zizhan_mtl_xr_fallback_format(false, pf);
+    if (mapped != pf) {
+        cametal_xr_log_clamp("tile", pf, mapped);
+    }
+    if (cametal_xr_tile_set_pf_original) {
+        ((void(*)(id, SEL, uint64_t))cametal_xr_tile_set_pf_original)(self, _cmd, mapped);
+    }
+}
+
+static void cametal_xr_swizzle_one(const char *cls_name, SEL sel, IMP repl,
+                                   atomic_bool *flag, IMP *orig_out)
+{
+    if (atomic_load_explicit(flag, memory_order_acquire)) {
+        return;
+    }
+    Class cls = objc_lookUpClass(cls_name);
+    if (!cls) {
+        return;
+    }
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
+        return;
+    }
+    if (atomic_exchange_explicit(flag, true, memory_order_acq_rel)) {
+        return;
+    }
+    *orig_out = method_setImplementation(m, repl);
+}
+
+static void cametal_xr_policy(void)
+{
+    if (boot_option("zizhan_cametal_xr_guard=0")) {
+        return;
+    }
+    SEL sel = sel_registerName("setPixelFormat:");
+    cametal_xr_swizzle_one("CAMetalLayer", sel, (IMP)cametal_xr_set_pixel_format,
+                           &cametal_xr_layer_installed, &cametal_xr_set_pf_original);
+    cametal_xr_swizzle_one("MTLRenderPipelineColorAttachmentDescriptorInternal", sel,
+                           (IMP)cametal_xr_rp_set_pixel_format,
+                           &cametal_xr_rp_installed, &cametal_xr_rp_set_pf_original);
+    cametal_xr_swizzle_one("MTLTextureDescriptorInternal", sel,
+                           (IMP)cametal_xr_tex_set_pixel_format,
+                           &cametal_xr_tex_installed, &cametal_xr_tex_set_pf_original);
+    cametal_xr_swizzle_one("MTLTileRenderPipelineColorAttachmentDescriptorInternal", sel,
+                           (IMP)cametal_xr_tile_set_pixel_format,
+                           &cametal_xr_tile_installed, &cametal_xr_tile_set_pf_original);
+}
+
+static void cametal_xr_image(const struct mach_header *header, intptr_t slide)
+{
+    (void)header;
+    (void)slide;
+    cametal_xr_policy();
+}
+
 /* This build's generated deviceSupportsDynamicIsland getter calls
  * MGGetBoolAnswer with this exact key. Keep every other answer native: in
  * particular this does not advertise Face ID, telephony or camera hardware.
@@ -844,11 +1219,53 @@ static bool phone_gestalt_bool(CFStringRef key)
     if(phone_ui_process && key && CFEqual(key,CFSTR("D6/BMDrlb8V3WSiqL8gL+w")))return false;
     if(key && (CFEqual(key,CFSTR("ji56BO1mUeT7Qg9RO7Er9w")) || CFEqual(key,CFSTR("DeviceSupportsASTC"))) &&
        (boot_option("pong_astc=1") || (phone_ui_process && boot_option("pong_astc=2"))))return true;
+    /* OBS-08: Expose camera MobileGestalt capabilities to SpringBoard/lsd/Preferences when zizhan
+     * cameras are enabled so stock /Applications/Camera.app (SBAppTags: still-camera) is visible
+     * on the Home Screen and App Library. Opt-out: zizhan_gestalt_camera=0 or zizhan_cam_stream=0. */
+    if(key && !boot_option("zizhan_gestalt_camera=0") && !boot_option("zizhan_cam_stream=0") &&
+       (!boot_option("zizhan_daily=0") || boot_option("zizhan_gestalt_camera=1") || boot_option("zizhan_cam_stream=1"))) {
+        char kbuf[64];
+        if(CFStringGetCString(key,kbuf,(CFIndex)sizeof(kbuf),kCFStringEncodingUTF8) &&
+           zizhan_gestalt_is_camera_cap_key(kbuf)) {
+            static unsigned cam_cap_logged;
+            if(__atomic_fetch_add(&cam_cap_logged,1u,__ATOMIC_RELAXED)<4u) {
+                fprintf(stderr,"Pong UI18: MobileGestalt camera capability %s -> true\n",kbuf);
+            }
+            return true;
+        }
+    }
     return phone_gestalt_bool_original(key);
+}
+/* OBS-08: SBApplicationRestrictionController checks SBAppTags (still-camera /
+ * front-facing-camera) via MGCopyMultipleAnswers -> internal sub_19ceec2ac
+ * (offset 0x12ac in 22H374 libMobileGestalt.dylib), bypassing MGGetBoolAnswer.
+ * Hooking sub_19ceec2ac covers MGCopyMultipleAnswers, MGCopyAnswer,
+ * MGCopyAnswerWithError, and MGGetBoolAnswer through one single bottleneck. */
+static CFTypeRef phone_gestalt_copy(CFStringRef key,uint32_t *out_type)
+{
+    if(key && !boot_option("zizhan_gestalt_camera=0") && !boot_option("zizhan_cam_stream=0") &&
+       (!boot_option("zizhan_daily=0") || boot_option("zizhan_gestalt_camera=1") || boot_option("zizhan_cam_stream=1"))) {
+        char kbuf[64];
+        if(CFStringGetCString(key,kbuf,(CFIndex)sizeof(kbuf),kCFStringEncodingUTF8) &&
+           zizhan_gestalt_is_camera_cap_key(kbuf)) {
+            if(out_type) {
+                *out_type=0xb; /* kMGTypeBoolean */
+            }
+            static unsigned cam_copy_logged;
+            if(__atomic_fetch_add(&cam_copy_logged,1u,__ATOMIC_RELAXED)<6u) {
+                fprintf(stderr,"Pong UI18: MobileGestalt copy camera capability %s -> true\n",kbuf);
+            }
+            return kCFBooleanTrue;
+        }
+    }
+    return phone_gestalt_copy_original(key,out_type);
 }
 static void phone_gestalt_image(const struct mach_header *header,intptr_t slide)
 {
-    if(!gestalt_process || phone_gestalt_bool_original || header->magic!=MH_MAGIC_64)return;
+    if(!gestalt_process || (phone_gestalt_bool_original && phone_gestalt_copy_original) ||
+       header->magic!=MH_MAGIC_64) {
+        return;
+    }
     static const uint8_t uuid[16]={0xbe,0xed,0x77,0xde,0x98,0x7a,0x34,0x7e,
                                  0xad,0xa9,0x88,0x63,0x4a,0x6b,0xe5,0x6a};
     const struct mach_header_64 *h=(const void *)header;
@@ -862,28 +1279,59 @@ static void phone_gestalt_image(const struct mach_header *header,intptr_t slide)
         lc=(const void *)((const char *)lc+lc->cmdsize);
     }
     if(!matched)return;
-    char product[64]={0};size_t size=sizeof(product);
-    if(sysctlbyname("hw.product",product,&size,NULL,0))return;
+    char product[64]={0};size_t size=sizeof(product)-1;
+    if(sysctlbyname("hw.product",product,&size,NULL,0)) {
+        return;
+    }
     gestalt_identity=!strcmp(product,"iPhone17,1")?1:(!strcmp(product,"iPad7,12")?2:0);
     if(!gestalt_identity)return;
-    const uintptr_t offset=0xf00,entry=(uintptr_t)header+offset;
-    // Four position-independent prologue instructions from MGGetBoolAnswer.
-    static const uint32_t expected[]={0xd100c3ff,0xa9014ff4,0xa9027bfd,0x910083fd};
-    if(!executable_image_range((const void *)header,slide,entry,sizeof(expected)) ||
-       memcmp((const void *)entry,expected,sizeof(expected)))return;
-    vm_address_t trampoline=0;
-    if(vm_allocate(mach_task_self(),&trampoline,vm_page_size,VM_FLAGS_ANYWHERE)!=KERN_SUCCESS)return;
-    uint32_t back[]={0x58000050,0xd61f0200,(uint32_t)(entry+16),(uint32_t)((entry+16)>>32)};
-    memcpy((void *)trampoline,expected,16);memcpy((void *)(trampoline+16),back,16);
-    sys_icache_invalidate((void *)trampoline,32);
-    if(vm_protect(mach_task_self(),trampoline,vm_page_size,FALSE,VM_PROT_READ|VM_PROT_EXECUTE)!=KERN_SUCCESS) {
-        (void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);return;
+    if(!phone_gestalt_bool_original) {
+        const uintptr_t offset=0xf00,entry=(uintptr_t)header+offset;
+        // Four position-independent prologue instructions from MGGetBoolAnswer.
+        static const uint32_t expected[]={0xd100c3ff,0xa9014ff4,0xa9027bfd,0x910083fd};
+        if(executable_image_range((const void *)header,slide,entry,sizeof(expected)) &&
+           !memcmp((const void *)entry,expected,sizeof(expected))) {
+            vm_address_t trampoline=0;
+            if(vm_allocate(mach_task_self(),&trampoline,vm_page_size,VM_FLAGS_ANYWHERE)==KERN_SUCCESS) {
+                uint32_t back[]={0x58000050,0xd61f0200,(uint32_t)(entry+16),(uint32_t)((entry+16)>>32)};
+                memcpy((void *)trampoline,expected,16);memcpy((void *)(trampoline+16),back,16);
+                sys_icache_invalidate((void *)trampoline,32);
+                if(vm_protect(mach_task_self(),trampoline,vm_page_size,FALSE,VM_PROT_READ|VM_PROT_EXECUTE)==KERN_SUCCESS) {
+                    const uintptr_t replacement=(uintptr_t)phone_gestalt_bool;
+                    uint32_t jump[]={0x58000050,0xd61f0200,(uint32_t)replacement,(uint32_t)(replacement>>32)};
+                    phone_gestalt_bool_original=(bool(*)(CFStringRef))trampoline;
+                    if(!install_compositor_code(header,slide,offset,expected,jump,sizeof(expected),"MobileGestalt Dynamic Island")) {
+                        phone_gestalt_bool_original=NULL;(void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+                    }
+                } else {
+                    (void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+                }
+            }
+        }
     }
-    const uintptr_t replacement=(uintptr_t)phone_gestalt_bool;
-    uint32_t jump[]={0x58000050,0xd61f0200,(uint32_t)replacement,(uint32_t)(replacement>>32)};
-    phone_gestalt_bool_original=(bool(*)(CFStringRef))trampoline;
-    if(!install_compositor_code(header,slide,offset,expected,jump,sizeof(expected),"MobileGestalt Dynamic Island")) {
-        phone_gestalt_bool_original=NULL;(void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+    if(!phone_gestalt_copy_original) {
+        const uintptr_t offset=0x12ac,entry=(uintptr_t)header+offset;
+        // Four position-independent prologue instructions from internal _MGCopyAnswer helper (sub_19ceec2ac).
+        static const uint32_t expected[]={0xd101c3ff,0xa9035ff8,0xa90457f6,0xa9054ff4};
+        if(executable_image_range((const void *)header,slide,entry,sizeof(expected)) &&
+           !memcmp((const void *)entry,expected,sizeof(expected))) {
+            vm_address_t trampoline=0;
+            if(vm_allocate(mach_task_self(),&trampoline,vm_page_size,VM_FLAGS_ANYWHERE)==KERN_SUCCESS) {
+                uint32_t back[]={0x58000050,0xd61f0200,(uint32_t)(entry+16),(uint32_t)((entry+16)>>32)};
+                memcpy((void *)trampoline,expected,16);memcpy((void *)(trampoline+16),back,16);
+                sys_icache_invalidate((void *)trampoline,32);
+                if(vm_protect(mach_task_self(),trampoline,vm_page_size,FALSE,VM_PROT_READ|VM_PROT_EXECUTE)==KERN_SUCCESS) {
+                    const uintptr_t replacement=(uintptr_t)phone_gestalt_copy;
+                    uint32_t jump[]={0x58000050,0xd61f0200,(uint32_t)replacement,(uint32_t)(replacement>>32)};
+                    phone_gestalt_copy_original=(CFTypeRef(*)(CFStringRef,uint32_t *))trampoline;
+                    if(!install_compositor_code(header,slide,offset,expected,jump,sizeof(expected),"MobileGestalt Copy Camera")) {
+                        phone_gestalt_copy_original=NULL;(void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+                    }
+                } else {
+                    (void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+                }
+            }
+        }
     }
 }
 
@@ -1318,14 +1766,18 @@ static CGSize photos_context_size(CGSize size,const char *name,const void *retur
     return size;
 }
 
+static void photos_patch_mtl_limits_if_needed(void);
+
 static CGContextRef photos_create_context(CGSize size,BOOL opaque,uintptr_t color_space,BOOL extended)
 {
+    photos_patch_mtl_limits_if_needed();
     return ((PhotosContextFn)photos_context_original)(
         photos_context_size(size,"PXCreateContext",__builtin_return_address(0)),opaque,color_space,extended);
 }
 
 static CGContextRef photos_create_context_automatic(CGSize size,BOOL opaque,uintptr_t format_range)
 {
+    photos_patch_mtl_limits_if_needed();
     return ((PhotosAutomaticFormatFn)photos_automatic_format_original)(
         photos_context_size(size,"PXCreateContextWithAutomaticFormat",__builtin_return_address(0)),opaque,format_range);
 }
@@ -1363,18 +1815,243 @@ static bool photos_context_entry(const struct mach_header *header,intptr_t slide
     return true;
 }
 
+typedef float __attribute__((ext_vector_type(4))) zizhan_float4;
+typedef id (*PhotosCreateTexFn)(id,SEL,CGImageRef,zizhan_float4,float,uint64_t,id *);
+typedef id (*PhotosTransparentTexFn)(id,SEL);
+static PhotosCreateTexFn photos_metal_create_tex_original;
+static PhotosTransparentTexFn photos_metal_transparent_tex_original;
+static bool photos_metal_tex_guard_installed;
+static uint32_t nb_render_encoder_depth_clip_patched;
+static pthread_mutex_t nb_render_encoder_patch_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned photos_metal_tex_fallback_reports;
+
+static void photos_patch_mtl_limits_if_needed(void)
+{
+    zizhan_photos_patch_mtl_limits_default(true);
+    if (!boot_option("zizhan_mtl_arch_guard=0")) {
+        zizhan_mtl_patch_architecture_default(false);
+        zizhan_mtl_patch_workset_default(false);
+        zizhan_mtl_patch_max_buffer_and_uma_default(false);
+    }
+    if (!boot_option("zizhan_photos_vk_guard=0")) {
+        (void)zizhan_photos_patch_vk_mps_guard_default(true);
+        if (!boot_option("zizhan_mps_guard=0")) {
+            (void)zizhan_mps_patch_kernel_init_guard(true);
+        }
+    }
+}
+
+static const void *photos_mtl_device_limits(id self,SEL _cmd)
+{
+    return zizhan_photos_mtl_device_limits_imp(self,_cmd);
+}
+
+static void nb_render_encoder_set_depth_clip_mode_noop(id self,SEL _cmd,uint64_t mode)
+{
+    (void)self;
+    (void)_cmd;
+    (void)mode;
+}
+
+static void nb_render_encoder_patch_if_needed(void)
+{
+    if(photos_process) {
+        photos_patch_mtl_limits_if_needed();
+    } else if (!boot_option("zizhan_mtl_arch_guard=0")) {
+        /* DU-458: Install global _MTLDevice architecture/workingSet/maxBufferLength/UMA guards
+         * across ALL injected processes (not only Photos) as soon as Metal.framework loads. */
+        zizhan_mtl_patch_architecture_default(false);
+        zizhan_mtl_patch_workset_default(false);
+        zizhan_mtl_patch_max_buffer_and_uma_default(false);
+        if (!boot_option("zizhan_mps_guard=0")) {
+            (void)zizhan_mps_patch_kernel_init_guard(false);
+        }
+    }
+    if(__atomic_load_n(&nb_render_encoder_depth_clip_patched,__ATOMIC_ACQUIRE)!=0u) {
+        return;
+    }
+    pthread_mutex_lock(&nb_render_encoder_patch_lock);
+    if(__atomic_load_n(&nb_render_encoder_depth_clip_patched,__ATOMIC_RELAXED)==0u) {
+        Class cls=objc_lookUpClass("NBRenderEncoder");
+        if(cls) {
+            SEL sel=sel_registerName("setDepthClipMode:");
+            if(!class_respondsToSelector(cls,sel)) {
+                if(class_addMethod(cls,sel,(IMP)nb_render_encoder_set_depth_clip_mode_noop,"v24@0:8Q16")) {
+                    fprintf(stderr,"Pong UI18: NBRenderEncoder setDepthClipMode: no-op stub installed\n");
+                }
+            }
+            __atomic_store_n(&nb_render_encoder_depth_clip_patched,1u,__ATOMIC_RELEASE);
+        }
+    }
+    pthread_mutex_unlock(&nb_render_encoder_patch_lock);
+}
+
+static void nb_render_encoder_image(const struct mach_header *header,intptr_t slide)
+{
+    (void)header;
+    (void)slide;
+    nb_render_encoder_patch_if_needed();
+}
+
+static BOOL photos_metal_has_extended_color_target(id self,SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return NO;
+}
+
+static CGImageRef photos_make_srgb_bgra8_cgimage(CGImageRef src)
+{
+    size_t w=src?CGImageGetWidth(src):0;
+    size_t h=src?CGImageGetHeight(src):0;
+    if(w==0 || h==0) {
+        w=1;
+        h=1;
+        src=NULL;
+    }
+    if(w>4096) {
+        w=4096;
+    }
+    if(h>4096) {
+        h=4096;
+    }
+    CGColorSpaceRef cs=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if(!cs) {
+        cs=CGColorSpaceCreateDeviceRGB();
+    }
+    if(!cs) {
+        return NULL;
+    }
+    CGContextRef ctx=CGBitmapContextCreate(NULL,w,h,8,0,cs,
+        (uint32_t)kCGImageAlphaPremultipliedFirst | (uint32_t)kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if(!ctx) {
+        return NULL;
+    }
+    if(src) {
+        CGContextDrawImage(ctx,CGRectMake(0.0,0.0,(CGFloat)w,(CGFloat)h),src);
+    }
+    CGImageRef out=CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return out;
+}
+
+static _Thread_local bool photos_in_transparent_recovery;
+
+static id photos_metal_transparent_texture(id self,SEL _cmd)
+{
+    photos_patch_mtl_limits_if_needed();
+    if(!photos_metal_transparent_tex_original) {
+        return nil;
+    }
+    id tex=photos_metal_transparent_tex_original(self,_cmd);
+    if(!tex && self && !photos_in_transparent_recovery) {
+        SEL sInitTrans=sel_registerName("_createTransparentTexture");
+        if(class_respondsToSelector(object_getClass(self),sInitTrans)) {
+            photos_in_transparent_recovery=true;
+            id rebuilt=((id(*)(id,SEL))objc_msgSend)(self,sInitTrans);
+            photos_in_transparent_recovery=false;
+            tex=photos_metal_transparent_tex_original(self,_cmd);
+            if(!tex && rebuilt) {
+                tex=rebuilt;
+            }
+        }
+    }
+    return tex;
+}
+
+static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef image,
+    zizhan_float4 transform,float alpha,uint64_t options,id *error)
+{
+    (void)photos_mtl_device_limits;
+    photos_patch_mtl_limits_if_needed();
+    if(!photos_metal_create_tex_original) {
+        return nil;
+    }
+    id tex=photos_metal_create_tex_original(self,_cmd,image,transform,alpha,options,error);
+    if(tex) {
+        return tex;
+    }
+    if(__atomic_fetch_add(&photos_metal_tex_fallback_reports,1,__ATOMIC_RELAXED)<8) {
+        size_t w=image?CGImageGetWidth(image):0;
+        size_t h=image?CGImageGetHeight(image):0;
+        size_t bpc=image?CGImageGetBitsPerComponent(image):0;
+        uint32_t info=image?(uint32_t)CGImageGetBitmapInfo(image):0;
+        fprintf(stderr,"Pong UI18: Photos PXGMetalTextureConverter nil (%zux%zu bpc=%zu info=0x%x); retry sRGB BGRA8\n",
+            w,h,bpc,info);
+    }
+    CGImageRef norm=photos_make_srgb_bgra8_cgimage(image);
+    if(norm) {
+        if(error) {
+            *error=nil;
+        }
+        tex=photos_metal_create_tex_original(self,_cmd,norm,transform,alpha,options,error);
+        CGImageRelease(norm);
+    }
+    if(!tex && image!=NULL) {
+        CGImageRef tiny=photos_make_srgb_bgra8_cgimage(NULL);
+        if(tiny) {
+            if(error) {
+                *error=nil;
+            }
+            tex=photos_metal_create_tex_original(self,_cmd,tiny,transform,alpha,options,error);
+            CGImageRelease(tiny);
+        }
+    }
+    if(!tex && self && !photos_in_transparent_recovery) {
+        SEL sTrans=sel_registerName("transparentTexture");
+        if(class_respondsToSelector(object_getClass(self),sTrans)) {
+            tex=((id(*)(id,SEL))objc_msgSend)(self,sTrans);
+        }
+    }
+    return tex;
+}
+
+static void photos_metal_texture_guard_install(void)
+{
+    photos_patch_mtl_limits_if_needed();
+    if(photos_metal_tex_guard_installed) {
+        return;
+    }
+    Class cls=objc_getClass("PXGMetalTextureConverter");
+    if(!cls) {
+        return;
+    }
+    Method mExt=class_getInstanceMethod(cls,sel_registerName("hasExtendedColorTarget"));
+    if(mExt) {
+        (void)method_setImplementation(mExt,(IMP)photos_metal_has_extended_color_target);
+    }
+    SEL sTrans=sel_registerName("transparentTexture");
+    Method mTrans=class_getInstanceMethod(cls,sTrans);
+    if(mTrans) {
+        photos_metal_transparent_tex_original=(PhotosTransparentTexFn)method_setImplementation(
+            mTrans,(IMP)photos_metal_transparent_texture);
+    }
+    SEL sCreate=sel_registerName("createTextureFromCGImage:transform:alpha:options:error:");
+    Method mCreate=class_getInstanceMethod(cls,sCreate);
+    if(mCreate) {
+        photos_metal_create_tex_original=(PhotosCreateTexFn)method_setImplementation(
+            mCreate,(IMP)photos_metal_create_texture_from_cgimage);
+        photos_metal_tex_guard_installed=true;
+        fprintf(stderr,"Pong UI18: Photos PXGMetalTextureConverter guard installed (hasExtendedColorTarget=NO + sRGB BGRA8 + transparentTexture recovery)\n");
+    }
+}
+
 static void photos_context_image(const struct mach_header *header,intptr_t slide)
 {
     static const uint32_t automatic_expected[]={0xd10283ff,0x6d0523e9,0xa9065ff8,0xa90757f6};
     static const uint32_t context_expected[]={0xd10183ff,0x6d0123e9,0xa9025ff8,0xa90357f6};
-    if(!photos_automatic_format_installed)
+    if(!photos_automatic_format_installed) {
         photos_automatic_format_installed=photos_context_entry(header,slide,
             "PXCreateContextWithAutomaticFormat",(IMP)photos_create_context_automatic,
             &photos_automatic_format_original,automatic_expected,"Photos automatic context size");
-    if(!photos_context_installed)
+    }
+    if(!photos_context_installed) {
         photos_context_installed=photos_context_entry(header,slide,
             "PXCreateContext",(IMP)photos_create_context,
             &photos_context_original,context_expected,"Photos context size");
+    }
+    photos_metal_texture_guard_install();
 }
 
 /* 22H374 QuartzCore, UUID FAF7D7EA-18F0-3C2D-816C-AC56D16C40A3.
@@ -1389,6 +2066,8 @@ static void zizhan_cllocation_policy(void);
 static void compositor_image(const struct mach_header *header,intptr_t slide)
 {
     brightness18_image(header,slide);
+    cb_slider_telemetry_policy();
+    coremotion18_image(header,slide);
     phone_gestalt_image(header,slide);
     phone_presentation();
     phone_selector_image(header,slide);
@@ -1429,6 +2108,21 @@ static void compositor_image(const struct mach_header *header,intptr_t slide)
     static const uint32_t bgra_format[]={0x528a4820,0x72a848e0,0xd65f03c0};
     if(!format_installed)format_installed=install_compositor_code(header,slide,
         0x184396060ULL-0x184339000ULL,format_expected,bgra_format,sizeof(format_expected),"software scanout BGRA");
+    /* MiniIOMobileFramebuffer only scans out a single linear BGRA layer 0 and skips
+     * 2-plane 420v surfaces on overlay layers 1..3 (causing black web video + bzero(fBase)
+     * glitching on Bilibili/Safari). Force QuartzCore to composite video via PongMetal
+     * onto layer 0 unless explicitly opted back in with zizhan_ca_detach=1. */
+    static bool detach_iomfb_installed;
+    static bool detach_apple_installed;
+    if(!boot_option("zizhan_ca_detach=1")) {
+        static const uint32_t ret0[]={0x52800000,0xd65f03c0}; /* mov w0, #0; ret */
+        static const uint32_t iomfb_detach_expected[]={0x52800020,0xd65f03c0};
+        static const uint32_t apple_detach_expected[]={0xd10603ff,0x6d0f33ed};
+        if(!detach_iomfb_installed)detach_iomfb_installed=install_compositor_code(header,slide,
+            0x184613280ULL-0x184339000ULL,iomfb_detach_expected,ret0,sizeof(ret0),"disable IOMFBDisplay detach");
+        if(!detach_apple_installed)detach_apple_installed=install_compositor_code(header,slide,
+            0x1844a8000ULL-0x184339000ULL,apple_detach_expected,ret0,sizeof(ret0),"disable AppleDisplay detach");
+    }
 }
 
 static id singleton(const char *name)
@@ -1843,66 +2537,106 @@ static void open_pane(void *unused)
  * The value cannot contain spaces (boot arguments are space separated). */
 static char pending_open_url[256];
 static unsigned pending_bundle_retries;
-/* App launch must start on SpringBoard's main run loop: the same calls made
- * from a global queue returned 0 in the v14 device round, while pong_url's
- * prefs: URL (handled inside SpringBoard) still worked there. */
+/* LaunchServices URL opening goes through lsd -> FrontBoard -> back to
+ * SpringBoard's main run loop. Calling LSApplicationWorkspace synchronously on
+ * SpringBoard's main queue self-deadlocks until XPC times out (~10 s, ok=0).
+ * Run the LSApplicationWorkspace calls on a global queue (matching open_pane),
+ * and only fall back to async UIApplication openURL:options:completionHandler:
+ * on the main queue if LaunchServices rejects the URL. */
+static void open_url_bg(void *ctx)
+{
+    char *url=(char *)ctx;
+    if(!url || !url[0]) {
+        free(url);
+        return;
+    }
+    /* DU-474/DU-476: Strip optional "url:" wrapper before an explicit URI scheme
+     * so callers passing either "scheme://..." or "url:scheme://..." succeed cleanly. */
+    const char *eff_url = url;
+    if (!strncmp(url, "url:", 4u) && strstr(url + 4, "://") != NULL) {
+        eff_url = url + 4;
+    }
+    Class workspace=objc_lookUpClass("LSApplicationWorkspace");
+    id ws=workspace?((id(*)(id,SEL))objc_msgSend)((id)workspace,sel_registerName("defaultWorkspace")):nil;
+    CFURLRef target=CFURLCreateWithBytes(NULL,(const UInt8 *)eff_url,(CFIndex)strlen(eff_url),kCFStringEncodingUTF8,NULL);
+    BOOL accepted=NO;
+    SEL open=sel_registerName("openSensitiveURL:withOptions:");
+    Method openMethod=ws?class_getInstanceMethod(object_getClass(ws),open):NULL;
+    fprintf(stderr,"Pong UI18: URL workspace ABI %s\n",openMethod?method_getTypeEncoding(openMethod):"unavailable");
+    if(ws && target && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),open)) {
+        accepted=((BOOL(*)(id,SEL,id,id))objc_msgSend)(ws,open,(id)target,nil);
+    }
+    fprintf(stderr,"Pong UI18: open-sensitive %s ok=%d (workspace %d bg=1)\n",url,accepted,ws!=nil);
+    if(!accepted && ws && target) {
+        SEL plain=sel_registerName("openURL:withOptions:");
+        if(((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),plain)) {
+            accepted=((BOOL(*)(id,SEL,id,id))objc_msgSend)(ws,plain,(id)target,nil);
+        }
+        fprintf(stderr,"Pong UI18: open-plain %s ok=%d (bg=1)\n",url,accepted);
+    }
+    if(!accepted && target) {
+        CFRetain(target);
+        char *url_main=strdup(url);
+        dispatch_async(dispatch_get_main_queue(),^{
+            Class uiAppCls=objc_lookUpClass("UIApplication");
+            id sb=uiAppCls?((id(*)(Class,SEL))objc_msgSend)(uiAppCls,sel_registerName("sharedApplication")):nil;
+            SEL sOpen=sel_registerName("openURL:options:completionHandler:");
+            SEL sAppOpen=sel_registerName("applicationOpenURL:");
+            Class dictCls=objc_lookUpClass("NSDictionary");
+            id emptyOpts=dictCls?((id(*)(Class,SEL))objc_msgSend)(dictCls,sel_registerName("dictionary")):nil;
+            if(sb && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(sb,sel_registerName("respondsToSelector:"),sAppOpen)) {
+                ((void(*)(id,SEL,id))objc_msgSend)(sb,sAppOpen,(id)target);
+                fprintf(stderr,"Pong UI18: open-sb-app %s dispatched\n",url_main?url_main:"");
+            } else if(sb && emptyOpts && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(sb,sel_registerName("respondsToSelector:"),sOpen)) {
+                char *cb_url=url_main?strdup(url_main):NULL;
+                void (^cb)(BOOL)=^(BOOL ok){
+                    fprintf(stderr,"Pong UI18: open-uiapp %s ok=%d\n",cb_url?cb_url:"",(int)ok);
+                    free(cb_url);
+                };
+                ((void(*)(id,SEL,id,id,id))objc_msgSend)(sb,sOpen,(id)target,emptyOpts,(id)cb);
+            }
+            CFRelease(target);
+            free(url_main);
+        });
+    }
+    if(target) {
+        CFRelease(target);
+    }
+    free(url);
+}
+
 static void open_url_on_main(void *unused)
 {
     (void)unused;
-    if(!pending_open_url[0])return;
-    Class workspace=objc_lookUpClass("LSApplicationWorkspace");
-    id ws=workspace?((id(*)(id,SEL))objc_msgSend)((id)workspace,sel_registerName("defaultWorkspace")):nil;
+    if(!pending_open_url[0]) {
+        return;
+    }
     if(!strncmp(pending_open_url,"bundle:",7) && pending_open_url[7]) {
-        SEL app=sel_registerName("openApplicationWithBundleID:");
         CFStringRef identifier=CFStringCreateWithCString(NULL,pending_open_url+7,kCFStringEncodingUTF8);
         BOOL ok=NO;
-        if(ws && identifier && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),app))
-            ok=((BOOL(*)(id,SEL,id))objc_msgSend)(ws,app,(id)identifier);
-        if(!ok && identifier) {
+        if(identifier) {
             Class uiAppCls=objc_lookUpClass("UIApplication");
             id sb=uiAppCls?((id(*)(Class,SEL))objc_msgSend)(uiAppCls,sel_registerName("sharedApplication")):nil;
             SEL sLaunch=sel_registerName("launchApplicationWithIdentifier:suspended:");
-            if(sb && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(sb,sel_registerName("respondsToSelector:"),sLaunch))
+            if(sb && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(sb,sel_registerName("respondsToSelector:"),sLaunch)) {
                 ok=((BOOL(*)(id,SEL,id,BOOL))objc_msgSend)(sb,sLaunch,(id)identifier,NO);
+            }
         }
         if(!ok && pending_bundle_retries<2) {
             pending_bundle_retries++;
             dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,open_url_on_main);
         }
-        fprintf(stderr,"Pong UI18: open-bundle %s returned=%d retry=%u (workspace %d)\n",
-            pending_open_url+7,(int)ok,pending_bundle_retries,ws!=nil);
-        if(identifier)CFRelease(identifier);
+        fprintf(stderr,"Pong UI18: open-bundle %s returned=%d retry=%u (direct=1)\n",
+            pending_open_url+7,(int)ok,pending_bundle_retries);
+        if(identifier) {
+            CFRelease(identifier);
+        }
         return;
     }
-    CFURLRef target=CFURLCreateWithBytes(NULL,(const UInt8 *)pending_open_url,strlen(pending_open_url),kCFStringEncodingUTF8,NULL);
-    BOOL accepted=NO;
-    SEL open=sel_registerName("openSensitiveURL:withOptions:");
-    Method openMethod=ws?class_getInstanceMethod(object_getClass(ws),open):NULL;
-    fprintf(stderr,"Pong UI18: URL workspace ABI %s\n",openMethod?method_getTypeEncoding(openMethod):"unavailable");
-    if(ws && target && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),open))
-        accepted=((BOOL(*)(id,SEL,id,id))objc_msgSend)(ws,open,(id)target,nil);
-    fprintf(stderr,"Pong UI18: open-sensitive %s ok=%d (workspace %d)\n",pending_open_url,accepted,ws!=nil);
-    if(!accepted && ws && target) {
-        SEL plain=sel_registerName("openURL:withOptions:");
-        if(((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),plain))
-            accepted=((BOOL(*)(id,SEL,id,id))objc_msgSend)(ws,plain,(id)target,nil);
-        fprintf(stderr,"Pong UI18: open-plain %s ok=%d\n",pending_open_url,accepted);
+    char *copy=strdup(pending_open_url);
+    if(copy) {
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),copy,open_url_bg);
     }
-    /* A false synchronous return did not mean the queued URL failed in the
-     * actual Safari video round. Never redirect a custom scheme to Safari:
-     * the old fallback covered Weather with the previous browser page. */
-    const bool web=!strncmp(pending_open_url,"http://",7) || !strncmp(pending_open_url,"https://",8);
-    const char *bundle=web?"com.apple.mobilesafari":
-        !strncmp(pending_open_url,"weather:",8)?"com.apple.weather":NULL;
-    if(!accepted && ws && bundle) {
-        SEL app=sel_registerName("openApplicationWithBundleID:");
-        CFStringRef identifier=CFStringCreateWithCString(NULL,bundle,kCFStringEncodingUTF8);
-        if(identifier && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(ws,sel_registerName("respondsToSelector:"),app))
-            accepted=((BOOL(*)(id,SEL,id))objc_msgSend)(ws,app,(id)identifier);
-        fprintf(stderr,"Pong UI18: open-app %s returned=%d; actual page requires observation\n",bundle,accepted);
-        if(identifier)CFRelease(identifier);
-    }
-    if(target)CFRelease(target);
 }
 static void open_pending_url(void *unused)
 {
@@ -2163,7 +2897,8 @@ static id zizhan_mi_validate_and_copy(id cls,SEL selector,id url,id options,id *
         if(sref && k_sigid && *k_sigid)CFDictionarySetValue(info,*k_sigid,sref);
         if(sref)CFRelease(sref);
 
-        int stype=6; /* 22H374 libmis AdHoc=6 -> MICodeSignerType=5 */
+        /* 22H374 libmis: 1 -> MICodeSignerTypeAdHoc(1); 6 maps to LocalSigningKey(5) which requires app-management-domain. */
+        int stype=1;
         CFNumberRef ntype=CFNumberCreate(NULL,kCFNumberIntType,&stype);
         if(ntype && k_stype && *k_stype)CFDictionarySetValue(info,*k_stype,ntype);
         if(ntype)CFRelease(ntype);
@@ -3898,6 +4633,8 @@ static void zizhan_loc_probe_tick(void *unused)
 }
 
 #include "zizhan-avcapture18.h"
+#include "zizhan-stock-camera18.h"
+#include "zizhan-audio-session18.h"
 
 /* --- Tier 2.1 & 2.4 (APP-03 / PERIPH-01): Third-party container sandbox, Keychain -34018 fallback,
  * Shared AppGroup container, Haptics/Earpiece bridge, and Folded 9:16 window fit --- */
@@ -3910,7 +4647,25 @@ static IMP gOrigNotifOccurred;
 static IMP gOrigAudioSetMode;
 static IMP gOrigAudioOverridePort;
 static IMP gOrigWinLayout;
-static bool gVoiceChatModeActive;
+/* This process's VoiceChat receiver ownership; written by any thread that sets a session mode. */
+static _Atomic bool gVoiceChatModeActive;
+/* F-03b / F-06 AVAudioSession policy (zizhan-audio-session18.h). */
+static IMP gOrigAudioSetCategoryModeOptions;
+static IMP gOrigAudioSetCategoryModePolicy;
+static IMP gOrigAudioRoutePolicy;
+static IMP gOrigAudioMode;
+static IMP gOrigAudioSetCategory;
+static IMP gOrigAudioSetCategoryOptions;
+static _Atomic bool gAudioSessionVoiceHooks;
+/* Whether every hook this process planned (zizhan_audio_hook_plan) is in place. */
+static _Atomic bool gAudioHooksComplete;
+/* AVFAudio's convenience setters forward to the full setter: only the outermost hooked call decides. */
+static __thread unsigned gAudioHookDepth;
+/* Last AVAudioSession each decision applied to (accessed with __atomic builtins). */
+static void *gAudioRouteSession;
+static uintptr_t gAudioRouteMemory;
+static void *gAudioVoiceSession;
+static bool gAudioVoiceMapped;
 
 static OSStatus (*gOrigSecItemAdd)(CFDictionaryRef, CFTypeRef *);
 static OSStatus (*gOrigSecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
@@ -4071,32 +4826,12 @@ static bool zizhan_kc_save_locked(CFDictionaryRef store) {
     return saved;
 }
 
-static CFStringRef zizhan_kc_item_key(CFDictionaryRef dict) {
-    if (!dict) {
-        return CFStringCreateWithCString(NULL, "genp|||", kCFStringEncodingUTF8);
-    }
-    const CFStringRef keys[4] = { CFSTR("class"), CFSTR("svce"), CFSTR("acct"), CFSTR("sdmn") };
-    char parts[4][128];
-    for (unsigned i = 0; i < 4; ++i) {
-        parts[i][0] = '\0';
-        CFTypeRef v = CFDictionaryGetValue(dict, keys[i]);
-        if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
-            (void)CFStringGetCString((CFStringRef)v, parts[i], sizeof(parts[i]), kCFStringEncodingUTF8);
-        }
-    }
-    char full[560];
-    snprintf(full, sizeof(full), "%s|%s|%s|%s",
-             parts[0][0] ? parts[0] : "genp", parts[1], parts[2], parts[3]);
-    CFStringRef res = CFStringCreateWithCString(NULL, full, kCFStringEncodingUTF8);
-    if (!res) {
-        res = CFStringCreateWithCString(NULL, "genp|||", kCFStringEncodingASCII);
-    }
-    return res;
-}
+#include "zizhan-keychain18.h"
 
 static OSStatus zizhan_hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     OSStatus st = gOrigSecItemAdd ? gOrigSecItemAdd(attributes, result) : -34018;
-    if (st != -34018 && st != -25291) {
+    const bool syncFallback = (st == -50 || st == -25308) && zizhan_kc_query_wants_sync_or_dp(attributes);
+    if (st != -34018 && st != -25291 && !syncFallback) {
         return st;
     }
     if (!attributes) {
@@ -4122,19 +4857,13 @@ static OSStatus zizhan_hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *re
     } else {
         CFMutableDictionaryRef entry = CFDictionaryCreateMutableCopy(NULL, 0, attributes);
         if (entry) {
-            CFDictionaryRemoveValue(entry, CFSTR("r_Data"));
-            CFDictionaryRemoveValue(entry, CFSTR("r_Attributes"));
+            zizhan_kc_strip_return_flags(entry);
+            zizhan_kc_strip_non_plist(entry);
             CFDictionarySetValue(store, k, entry);
             if (zizhan_kc_save_locked(store)) {
                 outSt = 0;
                 if (result) {
-                    CFTypeRef rData = CFDictionaryGetValue(attributes, CFSTR("r_Data"));
-                    CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
-                    if (rData == kCFBooleanTrue && vData) {
-                        *result = CFRetain(vData);
-                    } else {
-                        *result = CFRetain(entry);
-                    }
+                    *result = zizhan_kc_format_copy_result(attributes, entry);
                 }
             }
             CFRelease(entry);
@@ -4148,7 +4877,8 @@ static OSStatus zizhan_hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *re
 
 static OSStatus zizhan_hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     OSStatus st = gOrigSecItemCopyMatching ? gOrigSecItemCopyMatching(query, result) : -34018;
-    if (st != -34018 && st != -25291 && st != -25300) {
+    const bool syncFallback = (st == -50 || st == -25308) && zizhan_kc_query_wants_sync_or_dp(query);
+    if (st != -34018 && st != -25291 && st != -25300 && !syncFallback) {
         return st;
     }
     if (!query) {
@@ -4157,26 +4887,11 @@ static OSStatus zizhan_hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef
     int lfd = zizhan_kc_lock_acquire();
     bool readErr = false;
     CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
-    CFStringRef k = zizhan_kc_item_key(query);
     OSStatus outSt = -25300; /* errSecItemNotFound */
-    if (store && k && !readErr) {
-        CFDictionaryRef entry = (CFDictionaryRef)CFDictionaryGetValue(store, k);
-        if (entry && CFGetTypeID(entry) == CFDictionaryGetTypeID()) {
+    if (store && !readErr) {
+        if (zizhan_kc_copy_matching_store(store, query, result)) {
             outSt = 0;
-            if (result) {
-                CFTypeRef rData = CFDictionaryGetValue(query, CFSTR("r_Data"));
-                CFTypeRef rAttr = CFDictionaryGetValue(query, CFSTR("r_Attributes"));
-                CFTypeRef vData = CFDictionaryGetValue(entry, CFSTR("v_Data"));
-                if (rData == kCFBooleanTrue && rAttr != kCFBooleanTrue && vData) {
-                    *result = CFRetain(vData);
-                } else {
-                    *result = CFDictionaryCreateCopy(NULL, entry);
-                }
-            }
         }
-    }
-    if (k) {
-        CFRelease(k);
     }
     if (store) {
         CFRelease(store);
@@ -4187,7 +4902,8 @@ static OSStatus zizhan_hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef
 
 static OSStatus zizhan_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrsToUpdate) {
     OSStatus st = gOrigSecItemUpdate ? gOrigSecItemUpdate(query, attrsToUpdate) : -34018;
-    if (st != -34018 && st != -25291 && st != -25300) {
+    const bool syncFallback = (st == -50 || st == -25308) && zizhan_kc_query_wants_sync_or_dp(query);
+    if (st != -34018 && st != -25291 && st != -25300 && !syncFallback) {
         return st;
     }
     if (!query || !attrsToUpdate) {
@@ -4196,45 +4912,11 @@ static OSStatus zizhan_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef
     int lfd = zizhan_kc_lock_acquire();
     bool readErr = false;
     CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
-    CFStringRef k = zizhan_kc_item_key(query);
     OSStatus outSt = -25300;
-    if (store && k && !readErr) {
-        CFDictionaryRef cur = (CFDictionaryRef)CFDictionaryGetValue(store, k);
-        if (cur && CFGetTypeID(cur) == CFDictionaryGetTypeID()) {
-            CFMutableDictionaryRef upd = CFDictionaryCreateMutableCopy(NULL, 0, cur);
-            if (upd) {
-                const CFIndex n = CFDictionaryGetCount(attrsToUpdate);
-                if (n > 0) {
-                    const void *stackKeys[64], *stackVals[64];
-                    const void **ukeys = stackKeys;
-                    const void **uvals = stackVals;
-                    bool heapAlloc = false;
-                    if (n > 64) {
-                        ukeys = (const void **)malloc((size_t)n * sizeof(void *));
-                        uvals = (const void **)malloc((size_t)n * sizeof(void *));
-                        heapAlloc = true;
-                    }
-                    if (ukeys && uvals) {
-                        CFDictionaryGetKeysAndValues(attrsToUpdate, ukeys, uvals);
-                        for (CFIndex i = 0; i < n; ++i) {
-                            CFDictionarySetValue(upd, ukeys[i], uvals[i]);
-                        }
-                    }
-                    if (heapAlloc) {
-                        free((void *)ukeys);
-                        free((void *)uvals);
-                    }
-                }
-                CFDictionarySetValue(store, k, upd);
-                CFRelease(upd);
-                if (zizhan_kc_save_locked(store)) {
-                    outSt = 0;
-                }
-            }
+    if (store && !readErr && zizhan_kc_update_matching_store(store, query, attrsToUpdate) > 0) {
+        if (zizhan_kc_save_locked(store)) {
+            outSt = 0;
         }
-    }
-    if (k) {
-        CFRelease(k);
     }
     if (store) {
         CFRelease(store);
@@ -4245,7 +4927,8 @@ static OSStatus zizhan_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef
 
 static OSStatus zizhan_hook_SecItemDelete(CFDictionaryRef query) {
     OSStatus st = gOrigSecItemDelete ? gOrigSecItemDelete(query) : -34018;
-    if (st != -34018 && st != -25291 && st != -25300) {
+    const bool syncFallback = (st == -50 || st == -25308) && zizhan_kc_query_wants_sync_or_dp(query);
+    if (st != -34018 && st != -25291 && st != -25300 && !syncFallback) {
         return st;
     }
     if (!query) {
@@ -4254,16 +4937,11 @@ static OSStatus zizhan_hook_SecItemDelete(CFDictionaryRef query) {
     int lfd = zizhan_kc_lock_acquire();
     bool readErr = false;
     CFMutableDictionaryRef store = zizhan_kc_load_locked(&readErr);
-    CFStringRef k = zizhan_kc_item_key(query);
     OSStatus outSt = -25300;
-    if (store && k && !readErr && CFDictionaryContainsKey(store, k)) {
-        CFDictionaryRemoveValue(store, k);
+    if (store && !readErr && zizhan_kc_delete_matching_store(store, query) > 0) {
         if (zizhan_kc_save_locked(store)) {
             outSt = 0;
         }
-    }
-    if (k) {
-        CFRelease(k);
     }
     if (store) {
         CFRelease(store);
@@ -4294,21 +4972,44 @@ static id zizhan_app_group_url(id self, SEL _cmd, id groupId) {
     if (orig) {
         return orig;
     }
-    const char *gid = groupId ? ((const char *(*)(id, SEL))objc_msgSend)(groupId, sel_registerName("UTF8String")) : NULL;
+    if (!groupId || CFGetTypeID((CFTypeRef)groupId) != CFStringGetTypeID()) {
+        return nil;
+    }
+    const char *gid = ((const char *(*)(id, SEL))objc_msgSend)(groupId, sel_registerName("UTF8String"));
     char safe[192];
     if (!zizhan_ipa_sanitize_app_group_id(gid, safe, sizeof(safe))) {
         return nil;
     }
     (void)mkdir("/private/var/mobile/Containers/Shared", 0755);
     (void)mkdir("/private/var/mobile/Containers/Shared/AppGroup", 0755);
-    char full[320];
+    char full[384];
     snprintf(full, sizeof(full), "/private/var/mobile/Containers/Shared/AppGroup/%s", safe);
     (void)mkdir(full, 0770);
     struct stat st;
-    if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return nil;
+    if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode) || access(full, W_OK) != 0) {
+        /* DU-463: Fallback inside app's writable sandbox container if Shared/AppGroup is not writable */
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) {
+            return nil;
+        }
+        char base[320];
+        snprintf(base, sizeof(base), "%s/Library", home);
+        (void)mkdir(base, 0755);
+        snprintf(base, sizeof(base), "%s/Library/AppGroups", home);
+        (void)mkdir(base, 0755);
+        snprintf(full, sizeof(full), "%s/Library/AppGroups/%s", home, safe);
+        (void)mkdir(full, 0770);
+        if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            return nil;
+        }
     }
     (void)chmod(full, 0770);
+    /* Ensure standard Apple AppGroup subdirectories exist for NSUserDefaults(suiteName:) / CoreData */
+    char sub[448];
+    snprintf(sub, sizeof(sub), "%s/Library", full);
+    (void)mkdir(sub, 0770);
+    snprintf(sub, sizeof(sub), "%s/Library/Preferences", full);
+    (void)mkdir(sub, 0770);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)full, (CFIndex)strlen(full), true);
     return url ? ((id(*)(id, SEL))objc_msgSend)((id)url, sel_registerName("autorelease")) : nil;
 }
@@ -4345,21 +5046,296 @@ static void zizhan_hap_notif(id self, SEL _cmd, long ntype) {
     }
 }
 
+/* F-03b / F-06 (zizhan-audio-session18.h): the AVAudioSession policy this ASPL speaker can start.
+ * Long-form route sharing becomes Default (WebKit's audible video never reached StartIO), VoiceChat
+ * keeps the Default session mode while the kernel arms the top receiver, and the getters report what
+ * the caller asked for. Opt-outs: zizhan_longform_route=1, zizhan_voicechat_native=1. */
+static const char *zizhan_avas_utf8(id value) {
+    if (!value || CFGetTypeID((CFTypeRef)value) != CFStringGetTypeID()) {
+        return NULL;
+    }
+    return ((const char *(*)(id, SEL))objc_msgSend)(value, sel_registerName("UTF8String"));
+}
+
+static id zizhan_avas_mode_constant(bool voice_chat) {
+    static id default_mode;
+    static id voice_chat_mode;
+    id *slot = voice_chat ? &voice_chat_mode : &default_mode;
+    id value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (value) {
+        return value;
+    }
+    /* The AVFAudio constant itself, so callers comparing pointers still match. */
+    id const *symbol = (id const *)dlsym(RTLD_DEFAULT, voice_chat ? "AVAudioSessionModeVoiceChat" : "AVAudioSessionModeDefault");
+    if (symbol && *symbol) {
+        value = *symbol;
+    } else {
+        value = voice_chat ? (id)CFSTR(ZIZHAN_AUDIO_MODE_VOICE_CHAT) : (id)CFSTR(ZIZHAN_AUDIO_MODE_DEFAULT);
+    }
+    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    return value;
+}
+
+static void zizhan_avas_note_voice(id self, const char *mode, bool mapped, BOOL ok) {
+    const bool was = __atomic_load_n(&gAudioVoiceMapped, __ATOMIC_ACQUIRE) &&
+                     __atomic_load_n(&gAudioVoiceSession, __ATOMIC_ACQUIRE) == (void *)self;
+    __atomic_store_n(&gAudioVoiceSession, (void *)self, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAudioVoiceMapped, mapped, __ATOMIC_RELEASE);
+    if (was != mapped || !ok) {
+        fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s mode=%s voicechat_as_default=%d ok=%d receiver=%d\n",
+                getprogname(), mode ? mode : "(nil)", mapped ? 1 : 0, ok ? 1 : 0,
+                atomic_load(&gVoiceChatModeActive) ? 1 : 0);
+    }
+}
+
+/* Applies the VoiceChat decision for a mode about to be set; returns the mode for AVAudioSession.
+ * *was receives this process's receiver state before the call, for zizhan_avas_undo_mode. */
+static id zizhan_avas_prepare_mode(id mode, const char *m, bool *mapped, bool *was) {
+    *mapped = zizhan_audio_map_voice_chat(m, boot_option("zizhan_voicechat_native=1"));
+    const bool now = zizhan_audio_mode_is_voice_chat(m);
+    *was = atomic_exchange(&gVoiceChatModeActive, now);
+    /* Arm the kernel speaker/receiver first: StartIO reads it when it arms the amplifiers. Only a
+     * process entering or leaving its own VoiceChat writes the global route. */
+    const int cmd = zizhan_audio_receiver_transition(*was, now);
+    if (cmd) {
+        (void)zizhan_cam_ctl_write(cmd);
+    }
+    return *mapped ? zizhan_avas_mode_constant(false) : mode;
+}
+
+/* The real setter refused the mode: restore the receiver state and kernel route this call changed,
+ * unless another thread has set a mode since (then that newer decision stands). */
+static void zizhan_avas_undo_mode(const char *m, bool was) {
+    const bool now = zizhan_audio_mode_is_voice_chat(m);
+    bool expected = now;
+    if (!atomic_compare_exchange_strong(&gVoiceChatModeActive, &expected, was)) {
+        return;
+    }
+    const int cmd = zizhan_audio_receiver_rollback(was, now);
+    if (cmd) {
+        (void)zizhan_cam_ctl_write(cmd);
+    }
+    fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s mode=%s refused; receiver %d -> %d restored\n",
+            getprogname(), m ? m : "(nil)", now ? 1 : 0, was ? 1 : 0);
+}
+
+/* A nested (forwarded) call may carry the VoiceChat our mode getter reported: keep the session at
+ * Default, without touching the kernel route or the recorded decision. */
+static id zizhan_avas_nested_mode(id mode) {
+    if (atomic_load(&gAudioSessionVoiceHooks) &&
+        zizhan_audio_map_voice_chat(zizhan_avas_utf8(mode), boot_option("zizhan_voicechat_native=1"))) {
+        return zizhan_avas_mode_constant(false);
+    }
+    return mode;
+}
+
 static BOOL zizhan_avas_set_mode(id self, SEL _cmd, id mode, id *err) {
-    BOOL ok = gOrigAudioSetMode ? ((BOOL(*)(id, SEL, id, id *))gOrigAudioSetMode)(self, _cmd, mode, err) : YES;
-    const char *m = mode ? ((const char *(*)(id, SEL))objc_msgSend)(mode, sel_registerName("UTF8String")) : NULL;
-    const bool isVoice = (m && !strcmp(m, "AVAudioSessionModeVoiceChat"));
-    gVoiceChatModeActive = isVoice;
-    (void)zizhan_cam_ctl_write(isVoice ? ZIZHAN_CAM_CMD_AUDIO_RECEIVER : ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+    if (gAudioHookDepth) {
+        return gOrigAudioSetMode
+            ? ((BOOL(*)(id, SEL, id, id *))gOrigAudioSetMode)(self, _cmd, zizhan_avas_nested_mode(mode), err)
+            : YES;
+    }
+    const char *m = zizhan_avas_utf8(mode);
+    bool mapped = false;
+    bool was = false;
+    id effective = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
+    gAudioHookDepth++;
+    BOOL ok = gOrigAudioSetMode ? ((BOOL(*)(id, SEL, id, id *))gOrigAudioSetMode)(self, _cmd, effective, err) : YES;
+    gAudioHookDepth--;
+    if (!ok) {
+        zizhan_avas_undo_mode(m, was);
+    }
+    zizhan_avas_note_voice(self, m, mapped && ok, ok);
     return ok;
 }
 
 static BOOL zizhan_avas_override_port(id self, SEL _cmd, unsigned long port, id *err) {
     BOOL ok = gOrigAudioOverridePort ? ((BOOL(*)(id, SEL, unsigned long, id *))gOrigAudioOverridePort)(self, _cmd, port, err) : YES;
-    const bool forceSpk = (port == 0x73706b72ul || port == 1936747378ul); /* 'spkr' */
-    const bool wantRcv = (!forceSpk && gVoiceChatModeActive);
-    (void)zizhan_cam_ctl_write(wantRcv ? ZIZHAN_CAM_CMD_AUDIO_RECEIVER : ZIZHAN_CAM_CMD_AUDIO_SPEAKER);
+    if (ok && !gAudioHookDepth) {
+        const int cmd = zizhan_audio_receiver_cmd_for_port(atomic_load(&gVoiceChatModeActive), port);
+        if (cmd) {
+            (void)zizhan_cam_ctl_write(cmd);
+        }
+    }
     return ok;
+}
+
+/* setCategory:error: and setCategory:withOptions:error: carry no mode: pass through, marking the
+ * forwarded full-setter call as nested so it does not re-decide from the session's stored mode. */
+static BOOL zizhan_avas_set_category(id self, SEL _cmd, id category, id *err) {
+    gAudioHookDepth++;
+    BOOL ok = gOrigAudioSetCategory ? ((BOOL(*)(id, SEL, id, id *))gOrigAudioSetCategory)(self, _cmd, category, err) : YES;
+    gAudioHookDepth--;
+    return ok;
+}
+
+static BOOL zizhan_avas_set_category_options(id self, SEL _cmd, id category, unsigned long options, id *err) {
+    gAudioHookDepth++;
+    BOOL ok = gOrigAudioSetCategoryOptions
+        ? ((BOOL(*)(id, SEL, id, unsigned long, id *))gOrigAudioSetCategoryOptions)(self, _cmd, category, options, err)
+        : YES;
+    gAudioHookDepth--;
+    return ok;
+}
+
+static BOOL zizhan_avas_set_category_mode_options(id self, SEL _cmd, id category, id mode, unsigned long options, id *err) {
+    if (gAudioHookDepth) {
+        return gOrigAudioSetCategoryModeOptions
+            ? ((BOOL(*)(id, SEL, id, id, unsigned long, id *))gOrigAudioSetCategoryModeOptions)(
+                  self, _cmd, category, zizhan_avas_nested_mode(mode), options, err)
+            : YES;
+    }
+    const char *m = zizhan_avas_utf8(mode);
+    bool mapped = false;
+    bool was = false;
+    id effective = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
+    gAudioHookDepth++;
+    BOOL ok = gOrigAudioSetCategoryModeOptions
+        ? ((BOOL(*)(id, SEL, id, id, unsigned long, id *))gOrigAudioSetCategoryModeOptions)(self, _cmd, category, effective, options, err)
+        : YES;
+    gAudioHookDepth--;
+    if (!ok) {
+        zizhan_avas_undo_mode(m, was);
+    }
+    zizhan_avas_note_voice(self, m, mapped && ok, ok);
+    return ok;
+}
+
+static BOOL zizhan_avas_set_category_mode_policy(id self, SEL _cmd, id category, id mode, unsigned long policy,
+                                                 unsigned long options, id *err) {
+    const unsigned long effective_policy =
+        zizhan_audio_effective_route_policy(policy, boot_option("zizhan_longform_route=1"));
+    if (gAudioHookDepth) {
+        /* Forwarded by a hooked setter: its decision is already made; keep only the route policy. */
+        return gOrigAudioSetCategoryModePolicy
+            ? ((BOOL(*)(id, SEL, id, id, unsigned long, unsigned long, id *))gOrigAudioSetCategoryModePolicy)(
+                  self, _cmd, category, zizhan_avas_nested_mode(mode), effective_policy, options, err)
+            : YES;
+    }
+    id effective_mode = mode;
+    const char *m = zizhan_avas_utf8(mode);
+    bool mapped = false;
+    bool was = false;
+    const bool voice_hooks = atomic_load(&gAudioSessionVoiceHooks);
+    if (voice_hooks) {
+        effective_mode = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
+    }
+    gAudioHookDepth++;
+    BOOL ok = gOrigAudioSetCategoryModePolicy
+        ? ((BOOL(*)(id, SEL, id, id, unsigned long, unsigned long, id *))gOrigAudioSetCategoryModePolicy)(
+              self, _cmd, category, effective_mode, effective_policy, options, err)
+        : YES;
+    gAudioHookDepth--;
+    if (voice_hooks && !ok) {
+        zizhan_avas_undo_mode(m, was);
+    }
+    const uintptr_t memory = ok ? zizhan_audio_route_memory(policy, effective_policy) : 0u;
+    const bool changed = __atomic_load_n(&gAudioRouteSession, __ATOMIC_ACQUIRE) != (void *)self ||
+                         __atomic_load_n(&gAudioRouteMemory, __ATOMIC_ACQUIRE) != memory;
+    __atomic_store_n(&gAudioRouteSession, (void *)self, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAudioRouteMemory, memory, __ATOMIC_RELEASE);
+    if (voice_hooks) {
+        zizhan_avas_note_voice(self, m, mapped && ok, ok);
+    }
+    if (changed || !ok) {
+        const char *c = zizhan_avas_utf8(category);
+        fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s category=%s mode=%s route_policy=%lu->%lu ok=%d\n",
+                getprogname(), c ? c : "(nil)", m ? m : "(nil)", policy, effective_policy, ok ? 1 : 0);
+    }
+    return ok;
+}
+
+static unsigned long zizhan_avas_route_policy(id self, SEL _cmd) {
+    const unsigned long actual = gOrigAudioRoutePolicy ? ((unsigned long(*)(id, SEL))gOrigAudioRoutePolicy)(self, _cmd) : 0ul;
+    if (__atomic_load_n(&gAudioRouteSession, __ATOMIC_ACQUIRE) != (void *)self) {
+        return actual;
+    }
+    return zizhan_audio_reported_route_policy(actual, __atomic_load_n(&gAudioRouteMemory, __ATOMIC_ACQUIRE));
+}
+
+static id zizhan_avas_mode(id self, SEL _cmd) {
+    id actual = gOrigAudioMode ? ((id(*)(id, SEL))gOrigAudioMode)(self, _cmd) : nil;
+    const bool mapped = __atomic_load_n(&gAudioVoiceMapped, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&gAudioVoiceSession, __ATOMIC_ACQUIRE) == (void *)self;
+    if (zizhan_audio_report_voice_chat(zizhan_avas_utf8(actual), mapped)) {
+        return zizhan_avas_mode_constant(true);
+    }
+    return actual;
+}
+
+/* Installs the AVAudioSession hooks once AVFAudio is loaded (WebKit soft-links it). app_process selects
+ * the app set (kernel receiver arming + VoiceChat mapping); the WebKit GPU process takes only the
+ * route-sharing policy. Opt-outs remove hooks (zizhan_audio_hook_plan), they never install pass-through
+ * ones. Returns false while a planned method is still missing (AVFAudio not loaded yet). Callers hold no
+ * lock; the install runs under gAudioSessionInstallLock. */
+static pthread_mutex_t gAudioSessionInstallLock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned zizhan_audio_session_plan(bool app_process) {
+    return zizhan_audio_hook_plan(app_process, boot_option("zizhan_voicechat_native=1"),
+                                  boot_option("zizhan_longform_route=1"));
+}
+
+static bool zizhan_avas_hook(Class cls, const char *selector, IMP replacement, IMP *original) {
+    if (*original) {
+        return true;
+    }
+    Method m = class_getInstanceMethod(cls, sel_registerName(selector));
+    if (!m) {
+        return false;
+    }
+    *original = method_setImplementation(m, replacement);
+    return true;
+}
+
+static bool zizhan_audio_session_policy(bool app_process) {
+    if (atomic_load(&gAudioHooksComplete)) {
+        return true;
+    }
+    const unsigned plan = zizhan_audio_session_plan(app_process);
+    if (!plan) {
+        atomic_store(&gAudioHooksComplete, true);
+        return true;
+    }
+    Class avasCls = objc_lookUpClass("AVAudioSession");
+    if (!avasCls) {
+        return false;
+    }
+    pthread_mutex_lock(&gAudioSessionInstallLock);
+    bool all = true;
+    if (plan & ZIZHAN_AVAS_HOOK_VOICE_MAP) {
+        /* Set before any setter is replaced, so the first hooked call already maps. */
+        atomic_store(&gAudioSessionVoiceHooks, true);
+    }
+    if (plan & ZIZHAN_AVAS_HOOK_RECEIVER) {
+        all &= zizhan_avas_hook(avasCls, "setMode:error:", (IMP)zizhan_avas_set_mode, &gOrigAudioSetMode);
+        all &= zizhan_avas_hook(avasCls, "overrideOutputAudioPort:error:", (IMP)zizhan_avas_override_port,
+                                &gOrigAudioOverridePort);
+    }
+    if (plan & ZIZHAN_AVAS_HOOK_VOICE_MAP) {
+        all &= zizhan_avas_hook(avasCls, "setCategory:mode:options:error:", (IMP)zizhan_avas_set_category_mode_options,
+                                &gOrigAudioSetCategoryModeOptions);
+        all &= zizhan_avas_hook(avasCls, "mode", (IMP)zizhan_avas_mode, &gOrigAudioMode);
+        all &= zizhan_avas_hook(avasCls, "setCategory:error:", (IMP)zizhan_avas_set_category, &gOrigAudioSetCategory);
+        all &= zizhan_avas_hook(avasCls, "setCategory:withOptions:error:", (IMP)zizhan_avas_set_category_options,
+                                &gOrigAudioSetCategoryOptions);
+    }
+    if (plan & ZIZHAN_AVAS_HOOK_ROUTE_SETTER) {
+        all &= zizhan_avas_hook(avasCls, "setCategory:mode:routeSharingPolicy:options:error:",
+                                (IMP)zizhan_avas_set_category_mode_policy, &gOrigAudioSetCategoryModePolicy);
+    }
+    if (plan & ZIZHAN_AVAS_HOOK_ROUTE_GETTER) {
+        all &= zizhan_avas_hook(avasCls, "routeSharingPolicy", (IMP)zizhan_avas_route_policy, &gOrigAudioRoutePolicy);
+    }
+    atomic_store(&gAudioHooksComplete, all);
+    pthread_mutex_unlock(&gAudioSessionInstallLock);
+    return all;
+}
+
+static void zizhan_webkit_gpu_audio_image(const struct mach_header *header, intptr_t slide) {
+    (void)header;
+    (void)slide;
+    if (!atomic_load(&gAudioHooksComplete)) {
+        (void)zizhan_audio_session_policy(false);
+    }
 }
 
 static void zizhan_app_win_layout(id self, SEL _cmd) {
@@ -4378,12 +5354,16 @@ static void zizhan_app_win_layout(id self, SEL _cmd) {
     static int queryInitialized = 0;
     static int cachedOuterView = 0;
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!queryInitialized || nowNs - lastQueryNs >= 500000000ull) {
-        queryInitialized = 1;
-        lastQueryNs = nowNs;
-        cachedOuterView = (zizhan_cam_ctl_query() >> 4) & 3;
+    const uint64_t prevNs = __atomic_load_n(&lastQueryNs, __ATOMIC_RELAXED);
+    const int inited = __atomic_load_n(&queryInitialized, __ATOMIC_ACQUIRE);
+    int curOuter = __atomic_load_n(&cachedOuterView, __ATOMIC_RELAXED);
+    if (!inited || nowNs < prevNs || nowNs - prevNs >= 500000000ull) {
+        curOuter = (zizhan_cam_ctl_query() >> 4) & 3;
+        __atomic_store_n(&cachedOuterView, curOuter, __ATOMIC_RELAXED);
+        __atomic_store_n(&lastQueryNs, nowNs, __ATOMIC_RELAXED);
+        __atomic_store_n(&queryInitialized, 1, __ATOMIC_RELEASE);
     }
-    const bool fit916 = (cachedOuterView == 3);
+    const bool fit916 = (curOuter == 3);
     const bool wasFit = objc_getAssociatedObject(self, &kDidFitKey) != nil;
     if (!fit916 && !wasFit) {
         return;
@@ -4392,23 +5372,22 @@ static void zizhan_app_win_layout(id self, SEL _cmd) {
     CGRect sb = screen ? ((CGRect(*)(id, SEL))objc_msgSend)(screen, sel_registerName("bounds"))
                        : CGRectMake(0.0, 0.0, 1080.0, 958.0);
     CGRect f = ((CGRect(*)(id, SEL))objc_msgSend)(self, sel_registerName("frame"));
-    const CGRect targetFit = CGRectMake(270.0, 0.0, 540.0, 958.0);
-    if (fit916) {
-        const bool isMainFullWin = wasFit ||
-            (f.size.width >= sb.size.width - 2.0 && f.size.height >= sb.size.height - 2.0 &&
-             sb.size.width >= 900.0 && sb.size.height >= 900.0);
-        if (isMainFullWin &&
-            (f.origin.x != targetFit.origin.x || f.origin.y != targetFit.origin.y ||
-             f.size.width != targetFit.size.width || f.size.height != targetFit.size.height)) {
-            objc_setAssociatedObject(self, &kDidFitKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
-            objc_setAssociatedObject(self, &kInFitLayoutKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
-            ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), targetFit);
-            objc_setAssociatedObject(self, &kInFitLayoutKey, nil, OBJC_ASSOCIATION_ASSIGN);
-        }
-    } else if (wasFit) {
+    const ZizhanOuterRect sbRect = {sb.origin.x, sb.origin.y, sb.size.width, sb.size.height};
+    const ZizhanOuterRect fRect = {f.origin.x, f.origin.y, f.size.width, f.size.height};
+    ZizhanOuterRect targetRect = {0.0, 0.0, 0.0, 0.0};
+    const ZizhanOuterFitAction act = zizhan_outer_fit_compute(
+        fit916 ? 1 : 0, wasFit ? 1 : 0, sbRect, fRect, &targetRect);
+    if (act == ZIZHAN_OUTER_FIT_APPLY) {
+        const CGRect targetFit = CGRectMake(targetRect.x, targetRect.y, targetRect.w, targetRect.h);
+        objc_setAssociatedObject(self, &kDidFitKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(self, &kInFitLayoutKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+        ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), targetFit);
+        objc_setAssociatedObject(self, &kInFitLayoutKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    } else if (act == ZIZHAN_OUTER_FIT_RESTORE) {
+        const CGRect restoreRect = CGRectMake(targetRect.x, targetRect.y, targetRect.w, targetRect.h);
         objc_setAssociatedObject(self, &kDidFitKey, nil, OBJC_ASSOCIATION_ASSIGN);
         objc_setAssociatedObject(self, &kInFitLayoutKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
-        ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), sb);
+        ((void(*)(id, SEL, CGRect))objc_msgSend)(self, sel_registerName("setFrame:"), restoreRect);
         objc_setAssociatedObject(self, &kInFitLayoutKey, nil, OBJC_ASSOCIATION_ASSIGN);
     }
 }
@@ -4597,17 +5576,8 @@ static void zizhan_app_sandbox_compat_policy(void) {
             gAppCompatObjcInstalled = true;
         }
     }
-    Class avasCls = objc_lookUpClass("AVAudioSession");
-    if (avasCls && !gOrigAudioSetMode) {
-        Method m1 = class_getInstanceMethod(avasCls, sel_registerName("setMode:error:"));
-        Method m2 = class_getInstanceMethod(avasCls, sel_registerName("overrideOutputAudioPort:error:"));
-        if (m1) {
-            gOrigAudioSetMode = method_setImplementation(m1, (IMP)zizhan_avas_set_mode);
-        }
-        if (m2) {
-            gOrigAudioOverridePort = method_setImplementation(m2, (IMP)zizhan_avas_override_port);
-        }
-    }
+    /* App processes: VoiceChat/receiver mapping and the long-form route policy (F-03b / F-06). */
+    (void)zizhan_audio_session_policy(true);
     pthread_mutex_unlock(&gPolicyInstallLock);
 }
 
@@ -4627,9 +5597,22 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     if(!name) {
         return;
     }
-    if(geteuid()==0 && !boot_option("zizhan_inject_apps=0")) {
+    if(geteuid()==0 && !boot_option("zizhan_inject_apps=0") && !boot_option("zizhan_daily=0")) {
         uint32_t one=1;
         (void)sysctlbyname("kern.zizhan_inject_apps",NULL,NULL,&one,sizeof(one));
+    }
+    if(zizhan_audio_is_webkit_gpu_process(name)) {
+        /* F-03b: WebKit's GPU process owns Safari's AVAudioSession. Only the route-sharing hook runs
+         * here (AVFAudio is soft-linked, so it is installed when the image arrives); nothing else.
+         * zizhan_webkit_gpu_inject=0 normally keeps this library out of the process (init); if the
+         * kernel list still named it, nothing is installed. zizhan_longform_route=1 plans no hook. */
+        if(boot_option("zizhan_webkit_gpu_inject=0") || !zizhan_audio_session_plan(false)) {
+            return;
+        }
+        if(!zizhan_audio_session_policy(false)) {
+            _dyld_register_func_for_add_image(zizhan_webkit_gpu_audio_image);
+        }
+        return;
     }
     if(!strcmp(name,"weatherd")) {
         if(boot_option("zizhan_net_diag=1")) {
@@ -4640,6 +5623,32 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     }
     if(!strcmp(name,"InputUI")) {
         zizhan_assistant_defaults();
+        return;
+    }
+    if(!strcmp(name,"locationd")) {
+        setvbuf(stderr,NULL,_IONBF,0);
+        if(!boot_option("zizhan_coremotion_guard=0")) {
+            for(uint32_t i=0,n=_dyld_image_count();i<n;i++) {
+                coremotion18_image(_dyld_get_image_header(i),_dyld_get_image_vmaddr_slide(i));
+            }
+            _dyld_register_func_for_add_image(coremotion18_image);
+        }
+        return;
+    }
+    if(!strcmp(name,"AegirPoster")) {
+        if(!boot_option("zizhan_cametal_xr_guard=0")) {
+            cametal_xr_policy();
+            _dyld_register_func_for_add_image(cametal_xr_image);
+        }
+        return;
+    }
+    if(zizhan_ui18_is_media_analysis_process(name)) {
+        if(!boot_option("zizhan_mps_guard=0")) {
+            for(uint32_t i=0,n=_dyld_image_count();i<n;i++) {
+                nb_render_encoder_image(_dyld_get_image_header(i),_dyld_get_image_vmaddr_slide(i));
+            }
+            _dyld_register_func_for_add_image(nb_render_encoder_image);
+        }
         return;
     }
     photos_process=zizhan_ui18_is_photos_process(name);
@@ -4657,11 +5666,16 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
         zizhan_cllocation_policy();
         zizhan_avcapture_policy();
+        g_zscam_progname = name;
+        g_zscam_disabled = boot_option("zizhan_stock_camera=1");
+        zizhan_stock_camera_install(name, g_zscam_disabled);
         zizhan_camera_app_bridge_init();
         zizhan_app_sandbox_compat_policy();
         _dyld_register_func_for_add_image(zizhan_cllocation_image);
         _dyld_register_func_for_add_image(zizhan_avcapture_image);
+        _dyld_register_func_for_add_image(zizhan_stock_camera_image);
         _dyld_register_func_for_add_image(zizhan_app_sandbox_image);
+        _dyld_register_func_for_add_image(nb_render_encoder_image);
         if(boot_option("zizhan_app_diag=1")) {
             app_diag_start(name);
         }
@@ -4682,7 +5696,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         (void)sigaction(SIGSEGV,&action,NULL);(void)sigaction(SIGBUS,&action,NULL);(void)sigaction(SIGABRT,&action,NULL);
     }
     phone_ui_process=!strcmp(name,"Preferences") || !strcmp(name,"SpringBoard");
-    gestalt_process=phone_ui_process || !strcmp(name,"backboardd");
+    gestalt_process=phone_ui_process || !strcmp(name,"backboardd") || !strcmp(name,"lsd");
     // Install the capability answer before status-provider +initialize can
     // cache it during the regular all-images callback below.
     if(gestalt_process)for(uint32_t i=0,n=_dyld_image_count();i<n;i++)
@@ -4827,7 +5841,10 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         }
     }
     if(strcmp(name,"backboardd")==0) {
-        if(!boot_option("zizhan_inject_apps=0")) {
+        if(!boot_option("zizhan_ca_detach=1")) {
+            setenv("CA_DISABLE_DETACHED","1",1);
+        }
+        if(!boot_option("zizhan_inject_apps=0") && !boot_option("zizhan_daily=0")) {
             uint32_t one=1;
             (void)sysctlbyname("kern.zizhan_inject_apps",NULL,NULL,&one,sizeof(one));
         }

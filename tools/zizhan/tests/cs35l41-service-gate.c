@@ -85,5 +85,31 @@ int main(void){
  assert(zizhan_service_daemon_start_frame(30368,33792,5)==31200);
  assert(zizhan_service_daemon_start_frame(30368,35000,5)==32160);
  assert(zizhan_service_daemon_start_frame(480,480+6*480,5)==960);
+ /* DU-211: Unattended dry=1 silence invariant across 100 sleep/wake & interrupt cycles */
+ for(int dry=0;dry<=1;++dry){
+  for(int att=0;att<=1;++att){
+   for(int wake=0;wake<=1;++wake){
+    const int allow=zizhan_audio_dry_lock_allows_hw_output(dry,att,wake);
+    assert(allow==(dry==0&&att!=0));
+   }
+  }
+ }
+ memset(&h,0,sizeof h);assert(zizhan_handoff_register(&h));
+ for(unsigned cyc=1;cyc<=100;++cyc){
+  assert(zizhan_handoff_request_start(&h)&&h.starts==cyc);
+  if((cyc%3u)==0u){
+   zizhan_handoff_request_stop(&h);
+   assert(zizhan_handoff_stopping(&h));
+  }
+  assert(zizhan_handoff_take(&h)&&h.phase==ZizhanHandoffRunning);
+  zizhan_handoff_request_stop(&h);
+  assert(zizhan_handoff_reset(&h)&&h.phase==ZizhanHandoffIdle&&!zizhan_handoff_stopping(&h));
+ }
+ assert(h.sessions==100u);
+ /* DU-263: Burst dry=1 rate-limit / brownout-reset silence invariant across 256 rapid stop/start attempts */
+ for(unsigned b=0u;b<256u;++b){
+  assert(zizhan_audio_dry_lock_allows_hw_output(1,(b&1u)?1:0,(b&2u)?1:0)==0);
+  assert(zizhan_audio_dry_lock_allows_hw_output(0,0,(b&1u)?1:0)==0);
+ }
  puts("cs35l41-service-gate: PASS");return 0;
 }

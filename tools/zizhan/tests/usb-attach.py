@@ -119,13 +119,285 @@ def run_enter_second_kick():
         fail_ev = json.loads(next((root / "logs").glob("usb-attach-*.json")).read_text())
         assert fail_ev["reason"] == "PORT_RECOVERY_FAILED"
 
+        # DU-168: Exhausted kicks with 0 fastboot objects emits diagnostic_hint
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("usb_attach_mod", SCRIPT)
+        ua = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ua)
+        hint = ua.classify_no_fastboot_hint(
+            [{"phase": "recovery_begin", "attempt": 1}, {"phase": "usb", "fastboot_objects": 0}],
+            "NO_FASTBOOT",
+            True,
+        )
+        assert "0 fastboot USB objects" in hint and "replug" in hint, hint
+        assert ua.classify_no_fastboot_hint([], "READY", True) == ""
+
+
+def run_tiered_lan_recovery():
+    """Verify tiered LAN recovery: missing USB ADB -> usb-reset -> LAN reboot-bootloader -> READY;
+    and adb reboot failure -> LAN reboot-bootloader fallback -> READY."""
+    import json
+    with tempfile.TemporaryDirectory(prefix="zizhan-usb-lan-tier-") as directory:
+        root = Path(directory)
+        script_dir = root / "mac"
+        script_dir.mkdir()
+        local_script = script_dir / "usb-attach.py"
+        local_script.write_text(SCRIPT.read_text())
+        local_script.chmod(0o700)
+
+        plist = root / "usb.plist"
+        plist.write_bytes(plistlib.dumps([]))
+        ready_plist = root / "ready.plist"
+        ready_plist.write_bytes(plistlib.dumps([{"idVendor": 0x18d1, "idProduct": 0xd00d,
+                                                 "IORegistryEntryID": 11,
+                                                 "USB Serial Number": "test-dev"}]))
+        usbkick = script_dir / "usbkick.sh"
+        usbkick.write_text("#!/bin/sh\nexit 0\n")
+        usbkick.chmod(0o700)
+
+        adb = root / "adb"
+        adb.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = devices ]; then\n"
+            "  if [ \"$ADB_PRESENT\" = 1 ]; then printf 'List of devices attached\\ntest-dev\\tdevice\\n'; else printf 'List of devices attached\\n'; fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
+        adb.chmod(0o700)
+
+        lan_log = root / "lan-actions.txt"
+        lan_mock = root / "lan-rescue-mock"
+        lan_mock.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$1\" >> \"$LAN_LOG\"\n"
+            "if [ \"$1\" = reboot-bootloader ]; then cp \"$READY_PLIST\" \"$USB_PLIST\"; fi\n"
+            "exit 0\n"
+        )
+        lan_mock.chmod(0o700)
+
+        ioreg = root / "ioreg"
+        ioreg.write_text('#!/bin/sh\ncat "$USB_PLIST"\n')
+        ioreg.chmod(0o700)
+
+        fastboot = root / "fastboot"
+        fastboot.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = devices ]; then printf 'test-dev\\tfastboot\\n'; else printf 'product: zizhan\\n'; fi\n"
+        )
+        fastboot.chmod(0o700)
+
+        base_env = dict(
+            os.environ,
+            IOREG_BIN=str(ioreg),
+            FASTBOOT_BIN=str(fastboot),
+            ADB_BIN=str(adb),
+            LAN_RESCUE_BIN=str(lan_mock),
+            LAN_LOG=str(lan_log),
+            USB_PLIST=str(plist),
+            READY_PLIST=str(ready_plist),
+            ZIZHAN_SRC=str(root),
+            ZIZHAN_LAN_USBRESET_WAIT_S="1",
+            ANDROID_SERIAL="test-dev",
+        )
+
+        # Case 1: USB ADB absent -> status -> usb-reset -> reboot-bootloader -> READY
+        res1 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--initial-wait", "2",
+             "--timeout", "15", "--settle", "1", "--max-kicks", "1", "--kick-interval", "1"],
+            env=dict(base_env, ADB_PRESENT="0"), capture_output=True, text=True, timeout=25,
+        )
+        assert res1.returncode == 0, res1.stdout + res1.stderr
+        actions1 = [a for a in lan_log.read_text().splitlines() if a != "preflight-host"]
+        assert actions1 == ["status", "usb-reset", "reboot-bootloader"], actions1
+
+        # Case 2: USB ADB present but `adb reboot bootloader` fails -> LAN reboot-bootloader fallback -> READY
+        lan_log.unlink()
+        plist.write_bytes(plistlib.dumps([]))
+        before_logs = set((root / "logs").glob("usb-attach-*.json"))
+        res2 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--initial-wait", "2",
+             "--timeout", "15", "--settle", "1", "--max-kicks", "1", "--kick-interval", "1"],
+            env=dict(base_env, ADB_PRESENT="1"), capture_output=True, text=True, timeout=25,
+        )
+        assert res2.returncode == 0, res2.stdout + res2.stderr
+        actions2 = [a for a in lan_log.read_text().splitlines() if a != "preflight-host"]
+        assert actions2 == ["reboot-bootloader"], actions2
+        new_logs = sorted(set((root / "logs").glob("usb-attach-*.json")) - before_logs)
+        assert len(new_logs) == 1, new_logs
+        ev = json.loads(new_logs[0].read_text())
+        assert ev["reason"] == "READY"
+        assert any(e.get("phase") == "lan_reboot_bootloader" and e.get("reason") == "adb_reboot_failed" for e in ev["events"])
+        rs = ev.get("recovery_summary") or {}
+        assert rs.get("needs_physical_replug") is False
+        assert rs.get("recommended_cooldown_s") == 15
+        assert "lan_reboot_bootloader" in (rs.get("lan_actions") or [])
+
+        # DU-238: wedged NO_FASTBOOT summary recommends 18m ABL cooldown + physical replug
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("usb_attach_mod", str(SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        wedged = mod.build_recovery_summary(
+            [{"phase": "recovery_begin"}, {"phase": "usb", "fastboot_objects": 0}, {"phase": "recovery_begin"}],
+            "NO_FASTBOOT", True, False,
+        )
+        assert wedged["kicks"] == 2
+        assert wedged["needs_physical_replug"] is True
+        assert wedged["recommended_cooldown_s"] == 1080
+        assert wedged["dt_to_fastboot_s"] is None
+
+        # DU-252: dt_to_fastboot_s calculation & --pre-reset-dwc3 opt-in path
+        fast_ok = mod.build_recovery_summary(
+            [{"seconds": 9.0, "phase": "reboot_dispatched"}, {"seconds": 16.3, "phase": "usb", "fastboot_objects": 1}],
+            "READY", True, True,
+        )
+        assert fast_ok["dt_to_fastboot_s"] == 7.3
+
+        lan_log.unlink()
+        plist.write_bytes(plistlib.dumps([]))
+        before_pre = set((root / "logs").glob("usb-attach-*.json"))
+        res3 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--pre-reset-dwc3", "--initial-wait", "2",
+             "--timeout", "15", "--settle", "1", "--max-kicks", "1", "--kick-interval", "1"],
+            env=dict(base_env, ADB_PRESENT="1", ZIZHAN_PRE_RESET_SETTLE_S="0.2"),
+            capture_output=True, text=True, timeout=25,
+        )
+        assert res3.returncode == 0, res3.stdout + res3.stderr
+        actions3 = [a for a in lan_log.read_text().splitlines() if a != "preflight-host"]
+        assert actions3 == ["usb-reset", "reboot-bootloader"], actions3
+        ev3 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_pre)[0].read_text())
+        assert any(e.get("phase") == "lan_pre_reset_dwc3" and e.get("ok") is True for e in ev3["events"])
+        assert any(e.get("phase") == "lan_reboot_bootloader" and e.get("reason") == "pre_reset_dwc3_direct" for e in ev3["events"])
+        assert not any(
+            e.get("phase") == "command" and e.get("tool") == "adb" and "reboot" in (e.get("arguments") or [])
+            for e in ev3["events"]
+        ), "pre-reset-dwc3 must dispatch reboot-bootloader over LAN directly without calling adb reboot"
+
+        # Case 4: --zero-fb-max-kicks 0 strictly executes 0 kicks when 0 fastboot objects appear (is not None fix)
+        lan_log.unlink()
+        plist.write_bytes(plistlib.dumps([]))
+        before_z0 = set((root / "logs").glob("usb-attach-*.json"))
+        # Disable LAN reboot-bootloader fake plist injection so 0 fastboot objects stay 0
+        lan_mock.write_text("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LAN_LOG\"\nexit 0\n")
+        res4 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--initial-wait", "1",
+             "--timeout", "10", "--settle", "1", "--max-kicks", "2",
+             "--zero-fb-max-kicks", "0", "--kick-interval", "1"],
+            env=dict(base_env, ADB_PRESENT="1"),
+            capture_output=True, text=True, timeout=25,
+        )
+        assert res4.returncode == 2, res4.stdout + res4.stderr
+        ev4 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_z0)[0].read_text())
+        assert ev4["reason"] == "NO_FASTBOOT"
+        assert (ev4.get("recovery_summary") or {}).get("kicks") == 0, ev4.get("recovery_summary")
+
+        # DU-505: cooldown_advisory snapshot recorded from lan-rescue preflight-host without blocking
+        lan_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'preflight-host':\n"
+            "    print(json.dumps({'usb_cooldown': {'safe_for_fastboot_without_replug': True, 'reason': 'clean_post_reboot_cooldown'}}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        lan_mock.chmod(0o755)
+        before_cd = set((root / "logs").glob("usb-attach-*.json"))
+        plist.write_bytes(ready_plist.read_bytes())
+        res5 = subprocess.run(
+            ["python3", str(local_script), "--timeout", "10", "--settle", "1"],
+            env=base_env,
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res5.returncode == 0, res5.stdout + res5.stderr
+        ev5 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_cd)[0].read_text())
+        assert (ev5.get("cooldown_advisory") or {}).get("reason") == "clean_post_reboot_cooldown", ev5
+
+        # DU-536: --require-usb-adb refuses blind LAN reboot-bootloader if wired USB ADB stays absent after usb-reset
+        lan_log.unlink(missing_ok=True)
+        lan_mock.write_text("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LAN_LOG\"\nexit 0\n")
+        lan_mock.chmod(0o755)
+        plist.write_bytes(plistlib.dumps([]))
+        before_req = set((root / "logs").glob("usb-attach-*.json"))
+        res6 = subprocess.run(
+            ["python3", str(local_script), "--enter", "--require-usb-adb",
+             "--initial-wait", "1", "--timeout", "10", "--settle", "1", "--max-kicks", "1"],
+            env=dict(base_env, ADB_PRESENT="0", ZIZHAN_LAN_USBRESET_WAIT_S="0.5"),
+            capture_output=True, text=True, timeout=20,
+        )
+        assert res6.returncode == 2, res6.stdout + res6.stderr
+        ev6 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_req)[0].read_text())
+        assert ev6["reason"] == "USB_HOST_LINK_DOWN", ev6["reason"]
+        acts6 = [a for a in lan_log.read_text().splitlines() if a != "preflight-host"]
+        assert "reboot-bootloader" not in acts6, acts6
+
+    # DU-383: boot.sh soft cooldown advisory prints warning on stderr without blocking when preflight-host flags cooldown
+    boot_sh = SCRIPT.with_name("boot.sh")
+    with tempfile.TemporaryDirectory(prefix="zizhan-boot-cd-") as btd:
+        broot = Path(btd)
+        bdir = broot / "tools"
+        bdir.mkdir()
+        (bdir / "boot.sh").write_text(boot_sh.read_text())
+        (bdir / "boot.sh").chmod(0o755)
+        (bdir / "lan-rescue.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'preflight-host':\n"
+            "    print(json.dumps({'usb_cooldown': {'safe_for_fastboot_without_replug': False, 'reason': 'recent_heavy_adb', 'recommended_wait_s': 1800, 'last_heavy_adb_age_s': 60, 'last_usb_attach_status': 'NO_FASTBOOT'}}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        (bdir / "usb-attach.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        (broot / "fastboot-boot.sh").write_text("#!/bin/sh\nexit 0\n")
+        (broot / "fastboot-boot.sh").chmod(0o755)
+        img = broot / "test.img"
+        img.write_bytes(b"img")
+        res_b = subprocess.run(
+            ["bash", str(bdir / "boot.sh"), str(img)],
+            env=dict(os.environ, ZIZHAN_SRC=str(broot)),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res_b.returncode == 0, res_b.stdout + res_b.stderr
+        assert "USB cooldown warning: recent_heavy_adb" in res_b.stderr, res_b.stderr
+
+        # DU-537: ZIZHAN_REQUIRE_USB_ADB=1 forwards --require-usb-adb & ZIZHAN_BOOT_NO_RETRY=1 skips LAN reboot retry
+        attach_args_log = broot / "attach-args.txt"
+        (bdir / "usb-attach.py").write_text(
+            f"#!/usr/bin/env python3\nimport sys\nopen({str(attach_args_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nsys.exit(2)\n"
+        )
+        res_nr = subprocess.run(
+            ["bash", str(bdir / "boot.sh"), str(img)],
+            env=dict(os.environ, ZIZHAN_SRC=str(broot), ZIZHAN_REQUIRE_USB_ADB="1", ZIZHAN_BOOT_NO_RETRY="1"),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res_nr.returncode == 2, res_nr.stdout + res_nr.stderr
+        assert "ZIZHAN_BOOT_NO_RETRY=1" in res_nr.stdout, res_nr.stdout
+        recorded_args = attach_args_log.read_text().splitlines()
+        assert len(recorded_args) == 1 and "--require-usb-adb" in recorded_args[0], recorded_args
+
+        # DU-537: When retry IS enabled, boot.sh calls wait-android.py --timeout 90 --max-uptime 60 instead of blind sleep
+        wait_log = broot / "wait-args.txt"
+        (bdir / "lan-rescue.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        (bdir / "wait-android.py").write_text(
+            f"#!/usr/bin/env python3\nimport sys\nopen({str(wait_log)!r}, 'w').write(' '.join(sys.argv[1:]))\nsys.exit(0)\n"
+        )
+        res_r = subprocess.run(
+            ["bash", str(bdir / "boot.sh"), str(img)],
+            env=dict(os.environ, ZIZHAN_SRC=str(broot), ZIZHAN_SKIP_COOLDOWN_HINT="1"),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res_r.returncode == 2, res_r.stdout + res_r.stderr
+        assert wait_log.read_text() == "--timeout 90 --max-uptime 60", wait_log.read_text()
+
 
 def main():
     run_case(0x4ee7, "phone\tdevice", 2)
     run_case(0xd00d, "zizhan\tfastboot", 0)
     run_case(0xd00d, "first\tfastboot\nsecond\tfastboot", 2)
     run_enter_second_kick()
-    print("PASS: USB attach requires one stable bootloader object and recovers on second bounded kick")
+    run_tiered_lan_recovery()
+    print("PASS: USB attach requires one stable bootloader object and recovers on second bounded kick + tiered LAN fallback")
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ remember() {
   [ -n "$hp" ] || { rm -f "$F"; return 1; }
   echo "$hp" > "$F"; echo "$(ts) phone on hub ${hp% *} port ${hp#* }"
 }
-# 2026-11-04: rear USB-A VBUS is shared by a USB2/USB3 companion pair.
+# 2026-12-12 (OBS-05): front USB-C VBUS (internal Apple USB Hub ppps) is shared by a USB2/USB3 companion pair.
 # uhubctl identifies the pair; require the same physical port on both,
 # and refuse unexpected hubs or an occupied companion before cycling.
 kick() {

@@ -1,0 +1,175 @@
+diff --git a/bsd/dev/pong_buttons.c b/bsd/dev/pong_buttons.c
+index 69a342c..b8f42e1 100644
+--- a/bsd/dev/pong_buttons.c
++++ b/bsd/dev/pong_buttons.c
+@@ -25,6 +25,7 @@ static uint32_t vol_pace=1;
+ static struct {uint32_t held_ms;uint8_t down;} vol_state[2];
+ int (*zizhan_power_button_hook)(int down)=NULL;
+ static volatile int swallow_power;
++static volatile uint32_t power_key_seq;
+ static vm_offset_t core,cnfg,observer;
+ static bool v7;
+ static uint32_t channels;
+@@ -130,6 +131,9 @@ static void look(struct key *k,bool down)
+         }
+         return;
+     }
++    if (k->code==PONG_BUTTON_POWER && down) {
++        __atomic_fetch_add(&power_key_seq,1u,__ATOMIC_RELEASE);
++    }
+     if (vol_pace && k->code!=PONG_BUTTON_POWER) {
+         (void)pong_volume_key_sample(k->code,down?1:0,0);
+     } else if (k->code==PONG_BUTTON_POWER && zizhan_power_button_hook!=NULL &&
+@@ -258,6 +262,13 @@ pong_buttons_ready(void)
+     return keys[0].usable ? 1 : 0;
+ }
+ 
++uint32_t pong_buttons_power_seq(void);
++uint32_t
++pong_buttons_power_seq(void)
++{
++    return __atomic_load_n(&power_key_seq,__ATOMIC_ACQUIRE);
++}
++
+ /* Called on the boot core with interrupts masked during platform sleep (ZizhanSleep.h).
+  * Uses raw CNTVCT_EL0 ticks (2 ms timeout) instead of Mach deadlines so it is safe while
+  * rtclock is quiesced. Read-only SPMI observer access to PMK8350 PON RT_STS (0x10). */
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 49dea52..c1e9a4b 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -570,6 +570,7 @@ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
+ #if defined(__arm64__)
+ extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++static int (*gZizhanSleepCancelHook)(void) = NULL;
+ #endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+@@ -3612,6 +3613,14 @@ IOPMrootDomain::askChangeDownDone(
+ 			*cancel = true;
+ 			DLOG("cancel dark->sleep\n");
+ 		}
++#if defined(__arm64__)
++		if ((false == *cancel) &&
++		    gZizhanSleepCancelHook != NULL &&
++		    gZizhanSleepCancelHook() != 0) {
++			*cancel = true;
++			IOLog("PMRD: platform sleep cancelled before SLEEP_STATE\n");
++		}
++#endif
+ 		if (_aotMode && (kPMCalendarTypeInvalid != _aotWakeTimeCalendar.selector)) {
+ 			uint64_t now = mach_continuous_time();
+ 			if (((now + _aotWakePreWindow) >= _aotWakeTimeContinuous)
+@@ -13022,6 +13031,12 @@ zizhan_pmrd_claim_wake(const char *reason, int user_active)
+ 		gRootDomain->requestUserActive(gRootDomain, why);
+ 	}
+ }
++
++extern "C" void
++zizhan_pmrd_set_sleep_cancel_hook(int (*hook)(void))
++{
++	gZizhanSleepCancelHook = hook;
++}
+ #endif /* defined(__arm64__) */
+ 
+ 
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 4b9c210..e7d4512 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6201,5 +6201,21 @@ static bool
+ zizhan_exec_wants_app_adapter(struct image_params *imgp, const char *name, size_t namelen)
+ {
++	if (name != NULL) {
++		if (namelen == 9 && strncmp(name, "locationd", 9) == 0) {
++			uint32_t cm_guard = 1;
++			(void)PE_parse_boot_argn("zizhan_coremotion_guard", &cm_guard, sizeof(cm_guard));
++			if (cm_guard != 0) {
++				return true;
++			}
++		}
++		if (namelen == 11 && strncmp(name, "AegirPoster", 11) == 0) {
++			uint32_t xr_guard = 1;
++			(void)PE_parse_boot_argn("zizhan_cametal_xr_guard", &xr_guard, sizeof(xr_guard));
++			if (xr_guard != 0) {
++				return true;
++			}
++		}
++	}
+ 	if (!zizhan_inject_apps_inited) {
+ 		uint32_t arg = 1, daily = 1;
+ 		if (PE_parse_boot_argn("zizhan_inject_apps", &arg, sizeof(arg))) {
+diff --git a/bsd/dev/pong_input.c b/bsd/dev/pong_input.c
+index 1a2b3c4..5d6e7f8 100644
+--- a/bsd/dev/pong_input.c
++++ b/bsd/dev/pong_input.c
+@@ -271,45 +271,55 @@ zizhan_dbg_gate_on(void)
+     return gate != 0;
+ }
+ 
+-/* Superuser (root / backboardd) check for privileged debug OIDs (stage_ui, token, fb, klog, ctl). */
+ static bool
+-zizhan_dbg_root_authorized(void)
++zizhan_dbg_is_rootfs_platform_binary(const char *expected_path)
+ {
+     if (!zizhan_dbg_gate_on()) {
+         return false;
+     }
+-    return kauth_cred_issuser(kauth_cred_get()) != 0;
+-}
+-
+-/* Narrow MNT_ROOTFS SpringBoard check ONLY for +5s HOT_UI CONFIRM/QUERY from uid=501 SpringBoard. */
+-static bool
+-zizhan_dbg_sb_confirm_authorized(void)
+-{
+-    if (!zizhan_dbg_gate_on()) {
+-        return false;
+-    }
+     struct proc *p = current_proc();
+     if (p == PROC_NULL || !csproc_get_platform_binary(p)) {
+         return false;
+     }
+     vnode_t vp = proc_getexecutablevnode(p);
+     if (vp == NULLVP) {
+         return false;
+     }
+     mount_t mp = vnode_mount(vp);
+     bool on_rootfs = (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS) != 0);
+     if (!on_rootfs) {
+         vnode_put(vp);
+         return false;
+     }
+     char path[MAXPATHLEN] = {};
+     int plen = (int)sizeof(path);
+     int rc = vn_getpath(vp, path, &plen);
+     vnode_put(vp);
+     if (rc != 0) {
+         return false;
+     }
+-    return strcmp(path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
++    return strcmp(path, expected_path) == 0;
++}
++
++/* Superuser (root) or MNT_ROOTFS platform /usr/libexec/backboardd (runs as uid=501 mobile on 22H374)
++ * check for privileged debug OIDs (stage_ui, token, fb, klog, ctl). */
++static bool
++zizhan_dbg_root_authorized(void)
++{
++    if (!zizhan_dbg_gate_on()) {
++        return false;
++    }
++    if (kauth_cred_issuser(kauth_cred_get()) != 0) {
++        return true;
++    }
++    return zizhan_dbg_is_rootfs_platform_binary("/usr/libexec/backboardd");
++}
++
++/* Narrow MNT_ROOTFS SpringBoard check ONLY for +5s HOT_UI CONFIRM/QUERY from uid=501 SpringBoard. */
++static bool
++zizhan_dbg_sb_confirm_authorized(void)
++{
++    return zizhan_dbg_is_rootfs_platform_binary("/System/Library/CoreServices/SpringBoard.app/SpringBoard");
+ }
+ 
+ /* Stages a validated thin arm64 MH_DYLIB into the inactive root-owned ping-pong slot

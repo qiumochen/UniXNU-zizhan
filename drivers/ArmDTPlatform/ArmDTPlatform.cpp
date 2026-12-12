@@ -56,6 +56,7 @@ extern "C" void pong_wifi_set_system_sleep(int) {}
 extern "C" {
 int pong_backlight_level(uint32_t *) { return -1; }
 int pong_backlight_set(uint32_t, uint32_t) { return -1; }
+int pong_backlight_set_noclamp(uint32_t, uint32_t) { return -1; }
 int zizhan_slpi_proximity_near(void) { return 0; }
 int32_t zizhan_slpi_ambient_lux_milli(void) { return -1; }
 void zizhan_slpi_set_prox_sim(int) {}
@@ -64,9 +65,12 @@ int32_t zizhan_slpi_hinge_deg_milli(void) { return -1; }
 void zizhan_slpi_set_hinge_sim(int) {}
 volatile int32_t native_battery_stats[16] = {};
 void zizhan_standby_rpmh_sleep(int) {}
+void zizhan_standby_rpmh_prepare_sleep(void) {}
+void zizhan_standby_rpmh_commit_sleep(void) {}
 void zizhan_mpss_set_system_sleep(int) {}
 int pong_battery_request_refresh(int) { return -1; }
 int pong_battery_gauge_snapshot(int32_t *, int32_t *, int32_t *, uint32_t *) { return -1; }
+int pong_battery_status_snapshot(int32_t *, int32_t *, int32_t *, uint32_t *) { return -1; }
 int pong_battery_thermal_snapshot(ZizhanBatteryTempSnapshot *) { return -1; }
 int pong_battery_set_thermal_level(uint8_t) { return -1; }
 int zizhan_audio_sleep_busy(void) { return 0; }
@@ -107,6 +111,7 @@ public:
   const char *excludeList (void) override;
   long getGMTTimeOfDay (void) override;
   void setGMTTimeOfDay (long seconds) override;
+  void sleepKernel (void) override;
 private:
   long fCalendarOffset;
   bool hasNVRAMProxy (IOService *provider);
@@ -133,6 +138,12 @@ void ArmDTPlatform::setGMTTimeOfDay (long seconds)
   clock_usec_t microseconds;
   clock_get_system_microtime (&uptime, &microseconds);
   __atomic_store_n (&fCalendarOffset, seconds - (long) uptime, __ATOMIC_RELEASE);
+}
+
+void ArmDTPlatform::sleepKernel (void)
+{
+  zizhan_sleep::on_sleep_kernel_enter ();
+  IODTPlatformExpert::sleepKernel ();
 }
 
 // Serialized empty name lists: XNU's processTopLevel() treats a null pointer
@@ -285,7 +296,7 @@ bool ArmDTPlatform::configure (IOService *provider)
   }
   armdt_platform_configured = 1;
   zizhan_display_power_service::init();
-  IOLog("ZIZHAN_DAILY: profile=%u (thermal=2 cpu90 gpu85, display_power=1, power_observe=1, hall_observe=2, outer_fold=1, outer_touch=1, cpu_offline=1 unless set; zizhan_daily=0 disables)\n",
+  IOLog("ZIZHAN_DAILY: profile=%u (thermal=2 cpu90 gpu85, display_power=1, power_observe=1, hall_observe=2, outer_fold=1, outer_touch=1, cpu_offline=1, sleep=1, chg_ma=1500, slpi=4, sensors_all=1, als_autobright=0, bt_probe=4, audio_svc=1, audio_cap=1, audio_prm=42, cam_raw10=1, vrr=0, inject_apps=1 unless set; zizhan_daily=0 disables)\n",
         zizhan_daily::profile_on() ? 1u : 0u);
   zizhan_tsens::start(provider);
   zizhan_thermal::start(provider);

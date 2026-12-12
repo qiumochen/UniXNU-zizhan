@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""DU-711 / DU-715: 100%-silent live wave runner for Phase 43 (wave-phase43-cam-burst-apps15).
+
+Covers in ONE bounded silent boot (~5-6 min):
+  1) DU-173 / DU-234: Stock Camera.app + ZizhanCompatSuite 10x mixed lens/capture burst
+     followed by Photos.app grid verification (0 crash, 0 Metal OOM).
+  2) DU-176: 15-app resident launch matrix (9 stock + 6 installed third-party/infra apps)
+     monitoring GPU BO pool & zero OOM / zero fallback.
+  3) DU-178: 5x consecutive ZizhanAutosleepGuard camera/sweep -> stop -> sleep -> wake stress
+     verifying post_busy_s=4 settle and fast ON_STATE->SLEEP_STATE transitions.
+  4) DU-234: Final gfxprobe + klog capture + clean warm reboot to Android (--reboot-android).
+
+Safety invariants:
+  - 100% silent unattended only (never triggers speaker/earpiece/haptics routes).
+  - Circuit-breaks immediately after 3 consecutive HTTP connection timeouts/failures.
+  - Zero hardcoded user paths or LAN IPs.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+WT = Path(__file__).resolve().parents[3]
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+DEFAULT_APPS_15: tuple[str, ...] = (
+    "bundle:com.apple.mobilesafari",
+    "bundle:com.apple.mobilenotes",
+    "bundle:com.apple.DocumentsApp",
+    "bundle:com.apple.mobileslideshow",
+    "bundle:com.apple.Preferences",
+    "bundle:com.apple.Maps",
+    "bundle:com.apple.mobilecal",
+    "bundle:com.apple.reminders",
+    "bundle:com.apple.mobiletimer",
+    "bundle:tv.danmaku.bilianime",
+    "bundle:com.xingin.discover",
+    "bundle:com.wuziqi.SenPlayer",
+    "bundle:com.tencent.xin",
+    "bundle:com.zizhan.compatsuite",
+    "bundle:com.zizhan.installer",
+)
+
+
+def default_src_root() -> Path:
+    return Path(os.environ.get("ZIZHAN_SRC", str(Path.home() / "zizhan")))
+
+
+def load_token(src: Path, token_file: str = "") -> str:
+    tf = Path(token_file) if token_file else (src / "work/.zizhan-dbg-token")
+    if tf.is_file():
+        return tf.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def load_zctl():
+    spec = importlib.util.spec_from_file_location("zctl_phase43", WT / "tools/zizhan/mac/zctl.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Phase43Client:
+    """Bounded HTTP client to zizhan-debugd :8089 with 3-consecutive-failure circuit breaker."""
+
+    def __init__(self, host: str, port: int, token: str, timeout: float = 15.0, max_consec_fail: int = 3) -> None:
+        self.host = host
+        self.port = port
+        self.token = token
+        self.timeout = timeout
+        self.max_consec_fail = max_consec_fail
+        self.consec_fail = 0
+
+    def req(self, method: str, path: str, *, timeout: float | None = None, check_breaker: bool = True) -> tuple[int, bytes]:
+        r = urllib.request.Request(
+            f"http://{self.host}:{self.port}{path}",
+            headers={"Authorization": f"Bearer {self.token}", "Connection": "close"},
+            method=method,
+        )
+        try:
+            with OPENER.open(r, timeout=timeout or self.timeout) as resp:
+                self.consec_fail = 0
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            self.consec_fail = 0
+            return e.code, e.read()
+        except OSError as e:
+            self.consec_fail += 1
+            if check_breaker and self.consec_fail >= self.max_consec_fail:
+                raise RuntimeError(f"circuit_breaker:{self.consec_fail}_consecutive_connection_failures:{e}") from e
+            return 0, str(e).encode()
+
+    def get_status(self, *, timeout: float = 10.0, check_breaker: bool = True) -> dict:
+        c, raw = self.req("GET", "/api/status", timeout=timeout, check_breaker=check_breaker)
+        if c == 200:
+            try:
+                doc = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(doc, dict):
+                    return doc
+            except json.JSONDecodeError:
+                pass
+        return {"ok": False, "http": c}
+
+    def open_target(self, target: str) -> int:
+        q = urllib.parse.urlencode({"target": target})
+        c, _ = self.req("POST", f"/api/open?{q}")
+        return c
+
+    def shot(self, dest: Path, *, panel: str = "inner", scale: int = 2) -> int:
+        q = urllib.parse.urlencode({"panel": panel, "scale": str(scale), "format": "png"})
+        c, data = self.req("GET", f"/api/screenshot?{q}", timeout=20.0)
+        if c == 200 and data:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            return len(data)
+        return 0
+
+    def pull_klog(self, dest: Path) -> int:
+        chunks: list[bytes] = []
+        seq = 0
+        for _ in range(256):
+            r = urllib.request.Request(
+                f"http://{self.host}:{self.port}/api/klog?since={seq}&max=65536",
+                headers={"Authorization": f"Bearer {self.token}", "Connection": "close"},
+                method="GET",
+            )
+            try:
+                with OPENER.open(r, timeout=15.0) as resp:
+                    data = resp.read()
+                    ns = resp.headers.get("X-Zizhan-Next-Seq")
+                    if data:
+                        chunks.append(data)
+                    if not data or not ns or int(ns) <= seq:
+                        break
+                    seq = int(ns)
+            except Exception:
+                break
+        blob = b"".join(chunks)
+        dest.write_bytes(blob)
+        return len(blob)
+
+
+def ensure_awake(cli: Phase43Client, settle_s: float = 1.5) -> dict:
+    """Wake display if off AND always dismiss SpringBoard lock screen via unlock + upward swipe."""
+    st = cli.get_status()
+    if st.get("display_power") == 0:
+        cli.open_target("wake")
+        if settle_s > 0:
+            time.sleep(settle_s)
+    cli.open_target("unlock")
+    if settle_s > 0:
+        time.sleep(min(1.0, settle_s))
+    cli.req("POST", "/api/input?op=swipe&panel=inner&x0=1080&y0=1850&x1=1080&y1=400&ms=220&steps=12")
+    if settle_s > 0:
+        time.sleep(min(1.0, settle_s))
+    return cli.get_status()
+
+
+def wait_debugd_ready(cli: Phase43Client, initial_wait_s: float = 30.0, rediscover=None) -> dict:
+    """Poll /api/status up to initial_wait_s after boot before arming the 3x circuit breaker."""
+    dl = time.monotonic() + max(0.0, initial_wait_s)
+    st: dict = {"ok": False}
+    misses = 0
+    while True:
+        if cli.host:
+            st = cli.get_status(timeout=3.0, check_breaker=False)
+            if st.get("uptime_ms") is not None:
+                cli.consec_fail = 0
+                return st
+        misses += 1
+        if rediscover is not None and (not cli.host or misses % 4 == 0):
+            new_host = rediscover()
+            if new_host:
+                cli.host = new_host
+                st = cli.get_status(timeout=3.0, check_breaker=False)
+                if st.get("uptime_ms") is not None:
+                    cli.consec_fail = 0
+                    return st
+        if time.monotonic() >= dl:
+            return st
+        time.sleep(min(1.0, max(0.05, dl - time.monotonic())))
+
+
+def run_wave_phase43(
+    cli: Phase43Client,
+    out_dir: Path,
+    *,
+    cam_rounds: int = 5,
+    sleep_rounds: int = 5,
+    sleep_s: float = 12.0,
+    dwell_s: float = 1.5,
+    reboot_android: bool = False,
+) -> dict:
+    shots_dir = out_dir / "shots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    summary: dict[str, object] = {
+        "schema": "zizhan-wave-phase43-v1",
+        "wave": out_dir.name,
+        "cam_burst_ops": 0,
+        "apps_launched": [],
+        "sleep_cycles": [],
+        "shots": [],
+        "klog_bytes": 0,
+        "abort_reason": "",
+    }
+    t0 = time.monotonic()
+    cli.req("POST", "/api/keepalive?seconds=3600")
+    ensure_awake(cli, settle_s=min(1.5, dwell_s))
+    b0 = cli.shot(shots_dir / "00-boot-home.png")
+    summary["shots"].append({"name": "00-boot-home.png", "bytes": b0})  # type: ignore[union-attr]
+
+    # Step 1 (DU-173): Stock Camera.app + 10x mixed lens/capture burst (100% silent) + Photos check
+    cli.open_target("bundle:com.apple.camera")
+    if dwell_s > 0:
+        time.sleep(dwell_s * 1.5)
+    bc = cli.shot(shots_dir / "01a-stock-camera.png")
+    summary["shots"].append({"name": "01a-stock-camera.png", "bytes": bc})  # type: ignore[union-attr]
+
+    cli.open_target("bundle:com.zizhan.compatsuite")
+    if dwell_s > 0:
+        time.sleep(dwell_s)
+    cam_ops = 0
+    # Use verified live ZizhanCompatSuite URL routes: camera/lens?tag=1/4/2 + camera/sweep (3-lens capture)
+    lens_tags = (1, 4, 2)
+    for idx in range(cam_rounds):
+        tag = lens_tags[idx % len(lens_tags)]
+        cli.open_target(f"zizhancompat://camera/lens?tag={tag}")
+        cam_ops += 1
+        if dwell_s > 0:
+            time.sleep(max(1.0, dwell_s))
+        cli.open_target("zizhancompat://camera/sweep")
+        cam_ops += 1
+        if dwell_s > 0:
+            time.sleep(max(10.0, dwell_s * 6.5))
+        cli.open_target("zizhancompat://camera/stop")
+        if dwell_s > 0:
+            time.sleep(max(0.5, dwell_s * 0.5))
+    summary["cam_burst_ops"] = cam_ops
+    if dwell_s > 0:
+        time.sleep(dwell_s)
+    bs = cli.shot(shots_dir / "01b-after-cam-burst.png")
+    summary["shots"].append({"name": "01b-after-cam-burst.png", "bytes": bs})  # type: ignore[union-attr]
+
+    cli.open_target("bundle:com.apple.mobileslideshow")
+    if dwell_s > 0:
+        time.sleep(dwell_s * 1.5)
+    bp = cli.shot(shots_dir / "01c-photos-after-burst.png")
+    summary["shots"].append({"name": "01c-photos-after-burst.png", "bytes": bp})  # type: ignore[union-attr]
+
+    # Step 2 (DU-176): 15-app resident launch matrix
+    launched: list[dict[str, object]] = []
+    for idx, target in enumerate(DEFAULT_APPS_15, 1):
+        rc = cli.open_target(target)
+        if dwell_s > 0:
+            time.sleep(dwell_s)
+        st = cli.get_status()
+        launched.append({
+            "index": idx,
+            "target": target,
+            "http": rc,
+            "batt_mv": st.get("batt_mv"),
+            "cpu_thermal_lvl": st.get("cpu_thermal_lvl"),
+        })
+        if idx in (5, 10, 15):
+            sname = f"02-apps15-{idx:02d}.png"
+            sb = cli.shot(shots_dir / sname)
+            summary["shots"].append({"name": sname, "bytes": sb})  # type: ignore[union-attr]
+    summary["apps_launched"] = launched
+
+    # Step 3 (DU-178): 5x ZizhanAutosleepGuard camera/sweep -> stop -> sleep -> wake stress
+    sleep_cycles: list[dict[str, object]] = []
+    for r in range(1, sleep_rounds + 1):
+        cli.open_target("zizhancompat://camera/sweep")
+        if dwell_s > 0:
+            time.sleep(max(0.5, dwell_s * 1.5))
+        cli.open_target("zizhancompat://camera/stop")
+        if dwell_s > 0:
+            time.sleep(max(0.5, dwell_s))
+        repeat_ms = max(1000, min(15000, int(round(max(1.0, sleep_s) * 1000.0))))
+        cli.req("POST", f"/api/input?op=key&name=power&ms=80&repeat_after_ms={repeat_ms}")
+        if sleep_s > 0:
+            time.sleep(sleep_s + 1.5)
+        w_t0 = time.monotonic()
+        reconn_s = -1.0
+        dl = time.monotonic() + max(5.0, sleep_s + 15.0)
+        while time.monotonic() < dl:
+            st_w = cli.get_status(timeout=5.0, check_breaker=False)
+            if st_w.get("uptime_ms") is not None:
+                reconn_s = round(time.monotonic() - w_t0, 3)
+                break
+            time.sleep(min(1.0, max(0.05, dwell_s * 0.25)))
+        if reconn_s < 0:
+            summary["abort_reason"] = f"sleep_reconnect_lost_round_{r}"
+            sleep_cycles.append({"round": r, "ok": False, "reconn_s": reconn_s})
+            break
+        cli.consec_fail = 0
+        ensure_awake(cli, settle_s=min(1.0, dwell_s))
+        sleep_cycles.append({"round": r, "ok": True, "reconn_s": reconn_s})
+    summary["sleep_cycles"] = sleep_cycles
+
+    # Step 4 (DU-234): Final gfxprobe + screenshot + klog capture
+    if not summary["abort_reason"]:
+        cli.open_target("zizhancompat://gfxprobe")
+        if dwell_s > 0:
+            time.sleep(dwell_s * 1.5)
+        bg = cli.shot(shots_dir / "03-final-gfxprobe.png")
+        summary["shots"].append({"name": "03-final-gfxprobe.png", "bytes": bg})  # type: ignore[union-attr]
+        summary["klog_bytes"] = cli.pull_klog(out_dir / "klog.txt")
+        if reboot_android:
+            cli.req("POST", "/api/reboot?target=android", check_breaker=False)
+
+    summary["elapsed_s"] = round(time.monotonic() - t0, 2)
+    summary["ok"] = (
+        not summary["abort_reason"]
+        and summary["cam_burst_ops"] == cam_rounds * 2
+        and len(launched) == len(DEFAULT_APPS_15)
+        and len(sleep_cycles) == sleep_rounds
+        and all(bool(x.get("ok")) for x in sleep_cycles)
+    )
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Phase 43 live wave runner (DU-173/176/178/234, 100% silent)")
+    ap.add_argument("--host", default="")
+    ap.add_argument("--port", type=int, default=8089)
+    ap.add_argument("--token-file", default="")
+    ap.add_argument("--out-dir", default="")
+    ap.add_argument("--cam-rounds", type=int, default=5)
+    ap.add_argument("--sleep-rounds", type=int, default=5)
+    ap.add_argument("--sleep-s", type=float, default=12.0)
+    ap.add_argument("--dwell-s", type=float, default=1.5)
+    ap.add_argument("--initial-wait-s", type=float, default=30.0)
+    ap.add_argument("--reboot-android", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+
+    src = default_src_root()
+    out_dir = Path(args.out_dir) if args.out_dir else (src / "work/ipa-compat-1210/wave-phase43-cam-burst-apps15")
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "schema": "zizhan-wave-phase43-v1",
+                    "dry_run": True,
+                    "apps_15_count": len(DEFAULT_APPS_15),
+                    "cam_rounds": args.cam_rounds,
+                    "sleep_rounds": args.sleep_rounds,
+                    "out_dir": str(out_dir),
+                }
+            )
+        )
+        return 0
+
+    zctl = load_zctl()
+    pinned_host = args.host.strip()
+    host = pinned_host or zctl.discover_host(src, port=args.port, require_live=False)
+    rediscover = None if pinned_host else (lambda: zctl.discover_host(src, port=args.port, require_live=True))
+    token = load_token(src, args.token_file)
+    cli = Phase43Client(host, args.port, token)
+    if args.initial_wait_s > 0:
+        wait_debugd_ready(cli, initial_wait_s=args.initial_wait_s, rediscover=rediscover)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rep = run_wave_phase43(
+        cli,
+        out_dir,
+        cam_rounds=args.cam_rounds,
+        sleep_rounds=args.sleep_rounds,
+        sleep_s=args.sleep_s,
+        dwell_s=args.dwell_s,
+        reboot_android=bool(args.reboot_android),
+    )
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0 if rep.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

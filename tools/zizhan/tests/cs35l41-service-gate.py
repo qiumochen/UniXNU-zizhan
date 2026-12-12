@@ -13,8 +13,8 @@ with tempfile.TemporaryDirectory(prefix="zizhan-service-gate-") as temp:
     subprocess.run([str(binary)],check=True,timeout=10)
 source=(P/"ZizhanAudioService.cpp").read_text()
 probe=source[source.index('extern "C" void zizhan_audio_service_probe'):]
-# Default off: the gate returns before any allocation, class registration or thread.
-gate=probe.index("if(gate==ZizhanGateOff)return;")
+# When gated off (zizhan_audio_service=0 or zizhan_daily=0), the gate returns before any allocation, class registration or thread.
+gate=probe.index("if(gate==ZizhanGateOff){return;}")
 for later in ("inTaskWithOptions","preModLoad","OSTypeAlloc","kernel_thread_start"):
     assert probe.index(later)>gate,later
 # No graph, output or amp path is reachable from the I1 service.

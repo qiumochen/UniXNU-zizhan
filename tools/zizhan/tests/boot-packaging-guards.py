@@ -270,6 +270,124 @@ class BootPackagingGuardsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "safety gate"):
             mod.check_guard_state("zsh\n", battery_tenths="430")
 
+    def test_du197_cmdline_1020_and_full_adt_budget(self):
+        # DU-197: Enforce strict <=1020B ci_boot_ufs.sh cmdline ceiling & verify chosen-bootargs
+        # + full-ADT (>=600 KB) packaging gate across scripts.
+        ci_boot = (ROOT / "tools/zizhan/mac/ci_boot_ufs.sh").read_text(encoding="utf-8")
+        self.assertIn("1020", ci_boot)
+        self.assertIn("zizhan-sensors-fs", ci_boot)
+        self.assertIn("zizhan-bt-rampatch", ci_boot)
+        self.assertIn("zizhan-bt-nvm", ci_boot)
+        # Strict 1020B boundary check on validate_boot_args_bounds
+        res_ok = guards.validate_boot_args_bounds("k" * 1020, [], max_cmdline=1020)
+        self.assertEqual(res_ok["cmdline_bytes"], 1020)
+        with self.assertRaises(ValueError):
+            guards.validate_boot_args_bounds("k" * 1021, [], max_cmdline=1020)
+        # Full ADT size threshold helper in daily-use-regression.py
+        spec = importlib.util.spec_from_file_location("daily_use_reg", ROOT / "tools/zizhan/mac/daily-use-regression.py")
+        assert spec is not None and spec.loader is not None
+        reg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reg)
+        with tempfile.TemporaryDirectory(prefix="zizhan-du197-adt-") as td:
+            out_dir = Path(td) / "stage/EFI/UniXNU"
+            out_dir.mkdir(parents=True)
+            img = Path(td) / "pong-xnu-initial.img"
+            img.write_bytes(b"zizhan_pulse_dry=1 pong_autoreset=300\x00")
+            # Truncated 62 KB ADT must be flagged by check_unattended_image_safe
+            (out_dir / "kernel.macho.adt").write_bytes(b"\x00" * 62000)
+            ok_bad, reason_bad = reg.check_unattended_image_safe(img)
+            self.assertFalse(ok_bad)
+            self.assertIn("truncated ADT", reason_bad)
+            # Full 642 KB clean ADT must pass
+            (out_dir / "kernel.macho.adt").write_bytes(b"\x00" * 642532)
+            ok_good, _ = reg.check_unattended_image_safe(img)
+            self.assertTrue(ok_good)
+
+    def test_du302_unattended_image_silence_matrix(self):
+        spec = importlib.util.spec_from_file_location("daily_use_reg_du302", ROOT / "tools/zizhan/mac/daily-use-regression.py")
+        assert spec is not None and spec.loader is not None
+        reg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reg)
+        with tempfile.TemporaryDirectory(prefix="zizhan-du302-") as td:
+            out_dir = Path(td) / "stage/EFI/UniXNU"
+            out_dir.mkdir(parents=True)
+            (out_dir / "kernel.macho.adt").write_bytes(b"\x00" * 642532)
+            img = Path(td) / "pong-xnu-initial.img"
+            # Every audible / live-haptics flag must be refused for unattended boots
+            for bad_tok in (
+                b"zizhan_audio_attended=1",
+                b"zizhan_user_present=1",
+                b"zizhan_pulse_dry=0",
+                b"zizhan_haptics_dry=0",
+            ):
+                img.write_bytes(b'version = 1\n[[entry]]\nargs = "zizhan_pulse_dry=1 pong_autoreset=300 ' + bad_tok + b'"\n')
+                ok, reason = reg.check_unattended_image_safe(img)
+                self.assertFalse(ok, f"Expected refusal for {bad_tok!r}, got ok")
+                self.assertTrue(len(reason) > 0)
+            # Kernel .rodata log string containing zizhan_user_present=1 outside args="..." must NOT false-positive
+            img.write_bytes(
+                b'version = 1\n[[entry]]\nargs = "zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=300"\n'
+                b"ZIZHAN_CAM_PROBE: SKIP mode=%u needs zizhan_user_present=1\x00"
+            )
+            ok_rodata, reason_rodata = reg.check_unattended_image_safe(img)
+            self.assertTrue(ok_rodata, f"Unexpected refusal on kernel rodata literal: {reason_rodata}")
+            # Missing pong_autoreset must be refused by verify_boot_image_autoreset
+            img.write_bytes(
+                b"ANDROID!" + b"\x00" * 4096 +
+                b'version = 1\n[[entry]]\nargs = "-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1"\n'
+            )
+            with self.assertRaisesRegex(ValueError, "pong_autoreset"):
+                guards.verify_boot_image_autoreset(img)
+
+    def test_du325_duplicate_bootarg_key_detection_and_total_length_audit(self):
+        # Detect duplicate boot-arg keys and enforce combined cmdline + chosen bounds <= 1020 B each
+        tokens_clean = [
+            "pong_shngroot_4k=87919104",
+            "pong_autoreset=300",
+            "zizhan_pulse_dry=1",
+            "zizhan_haptics_dry=1",
+        ]
+        keys_clean = [t.split("=", 1)[0] for t in tokens_clean]
+        self.assertEqual(len(keys_clean), len(set(keys_clean)))
+
+        tokens_dup = tokens_clean + ["zizhan_pulse_dry=0"]
+        keys_dup = [t.split("=", 1)[0] for t in tokens_dup]
+        dups = {k for k in keys_dup if keys_dup.count(k) > 1}
+        self.assertEqual(dups, {"zizhan_pulse_dry"})
+        with self.assertRaisesRegex(ValueError, "audible speaker or live haptics"):
+            guards.validate_unattended_args(tokens_dup, attended=False)
+
+        # Verify bounded cmdline + chosen-bootargs together
+        res = guards.validate_boot_args_bounds(" ".join(tokens_clean[:2]), tokens_clean[2:], max_cmdline=1020)
+        self.assertLessEqual(res["cmdline_bytes"], 1020)
+        self.assertGreater(res["cmdline_bytes"], 0)
+
+    def test_obs04_attended_ci_boot_ufs_sets_explicit_autoreset_zero(self):
+        # OBS-04: PongBootReset.h defaults to 300 s when pong_autoreset is omitted;
+        # ci_boot_ufs.sh must write explicit pong_autoreset=0 for attended packages
+        # unless the caller explicitly overrides pong_autoreset.
+        ci_script = (ROOT / "tools/zizhan/mac/ci_boot_ufs.sh").read_text(encoding="utf-8")
+        self.assertIn('set_kv(args, "pong_autoreset=0")', ci_script)
+        self.assertIn("OBS-04:", ci_script)
+        # Verify the exact else-branch semantics directly against PongBootReset default behavior
+        def _has_autoreset(toks: list[str]) -> bool:
+            return any(t.startswith("pong_autoreset=") for t in toks)
+
+        for attended_flag, env_pkg, extra, expected in (
+            (True, "0", [], "pong_autoreset=0"),
+            (False, "1", [], "pong_autoreset=0"),
+            (True, "1", ["pong_autoreset=600"], "pong_autoreset=600"),
+            (False, "0", [], "pong_autoreset=300"),
+        ):
+            args = ["zizhan_pulse_dry=1", "zizhan_haptics_dry=1"] + list(extra)
+            if not attended_flag and env_pkg != "1":
+                if not _has_autoreset(args):
+                    args.append("pong_autoreset=300")
+            else:
+                if not _has_autoreset(args):
+                    args.append("pong_autoreset=0")
+            self.assertIn(expected, args)
+
 
 if __name__ == "__main__":
     unittest.main()

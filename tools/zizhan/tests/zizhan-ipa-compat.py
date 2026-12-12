@@ -49,6 +49,9 @@ def build_macho_arm64(
     armv7_32bit: bool = False,
     dylibs: list[str] | None = None,
     entitlements: dict[str, object] | None = None,
+    cd_ident: str | None = None,
+    sdk_version: tuple[int, int, int] | None = None,
+    platform: int = 2,
 ) -> bytes:
     """Synthesize a minimal Mach-O binary for IPA static & runtime compatibility testing."""
     if armv7_32bit:
@@ -76,6 +79,14 @@ def build_macho_arm64(
         cmds.extend(struct.pack("<IIIIII", 0x2C, 24, 0x800, 0x800, cryptid, 0))
         ncmds += 1
 
+    # 2b. Optional LC_BUILD_VERSION (0x32, 24 B) for SDK version & platform checks (DU-293 / DU-562)
+    if sdk_version is not None or platform != 2:
+        sv = sdk_version or (18, 0, 0)
+        sdk_u32 = ((sv[0] & 0xFFFF) << 16) | ((sv[1] & 0xFF) << 8) | (sv[2] & 0xFF)
+        minos_u32 = (16 << 16)
+        cmds.extend(struct.pack("<IIIIII", 0x32, 24, platform, minos_u32, sdk_u32, 0))
+        ncmds += 1
+
     # 3. LC_LOAD_DYLIB entries
     for dp in dylibs or []:
         raw_p = dp.encode("utf-8") + b"\x00"
@@ -90,9 +101,14 @@ def build_macho_arm64(
     cs_blob = b""
     cs_off = 0x1800
     if signed_page_shift is not None:
-        cd = bytearray(44)
+        ident_b = (cd_ident.encode("utf-8") + b"\x00") if cd_ident else b""
+        cd = bytearray(44 + len(ident_b))
         struct.pack_into(">II", cd, 0, 0xFADE0C02, len(cd))
+        if ident_b:
+            struct.pack_into(">I", cd, 20, 44)
+            cd[44 : 44 + len(ident_b)] = ident_b
         cd[36] = signed_page_shift
+        cd[39] = signed_page_shift
         blobs: list[tuple[int, bytes]] = [(0, bytes(cd))]
         if entitlements:
             ent_xml = plistlib.dumps(entitlements, fmt=plistlib.FMT_XML)
@@ -130,13 +146,14 @@ def write_synthetic_ipa(
     app_name: str = "SynthApp",
     bundle_id: str = "com.example.synthapp",
     min_os: str = "16.0",
+    version: str = "1.2.0",
     main_bin: bytes | None = None,
     extra_entries: list[tuple[str, bytes, int | None]] | None = None,
 ) -> Path:
     info = {
         "CFBundleIdentifier": bundle_id,
         "CFBundleExecutable": app_name,
-        "CFBundleShortVersionString": "1.2.0",
+        "CFBundleShortVersionString": version,
         "CFBundleVersion": "42",
         "MinimumOSVersion": min_os,
         "UIDeviceFamily": [1, 2],
@@ -426,10 +443,26 @@ class IpaCompatHostTests(unittest.TestCase):
                 self.assertEqual(app_entry["latest_verdict"], "FAIL_MEDIA_CAMERA_SENSOR")
                 self.assertEqual(app_entry["delta_vs_prev"], "NEW")
 
-                # Run 2: Healthy survival + rendered gradient PNG -> PASS_ALIVE_RENDERED (FIXED!)
+                # Run 2: Healthy survival + rendered gradient PNG + scripted multi-step UI -> PASS_ALIVE_RENDERED (FIXED!)
                 rig.scenario = "pass"
-                r2 = self._run_compat([*common, "--run-id", "r2-vpu", "--git-sha", "sha2222"])
+                ui_steps_p = td_p / "ui-steps.json"
+                ui_steps_p.write_text(
+                    json.dumps(
+                        [
+                            {"op": "tap", "panel": "inner", "x": 540, "y": 480, "ms": 50},
+                            {"op": "swipe", "panel": "inner", "x0": 540, "y0": 800, "x1": 540, "y1": 300, "ms": 120, "steps": 6},
+                            {"op": "shot", "label": "after-scroll"},
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                r2 = self._run_compat([*common, "--run-id", "r2-vpu", "--git-sha", "sha2222", "--ui-steps", str(ui_steps_p)])
                 self.assertEqual(r2.returncode, 0, r2.stderr)
+                r2_dir = work_dir / "runs/r2-vpu-SynthApp"
+                r2_res = json.loads((r2_dir / "result.json").read_text(encoding="utf-8"))
+                self.assertEqual(r2_res["ui_steps_executed"], 3)
+                self.assertEqual(r2_res["ui_steps_ok"], 3)
+                self.assertTrue((r2_dir / "ui-03-after-scroll.png").is_file())
                 mat2 = json.loads((work_dir / "compat-matrix.json").read_text(encoding="utf-8"))
                 app_entry2 = next(iter(mat2["apps"].values()))
                 self.assertEqual(app_entry2["latest_verdict"], "PASS_ALIVE_RENDERED")
@@ -477,6 +510,460 @@ class IpaCompatHostTests(unittest.TestCase):
             inst_srv.server_close()
             dbg_srv.shutdown()
             dbg_srv.server_close()
+
+    def test_arp_oui_candidate_discovery(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("zizhan_ipa_compat", COMPAT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sample_arp = "\n".join(
+            [
+                "? (10.0.0.1) at aa:bb:cc:dd:ee:ff on en0 ifscope [ethernet]",
+                "? (10.0.0.21) at 0:3:7f:12:34:56 on en0 ifscope [ethernet]",
+                "? (10.0.0.25) at 00:03:7f:12:34:56 on en0 ifscope [ethernet]",
+                "? (8.8.8.8) at 0:3:7f:aa:bb:cc on en0 ifscope [ethernet]",
+            ]
+        )
+        cands = mod.parse_arp_oui_candidates(sample_arp)
+        self.assertEqual(cands, ["10.0.0.25", "10.0.0.21"])
+
+    def test_du187_graded_preflight_flutter_priv_injected_cd_ident(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+
+            # 1. Pure native A-grade IPA
+            write_synthetic_ipa(ipa_dir / "01-native.ipa", app_name="NativeApp", bundle_id="com.example.native")
+
+            # 2. High-risk C-grade IPA: Flutter.framework + unweakened libzds.dylib
+            flut_bin = build_macho_arm64(
+                dylibs=[
+                    "@rpath/Flutter.framework/Flutter",
+                    "@executable_path/Frameworks/libzds.dylib",
+                ],
+                cd_ident="com.example.flut",
+            )
+            write_synthetic_ipa(
+                ipa_dir / "02-flutter.ipa",
+                app_name="FlutApp",
+                bundle_id="com.example.flut",
+                main_bin=flut_bin,
+                extra_entries=[("Payload/FlutApp.app/Frameworks/Flutter.framework/Info.plist", b"{}", None)],
+            )
+
+            # 3. Warning B-grade IPA: private entitlement + .appex cd_ident mismatch
+            priv_main = build_macho_arm64(
+                entitlements={"application-identifier": "TEAM.com.example.priv", "com.apple.private.tcc.allow": ["kTCCServiceCamera"]},
+                cd_ident="com.example.priv",
+            )
+            ext_info = plistlib.dumps(
+                {"CFBundleIdentifier": "com.example.priv.widget", "CFBundleExecutable": "WidgetExt"},
+                fmt=plistlib.FMT_BINARY,
+            )
+            ext_bin = build_macho_arm64(cd_ident="wrong.stale.widget.id")
+            write_synthetic_ipa(
+                ipa_dir / "03-priv-ext.ipa",
+                app_name="PrivApp",
+                bundle_id="com.example.priv",
+                main_bin=priv_main,
+                extra_entries=[
+                    ("Payload/PrivApp.app/PlugIns/WidgetExt.appex/Info.plist", ext_info, None),
+                    ("Payload/PrivApp.app/PlugIns/WidgetExt.appex/WidgetExt", ext_bin, None),
+                ],
+            )
+
+            out_json = work_dir / "pf.json"
+            r = self._run_compat(["preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir), "--out", str(out_json), "--report-zh"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("IPA 静态兼容性分级预检报告", r.stdout)
+            self.assertIn("A 级", r.stdout)
+            self.assertIn("B 级", r.stdout)
+            self.assertIn("C 级", r.stdout)
+
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            by_name = {it["ipa_name"]: it for it in doc["items"]}
+            self.assertEqual(by_name["01-native.ipa"]["compat_grade"], "A_NATIVE_READY")
+            self.assertFalse(by_name["01-native.ipa"]["flutter_impeller"])
+
+            fl = by_name["02-flutter.ipa"]
+            self.assertEqual(fl["compat_grade"], "C_HIGH_RISK")
+            self.assertTrue(fl["flutter_impeller"])
+            self.assertIn("WARN_FLUTTER_IMPELLER", fl["warnings"])
+            self.assertIn("libzds.dylib", fl["unweakened_injected_dylibs"])
+            self.assertIn("WARN_UNWEAKENED_INJECTED_DYLIB:libzds.dylib", fl["warnings"])
+
+            pr = by_name["03-priv-ext.ipa"]
+            self.assertEqual(pr["compat_grade"], "B_READY_WITH_WARNINGS")
+            self.assertIn("com.apple.private.tcc.allow", pr["private_entitlements"])
+            self.assertEqual(len(pr["cd_ident_mismatches"]), 1)
+            self.assertEqual(pr["cd_ident_mismatches"][0]["cd_ident"], "wrong.stale.widget.id")
+            self.assertEqual(pr["cd_ident_mismatches"][0]["bundle_id"], "com.example.priv.widget")
+
+    def test_du246_batch_dir_recursive_markdown_and_grade_counts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du246-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            broot = td_p / "batches"
+            (broot / "sub1").mkdir(parents=True)
+            (broot / "sub2").mkdir(parents=True)
+            write_synthetic_ipa(broot / "sub1/a1.ipa", app_name="AppOne", bundle_id="com.example.one")
+            write_synthetic_ipa(broot / "sub2/a2.ipa", app_name="AppTwo", bundle_id="com.example.two")
+            out_json = work_dir / "batch.json"
+            out_md = work_dir / "batch.md"
+            r = self._run_compat([
+                "preflight", "--batch-dir", str(broot), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--export-md", str(out_md), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["count"], 2)
+            self.assertEqual(doc["grade_counts"]["A_NATIVE_READY"], 2)
+            md = out_md.read_text(encoding="utf-8")
+            self.assertIn("a1.ipa", md)
+            self.assertIn("a2.ipa", md)
+            self.assertIn("IPA 静态兼容性分级预检报告", md)
+
+    def test_du274_tipa_support_frameworks_share_and_missing_rpath(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du274-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            bdir = td_p / "tipas"
+            bdir.mkdir()
+            # .tipa package linking a missing @rpath/libswiftCoreMedia.dylib (SameBoy signature) + bundled Frameworks payload
+            mbin = build_macho_arm64(
+                dylibs=[
+                    "/System/Library/Frameworks/UIKit.framework/UIKit",
+                    "@rpath/libswiftCoreMedia.dylib",
+                ],
+                entitlements={"application-identifier": "TEAM.com.example.tipa"},
+            )
+            write_synthetic_ipa(
+                bdir / "Tool.tipa",
+                app_name="Tool",
+                bundle_id="com.example.tipa",
+                main_bin=mbin,
+                extra_entries=[
+                    ("Payload/Tool.app/Frameworks/Helper.framework/Helper", b"\x00" * 4096, None),
+                ],
+            )
+            out_json = work_dir / "tipa.json"
+            r = self._run_compat([
+                "preflight", "--batch-dir", str(bdir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["count"], 1)
+            it = doc["items"][0]
+            self.assertEqual(it["ipa_name"], "Tool.tipa")
+            self.assertEqual(it["frameworks_bytes"], 4096)
+            self.assertGreater(it["frameworks_share_pct"], 0.0)
+            self.assertIn("libswiftCoreMedia.dylib", it["missing_rpath_dylibs"])
+            self.assertIn("WARN_MISSING_RPATH_DYLIB:libswiftCoreMedia.dylib", it["warnings"])
+
+    def test_du293_high_sdk_empty_frameworks_warning(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du293-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            # 1. High SDK (27.1.0) with empty Frameworks/ -> emits WARN_HIGH_SDK_NO_FRAMEWORKS:27.1.0
+            hi_bin = build_macho_arm64(sdk_version=(27, 1, 0), cd_ident="com.example.hisdk")
+            write_synthetic_ipa(ipa_dir / "hisdk.ipa", app_name="HiSdk", bundle_id="com.example.hisdk", main_bin=hi_bin)
+            # 2. High SDK (27.1.0) WITH bundled Frameworks/ -> no empty-frameworks warning
+            write_synthetic_ipa(
+                ipa_dir / "hisdk_fw.ipa",
+                app_name="HiSdkFw",
+                bundle_id="com.example.hisdkfw",
+                main_bin=build_macho_arm64(sdk_version=(27, 1, 0), cd_ident="com.example.hisdkfw"),
+                extra_entries=[("Payload/HiSdkFw.app/Frameworks/Compat.dylib", b"\x00" * 512, None)],
+            )
+            # 3. Normal iOS 18.2.0 SDK with empty Frameworks/ -> A-grade clean
+            write_synthetic_ipa(
+                ipa_dir / "ios18.ipa",
+                app_name="Ios18",
+                bundle_id="com.example.ios18",
+                main_bin=build_macho_arm64(sdk_version=(18, 2, 0), cd_ident="com.example.ios18"),
+            )
+            out_json = work_dir / "sdk.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            by_name = {it["ipa_name"]: it for it in json.loads(out_json.read_text(encoding="utf-8"))["items"]}
+            self.assertEqual(by_name["hisdk.ipa"]["sdk_version"], "27.1.0")
+            self.assertIn("WARN_HIGH_SDK_NO_FRAMEWORKS:27.1.0", by_name["hisdk.ipa"]["warnings"])
+            self.assertEqual(by_name["hisdk.ipa"]["compat_grade"], "B_READY_WITH_WARNINGS")
+            self.assertEqual(by_name["hisdk_fw.ipa"]["sdk_version"], "27.1.0")
+            self.assertNotIn("WARN_HIGH_SDK_NO_FRAMEWORKS:27.1.0", by_name["hisdk_fw.ipa"]["warnings"])
+            self.assertEqual(by_name["ios18.ipa"]["sdk_version"], "18.2.0")
+            self.assertEqual(by_name["ios18.ipa"]["compat_grade"], "A_NATIVE_READY")
+
+    def test_du313_batch_dedup_and_sdk_distribution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du313-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            bdir = td_p / "batch"
+            bdir.mkdir()
+            write_synthetic_ipa(
+                bdir / "dup_v1.ipa",
+                app_name="DupOne",
+                bundle_id="com.example.dup",
+                min_os="15.0",
+                version="1.0.0",
+                main_bin=build_macho_arm64(sdk_version=(17, 5, 0), cd_ident="com.example.dup"),
+            )
+            write_synthetic_ipa(
+                bdir / "dup_v2.ipa",
+                app_name="DupTwo",
+                bundle_id="com.example.dup",
+                min_os="16.0",
+                version="2.0.0",
+                main_bin=build_macho_arm64(sdk_version=(18, 2, 0), cd_ident="com.example.dup"),
+            )
+            write_synthetic_ipa(
+                bdir / "uniq.ipa",
+                app_name="Uniq",
+                bundle_id="com.example.uniq",
+                min_os="15.0",
+                version="1.2.0",
+                main_bin=build_macho_arm64(sdk_version=(18, 2, 0), cd_ident="com.example.uniq"),
+            )
+            out_json = work_dir / "batch.json"
+            out_md = work_dir / "batch.md"
+            r = self._run_compat([
+                "preflight", "--batch-dir", str(bdir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--export-md", str(out_md), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["unique_bundle_ids"], 2)
+            self.assertEqual(len(doc["duplicate_bundle_ids"]), 1)
+            dup = doc["duplicate_bundle_ids"][0]
+            self.assertEqual(dup["bundle_id"], "com.example.dup")
+            self.assertTrue(dup["version_conflict"])
+            self.assertEqual(dup["versions"], ["1.0.0 (42)", "2.0.0 (42)"])
+            self.assertEqual(doc["sdk_distribution"], {"17.5.0": 1, "18.2.0": 2})
+            self.assertEqual(doc["min_os_distribution"], {"15.0": 2, "16.0": 1})
+            self.assertIn("Bundle ID 重复与版本冲突", out_md.read_text(encoding="utf-8"))
+
+    def test_du356_nested_framework_cd_ident_and_unexpanded_macro(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du356-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            fw_plist = plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "$(PRODUCT_BUNDLE_IDENTIFIER)",
+                    "CFBundleExecutable": "SSZipArchive",
+                }
+            )
+            fw_bin = build_macho_arm64(cd_ident="SSZipArchive.unsigned")
+            fw2_plist = plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "org.example.LibFoo",
+                    "CFBundleExecutable": "LibFoo",
+                }
+            )
+            fw2_bin = build_macho_arm64(cd_ident="arm64-apple")
+            write_synthetic_ipa(
+                ipa_dir / "nested_fw.ipa",
+                app_name="NestedFw",
+                bundle_id="com.example.nestedfw",
+                main_bin=build_macho_arm64(cd_ident="com.example.nestedfw"),
+                extra_entries=[
+                    ("Payload/NestedFw.app/Frameworks/SSZipArchive.framework/Info.plist", fw_plist, None),
+                    ("Payload/NestedFw.app/Frameworks/SSZipArchive.framework/SSZipArchive", fw_bin, None),
+                    ("Payload/NestedFw.app/Frameworks/LibFoo.framework/Info.plist", fw2_plist, None),
+                    ("Payload/NestedFw.app/Frameworks/LibFoo.framework/LibFoo", fw2_bin, None),
+                ],
+            )
+            out_json = work_dir / "du356.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertEqual(item["static_status"], "READY_FOR_DEVICE")
+            self.assertEqual(item["compat_grade"], "B_READY_WITH_WARNINGS")
+            self.assertIn("WARN_UNEXPANDED_XCODE_MACRO:Frameworks/SSZipArchive.framework/SSZipArchive", item["warnings"])
+            self.assertIn("WARN_CD_IDENT_MISMATCH:Frameworks/LibFoo.framework/LibFoo", item["warnings"])
+            self.assertEqual(len(item["unexpanded_macros"]), 1)
+            self.assertGreaterEqual(len(item["cd_ident_mismatches"]), 2)
+
+    def test_du381_brace_macro_and_executable_macro(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du381-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            fw_plist = plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "${PRODUCT_BUNDLE_IDENTIFIER}",
+                    "CFBundleExecutable": "$(EXECUTABLE_NAME)",
+                }
+            )
+            fw_bin = build_macho_arm64(cd_ident="com.example.bracefw")
+            write_synthetic_ipa(
+                ipa_dir / "brace_macro.ipa",
+                app_name="BraceApp",
+                bundle_id="com.example.braceapp",
+                main_bin=build_macho_arm64(cd_ident="com.example.braceapp"),
+                extra_entries=[
+                    ("Payload/BraceApp.app/Frameworks/BraceFw.framework/Info.plist", fw_plist, None),
+                    ("Payload/BraceApp.app/Frameworks/BraceFw.framework/BraceFw", fw_bin, None),
+                ],
+            )
+            out_json = work_dir / "du381.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertIn("WARN_UNEXPANDED_XCODE_MACRO:Frameworks/BraceFw.framework/BraceFw", item["warnings"])
+            fields = {m.get("field") for m in item["unexpanded_macros"]}
+            self.assertEqual(fields, {"CFBundleExecutable", "CFBundleIdentifier"})
+
+    def test_du426_jailbreak_tool_boundary_marker_detection(self) -> None:
+        """DU-426: Flag KFD/MDC/TrollStore binary markers as advisory INFO without blocking install."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du426-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            jb_bin = build_macho_arm64(cd_ident="com.example.jbtool") + b"\x00grant_full_disk_access\x00/trollstorehelper\x00"
+            write_synthetic_ipa(
+                ipa_dir / "jb_tool.ipa",
+                app_name="JbTool",
+                bundle_id="com.example.jbtool",
+                main_bin=jb_bin,
+            )
+            out_json = work_dir / "du426.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertEqual(item["static_status"], "READY_FOR_DEVICE")
+            self.assertIn("INFO_JAILBREAK_TOOL_BOUNDARY:MDC", item["warnings"])
+            self.assertIn("INFO_JAILBREAK_TOOL_BOUNDARY:TrollStore", item["warnings"])
+
+    def test_du434_xcode16_missing_debug_dylib_high_risk(self) -> None:
+        """DU-434: Missing @rpath/<App>.debug.dylib (Xcode 16 ENABLE_DEBUG_DYLIB=YES) must grade C_HIGH_RISK."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du434-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            dbg_bin = build_macho_arm64(
+                cd_ident="com.example.dbgapp",
+                dylibs=["@rpath/DbgApp.debug.dylib"],
+            )
+            write_synthetic_ipa(
+                ipa_dir / "dbg_app.ipa",
+                app_name="DbgApp",
+                bundle_id="com.example.dbgapp",
+                main_bin=dbg_bin,
+            )
+            out_json = work_dir / "du434.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertEqual(item["compat_grade"], "C_HIGH_RISK")
+            self.assertIn("DbgApp.debug.dylib", item["missing_debug_dylibs"])
+            self.assertIn("WARN_XCODE16_DEBUG_DYLIB:DbgApp.debug.dylib", item["warnings"])
+
+    def test_du482_anti_tamper_mobileprovision_heuristic(self) -> None:
+        """DU-482: Non-blocking INFO_ANTI_TAMPER_HEURISTIC for mobileprovision + signing check."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du482-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            at_bin = (
+                build_macho_arm64(cd_ident="com.example.esignlike")
+                + b"\x00embedded.mobileprovision\x00SignerIdentity\x00"
+            )
+            write_synthetic_ipa(
+                ipa_dir / "at_app.ipa",
+                app_name="AtApp",
+                bundle_id="com.example.esignlike",
+                main_bin=at_bin,
+            )
+            out_json = work_dir / "du482.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            item = json.loads(out_json.read_text(encoding="utf-8"))["items"][0]
+            self.assertEqual(item["static_status"], "READY_FOR_DEVICE")
+            self.assertIn("INFO_ANTI_TAMPER_HEURISTIC:mobileprovision_check", item["warnings"])
+
+    def test_du562_non_ios_simulator_platform_and_missing_bundle_version(self) -> None:
+        """DU-562: Reject arm64 IOSSIMULATOR Mach-O slices and warn when CFBundleVersion is missing."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-du562-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+            # 1. arm64 iOS Simulator binary (platform=7) -> FAIL_ARCH_OR_MIN_OS
+            sim_bin = build_macho_arm64(cd_ident="com.example.sim", platform=7)
+            write_synthetic_ipa(
+                ipa_dir / "sim_only.ipa",
+                app_name="SimApp",
+                bundle_id="com.example.sim",
+                main_bin=sim_bin,
+            )
+            # 2. Native iOS IPA missing CFBundleVersion -> READY_FOR_DEVICE with WARN_MISSING_BUNDLE_VERSION
+            nov_ipa = ipa_dir / "no_bver.ipa"
+            with zipfile.ZipFile(nov_ipa, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "Payload/NoVer.app/Info.plist",
+                    plistlib.dumps(
+                        {
+                            "CFBundleIdentifier": "com.example.nover",
+                            "CFBundleExecutable": "NoVer",
+                            "CFBundleShortVersionString": "1.0",
+                            "MinimumOSVersion": "15.0",
+                        },
+                        fmt=plistlib.FMT_BINARY,
+                    ),
+                )
+                zf.writestr("Payload/NoVer.app/NoVer", build_macho_arm64(cd_ident="com.example.nover"))
+
+            out_json = work_dir / "du562.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            # preflight exits 1 when at least one IPA is REJECTED_STATIC (sim_only.ipa)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            doc_du562 = json.loads(out_json.read_text(encoding="utf-8"))
+            by_name = {it["ipa_name"]: it for it in doc_du562["items"]}
+            sim = by_name["sim_only.ipa"]
+            self.assertEqual(sim["static_status"], "REJECTED")
+            self.assertEqual(sim["verdict_code"], "FAIL_ARCH_OR_MIN_OS")
+            self.assertIn("NON_IOS_PLATFORM:IOSSIMULATOR", str(sim["reject_reason"]))
+
+            nov = by_name["no_bver.ipa"]
+            self.assertEqual(nov["static_status"], "READY_FOR_DEVICE")
+            self.assertIn("WARN_MISSING_BUNDLE_VERSION", nov["warnings"])
+            # DU-756: batch top_warnings and top_reject_reasons aggregation
+            self.assertTrue(any(x["code"] == "WARN_MISSING_BUNDLE_VERSION" and x["count"] == 1 for x in doc_du562["top_warnings"]))
+            self.assertTrue(any(x["code"] == "NON_IOS_PLATFORM" and x["count"] == 1 for x in doc_du562["top_reject_reasons"]))
 
 
 if __name__ == "__main__":

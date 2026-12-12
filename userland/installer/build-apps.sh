@@ -45,7 +45,17 @@ def make_icon(path: pathlib.Path, top_rgb, bot_rgb, glyph_rgb):
     )
     path.write_bytes(png)
 
-def write_plist(app_dir: pathlib.Path, disp: str, exe: str, bid: str):
+def write_plist(app_dir: pathlib.Path, disp: str, exe: str, bid: str, url_scheme: str = ""):
+    url_block = ""
+    if url_scheme:
+        url_block = f"""  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>{bid}</string>
+      <key>CFBundleURLSchemes</key><array><string>{url_scheme}</string></array>
+    </dict>
+  </array>
+"""
     (app_dir / "Info.plist").write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -57,12 +67,19 @@ def write_plist(app_dir: pathlib.Path, disp: str, exe: str, bid: str):
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>{exe}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.1</string>
-  <key>CFBundleVersion</key><string>3</string>
-  <key>LSRequiresIPhoneOS</key><true/>
+  <key>CFBundleShortVersionString</key><string>2.2</string>
+  <key>CFBundleVersion</key><string>4</string>
+{url_block}  <key>LSRequiresIPhoneOS</key><true/>
   <key>NSCameraUsageDescription</key><string>验证 MIX Fold 2 系统级三摄预览、对焦与扫码</string>
+  <key>NSPhotoLibraryAddUsageDescription</key><string>保存零 VPU 兼容套件录制的视频与照片至系统相册</string>
+  <key>NSPhotoLibraryUsageDescription</key><string>读取并写入系统相册媒体用于兼容性验证</string>
   <key>NSLocationWhenInUseUsageDescription</key><string>验证 MIX Fold 2 CoreLocation GNSS 定位</string>
   <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key><true/>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
   <key>UISupportedInterfaceOrientations</key>
   <array>
     <string>UIInterfaceOrientationPortrait</string>
@@ -98,7 +115,7 @@ write_plist(demo_app, "扫码相机验证", "ZizhanDemoApp", "com.zizhan.demoapp
 suite_app = out / "suite_stage/Payload/ZizhanCompatSuite.app"
 suite_app.mkdir(parents=True, exist_ok=True)
 make_icon(suite_app / "AppIcon60x60@3x.png", (139, 92, 246), (76, 29, 149), (255, 255, 255))
-write_plist(suite_app, "兼容套件验证", "ZizhanCompatSuite", "com.zizhan.compatsuite")
+write_plist(suite_app, "兼容套件验证", "ZizhanCompatSuite", "com.zizhan.compatsuite", "zizhancompat")
 
 (out / "installer-user-ent.plist").write_text("""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -169,8 +186,9 @@ rm -f "$OUT_DIR/ZizhanDemoApp-16k.ipa"
 
 # 3. Build & 16K-sign bare third-party ZizhanCompatSuite-16k.ipa ("兼容套件验证")
 "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=18.0 -fobjc-arc -O2 \
-  -framework Foundation -framework UIKit -framework CoreGraphics -framework Metal -framework Security -framework WebKit \
-  -framework AVFoundation -framework AudioToolbox -framework CoreLocation -framework QuartzCore -lsqlite3 \
+  -framework Foundation -framework UIKit -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework ImageIO \
+  -framework Metal -framework Photos -framework Security -framework WebKit \
+  -framework AVFoundation -framework AudioToolbox -framework CoreLocation -framework CoreMotion -framework QuartzCore -framework UserNotifications -lsqlite3 \
   "$SCRIPT_DIR/ZizhanCompatSuite.m" -o "$OUT_DIR/suite_stage/Payload/ZizhanCompatSuite.app/ZizhanCompatSuite"
 "$CODESIGN" -f -s - --pagesize 16384 "$OUT_DIR/suite_stage/Payload/ZizhanCompatSuite.app"
 rm -f "$OUT_DIR/ZizhanCompatSuite-16k.ipa"

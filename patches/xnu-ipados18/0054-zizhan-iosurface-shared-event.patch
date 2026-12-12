@@ -1,0 +1,577 @@
+From: qiumochen <60862346+qiumochen@users.noreply.github.com>
+Subject: [PATCH 54] MiniIOSurface: cross-process IOSurfaceSharedEvent (methods 36/38/40/41, traps 6/7) + ownership tags (21/44)
+
+Wires Darwin 24 IOSurfaceSharedEvent (createSharedEvent method 36, lookupSharedEvent
+method 38, addEventListener 40, removeEventListener 41, waitUntilSignaledValue trap 6,
+setSignaledValue trap 7) backed by Mach send rights (IOSurfaceSharedEventRight), a
+single shared read-only user-mapped 4 KiB signaledValue page (256 slots), and
+IOLockSleepDeadline/Wakeup, plus safe surface-verified ownership tagging for
+selectors 21 and 44. Default ON with opt-out boot-arg zizhan_shared_event=0.
+
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -109,6 +109,10 @@
+ 	kSurfaceMethodSetIndexedTimestamp = 33,
+ 	kSurfaceMethodLookupFromPort    = 34,
+ 	kSurfaceMethodCreatePort        = 35,
++	kSurfaceMethodCreateSharedEvent = 36,
++	kSurfaceMethodLookupSharedEvent = 38,
++	kSurfaceMethodAddEventListener  = 40,
++	kSurfaceMethodRemoveEventListener = 41,
+ 	kSurfaceMethodDetachModeCode    = 43,
+ 	kSurfaceMethodSetOwnershipIdentity = 44,
+ 	kSurfaceMethodSetCoreVideoBridgedKeys = 54,
+@@ -122,6 +126,8 @@
+ 	kSurfaceTrapUnlock              = 3,
+ 	kSurfaceTrapDetach              = 4,    /* the client is about to release: forget it has the surface */
+ 	kSurfaceTrapRelease             = 5,
++	kSurfaceTrapWaitSharedEvent     = 6,
++	kSurfaceTrapSignalSharedEvent   = 7,
+ 	kSurfaceTrapRemoveCoreVideoBridgedValues = 8,
+ 	kSurfaceTrapRemoveBulkAttachments = 9,
+ 	kSurfaceTrapCount                = 10
+@@ -1006,8 +1012,105 @@
+ 	MiniIOSurfaceDrop(surface);
+ 	surface = NULL;
+ 	OSObject::free();
++}
++
++/* Cross-process IOSurfaceSharedEvent (Darwin 24 methods 36/38/40/41, traps 6/7; opt-out zizhan_shared_event=0). */
++enum {
++	kZizhanSeMaxEvents    = 256,
++	kZizhanSeMaxListeners = 64,
++	kZizhanSeOptRollback  = 1u << 0,
++};
++
++struct zizhan_se_slot {
++	uint32_t inUse;
++	uint32_t eventId;
++	uint64_t traceId;
++	uint32_t options;
++	uint32_t refCount;
++	uint64_t signaledValue;
++};
++
++struct zizhan_se_listener {
++	uint32_t    inUse;
++	uint32_t    clientId;
++	mach_port_t wakePort;
++	uint64_t    asyncRef[3];
++};
++
++static uint32_t                    gSharedEventEnabled = 1;
++static uint32_t                    gSharedEventNextId = 1;
++static uint64_t                    gSharedEventNextTrace = 0x1000;
++static uint32_t                    gSharedEventNextClient = 1;
++static struct zizhan_se_slot       gSharedEvents[kZizhanSeMaxEvents];
++static struct zizhan_se_listener   gSharedListeners[kZizhanSeMaxListeners];
++static uint32_t                    gSharedEventCreatedCount = 0;
++static uint32_t                    gSharedEventLookupCount = 0;
++static IOBufferMemoryDescriptor *  gSharedEventPage = NULL;
++static volatile uint64_t *         gSharedEventPageVa = NULL;
++
++static int
++zizhanSeFindIndexLocked(uint32_t eventId)
++{
++	if (eventId == 0) {
++		return -1;
++	}
++	for (unsigned i = 0; i < kZizhanSeMaxEvents; i++) {
++		if (gSharedEvents[i].inUse && gSharedEvents[i].eventId == eventId) {
++			return (int) i;
++		}
++	}
++	return -1;
+ }
+ 
++static void
++zizhanSeDropEvent(uint32_t eventId)
++{
++	if (gSurfaceLock == NULL || eventId == 0) {
++		return;
++	}
++	IOLockLock(gSurfaceLock);
++	int idx = zizhanSeFindIndexLocked(eventId);
++	if (idx >= 0) {
++		struct zizhan_se_slot * slot = &gSharedEvents[idx];
++		if (slot->refCount > 1) {
++			slot->refCount--;
++		} else {
++			if (gSharedEventPageVa != NULL) {
++				__atomic_store_n(&gSharedEventPageVa[idx], 0ULL, __ATOMIC_RELEASE);
++			}
++			IOLockWakeup(gSurfaceLock, &slot->signaledValue, false);
++			bzero(slot, sizeof(*slot));
++		}
++	}
++	IOLockUnlock(gSurfaceLock);
++}
++
++class IOSurfaceSharedEventRight : public OSObject
++{
++	OSDeclareDefaultStructors(IOSurfaceSharedEventRight);
++
++public:
++	uint32_t eventId;
++
++	virtual bool
++	init(void) APPLE_KEXT_OVERRIDE
++	{
++		eventId = 0;
++		return OSObject::init();
++	}
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOSurfaceSharedEventRight, OSObject);
++
++void
++IOSurfaceSharedEventRight::free(void)
++{
++	zizhanSeDropEvent(eventId);
++	eventId = 0;
++	OSObject::free();
++}
++
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ class IOCoreSurfaceRoot : public IOService
+@@ -1050,6 +1153,18 @@
+ 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
+ 		gSurfaceTraceOf[0] = 0;
+ 	}
++	gSharedEventEnabled = 1;
++	(void)PE_parse_boot_argn("zizhan_shared_event", &gSharedEventEnabled, sizeof(gSharedEventEnabled));
++	bzero(gSharedEvents, sizeof(gSharedEvents));
++	bzero(gSharedListeners, sizeof(gSharedListeners));
++	if (gSharedEventEnabled != 0 && gSharedEventPage == NULL) {
++		gSharedEventPage = IOBufferMemoryDescriptor::inTaskWithOptions(
++		    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
++		if (gSharedEventPage != NULL) {
++			gSharedEventPageVa = (volatile uint64_t *) gSharedEventPage->getBytesNoCopy();
++			bzero((void *) gSharedEventPageVa, PAGE_SIZE);
++		}
++	}
+ 	gSurfaceClearing = thread_call_allocate(surfaceMemoryClear, NULL);
+ 	if (gSurfaceClearing == NULL) {
+ 		IOLog("MiniIOSurface: cannot allocate the surface cleanup call\n");
+@@ -1104,6 +1219,8 @@
+ 	uint32_t                        fRefCount;
+ 	uint32_t                        fRefCapacity;
+ 	OSArray *                       fCoreVideoKeys;
++	uint32_t                        fClientId;
++	IOMemoryMap *                   fSharedEventMap;
+ 	IOExternalTrap                  fTraps[kSurfaceTrapCount];
+ 
+ 	struct minisurf_client_ref * findRef(uint32_t sid, bool detached);
+@@ -1122,8 +1239,16 @@
+ 	IOReturn methodRemoveValue(IOExternalMethodArguments * args, const uint8_t * in, size_t inSize);
+ 	IOReturn methodSetBulkAttachments(const uint8_t * in, size_t inSize);
+ 	IOReturn methodSetCoreVideoBridgedKeys(const uint8_t * in, size_t inSize);
++	mach_vm_address_t ensureSharedEventMap(void);
++	IOReturn methodCreateSharedEvent(IOExternalMethodArguments * args);
++	IOReturn methodLookupSharedEvent(IOExternalMethodArguments * args);
++	IOReturn methodAddEventListener(IOExternalMethodArguments * args);
++	IOReturn methodRemoveEventListener(IOExternalMethodArguments * args);
++	void cleanupSharedEventListenersLocked(void);
+ 
+ 	IOReturn trapIncrementUseCount(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
++	IOReturn trapWaitSharedEvent(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
++	IOReturn trapSignalSharedEvent(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+ 	IOReturn trapDecrementUseCount(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+ 	IOReturn trapLock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+ 	IOReturn trapUnlock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+@@ -1154,6 +1279,15 @@
+ 		return false;
+ 	}
+ 	fTask = owningTask;
++	fSharedEventMap = NULL;
++	if (gSurfaceLock != NULL) {
++		IOLockLock(gSurfaceLock);
++		fClientId = gSharedEventNextClient++;
++		if (fClientId == 0) {
++			fClientId = gSharedEventNextClient++;
++		}
++		IOLockUnlock(gSurfaceLock);
++	}
+ 	return true;
+ }
+ 
+@@ -1170,6 +1304,10 @@
+ 	fTraps[kSurfaceTrapUnlock].func = (IOTrap) & IOSurfaceRootUserClient::trapUnlock;
+ 	fTraps[kSurfaceTrapDetach].func = (IOTrap) & IOSurfaceRootUserClient::trapDetach;
+ 	fTraps[kSurfaceTrapRelease].func = (IOTrap) & IOSurfaceRootUserClient::trapRelease;
++	if (gSharedEventEnabled != 0) {
++		fTraps[kSurfaceTrapWaitSharedEvent].func = (IOTrap) & IOSurfaceRootUserClient::trapWaitSharedEvent;
++		fTraps[kSurfaceTrapSignalSharedEvent].func = (IOTrap) & IOSurfaceRootUserClient::trapSignalSharedEvent;
++	}
+ 	fTraps[kSurfaceTrapRemoveCoreVideoBridgedValues].func = (IOTrap) & IOSurfaceRootUserClient::trapRemoveCoreVideoBridgedValues;
+ 	fTraps[kSurfaceTrapRemoveBulkAttachments].func = (IOTrap) & IOSurfaceRootUserClient::trapRemoveBulkAttachments;
+ 	for (unsigned i = 0; i < kSurfaceTrapCount; i++) {
+@@ -1181,11 +1319,16 @@
+ IOReturn
+ IOSurfaceRootUserClient::clientClose(void)
+ {
++	IOMemoryMap * seMap = NULL;
+ 	IOLockLock(gSurfaceLock);
++	cleanupSharedEventListenersLocked();
++	seMap = fSharedEventMap;
++	fSharedEventMap = NULL;
+ 	while (fRefCount != 0) {
+ 		dropRef(&fRefs[fRefCount - 1]);
+ 	}
+ 	IOLockUnlock(gSurfaceLock);
++	OSSafeReleaseNULL(seMap);
+ 	if (!isInactive()) {
+ 		terminate();
+ 	}
+@@ -1195,6 +1338,15 @@
+ void
+ IOSurfaceRootUserClient::free(void)
+ {
++	IOMemoryMap * seMap = NULL;
++	if (gSurfaceLock != NULL) {
++		IOLockLock(gSurfaceLock);
++		cleanupSharedEventListenersLocked();
++		seMap = fSharedEventMap;
++		fSharedEventMap = NULL;
++		IOLockUnlock(gSurfaceLock);
++	}
++	OSSafeReleaseNULL(seMap);
+ 	if (fRefs != NULL) {
+ 		if (gSurfaceLock != NULL) {
+ 			IOLockLock(gSurfaceLock);
+@@ -1957,6 +2109,35 @@
+ 		return methodLookupFromPort(args);
+ 	case kSurfaceMethodCreatePort:
+ 		return methodCreatePort(args);
++	case kSurfaceMethodCreateSharedEvent:
++		if (gSharedEventEnabled != 0) {
++			return methodCreateSharedEvent(args);
++		}
++		break;
++	case kSurfaceMethodLookupSharedEvent:
++		if (gSharedEventEnabled != 0) {
++			return methodLookupSharedEvent(args);
++		}
++		break;
++	case kSurfaceMethodAddEventListener:
++		if (gSharedEventEnabled != 0) {
++			return methodAddEventListener(args);
++		}
++		break;
++	case kSurfaceMethodRemoveEventListener:
++		if (gSharedEventEnabled != 0) {
++			return methodRemoveEventListener(args);
++		}
++		break;
++	case kSurfaceMethodSetOwnership:
++	case kSurfaceMethodSetOwnershipIdentity:
++		if (args->scalarInputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		IOLockLock(gSurfaceLock);
++		ref = findRef((uint32_t) args->scalarInput[0], false);
++		IOLockUnlock(gSurfaceLock);
++		return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+ 
+ 	case kSurfaceMethodSetValue:
+ 	case kSurfaceMethodCopyValue:
+@@ -2243,12 +2424,297 @@
+ 	ref = findRef((uint32_t) (uintptr_t) p1, false);
+ 	if (ref != NULL) {
+ 		ref->detached = true;
++	}
++	IOLockUnlock(gSurfaceLock);
++	return kIOReturnSuccess;
++}
++
++void
++IOSurfaceRootUserClient::cleanupSharedEventListenersLocked(void)
++{
++	if (fClientId == 0) {
++		return;
++	}
++	for (unsigned i = 0; i < kZizhanSeMaxListeners; i++) {
++		if (gSharedListeners[i].inUse && gSharedListeners[i].clientId == fClientId) {
++			bzero(&gSharedListeners[i], sizeof(gSharedListeners[i]));
++		}
++	}
++}
++
++mach_vm_address_t
++IOSurfaceRootUserClient::ensureSharedEventMap(void)
++{
++	IOLockLock(gSurfaceLock);
++	IOMemoryMap * existing = fSharedEventMap;
++	mach_vm_address_t addr = existing != NULL ? existing->getAddress() : 0;
++	IOLockUnlock(gSurfaceLock);
++	if (addr != 0) {
++		return addr;
++	}
++	if (gSharedEventPage == NULL || fTask == NULL) {
++		return 0;
++	}
++	IOMemoryMap * map = gSharedEventPage->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
++	if (map == NULL) {
++		return 0;
++	}
++	IOLockLock(gSurfaceLock);
++	if (fSharedEventMap == NULL) {
++		fSharedEventMap = map;
++		map = NULL;
++	}
++	addr = fSharedEventMap->getAddress();
++	IOLockUnlock(gSurfaceLock);
++	if (map != NULL) {
++		map->release();
++	}
++	return addr;
++}
++
++IOReturn
++IOSurfaceRootUserClient::methodCreateSharedEvent(IOExternalMethodArguments * args)
++{
++	if (args->scalarOutputCount < 2) {
++		return kIOReturnBadArgument;
+ 	}
++	mach_vm_address_t baseVa = ensureSharedEventMap();
++	if (baseVa == 0) {
++		return kIOReturnNoMemory;
++	}
++	uint32_t options = (args->scalarInputCount >= 1) ? (uint32_t) args->scalarInput[0] : 0;
++	IOSurfaceSharedEventRight * right = OSTypeAlloc(IOSurfaceSharedEventRight);
++	if (right == NULL || !right->init()) {
++		OSSafeReleaseNULL(right);
++		return kIOReturnNoMemory;
++	}
++	uint32_t eid = 0;
++	uint64_t traceId = 0;
++	int slotIdx = -1;
++	IOLockLock(gSurfaceLock);
++	for (unsigned i = 0; i < kZizhanSeMaxEvents; i++) {
++		if (!gSharedEvents[i].inUse) {
++			eid = gSharedEventNextId++;
++			if (eid == 0) {
++				eid = gSharedEventNextId++;
++			}
++			traceId = gSharedEventNextTrace++;
++			slotIdx = (int) i;
++			gSharedEvents[i].inUse = 1;
++			gSharedEvents[i].eventId = eid;
++			gSharedEvents[i].traceId = traceId;
++			gSharedEvents[i].options = options;
++			gSharedEvents[i].refCount = 1;
++			gSharedEvents[i].signaledValue = 0;
++			if (gSharedEventPageVa != NULL) {
++				__atomic_store_n(&gSharedEventPageVa[i], 0ULL, __ATOMIC_RELEASE);
++			}
++			gSharedEventCreatedCount++;
++			break;
++		}
++	}
+ 	IOLockUnlock(gSurfaceLock);
++	if (eid == 0 || slotIdx < 0) {
++		right->release();
++		return kIOReturnNoResources;
++	}
++	right->eventId = eid;
++	mach_port_name_t name = 0;
++	copyPortNameForObjectInTask(fTask, right, &name);
++	right->release();
++	if (name == 0) {
++		return kIOReturnNoMemory;
++	}
++	args->scalarOutput[0] = name;
++	args->scalarOutput[1] = baseVa + (uint64_t) slotIdx * sizeof(uint64_t);
++	args->scalarOutputCount = 2;
++	if (gSharedEventCreatedCount <= 4) {
++		IOLog("MiniIOSurface: IOSurfaceSharedEvent created eid=%u slot=%d port=0x%x va=0x%llx trace=0x%llx (total=%u)\n",
++		    eid, slotIdx, name, (unsigned long long) args->scalarOutput[1],
++		    (unsigned long long) traceId, gSharedEventCreatedCount);
++	}
+ 	return kIOReturnSuccess;
+ }
+ 
+ IOReturn
++IOSurfaceRootUserClient::methodLookupSharedEvent(IOExternalMethodArguments * args)
++{
++	if (args->scalarInputCount < 1 || args->scalarOutputCount < 4) {
++		return kIOReturnBadArgument;
++	}
++	mach_vm_address_t baseVa = ensureSharedEventMap();
++	if (baseVa == 0) {
++		return kIOReturnNoMemory;
++	}
++	OSObject * obj = NULL;
++	mach_port_name_t portName = (mach_port_name_t) args->scalarInput[0];
++	if (copyObjectForPortNameInTask(fTask, portName, &obj) != kIOReturnSuccess) {
++		return kIOReturnBadArgument;
++	}
++	IOSurfaceSharedEventRight * right = OSDynamicCast(IOSurfaceSharedEventRight, obj);
++	if (right == NULL || right->eventId == 0) {
++		OSSafeReleaseNULL(obj);
++		return kIOReturnBadArgument;
++	}
++	uint32_t eid = right->eventId;
++	int slotIdx = -1;
++	uint64_t traceId = 0;
++	uint32_t options = 0;
++	IOLockLock(gSurfaceLock);
++	slotIdx = zizhanSeFindIndexLocked(eid);
++	if (slotIdx >= 0) {
++		traceId = gSharedEvents[slotIdx].traceId;
++		options = gSharedEvents[slotIdx].options;
++		gSharedEventLookupCount++;
++	}
++	IOLockUnlock(gSurfaceLock);
++	obj->release();
++	if (slotIdx < 0) {
++		return kIOReturnNotFound;
++	}
++	args->scalarOutput[0] = portName;
++	args->scalarOutput[1] = baseVa + (uint64_t) slotIdx * sizeof(uint64_t);
++	args->scalarOutput[2] = traceId;
++	args->scalarOutput[3] = options;
++	args->scalarOutputCount = 4;
++	if (gSharedEventLookupCount <= 4) {
++		IOLog("MiniIOSurface: IOSurfaceSharedEvent lookup eid=%u slot=%d port=0x%x va=0x%llx trace=0x%llx opt=0x%x\n",
++		    eid, slotIdx, portName, (unsigned long long) args->scalarOutput[1],
++		    (unsigned long long) traceId, options);
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceRootUserClient::methodAddEventListener(IOExternalMethodArguments * args)
++{
++	IOReturn ret = kIOReturnNoResources;
++	IOLockLock(gSurfaceLock);
++	for (unsigned i = 0; i < kZizhanSeMaxListeners; i++) {
++		if (gSharedListeners[i].inUse && gSharedListeners[i].clientId == fClientId &&
++		    gSharedListeners[i].wakePort == args->asyncWakePort) {
++			for (unsigned k = 0; k < 3 && k < args->asyncReferenceCount; k++) {
++				gSharedListeners[i].asyncRef[k] = args->asyncReference[k];
++			}
++			ret = kIOReturnSuccess;
++			break;
++		}
++	}
++	if (ret != kIOReturnSuccess) {
++		for (unsigned i = 0; i < kZizhanSeMaxListeners; i++) {
++			if (!gSharedListeners[i].inUse) {
++				gSharedListeners[i].inUse = 1;
++				gSharedListeners[i].clientId = fClientId;
++				gSharedListeners[i].wakePort = args->asyncWakePort;
++				for (unsigned k = 0; k < 3 && k < args->asyncReferenceCount; k++) {
++					gSharedListeners[i].asyncRef[k] = args->asyncReference[k];
++				}
++				ret = kIOReturnSuccess;
++				break;
++			}
++		}
++	}
++	IOLockUnlock(gSurfaceLock);
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::methodRemoveEventListener(IOExternalMethodArguments * args)
++{
++	(void) args;
++	IOLockLock(gSurfaceLock);
++	cleanupSharedEventListenersLocked();
++	IOLockUnlock(gSurfaceLock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapWaitSharedEvent(void * p1, void * p2, void * p3, void *, void *, void *)
++{
++	OSObject * obj = NULL;
++	mach_port_name_t portName = (mach_port_name_t) (uintptr_t) p1;
++	uint64_t targetVal = (uint64_t) (uintptr_t) p2;
++	uint64_t timeoutMs = (uint64_t) (uintptr_t) p3;
++	if (copyObjectForPortNameInTask(fTask, portName, &obj) != kIOReturnSuccess) {
++		return kIOReturnBadArgument;
++	}
++	IOSurfaceSharedEventRight * right = OSDynamicCast(IOSurfaceSharedEventRight, obj);
++	if (right == NULL || right->eventId == 0) {
++		OSSafeReleaseNULL(obj);
++		return kIOReturnBadArgument;
++	}
++	uint32_t eid = right->eventId;
++	IOReturn ret = kIOReturnTimeout;
++	uint64_t waitMs = timeoutMs > 5000 ? 5000 : timeoutMs;
++	AbsoluteTime deadline = 0;
++	if (waitMs > 0) {
++		clock_interval_to_deadline((uint32_t) waitMs, kMillisecondScale, &deadline);
++	}
++	IOLockLock(gSurfaceLock);
++	for (;;) {
++		int idx = zizhanSeFindIndexLocked(eid);
++		if (idx < 0) {
++			ret = kIOReturnNotFound;
++			break;
++		}
++		struct zizhan_se_slot * slot = &gSharedEvents[idx];
++		if (slot->signaledValue >= targetVal) {
++			ret = kIOReturnSuccess;
++			break;
++		}
++		if (waitMs == 0) {
++			ret = kIOReturnTimeout;
++			break;
++		}
++		int wr = IOLockSleepDeadline(gSurfaceLock, &slot->signaledValue, deadline, THREAD_ABORTSAFE);
++		if (wr == THREAD_TIMED_OUT || wr == THREAD_INTERRUPTED) {
++			idx = zizhanSeFindIndexLocked(eid);
++			ret = (idx >= 0 && gSharedEvents[idx].signaledValue >= targetVal) ? kIOReturnSuccess : kIOReturnTimeout;
++			break;
++		}
++	}
++	IOLockUnlock(gSurfaceLock);
++	obj->release();
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapSignalSharedEvent(void * p1, void * p2, void *, void *, void *, void *)
++{
++	OSObject * obj = NULL;
++	mach_port_name_t portName = (mach_port_name_t) (uintptr_t) p1;
++	uint64_t newVal = (uint64_t) (uintptr_t) p2;
++	if (copyObjectForPortNameInTask(fTask, portName, &obj) != kIOReturnSuccess) {
++		return kIOReturnBadArgument;
++	}
++	IOSurfaceSharedEventRight * right = OSDynamicCast(IOSurfaceSharedEventRight, obj);
++	if (right == NULL || right->eventId == 0) {
++		OSSafeReleaseNULL(obj);
++		return kIOReturnBadArgument;
++	}
++	uint32_t eid = right->eventId;
++	IOReturn ret = kIOReturnNotFound;
++	IOLockLock(gSurfaceLock);
++	int idx = zizhanSeFindIndexLocked(eid);
++	if (idx >= 0) {
++		struct zizhan_se_slot * slot = &gSharedEvents[idx];
++		if (newVal < slot->signaledValue && !(slot->options & kZizhanSeOptRollback)) {
++			ret = kIOReturnBadArgument;
++		} else {
++			slot->signaledValue = newVal;
++			if (gSharedEventPageVa != NULL) {
++				__atomic_store_n(&gSharedEventPageVa[idx], newVal, __ATOMIC_RELEASE);
++			}
++			IOLockWakeup(gSurfaceLock, &slot->signaledValue, false);
++			ret = kIOReturnSuccess;
++		}
++	}
++	IOLockUnlock(gSurfaceLock);
++	obj->release();
++	return ret;
++}
++
++IOReturn
+ IOSurfaceRootUserClient::trapRelease(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+ {
+ 	struct minisurf_client_ref * ref;

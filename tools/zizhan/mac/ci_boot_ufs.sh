@@ -7,12 +7,16 @@ SRC=${ZIZHAN_SRC:-$HOME/zizhan}
 export PATH=$SRC/venv/bin:/opt/homebrew/bin:$PATH
 source $SRC/ci-env.sh
 export PONG_BOOT_TEMPLATE=$SRC/out/zizhan-uefi.img
-cd $SRC/UniXNU-zizhan
+cd "${PONG_REPO:-$SRC/UniXNU-zizhan}"
 NAME=${1:?name}; BLK=${2:?shngroot 4k block}; shift 2
 python3 scripts/zizhan_boot_guards.py check-name "$NAME"
 PROF=${PROFILE:-zizhan_ipados18_gpu}
 # The device default includes GPU + Wi-Fi. Reduced CI builds remain explicit.
-A=$(PROFILE=$PROF python3 -c "import json,os,pathlib;f=[p for p in pathlib.Path('out').rglob('PONG_FORMAT2_RESULT.json') if p.parent.name==os.environ['PROFILE']];assert len(f)==1,f;print(pathlib.Path(json.loads(f[0].read_text())['output'])/'kernel')")
+if [ -n "${ART_DIR:-}" ]; then
+  A="$ART_DIR"
+else
+  A=$(PROFILE=$PROF python3 -c "import json,os,pathlib;f=[p for p in pathlib.Path('out').rglob('PONG_FORMAT2_RESULT.json') if p.parent.name==os.environ['PROFILE']];assert len(f)==1,f;print(pathlib.Path(json.loads(f[0].read_text())['output'])/'kernel')")
+fi
 OUT=$SRC/out/$NAME; rm -rf "$OUT" "$OUT.chosen-bootargs.txt"
 # GPU/Wi-Fi startup follows the compiled kernel report. WIFI=0 is an explicit
 # radio-off diagnostic override. Touch, audio, BT, SLPI and ADSP follow the
@@ -105,6 +109,7 @@ for tok in (
     "vm_compression_limit=1048576",
     "ml-timeout-lock-panic-scale=40",
     "interrupt-masked-debug-mode=1",
+    "thid_should_crash=0",
 ):
     set_kv(args, tok)
 
@@ -144,9 +149,6 @@ if daily:
         for tok in (
             f"zizhan_cal_t={os.environ.get('ZIZHAN_CAL_T', '9269')}",
             f"zizhan_cal_b={os.environ.get('ZIZHAN_CAL_B', '8771')}",
-            "zizhan_audio_service=1",
-            "zizhan_audio_capture=1",
-            "zizhan_audio_prm=42",
         ):
             set_kv(args, tok)
         if attended:
@@ -154,6 +156,9 @@ if daily:
                 set_kv(args, tok)
         else:
             set_kv(args, "zizhan_pulse_dry=1")
+    elif os.environ.get("AUDIO", "1") == "0":
+        set_kv(args, "zizhan_audio_service=0")
+        set_kv(args, "zizhan_audio_prm=0")
     if os.environ.get("HAPTICS", "1") == "0":
         set_kv(args, "zizhan_haptics=0")
     else:
@@ -162,10 +167,10 @@ if daily:
             set_kv(args, "zizhan_user_present=1")
     if bt_ready:
         set_kv(args, "pong_inj=/pong/bt.dylib:BlueTool,bluetoothd")
-        set_kv(args, "zizhan_bt_probe=4")
-    if slpi_ready:
-        for tok in ("zizhan_slpi=4", "zizhan_sensors_all=1", "zizhan_als_autobright=1"):
-            set_kv(args, tok)
+    elif os.environ.get("BT", "1") == "0":
+        set_kv(args, "zizhan_bt_probe=0")
+    if not slpi_ready and os.environ.get("SLPI", "1") == "0":
+        set_kv(args, "zizhan_slpi=0")
 
 if mem_profile == "zizhan-tier2":
     set_kv(args, "zizhan_mem_tier=2")
@@ -183,6 +188,11 @@ if not attended and os.environ.get("ZIZHAN_ATTENDED_PACKAGE") != "1":
         validate_unattended_args(args, attended=False)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+else:
+    # OBS-04: PongBootReset.h defaults to 300 s when pong_autoreset is omitted;
+    # attended packages MUST explicitly write pong_autoreset=0 unless overridden.
+    if xnu_uint_arg(args, "pong_autoreset", None) is None:
+        set_kv(args, "pong_autoreset=0")
 
 # Keep DarwinBoot's <1024-byte command line for loader/early-XNU/kern.bootargs keys; move board zizhan_* and pong_inj
 # flags into /chosen zizhan-boot-args when XNU patch 0035 is present in the compiled kernel.
@@ -205,10 +215,10 @@ chosen_text = " ".join(moved)
 if len(chosen_text.encode("utf-8")) > 1020:
     raise SystemExit(f"/chosen zizhan-boot-args exceeds 1020-byte XNU/sysctl buffer ({len(chosen_text.encode('utf-8'))} bytes)")
 
-audio_svc = xnu_uint_arg(args + moved, "zizhan_audio_service", 0)
-audio_prm = xnu_uint_arg(args + moved, "zizhan_audio_prm", 0)
-bt_probe = xnu_uint_arg(args + moved, "zizhan_bt_probe", 0)
-slpi_mode = xnu_uint_arg(args + moved, "zizhan_slpi", 0)
+audio_svc = xnu_uint_arg(args + moved, "zizhan_audio_service", 1 if daily else 0)
+audio_prm = xnu_uint_arg(args + moved, "zizhan_audio_prm", 42 if daily else 0)
+bt_probe = xnu_uint_arg(args + moved, "zizhan_bt_probe", 4 if daily else 0)
+slpi_mode = xnu_uint_arg(args + moved, "zizhan_slpi", 4 if daily else 0)
 
 cmd = [
     sys.executable,

@@ -164,7 +164,27 @@ int main(void)
     __atomic_store_n(&race.done, 1u, __ATOMIC_RELEASE);
     assert(pthread_join(reader_tid, NULL) == 0);
 
-    puts("PASS zizhan-audio-wake-sync: split clock/IO out_seq, GetZeroTimeStamp-first safety, and atomic zero_origin/seed");
+    /* 6. DU-747: Multi-client idle-stop/sleep-wake session re-entry + invalid tpf<=0 safety */
+    for (uint32_t sess = 0u; sess < 16u; ++sess) {
+        ctrl.out_seq = 500u + sess * 2u;
+        ctrl.out_anchor_host = 2000000000ull + (uint64_t)sess * 5000000ull;
+        zizhan_audio_publish_written(&ctrl, 0ull);
+        uint64_t s_now = ctrl.out_anchor_host + 480ull * 400ull;
+        zizhan_audio_hal_sync_start(&ctrl, &st, s_now, tpf);
+        assert(st.clock_out_seq == ctrl.out_seq && st.io_out_seq == ctrl.out_seq);
+        assert(st.zero_origin == 480ull);
+        uint64_t tc = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 480ull, 480u, s_now, tpf);
+        assert(tc == 480ull);
+        zizhan_audio_publish_written(&ctrl, tc + 480ull);
+    }
+    /* Guard: tpf <= 0.0 must never divide-by-zero or produce UB float->u64 conversion */
+    uint64_t bad_s = 0ull, bad_h = 0ull, bad_seed = 0ull;
+    zizhan_audio_hal_get_zero_timestamp(&ctrl, &st, ctrl.out_anchor_host + 1000ull, 0.0, &bad_s, &bad_h, &bad_seed);
+    assert(bad_seed >= 1ull);
+    uint64_t t_bad = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 960ull, 480u, ctrl.out_anchor_host + 1000ull, -1.0);
+    assert(t_bad >= 960ull);
+
+    puts("PASS zizhan-audio-wake-sync: split clock/IO out_seq, GetZeroTimeStamp-first safety, multi-session re-entry, and atomic zero_origin/seed");
     return 0;
 }
 """

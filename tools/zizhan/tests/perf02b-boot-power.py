@@ -438,7 +438,7 @@ def main() -> None:
             "int main(void) {\n"
             "    ZizhanVrrState st;\n"
             "    zizhan_vrr_init(&st, ZIZHAN_VRR_DEFAULT_ENABLED, 120U, 0ULL, 0U);\n"
-            "    return (int)st.enabled + (int)zizhan_bt_ibs_backoff_ms(1, 1, 0, 0, 0, 1)\n"
+            "    return (int)(st.enabled != 0U) + (int)zizhan_bt_ibs_backoff_ms(1, 1, 0, 0, 0, 1)\n"
             "           + (int)(zizhan_cpu_policy_wait_ms(0, 1) != 32U);\n"
             "}\n",
             encoding="utf-8",

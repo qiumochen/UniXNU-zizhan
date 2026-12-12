@@ -92,6 +92,9 @@ static NSDictionary *read_state(NSString *key)
 
 static NSString *state_key(NSString *setup)
 {
+    if (!setup || ![setup hasPrefix:@"Setup:"]) {
+        return nil;
+    }
     return [@"State:" stringByAppendingString:[setup substringFromIndex:6]];
 }
 
@@ -327,7 +330,10 @@ static void test_https(void)
             attempt, copy_value != NULL, [ipv4[@"PrimaryInterface"] isEqual:@"en0"], ipv4[@"Router"] != nil,
             [dns[@"ServerAddresses"] count] != 0);
     NSArray *patterns = @[@"^State:/Network/Service/[^/]+/IPv4$"];
-    NSDictionary *states = copy_multiple ? CFBridgingRelease(copy_multiple(setup_session, NULL, (__bridge CFArrayRef)patterns)) : nil;
+    CFTypeRef diag_store = setup_session ?: repair_session;
+    NSDictionary *states = (copy_multiple && diag_store)
+        ? CFBridgingRelease(copy_multiple(diag_store, NULL, (__bridge CFArrayRef)patterns))
+        : nil;
     unsigned en0_states = 0, en0_routers = 0;
     for (NSDictionary *state in states.allValues)
         if ([state[@"InterfaceName"] isEqual:@"en0"]) {
@@ -432,7 +438,7 @@ static void tick(void)
             retired_repair_interface = repair_interface_key;
         }
         clear_repair("link ended");
-        if (setup_session) { CFRelease(setup_session); setup_session = NULL; }
+        if (setup_session) { CFRelease(setup_session); setup_session = NULL; setup_ipv4_key = nil; }
         retry_ticks = 0; reported = false; system_setup = false;
     }
     if (!up && phase == 3 && !cleanup_seen) {
@@ -447,7 +453,7 @@ static void tick(void)
         configure_en0();
     } else if (up && !ipv4 && setup_session && ++retry_ticks >= 25) {
         clear_repair("IPv4 lost");
-        if (setup_session) { CFRelease(setup_session); setup_session = NULL; }
+        if (setup_session) { CFRelease(setup_session); setup_session = NULL; setup_ipv4_key = nil; }
         fprintf(stderr, "Pong WiFi18: configured DHCP timed out; releasing session\n");
     } else if (up && !ipv4 && !service && !setup_session && !system_setup && retry_ticks >= 10 && retry_ticks % 5 == 0) {
         // IPConfiguration owns the DHCP exchange and publishes its actual lease.
@@ -467,9 +473,11 @@ static void tick(void)
             NSString *key = service && notification_key ? (__bridge NSString *)notification_key(service) :
                 setup_session ? state_key(setup_ipv4_key) : nil;
             if (!lease) lease = read_state(key);
+            id nested_ipv4 = lease[@"IPv4"];
+            id nested_router = [nested_ipv4 isKindOfClass:NSDictionary.class] ? nested_ipv4[@"Router"] : nil;
             fprintf(stderr, "Pong WiFi18: IPv4 %s; service-state=%d router=%d\n",
                     lease ? "DHCP lease observed" : "already configured by system", lease != nil,
-                    (lease[@"Router"] ?: lease[@"IPv4"][@"Router"]) != nil);
+                    (lease[@"Router"] ?: nested_router) != nil);
             reported = true;
             if (test_mode && !probe_attempts) next_probe = test_ticks + 4;
         }

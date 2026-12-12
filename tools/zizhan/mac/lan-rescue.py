@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host client for the Android-side zizhan LAN rescue daemon (:8090 HTTP + :5555 ADB).
+
+Allows unattended runs to inspect Android status, soft-reset the dwc3 USB gadget without
+rebooting, or reboot Android / enter fastboot over LAN when Mac Studio's USB hub drops
+enumeration. Reads the Bearer token from $ZIZHAN_SRC/work/.zizhan-dbg-token and discovers
+the phone's LAN IP dynamically via the local ARP table (no hardcoded LAN IPs or tokens).
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+DEFAULT_PORT = 8090
+
+
+def default_token_file() -> Path:
+    src = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+    return src / "work" / ".zizhan-dbg-token"
+
+
+def load_token(token_file: Path) -> str:
+    if not token_file.is_file():
+        return ""
+    return token_file.read_text(encoding="utf-8", errors="ignore").strip()
+
+
+def cache_ip_file() -> Path:
+    src = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+    return src / "work" / ".zizhan-lan-rescue-ip"
+
+
+def arp_lan_candidates() -> list[str]:
+    ips: list[str] = []
+    seen: set[str] = set()
+    cf = cache_ip_file()
+    if cf.is_file():
+        cached = cf.read_text(encoding="utf-8", errors="ignore").strip()
+        if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", cached):
+            seen.add(cached)
+            ips.append(cached)
+    out = ""
+    for arp_bin in ("/usr/sbin/arp", "arp"):
+        try:
+            out = subprocess.check_output([arp_bin, "-an"], text=True, timeout=5)
+            break
+        except (OSError, subprocess.SubprocessError):
+            continue
+    for line in out.splitlines():
+        if "(incomplete)" in line:
+            continue
+        m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)", line)
+        if not m:
+            continue
+        ip = m.group(1)
+        if ip.endswith(".255") or ip.endswith(".0") or ip.startswith(("224.", "239.", "169.254.")):
+            continue
+        if ip not in seen:
+            seen.add(ip)
+            ips.append(ip)
+    return ips
+
+
+def http_call(host: str, port: int, token: str, method: str, path: str, timeout: float = 2.5) -> tuple[int, dict]:
+    url = f"http://{host}:{port}{path}"
+    headers = {"Connection": "close"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        return int(exc.code), json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
+    except (OSError, ValueError) as exc:
+        return 0, {"ok": False, "error": str(exc)}
+
+
+def local_rfc1918_prefixes() -> list[str]:
+    """Return local physical-interface /24 RFC1918 prefixes (skipping TUN/loopback/link-local)."""
+    prefixes: list[str] = []
+    seen: set[str] = set()
+    override = os.environ.get("ZIZHAN_LAN_SUBNET_PREFIXES", "").strip()
+    if override:
+        for tok in override.split(","):
+            tok = tok.strip().rstrip(".")
+            if re.fullmatch(r"\d+\.\d+\.\d+", tok) and tok not in seen:
+                seen.add(tok)
+                prefixes.append(tok)
+        return prefixes
+    out = ""
+    for cmd in (["/sbin/ifconfig"], ["ifconfig"], ["ip", "-4", "addr"]):
+        try:
+            out = subprocess.check_output(cmd, text=True, timeout=4, stderr=subprocess.DEVNULL)
+            break
+        except (OSError, subprocess.SubprocessError):
+            continue
+    cur_iface = ""
+    for line in out.splitlines():
+        if line and not line[0].isspace():
+            cur_iface = line.split(":", 1)[0].strip()
+        if cur_iface.startswith(("lo", "utun", "awdl", "llw", "bridge", "anpi", "gif", "stf", "docker")):
+            continue
+        m = re.search(r"\binet\s+(\d+\.\d+\.\d+)\.(\d+)\b", line)
+        if not m:
+            continue
+        pref = m.group(1)
+        first = int(pref.split(".")[0])
+        second = int(pref.split(".")[1])
+        is_rfc1918 = (
+            first == 10
+            or (first == 172 and 16 <= second <= 31)
+            or (first == 192 and second == 168)
+        )
+        if is_rfc1918 and pref not in seen:
+            seen.add(pref)
+            prefixes.append(pref)
+    return prefixes
+
+
+def tcp_port_open_batch(ips: list[str], port: int, timeout: float = 0.45) -> list[str]:
+    """Lightweight non-blocking TCP pre-filter on :port to keep subnet fallback <1s."""
+    open_ips: list[str] = []
+    batch_size = 64
+    for start in range(0, len(ips), batch_size):
+        chunk = ips[start : start + batch_size]
+        socks: dict[socket.socket, str] = {}
+        try:
+            for ip in chunk:
+                try:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.setblocking(False)
+                    err = s.connect_ex((ip, port))
+                    if err == 0:
+                        open_ips.append(ip)
+                        s.close()
+                    elif err in (36, 115, 10035):  # EINPROGRESS / WSAEWOULDBLOCK
+                        socks[s] = ip
+                    else:
+                        s.close()
+                except OSError:
+                    continue
+            deadline = time.monotonic() + timeout
+            while socks and time.monotonic() < deadline:
+                rem = max(0.01, deadline - time.monotonic())
+                _, writable, _ = select.select([], list(socks.keys()), [], rem)
+                if not writable:
+                    break
+                for s in writable:
+                    ip = socks.pop(s)
+                    try:
+                        so_err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if so_err == 0:
+                            open_ips.append(ip)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+        finally:
+            for s in list(socks.keys()):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    return open_ips
+
+
+def discover_host(port: int, token: str, explicit_host: str = "") -> tuple[str, dict] | None:
+    if explicit_host:
+        code, body = http_call(explicit_host, port, token, "GET", "/status", timeout=2.5)
+        if code == 200 and body.get("ok") and body.get("device") == "zizhan":
+            return explicit_host, body
+        return None
+
+    def probe(ip: str) -> tuple[str, dict] | None:
+        code, body = http_call(ip, port, token, "GET", "/status", timeout=1.5)
+        if code == 200 and body.get("ok") and body.get("device") == "zizhan":
+            return ip, body
+        return None
+
+    def save_and_return(res: tuple[str, dict]) -> tuple[str, dict]:
+        try:
+            cf = cache_ip_file()
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            cf.write_text(res[0] + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        return res
+
+    candidates = arp_lan_candidates()
+    if candidates:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for res in pool.map(probe, candidates):
+                if res is not None:
+                    return save_and_return(res)
+
+    # Fallback: lightweight local-subnet :port pre-filter + HTTP verify when ARP table is cold.
+    if os.environ.get("ZIZHAN_LAN_SUBNET_SCAN", "1") == "0":
+        return None
+    exclude = set(candidates)
+    subnet_ips: list[str] = []
+    override_hosts = os.environ.get("ZIZHAN_LAN_FALLBACK_HOSTS", "").strip()
+    if override_hosts:
+        for ip in override_hosts.split(","):
+            ip = ip.strip()
+            if ip and ip not in exclude:
+                subnet_ips.append(ip)
+    else:
+        for pref in local_rfc1918_prefixes()[:2]:
+            for host_oct in range(1, 255):
+                ip = f"{pref}.{host_oct}"
+                if ip not in exclude:
+                    subnet_ips.append(ip)
+    if not subnet_ips:
+        return None
+    live_port_ips = tcp_port_open_batch(subnet_ips, port, timeout=0.45)
+    if not live_port_ips:
+        return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for res in pool.map(probe, live_port_ips):
+            if res is not None:
+                return save_and_return(res)
+    return None
+
+
+def usb_device_visible() -> bool:
+    for cmd in (["adb", "devices"], ["fastboot", "devices"]):
+        try:
+            out = subprocess.check_output(cmd, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] in ("device", "fastboot") and ":" not in parts[0]:
+                return True
+    return False
+
+
+HOST_PROTECTED_ANCHORS: tuple[tuple[str, str], ...] = (
+    ("UniXNU-zizhan", "dir"),
+    ("uefi-zizhan", "dir"),
+    ("out/video-8", "dir"),
+    ("work/m3-standalone-1129", "dir"),
+    ("work/m3-hardened-build-1201", "dir"),
+    ("backup", "dir"),
+    ("work/CURRENT_HANDOFF.md", "file"),
+    ("work/userland-22H374/prepared", "dir"),
+)
+
+
+HANDOFF_PATH_RE = re.compile(r"`(?:\$ZIZHAN_SRC/)?((?:out|work)/[A-Za-z0-9._/-]+\.(?:img|cdr|dylib|ipa|macho|pong))`")
+HANDOFF_SHA_RE = re.compile(r"\b([0-9a-f]{12,64})\b")
+
+
+def verify_handoff_hashes(src_root: Path) -> dict:
+    """DU-202: Cross-check declared local artifact SHA-256 prefixes in work/CURRENT_HANDOFF.md."""
+    handoff = src_root / "work/CURRENT_HANDOFF.md"
+    if not handoff.is_file():
+        return {"ok": False, "checked": 0, "mismatches": [{"path": "work/CURRENT_HANDOFF.md", "error": "missing"}]}
+    checked = 0
+    mismatches: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for line in handoff.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if "sha" not in line.lower() and "hash" not in line.lower() and "…" not in line and "..." not in line:
+            # Still inspect lines carrying explicit `path` + 64-hex SHA-256
+            if not re.search(r"\b[0-9a-f]{64}\b", line):
+                continue
+        paths = HANDOFF_PATH_RE.findall(line)
+        shas = [h for h in HANDOFF_SHA_RE.findall(line) if not h.isdigit()]
+        if len(paths) != 1 or not shas:
+            continue
+        rel_p = paths[0]
+        if ".." in Path(rel_p).parts:
+            continue
+        fp = src_root / rel_p
+        if not fp.is_file():
+            continue
+        expected_prefix = shas[0]
+        pair = (rel_p, expected_prefix)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        h = hashlib.sha256()
+        with fp.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        actual = h.hexdigest()
+        checked += 1
+        if not actual.startswith(expected_prefix):
+            mismatches.append({"path": rel_p, "expected_prefix": expected_prefix, "actual": actual[:16]})
+    return {"ok": len(mismatches) == 0, "checked": checked, "mismatches": mismatches}
+
+
+def offline_diagnose(src_root: Path) -> dict:
+    """DU-198: Pure-offline host + rollback + front USB-C diagnostic summary (zero fastboot/USB calls)."""
+    audit = audit_rollback(src_root, check_device=False)
+    return {
+        "schema": "zizhan-lan-rescue-diagnose-v1",
+        "ok": audit["ok"],
+        "host_anchors": audit["host_anchors"],
+        "handoff_consistency": audit["handoff_consistency"],
+        "usb_fastboot_recovery_steps": [
+            "若 usb-attach.py 报 NO_FASTBOOT 且 kPortStatConnectCount=0，立即停止重试 fastboot/uhubctl。",
+            "先通过 lan-rescue.py status 确认手机在干净 Android 下电量与温度正常。",
+            "物理拔下前面板 USB-C 线缆静置 3-5 秒后再插回前面板 USB-C 端口，并执行 usbkick.sh remember。",
+        ],
+    }
+
+
+def audit_rollback(
+    src_root: Path,
+    *,
+    check_device: bool = False,
+    port: int = DEFAULT_PORT,
+    token: str = "",
+    explicit_host: str = "",
+) -> dict:
+    """Verify host sealed/rollback anchors and optional Android dual-root + LAN rescue health."""
+    host_checks: list[dict] = []
+    ok = True
+    for rel, kind in HOST_PROTECTED_ANCHORS:
+        p = src_root / rel
+        if kind == "dir":
+            present = p.is_dir() and any(p.iterdir())
+        else:
+            present = p.is_file() and p.stat().st_size > 0
+        host_checks.append({"path": rel, "kind": kind, "ok": present})
+        if not present:
+            ok = False
+
+    handoff_check = verify_handoff_hashes(src_root)
+    if not handoff_check["ok"]:
+        ok = False
+
+    report: dict = {"ok": ok, "host_anchors": host_checks, "handoff_consistency": handoff_check}
+    if not check_device:
+        return report
+
+    device_report: dict = {"adb_ok": False, "lan_rescue_ok": False, "roots": {}, "scripts": {}}
+    try:
+        out = subprocess.check_output(
+            [
+                "adb",
+                "shell",
+                "su -c 'stat -c \"%n %s\" /data/hackios/root.img /data/hackios/root-64g.img "
+                "/data/adb/service.d/99-zizhan-lan-rescue.sh /data/adb/zizhan-lan-rescue-handler.sh 2>/dev/null || true'",
+            ],
+            text=True,
+            timeout=10,
+        )
+        device_report["adb_ok"] = True
+        sizes: dict[str, int] = {}
+        for line in out.splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[1].isdigit():
+                sizes[parts[0]] = int(parts[1])
+        root_19 = sizes.get("/data/hackios/root.img", 0)
+        root_64 = sizes.get("/data/hackios/root-64g.img", 0)
+        device_report["roots"] = {
+            "root.img": {"bytes": root_19, "ok": root_19 >= 18 * 1024**3},
+            "root-64g.img": {"bytes": root_64, "ok": root_64 >= 59 * 1024**3},
+        }
+        s1 = sizes.get("/data/adb/service.d/99-zizhan-lan-rescue.sh", 0)
+        s2 = sizes.get("/data/adb/zizhan-lan-rescue-handler.sh", 0)
+        device_report["scripts"] = {
+            "99-zizhan-lan-rescue.sh": {"bytes": s1, "ok": s1 > 0},
+            "zizhan-lan-rescue-handler.sh": {"bytes": s2, "ok": s2 > 0},
+        }
+        if not (
+            device_report["roots"]["root.img"]["ok"]
+            and device_report["roots"]["root-64g.img"]["ok"]
+            and device_report["scripts"]["99-zizhan-lan-rescue.sh"]["ok"]
+            and device_report["scripts"]["zizhan-lan-rescue-handler.sh"]["ok"]
+        ):
+            ok = False
+    except (OSError, subprocess.SubprocessError) as exc:
+        device_report["adb_error"] = str(exc)
+        ok = False
+
+    if token:
+        found = discover_host(port, token, explicit_host)
+        if found is not None:
+            device_report["lan_rescue_ok"] = True
+            device_report["lan_status"] = found[1]
+        else:
+            ok = False
+
+    report["device"] = device_report
+    report["ok"] = ok
+    return report
+
+
+def probe_wired_adb_devices(adb_bin: str | None = None, timeout: float = 4.0) -> list[str] | None:
+    """DU-538: Return connected wired USB ADB serials (excluding TCP host:port and emulators),
+    or None if adb is unavailable/timed out."""
+    import shutil
+
+    exe = adb_bin or os.environ.get("ADB_BIN") or shutil.which("adb")
+    if not exe:
+        return None
+    try:
+        res = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    serials: list[str] = []
+    for line in res.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            ser = parts[0]
+            if ":" in ser or ser.startswith("emulator-"):
+                continue
+            serials.append(ser)
+    return serials
+
+
+def assess_usb_cooldown(
+    src_root: Path,
+    now_ts: float | None = None,
+    min_cooldown_s: float = 1800.0,
+    android_uptime_s: float | None = None,
+    wired_adb_present: bool | None = None,
+    min_android_uptime_s: float = 2400.0,
+) -> dict[str, Any]:
+    """DU-364/DU-365/DU-431/DU-538/DU-551: Read-only 3-factor USB fastboot cooldown advisor.
+    Controlled 8-run forensics (5/5 PASS vs 0/3 FAIL) established 3 necessary conditions for
+    zero-replug fastboot: (1) same_boot_heavy_adb=False, (2) wired_adb_present=True, and
+    (3) >=40m (2400s) quiet residence in the current clean Android boot (n8epji3i failed at
+    uptime_s=474s despite wired ADB + clean boot)."""
+    now = time.time() if now_ts is None else float(now_ts)
+    last_adb_path = None
+    last_adb_age_s: float | None = None
+    last_adb_mtime: float | None = None
+    u_dir = src_root / "work" / "userland-22H374"
+    if u_dir.is_dir():
+        cands = list(u_dir.glob("*.preflight.json"))
+        if cands:
+            newest = max(cands, key=lambda p: p.stat().st_mtime)
+            last_adb_path = newest.name
+            last_adb_mtime = newest.stat().st_mtime
+            last_adb_age_s = max(0.0, round(now - last_adb_mtime, 1))
+
+    last_usb_status = None
+    last_usb_reason = None
+    last_usb_age_s: float | None = None
+    last_usb_mtime: float | None = None
+    logs_dir = src_root / "logs"
+    if logs_dir.is_dir():
+        u_logs = sorted(logs_dir.glob("usb-attach-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for cand_u in u_logs:
+            try:
+                if cand_u.stat().st_size == 0:
+                    continue
+                ud = json.loads(cand_u.read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(ud, dict) or not ud.get("status"):
+                    continue
+                last_usb_mtime = cand_u.stat().st_mtime
+                last_usb_age_s = max(0.0, round(now - last_usb_mtime, 1))
+                last_usb_status = ud.get("status")
+                last_usb_reason = ud.get("reason")
+                break
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    last_clean_reboot_mtime: float | None = None
+    reboot_marker = src_root / "work" / ".zizhan-last-android-reboot"
+    if reboot_marker.is_file():
+        try:
+            last_clean_reboot_mtime = reboot_marker.stat().st_mtime
+        except OSError:
+            pass
+
+    same_boot_heavy_adb = False
+    if last_adb_mtime is not None:
+        if android_uptime_s is not None and android_uptime_s > 0:
+            android_boot_epoch = now - float(android_uptime_s)
+            if last_adb_mtime >= android_boot_epoch:
+                same_boot_heavy_adb = True
+        else:
+            latest_cycle_boundary = max(
+                t for t in (last_usb_mtime, last_clean_reboot_mtime) if t is not None
+            ) if (last_usb_mtime is not None or last_clean_reboot_mtime is not None) else None
+            if latest_cycle_boundary is not None and (last_adb_mtime - latest_cycle_boundary) > 1.0:
+                same_boot_heavy_adb = True
+
+    wait_s = 0.0
+    reasons: list[str] = []
+    if last_adb_age_s is not None and last_adb_age_s < min_cooldown_s:
+        rem = round(min_cooldown_s - last_adb_age_s, 1)
+        wait_s = max(wait_s, rem)
+        reasons.append(f"recent_heavy_adb_os_trial({last_adb_age_s}s<{int(min_cooldown_s)}s)")
+    if last_usb_status == "FAIL" and last_usb_reason == "NO_FASTBOOT" and last_usb_age_s is not None:
+        # DU-551: ~20m ABL auto-return + 40m quiet Android residence = 3600s total window.
+        abl_window_s = 3600.0
+        if last_usb_age_s < abl_window_s:
+            rem = round(abl_window_s - last_usb_age_s, 1)
+            wait_s = max(wait_s, rem)
+            reasons.append(f"recent_no_fastboot_abl_return({last_usb_age_s}s<{int(abl_window_s)}s)")
+    if android_uptime_s is not None and android_uptime_s >= 0 and android_uptime_s < min_android_uptime_s:
+        rem = round(min_android_uptime_s - float(android_uptime_s), 1)
+        wait_s = max(wait_s, rem)
+        reasons.append(f"short_android_uptime({int(android_uptime_s)}s<{int(min_android_uptime_s)}s)")
+    if same_boot_heavy_adb:
+        reasons.append("heavy_adb_in_same_android_boot(reboot_android_then_cooldown)")
+    if wired_adb_present is False:
+        reasons.append("wired_usb_adb_absent(do_not_blindly_reboot_bootloader)")
+
+    safe = (wait_s <= 0.0) and (not same_boot_heavy_adb) and (wired_adb_present is not False)
+    if wired_adb_present is False:
+        action = "check_wired_usb_or_replug"
+    elif same_boot_heavy_adb:
+        action = "reboot_android_and_cooldown"
+    elif wait_s > 0.0:
+        action = "wait"
+    else:
+        action = "ready"
+    return {
+        "safe_for_fastboot_without_replug": safe,
+        "recommended_wait_s": wait_s,
+        "recommended_action": action,
+        "same_boot_heavy_adb": same_boot_heavy_adb,
+        "wired_adb_present": wired_adb_present,
+        "min_heavy_adb_cooldown_s": min_cooldown_s,
+        "last_heavy_adb_file": last_adb_path,
+        "last_heavy_adb_age_s": last_adb_age_s,
+        "last_usb_attach_status": last_usb_status,
+        "last_usb_attach_reason": last_usb_reason,
+        "last_usb_attach_age_s": last_usb_age_s,
+        "reasons": reasons,
+    }
+
+
+def preflight_host(
+    src_root: Path,
+    min_free_gib: float = 10.0,
+    android_uptime_s: float | None = None,
+    check_wired_adb: bool = False,
+    auto_uptime: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """DU-287/DU-364/DU-431/DU-538/DU-641: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, USB cooldown)."""
+    import shutil
+
+    diag = offline_diagnose(src_root)
+    disk_target = src_root if src_root.exists() else Path.home()
+    du = shutil.disk_usage(disk_target)
+    free_gib = round(du.free / (1024**3), 2)
+    disk_ok = free_gib >= min_free_gib
+    tools_found = {
+        "python3": bool(shutil.which("python3")),
+        "adb": bool(shutil.which("adb")),
+        "fastboot": bool(shutil.which("fastboot")),
+    }
+    wired_serials: list[str] | None = None
+    wired_present: bool | None = None
+    if check_wired_adb:
+        wired_serials = probe_wired_adb_devices()
+        if wired_serials is not None:
+            wired_present = len(wired_serials) > 0
+    out: dict[str, Any] = {
+        "schema": "zizhan-host-preflight-v1",
+        "ok": bool(diag["ok"] and disk_ok and tools_found["python3"]),
+        "free_disk_gib": free_gib,
+        "min_free_gib": min_free_gib,
+        "disk_ok": disk_ok,
+        "tools": tools_found,
+        "wired_adb": {"checked": check_wired_adb, "present": wired_present, "count": len(wired_serials) if wired_serials is not None else None},
+        "host_anchors": diag["host_anchors"],
+        "handoff_consistency": diag["handoff_consistency"],
+        "usb_cooldown": assess_usb_cooldown(
+            src_root, android_uptime_s=android_uptime_s, wired_adb_present=wired_present
+        ),
+    }
+    if auto_uptime is not None:
+        out["auto_uptime"] = auto_uptime
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "action",
+        choices=("status", "usb-reset", "adb-tcp", "reboot", "reboot-bootloader", "recover-usb", "audit-rollback", "diagnose", "preflight-host"),
+    )
+    ap.add_argument("--host", default="", help="Explicit phone LAN IP (default: auto-discover via ARP)")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--token-file", type=Path, default=default_token_file())
+    ap.add_argument("--check-device", action="store_true", help="Also verify Android dual roots + LAN rescue daemon")
+    ap.add_argument("--android-uptime", type=float, default=None, help="Optional Android uptime_s for same-boot heavy-ADB detection")
+    ap.add_argument("--auto-uptime", action="store_true", help="With preflight-host, query LAN rescue /status when --android-uptime is omitted (DU-641)")
+    ap.add_argument("--check-wired-adb", action="store_true", help="With preflight-host, probe local wired USB ADB devices (DU-538)")
+    args = ap.parse_args()
+
+    if args.action == "preflight-host":
+        src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+        uptime_s = args.android_uptime
+        auto_meta: dict[str, Any] | None = None
+        if args.auto_uptime:
+            auto_meta = {"requested": True, "resolved": False, "uptime_s": uptime_s}
+            if uptime_s is None:
+                tok = load_token(args.token_file)
+                if tok:
+                    try:
+                        found = discover_host(args.port, tok, args.host)
+                    except Exception:
+                        found = None
+                    if found:
+                        st = found[1]
+                        raw_up = st.get("uptime_s")
+                        if raw_up is None and isinstance(st.get("status"), dict):
+                            raw_up = st["status"].get("uptime_s")
+                        if isinstance(raw_up, (int, float)) and not isinstance(raw_up, bool):
+                            uptime_s = float(raw_up)
+                            auto_meta["resolved"] = True
+                            auto_meta["uptime_s"] = uptime_s
+            else:
+                auto_meta["resolved"] = True
+        rep = preflight_host(
+            src_root,
+            android_uptime_s=uptime_s,
+            check_wired_adb=args.check_wired_adb,
+            auto_uptime=auto_meta,
+        )
+        print(json.dumps(rep, ensure_ascii=False))
+        return 0 if rep["ok"] else 1
+
+    if args.action == "diagnose":
+        src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+        rep = offline_diagnose(src_root)
+        print(json.dumps(rep, ensure_ascii=False))
+        return 0 if rep["ok"] else 1
+
+    if args.action == "audit-rollback":
+        src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+        tok = load_token(args.token_file) if args.check_device else ""
+        rep = audit_rollback(
+            src_root,
+            check_device=args.check_device,
+            port=args.port,
+            token=tok,
+            explicit_host=args.host,
+        )
+        print(json.dumps(rep, ensure_ascii=False))
+        return 0 if rep["ok"] else 1
+
+    token = load_token(args.token_file)
+    if not token:
+        print(f"ERROR: missing rescue token at {args.token_file}", file=sys.stderr)
+        return 2
+
+    found = discover_host(args.port, token, args.host)
+    if not found:
+        print("LAN_RESCUE: phone Android rescue daemon not reachable on LAN", file=sys.stderr)
+        return 1
+    host, status = found
+
+    if args.action == "status":
+        print(json.dumps({"host": host, "status": status}, ensure_ascii=False))
+        return 0
+
+    if args.action in ("usb-reset", "adb-tcp", "reboot", "reboot-bootloader"):
+        code, body = http_call(host, args.port, token, "POST", f"/{args.action}", timeout=5.0)
+        if args.action == "reboot" and code == 200 and body.get("ok"):
+            try:
+                src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+                m = src_root / "work" / ".zizhan-last-android-reboot"
+                m.parent.mkdir(parents=True, exist_ok=True)
+                m.write_text(f"{int(time.time())}\n", encoding="utf-8")
+            except OSError:
+                pass
+        print(json.dumps({"host": host, "http": code, "response": body}, ensure_ascii=False))
+        return 0 if code == 200 and body.get("ok") else 1
+
+    # recover-usb: 1) soft-reset Android dwc3 USB gadget; 2) if still absent, reboot Android cleanly
+    if usb_device_visible():
+        print(json.dumps({"ok": True, "step": "already_visible"}))
+        return 0
+    code, body = http_call(host, args.port, token, "POST", "/usb-reset", timeout=5.0)
+    print(f"LAN_RESCUE: /usb-reset http={code} resp={body}", flush=True)
+    for _ in range(12):
+        time.sleep(1.0)
+        if usb_device_visible():
+            print("LAN_RESCUE: USB recovered via soft dwc3 gadget reset", flush=True)
+            return 0
+    code, body = http_call(host, args.port, token, "POST", "/reboot", timeout=5.0)
+    print(f"LAN_RESCUE: /reboot http={code} resp={body}; waiting up to 75s for USB", flush=True)
+    for _ in range(75):
+        time.sleep(1.0)
+        if usb_device_visible():
+            print("LAN_RESCUE: USB recovered via LAN Android reboot", flush=True)
+            return 0
+    print("LAN_RESCUE: USB still absent after soft reset + reboot", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

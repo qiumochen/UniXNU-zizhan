@@ -27,10 +27,14 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include "zizhan-cam-proto.h"
+#include "zizhan-cam-metal-isp.h"
+#include "zizhan-cam-metal-isp-lib.h"
 
 #if !__has_feature(objc_arc)
 OBJC_EXPORT id objc_loadWeakRetained(id *location);
 OBJC_EXPORT void objc_destroyWeak(id *location);
+OBJC_EXPORT void *objc_autoreleasePoolPush(void);
+OBJC_EXPORT void objc_autoreleasePoolPop(void *pool);
 #endif
 
 /* Lazy dynamic bindings for ImageIO / CoreVideo / CoreMedia so system daemons loading
@@ -482,6 +486,33 @@ static id zcam_box_cgrect(CGRect r) {
         dataCls, sel_registerName("dataWithBytes:length:"), &r, (unsigned long)sizeof(CGRect));
 }
 
+static inline CGRect zcam_sanitize_rect(CGRect r) {
+    /* DU-477: Guard both normalized [0,1] and transformed layer-point CGRects against
+     * NaN / negative extents without clobbering pixel-space preview-layer coordinates. */
+    double x = (r.origin.x == r.origin.x) ? r.origin.x : 0.0;
+    double y = (r.origin.y == r.origin.y) ? r.origin.y : 0.0;
+    double w = (r.size.width == r.size.width && r.size.width >= 0.0) ? r.size.width : 0.0;
+    double h = (r.size.height == r.size.height && r.size.height >= 0.0) ? r.size.height : 0.0;
+    return CGRectMake(x, y, w, h);
+}
+
+static inline CGRect zcam_clamp_norm_rect(CGRect r) {
+    /* DU-477: Clamp QR/metadata normalized bounding box strictly into [0, 1] x [0, 1]
+     * and reject NaN/Inf/degenerate extents under 4-way rotation or front-camera mirror. */
+    CGRect s = zcam_sanitize_rect(r);
+    double x = s.origin.x;
+    double y = s.origin.y;
+    double w = s.size.width;
+    double h = s.size.height;
+    if (x < 0.0) { x = 0.0; }
+    if (x > 1.0) { x = 1.0; }
+    if (y < 0.0) { y = 0.0; }
+    if (y > 1.0) { y = 1.0; }
+    if (x + w > 1.0) { w = 1.0 - x; }
+    if (y + h > 1.0) { h = 1.0 - y; }
+    return CGRectMake(x, y, w, h);
+}
+
 static CGRect zcam_qr_bounds(id self, SEL _cmd) {
     (void)_cmd;
     id val = objc_getAssociatedObject(self, &kKeyQrBounds);
@@ -495,12 +526,12 @@ static CGRect zcam_qr_bounds(id self, SEL _cmd) {
             if (p) {
                 CGRect r;
                 memcpy(&r, p, sizeof(CGRect));
-                return r;
+                return zcam_sanitize_rect(r);
             }
         }
         SEL sRectVal = sel_registerName("CGRectValue");
         if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(val, sel_registerName("respondsToSelector:"), sRectVal)) {
-            return ((CGRect(*)(id, SEL))objc_msgSend)(val, sRectVal);
+            return zcam_sanitize_rect(((CGRect(*)(id, SEL))objc_msgSend)(val, sRectVal));
         }
     }
     return CGRectMake(0.65, 0.60, 0.30, 0.35);
@@ -749,6 +780,314 @@ static CGImageRef zcam_make_cgimage_from_bgra(const uint8_t *bgra, uint16_t w, u
     return img;
 }
 
+/* Track A2 / DU-12: Runtime Metal Compute SoftISP (Adreno 730 Turnip Metal via dlopen,
+ * zero extra LC_LOAD_DYLIB) with automatic seamless CPU SoftISP v2 fallback. */
+typedef struct { unsigned long width, height, depth; } ZCamMTLSize;
+typedef struct { unsigned long x, y, z; } ZCamMTLOrigin;
+typedef struct { ZCamMTLOrigin origin; ZCamMTLSize size; } ZCamMTLRegion;
+
+typedef struct {
+    pthread_mutex_t lock;
+    int init_state; /* 0=uninit, 1=ready, -1=failed (CPU fallback) */
+    id dev;
+    id pso;
+    id pso_post;    /* DU-34 Pass 2: 3x3 YCbCr chroma denoise + ISO-gated sharpening */
+    id queue;
+    id raw_buf;
+    id param_buf;
+    id stage_tex;   /* Pass 1 -> Pass 2 intermediate BGRA8Unorm texture */
+    id out_tex;
+    uint8_t *bgra_scratch;
+    uint32_t metal_frames;
+    uint32_t fallback_frames;
+} ZCamMetalIspState;
+
+static ZCamMetalIspState gZCamMetalIsp = {PTHREAD_MUTEX_INITIALIZER, 0, nil, nil, nil, nil, nil, nil, nil, nil, NULL, 0u, 0u};
+
+static bool zcam_hdr_payload_valid(const ZizhanCamFrameHeader *hdr, size_t got) {
+    if (!hdr || hdr->magic != ZIZHAN_CAM_MAGIC || hdr->seq == 0u || hdr->width == 0u || hdr->height == 0u) {
+        return false;
+    }
+    const bool isRaw10 = (hdr->flags & ZIZHAN_CAM_FLAG_RAW10) != 0u;
+    const uint32_t minStride = isRaw10 ? (((uint32_t)hdr->width / 4u) * 5u) : ((uint32_t)hdr->width * 4u);
+    if (minStride == 0u || hdr->stride < minStride) {
+        return false;
+    }
+    if ((size_t)sizeof(ZizhanCamFrameHeader) + (size_t)hdr->stride * hdr->height > got) {
+        return false;
+    }
+    return true;
+}
+
+static void zcam_metal_isp_init_locked(void) {
+    if (gZCamMetalIsp.init_state != 0) {
+        return;
+    }
+    if (!gZCamMetalIsp.bgra_scratch) {
+        gZCamMetalIsp.bgra_scratch = (uint8_t *)malloc(ZIZHAN_CAM_OUT_BYTES);
+    }
+    if (boot_option("zizhan_cam_metal_isp=0") || boot_option("zizhan_daily=0")) {
+        gZCamMetalIsp.init_state = -1;
+        fprintf(stderr, "Zizhan avcap18: METAL_ISP disabled by boot-arg -> CPU fallback\n");
+        fflush(stderr);
+        return;
+    }
+    void *hMetal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_LOCAL);
+    typedef id (*MtlCreateDevFn)(void);
+    MtlCreateDevFn createDev = hMetal ? (MtlCreateDevFn)dlsym(hMetal, "MTLCreateSystemDefaultDevice") : NULL;
+    if (!createDev) {
+        gZCamMetalIsp.init_state = -1;
+        fprintf(stderr, "Zizhan avcap18: METAL_ISP dlopen/symbol unavailable -> CPU fallback\n");
+        fflush(stderr);
+        return;
+    }
+    id dev = createDev();
+    if (!dev) {
+        gZCamMetalIsp.init_state = -1;
+        fprintf(stderr, "Zizhan avcap18: METAL_ISP MTLCreateSystemDefaultDevice nil -> CPU fallback\n");
+        fflush(stderr);
+        return;
+    }
+    Class nsStr = objc_lookUpClass("NSString");
+    Class tdCls = objc_lookUpClass("MTLTextureDescriptor");
+    if (!nsStr || !tdCls) {
+        gZCamMetalIsp.init_state = -1;
+        return;
+    }
+    id err = nil;
+    id lib = nil;
+    /* Primary path on Turnip/metal2vulkan: load precompiled AIR metallib via newLibraryWithData:error: */
+    dispatch_data_t ddata = dispatch_data_create(
+        kZizhanCamMetalIspMetallib, sizeof(kZizhanCamMetalIspMetallib), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    if (ddata) {
+        lib = ((id(*)(id, SEL, dispatch_data_t, id *))objc_msgSend)(
+            dev, sel_registerName("newLibraryWithData:error:"), ddata, &err);
+        dispatch_release(ddata);
+    }
+    if (!lib) {
+        id srcStr = ((id(*)(Class, SEL, const char *))objc_msgSend)(
+            nsStr, sel_registerName("stringWithUTF8String:"), kZizhanCamMetalIspMsl);
+        lib = srcStr ? ((id(*)(id, SEL, id, id, id *))objc_msgSend)(
+            dev, sel_registerName("newLibraryWithSource:options:error:"), srcStr, nil, &err) : nil;
+    }
+    if (!lib) {
+        const char *es = "?";
+        if (err) {
+            id desc = ((id(*)(id, SEL))objc_msgSend)(err, sel_registerName("localizedDescription"));
+            if (desc) {
+                es = ((const char *(*)(id, SEL))objc_msgSend)(desc, sel_registerName("UTF8String"));
+            }
+        }
+        gZCamMetalIsp.init_state = -1;
+        fprintf(stderr, "Zizhan avcap18: METAL_ISP library load failed (%s) -> CPU fallback\n", es ? es : "?");
+        fflush(stderr);
+        return;
+    }
+    id fnName = ((id(*)(Class, SEL, const char *))objc_msgSend)(
+        nsStr, sel_registerName("stringWithUTF8String:"), "zizhan_raw10_to_bgra_metal");
+    id fn = fnName ? ((id(*)(id, SEL, id))objc_msgSend)(lib, sel_registerName("newFunctionWithName:"), fnName) : nil;
+    id pso = fn ? ((id(*)(id, SEL, id, id *))objc_msgSend)(
+        dev, sel_registerName("newComputePipelineStateWithFunction:error:"), fn, &err) : nil;
+    id fnPostName = ((id(*)(Class, SEL, const char *))objc_msgSend)(
+        nsStr, sel_registerName("stringWithUTF8String:"), "zizhan_postprocess_ycbcr_metal");
+    id fnPost = fnPostName ? ((id(*)(id, SEL, id))objc_msgSend)(lib, sel_registerName("newFunctionWithName:"), fnPostName) : nil;
+    id psoPost = fnPost ? ((id(*)(id, SEL, id, id *))objc_msgSend)(
+        dev, sel_registerName("newComputePipelineStateWithFunction:error:"), fnPost, &err) : nil;
+    id queue = pso ? ((id(*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue")) : nil;
+    id rawBuf = queue ? ((id(*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
+        dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)ZIZHAN_CAM_OUT_BYTES, 0ul) : nil;
+    id paramBuf = rawBuf ? ((id(*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
+        dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)sizeof(ZizhanCamMetalIspParams), 0ul) : nil;
+    /* MTLPixelFormatBGRA8Unorm = 80, MTLTextureUsageShaderRead|Write = 3, MTLStorageModeShared = 0 */
+    id tdesc = paramBuf ? ((id(*)(Class, SEL, unsigned long, unsigned long, unsigned long, BOOL))objc_msgSend)(
+        tdCls, sel_registerName("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+        80ul, (unsigned long)ZIZHAN_CAM_OUT_W, (unsigned long)ZIZHAN_CAM_OUT_H, NO) : nil;
+    id stageTex = nil;
+    id outTex = nil;
+    if (tdesc) {
+        ((void(*)(id, SEL, unsigned long))objc_msgSend)(tdesc, sel_registerName("setUsage:"), 3ul);
+        ((void(*)(id, SEL, unsigned long))objc_msgSend)(tdesc, sel_registerName("setStorageMode:"), 0ul);
+        stageTex = ((id(*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("newTextureWithDescriptor:"), tdesc);
+        ((void(*)(id, SEL, unsigned long))objc_msgSend)(tdesc, sel_registerName("setUsage:"), 2ul);
+        outTex = ((id(*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("newTextureWithDescriptor:"), tdesc);
+    }
+    if (fn) {
+        ((void(*)(id, SEL))objc_msgSend)(fn, sel_registerName("release"));
+    }
+    if (fnPost) {
+        ((void(*)(id, SEL))objc_msgSend)(fnPost, sel_registerName("release"));
+    }
+    ((void(*)(id, SEL))objc_msgSend)(lib, sel_registerName("release"));
+    if (!pso || !queue || !rawBuf || !paramBuf || !outTex || !gZCamMetalIsp.bgra_scratch) {
+        if (outTex) { ((void(*)(id, SEL))objc_msgSend)(outTex, sel_registerName("release")); }
+        if (stageTex) { ((void(*)(id, SEL))objc_msgSend)(stageTex, sel_registerName("release")); }
+        if (paramBuf) { ((void(*)(id, SEL))objc_msgSend)(paramBuf, sel_registerName("release")); }
+        if (rawBuf) { ((void(*)(id, SEL))objc_msgSend)(rawBuf, sel_registerName("release")); }
+        if (queue) { ((void(*)(id, SEL))objc_msgSend)(queue, sel_registerName("release")); }
+        if (psoPost) { ((void(*)(id, SEL))objc_msgSend)(psoPost, sel_registerName("release")); }
+        if (pso) { ((void(*)(id, SEL))objc_msgSend)(pso, sel_registerName("release")); }
+        ((void(*)(id, SEL))objc_msgSend)(dev, sel_registerName("release"));
+        gZCamMetalIsp.init_state = -1;
+        fprintf(stderr, "Zizhan avcap18: METAL_ISP pipeline/resource alloc failed -> CPU fallback\n");
+        fflush(stderr);
+        return;
+    }
+    const bool hasPost = (psoPost != nil && stageTex != nil);
+    if (!hasPost) {
+        if (psoPost) { ((void(*)(id, SEL))objc_msgSend)(psoPost, sel_registerName("release")); psoPost = nil; }
+        if (stageTex) { ((void(*)(id, SEL))objc_msgSend)(stageTex, sel_registerName("release")); stageTex = nil; }
+    }
+    gZCamMetalIsp.dev = dev;
+    gZCamMetalIsp.pso = pso;
+    gZCamMetalIsp.pso_post = psoPost;
+    gZCamMetalIsp.queue = queue;
+    gZCamMetalIsp.raw_buf = rawBuf;
+    gZCamMetalIsp.param_buf = paramBuf;
+    gZCamMetalIsp.stage_tex = stageTex;
+    gZCamMetalIsp.out_tex = outTex;
+    gZCamMetalIsp.init_state = 1;
+    id dname = ((id(*)(id, SEL))objc_msgSend)(dev, sel_registerName("name"));
+    const char *dn = dname ? ((const char *(*)(id, SEL))objc_msgSend)(dname, sel_registerName("UTF8String")) : "?";
+    fprintf(stderr, "Zizhan avcap18: METAL_ISP READY dev=%s out=%ux%u post=%u\n",
+            dn ? dn : "?", (unsigned)ZIZHAN_CAM_OUT_W, (unsigned)ZIZHAN_CAM_OUT_H,
+            gZCamMetalIsp.pso_post ? 1u : 0u);
+    fflush(stderr);
+}
+
+static CGImageRef zcam_make_cgimage_for_frame(const ZizhanCamFrameHeader *hdr, const uint8_t *bgra);
+
+/* Convert RAW10 payload into 960x720 BGRA via Adreno 730 Metal Compute SoftISP, with automatic CPU fallback.
+ * Writes converted 960x720 BGRA8888 pixels into outBgra (must hold ZIZHAN_CAM_OUT_BYTES) and updates *ioHdr. */
+static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_t *raw10, uint8_t *outBgra) {
+    if (!ioHdr || !raw10 || !outBgra) {
+        return false;
+    }
+    const ZizhanCamRaw10Meta meta = zizhan_cam_hdr_unpack_raw10_meta(ioHdr);
+    const size_t rawBytes = (size_t)ioHdr->stride * ioHdr->height;
+    if (rawBytes == 0u || rawBytes > ZIZHAN_CAM_OUT_BYTES) {
+        return false;
+    }
+    int32_t ccm_q8[9];
+    zizhan_cam_sensor_ccm_q8(meta.hw_pos, ioHdr->awb_r_q8, ioHdr->awb_b_q8, ccm_q8);
+
+    ZizhanCamMetalIspParams mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.src_w = ioHdr->width;
+    mp.src_h = ioHdr->height;
+    mp.src_stride = ioHdr->stride;
+    mp.dst_w = ZIZHAN_CAM_OUT_W;
+    mp.dst_h = ZIZHAN_CAM_OUT_H;
+    mp.bayer_order = meta.bayer_order;
+    mp.rot_cw_deg = meta.rot_cw_deg;
+    mp.mirror_x = meta.mirror_x;
+    mp.black_level = (float)meta.black_level / 1023.0f;
+    mp.awb_r = (float)(ioHdr->awb_r_q8 ? ioHdr->awb_r_q8 : 256u) / 256.0f;
+    mp.awb_b = (float)(ioHdr->awb_b_q8 ? ioHdr->awb_b_q8 : 256u) / 256.0f;
+    mp.dgain = (float)meta.dgain_q8 * (1023.0f / (65025.0f * 256.0f));
+    if (mp.dgain < 0.5f) { mp.dgain = 0.5f; }
+    if (mp.dgain > 24.0f) { mp.dgain = 24.0f; }
+    mp.lsc_k = (meta.hw_pos == 4u) ? 0.28f : 0.19f;
+    zizhan_cam_metal_isp_fill_iso_params(
+        ioHdr->analog_gain_q8, &mp.chroma_blend, &mp.sharp_k, &mp.luma_coring);
+    for (int i = 0; i < 9; ++i) {
+        mp.ccm[i] = (float)ccm_q8[i] / 256.0f;
+    }
+
+    pthread_mutex_lock(&gZCamMetalIsp.lock);
+    zcam_metal_isp_init_locked();
+    bool metalOk = false;
+    uint64_t metalUs = 0ull;
+
+    if (gZCamMetalIsp.init_state == 1) {
+        void *mtlPool = objc_autoreleasePoolPush();
+        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        void *rawPtr = ((void *(*)(id, SEL))objc_msgSend)(gZCamMetalIsp.raw_buf, sel_registerName("contents"));
+        void *prmPtr = ((void *(*)(id, SEL))objc_msgSend)(gZCamMetalIsp.param_buf, sel_registerName("contents"));
+        if (rawPtr && prmPtr) {
+            memcpy(rawPtr, raw10, rawBytes);
+            memcpy(prmPtr, &mp, sizeof(mp));
+            const bool twoPass = (gZCamMetalIsp.pso_post != nil && gZCamMetalIsp.stage_tex != nil);
+            id cb = ((id(*)(id, SEL))objc_msgSend)(gZCamMetalIsp.queue, sel_registerName("commandBuffer"));
+            id enc = cb ? ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder")) : nil;
+            if (enc) {
+                ((void(*)(id, SEL, id))objc_msgSend)(enc, sel_registerName("setComputePipelineState:"), gZCamMetalIsp.pso);
+                ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                    enc, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.raw_buf, 0ul, 0ul);
+                ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                    enc, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.param_buf, 0ul, 1ul);
+                ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
+                    enc, sel_registerName("setTexture:atIndex:"),
+                    twoPass ? gZCamMetalIsp.stage_tex : gZCamMetalIsp.out_tex, 0ul);
+                ZCamMTLSize tg = {16ul, 16ul, 1ul};
+                ZCamMTLSize grid = {(ZIZHAN_CAM_OUT_W + 15ul) / 16ul, (ZIZHAN_CAM_OUT_H + 15ul) / 16ul, 1ul};
+                ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
+                    enc, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
+                ((void(*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
+                if (twoPass) {
+                    id enc2 = ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder"));
+                    if (enc2) {
+                        ((void(*)(id, SEL, id))objc_msgSend)(enc2, sel_registerName("setComputePipelineState:"), gZCamMetalIsp.pso_post);
+                        ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
+                            enc2, sel_registerName("setTexture:atIndex:"), gZCamMetalIsp.stage_tex, 0ul);
+                        ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
+                            enc2, sel_registerName("setTexture:atIndex:"), gZCamMetalIsp.out_tex, 1ul);
+                        ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                            enc2, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.param_buf, 0ul, 0ul);
+                        ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
+                            enc2, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
+                        ((void(*)(id, SEL))objc_msgSend)(enc2, sel_registerName("endEncoding"));
+                    }
+                }
+                ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("commit"));
+                ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("waitUntilCompleted"));
+                unsigned long st = ((unsigned long(*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
+                if (st == 4ul) { /* MTLCommandBufferStatusCompleted */
+                    ZCamMTLRegion reg = {{0ul, 0ul, 0ul}, {ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H, 1ul}};
+                    ((void(*)(id, SEL, void *, unsigned long, ZCamMTLRegion, unsigned long))objc_msgSend)(
+                        gZCamMetalIsp.out_tex,
+                        sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+                        outBgra, (unsigned long)ZIZHAN_CAM_OUT_STRIDE, reg, 0ul);
+                    metalOk = true;
+                    metalUs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000ull;
+                    ++gZCamMetalIsp.metal_frames;
+                    if (gZCamMetalIsp.metal_frames == 1u || (gZCamMetalIsp.metal_frames % 30u) == 0u) {
+                        fprintf(stderr, "Zizhan avcap18: METAL_ISP frame#%u metal_us=%llu post=%u cb=%.2f sharp=%.2f dgain=%.2f awb=%.2f/%.2f\n",
+                                gZCamMetalIsp.metal_frames, (unsigned long long)metalUs,
+                                twoPass ? 1u : 0u, mp.chroma_blend, mp.sharp_k, mp.dgain, mp.awb_r, mp.awb_b);
+                        fflush(stderr);
+                    }
+                } else {
+                    gZCamMetalIsp.init_state = -1;
+                    fprintf(stderr, "Zizhan avcap18: METAL_ISP cb status=%lu -> CPU fallback\n", st);
+                    fflush(stderr);
+                }
+            }
+        }
+        objc_autoreleasePoolPop(mtlPool);
+    }
+
+    if (!metalOk) {
+        uint32_t dgainLocal = meta.dgain_q8;
+        (void)zizhan_cam_isp_raw10_to_bgra_calibrated(
+            raw10, ioHdr->width, ioHdr->height, (uint16_t)ioHdr->stride,
+            meta.hw_pos, meta.bayer_order, meta.rot_cw_deg, meta.mirror_x, 0,
+            meta.black_level, ioHdr->awb_r_q8, ioHdr->awb_b_q8, ioHdr->analog_gain_q8, 1, &dgainLocal,
+            outBgra, ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H, NULL, NULL, NULL, NULL);
+        ++gZCamMetalIsp.fallback_frames;
+        if (gZCamMetalIsp.fallback_frames == 1u) {
+            fprintf(stderr, "Zizhan avcap18: METAL_ISP CPU fallback rendered frame#1\n");
+            fflush(stderr);
+        }
+    }
+    pthread_mutex_unlock(&gZCamMetalIsp.lock);
+
+    ioHdr->width = ZIZHAN_CAM_OUT_W;
+    ioHdr->height = ZIZHAN_CAM_OUT_H;
+    ioHdr->stride = ZIZHAN_CAM_OUT_STRIDE;
+    ioHdr->flags = (uint16_t)(ioHdr->flags & ~ZIZHAN_CAM_FLAG_RAW10);
+    return true;
+}
+
 /* Center 1.6x optical-equivalent crop (600x450 -> 960x720) when 1x main mode uses ultra-wide OV13B10 fallback,
  * so 1x (~78 deg standard FOV), 0.6x (123 deg ultra-wide FOV), and Front (IMX596) show 3 distinct views! */
 static CGImageRef zcam_make_cgimage_for_frame(const ZizhanCamFrameHeader *hdr, const uint8_t *bgra) {
@@ -924,15 +1263,9 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
         got < sizeof(ZizhanCamFrameHeader) + 64u) {
         return;
     }
-    const ZizhanCamFrameHeader *hdr = (const ZizhanCamFrameHeader *)ctx->frame_buf;
-    if (hdr->magic != ZIZHAN_CAM_MAGIC || hdr->seq == 0 || hdr->seq == ctx->last_seq) {
-        return;
-    }
-    if (hdr->sensor_pos != (uint16_t)curPos || hdr->width == 0 || hdr->height == 0 ||
-        hdr->stride < (uint32_t)hdr->width * 4u) {
-        return;
-    }
-    if ((size_t)sizeof(ZizhanCamFrameHeader) + (size_t)hdr->stride * hdr->height > got) {
+    const ZizhanCamFrameHeader *rawHdr = (const ZizhanCamFrameHeader *)ctx->frame_buf;
+    if (!zcam_hdr_payload_valid(rawHdr, got) || rawHdr->seq == ctx->last_seq ||
+        rawHdr->sensor_pos != (uint16_t)curPos) {
         return;
     }
 
@@ -970,12 +1303,30 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
     }
     pthread_mutex_unlock(&ctx->state_lock);
 
-    ctx->last_seq = hdr->seq;
+    ctx->last_seq = rawHdr->seq;
     ++ctx->frames_delivered;
 
+    ZizhanCamFrameHeader effHdr = *rawHdr;
+    const ZizhanCamFrameHeader *hdr = &effHdr;
     const uint8_t *bgra = ctx->frame_buf + sizeof(ZizhanCamFrameHeader);
+    uint8_t *metalBgra = NULL;
+    if (rawHdr->flags & ZIZHAN_CAM_FLAG_RAW10) {
+        metalBgra = (uint8_t *)malloc(ZIZHAN_CAM_OUT_BYTES);
+        if (!metalBgra || !zcam_convert_raw10_to_bgra(&effHdr, bgra, metalBgra)) {
+            free(metalBgra);
+            for (CFIndex i = 0; i < nPrev; ++i) {
+                ((void(*)(id, SEL))objc_msgSend)(layersSnap[i], sel_registerName("release"));
+            }
+            for (CFIndex i = 0; i < nOut; ++i) {
+                ((void(*)(id, SEL))objc_msgSend)(outsSnap[i], sel_registerName("release"));
+            }
+            return;
+        }
+        bgra = metalBgra;
+    }
     CGImageRef cgImg = zcam_make_cgimage_for_frame(hdr, bgra);
     if (!cgImg) {
+        free(metalBgra);
         for (CFIndex i = 0; i < nPrev; ++i) {
             ((void(*)(id, SEL))objc_msgSend)(layersSnap[i], sel_registerName("release"));
         }
@@ -992,12 +1343,20 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
         fflush(stderr);
     }
 
-    /* 1. Push CGImage to all attached AVCaptureVideoPreviewLayers on main queue */
+    /* 1. Push CGImage to all attached AVCaptureVideoPreviewLayers on main queue.
+     * DU-686: Bound in-flight main-queue preview frames to avoid queuing multiple 2.76 MiB
+     * CGImages when the main thread is busy (prevents 64 MiB GPU window OutOfMemory bursts). */
+    static uint32_t gZCamPreviewInflight = 0u;
+    const uint32_t maxInflight = (nPrev > 0) ? (uint32_t)nPrev : 1u;
     const int qCtrl = zizhan_cam_ctl_query();
     const int lidClosed = (int)(((uint32_t)qCtrl >> 6) & 1u);
     const bool allowLayerRot = !boot_option("zizhan_cam_layer_rot=0");
     for (CFIndex i = 0; i < nPrev; ++i) {
-        id layer = layersSnap[i]; /* ownership of snapshot retain moves into async block */
+        id layer = layersSnap[i]; /* ownership of snapshot retain */
+        if (!zizhan_cam_preview_inflight_try_acquire(&gZCamPreviewInflight, maxInflight)) {
+            ((void(*)(id, SEL))objc_msgSend)(layer, sel_registerName("release"));
+            continue;
+        }
         CGImageRetain(cgImg);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (allowLayerRot) {
@@ -1030,6 +1389,7 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
             ((void(*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), (id)cgImg);
             CGImageRelease(cgImg);
             ((void(*)(id, SEL))objc_msgSend)(layer, sel_registerName("release"));
+            (void)zizhan_cam_preview_inflight_release(&gZCamPreviewInflight);
         });
     }
 
@@ -1078,10 +1438,12 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
                             ((id(*)(id, SEL))objc_msgSend)(outObj, sel_registerName("retain"));
                             dispatched = true;
                             dispatch_async(q, ^{
+                                void *delPool = objc_autoreleasePoolPush();
                                 ((void(*)(id, SEL, id, ZCamCMSampleBufferRef, id))objc_msgSend)(del, sCb, outObj, sbuf, nil);
                                 CFRelease((CFTypeRef)sbuf);
                                 ((void(*)(id, SEL))objc_msgSend)(outObj, sel_registerName("release"));
                                 ((void(*)(id, SEL))objc_msgSend)(del, sel_registerName("release"));
+                                objc_autoreleasePoolPop(delPool);
                             });
                         }
                         CFRelease((CFTypeRef)fmt);
@@ -1225,6 +1587,7 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
     }
 
     CGImageRelease(cgImg);
+    free(metalBgra);
 }
 
 /* --- AVCaptureSession method hooks --- */
@@ -1512,12 +1875,19 @@ static void zcam_sess_start(id self, SEL _cmd) {
         dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC),
                                   50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(t, ^{
+            void *tickPool = objc_autoreleasePoolPush();
             zcam_pump_tick(ctx);
+            objc_autoreleasePoolPop(tickPool);
         });
         ctx->timer = t;
     }
     pthread_mutex_unlock(&ctx->state_lock);
 
+    if (boot_option("zizhan_cam_metal_isp=1") ||
+        (!boot_option("zizhan_cam_raw10=0") && !boot_option("zizhan_cam_metal_isp=0") &&
+         !boot_option("zizhan_daily=0"))) {
+        (void)zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_ON);
+    }
     const int cmd = zcam_pos_to_cmd(pos);
     int rc = zizhan_cam_ctl_write(cmd);
     fprintf(stderr, "Zizhan avcap18: startRunning (%s) pos=%d cmd=%d ctl_rc=%d\n",
@@ -1534,6 +1904,8 @@ static void zcam_sess_stop(id self, SEL _cmd) {
     if (!ctx) {
         return;
     }
+    id layersToClear[ZIZHAN_CAM_MAX_PREVIEW_LAYERS];
+    unsigned nLayersToClear = 0u;
     pthread_mutex_lock(&ctx->state_lock);
     if (!ctx->running) {
         pthread_mutex_unlock(&ctx->state_lock);
@@ -1546,11 +1918,28 @@ static void zcam_sess_stop(id self, SEL _cmd) {
     if (q) {
         dispatch_retain(q);
     }
+    for (unsigned i = 0u; i < ZIZHAN_CAM_MAX_PREVIEW_LAYERS; ++i) {
+        if (ctx->preview_layer_used[i]) {
+            id lyr = objc_loadWeakRetained(&ctx->preview_layers[i]);
+            if (lyr) {
+                layersToClear[nLayersToClear++] = lyr;
+            }
+        }
+    }
     pthread_mutex_unlock(&ctx->state_lock);
 
     if (t) {
         dispatch_source_cancel(t);
         dispatch_release(t);
+    }
+    /* DU-686: Drop the retained preview CGImage on stopRunning so QuartzCore immediately
+     * releases its 960x720 GPU backing texture inside 64 MiB KindLight client windows. */
+    for (unsigned i = 0u; i < nLayersToClear; ++i) {
+        id layer = layersToClear[i];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ((void(*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), nil);
+            ((void(*)(id, SEL))objc_msgSend)(layer, sel_registerName("release"));
+        });
     }
     (void)zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_OFF);
     if (q) {
@@ -1834,12 +2223,19 @@ static void zcam_pout_capture(id self, SEL _cmd, id settings, id delegate) {
     CGImageRef cgImg = NULL;
     if (buf && sysctlbyname("kern.zizhan_cam_frame", buf, &got, NULL, 0) == 0 &&
         got >= sizeof(ZizhanCamFrameHeader) + 64u) {
-        const ZizhanCamFrameHeader *hdr = (const ZizhanCamFrameHeader *)buf;
-        const bool posOk = !expectedPos || hdr->sensor_pos == (uint16_t)expectedPos;
-        if (hdr->magic == ZIZHAN_CAM_MAGIC && hdr->seq != 0 && posOk &&
-            hdr->width > 0 && hdr->height > 0 && hdr->stride >= (uint32_t)hdr->width * 4u &&
-            (size_t)sizeof(ZizhanCamFrameHeader) + (size_t)hdr->stride * hdr->height <= got) {
-            cgImg = zcam_make_cgimage_for_frame(hdr, buf + sizeof(ZizhanCamFrameHeader));
+        const ZizhanCamFrameHeader *rawHdr = (const ZizhanCamFrameHeader *)buf;
+        const bool posOk = !expectedPos || rawHdr->sensor_pos == (uint16_t)expectedPos;
+        if (zcam_hdr_payload_valid(rawHdr, got) && posOk) {
+            if (rawHdr->flags & ZIZHAN_CAM_FLAG_RAW10) {
+                ZizhanCamFrameHeader effHdr = *rawHdr;
+                uint8_t *tmpBgra = (uint8_t *)malloc(ZIZHAN_CAM_OUT_BYTES);
+                if (tmpBgra && zcam_convert_raw10_to_bgra(&effHdr, buf + sizeof(ZizhanCamFrameHeader), tmpBgra)) {
+                    cgImg = zcam_make_cgimage_for_frame(&effHdr, tmpBgra);
+                }
+                free(tmpBgra);
+            } else {
+                cgImg = zcam_make_cgimage_for_frame(rawHdr, buf + sizeof(ZizhanCamFrameHeader));
+            }
         }
     }
     free(buf);
@@ -2408,9 +2804,13 @@ static void zcam_app_try_attach_window(void *unused) {
 }
 
 static void zizhan_camera_app_bridge_init(void) {
-    if (gCamAppUiInstalled || boot_option("zizhan_camera_app_ui=0")) return;
+    if (gCamAppUiInstalled || boot_option("zizhan_camera_app_ui=0") || !boot_option("zizhan_stock_camera=1")) {
+        return;
+    }
     const char *prog = getprogname();
-    if (!prog || strcmp(prog, "Camera") != 0) return;
+    if (!prog || strcmp(prog, "Camera") != 0) {
+        return;
+    }
     gCamAppUiInstalled = true;
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC),
                      dispatch_get_main_queue(), NULL, zcam_app_try_attach_window);

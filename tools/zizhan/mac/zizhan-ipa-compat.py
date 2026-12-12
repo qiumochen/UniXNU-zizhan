@@ -28,6 +28,7 @@ from pathlib import Path
 import plistlib
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -59,7 +60,9 @@ CPU_TYPE_ARM64 = 0x0100000C
 LC_SEGMENT_64 = 0x19
 LC_CODE_SIGNATURE = 0x1D
 LC_ENCRYPTION_INFO = 0x21
+LC_VERSION_MIN_IPHONEOS = 0x25
 LC_ENCRYPTION_INFO_64 = 0x2C
+LC_BUILD_VERSION = 0x32
 LC_LOAD_DYLIB = 0x0C
 LC_LOAD_WEAK_DYLIB = 0x80000018
 LC_REEXPORT_DYLIB = 0x8000001F
@@ -199,10 +202,14 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         "cryptid": 0,
         "signed": False,
         "code_sig_page_bytes": None,
+        "cd_ident": None,
         "can_adhoc_sign_4k": False,
         "header_pad_bytes": 0,
         "entitlement_keys": [],
         "linked_dylibs": [],
+        "sdk_version": None,
+        "platform": None,
+        "non_ios_platform": None,
         "error": None,
     }
     if len(data) < 32:
@@ -290,6 +297,19 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         elif cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
             cs_off, cs_size = struct.unpack_from("<II", arm64_slice, off + 8)
             cs_range = (cs_off, cs_size)
+        elif cmd == LC_BUILD_VERSION and cmdsize >= 24:
+            plat_raw, _minos_raw, sdk_raw = struct.unpack_from("<III", arm64_slice, off + 8)
+            if plat_raw != 0:
+                res["platform"] = int(plat_raw)
+                # PLATFORM_IOS == 2; reject simulator/macOS/tvOS/watchOS/visionOS arm64 slices (DU-562)
+                if plat_raw != 2:
+                    res["non_ios_platform"] = int(plat_raw)
+            if sdk_raw != 0:
+                res["sdk_version"] = f"{(sdk_raw >> 16) & 0xFFFF}.{(sdk_raw >> 8) & 0xFF}.{sdk_raw & 0xFF}"
+        elif cmd == LC_VERSION_MIN_IPHONEOS and cmdsize >= 16:
+            sdk_raw = struct.unpack_from("<I", arm64_slice, off + 12)[0]
+            if sdk_raw != 0 and res["sdk_version"] is None:
+                res["sdk_version"] = f"{(sdk_raw >> 16) & 0xFFFF}.{(sdk_raw >> 8) & 0xFF}.{sdk_raw & 0xFF}"
         elif cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB) and cmdsize >= 24:
             str_off = struct.unpack_from("<I", arm64_slice, off + 8)[0]
             if 8 <= str_off < cmdsize:
@@ -320,7 +340,15 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
                     if b_off + 8 > len(sb):
                         continue
                     b_magic, b_len = struct.unpack_from(">II", sb, b_off)
-                    if b_magic == CSMAGIC_CODEDIRECTORY and b_off + 37 <= len(sb):
+                    if b_magic == CSMAGIC_CODEDIRECTORY and b_off + 40 <= len(sb):
+                        page_shift = sb[b_off + 39] if sb[b_off + 39] > 0 else sb[b_off + 36]
+                        res["code_sig_page_bytes"] = (1 << page_shift) if 0 < page_shift <= 20 else 0
+                        ident_off = struct.unpack_from(">I", sb, b_off + 20)[0]
+                        if 40 <= ident_off < b_len and b_off + ident_off < len(sb):
+                            raw_id = sb[b_off + ident_off : b_off + b_len].split(b"\x00", 1)[0]
+                            if raw_id:
+                                res["cd_ident"] = raw_id.decode("utf-8", errors="replace")
+                    elif b_magic == CSMAGIC_CODEDIRECTORY and b_off + 37 <= len(sb):
                         page_shift = sb[b_off + 36]
                         res["code_sig_page_bytes"] = (1 << page_shift) if 0 < page_shift <= 20 else 0
                     elif b_magic == CSMAGIC_EMBEDDED_ENTITLEMENTS and b_off + b_len <= len(sb) and b_len > 8:
@@ -382,15 +410,204 @@ def _discover_macho_members(zf: zipfile.ZipFile, app_prefix: str, main_exec: str
                     exe_name = str(pl.get("CFBundleExecutable") or "").strip()
             except Exception:
                 exe_name = ""
-        if not exe_name:
-            # Fallback to bundle folder stem
+        if not exe_name or ("$(" in exe_name and ")" in exe_name) or ("${" in exe_name and "}" in exe_name):
+            # Fallback to bundle folder stem (also handles unexpanded Xcode executable macros)
             stem = b_prefix.rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
             exe_name = stem
         cand = b_prefix + exe_name
+        if cand not in names_set:
+            stem = b_prefix.rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            cand = b_prefix + stem
         if cand in names_set and cand not in seen:
             seen.add(cand)
             targets.append((cand, True))
     return targets
+
+
+PRIVATE_ENTITLEMENT_PREFIXES = (
+    "com.apple.private.",
+    "com.apple.developer.kernel.",
+    "com.apple.springboard.",
+)
+PRIVATE_ENTITLEMENT_EXACT = frozenset(
+    {
+        "platform-application",
+        "task_for_pid-allow",
+        "dynamic-codesigning",
+        "com.apple.security.iokit-user-client-class",
+    }
+)
+INJECTED_DYLIB_PATTERNS = (
+    "mobilesubstrate",
+    "cydiasubstrate",
+    "tweakinject",
+    "ellekit",
+    "libhooker",
+    "libsubstitute",
+    "frida",
+    "/zds",
+    "zds.dylib",
+    "libzds",
+)
+
+
+def _is_private_entitlement(key: str) -> bool:
+    return key in PRIVATE_ENTITLEMENT_EXACT or any(key.startswith(p) for p in PRIVATE_ENTITLEMENT_PREFIXES)
+
+
+def _has_xcode_macro(val: str) -> bool:
+    return ("$(" in val and ")" in val) or ("${" in val and "}" in val)
+
+
+def _discover_expected_bundle_ids(
+    zf: zipfile.ZipFile, app_prefix: str, main_exec: str, main_bundle_id: str
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Map main binary and nested `.framework`/`.appex`/`.xpc` executables to their Info.plist CFBundleIdentifier,
+    and collect any unexpanded Xcode `$(...)`/`${...}` macros in CFBundleIdentifier or CFBundleExecutable (DU-356/DU-381)."""
+    expected: dict[str, str] = {f"{app_prefix}{main_exec}": main_bundle_id}
+    exec_macros: list[dict[str, str]] = []
+    if _has_xcode_macro(main_exec):
+        exec_macros.append({"binary": main_exec, "field": "CFBundleExecutable", "value": main_exec})
+    names_set = set(zf.namelist())
+    for name in sorted(names_set):
+        if not name.startswith(app_prefix) or not name.endswith("/Info.plist"):
+            continue
+        rel = name[len(app_prefix) :]
+        parts = rel.split("/")
+        if len(parts) < 2 or not (
+            parts[-2].endswith(".framework")
+            or parts[-2].endswith(".appex")
+            or parts[-2].endswith(".xpc")
+        ):
+            continue
+        try:
+            pl = plistlib.loads(zf.read(name))
+        except Exception:
+            continue
+        if not isinstance(pl, dict):
+            continue
+        bid = str(pl.get("CFBundleIdentifier") or "").strip()
+        raw_exe = str(pl.get("CFBundleExecutable") or "").strip()
+        exe = raw_exe or parts[-2].rsplit(".", 1)[0]
+        if raw_exe and _has_xcode_macro(raw_exe):
+            exec_macros.append(
+                {
+                    "binary": f"{rel[:-len('Info.plist')]}{parts[-2].rsplit('.', 1)[0]}",
+                    "field": "CFBundleExecutable",
+                    "value": raw_exe,
+                }
+            )
+        if bid and exe:
+            b_prefix = name[: -len("Info.plist")]
+            expected[f"{b_prefix}{exe}"] = bid
+            if raw_exe and _has_xcode_macro(raw_exe):
+                fallback_exe = parts[-2].rsplit(".", 1)[0]
+                expected[f"{b_prefix}{fallback_exe}"] = bid
+    return expected, exec_macros
+
+
+def _compute_compat_grade(item: dict[str, Any]) -> str:
+    if item.get("static_status") != "READY_FOR_DEVICE":
+        return "F_REJECTED"
+    if item.get("flutter_impeller") or item.get("unweakened_injected_dylibs") or item.get("missing_debug_dylibs"):
+        return "C_HIGH_RISK"
+    if item.get("warnings"):
+        return "B_READY_WITH_WARNINGS"
+    return "A_NATIVE_READY"
+
+
+def summarize_preflight_batch(items: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize batch bundle-ID duplicates/version conflicts and SDK/min-OS distributions (DU-313)."""
+    by_bid: dict[str, list[dict[str, Any]]] = {}
+    sdk_dist: dict[str, int] = {}
+    min_os_dist: dict[str, int] = {}
+    warn_counts: dict[str, int] = {}
+    reject_counts: dict[str, int] = {}
+    for it in items:
+        bid = str(it.get("bundle_id") or "").strip()
+        if bid:
+            by_bid.setdefault(bid, []).append(it)
+        sdk_key = str(it.get("sdk_version") or "unknown")
+        sdk_dist[sdk_key] = sdk_dist.get(sdk_key, 0) + 1
+        min_key = str(it.get("min_os") or "unknown")
+        min_os_dist[min_key] = min_os_dist.get(min_key, 0) + 1
+        for w in it.get("warnings") or []:
+            w_tag = str(w).split(":", 1)[0]
+            warn_counts[w_tag] = warn_counts.get(w_tag, 0) + 1
+        rej = str(it.get("reject_reason") or "").strip()
+        if rej:
+            r_tag = rej.split(":", 1)[0]
+            reject_counts[r_tag] = reject_counts.get(r_tag, 0) + 1
+
+    duplicates: list[dict[str, Any]] = []
+    for bid in sorted(by_bid):
+        group = by_bid[bid]
+        if len(group) > 1:
+            versions = sorted({str(x.get("version") or "unknown") for x in group})
+            duplicates.append(
+                {
+                    "bundle_id": bid,
+                    "count": len(group),
+                    "ipas": [str(x.get("ipa_name") or "") for x in group],
+                    "versions": versions,
+                    "version_conflict": len(versions) > 1,
+                }
+            )
+    top_warnings = [
+        {"code": k, "count": v}
+        for k, v in sorted(warn_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+    top_reject_reasons = [
+        {"code": k, "count": v}
+        for k, v in sorted(reject_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+    return {
+        "unique_bundle_ids": len(by_bid),
+        "duplicate_bundle_ids": duplicates,
+        "sdk_distribution": dict(sorted(sdk_dist.items())),
+        "min_os_distribution": dict(sorted(min_os_dist.items())),
+        "top_warnings": top_warnings,
+        "top_reject_reasons": top_reject_reasons,
+    }
+
+
+def format_preflight_report_zh(items: Sequence[dict[str, Any]]) -> str:
+    """Format a graded Chinese compatibility preflight report for one or more IPAs (DU-187)."""
+    grade_zh = {
+        "A_NATIVE_READY": "A 级（纯原生即装即用）",
+        "B_READY_WITH_WARNINGS": "B 级（可装，含可处理提示）",
+        "C_HIGH_RISK": "C 级（高风险：Flutter/注入库）",
+        "F_REJECTED": "F 级（静态拦截，不可直装）",
+    }
+    lines = [
+        "# IPA 静态兼容性分级预检报告",
+        "",
+        "| IPA | Bundle ID | 最低 iOS | 引擎 | 分级 | 状态 | 风险提示 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for it in items:
+        grade = str(it.get("compat_grade") or _compute_compat_grade(it))
+        eng = ",".join(it.get("engine_tags") or []) or "UIKit/Native"
+        warns = list(it.get("warnings") or [])
+        if it.get("reject_reason"):
+            warns.insert(0, str(it["reject_reason"]))
+        warn_str = "; ".join(warns[:4]) if warns else "无"
+        lines.append(
+            f"| `{it.get('ipa_name', '')}` | `{it.get('bundle_id') or '-'}` | `{it.get('min_os') or '-'}` "
+            f"| `{eng}` | {grade_zh.get(grade, grade)} | `{it.get('static_status')}` | {warn_str} |"
+        )
+    batch_stats = summarize_preflight_batch(items)
+    if batch_stats["duplicate_bundle_ids"]:
+        lines.append("")
+        lines.append("## Bundle ID 重复与版本冲突")
+        for dup in batch_stats["duplicate_bundle_ids"]:
+            flag = "版本冲突" if dup["version_conflict"] else "同版本重复"
+            lines.append(
+                f"- `{dup['bundle_id']}` ({flag}, {dup['count']} 个): "
+                f"{', '.join(dup['ipas'])} / versions={', '.join(dup['versions'])}"
+            )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]:
@@ -404,12 +621,15 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         "ipa_sha256": f"sha256:{digest}",
         "ipa_bytes": ipa_path.stat().st_size,
         "static_status": "REJECTED",
+        "compat_grade": "F_REJECTED",
         "verdict_code": None,
         "reject_reason": None,
         "bundle_id": None,
         "executable": None,
         "version": None,
         "min_os": None,
+        "min_os_ok": False,
+        "sdk_version": None,
         "device_family": [],
         "required_capabilities": [],
         "arm64": False,
@@ -417,7 +637,15 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         "encrypted_binaries": [],
         "code_sig_page_bytes": None,
         "entitlement_keys": [],
+        "private_entitlements": [],
+        "flutter_impeller": False,
+        "unweakened_injected_dylibs": [],
+        "cd_ident_mismatches": [],
+        "unexpanded_macros": [],
         "frameworks": [],
+        "frameworks_bytes": 0,
+        "frameworks_share_pct": 0.0,
+        "missing_rpath_dylibs": [],
         "engine_tags": [],
         "warnings": [],
         "binaries_inspected": 0,
@@ -493,22 +721,56 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         if _parse_os_version(min_os) > TARGET_MAX_OS:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
             base["reject_reason"] = f"MIN_OS_UNSUPPORTED:{min_os}>18.7.10"
+            base["min_os_ok"] = False
             return base
+        base["min_os_ok"] = True
 
         targets = _discover_macho_members(zf, app_prefix, exec_name)
+        expected_bids, exec_macros = _discover_expected_bundle_ids(zf, app_prefix, exec_name, bundle_id)
         names_set = set(zf.namelist())
         if targets[0][0] not in names_set:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
             base["reject_reason"] = f"MISSING_MAIN_EXECUTABLE:{exec_name}"
             return base
 
+        # DU-274: Compute Frameworks/ uncompressed size share & index bundled framework/dylib basenames.
+        total_uncomp = 0
+        fw_uncomp = 0
+        bundled_rpath_names: set[str] = set()
+        fw_prefix = app_prefix + "Frameworks/"
+        for zi in zf.infolist():
+            total_uncomp += int(zi.file_size)
+            if zi.filename.startswith(fw_prefix):
+                fw_uncomp += int(zi.file_size)
+                bn = Path(zi.filename).name
+                if bn:
+                    bundled_rpath_names.add(bn)
+        base["frameworks_bytes"] = fw_uncomp
+        base["frameworks_share_pct"] = round((fw_uncomp * 100.0 / total_uncomp), 2) if total_uncomp > 0 else 0.0
+        missing_rpath: list[str] = []
+
         fw_set: set[str] = set()
         engines: set[str] = set()
         warnings: list[str] = []
+        if not str(plist_obj.get("CFBundleVersion") or "").strip():
+            warnings.append("WARN_MISSING_BUNDLE_VERSION")
         all_entitlements: set[str] = set()
+        priv_entitlements: set[str] = set()
+        injected_dylibs: list[str] = []
+        cd_mismatches: list[dict[str, str]] = []
+        unexpanded_macros: list[dict[str, str]] = list(exec_macros)
+        for em in exec_macros:
+            w_em = f"WARN_UNEXPANDED_XCODE_MACRO:{em['binary']}"
+            if w_em not in warnings:
+                warnings.append(w_em)
         encrypted_bins: list[str] = []
         padding_fail: str | None = None
         arch_fail: str | None = None
+
+        if any("Flutter.framework/" in nm or "App.framework/" in nm for nm in names_set):
+            engines.add("Flutter")
+        if plist_obj.get("FLTEnableImpeller") is True:
+            engines.add("Flutter")
 
         for idx, (member, _) in enumerate(targets):
             if member not in names_set:
@@ -529,6 +791,56 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
             if idx == 0:
                 base["arm64"] = bool(m_info["has_arm64"])
                 base["code_sig_page_bytes"] = m_info["code_sig_page_bytes"]
+                base["sdk_version"] = m_info.get("sdk_version")
+                if m_info.get("non_ios_platform") is not None:
+                    plat_names = {
+                        1: "MACOS", 3: "TVOS", 4: "WATCHOS", 6: "MACCATALYST",
+                        7: "IOSSIMULATOR", 8: "TVOSSIMULATOR", 9: "WATCHOSSIMULATOR",
+                        11: "XROS", 12: "XROSSIMULATOR",
+                    }
+                    pcode = int(m_info["non_ios_platform"])
+                    pname = plat_names.get(pcode, f"PLATFORM_{pcode}")
+                    arch_fail = arch_fail or f"NON_IOS_PLATFORM:{pname}@{rel}"
+                # DU-426: Flag jailbreak/exploit-only runtime markers (KFD/MDC/TrollStore) as advisory info
+                for marker, tag in (
+                    (b"grant_full_disk_access", "MDC"),
+                    (b"/trollstorehelper", "TrollStore"),
+                    (b"NOT_TROLLSTORE_MANAGED", "TrollStore"),
+                    (b"kfd->perf.dev.fd", "KFD"),
+                ):
+                    if marker in raw_bin:
+                        w_jb = f"INFO_JAILBREAK_TOOL_BOUNDARY:{tag}"
+                        if w_jb not in warnings:
+                            warnings.append(w_jb)
+                # DU-482: Non-blocking anti-tamper / mobileprovision self-verification heuristic
+                # (e.g. closed-source commercial IPAs like ESign calling exit(0) on ad-hoc team mismatch)
+                if b"embedded.mobileprovision" in raw_bin and (
+                    b"SignerIdentity" in raw_bin
+                    or b"SecCodeCopySigningInformation" in raw_bin
+                    or b"SecTaskCopyValueForEntitlement" in raw_bin
+                ):
+                    w_at = "INFO_ANTI_TAMPER_HEURISTIC:mobileprovision_check"
+                    if w_at not in warnings:
+                        warnings.append(w_at)
+                if base["sdk_version"]:
+                    sdk_t = _parse_os_version(str(base["sdk_version"]))
+                    if sdk_t >= (26, 0, 0) and fw_uncomp == 0:
+                        w_sdk = f"WARN_HIGH_SDK_NO_FRAMEWORKS:{base['sdk_version']}"
+                        if w_sdk not in warnings:
+                            warnings.append(w_sdk)
+
+            exp_bid = expected_bids.get(member)
+            cd_id = m_info.get("cd_ident")
+            if exp_bid and _has_xcode_macro(exp_bid):
+                unexpanded_macros.append({"binary": rel, "field": "CFBundleIdentifier", "bundle_id": exp_bid})
+                w_mac = f"WARN_UNEXPANDED_XCODE_MACRO:{rel}"
+                if w_mac not in warnings:
+                    warnings.append(w_mac)
+            if exp_bid and cd_id and cd_id != exp_bid:
+                cd_mismatches.append({"binary": rel, "cd_ident": str(cd_id), "bundle_id": exp_bid})
+                w_cd = f"WARN_CD_IDENT_MISMATCH:{rel}"
+                if w_cd not in warnings:
+                    warnings.append(w_cd)
 
             if m_info["is_arm64e"] and "WARN_ARM64E_ABI" not in warnings:
                 warnings.append("WARN_ARM64E_ABI")
@@ -541,6 +853,9 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                 padding_fail = padding_fail or f"UNSIGNED_NO_4K_PAD:{rel}(pad={m_info['header_pad_bytes']}B,fat={m_info['is_fat']})"
 
             all_entitlements.update(m_info["entitlement_keys"])
+            for ek in m_info["entitlement_keys"]:
+                if _is_private_entitlement(ek):
+                    priv_entitlements.add(ek)
             if "UnityFramework" in rel:
                 engines.add("Unity")
             if "Flutter.framework" in rel:
@@ -548,10 +863,24 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
 
             for dl in m_info["linked_dylibs"]:
                 dp = str(dl["path"])
+                dp_low = dp.lower()
                 is_weak = bool(dl["weak"])
                 fw_m = re.search(r"/([^/]+)\.framework/", dp)
                 short = fw_m.group(1) if fw_m else Path(dp).name
                 fw_set.add(short)
+                # DU-274/DU-434: Flag non-weak @rpath/*.dylib missing from Payload/*.app/Frameworks/
+                # (e.g. SameBoy libswiftCoreMedia, or Xcode 16 ENABLE_DEBUG_DYLIB=YES *.debug.dylib).
+                if idx == 0 and not is_weak and dp.startswith("@rpath/") and dp_low.endswith(".dylib"):
+                    rname = Path(dp).name
+                    if rname not in bundled_rpath_names and rname not in missing_rpath:
+                        missing_rpath.append(rname)
+                        w_rp = f"WARN_MISSING_RPATH_DYLIB:{rname}"
+                        if w_rp not in warnings:
+                            warnings.append(w_rp)
+                        if rname.lower().endswith(".debug.dylib"):
+                            w_dbg = f"WARN_XCODE16_DEBUG_DYLIB:{rname}"
+                            if w_dbg not in warnings:
+                                warnings.append(w_dbg)
                 if short in ("Metal", "MetalKit", "SceneKit"):
                     engines.add("Metal")
                 elif short == "UnityFramework":
@@ -560,6 +889,13 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                     engines.add("Flutter")
                 elif short == "WebKit":
                     engines.add("WKWebView")
+
+                if not is_weak and any(pat in dp_low for pat in INJECTED_DYLIB_PATTERNS):
+                    if short not in injected_dylibs:
+                        injected_dylibs.append(short)
+                    w_inj = f"WARN_UNWEAKENED_INJECTED_DYLIB:{short}"
+                    if w_inj not in warnings:
+                        warnings.append(w_inj)
 
                 if short == "CoreMotion" and "WARN_COREMOTION" not in warnings:
                     warnings.append("WARN_COREMOTION")
@@ -578,6 +914,15 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                     if w_pf not in warnings:
                         warnings.append(w_pf)
 
+        if "Flutter" in engines:
+            base["flutter_impeller"] = True
+            if "WARN_FLUTTER_IMPELLER" not in warnings:
+                warnings.append("WARN_FLUTTER_IMPELLER")
+        for pek in sorted(priv_entitlements):
+            w_pe = f"WARN_PRIVATE_ENTITLEMENT:{pek}"
+            if w_pe not in warnings:
+                warnings.append(w_pe)
+
         for cap in base["required_capabilities"]:
             if cap in ("telephony", "sms") and "WARN_TELEPHONY_CAPABILITY" not in warnings:
                 warnings.append("WARN_TELEPHONY_CAPABILITY")
@@ -588,24 +933,34 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
 
         base["encrypted_binaries"] = encrypted_bins
         base["entitlement_keys"] = sorted(all_entitlements)
+        base["private_entitlements"] = sorted(priv_entitlements)
+        base["unweakened_injected_dylibs"] = injected_dylibs
+        base["cd_ident_mismatches"] = cd_mismatches
+        base["unexpanded_macros"] = unexpanded_macros
         base["frameworks"] = sorted(fw_set)
+        base["missing_rpath_dylibs"] = sorted(missing_rpath)
+        base["missing_debug_dylibs"] = sorted(n for n in missing_rpath if n.lower().endswith(".debug.dylib"))
         base["engine_tags"] = sorted(engines)
         base["warnings"] = warnings
 
         if encrypted_bins:
             base["verdict_code"] = "FAIL_ENCRYPTED_IPA"
             base["reject_reason"] = f"FAIRPLAY_CRYPTID_NONZERO:{','.join(encrypted_bins)}"
+            base["compat_grade"] = _compute_compat_grade(base)
             return base
         if arch_fail or not base["arm64"]:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
             base["reject_reason"] = arch_fail or "NO_ARM64_SLICE"
+            base["compat_grade"] = _compute_compat_grade(base)
             return base
         if padding_fail:
             base["verdict_code"] = "FAIL_CODESIGN_PADDING"
             base["reject_reason"] = padding_fail
+            base["compat_grade"] = _compute_compat_grade(base)
             return base
 
         base["static_status"] = "READY_FOR_DEVICE"
+        base["compat_grade"] = _compute_compat_grade(base)
         return base
 
 
@@ -736,6 +1091,77 @@ def analyze_png_screenshot(data: bytes) -> dict[str, Any]:
     }
 
 
+def parse_arp_oui_candidates(arp_text: str, oui_prefixes: Sequence[str] = ("0:3:7f:", "00:03:7f:")) -> list[str]:
+    """Extract RFC1918 IPv4 candidates matching Qualcomm ath11k OUI, sorted newest-DHCP-first."""
+    found: set[str] = set()
+    for line in arp_text.splitlines():
+        low = line.lower()
+        if not any(p in low for p in oui_prefixes):
+            continue
+        m = re.search(r"\((\d{1,3}(?:\.\d{1,3}){3})\)", line)
+        if m and PRIVATE_IPV4_RE.fullmatch(m.group(1)):
+            found.add(m.group(1))
+    return sorted(found, key=lambda ip: tuple(int(x) for x in ip.split(".")), reverse=True)
+
+
+def discover_debugd_host(token: str, debugd_port: int = 8089, arp_text: str | None = None) -> str:
+    """Fast `<1 s` LAN discovery via local ARP cache OUI `0:3:7f` -> `/api/status` probe."""
+    if arp_text is None:
+        try:
+            arp_text = subprocess.check_output(["arp", "-an"], text=True, timeout=3.0)
+        except (OSError, subprocess.SubprocessError):
+            arp_text = ""
+    for ip in parse_arp_oui_candidates(arp_text):
+        rpc = LiveDeviceRpc(ip, 8088, debugd_port, token, timeout=1.5)
+        try:
+            st, _, raw = rpc.debugd_req("GET", "/api/status")
+            if st == 200 and b"uptime_ms" in raw:
+                return ip
+        except Exception:
+            continue
+    return ""
+
+
+def _run_ui_steps(
+    rpc: LiveDeviceRpc,
+    steps: Sequence[dict[str, Any]],
+    app_run_dir: Path,
+) -> tuple[int, int]:
+    """Execute scripted UI interaction steps (`tap`, `swipe`, `key`, `sleep`, `shot`)."""
+    executed = 0
+    ok_count = 0
+    for idx, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            continue
+        op = str(step.get("op") or "").strip().lower()
+        executed += 1
+        if op == "sleep":
+            dur = max(0.0, min(float(step.get("seconds", 0.5)), 30.0))
+            time.sleep(dur)
+            ok_count += 1
+        elif op in ("tap", "swipe", "key"):
+            params: dict[str, Any] = {"op": op}
+            for k in ("panel", "x", "y", "x0", "y0", "x1", "y1", "ms", "steps", "name", "repeat_after_ms"):
+                if k in step and step[k] is not None:
+                    params[k] = step[k]
+            code, _, _ = rpc.debugd_req("POST", "/api/input", params)
+            if code == 200:
+                ok_count += 1
+            after_s = max(0.0, min(float(step.get("wait_s", 0.0)), 15.0))
+            if after_s > 0.0:
+                time.sleep(after_s)
+        elif op == "shot":
+            label = re.sub(r"[^A-Za-z0-9._-]+", "-", str(step.get("label") or f"step-{idx:02d}")).strip("-")
+            panel = str(step.get("panel") or "inner")
+            code, _, raw = rpc.debugd_req(
+                "GET", "/api/screenshot", {"panel": panel, "scale": 2, "format": "png", "quality": 85}
+            )
+            if code == 200 and raw:
+                (app_run_dir / f"ui-{idx:02d}-{label}.png").write_bytes(raw)
+                ok_count += 1
+    return executed, ok_count
+
+
 class LiveDeviceRpc:
     """Thin wrapper over `:8088` (`ZizhanInstaller` v2) and `:8089` (`zizhand`)."""
 
@@ -756,8 +1182,9 @@ class LiveDeviceRpc:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, headers=headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=self.timeout) as resp:
                 return int(resp.status), {k.lower(): v for k, v in resp.headers.items()}, resp.read()
         except urllib.error.HTTPError as exc:
             return int(exc.code), {}, exc.read()
@@ -863,6 +1290,7 @@ def execute_single_ipa(
     git_sha: str = "unknown",
     os_trial: str = "unknown",
     boot_flags: str = "default",
+    ui_steps: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run full 4-stage pipeline (Preflight -> Stage/Launch -> Attribution -> Artifacts) for one `.ipa`."""
     assert_outside_repo(work_dir, "work-dir")
@@ -959,7 +1387,15 @@ def execute_single_ipa(
     if not assume_installed:
         rpc.debugd_req("POST", "/api/open", {"target": "unlock"})
         rpc.debugd_req("POST", "/api/open", {"target": "bundle:com.zizhan.installer"})
-        up_code, up_msg = rpc.stream_upload_ipa(ipa_path, f"{pf['app_slug']}.ipa")
+        # Wait briefly for ZizhanInstaller :8088 HTTP server to finish binding after launch
+        up_code, up_msg = 0, "connect_failed"
+        for _attempt in range(5):
+            try:
+                up_code, up_msg = rpc.stream_upload_ipa(ipa_path, "00-current.ipa")
+                break
+            except (ConnectionRefusedError, OSError) as exc:
+                up_code, up_msg = 0, str(exc)
+                time.sleep(1.0)
         if up_code != 200:
             res = _make_fail_result(
                 ts_slug, git_sha, os_trial, boot_flags, pf, "FAIL_ENTITLEMENT_SANDBOX",
@@ -969,7 +1405,8 @@ def execute_single_ipa(
             return res
 
         if auto_tap_installer:
-            rpc.debugd_req("POST", "/api/input", {"op": "tap", "panel": "inner", "x": 540, "y": 420, "ms": 60})
+            time.sleep(1.5)
+            rpc.debugd_req("POST", "/api/input", {"op": "tap", "panel": "inner", "x": 656, "y": 956, "ms": 60})
 
         inst_deadline = time.monotonic() + install_timeout
         inst_logs = bytearray()
@@ -1035,6 +1472,17 @@ def execute_single_ipa(
             survived_s = round(survive_seconds, 2)
             break
         time.sleep(min(poll_interval, max(0.02, survive_seconds - elapsed)))
+
+    # Optional scripted multi-step UI interaction before final screenshot & triage
+    ui_steps_executed = 0
+    ui_steps_ok = 0
+    if not crashed_early and ui_steps:
+        ui_steps_executed, ui_steps_ok = _run_ui_steps(rpc, ui_steps, app_run_dir)
+        k_code, k_hdrs, k_chunk = rpc.debugd_req("GET", "/api/klog", {"zone": 0, "since": launch_cursor, "max": 65536})
+        if k_code == 200 and k_chunk:
+            win_logs.extend(k_chunk)
+            if crash_marker_re.search(win_logs.decode("latin-1", errors="replace")):
+                crashed_early = True
 
     win_text = win_logs.decode("latin-1", errors="replace")
     (app_run_dir / "window-klog.txt").write_text(scrub_text(win_text, src, [token]), encoding="utf-8")
@@ -1118,6 +1566,8 @@ def execute_single_ipa(
         "content_rows": png_stats.get("content_rows", 0),
         "sampled_on_hang": sampled_on_hang,
         "crash_top_symbol": crash_top_symbol,
+        "ui_steps_executed": ui_steps_executed,
+        "ui_steps_ok": ui_steps_ok,
     }
     _save_run_result(app_run_dir, res, src, token)
     return res
@@ -1284,7 +1734,9 @@ def _resolve_ipa_inputs(ipa: str | None, ipa_dir: str | None, src: Path) -> list
     d = Path(raw_dir) if raw_dir else (src / "work/ipa-compat/ipas")
     if not d.is_dir():
         return []
-    return sorted(p for p in d.iterdir() if p.is_file() and p.name.lower().endswith(".ipa"))
+    return sorted(
+        p for p in d.iterdir() if p.is_file() and p.name.lower().endswith((".ipa", ".tipa"))
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1295,9 +1747,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pf = sub.add_parser("preflight", help="Pure-host static Mach-O / cryptid / Info.plist preflight")
     sp_pf.add_argument("--ipa", default="", help="Single .ipa file path")
     sp_pf.add_argument("--ipa-dir", default="", help="Directory of .ipa files (default: $ZIZHAN_IPA_DIR)")
+    sp_pf.add_argument("--batch-dir", default="", help="Recursively scan directory of .ipa files for batch matrix export (DU-246)")
     sp_pf.add_argument("--work-dir", default="", help="External work dir (default: $ZIZHAN_SRC/work/ipa-compat)")
     sp_pf.add_argument("--dsc-dir", default=os.environ.get("ZIZHAN_DSC_DIR", ""), help="Optional extracted DSC_DIR")
     sp_pf.add_argument("--out", default="", help="Optional preflight JSON output path (must be outside repo)")
+    sp_pf.add_argument("--export-md", default="", help="Optional Markdown compatibility table export path (must be outside repo)")
+    sp_pf.add_argument("--report-zh", action="store_true", help="Print graded Chinese compatibility report")
     sp_pf.add_argument("--quiet", action="store_true")
 
     # 2. run
@@ -1320,6 +1775,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--git-sha", default="unknown", help="Kernel/repo Git SHA tag for matrix history")
     sp_run.add_argument("--os-trial", default="unknown", help="OS image tag for matrix history")
     sp_run.add_argument("--boot-flags", default="default", help="Boot arguments tag for matrix history")
+    sp_run.add_argument("--ui-steps", default="", help="Optional JSON file of scripted UI steps (tap/swipe/key/sleep/shot)")
     sp_run.add_argument("--quiet", action="store_true")
 
     # 3. matrix
@@ -1339,15 +1795,52 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.subcmd == "preflight":
         out_p = assert_outside_repo(args.out, "out") if args.out else (work_dir / "preflight.json")
-        ipas = _resolve_ipa_inputs(args.ipa or None, args.ipa_dir or None, src)
+        md_p = assert_outside_repo(args.export_md, "export-md") if getattr(args, "export_md", "") else None
+        if getattr(args, "batch_dir", ""):
+            bdir = Path(args.batch_dir)
+            ipas = (
+                sorted(p for p in bdir.rglob("*") if p.is_file() and p.name.lower().endswith((".ipa", ".tipa")))
+                if bdir.is_dir()
+                else []
+            )
+        else:
+            ipas = _resolve_ipa_inputs(args.ipa or None, args.ipa_dir or None, src)
         dsc_p = Path(args.dsc_dir) if args.dsc_dir else None
         items = [preflight_ipa(p, dsc_dir=dsc_p) for p in ipas]
-        payload = {"schema": PREFLIGHT_SCHEMA, "count": len(items), "items": items}
+        grade_counts: dict[str, int] = {
+            "A_NATIVE_READY": 0,
+            "B_READY_WITH_WARNINGS": 0,
+            "C_HIGH_RISK": 0,
+            "F_REJECTED": 0,
+        }
+        for it in items:
+            g = str(it.get("compat_grade") or "F_REJECTED")
+            grade_counts[g] = grade_counts.get(g, 0) + 1
+        batch_summary = summarize_preflight_batch(items)
+        payload = {
+            "schema": PREFLIGHT_SCHEMA,
+            "count": len(items),
+            "grade_counts": grade_counts,
+            "unique_bundle_ids": batch_summary["unique_bundle_ids"],
+            "duplicate_bundle_ids": batch_summary["duplicate_bundle_ids"],
+            "sdk_distribution": batch_summary["sdk_distribution"],
+            "min_os_distribution": batch_summary["min_os_distribution"],
+            "top_warnings": batch_summary["top_warnings"],
+            "top_reject_reasons": batch_summary["top_reject_reasons"],
+            "items": items,
+        }
         if out_p is not None:
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", src), encoding="utf-8")
+        md_text = scrub_text(format_preflight_report_zh(items), src)
+        if md_p is not None:
+            md_p.parent.mkdir(parents=True, exist_ok=True)
+            md_p.write_text(md_text, encoding="utf-8")
         if not args.quiet:
-            sys.stdout.write(scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", src))
+            if getattr(args, "report_zh", False):
+                sys.stdout.write(md_text)
+            else:
+                sys.stdout.write(scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", src))
         return 0 if all(it["static_status"] == "READY_FOR_DEVICE" for it in items) else 1
 
     if args.subcmd == "run":
@@ -1360,13 +1853,24 @@ def main(argv: list[str] | None = None) -> int:
             if tf.is_file():
                 tok = tf.read_text(encoding="utf-8", errors="ignore").strip()
         dsc_p = Path(args.dsc_dir) if args.dsc_dir else None
+        ui_steps_list: list[dict[str, Any]] = []
+        if args.ui_steps:
+            loaded_steps = json.loads(Path(args.ui_steps).read_text(encoding="utf-8"))
+            if not isinstance(loaded_steps, list):
+                raise SystemExit("--ui-steps JSON must be a list of step objects")
+            ui_steps_list = loaded_steps
+        resolved_host = args.host.strip()
+        if resolved_host.lower() == "auto" and not args.dry_run:
+            resolved_host = discover_debugd_host(tok, debugd_port=args.debugd_port)
+            if not resolved_host:
+                raise SystemExit("Unable to auto-discover phone debugd host via ARP OUI 0:3:7f")
         results: list[dict[str, Any]] = []
         for p in ipas:
             r = execute_single_ipa(
                 ipa_path=p,
                 work_dir=work_dir,
                 src=src,
-                host=args.host.strip(),
+                host=resolved_host,
                 installer_port=args.installer_port,
                 debugd_port=args.debugd_port,
                 token=tok,
@@ -1381,6 +1885,7 @@ def main(argv: list[str] | None = None) -> int:
                 git_sha=args.git_sha,
                 os_trial=args.os_trial,
                 boot_flags=args.boot_flags,
+                ui_steps=ui_steps_list,
             )
             results.append(r)
 

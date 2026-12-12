@@ -8,32 +8,54 @@
 
 typedef struct {
     uint32_t regs[0x16000 / 4];
+    uint32_t trace_offs[64];
+    uint32_t trace_vals[64];
+    unsigned trace_len;
 } FakeMmio;
 
 static uint32_t fake_rd(void *ctx, uint32_t off) {
     FakeMmio *m = (FakeMmio *)ctx;
-    if (off / 4 >= sizeof(m->regs) / sizeof(m->regs[0])) return 0;
+    if (off / 4 >= sizeof(m->regs) / sizeof(m->regs[0])) {
+        return 0;
+    }
     return m->regs[off / 4];
 }
 
 static void fake_wr(void *ctx, uint32_t off, uint32_t v) {
     FakeMmio *m = (FakeMmio *)ctx;
-    if (off / 4 >= sizeof(m->regs) / sizeof(m->regs[0])) return;
+    if (off / 4 >= sizeof(m->regs) / sizeof(m->regs[0])) {
+        return;
+    }
+    if (m->trace_len < 64u) {
+        m->trace_offs[m->trace_len] = off;
+        m->trace_vals[m->trace_len] = v;
+        m->trace_len++;
+    }
     m->regs[off / 4] = v;
     /* Simulate hardware lock/ready bits */
-    if (off == 0x131dcu) { /* GDSCR */
-        if (!(v & 1u)) m->regs[off / 4] |= 0x80000000u;
-        else m->regs[off / 4] &= ~0x80000000u;
+    if (off == 0x131dcu || off == 0x11004u) { /* GDSCR */
+        if (!(v & 1u)) {
+            m->regs[off / 4] |= 0x80000000u;
+        } else {
+            m->regs[off / 4] &= ~0x80000000u;
+        }
     } else if (off == 0x0004u && v == 1u) { /* PLL0 RUN -> LOCK_DET */
         m->regs[0] |= 0x80000000u;
+    } else if (off == 0x3004u && v == 1u) { /* PLL3 RUN -> LOCK_DET */
+        m->regs[0x3000u / 4] |= 0x80000000u;
     } else if (off == 0x10034u || off == 0x10018u || off == 0x13194u ||
-               off == 0x1104cu || off == 0x15104u || off == 0x13000u || off == 0x13024u) {
+               off == 0x1104cu || off == 0x15104u || off == 0x13000u || off == 0x13024u ||
+               off == 0x13174u || off == 0x11018u) {
         m->regs[off / 4] &= ~1u; /* CMD_RCGR update complete */
     } else if (off == 0x13164u || off == 0x1316cu || off == 0x131acu || off == 0x13048u ||
                off == 0x13018u || off == 0x13020u || off == 0x1303cu || off == 0x13044u ||
-               off == 0x15100u || off == 0x1511cu || off == 0x15120u) {
-        if (v & 1u) m->regs[off / 4] &= ~0x80000000u;
-        else m->regs[off / 4] |= 0x80000000u;
+               off == 0x15100u || off == 0x1511cu || off == 0x15120u ||
+               off == 0x1318cu || off == 0x11048u || off == 0x11038u || off == 0x11030u) {
+        if (v & 1u) {
+            m->regs[off / 4] &= ~0x80000000u;
+        } else {
+            m->regs[off / 4] |= 0x80000000u;
+        }
     } else if (off == 0x0010u && (v & 1u)) { /* CSID reset -> TOP_IRQ_STATUS bit 0 */
         m->regs[0x7cu / 4] |= 1u;
     }
@@ -97,6 +119,62 @@ int main(void) {
     zizhan_csid_lite_stop_rdi0(&csid_ops);
     assert((csid.regs[0x500u / 4] & 0x80000000u) == 0u);
 
+    /* 3b. F-05 IMX766 CSID diagnostics (cam_ife_csid_lite680.h layout). */
+    zizhan_csid_lite_start_rdi0_vc(&csid_ops, 0u, 3u, 0x0210u, 0, 1, 2u);
+    assert(((csid.regs[0x500u / 4] >> 22) & 0x1fu) == 2u);              /* RDI_CFG0 VC */
+    assert(((csid.regs[0x500u / 4] >> 16) & 0x3fu) == ZIZHAN_CAM_DT_RAW10);
+    zizhan_csid_lite_arm_diag(&csid_ops, 0u, 1);
+    /* LONG_EN | DT 0x2b << 4 | VC 0 << 10 | CPHY_EN | DT 0x2b << 20 | VC 0 << 26 */
+    assert(csid.regs[0x208u / 4] == (1u | (0x2bu << 4) | (1u << 2) | (0x2bu << 20)));
+    assert(zizhan_csid_rx_capture_ctrl(3u, 0x2bu, 0) == (1u | (0x2bu << 4) | (3u << 10)));
+    assert((csid.regs[0xf0u / 4] & ZIZHAN_CSID_RDI_INPUT_SOF) && (csid.regs[0xf0u / 4] & ZIZHAN_CSID_RDI_RUP_DONE));
+    {
+        /* The attended-run value: trios 0..2 SOT+EOT, no PHY error, UNMAPPED_VC_DT. */
+        ZizhanCsidRxDiag d;
+        zizhan_csid_rx_decode(0x400077u, (0x12u << 16) | 2560u, &d);
+        assert(d.sot_lanes == 7u && d.eot_lanes == 7u && !d.phy_error && d.unmapped && !d.mmapped);
+        assert(d.unmapped_dt == 0x12u && d.unmapped_vc == 0u && d.unmapped_wc == 2560u);
+
+        ZizhanCsidSnapshot s;
+        uint8_t vc = 0xffu;
+        memset(&s, 0, sizeof(s));
+        /* (a) only embedded data seen unmapped, nothing on VC0/RAW10: no remap, name the stage */
+        s.rx_irq = 0x400077u;
+        s.unmap_hdr0 = (0x12u << 16) | 2560u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_NO_IMAGE_DT && vc == 0xffu);
+        /* (b) RAW10 full lines on VC1, none on VC0: remap to VC1 */
+        s.unmap_hdr0 = (1u << 22) | (0x2bu << 16) | 2560u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_VC_REMAP && vc == 1u);
+        /* (b') PDAF (DT 0x30) on VC1 never remaps */
+        vc = 0xffu;
+        s.unmap_hdr0 = (1u << 22) | (0x30u << 16) | 2560u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_NO_IMAGE_DT && vc == 0xffu);
+        /* (c) VC0 RAW10 lines arrive but wider than the write-master stride (e.g. DOL line info) */
+        s.cap_long0 = (0x2bu << 16) | 2600u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_LINE_WIDTH);
+        /* (d) right lines, RDI0 overflow / CCIF violation */
+        s.cap_long0 = (0x2bu << 16) | 2560u;
+        s.rdi_irq = ZIZHAN_CSID_RDI_INPUT_SOF | ZIZHAN_CSID_RDI_CCIF_VIOL;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_RDI_OVERFLOW);
+        /* (e) height violation */
+        s.rdi_irq = ZIZHAN_CSID_RDI_INPUT_SOF | ZIZHAN_CSID_RDI_HEIGHT_VIOL;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_FRAME_GEOMETRY);
+        /* (f) RDI0 accepted bytes, no buf_done: VFE-lite write master */
+        s.rdi_irq = ZIZHAN_CSID_RDI_INPUT_SOF | ZIZHAN_CSID_RDI_INPUT_EOF;
+        s.bytes_ping = 2560u * 1536u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_WRITE_MASTER);
+        /* (g) buf_done wins; missing trio and CRC errors are link classes */
+        s.buf_done = 0x2u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_NONE);
+        s.buf_done = 0u;
+        s.rx_irq = 0x400033u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_NO_LINK);
+        s.rx_irq = 0x480077u;
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, &vc) == ZIZHAN_CSID_FAIL_PHY_ERROR);
+        assert(strcmp(zizhan_csid_fail_name(ZIZHAN_CSID_FAIL_VC_REMAP), "vc-remap") == 0);
+    }
+    zizhan_csid_lite_stop_rdi0(&csid_ops);
+
     ZizhanCamCcOps vfe_ops = {&vfe, fake_rd, fake_wr, fake_pause, 100};
     zizhan_vfe_lite_wm0_start(&vfe_ops, 0x9f500000u, 768u, 1712u, 0);
     assert(vfe.regs[0x404u / 4] == 0x9f500000u && vfe.regs[0x400u / 4] == 1u);
@@ -104,6 +182,108 @@ int main(void) {
     assert(vfe.regs[0x404u / 4] == 0x009f5000u && vfe.regs[0x400u / 4] == 0x10001u);
     zizhan_vfe_lite_wm0_stop(&vfe_ops);
     assert(vfe.regs[0x400u / 4] == 0u);
+
+    /* 3b. Full IFE_0 / VFE_0 WM24 + CSID_0 BIT(14) buf_done + CAM_CC PLL3/IFE0 clocks */
+    {
+        ZizhanCsidSnapshot s;
+        memset(&s, 0, sizeof(s));
+        s.buf_done = (1u << 14);
+        assert(zizhan_csid_classify(&s, 3u, 0u, 2560u, NULL) == ZIZHAN_CSID_FAIL_NONE);
+        FakeMmio vfe0;
+        memset(&vfe0, 0, sizeof(vfe0));
+        ZizhanCamCcOps vfe0_ops = {&vfe0, fake_rd, fake_wr, fake_pause, 100};
+        zizhan_vfe0_wm24_start(&vfe0_ops, 0x9f540000u, 1536u, 2560u, 0);
+        assert(vfe0.regs[0x2604u / 4] == 0x9f540000u && vfe0.regs[0x2608u / 4] == 3932160u);
+        assert(vfe0.regs[0x260cu / 4] == ((1536u << 16) | (2560u >> 4)) && vfe0.regs[0x2614u / 4] == 2560u);
+        assert(vfe0.regs[0x2600u / 4] == 1u);
+        zizhan_vfe0_wm24_start(&vfe0_ops, 0x9f540000u, 1536u, 2560u, 1);
+        assert(vfe0.regs[0x2604u / 4] == 0x9f540000u && vfe0.regs[0x2608u / 4] == 3932160u);
+        assert(vfe0.regs[0x260cu / 4] == 0x0000ffffu && vfe0.regs[0x2614u / 4] == 2560u);
+        assert(vfe0.regs[0x2600u / 4] == ((1u << 16) | 1u));
+        zizhan_vfe0_wm24_start(&vfe0_ops, 0x9f540000u, 1536u, 2560u, 2);
+        assert(vfe0.regs[0x2604u / 4] == 0x9f540000u && vfe0.regs[0x260cu / 4] == ((1536u << 16) | 2560u));
+        assert(vfe0.regs[0x2600u / 4] == 1u);
+        zizhan_vfe0_wm24_stop(&vfe0_ops);
+        assert(vfe0.regs[0x2600u / 4] == 0u);
+        /* Verify VFE_0 BUS_WM_CGC_OVERRIDE (no undocumented TOP 0x18..0x20 writes), constraint debug
+         * selector, and 2-buffer FIFO pre-queue (DU-14 Carbon R3) */
+        assert(vfe0.regs[0x0018u / 4] == 0u && vfe0.regs[0x001cu / 4] == 0u && vfe0.regs[0x0020u / 4] == 0u);
+        assert(vfe0.regs[0x0c08u / 4] == 0x07ffffffu);
+        assert(vfe0.regs[0x2680u / 4] == 0x00000b00u);
+        memset(&vfe0, 0, sizeof(vfe0));
+        zizhan_vfe0_wm24_start_dual(&vfe0_ops, 0x9f540000u, 0x9f900000u, 1536u, 2560u, 5);
+        assert(vfe0.regs[0x0018u / 4] == 0u && vfe0.regs[0x001cu / 4] == 0u && vfe0.regs[0x0020u / 4] == 0u);
+        assert(vfe0.regs[0x0c08u / 4] == 0x07ffffffu);
+        assert(vfe0.regs[0x260cu / 4] == ((1536u << 16) | (2560u >> 4)) && vfe0.regs[0x2600u / 4] == 1u);
+        assert(vfe0.trace_len >= 3u);
+        assert(vfe0.trace_offs[vfe0.trace_len - 3u] == 0x2600u && vfe0.trace_vals[vfe0.trace_len - 3u] == 1u);
+        assert(vfe0.trace_offs[vfe0.trace_len - 2u] == 0x2604u && vfe0.trace_vals[vfe0.trace_len - 2u] == 0x9f540000u);
+        assert(vfe0.trace_offs[vfe0.trace_len - 1u] == 0x2604u && vfe0.trace_vals[vfe0.trace_len - 1u] == 0x9f900000u);
+
+        /* Verify IFE_0 clocks never hot-pulse CAM_CC_IFE_0_BCR (+0x11000) and gdsc_reset power-cycles
+         * ife_0_gdsc (+0x11004) cleanly with branch clocks gated off first */
+        memset(&camcc, 0, sizeof(camcc));
+        unsigned ife_stage = 0;
+        assert(zizhan_camcc_ife0_clocks_on(&cc, &ife_stage) == ZizhanCamCcOk && ife_stage == 4u);
+        for (unsigned ti = 0; ti < camcc.trace_len; ++ti) {
+            assert(camcc.trace_offs[ti] != 0x11000u);
+        }
+        assert(camcc.regs[0x11000u / 4] == 0u);
+        camcc.trace_len = 0u;
+        assert(zizhan_camcc_ife0_gdsc_reset(&cc) == ZizhanCamCcOk);
+        unsigned saw_gdsc_off = 0u, saw_gdsc_on = 0u;
+        for (unsigned ti = 0; ti < camcc.trace_len; ++ti) {
+            assert(camcc.trace_offs[ti] != 0x11000u);
+            if (camcc.trace_offs[ti] == 0x11004u && (camcc.trace_vals[ti] & 1u) != 0u) {
+                saw_gdsc_off = 1u;
+            }
+            if (saw_gdsc_off && camcc.trace_offs[ti] == 0x11004u && (camcc.trace_vals[ti] & 1u) == 0u) {
+                saw_gdsc_on = 1u;
+            }
+        }
+        assert(saw_gdsc_off == 1u && saw_gdsc_on == 1u);
+        assert((camcc.regs[0x11030u / 4] & 0x80000001u) == 1u);
+        zizhan_camcc_ife0_clocks_off(&cc);
+
+        /* Verify CSID_0 RDI0: mode=0 (camss DECODE_PAYLOAD + pass-through CROP/DROP) & mode=5 (CamX
+         * DECODE_RAW10 + crop/drop off + ERR_RECOVERY_CFG0 after PATH_EN), FORMAT_MEASURE_EN, zero +0x540 */
+        FakeMmio csid0;
+        memset(&csid0, 0, sizeof(csid0));
+        ZizhanCamCcOps csid0_ops = {&csid0, fake_rd, fake_wr, fake_pause, 100};
+        zizhan_csid0_start_rdi0_vc(&csid0_ops, 0u, 3u, 0x0210u, 1, 0u);
+        assert((csid0.regs[0x500u / 4] & ((1u << 6) | (1u << 8))) == 0u);
+        assert(((csid0.regs[0x500u / 4] >> 12) & 0xfu) == ZIZHAN_CAM_DEC_PAYLOAD);
+        assert((csid0.regs[0x500u / 4] & 0x80000000u) != 0u);
+        assert((csid0.regs[0x510u / 4] & (0xfu << 5)) == (0xfu << 5));
+        assert((csid0.regs[0x510u / 4] & (1u << 3)) != 0u);
+        assert((csid0.regs[0x510u / 4] & (1u << 10)) == 0u);
+        assert(csid0.regs[0x540u / 4] == 0u && csid0.regs[0x544u / 4] == 0u);
+        assert(csid0.regs[0x580u / 4] == 0x1fu);
+        assert(csid0.regs[0x504u / 4] == 1u && csid0.regs[0x018u / 4] == ((1u << 4) | (1u << 20)));
+        assert(csid0.trace_len >= 2u);
+        assert(csid0.trace_offs[csid0.trace_len - 2u] == 0x018u &&
+               csid0.trace_vals[csid0.trace_len - 2u] == ((1u << 4) | (1u << 20)));
+        assert(csid0.trace_offs[csid0.trace_len - 1u] == 0x504u &&
+               csid0.trace_vals[csid0.trace_len - 1u] == 1u);
+
+        memset(&csid0, 0, sizeof(csid0));
+        zizhan_csid0_start_rdi0_vc_ex(&csid0_ops, 0u, 3u, 0x0210u, 1, 0u, 1);
+        assert(((csid0.regs[0x500u / 4] >> 12) & 0xfu) == ZIZHAN_CAM_DEC_RAW10);
+        assert((csid0.regs[0x510u / 4] & ((0xfu << 5) | (1u << 10))) == 0u);
+        assert((csid0.regs[0x510u / 4] & ((1u << 3) | (1u << 15))) == ((1u << 3) | (1u << 15)));
+        assert(csid0.regs[0x540u / 4] == 0u && csid0.regs[0x514u / 4] == 0x9u && csid0.regs[0x580u / 4] == 0x1fu);
+        unsigned path_en_idx = 0xffu, err_rec_idx = 0xffu;
+        for (unsigned ti = 0; ti < csid0.trace_len; ++ti) {
+            assert(csid0.trace_offs[ti] != 0x540u);
+            if (csid0.trace_offs[ti] == 0x500u && (csid0.trace_vals[ti] & 0x80000000u) != 0u) {
+                path_en_idx = ti;
+            }
+            if (csid0.trace_offs[ti] == 0x514u) {
+                err_rec_idx = ti;
+            }
+        }
+        assert(path_en_idx < err_rec_idx && err_rec_idx != 0xffu);
+    }
 
     /* 4. MIPI RAW10 unpack + Bayer statistics + RGB24 downsampler */
     static uint8_t frame[160 * 32];

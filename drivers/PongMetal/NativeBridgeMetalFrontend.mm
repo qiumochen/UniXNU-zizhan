@@ -1581,6 +1581,11 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 // creation threw and iconservicesagent aborted while rasterizing symbol glyphs. The GPU has no memory of its own; it shares the system's.
 - (uint64_t)dedicatedMemorySize {return 0;}
 - (uint64_t)sharedMemorySize {return [NSProcessInfo processInfo].physicalMemory;}
+- (uint64_t)recommendedMaxWorkingSetSize {
+    uint64_t quarter = [NSProcessInfo processInfo].physicalMemory / 4ULL;
+    const uint64_t cap = 256ULL * 1024ULL * 1024ULL;
+    return (quarter > 0ULL && quarter < cap) ? quarter : cap;
+}
 - (BOOL)isLowPower {return NO;}
 - (BOOL)isRemovable {return NO;}
 - (BOOL)isHeadless {return NO;}
@@ -1598,6 +1603,27 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 - (void)initWorkarounds {}
 - (NSString *)productName {return gName;}
 - (NSString *)vendorName {char name[64]={};nmb_device_vendor_name(gDevice,name,sizeof name);return [NSString stringWithUTF8String:name];}
+- (id)architecture {
+    static id cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = objc_lookUpClass("MTLArchitecture");
+        if (!cls) {
+            return;
+        }
+        id obj = ((id(*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+        SEL sRev = sel_registerName("initWithCPUType:cpuSubtype:revision:");
+        SEL sBase = sel_registerName("initWithCPUType:cpuSubtype:");
+        /* Match restored iPad7,11 (applegpu_g9p) so MTLLoader / MTLAssetUpgraderD
+         * never aborts on a nil target device architecture. */
+        if (obj && [obj respondsToSelector:sRev]) {
+            cached = ((id(*)(id, SEL, int32_t, int32_t, id))objc_msgSend)(obj, sRev, 0x1000013, 0x51, @"A0");
+        } else if (obj && [obj respondsToSelector:sBase]) {
+            cached = ((id(*)(id, SEL, int32_t, int32_t))objc_msgSend)(obj, sBase, 0x1000013, 0x51);
+        }
+    });
+    return cached;
+}
 - (MTLSize)maxThreadsPerThreadgroup {
  uint64_t s[3]={};if(!nmb_device_max_threads_per_threadgroup(gDevice,s))NBLOG(@"native-metal: maxThreadsPerThreadgroup: %@",lastError());
  return MTLSizeMake(s[0],s[1],s[2]);

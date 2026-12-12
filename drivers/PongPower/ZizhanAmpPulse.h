@@ -136,6 +136,30 @@ static inline int zizhan_pulse_arm(const ZizhanPulseOps *o,ZizhanPulseReceipt *r
  rc=zizhan_pulse_read(o,r,0x2018,&value);if(rc){return rc;}if(value!=0x3321){return ZizhanPulseReadback;}
  r->enabled=1;return 0;
 }
+/* Mid-session level switch on an already-armed amp (earpiece -12 dB <-> stereo Android 0 dB + 0x253).
+ * Dry mode leaves all amplifier/volume/gain registers untouched. */
+static inline int zizhan_pulse_set_level(const ZizhanPulseOps *o,ZizhanPulseReceipt *r,unsigned android_level){
+ if(!o||!r||!r->armed||r->disabled){return ZizhanPulseGuard;}
+ if(o->uncertain(o->context)){return ZizhanPulseIo;}
+ if(android_level&&!r->original_gain){
+  int rc=zizhan_pulse_read(o,r,0x6c04,&r->original_gain);
+  if(rc){return rc;}
+  if((r->original_gain&~0x3e0u)!=0x13u){return ZizhanPulseGuard;}
+ }
+ if(o->dry){return 0;}
+ uint32_t value=0;
+ const uint32_t volume=(r->original_volume&~0x3ff8u)|(android_level?0u:0x3f40u);
+ int rc=zizhan_pulse_write(o,r,0x6000,volume);if(rc){return rc;}
+ rc=zizhan_pulse_read(o,r,0x6000,&value);if(rc){return rc;}if(value!=volume){return ZizhanPulseReadback;}
+ if(android_level){
+  rc=zizhan_pulse_write(o,r,0x6c04,0x253);if(rc){return rc;}r->gain_set=1;
+  rc=zizhan_pulse_read(o,r,0x6c04,&value);if(rc){return rc;}if(value!=0x253){return ZizhanPulseReadback;}
+ }else if(r->gain_set){
+  rc=zizhan_pulse_write(o,r,0x6c04,r->original_gain);if(rc){return rc;}r->gain_set=0;
+  rc=zizhan_pulse_read(o,r,0x6c04,&value);if(rc){return rc;}if(value!=r->original_gain){return ZizhanPulseReadback;}
+ }
+ return 0;
+}
 /* Called every poll while data streams: any sticky or raw protection fault stops the window. */
 static inline int zizhan_pulse_hold_check(const ZizhanPulseOps *o,ZizhanPulseReceipt *r){
  if(!o||!r||!r->armed||r->disabled){return ZizhanPulseGuard;}

@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Deterministic mock-HTTP and offline host unit tests for tools/zizhan/mac/zizhan-pre-attended-smoke.py."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+import urllib.request
+import zlib
+
+REPO = Path(__file__).resolve().parents[3]
+SMOKE = REPO / "tools/zizhan/mac/zizhan-pre-attended-smoke.py"
+DOCTOR_TEST = REPO / "tools/zizhan/tests/zizhan-klog-doctor.py"
+
+
+def _load_build_klog():
+    spec = importlib.util.spec_from_file_location("klog_doc_test", DOCTOR_TEST)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.build_synthetic_klog
+
+
+BUILD_KLOG = _load_build_klog()
+
+
+def make_minimal_png(width: int = 8, height: int = 8) -> bytes:
+    """Create a valid minimal RGB PNG with non-zero pixel content."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    rows = []
+    for y in range(height):
+        row = bytearray([0])
+        for x in range(width):
+            row.extend([(x * 29 + y * 17) & 0xFF, 0x40, 0x90])
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+class MockDebugdState:
+    def __init__(
+        self,
+        *,
+        token: str = "test_smoke_token_123456",
+        user_present: int = 0,
+        freeze_compositor_after_wake: bool = False,
+        respawn_sb_on_brightness: bool = False,
+        inject_crash_on_brightness: bool = False,
+        drop_once_during_sleep: bool = False,
+        extra_klog_lines: list[str] | None = None,
+    ) -> None:
+        self.token = token
+        self.user_present = user_present
+        self.freeze_compositor_after_wake = freeze_compositor_after_wake
+        self.respawn_sb_on_brightness = respawn_sb_on_brightness
+        self.inject_crash_on_brightness = inject_crash_on_brightness
+        self.drop_once_during_sleep = drop_once_during_sleep
+        self.extra_klog_lines = list(extra_klog_lines or [])
+
+        self.inner_display_pwr = 1
+        self.zc_flipped_tag = 100
+        self.hot_ui_sb_execs = 1
+        self.woke_once = False
+        self.sleep_drop_remaining = 1 if drop_once_during_sleep else 0
+        self.inputs: list[dict[str, str]] = []
+        self.opened_urls: list[str] = []
+        self.reboot_target: str | None = None
+        self.png_bytes = make_minimal_png()
+
+    def build_klog(self) -> bytes:
+        return BUILD_KLOG(extra_lines=self.extra_klog_lines)
+
+    def status_dict(self) -> dict[str, object]:
+        return {
+            "uptime_ms": 42000,
+            "klog_total_bytes": len(self.build_klog()),
+            "pmsg_bytes": 0,
+            "autoreset_rem_s": 300,
+            "autoreset_pings": 5,
+            "batt_soc_pct": 95,
+            "batt_mv": 4200,
+            "batt_ma": -210,
+            "batt_charging": 0,
+            "lid_closed": 0,
+            "hall_override": -1,
+            "outer_active_view": 0,
+            "outer_w": 1080,
+            "outer_h": 2520,
+            "inner_display_pwr": self.inner_display_pwr,
+            "zc_flipped_tag": self.zc_flipped_tag,
+            "inner_w": 2160,
+            "inner_h": 1916,
+            "cpu_thermal_lvl": 0,
+            "gpu_thermal_lvl": 0,
+            "user_present": self.user_present,
+            "hot_ui_state": 0,
+            "hot_ui_sb_execs": self.hot_ui_sb_execs,
+            "hot_ui_rollbacks": 0,
+        }
+
+
+def start_mock_server(state: MockDebugdState) -> tuple[ThreadingHTTPServer, int]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def _check_auth(self) -> bool:
+            if not state.token:
+                return True
+            if self.headers.get("Authorization") != f"Bearer {state.token}":
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"unauthorized"}\n')
+                return False
+            return True
+
+        def _send_json(self, code: int, payload: object) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            if parsed.path == "/api/status":
+                if state.inner_display_pwr == 0 and state.sleep_drop_remaining > 0:
+                    state.sleep_drop_remaining -= 1
+                    # Simulate transient deep-sleep disconnect then wake with display off
+                    self.connection.close()
+                    return
+                self._send_json(200, state.status_dict())
+                return
+            if parsed.path == "/api/screenshot":
+                raw = state.png_bytes
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if parsed.path == "/api/klog":
+                blob = state.build_klog()
+                since = int(qs.get("since", "0"))
+                mx = int(qs.get("max", "65536"))
+                chunk = blob[since : since + mx]
+                nxt = since + len(chunk)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("X-Zizhan-Next-Seq", str(nxt))
+                self.send_header("X-Zizhan-Total-Seq", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self._send_json(404, {"ok": False})
+
+        def do_POST(self) -> None:
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            if parsed.path == "/api/keepalive":
+                self._send_json(200, {"ok": True})
+                return
+            if parsed.path == "/api/open":
+                target = qs.get("target", "")
+                state.opened_urls.append(target)
+                if target.startswith("http://127.0.0.1:"):
+                    try:
+                        with urllib.request.urlopen(target, timeout=2.0) as r:
+                            _ = r.read()
+                    except Exception:
+                        pass
+                    state.extra_klog_lines.extend(
+                        [
+                            "ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU route_policy=1->0",
+                            "ZIZHAN_AUDIO: StartIO result=0",
+                        ]
+                    )
+                elif target == "zizhancompat://audio/earpiece":
+                    state.extra_klog_lines.append(
+                        "ZIZHAN_COMPAT_AUTO: audio=earpiece status=category=1 mode=1(AVAudioSessionModeVoiceChat) port=1 active=1(0) aq_start=0 retried=0"
+                    )
+                elif target == "zizhancompat://audio/speaker":
+                    state.extra_klog_lines.append(
+                        "ZIZHAN_COMPAT_AUTO: audio=speaker status=category=1 mode=1(AVAudioSessionModeDefault) port=1 active=1(0) aq_start=0 retried=0"
+                    )
+                elif target == "zizhancompat://camera/sweep":
+                    state.extra_klog_lines.extend(
+                        [
+                            "IMX766 DIAG class=ok frames=12",
+                            "ZIZHAN_COMPAT_AUTO: camera_sweep 1x=960x720:42000 06x=960x720:38000 front=960x720:35000 pass=1",
+                        ]
+                    )
+                self._send_json(200, {"ok": True, "dispatched": target})
+                return
+            if parsed.path == "/api/reboot":
+                state.reboot_target = qs.get("target")
+                self._send_json(200, {"ok": True})
+                return
+            if parsed.path == "/api/input":
+                state.inputs.append(qs)
+                op = qs.get("op")
+                if op == "key" and qs.get("name") == "power":
+                    if state.inner_display_pwr == 1:
+                        state.inner_display_pwr = 0
+                    else:
+                        state.inner_display_pwr = 1
+                        state.woke_once = True
+                        if not state.freeze_compositor_after_wake:
+                            state.zc_flipped_tag += 4
+                elif op in ("swipe", "tap"):
+                    if not (state.woke_once and state.freeze_compositor_after_wake):
+                        state.zc_flipped_tag += 5
+                    # Brightness swipe around x0=1760
+                    if op == "swipe" and qs.get("x0") == "1760":
+                        if state.respawn_sb_on_brightness:
+                            state.hot_ui_sb_execs += 1
+                        if state.inject_crash_on_brightness:
+                            state.extra_klog_lines.extend(
+                                [
+                                    "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: '-[__NSCFNumber objectForKey:]: unrecognized selector'",
+                                    "*** First throw call stack:",
+                                    "(0x1c3fd67f4)",
+                                    "com.apple.xpc.launchd|2026-12-03 03:32:39.755922 (user/501/com.apple.backboardd [43]) <Notice>: exited due to SIGABRT | sent by backboardd[43]",
+                                    "com.apple.xpc.launchd|2026-12-06 18:48:45.332919 (user/501/com.apple.backboardd) <Notice>: Service only ran for 2 seconds. Pushing respawn out by 8 seconds.",
+                                ]
+                            )
+                self._send_json(200, state.status_dict())
+                return
+            self._send_json(404, {"ok": False})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv, port
+
+
+class PreAttendedSmokeHostTests(unittest.TestCase):
+    def _run_smoke(self, args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env.pop("ZIZHAN_DSC_DIR", None)
+        env.pop("ZIZHAN_DSC", None)
+        env.pop("ZIZHAN_DBG_TOKEN", None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(SMOKE), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=25,
+        )
+
+    def test_live_healthy_soak_auto_wake_and_reboot(self) -> None:
+        st = MockDebugdState(drop_once_during_sleep=True)
+        srv, port = start_mock_server(st)
+        try:
+            with tempfile.TemporaryDirectory(prefix="zizhan-smoke-ok-") as td:
+                td_p = Path(td)
+                out_j = td_p / "smoke.json"
+                out_m = td_p / "smoke.md"
+                res = self._run_smoke(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--label",
+                        "smoke-ok",
+                        "--out-dir",
+                        str(td_p / "art"),
+                        "--sleep-mode",
+                        "auto-wake",
+                        "--sleep-seconds",
+                        "0.05",
+                        "--poll-interval",
+                        "0.05",
+                        "--settle-seconds",
+                        "0.02",
+                        "--open-url",
+                        "prefs:root=General",
+                        "--reboot-target",
+                        "android",
+                        "--json",
+                        str(out_j),
+                        "--md",
+                        str(out_m),
+                        "--quiet",
+                    ],
+                    env_extra={"ZIZHAN_DBG_TOKEN": st.token},
+                )
+                self.assertEqual(res.returncode, 0, res.stderr + out_m.read_text() if out_m.exists() else res.stderr)
+                doc = json.loads(out_j.read_text(encoding="utf-8"))
+                self.assertEqual(doc["verdict"], "GO")
+                self.assertTrue(doc["attended_ready"])
+                self.assertIn("prefs:root=General", st.opened_urls)
+                self.assertEqual(st.reboot_target, "android")
+                self.assertTrue((td_p / "art/smoke-ok-baseline.png").is_file())
+                self.assertTrue((td_p / "art/smoke-ok-open-url.png").is_file())
+                self.assertTrue((td_p / "art/smoke-ok-post-wake.png").is_file())
+                self.assertTrue((td_p / "art/smoke-ok.klog.txt").is_file())
+                # Ensure token never leaks into JSON or Markdown
+                self.assertNotIn(st.token, out_j.read_text(encoding="utf-8"))
+                self.assertNotIn(st.token, out_m.read_text(encoding="utf-8"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_live_blocks_on_post_wake_brightness_crash_and_throttle(self) -> None:
+        st = MockDebugdState(inject_crash_on_brightness=True)
+        srv, port = start_mock_server(st)
+        try:
+            with tempfile.TemporaryDirectory(prefix="zizhan-smoke-crash-") as td:
+                out_j = Path(td) / "smoke.json"
+                res = self._run_smoke(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--sleep-mode",
+                        "display-toggle",
+                        "--sleep-seconds",
+                        "0.02",
+                        "--poll-interval",
+                        "0.05",
+                        "--settle-seconds",
+                        "0.01",
+                        "--json",
+                        str(out_j),
+                        "--quiet",
+                    ],
+                    env_extra={"ZIZHAN_DBG_TOKEN": st.token},
+                )
+                self.assertEqual(res.returncode, 1)
+                doc = json.loads(out_j.read_text(encoding="utf-8"))
+                self.assertEqual(doc["verdict"], "BLOCK")
+                self.assertFalse(doc["attended_ready"])
+                self.assertGreaterEqual(doc["doctor_summary"]["redlines"].get("objc_uncaught_exc", 0), 1)
+                self.assertGreaterEqual(doc["doctor_summary"]["redlines"].get("core_daemon_crash", 0), 1)
+                self.assertGreaterEqual(doc["doctor_summary"]["redlines"].get("launchd_throttle", 0), 1)
+                self.assertGreaterEqual(doc["triage_summary"]["crash_count"], 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_live_blocks_on_frozen_compositor_and_sb_respawn_and_user_present(self) -> None:
+        st = MockDebugdState(
+            user_present=1,
+            freeze_compositor_after_wake=True,
+            respawn_sb_on_brightness=True,
+        )
+        srv, port = start_mock_server(st)
+        try:
+            with tempfile.TemporaryDirectory(prefix="zizhan-smoke-freeze-") as td:
+                out_j = Path(td) / "smoke.json"
+                res = self._run_smoke(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--sleep-mode",
+                        "display-toggle",
+                        "--sleep-seconds",
+                        "0.02",
+                        "--poll-interval",
+                        "0.05",
+                        "--settle-seconds",
+                        "0.01",
+                        "--json",
+                        str(out_j),
+                        "--quiet",
+                    ],
+                    env_extra={"ZIZHAN_DBG_TOKEN": st.token},
+                )
+                self.assertEqual(res.returncode, 1)
+                doc = json.loads(out_j.read_text(encoding="utf-8"))
+                by_step = {s["step"]: s["status"] for s in doc["steps"]}
+                self.assertEqual(by_step["silence_invariant"], "FAIL")
+                self.assertEqual(by_step["compositor_alive"], "FAIL")
+                self.assertEqual(by_step["no_springboard_respawn"], "FAIL")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_klog_only_mode_and_wifi_warn_flag(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-smoke-off-") as td:
+            td_p = Path(td)
+            kp = td_p / "mild-wifi.txt"
+            kp.write_bytes(
+                BUILD_KLOG(
+                    extra_lines=[
+                        "PongWifi[6]: wifi-net: dhcp link#1 lost-discover first-out 1 out 3 (discover 2 request 1) in offer 2 nak 0 ack-after 2695 ms"
+                    ]
+                )
+            )
+            j1 = td_p / "g1.json"
+            r1 = self._run_smoke(["--klog-only", str(kp), "--json", str(j1), "--quiet"])
+            self.assertEqual(r1.returncode, 0)
+            d1 = json.loads(j1.read_text(encoding="utf-8"))
+            self.assertEqual(d1["verdict"], "GO")
+            self.assertTrue(any("lost-discover" in w for w in d1["warnings"]))
+
+            j2 = td_p / "g2.json"
+            r2 = self._run_smoke(["--klog-only", str(kp), "--fail-on-wifi-warn", "--json", str(j2), "--quiet"])
+            self.assertEqual(r2.returncode, 1)
+            d2 = json.loads(j2.read_text(encoding="utf-8"))
+            self.assertEqual(d2["verdict"], "BLOCK")
+
+    def test_full_soak_stages_pass_against_mock_debugd(self) -> None:
+        st = MockDebugdState()
+        srv, port = start_mock_server(st)
+        try:
+            with tempfile.TemporaryDirectory(prefix="zizhan-smoke-full-") as td:
+                td_p = Path(td)
+                out_j = td_p / "full.json"
+                res = self._run_smoke(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--label",
+                        "mock-full-soak",
+                        "--out-dir",
+                        str(td_p / "shots"),
+                        "--sleep-cycles",
+                        "0",
+                        "--race-wake-cycles",
+                        "2",
+                        "--race-wait-s",
+                        "0.01",
+                        "--cc-stress-cycles",
+                        "3",
+                        "--safari-video-soak-s",
+                        "0.15",
+                        "--compat-audio-soak",
+                        "--compat-camera-soak",
+                        "--outer-fold-soak",
+                        "--poll-interval",
+                        "0.02",
+                        "--settle-seconds",
+                        "0.0",
+                        "--json",
+                        str(out_j),
+                        "--quiet",
+                    ],
+                    env_extra={"ZIZHAN_DBG_TOKEN": st.token},
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                doc = json.loads(out_j.read_text(encoding="utf-8"))
+                self.assertEqual(doc["verdict"], "GO")
+                by_step = {s["step"]: s["status"] for s in doc["steps"]}
+                for req in (
+                    "race_wake_1",
+                    "race_wake_2",
+                    "unlock_and_brightness",
+                    "safari_video_soak",
+                    "safari_klog_evidence",
+                    "compat_audio_soak",
+                    "compat_audio_klog_evidence",
+                    "compat_camera_soak",
+                    "compat_camera_klog_evidence",
+                    "outer_fold_soak",
+                ):
+                    self.assertEqual(by_step.get(req), "PASS", msg=f"step={req} steps={doc['steps']}")
+                self.assertIn("zizhancompat://audio/earpiece", st.opened_urls)
+                self.assertIn("zizhancompat://audio/speaker", st.opened_urls)
+                self.assertIn("zizhancompat://camera/sweep", st.opened_urls)
+                self.assertTrue(any(inp.get("op") == "fold" and inp.get("state") == "closed" for inp in st.inputs))
+                self.assertTrue(any(inp.get("op") == "fold" and inp.get("state") == "auto" for inp in st.inputs))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_analyze_png_region_color_vs_dark_bands(self) -> None:
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_mod", SMOKE)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def build_png(w: int, h: int, px_fn) -> bytes:
+            def chunk(tag: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+            rows = []
+            for y in range(h):
+                row = bytearray([0])
+                for x in range(w):
+                    r, g, b = px_fn(x, y)
+                    row.extend([r & 0xFF, g & 0xFF, b & 0xFF])
+                rows.append(bytes(row))
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(b"".join(rows)))
+                + chunk(b"IEND", b"")
+            )
+
+        colorful = build_png(24, 24, lambda x, y: (220 if (x + y) % 2 == 0 else 40, 120, 30))
+        m_col = mod.analyze_png_region(colorful)
+        self.assertTrue(m_col["ok"])
+        self.assertGreater(m_col["mean_chroma"], 40.0)
+        self.assertGreater(m_col["sharpness"], 20.0)
+        self.assertEqual(m_col["dark_band_rows"], 0)
+
+        banded = build_png(24, 24, lambda x, y: (0, 0, 0) if y % 4 < 2 else (240, 240, 240))
+        m_band = mod.analyze_png_region(banded)
+        self.assertTrue(m_band["ok"])
+        self.assertGreaterEqual(m_band["dark_band_rows"], 6)
+
+    def test_detached_overlay_swap_fails_safari_klog_gate(self) -> None:
+        st = MockDebugdState(
+            extra_klog_lines=[
+                "MiniIOMobileFramebuffer: swap #123: surfaces in layers 0x2",
+            ]
+        )
+        srv, port = start_mock_server(st)
+        try:
+            with tempfile.TemporaryDirectory(prefix="zizhan-smoke-detach-") as td:
+                td_p = Path(td)
+                out_j = td_p / "detach.json"
+                res = self._run_smoke(
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--label",
+                        "mock-detach-fail",
+                        "--sleep-cycles",
+                        "0",
+                        "--cc-stress-cycles",
+                        "0",
+                        "--safari-video-soak-s",
+                        "0.12",
+                        "--poll-interval",
+                        "0.02",
+                        "--settle-seconds",
+                        "0.0",
+                        "--json",
+                        str(out_j),
+                        "--quiet",
+                    ],
+                    env_extra={"ZIZHAN_DBG_TOKEN": st.token},
+                )
+                self.assertEqual(res.returncode, 1)
+                doc = json.loads(out_j.read_text(encoding="utf-8"))
+                self.assertEqual(doc["verdict"], "BLOCK")
+                by_step = {s["step"]: s["status"] for s in doc["steps"]}
+                self.assertEqual(by_step.get("safari_klog_evidence"), "FAIL")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ui_compat_stock_camera_and_detach_contracts(self) -> None:
+        ui_src = (REPO / "userland/ui_compat18.c").read_text(encoding="utf-8")
+        self.assertIn("CA_DISABLE_DETACHED", ui_src)
+        self.assertIn("zizhan_ca_detach=1", ui_src)
+        self.assertIn('#include "zizhan-stock-camera18.h"', ui_src)
+        self.assertIn("zizhan_stock_camera_install", ui_src)
+        self.assertIn("zizhan_stock_camera=1", ui_src)
+        cam_hdr = (REPO / "userland/zizhan-stock-camera18.h").read_text(encoding="utf-8")
+        for token in (
+            "CAMCaptureEngine",
+            "preheatCaptureResources",
+            "CAMApplicationDelegate",
+            "application:willFinishLaunchingWithOptions:",
+            "application:didFinishLaunchingWithOptions:",
+            "applicationDidEnterBackground:",
+            "ZIZHAN_STOCK_CAMERA: READY",
+        ):
+            self.assertIn(token, cam_hdr)
+
+    def test_client_set_host_and_409_retry(self) -> None:
+        import importlib.util
+        import io
+        import urllib.error
+
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_mod", SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        c = mod.SmokeHttpClient("10.0.0.1", 8089, "tok")
+        self.assertEqual(c.base, "http://10.0.0.1:8089")
+        c.set_host("10.0.0.42")
+        self.assertEqual(c.host, "10.0.0.42")
+        self.assertEqual(c.base, "http://10.0.0.42:8089")
+
+        calls = {"n": 0}
+        orig_req = c.request
+
+        def flaky_req(method: str, path: str, params: dict[str, object] | None = None, timeout: float | None = None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError("http://x", 409, "Conflict", {}, io.BytesIO(b"busy"))
+            return 200, {}, b'{"ok":true}'
+
+        c.request = flaky_req  # type: ignore[method-assign]
+        try:
+            out = c.send_input(op="swipe", panel="inner")
+            self.assertTrue(out["ok"])
+            self.assertEqual(calls["n"], 2)
+        finally:
+            c.request = orig_req  # type: ignore[method-assign]
+
+    def test_resolve_app_smoke_presets_and_daily02_vrr_evaluators(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_mod2", SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        core, pf = mod.resolve_app_smoke_targets(preset="core")
+        self.assertEqual(len(core), 12)
+        self.assertEqual(pf, [])
+        all_apps, _ = mod.resolve_app_smoke_targets(preset="all")
+        self.assertEqual(len(all_apps), 18)
+        explicit, _ = mod.resolve_app_smoke_targets(explicit_list="com.apple.Preferences,com.example.demo")
+        self.assertEqual([a["bundle_id"] for a in explicit], ["com.apple.Preferences", "com.example.demo"])
+
+        good_klog = (
+            "PongBattery: board ok errors=0 gauges=2\n"
+            "PongBattery: cap=88% raw=3012 mAh\n"
+            "ZizhanBatteryPolicy: zizhan_chg_ma=1500 fcc=1500000\n"
+            "ZizhanThermal: temp=42.0C invalid=0\n"
+            "Zizhan TZ: resetSystemTimeZone ok\n"
+            "Pong UI18: MobileSlideShow policy active\n"
+            "PONG VRR: opt-in enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)\n"
+            "PONG VRR: 120 -> 60 Hz switches=4\n"
+            "PONG ZC: 120 frames timeouts=0\n"
+        )
+        d2 = mod.evaluate_daily02_klog(good_klog)
+        self.assertTrue(d2["ok"], d2)
+        self.assertEqual(d2["raw_mah"], 3012)
+        self.assertTrue(d2["has_chg_vote"])
+        self.assertTrue(d2["has_tz_wake"])
+        self.assertTrue(d2["has_photos_hook"])
+
+        vr = mod.evaluate_vrr_klog(good_klog)
+        self.assertTrue(vr["ok"], vr)
+        self.assertEqual(vr["switches"], 4)
+
+        bad_vrr = mod.evaluate_vrr_klog("PONG ZC: 10 frames timeouts=1\n")
+        self.assertFalse(bad_vrr["ok"])
+
+    def test_app_smoke_matrix_and_safari_cold_stress_mock(self) -> None:
+        state = MockDebugdState(
+            extra_klog_lines=[
+                "Pong UI18: open-bundle com.apple.Preferences returned=1 retry=0 (direct=1)",
+                "Pong UI18: open-bundle com.apple.calculator returned=1 retry=0 (direct=1)",
+                "Pong UI18: open-bundle com.apple.mobilesafari returned=1 retry=0 (direct=1)",
+            ]
+        )
+        srv, port = start_mock_server(state)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tdp = Path(td)
+                jout = tdp / "apps.json"
+                mout = tdp / "apps.md"
+                shots = tdp / "shots"
+                res = self._run_smoke(
+                    [
+                        "--host", "127.0.0.1",
+                        "--port", str(port),
+                        "--label", "apps-mock",
+                        "--out-dir", str(shots),
+                        "--sleep-cycles", "0",
+                        "--cc-stress-cycles", "0",
+                        "--settle-seconds", "0",
+                        "--poll-interval", "0.01",
+                        "--app-smoke-list", "com.apple.Preferences,com.apple.calculator",
+                        "--safari-cold-stress", "2",
+                        "--json", str(jout),
+                        "--md", str(mout),
+                        "--quiet",
+                    ],
+                    env_extra={"ZIZHAN_DBG_TOKEN": state.token},
+                )
+                self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+                doc = json.loads(jout.read_text(encoding="utf-8"))
+                self.assertEqual(doc["verdict"], "GO")
+                self.assertEqual(len(doc["app_results"]), 2)
+                self.assertTrue(all(a["status"] == "PASS" for a in doc["app_results"]))
+                self.assertTrue((shots / "apps-mock-app-settings.png").is_file())
+                self.assertTrue((shots / "apps-mock-app-calculator.png").is_file())
+                self.assertIn("常见 App 冒烟矩阵", mout.read_text(encoding="utf-8"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_du305_daily02_klog_negative_and_preset_bounds(self) -> None:
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_du305", SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Missing battery / invalid thermal sensor must fail evaluate_daily02_klog
+        bad_thermal = (
+            "PongBattery: board ok errors=1 gauges=0\n"
+            "ZizhanThermal: temp=42.0C invalid=3\n"
+        )
+        res_bad = mod.evaluate_daily02_klog(bad_thermal)
+        self.assertFalse(res_bad["ok"])
+
+        # Empty klog must fail both daily02 and VRR evaluators
+        self.assertFalse(mod.evaluate_daily02_klog("")["ok"])
+        self.assertFalse(mod.evaluate_vrr_klog("")["ok"])
+
+        # Explicit whitespace-padded bundle IDs trim cleanly
+        explicit, _ = mod.resolve_app_smoke_targets(explicit_list=" com.apple.Preferences , com.apple.mobilesafari ")
+        self.assertEqual([a["bundle_id"] for a in explicit], ["com.apple.Preferences", "com.apple.mobilesafari"])
+
+
+if __name__ == "__main__":
+    unittest.main()

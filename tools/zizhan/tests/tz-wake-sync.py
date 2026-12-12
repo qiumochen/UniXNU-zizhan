@@ -88,7 +88,7 @@ def main() -> None:
                     '-DPONG_SYSTEM_BUILD="22H374"',
                     "-DPONG_NATIVE_APFS18=1",
                     '-DPONG_UI_LIBRARY_PATH="/pong/libpong-ui18.dylib"',
-                    '-DPONG_UI_EXTRA_PROCESSES=" usermanagerd lsd installd pkd runningboardd PosterBoard Photos MobileSlideShow"',
+                    '-DPONG_UI_EXTRA_PROCESSES=" usermanagerd lsd installd pkd runningboardd PosterBoard Photos MobileSlideShow com.apple.WebKit.GPU mediaanalysisd-service mediaanalysisd photoanalysisd Spotlight searchd corespotlightd"',
                     "-Wl,-e,_start",
                     "-Wl,-pagezero_size,0x100000000",
                     "-Wl,-no_fixup_chains",

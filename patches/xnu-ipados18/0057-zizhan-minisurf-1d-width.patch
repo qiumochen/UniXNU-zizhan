@@ -1,0 +1,75 @@
+diff --git a/iokit/Kernel/MiniIOSurface.cpp b/iokit/Kernel/MiniIOSurface.cpp
+index ae5d591..255f6dc 100644
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -148,9 +148,19 @@ static const struct {
+ 
+ #define MINISURF_TABLE_SIZE     16384
+ #define MINISURF_MAX_DIMENSION  16384
++#define MINISURF_MAX_1D_WIDTH   (16u << 20)
+ #define MINISURF_MAX_ALLOC      (512u << 20)
+ #define MINISURF_ROW_ALIGN      64
+ 
++static inline bool
++surfaceDimensionsValid(uint32_t width, uint32_t height, uint32_t eh)
++{
++	if (height == 1u && eh == 1u) {
++		return width <= MINISURF_MAX_1D_WIDTH;
++	}
++	return width <= MINISURF_MAX_DIMENSION && height <= MINISURF_MAX_DIMENSION;
++}
++
+ #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
+ 
+ static IOLock *         gSurfaceLock;
+@@ -597,7 +607,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 	eh = dictNumber(props, "IOSurfaceElementHeight", 1);
+ 	bpe = dictNumber(props, "IOSurfaceBytesPerElement", 0);
+ 	offset = dictNumber(props, "IOSurfaceOffset", 0);
+-	if (width > MINISURF_MAX_DIMENSION || height > MINISURF_MAX_DIMENSION || ew == 0 || eh == 0 || ew > 255 || eh > 255) {
++	if (ew == 0 || eh == 0 || ew > 255 || eh > 255 || !surfaceDimensionsValid(width, height, eh)) {
+ 		return NULL;
+ 	}
+ 	if (props->getObject("IOSurfaceAddressRanges") != NULL) {
+@@ -644,7 +654,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 			p->width = dictNumber(pd, "IOSurfacePlaneWidth", width);
+ 			p->height = dictNumber(pd, "IOSurfacePlaneHeight", height);
+ 			uint32_t pbpe = dictNumber(pd, "IOSurfacePlaneBytesPerElement", bpe ? bpe : 1);
+-			if (p->width > MINISURF_MAX_DIMENSION || p->height > MINISURF_MAX_DIMENSION ||
++			if (!surfaceDimensionsValid(p->width, p->height, peh) ||
+ 			    pbpe == 0 || pbpe > 65535) {
+ 				s->release();
+ 				return NULL;
+@@ -652,9 +662,14 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 			p->bytesPerElement = (uint16_t) dictNumber(pd, "IOSurfacePlaneBytesPerElement", bpe ? bpe : 1);
+ 			p->elementWidth = (uint8_t) pew;
+ 			p->elementHeight = (uint8_t) peh;
++			uint64_t planeMinRow = (uint64_t) (((uint64_t)p->width + pew - 1u) / pew) * p->bytesPerElement;
++			if (planeMinRow > MINISURF_MAX_ALLOC - MINISURF_ROW_ALIGN) {
++				s->release();
++				return NULL;
++			}
+ 			p->bytesPerRow = dictNumber(pd, "IOSurfacePlaneBytesPerRow", 0);
+ 			if (p->bytesPerRow == 0) {
+-				p->bytesPerRow = alignUp((uint64_t) ((p->width + pew - 1) / pew) * p->bytesPerElement, MINISURF_ROW_ALIGN);
++				p->bytesPerRow = alignUp(planeMinRow, MINISURF_ROW_ALIGN);
+ 			}
+ 			p->size = dictNumber(pd, "IOSurfacePlaneSize", 0);
+ 			if (p->size == 0) {
+@@ -707,10 +722,15 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 		s->release();
+ 		return NULL;
+ 	}
++	uint64_t minRow = (uint64_t) (((uint64_t)width + ew - 1u) / ew) * bpe;
++	if (planeCount == 0 && minRow > MINISURF_MAX_ALLOC - MINISURF_ROW_ALIGN) {
++		s->release();
++		return NULL;
++	}
+ 	bpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
+ 	if (bpr == 0) {
+ 		bpr = planeCount ? s->planes[0].bytesPerRow
+-		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
++		    : alignUp(minRow, MINISURF_ROW_ALIGN);
+ 	}
+ 	if (planeCount == 0) {
+ 		if (bpr < (uint64_t)((width + ew - 1) / ew) * bpe) {

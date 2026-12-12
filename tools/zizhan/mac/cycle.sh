@@ -12,10 +12,13 @@ S=${ZIZHAN_SRC:-$HOME/zizhan}
 if [ "$#" -lt 2 ]; then echo "usage: $0 IMG RUN [MAX_WAIT_SECONDS]" >&2; exit 2; fi
 IMG=$1; RUN=$2; WAIT=${3:-600}
 case "$RUN" in ''|*[!a-zA-Z0-9_-]*) echo 'run must contain only letters, digits, _ or -' >&2; exit 2;; esac
-REPO_ROOT="$S/UniXNU-zizhan"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 if [ ! -f "$REPO_ROOT/scripts/zizhan_boot_guards.py" ]; then
-  REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+  REPO_ROOT="$S/UniXNU-zizhan"
 fi
+BOOT_SH="$SCRIPT_DIR/boot.sh"
+[ -f "$BOOT_SH" ] || BOOT_SH="$S/boot.sh"
 GUARDS_PY="$REPO_ROOT/scripts/zizhan_boot_guards.py"
 L=${ZIZHAN_SRC:-$HOME/zizhan}/logs; mkdir -p $L
 KLOG_MARKER="$L/$RUN.klog-armed"
@@ -42,7 +45,7 @@ python3 "$GUARDS_PY" "${PREFLIGHT_ARGS[@]}" || exit 2
 # klog (klog.py, boot-arg pong_klog_4k added by ci_boot_ufs.sh): reset the pinned file's header so only this round's copy counts.
 KLOG=0
 if in_adb && [ -f $S/klog.json ]; then python3 $S/klog.py arm && KLOG=1 || echo "$(ts) klog arm failed; ramoops only"; fi
-bash $S/boot.sh "$IMG" "第 $RUN 轮已自动启动，全程不需要操作；屏幕有变化可以随手拍一张。" || exit 2
+bash "$BOOT_SH" "$IMG" "第 $RUN 轮已自动启动，全程不需要操作；屏幕有变化可以随手拍一张。" || exit 2
 if [ "$KLOG" = 1 ]; then printf '%s\n' "$IMG" > "$KLOG_MARKER"; fi
 echo "$(ts) booted $IMG; waiting up to ${WAIT}s for the autoreset into fastboot"
 sleep 20
@@ -102,6 +105,20 @@ rm -f "$KLOG_MARKER"
 bash "$S/UniXNU-zizhan/tools/zizhan/mac/decode-shots.sh" "$RUN" || echo "$(ts) screenshot decoding failed; inspect $L/$RUN.txt"
 rm -f "$L/$RUN.wifi-summary.txt"
 python3 "$S/UniXNU-zizhan/tools/zizhan/mac/wifi-stage.py" "$L/$RUN.txt" > "$L/$RUN.wifi-summary.txt" || { rm -f "$L/$RUN.wifi-summary.txt"; echo "$(ts) Wi-Fi summary failed; inspect $L/$RUN.txt"; }
+# Unified post-round doctor + crash-triage gate card (non-blocking unless ZIZHAN_CYCLE_STRICT_GATE=1).
+SMOKE_PY="$REPO_ROOT/tools/zizhan/mac/zizhan-pre-attended-smoke.py"
+if [ -f "$SMOKE_PY" ]; then
+  rm -f "$L/$RUN.gate-summary.md" "$L/$RUN.gate-summary.json"
+  if python3 "$SMOKE_PY" --klog-only "$L/$RUN.txt" --label "$RUN" \
+      --md "$L/$RUN.gate-summary.md" --json "$L/$RUN.gate-summary.json" --quiet; then
+    echo "$(ts) unified gate PASS (saved $L/$RUN.gate-summary.md)"
+  else
+    echo "$(ts) unified gate BLOCK (see $L/$RUN.gate-summary.md)"
+    if [ "${ZIZHAN_CYCLE_STRICT_GATE:-0}" = 1 ]; then
+      exit 9
+    fi
+  fi
+fi
 # ADB and logfs can appear before Android framework startup completes (g396).
 # Preserve fresh logs first, then require a bounded target/completion witness.
 python3 "$S/UniXNU-zizhan/tools/zizhan/mac/wait-android.py" \

@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""DU-80 / DU-645: 60-minute unattended 100%-silent endurance soak runner with thermal guard & fast-fail.
+
+Runs 12 x 5-minute rounds (~60 min) on a silent iPadOS boot (zizhan_pulse_dry=1 zizhan_haptics_dry=1):
+  - Uses zctl.py hardened discover_host() (skips Surge TUN 198.18.x.x & stale cache)
+  - Cycles verified daily-use apps (Safari, Notes, Files, Bilibili, SenPlayer, WeChat, Settings)
+  - Runs periodic Wi-Fi netstress, silent Metal SoftISP camera sweep (opt-out --no-camera-sweep),
+    virtual fold/unfold, and 15s deep sleep
+  - Enforces thermal & low-battery safety guard (pauses active load if cpu_thermal_lvl>=max_thermal
+    or aborts cleanly if batt_mv<min_mv)
+  - Fast-fails immediately on post-sleep disconnect (avoids 2+ min dead-host timeout loops so callers
+    can recover ramoops-dump.img promptly)
+  - Captures periodic screenshots, zctl.py health report (when alive), verify-wave.json, and emits
+    JSON + Markdown time-series daily report
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+WT = Path(__file__).resolve().parents[3]
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def default_src_root() -> Path:
+    return Path(os.environ.get("ZIZHAN_SRC", str(Path.home() / "zizhan")))
+
+
+def load_token(src: Path, token_file: str = "") -> str:
+    tf = Path(token_file) if token_file else (src / "work/.zizhan-dbg-token")
+    if tf.is_file():
+        return tf.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def load_zctl():
+    spec = importlib.util.spec_from_file_location("zctl_soak60", WT / "tools/zizhan/mac/zctl.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def req(host: str, port: int, token: str, method: str, path: str, timeout: float = 15.0) -> tuple[int, bytes]:
+    r = urllib.request.Request(
+        f"http://{host}:{port}{path}",
+        headers={"Authorization": f"Bearer {token}", "Connection": "close"},
+        method=method,
+    )
+    try:
+        with OPENER.open(r, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except OSError as e:
+        return 0, str(e).encode()
+
+
+def get_status(host: str, port: int, token: str, timeout: float = 10.0) -> dict:
+    c, raw = req(host, port, token, "GET", "/api/status", timeout=timeout)
+    if c == 200:
+        try:
+            doc = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(doc, dict):
+                return doc
+        except json.JSONDecodeError:
+            pass
+    return {"ok": False, "http": c}
+
+
+def pull_full_klog(host: str, port: int, token: str, dest: Path) -> int:
+    """Pull full live ramoops klog via /api/klog in chunks."""
+    chunks: list[bytes] = []
+    seq = 0
+    for _ in range(256):
+        r = urllib.request.Request(
+            f"http://{host}:{port}/api/klog?since={seq}&max=65536",
+            headers={"Authorization": f"Bearer {token}", "Connection": "close"},
+            method="GET",
+        )
+        try:
+            with OPENER.open(r, timeout=15.0) as resp:
+                data = resp.read()
+                ns = resp.headers.get("X-Zizhan-Next-Seq")
+                if data:
+                    chunks.append(data)
+                if not data or not ns or int(ns) <= seq:
+                    break
+                seq = int(ns)
+        except Exception:
+            break
+    blob = b"".join(chunks)
+    if blob:
+        dest.write_bytes(blob)
+    return len(blob)
+
+
+def wait_until_online_dynamic(
+    host: str,
+    port: int,
+    token: str,
+    *,
+    src: Path,
+    zctl,
+    explicit_host: bool = False,
+    max_s: float = 25.0,
+    poll_s: float = 2.0,
+) -> tuple[str, dict]:
+    """Wait for :8089 status, dynamically rediscovering DHCP lease if host is empty or misses 4x (DU-759)."""
+    cur_host = host
+    dl = time.monotonic() + max_s
+    misses = 0
+    while True:
+        if not cur_host and not explicit_host:
+            found = zctl.discover_host(src, port=port, require_live=True)
+            if found:
+                cur_host = found
+        if cur_host:
+            st = get_status(cur_host, port, token)
+            if st.get("uptime_ms") is not None:
+                return cur_host, st
+        misses += 1
+        if not explicit_host and misses % 4 == 0:
+            found = zctl.discover_host(src, port=port, require_live=True)
+            if found and found != cur_host:
+                cur_host = found
+        rem = dl - time.monotonic()
+        if rem <= 0:
+            return cur_host, {"ok": False}
+        time.sleep(min(poll_s, rem))
+
+
+def wait_reconnect(host: str, port: int, token: str, max_s: float = 45.0, poll_s: float = 1.0) -> float:
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < max_s:
+        st = get_status(host, port, token, timeout=min(10.0, max(1.0, max_s)))
+        if st.get("uptime_ms") is not None:
+            return round(time.monotonic() - t0, 2)
+        rem = max_s - (time.monotonic() - t0)
+        if rem <= 0:
+            break
+        time.sleep(min(poll_s, rem))
+    return -1.0
+
+
+def ensure_awake_screen(host: str, port: int, token: str, settle_s: float = 2.5) -> bool:
+    """Ensure inner display is awake and unlocked before issuing interactive/camera workload."""
+    st = get_status(host, port, token)
+    if st.get("uptime_ms") is None:
+        return False
+    if st.get("inner_display_pwr") == 0:
+        req(host, port, token, "POST", "/api/input?op=key&name=power")
+        if settle_s > 0:
+            time.sleep(settle_s)
+        req(host, port, token, "POST", "/api/input?op=swipe&x0=2000&y0=958&x1=900&y1=958&ms=280")
+        if settle_s > 0:
+            time.sleep(min(1.5, settle_s))
+    return True
+
+
+def format_report_markdown(report: dict) -> str:
+    series = report.get("series") or []
+    md = [
+        "# DU-80 60 分钟超长稳压测日报",
+        "",
+        (
+            f"- 完成轮次：`{report.get('rounds_completed', 0)}/{report.get('rounds_target', 12)}`，"
+            f"总时长：`{report.get('total_duration_s', 0.0)} s`，"
+            f"中断原因：`{report.get('abort_reason') or 'none'}`，"
+            f"温控保护暂停：`{report.get('thermal_pauses', 0)}`，"
+            f"心跳：`ok={report.get('hb_ok', 0)}, fail={report.get('hb_fail', 0)}`，"
+            f"klog：`{report.get('klog_bytes', 0)} B`"
+        ),
+        "",
+        "| 轮次 | 累计(s) | 电压(mV) | 电流(mA) | 温控(CPU/GPU) | zc 帧增量 | 重连(s) |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for s in series:
+        dzc = (
+            (s["zc_post"] - s["zc_pre"])
+            if isinstance(s.get("zc_post"), int) and isinstance(s.get("zc_pre"), int)
+            else "?"
+        )
+        md.append(
+            f"| {s.get('round')} | {s.get('elapsed_s')} | {s.get('batt_mv')} | {s.get('batt_ma')} | "
+            f"{s.get('cpu_thermal_lvl')}/{s.get('gpu_thermal_lvl')} | +{dzc} | {s.get('reconnect_s')} |"
+        )
+    return "\n".join(md) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--rounds", type=int, default=12)
+    ap.add_argument("--round-s", type=float, default=300.0)
+    ap.add_argument("--host", default="")
+    ap.add_argument("--port", type=int, default=8089)
+    ap.add_argument("--token-file", default="")
+    ap.add_argument("--max-thermal", type=int, default=3)
+    ap.add_argument("--min-mv", type=int, default=3600)
+    ap.add_argument("--sleep-wait-s", type=float, default=22.0)
+    ap.add_argument("--sleep-wake-ms", type=int, default=14000, help="Device-local power repeat_after_ms for Default-ON wake_s=0 images (0 disables)")
+    ap.add_argument("--reconnect-timeout-s", type=float, default=45.0)
+    ap.add_argument("--post-stop-s", type=float, default=6.0)
+    ap.add_argument("--app-dwell-s", type=float, default=4.0)
+    ap.add_argument("--thermal-cool-s", type=float, default=60.0)
+    ap.add_argument("--hb-interval-s", type=float, default=10.0)
+    ap.add_argument("--initial-wait-s", type=float, default=25.0)
+    ap.add_argument("--no-camera-sweep", action="store_true")
+    ap.add_argument("--reboot-android", action="store_true")
+    ap.add_argument("--out-dir", default="")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+
+    src = default_src_root()
+    out_dir = Path(args.out_dir) if args.out_dir else (src / "work/ipa-compat-1210/du80-soak60")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    token = load_token(src, args.token_file)
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "schema": "zizhan-du80-soak60-v1",
+                    "dry_run": True,
+                    "rounds": args.rounds,
+                    "round_s": args.round_s,
+                    "max_thermal": args.max_thermal,
+                    "min_mv": args.min_mv,
+                    "no_camera_sweep": bool(args.no_camera_sweep),
+                    "out": str(out_dir),
+                }
+            )
+        )
+        return 0
+
+    zctl = load_zctl()
+    explicit_host = bool(args.host)
+    host = args.host or zctl.discover_host(src, port=args.port, require_live=True)
+    if args.initial_wait_s > 0:
+        host, _st0 = wait_until_online_dynamic(
+            host,
+            args.port,
+            token,
+            src=src,
+            zctl=zctl,
+            explicit_host=explicit_host,
+            max_s=args.initial_wait_s,
+            poll_s=min(2.0, max(0.05, args.hb_interval_s)),
+        )
+    t_start = time.monotonic()
+    req(host, args.port, token, "POST", "/api/keepalive?seconds=3600")
+    apps = [
+        "bundle:com.apple.mobilesafari",
+        "bundle:com.apple.mobilenotes",
+        "bundle:com.apple.DocumentsApp",
+        "bundle:tv.danmaku.bilianime",
+        "bundle:com.wuziqi.SenPlayer",
+        "bundle:com.tencent.xin",
+        "bundle:com.apple.Preferences",
+    ]
+    series: list[dict] = []
+    hb_ok = hb_fail = thermal_pauses = 0
+    consec_fail = 0
+    abort_reason = ""
+    host_alive = True
+
+    for r in range(1, args.rounds + 1):
+        r_t0 = time.monotonic()
+        req(host, args.port, token, "POST", "/api/keepalive?seconds=2400")
+        st_pre = get_status(host, args.port, token)
+        if st_pre.get("uptime_ms") is None:
+            consec_fail += 1
+            print(f"[GUARD] pre-round status failed ({consec_fail}/3) at round {r}", flush=True)
+            if consec_fail >= 3:
+                abort_reason = f"3_consecutive_disconnects_round_{r}"
+                host_alive = False
+                break
+            time.sleep(min(5.0, max(0.05, args.hb_interval_s)))
+            continue
+        consec_fail = 0
+        ensure_awake_screen(host, args.port, token, settle_s=min(2.5, args.app_dwell_s))
+        cpu_t = int(st_pre.get("cpu_thermal_lvl") or 0)
+        mv = int(st_pre.get("batt_mv") or 4000)
+        if mv > 0 and mv < args.min_mv:
+            abort_reason = f"low_battery_{mv}mV_round_{r}"
+            print(f"[GUARD] Low battery {mv} mV < {args.min_mv} mV; ending soak cleanly at round {r}", flush=True)
+            break
+        if cpu_t >= args.max_thermal:
+            thermal_pauses += 1
+            print(f"[GUARD] Thermal lvl={cpu_t} >= {args.max_thermal}; cooling {args.thermal_cool_s}s", flush=True)
+            if args.thermal_cool_s > 0:
+                time.sleep(args.thermal_cool_s)
+        else:
+            round_apps = list(apps)
+            if r % 2 == 0:
+                round_apps.append("bundle:com.apple.mobileslideshow")
+            for bid in round_apps:
+                req(host, args.port, token, "POST", f"/api/open?{urllib.parse.urlencode({'target': bid})}")
+                if args.app_dwell_s > 0:
+                    time.sleep(args.app_dwell_s)
+                if bid != "bundle:com.apple.mobileslideshow":
+                    req(host, args.port, token, "POST", "/api/input?op=swipe&x0=1550&y0=958&x1=750&y1=958&ms=280")
+                    if args.app_dwell_s > 0:
+                        time.sleep(min(1.5, args.app_dwell_s))
+            req(host, args.port, token, "POST", f"/api/open?{urllib.parse.urlencode({'target': 'zizhancompat://netstress'})}")
+            if args.app_dwell_s > 0:
+                time.sleep(min(6.0, args.app_dwell_s * 1.5))
+            if r % 2 == 1 and not args.no_camera_sweep:
+                req(host, args.port, token, "POST", f"/api/open?{urllib.parse.urlencode({'target': 'zizhancompat://camera/sweep'})}")
+                if args.app_dwell_s > 0:
+                    time.sleep(min(9.0, args.app_dwell_s * 2.25))
+                req(host, args.port, token, "POST", f"/api/open?{urllib.parse.urlencode({'target': 'zizhancompat://camera/stop'})}")
+                if args.post_stop_s > 0:
+                    time.sleep(args.post_stop_s)
+            else:
+                req(host, args.port, token, "POST", "/api/input?op=fold&state=closed")
+                if args.app_dwell_s > 0:
+                    time.sleep(args.app_dwell_s)
+                req(host, args.port, token, "POST", "/api/input?op=fold&state=open")
+                if args.app_dwell_s > 0:
+                    time.sleep(min(2.5, args.app_dwell_s))
+                req(host, args.port, token, "POST", "/api/input?op=fold&state=auto")
+                if args.app_dwell_s > 0:
+                    time.sleep(min(1.5, args.app_dwell_s))
+
+        sleep_sent_ts = round(time.time(), 2)
+        pwr_path = (
+            f"/api/input?op=key&name=power&repeat_after_ms={int(args.sleep_wake_ms)}"
+            if int(args.sleep_wake_ms) > 0
+            else "/api/input?op=key&name=power"
+        )
+        req(host, args.port, token, "POST", pwr_path)
+        if args.sleep_wait_s > 0:
+            time.sleep(args.sleep_wait_s)
+        reconn_s = wait_reconnect(
+            host,
+            args.port,
+            token,
+            max_s=args.reconnect_timeout_s,
+            poll_s=min(1.0, max(0.05, args.reconnect_timeout_s / 10.0)),
+        )
+        if reconn_s < 0:
+            # Fast-fail after one short confirmation check so panic/ramoops recovery starts immediately.
+            time.sleep(min(3.0, max(0.05, args.reconnect_timeout_s / 5.0)))
+            if get_status(host, args.port, token, timeout=5.0).get("uptime_ms") is None:
+                abort_reason = f"sleep_reconnect_lost_round_{r}"
+                host_alive = False
+                print(f"[GUARD] post-sleep reconnect lost at round {r}; fast-failing for ramoops capture", flush=True)
+                break
+            reconn_s = round(args.reconnect_timeout_s, 2)
+
+        wake_ok_ts = round(time.time(), 2)
+        consec_fail = 0
+        if get_status(host, args.port, token).get("inner_display_pwr") == 0:
+            req(host, args.port, token, "POST", "/api/input?op=key&name=power")
+            if args.app_dwell_s > 0:
+                time.sleep(min(2.0, args.app_dwell_s))
+        req(host, args.port, token, "POST", "/api/input?op=swipe&x0=2000&y0=958&x1=900&y1=958&ms=280")
+        if args.app_dwell_s > 0:
+            time.sleep(min(1.0, args.app_dwell_s))
+        req(host, args.port, token, "POST", "/api/input?op=key&name=home")
+
+        if r in (1, 4, 8, args.rounds):
+            c, png = req(host, args.port, token, "GET", "/api/screenshot?panel=inner&scale=2", timeout=20.0)
+            if c == 200 and len(png) > 500:
+                shots_dir = out_dir / "shots"
+                shots_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f"soak60-r{r:02d}.png").write_bytes(png)
+                (shots_dir / f"soak60-r{r:02d}.png").write_bytes(png)
+
+        hb_consec = 0
+        while time.monotonic() - r_t0 < args.round_s:
+            st_hb = get_status(host, args.port, token)
+            if st_hb.get("uptime_ms") is not None:
+                hb_ok += 1
+                hb_consec = 0
+                if st_hb.get("inner_display_pwr") == 0:
+                    ensure_awake_screen(host, args.port, token, settle_s=min(2.5, args.app_dwell_s))
+                else:
+                    req(host, args.port, token, "POST", "/api/input?op=tap&x=40&y=958")
+            else:
+                hb_fail += 1
+                hb_consec += 1
+                if hb_consec >= 3:
+                    abort_reason = f"3_consecutive_hb_fail_round_{r}"
+                    host_alive = False
+                    break
+            rem = args.round_s - (time.monotonic() - r_t0)
+            if rem <= 0:
+                break
+            time.sleep(min(args.hb_interval_s, rem))
+
+        if abort_reason:
+            print(f"[GUARD] Aborting early: {abort_reason}", flush=True)
+            break
+
+        st_post = get_status(host, args.port, token)
+        series.append(
+            {
+                "round": r,
+                "elapsed_s": round(time.monotonic() - t_start, 1),
+                "round_elapsed_s": round(time.monotonic() - r_t0, 1),
+                "sleep_sent_ts": sleep_sent_ts,
+                "wake_ok_ts": wake_ok_ts,
+                "batt_soc_pct": st_post.get("batt_soc_pct"),
+                "batt_mv": st_post.get("batt_mv"),
+                "batt_ma": st_post.get("batt_ma"),
+                "cpu_thermal_lvl": st_post.get("cpu_thermal_lvl"),
+                "gpu_thermal_lvl": st_post.get("gpu_thermal_lvl"),
+                "zc_pre": st_pre.get("zc_flipped_tag"),
+                "zc_post": st_post.get("zc_flipped_tag"),
+                "reconnect_s": reconn_s,
+                "hb_ok": hb_ok,
+                "hb_fail": hb_fail,
+            }
+        )
+        print(
+            f"=== DU-80 Round {r}/{args.rounds} DONE "
+            f"(elapsed={series[-1]['elapsed_s']}s mv={series[-1]['batt_mv']} reconn={reconn_s}s) ===",
+            flush=True,
+        )
+        (out_dir / "soak60-checkpoint.json").write_text(
+            json.dumps({"rounds_completed": len(series), "rounds_target": args.rounds, "series": series}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    klog_bytes = pull_full_klog(host, args.port, token, out_dir / "klog.txt") if host_alive else 0
+    print(f"[SOAK60] pulled klog.txt bytes={klog_bytes} host_alive={host_alive}", flush=True)
+    if klog_bytes > 0:
+        subprocess.run(
+            [
+                sys.executable,
+                str(WT / "tools/zizhan/mac/zizhan-klog-doctor.py"),
+                str(out_dir / "klog.txt"),
+                "--json",
+                str(out_dir / "klog-doctor.json"),
+                "--md",
+                str(out_dir / "klog-doctor.md"),
+            ],
+            check=False,
+        )
+        vw = subprocess.run(
+            [sys.executable, str(WT / "tools/zizhan/mac/zctl.py"), "verify-wave", str(out_dir), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        if vw.stdout.strip():
+            (out_dir / "verify-wave.json").write_text(vw.stdout, encoding="utf-8")
+    if host_alive:
+        subprocess.run(
+            [
+                sys.executable,
+                str(WT / "tools/zizhan/mac/zctl.py"),
+                "--host",
+                host,
+                "--port",
+                str(args.port),
+                "health",
+                "--save-dir",
+                str(out_dir / "health"),
+            ],
+            check=False,
+        )
+    report = {
+        "schema": "zizhan-du80-soak60-v1",
+        "rounds_completed": len(series),
+        "rounds_target": args.rounds,
+        "abort_reason": abort_reason,
+        "total_duration_s": round(time.monotonic() - t_start, 1),
+        "thermal_pauses": thermal_pauses,
+        "hb_ok": hb_ok,
+        "hb_fail": hb_fail,
+        "klog_bytes": klog_bytes,
+        "series": series,
+    }
+    (out_dir / "soak60-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out_dir / "soak60-report.md").write_text(format_report_markdown(report), encoding="utf-8")
+    if args.reboot_android and host_alive and not abort_reason:
+        print("[SOAK60] requesting clean reboot to Android...", flush=True)
+        req(host, args.port, token, "POST", "/api/reboot?target=android", timeout=10.0)
+    return 0 if (not abort_reason and len(series) == args.rounds) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

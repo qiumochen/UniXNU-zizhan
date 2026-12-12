@@ -89,6 +89,44 @@ class WaitAndroidTests(unittest.TestCase):
         for timeout in (0, -1, 301, float("inf"), float("nan")):
             with self.subTest(timeout=timeout), self.assertRaises(ValueError):
                 wait.wait_android(timeout=timeout, run=lambda *_: self.fail("queried"))
+        for bad_up in (0, -5, float("inf"), float("nan")):
+            with self.subTest(max_uptime=bad_up), self.assertRaises(ValueError):
+                wait.wait_android(timeout=12, max_uptime=bad_up, run=lambda *_: self.fail("queried"))
+
+    def test_du526_max_uptime_rejects_stale_pre_reboot_session(self):
+        """After an async LAN reboot, wait_android(--max-uptime 60) must reject the old uptime=91s
+        session and pass only once the fresh post-reboot Android session reports uptime < 60s."""
+        clock = Clock()
+        phases = iter([
+            # Attempt 1: still pre-reboot Android (uptime 91.4s >= 60s)
+            ("device", "zizhan", "1", "91.42 400.10"),
+            # Attempt 2: offline during reboot
+            (None, None, None, None),
+            # Attempt 3: fresh post-reboot Android (uptime 18.2s < 60s)
+            ("device", "zizhan", "1", "18.20 70.00"),
+        ])
+        cur = {"tuple": None}
+
+        def run(args, **kwargs):
+            cmd = args[1:]
+            if cmd == ["get-state"]:
+                cur["tuple"] = next(phases)
+                st = cur["tuple"][0]
+                return SimpleNamespace(returncode=0 if st else 1, stdout=st or "")
+            if cmd[-1] == "ro.product.device":
+                return SimpleNamespace(returncode=0, stdout=cur["tuple"][1] or "")
+            if cmd[-1] == "sys.boot_completed":
+                return SimpleNamespace(returncode=0, stdout=cur["tuple"][2] or "")
+            if cmd[-1] == "/proc/uptime":
+                return SimpleNamespace(returncode=0, stdout=cur["tuple"][3] or "")
+            return SimpleNamespace(returncode=1, stdout="")
+
+        result = wait.wait_android(timeout=20, interval=3, max_uptime=60,
+                                   run=run, clock=clock.now, sleep=clock.sleep)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["attempts"], 3)
+        self.assertEqual(result["observations"][0]["uptime_s"], 91.42)
+        self.assertEqual(result["observations"][2]["uptime_s"], 18.20)
 
 
 if __name__ == "__main__":

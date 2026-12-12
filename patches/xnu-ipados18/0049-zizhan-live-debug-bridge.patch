@@ -15,7 +15,7 @@ zizhan DBG-01: gated MNT_ROOTFS live debug sysctl bridge, lock-free ramoops stre
  
  #define QUEUE_SIZE 512
  static LCK_GRP_DECLARE(touch_group,"pong-touch");
-@@ -202,4 +209,415 @@ sysctl_zizhan_cam_frame(__unused struct sysctl_oid *oidp, __unused void *arg1,
+@@ -203,4 +210,416 @@ sysctl_zizhan_cam_frame(__unused struct sysctl_oid *oidp, __unused void *arg1,
  SYSCTL_PROC(_kern, OID_AUTO, zizhan_cam_frame,
      CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
      0, 0, sysctl_zizhan_cam_frame, "-", "zizhan camera frame snapshot");
@@ -366,11 +366,12 @@ zizhan DBG-01: gated MNT_ROOTFS live debug sysctl bridge, lock-free ramoops stre
 +    if (req->oldptr == USER_ADDR_NULL) {
 +        int err = fn(req_len ? fbreq : NULL, req_len, NULL, NULL, &total);
 +        if (err) {
-+            return err;
++            return err == EAGAIN ? EBUSY : err;
 +        }
 +        return SYSCTL_OUT(req, NULL, total);
 +    }
-+    return fn(req_len ? fbreq : NULL, req_len, zizhan_dbg_sysctl_emit, req, &total);
++    int err = fn(req_len ? fbreq : NULL, req_len, zizhan_dbg_sysctl_emit, req, &total);
++    return err == EAGAIN ? EBUSY : err;
 +}
 +SYSCTL_PROC(_kern, OID_AUTO, zizhan_dbg_fb,
 +    CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -419,7 +420,7 @@ zizhan DBG-01: gated MNT_ROOTFS live debug sysctl bridge, lock-free ramoops stre
 +    size_t resp_len = sizeof(cresp);
 +    int err = fn(req_len ? creq : NULL, req_len, cresp, &resp_len);
 +    if (err) {
-+        return err;
++        return err == EAGAIN ? EBUSY : err;
 +    }
 +    if (req->oldptr == USER_ADDR_NULL) {
 +        return SYSCTL_OUT(req, NULL, resp_len);
@@ -433,14 +434,15 @@ zizhan DBG-01: gated MNT_ROOTFS live debug sysctl bridge, lock-free ramoops stre
  #endif
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6011,10 +6011,192 @@ sysctl_exec_inject(__unused struct sysctl_oid *oidp, __unused void *arg1,
+@@ -6011,11 +6011,193 @@ sysctl_exec_inject(__unused struct sysctl_oid *oidp, __unused void *arg1,
  SYSCTL_PROC(_kern, OID_AUTO, exec_inject, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
      0, 0, sysctl_exec_inject, "A", "LIBRARY NAME... [; LIBRARY NAME...]");
  
 +#include <kern/clock.h>
 +#include <sys/pong_input.h>
 +
- static uint32_t zizhan_inject_apps = 0;
+ static uint32_t zizhan_inject_apps = 1;
+ static uint32_t zizhan_inject_apps_inited = 0;
  SYSCTL_UINT(_kern, OID_AUTO, zizhan_inject_apps, CTLFLAG_RW | CTLFLAG_LOCKED,
      &zizhan_inject_apps, 0, "Inject UI adapter into container apps and camera clients");
  
@@ -626,7 +628,7 @@ zizhan DBG-01: gated MNT_ROOTFS live debug sysctl bridge, lock-free ramoops stre
  static bool
  zizhan_exec_wants_app_adapter(struct image_params *imgp, const char *name, size_t namelen)
  {
-@@ -6076,10 +6258,21 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+@@ -6079,10 +6261,21 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
  		}
  		{
  			const char kUiLib[] = "/pong/libpong-ui18.dylib";

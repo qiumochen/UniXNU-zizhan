@@ -24,6 +24,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include "../ArmDTPlatform/ZizhanDailyProfile.h"
 extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
@@ -394,7 +395,7 @@ public:
         if (PE_parse_boot_argn("pong_usb_sdp_ma", &ma, sizeof ma)) {
             bm.sdp_limit_ua = zizhan_batt_clamp_current_ma_to_ua(ma);
         }
-        if (PE_parse_boot_argn("zizhan_chg_ma", &chgMa, sizeof chgMa) && chgMa != 0u) {
+        if (zizhan_daily::arg("zizhan_chg_ma", &chgMa, zizhan_daily::kChgMa) && chgMa != 0u) {
             fccLimitUa = zizhan_batt_clamp_current_ma_to_ua(chgMa);
             (void)sheng_battmgr_set_fcc_limit_ua(&bm, fccLimitUa);
         }
@@ -466,13 +467,27 @@ extern "C" int pong_battery_set_thermal_level(uint8_t level) {
 }
 
 extern "C" int pong_battery_gauge_snapshot(int32_t *charge_uah, int32_t *volt_mv, int32_t *curr_ma, uint32_t *cycles) {
-    if (native_battery_stats[0] < 4) return -1;
+    if (native_battery_stats[0] < 4) { return -1; }
     const int32_t q = __atomic_load_n(&native_battery_raw[9], __ATOMIC_ACQUIRE);
-    if (q <= 0) return -1;
-    if (charge_uah) *charge_uah = q;
-    if (volt_mv) *volt_mv = __atomic_load_n(&native_battery_stats[2], __ATOMIC_ACQUIRE);
-    if (curr_ma) *curr_ma = __atomic_load_n(&native_battery_stats[3], __ATOMIC_ACQUIRE);
-    if (cycles) *cycles = static_cast<uint32_t>(__atomic_load_n(&native_battery_stats[6], __ATOMIC_ACQUIRE));
+    if (q <= 0) { return -1; }
+    if (charge_uah) { *charge_uah = q; }
+    if (volt_mv) { *volt_mv = __atomic_load_n(&native_battery_stats[2], __ATOMIC_ACQUIRE); }
+    if (curr_ma) { *curr_ma = __atomic_load_n(&native_battery_stats[3], __ATOMIC_ACQUIRE); }
+    if (cycles) { *cycles = static_cast<uint32_t>(__atomic_load_n(&native_battery_stats[6], __ATOMIC_ACQUIRE)); }
+    return 0;
+}
+
+extern "C" int pong_battery_status_snapshot(int32_t *soc_pct, int32_t *volt_mv, int32_t *curr_ma, uint32_t *charging) {
+    if (native_battery_stats[0] < 4) { return -1; }
+    int32_t pct = __atomic_load_n(&native_battery_stats[1], __ATOMIC_ACQUIRE);
+    if (pct < 0 || pct > 100) {
+        return -1;
+    }
+    const int32_t flags = __atomic_load_n(&native_battery_stats[5], __ATOMIC_ACQUIRE);
+    if (soc_pct) { *soc_pct = pct; }
+    if (volt_mv) { *volt_mv = __atomic_load_n(&native_battery_stats[2], __ATOMIC_ACQUIRE); }
+    if (curr_ma) { *curr_ma = __atomic_load_n(&native_battery_stats[3], __ATOMIC_ACQUIRE); }
+    if (charging) { *charging = (flags & 4) ? 1u : 0u; }
     return 0;
 }
 

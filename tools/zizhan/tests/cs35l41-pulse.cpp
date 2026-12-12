@@ -82,5 +82,23 @@ int main(){
   if(!rc){d.regs[0x2014]=0;rc=zizhan_pulse_patch(&o,&r,0);}
   assert(rc&&d.uncertain&&d.commands==fail);
  }
- puts("PASS nativepulse+androidlevel+window(arm/hold/disarm,dry,held fault,guards,all-transaction failure) guards/faults/latefault/datafailure/timeout/clearAMP-beforeBST/nativepup-pdn/16writebudget/alltransactionfailure retention;no hardware");
+ /* Mid-session receiver <-> stereo level hot-switch (both attended and dry). */
+ for(unsigned dry=0;dry<2;++dry){
+  Device d;d.level=0;auto o=d.ops();o.dry=dry;ZizhanPulseReceipt r={};
+  assert(!zizhan_pulse_patch(&o,&r,1));d.regs[0x2014]=1;
+  assert(!zizhan_pulse_arm(&o,&r)&&r.armed);
+  /* earpiece (-12 dB) -> stereo (0 dB + 0x253) */
+  r.attempted=5;r.acknowledged=5;
+  assert(!zizhan_pulse_set_level(&o,&r,1));
+  if(dry){assert(d.regs[0x6000]==0x267c&&d.regs[0x6c04]==0xb3&&r.original_gain==0xb3);}
+  else{assert(d.regs[0x6000]==0x4&&d.regs[0x6c04]==0x253&&r.gain_set==1);}
+  /* stereo -> earpiece (-12 dB + restored gain) */
+  r.attempted=5;r.acknowledged=5;
+  assert(!zizhan_pulse_set_level(&o,&r,0));
+  if(dry){assert(d.regs[0x6000]==0x267c&&d.regs[0x6c04]==0xb3);}
+  else{assert(d.regs[0x6000]==0x3f44&&d.regs[0x6c04]==0xb3&&r.gain_set==0);}
+  r.attempted=5;r.acknowledged=5;
+  assert(!zizhan_pulse_disarm(&o,&r,1)&&d.regs[0x2018]==0x3300&&d.regs[0x6000]==0x267c&&d.regs[0x6c04]==0xb3);
+ }
+ puts("PASS nativepulse+androidlevel+hotswitch+window(arm/hold/disarm,dry,held fault,guards,all-transaction failure) guards/faults/latefault/datafailure/timeout/clearAMP-beforeBST/nativepup-pdn/16writebudget/alltransactionfailure retention;no hardware");
 }

@@ -41,6 +41,7 @@ extern "C" void pong_touch_set_paused(int paused) __attribute__((weak));
 extern "C" int zizhan_hall_follow_active(void) __attribute__((weak));
 extern "C" int zizhan_outer_lid_closed(void) __attribute__((weak));
 extern "C" uint32_t zizhan_outer_fold_mode(void) __attribute__((weak));
+extern "C" void zizhan_sleep_on_display_wake(void) __attribute__((weak));
 extern "C" void pong_gpu_dcvs_wake(void);
 
 namespace zizhan_display_power_service {
@@ -198,6 +199,10 @@ extern "C" int zizhan_display_power_request(uint32_t count,const uint64_t *in,
           pong_backlight_level ? 1u : 0u, pong_backlight_set ? 1u : 0u,
           zizhan_dsi_power_sequence ? 1u : 0u);
     return -1;
+  }
+  const int request_wants_on = (count >= 1u && in != nullptr && in[0] != 0u) ? 1 : 0;
+  if (request_wants_on && zizhan_sleep_on_display_wake) {
+    zizhan_sleep_on_display_wake();
   }
   if (service_lock) {
     IOLockLock(service_lock);

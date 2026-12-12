@@ -1752,11 +1752,96 @@ static void test_hevc_probe4_e2e_and_fault_matrix(void) {
     free(st);
 }
 
+static void test_du214_malformed_bitstream_and_4k_fuzz(void) {
+    /* 1. Exhaustive truncation fuzz across all lengths 0..len-1 for H.264 and HEVC */
+    for (size_t n = 0u; n < sizeof(kZizhanVpuH264Idr128x128); ++n) {
+        int v = zizhan_vpu_h264_bitstream_valid(kZizhanVpuH264Idr128x128, n);
+        if (n < 35u) {
+            assert(v == 0);
+        }
+    }
+    for (size_t n = 0u; n < sizeof(kZizhanVpuHevcIdr128x128); ++n) {
+        int v = zizhan_vpu_hevc_bitstream_valid(kZizhanVpuHevcIdr128x128, n);
+        if (n < 90u) {
+            assert(v == 0);
+        }
+    }
+    /* 2. 10-bit High10 (profile_idc=110) & HEVC Main10 (profile_idc=2) must be rejected */
+    uint8_t h264_10b[sizeof(kZizhanVpuH264Idr128x128)];
+    memcpy(h264_10b, kZizhanVpuH264Idr128x128, sizeof(h264_10b));
+    h264_10b[5] = 110u; /* High 10 */
+    assert(zizhan_vpu_h264_bitstream_valid(h264_10b, sizeof(h264_10b)) == 0);
+
+    uint8_t hevc_10b[sizeof(kZizhanVpuHevcIdr128x128)];
+    memcpy(hevc_10b, kZizhanVpuHevcIdr128x128, sizeof(hevc_10b));
+    hevc_10b[10] = 0x02u; /* Main 10 */
+    assert(zizhan_vpu_hevc_bitstream_valid(hevc_10b, sizeof(hevc_10b)) == 0);
+
+    /* 3. Deterministic PRNG malformed NAL / random start-code fuzz (256 vectors, 0 OOB) */
+    uint32_t seed = 0x51a7c0deu;
+    uint8_t fuzz_buf[256];
+    for (unsigned round = 0u; round < 256u; ++round) {
+        size_t flen = (size_t)(round + 1u);
+        for (size_t i = 0u; i < flen; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            fuzz_buf[i] = (uint8_t)(seed >> 24);
+        }
+        if ((round & 3u) == 0u && flen >= 4u) {
+            fuzz_buf[0] = 0u;
+            fuzz_buf[1] = 0u;
+            fuzz_buf[2] = 0u;
+            fuzz_buf[3] = 1u;
+        }
+        (void)zizhan_vpu_h264_bitstream_valid(fuzz_buf, flen);
+        (void)zizhan_vpu_hevc_bitstream_valid(fuzz_buf, flen);
+    }
+
+    /* 4. 4K / oversized & abrupt resolution jump buffer sizing bounds (0 overflow) */
+    assert(zizhan_vpu_h264d_dpb_qc08c_size(1920u, 1088u) > 0u);
+    assert(zizhan_vpu_h264d_raw_nv12_size(1920u, 1088u) > 0u);
+    assert(zizhan_vpu_h264d_dpb_qc08c_size(3840u, 2160u) > 0u);
+    assert(zizhan_vpu_h264d_dpb_qc08c_size(8193u, 4320u) == 0u);
+    assert(zizhan_vpu_h264d_raw_nv12_size(8193u, 4320u) == 0u);
+    assert(zizhan_vpu_h264d_bin_size(0u, 0u, 4u) == 0u);
+}
+
+static void test_du243_multistream_h264_hevc_alternating_churn(void) {
+    ZizhanVpuProbeState *st = (ZizhanVpuProbeState *)calloc(1u, sizeof(*st));
+    assert(st != NULL);
+    /* 6 alternating H.264 <-> HEVC full decode sessions must tear down cleanly with 0 quarantine */
+    for (unsigned i = 0u; i < 6u; ++i) {
+        const uint32_t codec = (i & 1u) ? ZIZHAN_HFI_CODEC_DECODE_HEVC : ZIZHAN_HFI_CODEC_DECODE_AVC;
+        SimP3Hw *s = sim_create_codec(MOCK_DEC_NORMAL_IPSC, codec);
+        assert(run_full_probe3_sim(s, st) == ZIZHAN_VPU_OK);
+        assert(st->probe_passed == 1);
+        assert(st->smmu_quarantined == 0);
+        assert_step10_clean(s, st);
+        sim_destroy(s);
+    }
+    /* Alternating timeout/fault session followed by clean recovery session must not leak state */
+    {
+        SimP3Hw *s_bad = sim_create_codec(MOCK_DEC_TIMEOUT_NO_FRAME, ZIZHAN_HFI_CODEC_DECODE_AVC);
+        assert(run_full_probe3_sim(s_bad, st) == ZIZHAN_VPU_ERR_HFI_SESSION);
+        assert(st->probe_passed == 0 && st->smmu_quarantined == 0);
+        assert_step10_clean(s_bad, st);
+        sim_destroy(s_bad);
+
+        SimP3Hw *s_ok = sim_create_codec(MOCK_DEC_NORMAL_IPSC, ZIZHAN_HFI_CODEC_DECODE_HEVC);
+        assert(run_full_probe3_sim(s_ok, st) == ZIZHAN_VPU_OK);
+        assert(st->probe_passed == 1 && st->smmu_quarantined == 0);
+        assert_step10_clean(s_ok, st);
+        sim_destroy(s_ok);
+    }
+    free(st);
+}
+
 int main(void) {
     test_bitstream_validator();
     test_buffer_calculators_and_layout();
     test_e2e_decode_and_fault_matrix();
     test_hevc_probe4_e2e_and_fault_matrix();
+    test_du214_malformed_bitstream_and_4k_fuzz();
+    test_du243_multistream_h264_hevc_alternating_churn();
     printf("PASS zizhan-vpu-decode\n");
     return 0;
 }

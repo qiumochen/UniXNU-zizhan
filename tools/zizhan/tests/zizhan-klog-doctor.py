@@ -294,6 +294,636 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertIn("<LAN_IP>", out_txt)
             self.assertIn("<REDACTED_TOKEN>", out_txt)
 
+    def test_userland_daemon_redlines_wifi_dhcp_and_clock_jump(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-ul-") as td:
+            td_p = Path(td)
+
+            # 1. Known benign launchd noise + mild lost-discover (<=5s, <5 discovers) stays PASS with warning
+            benign_p = td_p / "benign.txt"
+            benign_j = td_p / "benign.json"
+            benign_p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "com.apple.xpc.launchd|2026-12-03 03:32:16.126465 (pid/230/com.apple.MessagesBlastDoorService.4B6E [255]) <Notice>: exited due to SIGTRAP | sent by exc handler[255]",
+                        "com.apple.xpc.launchd|2026-12-03 03:32:16.128318 (user/501/com.apple.wifip2pd) <Notice>: Service only ran for 0 seconds. Pushing respawn out by 10 seconds.",
+                        "com.apple.xpc.launchd|2026-12-03 03:32:17.000000 (user/501/com.apple.spaceattributiond) <Notice>: Service only ran for 0 seconds. Pushing respawn out by 10 seconds.",
+                        "PongWifi[6]: wifi-net: dhcp link#1 lost-discover first-out 1 out 3 (discover 2 request 1) in offer 2 nak 0 ack-after 2695 ms",
+                    ]
+                )
+            )
+            r_ben = self._run_doctor([str(benign_p), "--json", str(benign_j), "--quiet"])
+            self.assertEqual(r_ben.returncode, 0, r_ben.stderr)
+            doc_ben = json.loads(benign_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc_ben["overall_verdict"], "PASS")
+            self.assertEqual(doc_ben["redlines"]["categories"]["core_daemon_crash"]["count"], 0)
+            self.assertEqual(doc_ben["redlines"]["categories"]["launchd_throttle"]["count"], 0)
+            self.assertEqual(doc_ben["redlines"]["categories"]["wifi_dhcp_stall"]["count"], 0)
+            self.assertEqual(doc_ben["wifi"]["dhcp_lost_discover_links"], 1)
+            self.assertEqual(doc_ben["wifi"]["dhcp_ack_after_ms"], 2695)
+            self.assertTrue(any("lost-discover" in w for w in doc_ben["warnings"]))
+
+            # 2. Core daemon crash, launchd throttle, ObjC uncaught exc, severe DHCP stall, and NTP clock jump
+            ul_injections = {
+                "core_daemon_crash": "com.apple.xpc.launchd|2026-12-03 03:32:39.755922 (user/501/com.apple.backboardd [43]) <Notice>: exited due to SIGABRT | sent by backboardd[43], ran for 39926ms",
+                "launchd_throttle": "com.apple.xpc.launchd|2026-12-06 18:48:45.332919 (user/501/com.apple.backboardd) <Notice>: Service only ran for 2 seconds. Pushing respawn out by 8 seconds.",
+                "objc_uncaught_exc": "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: '-[__NSCFNumber objectForKey:]: unrecognized selector'",
+                "wifi_dhcp_stall": "PongWifi[6]: wifi-net: dhcp link#1 lost-discover first-out 1 out 8 (discover 7 request 1) in offer 2 nak 0 ack-after 23968 ms",
+            }
+            for cat, line in ul_injections.items():
+                kp = td_p / f"ul-{cat}.txt"
+                jp = td_p / f"ul-{cat}.json"
+                kp.write_bytes(build_synthetic_klog(extra_lines=[line]))
+                res = self._run_doctor([str(kp), "--json", str(jp), "--quiet"])
+                self.assertEqual(res.returncode, 1, f"expected rc=1 for {cat}")
+                doc = json.loads(jp.read_text(encoding="utf-8"))
+                self.assertEqual(doc["overall_verdict"], "FAIL")
+                self.assertEqual(doc["redlines"]["categories"][cat]["count"], 1)
+
+            # 3. Paired `*** Terminating app` + `libc++abi: terminating` counts as 1 hit (not 2)
+            pair_p = td_p / "objc-pair.txt"
+            pair_j = td_p / "objc-pair.json"
+            pair_p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: 'bad'",
+                        "*** First throw call stack:",
+                        "(0x18fb11c88 0x18d299d8c)",
+                        "libc++abi: terminating due to uncaught exception of type NSException",
+                    ]
+                )
+            )
+            r_pair = self._run_doctor([str(pair_p), "--json", str(pair_j), "--quiet"])
+            self.assertEqual(r_pair.returncode, 1)
+            doc_pair = json.loads(pair_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc_pair["redlines"]["categories"]["objc_uncaught_exc"]["count"], 1)
+
+            # 4. --allow-daemon-crash exempts controlled chaos daemon restart
+            chaos_p = td_p / "chaos.txt"
+            chaos_j = td_p / "chaos.json"
+            chaos_p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "com.apple.xpc.launchd|2026-12-03 03:32:39.000000 (user/501/com.apple.backboardd [43]) <Notice>: exited due to SIGABRT | sent by backboardd[43]",
+                        "com.apple.xpc.launchd|2026-12-06 18:48:42.000000 (user/501/com.apple.timed [46]) <Notice>: service state: running",
+                    ]
+                )
+            )
+            r_ch = self._run_doctor(
+                [str(chaos_p), "--allow-daemon-crash", "com\\.apple\\.backboardd", "--json", str(chaos_j), "--quiet"]
+            )
+            self.assertEqual(r_ch.returncode, 0, r_ch.stderr)
+            doc_ch = json.loads(chaos_j.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(doc_ch["boot_milestones"]["clock_jump_max_s"], 300000)
+            self.assertTrue(any("墙钟跳变" in w for w in doc_ch["warnings"]))
+
+    def test_panic_kernel_version_line_does_not_truncate_boot_slice(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-panic-slice-") as td:
+            td_p = Path(td)
+            p = td_p / "panic.txt"
+            j = td_p / "panic.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "panic(cpu 5 caller 0xfffffff009548b3c): Sleep/Wake hang detected @IOPMrootDomain.cpp:12939",
+                        "Kernel version: Darwin Kernel Version 24.6.0: Thu Nov 26 20:53:37 CST 2026; root:ios-obj/DEVELOPMENT_ARM64_PONG",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 1)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["overall_verdict"], "FAIL")
+            self.assertEqual(doc["redlines"]["categories"]["panic"]["count"], 1)
+            # Pre-panic boot metrics must remain intact (not sliced down to the panic tail).
+            self.assertIsNotNone(doc["boot_milestones"]["managed_ram_mib"])
+            self.assertEqual(doc["boot_milestones"]["cpus_online_observed"], 8)
+
+    def test_top_emitters_ranks_spam_sources(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-emitters-") as td:
+            td_p = Path(td)
+            p = td_p / "spam.txt"
+            j = td_p / "spam.json"
+            spam_lines = [
+                "com.apple.xpc.launchd|2026-12-10 12:00:00.000000 (system/com.apple.lskdd [99]) <Notice>: exited due to exit(92)",
+            ] * 15 + [
+                "2026-12-10 12:00:01.000 bili-universal[401:9001] [info] noisy app log line",
+            ] * 6
+            p.write_bytes(build_synthetic_klog(extra_lines=spam_lines))
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            emitters = doc["top_emitters"]
+            self.assertGreaterEqual(len(emitters), 2)
+            self.assertEqual(emitters[0]["source"], "launchd:com.apple.lskdd")
+            self.assertEqual(emitters[0]["lines"], 15)
+            sources = [e["source"] for e in emitters]
+            self.assertIn("nslog:bili-universal", sources)
+
+    def test_compat_guards_extracts_photos_3p_ipc_and_vpu_probe5(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-compat-") as td:
+            td_p = Path(td)
+            p = td_p / "compat.txt"
+            j = td_p / "compat.json"
+            lines = [
+                "Pong UI18: Photos MTLDevice limits guard installed on _MTLDevice (slot=0)",
+                "Pong UI18: Photos MTLDevice limits guard installed on MTLToolsDevice (slot=1)",
+                "Pong UI18: MTLDevice limits patched maxTex2D=16384x16384 maxTex3D=2048 cube=16384",
+                "Pong UI18: Photos VisionKit/MPS guard installed on +[VKCImageAnalyzer deviceSupportsImageAnalysis]",
+                "Pong UI18: Photos VisionKit/MPS guard installed on +[PUOneUpVisualImageAnalyzingController canPerformAnalysisWithEnabled:browsingViewModel:assetViewModel:]",
+                "Pong UI guard: WeChat[449] reason=0x200000 code=0x2020000000003603 fatal=0",
+                "ZIZHAN_COMPAT_VIDEO: ok=1 codec=sw-mjpeg-passthrough frames=30 bytes=1553545 tracks=1 dur=2.00 photos_ok=1 err=none",
+                "ZIZHAN_SLEEP: WILL_SLEEP lid=open power_key_ready=1 wake_after=15s tick_ms=250",
+                "ZIZHAN_VPU_PROBE5: STEP E4_start_raw_ack val=0x5",
+                "ZIZHAN_VPU_PROBE5: STEP E5_queue_raw_ring val=0x28088000",
+            ]
+            p.write_bytes(build_synthetic_klog(extra_lines=lines))
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            cg = doc["compat_guards"]
+            self.assertEqual(cg["photos_mtl_guard_slots"], 2)
+            self.assertEqual(cg["photos_mtl_limits_patched"], 1)
+            self.assertEqual(cg["photos_zero_ctx_hits"], 0)
+            self.assertEqual(cg["photos_vk_mps_guards"], 2)
+            self.assertEqual(cg["ipc_3p_guard_nonfatal"], 1)
+            self.assertEqual(cg["ipc_3p_guard_fatal"], 0)
+            self.assertEqual(cg["sw_video_record_ok"], 1)
+            self.assertEqual(cg["sw_video_record_codec"], "sw-mjpeg-passthrough")
+            self.assertEqual(cg["sw_video_record_photos_ok"], 1)
+            self.assertEqual(cg["vpu_probe5_status"], "STEP:E5_queue_raw_ring")
+            self.assertEqual(doc["sleep"]["will_sleep_count"], 1)
+            self.assertFalse(any("高频自动睡眠震荡" in w for w in doc.get("warnings", [])))
+
+            # DU-165: >=30 WILL_SLEEP events emit a high-churn warning without breaking PASS redlines
+            p_churn = td_p / "churn.txt"
+            j_churn = td_p / "churn.json"
+            churn_lines = [
+                f"ZIZHAN_SLEEP: WILL_SLEEP lid=open power_key_ready=1 wake_after=15s tick_ms=250 #{i}"
+                for i in range(32)
+            ]
+            p_churn.write_bytes(build_synthetic_klog(extra_lines=churn_lines))
+            r2 = self._run_doctor([str(p_churn), "--json", str(j_churn), "--quiet"])
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            doc2 = json.loads(j_churn.read_text(encoding="utf-8"))
+            self.assertEqual(doc2["sleep"]["will_sleep_count"], 32)
+            self.assertTrue(any("高频自动睡眠震荡" in w for w in doc2.get("warnings", [])))
+
+    def test_du240_daemon_crash_breakdown_and_dhcp_tier(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-du240-") as td:
+            td_p = Path(td)
+            p = td_p / "tele.txt"
+            j = td_p / "tele.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "wifi-net: dhcp link#1 direct first-out 1 out 2 (discover 1 request 1) in offer 1 nak 0 ack-after 2711 ms",
+                        "com.apple.xpc.launchd|2026-12-11 08:46:21 (system/com.apple.analyticsd [305]) <Notice>: exited due to SIGSEGV | ran for 1846ms",
+                        "com.apple.xpc.launchd|2026-12-11 08:46:24 (system/com.apple.SpringBoard [55]) <Notice>: exited due to SIGABRT | ran for 5000ms",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 1)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["wifi"]["dhcp_tier"], "direct_fast")
+            bd = doc["redlines"]["daemon_crash_breakdown"]
+            self.assertEqual(bd["telemetry_bg_hits"], 1)
+            self.assertEqual(bd["ui_core_hits"], 1)
+
+            # Backoff tier (10861 ms) and slow_recovery tier (24643 ms)
+            for tag, ack_ms, expected in [("backoff", 10861, "backoff_ok"), ("slow", 24643, "slow_recovery")]:
+                p2 = td_p / f"{tag}.txt"
+                j2 = td_p / f"{tag}.json"
+                p2.write_bytes(
+                    build_synthetic_klog(
+                        extra_lines=[
+                            f"wifi-net: dhcp link#1 lost-discover first-out 1 out 5 (discover 4 request 1) in offer 1 nak 0 ack-after {ack_ms} ms"
+                        ]
+                    )
+                )
+                self._run_doctor([str(p2), "--json", str(j2), "--quiet"])
+                d2 = json.loads(j2.read_text(encoding="utf-8"))
+                self.assertEqual(d2["wifi"]["dhcp_tier"], expected)
+
+    def test_du303_compat_suite_markers_and_md_export(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-du303-") as td:
+            td_p = Path(td)
+            p = td_p / "compat_ok.txt"
+            j = td_p / "compat_ok.json"
+            m = td_p / "compat_ok.md"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        'ZIZHAN_COMPAT_FULLSMOKE: {"ok":true,"passed":9,"total":9}',
+                        'ZIZHAN_COMPAT_SYSDIAG: {"ok":1,"free_mib":32000,"ram_mib":9728,"cpus":8}',
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--md", str(m), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["overall_verdict"], "PASS")
+            md = m.read_text(encoding="utf-8")
+            self.assertIn("PASS", md)
+            self.assertGreater(len(md), 200)
+
+    def test_du321_slpi_and_vrr_metrics(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-du321-") as td:
+            td_p = Path(td)
+            p = td_p / "slpi_vrr.txt"
+            j = td_p / "slpi_vrr.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "ZIZHAN_SLPI: RUNNING mode=4 sensors=7 hz=40",
+                        "PONG VRR: switch 120->60 Hz res=0 skips=0",
+                        "PONG VRR: switch 60->120 Hz res=0 skips=0",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            sv = doc["slpi_vrr"]
+            self.assertEqual(sv["slpi_lines"], 1)
+            self.assertTrue(sv["slpi_ready"])
+            self.assertEqual(sv["slpi_errors"], 0)
+            self.assertEqual(sv["vrr_events"], 2)
+            self.assertEqual(sv["vrr_errors"], 0)
+
+    def test_gpu_surface_anomalies_detection(self) -> None:
+        """DU-401: Detect Metal GPU OOM, 64 MiB near-OOM, MiniIOSurface 1D failure, and nil MTLArchitecture."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du401-") as td:
+            td_p = Path(td)
+            p = td_p / "anomalies.txt"
+            j = td_p / "anomalies.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "2026-12-11 12:24:38.275 Photos[300:3408] native-metal: texture refused: OutOfMemory(Device)",
+                        "PONG ADRENO: client Photos closed slot 21 peak 63 of 64 MiB",
+                        "MiniIOSurface: create failed 0xe00002c2: 21504x1 format 0x4c303038 alloc 0",
+                        "+[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]:685: failed assertion `Target device architecture is nil'",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            ga = doc["gpu_surface_anomalies"]
+            self.assertEqual(ga["metal_oom_count"], 1)
+            self.assertEqual(ga["metal_oom_procs"], ["Photos"])
+            self.assertEqual(len(ga["window_64m_near_oom"]), 1)
+            self.assertEqual(ga["window_64m_near_oom"][0]["peak_mib"], 63)
+            self.assertEqual(len(ga["minisurf_create_failed"]), 1)
+            self.assertEqual(ga["minisurf_create_failed"][0]["width"], 21504)
+            self.assertEqual(ga["mtl_arch_nil_count"], 1)
+            self.assertTrue(any("KindHeavy" in w for w in doc["warnings"]))
+            self.assertTrue(any("0057" in w for w in doc["warnings"]))
+            self.assertTrue(any("NBDevice -architecture" in w for w in doc["warnings"]))
+
+    def test_du513_zero_dim_minisurface_does_not_false_warn(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du513-") as td:
+            td_p = Path(td)
+            p = td_p / "zero_dim.txt"
+            j = td_p / "zero_dim.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "MiniIOSurface: create failed 0xe00002c2: 0x0 format 0x0 alloc 0",
+                        "MiniIOSurface: create failed 0xe00002c2: 0x0 format 0x0 alloc 0",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            ga = doc["gpu_surface_anomalies"]
+            self.assertEqual(ga["minisurf_create_failed"], [])
+            self.assertEqual(ga["minisurf_zero_dim_rejected"], 2)
+            self.assertFalse(any("0057" in w for w in doc["warnings"]))
+
+    def test_du547_hid_gyro_compass_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du547-") as td:
+            td_p = Path(td)
+            p = td_p / "gyromag.txt"
+            j = td_p / "gyromag.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "Zizhan sensors HID: accelerometer opened, orientation opened, ambient light opened, gyro opened, compass opened (typed2,1)",
+                        "Zizhan sensors HID: gyro -0.17 -0.46 0.06 dps",
+                        "Zizhan sensors HID: compass 77.73 29.89 -208.39 uT",
+                        "Zizhan sensors HID: gyro 0.11 -0.22 0.03 dps",
+                        "ZIZHAN_COMPAT_SENSORS: avail=1/1/1/1 acc=467 gyr=467 mag=0 dm=0",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            sv = doc["slpi_vrr"]
+            self.assertTrue(sv["hid_gyro_opened"])
+            self.assertTrue(sv["hid_compass_opened"])
+            self.assertEqual(sv["hid_gyro_samples"], 2)
+            self.assertEqual(sv["hid_compass_samples"], 1)
+            self.assertEqual(sv["coremotion_gyr_max"], 467)
+
+    def test_du569_mps_kernel_guard_and_assert_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du569-") as td:
+            td_p = Path(td)
+            p = td_p / "mps.txt"
+            j = td_p / "mps.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "Pong UI18: MPSKernel initWithDevice: guard installed (init=1 coder=1)",
+                        "Pong UI18: MPSKernel initWithDevice: blocked unsupported Metal device (NativeBridgeMetalDevice) on MPSCNNPoolingMax -> nil",
+                        "/Library/Caches/com.apple.xbs/Sources/MetalPerformanceShaders/MPSCore/Filters/MPSKernel.mm:60: failed assertion `[MPSCNNPoolingMax initWithDevice:] Failed to get MPSDevice.'",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            ga = doc["gpu_surface_anomalies"]
+            self.assertEqual(ga["mps_guard_installed"], 1)
+            self.assertEqual(ga["mps_init_blocked"], 1)
+            self.assertEqual(ga["mps_assert_abort_count"], 1)
+            self.assertTrue(any("MPSKernel" in w and "DU-565" in w for w in doc["warnings"]))
+
+    def test_du592_imx766_ife0_diag_and_fallback_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du592-") as td:
+            td_p = Path(td)
+            p = td_p / "cam.txt"
+            j = td_p / "cam.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "ZIZHAN_CAM_STREAM: IMX766 DIAG try=0 prof=1 settle=0x15 class=rdi-overflow rdi0=0x893f90 bytes=0/0",
+                        "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG mode=0 ver=0x30000000 bus_ver=0x20020000 viol=0x0 ovf=0x0 szv=0x0",
+                        "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG2 mode=0 wm_cfg=0x1 wm_img=0x9f920000 fifo=0x1 cur_addr=0x9f540040 dbg1=0x0 halt_st=0x0",
+                        "ZIZHAN_CAM_STREAM: IMX766 CSIPHY0 ife0=1 rx_irq=0x400577 buf_done=0x0 -> fallback to OV13B10",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            cam = doc["camera_imx766"]
+            self.assertEqual(cam["imx766_diag_count"], 1)
+            self.assertEqual(cam["imx766_ife0_diag_count"], 2)
+            self.assertTrue(cam["imx766_rup_done_seen"])
+            self.assertTrue(cam["imx766_fifo_pop_seen"])
+            self.assertTrue(cam["imx766_cur_addr_nonzero"])
+            self.assertFalse(cam["imx766_locked_ife0"])
+            self.assertEqual(cam["ov13b10_fallback_count"], 1)
+
+    def test_du617_sleep_transition_latency_and_sync_boost(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-klog-doc-du617-") as td:
+            td_p = Path(td)
+            p = td_p / "sleep_slow.txt"
+            j = td_p / "sleep_slow.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "ZIZHAN_STANDBY_BW: sleep-sync-boost -> MM0=6247d09f:1 SN2=613c44f0:1 SN7=63af8ebe:1 MC0=6003c03e:1 SH0=6000800b:1",
+                        "[System Event] [4293956745] [INFO] [Subsystem: iopmrd] [Event: Start Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 29, msg 5, tag 510067",
+                        "ZIZHAN_SLEEP: ABORTED reason=display-on disp=1 entries=9",
+                        "[System Event] [5182153218] [INFO] [Subsystem: iopmrd] [Event: Start Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 38, msg 5, tag 640067",
+                        "[System Event] [5495888265] [INFO] [Subsystem: iopmrd] [Event: Finish Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 38, msg 5, tag 640067",
+                        "[System Event] [5780219553] [INFO] [Subsystem: iopmrd] [Event: Start Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 41, msg 5, tag 6b0067",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            sl = doc["sleep"]
+            self.assertEqual(sl["sleep_sync_boost_count"], 1)
+            self.assertEqual(sl["sleep_aborted_count"], 1)
+            self.assertEqual(sl["sleep_trans_count"], 1)
+            self.assertEqual(sl["sleep_trans_unfinished"], 1)
+            self.assertGreater(sl["sleep_trans_max_s"], 16.0)
+            self.assertEqual(sl["sleep_trans_over_5s"], 1)
+            self.assertTrue(any("DU-616" in w for w in doc["warnings"]))
+
+    def test_du624_pmrd_hang_forensics_and_slow_events(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "klog.txt"
+            j = Path(td) / "out.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "ZIZHAN_PMRD_SLOW: task_suspend pid=320 name=ZizhanCompatSuite ms=1420",
+                        "PMRD_HANG_SVC: me=IOPMrootDomain state=10 drvCall=0x3 drvBusy=1 pendingAcks=0 calloutSvc=IOPMrootDomain calloutDrv=- calloutReason=0x3 calloutMs=35012",
+                        "PMRD_HANG_BLOCKED[0/1]: name=AppleAPFSContainer state=4 drvCall=0x1 drvBusy=0 pendingAcks=1",
+                        "PMRD_HANG_SUSPEND: active=1 count=42 pid=320 name=ZizhanCompatSuite elapsed_ms=34990",
+                        "PMRD_HANG_RD: phase=0x14 traceData=0x0 powerState=9 diskSync=0 diskSyncMs=0 willNotifyStage=2 willNotifyMs=35001",
+                        "panic(cpu 5 caller 0xfffffff009554e48): Sleep/Wake hang detected @IOPMrootDomain.cpp:12948",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 1, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            sl = doc["sleep"]
+            hang = sl["pmrd_hang"]
+            self.assertIsNotNone(hang)
+            self.assertEqual(hang["rd"]["phase"], "0x14")
+            self.assertEqual(hang["rd"]["will_notify_stage"], 2)
+            self.assertEqual(hang["svc"]["me"], "IOPMrootDomain")
+            self.assertEqual(hang["svc"]["callout_ms"], 35012)
+            self.assertEqual(hang["suspend"]["pid"], 320)
+            self.assertEqual(hang["suspend"]["name"], "ZizhanCompatSuite")
+            self.assertEqual(len(hang["blocked"]), 1)
+            self.assertEqual(hang["blocked"][0]["name"], "AppleAPFSContainer")
+            self.assertEqual(len(sl["pmrd_slow_events"]), 1)
+            self.assertIn("ZizhanCompatSuite", sl["pmrd_slow_events"][0])
+
+    def test_du656_cloud_daemons_e1_baseline_extractor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "klog.txt"
+            j = Path(td) / "out.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "com.apple.xpc.launchd|2026-12-11 (user/501/com.apple.apsd [94]) <Notice>: xpcproxy spawned with pid 94",
+                        "com.apple.xpc.launchd|2026-12-11 (user/501/com.apple.apsd [94]) <Notice>: service state: running",
+                        "com.apple.xpc.launchd|2026-12-11 (user/501/com.apple.mobileactivationd [92]) <Notice>: xpcproxy spawned with pid 92",
+                        "com.apple.xpc.launchd|2026-12-11 (user/501/com.apple.mobileactivationd [92]) <Notice>: service state: running",
+                        "MiniAppleKeyStore: mobileactivationd[92] selector 0x2b unsupported",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            cd = doc["cloud_daemons"]
+            self.assertEqual(cd["running_count"], 2)
+            self.assertEqual(cd["daemons"]["apsd"]["running"], 1)
+            self.assertEqual(cd["daemons"]["apsd"]["exit_count"], 0)
+            self.assertEqual(cd["daemons"]["mobileactivationd"]["unsupported_aks_selectors"], ["0x2b"])
+
+    def test_du682_gpu_bo_pool_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "klog.txt"
+            j = Path(td) / "out.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "PONG GPU BO: m2 264 x 172 us (max 9308) m3 298 x 99 us (max 2447); pool 1024 MiB, in use 299 peak 682, pooled +264 fell back +0, scattered +0 (0 spans)",
+                        "PONG GPU BO: m2 95 x 242 us (max 7577) m3 102 x 145 us (max 2599); pool 1024 MiB, in use 333 peak 687, pooled +95 fell back +0, scattered +0 (0 spans)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            bp = json.loads(j.read_text(encoding="utf-8"))["gpu_bo_pool"]
+            self.assertEqual(bp["samples"], 2)
+            self.assertEqual(bp["pool_mib"], 1024)
+            self.assertEqual(bp["in_use_last_mib"], 333)
+            self.assertEqual(bp["peak_mib"], 687)
+            self.assertEqual(bp["pooled_total"], 359)
+            self.assertEqual(bp["fell_back_total"], 0)
+            self.assertEqual(bp["scattered_total"], 0)
+
+    def test_du690_dhcp_boot_only_vs_runtime_lost_discover(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "boot_only.txt"
+            j = Path(td) / "boot_only.json"
+            line = "PongWifi[6]: wifi-net: dhcp link#1 lost-discover first-out 1 out 6 (discover 5 request 1) in offer 1 nak 0 ack-after 17666 ms"
+            p.write_text("\n".join(["Darwin Kernel Version 24.6.0", line, line, line]) + "\n", encoding="utf-8")
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertIn(r.returncode, (0, 1))
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            wf = doc["wifi"]
+            self.assertEqual(wf["dhcp_lost_discover_links"], 1)
+            self.assertTrue(wf["dhcp_boot_only_lost_discover"])
+            self.assertEqual(wf["dhcp_runtime_lost_discover_links"], 0)
+            self.assertEqual(wf["dhcp_summary_repeat_lines"], 2)
+            self.assertTrue(any("仅开机 link#1" in w and "周期摘要重复=2" in w for w in doc["warnings"]))
+
+            p2 = Path(td) / "runtime.txt"
+            j2 = Path(td) / "runtime.json"
+            line2 = "PongWifi[6]: wifi-net: dhcp link#2 lost-discover first-out 1 out 6 (discover 5 request 1) in offer 1 nak 0 ack-after 12000 ms"
+            p2.write_text("\n".join(["Darwin Kernel Version 24.6.0", line, line2]) + "\n", encoding="utf-8")
+            self._run_doctor([str(p2), "--json", str(j2), "--quiet"])
+            doc2 = json.loads(j2.read_text(encoding="utf-8"))
+            wf2 = doc2["wifi"]
+            self.assertEqual(wf2["dhcp_lost_discover_links"], 2)
+            self.assertFalse(wf2["dhcp_boot_only_lost_discover"])
+            self.assertEqual(wf2["dhcp_runtime_lost_discover_links"], 1)
+            self.assertTrue(any("runtime_links=1" in w for w in doc2["warnings"]))
+
+    def test_du718_pong_vrr_real_scanout_format(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "vrr.txt"
+            j = Path(td) / "vrr.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "PONG VRR: opt-in enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)",
+                        "PONG VRR: target=60 res=0 cur=60 to60=1 to120=0 skips=0 q=0",
+                        "PONG VRR: target=120 res=0 cur=120 to60=1 to120=1 skips=0 q=0",
+                        "PONG VRR: target=60 res=0 cur=60 to60=4 to120=3 skips=0 q=0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sv = json.loads(j.read_text(encoding="utf-8"))["slpi_vrr"]
+            self.assertTrue(sv["vrr_enabled"])
+            self.assertEqual(sv["vrr_target_events"], 3)
+            self.assertEqual(sv["vrr_to60_max"], 4)
+            self.assertEqual(sv["vrr_to120_max"], 3)
+            self.assertEqual(sv["vrr_skips_max"], 0)
+            self.assertEqual(sv["vrr_res_errors"], 0)
+            self.assertEqual(sv["vrr_quarantines"], 0)
+            self.assertEqual(sv["vrr_errors"], 0)
+
+            # Default-ON VRR log wording ("PONG VRR: enabled ...") also recognized
+            p2 = Path(td) / "vrr-defaulton.txt"
+            j2 = Path(td) / "vrr-defaulton.json"
+            p2.write_text(
+                "Darwin Kernel Version 24.6.0\n"
+                "PONG VRR: enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)\n"
+                "PONG VRR: target=60 res=0 cur=60 to60=1 to120=0 skips=0 q=0\n",
+                encoding="utf-8",
+            )
+            r2 = self._run_doctor([str(p2), "--json", str(j2), "--quiet"])
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            sv2 = json.loads(j2.read_text(encoding="utf-8"))["slpi_vrr"]
+            self.assertTrue(sv2["vrr_enabled"])
+            self.assertEqual(sv2["vrr_to60_max"], 1)
+
+    def test_du734_sensors40_and_typed_compass_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "gm2.txt"
+            j = Path(td) / "gm2.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "Zizhan sensors HID: gyro opened compass opened compass_type=2",
+                        "ZIZHAN_COMPAT_SENSORS40_P1: acc=140 gyr=138 mag=120 dm=110 avail=1/1/1/1",
+                        "ZIZHAN_COMPAT_SENSORS40: ok=1 sec=20 p1=140/138/120/110 tot=680/675/590/540 post_resumed=1",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sv = json.loads(j.read_text(encoding="utf-8"))["slpi_vrr"]
+            self.assertTrue(sv["hid_gyro_opened"])
+            self.assertTrue(sv["hid_compass_opened"])
+            self.assertTrue(sv["hid_compass_typed_mode"])
+            self.assertEqual(sv["coremotion_acc_max"], 680)
+            self.assertEqual(sv["coremotion_gyr_max"], 675)
+            self.assertEqual(sv["coremotion_mag_max"], 590)
+            self.assertEqual(sv["coremotion_dm_max"], 540)
+            self.assertTrue(sv["coremotion_post_resumed"])
+
+    def test_du748_defaulton_profile_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "defon.txt"
+            j = Path(td) / "defon.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "ZIZHAN_DAILY: profile=1 (chg_ma=1500)",
+                        "ArmCpu: platform sleep hook installed (wake_after=0s)",
+                        "PongBattery: 100% 4429mV in 4756mV 1450mA",
+                        "ZIZHAN_SLPI: RUNNING pas=12",
+                        "Zizhan sensors HID: accelerometer opened, gyro opened, compass opened (legacy)",
+                        "ZIZHAN_BT_PROBE: RUNNING mode=4 readonly=0",
+                        "ZIZHAN_AUDIO_SERVICE: published class=ZizhanAudio capture=131072",
+                        "ZIZHAN_AUDIO_PRM: RUNNING bounded90s no-codec-output=1",
+                        "ZIZHAN_CAM_STREAM: registered (idle=0mW raw10=1)",
+                        "PONG PANEL: timing switch to 120 Hz: 9 packets sent, rc 0, 5000 us",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            au = json.loads(j.read_text(encoding="utf-8"))["defaulton_profile_audit"]
+            self.assertEqual(au["default_on_count"], 10)
+            self.assertEqual(au["default_on_total"], 10)
+            self.assertTrue(au["default_off_all_clean"])
+
 
 if __name__ == "__main__":
     unittest.main()

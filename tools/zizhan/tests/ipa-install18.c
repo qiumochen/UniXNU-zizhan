@@ -269,6 +269,584 @@ static void test_zip_relpath_and_upload_sanitizers(void) {
         assert(zizhan_ipa_sb_restart_signal_for_step(step, 20u) == ZIZHAN_IPA_SB_RESTART_POLL);
     }
     assert(zizhan_ipa_sb_restart_signal_for_step(20u, 20u) == ZIZHAN_IPA_SB_RESTART_SIGKILL);
+    /* 5. DU-60: Overwrite upgrade LSInstallType, data-restore trigger & /uninstall safety gate */
+    assert(zizhan_ipa_ls_install_type(0) == 1u);
+    assert(zizhan_ipa_ls_install_type(1) == 2u);
+    assert(zizhan_ipa_needs_data_restore("/var/mobile/Containers/Data/Application/AAA",
+                                         "/var/mobile/Containers/Data/Application/AAA") == 0);
+    assert(zizhan_ipa_needs_data_restore("/var/mobile/Containers/Data/Application/AAA",
+                                         "/var/mobile/Containers/Data/Application/BBB") == 1);
+    assert(zizhan_ipa_needs_data_restore(NULL, "/var/mobile/Containers/Data/Application/BBB") == 0);
+    assert(zizhan_ipa_needs_data_restore("relative/path", "/var/mobile/Containers/Data/Application/BBB") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("com.zizhan.compatsuite") == 1);
+    assert(zizhan_ipa_uninstall_bundle_allowed("org.ppsspp.ppsspp") == 1);
+    assert(zizhan_ipa_uninstall_bundle_allowed("com.apple.mobilesafari") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("com.zizhan.installer") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("../etc") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("nodot") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed("") == 0);
+    assert(zizhan_ipa_uninstall_bundle_allowed(NULL) == 0);
+}
+
+static void test_corrupt_sig_resign_preserves_cloudkit_entitlements(void) {
+    /* Simulate a decrypted App Store Mach-O (like SenPlayer) carrying a stale 16 KiB
+     * CodeDirectory whose page 0 hash no longer matches after cryptid -> 0, plus a >640 B
+     * CloudKit XML entitlements blob that must survive 4 KiB Ad-hoc re-signing verbatim. */
+    static const char kCloudKitEnt[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"https://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>N43L2KH7JD.com.wuziqi.SenPlayer</string>"
+        "<key>aps-environment</key><string>production</string>"
+        "<key>com.apple.developer.icloud-container-environment</key><string>Production</string>"
+        "<key>com.apple.developer.icloud-container-identifiers</key>"
+        "<array><string>iCloud.com.wuziqi.SenPlayer</string></array>"
+        "<key>com.apple.developer.icloud-services</key><array><string>CloudKit</string></array>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.com.wuziqi.SenPlayer</string></array>"
+        "<key>com.apple.developer.networking.multicast</key><true/>"
+        "<key>com.apple.developer.team-identifier</key><string>N43L2KH7JD</string>"
+        "</dict></plist>";
+    const size_t ent_len = strlen(kCloudKitEnt);
+    assert(ent_len > 640u);
+
+    uint8_t bin[49152];
+    const size_t base_len = 0x4200u;
+    build_synthetic_macho64(bin, base_len, 1, 0u);
+    /* Also verify DER entitlements (CSSLOT_DER_ENTITLEMENTS=7, 0xfade7172) survive re-signing verbatim */
+    static const uint8_t kMockDer[16] = {
+        0x30u, 0x0eu, 0x02u, 0x01u, 0x01u, 0x31u, 0x09u, 0x30u,
+        0x07u, 0x0cu, 0x05u, 'c', 'l', 'o', 'u', 'd'
+    };
+    size_t signed_len = 0;
+    assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+        bin, base_len, sizeof(bin), "com.wuziqi.SenPlayer",
+        (const uint8_t *)kCloudKitEnt, ent_len,
+        kMockDer, sizeof(kMockDer), &signed_len) == ZIZHAN_IPA_OK);
+
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bin, signed_len, &rep) == ZIZHAN_IPA_OK);
+    assert(zizhan_macho_code_sig_valid_sample(bin, signed_len, &rep) == 1);
+    assert(rep.entitlements_len == ent_len);
+    assert(memcmp(bin + rep.entitlements_off, kCloudKitEnt, ent_len) == 0);
+    assert(rep.der_entitlements_len == sizeof(kMockDer));
+    assert(memcmp(bin + rep.der_entitlements_off, kMockDer, sizeof(kMockDer)) == 0);
+
+    /* Mutate a byte in page 0 to emulate decryption modifying LC_ENCRYPTION_INFO cryptid */
+    bin[0x400] ^= 0x5au;
+    assert(zizhan_macho_inspect(bin, signed_len, &rep) == ZIZHAN_IPA_OK);
+    assert(zizhan_macho_code_sig_valid_sample(bin, signed_len, &rep) == 0);
+
+    /* Copy saved XML + DER entitlements out before re-signing in-place */
+    uint8_t saved_ent[1024];
+    uint8_t saved_der[64];
+    assert(rep.entitlements_len < sizeof(saved_ent));
+    assert(rep.der_entitlements_len < sizeof(saved_der));
+    memcpy(saved_ent, bin + rep.entitlements_off, rep.entitlements_len);
+    memcpy(saved_der, bin + rep.der_entitlements_off, rep.der_entitlements_len);
+
+    size_t resigned_len = 0;
+    assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+        bin, signed_len, sizeof(bin), rep.signing_id,
+        saved_ent, rep.entitlements_len,
+        saved_der, rep.der_entitlements_len, &resigned_len) == ZIZHAN_IPA_OK);
+
+    ZizhanMachoReport rep2;
+    assert(zizhan_macho_inspect(bin, resigned_len, &rep2) == ZIZHAN_IPA_OK);
+    assert(rep2.has_code_sig == 1u && rep2.cd_page_bytes == 4096u);
+    assert(zizhan_macho_code_sig_valid_sample(bin, resigned_len, &rep2) == 1);
+    assert(rep2.entitlements_len == ent_len);
+    assert(memcmp(bin + rep2.entitlements_off, kCloudKitEnt, ent_len) == 0);
+    assert(rep2.der_entitlements_len == sizeof(kMockDer));
+    assert(memcmp(bin + rep2.der_entitlements_off, kMockDer, sizeof(kMockDer)) == 0);
+}
+
+static void test_ident_mismatch_forces_resign(void) {
+    /* DU-59: GitHub Actions ad-hoc IPAs (e.g. PPSSPP) sign with cd_ident="PPSSPP" while
+     * Info.plist declares CFBundleIdentifier="org.ppsspp.ppsspp", which installd rejects. */
+    uint8_t bin[49152];
+    const size_t base_len = 0x4200u;
+    build_synthetic_macho64(bin, base_len, 1, 0u);
+    size_t signed_len = 0;
+    assert(zizhan_macho_sign_adhoc_4k(bin, base_len, sizeof(bin), "PPSSPP", &signed_len) == ZIZHAN_IPA_OK);
+
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bin, signed_len, &rep) == ZIZHAN_IPA_OK);
+    assert(zizhan_macho_code_sig_valid_sample(bin, signed_len, &rep) == 1);
+    assert(zizhan_ipa_ident_mismatch(&rep, "org.ppsspp.ppsspp") == 1);
+    assert(zizhan_ipa_ident_mismatch(&rep, "PPSSPP") == 0);
+    assert(zizhan_ipa_ident_mismatch(&rep, NULL) == 0);
+    assert(zizhan_ipa_ident_mismatch(&rep, "") == 0);
+
+    size_t resigned_len = 0;
+    assert(zizhan_macho_sign_adhoc_4k(bin, signed_len, sizeof(bin), "org.ppsspp.ppsspp", &resigned_len) == ZIZHAN_IPA_OK);
+    ZizhanMachoReport rep2;
+    assert(zizhan_macho_inspect(bin, resigned_len, &rep2) == ZIZHAN_IPA_OK);
+    assert(strcmp(rep2.signing_id, "org.ppsspp.ppsspp") == 0);
+    assert(zizhan_ipa_ident_mismatch(&rep2, "org.ppsspp.ppsspp") == 0);
+}
+
+static void test_http8088_content_length_and_part_guards(void) {
+    /* DU-162: strict Content-Length parsing & .part. filename rejection */
+    const int64_t kMax = (12LL << 30);
+    int64_t out = -1;
+    assert(zizhan_ipa_parse_content_length("  1048576\r\n", kMax, &out) == 1 && out == 1048576);
+    assert(zizhan_ipa_parse_content_length("12884901888", kMax, &out) == 1 && out == kMax);
+    assert(zizhan_ipa_parse_content_length("12884901889\r\n", kMax, &out) == -1);
+    assert(zizhan_ipa_parse_content_length("999999999999999999999999\r\n", kMax, &out) == -1);
+    assert(zizhan_ipa_parse_content_length("0\r\n", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length("-5\r\n", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length("+100\r\n", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length("123abc\r\n", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length("", kMax, &out) == 0);
+    assert(zizhan_ipa_parse_content_length(NULL, kMax, &out) == 0);
+
+    assert(zizhan_ipa_upload_name_safe("DemoApp.ipa") == 1);
+    assert(zizhan_ipa_upload_name_safe(".hidden.ipa") == 0);
+    assert(zizhan_ipa_upload_name_safe("evil.part.123.ipa") == 0);
+    assert(zizhan_ipa_upload_name_safe("a..b.ipa") == 0);
+    assert(zizhan_ipa_upload_name_safe("dir/a.ipa") == 0);
+    assert(zizhan_ipa_upload_name_safe("") == 0);
+
+    /* DU-189: Disk headroom & canonical JSON error code mapping */
+    assert(zizhan_ipa_disk_headroom_ok(1ull << 30, 100ull << 20) == 1);
+    assert(zizhan_ipa_disk_headroom_ok(ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES + 1024ull, 1024ull) == 1);
+    assert(zizhan_ipa_disk_headroom_ok(ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES + 1023ull, 1024ull) == 0);
+    assert(zizhan_ipa_disk_headroom_ok(UINT64_MAX, UINT64_MAX) == 0); /* overflow guard */
+    assert(strcmp(zizhan_ipa_http_err_code(400), "ERR_BAD_REQUEST") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(404), "ERR_NOT_FOUND") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(409), "ERR_BUSY_INSTALL_IN_PROGRESS") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(411), "ERR_LENGTH_REQUIRED") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(413), "ERR_PAYLOAD_TOO_LARGE") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(431), "ERR_REQUEST_HEADER_FIELDS_TOO_LARGE") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(507), "ERR_INSUFFICIENT_STORAGE") == 0);
+    assert(strcmp(zizhan_ipa_http_err_code(500), "ERR_INSTALL_FAILED") == 0);
+}
+
+static void test_fat64_and_multi_plugin_der_xml_fuzz(void) {
+    /* DU-188: Verify 64-bit FAT_MAGIC_64 (0xcafebabf) slice extraction, overflow rejection,
+     * and multi-extension (PlugIns appex) independent DER + XML entitlements preservation. */
+    const size_t base_len = 0x4200u;
+    const size_t cap = base_len + 16384u;
+    uint8_t *ext_bins[3];
+    const char *ext_ids[3] = {
+        "com.example.host.widget",
+        "com.example.host.share",
+        "com.example.host.notif",
+    };
+    static const uint8_t kDerTemplates[3][14] = {
+        { 0x30u, 0x0cu, 0x0cu, 0x0au, 'w','i','d','g','e','t','_','d','e','r' },
+        { 0x30u, 0x0cu, 0x0cu, 0x0au, 's','h','a','r','e','_','_','d','e','r' },
+        { 0x30u, 0x0cu, 0x0cu, 0x0au, 'n','o','t','i','f','_','_','d','e','r' },
+    };
+
+    for (unsigned idx = 0u; idx < 3u; ++idx) {
+        ext_bins[idx] = (uint8_t *)calloc(1u, cap);
+        assert(ext_bins[idx] != NULL);
+        build_synthetic_macho64(ext_bins[idx], base_len, 1, 0u);
+        char xml[256];
+        snprintf(xml, sizeof(xml),
+                 "<?xml version=\"1.0\"?><plist><dict><key>application-identifier</key>"
+                 "<string>TEAM.%s</string></dict></plist>", ext_ids[idx]);
+        size_t slen = 0u;
+        assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+            ext_bins[idx], base_len, cap, ext_ids[idx],
+            (const uint8_t *)xml, strlen(xml),
+            kDerTemplates[idx], sizeof(kDerTemplates[idx]), &slen) == ZIZHAN_IPA_OK);
+
+        /* Wrap slice inside a FAT_MAGIC_64 (0xcafebabf) universal binary (x86_64 + arm64) */
+        const size_t fat_off = 0x1000u;
+        const size_t fat_len = fat_off + slen;
+        uint8_t *fat64 = (uint8_t *)calloc(1u, fat_len);
+        assert(fat64 != NULL);
+        zizhan_ipa_put_be32(fat64 + 0u, 0xcafebabfu);
+        zizhan_ipa_put_be32(fat64 + 4u, 2u);
+        /* arch 0: x86_64 (32 bytes) */
+        zizhan_ipa_put_be32(fat64 + 8u, 0x01000007u);
+        zizhan_ipa_put_be32(fat64 + 16u, 0u);
+        zizhan_ipa_put_be32(fat64 + 20u, 0x200u);
+        zizhan_ipa_put_be32(fat64 + 24u, 0u);
+        zizhan_ipa_put_be32(fat64 + 28u, 64u);
+        /* arch 1: arm64 (32 bytes at offset +40) */
+        zizhan_ipa_put_be32(fat64 + 40u, 0x0100000cu);
+        zizhan_ipa_put_be32(fat64 + 48u, 0u);
+        zizhan_ipa_put_be32(fat64 + 52u, (uint32_t)fat_off);
+        zizhan_ipa_put_be32(fat64 + 56u, 0u);
+        zizhan_ipa_put_be32(fat64 + 60u, (uint32_t)slen);
+        memcpy(fat64 + fat_off, ext_bins[idx], slen);
+
+        ZizhanMachoReport frep;
+        assert(zizhan_macho_inspect(fat64, fat_len, &frep) == ZIZHAN_IPA_OK);
+        assert(frep.slice_offset == fat_off && frep.slice_size == slen);
+        assert(strcmp(frep.signing_id, ext_ids[idx]) == 0);
+        assert(frep.entitlements_len == strlen(xml));
+        assert(memcmp(fat64 + frep.entitlements_off, xml, strlen(xml)) == 0);
+        assert(frep.der_entitlements_len == sizeof(kDerTemplates[idx]));
+        assert(memcmp(fat64 + frep.der_entitlements_off, kDerTemplates[idx], sizeof(kDerTemplates[idx])) == 0);
+
+        /* Overflowing 64-bit FAT offset must return ZIZHAN_IPA_ERR_TRUNCATED cleanly */
+        zizhan_ipa_put_be32(fat64 + 48u, 0x00000001u); /* >4 GiB slice offset */
+        ZizhanMachoReport bad;
+        assert(zizhan_macho_inspect(fat64, fat_len, &bad) == ZIZHAN_IPA_ERR_TRUNCATED);
+
+        free(fat64);
+        free(ext_bins[idx]);
+    }
+}
+
+static void test_du218_plist_utf8_and_symlink_fuzz(void) {
+    /* 1. Binary bplist00 vs XML vs truncated/corrupt Info.plist detection */
+    uint8_t bplist[48];
+    memset(bplist, 0, sizeof(bplist));
+    memcpy(bplist, "bplist00", 8u);
+    bplist[sizeof(bplist) - 32u + 6u] = 2u; /* offset_int_size */
+    bplist[sizeof(bplist) - 32u + 7u] = 1u; /* object_ref_size */
+    assert(zizhan_ipa_plist_detect_format(bplist, sizeof(bplist)) == 2);
+    assert(zizhan_ipa_plist_detect_format(bplist, 20u) == 0); /* truncated */
+    bplist[sizeof(bplist) - 32u + 6u] = 3u; /* invalid trailer size */
+    assert(zizhan_ipa_plist_detect_format(bplist, sizeof(bplist)) == 0);
+
+    const char *xml1 = "<?xml version=\"1.0\"?><plist version=\"1.0\"></plist>";
+    const char *xml2 = "\xef\xbb\xbf  \n<plist version=\"1.0\"></plist>";
+    assert(zizhan_ipa_plist_detect_format((const uint8_t *)xml1, strlen(xml1)) == 1);
+    assert(zizhan_ipa_plist_detect_format((const uint8_t *)xml2, strlen(xml2)) == 1);
+    assert(zizhan_ipa_plist_detect_format((const uint8_t *)"not a plist", 11u) == 0);
+    assert(zizhan_ipa_plist_detect_format(NULL, 100u) == 0);
+
+    /* 2. UTF-8 Chinese / Emoji CFBundleDisplayName sanitization + rune-safe truncation */
+    char clean[64];
+    const char *cn = "微信\n/测试\tApp🚀\\evil";
+    size_t n = zizhan_ipa_display_name_sanitize(cn, clean, sizeof(clean));
+    assert(n > 0u && strchr(clean, '\n') == NULL && strchr(clean, '/') == NULL && strchr(clean, '\\') == NULL);
+    assert(strstr(clean, "微信") != NULL && strstr(clean, "测试") != NULL && strstr(clean, "App") != NULL);
+
+    /* Tight buffer cap=8 must not split a 3-byte Chinese UTF-8 char ("微信测试" = 12 bytes) */
+    char tight[8];
+    size_t tn = zizhan_ipa_display_name_sanitize("微信测试", tight, sizeof(tight));
+    assert(tn == 6u && strcmp(tight, "微信") == 0);
+    /* Invalid lone continuation bytes skipped cleanly */
+    const char bad_utf8[] = {'A', (char)0x80, (char)0xff, 'B', '\0'};
+    assert(zizhan_ipa_display_name_sanitize(bad_utf8, clean, sizeof(clean)) == 2u && strcmp(clean, "AB") == 0);
+
+    /* 3. Nested .framework / .appex symlink escape rejection */
+    assert(zizhan_ipa_nested_symlink_safe("Frameworks/Foo.framework/Foo", "Versions/A/Foo") == 1);
+    assert(zizhan_ipa_nested_symlink_safe("PlugIns/Widget.appex/Frameworks/Lib.dylib", "../../Frameworks/Lib.dylib") == 1);
+    assert(zizhan_ipa_nested_symlink_safe("Frameworks/Foo.framework/Foo", "../../../etc/passwd") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("PlugIns/Widget.appex/Link", "/private/var/mobile/x") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("../escape/Foo", "Bar") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("Info.plist", "../outside") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("", "ok") == 0);
+    assert(zizhan_ipa_nested_symlink_safe("Frameworks/A", "") == 0);
+}
+
+static void test_du239_batch16_sequential_resign_and_headroom(void) {
+    /* DU-239: Simulate 16 consecutive IPA re-signs (mirroring Wave C 14+ app blitz)
+     * verifying zero stale state, unique bundle IDs, and cumulative disk headroom checks. */
+    uint8_t bin[49152];
+    const size_t base_len = 0x4200u;
+    uint64_t avail = 4ull << 30; /* 4 GiB remaining */
+    for (unsigned idx = 0u; idx < 16u; ++idx) {
+        char bid[64];
+        snprintf(bid, sizeof(bid), "com.zizhan.batch16.app%02u", idx);
+        uint64_t payload = (uint64_t)(10u + idx * 5u) << 20;
+        assert(zizhan_ipa_disk_headroom_ok(avail, payload) == 1);
+        avail -= payload;
+
+        build_synthetic_macho64(bin, base_len, 1, 0u);
+        size_t slen = 0u;
+        assert(zizhan_macho_sign_adhoc_4k(bin, base_len, sizeof(bin), bid, &slen) == ZIZHAN_IPA_OK);
+        ZizhanMachoReport rep;
+        assert(zizhan_macho_inspect(bin, slen, &rep) == ZIZHAN_IPA_OK);
+        assert(strcmp(rep.signing_id, bid) == 0);
+        assert(zizhan_macho_code_sig_valid_sample(bin, slen, &rep) == 1);
+        assert(zizhan_ipa_ident_mismatch(&rep, bid) == 0);
+    }
+    /* Exhausted disk headroom must reject cleanly before extraction */
+    assert(zizhan_ipa_disk_headroom_ok(ZIZHAN_IPA_MIN_FREE_MARGIN_BYTES - 1u, 1024u) == 0);
+}
+
+static void test_du257_oversized_entitlements_and_codesig_overflow_fuzz(void) {
+    /* 1. Oversized XML (>16 KiB) + duplicate keys + oversized DER (>16 KiB) round-trip */
+    const size_t base_len = 0x4200u;
+    const size_t cap = 131072u;
+    uint8_t *bin = (uint8_t *)calloc(1u, cap);
+    assert(bin != NULL);
+    build_synthetic_macho64(bin, base_len, 1, 0u);
+
+    char *big_xml = (char *)calloc(1u, 24576u);
+    assert(big_xml != NULL);
+    size_t pos = (size_t)snprintf(
+        big_xml, 24576u,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>TEAM.com.zizhan.du257</string>"
+        "<key>application-identifier</key><string>TEAM.com.zizhan.du257.dup</string>");
+    for (unsigned i = 0u; i < 240u && pos + 96u < 24000u; ++i) {
+        pos += (size_t)snprintf(
+            big_xml + pos, 24576u - pos,
+            "<key>com.zizhan.du257.k%03u</key><string>v%03u_0123456789abcdef</string>",
+            i, i);
+    }
+    pos += (size_t)snprintf(big_xml + pos, 24576u - pos, "</dict></plist>");
+    assert(pos > 16384u);
+
+    const size_t der_len = 17000u;
+    uint8_t *big_der = (uint8_t *)calloc(1u, der_len);
+    assert(big_der != NULL);
+    big_der[0] = 0x30u;
+    big_der[1] = 0x82u;
+    big_der[2] = (uint8_t)((der_len - 4u) >> 8);
+    big_der[3] = (uint8_t)((der_len - 4u) & 0xffu);
+    for (size_t i = 4u; i < der_len; ++i) {
+        big_der[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+    }
+
+    size_t slen = 0u;
+    assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+        bin, base_len, cap, "com.zizhan.du257",
+        (const uint8_t *)big_xml, pos, big_der, der_len, &slen) == ZIZHAN_IPA_OK);
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bin, slen, &rep) == ZIZHAN_IPA_OK);
+    assert(rep.has_code_sig == 1u);
+    assert(rep.entitlements_len == pos);
+    assert(memcmp(bin + rep.entitlements_off, big_xml, pos) == 0);
+    assert(rep.der_entitlements_len == der_len);
+    assert(memcmp(bin + rep.der_entitlements_off, big_der, der_len) == 0);
+    assert(zizhan_macho_code_sig_valid_sample(bin, slen, &rep) == 1);
+
+    /* 2. Malformed SuperBlob slot offset 0xfffffffc (uint32 boff + 8 wraparound fuzz) */
+    uint8_t *sb = bin + rep.cs_offset;
+    zizhan_ipa_put_be32(sb + 16u, 0xfffffffcu); /* slot 0 boff wraparound */
+    ZizhanMachoReport fuzz_rep;
+    assert(zizhan_macho_inspect(bin, slen, &fuzz_rep) == ZIZHAN_IPA_OK);
+    assert(fuzz_rep.has_code_sig == 0u); /* wrapped CodeDirectory skipped safely without OOB */
+
+    /* 3. Overflowing LC_CODE_SIGNATURE dataoff + datasize must return ZIZHAN_IPA_ERR_TRUNCATED */
+    const uint32_t ncmds = zizhan_ipa_le32(bin + 16u);
+    size_t off = 32u;
+    int patched_cs = 0;
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        const uint32_t cmd = zizhan_ipa_le32(bin + off);
+        const uint32_t cmdsize = zizhan_ipa_le32(bin + off + 4u);
+        if (cmd == 0x1du && cmdsize == 16u) {
+            zizhan_ipa_put_le32(bin + off + 8u, 0xfffff000u);
+            zizhan_ipa_put_le32(bin + off + 12u, 0x2000u);
+            patched_cs = 1;
+            break;
+        }
+        off += cmdsize;
+    }
+    assert(patched_cs == 1);
+    assert(zizhan_macho_inspect(bin, slen, &fuzz_rep) == ZIZHAN_IPA_ERR_TRUNCATED);
+
+    free(big_der);
+    free(big_xml);
+    free(bin);
+}
+
+static void test_du273_concurrent_install_mutex_and_part_cleanup(void) {
+    ZizhanInstallLock lk = {0u, 0u, 0u};
+    /* Null / zero job rejected safely */
+    assert(zizhan_ipa_install_lock_try_acquire(NULL, 1u) == 0);
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 0u) == 0);
+    /* First caller acquires; second concurrent POST /install gets 409 conflict */
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 101u) == 1);
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 102u) == 0);
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 103u) == 0);
+    assert(lk.conflict_count == 2u);
+    /* Wrong job_id cannot release another job's lock */
+    assert(zizhan_ipa_install_lock_release(&lk, 102u) == 0);
+    assert(lk.busy == 1u);
+    /* Owner releases cleanly -> next job succeeds */
+    assert(zizhan_ipa_install_lock_release(&lk, 101u) == 1);
+    assert(zizhan_ipa_install_lock_release(&lk, 101u) == 0); /* double release safe */
+    assert(zizhan_ipa_install_lock_try_acquire(&lk, 202u) == 1);
+    assert(zizhan_ipa_install_lock_release(&lk, 202u) == 1);
+
+    /* .part upload staleness / interrupted stream cleanup rules */
+    assert(zizhan_ipa_part_is_stale(1048576u, 1048576u, 1, 5u, 300u) == 0);
+    assert(zizhan_ipa_part_is_stale(1048576u, 524288u, 0, 1u, 300u) == 1);  /* interrupted stream */
+    assert(zizhan_ipa_part_is_stale(1048576u, 524288u, 1, 1u, 300u) == 1);  /* truncated EOF */
+    assert(zizhan_ipa_part_is_stale(1048576u, 1048576u, 1, 300u, 300u) == 1); /* idle timeout */
+}
+
+static void test_du294_deep_appex_paths_and_oversized_codedirectory_fuzz(void) {
+    /* 1. Deep nested .appex + .framework path (>256 B) sanitizer & output buffer truncation guard */
+    char deep_path[384];
+    snprintf(
+        deep_path, sizeof(deep_path),
+        "./Payload/LongContainerApp.app/PlugIns/WidgetExtension.appex/Frameworks/"
+        "NestedSubFrameworkA.framework/Frameworks/NestedSubFrameworkB.framework/"
+        "Frameworks/NestedSubFrameworkC.framework/Resources/zh-Hans.lproj/"
+        "Localizable_deep_extension_payload_0123456789abcdef.strings");
+    assert(strlen(deep_path) > 256u);
+    assert(zizhan_ipa_safe_zip_relpath(deep_path) == 1);
+    char cleaned[384];
+    assert(zizhan_ipa_clean_zip_relpath(deep_path, cleaned, sizeof(cleaned)) == 1);
+    assert(strncmp(cleaned, "Payload/LongContainerApp.app/", 29u) == 0);
+    /* Undersized output buffer must cleanly refuse instead of truncating silently */
+    char tiny[32];
+    assert(zizhan_ipa_clean_zip_relpath(deep_path, tiny, sizeof(tiny)) == -1);
+    /* Deep traversal hidden after 6 valid segments must still be rejected */
+    assert(zizhan_ipa_safe_zip_relpath(
+        "Payload/App.app/PlugIns/Ext.appex/Frameworks/A.framework/../../../../evil") == 0);
+
+    /* 2. Oversized CodeDirectory header fields (nCodeSlots=0x7fffffff, identOffset OOB, length > sb_len) */
+    const size_t base_len = 0x4200u;
+    const size_t cap = 65536u;
+    uint8_t *bin = (uint8_t *)calloc(1u, cap);
+    assert(bin != NULL);
+    build_synthetic_macho64(bin, base_len, 1, 0u);
+    size_t slen = 0u;
+    assert(zizhan_macho_sign_adhoc_4k(bin, base_len, cap, "com.zizhan.du294", &slen) == ZIZHAN_IPA_OK);
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bin, slen, &rep) == ZIZHAN_IPA_OK);
+    assert(rep.has_code_sig == 1u);
+
+    /* Locate CodeDirectory inside SuperBlob and fuzz length/identOffset/nCodeSlots */
+    uint8_t *sb = bin + rep.cs_offset;
+    const uint32_t cd_off = zizhan_ipa_be32(sb + 16u);
+    uint8_t *cd = sb + cd_off;
+    const uint32_t orig_len = zizhan_ipa_be32(cd + 4u);
+    const uint32_t orig_ident_off = zizhan_ipa_be32(cd + 20u);
+    const uint32_t orig_ncodeslots = zizhan_ipa_be32(cd + 28u);
+
+    /* Case A: identOffset beyond CodeDirectory length -> no OOB read, empty signing_id */
+    zizhan_ipa_put_be32(cd + 20u, 0xffffff00u);
+    ZizhanMachoReport r_ident;
+    assert(zizhan_macho_inspect(bin, slen, &r_ident) == ZIZHAN_IPA_OK);
+    assert(r_ident.signing_id[0] == '\0');
+    zizhan_ipa_put_be32(cd + 20u, orig_ident_off);
+
+    /* Case B: huge nCodeSlots (0x7fffffff) -> sample validator must reject without OOB */
+    zizhan_ipa_put_be32(cd + 28u, 0x7fffffffu);
+    ZizhanMachoReport r_slots;
+    assert(zizhan_macho_inspect(bin, slen, &r_slots) == ZIZHAN_IPA_OK);
+    assert(zizhan_macho_code_sig_valid_sample(bin, slen, &r_slots) == 0);
+    zizhan_ipa_put_be32(cd + 28u, orig_ncodeslots);
+
+    /* Case C: CodeDirectory length exceeding SuperBlob length -> safely ignored */
+    zizhan_ipa_put_be32(cd + 4u, 0x80000000u);
+    ZizhanMachoReport r_biglen;
+    assert(zizhan_macho_inspect(bin, slen, &r_biglen) == ZIZHAN_IPA_OK);
+    assert(r_biglen.has_code_sig == 0u);
+    zizhan_ipa_put_be32(cd + 4u, orig_len);
+
+    /* Case D: Monotonic adhoc blob bound up to 256 MiB binaries (no 32-bit truncation) */
+    const size_t b_1m = zizhan_macho_adhoc_blob_bound(1u << 20, "com.zizhan.du294");
+    const size_t b_64m = zizhan_macho_adhoc_blob_bound(64u << 20, "com.zizhan.du294");
+    const size_t b_256m = zizhan_macho_adhoc_blob_bound(256u << 20, "com.zizhan.du294");
+    assert(b_1m < b_64m && b_64m < b_256m);
+    assert(b_256m >= (65536u * 32u));
+
+    free(bin);
+}
+
+static void test_du315_three_slice_universal_fat_and_unaligned_fuzz(void) {
+    /* DU-315: 3-slice Universal FAT (armv7 + x86_64 + arm64) extraction & unaligned slice rejection */
+    const size_t slice_len = 0x4200u;
+    const size_t cap = 0x20000u;
+    uint8_t *fat = (uint8_t *)calloc(1u, cap);
+    assert(fat != NULL);
+
+    /* FAT_MAGIC (0xcafebabe), nfat_arch = 3 */
+    zizhan_ipa_put_be32(fat + 0u, 0xcafebabeu);
+    zizhan_ipa_put_be32(fat + 4u, 3u);
+
+    /* Arch 0: armv7 (cputype=12, cpusubtype=9) at 0x4000, size 0x1000 */
+    zizhan_ipa_put_be32(fat + 8u, 12u);
+    zizhan_ipa_put_be32(fat + 12u, 9u);
+    zizhan_ipa_put_be32(fat + 16u, 0x4000u);
+    zizhan_ipa_put_be32(fat + 20u, 0x1000u);
+    zizhan_ipa_put_be32(fat + 24u, 12u);
+
+    /* Arch 1: x86_64 (cputype=0x01000007, cpusubtype=3) at 0x8000, size 0x1000 */
+    zizhan_ipa_put_be32(fat + 28u, 0x01000007u);
+    zizhan_ipa_put_be32(fat + 32u, 3u);
+    zizhan_ipa_put_be32(fat + 36u, 0x8000u);
+    zizhan_ipa_put_be32(fat + 40u, 0x1000u);
+    zizhan_ipa_put_be32(fat + 44u, 12u);
+
+    /* Arch 2: arm64 (cputype=0x0100000c, cpusubtype=0) at 0xc000, size slice_len */
+    const uint32_t arm64_off = 0xc000u;
+    zizhan_ipa_put_be32(fat + 48u, 0x0100000cu);
+    zizhan_ipa_put_be32(fat + 52u, 0u);
+    zizhan_ipa_put_be32(fat + 56u, arm64_off);
+    zizhan_ipa_put_be32(fat + 60u, (uint32_t)slice_len);
+    zizhan_ipa_put_be32(fat + 64u, 14u);
+
+    build_synthetic_macho64(fat + arm64_off, slice_len, 1, 0u);
+    const size_t total_len = arm64_off + slice_len;
+
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(fat, total_len, &rep) == ZIZHAN_IPA_OK);
+    assert(rep.cputype == 0x0100000cu);
+    assert(rep.slice_offset == arm64_off);
+    assert(rep.slice_size == slice_len);
+
+    /* Unaligned / truncated arm64 slice offset pointing past EOF must be rejected cleanly */
+    zizhan_ipa_put_be32(fat + 56u, (uint32_t)(total_len - 13u));
+    ZizhanMachoReport rep_bad;
+    assert(zizhan_macho_inspect(fat, total_len, &rep_bad) != ZIZHAN_IPA_OK);
+
+    /* Slice offset overlapping FAT header (offset=3, unaligned) -> invalid Mach-O magic rejected */
+    zizhan_ipa_put_be32(fat + 56u, 3u);
+    assert(zizhan_macho_inspect(fat, total_len, &rep_bad) != ZIZHAN_IPA_OK);
+
+    free(fat);
+}
+
+static void test_du512_zip_eocd_and_traversal_fuzz(void) {
+    /* 1. Valid minimal ZIP EOCD (0-byte comment, cd_off=100, cd_size=200 in 500B file) */
+    uint8_t eocd[32];
+    memset(eocd, 0, sizeof(eocd));
+    eocd[0] = 0x50u; eocd[1] = 0x4bu; eocd[2] = 0x05u; eocd[3] = 0x06u;
+    eocd[12] = 200u; /* cd_size = 200 */
+    eocd[16] = 100u; /* cd_off = 100 */
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 22u, 500ull) == 1);
+
+    /* 2. Valid EOCD with 6-byte trailing comment */
+    eocd[20] = 6u;
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 28u, 500ull) == 1);
+    /* Wrong comment length -> rejected */
+    eocd[20] = 10u;
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 28u, 500ull) == 0);
+    eocd[20] = 0u;
+
+    /* 3. Central directory overlapping EOCD or exceeding file_size -> rejected */
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 22u, 321ull) == 0); /* 100+200 > 321-22=299 */
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 22u, 322ull) == 1); /* 100+200 == 300 */
+
+    /* 4. Truncated / NULL / bad signature -> rejected */
+    assert(zizhan_ipa_validate_zip_eocd(NULL, 22u, 500ull) == 0);
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 21u, 500ull) == 0);
+    eocd[0] = 0x00u;
+    assert(zizhan_ipa_validate_zip_eocd(eocd, 22u, 500ull) == 0);
+
+    /* 5. Nested traversal / control char / NUL-truncated paths -> rejected */
+    assert(zizhan_ipa_safe_zip_relpath("Payload/App.app/../../etc/passwd") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("Payload/App.app/sub\r\n/bad") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("Payload\\App.app\\bin") == 0);
+    assert(zizhan_ipa_safe_zip_relpath("./Payload/App.app/Info.plist") == 1);
+}
+
+static void test_du611_macho_cmdsize_wrap_rejected(void) {
+    /* Crafted arm64 Mach-O where cmdsize = 0xfffffff0 would wrap 32 + cmdsize -> 16 <= end
+     * if checked with `off + cmdsize > end` instead of `cmdsize > end - off`. */
+    uint8_t bad[128];
+    memset(bad, 0, sizeof(bad));
+    zizhan_ipa_put_le32(bad + 0u, 0xfeedfacfu);
+    zizhan_ipa_put_le32(bad + 4u, 0x0100000cu);
+    zizhan_ipa_put_le32(bad + 12u, 2u);
+    zizhan_ipa_put_le32(bad + 16u, 1u);   /* ncmds = 1 */
+    zizhan_ipa_put_le32(bad + 20u, 64u);  /* sizeofcmds = 64 */
+    zizhan_ipa_put_le32(bad + 32u, 0x19u);
+    zizhan_ipa_put_le32(bad + 36u, 0xfffffff0u); /* wrapping cmdsize */
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bad, sizeof(bad), &rep) == ZIZHAN_IPA_ERR_TRUNCATED);
+    size_t out_len = 0u;
+    assert(zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+               bad, sizeof(bad), sizeof(bad), "com.test.bad",
+               NULL, 0u, NULL, 0u, &out_len) == ZIZHAN_IPA_ERR_TRUNCATED);
 }
 
 int main(void) {
@@ -276,7 +854,19 @@ int main(void) {
     test_fairplay_rejection_and_decrypted_pass();
     test_adhoc_4k_sign_and_re_inspect();
     test_16k_pagesize_and_entitlements_inspect();
+    test_corrupt_sig_resign_preserves_cloudkit_entitlements();
+    test_ident_mismatch_forces_resign();
     test_zip_relpath_and_upload_sanitizers();
+    test_http8088_content_length_and_part_guards();
+    test_fat64_and_multi_plugin_der_xml_fuzz();
+    test_du218_plist_utf8_and_symlink_fuzz();
+    test_du239_batch16_sequential_resign_and_headroom();
+    test_du257_oversized_entitlements_and_codesig_overflow_fuzz();
+    test_du273_concurrent_install_mutex_and_part_cleanup();
+    test_du294_deep_appex_paths_and_oversized_codedirectory_fuzz();
+    test_du315_three_slice_universal_fat_and_unaligned_fuzz();
+    test_du512_zip_eocd_and_traversal_fuzz();
+    test_du611_macho_cmdsize_wrap_rejected();
     puts("PASS ipa-install18");
     return 0;
 }

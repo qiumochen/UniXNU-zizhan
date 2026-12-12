@@ -77,34 +77,66 @@ def build_ui(out):
     cmd = json.loads((TRIALS / "prepared/ui-compile-command.json").read_text())
     dev = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
     sdks = sorted(Path(dev, "Platforms/iPhoneOS.platform/Developer/SDKs").glob("iPhoneOS[0-9]*.sdk"))
+    src_userland = str(SCRIPT_REPO / "userland") + "/"
     fixed = []
     for x in cmd:
         x = re.sub(r"/Applications/Xcode[^/]*\.app/Contents/Developer", dev, x)
         if x.endswith(".sdk") and not Path(x).exists() and sdks:
             x = str(sdks[-1])
+        m = re.search(r"/userland/([^/]+\.c)$", x)
+        if m and (SCRIPT_REPO / "userland" / m.group(1)).is_file():
+            x = src_userland + m.group(1)
         fixed.append(x)
     fixed[fixed.index("-o") + 1] = str(out)
     run(fixed, env=dict(os.environ, DEVELOPER_DIR=dev))
     run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", str(out)])
 
 
-def build_init(out):
-    cmd = json.loads((TRIALS / "prepared/compile-command.json").read_text())
-    dev = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
-    sdks = sorted(Path(dev, "Platforms/iPhoneOS.platform/Developer/SDKs").glob("iPhoneOS[0-9]*.sdk"))
-    extra = re.search(r"-DPONG_UI_EXTRA_PROCESSES=\" ([^\"]*)\"", (REPO / "userland/build-ipados18.py").read_text())
-    if not extra:
-        sys.exit("build-ipados18.py has no PONG_UI_EXTRA_PROCESSES")
+def rewrite_init_compile_cmd(cmd, *, script_repo, dev, sdks, extra_procs, out):
+    """Rewrite prepared/compile-command.json so --init builds from SCRIPT_REPO with current PONG_UI_EXTRA_PROCESSES."""
+    src_userland = str(Path(script_repo) / "userland") + "/"
     fixed = []
     for x in cmd:
         x = re.sub(r"/Applications/Xcode[^/]*\.app/Contents/Developer", dev, x)
         if x.endswith(".sdk") and not Path(x).exists() and sdks:
             x = str(sdks[-1])
         if x.startswith("-DPONG_UI_EXTRA_PROCESSES="):
-            x = f'-DPONG_UI_EXTRA_PROCESSES=" {extra.group(1)}"'
+            x = f'-DPONG_UI_EXTRA_PROCESSES=" {extra_procs}"'
+        elif x.startswith("-I") and "/userland/" in x:
+            rel = x.split("/userland/", 1)[1]
+            cand = Path(script_repo) / "userland" / rel
+            if cand.exists():
+                x = "-I" + str(cand)
+        elif "/userland/" in x and not x.startswith("-"):
+            rel = x.split("/userland/", 1)[1]
+            cand = Path(script_repo) / "userland" / rel
+            if cand.is_file():
+                x = src_userland + rel
         fixed.append(x)
     fixed[fixed.index("-o") + 1] = str(out)
+    return fixed
+
+
+def build_init(out):
+    cmd = json.loads((TRIALS / "prepared/compile-command.json").read_text())
+    dev = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
+    sdks = sorted(Path(dev, "Platforms/iPhoneOS.platform/Developer/SDKs").glob("iPhoneOS[0-9]*.sdk"))
+    extra = re.search(r"-DPONG_UI_EXTRA_PROCESSES=\" ([^\"]*)\"", (SCRIPT_REPO / "userland/build-ipados18.py").read_text())
+    if not extra:
+        sys.exit("build-ipados18.py has no PONG_UI_EXTRA_PROCESSES")
+    fixed = rewrite_init_compile_cmd(
+        cmd,
+        script_repo=SCRIPT_REPO,
+        dev=dev,
+        sdks=sdks,
+        extra_procs=extra.group(1),
+        out=out,
+    )
     run(fixed, env=dict(os.environ, DEVELOPER_DIR=dev))
+    ent = SCRIPT_REPO / "userland/init-entitlements.plist"
+    if not ent.is_file():
+        sys.exit(f"missing {ent}")
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--entitlements", str(ent), str(out)])
 
 
 ACTIVE_DEVICE_WRITERS = (
@@ -168,10 +200,33 @@ def edit_image(image, snippet, ui=None, init=None):
         mount.rmdir()
 
 
+PROTECTED_ROLLBACK_ROOTS = ("/data/hackios/root.img",)
+PROTECTED_ROLLBACK_LBA4K = 113987584
+
+
+def validate_target_root_file(state_obj, layout_obj=None):
+    """DU-757: Refuse writing into the sealed 19.4 GiB rollback root (/data/hackios/root.img) or mismatched LBA."""
+    if not isinstance(state_obj, dict):
+        raise ValueError("resume-install.json must be a JSON object")
+    target = str(state_obj.get("file") or "").strip()
+    if not target:
+        raise ValueError("resume-install.json missing explicit 'file' target (refusing implicit fallback to root.img)")
+    norm = os.path.normpath(target)
+    if norm in PROTECTED_ROLLBACK_ROOTS or norm.endswith("/root.img"):
+        raise ValueError(f"refused writing protected rollback root image: {target}")
+    if isinstance(layout_obj, dict):
+        lba = layout_obj.get("pong_shngroot_4k") or layout_obj.get("root_lba_4k")
+        if lba is not None and int(lba) == PROTECTED_ROLLBACK_LBA4K:
+            raise ValueError(f"refused writing protected rollback root LBA4K={lba}")
+    return norm
+
+
 def install_and_verify(trial, plan, ui_sha, helper_sha):
     layout = trial / "ufs-layout.json"
+    layout_obj = json.loads(layout.read_text()) if layout.is_file() else None
     state_before = json.loads((trial / "resume-install.json").read_text())
-    file_args = ["--file", state_before["file"]] if state_before.get("file") else []
+    target_file = validate_target_root_file(state_before, layout_obj)
+    file_args = ["--file", target_file]
     run([sys.executable, str(REPO / "tools/zizhan/mac/install_pinned.py"), "--layout", str(layout),
          "--state", str(trial / "resume-install.json"), *file_args, "--resume", "--only", "OS"], cwd=ROOT)
     state = json.loads((trial / "resume-install.json").read_text())
@@ -198,6 +253,62 @@ def activate(name):
     log(f"run-daily-10.sh: NIGHT_OS_TRIAL={name} (was {env.get('NIGHT_OS_TRIAL')}), UI {ui[:12]}")
 
 
+SEALED_ANCHOR_RELS = (
+    "UniXNU-zizhan",
+    "uefi-zizhan",
+    "out/video-8",
+    "work/m3-standalone-1129",
+    "work/userland-22H374/prepared",
+)
+
+
+def check_sealed_anchors(src_root):
+    """DU-721: Verify all local sealed anchor directories remain intact before/after an OS trial edit."""
+    root = Path(src_root)
+    missing = [rel for rel in SEALED_ANCHOR_RELS if not (root / rel).exists()]
+    return {
+        "ok": len(missing) == 0,
+        "checked": len(SEALED_ANCHOR_RELS),
+        "missing": missing,
+    }
+
+
+def summarize_os_trial_delta(old_os, new_os, old_ui, new_ui, new_init=""):
+    """DU-721: Format a concise SHA-256 delta summary for OS, libpong-ui18.dylib, and optional init."""
+    parts = [
+        f"OS {str(old_os)[:12]}->{str(new_os)[:12]}",
+        f"UI {str(old_ui)[:12]}->{str(new_ui)[:12]}" + (" (unchanged)" if old_ui == new_ui else ""),
+    ]
+    if new_init:
+        parts.append(f"init {str(new_init)[:12]}")
+    return ", ".join(parts)
+
+
+def reboot_android_for_clean_usb_cooldown(lan_rescue_script=None, wait_android_script=None, wait_fresh=False):
+    """DU-438/DU-537: Trigger a clean Android reboot via lan-rescue.py after heavy ADB OS-trial writes
+    so the next >=40m quiet cooldown runs in a zero-heavy-ADB Android session (writes
+    work/.zizhan-last-android-reboot marker). When wait_fresh=True, also wait via wait-android.py
+    --max-uptime 60 so callers never falsely match the pre-reboot Android session."""
+    here = Path(__file__).resolve().parent
+    script = Path(lan_rescue_script) if lan_rescue_script else (here / "lan-rescue.py")
+    if not script.is_file():
+        log(f"WARN: lan-rescue script missing ({script}); skipping post-install Android reboot")
+        return 1
+    log("triggering clean Android reboot via lan-rescue.py to clear same-boot heavy-ADB USB latch")
+    res = subprocess.run([sys.executable, str(script), "reboot"], check=False)
+    rc = int(res.returncode)
+    if rc == 0 and wait_fresh:
+        wait_script = Path(wait_android_script) if wait_android_script else (here / "wait-android.py")
+        if wait_script.is_file():
+            log("waiting for fresh post-reboot Android session (--max-uptime 60)")
+            wres = subprocess.run(
+                [sys.executable, str(wait_script), "--timeout", "120", "--max-uptime", "60"],
+                check=False,
+            )
+            return int(wres.returncode)
+    return rc
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("new", nargs="?")
@@ -208,6 +319,16 @@ def main():
     ap.add_argument("--ui", action="store_true")
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--activate", action="store_true")
+    ap.add_argument(
+        "--reboot-android-after",
+        action="store_true",
+        help="After whole-OS readback PASS, cleanly reboot Android via lan-rescue.py to reset same-boot heavy-ADB USB state",
+    )
+    ap.add_argument(
+        "--wait-fresh-android",
+        action="store_true",
+        help="With --reboot-android-after, wait via wait-android.py --max-uptime 60 for the fresh post-reboot Android session",
+    )
     a = ap.parse_args()
     try:
         if a.reinstall:
@@ -229,9 +350,14 @@ def main():
         install_and_verify(trial, plan, sha_file(trial / "libpong-ui.dylib"), sha_file(trial / "wifi-service18"))
         if a.activate:
             activate(trial.name)
+        if a.reboot_android_after:
+            reboot_android_for_clean_usb_cooldown(wait_fresh=a.wait_fresh_android)
         return
     if not a.new or not re.fullmatch(r"[A-Za-z0-9_-]+", a.new) or (a.snippet and not a.snippet.is_file()) or not (a.snippet or a.ui or a.init):
         ap.error("NEW (letters, digits, _ -) and an existing SNIPPET and/or --ui/--init are required")
+    anchors = check_sealed_anchors(ROOT)
+    if not anchors["ok"]:
+        sys.exit(f"sealed anchor check failed; missing: {anchors['missing']}")
     src = TRIALS / (a.source or env["NIGHT_OS_TRIAL"])
     trial = TRIALS / a.new
     if trial.exists():
@@ -240,15 +366,18 @@ def main():
     state = json.loads((src / "resume-install.json").read_text())
     window = next(w for w in layout["windows"] if w["name"] == "OS")
     old_image, old_sha = Path(window["image"]), window["sha256"]
-    if sha_file(src / "libpong-ui.dylib") != env["APP01_EXPECTED_UI_SHA256"] and not a.source:
+    old_ui_sha = sha_file(src / "libpong-ui.dylib")
+    if old_ui_sha != env["APP01_EXPECTED_UI_SHA256"] and not a.source:
         sys.exit("the active trial's UI library does not match run-daily-10.sh")
     trial.mkdir()
     for name in ("libpong-ui.dylib", "wifi-service18"):
         shutil.copy2(src / name, trial / name)
     if a.ui:
         build_ui(trial / "libpong-ui.dylib")
+    init_sha = ""
     if a.init:
         build_init(trial / "init")
+        init_sha = sha_file(trial / "init")
     image = trial / "pong-ipados18-system.cdr"
     run(["cp", "-c", str(old_image), str(image)])
     edit_image(image, a.snippet, trial / "libpong-ui.dylib" if a.ui else None, trial / "init" if a.init else None)
@@ -256,7 +385,8 @@ def main():
     before, after = chunk_hashes(old_image, window["size"]), chunk_hashes(image, window["size"])
     changed = [i * install.CHUNK for i, (x, y) in enumerate(zip(before, after)) if x != y]
     new_sha = sha_file(image)
-    log(f"OS image {window['sha256'][:12]} -> {new_sha[:12]}, changed chunks {len(changed)} of {len(after)}")
+    new_ui_sha = sha_file(trial / "libpong-ui.dylib")
+    log(f"OS delta: {summarize_os_trial_delta(old_sha, new_sha, old_ui_sha, new_ui_sha, init_sha)}, changed chunks {len(changed)} of {len(after)}")
     window.update(image=str(image), sha256=new_sha)
     (trial / "ufs-layout.json").write_text(json.dumps(layout, indent=2) + "\n")
     done = {k: v for k, v in state["done"].items() if not k.startswith("OS:")}
@@ -265,13 +395,16 @@ def main():
     state.update(done=done, manifest=False)
     (trial / "resume-install.json").write_text(json.dumps(state, indent=1))
     plan = {"from_trial": src.name, "snippet": str(a.snippet), "old_os_sha256": old_sha,
-            "new_os_sha256": new_sha, "ui_sha256": sha_file(trial / "libpong-ui.dylib"),
+            "new_os_sha256": new_sha, "old_ui_sha256": old_ui_sha, "ui_sha256": new_ui_sha,
+            "init_sha256": init_sha,
             "helper_sha256": env["APP01_EXPECTED_HELPER_SHA256"], "changed_chunks": changed, "full_write": a.full,
             "installed": False, "Data_modified_offline": False}
     (trial / "prepared-only.json").write_text(json.dumps(plan, indent=2) + "\n")
     install_and_verify(trial, plan, plan["ui_sha256"], plan["helper_sha256"])
     if a.activate:
         activate(trial.name)
+    if a.reboot_android_after:
+        reboot_android_for_clean_usb_cooldown(wait_fresh=a.wait_fresh_android)
 
 
 if __name__ == "__main__":

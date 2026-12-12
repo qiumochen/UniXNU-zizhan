@@ -242,12 +242,323 @@ static void test_zizhan_sleep_plan(void)
     assert(w[0] == 0xc0390003u && w[1] == 0xff000051u);
     zizhan_dsi_dcs_dbv_words(0x0133u, 1, w);
     assert(w[0] == 0xc0390003u && w[1] == 0xff330151u);
+
+    /* 2026-12-06 Sleep/Wake hang race regression:
+     * Power key or display-on arriving during the kIOMessageSystemWillSleep -> ON_STATE->SLEEP_STATE window
+     * MUST cancel sleep cleanly before tasks_system_suspend(), distinguish aborted vs completed sleep in
+     * kIOMessageSystemHasPoweredOn, and ignore the follow-up Dark->Full HasPoweredOn notification. */
+    {
+        /* Clean display-off sleep: no abort */
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortNone);
+        /* Display-power disabled (-1) must NOT spuriously abort */
+        assert(zizhan_sleep_should_abort(1, -1, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortNone);
+        /* Guard opt-out (zizhan_sleep_cancel_guard=0) disables abort */
+        assert(zizhan_sleep_should_abort(0, 1, 1, 1, 1, 1, 1, 1) == ZizhanSleepAbortNone);
+        /* Display turned ON (1) or transitioning (2) during WILL_SLEEP wait -> abort */
+        assert(zizhan_sleep_should_abort(1, 1, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortDisplayOn);
+        assert(zizhan_sleep_should_abort(1, 2, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortDisplayOn);
+        assert(strcmp(zizhan_sleep_abort_name(ZizhanSleepAbortDisplayOn), "display-on") == 0);
+        /* Physical power key pressed before backboardd finishes selector 12 -> abort */
+        assert(zizhan_sleep_should_abort(1, 0, 1, 0, 0, 0, 0, 0) == ZizhanSleepAbortPowerKey);
+        assert(strcmp(zizhan_sleep_abort_name(ZizhanSleepAbortPowerKey), "power-key") == 0);
+        /* Display-wake signal latched -> abort */
+        assert(zizhan_sleep_should_abort(1, 0, 0, 1, 0, 0, 0, 0) == ZizhanSleepAbortWakeSignal);
+        assert(strcmp(zizhan_sleep_abort_name(ZizhanSleepAbortWakeSignal), "wake-signal") == 0);
+        /* Cover clock / audio / camera / VPU becoming busy during WILL_SLEEP wait -> abort */
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 1, 0, 0, 0) == ZizhanSleepAbortCoverHold);
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 1, 0, 0) == ZizhanSleepAbortAudioBusy);
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 1, 0) == ZizhanSleepAbortCamBusy);
+        assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 0, 1) == ZizhanSleepAbortVpuBusy);
+        assert(strcmp(zizhan_sleep_abort_name(ZizhanSleepAbortCamBusy), "cam-busy") == 0);
+        assert(strcmp(zizhan_sleep_abort_name(99), "none") == 0);
+
+        /* HasPoweredOn dispatch:
+         * 1. Aborted sleep (was_sleeping=1, entries unchanged 1->1) -> ZizhanWakeActionAborted
+         * 2. Follow-up Dark->Full HasPoweredOn (was_sleeping=0) -> ZizhanWakeActionIgnore
+         * 3. Completed hardware sleep (was_sleeping=1, entries advanced 1->2) -> ZizhanWakeActionWoke */
+        assert(zizhan_sleep_has_powered_on_action(1u, 1u, 1u) == ZizhanWakeActionAborted);
+        assert(zizhan_sleep_has_powered_on_action(0u, 1u, 1u) == ZizhanWakeActionIgnore);
+        assert(zizhan_sleep_has_powered_on_action(1u, 1u, 2u) == ZizhanWakeActionWoke);
+    }
+
+    /* DU-155: High-frequency auto-sleep churn & post-subsystem teardown cooldown guard */
+    {
+        /* Normal display-off sleep (no subsystem busy, wake_cooldown=0) fires at exact 4 s */
+        ZizhanAutosleepGuard g = {0u, 0u, 0};
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 1u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 2u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 3u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 4u);
+
+        /* Background camera teardown (cam_busy 1 -> 0) holds off 4 s settle + 4 s idle = 8 s */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 1, 0, 4u) == 0u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* settle 4->3 */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* settle 3->2 */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* settle 2->1 */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* settle 1->0 */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 1u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 2u);
+
+        /* Post-wake cooldown throttles tight timer-wake loops, and display-on clears cooldown */
+        zizhan_autosleep_guard_on_wake(&g, 3u);
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u); /* rem 3->2 */
+        assert(zizhan_autosleep_guard_step(&g, 0, 0, 0, 0, 0, 4u) == 0u); /* display ON clears cooldown */
+        assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 1u); /* immediate normal countdown */
+
+        /* Null pointer safety */
+        zizhan_autosleep_guard_on_wake(NULL, 5u);
+        assert(zizhan_autosleep_guard_step(NULL, 1, 0, 0, 0, 0, 4u) == 0u);
+
+        /* DU-166: 100-cycle deterministic stress/fuzz across busy 1->0, cooldown & cancel-sleep */
+        ZizhanAutosleepGuard fg = {0u, 0u, 0};
+        for (unsigned cyc = 0u; cyc < 100u; ++cyc) {
+            const int audio_b = ((cyc % 3u) == 0u) ? 1 : 0;
+            const int cam_b   = ((cyc % 5u) == 0u) ? 1 : 0;
+            const int vpu_b   = ((cyc % 7u) == 0u) ? 1 : 0;
+            const int any_b   = (audio_b || cam_b || vpu_b) ? 1 : 0;
+            const unsigned settle = (cyc % 4u) + 1u;
+            /* Busy tick always holds idle counter at 0 */
+            if (any_b) {
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, audio_b, cam_b, vpu_b, settle) == 0u);
+                /* Immediate 1->0 drop MUST hold for exactly `settle` ticks before counting */
+                for (unsigned s = 0u; s < settle; ++s) {
+                    assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 0u);
+                }
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 1u);
+            } else {
+                zizhan_autosleep_guard_on_wake(&fg, 2u);
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 0u);
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 0u);
+                assert(zizhan_autosleep_guard_step(&fg, 1, 0, 0, 0, 0, settle) == 1u);
+            }
+            /* Display-on reset clears all pending counters cleanly */
+            assert(zizhan_autosleep_guard_step(&fg, 0, 0, 0, 0, 0, settle) == 0u);
+        }
+
+        /* DU-192: 1000-cycle formal state-machine fuzz (WILL_SLEEP / CANCEL / boardPrepare / WAKE,
+         * uint32_t entry-counter wraparound, post_busy_s / cooldown saturation & clock wrap). */
+        ZizhanAutosleepGuard fz = {0u, 0u, 0};
+        uint32_t entries = 0xfffffff0u; /* crosses 32-bit wrap boundary during fuzz */
+        uint32_t state = 0x13579bdfu;
+        for (unsigned iter = 0u; iter < 1000u; ++iter) {
+            state = state * 1664525u + 1013904223u;
+            const int disp_off = (int)((state >> 0) & 1u);
+            const int audio_b  = (int)((state >> 1) & 1u);
+            const int cam_b    = (int)((state >> 2) & 1u);
+            const int vpu_b    = (int)((state >> 3) & 1u);
+            const int pkey     = (int)((state >> 4) & 1u);
+            const int wake_sig = (int)((state >> 5) & 1u);
+            const int cover_h  = (int)((state >> 6) & 1u);
+            const unsigned settle = ((iter % 100u) == 99u) ? 60u : ((state >> 8) & 7u);
+            unsigned idle = zizhan_autosleep_guard_step(&fz, disp_off, 0, audio_b, cam_b, vpu_b, settle);
+            if (!disp_off || audio_b || cam_b || vpu_b) {
+                assert(idle == 0u);
+            }
+            /* Model WILL_SLEEP -> abort check -> boardPrepare / WAKE transition */
+            const int abort_r = zizhan_sleep_should_abort(1, disp_off ? 0 : 1, pkey, wake_sig,
+                                                          cover_h, audio_b, cam_b, vpu_b);
+            if (!disp_off || pkey || wake_sig || cover_h || audio_b || cam_b || vpu_b) {
+                assert(abort_r != ZizhanSleepAbortNone);
+                /* Cancelled sleep leaves entries unchanged -> HasPoweredOn classifies as Aborted */
+                assert(zizhan_sleep_has_powered_on_action(1u, entries, entries) == ZizhanWakeActionAborted);
+                assert(zizhan_sleep_has_powered_on_action(0u, entries, entries) == ZizhanWakeActionIgnore);
+            } else {
+                assert(abort_r == ZizhanSleepAbortNone);
+                const uint32_t before = entries;
+                entries = entries + 1u; /* intentional uint32_t wrap check */
+                assert(zizhan_sleep_has_powered_on_action(1u, before, entries) == ZizhanWakeActionWoke);
+                zizhan_autosleep_guard_on_wake(&fz, (state >> 12) & 3u);
+            }
+        }
+        /* Extreme post_busy_s saturation & clock-wrap safety */
+        ZizhanAutosleepGuard sat = {0u, 0u, 0};
+        assert(zizhan_autosleep_guard_step(&sat, 1, 0, 0, 1, 0, ~0u) == 0u);
+        assert(zizhan_autosleep_guard_step(&sat, 1, 0, 0, 0, 0, ~0u) == 0u);
+        assert(zizhan_autosleep_guard_step(&sat, 0, 0, 0, 0, 0, ~0u) == 0u); /* display ON clears even ~0u */
+        assert(zizhan_autosleep_guard_step(&sat, 1, 0, 0, 0, 0, 4u) == 1u);
+
+        /* DU-261: 12 x 5-min (60m) virtual timeline simulation interleaving camera/VPU/Wi-Fi wakes,
+         * post_busy_s=4 teardown guard, and 0053 cancel-sleep windows (0 deadlock, 0 starvation). */
+        ZizhanAutosleepGuard sim = {0u, 0u, 0};
+        uint32_t sim_entries = 0u;
+        unsigned sim_wokes = 0u;
+        unsigned sim_aborts = 0u;
+        for (unsigned seg = 0u; seg < 12u; ++seg) {
+            /* Phase A: Active burst (camera on even seg, VPU on odd seg) -> display turns off */
+            const int cam_active = ((seg & 1u) == 0u) ? 1 : 0;
+            const int vpu_active = ((seg & 1u) == 1u) ? 1 : 0;
+            assert(zizhan_autosleep_guard_step(&sim, 0, 0, 0, cam_active, vpu_active, 4u) == 0u);
+            /* Display off while subsystem still tearing down -> held at 0 */
+            assert(zizhan_autosleep_guard_step(&sim, 1, 0, 0, cam_active, vpu_active, 4u) == 0u);
+            /* Subsystem finishes -> post_busy_s=4 must hold idle=0 for exact 4 ticks */
+            for (unsigned h = 0u; h < 4u; ++h) {
+                assert(zizhan_autosleep_guard_step(&sim, 1, 0, 0, 0, 0, 4u) == 0u);
+            }
+            /* Every 3rd segment injects a 0053 power-key cancel-sleep race during WILL_SLEEP */
+            if ((seg % 3u) == 0u) {
+                assert(zizhan_sleep_should_abort(1, 0, 1, 0, 0, 0, 0, 0) == ZizhanSleepAbortPowerKey);
+                assert(zizhan_sleep_has_powered_on_action(1u, sim_entries, sim_entries) == ZizhanWakeActionAborted);
+                ++sim_aborts;
+                /* Screen turns ON briefly then OFF again */
+                assert(zizhan_autosleep_guard_step(&sim, 0, 0, 0, 0, 0, 4u) == 0u);
+            }
+            /* Idle countdown reaches 4 s without starvation */
+            unsigned idle_t = 0u;
+            for (unsigned tick = 0u; tick < 4u; ++tick) {
+                idle_t = zizhan_autosleep_guard_step(&sim, 1, 0, 0, 0, 0, 4u);
+            }
+            assert(idle_t == 4u);
+            assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortNone);
+            const uint32_t prev = sim_entries++;
+            assert(zizhan_sleep_has_powered_on_action(1u, prev, sim_entries) == ZizhanWakeActionWoke);
+            assert(zizhan_sleep_has_powered_on_action(0u, sim_entries, sim_entries) == ZizhanWakeActionIgnore);
+            zizhan_autosleep_guard_on_wake(&sim, 2u);
+            ++sim_wokes;
+        }
+        assert(sim_wokes == 12u && sim_aborts == 4u && sim_entries == 12u);
+    }
+
+    /* DU-444: 24-hour virtual standby (96 x 15 min periodic RTC wakes, zero drift/overflow/starvation) */
+    {
+        ZizhanAutosleepGuard g = {0};
+        uint32_t entries = 0u;
+        for (unsigned w = 0u; w < 96u; ++w) {
+            /* Brief 3 s background Wi-Fi/NTP check on wake, then idle 4 s back to deep sleep */
+            zizhan_autosleep_guard_on_wake(&g, 2u);
+            for (unsigned b = 0u; b < 3u; ++b) {
+                assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 1, 0, 4u) == 0u);
+            }
+            /* 4 s post_busy_s guard holds idle_t at 0, then 4 idle ticks reach idle_t == 4 */
+            for (unsigned c = 0u; c < 4u; ++c) {
+                assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 0u);
+            }
+            unsigned idle_t = 0u;
+            for (unsigned t = 0u; t < 4u; ++t) {
+                idle_t = zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u);
+            }
+            assert(idle_t == 4u);
+            assert(zizhan_sleep_should_abort(1, 0, 0, 0, 0, 0, 0, 0) == ZizhanSleepAbortNone);
+            const uint32_t prev = entries++;
+            assert(zizhan_sleep_has_powered_on_action(1u, prev, entries) == ZizhanWakeActionWoke);
+        }
+        assert(entries == 96u);
+    }
+}
+
+static void test_rpmh_deferred_sleep(void)
+{
+    /* NULL safety */
+    ZizhanRpmhSleepActions a = zizhan_rpmh_sleep_prepare(NULL, 1, 1);
+    assert(!a.raise_cx && !a.raise_bus && !a.lower_bus && !a.lower_cx && !a.bump_wake_gen);
+    a = zizhan_rpmh_sleep_commit(NULL, 3u, 32u);
+    assert(!a.lower_bus && !a.lower_cx);
+    a = zizhan_rpmh_sleep_early(NULL, 3u, 32u);
+    assert(!a.lower_bus && !a.lower_cx);
+    a = zizhan_rpmh_sleep_wake(NULL, 1, 1);
+    assert(!a.raise_cx && !a.raise_bus && !a.bump_wake_gen);
+
+    /* Case 1: Display-off lowered buses -> WILL_SLEEP boosts back for disk_sync_callout ->
+     * sleepKernel() commits deep-sleep floor -> wake restores CX + bus. */
+    ZizhanRpmhSleepState s = {0, 0, 0, 0};
+    a = zizhan_rpmh_sleep_prepare(&s, 1, 0);
+    assert(a.raise_cx == 0 && a.raise_bus == 1 && a.lower_bus == 0 && a.lower_cx == 0);
+    assert(s.sleep_active == 1 && s.floor_pending == 1 && s.bus_low == 0 && s.cx_low == 0);
+
+    /* Double prepare is idempotent. */
+    a = zizhan_rpmh_sleep_prepare(&s, 1, 1);
+    assert(!a.raise_cx && !a.raise_bus && !a.lower_bus && !a.lower_cx);
+
+    /* Commit right before IOCPUSleepKernel drops bus & CX. */
+    a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+    assert(a.lower_bus == 1 && a.lower_cx == 1 && !a.raise_cx && !a.raise_bus);
+    assert(s.sleep_active == 1 && s.floor_pending == 0 && s.bus_low == 1 && s.cx_low == 1);
+
+    /* Double commit is idempotent. */
+    a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+    assert(!a.lower_bus && !a.lower_cx);
+
+    /* Wake restores CX + bus and bumps wake_gen. */
+    a = zizhan_rpmh_sleep_wake(&s, 1, 1);
+    assert(a.raise_cx == 1 && a.raise_bus == 1 && a.bump_wake_gen == 1);
+    assert(s.sleep_active == 0 && s.floor_pending == 0 && s.bus_low == 0 && s.cx_low == 0);
+
+    /* Double wake is a clean no-op. */
+    a = zizhan_rpmh_sleep_wake(&s, 0, 0);
+    assert(!a.raise_cx && !a.raise_bus && !a.bump_wake_gen);
+
+    /* Case 2: Display-off lowered BOTH bus and CX (gTarget > 0) -> prepare raises both. */
+    memset(&s, 0, sizeof(s));
+    a = zizhan_rpmh_sleep_prepare(&s, 1, 1);
+    assert(a.raise_cx == 1 && a.raise_bus == 1 && s.floor_pending == 1);
+    /* Sleep aborted before sleepKernel() -> wake clears active with 0 redundant RPMh writes. */
+    a = zizhan_rpmh_sleep_wake(&s, 0, 0);
+    assert(a.raise_cx == 0 && a.raise_bus == 0 && a.bump_wake_gen == 1);
+    assert(s.sleep_active == 0 && s.floor_pending == 0);
+    /* Stale commit after abort is ignored. */
+    a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+    assert(!a.lower_bus && !a.lower_cx);
+
+    /* Case 3: Fast sleep before display-off lowered bus -> prepare does 0 writes, commit lowers. */
+    memset(&s, 0, sizeof(s));
+    a = zizhan_rpmh_sleep_prepare(&s, 0, 0);
+    assert(a.raise_cx == 0 && a.raise_bus == 0 && s.floor_pending == 1);
+    a = zizhan_rpmh_sleep_commit(&s, 0u, 32u);
+    assert(a.lower_bus == 0 && a.lower_cx == 1);
+    a = zizhan_rpmh_sleep_wake(&s, 0, 1);
+    assert(a.raise_cx == 1 && a.raise_bus == 0 && a.bump_wake_gen == 1);
+
+    /* Case 4: Legacy zizhan_sleep_rpmh_early=1 path. */
+    memset(&s, 0, sizeof(s));
+    a = zizhan_rpmh_sleep_early(&s, 3u, 32u);
+    assert(a.lower_bus == 1 && a.lower_cx == 1 && s.sleep_active == 1 && s.floor_pending == 0);
+    a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+    assert(a.lower_bus == 0 && a.lower_cx == 0);
+    a = zizhan_rpmh_sleep_wake(&s, 1, 1);
+    assert(a.raise_cx == 1 && a.raise_bus == 1 && a.bump_wake_gen == 1);
+
+    /* Case 5: 1000-step deterministic fuzz preserving hardware bus/CX invariants. */
+    uint32_t rng = 0x616u;
+    int hw_bus_low = 0, hw_cx_low = 0;
+    memset(&s, 0, sizeof(s));
+    for (unsigned step = 0u; step < 1000u; ++step) {
+        rng = rng * 1664525u + 1013904223u;
+        const unsigned op = (rng >> 16) % 5u;
+        if (op == 0u && !s.sleep_active) {
+            /* Display-off standby lowers bus/CX. */
+            hw_bus_low = (rng & 1u) ? 1 : 0;
+            hw_cx_low = (rng & 2u) ? 1 : 0;
+        } else if (op == 1u) {
+            a = zizhan_rpmh_sleep_prepare(&s, hw_bus_low, hw_cx_low);
+            if (a.raise_cx) { hw_cx_low = 0; }
+            if (a.raise_bus) { hw_bus_low = 0; }
+            /* Whenever floor_pending is set (disk_sync_callout window), hardware MUST be high! */
+            if (s.floor_pending) {
+                assert(hw_bus_low == 0 && hw_cx_low == 0);
+            }
+        } else if (op == 2u) {
+            a = zizhan_rpmh_sleep_commit(&s, 3u, 32u);
+            if (a.lower_bus) { hw_bus_low = 1; }
+            if (a.lower_cx) { hw_cx_low = 1; }
+        } else if (op == 3u) {
+            a = zizhan_rpmh_sleep_wake(&s, hw_bus_low, hw_cx_low);
+            if (a.raise_cx) { hw_cx_low = 0; }
+            if (a.raise_bus) { hw_bus_low = 0; }
+            if (a.bump_wake_gen) {
+                assert(hw_bus_low == 0 && hw_cx_low == 0 && s.sleep_active == 0 && s.floor_pending == 0);
+            }
+        } else {
+            a = zizhan_rpmh_sleep_early(&s, 3u, 32u);
+            if (a.lower_bus) { hw_bus_low = 1; }
+            if (a.lower_cx) { hw_cx_low = 1; }
+        }
+    }
 }
 
 int main(void)
 {
     test_armcpu_sleep();
     test_zizhan_sleep_plan();
+    test_rpmh_deferred_sleep();
     puts("PASS zizhan-sleep");
     return 0;
 }

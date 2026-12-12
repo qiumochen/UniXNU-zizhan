@@ -248,7 +248,296 @@ static bool extract_zip_to_dir(NSString *ipaPath, NSString *destDir, NSString **
     return ok && extractedFiles > 0;
 }
 
-static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, ZizhanMachoReport *repOut, NSString **errOut) {
+static int resign_thin_macho_file_streaming(NSString *binPath, const char *ident,
+                                            const uint8_t *customEnt, size_t customEntLen,
+                                            const uint8_t *customDer, size_t customDerLen) {
+    int fd = open([binPath fileSystemRepresentation], O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 64) {
+        close(fd);
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+    const size_t curLen = (size_t)st.st_size;
+    const size_t hdrCap = curLen < 65536u ? curLen : 65536u;
+    uint8_t *hdr = (uint8_t *)malloc(hdrCap);
+    if (!hdr) {
+        close(fd);
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+    size_t hdrGot = 0u;
+    while (hdrGot < hdrCap) {
+        ssize_t r = pread(fd, hdr + hdrGot, hdrCap - hdrGot, (off_t)hdrGot);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            free(hdr);
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        hdrGot += (size_t)r;
+    }
+    if (zizhan_ipa_le32(hdr) != 0xfeedfacfu || zizhan_ipa_le32(hdr + 4u) != 0x0100000cu) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_NOT_MACHO;
+    }
+    const uint32_t ncmds = zizhan_ipa_le32(hdr + 16u);
+    const uint32_t sizeofcmds = zizhan_ipa_le32(hdr + 20u);
+    if (32ull + (uint64_t)sizeofcmds > hdrCap) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+
+    uint32_t linkedit_cmd_off = 0u;
+    uint32_t cs_cmd_off = 0u;
+    uint32_t first_sect_fileoff = (uint32_t)curLen;
+    uint64_t text_fileoff = 0ull, text_filesize = 0ull;
+    uint32_t off = 32u;
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        const uint32_t cmd = zizhan_ipa_le32(hdr + off);
+        const uint32_t cmdsize = zizhan_ipa_le32(hdr + off + 4u);
+        if (cmdsize < 8u || off + cmdsize > 32u + sizeofcmds) {
+            free(hdr);
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        if (cmd == 0x19u && cmdsize >= 72u) {
+            if (memcmp(hdr + off + 8u, "__LINKEDIT\0", 11u) == 0) {
+                linkedit_cmd_off = off;
+            } else if (memcmp(hdr + off + 8u, "__TEXT\0", 7u) == 0) {
+                text_fileoff = zizhan_ipa_le64(hdr + off + 40u);
+                text_filesize = zizhan_ipa_le64(hdr + off + 48u);
+                const uint32_t nsects = zizhan_ipa_le32(hdr + off + 64u);
+                if (72ull + (uint64_t)nsects * 80ull <= cmdsize) {
+                    for (uint32_t s = 0u; s < nsects; ++s) {
+                        const uint32_t soff = zizhan_ipa_le32(hdr + off + 72u + s * 80u + 48u);
+                        if (soff > 0u && soff < first_sect_fileoff) {
+                            first_sect_fileoff = soff;
+                        }
+                    }
+                }
+            }
+        } else if (cmd == 0x1du && cmdsize == 16u) {
+            cs_cmd_off = off;
+        }
+        off += cmdsize;
+    }
+    if (!linkedit_cmd_off) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    }
+
+    size_t code_limit = curLen;
+    if (cs_cmd_off) {
+        const uint32_t old_off = zizhan_ipa_le32(hdr + cs_cmd_off + 8u);
+        if (old_off >= 64u && old_off <= curLen) {
+            code_limit = old_off;
+        }
+    } else {
+        if (32u + sizeofcmds + 16u > first_sect_fileoff || 32u + sizeofcmds + 16u > hdrCap) {
+            free(hdr);
+            close(fd);
+            return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
+        }
+    }
+
+    const char *sig_id = (ident && ident[0]) ? ident : "com.zizhan.adhoc";
+    const int has_der = (customDer != NULL && customDerLen > 0u && customDerLen <= 65536u) ? 1 : 0;
+    const size_t aligned_limit = (code_limit + 15u) & ~15u;
+    const size_t id_len = strlen(sig_id) + 1u;
+    const size_t id_padded = (id_len + 3u) & ~3u;
+    const uint32_t n_special = has_der ? 7u : 5u;
+    const uint32_t n_slots = (uint32_t)((aligned_limit + 4095u) / 4096u);
+    const uint32_t cd_hdr_len = 88u;
+    const uint32_t hash_off = cd_hdr_len + (uint32_t)id_padded + n_special * 32u;
+    const uint32_t cd_len = hash_off + n_slots * 32u;
+
+    char default_ent_xml[640];
+    const uint8_t *ent_src = customEnt;
+    uint32_t ent_xml_len = (uint32_t)customEntLen;
+    if (!ent_src || ent_xml_len == 0u) {
+        ent_xml_len = (uint32_t)zizhan_ipa_build_default_entitlements_xml(
+            sig_id, default_ent_xml, sizeof(default_ent_xml));
+        ent_src = (const uint8_t *)default_ent_xml;
+    }
+    const uint32_t ent_blob_len = 8u + ent_xml_len;
+    const uint32_t der_blob_len = has_der ? (8u + (uint32_t)customDerLen) : 0u;
+    const uint32_t sb_cnt = has_der ? 3u : 2u;
+    const uint32_t sb_hdr_len = 12u + sb_cnt * 8u;
+    const uint32_t sb_len = sb_hdr_len + cd_len + ent_blob_len + der_blob_len;
+    if (!ent_xml_len || aligned_limit > 0xfffffff0ull) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+
+    if (!cs_cmd_off) {
+        cs_cmd_off = 32u + sizeofcmds;
+        zizhan_ipa_put_le32(hdr + cs_cmd_off, 0x1du);
+        zizhan_ipa_put_le32(hdr + cs_cmd_off + 4u, 16u);
+        zizhan_ipa_put_le32(hdr + 16u, ncmds + 1u);
+        zizhan_ipa_put_le32(hdr + 20u, sizeofcmds + 16u);
+    }
+    zizhan_ipa_put_le32(hdr + cs_cmd_off + 8u, (uint32_t)aligned_limit);
+    zizhan_ipa_put_le32(hdr + cs_cmd_off + 12u, sb_len);
+
+    const uint64_t le_fileoff = zizhan_ipa_le64(hdr + linkedit_cmd_off + 40u);
+    const uint64_t new_total = aligned_limit + sb_len;
+    if (new_total < le_fileoff) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_NO_LINKEDIT;
+    }
+    const uint64_t le_filesz = new_total - le_fileoff;
+    const uint64_t le_vmsz = (le_filesz + 16383ull) & ~16383ull;
+    zizhan_ipa_put_le64(hdr + linkedit_cmd_off + 32u, le_vmsz);
+    zizhan_ipa_put_le64(hdr + linkedit_cmd_off + 48u, le_filesz);
+
+    const uint32_t filetype = zizhan_ipa_le32(hdr + 12u);
+    const size_t hdrWriteLen = 32u + zizhan_ipa_le32(hdr + 20u);
+    size_t hw = 0u;
+    while (hw < hdrWriteLen) {
+        ssize_t w = pwrite(fd, hdr + hw, hdrWriteLen - hw, (off_t)hw);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            free(hdr);
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        hw += (size_t)w;
+    }
+    free(hdr);
+
+    if (aligned_limit > code_limit) {
+        uint8_t zeros[16] = {0};
+        const size_t pad = aligned_limit - code_limit;
+        if (pwrite(fd, zeros, pad, (off_t)code_limit) != (ssize_t)pad) {
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+    }
+
+    uint8_t *sb = (uint8_t *)calloc(1u, sb_len);
+    uint8_t *ioBuf = (uint8_t *)malloc(262144u);
+    if (!sb || !ioBuf) {
+        free(sb);
+        free(ioBuf);
+        close(fd);
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+
+    zizhan_ipa_put_be32(sb + 0u,  0xfade0cc0u);
+    zizhan_ipa_put_be32(sb + 4u,  sb_len);
+    zizhan_ipa_put_be32(sb + 8u,  sb_cnt);
+    zizhan_ipa_put_be32(sb + 12u, 0u);
+    zizhan_ipa_put_be32(sb + 16u, sb_hdr_len);
+    zizhan_ipa_put_be32(sb + 20u, 5u);
+    zizhan_ipa_put_be32(sb + 24u, sb_hdr_len + cd_len);
+    if (has_der) {
+        zizhan_ipa_put_be32(sb + 28u, 7u);
+        zizhan_ipa_put_be32(sb + 32u, sb_hdr_len + cd_len + ent_blob_len);
+    }
+
+    uint8_t *eb = sb + sb_hdr_len + cd_len;
+    zizhan_ipa_put_be32(eb + 0u, 0xfade7171u);
+    zizhan_ipa_put_be32(eb + 4u, ent_blob_len);
+    memcpy(eb + 8u, ent_src, ent_xml_len);
+
+    uint8_t *deb = NULL;
+    if (has_der) {
+        deb = sb + sb_hdr_len + cd_len + ent_blob_len;
+        zizhan_ipa_put_be32(deb + 0u, 0xfade7172u);
+        zizhan_ipa_put_be32(deb + 4u, der_blob_len);
+        memcpy(deb + 8u, customDer, customDerLen);
+    }
+
+    uint8_t *cd = sb + sb_hdr_len;
+    zizhan_ipa_put_be32(cd + 0u,  0xfade0c02u);
+    zizhan_ipa_put_be32(cd + 4u,  cd_len);
+    zizhan_ipa_put_be32(cd + 8u,  0x00020400u);
+    zizhan_ipa_put_be32(cd + 12u, 0x00000002u);
+    zizhan_ipa_put_be32(cd + 16u, hash_off);
+    zizhan_ipa_put_be32(cd + 20u, cd_hdr_len);
+    zizhan_ipa_put_be32(cd + 24u, n_special);
+    zizhan_ipa_put_be32(cd + 28u, n_slots);
+    zizhan_ipa_put_be32(cd + 32u, (uint32_t)aligned_limit);
+    cd[36u] = 32u;
+    cd[37u] = 2u;
+    cd[38u] = 0u;
+    cd[39u] = 12u;
+    zizhan_ipa_put_be32(cd + 64u, (uint32_t)(text_fileoff >> 32));
+    zizhan_ipa_put_be32(cd + 68u, (uint32_t)text_fileoff);
+    zizhan_ipa_put_be32(cd + 72u, (uint32_t)(text_filesize >> 32));
+    zizhan_ipa_put_be32(cd + 76u, (uint32_t)text_filesize);
+    zizhan_ipa_put_be32(cd + 84u, filetype == 2u ? 1u : 0u);
+    memcpy(cd + cd_hdr_len, sig_id, id_len);
+    zizhan_ipa_sha256(eb, ent_blob_len, cd + hash_off - 5u * 32u);
+    if (has_der && deb) {
+        zizhan_ipa_sha256(deb, der_blob_len, cd + hash_off - 7u * 32u);
+    }
+
+    uint32_t p = 0u;
+    while (p < n_slots) {
+        const size_t chunkStart = (size_t)p * 4096u;
+        const size_t rem = aligned_limit - chunkStart;
+        const size_t want = rem < 262144u ? rem : 262144u;
+        size_t got = 0u;
+        while (got < want) {
+            ssize_t r = pread(fd, ioBuf + got, want - got, (off_t)(chunkStart + got));
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            if (r <= 0) {
+                free(sb);
+                free(ioBuf);
+                close(fd);
+                return ZIZHAN_IPA_ERR_TRUNCATED;
+            }
+            got += (size_t)r;
+        }
+        size_t boff = 0u;
+        while (boff < want && p < n_slots) {
+            const size_t plen = (want - boff) >= 4096u ? 4096u : (want - boff);
+            zizhan_ipa_sha256(ioBuf + boff, plen, cd + hash_off + (size_t)p * 32u);
+            boff += plen;
+            ++p;
+        }
+    }
+    free(ioBuf);
+
+    size_t sw = 0u;
+    while (sw < sb_len) {
+        ssize_t w = pwrite(fd, sb + sw, sb_len - sw, (off_t)(aligned_limit + sw));
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            free(sb);
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        sw += (size_t)w;
+    }
+    free(sb);
+    if (ftruncate(fd, (off_t)new_total) != 0) {
+        close(fd);
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+    (void)fchmod(fd, 0755);
+    close(fd);
+    return ZIZHAN_IPA_OK;
+}
+
+static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, BOOL requireIdentMatch,
+                                      ZizhanMachoReport *repOut, NSString **errOut) {
     struct stat lst;
     if (lstat([binPath fileSystemRepresentation], &lst) != 0 || !S_ISREG(lst.st_mode)) {
         if (errOut) {
@@ -307,34 +596,87 @@ static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, Ziz
         }
         return rc;
     }
-    if (!rep.has_code_sig) {
-        if (rep.slice_offset != 0) {
-            if (errOut) {
-                *errOut = @"Universal 胖二进制缺少签名，请先执行 lipo 提取 arm64 或对其签名";
-            }
-            return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
+    const bool identMismatch = requireIdentMatch && bundleId.length &&
+        zizhan_ipa_ident_mismatch(&rep, [bundleId UTF8String]);
+    const bool needResign = (!rep.has_code_sig) ||
+        identMismatch ||
+        (!zizhan_macho_code_sig_valid_sample((const uint8_t *)data.bytes, data.length, &rep));
+    if (needResign) {
+        /* Preserve embedded XML (slot 5) AND DER (slot 7) entitlements (e.g. CloudKit
+         * container identifiers read via csops CS_OPS_DER_ENTITLEMENTS_BLOB in Darwin 24). */
+        NSData *savedEnt = nil;
+        if (rep.entitlements_off != 0u && rep.entitlements_len > 0u &&
+            rep.entitlements_len <= 65536u &&
+            (uint64_t)rep.entitlements_off + (uint64_t)rep.entitlements_len <= data.length) {
+            savedEnt = [NSData dataWithBytes:((const uint8_t *)data.bytes + rep.entitlements_off)
+                                      length:rep.entitlements_len];
         }
-        const char *ident = bundleId.length ? [bundleId UTF8String] : "com.zizhan.adhoc";
-        size_t cap = data.length + zizhan_macho_adhoc_blob_bound(data.length, ident);
-        NSMutableData *mut = [NSMutableData dataWithLength:cap];
+        NSData *savedDer = nil;
+        if (rep.der_entitlements_off != 0u && rep.der_entitlements_len > 0u &&
+            rep.der_entitlements_len <= 65536u &&
+            (uint64_t)rep.der_entitlements_off + (uint64_t)rep.der_entitlements_len <= data.length) {
+            savedDer = [NSData dataWithBytes:((const uint8_t *)data.bytes + rep.der_entitlements_off)
+                                      length:rep.der_entitlements_len];
+        }
+        const char *ident = (identMismatch && bundleId.length) ? [bundleId UTF8String] :
+                            (rep.signing_id[0] ? rep.signing_id :
+                            (bundleId.length ? [bundleId UTF8String] : "com.zizhan.adhoc"));
         bool signedOk = false;
-        if (mut) {
-            memcpy(mut.mutableBytes, data.bytes, data.length);
-            size_t newLen = 0;
-            int src = zizhan_macho_sign_adhoc_4k((uint8_t *)mut.mutableBytes, data.length, cap, ident, &newLen);
+        if (rep.slice_offset == 0u) {
+            /* Stream-sign thin arm64 binaries in-place (~5 MiB RAM even for 600 MiB apps). */
+            data = nil;
+            int src = resign_thin_macho_file_streaming(
+                binPath, ident,
+                savedEnt ? (const uint8_t *)savedEnt.bytes : NULL,
+                savedEnt ? savedEnt.length : 0u,
+                savedDer ? (const uint8_t *)savedDer.bytes : NULL,
+                savedDer ? savedDer.length : 0u);
             if (src == ZIZHAN_IPA_OK) {
-                mut.length = newLen;
-                if ([mut writeToFile:binPath atomically:YES]) {
-                    (void)chmod([binPath fileSystemRepresentation], 0755);
-                    if (zizhan_macho_inspect((const uint8_t *)mut.bytes, mut.length, &rep) == ZIZHAN_IPA_OK && rep.has_code_sig) {
-                        signedOk = true;
+                NSData *verifyData = [NSData dataWithContentsOfFile:binPath options:NSDataReadingMappedIfSafe error:nil];
+                if (verifyData &&
+                    zizhan_macho_inspect((const uint8_t *)verifyData.bytes, verifyData.length, &rep) == ZIZHAN_IPA_OK &&
+                    rep.has_code_sig &&
+                    zizhan_macho_code_sig_valid_sample((const uint8_t *)verifyData.bytes, verifyData.length, &rep)) {
+                    signedOk = true;
+                }
+            }
+        } else {
+            if ((uint64_t)rep.slice_offset + (uint64_t)rep.slice_size > data.length || rep.slice_size < 64u) {
+                if (errOut) {
+                    *errOut = @"Universal 胖二进制 arm64 切片范围无效";
+                }
+                return ZIZHAN_IPA_ERR_TRUNCATED;
+            }
+            const uint8_t *slicePtr = (const uint8_t *)data.bytes + rep.slice_offset;
+            const size_t sliceLen = rep.slice_size;
+            size_t cap = sliceLen + zizhan_macho_adhoc_blob_bound_ex(sliceLen, ident, savedEnt.length, savedDer.length);
+            NSMutableData *mut = [NSMutableData dataWithLength:cap];
+            if (mut) {
+                memcpy(mut.mutableBytes, slicePtr, sliceLen);
+                size_t newLen = 0;
+                int src = zizhan_macho_sign_adhoc_4k_with_entitlements_der(
+                    (uint8_t *)mut.mutableBytes, sliceLen, cap, ident,
+                    savedEnt ? (const uint8_t *)savedEnt.bytes : NULL,
+                    savedEnt ? savedEnt.length : 0u,
+                    savedDer ? (const uint8_t *)savedDer.bytes : NULL,
+                    savedDer ? savedDer.length : 0u,
+                    &newLen);
+                if (src == ZIZHAN_IPA_OK) {
+                    mut.length = newLen;
+                    if ([mut writeToFile:binPath atomically:YES]) {
+                        (void)chmod([binPath fileSystemRepresentation], 0755);
+                        if (zizhan_macho_inspect((const uint8_t *)mut.bytes, mut.length, &rep) == ZIZHAN_IPA_OK &&
+                            rep.has_code_sig &&
+                            zizhan_macho_code_sig_valid_sample((const uint8_t *)mut.bytes, mut.length, &rep)) {
+                            signedOk = true;
+                        }
                     }
                 }
             }
         }
         if (!signedOk) {
             if (errOut) {
-                *errOut = @"未签名 Mach-O 自动补签 4K Ad-hoc 签名失败（Mach-O header 空隙不足或磁盘已满）";
+                *errOut = @"脱壳 Mach-O 自动补签 4K Ad-hoc 签名失败（Mach-O header 空隙不足或磁盘已满）";
             }
             return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
         }
@@ -373,7 +715,7 @@ static BOOL sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbac
             }
             if ([sub hasSuffix:@".dylib"] && S_ISREG(st.st_mode)) {
                 NSString *subErr = nil;
-                int rc = inspect_or_sign_macho_file(p, fallbackBid, NULL, &subErr);
+                int rc = inspect_or_sign_macho_file(p, fallbackBid, NO, NULL, &subErr);
                 if (rc != ZIZHAN_IPA_OK) {
                     if (errOut) {
                         *errOut = [NSString stringWithFormat:@"嵌套动态库 %@ 校验失败：%@",
@@ -385,9 +727,53 @@ static BOOL sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbac
                        ([sub hasSuffix:@".framework"] || [sub hasSuffix:@".appex"] ||
                         [sub hasSuffix:@".bundle"] || [sub hasSuffix:@".xpc"])) {
                 const BOOL isResourceBundle = [sub hasSuffix:@".bundle"];
-                NSDictionary *finfo = [NSDictionary dictionaryWithContentsOfFile:[p stringByAppendingPathComponent:@"Info.plist"]];
-                NSString *fbid = [finfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleIdentifier"] : fallbackBid;
-                NSString *declExe = [finfo[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleExecutable"] : nil;
+                NSString *fplistPath = [p stringByAppendingPathComponent:@"Info.plist"];
+                NSDictionary *finfo = [NSDictionary dictionaryWithContentsOfFile:fplistPath];
+                NSString *rawFbid = [finfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleIdentifier"] : nil;
+                /* DU-338 / DU-355: Some real-world .tipa frameworks ship unexpanded Xcode macros like
+                 * "$(PRODUCT_BUNDLE_IDENTIFIER)" or "${EXECUTABLE_NAME}" in Info.plist; rewrite staged
+                 * Info.plist to valid deterministic identifiers so installd & CodeDirectory match cleanly. */
+                NSString *declExeRaw = [finfo[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? finfo[@"CFBundleExecutable"] : nil;
+                const BOOL bidHasMacro = (rawFbid.length > 0) &&
+                                         ([rawFbid containsString:@"$("] || [rawFbid containsString:@"${"]);
+                const BOOL exeHasMacro = (declExeRaw.length > 0) &&
+                                         ([declExeRaw containsString:@"$("] || [declExeRaw containsString:@"${"]);
+                if (!isResourceBundle && finfo && (bidHasMacro || exeHasMacro)) {
+                    NSString *stem = [sub stringByDeletingPathExtension];
+                    NSMutableDictionary *mutInfo = [finfo mutableCopy];
+                    if (bidHasMacro) {
+                        NSMutableString *cleanStem = [NSMutableString stringWithCapacity:stem.length];
+                        for (NSUInteger ci = 0; ci < stem.length; ++ci) {
+                            unichar ch = [stem characterAtIndex:ci];
+                            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                                (ch >= '0' && ch <= '9') || ch == '-' || ch == '.') {
+                                [cleanStem appendFormat:@"%C", ch];
+                            }
+                        }
+                        if (!cleanStem.length) {
+                            [cleanStem appendString:@"framework"];
+                        }
+                        NSString *parentId = (fallbackBid.length && ![fallbackBid containsString:@"$("] && ![fallbackBid containsString:@"${"])
+                                                 ? fallbackBid
+                                                 : @"com.zizhan.app";
+                        NSString *fixedBid = [NSString stringWithFormat:@"%@.%@", parentId, cleanStem];
+                        mutInfo[@"CFBundleIdentifier"] = fixedBid;
+                        rawFbid = fixedBid;
+                    }
+                    if (exeHasMacro && stem.length) {
+                        mutInfo[@"CFBundleExecutable"] = stem;
+                        declExeRaw = stem;
+                    }
+                    NSData *bplist = [NSPropertyListSerialization dataWithPropertyList:mutInfo
+                                                                                format:NSPropertyListBinaryFormat_v1_0
+                                                                               options:0
+                                                                                 error:nil];
+                    if (bplist && [bplist writeToFile:fplistPath atomically:YES]) {
+                        finfo = mutInfo;
+                    }
+                }
+                NSString *fbid = rawFbid.length ? rawFbid : fallbackBid;
+                NSString *declExe = declExeRaw;
                 NSString *fexe = declExe.length ? declExe : [sub stringByDeletingPathExtension];
                 /* Recurse into nested PlugIns/<ext>.appex/Frameworks/<lib> BEFORE signing outer bundle */
                 if (!sign_nested_bundles_recursive(p, fbid, depth + 1u, errOut)) {
@@ -413,7 +799,12 @@ static BOOL sign_nested_bundles_recursive(NSString *bundleDir, NSString *fallbac
                             continue;
                         }
                         NSString *subErr = nil;
-                        int rc = inspect_or_sign_macho_file(fp, fbid, NULL, &subErr);
+                        /* installd strictly verifies cd_ident == CFBundleIdentifier for nested .framework,
+                         * .appex, and .xpc bundles (caught live on Streamer/Asspp/AppStorePlus/TrollDecrypt). */
+                        const BOOL reqExtId = ([sub hasSuffix:@".framework"] || [sub hasSuffix:@".appex"] || [sub hasSuffix:@".xpc"]) &&
+                            [finfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] &&
+                            ((NSString *)finfo[@"CFBundleIdentifier"]).length > 0;
+                        int rc = inspect_or_sign_macho_file(fp, fbid, reqExtId, NULL, &subErr);
                         if (isResourceBundle && rc == ZIZHAN_IPA_ERR_NOT_MACHO) {
                             /* Pure resource .bundle with non-Mach-O payload file: skip without chmod 0755 */
                             continue;
@@ -456,10 +847,12 @@ static BOOL sign_nested_bundles_in_app(NSString *appDir, NSString *fallbackBid, 
 @property (nonatomic, copy) NSString *statusMessage;
 @property (nonatomic, assign) BOOL opBusy;
 - (void)reloadAll;
+- (void)uninstallBundleID:(NSString *)bid;
 @end
 
 static ZizhanInstallerController *gMainController;
 static pthread_mutex_t gInstallerOpMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gHttpInstallLock = PTHREAD_MUTEX_INITIALIZER;
 
 static void send_http_all(int cfd, const char *buf, size_t len) {
     size_t off = 0u;
@@ -492,7 +885,66 @@ static void send_http_text(int cfd, int status, const char *reason, const char *
     }
 }
 
+static void send_http_json_err(int cfd, int status, const char *reason, const char *msg) {
+    const char *code = zizhan_ipa_http_err_code(status);
+    NSDictionary *obj = @{
+        @"ok": @NO,
+        @"status": @(status),
+        @"code": [NSString stringWithUTF8String:code],
+        @"error": msg ? [NSString stringWithUTF8String:msg] : @"unknown"
+    };
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    const char *body = jd ? (const char *)jd.bytes : "{\"ok\":false,\"code\":\"ERR_INSTALL_FAILED\"}";
+    const size_t bodyLen = jd ? jd.length : strlen(body);
+    char hdr[256];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 %d %s\r\n"
+                      "Content-Type: application/json; charset=utf-8\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      status, reason, bodyLen);
+    if (hn > 0) {
+        send_http_all(cfd, hdr, (size_t)hn < sizeof(hdr) ? (size_t)hn : (sizeof(hdr) - 1u));
+    }
+    if (bodyLen > 0u) {
+        send_http_all(cfd, body, bodyLen);
+    }
+}
+
+static uint64_t installer_free_disk_bytes(NSString *dirPath) {
+    struct statvfs st;
+    const char *p = dirPath.length ? [dirPath fileSystemRepresentation] : "/private/var/mobile/Documents";
+    if (statvfs(p, &st) != 0) {
+        if (statvfs("/private/var/mobile", &st) != 0) {
+            return UINT64_MAX;
+        }
+    }
+    return (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
+}
+
 /* --- LAN HTTP Streaming IPA Upload Server v2 (port 8088, up to 12 GiB) --- */
+static pthread_mutex_t gActiveJobLock = PTHREAD_MUTEX_INITIALIZER;
+static char gActiveJobName[160];
+
+static void set_active_job_name(const char *name) {
+    pthread_mutex_lock(&gActiveJobLock);
+    if (name && name[0] != '\0') {
+        snprintf(gActiveJobName, sizeof(gActiveJobName), "%s", name);
+    } else {
+        gActiveJobName[0] = '\0';
+    }
+    pthread_mutex_unlock(&gActiveJobLock);
+}
+
+static NSString *copy_active_job_name(void) {
+    char buf[160];
+    pthread_mutex_lock(&gActiveJobLock);
+    memcpy(buf, gActiveJobName, sizeof(buf));
+    pthread_mutex_unlock(&gActiveJobLock);
+    buf[sizeof(buf) - 1u] = '\0';
+    return [NSString stringWithUTF8String:buf] ?: @"";
+}
+
 static void cleanup_stale_upload_parts(void) {
     NSString *dir = @"/private/var/mobile/Documents/IPAs";
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -561,8 +1013,58 @@ static void handle_http_client(int cfd) {
         close(cfd);
         return;
     }
-    if (!hdrEnd || memchr(hdr, '\0', (size_t)(hdrEnd - hdr)) != NULL) {
-        send_http_text(cfd, 400, "Bad Request", "请求头格式无效或过长");
+    if (!hdrEnd) {
+        if (used + 1u >= sizeof(hdr)) {
+            send_http_json_err(cfd, 431, "Request Header Fields Too Large", "请求头过长（上限 4 KiB）");
+        } else {
+            send_http_json_err(cfd, 400, "Bad Request", "请求头格式无效或超时");
+        }
+        close(cfd);
+        return;
+    }
+    if (memchr(hdr, '\0', (size_t)(hdrEnd - hdr)) != NULL) {
+        send_http_json_err(cfd, 400, "Bad Request", "请求头包含非法空字节");
+        close(cfd);
+        return;
+    }
+
+    if (strncmp(hdr, "GET /status", 11) == 0 && (hdr[11] == ' ' || hdr[11] == '?')) {
+        NSString *dir = @"/private/var/mobile/Documents/IPAs";
+        NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] ?: @[];
+        NSMutableArray<NSString *> *ipas = [NSMutableArray array];
+        NSMutableDictionary<NSString *, NSNumber *> *sizes = [NSMutableDictionary dictionary];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *it in items) {
+            NSString *low = it.lowercaseString;
+            if (([low hasSuffix:@".ipa"] || [low hasSuffix:@".tipa"]) && ![it hasPrefix:@"."]) {
+                [ipas addObject:it];
+                NSDictionary *attrs = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:it] error:nil];
+                unsigned long long fsz = [attrs fileSize];
+                sizes[it] = @(fsz);
+            }
+        }
+        [ipas sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+        BOOL busy = NO;
+        if (pthread_mutex_trylock(&gHttpInstallLock) == 0) {
+            pthread_mutex_unlock(&gHttpInstallLock);
+        } else {
+            busy = YES;
+        }
+        uint64_t freeBytes = installer_free_disk_bytes(dir);
+        uint64_t safeFree = (freeBytes == UINT64_MAX) ? 0ull : freeBytes;
+        NSDictionary *obj = @{
+            @"ok": @YES,
+            @"queued_ipas": ipas,
+            @"queued_sizes": sizes,
+            @"count": @(ipas.count),
+            @"busy": @(busy),
+            @"active_job": copy_active_job_name(),
+            @"free_bytes": @(safeFree),
+            @"free_mb": @(safeFree / (1024ull * 1024ull))
+        };
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+        NSString *js = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":true,\"queued_ipas\":[]}";
+        send_http_text(cfd, 200, "OK", js.UTF8String);
         close(cfd);
         return;
     }
@@ -600,21 +1102,18 @@ static void handle_http_client(int cfd) {
     if (strncmp(hdr, "PUT /upload", 11) == 0 &&
         (hdr[11] == ' ' || hdr[11] == '?')) {
         const long long kMaxUpload = (12LL << 30); /* 12 GiB streaming ceiling */
-        long long contentLen = -1;
+        int64_t contentLen = -1;
+        int contentLenRc = 0;
         /* Temporarily NUL-terminate headers at hdrEnd+4 while preserving buffered body bytes */
         const char savedAfterHdr = hdrEnd[4];
         hdrEnd[4] = '\0';
         const char *cl = strcasestr(hdr, "\r\nContent-Length:");
+        bool dupContentLen = false;
         if (cl) {
-            cl += 17;
-            while (*cl == ' ' || *cl == '\t') {
-                ++cl;
-            }
-            errno = 0;
-            char *clEnd = NULL;
-            long long parsed = strtoll(cl, &clEnd, 10);
-            if (errno == 0 && clEnd != cl && (*clEnd == '\r' || *clEnd == ' ' || *clEnd == '\t')) {
-                contentLen = parsed;
+            if (strcasestr(cl + 17, "\r\nContent-Length:") != NULL) {
+                dupContentLen = true;
+            } else {
+                contentLenRc = zizhan_ipa_parse_content_length(cl + 17, (int64_t)kMaxUpload, &contentLen);
             }
         }
         char fname[160];
@@ -640,21 +1139,35 @@ static void handle_http_client(int cfd) {
         }
         hdrEnd[4] = savedAfterHdr;
 
-        if (contentLen <= 0) {
-            send_http_text(cfd, 411, "Length Required", "上传失败：缺少有效的 Content-Length");
+        if (dupContentLen) {
+            send_http_json_err(cfd, 400, "Bad Request", "上传失败：检测到重复的 Content-Length 请求头");
             close(cfd);
             return;
         }
-        if (contentLen > kMaxUpload) {
-            send_http_text(cfd, 413, "Payload Too Large", "上传失败：文件超过 12 GiB 上限");
+        if (contentLenRc < 0 || contentLen > kMaxUpload) {
+            send_http_json_err(cfd, 413, "Payload Too Large", "上传失败：文件超过 12 GiB 上限");
             close(cfd);
             return;
+        }
+        if (contentLenRc == 0 || contentLen <= 0) {
+            send_http_json_err(cfd, 411, "Length Required", "上传失败：缺少有效的 Content-Length");
+            close(cfd);
+            return;
+        }
+        if (!zizhan_ipa_upload_name_safe(fname)) {
+            memcpy(fname, "uploaded.ipa", 13u);
         }
         struct timeval tvBody = { .tv_sec = 30, .tv_usec = 0 };
         (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tvBody, sizeof(tvBody));
 
         NSString *dir = @"/private/var/mobile/Documents/IPAs";
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        uint64_t freeBytes = installer_free_disk_bytes(dir);
+        if (!zizhan_ipa_disk_headroom_ok(freeBytes, (uint64_t)contentLen)) {
+            send_http_json_err(cfd, 507, "Insufficient Storage", "上传失败：设备磁盘可用空间不足（需预留 >=256 MiB）");
+            close(cfd);
+            return;
+        }
         NSString *safeName = [NSString stringWithUTF8String:fname];
         if (!safeName.length) {
             safeName = @"uploaded.ipa";
@@ -664,7 +1177,7 @@ static void handle_http_client(int cfd) {
                           [NSString stringWithFormat:@".%@.part.%@", safeName, [[NSUUID UUID] UUIDString]]];
         int fd = open([part fileSystemRepresentation], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
         if (fd < 0) {
-            send_http_text(cfd, 500, "Internal Server Error", "上传失败：无法创建临时文件（请检查磁盘空间）");
+            send_http_json_err(cfd, 500, "Internal Server Error", "上传失败：无法创建临时文件（请检查磁盘空间）");
             close(cfd);
             return;
         }
@@ -745,39 +1258,194 @@ static void handle_http_client(int cfd) {
             close(fd);
         }
         (void)unlink([part fileSystemRepresentation]);
-        send_http_text(cfd, 400, "Bad Request", "上传未完成或写入中断，已清理临时分片");
+        send_http_json_err(cfd, 400, "Bad Request", "上传未完成或写入中断，已清理临时分片");
         close(cfd);
         return;
     }
-    send_http_text(cfd, 405, "Method Not Allowed", "Unsupported HTTP endpoint");
+
+    if (strncmp(hdr, "POST /install", 13) == 0 && (hdr[13] == ' ' || hdr[13] == '?')) {
+        char fname[160];
+        fname[0] = '\0';
+        const char savedAfterHdr = hdrEnd[4];
+        hdrEnd[4] = '\0';
+        const char *reqEol = strstr(hdr, "\r\n");
+        const char *qMark = (reqEol && hdr + 13 < reqEol && hdr[13] == '?') ? (hdr + 14) : NULL;
+        if (qMark) {
+            const char *reqSp = memchr(qMark, ' ', (size_t)(reqEol - qMark));
+            const char *qEnd = reqSp ? reqSp : reqEol;
+            const char *p = qMark;
+            while (p < qEnd) {
+                const char *amp = memchr(p, '&', (size_t)(qEnd - p));
+                const char *segEnd = amp ? amp : qEnd;
+                if ((size_t)(segEnd - p) >= 5u && memcmp(p, "name=", 5u) == 0) {
+                    zizhan_ipa_sanitize_upload_name(p + 5, (size_t)(segEnd - (p + 5)), fname, sizeof(fname));
+                    break;
+                }
+                if (!amp) {
+                    break;
+                }
+                p = amp + 1;
+            }
+        }
+        hdrEnd[4] = savedAfterHdr;
+
+        NSString *safeName = (fname[0] != '\0' && zizhan_ipa_upload_name_safe(fname))
+            ? [NSString stringWithUTF8String:fname] : nil;
+        if (!safeName.length || !gMainController) {
+            send_http_json_err(cfd, 400, "Bad Request", "缺少有效 name 参数或控制器未就绪");
+            close(cfd);
+            return;
+        }
+        NSString *dir = @"/private/var/mobile/Documents/IPAs";
+        NSString *ipaPath = [dir stringByAppendingPathComponent:safeName];
+        if (![[NSFileManager defaultManager] isReadableFileAtPath:ipaPath]) {
+            send_http_json_err(cfd, 404, "Not Found", "待安装 IPA 不存在");
+            close(cfd);
+            return;
+        }
+        struct stat ipaSt;
+        uint64_t ipaSize = (stat([ipaPath fileSystemRepresentation], &ipaSt) == 0 && ipaSt.st_size > 0)
+            ? (uint64_t)ipaSt.st_size : 0ull;
+        if (!zizhan_ipa_disk_headroom_ok(installer_free_disk_bytes(dir), ipaSize * 2ull)) {
+            send_http_json_err(cfd, 507, "Insufficient Storage", "安装取消：磁盘可用空间不足以解压安装");
+            close(cfd);
+            return;
+        }
+        if (pthread_mutex_trylock(&gHttpInstallLock) != 0) {
+            send_http_json_err(cfd, 409, "Conflict", "安装器正忙：已有并发安装/卸载任务执行中");
+            close(cfd);
+            return;
+        }
+        set_active_job_name(fname);
+        NSString *bid = nil;
+        NSString *err = nil;
+        BOOL ok = NO;
+        @autoreleasepool {
+            SEL instSel = NSSelectorFromString(@"installIpaAtPath:installedBundleOut:errorMessage:");
+            ok = ((BOOL(*)(id, SEL, NSString *, NSString *__autoreleasing *, NSString *__autoreleasing *))objc_msgSend)(
+                gMainController, instSel, ipaPath, &bid, &err);
+        }
+        set_active_job_name("");
+        pthread_mutex_unlock(&gHttpInstallLock);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [gMainController reloadAll];
+        });
+        if (ok) {
+            NSString *msg = [NSString stringWithFormat:@"INSTALLED:%@", bid ?: @"unknown"];
+            send_http_text(cfd, 200, "OK", msg.UTF8String);
+        } else {
+            send_http_json_err(cfd, 500, "Internal Server Error", err ? err.UTF8String : "install failed");
+        }
+        close(cfd);
+        if (ok && [bid isEqualToString:@"com.zizhan.installer"]) {
+            /* DU-458: Exit cleanly after HTTP 200 so launchd/SpringBoard starts the newly
+             * installed ZizhanInstaller binary on next open instead of keeping the old image
+             * bound to :8088 inside the same boot. */
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                _exit(0);
+            });
+        }
+        return;
+    }
+
+    if (strncmp(hdr, "POST /uninstall", 15) == 0 && (hdr[15] == ' ' || hdr[15] == '?')) {
+        char bidBuf[160];
+        bidBuf[0] = '\0';
+        const char savedAfterHdr = hdrEnd[4];
+        hdrEnd[4] = '\0';
+        const char *reqEol = strstr(hdr, "\r\n");
+        const char *qMark = (reqEol && hdr + 15 < reqEol && hdr[15] == '?') ? (hdr + 16) : NULL;
+        if (qMark) {
+            const char *reqSp = memchr(qMark, ' ', (size_t)(reqEol - qMark));
+            const char *qEnd = reqSp ? reqSp : reqEol;
+            const char *p = qMark;
+            while (p < qEnd) {
+                const char *amp = memchr(p, '&', (size_t)(qEnd - p));
+                const char *segEnd = amp ? amp : qEnd;
+                if ((size_t)(segEnd - p) >= 7u && memcmp(p, "bundle=", 7u) == 0) {
+                    size_t blen = (size_t)(segEnd - (p + 7));
+                    if (blen >= sizeof(bidBuf)) {
+                        blen = sizeof(bidBuf) - 1u;
+                    }
+                    memcpy(bidBuf, p + 7, blen);
+                    bidBuf[blen] = '\0';
+                    break;
+                }
+                if (!amp) {
+                    break;
+                }
+                p = amp + 1;
+            }
+        }
+        hdrEnd[4] = savedAfterHdr;
+
+        if (!zizhan_ipa_uninstall_bundle_allowed(bidBuf) || !gMainController) {
+            send_http_json_err(cfd, 400, "Bad Request", "拒绝卸载无效或受保护的 Bundle ID");
+            close(cfd);
+            return;
+        }
+        NSString *bidStr = [NSString stringWithUTF8String:bidBuf];
+        if (pthread_mutex_trylock(&gHttpInstallLock) != 0) {
+            send_http_json_err(cfd, 409, "Conflict", "安装器正忙：已有并发安装/卸载任务执行中");
+            close(cfd);
+            return;
+        }
+        [gMainController uninstallBundleID:bidStr];
+        pthread_mutex_unlock(&gHttpInstallLock);
+        NSString *msg = [NSString stringWithFormat:@"UNINSTALLED:%@", bidStr];
+        send_http_text(cfd, 200, "OK", msg.UTF8String);
+        close(cfd);
+        return;
+    }
+
+    send_http_json_err(cfd, 405, "Method Not Allowed", "Unsupported HTTP endpoint");
     close(cfd);
 }
 
 static void *http_server_thread(void *unused) {
     (void)unused;
-    int sfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sfd < 0) {
-        return NULL;
-    }
-    int flags = fcntl(sfd, F_GETFD);
-    if (flags >= 0) {
-        (void)fcntl(sfd, F_SETFD, flags | FD_CLOEXEC);
-    }
-    int yes = 1;
-    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(8088);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(sfd, 8) != 0) {
-        close(sfd);
-        return NULL;
-    }
-    fprintf(stderr, "ZIZHAN_IPA_INSTALLER: v2 HTTP streaming upload server listening on 0.0.0.0:8088 (max=12GiB)\n");
+    /* Re-bind loop: iOS runningboardd background suspension defuncts open listening sockets
+     * (necp/so_defunct -> accept() fails with EBADF/EINVAL/ENOTCONN). Re-creating the socket
+     * after foreground resume keeps :8088 reachable across app switches. */
     for (;;) {
-        int cfd = accept(sfd, NULL, NULL);
-        if (cfd >= 0) {
-            handle_http_client(cfd);
+        int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (sfd < 0) {
+            usleep(500000);
+            continue;
+        }
+        int flags = fcntl(sfd, F_GETFD);
+        if (flags >= 0) {
+            (void)fcntl(sfd, F_SETFD, flags | FD_CLOEXEC);
+        }
+        int yes = 1;
+        setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(8088);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(sfd, 8) != 0) {
+            close(sfd);
+            usleep(1000000);
+            continue;
+        }
+        fprintf(stderr, "ZIZHAN_IPA_INSTALLER: v2 HTTP streaming upload server listening on 0.0.0.0:8088 (max=12GiB)\n");
+        fflush(stderr);
+        for (;;) {
+            int cfd = accept(sfd, NULL, NULL);
+            if (cfd >= 0) {
+                @autoreleasepool {
+                    handle_http_client(cfd);
+                }
+            } else {
+                int err = errno;
+                if (err == EINTR) {
+                    continue;
+                }
+                close(sfd);
+                usleep(500000);
+                break;
+            }
         }
     }
 }
@@ -1031,7 +1699,7 @@ static BOOL launch_bundle_id(NSString *bid) {
     NSString *execPath = [appDir stringByAppendingPathComponent:execName];
     ZizhanMachoReport rep;
     memset(&rep, 0, sizeof(rep));
-    int mrc = inspect_or_sign_macho_file(execPath, bundleID, &rep, &errMsg);
+    int mrc = inspect_or_sign_macho_file(execPath, bundleID, YES, &rep, &errMsg);
     if (mrc != ZIZHAN_IPA_OK) {
         fprintf(stderr, "ZIZHAN_IPA_INSTALLER: REJECT ipa=%s bundle=%s rc=%d cryptid=%u reason=%s\n",
                 [ipaPath UTF8String], [bundleID UTF8String], mrc, rep.cryptid,
@@ -1060,11 +1728,55 @@ static BOOL launch_bundle_id(NSString *bid) {
 
     Class wsCls = objc_lookUpClass("LSApplicationWorkspace");
     id ws = wsCls ? ((id(*)(Class, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace")) : nil;
+    /* DU-60: Detect existing installation & snapshot Data container (APFS clone) before
+     * overwrite install so Documents/Library survive even if installd allocates a fresh UUID. */
+    BOOL alreadyInstalled = NO;
+    NSString *oldDataPath = nil;
+    NSString *upgradeBakDir = nil;
+    Class proxyCls = objc_lookUpClass("LSApplicationProxy");
+    SEL sProxyForId = sel_registerName("applicationProxyForIdentifier:");
+    SEL sIsInst = sel_registerName("isInstalled");
+    SEL sDataUrl = sel_registerName("dataContainerURL");
+    if (proxyCls && [proxyCls respondsToSelector:sProxyForId]) {
+        id proxy = ((id(*)(Class, SEL, id))objc_msgSend)(proxyCls, sProxyForId, bundleID);
+        if (proxy && [proxy respondsToSelector:sIsInst] &&
+            ((BOOL(*)(id, SEL))objc_msgSend)(proxy, sIsInst)) {
+            alreadyInstalled = YES;
+            if ([proxy respondsToSelector:sDataUrl]) {
+                NSURL *durl = ((id(*)(id, SEL))objc_msgSend)(proxy, sDataUrl);
+                if ([durl isKindOfClass:[NSURL class]] && durl.path.length) {
+                    oldDataPath = durl.path;
+                }
+            }
+        }
+    }
+    if (alreadyInstalled && oldDataPath.length) {
+        NSString *oldDocs = [oldDataPath stringByAppendingPathComponent:@"Documents"];
+        NSString *oldLib = [oldDataPath stringByAppendingPathComponent:@"Library"];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:oldDocs isDirectory:&isDir] && isDir) {
+            upgradeBakDir = [NSString stringWithFormat:@"/private/var/mobile/Documents/IPAs/.upgrade-bak-%@",
+                             [[NSUUID UUID] UUIDString]];
+            if ([fm createDirectoryAtPath:upgradeBakDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+                (void)[fm copyItemAtPath:oldDocs
+                                  toPath:[upgradeBakDir stringByAppendingPathComponent:@"Documents"]
+                                   error:nil];
+                if ([fm fileExistsAtPath:oldLib isDirectory:&isDir] && isDir) {
+                    (void)[fm copyItemAtPath:oldLib
+                                      toPath:[upgradeBakDir stringByAppendingPathComponent:@"Library"]
+                                       error:nil];
+                }
+            } else {
+                upgradeBakDir = nil;
+            }
+        }
+    }
     NSURL *appURL = [NSURL fileURLWithPath:appDir isDirectory:YES];
     NSError *instErr = nil;
     NSDictionary *resInfo = nil;
     BOOL ok = NO;
     BOOL usedMiClient = NO;
+    const uint32_t lsInstallType = zizhan_ipa_ls_install_type(alreadyInstalled ? 1 : 0);
 
     (void)dlopen("/System/Library/PrivateFrameworks/InstalledContentLibrary.framework/InstalledContentLibrary", RTLD_LAZY);
     (void)dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_LAZY);
@@ -1088,12 +1800,12 @@ static BOOL launch_bundle_id(NSString *bid) {
         SEL sUsr = sel_registerName("setUserInitiated:");
         SEL sLoc = sel_registerName("setAllowLocalProvisioned:");
         SEL sCln = sel_registerName("setPerformAPFSClone:");
-        if ([miOpts respondsToSelector:sTgt]) ((void(*)(id, SEL, NSUInteger))objc_msgSend)(miOpts, sTgt, 1u);
-        if ([miOpts respondsToSelector:sLs])  ((void(*)(id, SEL, NSUInteger))objc_msgSend)(miOpts, sLs, 1u);
-        if ([miOpts respondsToSelector:sBid]) ((void(*)(id, SEL, id))objc_msgSend)(miOpts, sBid, bundleID);
-        if ([miOpts respondsToSelector:sUsr]) ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sUsr, YES);
-        if ([miOpts respondsToSelector:sLoc]) ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sLoc, YES);
-        if ([miOpts respondsToSelector:sCln]) ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sCln, NO);
+        if ([miOpts respondsToSelector:sTgt]) { ((void(*)(id, SEL, NSUInteger))objc_msgSend)(miOpts, sTgt, 1u); }
+        if ([miOpts respondsToSelector:sLs])  { ((void(*)(id, SEL, NSUInteger))objc_msgSend)(miOpts, sLs, (NSUInteger)lsInstallType); }
+        if ([miOpts respondsToSelector:sBid]) { ((void(*)(id, SEL, id))objc_msgSend)(miOpts, sBid, bundleID); }
+        if ([miOpts respondsToSelector:sUsr]) { ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sUsr, YES); }
+        if ([miOpts respondsToSelector:sLoc]) { ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sLoc, YES); }
+        if ([miOpts respondsToSelector:sCln]) { ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sCln, NO); }
         if (client && ident && [client respondsToSelector:sInstUrl]) {
             __block BOOL miOk = NO;
             __block NSError *miErr = nil;
@@ -1154,6 +1866,59 @@ static BOOL launch_bundle_id(NSString *bid) {
             }
         }
         fflush(stderr);
+    }
+
+    if (upgradeBakDir.length) {
+        if (ok && proxyCls && [proxyCls respondsToSelector:sProxyForId]) {
+            NSString *newDataPath = nil;
+            id proxy2 = ((id(*)(Class, SEL, id))objc_msgSend)(proxyCls, sProxyForId, bundleID);
+            if (proxy2 && [proxy2 respondsToSelector:sDataUrl]) {
+                NSURL *durl2 = ((id(*)(id, SEL))objc_msgSend)(proxy2, sDataUrl);
+                if ([durl2 isKindOfClass:[NSURL class]] && durl2.path.length) {
+                    newDataPath = durl2.path;
+                }
+            }
+            BOOL restored = NO;
+            if (newDataPath.length) {
+                NSString *bakDocs = [upgradeBakDir stringByAppendingPathComponent:@"Documents"];
+                NSString *dstDocs = [newDataPath stringByAppendingPathComponent:@"Documents"];
+                NSArray *bakItems = [fm contentsOfDirectoryAtPath:bakDocs error:nil];
+                NSArray *dstItems = [fm contentsOfDirectoryAtPath:dstDocs error:nil];
+                const int needByPath = zizhan_ipa_needs_data_restore(oldDataPath.UTF8String, newDataPath.UTF8String);
+                const BOOL needByEmpty = (bakItems.count > 0 && dstItems.count == 0);
+                if (needByPath || needByEmpty) {
+                    [fm createDirectoryAtPath:dstDocs withIntermediateDirectories:YES attributes:nil error:nil];
+                    for (NSString *entry in bakItems) {
+                        NSString *srcItem = [bakDocs stringByAppendingPathComponent:entry];
+                        NSString *dstItem = [dstDocs stringByAppendingPathComponent:entry];
+                        if (![fm fileExistsAtPath:dstItem]) {
+                            (void)[fm copyItemAtPath:srcItem toPath:dstItem error:nil];
+                        }
+                    }
+                    NSString *bakPrefs = [[upgradeBakDir stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:@"Preferences"];
+                    NSString *dstPrefs = [[newDataPath stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:@"Preferences"];
+                    NSArray *prefItems = [fm contentsOfDirectoryAtPath:bakPrefs error:nil];
+                    if (prefItems.count > 0) {
+                        [fm createDirectoryAtPath:dstPrefs withIntermediateDirectories:YES attributes:nil error:nil];
+                        for (NSString *entry in prefItems) {
+                            NSString *srcItem = [bakPrefs stringByAppendingPathComponent:entry];
+                            NSString *dstItem = [dstPrefs stringByAppendingPathComponent:entry];
+                            if (![fm fileExistsAtPath:dstItem]) {
+                                (void)[fm copyItemAtPath:srcItem toPath:dstItem error:nil];
+                            }
+                        }
+                    }
+                    restored = YES;
+                }
+            }
+            fprintf(stderr, "ZIZHAN_IPA_INSTALLER: UPGRADE_DATA bundle=%s ls_type=%u old=%s new=%s restored=%d\n",
+                    [bundleID UTF8String], lsInstallType,
+                    oldDataPath ? [oldDataPath UTF8String] : "none",
+                    newDataPath ? [newDataPath UTF8String] : "none",
+                    (int)restored);
+            fflush(stderr);
+        }
+        [fm removeItemAtPath:upgradeBakDir error:nil];
     }
 
     fprintf(stderr, "ZIZHAN_IPA_INSTALLER: INSTALL ipa=%s bundle=%s page_bytes=%u ok=%d err=%s\n",
@@ -1557,7 +2322,9 @@ static long current_boot_epoch_sec(void) {
 
 @implementation ZizhanInstallerAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    (void)application; (void)launchOptions;
+    (void)launchOptions;
+    /* Keep screen awake while ZizhanInstaller serves :8088 for multi-hundred-MB / GB IPA uploads. */
+    application.idleTimerDisabled = YES;
     self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     UINavigationController *nav = [[UINavigationController alloc]
         initWithRootViewController:[[ZizhanInstallerController alloc] initWithStyle:UITableViewStyleInsetGrouped]];
@@ -1568,6 +2335,8 @@ static long current_boot_epoch_sec(void) {
 @end
 
 int main(int argc, char *argv[]) {
+    /* Ignore SIGPIPE so closed :8088 HTTP client sockets can never terminate the installer. */
+    signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([ZizhanInstallerAppDelegate class]));
     }

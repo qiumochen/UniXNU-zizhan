@@ -157,6 +157,92 @@ static void test_imu_rotation_alignment() {
   assert(out[0] == INT32_MAX && out[1] == 10 && out[2] == -5);
 }
 
+static void test_du244_sensor_stall_and_clock_wrap_isolation() {
+  /* DU-244: Invalid/stalled hinge & pressure readings must never corrupt active posture or ALS */
+  HingeFoldState hs{};
+  assert(step_hinge_fold(hs, 178000));
+  assert(hs.closed == 0);
+  /* 20 stalled/invalid hinge samples (<-5 deg or >190 deg) leave posture intact */
+  for (int i = 0; i < 20; ++i) {
+    assert(!step_hinge_fold(hs, -6000 - i * 100));
+    assert(!step_hinge_fold(hs, 200000 + i * 1000));
+  }
+  assert(hs.closed == 0 && hs.transitions == 0);
+  /* Stalled 0-Pa barometer never passes plausibility; valid 101325 Pa immediately recovers */
+  assert(!pressure_plausible_pa(pressure_to_pa(0)));
+  assert(!pressure_plausible_pa(pressure_to_pa(-5000)));
+  assert(pressure_plausible_pa(pressure_to_pa(101325000)));
+  /* ALS negative/stalled lux safely defaults to full brightness scale (256/256) */
+  assert(outer_cover_scale_q8(-1) == 256u);
+  assert(outer_cover_scale_q8(INT32_MIN) == 256u);
+}
+
+static void test_du297_monotonic_clock_rewind_and_burst_isolation() {
+  /* 1. Quiesce clock rewind must NOT underflow (now_ms - off_since_ms) into spurious Pause */
+  QuiesceState q{};
+  assert(step_quiesce(q, true, 0, 10000ull) == QuiesceAction::None);
+  assert(step_quiesce(q, true, 0, 9500ull) == QuiesceAction::None);
+  assert(!q.quiesced && q.pauses == 0 && q.off_since_ms == 9500ull);
+  assert(step_quiesce(q, true, 0, 9900ull) == QuiesceAction::None);
+  assert(!q.quiesced && q.pauses == 0);
+  assert(step_quiesce(q, true, 0, 10000ull) == QuiesceAction::Pause);
+  assert(q.quiesced && q.pauses == 1);
+  assert(step_quiesce(q, true, 1, 10050ull) == QuiesceAction::Resume);
+  assert(!q.quiesced && q.resumes == 1);
+
+  /* 2. AutoBrightness clock rewind & huge forward jump near UINT64_MAX */
+  AutoBrightness ab{};
+  uint32_t target = 0u;
+  assert(step_autobright(ab, 200000, 1024, 50000ull, &target));
+  assert(!step_autobright(ab, 1000000, 700, 60000ull, &target));
+  /* Clock jumps backward to 55000 -> must NOT falsely satisfy 2500 ms debounce */
+  assert(!step_autobright(ab, 1000000, 700, 55000ull, &target));
+  assert(ab.updates == 1u);
+  /* Valid forward advance to 63000 -> commits cleanly */
+  assert(step_autobright(ab, 1000000, 700, 63000ull, &target));
+  assert(ab.updates == 2u && target == 1180u);
+
+  /* 3. 1,000-sample FIFO burst with alternating invalid spikes leaves hinge state consistent */
+  HingeFoldState hs{};
+  assert(step_hinge_fold(hs, 175000));
+  for (unsigned i = 0; i < 1000u; ++i) {
+    if ((i % 50u) == 25u) {
+      assert(step_hinge_fold(hs, hs.closed ? 160000 : 10000));
+    } else if ((i % 7u) == 0u) {
+      assert(!step_hinge_fold(hs, 300000)); /* out-of-range spike ignored */
+    } else {
+      (void)step_hinge_fold(hs, hs.closed ? 20000 : 170000);
+    }
+  }
+  assert(hs.transitions == 20u);
+}
+
+static void test_du359_f32_monotonic_clamp_and_autobright_rewind() {
+  /* DU-359 bug 1: e==20 large mantissa previously returned 2,097,151,875 while e==21 returned 2,000,000,000. */
+  const uint32_t max_e20_pos = (147u << 23) | 0x7fffffu; /* ~2.097e6 */
+  const uint32_t min_e21_pos = (148u << 23);             /* 2.097152e6 */
+  assert(milli_from_f32(max_e20_pos) == 2000000000);
+  assert(milli_from_f32(min_e21_pos) == 2000000000);
+  assert(milli_from_f32(max_e20_pos | 0x80000000u) == -2000000000);
+  assert(milli_from_f32(0x7fc00000u) == 0); /* qNaN */
+  assert(milli_from_f32(0x7f800000u) == 0); /* +Inf */
+  assert(milli_from_f32(0xff800000u) == 0); /* -Inf */
+
+  /* DU-359 bug 2: step_autobright clock rewind must re-anchor candidate_since_ms instead of wedging forever. */
+  AutoBrightness ab{};
+  uint32_t out = 0;
+  assert(step_autobright(ab, 30000, 700, 10000, &out));
+  /* Start bright candidate at t=50000 ms */
+  assert(!step_autobright(ab, 1000000, out, 50000, &out));
+  assert(ab.candidate_since_ms == 50000ull);
+  /* Clock rewinds to t=5000 ms -> re-anchors candidate_since_ms to 5000 instead of wedging until 52500 */
+  assert(!step_autobright(ab, 1000000, out, 5000, &out));
+  assert(ab.candidate_since_ms == 5000ull);
+  /* 2500 ms after re-anchored timestamp -> converges cleanly */
+  assert(step_autobright(ab, 1000000, out, 7500, &out));
+  assert(out == lux_to_dbv(1000000));
+}
+
 int main() {
   test_milli_f32();
   test_autobright_hysteresis_and_override();
@@ -164,6 +250,9 @@ int main() {
   test_mag_pressure_and_hinge_helpers();
   test_hinge_fold_hysteresis();
   test_imu_rotation_alignment();
+  test_du244_sensor_stall_and_clock_wrap_isolation();
+  test_du297_monotonic_clock_rewind_and_burst_isolation();
+  test_du359_f32_monotonic_clamp_and_autobright_rewind();
   printf("slpi-sensors: PASS\n");
   return 0;
 }

@@ -102,13 +102,13 @@ struct SmmuCamCtx {
   IOBufferMemoryDescriptor *tables = nullptr;
   uint64_t table_pa = 0;
   unsigned bank = 0, slot = 0, pages = 0;
-  uint32_t old_smr = 0, old_s2cr = 0;
+  uint32_t old_smr = 0, old_s2cr = 0, old_actlr = 0, active_actlr = 0;
   ArmSmmu4KConfig lower{};
   ArmSmmu4KResult built{};
   ArmSmmu4KContextConfig cc{};
   ArmSmmu4KRange range{};
   ZizhanCamSmmuState state{};
-  bool installed = false;
+  bool installed = false, actlr_dirty = false;
 
   ~SmmuCamCtx() { teardown(); }
 
@@ -148,7 +148,7 @@ struct SmmuCamCtx {
   }
   static int bar(void *) { __asm__ volatile("dsb sy" ::: "memory"); return 0; }
 
-  bool setup() {
+  bool setup(bool want_cam_actlr = false) {
     teardown();
     if (!zizhan_cam_smmu_allow_setup(&gCamSmmuQuarantined)) {
       IOLog("ZIZHAN_CAM_CAP: SKIP smmu-setup (SMMU page-table quarantined for boot)\n");
@@ -297,11 +297,27 @@ struct SmmuCamCtx {
       cc.ignore_top_byte = 1;
       cc.shared_asid = 1;
 
+      const size_t owned_cb = (pages + bank) * 4096;
+      old_actlr = smmu.r(owned_cb + 0x04u);
+      active_actlr = old_actlr;
+      if (want_cam_actlr) {
+        /* MIX Fold 2 apps_smmu qcom,actlr = <0x800 0x460 0x01> (zizhan-live.dts:18977,
+         * arm-smmu-qcom.c:2150-2156 qsmmuv500_init_cb): set CPRE=1, CMTLB=0 on the disabled
+         * owned context bank before ArmSmmu4KProgramDisabledContext's TLBIASID + TLBSYNC. */
+        smmu.w(owned_cb + 0x04u, 0x00000001u);
+        actlr_dirty = true;
+        active_actlr = smmu.r(owned_cb + 0x04u);
+      }
+
       ArmSmmu4KIo io = {this, smmu.len, rd32, rd64, wr32, wr64, bar, 1};
       ArmSmmu4KProgramResult prog{};
       const auto st = ArmSmmu4KProgramDisabledContext(&io, bank, &cc, 4096, &prog);
       zizhan_cam_smmu_after_program(&state, st, &prog);
       if (st != ArmSmmu4KSuccess) {
+        if (actlr_dirty && !state.cb_active && (smmu.r(owned_cb) & 1u) == 0u) {
+          smmu.w(owned_cb + 0x04u, old_actlr);
+          actlr_dirty = false;
+        }
         IOLog("ZIZHAN_CAM_CAP: SMMU program status=%u bank=%u phase=%u retain=%u\n",
               unsigned(st), bank, prog.phase, state.retain_tables);
         break;
@@ -320,15 +336,20 @@ struct SmmuCamCtx {
         ArmSmmu4KProgramResult dis{};
         const auto dst = ArmSmmu4KDisableOwnedContext(&io, bank, &cc, 2048, &dis);
         zizhan_cam_smmu_after_disable(&state, dst, &dis);
+        if (actlr_dirty && !state.cb_active && dis.disabled_verified) {
+          smmu.w(owned_cb + 0x04u, old_actlr);
+          actlr_dirty = false;
+        }
         smmu.w(0x800 + 4 * slot, old_smr);
         smmu.w(0xc00 + 4 * slot, old_s2cr);
         zizhan_cam_smmu_note_smr_restored(&state);
         break;
       }
+      active_actlr = smmu.r(owned_cb + 0x04u);
       installed = true;
       ok = true;
-      IOLog("ZIZHAN_CAM_CAP: SMMU PASS slot=%u bank=%u smr=0x%x s2cr=0x%x iova=0x%llx+0x%llx\n",
-            slot, bank, want_smr, want_s2cr, kCamCarveoutPa, kCamCarveoutSize);
+      IOLog("ZIZHAN_CAM_CAP: SMMU PASS slot=%u bank=%u smr=0x%x s2cr=0x%x actlr=0x%x iova=0x%llx+0x%llx\n",
+            slot, bank, want_smr, want_s2cr, active_actlr, kCamCarveoutPa, kCamCarveoutSize);
     } while (false);
     pong_smmu_lease_unlock();
     if (!ok) {
@@ -365,7 +386,7 @@ struct SmmuCamCtx {
   }
 
   void teardown() {
-    if (installed || state.cb_active || state.smr_dirty) {
+    if (installed || state.cb_active || state.smr_dirty || actlr_dirty) {
       if (pong_smmu_lease_lock()) {
         ArmSmmu4KIo io = {this, smmu.len, rd32, rd64, wr32, wr64, bar, 1};
         ArmSmmu4KProgramResult dis{};
@@ -375,6 +396,11 @@ struct SmmuCamCtx {
         if (state.cb_active) {
           const auto dst = ArmSmmu4KDisableOwnedContext(&io, bank, &cc, 2048, &dis);
           zizhan_cam_smmu_after_disable(&state, dst, &dis);
+        }
+        if (actlr_dirty && !state.cb_active) {
+          const size_t owned_cb = (pages + bank) * 4096;
+          smmu.w(owned_cb + 0x04u, old_actlr);
+          actlr_dirty = false;
         }
         if (state.smr_dirty) {
           smmu.w(0x800 + 4 * slot, old_smr);

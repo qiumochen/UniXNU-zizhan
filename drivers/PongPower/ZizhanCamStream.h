@@ -124,7 +124,7 @@ struct StreamSession {
   PmI2cCtx pmCtx{};
   bool gccSaved = false, pinsSaved = false;
   bool havePmI2c = false, ispClksOn = false, ife0ClksOn = false, phy0ClksOn = false, phy3ClksOn = false;
-  bool useIfe0 = false;
+  bool useIfe0 = false, lastRupCleared = false;
   bool mclkOn = false, cciOn = false, streaming = false;
   bool afLdoOn = false, oisLdoOn = false, haveExtraPin = false;
   bool haveVcm = false, afLocked = false;
@@ -221,6 +221,7 @@ struct StreamSession {
     if (useIfe0) {
       csid.w(0x018u, 0u); /* csid_rup_complete -> csid_reg_update_clear (camss-csid-680.c:364) */
       csid.w(0x94u, 0xffffffffu);
+      csid.w(0x0f4u, 1u << 23);
       csid.w(0x14u, 1u);
       vfe.w(0x0c20u, 0xffffffffu);
       vfe.w(0x0c30u, 1u);
@@ -242,9 +243,17 @@ struct StreamSession {
       csid.w(0x018u, (1u << 4) | (1u << 20));
       csid.w(0x504u, 1u);
     }
+    bool rupCleared = false;
     for (unsigned ms = 0; ms < timeoutMs; ++ms) {
       IOSleep(1);
+      if (useIfe0 && !rupCleared && (csid.r(0x0ecu) & (1u << 23)) != 0u) {
+        csid.w(0x018u, 0u);
+        rupCleared = true;
+      }
       if (bufDoneReady()) {
+        if (useIfe0 && !rupCleared) {
+          csid.w(0x018u, 0u);
+        }
         return true;
       }
     }
@@ -308,9 +317,21 @@ struct StreamSession {
   }
 
   bool waitImx766Frame(unsigned budgetMs) {
+    lastRupCleared = false;
     for (unsigned ms = 0; ms < budgetMs && !zizhan_sleep_in_progress(); ++ms) {
       IOSleep(1);
+      if (useIfe0 && !lastRupCleared && (csid.r(0x0ecu) & (1u << 23)) != 0u) {
+        /* Clear CSID_REG_UPDATE_CMD (+0x018) immediately when RUP_DONE latches at Frame 1 SOF
+         * (camss-csid-680.c:398-399 csid_rup_complete -> csid_reg_update_clear) while keeping
+         * +0x0ec status bits intact for zizhan_csid_lite_snapshot(). */
+        csid.w(0x018u, 0u);
+        lastRupCleared = true;
+      }
       if (bufDoneReady()) {
+        if (useIfe0 && !lastRupCleared) {
+          csid.w(0x018u, 0u);
+          lastRupCleared = true;
+        }
         return true;
       }
     }
@@ -586,11 +607,12 @@ struct StreamSession {
 
       /* Sweep L18 C-PHY + VFE_0 WM24 canonical line-based 16-byte word modes (cam_vfe680.h WM24 .line_based=1,
        * CFG0 = (1536<<16)|(2560>>4) = 0x060000a0, CFG = 1, 2-buffer FIFO pre-queue, clean ife_0_gdsc reset):
-       *   5 = CSID_0 DECODE_RAW10 (0x2) + PACKING_MIPI (Qualcomm CamX cam_ife_csid_common.c:244,290; primary)
-       *   0 = CSID_0 DECODE_PAYLOAD (0xf) + PACKING_MIPI (camss-csid-680.c + camss-vfe-680.c; A/B fallback). */
+       *   0 = CSID_0 DECODE_PAYLOAD (0xf) + PACKING_MIPI (camss-csid-680.c + camss-vfe-680.c; cold-POR primary,
+       *       silicon-proven 0 overflow in both 0f99862 and wave-du567-v67)
+       *   5 = CSID_0 DECODE_RAW10 (0x2) + PACKING_MIPI (Qualcomm CamX cam_ife_csid_common.c:244,290; fallback). */
       struct CphyCand { uint8_t prof; uint8_t settle; uint16_t lanes; int mode; };
-      const int firstMode = (sCachedIfe0Mode == 0 || sCachedIfe0Mode == 5) ? sCachedIfe0Mode : 5;
-      const int secondMode = (firstMode == 5) ? 0 : 5;
+      const int firstMode = (sCachedIfe0Mode == 0 || sCachedIfe0Mode == 5) ? sCachedIfe0Mode : 0;
+      const int secondMode = (firstMode == 0) ? 5 : 0;
       const CphyCand cphyCands[] = {
         {sCachedCphyProf != 0xffu ? sCachedCphyProf : uint8_t(1u),
          sCachedCphyProf != 0xffu ? sCachedCphySettle : uint8_t(0x15u), 0x0210u, firstMode},
@@ -655,6 +677,18 @@ struct StreamSession {
                   vfe.r(0x2670u), vfe.r(0x2674u), vfe.r(0x2678u), vfe.r(0x267cu),
                   vfe.r(0x2688u), csid.r(0x568u), csid.r(0x53cu), csid.r(0x588u),
                   csid.r(0x58cu));
+            uint32_t smmuFsr = 0u;
+            uint64_t smmuFar = 0ull;
+            smmuCtx.readFault(&smmuFsr, &smmuFar, false);
+            const uint32_t smmuGfsr = smmuCtx.installed ? smmuCtx.smmu.r(0x48u) : 0u;
+            __asm__ volatile("dsb sy" ::: "memory");
+            const volatile uint32_t *slot0Words =
+                reinterpret_cast<const volatile uint32_t *>(carveout.va + (kOvSlot0Iova - kCamCarveoutPa));
+            IOLog("ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG3 mode=%d rup_clr=%u cfg1=0x%x fmc0=0x%x hc=0x%x vc=0x%x dbg0=0x%x iso=0x%x fsr=0x%x gfsr=0x%x far=0x%llx s0=0x%x/0x%x/0x%x\n",
+                  addrShifted, lastRupCleared ? 1u : 0u, csid.r(0x510u), csid.r(0x580u),
+                  csid.r(0x550u), csid.r(0x554u), vfe.r(0x2684u), vfe.r(0x0c5cu),
+                  smmuFsr, smmuGfsr, (unsigned long long)smmuFar,
+                  slot0Words[0], slot0Words[64], slot0Words[ZIZHAN_CAM_IMX766_BYTES / 8u]);
           }
           if (why == ZIZHAN_CSID_FAIL_VC_REMAP) {
             zizhan_csid_lite_stop_rdi0(&csidOps);
@@ -866,7 +900,7 @@ struct StreamSession {
 
     bool done = (slotIdx == 0u) && bufDoneReady();
     if (!done) {
-      if (slotIdx > 0u) {
+      if (slotIdx > 0u || useIfe0) {
         done = waitNextRawFrame(dstIova, 180u);
       } else {
         for (unsigned ms = 0; ms < 180u; ++ms) {
@@ -1119,6 +1153,7 @@ struct StreamSession {
     haveVcm = false;
     afLocked = false;
     useIfe0 = false;
+    lastRupCleared = false;
   }
 };
 

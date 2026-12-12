@@ -512,12 +512,15 @@ static inline void zizhan_csid_lite_start_rdi0_ex(const ZizhanCamCcOps *csid, ui
 /* Full CSID_0 (0x0acb7000, qcom,csid680_110) RDI0 stream configuration matching Qualcomm
  * cam_ife_csid_hw_ver2.c + camss-csid-680.c:
  *  - omit CSID-lite CFG0 bits 6/8 and CFG1 bit 10;
- *  - decode_raw10=1 (CamX native C-PHY RAW10, cam_ife_csid_common.c:244,290 + cam_ife_csid_hw_ver2.c:3246-3312):
+ *  - decode_raw10=0 (camss-csid-680.c:234-311 payload pass-through, cold-POR primary):
+ *    DECODE_PAYLOAD (0xf) + PACKING_MIPI (BIT 15) + default pass-through CROP/DROP (0xf << 5),
+ *    ERR_RECOVERY_CFG0 (+0x514 = 0);
+ *  - decode_raw10=1 (CamX native C-PHY RAW10, cam_ife_csid_common.c:244,290 + cam_ife_csid_hw_ver2.c:3246-3298):
  *    DECODE_RAW10 (0x2) + PACKING_MIPI (BIT 15), crop/drop bits 8:5 cleared, ERR_RECOVERY_CFG0 (+0x514 = 0x9)
  *    written after PATH_EN (BIT 31);
- *  - decode_raw10=0 (camss-csid-680.c:234-311 payload pass-through):
- *    DECODE_PAYLOAD (0xf) + PACKING_MIPI (BIT 15) + default pass-through CROP/DROP (0xf << 5);
- *  - enable FORMAT_MEASURE_EN (CFG1 BIT 3, +0x580 = 0x1f) so +0x588/+0x58c report measured lines/words;
+ *  - keep FORMAT_MEASURE_EN (CFG1 BIT 3) and FORMAT_MEASURE_CFG0/1 (+0x580/+0x584) cleared to 0:
+ *    enabling +0x580 measure_pixel_line_en_mask (0x3) with expected_frame (+0x584) = 0 trips fatal
+ *    BIT(13) ERROR_PIX_COUNT (fatal_err_mask 0x186004) on Line 0 (rdi0=0x813f90, top1=0x100, bytes=0/0);
  *  - never write +0x540 (aliased in cam_ife_csid680.h:617-618), only zero FRM_DROP_PERIOD (+0x544 = 0);
  *  - assert RUP|AUP (+0x018 = 0x100010) then resume RDI0 (+0x504 = 1, RESUME_AT_FRAME_BOUNDARY). */
 static inline void zizhan_csid0_start_rdi0_vc_ex(const ZizhanCamCcOps *csid, uint8_t csiphy_id,
@@ -533,20 +536,19 @@ static inline void zizhan_csid0_start_rdi0_vc_ex(const ZizhanCamCcOps *csid, uin
                               (ZIZHAN_CAM_DT_RAW10 << 16) |
                               ((uint32_t)(vc & 0x1fu) << 22);
     csid->write(csid->context, 0x500u, rdi_cfg0);
-    /* RDI_CFG1: TIMESTAMP_STB_FRAME | BYTE_CNTR | FORMAT_MEASURE_EN | TIMESTAMP | PACKING_MIPI */
-    uint32_t rdi_cfg1 = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 15);
+    /* RDI_CFG1: TIMESTAMP_STB_FRAME | BYTE_CNTR | TIMESTAMP | PACKING_MIPI (BIT 3 FORMAT_MEASURE_EN off) */
+    uint32_t rdi_cfg1 = (1u << 0) | (1u << 2) | (1u << 4) | (1u << 15);
     if (!decode_raw10) {
         rdi_cfg1 |= (0xfu << 5);                    /* camss-csid-680.c default pass-through CROP/DROP */
     }
     csid->write(csid->context, 0x510u, rdi_cfg1);
+    csid->write(csid->context, 0x580u, 0u);         /* FORMAT_MEASURE_CFG0 = 0 (no pixel/line comparator) */
+    csid->write(csid->context, 0x584u, 0u);         /* FORMAT_MEASURE_CFG1 = 0 */
     csid->write(csid->context, 0x54cu, 0u);         /* IRQ_SUBSAMPLE_PERIOD */
     csid->write(csid->context, 0x548u, 1u);         /* IRQ_SUBSAMPLE_PATTERN */
     csid->write(csid->context, 0x504u, 0u);         /* HALT_AT_FRAME_BOUNDARY before PATH_EN */
     csid->write(csid->context, 0x500u, rdi_cfg0 | 0x80000000u);
-    if (decode_raw10) {
-        csid->write(csid->context, 0x514u, 0x9u);   /* ERR_RECOVERY_CFG0 after PATH_EN (cam_ife_csid_hw_ver2.c:3294) */
-    }
-    csid->write(csid->context, 0x580u, 0x1fu);      /* FORMAT_MEASURE_CFG0 (cam_ife_csid_hw_ver2.c:3310) */
+    csid->write(csid->context, 0x514u, decode_raw10 ? 0x9u : 0u); /* ERR_RECOVERY_CFG0 after PATH_EN */
 
     uint32_t rx0 = ((uint32_t)(ln - 1u)) | ((uint32_t)lane_assign << 4) |
                    ((uint32_t)(csiphy_id + 1u) << 20);
@@ -866,9 +868,10 @@ static inline void zizhan_vfe0_wm24_start_dual(const ZizhanCamCcOps *vfe, uint32
                                                int wm_mode) {
     if (!vfe || !vfe->write) { return; }
     const uint32_t frame_bytes = (uint32_t)stride * (uint32_t)height;
-    /* Only ungate BUS_WM_CGC_OVERRIDE (+0x0c08, 28 WMs = 0x07ffffff/0x0fffffff; camss-vfe-gen3.c:30).
+    /* Ungate all 28 VFE_680 BUS_WR clients (+0x0c08 = 0xffffffff -> latches 0x0fffffff for WM0..WM27,
+     * CAM_VFE_BUS_VER3_680_MAX_CLIENTS = 28 in cam_vfe680.h:14).
      * Never write undocumented VFE_0 TOP +0x0018/+0x001c/+0x0020 (untouched by cam_vfe_top_ver4.c & camss). */
-    vfe->write(vfe->context, 0x0c08u, 0x07ffffffu); /* BUS_WM_CGC_OVERRIDE (WM0..WM26 incl. WM24) */
+    vfe->write(vfe->context, 0x0c08u, 0xffffffffu); /* BUS_WM_CGC_OVERRIDE (all 28 VFE_680 WMs) */
     vfe->write(vfe->context, 0x0cdcu, 0u);          /* BUS_WR TEST_BUS_CTRL */
     vfe->write(vfe->context, 0x0034u, 0u);          /* TOP_IRQ0_MASK (polled) */
     vfe->write(vfe->context, 0x0038u, 0u);          /* TOP_IRQ1_MASK (polled) */
@@ -911,9 +914,12 @@ static inline void zizhan_vfe0_wm24_start_dual(const ZizhanCamCcOps *vfe, uint32
     vfe->write(vfe->context, 0x2610u, 0u);          /* VFE_BUS_IMAGE_CFG1 */
     vfe->write(vfe->context, 0x2614u, cfg2);        /* VFE_BUS_IMAGE_CFG2 */
     vfe->write(vfe->context, 0x2618u, 0u);          /* PACKER_CFG: raw MIPI pass-through */
+    vfe->write(vfe->context, 0x261cu, 0u);          /* BW_LIMITER: disabled (cam_vfe_bus_ver3.c:4122) */
+    vfe->write(vfe->context, 0x2628u, 0u);          /* FRAME_HEADER_CFG: disabled */
     vfe->write(vfe->context, 0x2608u, incr_val);    /* VFE_BUS_FRAME_INCR */
     vfe->write(vfe->context, 0x2660u, 1u);          /* MMU_PREFETCH_CFG_EN */
     vfe->write(vfe->context, 0x2664u, 0xffffffffu); /* MMU_PREFETCH_MAX_OFFSET */
+    vfe->write(vfe->context, 0x2668u, 0u);          /* SYSTEM_CACHE_CFG: no LLC slice required */
     vfe->write(vfe->context, 0x263cu, 1u);          /* FRAMEDROP_PATTERN */
     vfe->write(vfe->context, 0x2638u, 0u);          /* FRAMEDROP_PERIOD */
     vfe->write(vfe->context, 0x2634u, 1u);          /* IRQ_SUBSAMPLE_PATTERN */

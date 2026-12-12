@@ -264,6 +264,7 @@ static void zizhan_outer_native18_apply_on_main(void *ctx) {
             target_mode, cw, ch, idx, descs[idx].width, descs[idx].height, descs[idx].preferred_scale);
     ((void (*)(id, SEL, id))objc_msgSend)(disp, set_sel, mode_objs[idx]);
 
+    /* Also log CADisplay post-switch state and UIScreen.mainScreen state */
     id after = ((id (*)(id, SEL))objc_msgSend)(disp, cur_sel);
     uint32_t aw = after ? (uint32_t)((size_t (*)(id, SEL))objc_msgSend)(after, w_sel) : 0u;
     uint32_t ah = after ? (uint32_t)((size_t (*)(id, SEL))objc_msgSend)(after, h_sel) : 0u;
@@ -278,8 +279,8 @@ static void zizhan_outer_native18_apply_on_main(void *ctx) {
 
 static void *zizhan_outer_native18_worker(void *arg) {
     (void)arg;
-    /* Wait for SpringBoard CADisplay/WindowServer initialization to settle. */
-    sleep(3);
+    /* Wait 6s so SpringBoard finishes startup & clears the +5s ZIZHAN_HOT_UI main-queue check first. */
+    sleep(6);
     dispatch_async_f(dispatch_get_main_queue(), (void *)(intptr_t)1,
                      zizhan_outer_native18_apply_on_main);
     for (;;) {

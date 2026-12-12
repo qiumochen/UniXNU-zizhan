@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Host unit tests for DU-803 / DU-806 tools/zizhan/mac/build-m4-dualboot.py."""
+import importlib.util
+import pathlib
+import struct
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+MOD_PATH = ROOT / "tools/zizhan/mac/build-m4-dualboot.py"
+
+spec = importlib.util.spec_from_file_location("build_m4_dualboot", MOD_PATH)
+assert spec and spec.loader
+m4 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m4)
+
+
+def make_boot_v4(kernel_size: int, ramdisk_size: int = 0, header_ver: int = 4) -> bytes:
+    hdr = bytearray(4096)
+    hdr[0:8] = b"ANDROID!"
+    struct.pack_into("<4I", hdr, 8, kernel_size, ramdisk_size, 0, 1584)
+    struct.pack_into("<I", hdr, 40, header_ver)
+    return bytes(hdr) + b"\x00" * ((kernel_size + 4095) // 4096 * 4096)
+
+
+def make_fake_pe_arm64() -> bytes:
+    buf = bytearray(0x200)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x80)
+    buf[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, 0x84, 0xAA64)
+    return bytes(buf)
+
+
+class BuildM4DualbootTest(unittest.TestCase):
+    def test_valid_route1_stage_and_manifest(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            shell = tdp / "shell.img"
+            shell.write_bytes(make_boot_v4(1893400, 0))
+            menu = tdp / "ZizhanMenu.efi"
+            menu.write_bytes(make_fake_pe_arm64())
+            out = tdp / "out"
+            res = m4.stage_route1_recovery(shell, out, menu)
+            self.assertTrue(res["zero_partition_write_enforced"])
+            self.assertTrue(res["uefi_shell"]["abl_recovery_mode_eligible"])
+            self.assertEqual(res["uefi_shell"]["ramdisk_size"], 0)
+            self.assertEqual(res["menu_efi"]["machine"], "0xaa64")
+            self.assertTrue((out / "m4-route1-recovery-rehearsal.img").is_file())
+            self.assertTrue((out / "m4-route1-manifest.json").is_file())
+
+    def test_rejects_zero_kernel_size_and_bad_header(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            z = tdp / "zero.img"
+            z.write_bytes(make_boot_v4(0, 0))
+            with self.assertRaises(ValueError):
+                m4.inspect_boot_v4(z, m4.RECOVERY_B_MAX_BYTES, require_kernel=True)
+
+            v3 = tdp / "v3.img"
+            v3.write_bytes(make_boot_v4(4096, 0, header_ver=3))
+            with self.assertRaises(ValueError):
+                m4.inspect_boot_v4(v3, m4.RECOVERY_B_MAX_BYTES, require_kernel=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

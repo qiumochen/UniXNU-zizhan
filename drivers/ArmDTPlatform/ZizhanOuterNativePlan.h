@@ -1,0 +1,145 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* DU-809 / Experiment O-1 (Route 2A): pure-C/C++ freestanding policy & blit helpers
+ * for opt-in native outer display mode switching (zizhan_outer_native=1, default 0).
+ *
+ * When zizhan_outer_native=0 (default on main), every helper keeps existing inner-only
+ * single-mode behavior untouched. When enabled, MiniIOMobileFramebuffer exposes two
+ * TimingElements on disp0:
+ *   ID=1: inner native (2160x1916 @120Hz)
+ *   ID=2: outer native (1080x2520 @120Hz, 360x840 pt @3x)
+ */
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+  ZIZHAN_MFB_COLOR_DEFAULT = 1u,
+  ZIZHAN_MFB_TIMING_INNER  = 1u,
+  ZIZHAN_MFB_TIMING_OUTER  = 2u,
+  ZIZHAN_OUTER_NATIVE_W    = 1080u,
+  ZIZHAN_OUTER_NATIVE_H    = 2520u,
+  ZIZHAN_OUTER_NATIVE_STRIDE = 4320u
+};
+
+static inline int zizhan_outer_native_validate_digital_mode(uint32_t enabled,
+                                                            uint32_t color_id,
+                                                            uint32_t timing_id)
+{
+  if (!enabled) {
+    return 0;
+  }
+  if (color_id != ZIZHAN_MFB_COLOR_DEFAULT) {
+    return 0;
+  }
+  if (timing_id != ZIZHAN_MFB_TIMING_INNER && timing_id != ZIZHAN_MFB_TIMING_OUTER) {
+    return 0;
+  }
+  return 1;
+}
+
+static inline int zizhan_outer_native_mode_dims(uint32_t enabled,
+                                                uint32_t timing_id,
+                                                uint32_t inner_w,
+                                                uint32_t inner_h,
+                                                uint32_t *out_w,
+                                                uint32_t *out_h)
+{
+  if (!out_w || !out_h || inner_w == 0u || inner_h == 0u) {
+    return 0;
+  }
+  if (!enabled || timing_id == ZIZHAN_MFB_TIMING_INNER) {
+    *out_w = inner_w;
+    *out_h = inner_h;
+    return 1;
+  }
+  if (timing_id == ZIZHAN_MFB_TIMING_OUTER) {
+    *out_w = ZIZHAN_OUTER_NATIVE_W;
+    *out_h = ZIZHAN_OUTER_NATIVE_H;
+    return 1;
+  }
+  return 0;
+}
+
+static inline uint32_t zizhan_outer_native_scale_pixel(uint32_t px, uint32_t scale_q8)
+{
+  if (scale_q8 >= 256u) {
+    return px;
+  }
+  const uint32_t b = ((px & 0xffu) * scale_q8) >> 8;
+  const uint32_t g = (((px >> 8) & 0xffu) * scale_q8) >> 8;
+  const uint32_t r = (((px >> 16) & 0xffu) * scale_q8) >> 8;
+  return (px & 0xff000000u) | (r << 16) | (g << 8) | b;
+}
+
+/* Full-screen 1:1 BGRA copy from a native 1080x2520 GPU IOSurface into the DSI1 VIG2
+ * outer framebuffer (0xb8fc9900, 1080x2520, stride 4320). Returns copied row count. */
+static inline uint32_t zizhan_outer_native_blit_1to1_bgra(const uint8_t *src,
+                                                          uint32_t src_stride,
+                                                          uint32_t src_w,
+                                                          uint32_t src_h,
+                                                          volatile uint8_t *dst,
+                                                          uint32_t dst_stride,
+                                                          uint32_t dst_w,
+                                                          uint32_t dst_h,
+                                                          uint32_t scale_q8)
+{
+  if (!src || !dst || src_w == 0u || src_h == 0u || dst_w == 0u || dst_h == 0u) {
+    return 0u;
+  }
+  if (src_stride < src_w * 4u || dst_stride < dst_w * 4u) {
+    return 0u;
+  }
+  const uint32_t cols = (src_w < dst_w) ? src_w : dst_w;
+  const uint32_t rows = (src_h < dst_h) ? src_h : dst_h;
+  for (uint32_t y = 0u; y < rows; ++y) {
+    const uint32_t *srow = (const uint32_t *)(src + (size_t)y * src_stride);
+    volatile uint32_t *drow = (volatile uint32_t *)(dst + (size_t)y * dst_stride);
+    if (scale_q8 >= 256u) {
+      for (uint32_t x = 0u; x < cols; ++x) {
+        drow[x] = srow[x];
+      }
+    } else {
+      for (uint32_t x = 0u; x < cols; ++x) {
+        drow[x] = zizhan_outer_native_scale_pixel(srow[x], scale_q8);
+      }
+    }
+    for (uint32_t x = cols; x < dst_w; ++x) {
+      drow[x] = 0xff000000u;
+    }
+  }
+  for (uint32_t y = rows; y < dst_h; ++y) {
+    volatile uint32_t *drow = (volatile uint32_t *)(dst + (size_t)y * dst_stride);
+    for (uint32_t x = 0u; x < dst_w; ++x) {
+      drow[x] = 0xff000000u;
+    }
+  }
+  return rows;
+}
+
+/* 1:1 physical outer FTS touch coordinate normalization (0..65535) when disp0 is in
+ * native 1080x2520 outer mode (no 2:1 or center-strip mapping). */
+static inline int zizhan_outer_native_touch_norm(uint32_t raw_x,
+                                                 uint32_t raw_y,
+                                                 uint32_t max_x,
+                                                 uint32_t max_y,
+                                                 uint32_t *norm_x,
+                                                 uint32_t *norm_y)
+{
+  if (!norm_x || !norm_y || max_x == 0u || max_y == 0u) {
+    return 0;
+  }
+  const uint32_t cx = (raw_x > max_x) ? max_x : raw_x;
+  const uint32_t cy = (raw_y > max_y) ? max_y : raw_y;
+  *norm_x = (uint32_t)(((uint64_t)cx * 65535ull + (uint64_t)(max_x / 2u)) / (uint64_t)max_x);
+  *norm_y = (uint32_t)(((uint64_t)cy * 65535ull + (uint64_t)(max_y / 2u)) / (uint64_t)max_y);
+  return 1;
+}
+
+#ifdef __cplusplus
+}
+#endif

@@ -115,6 +115,7 @@ static volatile uint64_t gLastAsleepMs;
 static uint32_t gAutoSleepS = 4;
 static uint32_t gAutoSleepCooldownS = 0;
 static uint32_t gAutoSleepPostBusyS = 4;
+static uint32_t gBootGraceS = 0;
 static uint32_t gWakeAfterS = 0;
 static uint32_t gCycles = 0;
 static uint32_t gRaceTestCycles = 0;
@@ -824,20 +825,40 @@ static void coordinator(void *, wait_result_t) {
 
   ZizhanAutosleepGuard autoGuard = {0u, 0u, 0};
   uint32_t dhcpHoldS = 0u;
+  uint32_t postDhcpRemS = 0u;
+  uint32_t bootGraceRemS = gBootGraceS;
   uint32_t seenWakeCount = __atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE);
+  int loggedPostDhcp = 0;
+  int loggedBootGrace = 0;
   for (;;) {
     IOSleep(1000);
     const uint32_t wakeNow = __atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE);
     if (wakeNow != seenWakeCount) {
       seenWakeCount = wakeNow;
       dhcpHoldS = 0u;
+      postDhcpRemS = 0u;
+      loggedPostDhcp = 0;
       zizhan_autosleep_guard_on_wake(&autoGuard, gAutoSleepCooldownS);
     }
     const int dispOff = (zizhan_display_power_state() == 0) ? 1 : 0;
     const int dhcpBusy = pong_wifi_dhcp_handshake_busy() ? 1 : 0;
-    const int dhcpHold = zizhan_dhcp_sleep_hold_step(&dhcpHoldS, dispOff, dhcpBusy, 45u);
-    if (dhcpHold && dhcpHoldS == 1u) {
+    const uint32_t prevPostDhcp = postDhcpRemS;
+    const uint32_t prevBootGrace = bootGraceRemS;
+    const int netHold = zizhan_boot_network_sleep_hold_step(
+        &dhcpHoldS, &postDhcpRemS, &bootGraceRemS, dispOff, dhcpBusy, 45u, 12u);
+    if (netHold && dhcpHoldS == 1u) {
       IOLog("ZIZHAN_SLEEP: deferring auto-sleep while Wi-Fi DHCP handshake completes (cap 45s)\n");
+    }
+    if (netHold && dhcpHoldS == 0u && prevPostDhcp > 0u && !loggedPostDhcp) {
+      loggedPostDhcp = 1;
+      IOLog("ZIZHAN_SLEEP: post-DHCP route/DNS settle hold (%us)\n", prevPostDhcp);
+    }
+    if (netHold && prevBootGrace > 0u && !loggedBootGrace) {
+      loggedBootGrace = 1;
+      IOLog("ZIZHAN_SLEEP: deferring auto-sleep during initial boot grace (%us rem)\n", prevBootGrace);
+    }
+    if (!dispOff) {
+      loggedPostDhcp = 0;
     }
     const int coverHold = zizhan_cover_autosleep_blocked(
         effectiveLidClosedNow(), zizhan_outer_clock_awake(), (gCycles > 0 || gRaceTestCycles > 0 || gAbWindowS >= 15) ? 1 : 0);
@@ -845,7 +866,7 @@ static void coordinator(void *, wait_result_t) {
     const int camBusy = zizhan_cam_sleep_busy();
     const int vpuBusy = zizhan_vpu_sleep_busy();
     const uint32_t offSeconds = zizhan_autosleep_guard_step(
-        &autoGuard, dispOff, (coverHold || dhcpHold) ? 1 : 0, audioBusy, camBusy, vpuBusy, gAutoSleepPostBusyS);
+        &autoGuard, dispOff, (coverHold || netHold) ? 1 : 0, audioBusy, camBusy, vpuBusy, gAutoSleepPostBusyS);
     if (offSeconds == 0u) {
       continue;
     }
@@ -888,6 +909,13 @@ static void start(IOService *) {
   }
   if (PE_parse_boot_argn("zizhan_autosleep_post_busy_s", &gAutoSleepPostBusyS, sizeof(gAutoSleepPostBusyS))) {
     if (gAutoSleepPostBusyS > 30U) { gAutoSleepPostBusyS = 30U; }
+  }
+  uint32_t debugdOn = 0U;
+  if (PE_parse_boot_argn("zizhan_debugd", &debugdOn, sizeof(debugdOn)) && debugdOn != 0U) {
+    gBootGraceS = 90U;
+  }
+  if (PE_parse_boot_argn("zizhan_sleep_boot_grace_s", &gBootGraceS, sizeof(gBootGraceS))) {
+    if (gBootGraceS > 300U) { gBootGraceS = 300U; }
   }
   if (!PE_parse_boot_argn("zizhan_sleep_wake_s", &gWakeAfterS, sizeof(gWakeAfterS))) {
     (void)PE_parse_boot_argn("platform-sleep-wake-after", &gWakeAfterS, sizeof(gWakeAfterS));

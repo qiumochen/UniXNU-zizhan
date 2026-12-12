@@ -59,6 +59,8 @@ def main():
         "daily-profile-defaults.py",
         "zizhan-bootshim-policy.py",
         "zizhan-esp-stage.py",
+        "reboot-to-ipados.py",
+        "build-m4-dualboot.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

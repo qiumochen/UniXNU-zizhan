@@ -442,6 +442,48 @@ static inline int zizhan_dhcp_sleep_hold_step(uint32_t *held_s,
     return 1;
 }
 
+/* DU-789 follow-up (verified on wave-phase49-v28-r1):
+ * 1) After DHCP ACK clears dhcp_busy while display_off=1, hold auto-sleep for post_dhcp_s (12 s)
+ *    so wifi-service18 finishes applying live route+DNS before WILL_SLEEP.
+ * 2) When boot_grace_rem_s > 0 (e.g. zizhan_debugd=1 explicit test/dev boot, default 0 on main),
+ *    count down once per second and defer auto-sleep until the initial boot grace window expires. */
+static inline int zizhan_boot_network_sleep_hold_step(uint32_t *dhcp_held_s,
+                                                      uint32_t *post_dhcp_rem_s,
+                                                      uint32_t *boot_grace_rem_s,
+                                                      int display_off,
+                                                      int dhcp_busy,
+                                                      uint32_t dhcp_max_s,
+                                                      uint32_t post_dhcp_s)
+{
+    int hold = 0;
+    if (boot_grace_rem_s && *boot_grace_rem_s > 0u) {
+        (*boot_grace_rem_s)--;
+        if (display_off) {
+            hold = 1;
+        }
+    }
+    if (!display_off) {
+        if (dhcp_held_s) {
+            *dhcp_held_s = 0u;
+        }
+        if (post_dhcp_rem_s) {
+            *post_dhcp_rem_s = 0u;
+        }
+        return 0;
+    }
+    if (zizhan_dhcp_sleep_hold_step(dhcp_held_s, display_off, dhcp_busy, dhcp_max_s)) {
+        if (post_dhcp_rem_s && post_dhcp_s > *post_dhcp_rem_s) {
+            *post_dhcp_rem_s = post_dhcp_s;
+        }
+        return 1;
+    }
+    if (post_dhcp_rem_s && *post_dhcp_rem_s > 0u) {
+        (*post_dhcp_rem_s)--;
+        return 1;
+    }
+    return hold;
+}
+
 /* DU-616: Deferred RPMh bus & CX/MX sleep floor state machine.
  * During ON_STATE->SLEEP_STATE, IOPMrootDomain runs disk_sync_callout() (sync_internal()) under a
  * 30 s Sleep/Wake hang watchdog. Keep full DDR/SNOC bandwidth (MC0/SH0/SN2/SN7) and CX/MX voltage

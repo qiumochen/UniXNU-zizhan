@@ -11,6 +11,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "ZizhanDailyProfile.h"
+#include "ZizhanOuterNativePlan.h"
 #include "ZizhanOuterTouchPlan.h"
 #include "ZizhanSleepPlan.h"
 #include "../PongPower/ZizhanSlpiSensors.h"
@@ -21,6 +22,10 @@ extern "C" struct vnode *rootvnode;
 extern "C" void pong_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 extern "C" unsigned pong_volume_key_sample(uint32_t code, int down, uint32_t dt_ms);
 extern "C" int (*zizhan_power_button_hook)(int down);
+extern "C" uint32_t pong_mfb_outer_native_enabled(void);
+extern "C" uint32_t pong_mfb_active_timing_id(void);
+typedef int (*pong_outer_native_present_fn)(const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride);
+extern "C" void pong_mfb_register_outer_present(pong_outer_native_present_fn fn);
 extern "C" int zizhan_slpi_proximity_near(void);
 extern "C" int32_t zizhan_slpi_ambient_lux_milli(void);
 extern "C" void zizhan_slpi_set_prox_sim(int near);
@@ -1245,6 +1250,29 @@ static void cover_desktop_worker(void *, wait_result_t) {
     IOSleep(idle_streak >= 8u ? 50 : 16);
   }
 }
+static volatile uint32_t native_frames_presented = 0u;
+
+static int native_outer_present(const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride) {
+  if (!pixels || !init()) {
+    return 0;
+  }
+  const uint32_t sc_q8 = cover_scale_q8();
+  const uint32_t rows = zizhan_outer_native_blit_1to1_bgra(
+      pixels, stride, w, h,
+      fb_va + (0xb8fc9900ull & 0xfffull), ZIZHAN_OUTER_NATIVE_STRIDE,
+      ZIZHAN_OUTER_NATIVE_W, ZIZHAN_OUTER_NATIVE_H, sc_q8);
+  if (rows == 0u) {
+    return 0;
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+  const uint32_t n = __atomic_add_fetch(&native_frames_presented, 1u, __ATOMIC_RELAXED);
+  if (n <= 4u || (n % 300u) == 0u) {
+    IOLog("ZIZHAN_OUTER_NATIVE: frame #%u %ux%u stride=%u rows=%u scale_q8=%u\n",
+          n, w, h, stride, rows, sc_q8);
+  }
+  return 1;
+}
+
 }  // namespace fold
 
 extern "C" uint32_t zizhan_outer_fold_mode(void) {
@@ -2066,6 +2094,10 @@ static void start() {
     IOLog("ZIZHAN_OUTER_TOUCH_LIVE: READY lid-gated=1 synth=%u\n", outer_touch_synth);
   }
 #endif
+  if (pong_mfb_outer_native_enabled() != 0u) {
+    pong_mfb_register_outer_present(fold::native_outer_present);
+    IOLog("ZIZHAN_OUTER_NATIVE: REGISTERED 1:1 1080x2520 present hook (opt-in zizhan_outer_native=1)\n");
+  }
   if (!have_probe) { return; }
   if (mode < 1 || mode > 5) { IOLog("ZIZHAN_OUTER_PROBE: SKIP unsupported-mode=%u\n", mode); return; }
   probe_mode = mode;

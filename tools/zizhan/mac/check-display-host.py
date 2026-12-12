@@ -46,6 +46,8 @@ def main():
                    check=True, timeout=120, env={**os.environ, "CXX": cxx})
     subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/display-vrr-outer-audit.py")],
                    check=True, timeout=120, env={**os.environ, "CXX": cxx})
+    subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/outer-native-o1.py")],
+                   check=True, timeout=120, env={**os.environ, "CXX": cxx})
 
 
 if __name__ == "__main__":

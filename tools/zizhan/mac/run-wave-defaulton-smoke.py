@@ -134,15 +134,32 @@ class SmokeClient:
         return c
 
 
-def wait_until_online(client: SmokeClient, *, max_wait_s: float = 90.0) -> dict:
+def wait_until_online(
+    client: SmokeClient,
+    *,
+    max_wait_s: float = 90.0,
+    poll_s: float = 0.5,
+    rediscover=None,
+) -> dict:
     deadline = time.monotonic() + max_wait_s
     last = {"ok": False}
+    misses = 0
     while time.monotonic() < deadline:
-        st = client.get_status(timeout=6.0, check_breaker=False)
-        if st.get("ok"):
-            return st
-        last = st
-        time.sleep(2.0)
+        if client.host:
+            st = client.get_status(timeout=2.0, check_breaker=False)
+            if st.get("ok"):
+                return st
+            last = st
+        misses += 1
+        if rediscover is not None and (not client.host or misses % 4 == 0):
+            new_host = rediscover()
+            if new_host:
+                client.host = new_host
+                st = client.get_status(timeout=2.0, check_breaker=False)
+                if st.get("ok"):
+                    return st
+                last = st
+        time.sleep(poll_s)
     return last
 
 
@@ -173,7 +190,9 @@ def check_defaulton_klog_proof(klog_text: str, verify_report: dict) -> dict:
             and (slp.get("sleep_trans_unfinished", 0) == 0)
             and (slp.get("pmrd_hang") is None)
         ),
-        "chg_ma_1500": bool(re.search(r"fcc=(?:1500000|1450000)\b|chg_ma=1500\b", klog_text)),
+        "chg_ma_1500": bool(
+            re.search(r"fcc=(?:1500000|1450000)\b|chg_ma=1500\b|PongBattery:[^\r\n]*\b1450mA\b", klog_text)
+        ),
         "slpi_and_gyro_40hz": (
             bool(re.search(r"ZIZHAN_SLPI:\s+RUNNING\b", klog_text))
             and bool(re.search(r"Zizhan sensors HID:[^\r\n]*gyro opened", klog_text))
@@ -219,12 +238,13 @@ def run_smoke(
     sensors_sec: int = 15,
     sleep_dwell_s: float = 14.0,
     reboot_android: bool = False,
+    rediscover=None,
 ) -> dict:
     shots = out_dir / "shots"
     shots.mkdir(parents=True, exist_ok=True)
     log: dict = {"steps": [], "shots": {}}
 
-    st = wait_until_online(client, max_wait_s=90.0)
+    st = wait_until_online(client, max_wait_s=90.0, rediscover=rediscover)
     log["boot_status"] = st
     if not st.get("ok"):
         raise RuntimeError(f"debugd unreachable after boot: {st}")
@@ -269,7 +289,7 @@ def run_smoke(
     # 6. 1x deep sleep + device-local wake (repeat_after_ms=10000)
     client.power_key(repeat_after_ms=10000)
     time.sleep(sleep_dwell_s)
-    woke = wait_until_online(client, max_wait_s=45.0)
+    woke = wait_until_online(client, max_wait_s=45.0, rediscover=rediscover)
     log["sleep_wake_status"] = woke
     if not woke.get("ok"):
         raise RuntimeError(f"debugd unreachable after deep sleep wake: {woke}")
@@ -307,11 +327,11 @@ def main(argv: list[str] | None = None) -> int:
 
     src = default_src_root()
     zctl = load_zctl()
-    host = args.host.strip()
+    pinned_host = args.host.strip()
+    host = pinned_host
     if not host:
-        host = zctl.discover_host(src, port=args.port, require_live=True) or zctl.discover_host(src, port=args.port, require_live=False)
-    if not host:
-        raise SystemExit("ERROR: could not discover iPadOS debugd host")
+        host = zctl.discover_host(src, port=args.port, require_live=False)
+    rediscover = None if pinned_host else (lambda: zctl.discover_host(src, port=args.port, require_live=True))
     token = load_token(src, args.token_file)
     client = SmokeClient(host, args.port, token)
     res = run_smoke(
@@ -320,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
         sensors_sec=args.sensors_sec,
         sleep_dwell_s=args.sleep_dwell_s,
         reboot_android=args.reboot_android,
+        rediscover=rediscover,
     )
     print(json.dumps({"verify_verdict": res.get("verify_verdict"), "defaulton_proof": res.get("defaulton_proof")}, indent=2))
     return 0 if res.get("defaulton_proof", {}).get("all_pass") else 1

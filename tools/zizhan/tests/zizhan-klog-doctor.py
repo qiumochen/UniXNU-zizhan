@@ -894,6 +894,36 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(sv["coremotion_dm_max"], 540)
             self.assertTrue(sv["coremotion_post_resumed"])
 
+    def test_du748_defaulton_profile_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "defon.txt"
+            j = Path(td) / "defon.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "ZIZHAN_DAILY: profile=1 (chg_ma=1500)",
+                        "ArmCpu: platform sleep hook installed (wake_after=0s)",
+                        "PongBattery: 100% 4429mV in 4756mV 1450mA",
+                        "ZIZHAN_SLPI: RUNNING pas=12",
+                        "Zizhan sensors HID: accelerometer opened, gyro opened, compass opened (legacy)",
+                        "ZIZHAN_BT_PROBE: RUNNING mode=4 readonly=0",
+                        "ZIZHAN_AUDIO_SERVICE: published class=ZizhanAudio capture=131072",
+                        "ZIZHAN_AUDIO_PRM: RUNNING bounded90s no-codec-output=1",
+                        "ZIZHAN_CAM_STREAM: registered (idle=0mW raw10=1)",
+                        "PONG VRR: enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            au = json.loads(j.read_text(encoding="utf-8"))["defaulton_profile_audit"]
+            self.assertEqual(au["default_on_count"], 10)
+            self.assertEqual(au["default_on_total"], 10)
+            self.assertTrue(au["default_off_all_clean"])
+
 
 if __name__ == "__main__":
     unittest.main()

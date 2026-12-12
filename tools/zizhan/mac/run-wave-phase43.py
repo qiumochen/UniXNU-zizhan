@@ -166,18 +166,29 @@ def ensure_awake(cli: Phase43Client, settle_s: float = 1.5) -> dict:
     return cli.get_status()
 
 
-def wait_debugd_ready(cli: Phase43Client, initial_wait_s: float = 30.0) -> dict:
+def wait_debugd_ready(cli: Phase43Client, initial_wait_s: float = 30.0, rediscover=None) -> dict:
     """Poll /api/status up to initial_wait_s after boot before arming the 3x circuit breaker."""
     dl = time.monotonic() + max(0.0, initial_wait_s)
     st: dict = {"ok": False}
+    misses = 0
     while True:
-        st = cli.get_status(timeout=5.0, check_breaker=False)
-        if st.get("uptime_ms") is not None:
-            cli.consec_fail = 0
-            return st
+        if cli.host:
+            st = cli.get_status(timeout=3.0, check_breaker=False)
+            if st.get("uptime_ms") is not None:
+                cli.consec_fail = 0
+                return st
+        misses += 1
+        if rediscover is not None and (not cli.host or misses % 4 == 0):
+            new_host = rediscover()
+            if new_host:
+                cli.host = new_host
+                st = cli.get_status(timeout=3.0, check_breaker=False)
+                if st.get("uptime_ms") is not None:
+                    cli.consec_fail = 0
+                    return st
         if time.monotonic() >= dl:
             return st
-        time.sleep(min(2.0, max(0.05, dl - time.monotonic())))
+        time.sleep(min(1.0, max(0.05, dl - time.monotonic())))
 
 
 def run_wave_phase43(
@@ -354,13 +365,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     zctl = load_zctl()
-    host = args.host or zctl.discover_host(src, port=args.port, require_live=True) or zctl.discover_host(src, port=args.port, require_live=False)
-    if not host:
-        raise SystemExit("unable to resolve debugd host (pass --host)")
+    pinned_host = args.host.strip()
+    host = pinned_host or zctl.discover_host(src, port=args.port, require_live=False)
+    rediscover = None if pinned_host else (lambda: zctl.discover_host(src, port=args.port, require_live=True))
     token = load_token(src, args.token_file)
     cli = Phase43Client(host, args.port, token)
     if args.initial_wait_s > 0:
-        wait_debugd_ready(cli, initial_wait_s=args.initial_wait_s)
+        wait_debugd_ready(cli, initial_wait_s=args.initial_wait_s, rediscover=rediscover)
     out_dir.mkdir(parents=True, exist_ok=True)
     rep = run_wave_phase43(
         cli,

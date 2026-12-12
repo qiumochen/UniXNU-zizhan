@@ -144,18 +144,30 @@ class GyroMagClient:
         return c
 
 
-def wait_debugd_ready(client: GyroMagClient, initial_wait_s: float = 30.0) -> dict:
+def wait_debugd_ready(client: GyroMagClient, initial_wait_s: float = 30.0, rediscover=None) -> dict:
     deadline = time.monotonic() + max(0.0, initial_wait_s)
     last_st: dict = {"ok": False}
+    misses = 0
     while True:
-        st = client.get_status(timeout=5.0, check_breaker=False)
-        if st.get("ok"):
-            client.consec_fail = 0
-            return st
-        last_st = st
+        if client.host:
+            st = client.get_status(timeout=3.0, check_breaker=False)
+            if st.get("ok"):
+                client.consec_fail = 0
+                return st
+            last_st = st
+        misses += 1
+        if rediscover is not None and (not client.host or misses % 4 == 0):
+            new_host = rediscover()
+            if new_host:
+                client.host = new_host
+                st = client.get_status(timeout=3.0, check_breaker=False)
+                if st.get("ok"):
+                    client.consec_fail = 0
+                    return st
+                last_st = st
         if time.monotonic() >= deadline:
             break
-        time.sleep(1.5)
+        time.sleep(1.0)
     return last_st
 
 
@@ -263,13 +275,13 @@ def main(argv: list[str] | None = None) -> int:
     token = load_token(src, args.token_file)
     if not token:
         raise SystemExit("missing debugd token")
-    host = args.host.strip()
-    if not host:
-        zctl = load_zctl()
-        host = zctl.discover_host(src, port=args.port, require_live=True) or zctl.discover_host(src, port=args.port, require_live=False)
-    if not host:
-        raise SystemExit("unable to resolve debugd host (pass --host)")
+    zctl = load_zctl()
+    pinned_host = args.host.strip()
+    host = pinned_host or zctl.discover_host(src, port=args.port, require_live=False)
+    rediscover = None if pinned_host else (lambda: zctl.discover_host(src, port=args.port, require_live=True))
     client = GyroMagClient(host, args.port, token)
+    if args.initial_wait_s > 0:
+        wait_debugd_ready(client, initial_wait_s=args.initial_wait_s, rediscover=rediscover)
     summary = run_wave_gyromag2(
         client,
         out_dir,

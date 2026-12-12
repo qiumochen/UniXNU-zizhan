@@ -1,6 +1,24 @@
 # 待人工验证清单
 
-## 2026-12-12（最新在场验收：`next-fix-1212-v24-attended`，`gpu-v24` 🏆 `DU-80` 60 分钟满贯 `12/12` PASS、`sleep_trans_max_s=0.139 s` + `fix-phase40-v68b-64g` + 🏆 `100/100` 实机装通 / `90` 款目视渲染 PASS + `12/12` 三因子免拔插）
+## 2026-12-12（最新在场验收：`next-fix-1212-v25-attended`，`gpu-v25` 全套已实机验证核心能力默认开启 + `defaulton-main-v70-64g` + 🏆 `DU-80` 60m `12/12` + 🏆 `100/100` 装通 / `90` 款渲染 PASS + `18/18` 三因子免拔插）
+
+- **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[DU-80 60m 里程碑报告](2026-12-12-du80-soak60-milestone.md)、[100 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md)、[Metal SoftISP 默认化评估](../research/2026-12-11-metal-softisp-default-readiness.md)、[iCloud/APNs 全景调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
+  - [x] **开箱默认开启（`gpu-v25` `974b8405…` / `ci-v25` `ae642a3a…` + `defaulton-main-v70-64g` 整盘回读 PASS，`wave-defaulton-main-v25-r1` 零附加功能 boot-args 实机 `klog` 验真）**：`zizhan_sleep=1`（连续 `19.09` 分钟 `<1 W` 深睡 `cpu_off_fail=0`、`zizhan_sleep_wake_s=0`）、`zizhan_chg_ma=1500`（`1450 mA`）、`zizhan_slpi=4 + sensors_all + als_autobright + 40 Hz CoreMotion 陀螺仪`、`zizhan_bt_probe=4`、`zizhan_audio_service=1 + capture=1 + prm=42`（原生静音）、`zizhan_cam_stream=1 + raw10=1 + Metal SoftISP v2`、`pong_vrr=1`（120↔60 Hz 动态刷新率 `to60=3/to120=2/skips=0/errors=0`）、`zizhan_inject_apps=1` 与 `VPU-05` + `U-04 Tier 1` 均无需附加 boot-args 默认开启（保留一键 `=0` 与 `zizhan_daily=0` 回退）。
+  - [x] **🏆 `DU-80` 60 分钟满贯长稳实机 `12/12` 全绿 + `wave-vrr10-v24` `10/10` VRR + `wave-phase43-v2-unlocked` 15 应用/三摄连拍全绿 + `18/18 = 100%` 三因子免拔插连胜**。
+- **最新在场验收镜像**：`$ZIZHAN_SRC/out/next-fix-1212-v25-attended/pong-xnu-initial.img`（`c4678996b125cb2d…`，GPU 核 **`gpu-v25`** `974b8405ecfa…`，**完整 `642,236 B` ADT**，`cmdline=942 B <= 1020 B`，`chosen=163 B`，`dups=[]`，`feat_args=[]` 零多余功能参数；仅保留在场放声与震动门控 `zizhan_audio_attended=1 zizhan_user_present=1 zizhan_amp_lvl=1 zizhan_haptics_dry=0` 与单机校准，**仅离线打包、严禁无人值守启动**，经 `daily-use-regression.py` 强制拒绝校验 `rc=2`）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/work/codex-1117/boot/boot_b.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1212-v25-attended/pong-xnu-initial.img" \
+    next-fix-1212-v25-attended 1950
+  ```
+- **精简 15 分钟在场主观/物理签收剧本**：
+  1. **（5 min）M1 音频与触感主观签收（`PARK-01`）**：Safari 播 B 站带声视频核验外放实声与实体音量键；打开「兼容套件验证」依次点 `顶部听筒试音` → `双扬外放试音`（贴近底扬 `0x42` 确认响亮立体声）→ `X轴清脆震动`。
+  2. **（5 min）CAM-04 白天实景画质、原版相机双轨录像、原生 `Photos.app` 与 VRR 观感（`PARK-02` / `DU-08` / `DU-121` / `DU-141` / `DU-144` / `DU-53`）**：白天开灯打开原版桌面 `Camera.app` 切 `0.6x / 1x / 前置` 拍照并切「录像」模式录一段短视频入库（默认 Metal SoftISP v2，如需对照 CPU SoftISP 可传 `zizhan_cam_metal_isp=0`）；打开原版桌面 `Photos.app` 查看刚拍照片/视频与全屏缩放浏览，同时主观体验默认开启的 `pong_vrr=1` 120↔60 Hz 流畅度。
+  3. **（5 min 可选）扩展物理项与 `PARK-07` 拍板**：微信扫码登录态体验（`PARK-06`）、GNSS-01 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）、M3 离电脑启动两步零写入 RAM 预演（`PARK-04`），并审阅 [iCloud/APNs 调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 决定是否启用 `PARK-07` 测试副号路线。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall fix-phase43-v69-64g --activate` 或 `fix-phase40-v68b-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+
+## 2026-12-12（历史归档，已由上方 `next-fix-1212-v25-attended` 取代：`next-fix-1212-v24-attended`，`gpu-v24` 🏆 `DU-80` 60 分钟满贯 `12/12` PASS、`sleep_trans_max_s=0.139 s` + `fix-phase40-v68b-64g` + 🏆 `100/100` 实机装通 / `90` 款目视渲染 PASS + `12/12` 三因子免拔插）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[DU-80 60m 里程碑报告](2026-12-12-du80-soak60-milestone.md)、[100 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md)、[深睡挂死根因复盘](../research/2026-12-11-sleep-wake-hang-rpmh-disk-sync.md)、[iCloud/APNs 全景调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
   - [x] **🏆 `DU-80` 60 分钟满贯长稳实机 `12/12` 全绿收官（`gpu-v24` `6b56d430a75c…` + `out/phase37-v24-silent` `5f2a648c7620…`，第 11 次连续三因子零拔插 `2.747 s` PASS）**：总时长 `3606.6 s`，**`sleep_trans_max_s=0.139 s`**（较此前 `35,000 ms` `Sleep/Wake hang` 提升 250×），`panic=0`/`watchdog=0`/`pmrd_hang=null`/`thermal_pauses=0`，TSENS 峰值 CPU `49.3 °C` / GPU `52.4 °C`，电压 `4386 -> 4385 mV`（Δ `-1 mV`），`16,704` ZC 帧（`fence/latch_timeouts=0`），`5,654` DCVS 零错，4 张检查点截屏人工目视 PASS，干净重启回 Android（`45.7 s`）。

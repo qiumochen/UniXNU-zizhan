@@ -49,6 +49,23 @@ class RunWaveDefaultOnSmokeTest(unittest.TestCase):
         self.assertIn("default_off_invariants_ok", res["failed"])
         self.assertIn("audio_service_capture_prm42_silent", res["failed"])
 
+    def test_wait_until_online_rediscovers_changed_dhcp_host(self) -> None:
+        class FakeClient:
+            def __init__(self) -> None:
+                self.host = "198.51.100.109"
+                self.calls = 0
+
+            def get_status(self, *, timeout: float = 2.0, check_breaker: bool = False) -> dict:
+                self.calls += 1
+                if self.host == "198.51.100.126":
+                    return {"ok": True}
+                return {"ok": False, "http": 0}
+
+        fc = FakeClient()
+        st = MOD.wait_until_online(fc, max_wait_s=5.0, poll_s=0.01, rediscover=lambda: "198.51.100.126")
+        self.assertTrue(st.get("ok"))
+        self.assertEqual(fc.host, "198.51.100.126")
+
 
 if __name__ == "__main__":
     unittest.main()

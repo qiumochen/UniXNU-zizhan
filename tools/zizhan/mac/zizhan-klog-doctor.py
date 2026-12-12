@@ -1386,8 +1386,42 @@ def analyze_klog(
         "gpu_surface_anomalies": gpu_anomalies,
         "compat_guards": _extract_compat_guards(cur_console),
         "cloud_daemons": _extract_cloud_daemons(cur_console),
+        "defaulton_profile_audit": _extract_defaulton_profile_audit(cur_console),
         "redlines": redlines,
         "top_emitters": _extract_top_emitters(cur_lines),
+    }
+
+
+def _extract_defaulton_profile_audit(console_text: str) -> dict[str, Any]:
+    """DU-748: Audit Default-ON subsystem activation and Default-OFF safety guards from klog."""
+    default_on = {
+        "daily_profile_1": bool(re.search(r"ZIZHAN_DAILY:\s+profile=1\b", console_text)),
+        "sleep_hook": bool(re.search(r"ArmCpu:\s+platform sleep hook installed", console_text)),
+        "chg_ma_1500": bool(re.search(r"chg_ma=1500\b|fcc=(?:1500000|1450000)\b|PongBattery:[^\r\n]*\b1450mA\b", console_text)),
+        "slpi_running": bool(re.search(r"ZIZHAN_SLPI:\s+RUNNING\b", console_text)),
+        "hid_gyro_opened": bool(re.search(r"Zizhan sensors HID:[^\r\n]*\bgyro opened\b", console_text)),
+        "bt_probe_mode4": bool(re.search(r"ZIZHAN_BT_PROBE:\s+RUNNING\s+mode=4\b", console_text)),
+        "audio_service_capture": bool(re.search(r"ZIZHAN_AUDIO_SERVICE:\s+published[^\r\n]*capture=[1-9]\d*", console_text)),
+        "audio_prm_daemon_silent": (
+            bool(re.search(r"ZIZHAN_AUDIO_PRM:\s+RUNNING\b", console_text))
+            and not bool(re.search(r"audio_output=1\b", console_text))
+        ),
+        "cam_stream_raw10": bool(re.search(r"ZIZHAN_CAM_STREAM:\s+registered[^\r\n]*raw10=1\b", console_text)),
+        "vrr_enabled": bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text)),
+    }
+    default_off_clean = {
+        "no_ife0_locked": not bool(re.search(r"IMX766 C-PHY LOCKED ife0=1", console_text)),
+        "no_gnss_running": not bool(re.search(r"ZIZHAN_GNSS:\s+RUNNING\b", console_text)),
+        "no_mpss_running": not bool(re.search(r"ZIZHAN_MPSS:\s+RUNNING\b", console_text)),
+        "no_audio_output_1": not bool(re.search(r"audio_output=1\b", console_text)),
+        "no_typed_compass_2": not bool(re.search(r"zizhan_hid_gyro_mag=2\b|compass_type=2\b", console_text)),
+    }
+    return {
+        "default_on": default_on,
+        "default_on_count": sum(1 for v in default_on.values() if v),
+        "default_on_total": len(default_on),
+        "default_off_clean": default_off_clean,
+        "default_off_all_clean": all(default_off_clean.values()),
     }
 
 

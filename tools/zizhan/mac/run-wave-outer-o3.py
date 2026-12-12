@@ -73,7 +73,10 @@ class OuterO3Client:
         chunks: list[bytes] = []
         seq = 0
         for _ in range(max_chunks):
-            _, hdrs, raw = self.req("GET", "/api/klog", {"since": str(seq), "max": "65536"}, timeout=10.0)
+            try:
+                _, hdrs, raw = self.req("GET", "/api/klog", {"since": str(seq), "max": "65536"}, timeout=12.0)
+            except Exception:
+                break
             if raw:
                 chunks.append(raw)
             nseq = int(hdrs.get("x-zizhan-next-seq", str(seq)))
@@ -212,7 +215,7 @@ def run_wave_outer_o3(
     shots_dir.mkdir(parents=True, exist_ok=True)
 
     report: dict[str, Any] = {"ok": False, "steps": []}
-    cli.json_req("POST", "/api/keepalive", {"seconds": 900})
+    cli.json_req("POST", "/api/keepalive", {"seconds": 360})
 
     # Pre-fold unlocked inner check
     ensure_awake(cli, settle_s=settle_s)
@@ -250,7 +253,7 @@ def run_wave_outer_o3(
         (out_dir / "o3-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         return report
 
-    cli.json_req("POST", "/api/keepalive", {"seconds": 900})
+    cli.json_req("POST", "/api/keepalive", {"seconds": 360})
     sb_ready_e, sb_wait_e, _ = wait_springboard_ready(
         cli,
         "outer",
@@ -339,8 +342,13 @@ def run_wave_outer_o3(
     if settle_s > 0:
         time.sleep(settle_s)
     report["steps"].append({"step": "07-inner-restored", "shot": save_shot(cli, "inner", shots_dir / "07-inner-restored.png")})
+    (out_dir / "o3-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    klog_bytes = cli.fetch_klog()
+    try:
+        klog_bytes = cli.fetch_klog()
+    except Exception as exc:
+        report["klog_fetch_error"] = str(exc)
+        klog_bytes = b""
     (out_dir / "klog.txt").write_bytes(klog_bytes)
     klog_text = klog_bytes.decode("utf-8", errors="replace")
     analysis = analyze_o3_klog(klog_text)

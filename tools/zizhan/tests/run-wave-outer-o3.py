@@ -128,6 +128,26 @@ class TestRunWaveOuterO3(unittest.TestCase):
                 )
                 self.assertFalse(r2["ok"])
                 self.assertEqual(r2["o3_health"]["wifi_disconnect_count"], 1)
+
+                # Partial klog fetch error must still persist o3-report.json without crashing.
+                orig_fetch = cli.fetch_klog
+                cli.fetch_klog = lambda max_chunks=96: (_ for _ in ()).throw(TimeoutError("simulated"))
+                try:
+                    r3 = mod.run_wave_outer_o3(
+                        cli,
+                        Path(td) / "klog_timeout",
+                        respring_tap_interval_s=0.0,
+                        respring_timeout_s=2.0,
+                        respring_poll_s=0.0,
+                        settle_s=0.0,
+                        reconnect_initial_delay_s=0.0,
+                        reconnect_poll_s=0.0,
+                    )
+                    self.assertFalse(r3["ok"])
+                    self.assertIn("simulated", r3.get("klog_fetch_error", ""))
+                    self.assertTrue((Path(td) / "klog_timeout/o3-report.json").exists())
+                finally:
+                    cli.fetch_klog = orig_fetch
         finally:
             srv.shutdown()
             srv.server_close()

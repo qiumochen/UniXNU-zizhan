@@ -52,6 +52,7 @@
 #include "zizhan-ui-proc-policy18.h"
 #include "zizhan-gestalt-cam18.h"
 #include "zizhan-tz-wake18.h"
+#include "zizhan-outer-native18.h"
 
 static bool software_composition;
 static bool scanout_format;
@@ -5838,6 +5839,9 @@ __attribute__((constructor)) static void pong_ui18_start(void)
                 dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)at*NSEC_PER_SEC),
                     dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),NULL,open_pending_url);
             }
+        }
+        if (boot_option("zizhan_outer_native=1")) {
+            zizhan_outer_native18_start_springboard();
         }
     }
     if(strcmp(name,"backboardd")==0) {

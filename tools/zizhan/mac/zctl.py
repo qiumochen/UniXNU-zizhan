@@ -249,8 +249,9 @@ class ZizhanClient:
         if body is not None:
             headers["Content-Length"] = str(len(body))
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=self.timeout) as resp:
                 raw = resp.read()
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
                 if (

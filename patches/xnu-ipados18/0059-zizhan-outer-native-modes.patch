@@ -186,14 +186,15 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  	fDiff = gDiff != 0;
  	fDiffLeft = fDiffTop = ~0u;
  	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
-@@ -1086,6 +1148,22 @@
+@@ -1086,6 +1148,23 @@
  	 * No CPU writes may race an outstanding GPU copy after a timeout. */
  	bool gpuFrame=false;
  	fLatchAsync=false;
 +	if (gOuterNative != 0 && fActiveTimingID == kFBTimingOuterID) {
 +		MiniIOSurface * outerBase = surfaces[0];
 +		pong_outer_native_present_fn outerFn = __atomic_load_n(&gOuterPresentFn, __ATOMIC_ACQUIRE);
-+		if (surfacesReady && outerBase && canDrawLinearBGRA(outerBase) && outerFn != NULL) {
++		if (surfacesReady && outerBase && canDrawLinearBGRA(outerBase) && outerFn != NULL &&
++		    outerBase->info.width == kFBOuterWidth && outerBase->info.height == kFBOuterHeight) {
 +			if (outerFn(outerBase->pixels(), outerBase->info.width, outerBase->info.height,
 +			    outerBase->info.bytesPerRow) != 0) {
 +				gpuFrame = true;
@@ -380,11 +381,12 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  
  			memcpy((uint8_t *) args->structureOutput + 4, ids, sizeof(ids));
  		}
-@@ -1770,6 +1946,84 @@
+@@ -1770,6 +1947,78 @@
  	}
  }
  
 +static IOMobileFramebuffer * gPrimaryFB = NULL;
++static volatile uint32_t gWantedOuterMode = kFBTimingID;
 +
 +extern "C" uint32_t
 +pong_mfb_outer_native_enabled(void)
@@ -411,26 +413,19 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +	if (timing_id != kFBTimingID && timing_id != kFBTimingOuterID) {
 +		return EINVAL;
 +	}
++	__atomic_store_n(&gWantedOuterMode, timing_id, __ATOMIC_RELEASE);
 +	IOMobileFramebuffer * fb = __atomic_load_n(&gPrimaryFB, __ATOMIC_ACQUIRE);
 +	if (fb == NULL || fb->fLock == NULL) {
 +		return ENODEV;
 +	}
 +	IOMobileFramebufferUserClient * hp = NULL;
 +	IOLockLock(fb->fLock);
-+	fb->fActiveTimingID = timing_id;
-+	if (timing_id == kFBTimingOuterID) {
-+		fb->fWidth = kFBOuterWidth;
-+		fb->fHeight = kFBOuterHeight;
-+	} else {
-+		fb->fWidth = fb->fInnerWidth;
-+		fb->fHeight = fb->fInnerHeight;
-+	}
 +	hp = fb->fHotPlugClient;
 +	if (hp != NULL) {
 +		hp->retain();
 +	}
-+	IOLog("MiniIOMobileFramebuffer: pong_mfb_set_outer_mode timing=%u -> %ux%u hotplug=%d\n",
-+	    timing_id, fb->fWidth, fb->fHeight, hp != NULL ? 1 : 0);
++	IOLog("MiniIOMobileFramebuffer: pong_mfb_set_outer_mode wanted=%u active=%u hotplug=%d\n",
++	    timing_id, fb->fActiveTimingID, hp != NULL ? 1 : 0);
 +	IOLockUnlock(fb->fLock);
 +	if (hp != NULL) {
 +		hp->notifyHotPlug(1ULL);
@@ -443,7 +438,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +sysctl_zizhan_outer_mode(__unused struct sysctl_oid *oidp, __unused void *arg1,
 +    __unused int arg2, struct sysctl_req *req)
 +{
-+	int cur = (int) pong_mfb_active_timing_id();
++	int cur = (int) __atomic_load_n(&gWantedOuterMode, __ATOMIC_ACQUIRE);
 +	int next = cur;
 +	int err = sysctl_io_number(req, cur, sizeof(next), &next, NULL);
 +	if (err != 0 || req->newptr == USER_ADDR_NULL) {
@@ -465,7 +460,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  void
  MiniIOMobileFramebufferStart(IOService * provider)
  {
-@@ -1782,11 +2036,12 @@
+@@ -1782,11 +2031,12 @@
  	if (!fb->start(provider)) {
  		fb->detach(provider);
  	}

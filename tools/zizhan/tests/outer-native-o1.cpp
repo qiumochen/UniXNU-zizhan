@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 #include "../../../drivers/ArmDTPlatform/ZizhanOuterNativePlan.h"
+#define ZIZHAN_OUTER_NATIVE18_HOST_TEST 1
+#include "../../../userland/zizhan-outer-native18.h"
 
 int main() {
   /* 1. Default OFF (enabled=0): rejects all SetDigitalOutMode calls, always returns inner dims */
@@ -72,6 +74,19 @@ int main() {
   assert(zizhan_outer_native_touch_norm(99999u, 99999u, 10800u, 25200u, &nx, &ny) == 1);
   assert(nx == 65535u && ny == 65535u);
   assert(zizhan_outer_native_touch_norm(0u, 0u, 0u, 25200u, &nx, &ny) == 0);
+
+  /* 5. Userland CADisplay mode picker (zizhan-outer-native18.h) */
+  const ZizhanCaModeDesc modes[3] = {
+      {2160u, 1916u, 2u},
+      {1080u, 2520u, 2u},
+      {1080u, 2520u, 3u},
+  };
+  assert(zizhan_outer_native18_pick_mode_index(modes, 3u, 1, 2160u, 1916u) == 0);
+  assert(zizhan_outer_native18_pick_mode_index(modes, 3u, 2, 2160u, 1916u) == 2);
+  assert(zizhan_outer_native18_pick_mode_index(modes, 3u, 0, 2160u, 1916u) == -1);
+  assert(zizhan_outer_native18_pick_mode_index(nullptr, 3u, 2, 2160u, 1916u) == -1);
+  const ZizhanCaModeDesc single[1] = {{2160u, 1916u, 2u}};
+  assert(zizhan_outer_native18_pick_mode_index(single, 1u, 2, 2160u, 1916u) == -1);
 
   std::puts("PASS outer-native-o1");
   return 0;

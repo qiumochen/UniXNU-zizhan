@@ -137,9 +137,10 @@ def analyze_o3_klog(text: str) -> dict[str, Any]:
     }
 
 
-def ensure_awake(cli: OuterO3Client, settle_s: float = 1.8) -> dict[str, Any]:
+def ensure_awake(cli: OuterO3Client, settle_s: float = 1.8, panel: str = "inner") -> dict[str, Any]:
     st = cli.json_req("GET", "/api/status")
-    if st.get("inner_display_pwr", 1) == 0:
+    need_wake = (st.get("inner_display_pwr", 1) == 0) or (panel == "outer" and st.get("outer_active_view", 3) == 0)
+    if need_wake:
         cli.json_req("POST", "/api/input", {"op": "key", "name": "power", "ms": 80})
         if settle_s > 0:
             time.sleep(settle_s)
@@ -263,11 +264,11 @@ def run_wave_outer_o3(
     if settle_s > 0:
         time.sleep(settle_s)
 
-    st_mid = ensure_awake(cli, settle_s=settle_s)
+    st_mid = ensure_awake(cli, settle_s=settle_s, panel="outer")
     report["steps"].append({"step": "02-outer-lockscreen", "status": st_mid, "shot": save_shot(cli, "outer", shots_dir / "02-outer-lockscreen.png")})
 
     for _ in range(2):
-        ensure_awake(cli, settle_s=settle_s)
+        ensure_awake(cli, settle_s=settle_s, panel="outer")
         cli.json_req(
             "POST",
             "/api/input",
@@ -277,19 +278,19 @@ def run_wave_outer_o3(
             time.sleep(settle_s)
     report["steps"].append({"step": "03-outer-homescreen", "shot": save_shot(cli, "outer", shots_dir / "03-outer-homescreen.png")})
 
-    ensure_awake(cli, settle_s=settle_s)
+    ensure_awake(cli, settle_s=settle_s, panel="outer")
     op_set = cli.json_req("POST", "/api/open", {"target": "bundle:com.apple.Preferences"})
     if settle_s > 0:
         time.sleep(settle_s * 1.5)
     report["steps"].append({"step": "04-outer-settings", "open": op_set, "shot": save_shot(cli, "outer", shots_dir / "04-outer-settings.png")})
 
-    ensure_awake(cli, settle_s=settle_s)
+    ensure_awake(cli, settle_s=settle_s, panel="outer")
     tap_res = cli.json_req("POST", "/api/input", {"op": "tap", "panel": "outer", "x": 540, "y": 1100, "ms": 70})
     if settle_s > 0:
         time.sleep(settle_s)
     report["steps"].append({"step": "05-outer-settings-tapped", "tap": tap_res, "shot": save_shot(cli, "outer", shots_dir / "05-outer-settings-tapped.png")})
 
-    ensure_awake(cli, settle_s=settle_s)
+    ensure_awake(cli, settle_s=settle_s, panel="outer")
     op_saf = cli.json_req("POST", "/api/open", {"target": "bundle:com.apple.mobilesafari"})
     if settle_s > 0:
         time.sleep(settle_s * 1.5)

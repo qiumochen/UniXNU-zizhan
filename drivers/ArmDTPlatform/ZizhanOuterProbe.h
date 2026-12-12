@@ -1084,7 +1084,11 @@ static void cover_desktop_worker(void *, wait_result_t) {
         __atomic_store_n(&desktop_busy, 0u, __ATOMIC_RELEASE);
       }
       if (cur_view == 0u) {
-        wake_cover_clock("power-key-on");
+        if (pong_mfb_outer_native_enabled() == 3u) {
+          switch_to_desktop();
+        } else {
+          wake_cover_clock("power-key-on");
+        }
       } else {
         blank_cover("power-key-off");
       }
@@ -1134,7 +1138,7 @@ static void cover_desktop_worker(void *, wait_result_t) {
     const uint64_t entered = __atomic_load_n(&desktop_enter_ms, __ATOMIC_ACQUIRE);
     const uint32_t outer_nat_mode = pong_mfb_outer_native_enabled();
     const bool outer_nat_active = (outer_nat_mode != 0u && pong_mfb_active_timing_id() == ZIZHAN_MFB_TIMING_OUTER);
-    const uint64_t off_grace_ms = (outer_nat_mode == 3u && outer_nat_active) ? 15000ull : 3000ull;
+    const uint64_t off_grace_ms = (outer_nat_mode == 3u && outer_nat_active) ? 35000ull : 3000ull;
     if (zizhan_display_power_state && zizhan_display_power_state() == 0 &&
         t_check >= entered && (t_check - entered) >= off_grace_ms) {
       if (was_active) {
@@ -1735,22 +1739,22 @@ static void outer_touch_worker(void *, wait_result_t) {
              d.kind == zizhan_outer_touch::Kind::PointerMotion ||
              d.kind == zizhan_outer_touch::Kind::PointerLeave) &&
             d.finger < zizhan_outer_touch::kMaxFingers) {
-          if (d.kind != zizhan_outer_touch::Kind::PointerLeave && !d.valid_contact) {
-            return;
-          }
-          uint32_t nx = 0u, ny = 0u;
-          if (!zizhan_outer_native_touch_norm(d.raw_x, d.raw_y, tracker.max_x, tracker.max_y, &nx, &ny)) {
-            return;
-          }
           const uint16_t bit = uint16_t(1u << d.finger);
           if (d.kind == zizhan_outer_touch::Kind::PointerLeave) {
             if (tracker.desktop_mask & bit) {
               tracker.down_mask = uint16_t(tracker.down_mask & ~bit);
               tracker.desktop_mask = uint16_t(tracker.desktop_mask & ~bit);
-              pong_touch_post(3u, d.finger, nx, ny);
+              pong_touch_post(3u, d.finger, tracker.last_x[d.finger], tracker.last_y[d.finger]);
               ++tracker.posted;
             }
           } else {
+            if (!d.valid_contact) {
+              return;
+            }
+            uint32_t nx = 0u, ny = 0u;
+            if (!zizhan_outer_native_touch_norm(d.raw_x, d.raw_y, tracker.max_x, tracker.max_y, &nx, &ny)) {
+              return;
+            }
             const uint8_t ptype = (tracker.desktop_mask & bit) ? 2u : 1u;
             tracker.down_mask = uint16_t(tracker.down_mask | bit);
             tracker.desktop_mask = uint16_t(tracker.desktop_mask | bit);

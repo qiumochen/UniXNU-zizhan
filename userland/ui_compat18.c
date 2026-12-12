@@ -5725,8 +5725,13 @@ static void zizhan_rebind_image_got(const struct mach_header *header, intptr_t s
 
 /* OBS-14 (bili-universal): route video rendering through Bilibili's native AVSampleBufferDisplayLayer
  * path (bypassing bili_gl_renderer OpenGLES glCompileShader failure on non-Apple GPU) and keep the
- * app upright on zizhan's wide 1080x958 inner display instead of forcing 90-degree sideways landscape. */
+ * app upright on zizhan's wide 1080x958 inner display instead of forcing 90-degree sideways landscape.
+ * Never call objc_copyClassList() inside a dyld constructor/add_image callback (unrealized Swift
+ * metadata in large apps triggers SIGSEGV); look up only the exact ObjC classes via objc_lookUpClass. */
+static IMP gOrigBiliForceSb = NULL;
+static IMP gOrigBiliSwitchRender = NULL;
 static IMP gOrigBiliIjkSetIntOpt = NULL;
+static IMP gOrigBiliFfplaySetIntOpt = NULL;
 static IMP gOrigBiliAppSuppOri = NULL;
 static IMP gOrigBiliSceneReqGeom = NULL;
 static IMP gOrigBiliAvasSetActive = NULL;
@@ -5735,7 +5740,22 @@ static atomic_bool gBiliCompatDone = false;
 static BOOL zizhan_bili_force_sample_buffer_yes(id self, SEL _cmd) {
     (void)self;
     (void)_cmd;
+    static atomic_uint yesLogs = 0;
+    if (atomic_fetch_add(&yesLogs, 1u) < 6u) {
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: %s -> YES\n", sel_getName(_cmd));
+    }
     return YES;
+}
+
+static BOOL zizhan_bili_switch_render_if_needed(id self, SEL _cmd, id item) {
+    BOOL ret = gOrigBiliSwitchRender
+                   ? ((BOOL(*)(id, SEL, id))gOrigBiliSwitchRender)(self, _cmd, item)
+                   : NO;
+    static atomic_uint swLogs = 0;
+    if (atomic_fetch_add(&swLogs, 1u) < 8u) {
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: switchRenderIfNeededForItem -> %d\n", ret ? 1 : 0);
+    }
+    return ret;
 }
 
 static bool zizhan_bili_on_wide_inner_screen(void) {
@@ -5754,7 +5774,7 @@ static bool zizhan_bili_on_wide_inner_screen(void) {
     return (b.size.width > 700.0 && b.size.height > 700.0);
 }
 
-static void zizhan_bili_ijk_set_int_opt(id self, SEL _cmd, long long val, id key) {
+static void zizhan_bili_ijk_set_int_opt_impl(IMP orig, id self, SEL _cmd, long long val, id key) {
     static atomic_uint optLogs = 0;
     char kbuf[96] = "";
     if (key && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
@@ -5766,25 +5786,42 @@ static void zizhan_bili_ijk_set_int_opt(id self, SEL _cmd, long long val, id key
         eff = 1;
     }
     if (atomic_fetch_add(&optLogs, 1u) < 12u && kbuf[0]) {
-        fprintf(stderr, "ZIZHAN_BILI_COMPAT: IJKFFOptions key=%s val=%lld->%lld\n", kbuf, val, eff);
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: IJKOpt key=%s val=%lld->%lld\n", kbuf, val, eff);
     }
-    if (gOrigBiliIjkSetIntOpt) {
-        ((void(*)(id, SEL, long long, id))gOrigBiliIjkSetIntOpt)(self, _cmd, eff, key);
+    if (orig) {
+        ((void(*)(id, SEL, long long, id))orig)(self, _cmd, eff, key);
         if (strcmp(kbuf, "videotoolbox") == 0 || strcmp(kbuf, "framedrop") == 0) {
-            ((void(*)(id, SEL, long long, id))gOrigBiliIjkSetIntOpt)(
+            ((void(*)(id, SEL, long long, id))orig)(
                 self, _cmd, 1LL, (id)CFSTR("vtb_enable_sample_buffer"));
         }
     }
+}
+
+static void zizhan_bili_ijk_set_int_opt(id self, SEL _cmd, long long val, id key) {
+    zizhan_bili_ijk_set_int_opt_impl(gOrigBiliIjkSetIntOpt, self, _cmd, val, key);
+}
+
+static void zizhan_bili_ffplay_set_int_opt(id self, SEL _cmd, long long val, id key) {
+    zizhan_bili_ijk_set_int_opt_impl(gOrigBiliFfplaySetIntOpt, self, _cmd, val, key);
 }
 
 static unsigned long zizhan_bili_app_supp_ori(id self, SEL _cmd, id window) {
     unsigned long orig = gOrigBiliAppSuppOri
                              ? ((unsigned long(*)(id, SEL, id))gOrigBiliAppSuppOri)(self, _cmd, window)
                              : 0x2UL;
+    unsigned long ret = orig;
     if (zizhan_bili_on_wide_inner_screen()) {
-        return 0x2UL; /* UIInterfaceOrientationMaskPortrait -> 1080x958 upright wide */
+        if ((orig & 0x2UL) != 0UL) {
+            ret = 0x2UL; /* UIInterfaceOrientationMaskPortrait -> 1080x958 upright wide */
+        } else {
+            ret = orig | 0x2UL; /* keep orig bits too so UIViewController intersection never throws */
+        }
     }
-    return orig;
+    static atomic_uint oriLogs = 0;
+    if (atomic_fetch_add(&oriLogs, 1u) < 4u) {
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: appSuppOri orig=0x%lx -> ret=0x%lx\n", orig, ret);
+    }
+    return ret;
 }
 
 static void zizhan_bili_scene_req_geom(id self, SEL _cmd, id prefs, id handler) {
@@ -5833,54 +5870,45 @@ static void zizhan_bili_compat_policy(void) {
     if (atomic_load(&gBiliCompatDone)) {
         return;
     }
-    static atomic_bool sbScanned = false;
     static int sbHooked = 0;
-    if (!atomic_exchange(&sbScanned, true)) {
-        SEL sForceSb = sel_registerName("forceUseSampleBufferForM1Mac");
-        unsigned int clsCount = 0;
-        Class *classes = objc_copyClassList(&clsCount);
-        if (classes) {
-            for (unsigned int i = 0; i < clsCount; ++i) {
-                Class c = classes[i];
-                Method im = class_getInstanceMethod(c, sForceSb);
-                if (im && method_abi(im, "Bc", 0, "")) {
-                    method_setImplementation(im, (IMP)zizhan_bili_force_sample_buffer_yes);
-                    sbHooked++;
-                    fprintf(stderr, "ZIZHAN_BILI_COMPAT: hooked -[%s forceUseSampleBufferForM1Mac] -> YES\n",
-                            class_getName(c));
-                }
-                Class mc = object_getClass((id)c);
-                Method cm = mc ? class_getInstanceMethod(mc, sForceSb) : NULL;
-                if (cm && method_abi(cm, "Bc", 0, "")) {
-                    method_setImplementation(cm, (IMP)zizhan_bili_force_sample_buffer_yes);
-                    sbHooked++;
-                    fprintf(stderr, "ZIZHAN_BILI_COMPAT: hooked +[%s forceUseSampleBufferForM1Mac] -> YES\n",
-                            class_getName(c));
-                }
-            }
-            free(classes);
+    Class ctrlCls = objc_lookUpClass("BFCPlayerControllerV2");
+    if (ctrlCls && !gOrigBiliForceSb) {
+        Method m = class_getInstanceMethod(ctrlCls, sel_registerName("forceUseSampleBufferForM1Mac"));
+        if (m && method_abi(m, "Bc", 0, "")) {
+            gOrigBiliForceSb = method_setImplementation(m, (IMP)zizhan_bili_force_sample_buffer_yes);
+            sbHooked++;
         }
-        Class udCls = objc_lookUpClass("NSUserDefaults");
-        Class dictCls = objc_lookUpClass("NSDictionary");
-        Class numCls = objc_lookUpClass("NSNumber");
-        if (udCls && dictCls && numCls) {
-            id ud = ((id(*)(Class, SEL))objc_msgSend)(udCls, sel_registerName("standardUserDefaults"));
-            id yesNum = ((id(*)(Class, SEL, BOOL))objc_msgSend)(numCls, sel_registerName("numberWithBool:"), YES);
-            if (ud && yesNum) {
-                id d = ((id(*)(Class, SEL, id, id))objc_msgSend)(
-                    dictCls, sel_registerName("dictionaryWithObject:forKey:"),
-                    yesNum, (id)CFSTR("player.force_use_sample_buffer_mac"));
-                if (d) {
-                    ((void(*)(id, SEL, id))objc_msgSend)(ud, sel_registerName("registerDefaults:"), d);
-                }
+        Method sw = class_getInstanceMethod(ctrlCls, sel_registerName("switchRenderIfNeededForItem:"));
+        if (sw && !gOrigBiliSwitchRender && method_abi(sw, "Bc", 1, "@")) {
+            gOrigBiliSwitchRender = method_setImplementation(sw, (IMP)zizhan_bili_switch_render_if_needed);
+        }
+        static const char *const kSbSupportClasses[] = {
+            "IJKMediaConfigParams",
+            "BBResolverMediaPlayerItem",
+            "BBMallResolverMediaPlayerItem",
+        };
+        SEL sEnSb = sel_registerName("enableSampleBufferSupport");
+        for (size_t i = 0; i < sizeof(kSbSupportClasses) / sizeof(kSbSupportClasses[0]); ++i) {
+            Class sc = objc_lookUpClass(kSbSupportClasses[i]);
+            Method sm = sc ? class_getInstanceMethod(sc, sEnSb) : NULL;
+            if (sm && method_abi(sm, "Bc", 0, "")) {
+                method_setImplementation(sm, (IMP)zizhan_bili_force_sample_buffer_yes);
+                sbHooked++;
             }
         }
     }
     Class optCls = objc_lookUpClass("IJKFFOptions");
     if (optCls && !gOrigBiliIjkSetIntOpt) {
         Method m = class_getInstanceMethod(optCls, sel_registerName("setPlayerOptionIntValue:forKey:"));
-        if (m) {
+        if (m && method_abi(m, "v", 2, "q@")) {
             gOrigBiliIjkSetIntOpt = method_setImplementation(m, (IMP)zizhan_bili_ijk_set_int_opt);
+        }
+    }
+    Class ffCls = objc_lookUpClass("IJKFFMoviePlayerControllerFFPlay");
+    if (ffCls && !gOrigBiliFfplaySetIntOpt) {
+        Method m = class_getInstanceMethod(ffCls, sel_registerName("setPlayerOptionIntValue:forKey:"));
+        if (m && method_abi(m, "v", 2, "q@")) {
+            gOrigBiliFfplaySetIntOpt = method_setImplementation(m, (IMP)zizhan_bili_ffplay_set_int_opt);
         }
     }
     Class appCls = objc_lookUpClass("UIApplication");
@@ -5904,10 +5932,12 @@ static void zizhan_bili_compat_policy(void) {
             gOrigBiliAvasSetActive = method_setImplementation(m, (IMP)zizhan_bili_avas_set_active);
         }
     }
-    if (gOrigBiliAppSuppOri && gOrigBiliAvasSetActive && gOrigBiliIjkSetIntOpt) {
+    if (gOrigBiliForceSb && gOrigBiliAppSuppOri && gOrigBiliAvasSetActive && gOrigBiliIjkSetIntOpt) {
         atomic_store(&gBiliCompatDone, true);
-        fprintf(stderr, "ZIZHAN_BILI_COMPAT: installed forceSb=%d ijkOpt=1 ori=%d avas=1\n",
-                sbHooked, (gOrigBiliAppSuppOri ? 1 : 0) + (gOrigBiliSceneReqGeom ? 1 : 0));
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: installed forceSb=%d ijkOpt=%d ori=%d avas=1\n",
+                sbHooked,
+                (gOrigBiliIjkSetIntOpt ? 1 : 0) + (gOrigBiliFfplaySetIntOpt ? 1 : 0),
+                (gOrigBiliAppSuppOri ? 1 : 0) + (gOrigBiliSceneReqGeom ? 1 : 0));
     }
 }
 

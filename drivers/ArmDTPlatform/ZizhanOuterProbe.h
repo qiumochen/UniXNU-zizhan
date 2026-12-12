@@ -1155,8 +1155,8 @@ static void cover_desktop_worker(void *, wait_result_t) {
     }
     const uint64_t now = mono_ms();
     const bool full_mode = (cur_view == 3u);
-    if (outer_nat_active &&
-        (outer_nat_mode == 3u || __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE) > 0u)) {
+    if (outer_nat_mode == 3u ||
+        (outer_nat_active && __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE) > 0u)) {
       if (!was_active) {
         was_active = true;
         rendered_view = cur_view;

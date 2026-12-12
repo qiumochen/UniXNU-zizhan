@@ -410,7 +410,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  
  			memcpy((uint8_t *) args->structureOutput + 4, ids, sizeof(ids));
  		}
-@@ -1770,6 +1975,111 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+@@ -1770,6 +1975,113 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
  	}
  }
  
@@ -468,7 +468,9 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +			changed = true;
 +		}
 +		IOLockUnlock(fb->fLock);
-+		OSSafeReleaseNULL(oldDef);
++		if (oldDef != NULL) {
++			MiniIOSurfaceDrop(oldDef);
++		}
 +		if (!changed) {
 +			return 0;
 +		}
@@ -522,7 +524,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  void
  MiniIOMobileFramebufferStart(IOService * provider)
  {
-@@ -1782,11 +2092,13 @@ MiniIOMobileFramebufferStart(IOService * provider)
+@@ -1782,11 +2094,13 @@ MiniIOMobileFramebufferStart(IOService * provider)
  	if (!fb->start(provider)) {
  		fb->detach(provider);
  	}

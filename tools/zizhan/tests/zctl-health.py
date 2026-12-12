@@ -999,6 +999,39 @@ class TestZctlHealth(unittest.TestCase):
                 zctl._parse_physical_en_prefixes = orig_pfx
                 zctl.subprocess.check_output = orig_co
 
+    def test_du754_verify_wave_exposes_defaulton_profile_audit(self) -> None:
+        zctl = _load_zctl()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "wave-defaulton"
+            wd.mkdir(parents=True)
+            (wd / "klog.txt").write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "ZIZHAN_DAILY: profile=1",
+                        "ArmCpu: platform sleep hook installed (wake_after=0s)",
+                        "PongBattery: in 4756mV 1450mA",
+                        "ZIZHAN_SLPI: RUNNING",
+                        "Zizhan sensors HID: gyro opened compass opened (legacy)",
+                        "ZIZHAN_BT_PROBE: RUNNING mode=4",
+                        "ZIZHAN_AUDIO_SERVICE: published capture=131072",
+                        "ZIZHAN_AUDIO_PRM: RUNNING bounded90s no-codec-output=1",
+                        "ZIZHAN_AUDIO_DAEMON: READY inflight=3 bound_s=0 amp=1 capture=1 audio_output=0",
+                        "ZIZHAN_CAM_STREAM: registered raw10=1",
+                        "PONG VRR: enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)",
+                        "VPU-05 PASS",
+                        "U-04 9983 MiB",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = zctl.verify_wave_dir(wd)
+            self.assertEqual(rep["verdict"], "PASS")
+            audit = rep["defaulton_profile_audit"]
+            self.assertEqual(audit["default_on_count"], audit["default_on_total"])
+            self.assertTrue(audit["default_off_all_clean"])
+
 
 if __name__ == "__main__":
     unittest.main()

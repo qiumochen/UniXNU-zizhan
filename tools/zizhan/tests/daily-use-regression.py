@@ -364,7 +364,7 @@ class DailyUseRegressionTests(unittest.TestCase):
             simg.write_bytes(b"img")
             (stage / "kernel.macho.adt").write_bytes(b"\x00" * 640000)
 
-            # Missing zizhan_debugd=1 and zizhan_sleep=1 must be rejected in soak60/waves modes
+            # Missing zizhan_debugd=1 must be rejected in soak60/waves modes
             (stage / "unixnu.toml").write_text('args = "serial=3"\n', encoding="utf-8")
             (root / "phase33-v23-silent.chosen-bootargs.txt").write_text(
                 "zizhan_pulse_dry=1 zizhan_haptics_dry=1\n", encoding="utf-8"
@@ -372,7 +372,6 @@ class DailyUseRegressionTests(unittest.TestCase):
             ok_bad, msg_bad = mod.check_soak_image_bootargs(simg)
             self.assertFalse(ok_bad)
             self.assertIn("zizhan_debugd=1", msg_bad)
-            self.assertIn("zizhan_sleep=1", msg_bad)
 
             cli_bad = subprocess.run(
                 [sys.executable, str(SCRIPT), "--mode", "soak60", "--image", str(simg), "--dry-run"],
@@ -381,18 +380,28 @@ class DailyUseRegressionTests(unittest.TestCase):
             self.assertEqual(cli_bad.returncode, 2)
             self.assertIn("zizhan_debugd=1", cli_bad.stderr)
 
-            # Full canonical silent flags (including NUL-terminated chosen-bootargs.txt) without dbg-token in ADT must fail (DU-646)
+            # Disabling default-ON sleep via zizhan_sleep=0 or zizhan_daily=0 must also be rejected (DU-755)
+            (root / "phase33-v23-silent.chosen-bootargs.txt").write_text(
+                "zizhan_debugd=1 zizhan_sleep=0 zizhan_pulse_dry=1 zizhan_haptics_dry=1\n",
+                encoding="utf-8",
+            )
+            ok_nosleep, msg_nosleep = mod.check_soak_image_bootargs(simg)
+            self.assertFalse(ok_nosleep)
+            self.assertIn("zizhan_sleep=0", msg_nosleep)
+
+            # Default-ON canonical silent flags (zero redundant zizhan_sleep=1, NUL-terminated) without dbg-token must fail (DU-646/DU-755)
             (root / "phase33-v23-silent.chosen-bootargs.txt").write_bytes(
-                b"zizhan_debugd=1 zizhan_sleep=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1\x00"
+                b"zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1\x00"
             )
             ok_notok, msg_notok = mod.check_soak_image_bootargs(simg, require_metadata=True)
             self.assertFalse(ok_notok)
             self.assertIn("zizhan-dbg-token", msg_notok)
 
-            # With embedded zizhan-dbg-token in full ADT, passes soak60 and waves
+            # With embedded zizhan-dbg-token in full ADT, passes soak60 and waves (and catalog includes wave-defaulton-main-v25)
             (stage / "kernel.macho.adt").write_bytes(b"\x00" * 640000 + b"zizhan-dbg-token\x00")
             ok_good, msg_good = mod.check_soak_image_bootargs(simg, require_metadata=True)
             self.assertTrue(ok_good, msg_good)
+            self.assertTrue(any(w["id"] == "wave-defaulton-main-v25" for w in mod.WAVE_CATALOG))
             cli_ok = subprocess.run(
                 [sys.executable, str(SCRIPT), "--mode", "soak60", "--image", str(simg), "--dry-run", "--json"],
                 capture_output=True, text=True, check=True,

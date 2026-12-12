@@ -894,6 +894,7 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
     }
     anomalies = klog_doc.get("gpu_surface_anomalies") if isinstance(klog_doc, dict) else {}
     camera_imx766 = klog_doc.get("camera_imx766") if isinstance(klog_doc, dict) else {}
+    defaulton_profile_audit = klog_doc.get("defaulton_profile_audit") if isinstance(klog_doc, dict) else {}
     sleep_obj = klog_doc.get("sleep") if isinstance(klog_doc, dict) else {}
     sleep_health = {
         "wake_count": int(sleep_obj.get("wake_count") or 0) if isinstance(sleep_obj, dict) else 0,
@@ -958,6 +959,7 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
         "gpu_bo_pool": gpu_bo_pool,
         "vrr_health": vrr_health,
         "sensors40_health": sensors40_health,
+        "defaulton_profile_audit": defaulton_profile_audit or {},
         "camera_imx766": camera_imx766 or {},
         "sleep_health": sleep_health,
         "probes": probes,

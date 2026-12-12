@@ -208,6 +208,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": True,
     },
     {
+        "id": "wave-defaulton-main-v25",
+        "title": "gpu-v25 (main-defaulton-v25-silent, zero extra feature boot-args) Default-ON Profile Live Smoke (DU-739/DU-740)",
+        "items": ["DU-739", "DU-740", "DU-741"],
+        "estimated_min": 8,
+        "needs_special_image": False,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],
@@ -221,14 +228,18 @@ MIN_FULL_ADT_BYTES = 600_000
 
 SOAK_REQUIRED_BOOTARG_TOKENS = (
     "zizhan_debugd=1",
-    "zizhan_sleep=1",
     "zizhan_pulse_dry=1",
     "zizhan_haptics_dry=1",
 )
 
+SOAK_FORBIDDEN_BOOTARG_TOKENS = (
+    "zizhan_sleep=0",
+    "zizhan_daily=0",
+)
+
 
 def check_soak_image_bootargs(image_path: Path, *, require_metadata: bool = False) -> tuple[bool, str]:
-    """Verify packaged soak/wave silent images include debugd, sleep, and dry-silence flags (DU-635)."""
+    """Verify packaged soak/wave silent images include debugd and dry-silence flags, and never disable default-ON sleep (DU-635/DU-755)."""
     import re as _re
 
     out_dir = image_path.parent if image_path.is_file() else image_path
@@ -254,6 +265,12 @@ def check_soak_image_bootargs(image_path: Path, *, require_metadata: bool = Fals
         return (
             False,
             f"refused soak/wave image missing required canonical boot-arg(s) {', '.join(missing)} in {out_dir.name}",
+        )
+    forbidden = [tok for tok in SOAK_FORBIDDEN_BOOTARG_TOKENS if tok in tokens]
+    if forbidden:
+        return (
+            False,
+            f"refused soak/wave image disabling default-ON daily sleep via {', '.join(forbidden)} in {out_dir.name}",
         )
     adt_file = out_dir / "stage/EFI/UniXNU/kernel.macho.adt"
     if adt_file.is_file() and b"zizhan-dbg-token" not in adt_file.read_bytes():

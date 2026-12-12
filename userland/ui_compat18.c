@@ -5733,6 +5733,8 @@ static IMP gOrigBiliSwitchRender = NULL;
 static IMP gOrigBiliIjkSetIntOpt = NULL;
 static IMP gOrigBiliFfplaySetIntOpt = NULL;
 static IMP gOrigBiliAppSuppOri = NULL;
+static IMP gOrigBiliDelSuppOri = NULL;
+static IMP gOrigBiliVcSuppOri = NULL;
 static IMP gOrigBiliSceneReqGeom = NULL;
 static IMP gOrigBiliAvasSetActive = NULL;
 static atomic_bool gBiliCompatDone = false;
@@ -5811,15 +5813,41 @@ static unsigned long zizhan_bili_app_supp_ori(id self, SEL _cmd, id window) {
                              : 0x2UL;
     unsigned long ret = orig;
     if (zizhan_bili_on_wide_inner_screen()) {
-        if ((orig & 0x2UL) != 0UL) {
-            ret = 0x2UL; /* UIInterfaceOrientationMaskPortrait -> 1080x958 upright wide */
-        } else {
-            ret = orig | 0x2UL; /* keep orig bits too so UIViewController intersection never throws */
-        }
+        ret = 0x2UL; /* UIInterfaceOrientationMaskPortrait -> 1080x958 upright wide */
     }
     static atomic_uint oriLogs = 0;
     if (atomic_fetch_add(&oriLogs, 1u) < 4u) {
         fprintf(stderr, "ZIZHAN_BILI_COMPAT: appSuppOri orig=0x%lx -> ret=0x%lx\n", orig, ret);
+    }
+    return ret;
+}
+
+static unsigned long zizhan_bili_del_supp_ori(id self, SEL _cmd, id app, id window) {
+    unsigned long orig = gOrigBiliDelSuppOri
+                             ? ((unsigned long(*)(id, SEL, id, id))gOrigBiliDelSuppOri)(self, _cmd, app, window)
+                             : 0x2UL;
+    unsigned long ret = orig;
+    if (zizhan_bili_on_wide_inner_screen()) {
+        ret = 0x2UL; /* UIInterfaceOrientationMaskPortrait -> 1080x958 upright wide */
+    }
+    static atomic_uint delOriLogs = 0;
+    if (atomic_fetch_add(&delOriLogs, 1u) < 8u) {
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: delSuppOri orig=0x%lx -> ret=0x%lx\n", orig, ret);
+    }
+    return ret;
+}
+
+static unsigned long zizhan_bili_vc_supp_ori(id self, SEL _cmd) {
+    unsigned long orig = gOrigBiliVcSuppOri
+                             ? ((unsigned long(*)(id, SEL))gOrigBiliVcSuppOri)(self, _cmd)
+                             : 0x2UL;
+    unsigned long ret = orig;
+    if (zizhan_bili_on_wide_inner_screen() && orig != 0UL && (orig & 0x2UL) == 0UL) {
+        ret = orig | 0x2UL; /* ensure non-empty intersection with Portrait 0x2 */
+        static atomic_uint vcOriLogs = 0;
+        if (atomic_fetch_add(&vcOriLogs, 1u) < 6u) {
+            fprintf(stderr, "ZIZHAN_BILI_COMPAT: vcSuppOri orig=0x%lx -> ret=0x%lx\n", orig, ret);
+        }
     }
     return ret;
 }
@@ -5918,6 +5946,20 @@ static void zizhan_bili_compat_policy(void) {
             gOrigBiliAppSuppOri = method_setImplementation(m, (IMP)zizhan_bili_app_supp_ori);
         }
     }
+    Class delCls = objc_lookUpClass("BFCApplicationDelegate");
+    if (delCls && !gOrigBiliDelSuppOri) {
+        Method m = class_getInstanceMethod(delCls, sel_registerName("application:supportedInterfaceOrientationsForWindow:"));
+        if (m && method_abi(m, "Q", 2, "@@")) {
+            gOrigBiliDelSuppOri = method_setImplementation(m, (IMP)zizhan_bili_del_supp_ori);
+        }
+    }
+    Class vcCls = objc_lookUpClass("UIViewController");
+    if (vcCls && !gOrigBiliVcSuppOri) {
+        Method m = class_getInstanceMethod(vcCls, sel_registerName("_supportedInterfaceOrientations"));
+        if (m && method_abi(m, "Q", 0, "")) {
+            gOrigBiliVcSuppOri = method_setImplementation(m, (IMP)zizhan_bili_vc_supp_ori);
+        }
+    }
     Class wsCls = objc_lookUpClass("UIWindowScene");
     if (wsCls && !gOrigBiliSceneReqGeom) {
         Method m = class_getInstanceMethod(wsCls, sel_registerName("requestGeometryUpdateWithPreferences:errorHandler:"));
@@ -5932,12 +5974,14 @@ static void zizhan_bili_compat_policy(void) {
             gOrigBiliAvasSetActive = method_setImplementation(m, (IMP)zizhan_bili_avas_set_active);
         }
     }
-    if (gOrigBiliForceSb && gOrigBiliAppSuppOri && gOrigBiliAvasSetActive && gOrigBiliIjkSetIntOpt) {
+    if (gOrigBiliForceSb && gOrigBiliAppSuppOri && gOrigBiliDelSuppOri && gOrigBiliAvasSetActive && gOrigBiliIjkSetIntOpt) {
         atomic_store(&gBiliCompatDone, true);
-        fprintf(stderr, "ZIZHAN_BILI_COMPAT: installed forceSb=%d ijkOpt=%d ori=%d avas=1\n",
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: installed forceSb=%d ijkOpt=%d ori=%d delOri=%d vcOri=%d avas=1\n",
                 sbHooked,
                 (gOrigBiliIjkSetIntOpt ? 1 : 0) + (gOrigBiliFfplaySetIntOpt ? 1 : 0),
-                (gOrigBiliAppSuppOri ? 1 : 0) + (gOrigBiliSceneReqGeom ? 1 : 0));
+                (gOrigBiliAppSuppOri ? 1 : 0) + (gOrigBiliSceneReqGeom ? 1 : 0),
+                gOrigBiliDelSuppOri ? 1 : 0,
+                gOrigBiliVcSuppOri ? 1 : 0);
     }
 }
 

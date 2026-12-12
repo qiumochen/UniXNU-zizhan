@@ -1206,16 +1206,24 @@ def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
 
 
 def _extract_camera_imx766(console_text: str) -> dict[str, Any]:
-    """Extract IMX766 CSID_0 RDI0 / IFE_0 WM24 diagnostics and OV13B10 fallback telemetry (DU-592)."""
+    """Extract IMX766 CSID_0 RDI0 / IFE_0 WM24 diagnostics (incl. Carbon R4 IFE0_DIAG3) and OV13B10 fallback telemetry."""
     diag_lines = re.findall(r"ZIZHAN_CAM_STREAM:\s+IMX766\s+DIAG[^\r\n]*", console_text)
-    ife_lines = re.findall(r"ZIZHAN_CAM_STREAM:\s+IMX766\s+IFE0_DIAG2?[^\r\n]*", console_text)
+    ife_lines = re.findall(r"ZIZHAN_CAM_STREAM:\s+IMX766\s+IFE0_DIAG[23]?[^\r\n]*", console_text)
+    diag3_lines = re.findall(r"ZIZHAN_CAM_STREAM:\s+IMX766\s+IFE0_DIAG3[^\r\n]*", console_text)
     rup_done_seen = False
+    err_pix_count_seen = False
     for ln in diag_lines:
         m = re.search(r"\brdi0=0x([0-9a-fA-F]+)\b", ln)
-        if m and (int(m.group(1), 16) & 0x800000):
-            rup_done_seen = True
+        if m:
+            rv = int(m.group(1), 16)
+            if rv & 0x800000:
+                rup_done_seen = True
+            if rv & 0x2000:
+                err_pix_count_seen = True
     fifo_pop_seen = False
     cur_addr_nonzero = False
+    buf_done_seen = False
+    dram_words_nonzero = False
     for ln in ife_lines:
         mf = re.search(r"\bfifo=0x([0-9a-fA-F]+)\b", ln)
         if mf and int(mf.group(1), 16) in (0, 1):
@@ -1223,16 +1231,49 @@ def _extract_camera_imx766(console_text: str) -> dict[str, Any]:
         mc = re.search(r"\bcur_addr=0x([0-9a-fA-F]+)", ln)
         if mc and int(mc.group(1), 16) != 0:
             cur_addr_nonzero = True
+        mbd = re.search(r"\b(?:bd|buf_done)=0x([0-9a-fA-F]+)\b", ln)
+        if mbd and int(mbd.group(1), 16) != 0:
+            buf_done_seen = True
+        ms0 = re.search(r"\bs0=([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)\b", ln)
+        if ms0 and any(int(g, 16) != 0 for g in ms0.groups()):
+            dram_words_nonzero = True
     locked_ife0 = bool(re.search(r"IMX766 C-PHY LOCKED[^\r\n]*\bife0=1\b", console_text))
+    if locked_ife0:
+        buf_done_seen = True
     fallback_count = len(re.findall(r"IMX766 CSIPHY0[^\r\n]*fallback to OV13B10", console_text))
     return {
         "imx766_diag_count": len(diag_lines),
         "imx766_ife0_diag_count": len(ife_lines),
+        "imx766_diag3_count": len(diag3_lines),
         "imx766_rup_done_seen": rup_done_seen,
+        "imx766_err_pix_count_seen": err_pix_count_seen,
         "imx766_fifo_pop_seen": fifo_pop_seen,
         "imx766_cur_addr_nonzero": cur_addr_nonzero,
+        "imx766_buf_done_seen": buf_done_seen,
+        "imx766_dram_words_nonzero": dram_words_nonzero,
         "imx766_locked_ife0": locked_ife0,
         "ov13b10_fallback_count": fallback_count,
+    }
+
+
+def _extract_outer_native(console_text: str) -> dict[str, Any]:
+    """Extract O-1/O-3 native 1080x2520 outer display & 1:1 outer touch telemetry."""
+    reg_m = re.search(r"ZIZHAN_OUTER_NATIVE:\s+REGISTERED[^\r\n]*zizhan_outer_native=(\d+)", console_text)
+    mode_registered = int(reg_m.group(1)) if reg_m else 0
+    timing_pub = len(re.findall(r"O-3 single TimingElement published", console_text))
+    soft_reload = len(re.findall(r"O-3 soft-reload backboardd", console_text))
+    frame_nums = [int(x) for x in re.findall(r"ZIZHAN_OUTER_NATIVE:\s+frame\s+#(\d+)", console_text)]
+    touch_down_hits = re.findall(r"ZIZHAN_OUTER_TOUCH_LIVE:\s+DOWN\s+events=(\d+)\s+posted=(\d+)", console_text)
+    touch_events = sum(int(e) for e, _ in touch_down_hits)
+    touch_posted = sum(int(p) for _, p in touch_down_hits)
+    return {
+        "mode_registered": mode_registered,
+        "o3_timing_published_count": timing_pub,
+        "o3_soft_reload_count": soft_reload,
+        "native_frame_max": max(frame_nums) if frame_nums else 0,
+        "native_frame_log_lines": len(frame_nums),
+        "outer_touch_down_events": touch_events,
+        "outer_touch_down_posted": touch_posted,
     }
 
 
@@ -1383,6 +1424,7 @@ def analyze_klog(
         "vpu": vpu,
         "slpi_vrr": _extract_slpi_vrr(cur_console),
         "camera_imx766": _extract_camera_imx766(cur_console),
+        "outer_native": _extract_outer_native(cur_console),
         "gpu_surface_anomalies": gpu_anomalies,
         "compat_guards": _extract_compat_guards(cur_console),
         "cloud_daemons": _extract_cloud_daemons(cur_console),
@@ -1420,6 +1462,7 @@ def _extract_defaulton_profile_audit(console_text: str) -> dict[str, Any]:
         "no_typed_compass_2": not bool(re.search(r"zizhan_hid_gyro_mag=2\b|compass_type=2\b", console_text)),
         "no_vrr_default_on": not bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text)),
         "no_als_autobright_spam": not bool(re.search(r"ZIZHAN_SLPI:\s+als-autobright\b", console_text)),
+        "no_outer_native_default_on": not bool(re.search(r"ZIZHAN_OUTER_NATIVE:\s+REGISTERED\b", console_text)),
     }
     return {
         "default_on": default_on,

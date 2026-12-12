@@ -948,6 +948,47 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(bp["metal_oom_count"], 0)
             self.assertEqual(bp["dhcp_sleep_defer_count"], 1)
 
+    def test_phase51_outer_native_o3_and_ife0_diag3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "p51.txt"
+            j = Path(td) / "p51.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "ZIZHAN_OUTER_NATIVE: REGISTERED 1:1 1080x2520 present hook (opt-in zizhan_outer_native=3)",
+                        "MiniIOMobileFramebuffer: O-3 single TimingElement published (1080x2520 ID=1)",
+                        "MiniIOMobileFramebuffer: O-3 soft-reload backboardd signaled (target=1080x2520)",
+                        "ZIZHAN_OUTER_NATIVE: frame #1 1080x2520 stride=4352 rows=2520 dst=0xb8fc9900",
+                        "ZIZHAN_OUTER_NATIVE: frame #326 1080x2520 stride=4352 rows=2520 dst=0xb8fc9900",
+                        "ZIZHAN_OUTER_TOUCH_LIVE: DOWN events=14 posted=14 hud_taps=0 toggles=0 zooms=0 swipes=0/0 blocks=0 bar=0 vol=0 home=0 restored=1 irq_end=1",
+                        "ZIZHAN_CAM_STREAM: IMX766 DIAG rdi0=0x811f90 top=0x100",
+                        "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG3 rup_clr=0x0 cfg1=0x0 fmc0=0x0 hc=0x0 vc=0x0 dbg0=0x0 iso=0x0 fsr=0x0 gfsr=0x0 far=0x0 s0=12345678/00000000/00000000",
+                        "ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=1 mode=0 bd=0x4000",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            on = doc["outer_native"]
+            self.assertEqual(on["mode_registered"], 3)
+            self.assertEqual(on["o3_timing_published_count"], 1)
+            self.assertEqual(on["o3_soft_reload_count"], 1)
+            self.assertEqual(on["native_frame_max"], 326)
+            self.assertEqual(on["outer_touch_down_events"], 14)
+            self.assertEqual(on["outer_touch_down_posted"], 14)
+            cam = doc["camera_imx766"]
+            self.assertEqual(cam["imx766_diag3_count"], 1)
+            self.assertTrue(cam["imx766_rup_done_seen"])
+            self.assertFalse(cam["imx766_err_pix_count_seen"])
+            self.assertTrue(cam["imx766_buf_done_seen"])
+            self.assertTrue(cam["imx766_dram_words_nonzero"])
+            self.assertTrue(cam["imx766_locked_ife0"])
+            self.assertFalse(doc["defaulton_profile_audit"]["default_off_clean"]["no_outer_native_default_on"])
+
 
 if __name__ == "__main__":
     unittest.main()

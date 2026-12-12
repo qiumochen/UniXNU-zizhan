@@ -849,6 +849,21 @@ static void test_du611_macho_cmdsize_wrap_rejected(void) {
                NULL, 0u, NULL, 0u, &out_len) == ZIZHAN_IPA_ERR_TRUNCATED);
 }
 
+static void test_du798_large_ipa_free_space_preflight(void) {
+    uint64_t req = 0u;
+    const uint64_t mib = 1024ull * 1024ull;
+    /* 450 MiB IPA requires 2.5*450 + 128 = 1253 MiB */
+    assert(zizhan_ipa_check_free_space(1252ull * mib, 450ull * mib, &req) == 0);
+    assert(req == 1253ull * mib);
+    assert(zizhan_ipa_check_free_space(1253ull * mib, 450ull * mib, &req) == 1);
+    /* Zero-byte archive still requires 128 MiB headroom */
+    assert(zizhan_ipa_check_free_space(64ull * mib, 0u, &req) == 0);
+    assert(req == 128ull * mib);
+    /* Overflow guard on absurd uint64 archive size */
+    assert(zizhan_ipa_check_free_space(UINT64_MAX - 1u, UINT64_MAX / 2u, &req) == 0);
+    assert(req == UINT64_MAX);
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -867,6 +882,7 @@ int main(void) {
     test_du315_three_slice_universal_fat_and_unaligned_fuzz();
     test_du512_zip_eocd_and_traversal_fuzz();
     test_du611_macho_cmdsize_wrap_rejected();
+    test_du798_large_ipa_free_space_preflight();
     puts("PASS ipa-install18");
     return 0;
 }

@@ -1297,6 +1297,32 @@ static inline int zizhan_ipa_part_is_stale(
     return 0;
 }
 
+/* DU-798: Pre-extract free-space preflight for large IPAs (>400 MB): requires 2.5x archive size
+ * plus 128 MiB APFS metadata/staging headroom, with overflow-safe uint64 arithmetic.
+ * Returns 1 if sufficient space is available, 0 if installation must be refused cleanly. */
+static inline int zizhan_ipa_check_free_space(uint64_t avail_bytes,
+                                              uint64_t ipa_bytes,
+                                              uint64_t *required_out) {
+    const uint64_t kHeadroom = 128ull * 1024ull * 1024ull;
+    if (ipa_bytes == 0u) {
+        if (required_out) {
+            *required_out = kHeadroom;
+        }
+        return (avail_bytes >= kHeadroom) ? 1 : 0;
+    }
+    if (ipa_bytes > (UINT64_MAX - kHeadroom) / 3u) {
+        if (required_out) {
+            *required_out = UINT64_MAX;
+        }
+        return 0;
+    }
+    const uint64_t required = (ipa_bytes * 2u) + (ipa_bytes / 2u) + kHeadroom;
+    if (required_out) {
+        *required_out = required;
+    }
+    return (avail_bytes >= required) ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

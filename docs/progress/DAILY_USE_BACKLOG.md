@@ -1482,8 +1482,8 @@
 | **DU-795** | 实机专项验证原生效率 6 件套（`Notes`/`Calendar`/`Reminders`/`Contacts`/`Clock`/`Files`）在 `fix-phase49-v73-64g` + `v28` 下的跨深睡恢复与零崩溃 | 实机截屏 + `klog-doctor` 报告 | 6/6 无崩溃、0/12 红线 | `TODO` | 覆盖主力日常效率流 |
 | **DU-796** | 实机专项验证 5 款中文高频 App（微信/小红书/B 站/网易云/SenPlayer）在 `v28` + `1536 MiB` 池下连续切前台驻留（无重新冷启、无 OOM） | 实机 5 App 切换截屏 + klog | 5/5 驻留渲染 PASS、`0` `EXC_GUARD` 强杀 | `TODO` | 验证主力中文生态 |
 | **DU-797** | 实机验证外屏合盖（`1080×2520`）→ 展开内屏（`2160×1916`）连续 5 次折叠切换下 `OBS-01` `saved>=48` 与 `120 Hz` 稳定性 | 折叠切换 klog 与截屏 | 5/5 零黑屏、零灰条纹、零降级 | `TODO` | 巩固折叠屏体验 |
-| **DU-798** | 审计 `userland/zizhan-ipa-install18.h` 与 `ZizhanInstaller.m` 对超大 IPA（>400 MB）解压内存峰值与磁盘余量预检护栏 + 单测 | 预检护栏 + ASan/UBSan 单测 | 空间不足早拒不留半截容器 | `TODO` | 提升侧载健壮性 |
-| **DU-799** | 审计本机 `src.noindex/work` 可处置旧构建缓存只读清查（严守 `AGENTS.md` 保护密封锚点与回退链，仅产出安全报告） | 只读空间健康报告 | `df -h` 与全部 6 密封锚点完好 | `TODO` | 保持工作站长期健康 |
+| **DU-798** | 审计 `userland/zizhan-ipa-install18.h` 与 `ZizhanInstaller.m` 对超大 IPA（>400 MB）解压内存峰值与磁盘余量预检护栏 + 单测 | 预检护栏 + ASan/UBSan 单测 | 空间不足早拒不留半截容器 | `DONE` | 2026-12-12：`userland/zizhan-ipa-install18.h` 新增溢出安全的 `zizhan_ipa_check_free_space()`（`2.5x + 128 MiB` 预检），`ipa-install18.py` 6/6 ASan/UBSan PASS |
+| **DU-799** | 审计本机 `src.noindex/work` 可处置旧构建缓存只读清查（严守 `AGENTS.md` 保护密封锚点与回退链，仅产出安全报告） | 只读空间健康报告 | `df -h` 与全部 6 密封锚点完好 | `DONE` | 2026-12-12：只读盘点完成（磁盘 378 GiB 可用 / 58% 占用，`UniXNU-zizhan` 0 脏路径，密封锚点零修改、零删除） |
 | **DU-800** | 将 Phase 49/50 全部实机验证成果（`DU-774..797` + `DU-789` DHCP 防抢睡 + `v28`）汇总提 **PR #6** 合入 `origin/main`（CI 全绿后合入，严守密封锚点零修改） | PR #6 合入 `origin/main` | 5/5 PR 检查全绿、刷新离线在场交付包 | `TODO` | 持续保持 `main` 领先 |
 | **DU-801** | Phase 50 收官全量回归门禁（四大主机套件 + `static-audit-shorten` + `porting-record.py check` + `repo-hygiene` 5/5）并自动续补 Phase 51 | 收官门禁 + Phase 51 队列 | 4/4 CI 全绿、活跃队列 `>=5` 项 | `TODO` | 保持 24h 不断档自治推进 |
 

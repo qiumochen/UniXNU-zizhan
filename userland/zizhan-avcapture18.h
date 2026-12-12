@@ -1088,14 +1088,15 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
     return true;
 }
 
-/* Center 1.6x optical-equivalent crop (600x450 -> 960x720) when 1x main mode uses ultra-wide OV13B10 fallback,
- * so 1x (~78 deg standard FOV), 0.6x (123 deg ultra-wide FOV), and Front (IMX596) show 3 distinct views! */
+/* OBS-11: Center 1.25x mild crop (768x576 -> 960x720) with mild edge sharpening when 1x main mode
+ * falls back to ultra-wide OV13B10 (1364x768). Preserves 64% more sensor pixels than the previous
+ * 1.6x (600x450) bilinear stretch so small text remains substantially clearer while keeping 1x vs 0.6x distinct. */
 static CGImageRef zcam_make_cgimage_for_frame(const ZizhanCamFrameHeader *hdr, const uint8_t *bgra) {
     if (hdr && hdr->sensor_pos == 1u &&
         (hdr->flags & ZIZHAN_CAM_FLAG_FALLBACK) &&
         !(hdr->flags & ZIZHAN_CAM_FLAG_QR_STAMP) &&
         hdr->width == 960u && hdr->height == 720u && hdr->stride >= 960u * 4u) {
-        const uint16_t cw = 600u, ch = 450u;
+        const uint16_t cw = 768u, ch = 576u;
         const uint16_t x0 = (hdr->width - cw) / 2u;
         const uint16_t y0 = (hdr->height - ch) / 2u;
         const uint32_t outStride = 960u * 4u;
@@ -1124,6 +1125,44 @@ static CGImageRef zcam_make_cgimage_for_frame(const ZizhanCamFrameHeader *hdr, c
                     dst[dx * 4u + 2u] = (uint8_t)((p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11 + 32768u) >> 16);
                     dst[dx * 4u + 3u] = 255u;
                 }
+            }
+            /* Mild 1-pass horizontal+vertical luminance unsharp boost (+37.5%) on interior pixels
+             * with coring threshold (|detail| >= 4) so text edges crisp up without amplifying flat noise. */
+            uint8_t *sharp = (uint8_t *)malloc((size_t)outStride * 720u);
+            if (sharp) {
+                memcpy(sharp, scaled, (size_t)outStride * 720u);
+                for (uint32_t dy = 1; dy < 719u; ++dy) {
+                    const uint8_t *ru = scaled + (size_t)(dy - 1u) * outStride;
+                    const uint8_t *rc = scaled + (size_t)dy * outStride;
+                    const uint8_t *rd = scaled + (size_t)(dy + 1u) * outStride;
+                    uint8_t *ro = sharp + (size_t)dy * outStride;
+                    for (uint32_t dx = 1; dx < 959u; ++dx) {
+                        const uint32_t o = dx * 4u;
+                        const int yc = ((int)rc[o + 2u] * 77 + (int)rc[o + 1u] * 150 + (int)rc[o + 0u] * 29) >> 8;
+                        const int yl = ((int)rc[o - 2u] * 77 + (int)rc[o - 3u] * 150 + (int)rc[o - 4u] * 29) >> 8;
+                        const int yr = ((int)rc[o + 6u] * 77 + (int)rc[o + 5u] * 150 + (int)rc[o + 4u] * 29) >> 8;
+                        const int yu = ((int)ru[o + 2u] * 77 + (int)ru[o + 1u] * 150 + (int)ru[o + 0u] * 29) >> 8;
+                        const int yd = ((int)rd[o + 2u] * 77 + (int)rd[o + 1u] * 150 + (int)rd[o + 0u] * 29) >> 8;
+                        const int avg = (yl + yr + yu + yd) >> 2;
+                        const int diff = yc - avg;
+                        if (diff > 3 || diff < -3) {
+                            const int boost = (diff * 3) >> 3;
+                            for (uint32_t c = 0; c < 3u; ++c) {
+                                int v = (int)rc[o + c] + boost;
+                                if (v < 0) {
+                                    v = 0;
+                                } else if (v > 255) {
+                                    v = 255;
+                                }
+                                ro[o + c] = (uint8_t)v;
+                            }
+                        }
+                    }
+                }
+                free(scaled);
+                CGImageRef img = zcam_make_cgimage_from_bgra(sharp, 960u, 720u, outStride);
+                free(sharp);
+                return img;
             }
             CGImageRef img = zcam_make_cgimage_from_bgra(scaled, 960u, 720u, outStride);
             free(scaled);

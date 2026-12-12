@@ -113,3 +113,13 @@
        1. 仅等待 ≥40 分钟不足以清除**同一次 Android 会话**内大流量 ADB 留下的 USB-A/DWC3 锁存；必须以一次**干净的 Android 重启**（或 ABL 回落）开启新的无重负载 ADB 会话；
        2. 即使有线 ADB 已恢复且距离上次重 ADB 超过 70 分钟，ABL 回落或干净重启后的**当前 Android 会话**仍必须静置满 **`uptime_s >= 2400–2700 s`（40–45 min）**（`NO_FASTBOOT` 后总窗口按 `3600 s` = 20 min ABL + 40 min 驻留计算）；
        3. `os-trial-edit.py` 刷盘后若需在同一天继续实机引导，应立即执行 `lan-rescue.py reboot` + `wait-android.py --max-uptime 60`，再在新会话内安静等待 ≥40–45 分钟并确认有线 `adb devices` 在线后，以 `ZIZHAN_PRE_USB_RESET=1 ZIZHAN_REQUIRE_USB_ADB=1 ZIZHAN_BOOT_NO_RETRY=1` 走 `--pre-reset-dwc3`。
+
+---
+
+## 五、2026-12-12 23:43 CST 起 20 分钟冷静窗有界对照（规则 2A：3 轮对照，任一 `NO_FASTBOOT` 立即熔断回退 41 分钟）
+
+背景：在前面板 USB-C（内部 Apple USB Hub `7423J07` `ppps`）+ `--pre-reset-dwc3` + 零同会话重负载 ADB 下，测试将冷静窗由 41 min（`2400 s`）收窄至 **20 min（`uptime_s >= 1200 s`）** 的可行性（最多 3 轮；遇任一 `NO_FASTBOOT` 立即熔断退回 41 min，绝不硬重试）：
+
+| 轮次 | 时间（CST） | 证据文件 | `uptime_s` | 同会话重 ADB | 有线 ADB | `kicks` | `dt_to_fastboot_s` | 结果 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Trial #1** | 2026-12-12 23:43 | `logs/usb-attach-8p1743_d.json` | `1211.74 s`（20.2 min） | `False` | 在线（`hub 8-3 port 2`） | `1` | `52.158 s` | **`PASS`**（零拔插第 33/33 连胜，`fastboot boot 2.765 s`） |

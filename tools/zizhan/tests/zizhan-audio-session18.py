@@ -28,12 +28,13 @@ def section(text: str, start: str, end: str) -> str:
 def check_ui_compat() -> None:
     ui = read("userland/ui_compat18.c")
     assert '#include "zizhan-audio-session18.h"' in ui
-    # WebKit GPU process: early, minimal branch before any other per-process policy; the injection switch and
-    # an empty plan (zizhan_longform_route=1) return before anything is installed.
+    # WebKit GPU / mediaplaybackd process: early, minimal branch before any other per-process policy;
+    # the injection switch and an empty plan (zizhan_longform_route=1) return before anything is installed.
     ctor = section(ui, "__attribute__((constructor)) static void pong_ui18_start(void)", "if(!strcmp(name,\"weatherd\"))")
-    gpu = section(ctor, "if(zizhan_audio_is_webkit_gpu_process(name))", "\n    }\n")
-    assert gpu.index('if(boot_option("zizhan_webkit_gpu_inject=0") || !zizhan_audio_session_plan(false)) {') < \
+    gpu = section(ctor, "if(zizhan_audio_is_media_route_daemon(name))", "\n    }\n")
+    assert gpu.index('boot_option("zizhan_webkit_gpu_inject=0")') < \
         gpu.index("if(!zizhan_audio_session_policy(false)) {")
+    assert '!zizhan_audio_session_plan(false)' in gpu
     assert "_dyld_register_func_for_add_image(zizhan_webkit_gpu_audio_image);" in gpu
     for forbidden in ("dup2", "zizhan_app_sandbox_compat_policy", "zizhan_cllocation", "zizhan_avcapture", "sysctlbyname"):
         assert forbidden not in gpu, forbidden

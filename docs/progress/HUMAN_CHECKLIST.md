@@ -1,12 +1,20 @@
 # 待人工验证清单
 
-## 2026-12-12 晚（最新无定时默认在场包：`next-fix-1212-v35-attended`；⚠️ `next-fix-1212-v35-outer-o3-attended` 经 23:15 人工实测判定 `FAIL` 不可用）
+## 2026-12-12 23:15–23:22 CST 人工在场验收结论与新 P0 缺陷建档
 
-- **最新核验状态**：
-  - [x] **方向一（M4 引导菜单）全量预演就绪**：路线 2 倒置 `BootShim` 实机纯内存验证 **0 ms 默认直通 Android（`21.54 s`）**；路线 1 `recovery_b` `1.82 MiB` v4 壳体 + `ZizhanMenu.efi` + `zizhan-esp-stage.py` + `reboot-to-ipados.sh` 全套备齐，严格零物理分区写入，见 [M4 交付就绪文档](2026-12-12-dualboot-m4-ready.md)。
-  - [ ] **方向二（外屏 `1080×2520` 原生化 O-3，`zizhan_outer_native=3`）— 23:15 CST 人工实测 `FAIL`（不可用，默认 `zizhan_outer_native=0` 零受影响）**：现场活捉 `O3-FAIL-01`（合盖/切内屏必转圈重启 `SpringBoard`）、`O3-FAIL-02`（按电源键先闪老时钟）、`O3-FAIL-03`（解锁反复弹回锁屏无法停留桌面）、`O3-FAIL-04`（切回内屏后黑屏无响应且 `:8089` 失联），详见 [方向二复盘与 O-2 对比报告](2026-12-12-native-outer-display-verdict.md)。
-  - [x] **Phase 49 高光白点去偏色 / `Maps` 0 崩溃 / `FULLSMOKE 9/9` / DHCP 防抢睡**全部合入 `gpu-v35`（`5207f983f6cc02cc…`）+ `fix-phase49-v73-64g`。
-- **最新离线无定时在场镜像（显式 `pong_autoreset=0`，`preflight-cycle rc=2` 强制拒绝无人引导，仅限本人在场手动使用）**：
+- **23:15–23:22 CST 人工签收 PASS**：
+  - [x] **`OBS-06`**（Spotlight 下拉打字闪退）→ **PASS（已修复）**；
+  - [x] **`OBS-07`/`OBS-02`**（亮屏黄色蒙屏/滑动发白）→ **PASS（无黄蒙屏）**；
+  - [x] **`OBS-08`**（桌面/App 库原版相机图标可见与打开取景）→ **图标/打开 PASS**；
+  - [x] **`OBS-03`**（Safari B 站网页加载改善）→ **加载改善**；
+  - [x] **方向一（M4 引导菜单）全量预演就绪**：路线 2 倒置 `BootShim` 实机纯内存验证 **0 ms 默认直通 Android（`21.54 s`）**，严格零物理分区写入，见 [M4 交付就绪文档](2026-12-12-dualboot-m4-ready.md)。
+- **23:15–23:22 CST 人工活捉新 P0 缺陷（已作为 Phase 52 最高优先级攻坚目标）**：
+  - [ ] **`OBS-13`（P0）**：**Safari 播放 B 站视频画面静止 + 无声音**（网页正常加载、进度条与弹幕在走，但视频画面冻结不动且无声音）。须用「视频区连续帧像素差 Δ≠0 + 音频 PCM 非零输出（`has_out=1, nonzero>0`）」真判据验收。
+  - [ ] **`OBS-14`（P0）**：**原生 Bilibili App 播放视频黑屏 + App 比例失调且强制横屏**（排查播放器渲染/VTPV 沙盒放行/Metal 或 GLES + `SpringBoard`/窗口尺寸与方向比例）。
+  - [ ] **`OBS-11`（P0）**：**原版相机取景模糊看不清字**（用户态消除 `1x` 回退二次缩放 `1364×768->960×720->600×450->960×720` 并强化锐化；彻底近景 AF 依赖 Carbon R5 `DU-14` `IMX766` 50MP + VCM 交回）。
+  - [ ] **`OBS-12`（P0）**：**原版相机拍照后打不开相册**（已锁定 `zizhan-stock-camera18.h` 左下角 `thumb_view` 未开交互且未绑定跳转 `Photos.app` 动作）。
+  - [ ] **`OBS-09` / 方向二（外屏 `1080×2520` 原生化 O-3，`zizhan_outer_native=3`）— 人工实测 `FAIL`（不可用，默认 `zizhan_outer_native=0` 零受影响）**：现场活捉 `O3-FAIL-01..04`，已撤回原乐观结论、PR #6 转 Draft，后续按优先级评估 O-2（`DU-812` 第二原生 `IOMobileFramebuffer` 副屏，3 假设/90 分钟上限），详见 [方向二复盘与 O-2 对比报告](2026-12-12-native-outer-display-verdict.md)。
+- **当前最新离线无定时在场镜像（显式 `pong_autoreset=0`，`preflight-cycle rc=2` 强制拒绝无人引导，仅限本人在场手动使用）**：
   1. **主力默认基线版（`zizhan_outer_native=0` 零延迟传统外屏，可用）**：`$ZIZHAN_SRC/out/next-fix-1212-v35-attended/pong-xnu-initial.img`（`3dc873fb3ab09b31…`，ADT `642,236 B`，`cmdline=960 B`）
   2. **⚠️ O-3 实验样本（`ATTENDED FAIL — 不可用，仅留复现`）**：`$ZIZHAN_SRC/out/next-fix-1212-v35-outer-o3-attended/pong-xnu-initial.img`（`04e3ee78901ee084…`，不推荐使用）
   ```bash

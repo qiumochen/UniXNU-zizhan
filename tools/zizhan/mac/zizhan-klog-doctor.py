@@ -1443,11 +1443,15 @@ CLOUD_DAEMONS_E1 = (
 
 
 def _extract_gpu_bo_pool(full_text: str) -> dict[str, Any]:
-    """DU-682: Parse PONG GPU BO lines for 1024 MiB pool peak, fallbacks, and scattered spans."""
+    """DU-682 / DU-793: Parse PONG GPU BO lines, cameracaptured KindLight window & Metal OOMs."""
     pat = re.compile(
         r"PONG GPU BO:[^\r\n]*?pool\s+(\d+)\s+MiB,\s+in use\s+(\d+)\s+peak\s+(\d+),\s+"
         r"pooled\s+\+(\d+)\s+fell back\s+\+(\d+),\s+scattered\s+\+(\d+)\s+\((\d+)\s+spans\)"
     )
+    camcap_m = re.findall(r"PONG ADRENO:\s+client\s+cameracaptured\s+slot\s+\d+\s+window\s+(\d+)\s+MiB", full_text)
+    camcap_mib = int(camcap_m[-1]) if camcap_m else None
+    metal_oom_count = len(re.findall(r"native-metal:[^\r\n]*OutOfMemory\(Device\)", full_text))
+    dhcp_sleep_defer = len(re.findall(r"ZIZHAN_SLEEP:\s+deferring auto-sleep while Wi-Fi DHCP", full_text))
     matches = list(pat.finditer(full_text))
     if not matches:
         return {
@@ -1459,6 +1463,9 @@ def _extract_gpu_bo_pool(full_text: str) -> dict[str, Any]:
             "fell_back_total": 0,
             "scattered_total": 0,
             "scattered_spans_total": 0,
+            "cameracaptured_window_mib": camcap_mib,
+            "metal_oom_count": metal_oom_count,
+            "dhcp_sleep_defer_count": dhcp_sleep_defer,
         }
     return {
         "samples": len(matches),
@@ -1469,6 +1476,9 @@ def _extract_gpu_bo_pool(full_text: str) -> dict[str, Any]:
         "fell_back_total": sum(int(m.group(5)) for m in matches),
         "scattered_total": sum(int(m.group(6)) for m in matches),
         "scattered_spans_total": sum(int(m.group(7)) for m in matches),
+        "cameracaptured_window_mib": camcap_mib,
+        "metal_oom_count": metal_oom_count,
+        "dhcp_sleep_defer_count": dhcp_sleep_defer,
     }
 
 

@@ -1470,6 +1470,23 @@
 | **DU-788** | Phase 49 收官门禁（四大主机套件 + `static-audit-shorten` + `porting-record.py check` + `repo-hygiene` 5/5 + GitHub Actions 4/4 CI 全绿）并自动续补 Phase 50 | 全绿收官与 24h 不断档队列 | 4/4 CI 全绿、活跃队列 `>=5` 项 | `TODO` | 保持持续自治推进 |
 | **DU-789** | 根治 `wave-phase49-v27-r1` 现场捕获的开机首屏 30 s 息屏恰逢 DHCP 握手被 `ZizhanSleep` `4 s` `auto-sleep` 抢睡饿死 19 分钟竞态：`PongWifiNet` 导出 `pong_wifi_dhcp_handshake_busy()` + `ZizhanSleep` 45 s 硬上限延迟入睡 + 双核 `gpu-v28`/`ci-v28` + 实机复验 | 开机首次 DHCP 零被睡断、拿到 IPv4 即刻恢复 4 s 深睡 | `zizhan-sleep.py` 4 场景 ASan/UBSan + 双核 `v28` + 实机 PASS | `HOST_VERIFIED` | 2026-12-12：已落地 `PongWifiNet.cpp`/`ZizhanSleepPlan.h`/`ZizhanSleep.h`/`ArmDTPlatform.cpp`（含 `!XNU_PONG_WIFI` stub）+ 4 场景单测 + 双核 `gpu-v28` (`d319b3c3`)/`ci-v28` (`3e35b7b0`) + 3 份 `v28` 镜像，待 `14:50 CST` 静音实机验真 |
 
+### Phase 50 队列（2026-12-12 续补：双系统 ESP 工具链 + 相机强光收敛 + 长期稳定性与生态深化：`DU-790..DU-801`，12 项）
+
+| ID | 任务 | 交付物 | 验收标准 | 状态 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-790** | 【纯主机/零刷写】实现独立 UFS ESP `\EFI\UniXNU\` 目录与 `[[block_slice]]` 打包校验工具 `tools/zizhan/mac/zizhan-esp-stage.py` + 主机单测（复用 `1020 B` cmdline / `642 KB` ADT / 静音门禁与 SHA-256 清单） | `zizhan-esp-stage.py` + 单测接入 `check-daily-use-host.py` | 篡改检出、截断 ADT 拒绝、有声标志拒绝、对齐校验全 PASS | `DONE` | 2026-12-12：纯主机零刷写落地，已接入 `check-daily-use-host.py` |
+| **DU-791** | 【纯主机/零刷写】制定并单测 Android 侧 PMIC SDAM 一次性切换触发器规范（`0x54` 槽位与原厂 `0x48` 隔离校验 + 读清原子协议 dry-run 工具） | `docs/research/2026-12-12-dualboot-sdam-trigger-spec.md` | 零硬件写操作、与 `zizhan-bootshim-policy.h` 常量 100% 对齐 | `DONE` | 2026-12-12：已完成 `docs/research/2026-12-12-dualboot-sdam-trigger-spec.md`（与 `ZBS_SDAM_TRIGGER_CELL=0x54`、`0x5A`/`0x5B` 及先清后跳状态机 100% 对齐，零硬件写入） |
+| **DU-792** | 审计并补强 `userland/zizhan-cam-proto.h` 强逆光→暗室→强逆光 120 帧 AE/AWB 收敛瞬态测试，确认无振荡/过冲死锁 | `tools/zizhan/tests/zizhan-cam-color.py` 瞬态用例 | ASan/UBSan 120 帧收敛曲线单调平稳 | `DONE` | 2026-12-12：`zizhan-cam-color.c` 新增 120 帧 12000→15→12000 lux 瞬态仿真（反转 `<=2` 次）与高 AWB 10-bit 过曝纯白断言，ASan/UBSan 224 cases PASS |
+| **DU-793** | 在 `zizhan-klog-doctor.py` 中新增 `cameracaptured_window_mib`、`metal_oom_count` 与 `dhcp_sleep_defer_count` 结构化遥测与回归单测 | `zizhan-klog-doctor.py` + `tests/zizhan-klog-doctor.py` | 27/27 单测 PASS | `DONE` | 2026-12-12：已落地并验证 27/27 PASS |
+| **DU-794** | 审计并实机核查 `MobileSafari` 后台 8 标签 + 连续 5 次锁屏深睡唤醒后的 `WebKit.GPU` 驻留内存与 `1536 MiB` BO 池回收曲线 | 实机多轮深睡 + Safari 报告 | 0 `WebKit.GPU` OOM、0 `jetsam`、唤醒 `<1 s` | `TODO` | 巩固 `OBS-01/03` |
+| **DU-795** | 实机专项验证原生效率 6 件套（`Notes`/`Calendar`/`Reminders`/`Contacts`/`Clock`/`Files`）在 `fix-phase49-v73-64g` + `v28` 下的跨深睡恢复与零崩溃 | 实机截屏 + `klog-doctor` 报告 | 6/6 无崩溃、0/12 红线 | `TODO` | 覆盖主力日常效率流 |
+| **DU-796** | 实机专项验证 5 款中文高频 App（微信/小红书/B 站/网易云/SenPlayer）在 `v28` + `1536 MiB` 池下连续切前台驻留（无重新冷启、无 OOM） | 实机 5 App 切换截屏 + klog | 5/5 驻留渲染 PASS、`0` `EXC_GUARD` 强杀 | `TODO` | 验证主力中文生态 |
+| **DU-797** | 实机验证外屏合盖（`1080×2520`）→ 展开内屏（`2160×1916`）连续 5 次折叠切换下 `OBS-01` `saved>=48` 与 `120 Hz` 稳定性 | 折叠切换 klog 与截屏 | 5/5 零黑屏、零灰条纹、零降级 | `TODO` | 巩固折叠屏体验 |
+| **DU-798** | 审计 `userland/zizhan-ipa-install18.h` 与 `ZizhanInstaller.m` 对超大 IPA（>400 MB）解压内存峰值与磁盘余量预检护栏 + 单测 | 预检护栏 + ASan/UBSan 单测 | 空间不足早拒不留半截容器 | `TODO` | 提升侧载健壮性 |
+| **DU-799** | 审计本机 `src.noindex/work` 可处置旧构建缓存只读清查（严守 `AGENTS.md` 保护密封锚点与回退链，仅产出安全报告） | 只读空间健康报告 | `df -h` 与全部 6 密封锚点完好 | `TODO` | 保持工作站长期健康 |
+| **DU-800** | 将 Phase 49/50 全部实机验证成果（`DU-774..797` + `DU-789` DHCP 防抢睡 + `v28`）汇总提 **PR #6** 合入 `origin/main`（CI 全绿后合入，严守密封锚点零修改） | PR #6 合入 `origin/main` | 5/5 PR 检查全绿、刷新离线在场交付包 | `TODO` | 持续保持 `main` 领先 |
+| **DU-801** | Phase 50 收官全量回归门禁（四大主机套件 + `static-audit-shorten` + `porting-record.py check` + `repo-hygiene` 5/5）并自动续补 Phase 51 | 收官门禁 + Phase 51 队列 | 4/4 CI 全绿、活跃队列 `>=5` 项 | `TODO` | 保持 24h 不断档自治推进 |
+
 ---
 
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）

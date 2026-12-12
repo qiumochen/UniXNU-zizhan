@@ -58,6 +58,7 @@ def main():
         "run-wave-defaulton-smoke.py",
         "daily-profile-defaults.py",
         "zizhan-bootshim-policy.py",
+        "zizhan-esp-stage.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

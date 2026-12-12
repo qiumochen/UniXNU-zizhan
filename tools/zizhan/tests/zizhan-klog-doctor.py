@@ -924,6 +924,30 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(au["default_on_total"], 10)
             self.assertTrue(au["default_off_all_clean"])
 
+    def test_du793_camcap_kindlight_oom_and_dhcp_defer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "du793.txt"
+            j = Path(td) / "du793.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "PONG ADRENO: client cameracaptured slot 8 window 64 MiB",
+                        "ZIZHAN_SLEEP: deferring auto-sleep while Wi-Fi DHCP handshake completes (cap 45s)",
+                        "PONG GPU BO: m2 40 x 110 us (max 900) m3 42 x 90 us (max 800); pool 1536 MiB, in use 210 peak 420, pooled +40 fell back +0, scattered +0 (0 spans)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            bp = json.loads(j.read_text(encoding="utf-8"))["gpu_bo_pool"]
+            self.assertEqual(bp["pool_mib"], 1536)
+            self.assertEqual(bp["cameracaptured_window_mib"], 64)
+            self.assertEqual(bp["metal_oom_count"], 0)
+            self.assertEqual(bp["dhcp_sleep_defer_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

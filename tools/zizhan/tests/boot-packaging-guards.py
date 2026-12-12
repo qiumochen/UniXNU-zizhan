@@ -388,6 +388,70 @@ class BootPackagingGuardsTests(unittest.TestCase):
                     args.append("pong_autoreset=0")
             self.assertIn(expected, args)
 
+    def test_du786_cycle_auto_detects_stock_android_return_img(self):
+        # DU-786: cycle.sh and cycle-resume.sh auto-detect $S/../backup/2026-11-21-m3/boot_b.stock.img
+        # and validate it through zizhan_boot_guards unless ZIZHAN_FORCE_RAMOOPS_DUMP=1 is set.
+        cycle_sh = ROOT / "tools/zizhan/mac/cycle.sh"
+        resume_sh = ROOT / "tools/zizhan/mac/cycle-resume.sh"
+        for script_path in (cycle_sh, resume_sh):
+            txt = script_path.read_text(encoding="utf-8")
+            self.assertIn("ZIZHAN_FORCE_RAMOOPS_DUMP", txt)
+            self.assertIn("backup/2026-11-21-m3/boot_b.stock.img", txt)
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-du786-") as td:
+            base = Path(td)
+            work = base / "zsrc"
+            (work / "logs").mkdir(parents=True)
+            stock_dir = base / "backup/2026-11-21-m3"
+            stock_dir.mkdir(parents=True)
+            fake_stock = stock_dir / "boot_b.stock.img"
+            fake_stock.write_bytes(b"ANDROID!" + b"\x42" * 8192)
+            fake_sha = hashlib.sha256(fake_stock.read_bytes()).hexdigest()
+
+            good_img = base / "good-boot.img"
+            good_img.write_bytes(
+                b"ANDROID!" + b"\x00" * 4096 +
+                b'version = 1\n[[entry]]\nargs = "-v keepsyms=1 cpus=8 pong_autoreset=300"\n'
+            )
+            adb_vis = work / "adb-visible.sh"
+            fb_vis = work / "fastboot-visible.sh"
+            boot_sh = work / "boot.sh"
+            mock_adb = base / "mock-adb"
+            adb_vis.write_text("#!/bin/sh\nexit 0\n")
+            fb_vis.write_text("#!/bin/sh\nexit 1\n")
+            boot_sh.write_text("#!/bin/sh\nexit 99\n")
+            mock_adb.write_text("#!/bin/sh\nprintf '  temperature: 310\\n'\n")
+            for s in (adb_vis, fb_vis, boot_sh, mock_adb):
+                s.chmod(0o755)
+
+            env_base = dict(os.environ, ZIZHAN_SRC=str(work), ADB_BIN=str(mock_adb))
+            env_base.pop("ZIZHAN_ANDROID_RETURN_IMG", None)
+            env_base.pop("ZIZHAN_FORCE_RAMOOPS_DUMP", None)
+            env_base.pop("ZIZHAN_EXPECTED_RETURN_SHA256", None)
+
+            # Auto-detected fake_stock has wrong SHA vs production default -> refused in preflight!
+            r_bad = subprocess.run(["bash", str(cycle_sh), str(good_img), "du786-bad"], env=env_base, capture_output=True, text=True)
+            self.assertEqual(r_bad.returncode, 2)
+            self.assertIn("SHA-256 mismatch", r_bad.stderr)
+
+            # With matching expected SHA-256, preflight passes and reaches boot.sh (mocked exit 99 -> cycle exits 2 without SHA error)
+            r_ok = subprocess.run(
+                ["bash", str(cycle_sh), str(good_img), "du786-ok"],
+                env=dict(env_base, ZIZHAN_EXPECTED_RETURN_SHA256=fake_sha),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotIn("SHA-256 mismatch", r_ok.stderr)
+
+            # With ZIZHAN_FORCE_RAMOOPS_DUMP=1, auto-detection is skipped completely
+            r_force = subprocess.run(
+                ["bash", str(cycle_sh), str(good_img), "du786-force"],
+                env=dict(env_base, ZIZHAN_FORCE_RAMOOPS_DUMP="1"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotIn("SHA-256 mismatch", r_force.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

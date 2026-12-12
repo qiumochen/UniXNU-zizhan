@@ -17,6 +17,14 @@ if [ ! -f "$REPO_ROOT/scripts/zizhan_boot_guards.py" ]; then
   REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 fi
 GUARDS_PY="$REPO_ROOT/scripts/zizhan_boot_guards.py"
+# DU-786: Default to pure-RAM stock boot_b return image when present (avoids ramoops-dump warm-reboot hitting M3 boot_b menu loop),
+# unless the caller explicitly forces ramoops-dump via ZIZHAN_FORCE_RAMOOPS_DUMP=1.
+if [ -z "${ZIZHAN_ANDROID_RETURN_IMG:-}" ] && [ "${ZIZHAN_FORCE_RAMOOPS_DUMP:-0}" != 1 ]; then
+  DEFAULT_ANDROID_RETURN_IMG="$(cd "$S/.." 2>/dev/null && pwd)/backup/2026-11-21-m3/boot_b.stock.img"
+  if [ -f "$DEFAULT_ANDROID_RETURN_IMG" ]; then
+    ZIZHAN_ANDROID_RETURN_IMG="$DEFAULT_ANDROID_RETURN_IMG"
+  fi
+fi
 RESUME_GUARDS=(preflight-cycle --image "$IMG" --run "$RUN" --allow-hot-start)
 [ "${ATTENDED:-0}" = 1 ] && RESUME_GUARDS+=(--allow-attended-no-autoreset)
 if [ -n "${ZIZHAN_ANDROID_RETURN_IMG:-}" ]; then

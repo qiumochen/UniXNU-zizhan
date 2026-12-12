@@ -35,6 +35,14 @@ if in_adb; then
   PRE_TEMP=$(battery_temp)
   echo "$(ts) battery ${PRE_TEMP:-?} (tenths C)"
 fi
+# DU-786: Default to pure-RAM stock boot_b return image when present (avoids ramoops-dump warm-reboot hitting M3 boot_b menu loop),
+# unless the caller explicitly forces ramoops-dump via ZIZHAN_FORCE_RAMOOPS_DUMP=1.
+if [ -z "${ZIZHAN_ANDROID_RETURN_IMG:-}" ] && [ "${ZIZHAN_FORCE_RAMOOPS_DUMP:-0}" != 1 ]; then
+  DEFAULT_ANDROID_RETURN_IMG="$(cd "$S/.." 2>/dev/null && pwd)/backup/2026-11-21-m3/boot_b.stock.img"
+  if [ -f "$DEFAULT_ANDROID_RETURN_IMG" ]; then
+    ZIZHAN_ANDROID_RETURN_IMG="$DEFAULT_ANDROID_RETURN_IMG"
+  fi
+fi
 PREFLIGHT_ARGS=(preflight-cycle --image "$IMG" --run "$RUN" --battery-tenths "${PRE_TEMP:-}")
 [ "${ZIZHAN_ALLOW_HOT_START:-0}" = 1 ] && PREFLIGHT_ARGS+=(--allow-hot-start)
 [ "${ATTENDED:-0}" = 1 ] && PREFLIGHT_ARGS+=(--allow-attended-no-autoreset)

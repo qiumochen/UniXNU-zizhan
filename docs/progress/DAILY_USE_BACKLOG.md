@@ -1487,6 +1487,27 @@
 | **DU-800** | 将 Phase 49/50 全部实机验证成果（`DU-774..797` + `DU-789` DHCP 防抢睡 + `v28`）汇总提 **PR #6** 合入 `origin/main`（CI 全绿后合入，严守密封锚点零修改） | PR #6 合入 `origin/main` | 5/5 PR 检查全绿、刷新离线在场交付包 | `TODO` | 持续保持 `main` 领先 |
 | **DU-801** | Phase 50 收官全量回归门禁（四大主机套件 + `static-audit-shorten` + `porting-record.py check` + `repo-hygiene` 5/5）并自动续补 Phase 51 | 收官门禁 + Phase 51 队列 | 4/4 CI 全绿、活跃队列 `>=5` 项 | `TODO` | 保持 24h 不断档自治推进 |
 
+### Phase 51 队列（2026-12-12 15:01 Yuxuan 正式拍板两大方向：引导菜单落地 + 外屏 `1080×2520 @3x` 原生化 O-1/O-2/O-3，`DU-802..DU-815`，14 项）
+
+> **安全边界**：① 引导菜单重构在独立派生构建目录开发并做纯内存 `fastboot boot` RAM 预演，**严禁修改密封锚点 `uefi-zizhan`，严禁无人值守刷写 `boot_b`/`recovery_b` 物理分区**；② 外屏原生化全部 `opt-in` 默认关闭（保留 `=0` 一键回退），绝不破坏已签收现有外屏能力；③ 每项严守 3 假设 / 90 分钟防打转红线。
+
+| ID | 任务 | 交付物 | 验收标准 | 状态 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-802** | 【引导菜单 M4】从密封 `uefi-zizhan` 派生只读独立构建目录 `work/uefi-zizhan-m4`，实现并编出基于 `userland/zizhan-gop-menu-layout.h` 的自绘 5 卡片 UEFI GOP 菜单 EFI（音量键+电源键、`1080×2520`/`2160×1916` 适配） | 独立可编译 `ZizhanMenu.efi` + 构建脚本 | 零警告编过、绝不触碰密封 `uefi-zizhan` | `TODO` | 路线 1 & 2 共享图形菜单 |
+| **DU-803** | 【引导菜单 M4】构建无内嵌 `unixnu.toml` 的极简 UEFI 壳体 + UFS FAT/ESP 动态加载原型（`zizhan-esp-stage.py` 产物），纯内存 `fastboot boot` 验证动态从 UFS 加载 `unixnu.toml`/`kernel.macho` | 极简壳体镜像（~3–4 MiB）+ 纯内存 RAM 实测证据 | 纯内存启动成功进入 iPadOS、与 96 MiB 固定包彻底解耦 | `TODO` | 解耦核心升级痛点 |
+| **DU-804** | 【引导菜单 M4】在独立 `work/uefi-zizhan-m4` 落地路线 2 倒置 `BootShim`（0 ms 默认直通 Android + PMIC SDAM `0x54` 一次性触发位清零 + Vol+ 呼出菜单），纯内存 `fastboot boot` 验证直通与触发 | 倒置 BootShim 镜像 + RAM 实测证据 | 无触发 0 ms 回 Android、SDAM/Vol+ 进菜单或 UniXNU | `TODO` | 彻底消除 M3 `boot_b` 循环 |
+| **DU-805** | 【引导菜单 M4】Android root 侧只读核查 PMIC `sdam@7100` 偏移 `0x54` 跨正常重启恒为 `0x00`，编写 Android 一键切换脚本与 dry-run 单测 | `tools/zizhan/phone/reboot-to-ipados.sh` + 单测 | 只读核验 `0x54==0x00`、写前/写后读回校验完整 | `TODO` | 零分区写入 |
+| **DU-806** | 【引导菜单 M4】针对路线 1（`recovery_b` 100 MiB 原生隔离）完成 boot v4 (`kernel_size>0`) 打包校验器与预演镜像，核验 `abl_b` 进 `recovery_b` 路径权限等价性（纯内存/只读阶段绝不刷写 `recovery_b`） | `recovery_b` 预演镜像 + 头部/尺寸/SHA 核验 | 完整就绪、待用户在场签收落盘 | `TODO` | 物理分区零刷写红线 |
+| **DU-807** | 【引导菜单 M4】汇总路线 1 & 路线 2 纯内存 RAM 预演证据、安全落盘命令与 `boot_b.stock.img` 秒级回退清单，形成用户可一键签收的交付文档 | `docs/progress/2026-12-12-dualboot-m4-ready.md` | 万事俱备、一键可刷可退 | `TODO` | 方向一阶段收官 |
+| **DU-808** | 【外屏原生化 O-1 预研】归档 `docs/research/2026-12-12-native-outer-display-feasibility.md`，反汇编审计 `22H374` `IOMobileFramebuffer.framework` / `QuartzCore` / `backboardd` 的 `setCanvasSize` / `DisplayMode` / `Display Zoom` 精确方法号与回调 | 脱敏调研入库 + 逆向接口定界报告 | 锁定 `MiniIOMobileFramebuffer` 动态切模式全部必需 selector/property | `DONE` | 2026-12-12：归档 `docs/research/2026-12-12-native-outer-display-feasibility.md` 并完成 `22H374` `IOMobileFramebuffer` + `QuartzCore` 反汇编定界（`docs/research/2026-12-12-native-outer-o1-mfb-interface.md`）：实锤内置 `disp0`（`type==1`）在 `count(TimingElements)>1` 时走入 `update_digital_modes` + `Display::set_all_modes`，`kFBNotifyHotPlug(type=0)` 触发 `update_display_modes_locked(true)`，`kFBMethodSetDigitalOutMode(23)` 清尺寸缓存并调 `Display::set_size`/`set_mode` 免重启 `backboardd`；同时锁定 `ext-display-subsystem`（O-2）与 `CA_LCD_WIDTH`/`CA_CANVAS_WIDTH`（O-3） |
+| **DU-809** | 【外屏原生化 O-1 原型】在 `MiniIOMobileFramebuffer` 与 `ZizhanOuterProbe` 实现 opt-in（`zizhan_outer_native=1`，默认 0）双模式暴露（`2160×1916 @2x` ↔ `1080×2520 @3x`）与动态模式/VIG2 零拷贝切换原型 + 主机单测 + 双核编译 | 内核补丁 + ASan/UBSan 单测 + 双核 `gpu`/`ci` | 默认关零回归、主机/双核全绿 | `IN_PROGRESS` | 路线 2A 免重启 `backboardd` |
+| **DU-810** | 【外屏原生化 O-1 实机探针】100% 静音实机测试不杀 `backboardd` 运行时从 `2160×1916 @2x` 切 `1080×2520 @3x` 后 `SpringBoard`/App 重排、VIG2 直扫与触控对齐（严守 3 假设/90 分钟上限） | 实机 klog + 截屏 + 坐标对齐报告 | 明确判定 O-1 成败与精确卡点 | `TODO` | 有思路即试、绝不打转 |
+| **DU-811** | 【外屏原生化 O-2 预研】评估 `MiniIOMobileFramebuffer` 注册第 2 个原生 `IOService`（`1080×2520 @3x` 副屏热插拔）+ `MobileGestalt` 扩展屏能力键 + 外屏 FTS 触控绑定副屏 `displayUUID` | 逆向与内核设计报告 + opt-in 原型 | 锁定副屏 `CADisplay` 枚举与触控焦点迁移可行性 | `TODO` | 路线 1 苹果原生多屏管线 |
+| **DU-812** | 【外屏原生化 O-2 实机探针】100% 静音实机验证第二原生 `IOMobileFramebuffer` 副屏上线、`backboardd` `CADisplay` 识别、扩展渲染与触控路由（严守 3 假设/90 分钟上限） | 实机 klog + 副屏渲染证据 | 明确判定 O-2 成败与焦点迁移表现 | `TODO` | 若 O-1 已完美可快速定界 |
+| **DU-813** | 【外屏原生化 O-3 保底闭环】若 O-1/O-2 撞闭源硬墙，实现并静音实测「主 FB 切 `1080×2520 @3x` + VIG2 直扫 `DSI1` + 轻量软重载 `backboardd`/`SpringBoard`（不断核/不断 Wi-Fi）」真实耗时与恢复 | opt-in 实现 + 实机 3× 往返切换耗时/截屏 | 切换 `<=4 s`、Wi-Fi/蓝牙不断、满屏原生 `360×840 pt @3x` | `TODO` | 100% 原生满屏最稳保底 |
+| **DU-814** | 【外屏原生化交互终验】在最优胜出路线下实机验证外屏 `360×840 pt @3x` 锁屏、状态栏、全屏中文键盘、控制中心、Safari 与微信/B 站原生 `Compact` 排版及触控精准命中 | 全场景截屏 + 触控命中率报告 | 0 崩溃、0 坐标漂移、满屏无黑边 | `TODO` | 达到主力机外屏体验 |
+| **DU-815** | 【方向二收官】汇总 O-1/O-2/O-3 实机对比定论、保留 `=0` 一键回退与现有外屏兼容基线，更新 `STATUS.md`/`HUMAN_CHECKLIST.md`/`porting.toml` 并确认 CI 全绿 | 终局对比报告 + 全绿 CI | 4/4 CI 全绿、零破坏已签收功能 | `TODO` | 方向二阶段收官 |
+
 ---
 
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）

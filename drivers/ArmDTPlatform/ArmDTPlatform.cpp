@@ -51,6 +51,7 @@ void pong_gpu_dcvs_wake(void) {}
 #endif
 #if !XNU_PONG_WIFI
 extern "C" void pong_wifi_set_system_sleep(int) {}
+extern "C" int pong_wifi_dhcp_handshake_busy(void) { return 0; }
 #endif
 #if !(XNU_PONG_WIFI || XNU_PONG_POWER)
 extern "C" {

@@ -989,6 +989,18 @@ extern "C" bool pong_wifi_net_has_ipv4(void) {
   }
   return valid;
 }
+extern "C" int pong_wifi_dhcp_handshake_busy(void) {
+  if (!gIf || pong_wifi_net_has_ipv4()) {
+    return 0;
+  }
+  lck_mtx_lock(gLock);
+  const pong_wifi_dhcp_timeline dt = gDhcpTimeline;
+  lck_mtx_unlock(gLock);
+  if (!dt.up || dt.acked || dt.out_total == 0u) {
+    return 0;
+  }
+  return pong_wifi_dhcp_ps_inhibit(&dt, lease_clock_ms()) ? 1 : 0;
+}
 
 // Install worker callbacks before nw_wifi_start. The interface and its MAC
 // are published only after the real station is ready. RX already drops

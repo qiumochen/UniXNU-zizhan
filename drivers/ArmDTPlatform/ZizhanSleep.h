@@ -63,6 +63,7 @@ void zizhan_standby_rpmh_sleep(int low);
 void zizhan_standby_rpmh_prepare_sleep(void);
 void zizhan_standby_rpmh_commit_sleep(void);
 void pong_wifi_set_system_sleep(int asleep);
+int pong_wifi_dhcp_handshake_busy(void);
 void zizhan_mpss_set_system_sleep(int asleep);
 void zizhan_outer_panel_sleep(int asleep);
 void zizhan_outer_wake_to_clock(void);
@@ -822,22 +823,29 @@ static void coordinator(void *, wait_result_t) {
   }
 
   ZizhanAutosleepGuard autoGuard = {0u, 0u, 0};
+  uint32_t dhcpHoldS = 0u;
   uint32_t seenWakeCount = __atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE);
   for (;;) {
     IOSleep(1000);
     const uint32_t wakeNow = __atomic_load_n(&gWakeCompletedCount, __ATOMIC_ACQUIRE);
     if (wakeNow != seenWakeCount) {
       seenWakeCount = wakeNow;
+      dhcpHoldS = 0u;
       zizhan_autosleep_guard_on_wake(&autoGuard, gAutoSleepCooldownS);
     }
     const int dispOff = (zizhan_display_power_state() == 0) ? 1 : 0;
+    const int dhcpBusy = pong_wifi_dhcp_handshake_busy() ? 1 : 0;
+    const int dhcpHold = zizhan_dhcp_sleep_hold_step(&dhcpHoldS, dispOff, dhcpBusy, 45u);
+    if (dhcpHold && dhcpHoldS == 1u) {
+      IOLog("ZIZHAN_SLEEP: deferring auto-sleep while Wi-Fi DHCP handshake completes (cap 45s)\n");
+    }
     const int coverHold = zizhan_cover_autosleep_blocked(
         effectiveLidClosedNow(), zizhan_outer_clock_awake(), (gCycles > 0 || gRaceTestCycles > 0 || gAbWindowS >= 15) ? 1 : 0);
     const int audioBusy = zizhan_audio_sleep_busy();
     const int camBusy = zizhan_cam_sleep_busy();
     const int vpuBusy = zizhan_vpu_sleep_busy();
     const uint32_t offSeconds = zizhan_autosleep_guard_step(
-        &autoGuard, dispOff, coverHold, audioBusy, camBusy, vpuBusy, gAutoSleepPostBusyS);
+        &autoGuard, dispOff, (coverHold || dhcpHold) ? 1 : 0, audioBusy, camBusy, vpuBusy, gAutoSleepPostBusyS);
     if (offSeconds == 0u) {
       continue;
     }

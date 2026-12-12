@@ -1,18 +1,18 @@
 # 待人工验证清单
 
-## 2026-12-12（最新在场验收候选：`next-fix-1212-v26-attended`，已闭环 `PARK-01` 签收 + 根治 `OBS-01..08` + 显式 `pong_autoreset=0` 防 5 分钟重启，待 `DU-771` 静音复验后交付）
+## 2026-12-12（最新在场验收候选：`next-fix-1212-v26-attended`，已闭环 `PARK-01` 签收 + `OBS-01..08` 静音实机复验全绿 + 显式 `pong_autoreset=0` 防 5 分钟重启，已解锁 PR #5 合入 `main`）
 
 - **2026-12-12 09:46 CST 在场验收已签收与修复状态**：
   - [x] **`PARK-01`（双扬声器 + 听筒 + 音量键 + X 轴震动）已人工签收 `DONE / PASS`**（2026-12-12 09:46 CST）。
   - [x] **`PARK-07`（iCloud / APNs）已拍板维持 `PARKED` 暂放**。
-  - [x] **现场活捉 8 项真缺陷（`OBS-01..08`）已全部根治入 `gpu-v26`（`be89a761e37f…`）+ `fix-obs08-v71-64g`（`OS d6e5e9d8c6e7`, `UI 395c0917293f`, `init adf924d3a439`，整盘回读 PASS）**：
-    - `OBS-06` Spotlight 下拉打字 9 连 `MPSKernel.mm:60` 闪退已修复；
-    - `OBS-08` 桌面/App 库原版「相机」图标可见性（`still-camera` MobileGestalt）已修复；
-    - `OBS-07`/`OBS-02` 闪黄蒙屏与滑动发白已修复（回调稳态 120 Hz `pong_vrr=0`、交原生 `CoreBrightness` `als_autobright=0`、补齐 `0xF0 0xA5 0xA5`）；
-    - `OBS-01` 深睡短按电源不亮（`saved=4` + `suppressed post-wake burst`）与亮屏灰条纹（`SLPOUT` 后暗态重设 120 Hz）已修复；
-    - `OBS-03` Safari/B 站 71× `OutOfMemory(Device)` 已修复（BO 池 `1536 MiB` + VM `262144` spans + `pool.free[2048]`）；
+  - [x] **现场活捉 8 项真缺陷（`OBS-01..08`）已全部根治并经 `wave-obs-v26-r3/r4` 静音实机复验 `PASS`（`gpu-v26` `be89a761e37f…` + `fix-obs08-v72-64g` `OS eb24d82baa47`, `UI 23ccfc792d6c`, `init adf924d3a439`，整盘回读 PASS，`0/12` 红线、`defaulton_profile_audit 10/10 + 7/7`、连续 `21/21` 零拔插）**：
+    - `OBS-06` Spotlight 下拉打字 9 连 `MPSKernel.mm:60` 闪退已修复（实机拼音输入 0 崩溃）；
+    - `OBS-08` 桌面/App 库原版「相机」图标可见性（`libMobileGestalt.dylib 0x12ac` `MGCopyMultipleAnswers` 统一跳板）已实机验真（桌面第 5 页、Dock 与 App 资源库均清晰可见原版「相机」与「Photo Booth」，点击预览正常）；
+    - `OBS-07`/`OBS-02` 闪黄蒙屏与滑动发白已实机验真（稳态 120 Hz `pong_vrr=0`、原生 `CoreBrightness` `als_autobright=0`、`0xF0 0xA5 0xA5` 锁键闭合）；
+    - `OBS-01` 深睡短按电源不亮与亮屏灰条纹已实机验真（3/3 亮灭屏 `saved=2047`、`wake-120hz sent=9 rc=0`、`suppressed=0`）；
+    - `OBS-03` Safari/B 站 71× `OutOfMemory(Device)` 已实机验真（BO 池 `1536 MiB` peak `896 MiB` `fell_back=0`、`0 WebKit.GPU OOM`、B 站封面全彩清晰加载且旧标签已清）；
     - `OBS-04` 在场包强制显式 `pong_autoreset=0`（消除 5 分钟自动重启）与 `OBS-05` 前面板 USB-C 文案已闭环。
-- **最新离线无定时在场验收镜像（待 `DU-771` 静音复验后即可用于下一次在场签收，严禁无人值守启动）**：
+- **最新离线无定时在场验收镜像（严禁无人值守启动）**：
   - `$ZIZHAN_SRC/out/next-fix-1212-v26-attended/pong-xnu-initial.img`（`cf47047e7a7ad8d1…`，GPU 核 **`gpu-v26`** `be89a761e37f…`，完整 `642,356 B` ADT，`cmdline=959 B <= 1020 B`，`chosen=179 B`，**显式 `pong_autoreset=0`**，`pong_gpu_pool_mib=1536`，经 `daily-use-regression.py` 强制拒绝 `rc=2`）。
   ```bash
   ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \

@@ -142,31 +142,36 @@ static inline void zizhan_camcc_isp_clocks_off(const ZizhanCamCcOps *o) {
     o->write(o->context, 0x04u, 0u);
 }
 
-/* Configure & lock SM8475 Lucid OLE CAM_CC_PLL3 (0x3000) at 864 MHz VCO / 432 MHz OUT_EVEN
- * (required parent_map_2 src=6 for cam_cc_ife_0_clk_src 0x11018). */
+/* Configure & lock SM8475 Lucid OLE CAM_CC_PLL3 (0x3000) at 1350 MHz VCO / 675 MHz OUT_EVEN
+ * (SVS_L1 corner in zizhan-live.dts cam_vfe0 & camcc-sm8450.c:1089; parent_map_2 src=6 for
+ * cam_cc_ife_0_clk_src 0x11018: 19.2 MHz * (0x46 + 0x5000/65536) = 1350.0 MHz, /2 = 675.0 MHz). */
 static inline int zizhan_camcc_pll3_enable(const ZizhanCamCcOps *o) {
     if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return ZizhanCamCcArgument; }
     const uint32_t base = 0x3000u;
+    const uint32_t want_l = 0x44440046u;
+    const uint32_t want_a = 0x00005000u;
     const uint32_t mode0 = o->read(o->context, base + 0x00u);
     const uint32_t op0   = o->read(o->context, base + 0x04u);
-    if ((mode0 & 1u) && (op0 & 1u) && (mode0 & 0x80000000u)) {
+    if ((mode0 & 1u) && (op0 & 1u) && (mode0 & 0x80000000u) &&
+        o->read(o->context, base + 0x10u) == want_l &&
+        o->read(o->context, base + 0x14u) == want_a) {
         o->write(o->context, base + 0x18u, o->read(o->context, base + 0x18u) | 0x3u);
         return ZizhanCamCcOk;
     }
-    o->write(o->context, base + 0x10u, 0x4444002du); /* L=0x2d -> 45 * 19.2 = 864 MHz */
-    o->write(o->context, base + 0x14u, 0x00000000u); /* ALPHA=0 */
+    o->write(o->context, base + 0x00u, o->read(o->context, base + 0x00u) & ~1u);
+    o->write(o->context, base + 0x04u, 0u);          /* STANDBY before reprogramming L/ALPHA */
+    o->write(o->context, base + 0x10u, want_l);      /* L=0x46 (70) */
+    o->write(o->context, base + 0x14u, want_a);      /* ALPHA=0x5000 (0.3125) -> 1350.0 MHz */
     o->write(o->context, base + 0x20u, 0x20485699u); /* CONFIG_CTL */
     o->write(o->context, base + 0x24u, 0x00182261u); /* CONFIG_CTL_U */
     o->write(o->context, base + 0x28u, 0x82aa299cu); /* CONFIG_CTL_U1 */
-    o->write(o->context, base + 0x18u, 0x00000400u); /* USER_CTL: post_div_even=/2 (432 MHz) */
+    o->write(o->context, base + 0x18u, 0x00000400u); /* USER_CTL: post_div_even=/2 (675 MHz) */
     o->write(o->context, base + 0x1cu, 0x00000005u); /* USER_CTL_U */
     o->write(o->context, base + 0x2cu, 0x00000000u); /* TEST_CTL */
     o->write(o->context, base + 0x30u, 0x00000003u); /* TEST_CTL_U */
     o->write(o->context, base + 0x34u, 0x00009000u); /* TEST_CTL_U1 */
     o->write(o->context, base + 0x38u, 0x00000034u); /* TEST_CTL_U2 */
 
-    o->write(o->context, base + 0x00u, o->read(o->context, base + 0x00u) & ~1u);
-    o->write(o->context, base + 0x04u, 0u);          /* STANDBY */
     o->write(o->context, base + 0x00u, o->read(o->context, base + 0x00u) | 4u); /* PLL_RESET_N */
     o->write(o->context, base + 0x04u, 1u);          /* PLL_RUN */
 
@@ -189,7 +194,11 @@ static inline void zizhan_camcc_pll3_disable(const ZizhanCamCcOps *o) {
     o->write(o->context, base + 0x04u, 0u);
 }
 
-/* Bring up full IFE_0 + CSID_0 power domain and clocks (requires titan_top_gdsc + PLL0 already on).
+/* Bring up full IFE_0 + CSID_0 power domain and SVS_L1 clocks (requires titan_top_gdsc + PLL0 on):
+ *  - fast_ahb_clk_src (0x10018): PLL0_MAIN/3 = 400 MHz (hid_div=5)
+ *  - cphy_rx_clk_src  (0x1104c): PLL0_MAIN/2.5 = 480 MHz (hid_div=4, camcc-sm8450.c:902)
+ *  - csid_clk_src     (0x13174): PLL0_MAIN/2.5 = 480 MHz (hid_div=4, camcc-sm8450.c:1019)
+ *  - ife_0_clk_src    (0x11018): PLL3_EVEN/1 = 675 MHz (hid_div=1, camcc-sm8450.c:1089)
  * Note: SM8475 VFE_0 (cam_vfe_top_ver4.c:708 / camss-vfe-680.c:111 / zizhan-live.dts cam_vfe0) has no
  * BCR reset; hot-pulsing CAM_CC_IFE_0_BCR (+0x11000) while clocks/GDSC are active desynchronizes the
  * CSID_0 <-> IFE_0 RUP/CCIF bridge so RDI0 RUP_DONE (BIT 23) never latches (rdi0=0x11e00, bytes=0/0). */
@@ -203,11 +212,16 @@ static inline int zizhan_camcc_ife0_clocks_on(const ZizhanCamCcOps *o, unsigned 
         return ZizhanCamCcTimeout;
     }
     if (stage_out) { *stage_out = 2; }
-    /* csid_clk_src (0x13174): PLL0_MAIN/3 = 400 MHz; ife_0_clk_src (0x11018): PLL3_EVEN/1 = 432 MHz */
-    if (zizhan_camcc_rcg_cfg(o, 0x13174u, 1u, 5u) ||
+    if (zizhan_camcc_rcg_cfg(o, 0x10018u, 1u, 5u) ||
+        zizhan_camcc_rcg_cfg(o, 0x1104cu, 1u, 4u) ||
+        zizhan_camcc_rcg_cfg(o, 0x13174u, 1u, 4u) ||
         zizhan_camcc_rcg_cfg(o, 0x11018u, 6u, 1u)) {
         (void)zizhan_camcc_rcg_cfg(o, 0x11018u, 0u, 1u);
         (void)zizhan_camcc_rcg_cfg(o, 0x13174u, 0u, 1u);
+        if (o->read(o->context, 0x00u) & 1u) {
+            (void)zizhan_camcc_rcg_cfg(o, 0x1104cu, 1u, 5u);
+            (void)zizhan_camcc_rcg_cfg(o, 0x10018u, 1u, 7u);
+        }
         zizhan_camcc_pll3_disable(o);
         (void)zizhan_camcc_gdsc(o, 0x11004u, 0);
         return ZizhanCamCcTimeout;
@@ -226,6 +240,10 @@ static inline int zizhan_camcc_ife0_clocks_on(const ZizhanCamCcOps *o, unsigned 
             }
             (void)zizhan_camcc_rcg_cfg(o, 0x11018u, 0u, 1u);
             (void)zizhan_camcc_rcg_cfg(o, 0x13174u, 0u, 1u);
+            if (o->read(o->context, 0x00u) & 1u) {
+                (void)zizhan_camcc_rcg_cfg(o, 0x1104cu, 1u, 5u);
+                (void)zizhan_camcc_rcg_cfg(o, 0x10018u, 1u, 7u);
+            }
             zizhan_camcc_pll3_disable(o);
             (void)zizhan_camcc_gdsc(o, 0x11004u, 0);
             return ZizhanCamCcTimeout;
@@ -243,8 +261,79 @@ static inline void zizhan_camcc_ife0_clocks_off(const ZizhanCamCcOps *o) {
     }
     (void)zizhan_camcc_rcg_cfg(o, 0x11018u, 0u, 1u);
     (void)zizhan_camcc_rcg_cfg(o, 0x13174u, 0u, 1u);
+    if (o->read(o->context, 0x00u) & 1u) {
+        (void)zizhan_camcc_rcg_cfg(o, 0x1104cu, 1u, 5u);
+        (void)zizhan_camcc_rcg_cfg(o, 0x10018u, 1u, 7u);
+    }
     zizhan_camcc_pll3_disable(o);
     (void)zizhan_camcc_gdsc(o, 0x11004u, 0);
+}
+
+/* CPAS_TOP (0x0ac13000) Q-channel wake + CAMNOC (0x0ac19000) IFE_RDI_WR real-time NIU QoS
+ * (cam_cpas_hw.c:2001-2030, cam_cpastop_hw.c:851-888, cpastop_v680_110.h:12-62, 300-337, 1291-1294).
+ * After titan_top_gdsc power-on, IFE_RDI_WR (+0x5230..+0x5248) resets to priority=0 / urgency=0 /
+ * danger=0, causing 120 Hz DPU fetches on MNOC (cam_hf_0) to starve WM24's 1.20 GB/s C-PHY bursts. */
+static inline void zizhan_cpas_camnoc_init_ife_rdi(const ZizhanCamCcOps *cpas_top,
+                                                   const ZizhanCamCcOps *camnoc) {
+    if (cpas_top && cpas_top->read && cpas_top->write) {
+        if ((cpas_top->read(cpas_top->context, 0x060u) & 1u) == 0u) {
+            cpas_top->write(cpas_top->context, 0x05cu, 1u); /* QCHANNEL_CTRL force_on */
+            if (cpas_top->pause_us) {
+                for (unsigned i = 0; i < cpas_top->polls; ++i) {
+                    if (cpas_top->read(cpas_top->context, 0x060u) & 1u) { break; }
+                    cpas_top->pause_us(cpas_top->context, 10);
+                }
+            }
+        }
+    }
+    if (!camnoc || !camnoc->write) { return; }
+    camnoc->write(camnoc->context, 0x2280u, 0x00000001u); /* CAM_NOC_SBM_FLAGOUTCLR0_LOW */
+    camnoc->write(camnoc->context, 0x2018u, 0x00000001u); /* CAM_NOC_ERL_ERRCLR_LOW */
+    camnoc->write(camnoc->context, 0x2008u, 0x00000001u); /* CAM_NOC_ERL_MAINCTL_LOW */
+    camnoc->write(camnoc->context, 0x2240u, 0x0000003eu); /* CAM_NOC_SBM_FAULTINEN0_LOW */
+    camnoc->write(camnoc->context, 0x5230u, 0x66665433u); /* IFE_RDI_WR_PRIORITYLUT_LOW */
+    camnoc->write(camnoc->context, 0x5234u, 0x66666666u); /* IFE_RDI_WR_PRIORITYLUT_HIGH */
+    camnoc->write(camnoc->context, 0x5238u, 0x00001e30u); /* IFE_RDI_WR_URGENCY_LOW */
+    camnoc->write(camnoc->context, 0x5240u, 0xffffff00u); /* IFE_RDI_WR_DANGERLUT_LOW */
+    camnoc->write(camnoc->context, 0x5248u, 0x0000000fu); /* IFE_RDI_WR_SAFELUT_LOW */
+}
+
+/* Wait for CAMNOC IFE_RDI_WR_MAXWR_LOW (+0x5220: queued[10:0], pending[22:16]) to drain to 0
+ * before power-cycling ife_0_gdsc or tearing down SMMU mappings (cam_cpas_hw.c:2774-2775). */
+static inline int zizhan_camnoc_wait_ife_rdi_idle(const ZizhanCamCcOps *camnoc) {
+    if (!camnoc || !camnoc->read || !camnoc->pause_us) { return 0; }
+    for (unsigned i = 0; i < camnoc->polls; ++i) {
+        if ((camnoc->read(camnoc->context, 0x5220u) & 0x007f07ffu) == 0u) {
+            return 0;
+        }
+        camnoc->pause_us(camnoc->context, 10);
+    }
+    return -1;
+}
+
+/* Encode an additive SM8475 RPMh BCM command word for MM0 (cam_hf_0 -> MNOC, bus_width=32 in
+ * zizhan-live.dts:27187, camnoc-axi-min-ib-bw=3.0 GB/s in zizhan-live.dts:27196) on top of any
+ * existing non-zero DRV2 display vote so DPU scanout + IMX766 1.20 GB/s bursts never contend. */
+static inline uint32_t zizhan_cam_mm0_bcm_vote(const uint8_t aux[8], uint32_t ab_kbps,
+                                               uint32_t ib_kbps, uint32_t bus_width,
+                                               uint32_t base_vote) {
+    const uint32_t commit_valid = (1u << 30) | (1u << 29);
+    if (!aux || !bus_width || aux[7] != 0u) { return 0u; }
+    const uint32_t unit = (uint32_t)aux[0] | ((uint32_t)aux[1] << 8) |
+                          ((uint32_t)aux[2] << 16) | ((uint32_t)aux[3] << 24);
+    const uint32_t conn = (uint32_t)aux[4] | ((uint32_t)aux[5] << 8);
+    if (!unit || !conn) { return 0u; }
+    uint64_t ab_u = ab_kbps ? (((uint64_t)ab_kbps * conn / bus_width) * 1000ull / unit) : 0ull;
+    uint64_t ib_u = ib_kbps ? (((uint64_t)ib_kbps * conn / bus_width) * 1000ull / unit) : 0ull;
+    if (ab_kbps && ab_u == 0ull) { ab_u = 1ull; }
+    if (ib_kbps && ib_u == 0ull) { ib_u = 1ull; }
+    const uint64_t cur_ab = ((uint64_t)base_vote >> 14) & 0x3fffull;
+    const uint64_t cur_ib = (uint64_t)base_vote & 0x3fffull;
+    ab_u += cur_ab;
+    ib_u += cur_ib;
+    if (ab_u > 0x3fffull) { ab_u = 0x3fffull; }
+    if (ib_u > 0x3fffull) { ib_u = 0x3fffull; }
+    return commit_valid | ((uint32_t)ab_u << 14) | (uint32_t)ib_u;
 }
 
 /* Power-cycle ife_0_gdsc (+0x11004) with branch clocks gated off first to hardware-reset VFE_0 / IFE_0
@@ -510,14 +599,18 @@ static inline void zizhan_csid_lite_start_rdi0_ex(const ZizhanCamCcOps *csid, ui
 }
 
 /* Full CSID_0 (0x0acb7000, qcom,csid680_110) RDI0 stream configuration matching Qualcomm
- * cam_ife_csid_hw_ver2.c + camss-csid-680.c:
+ * cam_ife_csid_common.c + cam_ife_csid_hw_ver2.c + camss-csid-680.c:
  *  - omit CSID-lite CFG0 bits 6/8 and CFG1 bit 10;
- *  - decode_raw10=0 (camss-csid-680.c:234-311 payload pass-through, cold-POR primary):
+ *  - rdi_mode=0 (legacy camss-csid-680.c:234-311):
  *    DECODE_PAYLOAD (0xf) + PACKING_MIPI (BIT 15) + default pass-through CROP/DROP (0xf << 5),
  *    ERR_RECOVERY_CFG0 (+0x514 = 0);
- *  - decode_raw10=1 (CamX native C-PHY RAW10, cam_ife_csid_common.c:244,290 + cam_ife_csid_hw_ver2.c:3246-3298):
+ *  - rdi_mode=1 (CamX official SM8475 CSID_680 RDI RAW10, cam_ife_csid_common.c:244,290 +
+ *    cam_ife_csid680.h:666 mipi_pack_supported=1 + cam_ife_csid_hw_ver2.c:3246-3298; silicon-proven viol=0):
  *    DECODE_RAW10 (0x2) + PACKING_MIPI (BIT 15), crop/drop bits 8:5 cleared, ERR_RECOVERY_CFG0 (+0x514 = 0x9)
  *    written after PATH_EN (BIT 31);
+ *  - rdi_mode=2 (CamX clean payload bypass, cam_ife_csid_common.c:226-229 + cam_ife_csid680.h:663-664):
+ *    DECODE_PAYLOAD (0xf) with PACKING_MIPI cleared (BIT 15 = 0) and crop/drop bits 8:5 cleared,
+ *    plus ERR_RECOVERY_CFG0 (+0x514 = 0x9) enabled after PATH_EN;
  *  - keep FORMAT_MEASURE_EN (CFG1 BIT 3) and FORMAT_MEASURE_CFG0/1 (+0x580/+0x584) cleared to 0:
  *    enabling +0x580 measure_pixel_line_en_mask (0x3) with expected_frame (+0x584) = 0 trips fatal
  *    BIT(13) ERROR_PIX_COUNT (fatal_err_mask 0x186004) on Line 0 (rdi0=0x813f90, top1=0x100, bytes=0/0);
@@ -525,20 +618,25 @@ static inline void zizhan_csid_lite_start_rdi0_ex(const ZizhanCamCcOps *csid, ui
  *  - assert RUP|AUP (+0x018 = 0x100010) then resume RDI0 (+0x504 = 1, RESUME_AT_FRAME_BOUNDARY). */
 static inline void zizhan_csid0_start_rdi0_vc_ex(const ZizhanCamCcOps *csid, uint8_t csiphy_id,
                                                  uint8_t lanes, uint16_t lane_assign, int is_cphy,
-                                                 uint8_t vc, int decode_raw10) {
+                                                 uint8_t vc, int rdi_mode) {
     if (!csid || !csid->read || !csid->write) {
         return;
     }
     const uint8_t ln = (lanes >= 1u && lanes <= 4u) ? lanes : (is_cphy ? 3u : 4u);
-    const uint32_t dec_fmt = decode_raw10 ? ZIZHAN_CAM_DEC_RAW10 : ZIZHAN_CAM_DEC_PAYLOAD;
+    const int is_raw10_dec = (rdi_mode == 1);
+    const int is_clean_payload = (rdi_mode == 2);
+    const uint32_t dec_fmt = is_raw10_dec ? ZIZHAN_CAM_DEC_RAW10 : ZIZHAN_CAM_DEC_PAYLOAD;
     csid->write(csid->context, 0x544u, 0u);         /* FRM_DROP_PERIOD(0) (camss-csid-680.c:248) */
     const uint32_t rdi_cfg0 = (dec_fmt << 12) |
                               (ZIZHAN_CAM_DT_RAW10 << 16) |
                               ((uint32_t)(vc & 0x1fu) << 22);
     csid->write(csid->context, 0x500u, rdi_cfg0);
-    /* RDI_CFG1: TIMESTAMP_STB_FRAME | BYTE_CNTR | TIMESTAMP | PACKING_MIPI (BIT 3 FORMAT_MEASURE_EN off) */
-    uint32_t rdi_cfg1 = (1u << 0) | (1u << 2) | (1u << 4) | (1u << 15);
-    if (!decode_raw10) {
+    /* RDI_CFG1: TIMESTAMP_STB_FRAME | BYTE_CNTR | TIMESTAMP (BIT 3 FORMAT_MEASURE_EN off) */
+    uint32_t rdi_cfg1 = (1u << 0) | (1u << 2) | (1u << 4);
+    if (!is_clean_payload) {
+        rdi_cfg1 |= (1u << 15);                     /* PACKING_MIPI only for DECODE_RAW10 or legacy camss */
+    }
+    if (!is_raw10_dec && !is_clean_payload) {
         rdi_cfg1 |= (0xfu << 5);                    /* camss-csid-680.c default pass-through CROP/DROP */
     }
     csid->write(csid->context, 0x510u, rdi_cfg1);
@@ -548,7 +646,7 @@ static inline void zizhan_csid0_start_rdi0_vc_ex(const ZizhanCamCcOps *csid, uin
     csid->write(csid->context, 0x548u, 1u);         /* IRQ_SUBSAMPLE_PATTERN */
     csid->write(csid->context, 0x504u, 0u);         /* HALT_AT_FRAME_BOUNDARY before PATH_EN */
     csid->write(csid->context, 0x500u, rdi_cfg0 | 0x80000000u);
-    csid->write(csid->context, 0x514u, decode_raw10 ? 0x9u : 0u); /* ERR_RECOVERY_CFG0 after PATH_EN */
+    csid->write(csid->context, 0x514u, (is_raw10_dec || is_clean_payload) ? 0x9u : 0u); /* ERR_RECOVERY_CFG0 */
 
     uint32_t rx0 = ((uint32_t)(ln - 1u)) | ((uint32_t)lane_assign << 4) |
                    ((uint32_t)(csiphy_id + 1u) << 20);

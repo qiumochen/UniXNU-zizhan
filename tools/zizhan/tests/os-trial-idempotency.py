@@ -290,6 +290,29 @@ class OsTrialIdempotencyTests(unittest.TestCase):
         s2 = mod.summarize_os_trial_delta("aaaa11112222", "bbbb44445555", "cccc11112222", "cccc11112222")
         self.assertIn("(unchanged)", s2)
 
+    def test_du757_dual_root_protection_and_offset_guard(self) -> None:
+        """DU-757: validate_target_root_file() blocks protected rollback root.img, missing file, and 113987584 LBA."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("os_trial_edit_du757", REPO / "tools/zizhan/mac/os-trial-edit.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(
+            mod.validate_target_root_file({"file": "/data/hackios/root-64g.img"}, {"pong_shngroot_4k": 87919104}),
+            "/data/hackios/root-64g.img",
+        )
+        for bad_state, bad_layout in (
+            ({}, None),
+            ({"file": ""}, None),
+            ({"file": "/data/hackios/root.img"}, None),
+            ({"file": "/data/hackios/./root.img"}, None),
+            ({"file": "/data/hackios/root-64g.img"}, {"pong_shngroot_4k": 113987584}),
+        ):
+            with self.assertRaises(ValueError):
+                mod.validate_target_root_file(bad_state, bad_layout)
+
 
 if __name__ == "__main__":
     unittest.main()

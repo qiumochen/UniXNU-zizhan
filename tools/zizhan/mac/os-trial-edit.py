@@ -200,10 +200,33 @@ def edit_image(image, snippet, ui=None, init=None):
         mount.rmdir()
 
 
+PROTECTED_ROLLBACK_ROOTS = ("/data/hackios/root.img",)
+PROTECTED_ROLLBACK_LBA4K = 113987584
+
+
+def validate_target_root_file(state_obj, layout_obj=None):
+    """DU-757: Refuse writing into the sealed 19.4 GiB rollback root (/data/hackios/root.img) or mismatched LBA."""
+    if not isinstance(state_obj, dict):
+        raise ValueError("resume-install.json must be a JSON object")
+    target = str(state_obj.get("file") or "").strip()
+    if not target:
+        raise ValueError("resume-install.json missing explicit 'file' target (refusing implicit fallback to root.img)")
+    norm = os.path.normpath(target)
+    if norm in PROTECTED_ROLLBACK_ROOTS or norm.endswith("/root.img"):
+        raise ValueError(f"refused writing protected rollback root image: {target}")
+    if isinstance(layout_obj, dict):
+        lba = layout_obj.get("pong_shngroot_4k") or layout_obj.get("root_lba_4k")
+        if lba is not None and int(lba) == PROTECTED_ROLLBACK_LBA4K:
+            raise ValueError(f"refused writing protected rollback root LBA4K={lba}")
+    return norm
+
+
 def install_and_verify(trial, plan, ui_sha, helper_sha):
     layout = trial / "ufs-layout.json"
+    layout_obj = json.loads(layout.read_text()) if layout.is_file() else None
     state_before = json.loads((trial / "resume-install.json").read_text())
-    file_args = ["--file", state_before["file"]] if state_before.get("file") else []
+    target_file = validate_target_root_file(state_before, layout_obj)
+    file_args = ["--file", target_file]
     run([sys.executable, str(REPO / "tools/zizhan/mac/install_pinned.py"), "--layout", str(layout),
          "--state", str(trial / "resume-install.json"), *file_args, "--resume", "--only", "OS"], cwd=ROOT)
     state = json.loads((trial / "resume-install.json").read_text())

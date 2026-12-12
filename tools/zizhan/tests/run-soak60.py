@@ -48,6 +48,7 @@ class RunSoak60Tests(unittest.TestCase):
             "zc_tag": 100,
             "drop_after_power": False,
             "power_seen": 0,
+            "power_repeat_seen": 0,
             "reboot_requested": False,
         }
 
@@ -123,6 +124,8 @@ class RunSoak60Tests(unittest.TestCase):
                     return
                 if "name=power" in self.path:
                     state["power_seen"] += 1
+                    if "repeat_after_ms=14000" in self.path:
+                        state["power_repeat_seen"] += 1
                     state["batt_mv"] -= 10
                 if self.path.startswith("/api/reboot"):
                     state["reboot_requested"] = True
@@ -167,6 +170,7 @@ class RunSoak60Tests(unittest.TestCase):
                 )
                 self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
                 self.assertTrue(state["reboot_requested"])
+                self.assertGreaterEqual(state["power_repeat_seen"], 2)
                 rep1 = json.loads((out1 / "soak60-report.json").read_text(encoding="utf-8"))
                 self.assertEqual(rep1["rounds_completed"], 2)
                 self.assertEqual(rep1["abort_reason"], "")
@@ -233,6 +237,36 @@ class RunSoak60Tests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_du759_dynamic_dhcp_rediscovery(self) -> None:
+        mod = _load_mod("run_soak60_du759", SCRIPT)
+        seen_discover = {"n": 0}
+
+        class FakeZctl:
+            def discover_host(self, _src, port=8089, require_live=True):
+                seen_discover["n"] += 1
+                return "198.51.100.126"
+
+        orig_gs = mod.get_status
+        try:
+            mod.get_status = lambda h, p, t, timeout=10.0: (
+                {"ok": True, "uptime_ms": 5000} if h == "198.51.100.126" else {"ok": False, "http": 0}
+            )
+            new_host, st = mod.wait_until_online_dynamic(
+                "198.51.100.109",
+                8089,
+                "tok",
+                src=Path("/tmp"),
+                zctl=FakeZctl(),
+                explicit_host=False,
+                max_s=1.0,
+                poll_s=0.01,
+            )
+            self.assertEqual(new_host, "198.51.100.126")
+            self.assertEqual(st.get("uptime_ms"), 5000)
+            self.assertGreaterEqual(seen_discover["n"], 1)
+        finally:
+            mod.get_status = orig_gs
 
 
 if __name__ == "__main__":

@@ -105,6 +105,41 @@ def pull_full_klog(host: str, port: int, token: str, dest: Path) -> int:
     return len(blob)
 
 
+def wait_until_online_dynamic(
+    host: str,
+    port: int,
+    token: str,
+    *,
+    src: Path,
+    zctl,
+    explicit_host: bool = False,
+    max_s: float = 25.0,
+    poll_s: float = 2.0,
+) -> tuple[str, dict]:
+    """Wait for :8089 status, dynamically rediscovering DHCP lease if host is empty or misses 4x (DU-759)."""
+    cur_host = host
+    dl = time.monotonic() + max_s
+    misses = 0
+    while True:
+        if not cur_host and not explicit_host:
+            found = zctl.discover_host(src, port=port, require_live=True)
+            if found:
+                cur_host = found
+        if cur_host:
+            st = get_status(cur_host, port, token)
+            if st.get("uptime_ms") is not None:
+                return cur_host, st
+        misses += 1
+        if not explicit_host and misses % 4 == 0:
+            found = zctl.discover_host(src, port=port, require_live=True)
+            if found and found != cur_host:
+                cur_host = found
+        rem = dl - time.monotonic()
+        if rem <= 0:
+            return cur_host, {"ok": False}
+        time.sleep(min(poll_s, rem))
+
+
 def wait_reconnect(host: str, port: int, token: str, max_s: float = 45.0, poll_s: float = 1.0) -> float:
     t0 = time.monotonic()
     while time.monotonic() - t0 < max_s:
@@ -173,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-thermal", type=int, default=3)
     ap.add_argument("--min-mv", type=int, default=3600)
     ap.add_argument("--sleep-wait-s", type=float, default=22.0)
+    ap.add_argument("--sleep-wake-ms", type=int, default=14000, help="Device-local power repeat_after_ms for Default-ON wake_s=0 images (0 disables)")
     ap.add_argument("--reconnect-timeout-s", type=float, default=45.0)
     ap.add_argument("--post-stop-s", type=float, default=6.0)
     ap.add_argument("--app-dwell-s", type=float, default=4.0)
@@ -209,14 +245,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     zctl = load_zctl()
-    host = args.host or zctl.discover_host(src, require_live=True)
+    explicit_host = bool(args.host)
+    host = args.host or zctl.discover_host(src, port=args.port, require_live=True)
     if args.initial_wait_s > 0:
-        dl = time.monotonic() + args.initial_wait_s
-        while time.monotonic() < dl:
-            st0 = get_status(host, args.port, token)
-            if st0.get("uptime_ms") is not None:
-                break
-            time.sleep(min(2.0, max(0.05, args.hb_interval_s)))
+        host, _st0 = wait_until_online_dynamic(
+            host,
+            args.port,
+            token,
+            src=src,
+            zctl=zctl,
+            explicit_host=explicit_host,
+            max_s=args.initial_wait_s,
+            poll_s=min(2.0, max(0.05, args.hb_interval_s)),
+        )
     t_start = time.monotonic()
     req(host, args.port, token, "POST", "/api/keepalive?seconds=3600")
     apps = [
@@ -294,7 +335,12 @@ def main(argv: list[str] | None = None) -> int:
                     time.sleep(min(1.5, args.app_dwell_s))
 
         sleep_sent_ts = round(time.time(), 2)
-        req(host, args.port, token, "POST", "/api/input?op=key&name=power")
+        pwr_path = (
+            f"/api/input?op=key&name=power&repeat_after_ms={int(args.sleep_wake_ms)}"
+            if int(args.sleep_wake_ms) > 0
+            else "/api/input?op=key&name=power"
+        )
+        req(host, args.port, token, "POST", pwr_path)
         if args.sleep_wait_s > 0:
             time.sleep(args.sleep_wait_s)
         reconn_s = wait_reconnect(

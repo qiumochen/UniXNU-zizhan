@@ -1577,6 +1577,17 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "AudioBT",
             "命中音频/蓝牙守护进程异常：核查无人值守静音保护（`zizhan_pulse_dry=1`）、`ZizhanAudioWakeSync.h` 唤醒同步及 `bt.dylib` IBS 3 Mbps 退避状态。",
         )
+    # 7b. DU-758: Default-ON safety guard & unattended silent-lock regression alerts
+    if "audio_output=1" in blob and any(k in blob for k in ("ZIZHAN_AUDIO_DAEMON", "ZIZHAN_AUDIO_FLOW", "ZIZHAN_AUDIO_PRM", "zizhan_pulse_dry=1")):
+        return (
+            "AudioDaemonSilent",
+            "命中静音安全红线告警（检测到 `audio_output=1`）：核查是否误传 `zizhan_audio_attended=1` 或引导了 `*-attended` 镜像，确认无人值守严格保持 `zizhan_pulse_dry=1 zizhan_haptics_dry=1`。",
+        )
+    if any(k in blob for k in ("ZIZHAN_DAILY: profile=0", "IMX766 C-PHY LOCKED ife0=1", "ZIZHAN_GNSS: RUNNING", "ZIZHAN_MPSS: RUNNING")):
+        return (
+            "DefaultOnRegression",
+            "命中默认配置回归/默认关闭守卫意外激活：核查 `ZizhanDailyProfile.h` 开关、`boot-args` 与 `zizhan-klog-doctor.py` `defaulton_profile_audit` 审计结果。",
+        )
     # 8. DU-265: EXC_RESOURCE & Background Telemetry Daemon
     if category == "EXC_RESOURCE" or exc == "EXC_RESOURCE":
         return (

@@ -558,6 +558,32 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertEqual(by_proc["bluetoothd"]["triage_family"], "AudioBT")
             self.assertIn("bt.dylib", by_proc["bluetoothd"]["remediation_hint"])
 
+    def test_du758_defaulton_and_silent_audio_families(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-du758-") as td:
+            td_p = Path(td)
+            log_p = td_p / "du758.txt"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: AudioCheck[301] exception=6 code=0x0/0x0 pc=0x181234200 lr=0x181234204 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=ZIZHAN_AUDIO_DAEMON: READY audio_output=1",
+                        "Pong UI crash: ProfileCheck[302] exception=6 code=0x0/0x0 pc=0x181234300 lr=0x181234304 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=ZIZHAN_DAILY: profile=0 unexpected fallback",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "du758.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_proc = {c["process"]: c for c in doc["crashes"]}
+            self.assertEqual(by_proc["AudioCheck"]["triage_family"], "AudioDaemonSilent")
+            self.assertIn("zizhan_pulse_dry=1", by_proc["AudioCheck"]["remediation_hint"])
+            self.assertEqual(by_proc["ProfileCheck"]["triage_family"], "DefaultOnRegression")
+            self.assertIn("defaulton_profile_audit", by_proc["ProfileCheck"]["remediation_hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

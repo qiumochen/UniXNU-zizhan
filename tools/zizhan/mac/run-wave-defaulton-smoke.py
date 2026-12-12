@@ -297,11 +297,18 @@ def run_smoke(
     log["shots"]["03-post-sleep.png"] = client.screenshot(shots / "03-post-sleep.png")
     log["steps"].append({"step": "deep_sleep_wake", "ok": True})
 
-    # 7. Pull klog + verify-wave + Default-ON klog proof matrix
+    # 7. Pull full paginated klog + verify-wave + Default-ON klog proof matrix
     klog_path = out_dir / "klog.txt"
-    log["klog_http"] = client.klog(klog_path)
     zctl = load_zctl()
-    verify = zctl.verify_wave_artifacts(out_dir, wave_name="wave-defaulton-main-smoke")
+    if hasattr(zctl, "ZizhanClient") and hasattr(zctl, "fetch_klog_bytes"):
+        zcli = zctl.ZizhanClient(client.host, client.port, client.token, 30.0)
+        raw_klog = zctl.fetch_klog_bytes(zcli, tail_bytes=2 * 1024 * 1024)
+        klog_path.parent.mkdir(parents=True, exist_ok=True)
+        klog_path.write_bytes(raw_klog)
+        log["klog_http"] = 200 if raw_klog else 0
+    else:
+        log["klog_http"] = client.klog(klog_path)
+    verify = zctl.verify_wave_dir(out_dir, allow_boot_dhcp_warn=True)
     (out_dir / "verify-wave.json").write_text(json.dumps(verify, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     klog_text = klog_path.read_text(encoding="utf-8", errors="replace") if klog_path.is_file() else ""
     proof = check_defaulton_klog_proof(klog_text, verify)

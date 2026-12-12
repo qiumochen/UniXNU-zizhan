@@ -88,6 +88,7 @@ static IMP phone_prepare_original;
 static Ivar phone_provider_ivar;
 static IMP phone_layout_original;
 static bool (*phone_gestalt_bool_original)(CFStringRef);
+static CFTypeRef (*phone_gestalt_copy_original)(CFStringRef,uint32_t *);
 static CFMutableDictionaryRef (*service_matching)(const char *);
 static uint32_t (*matching_service)(uint32_t,CFDictionaryRef);
 static int (*release_service)(uint32_t);
@@ -1235,9 +1236,36 @@ static bool phone_gestalt_bool(CFStringRef key)
     }
     return phone_gestalt_bool_original(key);
 }
+/* OBS-08: SBApplicationRestrictionController checks SBAppTags (still-camera /
+ * front-facing-camera) via MGCopyMultipleAnswers -> internal sub_19ceec2ac
+ * (offset 0x12ac in 22H374 libMobileGestalt.dylib), bypassing MGGetBoolAnswer.
+ * Hooking sub_19ceec2ac covers MGCopyMultipleAnswers, MGCopyAnswer,
+ * MGCopyAnswerWithError, and MGGetBoolAnswer through one single bottleneck. */
+static CFTypeRef phone_gestalt_copy(CFStringRef key,uint32_t *out_type)
+{
+    if(key && !boot_option("zizhan_gestalt_camera=0") && !boot_option("zizhan_cam_stream=0") &&
+       (!boot_option("zizhan_daily=0") || boot_option("zizhan_gestalt_camera=1") || boot_option("zizhan_cam_stream=1"))) {
+        char kbuf[64];
+        if(CFStringGetCString(key,kbuf,(CFIndex)sizeof(kbuf),kCFStringEncodingUTF8) &&
+           zizhan_gestalt_is_camera_cap_key(kbuf)) {
+            if(out_type) {
+                *out_type=0xb; /* kMGTypeBoolean */
+            }
+            static unsigned cam_copy_logged;
+            if(__atomic_fetch_add(&cam_copy_logged,1u,__ATOMIC_RELAXED)<6u) {
+                fprintf(stderr,"Pong UI18: MobileGestalt copy camera capability %s -> true\n",kbuf);
+            }
+            return kCFBooleanTrue;
+        }
+    }
+    return phone_gestalt_copy_original(key,out_type);
+}
 static void phone_gestalt_image(const struct mach_header *header,intptr_t slide)
 {
-    if(!gestalt_process || phone_gestalt_bool_original || header->magic!=MH_MAGIC_64)return;
+    if(!gestalt_process || (phone_gestalt_bool_original && phone_gestalt_copy_original) ||
+       header->magic!=MH_MAGIC_64) {
+        return;
+    }
     static const uint8_t uuid[16]={0xbe,0xed,0x77,0xde,0x98,0x7a,0x34,0x7e,
                                  0xad,0xa9,0x88,0x63,0x4a,0x6b,0xe5,0x6a};
     const struct mach_header_64 *h=(const void *)header;
@@ -1257,24 +1285,53 @@ static void phone_gestalt_image(const struct mach_header *header,intptr_t slide)
     }
     gestalt_identity=!strcmp(product,"iPhone17,1")?1:(!strcmp(product,"iPad7,12")?2:0);
     if(!gestalt_identity)return;
-    const uintptr_t offset=0xf00,entry=(uintptr_t)header+offset;
-    // Four position-independent prologue instructions from MGGetBoolAnswer.
-    static const uint32_t expected[]={0xd100c3ff,0xa9014ff4,0xa9027bfd,0x910083fd};
-    if(!executable_image_range((const void *)header,slide,entry,sizeof(expected)) ||
-       memcmp((const void *)entry,expected,sizeof(expected)))return;
-    vm_address_t trampoline=0;
-    if(vm_allocate(mach_task_self(),&trampoline,vm_page_size,VM_FLAGS_ANYWHERE)!=KERN_SUCCESS)return;
-    uint32_t back[]={0x58000050,0xd61f0200,(uint32_t)(entry+16),(uint32_t)((entry+16)>>32)};
-    memcpy((void *)trampoline,expected,16);memcpy((void *)(trampoline+16),back,16);
-    sys_icache_invalidate((void *)trampoline,32);
-    if(vm_protect(mach_task_self(),trampoline,vm_page_size,FALSE,VM_PROT_READ|VM_PROT_EXECUTE)!=KERN_SUCCESS) {
-        (void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);return;
+    if(!phone_gestalt_bool_original) {
+        const uintptr_t offset=0xf00,entry=(uintptr_t)header+offset;
+        // Four position-independent prologue instructions from MGGetBoolAnswer.
+        static const uint32_t expected[]={0xd100c3ff,0xa9014ff4,0xa9027bfd,0x910083fd};
+        if(executable_image_range((const void *)header,slide,entry,sizeof(expected)) &&
+           !memcmp((const void *)entry,expected,sizeof(expected))) {
+            vm_address_t trampoline=0;
+            if(vm_allocate(mach_task_self(),&trampoline,vm_page_size,VM_FLAGS_ANYWHERE)==KERN_SUCCESS) {
+                uint32_t back[]={0x58000050,0xd61f0200,(uint32_t)(entry+16),(uint32_t)((entry+16)>>32)};
+                memcpy((void *)trampoline,expected,16);memcpy((void *)(trampoline+16),back,16);
+                sys_icache_invalidate((void *)trampoline,32);
+                if(vm_protect(mach_task_self(),trampoline,vm_page_size,FALSE,VM_PROT_READ|VM_PROT_EXECUTE)==KERN_SUCCESS) {
+                    const uintptr_t replacement=(uintptr_t)phone_gestalt_bool;
+                    uint32_t jump[]={0x58000050,0xd61f0200,(uint32_t)replacement,(uint32_t)(replacement>>32)};
+                    phone_gestalt_bool_original=(bool(*)(CFStringRef))trampoline;
+                    if(!install_compositor_code(header,slide,offset,expected,jump,sizeof(expected),"MobileGestalt Dynamic Island")) {
+                        phone_gestalt_bool_original=NULL;(void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+                    }
+                } else {
+                    (void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+                }
+            }
+        }
     }
-    const uintptr_t replacement=(uintptr_t)phone_gestalt_bool;
-    uint32_t jump[]={0x58000050,0xd61f0200,(uint32_t)replacement,(uint32_t)(replacement>>32)};
-    phone_gestalt_bool_original=(bool(*)(CFStringRef))trampoline;
-    if(!install_compositor_code(header,slide,offset,expected,jump,sizeof(expected),"MobileGestalt Dynamic Island")) {
-        phone_gestalt_bool_original=NULL;(void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+    if(!phone_gestalt_copy_original) {
+        const uintptr_t offset=0x12ac,entry=(uintptr_t)header+offset;
+        // Four position-independent prologue instructions from internal _MGCopyAnswer helper (sub_19ceec2ac).
+        static const uint32_t expected[]={0xd101c3ff,0xa9035ff8,0xa90457f6,0xa9054ff4};
+        if(executable_image_range((const void *)header,slide,entry,sizeof(expected)) &&
+           !memcmp((const void *)entry,expected,sizeof(expected))) {
+            vm_address_t trampoline=0;
+            if(vm_allocate(mach_task_self(),&trampoline,vm_page_size,VM_FLAGS_ANYWHERE)==KERN_SUCCESS) {
+                uint32_t back[]={0x58000050,0xd61f0200,(uint32_t)(entry+16),(uint32_t)((entry+16)>>32)};
+                memcpy((void *)trampoline,expected,16);memcpy((void *)(trampoline+16),back,16);
+                sys_icache_invalidate((void *)trampoline,32);
+                if(vm_protect(mach_task_self(),trampoline,vm_page_size,FALSE,VM_PROT_READ|VM_PROT_EXECUTE)==KERN_SUCCESS) {
+                    const uintptr_t replacement=(uintptr_t)phone_gestalt_copy;
+                    uint32_t jump[]={0x58000050,0xd61f0200,(uint32_t)replacement,(uint32_t)(replacement>>32)};
+                    phone_gestalt_copy_original=(CFTypeRef(*)(CFStringRef,uint32_t *))trampoline;
+                    if(!install_compositor_code(header,slide,offset,expected,jump,sizeof(expected),"MobileGestalt Copy Camera")) {
+                        phone_gestalt_copy_original=NULL;(void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+                    }
+                } else {
+                    (void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
+                }
+            }
+        }
     }
 }
 

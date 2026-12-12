@@ -66,6 +66,12 @@ class RunWaveDefaultOnSmokeTest(unittest.TestCase):
         self.assertTrue(st.get("ok"))
         self.assertEqual(fc.host, "198.51.100.126")
 
+    def test_smoke_uses_paginated_klog_and_verify_wave_dir(self) -> None:
+        src = (ROOT / "tools/zizhan/mac/run-wave-defaulton-smoke.py").read_text(encoding="utf-8")
+        self.assertIn("fetch_klog_bytes", src)
+        self.assertIn("verify_wave_dir", src)
+        self.assertNotIn("verify_wave_artifacts", src)
+
 
 if __name__ == "__main__":
     unittest.main()

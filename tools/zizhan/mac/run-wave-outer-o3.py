@@ -137,11 +137,70 @@ def analyze_o3_klog(text: str) -> dict[str, Any]:
     }
 
 
+def ensure_awake(cli: OuterO3Client, settle_s: float = 1.8) -> dict[str, Any]:
+    st = cli.json_req("GET", "/api/status")
+    if st.get("inner_display_pwr", 1) == 0:
+        cli.json_req("POST", "/api/input", {"op": "key", "name": "power", "ms": 80})
+        if settle_s > 0:
+            time.sleep(settle_s)
+        st = cli.json_req("GET", "/api/status")
+    return st
+
+
+def wait_springboard_ready(
+    cli: OuterO3Client,
+    panel: str,
+    start_seq: int,
+    *,
+    timeout_s: float = 40.0,
+    tap_interval_s: float = 3.5,
+    poll_s: float = 1.0,
+) -> tuple[bool, float, int]:
+    """Wait until SpringBoard emits post-respring lockdate layout while keeping the display awake."""
+    t0 = time.monotonic()
+    last_tap = t0
+    seq = start_seq
+    tap_x, tap_y = (540, 300) if panel == "outer" else (1080, 300)
+    while (time.monotonic() - t0) < timeout_s:
+        try:
+            _, hdrs, raw = cli.req("GET", "/api/klog", {"since": str(seq), "max": "65536"}, timeout=6.0)
+            nseq = int(hdrs.get("x-zizhan-next-seq", str(seq)))
+            if nseq > seq:
+                seq = nseq
+            if raw:
+                txt = raw.decode("utf-8", errors="replace")
+                if "Zizhan lockdate: layout" in txt or "SBFLockScreenDateView frame=" in txt:
+                    return True, round(time.monotonic() - t0, 2), seq
+        except Exception:
+            pass
+        now = time.monotonic()
+        if tap_interval_s <= 0 or (now - last_tap) >= tap_interval_s:
+            last_tap = now
+            try:
+                st = cli.json_req("GET", "/api/status", timeout=4.0)
+                if st.get("inner_display_pwr", 1) == 0:
+                    cli.json_req("POST", "/api/input", {"op": "key", "name": "power", "ms": 80}, timeout=4.0)
+                else:
+                    cli.json_req(
+                        "POST",
+                        "/api/input",
+                        {"op": "tap", "panel": panel, "x": tap_x, "y": tap_y, "ms": 50},
+                        timeout=4.0,
+                    )
+            except Exception:
+                pass
+        if poll_s > 0:
+            time.sleep(poll_s)
+    return False, round(time.monotonic() - t0, 2), seq
+
+
 def run_wave_outer_o3(
     cli: OuterO3Client,
     out_dir: Path,
     *,
     respring_tap_interval_s: float = 3.5,
+    respring_timeout_s: float = 40.0,
+    respring_poll_s: float = 1.0,
     settle_s: float = 2.0,
     reconnect_timeout_s: float = 45.0,
     reconnect_initial_delay_s: float = 1.0,
@@ -155,11 +214,7 @@ def run_wave_outer_o3(
     cli.json_req("POST", "/api/keepalive", {"seconds": 900})
 
     # Pre-fold unlocked inner check
-    st0 = cli.json_req("GET", "/api/status")
-    if st0.get("inner_display_pwr", 1) == 0:
-        cli.json_req("POST", "/api/input", {"op": "key", "name": "power", "ms": 80})
-        if settle_s > 0:
-            time.sleep(settle_s)
+    ensure_awake(cli, settle_s=settle_s)
     cli.json_req(
         "POST",
         "/api/input",
@@ -168,6 +223,9 @@ def run_wave_outer_o3(
     if settle_s > 0:
         time.sleep(settle_s)
     report["steps"].append({"step": "01-inner-pre-fold", "shot": save_shot(cli, "inner", shots_dir / "01-inner-pre-fold.png")})
+
+    # Capture current klog cursor before fold=closed
+    pre_enter_seq = int(cli.json_req("GET", "/api/status").get("klog_total_bytes") or 0)
 
     # Fold closed -> O-3 native 1080x2520
     try:
@@ -192,25 +250,24 @@ def run_wave_outer_o3(
         return report
 
     cli.json_req("POST", "/api/keepalive", {"seconds": 900})
-    for _ in range(3):
-        if respring_tap_interval_s > 0:
-            time.sleep(respring_tap_interval_s)
-        try:
-            cli.json_req("POST", "/api/input", {"op": "tap", "panel": "outer", "x": 540, "y": 500, "ms": 50})
-        except Exception:
-            pass
+    sb_ready_e, sb_wait_e, _ = wait_springboard_ready(
+        cli,
+        "outer",
+        pre_enter_seq,
+        timeout_s=respring_timeout_s,
+        tap_interval_s=respring_tap_interval_s,
+        poll_s=respring_poll_s,
+    )
+    report["o3_enter"]["springboard_ready"] = sb_ready_e
+    report["o3_enter"]["springboard_wait_s"] = sb_wait_e
     if settle_s > 0:
         time.sleep(settle_s)
 
-    st_mid = cli.json_req("GET", "/api/status")
-    if st_mid.get("inner_display_pwr", 1) == 0:
-        cli.json_req("POST", "/api/input", {"op": "key", "name": "power", "ms": 80})
-        if settle_s > 0:
-            time.sleep(settle_s)
-        st_mid = cli.json_req("GET", "/api/status")
+    st_mid = ensure_awake(cli, settle_s=settle_s)
     report["steps"].append({"step": "02-outer-lockscreen", "status": st_mid, "shot": save_shot(cli, "outer", shots_dir / "02-outer-lockscreen.png")})
 
     for _ in range(2):
+        ensure_awake(cli, settle_s=settle_s)
         cli.json_req(
             "POST",
             "/api/input",
@@ -220,20 +277,25 @@ def run_wave_outer_o3(
             time.sleep(settle_s)
     report["steps"].append({"step": "03-outer-homescreen", "shot": save_shot(cli, "outer", shots_dir / "03-outer-homescreen.png")})
 
+    ensure_awake(cli, settle_s=settle_s)
     op_set = cli.json_req("POST", "/api/open", {"target": "bundle:com.apple.Preferences"})
     if settle_s > 0:
         time.sleep(settle_s * 1.5)
     report["steps"].append({"step": "04-outer-settings", "open": op_set, "shot": save_shot(cli, "outer", shots_dir / "04-outer-settings.png")})
 
+    ensure_awake(cli, settle_s=settle_s)
     tap_res = cli.json_req("POST", "/api/input", {"op": "tap", "panel": "outer", "x": 540, "y": 1100, "ms": 70})
     if settle_s > 0:
         time.sleep(settle_s)
     report["steps"].append({"step": "05-outer-settings-tapped", "tap": tap_res, "shot": save_shot(cli, "outer", shots_dir / "05-outer-settings-tapped.png")})
 
+    ensure_awake(cli, settle_s=settle_s)
     op_saf = cli.json_req("POST", "/api/open", {"target": "bundle:com.apple.mobilesafari"})
     if settle_s > 0:
         time.sleep(settle_s * 1.5)
     report["steps"].append({"step": "06-outer-safari", "open": op_saf, "shot": save_shot(cli, "outer", shots_dir / "06-outer-safari.png")})
+
+    pre_restore_seq = int(cli.json_req("GET", "/api/status").get("klog_total_bytes") or 0)
 
     # Restore inner 2160x1916
     try:
@@ -257,18 +319,17 @@ def run_wave_outer_o3(
         (out_dir / "o3-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         return report
 
-    for _ in range(3):
-        if respring_tap_interval_s > 0:
-            time.sleep(respring_tap_interval_s)
-        try:
-            cli.json_req("POST", "/api/input", {"op": "tap", "panel": "inner", "x": 1080, "y": 300, "ms": 50})
-        except Exception:
-            pass
-    st_i = cli.json_req("GET", "/api/status")
-    if st_i.get("inner_display_pwr", 1) == 0:
-        cli.json_req("POST", "/api/input", {"op": "key", "name": "power", "ms": 80})
-        if settle_s > 0:
-            time.sleep(settle_s)
+    sb_ready_r, sb_wait_r, _ = wait_springboard_ready(
+        cli,
+        "inner",
+        pre_restore_seq,
+        timeout_s=respring_timeout_s,
+        tap_interval_s=respring_tap_interval_s,
+        poll_s=respring_poll_s,
+    )
+    report["o3_restore"]["springboard_ready"] = sb_ready_r
+    report["o3_restore"]["springboard_wait_s"] = sb_wait_r
+    ensure_awake(cli, settle_s=settle_s)
     cli.json_req(
         "POST",
         "/api/input",

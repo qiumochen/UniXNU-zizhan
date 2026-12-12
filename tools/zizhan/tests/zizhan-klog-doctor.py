@@ -963,7 +963,7 @@ class KlogDoctorHostTests(unittest.TestCase):
                         "ZIZHAN_OUTER_NATIVE: frame #326 1080x2520 stride=4352 rows=2520 dst=0xb8fc9900",
                         "ZIZHAN_OUTER_TOUCH_LIVE: DOWN events=14 posted=14 hud_taps=0 toggles=0 zooms=0 swipes=0/0 blocks=0 bar=0 vol=0 home=0 restored=1 irq_end=1",
                         "ZIZHAN_CAM_STREAM: IMX766 DIAG rdi0=0x811f90 top=0x100",
-                        "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG3 rup_clr=0x0 cfg1=0x0 fmc0=0x0 hc=0x0 vc=0x0 dbg0=0x0 iso=0x0 fsr=0x0 gfsr=0x0 far=0x0 s0=12345678/00000000/00000000",
+                        "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG3 rup_clr=1 cfg1=0x81f5 fmc0=0x0 hc=0xffff0000 vc=0x3fff0000 dbg0=0x0 iso=0x0 fsr=0x400 gfsr=0x0 far=0x0 s0=0x10101010/0x30100f10/0x0",
                         "ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=1 mode=0 bd=0x4000",
                     ]
                 )

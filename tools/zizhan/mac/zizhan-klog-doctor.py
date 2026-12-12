@@ -1234,7 +1234,7 @@ def _extract_camera_imx766(console_text: str) -> dict[str, Any]:
         mbd = re.search(r"\b(?:bd|buf_done)=0x([0-9a-fA-F]+)\b", ln)
         if mbd and int(mbd.group(1), 16) != 0:
             buf_done_seen = True
-        ms0 = re.search(r"\bs0=([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)\b", ln)
+        ms0 = re.search(r"\bs0=(?:0x)?([0-9a-fA-F]+)/(?:0x)?([0-9a-fA-F]+)/(?:0x)?([0-9a-fA-F]+)\b", ln)
         if ms0 and any(int(g, 16) != 0 for g in ms0.groups()):
             dram_words_nonzero = True
     locked_ife0 = bool(re.search(r"IMX766 C-PHY LOCKED[^\r\n]*\bife0=1\b", console_text))

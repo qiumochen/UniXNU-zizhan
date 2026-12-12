@@ -42,6 +42,8 @@ class TestRunWaveOuterO3(unittest.TestCase):
                 "MiniIOMobileFramebuffer: O-3 soft-reload backboardd signaled (target=1080x2520)\n"
                 "ZIZHAN_OUTER_NATIVE: frame #1 1080x2520 stride=4352 rows=2520 dst=0xb8fc9900\n"
                 "ZIZHAN_OUTER_NATIVE: frame #326 1080x2520 stride=4352 rows=2520 dst=0xb8fc9900\n"
+                "Zizhan lockdate: layout #1 landscapeFont=0 mode=0\n"
+                "Zizhan lockdate: view L0 SBFLockScreenDateView frame=0.0/0.0/540.0/1260.0\n"
                 "MiniIOMobileFramebuffer: O-3 single TimingElement published (2160x1916 ID=1)\n"
                 "MiniIOMobileFramebuffer: O-3 soft-reload backboardd signaled (target=2160x1916)\n"
                 "ZIZHAN_OUTER_TOUCH_LIVE: DOWN events=14 posted=14\n"
@@ -101,20 +103,25 @@ class TestRunWaveOuterO3(unittest.TestCase):
                     cli,
                     Path(td) / "pass",
                     respring_tap_interval_s=0.0,
+                    respring_timeout_s=2.0,
+                    respring_poll_s=0.0,
                     settle_s=0.0,
                     reconnect_initial_delay_s=0.0,
                     reconnect_poll_s=0.0,
                 )
                 self.assertTrue(r1["ok"])
+                self.assertTrue(r1["o3_enter"]["springboard_ready"])
                 self.assertEqual(r1["o3_health"]["native_frame_max"], 326)
                 self.assertEqual(r1["o3_health"]["outer_touch_posted"], 14)
-                self.assertGreaterEqual(state["outer_taps"], 6)
+                self.assertGreaterEqual(state["outer_taps"], 3)
 
                 state["klog"] += "PONG WIFI: link down reason=4\n"
                 r2 = mod.run_wave_outer_o3(
                     cli,
                     Path(td) / "fail_wifi",
                     respring_tap_interval_s=0.0,
+                    respring_timeout_s=2.0,
+                    respring_poll_s=0.0,
                     settle_s=0.0,
                     reconnect_initial_delay_s=0.0,
                     reconnect_poll_s=0.0,

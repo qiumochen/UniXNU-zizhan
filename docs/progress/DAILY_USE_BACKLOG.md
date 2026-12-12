@@ -25,7 +25,7 @@
 | 相机基础 | 原版 `Camera.app` UIKit 取景器 0 崩溃；小米原厂 CamX 标定软 ISP v2（暗光 `C=0.0..0.1` 零偏色） | `overnight-1209-v5`、`overnight-1209-v6` |
 | 系统 App & 跨进程 | `0054` `IOSurfaceSharedEvent` Selector 36/38 + 共享 4 KiB 原子页实机工作；18/18 系统 App 冒烟全通 0 崩溃（含 `Maps`） | `overnight-1209-v6`、[12-09 记录](2026-12-09-overnight-cam-apps-vpuenc.md) |
 | 第三方脱壳 App | `thid_should_crash=0` 放行第三方崩溃 SDK；5/5 中文脱壳 IPA 实机安装；`Kumone` / `Bilibili` / `小红书` 3/5 冷启渲染 PASS | `overnight-1209-v7`、[12-09 记录](2026-12-09-overnight-cam-apps-vpuenc.md) |
-| 运维与自救 | 后置 USB-A 无人值守 `boot.sh`/`cycle.sh` + Android 局域网双通道常驻自救（`:8090` HTTP + `:5555` Wireless ADB，跨冷重启自启 PASS） | [12-09 记录](2026-12-09-overnight-cam-apps-vpuenc.md) |
+| 运维与自救 | 前面板 USB-C（Apple Hub `ppps`）无人值守 `boot.sh`/`cycle.sh`（强制 `--pre-reset-dwc3`）+ Android 局域网双通道常驻自救（`:8090` HTTP + `:5555` Wireless ADB，跨冷重启自启 PASS） | [12-09 记录](2026-12-09-overnight-cam-apps-vpuenc.md) |
 
 ---
 
@@ -1397,8 +1397,8 @@
 | **DU-738** | 零附加功能 boot-args 100% 静音镜像离线打包校验（`out/main-defaulton-v25-silent`, `chosen=135 B`, `feat_args=[]`）+ 同步刷新离线在场验收包 `out/next-fix-1212-v25-attended` + `HUMAN_CHECKLIST.md` | 双镜像静态门禁 PASS（attended `rc=2` 拦截） | `cmdline<=1020 B`, `ADT>600 KB`, `dups=[]`, `feat_args=[]` | `DONE` | 2026-12-12：`main-defaulton-v25-silent`（`f0ce11c4`, `chosen=135 B`, `ADT=642,312 B`）与 `next-fix-1212-v25-attended`（`c4678996`, `chosen=163 B`, `ADT=642,236 B`, `rc=2`）全检 PASS |
 | **DU-739** | 零附加功能 boot-args 100% 静音首启 `klog` 实机验真（`wave-defaulton-main-v25-r1`, `2mfws28p` 第 17/17 免拔插） | `klog.txt`（`1.07 MB`）全套默认开关激活与 19.09 分钟 `<1 W` 深睡零崩溃实证 | 8 组新增默认开关全部激活、全部默认关闭守卫未启动、0 崩溃 | `DONE` | 2026-12-12 `07:42–08:05 CST`：`wave-defaulton-main-v25-r1` 实证 `ZIZHAN_DAILY: profile=1`、`1,145,337 ms` 深睡 `cpu_off_fail=0`、`1450mA`、`SLPI RUNNING + gyro/compass(legacy) opened`、`BT mode=4`、`AUDIO_DAEMON READY audio_output=0`、`CAM raw10=1`、`PONG VRR enabled to60=3/to120=2/err=0`、`VPU-05 PASS`、`U-04 9983 MiB` |
 | **DU-740** | 设备解冻后执行交互解锁版零附加功能参数静音冒烟（`run-wave-defaulton-smoke.py`，动态 DHCP IP 重发现）补齐 `GFXPROBE 6/6` + `FULLSMOKE 9/9` + `camera/sweep` + `sensors40` + 1× `deep_sleep_wake` + 4 张解锁截屏 | `wave-defaulton-main-v25-final/{summary,verify-wave,klog,shots}` | `defaulton_proof.all_pass=true` + 4 张解锁截屏目视 PASS | `TODO` | 当前设备为 Yuxuan 人工在场验收冻结，解冻后第一优先执行 |
-| **DU-741** | 通过标准 GitHub PR（PR #5）将 `wip/2026-12-06-fix-cb-cm-wifi` 合入 `origin/main`（等待 4/4 CI 全绿后合入，零修改密封锚点 `UniXNU-zizhan`）并交付四段式汇总报告 | `origin/main` 最新 SHA + 4/4 全绿 CI URL | 零冲突合入、CI 4/4 全绿、密封锚点零改动 | `TODO` | PR 说明底稿已预备于 `$ZIZHAN_SRC/work/pr5-main-merge-body.md`，待 `DU-740` 后即刻开 PR 合并 |
-| **DU-742** | 吸纳 Yuxuan `next-fix-1212-v25-attended` 人工在场验收反馈，更新 `PARK-01..07` 状态并针对暴露的主观/实机细节立刻立项修复 | 台账与 `HUMAN_CHECKLIST.md` 同步 | 逐条落档并闭环所有可修复缺陷 | `TODO` | 等待监工回传 Yuxuan 在场验收结果 |
+| **DU-741** | 通过标准 GitHub PR（PR #5）将 `wip/2026-12-06-fix-cb-cm-wifi` 合入 `origin/main`（等待 4/4 CI 全绿后合入，零修改密封锚点 `UniXNU-zizhan`）并交付四段式汇总报告 | `origin/main` 最新 SHA + 4/4 全绿 CI URL | 零冲突合入、CI 4/4 全绿、密封锚点零改动 | `TODO` | 2026-12-12 09:48 监工指令暂缓合并 `main`，待 Phase 48 `OBS-01..08` 全修 + 静音实机验真 + 刷新无定时在场包后即刻开 PR #5 |
+| **DU-742** | 吸纳 Yuxuan `next-fix-1212-v25-attended` 人工在场验收反馈，更新 `PARK-01..07` 状态并针对暴露的主观/实机细节立刻立项修复 | 台账与 `HUMAN_CHECKLIST.md` 同步 | 逐条落档并闭环所有可修复缺陷 | `DONE` | 2026-12-12 09:46：已吸纳 Yuxuan 人工验收结论——`PARK-01`（双扬/听筒/音量键/震动）**签收 `DONE / PASS`**、`PARK-07`（iCloud/APNs）拍板**维持 `PARKED` 暂放**、`PARK-02`（相机白天画质）因 `OBS-08` 缺图标顺延；现场活捉的 8 项真缺陷（`OBS-01..08`）已拆分为 Phase 48（`DU-763..DU-772`）逐条根治 |
 | **DU-743** | 审计并修复 `wave-phase43-v2-unlocked` 15 应用高压期间捕获的 `Maps` 1× `-[NBRenderEncoder setDepthClipMode:]` 未实现/兼容性告警，补齐纯主机单测 | `ui_compat18.c` / Metal render encoder 守卫核查 + 回归单测 | `check-display-host.py` + `check-daily-use-host.py` + arm64 `-Werror` PASS | `TODO` | 冻结期纯主机高优先项 |
 | **DU-744** | 将 `run-wave-defaulton-smoke.py` 验证通过的「4 次未命中自动调用 `zctl.discover_host(..., require_live=True)` 动态重发现新 DHCP 租约」加固逻辑同步推广至 `run-wave-{phase43,vrr10,gyromag2}.py` 与 `run-soak60.py` + 回归单测 | 全部波次脚本彻底免疫路由器 DHCP 换 IP | `tests/run-wave-*.py` 全绿 | `DONE` | 2026-12-12：已同步加固 `run-wave-{defaulton-smoke,phase43,vrr10,gyromag2}.py` 动态重发现逻辑，全部 wave 单测全绿 |
 | **DU-745** | 为 `tools/zizhan/mac/zctl.py` `discover_host()` 新增「缓存主机连不通时自动清理/覆盖陈旧 `.zizhan-dbg-host`」与多子网安全边界单测 | 避免不同轮次间残留过期 LAN IP | `tests/zctl-health.py` 全绿 | `DONE` | 2026-12-12：已在 `tests/zctl-health.py` 补齐 `test_du745_discover_host_overwrites_stale_cache_on_dhcp_change` 验证陈旧缓存覆盖与 `require_live=True` 拒返旧地址（28/28 PASS） |
@@ -1425,21 +1425,38 @@
 | **DU-759** | 校验 `tools/zizhan/mac/run-soak60.py` 与 4 个 `run-wave-*.py` 的参数/动态 DHCP 重发现与断链熔断逻辑一致性，为 `run-soak60.py` 同步补齐 4 次未命中动态重发现 + 单测 | 60 分钟长稳拷机同样免疫路由器 DHCP 租约漂移 | `tests/run-soak60.py` PASS | `DONE` | 2026-12-12：为 `tools/zizhan/mac/run-soak60.py` 补齐 `wait_until_online_dynamic()` 动态 DHCP 重发现与默认 `--sleep-wake-ms 14000`（支持默认化 `zizhan_sleep_wake_s=0` 镜像设备端自唤醒），`tests/run-soak60.py` 3/3 PASS |
 | **DU-760** | 审计并更新公开文档 `docs/COMPAT-FIXES-INDEX.zh.md` 纳入 XNU `0057`/`0058`、`EAGAIN->EBUSY` 与默认化配置映射（0 断链 0 隐私泄露） | 公开索引与 `main` 代码完全同步 | `repo-hygiene.py` 5/5 PASS | `DONE` | 2026-12-12：已更新 `docs/COMPAT-FIXES-INDEX.zh.md` 补充 `ZizhanDailyProfile.h` 默认化表与全部最新运维/审计工具映射，`repo-hygiene.py` 5/5 PASS |
 | **DU-761** | 【PR #5 合入后】实施 `DU-743`（在 XNU `0047` 系统应用注入白名单纳入 `Maps` 使 `NBRenderEncoder setDepthClipMode:` 守卫生效），双核编过并在后续静音窗口实机验证 `Maps` 0 告警 | `Maps` 100% 零 `setDepthClipMode:` 告警 | 双 defconfig + `xnu-patch-format` + 实机验证 PASS | `TODO` | 严格排在 PR #5 合并后 |
-| **DU-762** | Phase 47 全套主机回归 + `porting-record` + GitHub Actions 4/4 CI 全绿收官并自动续补 Phase 48 | 持续 24h 不断档闭环 | 4/4 CI 全绿 | `TODO` | 待 Phase 47 推进收尾 |
+| **DU-762** | Phase 47 全套主机回归 + `porting-record` + GitHub Actions 4/4 CI 全绿收官并自动续补 Phase 48 | 持续 24h 不断档闭环 | 4/4 CI 全绿 | `DONE` | 2026-12-12：Phase 47 全部主机项（`DU-753..DU-760`）已收口推过 CI，并按 Yuxuan 09:46 在场验收反馈续补 Phase 48（`DU-763..DU-772`） |
+
+---
+
+### Phase 48 队列（2026-12-12 09:48 CST 最高优先级，根治人工在场活捉 8 项实机真缺陷 `OBS-01..08` + 静音复验 + 刷新无定时在场包 + PR #5 门禁：`DU-763..DU-772`，10 项）
+
+| ID | 任务与目标 | 预期产出 | 验收标准 | 状态 | 证据 / 备注 |
+| --- | --- | --- | --- | --- | --- |
+| **DU-763** | **`OBS-04`（P1）**：修复 `tools/zizhan/mac/ci_boot_ufs.sh` 在场包漏写 `pong_autoreset=0` 致内核缺省 300 s 自动重启缺陷 + 门禁回归单测 | `ZIZHAN_ATTENDED_PACKAGE=1` 或 `ATTENDED=1` 未显式传 `pong_autoreset` 时强制写 `pong_autoreset=0` | `tests/boot-packaging-guards.py` PASS | `HOST_VERIFIED` | 2026-12-12：已修复 `ci_boot_ufs.sh` else 分支强制写入 `pong_autoreset=0`，并新增 `test_obs04_attended_ci_boot_ufs_sets_explicit_autoreset_zero` |
+| **DU-764** | **`OBS-05`（P1）**：全量更新仓库内过期「后置 USB-A」文案为本机实证的**前面板 USB-C（Apple Hub `ppps`）+ 必须经 `boot.sh`/`--pre-reset-dwc3`** | `AGENTS.md` 与 `tools/zizhan/mac/{boot.sh,usb-attach.py,lan-rescue.py,usbkick.sh,daily-use-regression.py}` 全对齐 | `tests/usb-attach.py` + `tests/daily-use-regression.py` + `repo-hygiene.py` PASS | `HOST_VERIFIED` | 2026-12-12：已对齐全部脚本/测试与 `AGENTS.md` 前面板 USB-C 表述 |
+| **DU-765** | **`OBS-06`（P0）**：根治下拉 Spotlight 搜索打字立即闪退（`obs06-08` 现场 klog 铁证：`Spotlight[336..386]` 9 连 `MPSKernel.mm:60 [MPSCNNNeuronLinear initWithDevice:] Failed to get MPSDevice SIGABRT`） | `build-ipados18.py` `PONG_UI_EXTRA_PROCESSES` 纳入 `Spotlight searchd corespotlightd`，`zizhan-ui-proc-policy18.h` 走纯 `_MTLDevice`/`MPSKernel` 轻守卫早退 | `photos-proc-match.py` + `tz-wake-sync.py` + 实机下拉 Spotlight 输入 0 崩溃 | `HOST_VERIFIED` | 2026-12-12：代码与 ASan/UBSan + arm64 iOS 18 单测已过，待刷入 `v71` + 静音实机复验 |
+| **DU-766** | **`OBS-08`（P0）**：根治桌面与 App 库找不到原版「相机」App（`/Applications/Camera.app` 声明 `SBAppTags=["still-camera"]`，SM8475 无 Apple ISP 致 MobileGestalt 返 `false` 被隐藏） | 新增 `userland/zizhan-gestalt-cam18.h` + `ui_compat18.c` `phone_gestalt_bool()` 在 `SpringBoard`/`lsd`/`Preferences` 暴露 `still-camera` 等相机能力键（保留 `zizhan_gestalt_camera=0`/`zizhan_cam_stream=0` 一键回退） | `photos-proc-match.py` + 实机桌面截屏目视可见原版相机图标并点击预览 | `HOST_VERIFIED` | 2026-12-12：代码与 ASan/UBSan + arm64 iOS 18 单测已过，待刷入 `v71` + 静音实机复验 |
+| **DU-767** | **`OBS-07` + `OBS-02`（P0）**：根治亮屏一直闪黄色蒙屏与滑动发白雾蒙蒙（实证系默认开 `pong_vrr=1` 在 L18 OLED 无色温/伽马标定表下 120↔60 Hz 切频色偏 + `als-autobright` 20 次无渐变跳变并与 `CoreBrightness` 互抢 2.5 s `wakeClamp`） | `ZizhanDailyProfile.h` / `ZizhanPanelVrr.h` 回调 `kPanelVrr=0`（稳态 120 Hz，`pong_vrr=1` 留 opt-in）与 `kAlsAutoBright=0`（交原生 `CoreBrightness` 平滑控光）；`panelSwitch120/60` 补齐 `0xF0 0xA5 0xA5` 锁键闭合；opt-in ALS 改走 `pong_backlight_set_noclamp` | 4 大主机套件 + 双核编译 + 静音实机 0 VRR 闪烁 / 0 `als-autobright` 刷屏 | `HOST_VERIFIED` | 2026-12-12：驱动/审计/单测已同步落地并过 `check-display-host.py`，待双核 + 实机验真 |
+| **DU-768** | **`OBS-01`（P0）**：根治深睡后短按电源键看似不亮与亮屏前闪灰条纹（`klog-wake-gray-stripes.txt` 铁证：`CoreBrightness` 熄屏淡出尾帧 `DBV=4` 覆盖 `lastNonZeroLevel` 致 `saved=4` 并触发 `suppressed post-wake burst 1442 -> 4`；且 `SLPOUT` 后未先重设 120 Hz 即 `DISPON`） | 新增 `drivers/PongPower/ZizhanBacklightPolicy.h`（仅记录 `>=48` 稳态亮度、`readLevelForPower` 兜底 `307`、仅对 `>=48` 电源唤醒启用 1.2 s `wakeClamp`）+ `PongAdrenoScanout.cpp` `SLPOUT` 后、`DISPON` 前暗态重设 120 Hz | `display-vrr-outer-audit` ASan/UBSan + 双核编译 + 静音实机深睡唤醒 `saved>=48` & `suppressed=0` | `HOST_VERIFIED` | 2026-12-12：代码与 ASan/UBSan 单测已过，待双核 + 静音实机深睡唤醒验真 |
+| **DU-769** | **`OBS-03`（P0）**：根治 Safari 刷 B 站 71 次 `OutOfMemory(Device)`、封面灰块与卡顿升温（`obs04` 铁证：1024 MiB BO 池顶到 `997/1024 MiB` 后溢出 111 个分散 BO 占 `900,364` spans 撑爆 `NativeAdrenoVm` `131,072` 槽表，连新进程 `WebKit.GPU[464]` 也立即 OOM） | `PongAdrenoCp.cpp` BO 池上限升至 `1536 MiB`（`zizhan_gpu_pool_next` 128 MiB 步进降级兜底）、`vm.attach` spans 扩容至 `262144`、`NativeAdrenoMemory.cpp` `pool.free[512->2048]`、`build-ipados18-prelinked-boot.py` 改 `pong_gpu_pool_mib=1536` + Safari 压测后标签清理 | `zizhan-gpu-windows.py` + 双核编译 + 静音实机 Safari 重载 `metal_oom=0` & `fell_back=0` | `HOST_VERIFIED` | 2026-12-12：驱动/打包/单测已过 `zizhan-gpu-windows.py`，待双核 + 静音实机 Safari 重载验真 |
+| **DU-770** | 双 defconfig 内核（`gpu-v26` + `ci-v26`）编译 + `os-trial-edit.py --ui --init --activate` 增量刷入 `fix-obs08-v71-64g`（整盘回读 PASS） | 新内核 + 新用户态/init 全落盘，受保护 `root.img` 原封未动 | 双核 0 新增警告、整盘回读 PASS、4/4 GitHub CI 全绿 | `IN_PROGRESS` | 正在跑全量主机套件，随后立即双核编译并经 ADB 刷入 `fix-obs08-v71-64g` |
+| **DU-771** | 100% 静音零附加功能参数实机复验（`out/main-defaulton-v26-silent`，`zizhan_pulse_dry=1 zizhan_haptics_dry=1`）：一举复验 `OBS-01/02/03/06/07/08` 全部修复 + `DU-740` 默认化冒烟全绿 | 完整实机 `klog` + 桌面原版相机截屏 + Spotlight 输入 0 崩溃 + 深睡 `saved>=48` + Safari 重载 0 OOM | `0/12` 红线、全部 6 项 P0 现场复验 PASS、使用 `boot_b.stock.img` 干净回安卓 | `TODO` | 严格三因子冷静窗满后 100% 静音单次闭环 |
+| **DU-772** | 离线刷新无定时在场交付包 `out/next-fix-1212-v26-attended`（验证含显式 `pong_autoreset=0` 且 `daily-use-regression --dry-run` 拒绝 `rc=2`，**严禁无人值守引导**），更新 `HUMAN_CHECKLIST.md`/`STATUS.md`/`porting.toml` 并解锁 `DU-741` PR #5 合入 `origin/main` | 最新在场包 + PR #5 全绿合入 | `pong_autoreset=0` 实证 + `rc=2` 门禁 + 4/4 CI 全绿 | `TODO` | 紧接 `DU-771` 实机通过后执行 |
 
 ---
 
 ## 三、停放清单（`PARKED` — 需用户物理在场 / 凭据 / 不可逆决策，无人值守不等待）
 
-| ID | 事项 | 停放原因 | 解封条件 |
+| ID | 事项 | 状态 / 停放原因 | 解封条件 |
 | --- | --- | --- | --- |
-| **PARK-01** | **M1 音频与触感主观签收**（底扬 `0x42` 外放、顶部听筒切换、Safari 实声、主麦录音、X 轴线性马达） | 无人值守严格静音（`dry=1`），声音与震感需人在手机旁听感/手感签收 | 用户物理在场，按 [HUMAN_CHECKLIST.md](HUMAN_CHECKLIST.md) 引导最新 `*-attended` 镜像主观验收 |
-| **PARK-02** | **CAM-04 白天实景画质主观签收** | 暗光标定与通路已无人验真，白天自然光清晰度与色彩还原需人眼/实景判定 | 用户在场白天开灯或户外打开原版相机与三摄主观签收 |
-| **PARK-03** | **GNSS-01 室外开阔天空 GPS 搜星定位** | 室内无法接收真实卫星射频信号 | 用户带手机至室外开阔处实测冷/热搜星定位 |
-| **PARK-04** | **M3 离电脑启动（`m3-hardened-build-1201`, `direct=0`）RAM 预演与刷写决策** | 需人工按音量/电源键交互菜单并在热复位瞬间按键；刷入 `boot_b` 属不可逆分区写入 | 用户物理在场完成两步零写入 RAM 预演并明确授权是否刷入分区 |
-| **PARK-05** | **蓝牙音频/外设物理手工配对主观验收** | 需物理外设进入配对模式并人工确认蓝牙播放音质/延迟 | 用户在场配合蓝牙耳机/音箱进行配对与播放验收 |
-| **PARK-06** | **第三方 App 真实账号登录态页面**（微信聊天/支付、B 站/小红书/网易云登录态） | 涉及短信验证码、扫码、刷脸、账号密码等敏感凭据 | 用户本人在场完成登录与主观使用体验 |
-| **PARK-07** | **iCloud / 原生 APNs 账号与硬件凭据实操**（真实/测试 Apple ID 登录、密码/2FA、物理 Mac 一次性硬件激活凭据提取或越狱真机桥接） | 涉及 Apple ID 账号安全、服务条款风控与真实设备硬件证书凭据，无人值守严禁触碰 | 维护者醒来审阅 [iCloud/APNs 全景调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 后明确拍板是否启用专用测试副号与硬件凭据路线 |
+| **PARK-01** | **M1 音频与触感主观签收**（底扬 `0x42` 外放、顶部听筒切换、Safari 实声、主麦录音、X 轴线性马达） | **`DONE / PASS`（2026-12-12 09:46 CST Yuxuan 在场签收）**：实机确认双扬声器、听筒与 X 轴震动均正常可用 | 已完成签收，闭环出队 |
+| **PARK-02** | **CAM-04 白天实景画质主观签收** | `PARKED`（2026-12-12 09:46 被 `OBS-08` 桌面缺相机图标阻塞；`DU-766` 已修复图标可见性） | `DU-771` 实机复验桌面可见原版相机后，待下次在场白天实拍签收 |
+| **PARK-03** | **GNSS-01 室外开阔天空 GPS 搜星定位** | `PARKED`：室内无法接收真实卫星射频信号 | 用户带手机至室外开阔处实测冷/热搜星定位 |
+| **PARK-04** | **M3 离电脑启动（`m3-hardened-build-1201`, `direct=0`）RAM 预演与刷写决策** | `PARKED`：需人工按音量/电源键交互菜单并在热复位瞬间按键；刷入 `boot_b` 属不可逆分区写入 | 用户物理在场完成两步零写入 RAM 预演并明确授权是否刷入分区 |
+| **PARK-05** | **蓝牙音频/外设物理手工配对主观验收** | `PARKED`：需物理外设进入配对模式并人工确认蓝牙播放音质/延迟 | 用户在场配合蓝牙耳机/音箱进行配对与播放验收 |
+| **PARK-06** | **第三方 App 真实账号登录态页面**（微信聊天/支付、B 站/小红书/网易云登录态） | `PARKED`：涉及短信验证码、扫码、刷脸、账号密码等敏感凭据 | 用户本人在场完成登录与主观使用体验 |
+| **PARK-07** | **iCloud / 原生 APNs 账号与硬件凭据实操**（真实/测试 Apple ID 登录、密码/2FA、物理 Mac 一次性硬件激活凭据提取或越狱真机桥接） | **`PARKED`（2026-12-12 09:46 Yuxuan 拍板「apns 先放一放」）**：不触碰任何 Apple ID/凭据，不再投入主线算力 | 仅当维护者日后主动要求重启评估时再解封 |
 
 ---
 

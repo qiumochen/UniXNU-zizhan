@@ -1407,7 +1407,10 @@ def _extract_defaulton_profile_audit(console_text: str) -> dict[str, Any]:
             and not bool(re.search(r"audio_output=1\b", console_text))
         ),
         "cam_stream_raw10": bool(re.search(r"ZIZHAN_CAM_STREAM:\s+registered[^\r\n]*raw10=1\b", console_text)),
-        "vrr_enabled": bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text)),
+        "panel_120hz_steady": bool(
+            re.search(r"PONG PANEL:\s+timing switch to 120 Hz\b", console_text)
+            and not re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text)
+        ),
     }
     default_off_clean = {
         "no_ife0_locked": not bool(re.search(r"IMX766 C-PHY LOCKED ife0=1", console_text)),
@@ -1415,6 +1418,8 @@ def _extract_defaulton_profile_audit(console_text: str) -> dict[str, Any]:
         "no_mpss_running": not bool(re.search(r"ZIZHAN_MPSS:\s+RUNNING\b", console_text)),
         "no_audio_output_1": not bool(re.search(r"audio_output=1\b", console_text)),
         "no_typed_compass_2": not bool(re.search(r"zizhan_hid_gyro_mag=2\b|compass_type=2\b", console_text)),
+        "no_vrr_default_on": not bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text)),
+        "no_als_autobright_spam": not bool(re.search(r"ZIZHAN_SLPI:\s+als-autobright\b", console_text)),
     }
     return {
         "default_on": default_on,

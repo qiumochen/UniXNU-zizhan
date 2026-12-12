@@ -272,7 +272,7 @@ def classify_no_fastboot_hint(events, reason, entered):
     if kicks and not seen_fb:
         return (
             f"0 fastboot USB objects observed across {len(kicks)} bounded port cycle(s); "
-            "stop USB retries (ABL auto-returns to Android in ~17-20 min) and physically replug rear USB-A if recurring"
+            "stop USB retries (ABL auto-returns to Android in ~17-20 min) and physically replug front USB-C if recurring"
         )
     return ""
 

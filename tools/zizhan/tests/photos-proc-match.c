@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "../../../userland/zizhan-ui-proc-policy18.h"
+#include "../../../userland/zizhan-gestalt-cam18.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -66,8 +67,11 @@ int main(void)
     assert(in_ui.early_exit_only == 1u && in_ui.install_assistant_defaults == 1u);
     assert(in_ui.install_app_sandbox_cover_hook == 0u);
 
-    /* 6. DU-685: Background media/photo analysis XPC daemons early-exit with MPS/Metal guards only */
-    const char *media_daemons[] = {"mediaanalysisd-service", "mediaanalysisd", "photoanalysisd"};
+    /* 6. DU-685 & OBS-06: Media/photo analysis & Spotlight/search daemons early-exit with MPS/Metal guards only */
+    const char *media_daemons[] = {
+        "mediaanalysisd-service", "mediaanalysisd", "photoanalysisd",
+        "Spotlight", "searchd", "corespotlightd"
+    };
     for (unsigned i = 0u; i < sizeof(media_daemons) / sizeof(media_daemons[0]); ++i) {
         assert(zizhan_ui18_is_media_analysis_process(media_daemons[i]));
         assert(!zizhan_ui18_is_photos_process(media_daemons[i]));
@@ -83,6 +87,31 @@ int main(void)
     assert(!zizhan_ui18_is_media_analysis_process(""));
     assert(!zizhan_ui18_is_media_analysis_process("MobileSlideShow"));
 
-    puts("PASS photos-proc-match: Photos & MobileSlideShow receive both photos_context and outer 9:16 app hooks");
+    /* 7. OBS-08: MobileGestalt camera capability keys & boot-arg opt-out switches */
+    const char *cam_keys[] = {
+        "still-camera", "nv4RoLkNoPT0/rsO8Yaiew",
+        "rear-facing-camera", "dp7SlZZQotrh8McQoH1xFA",
+        "front-facing-camera", "mAAbkChrX3bpxPIffHG1BQ",
+        "video-camera", "nteaxwXwZWYUI9z46VDRnA",
+        "auto-focus-camera", "o0axLo6LGt8HbuEWdLZ92Q",
+        "CameraCapability", "uOwIrmQD0GqKtBErL94XJg",
+        "RearFacingCameraCapability", "qdJCWc+PSnu2Bpa6755rWQ",
+        "FrontFacingCameraCapability", "hVVttq0KhS190K5SkaajpQ"
+    };
+    for (unsigned i = 0u; i < sizeof(cam_keys) / sizeof(cam_keys[0]); ++i) {
+        assert(zizhan_gestalt_is_camera_cap_key(cam_keys[i]));
+    }
+    assert(!zizhan_gestalt_is_camera_cap_key(NULL));
+    assert(!zizhan_gestalt_is_camera_cap_key(""));
+    assert(!zizhan_gestalt_is_camera_cap_key("HasBaseband"));
+    assert(!zizhan_gestalt_is_camera_cap_key("DeviceSupportsASTC"));
+    assert(zizhan_gestalt_camera_caps_enabled(""));
+    assert(zizhan_gestalt_camera_caps_enabled("-v keepsyms=1"));
+    assert(!zizhan_gestalt_camera_caps_enabled("zizhan_cam_stream=0"));
+    assert(!zizhan_gestalt_camera_caps_enabled("zizhan_gestalt_camera=0"));
+    assert(!zizhan_gestalt_camera_caps_enabled("zizhan_daily=0"));
+    assert(zizhan_gestalt_camera_caps_enabled("zizhan_daily=0 zizhan_gestalt_camera=1"));
+
+    puts("PASS photos-proc-match: Photos/Spotlight MPS policy & OBS-08 MobileGestalt camera keys");
     return 0;
 }

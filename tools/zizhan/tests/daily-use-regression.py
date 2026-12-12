@@ -233,7 +233,7 @@ class DailyUseRegressionTests(unittest.TestCase):
             self.assertEqual(doc["max_fail_streak"], 2)
             self.assertTrue(doc["streak_alert"])
             md = mod.format_usb_trend_markdown(doc)
-            self.assertIn("USB-A Fastboot 历史附着趋势报告", md)
+            self.assertIn("USB Fastboot 历史附着趋势报告", md)
 
     def test_du323_soak60_checkpoint_resume_and_thermal_trend(self) -> None:
         empty = mod.summarize_soak_checkpoints([])

@@ -16,7 +16,7 @@ SPEC.loader.exec_module(MOD)
 class RunWaveDefaultOnSmokeTest(unittest.TestCase):
     def test_defaulton_klog_proof_pass(self) -> None:
         sample_klog = "\n".join([
-            "ZIZHAN_DAILY: profile=1 (thermal=2 cpu90 gpu85, sleep=1, chg_ma=1500, slpi=4, bt_probe=4, audio_svc=1, audio_prm=42, cam_raw10=1, vrr=1, inject_apps=1)",
+            "ZIZHAN_DAILY: profile=1 (thermal=2 cpu90 gpu85, sleep=1, chg_ma=1500, slpi=4, als_autobright=0, bt_probe=4, audio_svc=1, audio_prm=42, cam_raw10=1, vrr=0, inject_apps=1)",
             "ArmCpu: platform sleep hook installed",
             "ShengBattmgr: fcc=1500000",
             "ZIZHAN_SLPI: RUNNING pas=12 region=88000000+1900000",
@@ -26,13 +26,13 @@ class RunWaveDefaultOnSmokeTest(unittest.TestCase):
             "ZIZHAN_AUDIO_PRM: RUNNING bounded90s no-codec-output=1",
             "ZIZHAN_AUDIO_DAEMON: READY inflight=4 bound_s=0 amp=1 capture=1 audio_output=0",
             "ZIZHAN_CAM_STREAM: registered 960x720 3-camera + AF + haptics + receiver sysctl service (idle=0mW raw10=1)",
-            "PONG VRR: enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)",
+            "PONG PANEL: timing switch to 120 Hz: 9 packets sent, rc 0, 5000 us",
             "ZIZHAN_COMPAT_GFXPROBE: 6/6 PASS",
             "ZIZHAN_COMPAT_FULLSMOKE: 9/9 PASS",
         ])
         verify_stub = {
             "klog_doctor": {
-                "slpi_vrr": {"vrr_enabled": True, "vrr_to60_max": 2, "vrr_to120_max": 2, "vrr_skips_max": 0, "vrr_errors": 0},
+                "slpi_vrr": {"vrr_enabled": False, "vrr_to60_max": 0, "vrr_to120_max": 0, "vrr_skips_max": 0, "vrr_errors": 0},
                 "sensors40_health": {"gyr_total": 450, "hid_compass_typed_mode": False},
                 "sleep_pmrd_0058": {"sleep_trans_count": 1, "sleep_trans_unfinished": 0, "pmrd_hang": None},
                 "compat_suite": {"cam_sweep_pass_count": 1},

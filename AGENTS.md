@@ -12,7 +12,7 @@
 
 # Device trials
 
-- Rear USB-A is the verified unattended path; do not substitute direct USB-C without a separate transport qualification.
+- Front USB-C via internal Apple USB Hub (`uhubctl` `ppps` companion pair) with `tools/zizhan/mac/boot.sh` or `usb-attach.py --enter --pre-reset-dwc3` is the verified unattended fastboot path; never hand-roll raw `adb reboot bootloader` without `dwc3` pre-reset.
 - Use temporary `fastboot boot` only; do not flash partitions. Every boot argument set must include a way back (pong_autoreset, panic reset, power-key reset), otherwise the phone stays in iOS until someone unplugs it.
 - Keep a full partition backup before any write to the phone. The root image is a pinned file on /data; never move or defragment it from Android.
 - Keep the kernel command line under 1024 bytes (DarwinBoot24 refuses longer lines).

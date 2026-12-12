@@ -14,20 +14,22 @@ constexpr uint32_t kDisplayPower = 1, kPowerObserve = 1, kHallObserve = 2, kOute
 // POWER-04 (power-6/7): CPU 2..7 offline while the display is off; needs processor_exit (on by default with patch 0028).
 // POWER-02/08 (sleep-ab-batt-2 / tier2-verify-4 / DU-80 60m soak): screen-off platform sleep + APSS DRV2 standby BW votes.
 constexpr uint32_t kCpuOffline = 1, kPlatformSleep = 1, kStandbyBw = 3;
-// Verified daily-use subsystem defaults (main promotion, 2026-12-12):
+// Verified daily-use subsystem defaults (main promotion, 2026-12-12; OBS-02/07 adjusted):
 // - Battery FCC charge limit 1500 mA (15+ waves + DU-80 60m soak 100%/4385mV)
-// - SLPI PAS 12 40 Hz 7-sensor stream + CoreMotion gyro (DU-150) + ALS auto-brightness
+// - SLPI PAS 12 40 Hz 7-sensor stream + CoreMotion gyro (DU-150); kernel als-autobright stays 0
+//   so native iPadOS CoreBrightness smoothly consumes SLPI HID ALS without dual-engine flicker
 // - Bluetooth QCA6490 3 Mbps IBS backoff (mode 4; skips cleanly if BT fw absent or pong_wifi=0)
 // - Audio service + capture ring + PRM mode 42 (natively silent audio_output=0 unless zizhan_audio_attended=1)
 // - Camera RAW10 stream (OV13B10 + IMX596 + Metal SoftISP v2; zizhan_cam_ife0 stays 0)
-// - Dynamic 120<->60 Hz Panel VRR (wave-vrr10-v24 10/10 + 2x deep sleep 0 errors)
+// - Steady 120 Hz panel (OBS-02/07: pong_vrr stays 0 by default until L18 OLED 60/120 Hz gamma
+//   calibration tables eliminate white-point tint shifts; pong_vrr=1 remains opt-in)
 // - App compatibility injection (100/100 installed, 90+ visual render PASS, fullsmoke 9/9, gfxprobe 6/6)
 constexpr uint32_t kChgMa = 1500;
-constexpr uint32_t kSlpiMode = 4, kSensorsAll = 1, kAlsAutoBright = 1;
+constexpr uint32_t kSlpiMode = 4, kSensorsAll = 1, kAlsAutoBright = 0;
 constexpr uint32_t kBtProbe = 4;
 constexpr uint32_t kAudioService = 1, kAudioCapture = 1, kAudioPrm = 42;
 constexpr uint32_t kCamRaw10 = 1;
-constexpr uint32_t kPanelVrr = 1;
+constexpr uint32_t kPanelVrr = 0;
 constexpr uint32_t kInjectApps = 1;
 
 static inline bool profile_on(void) {

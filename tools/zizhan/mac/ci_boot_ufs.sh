@@ -7,12 +7,16 @@ SRC=${ZIZHAN_SRC:-$HOME/zizhan}
 export PATH=$SRC/venv/bin:/opt/homebrew/bin:$PATH
 source $SRC/ci-env.sh
 export PONG_BOOT_TEMPLATE=$SRC/out/zizhan-uefi.img
-cd $SRC/UniXNU-zizhan
+cd "${PONG_REPO:-$SRC/UniXNU-zizhan}"
 NAME=${1:?name}; BLK=${2:?shngroot 4k block}; shift 2
 python3 scripts/zizhan_boot_guards.py check-name "$NAME"
 PROF=${PROFILE:-zizhan_ipados18_gpu}
 # The device default includes GPU + Wi-Fi. Reduced CI builds remain explicit.
-A=$(PROFILE=$PROF python3 -c "import json,os,pathlib;f=[p for p in pathlib.Path('out').rglob('PONG_FORMAT2_RESULT.json') if p.parent.name==os.environ['PROFILE']];assert len(f)==1,f;print(pathlib.Path(json.loads(f[0].read_text())['output'])/'kernel')")
+if [ -n "${ART_DIR:-}" ]; then
+  A="$ART_DIR"
+else
+  A=$(PROFILE=$PROF python3 -c "import json,os,pathlib;f=[p for p in pathlib.Path('out').rglob('PONG_FORMAT2_RESULT.json') if p.parent.name==os.environ['PROFILE']];assert len(f)==1,f;print(pathlib.Path(json.loads(f[0].read_text())['output'])/'kernel')")
+fi
 OUT=$SRC/out/$NAME; rm -rf "$OUT" "$OUT.chosen-bootargs.txt"
 # GPU/Wi-Fi startup follows the compiled kernel report. WIFI=0 is an explicit
 # radio-off diagnostic override. Touch, audio, BT, SLPI and ADSP follow the
@@ -184,6 +188,11 @@ if not attended and os.environ.get("ZIZHAN_ATTENDED_PACKAGE") != "1":
         validate_unattended_args(args, attended=False)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+else:
+    # OBS-04: PongBootReset.h defaults to 300 s when pong_autoreset is omitted;
+    # attended packages MUST explicitly write pong_autoreset=0 unless overridden.
+    if xnu_uint_arg(args, "pong_autoreset", None) is None:
+        set_kv(args, "pong_autoreset=0")
 
 # Keep DarwinBoot's <1024-byte command line for loader/early-XNU/kern.bootargs keys; move board zizhan_* and pong_inj
 # flags into /chosen zizhan-boot-args when XNU patch 0035 is present in the compiled kernel.

@@ -39,9 +39,12 @@ def check_source() -> None:
     cp = (ROOT / "drivers/PongAdreno/PongAdrenoCp.cpp").read_text(encoding="utf-8")
     assert '#include "submit/ZizhanGpuWindows.h"' in cp
     assert "mib=zizhan_gpu_pool_next(mib)" in cp and "mib>>=1)" not in cp
-    assert "if(pool>1024)pool=1024;" in cp
+    assert "if(pool>1536) {pool=1536;}" in cp
+    assert "gpu->vm.attach(&ops->smmu,gpu->context.configHandle(),gpu->context.streamsHandle(),&lower,nullptr,262144,262144);" in cp
+    mem = (ROOT / "drivers/PongAdreno/submit/NativeAdrenoMemory.cpp").read_text(encoding="utf-8")
+    assert "PoolExtent free[2048];" in mem and "if(pool.count>=2048)" in mem
     boot = (ROOT / "scripts/build-ipados18-prelinked-boot.py").read_text(encoding="utf-8")
-    assert "'pong_gpu_pool_mib=1024'" in boot and "'pong_gpu_pool_mib=768'" not in boot
+    assert "'pong_gpu_pool_mib=1536'" in boot and "'pong_gpu_pool_mib=768'" not in boot
     # Single-statement ifs keep braces (GCC 14 -Werror=misleading-indentation policy).
     for line in header.splitlines():
         stripped = line.strip()

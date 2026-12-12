@@ -1,6 +1,32 @@
 # 待人工验证清单
 
-## 2026-12-12（最新在场验收：`next-fix-1212-v25-attended`，`gpu-v25` 全套已实机验证核心能力默认开启 + `defaulton-main-v70-64g` + 🏆 `DU-80` 60m `12/12` + 🏆 `100/100` 装通 / `90` 款渲染 PASS + `18/18` 三因子免拔插）
+## 2026-12-12（最新在场验收候选：`next-fix-1212-v26-attended`，已闭环 `PARK-01` 签收 + 根治 `OBS-01..08` + 显式 `pong_autoreset=0` 防 5 分钟重启，待 `DU-771` 静音复验后交付）
+
+- **2026-12-12 09:46 CST 在场验收已签收与修复状态**：
+  - [x] **`PARK-01`（双扬声器 + 听筒 + 音量键 + X 轴震动）已人工签收 `DONE / PASS`**（2026-12-12 09:46 CST）。
+  - [x] **`PARK-07`（iCloud / APNs）已拍板维持 `PARKED` 暂放**。
+  - [x] **现场活捉 8 项真缺陷（`OBS-01..08`）已全部根治入 `gpu-v26`（`be89a761e37f…`）+ `fix-obs08-v71-64g`（`OS d6e5e9d8c6e7`, `UI 395c0917293f`, `init adf924d3a439`，整盘回读 PASS）**：
+    - `OBS-06` Spotlight 下拉打字 9 连 `MPSKernel.mm:60` 闪退已修复；
+    - `OBS-08` 桌面/App 库原版「相机」图标可见性（`still-camera` MobileGestalt）已修复；
+    - `OBS-07`/`OBS-02` 闪黄蒙屏与滑动发白已修复（回调稳态 120 Hz `pong_vrr=0`、交原生 `CoreBrightness` `als_autobright=0`、补齐 `0xF0 0xA5 0xA5`）；
+    - `OBS-01` 深睡短按电源不亮（`saved=4` + `suppressed post-wake burst`）与亮屏灰条纹（`SLPOUT` 后暗态重设 120 Hz）已修复；
+    - `OBS-03` Safari/B 站 71× `OutOfMemory(Device)` 已修复（BO 池 `1536 MiB` + VM `262144` spans + `pool.free[2048]`）；
+    - `OBS-04` 在场包强制显式 `pong_autoreset=0`（消除 5 分钟自动重启）与 `OBS-05` 前面板 USB-C 文案已闭环。
+- **最新离线无定时在场验收镜像（待 `DU-771` 静音复验后即可用于下一次在场签收，严禁无人值守启动）**：
+  - `$ZIZHAN_SRC/out/next-fix-1212-v26-attended/pong-xnu-initial.img`（`cf47047e7a7ad8d1…`，GPU 核 **`gpu-v26`** `be89a761e37f…`，完整 `642,356 B` ADT，`cmdline=959 B <= 1020 B`，`chosen=179 B`，**显式 `pong_autoreset=0`**，`pong_gpu_pool_mib=1536`，经 `daily-use-regression.py` 强制拒绝 `rc=2`）。
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1212-v26-attended/pong-xnu-initial.img" \
+    next-fix-1212-v26-attended 1950
+  ```
+- **下一次精简 10 分钟在场复验剧本（`PARK-01` 已签收不再重复）**：
+  1. **（4 min）复验今日 6 项 P0 体验修复（`OBS-01/02/03/06/07/08`）**：确认桌面直接可见原版「相机」图标；下拉 Spotlight 输入文字不闪退；亮屏/滑动无黄色蒙屏或发白闪烁；熄屏深睡后短按电源键直接清晰亮屏无灰条纹；Safari 刷 B 站加载顺滑无灰块卡顿。
+  2. **（4 min）CAM-04 白天实景画质与原版相机录像（`PARK-02`）**：白天开灯打开桌面原版 `Camera.app` 切 `0.6x / 1x / 前置` 拍照并切「录像」录一段短视频入库，在 `Photos.app` 查看全屏缩放与回放。
+  3. **（2 min 可选）扩展物理项**：微信扫码登录态（`PARK-06`）、GNSS 室外搜星（`PARK-03`）、蓝牙耳机手工配对（`PARK-05`）、M3 离电脑启动预演（`PARK-04`）。
+- **回退**：OS 窗口回退用 `os-trial-edit.py --reinstall defaulton-main-v70-64g --activate`（回退根卷 `/data/hackios/root.img` 全程保护）。
+
+## 2026-12-12（历史归档，已完成首轮签收：`PARK-01` PASS、`PARK-07` PARKED、活捉 `OBS-01..08`：`next-fix-1212-v25-attended`）
 
 - **最新状态（见 [日常使用总台账](DAILY_USE_BACKLOG.md)、[DU-80 60m 里程碑报告](2026-12-12-du80-soak60-milestone.md)、[100 款 App 兼容矩阵](../APP-COMPAT-MATRIX.zh.md)、[主力机就绪报告](../DAILY-USE-READINESS-SUMMARY.zh.md)、[Metal SoftISP 默认化评估](../research/2026-12-11-metal-softisp-default-readiness.md)、[iCloud/APNs 全景调研](../research/2026-12-11-icloud-apns-non-apple-survey.md) 与 [USB-A Fastboot 取证复盘](../research/2026-12-11-usb-fastboot-forensics.md)）**：
   - [x] **开箱默认开启（`gpu-v25` `974b8405…` / `ci-v25` `ae642a3a…` + `defaulton-main-v70-64g` 整盘回读 PASS，`wave-defaulton-main-v25-r1` 零附加功能 boot-args 实机 `klog` 验真）**：`zizhan_sleep=1`（连续 `19.09` 分钟 `<1 W` 深睡 `cpu_off_fail=0`、`zizhan_sleep_wake_s=0`）、`zizhan_chg_ma=1500`（`1450 mA`）、`zizhan_slpi=4 + sensors_all + als_autobright + 40 Hz CoreMotion 陀螺仪`、`zizhan_bt_probe=4`、`zizhan_audio_service=1 + capture=1 + prm=42`（原生静音）、`zizhan_cam_stream=1 + raw10=1 + Metal SoftISP v2`、`pong_vrr=1`（120↔60 Hz 动态刷新率 `to60=3/to120=2/skips=0/errors=0`）、`zizhan_inject_apps=1` 与 `VPU-05` + `U-04 Tier 1` 均无需附加 boot-args 默认开启（保留一键 `=0` 与 `zizhan_daily=0` 回退）。

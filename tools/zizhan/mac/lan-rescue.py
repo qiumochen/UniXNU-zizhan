@@ -312,7 +312,7 @@ def verify_handoff_hashes(src_root: Path) -> dict:
 
 
 def offline_diagnose(src_root: Path) -> dict:
-    """DU-198: Pure-offline host + rollback + rear USB-A diagnostic summary (zero fastboot/USB calls)."""
+    """DU-198: Pure-offline host + rollback + front USB-C diagnostic summary (zero fastboot/USB calls)."""
     audit = audit_rollback(src_root, check_device=False)
     return {
         "schema": "zizhan-lan-rescue-diagnose-v1",
@@ -322,7 +322,7 @@ def offline_diagnose(src_root: Path) -> dict:
         "usb_fastboot_recovery_steps": [
             "若 usb-attach.py 报 NO_FASTBOOT 且 kPortStatConnectCount=0，立即停止重试 fastboot/uhubctl。",
             "先通过 lan-rescue.py status 确认手机在干净 Android 下电量与温度正常。",
-            "物理拔下后置 USB-A 或 Type-C 线缆静置 3-5 秒后再插回后置 USB-A 端口。",
+            "物理拔下前面板 USB-C 线缆静置 3-5 秒后再插回前面板 USB-C 端口，并执行 usbkick.sh remember。",
         ],
     }
 
@@ -443,7 +443,7 @@ def assess_usb_cooldown(
     wired_adb_present: bool | None = None,
     min_android_uptime_s: float = 2400.0,
 ) -> dict[str, Any]:
-    """DU-364/DU-365/DU-431/DU-538/DU-551: Read-only 3-factor USB-A fastboot cooldown advisor.
+    """DU-364/DU-365/DU-431/DU-538/DU-551: Read-only 3-factor USB fastboot cooldown advisor.
     Controlled 8-run forensics (5/5 PASS vs 0/3 FAIL) established 3 necessary conditions for
     zero-replug fastboot: (1) same_boot_heavy_adb=False, (2) wired_adb_present=True, and
     (3) >=40m (2400s) quiet residence in the current clean Android boot (n8epji3i failed at

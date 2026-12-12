@@ -50,6 +50,7 @@
 #include "zizhan-photos-mtl-limits18.h"
 #define ZIZHAN_TZ_WAKE_UI18 1
 #include "zizhan-ui-proc-policy18.h"
+#include "zizhan-gestalt-cam18.h"
 #include "zizhan-tz-wake18.h"
 
 static bool software_composition;
@@ -1217,6 +1218,21 @@ static bool phone_gestalt_bool(CFStringRef key)
     if(phone_ui_process && key && CFEqual(key,CFSTR("D6/BMDrlb8V3WSiqL8gL+w")))return false;
     if(key && (CFEqual(key,CFSTR("ji56BO1mUeT7Qg9RO7Er9w")) || CFEqual(key,CFSTR("DeviceSupportsASTC"))) &&
        (boot_option("pong_astc=1") || (phone_ui_process && boot_option("pong_astc=2"))))return true;
+    /* OBS-08: Expose camera MobileGestalt capabilities to SpringBoard/lsd/Preferences when zizhan
+     * cameras are enabled so stock /Applications/Camera.app (SBAppTags: still-camera) is visible
+     * on the Home Screen and App Library. Opt-out: zizhan_gestalt_camera=0 or zizhan_cam_stream=0. */
+    if(key && !boot_option("zizhan_gestalt_camera=0") && !boot_option("zizhan_cam_stream=0") &&
+       (!boot_option("zizhan_daily=0") || boot_option("zizhan_gestalt_camera=1") || boot_option("zizhan_cam_stream=1"))) {
+        char kbuf[64];
+        if(CFStringGetCString(key,kbuf,(CFIndex)sizeof(kbuf),kCFStringEncodingUTF8) &&
+           zizhan_gestalt_is_camera_cap_key(kbuf)) {
+            static unsigned cam_cap_logged;
+            if(__atomic_fetch_add(&cam_cap_logged,1u,__ATOMIC_RELAXED)<4u) {
+                fprintf(stderr,"Pong UI18: MobileGestalt camera capability %s -> true\n",kbuf);
+            }
+            return true;
+        }
+    }
     return phone_gestalt_bool_original(key);
 }
 static void phone_gestalt_image(const struct mach_header *header,intptr_t slide)
@@ -5623,7 +5639,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         (void)sigaction(SIGSEGV,&action,NULL);(void)sigaction(SIGBUS,&action,NULL);(void)sigaction(SIGABRT,&action,NULL);
     }
     phone_ui_process=!strcmp(name,"Preferences") || !strcmp(name,"SpringBoard");
-    gestalt_process=phone_ui_process || !strcmp(name,"backboardd");
+    gestalt_process=phone_ui_process || !strcmp(name,"backboardd") || !strcmp(name,"lsd");
     // Install the capability answer before status-provider +initialize can
     // cache it during the regular all-images callback below.
     if(gestalt_process)for(uint32_t i=0,n=_dyld_image_count();i<n;i++)

@@ -208,12 +208,10 @@ def check_defaulton_klog_proof(klog_text: str, verify_report: dict) -> dict:
             bool(re.search(r"ZIZHAN_CAM_STREAM:\s+registered[^\r\n]*raw10=1\b", klog_text))
             and ((cs.get("cam_sweep_pass_count", 0) or 0) >= 1)
         ),
-        "vrr_default_on_zero_err": (
-            bool(vrr.get("vrr_enabled"))
-            and ((vrr.get("vrr_to60_max", 0) or 0) >= 1)
-            and ((vrr.get("vrr_to120_max", 0) or 0) >= 1)
-            and ((vrr.get("vrr_skips_max", 0) or 0) == 0)
-            and ((vrr.get("vrr_errors", 0) or 0) == 0)
+        "panel_120hz_steady_no_vrr_flash": (
+            bool(re.search(r"PONG PANEL:\s+timing switch to 120 Hz\b", klog_text))
+            and not bool(vrr.get("vrr_enabled"))
+            and not bool(re.search(r"ZIZHAN_SLPI:\s+als-autobright\b", klog_text))
         ),
         "inject_apps_and_compat_all_green": (
             bool(re.search(r"ZIZHAN_COMPAT_GFXPROBE:[^\r\n]*6/6\b", klog_text))
@@ -225,6 +223,8 @@ def check_defaulton_klog_proof(klog_text: str, verify_report: dict) -> dict:
             and not bool(re.search(r"ZIZHAN_MPSS:\s+RUNNING", klog_text))
             and not bool(s40.get("hid_compass_typed_mode"))
             and not bool(re.search(r"audio_output=1\b", klog_text))
+            and not bool(vrr.get("vrr_enabled"))
+            and not bool(re.search(r"ZIZHAN_SLPI:\s+als-autobright\b", klog_text))
         ),
     }
     failed = [k for k, v in checks.items() if not v]

@@ -763,12 +763,13 @@ uint8_t *dsiCommandVirtual;
 uint64_t dsiCommandPhysical;
 size_t dsiCommandBytes;
 unsigned panelHzWant,panelHzNow=60,dsiFailures,dsiMdpWaits;bool panelDone,strictDsiQuarantined;
+/* OBS-02/07: Append Samsung L18 test-key lock (0xF0 0xA5 0xA5) after 0xF7 update. */
 static const uint8_t panelSwitch120[]={0x39,0,0,0x40,0,0,3,0xf0,0x5a,0x5a, 0x39,0,0,0x40,0,0,3,0x60,0x08,0x00, 0x39,0,0,0x40,0,0,3,0xb0,0x03,0xf2,
     0x39,0,0,0x40,0,0,2,0xf2,0x70, 0x39,0,0,0x40,0,0,2,0xb9,0x02, 0x39,0,0,0x40,0,0,8,0xbd,0x01,0x00,0x00,0x80,0x00,0x01,0xc0,
-    0x39,0,0,0x40,0,0,3,0x60,0x08,0x00, 0x39,0,0,0x00,0,0,2,0xf7,0x0f};
+    0x39,0,0,0x40,0,0,3,0x60,0x08,0x00, 0x39,0,0,0x00,0,0,2,0xf7,0x0f, 0x39,0,0,0x40,0,0,3,0xf0,0xa5,0xa5};
 static const uint8_t panelSwitch60[]={0x39,0,0,0x40,0,0,3,0xf0,0x5a,0x5a, 0x39,0,0,0x40,0,0,3,0x60,0x08,0x00, 0x39,0,0,0x40,0,0,3,0xb0,0x03,0xf2,
     0x39,0,0,0x40,0,0,2,0xf2,0x70, 0x39,0,0,0x40,0,0,2,0xb9,0x11, 0x39,0,0,0x40,0,0,8,0xbd,0x01,0x00,0x00,0x80,0x00,0x01,0xc0,
-    0x39,0,0,0x40,0,0,3,0x60,0x08,0x01, 0x39,0,0,0x00,0,0,2,0xf7,0x0f};
+    0x39,0,0,0x40,0,0,3,0x60,0x08,0x01, 0x39,0,0,0x00,0,0,2,0xf7,0x0f, 0x39,0,0,0x40,0,0,3,0xf0,0xa5,0xa5};
 static bool prepareDsiCommandMemory(void);
 uint32_t dsiRd(uint32_t off){return dpuRd(dsiMap+off);}
 void dsiWr(uint32_t off,uint32_t v){dpuWr(dsiMap+off,v);}
@@ -1002,6 +1003,21 @@ extern "C" int zizhan_dsi_power_sequence(const uint8_t *dcs,const uint16_t *wait
         }
         if(outcome.result!=zizhan_panel::Result::Ok) {rc=-6;break;}
         if(wait_ms[i])IOSleep(wait_ms[i]);
+        /* OBS-01/02: SLPOUT (0x11) resets the Samsung L18 OLED panel timing out of 120 Hz.
+         * Re-apply 120 Hz while emission is still OFF (before 0x29 DISPON) and backlight=0
+         * so wake avoids gray-stripe / 60 Hz tint flash. Opt-out: zizhan_panel_reapply_on_wake=0. */
+        if(dcs[i]==0x11u && i+1u<count && dcs[i+1u]==0x29u && panelHzWant==120u && panelDone) {
+            uint32_t reapply=1u;
+            (void)PE_parse_boot_argn("zizhan_panel_reapply_on_wake",&reapply,sizeof(reapply));
+            if(reapply) {
+                unsigned sent=0u;
+                const int rrc=dsiSet(panelSwitch120,sizeof(panelSwitch120),false,&sent);
+                if(rrc==0) {
+                    panelHzNow=120u;
+                }
+                IOLog("ZIZHAN_DISPLAY_POWER: wake-120hz sent=%u rc=%d\n",sent,rrc);
+            }
+        }
     }
     if(!powerDsiQuarantined) {
         if(!zizhan_dsi::may_release(false,dsiRd(DsiStatus))) {

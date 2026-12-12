@@ -1095,7 +1095,7 @@ static int mock_vrr_switch(uint32_t target_hz, bool *out_may_rel, void *ctx)
 
 static void test_vrr_state_machine_and_lease(void)
 {
-    assert(ZIZHAN_VRR_DEFAULT_ENABLED == 1U);
+    assert(ZIZHAN_VRR_DEFAULT_ENABLED == 0U);
     ZizhanVrrState offSt{};
     zizhan_vrr_init(&offSt, 0U, 120U, 100000ULL, 0U);
     assert(zizhan_vrr_decide(&offSt, 900000ULL, 0U, 1, 0, 0) == ZIZHAN_VRR_ACT_NONE);

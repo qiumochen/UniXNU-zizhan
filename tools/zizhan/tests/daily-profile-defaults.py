@@ -86,15 +86,15 @@ int main(void) {
     assert(zizhan_daily::arg("zizhan_chg_ma", &v, zizhan_daily::kChgMa) && v == 1500u);
     assert(zizhan_daily::arg("zizhan_slpi", &v, zizhan_daily::kSlpiMode) && v == 4u);
     assert(zizhan_daily::arg("zizhan_sensors_all", &v, zizhan_daily::kSensorsAll) && v == 1u);
-    assert(zizhan_daily::arg("zizhan_als_autobright", &v, zizhan_daily::kAlsAutoBright) && v == 1u);
+    assert(zizhan_daily::arg("zizhan_als_autobright", &v, zizhan_daily::kAlsAutoBright) && v == 0u);
     assert(zizhan_daily::arg("zizhan_bt_probe", &v, zizhan_daily::kBtProbe) && v == 4u);
     assert(zizhan_daily::arg("zizhan_audio_service", &v, zizhan_daily::kAudioService) && v == 1u);
     assert(zizhan_daily::arg("zizhan_audio_capture", &v, zizhan_daily::kAudioCapture) && v == 1u);
     assert(zizhan_daily::arg("zizhan_audio_prm", &v, zizhan_daily::kAudioPrm) && v == 42u);
     assert(zizhan_daily::arg("zizhan_cam_raw10", &v, zizhan_daily::kCamRaw10) && v == 1u);
-    assert(zizhan_daily::arg("pong_vrr", &v, zizhan_daily::kPanelVrr) && v == 1u);
+    assert(zizhan_daily::arg("pong_vrr", &v, zizhan_daily::kPanelVrr) && v == 0u);
     assert(zizhan_daily::arg("zizhan_inject_apps", &v, zizhan_daily::kInjectApps) && v == 1u);
-    assert(ZIZHAN_VRR_DEFAULT_ENABLED == 1U);
+    assert(ZIZHAN_VRR_DEFAULT_ENABLED == 0U);
 
     /* Audio service gate with zero boot-args -> starts cleanly in silent mode 42 */
     unsigned svc = 0, pong = 0, prm = 0;

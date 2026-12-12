@@ -157,25 +157,25 @@ static void check_attended_1202_and_du06(void)
     assert(pick("Stocks", taken) == kNone);
 }
 
-// BO pool fallback (PongAdrenoCp.cpp): 1024 -> 896 -> 768 -> 640 -> 512 -> 256 ... 16, then stop.
+// BO pool fallback (PongAdrenoCp.cpp, OBS-03): 1536 -> 1408 -> 1280 -> 1152 -> 1024 -> 896 -> 768 -> 640 -> 512 -> 256 ... 16, then stop.
 static void check_pool_steps(void)
 {
-    const unsigned expected[] = {1024, 896, 768, 640, 512, 256, 128, 64, 32, 16};
+    const unsigned expected[] = {1536, 1408, 1280, 1152, 1024, 896, 768, 640, 512, 256, 128, 64, 32, 16};
     unsigned n = 0;
-    for (unsigned mib = 1024; mib >= 16; mib = zizhan_gpu_pool_next(mib)) {
+    for (unsigned mib = 1536; mib >= 16; mib = zizhan_gpu_pool_next(mib)) {
         assert(n < sizeof expected / sizeof expected[0] && mib == expected[n]);
         ++n;
     }
     assert(n == sizeof expected / sizeof expected[0]);
-    // A 1024 MiB miss with 768 MiB still available lands on 768 (old default), never on 512.
-    unsigned mib = 1024, granted = 0;
+    // A 1536 MiB miss with 1024 MiB still available lands cleanly on 1024, never dropping straight to 512.
+    unsigned mib = 1536, granted = 0;
     for (; mib >= 16; mib = zizhan_gpu_pool_next(mib)) {
-        if (mib <= 768) {
+        if (mib <= 1024) {
             granted = mib;
             break;
         }
     }
-    assert(granted == 768);
+    assert(granted == 1024);
     // Odd sizes above 512 step down by 128 and clamp at 512; the old 768 request keeps its old path.
     assert(zizhan_gpu_pool_next(600) == 512 && zizhan_gpu_pool_next(768) == 640);
     assert(zizhan_gpu_pool_next(16) == 8 && zizhan_gpu_pool_next(0) == 0);

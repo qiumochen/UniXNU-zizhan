@@ -7,9 +7,11 @@
  * - Qualified on hardware across wave-vrr10-v24 (10/10 dynamic active/idle
  *   120<->60 Hz rounds + 2x deep sleep, to60=3/to120=3/skips=0/errors=0,
  *   res=0/q=0, sleep_trans_max_s=0.167s, 3/3 unlocked screenshots PASS).
- * - `pong_vrr` now defaults to `1` (`ZIZHAN_VRR_DEFAULT_ENABLED = 1`) under
- *   the daily profile, with explicit `pong_vrr=0` (or `zizhan_daily=0`) as the
- *   instant static-120 Hz fallback switch.
+ * - OBS-02/OBS-07 (2026-12-12 attended acceptance): Samsung L18 Eco2 OLED
+ *   120<->60 Hz DCS switching without per-rate gamma/white-point calibration
+ *   tables causes visible warm-yellow/cool-white tint flashes on idle/scroll
+ *   transitions. `pong_vrr` therefore defaults to `0` (`ZIZHAN_VRR_DEFAULT_ENABLED = 0`)
+ *   for steady 120 Hz; explicit `pong_vrr=1` remains opt-in.
  */
 #ifndef ZIZHAN_PANEL_VRR_H
 #define ZIZHAN_PANEL_VRR_H
@@ -23,7 +25,7 @@ extern "C" {
 #endif
 
 enum {
-    ZIZHAN_VRR_DEFAULT_ENABLED = 1U,
+    ZIZHAN_VRR_DEFAULT_ENABLED = 0U,
     ZIZHAN_VRR_DSI_OWNER_TIMING = 1U,
     ZIZHAN_VRR_FAST_FRAMES_UP = 2U,
     ZIZHAN_VRR_MAX_FAILURES = 3U

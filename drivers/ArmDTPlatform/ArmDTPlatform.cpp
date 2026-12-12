@@ -56,6 +56,7 @@ extern "C" void pong_wifi_set_system_sleep(int) {}
 extern "C" {
 int pong_backlight_level(uint32_t *) { return -1; }
 int pong_backlight_set(uint32_t, uint32_t) { return -1; }
+int pong_backlight_set_noclamp(uint32_t, uint32_t) { return -1; }
 int zizhan_slpi_proximity_near(void) { return 0; }
 int32_t zizhan_slpi_ambient_lux_milli(void) { return -1; }
 void zizhan_slpi_set_prox_sim(int) {}
@@ -295,7 +296,7 @@ bool ArmDTPlatform::configure (IOService *provider)
   }
   armdt_platform_configured = 1;
   zizhan_display_power_service::init();
-  IOLog("ZIZHAN_DAILY: profile=%u (thermal=2 cpu90 gpu85, display_power=1, power_observe=1, hall_observe=2, outer_fold=1, outer_touch=1, cpu_offline=1, sleep=1, chg_ma=1500, slpi=4, sensors_all=1, als_autobright=1, bt_probe=4, audio_svc=1, audio_cap=1, audio_prm=42, cam_raw10=1, vrr=1, inject_apps=1 unless set; zizhan_daily=0 disables)\n",
+  IOLog("ZIZHAN_DAILY: profile=%u (thermal=2 cpu90 gpu85, display_power=1, power_observe=1, hall_observe=2, outer_fold=1, outer_touch=1, cpu_offline=1, sleep=1, chg_ma=1500, slpi=4, sensors_all=1, als_autobright=0, bt_probe=4, audio_svc=1, audio_cap=1, audio_prm=42, cam_raw10=1, vrr=0, inject_apps=1 unless set; zizhan_daily=0 disables)\n",
         zizhan_daily::profile_on() ? 1u : 0u);
   zizhan_tsens::start(provider);
   zizhan_thermal::start(provider);

@@ -80,7 +80,7 @@ MODE_SPECS: dict[str, dict[str, Any]] = {
         "default_timeout_s": 5400,
     },
     "usb-trend": {
-        "description": "Offline USB-A fastboot attach history trend analyzer (pass rate, dt_fb P50/P90, kick recovery, streak alert)",
+        "description": "Offline USB fastboot attach history trend analyzer (pass rate, dt_fb P50/P90, kick recovery, streak alert)",
         "rounds": 1,
         "round_sleep_s": 0,
         "default_timeout_s": 60,
@@ -1069,7 +1069,7 @@ def format_usb_trend_markdown(summary: dict[str, Any]) -> str:
     dt = summary.get("dt_to_fastboot_s") or {}
     return "\n".join(
         [
-            "# USB-A Fastboot 历史附着趋势报告",
+            "# USB Fastboot 历史附着趋势报告",
             "",
             "| 指标 | 统计值 |",
             "| --- | --- |",

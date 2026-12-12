@@ -11,6 +11,7 @@
 #include "ZizhanOuterTouchPlan.h"
 #include "ZizhanPanelVrr.h"
 #include "ZizhanSlpiSensors.h"
+#include "ZizhanBacklightPolicy.h"
 #include "zizhan-outer-fit18.h"
 
 static void test_du206_lid_and_outer_edge(void) {
@@ -36,7 +37,8 @@ static void test_du206_lid_and_outer_edge(void) {
 }
 
 static void test_du207_vrr_cadence_and_wrap(void) {
-  assert(ZIZHAN_VRR_DEFAULT_ENABLED == 1U);
+  /* OBS-02/07: VRR stays Default-OFF (steady 120 Hz) until L18 gamma calibration tables exist */
+  assert(ZIZHAN_VRR_DEFAULT_ENABLED == 0U);
   /* 24 / 30 / 60 fps video cadences vs 120 fps animation */
   assert(zizhan_vrr_classify_cadence(41667ULL) == ZIZHAN_VRR_CADENCE_VIDEO_24);
   assert(zizhan_vrr_classify_cadence(33333ULL) == ZIZHAN_VRR_CADENCE_VIDEO_30);
@@ -228,6 +230,30 @@ static void test_du714_small_screen_and_was_fit_bounds(void) {
   assert(fabs(out.w - 600.0) < 0.1 && fabs(out.h - 800.0) < 0.1);
 }
 
+static void test_obs01_backlight_wake_save_and_clamp_policy(void) {
+  /* OBS-01: Sleep fade-to-zero tails (4, 16, 32) must NEVER overwrite lastNonZeroLevel */
+  assert(!zizhan_backlight::should_record_saved_level(4u, 0u));
+  assert(!zizhan_backlight::should_record_saved_level(4u, 4u));
+  assert(!zizhan_backlight::should_record_saved_level(47u, 47u));
+  assert(!zizhan_backlight::should_record_saved_level(500u, 0u));
+  assert(zizhan_backlight::should_record_saved_level(48u, 48u));
+  assert(zizhan_backlight::should_record_saved_level(1442u, 1442u));
+
+  /* Power-off save resolution floors below-threshold/zero levels to last visible or 307 */
+  assert(zizhan_backlight::resolve_power_saved_level(1442u, 800u) == 1442u);
+  assert(zizhan_backlight::resolve_power_saved_level(4u, 1442u) == 1442u);
+  assert(zizhan_backlight::resolve_power_saved_level(0u, 1442u) == 1442u);
+  assert(zizhan_backlight::resolve_power_saved_level(4u, 4u) == 307u);
+  assert(zizhan_backlight::resolve_power_saved_level(0u, 0u) == 307u);
+
+  /* Post-wake anti-burst clamp arms ONLY for power wake at visible levels, never for DBV=4 or ALS */
+  assert(!zizhan_backlight::should_arm_wake_clamp(4u, true));
+  assert(!zizhan_backlight::should_arm_wake_clamp(0u, true));
+  assert(!zizhan_backlight::should_arm_wake_clamp(1200u, false));
+  assert(zizhan_backlight::should_arm_wake_clamp(307u, true));
+  assert(zizhan_backlight::should_arm_wake_clamp(1442u, true));
+}
+
 int main(void) {
   test_du206_lid_and_outer_edge();
   test_du207_vrr_cadence_and_wrap();
@@ -237,6 +263,7 @@ int main(void) {
   test_du282_1000_random_window_geometry_fuzz();
   test_du691_rapid_10x_fold_unfold_with_lockscreen_banner();
   test_du714_small_screen_and_was_fit_bounds();
-  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, Split-View/zero-size guards, DU-241/DU-282 1000-fuzz, DU-691 10x fold/banner, DU-714 small-screen bounds)");
+  test_obs01_backlight_wake_save_and_clamp_policy();
+  puts("PASS: display-vrr-outer-audit (lid wrap, outer corner safe, VRR 24/30/60/120 cadence, ALS ramp, OBS-01 backlight save/clamp, Split-View/zero-size guards, DU-241/DU-282 1000-fuzz, DU-691 10x fold/banner, DU-714 small-screen bounds)");
   return 0;
 }

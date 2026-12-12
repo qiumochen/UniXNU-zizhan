@@ -459,12 +459,13 @@ IOReturn PongAdrenoCpPrepare(const PongCpOps *ops)
      * zizhan (12 GiB, UX-03): a full 256 MiB pool sends BOs to scattered 4 KiB spans whose BoAlloc/BoFree took 40-77 ms
      * during app-exit animations, so up to 1024 MiB may be asked for; the halving keeps a smaller pool if that fails. */
     unsigned pool=256;PE_parse_boot_argn("pong_gpu_pool_mib",&pool,sizeof(pool));
-    /* zizhan F-03a (12-02 attended): Safari/bilibili kept the 768 MiB pool at 755 MiB in use and sent
-     * BoAlloc to scattered spans (20k-52k spans, 44 ms max). The packager now asks for 1024 MiB (the
-     * 11-20 pool-1024 run reserved it at 9728 MiB). A failed contiguous request first steps down
-     * 128 MiB at a time to 512 MiB (zizhan_gpu_pool_next), so a miss at 1024 cannot fall to 512 when
-     * 896 or 768 is still available; only then the old halving to 16 MiB. */
-    if(pool>1024)pool=1024;
+    /* zizhan F-03a (12-02) & OBS-03 (12-12 attended): Safari/bilibili filled the 1024 MiB pool
+     * to 997 MiB in use, falling back to 111 scattered BOs (900k spans) that saturated the
+     * 131072-span NativeAdrenoVm range table and triggered 71x native-metal OutOfMemory(Device).
+     * Raise the early-boot contiguous pool cap to 1536 MiB on 10 GiB RAM (stepping down 128 MiB
+     * at a time via zizhan_gpu_pool_next if contiguous allocation misses) and double VM span
+     * capacity to 262144 (matching NativeAdrenoVm::attach's limit and alias_scratch). */
+    if(pool>1536) {pool=1536;}
     for(unsigned mib=pool;mib>=16;mib=zizhan_gpu_pool_next(mib))
         if(!NativeAdrenoMemory::reservePool(gpu->output_bits,size_t(mib)<<20))break;
     if(NativeAdrenoMemory::poolBytes()) {
@@ -483,7 +484,7 @@ IOReturn PongAdrenoCpPrepare(const PongCpOps *ops)
     for(unsigned i=0;i<gpu_stream_count;i++)streams[i]={slots[i],gpu_sids[i]};
     if(!status)status=gpu->context.attach(streams,gpu_stream_count);
     NativeAdrenoVmRegion lower={&gpu->tables,gpu->context.arenaHandle(),gpu->context.stateHandle()};
-    if(!status)status=gpu->vm.attach(&ops->smmu,gpu->context.configHandle(),gpu->context.streamsHandle(),&lower,nullptr,131072,262144);
+    if(!status)status=gpu->vm.attach(&ops->smmu,gpu->context.configHandle(),gpu->context.streamsHandle(),&lower,nullptr,262144,262144);
     /* Use Sheng's WC submission path. NativeAdrenoSubmit reasserts each
      * object's actual pmap cache attributes before GPU execution and falls
      * back to explicit maintenance if the coherence check finds a mismatch. */

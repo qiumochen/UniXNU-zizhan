@@ -1018,7 +1018,7 @@ class TestZctlHealth(unittest.TestCase):
                         "ZIZHAN_AUDIO_PRM: RUNNING bounded90s no-codec-output=1",
                         "ZIZHAN_AUDIO_DAEMON: READY inflight=3 bound_s=0 amp=1 capture=1 audio_output=0",
                         "ZIZHAN_CAM_STREAM: registered raw10=1",
-                        "PONG VRR: enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)",
+                        "PONG PANEL: timing switch to 120 Hz: 9 packets sent, rc 0, 5000 us",
                         "VPU-05 PASS",
                         "U-04 9983 MiB",
                     ]

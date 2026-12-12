@@ -20,7 +20,7 @@ try:
     cd = (json.loads(out).get("usb_cooldown") or {})
     if cd and not cd.get("safe_for_fastboot_without_replug", True):
         print(
-            f"[boot.sh advisory] USB-A cooldown warning: {cd.get('reason')} "
+            f"[boot.sh advisory] USB cooldown warning: {cd.get('reason')} "
             f"(recommended_wait_s={cd.get('recommended_wait_s')}, "
             f"last_heavy_adb_age_s={cd.get('last_heavy_adb_age_s')}, "
             f"last_usb_attach={cd.get('last_usb_attach_status')})",
@@ -52,13 +52,13 @@ if ! python3 "$ATTACH" "${ATTACH_ARGS[@]}"; then
       else
         sleep 25
       fi
-      python3 "$ATTACH" "${ATTACH_ARGS[@]}" || { echo "NO_FASTBOOT (physical rear USB-A replug required)"; exit 2; }
+      python3 "$ATTACH" "${ATTACH_ARGS[@]}" || { echo "NO_FASTBOOT (physical front USB-C replug required)"; exit 2; }
     else
-      echo "NO_FASTBOOT (LAN reboot failed; physical rear USB-A replug required)"
+      echo "NO_FASTBOOT (LAN reboot failed; physical front USB-C replug required)"
       exit 2
     fi
   else
-    echo "NO_FASTBOOT (physical rear USB-A replug required)"
+    echo "NO_FASTBOOT (physical front USB-C replug required)"
     exit 2
   fi
 fi

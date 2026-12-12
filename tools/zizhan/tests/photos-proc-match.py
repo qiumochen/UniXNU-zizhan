@@ -20,8 +20,8 @@ def main() -> None:
     assert m is not None, "missing PONG_UI_EXTRA_PROCESSES in build-ipados18.py"
     extra_procs = set(m.group(1).split())
     assert "Photos" in extra_procs and "MobileSlideShow" in extra_procs, extra_procs
-    for proc in ("mediaanalysisd-service", "mediaanalysisd", "photoanalysisd"):
-        assert proc in extra_procs, f"missing DU-685 daemon {proc!r} in {extra_procs}"
+    for proc in ("mediaanalysisd-service", "mediaanalysisd", "photoanalysisd", "Spotlight", "searchd", "corespotlightd"):
+        assert proc in extra_procs, f"missing DU-685/OBS-06 daemon {proc!r} in {extra_procs}"
     assert len(m.group(1)) < 360, f"PONG_UI_EXTRA_PROCESSES too long for 512 B exec_inject: {len(m.group(1))}"
 
     ui_src = (ROOT / "userland/ui_compat18.c").read_text()
@@ -37,6 +37,8 @@ def main() -> None:
         "transparentTexture",
         "nb_render_encoder_set_depth_clip_mode_noop",
         "zizhan-photos-mtl-limits18.h",
+        "zizhan-gestalt-cam18.h",
+        "zizhan_gestalt_is_camera_cap_key",
         "zizhan_photos_patch_vk_mps_guard_default",
         "zizhan_photos_vk_guard=0",
         "zizhan_ui18_is_media_analysis_process",

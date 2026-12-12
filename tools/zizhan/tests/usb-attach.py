@@ -359,7 +359,7 @@ def run_tiered_lan_recovery():
             capture_output=True, text=True, timeout=15,
         )
         assert res_b.returncode == 0, res_b.stdout + res_b.stderr
-        assert "USB-A cooldown warning: recent_heavy_adb" in res_b.stderr, res_b.stderr
+        assert "USB cooldown warning: recent_heavy_adb" in res_b.stderr, res_b.stderr
 
         # DU-537: ZIZHAN_REQUIRE_USB_ADB=1 forwards --require-usb-adb & ZIZHAN_BOOT_NO_RETRY=1 skips LAN reboot retry
         attach_args_log = broot / "attach-args.txt"

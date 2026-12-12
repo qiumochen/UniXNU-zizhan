@@ -911,7 +911,7 @@ class KlogDoctorHostTests(unittest.TestCase):
                         "ZIZHAN_AUDIO_SERVICE: published class=ZizhanAudio capture=131072",
                         "ZIZHAN_AUDIO_PRM: RUNNING bounded90s no-codec-output=1",
                         "ZIZHAN_CAM_STREAM: registered (idle=0mW raw10=1)",
-                        "PONG VRR: enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)",
+                        "PONG PANEL: timing switch to 120 Hz: 9 packets sent, rc 0, 5000 us",
                     ]
                 )
                 + "\n",

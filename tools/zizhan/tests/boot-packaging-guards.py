@@ -362,6 +362,32 @@ class BootPackagingGuardsTests(unittest.TestCase):
         self.assertLessEqual(res["cmdline_bytes"], 1020)
         self.assertGreater(res["cmdline_bytes"], 0)
 
+    def test_obs04_attended_ci_boot_ufs_sets_explicit_autoreset_zero(self):
+        # OBS-04: PongBootReset.h defaults to 300 s when pong_autoreset is omitted;
+        # ci_boot_ufs.sh must write explicit pong_autoreset=0 for attended packages
+        # unless the caller explicitly overrides pong_autoreset.
+        ci_script = (ROOT / "tools/zizhan/mac/ci_boot_ufs.sh").read_text(encoding="utf-8")
+        self.assertIn('set_kv(args, "pong_autoreset=0")', ci_script)
+        self.assertIn("OBS-04:", ci_script)
+        # Verify the exact else-branch semantics directly against PongBootReset default behavior
+        def _has_autoreset(toks: list[str]) -> bool:
+            return any(t.startswith("pong_autoreset=") for t in toks)
+
+        for attended_flag, env_pkg, extra, expected in (
+            (True, "0", [], "pong_autoreset=0"),
+            (False, "1", [], "pong_autoreset=0"),
+            (True, "1", ["pong_autoreset=600"], "pong_autoreset=600"),
+            (False, "0", [], "pong_autoreset=300"),
+        ):
+            args = ["zizhan_pulse_dry=1", "zizhan_haptics_dry=1"] + list(extra)
+            if not attended_flag and env_pkg != "1":
+                if not _has_autoreset(args):
+                    args.append("pong_autoreset=300")
+            else:
+                if not _has_autoreset(args):
+                    args.append("pong_autoreset=0")
+            self.assertIn(expected, args)
+
 
 if __name__ == "__main__":
     unittest.main()

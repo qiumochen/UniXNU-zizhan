@@ -381,7 +381,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  
  			memcpy((uint8_t *) args->structureOutput + 4, ids, sizeof(ids));
  		}
-@@ -1770,6 +1947,78 @@
+@@ -1770,6 +1947,79 @@
  	}
  }
  
@@ -427,6 +427,7 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 +	IOLog("MiniIOMobileFramebuffer: pong_mfb_set_outer_mode wanted=%u active=%u hotplug=%d\n",
 +	    timing_id, fb->fActiveTimingID, hp != NULL ? 1 : 0);
 +	IOLockUnlock(fb->fLock);
++	fb->setProperty("ZizhanWantedOuterMode", (unsigned long long) timing_id, 32);
 +	if (hp != NULL) {
 +		hp->notifyHotPlug(1ULL);
 +		hp->release();
@@ -460,11 +461,12 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
  void
  MiniIOMobileFramebufferStart(IOService * provider)
  {
-@@ -1782,11 +2031,12 @@
+@@ -1782,11 +2032,13 @@
  	if (!fb->start(provider)) {
  		fb->detach(provider);
  	}
 +	else {
++		fb->setProperty("ZizhanWantedOuterMode", (unsigned long long) kFBTimingID, 32);
 +		__atomic_store_n(&gPrimaryFB, fb, __ATOMIC_RELEASE);
  #if XNU_PONG_BACKLIGHT
 -	else {

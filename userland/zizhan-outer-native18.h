@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* DU-810 Experiment O-1 Hypothesis 2: opt-in (zizhan_outer_native=1, default 0)
- * userland CADisplay mode switcher driven by kern.zizhan_outer_mode (1=inner
- * 2160x1916, 2=outer 1080x2520).
+/* DU-810 Experiment O-1 Hypothesis 2/3: opt-in (zizhan_outer_native=1, default 0)
+ * userland CADisplay mode switcher driven by kern.zizhan_outer_mode or disp0
+ * IORegistry property ZizhanWantedOuterMode (1=inner 2160x1916, 2=outer 1080x2520).
  *
  * When zizhan_outer_native=0 (default on main), nothing in this file activates.
  */
@@ -56,6 +56,9 @@ static inline int zizhan_outer_native18_pick_mode_index(const ZizhanCaModeDesc *
 
 #ifndef ZIZHAN_OUTER_NATIVE18_HOST_TEST
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,6 +76,106 @@ typedef struct {
 static int g_zizhan_outer_native18_started = 0;
 static int g_zizhan_outer_native18_last_mode = 1;
 static int g_zizhan_outer_native18_logged_modes = 0;
+static int g_zizhan_outer_native18_sysctl_err_logged = 0;
+static int g_zizhan_outer_native18_ioreg_ok_logged = 0;
+static uint32_t g_zizhan_outer_native18_mfb_svc = 0u;
+
+static int zizhan_outer_native18_read_wanted_mode(int *out_mode) {
+    if (!out_mode) {
+        return 0;
+    }
+    /* Path 1: sysctl (fast when allowed by process sandbox) */
+    int mode = 0;
+    size_t sz = sizeof(mode);
+    if (sysctlbyname("kern.zizhan_outer_mode", &mode, &sz, NULL, 0) == 0 &&
+        (mode == 1 || mode == 2)) {
+        *out_mode = mode;
+        return 1;
+    }
+    if (!g_zizhan_outer_native18_sysctl_err_logged) {
+        g_zizhan_outer_native18_sysctl_err_logged = 1;
+        fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: sysctl kern.zizhan_outer_mode failed errno=%d; using IORegistry fallback\n",
+                errno);
+    }
+
+    /* Path 2: IORegistry property ZizhanWantedOuterMode on IOMobileFramebuffer (sandbox-safe) */
+    typedef CFMutableDictionaryRef (*matching_fn_t)(const char *);
+    typedef uint32_t (*get_svc_fn_t)(uint32_t, CFDictionaryRef);
+    typedef CFTypeRef (*create_prop_fn_t)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
+    static matching_fn_t fn_match = NULL;
+    static get_svc_fn_t fn_get_svc = NULL;
+    static create_prop_fn_t fn_prop = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        resolved = 1;
+        fn_match = (matching_fn_t)dlsym(RTLD_DEFAULT, "IOServiceMatching");
+        fn_get_svc = (get_svc_fn_t)dlsym(RTLD_DEFAULT, "IOServiceGetMatchingService");
+        fn_prop = (create_prop_fn_t)dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
+    }
+    if (!fn_match || !fn_get_svc || !fn_prop) {
+        return 0;
+    }
+    if (g_zizhan_outer_native18_mfb_svc == 0u) {
+        CFMutableDictionaryRef dict = fn_match("IOMobileFramebuffer");
+        if (dict) {
+            g_zizhan_outer_native18_mfb_svc = fn_get_svc(0u, dict);
+        }
+    }
+    if (g_zizhan_outer_native18_mfb_svc == 0u) {
+        return 0;
+    }
+    CFTypeRef prop = fn_prop(g_zizhan_outer_native18_mfb_svc,
+                             CFSTR("ZizhanWantedOuterMode"),
+                             kCFAllocatorDefault, 0u);
+    if (!prop) {
+        return 0;
+    }
+    int ok = 0;
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        int32_t v = 0;
+        if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &v) && (v == 1 || v == 2)) {
+            *out_mode = (int)v;
+            ok = 1;
+            if (!g_zizhan_outer_native18_ioreg_ok_logged) {
+                g_zizhan_outer_native18_ioreg_ok_logged = 1;
+                fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: IORegistry ZizhanWantedOuterMode readable (val=%d)\n", (int)v);
+            }
+        }
+    }
+    CFRelease(prop);
+    return ok;
+}
+
+static void zizhan_outer_native18_log_uiscreen(const char *tag) {
+    Class scr_cls = objc_getClass("UIScreen");
+    if (!scr_cls) {
+        return;
+    }
+    SEL main_sel = sel_registerName("mainScreen");
+    if (!class_getClassMethod(scr_cls, main_sel)) {
+        return;
+    }
+    id scr = ((id (*)(id, SEL))objc_msgSend)((id)scr_cls, main_sel);
+    if (!scr) {
+        return;
+    }
+    SEL b_sel = sel_registerName("bounds");
+    SEL nb_sel = sel_registerName("nativeBounds");
+    SEL sc_sel = sel_registerName("scale");
+    ZizhanCaRect b = {0, 0, 0, 0}, nb = {0, 0, 0, 0};
+    double sc = 0.0;
+    if (class_getInstanceMethod(object_getClass(scr), b_sel)) {
+        b = ((ZizhanCaRect (*)(id, SEL))objc_msgSend)(scr, b_sel);
+    }
+    if (class_getInstanceMethod(object_getClass(scr), nb_sel)) {
+        nb = ((ZizhanCaRect (*)(id, SEL))objc_msgSend)(scr, nb_sel);
+    }
+    if (class_getInstanceMethod(object_getClass(scr), sc_sel)) {
+        sc = ((double (*)(id, SEL))objc_msgSend)(scr, sc_sel);
+    }
+    fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: UIScreen[%s] bounds=%.0fx%.0f native=%.0fx%.0f scale=%.1f\n",
+            tag, b.w, b.h, nb.w, nb.h, sc);
+}
 
 static void zizhan_outer_native18_apply_on_main(void *ctx) {
     const int target_mode = (int)(intptr_t)ctx;
@@ -132,6 +235,7 @@ static void zizhan_outer_native18_apply_on_main(void *ctx) {
             fprintf(stderr, "ZIZHAN_OUTER_NATIVE18:   mode[%zu] = %ux%u @%ux\n",
                     i, descs[i].width, descs[i].height, descs[i].preferred_scale);
         }
+        zizhan_outer_native18_log_uiscreen("init");
     }
 
     id cur = class_getInstanceMethod(object_getClass(disp), cur_sel)
@@ -147,9 +251,6 @@ static void zizhan_outer_native18_apply_on_main(void *ctx) {
         return;
     }
 
-    if (target_mode == 0) {
-        return;
-    }
     if (descs[idx].width == cw && descs[idx].height == ch) {
         fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: already at target=%d (%ux%u)\n",
                 target_mode, cw, ch);
@@ -172,6 +273,7 @@ static void zizhan_outer_native18_apply_on_main(void *ctx) {
     }
     fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: post-switch cur=%ux%u bounds=%.0fx%.0f\n",
             aw, ah, b.w, b.h);
+    zizhan_outer_native18_log_uiscreen(target_mode == 2 ? "outer" : "inner");
 }
 
 static void *zizhan_outer_native18_worker(void *arg) {
@@ -182,8 +284,7 @@ static void *zizhan_outer_native18_worker(void *arg) {
                      zizhan_outer_native18_apply_on_main);
     for (;;) {
         int mode = 1;
-        size_t sz = sizeof(mode);
-        if (sysctlbyname("kern.zizhan_outer_mode", &mode, &sz, NULL, 0) == 0 &&
+        if (zizhan_outer_native18_read_wanted_mode(&mode) &&
             (mode == 1 || mode == 2) && mode != g_zizhan_outer_native18_last_mode) {
             g_zizhan_outer_native18_last_mode = mode;
             dispatch_async_f(dispatch_get_main_queue(), (void *)(intptr_t)mode,

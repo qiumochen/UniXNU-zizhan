@@ -412,7 +412,8 @@ int main(void) {
         }
         ++g_cases;
 
-        /* 2. Saturated white (1023 on all pixels): must output bright neutral white without magenta wrap */
+        /* 2. Saturated white (1023 on all pixels) with high daylight AWB gains:
+         * DU-778 pre-AWB saturation desaturation must keep output pure white without magenta cast */
         for (unsigned y = 0u; y < h; ++y) {
             for (unsigned x = 0u; x < w; ++x) {
                 put_px(raw, stride, x, y, 1023u);
@@ -421,12 +422,53 @@ int main(void) {
         dg = 0u;
         (void)zizhan_cam_isp_raw10_to_bgra_calibrated(
             raw, w, h, stride, 4, ZIZHAN_BAYER_GRBG, 0, 0, 0,
-            64u, 256u, 256u, 256u, 1, &dg, out, 161u, 119u,
+            64u, 474u, 422u, 256u, 1, &dg, out, 161u, 119u,
             NULL, NULL, NULL, NULL);
         const Mean wm = center_mean(out, 161u, 119u);
         assert(wm.r >= 220.0 && wm.g >= 220.0 && wm.b >= 220.0);
-        assert(abs((int)wm.r - (int)wm.g) <= 8 && abs((int)wm.b - (int)wm.g) <= 8);
+        assert(abs((int)wm.r - (int)wm.g) <= 4 && abs((int)wm.b - (int)wm.g) <= 4);
         ++g_cases;
+
+        /* 2b. DU-792: 120-frame outdoor backlight -> darkroom -> outdoor backlight AE/AWB transient
+         * convergence simulation: verify damped monotonic convergence with zero oscillation/deadlock. */
+        {
+            ZizhanCamAeState ae;
+            zizhan_cam_ae_init(&ae, 800u, 1580u, 512u, 3968u);
+            double scene_lux[3] = {12000.0, 15.0, 12000.0}; /* bright -> dark -> bright */
+            for (int seg = 0; seg < 3; ++seg) {
+                uint64_t last_ev = (uint64_t)ae.exposure_lines * (uint64_t)ae.gain_q8;
+                int reversals = 0;
+                int prev_dir = 0;
+                for (int f = 0; f < 40; ++f) {
+                    const uint64_t ev = (uint64_t)ae.exposure_lines * (uint64_t)ae.gain_q8;
+                    /* Simple linear CMOS response model above black pedestal 64, clipped at 1023 */
+                    double sig = scene_lux[seg] * ((double)ev / 2560000.0);
+                    uint16_t mean10 = (sig + 64.0 >= 1023.0) ? 1023u : (uint16_t)(sig + 64.0);
+                    (void)zizhan_cam_ae_step(&ae, mean10);
+                    const uint64_t next_ev = (uint64_t)ae.exposure_lines * (uint64_t)ae.gain_q8;
+                    int dir = (next_ev > last_ev) ? 1 : ((next_ev < last_ev) ? -1 : 0);
+                    if (dir != 0 && prev_dir != 0 && dir != prev_dir) {
+                        ++reversals;
+                    }
+                    if (dir != 0) {
+                        prev_dir = dir;
+                    }
+                    last_ev = next_ev;
+                    assert(ae.exposure_lines >= ae.min_lines && ae.exposure_lines <= ae.max_lines);
+                    assert(ae.gain_q8 >= ae.min_gain_q8 && ae.gain_q8 <= ae.max_gain_q8);
+                }
+                /* Damped AE must settle with <= 2 direction reversals per dramatic lux step */
+                assert(reversals <= 2);
+                /* After 40 frames in darkroom, exposure must reach max_lines and lift gain;
+                 * after 40 frames in 12000 lux bright sun, gain must drop back to min_gain_q8. */
+                if (seg == 1) {
+                    assert(ae.exposure_lines == ae.max_lines && ae.gain_q8 > ae.min_gain_q8);
+                } else {
+                    assert(ae.gain_q8 == ae.min_gain_q8 && ae.exposure_lines < 400u);
+                }
+            }
+            ++g_cases;
+        }
 
         /* 3. Odd destination crops (161x119 & 333x187) across all 4 rotations without OOB */
         const Rgb gray = {0.40, 0.40, 0.40};

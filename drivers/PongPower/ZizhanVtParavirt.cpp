@@ -158,6 +158,9 @@ struct VtKernelSession {
     bool hasSavedFormat = false;
     bool needReopenAfterSleep = false;
     bool loggedFrameErr = false;
+    uint32_t dfrmCount = 0u;
+    uint32_t emittedFrames = 0u;
+    uint32_t droppedFrames = 0u;
     uint32_t sleepPreempted = 0u;
     uint32_t stoppingFlag = 0u;
 
@@ -637,10 +640,25 @@ public:
     static int emitDecodedOutput(VtKernelSession *s, const ZizhanVpuDecodeOut *dec) {
         ZizhanVtPvHostIo io{};
         initSessionHostIo(s, &io);
-        return zizhan_vtpv_emit_decoded_output(
+        const int rc = zizhan_vtpv_emit_decoded_output(
             &io, &s->heldPool, s->frameMeta,
             s->workerMsgScratch, sizeof(s->workerMsgScratch),
             s->uuid, dec);
+        if (s) {
+            if (rc == 0) {
+                s->emittedFrames++;
+                if (s->emittedFrames == 1u || s->emittedFrames == 30u) {
+                    IOLog("ZIZHAN_VPU_VT: emit sess=%u frames=%u dfrm=%u drop=%u bounce=%u zc=%u %ux%u\n",
+                          s->vpuSessionId, s->emittedFrames, s->dfrmCount, s->droppedFrames,
+                          s->bounceMode ? 1u : 0u,
+                          (dec && (dec->out_flags & ZIZHAN_VPU_OUT_FLAG_ZERO_COPY) != 0u) ? 1u : 0u,
+                          s->width, s->height);
+                }
+            } else {
+                s->droppedFrames++;
+            }
+        }
+        return rc;
     }
 
     static void recordFrameMetaOnWorker(VtKernelSession *s,
@@ -829,6 +847,9 @@ public:
             }
             zizhan_vpu_mem_zero_local(s->frameMeta, sizeof(s->frameMeta));
             s->loggedFrameErr = false;
+            s->dfrmCount = 0u;
+            s->emittedFrames = 0u;
+            s->droppedFrames = 0u;
 
             /* [P1-3] Cache format + extradata before open so WillSleep preemption can hot-reopen */
             s->savedFormat = fd;
@@ -844,6 +865,8 @@ public:
             __atomic_store_n(&s->sleepPreempted, 0u, __ATOMIC_RELEASE);
 
             const int vrc = openAndConfigureVpuSession(s, &s->savedFormat);
+            IOLog("ZIZHAN_VPU_VT: dsta sess=%u codec=0x%x %ux%u pix=0x%x vrc=%d\n",
+                  s->vpuSessionId, fd.abi_codec, fd.width, fd.height, fd.pixel_format, vrc);
             if (vrc != ZIZHAN_VPU_STATUS_OK) {
                 vtErr = vpuStatusToVtErr(vrc);
             } else {
@@ -892,6 +915,7 @@ public:
 
         (void)zizhan_vtpv_get_s64(msg, ZIZHAN_VTPV_KEY_FRM, &guestFrm);
         (void)zizhan_vtpv_get_u32(msg, ZIZHAN_VTPV_KEY_DFL, &dfl);
+        s->dfrmCount++;
 
         if (__atomic_load_n(&s->sleepPreempted, __ATOMIC_ACQUIRE) != 0u) {
             handleSleepPreemptOnWorker(s);
@@ -1412,6 +1436,9 @@ public:
         }
 
         if (s->vpuSessionId != 0u) {
+            IOLog("ZIZHAN_VPU_VT: close sess=%u dfrm=%u emitted=%u drop=%u bounce=%u %ux%u\n",
+                  s->vpuSessionId, s->dfrmCount, s->emittedFrames, s->droppedFrames,
+                  s->bounceMode ? 1u : 0u, s->width, s->height);
             zizhan_vpu_kern_close_session(s, s->vpuSessionId);
             s->vpuSessionId = 0u;
         }

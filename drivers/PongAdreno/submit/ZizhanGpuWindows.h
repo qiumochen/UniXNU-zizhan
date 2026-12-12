@@ -141,7 +141,9 @@ static inline Kind kindOf(const char *name)
         hasPrefix(name, "iconservices", 12) ||
         hasPrefix(name, "mediaanalysisd", 14) ||
         hasPrefix(name, "com.apple.MapKit", 16) ||
-        hasPrefix(name, "MTLAssetUpgrader", 16)) {
+        hasPrefix(name, "MTLAssetUpgrader", 16) ||
+        hasPrefix(name, "cameracaptured", 14) ||
+        hasPrefix(name, "mediaserverd", 12)) {
         return KindLight;
     }
     return KindOther;

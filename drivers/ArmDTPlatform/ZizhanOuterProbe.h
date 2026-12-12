@@ -11,6 +11,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "ZizhanDailyProfile.h"
+#include "ZizhanOuterNativePlan.h"
 #include "ZizhanOuterTouchPlan.h"
 #include "ZizhanSleepPlan.h"
 #include "../PongPower/ZizhanSlpiSensors.h"
@@ -21,6 +22,11 @@ extern "C" struct vnode *rootvnode;
 extern "C" void pong_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 extern "C" unsigned pong_volume_key_sample(uint32_t code, int down, uint32_t dt_ms);
 extern "C" int (*zizhan_power_button_hook)(int down);
+extern "C" uint32_t pong_mfb_outer_native_enabled(void);
+extern "C" uint32_t pong_mfb_active_timing_id(void);
+extern "C" int pong_mfb_set_outer_mode(uint32_t mode);
+typedef int (*pong_outer_native_present_fn)(const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride);
+extern "C" void pong_mfb_register_outer_present(pong_outer_native_present_fn fn);
 extern "C" int zizhan_slpi_proximity_near(void);
 extern "C" int32_t zizhan_slpi_ambient_lux_milli(void);
 extern "C" void zizhan_slpi_set_prox_sim(int near);
@@ -363,6 +369,7 @@ static uint32_t direct_desktop_on_fold = 0;
 static uint32_t clock_hold_s = 12;
 static uint32_t clock_synth_hold = 0;
 static volatile uint32_t lid_closed, hud_dirty, active_view, desktop_busy, system_asleep;
+static volatile uint32_t native_frames_presented = 0u;
 static volatile uint32_t cover_power_swallowed_down, cover_power_clicks;
 static volatile uint64_t wake_req_ms, cover_power_down_ms, clock_until_ms, desktop_enter_ms;
 
@@ -979,6 +986,9 @@ static void switch_to_desktop() {
   const uint32_t target_view = desktop_target_view();
   __atomic_store_n(&active_view, target_view, __ATOMIC_RELEASE);
   sync_panel_power("clock-to-desktop");
+  if (pong_mfb_outer_native_enabled() != 0u) {
+    (void)pong_mfb_set_outer_mode(ZIZHAN_MFB_TIMING_OUTER);
+  }
   const int disp = zizhan_display_power_state ? zizhan_display_power_state() : -1;
   bool woke = false;
   if (disp == 0) {
@@ -1073,8 +1083,20 @@ static void cover_desktop_worker(void *, wait_result_t) {
               blits, idle_skips, seq_first, seq_last, first_misr, last_misr, distinct_misrs);
         __atomic_store_n(&desktop_busy, 0u, __ATOMIC_RELEASE);
       }
+      const bool o3_mode = (pong_mfb_outer_native_enabled() == 3u);
+      const int disp_now = zizhan_display_power_state ? zizhan_display_power_state() : -1;
       if (cur_view == 0u) {
-        wake_cover_clock("power-key-on");
+        if (o3_mode) {
+          switch_to_desktop();
+        } else {
+          wake_cover_clock("power-key-on");
+        }
+      } else if (o3_mode && disp_now == 0) {
+        __atomic_store_n(&desktop_enter_ms, mono_ms(), __ATOMIC_RELEASE);
+        pong_touch_post(4u, 0u, 0, 0);
+        IOSleep(80);
+        pong_touch_post(5u, 0u, 0, 0);
+        IOLog("ZIZHAN_OUTER_FOLD: o3 power-key wake display view=%u\n", cur_view);
       } else {
         blank_cover("power-key-off");
       }
@@ -1122,8 +1144,11 @@ static void cover_desktop_worker(void *, wait_result_t) {
     stray_inner_on_ticks = 0;
     const uint64_t t_check = mono_ms();
     const uint64_t entered = __atomic_load_n(&desktop_enter_ms, __ATOMIC_ACQUIRE);
+    const uint32_t outer_nat_mode = pong_mfb_outer_native_enabled();
+    const bool outer_nat_active = (outer_nat_mode != 0u && pong_mfb_active_timing_id() == ZIZHAN_MFB_TIMING_OUTER);
+    const uint64_t off_grace_ms = (outer_nat_mode == 3u && outer_nat_active) ? 35000ull : 3000ull;
     if (zizhan_display_power_state && zizhan_display_power_state() == 0 &&
-        t_check >= entered && (t_check - entered) >= 3000ull) {
+        t_check >= entered && (t_check - entered) >= off_grace_ms) {
       if (was_active) {
         was_active = false;
         rendered_view = 0;
@@ -1142,6 +1167,22 @@ static void cover_desktop_worker(void *, wait_result_t) {
     }
     const uint64_t now = mono_ms();
     const bool full_mode = (cur_view == 3u);
+    if (outer_nat_mode == 3u ||
+        (outer_nat_active && __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE) > 0u)) {
+      if (!was_active) {
+        was_active = true;
+        rendered_view = cur_view;
+        seq_first = 0; seq_last = 0; blits = 0; idle_skips = 0;
+        first_misr = 0; last_misr = 0; prev_misr = 0; distinct_misrs = 0;
+        if (__atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE) == 0u) {
+          rect(0, 0, 1080, 2520, 0xff000000u);
+          __asm__ volatile("dsb sy" ::: "memory");
+        }
+        IOLog("ZIZHAN_OUTER_DESKTOP: ACTIVE viewport=1080x2520@native mode=O-%u pill=0\n", outer_nat_mode);
+      }
+      IOSleep(20);
+      continue;
+    }
     if (!was_active || cur_view != rendered_view) {
       if (!was_active) {
         was_active = true;
@@ -1191,6 +1232,12 @@ static void cover_desktop_worker(void *, wait_result_t) {
       }
       __asm__ volatile("dsb sy" ::: "memory");
       last_hud_ms = now;
+    }
+    if (pong_mfb_outer_native_enabled() != 0u &&
+        pong_mfb_active_timing_id() == ZIZHAN_MFB_TIMING_OUTER &&
+        __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE) > 0u) {
+      IOSleep(20);
+      continue;
     }
     const uint8_t *src_va = nullptr;
     uint64_t src_phys = 0;
@@ -1245,6 +1292,28 @@ static void cover_desktop_worker(void *, wait_result_t) {
     IOSleep(idle_streak >= 8u ? 50 : 16);
   }
 }
+
+static int native_outer_present(const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride) {
+  if (!pixels || !init()) {
+    return 0;
+  }
+  const uint32_t sc_q8 = cover_scale_q8();
+  const uint32_t rows = zizhan_outer_native_blit_1to1_bgra(
+      pixels, stride, w, h,
+      fb_va + (0xb8fc9900ull & 0xfffull), ZIZHAN_OUTER_NATIVE_STRIDE,
+      ZIZHAN_OUTER_NATIVE_W, ZIZHAN_OUTER_NATIVE_H, sc_q8);
+  if (rows == 0u) {
+    return 0;
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+  const uint32_t n = __atomic_add_fetch(&native_frames_presented, 1u, __ATOMIC_RELAXED);
+  if (n <= 4u || (n % 300u) == 0u) {
+    IOLog("ZIZHAN_OUTER_NATIVE: frame #%u %ux%u stride=%u rows=%u scale_q8=%u\n",
+          n, w, h, stride, rows, sc_q8);
+  }
+  return 1;
+}
+
 }  // namespace fold
 
 extern "C" uint32_t zizhan_outer_fold_mode(void) {
@@ -1333,6 +1402,9 @@ extern "C" void zizhan_outer_fold_show(int closed) {
         fold::draw_after_power(true, "fold-close");
       } else {
         fold::sync_panel_power("fold-close");
+        if (pong_mfb_outer_native_enabled() != 0u) {
+          (void)pong_mfb_set_outer_mode(ZIZHAN_MFB_TIMING_OUTER);
+        }
       }
     } else if (__atomic_load_n(&fold::active_view, __ATOMIC_ACQUIRE) == 1u && fold::outer_panel_on) {
       fold::draw(true);
@@ -1340,6 +1412,10 @@ extern "C" void zizhan_outer_fold_show(int closed) {
   } else {
     __atomic_store_n(&fold::cover_power_clicks, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&fold::clock_until_ms, 0ull, __ATOMIC_RELEASE);
+    if (pong_mfb_outer_native_enabled() != 0u) {
+      __atomic_store_n(&fold::native_frames_presented, 0u, __ATOMIC_RELEASE);
+      (void)pong_mfb_set_outer_mode(ZIZHAN_MFB_TIMING_INNER);
+    }
     const uint32_t prev = __atomic_exchange_n(&fold::active_view, 0u, __ATOMIC_ACQ_REL);
     for (unsigned w = 0; w < 15 && __atomic_load_n(&fold::desktop_busy, __ATOMIC_ACQUIRE); ++w) {
       IOSleep(10);
@@ -1653,6 +1729,53 @@ static void outer_touch_worker(void *, wait_result_t) {
         out[4] = uint8_t(y >> 4);
       }
     };
+    auto dispatch_outer_raw = [&](const uint8_t raw[8], uint64_t ev_ms, bool pocket_chk) {
+      if (pong_mfb_outer_native_enabled() != 0u &&
+          pong_mfb_active_timing_id() == ZIZHAN_MFB_TIMING_OUTER &&
+          __atomic_load_n(&fold::native_frames_presented, __ATOMIC_ACQUIRE) > 0u) {
+        const auto d = zizhan_outer_touch::decode_event(raw, tracker.super_res, tracker.max_x, tracker.max_y);
+        ++tracker.events;
+        if (d.release_all) {
+          zizhan_outer_touch::StepResult rel{};
+          zizhan_outer_touch::release_all(tracker, rel);
+          for (uint8_t k = 0; k < rel.count; ++k) {
+            pong_touch_post(rel.ops[k].type, rel.ops[k].finger, rel.ops[k].x, rel.ops[k].y);
+          }
+          return;
+        }
+        if ((d.kind == zizhan_outer_touch::Kind::PointerEnter ||
+             d.kind == zizhan_outer_touch::Kind::PointerMotion ||
+             d.kind == zizhan_outer_touch::Kind::PointerLeave) &&
+            d.finger < zizhan_outer_touch::kMaxFingers) {
+          const uint16_t bit = uint16_t(1u << d.finger);
+          if (d.kind == zizhan_outer_touch::Kind::PointerLeave) {
+            if (tracker.desktop_mask & bit) {
+              tracker.down_mask = uint16_t(tracker.down_mask & ~bit);
+              tracker.desktop_mask = uint16_t(tracker.desktop_mask & ~bit);
+              pong_touch_post(3u, d.finger, tracker.last_x[d.finger], tracker.last_y[d.finger]);
+              ++tracker.posted;
+            }
+          } else {
+            if (!d.valid_contact) {
+              return;
+            }
+            uint32_t nx = 0u, ny = 0u;
+            if (!zizhan_outer_native_touch_norm(d.raw_x, d.raw_y, tracker.max_x, tracker.max_y, &nx, &ny)) {
+              return;
+            }
+            const uint8_t ptype = (tracker.desktop_mask & bit) ? 2u : 1u;
+            tracker.down_mask = uint16_t(tracker.down_mask | bit);
+            tracker.desktop_mask = uint16_t(tracker.desktop_mask | bit);
+            tracker.last_x[d.finger] = nx;
+            tracker.last_y[d.finger] = ny;
+            pong_touch_post(ptype, d.finger, nx, ny);
+            ++tracker.posted;
+          }
+        }
+        return;
+      }
+      dispatch_step(zizhan_outer_touch::step(tracker, raw, cur_map_mode(), ev_ms, toggle_ok, pocket_chk));
+    };
     const uint64_t up_ms = fold::mono_ms();
     bool synth_done = false;
     unsigned synth_stage = 0;
@@ -1674,8 +1797,7 @@ static void outer_touch_worker(void *, wait_result_t) {
           uint8_t t2[10] = {0x87}, r2[10] = {};
           if (!xfer(t2, r2, 10) || r2[2] == 0x00) { break; }
           const uint64_t ev_ms = fold::mono_ms();
-          const auto sr = zizhan_outer_touch::step(tracker, &r2[2], cur_map_mode(), ev_ms, toggle_ok, pocket_now());
-          dispatch_step(sr);
+          dispatch_outer_raw(&r2[2], ev_ms, pocket_now());
         }
       }
       if (outer_inj_lock) {
@@ -1696,7 +1818,7 @@ static void outer_touch_worker(void *, wait_result_t) {
           const uint32_t ry = uint32_t((uint64_t(py) * tracker.max_y) / zizhan_outer_touch::kPanelH);
           uint8_t raw[8];
           encode_pt(ev.opcode, rx, ry, raw);
-          dispatch_step(zizhan_outer_touch::step(tracker, raw, cur_map_mode(), fold::mono_ms(), toggle_ok, false));
+          dispatch_outer_raw(raw, fold::mono_ms(), false);
         }
       }
       const uint64_t elapsed_ms = fold::mono_ms() - up_ms;
@@ -2066,6 +2188,11 @@ static void start() {
     IOLog("ZIZHAN_OUTER_TOUCH_LIVE: READY lid-gated=1 synth=%u\n", outer_touch_synth);
   }
 #endif
+  if (pong_mfb_outer_native_enabled() != 0u) {
+    pong_mfb_register_outer_present(fold::native_outer_present);
+    IOLog("ZIZHAN_OUTER_NATIVE: REGISTERED 1:1 1080x2520 present hook (opt-in zizhan_outer_native=%u)\n",
+          pong_mfb_outer_native_enabled());
+  }
   if (!have_probe) { return; }
   if (mode < 1 || mode > 5) { IOLog("ZIZHAN_OUTER_PROBE: SKIP unsupported-mode=%u\n", mode); return; }
   probe_mode = mode;

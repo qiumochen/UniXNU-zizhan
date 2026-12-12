@@ -1946,73 +1946,97 @@ static volatile int g_sweep_cancel = 0;
                 [[NSFileManager defaultManager] removeItemAtPath:fPath error:nil];
             }
 
-            /* 8. SWVideo (zero-VPU AVAssetWriter JPEG passthrough 3-frame mov) */
+            /* 8. SWVideo (zero-VPU AVAssetWriter JPEG passthrough 3-frame mov)
+             * DU-781: Wait for vin.readyForMoreMediaData before each append and allow 1 clean retry
+             * when mediaserverd is transiently busy right after Camera.app exits. */
             NSString *movPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"fullsmoke_swvid.mov"];
-            [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
             BOOL okSwVideo = NO;
-            NSError *werr = nil;
-            AVAssetWriter *wr = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:movPath]
-                                                         fileType:AVFileTypeQuickTimeMovie error:&werr];
-            CMVideoFormatDescriptionRef vfmt = NULL;
-            if (wr && CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_JPEG, 160, 120, NULL, &vfmt) == noErr && vfmt) {
-                AVAssetWriterInput *vin = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
-                                                                             outputSettings:nil sourceFormatHint:vfmt];
-                if (vin && [wr canAddInput:vin]) {
-                    [wr addInput:vin];
-                    if ([wr startWriting]) {
-                        [wr startSessionAtSourceTime:kCMTimeZero];
-                        NSMutableData *rgba = [NSMutableData dataWithLength:160u * 120u * 4u];
-                        memset(rgba.mutableBytes, 0x80, rgba.length);
-                        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                        CGDataProviderRef dp = CGDataProviderCreateWithCFData((__bridge CFDataRef)rgba);
-                        CGImageRef cg = (cs && dp) ? CGImageCreate(160, 120, 8, 32, 160 * 4, cs,
-                                                                   (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big),
-                                                                   dp, NULL, false, kCGRenderingIntentDefault) : NULL;
-                        NSMutableData *jpg = [NSMutableData data];
-                        if (cg) {
-                            CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpg, CFSTR("public.jpeg"), 1, NULL);
-                            if (dst) {
-                                CGImageDestinationAddImage(dst, cg, NULL);
-                                (void)CGImageDestinationFinalize(dst);
-                                CFRelease(dst);
-                            }
-                            CGImageRelease(cg);
-                        }
-                        if (dp) { CGDataProviderRelease(dp); }
-                        if (cs) { CGColorSpaceRelease(cs); }
-                        for (int fi = 0; fi < 3 && jpg.length > 64; ++fi) {
-                            CMBlockBufferRef bb = NULL;
-                            if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, jpg.length, kCFAllocatorDefault,
-                                                                   NULL, 0, jpg.length, 0, &bb) == noErr && bb) {
-                                if (CMBlockBufferReplaceDataBytes(jpg.bytes, bb, 0, jpg.length) == noErr) {
-                                    CMSampleTimingInfo ti = {
-                                        .duration = CMTimeMake(1, 15),
-                                        .presentationTimeStamp = CMTimeMake(fi, 15),
-                                        .decodeTimeStamp = kCMTimeInvalid
-                                    };
-                                    size_t sz = jpg.length;
-                                    CMSampleBufferRef sb = NULL;
-                                    if (CMSampleBufferCreateReady(kCFAllocatorDefault, bb, vfmt, 1, 1, &ti, 1, &sz, &sb) == noErr && sb) {
-                                        [vin appendSampleBuffer:sb];
-                                        CFRelease(sb);
-                                    }
-                                }
-                                CFRelease(bb);
-                            }
-                        }
-                        [vin markAsFinished];
-                        dispatch_semaphore_t wsem = dispatch_semaphore_create(0);
-                        [wr finishWritingWithCompletionHandler:^{
-                            dispatch_semaphore_signal(wsem);
-                        }];
-                        (void)dispatch_semaphore_wait(wsem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
-                        NSDictionary *ma = [[NSFileManager defaultManager] attributesOfItemAtPath:movPath error:nil];
-                        okSwVideo = (wr.status == AVAssetWriterStatusCompleted && [ma[NSFileSize] unsignedLongLongValue] > 512ull);
-                    }
+            int swStatus = -1;
+            unsigned long long swBytes = 0ull;
+            for (int attempt = 0; attempt < 2 && !okSwVideo; ++attempt) {
+                if (attempt > 0) {
+                    usleep(150000);
                 }
-                CFRelease(vfmt);
+                [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
+                NSError *werr = nil;
+                AVAssetWriter *wr = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:movPath]
+                                                             fileType:AVFileTypeQuickTimeMovie error:&werr];
+                CMVideoFormatDescriptionRef vfmt = NULL;
+                if (wr && CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_JPEG, 160, 120, NULL, &vfmt) == noErr && vfmt) {
+                    AVAssetWriterInput *vin = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                                                 outputSettings:nil sourceFormatHint:vfmt];
+                    if (vin) {
+                        vin.expectsMediaDataInRealTime = NO;
+                    }
+                    if (vin && [wr canAddInput:vin]) {
+                        [wr addInput:vin];
+                        if ([wr startWriting]) {
+                            [wr startSessionAtSourceTime:kCMTimeZero];
+                            NSMutableData *rgba = [NSMutableData dataWithLength:160u * 120u * 4u];
+                            memset(rgba.mutableBytes, 0x80, rgba.length);
+                            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                            CGDataProviderRef dp = CGDataProviderCreateWithCFData((__bridge CFDataRef)rgba);
+                            CGImageRef cg = (cs && dp) ? CGImageCreate(160, 120, 8, 32, 160 * 4, cs,
+                                                                       (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big),
+                                                                       dp, NULL, false, kCGRenderingIntentDefault) : NULL;
+                            NSMutableData *jpg = [NSMutableData data];
+                            if (cg) {
+                                CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpg, CFSTR("public.jpeg"), 1, NULL);
+                                if (dst) {
+                                    CGImageDestinationAddImage(dst, cg, NULL);
+                                    (void)CGImageDestinationFinalize(dst);
+                                    CFRelease(dst);
+                                }
+                                CGImageRelease(cg);
+                            }
+                            if (dp) { CGDataProviderRelease(dp); }
+                            if (cs) { CGColorSpaceRelease(cs); }
+                            for (int fi = 0; fi < 3 && jpg.length > 64; ++fi) {
+                                int waitLoops = 0;
+                                while (!vin.readyForMoreMediaData && wr.status == AVAssetWriterStatusWriting && waitLoops < 200) {
+                                    usleep(10000);
+                                    ++waitLoops;
+                                }
+                                if (!vin.readyForMoreMediaData || wr.status != AVAssetWriterStatusWriting) {
+                                    break;
+                                }
+                                CMBlockBufferRef bb = NULL;
+                                if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, jpg.length, kCFAllocatorDefault,
+                                                                       NULL, 0, jpg.length, 0, &bb) == noErr && bb) {
+                                    if (CMBlockBufferReplaceDataBytes(jpg.bytes, bb, 0, jpg.length) == noErr) {
+                                        CMSampleTimingInfo ti = {
+                                            .duration = CMTimeMake(1, 15),
+                                            .presentationTimeStamp = CMTimeMake(fi, 15),
+                                            .decodeTimeStamp = kCMTimeInvalid
+                                        };
+                                        size_t sz = jpg.length;
+                                        CMSampleBufferRef sb = NULL;
+                                        if (CMSampleBufferCreateReady(kCFAllocatorDefault, bb, vfmt, 1, 1, &ti, 1, &sz, &sb) == noErr && sb) {
+                                            (void)[vin appendSampleBuffer:sb];
+                                            CFRelease(sb);
+                                        }
+                                    }
+                                    CFRelease(bb);
+                                }
+                            }
+                            [vin markAsFinished];
+                            dispatch_semaphore_t wsem = dispatch_semaphore_create(0);
+                            [wr finishWritingWithCompletionHandler:^{
+                                dispatch_semaphore_signal(wsem);
+                            }];
+                            (void)dispatch_semaphore_wait(wsem, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
+                            NSDictionary *ma = [[NSFileManager defaultManager] attributesOfItemAtPath:movPath error:nil];
+                            swStatus = (int)wr.status;
+                            swBytes = [ma[NSFileSize] unsignedLongLongValue];
+                            okSwVideo = (wr.status == AVAssetWriterStatusCompleted && swBytes > 512ull);
+                        }
+                    }
+                    CFRelease(vfmt);
+                }
+                [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
             }
-            [[NSFileManager defaultManager] removeItemAtPath:movPath error:nil];
+            (void)swStatus;
+            (void)swBytes;
 
             /* 9. TCC permissions query (Camera + Location) */
             AVAuthorizationStatus camAuth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];

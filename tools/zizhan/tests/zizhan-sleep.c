@@ -554,11 +554,67 @@ static void test_rpmh_deferred_sleep(void)
     }
 }
 
+static void test_dhcp_autosleep_hold(void)
+{
+    uint32_t held = 0u;
+    ZizhanAutosleepGuard g = {0u, 0u, 0};
+
+    /* 1. Display on -> never holds, counter stays 0 */
+    assert(zizhan_dhcp_sleep_hold_step(&held, 0, 1, 45u) == 0);
+    assert(held == 0u);
+
+    /* 2. Display off + active DHCP handshake -> holds auto-sleep up to completion */
+    for (uint32_t s = 1u; s <= 10u; ++s) {
+        int hold = zizhan_dhcp_sleep_hold_step(&held, 1, 1, 45u);
+        assert(hold == 1 && held == s);
+        assert(zizhan_autosleep_guard_step(&g, 1, hold, 0, 0, 0, 4u) == 0u);
+    }
+
+    /* 3. DHCP ACK arrives (dhcp_busy -> 0) -> resets counter and resumes normal 4 s auto-sleep */
+    assert(zizhan_dhcp_sleep_hold_step(&held, 1, 0, 45u) == 0);
+    assert(held == 0u);
+    assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 1u);
+    assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 2u);
+    assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 3u);
+    assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 4u);
+
+    /* 4. Unreachable DHCP server -> hard-capped at 45 s so deep sleep is never blocked forever */
+    held = 0u;
+    g.off_seconds = 0u;
+    for (uint32_t s = 1u; s <= 45u; ++s) {
+        assert(zizhan_dhcp_sleep_hold_step(&held, 1, 1, 45u) == 1);
+    }
+    assert(held == 45u);
+    assert(zizhan_dhcp_sleep_hold_step(&held, 1, 1, 45u) == 0);
+    assert(zizhan_autosleep_guard_step(&g, 1, 0, 0, 0, 0, 4u) == 1u);
+
+    /* 5. Post-DHCP settle (12 s) holds auto-sleep so wifi-service18 finishes applying route/DNS */
+    uint32_t d_held = 0u, post_rem = 0u, grace_rem = 0u;
+    assert(zizhan_boot_network_sleep_hold_step(&d_held, &post_rem, &grace_rem, 1, 1, 45u, 12u) == 1);
+    assert(d_held == 1u && post_rem == 12u);
+    for (uint32_t s = 0u; s < 12u; ++s) {
+        assert(zizhan_boot_network_sleep_hold_step(&d_held, &post_rem, &grace_rem, 1, 0, 45u, 12u) == 1);
+    }
+    assert(post_rem == 0u);
+    assert(zizhan_boot_network_sleep_hold_step(&d_held, &post_rem, &grace_rem, 1, 0, 45u, 12u) == 0);
+
+    /* 6. Boot grace (debugd=1 -> 90 s; production main -> 0 s) counts down once and expires */
+    d_held = 0u; post_rem = 0u; grace_rem = 5u;
+    assert(zizhan_boot_network_sleep_hold_step(&d_held, &post_rem, &grace_rem, 0, 0, 45u, 12u) == 0);
+    assert(grace_rem == 4u);
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        assert(zizhan_boot_network_sleep_hold_step(&d_held, &post_rem, &grace_rem, 1, 0, 45u, 12u) == 1);
+    }
+    assert(grace_rem == 0u);
+    assert(zizhan_boot_network_sleep_hold_step(&d_held, &post_rem, &grace_rem, 1, 0, 45u, 12u) == 0);
+}
+
 int main(void)
 {
     test_armcpu_sleep();
     test_zizhan_sleep_plan();
     test_rpmh_deferred_sleep();
+    test_dhcp_autosleep_hold();
     puts("PASS zizhan-sleep");
     return 0;
 }

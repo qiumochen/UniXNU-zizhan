@@ -312,7 +312,7 @@ def main() -> int:
                 "            {\"daylight_hdr_highlight\", 675u,  920u,  698u, 1.40f, 1.35f, 1.50f, 0.19f,  90u, 0u, 1, 0.05f, 240u},\n"
                 "            {\"daylight_lsc_corner\",    774u,  880u,  774u, 1.15f, 1.15f, 1.20f, 0.28f, 180u, 1u, 0, 0.05f, 235u},\n"
                 "            {\"daylight_zero_black\",      0u,    0u,    0u, 1.85f, 1.65f, 2.00f, 0.28f, 270u, 1u, 1, 0.01f,   0u},\n"
-                "            {\"adc_hard_clip_1023\",    1023u, 1023u, 1023u, 1.85f, 1.65f, 1.25f, 0.28f,   0u, 0u, 1, 0.12f, 225u},\n"
+                "            {\"adc_hard_clip_1023\",    1023u, 1023u, 1023u, 1.85f, 1.65f, 1.25f, 0.28f,   0u, 0u, 1, 0.01f, 225u},\n"
                 "        };\n"
                 "        float hdr_max_c = 0.0f;\n"
                 "        float clip_c = 0.0f;\n"

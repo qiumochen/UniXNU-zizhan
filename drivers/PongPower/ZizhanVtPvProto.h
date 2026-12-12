@@ -35,9 +35,9 @@ extern "C" {
 #define ZIZHAN_VTPV_DRIVER_CLASS            "AppleVideoToolboxParavirtualizationDriver"
 #define ZIZHAN_VTPV_USERCLIENT_CLASS        "AppleVideoToolboxParavirtualizationUserClient"
 
-/* Include vt-bench18 alongside system daemons & demo apps (16-char p_comm match) */
+/* Include vt-bench18 alongside system daemons, demo apps & 3P media players (16-char p_comm match) */
 #define ZIZHAN_VTPV_SANDBOX_GRANT_LIST \
-    "vt-bench18,vpu-bench18,ZizhanCompatSuit,ZizhanDemoApp,mediaserverd,VTDecoderXPCServ,com.apple.WebKit,mediaplaybackd,avconferenced"
+    "vt-bench18,vpu-bench18,ZizhanCompatSuit,ZizhanDemoApp,mediaserverd,VTDecoderXPCServ,com.apple.WebKit,mediaplaybackd,avconferenced,bili-universal,SenPlayer,MobileSafari,Yattee,WeChat,discover"
 
 #define ZIZHAN_VTPV_PROTO_VER_DEFAULT       4u
 #define ZIZHAN_VTPV_PROTO_VER_MIN           4u

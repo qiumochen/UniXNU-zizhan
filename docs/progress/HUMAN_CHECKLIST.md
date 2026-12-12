@@ -1,6 +1,30 @@
 # 待人工验证清单
 
-## 2026-12-12（最新在场验收候选：`next-fix-1212-v26-attended`，已闭环 `PARK-01` 签收 + `OBS-01..08` 静音实机复验全绿 + 显式 `pong_autoreset=0` 防 5 分钟重启，已解锁 PR #5 合入 `main`）
+## 2026-12-12 23:15–23:22 CST 人工在场验收结论与新 P0 缺陷建档
+
+- **23:15–23:22 CST 人工签收 PASS**：
+  - [x] **`OBS-06`**（Spotlight 下拉打字闪退）→ **PASS（已修复）**；
+  - [x] **`OBS-07`/`OBS-02`**（亮屏黄色蒙屏/滑动发白）→ **PASS（无黄蒙屏）**；
+  - [x] **`OBS-08`**（桌面/App 库原版相机图标可见与打开取景）→ **图标/打开 PASS**；
+  - [x] **`OBS-03`**（Safari B 站网页加载改善）→ **加载改善**；
+  - [x] **方向一（M4 引导菜单）全量预演就绪**：路线 2 倒置 `BootShim` 实机纯内存验证 **0 ms 默认直通 Android（`21.54 s`）**，严格零物理分区写入，见 [M4 交付就绪文档](2026-12-12-dualboot-m4-ready.md)。
+- **23:15–23:22 CST 人工活捉新 P0 缺陷（已作为 Phase 52 最高优先级攻坚目标）**：
+  - [x] **`OBS-13`（P0 · 已实机真判据闭环 `DONE`）**：**Safari 播放 B 站视频画面静止 + 无声音**——已将 `mediaplaybackd` 纳入 `/pong/init` `PONG_UI_EXTRA_PROCESSES` 并刷入 `fix-phase52-v74-64g`；实机 Safari 直开真实 B 站官方 MV（`bilibili.com`）+ 本地 720p H.264 High（`has_b_frames=2`, 44.1 kHz AAC）全通：**视频连续帧像素剧烈变化（`mv1->mv2 PSNR y=13.56 dB / avg=15.21 dB`，本地 240/240 帧 0 丢帧）+ 音频立体声 PCM 真实非零（`ZIZHAN_AUDIO_DAEMON session=4 PASS has_out=1 nonzero=2653346 max_lr=2786/2833 starved=0`，`audiomxd StartIO -> StopIO write_mix=22279`）**。
+  - [ ] **`OBS-14`（P0 · 进行中，2/3 已实机突破）**：**原生 Bilibili App 播放视频黑屏 + App 比例失调且强制横屏**——① 4:3 黑边裁框已实机闭环（`isClassic=0` 全屏铺满）；② **播放器黑屏已由 `v76` `AVSampleBufferDisplayLayer` 实机根治**（`bili_gl_renderer` 错误 `0` 次，`02-bili-play-t1.png` 全彩高清渲染，`ZIZHAN_AUDIO_DAEMON session=2` + `audiomxd StartIO result=0`，`0` 崩溃）；③ 仅余 `-[BFCApplicationDelegate application:supportedInterfaceOrientationsForWindow:]` 90° 旋转收尾及点掉“定位服务”弹窗后复核播放帧差与 `StopIO` PCM。
+  - [ ] **`OBS-11`（P0 · 进行中）**：**原版相机取景模糊看不清字**（用户态 1.25× 温和缩放 + 锐化已入盘；`v38` 实机验证 Carbon R5 `DU-14` `IMX766` `0x17a20000` RSC 修复消除瞬时重启，`IFE0_DIAG4` 锁定 Line 0 后 `maxwr=0x50002` 滞留已交 Carbon 第 6 轮隔离攻坚，默认 `zizhan_cam_ife0=0` 零回归）。
+  - [x] **`OBS-12`（P0 · 已实机冷启闭环 `DONE`）**：**原版相机拍照后打不开相册**——`fix-phase52-v74-64g` 冷启实测 `Camera.app` 快门后点击左下角缩略图（`thumb_tap_diff=25.191`）顺滑拉起原生 `Photos.app`（`照片 · 21个项目` + `◀ 相机` 返回面包屑，0 崩溃）。
+  - [ ] **`OBS-09` / 方向二（外屏 `1080×2520` 原生化 O-3，`zizhan_outer_native=3`）— 人工实测 `FAIL`（不可用，默认 `zizhan_outer_native=0` 零受影响）**：现场活捉 `O3-FAIL-01..04`，已撤回原乐观结论、PR #6 转 Draft，后续按优先级评估 O-2（`DU-812` 第二原生 `IOMobileFramebuffer` 副屏，3 假设/90 分钟上限），详见 [方向二复盘与 O-2 对比报告](2026-12-12-native-outer-display-verdict.md)。
+- **当前最新离线无定时在场镜像（显式 `pong_autoreset=0`，`preflight-cycle rc=2` 强制拒绝无人引导，仅限本人在场手动使用）**：
+  1. **主力默认基线版（`zizhan_outer_native=0` 零延迟传统外屏，可用）**：`$ZIZHAN_SRC/out/next-fix-1212-v35-attended/pong-xnu-initial.img`（`3dc873fb3ab09b31…`，ADT `642,236 B`，`cmdline=960 B`）
+  2. **⚠️ O-3 实验样本（`ATTENDED FAIL — 不可用，仅留复现`）**：`$ZIZHAN_SRC/out/next-fix-1212-v35-outer-o3-attended/pong-xnu-initial.img`（`04e3ee78901ee084…`，不推荐使用）
+  ```bash
+  ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \
+    bash "$ZIZHAN_SRC/cycle.sh" \
+    "$ZIZHAN_SRC/out/next-fix-1212-v35-attended/pong-xnu-initial.img" \
+    next-fix-1212-v35-attended 1950
+  ```
+
+## 2026-12-12（历史归档，已完成 `OBS-01..08` 复验并解锁 PR #5：`next-fix-1212-v26-attended`）
 
 - **2026-12-12 09:46 CST 在场验收已签收与修复状态**：
   - [x] **`PARK-01`（双扬声器 + 听筒 + 音量键 + X 轴震动）已人工签收 `DONE / PASS`**（2026-12-12 09:46 CST）。

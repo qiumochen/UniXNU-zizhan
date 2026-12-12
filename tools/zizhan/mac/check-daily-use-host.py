@@ -57,6 +57,11 @@ def main():
         "run-wave-gyromag2.py",
         "run-wave-defaulton-smoke.py",
         "daily-profile-defaults.py",
+        "zizhan-bootshim-policy.py",
+        "zizhan-esp-stage.py",
+        "reboot-to-ipados.py",
+        "build-m4-dualboot.py",
+        "run-wave-outer-o3.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

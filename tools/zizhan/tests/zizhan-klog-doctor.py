@@ -924,6 +924,71 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(au["default_on_total"], 10)
             self.assertTrue(au["default_off_all_clean"])
 
+    def test_du793_camcap_kindlight_oom_and_dhcp_defer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "du793.txt"
+            j = Path(td) / "du793.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "PONG ADRENO: client cameracaptured slot 8 window 64 MiB",
+                        "ZIZHAN_SLEEP: deferring auto-sleep while Wi-Fi DHCP handshake completes (cap 45s)",
+                        "PONG GPU BO: m2 40 x 110 us (max 900) m3 42 x 90 us (max 800); pool 1536 MiB, in use 210 peak 420, pooled +40 fell back +0, scattered +0 (0 spans)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            bp = json.loads(j.read_text(encoding="utf-8"))["gpu_bo_pool"]
+            self.assertEqual(bp["pool_mib"], 1536)
+            self.assertEqual(bp["cameracaptured_window_mib"], 64)
+            self.assertEqual(bp["metal_oom_count"], 0)
+            self.assertEqual(bp["dhcp_sleep_defer_count"], 1)
+
+    def test_phase51_outer_native_o3_and_ife0_diag3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "p51.txt"
+            j = Path(td) / "p51.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "ZIZHAN_OUTER_NATIVE: REGISTERED 1:1 1080x2520 present hook (opt-in zizhan_outer_native=3)",
+                        "MiniIOMobileFramebuffer: O-3 single TimingElement published (1080x2520 ID=1)",
+                        "MiniIOMobileFramebuffer: O-3 soft-reload backboardd signaled (target=1080x2520)",
+                        "ZIZHAN_OUTER_NATIVE: frame #1 1080x2520 stride=4352 rows=2520 dst=0xb8fc9900",
+                        "ZIZHAN_OUTER_NATIVE: frame #326 1080x2520 stride=4352 rows=2520 dst=0xb8fc9900",
+                        "ZIZHAN_OUTER_TOUCH_LIVE: DOWN events=14 posted=14 hud_taps=0 toggles=0 zooms=0 swipes=0/0 blocks=0 bar=0 vol=0 home=0 restored=1 irq_end=1",
+                        "ZIZHAN_CAM_STREAM: IMX766 DIAG rdi0=0x811f90 top=0x100",
+                        "ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG3 rup_clr=1 cfg1=0x81f5 fmc0=0x0 hc=0xffff0000 vc=0x3fff0000 dbg0=0x0 iso=0x0 fsr=0x400 gfsr=0x0 far=0x0 s0=0x10101010/0x30100f10/0x0",
+                        "ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=1 mode=0 bd=0x4000",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            on = doc["outer_native"]
+            self.assertEqual(on["mode_registered"], 3)
+            self.assertEqual(on["o3_timing_published_count"], 1)
+            self.assertEqual(on["o3_soft_reload_count"], 1)
+            self.assertEqual(on["native_frame_max"], 326)
+            self.assertEqual(on["outer_touch_down_events"], 14)
+            self.assertEqual(on["outer_touch_down_posted"], 14)
+            cam = doc["camera_imx766"]
+            self.assertEqual(cam["imx766_diag3_count"], 1)
+            self.assertTrue(cam["imx766_rup_done_seen"])
+            self.assertFalse(cam["imx766_err_pix_count_seen"])
+            self.assertTrue(cam["imx766_buf_done_seen"])
+            self.assertTrue(cam["imx766_dram_words_nonzero"])
+            self.assertTrue(cam["imx766_locked_ife0"])
+            self.assertFalse(doc["defaulton_profile_audit"]["default_off_clean"]["no_outer_native_default_on"])
+
 
 if __name__ == "__main__":
     unittest.main()

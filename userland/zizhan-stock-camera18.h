@@ -206,6 +206,9 @@ typedef struct {
     id btn_mode;
     id btn_af;
     id thumb_view;
+    id last_photo_img;
+    id preview_modal;
+    id preview_modal_iv;
     id session;
     id photo_out;
     id video_out;
@@ -646,6 +649,17 @@ static void zscam_vc_viewDidLoad(id self, SEL _cmd) {
             ((void(*)(id, SEL, CGFloat))objc_msgSend)(tlyr, sel_registerName("setCornerRadius:"), (CGFloat)10.0);
             ((void(*)(id, SEL, CGFloat))objc_msgSend)(tlyr, sel_registerName("setBorderWidth:"), (CGFloat)1.5);
             ((void(*)(id, SEL, CGColorRef))objc_msgSend)(tlyr, sel_registerName("setBorderColor:"), wcg);
+            ((void(*)(id, SEL, BOOL))objc_msgSend)(g_zscam.thumb_view, sel_registerName("setUserInteractionEnabled:"), YES);
+            Class thumb_tap_cls = objc_lookUpClass("UITapGestureRecognizer");
+            if (thumb_tap_cls) {
+                id ttap = ((id(*)(id, SEL, id, SEL))objc_msgSend)(
+                    ((id(*)(Class, SEL))objc_msgSend)(thumb_tap_cls, sel_registerName("alloc")),
+                    sel_registerName("initWithTarget:action:"), self, sel_registerName("zscamOnOpenPhotos"));
+                if (ttap) {
+                    ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.thumb_view, sel_registerName("addGestureRecognizer:"), ttap);
+                    ((void(*)(id, SEL))objc_msgSend)(ttap, sel_registerName("release"));
+                }
+            }
             ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.dock_view, sel_registerName("addSubview:"), g_zscam.thumb_view);
         }
     }
@@ -1363,6 +1377,13 @@ static void zscam_photo_done(id self, SEL _cmd, id output, id photo, id err) {
         if (img && g_zscam.thumb_view) {
             ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.thumb_view, sel_registerName("setImage:"), img);
         }
+        if (img) {
+            id old_img = g_zscam.last_photo_img;
+            g_zscam.last_photo_img = ((id(*)(id, SEL))objc_msgSend)(img, sel_registerName("retain"));
+            if (old_img) {
+                ((void(*)(id, SEL))objc_msgSend)(old_img, sel_registerName("release"));
+            }
+        }
         if (img && save_fn) {
             save_fn(img, nil, NULL, NULL);
         }
@@ -1402,6 +1423,110 @@ static void zscam_meta_done(id self, SEL _cmd, id output, id objs, id conn) {
     }
 }
 
+static void zscam_on_close_preview(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    if (g_zscam.preview_modal) {
+        ((void(*)(id, SEL, BOOL))objc_msgSend)(g_zscam.preview_modal, sel_registerName("setHidden:"), YES);
+    }
+}
+
+static void zscam_show_inline_preview(id vc_self) {
+    id img = g_zscam.last_photo_img ? g_zscam.last_photo_img : g_zscam.rec_last_thumb;
+    if (!img || !vc_self) {
+        return;
+    }
+    id root = ((id(*)(id, SEL))objc_msgSend)(vc_self, sel_registerName("view"));
+    if (!root) {
+        return;
+    }
+    CGRect b = ((CGRect(*)(id, SEL))objc_msgSend)(root, sel_registerName("bounds"));
+    if (!g_zscam.preview_modal) {
+        Class vcls = objc_lookUpClass("UIView");
+        Class ivcls = objc_lookUpClass("UIImageView");
+        if (!vcls || !ivcls) {
+            return;
+        }
+        g_zscam.preview_modal = ((id(*)(id, SEL, CGRect))objc_msgSend)(
+            ((id(*)(Class, SEL))objc_msgSend)(vcls, sel_registerName("alloc")),
+            sel_registerName("initWithFrame:"), b);
+        ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.preview_modal, sel_registerName("setBackgroundColor:"), zscam_color(0.0, 0.0, 0.0, 0.96));
+        g_zscam.preview_modal_iv = ((id(*)(id, SEL, CGRect))objc_msgSend)(
+            ((id(*)(Class, SEL))objc_msgSend)(ivcls, sel_registerName("alloc")),
+            sel_registerName("initWithFrame:"), b);
+        ((void(*)(id, SEL, long))objc_msgSend)(g_zscam.preview_modal_iv, sel_registerName("setContentMode:"), 1l); /* ScaleAspectFit */
+        ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.preview_modal, sel_registerName("addSubview:"), g_zscam.preview_modal_iv);
+        id close_btn = zscam_make_btn("关闭", vc_self, sel_registerName("zscamOnClosePreview"), 99l, 16.0);
+        if (close_btn) {
+            ((void(*)(id, SEL, CGRect))objc_msgSend)(close_btn, sel_registerName("setFrame:"), CGRectMake(20.0, 44.0, 76.0, 36.0));
+            id lyr = ((id(*)(id, SEL))objc_msgSend)(close_btn, sel_registerName("layer"));
+            ((void(*)(id, SEL, CGFloat))objc_msgSend)(lyr, sel_registerName("setCornerRadius:"), (CGFloat)16.0);
+            ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.preview_modal, sel_registerName("addSubview:"), close_btn);
+        }
+        ((void(*)(id, SEL, id))objc_msgSend)(root, sel_registerName("addSubview:"), g_zscam.preview_modal);
+    }
+    ((void(*)(id, SEL, CGRect))objc_msgSend)(g_zscam.preview_modal, sel_registerName("setFrame:"), b);
+    if (g_zscam.preview_modal_iv) {
+        ((void(*)(id, SEL, CGRect))objc_msgSend)(g_zscam.preview_modal_iv, sel_registerName("setFrame:"), b);
+        ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.preview_modal_iv, sel_registerName("setImage:"), img);
+    }
+    ((void(*)(id, SEL, BOOL))objc_msgSend)(g_zscam.preview_modal, sel_registerName("setHidden:"), NO);
+    ((void(*)(id, SEL, id))objc_msgSend)(root, sel_registerName("bringSubviewToFront:"), g_zscam.preview_modal);
+}
+
+/* OBS-12: Tap bottom-left thumbnail to open stock Photos.app (com.apple.mobileslideshow).
+ * Uses async LSApplicationWorkspace first (matching ui_compat18 open_bundle), then falls back
+ * to UIApplication openURL: photos-redirect://, and finally an inline preview modal so tapping
+ * the thumbnail is never a dead no-op. */
+static void zscam_on_open_photos(id self, SEL _cmd) {
+    (void)_cmd;
+    if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    id vc_ref = self;
+    fprintf(stderr, "ZIZHAN_STOCK_CAMERA: OPEN_PHOTOS requested saved=%u videos=%u\n",
+            g_zscam.saved_count, g_zscam.saved_videos);
+    fflush(stderr);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ws_ok = NO;
+        Class ws_cls = objc_lookUpClass("LSApplicationWorkspace");
+        if (ws_cls) {
+            id ws = ((id(*)(Class, SEL))objc_msgSend)(ws_cls, sel_registerName("defaultWorkspace"));
+            SEL s_open = sel_registerName("openApplicationWithBundleID:");
+            if (ws && ((BOOL(*)(id, SEL, SEL))objc_msgSend)(ws, sel_registerName("respondsToSelector:"), s_open)) {
+                ws_ok = ((BOOL(*)(id, SEL, id))objc_msgSend)(ws, s_open, zscam_nsstr("com.apple.mobileslideshow"));
+            }
+        }
+        fprintf(stderr, "ZIZHAN_STOCK_CAMERA: OPEN_PHOTOS ls_ws=%d\n", ws_ok ? 1 : 0);
+        fflush(stderr);
+        if (ws_ok) {
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            Class app_cls = objc_lookUpClass("UIApplication");
+            Class url_cls = objc_lookUpClass("NSURL");
+            Class dict_cls = objc_lookUpClass("NSDictionary");
+            id app = app_cls ? ((id(*)(Class, SEL))objc_msgSend)(app_cls, sel_registerName("sharedApplication")) : nil;
+            id url = url_cls ? ((id(*)(Class, SEL, id))objc_msgSend)(url_cls, sel_registerName("URLWithString:"), zscam_nsstr("photos-redirect://")) : nil;
+            id opts = dict_cls ? ((id(*)(Class, SEL))objc_msgSend)(dict_cls, sel_registerName("dictionary")) : nil;
+            SEL s_open_url = sel_registerName("openURL:options:completionHandler:");
+            if (app && url && ((BOOL(*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"), s_open_url)) {
+                ((void(*)(id, SEL, id, id, void (^)(BOOL)))objc_msgSend)(app, s_open_url, url, opts, ^(BOOL ok) {
+                    fprintf(stderr, "ZIZHAN_STOCK_CAMERA: OPEN_PHOTOS open_url=%d\n", ok ? 1 : 0);
+                    fflush(stderr);
+                    if (!ok) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            zscam_show_inline_preview(vc_ref);
+                        });
+                    }
+                });
+            } else {
+                zscam_show_inline_preview(vc_ref);
+            }
+        });
+    });
+}
+
 static Class zscam_register_vc_class(void) {
     Class existing = objc_lookUpClass("ZizhanStockCameraViewController");
     if (existing) {
@@ -1421,6 +1546,8 @@ static Class zscam_register_vc_class(void) {
     class_addMethod(cls, sel_registerName("zscamOnMode"), (IMP)zscam_on_mode, "v@:");
     class_addMethod(cls, sel_registerName("zscamOnAf"), (IMP)zscam_on_af, "v@:");
     class_addMethod(cls, sel_registerName("zscamOnShutter"), (IMP)zscam_on_shutter, "v@:");
+    class_addMethod(cls, sel_registerName("zscamOnOpenPhotos"), (IMP)zscam_on_open_photos, "v@:");
+    class_addMethod(cls, sel_registerName("zscamOnClosePreview"), (IMP)zscam_on_close_preview, "v@:");
     class_addMethod(cls, sel_registerName("captureOutput:didFinishProcessingPhoto:error:"),
                     (IMP)zscam_photo_done, "v@:@@@");
     class_addMethod(cls, sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:"),

@@ -42,6 +42,8 @@ static int16_t *gIn;
 static atomic_uint gIoUsers;
 static atomic_uint gOutActive = 1;
 static atomic_uint gInActive = 1;
+static atomic_uint gWriteMixCalls;
+static atomic_uint gReadInCalls;
 static _Atomic(Float32) gVolume = 0.55f;
 static Float64 gHostTicksPerFrame;
 static ZizhanAudioHalSyncState gHalSync;
@@ -262,8 +264,10 @@ static OSStatus setPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         const UInt32 active=*(const UInt32 *)data;
         if(active>1)return kAudioHardwareIllegalOperationError;
         atomic_uint *slot = (o==kOutStream) ? &gOutActive : &gInActive;
-        if(atomic_exchange(slot,active)!=active && gHost)
-            gHost->PropertiesChanged(gHost,o,1,a);
+        if(atomic_exchange(slot,active)!=active) {
+            syslog(LOG_NOTICE,"ZizhanAudio HAL: stream=%u active=%u pid=%d",(unsigned)o,(unsigned)active,(int)pid);
+            if(gHost) gHost->PropertiesChanged(gHost,o,1,a);
+        }
         return 0;
     }
     if ((o == kOutStream || (o == kInStream && captureReady())) &&
@@ -559,6 +563,8 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
                     call(ZizhanAudioStopOutput);r=kAudioHardwareNotRunningError;
                 } else {
                     zizhan_audio_hal_sync_start(gControl, &gHalSync, mach_absolute_time(), gHostTicksPerFrame);
+                    atomic_store(&gWriteMixCalls, 0u);
+                    atomic_store(&gReadInCalls, 0u);
                     gInReadPos=0;
                     gInAnchored=0;
                     if (captureReady()) zizhan_audio_capture_notify_client(gCapture);
@@ -581,7 +587,9 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
         for (unsigned i = 0; i < 25 && running(); ++i) usleep(5000);
     }
     pthread_mutex_unlock(&gLock);
-    syslog(LOG_NOTICE, "ZizhanAudio HAL: StopIO users=%u", atomic_load(&gIoUsers));
+    syslog(LOG_NOTICE, "ZizhanAudio HAL: StopIO users=%u out_active=%u in_active=%u write_mix=%u read_in=%u",
+           atomic_load(&gIoUsers), atomic_load(&gOutActive), atomic_load(&gInActive),
+           atomic_load(&gWriteMixCalls), atomic_load(&gReadInCalls));
     return 0;
 }
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
@@ -635,6 +643,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         if (!gOut) {
             return kAudioHardwareNotRunningError;
         }
+        atomic_fetch_add(&gWriteMixCalls, 1u);
         const Float32 *src = main;
         uint64_t t = zizhan_audio_hal_reconcile_write_cursor(
             gControl, &gHalSync, (uint64_t)info->mOutputTime.mSampleTime, frames,
@@ -650,6 +659,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         uint64_t written = 0;
         if (zizhan_audio_written_stable(gControl, &written) && t > written) zizhan_audio_publish_written(gControl, t);
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream && captureReady()) {
+        atomic_fetch_add(&gReadInCalls, 1u);
         const int active_in = atomic_load(&gInActive) ? 1 : 0;
         if (!active_in) {
             memset(main, 0, (size_t)frames * sizeof(float));

@@ -60,6 +60,11 @@ RENDER_OVERRIDES = {
     ('Angel', 'com.apple.MediaRemoteUI'): {
         'ActiveSoftMemoryLimit': 300, 'InactiveSoftMemoryLimit': 300,
     },
+    # DU-779 (DU-752): Stock Daemon Global 6 MB kills pkreporter during heavy multi-app scans;
+    # 32/24 MB keeps extension telemetry noise-free with negligible RAM impact on 10 GB devices.
+    ('Daemon', 'com.apple.pluginkit.pkreporter'): {
+        'ActiveSoftMemoryLimit': 32, 'InactiveHardMemoryLimit': 24,
+    },
 }
 
 

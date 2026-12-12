@@ -161,6 +161,15 @@ static inline bool zizhan_audio_is_webkit_gpu_process(const char *name)
     return name != NULL && strcmp(name, "com.apple.WebKit.GPU") == 0;
 }
 
+/* OBS-13: System media daemons that configure AVAudioSession routeSharingPolicy=LongFormAudio/Video
+ * on behalf of Safari / AVPlayer (com.apple.WebKit.GPU and mediaplaybackd). Only the lightweight
+ * route-sharing downgrade hook runs in these daemons. */
+static inline bool zizhan_audio_is_media_route_daemon(const char *name)
+{
+    return zizhan_audio_is_webkit_gpu_process(name) ||
+           (name != NULL && strcmp(name, "mediaplaybackd") == 0);
+}
+
 /* Which AVAudioSession methods ui_compat18.c replaces (method_setImplementation). An opt-out removes
  * its hooks instead of installing pass-through ones. */
 #define ZIZHAN_AVAS_HOOK_RECEIVER 0x1u      /* setMode:error:, overrideOutputAudioPort:error: (pre-pack-A pair) */

@@ -4137,6 +4137,29 @@ static unsigned long zizhan_main_scene_supported_orientations(id self,SEL select
         }
     }
     if(has_client) {
+        /* OBS-14: bili-universal forces iPad landscape (ori=3, 958x1080) even though zizhan's
+         * upright inner panel (ori=1, 1080x958) is already wider than tall. Keep it upright when
+         * SpringBoard's orientation lock is Portrait (1) unless opted out. */
+        if ((orig & 0x2UL) == 0UL && (orig & 0x18UL) != 0UL && !boot_option("zizhan_no_bili_compat=1")) {
+            int sb_locked = 0;
+            long sb_lock_ori = 0;
+            zizhan_query_lock_manager(&sb_locked, &sb_lock_ori);
+            if (sb_locked && sb_lock_ori == 1L) {
+                id capp = (fast_h || (hcls && method_abi(class_getInstanceMethod(hcls, abi->s_app), "@", 0, "")))
+                              ? ((id(*)(id, SEL))objc_msgSend)(self, abi->s_app) : nil;
+                if (capp) {
+                    SEL s_bid = sel_registerName("bundleIdentifier");
+                    id bid = method_abi(class_getInstanceMethod(object_getClass(capp), s_bid), "@", 0, "")
+                                 ? ((id(*)(id, SEL))objc_msgSend)(capp, s_bid) : nil;
+                    char bbuf[64] = "";
+                    if (bid && CFGetTypeID((CFTypeRef)bid) == CFStringGetTypeID() &&
+                        CFStringGetCString((CFStringRef)bid, bbuf, sizeof(bbuf), kCFStringEncodingUTF8) &&
+                        strcmp(bbuf, "tv.danmaku.bilianime") == 0) {
+                        return 0x2UL;
+                    }
+                }
+            }
+        }
         return orig;
     }
     id app=(fast_h || (hcls && method_abi(class_getInstanceMethod(hcls,abi->s_app),"@",0,"")))?
@@ -5700,6 +5723,194 @@ static void zizhan_rebind_image_got(const struct mach_header *header, intptr_t s
     }
 }
 
+/* OBS-14 (bili-universal): route video rendering through Bilibili's native AVSampleBufferDisplayLayer
+ * path (bypassing bili_gl_renderer OpenGLES glCompileShader failure on non-Apple GPU) and keep the
+ * app upright on zizhan's wide 1080x958 inner display instead of forcing 90-degree sideways landscape. */
+static IMP gOrigBiliIjkSetIntOpt = NULL;
+static IMP gOrigBiliAppSuppOri = NULL;
+static IMP gOrigBiliSceneReqGeom = NULL;
+static IMP gOrigBiliAvasSetActive = NULL;
+static atomic_bool gBiliCompatDone = false;
+
+static BOOL zizhan_bili_force_sample_buffer_yes(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return YES;
+}
+
+static bool zizhan_bili_on_wide_inner_screen(void) {
+    Class scrCls = objc_lookUpClass("UIScreen");
+    if (!scrCls) {
+        return false;
+    }
+    SEL sMain = sel_registerName("mainScreen");
+    SEL sBounds = sel_registerName("bounds");
+    id scr = method_abi(class_getClassMethod(scrCls, sMain), "@", 0, "")
+                 ? ((id(*)(Class, SEL))objc_msgSend)(scrCls, sMain) : nil;
+    if (!scr) {
+        return false;
+    }
+    CGRect b = ((CGRect(*)(id, SEL))objc_msgSend)(scr, sBounds);
+    return (b.size.width > 700.0 && b.size.height > 700.0);
+}
+
+static void zizhan_bili_ijk_set_int_opt(id self, SEL _cmd, long long val, id key) {
+    static atomic_uint optLogs = 0;
+    char kbuf[96] = "";
+    if (key && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
+        (void)CFStringGetCString((CFStringRef)key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
+    }
+    long long eff = val;
+    if (strcmp(kbuf, "vtb_enable_sample_buffer") == 0 ||
+        strcmp(kbuf, "enable_sample_buffer") == 0) {
+        eff = 1;
+    }
+    if (atomic_fetch_add(&optLogs, 1u) < 12u && kbuf[0]) {
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: IJKFFOptions key=%s val=%lld->%lld\n", kbuf, val, eff);
+    }
+    if (gOrigBiliIjkSetIntOpt) {
+        ((void(*)(id, SEL, long long, id))gOrigBiliIjkSetIntOpt)(self, _cmd, eff, key);
+        if (strcmp(kbuf, "videotoolbox") == 0 || strcmp(kbuf, "framedrop") == 0) {
+            ((void(*)(id, SEL, long long, id))gOrigBiliIjkSetIntOpt)(
+                self, _cmd, 1LL, (id)CFSTR("vtb_enable_sample_buffer"));
+        }
+    }
+}
+
+static unsigned long zizhan_bili_app_supp_ori(id self, SEL _cmd, id window) {
+    unsigned long orig = gOrigBiliAppSuppOri
+                             ? ((unsigned long(*)(id, SEL, id))gOrigBiliAppSuppOri)(self, _cmd, window)
+                             : 0x2UL;
+    if (zizhan_bili_on_wide_inner_screen()) {
+        return 0x2UL; /* UIInterfaceOrientationMaskPortrait -> 1080x958 upright wide */
+    }
+    return orig;
+}
+
+static void zizhan_bili_scene_req_geom(id self, SEL _cmd, id prefs, id handler) {
+    if (prefs && zizhan_bili_on_wide_inner_screen()) {
+        SEL sOri = sel_registerName("interfaceOrientations");
+        if (method_abi(class_getInstanceMethod(object_getClass(prefs), sOri), "Q", 0, "")) {
+            unsigned long mask = ((unsigned long(*)(id, SEL))objc_msgSend)(prefs, sOri);
+            if ((mask & 0x2UL) == 0UL && (mask & 0x18UL) != 0UL) {
+                static atomic_uint geomLogs = 0;
+                if (atomic_fetch_add(&geomLogs, 1u) < 8u) {
+                    fprintf(stderr, "ZIZHAN_BILI_COMPAT: suppressed landscape-only geometry update mask=0x%lx\n", mask);
+                }
+                return;
+            }
+        }
+    }
+    if (gOrigBiliSceneReqGeom) {
+        ((void(*)(id, SEL, id, id))gOrigBiliSceneReqGeom)(self, _cmd, prefs, handler);
+    }
+}
+
+static BOOL zizhan_bili_avas_set_active(id self, SEL _cmd, BOOL active, unsigned long opts, id *err) {
+    id localErr = nil;
+    id *ep = err ? err : &localErr;
+    BOOL ok = gOrigBiliAvasSetActive
+                  ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))gOrigBiliAvasSetActive)(
+                        self, _cmd, active, opts, ep)
+                  : YES;
+    static atomic_uint actLogs = 0;
+    if (atomic_fetch_add(&actLogs, 1u) < 8u) {
+        long code = 0;
+        if (*ep && method_abi(class_getInstanceMethod(object_getClass(*ep), sel_registerName("code")), "q", 0, "")) {
+            code = ((long(*)(id, SEL))objc_msgSend)(*ep, sel_registerName("code"));
+        }
+        fprintf(stderr, "ZIZHAN_BILI_AUDIO: setActive=%d opts=0x%lx ok=%d err=%ld\n",
+                active ? 1 : 0, opts, ok ? 1 : 0, code);
+    }
+    return ok;
+}
+
+static void zizhan_bili_compat_policy(void) {
+    const char *proc = getprogname();
+    if (!proc || strcmp(proc, "bili-universal") != 0 || boot_option("zizhan_no_bili_compat=1")) {
+        return;
+    }
+    if (atomic_load(&gBiliCompatDone)) {
+        return;
+    }
+    static atomic_bool sbScanned = false;
+    static int sbHooked = 0;
+    if (!atomic_exchange(&sbScanned, true)) {
+        SEL sForceSb = sel_registerName("forceUseSampleBufferForM1Mac");
+        unsigned int clsCount = 0;
+        Class *classes = objc_copyClassList(&clsCount);
+        if (classes) {
+            for (unsigned int i = 0; i < clsCount; ++i) {
+                Class c = classes[i];
+                Method im = class_getInstanceMethod(c, sForceSb);
+                if (im && method_abi(im, "Bc", 0, "")) {
+                    method_setImplementation(im, (IMP)zizhan_bili_force_sample_buffer_yes);
+                    sbHooked++;
+                    fprintf(stderr, "ZIZHAN_BILI_COMPAT: hooked -[%s forceUseSampleBufferForM1Mac] -> YES\n",
+                            class_getName(c));
+                }
+                Class mc = object_getClass((id)c);
+                Method cm = mc ? class_getInstanceMethod(mc, sForceSb) : NULL;
+                if (cm && method_abi(cm, "Bc", 0, "")) {
+                    method_setImplementation(cm, (IMP)zizhan_bili_force_sample_buffer_yes);
+                    sbHooked++;
+                    fprintf(stderr, "ZIZHAN_BILI_COMPAT: hooked +[%s forceUseSampleBufferForM1Mac] -> YES\n",
+                            class_getName(c));
+                }
+            }
+            free(classes);
+        }
+        Class udCls = objc_lookUpClass("NSUserDefaults");
+        Class dictCls = objc_lookUpClass("NSDictionary");
+        Class numCls = objc_lookUpClass("NSNumber");
+        if (udCls && dictCls && numCls) {
+            id ud = ((id(*)(Class, SEL))objc_msgSend)(udCls, sel_registerName("standardUserDefaults"));
+            id yesNum = ((id(*)(Class, SEL, BOOL))objc_msgSend)(numCls, sel_registerName("numberWithBool:"), YES);
+            if (ud && yesNum) {
+                id d = ((id(*)(Class, SEL, id, id))objc_msgSend)(
+                    dictCls, sel_registerName("dictionaryWithObject:forKey:"),
+                    yesNum, (id)CFSTR("player.force_use_sample_buffer_mac"));
+                if (d) {
+                    ((void(*)(id, SEL, id))objc_msgSend)(ud, sel_registerName("registerDefaults:"), d);
+                }
+            }
+        }
+    }
+    Class optCls = objc_lookUpClass("IJKFFOptions");
+    if (optCls && !gOrigBiliIjkSetIntOpt) {
+        Method m = class_getInstanceMethod(optCls, sel_registerName("setPlayerOptionIntValue:forKey:"));
+        if (m) {
+            gOrigBiliIjkSetIntOpt = method_setImplementation(m, (IMP)zizhan_bili_ijk_set_int_opt);
+        }
+    }
+    Class appCls = objc_lookUpClass("UIApplication");
+    if (appCls && !gOrigBiliAppSuppOri) {
+        Method m = class_getInstanceMethod(appCls, sel_registerName("supportedInterfaceOrientationsForWindow:"));
+        if (m) {
+            gOrigBiliAppSuppOri = method_setImplementation(m, (IMP)zizhan_bili_app_supp_ori);
+        }
+    }
+    Class wsCls = objc_lookUpClass("UIWindowScene");
+    if (wsCls && !gOrigBiliSceneReqGeom) {
+        Method m = class_getInstanceMethod(wsCls, sel_registerName("requestGeometryUpdateWithPreferences:errorHandler:"));
+        if (m) {
+            gOrigBiliSceneReqGeom = method_setImplementation(m, (IMP)zizhan_bili_scene_req_geom);
+        }
+    }
+    Class avasCls = objc_lookUpClass("AVAudioSession");
+    if (avasCls && !gOrigBiliAvasSetActive) {
+        Method m = class_getInstanceMethod(avasCls, sel_registerName("setActive:withOptions:error:"));
+        if (m) {
+            gOrigBiliAvasSetActive = method_setImplementation(m, (IMP)zizhan_bili_avas_set_active);
+        }
+    }
+    if (gOrigBiliAppSuppOri && gOrigBiliAvasSetActive && gOrigBiliIjkSetIntOpt) {
+        atomic_store(&gBiliCompatDone, true);
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: installed forceSb=%d ijkOpt=1 ori=%d avas=1\n",
+                sbHooked, (gOrigBiliAppSuppOri ? 1 : 0) + (gOrigBiliSceneReqGeom ? 1 : 0));
+    }
+}
+
 static void zizhan_app_sandbox_compat_policy(void) {
     if (boot_option("zizhan_app_compat=0")) {
         return;
@@ -5752,6 +5963,7 @@ static void zizhan_app_sandbox_compat_policy(void) {
     }
     /* App processes: VoiceChat/receiver mapping and the long-form route policy (F-03b / F-06). */
     (void)zizhan_audio_session_policy(true);
+    zizhan_bili_compat_policy();
     pthread_mutex_unlock(&gPolicyInstallLock);
 }
 

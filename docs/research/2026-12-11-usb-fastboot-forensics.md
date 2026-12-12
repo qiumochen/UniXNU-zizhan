@@ -123,3 +123,4 @@
 | 轮次 | 时间（CST） | 证据文件 | `uptime_s` | 同会话重 ADB | 有线 ADB | `kicks` | `dt_to_fastboot_s` | 结果 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **Trial #1** | 2026-12-12 23:43 | `logs/usb-attach-8p1743_d.json` | `1211.74 s`（20.2 min） | `False` | 在线（`hub 8-3 port 2`） | `1` | `52.158 s` | **`PASS`**（零拔插第 33/33 连胜，`fastboot boot 2.765 s`） |
+| **Trial #2** | 2026-12-13 01:25 | `logs/usb-attach-ec1b2hgu.json` | `1206.0 s`（20.1 min） | `False` | 在线（`hub 8-3 port 2`） | `0` | `14.559 s` | **`PASS`**（零拔插第 34/34 连胜，0 次 `usbkick` 一步直达 `fastboot`） |

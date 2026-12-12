@@ -284,7 +284,8 @@ struct StreamSession {
     if (mm0Addr != 0u) {
       uint32_t bootMm0 = 0u;
       MmioWin rscWin;
-      if (rscWin.open(0x0b220000ull, 0x10000u)) {
+      /* SM8475 APPS RSC DRV2 is 0x17a20000 (0x0b220000 is TZ-protected PDC interrupt-controller). */
+      if (rscWin.open(0x17a20000ull, 0x10000u)) {
         for (unsigned i = 0u; i < 16u; ++i) {
           const uint32_t a = rscWin.r(0x0d00u + 0x34u + 0x10u * i);
           const uint32_t d = rscWin.r(0x0d00u + 0x38u + 0x10u * i);

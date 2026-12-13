@@ -186,6 +186,29 @@ int main(void) {
     assert(zscam_photo_gate_enqueue_save(&pg, 10000000ull) == ZSCAM_SAVE_DISPATCH_NOW);
     assert(zscam_photo_gate_enqueue_save(&pg, 18000000ull) == ZSCAM_SAVE_DISPATCH_NOW);
 
-    printf("PASS stock-camera18 host tests (incl. DU-181 dual-track + DU-183 stop gates + DU-242 multi-lens + DU-173 burst photo gate)\n");
+    /* Phase 57: Video tkhd orientation & WYSIWYG front-mirror parity with live viewfinder */
+    {
+        int rot_deg = 0, mir = 0;
+        zavmux_tkhd_matrix_t tm;
+        bool parsed_mir = true;
+        /* Unfolded portrait (lid=0, wori=1) rear 1x -> 270 deg CW, no extra mirror */
+        zizhan_cam_video_tkhd_spec(0, 1, 1, 0, &rot_deg, &mir);
+        zavmux_build_tkhd_transform(rot_deg, mir != 0, 960u, 720u, &tm);
+        assert(zavmux_parse_tkhd_rotation_deg(tm.qt_matrix, &parsed_mir) == 270 && !parsed_mir);
+        /* Unfolded portrait front selfie (pos=2, unmirror=0) -> 270 deg CW, no double mirror */
+        zizhan_cam_video_tkhd_spec(0, 1, 2, 0, &rot_deg, &mir);
+        zavmux_build_tkhd_transform(rot_deg, mir != 0, 960u, 720u, &tm);
+        assert(zavmux_parse_tkhd_rotation_deg(tm.qt_matrix, &parsed_mir) == 270 && !parsed_mir);
+        /* Explicit front unmirror opt-in (unmirror=1) -> 270 deg CW + tkhd horizontal mirror */
+        zizhan_cam_video_tkhd_spec(0, 1, 2, 1, &rot_deg, &mir);
+        zavmux_build_tkhd_transform(rot_deg, mir != 0, 960u, 720u, &tm);
+        assert(zavmux_parse_tkhd_rotation_deg(tm.qt_matrix, &parsed_mir) == 270 && parsed_mir);
+        /* Folded cover portrait (lid=1, wori=1) -> 0 deg */
+        zizhan_cam_video_tkhd_spec(1, 1, 2, 0, &rot_deg, &mir);
+        zavmux_build_tkhd_transform(rot_deg, mir != 0, 960u, 720u, &tm);
+        assert(zavmux_parse_tkhd_rotation_deg(tm.qt_matrix, &parsed_mir) == 0 && !parsed_mir);
+    }
+
+    printf("PASS stock-camera18 host tests (incl. DU-181 dual-track + DU-183 stop gates + DU-242 multi-lens + DU-173 burst photo gate + Phase 57 tkhd orientation)\n");
     return 0;
 }

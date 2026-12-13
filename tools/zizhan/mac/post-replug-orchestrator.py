@@ -26,9 +26,9 @@ MIN_COOLDOWN_S = 2460  # 41 minutes
 MAX_BATT_TEMP_C = 36.0
 CLEAN_REBOOT_TOLERANCE_S = 180
 CLEAN_REBOOT_EARLY_SLACK_S = 30
-DEFAULT_VERSION = "phase54-v46"
+DEFAULT_VERSION = "phase55-v47"
 DEFAULT_O2_VERSION = "phase55-v47"
-DEFAULT_OS_TAG = "fix-phase55-metal-buf2-v79-64g"
+DEFAULT_OS_TAG = "fix-phase57-metal-exif-audio-v79-64g"
 CLEAN_REBOOT_MARKER_REL = Path("work/.zizhan-last-android-reboot")
 
 
@@ -202,7 +202,7 @@ def build_wave_plan(
         },
         {
             "id": "wave2-os-and-cam",
-            "goal": "Refresh OS libpong-ui18.dylib (OBS-11 buf2 3x3 Metal SoftISP) -> 41m cooldown -> OBS-11 IMX766 <20ms",
+            "goal": "Refresh OS libpong-ui18.dylib (OBS-11 buf2 Metal + Phase 56/57 EXIF/tkhd & universal wake audio retry) -> 41m cooldown -> OBS-11 IMX766 <20ms",
             "requires_cooldown_s": MIN_COOLDOWN_S,
             "pre_os_refresh_cmd": [
                 sys.executable,
@@ -459,8 +459,8 @@ def wait_for_cooldown_gate(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src-root", type=Path, default=default_src_root())
-    ap.add_argument("--version", default=DEFAULT_VERSION, help="Silent image prefix for Wave 2/3 (default: phase54-v46)")
-    ap.add_argument("--o2-version", default=None, help="Silent image prefix for Wave 1 O-2 (default: phase55-v47)")
+    ap.add_argument("--version", default=DEFAULT_VERSION, help="Silent image prefix for all 3 waves (default: phase55-v47)")
+    ap.add_argument("--o2-version", default=None, help="Optional override prefix for Wave 1 O-2 (default: same as --version)")
     ap.add_argument("--o2-image", type=Path, default=None)
     ap.add_argument("--cam-image", type=Path, default=None)
     ap.add_argument("--default-image", type=Path, default=None)

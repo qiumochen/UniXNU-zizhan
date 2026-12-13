@@ -123,12 +123,18 @@ static inline int zizhan_cam_ae_step(ZizhanCamAeState *ae, uint16_t measured_mea
     /* Deadband +-15% around target to avoid hunting */
     if (sig * 100 >= tgt * 85 && sig * 100 <= tgt * 115) return 0;
 
-    /* Clamp per-step ratio to [0.5x .. 2.0x] (damped 50% toward target: ratio_q8 in [160..384]) */
+    /* Clamp per-step ratio: allow fast 0.50x pull-down on severe highlight overexposure
+     * (sig >= 3x target, e.g. stepping into bright sunlight on large-sensor IMX766) while
+     * keeping damped 50%-blend [0.75x..1.50x] ramp for normal/low-light scenes (zero hunting). */
     uint32_t ratio_q8 = (uint32_t)((tgt * 256) / (sig > 4 ? sig : 4));
-    if (ratio_q8 < 128u) ratio_q8 = 128u;
-    if (ratio_q8 > 512u) ratio_q8 = 512u;
-    /* Damped blend: 50% current + 50% desired */
-    ratio_q8 = (256u + ratio_q8) / 2u;
+    if (sig >= tgt * 3) {
+        ratio_q8 = 128u;
+    } else {
+        if (ratio_q8 < 128u) { ratio_q8 = 128u; }
+        if (ratio_q8 > 512u) { ratio_q8 = 512u; }
+        /* Damped blend: 50% current + 50% desired */
+        ratio_q8 = (256u + ratio_q8) / 2u;
+    }
 
     const uint64_t cur_ev = (uint64_t)ae->exposure_lines * (uint64_t)ae->gain_q8;
     uint64_t new_ev = (cur_ev * ratio_q8) >> 8;
@@ -188,8 +194,9 @@ static inline void zizhan_cam_awb_gains_prior(uint16_t mean_r, uint16_t mean_g, 
     const int32_t b = (int32_t)mean_b - (int32_t)black_level;
     uint32_t rq = prior_r_q8 ? prior_r_q8 : 256u;
     uint32_t bq = prior_b_q8 ? prior_b_q8 : 256u;
-    /* Require >= 24 raw10 counts above pedestal so dark-room readout noise keeps the prior. */
-    if (g >= 24 && r >= 6 && b >= 6) {
+    /* Require >= 24 raw10 counts above pedestal (dark readout noise keeps prior) and reject
+     * ADC-saturated frames (mean_g >= 960, where R=G=B=1023 would pull gains to 1.0x green cast). */
+    if (mean_g < 960u && g >= 24 && r >= 6 && b >= 6) {
         rq = (uint32_t)((g * 256) / r);
         bq = (uint32_t)((g * 256) / b);
     }

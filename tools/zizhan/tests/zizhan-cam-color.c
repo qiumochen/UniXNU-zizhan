@@ -510,6 +510,37 @@ int main(void) {
         ++g_cases;
     }
 
+    /* 5. OBS-11 Bright-scene fast overexposure AE pull-down + saturated-frame AWB green-cast immunity */
+    {
+        ZizhanCamAeState ae_sun;
+        zizhan_cam_ae_init(&ae_sun, 1100u, 4600u, 512u, 3840u); /* IMX766 opening state */
+        int steps_to_recover = 0;
+        for (int s = 1; s <= 12; ++s) {
+            const uint64_t ev = (uint64_t)ae_sun.exposure_lines * (uint64_t)ae_sun.gain_q8;
+            double sig = 12000.0 * ((double)ev / 2560000.0);
+            uint16_t mean10 = (sig + 64.0 >= 1023.0) ? 1023u : (uint16_t)(sig + 64.0);
+            (void)zizhan_cam_ae_step(&ae_sun, mean10);
+            if (mean10 < 544u && steps_to_recover == 0) {
+                steps_to_recover = s;
+            }
+        }
+        /* Fast 0.5x overexposure pull-down must exit severe saturation within <= 6 AE steps (vs 12+) */
+        assert(steps_to_recover > 0 && steps_to_recover <= 6);
+        assert(ae_sun.gain_q8 == ae_sun.min_gain_q8 && ae_sun.exposure_lines < 200u);
+
+        /* Saturated white/sky frames (mean_g >= 960) MUST retain sensor neutral prior instead of 1.0x green cast */
+        uint16_t pr = 0u, pb = 0u, ar = 0u, ab = 0u;
+        zizhan_cam_awb_prior(1, &pr, &pb);
+        zizhan_cam_awb_gains_prior(1023u, 1023u, 1023u, 64u, pr, pb, &ar, &ab);
+        assert(ar == pr && ab == pb);
+        zizhan_cam_awb_gains_prior(980u, 990u, 975u, 64u, pr, pb, &ar, &ab);
+        assert(ar == pr && ab == pb);
+        /* Normal bright unsaturated frame (mean_g < 960) still adapts via Gray-World */
+        zizhan_cam_awb_gains_prior(460u, 800u, 520u, 64u, pr, pb, &ar, &ab);
+        assert(ar > 400u && ab > 350u && (ar != pr || ab != pb));
+        ++g_cases;
+    }
+
     printf("PASS zizhan-cam-color cases=%u\n", g_cases);
     return 0;
 }

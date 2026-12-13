@@ -665,9 +665,11 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             memset(main, 0, (size_t)frames * sizeof(float));
         } else {
             uint64_t cap_w = 0;
+            const uint64_t min_back = ((uint64_t)frames > 2u * ZIZHAN_AUDIO_PERIOD_FRAMES)
+                                          ? (uint64_t)frames
+                                          : (uint64_t)(2u * ZIZHAN_AUDIO_PERIOD_FRAMES);
             if (!gInAnchored && zizhan_audio_capture_written_stable(gCapture, &cap_w) && cap_w >= frames) {
-                const uint64_t cushion = 2u * ZIZHAN_AUDIO_PERIOD_FRAMES;
-                gInReadPos = (cap_w > cushion + frames) ? (cap_w - cushion) : (cap_w - frames);
+                gInReadPos = (cap_w > min_back + frames) ? (cap_w - min_back) : (cap_w - frames);
                 gInAnchored = 1;
             }
             if (!gInAnchored) {
@@ -677,7 +679,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
                     if (gInReadPos + frames > cap_w) {
                         gInReadPos = (cap_w >= frames) ? (cap_w - frames) : 0;
                     } else if (cap_w > gInReadPos + ZIZHAN_AUDIO_RING_FRAMES / 2u) {
-                        gInReadPos = cap_w - 2u * ZIZHAN_AUDIO_PERIOD_FRAMES;
+                        gInReadPos = (cap_w >= min_back) ? (cap_w - min_back) : 0;
                     }
                 }
                 (void)zizhan_audio_capture_read_f32(gCapture, gIn, gInReadPos, frames, 1, (float *)main);

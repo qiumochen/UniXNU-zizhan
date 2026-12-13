@@ -40,7 +40,7 @@ NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::find(uint64_t handle)
 void NativeAdrenoUserClient::clear(Entry &entry)
 {
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
-    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.metadata_bytes=0;
+    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.unmapping=false;entry.metadata_bytes=0;
     entry.token=0;entry.mapping_leases=0;
 }
 NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
@@ -108,32 +108,76 @@ IOReturn NativeAdrenoUserClient::close()
 }
 IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,uint32_t timeout_us)
 {
-    if(!open_)return kIOReturnNotReady;
-    if(!clock)return kIOReturnBadArgument;
+    if(!open_) { return kIOReturnNotReady; }
+    if(!clock) { return kIOReturnBadArgument; }
     IOReturn status=(scoped_ || used_)?submit_->waitRange(queue_base_,NativeAdrenoAbiMaxQueues,clock,timeout_us):kIOReturnSuccess;
-    if(status)return status;
+    if(status) { return status; }
+    IOReturn first_err=kIOReturnSuccess;
     for(size_t index=0;index<entry_count_;++index) {
         Entry &entry=entries_[index];
-        if(!entry.used)continue;
+        if(!entry.used) { continue; }
+        if(entry.unreleasable) {
+            if(!first_err) { first_err=kIOReturnBusy; }
+            continue;
+        }
         entry.mapping_leases=0;
+        entry.unmapping=false;
         NativeAdrenoAbiBoFree request{entry.handle};
         status=freeBo(&request);
-        if(status)return status;
+        if(status && !first_err) { first_err=status; }
     }
-    for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)queues_[i]=Queue{};
+    if(first_err) { return first_err; }
+    for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i) { queues_[i]=Queue{}; }
     return close();
 }
 NativeAdrenoMemory *NativeAdrenoUserClient::memoryForToken(uint32_t token)
 {
-    if(!open_ || !token || token>entry_count_)return nullptr;
+    if(!open_ || !token || token>entry_count_) { return nullptr; }
     Entry &entry=entries_[token-1];
-    return entry.used && !entry.unreleasable && entry.token==token && entry.mapping_leases?&entry.memory:nullptr;
+    return entry.used && !entry.unreleasable && !entry.unmapping && entry.token==token && entry.mapping_leases?&entry.memory:nullptr;
+}
+uint64_t NativeAdrenoUserClient::handleForToken(uint32_t token) const
+{
+    if(!open_ || !token || token>entry_count_) { return 0; }
+    const Entry &entry=entries_[token-1];
+    return entry.used && !entry.unreleasable && !entry.unmapping && entry.token==token && entry.mapping_leases?entry.handle:0;
 }
 uint32_t NativeAdrenoUserClient::mappingLeases(uint32_t token) const
 {
-    if(!open_ || !token || token>entry_count_)return 0;
+    if(!open_ || !token || token>entry_count_) { return 0; }
     const Entry &entry=entries_[token-1];
     return entry.used && entry.token==token?entry.mapping_leases:0;
+}
+IOReturn NativeAdrenoUserClient::beginCpuUnmap(const NativeAdrenoAbiBoCpuUnmap *request,bool *needs_view_drop)
+{
+    if(needs_view_drop) { *needs_view_drop=false; }
+    if(!request || !needs_view_drop) { return kIOReturnBadArgument; }
+    if(!open_) { return kIOReturnNotReady; }
+    if(request->reserved) { return kIOReturnBadArgument; }
+    Entry *entry=find(request->handle);
+    if(!entry || entry->unreleasable || !entry->token) { return kIOReturnBadArgument; }
+    if(request->token!=entry->token) { return kIOReturnBadArgument; }
+    if(!entry->mapping_leases || entry->unmapping) { return kIOReturnBusy; }
+    if(entry->mapping_leases>1) {
+        --entry->mapping_leases;
+        *needs_view_drop=false;
+        return kIOReturnSuccess;
+    }
+    entry->unmapping=true;
+    *needs_view_drop=true;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::finishCpuUnmap(const NativeAdrenoAbiBoCpuUnmap *request,bool unmap_ok)
+{
+    if(!request) { return kIOReturnBadArgument; }
+    if(!open_) { return kIOReturnNotReady; }
+    Entry *entry=find(request->handle);
+    if(!entry || entry->token!=request->token || !entry->unmapping) { return kIOReturnBadArgument; }
+    entry->unmapping=false;
+    if(!unmap_ok) { return kIOReturnSuccess; }
+    if(!entry->mapping_leases) { return kIOReturnBusy; }
+    --entry->mapping_leases;
+    return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
 {
@@ -289,7 +333,7 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     Entry *entry=find(request->handle);
     if(!entry)return kIOReturnBadArgument;
     if(entry->unreleasable) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
-    if(entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
+    if(entry->mapping_leases || entry->unmapping) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
     native_adreno_trace_stage=2;
     if(entry->mapped_state) {
         /* Completed jobs must not pin the buffer: retire what the CP has passed before the unmap decides. */
@@ -591,23 +635,24 @@ IOReturn NativeAdrenoUserClient::cpuMap(const NativeAdrenoAbiBoCpuMap *request,
     if(!request || !reply)return kIOReturnBadArgument;*reply={};
     if(!open_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
-    if(!entry || entry->unreleasable)return kIOReturnBadArgument;
+    if(!entry || entry->unreleasable) { return kIOReturnBadArgument; }
+    if(entry->unmapping) { return kIOReturnBusy; }
     /* An imported BO is the caller's own memory, already mapped where it came from. */
-    if(entry->memory.imported())return kIOReturnUnsupported;
-    if(entry->mapping_leases==UINT32_MAX)return kIOReturnNoResources;
+    if(entry->memory.imported()) { return kIOReturnUnsupported; }
+    if(entry->mapping_leases==UINT32_MAX) { return kIOReturnNoResources; }
     ++entry->mapping_leases;
     reply->token=entry->token;reply->bytes=entry->memory.bytes();
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *request)
 {
-    if(!request)return kIOReturnBadArgument;
-    if(!open_)return kIOReturnNotReady;
-    if(request->reserved)return kIOReturnBadArgument;
+    if(!request) { return kIOReturnBadArgument; }
+    if(!open_) { return kIOReturnNotReady; }
+    if(request->reserved) { return kIOReturnBadArgument; }
     Entry *entry=find(request->handle);
-    if(!entry || entry->unreleasable || !entry->token)return kIOReturnBadArgument;
-    if(request->token!=entry->token)return kIOReturnBadArgument;
-    if(!entry->mapping_leases)return kIOReturnBusy;
+    if(!entry || entry->unreleasable || !entry->token) { return kIOReturnBadArgument; }
+    if(request->token!=entry->token) { return kIOReturnBadArgument; }
+    if(!entry->mapping_leases || entry->unmapping) { return kIOReturnBusy; }
     --entry->mapping_leases;
     return kIOReturnSuccess;
 }

@@ -160,16 +160,38 @@ constexpr uint32_t kUimClientPort = 0x4003;
 constexpr bool kModemQueries = false;   // DMS/UIM are modem services
 
 unsigned gPdmRequests;
-void qrtrSend(uint32_t type, uint32_t dstNode, uint32_t dstPort, uint32_t srcPort, const uint8_t *payload, uint32_t len) {
+bool gInGlinkPoll;
+struct PendingResume { uint32_t dstNode, dstPort, srcPort; uint32_t payload[5]; bool valid; };
+PendingResume gPendingResumes[8];
+void glinkService();
+
+int qrtrSend(uint32_t type, uint32_t dstNode, uint32_t dstPort, uint32_t srcPort, const uint8_t *payload, uint32_t len) {
   static uint8_t pkt[32 + 512];
-  if (len > 512) return;
+  if (len > 512) { return QcomGlinkTooBig; }
   uint32_t h[8] = {1, type, kQrtrNodeApps, srcPort, 0, len, dstNode, dstPort};
   memcpy(pkt, h, 32);
   memcpy(pkt + 32, payload, len);
   const uint32_t total = (32 + len + 3) & ~3u;
-  for (uint32_t i = 32 + len; i < total; ++i) pkt[i] = 0;
+  for (uint32_t i = 32 + len; i < total; ++i) { pkt[i] = 0; }
   const int rc = qcom_glink_send(&gGlink, gIpcrtr, pkt, total);
-  if (rc != QcomGlinkOk) IOLog("ZIZHAN_SLPI: qrtr send type=%u rc=%d\n", type, rc);
+  if (rc != QcomGlinkOk) { IOLog("ZIZHAN_SLPI: qrtr send type=%u rc=%d\n", type, rc); }
+  return rc;
+}
+void flushPendingResumes() {
+  for (unsigned i = 0; i < 8; ++i) {
+    if (!gPendingResumes[i].valid) { continue; }
+    const int rc = qrtrSend(7, gPendingResumes[i].dstNode, gPendingResumes[i].dstPort,
+                            gPendingResumes[i].srcPort,
+                            reinterpret_cast<const uint8_t *>(gPendingResumes[i].payload),
+                            sizeof gPendingResumes[i].payload);
+    if (rc == QcomGlinkOk) {
+      gPendingResumes[i].valid = false;
+    } else if (rc == QcomGlinkAgain) {
+      break;
+    } else {
+      gPendingResumes[i].valid = false;
+    }
+  }
 }
 void pdmAnnounce() {
   uint32_t c[5] = {4, 0x40, 0x101, kQrtrNodeApps, kPdmPort};   // NEW_SERVER service 0x40 version 1 instance 1
@@ -275,9 +297,9 @@ bool pbNext(PbIn &in, uint32_t &field, uint32_t &wire, uint64_t &val, const uint
   return false;
 }
 
-void snsSend(uint64_t lo, uint64_t hi, uint32_t msgId, const uint8_t *msg, uint32_t msgLen, const char *what) {
+bool snsSend(uint64_t lo, uint64_t hi, uint32_t msgId, const uint8_t *msg, uint32_t msgLen, const char *what) {
   if (gSnsNode == 0xffffffffu) {
-    return;
+    return false;
   }
   /* Single-worker static scratch buffers keep >1.6 KiB of Pb frames off the zizhan_slpi kernel stack. */
   static Pb uid, cfg, body, req;
@@ -293,7 +315,7 @@ void snsSend(uint64_t lo, uint64_t hi, uint32_t msgId, const uint8_t *msg, uint3
   pbBytes(req, 1, uid.b, uid.n); pbF32(req, 2, msgId); pbBytes(req, 3, cfg.b, cfg.n); pbBytes(req, 4, body.b, body.n);
   if (req.bad) {
     IOLog("ZIZHAN_SLPI: sns request too large (%s)\n", what);
-    return;
+    return false;
   }
   static uint8_t q[7 + 3 + 2 + sizeof req.b + 4];
   uint32_t o = 7;
@@ -302,104 +324,109 @@ void snsSend(uint64_t lo, uint64_t hi, uint32_t msgId, const uint8_t *msg, uint3
   q[o++] = 0x10; q[o++] = 1; q[o++] = 0; q[o++] = 1;              // report type: large
   const uint16_t txn = uint16_t(gSnsTxn++);
   q[0] = 0; q[1] = uint8_t(txn); q[2] = uint8_t(txn >> 8); q[3] = 0x20; q[4] = 0; q[5] = uint8_t(o - 7); q[6] = uint8_t((o - 7) >> 8);
-  qrtrSend(1, gSnsNode, gSnsPort, kSnsClientPort, q, o);
-  IOLog("ZIZHAN_SLPI: sns send %s msg_id=%u txn=%u bytes=%u\n", what, msgId, txn, req.n);
+  int rc = qrtrSend(1, gSnsNode, gSnsPort, kSnsClientPort, q, o);
+  for (unsigned tries = 0; rc == QcomGlinkAgain && !gInGlinkPoll && tries < 25u; ++tries) {
+    glinkService();
+    IOSleep(2);
+    rc = qrtrSend(1, gSnsNode, gSnsPort, kSnsClientPort, q, o);
+  }
+  IOLog("ZIZHAN_SLPI: sns send %s msg_id=%u txn=%u bytes=%u rc=%d\n", what, msgId, txn, req.n, rc);
+  return rc == QcomGlinkOk;
 }
 void snsSuid(const char *type) {
   Pb m = {};
   pbBytes(m, 1, reinterpret_cast<const uint8_t *>(type), uint32_t(strlen(type)));
   pbVarField(m, 2, 1); pbVarField(m, 3, 1);                   // register_updates=1, default sensor only
-  snsSend(kSuid, kSuid, 512, m.b, m.n, type);
+  (void)snsSend(kSuid, kSuid, 512, m.b, m.n, type);
 }
 void snsAccelEnable(bool on) {
   if (!gAccelFound) { return; }
   if (!on) {
-    if (gAccelOn) { snsSend(gAccelLo, gAccelHi, 10, nullptr, 0, "accel-off"); gAccelOn = false; }
+    if (gAccelOn && snsSend(gAccelLo, gAccelHi, 10, nullptr, 0, "accel-off")) { gAccelOn = false; }
     return;
   }
   Pb m = {};
   pbF32(m, 1, 0x41200000u);   // 10.0f sample rate
-  snsSend(gAccelLo, gAccelHi, 513, m.b, m.n, "accel-on");
-  gAccelOn = true;
+  if (snsSend(gAccelLo, gAccelHi, 513, m.b, m.n, "accel-on")) { gAccelOn = true; }
 }
 void snsAlsEnable(bool on) {
   if (!gAlsFound) { return; }
   if (!on) {
-    if (gAlsOn) { snsSend(gAlsLo, gAlsHi, 10, nullptr, 0, "als-off"); gAlsOn = false; }
+    if (gAlsOn && snsSend(gAlsLo, gAlsHi, 10, nullptr, 0, "als-off")) { gAlsOn = false; }
     return;
   }
+  bool sent = false;
   if (gAlsFallbackStream) {
     Pb m = {};
     pbF32(m, 1, 0x40a00000u);   // 5.0f fallback if on-change 514 is rejected
-    snsSend(gAlsLo, gAlsHi, 513, m.b, m.n, "als-on-stream");
+    sent = snsSend(gAlsLo, gAlsHi, 513, m.b, m.n, "als-on-stream");
   } else {
-    snsSend(gAlsLo, gAlsHi, 514, nullptr, 0, "als-on-change");
+    sent = snsSend(gAlsLo, gAlsHi, 514, nullptr, 0, "als-on-change");
   }
-  gAlsOn = true;
+  if (sent) { gAlsOn = true; }
 }
 void snsGyroEnable(bool on) {
   if (!gGyroFound) { return; }
   if (!on) {
-    if (gGyroOn) { snsSend(gGyroLo, gGyroHi, 10, nullptr, 0, "gyro-off"); gGyroOn = false; }
+    if (gGyroOn && snsSend(gGyroLo, gGyroHi, 10, nullptr, 0, "gyro-off")) { gGyroOn = false; }
     return;
   }
   Pb m = {};
   pbF32(m, 1, 0x41200000u);   // 10.0f sample rate
-  snsSend(gGyroLo, gGyroHi, 513, m.b, m.n, "gyro-on");
-  gGyroOn = true;
+  if (snsSend(gGyroLo, gGyroHi, 513, m.b, m.n, "gyro-on")) { gGyroOn = true; }
 }
 void snsMagEnable(bool on) {
   if (!gMagFound) { return; }
   if (!on) {
-    if (gMagOn) { snsSend(gMagLo, gMagHi, 10, nullptr, 0, "mag-off"); gMagOn = false; }
+    if (gMagOn && snsSend(gMagLo, gMagHi, 10, nullptr, 0, "mag-off")) { gMagOn = false; }
     return;
   }
   Pb m = {};
   pbF32(m, 1, 0x40a00000u);   // 5.0f sample rate
-  snsSend(gMagLo, gMagHi, 513, m.b, m.n, "mag-on");
-  gMagOn = true;
+  if (snsSend(gMagLo, gMagHi, 513, m.b, m.n, "mag-on")) { gMagOn = true; }
 }
 void snsBaroEnable(bool on) {
   if (!gBaroFound) { return; }
   if (!on) {
-    if (gBaroOn) { snsSend(gBaroLo, gBaroHi, 10, nullptr, 0, "pressure-off"); gBaroOn = false; }
+    if (gBaroOn && snsSend(gBaroLo, gBaroHi, 10, nullptr, 0, "pressure-off")) { gBaroOn = false; }
     return;
   }
   Pb m = {};
   pbF32(m, 1, 0x40000000u);   // 2.0f continuous sample rate (SSC pressure is a streaming sensor, not on-change)
-  snsSend(gBaroLo, gBaroHi, 513, m.b, m.n, "pressure-on");
-  gBaroOn = true;
+  if (snsSend(gBaroLo, gBaroHi, 513, m.b, m.n, "pressure-on")) { gBaroOn = true; }
 }
 void snsHingeEnable(bool on) {
   if (!gHingeFound) { return; }
   if (!on) {
-    if (gHingeOn) { snsSend(gHingeLo, gHingeHi, 10, nullptr, 0, "hinge-off"); gHingeOn = false; }
+    if (gHingeOn && snsSend(gHingeLo, gHingeHi, 10, nullptr, 0, "hinge-off")) { gHingeOn = false; }
     return;
   }
+  bool sent = false;
   if (gHingeFallbackStream) {
     Pb m = {};
     pbF32(m, 1, 0x40a00000u);   // 5.0f fallback stream
-    snsSend(gHingeLo, gHingeHi, 513, m.b, m.n, "hinge-on-stream");
+    sent = snsSend(gHingeLo, gHingeHi, 513, m.b, m.n, "hinge-on-stream");
   } else {
-    snsSend(gHingeLo, gHingeHi, 514, nullptr, 0, "hinge-on-change");
+    sent = snsSend(gHingeLo, gHingeHi, 514, nullptr, 0, "hinge-on-change");
   }
-  gHingeOn = true;
+  if (sent) { gHingeOn = true; }
 }
 void snsProxEnable(bool on) {
   if (!gProxFound) { return; }
   if (!on) {
-    if (gProxOn) { snsSend(gProxLo, gProxHi, 10, nullptr, 0, "prox-off"); gProxOn = false; }
+    if (gProxOn && snsSend(gProxLo, gProxHi, 10, nullptr, 0, "prox-off")) { gProxOn = false; }
     return;
   }
   if (gProxOn) { return; }
+  bool sent = false;
   if (gProxFallbackStream) {
     Pb m = {};
     pbF32(m, 1, 0x40000000u);   // 2.0f fallback stream
-    snsSend(gProxLo, gProxHi, 513, m.b, m.n, "prox-on-stream");
+    sent = snsSend(gProxLo, gProxHi, 513, m.b, m.n, "prox-on-stream");
   } else {
-    snsSend(gProxLo, gProxHi, 514, nullptr, 0, "prox-on-change");
+    sent = snsSend(gProxLo, gProxHi, 514, nullptr, 0, "prox-on-change");
   }
-  gProxOn = true;
+  if (sent) { gProxOn = true; }
 }
 void snsEvent(const uint8_t *d, uint32_t n) {
   PbIn in = {d, n, 0};
@@ -615,7 +642,7 @@ void snsEvent(const uint8_t *d, uint32_t n) {
           IOLog("ZIZHAN_SLPI: proximity #%u near=%u raw_adc=%u dist_milli=%d accuracy=%d msg=%u\n",
                 gProxSamples, near ? 1u : 0u, rawAdc, dist_m, accuracy, msgId);
         }
-      } else if (gSnsInd < 64) {
+      } else {
         uint32_t code = 0xffffffffu;
         if (msgId == 130 && msg) {
           PbIn e = {msg, msgLen, 0}; uint32_t f3, w3, l3; uint64_t v3; const uint8_t *p3;
@@ -634,7 +661,9 @@ void snsEvent(const uint8_t *d, uint32_t n) {
             snsProxEnable(true);
           }
         }
-        IOLog("ZIZHAN_SLPI: sns event uid=%016llx%016llx msg_id=%u bytes=%u error=%d\n", hi, lo, msgId, msgLen, int(code));
+        if (gSnsInd < 64 || msgId == 130) {
+          IOLog("ZIZHAN_SLPI: sns event uid=%016llx%016llx msg_id=%u bytes=%u error=%d\n", hi, lo, msgId, msgLen, int(code));
+        }
       }
     }
   }
@@ -675,9 +704,21 @@ void ipcrtrReceive(void *, QcomGlinkChannel *, const uint8_t *d, uint32_t n) {
    * silent after five lookups (two packets each), the "SSC stops answering after ~30 s" of SENS-01. */
   if (h[4]) {
     const uint32_t resume[5] = {7, h[6], h[7], 0, 0};
-    qrtrSend(7, h[2], h[3], h[7], reinterpret_cast<const uint8_t *>(resume), sizeof resume);
+    const int rrc = qrtrSend(7, h[2], h[3], h[7], reinterpret_cast<const uint8_t *>(resume), sizeof resume);
+    if (rrc == QcomGlinkAgain) {
+      for (unsigned i = 0; i < 8; ++i) {
+        if (!gPendingResumes[i].valid) {
+          gPendingResumes[i].dstNode = h[2];
+          gPendingResumes[i].dstPort = h[3];
+          gPendingResumes[i].srcPort = h[7];
+          memcpy(gPendingResumes[i].payload, resume, sizeof resume);
+          gPendingResumes[i].valid = true;
+          break;
+        }
+      }
+    }
     static unsigned resumes;
-    if (resumes++ < 8) IOLog("ZIZHAN_SLPI: qrtr resume_tx to %u:%x for port %x\n", h[2], h[3], h[7]);
+    if (resumes++ < 8) { IOLog("ZIZHAN_SLPI: qrtr resume_tx to %u:%x for port %x rc=%d\n", h[2], h[3], h[7], rrc); }
   }
   if (type == 1) {   // DATA (QMI)
     if (h[7] == kPdmPort && h[5] <= n - 32) { pdmHandle(h[2], h[3], d + 32, h[5]); return; }
@@ -1149,13 +1190,16 @@ void glinkStart() {
   IOLog("ZIZHAN_SLPI: glink start desc=%u tx=%u channel=%u\n", dsz, tsz, gGlinkOn ? 1u : 0u);
 }
 void glinkService() {
-  if (!gGlinkOn) return;
+  if (!gGlinkOn) { return; }
   if (!gGlink.rx.data) {
     uint32_t size = 0;
-    if (volatile uint8_t *rx = smemItem(480, &size)) qcom_glink_set_rx(&gGlink, rx, size);
+    if (volatile uint8_t *rx = smemItem(480, &size)) { qcom_glink_set_rx(&gGlink, rx, size); }
   }
+  gInGlinkPoll = true;
   const int r = qcom_glink_poll(&gGlink);
-  if (r < 0 && !gGlink.broken) IOLog("ZIZHAN_SLPI: glink poll %d\n", r);
+  gInGlinkPoll = false;
+  if (r < 0 && !gGlink.broken) { IOLog("ZIZHAN_SLPI: glink poll %d\n", r); }
+  flushPendingResumes();
 }
 
 bool lockSmem() {
@@ -1330,14 +1374,17 @@ again:
     Win metaWin = {};
     STEP(19, bytes <= kMetaSize && mapWin(metaWin, kMetaBase, kMetaSize, kIOMapInhibitCache));
     uint8_t *staging = static_cast<uint8_t *>(IOMallocData(kMetaSize));
-    STEP(20, staging && !(rc = qcom_mdt_metadata(&gMdt, joinedRead, nullptr, staging, bytes)));
-    for (uint64_t i = 0; i < bytes; i += 4) {
-      uint32_t w = 0;
-      memcpy(&w, staging + i, bytes - i < 4 ? size_t(bytes - i) : 4);
-      wr(metaWin, i, w);
+    const bool metaOk = staging && !(rc = qcom_mdt_metadata(&gMdt, joinedRead, nullptr, staging, bytes));
+    if (metaOk) {
+      for (uint64_t i = 0; i < bytes; i += 4) {
+        uint32_t w = 0;
+        memcpy(&w, staging + i, bytes - i < 4 ? size_t(bytes - i) : 4);
+        wr(metaWin, i, w);
+      }
     }
-    IOFreeData(staging, kMetaSize);
+    if (staging) { IOFreeData(staging, kMetaSize); }
     unmapWin(metaWin);
+    STEP(20, metaOk);
     const uint64_t phys = kMetaBase;
     const ScmResult sup = scm(0x07u /* PAS_IS_SUPPORTED */, qcom_scm_args(1, 0, 0, 0), kPas, 0, 0);
     if (gSlpiDiag) {   // opt-in diagnostic: which PAS ids does the secure world accept from this VM?

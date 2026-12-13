@@ -1883,7 +1883,8 @@ ZIZHAN_VPU_INLINE int zizhan_vtpv_surface_zero_copy_ok(const ZizhanVtPvSurfaceDe
 ZIZHAN_VPU_INLINE int zizhan_vtpv_surface_bounce_copy_ok(const ZizhanVtPvSurfaceDesc *sd,
                                                          uint32_t crop_w,
                                                          uint32_t crop_h) {
-    if (!sd || crop_w == 0u || crop_h == 0u || (crop_w & 1u) != 0u || (crop_h & 1u) != 0u) {
+    if (!sd || !sd->has_memory || sd->has_wrapped_client != 0 ||
+        crop_w == 0u || crop_h == 0u || (crop_w & 1u) != 0u || (crop_h & 1u) != 0u) {
         return 0;
     }
     if ((sd->pixel_format != ZIZHAN_VPU_PIXFMT_NV12_VIDEO &&

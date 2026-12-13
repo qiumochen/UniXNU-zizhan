@@ -173,10 +173,14 @@ static int bt_tty_open(int flags)
         fd = open(BT_TTY, flags | O_NOCTTY);
     }
     if (waited_ms) {
+        int saved_err = errno;
         fprintf(stderr, "Zizhan BT: waited %u ms for %s (fd=%d)\n", waited_ms, BT_TTY, fd);
+        errno = saved_err;
     }
     if (fd < 0) {
-        fprintf(stderr, "Zizhan BT: open %s flags=0x%x failed errno=%d\n", BT_TTY, flags, errno);
+        int saved_err = errno;
+        fprintf(stderr, "Zizhan BT: open %s flags=0x%x failed errno=%d\n", BT_TTY, flags, saved_err);
+        errno = saved_err;
         return -1;
     }
     struct termios tio;
@@ -257,7 +261,8 @@ static ssize_t bt_write(int fd, const void *buf, size_t n)
      * that; the QCA6490 answers 0x11 and HCI init then fails ("Bluetooth error - restarting", exit(1)). Send 0 instead.
      */
     static const uint8_t le_host[] = {0x01, 0x6d, 0x0c, 0x02, 0x01, 0x01};
-    if (buf && fd >= 0 && fd == bt_virt_tx_fd && n == sizeof(le_host) && memcmp(buf, le_host, sizeof(le_host)) == 0) {
+    int cur_tx = __atomic_load_n(&bt_virt_tx_fd, __ATOMIC_ACQUIRE);
+    if (buf && fd >= 0 && fd == cur_tx && n == sizeof(le_host) && memcmp(buf, le_host, sizeof(le_host)) == 0) {
         uint8_t fixed[sizeof(le_host)];
         memcpy(fixed, le_host, sizeof(le_host));
         fixed[5] = 0x00;
@@ -267,7 +272,7 @@ static ssize_t bt_write(int fd, const void *buf, size_t n)
         return w;
     }
     ssize_t r = write(fd, buf, n);
-    if (fd >= 0 && fd == bt_virt_tx_fd && bt_is_vendor_cmd(buf, r)) {
+    if (fd >= 0 && fd == cur_tx && bt_is_vendor_cmd(buf, r)) {
         bt_hci_log("tx", buf, r);
         bt_rx_follow = 4;
     }
@@ -276,7 +281,8 @@ static ssize_t bt_write(int fd, const void *buf, size_t n)
 static ssize_t bt_read(int fd, void *buf, size_t n)
 {
     ssize_t r = read(fd, buf, n);
-    if (fd >= 0 && fd == bt_virt_rx_fd && r > 0 && bt_rx_follow > 0) {
+    int cur_rx = __atomic_load_n(&bt_virt_rx_fd, __ATOMIC_ACQUIRE);
+    if (fd >= 0 && fd == cur_rx && r > 0 && bt_rx_follow > 0) {
         bt_rx_follow--;
         bt_hci_log("rx", buf, r);
     }
@@ -284,6 +290,7 @@ static ssize_t bt_read(int fd, void *buf, size_t n)
 }
 static ZizhanBtVirtState g_bt_virt = {-1, -1, -1};
 static pthread_mutex_t g_bt_virt_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_bt_virt_open_lock = PTHREAD_MUTEX_INITIALIZER;
 static int bt_tty_open_cb(int open_flags, void *ctx)
 {
     (void)ctx;
@@ -291,25 +298,51 @@ static int bt_tty_open_cb(int open_flags, void *ctx)
 }
 static int bt_virt_open(const char *path, int flags)
 {
-    pthread_mutex_lock(&g_bt_virt_lock);
-    int fd = zizhan_bt_virt_open_with(&g_bt_virt, BT_VIRT_NAME, path, flags, bt_tty_open_cb, NULL);
-    if (fd == -2) {
-        pthread_mutex_unlock(&g_bt_virt_lock);
+    /* Fast lock-free path for non-virtual paths so ordinary open() never contends on TTY waits. */
+    if (!path || strncmp(path, BT_VIRT_NAME, sizeof(BT_VIRT_NAME) - 1) != 0) {
         return -2;
     }
-    bt_virt_tx_fd = g_bt_virt.tx_fd;
-    bt_virt_rx_fd = g_bt_virt.rx_fd;
+    const char *suffix = path + (sizeof(BT_VIRT_NAME) - 1);
+    if (strcmp(suffix, "-in") != 0 && strcmp(suffix, "-out") != 0) {
+        return -2;
+    }
+    /* Serialize virtual BT opens on a dedicated lock while keeping g_bt_virt_lock short-held
+     * so close() on unrelated descriptors never blocks behind the 90s TTY wait loop. */
+    pthread_mutex_lock(&g_bt_virt_open_lock);
+    pthread_mutex_lock(&g_bt_virt_lock);
+    ZizhanBtVirtState snap = g_bt_virt;
     pthread_mutex_unlock(&g_bt_virt_lock);
+
+    int fd = zizhan_bt_virt_open_with(&snap, BT_VIRT_NAME, path, flags, bt_tty_open_cb, NULL);
+    int saved_err = errno;
+
+    pthread_mutex_lock(&g_bt_virt_lock);
+    if (strcmp(suffix, "-in") == 0) {
+        g_bt_virt.write_fd = snap.write_fd;
+        g_bt_virt.tx_fd = snap.tx_fd;
+        __atomic_store_n(&bt_virt_tx_fd, g_bt_virt.tx_fd, __ATOMIC_RELEASE);
+    } else {
+        g_bt_virt.rx_fd = snap.rx_fd;
+        __atomic_store_n(&bt_virt_rx_fd, g_bt_virt.rx_fd, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_bt_virt_lock);
+    pthread_mutex_unlock(&g_bt_virt_open_lock);
+
     fprintf(stderr, "Zizhan BT: VIRT %s -> %s fd=%d\n", path, BT_TTY, fd);
+    errno = saved_err;
     return fd;
 }
 static int bt_close(int fd)
 {
-    pthread_mutex_lock(&g_bt_virt_lock);
-    zizhan_bt_virt_note_close(&g_bt_virt, fd);
-    bt_virt_tx_fd = g_bt_virt.tx_fd;
-    bt_virt_rx_fd = g_bt_virt.rx_fd;
-    pthread_mutex_unlock(&g_bt_virt_lock);
+    if (fd >= 0 &&
+        (fd == __atomic_load_n(&bt_virt_tx_fd, __ATOMIC_ACQUIRE) ||
+         fd == __atomic_load_n(&bt_virt_rx_fd, __ATOMIC_ACQUIRE))) {
+        pthread_mutex_lock(&g_bt_virt_lock);
+        zizhan_bt_virt_note_close(&g_bt_virt, fd);
+        __atomic_store_n(&bt_virt_tx_fd, g_bt_virt.tx_fd, __ATOMIC_RELEASE);
+        __atomic_store_n(&bt_virt_rx_fd, g_bt_virt.rx_fd, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_bt_virt_lock);
+    }
     return close(fd);
 }
 static int bt_open(const char *path, int flags, ...)

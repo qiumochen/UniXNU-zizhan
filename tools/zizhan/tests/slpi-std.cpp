@@ -158,6 +158,43 @@ int main() {
     const uint32_t f = openFile("/big", "w"); std::vector<uint8_t> big(4096, 1);
     Req w; w.words({f, 4096}).bytes(big).reply({8}); assert(w.call(5) == kNoSpc && w.w(0, 0) == 0); }
   { Req r; r.words({4, 2}).text("rel").text("r").reply({4}); assert(r.call(0) == kNoEnt); }
+
+  // Phase 59 SLPI-1 regression: truncated seed archive rolls back earlier seed nodes (no dangling pointers after blob free)
+  {
+    Fs fs2 = {};
+    fs2.alloc = take;
+    fs2.release = give;
+    fs2.ramLimit = 1u << 20;
+    std::vector<uint8_t> bad_blob = {'Z', 'S', 'F', '1'};
+    uint32_t cnt = 2u;
+    bad_blob.insert(bad_blob.end(), reinterpret_cast<uint8_t *>(&cnt), reinterpret_cast<uint8_t *>(&cnt) + 4);
+    const char *p1 = "/ok_seed_file";
+    uint16_t plen = uint16_t(strlen(p1)), pad = 0;
+    uint32_t dlen = 4;
+    bad_blob.insert(bad_blob.end(), reinterpret_cast<uint8_t *>(&plen), reinterpret_cast<uint8_t *>(&plen) + 2);
+    bad_blob.insert(bad_blob.end(), reinterpret_cast<uint8_t *>(&pad), reinterpret_cast<uint8_t *>(&pad) + 2);
+    bad_blob.insert(bad_blob.end(), reinterpret_cast<uint8_t *>(&dlen), reinterpret_cast<uint8_t *>(&dlen) + 4);
+    bad_blob.insert(bad_blob.end(), p1, p1 + plen);
+    bad_blob.insert(bad_blob.end(), {'t', 'e', 's', 't'});
+    /* Second entry truncated -> mountSeed must fail AND purge /ok_seed_file so no dangling seed ptr remains */
+    bad_blob.push_back(0x05);
+    unsigned mounted = 99u;
+    assert(!mountSeed(fs2, bad_blob.data(), uint32_t(bad_blob.size()), &mounted));
+    assert(mounted == 0u);
+    assert(find(fs2, p1) < 0);
+    for (unsigned i = 0; i < kNodes; ++i) {
+      assert(!fs2.nodes[i].seed);
+    }
+
+    // Phase 59 SLPI-5 regression: iterative add() materializes 60 nested directories without recursion
+    std::string deep;
+    for (int depth = 0; depth < 60; ++depth) {
+      deep += "/a";
+    }
+    assert(deep.size() < kPath);
+    assert(add(fs2, deep.c_str(), false) >= 0);
+    assert(find(fs2, deep.c_str()) >= 0);
+  }
   { Req r; r.words({99, 64}).reply({8, 64}); assert(r.call(4) == kBadF); }
   { Req r; r.words({5}).text("hey\n"); assert(r.call(15) == 0 && gPrinted == "hey\n"); }
   { Req r; r.words({2, 8}).text("A").reply({4, 8}); assert(r.call(16) == kGetEnv); }

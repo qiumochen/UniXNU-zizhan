@@ -26,9 +26,9 @@ MIN_COOLDOWN_S = 2460  # 41 minutes
 MAX_BATT_TEMP_C = 36.0
 CLEAN_REBOOT_TOLERANCE_S = 180
 CLEAN_REBOOT_EARLY_SLACK_S = 30
-DEFAULT_VERSION = "phase58-v48"
-DEFAULT_O2_VERSION = "phase58-v48"
-DEFAULT_OS_TAG = "fix-phase58-audit-v80-64g"
+DEFAULT_VERSION = "phase59-v49"
+DEFAULT_O2_VERSION = "phase59-v49"
+DEFAULT_OS_TAG = "fix-phase59-audit-v81-64g"
 CLEAN_REBOOT_MARKER_REL = Path("work/.zizhan-last-android-reboot")
 
 
@@ -202,7 +202,7 @@ def build_wave_plan(
         },
         {
             "id": "wave2-os-and-cam",
-            "goal": "Refresh OS libpong-ui18.dylib (OBS-11 buf2 Metal + Phase 56/57/58 EXIF/tkhd, atomic audio swizzle & rec_queue fix) -> 41m cooldown -> OBS-11 IMX766 <20ms",
+            "goal": "Refresh OS libpong-ui18.dylib + ZizhanAudio.driver + bt.dylib (OBS-11 buf2 Metal + Phase 56/57/58/59 fixes) -> 41m cooldown -> OBS-11 IMX766 <20ms",
             "requires_cooldown_s": MIN_COOLDOWN_S,
             "pre_os_refresh_cmd": [
                 sys.executable,

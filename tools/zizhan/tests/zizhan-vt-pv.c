@@ -1084,6 +1084,24 @@ static void test_miniosurface_zero_copy_and_bounce_copy(void) {
     assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 0);
     assert(zizhan_vtpv_surface_bounce_copy_ok(&sd, 128u, 128u) == 1);
 
+    /* Phase 59 P0-4 regression: wrapped-client (kIOMapReadOnly) and no-memory surfaces MUST be
+     * rejected by bounce-copy validation so EL1 never writes through a read-only mapping. */
+    {
+        ZizhanVtPvSurfaceDesc ro_sd = sd;
+        ro_sd.has_wrapped_client = 1;
+        assert(zizhan_vtpv_surface_bounce_copy_ok(&ro_sd, 128u, 128u) == 0);
+        uint8_t dummy_src[128u * 128u * 3u / 2u];
+        uint8_t dummy_dst[32768u];
+        memset(dummy_src, 0x5au, sizeof(dummy_src));
+        memset(dummy_dst, 0xa5u, sizeof(dummy_dst));
+        assert(zizhan_vtpv_nv12_bounce_copy(
+                   dummy_src, sizeof(dummy_src), 128u, 128u, 0u, 0u, 128u, 128u, dummy_dst, &ro_sd) < 0);
+        assert(dummy_dst[4096u] == 0xa5u);
+        ro_sd.has_wrapped_client = 0;
+        ro_sd.has_memory = 0;
+        assert(zizhan_vtpv_surface_bounce_copy_ok(&ro_sd, 128u, 128u) == 0);
+    }
+
     sd.alloc_size = 32768u;
     sd.backing_pixel_bytes = 4096u + 24576u - 1u;
     assert(zizhan_vtpv_surface_zero_copy_ok(&sd, 128u, 128u) == 0);

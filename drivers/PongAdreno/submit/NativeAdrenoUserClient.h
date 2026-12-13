@@ -27,6 +27,7 @@ class NativeAdrenoUserClient final {
         bool mapped_state=false;
         bool unreleasable=false;
         bool imported=false;
+        bool unmapping=false;
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;
@@ -81,8 +82,17 @@ public:
     IOReturn releaseAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
     /* Backing object of a token returned by cpuMap while its lease is held (clientMemoryForType); null otherwise. */
     NativeAdrenoMemory *memoryForToken(uint32_t token);
+    /* Monotonic BO handle for a live mapped token (0 if invalid or currently retiring last view). */
+    uint64_t handleForToken(uint32_t token) const;
     /* CPU mappings of the BO of this token that BoCpuMap handed out and BoCpuUnmap has not given back; 0 for no such BO. */
     uint32_t mappingLeases(uint32_t token) const;
+    /* Atomic two-phase BoCpuUnmap helper (called under g.lock):
+     * - If leases > 1: decrements immediately and sets *needs_view_drop = false.
+     * - If leases == 1: validates request, pins entry->unmapping = true (blocking new clientMemoryForType
+     *   and concurrent unmap/BoFree until view teardown finishes), and sets *needs_view_drop = true. */
+    IOReturn beginCpuUnmap(const NativeAdrenoAbiBoCpuUnmap *,bool *needs_view_drop);
+    /* Completes (unmap_ok=true) or rolls back (unmap_ok=false) a pending beginCpuUnmap(). */
+    IOReturn finishCpuUnmap(const NativeAdrenoAbiBoCpuUnmap *,bool unmap_ok);
     IOReturn query(NativeAdrenoAbiParams *);
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);

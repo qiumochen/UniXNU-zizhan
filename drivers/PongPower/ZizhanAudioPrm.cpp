@@ -452,6 +452,9 @@ static uint32_t echo_token[2];static unsigned echo_seq;
 static bool echo_queue(volatile uint8_t *dma,uint64_t tagged,unsigned k){
  auto &o=owner;uint8_t tx[512];echo_token[k]=0x7a2e0000u|(++echo_seq&0xffffu);
  for(unsigned i=0;i<0x2000u;++i){dma[0xC000u+k*0x2000u+i]=0;}
+#if defined(__aarch64__) && defined(KERNEL)
+ __asm__ volatile("dsb sy":::"memory");
+#endif
  const unsigned n=zizhan_cap_read(tx,sizeof tx,echo_token[k],tagged+0xC000u+k*0x2000u,o.memory.handle,0x2000u);
  if(!n||sheng_adsp_send(o.channel,tx,n)){return false;}++echo_stats.reads;return true;
 }
@@ -612,6 +615,9 @@ __attribute__((noinline)) bool daemon_round(const ZizhanAudioAmpSession *amp=nul
   if(!cap||k>=2||cap_busy[k]){return false;}
   const uint32_t off=0xC000u+k*0x2000u;
   for(unsigned i=0;i<cap_period_bytes;++i){dma[off+i]=0;}
+#if defined(__aarch64__) && defined(KERNEL)
+  __asm__ volatile("dsb sy":::"memory");
+#endif
   uint8_t tx[512];cap_tok[k]=0x7a2f0000u|(++cap_seq&0xffffu);
   const unsigned n=use_codec_dma
    ?ar_read(tx,sizeof tx,ZizhanCapPort,cap_tok[k],tagged+off,o.memory.handle,cap_period_bytes)
@@ -678,12 +684,14 @@ __attribute__((noinline)) bool daemon_round(const ZizhanAudioAmpSession *amp=nul
   if(requeue){if(!cap_queue(k)){return -1;}}
   return 1;
  };
- auto cap_drain=[&](){
+ auto cap_drain=[&]()->bool{
   for(unsigned dr=0;dr<30&&cap_inflight>0;++dr){
    Packet p={};IOLockLock(o.lock);if(o.count){p=o.queue[o.head];o.head=(o.head+1)%16;--o.count;}IOLockUnlock(o.lock);
    if(p.bytes){(void)cap_handle(p.data,p.bytes,false);}else{IOSleep(10);}
   }
-  cap_busy[0]=false;cap_busy[1]=false;cap_inflight=0;
+  const bool drained=(cap_inflight==0);
+  if(drained){cap_busy[0]=false;cap_busy[1]=false;}
+  return drained;
  };
  bool ok=true;
  for(;;){
@@ -732,7 +740,11 @@ __attribute__((noinline)) bool daemon_round(const ZizhanAudioAmpSession *amp=nul
    if(out_seen||in_active){break;}
    IOSleep(10);
   }
-  if(!ok){if(cap){cap_drain();__atomic_store_n(&cap->state,0u,__ATOMIC_RELEASE);}break;}
+  if(!ok){
+   if(cap){(void)cap_drain();__atomic_store_n(&cap->state,0u,__ATOMIC_RELEASE);}
+   __atomic_and_fetch(&ctl->state,~(uint32_t)(ZizhanAudioOutputReady|ZizhanAudioOutputRunning),__ATOMIC_RELEASE);
+   break;
+  }
   uint64_t first_w=w;
   uint64_t floor=zizhan_service_start_frame(first_w);
   for(unsigned k=0;k<24&&w>0&&!zizhan_handoff_stopping(h);++k){
@@ -745,15 +757,26 @@ __attribute__((noinline)) bool daemon_round(const ZizhanAudioAmpSession *amp=nul
     if(!ok){break;}
     if(__atomic_load_n(&cap->cap_requests,__ATOMIC_ACQUIRE)!=cap_req0){in_active=true;}
    }
-   if(zizhan_audio_written_stable(ctl,&w)&&w>=floor+6u*ZIZHAN_AUDIO_PERIOD_FRAMES){break;}
+   uint64_t fresh_w=0;
+   if(zizhan_audio_written_stable(ctl,&fresh_w)){w=fresh_w;if(w>=floor+6u*ZIZHAN_AUDIO_PERIOD_FRAMES){break;}}
    IOSleep(5);
   }
-  if(!ok){if(cap){cap_drain();__atomic_store_n(&cap->state,0u,__ATOMIC_RELEASE);}break;}
-  bool has_out=(w>0&&zizhan_audio_written_stable(ctl,&w)&&w>=floor+ZIZHAN_AUDIO_PERIOD_FRAMES);
+  if(!ok){
+   if(cap){(void)cap_drain();__atomic_store_n(&cap->state,0u,__ATOMIC_RELEASE);}
+   __atomic_and_fetch(&ctl->state,~(uint32_t)(ZizhanAudioOutputReady|ZizhanAudioOutputRunning),__ATOMIC_RELEASE);
+   break;
+  }
+  {
+   uint64_t fresh_w=0;
+   if(zizhan_audio_written_stable(ctl,&fresh_w)){w=fresh_w;}
+  }
+  bool has_out=(w>0&&w>=floor+ZIZHAN_AUDIO_PERIOD_FRAMES);
   if(cap&&__atomic_load_n(&cap->cap_requests,__ATOMIC_ACQUIRE)!=cap_req0){in_active=true;}
   if(!has_out&&!in_active){
-   if(cap){cap_drain();__atomic_store_n(&cap->state,0u,__ATOMIC_RELEASE);}
+   bool cap_drained=true;
+   if(cap){cap_drained=cap_drain();__atomic_store_n(&cap->state,0u,__ATOMIC_RELEASE);}
    __atomic_and_fetch(&ctl->state,~(uint32_t)(ZizhanAudioOutputReady|ZizhanAudioOutputRunning),__ATOMIC_RELEASE);
+   if(!cap_drained){ok=false;break;}
    (void)zizhan_handoff_reset(h);
    ++d.idle_stops;
    IOLog("ZIZHAN_AUDIO_DAEMON: session=%u idle_stop=1 waited_ms=%u audio_output=0\n",session,waited_ms);
@@ -873,18 +896,19 @@ __attribute__((noinline)) bool daemon_round(const ZizhanAudioAmpSession *amp=nul
    } else {IOSleep(10);}
    if(has_out){zizhan_flow_tick(&flow,now_us());}
   }
+  bool cap_drained=true;
   if(cap){
-   cap_drain();
+   cap_drained=cap_drain();
    __atomic_store_n(&cap->state,0u,__ATOMIC_RELEASE);
    if(in_active||sess_cap_dones>0){++d.cap_sessions;}
    const int mean_dc=sess_cap_frames?int(sess_cap_sum/int64_t(use_codec_dma?sess_cap_frames:(sess_cap_frames*4ull))):0;
    IOLog("ZIZHAN_AUDIO_CAPTURE: session=%u %s in_active=%u reads=%u read_dones=%u status=%u frames_48k=%llu nonzero=%llu min=%d max=%d max_abs=%u mean_dc=%d requests=%u overflows=%u underruns=%u audio_output=0\n",
-    session,(ok&&sess_cap_status==0&&sess_cap_dones>0)?"PASS":"FAIL",in_active?1u:0u,sess_cap_reads,sess_cap_dones,sess_cap_status,
+    session,(ok&&cap_drained&&sess_cap_status==0&&sess_cap_dones>0)?"PASS":"FAIL",in_active?1u:0u,sess_cap_reads,sess_cap_dones,sess_cap_status,
     (unsigned long long)sess_cap_frames,(unsigned long long)sess_cap_nonzero,sess_cap_min_s,sess_cap_max_s,sess_cap_max,mean_dc,
     cap->cap_requests,cap->overflows,cap->underruns);
   }
   const bool out_ok=!has_out||(zizhan_flow_returned(&flow)&&sess_verified==flow.submitted);
-  const bool cap_ok=!cap||(sess_cap_status==0&&(!in_active||sess_cap_dones>0));
+  const bool cap_ok=!cap||(cap_drained&&sess_cap_status==0&&(!in_active||sess_cap_dones>0));
   const bool data_ok=ok&&!sess_poll_stop&&out_ok&&cap_ok;
   bool disarm_ok=true;
   if(amp_armed){disarm_ok=amp->disarm(amp->context,data_ok?1:0)==1;amp_armed=false;}
@@ -910,6 +934,8 @@ __attribute__((noinline)) bool daemon_round(const ZizhanAudioAmpSession *amp=nul
   }
   if(!zizhan_handoff_reset(h)){ok=false;break;}
  }
+ __atomic_and_fetch(&ctl->state,~(uint32_t)(ZizhanAudioOutputReady|ZizhanAudioOutputRunning),__ATOMIC_RELEASE);
+ if(cap){__atomic_store_n(&cap->state,0u,__ATOMIC_RELEASE);}
  zizhan_handoff_finish(h,ok?1:0);
  map->release();
  d.ok=ok?1u:0u;
@@ -1085,7 +1111,7 @@ __attribute__((noinline)) bool graph_round(){
   n=ar_prm_clock(b,sizeof b,ZizhanCapPort,0x7a300025u,AR_CLK_VA_CORE_MCLK,19200000u);
   cap_va_clk_held=cap_prm_send(b,n,AR_OP_PRM_REQUEST,0x7a300025u,ZizhanCapPort);
   uint32_t mic_ch_mask=0u;
-  cap_hw_started=cap_macro_held&&cap_clk_held&&zizhan_mic_codec_start(&mic_ch_mask);
+  cap_hw_started=cap_macro_held&&cap_clk_held&&cap_va_clk_held&&zizhan_mic_codec_start(&mic_ch_mask);
   IOLog("ZIZHAN_AUDIO_CAPTURE: codec_dma prm macro=%u tx_mclk=%u va_mclk=%u codec_hw=%u ch_mask=%x\n",
    cap_macro_held?1u:0u,cap_clk_held?1u:0u,cap_va_clk_held?1u:0u,cap_hw_started?1u:0u,mic_ch_mask);
   if(!cap_hw_started||!mic_ch_mask){cap_hw_cleanup();return false;}
@@ -1113,15 +1139,35 @@ __attribute__((noinline)) bool graph_round(){
  if(!n||!graph_send(b,n,AR_OP_GRAPH_PREPARE,0x7a300007u,ZizhanPcmPort)){cap_hw_cleanup();return false;}++o.graph_acks;
  n=zizhan_graph_command(b,sizeof b,ZizhanPcmPort,0x7a300008u,AR_OP_GRAPH_START,ZizhanPcmSg);
  if(!n||!graph_send(b,n,AR_OP_GRAPH_START,0x7a300008u,ZizhanPcmPort)){cap_hw_cleanup();return false;}++o.graph_acks;
+ bool cap_mic_started=false,cap_stream_started=false;
+ auto cap_stop_graph_before_hw_off=[&](){
+  if(!cap_codec||o.closed){return;}
+  if(cap_stream_started){
+   n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a300019u,AR_OP_GRAPH_STOP,AR_SG_CAPTURE);
+   if(n){(void)graph_send(b,n,AR_OP_GRAPH_STOP,0x7a300019u,ZizhanCapPort);}
+   cap_stream_started=false;
+  }
+  if(cap_mic_started){
+   n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a30001au,AR_OP_GRAPH_STOP,AR_SG_MIC);
+   if(n){(void)graph_send(b,n,AR_OP_GRAPH_STOP,0x7a30001au,ZizhanCapPort);}
+   cap_mic_started=false;
+  }
+  n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a30001bu,AR_OP_GRAPH_CLOSE,AR_SG_CAPTURE);
+  if(n){(void)graph_send(b,n,AR_OP_GRAPH_CLOSE,0x7a30001bu,ZizhanCapPort);}
+  n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a30001cu,AR_OP_GRAPH_CLOSE,AR_SG_MIC);
+  if(n){(void)graph_send(b,n,AR_OP_GRAPH_CLOSE,0x7a30001cu,ZizhanCapPort);}
+ };
  if(cap_codec){
   n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a300015u,AR_OP_GRAPH_PREPARE,AR_SG_MIC);
-  if(!n||!graph_send(b,n,AR_OP_GRAPH_PREPARE,0x7a300015u,ZizhanCapPort)){cap_hw_cleanup();return false;}++o.graph_acks;++o.graph_echo;
+  if(!n||!graph_send(b,n,AR_OP_GRAPH_PREPARE,0x7a300015u,ZizhanCapPort)){cap_stop_graph_before_hw_off();cap_hw_cleanup();return false;}++o.graph_acks;++o.graph_echo;
   n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a300016u,AR_OP_GRAPH_PREPARE,AR_SG_CAPTURE);
-  if(!n||!graph_send(b,n,AR_OP_GRAPH_PREPARE,0x7a300016u,ZizhanCapPort)){cap_hw_cleanup();return false;}++o.graph_acks;++o.graph_echo;
+  if(!n||!graph_send(b,n,AR_OP_GRAPH_PREPARE,0x7a300016u,ZizhanCapPort)){cap_stop_graph_before_hw_off();cap_hw_cleanup();return false;}++o.graph_acks;++o.graph_echo;
   n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a300017u,AR_OP_GRAPH_START,AR_SG_MIC);
-  if(!n||!graph_send(b,n,AR_OP_GRAPH_START,0x7a300017u,ZizhanCapPort)){cap_hw_cleanup();return false;}++o.graph_acks;++o.graph_echo;
+  if(!n||!graph_send(b,n,AR_OP_GRAPH_START,0x7a300017u,ZizhanCapPort)){cap_stop_graph_before_hw_off();cap_hw_cleanup();return false;}++o.graph_acks;++o.graph_echo;
+  cap_mic_started=true;
   n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a300018u,AR_OP_GRAPH_START,AR_SG_CAPTURE);
-  if(!n||!graph_send(b,n,AR_OP_GRAPH_START,0x7a300018u,ZizhanCapPort)){cap_hw_cleanup();return false;}++o.graph_acks;++o.graph_echo;
+  if(!n||!graph_send(b,n,AR_OP_GRAPH_START,0x7a300018u,ZizhanCapPort)){cap_stop_graph_before_hw_off();cap_hw_cleanup();return false;}++o.graph_acks;++o.graph_echo;
+  cap_stream_started=true;
   zizhan_mic_codec_unmute();
  } else if(o.graph_echo){
   n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a300013u,AR_OP_GRAPH_PREPARE,ZizhanCapSg);
@@ -1137,7 +1183,7 @@ __attribute__((noinline)) bool graph_round(){
  else if(o.mode==40||o.mode==41){round_ok=service_round();}
  else if(o.mode==ZIZHAN_AUDIO_PRM_DAEMON_MODE){round_ok=daemon_mode_round();}
  else IOSleep(1000);
- if(!round_ok){cap_hw_cleanup();return false;}
+ if(!round_ok){cap_stop_graph_before_hw_off();cap_hw_cleanup();return false;}
  if(cap_codec){
   n=zizhan_graph_command(b,sizeof b,ZizhanCapPort,0x7a300019u,AR_OP_GRAPH_STOP,AR_SG_CAPTURE);
   if(!n||!graph_send(b,n,AR_OP_GRAPH_STOP,0x7a300019u,ZizhanCapPort)){cap_hw_cleanup();return false;}++o.graph_acks;++o.graph_echo;
@@ -1385,7 +1431,14 @@ void worker(void *,wait_result_t){
   }
   IOSleep(10);
  }
- if(o.state.phase!=ZizhanPrmDone&&o.state.phase!=ZizhanPrmFailed)zizhan_prm_fail(&o.state,ZizhanPrmTimeout);
+ if(o.state.phase!=ZizhanPrmDone&&o.state.phase!=ZizhanPrmFailed){zizhan_prm_fail(&o.state,ZizhanPrmTimeout);}
+ if(zizhan_service_owner_mode(o.mode)){
+  auto *h=zizhan_audio_service_handoff();
+  if(h){
+   const uint32_t ph=__atomic_load_n(&h->phase,__ATOMIC_ACQUIRE);
+   if(ph!=ZizhanHandoffDone&&ph!=ZizhanHandoffFailed){zizhan_handoff_finish(h,0);}
+  }
+ }
  if(o.mode==26){if(!o.dma_restored)zizhan_audio_dma_map_retain();
   IOLog("ZIZHAN_AUDIO_MEMORY: %s phase=%u sent=%u acknowledged=%u handle=%x uncertain=%u mapped=%u restored=%u data=0 audio_output=0 finished=1\n",
    o.memory.phase==ZizhanMemoryDone&&o.dma_restored&&o.state.phase==ZizhanPrmDone?"PASS":"FAIL",o.memory.phase,o.memory.sent,o.memory.ack,o.memory.handle,o.memory.uncertain,o.dma_mapped,o.dma_restored);}
@@ -1476,6 +1529,9 @@ extern "C" void zizhan_audio_prm_probe(void){
  thread_t thread=nullptr;
  // Mode 40 registers as the service's graph owner before its worker can wait for Start.
  if(owner.channel&&zizhan_service_owner_mode(mode))(void)zizhan_handoff_register(zizhan_audio_service_handoff());
- if(!owner.channel||kernel_thread_start(worker,nullptr,&thread)!=KERN_SUCCESS){IOLog("ZIZHAN_AUDIO_PRM: FAIL channel-or-thread finished=1\n");return;}
+ if(!owner.channel||kernel_thread_start(worker,nullptr,&thread)!=KERN_SUCCESS){
+  if(zizhan_service_owner_mode(mode)){zizhan_handoff_finish(zizhan_audio_service_handoff(),0);}
+  IOLog("ZIZHAN_AUDIO_PRM: FAIL channel-or-thread finished=1\n");return;
+ }
  thread_deallocate(thread);IOLog("ZIZHAN_AUDIO_PRM: RUNNING bounded%us no-codec-output=1\n",mode>=7?90u:40u);
 }

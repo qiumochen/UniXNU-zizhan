@@ -165,7 +165,7 @@ class AGXDeviceUserClient : public IOUserClient {
      * the descriptor again and unmaps only a mapping that belongs to THAT descriptor (kIOMapReference); a fresh descriptor per call made the
      * unmap a silent no-op, the user PTEs outlived BoCpuUnmap, and BoFree handed pages with a live user mapping to the VM:
      * pmap_assert_free panicked the freeing core and the panic screen parked it (the "BoFree hang", dead touch). */
-    struct View {uint32_t token;IOMemoryDescriptor *descriptor;};
+    struct View {uint32_t token;uint64_t handle;IOMemoryDescriptor *descriptor;};
     /* One view per live BO token. The cache must hold every BO the client can have (NativeAdrenoClientMaxObjects): a BO whose view is not
      * cached makes IOConnectUnmapMemory64 (which asks clientMemoryForType again) a no-op, the user mapping outlives BoFree and the freed pages panic
      * pmap_assert_free. A cache of 64 held until the render server's hundreds of mapped BOs (int-087). */
@@ -341,10 +341,19 @@ IOReturn AGXDeviceUserClient::dropViews(uint32_t token)
     for(;;) {
         IOMemoryDescriptor *view=nullptr;
         uint32_t viewToken=0;
+        uint64_t viewHandle=0;
         IOLockLock(g.lock);
-        if(views_)for(size_t i=0;i<MaxViews;++i) {View &v=views_[i];if(v.descriptor && (!token || v.token==token)) {view=v.descriptor;viewToken=v.token;v.descriptor=nullptr;v.token=0;break;}}
+        if(views_) {
+            for(size_t i=0;i<MaxViews;++i) {
+                View &v=views_[i];
+                if(v.descriptor && (!token || v.token==token)) {
+                    view=v.descriptor;viewToken=v.token;viewHandle=v.handle;
+                    v.descriptor=nullptr;v.token=0;v.handle=0;break;
+                }
+            }
+        }
         IOLockUnlock(g.lock);
-        if(!view)return kIOReturnSuccess;
+        if(!view) { return kIOReturnSuccess; }
         /* OSPtr is a raw retained pointer in this archive (shared pointers
          * are not enabled). The old boolean loop leaked that reference and
          * never unmapped its PTEs. Explicitly revoke before freeing BO pages,
@@ -355,10 +364,15 @@ IOReturn AGXDeviceUserClient::dropViews(uint32_t token)
             if(status) {
                 // Keep the backing object alive on an actual VM failure.
                 IOLockLock(g.lock);
-                if(views_)for(size_t i=0;i<MaxViews;++i)if(!views_[i].descriptor) {
-                    views_[i]={viewToken,view};view=nullptr;break;
+                if(views_) {
+                    for(size_t i=0;i<MaxViews;++i) {
+                        if(!views_[i].descriptor) {
+                            views_[i]={viewToken,viewHandle,view};view=nullptr;break;
+                        }
+                    }
                 }
                 IOLockUnlock(g.lock);
+                if(view) { view->release(); }
                 return status;
             }
             native_adreno_metal_diag.forced_unmaps=native_adreno_metal_diag.forced_unmaps+1;
@@ -474,13 +488,18 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     if(closing_) {IOLockUnlock(g.lock);return kIOReturnNotReady;}
     if(!views_)views_=IONewZero(View,MaxViews);
     if(!views_) {IOLockUnlock(g.lock);return kIOReturnNoMemory;}
-    for(size_t i=0;i<MaxViews;++i)if(views_[i].descriptor && views_[i].token==type) {
-        views_[i].descriptor->retain();*memory=views_[i].descriptor;*options=kIOMapAnywhere|kIOMapInhibitCache;
-        native_adreno_view_diag[2]=native_adreno_view_diag[2]+1;
-        IOLockUnlock(g.lock);
-        return kIOReturnSuccess;
+    const uint64_t curHandle=live_?core_->handleForToken(type):0;
+    if(curHandle) {
+        for(size_t i=0;i<MaxViews;++i) {
+            if(views_[i].descriptor && views_[i].token==type && views_[i].handle==curHandle) {
+                views_[i].descriptor->retain();*memory=views_[i].descriptor;*options=kIOMapAnywhere|kIOMapInhibitCache;
+                native_adreno_view_diag[2]=native_adreno_view_diag[2]+1;
+                IOLockUnlock(g.lock);
+                return kIOReturnSuccess;
+            }
+        }
     }
-    NativeAdrenoMemory *backing=live_?core_->memoryForToken(type):nullptr;
+    NativeAdrenoMemory *backing=curHandle?core_->memoryForToken(type):nullptr;
     if(backing) {
         /* The BO's pages are cached in the kernel and the GPU's PTEs are non-cacheable, so the client needs an uncached
          * view. A mapping of the buffer descriptor with a different cache mode is not reliable, so describe the same raw
@@ -491,19 +510,24 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
          * only when memory happened to be fragmented. The descriptor copies the ranges. */
         enum {MaxSpans=65536};
         const size_t count=backing->spanCount();
-        if(!count || count>MaxSpans)status=kIOReturnNoResources;
+        if(!count || count>MaxSpans) { status=kIOReturnNoResources; }
         else {
             IOAddressRange *ranges=IONewData(IOAddressRange,count);
-            if(!ranges)status=kIOReturnNoMemory;
+            if(!ranges) { status=kIOReturnNoMemory; }
             else {
-                for(size_t i=0;i<count;++i)ranges[i]={backing->spans()[i].physical,backing->spans()[i].bytes};
+                for(size_t i=0;i<count;++i) { ranges[i]={backing->spans()[i].physical,backing->spans()[i].bytes}; }
                 IOMemoryDescriptor *descriptor=IOMemoryDescriptor::withAddressRanges(ranges,(UInt32)count,
                     static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryTypePhysical64),nullptr);
                 IODeleteData(ranges,IOAddressRange,count);
-                if(!descriptor)status=kIOReturnNoMemory;
+                if(!descriptor) { status=kIOReturnNoMemory; }
                 else {
                     bool cached=false;
-                    for(size_t i=0;i<MaxViews;++i)if(!views_[i].descriptor) {views_[i].token=type;views_[i].descriptor=descriptor;descriptor->retain();cached=true;break;}
+                    for(size_t i=0;i<MaxViews;++i) {
+                        if(!views_[i].descriptor) {
+                            views_[i].token=type;views_[i].handle=curHandle;views_[i].descriptor=descriptor;
+                            descriptor->retain();cached=true;break;
+                        }
+                    }
                     if(!cached) {
                         /* Never hand out a view that cannot be torn down again. */
                         descriptor->release();
@@ -598,20 +622,37 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         native_adreno_export_stats[2]=piece.generation;native_adreno_export_stats[3]=piece.total;
         return kIOReturnSuccess;
     }
-    if(method==NativeAdrenoMethodBoCpuUnmap && input && input_size==sizeof(NativeAdrenoAbiBoCpuUnmap)) {
-        /* The view is shared by every CPU mapping of the BO, and dropViews removes all of them. A BO mapped twice (the view cache served 207
-         * second requests in int-177) lost both mappings at the first unmap, and the other holder's next store hit an unmapped page: the
-         * render server's crash in the command stream writes of vkCmdCopyBuffer. Only the last lease takes the view down; the earlier
-         * ones leave their mapping until it, or the client unmaps it itself (IOConnectUnmapMemory64 works on the cached view). */
-        const uint32_t token=static_cast<const NativeAdrenoAbiBoCpuUnmap *>(input)->token;
-        IOLockLock(g.lock);
-        const uint32_t leases=live_?core_->mappingLeases(token):0;
-        IOLockUnlock(g.lock);
-        if(leases>1)native_adreno_view_kept=native_adreno_view_kept+1;
-        else {
-            const IOReturn status=dropViews(token);
-            if(status)return status;
+    if(method==NativeAdrenoMethodBoCpuUnmap) {
+        if(!input || input_size!=sizeof(NativeAdrenoAbiBoCpuUnmap) || output_size!=0) {
+            return kIOReturnBadArgument;
         }
+        if(!pong_adreno_native_healthy()) {
+            return kIOReturnNotReady;
+        }
+        NativeAdrenoAbiBoCpuUnmap request{};
+        memcpy(&request,input,sizeof(request));
+        native_adreno_metal_diag.inflight=method+1;
+        native_adreno_metal_diag.inflight_since_calls=native_adreno_metal_diag.calls;
+        bool needs_view_drop=false;
+        IOLockLock(g.lock);
+        IOReturn status=(live_ && !closing_)?core_->beginCpuUnmap(&request,&needs_view_drop):kIOReturnNotReady;
+        IOLockUnlock(g.lock);
+        if(!status) {
+            if(!needs_view_drop) {
+                native_adreno_view_kept=native_adreno_view_kept+1;
+            } else {
+                const IOReturn drop_status=dropViews(request.token);
+                IOLockLock(g.lock);
+                const IOReturn fin_status=live_?core_->finishCpuUnmap(&request,drop_status==kIOReturnSuccess):kIOReturnNotReady;
+                IOLockUnlock(g.lock);
+                status=drop_status?drop_status:fin_status;
+            }
+        }
+        native_adreno_metal_diag.inflight=0;
+        native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
+        native_adreno_metal_diag.last_selector=method;
+        native_adreno_metal_diag.last_status=uint32_t(status);
+        return status;
     }
     if(method==NativeAdrenoMethodBoImport) {
         /* The pages belong to the task making this call (an external method runs in the caller's context). */
@@ -794,7 +835,11 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     }
     if(type==NativeAdrenoHandoffOpenType) {
         const IOReturn handoff=pong_scanout_connect(owningTask);
-        if(handoff) {connection->detach(provider);connection->release();return handoff;}
+        if(handoff) {
+            if(attach_state==1 && provider) { connection->stop(provider); connection->detach(provider); }
+            connection->release();
+            return handoff;
+        }
         connection->setHandoffOnly(owningTask);
         *handler=connection;
         return kIOReturnSuccess;
@@ -802,6 +847,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     /* Only the Adreno plugin's open (type NativeAdrenoPluginOpenType) is served. The original IOGPU library opens the accelerator with type 1
      * (and an API value in the upper bits) for an IOGPUDeviceUserClient, which this driver is not; refuse it cleanly. */
     if(type!=NativeAdrenoPluginOpenType) {
+        if(attach_state==1 && provider) { connection->stop(provider); connection->detach(provider); }
         connection->release();
         native_adreno_metal_diag.foreign_opens=native_adreno_metal_diag.foreign_opens+1;
         native_adreno_metal_diag.foreign_type=type;
@@ -831,6 +877,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     if(capped)refusal=kIOReturnBusy;
     else if(!connection->mount(kernel))refusal=kIOReturnBusy;   /* every slot taken */
     if(refusal) {
+        if(attach_state==1 && provider) { connection->stop(provider); connection->detach(provider); }
         connection->release();
         native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;
         IOLockLock(g.lock);

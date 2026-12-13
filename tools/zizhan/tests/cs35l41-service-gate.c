@@ -111,5 +111,17 @@ int main(void){
   assert(zizhan_audio_dry_lock_allows_hw_output(1,(b&1u)?1:0,(b&2u)?1:0)==0);
   assert(zizhan_audio_dry_lock_allows_hw_output(0,0,(b&1u)?1:0)==0);
  }
+ /* Phase 59 P1-2 regression: delayed stop from session N completing after session N+1 starts
+  * must never kill session N+1 (generation-tagged stop). */
+ memset(&h,0,sizeof h);assert(zizhan_handoff_register(&h));
+ assert(zizhan_handoff_request_start(&h)&&zizhan_handoff_take(&h));
+ assert(zizhan_handoff_reset(&h)&&h.sessions==1u);
+ /* Simulate delayed store of session-1 stop generation (1) arriving after session-2 StartIO. */
+ assert(zizhan_handoff_request_start(&h)&&zizhan_handoff_take(&h));
+ __atomic_store_n(&h.stop,1u,__ATOMIC_RELEASE);
+ assert(!zizhan_handoff_stopping(&h));
+ zizhan_handoff_request_stop(&h);
+ assert(zizhan_handoff_stopping(&h)&&h.stop==2u);
+ assert(zizhan_handoff_reset(&h)&&h.sessions==2u&&!zizhan_handoff_stopping(&h));
  puts("cs35l41-service-gate: PASS");return 0;
 }

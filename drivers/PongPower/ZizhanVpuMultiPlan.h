@@ -3007,7 +3007,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_multi_close(ZizhanVpuMultiSession *ms,
     } else {
         close_rc = ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
     }
-    st->session_opened = 0;
+    if (close_rc == ZIZHAN_VPU_STATUS_OK) {
+        st->session_opened = 0;
+    }
     return close_rc;
 }
 

@@ -148,40 +148,52 @@ OSDefineMetaClassAndStructors(ZizhanAudio,IOService)
 class ZizhanAudioUserClient : public IOUserClient {
  OSDeclareDefaultStructors(ZizhanAudioUserClient)
  task_t owner=nullptr;
+ uint32_t startedOutput=0;
 public:
  bool initWithTask(task_t task,void *security,UInt32 type,OSDictionary *properties) override {
-  if(!IOUserClient::initWithTask(task,security,type,properties))return false;
-  owner=task;return true;
+  if(!IOUserClient::initWithTask(task,security,type,properties)){return false;}
+  owner=task;startedOutput=0;return true;
  }
  bool start(IOService *provider) override {
-  if(!OSDynamicCast(ZizhanAudio,provider)||!IOUserClient::start(provider))return false;
+  if(!OSDynamicCast(ZizhanAudio,provider)||!IOUserClient::start(provider)){return false;}
   native_zizhan_audio_service[1]=native_zizhan_audio_service[1]+1;return true;
  }
  IOReturn clientClose() override {
-  // The plug-in's process went away or closed: nothing may keep playing from its ring.
-  zizhan_handoff_request_stop(&gHandoff);
+  // Only the client that started output tears down the active session on close/exit,
+  // so a secondary client (e.g. mediaserverd) disconnecting never kills audiomxd playback.
+  if(__atomic_exchange_n(&startedOutput,0u,__ATOMIC_ACQ_REL)!=0u){
+   zizhan_handoff_request_stop(&gHandoff);
+  }
   native_zizhan_audio_service[2]=native_zizhan_audio_service[2]+1;terminate();return kIOReturnSuccess;
  }
  IOReturn clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) override {
   IOBufferMemoryDescriptor *m=!zizhan_service_memory_type_ex(type,gCaptureEnabled)?nullptr:
    type==ZizhanAudioMemoryControl?gControl:type==ZizhanAudioMemoryOutput?gRing:gCaptureRing;
-  if(!m||!options||!memory)return kIOReturnBadArgument;
+  if(!m||!options||!memory){return kIOReturnBadArgument;}
   m->retain();*options=0;*memory=m;   // the caller consumes the reference
   native_zizhan_audio_service[5]=native_zizhan_audio_service[5]+1;return kIOReturnSuccess;
  }
  IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *args,IOExternalMethodDispatch *,OSObject *,void *) override {
-  if(!args)return kIOReturnBadArgument;
+  if(!args){return kIOReturnBadArgument;}
   // The HAL bundle adapts CoreAudio's 24 MHz host clock constant to the 19.2 MHz counter (same as Pong).
   if(selector==ZizhanAudioSetHostClock){
-   if(args->scalarInputCount!=1||args->structureInputSize||args->scalarOutputCount||args->structureOutputSize)return kIOReturnBadArgument;
+   if(args->scalarInputCount!=1||args->structureInputSize||args->scalarOutputCount||args->structureOutputSize){return kIOReturnBadArgument;}
    return setHostClock(owner,args->scalarInput[0]);
   }
   native_zizhan_audio_service[3]=native_zizhan_audio_service[3]+1;
   const int owner=__atomic_load_n(&gHandoff.owner,__ATOMIC_ACQUIRE)?1:0;
   switch(zizhan_service_request(selector,args->scalarInputCount,args->structureInputSize,args->scalarOutputCount,args->structureOutputSize,owner)){
   case ZizhanRequestOk:
-   if(selector==ZizhanAudioStopOutput){zizhan_handoff_request_stop(&gHandoff);return kIOReturnSuccess;}
-   if(zizhan_handoff_request_start(&gHandoff)){IOLog("ZIZHAN_AUDIO_SERVICE: start accepted owner=prm40\n");return kIOReturnSuccess;}
+   if(selector==ZizhanAudioStopOutput){
+    if(__atomic_exchange_n(&startedOutput,0u,__ATOMIC_ACQ_REL)!=0u){
+     zizhan_handoff_request_stop(&gHandoff);
+    }
+    return kIOReturnSuccess;
+   }
+   if(zizhan_handoff_request_start(&gHandoff)){
+    __atomic_store_n(&startedOutput,1u,__ATOMIC_RELEASE);
+    IOLog("ZIZHAN_AUDIO_SERVICE: start accepted owner=prm40\n");return kIOReturnSuccess;
+   }
    [[fallthrough]];
   case ZizhanRequestNotReady:
    native_zizhan_audio_service[4]=native_zizhan_audio_service[4]+1;

@@ -99,9 +99,10 @@ static inline int zizhan_bt_virt_open_with(
 
     if (strcmp(suffix, "-in") == 0) {
         /* Prefer O_RDWR so a later "-out" EBUSY fallback can dup() a readable description.
-         * Fall back to O_WRONLY only when a synthetic unidirectional FIFO rejects O_RDWR. */
+         * Fall back to O_WRONLY only when a synthetic unidirectional FIFO rejects O_RDWR
+         * (never retry when the device node itself is missing with ENOENT). */
         fd = tty_open_fn(O_RDWR | O_NOCTTY | nonblock, ctx);
-        if (fd < 0) {
+        if (fd < 0 && errno != ENOENT) {
             fd = tty_open_fn(O_WRONLY | O_NOCTTY | nonblock, ctx);
         }
         st->write_fd = fd;
@@ -111,7 +112,7 @@ static inline int zizhan_bt_virt_open_with(
 
     if (strcmp(suffix, "-out") == 0) {
         fd = tty_open_fn(O_RDWR | O_NOCTTY | nonblock, ctx);
-        if (fd < 0) {
+        if (fd < 0 && errno != ENOENT) {
             fd = tty_open_fn(O_RDONLY | O_NOCTTY | nonblock, ctx);
         }
         if (fd < 0 && st->write_fd >= 0) {

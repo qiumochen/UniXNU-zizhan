@@ -1,5 +1,26 @@
 # 待人工验证清单
 
+## 2026-12-14 白天人工衔接极简清单（3 步 · 约 6 分钟人工参与）
+
+> 当前基线：`origin/main` 已晋升 `77d37e4`（PR #17 CI 全绿），Phase 59（PR #18 候选）双核 **`v49`**（GPU `2165cde4` / CI `12430481`）、三套 100% 静音镜像 **`out/phase59-v49-{o2,cam,default}-silent`** 与离线 `libpong-ui18.dylib`（`1555f554`）/ `ZizhanAudio.driver`（`791ad167`）/ `bt.dylib`（`a878752c`）均已 `HOST_VERIFIED` 就绪（未实机开关继续默认关：`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）。
+
+1. **第 1 步（1 分钟，人工物理重插前面板 USB-C → 解封三波无人自动验收）**：
+   - 物理拔插 Mac Studio **前面板 USB-C** 线缆，确认手机处于 Android 且有线 ADB `b0f5da20` 在线后执行：
+     ```bash
+     bash tools/zizhan/mac/usbkick.sh remember
+     python3 tools/zizhan/mac/post-replug-orchestrator.py --run --confirm-replugged --clean-reboot-after-abl
+     ```
+   - 编排器将严格按 41 分钟冷静窗与 `NO_FASTBOOT` 零重试红线，全自动 100% 静音顺次完成：
+     - **Wave 1（`phase59-v49-o2-silent`）**：验证 Carbon R7 + Phase 58/59 外屏 O-2 `dispext0`（内屏 `disp0` 恢复 `zc_flipped_tag>0`、零 `backboardd` kill、折叠态深睡唤醒）。
+     - **Wave 2（`fix-phase59-audit-v81-64g` + `phase59-v49-cam-silent`）**：刷新用户态（`OBS-11` `buf2` `2.96×` Metal + EXIF/`tkhd` + 音频/蓝牙修复）并验真 `IMX766` `RAW10_XL` `metal_us_median < 20 ms`。
+     - **Wave 3（`phase59-v49-default-silent`）**：`DU-794..797` 默认配置日常组合回归收尾。
+2. **第 2 步（3 分钟，白天在场签收 `PARK-02 / OBS-11` 相机亮场实拍）**：
+   - 白天室内自然光下打开桌面原版 `Camera.app`，切 `0.6x / 1x / 前置` 拍照并录一段短视频，在 `Photos.app` 中核验文字清晰度、白平衡自然度与横竖屏 EXIF/自拍镜像方向是否符合主力机预期。
+3. **第 3 步（2 分钟，拍板 `M4` 离电脑双系统引导菜单落盘决策）**：
+   - 审阅 [M4 交付就绪报告](2026-12-12-dualboot-m4-ready.md)（纯内存预演已实证 0 ms 直通原厂 Android `21.54 s`），决定是否现场授权 `recovery_b` + `ZizhanMenu.efi` 落盘与回退演练（未明确授权前严格保持零分区写入）。
+
+---
+
 ## 2026-12-12 23:15–23:22 CST 人工在场验收结论与新 P0 缺陷建档
 
 - **23:15–23:22 CST 人工签收 PASS**：
@@ -11,7 +32,7 @@
 - **23:15–23:22 CST 人工活捉新 P0 缺陷（已作为 Phase 52 最高优先级攻坚目标）**：
   - [x] **`OBS-13`（P0 · 已实机真判据闭环 `DONE`）**：**Safari 播放 B 站视频画面静止 + 无声音**——已将 `mediaplaybackd` 纳入 `/pong/init` `PONG_UI_EXTRA_PROCESSES` 并刷入 `fix-phase52-v74-64g`；实机 Safari 直开真实 B 站官方 MV（`bilibili.com`）+ 本地 720p H.264 High（`has_b_frames=2`, 44.1 kHz AAC）全通：**视频连续帧像素剧烈变化（`mv1->mv2 PSNR y=13.56 dB / avg=15.21 dB`，本地 240/240 帧 0 丢帧）+ 音频立体声 PCM 真实非零（`ZIZHAN_AUDIO_DAEMON session=4 PASS has_out=1 nonzero=2653346 max_lr=2786/2833 starved=0`，`audiomxd StartIO -> StopIO write_mix=22279`）**。
   - [x] **`OBS-14`（P0 · 已实机冷启真判据闭环 `DONE`）**：**原生 Bilibili App 播放视频黑屏 + 比例失调强制横屏**——`fix-phase53-v77-64g` 固化 `BFCApplicationDelegate application:supportedInterfaceOrientationsForWindow:` 方向钩子（`delSuppOri orig=0x1a -> ret=0x2` 命中 8 次）+ `AVSampleBufferDisplayLayer` 渲染后，`v41` 冷启实机 `0` 崩溃：`03-bili-play-t1.png` 首页与 `06-bili-play-t4.png` 视频播放页（《小时候是个破坏王》）100% 正立全屏铺满 `1080×958` 彩色高清播放，0 黑边、0 旋转、0 `bili_gl_renderer` 错误、`PSNR=6.10/11.54 dB`、`ZIZHAN_BILI_AUDIO setActive=1 ok=1` + `ZIZHAN_AUDIO_DAEMON` 立体声非零 PCM。
-  - [ ] **`OBS-11`（P0 · 进行中）**：**原版相机取景模糊看不清字**（用户态 1.25× 温和缩放 + 锐化已入盘；`v39–v41` 实机已彻底打通 `IFE0_TPG 2048×64 ok=1 bd=0x4000` 并实证 `IMX766` `698.4/720.0 Msps` 零溢出写入 `801/825` 行 `2.05/2.11 MB`，`v42` 已补齐 `LLP/FLL 30 fps` 与 `0x0303=4` 匹配传感器 `IVT/IOP` 待实机 `BUF_DONE=1` 破关，默认 `zizhan_cam_ife0=0` 零回归）。
+  - [ ] **`OBS-11`（P0 · 进行中）**：**原版相机取景模糊看不清字**（`DU-14` `IMX766` `RAW10_XL` 已在 Wave 2 实机跑通 `isp_us=9.35 ms`、`547/547` 帧零回退 + `DW9800V` AF；Phase 55–58 用户态 `buf2` `2.96×` Metal 提速、连续 `sharp_k`/时间平滑与 EXIF 1..8/`tkhd` 方向镜像均已 `HOST_VERIFIED`，待上方第 1 步重插 Wave 2 实机验真 `<20 ms` 及第 2 步白天亮场主观签收 `PARK-02`，默认 `zizhan_cam_ife0=0` 零回归）。
   - [x] **`OBS-12`（P0 · 已实机冷启闭环 `DONE`）**：**原版相机拍照后打不开相册**——`fix-phase52-v74-64g` 冷启实测 `Camera.app` 快门后点击左下角缩略图（`thumb_tap_diff=25.191`）顺滑拉起原生 `Photos.app`（`照片 · 21个项目` + `◀ 相机` 返回面包屑，0 崩溃）。
   - [ ] **`OBS-09` / 方向二（外屏 `1080×2520` 原生化 O-3，`zizhan_outer_native=3`）— 人工实测 `FAIL`（不可用，默认 `zizhan_outer_native=0` 零受影响）**：现场活捉 `O3-FAIL-01..04`，已撤回原乐观结论、PR #6 转 Draft，后续按优先级评估 O-2（`DU-812` 第二原生 `IOMobileFramebuffer` 副屏，3 假设/90 分钟上限），详见 [方向二复盘与 O-2 对比报告](2026-12-12-native-outer-display-verdict.md)。
 - **当前最新离线无定时在场镜像（显式 `pong_autoreset=0`，`preflight-cycle rc=2` 强制拒绝无人引导，仅限本人在场手动使用）**：

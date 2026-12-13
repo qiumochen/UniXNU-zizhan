@@ -424,6 +424,67 @@ int main(void) {
     assert(rxp3.state == 0u);
   }
 
+  /* 10. Phase 59 BT-3 regression: oversized ACL (> sizeof(h4.pkt)) and BT 5.2 ISO (0x05)
+   *     carrying embedded 0x01 vendor-opcode bytes MUST pass through intact without
+   *     desync or forged Command Complete events. */
+  {
+    MockBridge mb4;
+    memset(&mb4, 0, sizeof(mb4));
+    ZizhanBtH4Tx h4_big;
+    memset(&h4_big, 0, sizeof(h4_big));
+    const ZizhanBtH4Ops ops4 = {&mb4, mock_uart_tx, mock_host_rx, mock_log_cmd};
+
+    uint8_t big_acl[5u + 1400u];
+    big_acl[0] = 0x02u;
+    big_acl[1] = 0x40u;
+    big_acl[2] = 0x20u;
+    big_acl[3] = (uint8_t)(1400u & 0xffu);
+    big_acl[4] = (uint8_t)(1400u >> 8);
+    for (unsigned j = 0u; j < 1400u; ++j) {
+      big_acl[5u + j] = (uint8_t)((j * 7u) & 0xffu);
+    }
+    /* Embed a fake vendor HCI cmd (OGF 0x3f) inside the ACL payload */
+    big_acl[5u + 20u] = 0x01u;
+    big_acl[5u + 21u] = 0x01u;
+    big_acl[5u + 22u] = 0xfcu;
+    big_acl[5u + 23u] = 0x02u;
+    big_acl[5u + 24u] = 0xdeu;
+    big_acl[5u + 25u] = 0xadu;
+
+    uint8_t iso_pkt[5u + 24u];
+    iso_pkt[0] = 0x05u;
+    iso_pkt[1] = 0x01u;
+    iso_pkt[2] = 0x20u;
+    iso_pkt[3] = 24u;
+    iso_pkt[4] = 0x00u;
+    memset(iso_pkt + 5u, 0x33u, 24u);
+    iso_pkt[5u + 4u] = 0x01u;
+    iso_pkt[5u + 5u] = 0x4au;
+    iso_pkt[5u + 6u] = 0x20u;
+    iso_pkt[5u + 7u] = 0x00u;
+
+    /* Follow immediately with a real HCI vendor cmd that MUST still be shimmed cleanly. */
+    const uint8_t real_vsc[] = {0x01u, 0x01u, 0xfcu, 0x01u, 0x42u};
+
+    /* Feed in small odd chunks to stress passthrough_rem boundary */
+    for (unsigned off = 0u; off < sizeof(big_acl); off += 37u) {
+      unsigned take = (off + 37u <= sizeof(big_acl)) ? 37u : (unsigned)(sizeof(big_acl) - off);
+      zizhan_bt_h4_feed(&h4_big, &ops4, big_acl + off, take);
+    }
+    assert(h4_big.passthrough_rem == 0u && h4_big.have == 0u);
+    assert(h4_big.shimmed == 0u && mb4.host_len == 0u);
+    assert(mb4.uart_len == sizeof(big_acl));
+    assert(memcmp(mb4.uart_out, big_acl, sizeof(big_acl)) == 0);
+
+    zizhan_bt_h4_feed(&h4_big, &ops4, iso_pkt, sizeof(iso_pkt));
+    assert(h4_big.have == 0u && h4_big.shimmed == 0u && mb4.host_len == 0u);
+    assert(mb4.uart_len == sizeof(big_acl) + sizeof(iso_pkt));
+    assert(memcmp(mb4.uart_out + sizeof(big_acl), iso_pkt, sizeof(iso_pkt)) == 0);
+
+    zizhan_bt_h4_feed(&h4_big, &ops4, real_vsc, sizeof(real_vsc));
+    assert(h4_big.shimmed == 1u && mb4.host_len == 38u);
+  }
+
   printf("PASS bt-hci-shim\n");
   return 0;
 }

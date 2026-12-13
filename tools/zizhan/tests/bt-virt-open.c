@@ -132,10 +132,34 @@ static void test_wronly_pipe_never_duped_as_rx(void)
     close(pfd[1]);
 }
 
+static int mock_tty_enoent(int open_flags, void *raw_ctx)
+{
+    (void)open_flags;
+    int *calls = (int *)raw_ctx;
+    *calls += 1;
+    errno = ENOENT;
+    return -1;
+}
+
+static void test_enoent_does_not_retry_twice(void)
+{
+    ZizhanBtVirtState st;
+    zizhan_bt_virt_state_init(&st);
+    int calls = 0;
+    errno = 0;
+    assert(zizhan_bt_virt_open_with(&st, "/dev/bt-virt", "/dev/bt-virt-in", O_WRONLY, mock_tty_enoent, &calls) == -1);
+    assert(calls == 1 && errno == ENOENT);
+    calls = 0;
+    errno = 0;
+    assert(zizhan_bt_virt_open_with(&st, "/dev/bt-virt", "/dev/bt-virt-out", O_RDONLY, mock_tty_enoent, &calls) == -1);
+    assert(calls == 1 && errno == ENOENT);
+}
+
 int main(void)
 {
     test_ebusy_fallback_bidirectional_rw();
     test_wronly_pipe_never_duped_as_rx();
-    puts("PASS bt-virt-open: O_RDWR EBUSY fallback bidirectional read/write, O_WRONLY guard, and close cleanup");
+    test_enoent_does_not_retry_twice();
+    puts("PASS bt-virt-open: O_RDWR EBUSY fallback bidirectional read/write, O_WRONLY guard, ENOENT single-try, and close cleanup");
     return 0;
 }

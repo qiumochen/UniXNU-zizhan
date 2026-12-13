@@ -165,6 +165,7 @@ struct VtKernelSession {
     uint32_t stoppingFlag = 0u;
 
     bool stopping = false;
+    bool tearingDown = false;
     bool workerRunning = false;
     bool workerExited = false;
     bool preemptItemQueued = false;
@@ -971,8 +972,10 @@ public:
                     s->pixelFormat = sbuf.fdsc.pixel_format;
                     s->hasSavedFormat = true;
                     if (!s->needReopenAfterSleep && s->vpuSessionId != 0u) {
-                        if (fdscResChanged &&
-                            zizhan_vpu_kern_is_output_started(s, s->vpuSessionId) != 0) {
+                        const bool hadStartedOutput =
+                            fdscResChanged &&
+                            (zizhan_vpu_kern_is_output_started(s, s->vpuSessionId) != 0);
+                        if (hadStartedOutput) {
                             drainPendingFrameMetaOnWorker(s, ZIZHAN_VTPV_ERR_OK);
                         }
                         const int urc = zizhan_vpu_kern_update_nal_params(
@@ -987,6 +990,14 @@ public:
                             return;
                         }
                         if (urc != ZIZHAN_VPU_STATUS_OK) {
+                            if (hadStartedOutput || urc == ZIZHAN_VPU_STATUS_ERR_QUARANTINED) {
+                                returnAllHeldSurfacesToGuest(s);
+                                s->vpuSessionId = 0u;
+                                s->started = false;
+                                if (urc == ZIZHAN_VPU_STATUS_ERR_QUARANTINED) {
+                                    s->invalidated = true;
+                                }
+                            }
                             vtErr = vpuStatusToVtErr(urc);
                             errStep = 2u;
                             errVrc = urc;
@@ -1400,6 +1411,13 @@ public:
         zizhan_vpu_kern_wake_waiters();
         thread_wakeup(reinterpret_cast<event_t>(&s->pendingHostDone));
         thread_wakeup(reinterpret_cast<event_t>(&s->workHead));
+        while (s->tearingDown) {
+            assert_wait(reinterpret_cast<event_t>(&s->tearingDown), THREAD_UNINT);
+            IOLockUnlock(s->lock);
+            thread_block(THREAD_CONTINUE_NULL);
+            IOLockLock(s->lock);
+        }
+        s->tearingDown = true;
         while (s->workerRunning && !s->workerExited) {
             assert_wait(reinterpret_cast<event_t>(&s->workerExited), THREAD_UNINT);
             IOLockUnlock(s->lock);
@@ -1413,11 +1431,14 @@ public:
         s->preemptItemQueued = false;
         s->workerRunning = false;
         s->workerExited = false;
+        thread_t workerToRelease = s->workerThread;
+        s->workerThread = THREAD_NULL;
+        const uint32_t vpuSidToClose = s->vpuSessionId;
+        s->vpuSessionId = 0u;
         IOLockUnlock(s->lock);
 
-        if (s->workerThread != THREAD_NULL) {
-            thread_deallocate(s->workerThread);
-            s->workerThread = THREAD_NULL;
+        if (workerToRelease != THREAD_NULL) {
+            thread_deallocate(workerToRelease);
         }
 
         /* Drain any queued sync requests cleanly so waiting guest threads never hang */
@@ -1435,12 +1456,11 @@ public:
             rem = next;
         }
 
-        if (s->vpuSessionId != 0u) {
+        if (vpuSidToClose != 0u) {
             IOLog("ZIZHAN_VPU_VT: close sess=%u dfrm=%u emitted=%u drop=%u bounce=%u %ux%u\n",
-                  s->vpuSessionId, s->dfrmCount, s->emittedFrames, s->droppedFrames,
+                  vpuSidToClose, s->dfrmCount, s->emittedFrames, s->droppedFrames,
                   s->bounceMode ? 1u : 0u, s->width, s->height);
-            zizhan_vpu_kern_close_session(s, s->vpuSessionId);
-            s->vpuSessionId = 0u;
+            zizhan_vpu_kern_close_session(s, vpuSidToClose);
         }
         if (notifyGuestDfub) {
             returnAllHeldSurfacesToGuest(s);
@@ -1451,6 +1471,11 @@ public:
         s->started = false;
         s->needReopenAfterSleep = false;
         __atomic_store_n(&s->sleepPreempted, 0u, __ATOMIC_RELEASE);
+
+        IOLockLock(s->lock);
+        s->tearingDown = false;
+        thread_wakeup(reinterpret_cast<event_t>(&s->tearingDown));
+        IOLockUnlock(s->lock);
     }
 
     void releaseSessionRef(VtKernelSession *s) {

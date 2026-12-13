@@ -1508,6 +1508,7 @@ static void powerOffHardwareLocked(bool forSystemSleep, bool isAutosuspend) {
     }
 
     bool quarantineHw = isSmmuQuarantined();
+    const bool wasPasRunning = hw->pasRunning;
 
     /* 10b. PAS_SHUTDOWN(9) FIRST while controller clocks & NOCs are active */
     if (hw->pasInitialized) {
@@ -1537,7 +1538,7 @@ static void powerOffHardwareLocked(bool forSystemSleep, bool isAutosuspend) {
         ZizhanVpuMmioOps gccIo = {&hw->gccWin, mmioReadCb, mmioWriteCb, mmioDelayCb};
         ZizhanVpuMmioOps vccIo = {&hw->videoccWin, mmioReadCb, mmioWriteCb, mmioDelayCb};
         ZizhanVpuMmioOps vidcIo = {&hw->vidcWin, mmioReadCb, mmioWriteCb, mmioDelayCb};
-        const bool needQuiesce = hw->hwBooted || hw->pasRunning;
+        const bool needQuiesce = hw->hwBooted || wasPasRunning;
         if (needQuiesce) {
             (void)zizhan_vpu_vidc_core_power_off_phase1(&vidcIo, ZIZHAN_VPU_VPP_PIPES, kMmioPollLimit);
         }
@@ -1987,7 +1988,8 @@ static void fillMultiIoLocked(VpuHwRuntime *hw, ZizhanVpuMultiIo *io, bool forSl
     io->frame_poll_limit = kFramePollLimit;
 }
 
-static void closeSlotLocked(uint32_t idx, bool armIdleTimer) {
+static void closeSlotLocked(uint32_t idx, bool armIdleTimer,
+                            int priorCloseRc = ZIZHAN_VPU_STATUS_OK) {
     if (idx >= ZIZHAN_VPU_MAX_HW_SESSIONS) {
         return;
     }
@@ -1996,8 +1998,8 @@ static void closeSlotLocked(uint32_t idx, bool armIdleTimer) {
         return;
     }
 
-    int closeRc = ZIZHAN_VPU_STATUS_OK;
-    if (gHw && gHw->hfiInitialized) {
+    int closeRc = priorCloseRc;
+    if (closeRc == ZIZHAN_VPU_STATUS_OK && gHw && gHw->hfiInitialized) {
         ZizhanVpuMultiIo io{};
         fillMultiIoLocked(gHw, &io, false);
         int usePreemptCb = 0;
@@ -3168,7 +3170,7 @@ extern "C" int zizhan_vpu_kern_update_nal_params(void *owner_tag,
             otherActive ? 1 : 0);
         if (faultAct != ZIZHAN_VPU_CLOSE_FAULT_NONE) {
             IOFreeData(reinitCfg, sizeof(ZizhanVpuConfigArgs));
-            closeSlotLocked(slotIdx, true);
+            closeSlotLocked(slotIdx, true, (closeRc < 0) ? closeRc : ZIZHAN_VPU_STATUS_ERR_HFI_SESSION);
             IOLockUnlock(gVpuLock);
             return (closeRc < 0) ? closeRc : ZIZHAN_VPU_STATUS_ERR_HFI_SESSION;
         }

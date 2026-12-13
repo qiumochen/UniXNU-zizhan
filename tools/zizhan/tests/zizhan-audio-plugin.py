@@ -200,6 +200,30 @@ int main(void)
     uint64_t t_bad = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 960ull, 480u, ctrl.out_anchor_host + 1000ull, -1.0);
     assert(t_bad >= 960ull);
 
+    /* 7. Phase 59 P1-4 regression: preempted reader carrying stale seq=2 MUST NOT roll back
+     *    clock_out_seq=4 or push origin_host into the future. */
+    {
+        ZizhanAudioHalSyncState mono;
+        memset(&mono, 0, sizeof(mono));
+        ctrl.out_seq = 4u;
+        ctrl.out_anchor_host = 5000000000ull;
+        zizhan_audio_publish_written(&ctrl, 0ull);
+        zizhan_audio_hal_sync_start(&ctrl, &mono, 5000000000ull + 480ull * 400ull, tpf);
+        assert(mono.clock_out_seq == 4u && mono.zero_origin == 480ull);
+        const uint64_t seed_before = mono.zero_seed;
+        /* Stale seq=2 from 200 seconds earlier tries to rebase -> must be rejected */
+        int rebased = zizhan_audio_hal_try_rebase_clock_newer(
+            &mono, 2u, 1000000ull, 0ull, 5000000000ull + 480ull * 400ull, tpf);
+        assert(rebased == 0);
+        assert(mono.clock_out_seq == 4u);
+        assert(mono.zero_origin == 480ull);
+        assert(mono.zero_seed == seed_before);
+        uint64_t gs = 0ull, gh = 0ull, gseed = 0ull;
+        uint64_t now_ts = 5000000000ull + 960ull * 400ull;
+        zizhan_audio_hal_get_zero_timestamp(&ctrl, &mono, now_ts, tpf, &gs, &gh, &gseed);
+        assert(gh <= now_ts);
+    }
+
     puts("PASS zizhan-audio-wake-sync: split clock/IO out_seq, GetZeroTimeStamp-first safety, multi-session re-entry, and atomic zero_origin/seed");
     return 0;
 }

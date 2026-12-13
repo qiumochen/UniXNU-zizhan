@@ -158,15 +158,48 @@ static unsigned rx_bytes(Window &se, uint8_t *out, unsigned cap, unsigned wait_m
   } while (now_us() < end && n < cap);
   return n;
 }
+/* Linux qcom_geni_serial_stop_tx_fifo(): cancel primary sequencer on timeout/backpressure,
+ * wait for M_CMD_CANCEL_EN, and fall back to M_CMD_ABORT if M_GENI_CMD_ACTIVE persists. */
+static void stop_tx_fifo(Window &se) {
+  if (!(se.read(0x40) & ZIZHAN_GENI_STATUS_M_ACTIVE)) {
+    se.write(0x618, 0xffffffffu);
+    return;
+  }
+  se.write(0x604, ZIZHAN_GENI_M_CMD_CANCEL);
+  const uint64_t end = now_us() + 50000;
+  while (now_us() < end && !(se.read(0x610) & ZIZHAN_GENI_M_IRQ_CMD_CANCEL)) {
+    IODelay(50);
+  }
+  se.write(0x618, 0xffffffffu);
+  if (se.read(0x40) & ZIZHAN_GENI_STATUS_M_ACTIVE) {
+    se.write(0x604, ZIZHAN_GENI_M_CMD_ABORT);
+    const uint64_t aend = now_us() + 50000;
+    while (now_us() < aend && !(se.read(0x610) & ZIZHAN_GENI_M_IRQ_CMD_ABORT)) {
+      IODelay(50);
+    }
+    se.write(0x618, 0xffffffffu);
+  }
+}
 static bool tx_bytes(Window &se, const uint8_t *data, unsigned len) {
+  if (se.read(0x40) & ZIZHAN_GENI_STATUS_M_ACTIVE) {
+    stop_tx_fifo(se);
+  }
   se.write(0x618, 0xffffffff);                    // M_IRQ_CLEAR
   se.write(0x270, len);                           // UART_TX_TRANS_LEN
   se.write(0x600, 1u << 27);                      // M_CMD0 = UART_START_TX
   for (unsigned i = 0; i < len; i += 4) {
     uint32_t w = 0;
-    for (unsigned b = 0; b < 4 && i + b < len; ++b) w |= uint32_t(data[i + b]) << (8 * b);
+    for (unsigned b = 0; b < 4 && i + b < len; ++b) {
+      w |= uint32_t(data[i + b]) << (8 * b);
+    }
     const uint64_t room = now_us() + 100000;
-    while ((se.read(0x800) & 0x0fffffffu) >= 14 && now_us() < room) IODelay(20);   // TX_FIFO_STATUS word count
+    while ((se.read(0x800) & 0x0fffffffu) >= 14 && now_us() < room) {
+      IODelay(20);   // TX_FIFO_STATUS word count
+    }
+    if ((se.read(0x800) & 0x0fffffffu) >= 14) {
+      stop_tx_fifo(se);
+      return false;
+    }
     se.write(0x700, w);                           // TX_FIFOn
   }
   for (unsigned fast = 0; fast < 25; ++fast) {
@@ -178,6 +211,7 @@ static bool tx_bytes(Window &se, const uint8_t *data, unsigned len) {
     if (se.read(0x610) & 1u) { se.write(0x618, 1u); return true; }   // M_CMD_DONE
     IOSleep(1);
   }
+  stop_tx_fifo(se);
   return false;
 }
 /* Linux qcom_geni_serial_stop_rx_fifo(): cancel secondary sequencer, wait for S_CMD_CANCEL_EN (BIT(4)),
@@ -301,12 +335,18 @@ static void nvm_fixup(uint8_t *d, unsigned size, uint32_t baud) {
 static volatile uint8_t tx_was_full;
 static uint8_t tx_ring[ZIZHAN_BT_RING_BYTES];
 static volatile uint32_t tx_head, tx_tail, tx_waiter;
+static volatile uint32_t tx_prod_spin;
 static uint32_t bt_ibs_legacy;
 static int uart_tx_hook(const uint8_t *b, uint32_t n) {
   int should_wake = 0;
+  /* Serialize concurrent TTY and kctl producers around the ring enqueue without sleeping. */
+  while (__atomic_exchange_n(&tx_prod_spin, 1u, __ATOMIC_ACQUIRE) != 0u) {
+    IODelay(1);
+  }
   const int ret = zizhan_bt_tx_ring_enqueue(
       tx_ring, uint32_t(sizeof tx_ring), &tx_head, &tx_tail,
       &tx_was_full, &tx_waiter, b, n, &should_wake);
+  __atomic_store_n(&tx_prod_spin, 0u, __ATOMIC_RELEASE);
   if (should_wake) {
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&tx_head)));
   }

@@ -2743,6 +2743,26 @@ static void test_vpu_service_default_on_and_probe_yield_gate(void) {
     assert(pm.active_sessions == 0u);
     assert(zizhan_vpu_pm_rpmh_votes_wanted(&pm) == 0);
     assert(zizhan_autosleep_due_vpu(1, 0, 0, 0, 0, 0, 0, 15u, 15u) == 1);
+
+    /* 6. Phase 59 P0-2 regression: failed zizhan_vpu_multi_close MUST keep session_opened==1
+     *    so a second close attempt cannot falsely return OK and bypass DMA/SMMU quarantine. */
+    {
+        ZizhanVpuMultiSession ms_fail;
+        memset(&ms_fail, 0, sizeof(ms_fail));
+        ms_fail.hfi.session_opened = 1;
+        ms_fail.hfi.session_closed = 0;
+        ZizhanVpuMultiLayout ly_fail;
+        memset(&ly_fail, 0, sizeof(ly_fail));
+        ZizhanVpuMultiIo io_fail;
+        memset(&io_fail, 0, sizeof(io_fail)); /* uc_va == NULL -> HFI_CMD_CLOSE send fails */
+        const int rc1 = zizhan_vpu_multi_close(&ms_fail, &io_fail, &ly_fail);
+        assert(rc1 < 0);
+        assert(ms_fail.hfi.session_opened == 1);
+        assert(ms_fail.hfi.session_closed == 0);
+        const int rc2 = zizhan_vpu_multi_close(&ms_fail, &io_fail, &ly_fail);
+        assert(rc2 < 0);
+        assert(zizhan_vpu_close_fault_action(rc2, 0, 0, 0) == ZIZHAN_VPU_CLOSE_FAULT_POWER_OFF_NOW);
+    }
 }
 
 int main(void) {

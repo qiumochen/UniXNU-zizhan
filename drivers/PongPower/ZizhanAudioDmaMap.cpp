@@ -109,17 +109,22 @@ namespace {
 // hang still shows any SMMU fault that preceded it. Read-only MMIO; stopped before the map is released.
 void dma_watch(void *,wait_result_t){
  auto &o=owner;const unsigned cb=(o.state.pages+o.state.bank)*4096;uint32_t last_fsr=~0u,last_g=~0u;unsigned polls=0;
- for(unsigned ms=0;ms<120000&&!o.watch_stop;++ms){
+ for(unsigned ms=0;ms<120000&&!__atomic_load_n(&o.watch_stop,__ATOMIC_ACQUIRE);++ms){
   uint32_t fsr=0,g=0,syn=0;uint64_t far=0;(void)read32(&o,cb+0x58,&fsr);(void)read32(&o,0x48,&g);++polls;
   if(fsr!=last_fsr||g!=last_g){(void)read64(&o,cb+0x60,&far);(void)read32(&o,cb+0x68,&syn);
    IOLog("ZIZHAN_AUDIO_DMAWATCH: t_ms=%u fsr=%x far=%llx fsynr0=%x gfsr=%x\n",ms,fsr,far,syn,g);last_fsr=fsr;last_g=g;
-   if(ms&&pong_klog_flush)(void)pong_klog_flush(7);}
+   if(ms&&pong_klog_flush){(void)pong_klog_flush(7);}}
   IOSleep(1);
  }
  IOLog("ZIZHAN_AUDIO_DMAWATCH: end polls=%u fsr=%x gfsr=%x\n",polls,last_fsr,last_g);
  __atomic_store_n(&o.watch_running,0u,__ATOMIC_RELEASE);
 }
-void dma_watch_stop(){auto &o=owner;o.watch_stop=1;for(unsigned i=0;i<200&&__atomic_load_n(&o.watch_running,__ATOMIC_ACQUIRE);++i)IOSleep(2);}
+bool dma_watch_stop(){
+ auto &o=owner;
+ __atomic_store_n(&o.watch_stop,1u,__ATOMIC_RELEASE);
+ for(unsigned i=0;i<1000&&__atomic_load_n(&o.watch_running,__ATOMIC_ACQUIRE);++i){IOSleep(2);}
+ return __atomic_load_n(&o.watch_running,__ATOMIC_ACQUIRE)==0u;
+}
 }
 extern "C" bool zizhan_audio_dma_map_begin(void){
  auto &o=owner;if(o.once++)return false;
@@ -169,14 +174,16 @@ extern "C" bool zizhan_audio_dma_map_begin(void){
  return true;
 }
 extern "C" bool zizhan_audio_dma_map_end(void){
- auto &o=owner;if(!o.active||!o.state.installed)return false;
- dma_watch_stop();
+ auto &o=owner;if(!o.active||!o.state.installed){return false;}
+ const bool watch_stopped=dma_watch_stop();
  if(!o.lock_held){if(!pong_smmu_lease_lock()){return failed("restore-lock");}o.lock_held=1;}
- if(!zizhan_audio_dma_map::restore(o.io,o.config,o.state))return failed("restore");
+ if(!zizhan_audio_dma_map::restore(o.io,o.config,o.state)){return failed("restore");}
  o.active=0;
  IOLog("ZIZHAN_AUDIO_DMAMAP: PASS installed=0 stream_restored=1 context_retired=1 prior_context_restored=0 uncertain=0 slot=%u bank=%u tlb=%u disabled=%u native_idle_readback=1 data=0 audio_output=0\n",
   o.state.slot,o.state.bank,o.state.disabled.tlb_synchronized,o.state.disabled.disabled_verified);
- release_safe();unlock();return true;
+ if(watch_stopped){release_safe();}
+ else {IOLog("ZIZHAN_AUDIO_DMAWATCH: still running on teardown, keeping MMIO map pinned\n");}
+ unlock();return true;
 }
 
 extern "C" uint64_t zizhan_audio_dma_map_address(void){return owner.active&&owner.state.installed?(owner.base|(1ull<<32)):0;}

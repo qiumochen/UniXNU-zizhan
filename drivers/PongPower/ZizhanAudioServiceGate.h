@@ -69,7 +69,7 @@ static inline unsigned zizhan_service_request(unsigned selector,unsigned scalar_
  * worker takes the request, runs, and finishes. A second Start, or a Start
  * with no owner, is refused. Stop is a request the owner honours between
  * periods; Stop with nothing running is a no-op. */
-enum {ZizhanHandoffIdle=0,ZizhanHandoffRequested,ZizhanHandoffRunning,ZizhanHandoffDone,ZizhanHandoffFailed};
+enum {ZizhanHandoffIdle=0,ZizhanHandoffRequested,ZizhanHandoffRunning,ZizhanHandoffDone,ZizhanHandoffFailed,ZizhanHandoffResetting};
 typedef struct {volatile uint32_t phase,owner,stop,starts,refused,sessions;} ZizhanAudioHandoff;
 static inline int zizhan_handoff_register(ZizhanAudioHandoff *h){
  if(!h){return 0;}uint32_t expected=0;
@@ -83,26 +83,40 @@ static inline int zizhan_handoff_request_start(ZizhanAudioHandoff *h){
  __atomic_add_fetch(&h->starts,1u,__ATOMIC_RELAXED);return 1;
 }
 static inline void zizhan_handoff_request_stop(ZizhanAudioHandoff *h){
- if(!h){return;}const uint32_t p=__atomic_load_n(&h->phase,__ATOMIC_ACQUIRE);
- if(p==ZizhanHandoffRequested||p==ZizhanHandoffRunning){__atomic_store_n(&h->stop,1u,__ATOMIC_RELEASE);}
+ if(!h){return;}
+ const uint32_t gen=__atomic_load_n(&h->sessions,__ATOMIC_ACQUIRE)+1u;
+ const uint32_t p=__atomic_load_n(&h->phase,__ATOMIC_ACQUIRE);
+ if(p!=ZizhanHandoffRequested&&p!=ZizhanHandoffRunning){return;}
+ /* Encode stop with the observed session generation (sessions + 1) using a monotonic CAS
+  * so a delayed stop from a completed session can never kill a subsequent StartIO. */
+ uint32_t cur=__atomic_load_n(&h->stop,__ATOMIC_ACQUIRE);
+ while(cur<gen){
+  if(__atomic_compare_exchange_n(&h->stop,&cur,gen,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){break;}
+ }
 }
 static inline int zizhan_handoff_take(ZizhanAudioHandoff *h){
  if(!h){return 0;}uint32_t expected=ZizhanHandoffRequested;
  return __atomic_compare_exchange_n(&h->phase,&expected,(uint32_t)ZizhanHandoffRunning,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
 }
 static inline int zizhan_handoff_stopping(const ZizhanAudioHandoff *h){
- return h&&__atomic_load_n(&h->stop,__ATOMIC_ACQUIRE);
+ if(!h){return 0;}
+ const uint32_t gen=__atomic_load_n(&h->sessions,__ATOMIC_ACQUIRE)+1u;
+ return __atomic_load_n(&h->stop,__ATOMIC_ACQUIRE)==gen?1:0;
 }
 static inline void zizhan_handoff_finish(ZizhanAudioHandoff *h,int ok){
- if(h)__atomic_store_n(&h->phase,ok?(uint32_t)ZizhanHandoffDone:(uint32_t)ZizhanHandoffFailed,__ATOMIC_RELEASE);
+ if(h){__atomic_store_n(&h->phase,ok?(uint32_t)ZizhanHandoffDone:(uint32_t)ZizhanHandoffFailed,__ATOMIC_RELEASE);}
 }
 /* Mode-42 multi-session daemon: return a cleanly drained Running session back to Idle. */
 static inline int zizhan_handoff_reset(ZizhanAudioHandoff *h){
- if(!h||__atomic_load_n(&h->phase,__ATOMIC_ACQUIRE)!=ZizhanHandoffRunning){return 0;}
- __atomic_store_n(&h->stop,0u,__ATOMIC_RELEASE);
+ if(!h){return 0;}
  uint32_t expected=ZizhanHandoffRunning;
- if(!__atomic_compare_exchange_n(&h->phase,&expected,(uint32_t)ZizhanHandoffIdle,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){return 0;}
- __atomic_add_fetch(&h->sessions,1u,__ATOMIC_RELAXED);return 1;
+ if(!__atomic_compare_exchange_n(&h->phase,&expected,(uint32_t)ZizhanHandoffResetting,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){return 0;}
+ const uint32_t old_sessions=__atomic_load_n(&h->sessions,__ATOMIC_ACQUIRE);
+ __atomic_store_n(&h->sessions,old_sessions+1u,__ATOMIC_RELEASE);
+ uint32_t stale_stop=old_sessions+1u;
+ (void)__atomic_compare_exchange_n(&h->stop,&stale_stop,0u,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+ __atomic_store_n(&h->phase,(uint32_t)ZizhanHandoffIdle,__ATOMIC_RELEASE);
+ return 1;
 }
 /* Mode-40 start frame: the first whole period at or after the first stable
  * watermark the owner sees. The HAL writes forward from there, so every frame

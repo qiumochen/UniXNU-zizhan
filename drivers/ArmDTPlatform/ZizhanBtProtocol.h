@@ -22,6 +22,10 @@ extern "C" {
 /* Linux include/linux/soc/qcom/geni-se.h & drivers/tty/serial/qcom_geni_serial.c */
 #define ZIZHAN_GENI_STATUS_M_ACTIVE (1u << 0)
 #define ZIZHAN_GENI_STATUS_S_ACTIVE (1u << 12)
+#define ZIZHAN_GENI_M_CMD_ABORT (1u << 1)
+#define ZIZHAN_GENI_M_CMD_CANCEL (1u << 2)
+#define ZIZHAN_GENI_M_IRQ_CMD_CANCEL (1u << 4)
+#define ZIZHAN_GENI_M_IRQ_CMD_ABORT (1u << 5)
 #define ZIZHAN_GENI_S_CMD_ABORT (1u << 1)
 #define ZIZHAN_GENI_S_CMD_CANCEL (1u << 2)
 #define ZIZHAN_GENI_S_IRQ_CMD_CANCEL (1u << 4)
@@ -265,6 +269,7 @@ typedef struct {
   uint8_t pkt[1100];
   unsigned have;
   unsigned need;
+  unsigned passthrough_rem;
   unsigned logged;
   unsigned shimmed;
   unsigned forwarded;
@@ -325,36 +330,62 @@ static inline void zizhan_bt_h4_complete(ZizhanBtH4Tx *h4, const ZizhanBtH4Ops *
   (void)ops->uart_tx(ops->ctx, h4->pkt, h4->have);
 }
 
+static inline unsigned zizhan_bt_h4_hdr_len(uint8_t t) {
+  return (t == 0x02u || t == 0x05u) ? 5u : 4u;
+}
+
+static inline unsigned zizhan_bt_h4_body_len(const uint8_t *pkt) {
+  const uint8_t t = pkt[0];
+  if (t == 0x02u) {
+    return (unsigned)pkt[3] | ((unsigned)pkt[4] << 8);
+  }
+  if (t == 0x05u) {
+    /* Core 5.2 Vol 4 Part E 5.4.5: ISO Data Packet length is 14-bit (bits 0..13) */
+    return ((unsigned)pkt[3] | ((unsigned)pkt[4] << 8)) & 0x3fffu;
+  }
+  return pkt[3];
+}
+
 static inline void zizhan_bt_h4_feed(ZizhanBtH4Tx *h4, const ZizhanBtH4Ops *ops,
                                      const uint8_t *b, unsigned n) {
-  for (unsigned i = 0u; i < n; ++i) {
+  unsigned i = 0u;
+  while (i < n) {
+    if (h4->passthrough_rem > 0u) {
+      const unsigned rem = n - i;
+      const unsigned take = rem < h4->passthrough_rem ? rem : h4->passthrough_rem;
+      (void)ops->uart_tx(ops->ctx, b + i, take);
+      h4->passthrough_rem -= take;
+      i += take;
+      continue;
+    }
     if (h4->have == 0u) {
       const uint8_t t = b[i];
-      if (t != 0x01u && t != 0x02u && t != 0x03u) {
+      if (t != 0x01u && t != 0x02u && t != 0x03u && t != 0x05u) {
         const uint8_t one = t;
         (void)ops->uart_tx(ops->ctx, &one, 1u);
+        ++i;
         continue;
       }
-      h4->need = (t == 0x02u) ? 5u : 4u;
+      h4->need = zizhan_bt_h4_hdr_len(t);
     }
-    h4->pkt[h4->have++] = b[i];
-    if (h4->have == h4->need) {
-      const uint8_t t = h4->pkt[0];
-      const unsigned body = (t == 0x01u) ? h4->pkt[3]
-                          : (t == 0x02u) ? ((unsigned)h4->pkt[3] | ((unsigned)h4->pkt[4] << 8))
-                                         : h4->pkt[3];
-      if (h4->need == ((t == 0x02u) ? 5u : 4u)) {
-        h4->need += body;
-      }
+    h4->pkt[h4->have++] = b[i++];
+    const unsigned hdr_len = zizhan_bt_h4_hdr_len(h4->pkt[0]);
+    if (h4->have == h4->need && h4->need == hdr_len) {
+      const unsigned body = zizhan_bt_h4_body_len(h4->pkt);
+      h4->need += body;
       if (h4->need > sizeof(h4->pkt)) {
+        ++h4->forwarded;
         (void)ops->uart_tx(ops->ctx, h4->pkt, h4->have);
+        h4->passthrough_rem = body;
         h4->have = 0u;
+        h4->need = 0u;
         continue;
       }
     }
-    if (h4->have == h4->need && h4->have >= ((h4->pkt[0] == 0x02u) ? 5u : 4u)) {
+    if (h4->have == h4->need && h4->have >= hdr_len) {
       zizhan_bt_h4_complete(h4, ops);
       h4->have = 0u;
+      h4->need = 0u;
     }
   }
 }

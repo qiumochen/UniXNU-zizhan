@@ -92,11 +92,7 @@ inline void parentOf(const char *path, char *out) {
   memcpy(out, path, last);
   out[last] = 0;
 }
-inline int add(Fs &fs, const char *path, bool dir) {
-  /* missing parents become directories (the registry creates its output tree level by level anyway) */
-  char parent[kPath];
-  parentOf(path, parent);
-  if (strcmp(parent, path) && find(fs, parent) < 0 && add(fs, parent, true) < 0) { return -1; }
+inline int addNodeRaw(Fs &fs, const char *path, bool dir) {
   for (unsigned i = 0; i < kNodes; ++i) {
     Node &n = fs.nodes[i];
     if (n.used) { continue; }
@@ -108,6 +104,27 @@ inline int add(Fs &fs, const char *path, bool dir) {
     return int(i);
   }
   return -1;
+}
+inline int add(Fs &fs, const char *path, bool dir) {
+  /* Iteratively materialize missing parent directories (O(1) stack, safe on 16 KiB kernel stack). */
+  if (path[0] == '/' && path[1] != 0) {
+    if (find(fs, "/") < 0 && addNodeRaw(fs, "/", true) < 0) { return -1; }
+    char prefix[kPath];
+    for (unsigned i = 1; path[i]; ++i) {
+      if (path[i] == '/') {
+        if (i >= kPath) { return -1; }
+        memcpy(prefix, path, i);
+        prefix[i] = 0;
+        int p = find(fs, prefix);
+        if (p < 0) {
+          if (addNodeRaw(fs, prefix, true) < 0) { return -1; }
+        } else if (!fs.nodes[p].dir) {
+          return -1;
+        }
+      }
+    }
+  }
+  return addNodeRaw(fs, path, dir);
 }
 inline void drop(Fs &fs, Node &n) {
   if (n.data && !n.seed) { fs.release(n.data, n.cap); fs.ramBytes -= n.cap; }
@@ -131,7 +148,15 @@ inline bool reserve(Fs &fs, Node &n, uint32_t size) {
   fs.ramBytes += cap;
   return true;
 }
+inline void clearSeedNodes(Fs &fs) {
+  for (unsigned i = 0; i < kNodes; ++i) {
+    if (fs.nodes[i].used && fs.nodes[i].seed) {
+      memset(&fs.nodes[i], 0, sizeof fs.nodes[i]);
+    }
+  }
+}
 inline bool mountSeed(Fs &fs, const uint8_t *blob, uint32_t bytes, unsigned *files) {
+  if (files) { *files = 0; }
   uint32_t count = 0, at = 8;
   if (bytes < 8 || memcmp(blob, "ZSF1", 4)) { return false; }
   memcpy(&count, blob + 4, 4);
@@ -140,18 +165,20 @@ inline bool mountSeed(Fs &fs, const uint8_t *blob, uint32_t bytes, unsigned *fil
     uint16_t plen = 0;
     uint32_t dlen = 0;
     char raw[kPath], path[kPath];
-    if (bytes - at < 8) { return false; }
+    if (bytes - at < 8) { clearSeedNodes(fs); if (files) { *files = 0; } return false; }
     memcpy(&plen, blob + at, 2);
     memcpy(&dlen, blob + at + 4, 4);
     at += 8;
-    if (!plen || plen >= kPath || bytes - at < plen || bytes - at - plen < dlen) { return false; }
+    if (!plen || plen >= kPath || bytes - at < plen || bytes - at - plen < dlen) {
+      clearSeedNodes(fs); if (files) { *files = 0; } return false;
+    }
     memcpy(raw, blob + at, plen);
     raw[plen] = 0;
     at += plen;
-    if (!normalize(raw, path)) { return false; }
+    if (!normalize(raw, path)) { clearSeedNodes(fs); if (files) { *files = 0; } return false; }
     int node = find(fs, path);
     if (node < 0) { node = add(fs, path, false); }
-    if (node < 0 || fs.nodes[node].dir) { return false; }
+    if (node < 0 || fs.nodes[node].dir) { clearSeedNodes(fs); if (files) { *files = 0; } return false; }
     fs.nodes[node].data = const_cast<uint8_t *>(blob + at);
     fs.nodes[node].size = dlen;
     fs.nodes[node].seed = 1;

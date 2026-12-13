@@ -64,6 +64,7 @@ def main():
         "run-wave-outer-o3.py",
         "obs11-camera-grader.py",
         "post-replug-orchestrator.py",
+        "glink-rx-done-retry.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

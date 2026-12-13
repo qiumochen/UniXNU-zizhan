@@ -48,21 +48,31 @@ bool poolTake(size_t bytes,size_t *offset) {
     return true;
 }
 void poolGive(size_t offset,size_t bytes) {
-    unsigned at=0;while(at<pool.count && pool.free[at].offset<offset)++at;
-    if(pool.count>=2048) {pool.used-=bytes;return;}   /* cannot happen with bounded fragmentation; the extent is lost, not reused */
-    for(unsigned i=pool.count;i>at;--i)pool.free[i]=pool.free[i-1];
-    pool.free[at]={offset,bytes};++pool.count;
-    if(at+1<pool.count && pool.free[at].offset+pool.free[at].bytes==pool.free[at+1].offset) {
-        pool.free[at].bytes+=pool.free[at+1].bytes;
-        for(unsigned i=at+1;i+1<pool.count;++i)pool.free[i]=pool.free[i+1];
+    unsigned at=0;
+    while(at<pool.count && pool.free[at].offset<offset) { ++at; }
+    const bool merge_prev=(at>0 && pool.free[at-1].offset+pool.free[at-1].bytes==offset);
+    const bool merge_next=(at<pool.count && offset+bytes==pool.free[at].offset);
+    if(merge_prev && merge_next) {
+        pool.free[at-1].bytes+=bytes+pool.free[at].bytes;
+        for(unsigned i=at;i+1<pool.count;++i) { pool.free[i]=pool.free[i+1]; }
         --pool.count;
+    } else if(merge_prev) {
+        pool.free[at-1].bytes+=bytes;
+    } else if(merge_next) {
+        pool.free[at].offset=offset;
+        pool.free[at].bytes+=bytes;
+    } else {
+        if(pool.count>=2048) {
+            pool.used-=bytes;
+            native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);
+            return;
+        }
+        for(unsigned i=pool.count;i>at;--i) { pool.free[i]=pool.free[i-1]; }
+        pool.free[at]={offset,bytes};
+        ++pool.count;
     }
-    if(at && pool.free[at-1].offset+pool.free[at-1].bytes==pool.free[at].offset) {
-        pool.free[at-1].bytes+=pool.free[at].bytes;
-        for(unsigned i=at;i+1<pool.count;++i)pool.free[i]=pool.free[i+1];
-        --pool.count;
-    }
-    pool.used-=bytes;native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);
+    pool.used-=bytes;
+    native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);
 }
 }
 size_t NativeAdrenoMemory::poolBytes() {return pool.bytes;}

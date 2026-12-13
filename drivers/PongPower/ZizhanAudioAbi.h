@@ -46,8 +46,14 @@ static inline void zizhan_audio_publish_written(volatile ZizhanAudioControl *c,u
 }
 static inline int zizhan_audio_written_stable(const volatile ZizhanAudioControl *c,uint64_t *written){
  if(!c||!written){return 0;}const uint32_t first=c->written_seq;
- if(first&1u){return 0;}const uint64_t value=c->out_written;const uint32_t second=c->written_seq;
- if(first!=second||(second&1u)){return 0;}*written=value;return 1;
+ if(first&1u){return 0;}
+ __atomic_thread_fence(__ATOMIC_ACQUIRE);
+ const uint64_t value=c->out_written;
+ __atomic_thread_fence(__ATOMIC_ACQUIRE);
+ const uint32_t second=c->written_seq;
+ if(first!=second||(second&1u)){return 0;}
+ __atomic_thread_fence(__ATOMIC_ACQUIRE);
+ *written=value;return 1;
 }
 static inline int zizhan_audio_has_frames(const volatile ZizhanAudioControl *c,uint64_t frame,unsigned frames){
  uint64_t written;if(!frames||frame>UINT64_MAX-frames)return 0;

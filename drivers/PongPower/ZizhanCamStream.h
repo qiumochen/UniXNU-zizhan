@@ -957,7 +957,7 @@ struct StreamSession {
       rawH = ZIZHAN_CAM_IMX766_H;
       rawStride = ZIZHAN_CAM_IMX766_STRIDE;
       bayerOrder = ZIZHAN_BAYER_RGGB;
-      zizhan_cam_ae_init(&ae, 2200u, 9200u, 512u, 3840u);
+      zizhan_cam_ae_init(&ae, 1100u, 4600u, 512u, 3840u);
 
       if (zizhan_cci_write16_table_m(&cciOps, 0u, cciAddr, kZizhanImx766InitRegs,
                                      sizeof(kZizhanImx766InitRegs) / sizeof(kZizhanImx766InitRegs[0]), nullptr) != 0 ||
@@ -969,21 +969,23 @@ struct StreamSession {
       }
 
       /* Sweep L18 C-PHY + VFE_0 WM24 canonical mode=5:
-       *   v40 proved IFE0_TPG 2048x64 PASS (ok=1 bd=0x4000 viol=0 ovf=0) AND IMX766 2048x1536 @
-       *   0x030b=4 (prof=0) wrote 2,050,560 B = 801 contiguous lines with viol=0, ovf=0, crc=0 in
-       *   160 ms (merely cut off before line 1536 at ~307 ms). Single-boot 3-way lock:
-       *   0: 2048x1536 960 Msps (0x030b=2, 0x030e/0f=200, 0x0303=2, prof=2, 30 fps)
-       *   1: 2048x1536 720 Msps (0x030b=2, 0x030e/0f=150, 0x0303=4, prof=0, 15 fps matched IVT/IOP)
-       *   2: 2048x1536 698 Msps (0x030b=4, 0x030e/0f=291, 0x0303=4, prof=0, v40 proven ovf=0 path). */
+       *   v41 proved exact 0.09% ratio: 698.4 Msps drained 801 lines (801/698.4=1.147) and
+       *   720.0 Msps drained 825 lines (825/720.0=1.146) with viol=0, ovf=0, crc=0 before the
+       *   sensor's internal FIFO overran because IVT LLP stayed at 0x2270 (8816) for 1396.8 Msps.
+       *   Doubling LLP to 0x44e0/0x5800 (<= mode[0] 0x5a40) while halving FLL keeps exact 30 fps
+       *   and matches line time to 698-720 Msps so all 1536 lines drain cleanly into WM24:
+       *   0: 720.0 Msps (0x030b=2, 0x030e/0f=150, prof=0), LLP=0x44e0 (2.0x), FLL=0x1230 (30 fps)
+       *   1: 698.4 Msps (0x030b=4, 0x030e/0f=291, prof=0), LLP=0x44e0 (2.0x), FLL=0x1230 (30 fps)
+       *   2: 698.4 Msps (0x030b=4, 0x030e/0f=291, prof=0), LLP=0x5800 (2.55x), FLL=0x0e00 (30 fps). */
       struct CphyCand {
         uint8_t prof; uint8_t settle; uint16_t lanes; int mode;
         uint16_t w; uint16_t h; uint16_t stride;
-        uint8_t opSysDiv; uint8_t vtSysDiv; uint16_t opPllMult; uint16_t waitMs;
+        uint8_t opSysDiv; uint8_t vtSysDiv; uint16_t opPllMult; uint16_t llp; uint16_t fll; uint16_t waitMs;
       };
       const CphyCand cphyCands[] = {
-        {2u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x02u, 0x02u, 200u, 450u},
-        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x02u, 0x02u, 150u, 450u},
-        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x04u, 0x02u, 291u, 600u}
+        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x02u, 0x02u, 150u, 0x44e0u, 0x1230u, 300u},
+        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x04u, 0x02u, 291u, 0x5800u, 0x0e00u, 300u},
+        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x04u, 0x04u, 291u, 0x2270u, 0x2460u, 350u}
       };
       const unsigned candCount = useIfe0 ? 3u : 2u;
       const unsigned startCand = (sCachedImx766Cand >= 0 && (unsigned)sCachedImx766Cand < candCount)
@@ -1016,11 +1018,18 @@ struct StreamSession {
           rawStride = cphyCands[ci].stride;
           const uint16_t xOff = (uint16_t)((2048u - rawW) / 2u);
           const uint16_t yOff = (uint16_t)((1536u - rawH) / 2u);
+          const uint16_t cit = (uint16_t)(cphyCands[ci].fll - 0x30u);
           const ZizhanCciReg8 candRegs[] = {
             {0x0303u, cphyCands[ci].vtSysDiv},  /* IVT_SYS_CLK_DIV: 2=30fps, 4=15fps */
             {0x030bu, cphyCands[ci].opSysDiv},  /* C-PHY OP_SYS_CLK_DIV: 2 or 4 */
             {0x030eu, (uint8_t)(cphyCands[ci].opPllMult >> 8)},
             {0x030fu, (uint8_t)(cphyCands[ci].opPllMult & 0xffu)},
+            {0x0342u, (uint8_t)(cphyCands[ci].llp >> 8)}, /* LINE_LENGTH_PCK */
+            {0x0343u, (uint8_t)(cphyCands[ci].llp & 0xffu)},
+            {0x0340u, (uint8_t)(cphyCands[ci].fll >> 8)}, /* FRAME_LENGTH_LINES */
+            {0x0341u, (uint8_t)(cphyCands[ci].fll & 0xffu)},
+            {0x0202u, (uint8_t)(cit >> 8)},               /* COARSE_INTEGRATION_TIME */
+            {0x0203u, (uint8_t)(cit & 0xffu)},
             {0x0408u, (uint8_t)(xOff >> 8)}, {0x0409u, (uint8_t)(xOff & 0xffu)},
             {0x040au, (uint8_t)(yOff >> 8)}, {0x040bu, (uint8_t)(yOff & 0xffu)},
             {0x040cu, (uint8_t)(rawW >> 8)}, {0x040du, (uint8_t)(rawW & 0xffu)},
@@ -1283,7 +1292,7 @@ struct StreamSession {
        * 0x0204/0x0205 = 1024 - (262144 / gain_q8). Dynamically extend VTS for IMX596 indoor light. */
       const uint32_t ag = (ae.gain_q8 > 256u) ? (1024u - (262144u / ae.gain_q8)) : 0u;
       const uint16_t ag_clamped = (uint16_t)(ag > 960u ? 960u : ag);
-      const uint16_t minVts = (hwPos == 1) ? 0x2460u : 0x0627u;
+      const uint16_t minVts = (hwPos == 1) ? 0x1230u : 0x0627u;
       const uint16_t vts = uint16_t((ae.exposure_lines + 24u > minVts) ? (ae.exposure_lines + 24u) : minVts);
       int rc = zizhan_cci_write16_u8_m(&cciOps, cciMaster, cciAddr, 0x0104u, 1u);
       if (rc == 0 && hwPos == 2) {

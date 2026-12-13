@@ -56,6 +56,7 @@ static volatile int gAfRequested = 0;
 static volatile int gRaw10Mode = 0;
 static volatile uint64_t gLeaseUntilTicks = 0;
 static uint8_t *gFrameBuf[ZIZHAN_CAM_FRAME_SLOTS] = {};
+static size_t gFrameSlotTotal[ZIZHAN_CAM_FRAME_SLOTS] = {};
 static ZizhanCamFramePool gFramePool{};
 static uint8_t *gTemporalBuf = nullptr;
 static uint8_t *gPostScratchBuf = nullptr;
@@ -1441,8 +1442,9 @@ struct StreamSession {
 
     const uint64_t ispT0 = readCntvct();
     const size_t rawFrameBytes = size_t(rawStride) * size_t(rawH);
-    const bool useRaw10 = (__atomic_load_n(&gRaw10Mode, __ATOMIC_ACQUIRE) != 0) &&
-                          !stampQr && (rawFrameBytes > 0u) && (rawFrameBytes <= ZIZHAN_CAM_OUT_BYTES);
+    const size_t maxRaw10 = zizhan_cam_raw10_max_payload(__atomic_load_n(&gRaw10Mode, __ATOMIC_ACQUIRE));
+    const bool useRaw10 = (maxRaw10 > 0u) && !stampQr &&
+                          (rawFrameBytes > 0u) && (rawFrameBytes <= maxRaw10);
     uint16_t meanLuma = 0u;
     if (useRaw10) {
       (void)zizhan_cam_raw10_stats(
@@ -1520,12 +1522,14 @@ struct StreamSession {
       zizhan_cam_hdr_pack_raw10_meta(&hdr, hwPos, bayerOrder, rotCwDeg, mirrorX, ae.black_level, smoothDgainQ8);
     }
 
+    const size_t slotTotal = zizhan_cam_slot_total_bytes(useRaw10 ? 1 : 0, rawFrameBytes);
     uint32_t seq = 0u;
     IOLockLock(gLock);
     const int published = zizhan_cam_pool_publish_write(&gFramePool, writeSlot, writeEpoch, &seq);
     if (published) {
       hdr.seq = seq;
       memcpy(outBuf, &hdr, sizeof(hdr));
+      gFrameSlotTotal[writeSlot] = slotTotal;
       __asm__ volatile("dmb ishst" ::: "memory");
     }
     IOLockUnlock(gLock);
@@ -1650,7 +1654,8 @@ static void streamWorker(void *, wait_result_t) {
     bool allocOk = true;
     for (unsigned i = 0; i < ZIZHAN_CAM_FRAME_SLOTS; ++i) {
       if (!gFrameBuf[i]) {
-        gFrameBuf[i] = static_cast<uint8_t *>(IOMallocData(ZIZHAN_CAM_TOTAL_BYTES));
+        gFrameBuf[i] = static_cast<uint8_t *>(IOMallocData(ZIZHAN_CAM_TOTAL_XL_BYTES));
+        gFrameSlotTotal[i] = ZIZHAN_CAM_TOTAL_BYTES;
       }
       if (!gFrameBuf[i]) {
         allocOk = false;
@@ -1765,10 +1770,15 @@ static int camCtrl(int cmd) {
     IOLog("ZIZHAN_RECEIVER_MODE: mode=%s (%d)\n", rcv ? "earpiece-top-0x40" : "stereo-speaker", rcv);
     return 0;
   }
-  if (cmd == ZIZHAN_CAM_CMD_RAW10_OFF || cmd == ZIZHAN_CAM_CMD_RAW10_ON) {
-    const int on = (cmd == ZIZHAN_CAM_CMD_RAW10_ON) ? 1 : 0;
-    __atomic_store_n(&gRaw10Mode, on, __ATOMIC_RELEASE);
-    IOLog("ZIZHAN_CAM_STREAM: raw10_mode=%d\n", on);
+  if (cmd == ZIZHAN_CAM_CMD_RAW10_OFF || cmd == ZIZHAN_CAM_CMD_RAW10_ON || cmd == ZIZHAN_CAM_CMD_RAW10_XL) {
+    int modeVal = 0;
+    if (cmd == ZIZHAN_CAM_CMD_RAW10_XL) {
+      modeVal = 2;
+    } else if (cmd == ZIZHAN_CAM_CMD_RAW10_ON) {
+      modeVal = 1;
+    }
+    __atomic_store_n(&gRaw10Mode, modeVal, __ATOMIC_RELEASE);
+    IOLog("ZIZHAN_CAM_STREAM: raw10_mode=%d\n", modeVal);
     return 0;
   }
   if (cmd < 0 || cmd > 4) {
@@ -1812,13 +1822,18 @@ static size_t camFrame(void *dst, size_t max_bytes, size_t offset) {
   }
   if (!dst) {
     IOLockLock(gLock);
-    const size_t total = (gFramePool.published_slot >= 0 && gFramePool.published_seq != 0u)
-                             ? ZIZHAN_CAM_TOTAL_BYTES
-                             : 0u;
+    size_t total = 0u;
+    if (gFramePool.published_slot >= 0 && gFramePool.published_slot < ZIZHAN_CAM_FRAME_SLOTS &&
+        gFramePool.published_seq != 0u) {
+      total = gFrameSlotTotal[gFramePool.published_slot];
+      if (total == 0u || total > ZIZHAN_CAM_TOTAL_XL_BYTES) {
+        total = ZIZHAN_CAM_TOTAL_BYTES;
+      }
+    }
     IOLockUnlock(gLock);
     return total;
   }
-  if (offset >= ZIZHAN_CAM_TOTAL_BYTES) {
+  if (offset >= ZIZHAN_CAM_TOTAL_XL_BYTES) {
     return 0u;
   }
 
@@ -1829,9 +1844,28 @@ static size_t camFrame(void *dst, size_t max_bytes, size_t offset) {
 
   int slot = -1;
   IOLockLock(gLock);
+  size_t pubTotal = ZIZHAN_CAM_TOTAL_BYTES;
+  if (gFramePool.published_slot >= 0 && gFramePool.published_slot < ZIZHAN_CAM_FRAME_SLOTS) {
+    const size_t st = gFrameSlotTotal[gFramePool.published_slot];
+    if (st > 0u && st <= ZIZHAN_CAM_TOTAL_XL_BYTES) {
+      pubTotal = st;
+    }
+  }
   size_t avail = zizhan_cam_pool_begin_read(&gFramePool, readerId, offset, max_bytes,
-                                            ZIZHAN_CAM_TOTAL_BYTES, kSysctlChunkBytes,
+                                            pubTotal, kSysctlChunkBytes,
                                             nowTicks, maxPinTicks, &slot);
+  if (avail > 0u && slot >= 0 && slot < ZIZHAN_CAM_FRAME_SLOTS) {
+    const size_t slotLen = (gFrameSlotTotal[slot] > 0u && gFrameSlotTotal[slot] <= ZIZHAN_CAM_TOTAL_XL_BYTES)
+                               ? gFrameSlotTotal[slot]
+                               : ZIZHAN_CAM_TOTAL_BYTES;
+    if (offset >= slotLen) {
+      zizhan_cam_pool_end_read(&gFramePool, slot);
+      avail = 0u;
+      slot = -1;
+    } else if (offset + avail > slotLen) {
+      avail = slotLen - offset;
+    }
+  }
   const uint8_t *src = (avail > 0u && slot >= 0 && slot < ZIZHAN_CAM_FRAME_SLOTS) ? gFrameBuf[slot] : nullptr;
   if (!src && avail > 0u) {
     zizhan_cam_pool_end_read(&gFramePool, slot);

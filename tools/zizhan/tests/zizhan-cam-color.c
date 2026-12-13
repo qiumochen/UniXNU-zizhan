@@ -491,6 +491,25 @@ int main(void) {
         free(out);
     }
 
+    /* 4. OBS-11 / DU-14 RAW10_XL (4 MiB) backward-compatible payload negotiation */
+    {
+        const size_t imx766_raw = 2560u * 1536u; /* 3,932,160 B */
+        const size_t ov13b_raw  = 1712u * 768u;  /* 1,314,816 B */
+        assert(zizhan_cam_raw10_max_payload(0) == 0u);
+        assert(zizhan_cam_raw10_max_payload(1) == (size_t)ZIZHAN_CAM_OUT_BYTES);
+        assert(zizhan_cam_raw10_max_payload(2) == (size_t)ZIZHAN_CAM_RAW10_XL_BYTES);
+        /* Legacy clients (raw10_mode=1) MUST NOT receive 3.93 MiB IMX766 RAW10 (>2.64 MiB buf) */
+        assert(ov13b_raw <= zizhan_cam_raw10_max_payload(1));
+        assert(imx766_raw > zizhan_cam_raw10_max_payload(1));
+        /* XL clients (raw10_mode=2) receive full 2048x1536 IMX766 RAW10 for Adreno 730 Metal ISP */
+        assert(imx766_raw <= zizhan_cam_raw10_max_payload(2));
+        assert(zizhan_cam_slot_total_bytes(0, imx766_raw) == (size_t)ZIZHAN_CAM_TOTAL_BYTES);
+        assert(zizhan_cam_slot_total_bytes(1, imx766_raw) == 64u + imx766_raw);
+        assert(zizhan_cam_slot_total_bytes(1, ov13b_raw) == 64u + ov13b_raw);
+        assert(zizhan_cam_slot_total_bytes(1, (size_t)ZIZHAN_CAM_RAW10_XL_BYTES + 1u) == (size_t)ZIZHAN_CAM_TOTAL_BYTES);
+        ++g_cases;
+    }
+
     printf("PASS zizhan-cam-color cases=%u\n", g_cases);
     return 0;
 }

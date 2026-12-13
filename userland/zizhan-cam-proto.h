@@ -27,13 +27,38 @@ enum {
     ZIZHAN_CAM_CMD_AUDIO_SPEAKER  = 0x200, /* Dual CS35L41 stereo speaker mode */
     ZIZHAN_CAM_CMD_AUDIO_RECEIVER = 0x201, /* Top CS35L41 0x40 earpiece receiver mode (-12 dB) */
     ZIZHAN_CAM_CMD_RAW10_OFF      = 0x300, /* Deliver kernel CPU SoftISP v2 BGRA8888 (default) */
-    ZIZHAN_CAM_CMD_RAW10_ON       = 0x301, /* Deliver packed MIPI RAW10 + stats for Metal GPU ISP */
+    ZIZHAN_CAM_CMD_RAW10_ON       = 0x301, /* Deliver <=2.64 MiB packed MIPI RAW10 (OV13B10/IMX596) */
+    ZIZHAN_CAM_CMD_RAW10_XL       = 0x302, /* Deliver <=4 MiB packed MIPI RAW10 (IMX766 2048x1536 Metal ISP) */
     ZIZHAN_CAM_OUT_W              = 960u,
     ZIZHAN_CAM_OUT_H              = 720u,
     ZIZHAN_CAM_OUT_STRIDE         = 960u * 4u,
     ZIZHAN_CAM_OUT_BYTES          = 960u * 720u * 4u, /* 2,764,800 bytes BGRA8888 */
-    ZIZHAN_CAM_TOTAL_BYTES        = 64u + (960u * 720u * 4u)
+    ZIZHAN_CAM_TOTAL_BYTES        = 64u + (960u * 720u * 4u),
+    ZIZHAN_CAM_RAW10_XL_BYTES     = 4u * 1024u * 1024u, /* 4,194,304 bytes (>= IMX766 3,932,160 B) */
+    ZIZHAN_CAM_TOTAL_XL_BYTES     = 64u + (4u * 1024u * 1024u)
 };
+
+/* Maximum RAW10 payload allowed for a given negotiated raw10_mode (0=off, 1=legacy 2.64 MiB, 2=XL 4 MiB). */
+static inline size_t zizhan_cam_raw10_max_payload(int raw10_mode) {
+    if (raw10_mode >= 2) {
+        return (size_t)ZIZHAN_CAM_RAW10_XL_BYTES;
+    }
+    if (raw10_mode == 1) {
+        return (size_t)ZIZHAN_CAM_OUT_BYTES;
+    }
+    return 0u;
+}
+
+/* Exact total snapshot size (header + payload) published in a frame pool slot. */
+static inline size_t zizhan_cam_slot_total_bytes(int use_raw10, size_t raw_frame_bytes) {
+    if (use_raw10) {
+        if (raw_frame_bytes == 0u || raw_frame_bytes > (size_t)ZIZHAN_CAM_RAW10_XL_BYTES) {
+            return (size_t)ZIZHAN_CAM_TOTAL_BYTES;
+        }
+        return 64u + raw_frame_bytes;
+    }
+    return (size_t)ZIZHAN_CAM_TOTAL_BYTES;
+}
 
 enum {
     ZIZHAN_CAM_FLAG_OPTICAL     = (1u << 0),

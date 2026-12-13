@@ -562,7 +562,7 @@ static ZizhanSessionCtx *zcam_get_sess_ctx(id session, bool create) {
     ctx->queue = dispatch_queue_create("com.zizhan.avcapture.pump", qattr);
     ctx->inputs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
     ctx->outputs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-    ctx->frame_buf = (uint8_t *)malloc(ZIZHAN_CAM_TOTAL_BYTES);
+    ctx->frame_buf = (uint8_t *)malloc(ZIZHAN_CAM_TOTAL_XL_BYTES);
     Class valCls = objc_lookUpClass("NSValue");
     id nsv = valCls ? ((id(*)(Class, SEL, const void *))objc_msgSend)(
         valCls, sel_registerName("valueWithPointer:"), ctx) : nil;
@@ -895,7 +895,7 @@ static void zcam_metal_isp_init_locked(void) {
         dev, sel_registerName("newComputePipelineStateWithFunction:error:"), fnPost, &err) : nil;
     id queue = pso ? ((id(*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue")) : nil;
     id rawBuf = queue ? ((id(*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
-        dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)ZIZHAN_CAM_OUT_BYTES, 0ul) : nil;
+        dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)ZIZHAN_CAM_RAW10_XL_BYTES, 0ul) : nil;
     id paramBuf = rawBuf ? ((id(*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
         dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)sizeof(ZizhanCamMetalIspParams), 0ul) : nil;
     /* MTLPixelFormatBGRA8Unorm = 80, MTLTextureUsageShaderRead|Write = 3, MTLStorageModeShared = 0 */
@@ -964,7 +964,7 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
     }
     const ZizhanCamRaw10Meta meta = zizhan_cam_hdr_unpack_raw10_meta(ioHdr);
     const size_t rawBytes = (size_t)ioHdr->stride * ioHdr->height;
-    if (rawBytes == 0u || rawBytes > ZIZHAN_CAM_OUT_BYTES) {
+    if (rawBytes == 0u || rawBytes > ZIZHAN_CAM_RAW10_XL_BYTES) {
         return false;
     }
     int32_t ccm_q8[9];
@@ -1297,7 +1297,7 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
         (void)zizhan_cam_ctl_write(zcam_pos_to_cmd(curPos));
     }
 
-    size_t got = ZIZHAN_CAM_TOTAL_BYTES;
+    size_t got = ZIZHAN_CAM_TOTAL_XL_BYTES;
     if (sysctlbyname("kern.zizhan_cam_frame", ctx->frame_buf, &got, NULL, 0) != 0 ||
         got < sizeof(ZizhanCamFrameHeader) + 64u) {
         return;
@@ -1925,7 +1925,9 @@ static void zcam_sess_start(id self, SEL _cmd) {
     if (boot_option("zizhan_cam_metal_isp=1") ||
         (!boot_option("zizhan_cam_raw10=0") && !boot_option("zizhan_cam_metal_isp=0") &&
          !boot_option("zizhan_daily=0"))) {
-        (void)zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_ON);
+        if (zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_XL) != 0) {
+            (void)zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_ON);
+        }
     }
     const int cmd = zcam_pos_to_cmd(pos);
     int rc = zizhan_cam_ctl_write(cmd);
@@ -2257,8 +2259,8 @@ static void zcam_pout_capture(id self, SEL _cmd, id settings, id delegate) {
     if (sess) {
         ((void(*)(id, SEL))objc_msgSend)(sess, sel_registerName("release"));
     }
-    uint8_t *buf = (uint8_t *)malloc(ZIZHAN_CAM_TOTAL_BYTES);
-    size_t got = ZIZHAN_CAM_TOTAL_BYTES;
+    uint8_t *buf = (uint8_t *)malloc(ZIZHAN_CAM_TOTAL_XL_BYTES);
+    size_t got = ZIZHAN_CAM_TOTAL_XL_BYTES;
     CGImageRef cgImg = NULL;
     if (buf && sysctlbyname("kern.zizhan_cam_frame", buf, &got, NULL, 0) == 0 &&
         got >= sizeof(ZizhanCamFrameHeader) + 64u) {

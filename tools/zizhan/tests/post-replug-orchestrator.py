@@ -44,6 +44,86 @@ def test_cooldown_gate_policy() -> None:
     )
     assert g_hot["eligible"] is False and any("battery_too_warm" in r for r in g_hot["reasons"]), g_hot
 
+    # 5. Optional clean-reboot requirement blocks when unverified and passes when verified
+    g_unclean = orch.evaluate_cooldown_gate(
+        uptime_s=3000,
+        wired_usb_adb=True,
+        lan_android_ok=True,
+        batt_temp_c=27.0,
+        require_clean_reboot=True,
+        clean_reboot_verified=False,
+    )
+    assert g_unclean["eligible"] is False and "clean_reboot_required_before_cooldown" in g_unclean["reasons"], g_unclean
+    g_clean = orch.evaluate_cooldown_gate(
+        uptime_s=3000,
+        wired_usb_adb=True,
+        lan_android_ok=True,
+        batt_temp_c=27.0,
+        require_clean_reboot=True,
+        clean_reboot_verified=True,
+    )
+    assert g_clean["eligible"] is True, g_clean
+
+
+def test_clean_reboot_after_abl_gate() -> None:
+    # 1. Fresh Android boot launched by `lan-rescue.py reboot` (boot_epoch = 1020 vs reboot_ts = 1000)
+    ok = orch.evaluate_clean_reboot_gate(now_ts=3480.0, uptime_s=2460, last_clean_reboot_ts=1000.0)
+    assert ok["verified"] is True and ok["needs_clean_reboot"] is False and ok["reason"] == "ok", ok
+
+    # 2. ABL timeout returned to Android much later without a clean LAN reboot
+    abl = orch.evaluate_clean_reboot_gate(now_ts=7360.0, uptime_s=2460, last_clean_reboot_ts=1000.0)
+    assert abl["verified"] is False and abl["needs_clean_reboot"] is True, abl
+    assert "android_boot_newer_than_last_clean_reboot" in abl["reason"], abl
+
+    # 3. Missing marker requires clean reboot
+    miss = orch.evaluate_clean_reboot_gate(now_ts=3480.0, uptime_s=2460, last_clean_reboot_ts=None)
+    assert miss["verified"] is False and miss["needs_clean_reboot"] is True, miss
+    assert miss["reason"] == "missing_clean_reboot_marker", miss
+
+    # 4. Old boot while clean reboot is still pending does not double-trigger reboot
+    pend = orch.evaluate_clean_reboot_gate(now_ts=2000.0, uptime_s=1500, last_clean_reboot_ts=1995.0)
+    assert pend["verified"] is False and pend["needs_clean_reboot"] is False, pend
+    assert "clean_reboot_pending_old_boot" in pend["reason"], pend
+
+    # 5. Bounded ensure_clean_reboot_before_cooldown executes exactly 1x LAN reboot and waits quietly
+    with tempfile.TemporaryDirectory(prefix="post-replug-clean-") as td:
+        root = Path(td)
+        calls = {"reboot": 0, "probe": 0}
+
+        def fake_probe(_src: Path, *, require_clean_reboot: bool = False, check_adb: bool = True) -> dict:
+            assert check_adb is False, "clean reboot waiter must not poll ADB"
+            calls["probe"] += 1
+            if calls["probe"] == 1:
+                return {
+                    "lan_android_ok": True,
+                    "uptime_s": 2500,
+                    "clean_reboot_gate": {"verified": False, "needs_clean_reboot": True, "reason": "abl_return"},
+                }
+            return {
+                "lan_android_ok": True,
+                "uptime_s": 24,
+                "clean_reboot_gate": {"verified": True, "needs_clean_reboot": False, "reason": "ok"},
+            }
+
+        class FakeProc:
+            returncode = 0
+
+        def fake_run(cmd: list[str], _env: dict) -> FakeProc:
+            assert cmd[-1] == "reboot" and "lan-rescue.py" in cmd[-2], cmd
+            calls["reboot"] += 1
+            return FakeProc()
+
+        res = orch.ensure_clean_reboot_before_cooldown(
+            root,
+            probe_fn=fake_probe,
+            run_cmd_fn=fake_run,
+            sleep_fn=lambda _s: None,
+            wait_timeout_s=30,
+            poll_s=1,
+        )
+        assert res["ok"] is True and res["action"] == "clean_reboot_completed", res
+        assert calls["reboot"] == 1 and calls["probe"] == 2, calls
+
 
 def test_stop_rule_on_no_fastboot() -> None:
     abort, reason = orch.should_abort_sequence(
@@ -63,13 +143,26 @@ def test_stop_rule_on_no_fastboot() -> None:
 def test_plan_structure_and_run_refusal_without_confirm() -> None:
     with tempfile.TemporaryDirectory(prefix="post-replug-test-") as td:
         root = Path(td)
-        plan = orch.build_wave_plan(root, version="phase54-v46")
+        plan = orch.build_wave_plan(root, clean_reboot_after_abl=True)
         assert len(plan["waves"]) == 3, plan
         assert [w["id"] for w in plan["waves"]] == ["wave1-o2", "wave2-os-and-cam", "wave3-daily-combo"]
-        assert "phase54-v46-o2-silent" in plan["waves"][0]["image"]
-        assert "phase54-v46-cam-silent" in plan["waves"][1]["image"]
-        assert "phase54-v46-default-silent" in plan["waves"][2]["image"]
+        assert "phase55-v47-o2-silent" in plan["waves"][0]["image"], plan["waves"][0]
+        assert "wave-phase55-v47-o2" in plan["waves"][0]["summary_path"], plan["waves"][0]
+        assert "phase54-v46-cam-silent" in plan["waves"][1]["image"], plan["waves"][1]
+        assert "fix-phase55-metal-buf2-v79-64g" in plan["waves"][1]["pre_os_refresh_cmd"], plan["waves"][1]
         assert "--ui" in plan["waves"][1]["pre_os_refresh_cmd"]
+        assert "phase54-v46-default-silent" in plan["waves"][2]["image"], plan["waves"][2]
+        assert plan["clean_reboot_policy"]["enabled"] is True, plan["clean_reboot_policy"]
+        assert plan["clean_reboot_policy"]["lan_rescue_reboot_cmd"][-1] == "reboot"
+
+        # Running --dry-run with --clean-reboot-after-abl must stay offline and surface the policy
+        dry = subprocess.run(
+            [sys.executable, str(ORCH_PATH), "--src-root", str(root), "--dry-run", "--clean-reboot-after-abl"],
+            capture_output=True, text=True, check=False,
+        )
+        dry_obj = json.loads(dry.stdout)
+        assert dry_obj["plan"]["clean_reboot_policy"]["enabled"] is True, dry_obj
+        assert "phase55-v47-o2-silent" in dry_obj["plan"]["waves"][0]["image"], dry_obj
 
         # Running --run without --confirm-replugged MUST refuse with exit code 2
         cp = subprocess.run(
@@ -83,9 +176,13 @@ def test_plan_structure_and_run_refusal_without_confirm() -> None:
 
 def main() -> int:
     test_cooldown_gate_policy()
+    test_clean_reboot_after_abl_gate()
     test_stop_rule_on_no_fastboot()
     test_plan_structure_and_run_refusal_without_confirm()
-    print("PASS: post-replug-orchestrator (3/3 tests: 41m cooldown gate, NO_FASTBOOT stop-rule, --confirm-replugged guard)")
+    print(
+        "PASS: post-replug-orchestrator (4/4 tests: 41m cooldown gate, ABL clean-reboot gate, "
+        "NO_FASTBOOT stop-rule, v47-o2/buf2 plan & --confirm-replugged guard)"
+    )
     return 0
 
 

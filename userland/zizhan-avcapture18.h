@@ -809,10 +809,12 @@ typedef struct {
     uint8_t *bgra_scratch;
     uint32_t metal_frames;
     uint32_t fallback_frames;
+    ZizhanCamMetalSmoothState smooth;
 } ZCamMetalIspState;
 
 static ZCamMetalIspState gZCamMetalIsp = {
-    PTHREAD_MUTEX_INITIALIZER, 0, 0, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, NULL, NULL, NULL, NULL, 0u, 0u
+    PTHREAD_MUTEX_INITIALIZER, 0, 0, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, NULL, NULL, NULL, NULL, 0u, 0u,
+    {0u, 0u, 0u, 1.0f, 1.0f, 1.0f, 256.0f}
 };
 
 static bool zcam_hdr_payload_valid(const ZizhanCamFrameHeader *hdr, size_t got) {
@@ -1180,9 +1182,6 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
     if (rawBytes == 0u || rawBytes > ZIZHAN_CAM_RAW10_XL_BYTES) {
         return false;
     }
-    int32_t ccm_q8[9];
-    zizhan_cam_sensor_ccm_q8(meta.hw_pos, ioHdr->awb_r_q8, ioHdr->awb_b_q8, ccm_q8);
-
     ZizhanCamMetalIspParams mp;
     memset(&mp, 0, sizeof(mp));
     mp.src_w = ioHdr->width;
@@ -1194,19 +1193,34 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
     mp.rot_cw_deg = meta.rot_cw_deg;
     mp.mirror_x = meta.mirror_x;
     mp.black_level = (float)meta.black_level / 1023.0f;
-    mp.awb_r = (float)(ioHdr->awb_r_q8 ? ioHdr->awb_r_q8 : 256u) / 256.0f;
-    mp.awb_b = (float)(ioHdr->awb_b_q8 ? ioHdr->awb_b_q8 : 256u) / 256.0f;
-    mp.dgain = (float)meta.dgain_q8 * (1023.0f / (65025.0f * 256.0f));
-    if (mp.dgain < 0.5f) { mp.dgain = 0.5f; }
-    if (mp.dgain > 24.0f) { mp.dgain = 24.0f; }
+    float rawDgain = (float)meta.dgain_q8 * (1023.0f / (65025.0f * 256.0f));
+    if (rawDgain < 0.5f) { rawDgain = 0.5f; }
+    if (rawDgain > 24.0f) { rawDgain = 24.0f; }
     mp.lsc_k = (meta.hw_pos == 4u) ? 0.28f : 0.19f;
+
+    pthread_mutex_lock(&gZCamMetalIsp.lock);
+    uint16_t effAwbRQ8 = ioHdr->awb_r_q8 ? ioHdr->awb_r_q8 : 256u;
+    uint16_t effAwbBQ8 = ioHdr->awb_b_q8 ? ioHdr->awb_b_q8 : 256u;
+    uint32_t effGainQ8 = ioHdr->analog_gain_q8;
+    const bool useSmooth = !boot_option("zizhan_cam_no_smooth=1");
+    if (useSmooth) {
+        (void)zizhan_cam_metal_isp_smooth_step(
+            &gZCamMetalIsp.smooth, (uint8_t)meta.hw_pos, ioHdr->seq, ioHdr->mean_luma8,
+            ioHdr->awb_r_q8, ioHdr->awb_b_q8, rawDgain, ioHdr->analog_gain_q8,
+            &effAwbRQ8, &effAwbBQ8, &mp.awb_r, &mp.awb_b, &mp.dgain, &effGainQ8);
+    } else {
+        mp.awb_r = (float)effAwbRQ8 / 256.0f;
+        mp.awb_b = (float)effAwbBQ8 / 256.0f;
+        mp.dgain = rawDgain;
+    }
+    int32_t ccm_q8[9];
+    zizhan_cam_sensor_ccm_q8(meta.hw_pos, effAwbRQ8, effAwbBQ8, ccm_q8);
     zizhan_cam_metal_isp_fill_iso_params(
-        ioHdr->analog_gain_q8, &mp.chroma_blend, &mp.sharp_k, &mp.luma_coring);
+        effGainQ8, &mp.chroma_blend, &mp.sharp_k, &mp.luma_coring);
     for (int i = 0; i < 9; ++i) {
         mp.ccm[i] = (float)ccm_q8[i] / 256.0f;
     }
 
-    pthread_mutex_lock(&gZCamMetalIsp.lock);
     zcam_metal_isp_init_locked();
     bool metalOk = false;
     uint64_t metalUs = 0ull;

@@ -24,8 +24,12 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MIN_COOLDOWN_S = 2460  # 41 minutes
 MAX_BATT_TEMP_C = 36.0
+CLEAN_REBOOT_TOLERANCE_S = 180
+CLEAN_REBOOT_EARLY_SLACK_S = 30
 DEFAULT_VERSION = "phase54-v46"
-DEFAULT_OS_TAG = "fix-phase54-v46-raw10xl-v78-64g"
+DEFAULT_O2_VERSION = "phase55-v47"
+DEFAULT_OS_TAG = "fix-phase55-metal-buf2-v79-64g"
+CLEAN_REBOOT_MARKER_REL = Path("work/.zizhan-last-android-reboot")
 
 
 def default_src_root() -> Path:
@@ -33,6 +37,73 @@ def default_src_root() -> Path:
     if env_src:
         return Path(env_src)
     return REPO_ROOT.parent
+
+
+def read_last_clean_reboot_ts(src_root: Path) -> float | None:
+    """Read Unix epoch recorded by `lan-rescue.py reboot`, if present and valid."""
+    marker = src_root / CLEAN_REBOOT_MARKER_REL
+    if not marker.is_file():
+        return None
+    try:
+        val = float(marker.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    return val if val > 0 else None
+
+
+def evaluate_clean_reboot_gate(
+    *,
+    now_ts: float,
+    uptime_s: int,
+    last_clean_reboot_ts: float | None,
+    tolerance_s: int = CLEAN_REBOOT_TOLERANCE_S,
+    early_slack_s: int = CLEAN_REBOOT_EARLY_SLACK_S,
+) -> dict[str, Any]:
+    """Check whether the current Android boot originated from a clean `lan-rescue.py reboot`.
+
+    When iOS/ABL times out and falls back to Android without an explicit clean
+    `lan-rescue.py reboot`, the new Android boot epoch (`now_ts - uptime_s`) is
+    much newer than `last_clean_reboot_ts` (`boot_delta_s > tolerance_s`),
+    indicating the phone should do one clean LAN reboot before starting the
+    41-minute cooldown window.
+    """
+    boot_epoch = now_ts - max(0, int(uptime_s))
+    if last_clean_reboot_ts is None:
+        return {
+            "verified": False,
+            "needs_clean_reboot": True,
+            "reason": "missing_clean_reboot_marker",
+            "boot_epoch": round(boot_epoch, 1),
+            "last_clean_reboot_ts": None,
+            "boot_delta_s": None,
+        }
+    boot_delta_s = boot_epoch - float(last_clean_reboot_ts)
+    if boot_delta_s > tolerance_s:
+        return {
+            "verified": False,
+            "needs_clean_reboot": True,
+            "reason": f"android_boot_newer_than_last_clean_reboot:delta={boot_delta_s:.0f}s>{tolerance_s}s",
+            "boot_epoch": round(boot_epoch, 1),
+            "last_clean_reboot_ts": round(float(last_clean_reboot_ts), 1),
+            "boot_delta_s": round(boot_delta_s, 1),
+        }
+    if boot_delta_s < -early_slack_s:
+        return {
+            "verified": False,
+            "needs_clean_reboot": False,
+            "reason": f"clean_reboot_pending_old_boot:delta={boot_delta_s:.0f}s<-{early_slack_s}s",
+            "boot_epoch": round(boot_epoch, 1),
+            "last_clean_reboot_ts": round(float(last_clean_reboot_ts), 1),
+            "boot_delta_s": round(boot_delta_s, 1),
+        }
+    return {
+        "verified": True,
+        "needs_clean_reboot": False,
+        "reason": "ok",
+        "boot_epoch": round(boot_epoch, 1),
+        "last_clean_reboot_ts": round(float(last_clean_reboot_ts), 1),
+        "boot_delta_s": round(boot_delta_s, 1),
+    }
 
 
 def evaluate_cooldown_gate(
@@ -43,6 +114,8 @@ def evaluate_cooldown_gate(
     batt_temp_c: float | None = None,
     min_cooldown_s: int = MIN_COOLDOWN_S,
     max_batt_temp_c: float = MAX_BATT_TEMP_C,
+    require_clean_reboot: bool = False,
+    clean_reboot_verified: bool | None = None,
 ) -> dict[str, Any]:
     """Pure policy check for whether the device is eligible to enter fastboot."""
     reasons: list[str] = []
@@ -50,6 +123,8 @@ def evaluate_cooldown_gate(
         reasons.append("wired_usb_adb_missing")
     if not lan_android_ok:
         reasons.append("lan_rescue_android_offline")
+    if require_clean_reboot and clean_reboot_verified is not True:
+        reasons.append("clean_reboot_required_before_cooldown")
     if uptime_s < min_cooldown_s:
         reasons.append(f"cooldown_not_met:uptime_s={uptime_s}<{min_cooldown_s}")
     if batt_temp_c is not None and batt_temp_c > max_batt_temp_c:
@@ -78,6 +153,7 @@ def build_wave_plan(
     src_root: Path,
     *,
     version: str = DEFAULT_VERSION,
+    o2_version: str | None = None,
     o2_image: Path | None = None,
     cam_image: Path | None = None,
     default_image: Path | None = None,
@@ -85,29 +161,48 @@ def build_wave_plan(
     stock_boot: Path | None = None,
     os_tag: str = DEFAULT_OS_TAG,
     wave_dir: Path | None = None,
+    clean_reboot_after_abl: bool = False,
 ) -> dict[str, Any]:
     """Construct the canonical 3-wave post-replug execution plan."""
-    o2_img = o2_image or (src_root / f"out/{version}-o2-silent/pong-xnu-initial.img")
+    eff_o2_ver = o2_version if o2_version is not None else (DEFAULT_O2_VERSION if version == DEFAULT_VERSION else version)
+    o2_img = o2_image or (src_root / f"out/{eff_o2_ver}-o2-silent/pong-xnu-initial.img")
     cam_img = cam_image or (src_root / f"out/{version}-cam-silent/pong-xnu-initial.img")
     def_img = default_image or (src_root / f"out/{version}-default-silent/pong-xnu-initial.img")
     dylib = ui_dylib or (src_root / "work/raw10-xl-prebuild/libpong-ui18.dylib")
     wdir = wave_dir or (src_root / "work/ipa-compat-1210")
     sboot = stock_boot or (src_root.parent / "backup/2026-11-21-m3/boot_b.stock.img")
+    o2_out_dir = wdir / f"wave-{eff_o2_ver}-o2"
+    lan_reboot_cmd = [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"]
 
     waves = [
         {
             "id": "wave1-o2",
-            "goal": "DU-812 O-2 dispext0 fold/hold/unfold without killing backboardd",
+            "goal": "Carbon R7 DU-812 O-2 dispext0 primary-hijack/viewport/sysctl fix without killing backboardd",
             "requires_cooldown_s": MIN_COOLDOWN_S,
             "image": str(o2_img),
             "script": str(wdir / "run-wave-phase53-v42-o2.py"),
-            "cmd": [sys.executable, str(wdir / "run-wave-phase53-v42-o2.py"), "--image", str(o2_img)],
-            "dry_run_cmd": [sys.executable, str(wdir / "run-wave-phase53-v42-o2.py"), "--image", str(o2_img), "--dry-run"],
-            "summary_path": str(wdir / "wave-phase53-v42-o2/summary.json"),
+            "cmd": [
+                sys.executable,
+                str(wdir / "run-wave-phase53-v42-o2.py"),
+                "--image",
+                str(o2_img),
+                "--out",
+                str(o2_out_dir),
+            ],
+            "dry_run_cmd": [
+                sys.executable,
+                str(wdir / "run-wave-phase53-v42-o2.py"),
+                "--image",
+                str(o2_img),
+                "--out",
+                str(o2_out_dir),
+                "--dry-run",
+            ],
+            "summary_path": str(o2_out_dir / "summary.json"),
         },
         {
             "id": "wave2-os-and-cam",
-            "goal": "Refresh OS libpong-ui18.dylib (v46 RAW10_XL) -> 41m cooldown -> OBS-11 IMX766 Metal SoftISP",
+            "goal": "Refresh OS libpong-ui18.dylib (OBS-11 buf2 3x3 Metal SoftISP) -> 41m cooldown -> OBS-11 IMX766 <20ms",
             "requires_cooldown_s": MIN_COOLDOWN_S,
             "pre_os_refresh_cmd": [
                 sys.executable,
@@ -138,8 +233,16 @@ def build_wave_plan(
     ]
     return {
         "version": version,
+        "o2_version": eff_o2_ver,
+        "os_tag": os_tag,
         "min_cooldown_s": MIN_COOLDOWN_S,
         "max_batt_temp_c": MAX_BATT_TEMP_C,
+        "clean_reboot_policy": {
+            "enabled": bool(clean_reboot_after_abl),
+            "tolerance_s": CLEAN_REBOOT_TOLERANCE_S,
+            "marker_path": str(src_root / CLEAN_REBOOT_MARKER_REL),
+            "lan_rescue_reboot_cmd": lan_reboot_cmd,
+        },
         "stock_boot": str(sboot),
         "ui_dylib": str(dylib),
         "waves": waves,
@@ -206,14 +309,21 @@ def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -
     return {"ok": len(errors) == 0, "errors": errors, "checks": checks}
 
 
-def probe_device_readonly(src_root: Path) -> dict[str, Any]:
+def probe_device_readonly(
+    src_root: Path,
+    *,
+    require_clean_reboot: bool = False,
+    check_adb: bool = True,
+) -> dict[str, Any]:
     """Strictly read-only check of wired USB ADB and LAN :8090 Android status (never enters fastboot)."""
     env = dict(os.environ, ZIZHAN_SRC=str(src_root))
-    adb_p = subprocess.run(["adb", "devices", "-l"], env=env, capture_output=True, text=True, timeout=10, check=False)
-    wired_usb_adb = any(
-        ("device " in ln or ln.endswith("\tdevice")) and "usb:" in ln and ":5555" not in ln
-        for ln in adb_p.stdout.splitlines()
-    )
+    wired_usb_adb = False
+    if check_adb:
+        adb_p = subprocess.run(["adb", "devices", "-l"], env=env, capture_output=True, text=True, timeout=10, check=False)
+        wired_usb_adb = any(
+            ("device " in ln or ln.endswith("\tdevice")) and "usb:" in ln and ":5555" not in ln
+            for ln in adb_p.stdout.splitlines()
+        )
     lan_p = subprocess.run(
         [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "status"],
         env=env, capture_output=True, text=True, timeout=15, check=False,
@@ -229,29 +339,112 @@ def probe_device_readonly(src_root: Path) -> dict[str, Any]:
             uptime_s = int(st.get("uptime_s", 0))
             if "batt_temp_c" in st and st["batt_temp_c"] is not None:
                 batt_temp_c = float(st["batt_temp_c"])
+            elif "batt_temp_dc" in st and st["batt_temp_dc"] is not None:
+                batt_temp_c = round(float(st["batt_temp_dc"]) / 10.0, 1)
         except Exception:
             lan_ok = False
 
+    clean_gate = evaluate_clean_reboot_gate(
+        now_ts=time.time(),
+        uptime_s=uptime_s,
+        last_clean_reboot_ts=read_last_clean_reboot_ts(src_root),
+    )
     gate = evaluate_cooldown_gate(
         uptime_s=uptime_s,
         wired_usb_adb=wired_usb_adb,
         lan_android_ok=lan_ok,
         batt_temp_c=batt_temp_c,
+        require_clean_reboot=require_clean_reboot,
+        clean_reboot_verified=clean_gate["verified"],
     )
     return {
         "wired_usb_adb": wired_usb_adb,
         "lan_android_ok": lan_ok,
         "uptime_s": uptime_s,
         "batt_temp_c": batt_temp_c,
+        "clean_reboot_gate": clean_gate,
         "cooldown_gate": gate,
     }
 
 
-def wait_for_cooldown_gate(src_root: Path, *, poll_s: int = 30, max_wait_s: int = 3300) -> dict[str, Any]:
-    """Poll read-only Android status until strict 41m cooldown gate is satisfied."""
+def ensure_clean_reboot_before_cooldown(
+    src_root: Path,
+    *,
+    probe_fn: Any = None,
+    run_cmd_fn: Any = None,
+    sleep_fn: Any = None,
+    wait_timeout_s: int = 180,
+    poll_s: int = 5,
+) -> dict[str, Any]:
+    """Bounded (at most 1x) clean `lan-rescue.py reboot` when Android returned from ABL timeout.
+
+    Uses LAN :8090 polling only while waiting for the freshly rebooted Android instance
+    (zero ADB polling during reboot/cooldown).
+    """
+    _probe = probe_fn or probe_device_readonly
+    _run = run_cmd_fn or (lambda cmd, env: subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30, check=False))
+    _sleep = sleep_fn or time.sleep
+
+    dev0 = _probe(src_root, require_clean_reboot=True, check_adb=False)
+    cg0 = dev0.get("clean_reboot_gate", {})
+    if cg0.get("verified"):
+        return {"ok": True, "action": "already_clean", "clean_reboot_gate": cg0}
+    if not dev0.get("lan_android_ok"):
+        return {"ok": False, "action": "lan_offline", "clean_reboot_gate": cg0}
+    if not cg0.get("needs_clean_reboot"):
+        return {"ok": True, "action": "reboot_already_pending", "clean_reboot_gate": cg0}
+
+    env = dict(os.environ, ZIZHAN_SRC=str(src_root))
+    cmd = [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"]
+    res = _run(cmd, env)
+    if getattr(res, "returncode", 1) != 0:
+        return {
+            "ok": False,
+            "action": "lan_reboot_failed",
+            "rc": getattr(res, "returncode", 1),
+            "clean_reboot_gate": cg0,
+        }
+
+    # Wait quietly over LAN :8090 (zero ADB polling) for the fresh Android boot to appear.
+    deadline = time.monotonic() + max(1, wait_timeout_s)
+    last_dev = dev0
+    while time.monotonic() < deadline:
+        _sleep(poll_s)
+        last_dev = _probe(src_root, require_clean_reboot=True, check_adb=False)
+        cg = last_dev.get("clean_reboot_gate", {})
+        if last_dev.get("lan_android_ok") and cg.get("verified") and int(last_dev.get("uptime_s", 9999)) < 300:
+            return {
+                "ok": True,
+                "action": "clean_reboot_completed",
+                "uptime_s": last_dev.get("uptime_s"),
+                "clean_reboot_gate": cg,
+            }
+    return {
+        "ok": False,
+        "action": "clean_reboot_timeout",
+        "clean_reboot_gate": last_dev.get("clean_reboot_gate", {}),
+    }
+
+
+def wait_for_cooldown_gate(
+    src_root: Path,
+    *,
+    poll_s: int = 30,
+    max_wait_s: int = 3300,
+    require_clean_reboot: bool = False,
+) -> dict[str, Any]:
+    """Poll read-only Android status until strict 41m cooldown gate is satisfied.
+
+    Avoids ADB polling while uptime_s < MIN_COOLDOWN_S; verifies wired USB ADB once
+    the 41-minute LAN uptime window is met.
+    """
     t0 = time.monotonic()
     while True:
-        dev = probe_device_readonly(src_root)
+        dev_lan = probe_device_readonly(src_root, require_clean_reboot=require_clean_reboot, check_adb=False)
+        if dev_lan["lan_android_ok"] and dev_lan["uptime_s"] >= MIN_COOLDOWN_S:
+            dev = probe_device_readonly(src_root, require_clean_reboot=require_clean_reboot, check_adb=True)
+        else:
+            dev = dev_lan
         gate = dev["cooldown_gate"]
         if gate["eligible"]:
             return dev
@@ -266,7 +459,8 @@ def wait_for_cooldown_gate(src_root: Path, *, poll_s: int = 30, max_wait_s: int 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src-root", type=Path, default=default_src_root())
-    ap.add_argument("--version", default=DEFAULT_VERSION, help="Silent image prefix (default: phase54-v46)")
+    ap.add_argument("--version", default=DEFAULT_VERSION, help="Silent image prefix for Wave 2/3 (default: phase54-v46)")
+    ap.add_argument("--o2-version", default=None, help="Silent image prefix for Wave 1 O-2 (default: phase55-v47)")
     ap.add_argument("--o2-image", type=Path, default=None)
     ap.add_argument("--cam-image", type=Path, default=None)
     ap.add_argument("--default-image", type=Path, default=None)
@@ -274,6 +468,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stock-boot", type=Path, default=None)
     ap.add_argument("--os-tag", default=DEFAULT_OS_TAG)
     ap.add_argument("--wave-dir", type=Path, default=None)
+    ap.add_argument(
+        "--clean-reboot-after-abl",
+        action="store_true",
+        help="Optional safety gate: require/trigger 1x clean `lan-rescue.py reboot` after ABL-return Android boot before counting 41m cooldown",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Offline preflight & plan print only (no device access)")
     ap.add_argument("--check-device", action="store_true", help="Read-only ADB + LAN status & 41m cooldown gate check")
     ap.add_argument("--run", action="store_true", help="Execute 3-wave sequence (requires --confirm-replugged)")
@@ -289,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
     plan = build_wave_plan(
         args.src_root,
         version=args.version,
+        o2_version=args.o2_version,
         o2_image=args.o2_image,
         cam_image=args.cam_image,
         default_image=args.default_image,
@@ -296,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         stock_boot=args.stock_boot,
         os_tag=args.os_tag,
         wave_dir=args.wave_dir,
+        clean_reboot_after_abl=args.clean_reboot_after_abl,
     )
     preflight = run_offline_preflight(plan)
     report: dict[str, Any] = {"plan": plan, "offline_preflight": preflight}
@@ -312,6 +513,18 @@ def main(argv: list[str] | None = None) -> int:
 
         results = []
         for w in plan["waves"]:
+            if args.clean_reboot_after_abl:
+                cr = ensure_clean_reboot_before_cooldown(args.src_root)
+                if not cr.get("ok"):
+                    report["aborted_at"] = w["id"]
+                    report["abort_reason"] = f"clean_reboot_gate_failed:{cr.get('action')}"
+                    report["clean_reboot"] = cr
+                    report["results"] = results
+                    if args.json_out:
+                        args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+                    print(json.dumps(report, indent=2, ensure_ascii=False))
+                    return 1
+
             if w["id"] == "wave2-os-and-cam" and not args.skip_os_refresh:
                 dev0 = probe_device_readonly(args.src_root)
                 if not dev0["wired_usb_adb"]:
@@ -325,8 +538,17 @@ def main(argv: list[str] | None = None) -> int:
                     report["results"] = results
                     print(json.dumps(report, indent=2, ensure_ascii=False))
                     return 1
+                if args.clean_reboot_after_abl:
+                    cr2 = ensure_clean_reboot_before_cooldown(args.src_root)
+                    if not cr2.get("ok"):
+                        report["aborted_at"] = w["id"]
+                        report["abort_reason"] = f"post_os_clean_reboot_failed:{cr2.get('action')}"
+                        report["clean_reboot"] = cr2
+                        report["results"] = results
+                        print(json.dumps(report, indent=2, ensure_ascii=False))
+                        return 1
 
-            wait_for_cooldown_gate(args.src_root)
+            wait_for_cooldown_gate(args.src_root, require_clean_reboot=args.clean_reboot_after_abl)
             rc = subprocess.run(w["cmd"], check=False).returncode
             summ = None
             sp = Path(w["summary_path"])
@@ -352,7 +574,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.check_device:
-        report["device_readonly"] = probe_device_readonly(args.src_root)
+        report["device_readonly"] = probe_device_readonly(
+            args.src_root, require_clean_reboot=args.clean_reboot_after_abl
+        )
 
     out_txt = json.dumps(report, indent=2, ensure_ascii=False)
     if args.json_out:

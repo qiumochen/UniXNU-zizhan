@@ -17,6 +17,7 @@ PATCH_0050 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0050-zi
 PATCH_0051 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0051-zizhan-ramoops-linebuf.patch"
 PATCH_0052 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0052-zizhan-cs4k-parallel-and-amfi-cache.patch"
 PATCH_0055 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0055-zizhan-3p-container-ipc-guard-policy.patch"
+PATCH_0059 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0059-zizhan-outer-native-modes.patch"
 PATCH_0060 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0060-zizhan-outer-native-o2.patch"
 
 
@@ -380,15 +381,27 @@ int main(void) {
             subprocess.run([str(c_exe)], check=True, timeout=10)
 
     def test_outer_native_o2_patch_roundtrip(self):
+        text_0059 = PATCH_0059.read_text()
+        self.assertIn("zizhan_outer_mode_sysctl_authorized", text_0059)
+        self.assertIn("pong_mfb_register_outer_present_swap", text_0059)
+
         text = PATCH_0060.read_text()
         # O3-FAIL-01 hard guard: O-2 must NEVER kill or signal backboardd
         self.assertNotIn("zizhan_o3_signal_backboardd", text)
         self.assertNotIn("SIGTERM", text)
         self.assertIn("dispext0", text)
         self.assertIn("gOuterNative == 2", text)
+        # P0 primary-display protection: exact 22H374 _iomfb_match_callback "external" key + IsMainDisplay + idx<=4 + DT type
+        self.assertIn('setProperty("external", kOSBooleanTrue)', text)
         self.assertIn("ExternalDisplay", text)
+        self.assertIn("IOMFBUUID", text)
+        self.assertIn("ext-display-subsystem", text)
+        self.assertIn("kFBMethodIsMainDisplay", text)
+        self.assertIn("in[0] <= 4", text)
+        self.assertIn("gSecondaryConnected = 0", text)
         self.assertIn("kFBMethodGetDigitalOutState", text)
         self.assertIn("notifyHotPlug", text)
+        self.assertIn("SWAP_DEST(0)", text)
         # O3-FAIL-04 hard guard: gOuterNative == 2 branch must NOT mutate primary disp0 dimensions/surface
         o2_block_m = re.search(
             r"\+if \(gOuterNative == 2\) \{.*?\+\t\treturn 0;\n\+\t\}",

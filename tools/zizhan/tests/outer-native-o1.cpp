@@ -179,6 +179,118 @@ int main() {
   assert(zizhan_outer_native_power_key_plan(3u, 3u, 0u, 0) == ZIZHAN_OUTER_PK_WAKE_DISPLAY_ONLY);
   assert(zizhan_outer_native_power_key_plan(3u, 3u, 0u, 1) == ZIZHAN_OUTER_PK_BLANK);
 
+  /* 9. ZizhanHallProbe fold-close direct-desktop guard (prevents Action::PressSleep bounce in O-2/O-3) */
+  assert(zizhan_outer_native_use_direct_desktop(0u, 0u) == 0);
+  assert(zizhan_outer_native_use_direct_desktop(0u, 1u) == 1);
+  assert(zizhan_outer_native_use_direct_desktop(1u, 0u) == 0);
+  assert(zizhan_outer_native_use_direct_desktop(1u, 1u) == 1);
+  assert(zizhan_outer_native_use_direct_desktop(2u, 0u) == 1);
+  assert(zizhan_outer_native_use_direct_desktop(3u, 0u) == 1);
+
+  /* 10. O-2 dispext0 SWAP_SOURCE / SWAP_DEST viewport presentation (full 1080x2520, GPU-cloned 1080x958@y781, and 2:1 box-filter) */
+  {
+    const uint32_t pw = 8u, ph = 10u, pstride = 32u;
+    std::vector<uint8_t> panel(ph * pstride, 0x77u);
+    /* Case A: CAWindowServer GPU-cloned centered viewport (8x4 -> dst {0, 3, 8, 4}) */
+    std::vector<uint8_t> clone_src(4u * 32u, 0u);
+    for (uint32_t y = 0u; y < 4u; ++y) {
+      uint32_t *r = reinterpret_cast<uint32_t *>(clone_src.data() + y * 32u);
+      for (uint32_t x = 0u; x < 8u; ++x) {
+        r[x] = 0xff604020u;
+      }
+    }
+    const int32_t srect_clone[4] = {0, 0, 8, 4};
+    const int32_t drect_clone[4] = {0, 3, 8, 4};
+    uint32_t vx = 99u, vy = 99u, vw = 0u, vh = 0u;
+    uint32_t prows = zizhan_outer_native_blit_swap_bgra(
+        clone_src.data(), 32u, 8u, 4u, srect_clone,
+        panel.data(), pstride, pw, ph, drect_clone,
+        256u, 1, &vx, &vy, &vw, &vh);
+    assert(prows == 4u);
+    assert(vx == 0u && vy == 3u && vw == 8u && vh == 4u);
+    for (uint32_t y = 0u; y < ph; ++y) {
+      const uint32_t *r = reinterpret_cast<const uint32_t *>(panel.data() + y * pstride);
+      for (uint32_t x = 0u; x < pw; ++x) {
+        if (y >= 3u && y < 7u) {
+          assert(r[x] == 0xff604020u);
+        } else {
+          assert(r[x] == 0xff000000u);
+        }
+      }
+    }
+    /* Steady-state clear_margins=0 preserves existing sentinel outside [vy..vy+vh) */
+    reinterpret_cast<uint32_t *>(panel.data())[0] = 0xff112233u;
+    prows = zizhan_outer_native_blit_swap_bgra(
+        clone_src.data(), 32u, 8u, 4u, srect_clone,
+        panel.data(), pstride, pw, ph, drect_clone,
+        128u, 0, &vx, &vy, &vw, &vh);
+    assert(prows == 4u);
+    assert(reinterpret_cast<const uint32_t *>(panel.data())[0] == 0xff112233u);
+    assert(reinterpret_cast<const uint32_t *>(panel.data() + 3u * pstride)[0] == 0xff302010u);
+
+    /* Case B: 2:1 Retina box-average fallback (16x8 -> dst {0, 3, 8, 4}) */
+    std::vector<uint8_t> hi_src(8u * 64u, 0u);
+    for (uint32_t y = 0u; y < 8u; ++y) {
+      uint32_t *r = reinterpret_cast<uint32_t *>(hi_src.data() + y * 64u);
+      for (uint32_t x = 0u; x < 16u; ++x) {
+        r[x] = ((x + y) & 1u) ? 0xffc0c0c0u : 0xff404040u;
+      }
+    }
+    const int32_t srect_hi[4] = {0, 0, 16, 8};
+    prows = zizhan_outer_native_blit_swap_bgra(
+        hi_src.data(), 64u, 16u, 8u, srect_hi,
+        panel.data(), pstride, pw, ph, drect_clone,
+        256u, 1, &vx, &vy, &vw, &vh);
+    assert(prows == 4u);
+    assert(reinterpret_cast<const uint32_t *>(panel.data() + 3u * pstride)[0] == 0xff808080u);
+    assert(reinterpret_cast<const uint32_t *>(panel.data())[0] == 0xff000000u);
+
+    /* Case C: negative / out-of-bounds destination clip safety */
+    const int32_t drect_neg[4] = {-2, -1, 6, 4};
+    prows = zizhan_outer_native_blit_swap_bgra(
+        clone_src.data(), 32u, 8u, 4u, srect_clone,
+        panel.data(), pstride, pw, ph, drect_neg,
+        256u, 1, &vx, &vy, &vw, &vh);
+    assert(prows == 3u && vx == 0u && vy == 0u && vw == 4u && vh == 3u);
+    const int32_t drect_off[4] = {99, 99, 4, 4};
+    assert(zizhan_outer_native_blit_swap_bgra(
+               clone_src.data(), 32u, 8u, 4u, srect_clone,
+               panel.data(), pstride, pw, ph, drect_off,
+               256u, 1, nullptr, nullptr, nullptr, nullptr) == 0u);
+  }
+
+  /* 11. Viewport-aware outer touch normalization ({0, 0, 1080, 2520} vs {0, 781, 1080, 958}) */
+  {
+    uint32_t vx = 0u, vy = 0u;
+    /* Full 1080x2520 external scene matches 1:1 touch norm */
+    assert(zizhan_outer_native_touch_norm_viewport(
+               5400u, 12600u, 10800u, 25200u, 1080u, 2520u,
+               0u, 0u, 1080u, 2520u, &vx, &vy) == 1);
+    assert(vx == 32768u && vy == 32768u);
+
+    /* Centered 1080x958@y781 GPU-cloned viewport: center (540, 1260), top<=781 -> 0, bottom>=1739 -> 65535 */
+    assert(zizhan_outer_native_touch_norm_viewport(
+               5400u, 12600u, 10800u, 25200u, 1080u, 2520u,
+               0u, 781u, 1080u, 958u, &vx, &vy) == 1);
+    assert(vx == 32768u && vy == 32768u);
+    assert(zizhan_outer_native_touch_norm_viewport(
+               5400u, 7810u, 10800u, 25200u, 1080u, 2520u,
+               0u, 781u, 1080u, 958u, &vx, &vy) == 1);
+    assert(vy == 0u);
+    assert(zizhan_outer_native_touch_norm_viewport(
+               5400u, 6000u, 10800u, 25200u, 1080u, 2520u,
+               0u, 781u, 1080u, 958u, &vx, &vy) == 1);
+    assert(vy == 0u);
+    assert(zizhan_outer_native_touch_norm_viewport(
+               5400u, 17390u, 10800u, 25200u, 1080u, 2520u,
+               0u, 781u, 1080u, 958u, &vx, &vy) == 1);
+    assert(vy == 65535u);
+    assert(zizhan_outer_native_touch_norm_viewport(
+               5400u, 20000u, 10800u, 25200u, 1080u, 2520u,
+               0u, 781u, 1080u, 958u, &vx, &vy) == 1);
+    assert(vy == 65535u);
+  }
+
   std::puts("PASS outer-native-o1");
   return 0;
 }

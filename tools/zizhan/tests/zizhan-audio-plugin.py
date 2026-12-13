@@ -145,6 +145,22 @@ int main(void)
     zizhan_audio_publish_written(&ctrl, t4_second + 480ull);
     assert(zizhan_audio_written_stable(&ctrl, &cur_w) && cur_w == 960ull);
 
+    /* Phase 55 regression: third & fourth pre-seed queued callbacks AFTER written became non-zero (960)
+     * MUST NOT jump out_written forward by 20s! Instead clamp contiguously to timeline_head and bump zero_seed. */
+    uint64_t seed_before_jump = st.zero_seed;
+    uint64_t t4_third = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 961920ull, 480u, gzt_now + 480ull * 400ull, tpf);
+    assert(t4_third == 960ull);
+    assert(st.zero_seed == seed_before_jump + 1ull);
+    zizhan_audio_publish_written(&ctrl, t4_third + 480ull); /* written=1440 */
+    uint64_t t4_fourth = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 962400ull, 480u, gzt_now + 960ull * 400ull, tpf);
+    assert(t4_fourth == 1440ull);
+    assert(st.zero_seed == seed_before_jump + 2ull);
+    zizhan_audio_publish_written(&ctrl, t4_fourth + 480ull); /* written=1920 */
+    /* Genuine 5-second wall-clock scheduling pause on the same anchor (elapsed catches up to cursor) MUST pass through! */
+    uint64_t stall_now = 1200000000ull + 240000ull * 400ull;
+    uint64_t t4_stall = zizhan_audio_hal_reconcile_write_cursor(&ctrl, &st, 240000ull, 480u, stall_now, tpf);
+    assert(t4_stall == 240000ull);
+
     /* 5. Concurrent GetZeroTimeStamp + DoIOOperation across out_seq transitions */
     AudioRaceCtx race;
     memset(&race, 0, sizeof(race));

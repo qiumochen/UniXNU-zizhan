@@ -134,6 +134,58 @@ int main(void) {
         assert(zscam_mode_toggle_allowed(0) == 1);
     }
 
-    printf("PASS stock-camera18 host tests (incl. DU-181 dual-track + DU-183 stop gates + DU-242 multi-lens)\n");
+    /* Phase 55 (DU-173): Burst shutter debounce, cross-lens retry guard, and serialized assetsd save queue */
+    ZscamPhotoGate pg;
+    zscam_photo_gate_init(&pg);
+    assert(pg.lens_gen == 1u && pg.capture_in_flight == 0u && pg.save_in_flight == 0u);
+
+    /* 1. In-flight capture blocks concurrent shutter; finish releases; 250 ms debounce blocks rapid double-tap */
+    assert(zscam_photo_gate_try_begin(&pg, 1000000ull) == 1);
+    assert(zscam_photo_gate_try_begin(&pg, 1050000ull) == 0); /* still in-flight */
+    assert(zscam_photo_gate_finish_capture(&pg, 1) == 1);
+    assert(zscam_photo_gate_try_begin(&pg, 1200000ull) == 0); /* 200 ms < 250 ms cooldown */
+    assert(zscam_photo_gate_try_begin(&pg, 1250000ull) == 1); /* >= 250 ms accepted */
+    /* Error photo releases capture gate cleanly without saving */
+    assert(zscam_photo_gate_finish_capture(&pg, 0) == 0);
+    assert(pg.capture_in_flight == 0u);
+
+    /* 2. Cross-lens switch while 450 ms capture retry is pending drops stale frame & unblocks new lens */
+    assert(zscam_photo_gate_try_begin(&pg, 2000000ull) == 1);
+    zscam_photo_gate_on_lens_switch(&pg);
+    assert(pg.lens_gen == 2u && pg.capture_in_flight == 0u);
+    assert(zscam_photo_gate_finish_capture(&pg, 1) == 0); /* stale lens_gen=1 rejected */
+    assert(pg.dropped_stale_lens == 1u);
+    assert(zscam_photo_gate_try_begin(&pg, 2050000ull) == 1); /* new lens shoots immediately */
+    assert(zscam_photo_gate_finish_capture(&pg, 1) == 1);
+
+    /* 3. Capture watchdog self-heals after 2.5 s if delegate never fires */
+    assert(zscam_photo_gate_try_begin(&pg, 3000000ull) == 1);
+    assert(zscam_photo_gate_try_begin(&pg, 5499999ull) == 0);
+    assert(zscam_photo_gate_try_begin(&pg, 5500000ull) == 1);
+    assert(zscam_photo_gate_finish_capture(&pg, 1) == 1);
+
+    /* 4. Serialized album save queue: 1 in-flight + 4 queued, 6th overflows, backpressure blocks shutter */
+    assert(zscam_photo_gate_enqueue_save(&pg, 6000000ull) == ZSCAM_SAVE_DISPATCH_NOW);
+    for (unsigned q = 0u; q < ZSCAM_MAX_PENDING_SAVES; ++q) {
+        assert(zscam_photo_gate_enqueue_save(&pg, 6000000ull + (uint64_t)(q + 1u) * 300000ull) == ZSCAM_SAVE_QUEUED);
+    }
+    assert(pg.save_pending == ZSCAM_MAX_PENDING_SAVES);
+    assert(zscam_photo_gate_enqueue_save(&pg, 7500000ull) == ZSCAM_SAVE_DROPPED_FULL);
+    assert(pg.dropped_save_overflow == 1u);
+    /* Backpressure: shutter blocked while save queue is full within save timeout */
+    assert(zscam_photo_gate_try_begin(&pg, 7800000ull) == 0);
+    /* Drain all 5 saves (4 ok + 1 err) serially */
+    for (unsigned d = 0u; d < ZSCAM_MAX_PENDING_SAVES; ++d) {
+        assert(zscam_photo_gate_finish_save(&pg, (d == 2u) ? 0 : 1, 8000000ull + (uint64_t)d * 100000ull) == 1);
+    }
+    assert(zscam_photo_gate_finish_save(&pg, 1, 8500000ull) == 0);
+    assert(pg.save_in_flight == 0u && pg.save_pending == 0u);
+    assert(pg.save_ok_count == 4u && pg.save_err_count == 1u);
+
+    /* 5. Save watchdog self-heals after 8.0 s if assetsd completion never arrives */
+    assert(zscam_photo_gate_enqueue_save(&pg, 10000000ull) == ZSCAM_SAVE_DISPATCH_NOW);
+    assert(zscam_photo_gate_enqueue_save(&pg, 18000000ull) == ZSCAM_SAVE_DISPATCH_NOW);
+
+    printf("PASS stock-camera18 host tests (incl. DU-181 dual-track + DU-183 stop gates + DU-242 multi-lens + DU-173 burst photo gate)\n");
     return 0;
 }

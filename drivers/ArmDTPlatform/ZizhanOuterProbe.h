@@ -1083,20 +1083,23 @@ static void cover_desktop_worker(void *, wait_result_t) {
               blits, idle_skips, seq_first, seq_last, first_misr, last_misr, distinct_misrs);
         __atomic_store_n(&desktop_busy, 0u, __ATOMIC_RELEASE);
       }
-      const bool o3_mode = (pong_mfb_outer_native_enabled() == 3u);
+      const uint32_t outer_cfg_pk = pong_mfb_outer_native_enabled();
+      const uint32_t native_frames_pk = __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE);
+      const bool skip_clock_pk = (zizhan_outer_native_skip_legacy_clock_on_wake(outer_cfg_pk, native_frames_pk) != 0);
+      const bool o3_mode = (outer_cfg_pk == 3u);
       const int disp_now = zizhan_display_power_state ? zizhan_display_power_state() : -1;
       if (cur_view == 0u) {
-        if (o3_mode) {
+        if (skip_clock_pk) {
           switch_to_desktop();
         } else {
           wake_cover_clock("power-key-on");
         }
-      } else if (o3_mode && disp_now == 0) {
+      } else if ((o3_mode || zizhan_outer_native_is_o2_active(outer_cfg_pk, native_frames_pk)) && disp_now == 0) {
         __atomic_store_n(&desktop_enter_ms, mono_ms(), __ATOMIC_RELEASE);
         pong_touch_post(4u, 0u, 0, 0);
         IOSleep(80);
         pong_touch_post(5u, 0u, 0, 0);
-        IOLog("ZIZHAN_OUTER_FOLD: o3 power-key wake display view=%u\n", cur_view);
+        IOLog("ZIZHAN_OUTER_FOLD: o%u power-key wake display view=%u\n", outer_cfg_pk, cur_view);
       } else {
         blank_cover("power-key-off");
       }
@@ -1127,9 +1130,12 @@ static void cover_desktop_worker(void *, wait_result_t) {
               blits, idle_skips, seq_first, seq_last, first_misr, last_misr, distinct_misrs, open_sig);
         __atomic_store_n(&desktop_busy, 0u, __ATOMIC_RELEASE);
       }
-      /* Self-heal if booted already folded or if rapid fold/unfold hit lid cooldown while inner display stayed ON. */
+      /* Self-heal if booted already folded or if rapid fold/unfold hit lid cooldown while inner display stayed ON.
+       * Disabled in O-2/O-3 native modes (O3-FAIL-03 guard) so disp0 staying logically active never bounces unlock. */
       const bool zc_ready = &pong_zc_flipped_tag && __atomic_load_n(&pong_zc_flipped_tag, __ATOMIC_ACQUIRE) != 0u;
-      if (closed && zc_ready && __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE) == 0u &&
+      if (closed && zc_ready &&
+          zizhan_outer_native_allow_stray_inner_sleep(pong_mfb_outer_native_enabled()) &&
+          __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE) == 0u &&
           zizhan_display_power_state && zizhan_display_power_state() == 1) {
         if (++stray_inner_on_ticks >= 50u) { /* ~2.0 s settle */
           stray_inner_on_ticks = 0;
@@ -1145,8 +1151,13 @@ static void cover_desktop_worker(void *, wait_result_t) {
     const uint64_t t_check = mono_ms();
     const uint64_t entered = __atomic_load_n(&desktop_enter_ms, __ATOMIC_ACQUIRE);
     const uint32_t outer_nat_mode = pong_mfb_outer_native_enabled();
-    const bool outer_nat_active = (outer_nat_mode != 0u && pong_mfb_active_timing_id() == ZIZHAN_MFB_TIMING_OUTER);
-    const uint64_t off_grace_ms = (outer_nat_mode == 3u && outer_nat_active) ? 35000ull : 3000ull;
+    const uint32_t active_timing = pong_mfb_active_timing_id();
+    const uint32_t native_frames_now = __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE);
+    const bool outer_nat_active = (outer_nat_mode != 0u && active_timing == ZIZHAN_MFB_TIMING_OUTER);
+    const uint64_t off_grace_ms =
+        ((outer_nat_mode == 3u && outer_nat_active) || zizhan_outer_native_is_o2_active(outer_nat_mode, native_frames_now))
+            ? 35000ull
+            : 3000ull;
     if (zizhan_display_power_state && zizhan_display_power_state() == 0 &&
         t_check >= entered && (t_check - entered) >= off_grace_ms) {
       if (was_active) {
@@ -1167,14 +1178,13 @@ static void cover_desktop_worker(void *, wait_result_t) {
     }
     const uint64_t now = mono_ms();
     const bool full_mode = (cur_view == 3u);
-    if (outer_nat_mode == 3u ||
-        (outer_nat_active && __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE) > 0u)) {
+    if (zizhan_outer_native_suppress_legacy_blit(outer_nat_mode, active_timing, native_frames_now)) {
       if (!was_active) {
         was_active = true;
         rendered_view = cur_view;
         seq_first = 0; seq_last = 0; blits = 0; idle_skips = 0;
         first_misr = 0; last_misr = 0; prev_misr = 0; distinct_misrs = 0;
-        if (__atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE) == 0u) {
+        if (native_frames_now == 0u) {
           rect(0, 0, 1080, 2520, 0xff000000u);
           __asm__ volatile("dsb sy" ::: "memory");
         }
@@ -1233,9 +1243,10 @@ static void cover_desktop_worker(void *, wait_result_t) {
       __asm__ volatile("dsb sy" ::: "memory");
       last_hud_ms = now;
     }
-    if (pong_mfb_outer_native_enabled() != 0u &&
-        pong_mfb_active_timing_id() == ZIZHAN_MFB_TIMING_OUTER &&
-        __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE) > 0u) {
+    if (zizhan_outer_native_suppress_legacy_blit(
+            pong_mfb_outer_native_enabled(),
+            pong_mfb_active_timing_id(),
+            __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE))) {
       IOSleep(20);
       continue;
     }
@@ -1354,6 +1365,12 @@ extern "C" void zizhan_outer_wake_to_clock(void) {
   const int disp = zizhan_display_power_state ? zizhan_display_power_state() : -1;
   if (disp != 0 && zizhan_inner_panel_cover_mute) {
     (void)zizhan_inner_panel_cover_mute(1);
+  }
+  if (zizhan_outer_native_skip_legacy_clock_on_wake(
+          pong_mfb_outer_native_enabled(),
+          __atomic_load_n(&fold::native_frames_presented, __ATOMIC_ACQUIRE))) {
+    fold::switch_to_desktop();
+    return;
   }
   fold::arm_clock_window();
   __atomic_store_n(&fold::active_view, 1u, __ATOMIC_RELEASE);
@@ -1730,9 +1747,10 @@ static void outer_touch_worker(void *, wait_result_t) {
       }
     };
     auto dispatch_outer_raw = [&](const uint8_t raw[8], uint64_t ev_ms, bool pocket_chk) {
-      if (pong_mfb_outer_native_enabled() != 0u &&
-          pong_mfb_active_timing_id() == ZIZHAN_MFB_TIMING_OUTER &&
-          __atomic_load_n(&fold::native_frames_presented, __ATOMIC_ACQUIRE) > 0u) {
+      if (zizhan_outer_native_use_direct_touch(
+              pong_mfb_outer_native_enabled(),
+              pong_mfb_active_timing_id(),
+              __atomic_load_n(&fold::native_frames_presented, __ATOMIC_ACQUIRE))) {
         const auto d = zizhan_outer_touch::decode_event(raw, tracker.super_res, tracker.max_x, tracker.max_y);
         ++tracker.events;
         if (d.release_all) {

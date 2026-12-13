@@ -381,9 +381,24 @@ int main(void) {
 
     def test_outer_native_o2_patch_roundtrip(self):
         text = PATCH_0060.read_text()
+        # O3-FAIL-01 hard guard: O-2 must NEVER kill or signal backboardd
         self.assertNotIn("zizhan_o3_signal_backboardd", text)
+        self.assertNotIn("SIGTERM", text)
         self.assertIn("dispext0", text)
         self.assertIn("gOuterNative == 2", text)
+        self.assertIn("ExternalDisplay", text)
+        self.assertIn("kFBMethodGetDigitalOutState", text)
+        self.assertIn("notifyHotPlug", text)
+        # O3-FAIL-04 hard guard: gOuterNative == 2 branch must NOT mutate primary disp0 dimensions/surface
+        o2_block_m = re.search(
+            r"\+if \(gOuterNative == 2\) \{.*?\+\t\treturn 0;\n\+\t\}",
+            text.replace("+\tif (gOuterNative == 2)", "+if (gOuterNative == 2)"),
+            re.S,
+        )
+        self.assertIsNotNone(o2_block_m, "missing gOuterNative == 2 hotplug branch in 0060")
+        o2_block = o2_block_m.group(0)
+        for forbidden in ("fb->fWidth", "fb->fHeight", "fb->fDefaultSurface", "fb->fActiveTimingID"):
+            self.assertNotIn(forbidden, o2_block, f"O-2 branch must not mutate primary disp0 ({forbidden})")
         files = {}
         cur = None
         for line in text.splitlines():

@@ -373,9 +373,10 @@ static uint32_t clock_hold_s = 12;
 static uint32_t clock_synth_hold = 0;
 static volatile uint32_t lid_closed, hud_dirty, active_view, desktop_busy, system_asleep;
 static volatile uint32_t native_frames_presented = 0u;
-static volatile uint32_t native_vp_x = 0u, native_vp_y = 0u;
-static volatile uint32_t native_vp_w = ZIZHAN_OUTER_NATIVE_W, native_vp_h = ZIZHAN_OUTER_NATIVE_H;
+static volatile uint64_t native_vp_packed =
+    zizhan_outer_native_pack_viewport(0u, 0u, ZIZHAN_OUTER_NATIVE_W, ZIZHAN_OUTER_NATIVE_H);
 static volatile uint32_t native_vp_cleared = 0u;
+static volatile uint32_t native_present_busy = 0u;
 static volatile uint32_t cover_power_swallowed_down, cover_power_clicks;
 static volatile uint64_t wake_req_ms, cover_power_down_ms, clock_until_ms, desktop_enter_ms;
 
@@ -1033,6 +1034,9 @@ static void blank_cover(const char *reason) {
   const uint32_t prev = __atomic_exchange_n(&active_view, 0u, __ATOMIC_ACQ_REL);
   __atomic_store_n(&clock_until_ms, 0ull, __ATOMIC_RELEASE);
   __atomic_store_n(&desktop_busy, 0u, __ATOMIC_RELEASE);
+  for (unsigned w = 0u; w < 15u && __atomic_load_n(&native_present_busy, __ATOMIC_ACQUIRE) != 0u; ++w) {
+    IOSleep(10);
+  }
   __atomic_store_n(&native_vp_cleared, 0u, __ATOMIC_RELEASE);
   if (init()) {
     rect(0, 0, 1080, 2520, 0xff000000u);
@@ -1314,13 +1318,22 @@ static void cover_desktop_worker(void *, wait_result_t) {
 
 static int native_outer_present_swap(const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride,
                                      const int32_t src_rect[4], const int32_t dst_rect[4]) {
-  if (!pixels || !zizhan_outer_native_o2_should_present(1u, __atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE)) || !init()) {
+  if (!pixels) {
     return 0;
   }
-  const uint32_t prev_vx = __atomic_load_n(&native_vp_x, __ATOMIC_ACQUIRE);
-  const uint32_t prev_vy = __atomic_load_n(&native_vp_y, __ATOMIC_ACQUIRE);
-  const uint32_t prev_vw = __atomic_load_n(&native_vp_w, __ATOMIC_ACQUIRE);
-  const uint32_t prev_vh = __atomic_load_n(&native_vp_h, __ATOMIC_ACQUIRE);
+  __atomic_add_fetch(&native_present_busy, 1u, __ATOMIC_ACQ_REL);
+  if (!zizhan_outer_native_o2_can_present(
+          1u,
+          __atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&active_view, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE)) ||
+      !init()) {
+    __atomic_sub_fetch(&native_present_busy, 1u, __ATOMIC_RELEASE);
+    return 0;
+  }
+  uint32_t prev_vx = 0u, prev_vy = 0u, prev_vw = ZIZHAN_OUTER_NATIVE_W, prev_vh = ZIZHAN_OUTER_NATIVE_H;
+  zizhan_outer_native_unpack_viewport(
+      __atomic_load_n(&native_vp_packed, __ATOMIC_ACQUIRE), &prev_vx, &prev_vy, &prev_vw, &prev_vh);
   const uint32_t was_cleared = __atomic_load_n(&native_vp_cleared, __ATOMIC_ACQUIRE);
   int need_clear = (was_cleared == 0u) ? 1 : 0;
   if (!need_clear && dst_rect != nullptr && dst_rect[2] > 0 && dst_rect[3] > 0) {
@@ -1337,19 +1350,24 @@ static int native_outer_present_swap(const uint8_t *pixels, uint32_t w, uint32_t
       ZIZHAN_OUTER_NATIVE_W, ZIZHAN_OUTER_NATIVE_H, dst_rect,
       sc_q8, need_clear, &vx, &vy, &vw, &vh);
   if (rows == 0u) {
+    __atomic_sub_fetch(&native_present_busy, 1u, __ATOMIC_RELEASE);
     return 0;
   }
   __asm__ volatile("dsb sy" ::: "memory");
-  __atomic_store_n(&native_vp_x, vx, __ATOMIC_RELEASE);
-  __atomic_store_n(&native_vp_y, vy, __ATOMIC_RELEASE);
-  __atomic_store_n(&native_vp_w, vw, __ATOMIC_RELEASE);
-  __atomic_store_n(&native_vp_h, vh, __ATOMIC_RELEASE);
-  __atomic_store_n(&native_vp_cleared, 1u, __ATOMIC_RELEASE);
-  const uint32_t n = __atomic_add_fetch(&native_frames_presented, 1u, __ATOMIC_RELAXED);
-  if (n <= 4u || (n % 300u) == 0u) {
-    IOLog("ZIZHAN_OUTER_NATIVE: frame #%u %ux%u stride=%u dst=%u,%u %ux%u rows=%u scale_q8=%u\n",
-          n, w, h, stride, vx, vy, vw, vh, rows, sc_q8);
+  if (zizhan_outer_native_o2_can_present(
+          1u,
+          __atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&active_view, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE))) {
+    __atomic_store_n(&native_vp_packed, zizhan_outer_native_pack_viewport(vx, vy, vw, vh), __ATOMIC_RELEASE);
+    __atomic_store_n(&native_vp_cleared, 1u, __ATOMIC_RELEASE);
+    const uint32_t n = __atomic_add_fetch(&native_frames_presented, 1u, __ATOMIC_RELAXED);
+    if (n <= 4u || (n % 300u) == 0u) {
+      IOLog("ZIZHAN_OUTER_NATIVE: frame #%u %ux%u stride=%u dst=%u,%u %ux%u rows=%u scale_q8=%u\n",
+            n, w, h, stride, vx, vy, vw, vh, rows, sc_q8);
+    }
   }
+  __atomic_sub_fetch(&native_present_busy, 1u, __ATOMIC_RELEASE);
   return 1;
 }
 
@@ -1402,7 +1420,28 @@ extern "C" void zizhan_outer_wake_to_clock(void) {
   if (zizhan_outer_native_skip_legacy_clock_on_wake(
           pong_mfb_outer_native_enabled(),
           __atomic_load_n(&fold::native_frames_presented, __ATOMIC_ACQUIRE))) {
-    fold::switch_to_desktop();
+    /* Phase 58: Prepare muted cover-desktop view during kIOMessageSystemWillPowerOn without
+     * injecting a synthetic power key while userland tasks are still suspended; ZizhanSleep's
+     * kIOMessageSystemHasPoweredOn -> lightDisplayAfterWake() posts the wake press cleanly
+     * after tasks_system_resume() unfreezes backboardd/SpringBoard. */
+    const uint64_t now = fold::mono_ms();
+    __atomic_store_n(&fold::wake_req_ms, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&fold::desktop_enter_ms, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&fold::clock_until_ms, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&fold::native_vp_cleared, 0u, __ATOMIC_RELEASE);
+    if (pong_scanout_set_cover_redirect) {
+      pong_scanout_set_cover_redirect(1);
+    }
+    if (zizhan_inner_panel_cover_mute) {
+      (void)zizhan_inner_panel_cover_mute(1);
+    }
+    __atomic_store_n(&fold::active_view, fold::desktop_target_view(), __ATOMIC_RELEASE);
+    fold::sync_panel_power("sleep-wake-desktop");
+    if (pong_mfb_outer_native_enabled() != 0u) {
+      (void)pong_mfb_set_outer_mode(ZIZHAN_MFB_TIMING_OUTER);
+    }
+    IOLog("ZIZHAN_OUTER_FOLD: sleep-wake->desktop view=%u (deferred display wake)\n",
+          fold::desktop_target_view());
     return;
   }
   fold::arm_clock_window();
@@ -1465,23 +1504,27 @@ extern "C" void zizhan_outer_fold_show(int closed) {
   } else {
     __atomic_store_n(&fold::cover_power_clicks, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&fold::clock_until_ms, 0ull, __ATOMIC_RELEASE);
-    __atomic_store_n(&fold::native_vp_cleared, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&fold::native_vp_x, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&fold::native_vp_y, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&fold::native_vp_w, ZIZHAN_OUTER_NATIVE_W, __ATOMIC_RELEASE);
-    __atomic_store_n(&fold::native_vp_h, ZIZHAN_OUTER_NATIVE_H, __ATOMIC_RELEASE);
+    const uint32_t prev = __atomic_exchange_n(&fold::active_view, 0u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&fold::lid_closed, 0u, __ATOMIC_RELEASE);
     if (pong_mfb_outer_native_enabled() != 0u) {
-      __atomic_store_n(&fold::native_frames_presented, 0u, __ATOMIC_RELEASE);
       (void)pong_mfb_set_outer_mode(ZIZHAN_MFB_TIMING_INNER);
     }
-    const uint32_t prev = __atomic_exchange_n(&fold::active_view, 0u, __ATOMIC_ACQ_REL);
-    for (unsigned w = 0; w < 15 && __atomic_load_n(&fold::desktop_busy, __ATOMIC_ACQUIRE); ++w) {
+    for (unsigned w = 0; w < 15 &&
+         (__atomic_load_n(&fold::desktop_busy, __ATOMIC_ACQUIRE) != 0u ||
+          __atomic_load_n(&fold::native_present_busy, __ATOMIC_ACQUIRE) != 0u); ++w) {
       IOSleep(10);
+    }
+    __atomic_store_n(&fold::native_vp_cleared, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(
+        &fold::native_vp_packed,
+        zizhan_outer_native_pack_viewport(0u, 0u, ZIZHAN_OUTER_NATIVE_W, ZIZHAN_OUTER_NATIVE_H),
+        __ATOMIC_RELEASE);
+    if (pong_mfb_outer_native_enabled() != 0u) {
+      __atomic_store_n(&fold::native_frames_presented, 0u, __ATOMIC_RELEASE);
     }
     if (prev != 0u && fold::outer_panel_on) {
       fold::draw(false);
     }
-    __atomic_store_n(&fold::lid_closed, 0u, __ATOMIC_RELEASE);
     if (zizhan_inner_panel_cover_mute) {
       (void)zizhan_inner_panel_cover_mute(0);
     }
@@ -1824,14 +1867,14 @@ static void outer_touch_worker(void *, wait_result_t) {
             if (!d.valid_contact) {
               return;
             }
+            uint32_t vx = 0u, vy = 0u, vw = ZIZHAN_OUTER_NATIVE_W, vh = ZIZHAN_OUTER_NATIVE_H;
+            zizhan_outer_native_unpack_viewport(
+                __atomic_load_n(&fold::native_vp_packed, __ATOMIC_ACQUIRE), &vx, &vy, &vw, &vh);
             uint32_t nx = 0u, ny = 0u;
             if (!zizhan_outer_native_touch_norm_viewport(
                     d.raw_x, d.raw_y, tracker.max_x, tracker.max_y,
                     ZIZHAN_OUTER_NATIVE_W, ZIZHAN_OUTER_NATIVE_H,
-                    __atomic_load_n(&fold::native_vp_x, __ATOMIC_ACQUIRE),
-                    __atomic_load_n(&fold::native_vp_y, __ATOMIC_ACQUIRE),
-                    __atomic_load_n(&fold::native_vp_w, __ATOMIC_ACQUIRE),
-                    __atomic_load_n(&fold::native_vp_h, __ATOMIC_ACQUIRE),
+                    vx, vy, vw, vh,
                     &nx, &ny)) {
               return;
             }

@@ -291,6 +291,32 @@ int main() {
     assert(vy == 65535u);
   }
 
+  /* 12. Phase 58: O-2 sleep/blank present gate + lock-free 64-bit viewport pack/unpack */
+  {
+    /* Only presents when secondary_connected=1, lid_closed=1, active_view!=0, system_asleep=0 */
+    assert(zizhan_outer_native_o2_can_present(1u, 1u, 3u, 0u) == 1);
+    assert(zizhan_outer_native_o2_can_present(1u, 1u, 2u, 0u) == 1);
+    assert(zizhan_outer_native_o2_can_present(1u, 1u, 0u, 0u) == 0); /* blanked cover */
+    assert(zizhan_outer_native_o2_can_present(1u, 1u, 3u, 1u) == 0); /* system asleep */
+    assert(zizhan_outer_native_o2_can_present(1u, 0u, 3u, 0u) == 0); /* unfolded */
+    assert(zizhan_outer_native_o2_can_present(0u, 1u, 3u, 0u) == 0); /* dispext0 disconnected */
+
+    /* Atomic 64-bit viewport round-trip for centered clone, full panel, and 16-bit clamp */
+    uint32_t vx = 0u, vy = 0u, vw = 0u, vh = 0u;
+    const uint64_t p_clone = zizhan_outer_native_pack_viewport(0u, 781u, 1080u, 958u);
+    zizhan_outer_native_unpack_viewport(p_clone, &vx, &vy, &vw, &vh);
+    assert(vx == 0u && vy == 781u && vw == 1080u && vh == 958u);
+
+    const uint64_t p_full = zizhan_outer_native_pack_viewport(0u, 0u, 1080u, 2520u);
+    zizhan_outer_native_unpack_viewport(p_full, &vx, &vy, &vw, &vh);
+    assert(vx == 0u && vy == 0u && vw == 1080u && vh == 2520u);
+
+    const uint64_t p_clamp = zizhan_outer_native_pack_viewport(70000u, 65536u, 100000u, 0xffffffffu);
+    zizhan_outer_native_unpack_viewport(p_clamp, &vx, &vy, &vw, &vh);
+    assert(vx == 0xffffu && vy == 0xffffu && vw == 0xffffu && vh == 0xffffu);
+    zizhan_outer_native_unpack_viewport(p_clone, nullptr, nullptr, nullptr, nullptr);
+  }
+
   std::puts("PASS outer-native-o1");
   return 0;
 }

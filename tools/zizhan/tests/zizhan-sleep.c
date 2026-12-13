@@ -162,6 +162,19 @@ static void test_zizhan_sleep_plan(void)
     assert(zizhan_sleep_claim_user_wake(ZizhanWakeNone, 2u, 0, 0) == 0);
     assert(zizhan_sleep_claim_user_wake(ZizhanWakeDeadline, 1u, 0, 1) == 0);
 
+    /* Phase 58: Post-HasPoweredOn display-wake gate across unfolded + folded O-2/O-3 vs legacy Cover Clock */
+    assert(zizhan_sleep_should_light_display(0, 0u, ZizhanWakePower, 1u, 0, 0) == 1);
+    assert(zizhan_sleep_should_light_display(0, 0u, ZizhanWakeLid, 1u, 0, 0) == 1);
+    assert(zizhan_sleep_should_light_display(0, 0u, ZizhanWakeNone, 2u, 1, 0) == 1);
+    assert(zizhan_sleep_should_light_display(0, 0u, ZizhanWakeNone, 2u, 1, 1) == 0); /* unattended benchmark stays dark */
+    assert(zizhan_sleep_should_light_display(0, 0u, ZizhanWakeDeadline, 1u, 1, 0) == 0);
+    assert(zizhan_sleep_should_light_display(1, 0u, ZizhanWakePower, 1u, 1, 0) == 0); /* folded blank -> stays off */
+    assert(zizhan_sleep_should_light_display(1, 1u, ZizhanWakePower, 1u, 1, 0) == 0); /* folded legacy Cover Clock -> disp=0 */
+    assert(zizhan_sleep_should_light_display(1, 2u, ZizhanWakePower, 1u, 0, 0) == 1); /* folded O-2/O-3 desktop -> light (inner DSI0 cover-muted) */
+    assert(zizhan_sleep_should_light_display(1, 3u, ZizhanWakePower, 1u, 0, 0) == 1);
+    assert(zizhan_sleep_should_light_display(1, 3u, ZizhanWakeNone, 2u, 1, 0) == 0);  /* folded timer wake -> no display */
+    assert(zizhan_sleep_should_light_display(1, 3u, ZizhanWakeDeadline, 1u, 1, 0) == 0);
+
     /* Bare-phone hinge-only fold regression (no magnetic case -> GPIO62 reads open=0, while SLPI hinge
      * or outer fold state is closed=1): must still report effective lid closed so power-key wake lights
      * ONLY the outer cover clock (userWake=0, K-P1-05) and holds the 12 s cover clock window; conversely,

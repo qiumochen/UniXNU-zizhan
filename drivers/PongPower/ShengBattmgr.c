@@ -146,6 +146,7 @@ int sheng_battmgr_set_thermal_level(ShengBattmgr *b, uint8_t level)
     }
     if (b->chg_therm_wanted != level) {
         b->chg_therm_wanted = level;
+        b->chg_therm_synced = 0u;
         b->chg_therm_tries = 0u;
     }
     if ((b->chg_therm_synced && b->chg_therm_applied == level) || b->chg_therm_tries >= 3u) {
@@ -300,9 +301,14 @@ static int finish(ShengBattmgr *b)
 void sheng_battmgr_timeout(ShengBattmgr *b)
 {
     if (b->batt_set_in_flight) {
+        const uint8_t prop = b->batt_set_prop;
         b->batt_set_in_flight = 0u;
         b->batt_set_result = -60;
         b->timeouts++;
+        if (prop == ZIZHAN_BM_PROP_CHG_CTRL_LIM && b->chg_therm_tries < 3u &&
+            (!b->chg_therm_synced || b->chg_therm_applied != b->chg_therm_wanted)) {
+            b->chg_therm_due = 1u;
+        }
         return;
     }
     if (b->limit_in_flight) {
@@ -358,6 +364,9 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
                 b->fcc_applied_ua = b->fcc_limit_ua;
                 b->fcc_tries = 0u;
             }
+        } else if (b->batt_set_prop == ZIZHAN_BM_PROP_CHG_CTRL_LIM && b->chg_therm_tries < 3u &&
+                   (!b->chg_therm_synced || b->chg_therm_applied != b->chg_therm_wanted)) {
+            b->chg_therm_due = 1u;
         }
         b->batt_set_in_flight = 0u;
         return BmAnswer;

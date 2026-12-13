@@ -151,6 +151,41 @@ ZIZHAN_CAM_ISP: req=1 hw=1 raw10=1 isp_us=3400 raw_rgb=64/64/64 mean10=64 luma8=
         assert cp2.returncode == 2, cp2.stdout + cp2.stderr
 
 
+def test_phase57_metal_buf2_exif_and_audio_telemetry() -> None:
+    klog = BASE_LOCK + """
+ZIZHAN_CAM_ISP: req=1 hw=1 raw10=1 isp_us=3900 raw_rgb=215/402/248 mean10=294 luma8=124 exp=460 gain_q8=300 awb=480/416 dgain_q8=256
+""" + BASE_CLOSE
+    ulog = (
+        "Zizhan avcap18: METAL_ISP READY dev=PongAdrenoGPU out=960x720 post=1 mode=buf2 warmup_us=41200\n"
+        "Zizhan avcap18: METAL_ISP frame#1 metal_us=6800 post=1 cb=1.00 sharp=1.00 dgain=1.00 awb=1.87/1.63\n"
+        "Zizhan avcap18: METAL_ISP frame#15 metal_us=5100 post=1 cb=1.00 sharp=1.00 dgain=1.00 awb=1.87/1.63\n"
+        "Zizhan avcap18: METAL_ISP frame#30 metal_us=4900 post=1 cb=1.00 sharp=1.00 dgain=1.00 awb=1.87/1.63\n"
+        "Zizhan avcap18: PHOTO_EXIF ori=6 pos=1 lid=0 win_ori=1 bytes=248912\n"
+        "ZIZHAN_AUDIO_SESSION: WebKit.GPU retry_activate opts=0x0 err=-50 -> ok=1 err2=0\n"
+    )
+    parsed = grader.parse_camera_klog(klog, ulog, HEALTH_OK)
+    res = grader.grade_obs11(parsed)
+    assert res["verdict"] == "BRIGHT_PASS", res
+    m = res["metrics"]
+    assert m["metal_buf2_seen"] is True, m
+    assert m["metal_modes"] == ["buf2"], m
+    assert m["metal_warmup_us_max"] == 41200, m
+    assert m["metal_frame1_us"] == 6800, m
+    assert m["metal_us_p90"] == 6800, m
+    assert m["photo_exif_hits"] == 1 and m["photo_exif_orientations"] == [6], m
+    assert m["audio_retry_hits"] == 1 and m["audio_retry_ok"] == 1, m
+    assert not any("jit_stall" in n for n in res["notes"]), res
+
+    # Verify >=500 ms frame#1 JIT stall is surfaced as a diagnostic note
+    ulog_stall = (
+        "Zizhan avcap18: METAL_ISP READY dev=PongAdrenoGPU out=960x720 post=1 mode=buf2 warmup_us=0\n"
+        "Zizhan avcap18: METAL_ISP frame#1 metal_us=612000 post=1 cb=1.00 sharp=1.00 dgain=1.00 awb=1.87/1.63\n"
+        "Zizhan avcap18: METAL_ISP frame#15 metal_us=5200 post=1 cb=1.00 sharp=1.00 dgain=1.00 awb=1.87/1.63\n"
+    )
+    res_stall = grader.grade_obs11(grader.parse_camera_klog(klog, ulog_stall, HEALTH_OK))
+    assert any("metal_frame1_jit_stall" in n for n in res_stall["notes"]), res_stall
+
+
 def main() -> int:
     test_bright_scene_pass()
     test_dark_scene_hardware_only_distinguished()
@@ -158,7 +193,8 @@ def main() -> int:
     test_bright_awb_green_cast_and_saturation_rejected()
     test_bright_blurry_or_green_shot_rejected()
     test_crash_and_cli_exit_codes()
-    print("PASS: obs11-camera-grader (6/6 tests: bright PASS, dark hardware distinction, latency/AWB/sharpness/crash gates)")
+    test_phase57_metal_buf2_exif_and_audio_telemetry()
+    print("PASS: obs11-camera-grader (7/7 tests: bright PASS, dark hardware distinction, latency/AWB/sharpness/crash/Phase57 buf2+EXIF+audio gates)")
     return 0
 
 

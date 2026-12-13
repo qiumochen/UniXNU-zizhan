@@ -970,6 +970,14 @@ static void zscam_rec_stop(void) {
         if (!writer || !input || !path || frames == 0u) {
             fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO abort frames=%u lens=%d\n", frames, lens);
             fflush(stderr);
+            if (path) {
+                Class fm_cls = objc_lookUpClass("NSFileManager");
+                if (fm_cls) {
+                    id fm = ((id(*)(Class, SEL))objc_msgSend)(fm_cls, sel_registerName("defaultManager"));
+                    ((BOOL(*)(id, SEL, id, id *))objc_msgSend)(
+                        fm, sel_registerName("removeItemAtPath:error:"), path, NULL);
+                }
+            }
             zscam_rec_release_writer_locked();
             dispatch_async(dispatch_get_main_queue(), ^{
                 zscam_update_ui();
@@ -1035,6 +1043,11 @@ static void zscam_rec_stop(void) {
                 fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO fail status=%ld bytes=%lu frames=%u\n",
                         st, fsize, frames);
                 fflush(stderr);
+                if (fm_cls) {
+                    id fm = ((id(*)(Class, SEL))objc_msgSend)(fm_cls, sel_registerName("defaultManager"));
+                    ((BOOL(*)(id, SEL, id, id *))objc_msgSend)(
+                        fm, sel_registerName("removeItemAtPath:error:"), path, NULL);
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     zscam_update_ui();
                     if (thumb) {
@@ -1055,21 +1068,26 @@ static void zscam_rec_start(void) {
         return;
     }
     g_zscam.rec_seq++;
-    unsigned seq = g_zscam.rec_seq;
-    g_zscam.rec_frames = 0u;
-    g_zscam.rec_start_us = zscam_mono_us();
-    g_zscam.rec_last_frame_us = 0ull;
-    g_zscam.rec_last_pts_us = 0ull;
-    g_zscam.rec_win_ori = zcam_current_win_ori_safe();
-    g_zscam.rec_lid_closed = (int)(((uint32_t)zizhan_cam_ctl_query() >> 6) & 1u);
-    {
-        const int unmirror_front = boot_option("zizhan_cam_front_unmirror=1") ? 1 : 0;
-        const int exif_ori = zizhan_cam_photo_exif_orientation(
-            g_zscam.rec_lid_closed, g_zscam.rec_win_ori, g_zscam.active_tag, unmirror_front);
-        g_zscam.rec_thumb_ui_ori = zizhan_cam_uiimage_orientation_for_exif(exif_ori);
-    }
+    const unsigned seq = g_zscam.rec_seq;
+    const uint64_t start_us = zscam_mono_us();
+    const long win_ori = zcam_current_win_ori_safe();
+    const int lid_closed = (int)(((uint32_t)zizhan_cam_ctl_query() >> 6) & 1u);
+    const int unmirror_front = boot_option("zizhan_cam_front_unmirror=1") ? 1 : 0;
+    const int exif_ori = zizhan_cam_photo_exif_orientation(
+        lid_closed, win_ori, g_zscam.active_tag, unmirror_front);
+    const long thumb_ui_ori = zizhan_cam_uiimage_orientation_for_exif(exif_ori);
+    const int lens_tag = g_zscam.active_tag;
+    /* Phase 58: Serialize all mutable recording state + rec_active=1 strictly on serial rec_queue
+     * so rapid stop->start never races an already-queued zscam_video_sample against the old writer. */
     dispatch_async(g_zscam.rec_queue, ^{
         zscam_rec_release_writer_locked();
+        g_zscam.rec_frames = 0u;
+        g_zscam.rec_start_us = start_us;
+        g_zscam.rec_last_frame_us = 0ull;
+        g_zscam.rec_last_pts_us = 0ull;
+        g_zscam.rec_win_ori = win_ori;
+        g_zscam.rec_lid_closed = lid_closed;
+        g_zscam.rec_thumb_ui_ori = thumb_ui_ori;
         const char *tdir = NULL;
         typedef id (*NsTmpDirFn)(void);
         NsTmpDirFn fn_tmp = (NsTmpDirFn)zscam_dlsym_fw(
@@ -1095,7 +1113,7 @@ static void zscam_rec_start(void) {
             });
             return;
         }
-        zavmux_init(&g_zscam.rec_avmux, g_zscam.rec_start_us, true);
+        zavmux_init(&g_zscam.rec_avmux, start_us, true);
         char pbuf[512];
         if (!zscam_build_rec_path(safe_dir, seq, pbuf, sizeof(pbuf))) {
             snprintf(pbuf, sizeof(pbuf), "/tmp/zizhan_cam_rec_%u.mov", seq);
@@ -1111,11 +1129,13 @@ static void zscam_rec_start(void) {
                     fm, sel_registerName("removeItemAtPath:error:"), path, NULL);
             }
         }
+        __atomic_store_n(&g_zscam.rec_active, 1, __ATOMIC_RELEASE);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            zscam_update_ui();
+        });
     });
-    __atomic_store_n(&g_zscam.rec_active, 1, __ATOMIC_RELEASE);
-    zscam_update_ui();
     fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO start seq=%u lens=%d codec=sw-mjpeg-lpcm-passthrough\n",
-            seq, g_zscam.active_tag);
+            seq, lens_tag);
     fflush(stderr);
 }
 

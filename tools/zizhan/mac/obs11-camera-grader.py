@@ -74,8 +74,17 @@ RE_CAM_ISP = re.compile(
     r"raw_rgb=(\d+)/(\d+)/(\d+)\s+mean10=(\d+)\s+luma8=(\d+)\s+"
     r"exp=(\d+)\s+gain_q8=(\d+)\s+awb=(\d+)/(\d+)\s+dgain_q8=(\d+)"
 )
+RE_METAL_ISP_READY = re.compile(
+    r"METAL_ISP\s+READY\s+dev=([^\r\n]+?)\s+out=(\d+)x(\d+)\s+post=(\d+)(?:\s+mode=([a-z0-9_]+))?(?:\s+warmup_us=(\d+))?"
+)
 RE_METAL_ISP = re.compile(
     r"METAL_ISP\s+frame#(\d+)\s+metal_us=(\d+)\s+post=(\d+).*?awb=([0-9.]+)/([0-9.]+)"
+)
+RE_PHOTO_EXIF = re.compile(
+    r"PHOTO_EXIF\s+ori=(\d+)\s+pos=(\d+)\s+lid=(\d+)\s+win_ori=(\d+)(?:\s+bytes=(\d+))?"
+)
+RE_AUDIO_RETRY = re.compile(
+    r"ZIZHAN_AUDIO_SESSION:\s+(\S+)\s+retry_activate2?\b[^\r\n]*->\s*ok=(\d+)"
 )
 RE_SMMU_TEARDOWN = re.compile(r"ZIZHAN_CAM_CAP:\s+SMMU teardown.*?disabled=(\d+)")
 RE_CRASH_COUNT = re.compile(r"(?:Crashes|crashes)\s*[:=]\s*(\d+)")
@@ -145,14 +154,43 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
             "dgain_q8": int(m.group(14)),
         })
 
+    combined_ul = userland_log + "\n" + klog_text
+    metal_ready = []
+    for m in RE_METAL_ISP_READY.finditer(combined_ul):
+        metal_ready.append({
+            "dev": m.group(1).strip(),
+            "out_w": int(m.group(2)),
+            "out_h": int(m.group(3)),
+            "post": int(m.group(4)),
+            "mode": m.group(5) or "legacy",
+            "warmup_us": int(m.group(6)) if m.group(6) else None,
+        })
+
     metal_samples = []
-    for m in RE_METAL_ISP.finditer(userland_log + "\n" + klog_text):
+    for m in RE_METAL_ISP.finditer(combined_ul):
         metal_samples.append({
             "frame": int(m.group(1)),
             "metal_us": int(m.group(2)),
             "post": int(m.group(3)),
             "awb_r": float(m.group(4)),
             "awb_b": float(m.group(5)),
+        })
+
+    photo_exif_events = []
+    for m in RE_PHOTO_EXIF.finditer(combined_ul):
+        photo_exif_events.append({
+            "ori": int(m.group(1)),
+            "pos": int(m.group(2)),
+            "lid": int(m.group(3)),
+            "win_ori": int(m.group(4)),
+            "bytes": int(m.group(5)) if m.group(5) else None,
+        })
+
+    audio_retry_events = []
+    for m in RE_AUDIO_RETRY.finditer(combined_ul):
+        audio_retry_events.append({
+            "proc": m.group(1),
+            "ok": int(m.group(2)),
         })
 
     smmu_teardowns = [int(m.group(1)) for m in RE_SMMU_TEARDOWN.finditer(klog_text)]
@@ -173,7 +211,10 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
         "af_locks": af_locks,
         "raw10_modes": raw10_modes,
         "isp_samples": isp_samples,
+        "metal_ready": metal_ready,
         "metal_samples": metal_samples,
+        "photo_exif_events": photo_exif_events,
+        "audio_retry_events": audio_retry_events,
         "smmu_teardown_disabled": smmu_teardowns,
         "crashes": crashes,
         "health_pass": health_pass,
@@ -332,13 +373,28 @@ def grade_obs11(
         if isp_us_p90 >= MAX_ISP_US:
             hard_failures.append(f"isp_us_p90={isp_us_p90} >= {MAX_ISP_US}")
 
+    metal_ready = parsed.get("metal_ready", [])
+    metal_modes = [r["mode"] for r in metal_ready]
+    metal_warmup_vals = [r["warmup_us"] for r in metal_ready if r.get("warmup_us") is not None]
     metal_samples = parsed.get("metal_samples", [])
     metal_us_median = None
+    metal_us_p90 = None
+    metal_frame1_us = None
     if metal_samples:
         mvals = sorted(s["metal_us"] for s in metal_samples)
         metal_us_median = round(statistics.median(mvals), 1)
+        mp90_idx = min(len(mvals) - 1, int(round(0.9 * (len(mvals) - 1))))
+        metal_us_p90 = mvals[mp90_idx]
+        f1 = [s["metal_us"] for s in metal_samples if s["frame"] == 1]
+        if f1:
+            metal_frame1_us = f1[0]
+            if metal_frame1_us >= 500_000:
+                notes.append(f"metal_frame1_jit_stall_us={metal_frame1_us} (>=500000)")
         if metal_us_median >= MAX_METAL_US:
             hard_failures.append(f"metal_us_median={metal_us_median} >= {MAX_METAL_US}")
+
+    photo_exif_events = parsed.get("photo_exif_events", [])
+    audio_retry_events = parsed.get("audio_retry_events", [])
 
     # 3. Illumination detection (dark scene vs bright scene)
     max_luma8 = max((s["luma8"] for s in settled), default=0)
@@ -441,7 +497,16 @@ def grade_obs11(
             "isp_samples_count": len(isp_main),
             "isp_us_median": isp_us_median,
             "isp_us_p90": isp_us_p90,
+            "metal_modes": metal_modes,
+            "metal_buf2_seen": "buf2" in metal_modes,
+            "metal_warmup_us_max": max(metal_warmup_vals) if metal_warmup_vals else None,
             "metal_us_median": metal_us_median,
+            "metal_us_p90": metal_us_p90,
+            "metal_frame1_us": metal_frame1_us,
+            "photo_exif_hits": len(photo_exif_events),
+            "photo_exif_orientations": sorted({e["ori"] for e in photo_exif_events}),
+            "audio_retry_hits": len(audio_retry_events),
+            "audio_retry_ok": sum(1 for e in audio_retry_events if e["ok"] == 1),
             "max_luma8": max_luma8,
             "max_mean10": max_mean10,
             "last_awb_q8": (

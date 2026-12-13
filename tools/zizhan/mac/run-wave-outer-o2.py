@@ -22,11 +22,26 @@ import urllib.request
 
 
 def analyze_o2_klog(klog: str) -> dict:
-    """Extract structured DU-812 O-2 health telemetry from a klog snapshot."""
+    """Extract structured DU-812 O-2 + Carbon R7 health telemetry from a klog snapshot."""
     dispext_registered = "O-2 secondary dispext0 registered" in klog
     dispext_opened_by = re.findall(r"O-2 dispext0 UserClient opened by ([^\s]+)", klog)
     dispext_swaps = [int(m) for m in re.findall(r"O-2 dispext0 swap #(\d+)", klog)]
     hotplug_events = re.findall(r"O-2 dispext0 hotplug connected=(\d+) sec=(\d+) hp=(\d+)", klog)
+    set_dev_indices = [int(m) for m in re.findall(r"O-2 dispext0 SetDisplayDevice idx=(\d+)", klog)]
+    digital_out_acks = len(re.findall(r"O-2 dispext0 SetDigitalOutMode ack", klog))
+    external0_seen = bool(re.search(r"\bexternal-0\b", klog))
+    swap_dest_rects: list[str] = []
+    for x, y, w, h in re.findall(
+        r"(?:O-2 dispext0 swap #\d+|ZIZHAN_OUTER_NATIVE:\s+frame\s+#\d+)[^\r\n]*\bdst=(-?\d+),(-?\d+)\s+(\d+)x(\d+)",
+        klog,
+    ):
+        rect = f"{{{x},{y},{w},{h}}}"
+        if rect not in swap_dest_rects:
+            swap_dest_rects.append(rect)
+    for x, y, w, h in re.findall(r"SWAP_DEST=\{(-?\d+),(-?\d+),(\d+),(\d+)\}", klog):
+        rect = f"{{{x},{y},{w},{h}}}"
+        if rect not in swap_dest_rects:
+            swap_dest_rects.append(rect)
     o3_kills = len(re.findall(r"O-3 soft-reload backboardd", klog))
     legacy_clock_flashes = len(re.findall(r"blank->clock|sleep-wake-clock", klog))
     stray_sleep_bounces = len(re.findall(r"desktop-display-off|toggle desktop->clock", klog))
@@ -38,6 +53,13 @@ def analyze_o2_klog(klog: str) -> dict:
         "dispext0_swap_max": max(dispext_swaps) if dispext_swaps else 0,
         "hotplug_count": len(hotplug_events),
         "hotplug_connected_values": [int(c) for c, _, _ in hotplug_events],
+        "set_display_device_indices": set_dev_indices,
+        "set_display_device_idx2_seen": 2 in set_dev_indices,
+        "digital_out_mode_acks": digital_out_acks,
+        "external0_seen": external0_seen,
+        "swap_dest_rects": swap_dest_rects,
+        "centered_clone_dest_seen": "{0,781,1080,958}" in swap_dest_rects,
+        "full_panel_dest_seen": "{0,0,1080,2520}" in swap_dest_rects,
         "native_frame_max": max(native_frames) if native_frames else 0,
         "o3_backboardd_kills": o3_kills,
         "legacy_clock_flashes": legacy_clock_flashes,
@@ -79,6 +101,14 @@ def evaluate_o2_verdict(
         "checks": checks,
         "dispext0_discovered_by_userland": len(klog_stats["dispext0_clients"]) > 0,
         "dispext0_presenting_frames": klog_stats["dispext0_swap_max"] > 0,
+        "carbon_r7_telemetry": {
+            "set_display_device_idx2_seen": bool(klog_stats.get("set_display_device_idx2_seen")),
+            "digital_out_mode_acks": int(klog_stats.get("digital_out_mode_acks", 0)),
+            "external0_seen": bool(klog_stats.get("external0_seen")),
+            "swap_dest_rects": list(klog_stats.get("swap_dest_rects", [])),
+            "centered_clone_dest_seen": bool(klog_stats.get("centered_clone_dest_seen")),
+            "full_panel_dest_seen": bool(klog_stats.get("full_panel_dest_seen")),
+        },
     }
 
 
@@ -110,7 +140,7 @@ class OuterO2Client:
         return json.loads(data.decode("utf-8"))
 
     def fold(self, state: str) -> dict:
-        _, _, data = self._req("POST", "/api/fold?" + urllib.parse.urlencode({"state": state}))
+        _, _, data = self._req("POST", "/api/input?" + urllib.parse.urlencode({"op": "fold", "state": state}))
         return json.loads(data.decode("utf-8"))
 
     def sysctl_set(self, name: str, value: str) -> dict:
@@ -161,7 +191,7 @@ def run_wave_outer_o2(
     report: dict = {"mode": "O-2", "out_dir": str(out_dir)}
 
     st0 = cli.status()
-    sb_before = int(st0.get("sb_execs", 0))
+    sb_before = int(st0.get("hot_ui_sb_execs", st0.get("sb_execs", 0)))
     report["status_initial"] = st0
 
     cli.open_action("unlock")
@@ -189,7 +219,7 @@ def run_wave_outer_o2(
     report["shot_folded_outer"] = cli.screenshot(shots_dir / "02-o2-folded-outer.png", panel="outer")
 
     # Real-user unfold -> verify inner display alive & :8089 responsive (O3-FAIL-04 guard)
-    zc_before_unfold = int(st_folded.get("zc_tag", 0))
+    zc_before_unfold = int(st_folded.get("zc_flipped_tag", st_folded.get("zc_tag", 0)))
     report["fold_open"] = cli.fold("open")
     if settle_s > 0:
         time.sleep(settle_s)
@@ -216,11 +246,12 @@ def run_wave_outer_o2(
 
     stats = analyze_o2_klog(klog)
     report["o2_klog"] = stats
-    zc_after = int(st_unfolded_2.get("zc_tag", 0))
+    zc_after = int(st_unfolded_2.get("zc_flipped_tag", st_unfolded_2.get("zc_tag", 0)))
+    sb_after = int(st_unfolded_2.get("hot_ui_sb_execs", st_unfolded_2.get("sb_execs", 0)))
     verdict = evaluate_o2_verdict(
         stats,
         sb_execs_before=sb_before,
-        sb_execs_after=int(st_unfolded_2.get("sb_execs", 0)),
+        sb_execs_after=sb_after,
         folded_hold_inner_pwr_ok=(int(st_folded.get("inner_display_pwr", 0)) == 1),
         unfolded_inner_pwr_ok=(int(st_unfolded_2.get("inner_display_pwr", 0)) == 1),
         unfolded_zc_advanced=(zc_after >= zc_before_unfold and zc_after > 0),

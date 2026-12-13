@@ -45,9 +45,11 @@ class TestRunWaveOuterO2(unittest.TestCase):
             "klog": (
                 "Darwin Kernel Version 24.6.0\n"
                 "MiniIOMobileFramebuffer: O-2 secondary dispext0 registered (1080x2520 @ 120 Hz, id=2)\n"
-                "MiniIOMobileFramebuffer: O-2 dispext0 UserClient opened by backboardd[72]\n"
-                "MiniIOMobileFramebuffer: O-2 dispext0 swap #1 1080x2520 stride=4352 outerFn=1\n"
-                "MiniIOMobileFramebuffer: O-2 dispext0 swap #42 1080x2520 stride=4352 outerFn=1\n"
+                "MiniIOMobileFramebuffer: O-2 dispext0 UserClient opened by backboardd[72] (external-0)\n"
+                "MiniIOMobileFramebuffer: O-2 dispext0 SetDisplayDevice idx=2\n"
+                "MiniIOMobileFramebuffer: O-2 dispext0 SetDigitalOutMode ack (1,2 -> 1080x2520)\n"
+                "MiniIOMobileFramebuffer: O-2 dispext0 swap #1 1080x2520 stride=4352 src=0,0 1080x958 dst=0,781 1080x958 outerFn=1\n"
+                "MiniIOMobileFramebuffer: O-2 dispext0 swap #42 1080x2520 stride=4352 src=0,0 1080x2520 dst=0,0 1080x2520 outerFn=1\n"
                 "MiniIOMobileFramebuffer: O-2 dispext0 hotplug connected=0 sec=1 hp=1 (no backboardd kill)\n"
                 "MiniIOMobileFramebuffer: O-2 dispext0 hotplug connected=1 sec=1 hp=1 (no backboardd kill)\n"
                 "ZIZHAN_OUTER_NATIVE: frame #1 1080x2520 stride=4352 rows=2520 scale_q8=256\n"
@@ -64,8 +66,8 @@ class TestRunWaveOuterO2(unittest.TestCase):
                     state["zc_tag"] += 5
                     body = (
                         f'{{"ok":true,"inner_display_pwr":{state["inner_pwr"]},'
-                        f'"lid_closed":{state["lid_closed"]},"sb_execs":{state["sb_execs"]},'
-                        f'"zc_tag":{state["zc_tag"]}}}'
+                        f'"lid_closed":{state["lid_closed"]},"hot_ui_sb_execs":{state["sb_execs"]},'
+                        f'"zc_flipped_tag":{state["zc_tag"]}}}'
                     )
                     self.send_response(200)
                     self.end_headers()
@@ -91,7 +93,7 @@ class TestRunWaveOuterO2(unittest.TestCase):
             def do_POST(self):
                 p = urllib.parse.urlparse(self.path)
                 qs = urllib.parse.parse_qs(p.query)
-                if p.path == "/api/fold":
+                if p.path == "/api/input" and (qs.get("op") or [""])[0] == "fold":
                     st = (qs.get("state") or [""])[0]
                     state["fold_calls"].append(st)
                     if st == "closed":
@@ -115,6 +117,12 @@ class TestRunWaveOuterO2(unittest.TestCase):
                 self.assertTrue(r1["ok"])
                 self.assertTrue(r1["verdict"]["dispext0_discovered_by_userland"])
                 self.assertTrue(r1["verdict"]["dispext0_presenting_frames"])
+                r7 = r1["verdict"]["carbon_r7_telemetry"]
+                self.assertTrue(r7["set_display_device_idx2_seen"])
+                self.assertTrue(r7["external0_seen"])
+                self.assertEqual(r7["digital_out_mode_acks"], 1)
+                self.assertTrue(r7["centered_clone_dest_seen"])
+                self.assertTrue(r7["full_panel_dest_seen"])
                 self.assertEqual(state["fold_calls"], ["closed", "open", "auto"])
                 self.assertEqual(
                     state["sysctl_calls"],

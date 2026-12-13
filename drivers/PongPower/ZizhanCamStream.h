@@ -574,7 +574,7 @@ struct StreamSession {
         break;
       }
       IOSleep(12);
-      if (!waitNextRawFrame(kOvSlot1Iova, 90u)) {
+      if (!waitNextRawFrame(kOvSlot1Iova, useIfe0 ? 450u : 90u)) {
         continue;
       }
       const uint32_t readyIova = activeIfe0ConsumedIova(kOvSlot1Iova);
@@ -597,7 +597,7 @@ struct StreamSession {
         break;
       }
       IOSleep(10);
-      if (!waitNextRawFrame(kOvSlot1Iova, 90u)) {
+      if (!waitNextRawFrame(kOvSlot1Iova, useIfe0 ? 450u : 90u)) {
         continue;
       }
       const uint32_t readyIova = activeIfe0ConsumedIova(kOvSlot1Iova);
@@ -968,17 +968,22 @@ struct StreamSession {
         return false;
       }
 
-      /* Sweep L18 C-PHY + VFE_0 WM24 canonical mode=5 (v39 proved IFE0_TPG 1364x64 stride=1712
-       * PASS ok=1 bd=0x4000 viol=0 ovf=0, while IMX766 2048x1536 stride=2560 @ 1396.8 Msps hit
-       * WM24 ovf at exact fz=0x800 = 2048 B in Line 0). Single-boot 3-way split:
-       *   0: 2048x1536 (stride=2560) full-rate 1396.8 Msps (0x030b=2, prof=1) + MC0 DDR boost + PDAF off
-       *   1: 2048x1536 (stride=2560) half-rate 698.4 Msps (0x030b=4 post-VCO div, prof=0, 0.60 GB/s)
-       *   2: 1600x1200 (stride=2000 < 2048 B) center crop + half-rate 698.4 Msps (0x030b=4, prof=0). */
-      struct CphyCand { uint8_t prof; uint8_t settle; uint16_t lanes; int mode; uint16_t w; uint16_t h; uint16_t stride; uint8_t opSysDiv; };
+      /* Sweep L18 C-PHY + VFE_0 WM24 canonical mode=5:
+       *   v40 proved IFE0_TPG 2048x64 PASS (ok=1 bd=0x4000 viol=0 ovf=0) AND IMX766 2048x1536 @
+       *   0x030b=4 (prof=0) wrote 2,050,560 B = 801 contiguous lines with viol=0, ovf=0, crc=0 in
+       *   160 ms (merely cut off before line 1536 at ~307 ms). Single-boot 3-way lock:
+       *   0: 2048x1536 960 Msps (0x030b=2, 0x030e/0f=200, 0x0303=2, prof=2, 30 fps)
+       *   1: 2048x1536 720 Msps (0x030b=2, 0x030e/0f=150, 0x0303=4, prof=0, 15 fps matched IVT/IOP)
+       *   2: 2048x1536 698 Msps (0x030b=4, 0x030e/0f=291, 0x0303=4, prof=0, v40 proven ovf=0 path). */
+      struct CphyCand {
+        uint8_t prof; uint8_t settle; uint16_t lanes; int mode;
+        uint16_t w; uint16_t h; uint16_t stride;
+        uint8_t opSysDiv; uint8_t vtSysDiv; uint16_t opPllMult; uint16_t waitMs;
+      };
       const CphyCand cphyCands[] = {
-        {1u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x02u},
-        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x04u},
-        {0u, 0x15u, 0x0210u, 5, 1600u, 1200u, 2000u, 0x04u}
+        {2u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x02u, 0x02u, 200u, 450u},
+        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x02u, 0x02u, 150u, 450u},
+        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x04u, 0x02u, 291u, 600u}
       };
       const unsigned candCount = useIfe0 ? 3u : 2u;
       const unsigned startCand = (sCachedImx766Cand >= 0 && (unsigned)sCachedImx766Cand < candCount)
@@ -1012,8 +1017,10 @@ struct StreamSession {
           const uint16_t xOff = (uint16_t)((2048u - rawW) / 2u);
           const uint16_t yOff = (uint16_t)((1536u - rawH) / 2u);
           const ZizhanCciReg8 candRegs[] = {
-            {0x3070u, 0x00u}, {0x3080u, 0x00u}, /* disable interleaved dt=0x30 PDAF packets */
-            {0x030bu, cphyCands[ci].opSysDiv},  /* C-PHY OP_SYS_CLK_DIV (VCO=2793.6 MHz): 2=1396.8, 4=698.4 Msps */
+            {0x0303u, cphyCands[ci].vtSysDiv},  /* IVT_SYS_CLK_DIV: 2=30fps, 4=15fps */
+            {0x030bu, cphyCands[ci].opSysDiv},  /* C-PHY OP_SYS_CLK_DIV: 2 or 4 */
+            {0x030eu, (uint8_t)(cphyCands[ci].opPllMult >> 8)},
+            {0x030fu, (uint8_t)(cphyCands[ci].opPllMult & 0xffu)},
             {0x0408u, (uint8_t)(xOff >> 8)}, {0x0409u, (uint8_t)(xOff & 0xffu)},
             {0x040au, (uint8_t)(yOff >> 8)}, {0x040bu, (uint8_t)(yOff & 0xffu)},
             {0x040cu, (uint8_t)(rawW >> 8)}, {0x040du, (uint8_t)(rawW & 0xffu)},
@@ -1052,7 +1059,7 @@ struct StreamSession {
         }
         (void)zizhan_cci_write16_u8_m(&cciOps, 0u, cciAddr, 0x0100u, 0x01u);
         streaming = true;
-        gotFirst = waitImx766Frame(160u);
+        gotFirst = waitImx766Frame(useIfe0 ? cphyCands[ci].waitMs : 160u);
         if (!gotFirst && !zizhan_sleep_in_progress()) {
           ZizhanCsidSnapshot snap;
           zizhan_csid_lite_snapshot(&csidOps, &snap);
@@ -1325,7 +1332,7 @@ struct StreamSession {
     bool done = (slotIdx == 0u) && bufDoneReady();
     if (!done) {
       if (slotIdx > 0u || useIfe0) {
-        done = waitNextRawFrame(dstIova, 180u);
+        done = waitNextRawFrame(dstIova, useIfe0 ? 600u : 180u);
       } else {
         for (unsigned ms = 0; ms < 180u; ++ms) {
           IOSleep(1);

@@ -1179,7 +1179,19 @@ static id zcam_encode_jpeg_from_cgimage(CGImageRef img) {
     if (!mdata) return nil;
     CFTypeRef dest = p_CGImageDestinationCreateWithData(mdata, CFSTR("public.jpeg"), 1, NULL);
     if (!dest) { CFRelease(mdata); return nil; }
-    p_CGImageDestinationAddImage(dest, img, NULL);
+    /* OBS-11: Explicit 0.92 high-quality JPEG compression prevents text ringing/block artifacts. */
+    CFDictionaryRef opts = NULL;
+    double quality = 0.92;
+    CFNumberRef qnum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &quality);
+    if (qnum) {
+        const void *keys[1] = { CFSTR("kCGImageDestinationLossyCompressionQuality") };
+        const void *vals[1] = { qnum };
+        opts = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                  &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFRelease(qnum);
+    }
+    p_CGImageDestinationAddImage(dest, img, opts);
+    if (opts) { CFRelease(opts); }
     const bool ok = p_CGImageDestinationFinalize(dest);
     CFRelease(dest);
     if (!ok) { CFRelease(mdata); return nil; }

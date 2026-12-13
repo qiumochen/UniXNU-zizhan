@@ -531,6 +531,55 @@ static inline int zizhan_outer_native_o2_should_present(uint32_t secondary_conne
   return (secondary_connected != 0u && lid_closed != 0u) ? 1 : 0;
 }
 
+/* Phase 58: Full sleep/blank-aware O-2 dispext0 present gate. Prevents in-flight
+ * CAWindowServer fade-out/pre-sleep swaps from overwriting a blanked cover (active_view==0)
+ * or sleeping system (system_asleep!=0) in VIG2 DRAM and clobbering native_vp_cleared. */
+static inline int zizhan_outer_native_o2_can_present(uint32_t secondary_connected,
+                                                     uint32_t lid_closed,
+                                                     uint32_t active_view,
+                                                     uint32_t system_asleep)
+{
+  if (!zizhan_outer_native_o2_should_present(secondary_connected, lid_closed)) {
+    return 0;
+  }
+  return (active_view != 0u && system_asleep == 0u) ? 1 : 0;
+}
+
+/* Phase 58: Lock-free 64-bit packed viewport rectangle (4 x uint16_t) so outer_touch_worker
+ * never reads a torn {vx, vy, vw, vh} tuple while dispext0 switches between centered clone
+ * ({0, 781, 1080, 958}) and full-panel ({0, 0, 1080, 2520}). */
+static inline uint64_t zizhan_outer_native_pack_viewport(uint32_t vx,
+                                                         uint32_t vy,
+                                                         uint32_t vw,
+                                                         uint32_t vh)
+{
+  const uint64_t x = (vx > 0xffffu) ? 0xffffull : (uint64_t)vx;
+  const uint64_t y = (vy > 0xffffu) ? 0xffffull : (uint64_t)vy;
+  const uint64_t w = (vw > 0xffffu) ? 0xffffull : (uint64_t)vw;
+  const uint64_t h = (vh > 0xffffu) ? 0xffffull : (uint64_t)vh;
+  return x | (y << 16) | (w << 32) | (h << 48);
+}
+
+static inline void zizhan_outer_native_unpack_viewport(uint64_t packed,
+                                                       uint32_t *out_vx,
+                                                       uint32_t *out_vy,
+                                                       uint32_t *out_vw,
+                                                       uint32_t *out_vh)
+{
+  if (out_vx != NULL) {
+    *out_vx = (uint32_t)(packed & 0xffffull);
+  }
+  if (out_vy != NULL) {
+    *out_vy = (uint32_t)((packed >> 16) & 0xffffull);
+  }
+  if (out_vw != NULL) {
+    *out_vw = (uint32_t)((packed >> 32) & 0xffffull);
+  }
+  if (out_vh != NULL) {
+    *out_vh = (uint32_t)((packed >> 48) & 0xffffull);
+  }
+}
+
 enum {
   ZIZHAN_OUTER_PK_WAKE_CLOCK        = 1u,
   ZIZHAN_OUTER_PK_WAKE_DESKTOP      = 2u,

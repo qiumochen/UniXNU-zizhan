@@ -313,6 +313,53 @@ int main(void) {
         assert(bf.fcc_applied_ua == 2000000u);
     }
 
-    printf("PASS sheng-battmgr: Xiaomi SM8475/SM8550 OEM maps, 16B ACK, level-0 idempotency, fcc_tries<3 cap, and timeout recovery\n");
+    /* 7. Phase 58: Thermal level release (3 -> 0) survives transient GLINK timeout + NACK with bounded 3-try retry */
+    {
+        ShengBattmgr bt;
+        uint8_t set_req[SHENG_BATTMGR_REQUEST_BYTES], ack16[16];
+        sheng_battmgr_init(&bt);
+        bt.board_get = ShengBmBoardZizhan;
+
+        /* First sync level 3 cleanly */
+        assert(sheng_battmgr_set_thermal_level(&bt, 3u) == 0);
+        assert(sheng_battmgr_next(&bt, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        make_set_ack16(ack16, SHENG_BATTMGR_OP_BATTERY_SET, 0u);
+        assert(sheng_battmgr_receive(&bt, ack16, sizeof ack16) == BmAnswer);
+        assert(bt.chg_therm_synced == 1u && bt.chg_therm_applied == 3u);
+
+        /* Cool-down release 3 -> 0: chg_therm_synced MUST clear immediately on target change */
+        assert(sheng_battmgr_set_thermal_level(&bt, 0u) == 0);
+        assert(bt.chg_therm_synced == 0u && bt.chg_therm_due == 1u && bt.chg_therm_tries == 0u);
+
+        /* Try 1: GLINK timeout re-arms chg_therm_due automatically */
+        assert(sheng_battmgr_next(&bt, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(le32(set_req + 16) == 10u && le32(set_req + 20) == 0u);
+        sheng_battmgr_timeout(&bt);
+        assert(bt.batt_set_in_flight == 0u && bt.chg_therm_tries == 1u && bt.chg_therm_due == 1u);
+
+        /* Try 2: non-zero GLINK ACK status (22) re-arms chg_therm_due automatically */
+        assert(sheng_battmgr_next(&bt, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        make_set_ack16(ack16, SHENG_BATTMGR_OP_BATTERY_SET, 22u);
+        assert(sheng_battmgr_receive(&bt, ack16, sizeof ack16) == BmAnswer);
+        assert(bt.chg_therm_tries == 2u && bt.chg_therm_due == 1u && bt.chg_therm_synced == 0u);
+
+        /* Try 3: GLINK ACK status=0 completes release cleanly */
+        assert(sheng_battmgr_next(&bt, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        make_set_ack16(ack16, SHENG_BATTMGR_OP_BATTERY_SET, 0u);
+        assert(sheng_battmgr_receive(&bt, ack16, sizeof ack16) == BmAnswer);
+        assert(bt.chg_therm_synced == 1u && bt.chg_therm_applied == 0u && bt.chg_therm_due == 0u);
+
+        /* Bounded 3-try cap prevents infinite retry storm when all 3 attempts fail */
+        assert(sheng_battmgr_set_thermal_level(&bt, 2u) == 0);
+        for (unsigned t = 1u; t <= 3u; ++t) {
+            assert(sheng_battmgr_next(&bt, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+            sheng_battmgr_timeout(&bt);
+            assert(bt.chg_therm_tries == t);
+            assert(bt.chg_therm_due == (t < 3u ? 1u : 0u));
+        }
+        assert(sheng_battmgr_next(&bt, set_req) == 0u);
+    }
+
+    printf("PASS sheng-battmgr: Xiaomi SM8475/SM8550 OEM maps, 16B ACK, level-0 idempotency, fcc_tries<3 cap, and thermal retry recovery\n");
     return 0;
 }

@@ -5331,9 +5331,10 @@ static id zizhan_avas_nested_mode(id mode) {
 }
 
 static BOOL zizhan_avas_set_mode(id self, SEL _cmd, id mode, id *err) {
+    IMP orig = __atomic_load_n(&gOrigAudioSetMode, __ATOMIC_ACQUIRE);
     if (gAudioHookDepth) {
-        return gOrigAudioSetMode
-            ? ((BOOL(*)(id, SEL, id, id *))gOrigAudioSetMode)(self, _cmd, zizhan_avas_nested_mode(mode), err)
+        return orig
+            ? ((BOOL(*)(id, SEL, id, id *))orig)(self, _cmd, zizhan_avas_nested_mode(mode), err)
             : YES;
     }
     const char *m = zizhan_avas_utf8(mode);
@@ -5341,7 +5342,7 @@ static BOOL zizhan_avas_set_mode(id self, SEL _cmd, id mode, id *err) {
     bool was = false;
     id effective = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
     gAudioHookDepth++;
-    BOOL ok = gOrigAudioSetMode ? ((BOOL(*)(id, SEL, id, id *))gOrigAudioSetMode)(self, _cmd, effective, err) : YES;
+    BOOL ok = orig ? ((BOOL(*)(id, SEL, id, id *))orig)(self, _cmd, effective, err) : YES;
     gAudioHookDepth--;
     if (!ok) {
         zizhan_avas_undo_mode(m, was);
@@ -5351,7 +5352,8 @@ static BOOL zizhan_avas_set_mode(id self, SEL _cmd, id mode, id *err) {
 }
 
 static BOOL zizhan_avas_override_port(id self, SEL _cmd, unsigned long port, id *err) {
-    BOOL ok = gOrigAudioOverridePort ? ((BOOL(*)(id, SEL, unsigned long, id *))gOrigAudioOverridePort)(self, _cmd, port, err) : YES;
+    IMP orig = __atomic_load_n(&gOrigAudioOverridePort, __ATOMIC_ACQUIRE);
+    BOOL ok = orig ? ((BOOL(*)(id, SEL, unsigned long, id *))orig)(self, _cmd, port, err) : YES;
     if (ok && !gAudioHookDepth) {
         const int cmd = zizhan_audio_receiver_cmd_for_port(atomic_load(&gVoiceChatModeActive), port);
         if (cmd) {
@@ -5364,25 +5366,28 @@ static BOOL zizhan_avas_override_port(id self, SEL _cmd, unsigned long port, id 
 /* setCategory:error: and setCategory:withOptions:error: carry no mode: pass through, marking the
  * forwarded full-setter call as nested so it does not re-decide from the session's stored mode. */
 static BOOL zizhan_avas_set_category(id self, SEL _cmd, id category, id *err) {
+    IMP orig = __atomic_load_n(&gOrigAudioSetCategory, __ATOMIC_ACQUIRE);
     gAudioHookDepth++;
-    BOOL ok = gOrigAudioSetCategory ? ((BOOL(*)(id, SEL, id, id *))gOrigAudioSetCategory)(self, _cmd, category, err) : YES;
+    BOOL ok = orig ? ((BOOL(*)(id, SEL, id, id *))orig)(self, _cmd, category, err) : YES;
     gAudioHookDepth--;
     return ok;
 }
 
 static BOOL zizhan_avas_set_category_options(id self, SEL _cmd, id category, unsigned long options, id *err) {
+    IMP orig = __atomic_load_n(&gOrigAudioSetCategoryOptions, __ATOMIC_ACQUIRE);
     gAudioHookDepth++;
-    BOOL ok = gOrigAudioSetCategoryOptions
-        ? ((BOOL(*)(id, SEL, id, unsigned long, id *))gOrigAudioSetCategoryOptions)(self, _cmd, category, options, err)
+    BOOL ok = orig
+        ? ((BOOL(*)(id, SEL, id, unsigned long, id *))orig)(self, _cmd, category, options, err)
         : YES;
     gAudioHookDepth--;
     return ok;
 }
 
 static BOOL zizhan_avas_set_category_mode_options(id self, SEL _cmd, id category, id mode, unsigned long options, id *err) {
+    IMP orig = __atomic_load_n(&gOrigAudioSetCategoryModeOptions, __ATOMIC_ACQUIRE);
     if (gAudioHookDepth) {
-        return gOrigAudioSetCategoryModeOptions
-            ? ((BOOL(*)(id, SEL, id, id, unsigned long, id *))gOrigAudioSetCategoryModeOptions)(
+        return orig
+            ? ((BOOL(*)(id, SEL, id, id, unsigned long, id *))orig)(
                   self, _cmd, category, zizhan_avas_nested_mode(mode), options, err)
             : YES;
     }
@@ -5391,8 +5396,8 @@ static BOOL zizhan_avas_set_category_mode_options(id self, SEL _cmd, id category
     bool was = false;
     id effective = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
     gAudioHookDepth++;
-    BOOL ok = gOrigAudioSetCategoryModeOptions
-        ? ((BOOL(*)(id, SEL, id, id, unsigned long, id *))gOrigAudioSetCategoryModeOptions)(self, _cmd, category, effective, options, err)
+    BOOL ok = orig
+        ? ((BOOL(*)(id, SEL, id, id, unsigned long, id *))orig)(self, _cmd, category, effective, options, err)
         : YES;
     gAudioHookDepth--;
     if (!ok) {
@@ -5404,12 +5409,13 @@ static BOOL zizhan_avas_set_category_mode_options(id self, SEL _cmd, id category
 
 static BOOL zizhan_avas_set_category_mode_policy(id self, SEL _cmd, id category, id mode, unsigned long policy,
                                                  unsigned long options, id *err) {
+    IMP orig = __atomic_load_n(&gOrigAudioSetCategoryModePolicy, __ATOMIC_ACQUIRE);
     const unsigned long effective_policy =
         zizhan_audio_effective_route_policy(policy, boot_option("zizhan_longform_route=1"));
     if (gAudioHookDepth) {
         /* Forwarded by a hooked setter: its decision is already made; keep only the route policy. */
-        return gOrigAudioSetCategoryModePolicy
-            ? ((BOOL(*)(id, SEL, id, id, unsigned long, unsigned long, id *))gOrigAudioSetCategoryModePolicy)(
+        return orig
+            ? ((BOOL(*)(id, SEL, id, id, unsigned long, unsigned long, id *))orig)(
                   self, _cmd, category, zizhan_avas_nested_mode(mode), effective_policy, options, err)
             : YES;
     }
@@ -5422,8 +5428,8 @@ static BOOL zizhan_avas_set_category_mode_policy(id self, SEL _cmd, id category,
         effective_mode = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
     }
     gAudioHookDepth++;
-    BOOL ok = gOrigAudioSetCategoryModePolicy
-        ? ((BOOL(*)(id, SEL, id, id, unsigned long, unsigned long, id *))gOrigAudioSetCategoryModePolicy)(
+    BOOL ok = orig
+        ? ((BOOL(*)(id, SEL, id, id, unsigned long, unsigned long, id *))orig)(
               self, _cmd, category, effective_mode, effective_policy, options, err)
         : YES;
     gAudioHookDepth--;
@@ -5447,7 +5453,8 @@ static BOOL zizhan_avas_set_category_mode_policy(id self, SEL _cmd, id category,
 }
 
 static unsigned long zizhan_avas_route_policy(id self, SEL _cmd) {
-    const unsigned long actual = gOrigAudioRoutePolicy ? ((unsigned long(*)(id, SEL))gOrigAudioRoutePolicy)(self, _cmd) : 0ul;
+    IMP orig = __atomic_load_n(&gOrigAudioRoutePolicy, __ATOMIC_ACQUIRE);
+    const unsigned long actual = orig ? ((unsigned long(*)(id, SEL))orig)(self, _cmd) : 0ul;
     if (__atomic_load_n(&gAudioRouteSession, __ATOMIC_ACQUIRE) != (void *)self) {
         return actual;
     }
@@ -5455,7 +5462,8 @@ static unsigned long zizhan_avas_route_policy(id self, SEL _cmd) {
 }
 
 static id zizhan_avas_mode(id self, SEL _cmd) {
-    id actual = gOrigAudioMode ? ((id(*)(id, SEL))gOrigAudioMode)(self, _cmd) : nil;
+    IMP orig = __atomic_load_n(&gOrigAudioMode, __ATOMIC_ACQUIRE);
+    id actual = orig ? ((id(*)(id, SEL))orig)(self, _cmd) : nil;
     const bool mapped = __atomic_load_n(&gAudioVoiceMapped, __ATOMIC_ACQUIRE) &&
                         __atomic_load_n(&gAudioVoiceSession, __ATOMIC_ACQUIRE) == (void *)self;
     if (zizhan_audio_report_voice_chat(zizhan_avas_utf8(actual), mapped)) {
@@ -5476,13 +5484,12 @@ static long zizhan_avas_err_code(id errObj) {
 }
 
 static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
+    IMP orig = __atomic_load_n(&gOrigAudioSetActive, __ATOMIC_ACQUIRE);
     id localErr = nil;
     id *ep = err ? err : &localErr;
     const unsigned depth = gAudioActivateDepth;
     gAudioActivateDepth++;
-    BOOL ok = gOrigAudioSetActive
-                  ? ((BOOL(*)(id, SEL, BOOL, id *))gOrigAudioSetActive)(self, _cmd, active, ep)
-                  : YES;
+    BOOL ok = orig ? ((BOOL(*)(id, SEL, BOOL, id *))orig)(self, _cmd, active, ep) : YES;
     gAudioActivateDepth--;
     long code = ok ? 0l : zizhan_avas_err_code(*ep);
     if (zizhan_audio_should_retry_activate_nested(active != NO, ok != NO, code, 0u, depth,
@@ -5490,9 +5497,7 @@ static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
         usleep(50000);
         *ep = nil;
         gAudioActivateDepth++;
-        ok = gOrigAudioSetActive
-                 ? ((BOOL(*)(id, SEL, BOOL, id *))gOrigAudioSetActive)(self, _cmd, active, ep)
-                 : YES;
+        ok = orig ? ((BOOL(*)(id, SEL, BOOL, id *))orig)(self, _cmd, active, ep) : YES;
         gAudioActivateDepth--;
         const long code2 = ok ? 0l : zizhan_avas_err_code(*ep);
         fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s retry_activate2 err=%ld -> ok=%d err2=%ld\n",
@@ -5502,13 +5507,13 @@ static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
 }
 
 static BOOL zizhan_avas_set_active_options(id self, SEL _cmd, BOOL active, unsigned long opts, id *err) {
+    IMP orig = __atomic_load_n(&gOrigAudioSetActiveOptions, __ATOMIC_ACQUIRE);
     id localErr = nil;
     id *ep = err ? err : &localErr;
     const unsigned depth = gAudioActivateDepth;
     gAudioActivateDepth++;
-    BOOL ok = gOrigAudioSetActiveOptions
-                  ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))gOrigAudioSetActiveOptions)(
-                        self, _cmd, active, opts, ep)
+    BOOL ok = orig
+                  ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))orig)(self, _cmd, active, opts, ep)
                   : YES;
     gAudioActivateDepth--;
     long code = ok ? 0l : zizhan_avas_err_code(*ep);
@@ -5517,9 +5522,8 @@ static BOOL zizhan_avas_set_active_options(id self, SEL _cmd, BOOL active, unsig
         usleep(50000);
         *ep = nil;
         gAudioActivateDepth++;
-        ok = gOrigAudioSetActiveOptions
-                 ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))gOrigAudioSetActiveOptions)(
-                       self, _cmd, active, opts, ep)
+        ok = orig
+                 ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))orig)(self, _cmd, active, opts, ep)
                  : YES;
         gAudioActivateDepth--;
         const long code2 = ok ? 0l : zizhan_avas_err_code(*ep);
@@ -5548,14 +5552,22 @@ static unsigned zizhan_audio_session_plan(bool app_process) {
 }
 
 static bool zizhan_avas_hook(Class cls, const char *selector, IMP replacement, IMP *original) {
-    if (*original) {
+    if (__atomic_load_n(original, __ATOMIC_ACQUIRE)) {
         return true;
     }
     Method m = class_getInstanceMethod(cls, sel_registerName(selector));
     if (!m) {
         return false;
     }
-    *original = method_setImplementation(m, replacement);
+    /* Phase 58: Publish original IMP with release ordering BEFORE swapping the ObjC Method IMP so
+     * concurrent WebKit/Bilibili/app audio threads never observe a NULL original and silently drop
+     * setActive:/setCategory: calls during lazy AVFAudio load (matches DU-259 pattern). */
+    IMP prev = method_getImplementation(m);
+    if (!prev || prev == replacement) {
+        return prev == replacement;
+    }
+    __atomic_store_n(original, prev, __ATOMIC_RELEASE);
+    (void)method_setImplementation(m, replacement);
     return true;
 }
 

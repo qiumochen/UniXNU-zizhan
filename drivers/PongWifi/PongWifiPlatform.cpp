@@ -763,6 +763,9 @@ void worker(void *,wait_result_t) {
          pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
          pong_wifi_dhcp_pending());
      if(wantPs!=psShown){psShown=wantPs;nw_wifi_set_ps(wantPs);}
+    } else if(psMode==0&&psShown!=0) {
+     psShown=0;
+     (void)nw_wifi_set_ps(0);
     }
     progress(5);testNetwork(st);
     if(now()>=diagnosticsAt) {

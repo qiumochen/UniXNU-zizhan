@@ -81,7 +81,10 @@ def check_ui_compat() -> None:
     assert "atomic_compare_exchange_strong(&gVoiceChatModeActive, &expected, was)" in undo
     assert undo.index("atomic_compare_exchange_strong") < undo.index("zizhan_audio_receiver_rollback(was, now)")
     setmode = section(ui, "static BOOL zizhan_avas_set_mode(", "static BOOL zizhan_avas_override_port(")
-    assert setmode.index("zizhan_avas_prepare_mode(") < setmode.index("gOrigAudioSetMode)(self, _cmd, effective, err)")
+    assert "__atomic_load_n(&gOrigAudioSetMode, __ATOMIC_ACQUIRE)" in setmode
+    assert setmode.index("zizhan_avas_prepare_mode(") < setmode.index("orig)(self, _cmd, effective, err)")
+    hook_fn = section(ui, "static bool zizhan_avas_hook(", "static bool zizhan_audio_session_policy(")
+    assert hook_fn.index("__atomic_store_n(original, prev, __ATOMIC_RELEASE)") < hook_fn.index("method_setImplementation(m, replacement)")
     port = section(ui, "static BOOL zizhan_avas_override_port(", "static BOOL zizhan_avas_set_category_mode_options(")
     assert "zizhan_audio_receiver_cmd_for_port(atomic_load(&gVoiceChatModeActive), port)" in port
     assert "if (ok && !gAudioHookDepth) {" in port, "a refused override leaves the kernel route alone"

@@ -68,6 +68,7 @@ void zizhan_mpss_set_system_sleep(int asleep);
 void zizhan_outer_panel_sleep(int asleep);
 void zizhan_outer_wake_to_clock(void);
 int zizhan_outer_clock_awake(void);
+uint32_t zizhan_outer_active_view(void) __attribute__((weak));
 int zizhan_outer_lid_closed(void) __attribute__((weak));
 int zizhan_slpi_hinge_closed(void) __attribute__((weak));
 int pong_battery_request_refresh(int slow);
@@ -255,9 +256,12 @@ static void postShortPowerKey() {
 static void lightDisplayAfterWake(void *arg, wait_result_t) {
   const int wakeSource = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   IOSleep(400);
-  if (zizhan_display_power_state() == 0 && !effectiveLidClosedNow()) {
-    IOLog("ZIZHAN_SLEEP: lighting display after wake (source=%s)\n",
-          zizhan_sleep_wake_name(armcpu_sleep_stats.last_reason, wakeSource));
+  const int lidNow = effectiveLidClosedNow();
+  const uint32_t outerView = zizhan_outer_active_view ? zizhan_outer_active_view() : 0u;
+  if (zizhan_display_power_state() == 0 && (!lidNow || outerView >= 2u)) {
+    IOLog("ZIZHAN_SLEEP: lighting display after wake (source=%s folded_desk=%d)\n",
+          zizhan_sleep_wake_name(armcpu_sleep_stats.last_reason, wakeSource),
+          (lidNow && outerView >= 2u) ? 1 : 0);
     postShortPowerKey();
   }
   if (gWakeSource == wakeSource && !__atomic_load_n(&gSleepInProgress, __ATOMIC_ACQUIRE)) {
@@ -473,11 +477,15 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
           armcpu_sleep_stats.entries, armcpu_sleep_stats.ticks, gWdtPingsInSleep,
           armcpu_sleep_stats.spurious, armcpu_sleep_stats.masked, armcpu_sleep_stats.cpu_off_failures);
     __atomic_fetch_add(&gWakeCompletedCount, 1u, __ATOMIC_ACQ_REL);
-    const bool closedNow = effectiveLidClosedNow() != 0;
-    const bool wantLight = !closedNow &&
-                           (wakeSrc == ZizhanWakePower ||
-                            wakeSrc == ZizhanWakeLid ||
-                            (armcpu_sleep_stats.last_reason == 2u && gWakeLightDisplay && !gAbWindowS && !gCycles));
+    const int closedNow = effectiveLidClosedNow() ? 1 : 0;
+    const uint32_t outerViewNow = zizhan_outer_active_view ? zizhan_outer_active_view() : 0u;
+    const bool wantLight = zizhan_sleep_should_light_display(
+        closedNow,
+        outerViewNow,
+        wakeSrc,
+        armcpu_sleep_stats.last_reason,
+        gWakeLightDisplay ? 1 : 0,
+        (gAbWindowS != 0u || gCycles != 0u) ? 1 : 0) != 0;
     bool startedLight = false;
     if (wantLight) {
       thread_t th = THREAD_NULL;

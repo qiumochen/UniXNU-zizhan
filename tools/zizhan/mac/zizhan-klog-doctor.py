@@ -1248,6 +1248,24 @@ def _extract_camera_imx766(console_text: str) -> dict[str, Any]:
     isp_hw1_us_p50 = isp_hw1_us[len(isp_hw1_us) // 2] if isp_hw1_us else 0
     af_locks = re.findall(r"ZIZHAN_CAM_AF:\s+LOCKED\s+dac=(\d+)[^\r\n]*discarded=(\d+)", console_text)
     closed_hw1 = re.findall(r"ZIZHAN_CAM_STREAM:\s+CLOSED\s+want_pos=\d+\s+hw_pos=1\s+frames=(\d+)\s+loops=(\d+)", console_text)
+    metal_ready = re.findall(
+        r"METAL_ISP\s+READY\s+dev=([^\r\n]+?)\s+out=(\d+)x(\d+)\s+post=(\d+)(?:\s+mode=([a-z0-9_]+))?(?:\s+warmup_us=(\d+))?",
+        console_text,
+    )
+    metal_modes = [m[4] for m in metal_ready if m[4]]
+    metal_warmup_us = [int(m[5]) for m in metal_ready if m[5]]
+    metal_frames = re.findall(r"METAL_ISP\s+frame#(\d+)\s+metal_us=(\d+)", console_text)
+    metal_us_vals = sorted(int(us) for _, us in metal_frames)
+    metal_us_p50 = metal_us_vals[len(metal_us_vals) // 2] if metal_us_vals else 0
+    metal_us_p90 = _p90(metal_us_vals) if metal_us_vals else 0
+    photo_exif_hits = [int(x) for x in re.findall(r"PHOTO_EXIF\s+ori=(\d+)", console_text)]
+    audio_retry_matches = re.findall(
+        r"ZIZHAN_AUDIO_SESSION:\s+(\S+)\s+retry_activate2?\b[^\r\n]*->\s*ok=(\d+)",
+        console_text,
+    )
+    audio_retry_total = len(audio_retry_matches)
+    audio_retry_ok = sum(1 for _, ok in audio_retry_matches if int(ok) == 1)
+    audio_retry_procs = sorted({proc for proc, _ in audio_retry_matches})
     return {
         "imx766_diag_count": len(diag_lines),
         "imx766_ife0_diag_count": len(ife_lines),
@@ -1267,6 +1285,17 @@ def _extract_camera_imx766(console_text: str) -> dict[str, Any]:
         "imx766_af_locked_count": len(af_locks),
         "imx766_af_discarded_max": max((int(d) for _, d in af_locks), default=0),
         "imx766_closed_frames_max": max((int(f) for f, _ in closed_hw1), default=0),
+        "metal_isp_modes": metal_modes,
+        "metal_isp_buf2_seen": "buf2" in metal_modes,
+        "metal_isp_warmup_us_max": max(metal_warmup_us) if metal_warmup_us else 0,
+        "metal_isp_frames_logged": len(metal_frames),
+        "metal_isp_us_p50": metal_us_p50,
+        "metal_isp_us_p90": metal_us_p90,
+        "phase57_photo_exif_hits": len(photo_exif_hits),
+        "phase57_photo_exif_orientations": sorted(set(photo_exif_hits)),
+        "phase57_audio_retry_hits": audio_retry_total,
+        "phase57_audio_retry_ok": audio_retry_ok,
+        "phase57_audio_retry_procs": audio_retry_procs,
     }
 
 
@@ -1279,6 +1308,21 @@ def _extract_outer_native(console_text: str) -> dict[str, Any]:
     o2_registered = "O-2 secondary dispext0 registered" in console_text
     o2_swaps = [int(x) for x in re.findall(r"O-2 dispext0 swap #(\d+)", console_text)]
     o2_hotplug = len(re.findall(r"O-2 dispext0 hotplug\b", console_text))
+    o2_set_dev = [int(x) for x in re.findall(r"O-2 dispext0 SetDisplayDevice idx=(\d+)", console_text)]
+    o2_digital_ack = len(re.findall(r"O-2 dispext0 SetDigitalOutMode ack", console_text))
+    o2_external0_seen = bool(re.search(r'\bexternal-0\b', console_text))
+    o2_dest_rects: list[str] = []
+    for x, y, w, h in re.findall(
+        r"(?:O-2 dispext0 swap #\d+|ZIZHAN_OUTER_NATIVE:\s+frame\s+#\d+)[^\r\n]*\bdst=(-?\d+),(-?\d+)\s+(\d+)x(\d+)",
+        console_text,
+    ):
+        rect = f"{{{x},{y},{w},{h}}}"
+        if rect not in o2_dest_rects:
+            o2_dest_rects.append(rect)
+    for x, y, w, h in re.findall(r"SWAP_DEST=\{(-?\d+),(-?\d+),(\d+),(\d+)\}", console_text):
+        rect = f"{{{x},{y},{w},{h}}}"
+        if rect not in o2_dest_rects:
+            o2_dest_rects.append(rect)
     frame_nums = [int(x) for x in re.findall(r"ZIZHAN_OUTER_NATIVE:\s+frame\s+#(\d+)", console_text)]
     touch_down_hits = re.findall(r"ZIZHAN_OUTER_TOUCH_LIVE:\s+DOWN\s+events=(\d+)\s+posted=(\d+)", console_text)
     touch_events = sum(int(e) for e, _ in touch_down_hits)
@@ -1288,6 +1332,13 @@ def _extract_outer_native(console_text: str) -> dict[str, Any]:
         "o2_dispext0_registered": o2_registered,
         "o2_dispext0_swap_max": max(o2_swaps) if o2_swaps else 0,
         "o2_hotplug_count": o2_hotplug,
+        "o2_set_display_device_indices": o2_set_dev,
+        "o2_set_display_device_idx2_seen": 2 in o2_set_dev,
+        "o2_digital_out_mode_acks": o2_digital_ack,
+        "o2_external0_seen": o2_external0_seen,
+        "o2_swap_dest_rects": o2_dest_rects,
+        "o2_centered_clone_dest_seen": "{0,781,1080,958}" in o2_dest_rects,
+        "o2_full_panel_dest_seen": "{0,0,1080,2520}" in o2_dest_rects,
         "o3_timing_published_count": timing_pub,
         "o3_soft_reload_count": soft_reload,
         "native_frame_max": max(frame_nums) if frame_nums else 0,

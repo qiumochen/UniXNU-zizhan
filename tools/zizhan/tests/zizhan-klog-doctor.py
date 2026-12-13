@@ -1028,6 +1028,54 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(on["o2_hotplug_count"], 1)
             self.assertEqual(on["o3_soft_reload_count"], 0)
 
+    def test_phase57_phase58_carbon_r7_and_metal_exif_audio_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "p58.txt"
+            j = Path(td) / "p58.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "MiniIOMobileFramebuffer: O-2 secondary dispext0 registered (1080x2520 @ 120 Hz, id=2)",
+                        "MiniIOMobileFramebuffer: O-2 dispext0 UserClient opened by backboardd[72] external-0",
+                        "MiniIOMobileFramebuffer: O-2 dispext0 SetDisplayDevice idx=2",
+                        "MiniIOMobileFramebuffer: O-2 dispext0 SetDigitalOutMode ack color=1 timing=2",
+                        "MiniIOMobileFramebuffer: O-2 dispext0 swap #1 1080x2520 stride=4352 outerFn=1 SWAP_DEST={0,781,1080,958}",
+                        "MiniIOMobileFramebuffer: O-2 dispext0 swap #18 1080x2520 stride=4352 outerFn=1 SWAP_DEST={0,0,1080,2520}",
+                        "Zizhan avcap18: METAL_ISP READY dev=PongAdrenoGPU out=960x720 post=1 mode=buf2 warmup_us=38500",
+                        "Zizhan avcap18: METAL_ISP frame#1 metal_us=6400 post=1 cb=1.00 sharp=1.00 dgain=1.00 awb=1.87/1.63",
+                        "Zizhan avcap18: METAL_ISP frame#15 metal_us=5100 post=1 cb=1.00 sharp=1.00 dgain=1.00 awb=1.87/1.63",
+                        "Zizhan avcap18: PHOTO_EXIF ori=6 pos=1 lid=0 win_ori=1 bytes=215040",
+                        "Zizhan avcap18: PHOTO_EXIF ori=5 pos=2 lid=0 win_ori=1 bytes=198200",
+                        "ZIZHAN_AUDIO_SESSION: WebKit.GPU retry_activate opts=0x0 err=-50 -> ok=1 err2=0",
+                        "ZIZHAN_AUDIO_SESSION: Bilibili retry_activate2 err=-50 -> ok=0 err2=-50",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            on = doc["outer_native"]
+            self.assertEqual(on["o2_set_display_device_indices"], [2])
+            self.assertTrue(on["o2_set_display_device_idx2_seen"])
+            self.assertEqual(on["o2_digital_out_mode_acks"], 1)
+            self.assertTrue(on["o2_external0_seen"])
+            self.assertTrue(on["o2_centered_clone_dest_seen"])
+            self.assertTrue(on["o2_full_panel_dest_seen"])
+            cam = doc["camera_imx766"]
+            self.assertEqual(cam["metal_isp_modes"], ["buf2"])
+            self.assertTrue(cam["metal_isp_buf2_seen"])
+            self.assertEqual(cam["metal_isp_warmup_us_max"], 38500)
+            self.assertEqual(cam["metal_isp_frames_logged"], 2)
+            self.assertEqual(cam["metal_isp_us_p90"], 6400)
+            self.assertEqual(cam["phase57_photo_exif_hits"], 2)
+            self.assertEqual(cam["phase57_photo_exif_orientations"], [5, 6])
+            self.assertEqual(cam["phase57_audio_retry_hits"], 2)
+            self.assertEqual(cam["phase57_audio_retry_ok"], 1)
+            self.assertEqual(cam["phase57_audio_retry_procs"], ["Bilibili", "WebKit.GPU"])
+
 
 if __name__ == "__main__":
     unittest.main()

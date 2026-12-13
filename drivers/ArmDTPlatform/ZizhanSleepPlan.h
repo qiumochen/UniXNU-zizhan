@@ -204,6 +204,34 @@ static inline int zizhan_sleep_claim_user_wake(int wake_source, uint32_t last_re
     return 0;
 }
 
+/* Phase 58: Decide whether kIOMessageSystemHasPoweredOn (after tasks_system_resume unfreezes
+ * backboardd/SpringBoard) should spawn lightDisplayAfterWake():
+ * - Unfolded (!lid_closed_now): light on power-key, hall-lid unfold, or non-benchmark timer wake.
+ * - Folded (lid_closed_now != 0): ONLY light logically (inner DSI0 already cover-muted!) when an
+ *   active outer desktop view (outer_active_view >= 2, e.g. O-2/O-3 native wake) woke via power key.
+ *   Legacy Cover Clock (outer_active_view == 1) and blanked cover (0) keep display OFF (0). */
+static inline int zizhan_sleep_should_light_display(int lid_closed_now,
+                                                    uint32_t outer_active_view,
+                                                    int wake_source,
+                                                    uint32_t last_reason,
+                                                    int wake_light_display,
+                                                    int unattended_test)
+{
+    if (!lid_closed_now) {
+        if (wake_source == ZizhanWakePower || wake_source == ZizhanWakeLid) {
+            return 1;
+        }
+        if (last_reason == 2u && wake_light_display && !unattended_test) {
+            return 1;
+        }
+        return 0;
+    }
+    if (outer_active_view >= 2u && wake_source == ZizhanWakePower) {
+        return 1;
+    }
+    return 0;
+}
+
 /* Safe bounded cursor advance for repeated snprintf(buf + k, cap - k, ...) loops.
  * Prevents size_t underflow (cap - k -> ~0ULL) when snprintf truncates and returns n >= cap - k. */
 static inline unsigned zizhan_snprintf_advance(unsigned k, unsigned cap, int n)

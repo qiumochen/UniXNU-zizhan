@@ -173,11 +173,20 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   pong_kev_post(&msg);
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
-void post_link(bool up) {
-  if (!gIf) return;
+bool post_link(bool up, bool check_gen = false, uint32_t expected_gen = 0u) {
+  if (!gIf) {
+    return false;
+  }
   lck_mtx_lock(gLock);
+  if (check_gen && (__atomic_load_n(&gFailed, __ATOMIC_ACQUIRE) || gAssocGen != expected_gen)) {
+    gLinkOnPending = false;
+    lck_mtx_unlock(gLock);
+    return false;
+  }
   gLinkOnPending = false;
-  if (gLease.up != up) pong_wifi_lease_link(&gLease, up);
+  if (gLease.up != up) {
+    pong_wifi_lease_link(&gLease, up);
+  }
   pong_wifi_dhcp_timeline_link(&gDhcpTimeline, up, lease_clock_ms());
   lck_mtx_unlock(gLock);
   ifnet_set_flags(gIf, up ? IFF_RUNNING : 0, IFF_RUNNING);
@@ -187,6 +196,7 @@ void post_link(bool up) {
   msg.vendor_code = KEV_VENDOR_APPLE; msg.kev_class = KEV_NETWORK_CLASS; msg.kev_subclass = KEV_DL_SUBCLASS; msg.event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
   msg.dv[0].data_length = sizeof payload; msg.dv[0].data_ptr = &payload;
   pong_kev_post(&msg);
+  return true;
 }
 
 // Socket/ifnet delivery can synchronously cause output or interface queries.
@@ -241,16 +251,8 @@ void deliver_notifications(thread_call_param_t,thread_call_param_t) {
           if(linkon_delay>0u) {
             IOSleep(linkon_delay);
           }
-          lck_mtx_lock(gLock);
-          const bool stale=(__atomic_load_n(&gFailed,__ATOMIC_ACQUIRE) || gAssocGen!=event.gen);
-          if(stale) {
-            gLinkOnPending=false;
-          }
-          lck_mtx_unlock(gLock);
-          if(stale) {
+          if(!post_link(true,true,event.gen)) {
             linkon_canceled=true;
-          } else {
-            post_link(true);
           }
           break;
         }
@@ -336,7 +338,7 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
   // An offer or acknowledgement: the network settings the server hands out (mask, router, name servers, lease), to tell a server that
   // gives no IPv4 name server from a client that drops one.
   if (out || (msg != 2 && msg != 5)) return;
-  char opts[124]; int at = 0;   // fits the 160-byte log line
+  char opts[124] = ""; int at = 0;   // fits the 160-byte log line
   for (size_t o = 240; o + 2 <= bl && b[o] != 255 && at >= 0 && at < static_cast<int>(sizeof opts) - 24; o += b[o] ? 2 + b[o + 1] : 1) {
     if (!b[o]) continue;
     const unsigned code = b[o], len = b[o + 1]; const uint8_t *v = b + o + 2;

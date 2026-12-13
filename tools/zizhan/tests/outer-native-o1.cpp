@@ -91,11 +91,41 @@ int main() {
   /* 6. DU-813 Experiment O-3 soft-reload policy */
   assert(zizhan_outer_native_o3_should_reload(0u, 1u, 2u) == 0);
   assert(zizhan_outer_native_o3_should_reload(1u, 1u, 2u) == 0);
+  assert(zizhan_outer_native_o3_should_reload(2u, 1u, 2u) == 0);
+  assert(zizhan_outer_native_o3_should_reload(2u, 2u, 1u) == 0);
   assert(zizhan_outer_native_o3_should_reload(3u, 1u, 1u) == 0);
   assert(zizhan_outer_native_o3_should_reload(3u, 2u, 2u) == 0);
   assert(zizhan_outer_native_o3_should_reload(3u, 1u, 2u) == 1);
   assert(zizhan_outer_native_o3_should_reload(3u, 2u, 1u) == 1);
   assert(zizhan_outer_native_o3_should_reload(3u, 1u, 9u) == 0);
+
+  /* 7. DU-812 Experiment O-2 hardening (guards against O3-FAIL-01..04 & default-off zero regression) */
+  /* Default OFF (cfg=0): keeps legacy cover clock, legacy stray-sleep, legacy blit, legacy touch */
+  assert(zizhan_outer_native_is_o2_active(0u, 10u) == 0);
+  assert(zizhan_outer_native_allow_stray_inner_sleep(0u) == 1);
+  assert(zizhan_outer_native_skip_legacy_clock_on_wake(0u, 10u) == 0);
+  assert(zizhan_outer_native_suppress_legacy_blit(0u, 2u, 10u) == 0);
+  assert(zizhan_outer_native_use_direct_touch(0u, 2u, 10u) == 0);
+
+  /* O-2 (cfg=2) before dispext0 presents first frame: never kills backboardd, disables stray sleep,
+   * falls back cleanly to legacy blit/clock/touch until native_frames > 0 */
+  assert(zizhan_outer_native_is_o2_active(2u, 0u) == 0);
+  assert(zizhan_outer_native_allow_stray_inner_sleep(2u) == 0);
+  assert(zizhan_outer_native_skip_legacy_clock_on_wake(2u, 0u) == 0);
+  assert(zizhan_outer_native_suppress_legacy_blit(2u, 1u, 0u) == 0);
+  assert(zizhan_outer_native_use_direct_touch(2u, 1u, 0u) == 0);
+
+  /* O-2 (cfg=2) once dispext0 presents frames (primary disp0 stays at timing_id=1!):
+   * suppresses legacy 2:1/1:1 blit & old-clock flash, routes 1:1 touch directly, zero backboardd kill */
+  assert(zizhan_outer_native_is_o2_active(2u, 1u) == 1);
+  assert(zizhan_outer_native_skip_legacy_clock_on_wake(2u, 1u) == 1);
+  assert(zizhan_outer_native_suppress_legacy_blit(2u, 1u, 1u) == 1);
+  assert(zizhan_outer_native_use_direct_touch(2u, 1u, 1u) == 1);
+
+  /* O-3 (cfg=3) also suppresses stray sleep and legacy clock */
+  assert(zizhan_outer_native_allow_stray_inner_sleep(3u) == 0);
+  assert(zizhan_outer_native_skip_legacy_clock_on_wake(3u, 0u) == 1);
+  assert(zizhan_outer_native_suppress_legacy_blit(3u, 1u, 0u) == 1);
 
   std::puts("PASS outer-native-o1");
   return 0;

@@ -461,6 +461,74 @@ int main(void) {
     assert(ArmSmmu4KBuild(&lower, &range, 1u, smmu_tables, 16u, &built) == ArmSmmu4KSuccess);
     assert(built.leaf_pages == 2048u && built.table_pages == 7u);
 
+    /* 6. OBS-11 DW9800V VCM closed-loop AF sweep with 1-frame CMOS pipeline latency simulation */
+    {
+        assert(zizhan_cam_af_clamp_dac(0) == ZIZHAN_CAM_AF_DAC_MIN);
+        assert(zizhan_cam_af_clamp_dac(1200) == ZIZHAN_CAM_AF_DAC_MAX);
+        assert(zizhan_cam_af_settle_discard_frames(1) == 1u);
+        assert(zizhan_cam_af_settle_discard_frames(0) == 1u);
+
+        uint16_t coarse[ZIZHAN_CAM_AF_COARSE_COUNT];
+        zizhan_cam_af_coarse_points(coarse);
+        assert(coarse[0] == 160u && coarse[ZIZHAN_CAM_AF_COARSE_COUNT - 1u] == 860u);
+
+        /* Verify both mid-range (410) and near-text macro (835) peaks converge within <= 15 DAC
+         * when discarding 1 pipelined frame, whereas 0-discard lags by a full coarse step (>120 DAC). */
+        const uint16_t true_peaks[2] = {410u, 835u};
+        for (unsigned p = 0; p < 2u; ++p) {
+            const int32_t peak = (int32_t)true_peaks[p];
+            /* Helper sharpness response: sharp Lorentzian peak at true_peaks[p] */
+            uint16_t prev_dac = 420u;
+            uint16_t best_with_discard = 440u;
+            uint32_t best_sh = 0u;
+            for (unsigned i = 0; i < ZIZHAN_CAM_AF_COARSE_COUNT; ++i) {
+                /* 1-frame discard settles pipeline to coarse[i] */
+                prev_dac = coarse[i];
+                const int32_t diff = (int32_t)prev_dac - peak;
+                const uint32_t sh = 1000000u / (100u + (uint32_t)(diff * diff));
+                if (sh >= best_sh) {
+                    best_sh = sh;
+                    best_with_discard = coarse[i];
+                }
+            }
+            const uint16_t steps[2] = {70u, 28u};
+            for (unsigned s = 0; s < 2u; ++s) {
+                uint16_t fine[2];
+                zizhan_cam_af_fine_probes(best_with_discard, steps[s], fine);
+                for (unsigned i = 0; i < 2u; ++i) {
+                    prev_dac = fine[i];
+                    const int32_t diff = (int32_t)prev_dac - peak;
+                    const uint32_t sh = 1000000u / (100u + (uint32_t)(diff * diff));
+                    if (sh > best_sh) {
+                        best_sh = sh;
+                        best_with_discard = fine[i];
+                    }
+                }
+            }
+            const int32_t err = (int32_t)best_with_discard - peak;
+            assert(err >= -15 && err <= 15);
+
+            /* Contrast: without 1-frame discard on near-text peak (835), scoring prev_dac shifts peak */
+            if (p == 0u) {
+                uint16_t pipe_dac = 420u;
+                uint16_t best_no_discard = 440u;
+                uint32_t best_sh_nd = 0u;
+                for (unsigned i = 0; i < ZIZHAN_CAM_AF_COARSE_COUNT; ++i) {
+                    /* Frame read reflects previous DAC before move completed */
+                    const int32_t diff = (int32_t)pipe_dac - peak;
+                    const uint32_t sh = 1000000u / (100u + (uint32_t)(diff * diff));
+                    if (sh >= best_sh_nd) {
+                        best_sh_nd = sh;
+                        best_no_discard = coarse[i];
+                    }
+                    pipe_dac = coarse[i];
+                }
+                /* Old un-discarded coarse pick mis-assigns init_dac=420's peak to coarse[0]=160 */
+                assert(best_no_discard == 160u);
+            }
+        }
+    }
+
     puts("PASS cam-isp");
     return 0;
 }

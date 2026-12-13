@@ -558,60 +558,89 @@ struct StreamSession {
     return false;
   }
 
+  bool sampleSharpnessAtDac(uint16_t dac, uint32_t *outSharp, uint32_t *outDiscarded) {
+    if (!setVcmDac(dac)) {
+      return false;
+    }
+    IOSleep(16);
+    const unsigned waitMs = useIfe0 ? 450u : 90u;
+    const uint32_t discardN = zizhan_cam_af_settle_discard_frames(useIfe0 ? 1 : 0);
+    for (uint32_t d = 0u; d < discardN; ++d) {
+      if (zizhan_sleep_in_progress()) {
+        return false;
+      }
+      if (!waitNextRawFrame(kOvSlot1Iova, waitMs)) {
+        return false;
+      }
+      if (outDiscarded) {
+        ++(*outDiscarded);
+      }
+    }
+    if (zizhan_sleep_in_progress() || !waitNextRawFrame(kOvSlot1Iova, waitMs)) {
+      return false;
+    }
+    const uint32_t readyIova = activeIfe0ConsumedIova(kOvSlot1Iova);
+    volatile uint8_t *rawVa = carveout.va + (readyIova - kCamCarveoutPa);
+    *outSharp = zizhan_cam_raw10_sharpness(
+        const_cast<const uint8_t *>(rawVa), rawW, rawH, rawStride);
+    return true;
+  }
+
   void runAutofocusSweep() {
     if (hwPos != 1 || !haveVcm || !streaming) {
       return;
     }
-    static const uint16_t kCoarse[5] = {180u, 320u, 460u, 600u, 740u};
-    uint16_t bestDac = afDac ? afDac : 460u;
-    uint32_t bestSharp = 0u, minSharp = 0xffffffffu;
+    uint16_t coarse[ZIZHAN_CAM_AF_COARSE_COUNT];
+    zizhan_cam_af_coarse_points(coarse);
+    uint16_t bestDac = afDac ? afDac : 440u;
+    uint32_t bestSharp = 0u, minSharp = 0xffffffffu, discarded = 0u;
 
-    for (unsigned i = 0; i < 5u; ++i) {
+    for (unsigned i = 0; i < ZIZHAN_CAM_AF_COARSE_COUNT; ++i) {
       if (zizhan_sleep_in_progress()) {
         return;
       }
-      if (!setVcmDac(kCoarse[i])) {
-        break;
-      }
-      IOSleep(12);
-      if (!waitNextRawFrame(kOvSlot1Iova, useIfe0 ? 450u : 90u)) {
+      uint32_t sh = 0u;
+      if (!sampleSharpnessAtDac(coarse[i], &sh, &discarded)) {
         continue;
       }
-      const uint32_t readyIova = activeIfe0ConsumedIova(kOvSlot1Iova);
-      volatile uint8_t *rawVa = carveout.va + (readyIova - kCamCarveoutPa);
-      const uint32_t sh = zizhan_cam_raw10_sharpness(
-          const_cast<const uint8_t *>(rawVa), rawW, rawH, rawStride);
-      if (sh >= bestSharp) { bestSharp = sh; bestDac = kCoarse[i]; }
-      if (sh < minSharp) { minSharp = sh; }
+      if (sh >= bestSharp) {
+        bestSharp = sh;
+        bestDac = coarse[i];
+      }
+      if (sh < minSharp) {
+        minSharp = sh;
+      }
     }
-    /* Fine +-65 DAC step around coarse peak */
-    const uint16_t fine[2] = {
-      uint16_t(bestDac > 130u ? (bestDac - 65u) : 64u),
-      uint16_t(bestDac + 65u < 940u ? (bestDac + 65u) : 940u)
-    };
-    for (unsigned i = 0; i < 2u; ++i) {
-      if (zizhan_sleep_in_progress()) {
-        return;
+    /* Two-stage fine refinement (+-70 then +-28 DAC) for crisp near-text & mid-range focus */
+    static const uint16_t kFineSteps[2] = {70u, 28u};
+    for (unsigned s = 0; s < 2u; ++s) {
+      uint16_t fine[2];
+      zizhan_cam_af_fine_probes(bestDac, kFineSteps[s], fine);
+      for (unsigned i = 0; i < 2u; ++i) {
+        if (zizhan_sleep_in_progress()) {
+          return;
+        }
+        if (fine[i] == bestDac) {
+          continue;
+        }
+        uint32_t sh = 0u;
+        if (!sampleSharpnessAtDac(fine[i], &sh, &discarded)) {
+          continue;
+        }
+        if (sh > bestSharp) {
+          bestSharp = sh;
+          bestDac = fine[i];
+        }
+        if (sh < minSharp) {
+          minSharp = sh;
+        }
       }
-      if (!setVcmDac(fine[i])) {
-        break;
-      }
-      IOSleep(10);
-      if (!waitNextRawFrame(kOvSlot1Iova, useIfe0 ? 450u : 90u)) {
-        continue;
-      }
-      const uint32_t readyIova = activeIfe0ConsumedIova(kOvSlot1Iova);
-      volatile uint8_t *rawVa = carveout.va + (readyIova - kCamCarveoutPa);
-      const uint32_t sh = zizhan_cam_raw10_sharpness(
-          const_cast<const uint8_t *>(rawVa), rawW, rawH, rawStride);
-      if (sh > bestSharp) { bestSharp = sh; bestDac = fine[i]; }
-      if (sh < minSharp) { minSharp = sh; }
     }
     (void)setVcmDac(bestDac);
-    IOSleep(10);
+    IOSleep(16);
     afLocked = true;
-    IOLog("ZIZHAN_CAM_AF: LOCKED dac=%u sharpness=%u min_sharpness=%u\n",
-          bestDac, bestSharp, minSharp == 0xffffffffu ? 0u : minSharp);
+    IOLog("ZIZHAN_CAM_AF: LOCKED dac=%u sharpness=%u min_sharpness=%u discarded=%u\n",
+          bestDac, bestSharp, minSharp == 0xffffffffu ? 0u : minSharp, discarded);
   }
 
   bool waitImx766Frame(unsigned budgetMs) {

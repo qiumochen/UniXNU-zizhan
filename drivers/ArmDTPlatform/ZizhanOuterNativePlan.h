@@ -142,7 +142,7 @@ static inline int zizhan_outer_native_touch_norm(uint32_t raw_x,
 
 /* DU-813 / Experiment O-3 policy: return 1 iff lightweight backboardd soft-reload
  * should fire (only when zizhan_outer_native==3 and timing actually transitions
- * between inner (1) and outer (2)). Always 0 when disabled (0) or O-1 (1). */
+ * between inner (1) and outer (2)). Always 0 when disabled (0), O-1 (1), or O-2 (2). */
 static inline int zizhan_outer_native_o3_should_reload(uint32_t outer_native_cfg,
                                                        uint32_t cur_timing_id,
                                                        uint32_t req_timing_id)
@@ -154,6 +154,72 @@ static inline int zizhan_outer_native_o3_should_reload(uint32_t outer_native_cfg
     return 0;
   }
   return (cur_timing_id != req_timing_id) ? 1 : 0;
+}
+
+/* DU-812 / Experiment O-2 hardening helpers (guards against O3-FAIL-01..04):
+ * - O3-FAIL-01: O-2 (cfg==2) MUST NEVER kill/signal backboardd.
+ * - O3-FAIL-02: When O-2 dispext0 is presenting native 1080x2520 frames (or in O-3),
+ *   skip drawing the legacy cover clock on wake to avoid old-clock flash.
+ * - O3-FAIL-03: In O-2/O-3 native modes, disable stray_inner_on_ticks periodic power-key
+ *   injection while folded (disp0 logically stays active alongside dispext0 in O-2).
+ * - O3-FAIL-04: Suppress legacy 2:1/1:1 inner-to-outer blit & route 1:1 outer touch
+ *   directly whenever O-2 dispext0 has presented native frames, without mutating disp0. */
+static inline int zizhan_outer_native_is_o2_active(uint32_t outer_native_cfg,
+                                                   uint32_t native_frames)
+{
+  return (outer_native_cfg == 2u && native_frames > 0u) ? 1 : 0;
+}
+
+static inline int zizhan_outer_native_allow_stray_inner_sleep(uint32_t outer_native_cfg)
+{
+  if (outer_native_cfg == 2u || outer_native_cfg == 3u) {
+    return 0;
+  }
+  return 1;
+}
+
+static inline int zizhan_outer_native_skip_legacy_clock_on_wake(uint32_t outer_native_cfg,
+                                                                uint32_t native_frames)
+{
+  if (outer_native_cfg == 3u) {
+    return 1;
+  }
+  if (outer_native_cfg == 2u && native_frames > 0u) {
+    return 1;
+  }
+  return 0;
+}
+
+static inline int zizhan_outer_native_suppress_legacy_blit(uint32_t outer_native_cfg,
+                                                           uint32_t active_timing_id,
+                                                           uint32_t native_frames)
+{
+  if (outer_native_cfg == 3u) {
+    return 1;
+  }
+  if (outer_native_cfg == 2u) {
+    return (native_frames > 0u) ? 1 : 0;
+  }
+  if (outer_native_cfg == 1u) {
+    return (active_timing_id == ZIZHAN_MFB_TIMING_OUTER && native_frames > 0u) ? 1 : 0;
+  }
+  return 0;
+}
+
+static inline int zizhan_outer_native_use_direct_touch(uint32_t outer_native_cfg,
+                                                       uint32_t active_timing_id,
+                                                       uint32_t native_frames)
+{
+  if (native_frames == 0u) {
+    return 0;
+  }
+  if (outer_native_cfg == 2u) {
+    return 1;
+  }
+  if (outer_native_cfg != 0u && active_timing_id == ZIZHAN_MFB_TIMING_OUTER) {
+    return 1;
+  }
+  return 0;
 }
 
 #ifdef __cplusplus

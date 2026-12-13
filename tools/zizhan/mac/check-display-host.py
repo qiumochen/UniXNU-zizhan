@@ -48,6 +48,8 @@ def main():
                    check=True, timeout=120, env={**os.environ, "CXX": cxx})
     subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/outer-native-o1.py")],
                    check=True, timeout=120, env={**os.environ, "CXX": cxx})
+    subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/run-wave-outer-o2.py")],
+                   check=True, timeout=120)
 
 
 if __name__ == "__main__":

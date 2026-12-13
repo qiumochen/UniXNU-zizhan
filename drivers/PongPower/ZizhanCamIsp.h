@@ -1290,6 +1290,53 @@ static inline void zizhan_raw10_downsample_rgb(const uint8_t *buf, uint16_t widt
     }
 }
 
+/* OBS-11 / DW9800V VCM closed-loop AF sweep policy (freestanding C helper):
+ * - Covers infinity (160) through macro text focus (~860) in 6 coarse points.
+ * - Requires discarding 1 in-flight pipelined CMOS frame after each VCM DAC move
+ *   so Tenengrad sharpness never scores the previous DAC position (eliminates 1-step lag misfocus).
+ * - Two-stage fine refinement (+-70 then +-28 DAC) converges within ~15 DAC of true focus peak. */
+enum {
+    ZIZHAN_CAM_AF_DAC_MIN = 64u,
+    ZIZHAN_CAM_AF_DAC_MAX = 960u,
+    ZIZHAN_CAM_AF_COARSE_COUNT = 6u
+};
+
+static inline uint16_t zizhan_cam_af_clamp_dac(int32_t dac) {
+    if (dac < (int32_t)ZIZHAN_CAM_AF_DAC_MIN) {
+        return (uint16_t)ZIZHAN_CAM_AF_DAC_MIN;
+    }
+    if (dac > (int32_t)ZIZHAN_CAM_AF_DAC_MAX) {
+        return (uint16_t)ZIZHAN_CAM_AF_DAC_MAX;
+    }
+    return (uint16_t)dac;
+}
+
+static inline uint32_t zizhan_cam_af_settle_discard_frames(int use_ife0) {
+    /* Discard 1 pipelined exposure frame after each VCM step on both IFE0 (IMX766) and VFE_LITE. */
+    (void)use_ife0;
+    return 1u;
+}
+
+static inline void zizhan_cam_af_coarse_points(uint16_t out[ZIZHAN_CAM_AF_COARSE_COUNT]) {
+    if (!out) {
+        return;
+    }
+    out[0] = 160u;
+    out[1] = 300u;
+    out[2] = 440u;
+    out[3] = 580u;
+    out[4] = 720u;
+    out[5] = 860u;
+}
+
+static inline void zizhan_cam_af_fine_probes(uint16_t center_dac, uint16_t step, uint16_t out[2]) {
+    if (!out) {
+        return;
+    }
+    out[0] = zizhan_cam_af_clamp_dac((int32_t)center_dac - (int32_t)step);
+    out[1] = zizhan_cam_af_clamp_dac((int32_t)center_dac + (int32_t)step);
+}
+
 #ifdef __cplusplus
 }
 #endif

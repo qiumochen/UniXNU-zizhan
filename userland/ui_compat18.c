@@ -4853,11 +4853,15 @@ static IMP gOrigAudioRoutePolicy;
 static IMP gOrigAudioMode;
 static IMP gOrigAudioSetCategory;
 static IMP gOrigAudioSetCategoryOptions;
+static IMP gOrigAudioSetActive;
+static IMP gOrigAudioSetActiveOptions;
 static _Atomic bool gAudioSessionVoiceHooks;
 /* Whether every hook this process planned (zizhan_audio_hook_plan) is in place. */
 static _Atomic bool gAudioHooksComplete;
 /* AVFAudio's convenience setters forward to the full setter: only the outermost hooked call decides. */
 static __thread unsigned gAudioHookDepth;
+/* Reentrancy guard across setActive:error: -> setActive:withOptions:error: internal forwarding. */
+static __thread unsigned gAudioActivateDepth;
 /* Last AVAudioSession each decision applied to (accessed with __atomic builtins). */
 static void *gAudioRouteSession;
 static uintptr_t gAudioRouteMemory;
@@ -5460,6 +5464,77 @@ static id zizhan_avas_mode(id self, SEL _cmd) {
     return actual;
 }
 
+static long zizhan_avas_err_code(id errObj) {
+    if (!errObj) {
+        return 0l;
+    }
+    Method m = class_getInstanceMethod(object_getClass(errObj), sel_registerName("code"));
+    if (m && method_abi(m, "q", 0, "")) {
+        return ((long(*)(id, SEL))objc_msgSend)(errObj, sel_registerName("code"));
+    }
+    return 0l;
+}
+
+static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
+    id localErr = nil;
+    id *ep = err ? err : &localErr;
+    const unsigned depth = gAudioActivateDepth;
+    gAudioActivateDepth++;
+    BOOL ok = gOrigAudioSetActive
+                  ? ((BOOL(*)(id, SEL, BOOL, id *))gOrigAudioSetActive)(self, _cmd, active, ep)
+                  : YES;
+    gAudioActivateDepth--;
+    long code = ok ? 0l : zizhan_avas_err_code(*ep);
+    if (zizhan_audio_should_retry_activate_nested(active != NO, ok != NO, code, 0u, depth,
+                                                  boot_option("zizhan_no_audio_retry=1"))) {
+        usleep(50000);
+        *ep = nil;
+        gAudioActivateDepth++;
+        ok = gOrigAudioSetActive
+                 ? ((BOOL(*)(id, SEL, BOOL, id *))gOrigAudioSetActive)(self, _cmd, active, ep)
+                 : YES;
+        gAudioActivateDepth--;
+        const long code2 = ok ? 0l : zizhan_avas_err_code(*ep);
+        fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s retry_activate2 err=%ld -> ok=%d err2=%ld\n",
+                getprogname(), code, ok ? 1 : 0, code2);
+    }
+    return ok;
+}
+
+static BOOL zizhan_avas_set_active_options(id self, SEL _cmd, BOOL active, unsigned long opts, id *err) {
+    id localErr = nil;
+    id *ep = err ? err : &localErr;
+    const unsigned depth = gAudioActivateDepth;
+    gAudioActivateDepth++;
+    BOOL ok = gOrigAudioSetActiveOptions
+                  ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))gOrigAudioSetActiveOptions)(
+                        self, _cmd, active, opts, ep)
+                  : YES;
+    gAudioActivateDepth--;
+    long code = ok ? 0l : zizhan_avas_err_code(*ep);
+    if (zizhan_audio_should_retry_activate_nested(active != NO, ok != NO, code, 0u, depth,
+                                                  boot_option("zizhan_no_audio_retry=1"))) {
+        usleep(50000);
+        *ep = nil;
+        gAudioActivateDepth++;
+        ok = gOrigAudioSetActiveOptions
+                 ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))gOrigAudioSetActiveOptions)(
+                       self, _cmd, active, opts, ep)
+                 : YES;
+        gAudioActivateDepth--;
+        const long code2 = ok ? 0l : zizhan_avas_err_code(*ep);
+        fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s retry_activate opts=0x%lx err=%ld -> ok=%d err2=%ld\n",
+                getprogname(), opts, code, ok ? 1 : 0, code2);
+        code = code2;
+    }
+    static atomic_uint actLogs = 0;
+    if (depth == 0u && atomic_fetch_add(&actLogs, 1u) < 8u) {
+        fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s setActive=%d opts=0x%lx ok=%d err=%ld\n",
+                getprogname(), active ? 1 : 0, opts, ok ? 1 : 0, code);
+    }
+    return ok;
+}
+
 /* Installs the AVAudioSession hooks once AVFAudio is loaded (WebKit soft-links it). app_process selects
  * the app set (kernel receiver arming + VoiceChat mapping); the WebKit GPU process takes only the
  * route-sharing policy. Opt-outs remove hooks (zizhan_audio_hook_plan), they never install pass-through
@@ -5467,8 +5542,9 @@ static id zizhan_avas_mode(id self, SEL _cmd) {
  * lock; the install runs under gAudioSessionInstallLock. */
 static pthread_mutex_t gAudioSessionInstallLock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned zizhan_audio_session_plan(bool app_process) {
-    return zizhan_audio_hook_plan(app_process, boot_option("zizhan_voicechat_native=1"),
-                                  boot_option("zizhan_longform_route=1"));
+    return zizhan_audio_hook_plan_ex(app_process, boot_option("zizhan_voicechat_native=1"),
+                                     boot_option("zizhan_longform_route=1"),
+                                     boot_option("zizhan_no_audio_retry=1"));
 }
 
 static bool zizhan_avas_hook(Class cls, const char *selector, IMP replacement, IMP *original) {
@@ -5521,6 +5597,11 @@ static bool zizhan_audio_session_policy(bool app_process) {
     }
     if (plan & ZIZHAN_AVAS_HOOK_ROUTE_GETTER) {
         all &= zizhan_avas_hook(avasCls, "routeSharingPolicy", (IMP)zizhan_avas_route_policy, &gOrigAudioRoutePolicy);
+    }
+    if (plan & ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY) {
+        all &= zizhan_avas_hook(avasCls, "setActive:error:", (IMP)zizhan_avas_set_active, &gOrigAudioSetActive);
+        all &= zizhan_avas_hook(avasCls, "setActive:withOptions:error:", (IMP)zizhan_avas_set_active_options,
+                                &gOrigAudioSetActiveOptions);
     }
     atomic_store(&gAudioHooksComplete, all);
     pthread_mutex_unlock(&gAudioSessionInstallLock);
@@ -5736,7 +5817,6 @@ static IMP gOrigBiliAppSuppOri = NULL;
 static IMP gOrigBiliDelSuppOri = NULL;
 static IMP gOrigBiliVcSuppOri = NULL;
 static IMP gOrigBiliSceneReqGeom = NULL;
-static IMP gOrigBiliAvasSetActive = NULL;
 static atomic_bool gBiliCompatDone = false;
 
 static BOOL zizhan_bili_force_sample_buffer_yes(id self, SEL _cmd) {
@@ -5871,41 +5951,6 @@ static void zizhan_bili_scene_req_geom(id self, SEL _cmd, id prefs, id handler) 
     }
 }
 
-static BOOL zizhan_bili_avas_set_active(id self, SEL _cmd, BOOL active, unsigned long opts, id *err) {
-    id localErr = nil;
-    id *ep = err ? err : &localErr;
-    BOOL ok = gOrigBiliAvasSetActive
-                  ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))gOrigBiliAvasSetActive)(
-                        self, _cmd, active, opts, ep)
-                  : YES;
-    long code = 0;
-    if (!ok && *ep && method_abi(class_getInstanceMethod(object_getClass(*ep), sel_registerName("code")), "q", 0, "")) {
-        code = ((long(*)(id, SEL))objc_msgSend)(*ep, sel_registerName("code"));
-    }
-    if (zizhan_audio_should_retry_activate(active != NO, ok != NO, code, 0u,
-                                           boot_option("zizhan_no_audio_retry=1"))) {
-        usleep(50000);
-        *ep = nil;
-        ok = gOrigBiliAvasSetActive
-                 ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))gOrigBiliAvasSetActive)(
-                       self, _cmd, active, opts, ep)
-                 : YES;
-        long code2 = 0;
-        if (!ok && *ep && method_abi(class_getInstanceMethod(object_getClass(*ep), sel_registerName("code")), "q", 0, "")) {
-            code2 = ((long(*)(id, SEL))objc_msgSend)(*ep, sel_registerName("code"));
-        }
-        fprintf(stderr, "ZIZHAN_BILI_AUDIO: retry_activate err=%ld -> ok=%d err2=%ld\n",
-                code, ok ? 1 : 0, code2);
-        code = code2;
-    }
-    static atomic_uint actLogs = 0;
-    if (atomic_fetch_add(&actLogs, 1u) < 8u) {
-        fprintf(stderr, "ZIZHAN_BILI_AUDIO: setActive=%d opts=0x%lx ok=%d err=%ld\n",
-                active ? 1 : 0, opts, ok ? 1 : 0, code);
-    }
-    return ok;
-}
-
 static void zizhan_bili_compat_policy(void) {
     const char *proc = getprogname();
     if (!proc || strcmp(proc, "bili-universal") != 0 || boot_option("zizhan_no_bili_compat=1")) {
@@ -5983,16 +6028,9 @@ static void zizhan_bili_compat_policy(void) {
             gOrigBiliSceneReqGeom = method_setImplementation(m, (IMP)zizhan_bili_scene_req_geom);
         }
     }
-    Class avasCls = objc_lookUpClass("AVAudioSession");
-    if (avasCls && !gOrigBiliAvasSetActive) {
-        Method m = class_getInstanceMethod(avasCls, sel_registerName("setActive:withOptions:error:"));
-        if (m) {
-            gOrigBiliAvasSetActive = method_setImplementation(m, (IMP)zizhan_bili_avas_set_active);
-        }
-    }
-    if (gOrigBiliForceSb && gOrigBiliAppSuppOri && gOrigBiliDelSuppOri && gOrigBiliAvasSetActive && gOrigBiliIjkSetIntOpt) {
+    if (gOrigBiliForceSb && gOrigBiliAppSuppOri && gOrigBiliDelSuppOri && gOrigBiliIjkSetIntOpt) {
         atomic_store(&gBiliCompatDone, true);
-        fprintf(stderr, "ZIZHAN_BILI_COMPAT: installed forceSb=%d ijkOpt=%d ori=%d delOri=%d vcOri=%d avas=1\n",
+        fprintf(stderr, "ZIZHAN_BILI_COMPAT: installed forceSb=%d ijkOpt=%d ori=%d delOri=%d vcOri=%d\n",
                 sbHooked,
                 (gOrigBiliIjkSetIntOpt ? 1 : 0) + (gOrigBiliFfplaySetIntOpt ? 1 : 0),
                 (gOrigBiliAppSuppOri ? 1 : 0) + (gOrigBiliSceneReqGeom ? 1 : 0),

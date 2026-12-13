@@ -99,6 +99,23 @@ typedef struct {
     float    analog_gain_q8;
 } ZizhanCamMetalSmoothState;
 
+/* Explicitly clear temporal AWB/dgain/ISO history on lens switch or session stop so
+ * switching between logical lenses that share the same physical fallback sensor (e.g.
+ * 1x fallback OV13B10 <-> 0.6x OV13B10, both hw_pos==4) never bleeds prior-lens gains. */
+static inline void zizhan_cam_metal_isp_smooth_reset(ZizhanCamMetalSmoothState *st)
+{
+    if (!st) {
+        return;
+    }
+    st->initialized = 0u;
+    st->last_hw_pos = 0u;
+    st->last_seq = 0u;
+    st->awb_r = 1.0f;
+    st->awb_b = 1.0f;
+    st->dgain = 1.0f;
+    st->analog_gain_q8 = 256.0f;
+}
+
 static inline float zizhan_cam_metal_clampf(float v, float lo, float hi, float fallback)
 {
     if (!(v == v)) {

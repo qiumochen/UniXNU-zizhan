@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "zizhan-sw-avmux18.h"
+#include "zizhan-cam-proto.h"
 
 enum {
     ZSCAM_MODE_PHOTO = 0,
@@ -363,6 +364,9 @@ typedef struct {
     id save_ring[ZSCAM_MAX_PENDING_SAVES];
     uint32_t save_head;
     uint32_t save_tail;
+    long rec_win_ori;
+    int rec_lid_closed;
+    long rec_thumb_ui_ori;
     char rec_dir_buf[256];
 } ZizhanStockCamState;
 
@@ -1056,6 +1060,14 @@ static void zscam_rec_start(void) {
     g_zscam.rec_start_us = zscam_mono_us();
     g_zscam.rec_last_frame_us = 0ull;
     g_zscam.rec_last_pts_us = 0ull;
+    g_zscam.rec_win_ori = zcam_current_win_ori_safe();
+    g_zscam.rec_lid_closed = (int)(((uint32_t)zizhan_cam_ctl_query() >> 6) & 1u);
+    {
+        const int unmirror_front = boot_option("zizhan_cam_front_unmirror=1") ? 1 : 0;
+        const int exif_ori = zizhan_cam_photo_exif_orientation(
+            g_zscam.rec_lid_closed, g_zscam.rec_win_ori, g_zscam.active_tag, unmirror_front);
+        g_zscam.rec_thumb_ui_ori = zizhan_cam_uiimage_orientation_for_exif(exif_ori);
+    }
     dispatch_async(g_zscam.rec_queue, ^{
         zscam_rec_release_writer_locked();
         const char *tdir = NULL;
@@ -1204,10 +1216,18 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
             return;
         }
         ((void(*)(id, SEL, BOOL))objc_msgSend)(vin, sel_registerName("setExpectsMediaDataInRealTime:"), YES);
-        /* DU-213: Write QuickTime tkhd orientation/mirror transform for front/rear lenses. */
+        /* DU-213 + Phase 57: Write QuickTime tkhd orientation/mirror transform matching the live
+         * preview and saved photos (uses actual portrait/landscape rotation and avoids double-mirroring
+         * front camera pixels that the kernel/Metal SoftISP already mirrored). */
         {
+            int rot_deg = 0;
+            int tkhd_mirror = 0;
+            const int unmirror_front = boot_option("zizhan_cam_front_unmirror=1") ? 1 : 0;
+            zizhan_cam_video_tkhd_spec(
+                g_zscam.rec_lid_closed, g_zscam.rec_win_ori, g_zscam.active_tag, unmirror_front,
+                &rot_deg, &tkhd_mirror);
             zavmux_tkhd_matrix_t tm;
-            zavmux_build_tkhd_transform(0, g_zscam.active_tag == 2, (uint32_t)w, (uint32_t)h, &tm);
+            zavmux_build_tkhd_transform(rot_deg, tkhd_mirror != 0, (uint32_t)w, (uint32_t)h, &tm);
             const CGAffineTransform xform = CGAffineTransformMake(
                 tm.a, tm.b, tm.c, tm.d, tm.tx, tm.ty);
             ((void(*)(id, SEL, CGAffineTransform))objc_msgSend)(vin, sel_registerName("setTransform:"), xform);
@@ -1386,6 +1406,17 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
                             if (im_cls) {
                                 id th = ((id(*)(Class, SEL, id))objc_msgSend)(
                                     im_cls, sel_registerName("imageWithData:"), (id)jpg);
+                                if (th && g_zscam.rec_thumb_ui_ori != 0l) {
+                                    CGImageRef tcg = ((CGImageRef(*)(id, SEL))objc_msgSend)(th, sel_registerName("CGImage"));
+                                    if (tcg) {
+                                        id rot_th = ((id(*)(Class, SEL, CGImageRef, CGFloat, long))objc_msgSend)(
+                                            im_cls, sel_registerName("imageWithCGImage:scale:orientation:"),
+                                            tcg, (CGFloat)1.0, g_zscam.rec_thumb_ui_ori);
+                                        if (rot_th) {
+                                            th = rot_th;
+                                        }
+                                    }
+                                }
                                 if (th) {
                                     ((id(*)(id, SEL))objc_msgSend)(th, sel_registerName("retain"));
                                     if (g_zscam.rec_last_thumb) {

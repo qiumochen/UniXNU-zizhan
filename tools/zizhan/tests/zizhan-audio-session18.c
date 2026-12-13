@@ -411,6 +411,38 @@ static void check_wake_foreground_activate_retry(void)
     assert(!zizhan_audio_should_retry_activate(true, false, 560161140L, 0u, false));
 }
 
+static void check_universal_activate_retry_and_reentrancy(void)
+{
+    /* Phase 57: Universal activate retry plan extends to all apps + Safari WebKit.GPU / mediaplaybackd */
+    const unsigned app_default = zizhan_audio_hook_plan_ex(true, false, false, false);
+    assert((app_default & ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY) != 0u);
+    assert((app_default & ~ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY) == zizhan_audio_hook_plan(true, false, false));
+
+    const unsigned gpu_default = zizhan_audio_hook_plan_ex(false, false, false, false);
+    assert((gpu_default & ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY) != 0u);
+    assert((gpu_default & ZIZHAN_AVAS_HOOK_ROUTE_SETTER) != 0u);
+    assert((gpu_default & ZIZHAN_AVAS_HOOK_RECEIVER) == 0u);
+
+    /* Opt-out zizhan_no_audio_retry=1 removes ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY cleanly */
+    assert((zizhan_audio_hook_plan_ex(true, false, false, true) & ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY) == 0u);
+    assert((zizhan_audio_hook_plan_ex(false, false, false, true) & ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY) == 0u);
+
+    /* Media route daemon with zizhan_longform_route=1 keeps plan==0 (zero hooks) */
+    assert(zizhan_audio_hook_plan_ex(false, false, true, false) == 0u);
+    /* App with native_long_form=1 still keeps activate retry unless zizhan_no_audio_retry=1 */
+    assert((zizhan_audio_hook_plan_ex(true, true, true, false) & ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY) != 0u);
+    assert((zizhan_audio_hook_plan_ex(true, true, true, true) & ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY) == 0u);
+
+    /* Reentrancy guard: outermost call (depth==0) retries once; nested call (depth>=1) NEVER retries */
+    assert(zizhan_audio_should_retry_activate_nested(true, false, ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING, 0u, 0u, false));
+    assert(!zizhan_audio_should_retry_activate_nested(true, false, ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING, 0u, 1u, false));
+    assert(!zizhan_audio_should_retry_activate_nested(true, false, ZIZHAN_AVAS_ERR_RESOURCE_NOT_AVAIL, 0u, 2u, false));
+    assert(!zizhan_audio_should_retry_activate_nested(true, false, ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING, 1u, 0u, false));
+    assert(!zizhan_audio_should_retry_activate_nested(true, false, ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING, 0u, 0u, true));
+    assert(!zizhan_audio_should_retry_activate_nested(false, false, ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING, 0u, 0u, false));
+    assert(!zizhan_audio_should_retry_activate_nested(true, true, ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING, 0u, 0u, false));
+}
+
 int main(void)
 {
     check_constants();
@@ -422,6 +454,7 @@ int main(void)
     check_names();
     check_multi_app_silent_focus_and_interruption();
     check_wake_foreground_activate_retry();
-    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, wake activate retry, opt-outs remove hooks");
+    check_universal_activate_retry_and_reentrancy();
+    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, universal wake activate retry + reentrancy guard, opt-outs remove hooks");
     return 0;
 }

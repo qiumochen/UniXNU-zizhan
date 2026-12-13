@@ -1338,6 +1338,62 @@ static inline int zizhan_cam_preview_quarter_turns_cw(int lid_closed, long windo
     return 0;
 }
 
+/* Phase 57 (OBS-11): Map preview clockwise quarter-turns (0..3) and optional source-space horizontal
+ * mirror to standard TIFF/EXIF Orientation (1..8) so saved Photos.app JPEGs match the viewfinder.
+ *   flip_src_x == 0: 0->1 (Up), 1->6 (Right/90CW), 2->3 (Down/180), 3->8 (Left/270CW)
+ *   flip_src_x != 0: 0->2 (UpMir), 1->7 (RightMir), 2->4 (DownMir), 3->5 (LeftMir) */
+static inline int zizhan_cam_exif_orientation_for_turns(int quarter_turns_cw, int flip_src_x)
+{
+    static const int kNormal[4] = {1, 6, 3, 8};
+    static const int kMirrored[4] = {2, 7, 4, 5};
+    const unsigned idx = (unsigned)quarter_turns_cw & 3u;
+    return flip_src_x ? kMirrored[idx] : kNormal[idx];
+}
+
+/* Map EXIF Orientation (1..8) to UIKit UIImageOrientation (0..7) for thumbnail/CGImage wrapping. */
+static inline long zizhan_cam_uiimage_orientation_for_exif(int exif_orientation)
+{
+    switch (exif_orientation) {
+    case 1: return 0l; /* UIImageOrientationUp */
+    case 3: return 1l; /* UIImageOrientationDown */
+    case 8: return 2l; /* UIImageOrientationLeft */
+    case 6: return 3l; /* UIImageOrientationRight */
+    case 2: return 4l; /* UIImageOrientationUpMirrored */
+    case 4: return 5l; /* UIImageOrientationDownMirrored */
+    case 5: return 6l; /* UIImageOrientationLeftMirrored */
+    case 7: return 7l; /* UIImageOrientationRightMirrored */
+    default: return 0l;
+    }
+}
+
+/* Compute final saved-photo EXIF Orientation for the active lid state, UIInterfaceOrientation, and
+ * camera position. Front selfie pixels (sensor_pos==2) are already mirrored horizontally by the
+ * kernel/Metal SoftISP to match the live viewfinder (WYSIWYG selfie), so flip_src_x is 0 by default
+ * and only enabled when the caller explicitly requests unmirror_front (zizhan_cam_front_unmirror=1). */
+static inline int zizhan_cam_photo_exif_orientation(
+    int lid_closed, long window_interface_orient, int sensor_pos, int unmirror_front)
+{
+    const int turns = zizhan_cam_preview_quarter_turns_cw(lid_closed, window_interface_orient);
+    const int flip_src_x = (sensor_pos == 2 && unmirror_front != 0) ? 1 : 0;
+    return zizhan_cam_exif_orientation_for_turns(turns, flip_src_x);
+}
+
+/* Compute QuickTime tkhd clockwise rotation (0/90/180/270) and source-space mirror flag matching
+ * the live preview and saved photos (prevents sideways portrait recordings and double-mirroring
+ * front-camera frames already mirrored by the ISP). */
+static inline void zizhan_cam_video_tkhd_spec(
+    int lid_closed, long window_interface_orient, int sensor_pos, int unmirror_front,
+    int *out_deg_cw, int *out_front_mirror)
+{
+    const int turns = zizhan_cam_preview_quarter_turns_cw(lid_closed, window_interface_orient);
+    if (out_deg_cw) {
+        *out_deg_cw = (turns & 3) * 90;
+    }
+    if (out_front_mirror) {
+        *out_front_mirror = (sensor_pos == 2 && unmirror_front != 0) ? 1 : 0;
+    }
+}
+
 /* Subsampled center-50% ROI Tenengrad/Brenner horizontal + vertical gradient energy on MIPI RAW10
  * green pixels (for closed-loop DW9800V VCM autofocus). Returns mean squared gradient (0..2093058). */
 static inline uint32_t zizhan_cam_raw10_sharpness(

@@ -647,6 +647,81 @@ static void test_obs11_raw10_xl_header_and_shutter_consistency(void) {
     assert(zizhan_cam_raw10_negotiation_mode(0, 0, 0) == 0);
 }
 
+static void test_phase57_photo_exif_and_video_tkhd_orientation(void) {
+    /* 1. Exact EXIF Orientation 1..8 mapping across all 4 CW quarter-turns and mirror states */
+    assert(zizhan_cam_exif_orientation_for_turns(0, 0) == 1);
+    assert(zizhan_cam_exif_orientation_for_turns(1, 0) == 6);
+    assert(zizhan_cam_exif_orientation_for_turns(2, 0) == 3);
+    assert(zizhan_cam_exif_orientation_for_turns(3, 0) == 8);
+    assert(zizhan_cam_exif_orientation_for_turns(0, 1) == 2);
+    assert(zizhan_cam_exif_orientation_for_turns(1, 1) == 7);
+    assert(zizhan_cam_exif_orientation_for_turns(2, 1) == 4);
+    assert(zizhan_cam_exif_orientation_for_turns(3, 1) == 5);
+    /* Wrap / negative turns normalize mod 4 */
+    assert(zizhan_cam_exif_orientation_for_turns(-1, 0) == 8);
+    assert(zizhan_cam_exif_orientation_for_turns(4, 0) == 1);
+    assert(zizhan_cam_exif_orientation_for_turns(5, 1) == 7);
+
+    /* 2. Exact EXIF -> UIImageOrientation mapping */
+    assert(zizhan_cam_uiimage_orientation_for_exif(1) == 0l);
+    assert(zizhan_cam_uiimage_orientation_for_exif(3) == 1l);
+    assert(zizhan_cam_uiimage_orientation_for_exif(8) == 2l);
+    assert(zizhan_cam_uiimage_orientation_for_exif(6) == 3l);
+    assert(zizhan_cam_uiimage_orientation_for_exif(2) == 4l);
+    assert(zizhan_cam_uiimage_orientation_for_exif(4) == 5l);
+    assert(zizhan_cam_uiimage_orientation_for_exif(5) == 6l);
+    assert(zizhan_cam_uiimage_orientation_for_exif(7) == 7l);
+    assert(zizhan_cam_uiimage_orientation_for_exif(0) == 0l);
+    assert(zizhan_cam_uiimage_orientation_for_exif(99) == 0l);
+
+    /* 3. Unfolded inner OLED (lid=0): portrait (wori=1 -> 270CW -> EXIF 8), upside-down (wori=2 -> EXIF 6),
+     *    landscape-left (wori=3 -> EXIF 3), landscape-right (wori=4 -> EXIF 1). */
+    assert(zizhan_cam_photo_exif_orientation(0, 1, 1, 0) == 8);
+    assert(zizhan_cam_photo_exif_orientation(0, 2, 1, 0) == 6);
+    assert(zizhan_cam_photo_exif_orientation(0, 3, 1, 0) == 3);
+    assert(zizhan_cam_photo_exif_orientation(0, 4, 1, 0) == 1);
+    /* Folded outer cover (lid=1) always stays EXIF 1 (or 2 if front unmirror requested) */
+    assert(zizhan_cam_photo_exif_orientation(1, 1, 1, 0) == 1);
+    assert(zizhan_cam_photo_exif_orientation(1, 1, 2, 0) == 1);
+    assert(zizhan_cam_photo_exif_orientation(1, 1, 2, 1) == 2);
+    /* Front selfie (pos=2): WYSIWYG default keeps flip=0 (already mirrored by ISP); unmirror_front=1 flips */
+    assert(zizhan_cam_photo_exif_orientation(0, 1, 2, 0) == 8);
+    assert(zizhan_cam_photo_exif_orientation(0, 1, 2, 1) == 5);
+    /* Rear cameras ignore unmirror_front */
+    assert(zizhan_cam_photo_exif_orientation(0, 1, 1, 1) == 8);
+    assert(zizhan_cam_photo_exif_orientation(0, 1, 4, 1) == 8);
+
+    /* 4. Video tkhd rotation & mirror spec matches photo EXIF without double-mirroring front camera */
+    int deg = -1, mir = -1;
+    zizhan_cam_video_tkhd_spec(0, 1, 1, 0, &deg, &mir);
+    assert(deg == 270 && mir == 0);
+    zizhan_cam_video_tkhd_spec(0, 1, 2, 0, &deg, &mir);
+    assert(deg == 270 && mir == 0);
+    zizhan_cam_video_tkhd_spec(0, 1, 2, 1, &deg, &mir);
+    assert(deg == 270 && mir == 1);
+    zizhan_cam_video_tkhd_spec(1, 1, 2, 0, &deg, &mir);
+    assert(deg == 0 && mir == 0);
+
+    /* 5. Explicit temporal smoother reset clears prior-lens AWB/dgain even when both logical lenses
+     *    share the same fallback physical sensor (e.g. 1x fallback OV13B10 <-> 0.6x OV13B10, hw_pos=4). */
+    ZizhanCamMetalSmoothState sm;
+    memset(&sm, 0, sizeof(sm));
+    uint16_t outR = 0u, outB = 0u;
+    float awbR = 0.0f, awbB = 0.0f, dg = 0.0f;
+    uint32_t outGain = 0u;
+    assert(zizhan_cam_metal_isp_smooth_step(&sm, 4u, 10u, 80u, 640u, 320u, 4.0f, 1024u,
+                                            &outR, &outB, &awbR, &awbB, &dg, &outGain) == 1);
+    assert(outR == 640u && outB == 320u);
+    /* Without reset, consecutive seq on same hw_pos=4 would slew slowly; after explicit lens-switch
+     * reset it must re-anchor immediately to the new lens's daylight gains. */
+    zizhan_cam_metal_isp_smooth_reset(&sm);
+    assert(sm.initialized == 0u);
+    assert(zizhan_cam_metal_isp_smooth_step(&sm, 4u, 11u, 120u, 384u, 512u, 1.25f, 256u,
+                                            &outR, &outB, &awbR, &awbB, &dg, &outGain) == 1);
+    assert(outR == 384u && outB == 512u && outGain == 256u);
+    assert(dg > 1.24f && dg < 1.26f);
+}
+
 int main(void) {
     assert(sizeof(ZizhanCamFrameHeader) == 64u);
     test_ae_closed_loop();
@@ -657,6 +732,7 @@ int main(void) {
     test_du686_preview_inflight_limiter();
     test_du719_qr_nan_inf_bounds();
     test_obs11_raw10_xl_header_and_shutter_consistency();
+    test_phase57_photo_exif_and_video_tkhd_orientation();
 #ifdef ZIZHAN_AVCAP_OBJC_TEST
     test_objc_weak_lifecycle_and_reentrant_dealloc();
 #endif

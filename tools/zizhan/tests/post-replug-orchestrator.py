@@ -148,10 +148,10 @@ def test_plan_structure_and_run_refusal_without_confirm() -> None:
         assert [w["id"] for w in plan["waves"]] == ["wave1-o2", "wave2-os-and-cam", "wave3-daily-combo"]
         assert "phase55-v47-o2-silent" in plan["waves"][0]["image"], plan["waves"][0]
         assert "wave-phase55-v47-o2" in plan["waves"][0]["summary_path"], plan["waves"][0]
-        assert "phase54-v46-cam-silent" in plan["waves"][1]["image"], plan["waves"][1]
-        assert "fix-phase55-metal-buf2-v79-64g" in plan["waves"][1]["pre_os_refresh_cmd"], plan["waves"][1]
+        assert "phase55-v47-cam-silent" in plan["waves"][1]["image"], plan["waves"][1]
+        assert "fix-phase57-metal-exif-audio-v79-64g" in plan["waves"][1]["pre_os_refresh_cmd"], plan["waves"][1]
         assert "--ui" in plan["waves"][1]["pre_os_refresh_cmd"]
-        assert "phase54-v46-default-silent" in plan["waves"][2]["image"], plan["waves"][2]
+        assert "phase55-v47-default-silent" in plan["waves"][2]["image"], plan["waves"][2]
         assert plan["clean_reboot_policy"]["enabled"] is True, plan["clean_reboot_policy"]
         assert plan["clean_reboot_policy"]["lan_rescue_reboot_cmd"][-1] == "reboot"
 
@@ -163,6 +163,8 @@ def test_plan_structure_and_run_refusal_without_confirm() -> None:
         dry_obj = json.loads(dry.stdout)
         assert dry_obj["plan"]["clean_reboot_policy"]["enabled"] is True, dry_obj
         assert "phase55-v47-o2-silent" in dry_obj["plan"]["waves"][0]["image"], dry_obj
+        assert "phase55-v47-cam-silent" in dry_obj["plan"]["waves"][1]["image"], dry_obj
+        assert "phase55-v47-default-silent" in dry_obj["plan"]["waves"][2]["image"], dry_obj
 
         # Running --run without --confirm-replugged MUST refuse with exit code 2
         cp = subprocess.run(

@@ -45,12 +45,14 @@ def check_ui_compat() -> None:
     assert hook.count("method_setImplementation") == 1
     plan_fn = section(ui, "static unsigned zizhan_audio_session_plan(bool app_process) {", "static bool zizhan_avas_hook(")
     assert 'boot_option("zizhan_voicechat_native=1")' in plan_fn and 'boot_option("zizhan_longform_route=1")' in plan_fn
+    assert 'boot_option("zizhan_no_audio_retry=1")' in plan_fn
     groups = {
         "ZIZHAN_AVAS_HOOK_RECEIVER": ('"setMode:error:"', '"overrideOutputAudioPort:error:"'),
         "ZIZHAN_AVAS_HOOK_VOICE_MAP": ('"setCategory:mode:options:error:"', '"mode"', '"setCategory:error:"',
                                        '"setCategory:withOptions:error:"'),
         "ZIZHAN_AVAS_HOOK_ROUTE_SETTER": ('"setCategory:mode:routeSharingPolicy:options:error:"',),
         "ZIZHAN_AVAS_HOOK_ROUTE_GETTER": ('"routeSharingPolicy"',),
+        "ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY": ('"setActive:error:"', '"setActive:withOptions:error:"'),
     }
     for flag, selectors in groups.items():
         start = install.rindex(f"if (plan & {flag}) {{")  # the hook block (VOICE_MAP also has an earlier flag store)
@@ -58,6 +60,8 @@ def check_ui_compat() -> None:
         for selector in selectors:
             assert selector in block, (flag, selector)
             assert install.count(selector) == 1, selector
+    assert "static __thread unsigned gAudioActivateDepth;" in ui
+    assert "gOrigBiliAvasSetActive" not in ui, "duplicate bili-only setActive swizzle must be removed"
     assert install.index("ZIZHAN_AVAS_HOOK_VOICE_MAP) {\n        /* Set before") < install.index("if (plan & ZIZHAN_AVAS_HOOK_RECEIVER)")
     assert "if (!plan) {" in install and "atomic_load(&gAudioHooksComplete)" in install
     assert "pthread_mutex_lock(&gAudioSessionInstallLock);" in install and "pthread_mutex_unlock(&gAudioSessionInstallLock);" in install

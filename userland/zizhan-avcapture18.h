@@ -1427,29 +1427,84 @@ static CGImageRef zcam_make_cgimage_for_frame(const ZizhanCamFrameHeader *hdr, c
     return zcam_make_cgimage_from_bgra(bgra, hdr->width, hdr->height, hdr->stride);
 }
 
-static id zcam_encode_jpeg_from_cgimage(CGImageRef img) {
+/* Phase 57: Thread-safe cached UIInterfaceOrientation updated on main thread so shutter capture
+ * and video recording always encode matching EXIF / tkhd orientation without calling UIKit off-main. */
+static long gZCamLastWinOri = 4l;
+
+static long zcam_current_win_ori_safe(void) {
+    if (pthread_main_np() != 0) {
+        Class appCls = objc_lookUpClass("UIApplication");
+        SEL sShared = sel_registerName("sharedApplication");
+        SEL sActive = sel_registerName("activeInterfaceOrientation");
+        id app = appCls ? ((id(*)(Class, SEL))objc_msgSend)(appCls, sShared) : nil;
+        if (app && ((BOOL(*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"), sActive)) {
+            long ao = ((long(*)(id, SEL))objc_msgSend)(app, sActive);
+            if (ao >= 1l && ao <= 4l) {
+                __atomic_store_n(&gZCamLastWinOri, ao, __ATOMIC_RELAXED);
+                return ao;
+            }
+        }
+    }
+    long cached = __atomic_load_n(&gZCamLastWinOri, __ATOMIC_RELAXED);
+    return (cached >= 1l && cached <= 4l) ? cached : 4l;
+}
+
+static void zcam_metal_isp_reset_smooth(void) {
+    pthread_mutex_lock(&gZCamMetalIsp.lock);
+    zizhan_cam_metal_isp_smooth_reset(&gZCamMetalIsp.smooth);
+    pthread_mutex_unlock(&gZCamMetalIsp.lock);
+}
+
+static id zcam_encode_jpeg_from_cgimage(CGImageRef img, int exifOrientation) {
     zcam_resolve_media_syms();
-    if (!img || !p_CGImageDestinationCreateWithData || !p_CGImageDestinationAddImage || !p_CGImageDestinationFinalize) return nil;
+    if (!img || !p_CGImageDestinationCreateWithData || !p_CGImageDestinationAddImage || !p_CGImageDestinationFinalize) {
+        return nil;
+    }
     CFMutableDataRef mdata = CFDataCreateMutable(NULL, 0);
-    if (!mdata) return nil;
+    if (!mdata) {
+        return nil;
+    }
     CFTypeRef dest = p_CGImageDestinationCreateWithData(mdata, CFSTR("public.jpeg"), 1, NULL);
-    if (!dest) { CFRelease(mdata); return nil; }
-    /* OBS-11: Explicit 0.92 high-quality JPEG compression prevents text ringing/block artifacts. */
+    if (!dest) {
+        CFRelease(mdata);
+        return nil;
+    }
+    /* OBS-11 + Phase 57: Explicit 0.92 JPEG quality + TIFF/EXIF Orientation (1..8) matching
+     * viewfinder rotation so portrait/landscape/front photos save upright in Photos.app. */
     CFDictionaryRef opts = NULL;
     double quality = 0.92;
     CFNumberRef qnum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &quality);
+    const bool writeExif = (exifOrientation >= 1 && exifOrientation <= 8 && !boot_option("zizhan_cam_no_photo_exif=1"));
+    CFNumberRef onum = writeExif ? CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &exifOrientation) : NULL;
     if (qnum) {
-        const void *keys[1] = { CFSTR("kCGImageDestinationLossyCompressionQuality") };
-        const void *vals[1] = { qnum };
-        opts = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+        const void *keys[2];
+        const void *vals[2];
+        CFIndex nOpts = 0;
+        keys[nOpts] = CFSTR("kCGImageDestinationLossyCompressionQuality");
+        vals[nOpts] = qnum;
+        nOpts++;
+        if (onum) {
+            keys[nOpts] = CFSTR("Orientation");
+            vals[nOpts] = onum;
+            nOpts++;
+        }
+        opts = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, nOpts,
                                   &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         CFRelease(qnum);
     }
+    if (onum) {
+        CFRelease(onum);
+    }
     p_CGImageDestinationAddImage(dest, img, opts);
-    if (opts) { CFRelease(opts); }
+    if (opts) {
+        CFRelease(opts);
+    }
     const bool ok = p_CGImageDestinationFinalize(dest);
     CFRelease(dest);
-    if (!ok) { CFRelease(mdata); return nil; }
+    if (!ok) {
+        CFRelease(mdata);
+        return nil;
+    }
     return ((id(*)(id, SEL))objc_msgSend)((id)mdata, sel_registerName("autorelease"));
 }
 
@@ -1685,17 +1740,7 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
         CGImageRetain(cgImg);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (allowLayerRot) {
-                long winOri = 4;
-                Class appCls = objc_lookUpClass("UIApplication");
-                SEL sShared = sel_registerName("sharedApplication");
-                SEL sActive = sel_registerName("activeInterfaceOrientation");
-                id app = appCls ? ((id(*)(Class, SEL))objc_msgSend)(appCls, sShared) : nil;
-                if (app && ((BOOL(*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"), sActive)) {
-                    long ao = ((long(*)(id, SEL))objc_msgSend)(app, sActive);
-                    if (ao >= 1 && ao <= 4) {
-                        winOri = ao;
-                    }
-                }
+                const long winOri = zcam_current_win_ori_safe();
                 const int turns = zizhan_cam_preview_quarter_turns_cw(lidClosed, winOri);
                 ZCamPreviewGeom *g = zcam_prev_geom(layer, true);
                 if (g && (!g->geom_applied || turns != g->last_turns)) {
@@ -2052,6 +2097,9 @@ static void zcam_sess_add_in(id self, SEL _cmd, id inp) {
         if (oldCached) {
             CGImageRelease(oldCached);
         }
+        if (prevPos != newPos) {
+            zcam_metal_isp_reset_smooth();
+        }
         for (unsigned i = 0u; i < nPrevIn; ++i) {
             ((void(*)(id, SEL))objc_msgSend)(prevIn[i], sel_registerName("release"));
         }
@@ -2276,6 +2324,7 @@ static void zcam_sess_stop(id self, SEL _cmd) {
     if (oldCached) {
         CGImageRelease(oldCached);
     }
+    zcam_metal_isp_reset_smooth();
 
     if (t) {
         dispatch_source_cancel(t);
@@ -2637,7 +2686,11 @@ static void zcam_pout_capture(id self, SEL _cmd, id settings, id delegate) {
         }
         return;
     }
-    id jpeg = zcam_encode_jpeg_from_cgimage(cgImg);
+    const int lidClosed = (int)(((uint32_t)zizhan_cam_ctl_query() >> 6) & 1u);
+    const long winOri = zcam_current_win_ori_safe();
+    const int unmirrorFront = boot_option("zizhan_cam_front_unmirror=1") ? 1 : 0;
+    const int exifOri = zizhan_cam_photo_exif_orientation(lidClosed, winOri, expectedPos, unmirrorFront);
+    id jpeg = zcam_encode_jpeg_from_cgimage(cgImg, exifOri);
     id photo = ((id(*)(Class, SEL))objc_msgSend)(gZizhanCamPhotoCls, sel_registerName("alloc"));
     photo = ((id(*)(id, SEL))gNsObjectInitImp)(photo, sel_registerName("init"));
     if (jpeg) {

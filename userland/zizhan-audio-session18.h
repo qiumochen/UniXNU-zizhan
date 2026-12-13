@@ -177,6 +177,7 @@ static inline bool zizhan_audio_is_media_route_daemon(const char *name)
                                              * setCategory:withOptions:error: */
 #define ZIZHAN_AVAS_HOOK_ROUTE_SETTER 0x4u  /* setCategory:mode:routeSharingPolicy:options:error: */
 #define ZIZHAN_AVAS_HOOK_ROUTE_GETTER 0x8u  /* routeSharingPolicy */
+#define ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY 0x10u /* setActive:error:, setActive:withOptions:error: */
 
 static inline unsigned zizhan_audio_hook_plan(bool app_process, bool native_voice_chat, bool native_long_form)
 {
@@ -192,6 +193,20 @@ static inline unsigned zizhan_audio_hook_plan(bool app_process, bool native_voic
     } else if (plan & ZIZHAN_AVAS_HOOK_VOICE_MAP) {
         /* The full setter also carries a VoiceChat mode; the policy itself passes through unchanged. */
         plan |= ZIZHAN_AVAS_HOOK_ROUTE_SETTER;
+    }
+    return plan;
+}
+
+/* Phase 57: Extended hook plan including universal wake/foreground AVAudioSession activation
+ * self-healing retry across all app processes and media route daemons (Safari WebKit.GPU,
+ * mediaplaybackd, Bilibili, Xiaohongshu, etc.). Opt-out: zizhan_no_audio_retry=1.
+ * When native_long_form=true on a media route daemon, the daemon keeps plan==0 (zero hooks). */
+static inline unsigned zizhan_audio_hook_plan_ex(
+    bool app_process, bool native_voice_chat, bool native_long_form, bool retry_disabled)
+{
+    unsigned plan = zizhan_audio_hook_plan(app_process, native_voice_chat, native_long_form);
+    if (!retry_disabled && (app_process || !native_long_form)) {
+        plan |= ZIZHAN_AVAS_HOOK_ACTIVATE_RETRY;
     }
     return plan;
 }
@@ -216,7 +231,7 @@ static inline bool zizhan_audio_is_transient_activate_error(long err_code)
            err_code == ZIZHAN_AVAS_ERR_UNSPECIFIED;
 }
 
-/* Bounded 1-shot retry policy for -[AVAudioSession setActive:YES withOptions:error:] after
+/* Bounded 1-shot retry policy for -[AVAudioSession setActive:YES (withOptions:)error:] after
  * wake / foreground transitions. Never retries deactivation, permission denials, or >1 attempt. */
 static inline bool zizhan_audio_should_retry_activate(
     bool active, bool ok, long err_code, unsigned attempt, bool retry_disabled)
@@ -225,6 +240,18 @@ static inline bool zizhan_audio_should_retry_activate(
         return false;
     }
     return zizhan_audio_is_transient_activate_error(err_code);
+}
+
+/* Reentrancy-guarded decision when both setActive:error: and setActive:withOptions:error: are
+ * hooked: only the outermost call (depth == 0) may sleep and issue the single bounded retry, so
+ * internal AVFAudio forwarding between selectors never doubles the 50 ms delay or retry count. */
+static inline bool zizhan_audio_should_retry_activate_nested(
+    bool active, bool ok, long err_code, unsigned attempt, unsigned depth, bool retry_disabled)
+{
+    if (depth > 0u) {
+        return false;
+    }
+    return zizhan_audio_should_retry_activate(active, ok, err_code, attempt, retry_disabled);
 }
 
 #ifdef __cplusplus

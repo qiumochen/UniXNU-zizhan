@@ -395,11 +395,77 @@ static void test_cam03_cam05_frame_pool(void)
     pthread_mutex_destroy(&ctx.lock);
 }
 
+static void test_raw10_xl_cross_lens_size_switch(void)
+{
+    /* Regression: Reader A pins a 3.93 MiB IMX766 RAW10_XL frame (slot 0), then lens switches
+     * mid-read to a smaller 1.31 MiB OV13B10 RAW10 frame (slot 1) and later back to 3.93 MiB.
+     * Continuation reads MUST use the pinned slot's exact total bytes (no premature truncation
+     * and zero pin_count leaks). */
+    ZizhanCamFramePool p;
+    zizhan_cam_pool_init(&p);
+    const size_t xl_total = 64u + 3932160u;
+    const size_t small_total = 64u + 1309440u;
+    const size_t chunk = 16384u;
+
+    uint32_t ep = 0u, seq = 0u;
+    int ws0 = zizhan_cam_pool_acquire_write(&p, 10ull, 5000ull, &ep);
+    assert(ws0 == 0);
+    assert(zizhan_cam_pool_publish_write(&p, ws0, ep, &seq) == 1);
+
+    /* Reader A begins reading XL frame on slot 0 */
+    int rs = -1;
+    size_t got = zizhan_cam_pool_begin_read(&p, 0xc001u, 0u, chunk, xl_total, chunk, 20ull, 5000ull, &rs);
+    assert(got == chunk && rs == 0 && p.pin_count[0] == 1u);
+    zizhan_cam_pool_end_read(&p, rs);
+
+    /* Mid-read: lens switches to OV13B10 (smaller slot 1) while Reader A is past small_total! */
+    int ws1 = zizhan_cam_pool_acquire_write(&p, 30ull, 5000ull, &ep);
+    assert(ws1 >= 0 && ws1 != 0);
+    assert(zizhan_cam_pool_publish_write(&p, ws1, ep, &seq) == 1);
+
+    size_t off = got;
+    while (off < xl_total) {
+        /* Caller passes current published slot's SMALLER total_bytes (simulating camFrame()) */
+        got = zizhan_cam_pool_begin_read(&p, 0xc001u, off, chunk, small_total, chunk, 40ull, 5000ull, &rs);
+        assert(got > 0u && rs == 0);
+        zizhan_cam_pool_end_read(&p, rs);
+        off += got;
+    }
+    assert(off == xl_total);
+    assert(p.pin_count[0] == 0u);
+    assert(p.in_flight_copies[0] == 0u);
+
+    /* Reverse direction: Reader B pins small_total (slot 1), then writer switches to xl_total (slot 0) */
+    got = zizhan_cam_pool_begin_read(&p, 0xc002u, 0u, chunk, small_total, chunk, 50ull, 5000ull, &rs);
+    assert(got == chunk && rs == ws1 && p.pin_count[ws1] == 1u);
+    zizhan_cam_pool_end_read(&p, rs);
+
+    int ws2 = zizhan_cam_pool_acquire_write(&p, 60ull, 5000ull, &ep);
+    assert(ws2 >= 0 && ws2 != ws1);
+    assert(zizhan_cam_pool_publish_write(&p, ws2, ep, &seq) == 1);
+
+    off = got;
+    while (off < small_total) {
+        /* Caller passes current published slot's LARGER xl_total; Reader B MUST stop at small_total and unpin! */
+        got = zizhan_cam_pool_begin_read(&p, 0xc002u, off, chunk, xl_total, chunk, 70ull, 5000ull, &rs);
+        assert(got > 0u && rs == ws1);
+        zizhan_cam_pool_end_read(&p, rs);
+        off += got;
+    }
+    assert(off == small_total);
+    assert(p.pin_count[ws1] == 0u);
+    assert(p.in_flight_copies[ws1] == 0u);
+    /* Extra read past EOF cleanly returns 0 without pinning */
+    assert(zizhan_cam_pool_begin_read(&p, 0xc002u, small_total, chunk, xl_total, chunk, 80ull, 5000ull, &rs) == 0u);
+    assert(p.pin_count[ws1] == 0u);
+}
+
 int main(void)
 {
     test_cam01_smmu_lifecycle();
     test_cam02_sleep_busy();
     test_cam03_cam05_frame_pool();
+    test_raw10_xl_cross_lens_size_switch();
     puts("PASS cam-safety");
     return 0;
 }

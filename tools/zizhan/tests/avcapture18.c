@@ -583,6 +583,70 @@ static void test_du719_qr_nan_inf_bounds(void) {
     assert(zizhan_cam_map_norm_rect_to_layer(norm, 960.0, 720.0, 0.0, 0.0, 1080.0, 958.0, 0, rect) == 1);
 }
 
+static void test_obs11_raw10_xl_header_and_shutter_consistency(void) {
+    ZizhanCamFrameHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = ZIZHAN_CAM_MAGIC;
+    hdr.version = ZIZHAN_CAM_VERSION;
+    hdr.sensor_pos = 1u;
+    hdr.seq = 42u;
+    hdr.width = 2048u;
+    hdr.height = 1536u;
+    hdr.stride = 2560u; /* (2048/4)*5 = 2560; 2560*1536 = 3,932,160 <= 4 MiB RAW10_XL */
+    hdr.flags = ZIZHAN_CAM_FLAG_RAW10 | ZIZHAN_CAM_FLAG_MAIN_IMX766;
+
+    const size_t imx766_total = sizeof(ZizhanCamFrameHeader) + 3932160u;
+    assert(zizhan_cam_validate_frame_header(&hdr, imx766_total, 1) == 1);
+    assert(zizhan_cam_validate_frame_header(&hdr, imx766_total, 0) == 1);
+    /* Wrong lens position rejected (prevents stale lens frame leaking into shutter) */
+    assert(zizhan_cam_validate_frame_header(&hdr, imx766_total, 4) == 0);
+    /* Truncated read rejected */
+    assert(zizhan_cam_validate_frame_header(&hdr, imx766_total - 1u, 1) == 0);
+    /* Non-4-aligned RAW10 width rejected */
+    hdr.width = 2047u;
+    assert(zizhan_cam_validate_frame_header(&hdr, imx766_total, 1) == 0);
+    hdr.width = 2048u;
+    /* Oversized stride (>65535 would truncate on CPU fallback uint16_t) rejected */
+    hdr.stride = 65540u;
+    assert(zizhan_cam_validate_frame_header(&hdr, (size_t)hdr.stride * hdr.height + 64u, 1) == 0);
+    /* Overflowing RAW10_XL (>4 MiB) rejected */
+    hdr.width = 2560u;
+    hdr.height = 1920u;
+    hdr.stride = 3200u; /* 6,144,000 > 4 MiB */
+    assert(zizhan_cam_validate_frame_header(&hdr, 7000000u, 1) == 0);
+
+    /* Valid 960x720 BGRA frame accepted; oversized BGRA (>2.64 MiB) rejected */
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = ZIZHAN_CAM_MAGIC;
+    hdr.version = ZIZHAN_CAM_VERSION;
+    hdr.sensor_pos = 4u;
+    hdr.seq = 7u;
+    hdr.width = ZIZHAN_CAM_OUT_W;
+    hdr.height = ZIZHAN_CAM_OUT_H;
+    hdr.stride = ZIZHAN_CAM_OUT_STRIDE;
+    assert(zizhan_cam_validate_frame_header(&hdr, ZIZHAN_CAM_TOTAL_BYTES, 4) == 1);
+    hdr.width = 1920u;
+    hdr.height = 1080u;
+    hdr.stride = 1920u * 4u;
+    assert(zizhan_cam_validate_frame_header(&hdr, (size_t)hdr.stride * hdr.height + 64u, 4) == 0);
+
+    /* Shutter preview-cache consistency guard: same lens + fresh (<1.5s) accepted,
+     * wrong lens / stale / backwards clock rejected */
+    const uint64_t max_age = 1500000000ull;
+    assert(zizhan_cam_photo_cache_is_fresh(1, 1, 10000000000ull, 10500000000ull, max_age) == 1);
+    assert(zizhan_cam_photo_cache_is_fresh(1, 1, 10000000000ull, 11500000000ull, max_age) == 1);
+    assert(zizhan_cam_photo_cache_is_fresh(1, 1, 10000000000ull, 11500000001ull, max_age) == 0);
+    assert(zizhan_cam_photo_cache_is_fresh(1, 4, 10000000000ull, 10500000000ull, max_age) == 0);
+    assert(zizhan_cam_photo_cache_is_fresh(2, 2, 10000000000ull, 9999999999ull, max_age) == 0);
+    assert(zizhan_cam_photo_cache_is_fresh(0, 1, 10000000000ull, 10500000000ull, max_age) == 0);
+
+    /* RAW10 negotiation fallback ladder: XL (2) -> legacy ON (1) -> CPU (0) */
+    assert(zizhan_cam_raw10_negotiation_mode(1, 0, 0) == 2);
+    assert(zizhan_cam_raw10_negotiation_mode(1, -1, 0) == 1);
+    assert(zizhan_cam_raw10_negotiation_mode(1, -1, -1) == 0);
+    assert(zizhan_cam_raw10_negotiation_mode(0, 0, 0) == 0);
+}
+
 int main(void) {
     assert(sizeof(ZizhanCamFrameHeader) == 64u);
     test_ae_closed_loop();
@@ -592,6 +656,7 @@ int main(void) {
     test_ci_qr_norm_and_layer_transform_math();
     test_du686_preview_inflight_limiter();
     test_du719_qr_nan_inf_bounds();
+    test_obs11_raw10_xl_header_and_shutter_consistency();
 #ifdef ZIZHAN_AVCAP_OBJC_TEST
     test_objc_weak_lifecycle_and_reentrant_dealloc();
 #endif

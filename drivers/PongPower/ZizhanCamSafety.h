@@ -142,6 +142,7 @@ typedef struct {
     uint8_t slot;
     uintptr_t reader_id;
     size_t next_offset;
+    size_t pinned_total;
     uint64_t pinned_at;
 } ZizhanCamReaderPin;
 
@@ -268,16 +269,19 @@ static inline size_t zizhan_cam_pool_begin_read(ZizhanCamFramePool *p,
     if (out_slot) {
         *out_slot = -1;
     }
-    if (!p || max_bytes == 0u || total_bytes == 0u || offset >= total_bytes) {
+    if (!p || max_bytes == 0u) {
         return 0u;
-    }
-    size_t avail = total_bytes - offset;
-    if (avail > max_bytes) {
-        avail = max_bytes;
     }
     zizhan_cam_pool_reap_expired(p, now_ticks, max_pin_ticks);
 
     if (offset == 0u) {
+        if (total_bytes == 0u) {
+            return 0u;
+        }
+        size_t avail = total_bytes;
+        if (avail > max_bytes) {
+            avail = max_bytes;
+        }
         for (unsigned i = 0; i < ZIZHAN_CAM_MAX_READERS; ++i) {
             if (p->readers[i].active && p->readers[i].reader_id == reader_id) {
                 zizhan_cam_pool_release_reader_idx(p, i);
@@ -309,6 +313,7 @@ static inline size_t zizhan_cam_pool_begin_read(ZizhanCamFramePool *p,
             p->readers[pick].slot = (uint8_t)slot;
             p->readers[pick].reader_id = reader_id;
             p->readers[pick].next_offset = avail;
+            p->readers[pick].pinned_total = total_bytes;
             p->readers[pick].pinned_at = now_ticks;
             p->pin_count[slot]++;
         }
@@ -323,12 +328,17 @@ static inline size_t zizhan_cam_pool_begin_read(ZizhanCamFramePool *p,
         if (p->readers[i].active && p->readers[i].reader_id == reader_id &&
             p->readers[i].next_offset == offset) {
             const int slot = (int)p->readers[i].slot;
-            if (slot < 0 || slot >= ZIZHAN_CAM_FRAME_SLOTS) {
+            const size_t eff_total = (p->readers[i].pinned_total > 0u) ? p->readers[i].pinned_total : total_bytes;
+            if (slot < 0 || slot >= ZIZHAN_CAM_FRAME_SLOTS || eff_total == 0u || offset >= eff_total) {
                 zizhan_cam_pool_release_reader_idx(p, i);
                 return 0u;
             }
+            size_t avail = eff_total - offset;
+            if (avail > max_bytes) {
+                avail = max_bytes;
+            }
             p->readers[i].next_offset = offset + avail;
-            if (offset + avail >= total_bytes || (chunk_size > 0u && max_bytes < chunk_size)) {
+            if (offset + avail >= eff_total || (chunk_size > 0u && max_bytes < chunk_size)) {
                 zizhan_cam_pool_release_reader_idx(p, i);
             }
             p->in_flight_copies[slot]++;

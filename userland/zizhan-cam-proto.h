@@ -89,6 +89,80 @@ typedef struct {
     uint8_t  reserved[16];
 } ZizhanCamFrameHeader;
 
+/* Strict RAW10_XL / BGRA frame header validator (defends against truncated reads,
+ * non-4-aligned RAW10 widths, uint16 stride truncation on CPU fallback, and OOB payloads). */
+static inline int zizhan_cam_validate_frame_header(const ZizhanCamFrameHeader *hdr,
+                                                   size_t got_bytes,
+                                                   int expected_pos) {
+    if (!hdr || got_bytes < sizeof(ZizhanCamFrameHeader) + 64u) {
+        return 0;
+    }
+    if (hdr->magic != ZIZHAN_CAM_MAGIC || hdr->version != ZIZHAN_CAM_VERSION || hdr->seq == 0u) {
+        return 0;
+    }
+    if (expected_pos != 0 && hdr->sensor_pos != (uint16_t)expected_pos) {
+        return 0;
+    }
+    if (hdr->width < 16u || hdr->width > 4096u || hdr->height < 16u || hdr->height > 3072u) {
+        return 0;
+    }
+    const int is_raw10 = (hdr->flags & ZIZHAN_CAM_FLAG_RAW10) != 0u;
+    uint32_t min_stride = 0u;
+    size_t max_payload = (size_t)ZIZHAN_CAM_OUT_BYTES;
+    if (is_raw10) {
+        if ((hdr->width % 4u) != 0u || hdr->stride > 65535u) {
+            return 0;
+        }
+        min_stride = ((uint32_t)hdr->width / 4u) * 5u;
+        max_payload = (size_t)ZIZHAN_CAM_RAW10_XL_BYTES;
+    } else {
+        min_stride = (uint32_t)hdr->width * 4u;
+    }
+    if (min_stride == 0u || hdr->stride < min_stride) {
+        return 0;
+    }
+    const uint64_t payload = (uint64_t)hdr->stride * (uint64_t)hdr->height;
+    if (payload == 0ull || payload > (uint64_t)max_payload) {
+        return 0;
+    }
+    if ((uint64_t)sizeof(ZizhanCamFrameHeader) + payload > (uint64_t)got_bytes) {
+        return 0;
+    }
+    return 1;
+}
+
+/* Determine whether a cached preview frame matches the active lens and is fresh enough
+ * to satisfy a shutter capture when the live kernel sysctl transiently overlaps a transition. */
+static inline int zizhan_cam_photo_cache_is_fresh(int cached_pos,
+                                                  int expected_pos,
+                                                  uint64_t cached_ns,
+                                                  uint64_t now_ns,
+                                                  uint64_t max_age_ns) {
+    if (cached_pos <= 0 || cached_ns == 0ull || now_ns < cached_ns) {
+        return 0;
+    }
+    if (expected_pos > 0 && cached_pos != expected_pos) {
+        return 0;
+    }
+    return ((now_ns - cached_ns) <= max_age_ns) ? 1 : 0;
+}
+
+/* Decide RAW10 negotiation fallback command: XL (4 MiB) -> legacy ON (2.64 MiB) -> OFF (CPU). */
+static inline int zizhan_cam_raw10_negotiation_mode(int allow_raw10,
+                                                    int xl_ctl_rc,
+                                                    int on_ctl_rc) {
+    if (!allow_raw10) {
+        return 0;
+    }
+    if (xl_ctl_rc == 0) {
+        return 2;
+    }
+    if (on_ctl_rc == 0) {
+        return 1;
+    }
+    return 0;
+}
+
 typedef struct {
     uint32_t exposure_lines;
     uint32_t min_lines;

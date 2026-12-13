@@ -119,6 +119,9 @@ typedef struct {
     uint32_t last_seq;
     uint32_t frames_delivered;
     uint64_t last_lease_ns;
+    CGImageRef last_preview_cgimg;
+    int last_preview_pos;
+    uint64_t last_preview_ns;
     pthread_mutex_t state_lock;
     dispatch_queue_t queue;
     dispatch_source_t timer;
@@ -805,18 +808,19 @@ typedef struct {
 static ZCamMetalIspState gZCamMetalIsp = {PTHREAD_MUTEX_INITIALIZER, 0, nil, nil, nil, nil, nil, nil, nil, nil, NULL, 0u, 0u};
 
 static bool zcam_hdr_payload_valid(const ZizhanCamFrameHeader *hdr, size_t got) {
-    if (!hdr || hdr->magic != ZIZHAN_CAM_MAGIC || hdr->seq == 0u || hdr->width == 0u || hdr->height == 0u) {
-        return false;
+    return zizhan_cam_validate_frame_header(hdr, got, 0) != 0;
+}
+
+static void zcam_negotiate_raw10_mode(void) {
+    const int allow = (boot_option("zizhan_cam_metal_isp=1") ||
+                       (!boot_option("zizhan_cam_raw10=0") && !boot_option("zizhan_cam_metal_isp=0") &&
+                        !boot_option("zizhan_daily=0"))) ? 1 : 0;
+    if (!allow) {
+        return;
     }
-    const bool isRaw10 = (hdr->flags & ZIZHAN_CAM_FLAG_RAW10) != 0u;
-    const uint32_t minStride = isRaw10 ? (((uint32_t)hdr->width / 4u) * 5u) : ((uint32_t)hdr->width * 4u);
-    if (minStride == 0u || hdr->stride < minStride) {
-        return false;
-    }
-    if ((size_t)sizeof(ZizhanCamFrameHeader) + (size_t)hdr->stride * hdr->height > got) {
-        return false;
-    }
-    return true;
+    const int xl_rc = zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_XL);
+    const int on_rc = (xl_rc == 0) ? 0 : zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_ON);
+    (void)zizhan_cam_raw10_negotiation_mode(allow, xl_rc, on_rc);
 }
 
 static void zcam_metal_isp_init_locked(void) {
@@ -1387,6 +1391,25 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
         return;
     }
 
+    /* Keep the latest verified preview CGImage per active lens so shutter capture
+     * remains 100% consistent with viewfinder even across transient kernel EBUSY/switch windows. */
+    {
+        CGImageRef oldCached = NULL;
+        const uint64_t cacheNowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        pthread_mutex_lock(&ctx->state_lock);
+        if (ctx->running && ctx->position == curPos) {
+            oldCached = ctx->last_preview_cgimg;
+            CGImageRetain(cgImg);
+            ctx->last_preview_cgimg = cgImg;
+            ctx->last_preview_pos = curPos;
+            ctx->last_preview_ns = cacheNowNs;
+        }
+        pthread_mutex_unlock(&ctx->state_lock);
+        if (oldCached) {
+            CGImageRelease(oldCached);
+        }
+    }
+
     if (ctx->frames_delivered == 1 || (ctx->frames_delivered % 40u) == 0u) {
         fprintf(stderr, "Zizhan avcap18: frame#%u seq=%u pos=%u %ux%u luma=%u exp=%u gain_q8=%u af_dac=%u flags=0x%x\n",
                 ctx->frames_delivered, hdr->seq, hdr->sensor_pos, hdr->width, hdr->height,
@@ -1655,6 +1678,10 @@ static void zcam_sess_dealloc(id self, SEL _cmd) {
 
         pthread_mutex_lock(&ctx->state_lock);
         ctx->running = 0;
+        CGImageRef oldCached = ctx->last_preview_cgimg;
+        ctx->last_preview_cgimg = NULL;
+        ctx->last_preview_pos = 0;
+        ctx->last_preview_ns = 0ull;
         oldOutputs = ctx->outputs;
         ctx->outputs = NULL;
         oldInputs = ctx->inputs;
@@ -1673,6 +1700,9 @@ static void zcam_sess_dealloc(id self, SEL _cmd) {
         dispatch_queue_t q = ctx->queue;
         ctx->queue = NULL;
         pthread_mutex_unlock(&ctx->state_lock);
+        if (oldCached) {
+            CGImageRelease(oldCached);
+        }
 
         /* Release CF collections and clear weak boxes AFTER unlocking ctx->state_lock
          * so re-entrant output/input deallocations can never deadlock on state_lock. */
@@ -1753,16 +1783,29 @@ static void zcam_sess_add_in(id self, SEL _cmd, id inp) {
             CFArrayRemoveAllValues(ctx->inputs);
             CFArrayAppendValue(ctx->inputs, (const void *)inp);
         }
+        const int prevPos = ctx->position;
+        CGImageRef oldCached = NULL;
+        if (prevPos != newPos) {
+            ctx->last_seq = 0u;
+            oldCached = ctx->last_preview_cgimg;
+            ctx->last_preview_cgimg = NULL;
+            ctx->last_preview_pos = 0;
+            ctx->last_preview_ns = 0ull;
+        }
         ctx->position = newPos;
         const int wasRunning = ctx->running;
         if (wasRunning) {
             ctx->last_lease_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         }
         pthread_mutex_unlock(&ctx->state_lock);
+        if (oldCached) {
+            CGImageRelease(oldCached);
+        }
         for (unsigned i = 0u; i < nPrevIn; ++i) {
             ((void(*)(id, SEL))objc_msgSend)(prevIn[i], sel_registerName("release"));
         }
         if (wasRunning) {
+            zcam_negotiate_raw10_mode();
             (void)zizhan_cam_ctl_write(zcam_pos_to_cmd(newPos));
         }
     }
@@ -1934,13 +1977,7 @@ static void zcam_sess_start(id self, SEL _cmd) {
     }
     pthread_mutex_unlock(&ctx->state_lock);
 
-    if (boot_option("zizhan_cam_metal_isp=1") ||
-        (!boot_option("zizhan_cam_raw10=0") && !boot_option("zizhan_cam_metal_isp=0") &&
-         !boot_option("zizhan_daily=0"))) {
-        if (zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_XL) != 0) {
-            (void)zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_ON);
-        }
-    }
+    zcam_negotiate_raw10_mode();
     const int cmd = zcam_pos_to_cmd(pos);
     int rc = zizhan_cam_ctl_write(cmd);
     fprintf(stderr, "Zizhan avcap18: startRunning (%s) pos=%d cmd=%d ctl_rc=%d\n",
@@ -1965,6 +2002,11 @@ static void zcam_sess_stop(id self, SEL _cmd) {
         return;
     }
     ctx->running = 0;
+    ctx->last_seq = 0u;
+    CGImageRef oldCached = ctx->last_preview_cgimg;
+    ctx->last_preview_cgimg = NULL;
+    ctx->last_preview_pos = 0;
+    ctx->last_preview_ns = 0ull;
     dispatch_source_t t = ctx->timer;
     ctx->timer = NULL;
     dispatch_queue_t q = ctx->queue;
@@ -1980,6 +2022,9 @@ static void zcam_sess_stop(id self, SEL _cmd) {
         }
     }
     pthread_mutex_unlock(&ctx->state_lock);
+    if (oldCached) {
+        CGImageRelease(oldCached);
+    }
 
     if (t) {
         dispatch_source_cancel(t);
@@ -2263,9 +2308,18 @@ static void zcam_pout_capture(id self, SEL _cmd, id settings, id delegate) {
     id sess = zcam_load_weak_assoc_retained(self, &kKeyPreviewSession);
     ZizhanSessionCtx *ctx = sess ? zcam_get_sess_ctx(sess, false) : NULL;
     int expectedPos = 0;
+    CGImageRef cachedFallback = NULL;
     if (ctx) {
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         pthread_mutex_lock(&ctx->state_lock);
         expectedPos = ctx->position;
+        if (ctx->last_preview_cgimg &&
+            zizhan_cam_photo_cache_is_fresh(ctx->last_preview_pos, expectedPos,
+                                            ctx->last_preview_ns, nowNs,
+                                            1500000000ull)) {
+            CGImageRetain(ctx->last_preview_cgimg);
+            cachedFallback = ctx->last_preview_cgimg;
+        }
         pthread_mutex_unlock(&ctx->state_lock);
     }
     if (sess) {
@@ -2277,8 +2331,7 @@ static void zcam_pout_capture(id self, SEL _cmd, id settings, id delegate) {
     if (buf && sysctlbyname("kern.zizhan_cam_frame", buf, &got, NULL, 0) == 0 &&
         got >= sizeof(ZizhanCamFrameHeader) + 64u) {
         const ZizhanCamFrameHeader *rawHdr = (const ZizhanCamFrameHeader *)buf;
-        const bool posOk = !expectedPos || rawHdr->sensor_pos == (uint16_t)expectedPos;
-        if (zcam_hdr_payload_valid(rawHdr, got) && posOk) {
+        if (zizhan_cam_validate_frame_header(rawHdr, got, expectedPos)) {
             if (rawHdr->flags & ZIZHAN_CAM_FLAG_RAW10) {
                 ZizhanCamFrameHeader effHdr = *rawHdr;
                 uint8_t *tmpBgra = (uint8_t *)malloc(ZIZHAN_CAM_OUT_BYTES);
@@ -2292,6 +2345,12 @@ static void zcam_pout_capture(id self, SEL _cmd, id settings, id delegate) {
         }
     }
     free(buf);
+    if (!cgImg && cachedFallback) {
+        cgImg = cachedFallback;
+        cachedFallback = NULL;
+    } else if (cachedFallback) {
+        CGImageRelease(cachedFallback);
+    }
     SEL sPhotoCb = sel_registerName("captureOutput:didFinishProcessingPhoto:error:");
     if (!cgImg) {
         /* Session might still be warming up first frame (~150 ms); retry once after 450 ms */

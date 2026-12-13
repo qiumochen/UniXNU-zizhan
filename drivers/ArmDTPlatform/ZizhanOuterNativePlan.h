@@ -222,6 +222,68 @@ static inline int zizhan_outer_native_use_direct_touch(uint32_t outer_native_cfg
   return 0;
 }
 
+/* Fold-close initial view selection:
+ * - Default (cfg==0) and O-1 (cfg==1): keep legacy lock-clock unless direct_desktop=1.
+ * - O-2 (cfg==2) and O-3 (cfg==3): enter desktop view directly on fold-close so dispext0
+ *   receives its hotplug connect event immediately and legacy cover clock never flashes. */
+static inline uint32_t zizhan_outer_native_fold_close_target_view(uint32_t outer_native_cfg,
+                                                                  uint32_t direct_desktop,
+                                                                  uint32_t desktop_view)
+{
+  if (outer_native_cfg == 2u || outer_native_cfg == 3u) {
+    return desktop_view;
+  }
+  return direct_desktop ? desktop_view : 1u;
+}
+
+/* Idempotent O-2 dispext0 hotplug transition: emits notifyHotPlug only when connected
+ * state actually changes (prevents redundant hotplug bursts on rapid fold/unfold). */
+static inline int zizhan_outer_native_hotplug_transition(uint32_t prev_connected,
+                                                         uint32_t timing_id,
+                                                         uint32_t *next_connected_out)
+{
+  const uint32_t next_conn = (timing_id == ZIZHAN_MFB_TIMING_OUTER) ? 1u : 0u;
+  if (next_connected_out) {
+    *next_connected_out = next_conn;
+  }
+  return (prev_connected != next_conn) ? 1 : 0;
+}
+
+/* Guard O-2 dispext0 pixel writes so an unfolded or disconnected panel never receives
+ * stale outer VIG2 writes during rapid lid-open transitions. */
+static inline int zizhan_outer_native_o2_should_present(uint32_t secondary_connected,
+                                                        uint32_t lid_closed)
+{
+  return (secondary_connected != 0u && lid_closed != 0u) ? 1 : 0;
+}
+
+enum {
+  ZIZHAN_OUTER_PK_WAKE_CLOCK        = 1u,
+  ZIZHAN_OUTER_PK_WAKE_DESKTOP      = 2u,
+  ZIZHAN_OUTER_PK_WAKE_DISPLAY_ONLY = 3u,
+  ZIZHAN_OUTER_PK_BLANK             = 4u
+};
+
+/* Deterministic folded power-key state machine across legacy, O-2, and O-3 modes
+ * (covers blank wake, lock-screen notification wake, active desktop sleep, and O-2 pre/post frame). */
+static inline uint32_t zizhan_outer_native_power_key_plan(uint32_t outer_native_cfg,
+                                                          uint32_t cur_view,
+                                                          uint32_t native_frames,
+                                                          int disp_state)
+{
+  if (cur_view == 0u) {
+    if (zizhan_outer_native_skip_legacy_clock_on_wake(outer_native_cfg, native_frames) != 0) {
+      return ZIZHAN_OUTER_PK_WAKE_DESKTOP;
+    }
+    return ZIZHAN_OUTER_PK_WAKE_CLOCK;
+  }
+  if ((outer_native_cfg == 3u || zizhan_outer_native_is_o2_active(outer_native_cfg, native_frames) != 0) &&
+      disp_state == 0) {
+    return ZIZHAN_OUTER_PK_WAKE_DISPLAY_ONLY;
+  }
+  return ZIZHAN_OUTER_PK_BLANK;
+}
+
 #ifdef __cplusplus
 }
 #endif

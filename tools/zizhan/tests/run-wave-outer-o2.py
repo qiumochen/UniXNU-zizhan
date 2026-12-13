@@ -29,6 +29,7 @@ class TestRunWaveOuterO2(unittest.TestCase):
         src = MOD_PATH.read_text(encoding="utf-8")
         for forbidden in ("zizhancompat://audio", "zizhancompat://haptics", "zizhan_audio_attended"):
             self.assertNotIn(forbidden, src)
+        self.assertIn("ProxyHandler({})", src)
         self.assertEqual(mod.main(["--dry-run"]), 0)
 
     def test_mock_e2e_o2_fold_hold_unfold_and_o3_failure_detection(self) -> None:

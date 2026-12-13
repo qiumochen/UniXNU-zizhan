@@ -140,8 +140,9 @@ class MacToolingResilienceTests(unittest.TestCase):
                     [sys.executable, str(MAC_DIR / "zctl.py"), "report-waves", str(ro_dir), "--json"],
                     capture_output=True, text=True, timeout=15,
                 )
-                self.assertEqual(p_ro.returncode, 0)
+                self.assertEqual(p_ro.returncode, 1)
                 self.assertNotIn("Traceback (most recent call last)", p_ro.stderr)
+                self.assertIn('"overall_verdict": "EMPTY"', p_ro.stdout)
             finally:
                 ro_dir.chmod(0o755)
 
@@ -156,9 +157,10 @@ class MacToolingResilienceTests(unittest.TestCase):
                 [sys.executable, str(MAC_DIR / "zctl.py"), "report-waves", str(td_p), "--json"],
                 capture_output=True, text=True, timeout=15,
             )
-            self.assertEqual(p.returncode, 0)
+            self.assertEqual(p.returncode, 1)
             self.assertNotIn("Traceback (most recent call last)", p.stderr)
-            self.assertIn('"wave_count": 0', p.stdout)
+            self.assertIn('"wave_count": 1', p.stdout)
+            self.assertIn('"verdict": "CORRUPT"', p.stdout)
 
 
 if __name__ == "__main__":

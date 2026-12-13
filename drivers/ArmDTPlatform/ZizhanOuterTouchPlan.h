@@ -427,12 +427,16 @@ inline StepResult step(Tracker &t, const uint8_t ev[8], MapMode mode,
       release_all(t, r);
       return r;
     }
-    if (!d.valid_contact) {
+    if (d.finger >= kMaxFingers) {
       return r;
     }
     const uint16_t bit = uint16_t(1u << d.finger);
     const bool was_down = (t.down_mask & bit) != 0u;
-    if ((t.desktop_mask & bit) != 0u) {
+    const bool was_desktop = (t.desktop_mask & bit) != 0u;
+    if (!d.valid_contact && !was_down && !was_desktop) {
+      return r;
+    }
+    if (was_desktop) {
       r.ops[r.count++] = PostOp{3u, d.finger, t.last_x[d.finger], t.last_y[d.finger]};
       ++t.posted;
     }

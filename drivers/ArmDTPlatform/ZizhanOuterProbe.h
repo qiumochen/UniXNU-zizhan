@@ -359,7 +359,15 @@ namespace fold {
 static IOMemoryMap *fb_map, *intf_map, *gcc_map, *dispcc_map, *dsi1_map;
 static volatile uint8_t *fb_va, *intf_va, *gcc_va, *dispcc_va, *dsi1_va;
 static IOLock *power_lock;
-static bool ready, misr_on, outer_panel_on = true, outer_dsi_quarantined = false;
+static IOLock *fb_draw_lock;
+static bool ready, misr_on, outer_dsi_quarantined = false;
+static volatile uint32_t outer_panel_on_state = 1u;
+static inline bool is_outer_panel_on() {
+  return __atomic_load_n(&outer_panel_on_state, __ATOMIC_ACQUIRE) != 0u;
+}
+static inline void set_outer_panel_on(bool on) {
+  __atomic_store_n(&outer_panel_on_state, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
 static uint32_t mode_val;
 static uint8_t mode_parsed;
 static uint32_t allow_doubletap = 1;
@@ -579,7 +587,7 @@ static int dsi1_set_power_locked(bool want_on) {
 }
 
 static bool can_touch_intf2_locked() {
-  return init_locked() && intf_va != nullptr && outer_panel_on && !outer_dsi_quarantined &&
+  return init_locked() && intf_va != nullptr && is_outer_panel_on() && !outer_dsi_quarantined &&
          __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE) == 0u && ensure_dsi1_ready();
 }
 
@@ -595,10 +603,10 @@ static void sync_panel_power(const char *why, bool probe_active = false) {
       __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE) != 0u ? 1 : 0,
       probe_active ? 1 : 0);
   const bool want_on = want != 0;
-  if (want_on != outer_panel_on) {
+  if (want_on != is_outer_panel_on()) {
     const int rc = dsi1_set_power_locked(want_on);
     if (rc == 0) {
-      outer_panel_on = want_on;
+      set_outer_panel_on(want_on);
       if (!want_on) {
         misr_on = false;
       }
@@ -822,17 +830,27 @@ static void draw_full_5pill_bar() {
   }
 }
 
-static void draw_after_power(bool closed, const char *power_why) {
+static void draw_after_power(bool closed, const char *power_why, bool require_clock_view = false) {
   if (!init()) {
     if (power_why) {
       sync_panel_power(power_why);
     }
     return;
   }
-  rect(0, 0, 1080, 2520, 0xff000000u);
   zizhan_outer_touch::CalendarLocal cal{};
   int pct = -1;
   bool chg = false;
+  if (fb_draw_lock) {
+    IOLockLock(fb_draw_lock);
+  }
+  if (require_clock_view &&
+      (__atomic_load_n(&active_view, __ATOMIC_ACQUIRE) != 1u || !is_outer_panel_on())) {
+    if (fb_draw_lock) {
+      IOLockUnlock(fb_draw_lock);
+    }
+    return;
+  }
+  rect(0, 0, 1080, 2520, 0xff000000u);
   if (closed) {
     draw_status_strip(680, false, &cal, &pct, &chg);
     const unsigned W = 190, H = 360, t = 40, y = 980, gap = 40;
@@ -847,6 +865,9 @@ static void draw_after_power(bool closed, const char *power_why) {
     }
   }
   __asm__ volatile("dsb sy" ::: "memory");
+  if (fb_draw_lock) {
+    IOLockUnlock(fb_draw_lock);
+  }
   if (power_why) {
     sync_panel_power(power_why);
   }
@@ -859,8 +880,8 @@ static void draw_after_power(bool closed, const char *power_why) {
   }
 }
 
-static void draw(bool closed) {
-  draw_after_power(closed, nullptr);
+static void draw(bool closed, bool require_clock_view = false) {
+  draw_after_power(closed, nullptr, require_clock_view);
 }
 
 static uint64_t mono_ms() {
@@ -1039,8 +1060,14 @@ static void blank_cover(const char *reason) {
   }
   __atomic_store_n(&native_vp_cleared, 0u, __ATOMIC_RELEASE);
   if (init()) {
+    if (fb_draw_lock) {
+      IOLockLock(fb_draw_lock);
+    }
     rect(0, 0, 1080, 2520, 0xff000000u);
     __asm__ volatile("dsb sy" ::: "memory");
+    if (fb_draw_lock) {
+      IOLockUnlock(fb_draw_lock);
+    }
   }
   sync_panel_power(reason);
   int prev_disp = -1, end_disp = -1;
@@ -1498,8 +1525,8 @@ extern "C" void zizhan_outer_fold_show(int closed) {
           (void)pong_mfb_set_outer_mode(ZIZHAN_MFB_TIMING_OUTER);
         }
       }
-    } else if (__atomic_load_n(&fold::active_view, __ATOMIC_ACQUIRE) == 1u && fold::outer_panel_on) {
-      fold::draw(true);
+    } else if (__atomic_load_n(&fold::active_view, __ATOMIC_ACQUIRE) == 1u && fold::is_outer_panel_on()) {
+      fold::draw(true, true);
     }
   } else {
     __atomic_store_n(&fold::cover_power_clicks, 0u, __ATOMIC_RELEASE);
@@ -1522,7 +1549,7 @@ extern "C" void zizhan_outer_fold_show(int closed) {
     if (pong_mfb_outer_native_enabled() != 0u) {
       __atomic_store_n(&fold::native_frames_presented, 0u, __ATOMIC_RELEASE);
     }
-    if (prev != 0u && fold::outer_panel_on) {
+    if (prev != 0u && fold::is_outer_panel_on()) {
       fold::draw(false);
     }
     if (zizhan_inner_panel_cover_mute) {
@@ -1777,14 +1804,15 @@ static void outer_touch_worker(void *, wait_result_t) {
         return;
       }
       if (sr.bar_action == zizhan_outer_touch::BarAction::VolDown) {
-        (void)pong_volume_key_sample(2u, 1, 0u);
-        (void)pong_volume_key_sample(2u, 0, 0u);
+        /* Direct single-step button pulse without perturbing physical key hold state in vol_state[]. */
+        pong_touch_post(4u, 2u, 0u, 0u);
+        pong_touch_post(5u, 2u, 0u, 0u);
         ++vol_clicks;
         return;
       }
       if (sr.bar_action == zizhan_outer_touch::BarAction::VolUp) {
-        (void)pong_volume_key_sample(1u, 1, 0u);
-        (void)pong_volume_key_sample(1u, 0, 0u);
+        pong_touch_post(4u, 1u, 0u, 0u);
+        pong_touch_post(5u, 1u, 0u, 0u);
         ++vol_clicks;
         return;
       }
@@ -1810,7 +1838,7 @@ static void outer_touch_worker(void *, wait_result_t) {
         __atomic_store_n(&fold::hud_dirty, 1u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&fold::active_view, __ATOMIC_ACQUIRE) == 1u) {
           fold::arm_clock_window();
-          fold::draw(true);
+          fold::draw(true, true);
         }
       }
       for (uint8_t k = 0; k < sr.count; ++k) {
@@ -1843,6 +1871,18 @@ static void outer_touch_worker(void *, wait_result_t) {
               __atomic_load_n(&fold::native_frames_presented, __ATOMIC_ACQUIRE))) {
         const auto d = zizhan_outer_touch::decode_event(raw, tracker.super_res, tracker.max_x, tracker.max_y);
         ++tracker.events;
+        if (d.kind == zizhan_outer_touch::Kind::ControllerReady) {
+          zizhan_outer_touch::StepResult rel{};
+          zizhan_outer_touch::release_all(tracker, rel);
+          for (uint8_t k = 0; k < rel.count; ++k) {
+            pong_touch_post(rel.ops[k].type, rel.ops[k].finger, rel.ops[k].x, rel.ops[k].y);
+          }
+          if (spi_ready) {
+            const uint8_t scan[3] = {0xa0, 0x00, 0x01};
+            (void)xfer(scan, nullptr, 3);
+          }
+          return;
+        }
         if (d.release_all) {
           zizhan_outer_touch::StepResult rel{};
           zizhan_outer_touch::release_all(tracker, rel);
@@ -1857,8 +1897,8 @@ static void outer_touch_worker(void *, wait_result_t) {
             d.finger < zizhan_outer_touch::kMaxFingers) {
           const uint16_t bit = uint16_t(1u << d.finger);
           if (d.kind == zizhan_outer_touch::Kind::PointerLeave) {
+            tracker.down_mask = uint16_t(tracker.down_mask & ~bit);
             if (tracker.desktop_mask & bit) {
-              tracker.down_mask = uint16_t(tracker.down_mask & ~bit);
               tracker.desktop_mask = uint16_t(tracker.desktop_mask & ~bit);
               pong_touch_post(3u, d.finger, tracker.last_x[d.finger], tracker.last_y[d.finger]);
               ++tracker.posted;
@@ -1898,6 +1938,18 @@ static void outer_touch_worker(void *, wait_result_t) {
     while (__atomic_load_n(&fold::lid_closed, __ATOMIC_ACQUIRE)) {
       if (__atomic_load_n(&fold::active_view, __ATOMIC_ACQUIRE) == 0u ||
           __atomic_load_n(&fold::system_asleep, __ATOMIC_ACQUIRE) != 0u) {
+        if (tracker.down_mask != 0u || tracker.desktop_mask != 0u) {
+          zizhan_outer_touch::StepResult rel{};
+          zizhan_outer_touch::release_all(tracker, rel);
+          for (uint8_t k = 0; k < rel.count; ++k) {
+            pong_touch_post(rel.ops[k].type, rel.ops[k].finger, rel.ops[k].x, rel.ops[k].y);
+          }
+        }
+        if (outer_inj_lock) {
+          IOLockLock(outer_inj_lock);
+          outer_inj_head = outer_inj_tail;
+          IOLockUnlock(outer_inj_lock);
+        }
         if (spi_ready && !(irq.r(4) & 1u)) {
           for (unsigned n = 0; n < 8 && !(irq.r(4) & 1u); ++n) {
             uint8_t t2[10] = {0x87}, r2[10] = {};
@@ -2228,6 +2280,9 @@ static void start() {
   const bool have_probe = PE_parse_boot_argn("zizhan_outer_probe", &mode, sizeof mode) && mode != 0;
   if (!fold::power_lock) {
     fold::power_lock = IOLockAlloc();
+  }
+  if (!fold::fb_draw_lock) {
+    fold::fb_draw_lock = IOLockAlloc();
   }
   if (!fold::fb_dram_lock) {
     fold::fb_dram_lock = IOLockAlloc();

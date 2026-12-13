@@ -79,6 +79,17 @@ def canonical_bootarg_key(token: str) -> str:
     return key
 
 
+def dedupe_boot_args(tokens: list[str] | tuple[str, ...]) -> list[str]:
+    """Deduplicate boot-arg tokens by canonical_bootarg_key (last explicit override wins)."""
+    out: list[str] = []
+    for raw in tokens:
+        for item in str(raw).split():
+            key = canonical_bootarg_key(item)
+            out = [old for old in out if canonical_bootarg_key(old) != key]
+            out.append(item)
+    return out
+
+
 def parse_u32_bootarg(token: str) -> int:
     if "=" not in token:
         return 1
@@ -101,12 +112,46 @@ def parse_u32_bootarg(token: str) -> int:
     return val & 0xFFFFFFFF
 
 
-def lookup_uint_bootarg(tokens: list[str] | tuple[str, ...], name: str, default: int | None = None) -> int | None:
-    found = default
+def lookup_all_uint_bootargs(tokens: list[str] | tuple[str, ...], name: str) -> list[tuple[str, int]]:
+    out: list[tuple[str, int]] = []
     for tok in tokens:
         if canonical_bootarg_key(tok) == name:
-            found = parse_u32_bootarg(tok)
-    return found
+            out.append((tok, parse_u32_bootarg(tok)))
+    return out
+
+
+def lookup_uint_bootarg(tokens: list[str] | tuple[str, ...], name: str, default: int | None = None) -> int | None:
+    """First-wins lookup matching XNU PE_parse_boot_argn and DarwinBoot24 AsciiStrStr."""
+    for tok in tokens:
+        if canonical_bootarg_key(tok) == name:
+            return parse_u32_bootarg(tok)
+    return default
+
+
+def parse_strict_darwinboot_autoreset(tokens: list[str] | tuple[str, ...]) -> int | None:
+    """Parse `pong_autoreset=<decimal>` matching DarwinBoot24 PongAutoResetWanted() exactly.
+
+    Rejects bare flags (`pong_autoreset`), non-decimal bases (`0x...`, leading-zero octal),
+    negative values, or conflicting duplicate `pong_autoreset` tokens.
+    """
+    matches = [tok for tok in tokens if canonical_bootarg_key(tok) == "pong_autoreset"]
+    if not matches:
+        return None
+    parsed: list[int] = []
+    for tok in matches:
+        if not tok.startswith("pong_autoreset="):
+            raise ValueError(
+                f"invalid pong_autoreset syntax {tok!r}: DarwinBoot24 requires literal 'pong_autoreset=<decimal>'"
+            )
+        raw = tok.split("=", 1)[1]
+        if not re.fullmatch(r"(?:0|[1-9][0-9]*)", raw):
+            raise ValueError(
+                f"non-decimal pong_autoreset value {tok!r}: DarwinBoot24 AsciiStrDecimalToUintn requires base-10 digits"
+            )
+        parsed.append(int(raw, 10))
+    if len(set(parsed)) > 1:
+        raise ValueError(f"conflicting duplicate pong_autoreset tokens: {matches!r}")
+    return parsed[0]
 
 
 def validate_output_name(name: str) -> str:
@@ -158,26 +203,47 @@ def validate_chosen_boot_args_bytes(data: bytes) -> int:
     return len(body)
 
 
+def validate_boot_args_ascii_toml_safe(boot_args: str) -> None:
+    """Reject non-ASCII, control chars, double quotes, and backslashes (DarwinBoot.c >0x7f / unixnu.toml safety)."""
+    for idx, ch in enumerate(boot_args):
+        code = ord(ch)
+        if code < 0x20 or code > 0x7E:
+            raise ValueError(
+                f"DarwinBoot24 command line contains non-printable or non-ASCII byte U+{code:04X} at offset {idx}"
+            )
+        if ch in ('"', "\\"):
+            raise ValueError(
+                f"DarwinBoot24 command line contains unescaped TOML delimiter {ch!r} at offset {idx}"
+            )
+
+
 def validate_boot_args_bounds(
     boot_args: str,
     chosen_blobs: list[str] | tuple[str, ...] = (),
     *,
     max_cmdline: int = MAX_CMDLINE_UTF8_BYTES,
 ) -> dict[str, int]:
+    validate_boot_args_ascii_toml_safe(boot_args)
     cmd_bytes = len(boot_args.encode("utf-8"))
     if cmd_bytes > max_cmdline:
         raise ValueError(
             f"DarwinBoot24 command line exceeds {max_cmdline}-byte UTF-8 bound ({cmd_bytes} bytes)"
         )
     chosen_len = 0
+    seen_blob_names: set[str] = set()
     for spec in chosen_blobs:
         name, sep, path_str = spec.partition("=")
         if not sep or not path_str:
             raise ValueError(f"malformed --chosen-blob specification {spec!r}; expected NAME=PATH")
+        if name in seen_blob_names:
+            raise ValueError(f"duplicate --chosen-blob name {name!r} (ambiguous ADT SecureDTGetProperty resolution)")
+        seen_blob_names.add(name)
         if name == "zizhan-boot-args":
             blob_bytes = Path(path_str).read_bytes()
             chosen_len = validate_chosen_boot_args_bytes(blob_bytes)
-    combined = cmd_bytes + (1 + chosen_len if chosen_len > 0 else 0)
+    # Match XNU patch 0035: when /chosen/zizhan-boot-args is present, base is space-padded to 1024B
+    # (BOOT_LINE_LENGTH) before appending extra into zizhan_boot_args_all[2048].
+    combined = (max(cmd_bytes + 1, 1024) + chosen_len) if chosen_len > 0 else cmd_bytes
     if combined > MAX_COMBINED_BOOT_ARGS_BYTES:
         raise ValueError(
             f"combined cmdline + /chosen/zizhan-boot-args ({combined} bytes) exceeds 2048-byte zizhan_boot_args_all buffer"
@@ -194,11 +260,13 @@ def validate_unattended_args(
 ) -> int | None:
     if attended:
         return lookup_uint_bootarg(tokens, "pong_autoreset", None)
+    # Any occurrence (not only last-wins) of an audible/haptic-enabling token must be refused,
+    # because XNU PE_parse_boot_argn uses first-wins semantics on duplicate keys.
     if (
-        lookup_uint_bootarg(tokens, "zizhan_audio_attended", 0) != 0
-        or lookup_uint_bootarg(tokens, "zizhan_user_present", 0) != 0
-        or lookup_uint_bootarg(tokens, "zizhan_pulse_dry", 1) == 0
-        or lookup_uint_bootarg(tokens, "zizhan_haptics_dry", 1) == 0
+        any(val != 0 for _tok, val in lookup_all_uint_bootargs(tokens, "zizhan_audio_attended"))
+        or any(val != 0 for _tok, val in lookup_all_uint_bootargs(tokens, "zizhan_user_present"))
+        or any(val == 0 for _tok, val in lookup_all_uint_bootargs(tokens, "zizhan_pulse_dry"))
+        or any(val == 0 for _tok, val in lookup_all_uint_bootargs(tokens, "zizhan_haptics_dry"))
         or any(
             canonical_bootarg_key(t) in ("zizhan_tone_x", "zizhan_pulse_hold", "zizhan_tone_repeat")
             for t in tokens
@@ -207,7 +275,7 @@ def validate_unattended_args(
         raise ValueError(
             "refusing audible speaker or live haptics flags without ZIZHAN_USER_PRESENT=yes or ATTENDED=1"
         )
-    autoreset = lookup_uint_bootarg(tokens, "pong_autoreset", None)
+    autoreset = parse_strict_darwinboot_autoreset(tokens)
     if autoreset is None or not (min_autoreset <= autoreset <= max_autoreset):
         raise ValueError(
             f"unattended boot arguments require pong_autoreset in [{min_autoreset}, {max_autoreset}] (got {autoreset!r})"
@@ -265,14 +333,20 @@ def verify_boot_image_autoreset(
     candidates = extract_boot_image_args(image_path)
     if not candidates:
         raise ValueError(f"boot image {image_path} contains no recognizable UniXNU unixnu.toml or manifest boot_args")
+    verified: list[int] = []
     for line in candidates:
         tokens = [tok for tok in line.split() if tok]
-        autoreset = lookup_uint_bootarg(tokens, "pong_autoreset", None)
-        if autoreset is not None and min_sec <= autoreset <= max_sec:
-            return autoreset
-    raise ValueError(
-        f"refusing fastboot boot of {image_path}: missing valid pong_autoreset=<{min_sec}..{max_sec}> in packaged args"
-    )
+        autoreset = parse_strict_darwinboot_autoreset(tokens)
+        if autoreset is None or not (min_sec <= autoreset <= max_sec):
+            raise ValueError(
+                f"refusing fastboot boot of {image_path}: missing valid pong_autoreset=<{min_sec}..{max_sec}> in packaged args"
+            )
+        verified.append(autoreset)
+    if len(set(verified)) > 1:
+        raise ValueError(
+            f"refusing fastboot boot of {image_path}: conflicting pong_autoreset values across packaged configs: {verified!r}"
+        )
+    return verified[0]
 
 
 def verify_android_return_image(

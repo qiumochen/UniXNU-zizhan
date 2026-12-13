@@ -278,6 +278,7 @@ def main():
             data=path.read_bytes()
             if len(data)!=length or hashlib.sha256(data).hexdigest()!=digest:parser.error('CS35L41 coefficient hash mismatch')
             chosen.append(('zizhan-cs35l41-prot-'+prefix.lower(),data))
+    seen_chosen_blobs=set()
     for spec in args.chosen_blob:
         name,_,path=spec.partition('=')
         # zizhan-boot-args: boot-args beyond DarwinBoot's 1024-byte command line (XNU patch 0035, pexpert/arm/pe_bootargs.c)
@@ -285,6 +286,11 @@ def main():
         # zizhan-dbg-token: private LAN debug bearer token (XNU patch 0049, never exposed in kern.bootargs/IOLog)
         if not (name.startswith('zizhan-bt-') or name in ('zizhan-boot-args','zizhan-sensors-fs','zizhan-dbg-token')) or not path:
             parser.error('--chosen-blob needs zizhan-bt-NAME=PATH, zizhan-boot-args=PATH, zizhan-sensors-fs=PATH or zizhan-dbg-token=PATH')
+        if len(name.encode('utf-8'))>=32:
+            parser.error('--chosen-blob name exceeds 31-byte ADT property limit: '+name)
+        if name in seen_chosen_blobs:
+            parser.error('duplicate --chosen-blob name: '+name)
+        seen_chosen_blobs.add(name)
         data=Path(path).read_bytes()
         if name=='zizhan-boot-args':
             try:

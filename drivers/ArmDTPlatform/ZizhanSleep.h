@@ -719,7 +719,7 @@ static void runRaceSelfTest() {
         const uint32_t tx = 480u + ((w * 3u) & 0x3fu);
         pong_touch_post(1u, 0u, tx, 500u);
         IOSleep(60);
-        pong_touch_post(0u, 0u, tx, 500u);
+        pong_touch_post(3u, 0u, tx, 500u);
       } else {
         IOSleep(100);
       }
@@ -727,7 +727,7 @@ static void runRaceSelfTest() {
     const uint32_t flip0 = &pong_zc_flipped_tag ? __atomic_load_n(&pong_zc_flipped_tag, __ATOMIC_ACQUIRE) : 0u;
     pong_touch_post(1u, 0u, 520u, 520u);
     IOSleep(60);
-    pong_touch_post(0u, 0u, 520u, 520u);
+    pong_touch_post(3u, 0u, 520u, 520u);
     IOSleep(2500);
     const uint32_t flip1 = &pong_zc_flipped_tag ? __atomic_load_n(&pong_zc_flipped_tag, __ATOMIC_ACQUIRE) : 0u;
     const int dispOnRace = (zizhan_display_power_state() == 1) ? 1 : 0;

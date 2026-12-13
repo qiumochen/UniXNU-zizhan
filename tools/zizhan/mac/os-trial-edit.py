@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Mac: derive a new OS trial from the installed one by editing files in its system image, install it, verify it.
 
-usage: os-trial-edit.py NEW [SNIPPET] [--ui] [--init] [--from TRIAL] [--full] [--activate]
+usage: os-trial-edit.py NEW [SNIPPET] [--ui | --ui-prebuilt PATH] [--audio-hal PATH] [--bt-dylib PATH] [--init] [--from TRIAL] [--full] [--activate] [--dry-run]
        os-trial-edit.py --reinstall TRIAL [--full] [--activate]
 
 A trial is work/userland-22H374/<name>/ (ufs-layout.json, resume-install.json, libpong-ui.dylib, wifi-service18), the unit the
@@ -16,6 +16,10 @@ round preflight (app-preflight.py, NIGHT_OS_TRIAL in work/m1-firstsound/run-dail
 --ui rebuilds the UI adapter (/pong/libpong-ui18.dylib) from userland/ with prepared/ui-compile-command.json (a removed Xcode or SDK
 in that command is replaced by the active one), puts it in the image and the trial, and --activate also updates
 APP01_EXPECTED_UI_SHA256.
+--ui-prebuilt PATH stages a prebuilt arm64 4K-signed /pong/libpong-ui18.dylib (mutually exclusive with --ui).
+--audio-hal PATH stages a prebuilt arm64 4K-signed ZizhanAudio.driver bundle at /pong/audio-hal18/ZizhanAudio.driver.
+--bt-dylib PATH stages a prebuilt arm64 4K-signed /pong/bt.dylib.
+--dry-run validates arguments, sealed anchors, and all staged userland binaries offline without touching adb or any image.
 --init rebuilds the boot helper (/sbin/launchd and /pong/init = userland/init.c) with prepared/compile-command.json, the active
 Xcode/SDK and build-ipados18.py's current PONG_UI_EXTRA_PROCESSES, and replaces both copies in the image (owner and mode kept).
 --reinstall TRIAL writes an existing trial back (rollback). The phone must be in Android with adb; no round may be running.
@@ -24,8 +28,10 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -33,7 +39,9 @@ from pathlib import Path
 os.environ["PATH"] = "/opt/homebrew/bin:" + os.environ.get("PATH", "")   # adb, fastboot, uhubctl
 ROOT = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan")).resolve()
 SCRIPT_REPO = Path(__file__).resolve().parents[3]
-REPO = ROOT / "UniXNU-zizhan" if (ROOT / "UniXNU-zizhan/scripts").is_dir() else SCRIPT_REPO
+REPO = SCRIPT_REPO if (SCRIPT_REPO / "tools/zizhan/mac").is_dir() else (
+    ROOT / "UniXNU-zizhan" if (ROOT / "UniXNU-zizhan/scripts").is_dir() else SCRIPT_REPO
+)
 TRIALS = ROOT / "work/userland-22H374"
 RUN_TEMPLATE = ROOT / "work/m1-firstsound/run-daily-10.sh"
 sys.path.insert(0, str(SCRIPT_REPO / "scripts"))
@@ -73,6 +81,254 @@ def run(cmd, **kw):
     subprocess.run(cmd, check=True, **kw)
 
 
+MACHO64_MAGIC = 0xFEEDFACF
+CPU_TYPE_ARM64 = 0x0100000C
+MH_DYLIB = 6
+MH_BUNDLE = 8
+LC_LOAD_DYLIB = 0xC
+LC_ID_DYLIB = 0xD
+LC_LOAD_WEAK_DYLIB = 0x80000018
+LC_REEXPORT_DYLIB = 0x8000001F
+LC_LAZY_LOAD_DYLIB = 0x20
+LC_CODE_SIGNATURE = 0x1D
+CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CSSLOT_CODEDIRECTORY = 0
+ALLOWED_SYSTEM_DEP_PREFIXES = ("/System/Library/", "/usr/lib/")
+
+
+def inspect_macho64_metadata(path):
+    """Pure-Python inspection of arm64 Mach-O filetype, install_name, dylib deps, and 4K CodeDirectory page size."""
+    p = Path(path)
+    data = p.read_bytes()
+    if len(data) < 32:
+        raise ValueError(f"truncated Mach-O header ({len(data)} bytes)")
+    magic, cputype, _cpusub, filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != MACHO64_MAGIC:
+        raise ValueError(f"not 64-bit little-endian Mach-O (magic=0x{magic:08x})")
+    if 32 + sizeofcmds > len(data):
+        raise ValueError("Mach-O load commands exceed file size")
+    off = 32
+    end = 32 + sizeofcmds
+    install_name = None
+    deps = []
+    cs_off = cs_size = None
+    for _ in range(ncmds):
+        if off + 8 > end:
+            raise ValueError("truncated Mach-O load command")
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > end:
+            raise ValueError(f"invalid Mach-O load command size {cmdsize}")
+        if cmd in (LC_ID_DYLIB, LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB):
+            if cmdsize < 24:
+                raise ValueError("truncated dylib load command")
+            str_off = struct.unpack_from("<I", data, off + 8)[0]
+            if str_off >= cmdsize:
+                raise ValueError("dylib name offset out of range")
+            raw_name = data[off + str_off : off + cmdsize].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            if cmd == LC_ID_DYLIB:
+                install_name = raw_name
+            else:
+                deps.append(raw_name)
+        elif cmd == LC_CODE_SIGNATURE:
+            if cmdsize < 16:
+                raise ValueError("truncated LC_CODE_SIGNATURE")
+            cs_off, cs_size = struct.unpack_from("<II", data, off + 8)
+        off += cmdsize
+
+    page_size = None
+    cd_flags = None
+    if cs_off is not None and cs_size is not None and cs_off + 12 <= len(data):
+        sb_magic, _sb_len, sb_count = struct.unpack_from(">III", data, cs_off)
+        if sb_magic == CSMAGIC_EMBEDDED_SIGNATURE and cs_off + 12 + sb_count * 8 <= len(data):
+            for i in range(sb_count):
+                slot_type, blob_off = struct.unpack_from(">II", data, cs_off + 12 + i * 8)
+                if slot_type == CSSLOT_CODEDIRECTORY:
+                    bo = cs_off + blob_off
+                    if bo + 40 <= len(data):
+                        cd_magic, _cd_len, _cd_ver, cd_flags, *_rest, page_log2 = struct.unpack_from(
+                            ">IIIIIIIIIBBBB", data, bo
+                        )
+                        if cd_magic == CSMAGIC_CODEDIRECTORY:
+                            page_size = 1 << page_log2
+                    break
+
+    return {
+        "cputype": cputype,
+        "arch": "arm64" if cputype == CPU_TYPE_ARM64 else f"0x{cputype:x}",
+        "filetype": filetype,
+        "install_name": install_name,
+        "deps": deps,
+        "has_code_signature": cs_off is not None,
+        "page_size": page_size,
+        "cd_flags": cd_flags,
+    }
+
+
+def parse_otool_deps(otool_stdout):
+    """Extract dylib paths from `otool -L` output (skipping the header line)."""
+    deps = []
+    lines = otool_stdout.splitlines()
+    for ln in lines[1:]:
+        s = ln.strip()
+        if not s:
+            continue
+        dep = s.split(" (", 1)[0].strip()
+        if dep:
+            deps.append(dep)
+    return deps
+
+
+def find_disallowed_deps(deps, *, self_install_name=None):
+    bad = []
+    for dep in deps:
+        if self_install_name and dep == self_install_name:
+            continue
+        if any(dep.startswith(pfx) for pfx in ALLOWED_SYSTEM_DEP_PREFIXES):
+            continue
+        bad.append(dep)
+    return bad
+
+
+def _validate_macho_binary(path, *, expected_filetype, expected_install_name=None):
+    p = Path(path)
+    errors = []
+    info = {
+        "ok": False,
+        "path": str(p),
+        "errors": errors,
+    }
+    if not p.is_file():
+        errors.append("missing_file")
+        return info
+    info["bytes"] = p.stat().st_size
+    info["sha256"] = sha_file(p)
+    try:
+        meta = inspect_macho64_metadata(p)
+    except (OSError, ValueError) as exc:
+        errors.append(f"invalid_macho:{exc}")
+        return info
+    info.update(meta)
+    if meta["cputype"] != CPU_TYPE_ARM64:
+        errors.append(f"unexpected_arch:{meta['arch']}")
+    if meta["filetype"] != expected_filetype:
+        errors.append(f"unexpected_filetype:{meta['filetype']}!=expected:{expected_filetype}")
+    if expected_install_name is not None and meta["install_name"] != expected_install_name:
+        errors.append(f"unexpected_install_name:{meta['install_name']}!=expected:{expected_install_name}")
+    if not meta["has_code_signature"]:
+        errors.append("missing_code_signature")
+    elif meta["page_size"] != 4096:
+        errors.append(f"codesign_pagesize_not_4096:{meta['page_size']}")
+
+    all_deps = list(meta["deps"])
+    if shutil.which("otool"):
+        ot = subprocess.run(["otool", "-L", str(p)], capture_output=True, text=True, timeout=15, check=False)
+        info["otool_ok"] = ot.returncode == 0
+        if ot.returncode != 0:
+            errors.append(f"otool_failed:{ot.stderr.strip()[:120]}")
+        else:
+            ot_deps = parse_otool_deps(ot.stdout)
+            info["otool_deps"] = ot_deps
+            for d in ot_deps:
+                if d not in all_deps:
+                    all_deps.append(d)
+    bad_deps = find_disallowed_deps(all_deps, self_install_name=expected_install_name)
+    if bad_deps:
+        errors.append("disallowed_deps:" + ",".join(bad_deps))
+
+    if shutil.which("codesign"):
+        cs = subprocess.run(["codesign", "-vv", str(p)], capture_output=True, text=True, timeout=15, check=False)
+        info["codesign_ok"] = cs.returncode == 0
+        if cs.returncode != 0:
+            errors.append(f"codesign_invalid:{cs.stderr.strip()[:120]}")
+
+    info["ok"] = len(errors) == 0
+    return info
+
+
+def validate_ui_dylib(path):
+    return _validate_macho_binary(
+        path,
+        expected_filetype=MH_DYLIB,
+        expected_install_name="/pong/libpong-ui18.dylib",
+    )
+
+
+def validate_bt_dylib(path):
+    return _validate_macho_binary(
+        path,
+        expected_filetype=MH_DYLIB,
+        expected_install_name="/pong/bt.dylib",
+    )
+
+
+def validate_audio_hal_bundle(path):
+    bundle = Path(path)
+    errors = []
+    info = {
+        "ok": False,
+        "path": str(bundle),
+        "errors": errors,
+    }
+    if not bundle.is_dir():
+        errors.append("missing_bundle_dir")
+        return info
+    plist_path = bundle / "Info.plist"
+    if not plist_path.is_file():
+        errors.append("missing_info_plist")
+        return info
+    if shutil.which("plutil"):
+        pl = subprocess.run(["plutil", "-lint", str(plist_path)], capture_output=True, text=True, timeout=15, check=False)
+        info["plutil_ok"] = pl.returncode == 0
+        if pl.returncode != 0:
+            errors.append(f"plutil_lint_failed:{(pl.stdout + pl.stderr).strip()[:120]}")
+    try:
+        plist = plistlib.loads(plist_path.read_bytes())
+    except Exception as exc:
+        errors.append(f"plist_parse_failed:{exc}")
+        return info
+    if not isinstance(plist, dict):
+        errors.append("plist_not_dict")
+        return info
+
+    exe_name = str(plist.get("CFBundleExecutable") or "")
+    bundle_id = str(plist.get("CFBundleIdentifier") or "")
+    pkg_type = str(plist.get("CFBundlePackageType") or "")
+    user_clients = plist.get("AudioServerPlugIn_IOKitUserClients")
+    info["bundle_id"] = bundle_id
+    info["executable"] = exe_name
+    info["package_type"] = pkg_type
+    if exe_name != "ZizhanAudio":
+        errors.append(f"unexpected_CFBundleExecutable:{exe_name}")
+    if bundle_id != "org.unixnu.zizhan.audio":
+        errors.append(f"unexpected_CFBundleIdentifier:{bundle_id}")
+    if pkg_type != "BNDL":
+        errors.append(f"unexpected_CFBundlePackageType:{pkg_type}")
+    if not isinstance(user_clients, list) or "ZizhanAudioUserClient" not in user_clients:
+        errors.append("missing_AudioServerPlugIn_IOKitUserClients:ZizhanAudioUserClient")
+
+    exe_path = bundle / (exe_name or "ZizhanAudio")
+    exe_check = _validate_macho_binary(exe_path, expected_filetype=MH_BUNDLE, expected_install_name=None)
+    info["executable_check"] = exe_check
+    if "sha256" in exe_check:
+        info["sha256"] = exe_check["sha256"]
+    if "bytes" in exe_check:
+        info["bytes"] = exe_check["bytes"]
+    if "page_size" in exe_check:
+        info["page_size"] = exe_check["page_size"]
+    if not exe_check["ok"]:
+        errors.extend(f"exe:{e}" for e in exe_check["errors"])
+
+    if shutil.which("codesign"):
+        cs = subprocess.run(["codesign", "-vv", str(bundle)], capture_output=True, text=True, timeout=15, check=False)
+        info["bundle_codesign_ok"] = cs.returncode == 0
+        if cs.returncode != 0:
+            errors.append(f"bundle_codesign_invalid:{cs.stderr.strip()[:120]}")
+
+    info["ok"] = len(errors) == 0
+    return info
+
+
 def build_ui(out):
     cmd = json.loads((TRIALS / "prepared/ui-compile-command.json").read_text())
     dev = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
@@ -90,6 +346,9 @@ def build_ui(out):
     fixed[fixed.index("-o") + 1] = str(out)
     run(fixed, env=dict(os.environ, DEVELOPER_DIR=dev))
     run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", str(out)])
+    chk = validate_ui_dylib(out)
+    if not chk["ok"]:
+        sys.exit(f"rebuilt libpong-ui18.dylib failed validation: {chk['errors']}")
 
 
 def rewrite_init_compile_cmd(cmd, *, script_repo, dev, sdks, extra_procs, out):
@@ -170,12 +429,13 @@ def guard():
         sys.exit(str(exc))
 
 
-def edit_image(image, snippet, ui=None, init=None):
+def edit_image(image, snippet, ui=None, init=None, audio_hal=None, bt_dylib=None):
     mount = Path(subprocess.check_output(["mktemp", "-d", str(image.parent / "os-mount.XXXXXX")], text=True).strip())
-    out = subprocess.check_output(["sudo", "-n", "hdiutil", "attach", "-readwrite", "-nobrowse", "-noverify", "-owners", "on",
-                                   "-mountpoint", str(mount), str(image)], text=True, stderr=subprocess.DEVNULL)
-    dev = next((line.split()[0] for line in out.splitlines() if str(mount) in line), None)
+    dev = None
     try:
+        out = subprocess.check_output(["sudo", "-n", "hdiutil", "attach", "-readwrite", "-nobrowse", "-noverify", "-owners", "on",
+                                       "-mountpoint", str(mount), str(image)], text=True, stderr=subprocess.DEVNULL)
+        dev = next((line.split()[0] for line in out.splitlines() if str(mount) in line), None)
         if not dev or not (mount / "System/Library").is_dir():
             sys.exit("mount failed")
         if ui:
@@ -183,6 +443,30 @@ def edit_image(image, snippet, ui=None, init=None):
             if not target.is_file():
                 sys.exit("image has no /pong/libpong-ui18.dylib")
             run(["sudo", "-n", "cp", str(ui), str(target)])
+            run(["sudo", "-n", "chown", "0:0", str(target)])
+            run(["sudo", "-n", "chmod", "755", str(target)])
+        if audio_hal:
+            hal_dir = mount / "pong/audio-hal18"
+            if not hal_dir.is_dir():
+                sys.exit("image has no /pong/audio-hal18")
+            dst = hal_dir / "ZizhanAudio.driver"
+            run(["sudo", "-n", "rm", "-rf", str(dst)])
+            run(["sudo", "-n", "cp", "-R", str(audio_hal), str(dst)])
+            run(["sudo", "-n", "chown", "-R", "0:0", str(dst)])
+            run(["sudo", "-n", "chmod", "755", str(dst), str(dst / "ZizhanAudio")])
+            run(["sudo", "-n", "chmod", "644", str(dst / "Info.plist")])
+            cs_dir = dst / "_CodeSignature"
+            if cs_dir.is_dir():
+                run(["sudo", "-n", "chmod", "755", str(cs_dir)])
+                cs_res = cs_dir / "CodeResources"
+                if cs_res.is_file():
+                    run(["sudo", "-n", "chmod", "644", str(cs_res)])
+        if bt_dylib:
+            pong_dir = mount / "pong"
+            if not pong_dir.is_dir():
+                sys.exit("image has no /pong")
+            target = pong_dir / "bt.dylib"
+            run(["sudo", "-n", "cp", str(bt_dylib), str(target)])
             run(["sudo", "-n", "chown", "0:0", str(target)])
             run(["sudo", "-n", "chmod", "755", str(target)])
         if init:
@@ -196,8 +480,14 @@ def edit_image(image, snippet, ui=None, init=None):
                  "bash", str(snippet)])
     finally:
         if dev:
-            subprocess.run(["sudo", "-n", "hdiutil", "detach", dev], check=False, stdout=subprocess.DEVNULL)
-        mount.rmdir()
+            det = subprocess.run(["sudo", "-n", "hdiutil", "detach", dev], check=False, stdout=subprocess.DEVNULL)
+            if det.returncode != 0:
+                subprocess.run(["sudo", "-n", "hdiutil", "detach", "-force", dev], check=False, stdout=subprocess.DEVNULL)
+        try:
+            if mount.is_dir():
+                mount.rmdir()
+        except OSError:
+            pass
 
 
 PROTECTED_ROLLBACK_ROOTS = ("/data/hackios/root.img",)
@@ -273,15 +563,41 @@ def check_sealed_anchors(src_root):
     }
 
 
-def summarize_os_trial_delta(old_os, new_os, old_ui, new_ui, new_init=""):
-    """DU-721: Format a concise SHA-256 delta summary for OS, libpong-ui18.dylib, and optional init."""
+def summarize_os_trial_delta(old_os, new_os, old_ui, new_ui, new_init="", audio_hal_sha="", bt_dylib_sha=""):
+    """DU-721: Format a concise SHA-256 delta summary for OS, libpong-ui18.dylib, init, audio HAL, and bt.dylib."""
     parts = [
         f"OS {str(old_os)[:12]}->{str(new_os)[:12]}",
         f"UI {str(old_ui)[:12]}->{str(new_ui)[:12]}" + (" (unchanged)" if old_ui == new_ui else ""),
     ]
     if new_init:
         parts.append(f"init {str(new_init)[:12]}")
+    if audio_hal_sha:
+        parts.append(f"audio_hal {str(audio_hal_sha)[:12]}")
+    if bt_dylib_sha:
+        parts.append(f"bt_dylib {str(bt_dylib_sha)[:12]}")
     return ", ".join(parts)
+
+
+def validate_staged_userland_inputs(*, ui_prebuilt=None, audio_hal=None, bt_dylib=None):
+    """Validate any prebuilt userland artifacts offline before touching any image or device."""
+    checks = {}
+    errors = []
+    if ui_prebuilt is not None:
+        chk = validate_ui_dylib(ui_prebuilt)
+        checks["ui_prebuilt"] = chk
+        if not chk["ok"]:
+            errors.extend(f"ui_prebuilt:{e}" for e in chk["errors"])
+    if audio_hal is not None:
+        chk = validate_audio_hal_bundle(audio_hal)
+        checks["audio_hal"] = chk
+        if not chk["ok"]:
+            errors.extend(f"audio_hal:{e}" for e in chk["errors"])
+    if bt_dylib is not None:
+        chk = validate_bt_dylib(bt_dylib)
+        checks["bt_dylib"] = chk
+        if not chk["ok"]:
+            errors.extend(f"bt_dylib:{e}" for e in chk["errors"])
+    return {"ok": len(errors) == 0, "errors": errors, "checks": checks}
 
 
 def reboot_android_for_clean_usb_cooldown(lan_rescue_script=None, wait_android_script=None, wait_fresh=False):
@@ -317,8 +633,16 @@ def main():
     ap.add_argument("--reinstall")
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--ui", action="store_true")
+    ap.add_argument("--ui-prebuilt", type=Path, default=None,
+                    help="Stage prebuilt 4K-signed arm64 libpong-ui18.dylib into /pong/libpong-ui18.dylib")
+    ap.add_argument("--audio-hal", type=Path, default=None,
+                    help="Stage prebuilt 4K-signed arm64 ZizhanAudio.driver bundle into /pong/audio-hal18/ZizhanAudio.driver")
+    ap.add_argument("--bt-dylib", type=Path, default=None,
+                    help="Stage prebuilt 4K-signed arm64 bt.dylib into /pong/bt.dylib")
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--activate", action="store_true")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Offline preflight only: validate trial name, anchors, and staged userland binaries without touching adb or disk images")
     ap.add_argument(
         "--reboot-android-after",
         action="store_true",
@@ -330,6 +654,8 @@ def main():
         help="With --reboot-android-after, wait via wait-android.py --max-uptime 60 for the fresh post-reboot Android session",
     )
     a = ap.parse_args()
+    if a.ui and a.ui_prebuilt:
+        ap.error("--ui and --ui-prebuilt are mutually exclusive")
     try:
         if a.reinstall:
             validate_trial_name(a.reinstall, allow_reinstall=True)
@@ -337,6 +663,59 @@ def main():
             validate_trial_name(a.new, allow_reinstall=False)
     except ValueError as exc:
         sys.exit(str(exc))
+
+    if not a.reinstall:
+        has_payload = bool(a.snippet or a.ui or a.ui_prebuilt or a.init or a.audio_hal or a.bt_dylib)
+        if not a.new or not re.fullmatch(r"[A-Za-z0-9_-]+", a.new) or (a.snippet and not a.snippet.is_file()) or not has_payload:
+            ap.error("NEW (letters, digits, _ -) and an existing SNIPPET and/or --ui/--ui-prebuilt/--audio-hal/--bt-dylib/--init are required")
+
+    staged = validate_staged_userland_inputs(
+        ui_prebuilt=a.ui_prebuilt,
+        audio_hal=a.audio_hal,
+        bt_dylib=a.bt_dylib,
+    )
+
+    if a.dry_run:
+        anchors = check_sealed_anchors(ROOT)
+        errors = list(staged["errors"])
+        if not anchors["ok"]:
+            errors.append(f"missing_sealed_anchors:{','.join(anchors['missing'])}")
+        from_trial = a.source
+        if not from_trial and RUN_TEMPLATE.is_file():
+            _, env_map = template_env()
+            from_trial = env_map.get("NIGHT_OS_TRIAL")
+        target_trial_dir = TRIALS / (a.reinstall or a.new)
+        if not a.reinstall and target_trial_dir.exists():
+            errors.append(f"trial_already_exists:{target_trial_dir}")
+        injections = []
+        if a.ui:
+            injections.append({"component": "libpong-ui18.dylib", "mode": "rebuild", "dest": "/pong/libpong-ui18.dylib"})
+        elif a.ui_prebuilt:
+            injections.append({"component": "libpong-ui18.dylib", "mode": "prebuilt", "src": str(a.ui_prebuilt), "dest": "/pong/libpong-ui18.dylib"})
+        if a.audio_hal:
+            injections.append({"component": "ZizhanAudio.driver", "mode": "prebuilt", "src": str(a.audio_hal), "dest": "/pong/audio-hal18/ZizhanAudio.driver"})
+        if a.bt_dylib:
+            injections.append({"component": "bt.dylib", "mode": "prebuilt", "src": str(a.bt_dylib), "dest": "/pong/bt.dylib"})
+        if a.init:
+            injections.append({"component": "init", "mode": "rebuild", "dest": "/sbin/launchd,/pong/init"})
+        if a.snippet:
+            injections.append({"component": "snippet", "mode": "script", "src": str(a.snippet)})
+        report = {
+            "dry_run": True,
+            "ok": len(errors) == 0,
+            "trial": a.reinstall or a.new,
+            "from_trial": from_trial,
+            "sealed_anchors": anchors,
+            "injections": injections,
+            "checks": staged["checks"],
+            "errors": errors,
+        }
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        sys.exit(0 if report["ok"] else 1)
+
+    if not staged["ok"]:
+        sys.exit(f"staged userland validation failed: {staged['errors']}")
+
     _, env = template_env()
     guard()
     if a.reinstall:
@@ -353,8 +732,6 @@ def main():
         if a.reboot_android_after:
             reboot_android_for_clean_usb_cooldown(wait_fresh=a.wait_fresh_android)
         return
-    if not a.new or not re.fullmatch(r"[A-Za-z0-9_-]+", a.new) or (a.snippet and not a.snippet.is_file()) or not (a.snippet or a.ui or a.init):
-        ap.error("NEW (letters, digits, _ -) and an existing SNIPPET and/or --ui/--init are required")
     anchors = check_sealed_anchors(ROOT)
     if not anchors["ok"]:
         sys.exit(f"sealed anchor check failed; missing: {anchors['missing']}")
@@ -372,21 +749,38 @@ def main():
     trial.mkdir()
     for name in ("libpong-ui.dylib", "wifi-service18"):
         shutil.copy2(src / name, trial / name)
+    ui_stage_path = None
     if a.ui:
         build_ui(trial / "libpong-ui.dylib")
+        ui_stage_path = trial / "libpong-ui.dylib"
+    elif a.ui_prebuilt:
+        shutil.copy2(a.ui_prebuilt, trial / "libpong-ui.dylib")
+        ui_stage_path = trial / "libpong-ui.dylib"
     init_sha = ""
     if a.init:
         build_init(trial / "init")
         init_sha = sha_file(trial / "init")
+    audio_hal_sha = staged["checks"]["audio_hal"]["sha256"] if a.audio_hal else ""
+    bt_dylib_sha = staged["checks"]["bt_dylib"]["sha256"] if a.bt_dylib else ""
     image = trial / "pong-ipados18-system.cdr"
     run(["cp", "-c", str(old_image), str(image)])
-    edit_image(image, a.snippet, trial / "libpong-ui.dylib" if a.ui else None, trial / "init" if a.init else None)
+    edit_image(
+        image,
+        a.snippet,
+        ui=ui_stage_path,
+        init=trial / "init" if a.init else None,
+        audio_hal=a.audio_hal,
+        bt_dylib=a.bt_dylib,
+    )
     log("comparing chunks")
     before, after = chunk_hashes(old_image, window["size"]), chunk_hashes(image, window["size"])
     changed = [i * install.CHUNK for i, (x, y) in enumerate(zip(before, after)) if x != y]
     new_sha = sha_file(image)
     new_ui_sha = sha_file(trial / "libpong-ui.dylib")
-    log(f"OS delta: {summarize_os_trial_delta(old_sha, new_sha, old_ui_sha, new_ui_sha, init_sha)}, changed chunks {len(changed)} of {len(after)}")
+    log(
+        f"OS delta: {summarize_os_trial_delta(old_sha, new_sha, old_ui_sha, new_ui_sha, init_sha, audio_hal_sha, bt_dylib_sha)}, "
+        f"changed chunks {len(changed)} of {len(after)}"
+    )
     window.update(image=str(image), sha256=new_sha)
     (trial / "ufs-layout.json").write_text(json.dumps(layout, indent=2) + "\n")
     done = {k: v for k, v in state["done"].items() if not k.startswith("OS:")}
@@ -397,6 +791,11 @@ def main():
     plan = {"from_trial": src.name, "snippet": str(a.snippet), "old_os_sha256": old_sha,
             "new_os_sha256": new_sha, "old_ui_sha256": old_ui_sha, "ui_sha256": new_ui_sha,
             "init_sha256": init_sha,
+            "audio_hal_sha256": audio_hal_sha,
+            "bt_dylib_sha256": bt_dylib_sha,
+            "ui_prebuilt_source": str(a.ui_prebuilt) if a.ui_prebuilt else "",
+            "audio_hal_source": str(a.audio_hal) if a.audio_hal else "",
+            "bt_dylib_source": str(a.bt_dylib) if a.bt_dylib else "",
             "helper_sha256": env["APP01_EXPECTED_HELPER_SHA256"], "changed_chunks": changed, "full_write": a.full,
             "installed": False, "Data_modified_offline": False}
     (trial / "prepared-only.json").write_text(json.dumps(plan, indent=2) + "\n")

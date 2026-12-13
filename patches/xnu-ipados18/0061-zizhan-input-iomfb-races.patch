@@ -1,0 +1,388 @@
+diff --git a/bsd/dev/pong_buttons.c b/bsd/dev/pong_buttons.c
+index cc3780d..420c86a 100644
+--- a/bsd/dev/pong_buttons.c
++++ b/bsd/dev/pong_buttons.c
+@@ -23,6 +23,7 @@ static uint64_t power_down_at;
+ static bool reset_fired;
+ static uint32_t vol_pace=1;
+ static struct {uint32_t held_ms;uint8_t down;} vol_state[2];
++static volatile uint32_t vol_state_lock;
+ int (*zizhan_power_button_hook)(int down)=NULL;
+ static volatile int swallow_power;
+ static volatile uint32_t power_key_seq;
+@@ -90,13 +91,14 @@ pong_volume_key_sample(uint32_t code,int down,uint32_t dt_ms)
+         return 0;
+     }
+     unsigned idx=(code==PONG_BUTTON_VOLUME_UP)?0u:1u;
++    unsigned fire=0;
++    while (__atomic_exchange_n(&vol_state_lock,1u,__ATOMIC_ACQUIRE)!=0u) {
++        __asm__ volatile("yield" ::: "memory");
++    }
+     if (!down) {
+         vol_state[idx].down=0;
+         vol_state[idx].held_ms=0;
+-        return 0;
+-    }
+-    unsigned fire=0;
+-    if (!vol_state[idx].down) {
++    } else if (!vol_state[idx].down) {
+         vol_state[idx].down=1;
+         vol_state[idx].held_ms=0;
+         fire=1;
+@@ -110,6 +112,7 @@ pong_volume_key_sample(uint32_t code,int down,uint32_t dt_ms)
+             }
+         }
+     }
++    __atomic_store_n(&vol_state_lock,0u,__ATOMIC_RELEASE);
+     if (fire) {
+         pong_touch_post(PONG_BUTTON_DOWN,code,0,0);
+         pong_touch_post(PONG_BUTTON_UP,code,0,0);
+diff --git a/bsd/dev/pong_fts.c b/bsd/dev/pong_fts.c
+index aa29411..2fee9ac 100644
+--- a/bsd/dev/pong_fts.c
++++ b/bsd/dev/pong_fts.c
+@@ -884,6 +884,10 @@ fts_touch(const uint8_t *e)
+ 	if (kind < 1 || kind > 3) {             /* 0 hover; 1 finger, 2 glove, 3 large */
+ 		return;
+ 	}
++	if (touch_paused) {
++		touch_suppressed++;
++		return;
++	}
+ 	if (tx >= max_x) {
+ 		tx = max_x - 1;
+ 	}
+@@ -914,6 +918,9 @@ fts_touch(const uint8_t *e)
+ 	pong_fts_bump_touch_activity();
+ 	if (!contact[id].down) {
+ 		touch_post(PONG_TOUCH_DOWN, id, x, y);
++	} else if (e[0] == FTS_EVENT_ENTER) {
++		touch_post(PONG_TOUCH_UP, id, contact[id].x, contact[id].y);
++		touch_post(PONG_TOUCH_DOWN, id, x, y);
+ 	} else if (contact[id].x != x || contact[id].y != y) {
+ 		touch_post(PONG_TOUCH_MOVE, id, x, y);
+ 	}
+@@ -1048,6 +1055,7 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
+ 				fts_poll();
+ 				idle = 0;
+ 			}
++			memset(contact, 0, sizeof(contact));
+ 			touch_paused = 0;
+ 			printf("ZIZHAN_TOUCH_PAUSE: resumed suppressed=%u touches=%u\n", touch_suppressed, seen.touches);
+ 		}
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 691975b..2f2127f 100644
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -252,11 +252,6 @@ static volatile uint32_t gSecondaryConnected = 0;
+ class IOMobileFramebuffer;
+ class IOMobileFramebufferUserClient;
+ enum { kFBMaxHotPlugSlots = 16 };
+-struct FBHotPlugSlot {
+-	IOMobileFramebuffer * owner;
+-	IOMobileFramebufferUserClient * client;
+-};
+-static FBHotPlugSlot gHotPlugSlots[kFBMaxHotPlugSlots];
+ typedef void (*pong_hotplug_armed_fn)(IOMobileFramebuffer * owner, IOMobileFramebufferUserClient * client);
+ static pong_hotplug_armed_fn gHotPlugArmedFn = NULL;
+ 
+@@ -274,6 +269,7 @@ public:
+ 	uint32_t        fDisplayID;
+ 	bool            fIsSecondary;
+ 	IOMobileFramebufferUserClient * fHotPlugClient;
++	IOMobileFramebufferUserClient * fHotPlugClients[kFBMaxHotPlugSlots];
+ 	MiniIOSurface * fDefaultSurface;
+ 	IORegistryEntry * fStartingDisplayNode; /* retained only until startup commits */
+ 	uint32_t        fSwapID;
+@@ -292,6 +288,7 @@ public:
+ 	 */
+ 	IOLock *        fSwapLock;              /* around the next five */
+ 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
++	uint8_t         fPresenterSwap[SWAP_SIZE];      /* zizhan 0061: per-instance swap copy (disp0 + O-2 dispext0 threads) */
+ 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+ #if XNU_PONG_ADRENO_PLATFORM
+ 	uint32_t        fSwapFence[SWAP_QUEUE]; /* zizhan 0039: GPU fence snapshotted at SwapEnd */
+@@ -526,6 +523,7 @@ IOMobileFramebuffer::start(IOService * provider)
+ 		fInnerHeight = kFBOuterHeight;
+ 		fActiveTimingID = kFBTimingID;
+ 		fHotPlugClient = NULL;
++		bzero(fHotPlugClients, sizeof(fHotPlugClients));
+ 		fThreads = 1;
+ 		fDiff = false;
+ 		fDiffLeft = fDiffTop = ~0u;
+@@ -658,6 +656,7 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	fInnerHeight = fHeight;
+ 	fActiveTimingID = kFBTimingID;
+ 	fHotPlugClient = NULL;
++	bzero(fHotPlugClients, sizeof(fHotPlugClients));
+ 	fDiff = gDiff != 0;
+ 	fDiffLeft = fDiffTop = ~0u;
+ 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
+@@ -717,12 +716,17 @@ IOMobileFramebuffer::start(IOService * provider)
+ MiniIOSurface *
+ IOMobileFramebuffer::defaultSurface(void)
+ {
++	MiniIOSurface * held = NULL;
++
+ 	IOLockLock(fLock);
+ 	if (fDefaultSurface == NULL) {
+ 		fDefaultSurface = MiniIOSurfaceCreateSimple(fWidth, fHeight, FOURCC('B', 'G', 'R', 'A'));
+ 	}
++	if (fDefaultSurface != NULL) {
++		held = MiniIOSurfaceCopy(fDefaultSurface->sid);
++	}
+ 	IOLockUnlock(fLock);
+-	return fDefaultSurface;
++	return held;
+ }
+ 
+ /*
+@@ -1124,7 +1128,6 @@ IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
+ void
+ IOMobileFramebuffer::presenter(void)
+ {
+-	static uint8_t swap[SWAP_SIZE];         /* (one thread) */
+ 	MiniIOSurface * surfaces[SWAP_LAYERS];
+ 
+ 	for (;;) {
+@@ -1132,7 +1135,7 @@ IOMobileFramebuffer::presenter(void)
+ 		while (fSwapsWaiting == 0) {
+ 			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
+ 		}
+-		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
++		memcpy(fPresenterSwap, fSwap[fSwapFirst], SWAP_SIZE);
+ 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+ #if XNU_PONG_ADRENO_PLATFORM
+ 		fActiveSwapFence = fSwapFence[fSwapFirst];
+@@ -1142,7 +1145,7 @@ IOMobileFramebuffer::presenter(void)
+ 			IOLog("ZIZHAN_DISPLAY_OWNER: FAIL take-accounting; hardware unchanged\n");
+ 		}
+ 		IOLockUnlock(fSwapLock);
+-		show(swap, surfaces);
++		show(fPresenterSwap, surfaces);
+ 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 			if (surfaces[layer] != NULL) {
+ 				MiniIOSurfaceDrop(surfaces[layer]);
+@@ -1257,7 +1260,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	 * unscaled layer; other layouts use CPU composition unless explicitly disabled.
+ 	 * No CPU writes may race an outstanding GPU copy after a timeout. */
+ 	bool gpuFrame=false;
+-	fLatchAsync=false;
++	bool latchAsync=false;
+ 	if (fIsSecondary) {
+ 		const uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
+ 		MiniIOSurface * outerBase = (sid0 != 0) ? surfaces[0] : NULL;
+@@ -1320,6 +1323,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			fSwapsShown++;
+ 			fLayersShown = 1u;
+ 			IOLockUnlock(fLock);
++			IOLockLock(fSwapLock);
++			fLatchAsync = false;
++			swapPresentedLocked(swapID);
++			IOLockUnlock(fSwapLock);
+ 			return;
+ 		}
+ 	}
+@@ -1342,7 +1349,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		pong_scanout_set_fence(fActiveSwapFence);       /* zizhan 0039 */
+ 		const int scanned=pong_scanout_frame(memory,offset,base->info.bytesPerRow,fPanelWidth,fPanelHeight);
+ 		gpuFrame=scanned==1 || scanned==3;
+-		fLatchAsync=scanned==3;         /* flipped, the latch still to come: SwapWait asks pong_scanout_latch_poll */
++		latchAsync=scanned==3;          /* flipped, the latch still to come: SwapWait asks pong_scanout_latch_poll */
+ 	}
+ 	/* A delivered GPU copy whose completion is uncertain must never race a
+ 	 * CPU write. Result 2 poisons the handoff; result 0 permits CPU fallback. */
+@@ -1467,9 +1474,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		fStatSince = 0;
+ 	}
+ 	IOLockUnlock(fLock);
+-	if (!fLatchAsync) {
+-		swapPresented(swapID);          /* zizhan 0012: on the panel (a GPU frame returns from pong_scanout_frame once its flip latched) */
++	IOLockLock(fSwapLock);
++	fLatchAsync = latchAsync;
++	if (!latchAsync) {
++		swapPresentedLocked(swapID);    /* zizhan 0012/0061: serialized with SwapWait under fSwapLock */
+ 	}
++	IOLockUnlock(fSwapLock);
+ }
+ 
+ /* zizhan 0012 (docs/plan/2026-10-31-triple-buffer-swapwait.md): after every SwapEnd N CoreAnimation asks whether N is on the panel
+@@ -1612,18 +1622,21 @@ IOMobileFramebufferUserClient::clientClose(void)
+ {
+ 	if (fOwner != NULL && fOwner->fLock != NULL) {
+ 		IOLockLock(fOwner->fLock);
++		if (fLock != NULL) {
++			IOLockLock(fLock);
++			fClosed = true;
++			IOLockUnlock(fLock);
++		}
+ 		if (fOwner->fHotPlugClient == this) {
+ 			fOwner->fHotPlugClient = NULL;
+ 		}
+ 		for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
+-			if (gHotPlugSlots[i].client == this) {
+-				gHotPlugSlots[i].owner = NULL;
+-				gHotPlugSlots[i].client = NULL;
++			if (fOwner->fHotPlugClients[i] == this) {
++				fOwner->fHotPlugClients[i] = NULL;
+ 			}
+ 		}
+ 		IOLockUnlock(fOwner->fLock);
+-	}
+-	if (fLock != NULL) {
++	} else if (fLock != NULL) {
+ 		IOLockLock(fLock);
+ 		fClosed = true;
+ 		IOLockUnlock(fLock);
+@@ -1644,18 +1657,21 @@ IOMobileFramebufferUserClient::free(void)
+ 	 * self-rearming callbacks before cancel_wait, or they can outlive us. */
+ 	if (fOwner != NULL && fOwner->fLock != NULL) {
+ 		IOLockLock(fOwner->fLock);
++		if (fLock != NULL) {
++			IOLockLock(fLock);
++			fClosed = true;
++			IOLockUnlock(fLock);
++		}
+ 		if (fOwner->fHotPlugClient == this) {
+ 			fOwner->fHotPlugClient = NULL;
+ 		}
+ 		for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
+-			if (gHotPlugSlots[i].client == this) {
+-				gHotPlugSlots[i].owner = NULL;
+-				gHotPlugSlots[i].client = NULL;
++			if (fOwner->fHotPlugClients[i] == this) {
++				fOwner->fHotPlugClients[i] = NULL;
+ 			}
+ 		}
+ 		IOLockUnlock(fOwner->fLock);
+-	}
+-	if (fLock != NULL) {
++	} else if (fLock != NULL) {
+ 		IOLockLock(fLock);
+ 		fClosed = true;
+ 		IOLockUnlock(fLock);
+@@ -1701,35 +1717,39 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
+ 		fVSyncRunning = true;
+ 		armVSync();
+ 	}
+-	const bool setHp = (type == kFBNotifyHotPlug && port != NULL && !fClosed);
+-	const bool clearHp = (type == kFBNotifyHotPlug && port == NULL);
+-	const bool readyHp = (setHp && fCallbacks[kFBNotifyHotPlug] != 0);
++	const bool isHp = (type == kFBNotifyHotPlug);
+ 	IOLockUnlock(fLock);
+-	if ((setHp || clearHp) && fOwner != NULL && fOwner->fLock != NULL) {
++	if (isHp && fOwner != NULL && fOwner->fLock != NULL) {
++		bool readyHp = false;
+ 		IOLockLock(fOwner->fLock);
+-		if (setHp) {
++		IOLockLock(fLock);
++		const bool keepHp = (!fClosed && fPorts[kFBNotifyHotPlug] != NULL);
++		readyHp = (keepHp && fCallbacks[kFBNotifyHotPlug] != 0);
++		IOLockUnlock(fLock);
++		if (keepHp) {
+ 			fOwner->fHotPlugClient = this;
+ 			bool found = false;
+ 			for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
+-				if (gHotPlugSlots[i].owner == fOwner && gHotPlugSlots[i].client == this) {
++				if (fOwner->fHotPlugClients[i] == this) {
+ 					found = true;
+ 					break;
+ 				}
+ 			}
+ 			if (!found) {
+ 				for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
+-					if (gHotPlugSlots[i].client == NULL) {
+-						gHotPlugSlots[i].owner = fOwner;
+-						gHotPlugSlots[i].client = this;
++					if (fOwner->fHotPlugClients[i] == NULL) {
++						fOwner->fHotPlugClients[i] = this;
+ 						break;
+ 					}
+ 				}
+ 			}
+ 		} else {
++			if (fOwner->fHotPlugClient == this) {
++				fOwner->fHotPlugClient = NULL;
++			}
+ 			for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
+-				if (gHotPlugSlots[i].client == this) {
+-					gHotPlugSlots[i].owner = NULL;
+-					gHotPlugSlots[i].client = NULL;
++				if (fOwner->fHotPlugClients[i] == this) {
++					fOwner->fHotPlugClients[i] = NULL;
+ 				}
+ 			}
+ 		}
+@@ -2009,6 +2029,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			return kIOReturnNoMemory;
+ 		}
+ 		out[0] = MiniIOSurfaceMakeSendRight(fTask, s);
++		MiniIOSurfaceDrop(s);
+ 		args->scalarOutputCount = 1;
+ 		return out[0] != 0 ? kIOReturnSuccess : kIOReturnNoMemory;
+ 
+@@ -2074,35 +2095,39 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			armVSync();
+ 		}
+ 		{
+-			const bool setHp = (in[2] == kFBNotifyHotPlug && in[0] != 0 && !fClosed);
+-			const bool clearHp = (in[2] == kFBNotifyHotPlug && in[0] == 0);
+-			const bool readyHp = (setHp && fPorts[kFBNotifyHotPlug] != NULL);
++			const bool isHp = (in[2] == kFBNotifyHotPlug);
+ 			IOLockUnlock(fLock);
+-			if ((setHp || clearHp) && fOwner != NULL && fOwner->fLock != NULL) {
++			if (isHp && fOwner != NULL && fOwner->fLock != NULL) {
++				bool readyHp = false;
+ 				IOLockLock(fOwner->fLock);
+-				if (setHp) {
++				IOLockLock(fLock);
++				const bool keepHp = (!fClosed && fCallbacks[kFBNotifyHotPlug] != 0);
++				readyHp = (keepHp && fPorts[kFBNotifyHotPlug] != NULL);
++				IOLockUnlock(fLock);
++				if (keepHp) {
+ 					fOwner->fHotPlugClient = this;
+ 					bool found = false;
+ 					for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
+-						if (gHotPlugSlots[i].owner == fOwner && gHotPlugSlots[i].client == this) {
++						if (fOwner->fHotPlugClients[i] == this) {
+ 							found = true;
+ 							break;
+ 						}
+ 					}
+ 					if (!found) {
+ 						for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
+-							if (gHotPlugSlots[i].client == NULL) {
+-								gHotPlugSlots[i].owner = fOwner;
+-								gHotPlugSlots[i].client = this;
++							if (fOwner->fHotPlugClients[i] == NULL) {
++								fOwner->fHotPlugClients[i] = this;
+ 								break;
+ 							}
+ 						}
+ 					}
+ 				} else {
++					if (fOwner->fHotPlugClient == this) {
++						fOwner->fHotPlugClient = NULL;
++					}
+ 					for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
+-						if (gHotPlugSlots[i].client == this) {
+-							gHotPlugSlots[i].owner = NULL;
+-							gHotPlugSlots[i].client = NULL;
++						if (fOwner->fHotPlugClients[i] == this) {
++							fOwner->fHotPlugClients[i] = NULL;
+ 						}
+ 					}
+ 				}
+@@ -2299,9 +2324,9 @@ pong_mfb_set_outer_mode(uint32_t timing_id)
+ 		if (sec != NULL && sec->fLock != NULL) {
+ 			IOLockLock(sec->fLock);
+ 			for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
+-				if (gHotPlugSlots[i].owner == sec && gHotPlugSlots[i].client != NULL) {
+-					gHotPlugSlots[i].client->retain();
+-					hps[hpCount++] = gHotPlugSlots[i].client;
++				if (sec->fHotPlugClients[i] != NULL) {
++					sec->fHotPlugClients[i]->retain();
++					hps[hpCount++] = sec->fHotPlugClients[i];
+ 				}
+ 			}
+ 			IOLockUnlock(sec->fLock);

@@ -8,6 +8,7 @@ sys.path.insert(0,str(ROOT/'kits/NativePrelink'))
 import pong_paths
 from zizhan_boot_guards import (
  MAX_PRELINK_CMDLINE_UTF8_BYTES,
+ dedupe_boot_args,
  validate_boot_args_bounds,
  validate_output_dir,
  validate_unattended_args,
@@ -97,12 +98,9 @@ def main():
  if report['settings'].get('XNU_PONG_BACKLIGHT')=='1':opts+=['pong_backlight=1']
  # PE_parse_boot_argn can select the first duplicate. Apply command-line
  # overrides before packaging so there is exactly one value per named key.
- for value in a.kernel_arg:
-  for item in value.split():
-   key=item.split('=',1)[0]
-   opts=[old for old in opts if old.split('=',1)[0]!=key]
-   opts.append(item)
- preview_boot_args=f'-v keepsyms=1 cpus={a.cpus}'+''.join(' '+v for v in opts if v!='-v')
+ opts=dedupe_boot_args([f'keepsyms=1',f'cpus={a.cpus}',*opts,*a.kernel_arg])
+ preview_tokens=[v for v in opts if v!='-v']
+ preview_boot_args='-v '+(' '.join(preview_tokens))
  allow_long=os.environ.get('ALLOW_LONG_CMDLINE')=='1'
  try:
   validate_boot_args_bounds(

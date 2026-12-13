@@ -10,6 +10,7 @@ import argparse
 import concurrent.futures
 from datetime import datetime
 import hashlib
+import http.client
 import importlib.util
 import ipaddress
 import json
@@ -140,6 +141,10 @@ def discover_host(src: Path, port: int = 8089, require_live: bool = False) -> st
         cf = src / rel
         if cf.is_file():
             cached = cf.read_text(errors="ignore").strip()
+            if ":" in cached and not cached.startswith("["):
+                h_part, p_part = cached.rsplit(":", 1)
+                if p_part.isdigit():
+                    cached = h_part.strip()
             if cached and not cached.startswith(("127.", "localhost", "::1", "198.18.", "198.19.")):
                 if cached not in fast_cands:
                     fast_cands.append(cached)
@@ -261,7 +266,7 @@ class ZizhanClient:
                 ):
                     try:
                         self.save_host_file.parent.mkdir(parents=True, exist_ok=True)
-                        self.save_host_file.write_text(f"{self.host}:{self.port}\n")
+                        self.save_host_file.write_text(f"{self.host}\n", encoding="utf-8")
                     except OSError:
                         pass
                 return resp.status, hdrs, raw
@@ -271,7 +276,7 @@ class ZizhanClient:
             raise SystemExit(f"HTTP {exc.code} {exc.reason} on {method} {path}: {msg}") from None
         except urllib.error.URLError as exc:
             raise SystemExit(f"Connection to {self.base}{path} failed: {exc.reason}") from None
-        except (TimeoutError, OSError) as exc:
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
             raise SystemExit(f"Request to {self.base}{path} failed: {exc}") from None
 
     def json_req(
@@ -521,7 +526,7 @@ def _installer_http(
             return int(resp.status), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         return int(exc.code), exc.read().decode("utf-8", errors="replace")
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         return 0, str(exc)
 
 
@@ -552,9 +557,33 @@ def aggregate_wave_summaries(root_dir: Path) -> dict[str, object]:
             rel = sp.parent.name
             try:
                 doc = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
-            except ValueError:
+            except (ValueError, OSError):
+                waves.append({
+                    "wave": rel,
+                    "verdict": "CORRUPT",
+                    "steps": 0,
+                    "klog_bytes": 0,
+                    "redlines": 0,
+                    "crashes": 0,
+                    "gfxprobe_all_ok": None,
+                    "fullsmoke": "-",
+                    "non_fatal_boot_dhcp_only": False,
+                    "mps_assert_abort_count": 0,
+                })
                 continue
             if not isinstance(doc, dict):
+                waves.append({
+                    "wave": rel,
+                    "verdict": "CORRUPT",
+                    "steps": 0,
+                    "klog_bytes": 0,
+                    "redlines": 0,
+                    "crashes": 0,
+                    "gfxprobe_all_ok": None,
+                    "fullsmoke": "-",
+                    "non_fatal_boot_dhcp_only": False,
+                    "mps_assert_abort_count": 0,
+                })
                 continue
             verdict = str(doc.get("triage_verdict") or doc.get("verdict") or "UNKNOWN")
             tp = sp.parent / "triage.json"
@@ -584,8 +613,10 @@ def aggregate_wave_summaries(root_dir: Path) -> dict[str, object]:
                             fs = pr.get("fullsmoke_summary")
                             if isinstance(fs, dict) and fs.get("total"):
                                 fullsmoke_str = f"{fs.get('passed', 0)}/{fs.get('total', 0)}"
-                except ValueError:
-                    pass
+                    else:
+                        verdict = "CORRUPT"
+                except (ValueError, OSError):
+                    verdict = "CORRUPT"
             elif tp.is_file():
                 try:
                     tdoc = json.loads(tp.read_text(encoding="utf-8", errors="replace"))
@@ -595,8 +626,10 @@ def aggregate_wave_summaries(root_dir: Path) -> dict[str, object]:
                         if isinstance(rl, dict):
                             redlines = int(rl.get("total_redline_hits") or 0)
                         crashes = int(tdoc.get("crash_count") or 0)
-                except ValueError:
-                    pass
+                    else:
+                        verdict = "CORRUPT"
+                except (ValueError, OSError):
+                    verdict = "CORRUPT"
             elif dp.is_file():
                 try:
                     ddoc = json.loads(dp.read_text(encoding="utf-8", errors="replace"))
@@ -605,8 +638,10 @@ def aggregate_wave_summaries(root_dir: Path) -> dict[str, object]:
                         rl = ddoc.get("redlines")
                         if isinstance(rl, dict):
                             redlines = int(rl.get("total_redline_hits") or 0)
-                except ValueError:
-                    pass
+                    else:
+                        verdict = "CORRUPT"
+                except (ValueError, OSError):
+                    verdict = "CORRUPT"
             steps = doc.get("steps")
             step_count = len(steps) if isinstance(steps, dict) else 0
             waves.append(
@@ -1005,7 +1040,7 @@ def cmd_report_waves(args: argparse.Namespace) -> int:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
     else:
         print(md)
-    return 0 if rep.get("overall_verdict") in ("PASS", "EMPTY") else 1
+    return 0 if rep.get("overall_verdict") == "PASS" else 1
 
 
 def cmd_triage(args: argparse.Namespace) -> int:
@@ -1039,7 +1074,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
         print(f"Crashes:       {rep.get('crash_count')}")
         for c in rep.get("crashes", []):
             print(f"  - [{c.get('category')}] {c.get('process')} ({c.get('signal')}): {c.get('top_frame') or c.get('summary') or '?'}")
-    return 0 if rep.get("verdict") != "FAIL" else 1
+    return 0 if rep.get("verdict") == "PASS" else 1
 
 
 _FIRST_PARTY_ALWAYS_REFRESH_PREFIXES = (
@@ -1195,7 +1230,7 @@ def cmd_health(cli: ZizhanClient, args: argparse.Namespace) -> int:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
     else:
         print(format_health_human(rep))
-    return 0
+    return 0 if rep.get("verdict") == "PASS" else 1
 
 
 def cmd_status(cli: ZizhanClient, args: argparse.Namespace) -> int:
@@ -1220,6 +1255,9 @@ def cmd_log(cli: ZizhanClient, args: argparse.Namespace) -> int:
         start_keepalive_daemon(cli, stop_ev)
     else:
         cli.maybe_keepalive(not args.no_keepalive)
+    snapshot_end: int | None = None
+    max_oneshot_iters = 512
+    iters = 0
     try:
         while True:
             _, hdrs, raw = cli.request("GET", "/api/klog", {"since": since, "zone": zone, "max": 65536})
@@ -1230,11 +1268,17 @@ def cmd_log(cli: ZizhanClient, args: argparse.Namespace) -> int:
                 sys.stdout.buffer.flush()
             next_seq = int(hdrs.get("x-zizhan-next-seq", str(since)))
             total_seq = int(hdrs.get("x-zizhan-total-seq", str(next_seq)))
+            progressed = next_seq > since
             since = next_seq
-            if since < total_seq:
-                continue
             if not args.follow:
-                break
+                if snapshot_end is None:
+                    snapshot_end = total_seq
+                iters += 1
+                if not progressed or since >= snapshot_end or iters >= max_oneshot_iters:
+                    break
+                continue
+            if progressed and since < total_seq:
+                continue
             time.sleep(args.poll)
     except KeyboardInterrupt:
         pass
@@ -1329,22 +1373,24 @@ def cmd_reload_ui(cli: ZizhanClient, args: argparse.Namespace, src: Path) -> int
         dylib_path = cand
 
     payload = dylib_path.read_bytes()
+    rb0 = 0
+    if not args.no_wait:
+        st0 = cli.json_req("GET", "/api/status")
+        rb0 = int(st0.get("hot_ui_rollbacks", 0))
     res = cli.json_req("POST", "/api/reload-ui", body=payload, content_type="application/octet-stream")
     print(f"Staged {dylib_path} ({res.get('bytes')} B, sha256={res.get('sha256')}) -> state={res.get('state')}")
     if args.no_wait:
         return 0
 
-    st0 = cli.json_req("GET", "/api/status")
-    rb0 = int(st0.get("hot_ui_rollbacks", 0))
     deadline = time.monotonic() + 14.0
     while time.monotonic() < deadline:
         time.sleep(0.6)
         st = cli.json_req("GET", "/api/status")
         cur_state = int(st.get("hot_ui_state", 0))
         cur_rb = int(st.get("hot_ui_rollbacks", 0))
-        if cur_rb > rb0:
+        if cur_rb > rb0 or cur_state == 0:
             raise SystemExit(
-                f"HOT-UI ROLLED BACK AUTOMATICALLY (rollbacks={cur_rb}) — stock /pong/libpong-ui18.dylib restored!"
+                f"HOT-UI ROLLED BACK AUTOMATICALLY (state={cur_state}, rollbacks={cur_rb}) — stock /pong/libpong-ui18.dylib restored!"
             )
         if cur_state == 1:
             print(f"HOT-UI CONFIRMED HEALTHY (sb_execs={st.get('hot_ui_sb_execs')}, rollbacks={cur_rb})")

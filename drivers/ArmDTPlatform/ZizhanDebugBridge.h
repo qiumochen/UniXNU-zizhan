@@ -327,8 +327,9 @@ static int injectKey(const ZizhanDbgCtlReq &req) {
       pong_touch_post(4u, 0u, 0u, 0u);
     }
     IOSleep(hold_ms);
-    const bool consumed_up = (zizhan_power_button_hook != nullptr) && (zizhan_power_button_hook(0) != 0);
-    if (!consumed_down && !consumed_up) {
+    if (consumed_down) {
+      (void)zizhan_power_button_hook(0);
+    } else {
       pong_touch_post(5u, 0u, 0u, 0u);
     }
   } else if (req.target == ZIZHAN_DBG_KEY_VOL_UP || req.target == ZIZHAN_DBG_KEY_VOL_DOWN) {

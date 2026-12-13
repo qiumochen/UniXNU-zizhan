@@ -154,13 +154,15 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
       }
     }
   } else if (runtime.cover_muted) {
-    runtime.cover_muted = 0;
     pong_gpu_dcvs_wake();
     if (runtime.state.state == ZizhanDisplayStateOn) {
       const int dsi = zizhan_dsi_power_sequence(ZizhanDisplayOnCommands, ZizhanDisplayOnWaits, 2, 1);
       const int bl = (dsi == 0) ? pong_backlight_set(runtime.cover_saved_bl, 1000) : -1;
-      if (pong_touch_set_paused) {
-        pong_touch_set_paused(0);
+      if (dsi == 0) {
+        runtime.cover_muted = 0;
+        if (pong_touch_set_paused) {
+          pong_touch_set_paused(0);
+        }
       }
       IOSleep(60);
       unsigned te_samples = 0;
@@ -169,6 +171,7 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
       IOLog("ZIZHAN_DISPLAY_POWER: cover-mute %s target=on restored=%u dsi=%d bl=%d gpio86_edges=%u state=%u\n",
             rc == 0 ? "PASS" : "FAIL", (unsigned)runtime.cover_saved_bl, dsi, bl, te, (unsigned)runtime.state.state);
     } else {
+      runtime.cover_muted = 0;
       runtime.saved_level = runtime.cover_saved_bl;
       runtime.have_saved = 1;
       IOLog("ZIZHAN_DISPLAY_POWER: cover-mute PASS target=on deferred-to-wake saved=%u\n",

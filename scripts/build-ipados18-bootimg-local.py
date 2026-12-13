@@ -16,7 +16,7 @@ import sys
 import zlib
 
 from pong_adt_contract import audit_adt, require_cpu_clusters
-from zizhan_boot_guards import validate_boot_args_bounds, validate_output_dir
+from zizhan_boot_guards import dedupe_boot_args, validate_boot_args_bounds, validate_output_dir
 from zizhan_memory_profile import normalize_memory_profile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -135,13 +135,12 @@ def main():
         shutil.copyfile(data_ramdisk, payload / 'Payloads/scratch-data.img')
     # Describe the real development boot payload. This unsigned manifest binds
     # the supplied inputs; it is not an Apple IM4M or a personalization ticket.
-    values = [v for value in args.kernel_arg for v in value.split() if v != '-v']
-    boot_args = ('-v ' if args.verbose_console else '') + f'keepsyms=1 cpus={args.cpus}'
-    boot_args += ''.join(' ' + value for value in values)
-    if len(boot_args.encode('utf-8')) >= 1024:
-        parser.error('DarwinBoot24 requires fewer than 1024 UTF-8 command-line bytes; no boot image emitted')
+    values = [v for v in dedupe_boot_args(['keepsyms=1', f'cpus={args.cpus}', *args.kernel_arg]) if v != '-v']
+    boot_args = ('-v ' if args.verbose_console else '') + ' '.join(values)
+    allow_long = os.environ.get('ALLOW_LONG_CMDLINE') == '1'
+    max_cmdline = 4096 if allow_long else 1023
     try:
-        validate_boot_args_bounds(boot_args, args.chosen_blob)
+        validate_boot_args_bounds(boot_args, args.chosen_blob, max_cmdline=max_cmdline)
     except ValueError as exc:
         parser.error(str(exc))
     manifest_dict = {

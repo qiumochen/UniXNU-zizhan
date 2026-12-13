@@ -19,6 +19,7 @@ PATCH_0052 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0052-zi
 PATCH_0055 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0055-zizhan-3p-container-ipc-guard-policy.patch"
 PATCH_0059 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0059-zizhan-outer-native-modes.patch"
 PATCH_0060 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0060-zizhan-outer-native-o2.patch"
+PATCH_0061 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0061-zizhan-input-iomfb-races.patch"
 
 
 class XnuPatchFormatTests(unittest.TestCase):
@@ -437,6 +438,200 @@ int main(void) {
                                capture_output=True, timeout=10)
             for rel, content in originals.items():
                 self.assertEqual((Path(td) / rel).read_text(), content)
+
+    def test_phase60_input_iomfb_races_patch_roundtrip_and_models(self):
+        text = PATCH_0061.read_text()
+        for sym in (
+            "fPresenterSwap[SWAP_SIZE]",
+            "fHotPlugClients[kFBMaxHotPlugSlots]",
+            "MiniIOSurfaceCopy(fDefaultSurface->sid)",
+            "MiniIOSurfaceDrop(s);",
+            "bool latchAsync=false;",
+            "swapPresentedLocked(swapID);",
+            "memset(contact, 0, sizeof(contact));",
+            "vol_state_lock",
+        ):
+            self.assertIn(sym, text, f"missing expected Phase 60 fix {sym} in 0061")
+
+        files = {}
+        cur = None
+        for line in text.splitlines():
+            if line.startswith("--- a/"):
+                cur = line[6:]
+                files[cur] = []
+            elif line.startswith("+++ b/"):
+                continue
+            elif line.startswith("@@ ") and cur:
+                start = int(re.match(r"@@ -(\d+)", line)[1])
+                while len(files[cur]) < start - 1:
+                    files[cur].append(f"/* unused context {len(files[cur])} */")
+            elif cur and line.startswith((" ", "-")):
+                files[cur].append(line[1:])
+        originals = {rel: "\n".join(src) + "\n" for rel, src in files.items()}
+        with tempfile.TemporaryDirectory(prefix="zizhan-p60-patch-") as td:
+            for rel, content in originals.items():
+                p = Path(td) / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
+            for flags in (["--check", "--whitespace=error"], [], ["--reverse", "--check"], ["--reverse"]):
+                subprocess.run(["git", "apply", *flags, str(PATCH_0061)], cwd=td, check=True,
+                               capture_output=True, timeout=10)
+            for rel, content in originals.items():
+                self.assertEqual((Path(td) / rel).read_text(), content)
+
+            # ASan/UBSan behavioral model verifying FTS pause/resume, power-key consumed_down pairing,
+            # defaultSurface refcount under concurrent O-3 drop, and volume spinlock serialization.
+            c_src = Path(td) / "p60_model.c"
+            c_exe = Path(td) / "p60_model"
+            c_src.write_text(r"""
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* 1. FTS pause/resume contact state machine (P1-4) */
+typedef struct { bool down; uint32_t x, y; } Contact;
+static Contact g_contact[10];
+static uint32_t g_paused = 0, g_suppressed = 0;
+static uint32_t g_posted_types[16];
+static unsigned g_posted_n = 0;
+
+static void fts_model_event(uint8_t ev, uint32_t id, uint32_t x, uint32_t y) {
+    if (ev == 0x33u) {
+        if (g_contact[id].down) {
+            g_contact[id].down = false;
+            if (!g_paused) { g_posted_types[g_posted_n++] = 3u; }
+        }
+        return;
+    }
+    if (g_paused) {
+        g_suppressed++;
+        return;
+    }
+    if (!g_contact[id].down) {
+        g_posted_types[g_posted_n++] = 1u;
+    } else if (ev == 0x13u) {
+        g_posted_types[g_posted_n++] = 3u;
+        g_posted_types[g_posted_n++] = 1u;
+    } else if (g_contact[id].x != x || g_contact[id].y != y) {
+        g_posted_types[g_posted_n++] = 2u;
+    }
+    g_contact[id].down = true;
+    g_contact[id].x = x;
+    g_contact[id].y = y;
+}
+
+/* 2. Power-key inject vs concurrent fold physical press (P1-6) */
+static int g_swallowed_down = 0;
+static int g_cover_clicks = 0;
+static int g_lid_closed = 0;
+static int mock_power_hook(int down) {
+    if (down) {
+        if (g_lid_closed) { g_swallowed_down = 1; return 1; }
+        return 0;
+    }
+    if (__atomic_exchange_n(&g_swallowed_down, 0, __ATOMIC_ACQ_REL) != 0) {
+        g_cover_clicks++;
+        return 1;
+    }
+    return 0;
+}
+
+/* 3. defaultSurface refcount under concurrent O-3 drop (P0-3) */
+typedef struct { int refs; uint32_t magic; } MockSurf;
+static void surf_drop(MockSurf *s) {
+    if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        s->magic = 0xdeadbeefu;
+        free(s);
+    }
+}
+
+/* 4. Volume spinlock concurrent test (P1-5) */
+static struct { uint32_t held_ms; uint8_t down; } g_vol[2];
+static volatile uint32_t g_vol_lock = 0;
+static uint32_t g_vol_fires = 0;
+static unsigned vol_sample(uint32_t code, int down, uint32_t dt_ms) {
+    unsigned idx = (code == 1u) ? 0u : 1u;
+    unsigned fire = 0u;
+    while (__atomic_exchange_n(&g_vol_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
+    if (!down) {
+        g_vol[idx].down = 0; g_vol[idx].held_ms = 0;
+    } else if (!g_vol[idx].down) {
+        g_vol[idx].down = 1; g_vol[idx].held_ms = 0; fire = 1u;
+    } else {
+        uint32_t prev = g_vol[idx].held_ms;
+        uint32_t next = (dt_ms > 0xffffu - prev) ? 0xffffu : (prev + dt_ms);
+        g_vol[idx].held_ms = next;
+        if (next >= 400u && (prev < 400u || (next - 400u) / 112u > (prev - 400u) / 112u)) {
+            fire = 1u;
+        }
+    }
+    __atomic_store_n(&g_vol_lock, 0u, __ATOMIC_RELEASE);
+    if (fire) { __atomic_fetch_add(&g_vol_fires, 1u, __ATOMIC_RELAXED); }
+    return fire;
+}
+static void *vol_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 200; ++i) {
+        (void)vol_sample(1u, 1, 16u);
+        (void)vol_sample(1u, 0, 0u);
+    }
+    return NULL;
+}
+
+int main(void) {
+    /* Verify P1-4: paused ENTER never sets contact.down, resume clears, next ENTER emits DOWN */
+    g_paused = 1;
+    fts_model_event(0x13u, 0, 100, 200);
+    assert(g_suppressed == 1 && !g_contact[0].down && g_posted_n == 0);
+    memset(g_contact, 0, sizeof(g_contact));
+    g_paused = 0;
+    fts_model_event(0x13u, 0, 100, 200);
+    assert(g_posted_n == 1 && g_posted_types[0] == 1u && g_contact[0].down);
+    /* Second ENTER while already down emits UP then DOWN cleanly */
+    fts_model_event(0x13u, 0, 300, 400);
+    assert(g_posted_n == 3 && g_posted_types[1] == 3u && g_posted_types[2] == 1u);
+
+    /* Verify P1-6: unfolded injectKey DOWN -> mid-sleep fold + physical press -> injectKey UP still posts HID UP */
+    int hid_downs = 0, hid_ups = 0;
+    g_lid_closed = 0;
+    bool consumed_down = (mock_power_hook(1) != 0);
+    assert(!consumed_down);
+    hid_downs++;
+    g_lid_closed = 1;
+    assert(mock_power_hook(1) == 1); /* physical press swallowed while folded */
+    if (consumed_down) {
+        (void)mock_power_hook(0);
+    } else {
+        hid_ups++;
+    }
+    assert(hid_downs == 1 && hid_ups == 1 && g_swallowed_down == 1);
+    assert(mock_power_hook(0) == 1 && g_cover_clicks == 1);
+
+    /* Verify P0-3: retained defaultSurface survives O-3 drop until MakeSendRight finishes */
+    MockSurf *def = (MockSurf *)calloc(1u, sizeof(*def));
+    def->refs = 1; def->magic = 0x12345678u;
+    __atomic_fetch_add(&def->refs, 1, __ATOMIC_ACQ_REL); /* MiniIOSurfaceCopy inside defaultSurface() */
+    MockSurf *held = def;
+    surf_drop(def); /* concurrent O-3 MiniIOSurfaceDrop(oldDef) */
+    assert(held->refs == 1 && held->magic == 0x12345678u);
+    surf_drop(held); /* caller MiniIOSurfaceDrop(s) after MakeSendRight */
+
+    /* Verify P1-5: concurrent vol_sample threads run cleanly under ASan/UBSan */
+    pthread_t t1, t2;
+    assert(pthread_create(&t1, NULL, vol_worker, NULL) == 0);
+    assert(pthread_create(&t2, NULL, vol_worker, NULL) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    assert(g_vol_fires > 0u);
+    return 0;
+}
+""")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            str(c_src), "-lpthread", "-o", str(c_exe)], check=True, timeout=20)
+            subprocess.run([str(c_exe)], check=True, timeout=10)
 
 
 if __name__ == "__main__":

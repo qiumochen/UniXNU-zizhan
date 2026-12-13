@@ -148,7 +148,10 @@ static int mock_ctl(const ZizhanDbgCtlReq *req, ZizhanDbgStatusResp *st) {
         g_mock_last_touch[2] = req->y0;
         g_mock_last_touch[3] = req->x1;
         g_mock_last_touch[4] = req->y1;
-        mock_ring_append("MOCK_TOUCH_OK\n");
+        char tline[96];
+        snprintf(tline, sizeof(tline), "MOCK_TOUCH_OK p=%u x0=%d y0=%d x1=%d y1=%d\n",
+                 req->target, req->x0, req->y0, req->x1, req->y1);
+        mock_ring_append(tline);
     } else if (req->op == ZIZHAN_DBG_OP_KEY) {
         char line[64];
         snprintf(line, sizeof(line), "MOCK_KEY_%u\n", req->target);
@@ -217,6 +220,14 @@ static int mock_ctl(const ZizhanDbgCtlReq *req, ZizhanDbgStatusResp *st) {
 static int mock_sysctl_get(const char *name, char *val_out, size_t val_cap) {
     if (strcmp(name, "kern.zizhan_cam_ctrl") == 0) {
         snprintf(val_out, val_cap, "%d", g_mock_sysctl_cam);
+        return 0;
+    }
+    if (strcmp(name, "kern.zizhan_bootargs") == 0) {
+        if (val_cap < 1501u) {
+            return ENOMEM;
+        }
+        memset(val_out, 'B', 1500u);
+        val_out[1500u] = '\0';
         return 0;
     }
     return ENOENT;

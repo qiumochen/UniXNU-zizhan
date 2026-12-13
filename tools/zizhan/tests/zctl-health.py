@@ -122,11 +122,13 @@ class TestZctlHealth(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
-                    check=True,
+                    check=False,
                     timeout=20,
                 )
                 rep = json.loads(proc.stdout)
                 self.assertEqual(rep["schema"], "zizhan-health-v1")
+                self.assertEqual(rep["verdict"], "FAIL")
+                self.assertEqual(proc.returncode, 1, "health with crash/FAIL verdict must return non-zero")
                 self.assertEqual(rep["status"]["zc_flipped_tag"], 420)
                 self.assertEqual(rep["klog_bytes"], len(_MockDebugdHandler.klog_payload))
                 self.assertTrue((save_dir / "status.json").is_file())
@@ -135,6 +137,36 @@ class TestZctlHealth(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+        class _CleanDebugdHandler(_MockDebugdHandler):
+            klog_payload = b"[    1.000] PongWifi: runtime ip=198.51.100.2\n"
+
+        srv_ok = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CleanDebugdHandler)
+        port_ok = srv_ok.server_address[1]
+        threading.Thread(target=srv_ok.serve_forever, daemon=True).start()
+        try:
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(ZCTL_PATH),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port_ok),
+                    "--no-keepalive",
+                    "health",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            self.assertEqual(json.loads(proc_ok.stdout)["verdict"], "PASS")
+        finally:
+            srv_ok.shutdown()
+            srv_ok.server_close()
 
     def test_format_health_human(self) -> None:
         zctl = _load_zctl()
@@ -1031,6 +1063,195 @@ class TestZctlHealth(unittest.TestCase):
             audit = rep["defaulton_profile_audit"]
             self.assertEqual(audit["default_on_count"], audit["default_on_total"])
             self.assertTrue(audit["default_off_all_clean"])
+
+    def test_phase60_zctl_resilience_cache_log_reload_report_and_http_disconnect(self) -> None:
+        import socket
+
+        zctl = _load_zctl()
+
+        # 1. discover_host strips legacy ':8089' suffix from .zizhan-dbg-host
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            (src / "work").mkdir(parents=True)
+            (src / "work/.zizhan-dbg-host").write_text("192.0.2.55:8089\n", encoding="utf-8")
+            seen_hosts: list[str] = []
+            orig_probe = zctl._probe_debugd_live
+            orig_arp = zctl._discover_arp_oui_rfc1918
+            try:
+                def fake_probe(h: str, **_kw) -> bool:
+                    seen_hosts.append(h)
+                    return h == "192.0.2.55"
+                zctl._probe_debugd_live = fake_probe
+                zctl._discover_arp_oui_rfc1918 = lambda: []
+                got = zctl.discover_host(src, require_live=True)
+                self.assertEqual(got, "192.0.2.55")
+                self.assertEqual(seen_hosts, ["192.0.2.55"])
+            finally:
+                zctl._probe_debugd_live = orig_probe
+                zctl._discover_arp_oui_rfc1918 = orig_arp
+
+            # 2. report-waves returns rc=1 on EMPTY dir and flags corrupt summary.json as CORRUPT
+            empty_dir = src / "empty"
+            empty_dir.mkdir()
+            cp_empty = subprocess.run(
+                [sys.executable, str(ZCTL_PATH), "report-waves", str(empty_dir), "--json"],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertEqual(cp_empty.returncode, 1)
+            self.assertEqual(json.loads(cp_empty.stdout)["overall_verdict"], "EMPTY")
+
+            w_ok = src / "waves/w-ok"
+            w_bad = src / "waves/w-bad"
+            w_ok.mkdir(parents=True)
+            w_bad.mkdir(parents=True)
+            (w_ok / "summary.json").write_text(json.dumps({"triage_verdict": "PASS"}), encoding="utf-8")
+            (w_bad / "summary.json").write_text("{corrupt", encoding="utf-8")
+            cp_corrupt = subprocess.run(
+                [sys.executable, str(ZCTL_PATH), "report-waves", str(src / "waves"), "--json"],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertEqual(cp_corrupt.returncode, 1)
+            rep_c = json.loads(cp_corrupt.stdout)
+            self.assertEqual(rep_c["overall_verdict"], "MIXED")
+            self.assertTrue(any(w["verdict"] == "CORRUPT" for w in rep_c["waves"]), rep_c)
+
+        # 3. cmd_log terminates cleanly on stalled next_seq == since < total_seq (no tight spin)
+        stalled_calls = {"n": 0}
+
+        class _StalledLogHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/status"):
+                    raw = json.dumps({"klog_total_bytes": 100, "pmsg_bytes": 0}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path.startswith("/api/klog"):
+                    stalled_calls["n"] += 1
+                    self.send_response(200)
+                    self.send_header("X-Zizhan-Next-Seq", "0")
+                    self.send_header("X-Zizhan-Total-Seq", "100")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv_log = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StalledLogHandler)
+        threading.Thread(target=srv_log.serve_forever, daemon=True).start()
+        try:
+            cp_log = subprocess.run(
+                [sys.executable, str(ZCTL_PATH), "--host", "127.0.0.1", "--port", str(srv_log.server_address[1]),
+                 "--no-keepalive", "log", "--since", "0"],
+                capture_output=True, text=True, check=False, timeout=10,
+            )
+            self.assertEqual(cp_log.returncode, 0)
+            self.assertEqual(stalled_calls["n"], 1)
+        finally:
+            srv_log.shutdown()
+            srv_log.server_close()
+
+        # 4. cmd_reload_ui reads rb0 BEFORE POST /api/reload-ui and immediately detects instant crash rollback
+        rl_state = {"rollbacks": 0, "state": 0}
+
+        class _InstantRollbackHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/status"):
+                    raw = json.dumps({"hot_ui_state": rl_state["state"], "hot_ui_rollbacks": rl_state["rollbacks"]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen:
+                    _ = self.rfile.read(clen)
+                if self.path.startswith("/api/reload-ui"):
+                    # Simulate immediate dyld crash + auto-rollback BEFORE /api/reload-ui even returns
+                    rl_state["rollbacks"] += 1
+                    rl_state["state"] = 0
+                    raw = json.dumps({"ok": True, "bytes": clen, "sha256": "0" * 64, "state": "trial"}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv_rl = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InstantRollbackHandler)
+        threading.Thread(target=srv_rl.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                fake_dylib = Path(td) / "fake.dylib"
+                fake_dylib.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 128)
+                cp_rl = subprocess.run(
+                    [sys.executable, str(ZCTL_PATH), "--host", "127.0.0.1", "--port", str(srv_rl.server_address[1]),
+                     "--no-keepalive", "reload-ui", str(fake_dylib)],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+                self.assertNotEqual(cp_rl.returncode, 0)
+                self.assertIn("HOT-UI ROLLED BACK AUTOMATICALLY", cp_rl.stderr)
+        finally:
+            srv_rl.shutdown()
+            srv_rl.server_close()
+
+        # 5. RemoteDisconnected (http.client.HTTPException) caught cleanly by _installer_http & ZizhanClient
+        lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(4)
+        drop_port = lsock.getsockname()[1]
+
+        def _dropper() -> None:
+            for _ in range(2):
+                try:
+                    c, _ = lsock.accept()
+                    c.close()
+                except OSError:
+                    break
+
+        t_drop = threading.Thread(target=_dropper, daemon=True)
+        t_drop.start()
+        try:
+            code, err = zctl._installer_http("127.0.0.1", drop_port, "GET", "/status", timeout=3.0)
+            self.assertEqual(code, 0)
+            self.assertTrue(len(err) > 0)
+            cli = zctl.ZizhanClient("127.0.0.1", drop_port, "", timeout=3.0)
+            with self.assertRaises(SystemExit):
+                cli.request("GET", "/api/status")
+        finally:
+            lsock.close()
+            t_drop.join(timeout=2)
+
+        # 6. app-preflight.py remote() properly quotes piped command for strict POSIX su -c
+        ap_spec = importlib.util.spec_from_file_location("app_preflight_p60", REPO / "tools/zizhan/mac/app-preflight.py")
+        assert ap_spec and ap_spec.loader
+        sys.path.insert(0, str(REPO / "tools/zizhan/mac"))
+        ap_mod = importlib.util.module_from_spec(ap_spec)
+        ap_spec.loader.exec_module(ap_mod)
+        captured_cmd: list[list[str]] = []
+        orig_co = ap_mod.subprocess.check_output
+        try:
+            def fake_co(cmd, **kw):
+                captured_cmd.append(list(cmd))
+                return b"ok\n"
+            ap_mod.subprocess.check_output = fake_co
+            ap_mod.remote("dd if=/dev/x bs=4096 | sha256sum")
+            self.assertEqual(len(captured_cmd), 1)
+            self.assertEqual(captured_cmd[0][-1], "su -c 'dd if=/dev/x bs=4096 | sha256sum'")
+        finally:
+            ap_mod.subprocess.check_output = orig_co
 
 
 if __name__ == "__main__":

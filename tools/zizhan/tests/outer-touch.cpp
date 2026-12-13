@@ -348,6 +348,41 @@ static void test_du285_10finger_240hz_and_out_of_order_release() {
   assert(t.down_mask == 0u && t.desktop_mask == 0u);
 }
 
+static void test_phase60_leave_type_change_and_blank_release() {
+  /* Phase 60 P1-2: PointerLeave with changed contact type (e.g. palm=5 or 0) MUST still release active finger */
+  Tracker t{};
+  configure_sysinfo(t, 10800, 25200);
+  uint8_t enter0[8] = {0x13, 0x01, 0, 0, 0, 0, 0x30, 0x00};
+  const uint32_t rx = 5400u, ry = 12000u;
+  enter0[2] = uint8_t(rx); enter0[3] = uint8_t(rx >> 8);
+  enter0[4] = uint8_t(ry); enter0[5] = uint8_t(ry >> 8);
+  StepResult s = step(t, enter0, MapMode::DesktopFull1to1, 1000);
+  assert(s.count == 1 && s.ops[0].type == 1u && t.down_mask == 1u && t.desktop_mask == 1u);
+
+  /* Finger 0 leaves as palm (touch_type=5) -> must emit PONG_TOUCH_UP and clear masks */
+  const uint8_t palm_leave0[8] = {0x33, 0x05, 0, 0, 0, 0, 0, 0};
+  s = step(t, palm_leave0, MapMode::DesktopFull1to1, 1040);
+  assert(s.count == 1 && s.ops[0].type == 3u && s.ops[0].finger == 0u);
+  assert(t.down_mask == 0u && t.desktop_mask == 0u);
+
+  /* Inactive finger 3 receiving palm leave (0x35) remains a no-op */
+  const uint8_t idle_palm_leave3[8] = {0x33, 0x35, 0, 0, 0, 0, 0, 0};
+  s = step(t, idle_palm_leave3, MapMode::DesktopFull1to1, 1060);
+  assert(s.count == 0 && t.down_mask == 0u && t.desktop_mask == 0u);
+
+  /* Phase 60 P1-1: Blank/sleep release_all clears multi-finger active masks and emits UP for every finger */
+  for (uint8_t fid = 0; fid < 2; ++fid) {
+    uint8_t dn[8] = {0x13, uint8_t((fid << 4) | 0x01u), uint8_t(rx), uint8_t(rx >> 8), uint8_t(ry), uint8_t(ry >> 8), 0x30, 0};
+    s = step(t, dn, MapMode::DesktopFull1to1, 2000 + fid * 10);
+    assert(s.count == 1 && s.ops[0].type == 1u);
+  }
+  assert(t.down_mask == 0x3u && t.desktop_mask == 0x3u);
+  StepResult rel{};
+  release_all(t, rel);
+  assert(rel.count == 2 && rel.ops[0].type == 3u && rel.ops[1].type == 3u);
+  assert(t.down_mask == 0u && t.desktop_mask == 0u);
+}
+
 int main() {
   test_decode_super_and_standard();
   test_viewport_and_edge_swipes();
@@ -357,6 +392,7 @@ int main() {
   test_swipe_up_wake_and_chin_home();
   test_full_height_1to1_mode_and_zoom_toggle();
   test_du285_10finger_240hz_and_out_of_order_release();
+  test_phase60_leave_type_change_and_blank_release();
   printf("outer-touch: PASS\n");
   return 0;
 }

@@ -198,6 +198,7 @@ def main() -> None:
             assert verify_png_bytes(shot_outer.read_bytes()) == (32, 48)
 
             run_zctl("tap", "200", "300")
+            run_zctl("tap", "32768", "60000", "--panel", "norm")
             run_zctl("swipe", "540", "2100", "540", "1500", "--panel", "outer")
             run_zctl("key", "home")
             run_zctl("open", "bundle:com.zizhan.installer")
@@ -206,8 +207,13 @@ def main() -> None:
             klog_txt = run_zctl("log")
             assert "BOOT_CONSOLE_LINE_1" in klog_txt
             assert "MOCK_TOUCH_OK" in klog_txt
+            assert "MOCK_TOUCH_OK p=3 x0=32768 y0=60000 x1=32768 y1=60000" in klog_txt, klog_txt
             assert "MOCK_OPEN:bundle:com.zizhan.installer" in klog_txt
             assert "ZIZHAN_SAMPLE proc=SpringBoard" in klog_txt
+
+            # Phase 60: /api/sysctl supports 1500B+ kern.zizhan_bootargs without ENOMEM or 512B truncation
+            long_ba = run_zctl("sysctl", "kern.zizhan_bootargs")
+            assert "B" * 1500 in long_ba, f"expected 1500B kern.zizhan_bootargs, got len={len(long_ba)}"
 
             pmsg_txt = run_zctl("log", "--pmsg")
             assert "PONG DIAGNOSTIC v92" in pmsg_txt

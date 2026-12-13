@@ -65,6 +65,7 @@ static volatile int g_zdbg_stop_flag;
 static volatile uint32_t g_zdbg_active_clients;
 static volatile uint64_t g_zdbg_trial_gen;
 static pthread_mutex_t g_zdbg_reload_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_zdbg_open_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static inline void zdbg_sleep_ms(uint32_t ms) {
     struct timespec ts;
@@ -463,10 +464,13 @@ static int zdbg_backend_open_cmd(const char *cmd) {
     }
     return 0;
 #else
+    pthread_mutex_lock(&g_zdbg_open_mtx);
     (void)mkdir(ZIZHAN_DBG_CMD_DIR, 0755);
     int dfd = open(ZIZHAN_DBG_CMD_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0) {
-        return errno ? errno : EIO;
+        int e = errno ? errno : EIO;
+        pthread_mutex_unlock(&g_zdbg_open_mtx);
+        return e;
     }
     const char *tmp_name = "debug-open-cmd.tmp";
     (void)unlinkat(dfd, tmp_name, 0);
@@ -474,6 +478,7 @@ static int zdbg_backend_open_cmd(const char *cmd) {
     if (fd < 0) {
         int e = errno ? errno : EIO;
         close(dfd);
+        pthread_mutex_unlock(&g_zdbg_open_mtx);
         return e;
     }
     const size_t len = strlen(cmd);
@@ -482,9 +487,11 @@ static int zdbg_backend_open_cmd(const char *cmd) {
     if (wr != (ssize_t)len || renameat(dfd, tmp_name, dfd, ZIZHAN_DBG_CMD_NAME) != 0) {
         (void)unlinkat(dfd, tmp_name, 0);
         close(dfd);
+        pthread_mutex_unlock(&g_zdbg_open_mtx);
         return EIO;
     }
     close(dfd);
+    pthread_mutex_unlock(&g_zdbg_open_mtx);
     notify_post(ZIZHAN_DBG_DARWIN_NOTIFY);
     return 0;
 #endif
@@ -500,7 +507,7 @@ static int zdbg_backend_sysctl_get(const char *name, char *val_out, size_t val_c
     }
     return ENOENT;
 #else
-    uint8_t raw[1024];
+    uint8_t raw[2048];
     size_t sz = sizeof(raw) - 1u;
     if (sysctlbyname(name, raw, &sz, NULL, 0) != 0) {
         return errno ? errno : ENOENT;
@@ -710,7 +717,9 @@ static void *zdbg_hot_ui_watchdog_thread(void *arg) {
 #else
     sleep(12);
 #endif
+    pthread_mutex_lock(&g_zdbg_reload_mtx);
     if (__atomic_load_n(&g_zdbg_trial_gen, __ATOMIC_ACQUIRE) != my_gen) {
+        pthread_mutex_unlock(&g_zdbg_reload_mtx);
         return NULL;
     }
     ZizhanDbgCtlReq qreq;
@@ -728,6 +737,7 @@ static void *zdbg_hot_ui_watchdog_thread(void *arg) {
         (void)zdbg_backend_ctl(&qreq, &qresp);
         fprintf(stderr, "ZIZHAN_DEBUGD: SpringBoard trial timed out -> reverted to stock UI dylib\n");
     }
+    pthread_mutex_unlock(&g_zdbg_reload_mtx);
     return NULL;
 }
 
@@ -1213,11 +1223,12 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             }
             creq.op = ZIZHAN_DBG_OP_TOUCH;
             creq.target = pid;
+            const int64_t coord_max = (pid == ZIZHAN_DBG_PANEL_NORM) ? 65535 : 10000;
             if (strcmp(op_s, "tap") == 0) {
                 int64_t rx = zdbg_query_i64(query, "x", 0);
                 int64_t ry = zdbg_query_i64(query, "y", 0);
-                int32_t x = (int32_t)(rx < 0 ? 0 : (rx > 10000 ? 10000 : rx));
-                int32_t y = (int32_t)(ry < 0 ? 0 : (ry > 10000 ? 10000 : ry));
+                int32_t x = (int32_t)(rx < 0 ? 0 : (rx > coord_max ? coord_max : rx));
+                int32_t y = (int32_t)(ry < 0 ? 0 : (ry > coord_max ? coord_max : ry));
                 creq.x0 = x;
                 creq.y0 = y;
                 creq.x1 = x;
@@ -1226,12 +1237,12 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             } else {
                 int64_t rx0 = zdbg_query_i64(query, "x0", 0);
                 int64_t ry0 = zdbg_query_i64(query, "y0", 0);
-                creq.x0 = (int32_t)(rx0 < 0 ? 0 : (rx0 > 10000 ? 10000 : rx0));
-                creq.y0 = (int32_t)(ry0 < 0 ? 0 : (ry0 > 10000 ? 10000 : ry0));
+                creq.x0 = (int32_t)(rx0 < 0 ? 0 : (rx0 > coord_max ? coord_max : rx0));
+                creq.y0 = (int32_t)(ry0 < 0 ? 0 : (ry0 > coord_max ? coord_max : ry0));
                 int64_t rx1 = zdbg_query_i64(query, "x1", creq.x0);
                 int64_t ry1 = zdbg_query_i64(query, "y1", creq.y0);
-                creq.x1 = (int32_t)(rx1 < 0 ? 0 : (rx1 > 10000 ? 10000 : rx1));
-                creq.y1 = (int32_t)(ry1 < 0 ? 0 : (ry1 > 10000 ? 10000 : ry1));
+                creq.x1 = (int32_t)(rx1 < 0 ? 0 : (rx1 > coord_max ? coord_max : rx1));
+                creq.y1 = (int32_t)(ry1 < 0 ? 0 : (ry1 > coord_max ? coord_max : ry1));
                 creq.duration_ms = zdbg_clamp_u32(zdbg_query_i64(query, "ms", 200), 20u, 5000u);
                 creq.steps = zdbg_clamp_u32(zdbg_query_i64(query, "steps", 12), 1u, 120u);
             }
@@ -1355,19 +1366,31 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
                 return;
             }
         }
-        char out_val[512] = "";
-        int rrc = zdbg_backend_sysctl_get(name, out_val, sizeof(out_val));
+        const size_t out_val_cap = 2048u;
+        const size_t ev_cap = 4096u;
+        const size_t json_cap = 4608u;
+        char *buf_mem = (char *)calloc(1u, out_val_cap + ev_cap + json_cap);
+        if (!buf_mem) {
+            zdbg_send_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            return;
+        }
+        char *out_val = buf_mem;
+        char *ev = buf_mem + out_val_cap;
+        char *json = buf_mem + out_val_cap + ev_cap;
+        int rrc = zdbg_backend_sysctl_get(name, out_val, out_val_cap);
         if (rrc != 0) {
+            free(buf_mem);
             char j[128];
             snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"sysctl_read_failed\",\"errno\":%d}\n", rrc);
             zdbg_send_json(fd, 404, "Not Found", j);
             return;
         }
-        char en[160], ev[640], json[900];
+        char en[160];
         zdbg_json_escape(name, en, sizeof(en));
-        zdbg_json_escape(out_val, ev, sizeof(ev));
-        snprintf(json, sizeof(json), "{\"ok\":true,\"name\":\"%s\",\"value\":\"%s\"}\n", en, ev);
+        zdbg_json_escape(out_val, ev, ev_cap);
+        snprintf(json, json_cap, "{\"ok\":true,\"name\":\"%s\",\"value\":\"%s\"}\n", en, ev);
         zdbg_send_json(fd, 200, "OK", json);
+        free(buf_mem);
         return;
     }
 
@@ -1418,6 +1441,7 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
     }
 
     if (is_post && strcmp(path, "/api/revert-ui") == 0) {
+        pthread_mutex_lock(&g_zdbg_reload_mtx);
         (void)__atomic_add_fetch(&g_zdbg_trial_gen, 1ull, __ATOMIC_ACQ_REL);
         ZizhanDbgCtlReq creq;
         ZizhanDbgStatusResp st;
@@ -1431,6 +1455,7 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             creq.target = 15u;
             (void)zdbg_backend_ctl(&creq, &st);
         }
+        pthread_mutex_unlock(&g_zdbg_reload_mtx);
         if (rc != 0) {
             zdbg_send_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"revert_failed\"}\n");
             return;
@@ -1536,7 +1561,8 @@ static void *zdbg_client_worker(void *arg) {
         return NULL;
     }
 
-    const uint8_t saved_b0 = (uint8_t)hdr_buf[hdr_end];
+    const bool has_extra = used > (size_t)hdr_end;
+    const uint8_t saved_b0 = has_extra ? (uint8_t)hdr_buf[hdr_end] : 0u;
     hdr_buf[hdr_end] = '\0';
 
     char method[16] = "", url[1024] = "";
@@ -1645,7 +1671,9 @@ static void *zdbg_client_worker(void *arg) {
         content_len = (size_t)cl;
     }
 
-    hdr_buf[hdr_end] = (char)saved_b0;
+    if (has_extra) {
+        hdr_buf[hdr_end] = (char)saved_b0;
+    }
     uint8_t *body = NULL;
     if (content_len > 0u) {
         body = (uint8_t *)malloc(content_len + 1u);

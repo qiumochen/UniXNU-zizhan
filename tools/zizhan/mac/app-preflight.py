@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 
 import install_pinned as install
@@ -23,7 +24,7 @@ def run(command, timeout=30):
 
 
 def remote(command, timeout=30):
-    return run([install.ADB, 'shell', '-T', 'su', '-c', command], timeout)
+    return run([install.ADB, 'shell', '-T', f'su -c {shlex.quote(command)}'], timeout)
 
 
 def sha(path):
@@ -103,10 +104,16 @@ def main():
             f"su -c 'dd if={install.DEV} bs=4096 skip={state['base'] // 4096} count=1 2>/dev/null'"], timeout=30)
     if live != expected:
         raise RuntimeError('Installed manifest differs from selected trial')
-    live_sha = remote(f"dd if={install.DEV} bs=4096 "
-                      f"skip={(state['base'] + os_window['offset']) // 4096} "
-                      f"count={os_window['size'] // 4096} 2>/dev/null | sha256sum", 240).split()[0]
-    if live_sha != os_window['sha256']:
+    if (state['base'] + os_window['offset']) % 4096 != 0 or os_window['size'] % 4096 != 0:
+        raise RuntimeError('OS window base/offset/size is not 4096-byte aligned')
+    live_out = remote(
+        f"dd if={install.DEV} bs=4096 "
+        f"skip={(state['base'] + os_window['offset']) // 4096} "
+        f"count={os_window['size'] // 4096} 2>/dev/null | sha256sum",
+        240,
+    ).split()
+    live_sha = live_out[0] if live_out else ''
+    if not re.fullmatch(r'[0-9a-f]{64}', live_sha) or live_sha != os_window['sha256']:
         raise RuntimeError('Whole installed OS differs from selected candidate')
     subprocess.run(['bash', str(repo / 'tools/zizhan/mac/usbkick.sh'), 'remember'],
                    check=True, timeout=30, stdout=subprocess.DEVNULL)

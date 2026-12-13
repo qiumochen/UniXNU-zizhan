@@ -13,6 +13,7 @@ Designed to sit ready while device waves are hard-parked pending physical front 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import subprocess
@@ -26,9 +27,9 @@ MIN_COOLDOWN_S = 2460  # 41 minutes
 MAX_BATT_TEMP_C = 36.0
 CLEAN_REBOOT_TOLERANCE_S = 180
 CLEAN_REBOOT_EARLY_SLACK_S = 30
-DEFAULT_VERSION = "phase59-v49"
-DEFAULT_O2_VERSION = "phase59-v49"
-DEFAULT_OS_TAG = "fix-phase59-audit-v81-64g"
+DEFAULT_VERSION = "phase60-v50"
+DEFAULT_O2_VERSION = "phase60-v50"
+DEFAULT_OS_TAG = "fix-phase60-audit-v82-64g"
 CLEAN_REBOOT_MARKER_REL = Path("work/.zizhan-last-android-reboot")
 
 
@@ -149,6 +150,16 @@ def should_abort_sequence(wave_rc: int, summary_obj: dict[str, Any] | None = Non
     return False, "ok"
 
 
+def _load_os_trial_edit_module() -> Any:
+    mod_path = REPO_ROOT / "tools/zizhan/mac/os-trial-edit.py"
+    spec = importlib.util.spec_from_file_location("zizhan_os_trial_edit_preflight", mod_path)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"failed to load {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def build_wave_plan(
     src_root: Path,
     *,
@@ -158,6 +169,8 @@ def build_wave_plan(
     cam_image: Path | None = None,
     default_image: Path | None = None,
     ui_dylib: Path | None = None,
+    audio_hal: Path | None = None,
+    bt_dylib: Path | None = None,
     stock_boot: Path | None = None,
     os_tag: str = DEFAULT_OS_TAG,
     wave_dir: Path | None = None,
@@ -169,10 +182,26 @@ def build_wave_plan(
     cam_img = cam_image or (src_root / f"out/{version}-cam-silent/pong-xnu-initial.img")
     def_img = default_image or (src_root / f"out/{version}-default-silent/pong-xnu-initial.img")
     dylib = ui_dylib or (src_root / "work/raw10-xl-prebuild/libpong-ui18.dylib")
+    audio_drv = audio_hal or (src_root / "work/raw10-xl-prebuild/ZizhanAudio.driver")
+    bt_lib = bt_dylib or (src_root / "work/raw10-xl-prebuild/bt.dylib")
     wdir = wave_dir or (src_root / "work/ipa-compat-1210")
     sboot = stock_boot or (src_root.parent / "backup/2026-11-21-m3/boot_b.stock.img")
     o2_out_dir = wdir / f"wave-{eff_o2_ver}-o2"
     lan_reboot_cmd = [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"]
+    pre_os_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "tools/zizhan/mac/os-trial-edit.py"),
+        os_tag,
+        "--ui-prebuilt",
+        str(dylib),
+        "--audio-hal",
+        str(audio_drv),
+        "--bt-dylib",
+        str(bt_lib),
+        "--activate",
+        "--reboot-android-after",
+        "--wait-fresh-android",
+    ]
 
     waves = [
         {
@@ -202,18 +231,13 @@ def build_wave_plan(
         },
         {
             "id": "wave2-os-and-cam",
-            "goal": "Refresh OS libpong-ui18.dylib + ZizhanAudio.driver + bt.dylib (OBS-11 buf2 Metal + Phase 56/57/58/59 fixes) -> 41m cooldown -> OBS-11 IMX766 <20ms",
+            "goal": "Refresh OS libpong-ui18.dylib + ZizhanAudio.driver + bt.dylib (OBS-11 buf2 Metal + Phase 56/57/58/59/60 fixes) -> 41m cooldown -> OBS-11 IMX766 <20ms",
             "requires_cooldown_s": MIN_COOLDOWN_S,
-            "pre_os_refresh_cmd": [
-                sys.executable,
-                str(REPO_ROOT / "tools/zizhan/mac/os-trial-edit.py"),
-                os_tag,
-                "--ui",
-                "--activate",
-                "--reboot-android-after",
-                "--wait-fresh-android",
-            ],
+            "pre_os_refresh_cmd": pre_os_cmd,
+            "pre_os_refresh_dry_run_cmd": [*pre_os_cmd, "--dry-run"],
             "ui_dylib": str(dylib),
+            "audio_hal": str(audio_drv),
+            "bt_dylib": str(bt_lib),
             "image": str(cam_img),
             "script": str(wdir / "run-wave-phase53-v44-cam.py"),
             "cmd": [sys.executable, str(wdir / "run-wave-phase53-v44-cam.py"), "--image", str(cam_img)],
@@ -232,6 +256,7 @@ def build_wave_plan(
         },
     ]
     return {
+        "src_root": str(src_root),
         "version": version,
         "o2_version": eff_o2_ver,
         "os_tag": os_tag,
@@ -245,12 +270,14 @@ def build_wave_plan(
         },
         "stock_boot": str(sboot),
         "ui_dylib": str(dylib),
+        "audio_hal": str(audio_drv),
+        "bt_dylib": str(bt_lib),
         "waves": waves,
     }
 
 
 def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -> dict[str, Any]:
-    """Validate silent boot images, rollback image, UI dylib, and wave scripts without touching any device."""
+    """Validate silent boot images, rollback image, Wave 2 userland trio, and wave scripts without touching any device."""
     errors: list[str] = []
     checks: dict[str, Any] = {}
 
@@ -287,16 +314,54 @@ def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -
                 if cp.returncode != 0:
                     errors.append(f"py_compile_failed:{w['id']}:{cp.stderr.strip()[:120]}")
 
-    # 2. Prebuilt libpong-ui18.dylib existence & optional codesign check on macOS
-    dylib = Path(plan["ui_dylib"])
-    if not dylib.is_file():
-        errors.append(f"missing_ui_dylib:{dylib}")
-        checks["ui_dylib"] = {"ok": False, "reason": "missing"}
-    else:
-        cs = subprocess.run(["codesign", "-vv", str(dylib)], capture_output=True, text=True, timeout=15, check=False)
-        checks["ui_dylib"] = {"ok": cs.returncode == 0, "bytes": dylib.stat().st_size}
-        if cs.returncode != 0:
-            errors.append(f"ui_dylib_codesign_invalid:{cs.stderr.strip()[:120]}")
+    # 2. Prebuilt Wave 2 userland trio (libpong-ui18.dylib, ZizhanAudio.driver, bt.dylib):
+    #    arm64 Mach-O filetype, install_name, otool -L system-only deps, plutil Info.plist, 4K codesign
+    ote = _load_os_trial_edit_module()
+
+    ui_chk = ote.validate_ui_dylib(Path(plan["ui_dylib"]))
+    checks["ui_dylib"] = ui_chk
+    if not ui_chk["ok"]:
+        errors.append(f"ui_dylib_invalid:{','.join(ui_chk['errors'])}")
+
+    audio_chk = ote.validate_audio_hal_bundle(Path(plan["audio_hal"]))
+    checks["audio_hal"] = audio_chk
+    if not audio_chk["ok"]:
+        errors.append(f"audio_hal_invalid:{','.join(audio_chk['errors'])}")
+
+    bt_chk = ote.validate_bt_dylib(Path(plan["bt_dylib"]))
+    checks["bt_dylib"] = bt_chk
+    if not bt_chk["ok"]:
+        errors.append(f"bt_dylib_invalid:{','.join(bt_chk['errors'])}")
+
+    # 2b. End-to-end offline dry-run of Wave 2 os-trial-edit.py staging command
+    w2 = next((w for w in plan["waves"] if w["id"] == "wave2-os-and-cam"), None)
+    if check_scripts and w2 and "pre_os_refresh_dry_run_cmd" in w2:
+        env = dict(os.environ)
+        if plan.get("src_root"):
+            env["ZIZHAN_SRC"] = str(plan["src_root"])
+        dr = subprocess.run(
+            w2["pre_os_refresh_dry_run_cmd"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        dr_ok = dr.returncode == 0
+        dr_summary: dict[str, Any] = {"ok": dr_ok, "rc": dr.returncode}
+        try:
+            dr_obj = json.loads(dr.stdout)
+            dr_summary["injections"] = [i.get("component") for i in dr_obj.get("injections", [])]
+            dr_summary["errors"] = dr_obj.get("errors", [])
+            dr_ok = dr_ok and bool(dr_obj.get("ok"))
+            dr_summary["ok"] = dr_ok
+        except Exception:
+            dr_summary["output"] = (dr.stdout + dr.stderr).strip()[:200]
+            dr_ok = False
+            dr_summary["ok"] = False
+        checks["wave2_os_refresh_dry_run"] = dr_summary
+        if not dr_ok:
+            errors.append(f"wave2_os_refresh_dry_run_failed:{dr_summary.get('errors') or dr_summary.get('output', '')}")
 
     # 3. Stock Android rollback boot image
     sboot = Path(plan["stock_boot"])
@@ -459,12 +524,14 @@ def wait_for_cooldown_gate(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src-root", type=Path, default=default_src_root())
-    ap.add_argument("--version", default=DEFAULT_VERSION, help="Silent image prefix for all 3 waves (default: phase55-v47)")
+    ap.add_argument("--version", default=DEFAULT_VERSION, help=f"Silent image prefix for all 3 waves (default: {DEFAULT_VERSION})")
     ap.add_argument("--o2-version", default=None, help="Optional override prefix for Wave 1 O-2 (default: same as --version)")
     ap.add_argument("--o2-image", type=Path, default=None)
     ap.add_argument("--cam-image", type=Path, default=None)
     ap.add_argument("--default-image", type=Path, default=None)
     ap.add_argument("--ui-dylib", type=Path, default=None)
+    ap.add_argument("--audio-hal", type=Path, default=None)
+    ap.add_argument("--bt-dylib", type=Path, default=None)
     ap.add_argument("--stock-boot", type=Path, default=None)
     ap.add_argument("--os-tag", default=DEFAULT_OS_TAG)
     ap.add_argument("--wave-dir", type=Path, default=None)
@@ -493,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
         cam_image=args.cam_image,
         default_image=args.default_image,
         ui_dylib=args.ui_dylib,
+        audio_hal=args.audio_hal,
+        bt_dylib=args.bt_dylib,
         stock_boot=args.stock_boot,
         os_tag=args.os_tag,
         wave_dir=args.wave_dir,

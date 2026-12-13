@@ -313,6 +313,162 @@ class OsTrialIdempotencyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.validate_target_root_file(bad_state, bad_layout)
 
+    def test_phase60_wave2_trio_validators_and_offline_dry_run(self) -> None:
+        """Phase 60: Mach-O 4K codesign/arch/install_name/otool/plutil validators and --dry-run offline guard."""
+        import json
+        import os
+        import plistlib
+        import struct
+        import subprocess
+
+        spec = importlib.util.spec_from_file_location("os_trial_edit_p60", REPO / "tools/zizhan/mac/os-trial-edit.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def make_synthetic_macho64(
+            *,
+            cputype: int = 0x0100000C,
+            filetype: int = 6,
+            install_name: str | None = "/pong/bt.dylib",
+            deps: list[str] | None = None,
+            page_log2: int = 12,
+        ) -> bytes:
+            cmds = bytearray()
+            ncmds = 0
+
+            def add_dylib_cmd(cmd_id: int, name: str) -> None:
+                nonlocal ncmds
+                raw = name.encode("utf-8") + b"\x00"
+                cmdsize = (24 + len(raw) + 7) & ~7
+                cmds.extend(struct.pack("<IIIIII", cmd_id, cmdsize, 24, 2, 0x10000, 0x10000))
+                cmds.extend(raw)
+                cmds.extend(b"\x00" * (cmdsize - 24 - len(raw)))
+                ncmds += 1
+
+            if install_name is not None:
+                add_dylib_cmd(mod.LC_ID_DYLIB, install_name)
+            for dep in (deps or ["/usr/lib/libSystem.B.dylib"]):
+                add_dylib_cmd(mod.LC_LOAD_DYLIB, dep)
+
+            # LC_CODE_SIGNATURE (16 bytes) placed at the end of load commands
+            cs_cmd_off = len(cmds)
+            cmds.extend(struct.pack("<IIII", mod.LC_CODE_SIGNATURE, 16, 0, 0))
+            ncmds += 1
+
+            header = struct.pack("<IIIIIIII", mod.MACHO64_MAGIC, cputype, 0, filetype, ncmds, len(cmds), 0, 0)
+            payload_off = (len(header) + len(cmds) + 15) & ~15
+            pad = b"\x00" * (payload_off - len(header) - len(cmds))
+
+            # CodeDirectory (40 bytes) inside SuperBlob (12 + 8 bytes)
+            cd = struct.pack(
+                ">IIIIIIIIIBBBB",
+                mod.CSMAGIC_CODEDIRECTORY,
+                40,
+                0x20400,
+                0x2,
+                40,
+                40,
+                0,
+                1,
+                payload_off,
+                32,
+                2,
+                0,
+                page_log2,
+            )
+            sb_len = 12 + 8 + len(cd)
+            sb = struct.pack(">IIIII", mod.CSMAGIC_EMBEDDED_SIGNATURE, sb_len, 1, 0, 20) + cd
+            struct.pack_into("<IIII", cmds, cs_cmd_off, mod.LC_CODE_SIGNATURE, 16, payload_off, len(sb))
+            return bytes(header) + bytes(cmds) + pad + sb
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-p60-trio-") as td:
+            root = Path(td)
+            # 1. Valid synthetic arm64 4K Mach-O parsing
+            bt_ok = root / "bt.dylib"
+            bt_ok.write_bytes(make_synthetic_macho64(filetype=6, install_name="/pong/bt.dylib", page_log2=12))
+            meta = mod.inspect_macho64_metadata(bt_ok)
+            self.assertEqual(meta["arch"], "arm64")
+            self.assertEqual(meta["filetype"], 6)
+            self.assertEqual(meta["install_name"], "/pong/bt.dylib")
+            self.assertEqual(meta["page_size"], 4096)
+            self.assertEqual(meta["deps"], ["/usr/lib/libSystem.B.dylib"])
+
+            # 2. Reject 16K pagesize, wrong arch, wrong install_name, and non-system deps
+            bt_16k = root / "bt16k.dylib"
+            bt_16k.write_bytes(make_synthetic_macho64(filetype=6, install_name="/pong/bt.dylib", page_log2=14))
+            chk_16k = mod.validate_bt_dylib(bt_16k)
+            self.assertFalse(chk_16k["ok"])
+            self.assertTrue(any("codesign_pagesize_not_4096" in e for e in chk_16k["errors"]), chk_16k["errors"])
+
+            bad_dep = root / "baddep.dylib"
+            bad_dep.write_bytes(
+                make_synthetic_macho64(
+                    filetype=6,
+                    install_name="/pong/libpong-ui18.dylib",
+                    deps=["/usr/lib/libSystem.B.dylib", "/opt/homebrew/lib/libfoo.dylib"],
+                )
+            )
+            chk_dep = mod.validate_ui_dylib(bad_dep)
+            self.assertFalse(chk_dep["ok"])
+            self.assertTrue(any("disallowed_deps:/opt/homebrew/lib/libfoo.dylib" in e for e in chk_dep["errors"]), chk_dep["errors"])
+
+            # 3. Audio HAL bundle plist validation rejects wrong identifier / missing userclient
+            drv_bad = root / "ZizhanAudio.driver"
+            drv_bad.mkdir()
+            (drv_bad / "Info.plist").write_bytes(
+                plistlib.dumps(
+                    {
+                        "CFBundleExecutable": "ZizhanAudio",
+                        "CFBundleIdentifier": "org.wrong.id",
+                        "CFBundlePackageType": "BNDL",
+                        "AudioServerPlugIn_IOKitUserClients": [],
+                    }
+                )
+            )
+            (drv_bad / "ZizhanAudio").write_bytes(make_synthetic_macho64(filetype=8, install_name=None, page_log2=12))
+            chk_hal = mod.validate_audio_hal_bundle(drv_bad)
+            self.assertFalse(chk_hal["ok"])
+            self.assertTrue(any("unexpected_CFBundleIdentifier" in e for e in chk_hal["errors"]), chk_hal["errors"])
+            self.assertTrue(any("missing_AudioServerPlugIn_IOKitUserClients" in e for e in chk_hal["errors"]), chk_hal["errors"])
+
+            # 4. --ui and --ui-prebuilt must be mutually exclusive; --dry-run must never touch adb
+            env = dict(os.environ, ZIZHAN_SRC=str(root))
+            cp_mut = subprocess.run(
+                [sys.executable, str(REPO / "tools/zizhan/mac/os-trial-edit.py"), "t-p60", "--ui", "--ui-prebuilt", str(bt_ok), "--dry-run"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cp_mut.returncode, 0)
+            self.assertIn("mutually exclusive", cp_mut.stderr)
+
+            cp_dry = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "tools/zizhan/mac/os-trial-edit.py"),
+                    "t-p60-dry",
+                    "--ui-prebuilt", str(bad_dep),
+                    "--audio-hal", str(drv_bad),
+                    "--bt-dylib", str(bt_16k),
+                    "--dry-run",
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(cp_dry.returncode, 1)
+            rep = json.loads(cp_dry.stdout)
+            self.assertTrue(rep["dry_run"])
+            self.assertFalse(rep["ok"])
+            self.assertEqual(
+                [i["component"] for i in rep["injections"]],
+                ["libpong-ui18.dylib", "ZizhanAudio.driver", "bt.dylib"],
+            )
+
+        # 5. Delta summary includes audio_hal and bt_dylib short hashes when provided
+        s = mod.summarize_os_trial_delta(
+            "aaaa11112222", "bbbb33334444", "cccc55556666", "dddd77778888", "", "791ad167238d", "a878752cbe11"
+        )
+        self.assertIn("audio_hal 791ad167238d", s)
+        self.assertIn("bt_dylib a878752cbe11", s)
+
 
 if __name__ == "__main__":
     unittest.main()

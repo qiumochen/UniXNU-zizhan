@@ -2,7 +2,7 @@
 
 ## 2026-12-14 白天人工衔接极简清单（3 步 · 约 6 分钟人工参与）
 
-> 当前基线：`origin/main` 已晋升 `77d37e4`（PR #17 CI 全绿），Phase 59（PR #18 候选）双核 **`v49`**（GPU `2165cde4` / CI `12430481`）、三套 100% 静音镜像 **`out/phase59-v49-{o2,cam,default}-silent`** 与离线 `libpong-ui18.dylib`（`1555f554`）/ `ZizhanAudio.driver`（`791ad167`）/ `bt.dylib`（`a878752c`）均已 `HOST_VERIFIED` 就绪（未实机开关继续默认关：`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）。
+> 当前基线：`origin/main` 已晋升 `0b8aad7`（PR #18 CI 全绿），Phase 60（PR #19 候选）双核 **`v50`**（GPU `36ee8afb` / CI `3de12b61`）、三套 100% 静音镜像 **`out/phase60-v50-{o2,cam,default}-silent`** 与 Wave 2 离线三件套 **`libpong-ui18.dylib`（`2ea71b41`）/ `ZizhanAudio.driver`（`791ad167`）/ `bt.dylib`（`a878752c`）** 均已 `HOST_VERIFIED` 离线对齐（`post-replug-orchestrator.py --dry-run` `wave2_os_refresh_dry_run.ok=true`，未实机开关继续默认关：`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）。
 
 1. **第 1 步（1 分钟，人工物理重插前面板 USB-C → 解封三波无人自动验收）**：
    - 物理拔插 Mac Studio **前面板 USB-C** 线缆，确认手机处于 Android 且有线 ADB `b0f5da20` 在线后执行：
@@ -11,9 +11,9 @@
      python3 tools/zizhan/mac/post-replug-orchestrator.py --run --confirm-replugged --clean-reboot-after-abl
      ```
    - 编排器将严格按 41 分钟冷静窗与 `NO_FASTBOOT` 零重试红线，全自动 100% 静音顺次完成：
-     - **Wave 1（`phase59-v49-o2-silent`）**：验证 Carbon R7 + Phase 58/59 外屏 O-2 `dispext0`（内屏 `disp0` 恢复 `zc_flipped_tag>0`、零 `backboardd` kill、折叠态深睡唤醒）。
-     - **Wave 2（`fix-phase59-audit-v81-64g` + `phase59-v49-cam-silent`）**：刷新用户态（`OBS-11` `buf2` `2.96×` Metal + EXIF/`tkhd` + 音频/蓝牙修复）并验真 `IMX766` `RAW10_XL` `metal_us_median < 20 ms`。
-     - **Wave 3（`phase59-v49-default-silent`）**：`DU-794..797` 默认配置日常组合回归收尾。
+     - **Wave 1（`phase60-v50-o2-silent`）**：验证 Carbon R7 + Phase 58–60 外屏 O-2 `dispext0`（内屏 `disp0` 恢复 `zc_flipped_tag>0`、每实例 `fPresenterSwap[]`/`fHotPlugClients[]` 无竞态、零 `backboardd` kill、折叠态深睡唤醒）。
+     - **Wave 2（`fix-phase60-audit-v82-64g` 三件套同步注入 + `phase60-v50-cam-silent`）**：一次性同步注入 `libpong-ui18.dylib`（`2ea71b41`）+ `ZizhanAudio.driver`（`791ad167`）+ `bt.dylib`（`a878752c`）（覆盖 `OBS-11` `buf2` `2.96×` Metal + EXIF/`tkhd` + 音频/蓝牙/`debugd` 修复）并验真 `IMX766` `RAW10_XL` `metal_us_median < 20 ms`。
+     - **Wave 3（`phase60-v50-default-silent`）**：`DU-794..797` 默认配置日常组合回归收尾。
 2. **第 2 步（3 分钟，白天在场签收 `PARK-02 / OBS-11` 相机亮场实拍）**：
    - 白天室内自然光下打开桌面原版 `Camera.app`，切 `0.6x / 1x / 前置` 拍照并录一段短视频，在 `Photos.app` 中核验文字清晰度、白平衡自然度与横竖屏 EXIF/自拍镜像方向是否符合主力机预期。
 3. **第 3 步（2 分钟，拍板 `M4` 离电脑双系统引导菜单落盘决策）**：

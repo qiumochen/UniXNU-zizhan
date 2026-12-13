@@ -41,7 +41,7 @@ static void test_classify(void){
  r=req(&p,1,&one,0,2);
  CHECK(r.result==ZizhanDisplayNoOp,"duplicate on no-op");
  r=req(&p,1,&two,0,3);
- CHECK(r.result==ZizhanDisplayRejectedUnknownTarget,"classify 2 unknown");
+ CHECK(r.result==ZizhanDisplayRejectedUnknownTarget&&r.failure==ZizhanDisplayFailureUnknownTarget,"classify 2 unknown");
  CHECK(p.rejected_unknown==1,"unknown counted");
  zizhan_display_init(&p,ZizhanDisplayStateOff);
  r=req(&p,1,&zero,0,4);
@@ -72,7 +72,7 @@ static void test_queue_full(void){
  }
  CHECK(p.queued==4,"queue holds four");
  ZizhanDisplayReceipt r=req(&p,1,&vals[0],0,200);
- CHECK(r.result==ZizhanDisplayRejectedQueueFull,"queue full rejects");
+ CHECK(r.result==ZizhanDisplayRejectedQueueFull&&r.failure==ZizhanDisplayFailureQueueFull,"queue full rejects");
  CHECK(p.rejected_queue_full==1&&p.last_failure==ZizhanDisplayFailureQueueFull,"queue full counted");
  CHECK(p.queued==4&&p.queue[0].target==ZizhanDisplayTargetOn&&
        p.queue[3].target==ZizhanDisplayTargetOff,"queue not overwritten");
@@ -174,7 +174,7 @@ static void test_busy(void){
  uint64_t zero=0;
  zizhan_display_set_busy(&p,1);
  ZizhanDisplayReceipt r=req(&p,1,&zero,0,1);
- CHECK(r.result==ZizhanDisplayRejectedBusy,"busy rejects");
+ CHECK(r.result==ZizhanDisplayRejectedBusy&&r.failure==ZizhanDisplayFailureBusy,"busy rejects");
  CHECK(p.queued==0&&p.rejected_busy==1&&p.last_failure==ZizhanDisplayFailureBusy,"busy counted");
  zizhan_display_set_busy(&p,0);
  r=req(&p,1,&zero,0,2);

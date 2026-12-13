@@ -452,6 +452,64 @@ class BootPackagingGuardsTests(unittest.TestCase):
             )
             self.assertNotIn("SHA-256 mismatch", r_force.stderr)
 
+    def test_phase60_bootarg_first_wins_decimal_ascii_dedupe_and_combined_layout(self):
+        # 1. Conflicting duplicate or non-decimal/bare pong_autoreset MUST be rejected
+        for bad_tokens in (
+            ["pong_autoreset=0", "pong_autoreset=300"],
+            ["pong_autoreset=300", "pong_autoreset=0"],
+            ["pong_autoreset=0x12c"],
+            ["pong_autoreset=0454"],
+            ["pong_autoreset"],
+            ["pong_autoreset=300", "zizhan_audio_attended=1", "zizhan_audio_attended=0"],
+            ["pong_autoreset=300", "zizhan_pulse_dry=0", "zizhan_pulse_dry=1"],
+            ["pong_autoreset=300", "zizhan_haptics_dry=0", "zizhan_haptics_dry=1"],
+        ):
+            with self.subTest(bad_tokens=bad_tokens), self.assertRaises(ValueError):
+                guards.validate_unattended_args(bad_tokens, attended=False)
+
+        # 2. lookup_uint_bootarg follows XNU first-wins semantics
+        self.assertEqual(guards.lookup_uint_bootarg(["foo=1", "foo=2"], "foo"), 1)
+
+        # 3. dedupe_boot_args normalizes leading '-' and overrides keepsyms/cpus cleanly
+        deduped = guards.dedupe_boot_args(["keepsyms=1", "cpus=8", "-cpus=4", "keepsyms=0", "pong_autoreset=300"])
+        self.assertEqual(deduped, ["-cpus=4", "keepsyms=0", "pong_autoreset=300"])
+
+        # 4. Boot image verification rejects mixed valid+invalid args or hex autoreset
+        with tempfile.TemporaryDirectory(prefix="zizhan-p60-guards-") as td:
+            base = Path(td)
+            mixed_img = base / "mixed.img"
+            mixed_img.write_bytes(
+                b"ANDROID!" + b"\x00" * 4096
+                + b'{"boot_args":"-v keepsyms=1 cpus=8 pong_autoreset=300"}\n'
+                + b'args = "-v keepsyms=1 cpus=8"\n'
+            )
+            with self.assertRaises(ValueError):
+                guards.verify_boot_image_autoreset(mixed_img)
+
+            hex_img = base / "hex.img"
+            hex_img.write_bytes(
+                b"ANDROID!" + b"\x00" * 4096
+                + b'args = "-v keepsyms=1 cpus=8 pong_autoreset=0x12c"\n'
+            )
+            with self.assertRaises(ValueError):
+                guards.verify_boot_image_autoreset(hex_img)
+
+            # 5. Non-ASCII, quotes, backslashes, and duplicate chosen-blob rejected
+            for bad_line in ('keepsyms=1 "oops"', r"keepsyms=1 \bad", "keepsyms=1 \u00e9"):
+                with self.subTest(bad_line=bad_line), self.assertRaises(ValueError):
+                    guards.validate_boot_args_bounds(bad_line, [])
+
+            blob = base / "extra.bin"
+            blob.write_bytes(b"z" * 1020)
+            with self.assertRaisesRegex(ValueError, "duplicate --chosen-blob"):
+                guards.validate_boot_args_bounds(
+                    "keepsyms=1 cpus=8",
+                    [f"zizhan-boot-args={blob}", f"zizhan-boot-args={blob}"],
+                )
+            # 6. Combined bytes matches XNU 0035 1024B fixed base padding
+            res = guards.validate_boot_args_bounds("keepsyms=1 cpus=8", [f"zizhan-boot-args={blob}"])
+            self.assertEqual(res["combined_bytes"], 2044)
+
 
 if __name__ == "__main__":
     unittest.main()

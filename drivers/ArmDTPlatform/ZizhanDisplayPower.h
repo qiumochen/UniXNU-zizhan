@@ -214,14 +214,14 @@ static inline ZizhanDisplayReceipt zizhan_display_request(ZizhanDisplayPower *p,
  if(target==ZizhanDisplayTargetUnknown){
   ++p->rejected;++p->rejected_unknown;
   p->last_failure=ZizhanDisplayFailureUnknownTarget;p->last_failure_sequence=0;
-  r.result=ZizhanDisplayRejectedUnknownTarget;
+  r.result=ZizhanDisplayRejectedUnknownTarget;r.failure=p->last_failure;
   zizhan_display_event(p,0,0,ZizhanDisplayPhaseReject,0,target,time_us);
   return r;
  }
  if(p->transaction_busy){
   ++p->rejected;++p->rejected_busy;
   p->last_failure=ZizhanDisplayFailureBusy;p->last_failure_sequence=0;
-  r.result=ZizhanDisplayRejectedBusy;
+  r.result=ZizhanDisplayRejectedBusy;r.failure=p->last_failure;
   zizhan_display_event(p,0,0,ZizhanDisplayPhaseReject,0,target,time_us);
   return r;
  }
@@ -236,7 +236,7 @@ static inline ZizhanDisplayReceipt zizhan_display_request(ZizhanDisplayPower *p,
  if(p->queued>=ZizhanDisplayQueue){
   ++p->rejected;++p->rejected_queue_full;
   p->last_failure=ZizhanDisplayFailureQueueFull;p->last_failure_sequence=0;
-  r.result=ZizhanDisplayRejectedQueueFull;
+  r.result=ZizhanDisplayRejectedQueueFull;r.failure=p->last_failure;
   zizhan_display_event(p,0,0,ZizhanDisplayPhaseReject,0,target,time_us);
   return r;
  }

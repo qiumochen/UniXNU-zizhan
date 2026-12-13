@@ -1,18 +1,18 @@
 diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-index ad78718..fadb4cc 100644
+index 5856c55..691975b 100644
 --- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-@@ -230,7 +230,8 @@ canDrawLinearBGRA(const MiniIOSurface * surface)
+@@ -247,7 +247,8 @@ canDrawLinearBGRA(const MiniIOSurface * surface)
  
  struct RowJob;
  
 -static IORegistryEntry * createDisplayNode(void);
 +static IORegistryEntry * createDisplayNode(const char * nodeName);
-+static volatile uint32_t gSecondaryConnected = 1;
++static volatile uint32_t gSecondaryConnected = 0;
+ class IOMobileFramebuffer;
  class IOMobileFramebufferUserClient;
- 
- class IOMobileFramebuffer : public IOService
-@@ -244,6 +244,8 @@ public:
+ enum { kFBMaxHotPlugSlots = 16 };
+@@ -270,6 +271,8 @@ public:
  	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
  	uint32_t        fInnerWidth, fInnerHeight;
  	uint32_t        fActiveTimingID;
@@ -21,7 +21,7 @@ index ad78718..fadb4cc 100644
  	IOMobileFramebufferUserClient * fHotPlugClient;
  	MiniIOSurface * fDefaultSurface;
  	IORegistryEntry * fStartingDisplayNode; /* retained only until startup commits */
-@@ -435,6 +437,9 @@ IOMobileFramebuffer::publishModes(void)
+@@ -461,6 +464,9 @@ IOMobileFramebuffer::publishModes(void)
  		}
  		IOLog("MiniIOMobileFramebuffer: zizhan_outer_native=1 dual TimingElements published (%ux%u ID=1, %ux%u ID=2)\n",
  		    fInnerWidth, fInnerHeight, (unsigned) kFBOuterWidth, (unsigned) kFBOuterHeight);
@@ -31,7 +31,7 @@ index ad78718..fadb4cc 100644
  	} else if (gOuterNative == 3) {
  		IOLog("MiniIOMobileFramebuffer: O-3 single TimingElement published (%ux%u ID=1)\n",
  		    pubW, pubH);
-@@ -482,6 +487,73 @@ IOMobileFramebuffer::start(IOService * provider)
+@@ -508,6 +514,76 @@ IOMobileFramebuffer::start(IOService * provider)
  	if (!IOService::start(provider)) {
  		return false;
  	}
@@ -61,7 +61,10 @@ index ad78718..fadb4cc 100644
 +		}
 +		if (!setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient") ||
 +		    !setProperty("PongSoftwareRenderer", kOSBooleanTrue) ||
++		    !setProperty("external", kOSBooleanTrue) ||
 +		    !setProperty("ExternalDisplay", kOSBooleanTrue) ||
++		    !setProperty("IOMFBUUID", "ZIZHAN-OUTER-DISPEXT0") ||
++		    !setProperty("DisplayContainerID", "ZIZHAN-OUTER-CONTAINER0") ||
 +		    !setProperty("display-id", (unsigned long long) fDisplayID, 32) ||
 +		    !publishModes()) {
 +			IOLog("MiniIOMobileFramebuffer: O-2 dispext0 properties/modes failed\n");
@@ -105,7 +108,7 @@ index ad78718..fadb4cc 100644
  	uint32_t gpuOnly = 0;
  	PE_parse_boot_argn("pong_gpu_only", &gpuOnly, sizeof(gpuOnly));
  	fGpuOnly = gpuOnly != 0;
-@@ -583,7 +655,7 @@ IOMobileFramebuffer::start(IOService * provider)
+@@ -609,7 +685,7 @@ IOMobileFramebuffer::start(IOService * provider)
  	setProperty("IOMFBDisplayRefresh", refresh);
  	OSSafeReleaseNULL(interval); OSSafeReleaseNULL(step); OSSafeReleaseNULL(refresh);
  	IOLog("MiniIOMobileFramebuffer: Pong fixed refresh %u Hz, 1080x2412 NT37705 mode; GPU frame rate observed separately\n", refreshHz());
@@ -114,29 +117,44 @@ index ad78718..fadb4cc 100644
  	if (fStartingDisplayNode == NULL) {
  		IOLog("MiniIOMobileFramebuffer: incomplete display DT node; service not published\n");
  		return failStart(provider);
-@@ -1156,6 +1229,29 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1182,6 +1258,44 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  	 * No CPU writes may race an outstanding GPU copy after a timeout. */
  	bool gpuFrame=false;
  	fLatchAsync=false;
 +	if (fIsSecondary) {
-+		MiniIOSurface * outerBase = surfaces[0];
-+		pong_outer_native_present_fn outerFn = __atomic_load_n(&gOuterPresentFn, __ATOMIC_ACQUIRE);
++		const uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
++		MiniIOSurface * outerBase = (sid0 != 0) ? surfaces[0] : NULL;
++		pong_outer_native_present_swap_fn outerSwapFn =
++		    __atomic_load_n(&gOuterPresentSwapFn, __ATOMIC_ACQUIRE);
++		pong_outer_native_present_fn outerFn =
++		    __atomic_load_n(&gOuterPresentFn, __ATOMIC_ACQUIRE);
 +		const uint32_t secConn = __atomic_load_n(&gSecondaryConnected, __ATOMIC_ACQUIRE);
 +		if (secConn != 0u && surfacesReady && outerBase && canDrawLinearBGRA(outerBase)) {
++			int32_t srcRect[4] = { 0, 0, 0, 0 };
++			int32_t dstRect[4] = { 0, 0, 0, 0 };
++			memcpy(srcRect, swap + SWAP_SOURCE(0), sizeof(srcRect));
++			memcpy(dstRect, swap + SWAP_DEST(0), sizeof(dstRect));
 +			static unsigned o2Swaps = 0;
 +			const unsigned n = ++o2Swaps;
 +			if (n <= 8 || (n % 120) == 0) {
-+				IOLog("MiniIOMobileFramebuffer: O-2 dispext0 swap #%u %ux%u stride=%u outerFn=%d\n",
++				IOLog("MiniIOMobileFramebuffer: O-2 dispext0 swap #%u %ux%u stride=%u "
++				    "src=%d,%d %dx%d dst=%d,%d %dx%d outerFn=%d\n",
 +				    n, outerBase->info.width, outerBase->info.height,
-+				    outerBase->info.bytesPerRow, outerFn != NULL ? 1 : 0);
++				    outerBase->info.bytesPerRow,
++				    srcRect[0], srcRect[1], srcRect[2], srcRect[3],
++				    dstRect[0], dstRect[1], dstRect[2], dstRect[3],
++				    (outerSwapFn != NULL || outerFn != NULL) ? 1 : 0);
 +			}
-+			if (outerFn != NULL) {
-+				(void) outerFn(outerBase->pixels(), outerBase->info.width, outerBase->info.height,
-+				    outerBase->info.bytesPerRow);
++			if (outerSwapFn != NULL) {
++				(void) outerSwapFn(outerBase->pixels(), outerBase->info.width,
++				    outerBase->info.height, outerBase->info.bytesPerRow, srcRect, dstRect);
++			} else if (outerFn != NULL) {
++				(void) outerFn(outerBase->pixels(), outerBase->info.width,
++				    outerBase->info.height, outerBase->info.bytesPerRow);
 +			}
 +		}
 +		fSwapsShown++;
-+		fLayersShown = 1u;
++		fLayersShown = (sid0 != 0) ? 1u : 0u;
 +		IOLockUnlock(fLock);
 +		swapPresented(swapID);
 +		return;
@@ -144,7 +162,7 @@ index ad78718..fadb4cc 100644
  	if (gOuterNative != 0 && fActiveTimingID == kFBTimingOuterID) {
  		MiniIOSurface * outerBase = surfaces[0];
  		pong_outer_native_present_fn outerFn = __atomic_load_n(&gOuterPresentFn, __ATOMIC_ACQUIRE);
-@@ -1458,6 +1554,12 @@ IOMobileFramebufferUserClient::start(IOService * provider)
+@@ -1484,6 +1598,12 @@ IOMobileFramebufferUserClient::start(IOService * provider)
  	}
  	fLock = IOLockAlloc();
  	fVSyncCall = thread_call_allocate(&IOMobileFramebufferUserClient::vsyncFired, this);
@@ -157,7 +175,7 @@ index ad78718..fadb4cc 100644
  	return fLock != NULL && fVSyncCall != NULL;
  }
  
-@@ -1695,7 +1797,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1764,7 +1884,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (args->scalarOutputCount < 1) {
  			return kIOReturnBadArgument;
  		}
@@ -166,26 +184,34 @@ index ad78718..fadb4cc 100644
  		args->scalarOutputCount = 1;
  		return kIOReturnSuccess;
  
-@@ -1719,14 +1821,30 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1788,14 +1908,38 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		return in[0] == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
  
  	case kFBMethodSetDisplayDevice:
 -		/* 22H374 _kern_SetDisplayDevice sends one device index. This
 -		 * service is permanently attached to the existing boot panel,
 -		 * device zero. No external/alternate panel can be selected. */
-+		/* 22H374 _kern_SetDisplayDevice sends one device index. Primary
-+		 * disp0 is permanently attached to device zero; O-2 dispext0 also
-+		 * acknowledges device index 0/1 cleanly. */
++		/* 22H374 _kern_SetDisplayDevice sends one device index (0..4). Primary
++		 * disp0 is permanently attached to device zero; O-2 dispext0 ("external-0")
++		 * receives idx=2 on AppleExternalDisplay connect and idx=1 on disconnect. */
  		if (args->scalarInputCount != 1) {
  			return kIOReturnBadArgument;
  		}
 +		if (fOwner->fIsSecondary) {
 +			IOLog("MiniIOMobileFramebuffer: O-2 dispext0 SetDisplayDevice idx=%llu\n",
 +			    (unsigned long long) in[0]);
-+			return (in[0] == 0 || in[0] == 1) ? kIOReturnSuccess : kIOReturnUnsupported;
++			return in[0] <= 4 ? kIOReturnSuccess : kIOReturnUnsupported;
 +		}
  		return in[0] == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
  
++	case kFBMethodIsMainDisplay:
++		if (args->scalarOutputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		out[0] = fOwner->fIsSecondary ? 0 : 1;
++		args->scalarOutputCount = 1;
++		return kIOReturnSuccess;
++
 +	case kFBMethodGetDigitalOutState:
 +		if (!fOwner->fIsSecondary) {
 +			return kIOReturnUnsupported;
@@ -200,22 +226,24 @@ index ad78718..fadb4cc 100644
  	case kFBMethodSetDigitalOutMode:
  		if (gOuterNative == 0) {
  			return kIOReturnUnsupported;
-@@ -1734,6 +1852,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1803,6 +1947,16 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (args->scalarInputCount < 2) {
  			return kIOReturnBadArgument;
  		}
 +		if (fOwner->fIsSecondary) {
-+			if (in[0] != kFBColorID || in[1] != kFBTimingID) {
++			if (!((in[0] == kFBColorID && in[1] == kFBTimingID) ||
++			    (in[0] == 0 && in[1] == 0))) {
 +				return kIOReturnBadArgument;
 +			}
-+			IOLog("MiniIOMobileFramebuffer: O-2 dispext0 SetDigitalOutMode ack (%ux%u)\n",
++			IOLog("MiniIOMobileFramebuffer: O-2 dispext0 SetDigitalOutMode ack (%llu,%llu -> %ux%u)\n",
++			    (unsigned long long) in[0], (unsigned long long) in[1],
 +			    fOwner->fWidth, fOwner->fHeight);
 +			return kIOReturnSuccess;
 +		}
  		if (gOuterNative == 3) {
  			if (in[0] != kFBColorID || in[1] != kFBTimingID) {
  				return kIOReturnBadArgument;
-@@ -1822,6 +1948,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1891,6 +2045,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kFBMethodChangeFrameInfo:
  		return kIOReturnSuccess;
  	case kFBMethodRequestPowerChange:
@@ -227,7 +255,7 @@ index ad78718..fadb4cc 100644
  		if (zizhan_display_power_observe)
  			zizhan_display_power_observe(args->scalarInputCount, in, args->structureInputSize);
  		fOwner->observePowerOwner();
-@@ -1916,7 +2047,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -2016,7 +2175,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
   * children of /arm-io in the device tree whose device_type is "display-subsystem".
   */
  static IORegistryEntry *
@@ -236,11 +264,15 @@ index ad78718..fadb4cc 100644
  {
  	IORegistryEntry * armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
  	IORegistryEntry * node;
-@@ -1932,16 +2063,22 @@ createDisplayNode(void)
+@@ -2032,16 +2191,26 @@ createDisplayNode(void)
  	props = OSDictionary::withCapacity(4);
  	if (node != NULL && props != NULL) {
  		data = OSData::withBytes("display-subsystem", sizeof("display-subsystem"));
 -		if (data == NULL || !props->setObject("device_type", data)) goto out;
++		if (strcmp(nodeName, "dispext0") == 0) {
++			OSSafeReleaseNULL(data);
++			data = OSData::withBytes("ext-display-subsystem", sizeof("ext-display-subsystem"));
++		}
 +		if (data == NULL || !props->setObject("device_type", data)) {
 +			goto out;
 +		}
@@ -264,15 +296,24 @@ index ad78718..fadb4cc 100644
  			if (node->attachToParent(armio, gIODTPlane)) {
  				result = node;
  				node = NULL;
-@@ -1976,6 +2113,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+@@ -2076,6 +2245,16 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
  }
  
  static IOMobileFramebuffer * gPrimaryFB = NULL;
 +static IOMobileFramebuffer * gSecondaryFB = NULL;
++
++static void
++onSecondaryHotPlugArmed(IOMobileFramebuffer * owner, IOMobileFramebufferUserClient * client)
++{
++	if (owner != NULL && client != NULL && owner->fIsSecondary &&
++	    __atomic_load_n(&gSecondaryConnected, __ATOMIC_ACQUIRE) != 0u) {
++		client->notifyHotPlug(1ULL);
++	}
++}
  static volatile uint32_t gWantedOuterMode = kFBTimingID;
  
  extern "C" uint32_t
-@@ -2008,6 +2146,30 @@ pong_mfb_set_outer_mode(uint32_t timing_id)
+@@ -2108,6 +2287,33 @@ pong_mfb_set_outer_mode(uint32_t timing_id)
  	if (fb == NULL || fb->fLock == NULL) {
  		return ENODEV;
  	}
@@ -283,27 +324,30 @@ index ad78718..fadb4cc 100644
 +			return 0;
 +		}
 +		IOMobileFramebuffer * sec = __atomic_load_n(&gSecondaryFB, __ATOMIC_ACQUIRE);
-+		IOMobileFramebufferUserClient * hp = NULL;
++		IOMobileFramebufferUserClient * hps[kFBMaxHotPlugSlots];
++		unsigned hpCount = 0;
 +		if (sec != NULL && sec->fLock != NULL) {
 +			IOLockLock(sec->fLock);
-+			hp = sec->fHotPlugClient;
-+			if (hp != NULL) {
-+				hp->retain();
++			for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {
++				if (gHotPlugSlots[i].owner == sec && gHotPlugSlots[i].client != NULL) {
++					gHotPlugSlots[i].client->retain();
++					hps[hpCount++] = gHotPlugSlots[i].client;
++				}
 +			}
 +			IOLockUnlock(sec->fLock);
 +		}
-+		IOLog("MiniIOMobileFramebuffer: O-2 dispext0 hotplug connected=%u sec=%d hp=%d (no backboardd kill)\n",
-+		    conn, sec != NULL ? 1 : 0, hp != NULL ? 1 : 0);
-+		if (hp != NULL) {
-+			hp->notifyHotPlug((uint64_t) conn);
-+			hp->release();
++		IOLog("MiniIOMobileFramebuffer: O-2 dispext0 hotplug connected=%u sec=%d hp=%u (no backboardd kill)\n",
++		    conn, sec != NULL ? 1 : 0, hpCount);
++		for (unsigned i = 0; i < hpCount; i++) {
++			hps[i]->notifyHotPlug((uint64_t) conn);
++			hps[i]->release();
 +		}
 +		return 0;
 +	}
  	if (gOuterNative == 3) {
  		uint32_t newW = 0, newH = 0;
  		MiniIOSurface * oldDef = NULL;
-@@ -2100,6 +2263,21 @@ MiniIOMobileFramebufferStart(IOService * provider)
+@@ -2200,6 +2406,22 @@ MiniIOMobileFramebufferStart(IOService * provider)
  #if XNU_PONG_BACKLIGHT
  		pong_backlight_start(fb);
  #endif
@@ -315,6 +359,7 @@ index ad78718..fadb4cc 100644
 +				if (ext->init() && ext->attach(provider)) {
 +					if (ext->start(provider)) {
 +						__atomic_store_n(&gSecondaryFB, ext, __ATOMIC_RELEASE);
++						__atomic_store_n(&gHotPlugArmedFn, &onSecondaryHotPlugArmed, __ATOMIC_RELEASE);
 +					} else {
 +						ext->detach(provider);
 +					}

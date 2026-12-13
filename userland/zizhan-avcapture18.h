@@ -791,21 +791,29 @@ typedef struct { ZCamMTLOrigin origin; ZCamMTLSize size; } ZCamMTLRegion;
 
 typedef struct {
     pthread_mutex_t lock;
-    int init_state; /* 0=uninit, 1=ready, -1=failed (CPU fallback) */
+    int init_state;    /* 0=uninit, 1=ready, -1=failed (CPU fallback) */
+    int pipeline_mode; /* 3=fused (1-pass TG+buf), 2=buf2 (2-pass linear buf), 1=tex2 (legacy tex) */
     id dev;
-    id pso;
-    id pso_post;    /* DU-34 Pass 2: 3x3 YCbCr chroma denoise + ISO-gated sharpening */
+    id pso;            /* primary Pass 1 (fused / buf / tex) */
+    id pso_post;       /* Pass 2 (buf / tex; nil in fused mode) */
     id queue;
     id raw_buf;
     id param_buf;
-    id stage_tex;   /* Pass 1 -> Pass 2 intermediate BGRA8Unorm texture */
-    id out_tex;
+    id stage_buf;      /* buf2 intermediate linear BGRA buffer */
+    id out_buf;        /* fused/buf2 linear BGRA output buffer (eliminates MTLTexture getBytes:) */
+    id stage_tex;      /* legacy tex2 intermediate BGRA8Unorm texture */
+    id out_tex;        /* legacy tex2 output texture */
+    void *raw_ptr;     /* cached raw_buf.contents */
+    void *param_ptr;   /* cached param_buf.contents */
+    void *out_ptr;     /* cached out_buf.contents */
     uint8_t *bgra_scratch;
     uint32_t metal_frames;
     uint32_t fallback_frames;
 } ZCamMetalIspState;
 
-static ZCamMetalIspState gZCamMetalIsp = {PTHREAD_MUTEX_INITIALIZER, 0, nil, nil, nil, nil, nil, nil, nil, nil, NULL, 0u, 0u};
+static ZCamMetalIspState gZCamMetalIsp = {
+    PTHREAD_MUTEX_INITIALIZER, 0, 0, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, NULL, NULL, NULL, NULL, 0u, 0u
+};
 
 static bool zcam_hdr_payload_valid(const ZizhanCamFrameHeader *hdr, size_t got) {
     return zizhan_cam_validate_frame_header(hdr, got, 0) != 0;
@@ -821,6 +829,133 @@ static void zcam_negotiate_raw10_mode(void) {
     const int xl_rc = zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_XL);
     const int on_rc = (xl_rc == 0) ? 0 : zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_RAW10_ON);
     (void)zizhan_cam_raw10_negotiation_mode(allow, xl_rc, on_rc);
+}
+
+static void zcam_mtl_release(id *obj) {
+    if (obj && *obj) {
+        ((void(*)(id, SEL))objc_msgSend)(*obj, sel_registerName("release"));
+        *obj = nil;
+    }
+}
+
+/* Execute a minimal 4x4 -> 1x1 warmup dispatch during init to pre-compile Turnip NIR/IR3
+ * shaders (eliminating the ~1.08 s frame#1 stall) and verify pipeline execution health. */
+static bool zcam_metal_isp_warmup_mode(
+    id queue, int mode, id pso1, id pso2,
+    id rawBuf, void *rawPtr, id paramBuf, void *paramPtr,
+    id stageBuf, id outBuf, id stageTex, id outTex, uint64_t *outWarmupUs)
+{
+    if (!queue || !pso1 || !rawBuf || !rawPtr || !paramBuf || !paramPtr) {
+        return false;
+    }
+    if (mode == 3 && !outBuf) {
+        return false;
+    }
+    if (mode == 2 && (!pso2 || !stageBuf || !outBuf)) {
+        return false;
+    }
+    if (mode == 1 && !outTex) {
+        return false;
+    }
+    memset(rawPtr, 0x40, 20u);
+    ZizhanCamMetalIspParams wp;
+    memset(&wp, 0, sizeof(wp));
+    wp.src_w = 4u;
+    wp.src_h = 4u;
+    wp.src_stride = 5u;
+    wp.dst_w = 1u;
+    wp.dst_h = 1u;
+    wp.bayer_order = 1u;
+    wp.black_level = 64.0f / 1023.0f;
+    wp.awb_r = 1.0f;
+    wp.awb_b = 1.0f;
+    wp.dgain = 1.0f;
+    wp.ccm[0] = 1.0f;
+    wp.ccm[4] = 1.0f;
+    wp.ccm[8] = 1.0f;
+    wp.chroma_blend = 0.5f;
+    memcpy(paramPtr, &wp, sizeof(wp));
+
+    void *pool = objc_autoreleasePoolPush();
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    bool ok = false;
+    id cb = ((id(*)(id, SEL))objc_msgSend)(queue, sel_registerName("commandBuffer"));
+    id enc = cb ? ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder")) : nil;
+    if (enc) {
+        ZCamMTLSize tg = {16ul, 16ul, 1ul};
+        ZCamMTLSize grid = {1ul, 1ul, 1ul};
+        ((void(*)(id, SEL, id))objc_msgSend)(enc, sel_registerName("setComputePipelineState:"), pso1);
+        ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+            enc, sel_registerName("setBuffer:offset:atIndex:"), rawBuf, 0ul, 0ul);
+        ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+            enc, sel_registerName("setBuffer:offset:atIndex:"), paramBuf, 0ul, 1ul);
+        if (mode == 3) {
+            ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                enc, sel_registerName("setBuffer:offset:atIndex:"), outBuf, 0ul, 2ul);
+        } else if (mode == 2) {
+            ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                enc, sel_registerName("setBuffer:offset:atIndex:"), stageBuf, 0ul, 2ul);
+        } else {
+            ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
+                enc, sel_registerName("setTexture:atIndex:"),
+                (pso2 && stageTex) ? stageTex : outTex, 0ul);
+        }
+        ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
+            enc, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
+        ((void(*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
+
+        if (mode == 2) {
+            id enc2 = ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder"));
+            if (enc2) {
+                ((void(*)(id, SEL, id))objc_msgSend)(enc2, sel_registerName("setComputePipelineState:"), pso2);
+                ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                    enc2, sel_registerName("setBuffer:offset:atIndex:"), stageBuf, 0ul, 0ul);
+                ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                    enc2, sel_registerName("setBuffer:offset:atIndex:"), outBuf, 0ul, 1ul);
+                ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                    enc2, sel_registerName("setBuffer:offset:atIndex:"), paramBuf, 0ul, 2ul);
+                ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
+                    enc2, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
+                ((void(*)(id, SEL))objc_msgSend)(enc2, sel_registerName("endEncoding"));
+            }
+        } else if (mode == 1 && pso2 && stageTex) {
+            id enc2 = ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder"));
+            if (enc2) {
+                ((void(*)(id, SEL, id))objc_msgSend)(enc2, sel_registerName("setComputePipelineState:"), pso2);
+                ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
+                    enc2, sel_registerName("setTexture:atIndex:"), stageTex, 0ul);
+                ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
+                    enc2, sel_registerName("setTexture:atIndex:"), outTex, 1ul);
+                ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                    enc2, sel_registerName("setBuffer:offset:atIndex:"), paramBuf, 0ul, 0ul);
+                ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
+                    enc2, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
+                ((void(*)(id, SEL))objc_msgSend)(enc2, sel_registerName("endEncoding"));
+            }
+        }
+        ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("commit"));
+        ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("waitUntilCompleted"));
+        unsigned long st = ((unsigned long(*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
+        ok = (st == 4ul);
+    }
+    if (outWarmupUs) {
+        *outWarmupUs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000ull;
+    }
+    objc_autoreleasePoolPop(pool);
+    return ok;
+}
+
+static id zcam_metal_make_pso(id dev, Class nsStr, id lib, const char *fnNameC) {
+    id err = nil;
+    id fnName = ((id(*)(Class, SEL, const char *))objc_msgSend)(
+        nsStr, sel_registerName("stringWithUTF8String:"), fnNameC);
+    id fn = fnName ? ((id(*)(id, SEL, id))objc_msgSend)(lib, sel_registerName("newFunctionWithName:"), fnName) : nil;
+    id pso = fn ? ((id(*)(id, SEL, id, id *))objc_msgSend)(
+        dev, sel_registerName("newComputePipelineStateWithFunction:error:"), fn, &err) : nil;
+    if (fn) {
+        ((void(*)(id, SEL))objc_msgSend)(fn, sel_registerName("release"));
+    }
+    return pso;
 }
 
 static void zcam_metal_isp_init_locked(void) {
@@ -855,6 +990,7 @@ static void zcam_metal_isp_init_locked(void) {
     Class nsStr = objc_lookUpClass("NSString");
     Class tdCls = objc_lookUpClass("MTLTextureDescriptor");
     if (!nsStr || !tdCls) {
+        zcam_mtl_release(&dev);
         gZCamMetalIsp.init_state = -1;
         return;
     }
@@ -882,79 +1018,152 @@ static void zcam_metal_isp_init_locked(void) {
                 es = ((const char *(*)(id, SEL))objc_msgSend)(desc, sel_registerName("UTF8String"));
             }
         }
+        zcam_mtl_release(&dev);
         gZCamMetalIsp.init_state = -1;
         fprintf(stderr, "Zizhan avcap18: METAL_ISP library load failed (%s) -> CPU fallback\n", es ? es : "?");
         fflush(stderr);
         return;
     }
-    id fnName = ((id(*)(Class, SEL, const char *))objc_msgSend)(
-        nsStr, sel_registerName("stringWithUTF8String:"), "zizhan_raw10_to_bgra_metal");
-    id fn = fnName ? ((id(*)(id, SEL, id))objc_msgSend)(lib, sel_registerName("newFunctionWithName:"), fnName) : nil;
-    id pso = fn ? ((id(*)(id, SEL, id, id *))objc_msgSend)(
-        dev, sel_registerName("newComputePipelineStateWithFunction:error:"), fn, &err) : nil;
-    id fnPostName = ((id(*)(Class, SEL, const char *))objc_msgSend)(
-        nsStr, sel_registerName("stringWithUTF8String:"), "zizhan_postprocess_ycbcr_metal");
-    id fnPost = fnPostName ? ((id(*)(id, SEL, id))objc_msgSend)(lib, sel_registerName("newFunctionWithName:"), fnPostName) : nil;
-    id psoPost = fnPost ? ((id(*)(id, SEL, id, id *))objc_msgSend)(
-        dev, sel_registerName("newComputePipelineStateWithFunction:error:"), fnPost, &err) : nil;
-    id queue = pso ? ((id(*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue")) : nil;
+
+    id queue = ((id(*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue"));
     id rawBuf = queue ? ((id(*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
         dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)ZIZHAN_CAM_RAW10_XL_BYTES, 0ul) : nil;
     id paramBuf = rawBuf ? ((id(*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
         dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)sizeof(ZizhanCamMetalIspParams), 0ul) : nil;
-    /* MTLPixelFormatBGRA8Unorm = 80, MTLTextureUsageShaderRead|Write = 3, MTLStorageModeShared = 0 */
-    id tdesc = paramBuf ? ((id(*)(Class, SEL, unsigned long, unsigned long, unsigned long, BOOL))objc_msgSend)(
-        tdCls, sel_registerName("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
-        80ul, (unsigned long)ZIZHAN_CAM_OUT_W, (unsigned long)ZIZHAN_CAM_OUT_H, NO) : nil;
+    void *rawPtr = rawBuf ? ((void *(*)(id, SEL))objc_msgSend)(rawBuf, sel_registerName("contents")) : NULL;
+    void *paramPtr = paramBuf ? ((void *(*)(id, SEL))objc_msgSend)(paramBuf, sel_registerName("contents")) : NULL;
+
+    int chosenMode = 0;
+    id chosenPso1 = nil;
+    id chosenPso2 = nil;
+    id stageBuf = nil;
+    id outBuf = nil;
     id stageTex = nil;
     id outTex = nil;
-    if (tdesc) {
-        ((void(*)(id, SEL, unsigned long))objc_msgSend)(tdesc, sel_registerName("setUsage:"), 3ul);
-        ((void(*)(id, SEL, unsigned long))objc_msgSend)(tdesc, sel_registerName("setStorageMode:"), 0ul);
-        stageTex = ((id(*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("newTextureWithDescriptor:"), tdesc);
-        ((void(*)(id, SEL, unsigned long))objc_msgSend)(tdesc, sel_registerName("setUsage:"), 2ul);
-        outTex = ((id(*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("newTextureWithDescriptor:"), tdesc);
+    void *outPtr = NULL;
+    uint64_t warmupUs = 0ull;
+
+    if (queue && rawBuf && paramBuf && rawPtr && paramPtr && gZCamMetalIsp.bgra_scratch) {
+        const bool tryFusedFirst = boot_option("zizhan_cam_metal_fused=1") != 0;
+        const bool forceLegacyTex = boot_option("zizhan_cam_metal_tex=1") != 0;
+
+        /* Path A (optional opt-in): Single-pass threadgroup-fused linear BGRA buffer */
+        if (!forceLegacyTex && tryFusedFirst && chosenMode == 0) {
+            id pFused = zcam_metal_make_pso(dev, nsStr, lib, "zizhan_raw10_to_bgra_fused_metal");
+            id oBuf = pFused ? ((id(*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
+                dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)ZIZHAN_CAM_OUT_BYTES, 0ul) : nil;
+            void *oPtr = oBuf ? ((void *(*)(id, SEL))objc_msgSend)(oBuf, sel_registerName("contents")) : NULL;
+            if (pFused && oBuf && oPtr &&
+                zcam_metal_isp_warmup_mode(queue, 3, pFused, nil, rawBuf, rawPtr, paramBuf, paramPtr,
+                                           nil, oBuf, nil, nil, &warmupUs)) {
+                chosenMode = 3;
+                chosenPso1 = pFused;
+                outBuf = oBuf;
+                outPtr = oPtr;
+            } else {
+                zcam_mtl_release(&oBuf);
+                zcam_mtl_release(&pFused);
+            }
+        }
+
+        /* Path B (OBS-11 Default Fast Path): Zero-threadgroup 2-pass linear BGRA MTLBuffer.
+         * Eliminates MTLTexture getBytes: Vulkan staging copy and uses 3x3 Bayer downsampling. */
+        if (!forceLegacyTex && chosenMode == 0) {
+            id pBuf1 = zcam_metal_make_pso(dev, nsStr, lib, "zizhan_raw10_to_bgra_buf_metal");
+            id pBuf2 = pBuf1 ? zcam_metal_make_pso(dev, nsStr, lib, "zizhan_postprocess_ycbcr_buf_metal") : nil;
+            id sBuf = pBuf2 ? ((id(*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
+                dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)ZIZHAN_CAM_OUT_BYTES, 0ul) : nil;
+            id oBuf = sBuf ? ((id(*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
+                dev, sel_registerName("newBufferWithLength:options:"), (unsigned long)ZIZHAN_CAM_OUT_BYTES, 0ul) : nil;
+            void *oPtr = oBuf ? ((void *(*)(id, SEL))objc_msgSend)(oBuf, sel_registerName("contents")) : NULL;
+            if (pBuf1 && pBuf2 && sBuf && oBuf && oPtr &&
+                zcam_metal_isp_warmup_mode(queue, 2, pBuf1, pBuf2, rawBuf, rawPtr, paramBuf, paramPtr,
+                                           sBuf, oBuf, nil, nil, &warmupUs)) {
+                chosenMode = 2;
+                chosenPso1 = pBuf1;
+                chosenPso2 = pBuf2;
+                stageBuf = sBuf;
+                outBuf = oBuf;
+                outPtr = oPtr;
+            } else {
+                zcam_mtl_release(&oBuf);
+                zcam_mtl_release(&sBuf);
+                zcam_mtl_release(&pBuf2);
+                zcam_mtl_release(&pBuf1);
+            }
+        }
+
+        /* Path C (Legacy Safe Fallback): 2-pass BGRA8Unorm MTLTexture + getBytes: */
+        if (chosenMode == 0) {
+            id pTex1 = zcam_metal_make_pso(dev, nsStr, lib, "zizhan_raw10_to_bgra_metal");
+            id pTex2 = pTex1 ? zcam_metal_make_pso(dev, nsStr, lib, "zizhan_postprocess_ycbcr_metal") : nil;
+            id tdesc = pTex1 ? ((id(*)(Class, SEL, unsigned long, unsigned long, unsigned long, BOOL))objc_msgSend)(
+                tdCls, sel_registerName("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                80ul, (unsigned long)ZIZHAN_CAM_OUT_W, (unsigned long)ZIZHAN_CAM_OUT_H, NO) : nil;
+            id sTex = nil;
+            id oTex = nil;
+            if (tdesc) {
+                ((void(*)(id, SEL, unsigned long))objc_msgSend)(tdesc, sel_registerName("setUsage:"), 3ul);
+                ((void(*)(id, SEL, unsigned long))objc_msgSend)(tdesc, sel_registerName("setStorageMode:"), 0ul);
+                sTex = ((id(*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("newTextureWithDescriptor:"), tdesc);
+                ((void(*)(id, SEL, unsigned long))objc_msgSend)(tdesc, sel_registerName("setUsage:"), 2ul);
+                oTex = ((id(*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("newTextureWithDescriptor:"), tdesc);
+            }
+            if (!(pTex2 && sTex)) {
+                zcam_mtl_release(&pTex2);
+                zcam_mtl_release(&sTex);
+            }
+            if (pTex1 && oTex &&
+                zcam_metal_isp_warmup_mode(queue, 1, pTex1, pTex2, rawBuf, rawPtr, paramBuf, paramPtr,
+                                           nil, nil, sTex, oTex, &warmupUs)) {
+                chosenMode = 1;
+                chosenPso1 = pTex1;
+                chosenPso2 = pTex2;
+                stageTex = sTex;
+                outTex = oTex;
+            } else {
+                zcam_mtl_release(&oTex);
+                zcam_mtl_release(&sTex);
+                zcam_mtl_release(&pTex2);
+                zcam_mtl_release(&pTex1);
+            }
+        }
     }
-    if (fn) {
-        ((void(*)(id, SEL))objc_msgSend)(fn, sel_registerName("release"));
-    }
-    if (fnPost) {
-        ((void(*)(id, SEL))objc_msgSend)(fnPost, sel_registerName("release"));
-    }
-    ((void(*)(id, SEL))objc_msgSend)(lib, sel_registerName("release"));
-    if (!pso || !queue || !rawBuf || !paramBuf || !outTex || !gZCamMetalIsp.bgra_scratch) {
-        if (outTex) { ((void(*)(id, SEL))objc_msgSend)(outTex, sel_registerName("release")); }
-        if (stageTex) { ((void(*)(id, SEL))objc_msgSend)(stageTex, sel_registerName("release")); }
-        if (paramBuf) { ((void(*)(id, SEL))objc_msgSend)(paramBuf, sel_registerName("release")); }
-        if (rawBuf) { ((void(*)(id, SEL))objc_msgSend)(rawBuf, sel_registerName("release")); }
-        if (queue) { ((void(*)(id, SEL))objc_msgSend)(queue, sel_registerName("release")); }
-        if (psoPost) { ((void(*)(id, SEL))objc_msgSend)(psoPost, sel_registerName("release")); }
-        if (pso) { ((void(*)(id, SEL))objc_msgSend)(pso, sel_registerName("release")); }
-        ((void(*)(id, SEL))objc_msgSend)(dev, sel_registerName("release"));
+
+    zcam_mtl_release(&lib);
+    if (chosenMode == 0) {
+        zcam_mtl_release(&paramBuf);
+        zcam_mtl_release(&rawBuf);
+        zcam_mtl_release(&queue);
+        zcam_mtl_release(&dev);
         gZCamMetalIsp.init_state = -1;
         fprintf(stderr, "Zizhan avcap18: METAL_ISP pipeline/resource alloc failed -> CPU fallback\n");
         fflush(stderr);
         return;
     }
-    const bool hasPost = (psoPost != nil && stageTex != nil);
-    if (!hasPost) {
-        if (psoPost) { ((void(*)(id, SEL))objc_msgSend)(psoPost, sel_registerName("release")); psoPost = nil; }
-        if (stageTex) { ((void(*)(id, SEL))objc_msgSend)(stageTex, sel_registerName("release")); stageTex = nil; }
-    }
+
     gZCamMetalIsp.dev = dev;
-    gZCamMetalIsp.pso = pso;
-    gZCamMetalIsp.pso_post = psoPost;
+    gZCamMetalIsp.pipeline_mode = chosenMode;
+    gZCamMetalIsp.pso = chosenPso1;
+    gZCamMetalIsp.pso_post = chosenPso2;
     gZCamMetalIsp.queue = queue;
     gZCamMetalIsp.raw_buf = rawBuf;
     gZCamMetalIsp.param_buf = paramBuf;
+    gZCamMetalIsp.stage_buf = stageBuf;
+    gZCamMetalIsp.out_buf = outBuf;
     gZCamMetalIsp.stage_tex = stageTex;
     gZCamMetalIsp.out_tex = outTex;
+    gZCamMetalIsp.raw_ptr = rawPtr;
+    gZCamMetalIsp.param_ptr = paramPtr;
+    gZCamMetalIsp.out_ptr = outPtr;
     gZCamMetalIsp.init_state = 1;
     id dname = ((id(*)(id, SEL))objc_msgSend)(dev, sel_registerName("name"));
     const char *dn = dname ? ((const char *(*)(id, SEL))objc_msgSend)(dname, sel_registerName("UTF8String")) : "?";
-    fprintf(stderr, "Zizhan avcap18: METAL_ISP READY dev=%s out=%ux%u post=%u\n",
+    const char *modeStr = (chosenMode == 3) ? "fused" : ((chosenMode == 2) ? "buf2" : "tex2");
+    const unsigned postFlag = (chosenMode >= 2 || gZCamMetalIsp.pso_post != nil) ? 1u : 0u;
+    fprintf(stderr, "Zizhan avcap18: METAL_ISP READY dev=%s out=%ux%u post=%u mode=%s warmup_us=%llu\n",
             dn ? dn : "?", (unsigned)ZIZHAN_CAM_OUT_W, (unsigned)ZIZHAN_CAM_OUT_H,
-            gZCamMetalIsp.pso_post ? 1u : 0u);
+            postFlag, modeStr, (unsigned long long)warmupUs);
     fflush(stderr);
 }
 
@@ -1005,29 +1214,53 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
     if (gZCamMetalIsp.init_state == 1) {
         void *mtlPool = objc_autoreleasePoolPush();
         const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        void *rawPtr = ((void *(*)(id, SEL))objc_msgSend)(gZCamMetalIsp.raw_buf, sel_registerName("contents"));
-        void *prmPtr = ((void *(*)(id, SEL))objc_msgSend)(gZCamMetalIsp.param_buf, sel_registerName("contents"));
+        void *rawPtr = gZCamMetalIsp.raw_ptr;
+        void *prmPtr = gZCamMetalIsp.param_ptr;
         if (rawPtr && prmPtr) {
             memcpy(rawPtr, raw10, rawBytes);
             memcpy(prmPtr, &mp, sizeof(mp));
-            const bool twoPass = (gZCamMetalIsp.pso_post != nil && gZCamMetalIsp.stage_tex != nil);
+            const int mode = gZCamMetalIsp.pipeline_mode;
+            const bool hasPost = (mode >= 2 || (gZCamMetalIsp.pso_post != nil && gZCamMetalIsp.stage_tex != nil));
             id cb = ((id(*)(id, SEL))objc_msgSend)(gZCamMetalIsp.queue, sel_registerName("commandBuffer"));
             id enc = cb ? ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder")) : nil;
             if (enc) {
+                ZCamMTLSize tg = {16ul, 16ul, 1ul};
+                ZCamMTLSize grid = {(ZIZHAN_CAM_OUT_W + 15ul) / 16ul, (ZIZHAN_CAM_OUT_H + 15ul) / 16ul, 1ul};
                 ((void(*)(id, SEL, id))objc_msgSend)(enc, sel_registerName("setComputePipelineState:"), gZCamMetalIsp.pso);
                 ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
                     enc, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.raw_buf, 0ul, 0ul);
                 ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
                     enc, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.param_buf, 0ul, 1ul);
-                ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
-                    enc, sel_registerName("setTexture:atIndex:"),
-                    twoPass ? gZCamMetalIsp.stage_tex : gZCamMetalIsp.out_tex, 0ul);
-                ZCamMTLSize tg = {16ul, 16ul, 1ul};
-                ZCamMTLSize grid = {(ZIZHAN_CAM_OUT_W + 15ul) / 16ul, (ZIZHAN_CAM_OUT_H + 15ul) / 16ul, 1ul};
+                if (mode == 3) {
+                    ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                        enc, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.out_buf, 0ul, 2ul);
+                } else if (mode == 2) {
+                    ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                        enc, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.stage_buf, 0ul, 2ul);
+                } else {
+                    ((void(*)(id, SEL, id, unsigned long))objc_msgSend)(
+                        enc, sel_registerName("setTexture:atIndex:"),
+                        hasPost ? gZCamMetalIsp.stage_tex : gZCamMetalIsp.out_tex, 0ul);
+                }
                 ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
                     enc, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
                 ((void(*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
-                if (twoPass) {
+
+                if (mode == 2 && gZCamMetalIsp.pso_post) {
+                    id enc2 = ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder"));
+                    if (enc2) {
+                        ((void(*)(id, SEL, id))objc_msgSend)(enc2, sel_registerName("setComputePipelineState:"), gZCamMetalIsp.pso_post);
+                        ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                            enc2, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.stage_buf, 0ul, 0ul);
+                        ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                            enc2, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.out_buf, 0ul, 1ul);
+                        ((void(*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                            enc2, sel_registerName("setBuffer:offset:atIndex:"), gZCamMetalIsp.param_buf, 0ul, 2ul);
+                        ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
+                            enc2, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
+                        ((void(*)(id, SEL))objc_msgSend)(enc2, sel_registerName("endEncoding"));
+                    }
+                } else if (mode == 1 && hasPost) {
                     id enc2 = ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder"));
                     if (enc2) {
                         ((void(*)(id, SEL, id))objc_msgSend)(enc2, sel_registerName("setComputePipelineState:"), gZCamMetalIsp.pso_post);
@@ -1046,18 +1279,22 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
                 ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("waitUntilCompleted"));
                 unsigned long st = ((unsigned long(*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
                 if (st == 4ul) { /* MTLCommandBufferStatusCompleted */
-                    ZCamMTLRegion reg = {{0ul, 0ul, 0ul}, {ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H, 1ul}};
-                    ((void(*)(id, SEL, void *, unsigned long, ZCamMTLRegion, unsigned long))objc_msgSend)(
-                        gZCamMetalIsp.out_tex,
-                        sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
-                        outBgra, (unsigned long)ZIZHAN_CAM_OUT_STRIDE, reg, 0ul);
+                    if (mode >= 2 && gZCamMetalIsp.out_ptr) {
+                        memcpy(outBgra, gZCamMetalIsp.out_ptr, ZIZHAN_CAM_OUT_BYTES);
+                    } else {
+                        ZCamMTLRegion reg = {{0ul, 0ul, 0ul}, {ZIZHAN_CAM_OUT_W, ZIZHAN_CAM_OUT_H, 1ul}};
+                        ((void(*)(id, SEL, void *, unsigned long, ZCamMTLRegion, unsigned long))objc_msgSend)(
+                            gZCamMetalIsp.out_tex,
+                            sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+                            outBgra, (unsigned long)ZIZHAN_CAM_OUT_STRIDE, reg, 0ul);
+                    }
                     metalOk = true;
                     metalUs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000ull;
                     ++gZCamMetalIsp.metal_frames;
                     if (gZCamMetalIsp.metal_frames == 1u || (gZCamMetalIsp.metal_frames % 30u) == 0u) {
                         fprintf(stderr, "Zizhan avcap18: METAL_ISP frame#%u metal_us=%llu post=%u cb=%.2f sharp=%.2f dgain=%.2f awb=%.2f/%.2f\n",
                                 gZCamMetalIsp.metal_frames, (unsigned long long)metalUs,
-                                twoPass ? 1u : 0u, mp.chroma_blend, mp.sharp_k, mp.dgain, mp.awb_r, mp.awb_b);
+                                hasPost ? 1u : 0u, mp.chroma_blend, mp.sharp_k, mp.dgain, mp.awb_r, mp.awb_b);
                         fflush(stderr);
                     }
                 } else {

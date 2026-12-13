@@ -62,6 +62,8 @@ def main():
         "reboot-to-ipados.py",
         "build-m4-dualboot.py",
         "run-wave-outer-o3.py",
+        "obs11-camera-grader.py",
+        "post-replug-orchestrator.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

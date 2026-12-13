@@ -139,6 +139,142 @@ static inline uint32_t zscam_rec_audio_samples_due(uint64_t video_pts_us,
     return (uint32_t)delta;
 }
 
+/* Phase 55 (DU-173): Pure-C burst shutter, cross-lens retry generation guard, and
+ * serialized Photos/assetsd save gate. Prevents rapid burst taps from piling up concurrent
+ * 4 MiB RAW10/JPEG allocations or bombarding UIImageWriteToSavedPhotosAlbum concurrently,
+ * and drops late 450 ms retry frames that arrive after the user switched lenses. */
+#define ZSCAM_SHUTTER_COOLDOWN_US 250000ull   /* 250 ms inter-shot debounce */
+#define ZSCAM_SHUTTER_TIMEOUT_US  2500000ull  /* 2.5 s self-healing capture timeout */
+#define ZSCAM_SAVE_TIMEOUT_US     8000000ull  /* 8.0 s self-healing assetsd save timeout */
+#define ZSCAM_MAX_PENDING_SAVES   4u
+
+enum {
+    ZSCAM_SAVE_DROPPED_FULL = 0,
+    ZSCAM_SAVE_QUEUED       = 1,
+    ZSCAM_SAVE_DISPATCH_NOW = 2,
+};
+
+typedef struct {
+    uint32_t lens_gen;
+    uint32_t capture_gen;
+    uint8_t  capture_in_flight;
+    uint64_t capture_start_us;
+    uint64_t last_capture_us;
+    uint8_t  save_in_flight;
+    uint64_t save_start_us;
+    uint32_t save_pending;
+    uint32_t dropped_stale_lens;
+    uint32_t dropped_save_overflow;
+    uint32_t save_ok_count;
+    uint32_t save_err_count;
+} ZscamPhotoGate;
+
+static inline void zscam_photo_gate_init(ZscamPhotoGate *g) {
+    if (!g) {
+        return;
+    }
+    memset(g, 0, sizeof(*g));
+    g->lens_gen = 1u;
+}
+
+static inline void zscam_photo_gate_on_lens_switch(ZscamPhotoGate *g) {
+    if (!g) {
+        return;
+    }
+    g->lens_gen++;
+    if (g->lens_gen == 0u) {
+        g->lens_gen = 1u;
+    }
+    /* Release capture gate on lens switch so the new lens is immediately usable while
+     * any delayed retry callback from the previous lens fails the lens_gen check. */
+    g->capture_in_flight = 0u;
+    g->last_capture_us = 0ull;
+}
+
+static inline int zscam_photo_gate_try_begin(ZscamPhotoGate *g, uint64_t now_us) {
+    if (!g) {
+        return 0;
+    }
+    if (g->lens_gen == 0u) {
+        g->lens_gen = 1u;
+    }
+    if (g->capture_in_flight) {
+        if (now_us >= g->capture_start_us &&
+            (now_us - g->capture_start_us) < ZSCAM_SHUTTER_TIMEOUT_US) {
+            return 0;
+        }
+        g->capture_in_flight = 0u;
+    }
+    if (g->last_capture_us != 0ull && now_us >= g->last_capture_us &&
+        (now_us - g->last_capture_us) < ZSCAM_SHUTTER_COOLDOWN_US) {
+        return 0;
+    }
+    if (g->save_in_flight && g->save_pending >= ZSCAM_MAX_PENDING_SAVES &&
+        now_us >= g->save_start_us && (now_us - g->save_start_us) < ZSCAM_SAVE_TIMEOUT_US) {
+        return 0;
+    }
+    g->capture_in_flight = 1u;
+    g->capture_gen = g->lens_gen;
+    g->capture_start_us = now_us;
+    g->last_capture_us = now_us;
+    return 1;
+}
+
+static inline int zscam_photo_gate_finish_capture(ZscamPhotoGate *g, int has_valid_photo) {
+    if (!g) {
+        return 0;
+    }
+    g->capture_in_flight = 0u;
+    if (!has_valid_photo) {
+        return 0;
+    }
+    if (g->capture_gen != g->lens_gen) {
+        g->dropped_stale_lens++;
+        return 0;
+    }
+    return 1;
+}
+
+static inline int zscam_photo_gate_enqueue_save(ZscamPhotoGate *g, uint64_t now_us) {
+    if (!g) {
+        return ZSCAM_SAVE_DROPPED_FULL;
+    }
+    if (g->save_in_flight && now_us >= g->save_start_us &&
+        (now_us - g->save_start_us) >= ZSCAM_SAVE_TIMEOUT_US) {
+        g->save_in_flight = 0u;
+    }
+    if (!g->save_in_flight) {
+        g->save_in_flight = 1u;
+        g->save_start_us = now_us;
+        return ZSCAM_SAVE_DISPATCH_NOW;
+    }
+    if (g->save_pending < ZSCAM_MAX_PENDING_SAVES) {
+        g->save_pending++;
+        return ZSCAM_SAVE_QUEUED;
+    }
+    g->dropped_save_overflow++;
+    return ZSCAM_SAVE_DROPPED_FULL;
+}
+
+static inline int zscam_photo_gate_finish_save(ZscamPhotoGate *g, int ok, uint64_t now_us) {
+    if (!g) {
+        return 0;
+    }
+    if (ok) {
+        g->save_ok_count++;
+    } else {
+        g->save_err_count++;
+    }
+    if (g->save_pending > 0u) {
+        g->save_pending--;
+        g->save_in_flight = 1u;
+        g->save_start_us = now_us;
+        return 1;
+    }
+    g->save_in_flight = 0u;
+    return 0;
+}
+
 #ifndef ZIZHAN_STOCK_CAMERA_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -223,6 +359,10 @@ typedef struct {
     id rec_path;    /* NSString */
     id rec_last_thumb; /* UIImage */
     zavmux_state_t rec_avmux;
+    ZscamPhotoGate photo_gate;
+    id save_ring[ZSCAM_MAX_PENDING_SAVES];
+    uint32_t save_head;
+    uint32_t save_tail;
     char rec_dir_buf[256];
 } ZizhanStockCamState;
 
@@ -428,6 +568,7 @@ static void zscam_switch_lens(int tag) {
     ((void(*)(id, SEL))objc_msgSend)(g_zscam.session, sel_registerName("commitConfiguration"));
     g_zscam.active_tag = tag;
     g_zscam.active_dev = dev;
+    zscam_photo_gate_on_lens_switch(&g_zscam.photo_gate);
     zscam_update_ui();
     if (g_zscam.running_desired &&
         !((BOOL(*)(id, SEL))objc_msgSend)(g_zscam.session, sel_registerName("isRunning"))) {
@@ -452,6 +593,7 @@ static void zscam_setup_session(void) {
     g_zscam.session = ((id(*)(id, SEL))objc_msgSend)(
         ((id(*)(Class, SEL))objc_msgSend)(sess_cls, sel_registerName("alloc")),
         sel_registerName("init"));
+    zscam_photo_gate_init(&g_zscam.photo_gate);
     g_zscam.photo_out = ((id(*)(id, SEL))objc_msgSend)(
         ((id(*)(Class, SEL))objc_msgSend)(photo_cls, sel_registerName("alloc")),
         sel_registerName("init"));
@@ -1330,6 +1472,46 @@ static void zscam_on_af(id self, SEL _cmd) {
     }
 }
 
+static void zscam_dispatch_photo_save(id img) {
+    if (!img) {
+        return;
+    }
+    typedef void (*SaveFn)(id, id, SEL, void *);
+    SaveFn save_fn = (SaveFn)dlsym(RTLD_DEFAULT, "UIImageWriteToSavedPhotosAlbum");
+    if (!save_fn) {
+        (void)zscam_photo_gate_finish_save(&g_zscam.photo_gate, 0, zscam_mono_us());
+        return;
+    }
+    if (g_zscam.vc) {
+        save_fn(img, g_zscam.vc, sel_registerName("zscamPhotoSaveDone:didFinishSavingWithError:contextInfo:"), NULL);
+    } else {
+        save_fn(img, nil, NULL, NULL);
+        (void)zscam_photo_gate_finish_save(&g_zscam.photo_gate, 1, zscam_mono_us());
+    }
+}
+
+static void zscam_photo_save_done(id self, SEL _cmd, id img, id err, void *ctx) {
+    (void)self; (void)_cmd; (void)img; (void)ctx;
+    int ok = (err == nil) ? 1 : 0;
+    if (!ok) {
+        fprintf(stderr, "ZIZHAN_STOCK_CAMERA: PHOTO album_save err (ok=%u err=%u)\n",
+                g_zscam.photo_gate.save_ok_count, g_zscam.photo_gate.save_err_count + 1u);
+        fflush(stderr);
+    }
+    if (zscam_photo_gate_finish_save(&g_zscam.photo_gate, ok, zscam_mono_us())) {
+        uint32_t idx = g_zscam.save_head % ZSCAM_MAX_PENDING_SAVES;
+        id next_img = g_zscam.save_ring[idx];
+        g_zscam.save_ring[idx] = nil;
+        g_zscam.save_head++;
+        if (next_img) {
+            zscam_dispatch_photo_save(next_img);
+            ((void(*)(id, SEL))objc_msgSend)(next_img, sel_registerName("release"));
+        } else {
+            (void)zscam_photo_gate_finish_save(&g_zscam.photo_gate, 0, zscam_mono_us());
+        }
+    }
+}
+
 static void zscam_on_shutter(id self, SEL _cmd) {
     (void)_cmd;
     if (g_zscam.mode == ZSCAM_MODE_VIDEO) {
@@ -1341,6 +1523,9 @@ static void zscam_on_shutter(id self, SEL _cmd) {
         return;
     }
     if (!g_zscam.photo_out) {
+        return;
+    }
+    if (!zscam_photo_gate_try_begin(&g_zscam.photo_gate, zscam_mono_us())) {
         return;
     }
     if (g_zscam.flash_overlay) {
@@ -1355,6 +1540,7 @@ static void zscam_on_shutter(id self, SEL _cmd) {
     }
     Class set_cls = objc_lookUpClass("AVCapturePhotoSettings");
     if (!set_cls) {
+        (void)zscam_photo_gate_finish_capture(&g_zscam.photo_gate, 0);
         return;
     }
     id settings = ((id(*)(Class, SEL))objc_msgSend)(set_cls, sel_registerName("photoSettings"));
@@ -1363,17 +1549,19 @@ static void zscam_on_shutter(id self, SEL _cmd) {
 }
 
 static void zscam_photo_done(id self, SEL _cmd, id output, id photo, id err) {
-    (void)self; (void)_cmd; (void)output; (void)err;
-    if (!photo) {
+    (void)self; (void)_cmd; (void)output;
+    if (!photo || err) {
+        (void)zscam_photo_gate_finish_capture(&g_zscam.photo_gate, 0);
         return;
     }
     id data = ((id(*)(id, SEL))objc_msgSend)(photo, sel_registerName("fileDataRepresentation"));
     unsigned long len = data ? ((unsigned long(*)(id, SEL))objc_msgSend)(data, sel_registerName("length")) : 0ul;
+    if (!zscam_photo_gate_finish_capture(&g_zscam.photo_gate, (len > 1024ul) ? 1 : 0)) {
+        return;
+    }
     if (len > 1024ul) {
         Class im_cls = objc_lookUpClass("UIImage");
         id img = im_cls ? ((id(*)(Class, SEL, id))objc_msgSend)(im_cls, sel_registerName("imageWithData:"), data) : nil;
-        typedef void (*SaveFn)(id, id, SEL, void *);
-        SaveFn save_fn = (SaveFn)dlsym(RTLD_DEFAULT, "UIImageWriteToSavedPhotosAlbum");
         if (img && g_zscam.thumb_view) {
             ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.thumb_view, sel_registerName("setImage:"), img);
         }
@@ -1383,14 +1571,22 @@ static void zscam_photo_done(id self, SEL _cmd, id output, id photo, id err) {
             if (old_img) {
                 ((void(*)(id, SEL))objc_msgSend)(old_img, sel_registerName("release"));
             }
-        }
-        if (img && save_fn) {
-            save_fn(img, nil, NULL, NULL);
+            int sq = zscam_photo_gate_enqueue_save(&g_zscam.photo_gate, zscam_mono_us());
+            if (sq == ZSCAM_SAVE_DISPATCH_NOW) {
+                zscam_dispatch_photo_save(img);
+            } else if (sq == ZSCAM_SAVE_QUEUED) {
+                uint32_t idx = g_zscam.save_tail % ZSCAM_MAX_PENDING_SAVES;
+                if (g_zscam.save_ring[idx]) {
+                    ((void(*)(id, SEL))objc_msgSend)(g_zscam.save_ring[idx], sel_registerName("release"));
+                }
+                g_zscam.save_ring[idx] = ((id(*)(id, SEL))objc_msgSend)(img, sel_registerName("retain"));
+                g_zscam.save_tail++;
+            }
         }
         g_zscam.saved_count++;
         zscam_update_ui();
-        fprintf(stderr, "ZIZHAN_STOCK_CAMERA: PHOTO saved=%luB lens=%d count=%u\n",
-                len, g_zscam.active_tag, g_zscam.saved_count);
+        fprintf(stderr, "ZIZHAN_STOCK_CAMERA: PHOTO saved=%luB lens=%d count=%u pending=%u\n",
+                len, g_zscam.active_tag, g_zscam.saved_count, g_zscam.photo_gate.save_pending);
         fflush(stderr);
     }
 }
@@ -1550,6 +1746,8 @@ static Class zscam_register_vc_class(void) {
     class_addMethod(cls, sel_registerName("zscamOnClosePreview"), (IMP)zscam_on_close_preview, "v@:");
     class_addMethod(cls, sel_registerName("captureOutput:didFinishProcessingPhoto:error:"),
                     (IMP)zscam_photo_done, "v@:@@@");
+    class_addMethod(cls, sel_registerName("zscamPhotoSaveDone:didFinishSavingWithError:contextInfo:"),
+                    (IMP)zscam_photo_save_done, "v@:@@^v");
     class_addMethod(cls, sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:"),
                     (IMP)zscam_video_sample, "v@:@^v@");
     class_addMethod(cls, sel_registerName("captureOutput:didOutputMetadataObjects:fromConnection:"),

@@ -188,10 +188,23 @@ static inline uint64_t zizhan_audio_hal_reconcile_write_cursor(
     }
 
     uint64_t zero_origin = __atomic_load_n(&st->zero_origin, __ATOMIC_ACQUIRE);
+    uint64_t elapsed = zizhan_audio_hal_elapsed_frames(now_host, anchor, ticks_per_frame);
+    uint64_t timeline_head = zero_origin;
+    if (have_written && written > timeline_head) {
+        timeline_head = written;
+    }
+    uint64_t live_ceiling = timeline_head;
+    if (elapsed > live_ceiling) {
+        live_ceiling = elapsed;
+    }
     uint64_t cursor = requested_sample_time;
+    uint64_t forward_jump = (cursor > live_ceiling) ? (cursor - live_ceiling) : 0ull;
     if ((seq_changed && written == 0ull) ||
-        (have_written && written == 0ull && cursor > zero_origin + ZIZHAN_AUDIO_RING_FRAMES)) {
-        cursor = zero_origin;
+        (have_written && forward_jump > ZIZHAN_AUDIO_RING_FRAMES)) {
+        cursor = (seq_changed && written == 0ull) ? zero_origin : timeline_head;
+        if (!seq_changed && written > 0ull) {
+            (void)__atomic_add_fetch(&st->zero_seed, 1ull, __ATOMIC_ACQ_REL);
+        }
     } else if (have_written && cursor + (uint64_t)frames <= written) {
         cursor = written;
         if (!seq_changed && written - requested_sample_time > ZIZHAN_AUDIO_RING_FRAMES) {

@@ -1241,6 +1241,13 @@ def _extract_camera_imx766(console_text: str) -> dict[str, Any]:
     if locked_ife0:
         buf_done_seen = True
     fallback_count = len(re.findall(r"IMX766 CSIPHY0[^\r\n]*fallback to OV13B10", console_text))
+    raw10_modes = [int(x) for x in re.findall(r"ZIZHAN_CAM_STREAM:\s+raw10_mode=(\d+)", console_text)]
+    isp_hw1 = re.findall(r"ZIZHAN_CAM_ISP:\s+req=\d+\s+hw=1\s+raw10=(\d+)\s+isp_us=(\d+)", console_text)
+    isp_hw1_raw10_frames = sum(1 for r10, _ in isp_hw1 if int(r10) != 0)
+    isp_hw1_us = sorted(int(us) for _, us in isp_hw1)
+    isp_hw1_us_p50 = isp_hw1_us[len(isp_hw1_us) // 2] if isp_hw1_us else 0
+    af_locks = re.findall(r"ZIZHAN_CAM_AF:\s+LOCKED\s+dac=(\d+)[^\r\n]*discarded=(\d+)", console_text)
+    closed_hw1 = re.findall(r"ZIZHAN_CAM_STREAM:\s+CLOSED\s+want_pos=\d+\s+hw_pos=1\s+frames=(\d+)\s+loops=(\d+)", console_text)
     return {
         "imx766_diag_count": len(diag_lines),
         "imx766_ife0_diag_count": len(ife_lines),
@@ -1253,21 +1260,34 @@ def _extract_camera_imx766(console_text: str) -> dict[str, Any]:
         "imx766_dram_words_nonzero": dram_words_nonzero,
         "imx766_locked_ife0": locked_ife0,
         "ov13b10_fallback_count": fallback_count,
+        "imx766_raw10_mode_max": max(raw10_modes) if raw10_modes else 0,
+        "imx766_isp_samples": len(isp_hw1),
+        "imx766_raw10_frames": isp_hw1_raw10_frames,
+        "imx766_isp_us_p50": isp_hw1_us_p50,
+        "imx766_af_locked_count": len(af_locks),
+        "imx766_af_discarded_max": max((int(d) for _, d in af_locks), default=0),
+        "imx766_closed_frames_max": max((int(f) for f, _ in closed_hw1), default=0),
     }
 
 
 def _extract_outer_native(console_text: str) -> dict[str, Any]:
-    """Extract O-1/O-3 native 1080x2520 outer display & 1:1 outer touch telemetry."""
+    """Extract O-1/O-2/O-3 native 1080x2520 outer display & 1:1 outer touch telemetry."""
     reg_m = re.search(r"ZIZHAN_OUTER_NATIVE:\s+REGISTERED[^\r\n]*zizhan_outer_native=(\d+)", console_text)
     mode_registered = int(reg_m.group(1)) if reg_m else 0
     timing_pub = len(re.findall(r"O-3 single TimingElement published", console_text))
     soft_reload = len(re.findall(r"O-3 soft-reload backboardd", console_text))
+    o2_registered = "O-2 secondary dispext0 registered" in console_text
+    o2_swaps = [int(x) for x in re.findall(r"O-2 dispext0 swap #(\d+)", console_text)]
+    o2_hotplug = len(re.findall(r"O-2 dispext0 hotplug\b", console_text))
     frame_nums = [int(x) for x in re.findall(r"ZIZHAN_OUTER_NATIVE:\s+frame\s+#(\d+)", console_text)]
     touch_down_hits = re.findall(r"ZIZHAN_OUTER_TOUCH_LIVE:\s+DOWN\s+events=(\d+)\s+posted=(\d+)", console_text)
     touch_events = sum(int(e) for e, _ in touch_down_hits)
     touch_posted = sum(int(p) for _, p in touch_down_hits)
     return {
         "mode_registered": mode_registered,
+        "o2_dispext0_registered": o2_registered,
+        "o2_dispext0_swap_max": max(o2_swaps) if o2_swaps else 0,
+        "o2_hotplug_count": o2_hotplug,
         "o3_timing_published_count": timing_pub,
         "o3_soft_reload_count": soft_reload,
         "native_frame_max": max(frame_nums) if frame_nums else 0,

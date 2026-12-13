@@ -89,6 +89,7 @@ class OuterO2Client:
         self.base = f"http://{host}:{port}"
         self.token = token
         self.timeout_s = timeout_s
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _req(self, method: str, path: str, body: bytes | None = None) -> tuple[int, dict, bytes]:
         headers = {}
@@ -97,7 +98,7 @@ class OuterO2Client:
         if body is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self.base + path, data=body, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+        with self.opener.open(req, timeout=self.timeout_s) as resp:
             return resp.status, dict(resp.headers.items()), resp.read()
 
     def status(self) -> dict:

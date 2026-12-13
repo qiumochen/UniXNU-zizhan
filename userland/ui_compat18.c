@@ -5878,12 +5878,28 @@ static BOOL zizhan_bili_avas_set_active(id self, SEL _cmd, BOOL active, unsigned
                   ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))gOrigBiliAvasSetActive)(
                         self, _cmd, active, opts, ep)
                   : YES;
+    long code = 0;
+    if (!ok && *ep && method_abi(class_getInstanceMethod(object_getClass(*ep), sel_registerName("code")), "q", 0, "")) {
+        code = ((long(*)(id, SEL))objc_msgSend)(*ep, sel_registerName("code"));
+    }
+    if (zizhan_audio_should_retry_activate(active != NO, ok != NO, code, 0u,
+                                           boot_option("zizhan_no_audio_retry=1"))) {
+        usleep(50000);
+        *ep = nil;
+        ok = gOrigBiliAvasSetActive
+                 ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))gOrigBiliAvasSetActive)(
+                       self, _cmd, active, opts, ep)
+                 : YES;
+        long code2 = 0;
+        if (!ok && *ep && method_abi(class_getInstanceMethod(object_getClass(*ep), sel_registerName("code")), "q", 0, "")) {
+            code2 = ((long(*)(id, SEL))objc_msgSend)(*ep, sel_registerName("code"));
+        }
+        fprintf(stderr, "ZIZHAN_BILI_AUDIO: retry_activate err=%ld -> ok=%d err2=%ld\n",
+                code, ok ? 1 : 0, code2);
+        code = code2;
+    }
     static atomic_uint actLogs = 0;
     if (atomic_fetch_add(&actLogs, 1u) < 8u) {
-        long code = 0;
-        if (*ep && method_abi(class_getInstanceMethod(object_getClass(*ep), sel_registerName("code")), "q", 0, "")) {
-            code = ((long(*)(id, SEL))objc_msgSend)(*ep, sel_registerName("code"));
-        }
         fprintf(stderr, "ZIZHAN_BILI_AUDIO: setActive=%d opts=0x%lx ok=%d err=%ld\n",
                 active ? 1 : 0, opts, ok ? 1 : 0, code);
     }

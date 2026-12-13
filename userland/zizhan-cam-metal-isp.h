@@ -42,7 +42,8 @@ typedef struct {
 
 /* Compute ISO-adaptive Metal SoftISP v2 post-processing weights matching CPU SoftISP v2:
  *  - chroma_blend in [0.50 .. 0.9375]: heavy 3x3 Cb/Cr speckle suppression at high ISO
- *  - sharp_k in {0.3125 (<2x), 0.1875 (<4x), 0.0 (>=4x)}: Y-only unsharp mask at low/mid ISO
+ *  - sharp_k in [0.0 .. 0.3125]: continuous piecewise-linear ramp across 1.5x..5x gain
+ *    (eliminates step-pumping flicker across night/indoor/daylight AE boundaries)
  *  - luma_coring in [0.0 .. 0.0156]: F-05 chroma-neutral dark noise floor above 2x gain */
 static inline void zizhan_cam_metal_isp_fill_iso_params(
     uint32_t analog_gain_q8, float *out_chroma_blend, float *out_sharp_k, float *out_luma_coring)
@@ -56,10 +57,14 @@ static inline void zizhan_cam_metal_isp_fill_iso_params(
         c_blend_q8 = 240u;
     }
     float sharp_k = 0.0f;
-    if (gain < 512u) {
+    if (gain <= 384u) {
         sharp_k = 5.0f / 16.0f;
-    } else if (gain < 1024u) {
-        sharp_k = 3.0f / 16.0f;
+    } else if (gain < 640u) {
+        float t = (float)(gain - 384u) / 256.0f;
+        sharp_k = (5.0f / 16.0f) - t * (2.0f / 16.0f);
+    } else if (gain < 1280u) {
+        float t = (float)(gain - 640u) / 640.0f;
+        sharp_k = (3.0f / 16.0f) * (1.0f - t);
     }
     float coring = 0.0f;
     if (gain > 512u) {
@@ -78,6 +83,145 @@ static inline void zizhan_cam_metal_isp_fill_iso_params(
     if (out_luma_coring) {
         *out_luma_coring = coring;
     }
+}
+
+/* OBS-11 (Phase 56): Userland temporal AWB / exposure / ISO smoother for Metal SoftISP.
+ * Eliminates single-frame color pops and gain breathing during dark <-> bright transitions
+ * while instantaneously re-anchoring on lens switches (hw_pos change) or stream restarts
+ * (seq reset/jump > 10) so previous-lens white balance never bleeds into the new camera. */
+typedef struct {
+    uint8_t  initialized;
+    uint8_t  last_hw_pos;
+    uint32_t last_seq;
+    float    awb_r;
+    float    awb_b;
+    float    dgain;
+    float    analog_gain_q8;
+} ZizhanCamMetalSmoothState;
+
+static inline float zizhan_cam_metal_clampf(float v, float lo, float hi, float fallback)
+{
+    if (!(v == v)) {
+        return fallback;
+    }
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+static inline float zizhan_cam_metal_slew_step(float cur, float target, float alpha, float max_step)
+{
+    float delta = (target - cur) * alpha;
+    if (delta > max_step) {
+        delta = max_step;
+    } else if (delta < -max_step) {
+        delta = -max_step;
+    }
+    return cur + delta;
+}
+
+/* Advance temporal smoother by one frame. Returns 1 if state re-anchored on this frame
+ * (first frame, lens change, or stream restart), 0 on normal smoothed frame. */
+static inline int zizhan_cam_metal_isp_smooth_step(
+    ZizhanCamMetalSmoothState *st,
+    uint8_t hw_pos,
+    uint32_t seq,
+    uint16_t mean_luma8,
+    uint16_t in_awb_r_q8,
+    uint16_t in_awb_b_q8,
+    float in_dgain,
+    uint32_t in_analog_gain_q8,
+    uint16_t *out_awb_r_q8,
+    uint16_t *out_awb_b_q8,
+    float *out_awb_r,
+    float *out_awb_b,
+    float *out_dgain,
+    uint32_t *out_analog_gain_q8)
+{
+    const float raw_r = (in_awb_r_q8 > 0u) ? ((float)in_awb_r_q8 / 256.0f) : 1.0f;
+    const float raw_b = (in_awb_b_q8 > 0u) ? ((float)in_awb_b_q8 / 256.0f) : 1.0f;
+    const float tgt_r = zizhan_cam_metal_clampf(raw_r, 0.95f, 3.25f, 1.0f);
+    const float tgt_b = zizhan_cam_metal_clampf(raw_b, 0.95f, 3.25f, 1.0f);
+    const float tgt_dg = zizhan_cam_metal_clampf(in_dgain, 0.5f, 24.0f, 1.0f);
+    const float tgt_iso = zizhan_cam_metal_clampf(
+        (float)(in_analog_gain_q8 >= 256u ? in_analog_gain_q8 : 256u), 256.0f, 65536.0f, 256.0f);
+
+    int reanchored = 1;
+    if (st) {
+        const int same_stream = (st->initialized != 0u &&
+                                 st->last_hw_pos == hw_pos &&
+                                 seq > st->last_seq &&
+                                 (seq - st->last_seq) <= 10u);
+        if (!same_stream) {
+            st->initialized = 1u;
+            st->last_hw_pos = hw_pos;
+            st->last_seq = seq;
+            st->awb_r = tgt_r;
+            st->awb_b = tgt_b;
+            st->dgain = tgt_dg;
+            st->analog_gain_q8 = tgt_iso;
+            reanchored = 1;
+        } else {
+            const int low_light = (mean_luma8 < 18u);
+            const float alpha_awb = low_light ? 0.15f : 0.28f;
+            const float max_awb = low_light ? 0.06f : 0.14f;
+            st->awb_r = zizhan_cam_metal_clampf(
+                zizhan_cam_metal_slew_step(st->awb_r, tgt_r, alpha_awb, max_awb),
+                0.95f, 3.25f, tgt_r);
+            st->awb_b = zizhan_cam_metal_clampf(
+                zizhan_cam_metal_slew_step(st->awb_b, tgt_b, alpha_awb, max_awb),
+                0.95f, 3.25f, tgt_b);
+
+            float next_dg = st->dgain + (tgt_dg - st->dgain) * 0.30f;
+            const float dg_lo = st->dgain * 0.82f;
+            const float dg_hi = st->dgain * 1.22f;
+            if (next_dg < dg_lo) {
+                next_dg = dg_lo;
+            } else if (next_dg > dg_hi) {
+                next_dg = dg_hi;
+            }
+            st->dgain = zizhan_cam_metal_clampf(next_dg, 0.5f, 24.0f, tgt_dg);
+
+            float max_iso_step = st->analog_gain_q8 * 0.20f;
+            if (max_iso_step < 128.0f) {
+                max_iso_step = 128.0f;
+            }
+            st->analog_gain_q8 = zizhan_cam_metal_clampf(
+                zizhan_cam_metal_slew_step(st->analog_gain_q8, tgt_iso, 0.25f, max_iso_step),
+                256.0f, 65536.0f, tgt_iso);
+            st->last_seq = seq;
+            reanchored = 0;
+        }
+    }
+
+    const float eff_r = st ? st->awb_r : tgt_r;
+    const float eff_b = st ? st->awb_b : tgt_b;
+    const float eff_dg = st ? st->dgain : tgt_dg;
+    const float eff_iso = st ? st->analog_gain_q8 : tgt_iso;
+
+    if (out_awb_r) {
+        *out_awb_r = eff_r;
+    }
+    if (out_awb_b) {
+        *out_awb_b = eff_b;
+    }
+    if (out_awb_r_q8) {
+        *out_awb_r_q8 = (uint16_t)(eff_r * 256.0f + 0.5f);
+    }
+    if (out_awb_b_q8) {
+        *out_awb_b_q8 = (uint16_t)(eff_b * 256.0f + 0.5f);
+    }
+    if (out_dgain) {
+        *out_dgain = eff_dg;
+    }
+    if (out_analog_gain_q8) {
+        *out_analog_gain_q8 = (uint32_t)(eff_iso + 0.5f);
+    }
+    return reanchored;
 }
 
 static const char kZizhanCamMetalIspMsl[] =

@@ -383,6 +383,34 @@ static void check_multi_app_silent_focus_and_interruption(void)
     }
 }
 
+static void check_wake_foreground_activate_retry(void)
+{
+    /* Phase 56: bounded 1-shot retry on transient wake/foreground AVAudioSession activation errors. */
+    const long transient_errs[] = {
+        ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING,
+        ZIZHAN_AVAS_ERR_CANNOT_INTERRUPT_OTHERS,
+        ZIZHAN_AVAS_ERR_RESOURCE_NOT_AVAIL,
+        ZIZHAN_AVAS_ERR_MEDIA_SERVICES_FAILED,
+        ZIZHAN_AVAS_ERR_NOT_INITIALIZED,
+        ZIZHAN_AVAS_ERR_UNSPECIFIED,
+    };
+    for (size_t i = 0; i < sizeof(transient_errs) / sizeof(transient_errs[0]); ++i) {
+        const long err = transient_errs[i];
+        assert(zizhan_audio_is_transient_activate_error(err));
+        assert(zizhan_audio_should_retry_activate(true, false, err, 0u, false));
+        /* Strictly bounded to 1 attempt; never retry deactivation, success, or when opted out. */
+        assert(!zizhan_audio_should_retry_activate(true, false, err, 1u, false));
+        assert(!zizhan_audio_should_retry_activate(false, false, err, 0u, false));
+        assert(!zizhan_audio_should_retry_activate(true, true, err, 0u, false));
+        assert(!zizhan_audio_should_retry_activate(true, false, err, 0u, true));
+    }
+    /* Non-transient errors (permission denied / invalid category / zero) must never retry. */
+    assert(!zizhan_audio_is_transient_activate_error(0L));
+    assert(!zizhan_audio_is_transient_activate_error(-1L));
+    assert(!zizhan_audio_is_transient_activate_error(560161140L)); /* '!pri' / permission */
+    assert(!zizhan_audio_should_retry_activate(true, false, 560161140L, 0u, false));
+}
+
 int main(void)
 {
     check_constants();
@@ -393,6 +421,7 @@ int main(void)
     check_hook_plan();
     check_names();
     check_multi_app_silent_focus_and_interruption();
-    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, opt-outs remove hooks");
+    check_wake_foreground_activate_retry();
+    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, wake activate retry, opt-outs remove hooks");
     return 0;
 }

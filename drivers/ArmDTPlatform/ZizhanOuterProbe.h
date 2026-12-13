@@ -1085,16 +1085,14 @@ static void cover_desktop_worker(void *, wait_result_t) {
       }
       const uint32_t outer_cfg_pk = pong_mfb_outer_native_enabled();
       const uint32_t native_frames_pk = __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE);
-      const bool skip_clock_pk = (zizhan_outer_native_skip_legacy_clock_on_wake(outer_cfg_pk, native_frames_pk) != 0);
-      const bool o3_mode = (outer_cfg_pk == 3u);
       const int disp_now = zizhan_display_power_state ? zizhan_display_power_state() : -1;
-      if (cur_view == 0u) {
-        if (skip_clock_pk) {
-          switch_to_desktop();
-        } else {
-          wake_cover_clock("power-key-on");
-        }
-      } else if ((o3_mode || zizhan_outer_native_is_o2_active(outer_cfg_pk, native_frames_pk)) && disp_now == 0) {
+      const uint32_t pk_act = zizhan_outer_native_power_key_plan(
+          outer_cfg_pk, cur_view, native_frames_pk, disp_now);
+      if (pk_act == ZIZHAN_OUTER_PK_WAKE_DESKTOP) {
+        switch_to_desktop();
+      } else if (pk_act == ZIZHAN_OUTER_PK_WAKE_CLOCK) {
+        wake_cover_clock("power-key-on");
+      } else if (pk_act == ZIZHAN_OUTER_PK_WAKE_DISPLAY_ONLY) {
         __atomic_store_n(&desktop_enter_ms, mono_ms(), __ATOMIC_RELEASE);
         pong_touch_post(4u, 0u, 0, 0);
         IOSleep(80);
@@ -1305,7 +1303,7 @@ static void cover_desktop_worker(void *, wait_result_t) {
 }
 
 static int native_outer_present(const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride) {
-  if (!pixels || !init()) {
+  if (!pixels || !zizhan_outer_native_o2_should_present(1u, __atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE)) || !init()) {
     return 0;
   }
   const uint32_t sc_q8 = cover_scale_q8();
@@ -1400,9 +1398,11 @@ extern "C" void zizhan_outer_fold_show(int closed) {
     const uint32_t was_closed = __atomic_exchange_n(&fold::lid_closed, 1u, __ATOMIC_ACQ_REL);
     if (!was_closed) {
       __atomic_store_n(&fold::cover_power_clicks, 0u, __ATOMIC_RELEASE);
-      /* OUTER-04: Fold-close always enters the outer lock-screen clock (active_view=1) first unless
-       * explicit direct-desktop diagnostic mode (zizhan_outer_direct=1 / synth=1) is requested. */
-      const uint32_t view = fold::direct_desktop_on_fold ? fold::desktop_target_view() : 1u;
+      /* OUTER-04 / DU-812: Legacy modes enter lock-screen clock first unless direct_desktop=1;
+       * O-2/O-3 enter desktop view directly so dispext0 hotplug fires immediately without old-clock flash. */
+      const uint32_t outer_cfg = pong_mfb_outer_native_enabled();
+      const uint32_t view = zizhan_outer_native_fold_close_target_view(
+          outer_cfg, fold::direct_desktop_on_fold, fold::desktop_target_view());
       if (view == 1u) {
         fold::arm_clock_window();
       } else {

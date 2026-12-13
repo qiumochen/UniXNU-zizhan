@@ -2,12 +2,13 @@ diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobil
 index ad78718..fadb4cc 100644
 --- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-@@ -230,7 +230,7 @@ canDrawLinearBGRA(const MiniIOSurface * surface)
+@@ -230,7 +230,8 @@ canDrawLinearBGRA(const MiniIOSurface * surface)
  
  struct RowJob;
  
 -static IORegistryEntry * createDisplayNode(void);
 +static IORegistryEntry * createDisplayNode(const char * nodeName);
++static volatile uint32_t gSecondaryConnected = 1;
  class IOMobileFramebufferUserClient;
  
  class IOMobileFramebuffer : public IOService
@@ -113,14 +114,15 @@ index ad78718..fadb4cc 100644
  	if (fStartingDisplayNode == NULL) {
  		IOLog("MiniIOMobileFramebuffer: incomplete display DT node; service not published\n");
  		return failStart(provider);
-@@ -1156,6 +1228,28 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1156,6 +1229,29 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  	 * No CPU writes may race an outstanding GPU copy after a timeout. */
  	bool gpuFrame=false;
  	fLatchAsync=false;
 +	if (fIsSecondary) {
 +		MiniIOSurface * outerBase = surfaces[0];
 +		pong_outer_native_present_fn outerFn = __atomic_load_n(&gOuterPresentFn, __ATOMIC_ACQUIRE);
-+		if (surfacesReady && outerBase && canDrawLinearBGRA(outerBase)) {
++		const uint32_t secConn = __atomic_load_n(&gSecondaryConnected, __ATOMIC_ACQUIRE);
++		if (secConn != 0u && surfacesReady && outerBase && canDrawLinearBGRA(outerBase)) {
 +			static unsigned o2Swaps = 0;
 +			const unsigned n = ++o2Swaps;
 +			if (n <= 8 || (n % 120) == 0) {
@@ -142,7 +144,7 @@ index ad78718..fadb4cc 100644
  	if (gOuterNative != 0 && fActiveTimingID == kFBTimingOuterID) {
  		MiniIOSurface * outerBase = surfaces[0];
  		pong_outer_native_present_fn outerFn = __atomic_load_n(&gOuterPresentFn, __ATOMIC_ACQUIRE);
-@@ -1458,6 +1552,12 @@ IOMobileFramebufferUserClient::start(IOService * provider)
+@@ -1458,6 +1554,12 @@ IOMobileFramebufferUserClient::start(IOService * provider)
  	}
  	fLock = IOLockAlloc();
  	fVSyncCall = thread_call_allocate(&IOMobileFramebufferUserClient::vsyncFired, this);
@@ -155,15 +157,6 @@ index ad78718..fadb4cc 100644
  	return fLock != NULL && fVSyncCall != NULL;
  }
  
-@@ -1655,6 +1755,8 @@ IOMobileFramebufferUserClient::notifyHotPlug(uint64_t value)
- 	}
- }
- 
-+static volatile uint32_t gSecondaryConnected = 1;
-+
- // zizhan POWER-02: default-off bounded observation; S3 executor is a separate weak hook.
- extern "C" void zizhan_display_power_observe(uint32_t,const uint64_t *,size_t) __attribute__((weak_import));
- extern "C" int zizhan_display_power_request(uint32_t,const uint64_t *,size_t) __attribute__((weak_import));
 @@ -1695,7 +1797,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (args->scalarOutputCount < 1) {
  			return kIOReturnBadArgument;
@@ -279,13 +272,16 @@ index ad78718..fadb4cc 100644
  static volatile uint32_t gWantedOuterMode = kFBTimingID;
  
  extern "C" uint32_t
-@@ -2008,6 +2146,27 @@ pong_mfb_set_outer_mode(uint32_t timing_id)
+@@ -2008,6 +2146,30 @@ pong_mfb_set_outer_mode(uint32_t timing_id)
  	if (fb == NULL || fb->fLock == NULL) {
  		return ENODEV;
  	}
 +	if (gOuterNative == 2) {
 +		const uint32_t conn = (timing_id == kFBTimingOuterID) ? 1u : 0u;
-+		__atomic_store_n(&gSecondaryConnected, conn, __ATOMIC_RELEASE);
++		const uint32_t prevConn = __atomic_exchange_n(&gSecondaryConnected, conn, __ATOMIC_ACQ_REL);
++		if (prevConn == conn) {
++			return 0;
++		}
 +		IOMobileFramebuffer * sec = __atomic_load_n(&gSecondaryFB, __ATOMIC_ACQUIRE);
 +		IOMobileFramebufferUserClient * hp = NULL;
 +		if (sec != NULL && sec->fLock != NULL) {
@@ -307,7 +303,7 @@ index ad78718..fadb4cc 100644
  	if (gOuterNative == 3) {
  		uint32_t newW = 0, newH = 0;
  		MiniIOSurface * oldDef = NULL;
-@@ -2100,6 +2259,21 @@ MiniIOMobileFramebufferStart(IOService * provider)
+@@ -2100,6 +2263,21 @@ MiniIOMobileFramebufferStart(IOService * provider)
  #if XNU_PONG_BACKLIGHT
  		pong_backlight_start(fb);
  #endif

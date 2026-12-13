@@ -127,6 +127,58 @@ int main() {
   assert(zizhan_outer_native_skip_legacy_clock_on_wake(3u, 0u) == 1);
   assert(zizhan_outer_native_suppress_legacy_blit(3u, 1u, 0u) == 1);
 
+  /* 8. Fold-close target view, rapid fold/unfold hotplug dedup, power-key & notification wake state machine */
+  /* Legacy (cfg=0) and O-1 (cfg=1) preserve lock-clock default when direct_desktop=0 */
+  assert(zizhan_outer_native_fold_close_target_view(0u, 0u, 3u) == 1u);
+  assert(zizhan_outer_native_fold_close_target_view(0u, 1u, 3u) == 3u);
+  assert(zizhan_outer_native_fold_close_target_view(1u, 0u, 3u) == 1u);
+  /* O-2 (cfg=2) and O-3 (cfg=3) enter desktop directly on fold-close so dispext0 connects without old-clock flash */
+  assert(zizhan_outer_native_fold_close_target_view(2u, 0u, 3u) == 3u);
+  assert(zizhan_outer_native_fold_close_target_view(2u, 0u, 2u) == 2u);
+  assert(zizhan_outer_native_fold_close_target_view(3u, 0u, 3u) == 3u);
+
+  /* Rapid 20-cycle fold/unfold + duplicate signal idempotency */
+  uint32_t conn = 0u;
+  uint32_t emitted = 0u;
+  for (int cyc = 0; cyc < 20; ++cyc) {
+    uint32_t next = 0u;
+    /* Fold close -> emits once; duplicate fold close -> suppressed (0) */
+    assert(zizhan_outer_native_hotplug_transition(conn, ZIZHAN_MFB_TIMING_OUTER, &next) == 1);
+    assert(next == 1u);
+    conn = next;
+    ++emitted;
+    assert(zizhan_outer_native_hotplug_transition(conn, ZIZHAN_MFB_TIMING_OUTER, &next) == 0);
+    assert(next == 1u);
+    assert(zizhan_outer_native_o2_should_present(conn, 1u) == 1);
+    assert(zizhan_outer_native_o2_should_present(conn, 0u) == 0);
+    /* Fold open -> emits once; duplicate fold open -> suppressed (0) */
+    assert(zizhan_outer_native_hotplug_transition(conn, ZIZHAN_MFB_TIMING_INNER, &next) == 1);
+    assert(next == 0u);
+    conn = next;
+    ++emitted;
+    assert(zizhan_outer_native_hotplug_transition(conn, ZIZHAN_MFB_TIMING_INNER, &next) == 0);
+    assert(next == 0u);
+    assert(zizhan_outer_native_o2_should_present(conn, 1u) == 0);
+  }
+  assert(emitted == 40u);
+
+  /* Folded power-key & lock-screen notification wake matrix */
+  /* Default OFF (cfg=0): blank -> clock; clock/desktop -> blank */
+  assert(zizhan_outer_native_power_key_plan(0u, 0u, 0u, 0) == ZIZHAN_OUTER_PK_WAKE_CLOCK);
+  assert(zizhan_outer_native_power_key_plan(0u, 1u, 0u, 0) == ZIZHAN_OUTER_PK_BLANK);
+  assert(zizhan_outer_native_power_key_plan(0u, 3u, 0u, 1) == ZIZHAN_OUTER_PK_BLANK);
+  /* O-2 before dispext0 frames: blank wakes clock fallback; after frames: blank wakes desktop directly */
+  assert(zizhan_outer_native_power_key_plan(2u, 0u, 0u, 0) == ZIZHAN_OUTER_PK_WAKE_CLOCK);
+  assert(zizhan_outer_native_power_key_plan(2u, 0u, 5u, 0) == ZIZHAN_OUTER_PK_WAKE_DESKTOP);
+  /* O-2 with dispext0 active & display asleep (e.g. after lock notification dim): wakes display without blanking */
+  assert(zizhan_outer_native_power_key_plan(2u, 3u, 5u, 0) == ZIZHAN_OUTER_PK_WAKE_DISPLAY_ONLY);
+  /* O-2 with dispext0 active & display awake: power-key blanks cover cleanly */
+  assert(zizhan_outer_native_power_key_plan(2u, 3u, 5u, 1) == ZIZHAN_OUTER_PK_BLANK);
+  /* O-3 always skips legacy clock */
+  assert(zizhan_outer_native_power_key_plan(3u, 0u, 0u, 0) == ZIZHAN_OUTER_PK_WAKE_DESKTOP);
+  assert(zizhan_outer_native_power_key_plan(3u, 3u, 0u, 0) == ZIZHAN_OUTER_PK_WAKE_DISPLAY_ONLY);
+  assert(zizhan_outer_native_power_key_plan(3u, 3u, 0u, 1) == ZIZHAN_OUTER_PK_BLANK);
+
   std::puts("PASS outer-native-o1");
   return 0;
 }

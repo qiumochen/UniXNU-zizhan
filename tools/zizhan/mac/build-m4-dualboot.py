@@ -66,6 +66,9 @@ def inspect_boot_v4(path: pathlib.Path, max_bytes: int, require_kernel: bool = T
         raise ValueError(f"unexpected v4 header_size={header_size} (expected {BOOT_V4_HEADER_SIZE})")
     if require_kernel and kernel_size == 0:
         raise ValueError("kernel_size == 0 (abl_b requires kernel_size > 0 for recovery_b direct boot)")
+    min_bytes = PAGE_SIZE + align_up(kernel_size, PAGE_SIZE) + align_up(ramdisk_size, PAGE_SIZE)
+    if size < min_bytes:
+        raise ValueError(f"truncated boot v4 image: size={size} < required={min_bytes}")
     if size > max_bytes:
         raise ValueError(f"image size {size} exceeds partition limit {max_bytes}")
     return {
@@ -203,6 +206,74 @@ def stage_route2_inverted(shim_path: pathlib.Path, uefi_fd_path: pathlib.Path,
     return manifest
 
 
+def verify_staged_bundle(bundle_dir: pathlib.Path,
+                         stock_boot: pathlib.Path | None = None,
+                         menu_efi: pathlib.Path | None = None) -> dict:
+    """Host-only integrity & rollback readiness self-check for staged M4 bundles."""
+    r1_manifest = bundle_dir / "m4-route1-manifest.json"
+    r2_manifest = bundle_dir / "m4-route2-manifest.json"
+    if r1_manifest.is_file():
+        manifest_path = r1_manifest
+        route_kind = "route1"
+        max_bytes = RECOVERY_B_MAX_BYTES
+    elif r2_manifest.is_file():
+        manifest_path = r2_manifest
+        route_kind = "route2"
+        max_bytes = BOOT_B_MAX_BYTES
+    else:
+        raise ValueError(f"no m4-route1/route2 manifest found in {bundle_dir}")
+
+    manifest = json.loads(manifest_path.read_text())
+    if manifest.get("zero_partition_write_enforced") is not True:
+        raise ValueError("manifest missing zero_partition_write_enforced=true guard")
+
+    if route_kind == "route1":
+        img_name = manifest.get("rehearsal_image")
+        expected_sha = (manifest.get("uefi_shell") or {}).get("sha256")
+    else:
+        img_info_m = manifest.get("rehearsal_image") or {}
+        img_name = img_info_m.get("path")
+        expected_sha = img_info_m.get("sha256")
+
+    if not img_name or not expected_sha:
+        raise ValueError("manifest missing rehearsal image name or sha256")
+    img_path = bundle_dir / img_name
+    if not img_path.is_file():
+        raise ValueError(f"rehearsal image missing: {img_name}")
+    live_info = inspect_boot_v4(img_path, max_bytes, require_kernel=True)
+    if live_info["sha256"] != expected_sha:
+        raise ValueError(
+            f"rehearsal image sha256 mismatch: expected={expected_sha[:12]} live={live_info['sha256'][:12]}"
+        )
+
+    result: dict = {
+        "ok": True,
+        "route": route_kind,
+        "manifest": manifest_path.name,
+        "rehearsal_image": live_info,
+    }
+
+    if menu_efi is not None:
+        efi_info = inspect_pe_arm64(menu_efi)
+        exp_efi = (manifest.get("menu_efi") or {}).get("sha256")
+        if exp_efi and efi_info["sha256"] != exp_efi:
+            raise ValueError(
+                f"menu_efi sha256 mismatch: expected={exp_efi[:12]} live={efi_info['sha256'][:12]}"
+            )
+        result["menu_efi"] = efi_info
+
+    if stock_boot is not None:
+        stock_info = inspect_boot_v4(stock_boot, BOOT_B_MAX_BYTES, require_kernel=True)
+        stock_raw = stock_boot.read_bytes()
+        k_size = stock_info["kernel_size"]
+        stock_kernel = stock_raw[PAGE_SIZE:PAGE_SIZE + k_size]
+        if stock_kernel[:2] != b"MZ" or stock_kernel[56:60] != b"ARMd":
+            raise ValueError("rollback stock boot image missing ARM64 Linux Image header (MZ + ARMd)")
+        result["rollback_stock_boot"] = stock_info
+
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -224,6 +295,11 @@ def main(argv: list[str] | None = None) -> int:
     p_v.add_argument("image", type=pathlib.Path)
     p_v.add_argument("--partition", choices=("recovery_b", "boot_b"), default="recovery_b")
 
+    p_vb = sub.add_parser("verify-bundle", help="Verify staged M4 manifest, image SHA-256, EFI & stock rollback")
+    p_vb.add_argument("bundle_dir", type=pathlib.Path)
+    p_vb.add_argument("--stock-boot", type=pathlib.Path)
+    p_vb.add_argument("--menu-efi", type=pathlib.Path)
+
     args = ap.parse_args(argv)
     if args.cmd == "stage-route1":
         res = stage_route1_recovery(args.uefi_shell, args.out_dir, args.menu_efi)
@@ -237,6 +313,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "verify-v4":
         limit = RECOVERY_B_MAX_BYTES if args.partition == "recovery_b" else BOOT_B_MAX_BYTES
         res = inspect_boot_v4(args.image, limit, require_kernel=True)
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "verify-bundle":
+        res = verify_staged_bundle(args.bundle_dir, args.stock_boot, args.menu_efi)
         print(json.dumps(res, indent=2))
         return 0
     return 2

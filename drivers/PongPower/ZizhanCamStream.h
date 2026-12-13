@@ -33,6 +33,7 @@ int zizhan_sleep_in_progress(void);
 int zizhan_display_power_state(void) __attribute__((weak));
 uint32_t zizhan_outer_active_view(void) __attribute__((weak));
 int zizhan_outer_lid_closed(void) __attribute__((weak));
+bool pong_rpmh_batch(const uint32_t *addresses, const uint32_t *values, unsigned count);
 }
 
 namespace zizhan_cam_stream {
@@ -58,9 +59,7 @@ static uint8_t *gFrameBuf[ZIZHAN_CAM_FRAME_SLOTS] = {};
 static ZizhanCamFramePool gFramePool{};
 static uint8_t *gTemporalBuf = nullptr;
 static uint8_t *gPostScratchBuf = nullptr;
-static uint8_t sCachedCphyProf = 0xffu;
-static uint8_t sCachedCphySettle = 0x18u;
-static int sCachedIfe0Mode = -1;
+static int sCachedImx766Cand = -1;
 
 static uint64_t readCntvct() {
   uint64_t v = 0;
@@ -127,9 +126,12 @@ struct StreamSession {
   bool gccSaved = false, pinsSaved = false;
   bool havePmI2c = false, ispClksOn = false, ife0ClksOn = false, phy0ClksOn = false, phy3ClksOn = false;
   bool useIfe0 = false, lastRupCleared = false;
-  bool votedMmcx = false, votedMxc = false, votedCx = false, votedMm0 = false;
-  uint32_t mmcxAddr = 0u, mxcAddr = 0u, cxAddr = 0u, mm0Addr = 0u;
-  uint32_t restoreMmcxVal = 0u, restoreMxcVal = 0u, restoreCxVal = 0u, restoreMm0Val = 0u, activeMm0Vote = 0u;
+  bool votedMmcx = false, votedMxc = false, votedCx = false, votedMm0 = false, votedMmVcd = false, votedShVcd = false, votedMc0 = false;
+  uint32_t mmcxAddr = 0u, mxcAddr = 0u, cxAddr = 0u, mm0Addr = 0u, mm1Addr = 0u, sh0Addr = 0u, sh1Addr = 0u, mc0Addr = 0u;
+  uint32_t restoreMmcxVal = 0u, restoreMxcVal = 0u, restoreCxVal = 0u, restoreMm0Val = 0u, restoreMm1Val = 0u;
+  uint32_t restoreSh0Val = 0u, restoreSh1Val = 0u, restoreMc0Val = 0u;
+  uint32_t activeMm0Vote = 0u, activeMm1Vote = 0u, activeSh0Vote = 0u, activeSh1Vote = 0u, activeMc0Vote = 0u;
+  uint32_t bootMm1Vote = 0u, bootSh1Vote = 0u, preMaxWr = 0u;
   bool mclkOn = false, cciOn = false, streaming = false;
   bool afLdoOn = false, oisLdoOn = false, haveExtraPin = false;
   bool haveVcm = false, afLocked = false;
@@ -145,29 +147,48 @@ struct StreamSession {
   ~StreamSession() { teardown(); }
 
   static int rdiModeForIfe0(int wmMode) {
-    if (wmMode == 5) { return 1; } /* CamX official DECODE_RAW10 + PACKING_MIPI + ERR_RECOVERY=0x9 */
-    if (wmMode == 6) { return 2; } /* CamX clean DECODE_PAYLOAD + PACKING_MIPI=0 + ERR_RECOVERY=0x9 */
-    return 0;                      /* Legacy camss DECODE_PAYLOAD + PACKING_MIPI */
+    if (wmMode == 5 || wmMode == 7) { return 1; } /* CamX official DECODE_RAW10 + PACKING_MIPI + ERR_RECOVERY=0x9 */
+    if (wmMode == 6) { return 2; }                /* CamX clean DECODE_PAYLOAD + PACKING_MIPI=0 + ERR_RECOVERY=0x9 */
+    return 0;                                     /* Legacy camss DECODE_PAYLOAD + PACKING_MIPI */
   }
 
   void clearSlot0DiagPages() {
     if (!carveout.va) { return; }
     volatile uint8_t *slot0 = carveout.va + (kOvSlot0Iova - kCamCarveoutPa);
-    zizhan_cam_capture::zeroCarveout(slot0, 65536u);
-    static const uint32_t kProbePageOffs[] = {
-      65536u,
-      245760u,
-      1048576u,
-      ZIZHAN_CAM_IMX766_BYTES / 2u,
-      ZIZHAN_CAM_IMX766_BYTES - 4096u
-    };
-    for (unsigned i = 0u; i < sizeof(kProbePageOffs) / sizeof(kProbePageOffs[0]); ++i) {
-      zizhan_cam_capture::zeroCarveout(slot0 + kProbePageOffs[i], 4096u);
-    }
+    zizhan_cam_capture::zeroCarveout(slot0, ZIZHAN_CAM_IMX766_BYTES);
   }
 
   void releaseIfe0Rpmh() {
-    if (votedMm0) {
+    constexpr uint32_t kBcmCommit = 1u << 30;
+    constexpr uint32_t kBcmValid  = 1u << 29;
+    if (votedMc0) {
+      if (mc0Addr != 0u && restoreMc0Val != 0u && pong_rpmh_vote(mc0Addr, restoreMc0Val)) {
+        votedMc0 = false;
+      }
+      activeMc0Vote = 0u;
+    }
+    if (votedShVcd) {
+      if (sh0Addr != 0u && sh1Addr != 0u && restoreSh0Val != 0u && restoreSh1Val != 0u) {
+        const uint32_t addrs[2] = {sh0Addr, sh1Addr};
+        const uint32_t vals[2]  = {(restoreSh0Val & ~kBcmCommit) | kBcmValid, restoreSh1Val | kBcmCommit};
+        if (pong_rpmh_batch(addrs, vals, 2u)) {
+          votedShVcd = false;
+        }
+      }
+      activeSh0Vote = 0u;
+      activeSh1Vote = 0u;
+    }
+    if (votedMmVcd) {
+      if (mm0Addr != 0u && mm1Addr != 0u && restoreMm0Val != 0u && restoreMm1Val != 0u) {
+        const uint32_t addrs[2] = {mm0Addr, mm1Addr};
+        const uint32_t vals[2]  = {(restoreMm0Val & ~kBcmCommit) | kBcmValid, restoreMm1Val | kBcmCommit};
+        if (pong_rpmh_batch(addrs, vals, 2u)) {
+          votedMmVcd = false;
+        }
+      }
+      activeMm0Vote = 0u;
+      activeMm1Vote = 0u;
+    } else if (votedMm0) {
       if (mm0Addr != 0u && restoreMm0Val != 0u && pong_rpmh_vote(mm0Addr, restoreMm0Val)) {
         votedMm0 = false;
       }
@@ -225,10 +246,10 @@ struct StreamSession {
         mmcxIdx != 0u && mxcIdx != 0u && cxIdx != 0u &&
         mmcxFloor != 0u && mxcFloor != 0u && cxFloor != 0u;
 
-    uint32_t foundMm0Addr = 0u;
-    uint8_t mm0Aux[8] = {};
-    bool haveMm0Aux = false;
-    for (unsigned s = 0u; s < 8u && !haveMm0Aux; ++s) {
+    uint32_t foundMm0Addr = 0u, foundMm1Addr = 0u, foundSh0Addr = 0u, foundSh1Addr = 0u, foundMc0Addr = 0u;
+    uint8_t mm0Aux[8] = {}, mm1Aux[8] = {}, sh0Aux[8] = {}, sh1Aux[8] = {}, mc0Aux[8] = {};
+    bool haveMm0Aux = false, haveMm1Aux = false, haveSh0Aux = false, haveSh1Aux = false, haveMc0Aux = false;
+    for (unsigned s = 0u; s < 8u; ++s) {
       const uint8_t *h = db + 8u + s * 16u;
       if (le16(h) == 0u) { break; }
       const size_t heads = 144u + le16(h + 2u);
@@ -237,15 +258,30 @@ struct StreamSession {
       if (heads > kDbBytes || cnt > (kDbBytes - heads) / 24u) { break; }
       for (size_t i = 0u; i < cnt; ++i) {
         const uint8_t *e = db + heads + 24u * i;
+        const uint32_t addr = le32(e + 16u);
+        const size_t aLen = le16(e + 20u);
+        const size_t aOff = auxBase + le16(e + 22u);
+        if (addr == 0u || aLen != 8u || aOff > kDbBytes - 8u) { continue; }
         if (e[0] == 'M' && e[1] == 'M' && e[2] == '0' && e[3] == '\0') {
-          foundMm0Addr = le32(e + 16u);
-          const size_t aLen = le16(e + 20u);
-          const size_t aOff = auxBase + le16(e + 22u);
-          if (foundMm0Addr != 0u && aLen == 8u && aOff <= kDbBytes - 8u) {
-            memcpy(mm0Aux, db + aOff, 8u);
-            haveMm0Aux = true;
-          }
-          break;
+          foundMm0Addr = addr;
+          memcpy(mm0Aux, db + aOff, 8u);
+          haveMm0Aux = true;
+        } else if (e[0] == 'M' && e[1] == 'M' && e[2] == '1' && e[3] == '\0') {
+          foundMm1Addr = addr;
+          memcpy(mm1Aux, db + aOff, 8u);
+          haveMm1Aux = true;
+        } else if (e[0] == 'S' && e[1] == 'H' && e[2] == '0' && e[3] == '\0') {
+          foundSh0Addr = addr;
+          memcpy(sh0Aux, db + aOff, 8u);
+          haveSh0Aux = true;
+        } else if (e[0] == 'S' && e[1] == 'H' && e[2] == '1' && e[3] == '\0') {
+          foundSh1Addr = addr;
+          memcpy(sh1Aux, db + aOff, 8u);
+          haveSh1Aux = true;
+        } else if (e[0] == 'M' && e[1] == 'C' && e[2] == '0' && e[3] == '\0') {
+          foundMc0Addr = addr;
+          memcpy(mc0Aux, db + aOff, 8u);
+          haveMc0Aux = true;
         }
       }
     }
@@ -256,6 +292,10 @@ struct StreamSession {
     mxcAddr = mxcRes.address;
     cxAddr = cxRes.address;
     mm0Addr = foundMm0Addr;
+    mm1Addr = foundMm1Addr;
+    sh0Addr = foundSh0Addr;
+    sh1Addr = foundSh1Addr;
+    mc0Addr = foundMc0Addr;
 
     zizhan_rpmh::CompletedRequest prevMmcx{};
     const bool haveMmcx = pong_rpmh_completed_request(mmcxAddr, &prevMmcx);
@@ -281,43 +321,117 @@ struct StreamSession {
       votedCx = true;
     }
 
-    if (mm0Addr != 0u) {
-      uint32_t bootMm0 = 0u;
-      MmioWin rscWin;
-      /* SM8475 APPS RSC DRV2 is 0x17a20000 (0x0b220000 is TZ-protected PDC interrupt-controller). */
-      if (rscWin.open(0x17a20000ull, 0x10000u)) {
-        for (unsigned i = 0u; i < 16u; ++i) {
-          const uint32_t a = rscWin.r(0x0d00u + 0x34u + 0x10u * i);
-          const uint32_t d = rscWin.r(0x0d00u + 0x38u + 0x10u * i);
-          if (a == mm0Addr && d != 0u) { bootMm0 = d; }
+    uint32_t bootMm0 = 0u, bootMm1 = 0u, bootSh0 = 0u, bootSh1 = 0u;
+    MmioWin rscWin;
+    /* SM8475 APPS RSC DRV2 is 0x17a20000: 7 TCS slots (stride 0x2a0), 20-byte command stride. */
+    if (rscWin.open(0x17a20000ull, 0x10000u)) {
+      const unsigned ncpt = (rscWin.r(0x0cu) >> 27) & 31u;
+      for (unsigned t = 0u; t < 7u; ++t) {
+        const unsigned b = 0x0d00u + t * 0x02a0u;
+        for (unsigned i = 0u; i < ncpt && i < 16u; ++i) {
+          const uint32_t a = rscWin.r(b + 0x34u + 20u * i);
+          const uint32_t d = rscWin.r(b + 0x38u + 20u * i);
+          if (d == 0u) { continue; }
+          if (mm0Addr != 0u && a == mm0Addr && bootMm0 == 0u) { bootMm0 = d; }
+          if (mm1Addr != 0u && a == mm1Addr && bootMm1 == 0u) { bootMm1 = d; }
+          if (sh0Addr != 0u && a == sh0Addr && bootSh0 == 0u) { bootSh0 = d; }
+          if (sh1Addr != 0u && a == sh1Addr && bootSh1 == 0u) { bootSh1 = d; }
         }
-        rscWin.close();
       }
-      constexpr uint32_t kCommitValid = (1u << 30) | (1u << 29);
-      constexpr uint32_t kMinActive   = kCommitValid | (1u << 14) | 1u;
-      zizhan_rpmh::CompletedRequest prevMm0{};
+      rscWin.close();
+    }
+    bootMm1Vote = bootMm1;
+    bootSh1Vote = bootSh1;
+
+    constexpr uint32_t kCommitValid = (1u << 30) | (1u << 29);
+    constexpr uint32_t kMinActive   = kCommitValid | (1u << 14) | 1u;
+    constexpr uint32_t kEnableGate  = kCommitValid | 1u;
+    const bool dispOn = (!zizhan_display_power_state || zizhan_display_power_state() != 0);
+
+    if (mm0Addr != 0u) {
+      zizhan_rpmh::CompletedRequest prevMm0{}, prevMm1{};
       const bool haveMm0 = pong_rpmh_completed_request(mm0Addr, &prevMm0);
-      const bool dispOn = (!zizhan_display_power_state || zizhan_display_power_state() != 0);
+      const bool haveMm1 = mm1Addr != 0u && pong_rpmh_completed_request(mm1Addr, &prevMm1);
       uint32_t baseMm0 = kMinActive;
       if (haveMm0 && (prevMm0.value & 0x3fffffffu) != 0u) {
         baseMm0 = prevMm0.value | kCommitValid;
       } else if (bootMm0 != 0u && dispOn) {
         baseMm0 = bootMm0 | kCommitValid;
       }
-      uint32_t wantMm0 = haveMm0Aux
-          ? zizhan_cam_mm0_bcm_vote(mm0Aux, 1200000u, 3000000u, 32u, baseMm0)
-          : 0u;
-      if (wantMm0 == 0u) {
-        wantMm0 = kCommitValid | (64u << 14) | 128u;
-      }
-      activeMm0Vote = wantMm0;
-      if (!haveMm0 || (prevMm0.value & 0x3fffu) < (wantMm0 & 0x3fffu)) {
+      uint32_t mm0Cmd = 0u, mm1Cmd = 0u;
+      if (haveMm0Aux && haveMm1Aux && mm1Addr != 0u &&
+          zizhan_cam_vcd_enable_pair(mm0Aux, mm1Aux, 1200000u, 3000000u, 32u, baseMm0, &mm0Cmd, &mm1Cmd) == 0) {
+        const uint32_t addrs[2] = {mm0Addr, mm1Addr};
+        const uint32_t vals[2]  = {mm0Cmd, mm1Cmd};
         restoreMm0Val = baseMm0;
-        if (!pong_rpmh_vote(mm0Addr, wantMm0)) {
+        restoreMm1Val = (haveMm1 && (prevMm1.value & 0x3fffffffu) != 0u) ? (prevMm1.value | kCommitValid) : kEnableGate;
+        if (!pong_rpmh_batch(addrs, vals, 2u)) {
           releaseIfe0Rpmh();
           return false;
         }
-        votedMm0 = true;
+        activeMm0Vote = mm0Cmd | (1u << 30);
+        activeMm1Vote = mm1Cmd;
+        votedMmVcd = true;
+      } else {
+        uint32_t wantMm0 = haveMm0Aux
+            ? zizhan_cam_mm0_bcm_vote(mm0Aux, 1200000u, 3000000u, 32u, baseMm0)
+            : 0u;
+        if (wantMm0 == 0u) {
+          wantMm0 = kCommitValid | (64u << 14) | 128u;
+        }
+        activeMm0Vote = wantMm0;
+        if (!haveMm0 || (prevMm0.value & 0x3fffu) < (wantMm0 & 0x3fffu)) {
+          restoreMm0Val = baseMm0;
+          if (!pong_rpmh_vote(mm0Addr, wantMm0)) {
+            releaseIfe0Rpmh();
+            return false;
+          }
+          votedMm0 = true;
+        }
+      }
+    }
+
+    if (sh0Addr != 0u && sh1Addr != 0u && haveSh0Aux && haveSh1Aux) {
+      zizhan_rpmh::CompletedRequest prevSh0{}, prevSh1{};
+      const bool haveSh0 = pong_rpmh_completed_request(sh0Addr, &prevSh0);
+      const bool haveSh1 = pong_rpmh_completed_request(sh1Addr, &prevSh1);
+      uint32_t baseSh0 = kCommitValid | (2u << 14) | 11u;
+      if (haveSh0 && (prevSh0.value & 0x3fffffffu) != 0u) {
+        baseSh0 = prevSh0.value | kCommitValid;
+      } else if (bootSh0 != 0u) {
+        baseSh0 = bootSh0 | kCommitValid;
+      }
+      uint32_t sh0Cmd = 0u, sh1Cmd = 0u;
+      if (zizhan_cam_vcd_enable_pair(sh0Aux, sh1Aux, 1200000u, 3000000u, 16u, baseSh0, &sh0Cmd, &sh1Cmd) == 0) {
+        const uint32_t addrs[2] = {sh0Addr, sh1Addr};
+        const uint32_t vals[2]  = {sh0Cmd, sh1Cmd};
+        restoreSh0Val = baseSh0;
+        restoreSh1Val = (haveSh1 && (prevSh1.value & 0x3fffffffu) != 0u) ? (prevSh1.value | kCommitValid) : kEnableGate;
+        if (!pong_rpmh_batch(addrs, vals, 2u)) {
+          releaseIfe0Rpmh();
+          return false;
+        }
+        activeSh0Vote = sh0Cmd | (1u << 30);
+        activeSh1Vote = sh1Cmd;
+        votedShVcd = true;
+      }
+    }
+    if (mc0Addr != 0u && haveMc0Aux) {
+      zizhan_rpmh::CompletedRequest prevMc0{};
+      const bool haveMc0 = pong_rpmh_completed_request(mc0Addr, &prevMc0);
+      uint32_t baseMc0 = kCommitValid | (15u << 14) | 62u;
+      if (haveMc0 && (prevMc0.value & 0x3fffffffu) != 0u) {
+        baseMc0 = prevMc0.value | kCommitValid;
+      }
+      uint32_t wantMc0 = zizhan_cam_mm0_bcm_vote(mc0Aux, 2000000u, 6000000u, 16u, baseMc0);
+      if (wantMc0 != 0u) {
+        activeMc0Vote = wantMc0;
+        if (!haveMc0 || (prevMc0.value & 0x3fffu) < (wantMc0 & 0x3fffu)) {
+          restoreMc0Val = baseMc0;
+          if (pong_rpmh_vote(mc0Addr, wantMc0)) {
+            votedMc0 = true;
+          }
+        }
       }
     }
     return true;
@@ -460,7 +574,7 @@ struct StreamSession {
         break;
       }
       IOSleep(12);
-      if (!waitNextRawFrame(kOvSlot1Iova, 90u)) {
+      if (!waitNextRawFrame(kOvSlot1Iova, useIfe0 ? 450u : 90u)) {
         continue;
       }
       const uint32_t readyIova = activeIfe0ConsumedIova(kOvSlot1Iova);
@@ -483,7 +597,7 @@ struct StreamSession {
         break;
       }
       IOSleep(10);
-      if (!waitNextRawFrame(kOvSlot1Iova, 90u)) {
+      if (!waitNextRawFrame(kOvSlot1Iova, useIfe0 ? 450u : 90u)) {
         continue;
       }
       const uint32_t readyIova = activeIfe0ConsumedIova(kOvSlot1Iova);
@@ -617,11 +731,11 @@ struct StreamSession {
 
     (void)zizhan_cam_capture::voteCsiphyLdos(true);
     if (useIfe0) {
-      /* Raise mmcx/mxc/cx >= Nominal and add +3.0 GB/s cam_hf_0 bandwidth on MM0 (MNOC) BEFORE
-       * scaling IFE_0 to 675 MHz / CSID_0 & CPHY_RX to 480 MHz (restored to non-zero floors on close). */
+      /* Raise mmcx/mxc/cx >= Nominal and atomically vote VCD 4 (MM0 +3.0 GB/s + MM1 enable_mask=0x1
+       * for qnm_camnoc_hf/icp/sf) & VCD 1 (SH0 +3.0 GB/s + SH1 enable_mask=0x1 for alm_sys_tcu). */
       (void)voteIfe0Rpmh();
     }
-    if (!smmuCtx.setup()) {
+    if (!smmuCtx.setup(useIfe0)) {
       teardown();
       return false;
     }
@@ -650,6 +764,7 @@ struct StreamSession {
       }
       ife0ClksOn = true;
       zizhan_cpas_camnoc_init_ife_rdi(&cpasOps, &camnocOps);
+      preMaxWr = camnoc.va ? camnoc.r(0x5220u) : 0u;
     }
     if (isMain766) {
       if (camccCsiphy0(&ccOps, true) != 0) { teardown(); return false; }
@@ -659,10 +774,64 @@ struct StreamSession {
       phy3ClksOn = true;
     }
 
-    /* Self-calibrate VFE-lite0 WM0 address shift (0 vs 1) with 20 ms TPG1 burst (Lite path only;
-     * full VFE_0 WM24 uses 32-bit direct address first and falls back to >>8 only if needed). */
+    /* Self-calibrate VFE-lite0 WM0 address shift (0 vs 1) with 20 ms TPG1 burst on Lite path;
+     * on useIfe0, run a 20 ms TPG1 -> CSID_0 RDI0 -> VFE_0 WM24 64-line D-PHY self-test to prove
+     * the entire CSID_0/VFE_0/CAMNOC/MM1/SH1/SMMU/DRAM path independently of IMX766 C-PHY, then
+     * power-cycle ife_0_gdsc cleanly before starting IMX766. */
     addrShifted = 0;
-    if (!useIfe0) {
+    if (useIfe0) {
+      constexpr uint32_t kTpgW = 2048u;
+      constexpr uint32_t kTpgH = 64u;
+      constexpr uint32_t kTpgStride = 2560u;
+      constexpr uint32_t kTpgBytes = kTpgH * kTpgStride;
+      volatile uint8_t *tpgDst = carveout.va + (kTpgSlotIova - kCamCarveoutPa);
+      zizhan_cam_capture::zeroCarveout(tpgDst, kTpgBytes);
+      if (csidTop.va) {
+        csidTop.w(0x000u, 0x00000101u);
+      }
+      (void)zizhan_csid_lite_reset(&csidOps);
+      if (csidTop.va) {
+        csidTop.w(0x000u, 0x00000101u);
+      }
+      csid.w(0x018u, 0u);
+      zizhan_vfe0_wm24_start_dual(&vfeOps, kTpgSlotIova, kOvSlot0Iova, kTpgH, kTpgStride, 5);
+      zizhan_csid_lite_arm_diag(&csidOps, 0u, 0);
+      zizhan_csid0_start_rdi0_tpg(&csidOps, 1u, 4u, 0x3210u);
+      (void)zizhan_tpg_start(&tpgOps, kTpgW, kTpgH, 4u);
+      bool tpgRupClr = false, tpgOk = false;
+      for (unsigned ms = 0u; ms < 25u; ++ms) {
+        IOSleep(1);
+        if (!tpgRupClr && (csid.r(0x0ecu) & (1u << 23)) != 0u) {
+          csid.w(0x018u, 0u);
+          tpgRupClr = true;
+        }
+        if (bufDoneReady()) {
+          tpgOk = true;
+          break;
+        }
+      }
+      const uint32_t tpgBd = csid.r(0x08cu), tpgRdi = csid.r(0x0ecu);
+      const uint32_t tpgTop1 = vfe.r(0x0048u), tpgBus0 = vfe.r(0x0c28u);
+      const uint32_t tpgViol = vfe.r(0x0c64u), tpgOvf = vfe.r(0x0c68u);
+      const uint32_t tpgMw = camnoc.va ? camnoc.r(0x5220u) : 0u;
+      const uint32_t tpgSn = camnoc.va ? camnoc.r(0x2300u) : 0u;
+      zizhan_tpg_stop(&tpgOps);
+      zizhan_csid_lite_stop_rdi0(&csidOps);
+      zizhan_vfe0_wm24_stop(&vfeOps);
+      __asm__ volatile("dsb sy" ::: "memory");
+      ZizhanCamCutoffDiag tpgCut{};
+      zizhan_cam_scan_cutoff(reinterpret_cast<const volatile uint32_t *>(tpgDst), kTpgBytes, &tpgCut);
+      IOLog("ZIZHAN_CAM_STREAM: IFE0_TPG ok=%u bd=0x%x bus0=0x%x top1=0x%x rdi0=0x%x viol=0x%x ovf=0x%x fz=0x%x lnz=0x%x nzw=%u mw=0x%x->0x%x sn=0x%x\n",
+            tpgOk ? 1u : 0u, tpgBd, tpgBus0, tpgTop1, tpgRdi, tpgViol, tpgOvf,
+            tpgCut.first_z_off, tpgCut.last_nz_off, tpgCut.nz_words, preMaxWr, tpgMw, tpgSn);
+      (void)zizhan_camnoc_wait_ife_rdi_idle(&camnocOps);
+      if (csidTop.va) {
+        csidTop.w(0x000u, 0x00000001u);
+      }
+      (void)zizhan_camcc_ife0_gdsc_reset(&ccOps);
+      zizhan_cpas_camnoc_init_ife_rdi(&cpasOps, &camnocOps);
+      preMaxWr = camnoc.va ? camnoc.r(0x5220u) : 0u;
+    } else {
       for (int stry = 0; stry <= 1; ++stry) {
         volatile uint8_t *tpgDst = carveout.va + (kTpgSlotIova - kCamCarveoutPa);
         zizhan_cam_capture::zeroCarveout(tpgDst, 4096u);
@@ -788,7 +957,7 @@ struct StreamSession {
       rawH = ZIZHAN_CAM_IMX766_H;
       rawStride = ZIZHAN_CAM_IMX766_STRIDE;
       bayerOrder = ZIZHAN_BAYER_RGGB;
-      zizhan_cam_ae_init(&ae, 2200u, 9200u, 512u, 3840u);
+      zizhan_cam_ae_init(&ae, 1100u, 4600u, 512u, 3840u);
 
       if (zizhan_cci_write16_table_m(&cciOps, 0u, cciAddr, kZizhanImx766InitRegs,
                                      sizeof(kZizhanImx766InitRegs) / sizeof(kZizhanImx766InitRegs[0]), nullptr) != 0 ||
@@ -799,39 +968,43 @@ struct StreamSession {
         return false;
       }
 
-      /* Sweep L18 C-PHY + VFE_0 WM24 canonical line-based 16-byte word modes (cam_vfe680.h WM24 .line_based=1,
-       * CFG0 = (1536<<16)|(2560>>4) = 0x060000a0, CFG = 1, 2-buffer FIFO pre-queue, CAMNOC IFE_RDI_WR QoS,
-       * IFE_0=675 MHz / CSID_0=480 MHz / CPHY_RX=480 MHz + MM0 +3.0 GB/s MNOC vote):
-       *   5 = CSID_0 DECODE_RAW10 (0x2) + PACKING_MIPI + ERR_RECOVERY=0x9 (CamX official SM8475 CSID_680 RDI RAW10,
-       *       cam_ife_csid_common.c:244,290; silicon-proven viol=0 & real DRAM pixel write in v34)
-       *   6 = CSID_0 DECODE_PAYLOAD (0xf) + PACKING_MIPI=0 + ERR_RECOVERY=0x9 (CamX clean payload bypass,
-       *       cam_ife_csid_common.c:226-229 + cam_ife_csid680.h:663-664)
-       *   0 = CSID_0 DECODE_PAYLOAD (0xf) + PACKING_MIPI + CROP/DROP (camss-csid-680.c A/B control under H1 QoS). */
-      struct CphyCand { uint8_t prof; uint8_t settle; uint16_t lanes; int mode; };
-      const int cachedValid = (sCachedIfe0Mode == 5 || sCachedIfe0Mode == 6 || sCachedIfe0Mode == 0);
-      const int m0 = cachedValid ? sCachedIfe0Mode : 5;
-      const int m1 = (m0 == 5) ? 6 : 5;
-      const int m2 = (m0 == 0 || m1 == 0) ? 6 : 0;
+      /* Sweep L18 C-PHY + VFE_0 WM24 canonical mode=5:
+       *   v41 proved exact 0.09% ratio: 698.4 Msps drained 801 lines (801/698.4=1.147) and
+       *   720.0 Msps drained 825 lines (825/720.0=1.146) with viol=0, ovf=0, crc=0 before the
+       *   sensor's internal FIFO overran because IVT LLP stayed at 0x2270 (8816) for 1396.8 Msps.
+       *   Doubling LLP to 0x44e0/0x5800 (<= mode[0] 0x5a40) while halving FLL keeps exact 30 fps
+       *   and matches line time to 698-720 Msps so all 1536 lines drain cleanly into WM24:
+       *   0: 720.0 Msps (0x030b=2, 0x030e/0f=150, prof=0), LLP=0x44e0 (2.0x), FLL=0x1230 (30 fps)
+       *   1: 698.4 Msps (0x030b=4, 0x030e/0f=291, prof=0), LLP=0x44e0 (2.0x), FLL=0x1230 (30 fps)
+       *   2: 698.4 Msps (0x030b=4, 0x030e/0f=291, prof=0), LLP=0x5800 (2.55x), FLL=0x0e00 (30 fps). */
+      struct CphyCand {
+        uint8_t prof; uint8_t settle; uint16_t lanes; int mode;
+        uint16_t w; uint16_t h; uint16_t stride;
+        uint8_t opSysDiv; uint8_t vtSysDiv; uint16_t opPllMult; uint16_t llp; uint16_t fll; uint16_t waitMs;
+      };
       const CphyCand cphyCands[] = {
-        {sCachedCphyProf != 0xffu ? sCachedCphyProf : uint8_t(1u),
-         sCachedCphyProf != 0xffu ? sCachedCphySettle : uint8_t(0x15u), 0x0210u, m0},
-        {1u, 0x15u, 0x0210u, m1},
-        {1u, 0x15u, 0x0210u, m2}
+        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x02u, 0x02u, 150u, 0x44e0u, 0x1230u, 300u},
+        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x04u, 0x02u, 291u, 0x5800u, 0x0e00u, 300u},
+        {0u, 0x15u, 0x0210u, 5, 2048u, 1536u, 2560u, 0x04u, 0x04u, 291u, 0x2270u, 0x2460u, 350u}
       };
       const unsigned candCount = useIfe0 ? 3u : 2u;
+      const unsigned startCand = (sCachedImx766Cand >= 0 && (unsigned)sCachedImx766Cand < candCount)
+                                     ? (unsigned)sCachedImx766Cand
+                                     : 0u;
       bool gotFirst = false;
-      for (unsigned ci = 0; ci < candCount; ++ci) {
+      for (unsigned attempt = 0; attempt < candCount; ++attempt) {
+        const unsigned ci = (startCand + attempt) % candCount;
         if (zizhan_sleep_in_progress()) {
           break;
         }
         (void)zizhan_cci_write16_u8_m(&cciOps, 0u, cciAddr, 0x0100u, 0x00u);
-        if (ci > 0u) {
+        if (attempt > 0u) {
           IOSleep(2); /* Drain any in-flight sensor packet before halting RDI0/WM24 & cycling GDSC */
         }
         zizhan_csid_lite_stop_rdi0(&csidOps);
         stopWm(&vfeOps);
         zizhan_csiphy_dphy_disable(&phyOps);
-        if (ci > 0u && useIfe0 && camcc.va) {
+        if (attempt > 0u && useIfe0 && camcc.va) {
           (void)zizhan_camnoc_wait_ife_rdi_idle(&camnocOps);
           if (csidTop.va) {
             csidTop.w(0x000u, 0x00000001u);
@@ -840,6 +1013,32 @@ struct StreamSession {
           zizhan_cpas_camnoc_init_ife_rdi(&cpasOps, &camnocOps);
         }
         if (useIfe0) {
+          rawW = cphyCands[ci].w;
+          rawH = cphyCands[ci].h;
+          rawStride = cphyCands[ci].stride;
+          const uint16_t xOff = (uint16_t)((2048u - rawW) / 2u);
+          const uint16_t yOff = (uint16_t)((1536u - rawH) / 2u);
+          const uint16_t cit = (uint16_t)(cphyCands[ci].fll - 0x30u);
+          const ZizhanCciReg8 candRegs[] = {
+            {0x0303u, cphyCands[ci].vtSysDiv},  /* IVT_SYS_CLK_DIV: 2=30fps, 4=15fps */
+            {0x030bu, cphyCands[ci].opSysDiv},  /* C-PHY OP_SYS_CLK_DIV: 2 or 4 */
+            {0x030eu, (uint8_t)(cphyCands[ci].opPllMult >> 8)},
+            {0x030fu, (uint8_t)(cphyCands[ci].opPllMult & 0xffu)},
+            {0x0342u, (uint8_t)(cphyCands[ci].llp >> 8)}, /* LINE_LENGTH_PCK */
+            {0x0343u, (uint8_t)(cphyCands[ci].llp & 0xffu)},
+            {0x0340u, (uint8_t)(cphyCands[ci].fll >> 8)}, /* FRAME_LENGTH_LINES */
+            {0x0341u, (uint8_t)(cphyCands[ci].fll & 0xffu)},
+            {0x0202u, (uint8_t)(cit >> 8)},               /* COARSE_INTEGRATION_TIME */
+            {0x0203u, (uint8_t)(cit & 0xffu)},
+            {0x0408u, (uint8_t)(xOff >> 8)}, {0x0409u, (uint8_t)(xOff & 0xffu)},
+            {0x040au, (uint8_t)(yOff >> 8)}, {0x040bu, (uint8_t)(yOff & 0xffu)},
+            {0x040cu, (uint8_t)(rawW >> 8)}, {0x040du, (uint8_t)(rawW & 0xffu)},
+            {0x040eu, (uint8_t)(rawH >> 8)}, {0x040fu, (uint8_t)(rawH & 0xffu)},
+            {0x034cu, (uint8_t)(rawW >> 8)}, {0x034du, (uint8_t)(rawW & 0xffu)},
+            {0x034eu, (uint8_t)(rawH >> 8)}, {0x034fu, (uint8_t)(rawH & 0xffu)}
+          };
+          (void)zizhan_cci_write16_table_m(&cciOps, 0u, cciAddr, candRegs,
+                                           sizeof(candRegs) / sizeof(candRegs[0]), nullptr);
           clearSlot0DiagPages();
         }
         const uint32_t hwVer = zizhan_csiphy_cphy_enable(&phyOps, cphyCands[ci].settle, cphyCands[ci].prof);
@@ -869,7 +1068,7 @@ struct StreamSession {
         }
         (void)zizhan_cci_write16_u8_m(&cciOps, 0u, cciAddr, 0x0100u, 0x01u);
         streaming = true;
-        gotFirst = waitImx766Frame(160u);
+        gotFirst = waitImx766Frame(useIfe0 ? cphyCands[ci].waitMs : 160u);
         if (!gotFirst && !zizhan_sleep_in_progress()) {
           ZizhanCsidSnapshot snap;
           zizhan_csid_lite_snapshot(&csidOps, &snap);
@@ -913,6 +1112,23 @@ struct StreamSession {
                   slot0Words[65536u / 4u],
                   slot0Words[262144u],
                   slot0Words[(ZIZHAN_CAM_IMX766_BYTES - 16u) / 4u]);
+            ZizhanCamCutoffDiag cut{};
+            const uint32_t curBytes = (uint32_t)rawStride * (uint32_t)rawH;
+            zizhan_cam_scan_cutoff(slot0Words, curBytes, &cut);
+            IOLog("ZIZHAN_CAM_STREAM: IMX766 IFE0_DIAG5 mode=%d w=%u fz=0x%x lnz=0x%x nzw=%u l0=0x%x/0x%x/0x%x/0x%x/0x%x mw0=0x%x sn=0x%x bdm=0x%x actlr=0x%x mm1=0x%x/0x%x sh1=0x%x/0x%x mc0=0x%x\n",
+                  addrShifted, (unsigned)rawW, cut.first_z_off, cut.last_nz_off, cut.nz_words,
+                  slot0Words[512u / 4u],
+                  slot0Words[1024u / 4u],
+                  slot0Words[1536u / 4u],
+                  slot0Words[2048u / 4u],
+                  slot0Words[(rawStride - 4u) / 4u],
+                  preMaxWr,
+                  camnoc.va ? camnoc.r(0x2300u) : 0u,
+                  csid.r(0x090u),
+                  smmuCtx.active_actlr,
+                  bootMm1Vote, activeMm1Vote,
+                  bootSh1Vote, activeSh1Vote,
+                  activeMc0Vote);
           }
           if (why == ZIZHAN_CSID_FAIL_VC_REMAP) {
             zizhan_csid_lite_stop_rdi0(&csidOps);
@@ -954,12 +1170,10 @@ struct StreamSession {
           }
         }
         if (gotFirst) {
-          sCachedCphyProf = cphyCands[ci].prof;
-          sCachedCphySettle = cphyCands[ci].settle;
-          sCachedIfe0Mode = cphyCands[ci].mode;
-          IOLog("ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=%u mode=%d prof=%u settle=0x%x lanes=0x%x vc=%u rx_irq=0x%x bd=0x%x bus0=0x%x wm24=0x%x fifo=0x%x\n",
-                useIfe0 ? 1u : 0u, addrShifted, cphyCands[ci].prof, cphyCands[ci].settle, csiLaneAssign,
-                imageVc, csid.r(0x9cu), csid.r(0x8cu), useIfe0 ? vfe.r(0x0c28u) : 0u,
+          sCachedImx766Cand = (int)ci;
+          IOLog("ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=%u ci=%u res=%ux%u mode=%d prof=%u settle=0x%x lanes=0x%x vc=%u rx_irq=0x%x bd=0x%x bus0=0x%x wm24=0x%x fifo=0x%x\n",
+                useIfe0 ? 1u : 0u, ci, rawW, rawH, addrShifted, cphyCands[ci].prof, cphyCands[ci].settle,
+                csiLaneAssign, imageVc, csid.r(0x9cu), csid.r(0x8cu), useIfe0 ? vfe.r(0x0c28u) : 0u,
                 useIfe0 ? vfe.r(0x2670u) : 0u, useIfe0 ? vfe.r(0x2678u) : 0u);
           break;
         }
@@ -1078,7 +1292,7 @@ struct StreamSession {
        * 0x0204/0x0205 = 1024 - (262144 / gain_q8). Dynamically extend VTS for IMX596 indoor light. */
       const uint32_t ag = (ae.gain_q8 > 256u) ? (1024u - (262144u / ae.gain_q8)) : 0u;
       const uint16_t ag_clamped = (uint16_t)(ag > 960u ? 960u : ag);
-      const uint16_t minVts = (hwPos == 1) ? 0x2460u : 0x0627u;
+      const uint16_t minVts = (hwPos == 1) ? 0x1230u : 0x0627u;
       const uint16_t vts = uint16_t((ae.exposure_lines + 24u > minVts) ? (ae.exposure_lines + 24u) : minVts);
       int rc = zizhan_cci_write16_u8_m(&cciOps, cciMaster, cciAddr, 0x0104u, 1u);
       if (rc == 0 && hwPos == 2) {
@@ -1127,7 +1341,7 @@ struct StreamSession {
     bool done = (slotIdx == 0u) && bufDoneReady();
     if (!done) {
       if (slotIdx > 0u || useIfe0) {
-        done = waitNextRawFrame(dstIova, 180u);
+        done = waitNextRawFrame(dstIova, useIfe0 ? 600u : 180u);
       } else {
         for (unsigned ms = 0; ms < 180u; ++ms) {
           IOSleep(1);

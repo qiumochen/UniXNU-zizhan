@@ -989,6 +989,45 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertTrue(cam["imx766_locked_ife0"])
             self.assertFalse(doc["defaulton_profile_audit"]["default_off_clean"]["no_outer_native_default_on"])
 
+    def test_phase53_imx766_raw10xl_af_and_o2_dispext0(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "p53.txt"
+            j = Path(td) / "p53.json"
+            p.write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0",
+                        "ZIZHAN_CAM_STREAM: raw10_mode=2",
+                        "ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=1 ci=0 res=2048x1536 mode=5 bd=0x4000 bus0=0x0 wm24=0x9f540000 fifo=0x1",
+                        "ZIZHAN_CAM_AF: LOCKED dac=860 sharpness=420 min_sharpness=120 discarded=10",
+                        "ZIZHAN_CAM_ISP: req=1 hw=1 raw10=1 isp_us=4120 raw_rgb=320/320/320 mean10=320 luma8=128",
+                        "ZIZHAN_CAM_ISP: req=1 hw=1 raw10=1 isp_us=3890 raw_rgb=320/320/320 mean10=320 luma8=128",
+                        "ZIZHAN_CAM_STREAM: CLOSED want_pos=1 hw_pos=1 frames=63 loops=64 rails_off=1",
+                        "MiniIOMobileFramebuffer: O-2 secondary dispext0 registered (1080x2520 @ 120 Hz, id=2)",
+                        "MiniIOMobileFramebuffer: O-2 dispext0 swap #12 1080x2520 stride=4352 outerFn=1",
+                        "MiniIOMobileFramebuffer: O-2 dispext0 hotplug connected=1 sec=1 hp=1 (no backboardd kill)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            cam = doc["camera_imx766"]
+            self.assertEqual(cam["imx766_raw10_mode_max"], 2)
+            self.assertEqual(cam["imx766_isp_samples"], 2)
+            self.assertEqual(cam["imx766_raw10_frames"], 2)
+            self.assertEqual(cam["imx766_isp_us_p50"], 4120)
+            self.assertEqual(cam["imx766_af_locked_count"], 1)
+            self.assertEqual(cam["imx766_af_discarded_max"], 10)
+            self.assertEqual(cam["imx766_closed_frames_max"], 63)
+            on = doc["outer_native"]
+            self.assertTrue(on["o2_dispext0_registered"])
+            self.assertEqual(on["o2_dispext0_swap_max"], 12)
+            self.assertEqual(on["o2_hotplug_count"], 1)
+            self.assertEqual(on["o3_soft_reload_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,7 @@ optimizations=[
  ('0019-data-a-live-two-plane-shadow-as-it-lies.patch','texture/surface_two_planes.rs','Device::runtime_owner'),
  ('0021-zizhan-keep-two-empty-blocks.patch','memory.rs','KEPT_EMPTY_BLOCKS'),
  ('0022-zizhan-compact-descriptor-pool.patch','descriptor_arena.rs','MOST_DESCRIPTORS: u64 = 1 << 14'),
+ ('0023-zizhan-oom-trim-retry.patch','memory.rs','fn trim_empty_blocks(&mut self, device: &ash::Device) -> usize'),
 ]
 for patch,source,marker in optimizations:
     text=(a.translator/'crates/metal2vulkan-runtime/src'/source).read_text()

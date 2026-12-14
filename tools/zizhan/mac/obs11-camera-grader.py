@@ -23,12 +23,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+
+def _parse_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
 
 
 # Objective OBS-11 bright-scene thresholds
@@ -78,7 +89,7 @@ RE_METAL_ISP_READY = re.compile(
     r"METAL_ISP\s+READY\s+dev=([^\r\n]+?)\s+out=(\d+)x(\d+)\s+post=(\d+)(?:\s+mode=([a-z0-9_]+))?(?:\s+warmup_us=(\d+))?"
 )
 RE_METAL_ISP = re.compile(
-    r"METAL_ISP\s+frame#(\d+)\s+metal_us=(\d+)\s+post=(\d+).*?awb=([0-9.]+)/([0-9.]+)"
+    r"METAL_ISP\s+frame#(\d+)\s+metal_us=(\d+)\s+post=(\d+).*?awb=(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)"
 )
 RE_PHOTO_EXIF = re.compile(
     r"PHOTO_EXIF\s+ori=(\d+)\s+pos=(\d+)\s+lid=(\d+)\s+win_ori=(\d+)(?:\s+bytes=(\d+))?"
@@ -87,7 +98,10 @@ RE_AUDIO_RETRY = re.compile(
     r"ZIZHAN_AUDIO_SESSION:\s+(\S+)\s+retry_activate2?\b[^\r\n]*->\s*ok=(\d+)"
 )
 RE_SMMU_TEARDOWN = re.compile(r"ZIZHAN_CAM_CAP:\s+SMMU teardown.*?disabled=(\d+)")
-RE_CRASH_COUNT = re.compile(r"(?:Crashes|crashes)\s*[:=]\s*(\d+)")
+RE_CRASH_COUNT = re.compile(r"\b(?:Crashes|crashes)\s*[:=]\s*(\d+)")
+RE_IMX766_FALLBACK = re.compile(r"IMX766 CSIPHY0[^\r\n]*fallback to OV13B10")
+RE_HEALTH_PASS = re.compile(r"(?:^|[\s(])(?:verdict\s*=\s*PASS|Verdict:\s*PASS)(?=$|[\s),;])")
+RE_HEALTH_FAIL = re.compile(r"(?:^|[\s(])(?:verdict\s*=\s*FAIL|Verdict:\s*FAIL)(?=$|[\s),;])")
 
 
 def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str = "") -> dict[str, Any]:
@@ -194,14 +208,17 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
         })
 
     smmu_teardowns = [int(m.group(1)) for m in RE_SMMU_TEARDOWN.finditer(klog_text)]
-    imx766_fallback = "IMX766 CSIPHY0" in klog_text and "fallback to OV13B10" in klog_text
+    imx766_fallback = bool(RE_IMX766_FALLBACK.search(klog_text))
 
     crashes = None
     if health_text:
-        mc = RE_CRASH_COUNT.search(health_text)
-        if mc:
-            crashes = int(mc.group(1))
-    health_pass = ("verdict=PASS" in health_text or "Verdict: PASS" in health_text) if health_text else None
+        crash_matches = [int(m.group(1)) for m in RE_CRASH_COUNT.finditer(health_text)]
+        if crash_matches:
+            crashes = max(crash_matches)
+    health_pass = (
+        bool(RE_HEALTH_PASS.search(health_text)) and not bool(RE_HEALTH_FAIL.search(health_text))
+        if health_text else None
+    )
 
     return {
         "imx766_locks": locks,
@@ -399,7 +416,12 @@ def grade_obs11(
     # 3. Illumination detection (dark scene vs bright scene)
     max_luma8 = max((s["luma8"] for s in settled), default=0)
     max_mean10 = max((s["mean10"] for s in settled), default=0)
-    shot_luma = shot_metrics.get("luma_mean") if shot_metrics and "error" not in shot_metrics else None
+    if shot_metrics and "error" in shot_metrics:
+        hard_failures.append(f"shot_analysis_error={shot_metrics['error']}")
+    shot_luma = (
+        _parse_finite_float(shot_metrics.get("luma_mean"))
+        if shot_metrics and "error" not in shot_metrics else None
+    )
 
     is_dark_scene = (
         bool(settled)
@@ -443,30 +465,33 @@ def grade_obs11(
             )
 
     # 5. Rendered screenshot sharpness & color balance checks (bright scene)
-    if shot_metrics and not is_dark_scene:
-        if "error" in shot_metrics:
-            bright_failures.append(f"shot_analysis_error={shot_metrics['error']}")
-        else:
-            sl = float(shot_metrics.get("luma_mean", 0.0))
-            lv = float(shot_metrics.get("lap_var", 0.0))
-            gl = float(shot_metrics.get("grad_l1", 0.0))
-            if sl < MIN_SHOT_LUMA or sl > MAX_SHOT_LUMA:
-                bright_failures.append(f"shot_luma_out_of_range={sl:.1f} (bounds {MIN_SHOT_LUMA}..{MAX_SHOT_LUMA})")
-            if lv < MIN_SHOT_LAP_VAR:
-                bright_failures.append(f"shot_blurry_lap_var={lv:.2f} < {MIN_SHOT_LAP_VAR}")
-            if gl < MIN_SHOT_GRAD_L1:
-                bright_failures.append(f"shot_low_edge_grad_l1={gl:.2f} < {MIN_SHOT_GRAD_L1}")
-            if "green_over_r" in shot_metrics and float(shot_metrics["green_over_r"]) > MAX_SHOT_GREEN_OVER_R:
+    if shot_metrics and "error" not in shot_metrics and not is_dark_scene:
+        sl = _parse_finite_float(shot_metrics.get("luma_mean", 0.0))
+        lv = _parse_finite_float(shot_metrics.get("lap_var", 0.0))
+        gl = _parse_finite_float(shot_metrics.get("grad_l1", 0.0))
+        if sl is None or sl < MIN_SHOT_LUMA or sl > MAX_SHOT_LUMA:
+            bright_failures.append(f"shot_luma_out_of_range={shot_metrics.get('luma_mean')} (bounds {MIN_SHOT_LUMA}..{MAX_SHOT_LUMA})")
+        if lv is None or lv < MIN_SHOT_LAP_VAR:
+            bright_failures.append(f"shot_blurry_lap_var={shot_metrics.get('lap_var')} < {MIN_SHOT_LAP_VAR}")
+        if gl is None or gl < MIN_SHOT_GRAD_L1:
+            bright_failures.append(f"shot_low_edge_grad_l1={shot_metrics.get('grad_l1')} < {MIN_SHOT_GRAD_L1}")
+        if "green_over_r" in shot_metrics:
+            gor = _parse_finite_float(shot_metrics["green_over_r"])
+            if gor is None or gor < 0.0 or gor > MAX_SHOT_GREEN_OVER_R:
                 bright_failures.append(
-                    f"shot_green_cast_g_over_r={shot_metrics['green_over_r']} > {MAX_SHOT_GREEN_OVER_R}"
+                    f"shot_green_cast_g_over_r={shot_metrics['green_over_r']} (bounds 0..{MAX_SHOT_GREEN_OVER_R})"
                 )
-            if "green_over_b" in shot_metrics and float(shot_metrics["green_over_b"]) > MAX_SHOT_GREEN_OVER_B:
+        if "green_over_b" in shot_metrics:
+            gob = _parse_finite_float(shot_metrics["green_over_b"])
+            if gob is None or gob < 0.0 or gob > MAX_SHOT_GREEN_OVER_B:
                 bright_failures.append(
-                    f"shot_green_cast_g_over_b={shot_metrics['green_over_b']} > {MAX_SHOT_GREEN_OVER_B}"
+                    f"shot_green_cast_g_over_b={shot_metrics['green_over_b']} (bounds 0..{MAX_SHOT_GREEN_OVER_B})"
                 )
-            if "clipped_white_ratio" in shot_metrics and float(shot_metrics["clipped_white_ratio"]) > MAX_SHOT_CLIPPED_WHITE:
+        if "clipped_white_ratio" in shot_metrics:
+            cwr = _parse_finite_float(shot_metrics["clipped_white_ratio"])
+            if cwr is None or cwr < 0.0 or cwr > 1.0 or cwr > MAX_SHOT_CLIPPED_WHITE:
                 bright_failures.append(
-                    f"shot_clipped_white={shot_metrics['clipped_white_ratio']} > {MAX_SHOT_CLIPPED_WHITE}"
+                    f"shot_clipped_white={shot_metrics['clipped_white_ratio']} (bounds 0..{MAX_SHOT_CLIPPED_WHITE})"
                 )
 
     # Final verdict classification
@@ -533,22 +558,42 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", type=Path, default=None, help="Write JSON verdict to this path")
     args = ap.parse_args(argv)
 
-    klog_text = args.klog.read_text(errors="replace")
-    userland_text = args.userland_log.read_text(errors="replace") if args.userland_log and args.userland_log.is_file() else ""
-    health_text = args.health.read_text(errors="replace") if args.health and args.health.is_file() else ""
+    try:
+        if not args.klog.is_file():
+            raise ValueError(f"missing --klog file: {args.klog}")
+        klog_text = args.klog.read_text(encoding="utf-8", errors="replace")
 
-    shot_metrics: dict[str, Any] | None = None
-    if args.summary and args.summary.is_file():
-        summ = json.loads(args.summary.read_text())
-        if not health_text and isinstance(summ.get("health"), str):
-            health_text = summ["health"]
-        if not userland_text and isinstance(summ.get("metal_isp_userland_log"), str):
-            userland_text = summ["metal_isp_userland_log"]
-        for key in ("sharp_1x_af", "sharp_1x", "sharp_1x_reopen"):
-            val = summ.get(key)
-            if isinstance(val, dict) and "lap_var" in val:
-                shot_metrics = val
-                break
+        userland_text = ""
+        if args.userland_log is not None:
+            if not args.userland_log.is_file():
+                raise ValueError(f"missing --userland-log file: {args.userland_log}")
+            userland_text = args.userland_log.read_text(encoding="utf-8", errors="replace")
+
+        health_text = ""
+        if args.health is not None:
+            if not args.health.is_file():
+                raise ValueError(f"missing --health file: {args.health}")
+            health_text = args.health.read_text(encoding="utf-8", errors="replace")
+
+        shot_metrics: dict[str, Any] | None = None
+        if args.summary is not None:
+            if not args.summary.is_file():
+                raise ValueError(f"missing --summary file: {args.summary}")
+            summ = json.loads(args.summary.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(summ, dict):
+                raise ValueError(f"--summary JSON must be an object: {args.summary}")
+            if not health_text and isinstance(summ.get("health"), str):
+                health_text = summ["health"]
+            if not userland_text and isinstance(summ.get("metal_isp_userland_log"), str):
+                userland_text = summ["metal_isp_userland_log"]
+            for key in ("sharp_1x_af", "sharp_1x", "sharp_1x_reopen"):
+                val = summ.get(key)
+                if isinstance(val, dict) and "lap_var" in val:
+                    shot_metrics = val
+                    break
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if args.shot:
         shot_metrics = analyze_png_metrics(args.shot)

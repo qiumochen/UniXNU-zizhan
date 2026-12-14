@@ -27,9 +27,9 @@ MIN_COOLDOWN_S = 2460  # 41 minutes
 MAX_BATT_TEMP_C = 36.0
 CLEAN_REBOOT_TOLERANCE_S = 180
 CLEAN_REBOOT_EARLY_SLACK_S = 30
-DEFAULT_VERSION = "phase64-v54"
-DEFAULT_O2_VERSION = "phase64-v54"
-DEFAULT_OS_TAG = "fix-phase64-audit-v86-64g"
+DEFAULT_VERSION = "phase65-v55"
+DEFAULT_O2_VERSION = "phase65-v55"
+DEFAULT_OS_TAG = "fix-phase65-audit-v87-64g"
 CLEAN_REBOOT_MARKER_REL = Path("work/.zizhan-last-android-reboot")
 
 

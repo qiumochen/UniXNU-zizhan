@@ -1,0 +1,536 @@
+diff --git a/bsd/dev/pong_buttons.c b/bsd/dev/pong_buttons.c
+index 420c86a..03cf329 100644
+--- a/bsd/dev/pong_buttons.c
++++ b/bsd/dev/pong_buttons.c
+@@ -137,10 +137,11 @@ static void look(struct key *k,bool down)
+     if (k->code==PONG_BUTTON_POWER && down) {
+         __atomic_fetch_add(&power_key_seq,1u,__ATOMIC_RELEASE);
+     }
++    int (*pwr_hook)(int) = (k->code==PONG_BUTTON_POWER)
++        ? __atomic_load_n(&zizhan_power_button_hook, __ATOMIC_ACQUIRE) : NULL;
+     if (vol_pace && k->code!=PONG_BUTTON_POWER) {
+         (void)pong_volume_key_sample(k->code,down?1:0,0);
+-    } else if (k->code==PONG_BUTTON_POWER && zizhan_power_button_hook!=NULL &&
+-               zizhan_power_button_hook(down?1:0)!=0) {
++    } else if (pwr_hook!=NULL && pwr_hook(down?1:0)!=0) {
+         /* Folded outer-cover power policy handled short press; keys[0].down still feeds 3s reset. */
+     } else {
+         pong_touch_post(down?PONG_BUTTON_DOWN:PONG_BUTTON_UP,k->code,0,0);
+@@ -208,9 +209,12 @@ static void keys_thread(__unused void *arg,__unused wait_result_t result)
+             else if (!reset_fired) {
+                 uint64_t held=0;absolutetime_to_nanoseconds(mach_absolute_time()-power_down_at,&held);
+                 if (held>=(uint64_t)reset_ms*NSEC_PER_MSEC) {
++                    void (*rst_hook)(void)=__atomic_load_n(&pong_button_reset_hook,__ATOMIC_ACQUIRE);
+                     reset_fired=true;
+-                    printf("Pong keys: power held %u ms: %s\n",reset_ms,pong_button_reset_hook?"resetting":"no reset hook");
+-                    if (pong_button_reset_hook) pong_button_reset_hook();
++                    printf("Pong keys: power held %u ms: %s\n",reset_ms,rst_hook?"resetting":"no reset hook");
++                    if (rst_hook) {
++                        rst_hook();
++                    }
+                 }
+             }
+         }
+diff --git a/bsd/dev/pong_input.c b/bsd/dev/pong_input.c
+index 6c964bd..95ba050 100644
+--- a/bsd/dev/pong_input.c
++++ b/bsd/dev/pong_input.c
+@@ -27,6 +27,7 @@
+ static LCK_GRP_DECLARE(touch_group,"pong-touch");
+ static LCK_MTX_DECLARE(touch_lock,&touch_group);
+ static LCK_MTX_DECLARE(node_lock,&touch_group);
++static LCK_MTX_DECLARE(stage_ui_lock,&touch_group);
+ struct input_queue {
+     struct pong_touch samples[QUEUE_SIZE];
+     uint32_t head,tail;
+@@ -198,6 +199,9 @@ sysctl_zizhan_cam_frame(__unused struct sysctl_oid *oidp, __unused void *arg1,
+         if (got == 0) {
+             break;
+         }
++        if (got > want) {
++            got = want;
++        }
+         error = SYSCTL_OUT(req, buf, got);
+         if (error) {
+             break;
+@@ -385,7 +389,7 @@ sysctl_zizhan_dbg_stage_ui(__unused struct sysctl_oid *oidp, __unused void *arg1
+         return ENOMEM;
+     }
+ 
+-    lck_mtx_lock(&node_lock);
++    lck_mtx_lock(&stage_ui_lock);
+     uint32_t slot = zizhan_dbg_hot_ui_pick_stage_slot() & 1U;
+     zizhan_dbg_hot_ui_mark_staged(slot, false);
+     const char *dst_path = (slot == 0U) ?
+@@ -395,7 +399,7 @@ sysctl_zizhan_dbg_stage_ui(__unused struct sysctl_oid *oidp, __unused void *arg1
+     int uerr = unlink1(ctx, NULLVP, CAST_USER_ADDR_T(dst_path), UIO_SYSSPACE,
+         VNODE_REMOVE_NOFOLLOW_ANY);
+     if (uerr != 0 && uerr != ENOENT) {
+-        lck_mtx_unlock(&node_lock);
++        lck_mtx_unlock(&stage_ui_lock);
+         kfree_data(kbuf, kChunk);
+         return uerr;
+     }
+@@ -445,7 +449,7 @@ sysctl_zizhan_dbg_stage_ui(__unused struct sysctl_oid *oidp, __unused void *arg1
+                 VNODE_REMOVE_NOFOLLOW_ANY);
+         }
+     }
+-    lck_mtx_unlock(&node_lock);
++    lck_mtx_unlock(&stage_ui_lock);
+     kfree_data(kbuf, kChunk);
+     return err;
+ }
+@@ -665,6 +669,9 @@ sysctl_zizhan_dbg_ctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+     if (err) {
+         return err == EAGAIN ? EBUSY : err;
+     }
++    if (resp_len > sizeof(cresp)) {
++        resp_len = sizeof(cresp);
++    }
+     if (req->oldptr == USER_ADDR_NULL) {
+         return SYSCTL_OUT(req, NULL, resp_len);
+     }
+diff --git a/bsd/dev/zizhan_bt_uart.c b/bsd/dev/zizhan_bt_uart.c
+index 4a8ac1a..1d62fc5 100644
+--- a/bsd/dev/zizhan_bt_uart.c
++++ b/bsd/dev/zizhan_bt_uart.c
+@@ -234,6 +234,8 @@ static const struct cdevsw bt_ctrl_cdevsw = {
+  * struct termios. This control feeds the same transmit hook as the tty and receives the same controller bytes.
+  */
+ extern void IOSleep(unsigned int milliseconds);
++static LCK_GRP_DECLARE(bt_kctl_lck_grp, "zizhan-bt-kctl");
++static LCK_MTX_DECLARE(bt_kctl_lock, &bt_kctl_lck_grp);
+ static kern_ctl_ref bt_kctl_ref;
+ static uint32_t bt_kctl_unit, bt_kctl_connected, bt_kctl_tx, bt_kctl_rx, bt_kctl_rx_dropped;
+ static struct termios bt_kctl_termios;
+@@ -243,8 +245,14 @@ bt_kctl_connect(kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
+ {
+ 	(void)ref;
+ 	*unitinfo = NULL;
++	lck_mtx_lock(&bt_kctl_lock);
++	if (bt_kctl_connected) {
++		lck_mtx_unlock(&bt_kctl_lock);
++		return EBUSY;
++	}
+ 	bt_kctl_unit = sac->sc_unit;
+-	__atomic_store_n(&bt_kctl_connected, 1, __ATOMIC_RELEASE);
++	bt_kctl_connected = 1;
++	lck_mtx_unlock(&bt_kctl_lock);
+ 	printf("ZIZHAN_BT_KCTL: connect unit=%u\n", sac->sc_unit);
+ 	return 0;
+ }
+@@ -252,8 +260,15 @@ static errno_t
+ bt_kctl_disconnect(kern_ctl_ref ref, u_int32_t unit, void *unitinfo)
+ {
+ 	(void)ref; (void)unitinfo;
+-	__atomic_store_n(&bt_kctl_connected, 0, __ATOMIC_RELEASE);
+-	printf("ZIZHAN_BT_KCTL: disconnect unit=%u tx=%u rx=%u rx_dropped=%u\n", unit, bt_kctl_tx, bt_kctl_rx, bt_kctl_rx_dropped);
++	lck_mtx_lock(&bt_kctl_lock);
++	if (bt_kctl_connected && bt_kctl_unit == unit) {
++		bt_kctl_connected = 0;
++	}
++	lck_mtx_unlock(&bt_kctl_lock);
++	printf("ZIZHAN_BT_KCTL: disconnect unit=%u tx=%u rx=%u rx_dropped=%u\n", unit,
++	    __atomic_load_n(&bt_kctl_tx, __ATOMIC_RELAXED),
++	    __atomic_load_n(&bt_kctl_rx, __ATOMIC_RELAXED),
++	    __atomic_load_n(&bt_kctl_rx_dropped, __ATOMIC_RELAXED));
+ 	return 0;
+ }
+ static errno_t
+@@ -265,10 +280,20 @@ bt_kctl_send(kern_ctl_ref ref, u_int32_t unit, void *unitinfo, mbuf_t m, int fla
+ 		size_t len = mbuf_len(n), done = 0;
+ 		for (unsigned tries = 0; done < len && bt_tx && tries < 200; ) {
+ 			int room = bt_tx(NULL, 0);
+-			if (room <= 0) { IOSleep(1); tries++; continue; }
++			if (room <= 0) {
++				IOSleep(1);
++				tries++;
++				continue;
++			}
+ 			size_t chunk = len - done < (size_t)room ? len - done : (size_t)room;
+ 			int sent = bt_tx(data + done, (uint32_t)chunk);
+-			if (sent > 0) { done += (size_t)sent; bt_kctl_tx += (uint32_t)sent; }
++			if (sent > 0) {
++				done += (size_t)sent;
++				__atomic_fetch_add(&bt_kctl_tx, (uint32_t)sent, __ATOMIC_RELAXED);
++			} else {
++				IOSleep(1);
++				tries++;
++			}
+ 		}
+ 	}
+ 	mbuf_freem(m);
+@@ -279,9 +304,14 @@ bt_kctl_setopt(kern_ctl_ref ref, u_int32_t unit, void *unitinfo, int opt, void *
+ {
+ 	(void)ref; (void)unit; (void)unitinfo;
+ 	if ((unsigned)opt == (unsigned)TIOCSETA && data && len >= sizeof(struct termios)) {
++		unsigned long ospeed, cflag;
++		lck_mtx_lock(&bt_kctl_lock);
+ 		memcpy(&bt_kctl_termios, data, sizeof(struct termios));
++		ospeed = (unsigned long)bt_kctl_termios.c_ospeed;
++		cflag = (unsigned long)bt_kctl_termios.c_cflag;
++		lck_mtx_unlock(&bt_kctl_lock);
+ 		printf("ZIZHAN_BT_KCTL: TIOCSETA speed=%lu cflag=%lx (UART stays at its fixed speed)\n",
+-		    (unsigned long)bt_kctl_termios.c_ospeed, (unsigned long)bt_kctl_termios.c_cflag);
++		    ospeed, cflag);
+ 		return 0;
+ 	}
+ 	printf("ZIZHAN_BT_KCTL: setopt opt=%x len=%zu (accepted)\n", (unsigned)opt, len);
+@@ -292,12 +322,21 @@ bt_kctl_getopt(kern_ctl_ref ref, u_int32_t unit, void *unitinfo, int opt, void *
+ {
+ 	(void)ref; (void)unit; (void)unitinfo;
+ 	if ((unsigned)opt == (unsigned)TIOCGETA && len) {
+-		if (data && *len >= sizeof(struct termios)) memcpy(data, &bt_kctl_termios, sizeof(struct termios));
++		if (data != NULL) {
++			if (*len < sizeof(struct termios)) {
++				return EINVAL;
++			}
++			lck_mtx_lock(&bt_kctl_lock);
++			memcpy(data, &bt_kctl_termios, sizeof(struct termios));
++			lck_mtx_unlock(&bt_kctl_lock);
++		}
+ 		*len = sizeof(struct termios);
+ 		return 0;
+ 	}
+ 	printf("ZIZHAN_BT_KCTL: getopt opt=%x (empty)\n", (unsigned)opt);
+-	if (len) *len = 0;
++	if (len) {
++		*len = 0;
++	}
+ 	return 0;
+ }
+ static void
+@@ -365,11 +404,21 @@ zizhan_bt_uart_input(const uint8_t *buf, uint32_t len)
+ 	if (tp == NULL) {
+ 		return;
+ 	}
+-	if (buf != NULL && __atomic_load_n(&bt_kctl_connected, __ATOMIC_ACQUIRE) && bt_kctl_ref != NULL) {
+-		if (ctl_enqueuedata(bt_kctl_ref, bt_kctl_unit, (void *)(uintptr_t)buf, len, 0) == 0) {
+-			bt_kctl_rx += len;
+-		} else {
+-			bt_kctl_rx_dropped += len;
++	if (buf != NULL) {
++		kern_ctl_ref ref = NULL;
++		uint32_t unit = 0;
++		lck_mtx_lock(&bt_kctl_lock);
++		if (bt_kctl_connected && bt_kctl_ref != NULL) {
++			ref = bt_kctl_ref;
++			unit = bt_kctl_unit;
++		}
++		lck_mtx_unlock(&bt_kctl_lock);
++		if (ref != NULL) {
++			if (ctl_enqueuedata(ref, unit, (void *)(uintptr_t)buf, len, 0) == 0) {
++				__atomic_fetch_add(&bt_kctl_rx, len, __ATOMIC_RELAXED);
++			} else {
++				__atomic_fetch_add(&bt_kctl_rx_dropped, len, __ATOMIC_RELAXED);
++			}
+ 		}
+ 	}
+ 	tty_lock(tp);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 1f03897..b22c4b3 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6239,16 +6239,20 @@ zizhan_exec_wants_app_adapter(struct image_params *imgp, const char *name, size_
+ 			}
+ 		}
+ 	}
+-	if (!zizhan_inject_apps_inited) {
+-		uint32_t arg = 1, daily = 1;
+-		if (PE_parse_boot_argn("zizhan_inject_apps", &arg, sizeof(arg))) {
+-			zizhan_inject_apps = arg ? 1u : 0u;
+-		} else if (PE_parse_boot_argn("zizhan_daily", &daily, sizeof(daily)) && daily == 0u) {
+-			zizhan_inject_apps = 0u;
++	if (__atomic_load_n(&zizhan_inject_apps_inited, __ATOMIC_ACQUIRE) == 0u) {
++		lck_mtx_lock(&exec_inject_lock);
++		if (zizhan_inject_apps_inited == 0u) {
++			uint32_t arg = 1, daily = 1;
++			if (PE_parse_boot_argn("zizhan_inject_apps", &arg, sizeof(arg))) {
++				__atomic_store_n(&zizhan_inject_apps, arg ? 1u : 0u, __ATOMIC_RELEASE);
++			} else if (PE_parse_boot_argn("zizhan_daily", &daily, sizeof(daily)) && daily == 0u) {
++				__atomic_store_n(&zizhan_inject_apps, 0u, __ATOMIC_RELEASE);
++			}
++			__atomic_store_n(&zizhan_inject_apps_inited, 1u, __ATOMIC_RELEASE);
+ 		}
+-		zizhan_inject_apps_inited = 1u;
++		lck_mtx_unlock(&exec_inject_lock);
+ 	}
+-	if (!zizhan_inject_apps || name == NULL) {
++	if (__atomic_load_n(&zizhan_inject_apps, __ATOMIC_ACQUIRE) == 0u || name == NULL) {
+ 		return false;
+ 	}
+ 	if ((namelen == 6 && strncmp(name, "Camera", 6) == 0) ||
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index dac5fa5..9390594 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -3637,11 +3637,12 @@ IOPMrootDomain::askChangeDownDone(
+ 			DLOG("cancel dark->sleep\n");
+ 		}
+ #if defined(__arm64__)
+-		if ((false == *cancel) &&
+-		    gZizhanSleepCancelHook != NULL &&
+-		    gZizhanSleepCancelHook() != 0) {
+-			*cancel = true;
+-			IOLog("PMRD: platform sleep cancelled before SLEEP_STATE\n");
++		if (false == *cancel) {
++			int (*cancel_hook)(void) = __atomic_load_n(&gZizhanSleepCancelHook, __ATOMIC_ACQUIRE);
++			if (cancel_hook != NULL && cancel_hook() != 0) {
++				*cancel = true;
++				IOLog("PMRD: platform sleep cancelled before SLEEP_STATE\n");
++			}
+ 		}
+ #endif
+ 		if (_aotMode && (kPMCalendarTypeInvalid != _aotWakeTimeCalendar.selector)) {
+@@ -13099,7 +13100,7 @@ zizhan_pmrd_claim_wake(const char *reason, int user_active)
+ extern "C" void
+ zizhan_pmrd_set_sleep_cancel_hook(int (*hook)(void))
+ {
+-	gZizhanSleepCancelHook = hook;
++	__atomic_store_n(&gZizhanSleepCancelHook, hook, __ATOMIC_RELEASE);
+ }
+ #endif /* defined(__arm64__) */
+ 
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index 00e7ca7..e47f142 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -4148,10 +4148,37 @@ IOService::actionDriverCalloutDone(
+ 
+ #if defined(__arm64__)
+ extern "C" void zizhan_pmrd_dump_sys_suspend(void);
+-static const char * volatile gZizhanPmCalloutSvc = NULL;
+-static const char * volatile gZizhanPmCalloutDrv = NULL;
++static volatile uint32_t gZizhanPmCalloutLock = 0;
++static char gZizhanPmCalloutSvc[64] = "-";
++static char gZizhanPmCalloutDrv[64] = "-";
+ static volatile uint32_t gZizhanPmCalloutReason = 0;
+ static volatile uint64_t gZizhanPmCalloutStart = 0;
++
++static void
++zizhan_pm_callout_set(const char *svc, const char *drv)
++{
++	while (__atomic_exchange_n(&gZizhanPmCalloutLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
++		__asm__ volatile("yield" ::: "memory");
++	}
++	if (svc != NULL) {
++		strlcpy(gZizhanPmCalloutSvc, svc, sizeof(gZizhanPmCalloutSvc));
++	}
++	if (drv != NULL) {
++		strlcpy(gZizhanPmCalloutDrv, drv, sizeof(gZizhanPmCalloutDrv));
++	}
++	__atomic_store_n(&gZizhanPmCalloutLock, 0u, __ATOMIC_RELEASE);
++}
++
++static void
++zizhan_pm_callout_snapshot(char *svc_out, size_t svc_sz, char *drv_out, size_t drv_sz)
++{
++	while (__atomic_exchange_n(&gZizhanPmCalloutLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
++		__asm__ volatile("yield" ::: "memory");
++	}
++	strlcpy(svc_out, gZizhanPmCalloutSvc[0] ? gZizhanPmCalloutSvc : "-", svc_sz);
++	strlcpy(drv_out, gZizhanPmCalloutDrv[0] ? gZizhanPmCalloutDrv : "-", drv_sz);
++	__atomic_store_n(&gZizhanPmCalloutLock, 0u, __ATOMIC_RELEASE);
++}
+ #endif
+ 
+ void
+@@ -4161,8 +4188,9 @@ IOService::pmDriverCallout( IOService * from,
+ 	assert(from);
+ #if defined(__arm64__)
+ 	uint64_t z_pm_t0 = mach_absolute_time();
+-	__atomic_store_n(&gZizhanPmCalloutSvc, from->fName ? from->fName : "?", __ATOMIC_RELEASE);
+-	__atomic_store_n(&gZizhanPmCalloutDrv, from->fControllingDriver ? from->fControllingDriver->getName() : "-", __ATOMIC_RELEASE);
++	char z_local_drv[64];
++	strlcpy(z_local_drv, from->fControllingDriver ? from->fControllingDriver->getName() : "-", sizeof(z_local_drv));
++	zizhan_pm_callout_set(from->fName ? from->fName : "?", z_local_drv);
+ 	__atomic_store_n(&gZizhanPmCalloutReason, from->fDriverCallReason, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&gZizhanPmCalloutStart, z_pm_t0, __ATOMIC_RELEASE);
+ #endif
+@@ -4191,10 +4219,9 @@ IOService::pmDriverCallout( IOService * from,
+ 		uint64_t z_pm_ns = 0;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - z_pm_t0, &z_pm_ns);
+ 		if (z_pm_ns >= 500ull * NSEC_PER_MSEC) {
+-			const char *z_drv = __atomic_load_n(&gZizhanPmCalloutDrv, __ATOMIC_ACQUIRE);
+ 			IOLog("ZIZHAN_PMRD_SLOW: callout reason=0x%x svc=%s drv=%s ms=%llu\n",
+ 			    from->fDriverCallReason, from->fName ? from->fName : "?",
+-			    z_drv ? z_drv : "-", (unsigned long long)(z_pm_ns / NSEC_PER_MSEC));
++			    z_local_drv, (unsigned long long)(z_pm_ns / NSEC_PER_MSEC));
+ 		}
+ 		__atomic_store_n(&gZizhanPmCalloutReason, 0u, __ATOMIC_RELEASE);
+ 	}
+@@ -4335,7 +4362,7 @@ IOService::driverInformPowerChange( void )
+ 			    PACK_2X32(VALUE(powerState), VALUE(fDriverCallReason)));
+ 
+ #if defined(__arm64__)
+-			__atomic_store_n(&gZizhanPmCalloutDrv, driver ? driver->getName() : "-", __ATOMIC_RELEASE);
++			zizhan_pm_callout_set(NULL, driver ? driver->getName() : "-");
+ #endif
+ 			if (fDriverCallReason == kDriverCallInformPreChange) {
+ 				OUR_PMLogFuncStart(kPMLogInformDriverPreChange, (uintptr_t) this, powerState);
+@@ -5908,8 +5935,9 @@ IOService::watchdog_timer_expired( thread_call_param_t arg0, thread_call_param_t
+ #if defined(__arm64__)
+ 	{
+ 		uint64_t z_now = mach_absolute_time();
+-		const char *z_c_svc = __atomic_load_n(&gZizhanPmCalloutSvc, __ATOMIC_ACQUIRE);
+-		const char *z_c_drv = __atomic_load_n(&gZizhanPmCalloutDrv, __ATOMIC_ACQUIRE);
++		char z_c_svc[64];
++		char z_c_drv[64];
++		zizhan_pm_callout_snapshot(z_c_svc, sizeof(z_c_svc), z_c_drv, sizeof(z_c_drv));
+ 		uint32_t z_c_rsn = __atomic_load_n(&gZizhanPmCalloutReason, __ATOMIC_ACQUIRE);
+ 		uint64_t z_c_t0 = __atomic_load_n(&gZizhanPmCalloutStart, __ATOMIC_ACQUIRE);
+ 		uint64_t z_c_ns = 0;
+@@ -5922,8 +5950,8 @@ IOService::watchdog_timer_expired( thread_call_param_t arg0, thread_call_param_t
+ 		    (unsigned)me->fDriverCallReason,
+ 		    me->fDriverCallBusy ? 1u : 0u,
+ 		    (unsigned)me->fHeadNotePendingAcks,
+-		    z_c_svc ? z_c_svc : "-",
+-		    z_c_drv ? z_c_drv : "-",
++		    z_c_svc,
++		    z_c_drv,
+ 		    z_c_rsn,
+ 		    (unsigned long long)(z_c_ns / NSEC_PER_MSEC));
+ 		IOLockLock(me->fWatchdogLock);
+diff --git a/osfmk/arm64/pong_ramoops_console.h b/osfmk/arm64/pong_ramoops_console.h
+index 09d775a..1e29d39 100644
+--- a/osfmk/arm64/pong_ramoops_console.h
++++ b/osfmk/arm64/pong_ramoops_console.h
+@@ -9,6 +9,13 @@
+ #define PONG_RAMOOPS_DSB_SY() __asm__ volatile("dsb sy" ::: "memory")
+ #define PONG_RAMOOPS_DMB_ISHLD() __asm__ volatile("dmb ishld" ::: "memory")
+ #define PONG_RAMOOPS_CPU_PAUSE() __asm__ volatile("yield" ::: "memory")
++#define PONG_RAMOOPS_IRQ_STATE_T boolean_t
++#define PONG_RAMOOPS_IRQ_SAVE() ml_set_interrupts_enabled(FALSE)
++#define PONG_RAMOOPS_IRQ_RESTORE(st) ((void)ml_set_interrupts_enabled(st))
++#else
++#define PONG_RAMOOPS_IRQ_STATE_T int
++#define PONG_RAMOOPS_IRQ_SAVE() (0)
++#define PONG_RAMOOPS_IRQ_RESTORE(st) ((void)(st))
+ #endif
+ 
+ #define PONG_RAMOOPS_PHYS_BASE 0x85200000ULL
+@@ -109,8 +116,12 @@ void pong_ramoops_diagnostic_write(const char *, int);
+ void
+ pong_ramoops_diagnostic_write(const char *text, int length)
+ {
+-	if (!text || length <= 0 || length > 2048 || !pong_ramoops_base ||
+-	    __atomic_exchange_n(&pong_diagnostic_busy, 1, __ATOMIC_ACQUIRE)) {
++	if (!text || length <= 0 || length > 2048 || !pong_ramoops_base) {
++		return;
++	}
++	const PONG_RAMOOPS_IRQ_STATE_T istate = PONG_RAMOOPS_IRQ_SAVE();
++	if (__atomic_exchange_n(&pong_diagnostic_busy, 1, __ATOMIC_ACQUIRE)) {
++		PONG_RAMOOPS_IRQ_RESTORE(istate);
+ 		return;
+ 	}
+ 	vm_offset_t base = pong_ramoops_base + PONG_RAMOOPS_CONSOLE_BYTES;
+@@ -133,6 +144,7 @@ pong_ramoops_diagnostic_write(const char *text, int length)
+ 		PONG_RAMOOPS_DSB_SY();
+ 	}
+ 	__atomic_store_n(&pong_diagnostic_busy, 0, __ATOMIC_RELEASE);
++	PONG_RAMOOPS_IRQ_RESTORE(istate);
+ }
+ 
+ static int
+@@ -222,8 +234,7 @@ pong_ramoops_console_commit_locked(const char *text, uint32_t length, int full_d
+ static void
+ pong_ramoops_flush_linebuf_locked(int panic_now)
+ {
+-	uint32_t n = pong_ramoops_linelen;
+-	pong_ramoops_linelen = 0U;
++	uint32_t n = __atomic_exchange_n(&pong_ramoops_linelen, 0U, __ATOMIC_ACQ_REL);
+ 	if (n > PONG_RAMOOPS_LINEBUF_BYTES) {
+ 		n = PONG_RAMOOPS_LINEBUF_BYTES;
+ 	}
+@@ -240,7 +251,9 @@ pong_ramoops_console_write(const char *text, int length)
+ 		return;
+ 	}
+ 	const int panic_now = (__atomic_load_n(&pong_ramoops_panic_latched, __ATOMIC_ACQUIRE) != 0U);
++	const PONG_RAMOOPS_IRQ_STATE_T istate = PONG_RAMOOPS_IRQ_SAVE();
+ 	if (!pong_ramoops_try_lock(panic_now)) {
++		PONG_RAMOOPS_IRQ_RESTORE(istate);
+ 		return;
+ 	}
+ 
+@@ -265,6 +278,7 @@ pong_ramoops_console_write(const char *text, int length)
+ 	}
+ 
+ 	__atomic_store_n(&pong_ramoops_busy, 0U, __ATOMIC_RELEASE);
++	PONG_RAMOOPS_IRQ_RESTORE(istate);
+ }
+ 
+ void pong_ramoops_console_set_sync(int);
+@@ -281,11 +295,13 @@ pong_ramoops_console_set_sync(int sync)
+ 	if (!pong_ramoops_base) {
+ 		return;
+ 	}
++	const PONG_RAMOOPS_IRQ_STATE_T istate = PONG_RAMOOPS_IRQ_SAVE();
+ 	if (pong_ramoops_try_lock(0)) {
+ 		pong_ramoops_flush_linebuf_locked(0);
+ 		PONG_RAMOOPS_DSB_SY();
+ 		__atomic_store_n(&pong_ramoops_busy, 0U, __ATOMIC_RELEASE);
+ 	}
++	PONG_RAMOOPS_IRQ_RESTORE(istate);
+ }
+ 
+ void pong_ramoops_console_sync_panic(void);
+@@ -297,11 +313,13 @@ pong_ramoops_console_sync_panic(void)
+ 	if (!pong_ramoops_base) {
+ 		return;
+ 	}
++	const PONG_RAMOOPS_IRQ_STATE_T istate = PONG_RAMOOPS_IRQ_SAVE();
+ 	if (pong_ramoops_try_lock(1)) {
+ 		pong_ramoops_flush_linebuf_locked(1);
+ 		PONG_RAMOOPS_DSB_SY();
+ 		__atomic_store_n(&pong_ramoops_busy, 0U, __ATOMIC_RELEASE);
+ 	}
++	PONG_RAMOOPS_IRQ_RESTORE(istate);
+ }
+ 
+ int pong_ramoops_console_init(void);
+@@ -396,6 +414,18 @@ pong_ramoops_read_console(uint64_t since_seq, void *dst, size_t cap,
+ 			return 0;
+ 		}
+ 		uint64_t avail = tot0 - start;
++		if (dst != NULL && cap == 0) {
++			if (total_out) {
++				*total_out = tot0;
++			}
++			if (start_out) {
++				*start_out = start;
++			}
++			if (dropped_out) {
++				*dropped_out = dropped;
++			}
++			return 0;
++		}
+ 		size_t want = (cap == 0 || avail < (uint64_t)cap) ? (size_t)avail : cap;
+ 		if (dst == NULL) {
+ 			if (total_out) {
+@@ -480,6 +510,9 @@ pong_ramoops_read_pmsg(uint64_t since_seq, void *dst, size_t cap,
+ 	if (start_out) {
+ 		*start_out = since_seq;
+ 	}
++	if (dst != NULL && cap == 0) {
++		return 0;
++	}
+ 	size_t avail = (size_t)(tot - since_seq);
+ 	size_t want = (cap == 0 || avail < cap) ? avail : cap;
+ 	if (dst != NULL && want > 0) {
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index ada4c2c..3e5969d 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -3288,8 +3288,11 @@ zizhan_pmrd_dump_sys_suspend(void)
+ 	if (start != 0 && now > start) {
+ 		absolutetime_to_nanoseconds(now - start, &ns);
+ 	}
++	char name_copy[sizeof(zizhan_sys_suspend_name)];
++	memcpy(name_copy, zizhan_sys_suspend_name, sizeof(name_copy));
++	name_copy[sizeof(name_copy) - 1] = '\0';
+ 	printf("PMRD_HANG_SUSPEND: active=%u count=%u pid=%d name=%s elapsed_ms=%llu\n",
+-	    active, count, pid, zizhan_sys_suspend_name[0] ? zizhan_sys_suspend_name : "-",
++	    active, count, pid, name_copy[0] ? name_copy : "-",
+ 	    (unsigned long long)(ns / NSEC_PER_MSEC));
+ }
+ #endif

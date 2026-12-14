@@ -20,6 +20,7 @@ PATCH_0055 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0055-zi
 PATCH_0059 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0059-zizhan-outer-native-modes.patch"
 PATCH_0060 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0060-zizhan-outer-native-o2.patch"
 PATCH_0061 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0061-zizhan-input-iomfb-races.patch"
+PATCH_0062 = Path(__file__).resolve().parents[3] / "patches/xnu-ipados18/0062-zizhan-xnu-audit-fixes.patch"
 
 
 class XnuPatchFormatTests(unittest.TestCase):
@@ -626,6 +627,181 @@ int main(void) {
     pthread_join(t1, NULL);
     pthread_join(t2, NULL);
     assert(g_vol_fires > 0u);
+    return 0;
+}
+""")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            str(c_src), "-lpthread", "-o", str(c_exe)], check=True, timeout=20)
+            subprocess.run([str(c_exe)], check=True, timeout=10)
+
+    def test_phase65_xnu_audit_fixes_patch_roundtrip_and_models(self):
+        text = PATCH_0062.read_text()
+        for sym in (
+            "bt_kctl_lock",
+            "if (*len < sizeof(struct termios))",
+            "stage_ui_lock",
+            "PONG_RAMOOPS_IRQ_SAVE()",
+            "zizhan_pm_callout_snapshot",
+            "gZizhanPmCalloutSvc[64]",
+            "__atomic_load_n(&gZizhanSleepCancelHook, __ATOMIC_ACQUIRE)",
+            "__atomic_load_n(&zizhan_power_button_hook, __ATOMIC_ACQUIRE)",
+            "__atomic_load_n(&zizhan_inject_apps_inited, __ATOMIC_ACQUIRE)",
+        ):
+            self.assertIn(sym, text, f"missing expected Phase 65 fix {sym} in 0062")
+
+        files = {}
+        cur = None
+        for line in text.splitlines():
+            if line.startswith("--- a/"):
+                cur = line[6:]
+                files[cur] = []
+            elif line.startswith("+++ b/"):
+                continue
+            elif line.startswith("@@ ") and cur:
+                start = int(re.match(r"@@ -(\d+)", line)[1])
+                while len(files[cur]) < start - 1:
+                    files[cur].append(f"/* unused context {len(files[cur])} */")
+            elif cur and line.startswith((" ", "-")):
+                files[cur].append(line[1:])
+        originals = {rel: "\n".join(src) + "\n" for rel, src in files.items()}
+        with tempfile.TemporaryDirectory(prefix="zizhan-p65-patch-") as td:
+            for rel, content in originals.items():
+                p = Path(td) / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
+            for flags in (["--check", "--whitespace=error"], [], ["--reverse", "--check"], ["--reverse"]):
+                subprocess.run(["git", "apply", *flags, str(PATCH_0062)], cwd=td, check=True,
+                               capture_output=True, timeout=10)
+            for rel, content in originals.items():
+                self.assertEqual((Path(td) / rel).read_text(), content)
+
+            c_src = Path(td) / "p65_model.c"
+            c_exe = Path(td) / "p65_model"
+            c_src.write_text(r"""
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* 1. F-0023-1/2/3: bt_kctl getopt short-buffer guard, connect/disconnect isolation, send retry bound */
+typedef struct { uint64_t c_iflag, c_oflag, c_cflag, c_lflag; uint64_t c_ispeed, c_ospeed; } MockTermios;
+static pthread_mutex_t g_kctl_mtx = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_kctl_connected = 0, g_kctl_unit = 0;
+static MockTermios g_kctl_termios = { 0, 0, 0x300, 0, 115200, 115200 };
+
+static int mock_kctl_connect(uint32_t unit) {
+    pthread_mutex_lock(&g_kctl_mtx);
+    if (g_kctl_connected) {
+        pthread_mutex_unlock(&g_kctl_mtx);
+        return EBUSY;
+    }
+    g_kctl_unit = unit;
+    g_kctl_connected = 1;
+    pthread_mutex_unlock(&g_kctl_mtx);
+    return 0;
+}
+static int mock_kctl_disconnect(uint32_t unit) {
+    pthread_mutex_lock(&g_kctl_mtx);
+    if (g_kctl_connected && g_kctl_unit == unit) {
+        g_kctl_connected = 0;
+    }
+    pthread_mutex_unlock(&g_kctl_mtx);
+    return 0;
+}
+static int mock_kctl_getopt(void *data, size_t *len) {
+    if (!len) { return 0; }
+    if (data != NULL) {
+        if (*len < sizeof(MockTermios)) {
+            return EINVAL;
+        }
+        pthread_mutex_lock(&g_kctl_mtx);
+        memcpy(data, &g_kctl_termios, sizeof(MockTermios));
+        pthread_mutex_unlock(&g_kctl_mtx);
+    }
+    *len = sizeof(MockTermios);
+    return 0;
+}
+static unsigned mock_kctl_send_bounded(size_t len, int (*tx_fn)(const uint8_t *, uint32_t)) {
+    size_t done = 0;
+    unsigned sleeps = 0;
+    for (unsigned tries = 0; done < len && tries < 200; ) {
+        int room = tx_fn(NULL, 0);
+        if (room <= 0) { sleeps++; tries++; continue; }
+        size_t chunk = len - done < (size_t)room ? len - done : (size_t)room;
+        int sent = tx_fn((const uint8_t *)"abcd", (uint32_t)chunk);
+        if (sent > 0) { done += (size_t)sent; }
+        else { sleeps++; tries++; }
+    }
+    return sleeps;
+}
+static int racing_tx_always_zero(const uint8_t *buf, uint32_t len) {
+    (void)len;
+    return (buf == NULL) ? 64 : 0;
+}
+
+/* 2. F-0058-1: IOServicePM callout string snapshot eliminates dangling pointer UAF */
+static volatile uint32_t g_pm_lock = 0;
+static char g_pm_svc[64] = "-";
+static char g_pm_drv[64] = "-";
+static void pm_copy_str(char *dst, size_t dst_sz, const char *src) {
+    size_t n = strlen(src);
+    if (n >= dst_sz) { n = dst_sz - 1; }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+static void pm_callout_set(const char *svc, const char *drv) {
+    while (__atomic_exchange_n(&g_pm_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
+    if (svc != NULL) { pm_copy_str(g_pm_svc, sizeof(g_pm_svc), svc); }
+    if (drv != NULL) { pm_copy_str(g_pm_drv, sizeof(g_pm_drv), drv); }
+    __atomic_store_n(&g_pm_lock, 0u, __ATOMIC_RELEASE);
+}
+static void pm_callout_snapshot(char *svc_out, size_t svc_sz, char *drv_out, size_t drv_sz) {
+    while (__atomic_exchange_n(&g_pm_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
+    pm_copy_str(svc_out, svc_sz, g_pm_svc[0] ? g_pm_svc : "-");
+    pm_copy_str(drv_out, drv_sz, g_pm_drv[0] ? g_pm_drv : "-");
+    __atomic_store_n(&g_pm_lock, 0u, __ATOMIC_RELEASE);
+}
+
+int main(void) {
+    /* F-0023-1: short non-null buffer MUST return EINVAL without growing *len */
+    uint8_t small[4] = {0};
+    size_t slen = sizeof(small);
+    assert(mock_kctl_getopt(small, &slen) == EINVAL);
+    assert(slen == sizeof(small));
+    /* NULL buffer size-probe MUST return 0 and exact sizeof(MockTermios) */
+    size_t plen = 0;
+    assert(mock_kctl_getopt(NULL, &plen) == 0 && plen == sizeof(MockTermios));
+    /* Full buffer copy succeeds */
+    MockTermios out;
+    size_t flen = sizeof(out);
+    assert(mock_kctl_getopt(&out, &flen) == 0 && flen == sizeof(out) && out.c_ospeed == 115200);
+
+    /* F-0023-2: room > 0 with racing tx returning 0 terminates after 200 bounded retries */
+    assert(mock_kctl_send_bounded(4, racing_tx_always_zero) == 200u);
+
+    /* F-0023-3: second concurrent connect rejected with EBUSY; wrong-unit disconnect does not drop unit 1 */
+    assert(mock_kctl_connect(1) == 0);
+    assert(mock_kctl_connect(2) == EBUSY);
+    assert(mock_kctl_disconnect(2) == 0 && g_kctl_connected == 1 && g_kctl_unit == 1);
+    assert(mock_kctl_disconnect(1) == 0 && g_kctl_connected == 0);
+
+    /* F-0058-1: dynamic service/driver names freed before watchdog snapshot -> zero UAF under ASan */
+    char *dyn_svc = (char *)malloc(32);
+    char *dyn_drv = (char *)malloc(32);
+    strcpy(dyn_svc, "DynamicIOUserClient");
+    strcpy(dyn_drv, "TransientDriver");
+    pm_callout_set(dyn_svc, dyn_drv);
+    memset(dyn_svc, 'X', 31);
+    memset(dyn_drv, 'Y', 31);
+    free(dyn_svc);
+    free(dyn_drv);
+    char snap_svc[64], snap_drv[64];
+    pm_callout_snapshot(snap_svc, sizeof(snap_svc), snap_drv, sizeof(snap_drv));
+    assert(strcmp(snap_svc, "DynamicIOUserClient") == 0);
+    assert(strcmp(snap_drv, "TransientDriver") == 0);
     return 0;
 }
 """)

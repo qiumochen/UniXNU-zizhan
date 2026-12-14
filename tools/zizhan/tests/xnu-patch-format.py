@@ -404,6 +404,16 @@ int main(void) {
         self.assertIn("kFBMethodGetDigitalOutState", text)
         self.assertIn("notifyHotPlug", text)
         self.assertIn("SWAP_DEST(0)", text)
+        # Carbon R8 DU-812 O-2 dispext0 zero-swap root-cause invariants:
+        # 1) SignalType==2 (0x184616cd8) requires EOTF==0 for SDR Gamma (EOTF==1 empties ModeSet -> SetDisplayDevice(1))
+        # 2) ModeSet::preferred_mode_with_criteria_internal (0x18451dfb4) filters refresh <= 60.5 Hz -> secondaryRefreshHz()=60
+        # 3) Adreno GPU fence wait before CPU readback/blit on dispext0 show()
+        self.assertIn("secondaryRefreshHz(void)", text)
+        self.assertIn("eotf = fIsSecondary ? 0 : 1", text)
+        self.assertIn('!setNumber(color, "EOTF", eotf)', text)
+        self.assertIn("pong_adreno_wait_fence_kern(2u, fActiveSwapFence", text)
+        self.assertIn("#if XNU_PONG_ADRENO_PLATFORM", text)
+        self.assertIn("fOwner->fActiveTimingID = (uint32_t) in[1]", text)
         # O3-FAIL-04 hard guard: gOuterNative == 2 branch must NOT mutate primary disp0 dimensions/surface
         o2_block_m = re.search(
             r"\+if \(gOuterNative == 2\) \{.*?\+\t\treturn 0;\n\+\t\}",
@@ -434,11 +444,111 @@ int main(void) {
                 p = Path(td) / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(content)
-            for flags in (["--check"], [], ["--reverse", "--check"], ["--reverse"]):
+            for flags in (["--check", "--whitespace=error"], [], ["--reverse", "--check"], ["--reverse"]):
                 subprocess.run(["git", "apply", *flags, str(PATCH_0060)], cwd=td, check=True,
                                capture_output=True, timeout=10)
             for rel, content in originals.items():
                 self.assertEqual((Path(td) / rel).read_text(), content)
+
+            # Behavioral C model of 22H374 QuartzCore IOMFBDisplay::update_digital_modes (0x184616cc8..0x184616cd8)
+            # and Display::ModeSet::preferred_mode_with_criteria_internal (0x18451dfa8..0x18451e05c).
+            c_src = Path(td) / "o2_r8_model.c"
+            c_exe = Path(td) / "o2_r8_model"
+            c_src.write_text(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_16_16;
+    uint32_t pixel_encoding; /* 0 = RGB */
+    uint32_t depth;          /* 8 = 8bpc */
+    uint32_t colorimetry;    /* 1 = sRGB/709 */
+    uint32_t eotf;           /* 0 = SDR Gamma, 1 = invalid on SignalType 2, 2 = PQ */
+    uint32_t dynamic_range;  /* 0 = SDR */
+} PublishedMode;
+
+typedef struct {
+    uint32_t set_display_device_idx;
+    bool called_set_digital_out_mode;
+} HotplugOutcome;
+
+static uint32_t secondary_refresh_hz(uint32_t primary_hz) {
+    return primary_hz > 60u ? 60u : primary_hz;
+}
+
+static PublishedMode kernel_publish_mode(bool is_secondary, uint32_t primary_hz) {
+    uint32_t hz = is_secondary ? secondary_refresh_hz(primary_hz) : primary_hz;
+    PublishedMode m;
+    m.width = is_secondary ? 1080u : 2160u;
+    m.height = is_secondary ? 2520u : 1916u;
+    m.refresh_16_16 = hz << 16;
+    m.pixel_encoding = 0u;
+    m.depth = 8u;
+    m.colorimetry = 1u;
+    m.eotf = is_secondary ? 0u : 1u;
+    m.dynamic_range = 0u;
+    return m;
+}
+
+/* Exact 22H374 QuartzCore 0x184616cc8..0x184616cd8 + 0x18451dfa8..0x18451e05c gate */
+static bool qc_accepts_digital_mode(uint32_t signal_type, const PublishedMode *m, bool criteria_pick) {
+    if (m->dynamic_range == 0u && m->colorimetry == 1u) {
+        /* 0x184616cd0: cmp w8, #1; b.eq skip; 0x184616cd8: cbnz w21, reject */
+        if (signal_type != 1u && m->eotf != 0u) {
+            return false;
+        }
+    }
+    if (criteria_pick) {
+        /* 0x18451dfa8..0x18451dfb8: 23.9f <= hz <= 60.5f (0x42720000) */
+        float hz = (float)m->refresh_16_16 * (1.0f / 65536.0f);
+        if (!(hz >= 23.9f && hz <= 60.5f)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static HotplugOutcome qc_update_framebuffer_locked(uint32_t signal_type, const PublishedMode *m, bool criteria_pick) {
+    HotplugOutcome out = { 1u, false };
+    if (qc_accepts_digital_mode(signal_type, m, criteria_pick)) {
+        out.set_display_device_idx = 2u;     /* 0x1844b35c4: SetDisplayDevice(fb, 2) */
+        out.called_set_digital_out_mode = true; /* 0x1844b3ad4: SetDigitalOutMode */
+    }
+    return out;
+}
+
+int main(void) {
+    /* Reproduce Wave 1 bug: SignalType=2 (AppleExternalDisplay) + old EOTF=1 @ 120Hz -> idx=1, zero SetDigitalOutMode */
+    PublishedMode old_o2 = { 1080u, 2520u, 120u << 16, 0u, 8u, 1u, 1u, 0u };
+    HotplugOutcome bug = qc_update_framebuffer_locked(2u, &old_o2, false);
+    assert(bug.set_display_device_idx == 1u && !bug.called_set_digital_out_mode);
+
+    /* EOTF=0 alone at 120Hz still fails criteria_pick (60.5f cap at 0x18451dfb4) */
+    PublishedMode eotf0_120 = { 1080u, 2520u, 120u << 16, 0u, 8u, 1u, 0u, 0u };
+    HotplugOutcome half = qc_update_framebuffer_locked(2u, &eotf0_120, true);
+    assert(half.set_display_device_idx == 1u && !half.called_set_digital_out_mode);
+
+    /* R8 fix: fIsSecondary=true publishes EOTF=0 @ 60Hz -> accepted by both ModeSet & criteria -> idx=2 + SetDigitalOutMode */
+    PublishedMode r8_o2 = kernel_publish_mode(true, 120u);
+    assert(r8_o2.eotf == 0u && (r8_o2.refresh_16_16 >> 16) == 60u);
+    HotplugOutcome fixed_no_crit = qc_update_framebuffer_locked(2u, &r8_o2, false);
+    HotplugOutcome fixed_crit = qc_update_framebuffer_locked(2u, &r8_o2, true);
+    assert(fixed_no_crit.set_display_device_idx == 2u && fixed_no_crit.called_set_digital_out_mode);
+    assert(fixed_crit.set_display_device_idx == 2u && fixed_crit.called_set_digital_out_mode);
+
+    /* Zero regression on primary disp0 (fIsSecondary=false, SignalType=1): stays EOTF=1 @ 120Hz */
+    PublishedMode disp0 = kernel_publish_mode(false, 120u);
+    assert(disp0.eotf == 1u && (disp0.refresh_16_16 >> 16) == 120u);
+    assert(qc_accepts_digital_mode(1u, &disp0, false));
+    return 0;
+}
+""")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            str(c_src), "-o", str(c_exe)], check=True, timeout=20)
+            subprocess.run([str(c_exe)], check=True, timeout=10)
 
     def test_phase60_input_iomfb_races_patch_roundtrip_and_models(self):
         text = PATCH_0061.read_text()

@@ -1,8 +1,8 @@
-# 2026-12-14 重插复通后 `phase66-v56` 三波实机真判据记录与 Phase 68 主机精修（`DU-812` O-2 / `OBS-11` `<20 ms` / Wave 2 五件套）
+# 2026-12-14 重插复通后 `phase66-v56` 三波实机真判据记录与 Phase 68–69 精修（`DU-812` O-2 / `OBS-11` `<20 ms` / Wave 2 五件套 / Wave 3 `DU-794..797` `18/18 PASS`）
 
-- **时间**：2026-12-14 20:56 – 23:00（UTC+8，Wave 3 41m 冷静窗运行中）
-- **实机波次内核/源码基线**：`origin/main` `95f69f9`（PR #25 `phase66-v56` 双核：GPU `7c2e5ffb` / CI `2cdd0dd0`）+ Wave 2 装机五件套 **`fix-phase66-audit-v88-64g`**；当前 `origin/main` 已合入 PR #26 `4c7cc5e`（Phase 67 `v57` 离线就绪，待 Carbon R8 合入后统一出 `v58`）；所有未终判实验开关保持默认关闭（`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）。
-- **物理连接与安全边界**：物理重插前面板 USB-C 后，经 `lan-rescue.py recover-usb` 一次恢复有线 ADB（内部 Apple USB Hub `ppps` Port 2）；全程 100% 静音无人值守（`zizhan_pulse_dry=1 zizhan_haptics_dry=1`）、零物理 UFS 分区写入、完整保留六大密封锚点与全部 OS 回退链。
+- **时间**：2026-12-14 20:56 – 23:18（UTC+8，三波全部实机执行完毕；2026-12-15 00:47 干净拉回 Android 并进入冷却）
+- **实机波次内核/源码基线**：`origin/main` `95f69f9`（PR #25 `phase66-v56` 双核：GPU `7c2e5ffb` / CI `2cdd0dd0`）+ Wave 2 装机五件套 **`fix-phase66-audit-v88-64g`**；当前 `origin/main` 已合入 PR #27 `c206775`，Phase 69 已集成 Carbon R8 补丁（`0060`/`0061` + `xnu-patch-format.py`）并编出 `v58` 双核与三套静音镜像；所有未终判实验开关保持默认关闭（`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）。
+- **物理连接与安全边界**：物理重插前面板 USB-C 后，经 `lan-rescue.py recover-usb` 一次恢复有线 ADB（内部 Apple USB Hub `ppps` Port 2）；三波均达成 41m 冷静窗 `3/3` 零拔插秒进 fastboot；全程 100% 静音无人值守（`zizhan_pulse_dry=1 zizhan_haptics_dry=1`）、零物理 UFS 分区写入、完整保留六大密封锚点与全部 OS 回退链。
 
 ---
 
@@ -10,9 +10,9 @@
 
 | 波次 | 镜像 / OS 窗口 | 冷静窗 & `usb-attach` | 实机真判据结论 | 关键开关与状态 |
 | --- | --- | --- | --- | --- |
-| **Wave 1 (`DU-812` O-2 Carbon R7)** | `out/phase66-v56-o2-silent` (`0b96f9a0`, `zizhan_outer_native=2`) + `fix-phase54-v46-raw10xl-v78-64g` | `uptime_s=2462 s` (`25.6 ℃`), **`PASS` (`2.776 s`, `kicks=0`)** | **P0 主屏抢占根治 `DEVICE_VERIFIED` / `dispext0` 出帧未打通（已移交 Carbon R8）**：内屏 `disp0` 稳定存活推进 `zc_tag=144 -> 670 -> 772 -> 900 -> 911`、0 `backboardd` kill、0 核心进程崩溃、`o2_verdict.ok=true`（6/6 安全项全绿），`POST /api/sysctl kern.zizhan_outer_mode` 返回 HTTP 200（`1 -> 2`）；`dispext0` 收到 `hotplug=1` → `RequestPowerChange(1)` → `SetDisplayDevice(idx=1)` 后仍 `dispext0_swap_max=0`；旧版 `health` 因 3× 无害 `analyticsd` SIGSEGV 误报 `FAIL` | 维持 `zizhan_outer_native=0` 默认关；`dispext0` 出帧由 Carbon R8 独立分支攻坚 |
+| **Wave 1 (`DU-812` O-2 Carbon R7)** | `out/phase66-v56-o2-silent` (`0b96f9a0`, `zizhan_outer_native=2`) + `fix-phase54-v46-raw10xl-v78-64g` | `uptime_s=2462 s` (`25.6 ℃`), **`PASS` (`2.776 s`, `kicks=0`)** | **P0 主屏抢占根治 `DEVICE_VERIFIED` / `dispext0` 出帧未打通（Carbon R8 已定位并集成至 `v58`）**：内屏 `disp0` 稳定存活推进 `zc_tag=144 -> 670 -> 772 -> 900 -> 911`、0 `backboardd` kill、0 核心进程崩溃、`o2_verdict.ok=true`（6/6 安全项全绿），`POST /api/sysctl kern.zizhan_outer_mode` 返回 HTTP 200（`1 -> 2`）；`dispext0` 收到 `hotplug=1` → `RequestPowerChange(1)` → `SetDisplayDevice(idx=1)` 后仍 `dispext0_swap_max=0`；旧版 `health` 因 3× 无害 `analyticsd` SIGSEGV 误报 `FAIL` | 维持 `zizhan_outer_native=0` 默认关；Carbon R8（`EOTF=0 @ 60 Hz` + GPU fence wait）待 `v58` O-2 实机验真 |
 | **Wave 2 (OS 五件套 + `OBS-11` / `DU-14` / `DU-173`)** | OS 增量刷新 **`fix-phase66-audit-v88-64g`** (`8/102` 块，整盘 SHA-256 回读 `PASS`) + `out/phase66-v56-cam-silent` (`785549da`, `zizhan_cam_ife0=1`) | `uptime_s=2462 s` (`26.0 ℃`), **`PASS` (`2.799 s`, `kicks=0`)** | **🏆 `OBS-11` `<20 ms` 实机重大突破（`DARK_HARDWARE_ONLY`，`hard_failures=[]`, `health_rc=0`, `Crashes=0`）**：`metal_buf2_seen=true`、**`metal_us_median` 从 `33.4 ms` 降至 `16.75 ms`（`< 20 ms` 达标）**、**`metal_frame1_us` 从 `1082 ms` 暴降 29× 至 `36.89 ms`**（预热 `warmup_us=328.9 ms`）、内核 `isp_us_median=9.51 ms`（`p90=9.62 ms`）、`562/562` 帧零回退 `OV13B10`、`DW9800V` AF 锁定（`dac=860`）、`PHOTO_EXIF ori=8` 4/4 保存；夜间暗场（`max_luma8=0`）客观定级 `DARK_HARDWARE_ONLY` | 维持 `zizhan_cam_ife0=0` 默认关，仅余白天有光实拍签收（`PARK-02`）即可结项 `OBS-11` |
-| **Wave 3 (`DU-794..797` 默认组合)** | `out/phase66-v56-default-silent` (`1e6a8284`) + `fix-phase66-audit-v88-64g` | 41m 冷静窗运行中（截至 22:56 CST 剩余 ~15m） | **`RUNNING`（设备独占执行中，零干扰）**：待编排器自然退出并落盘 `summary.json` 后于下一批补充落账 | 保持默认全量配置 |
+| **Wave 3 (`DU-794..797` 默认组合)** | `out/phase66-v56-default-silent` (`1e6a8284`) + `fix-phase66-audit-v88-64g` | `uptime_s=2463 s` (`26.1 ℃`), **`PASS` (`2.790 s`, `kicks=0`)** | **🏆 `DU-794..797` 核心业务全绿 `DEVICE_VERIFIED`（`18/18` 有效截图、`health_rc=0`、`Crashes=0`、`0/12` 红线、`zc_tag=2407`）**：`DU-795` 6/6 原厂生产力应用、`DU-794` Safari + 2× 电源键深睡自唤醒、`DU-796` B站/小红书/酷梦/SenPlayer/微信 5/5 前台驻留、`DU-797` 5× 折叠内外屏循环 4/4 全部 `PASS`；仅回程阶段因 `wait_fastboot(85)` 假超时报 `fastboot_not_seen_on_return`（手机实际已干净落入 ABL fastboot，已于 Phase 69 加固回程等待并补齐离线单测） | 默认全量配置 `DEVICE_VERIFIED` |
 
 ---
 
@@ -81,3 +81,23 @@
 - **背景**：Mac Studio 前面板双 USB-C 端口在 macOS IOKit 中由 `com.apple.iokit.IOAccessoryManager` 发布为 `IOPort`（`Port-USB-C@5`、`Port-USB-C@6`）。热插后 Android `dwc3` 处于假 `DISCONNECTED` 时，`com.apple.usb` 尚未枚举 gadget，仅看 USB 设备列表会漏判“已物理插线”。
 - **实现**：在 `tools/zizhan/mac/lan-rescue.py` 新增纯只读、零设备 I/O 的 `parse_ioaccessory_usbc_ports()` 与 `probe_ioaccessory_usbc_ports()`（基于 `ioreg -r -c IOPort -a` + `plistlib`，非 macOS 优雅降级 `available=False`），接入 `offline_diagnose()` 与 `preflight_host()` 的 `ioaccessory_usbc` 字段；当 `--check-wired-adb` 发现 `wired_adb.present=False` 而 `front_usbc_connected=True` 时，标记 `ioaccessory_usbc.suspected_dwc3_false_disconnect=True` 并提示 `try_lan_rescue_recover_usb`（同时 100% 保持原有 `wired_adb` / `usb_cooldown` schema 向后兼容）。
 - **验证**：新增 `tools/zizhan/tests/lan-rescue.py` 离线单测（plist 解析、畸形/空输入容错、`suspected_dwc3_false_disconnect` 触发）与本机只读 `lan-rescue.py preflight-host` 实测均 `PASS`（本机识别 `Port-USB-C@6` `ConnectionActive=True`）。
+
+---
+
+## 五、Wave 3（`DU-794..797` 默认组合）实机证据与 Phase 69 回程加固 / Carbon R8 集成
+
+### 1. Wave 3 实机全绿业务结果（`23:11:16 – 23:18:10 CST`，`DEVICE_VERIFIED`）
+- **41m 冷静窗与零拔插 fastboot 连续 `3/3` PASS**：`uptime_s=2463 s`、`batt_temp=26.1 ℃`、`usb_attach_rc=0`（`kicks=0`），`fastboot boot` `100,168 KB` `phase66-v56-default-silent` 耗时 **`2.790 s`**。
+- **全项业务与健康判据 `PASS`（`daily_combo_verdict.ok=true`、`18/18` 有效截图、`health_rc=0`、`Crashes=0`、`0/12` 红线）**：
+  - **`DU-795` 6/6 原厂生产力应用**：`Notes`（`41.5 KB`）、`Calendar`（`72.2 KB`）、`Reminders`（`130.7 KB`）、`Contacts`（`38.6 KB`）、`Clock`（`173.3 KB`）、`Files`（`92.1 KB`）全部渲染存活；
+  - **`DU-794` Safari + 双深睡自唤醒**：`du794-safari-pre.png`（`32.4 KB`）→ 2 轮电源键深睡自唤醒（`repeat_after_ms=10000`）→ `du794-wake-1.png`（`719.8 KB`）与 `du794-wake-2.png`（`990.1 KB`）全绿，`PONG GPU BO` `pool 1536 MiB`（`fell back +0`、`0` WebKit.GPU OOM）；
+  - **`DU-796` 5/5 高频中文 App 前台驻留**：`Bilibili`、`Xiaohongshu`、`Kumone`、`SenPlayer`、`WeChat` 全部存活出图；
+  - **`DU-797` 5× 折叠内外屏循环**：第 1/5 轮内外屏截图（`4/4`）均有效，收尾 `inner_pwr=1`、`zc_tag=2407`、`1080×2520 / 2160×1916` 零黑屏，`zizhan-klog-doctor.py` 复检 `585,757 B` 日志 `12/12` 红线全部为 **`0`**（VPU 1080p H.264 `65.7 fps` / HEVC `60.5 fps`、`TSENS` 峰值 CPU `55.6 ℃` / GPU `45.3 ℃`、`0` 限频窗）。
+
+### 2. Wave 3 回程假超时（`fastboot_not_seen_on_return`）根因与 Phase 69 加固（`HOST_VERIFIED`）
+- **根因**：Wave 3 末尾 `klog-full.txt` 落盘于 `23:16:27`，`summary.json` 落盘于 `23:18:10`（间隔 `103 s`），期间手机实际已干净落入 ABL fastboot，但旧版 wave runner 回程路径存在三处隐患：① `zctl(host, "reboot", "fastboot")` 使用 `check=False` 静默吞掉非零退出/超时且零重试；② `wait_fastboot(85)` 窗口过紧且无 `usbkick` 有界唤醒与 settle 二次确认；③ 未在回程期间按纯 LAN `:8090` 检测设备是否已直接回 Android。
+- **修复**：在 `tools/zizhan/mac/post-replug-orchestrator.py` 提取可离线单测的公共回程函数 `wait_fastboot_or_android_on_return()` 与 `return_to_android_from_ios()`（最多 2 次 `zctl reboot fastboot` 校验重试、扩充回程窗口至 `140 s` + `1.5 s` settle、纯 LAN `:8090` 直回 Android 识别、有记录端口超过 `65 s` 后至多 `1` 次有界 `usbkick.sh kick`、`fastboot -s <serial> boot` 退出码校验与 `110 s` Android 就绪等待），并在 `tools/zizhan/tests/post-replug-orchestrator.py` 新增 3 类离线回归单测（`5/5 PASS`），同步更新三波本地 runner 统一调用。
+
+### 3. Carbon R8 集成与 `v58` 准备（`HOST_VERIFIED`，待实机 O-2 验真）
+- 将独立工作树 Carbon R8 对 `22H374` `QuartzCore` 二进制反汇编定位的 `DU-812` O-2 `dispext0` 零出帧修复补丁合入主工作树（`patches/xnu-ipados18/0060-zizhan-outer-native-o2.patch`、`0061-zizhan-input-iomfb-races.patch`、`tools/zizhan/tests/xnu-patch-format.py`）：① `fIsSecondary`（`dispext0`）发布 `EOTF=0`（SDR Gamma，通过 `QuartzCore 0x184616cd8` `SignalType==2` 校验）；② 副屏刷新率经 `secondaryRefreshHz()` 收敛为 `60 Hz`（通过 `0x18451dfb4` `<= 60.5f` 模式优选过滤，主屏 `disp0` 保持 `120 Hz` 与 `EOTF=1` 零变更）；③ `dispext0` `show()` 补齐 `#if XNU_PONG_ADRENO_PLATFORM` `pong_adreno_wait_fence_kern()` 合成同步；④ `zizhan_outer_native=0` 默认关闭路径 100% 零回归。
+- 串行 `JOBS=4` 编出 `v58` 双 `defconfig` 内核（GPU `12d53f7c` / CI `aa202bb3`，0 新增告警）并打包三套 100% 静音镜像 `out/phase69-v58-{o2,cam,default}-silent`（`4f7d756c` / `851af347` / `cc681658`，`cmdline=962 B <= 1020 B`，`pong_autoreset=420`，`post-replug-orchestrator.py --dry-run --clean-reboot-after-abl` `offline_preflight.ok=true`），待 PR #28 合入且 41m 冷静窗满后执行 `v58` O-2 实机验真。

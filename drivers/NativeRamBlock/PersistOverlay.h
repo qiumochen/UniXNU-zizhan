@@ -78,10 +78,11 @@ struct Overlay {
   template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
+    if (!pages || !bitmap) return Open::Failed;
     uint64_t bb = bitmapBlocks (pages);
-    uint8_t block[kBlock];
-    if (!pages || !ops.read (0, 1, block)) return Open::Failed;
-    header = checkHeader (block, pages, seed, &generation);
+    /* Reuse caller's bitmap buffer for header I/O and zero-block writes to keep 8 KiB off the 16 KiB kernel stack. */
+    if (!ops.read (0, 1, bitmap)) return Open::Failed;
+    header = checkHeader (bitmap, pages, seed, &generation);
     if (header == 0 && discard && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
     if (header == 0) {
       for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
@@ -93,12 +94,13 @@ struct Overlay {
     }
     memset (bitmap, 0, bb * kBlock);
     if (ro) return Open::Blank;
-    uint8_t zero[kBlock] = {};
-    for (uint64_t b = 0; b < bb; ++b) if (!ops.write (1 + b, 1, zero)) return Open::Failed;
+    for (uint64_t b = 0; b < bb; ++b) if (!ops.write (1 + b, 1, bitmap)) return Open::Failed;
     if (!ops.sync ()) return Open::Failed;
     generation = (header == 3 || header == 2) ? generation + 1 : 1;
-    encodeHeader (block, pages, seed, generation);
-    if (!ops.write (0, 1, block) || !ops.sync ()) return Open::Failed;
+    encodeHeader (bitmap, pages, seed, generation);
+    const bool wroteHeader = ops.write (0, 1, bitmap);
+    memset (bitmap, 0, kBlock);
+    if (!wroteHeader || !ops.sync ()) return Open::Failed;
     active = true;
     return Open::Fresh;
   }
@@ -136,7 +138,12 @@ struct Overlay {
     for (uint64_t i = index; i < index + count; ++i)
       if (!has (i)) { bitmap[i >> 3] |= uint8_t (1 << (i & 7)); ++present; }
     if (firstBlock == ~0ULL) return true;
-    for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
+    for (uint64_t b = firstBlock; b <= lastBlock; ++b) {
+      if (!ops.write (1 + b, 1, bitmap + b * kBlock)) {
+        active = false;
+        return false;
+      }
+    }
     return true;
   }
   template <class Ops> bool writePage (Ops &ops, uint64_t index, const void *page) { return writeRun (ops, index, 1, page); }

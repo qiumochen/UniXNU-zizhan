@@ -32,8 +32,13 @@ def built_list() -> str:
 def check_static() -> None:
     init = (ROOT / "userland/init.c").read_text(encoding="utf-8")
     assert '#include "zizhan-inject18.h"' in init
+    rb = section(init, "read_bootargs(char *buf, size_t cap)", "\nstatic int\ncopy_new(")
+    assert rb.index('sysctlbyname("kern.zizhan_bootargs"') < rb.index('sysctlbyname("kern.bootargs"'), (
+        "read_bootargs() must try kern.zizhan_bootargs before kern.bootargs"
+    )
     conf = section(init, "configure_ui_library(void)", "\nint\nmain(")
-    order = [conf.index(x) for x in ('sysctlbyname("kern.zizhan_bootargs"', 'sysctlbyname("kern.bootargs"', "zizhan_inject_filter(args, base, list, sizeof(list))",
+    order = [conf.index(x) for x in ("read_bootargs(args, sizeof(args))",
+                                     "zizhan_inject_filter(args, base, list, sizeof(list))",
                                      'sysctlbyname("kern.exec_inject",NULL,NULL,(void *)conf,strlen(conf)+1)')]
     assert order == sorted(order), ("boot-args read like ui_compat18.c boot_option() (kern.zizhan_bootargs, then "
                                     "kern.bootargs), list filtered, then the filtered list handed to the kernel")

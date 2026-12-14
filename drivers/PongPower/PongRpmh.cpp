@@ -33,15 +33,18 @@ bool rawVote(uint32_t addr,uint32_t value) {
  unsigned caps=rsc.r(0xc),count=(caps>>12)&63,ncpt=(caps>>27)&31;
  if(((rsc.r(0)>>16)&255)>=3||count<8||ncpt<1||!rsc.r(b+0x18))return fail("active TCS4 unavailable");
  if(!rsc.r(other+0x18)){unsigned mask=rsc.r(other+0x1c);for(unsigned i=0;i<ncpt&&i<16;i++)if((mask&(1u<<i))&&rsc.r(other+0x34+20*i)==addr)return fail("conflicting RPMh transaction");}
+ batchState.uncertain=true;
  rsc.w(0xd00,rsc.r(0xd00)&~(1u<<4));
  rsc.w(b+0x14,rsc.r(b+0x14)&~((1u<<24)|(1u<<16)));rsc.w(b+0x1c,0);rsc.w(0xd08,1u<<4);
- if(!wait(rsc,0xd04,1u<<4,0,10))return false;
+ if(!wait(rsc,0xd04,1u<<4,0,10))return fail("RPMh pre-clear timeout; transaction retained");
  rsc.w(b+0x30,0x10108);rsc.w(b+0x34,addr);rsc.w(b+0x38,value);
  rsc.w(b+0x10,1);rsc.w(b+0x1c,1);rsc.w(b+0x14,1u<<16);rsc.w(b+0x14,(1u<<16)|(1u<<24));
  bool progressed=false,done=false;uint64_t end=now()+100;
  do {unsigned st=rsc.r(b+0x3c),idle=rsc.r(b+0x18);if((st&0x10100)!=0x10100||!idle)progressed=true;if((st&0x10100)==0x10100&&idle&&(progressed||(rsc.r(0xd04)&(1u<<4)))){done=true;break;}IODelay(10);}while(now()<end);
  if(!done)return fail("RPMh response timeout; transaction retained");
- rsc.w(b+0x1c,0);rsc.w(0xd08,1u<<4);rsc.w(b+0x14,rsc.r(b+0x14)&~(1u<<24));return true;
+ rsc.w(b+0x1c,0);rsc.w(0xd08,1u<<4);rsc.w(b+0x14,rsc.r(b+0x14)&~(1u<<24));
+ batchState.uncertain=false;
+ return true;
 }
 }
 
@@ -53,7 +56,8 @@ extern "C" bool pong_rpmh_vote(uint32_t address,uint32_t value) {
  if(!powerLock)return false;
  IOLockLock(powerLock);
  bool ok=!batchState.uncertain&&(rsc.v||rsc.open(0x17a20000,0x10000))&&rawVote(address,value);
- if(ok)(void)completionJournal.record(&address,&value,1);else completionJournal.fail();
+ if(ok){(void)completionJournal.record(&address,&value,1);}
+ else if(batchState.uncertain){completionJournal.fail();}
  IOLockUnlock(powerLock);return ok;
 }
 // Explicit candidate API only; no SLPI boot hook or baseline adoption.

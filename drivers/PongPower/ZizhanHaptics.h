@@ -35,10 +35,25 @@ static int trigger(int pattern) {
   (void)PE_parse_boot_argn("zizhan_user_present", &present, sizeof(present));
   const bool allowWrite = (dry == 0u && present == 1u);
 
-  if (!gHapLock) gHapLock = IOLockAlloc();
-  if (!gHapLock) return -1;
+  IOLock *lock = __atomic_load_n(&gHapLock, __ATOMIC_ACQUIRE);
+  if (!lock) {
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) {
+      return -1;
+    }
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gHapLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      lock = fresh;
+    } else {
+      IOLockFree(fresh);
+      lock = expected;
+    }
+  }
+  if (!lock) {
+    return -1;
+  }
 
-  IOLockLock(gHapLock);
+  IOLockLock(lock);
   if (!gCoreVa) gCoreVa = mapSpmi(0x0c400000ull, 0x3000u, kIOMapReadOnly, &gCoreMap);
   if (!gCnfgVa) gCnfgVa = mapSpmi(0x0c42d000ull, 0x4000u, kIOMapReadOnly, &gCnfgMap);
   if (!gObsVa)  gObsVa  = mapSpmi(0x0c440000ull, 0x10000u, 0, &gObsMap);
@@ -54,7 +69,7 @@ static int trigger(int pattern) {
         pauseUs, nullptr, &rec);
   }
   const uint32_t n = ++gTriggerCount;
-  IOLockUnlock(gHapLock);
+  IOLockUnlock(lock);
 
   if (n <= 12u || (n % 16u) == 0u || rc < 0) {
     IOLog("ZIZHAN_HAPTICS: %s n=%u pat=%d rc=%d dry=%u apid=%d/%d/%d owner=%d/%d/%d rev=%02x/%02x fault=0x%02x vmax=0x%02x reads=%u writes=%u\n",

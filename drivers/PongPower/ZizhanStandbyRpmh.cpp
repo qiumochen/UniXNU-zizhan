@@ -34,7 +34,7 @@ namespace {
 constexpr uint64_t kCmdDb = 0x80860000, kCmdDbSize = 0x20000, kRsc = 0x17a20000, kRscSize = 0x10000;
 constexpr unsigned kTcsBase = 0xd00, kTcsStride = 0x2a0, kCmdStride = 20, kTcsCount = 7;
 IOLock *gStandbyLock;
-bool gReady, gCxLow;
+bool gReady, gCxLow, gCxRailLow, gMxRailLow;
 ZizhanRpmhSleepState gSleepState;
 uint32_t gWakeGen;
 uint8_t *gDb;
@@ -55,11 +55,19 @@ uint16_t u16(const uint8_t *v) { return uint16_t(v[0] | (v[1] << 8)); }
 uint32_t u32(const uint8_t *v) { return uint32_t(v[0]) | (uint32_t(v[1]) << 8) | (uint32_t(v[2]) << 16) | (uint32_t(v[3]) << 24); }
 
 bool readDb() {
-  gDb = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+  if (!gDb) {
+    gDb = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+  }
   auto memory = gDb ? IODeviceMemory::withRange(kCmdDb, kCmdDbSize) : nullptr;
   auto map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
   if (memory) { memory->release(); }
-  if (!map) { return false; }
+  if (!map) {
+    if (gDb) {
+      IOFreeData(gDb, kCmdDbSize);
+      gDb = nullptr;
+    }
+    return false;
+  }
   auto words = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
   for (size_t i = 0; i < kCmdDbSize / 4; ++i) {
     const uint32_t w = words[i];
@@ -206,9 +214,21 @@ void applyTarget(bool low, uint32_t targetLevel) {
   const bool found = !qcom_rpmh_level_index(&gCx, level, &cx) && !qcom_rpmh_level_index(&gMx, level, &mx);
   const uint64_t t0 = us();
   bool ok = found;
-  if (ok && low) { ok = pong_rpmh_vote(gCx.address, cx) && pong_rpmh_vote(gMx.address, mx); }
-  if (ok && !low) { ok = pong_rpmh_vote(gMx.address, mx) && pong_rpmh_vote(gCx.address, cx); }
-  if (ok) { gCxLow = low; }
+  if (ok && low) {
+    const bool cxOk = pong_rpmh_vote(gCx.address, cx);
+    if (cxOk) { gCxRailLow = true; }
+    const bool mxOk = cxOk ? pong_rpmh_vote(gMx.address, mx) : false;
+    if (mxOk) { gMxRailLow = true; }
+    ok = cxOk && mxOk;
+  }
+  if (ok && !low) {
+    const bool mxOk = pong_rpmh_vote(gMx.address, mx);
+    if (mxOk) { gMxRailLow = false; }
+    const bool cxOk = mxOk ? pong_rpmh_vote(gCx.address, cx) : false;
+    if (cxOk) { gCxRailLow = false; }
+    ok = mxOk && cxOk;
+  }
+  gCxLow = gCxRailLow || gMxRailLow;
   IOLog("ZIZHAN_STANDBY_RPMH: display %s -> cx idx %u level %u, mx idx %u level %u, ok=%d in %llu us\n", low ? "off" : "on",
         cx, unsigned(gCx.levels[cx]), mx, unsigned(gMx.levels[mx]), ok ? 1 : 0, (unsigned long long)(us() - t0));
   if (gDump) { dump(low ? "standby" : "resume"); }
@@ -222,6 +242,10 @@ bool ensureReady() {
   if (gReady) { return true; }
   if (!readDb() || qcom_cmd_db_find(gDb, kCmdDbSize, "cx.lvl", &gCx) || qcom_cmd_db_find(gDb, kCmdDbSize, "mx.lvl", &gMx) ||
       !gCx.level_count || !gMx.level_count) {
+    if (gDb) {
+      IOFreeData(gDb, kCmdDbSize);
+      gDb = nullptr;
+    }
     return false;
   }
   learnBus();

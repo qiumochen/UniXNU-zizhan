@@ -138,6 +138,9 @@ static void test_du215_multi_sleep_rtc_wake_alignment(void)
         assert(zizhan_tz_wake_should_resync(&last_sync, 800ull, 20ll, now_ms) == 0);
     }
     assert(resyncs == 24u);
+    /* Phase 61: INT64_MIN drift must not trigger signed-negation UB and must request resync */
+    uint64_t ub_sync = 0ull;
+    assert(zizhan_tz_wake_should_resync(&ub_sync, 0ull, INT64_MIN, 10000ull) == 1);
 }
 
 int main(int argc, char **argv)

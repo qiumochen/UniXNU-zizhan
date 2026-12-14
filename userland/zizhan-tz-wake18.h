@@ -340,8 +340,8 @@ static inline int zizhan_tz_wake_should_resync(
     int64_t wall_drift_ms,
     uint64_t now_mono_ms)
 {
-    int64_t abs_drift = wall_drift_ms < 0 ? -wall_drift_ms : wall_drift_ms;
-    if (sleep_span_ms < 5000ull && abs_drift < 2000ll) {
+    uint64_t abs_drift = wall_drift_ms < 0 ? (0ull - (uint64_t)wall_drift_ms) : (uint64_t)wall_drift_ms;
+    if (sleep_span_ms < 5000ull && abs_drift < 2000ull) {
         return 0;
     }
     if (last_resync_mono_ms && *last_resync_mono_ms != 0ull && now_mono_ms >= *last_resync_mono_ms) {
@@ -461,18 +461,39 @@ static inline void zizhan_sb_install_wake_clock_sync(void)
         typedef unsigned int (*RegPowerFn)(void *, ZizhanIOPMNotifyPortRef *, ZizhanIOPMCallback, unsigned int *);
         typedef void (*SetQueueFn)(ZizhanIOPMNotifyPortRef, dispatch_queue_t);
         typedef int (*AllowFn)(unsigned int, intptr_t);
+        typedef int (*DeregPowerFn)(unsigned int *);
+        typedef int (*CloseSvcFn)(unsigned int);
 
         RegPowerFn reg_fn = (RegPowerFn)dlsym(RTLD_DEFAULT, "IORegisterForSystemPower");
         SetQueueFn queue_fn = (SetQueueFn)dlsym(RTLD_DEFAULT, "IONotificationPortSetDispatchQueue");
         ctx.allow_power_change = (AllowFn)dlsym(RTLD_DEFAULT, "IOAllowPowerChange");
-        if (!reg_fn || !queue_fn) {
+        if (!reg_fn || !queue_fn || !ctx.allow_power_change) {
+            return;
+        }
+        dispatch_queue_t q = dispatch_queue_create("org.unixnu.zizhan.sb-wake-clock", NULL);
+        if (!q) {
             return;
         }
         ZizhanIOPMNotifyPortRef notify_port = NULL;
         unsigned int notifier = 0u;
         ctx.root_port = reg_fn(&ctx, &notify_port, zizhan_sb_iopm_callback, &notifier);
         if (ctx.root_port != 0u && notify_port != NULL) {
-            queue_fn(notify_port, dispatch_queue_create("org.unixnu.zizhan.sb-wake-clock", NULL));
+            queue_fn(notify_port, q);
+        } else {
+            if (notifier != 0u) {
+                DeregPowerFn dereg_fn = (DeregPowerFn)dlsym(RTLD_DEFAULT, "IODeregisterForSystemPower");
+                if (dereg_fn) {
+                    (void)dereg_fn(&notifier);
+                }
+            }
+            if (ctx.root_port != 0u) {
+                CloseSvcFn close_fn = (CloseSvcFn)dlsym(RTLD_DEFAULT, "IOServiceClose");
+                if (close_fn) {
+                    (void)close_fn(ctx.root_port);
+                }
+                ctx.root_port = 0u;
+            }
+            dispatch_release(q);
         }
     });
 }

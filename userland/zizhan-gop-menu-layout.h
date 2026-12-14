@@ -78,7 +78,7 @@ static inline int zgm_compute_layout(uint32_t fb_w,
     if (item_count == 0u || item_count > ZGM_MAX_ITEMS) {
         return -2;
     }
-    if ((uint64_t)fb_w * (uint64_t)fb_h * 4ull > 0xFFFFFFFFull) {
+    if ((uint64_t)fb_w * (uint64_t)fb_h > (0xFFFFFFFFull / 4ull)) {
         return -3;
     }
 
@@ -145,7 +145,7 @@ static inline int zgm_hit_test(const zgm_layout_t *lay, uint32_t px, uint32_t py
     }
     for (i = 0u; i < lay->item_count && i < ZGM_MAX_ITEMS; ++i) {
         const zgm_rect_t *r = &lay->cards[i];
-        if (px >= r->x && px < r->x + r->w && py >= r->y && py < r->y + r->h) {
+        if (px >= r->x && (px - r->x) < r->w && py >= r->y && (py - r->y) < r->h) {
             return (int)i;
         }
     }

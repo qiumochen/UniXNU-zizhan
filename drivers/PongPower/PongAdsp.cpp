@@ -308,12 +308,19 @@ struct Image {  // plain data, zero at start: the two live in static storage (a 
     uint64_t size;
     QcomMdtImage mdt;
     IOBufferMemoryDescriptor *meta;
+    bool prepared;
 };
 Image gDtbImage, gAdspImage;
 int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sheng_fw_read(context, offset, to, length);}
 void release(Image &image) {
     if (image.file) sheng_fw_close(image.file);
-    if (image.meta) image.meta->release();
+    if (image.meta) {
+        if (image.prepared) {
+            (void)image.meta->complete();
+            image.prepared = false;
+        }
+        image.meta->release();
+    }
     image.file = nullptr; image.meta = nullptr;
 }
 int openImage(Image &image, const char *path) {
@@ -327,7 +334,9 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
     image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes,
                                                                  0xfffffffffffff000ull);
+    image.prepared = false;
     if (!image.meta || image.meta->prepare() != kIOReturnSuccess) return -12;
+    image.prepared = true;
     uint8_t *va = static_cast<uint8_t *>(image.meta->getBytesNoCopy());
     if (qcom_mdt_metadata(&image.mdt, fileRead, image.file, va, bytes)) return -5;
     cleanToPoc(va, bytes);
@@ -394,7 +403,8 @@ void serviceGlink() {
     qcom_glink_poll(&gGlink);
     pumpSends();
     uint32_t up = 0;
-    for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
+    const unsigned clientCount = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < clientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
     native_adsp_stats[9] = (int32_t)gGlink.rx_messages;
     native_adsp_stats[10] = (int32_t)gGlink.tx_messages;
     native_adsp_stats[11] = (int32_t)(up | (uint32_t)gGlink.version_agreed << 14 | (uint32_t)gGlink.broken << 15);
@@ -442,7 +452,8 @@ void applyClients() {
     IOLockUnlock(gClientLock);
 }
 void pumpSends() {
-    for (unsigned i = 0; i < gClientCount; ++i) {
+    const unsigned clientCount = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < clientCount; ++i) {
         ShengAdspChannel &c = gClients[i];
         if (!c.glink || !c.glink->up) continue;
         for (;;) {
@@ -570,13 +581,16 @@ bool start() {
 
     // cape-adsp-pas uses PAS1 and one signed adsp.mdt image. No PAS36
     // adsp_dtb carveout exists in Pong DT; never load the SM8550 image.
-    if ((rc = authenticateHeader(adsp, kPasAdsp, kAdspBase)) || (rc = loadSegments(adsp, kAdspBase, kAdspSize))) {
+    if ((rc = authenticateHeader(adsp, kPasAdsp, kAdspBase))) {
         fail(StLoaded, rc); shutdownDsp(false, false); vote(0, 0); release(dtb); release(adsp); return false;
+    }
+    if ((rc = loadSegments(adsp, kAdspBase, kAdspSize))) {
+        fail(StLoaded, rc); shutdownDsp(false, true); vote(0, 0); release(dtb); release(adsp); return false;
     }
     stage(StLoaded);
     const uint64_t began = mach_absolute_time();
     if (!scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0))) {
-        fail(StStarted, -3); shutdownDsp(false, false); vote(0, 0); release(dtb); release(adsp); return false;
+        fail(StStarted, -3); shutdownDsp(false, true); vote(0, 0); release(dtb); release(adsp); return false;
     }
     stage(StStarted);
     const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
@@ -710,12 +724,22 @@ void adspThread(void *, wait_result_t) {
         }
         // The fatal line is the last evidence before a possible SoC hang: persist it at once (klog reason 9).
         if (gSlave & kFatal) {
+            __atomic_store_n(&gSharedReady, 0, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&gSlpiLoad, __ATOMIC_ACQUIRE) != 0) {
+                __atomic_store_n(&gSlpiLoadResult, zizhan_dsp::MailboxUnavailable, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSlpiLoad, 0, __ATOMIC_RELEASE);
+            }
+            if (__atomic_load_n(&gModemLoad, __ATOMIC_ACQUIRE) != 0) {
+                __atomic_store_n(&gModemLoadResult, zizhan_dsp::MailboxUnavailable, __ATOMIC_RELEASE);
+                __atomic_store_n(&gModemLoad, 0, __ATOMIC_RELEASE);
+            }
             IOLog("PongAdsp: fatal %s\n", native_adsp_text);
             if (pong_klog_flush) {
                 (void)pong_klog_flush(9);
             }
             pong_battery_note_adsp_down();
-            for (unsigned i = 0; i < gClientCount; i++) {
+            const unsigned clientCount = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
+            for (unsigned i = 0; i < clientCount; i++) {
                 if (gClients[i].client.state) {
                     gClients[i].client.state(gClients[i].context, 0);
                 }

@@ -14,6 +14,8 @@
 #include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,12 +28,13 @@
 #include <unistd.h>
 #include "zizhan-battery-ui18.h"
 
+static pthread_mutex_t settings_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool icons_installed,radios_installed;
-static IMP transcript_original;
-static IMP localized_original;
+static _Atomic(IMP) transcript_original;
+static _Atomic(IMP) localized_original;
 static bool phone_identity;
-static IMP asset_named_original;
-static IMP asset_simple_original;
+static _Atomic(IMP) asset_named_original;
+static _Atomic(IMP) asset_simple_original;
 static _Thread_local bool asset_fallback;
 static void (*previous_exception)(id);
 static void record(const char *text)
@@ -60,9 +63,9 @@ static bool abi(Method m,const char *ret,unsigned argc,const char *args)
     }
     return good;
 }
-static bool settings_boot_option(const char *key)
+static const char *settings_boot_args(void)
 {
-    static char cached[2048];
+    static char cached[4096];
     static dispatch_once_t once;
     static bool ok;
     dispatch_once(&once, ^{
@@ -73,13 +76,23 @@ static bool settings_boot_option(const char *key)
             ok=true;
         }
     });
-    if(!ok)return false;
+    return ok ? cached : NULL;
+}
+static bool settings_boot_option_match(const char *key,bool prefix_only)
+{
+    const char *cached=settings_boot_args();
+    if(!cached || !key || !key[0])return false;
     size_t len=strlen(key);
     for(const char *p=cached;(p=strstr(p,key));p+=len) {
-        if((p==cached || p[-1]==' ' || p[-1]=='\t') &&
-           (p[len]=='\0' || p[len]==' ' || p[len]=='\t'))return true;
+        bool left=(p==cached || p[-1]==' ' || p[-1]=='\t');
+        bool right=prefix_only || (p[len]=='\0' || p[len]==' ' || p[len]=='\t');
+        if(left && right)return true;
     }
     return false;
+}
+static bool settings_boot_option(const char *key)
+{
+    return settings_boot_option_match(key,false);
 }
 static void hook(const char *cls,const char *name,const char *ret,unsigned argc,const char *args,IMP imp)
 {
@@ -106,7 +119,11 @@ static id ios_label(id value)
 static id local_version(id self,SEL selector)
 {(void)self;(void)selector;return (id)CFSTR("iOS版本");}
 static id localized_phone_label(id self,SEL selector,id key,id value,id table)
-{return ios_label(((id(*)(id,SEL,id,id,id))localized_original)(self,selector,key,value,table));}
+{
+    IMP orig=atomic_load_explicit(&localized_original,memory_order_acquire);
+    if(!orig)return value?value:key;
+    return ios_label(((id(*)(id,SEL,id,id,id))orig)(self,selector,key,value,table));
+}
 static id phone_model(id self,SEL selector)
 {(void)self;(void)selector;return (id)CFSTR("iPhone 16 Pro");}
 static id phone_system(id self,SEL selector)
@@ -119,7 +136,8 @@ static id phone_system(id self,SEL selector)
  * identity, icon contents, the global trait collection or GPU selection. */
 static id pad_asset(id cls,SEL selector,id name,id bundle,id traits)
 {
-    if(!phone_identity || asset_fallback || !name || !asset_named_original)return nil;
+    IMP orig=atomic_load_explicit(&asset_named_original,memory_order_acquire);
+    if(!phone_identity || asset_fallback || !name || !orig)return nil;
     Class bundles=objc_lookUpClass("NSBundle");
     id resolved=bundle?bundle:((id(*)(id,SEL))objc_msgSend)((id)bundles,sel_registerName("mainBundle"));
     id path=((id(*)(id,SEL))objc_msgSend)(resolved,sel_registerName("bundlePath"));
@@ -134,7 +152,7 @@ static id pad_asset(id cls,SEL selector,id name,id bundle,id traits)
     if(!list)return nil;
     id actual=((id(*)(id,SEL,id))objc_msgSend)((id)tc,sel_registerName("traitCollectionWithTraitsFromCollections:"),(id)list);
     asset_fallback=true;
-    id image=((id(*)(id,SEL,id,id,id))asset_named_original)(cls,selector,name,resolved,actual);
+    id image=((id(*)(id,SEL,id,id,id))orig)(cls,selector,name,resolved,actual);
     asset_fallback=false;CFRelease(list);
     if(image) {
         static unsigned reported;
@@ -144,12 +162,14 @@ static id pad_asset(id cls,SEL selector,id name,id bundle,id traits)
 }
 static id named_asset(id self,SEL selector,id name,id bundle,id traits)
 {
-    id image=((id(*)(id,SEL,id,id,id))asset_named_original)(self,selector,name,bundle,traits);
+    IMP orig=atomic_load_explicit(&asset_named_original,memory_order_acquire);
+    id image=orig?((id(*)(id,SEL,id,id,id))orig)(self,selector,name,bundle,traits):nil;
     return image?image:pad_asset(self,selector,name,bundle,traits);
 }
 static id simple_asset(id self,SEL selector,id name)
 {
-    id image=((id(*)(id,SEL,id))asset_simple_original)(self,selector,name);
+    IMP orig=atomic_load_explicit(&asset_simple_original,memory_order_acquire);
+    id image=orig?((id(*)(id,SEL,id))orig)(self,selector,name):nil;
     return image?image:pad_asset(self,sel_registerName("imageNamed:inBundle:compatibleWithTraitCollection:"),name,nil,nil);
 }
 
@@ -169,28 +189,40 @@ static id transcript_init(id self,SEL selector,id bundle,unsigned short source,i
         ((void(*)(id,SEL))objc_msgSend)(self,sel_registerName("release"));
         return nil;
     }
-    return ((id(*)(id,SEL,id,unsigned short,id,id,id,id,id,id,id,BOOL))transcript_original)
+    IMP orig=atomic_load_explicit(&transcript_original,memory_order_acquire);
+    if(!orig) {
+        ((void(*)(id,SEL))objc_msgSend)(self,sel_registerName("release"));
+        return nil;
+    }
+    return ((id(*)(id,SEL,id,unsigned short,id,id,id,id,id,id,id,BOOL))orig)
         (self,selector,bundle,source,client,uuid,date,action,resolved,output,predictions,has_next);
+}
+static void swizzle_publish_imp(Method m,IMP repl,_Atomic(IMP) *slot)
+{
+    IMP prev=method_getImplementation(m);
+    if(!prev || prev==repl)return;
+    atomic_store_explicit(slot,prev,memory_order_release);
+    (void)method_setImplementation(m,repl);
 }
 static void methods(void)
 {
     if(phone_identity) {
         Class image=objc_lookUpClass("UIImage");
         Method full=image?class_getClassMethod(image,sel_registerName("imageNamed:inBundle:compatibleWithTraitCollection:")):NULL;
-        if(!asset_named_original && abi(full,"@",3,"@@@")) {
-            asset_named_original=method_setImplementation(full,(IMP)named_asset);
+        if(!atomic_load_explicit(&asset_named_original,memory_order_acquire) && abi(full,"@",3,"@@@")) {
+            swizzle_publish_imp(full,(IMP)named_asset,&asset_named_original);
             Method simple=class_getClassMethod(image,sel_registerName("imageNamed:"));
-            if(abi(simple,"@",1,"@"))asset_simple_original=method_setImplementation(simple,(IMP)simple_asset);
+            if(abi(simple,"@",1,"@"))swizzle_publish_imp(simple,(IMP)simple_asset,&asset_simple_original);
             record("native restore image rendition fallback installed");
         }
         // About's marketing row and UIKit branding use the selected identity;
         // version/build, user-assigned name and regulatory values stay native.
         hook("PSGAboutDataSource","_modelNameString","@",0,"",(IMP)phone_model);
         hook("UIDevice","systemName","@",0,"",(IMP)phone_system);
-        if(!localized_original) {
+        if(!atomic_load_explicit(&localized_original,memory_order_acquire)) {
             Class cls=objc_lookUpClass("NSBundle");
             Method m=cls?class_getInstanceMethod(cls,sel_registerName("localizedStringForKey:value:table:")):NULL;
-            if(abi(m,"@",3,"@@@"))localized_original=method_setImplementation(m,(IMP)localized_phone_label);
+            if(abi(m,"@",3,"@@@"))swizzle_publish_imp(m,(IMP)localized_phone_label,&localized_original);
         }
     }
     hook("PSGAboutDataSource","_getBootStrapIccid","v",0,"",(IMP)no_query);
@@ -200,19 +232,19 @@ static void methods(void)
         hook("PSGAboutDataSource",names[i],"@",0,"",(IMP)unavailable);
     }
     hook("PSGAboutDataSource","softwareVersionString","@",0,"",(IMP)local_version);
-    if(!transcript_original) {
+    if(!atomic_load_explicit(&transcript_original,memory_order_acquire)) {
         Class c=objc_lookUpClass("LNTranscriptActionRecord");
         SEL sel=sel_registerName("initWithBundleIdentifier:source:clientLabel:executionUUID:executionDate:actionData:resolvedActionData:actionOutputData:predictionsData:hasNextAction:");
         Method m=c?class_getInstanceMethod(c,sel):NULL;
         if(abi(m,"@",10,"@S@@@@@@@B")) {
-            transcript_original=method_setImplementation(m,(IMP)transcript_init);
+            swizzle_publish_imp(m,(IMP)transcript_init,&transcript_original);
             record("22H374 optional intent history initializer adapted");
         }
     }
 }
 static bool image(const struct mach_header *head,intptr_t slide,const uint8_t uuid[16],uintptr_t target,size_t bytes)
 {
-    if(head->magic!=MH_MAGIC_64)return false;
+    if(!head || head->magic!=MH_MAGIC_64)return false;
     const struct mach_header_64 *h=(const void *)head;
     if(h->ncmds>1024 || h->sizeofcmds>1024*1024)return false;
     const char *p=(const void *)(h+1),*end=p+h->sizeofcmds;
@@ -309,7 +341,7 @@ static CGImageRef scale_icon(CGImageRef input,double scale)
  * DesignCapacity, CycleCount, StateOfHealth, Voltage, Temperature) read live via IOPS in
  * Settings > Battery without fabricating Apple Battery Service Flags/State, UPOCount, or WRa.
  * Disable with boot-arg zizhan_batt_ui=0. */
-static IMP bui_specifiers_original,bhui_specifiers_original,bui_insert_contig_original;
+static _Atomic(IMP) bui_specifiers_original,bhui_specifiers_original,bui_insert_contig_original;
 static bool bui_hw_installed,bhui_hw_installed;
 static bool dict_int_value(CFDictionaryRef dict,CFStringRef key,int *out)
 {
@@ -505,24 +537,46 @@ static long specifier_cell_type(id sp)
 static void zizhan_bui_insert_contiguous(id self,SEL selector,id specs,unsigned long idx,BOOL anim)
 {
     /* In default two-switch mode, ignore asynchronous PerfPowerServices / PLBatteryUI graph & spinner insertions. */
+    id forward_specs=specs;
+    CFMutableArrayRef filtered=NULL;
     if(!settings_boot_option("zizhan_batt_ui=full")) {
         if(!specs)return;
+        Class arr_cls=objc_lookUpClass("NSArray");
+        if(!arr_cls || !((BOOL(*)(id,SEL,Class))objc_msgSend)(specs,sel_registerName("isKindOfClass:"),arr_cls))return;
         SEL s_cnt=sel_registerName("count"),s_at=sel_registerName("objectAtIndex:");
         unsigned long n=((unsigned long(*)(id,SEL))objc_msgSend)(specs,s_cnt);
-        bool any_kept=false;
+        filtered=CFArrayCreateMutable(NULL,0,&kCFTypeArrayCallBacks);
         for(unsigned long i=0;i<n;i++) {
             id sp=((id(*)(id,SEL,unsigned long))objc_msgSend)(specs,s_at,i);
             char idbuf[96];
-            if(specifier_id_utf8(sp,idbuf,sizeof(idbuf)) && zizhan_battery_is_kept_switch_id(idbuf))any_kept=true;
+            if(specifier_id_utf8(sp,idbuf,sizeof(idbuf)) && zizhan_battery_is_kept_switch_id(idbuf) && filtered) {
+                CFArrayAppendValue(filtered,sp);
+            }
         }
-        if(!any_kept)return;
+        if(!filtered || CFArrayGetCount(filtered)==0) {
+            if(filtered)CFRelease(filtered);
+            return;
+        }
+        forward_specs=(id)filtered;
+        SEL s_specs=sel_registerName("specifiers");
+        if(((BOOL(*)(id,SEL,SEL))objc_msgSend)(self,sel_registerName("respondsToSelector:"),s_specs)) {
+            id cur=((id(*)(id,SEL))objc_msgSend)(self,s_specs);
+            if(cur && ((BOOL(*)(id,SEL,Class))objc_msgSend)(cur,sel_registerName("isKindOfClass:"),arr_cls)) {
+                unsigned long cur_n=((unsigned long(*)(id,SEL))objc_msgSend)(cur,s_cnt);
+                if(idx>cur_n)idx=cur_n;
+            }
+        }
     }
-    if(bui_insert_contig_original)
-        ((void(*)(id,SEL,id,unsigned long,BOOL))bui_insert_contig_original)(self,selector,specs,idx,anim);
+    IMP orig=atomic_load_explicit(&bui_insert_contig_original,memory_order_acquire);
+    if(orig)
+        ((void(*)(id,SEL,id,unsigned long,BOOL))orig)(self,selector,forward_specs,idx,anim);
+    if(filtered)CFRelease(filtered);
 }
 static id zizhan_bui_specifiers(id self,SEL selector)
 {
-    id list=((id(*)(id,SEL))bui_specifiers_original)(self,selector);
+    IMP orig=atomic_load_explicit(&bui_specifiers_original,memory_order_acquire);
+    if(!orig)return nil;
+    id list=((id(*)(id,SEL))orig)(self,selector);
     if(!list)return list;
     Class mut_cls=objc_lookUpClass("NSMutableArray");
     if(!mut_cls || !((BOOL(*)(id,SEL,Class))objc_msgSend)(list,sel_registerName("isKindOfClass:"),mut_cls))return list;
@@ -594,14 +648,17 @@ static id zizhan_bui_specifiers(id self,SEL selector)
 }
 static id zizhan_bhui_specifiers(id self,SEL selector)
 {
-    id list=((id(*)(id,SEL))bhui_specifiers_original)(self,selector);
-    if(!list || specifiers_has_id(list,CFSTR("ZIZHAN_BATT_HW_GROUP")))return list;
+    IMP orig=atomic_load_explicit(&bhui_specifiers_original,memory_order_acquire);
+    if(!orig)return nil;
+    id list=((id(*)(id,SEL))orig)(self,selector);
+    if(!list)return list;
+    Class mut_cls=objc_lookUpClass("NSMutableArray");
+    if(!mut_cls || !((BOOL(*)(id,SEL,Class))objc_msgSend)(list,sel_registerName("isKindOfClass:"),mut_cls))return list;
+    if(specifiers_has_id(list,CFSTR("ZIZHAN_BATT_HW_GROUP")))return list;
     Class rc=objc_lookUpClass("BatteryUIResourceClass");
     SEL s_unavail=sel_registerName("batteryDataUnavailable");
     if(!rc || !abi(class_getClassMethod(rc,s_unavail),"Bc",0,"") ||
        !((BOOL(*)(Class,SEL))objc_msgSend)(rc,s_unavail))return list;
-    Class mut_cls=objc_lookUpClass("NSMutableArray");
-    if(!mut_cls || !((BOOL(*)(id,SEL,Class))objc_msgSend)(list,sel_registerName("isKindOfClass:"),mut_cls))return list;
     ZizhanBatteryHwTelemetry t;
     if(!read_battery_hw_telemetry(&t))return list;
     CFArrayRef hw=build_battery_hw_specifiers(self,&t);
@@ -629,16 +686,22 @@ static void battery_hw_install(void)
         Method sup=bui?class_getInstanceMethod(class_getSuperclass(bui),sel_registerName("specifiers")):NULL;
         if(m && m!=sup && abi(m,"@",0,"")) {
             register_battery_getters(bui);
-            bui_specifiers_original=method_setImplementation(m,(IMP)zizhan_bui_specifiers);
-            bui_hw_installed=bui_specifiers_original!=NULL;
+            swizzle_publish_imp(m,(IMP)zizhan_bui_specifiers,&bui_specifiers_original);
+            bui_hw_installed=atomic_load_explicit(&bui_specifiers_original,memory_order_acquire)!=NULL;
             SEL s_ins=sel_registerName("insertContiguousSpecifiers:atIndex:animated:");
             Method m_ins=class_getInstanceMethod(bui,s_ins);
+            Method sup_ins=class_getInstanceMethod(class_getSuperclass(bui),s_ins);
             if(m_ins && (abi(m_ins,"v",3,"@QB") || abi(m_ins,"v",3,"@qB") || abi(m_ins,"v",3,"@Qc") || abi(m_ins,"v",3,"@qc"))) {
                 IMP orig_ins=method_getImplementation(m_ins);
-                if(class_addMethod(bui,s_ins,(IMP)zizhan_bui_insert_contiguous,method_getTypeEncoding(m_ins)))
-                    bui_insert_contig_original=orig_ins;
-                else
-                    bui_insert_contig_original=method_setImplementation(m_ins,(IMP)zizhan_bui_insert_contiguous);
+                if(orig_ins && orig_ins!=(IMP)zizhan_bui_insert_contiguous) {
+                    atomic_store_explicit(&bui_insert_contig_original,orig_ins,memory_order_release);
+                    if(m_ins==sup_ins) {
+                        /* Only override on BatteryUIController; never mutate superclass PSListController. */
+                        (void)class_addMethod(bui,s_ins,(IMP)zizhan_bui_insert_contiguous,method_getTypeEncoding(m_ins));
+                    } else {
+                        (void)method_setImplementation(m_ins,(IMP)zizhan_bui_insert_contiguous);
+                    }
+                }
             }
             if(bui_hw_installed)record("22H374 BatteryUIController two-switch clean policy installed");
         }
@@ -649,13 +712,14 @@ static void battery_hw_install(void)
         Method sup=bhui?class_getInstanceMethod(class_getSuperclass(bhui),sel_registerName("specifiers")):NULL;
         if(m && m!=sup && abi(m,"@",0,"")) {
             register_battery_getters(bhui);
-            bhui_specifiers_original=method_setImplementation(m,(IMP)zizhan_bhui_specifiers);
-            bhui_hw_installed=bhui_specifiers_original!=NULL;
+            swizzle_publish_imp(m,(IMP)zizhan_bhui_specifiers,&bhui_specifiers_original);
+            bhui_hw_installed=atomic_load_explicit(&bhui_specifiers_original,memory_order_acquire)!=NULL;
         }
     }
 }
 static void added(const struct mach_header *head,intptr_t slide)
 {
+    pthread_mutex_lock(&settings_hook_lock);
     methods();
     battery_hw_install();
     static const uint8_t mobile_uuid[]={0x8f,0xeb,0x56,0xd8,0x54,0x30,0x3e,0x27,0x88,0xe4,0x13,0x7f,0x30,0x53,0x42,0xa6};
@@ -677,15 +741,25 @@ static void added(const struct mach_header *head,intptr_t slide)
         radios_installed=patch(entry,old,next,sizeof(next));
         if(radios_installed)record("22H374 About omits unavailable radio sections; identity retained");
     }
+    pthread_mutex_unlock(&settings_hook_lock);
 }
 static void exception(id object)
 {
-    const char *selectors[]={"name","reason","callStackSymbols"};
-    for(unsigned i=0;i<3;i++) {
-        id value=((id(*)(id,SEL))objc_msgSend)(object,sel_registerName(selectors[i]));
-        if(i==2)value=((id(*)(id,SEL))objc_msgSend)(value,sel_registerName("description"));
-        const char *text=value?((const char *(*)(id,SEL))objc_msgSend)(value,sel_registerName("UTF8String")):NULL;
-        if(text)record(text);
+    if(object) {
+        SEL s_resp=sel_registerName("respondsToSelector:");
+        SEL s_utf8=sel_registerName("UTF8String");
+        const char *selectors[]={"name","reason","callStackSymbols"};
+        for(unsigned i=0;i<3;i++) {
+            SEL sel=sel_registerName(selectors[i]);
+            if(!((BOOL(*)(id,SEL,SEL))objc_msgSend)(object,s_resp,sel))continue;
+            id value=((id(*)(id,SEL))objc_msgSend)(object,sel);
+            if(i==2 && value && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(value,s_resp,sel_registerName("description"))) {
+                value=((id(*)(id,SEL))objc_msgSend)(value,sel_registerName("description"));
+            }
+            const char *text=(value && ((BOOL(*)(id,SEL,SEL))objc_msgSend)(value,s_resp,s_utf8))
+                ? ((const char *(*)(id,SEL))objc_msgSend)(value,s_utf8) : NULL;
+            if(text)record(text);
+        }
     }
     if(previous_exception)previous_exception(object);
 }
@@ -980,11 +1054,8 @@ static void launch_poll(void *context)
 
 static bool opened_by_round(void)
 {
-    char args[2048];size_t size=sizeof(args)-1;
-    if(sysctlbyname("kern.bootargs",args,&size,NULL,0))return false;
-    args[size<sizeof(args)?size:sizeof(args)-1]='\0';
-    want_health=strstr(args," pong_pane=H")!=NULL;
-    return strstr(args," pong_url=")!=NULL;
+    want_health=settings_boot_option("pong_pane=H");
+    return settings_boot_option_match("pong_url=",true);
 }
 void pong_settings18_start(void)
 {

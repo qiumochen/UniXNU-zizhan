@@ -358,6 +358,36 @@ int main(void) {
             assert(bt.chg_therm_due == (t < 3u ? 1u : 0u));
         }
         assert(sheng_battmgr_next(&bt, set_req) == 0u);
+
+        /* Phase 61: Target change while OP_BATTERY_SET is in flight MUST NOT mark the newer target applied */
+        assert(sheng_battmgr_set_thermal_level(&bt, 6u) == 0);
+        assert(sheng_battmgr_next(&bt, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(le32(set_req + 16) == 10u && le32(set_req + 20) == 6u);
+        assert(bt.batt_set_in_flight == 1u && bt.batt_set_value == 6u);
+        /* Temperature jumps to level 15 before ACK for level 6 arrives */
+        assert(sheng_battmgr_set_thermal_level(&bt, 15u) == 0);
+        make_set_ack16(ack16, SHENG_BATTMGR_OP_BATTERY_SET, 0u);
+        assert(sheng_battmgr_receive(&bt, ack16, sizeof ack16) == BmAnswer);
+        assert(bt.chg_therm_applied == 6u);
+        assert(bt.chg_therm_synced == 0u && bt.chg_therm_due == 1u);
+        /* Next request MUST emit level 15 */
+        assert(sheng_battmgr_next(&bt, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(le32(set_req + 16) == 10u && le32(set_req + 20) == 15u);
+        assert(sheng_battmgr_receive(&bt, ack16, sizeof ack16) == BmAnswer);
+        assert(bt.chg_therm_applied == 15u && bt.chg_therm_synced == 1u && bt.chg_therm_due == 0u);
+
+        /* Same invariant for FCC (prop 12) in-flight target change */
+        assert(sheng_battmgr_set_fcc_limit_ua(&bt, 1500000u) == 0);
+        bt.fcc_due = 1u;
+        assert(sheng_battmgr_next(&bt, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(le32(set_req + 16) == 12u && le32(set_req + 20) == 1500000u);
+        assert(sheng_battmgr_set_fcc_limit_ua(&bt, 1000000u) == 0);
+        assert(sheng_battmgr_receive(&bt, ack16, sizeof ack16) == BmAnswer);
+        assert(bt.fcc_applied_ua == 1500000u && bt.fcc_due == 1u);
+        assert(sheng_battmgr_next(&bt, set_req) == SHENG_BATTMGR_REQUEST_BYTES);
+        assert(le32(set_req + 16) == 12u && le32(set_req + 20) == 1000000u);
+        assert(sheng_battmgr_receive(&bt, ack16, sizeof ack16) == BmAnswer);
+        assert(bt.fcc_applied_ua == 1000000u && bt.fcc_due == 0u);
     }
 
     printf("PASS sheng-battmgr: Xiaomi SM8475/SM8550 OEM maps, 16B ACK, level-0 idempotency, fcc_tries<3 cap, and thermal retry recovery\n");

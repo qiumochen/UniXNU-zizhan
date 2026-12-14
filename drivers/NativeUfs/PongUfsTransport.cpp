@@ -115,9 +115,14 @@ static void hostWrite(unsigned offset, uint32_t value) { write32(gHost.hc, offse
 
 static bool transportFailure(const char *why) {
   gHost.ready = false;
+  // Serialize first fatal failure across concurrent window workers before touching static text[2400].
+  static uint32_t gTransportFailedOnce = 0;
+  if (__atomic_exchange_n(&gTransportFailedOnce, 1u, __ATOMIC_ACQ_REL) != 0u) {
+    return false;
+  }
   // No panic, reset, retry or DMA release after a timeout. The controller
   // may still own the allocation. Preserve evidence and let BSD continue.
-  // Static: transport failures are serialized by gHost.ready=false; keeps 2.4 KiB off the worker stack (11-18 stack audit).
+  // Static: keeps 2.4 KiB off the worker stack (11-18 stack audit).
   static char text[2400];
   formatUfsRootDiagnostics(text, sizeof(text), gRootDiagnostic, why, "PONG_UFS TRANSPORT");
   IOLog("%s\nPONG_UFS: no media published; continue boot\n", text);
@@ -231,7 +236,9 @@ static void ufsIoMonitor(void *, wait_result_t) {
     for (unsigned i = 0; i < 3 && n > 0 && n < int(sizeof(line)); ++i) {
       const uint64_t since = __atomic_load_n(&gIoStat[i].since, __ATOMIC_RELAXED);
       uint64_t busy = 0, longest = 0;
-      if (since) absolutetime_to_nanoseconds(now - since, &busy);
+      if (since && now > since) {
+        absolutetime_to_nanoseconds(now - since, &busy);
+      }
       absolutetime_to_nanoseconds(__atomic_load_n(&gIoStat[i].longest, __ATOMIC_RELAXED), &longest);
       n += snprintf(line + n, sizeof(line) - n, " %s n=%llu KiB=%llu busy=%llums longest=%llums", names[i],
                     __atomic_load_n(&gIoStat[i].count, __ATOMIC_RELAXED),
@@ -305,17 +312,21 @@ static void klogHeader(uint8_t *h, uint32_t state, uint32_t reason, uint32_t sta
 }
 static void klogInit(const RootLayout &layout, uint64_t manifest4k) {
   uint64_t klog4k = 0;
-  if (!PE_parse_boot_argn("pong_klog_4k", &klog4k, sizeof(klog4k)) || !klog4k) return;
-  const uint64_t rootEnd4k = manifest4k + (layout.imageBytes + 4095) / 4096;
-  const uint64_t lba = layout.userdataFirst + klog4k;
-  const char *why = nullptr;
-  if (lba + 1 + kKlogData4k > layout.userdataLast + 1) why = "outside userdata";
-  else if (klog4k < rootEnd4k && klog4k + 1 + kKlogData4k > manifest4k) why = "overlaps the root image";
-  else if (hostRead4k(0, lba, 1, gScratch) != kIOReturnSuccess) why = "header read";
-  else if (memcmp(gScratch, "PONGKLOG", 8) || le64(gScratch + 8) != klog4k || le32(gScratch + 16) != kKlogData4k)
+  if (!PE_parse_boot_argn("pong_klog_4k", &klog4k, sizeof(klog4k)) || !klog4k) {
+    return;
+  }
+  uint64_t lba = 0;
+  const char *why = ufsValidateKlogRange(
+      layout.userdataFirst, layout.userdataLast, manifest4k, layout.imageBytes, klog4k, kKlogData4k, &lba);
+  if (!why && hostRead4k(0, lba, 1, gScratch) != kIOReturnSuccess) {
+    why = "header read";
+  } else if (!why && (memcmp(gScratch, "PONGKLOG", 8) || le64(gScratch + 8) != klog4k || le32(gScratch + 16) != kKlogData4k)) {
     why = "header does not name this block";
-  else if (!gHost.writable) why = "writes disabled (pong_ufs_readwrite)";
-  else if (!(gKlogSource = ml_io_map_wcomb(kKlogRamoops, kKlogBytes))) why = "ramoops map";
+  } else if (!why && !gHost.writable) {
+    why = "writes disabled (pong_ufs_readwrite)";
+  } else if (!why && !(gKlogSource = ml_io_map_wcomb(kKlogRamoops, kKlogBytes))) {
+    why = "ramoops map";
+  }
   if (why) {
     IOLog("PONG KLOG: userdata+%llu not used: %s\n", klog4k, why);
     return;
@@ -446,6 +457,7 @@ extern "C" int native_pong_ufs_volume_device(const char *uuid, int kind,
     IOLog("PONG APFS: wait for %s UUID %.36s, timeout=5s\n", windowName,uuid);
     auto published = IOService::waitForMatchingService(matching, 5ULL * 1000000000ULL);
     if (published) {
+      published->release();
       IOLog("PONG APFS: %s UUID appeared; rechecking IOMedia\n",windowName);
       iterator = IOService::getMatchingServices(matching);
     } else {

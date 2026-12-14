@@ -58,6 +58,9 @@ int qcom_mdt_parse(QcomMdtImage *image, uint64_t file_size, QcomMdtRead read, vo
     /* The first program header (PT_NULL) covers the ELF header and the program headers themselves. */
     if (!image->header_size || !fits(0, image->header_size, file_size) || image->header_size < phoff + (uint64_t)phentsize * phnum)
         return QcomMdtBadHeaders;
+    if (image->segment[image->hash].file_size > file_size ||
+        image->header_size > UINT64_MAX - image->segment[image->hash].file_size)
+        return QcomMdtBadHeaders;
     image->min_address = lo;
     image->max_address = hi;
     return QcomMdtOk;
@@ -82,8 +85,15 @@ int qcom_mdt_metadata(const QcomMdtImage *image, QcomMdtRead read, void *context
     return QcomMdtOk;
 }
 
-/* The secure world takes the span with its end rounded up to a 4 KiB page and refuses an unaligned one. */
-uint64_t qcom_mdt_span(const QcomMdtImage *image) {return ((image->max_address + 0xfff) & ~0xfffull) - image->min_address;}
+/* The secure world takes the span with its end rounded up to a 4 KiB page and refuses an unaligned one.
+ * Saturate to UINT64_MAX on +0xfff wraparound so callers' > region_size checks always reject it. */
+uint64_t qcom_mdt_span(const QcomMdtImage *image)
+{
+    if (!image || image->max_address < image->min_address || image->max_address > UINT64_MAX - 0xfffull) {
+        return UINT64_MAX;
+    }
+    return ((image->max_address + 0xfffull) & ~0xfffull) - image->min_address;
+}
 
 int qcom_mdt_place(const QcomMdtImage *image, unsigned index, uint64_t region_base, uint64_t region_size, uint64_t *offset)
 {

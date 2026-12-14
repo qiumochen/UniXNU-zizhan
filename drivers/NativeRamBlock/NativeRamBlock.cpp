@@ -110,15 +110,16 @@ public:
         } else if (result == persist::Open::Fresh) {
           native_data_persist_state = 3;
           direct = mode == 2;
-        } else if (mode == 2) {
-          // Resumed read-write: nothing is copied into RAM. The window answers for every page whose bit is set.
+        } else if (mode == 2 || isBig) {
+          // Resumed read-write (mode == 2) or >2 GiB sparse disk (isBig has no sparse.pages table):
+          // nothing is copied into RAM; directDiskIO serves every page whose bit is set (and enforces readOnly when mode == 1).
           direct = true;
-          native_data_persist_state = 2;
+          native_data_persist_state = mode == 1 ? 6 : 2;
         } else {
           struct Loader {
             NativeRamBlock *self;
             bool operator()(uint64_t i, const uint8_t *page) {
-              if (i >= self->sparse.bytes / 4096) return false;
+              if (!self->sparse.pages || i >= self->sparse.bytes / 4096) return false;
               if (!self->sparse.pages[i]) {
                 uint8_t *fresh = static_cast<uint8_t *>(IOMallocZero(4096));
                 if (!fresh) return false;
@@ -359,7 +360,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
       else actual=isBig?directDiskIO(big,overlay,store,stage,kStagePages,write,block*512,bytes,bops,&storeError)
                        :directDiskIO(sparse,overlay,store,stage,kStagePages,write,block*512,bytes,bops,&storeError);
       if(storeError){
-        if(write)directFailed=true;
+        if(write){directFailed=true;overlay.active=false;}
         native_data_persist_state=5;__atomic_fetch_add(&native_data_persist_errors,1,__ATOMIC_RELAXED);
       }
       if(write && actual){__atomic_fetch_add(&native_data_persist_writes,(actual+4095)/4096,__ATOMIC_RELAXED);__atomic_fetch_add(&native_data_persist_syncs,1,__ATOMIC_RELAXED);native_data_persist_present=overlay.present;}
@@ -407,12 +408,17 @@ void NativeRamBlock::free()
 {
   if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
   if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }
-  if (isBig) {
-    for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);
-    if (big.index) IOFree(big.index, (big.capacity ? big.capacity : 1) * sizeof(uint64_t));
-    if (big.page) IOFree(big.page, (big.capacity ? big.capacity : 1) * sizeof(uint8_t *));
-    big = {}; isBig = false;
+  if (big.page) {
+    for (uint64_t k = 0; k < big.count; ++k) {
+      if (big.page[k]) IOFree(big.page[k], 4096);
+    }
+    IOFree(big.page, (big.capacity ? big.capacity : 1) * sizeof(uint8_t *));
   }
+  if (big.index) {
+    IOFree(big.index, (big.capacity ? big.capacity : 1) * sizeof(uint64_t));
+  }
+  big = {};
+  isBig = false;
   if (gate) { IOLockFree(gate); gate = nullptr; }
   if(sparse.pages){
     for(uint64_t i=0;i<sparse.bytes/4096;++i)if(sparse.pages[i])IOFree(sparse.pages[i],4096);

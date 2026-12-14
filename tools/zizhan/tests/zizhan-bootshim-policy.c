@@ -227,6 +227,20 @@ static void test_gop_menu_layout_and_nav(void) {
     assert(zgm_compute_layout(320u, 480u, 5u, &bad) < 0);
     assert(zgm_compute_layout(1080u, 2520u, 0u, &bad) < 0);
     assert(zgm_compute_layout(1080u, 2520u, ZGM_MAX_ITEMS + 1u, &bad) < 0);
+    /* Phase 61: 64-bit wraparound in fb_w * fb_h * 4ull MUST be rejected (-3). */
+    assert(zgm_compute_layout(0x80000000u, 0x80000000u, ZGM_DEFAULT_ITEMS, &bad) == -3);
+    assert(zgm_compute_layout(0x8000B505u, 0x7FFF4AFCu, ZGM_DEFAULT_ITEMS, &bad) == -3);
+    assert(zgm_compute_layout(0xFFFFFFFFu, 0xFFFFFFFFu, ZGM_DEFAULT_ITEMS, &bad) == -3);
+    /* Hit-test addition wraparound guard. */
+    zgm_layout_t wrap_lay;
+    memset(&wrap_lay, 0, sizeof(wrap_lay));
+    wrap_lay.item_count = 1u;
+    wrap_lay.cards[0].x = 0xFFFFFF00u;
+    wrap_lay.cards[0].y = 100u;
+    wrap_lay.cards[0].w = 0x200u;
+    wrap_lay.cards[0].h = 50u;
+    assert(zgm_hit_test(&wrap_lay, 0xFFFFFF10u, 110u) == 0);
+    assert(zgm_hit_test(&wrap_lay, 0x10u, 110u) == -1);
 
     /* Countdown auto-confirms default Android if untouched. */
     zgm_nav_init(&nav, ZGM_DEFAULT_ITEMS, ZGM_ENTRY_ANDROID, 3u);

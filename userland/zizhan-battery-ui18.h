@@ -58,12 +58,14 @@ static inline int zizhan_battery_format_capacity(const ZizhanBatteryHwTelemetry 
     }
     out[0] = '\0';
     if (t->nominal_mah > 0 && t->design_mah > 0) {
-        int pct = (int)(((long long)t->nominal_mah * 100LL + t->design_mah / 2) / t->design_mah);
-        if (pct < 1) {
-            pct = 1;
-        } else if (pct > 150) {
-            pct = 150;
+        long long pct_ll = ((long long)t->nominal_mah * 100LL + (long long)(t->design_mah / 2)) /
+                           (long long)t->design_mah;
+        if (pct_ll < 1LL) {
+            pct_ll = 1LL;
+        } else if (pct_ll > 150LL) {
+            pct_ll = 150LL;
         }
+        int pct = (int)pct_ll;
         int n = snprintf(out, cap, "%d%% (%d / %d mAh)", pct, t->nominal_mah, t->design_mah);
         return (n > 0 && (size_t)n < cap) ? 1 : 0;
     }

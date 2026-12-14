@@ -59,4 +59,38 @@ static inline bool ufsDrainInFlightForPanic(Port &port, uint32_t fatalMask, uint
   return false;
 }
 
+/* Validate pong_klog_4k relative to userdata without uint64 wraparound or double-adding manifest4k
+ * (SHNGROOT imageBytes is already an end offset relative to userdata start). */
+static inline const char *ufsValidateKlogRange(uint64_t userdataFirst,
+                                               uint64_t userdataLast,
+                                               uint64_t manifest4k,
+                                               uint64_t imageBytes,
+                                               uint64_t klog4k,
+                                               uint64_t klogData4k,
+                                               uint64_t *outLba)
+{
+  if (outLba) {
+    *outLba = 0;
+  }
+  if (!klog4k || userdataLast < userdataFirst) {
+    return "outside userdata";
+  }
+  const uint64_t userdataBlocks = (userdataLast - userdataFirst) + 1ULL;
+  if (klogData4k == ~0ULL) {
+    return "outside userdata";
+  }
+  const uint64_t needBlocks = 1ULL + klogData4k;
+  if (klog4k > userdataBlocks || needBlocks > userdataBlocks - klog4k) {
+    return "outside userdata";
+  }
+  const uint64_t rootEnd4k = (imageBytes / 4096ULL) + ((imageBytes & 4095ULL) ? 1ULL : 0ULL);
+  if (klog4k < rootEnd4k && (klog4k + needBlocks) > manifest4k) {
+    return "overlaps the root image";
+  }
+  if (outLba) {
+    *outLba = userdataFirst + klog4k;
+  }
+  return nullptr;
+}
+
 #endif // PONG_UFS_RECOVERY_POLICY_H

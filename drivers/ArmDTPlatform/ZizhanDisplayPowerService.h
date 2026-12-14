@@ -51,10 +51,27 @@ static uint8_t runtime_ready;
 static uint8_t mode_parsed;
 static uint8_t unsupported_logged;
 static uint32_t mode_raw;
+static int state_mirror = 1;
+
+static int mode(void) {
+  if (!__atomic_load_n(&mode_parsed, __ATOMIC_ACQUIRE)) {
+    uint32_t parsed = 0;
+    (void)zizhan_daily::arg("zizhan_display_power", &parsed, zizhan_daily::kDisplayPower);
+    __atomic_store_n(&mode_raw, parsed, __ATOMIC_RELAXED);
+    __atomic_store_n(&mode_parsed, 1u, __ATOMIC_RELEASE);
+  }
+  return zizhan_display_power_mode(__atomic_load_n(&mode_raw, __ATOMIC_RELAXED));
+}
 
 static void init(void) {
   if (!service_lock) {
     service_lock = IOLockAlloc();
+  }
+  (void)mode();
+  if (!runtime_ready) {
+    zizhan_display_power_runtime_init(&runtime);
+    __atomic_store_n(&state_mirror, (int)runtime.state.state, __ATOMIC_RELEASE);
+    runtime_ready = 1;
   }
 }
 
@@ -62,15 +79,6 @@ static uint64_t uptime_us(void) {
   uint64_t ns = 0;
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
   return ns / 1000u;
-}
-
-static int mode(void) {
-  if (!mode_parsed) {
-    mode_raw = 0;
-    (void)zizhan_daily::arg("zizhan_display_power", &mode_raw, zizhan_daily::kDisplayPower);
-    mode_parsed = 1;
-  }
-  return zizhan_display_power_mode(mode_raw);
 }
 
 static int backlight_get(uint32_t *level, void *) {
@@ -93,8 +101,10 @@ static int dsi_sequence(const uint8_t *dcs, const uint16_t *wait_ms, uint32_t co
 /* FOLD-01: 0 off, 1 on, 2 transitioning; on until the first request (the panel boots lit). */
 extern "C" int zizhan_display_power_state(void) {
   using namespace zizhan_display_power_service;
-  if (mode() <= 0) return -1;
-  return runtime_ready ? (int)runtime.state.state : 1;
+  if (mode() <= 0) {
+    return -1;
+  }
+  return __atomic_load_n(&state_mirror, __ATOMIC_ACQUIRE);
 }
 
 /* M2 outer-desktop mode (zizhan_outer_fold=2): mutes ONLY the inner 8.02" OLED + backlight + inner touch
@@ -223,6 +233,7 @@ extern "C" int zizhan_display_power_request(uint32_t count,const uint64_t *in,
   const int result = zizhan_display_power_execute_cover(&runtime, &phys_ops, nullptr, count, in,
                                                         bytes, hall_active, lid_closed, fold_mode,
                                                         uptime_us(), &report, &auto_muted);
+  __atomic_store_n(&state_mirror, (int)runtime.state.state, __ATOMIC_RELEASE);
   if (auto_muted) {
     if (pong_touch_set_paused) {
       pong_touch_set_paused(1);

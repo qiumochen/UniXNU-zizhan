@@ -54,34 +54,75 @@ static inline int zizhan_hid_bootarg_has_key(const char *bootargs, const char *k
     return 0;
 }
 
+static inline int zizhan_hid_bootarg_last_value(const char *bootargs,
+                                                const char *key_eq,
+                                                char *out,
+                                                size_t cap)
+{
+    if (!bootargs || !key_eq || !key_eq[0] || !out || cap < 2u) {
+        return 0;
+    }
+    const size_t klen = strlen(key_eq);
+    int found = 0;
+    const char *p = bootargs;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (!*p) {
+            break;
+        }
+        const char *tok = p;
+        while (*p && *p != ' ' && *p != '\t') {
+            ++p;
+        }
+        const size_t tlen = (size_t)(p - tok);
+        if (tlen >= klen && memcmp(tok, key_eq, klen) == 0) {
+            size_t vlen = tlen - klen;
+            if (vlen >= cap) {
+                vlen = cap - 1u;
+            }
+            memcpy(out, tok + klen, vlen);
+            out[vlen] = '\0';
+            found = 1;
+        }
+    }
+    return found;
+}
+
 /* SLPI VirtualHID bridge (accel/orientation/ALS + gyro/compass):
  * Default ON unless zizhan_daily=0, pong_adsp=1, or an explicit zizhan_slpi=<non-4> override is set.
- * Explicit zizhan_slpi=4 or zizhan_gnss=1|2 always enables it. */
+ * Last explicit occurrence of each key wins (matching XNU / dedupe_boot_args). */
 static inline int zizhan_hid_slpi_enabled(const char *bootargs)
 {
-    if (zizhan_hid_bootarg_has_token(bootargs, "zizhan_slpi=4")
-        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_gnss=1")
-        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_gnss=2")) {
-        return 1;
+    char val[32];
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_slpi=", val, sizeof(val))) {
+        return strcmp(val, "4") == 0 ? 1 : 0;
     }
-    if (zizhan_hid_bootarg_has_key(bootargs, "zizhan_slpi=")
-        || zizhan_hid_bootarg_has_token(bootargs, "pong_adsp=1")
-        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_daily=0")) {
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_gnss=", val, sizeof(val))) {
+        if (strcmp(val, "1") == 0 || strcmp(val, "2") == 0) {
+            return 1;
+        }
+    }
+    if (zizhan_hid_bootarg_last_value(bootargs, "pong_adsp=", val, sizeof(val)) && strcmp(val, "1") == 0) {
+        return 0;
+    }
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_daily=", val, sizeof(val)) && strcmp(val, "0") == 0) {
         return 0;
     }
     return 1;
 }
 
 /* CoreMotion 40 Hz gyro + legacy compass (DU-150):
- * Default ON unless zizhan_daily=0 or an explicit zizhan_hid_gyro_mag=<non-1,non-2> override (e.g. =0) is set. */
+ * Default ON unless zizhan_daily=0 or an explicit zizhan_hid_gyro_mag=<non-1,non-2> override (e.g. =0) is set.
+ * Last explicit occurrence of each key wins. */
 static inline int zizhan_hid_gyro_mag_enabled(const char *bootargs)
 {
-    if (zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=1")
-        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=2")) {
-        return 1;
+    char val[32];
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_hid_gyro_mag=", val, sizeof(val))) {
+        return (strcmp(val, "1") == 0 || strcmp(val, "2") == 0) ? 1 : 0;
     }
-    if (zizhan_hid_bootarg_has_key(bootargs, "zizhan_hid_gyro_mag=")
-        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_daily=0")) {
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_daily=", val, sizeof(val)) && strcmp(val, "0") == 0) {
         return 0;
     }
     return 1;
@@ -89,8 +130,17 @@ static inline int zizhan_hid_gyro_mag_enabled(const char *bootargs)
 
 static inline int zizhan_hid_compass_typed_enabled(const char *bootargs)
 {
-    return zizhan_hid_bootarg_has_token(bootargs, "zizhan_hid_gyro_mag=2")
-        || zizhan_hid_bootarg_has_token(bootargs, "zizhan_compass_type=2");
+    char val[32];
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_compass_type=", val, sizeof(val))) {
+        if (strcmp(val, "2") == 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_hid_gyro_mag=", val, sizeof(val))) {
+        return strcmp(val, "2") == 0 ? 1 : 0;
+    }
+    return 0;
 }
 
 /* SLPI ZIZHAN_SENSOR_GYRO reports mrad/s in Android coordinates; iOS HID gyro expects deg/s

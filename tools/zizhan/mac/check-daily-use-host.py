@@ -62,6 +62,7 @@ def main():
         "reboot-to-ipados.py",
         "build-m4-dualboot.py",
         "run-wave-outer-o3.py",
+        "run-wave-o2-soak.py",
         "obs11-camera-grader.py",
         "post-replug-orchestrator.py",
         "glink-rx-done-retry.py",

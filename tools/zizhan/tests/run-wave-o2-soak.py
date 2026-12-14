@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host unit tests for tools/zizhan/mac/run-wave-o2-soak.py (Phase 70 O-2 soak)."""
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
+import zlib
+
+ROOT = Path(__file__).resolve().parents[3]
+MOD_PATH = ROOT / "tools/zizhan/mac/run-wave-o2-soak.py"
+
+
+def _load_mod():
+    spec = importlib.util.spec_from_file_location("run_wave_o2_soak_test", MOD_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_png(path: Path, width: int, height: int, rgb: tuple[int, int, int]) -> None:
+    """Create a valid 8-bit RGB PNG filled with `rgb` (stdlib only)."""
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + bytes(rgb) * width
+    idat = zlib.compress(row * height)
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+
+
+def _healthy_klog(
+    *,
+    folds: int = 6,
+    sleep_cycles: int = 2,
+    touch_posted: int = 38,
+    backboardd_kill: bool = False,
+    clock_flash: bool = False,
+    wifi_drop: bool = False,
+) -> str:
+    lines = [
+        "Darwin Kernel Version 24.6.0: arm64",
+        "MiniIOMobileFramebuffer: O-2 dispext0 TimingElement published (1080x2520 @ 60 Hz ID=1 EOTF=0)",
+        "MiniIOMobileFramebuffer: O-2 secondary dispext0 registered (1080x2520 @ 60 Hz, id=2)",
+        "MiniIOMobileFramebuffer: O-2 dispext0 UserClient opened by backboardd[43]",
+        "ZIZHAN_OUTER_NATIVE: REGISTERED swap-aware 1080x2520 present hook (opt-in zizhan_outer_native=2)",
+    ]
+    for i in range(1, folds + 1):
+        lines.extend([
+            "MiniIOMobileFramebuffer: O-2 dispext0 hotplug connected=1 sec=1 hp=1 (no backboardd kill)",
+            "MiniIOMobileFramebuffer: O-2 dispext0 RequestPowerChange (sc=1 in0=0x1)",
+            "MiniIOMobileFramebuffer: O-2 dispext0 SetDisplayDevice idx=2",
+            "MiniIOMobileFramebuffer: O-2 dispext0 SetDigitalOutMode ack (external-0: 1,1 -> 1080x2520)",
+            f"MiniIOMobileFramebuffer: O-2 dispext0 swap #{i} 1080x958 stride=4352 src=0,0 1080x958 dst=0,781 1080x958 outerFn=1",
+            f"ZIZHAN_OUTER_NATIVE: frame #{i} 1080x958 stride=4352 dst=0,781 1080x958 rows=958 scale_q8=144",
+            "ZIZHAN_OUTER_POWER: PASS target=on reason=fold-close rc=0 dbv=0x133",
+            "ZIZHAN_OUTER_DESKTOP: ACTIVE viewport=1080x2520@native mode=O-2 pill=0",
+        ])
+        if i == folds:
+            for _ in range(sleep_cycles):
+                lines.extend([
+                    "ZIZHAN_OUTER_FOLD: cover->blank reason=power-key-off prev_view=3 prev_display=1 slept=1 end_display=0",
+                    "MiniIOMobileFramebuffer: O-2 dispext0 RequestPowerChange (sc=1 in0=0x0)",
+                    "ZIZHAN_OUTER_FOLD: toggle clock->desktop view=3 prev_display=0 woke=1",
+                    "ZIZHAN_OUTER_DESKTOP: ACTIVE viewport=1080x2520@native mode=O-2 pill=0",
+                    "MiniIOMobileFramebuffer: O-2 dispext0 RequestPowerChange (sc=1 in0=0x1)",
+                ])
+        posted = touch_posted if i == folds else 0
+        events = (touch_posted + 4) if i == folds else 0
+        lines.extend([
+            "MiniIOMobileFramebuffer: O-2 dispext0 hotplug connected=0 sec=1 hp=1 (no backboardd kill)",
+            f"ZIZHAN_OUTER_TOUCH_LIVE: DOWN events={events} posted={posted} hud_taps=0 toggles=0 restored=1 irq_end=1",
+            "MiniIOMobileFramebuffer: O-2 dispext0 SetDisplayDevice idx=1",
+            "MiniIOMobileFramebuffer: O-2 dispext0 RequestPowerChange (sc=1 in0=0x0)",
+            "ZIZHAN_OUTER_POWER: PASS target=off reason=fold-open rc=0 dbv=0x0",
+        ])
+    if backboardd_kill:
+        lines.append("MiniIOMobileFramebuffer: O-3 soft-reload backboardd pid=43")
+    if clock_flash:
+        lines.append("ZIZHAN_OUTER_FOLD: blank->clock reason=power-key-on hold_s=15")
+    if wifi_drop:
+        lines.append("PONG WIFI: link down")
+    return "\n".join(lines) + "\n"
+
+
+class TestRunWaveO2Soak(unittest.TestCase):
+    def test_silence_and_hygiene_invariants(self) -> None:
+        src = MOD_PATH.read_text(encoding="utf-8")
+        for forbidden in (
+            "zizhancompat://audio",
+            "zizhancompat://haptics",
+            "zizhan_audio_attended",
+            "/Users/",
+        ):
+            self.assertNotIn(forbidden, src)
+        self.assertIn("--require-silent-bootargs", src)
+        self.assertIn("return_to_android_from_ios", src)
+
+    def test_png_decode_and_roi_compare(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "a.png"
+            p2 = Path(td) / "b.png"
+            p_blk = Path(td) / "blk.png"
+            _make_png(p1, 54, 126, (40, 80, 120))
+            _make_png(p2, 54, 126, (180, 90, 40))
+            _make_png(p_blk, 54, 126, (0, 0, 0))
+
+            a1 = mod.analyze_png(p1, roi_norm=mod.VIEWPORT_NORM)
+            self.assertTrue(a1["ok"])
+            self.assertEqual(a1["width"], 54)
+            self.assertEqual(a1["height"], 126)
+
+            ab = mod.analyze_png(p_blk, roi_norm=mod.VIEWPORT_NORM)
+            self.assertFalse(ab["ok"])
+            self.assertFalse(ab["nonblack"])
+
+            cmp_same = mod.compare_png_roi(p1, p1, roi_norm=mod.VIEWPORT_NORM)
+            self.assertTrue(cmp_same["ok"])
+            self.assertEqual(cmp_same["mean_abs_diff"], 0.0)
+
+            cmp_diff = mod.compare_png_roi(p1, p2, roi_norm=mod.VIEWPORT_NORM)
+            self.assertTrue(cmp_diff["ok"])
+            self.assertGreater(cmp_diff["mean_abs_diff"], 20.0)
+
+    def test_session_mock_e2e_pass_and_regressions(self) -> None:
+        mod = _load_mod()
+        calls: list[tuple[str, ...]] = []
+
+        def _run_mock(klog_text: str, *, same_swipe_shot: bool = False, same_app_shot: bool = False):
+            state = {"lid": 0, "view": 0, "zc": 100, "sb": 0}
+            calls.clear()
+
+            def _zctl(host: str, *args: str, timeout: float = 30.0):
+                calls.append(tuple(args))
+                cmd = args[0]
+                if cmd == "status":
+                    state["zc"] += 15
+                    lid_s = "closed" if state["lid"] else "open"
+                    view_s = "desktop-1:1" if state["view"] == 3 else "off"
+                    out = (
+                        f"Uptime:        80s  (klog=500000 B, pmsg=1000 B)\n"
+                        f"Panels:        lid={lid_s} (hall=auto)  outer={view_s} (1080x2520)  "
+                        f"inner_pwr=1 zc_tag={state['zc']} (2160x1916)\n"
+                        f"Hot-UI:        stock  sb_execs={state['sb']}  rollbacks=0\n"
+                    )
+                    return SimpleNamespace(returncode=0, stdout=out, stderr="")
+                if cmd == "fold":
+                    st = args[1]
+                    if st == "closed":
+                        state["lid"] = 1
+                        state["view"] = 3
+                    elif st == "open":
+                        state["lid"] = 0
+                        state["view"] = 0
+                    return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+                if cmd == "shot":
+                    out_idx = args.index("-o") + 1
+                    out_p = Path(args[out_idx])
+                    name = out_p.name
+                    color = (40, 80, 120)
+                    if "swipe-left" in name and not same_swipe_shot:
+                        color = (160, 70, 50)
+                    elif "notes" in name and "home-after" not in name and not same_app_shot:
+                        color = (220, 210, 140)
+                    elif "settings" in name and "home-after" not in name and not same_app_shot:
+                        color = (200, 200, 210)
+                    _make_png(out_p, 54, 126, color)
+                    return SimpleNamespace(returncode=0, stdout="Saved", stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout="=== Zizhan Health Report (verdict=PASS) ===\nCrashes:       0\n",
+                        stderr="",
+                    )
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=klog_text, stderr="")
+                return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+            with tempfile.TemporaryDirectory() as td:
+                _h, rep = mod.run_o2_soak_session(
+                    host="127.0.0.1",
+                    out_dir=Path(td),
+                    zctl_fn=_zctl,
+                    discover_fn=lambda _d: "127.0.0.1",
+                    sleep_fn=lambda _s: None,
+                    fold_cycles=5,
+                    sleep_cycles=2,
+                    sleep_ms=6000,
+                    settle_fold_s=0.0,
+                    settle_unfold_s=0.0,
+                    touch_hold_s=0.0,
+                    app_wait_s=0.0,
+                )
+                return rep
+
+        # 1. Clean 5/5 PASS
+        rep_ok = _run_mock(_healthy_klog())
+        self.assertTrue(rep_ok["o2_soak_verdict"]["ok"], rep_ok["o2_soak_verdict"])
+        self.assertEqual(len(rep_ok["fold_cycles"]), 5)
+        self.assertEqual(len(rep_ok["sleep_cycles"]), 2)
+        self.assertEqual(rep_ok["o2_soak_verdict"]["details"]["touch_posted_total"], 38)
+        self.assertEqual(rep_ok["o2_soak_verdict"]["details"]["klog_doctor_redline_hits"], 0)
+        # Verify letterbox negative control and viewport swipe coordinates were dispatched
+        self.assertIn(("tap", "540", "300", "--panel", "outer", "--ms", "60"), calls)
+        self.assertIn(
+            ("swipe", "960", "1520", "120", "1520", "--panel", "outer", "--ms", "260", "--steps", "16"),
+            calls,
+        )
+
+        # 2. Touch not posted -> FAIL
+        rep_no_touch = _run_mock(_healthy_klog(touch_posted=0))
+        self.assertFalse(rep_no_touch["o2_soak_verdict"]["ok"])
+        self.assertFalse(rep_no_touch["o2_soak_verdict"]["checks"]["folded_touch_viewport_ok"])
+
+        # 3. Swipe did not change UI -> FAIL
+        rep_no_swipe = _run_mock(_healthy_klog(), same_swipe_shot=True)
+        self.assertFalse(rep_no_swipe["o2_soak_verdict"]["ok"])
+        self.assertFalse(rep_no_swipe["o2_soak_verdict"]["checks"]["folded_touch_viewport_ok"])
+
+        # 4. App did not visibly change from home -> FAIL
+        rep_no_app = _run_mock(_healthy_klog(), same_app_shot=True)
+        self.assertFalse(rep_no_app["o2_soak_verdict"]["ok"])
+        self.assertFalse(rep_no_app["o2_soak_verdict"]["checks"]["folded_apps_roundtrip_ok"])
+
+        # 5. Legacy clock flash during folded sleep/wake -> FAIL
+        rep_clock = _run_mock(_healthy_klog(clock_flash=True))
+        self.assertFalse(rep_clock["o2_soak_verdict"]["ok"])
+        self.assertFalse(rep_clock["o2_soak_verdict"]["checks"]["folded_deep_sleep_wake_ok"])
+
+        # 6. backboardd kill -> FAIL
+        rep_kill = _run_mock(_healthy_klog(backboardd_kill=True))
+        self.assertFalse(rep_kill["o2_soak_verdict"]["ok"])
+        self.assertFalse(rep_kill["o2_soak_verdict"]["checks"]["zero_regression_and_klog_doctor_ok"])
+
+    def test_dry_run_if_default_image_present(self) -> None:
+        mod = _load_mod()
+        src = Path(os.environ.get("ZIZHAN_SRC", str(ROOT.parent)))
+        img = src / "out/phase69-v58-o2-silent/pong-xnu-initial.img"
+        if img.is_file():
+            self.assertEqual(mod.main(["--dry-run", "--image", str(img)]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

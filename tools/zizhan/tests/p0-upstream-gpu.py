@@ -71,13 +71,17 @@ def check_u01_mesa_sysctl() -> None:
 
 
 def check_u02_m2v_and_frontend_portable() -> None:
+    p11 = REPO / "patches/metal2vulkan/0011-pong-scoped-memory-pressure.patch"
     p21 = REPO / "patches/metal2vulkan/0021-zizhan-keep-two-empty-blocks.patch"
     p22 = REPO / "patches/metal2vulkan/0022-zizhan-compact-descriptor-pool.patch"
+    p23 = REPO / "patches/metal2vulkan/0023-zizhan-oom-trim-retry.patch"
     bridge_py = (REPO / "scripts/build-pong-metal-bridge.py").read_text(encoding="utf-8")
     frontend_mm = (REPO / "drivers/PongMetal/NativeBridgeMetalFrontend.mm").read_text(encoding="utf-8")
 
+    verify_unified_diff_structure(p11)
     verify_unified_diff_structure(p21)
     t22 = verify_unified_diff_structure(p22)
+    t23 = verify_unified_diff_structure(p23)
 
     assert "+pub const SEMANTICS_VERSION: u32 = 1699;" in t22
     assert "+pub const SEARCH_STEPS: u32 = 14;" in t22
@@ -87,6 +91,32 @@ def check_u02_m2v_and_frontend_portable() -> None:
     assert "+pub(super) const DESCRIPTORS: u64 = 1 << 16;" in t22
     assert "let cap_bytes = if heap_bytes <= (256 << 20) { 4 << 20 } else { BLOCK_BYTES };" in t22
     assert "0022-zizhan-compact-descriptor-pool.patch" in bridge_py
+    assert "+    fn trim_empty_blocks(&mut self, device: &ash::Device) -> usize {" in t23
+    assert "trimmed_retry = true;" in t23
+    assert "0023-zizhan-oom-trim-retry.patch" in bridge_py
+
+    # Verify 0023 roundtrips cleanly with --whitespace=error on reconstructed post-0022 memory.rs
+    files_23: dict[str, list[str]] = {}
+    cur_f = None
+    for ln in t23.splitlines():
+        if ln.startswith("--- a/"):
+            cur_f = ln[6:]
+            files_23[cur_f] = []
+        elif ln.startswith("+++ b/"):
+            continue
+        elif ln.startswith("@@ ") and cur_f:
+            start = int(re.match(r"@@ -(\d+)", ln)[1])
+            while len(files_23[cur_f]) < start - 1:
+                files_23[cur_f].append(f"// pad {len(files_23[cur_f])}")
+        elif cur_f and ln.startswith((" ", "-")):
+            files_23[cur_f].append(ln[1:])
+    with tempfile.TemporaryDirectory(prefix="zizhan-m2v-0023-rt-") as td23:
+        for rel, src_lines in files_23.items():
+            fp = Path(td23) / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+        for flags in (["--check", "--whitespace=error"], [], ["--reverse", "--check"], ["--reverse"]):
+            subprocess.run(["git", "apply", *flags, str(p23)], cwd=td23, check=True, capture_output=True, timeout=10)
 
     assert "BOOL schedulingDelivered,completionDelivered;" in frontend_mm
     assert "kRenderTargetsScope=static_cast<MTLBarrierScope>(1u<<2)" in frontend_mm
@@ -122,6 +152,56 @@ static uint64_t compute_m2v_pooled_bytes(uint64_t heap_bytes) {
     return MIN2(cap_bytes, scaled);
 }
 
+/* Phase 65 (0023-zizhan-oom-trim-retry): model Memory::allocate OOM trim-and-retry loop */
+typedef struct {
+    uint64_t free_iova;
+    uint64_t empty_block_bytes;
+    int empty_blocks;
+    int make_calls;
+    int force_other_err;
+} MockAlloc;
+
+static int mock_make(MockAlloc *a, uint64_t bytes) {
+    a->make_calls++;
+    if (a->force_other_err) { return -2; }
+    if (a->free_iova >= bytes) {
+        a->free_iova -= bytes;
+        return 0;
+    }
+    return -1; /* OutOfMemory */
+}
+
+static int mock_trim(MockAlloc *a) {
+    int n = a->empty_blocks;
+    a->free_iova += (uint64_t)n * a->empty_block_bytes;
+    a->empty_blocks = 0;
+    return n;
+}
+
+static int mock_allocate_0023(MockAlloc *a, int dedicated, uint64_t block_size, uint64_t size) {
+    int attempts = (dedicated || block_size == size) ? 1 : 2;
+    int last_err = -1;
+    for (int attempt = 0; attempt < attempts; attempt++) {
+        uint64_t bytes = (attempt == 0) ? block_size : size;
+        int trimmed_retry = 0;
+        for (;;) {
+            int rc = mock_make(a, bytes);
+            if (rc == 0) { return 0; }
+            if (rc == -1) {
+                last_err = rc;
+                int trimmed = mock_trim(a);
+                if (!trimmed_retry && trimmed > 0 && (dedicated || block_size == size || attempt + 1 == attempts)) {
+                    trimmed_retry = 1;
+                    continue;
+                }
+                break;
+            }
+            return rc;
+        }
+    }
+    return last_err;
+}
+
 int main(void) {
     const uint64_t ram_12g = 12ULL << 30;
     const uint64_t va_app  = 170ULL << 20;
@@ -143,6 +223,26 @@ int main(void) {
     assert(compute_m2v_pooled_bytes(va_web) == (4ULL << 20)); /* 256 MiB WebKit -> 4 MiB slab */
     assert(compute_m2v_pooled_bytes(va_bb)  == (64ULL << 20)); /* 2 GiB backboardd -> keeps 64 MiB! */
     assert(compute_m2v_pooled_bytes(32ULL << 20) == (2ULL << 20)); /* tiny heap scales down cleanly */
+
+    /* Phase 65 (0023): dedicated 6 MiB alloc on 4 MiB slab succeeds after trimming 2x4 MiB warm blocks */
+    MockAlloc a1 = { .free_iova = 2ULL << 20, .empty_block_bytes = 4ULL << 20, .empty_blocks = 2, .make_calls = 0, .force_other_err = 0 };
+    assert(mock_allocate_0023(&a1, 1, 6ULL << 20, 6ULL << 20) == 0);
+    assert(a1.make_calls == 2 && a1.empty_blocks == 0 && a1.free_iova == (4ULL << 20));
+
+    /* When 0 warm blocks exist, dedicated OOM returns immediately without redundant retry */
+    MockAlloc a2 = { .free_iova = 2ULL << 20, .empty_block_bytes = 4ULL << 20, .empty_blocks = 0, .make_calls = 0, .force_other_err = 0 };
+    assert(mock_allocate_0023(&a2, 1, 6ULL << 20, 6ULL << 20) == -1);
+    assert(a2.make_calls == 1);
+
+    /* When warm blocks exist but total space is still insufficient, retries exactly once and returns OOM */
+    MockAlloc a3 = { .free_iova = 1ULL << 20, .empty_block_bytes = 4ULL << 20, .empty_blocks = 1, .make_calls = 0, .force_other_err = 0 };
+    assert(mock_allocate_0023(&a3, 1, 8ULL << 20, 8ULL << 20) == -1);
+    assert(a3.make_calls == 2 && a3.empty_blocks == 0);
+
+    /* Non-OOM Vulkan errors propagate immediately without trimming */
+    MockAlloc a4 = { .free_iova = 0, .empty_block_bytes = 4ULL << 20, .empty_blocks = 2, .make_calls = 0, .force_other_err = 1 };
+    assert(mock_allocate_0023(&a4, 1, 6ULL << 20, 6ULL << 20) == -2);
+    assert(a4.make_calls == 1 && a4.empty_blocks == 2);
     return 0;
 }
 """

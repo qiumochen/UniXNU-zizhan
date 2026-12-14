@@ -69,6 +69,7 @@ def main():
         "phase62-audit.py",
         "phase63-audit.py",
         "phase64-audit.py",
+        "phase65-audit.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

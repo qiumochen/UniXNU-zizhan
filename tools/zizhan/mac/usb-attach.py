@@ -7,9 +7,29 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import subprocess
 import tempfile
 import time
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if val >= 0.0 else default
+
+
+def _post_reboot_events(events):
+    last_reb_idx = -1
+    for idx, ev in enumerate(events):
+        if ev.get("phase") == "reboot_dispatched":
+            last_reb_idx = idx
+    return events[last_reb_idx + 1:] if last_reb_idx >= 0 else events
 
 
 class Attach:
@@ -101,7 +121,10 @@ class Attach:
                    if len(parts := line.split()) == 2 and parts[1] == "fastboot"]
         if self.serial:
             devices = [serial for serial in devices if serial == self.serial]
-        if len(devices) != 1:
+        if len(devices) == 0:
+            self.reason = "NO_FASTBOOT"
+            return False
+        if len(devices) > 1:
             self.reason = "AMBIGUOUS_FASTBOOT"
             return False
         result = self.command(fastboot + ["-s", devices[0], "getvar", "product"])
@@ -139,8 +162,14 @@ class Attach:
         result = self.command(adb + ["devices"])
         if result is None or result.returncode:
             return None
-        devices = [parts[0] for line in result.stdout.decode(errors="replace").splitlines()
-                   if len(parts := line.split()) == 2 and parts[1] == "device"]
+        devices = [
+            parts[0]
+            for line in result.stdout.decode(errors="replace").splitlines()
+            if len(parts := line.split()) == 2
+            and parts[1] == "device"
+            and ":" not in parts[0]
+            and not parts[0].startswith("emulator-")
+        ]
         if self.serial:
             devices = [serial for serial in devices if serial == self.serial]
         return devices
@@ -166,7 +195,7 @@ class Attach:
                     self.event("lan_rescue_online")
                     ur = self.command(rescue + ["usb-reset"], 10)
                     self.event("lan_usb_reset", ok=ur is not None and ur.returncode == 0)
-                    wait_s = float(os.environ.get("ZIZHAN_LAN_USBRESET_WAIT_S", "12"))
+                    wait_s = _env_float("ZIZHAN_LAN_USBRESET_WAIT_S", 12.0)
                     usb_deadline = min(self.deadline, self.clock() + wait_s)
                     while self.clock() < usb_deadline:
                         devices = self.list_android_devices(adb)
@@ -204,7 +233,7 @@ class Attach:
                         # A/B evidence (usb-attach-2t141glz PASS vs 6x3i9xh4 FAIL):
                         # Wait briefly (~2 s) for clean USB disconnect, then reboot directly over LAN
                         # BEFORE Android re-binds dwc3/ADB — avoiding mid-packet USB ADB teardown!
-                        settle_s = float(os.environ.get("ZIZHAN_PRE_RESET_SETTLE_S", "2"))
+                        settle_s = _env_float("ZIZHAN_PRE_RESET_SETTLE_S", 2.0)
                         self.pause(max(0.0, min(settle_s, max(0.0, self.deadline - self.clock()))))
                         rb = self.command(rescue + ["reboot-bootloader"], 15)
                         if rb is not None and rb.returncode == 0:
@@ -225,11 +254,15 @@ class Attach:
         else:
             # Check if a recovery port was already recorded earlier; remember is best-effort.
             src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
-            port_recorded = (
-                (src_root / "logs" / "phone-port.txt").is_file()
-                or (src_root / "work" / "usb-port").is_file()
-                or (self.root / "usbkick.sh").is_file()
-            )
+            phone_port = src_root / "logs" / "phone-port.txt"
+            work_port = src_root / "work" / "usb-port"
+            try:
+                port_recorded = (
+                    (phone_port.is_file() and phone_port.stat().st_size > 0)
+                    or (work_port.is_file() and work_port.stat().st_size > 0)
+                )
+            except OSError:
+                port_recorded = False
 
         self.previous = None
         self.event("reboot_dispatched", via="lan" if used_lan_reboot else "adb")
@@ -237,13 +270,16 @@ class Attach:
             return True
         if self.reason in ("AMBIGUOUS_FASTBOOT", "WRONG_PRODUCT"):
             return False
-        if not port_recorded:
-            self.reason = "NO_RECORDED_RECOVERY_PORT"
-            return False
-        seen_any_fb = any((e.get("fastboot_objects") or 0) > 0 for e in self.events if e.get("phase") == "usb")
+        post_events = _post_reboot_events(self.events)
+        seen_any_fb = any((e.get("fastboot_objects") or 0) > 0 for e in post_events if e.get("phase") == "usb")
         eff_kicks = self.max_kicks
         if not seen_any_fb and self.zero_fb_max_kicks is not None:
             eff_kicks = min(eff_kicks, self.zero_fb_max_kicks)
+        if eff_kicks <= 0:
+            return False
+        if not port_recorded:
+            self.reason = "NO_RECORDED_RECOVERY_PORT"
+            return False
         for attempt in range(1, eff_kicks + 1):
             if self.clock() >= self.deadline:
                 break
@@ -267,9 +303,11 @@ def classify_no_fastboot_hint(events, reason, entered):
     """Return an actionable diagnostic hint when fastboot never enumerated across bounded kicks (DU-168)."""
     if reason != "NO_FASTBOOT" or not entered:
         return ""
+    post_events = _post_reboot_events(events)
     kicks = [e for e in events if e.get("phase") == "recovery_begin"]
-    seen_fb = any((e.get("fastboot_objects") or 0) > 0 for e in events if e.get("phase") == "usb")
-    if kicks and not seen_fb:
+    has_reboot = any(e.get("phase") == "reboot_dispatched" for e in events)
+    seen_fb = any((e.get("fastboot_objects") or 0) > 0 for e in post_events if e.get("phase") == "usb")
+    if (kicks or has_reboot) and not seen_fb:
         return (
             f"0 fastboot USB objects observed across {len(kicks)} bounded port cycle(s); "
             "stop USB retries (ABL auto-returns to Android in ~17-20 min) and physically replug front USB-C if recurring"
@@ -279,11 +317,16 @@ def classify_no_fastboot_hint(events, reason, entered):
 
 def build_recovery_summary(events, reason, entered, passed):
     """Build structured recovery metadata & cooldown recommendation (DU-238 / DU-252)."""
+    post_events = _post_reboot_events(events)
     kicks = sum(1 for e in events if e.get("phase") == "recovery_begin")
-    seen_fb = any((e.get("fastboot_objects") or 0) > 0 for e in events if e.get("phase") == "usb")
-    t_reb = next((e.get("seconds") for e in events if e.get("phase") == "reboot_dispatched"), None)
+    has_reboot = any(e.get("phase") == "reboot_dispatched" for e in events)
+    seen_fb = any((e.get("fastboot_objects") or 0) > 0 for e in post_events if e.get("phase") == "usb")
+    t_reb = None
+    for ev in events:
+        if ev.get("phase") == "reboot_dispatched":
+            t_reb = ev.get("seconds")
     t_fb1 = next(
-        (e.get("seconds") for e in events if e.get("phase") == "usb" and (e.get("fastboot_objects") or 0) > 0),
+        (e.get("seconds") for e in post_events if e.get("phase") == "usb" and (e.get("fastboot_objects") or 0) > 0),
         None,
     )
     dt_fb = round(float(t_fb1) - float(t_reb), 3) if (t_reb is not None and t_fb1 is not None and t_fb1 >= t_reb) else None
@@ -292,7 +335,7 @@ def build_recovery_summary(events, reason, entered, passed):
         for e in events
         if str(e.get("phase", "")).startswith("lan_")
     ]
-    wedged = (not passed) and entered and reason == "NO_FASTBOOT" and kicks > 0 and not seen_fb
+    wedged = (not passed) and entered and reason == "NO_FASTBOOT" and (kicks > 0 or has_reboot) and not seen_fb
     return {
         "kicks": kicks,
         "seen_fastboot_objects": seen_fb,
@@ -350,31 +393,41 @@ def main():
     logs = work / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     tools_dir = Path(__file__).resolve().parent
-    # DU-551: Snapshot cooldown advisory BEFORE mkstemp() so the new 0-byte log never shadows the previous attach log.
+    # DU-551: Snapshot cooldown advisory BEFORE writing the new log; write atomically in finally so no 0-byte file leaks.
     cooldown_advisory = collect_cooldown_advisory(tools_dir)
-    descriptor, name = tempfile.mkstemp(prefix="usb-attach-", suffix=".json", dir=logs)
     attach = Attach(tools_dir, args.timeout, args.settle,
                     args.max_kicks, args.kick_interval, args.initial_wait,
                     pre_reset_dwc3=args.pre_reset_dwc3,
                     zero_fb_max_kicks=args.zero_fb_max_kicks,
                     require_usb_adb=args.require_usb_adb)
     passed = False
+    name = str(logs / f"usb-attach-{secrets.token_hex(4)}.json")
     try:
         passed = attach.enter() if args.enter else attach.wait_ready(args.timeout)
     finally:
         hint = "" if passed else classify_no_fastboot_hint(attach.events, attach.reason, args.enter)
         summary = build_recovery_summary(attach.events, attach.reason, args.enter, passed)
-        with os.fdopen(descriptor, "w") as stream:
-            payload = dict(status="PASS" if passed else "FAIL" if args.enter else "SKIP",
-                           reason=attach.reason, entered=args.enter,
-                           recorded_at=datetime.now().astimezone().isoformat(),
-                           serial=attach.serial, recovery_summary=summary, events=attach.events)
-            if cooldown_advisory is not None:
-                payload["cooldown_advisory"] = cooldown_advisory
-            if hint:
-                payload["diagnostic_hint"] = hint
-            json.dump(payload, stream, indent=2)
-            stream.write("\n")
+        payload = dict(status="PASS" if passed else "FAIL" if args.enter else "SKIP",
+                       reason=attach.reason, entered=args.enter,
+                       recorded_at=datetime.now().astimezone().isoformat(),
+                       serial=attach.serial, recovery_summary=summary, events=attach.events)
+        if cooldown_advisory is not None:
+            payload["cooldown_advisory"] = cooldown_advisory
+        if hint:
+            payload["diagnostic_hint"] = hint
+        fd, tmp_name = tempfile.mkstemp(prefix=".usb-attach-", suffix=".tmp", dir=logs)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, indent=2)
+                stream.write("\n")
+                stream.flush()
+            os.replace(tmp_name, name)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     print(f"USB attach {'PASS' if passed else attach.reason}; evidence={name}")
     if hint:
         print(f"USB attach hint: {hint}")

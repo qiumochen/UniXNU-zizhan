@@ -76,7 +76,7 @@ class BuildM4DualbootTest(unittest.TestCase):
             fd_p.write_bytes(b"\x55" * m4.UEFI_FD_SIZE)
 
             dtb_p = tdp / "zizhan.dtb"
-            dtb_p.write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 124)
+            dtb_p.write_bytes(b"\xd0\x0d\xfe\xed" + struct.pack(">I", 128) + b"\x00" * 120)
 
             # Synthetic stock boot_b v4 with ARM64 Linux kernel + ramdisk
             kern = bytearray(8192)

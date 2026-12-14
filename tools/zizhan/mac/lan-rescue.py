@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import select
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -75,6 +77,37 @@ def arp_lan_candidates() -> list[str]:
     return ips
 
 
+def _decode_json_body(raw: str) -> dict:
+    if raw.strip().startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    return {"raw": raw}
+
+
+def _record_clean_reboot_marker() -> None:
+    try:
+        src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
+        m = src_root / "work" / ".zizhan-last-android-reboot"
+        m.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".zizhan-last-android-reboot-", dir=m.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f"{int(time.time())}\n")
+                fh.flush()
+            os.replace(tmp, m)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def http_call(host: str, port: int, token: str, method: str, path: str, timeout: float = 2.5) -> tuple[int, dict]:
     url = f"http://{host}:{port}{path}"
     headers = {"Connection": "close"}
@@ -85,11 +118,19 @@ def http_call(host: str, port: int, token: str, method: str, path: str, timeout:
     try:
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return int(resp.status), json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
+            return int(resp.status), _decode_json_body(raw)
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        return int(exc.code), json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
-    except (OSError, ValueError) as exc:
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException) as read_exc:
+            return int(exc.code), {"ok": False, "error": str(read_exc)}
+        finally:
+            try:
+                exc.close()
+            except OSError:
+                pass
+        return int(exc.code), _decode_json_body(raw)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         return 0, {"ok": False, "error": str(exc)}
 
 
@@ -286,7 +327,8 @@ def verify_handoff_hashes(src_root: Path) -> dict:
             if not re.search(r"\b[0-9a-f]{64}\b", line):
                 continue
         paths = HANDOFF_PATH_RE.findall(line)
-        shas = [h for h in HANDOFF_SHA_RE.findall(line) if not h.isdigit()]
+        line_no_paths = HANDOFF_PATH_RE.sub(" ", line)
+        shas = [h for h in HANDOFF_SHA_RE.findall(line_no_paths) if not h.isdigit()]
         if len(paths) != 1 or not shas:
             continue
         rel_p = paths[0]
@@ -301,9 +343,13 @@ def verify_handoff_hashes(src_root: Path) -> dict:
             continue
         seen_pairs.add(pair)
         h = hashlib.sha256()
-        with fp.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
+        try:
+            with fp.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError as exc:
+            mismatches.append({"path": rel_p, "error": str(exc)})
+            continue
         actual = h.hexdigest()
         checked += 1
         if not actual.startswith(expected_prefix):
@@ -340,10 +386,13 @@ def audit_rollback(
     ok = True
     for rel, kind in HOST_PROTECTED_ANCHORS:
         p = src_root / rel
-        if kind == "dir":
-            present = p.is_dir() and any(p.iterdir())
-        else:
-            present = p.is_file() and p.stat().st_size > 0
+        try:
+            if kind == "dir":
+                present = p.is_dir() and any(p.iterdir())
+            else:
+                present = p.is_file() and p.stat().st_size > 0
+        except OSError:
+            present = False
         host_checks.append({"path": rel, "kind": kind, "ok": present})
         if not present:
             ok = False
@@ -454,11 +503,15 @@ def assess_usb_cooldown(
     last_adb_mtime: float | None = None
     u_dir = src_root / "work" / "userland-22H374"
     if u_dir.is_dir():
-        cands = list(u_dir.glob("*.preflight.json"))
+        cands: list[tuple[float, Path]] = []
+        for p in u_dir.glob("*.preflight.json"):
+            try:
+                cands.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
         if cands:
-            newest = max(cands, key=lambda p: p.stat().st_mtime)
+            last_adb_mtime, newest = max(cands, key=lambda item: item[0])
             last_adb_path = newest.name
-            last_adb_mtime = newest.stat().st_mtime
             last_adb_age_s = max(0.0, round(now - last_adb_mtime, 1))
 
     last_usb_status = None
@@ -467,15 +520,23 @@ def assess_usb_cooldown(
     last_usb_mtime: float | None = None
     logs_dir = src_root / "logs"
     if logs_dir.is_dir():
-        u_logs = sorted(logs_dir.glob("usb-attach-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for cand_u in u_logs:
+        u_logs: list[tuple[float, Path]] = []
+        for p in logs_dir.glob("usb-attach-*.json"):
             try:
-                if cand_u.stat().st_size == 0:
-                    continue
+                st = p.stat()
+                if st.st_size > 0:
+                    u_logs.append((st.st_mtime, p))
+            except OSError:
+                continue
+        u_logs.sort(key=lambda item: item[0], reverse=True)
+        for mtime_u, cand_u in u_logs:
+            try:
                 ud = json.loads(cand_u.read_text(encoding="utf-8", errors="replace"))
                 if not isinstance(ud, dict) or not ud.get("status"):
                     continue
-                last_usb_mtime = cand_u.stat().st_mtime
+                if ud.get("status") == "SKIP" or ud.get("entered") is False:
+                    continue
+                last_usb_mtime = mtime_u
                 last_usb_age_s = max(0.0, round(now - last_usb_mtime, 1))
                 last_usb_status = ud.get("status")
                 last_usb_reason = ud.get("reason")
@@ -681,13 +742,7 @@ def main() -> int:
     if args.action in ("usb-reset", "adb-tcp", "reboot", "reboot-bootloader"):
         code, body = http_call(host, args.port, token, "POST", f"/{args.action}", timeout=5.0)
         if args.action == "reboot" and code == 200 and body.get("ok"):
-            try:
-                src_root = Path(os.environ.get("ZIZHAN_SRC", Path.home() / "zizhan"))
-                m = src_root / "work" / ".zizhan-last-android-reboot"
-                m.parent.mkdir(parents=True, exist_ok=True)
-                m.write_text(f"{int(time.time())}\n", encoding="utf-8")
-            except OSError:
-                pass
+            _record_clean_reboot_marker()
         print(json.dumps({"host": host, "http": code, "response": body}, ensure_ascii=False))
         return 0 if code == 200 and body.get("ok") else 1
 
@@ -703,6 +758,10 @@ def main() -> int:
             print("LAN_RESCUE: USB recovered via soft dwc3 gadget reset", flush=True)
             return 0
     code, body = http_call(host, args.port, token, "POST", "/reboot", timeout=5.0)
+    if not (code == 200 and body.get("ok")):
+        print(f"LAN_RESCUE: /reboot failed http={code} resp={body}", file=sys.stderr)
+        return 1
+    _record_clean_reboot_marker()
     print(f"LAN_RESCUE: /reboot http={code} resp={body}; waiting up to 75s for USB", flush=True)
     for _ in range(75):
         time.sleep(1.0)

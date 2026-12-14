@@ -146,11 +146,11 @@ def test_plan_structure_and_run_refusal_without_confirm() -> None:
         plan = orch.build_wave_plan(root, clean_reboot_after_abl=True)
         assert len(plan["waves"]) == 3, plan
         assert [w["id"] for w in plan["waves"]] == ["wave1-o2", "wave2-os-and-cam", "wave3-daily-combo"]
-        assert "phase67-v57-o2-silent" in plan["waves"][0]["image"], plan["waves"][0]
-        assert "wave-phase67-v57-o2" in plan["waves"][0]["summary_path"], plan["waves"][0]
-        assert "phase67-v57-cam-silent" in plan["waves"][1]["image"], plan["waves"][1]
+        assert "phase69-v58-o2-silent" in plan["waves"][0]["image"], plan["waves"][0]
+        assert "wave-phase69-v58-o2" in plan["waves"][0]["summary_path"], plan["waves"][0]
+        assert "phase69-v58-cam-silent" in plan["waves"][1]["image"], plan["waves"][1]
         pre_os_cmd = plan["waves"][1]["pre_os_refresh_cmd"]
-        assert "fix-phase67-audit-v89-64g" in pre_os_cmd, plan["waves"][1]
+        assert "fix-phase69-audit-v90-64g" in pre_os_cmd, plan["waves"][1]
         assert "--ui-prebuilt" in pre_os_cmd and str(root / "work/raw10-xl-prebuild/libpong-ui18.dylib") in pre_os_cmd, pre_os_cmd
         assert "--audio-hal" in pre_os_cmd and str(root / "work/raw10-xl-prebuild/ZizhanAudio.driver") in pre_os_cmd, pre_os_cmd
         assert "--bt-dylib" in pre_os_cmd and str(root / "work/raw10-xl-prebuild/bt.dylib") in pre_os_cmd, pre_os_cmd
@@ -161,7 +161,7 @@ def test_plan_structure_and_run_refusal_without_confirm() -> None:
         assert plan["bt_dylib"].endswith("work/raw10-xl-prebuild/bt.dylib"), plan
         assert plan["init_bin"].endswith("work/raw10-xl-prebuild/init"), plan
         assert plan["wifi_service"].endswith("work/raw10-xl-prebuild/wifi-service18"), plan
-        assert "phase67-v57-default-silent" in plan["waves"][2]["image"], plan["waves"][2]
+        assert "phase69-v58-default-silent" in plan["waves"][2]["image"], plan["waves"][2]
         assert plan["clean_reboot_policy"]["enabled"] is True, plan["clean_reboot_policy"]
         assert plan["clean_reboot_policy"]["lan_rescue_reboot_cmd"][-1] == "reboot"
 
@@ -173,9 +173,9 @@ def test_plan_structure_and_run_refusal_without_confirm() -> None:
         assert dry.returncode == 1, dry.stdout
         dry_obj = json.loads(dry.stdout)
         assert dry_obj["plan"]["clean_reboot_policy"]["enabled"] is True, dry_obj
-        assert "phase67-v57-o2-silent" in dry_obj["plan"]["waves"][0]["image"], dry_obj
-        assert "phase67-v57-cam-silent" in dry_obj["plan"]["waves"][1]["image"], dry_obj
-        assert "phase67-v57-default-silent" in dry_obj["plan"]["waves"][2]["image"], dry_obj
+        assert "phase69-v58-o2-silent" in dry_obj["plan"]["waves"][0]["image"], dry_obj
+        assert "phase69-v58-cam-silent" in dry_obj["plan"]["waves"][1]["image"], dry_obj
+        assert "phase69-v58-default-silent" in dry_obj["plan"]["waves"][2]["image"], dry_obj
         errs = dry_obj["offline_preflight"]["errors"]
         assert any("ui_dylib_invalid" in e for e in errs), errs
         assert any("audio_hal_invalid" in e for e in errs), errs
@@ -194,14 +194,131 @@ def test_plan_structure_and_run_refusal_without_confirm() -> None:
         assert "REFUSED" in out.get("error", ""), out
 
 
+def test_return_to_android_from_ios() -> None:
+    """Offline regression tests for Wave 3 return_to_android_from_ios false-timeout fixes."""
+    class FakeProc:
+        def __init__(self, rc: int = 0, stdout: str = "", stderr: str = ""):
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = stderr
+
+    with tempfile.TemporaryDirectory(prefix="post-replug-return-") as td:
+        root = Path(td)
+        (root / "logs").mkdir(parents=True, exist_ok=True)
+        (root / "logs/phone-port.txt").write_text("8-3 2\n", encoding="utf-8")
+        stock = root / "boot_b.stock.img"
+        stock.write_bytes(b"ANDROID!")
+
+        # Case 1: 1st `zctl reboot fastboot` fails transiently -> 2nd succeeds -> slow fastboot at 95s
+        # after 1 bounded usbkick -> fastboot boot -> Android PASS.
+        t_now = [0.0]
+        kicks = [0]
+        reboot_calls = [0]
+        fb_boot_cmds: list[list[str]] = []
+
+        def fake_clock() -> float:
+            return t_now[0]
+
+        def fake_sleep(dt: float) -> None:
+            t_now[0] += float(dt)
+
+        def fake_run(cmd: list[str], timeout: float = 30.0) -> FakeProc:
+            if "reboot" in cmd and "fastboot" in cmd:
+                reboot_calls[0] += 1
+                if reboot_calls[0] == 1:
+                    return FakeProc(1, "", "Connection timed out")
+                return FakeProc(0, "rebooting -> fastboot\n", "")
+            if cmd[0] == "fastboot" and "boot" in cmd:
+                fb_boot_cmds.append(cmd)
+                return FakeProc(0, "Sending 'boot.img' OKAY\nBooting OKAY\n", "")
+            return FakeProc(0, "ok\n", "")
+
+        def fake_fb_slow() -> list[str]:
+            # Only enumerates after bounded usbkick AND > 90s (would fail old 85s timeout)
+            return ["zizhan01"] if (kicks[0] >= 1 and t_now[0] >= 95.0) else []
+
+        def fake_kick() -> tuple[bool, str]:
+            kicks[0] += 1
+            return True, "kicked"
+
+        def fake_lan_after_boot() -> dict | None:
+            return {"os": "android", "uptime_s": 22} if fb_boot_cmds else None
+
+        res1 = orch.return_to_android_from_ios(
+            src_root=root,
+            stock_boot=stock,
+            host="198.51.100.2",
+            timeout_fastboot_s=140.0,
+            timeout_android_s=30.0,
+            kick_after_s=65.0,
+            max_kicks=1,
+            settle_s=1.0,
+            poll_s=5.0,
+            run_fn=fake_run,
+            fastboot_devices_fn=fake_fb_slow,
+            lan_status_fn=fake_lan_after_boot,
+            usbkick_fn=fake_kick,
+            clock_fn=fake_clock,
+            sleep_fn=fake_sleep,
+        )
+        assert res1["return_android_ok"] is True, res1
+        assert res1["return_via"] == "fastboot_stock_boot", res1
+        assert res1["return_reboot_attempts"] == 2 and res1["return_reboot_rc"] == 0, res1
+        assert res1["return_wait"]["kicks"] == 1 and kicks[0] == 1, res1
+        assert fb_boot_cmds and "-s" in fb_boot_cmds[0] and "zizhan01" in fb_boot_cmds[0], fb_boot_cmds
+
+        # Case 2: Phone landed directly in Android (LAN :8090 uptime_s=28) -> no false timeout
+        t2 = [0.0]
+        res2 = orch.return_to_android_from_ios(
+            src_root=root,
+            stock_boot=stock,
+            host="198.51.100.2",
+            timeout_fastboot_s=140.0,
+            poll_s=5.0,
+            settle_s=0.0,
+            run_fn=lambda cmd, timeout=30.0: FakeProc(0, "rebooting -> fastboot\n", ""),
+            fastboot_devices_fn=lambda: [],
+            lan_status_fn=lambda: {"os": "android", "uptime_s": 28} if t2[0] >= 25.0 else None,
+            usbkick_fn=lambda: (True, "should_not_kick"),
+            clock_fn=lambda: t2[0],
+            sleep_fn=lambda dt: t2.__setitem__(0, t2[0] + float(dt)),
+        )
+        assert res2["return_android_ok"] is True and res2["return_via"] == "direct_android", res2
+        assert res2["return_wait"]["kicks"] == 0, res2
+
+        # Case 3: Genuine timeout -> bounded 1x kick and honest fastboot_not_seen_on_return
+        t3 = [0.0]
+        k3 = [0]
+        res3 = orch.return_to_android_from_ios(
+            src_root=root,
+            stock_boot=stock,
+            host="198.51.100.2",
+            timeout_fastboot_s=120.0,
+            kick_after_s=60.0,
+            max_kicks=1,
+            poll_s=10.0,
+            settle_s=0.0,
+            run_fn=lambda cmd, timeout=30.0: FakeProc(0, "rebooting -> fastboot\n", ""),
+            fastboot_devices_fn=lambda: [],
+            lan_status_fn=lambda: None,
+            usbkick_fn=lambda: (k3.__setitem__(0, k3[0] + 1) or (True, "kicked")),
+            clock_fn=lambda: t3[0],
+            sleep_fn=lambda dt: t3.__setitem__(0, t3[0] + float(dt)),
+        )
+        assert res3["return_android_ok"] is False and res3["return_error"] == "fastboot_not_seen_on_return", res3
+        assert k3[0] == 1 and res3["return_wait"]["kicks"] == 1, res3
+
+
 def main() -> int:
     test_cooldown_gate_policy()
     test_clean_reboot_after_abl_gate()
     test_stop_rule_on_no_fastboot()
     test_plan_structure_and_run_refusal_without_confirm()
+    test_return_to_android_from_ios()
     print(
-        "PASS: post-replug-orchestrator (4/4 tests: 41m cooldown gate, ABL clean-reboot gate, "
-        "NO_FASTBOOT stop-rule, v50 Wave 2 trio plan & --confirm-replugged guard)"
+        "PASS: post-replug-orchestrator (5/5 tests: 41m cooldown gate, ABL clean-reboot gate, "
+        "NO_FASTBOOT stop-rule, v58 Wave 2 quintet plan & --confirm-replugged guard, "
+        "return_to_android_from_ios false-timeout recovery)"
     )
     return 0
 

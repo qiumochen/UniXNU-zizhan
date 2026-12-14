@@ -1,18 +1,32 @@
 diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-index 5856c55..691975b 100644
+index 5856c55..6cfeff0 100644
 --- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-@@ -247,7 +247,8 @@ canDrawLinearBGRA(const MiniIOSurface * surface)
+@@ -54,6 +54,7 @@ extern "C" void pong_scanout_set_tag(uint32_t);         /* zizhan 0013: the swap
+ extern "C" uint32_t pong_scanout_latch_poll(void);      /* zizhan 0013: the newest swap id whose flip has latched */
+ extern "C" uint32_t pong_gpu_present_fence(void);       /* zizhan 0039: compositor GPU fence at SwapEnd */
+ extern "C" void pong_scanout_set_fence(uint32_t);       /* zizhan 0039: target GPU fence for pong_scanout_frame */
++extern "C" int pong_adreno_wait_fence_kern(uint32_t,uint32_t,uint32_t,int,uint32_t *,uint32_t *,uint32_t *);
+ #endif
+ #if XNU_PONG_BACKLIGHT
+ extern "C" void pong_backlight_start(IOService *display);
+@@ -247,7 +248,14 @@ canDrawLinearBGRA(const MiniIOSurface * surface)
  
  struct RowJob;
  
 -static IORegistryEntry * createDisplayNode(void);
 +static IORegistryEntry * createDisplayNode(const char * nodeName);
 +static volatile uint32_t gSecondaryConnected = 0;
++static inline uint32_t
++secondaryRefreshHz(void)
++{
++	const uint32_t hz = refreshHz();
++	return hz > 60 ? 60 : hz;
++}
  class IOMobileFramebuffer;
  class IOMobileFramebufferUserClient;
  enum { kFBMaxHotPlugSlots = 16 };
-@@ -270,6 +271,8 @@ public:
+@@ -270,6 +278,8 @@ public:
  	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
  	uint32_t        fInnerWidth, fInnerHeight;
  	uint32_t        fActiveTimingID;
@@ -21,17 +35,37 @@ index 5856c55..691975b 100644
  	IOMobileFramebufferUserClient * fHotPlugClient;
  	MiniIOSurface * fDefaultSurface;
  	IORegistryEntry * fStartingDisplayNode; /* retained only until startup commits */
-@@ -461,6 +464,9 @@ IOMobileFramebuffer::publishModes(void)
+@@ -436,7 +446,9 @@ IOMobileFramebuffer::publishModes(void)
+ 	const uint32_t pubH = (gOuterNative == 3) ? fHeight : fInnerHeight;
+ 	OSArray * timings = OSArray::withCapacity(dualModes ? 2 : 1);
+ 	OSArray * colors = OSArray::withCapacity(1);
+-	const uint32_t rate = refreshHz() << 16;                /* 16.16 fixed point */
++	const uint32_t modeHz = fIsSecondary ? secondaryRefreshHz() : refreshHz();
++	const uint32_t rate = modeHz << 16;                     /* 16.16 fixed point */
++	const uint32_t eotf = fIsSecondary ? 0 : 1;             /* SignalType=2 SDR Gamma requires EOTF=0 (0x184616cd8) */
+ 	bool success = false;
+ 
+ 	if (color == NULL || timings == NULL || colors == NULL) {
+@@ -445,7 +457,7 @@ IOMobileFramebuffer::publishModes(void)
+ 	if (!setNumber(color, "ID", kFBColorID) ||
+ 	    !setNumber(color, "PixelEncoding", 0) ||             /* RGB 4:4:4 */
+ 	    !setNumber(color, "Depth", 8) || !setNumber(color, "Colorimetry", 1) ||
+-	    !setNumber(color, "EOTF", 1) || !setNumber(color, "DynamicRange", 0) ||
++	    !setNumber(color, "EOTF", eotf) || !setNumber(color, "DynamicRange", 0) ||
+ 	    !setNumber(color, "Score", 1) || !color->setObject("IsVirtual", kOSBooleanFalse) ||
+ 	    !colors->setObject(color)) {
+ 		goto out;
+@@ -461,6 +473,9 @@ IOMobileFramebuffer::publishModes(void)
  		}
  		IOLog("MiniIOMobileFramebuffer: zizhan_outer_native=1 dual TimingElements published (%ux%u ID=1, %ux%u ID=2)\n",
  		    fInnerWidth, fInnerHeight, (unsigned) kFBOuterWidth, (unsigned) kFBOuterHeight);
 +	} else if (fIsSecondary) {
-+		IOLog("MiniIOMobileFramebuffer: O-2 dispext0 TimingElement published (%ux%u ID=1)\n",
-+		    pubW, pubH);
++		IOLog("MiniIOMobileFramebuffer: O-2 dispext0 TimingElement published (%ux%u @ %u Hz ID=1 EOTF=%u)\n",
++		    pubW, pubH, modeHz, eotf);
  	} else if (gOuterNative == 3) {
  		IOLog("MiniIOMobileFramebuffer: O-3 single TimingElement published (%ux%u ID=1)\n",
  		    pubW, pubH);
-@@ -508,6 +514,76 @@ IOMobileFramebuffer::start(IOService * provider)
+@@ -508,6 +523,77 @@ IOMobileFramebuffer::start(IOService * provider)
  	if (!IOService::start(provider)) {
  		return false;
  	}
@@ -70,8 +104,9 @@ index 5856c55..691975b 100644
 +			IOLog("MiniIOMobileFramebuffer: O-2 dispext0 properties/modes failed\n");
 +			return failStart(provider);
 +		}
++		const uint32_t secHz = secondaryRefreshHz();
 +		OSDictionary * secRefresh = OSDictionary::withCapacity(2);
-+		OSNumber * secInterval = OSNumber::withNumber((1ULL << 32) / refreshHz(), 32);
++		OSNumber * secInterval = OSNumber::withNumber((1ULL << 32) / secHz, 32);
 +		OSNumber * secStep = OSNumber::withNumber(0ULL, 32);
 +		if (!secRefresh || !secInterval || !secStep) {
 +			OSSafeReleaseNULL(secInterval);
@@ -101,14 +136,14 @@ index 5856c55..691975b 100644
 +		fStartingDisplayNode->release();
 +		fStartingDisplayNode = NULL;
 +		IOLog("MiniIOMobileFramebuffer: O-2 secondary dispext0 registered (%ux%u @ %u Hz, id=%u)\n",
-+		    fWidth, fHeight, refreshHz(), fDisplayID);
++		    fWidth, fHeight, secHz, fDisplayID);
 +		return true;
 +	}
 +	fDisplayID = 1;
  	uint32_t gpuOnly = 0;
  	PE_parse_boot_argn("pong_gpu_only", &gpuOnly, sizeof(gpuOnly));
  	fGpuOnly = gpuOnly != 0;
-@@ -609,7 +685,7 @@ IOMobileFramebuffer::start(IOService * provider)
+@@ -609,7 +695,7 @@ IOMobileFramebuffer::start(IOService * provider)
  	setProperty("IOMFBDisplayRefresh", refresh);
  	OSSafeReleaseNULL(interval); OSSafeReleaseNULL(step); OSSafeReleaseNULL(refresh);
  	IOLog("MiniIOMobileFramebuffer: Pong fixed refresh %u Hz, 1080x2412 NT37705 mode; GPU frame rate observed separately\n", refreshHz());
@@ -117,7 +152,28 @@ index 5856c55..691975b 100644
  	if (fStartingDisplayNode == NULL) {
  		IOLog("MiniIOMobileFramebuffer: incomplete display DT node; service not published\n");
  		return failStart(provider);
-@@ -1182,6 +1258,44 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -996,7 +1082,8 @@ IOMobileFramebuffer::present(const uint8_t * swap)
+ 	uint64_t now = mach_absolute_time(), period, pause;
+ 
+ 	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
++	const uint32_t fbHz = fIsSecondary ? secondaryRefreshHz() : refreshHz();
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / fbHz * 5 / 4, &period);
+ 	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
+ 	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
+ #if XNU_PONG_ADRENO_PLATFORM
+@@ -1125,8 +1212,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	began = ready = mach_absolute_time();
+ 	if (gOnTheBeat) {
+ 		uint64_t period, aim, next;
++		const uint32_t fbHz = fIsSecondary ? secondaryRefreshHz() : refreshHz();
+ 
+-		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
++		nanoseconds_to_absolutetime(NSEC_PER_SEC / fbHz, &period);
+ 		aim = period * 3 / 8;
+ 		next = fReady;
+ 		fReady = began;
+@@ -1182,6 +1270,51 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  	 * No CPU writes may race an outstanding GPU copy after a timeout. */
  	bool gpuFrame=false;
  	fLatchAsync=false;
@@ -130,6 +186,13 @@ index 5856c55..691975b 100644
 +		    __atomic_load_n(&gOuterPresentFn, __ATOMIC_ACQUIRE);
 +		const uint32_t secConn = __atomic_load_n(&gSecondaryConnected, __ATOMIC_ACQUIRE);
 +		if (secConn != 0u && surfacesReady && outerBase && canDrawLinearBGRA(outerBase)) {
++#if XNU_PONG_ADRENO_PLATFORM
++			if (fActiveSwapFence != 0) {
++				uint32_t fTarget = 0, fLatest = 0, fRetired = 0;
++				(void) pong_adreno_wait_fence_kern(2u, fActiveSwapFence, 50000u, 0,
++				    &fTarget, &fLatest, &fRetired);
++			}
++#endif
 +			int32_t srcRect[4] = { 0, 0, 0, 0 };
 +			int32_t dstRect[4] = { 0, 0, 0, 0 };
 +			memcpy(srcRect, swap + SWAP_SOURCE(0), sizeof(srcRect));
@@ -162,7 +225,7 @@ index 5856c55..691975b 100644
  	if (gOuterNative != 0 && fActiveTimingID == kFBTimingOuterID) {
  		MiniIOSurface * outerBase = surfaces[0];
  		pong_outer_native_present_fn outerFn = __atomic_load_n(&gOuterPresentFn, __ATOMIC_ACQUIRE);
-@@ -1484,6 +1598,12 @@ IOMobileFramebufferUserClient::start(IOService * provider)
+@@ -1484,6 +1617,12 @@ IOMobileFramebufferUserClient::start(IOService * provider)
  	}
  	fLock = IOLockAlloc();
  	fVSyncCall = thread_call_allocate(&IOMobileFramebufferUserClient::vsyncFired, this);
@@ -175,7 +238,18 @@ index 5856c55..691975b 100644
  	return fLock != NULL && fVSyncCall != NULL;
  }
  
-@@ -1764,7 +1884,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1637,8 +1776,9 @@ IOMobileFramebufferUserClient::armVSync(void)
+ {
+ 	uint64_t period, now = mach_absolute_time();
+ 
++	const uint32_t hz = (fOwner != NULL && fOwner->fIsSecondary) ? secondaryRefreshHz() : refreshHz();
+ 	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &period);
+ 	fVSyncTime += period;
+ 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
+ 		fVSyncTime = now + period;
+@@ -1764,7 +1904,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (args->scalarOutputCount < 1) {
  			return kIOReturnBadArgument;
  		}
@@ -184,7 +258,7 @@ index 5856c55..691975b 100644
  		args->scalarOutputCount = 1;
  		return kIOReturnSuccess;
  
-@@ -1788,14 +1908,38 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1788,14 +1928,38 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		return in[0] == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
  
  	case kFBMethodSetDisplayDevice:
@@ -226,7 +300,7 @@ index 5856c55..691975b 100644
  	case kFBMethodSetDigitalOutMode:
  		if (gOuterNative == 0) {
  			return kIOReturnUnsupported;
-@@ -1803,6 +1947,16 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1803,6 +1967,21 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (args->scalarInputCount < 2) {
  			return kIOReturnBadArgument;
  		}
@@ -235,15 +309,20 @@ index 5856c55..691975b 100644
 +			    (in[0] == 0 && in[1] == 0))) {
 +				return kIOReturnBadArgument;
 +			}
-+			IOLog("MiniIOMobileFramebuffer: O-2 dispext0 SetDigitalOutMode ack (%llu,%llu -> %ux%u)\n",
++			IOLockLock(fOwner->fLock);
++			if (in[1] != 0) {
++				fOwner->fActiveTimingID = (uint32_t) in[1];
++			}
++			IOLog("MiniIOMobileFramebuffer: O-2 dispext0 SetDigitalOutMode ack (external-0: %llu,%llu -> %ux%u)\n",
 +			    (unsigned long long) in[0], (unsigned long long) in[1],
 +			    fOwner->fWidth, fOwner->fHeight);
++			IOLockUnlock(fOwner->fLock);
 +			return kIOReturnSuccess;
 +		}
  		if (gOuterNative == 3) {
  			if (in[0] != kFBColorID || in[1] != kFBTimingID) {
  				return kIOReturnBadArgument;
-@@ -1891,6 +2045,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1891,6 +2070,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kFBMethodChangeFrameInfo:
  		return kIOReturnSuccess;
  	case kFBMethodRequestPowerChange:
@@ -255,7 +334,20 @@ index 5856c55..691975b 100644
  		if (zizhan_display_power_observe)
  			zizhan_display_power_observe(args->scalarInputCount, in, args->structureInputSize);
  		fOwner->observePowerOwner();
-@@ -2016,7 +2175,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1978,7 +2162,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		bzero(args->structureOutput, args->structureOutputSize);
+ 		{
+ 			/* the current mode: its colour and timing identifiers */
+-			uint32_t ids[2] = { kFBColorID, (gOuterNative == 1 && fOwner->fActiveTimingID) ? fOwner->fActiveTimingID : kFBTimingID };
++			uint32_t ids[2] = {
++				kFBColorID,
++				((gOuterNative == 1 || fOwner->fIsSecondary) && fOwner->fActiveTimingID) ?
++				    fOwner->fActiveTimingID : kFBTimingID
++			};
+ 
+ 			memcpy((uint8_t *) args->structureOutput + 4, ids, sizeof(ids));
+ 		}
+@@ -2016,7 +2204,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
   * children of /arm-io in the device tree whose device_type is "display-subsystem".
   */
  static IORegistryEntry *
@@ -264,7 +356,7 @@ index 5856c55..691975b 100644
  {
  	IORegistryEntry * armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
  	IORegistryEntry * node;
-@@ -2032,16 +2191,26 @@ createDisplayNode(void)
+@@ -2032,16 +2220,26 @@ createDisplayNode(void)
  	props = OSDictionary::withCapacity(4);
  	if (node != NULL && props != NULL) {
  		data = OSData::withBytes("display-subsystem", sizeof("display-subsystem"));
@@ -296,7 +388,7 @@ index 5856c55..691975b 100644
  			if (node->attachToParent(armio, gIODTPlane)) {
  				result = node;
  				node = NULL;
-@@ -2076,6 +2245,16 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+@@ -2076,6 +2274,16 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
  }
  
  static IOMobileFramebuffer * gPrimaryFB = NULL;
@@ -313,7 +405,7 @@ index 5856c55..691975b 100644
  static volatile uint32_t gWantedOuterMode = kFBTimingID;
  
  extern "C" uint32_t
-@@ -2108,6 +2287,33 @@ pong_mfb_set_outer_mode(uint32_t timing_id)
+@@ -2108,6 +2316,33 @@ pong_mfb_set_outer_mode(uint32_t timing_id)
  	if (fb == NULL || fb->fLock == NULL) {
  		return ENODEV;
  	}
@@ -347,7 +439,7 @@ index 5856c55..691975b 100644
  	if (gOuterNative == 3) {
  		uint32_t newW = 0, newH = 0;
  		MiniIOSurface * oldDef = NULL;
-@@ -2200,6 +2406,22 @@ MiniIOMobileFramebufferStart(IOService * provider)
+@@ -2200,6 +2435,22 @@ MiniIOMobileFramebufferStart(IOService * provider)
  #if XNU_PONG_BACKLIGHT
  		pong_backlight_start(fb);
  #endif

@@ -71,10 +71,10 @@ index aa29411..2fee9ac 100644
  			printf("ZIZHAN_TOUCH_PAUSE: resumed suppressed=%u touches=%u\n", touch_suppressed, seen.touches);
  		}
 diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-index 691975b..2f2127f 100644
+index 6cfeff0..c2c5fd0 100644
 --- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-@@ -252,11 +252,6 @@ static volatile uint32_t gSecondaryConnected = 0;
+@@ -259,11 +259,6 @@ secondaryRefreshHz(void)
  class IOMobileFramebuffer;
  class IOMobileFramebufferUserClient;
  enum { kFBMaxHotPlugSlots = 16 };
@@ -86,7 +86,7 @@ index 691975b..2f2127f 100644
  typedef void (*pong_hotplug_armed_fn)(IOMobileFramebuffer * owner, IOMobileFramebufferUserClient * client);
  static pong_hotplug_armed_fn gHotPlugArmedFn = NULL;
  
-@@ -274,6 +269,7 @@ public:
+@@ -281,6 +276,7 @@ public:
  	uint32_t        fDisplayID;
  	bool            fIsSecondary;
  	IOMobileFramebufferUserClient * fHotPlugClient;
@@ -94,7 +94,7 @@ index 691975b..2f2127f 100644
  	MiniIOSurface * fDefaultSurface;
  	IORegistryEntry * fStartingDisplayNode; /* retained only until startup commits */
  	uint32_t        fSwapID;
-@@ -292,6 +288,7 @@ public:
+@@ -299,6 +295,7 @@ public:
  	 */
  	IOLock *        fSwapLock;              /* around the next five */
  	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
@@ -102,7 +102,7 @@ index 691975b..2f2127f 100644
  	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
  #if XNU_PONG_ADRENO_PLATFORM
  	uint32_t        fSwapFence[SWAP_QUEUE]; /* zizhan 0039: GPU fence snapshotted at SwapEnd */
-@@ -526,6 +523,7 @@ IOMobileFramebuffer::start(IOService * provider)
+@@ -535,6 +532,7 @@ IOMobileFramebuffer::start(IOService * provider)
  		fInnerHeight = kFBOuterHeight;
  		fActiveTimingID = kFBTimingID;
  		fHotPlugClient = NULL;
@@ -110,7 +110,7 @@ index 691975b..2f2127f 100644
  		fThreads = 1;
  		fDiff = false;
  		fDiffLeft = fDiffTop = ~0u;
-@@ -658,6 +656,7 @@ IOMobileFramebuffer::start(IOService * provider)
+@@ -668,6 +666,7 @@ IOMobileFramebuffer::start(IOService * provider)
  	fInnerHeight = fHeight;
  	fActiveTimingID = kFBTimingID;
  	fHotPlugClient = NULL;
@@ -118,7 +118,7 @@ index 691975b..2f2127f 100644
  	fDiff = gDiff != 0;
  	fDiffLeft = fDiffTop = ~0u;
  	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
-@@ -717,12 +716,17 @@ IOMobileFramebuffer::start(IOService * provider)
+@@ -727,12 +726,17 @@ IOMobileFramebuffer::start(IOService * provider)
  MiniIOSurface *
  IOMobileFramebuffer::defaultSurface(void)
  {
@@ -137,7 +137,7 @@ index 691975b..2f2127f 100644
  }
  
  /*
-@@ -1124,7 +1128,6 @@ IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
+@@ -1135,7 +1139,6 @@ IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
  void
  IOMobileFramebuffer::presenter(void)
  {
@@ -145,7 +145,7 @@ index 691975b..2f2127f 100644
  	MiniIOSurface * surfaces[SWAP_LAYERS];
  
  	for (;;) {
-@@ -1132,7 +1135,7 @@ IOMobileFramebuffer::presenter(void)
+@@ -1143,7 +1146,7 @@ IOMobileFramebuffer::presenter(void)
  		while (fSwapsWaiting == 0) {
  			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
  		}
@@ -154,7 +154,7 @@ index 691975b..2f2127f 100644
  		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
  #if XNU_PONG_ADRENO_PLATFORM
  		fActiveSwapFence = fSwapFence[fSwapFirst];
-@@ -1142,7 +1145,7 @@ IOMobileFramebuffer::presenter(void)
+@@ -1153,7 +1156,7 @@ IOMobileFramebuffer::presenter(void)
  			IOLog("ZIZHAN_DISPLAY_OWNER: FAIL take-accounting; hardware unchanged\n");
  		}
  		IOLockUnlock(fSwapLock);
@@ -163,7 +163,7 @@ index 691975b..2f2127f 100644
  		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
  			if (surfaces[layer] != NULL) {
  				MiniIOSurfaceDrop(surfaces[layer]);
-@@ -1257,7 +1260,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1269,7 +1272,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  	 * unscaled layer; other layouts use CPU composition unless explicitly disabled.
  	 * No CPU writes may race an outstanding GPU copy after a timeout. */
  	bool gpuFrame=false;
@@ -172,7 +172,7 @@ index 691975b..2f2127f 100644
  	if (fIsSecondary) {
  		const uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
  		MiniIOSurface * outerBase = (sid0 != 0) ? surfaces[0] : NULL;
-@@ -1320,6 +1323,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1339,6 +1342,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  			fSwapsShown++;
  			fLayersShown = 1u;
  			IOLockUnlock(fLock);
@@ -183,7 +183,7 @@ index 691975b..2f2127f 100644
  			return;
  		}
  	}
-@@ -1342,7 +1349,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1361,7 +1368,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  		pong_scanout_set_fence(fActiveSwapFence);       /* zizhan 0039 */
  		const int scanned=pong_scanout_frame(memory,offset,base->info.bytesPerRow,fPanelWidth,fPanelHeight);
  		gpuFrame=scanned==1 || scanned==3;
@@ -192,7 +192,7 @@ index 691975b..2f2127f 100644
  	}
  	/* A delivered GPU copy whose completion is uncertain must never race a
  	 * CPU write. Result 2 poisons the handoff; result 0 permits CPU fallback. */
-@@ -1467,9 +1474,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1486,9 +1493,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  		fStatSince = 0;
  	}
  	IOLockUnlock(fLock);
@@ -207,7 +207,7 @@ index 691975b..2f2127f 100644
  }
  
  /* zizhan 0012 (docs/plan/2026-10-31-triple-buffer-swapwait.md): after every SwapEnd N CoreAnimation asks whether N is on the panel
-@@ -1612,18 +1622,21 @@ IOMobileFramebufferUserClient::clientClose(void)
+@@ -1631,18 +1641,21 @@ IOMobileFramebufferUserClient::clientClose(void)
  {
  	if (fOwner != NULL && fOwner->fLock != NULL) {
  		IOLockLock(fOwner->fLock);
@@ -234,7 +234,7 @@ index 691975b..2f2127f 100644
  		IOLockLock(fLock);
  		fClosed = true;
  		IOLockUnlock(fLock);
-@@ -1644,18 +1657,21 @@ IOMobileFramebufferUserClient::free(void)
+@@ -1663,18 +1676,21 @@ IOMobileFramebufferUserClient::free(void)
  	 * self-rearming callbacks before cancel_wait, or they can outlive us. */
  	if (fOwner != NULL && fOwner->fLock != NULL) {
  		IOLockLock(fOwner->fLock);
@@ -261,7 +261,7 @@ index 691975b..2f2127f 100644
  		IOLockLock(fLock);
  		fClosed = true;
  		IOLockUnlock(fLock);
-@@ -1701,35 +1717,39 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
+@@ -1720,35 +1736,39 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
  		fVSyncRunning = true;
  		armVSync();
  	}
@@ -313,7 +313,7 @@ index 691975b..2f2127f 100644
  				}
  			}
  		}
-@@ -2009,6 +2029,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -2034,6 +2054,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			return kIOReturnNoMemory;
  		}
  		out[0] = MiniIOSurfaceMakeSendRight(fTask, s);
@@ -321,7 +321,7 @@ index 691975b..2f2127f 100644
  		args->scalarOutputCount = 1;
  		return out[0] != 0 ? kIOReturnSuccess : kIOReturnNoMemory;
  
-@@ -2074,35 +2095,39 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -2099,35 +2120,39 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			armVSync();
  		}
  		{
@@ -373,7 +373,7 @@ index 691975b..2f2127f 100644
  						}
  					}
  				}
-@@ -2299,9 +2324,9 @@ pong_mfb_set_outer_mode(uint32_t timing_id)
+@@ -2328,9 +2353,9 @@ pong_mfb_set_outer_mode(uint32_t timing_id)
  		if (sec != NULL && sec->fLock != NULL) {
  			IOLockLock(sec->fLock);
  			for (unsigned i = 0; i < kFBMaxHotPlugSlots; i++) {

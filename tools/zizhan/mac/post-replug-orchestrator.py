@@ -27,10 +27,14 @@ MIN_COOLDOWN_S = 2460  # 41 minutes
 MAX_BATT_TEMP_C = 36.0
 CLEAN_REBOOT_TOLERANCE_S = 180
 CLEAN_REBOOT_EARLY_SLACK_S = 30
-DEFAULT_VERSION = "phase67-v57"
-DEFAULT_O2_VERSION = "phase67-v57"
-DEFAULT_OS_TAG = "fix-phase67-audit-v89-64g"
+DEFAULT_VERSION = "phase69-v58"
+DEFAULT_O2_VERSION = "phase69-v58"
+DEFAULT_OS_TAG = "fix-phase69-audit-v90-64g"
 CLEAN_REBOOT_MARKER_REL = Path("work/.zizhan-last-android-reboot")
+RETURN_FASTBOOT_TIMEOUT_S = 140.0
+RETURN_FASTBOOT_KICK_AFTER_S = 65.0
+RETURN_FASTBOOT_MAX_KICKS = 1
+RETURN_ANDROID_WAIT_S = 110.0
 
 
 def default_src_root() -> Path:
@@ -157,6 +161,301 @@ def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
         raise
 
 
+def _parse_fastboot_serials(stdout: str) -> list[str]:
+    serials: list[str] = []
+    for line in (stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "fastboot":
+            serials.append(parts[0])
+    return serials
+
+
+def _has_recorded_usb_port(src_root: Path) -> bool:
+    for rel in (Path("logs/phone-port.txt"), Path("work/usb-port")):
+        p = src_root / rel
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def wait_fastboot_or_android_on_return(
+    *,
+    timeout_s: float = RETURN_FASTBOOT_TIMEOUT_S,
+    poll_s: float = 1.5,
+    settle_s: float = 1.5,
+    check_android_after_s: float = 20.0,
+    android_check_interval_s: float = 10.0,
+    kick_after_s: float = RETURN_FASTBOOT_KICK_AFTER_S,
+    max_kicks: int = RETURN_FASTBOOT_MAX_KICKS,
+    has_recorded_port: bool = False,
+    fastboot_devices_fn: Any = None,
+    lan_status_fn: Any = None,
+    usbkick_fn: Any = None,
+    clock_fn: Any = None,
+    sleep_fn: Any = None,
+) -> dict[str, Any]:
+    """Wait for ABL fastboot (or direct Android return) after iOS warm-reboot.
+
+    Fixes Wave 3 false `fastboot_not_seen_on_return` timeouts caused by:
+      1) overly tight 85s poll window after iOS->ABL warm-reset + macOS USB hub re-enum;
+      2) zero bounded USB hub recovery when a known recovery port is recorded;
+      3) missing read-only LAN :8090 check if the phone already landed directly in Android.
+    """
+    _clock = clock_fn or time.monotonic
+    _sleep = sleep_fn or time.sleep
+    _fb_fn = fastboot_devices_fn
+    if _fb_fn is None:
+        def _fb_fn() -> list[str]:
+            try:
+                p = subprocess.run(["fastboot", "devices"], capture_output=True, text=True, timeout=8, check=False)
+                return _parse_fastboot_serials(p.stdout) if p.returncode == 0 else []
+            except (subprocess.TimeoutExpired, OSError):
+                return []
+
+    t0 = _clock()
+    deadline = t0 + max(1.0, float(timeout_s))
+    last_android_chk = t0 - float(android_check_interval_s)
+    kicks_done = 0
+    kick_results: list[dict[str, Any]] = []
+
+    while True:
+        now = _clock()
+        elapsed = max(0.0, now - t0)
+        serials = _fb_fn()
+        if serials:
+            if settle_s > 0:
+                _sleep(min(float(settle_s), max(0.0, deadline - _clock())))
+                serials2 = _fb_fn()
+                if serials2:
+                    return {
+                        "state": "fastboot",
+                        "serial": serials2[0],
+                        "elapsed_s": round(max(0.0, _clock() - t0), 3),
+                        "kicks": kicks_done,
+                        "kick_results": kick_results,
+                    }
+            else:
+                return {
+                    "state": "fastboot",
+                    "serial": serials[0],
+                    "elapsed_s": round(elapsed, 3),
+                    "kicks": kicks_done,
+                    "kick_results": kick_results,
+                }
+
+        if lan_status_fn is not None and elapsed >= check_android_after_s and (now - last_android_chk) >= android_check_interval_s:
+            last_android_chk = now
+            try:
+                st = lan_status_fn()
+            except Exception:
+                st = None
+            if isinstance(st, dict) and st.get("os") == "android":
+                up = int(st.get("uptime_s", 9999))
+                if up < 240:
+                    return {
+                        "state": "android",
+                        "uptime_s": up,
+                        "elapsed_s": round(max(0.0, _clock() - t0), 3),
+                        "kicks": kicks_done,
+                        "kick_results": kick_results,
+                    }
+
+        if (
+            usbkick_fn is not None
+            and has_recorded_port
+            and max_kicks > 0
+            and kicks_done < max_kicks
+            and elapsed >= kick_after_s
+            and _clock() < deadline
+        ):
+            kicks_done += 1
+            try:
+                ok_kick, msg_kick = usbkick_fn()
+            except Exception as exc:
+                ok_kick, msg_kick = False, repr(exc)
+            kick_results.append({"attempt": kicks_done, "at_s": round(elapsed, 3), "ok": bool(ok_kick), "msg": str(msg_kick)[:160]})
+
+        rem = deadline - _clock()
+        if rem <= 0:
+            break
+        _sleep(min(float(poll_s), rem))
+
+    return {
+        "state": "timeout",
+        "elapsed_s": round(max(0.0, _clock() - t0), 3),
+        "kicks": kicks_done,
+        "kick_results": kick_results,
+    }
+
+
+def return_to_android_from_ios(
+    *,
+    src_root: Path,
+    stock_boot: Path,
+    host: str | None,
+    env: dict[str, str] | None = None,
+    timeout_fastboot_s: float = RETURN_FASTBOOT_TIMEOUT_S,
+    timeout_android_s: float = RETURN_ANDROID_WAIT_S,
+    max_reboot_attempts: int = 2,
+    max_kicks: int = RETURN_FASTBOOT_MAX_KICKS,
+    kick_after_s: float = RETURN_FASTBOOT_KICK_AFTER_S,
+    settle_s: float = 1.5,
+    poll_s: float = 1.5,
+    run_fn: Any = None,
+    fastboot_devices_fn: Any = None,
+    lan_status_fn: Any = None,
+    usbkick_fn: Any = None,
+    clock_fn: Any = None,
+    sleep_fn: Any = None,
+) -> dict[str, Any]:
+    """Return phone cleanly from iPadOS to stock Android via pure-RAM `fastboot boot`."""
+    _env = dict(os.environ if env is None else env)
+    _env.setdefault("ZIZHAN_SRC", str(src_root))
+    _clock = clock_fn or time.monotonic
+    _sleep = sleep_fn or time.sleep
+
+    if run_fn is None:
+        def _run_default(cmd: list[str], timeout: float = 30.0):
+            return subprocess.run(cmd, env=_env, capture_output=True, text=True, timeout=timeout, check=False)
+        _run = _run_default
+    else:
+        _run = run_fn
+
+    if fastboot_devices_fn is None:
+        def _fb_default() -> list[str]:
+            try:
+                p = _run(["fastboot", "devices"], timeout=8.0)
+                return _parse_fastboot_serials(getattr(p, "stdout", "")) if getattr(p, "returncode", 1) == 0 else []
+            except Exception:
+                return []
+        _fb_fn = _fb_default
+    else:
+        _fb_fn = fastboot_devices_fn
+
+    if lan_status_fn is None:
+        def _lan_default() -> dict[str, Any] | None:
+            try:
+                p = _run([sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "status"], timeout=10.0)
+                if getattr(p, "returncode", 1) != 0:
+                    return None
+                obj = json.loads(getattr(p, "stdout", "") or "{}")
+                st = obj.get("status")
+                return st if isinstance(st, dict) else None
+            except Exception:
+                return None
+        _lan_fn = _lan_default
+    else:
+        _lan_fn = lan_status_fn
+
+    if usbkick_fn is None:
+        def _kick_default() -> tuple[bool, str]:
+            try:
+                p = _run(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "kick"], timeout=15.0)
+                return getattr(p, "returncode", 1) == 0, (getattr(p, "stdout", "") + getattr(p, "stderr", "")).strip()
+            except Exception as exc:
+                return False, repr(exc)
+        _kick_fn = _kick_default
+    else:
+        _kick_fn = usbkick_fn
+
+    out: dict[str, Any] = {
+        "return_reboot_attempts": 0,
+        "return_reboot_rc": None,
+        "return_android_ok": False,
+    }
+    zctl_bin = str(REPO_ROOT / "tools/zizhan/mac/zctl.py")
+
+    if host:
+        try:
+            _run([sys.executable, zctl_bin, "--host", host, "fold", "auto"], timeout=10.0)
+        except Exception:
+            pass
+
+        reboot_outputs: list[str] = []
+        for attempt in range(1, max(1, int(max_reboot_attempts)) + 1):
+            out["return_reboot_attempts"] = attempt
+            try:
+                rp = _run([sys.executable, zctl_bin, "--host", host, "reboot", "fastboot"], timeout=20.0)
+                rc = int(getattr(rp, "returncode", 1))
+                txt = (getattr(rp, "stdout", "") + getattr(rp, "stderr", "")).strip()
+                out["return_reboot_rc"] = rc
+                if txt:
+                    reboot_outputs.append(txt[:240])
+                if rc == 0 or "rebooting" in txt.lower() or "reboot_busy" in txt.lower() or "409" in txt:
+                    break
+            except Exception as exc:
+                out["return_reboot_error"] = str(exc)
+                reboot_outputs.append(str(exc)[:240])
+            # Before retrying, check whether device already dropped into fastboot (e.g. HTTP closed mid-reset)
+            if _fb_fn():
+                break
+            if attempt < max_reboot_attempts:
+                _sleep(2.0)
+        if reboot_outputs:
+            out["return_reboot_out"] = " | ".join(reboot_outputs)
+
+    wait_res = wait_fastboot_or_android_on_return(
+        timeout_s=timeout_fastboot_s,
+        poll_s=poll_s,
+        settle_s=settle_s,
+        kick_after_s=kick_after_s,
+        max_kicks=max_kicks,
+        has_recorded_port=_has_recorded_usb_port(src_root),
+        fastboot_devices_fn=_fb_fn,
+        lan_status_fn=_lan_fn,
+        usbkick_fn=_kick_fn,
+        clock_fn=_clock,
+        sleep_fn=_sleep,
+    )
+    out["return_wait"] = wait_res
+
+    if wait_res["state"] == "android":
+        out["return_android_ok"] = True
+        out["return_via"] = "direct_android"
+        out["return_android_s"] = wait_res["elapsed_s"]
+        return out
+
+    if wait_res["state"] != "fastboot":
+        out["return_android_ok"] = False
+        out["return_error"] = "fastboot_not_seen_on_return"
+        return out
+
+    try:
+        serial = wait_res.get("serial")
+        fb_cmd = ["fastboot"] + (["-s", str(serial)] if serial else []) + ["boot", str(stock_boot)]
+        rb = _run(fb_cmd, timeout=45.0)
+        rb_rc = int(getattr(rb, "returncode", 1))
+        out["return_fastboot_boot"] = (getattr(rb, "stdout", "") + getattr(rb, "stderr", "")).strip()
+        out["return_fastboot_rc"] = rb_rc
+        if rb_rc != 0:
+            out["return_android_ok"] = False
+            out["return_error"] = f"fastboot_boot_failed_rc={rb_rc}"
+            return out
+    except Exception as exc:
+        out["return_android_ok"] = False
+        out["return_error"] = repr(exc)
+        return out
+
+    t_and = _clock()
+    and_deadline = t_and + max(1.0, float(timeout_android_s))
+    while _clock() < and_deadline:
+        st = _lan_fn()
+        if isinstance(st, dict) and st.get("os") == "android":
+            out["return_android_ok"] = True
+            out["return_via"] = "fastboot_stock_boot"
+            out["return_android_s"] = round(max(0.0, _clock() - t_and), 3)
+            return out
+        _sleep(min(2.0, max(0.0, and_deadline - _clock())))
+
+    out["return_android_ok"] = False
+    out["return_android_s"] = round(max(0.0, _clock() - t_and), 3)
+    out["return_error"] = "android_not_seen_after_fastboot_boot"
+    return out
+
+
 def should_abort_sequence(wave_rc: int, summary_obj: dict[str, Any] | None = None) -> tuple[bool, str]:
     """Enforce zero-retry stop rule whenever fastboot enumeration or business verdict fails."""
     if summary_obj:
@@ -248,7 +547,7 @@ def build_wave_plan(
     waves = [
         {
             "id": "wave1-o2",
-            "goal": "Carbon R7 DU-812 O-2 dispext0 primary-hijack/viewport/sysctl fix without killing backboardd",
+            "goal": "Carbon R8 DU-812 O-2 dispext0 EOTF=0@60Hz + fence wait native presentation without killing backboardd",
             "requires_cooldown_s": MIN_COOLDOWN_S,
             "image": str(o2_img),
             "script": str(wdir / "run-wave-phase53-v42-o2.py"),

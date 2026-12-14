@@ -9,10 +9,12 @@ import ast
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import plistlib
 import subprocess
 import sys
+import tempfile
 
 REPO = Path(__file__).resolve().parents[3]
 CACHE = "/System/Library/xpc/launchd.plist"
@@ -86,7 +88,13 @@ def compare_policy(excluded, jobs, planned, overlay_jobs, labels):
     checks = []
     for label in sorted(set(excluded) | set(labels)):
         cached = jobs.get(label)
-        overlay = overlay_jobs.get(label)
+        overlay_entry = overlay_jobs.get(label)
+        if isinstance(overlay_entry, dict) and "job" in overlay_entry and "path" in overlay_entry:
+            overlay = overlay_entry["job"]
+            overlay_has_variants = "variants" in overlay_entry
+        else:
+            overlay = overlay_entry
+            overlay_has_variants = False
         plan = planned.get(label)
         source_excluded = label in excluded
         image_present, overlay_present = cached is not None, overlay is not None
@@ -94,6 +102,8 @@ def compare_policy(excluded, jobs, planned, overlay_jobs, labels):
         issues = []
         if cached and "variants" in cached:
             issues.append("selected service has multiple descriptors; resolve native gates separately")
+        if overlay_has_variants:
+            issues.append("selected overlay service has multiple descriptors; resolve native gates separately")
         if source_excluded and (image_present or overlay_present or
                                 (plan is not None and plan.get("action") != "excluded")):
             issues.append("rebuild excludes service retained in candidate inputs")
@@ -116,13 +126,17 @@ def compare_policy(excluded, jobs, planned, overlay_jobs, labels):
 
 def load_job_report(path):
     rows = json.loads(path.read_text()).get("jobs", [])
-    grouped = {}
+    by_label = {}
     for row in rows:
-        label = row["label"]
-        if label in grouped:
-            grouped[label] = dict(action="multiple-variants")
+        by_label.setdefault(row["label"], []).append(row)
+    grouped = {}
+    for label, entries in by_label.items():
+        if len(entries) == 1:
+            grouped[label] = entries[0]
+        elif all(entry.get("action") == "excluded" for entry in entries):
+            grouped[label] = dict(entries[0], action="excluded", variant_count=len(entries))
         else:
-            grouped[label] = row
+            grouped[label] = dict(action="multiple-variants", variant_count=len(entries))
     return grouped
 
 
@@ -171,7 +185,7 @@ def audit(prepared, layout_path, verify_image=False, service_policy_path=None):
         overlay = cache_jobs((prepared / "overlay" / CACHE.lstrip("/")).read_bytes())
         job_report = json.loads((prepared / "jobs-report.json").read_text())
         checks = compare_policy(excluded, jobs, load_job_report(prepared / "jobs-report.json"),
-                                {label: row["job"] for label, row in overlay.items()}, DEFAULT_LABELS)
+                                overlay, DEFAULT_LABELS)
         for label in sorted(set(DEFAULT_LABELS) | set(excluded)):
             for context, entry, reader in (
                     ("image", jobs.get(label), read),
@@ -230,7 +244,21 @@ def main():
         if output == REPO or REPO in output.parents:
             raise ValueError("Machine-specific reports must stay outside the public repository")
         result = audit(args.prepared.resolve(), args.layout.resolve(), args.verify_image, args.service_policy)
-        output.write_text(json.dumps(result, indent=2) + "\n")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        payload = (json.dumps(result, indent=2) + "\n").encode("utf-8")
+        fd, tmp = tempfile.mkstemp(prefix=output.name + ".", suffix=".tmp", dir=str(output.parent))
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, output)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         failures = [row for row in result["checks"] if row["result"] != "PASS"]
         print(json.dumps(dict(status=result["status"], checks=len(result["checks"]),
                               failures=len(failures), image_jobs=result["image_jobs"])))

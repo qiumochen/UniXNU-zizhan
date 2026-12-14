@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -45,6 +46,51 @@ REPO = MAC_DIR.parents[2]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO.parent)))
 SCHEMA = "zizhan-pre-attended-smoke-v1"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _sanitize_label(label: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(label or "")).strip(".-")
+    return cleaned or "pre-attended-smoke"
+
+
+def _write_bytes_atomic(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=dest.name + ".", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_text_atomic(dest: Path, text: str) -> None:
+    _write_bytes_atomic(dest, text.encode("utf-8"))
+
+
+def _extract_current_boot_console(klog_bytes: bytes) -> str:
+    """Slice XNULOG v1 CONSOLE zone to the latest cold-boot boundary (matching klog-doctor)."""
+    raw_text = klog_bytes.decode("latin-1", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    split = DOCTOR.split_xnulog_zones(raw_text)
+    console_all = split["console"]
+    all_lines = console_all.splitlines()
+    boot_starts = [i for i, ln in enumerate(all_lines) if ln.lstrip().startswith("Darwin Kernel Version")]
+    if boot_starts:
+        start_idx = boot_starts[-1]
+        prev_boot = boot_starts[-2] if len(boot_starts) >= 2 else -1
+        lookback = max(prev_boot + 1, start_idx - 32)
+        for pre_i in range(lookback, start_idx):
+            if "pong ram:" in all_lines[pre_i].lower() or "darwinboot" in all_lines[pre_i].lower():
+                start_idx = pre_i
+                break
+        return "\n".join(all_lines[start_idx:]) + ("\n" if all_lines[start_idx:] else "")
+    return console_all
 
 
 def _load_sibling_module(module_name: str, filename: str) -> Any:
@@ -120,17 +166,31 @@ def resolve_app_smoke_targets(
             pf = IPA_COMPAT.preflight_ipa(ipa_path, dsc_dir=dsc_dir)
             bid = str(pf.get("bundle_id") or "").strip()
             exec_name = str(pf.get("executable") or "").strip()
-            enc = bool(pf.get("encrypted", False))
+            cryptid = int(pf.get("cryptid", 0) or 0)
+            enc_bins = pf.get("encrypted_binaries") or []
+            enc = bool(pf.get("encrypted", False)) or cryptid != 0 or bool(enc_bins)
+            static_status = str(pf.get("static_status") or "").strip().upper()
+            verdict_raw = str(pf.get("verdict") or pf.get("verdict_code") or "").strip()
+            if not verdict_raw:
+                if enc:
+                    verdict_raw = "UNSUPPORTED_ENCRYPTED"
+                elif static_status == "REJECTED":
+                    verdict_raw = "REJECTED"
+                else:
+                    verdict_raw = "READY"
+            reason = str(pf.get("reason") or pf.get("reject_reason") or "").strip()
+            ready_ok = (not enc) and (static_status != "REJECTED") and (verdict_raw.upper() not in ("REJECTED", "UNSUPPORTED_ENCRYPTED"))
             rec = {
                 "file": ipa_path.name,
                 "bundle_id": bid,
                 "executable": exec_name,
                 "encrypted": enc,
-                "verdict": str(pf.get("verdict") or ("UNSUPPORTED_ENCRYPTED" if enc else "READY")),
-                "reason": str(pf.get("reason") or ""),
+                "static_status": static_status or ("READY_FOR_DEVICE" if ready_ok else "REJECTED"),
+                "verdict": verdict_raw,
+                "reason": reason,
             }
             ipa_preflight.append(rec)
-            if (not enc) and bid and bid not in seen and (preset or explicit_list.strip()):
+            if ready_ok and bid and bid not in seen and (preset or explicit_list.strip()):
                 seen.add(bid)
                 slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", ipa_path.stem).strip("-").lower() or "ipa"
                 targets.append(
@@ -196,13 +256,30 @@ def evaluate_daily02_klog(klog_text: str) -> dict[str, Any]:
 
 def evaluate_vrr_klog(klog_text: str) -> dict[str, Any]:
     """Verify PERF-02B opt-in pong_vrr=1 60<->120 Hz panel switching telemetry."""
-    enabled = bool(re.search(r"PONG VRR:\s+opt-in enabled", klog_text))
+    enabled = bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", klog_text))
     switches = len(re.findall(r"PONG VRR:[^\r\n]*(?:->\s*(?:60|120)\s*Hz|switch)", klog_text))
-    m_stats = re.search(r"PONG VRR:[^\r\n]*switches=(\d+)", klog_text)
-    if m_stats:
+    for m_stats in re.finditer(r"PONG VRR:[^\r\n]*switches=(\d+)", klog_text):
         switches = max(switches, int(m_stats.group(1)))
     vrr_errs = len(re.findall(r"PONG VRR:[^\r\n]*(?:fail|error|timeout|abort)", klog_text, re.I))
-    zc_timeouts = sum(int(x) for x in re.findall(r"PONG ZC:[^\r\n]*timeouts=(\d+)", klog_text))
+    max_skips = 0
+    for m_tr in re.finditer(
+        r"PONG VRR:\s+target=(\d+)\s+res=(\d+)\s+cur=(\d+)\s+to60=(\d+)\s+to120=(\d+)\s+skips=(\d+)\s+q=(\d+)",
+        klog_text,
+    ):
+        res_v = int(m_tr.group(2))
+        to60_v = int(m_tr.group(4))
+        to120_v = int(m_tr.group(5))
+        skips_v = int(m_tr.group(6))
+        q_v = int(m_tr.group(7))
+        switches = max(switches, to60_v + to120_v)
+        max_skips = max(max_skips, skips_v)
+        if res_v != 0 or q_v != 0:
+            vrr_errs += 1
+    if max_skips > 0:
+        vrr_errs += max_skips
+    zc_timeouts = 0
+    for m_zc in re.finditer(r"PONG ZC(?:\s+\S+)?:([^\r\n]*)", klog_text):
+        zc_timeouts += sum(int(x) for x in re.findall(r"\btimeouts[= ](\d+)", m_zc.group(1)))
     ok = enabled and (vrr_errs == 0) and (zc_timeouts == 0)
     return {
         "ok": ok,
@@ -227,6 +304,7 @@ class SmokeHttpClient:
         self.base = f"http://{host}:{port}"
         self.token = token
         self.timeout = timeout
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def set_host(self, host: str) -> None:
         self.host = host
@@ -244,11 +322,11 @@ class SmokeHttpClient:
             clean = {k: str(v) for k, v in params.items() if v is not None}
             if clean:
                 url += "?" + urllib.parse.urlencode(clean)
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = {"Connection": "close"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+        with self._opener.open(req, timeout=timeout or self.timeout) as resp:
             raw = resp.read()
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, hdrs, raw
@@ -486,6 +564,7 @@ def validate_png_screenshot(raw: bytes) -> dict[str, Any]:
     size = len(raw)
     digest = hashlib.sha256(raw).hexdigest() if raw else ""
     info = analyze_png_region(raw) if (valid_magic and size >= 33) else {
+        "ok": False,
         "width": 0,
         "height": 0,
         "nonblack": False,
@@ -494,7 +573,7 @@ def validate_png_screenshot(raw: bytes) -> dict[str, Any]:
         "sharpness": 0.0,
         "dark_band_rows": 0,
     }
-    ok = valid_magic and size >= 64
+    ok = valid_magic and size >= 64 and bool(info.get("ok"))
     return {
         "ok": ok,
         "bytes": size,
@@ -742,8 +821,21 @@ def evaluate_klog_gate(
         allow_jetsam_proc=allow_jetsam_proc,
         allow_daemon_crash=allow_daemon_crash,
     )
-    klog_text = klog_bytes.decode("utf-8", errors="replace")
+    klog_text = _extract_current_boot_console(klog_bytes)
     raw_crashes = TRIAGE.parse_log_crashes(klog_text, source_name=label)
+    if allow_jetsam_proc or allow_daemon_crash:
+        jetsam_re = re.compile(allow_jetsam_proc, re.I) if allow_jetsam_proc else None
+        daemon_re = re.compile(allow_daemon_crash, re.I) if allow_daemon_crash else None
+        filtered_crashes = []
+        for rec in raw_crashes:
+            sk = rec.get("source_kind")
+            proc_name = str(rec.get("process") or "")
+            if jetsam_re is not None and sk == "klog_jetsam" and jetsam_re.search(proc_name):
+                continue
+            if daemon_re is not None and sk == "launchd_daemon_crash" and daemon_re.search(proc_name):
+                continue
+            filtered_crashes.append(rec)
+        raw_crashes = filtered_crashes
     sym = TRIAGE.AdaptiveSymbolizer(
         dsc_dir=dsc_dir,
         dsc_file=dsc_file,
@@ -791,7 +883,7 @@ def _poll_until(
             res = fn()
             if res is not None:
                 return res
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             last_exc = exc
         if time.monotonic() >= deadline:
             if last_exc is not None:
@@ -885,6 +977,7 @@ def run_live_smoke(
         if not ok:
             blockers.append(f"{name}: {detail}")
 
+    safe_label = _sanitize_label(label)
     # 1. Boot readiness + silence invariant + baseline snapshot
     st0: dict[str, Any] | None = None
     last_boot_exc: Exception | None = None
@@ -927,7 +1020,7 @@ def run_live_smoke(
                 try:
                     cache_file = DEFAULT_SRC / "work/.zizhan-dbg-host"
                     if cache_file.parent.is_dir():
-                        cache_file.write_text(found + "\n", encoding="utf-8")
+                        _write_text_atomic(cache_file, found + "\n")
                 except OSError:
                     pass
                 try:
@@ -950,11 +1043,30 @@ def run_live_smoke(
         pass
 
     user_present = int(st0.get("user_present", 0) or 0)
-    if user_present != 0 and not allow_attended:
+    non_silent_tokens: list[str] = []
+    if not allow_attended and hasattr(client, "sysctl_get"):
+        bootargs_val = ""
+        for oid in ("kern.zizhan_bootargs", "kern.bootargs"):
+            try:
+                sc_obj = client.sysctl_get(oid)
+                if isinstance(sc_obj, dict) and isinstance(sc_obj.get("value"), str) and sc_obj["value"].strip():
+                    bootargs_val = sc_obj["value"]
+                    break
+            except Exception:
+                continue
+        if bootargs_val:
+            ba_toks = bootargs_val.split()
+            for tok in ba_toks:
+                if tok in ("zizhan_audio_attended=1", "zizhan_pulse_dry=0", "zizhan_haptics_dry=0"):
+                    if tok not in non_silent_tokens:
+                        non_silent_tokens.append(tok)
+    silence_ok = allow_attended or (user_present == 0 and not non_silent_tokens)
+    if not silence_ok:
+        extra_msg = f" bootargs={','.join(non_silent_tokens)}" if non_silent_tokens else ""
         rec_step(
             "silence_invariant",
             False,
-            f"检测到 user_present={user_present}，无人准入轮必须保持静音（或显式传 --allow-attended）",
+            f"检测到非静音配置 user_present={user_present}{extra_msg}，无人准入轮必须保持静音（或显式传 --allow-attended）",
         )
     else:
         rec_step("silence_invariant", True, f"user_present={user_present}")
@@ -974,14 +1086,14 @@ def run_live_smoke(
         _, raw_shot0 = client.screenshot("inner", scale=2)
         sh0 = validate_png_screenshot(raw_shot0)
         if out_dir is not None:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / f"{label}-baseline.png").write_bytes(raw_shot0)
+            _write_bytes_atomic(out_dir / f"{safe_label}-baseline.png", raw_shot0)
         rec_step(
             "baseline_screenshot",
-            sh0["ok"],
-            f"{sh0['bytes']} B png={sh0['valid_png_magic']}",
+            sh0["ok"] and sh0["nonblack"],
+            f"{sh0['bytes']} B png={sh0['valid_png_magic']} nonblack={sh0['nonblack']} luma={sh0['mean_luma']}",
             bytes=sh0["bytes"],
             valid_png_magic=sh0["valid_png_magic"],
+            nonblack=sh0["nonblack"],
             sha256=sh0["sha256"],
         )
     except Exception as exc:
@@ -1123,8 +1235,7 @@ def run_live_smoke(
                 _, rshot = client.screenshot("inner", scale=2)
                 rsh = validate_png_screenshot(rshot)
             if out_dir is not None:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / f"{label}-race-wake-{rcyc}.png").write_bytes(rshot)
+                _write_bytes_atomic(out_dir / f"{safe_label}-race-wake-{rcyc}.png", rshot)
             ok = off_ok and pwr_after == 1 and zc_after > zc_before and sb_after == sb_execs_start and rsh["ok"] and rsh["nonblack"]
             rec_step(
                 rname,
@@ -1194,8 +1305,7 @@ def run_live_smoke(
             if out_dir is not None:
                 try:
                     _, ouraw = client.screenshot("inner", scale=2)
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    (out_dir / f"{label}-open-url.png").write_bytes(ouraw)
+                    _write_bytes_atomic(out_dir / f"{safe_label}-open-url.png", ouraw)
                 except Exception:
                     pass
         except Exception as exc:
@@ -1211,7 +1321,9 @@ def run_live_smoke(
 
     # 3b. Optional Safari F-03a/F-03b 1080p H.264+AAC + danmaku + Wi-Fi 4MiB bench soak (silent dry=1 safe)
     safari_vid_server: LocalVideoTestServer | None = None
-    if safari_video_soak_s > 0:
+    if safari_video_soak_s > 0 and not silence_ok:
+        rec_step("safari_video_soak", False, "blocked by silence_invariant: 拒绝在非静音配置下触发 Safari 有声视频压测")
+    elif safari_video_soak_s > 0:
         try:
             client.keepalive(max(420, int(safari_video_soak_s) + 240))
             client.open_url("unlock")
@@ -1256,8 +1368,7 @@ def run_live_smoke(
             # Raw inner framebuffer is rotated 90 deg; upper-center video sits around x=0.14..0.46, y=0.05..0.90
             vroi = analyze_png_region(vraw0, roi=(0.14, 0.08, 0.48, 0.88))
             if out_dir is not None:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / f"{label}-safari-video.png").write_bytes(vraw0)
+                _write_bytes_atomic(out_dir / f"{safe_label}-safari-video.png", vraw0)
 
             soak_end = time.monotonic() + max(0.0, safari_video_soak_s - (5.0 if settle_s > 0 else 0.0))
             scrolls = 0
@@ -1279,8 +1390,7 @@ def run_live_smoke(
                     if not ssh["ok"] or not ssh["nonblack"]:
                         black_frames += 1
                     if out_dir is not None:
-                        out_dir.mkdir(parents=True, exist_ok=True)
-                        (out_dir / f"{label}-safari-{shot_checks}.png").write_bytes(sraw)
+                        _write_bytes_atomic(out_dir / f"{safe_label}-safari-{shot_checks}.png", sraw)
 
             # Task-switcher swipe-up check (reproduces Bilibili swipe-up glitch check)
             switcher_dark_bands = 0
@@ -1291,8 +1401,7 @@ def run_live_smoke(
                 swsh = validate_png_screenshot(swraw)
                 switcher_dark_bands = int(swsh.get("dark_band_rows", 0))
                 if out_dir is not None:
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    (out_dir / f"{label}-safari-switcher.png").write_bytes(swraw)
+                    _write_bytes_atomic(out_dir / f"{safe_label}-safari-switcher.png", swraw)
                 # Tap back to Safari
                 client.send_input(op="tap", panel="inner", x=1080, y=950, ms=60)
                 time.sleep(0.8)
@@ -1347,7 +1456,9 @@ def run_live_smoke(
                 safari_vid_server.stop()
 
     # 3c. Optional F-06 CompatSuite earpiece <-> speaker rapid mid-session hot-switch + cold-start soak (silent dry=1 safe)
-    if compat_audio_soak:
+    if compat_audio_soak and not silence_ok:
+        rec_step("compat_audio_soak", False, "blocked by silence_invariant: 拒绝在非静音配置下触发听筒/双扬压测")
+    elif compat_audio_soak:
         try:
             client.keepalive(420)
             client.open_url("unlock")
@@ -1365,8 +1476,7 @@ def run_live_smoke(
             _, ashot = client.screenshot("inner", scale=2)
             ash = validate_png_screenshot(ashot)
             if out_dir is not None:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / f"{label}-compat-audio.png").write_bytes(ashot)
+                _write_bytes_atomic(out_dir / f"{safe_label}-compat-audio.png", ashot)
             rec_step(
                 "compat_audio_soak",
                 ash["ok"] and ash["nonblack"],
@@ -1389,8 +1499,7 @@ def run_live_smoke(
             _, cshot = client.screenshot("inner", scale=2)
             csh = validate_png_screenshot(cshot)
             if out_dir is not None:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / f"{label}-compat-camera.png").write_bytes(cshot)
+                _write_bytes_atomic(out_dir / f"{safe_label}-compat-camera.png", cshot)
             if settle_s > 0:
                 # Per-lens preview capture on live fridge scene for closed-loop visual evaluation
                 cam_roi = (0.24, 0.04, 0.62, 0.51)
@@ -1401,7 +1510,7 @@ def run_live_smoke(
                     lroi = analyze_png_region(lraw, roi=cam_roi)
                     cam_lens_metrics[lname] = lroi
                     if out_dir is not None:
-                        (out_dir / f"{label}-cam-{lname}.png").write_bytes(lraw)
+                        _write_bytes_atomic(out_dir / f"{safe_label}-cam-{lname}.png", lraw)
                 client.open_url("zizhancompat://camera/stop")
                 time.sleep(1.0)
             lens_summary = " ".join(
@@ -1428,8 +1537,7 @@ def run_live_smoke(
             _, oshot = client.screenshot("outer", scale=2)
             osh = validate_png_screenshot(oshot)
             if out_dir is not None:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / f"{label}-outer-folded.png").write_bytes(oshot)
+                _write_bytes_atomic(out_dir / f"{safe_label}-outer-folded.png", oshot)
             # Tap outer screen & test outer power blank/wake
             client.send_input(op="tap", panel="outer", x=540, y=1260, ms=60)
             time.sleep(min(settle_s, 0.8) if settle_s > 0 else 0.02)
@@ -1440,8 +1548,7 @@ def run_live_smoke(
             _, oshot2 = client.screenshot("outer", scale=2)
             osh2 = validate_png_screenshot(oshot2)
             if out_dir is not None:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / f"{label}-outer-post-wake.png").write_bytes(oshot2)
+                _write_bytes_atomic(out_dir / f"{safe_label}-outer-post-wake.png", oshot2)
             client.fold("open")
             time.sleep(max(settle_s, 2.0) if settle_s > 0 else 0.05)
             client.fold("auto")
@@ -1527,8 +1634,7 @@ def run_live_smoke(
                     ash = validate_png_screenshot(araw)
                     aroi = analyze_png_region(araw, roi=(0.05, 0.08, 0.95, 0.92))
                     if out_dir is not None:
-                        out_dir.mkdir(parents=True, exist_ok=True)
-                        (out_dir / f"{label}-app-{slug}.png").write_bytes(araw)
+                        _write_bytes_atomic(out_dir / f"{safe_label}-app-{slug}.png", araw)
                     entry["nonblack"] = bool(ash["ok"] and ash["nonblack"])
                     entry["mean_luma"] = float(aroi["mean_luma"])
                     entry["mean_chroma"] = float(aroi["mean_chroma"])
@@ -1578,8 +1684,7 @@ def run_live_smoke(
                 _, sc_raw = client.screenshot("inner", scale=2)
                 sc_sh = validate_png_screenshot(sc_raw)
                 if out_dir is not None and sc in (1, safari_cold_stress):
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    (out_dir / f"{label}-safari-cold-{sc}.png").write_bytes(sc_raw)
+                    _write_bytes_atomic(out_dir / f"{safe_label}-safari-cold-{sc}.png", sc_raw)
                 if sc_sh["ok"] and sc_sh["nonblack"]:
                     saf_ok_cnt += 1
             client.send_input(op="key", name="home", ms=80)
@@ -1625,14 +1730,14 @@ def run_live_smoke(
         _, raw_shot1 = client.screenshot("inner", scale=2)
         sh1 = validate_png_screenshot(raw_shot1)
         if out_dir is not None:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / f"{label}-post-wake.png").write_bytes(raw_shot1)
+            _write_bytes_atomic(out_dir / f"{safe_label}-post-wake.png", raw_shot1)
         rec_step(
             "post_wake_screenshot",
-            sh1["ok"],
-            f"{sh1['bytes']} B png={sh1['valid_png_magic']}",
+            sh1["ok"] and sh1["nonblack"],
+            f"{sh1['bytes']} B png={sh1['valid_png_magic']} nonblack={sh1['nonblack']} luma={sh1['mean_luma']}",
             bytes=sh1["bytes"],
             valid_png_magic=sh1["valid_png_magic"],
+            nonblack=sh1["nonblack"],
             sha256=sh1["sha256"],
         )
     except Exception as exc:
@@ -1643,8 +1748,7 @@ def run_live_smoke(
     try:
         klog_bytes = client.drain_klog(zone=0)
         if out_dir is not None and klog_bytes:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / f"{label}.klog.txt").write_bytes(klog_bytes)
+            _write_bytes_atomic(out_dir / f"{safe_label}.klog.txt", klog_bytes)
         rec_step("klog_harvest", len(klog_bytes) > 0, f"拉取 {len(klog_bytes)} B 实时日志")
     except Exception as exc:
         rec_step("klog_harvest", False, f"拉取实时 klog 失败：{exc}")
@@ -2010,7 +2114,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"klog file not found: {kp}")
         label = args.label or kp.stem
         kraw = kp.read_bytes()
-        ktxt = kraw.decode("utf-8", errors="replace")
+        ktxt = _extract_current_boot_console(kraw)
         gate_res = evaluate_klog_gate(
             kraw,
             label=label,
@@ -2103,13 +2207,9 @@ def main(argv: list[str] | None = None) -> int:
     clean_md = DOCTOR.scrub_text(render_gate_markdown(doc), extra_secrets=extra_secrets)
 
     if args.json_out:
-        pj = Path(args.json_out)
-        pj.parent.mkdir(parents=True, exist_ok=True)
-        pj.write_text(clean_json, encoding="utf-8")
+        _write_text_atomic(Path(args.json_out), clean_json)
     if args.md_out:
-        pm = Path(args.md_out)
-        pm.parent.mkdir(parents=True, exist_ok=True)
-        pm.write_text(clean_md, encoding="utf-8")
+        _write_text_atomic(Path(args.md_out), clean_md)
     if not args.quiet:
         sys.stdout.write(clean_md)
     return 0 if doc["verdict"] == "GO" else 1

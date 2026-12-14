@@ -666,6 +666,8 @@ ZIZHAN_VPU_INLINE ZizhanVpuDecodeSlice zizhan_vpu_decode_push_slice(ZizhanVpuDec
     }
     const uint32_t aligned = zizhan_vpu_align_u32(raw_bytes, 4096u);
     if (aligned < raw_bytes ||
+        aligned > 0x40000000u ||
+        aligned > ZIZHAN_VPU_IOVA_LIMIT - ZIZHAN_VPU_DEC_GUARD_BYTES ||
         *cur_iova > ZIZHAN_VPU_IOVA_LIMIT - aligned ||
         *cur_iova + aligned > ZIZHAN_VPU_IOVA_LIMIT - ZIZHAN_VPU_DEC_GUARD_BYTES ||
         *cur_off > 0x40000000u - aligned ||
@@ -907,7 +909,8 @@ ZIZHAN_VPU_INLINE uint32_t zizhan_vpu_hfi_build_single_pkt(uint8_t *buf, uint32_
                                                            const uint8_t *payload,
                                                            uint32_t payload_bytes) {
     if (!buf || !io_header_id || !io_packet_id || (payload_bytes & 3u) != 0u ||
-        (payload_bytes > 0u && !payload)) {
+        (payload_bytes > 0u && !payload) ||
+        payload_bytes > ZIZHAN_IRIS_CORE_PKT_SIZE - 64u) {
         return 0u;
     }
     const uint32_t pkt_sz = 32u + payload_bytes;
@@ -2106,13 +2109,16 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_wait_ack(const ZizhanVpuDecodeRequest *req,
                                               const int *acked_flag,
                                               uint32_t expected_pkt_type,
                                               uint32_t poll_limit) {
-    for (uint32_t poll = 0u; poll < poll_limit; ++poll) {
+    for (uint32_t poll = 0u; ; ++poll) {
         const int pr = zizhan_vpu_dec_poll_step(req, uc_va, st);
         if (pr != ZIZHAN_VPU_DEC_OK) {
             return pr;
         }
         if (*acked_flag != 0) {
             return ZIZHAN_VPU_DEC_OK;
+        }
+        if (poll >= poll_limit) {
+            break;
         }
         req->poll_pause_us(req->pause_context, 5000u);
     }
@@ -2128,13 +2134,16 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_dec_wait_count(const ZizhanVpuDecodeRequest *re
                                                 int target_count,
                                                 uint32_t expected_pkt_type,
                                                 uint32_t poll_limit) {
-    for (uint32_t poll = 0u; poll < poll_limit; ++poll) {
+    for (uint32_t poll = 0u; ; ++poll) {
         const int pr = zizhan_vpu_dec_poll_step(req, uc_va, st);
         if (pr != ZIZHAN_VPU_DEC_OK) {
             return pr;
         }
         if (*count_ptr >= target_count) {
             return ZIZHAN_VPU_DEC_OK;
+        }
+        if (poll >= poll_limit) {
+            break;
         }
         req->poll_pause_us(req->pause_context, 5000u);
     }
@@ -2456,12 +2465,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_session_run_codec(const ZizhanVpuDecodeR
      * If firmware accepts initial 128x128 parameters without emitting IPSC, proceed cleanly
      * into STREAMON_OUTPUT without releasing Bank 0 or sending an unrequested RESUME. */
     st->stage = ZIZHAN_VPU_DEC_STAGE_WAIT_IPSC;
-    for (uint32_t poll = 0u; poll < req->ipsc_poll_limit; ++poll) {
+    for (uint32_t poll = 0u; ; ++poll) {
         rc = zizhan_vpu_dec_poll_step(req, uc_va, st);
         if (rc != ZIZHAN_VPU_DEC_OK) {
             goto session_teardown;
         }
-        if (st->ipsc_received) {
+        if (st->ipsc_received || poll >= req->ipsc_poll_limit) {
             break;
         }
         req->poll_pause_us(req->pause_context, 5000u);
@@ -2739,12 +2748,12 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_decode_session_run_codec(const ZizhanVpuDecodeR
      * drained"): with fw_min=18 (16-frame H.264 DPB reorder window + 2), firmware holds a single
      * IDR frame in its reorder queue until HFI_CMD_DRAIN(PORT_BITSTREAM) flushes it to PORT_RAW. */
     st->stage = ZIZHAN_VPU_DEC_STAGE_WAIT_FRAME;
-    for (uint32_t poll = 0u; poll < req->frame_poll_limit; ++poll) {
+    for (uint32_t poll = 0u; ; ++poll) {
         rc = zizhan_vpu_dec_poll_step(req, uc_va, st);
         if (rc != ZIZHAN_VPU_DEC_OK) {
             goto session_teardown;
         }
-        if (st->output_done) {
+        if (st->output_done || poll >= req->frame_poll_limit) {
             break;
         }
         if (!st->drain_sent && poll >= 1u) {
@@ -2818,9 +2827,9 @@ session_teardown:
                         ZIZHAN_HFI_HOST_FLAGS_NON_DISCARDABLE,
                     ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_RAW, NULL, 0u) == ZIZHAN_VPU_DEC_OK) {
                 req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
-                for (uint32_t p = 0u; p < req->close_poll_limit && !st->stop_raw_acked && !st->sys_error; ++p) {
+                for (uint32_t p = 0u; !st->stop_raw_acked && !st->sys_error; ++p) {
                     (void)zizhan_vpu_dec_poll_step(req, uc_va, st);
-                    if (st->stop_raw_acked || st->sys_error) {
+                    if (st->stop_raw_acked || st->sys_error || p >= req->close_poll_limit) {
                         break;
                     }
                     req->poll_pause_us(req->pause_context, 5000u);
@@ -2838,9 +2847,9 @@ session_teardown:
                         ZIZHAN_HFI_HOST_FLAGS_NON_DISCARDABLE,
                     ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_BITSTREAM, NULL, 0u) == ZIZHAN_VPU_DEC_OK) {
                 req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
-                for (uint32_t p = 0u; p < req->close_poll_limit && !st->stop_bitstream_acked && !st->sys_error; ++p) {
+                for (uint32_t p = 0u; !st->stop_bitstream_acked && !st->sys_error; ++p) {
                     (void)zizhan_vpu_dec_poll_step(req, uc_va, st);
-                    if (st->stop_bitstream_acked || st->sys_error) {
+                    if (st->stop_bitstream_acked || st->sys_error || p >= req->close_poll_limit) {
                         break;
                     }
                     req->poll_pause_us(req->pause_context, 5000u);
@@ -2858,13 +2867,13 @@ session_teardown:
                         ZIZHAN_HFI_HOST_FLAGS_NON_DISCARDABLE,
                     ZIZHAN_HFI_PAYLOAD_NONE, ZIZHAN_HFI_PORT_NONE, NULL, 0u) == ZIZHAN_VPU_DEC_OK) {
                 req->vidc_io.write32(req->vidc_io.context, ZIZHAN_VPU_REG_CPU_IC_SOFTINT, 1u);
-                for (uint32_t p = 0u; p < req->close_poll_limit && !st->session_closed && !st->sys_error; ++p) {
+                for (uint32_t p = 0u; !st->session_closed && !st->sys_error; ++p) {
                     const int cpr = zizhan_vpu_dec_poll_step(req, uc_va, st);
                     if (cpr == ZIZHAN_VPU_DEC_ERR_CLOSE) {
                         st->close_rc = ZIZHAN_VPU_DEC_ERR_CLOSE;
                         break;
                     }
-                    if (st->session_closed || st->sys_error) {
+                    if (st->session_closed || st->sys_error || p >= req->close_poll_limit) {
                         break;
                     }
                     req->poll_pause_us(req->pause_context, 5000u);

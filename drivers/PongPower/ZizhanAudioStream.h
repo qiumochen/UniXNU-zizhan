@@ -34,12 +34,13 @@ static inline unsigned zizhan_stream_commit(ZizhanAudioStream *s,unsigned slot,u
  if(!zizhan_batch_prepared(&s->batch,slot,ZizhanRingPcmBytes)){s->reason=ZizhanStreamBad;s->phase=ZizhanStreamFailed;return 0;}
  const unsigned n=zizhan_batch_next(&s->batch,now,out);
  if(!n){s->reason=ZizhanStreamBatch;s->phase=ZizhanStreamFailed;return 0;}
- s->next_frame+=ZizhanRingPcmFrames;s->phase=ZizhanStreamReady;return n;
+ s->next_frame+=ZizhanRingPcmFrames;s->phase=ZizhanStreamWaiting;return n;
 }
 static inline int zizhan_stream_receive(ZizhanAudioStream *s,const uint8_t *data,unsigned bytes,uint64_t now){
- if(!s||s->magic!=0x5a535452u)return 0;
+ if(!s||s->magic!=0x5a535452u){return 0;}
  const int result=zizhan_batch_receive(&s->batch,data,bytes,now);
- if(result<0){s->reason=ZizhanStreamBatch;s->phase=ZizhanStreamFailed;}
+ if(result<0||s->batch.phase==ZizhanBatchFailed){s->reason=ZizhanStreamBatch;s->phase=ZizhanStreamFailed;return -1;}
+ if(result==1&&s->phase!=ZizhanStreamDone){s->phase=(s->batch.phase==ZizhanBatchDone)?ZizhanStreamDone:ZizhanStreamReady;}
  return result;
 }
 static inline void zizhan_stream_stop(ZizhanAudioStream *s){

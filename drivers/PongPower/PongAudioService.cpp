@@ -33,27 +33,31 @@ OSDefineMetaClassAndStructors(PongAudio, IOService)
 class PongAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(PongAudioUserClient)
     task_t owner = nullptr;
+    uint32_t startedOutput = 0;
 public:
     bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
-        if (!IOUserClient::initWithTask(task, security, type, properties)) return false;
+        if (!IOUserClient::initWithTask(task, security, type, properties)) { return false; }
         owner = task;
+        startedOutput = 0;
         return true;
     }
     bool start(IOService *provider) override {
-        if (!OSDynamicCast(PongAudio, provider) || !IOUserClient::start(provider)) return false;
+        if (!OSDynamicCast(PongAudio, provider) || !IOUserClient::start(provider)) { return false; }
         native_audio_service[1] = native_audio_service[1] + 1;
         return true;
     }
     IOReturn clientClose() override {
-        // The plug-in's process went away or closed: nothing plays from its rings any more.
-        sheng_audio_request(ShengAudioStopOutput);
+        // Only stop global playback if this client actually started output.
+        if (__atomic_exchange_n(&startedOutput, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            sheng_audio_request(ShengAudioStopOutput);
+        }
         native_audio_service[2] = native_audio_service[2] + 1;
         terminate();
         return kIOReturnSuccess;
     }
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
         IOBufferMemoryDescriptor *m = sheng_audio_memory(type);
-        if (!m) return kIOReturnBadArgument;
+        if (!m) { return kIOReturnBadArgument; }
         *options = 0;
         *memory = m;   // the caller consumes the reference
         native_audio_service[5] = native_audio_service[5] + 1;
@@ -63,14 +67,19 @@ public:
                             void *reference) override {
         if(selector==ShengAudioSetHostClock) {
             if(!args || args->scalarInputCount!=1 || args->structureInputSize ||
-               args->scalarOutputCount || args->structureOutputSize)return kIOReturnBadArgument;
+               args->scalarOutputCount || args->structureOutputSize) { return kIOReturnBadArgument; }
             return setHostClock(owner,args->scalarInput[0]);
         }
         if (!args || args->scalarInputCount || args->structureInputSize ||
-            args->scalarOutputCount || args->structureOutputSize) return kIOReturnBadArgument;
-        if (selector > ShengAudioStopOutput) return kIOReturnUnsupported;
+            args->scalarOutputCount || args->structureOutputSize) { return kIOReturnBadArgument; }
+        if (selector > ShengAudioStopOutput) { return kIOReturnUnsupported; }
         native_audio_service[3] = native_audio_service[3] + 1;
         if (sheng_audio_request(selector)) {native_audio_service[4] = native_audio_service[4] + 1; return kIOReturnNotReady;}
+        if (selector == ShengAudioStartOutput) {
+            __atomic_store_n(&startedOutput, 1u, __ATOMIC_RELEASE);
+        } else if (selector == ShengAudioStopOutput) {
+            __atomic_store_n(&startedOutput, 0u, __ATOMIC_RELEASE);
+        }
         return kIOReturnSuccess;
     }
 };

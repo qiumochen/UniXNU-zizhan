@@ -14,7 +14,7 @@ int zizhan_batch_init_ex(ZizhanAudioBatch *s,uint64_t base,uint32_t handle,unsig
     !count||count>4||(base>>32)!=1||!(uint32_t)base||
     (base&4095)||(uint32_t)base>0xffff0000u){s->reason=1;return 0;}
  const unsigned stride=0x3000u;
- if((count-1)*stride+bytes>extent||
+ if((count>1&&bytes>stride)||(count-1)*stride+bytes>extent||
     (uint64_t)(uint32_t)base+(count-1)*stride>0xffff0000u||
     (uint64_t)(uint32_t)base+(count-1)*stride+bytes>0x100000000ull){s->reason=1;return 0;}
  s->base=base;s->handle=handle;s->total=count;s->began_us=now;

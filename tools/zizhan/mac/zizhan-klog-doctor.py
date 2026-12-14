@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import statistics
 import sys
+import tempfile
 from typing import Any, Sequence
 
 REPO = Path(__file__).resolve().parents[3]
@@ -1372,6 +1373,17 @@ def analyze_klog(
     split = split_xnulog_zones(raw_text)
     console_all = split["console"]
     diag_text = split["diag"]
+    if not console_all.strip():
+        return {
+            "schema": SCHEMA,
+            "label": label,
+            "bytes": len(raw_bytes),
+            "sha256": digest,
+            "overall_verdict": "FAIL",
+            "error": "empty_console_zone",
+            "warnings": [],
+            "redlines": {"verdict": "FAIL", "total_redline_hits": 0, "categories": {}},
+        }
     all_lines = console_all.splitlines()
 
     # Slice to the last cold-boot boundary if multiple boots exist in console.
@@ -1957,14 +1969,26 @@ def main(argv: list[str] | None = None) -> int:
 
     clean_json = scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     clean_md = scrub_text(md_text)
+    def _write_text_atomic(dest: Path, text: str) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=dest.name + ".", suffix=".tmp", dir=str(dest.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, dest)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
     if args.json_out:
-        out_j = Path(args.json_out)
-        out_j.parent.mkdir(parents=True, exist_ok=True)
-        out_j.write_text(clean_json, encoding="utf-8")
+        _write_text_atomic(Path(args.json_out), clean_json)
     if args.md_out:
-        out_m = Path(args.md_out)
-        out_m.parent.mkdir(parents=True, exist_ok=True)
-        out_m.write_text(clean_md, encoding="utf-8")
+        _write_text_atomic(Path(args.md_out), clean_md)
     if not args.quiet:
         sys.stdout.write(clean_md)
     return rc

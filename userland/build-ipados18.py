@@ -133,7 +133,7 @@ def source_identity():
         for path in candidates:
             if path.name == '__pycache__' or '__pycache__' in path.parts or path.suffix == '.pyc':
                 continue
-            if path.is_dir():
+            if not path.is_symlink() and path.is_dir():
                 continue
             relative = path.relative_to(PROJECT).as_posix()
             if path.is_symlink():
@@ -1201,13 +1201,21 @@ def os_copy(out, updating=True):
 
 def attach(image, mountpoint):
     mountpoint.mkdir(exist_ok=True)
+    resolved_mount = mountpoint.resolve()
     result = run(['hdiutil', 'attach', '-readwrite', '-nobrowse', '-noverify', '-owners', 'on',
-                  '-mountpoint', mountpoint, '-plist', image], capture_output=True)
+                  '-mountpoint', resolved_mount, '-plist', image], capture_output=True)
     data = plistlib.loads(result.stdout)
     devices = data['system-entities']
-    whole = next(d['dev-entry'] for d in devices if d.get('dev-entry'))
-    mounted = next(d for d in devices if d.get('mount-point') == str(mountpoint))
-    if not mounted.get('dev-entry'): raise RuntimeError('image mount was not returned')
+    whole = next((d['dev-entry'] for d in devices if d.get('dev-entry')), None)
+    if not whole:
+        raise RuntimeError('image attach did not return a device entry')
+    try:
+        mounted = next(d for d in devices if d.get('mount-point') == str(resolved_mount))
+        if not mounted.get('dev-entry'):
+            raise RuntimeError('image mount was not returned')
+    except BaseException:
+        subprocess.run(['hdiutil', 'detach', whole], check=False)
+        raise
     return whole
 
 
@@ -1342,8 +1350,15 @@ def rebuild_data(a):
         # Port-owned seed directories use the current explicit policy even if
         # this prepared tree predates it. This affects only the fresh copy.
         for rel, mode, uid, gid in EXTRA:
-            p = data / rel
-            p.mkdir(parents=True, exist_ok=True)
+            cur = data
+            parts = PurePosixPath(rel).parts
+            for part in parts[:-1]:
+                cur = cur / part
+                if not cur.exists():
+                    cur.mkdir()
+                    os.chown(cur, uid, gid); os.chmod(cur, 0o755)
+            p = cur / parts[-1]
+            p.mkdir(exist_ok=True)
             os.chown(p, uid, gid); os.chmod(p, mode)
     finally:
         run(['hdiutil', 'detach', device])

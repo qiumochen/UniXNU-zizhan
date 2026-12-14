@@ -171,8 +171,10 @@ static void put32(uint8_t *p, uint32_t v) { put16(p, (uint16_t)v); put16(p + 2, 
 static void put64(uint8_t *p, uint64_t v) { put32(p, (uint32_t)v); put32(p + 4, (uint32_t)(v >> 32)); }
 
 void testQcomMdtOverflow() {
-  uint8_t elf[512];
+  static uint8_t elf[512];
+  static QcomMdtImage img;
   memset(elf, 0, sizeof(elf));
+  memset(&img, 0, sizeof(img));
   // ELF64 header
   elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
   elf[4] = 2; // ELF64
@@ -200,7 +202,6 @@ void testQcomMdtOverflow() {
   put64(p2 + 40, 0x1000ULL);
 
   BufFile f{elf, sizeof(elf)};
-  QcomMdtImage img{};
   assert(qcom_mdt_parse(&img, sizeof(elf), bufFileRead, &f) == QcomMdtBadHeaders);
 
   // Fix hash size, now test max_address wraparound at + 0xfff saturates qcom_mdt_span() to UINT64_MAX
@@ -213,8 +214,8 @@ void testQcomMdtOverflow() {
 }
 
 void testQcomSmp2pBounds() {
-  uint32_t outWords[128];
-  uint32_t inWords[128];
+  static uint32_t outWords[128];
+  static uint32_t inWords[128];
   memset(outWords, 0, sizeof(outWords));
   memset(inWords, 0, sizeof(inWords));
   QcomSmp2p s{};

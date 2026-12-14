@@ -31,10 +31,20 @@ def run_cpp_asan() -> None:
                 check=True,
             )
             objs.append(str(obj))
+        # Non-ASan compile check enforcing real stack frame < 1024 B (ASan inserts redzones on stack).
+        subprocess.run(
+            [
+                "c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-Wframe-larger-than=1024",
+                "-I", str(ROOT / "drivers/NativeRamBlock"),
+                "-I", str(ROOT / "drivers/PongPower"),
+                "-c", str(SRC), "-o", str(Path(td) / "stack-check.o"),
+            ],
+            check=True,
+        )
         subprocess.run(
             [
                 "c++", "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
-                "-Wframe-larger-than=1024",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                 "-I", str(ROOT / "drivers/NativeRamBlock"),
                 "-I", str(ROOT / "drivers/PongPower"),

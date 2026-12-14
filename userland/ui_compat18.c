@@ -1795,14 +1795,22 @@ static void photos_patch_mtl_limits_if_needed(void);
 static CGContextRef photos_create_context(CGSize size,BOOL opaque,uintptr_t color_space,BOOL extended)
 {
     photos_patch_mtl_limits_if_needed();
-    return ((PhotosContextFn)photos_context_original)(
+    void *orig=__atomic_load_n(&photos_context_original,__ATOMIC_ACQUIRE);
+    if(!orig) {
+        return NULL;
+    }
+    return ((PhotosContextFn)orig)(
         photos_context_size(size,"PXCreateContext",__builtin_return_address(0)),opaque,color_space,extended);
 }
 
 static CGContextRef photos_create_context_automatic(CGSize size,BOOL opaque,uintptr_t format_range)
 {
     photos_patch_mtl_limits_if_needed();
-    return ((PhotosAutomaticFormatFn)photos_automatic_format_original)(
+    void *orig=__atomic_load_n(&photos_automatic_format_original,__ATOMIC_ACQUIRE);
+    if(!orig) {
+        return NULL;
+    }
+    return ((PhotosAutomaticFormatFn)orig)(
         photos_context_size(size,"PXCreateContextWithAutomaticFormat",__builtin_return_address(0)),opaque,format_range);
 }
 
@@ -1812,7 +1820,7 @@ static bool photos_context_entry(const struct mach_header *header,intptr_t slide
     void *entry=dlsym(RTLD_DEFAULT,symbol);
     Dl_info caller={};
     if(!entry || !dladdr(entry,&caller) || caller.dli_fbase!=header)return false;
-    if(original && *original)return true;
+    if(original && __atomic_load_n(original,__ATOMIC_ACQUIRE))return true;
     if(!executable_image_range((const void *)header,slide,(uintptr_t)entry,16) ||
        memcmp(entry,expected,16)) {
         fprintf(stderr,"Pong UI18: Photos %s entry differs; keep native code\n",label);
@@ -1828,14 +1836,21 @@ static bool photos_context_entry(const struct mach_header *header,intptr_t slide
         (void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
         return false;
     }
+    /* Phase 64: Publish trampoline with release ordering BEFORE patching entry bytes so concurrent
+     * callers jumping into the replacement never observe a NULL original function pointer. */
+    if(original) {
+        __atomic_store_n(original,(void *)trampoline,__ATOMIC_RELEASE);
+    }
     const uintptr_t patch=(uintptr_t)replacement;
     uint32_t jump[]={0x58000050,0xd61f0200,(uint32_t)patch,(uint32_t)(patch>>32)};
     if(!install_compositor_code(header,slide,(uintptr_t)entry-(uintptr_t)header,
         expected,jump,sizeof(jump),label)) {
+        if(original) {
+            __atomic_store_n(original,NULL,__ATOMIC_RELEASE);
+        }
         (void)vm_deallocate(mach_task_self(),trampoline,vm_page_size);
         return false;
     }
-    if(original)*original=(void *)trampoline;
     return true;
 }
 
@@ -1845,6 +1860,7 @@ typedef id (*PhotosTransparentTexFn)(id,SEL);
 static PhotosCreateTexFn photos_metal_create_tex_original;
 static PhotosTransparentTexFn photos_metal_transparent_tex_original;
 static bool photos_metal_tex_guard_installed;
+static pthread_mutex_t photos_metal_tex_guard_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t nb_render_encoder_depth_clip_patched;
 static pthread_mutex_t nb_render_encoder_patch_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned photos_metal_tex_fallback_reports;
@@ -1965,17 +1981,18 @@ static _Thread_local bool photos_in_transparent_recovery;
 static id photos_metal_transparent_texture(id self,SEL _cmd)
 {
     photos_patch_mtl_limits_if_needed();
-    if(!photos_metal_transparent_tex_original) {
+    PhotosTransparentTexFn orig=__atomic_load_n(&photos_metal_transparent_tex_original,__ATOMIC_ACQUIRE);
+    if(!orig) {
         return nil;
     }
-    id tex=photos_metal_transparent_tex_original(self,_cmd);
+    id tex=orig(self,_cmd);
     if(!tex && self && !photos_in_transparent_recovery) {
         SEL sInitTrans=sel_registerName("_createTransparentTexture");
         if(class_respondsToSelector(object_getClass(self),sInitTrans)) {
             photos_in_transparent_recovery=true;
             id rebuilt=((id(*)(id,SEL))objc_msgSend)(self,sInitTrans);
             photos_in_transparent_recovery=false;
-            tex=photos_metal_transparent_tex_original(self,_cmd);
+            tex=orig(self,_cmd);
             if(!tex && rebuilt) {
                 tex=rebuilt;
             }
@@ -1989,10 +2006,11 @@ static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef i
 {
     (void)photos_mtl_device_limits;
     photos_patch_mtl_limits_if_needed();
-    if(!photos_metal_create_tex_original) {
+    PhotosCreateTexFn orig=__atomic_load_n(&photos_metal_create_tex_original,__ATOMIC_ACQUIRE);
+    if(!orig) {
         return nil;
     }
-    id tex=photos_metal_create_tex_original(self,_cmd,image,transform,alpha,options,error);
+    id tex=orig(self,_cmd,image,transform,alpha,options,error);
     if(tex) {
         return tex;
     }
@@ -2009,7 +2027,7 @@ static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef i
         if(error) {
             *error=nil;
         }
-        tex=photos_metal_create_tex_original(self,_cmd,norm,transform,alpha,options,error);
+        tex=orig(self,_cmd,norm,transform,alpha,options,error);
         CGImageRelease(norm);
     }
     if(!tex && image!=NULL) {
@@ -2018,7 +2036,7 @@ static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef i
             if(error) {
                 *error=nil;
             }
-            tex=photos_metal_create_tex_original(self,_cmd,tiny,transform,alpha,options,error);
+            tex=orig(self,_cmd,tiny,transform,alpha,options,error);
             CGImageRelease(tiny);
         }
     }
@@ -2034,31 +2052,40 @@ static id photos_metal_create_texture_from_cgimage(id self,SEL _cmd,CGImageRef i
 static void photos_metal_texture_guard_install(void)
 {
     photos_patch_mtl_limits_if_needed();
-    if(photos_metal_tex_guard_installed) {
+    if(__atomic_load_n(&photos_metal_tex_guard_installed,__ATOMIC_ACQUIRE)) {
         return;
     }
-    Class cls=objc_getClass("PXGMetalTextureConverter");
-    if(!cls) {
-        return;
+    pthread_mutex_lock(&photos_metal_tex_guard_lock);
+    if(!__atomic_load_n(&photos_metal_tex_guard_installed,__ATOMIC_RELAXED)) {
+        Class cls=objc_getClass("PXGMetalTextureConverter");
+        if(cls) {
+            Method mExt=class_getInstanceMethod(cls,sel_registerName("hasExtendedColorTarget"));
+            if(mExt) {
+                (void)method_setImplementation(mExt,(IMP)photos_metal_has_extended_color_target);
+            }
+            SEL sTrans=sel_registerName("transparentTexture");
+            Method mTrans=class_getInstanceMethod(cls,sTrans);
+            if(mTrans) {
+                IMP prev=method_getImplementation(mTrans);
+                if(prev && prev!=(IMP)photos_metal_transparent_texture) {
+                    __atomic_store_n(&photos_metal_transparent_tex_original,(PhotosTransparentTexFn)prev,__ATOMIC_RELEASE);
+                    (void)method_setImplementation(mTrans,(IMP)photos_metal_transparent_texture);
+                }
+            }
+            SEL sCreate=sel_registerName("createTextureFromCGImage:transform:alpha:options:error:");
+            Method mCreate=class_getInstanceMethod(cls,sCreate);
+            if(mCreate) {
+                IMP prev=method_getImplementation(mCreate);
+                if(prev && prev!=(IMP)photos_metal_create_texture_from_cgimage) {
+                    __atomic_store_n(&photos_metal_create_tex_original,(PhotosCreateTexFn)prev,__ATOMIC_RELEASE);
+                    (void)method_setImplementation(mCreate,(IMP)photos_metal_create_texture_from_cgimage);
+                    __atomic_store_n(&photos_metal_tex_guard_installed,true,__ATOMIC_RELEASE);
+                    fprintf(stderr,"Pong UI18: Photos PXGMetalTextureConverter guard installed (hasExtendedColorTarget=NO + sRGB BGRA8 + transparentTexture recovery)\n");
+                }
+            }
+        }
     }
-    Method mExt=class_getInstanceMethod(cls,sel_registerName("hasExtendedColorTarget"));
-    if(mExt) {
-        (void)method_setImplementation(mExt,(IMP)photos_metal_has_extended_color_target);
-    }
-    SEL sTrans=sel_registerName("transparentTexture");
-    Method mTrans=class_getInstanceMethod(cls,sTrans);
-    if(mTrans) {
-        photos_metal_transparent_tex_original=(PhotosTransparentTexFn)method_setImplementation(
-            mTrans,(IMP)photos_metal_transparent_texture);
-    }
-    SEL sCreate=sel_registerName("createTextureFromCGImage:transform:alpha:options:error:");
-    Method mCreate=class_getInstanceMethod(cls,sCreate);
-    if(mCreate) {
-        photos_metal_create_tex_original=(PhotosCreateTexFn)method_setImplementation(
-            mCreate,(IMP)photos_metal_create_texture_from_cgimage);
-        photos_metal_tex_guard_installed=true;
-        fprintf(stderr,"Pong UI18: Photos PXGMetalTextureConverter guard installed (hasExtendedColorTarget=NO + sRGB BGRA8 + transparentTexture recovery)\n");
-    }
+    pthread_mutex_unlock(&photos_metal_tex_guard_lock);
 }
 
 static void photos_context_image(const struct mach_header *header,intptr_t slide)
@@ -4123,7 +4150,8 @@ static void zizhan_query_lock_manager(int *locked_out, long *lock_ori_out)
 
 static unsigned long zizhan_main_scene_supported_orientations(id self,SEL selector)
 {
-    unsigned long orig=scene_supp_mask_original?scene_supp_mask_original(self,selector):0;
+    unsigned long (*orig_fn)(id,SEL)=__atomic_load_n(&scene_supp_mask_original,__ATOMIC_ACQUIRE);
+    unsigned long orig=orig_fn?orig_fn(self,selector):0;
     if((orig&0x1eUL)==0x1eUL) {
         return orig;
     }
@@ -4280,7 +4308,8 @@ static void query_sb_orient_state(id handle,long *live_out,int *locked_out,long 
 static long zizhan_default_interface_orientation(id self,SEL selector)
 {
     const struct zizhan_scene_orient_abi *abi = zizhan_get_scene_orient_abi();
-    long orig=scene_default_orient_original?scene_default_orient_original(self,selector):0;
+    long (*orig_fn)(id,SEL)=__atomic_load_n(&scene_default_orient_original,__ATOMIC_ACQUIRE);
+    long orig=orig_fn?orig_fn(self,selector):0;
     long live=0,lock_ori=0,active_ori=0;int locked=0,sup=0;
     query_sb_orient_state(self,&live,&locked,&lock_ori,&active_ori);
     long cand=zizhan_scene_orient_candidate(1,live!=0,locked,lock_ori,active_ori);
@@ -4295,7 +4324,8 @@ static long zizhan_default_interface_orientation(id self,SEL selector)
 static long zizhan_launching_interface_orientation(id self,SEL selector,long req_ori)
 {
     const struct zizhan_scene_orient_abi *abi = zizhan_get_scene_orient_abi();
-    long orig=scene_launching_orient_original?scene_launching_orient_original(self,selector,req_ori):req_ori;
+    long (*orig_fn)(id,SEL,long)=__atomic_load_n(&scene_launching_orient_original,__ATOMIC_ACQUIRE);
+    long orig=orig_fn?orig_fn(self,selector,req_ori):req_ori;
     long live=0,lock_ori=0,active_ori=0;int locked=0,sup=0;
     query_sb_orient_state(self,&live,&locked,&lock_ori,&active_ori);
     long cand=zizhan_scene_orient_candidate(1,live!=0,locked,lock_ori,active_ori);
@@ -4340,7 +4370,10 @@ static void zizhan_modify_scene_settings(id self,SEL selector,id settings,id ctx
             ((void(*)(id,SEL,long))objc_msgSend)(settings,abi->s_set_ori,chosen);
         }
     }
-    scene_orient_original(self,selector,settings,ctx,entity);
+    void (*orig_modify)(id,SEL,id,id,id)=__atomic_load_n(&scene_orient_original,__ATOMIC_ACQUIRE);
+    if(orig_modify) {
+        orig_modify(self,selector,settings,ctx,entity);
+    }
     if (!exists && settings) {
         static atomic_uint sb_app_diag_logs = 0;
         id app = ((fast_h || (hcls && method_abi(class_getInstanceMethod(hcls, abi->s_app), "@", 0, "")))
@@ -4457,7 +4490,8 @@ static int zizhan_sb_app_supports_ipad(id app)
 
 static BOOL zizhan_sb_app_is_classic(id self, SEL selector)
 {
-    const BOOL orig = orig_sb_app_is_classic ? orig_sb_app_is_classic(self, selector) : NO;
+    BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_sb_app_is_classic, __ATOMIC_ACQUIRE);
+    const BOOL orig = orig_fn ? orig_fn(self, selector) : NO;
     if (!orig) {
         return NO;
     }
@@ -4480,7 +4514,8 @@ static BOOL zizhan_sb_app_is_classic(id self, SEL selector)
 
 static long zizhan_sb_app_classic_mode(id self, SEL selector)
 {
-    const long orig = orig_sb_app_classic_mode ? orig_sb_app_classic_mode(self, selector) : 0l;
+    long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_sb_app_classic_mode, __ATOMIC_ACQUIRE);
+    const long orig = orig_fn ? orig_fn(self, selector) : 0l;
     if (orig != 0l && zizhan_sb_app_supports_ipad(self)) {
         return 0l;
     }
@@ -4489,7 +4524,8 @@ static long zizhan_sb_app_classic_mode(id self, SEL selector)
 
 static long zizhan_sb_app_def_classic_mode(id self, SEL selector)
 {
-    const long orig = orig_sb_app_def_classic_mode ? orig_sb_app_def_classic_mode(self, selector) : 0l;
+    long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_sb_app_def_classic_mode, __ATOMIC_ACQUIRE);
+    const long orig = orig_fn ? orig_fn(self, selector) : 0l;
     if (orig != 0l && zizhan_sb_app_supports_ipad(self)) {
         return 0l;
     }
@@ -4498,7 +4534,8 @@ static long zizhan_sb_app_def_classic_mode(id self, SEL selector)
 
 static void zizhan_sb_classic_fix_policy(void)
 {
-    if (!springboard_process || zizhan_sb_classic_installed || boot_option("zizhan_no_classic_fix=1")) {
+    if (!springboard_process || __atomic_load_n(&zizhan_sb_classic_installed, __ATOMIC_ACQUIRE) ||
+        boot_option("zizhan_no_classic_fix=1")) {
         return;
     }
     Class appCls = objc_lookUpClass("SBApplication");
@@ -4510,20 +4547,32 @@ static void zizhan_sb_classic_fix_policy(void)
     int hooked_dcm = 0;
     Method m_is = class_getInstanceMethod(appCls, sel_registerName("isClassic"));
     if (m_is && method_abi(m_is, "Bc", 0, "")) {
-        orig_sb_app_is_classic = (BOOL(*)(id, SEL))method_setImplementation(m_is, (IMP)zizhan_sb_app_is_classic);
-        hooked_is = (orig_sb_app_is_classic != NULL) ? 1 : 0;
+        IMP prev = method_getImplementation(m_is);
+        if (prev && prev != (IMP)zizhan_sb_app_is_classic) {
+            __atomic_store_n(&orig_sb_app_is_classic, (BOOL(*)(id, SEL))prev, __ATOMIC_RELEASE);
+            (void)method_setImplementation(m_is, (IMP)zizhan_sb_app_is_classic);
+            hooked_is = 1;
+        }
     }
     Method m_cm = class_getInstanceMethod(appCls, sel_registerName("_classicMode"));
     if (m_cm && method_abi(m_cm, "qQ", 0, "")) {
-        orig_sb_app_classic_mode = (long(*)(id, SEL))method_setImplementation(m_cm, (IMP)zizhan_sb_app_classic_mode);
-        hooked_cm = (orig_sb_app_classic_mode != NULL) ? 1 : 0;
+        IMP prev = method_getImplementation(m_cm);
+        if (prev && prev != (IMP)zizhan_sb_app_classic_mode) {
+            __atomic_store_n(&orig_sb_app_classic_mode, (long(*)(id, SEL))prev, __ATOMIC_RELEASE);
+            (void)method_setImplementation(m_cm, (IMP)zizhan_sb_app_classic_mode);
+            hooked_cm = 1;
+        }
     }
     Method m_dcm = class_getInstanceMethod(appCls, sel_registerName("_defaultClassicMode"));
     if (m_dcm && method_abi(m_dcm, "qQ", 0, "")) {
-        orig_sb_app_def_classic_mode = (long(*)(id, SEL))method_setImplementation(m_dcm, (IMP)zizhan_sb_app_def_classic_mode);
-        hooked_dcm = (orig_sb_app_def_classic_mode != NULL) ? 1 : 0;
+        IMP prev = method_getImplementation(m_dcm);
+        if (prev && prev != (IMP)zizhan_sb_app_def_classic_mode) {
+            __atomic_store_n(&orig_sb_app_def_classic_mode, (long(*)(id, SEL))prev, __ATOMIC_RELEASE);
+            (void)method_setImplementation(m_dcm, (IMP)zizhan_sb_app_def_classic_mode);
+            hooked_dcm = 1;
+        }
     }
-    zizhan_sb_classic_installed = (hooked_is || hooked_cm || hooked_dcm) ? 1 : 0;
+    __atomic_store_n(&zizhan_sb_classic_installed, (hooked_is || hooked_cm || hooked_dcm) ? 1 : 0, __ATOMIC_RELEASE);
     fprintf(stderr, "ZIZHAN_SB_CLASSIC_FIX: installed isClassic=%d _classicMode=%d _defaultClassicMode=%d\n",
             hooked_is, hooked_cm, hooked_dcm);
 }
@@ -4531,7 +4580,10 @@ static void zizhan_sb_classic_fix_policy(void)
 static void springboard_scene_orientation_policy(void)
 {
     zizhan_sb_classic_fix_policy();
-    if(!springboard_process || scene_orient_installed || boot_option("zizhan_scene_orient=0"))return;
+    if(!springboard_process || __atomic_load_n(&scene_orient_installed,__ATOMIC_ACQUIRE) ||
+       boot_option("zizhan_scene_orient=0")) {
+        return;
+    }
     Class cls=objc_lookUpClass("SBDeviceApplicationSceneHandle");
     Class core=objc_lookUpClass("FBSSceneSettingsCore");
     if(!cls || !core)return;
@@ -4555,13 +4607,23 @@ static void springboard_scene_orientation_policy(void)
        !(method_abi(core_set,"v",1,"q") || method_abi(core_set,"v",1,"Q")) ||
        !method_abi(class_getInstanceMethod(cls,sel_registerName("sceneIfExists")),"@",0,"") ||
        !method_abi(class_getInstanceMethod(cls,sel_registerName("_mainSceneSupportsInterfaceOrientation:")),"Bc",1,"q"))return;
-    scene_supp_mask_original=(unsigned long(*)(id,SEL))method_setImplementation(mask_own,(IMP)zizhan_main_scene_supported_orientations);
-    scene_default_orient_original=(long(*)(id,SEL))method_setImplementation(def_own,(IMP)zizhan_default_interface_orientation);
-    scene_launching_orient_original=(long(*)(id,SEL,long))method_setImplementation(launch_own,(IMP)zizhan_launching_interface_orientation);
-    scene_orient_original=(void(*)(id,SEL,id,id,id))method_setImplementation(own,(IMP)zizhan_modify_scene_settings);
-    scene_orient_installed=scene_orient_original!=NULL && scene_supp_mask_original!=NULL &&
-        scene_default_orient_original!=NULL && scene_launching_orient_original!=NULL;
-    fprintf(stderr,"Zizhan scene18: SBDeviceApplicationSceneHandle cold-launch orientation hook=%d\n",(int)scene_orient_installed);
+    IMP p_mask=method_getImplementation(mask_own);
+    IMP p_def=method_getImplementation(def_own);
+    IMP p_launch=method_getImplementation(launch_own);
+    IMP p_own=method_getImplementation(own);
+    if(!p_mask || !p_def || !p_launch || !p_own) {
+        return;
+    }
+    __atomic_store_n(&scene_supp_mask_original,(unsigned long(*)(id,SEL))p_mask,__ATOMIC_RELEASE);
+    (void)method_setImplementation(mask_own,(IMP)zizhan_main_scene_supported_orientations);
+    __atomic_store_n(&scene_default_orient_original,(long(*)(id,SEL))p_def,__ATOMIC_RELEASE);
+    (void)method_setImplementation(def_own,(IMP)zizhan_default_interface_orientation);
+    __atomic_store_n(&scene_launching_orient_original,(long(*)(id,SEL,long))p_launch,__ATOMIC_RELEASE);
+    (void)method_setImplementation(launch_own,(IMP)zizhan_launching_interface_orientation);
+    __atomic_store_n(&scene_orient_original,(void(*)(id,SEL,id,id,id))p_own,__ATOMIC_RELEASE);
+    (void)method_setImplementation(own,(IMP)zizhan_modify_scene_settings);
+    __atomic_store_n(&scene_orient_installed,true,__ATOMIC_RELEASE);
+    fprintf(stderr,"Zizhan scene18: SBDeviceApplicationSceneHandle cold-launch orientation hook=%d\n",1);
 }
 static void apply_boot_orientation_lock(void *context)
 {
@@ -5192,7 +5254,8 @@ static void zizhan_hook_AudioPlayAlert(uint32_t soundID) {
 }
 
 static id zizhan_app_group_url(id self, SEL _cmd, id groupId) {
-    id orig = gOrigAppGroupUrl ? ((id(*)(id, SEL, id))gOrigAppGroupUrl)(self, _cmd, groupId) : nil;
+    IMP orig_imp = __atomic_load_n(&gOrigAppGroupUrl, __ATOMIC_ACQUIRE);
+    id orig = orig_imp ? ((id(*)(id, SEL, id))orig_imp)(self, _cmd, groupId) : nil;
     if (orig) {
         return orig;
     }
@@ -5246,27 +5309,31 @@ static void zizhan_trigger_hap_cmd(int cmd) {
 }
 static void zizhan_hap_impact(id self, SEL _cmd) {
     zizhan_trigger_hap_cmd(0x102);
-    if (gOrigImpactOccurred) {
-        ((void(*)(id, SEL))gOrigImpactOccurred)(self, _cmd);
+    IMP orig = __atomic_load_n(&gOrigImpactOccurred, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void(*)(id, SEL))orig)(self, _cmd);
     }
 }
 static void zizhan_hap_impact_int(id self, SEL _cmd, double intensity) {
     zizhan_trigger_hap_cmd(intensity >= 0.7 ? 0x103 : 0x101);
-    if (gOrigImpactIntensity) {
-        ((void(*)(id, SEL, double))gOrigImpactIntensity)(self, _cmd, intensity);
+    IMP orig = __atomic_load_n(&gOrigImpactIntensity, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void(*)(id, SEL, double))orig)(self, _cmd, intensity);
     }
 }
 static void zizhan_hap_selection(id self, SEL _cmd) {
     zizhan_trigger_hap_cmd(0x104);
-    if (gOrigSelectionChanged) {
-        ((void(*)(id, SEL))gOrigSelectionChanged)(self, _cmd);
+    IMP orig = __atomic_load_n(&gOrigSelectionChanged, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void(*)(id, SEL))orig)(self, _cmd);
     }
 }
 static void zizhan_hap_notif(id self, SEL _cmd, long ntype) {
     int cmd = (ntype == 1) ? 0x106 : (ntype == 2 ? 0x107 : 0x105);
     zizhan_trigger_hap_cmd(cmd);
-    if (gOrigNotifOccurred) {
-        ((void(*)(id, SEL, long))gOrigNotifOccurred)(self, _cmd, ntype);
+    IMP orig = __atomic_load_n(&gOrigNotifOccurred, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void(*)(id, SEL, long))orig)(self, _cmd, ntype);
     }
 }
 
@@ -5652,8 +5719,9 @@ static void zizhan_webkit_gpu_audio_image(const struct mach_header *header, intp
 }
 
 static void zizhan_app_win_layout(id self, SEL _cmd) {
-    if (gOrigWinLayout) {
-        ((void(*)(id, SEL))gOrigWinLayout)(self, _cmd);
+    IMP orig = __atomic_load_n(&gOrigWinLayout, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void(*)(id, SEL))orig)(self, _cmd);
     }
     if (boot_option("zizhan_outer_app_fit=0")) {
         return;
@@ -5865,8 +5933,9 @@ static BOOL zizhan_bili_force_sample_buffer_yes(id self, SEL _cmd) {
 }
 
 static BOOL zizhan_bili_switch_render_if_needed(id self, SEL _cmd, id item) {
-    BOOL ret = gOrigBiliSwitchRender
-                   ? ((BOOL(*)(id, SEL, id))gOrigBiliSwitchRender)(self, _cmd, item)
+    IMP orig = __atomic_load_n(&gOrigBiliSwitchRender, __ATOMIC_ACQUIRE);
+    BOOL ret = orig
+                   ? ((BOOL(*)(id, SEL, id))orig)(self, _cmd, item)
                    : NO;
     static atomic_uint swLogs = 0;
     if (atomic_fetch_add(&swLogs, 1u) < 8u) {
@@ -5915,16 +5984,17 @@ static void zizhan_bili_ijk_set_int_opt_impl(IMP orig, id self, SEL _cmd, long l
 }
 
 static void zizhan_bili_ijk_set_int_opt(id self, SEL _cmd, long long val, id key) {
-    zizhan_bili_ijk_set_int_opt_impl(gOrigBiliIjkSetIntOpt, self, _cmd, val, key);
+    zizhan_bili_ijk_set_int_opt_impl(__atomic_load_n(&gOrigBiliIjkSetIntOpt, __ATOMIC_ACQUIRE), self, _cmd, val, key);
 }
 
 static void zizhan_bili_ffplay_set_int_opt(id self, SEL _cmd, long long val, id key) {
-    zizhan_bili_ijk_set_int_opt_impl(gOrigBiliFfplaySetIntOpt, self, _cmd, val, key);
+    zizhan_bili_ijk_set_int_opt_impl(__atomic_load_n(&gOrigBiliFfplaySetIntOpt, __ATOMIC_ACQUIRE), self, _cmd, val, key);
 }
 
 static unsigned long zizhan_bili_app_supp_ori(id self, SEL _cmd, id window) {
-    unsigned long orig = gOrigBiliAppSuppOri
-                             ? ((unsigned long(*)(id, SEL, id))gOrigBiliAppSuppOri)(self, _cmd, window)
+    IMP orig_imp = __atomic_load_n(&gOrigBiliAppSuppOri, __ATOMIC_ACQUIRE);
+    unsigned long orig = orig_imp
+                             ? ((unsigned long(*)(id, SEL, id))orig_imp)(self, _cmd, window)
                              : 0x2UL;
     unsigned long ret = orig;
     if (zizhan_bili_on_wide_inner_screen()) {
@@ -5938,8 +6008,9 @@ static unsigned long zizhan_bili_app_supp_ori(id self, SEL _cmd, id window) {
 }
 
 static unsigned long zizhan_bili_del_supp_ori(id self, SEL _cmd, id app, id window) {
-    unsigned long orig = gOrigBiliDelSuppOri
-                             ? ((unsigned long(*)(id, SEL, id, id))gOrigBiliDelSuppOri)(self, _cmd, app, window)
+    IMP orig_imp = __atomic_load_n(&gOrigBiliDelSuppOri, __ATOMIC_ACQUIRE);
+    unsigned long orig = orig_imp
+                             ? ((unsigned long(*)(id, SEL, id, id))orig_imp)(self, _cmd, app, window)
                              : 0x2UL;
     unsigned long ret = orig;
     if (zizhan_bili_on_wide_inner_screen()) {
@@ -5953,8 +6024,9 @@ static unsigned long zizhan_bili_del_supp_ori(id self, SEL _cmd, id app, id wind
 }
 
 static unsigned long zizhan_bili_vc_supp_ori(id self, SEL _cmd) {
-    unsigned long orig = gOrigBiliVcSuppOri
-                             ? ((unsigned long(*)(id, SEL))gOrigBiliVcSuppOri)(self, _cmd)
+    IMP orig_imp = __atomic_load_n(&gOrigBiliVcSuppOri, __ATOMIC_ACQUIRE);
+    unsigned long orig = orig_imp
+                             ? ((unsigned long(*)(id, SEL))orig_imp)(self, _cmd)
                              : 0x2UL;
     unsigned long ret = orig;
     if (zizhan_bili_on_wide_inner_screen() && orig != 0UL && (orig & 0x2UL) == 0UL) {
@@ -5981,9 +6053,22 @@ static void zizhan_bili_scene_req_geom(id self, SEL _cmd, id prefs, id handler) 
             }
         }
     }
-    if (gOrigBiliSceneReqGeom) {
-        ((void(*)(id, SEL, id, id))gOrigBiliSceneReqGeom)(self, _cmd, prefs, handler);
+    IMP orig = __atomic_load_n(&gOrigBiliSceneReqGeom, __ATOMIC_ACQUIRE);
+    if (orig) {
+        ((void(*)(id, SEL, id, id))orig)(self, _cmd, prefs, handler);
     }
+}
+
+static void zizhan_swizzle_release_imp(Method m, IMP replacement, IMP *orig_slot) {
+    if (!m || !orig_slot || __atomic_load_n(orig_slot, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    IMP prev = method_getImplementation(m);
+    if (!prev || prev == replacement) {
+        return;
+    }
+    __atomic_store_n(orig_slot, prev, __ATOMIC_RELEASE);
+    (void)method_setImplementation(m, replacement);
 }
 
 static void zizhan_bili_compat_policy(void) {
@@ -5996,15 +6081,17 @@ static void zizhan_bili_compat_policy(void) {
     }
     static int sbHooked = 0;
     Class ctrlCls = objc_lookUpClass("BFCPlayerControllerV2");
-    if (ctrlCls && !gOrigBiliForceSb) {
+    if (ctrlCls && !__atomic_load_n(&gOrigBiliForceSb, __ATOMIC_ACQUIRE)) {
         Method m = class_getInstanceMethod(ctrlCls, sel_registerName("forceUseSampleBufferForM1Mac"));
         if (m && method_abi(m, "Bc", 0, "")) {
-            gOrigBiliForceSb = method_setImplementation(m, (IMP)zizhan_bili_force_sample_buffer_yes);
-            sbHooked++;
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_bili_force_sample_buffer_yes, &gOrigBiliForceSb);
+            if (__atomic_load_n(&gOrigBiliForceSb, __ATOMIC_ACQUIRE)) {
+                sbHooked++;
+            }
         }
         Method sw = class_getInstanceMethod(ctrlCls, sel_registerName("switchRenderIfNeededForItem:"));
-        if (sw && !gOrigBiliSwitchRender && method_abi(sw, "Bc", 1, "@")) {
-            gOrigBiliSwitchRender = method_setImplementation(sw, (IMP)zizhan_bili_switch_render_if_needed);
+        if (sw && !__atomic_load_n(&gOrigBiliSwitchRender, __ATOMIC_ACQUIRE) && method_abi(sw, "Bc", 1, "@")) {
+            zizhan_swizzle_release_imp(sw, (IMP)zizhan_bili_switch_render_if_needed, &gOrigBiliSwitchRender);
         }
         static const char *const kSbSupportClasses[] = {
             "IJKMediaConfigParams",
@@ -6022,55 +6109,60 @@ static void zizhan_bili_compat_policy(void) {
         }
     }
     Class optCls = objc_lookUpClass("IJKFFOptions");
-    if (optCls && !gOrigBiliIjkSetIntOpt) {
+    if (optCls && !__atomic_load_n(&gOrigBiliIjkSetIntOpt, __ATOMIC_ACQUIRE)) {
         Method m = class_getInstanceMethod(optCls, sel_registerName("setPlayerOptionIntValue:forKey:"));
         if (m && method_abi(m, "v", 2, "q@")) {
-            gOrigBiliIjkSetIntOpt = method_setImplementation(m, (IMP)zizhan_bili_ijk_set_int_opt);
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_bili_ijk_set_int_opt, &gOrigBiliIjkSetIntOpt);
         }
     }
     Class ffCls = objc_lookUpClass("IJKFFMoviePlayerControllerFFPlay");
-    if (ffCls && !gOrigBiliFfplaySetIntOpt) {
+    if (ffCls && !__atomic_load_n(&gOrigBiliFfplaySetIntOpt, __ATOMIC_ACQUIRE)) {
         Method m = class_getInstanceMethod(ffCls, sel_registerName("setPlayerOptionIntValue:forKey:"));
         if (m && method_abi(m, "v", 2, "q@")) {
-            gOrigBiliFfplaySetIntOpt = method_setImplementation(m, (IMP)zizhan_bili_ffplay_set_int_opt);
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_bili_ffplay_set_int_opt, &gOrigBiliFfplaySetIntOpt);
         }
     }
     Class appCls = objc_lookUpClass("UIApplication");
-    if (appCls && !gOrigBiliAppSuppOri) {
+    if (appCls && !__atomic_load_n(&gOrigBiliAppSuppOri, __ATOMIC_ACQUIRE)) {
         Method m = class_getInstanceMethod(appCls, sel_registerName("supportedInterfaceOrientationsForWindow:"));
         if (m) {
-            gOrigBiliAppSuppOri = method_setImplementation(m, (IMP)zizhan_bili_app_supp_ori);
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_bili_app_supp_ori, &gOrigBiliAppSuppOri);
         }
     }
     Class delCls = objc_lookUpClass("BFCApplicationDelegate");
-    if (delCls && !gOrigBiliDelSuppOri) {
+    if (delCls && !__atomic_load_n(&gOrigBiliDelSuppOri, __ATOMIC_ACQUIRE)) {
         Method m = class_getInstanceMethod(delCls, sel_registerName("application:supportedInterfaceOrientationsForWindow:"));
         if (m && method_abi(m, "Q", 2, "@@")) {
-            gOrigBiliDelSuppOri = method_setImplementation(m, (IMP)zizhan_bili_del_supp_ori);
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_bili_del_supp_ori, &gOrigBiliDelSuppOri);
         }
     }
     Class vcCls = objc_lookUpClass("UIViewController");
-    if (vcCls && !gOrigBiliVcSuppOri) {
+    if (vcCls && !__atomic_load_n(&gOrigBiliVcSuppOri, __ATOMIC_ACQUIRE)) {
         Method m = class_getInstanceMethod(vcCls, sel_registerName("_supportedInterfaceOrientations"));
         if (m && method_abi(m, "Q", 0, "")) {
-            gOrigBiliVcSuppOri = method_setImplementation(m, (IMP)zizhan_bili_vc_supp_ori);
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_bili_vc_supp_ori, &gOrigBiliVcSuppOri);
         }
     }
     Class wsCls = objc_lookUpClass("UIWindowScene");
-    if (wsCls && !gOrigBiliSceneReqGeom) {
+    if (wsCls && !__atomic_load_n(&gOrigBiliSceneReqGeom, __ATOMIC_ACQUIRE)) {
         Method m = class_getInstanceMethod(wsCls, sel_registerName("requestGeometryUpdateWithPreferences:errorHandler:"));
         if (m) {
-            gOrigBiliSceneReqGeom = method_setImplementation(m, (IMP)zizhan_bili_scene_req_geom);
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_bili_scene_req_geom, &gOrigBiliSceneReqGeom);
         }
     }
-    if (gOrigBiliForceSb && gOrigBiliAppSuppOri && gOrigBiliDelSuppOri && gOrigBiliIjkSetIntOpt) {
+    if (__atomic_load_n(&gOrigBiliForceSb, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&gOrigBiliAppSuppOri, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&gOrigBiliDelSuppOri, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&gOrigBiliIjkSetIntOpt, __ATOMIC_ACQUIRE)) {
         atomic_store(&gBiliCompatDone, true);
         fprintf(stderr, "ZIZHAN_BILI_COMPAT: installed forceSb=%d ijkOpt=%d ori=%d delOri=%d vcOri=%d\n",
                 sbHooked,
-                (gOrigBiliIjkSetIntOpt ? 1 : 0) + (gOrigBiliFfplaySetIntOpt ? 1 : 0),
-                (gOrigBiliAppSuppOri ? 1 : 0) + (gOrigBiliSceneReqGeom ? 1 : 0),
-                gOrigBiliDelSuppOri ? 1 : 0,
-                gOrigBiliVcSuppOri ? 1 : 0);
+                (__atomic_load_n(&gOrigBiliIjkSetIntOpt, __ATOMIC_ACQUIRE) ? 1 : 0) +
+                (__atomic_load_n(&gOrigBiliFfplaySetIntOpt, __ATOMIC_ACQUIRE) ? 1 : 0),
+                (__atomic_load_n(&gOrigBiliAppSuppOri, __ATOMIC_ACQUIRE) ? 1 : 0) +
+                (__atomic_load_n(&gOrigBiliSceneReqGeom, __ATOMIC_ACQUIRE) ? 1 : 0),
+                __atomic_load_n(&gOrigBiliDelSuppOri, __ATOMIC_ACQUIRE) ? 1 : 0,
+                __atomic_load_n(&gOrigBiliVcSuppOri, __ATOMIC_ACQUIRE) ? 1 : 0);
     }
 }
 
@@ -6102,25 +6194,33 @@ static void zizhan_app_sandbox_compat_policy(void) {
         Class notCls = objc_lookUpClass("UINotificationFeedbackGenerator");
         Class winCls = objc_lookUpClass("UIWindow");
         Method m;
-        if (fmCls && !gOrigAppGroupUrl && (m = class_getInstanceMethod(fmCls, sel_registerName("containerURLForSecurityApplicationGroupIdentifier:")))) {
-            gOrigAppGroupUrl = method_setImplementation(m, (IMP)zizhan_app_group_url);
+        if (fmCls && !__atomic_load_n(&gOrigAppGroupUrl, __ATOMIC_ACQUIRE) &&
+            (m = class_getInstanceMethod(fmCls, sel_registerName("containerURLForSecurityApplicationGroupIdentifier:")))) {
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_app_group_url, &gOrigAppGroupUrl);
         }
-        if (impCls && !gOrigImpactOccurred && (m = class_getInstanceMethod(impCls, sel_registerName("impactOccurred")))) {
-            gOrigImpactOccurred = method_setImplementation(m, (IMP)zizhan_hap_impact);
+        if (impCls && !__atomic_load_n(&gOrigImpactOccurred, __ATOMIC_ACQUIRE) &&
+            (m = class_getInstanceMethod(impCls, sel_registerName("impactOccurred")))) {
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_hap_impact, &gOrigImpactOccurred);
         }
-        if (impCls && !gOrigImpactIntensity && (m = class_getInstanceMethod(impCls, sel_registerName("impactOccurredWithIntensity:")))) {
-            gOrigImpactIntensity = method_setImplementation(m, (IMP)zizhan_hap_impact_int);
+        if (impCls && !__atomic_load_n(&gOrigImpactIntensity, __ATOMIC_ACQUIRE) &&
+            (m = class_getInstanceMethod(impCls, sel_registerName("impactOccurredWithIntensity:")))) {
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_hap_impact_int, &gOrigImpactIntensity);
         }
-        if (selCls && !gOrigSelectionChanged && (m = class_getInstanceMethod(selCls, sel_registerName("selectionChanged")))) {
-            gOrigSelectionChanged = method_setImplementation(m, (IMP)zizhan_hap_selection);
+        if (selCls && !__atomic_load_n(&gOrigSelectionChanged, __ATOMIC_ACQUIRE) &&
+            (m = class_getInstanceMethod(selCls, sel_registerName("selectionChanged")))) {
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_hap_selection, &gOrigSelectionChanged);
         }
-        if (notCls && !gOrigNotifOccurred && (m = class_getInstanceMethod(notCls, sel_registerName("notificationOccurred:")))) {
-            gOrigNotifOccurred = method_setImplementation(m, (IMP)zizhan_hap_notif);
+        if (notCls && !__atomic_load_n(&gOrigNotifOccurred, __ATOMIC_ACQUIRE) &&
+            (m = class_getInstanceMethod(notCls, sel_registerName("notificationOccurred:")))) {
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_hap_notif, &gOrigNotifOccurred);
         }
-        if (winCls && !gOrigWinLayout && (m = class_getInstanceMethod(winCls, sel_registerName("layoutSubviews")))) {
-            gOrigWinLayout = method_setImplementation(m, (IMP)zizhan_app_win_layout);
+        if (winCls && !__atomic_load_n(&gOrigWinLayout, __ATOMIC_ACQUIRE) &&
+            (m = class_getInstanceMethod(winCls, sel_registerName("layoutSubviews")))) {
+            zizhan_swizzle_release_imp(m, (IMP)zizhan_app_win_layout, &gOrigWinLayout);
         }
-        if (gOrigAppGroupUrl && gOrigImpactOccurred && gOrigWinLayout) {
+        if (__atomic_load_n(&gOrigAppGroupUrl, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&gOrigImpactOccurred, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&gOrigWinLayout, __ATOMIC_ACQUIRE)) {
             gAppCompatObjcInstalled = true;
         }
     }

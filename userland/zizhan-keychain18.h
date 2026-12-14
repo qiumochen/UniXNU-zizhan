@@ -380,17 +380,24 @@ static inline bool zizhan_kc_copy_matching_store(CFDictionaryRef store, CFDictio
     if (!store || !query) {
         return false;
     }
+    const bool byPref = (CFDictionaryGetValue(query, CFSTR("v_PersistentRef")) != NULL);
     const int64_t limit = zizhan_kc_match_limit(query);
-    CFStringRef exactKey = zizhan_kc_item_key(query);
-    if (exactKey) {
-        CFDictionaryRef exactEntry = (CFDictionaryRef)CFDictionaryGetValue(store, exactKey);
-        CFRelease(exactKey);
-        if (exactEntry && CFGetTypeID(exactEntry) == CFDictionaryGetTypeID() &&
-            limit == 1) {
-            if (out_result) {
-                *out_result = zizhan_kc_format_copy_result(query, exactEntry);
+    if (byPref || limit == 1) {
+        CFStringRef exactKey = zizhan_kc_item_key(query);
+        if (exactKey) {
+            CFDictionaryRef exactEntry = (CFDictionaryRef)CFDictionaryGetValue(store, exactKey);
+            CFRelease(exactKey);
+            if (exactEntry && CFGetTypeID(exactEntry) == CFDictionaryGetTypeID() &&
+                zizhan_kc_query_matches_entry(query, exactEntry)) {
+                if (out_result) {
+                    *out_result = zizhan_kc_format_copy_result(query, exactEntry);
+                }
+                return true;
             }
-            return true;
+        }
+        if (byPref) {
+            /* v_PersistentRef targets a single exact key; never fall through to wildcard scan. */
+            return false;
         }
     }
     const CFIndex n = CFDictionaryGetCount(store);
@@ -459,14 +466,20 @@ static inline CFIndex zizhan_kc_delete_matching_store(CFMutableDictionaryRef sto
     if (!store || !query) {
         return 0;
     }
-    CFStringRef exactKey = zizhan_kc_item_key(query);
-    if (exactKey) {
-        if (CFDictionaryContainsKey(store, exactKey)) {
-            CFDictionaryRemoveValue(store, exactKey);
+    const bool byPref = (CFDictionaryGetValue(query, CFSTR("v_PersistentRef")) != NULL);
+    if (byPref) {
+        CFStringRef exactKey = zizhan_kc_item_key(query);
+        if (exactKey) {
+            CFTypeRef ev = CFDictionaryGetValue(store, exactKey);
+            if (ev && CFGetTypeID(ev) == CFDictionaryGetTypeID() &&
+                zizhan_kc_query_matches_entry(query, (CFDictionaryRef)ev)) {
+                CFDictionaryRemoveValue(store, exactKey);
+                CFRelease(exactKey);
+                return 1;
+            }
             CFRelease(exactKey);
-            return 1;
         }
-        CFRelease(exactKey);
+        return 0;
     }
     const CFIndex n = CFDictionaryGetCount(store);
     if (n <= 0) {
@@ -507,6 +520,7 @@ static inline bool zizhan_kc_merge_attrs_into_entry(CFMutableDictionaryRef entry
     if (!entry || !attrsToUpdate) {
         return false;
     }
+    bool merged = true;
     const CFIndex n = CFDictionaryGetCount(attrsToUpdate);
     if (n > 0) {
         const void *ks[64], *vs[64];
@@ -517,18 +531,23 @@ static inline bool zizhan_kc_merge_attrs_into_entry(CFMutableDictionaryRef entry
             for (CFIndex i = 0; i < n; ++i) {
                 CFDictionarySetValue(entry, ukeys[i], uvals[i]);
             }
+        } else {
+            merged = false;
         }
         if (n > 64) {
             free((void *)ukeys);
             free((void *)uvals);
         }
     }
+    if (!merged) {
+        return false;
+    }
     zizhan_kc_strip_return_flags(entry);
     zizhan_kc_strip_non_plist(entry);
     return true;
 }
 
-/* DU-497: Update matching entries in store (exact key / v_PersistentRef first, else filtered
+/* DU-497: Update matching entries in store (v_PersistentRef exact key first, else filtered
  * scan respecting agrp/gena/sync). Preserves untouched fields (e.g. labl/gena/sync/agrp) and
  * re-keys atomically if attrsToUpdate changes a primary-key attribute. */
 static inline CFIndex zizhan_kc_update_matching_store(
@@ -537,29 +556,36 @@ static inline CFIndex zizhan_kc_update_matching_store(
     if (!store || !query || !attrsToUpdate) {
         return 0;
     }
-    CFStringRef exactKey = zizhan_kc_item_key(query);
-    if (exactKey) {
-        CFTypeRef cur = CFDictionaryGetValue(store, exactKey);
-        if (cur && CFGetTypeID(cur) == CFDictionaryGetTypeID()) {
-            CFMutableDictionaryRef upd = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)cur);
-            if (upd) {
-                zizhan_kc_merge_attrs_into_entry(upd, attrsToUpdate);
-                CFStringRef newKey = zizhan_kc_item_key(upd);
-                if (newKey && CFStringCompare(newKey, exactKey, 0) != kCFCompareEqualTo) {
-                    CFDictionaryRemoveValue(store, exactKey);
-                    CFDictionarySetValue(store, newKey, upd);
-                } else {
-                    CFDictionarySetValue(store, exactKey, upd);
+    const bool byPref = (CFDictionaryGetValue(query, CFSTR("v_PersistentRef")) != NULL);
+    if (byPref) {
+        CFStringRef exactKey = zizhan_kc_item_key(query);
+        if (exactKey) {
+            CFTypeRef cur = CFDictionaryGetValue(store, exactKey);
+            if (cur && CFGetTypeID(cur) == CFDictionaryGetTypeID() &&
+                zizhan_kc_query_matches_entry(query, (CFDictionaryRef)cur)) {
+                CFMutableDictionaryRef upd = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)cur);
+                if (upd) {
+                    if (zizhan_kc_merge_attrs_into_entry(upd, attrsToUpdate)) {
+                        CFStringRef newKey = zizhan_kc_item_key(upd);
+                        if (newKey && CFStringCompare(newKey, exactKey, 0) != kCFCompareEqualTo) {
+                            CFDictionaryRemoveValue(store, exactKey);
+                            CFDictionarySetValue(store, newKey, upd);
+                        } else {
+                            CFDictionarySetValue(store, exactKey, upd);
+                        }
+                        if (newKey) {
+                            CFRelease(newKey);
+                        }
+                        CFRelease(upd);
+                        CFRelease(exactKey);
+                        return 1;
+                    }
+                    CFRelease(upd);
                 }
-                if (newKey) {
-                    CFRelease(newKey);
-                }
-                CFRelease(upd);
-                CFRelease(exactKey);
-                return 1;
             }
+            CFRelease(exactKey);
         }
-        CFRelease(exactKey);
+        return 0;
     }
     const CFIndex n = CFDictionaryGetCount(store);
     if (n <= 0) {
@@ -575,7 +601,8 @@ static inline CFIndex zizhan_kc_update_matching_store(
         if (matchedKeys) {
             for (CFIndex i = 0; i < n; ++i) {
                 CFTypeRef ev = vbuf[i];
-                if (kbuf[i] && ev && CFGetTypeID(ev) == CFDictionaryGetTypeID() &&
+                if (kbuf[i] && CFGetTypeID(kbuf[i]) == CFStringGetTypeID() &&
+                    ev && CFGetTypeID(ev) == CFDictionaryGetTypeID() &&
                     zizhan_kc_query_matches_entry(query, (CFDictionaryRef)ev)) {
                     CFArrayAppendValue(matchedKeys, kbuf[i]);
                 }
@@ -591,7 +618,10 @@ static inline CFIndex zizhan_kc_update_matching_store(
                 if (!upd) {
                     continue;
                 }
-                zizhan_kc_merge_attrs_into_entry(upd, attrsToUpdate);
+                if (!zizhan_kc_merge_attrs_into_entry(upd, attrsToUpdate)) {
+                    CFRelease(upd);
+                    continue;
+                }
                 CFStringRef newKey = zizhan_kc_item_key(upd);
                 if (newKey && CFStringCompare(newKey, oldKey, 0) != kCFCompareEqualTo) {
                     CFDictionaryRemoveValue(store, oldKey);

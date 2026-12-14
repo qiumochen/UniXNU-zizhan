@@ -20,10 +20,21 @@ struct Win {
   IOMemoryMap *map = nullptr;
   volatile uint8_t *va = nullptr;
   bool open(uint64_t base, uint64_t bytes, bool write) {
+    if (map) {
+      map->release();
+      map = nullptr;
+      va = nullptr;
+    }
     auto m = IODeviceMemory::withRange(base, bytes);
     map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache | (write ? 0 : kIOMapReadOnly)) : nullptr;
-    if (m) m->release();
+    if (m) {
+      m->release();
+    }
     va = map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;
+    if (!va && map) {
+      map->release();
+      map = nullptr;
+    }
     return va != nullptr;
   }
   uint32_t r(uint32_t at) const { const uint32_t v = *reinterpret_cast<const volatile uint32_t *>(va + at); __asm__ volatile("dmb oshld" ::: "memory"); return v; }
@@ -112,6 +123,10 @@ static const Sensor kSensors[] = {
 };
 
 static void attended(const Sensor &sn) {
+  struct ProbeBusyGuard {
+    ProbeBusyGuard() { zizhan_cam_note_hw_busy(1); }
+    ~ProbeBusyGuard() { zizhan_cam_note_hw_busy(-1); }
+  } busyGuard;
   Win vote, wrap, se, camcc, cci, pm_en, vana, vdig, mclk, rst, pad[2], i2c[2], extra;
   if (!vote.open(0x162000, 0x1000, true) || !wrap.open(0x127000, 0x1000, true) || !se.open(0x994000, 0x4000, true) ||
       !camcc.open(0xade0000, 0x20000, true) || !cci.open(sn.cci_base, 0x1000, true)) { IOLog("ZIZHAN_CAM_PROBE: FAIL map\n"); return; }

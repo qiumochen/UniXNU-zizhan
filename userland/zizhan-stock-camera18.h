@@ -192,7 +192,7 @@ static inline void zscam_photo_gate_on_lens_switch(ZscamPhotoGate *g) {
     g->last_capture_us = 0ull;
 }
 
-static inline int zscam_photo_gate_try_begin(ZscamPhotoGate *g, uint64_t now_us) {
+static inline int zscam_photo_gate_try_begin_gen(ZscamPhotoGate *g, uint64_t now_us, uint32_t *out_lens_gen) {
     if (!g) {
         return 0;
     }
@@ -218,6 +218,30 @@ static inline int zscam_photo_gate_try_begin(ZscamPhotoGate *g, uint64_t now_us)
     g->capture_gen = g->lens_gen;
     g->capture_start_us = now_us;
     g->last_capture_us = now_us;
+    if (out_lens_gen) {
+        *out_lens_gen = g->lens_gen;
+    }
+    return 1;
+}
+
+static inline int zscam_photo_gate_try_begin(ZscamPhotoGate *g, uint64_t now_us) {
+    return zscam_photo_gate_try_begin_gen(g, now_us, NULL);
+}
+
+static inline int zscam_photo_gate_finish_capture_gen(ZscamPhotoGate *g, uint32_t req_lens_gen, int has_valid_photo) {
+    if (!g) {
+        return 0;
+    }
+    if (req_lens_gen != g->lens_gen) {
+        if (has_valid_photo) {
+            g->dropped_stale_lens++;
+        }
+        return 0;
+    }
+    g->capture_in_flight = 0u;
+    if (!has_valid_photo) {
+        return 0;
+    }
     return 1;
 }
 
@@ -225,15 +249,7 @@ static inline int zscam_photo_gate_finish_capture(ZscamPhotoGate *g, int has_val
     if (!g) {
         return 0;
     }
-    g->capture_in_flight = 0u;
-    if (!has_valid_photo) {
-        return 0;
-    }
-    if (g->capture_gen != g->lens_gen) {
-        g->dropped_stale_lens++;
-        return 0;
-    }
-    return 1;
+    return zscam_photo_gate_finish_capture_gen(g, g->capture_gen, has_valid_photo);
 }
 
 static inline int zscam_photo_gate_enqueue_save(ZscamPhotoGate *g, uint64_t now_us) {
@@ -276,6 +292,36 @@ static inline int zscam_photo_gate_finish_save(ZscamPhotoGate *g, int ok, uint64
     return 0;
 }
 
+/* Phase 64: Compute a byte prefix <= max_bytes that never splits a multi-byte UTF-8 sequence. */
+static inline size_t zscam_utf8_truncate_len(const char *utf8, size_t max_bytes) {
+    if (!utf8 || max_bytes == 0u) {
+        return 0u;
+    }
+    size_t n = 0u;
+    while (n < max_bytes && utf8[n] != '\0') {
+        n++;
+    }
+    if (utf8[n] == '\0') {
+        return n;
+    }
+    /* Back up past any trailing continuation bytes (10xxxxxx) and the incomplete leading byte. */
+    size_t cut = n;
+    while (cut > 0u && (((unsigned char)utf8[cut] & 0xC0u) == 0x80u)) {
+        cut--;
+    }
+    /* If utf8[cut] is a multi-byte lead byte whose sequence extends past n, drop it too. */
+    if (cut < n) {
+        return cut;
+    }
+    if (cut > 0u) {
+        unsigned char prev = (unsigned char)utf8[cut - 1u];
+        if ((prev & 0xC0u) == 0xC0u) {
+            return cut - 1u;
+        }
+    }
+    return n;
+}
+
 #ifndef ZIZHAN_STOCK_CAMERA_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -284,9 +330,16 @@ static inline int zscam_photo_gate_finish_save(ZscamPhotoGate *g, int ok, uint64
 #include <dispatch/dispatch.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <sys/statvfs.h>
 #include <time.h>
+
+enum {
+    ZSCAM_REC_IDLE = 0,
+    ZSCAM_REC_STARTING = 1,
+    ZSCAM_REC_RECORDING = 2,
+};
 
 typedef struct {
     double mSampleRate;
@@ -315,10 +368,11 @@ typedef struct {
 
 typedef struct {
     bool installed;
+    bool eng_installed;
     bool running_desired;
     int active_tag; /* 1 = 1x back, 4 = 0.6x ultra-wide, 2 = front */
     int mode;       /* ZSCAM_MODE_PHOTO / ZSCAM_MODE_VIDEO */
-    int rec_active; /* atomic 0/1 */
+    int rec_active; /* atomic 0=IDLE, 1=STARTING, 2=RECORDING */
     unsigned saved_count;
     unsigned saved_videos;
     unsigned qr_count;
@@ -358,12 +412,13 @@ typedef struct {
     void *rec_vfmt; /* CMVideoFormatDescriptionRef */
     void *rec_afmt; /* CMAudioFormatDescriptionRef */
     id rec_path;    /* NSString */
-    id rec_last_thumb; /* UIImage */
+    id rec_last_thumb; /* UIImage (rec_queue-only) */
     zavmux_state_t rec_avmux;
     ZscamPhotoGate photo_gate;
     id save_ring[ZSCAM_MAX_PENDING_SAVES];
     uint32_t save_head;
     uint32_t save_tail;
+    int rec_lens_tag;
     long rec_win_ori;
     int rec_lid_closed;
     long rec_thumb_ui_ori;
@@ -371,6 +426,7 @@ typedef struct {
 } ZizhanStockCamState;
 
 static ZizhanStockCamState g_zscam;
+static pthread_mutex_t g_zscam_install_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static inline uint64_t zscam_mono_us(void) {
     struct timespec ts;
@@ -426,17 +482,19 @@ static void zscam_update_ui(void) {
     if (!g_zscam.vc) {
         return;
     }
-    int rec_on = __atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE);
+    int rec_on = (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE) != ZSCAM_REC_IDLE) ? 1 : 0;
+    uint64_t rec_start_us = __atomic_load_n(&g_zscam.rec_start_us, __ATOMIC_RELAXED);
+    unsigned rec_frames = __atomic_load_n(&g_zscam.rec_frames, __ATOMIC_RELAXED);
     uint64_t elapsed_ms = 0ull;
-    if (rec_on && g_zscam.rec_start_us > 0ull) {
+    if (rec_on && rec_start_us > 0ull) {
         uint64_t now = zscam_mono_us();
-        if (now > g_zscam.rec_start_us) {
-            elapsed_ms = (now - g_zscam.rec_start_us) / 1000ull;
+        if (now > rec_start_us) {
+            elapsed_ms = (now - rec_start_us) / 1000ull;
         }
     }
     char buf[128];
     zscam_status_format(buf, sizeof(buf), g_zscam.active_tag, g_zscam.mode, rec_on,
-                        g_zscam.saved_count, g_zscam.saved_videos, g_zscam.rec_frames, elapsed_ms);
+                        g_zscam.saved_count, g_zscam.saved_videos, rec_frames, elapsed_ms);
     if (g_zscam.status_label) {
         ((void(*)(id, SEL, id))objc_msgSend)(
             g_zscam.status_label, sel_registerName("setText:"), zscam_nsstr(buf));
@@ -566,13 +624,21 @@ static void zscam_switch_lens(int tag) {
         id oi = ((id(*)(id, SEL, unsigned long))objc_msgSend)(old_inputs, sel_registerName("objectAtIndex:"), i);
         ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.session, sel_registerName("removeInput:"), oi);
     }
+    bool added_input = false;
     if (((BOOL(*)(id, SEL, id))objc_msgSend)(g_zscam.session, sel_registerName("canAddInput:"), input)) {
         ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.session, sel_registerName("addInput:"), input);
+        added_input = true;
     }
     ((void(*)(id, SEL))objc_msgSend)(g_zscam.session, sel_registerName("commitConfiguration"));
-    g_zscam.active_tag = tag;
-    g_zscam.active_dev = dev;
-    zscam_photo_gate_on_lens_switch(&g_zscam.photo_gate);
+    if (added_input) {
+        g_zscam.active_tag = tag;
+        id old_dev = g_zscam.active_dev;
+        g_zscam.active_dev = ((id(*)(id, SEL))objc_msgSend)(dev, sel_registerName("retain"));
+        if (old_dev) {
+            ((void(*)(id, SEL))objc_msgSend)(old_dev, sel_registerName("release"));
+        }
+        zscam_photo_gate_on_lens_switch(&g_zscam.photo_gate);
+    }
     zscam_update_ui();
     if (g_zscam.running_desired &&
         !((BOOL(*)(id, SEL))objc_msgSend)(g_zscam.session, sel_registerName("isRunning"))) {
@@ -949,8 +1015,8 @@ static uint64_t zscam_free_disk_bytes(const char *dir_path) {
 }
 
 static void zscam_rec_stop(void) {
-    int was_active = __atomic_exchange_n(&g_zscam.rec_active, 0, __ATOMIC_ACQ_REL);
-    if (!was_active) {
+    int was_active = __atomic_exchange_n(&g_zscam.rec_active, ZSCAM_REC_IDLE, __ATOMIC_ACQ_REL);
+    if (was_active == ZSCAM_REC_IDLE) {
         return;
     }
     zscam_update_ui();
@@ -963,10 +1029,10 @@ static void zscam_rec_stop(void) {
         id ainput = g_zscam.rec_audio_input;
         id path   = g_zscam.rec_path;
         id thumb  = g_zscam.rec_last_thumb;
-        unsigned frames = g_zscam.rec_frames;
+        unsigned frames = __atomic_load_n(&g_zscam.rec_frames, __ATOMIC_RELAXED);
         uint64_t asamples = g_zscam.rec_avmux.audio_samples;
         int64_t drift_ms = zavmux_drift_ms(&g_zscam.rec_avmux);
-        int lens = g_zscam.active_tag;
+        int lens = g_zscam.rec_lens_tag ? g_zscam.rec_lens_tag : 1;
         if (!writer || !input || !path || frames == 0u) {
             fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO abort frames=%u lens=%d\n", frames, lens);
             fflush(stderr);
@@ -1020,9 +1086,16 @@ static void zscam_rec_stop(void) {
                     "UISaveVideoAtPathToSavedPhotosAlbum",
                     "/System/Library/Frameworks/UIKit.framework/UIKit");
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (thumb && g_zscam.thumb_view) {
-                        ((void(*)(id, SEL, id))objc_msgSend)(
-                            g_zscam.thumb_view, sel_registerName("setImage:"), thumb);
+                    if (thumb) {
+                        id old_img = g_zscam.last_photo_img;
+                        g_zscam.last_photo_img = ((id(*)(id, SEL))objc_msgSend)(thumb, sel_registerName("retain"));
+                        if (old_img) {
+                            ((void(*)(id, SEL))objc_msgSend)(old_img, sel_registerName("release"));
+                        }
+                        if (g_zscam.thumb_view) {
+                            ((void(*)(id, SEL, id))objc_msgSend)(
+                                g_zscam.thumb_view, sel_registerName("setImage:"), thumb);
+                        }
                     }
                     if (save_vid) {
                         save_vid(path, nil, NULL, NULL);
@@ -1064,7 +1137,12 @@ static void zscam_rec_stop(void) {
 }
 
 static void zscam_rec_start(void) {
-    if (!g_zscam.rec_queue || __atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+    if (!g_zscam.rec_queue) {
+        return;
+    }
+    int expected = ZSCAM_REC_IDLE;
+    if (!__atomic_compare_exchange_n(&g_zscam.rec_active, &expected, ZSCAM_REC_STARTING,
+                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
     g_zscam.rec_seq++;
@@ -1077,17 +1155,25 @@ static void zscam_rec_start(void) {
         lid_closed, win_ori, g_zscam.active_tag, unmirror_front);
     const long thumb_ui_ori = zizhan_cam_uiimage_orientation_for_exif(exif_ori);
     const int lens_tag = g_zscam.active_tag;
-    /* Phase 58: Serialize all mutable recording state + rec_active=1 strictly on serial rec_queue
-     * so rapid stop->start never races an already-queued zscam_video_sample against the old writer. */
+    zscam_update_ui();
+    /* Phase 58/64: Serialize all mutable recording state on serial rec_queue and atomically
+     * transition STARTING (1) -> RECORDING (2) so rapid double-tap or start->stop never races. */
     dispatch_async(g_zscam.rec_queue, ^{
         zscam_rec_release_writer_locked();
-        g_zscam.rec_frames = 0u;
-        g_zscam.rec_start_us = start_us;
+        __atomic_store_n(&g_zscam.rec_frames, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_zscam.rec_start_us, start_us, __ATOMIC_RELAXED);
         g_zscam.rec_last_frame_us = 0ull;
         g_zscam.rec_last_pts_us = 0ull;
+        g_zscam.rec_lens_tag = lens_tag;
         g_zscam.rec_win_ori = win_ori;
         g_zscam.rec_lid_closed = lid_closed;
         g_zscam.rec_thumb_ui_ori = thumb_ui_ori;
+        if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE) != ZSCAM_REC_STARTING) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                zscam_update_ui();
+            });
+            return;
+        }
         const char *tdir = NULL;
         typedef id (*NsTmpDirFn)(void);
         NsTmpDirFn fn_tmp = (NsTmpDirFn)zscam_dlsym_fw(
@@ -1107,7 +1193,7 @@ static void zscam_rec_start(void) {
             fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO refused low_disk=%lluB (<512MiB)\n",
                     (unsigned long long)free_b);
             fflush(stderr);
-            __atomic_store_n(&g_zscam.rec_active, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_zscam.rec_active, ZSCAM_REC_IDLE, __ATOMIC_RELEASE);
             dispatch_async(dispatch_get_main_queue(), ^{
                 zscam_update_ui();
             });
@@ -1129,7 +1215,11 @@ static void zscam_rec_start(void) {
                     fm, sel_registerName("removeItemAtPath:error:"), path, NULL);
             }
         }
-        __atomic_store_n(&g_zscam.rec_active, 1, __ATOMIC_RELEASE);
+        int exp_start = ZSCAM_REC_STARTING;
+        if (!__atomic_compare_exchange_n(&g_zscam.rec_active, &exp_start, ZSCAM_REC_RECORDING,
+                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            zscam_rec_release_writer_locked();
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             zscam_update_ui();
         });
@@ -1141,7 +1231,7 @@ static void zscam_rec_start(void) {
 
 static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn) {
     (void)self; (void)_cmd; (void)output; (void)conn;
-    if (!sbuf || !__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+    if (!sbuf || __atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE) != ZSCAM_REC_RECORDING) {
         return;
     }
     uint64_t now_us = zscam_mono_us();
@@ -1196,7 +1286,7 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
     size_t h = fn_pb_h(pb);
     size_t bpr = fn_pb_bpr(pb);
     const void *base = fn_pb_base(pb);
-    if (!base || w < 16u || h < 16u || bpr < w * 4u) {
+    if (!base || w < 16u || h < 16u || w > 16384u || h > 16384u || bpr < w * 4u || bpr > 65536u) {
         fn_unlock_pb(pb, 1ull);
         return;
     }
@@ -1244,8 +1334,8 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
             int tkhd_mirror = 0;
             const int unmirror_front = boot_option("zizhan_cam_front_unmirror=1") ? 1 : 0;
             zizhan_cam_video_tkhd_spec(
-                g_zscam.rec_lid_closed, g_zscam.rec_win_ori, g_zscam.active_tag, unmirror_front,
-                &rot_deg, &tkhd_mirror);
+                g_zscam.rec_lid_closed, g_zscam.rec_win_ori, g_zscam.rec_lens_tag ? g_zscam.rec_lens_tag : 1,
+                unmirror_front, &rot_deg, &tkhd_mirror);
             zavmux_tkhd_matrix_t tm;
             zavmux_build_tkhd_transform(rot_deg, tkhd_mirror != 0, (uint32_t)w, (uint32_t)h, &tm);
             const CGAffineTransform xform = CGAffineTransformMake(
@@ -1304,7 +1394,7 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
         g_zscam.rec_audio_input = ain;
         g_zscam.rec_vfmt = vfmt;
         g_zscam.rec_afmt = afmt;
-        g_zscam.rec_start_us = now_us;
+        __atomic_store_n(&g_zscam.rec_start_us, now_us, __ATOMIC_RELAXED);
         zavmux_init(&g_zscam.rec_avmux, now_us, ain != nil);
     }
 
@@ -1367,10 +1457,11 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
                 if (fn_sb_new(kCFAllocatorDefault, bb, g_zscam.rec_vfmt, 1, 1, &ti, 1, &jlen, &out_sb) == 0 && out_sb) {
                     if (((BOOL(*)(id, SEL, void *))objc_msgSend)(
                             g_zscam.rec_input, sel_registerName("appendSampleBuffer:"), out_sb)) {
-                        g_zscam.rec_frames++;
+                        const unsigned next_frames = __atomic_load_n(&g_zscam.rec_frames, __ATOMIC_RELAXED) + 1u;
+                        __atomic_store_n(&g_zscam.rec_frames, next_frames, __ATOMIC_RELAXED);
                         g_zscam.rec_last_frame_us = now_us;
                         g_zscam.rec_last_pts_us = pts_us;
-                        g_zscam.rec_avmux.video_frames = g_zscam.rec_frames;
+                        g_zscam.rec_avmux.video_frames = next_frames;
                         g_zscam.rec_avmux.last_video_pts_us = pts_us;
 
                         /* DU-181/DU-432: Emit matched silent 48 kHz mono 16-bit LPCM chunk on dry=1 path,
@@ -1421,7 +1512,7 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
                             }
                         }
 
-                        if (g_zscam.rec_frames == 1u) {
+                        if (next_frames == 1u) {
                             Class im_cls = objc_lookUpClass("UIImage");
                             if (im_cls) {
                                 id th = ((id(*)(Class, SEL, id))objc_msgSend)(
@@ -1446,20 +1537,21 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
                                 }
                             }
                         }
-                        if ((g_zscam.rec_frames % 5u) == 0u || g_zscam.rec_frames == 1u) {
+                        if ((next_frames % 5u) == 0u || next_frames == 1u) {
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 zscam_update_ui();
                             });
                         }
                         /* DU-183: Disk headroom (<512 MiB every 15 frames), max-frames & 60 s segment cap. */
-                        uint64_t free_b = ((g_zscam.rec_frames % 15u) == 0u)
+                        uint64_t free_b = ((next_frames % 15u) == 0u)
                             ? zscam_free_disk_bytes(g_zscam.rec_dir_buf)
                             : UINT64_MAX;
-                        uint64_t elapsed_us = (now_us >= g_zscam.rec_start_us) ? (now_us - g_zscam.rec_start_us) : 0ull;
-                        int stop_why = zscam_rec_stop_reason(free_b, g_zscam.rec_frames, elapsed_us);
+                        const uint64_t start_us = __atomic_load_n(&g_zscam.rec_start_us, __ATOMIC_ACQUIRE);
+                        uint64_t elapsed_us = (now_us >= start_us) ? (now_us - start_us) : 0ull;
+                        int stop_why = zscam_rec_stop_reason(free_b, next_frames, elapsed_us);
                         if (stop_why != ZSCAM_STOP_NONE) {
                             fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO auto-stop reason=%d frames=%u elapsed_ms=%llu free_mib=%llu\n",
-                                    stop_why, g_zscam.rec_frames,
+                                    stop_why, next_frames,
                                     (unsigned long long)(elapsed_us / 1000ull),
                                     (unsigned long long)(free_b == UINT64_MAX ? 0ull : (free_b >> 20)));
                             fflush(stderr);
@@ -1563,10 +1655,44 @@ static void zscam_photo_save_done(id self, SEL _cmd, id img, id err, void *ctx) 
     }
 }
 
+static void zscam_photo_done_with_gen(uint32_t req_gen, id output, id photo, id err);
+
+static void zscam_photo_delegate_done(id self, SEL _cmd, id output, id photo, id err) {
+    (void)_cmd;
+    uint32_t req_gen = g_zscam.photo_gate.capture_gen;
+    if (self) {
+        Ivar iv = class_getInstanceVariable(object_getClass(self), "_lensGen");
+        if (iv) {
+            memcpy(&req_gen, (const char *)self + ivar_getOffset(iv), sizeof(req_gen));
+        }
+    }
+    zscam_photo_done_with_gen(req_gen, output, photo, err);
+}
+
+static Class zscam_register_photo_delegate_class(void) {
+    Class existing = objc_lookUpClass("ZizhanStockCamPhotoDelegate");
+    if (existing) {
+        return existing;
+    }
+    Class super_cls = objc_lookUpClass("NSObject");
+    if (!super_cls) {
+        return Nil;
+    }
+    Class cls = objc_allocateClassPair(super_cls, "ZizhanStockCamPhotoDelegate", 0);
+    if (!cls) {
+        return Nil;
+    }
+    (void)class_addIvar(cls, "_lensGen", sizeof(uint32_t), 2u, "I");
+    (void)class_addMethod(cls, sel_registerName("captureOutput:didFinishProcessingPhoto:error:"),
+                          (IMP)zscam_photo_delegate_done, "v@:@@@");
+    objc_registerClassPair(cls);
+    return cls;
+}
+
 static void zscam_on_shutter(id self, SEL _cmd) {
     (void)_cmd;
     if (g_zscam.mode == ZSCAM_MODE_VIDEO) {
-        if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE) != ZSCAM_REC_IDLE) {
             zscam_rec_stop();
         } else {
             zscam_rec_start();
@@ -1576,7 +1702,8 @@ static void zscam_on_shutter(id self, SEL _cmd) {
     if (!g_zscam.photo_out) {
         return;
     }
-    if (!zscam_photo_gate_try_begin(&g_zscam.photo_gate, zscam_mono_us())) {
+    uint32_t req_gen = 0u;
+    if (!zscam_photo_gate_try_begin_gen(&g_zscam.photo_gate, zscam_mono_us(), &req_gen)) {
         return;
     }
     if (g_zscam.flash_overlay) {
@@ -1591,23 +1718,41 @@ static void zscam_on_shutter(id self, SEL _cmd) {
     }
     Class set_cls = objc_lookUpClass("AVCapturePhotoSettings");
     if (!set_cls) {
-        (void)zscam_photo_gate_finish_capture(&g_zscam.photo_gate, 0);
+        (void)zscam_photo_gate_finish_capture_gen(&g_zscam.photo_gate, req_gen, 0);
         return;
     }
     id settings = ((id(*)(Class, SEL))objc_msgSend)(set_cls, sel_registerName("photoSettings"));
+    id delegate_obj = self;
+    id proxy = nil;
+    Class pcls = zscam_register_photo_delegate_class();
+    if (pcls) {
+        proxy = ((id(*)(id, SEL))objc_msgSend)(
+            ((id(*)(Class, SEL))objc_msgSend)(pcls, sel_registerName("alloc")),
+            sel_registerName("init"));
+        if (proxy) {
+            Ivar iv = class_getInstanceVariable(pcls, "_lensGen");
+            if (iv) {
+                memcpy((char *)proxy + ivar_getOffset(iv), &req_gen, sizeof(req_gen));
+                delegate_obj = proxy;
+            }
+        }
+    }
     ((void(*)(id, SEL, id, id))objc_msgSend)(
-        g_zscam.photo_out, sel_registerName("capturePhotoWithSettings:delegate:"), settings, self);
+        g_zscam.photo_out, sel_registerName("capturePhotoWithSettings:delegate:"), settings, delegate_obj);
+    if (proxy) {
+        ((void(*)(id, SEL))objc_msgSend)(proxy, sel_registerName("release"));
+    }
 }
 
-static void zscam_photo_done(id self, SEL _cmd, id output, id photo, id err) {
-    (void)self; (void)_cmd; (void)output;
+static void zscam_photo_done_with_gen(uint32_t req_gen, id output, id photo, id err) {
+    (void)output;
     if (!photo || err) {
-        (void)zscam_photo_gate_finish_capture(&g_zscam.photo_gate, 0);
+        (void)zscam_photo_gate_finish_capture_gen(&g_zscam.photo_gate, req_gen, 0);
         return;
     }
     id data = ((id(*)(id, SEL))objc_msgSend)(photo, sel_registerName("fileDataRepresentation"));
     unsigned long len = data ? ((unsigned long(*)(id, SEL))objc_msgSend)(data, sel_registerName("length")) : 0ul;
-    if (!zscam_photo_gate_finish_capture(&g_zscam.photo_gate, (len > 1024ul) ? 1 : 0)) {
+    if (!zscam_photo_gate_finish_capture_gen(&g_zscam.photo_gate, req_gen, (len > 1024ul) ? 1 : 0)) {
         return;
     }
     if (len > 1024ul) {
@@ -1642,6 +1787,12 @@ static void zscam_photo_done(id self, SEL _cmd, id output, id photo, id err) {
     }
 }
 
+static void zscam_photo_done(id self, SEL _cmd, id output, id photo, id err) {
+    (void)self;
+    (void)_cmd;
+    zscam_photo_done_with_gen(g_zscam.photo_gate.capture_gen, output, photo, err);
+}
+
 static void zscam_meta_done(id self, SEL _cmd, id output, id objs, id conn) {
     (void)self; (void)_cmd; (void)output; (void)conn;
     if (!objs || !g_zscam.qr_label) {
@@ -1662,8 +1813,9 @@ static void zscam_meta_done(id self, SEL _cmd, id output, id objs, id conn) {
     }
     const char *utf8 = ((const char *(*)(id, SEL))objc_msgSend)(val, sel_registerName("UTF8String"));
     if (utf8 && utf8[0]) {
+        const size_t qlen = zscam_utf8_truncate_len(utf8, 120u);
         char buf[160];
-        snprintf(buf, sizeof(buf), "二维码: %.120s", utf8);
+        snprintf(buf, sizeof(buf), "二维码: %.*s", (int)qlen, utf8);
         ((void(*)(id, SEL, id))objc_msgSend)(g_zscam.qr_label, sel_registerName("setText:"), zscam_nsstr(buf));
         ((void(*)(id, SEL, BOOL))objc_msgSend)(g_zscam.qr_label, sel_registerName("setHidden:"), NO);
         g_zscam.qr_count++;
@@ -1679,7 +1831,10 @@ static void zscam_on_close_preview(id self, SEL _cmd) {
 }
 
 static void zscam_show_inline_preview(id vc_self) {
-    id img = g_zscam.last_photo_img ? g_zscam.last_photo_img : g_zscam.rec_last_thumb;
+    /* Phase 64: Read main-thread-owned last_photo_img only (video recording transfers its
+     * retained thumbnail into last_photo_img on main queue in zscam_rec_stop's done_blk);
+     * never touch rec_queue-owned rec_last_thumb from the main thread. */
+    id img = g_zscam.last_photo_img;
     if (!img || !vc_self) {
         return;
     }
@@ -1726,11 +1881,11 @@ static void zscam_show_inline_preview(id vc_self) {
  * to UIApplication openURL: photos-redirect://, and finally an inline preview modal so tapping
  * the thumbnail is never a dead no-op. */
 static void zscam_on_open_photos(id self, SEL _cmd) {
+    (void)self;
     (void)_cmd;
-    if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&g_zscam.rec_active, __ATOMIC_ACQUIRE) != ZSCAM_REC_IDLE) {
         return;
     }
-    id vc_ref = self;
     fprintf(stderr, "ZIZHAN_STOCK_CAMERA: OPEN_PHOTOS requested saved=%u videos=%u\n",
             g_zscam.saved_count, g_zscam.saved_videos);
     fflush(stderr);
@@ -1763,12 +1918,12 @@ static void zscam_on_open_photos(id self, SEL _cmd) {
                     fflush(stderr);
                     if (!ok) {
                         dispatch_async(dispatch_get_main_queue(), ^{
-                            zscam_show_inline_preview(vc_ref);
+                            zscam_show_inline_preview(g_zscam.vc);
                         });
                     }
                 });
             } else {
-                zscam_show_inline_preview(vc_ref);
+                zscam_show_inline_preview(g_zscam.vc);
             }
         });
     });
@@ -1890,44 +2045,54 @@ static unsigned long zscam_app_orientations(id self, SEL _cmd, id app, id win) {
 }
 
 static void zizhan_stock_camera_install(const char *progname, bool disabled) {
-    if (g_zscam.installed || disabled || !progname || strcmp(progname, "Camera") != 0) {
+    if (disabled || !progname || strcmp(progname, "Camera") != 0) {
         return;
     }
-    Class eng = objc_lookUpClass("CAMCaptureEngine");
-    Class del = objc_lookUpClass("CAMApplicationDelegate");
-    if (!del) {
+    if (__atomic_load_n(&g_zscam.installed, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_zscam.eng_installed, __ATOMIC_ACQUIRE)) {
         return;
     }
-    if (eng) {
-        Class eng_meta = object_getClass((id)eng);
-        if (eng_meta) {
-            class_replaceMethod(eng_meta, sel_registerName("preheatCaptureResources"),
-                                (IMP)zscam_noop_preheat, "v@:");
+    pthread_mutex_lock(&g_zscam_install_lock);
+    if (!g_zscam.eng_installed) {
+        Class eng = objc_lookUpClass("CAMCaptureEngine");
+        if (eng) {
+            Class eng_meta = object_getClass((id)eng);
+            if (eng_meta) {
+                class_replaceMethod(eng_meta, sel_registerName("preheatCaptureResources"),
+                                    (IMP)zscam_noop_preheat, "v@:");
+                __atomic_store_n(&g_zscam.eng_installed, true, __ATOMIC_RELEASE);
+            }
         }
     }
-    class_replaceMethod(del, sel_registerName("application:willFinishLaunchingWithOptions:"),
-                        (IMP)zscam_app_will_finish, "B@:@@");
-    class_replaceMethod(del, sel_registerName("application:didFinishLaunchingWithOptions:"),
-                        (IMP)zscam_app_did_finish, "B@:@@");
-    class_replaceMethod(del, sel_registerName("applicationDidBecomeActive:"),
-                        (IMP)zscam_app_active, "v@:@");
-    class_replaceMethod(del, sel_registerName("applicationWillEnterForeground:"),
-                        (IMP)zscam_app_active, "v@:@");
-    class_replaceMethod(del, sel_registerName("applicationDidEnterBackground:"),
-                        (IMP)zscam_app_background, "v@:@");
-    class_replaceMethod(del, sel_registerName("applicationWillTerminate:"),
-                        (IMP)zscam_app_background, "v@:@");
-    class_replaceMethod(del, sel_registerName("applicationDidReceiveMemoryWarning:"),
-                        (IMP)zscam_app_mem_warn, "v@:@");
-    class_replaceMethod(del, sel_registerName("applicationWillResignActive:"),
-                        (IMP)zscam_app_noop, "v@:@");
-    class_replaceMethod(del, sel_registerName("window"),
-                        (IMP)zscam_app_window, "@@:");
-    class_replaceMethod(del, sel_registerName("application:supportedInterfaceOrientationsForWindow:"),
-                        (IMP)zscam_app_orientations, "Q@:@@");
-    g_zscam.installed = true;
-    fprintf(stderr, "Pong UI18: 22H374 stock Camera.app UIKit viewfinder takeover installed\n");
-    fflush(stderr);
+    if (!g_zscam.installed) {
+        Class del = objc_lookUpClass("CAMApplicationDelegate");
+        if (del) {
+            class_replaceMethod(del, sel_registerName("application:willFinishLaunchingWithOptions:"),
+                                (IMP)zscam_app_will_finish, "B@:@@");
+            class_replaceMethod(del, sel_registerName("application:didFinishLaunchingWithOptions:"),
+                                (IMP)zscam_app_did_finish, "B@:@@");
+            class_replaceMethod(del, sel_registerName("applicationDidBecomeActive:"),
+                                (IMP)zscam_app_active, "v@:@");
+            class_replaceMethod(del, sel_registerName("applicationWillEnterForeground:"),
+                                (IMP)zscam_app_active, "v@:@");
+            class_replaceMethod(del, sel_registerName("applicationDidEnterBackground:"),
+                                (IMP)zscam_app_background, "v@:@");
+            class_replaceMethod(del, sel_registerName("applicationWillTerminate:"),
+                                (IMP)zscam_app_background, "v@:@");
+            class_replaceMethod(del, sel_registerName("applicationDidReceiveMemoryWarning:"),
+                                (IMP)zscam_app_mem_warn, "v@:@");
+            class_replaceMethod(del, sel_registerName("applicationWillResignActive:"),
+                                (IMP)zscam_app_noop, "v@:@");
+            class_replaceMethod(del, sel_registerName("window"),
+                                (IMP)zscam_app_window, "@@:");
+            class_replaceMethod(del, sel_registerName("application:supportedInterfaceOrientationsForWindow:"),
+                                (IMP)zscam_app_orientations, "Q@:@@");
+            __atomic_store_n(&g_zscam.installed, true, __ATOMIC_RELEASE);
+            fprintf(stderr, "Pong UI18: 22H374 stock Camera.app UIKit viewfinder takeover installed\n");
+            fflush(stderr);
+        }
+    }
+    pthread_mutex_unlock(&g_zscam_install_lock);
 }
 
 static bool g_zscam_disabled;
@@ -1936,7 +2101,9 @@ static const char *g_zscam_progname;
 static void zizhan_stock_camera_image(const struct mach_header *header, intptr_t slide) {
     (void)header;
     (void)slide;
-    if (!g_zscam.installed && !g_zscam_disabled && g_zscam_progname) {
+    if ((!__atomic_load_n(&g_zscam.installed, __ATOMIC_ACQUIRE) ||
+         !__atomic_load_n(&g_zscam.eng_installed, __ATOMIC_ACQUIRE)) &&
+        !g_zscam_disabled && g_zscam_progname) {
         zizhan_stock_camera_install(g_zscam_progname, false);
     }
 }

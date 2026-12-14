@@ -38,13 +38,13 @@ static inline int zizhan_outer_native18_pick_mode_index(const ZizhanCaModeDesc *
         return -1;
     }
     int best = -1;
-    uint32_t best_scale = 0u;
+    uint64_t best_scale = 0ull;
     for (size_t i = 0u; i < count; ++i) {
         const int direct = (modes[i].width == want_w && modes[i].height == want_h);
         const int swapped = (modes[i].width == want_h && modes[i].height == want_w);
         if (direct || swapped) {
             /* Prefer exact orientation match, then higher scale (e.g. @3x for outer). */
-            const uint32_t rank = (direct ? 100u : 10u) + modes[i].preferred_scale;
+            const uint64_t rank = (direct ? 100ull : 10ull) + (uint64_t)modes[i].preferred_scale;
             if (best < 0 || rank > best_scale) {
                 best = (int)i;
                 best_scale = rank;
@@ -238,11 +238,11 @@ static void zizhan_outer_native18_apply_on_main(void *ctx) {
         zizhan_outer_native18_log_uiscreen("init");
     }
 
-    id cur = class_getInstanceMethod(object_getClass(disp), cur_sel)
-                 ? ((id (*)(id, SEL))objc_msgSend)(disp, cur_sel)
-                 : nil;
+    const int has_cur = class_getInstanceMethod(object_getClass(disp), cur_sel) != NULL;
+    id cur = has_cur ? ((id (*)(id, SEL))objc_msgSend)(disp, cur_sel) : nil;
     uint32_t cw = cur ? (uint32_t)((size_t (*)(id, SEL))objc_msgSend)(cur, w_sel) : 0u;
     uint32_t ch = cur ? (uint32_t)((size_t (*)(id, SEL))objc_msgSend)(cur, h_sel) : 0u;
+    uint32_t csc = cur ? (uint32_t)((size_t (*)(id, SEL))objc_msgSend)(cur, sc_sel) : 0u;
 
     int idx = zizhan_outer_native18_pick_mode_index(descs, n, target_mode, 2160u, 1916u);
     if (idx < 0 || !mode_objs[idx]) {
@@ -251,21 +251,21 @@ static void zizhan_outer_native18_apply_on_main(void *ctx) {
         return;
     }
 
-    if (descs[idx].width == cw && descs[idx].height == ch) {
-        fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: already at target=%d (%ux%u)\n",
-                target_mode, cw, ch);
+    if (descs[idx].width == cw && descs[idx].height == ch && descs[idx].preferred_scale == csc) {
+        fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: already at target=%d (%ux%u @%ux)\n",
+                target_mode, cw, ch, csc);
         return;
     }
     if (!class_getInstanceMethod(object_getClass(disp), set_sel)) {
         fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: setCurrentMode: selector missing\n");
         return;
     }
-    fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: switching target=%d %ux%u -> mode[%d] %ux%u @%ux\n",
-            target_mode, cw, ch, idx, descs[idx].width, descs[idx].height, descs[idx].preferred_scale);
+    fprintf(stderr, "ZIZHAN_OUTER_NATIVE18: switching target=%d %ux%u @%ux -> mode[%d] %ux%u @%ux\n",
+            target_mode, cw, ch, csc, idx, descs[idx].width, descs[idx].height, descs[idx].preferred_scale);
     ((void (*)(id, SEL, id))objc_msgSend)(disp, set_sel, mode_objs[idx]);
 
     /* Also log CADisplay post-switch state and UIScreen.mainScreen state */
-    id after = ((id (*)(id, SEL))objc_msgSend)(disp, cur_sel);
+    id after = has_cur ? ((id (*)(id, SEL))objc_msgSend)(disp, cur_sel) : nil;
     uint32_t aw = after ? (uint32_t)((size_t (*)(id, SEL))objc_msgSend)(after, w_sel) : 0u;
     uint32_t ah = after ? (uint32_t)((size_t (*)(id, SEL))objc_msgSend)(after, h_sel) : 0u;
     ZizhanCaRect b = {0, 0, 0, 0};

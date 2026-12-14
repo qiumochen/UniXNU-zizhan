@@ -11,6 +11,7 @@
 #ifndef ZIZHAN_OSLOG18_H
 #define ZIZHAN_OSLOG18_H
 #include <CoreFoundation/CoreFoundation.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,34 +24,53 @@
 
 static char zizhan_oslog_words[4][24];
 static int zizhan_oslog_state;          /* 0 not read yet, 1 off, 2 on */
+static pthread_once_t zizhan_oslog_once = PTHREAD_ONCE_INIT;
+
+static void
+zizhan_oslog_init_once(void)
+{
+    char args[2048];
+    char words[4][24]={{0}};
+    size_t bytes=sizeof(args)-1;
+    int state=1;
+    bool got=(sysctlbyname("kern.zizhan_bootargs",args,&bytes,NULL,0)==0);
+    if (!got) {
+        bytes=sizeof(args)-1;
+        got=(sysctlbyname("kern.bootargs",args,&bytes,NULL,0)==0);
+    }
+    if (got) {
+        if (bytes>=sizeof(args)) bytes=sizeof(args)-1;
+        args[bytes]=0;
+        const char *scan=args;
+        const char *option=NULL;
+        while ((scan=strstr(scan,"zizhan_oslog="))!=NULL) {
+            if (scan==args || scan[-1]==' ' || scan[-1]=='\t') {
+                option=scan+13;
+                break;
+            }
+            scan+=13;
+        }
+        if (option) {
+            for (unsigned word=0;word<4 && *option && *option!=' ' && *option!='\t';word++) {
+                unsigned n=0;
+                while (*option && *option!=' ' && *option!='\t' && *option!=',' && n<sizeof(words[0])-1) words[word][n++]=*option++;
+                while (*option && *option!=' ' && *option!='\t' && *option!=',') option++;
+                if (*option==',') option++;
+                if (n) state=2;
+            }
+        }
+    }
+    memcpy(zizhan_oslog_words,words,sizeof(words));
+    __atomic_store_n(&zizhan_oslog_state,state,__ATOMIC_RELEASE);
+}
 
 static bool
 zizhan_oslog_on(void)
 {
     int state=__atomic_load_n(&zizhan_oslog_state,__ATOMIC_ACQUIRE);
     if (state) return state==2;
-    static char args[2048];
-    char words[4][24]={{0}};
-    size_t bytes=sizeof(args)-1;
-    state=1;
-    if (!sysctlbyname("kern.zizhan_bootargs",args,&bytes,NULL,0) || ((bytes=sizeof(args)-1),!sysctlbyname("kern.bootargs",args,&bytes,NULL,0))) {
-        args[sizeof(args)-1]=0;
-        const char *option=strstr(args,"zizhan_oslog=");
-        if (option && (option==args || option[-1]==' ')) {
-            option+=13;
-            for (unsigned word=0;word<4 && *option && *option!=' ';word++) {
-                unsigned n=0;
-                while (*option && *option!=' ' && *option!=',' && n<sizeof(words[0])-1) words[word][n++]=*option++;
-                while (*option && *option!=' ' && *option!=',') option++;
-                if (*option==',') option++;
-                if (n) state=2;
-            }
-        }
-    }
-    /* several threads may get here at once: they all write the same words, then the same state */
-    memcpy(zizhan_oslog_words,words,sizeof(words));
-    __atomic_store_n(&zizhan_oslog_state,state,__ATOMIC_RELEASE);
-    return state==2;
+    (void)pthread_once(&zizhan_oslog_once,zizhan_oslog_init_once);
+    return __atomic_load_n(&zizhan_oslog_state,__ATOMIC_ACQUIRE)==2;
 }
 
 static void
@@ -67,12 +87,25 @@ zizhan_oslog_print(const char *format,const uint8_t *buffer,uint32_t size)
         if (*p=='%') {line[out++]=*p++;continue;}
         if (*p=='{') {while (*p && *p!='}') p++;if (*p) p++;}
         int precision=-1;
+        bool in_prec=false;
         while (*p && strchr("-+ #0123456789.*",*p)) {
-            if (*p=='*' && left && at+2<=size && at+2+buffer[at+1]<=size) {   /* a count argument */
-                if (buffer[at+1]>=4) memcpy(&precision,buffer+at+2,4);
-                at+=2u+buffer[at+1];left--;
+            if (*p=='.') {
+                in_prec=true;
+                precision=0;
+                p++;
+                continue;
             }
-            if (*p=='.' && p[1]>='0' && p[1]<='9') precision=p[1]-'0';
+            if (*p=='*' && left && at+2<=size && at+2+buffer[at+1]<=size) {   /* width or precision count arg */
+                int arg_val=-1;
+                if (buffer[at+1]>=4) memcpy(&arg_val,buffer+at+2,4);
+                if (in_prec) precision=arg_val;
+                at+=2u+buffer[at+1];left--;
+                p++;
+                continue;
+            }
+            if (in_prec && *p>='0' && *p<='9') {
+                if (precision<10000) precision=precision*10+(*p-'0');
+            }
             p++;
         }
         while (*p && strchr("hlqjzt",*p)) p++;
@@ -86,7 +119,8 @@ zizhan_oslog_print(const char *format,const uint8_t *buffer,uint32_t size)
         at+=2u+bytes;left--;
         if (conversion=='s') {
             if (precision==0) continue;
-            if (type==2 && value) PUT("%.160s",(const char *)(uintptr_t)value); else PUT("<s>");
+            int lim=(precision>0 && precision<160)?precision:160;
+            if (type==2 && value) PUT("%.*s",lim,(const char *)(uintptr_t)value); else PUT("<s>");
         } else if (conversion=='@') {
             CFStringRef text=type==4 && value?CFCopyDescription((CFTypeRef)(uintptr_t)value):NULL;
             char shown[160]="<object>";
@@ -179,7 +213,8 @@ zizhan_os_log_impl(void *dso,void *log,uint8_t type,const char *format,uint8_t *
 {
     zizhan_oslog_tap(format,buffer,size);
     /* a tail call: the original records its caller's return address */
-    __attribute__((musttail)) return zizhan_oslog_original[0](dso,log,type,format,buffer,size);
+    zizhan_oslog_fn orig=__atomic_load_n(&zizhan_oslog_original[0],__ATOMIC_ACQUIRE);
+    __attribute__((musttail)) return orig(dso,log,type,format,buffer,size);
 }
 
 static void
@@ -187,7 +222,8 @@ zizhan_os_log_error_impl(void *dso,void *log,uint8_t type,const char *format,uin
 {
     zizhan_oslog_tap(format,buffer,size);
     /* a tail call: the original records its caller's return address */
-    __attribute__((musttail)) return zizhan_oslog_original[1](dso,log,type,format,buffer,size);
+    zizhan_oslog_fn orig=__atomic_load_n(&zizhan_oslog_original[1],__ATOMIC_ACQUIRE);
+    __attribute__((musttail)) return orig(dso,log,type,format,buffer,size);
 }
 
 static void
@@ -195,7 +231,8 @@ zizhan_os_log_debug_impl(void *dso,void *log,uint8_t type,const char *format,uin
 {
     zizhan_oslog_tap(format,buffer,size);
     /* a tail call: the original records its caller's return address */
-    __attribute__((musttail)) return zizhan_oslog_original[2](dso,log,type,format,buffer,size);
+    zizhan_oslog_fn orig=__atomic_load_n(&zizhan_oslog_original[2],__ATOMIC_ACQUIRE);
+    __attribute__((musttail)) return orig(dso,log,type,format,buffer,size);
 }
 
 /* Not for a null log: callers pass one and rely on "not enabled" to skip the call (CoreTelephony's CCMonitor did, and

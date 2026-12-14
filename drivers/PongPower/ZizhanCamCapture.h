@@ -387,7 +387,7 @@ struct SmmuCamCtx {
 
   void teardown() {
     if (installed || state.cb_active || state.smr_dirty || actlr_dirty) {
-      if (pong_smmu_lease_lock()) {
+      if (smmu.va && pong_smmu_lease_lock()) {
         ArmSmmu4KIo io = {this, smmu.len, rd32, rd64, wr32, wr64, bar, 1};
         ArmSmmu4KProgramResult dis{};
         if (state.smr_dirty) {
@@ -399,8 +399,10 @@ struct SmmuCamCtx {
         }
         if (actlr_dirty && !state.cb_active) {
           const size_t owned_cb = (pages + bank) * 4096;
-          smmu.w(owned_cb + 0x04u, old_actlr);
-          actlr_dirty = false;
+          if ((smmu.r(owned_cb) & 1u) == 0u) {
+            smmu.w(owned_cb + 0x04u, old_actlr);
+            actlr_dirty = false;
+          }
         }
         if (state.smr_dirty) {
           smmu.w(0x800 + 4 * slot, old_smr);
@@ -412,9 +414,10 @@ struct SmmuCamCtx {
               slot, bank, dis.disabled_verified, state.retain_tables);
       } else {
         zizhan_cam_smmu_force_retain(&state);
-        IOLog("ZIZHAN_CAM_CAP: SMMU teardown lease unavailable; quarantining tables pa=0x%llx\n", table_pa);
+        IOLog("ZIZHAN_CAM_CAP: SMMU teardown lease/mmio unavailable; quarantining tables pa=0x%llx\n", table_pa);
       }
       installed = false;
+      actlr_dirty = false;
     }
     if (tables) {
       if (zizhan_cam_smmu_free_or_quarantine(&state, &gCamSmmuQuarantined)) {

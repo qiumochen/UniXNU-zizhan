@@ -38,7 +38,10 @@ static void app_network_text(id value,const char *field,unsigned sequence)
 
 static id app_network_task(id self,SEL selector,id value,app_network_completion completion,bool request)
 {
-    id (*original)(id,SEL,id,app_network_completion)=request?app_network_request_original:app_network_url_original;
+    id (*original)(id,SEL,id,app_network_completion)=request
+        ?__atomic_load_n(&app_network_request_original,__ATOMIC_ACQUIRE)
+        :__atomic_load_n(&app_network_url_original,__ATOMIC_ACQUIRE);
+    if(!original)return nil;
     if(!completion)return original(self,selector,value,completion);
     unsigned sequence=__atomic_add_fetch(&app_network_sequence,1,__ATOMIC_RELAXED);
     if(sequence>32)return original(self,selector,value,completion);
@@ -86,7 +89,11 @@ static void app_task_sample(void *context)
 
 static id app_network_plain_task(id self,SEL selector,id value,bool request)
 {
-    id task=(request?app_network_plain_request_original:app_network_plain_url_original)(self,selector,value);
+    id (*original)(id,SEL,id)=request
+        ?__atomic_load_n(&app_network_plain_request_original,__ATOMIC_ACQUIRE)
+        :__atomic_load_n(&app_network_plain_url_original,__ATOMIC_ACQUIRE);
+    if(!original)return nil;
+    id task=original(self,selector,value);
     unsigned sequence=__atomic_add_fetch(&app_network_sequence,1,__ATOMIC_RELAXED);
     if(sequence<=32) {
         app_network_text(app_diag_get(request?app_diag_get(value,"URL"):value,"absoluteString"),"network-delegate-url",sequence);
@@ -106,27 +113,33 @@ static id app_network_plain_url(id self,SEL selector,id value)
 
 static id app_xpc_service(id self,SEL selector,id name)
 {
-    id connection=app_xpc_service_original(self,selector,name);
-    if(connection)objc_setAssociatedObject(connection,&app_xpc_name_key,name,OBJC_ASSOCIATION_COPY_NONATOMIC);
+    id (*original)(id,SEL,id)=__atomic_load_n(&app_xpc_service_original,__ATOMIC_ACQUIRE);
+    if(!original)return nil;
+    id connection=original(self,selector,name);
+    if(connection)objc_setAssociatedObject(connection,&app_xpc_name_key,name,OBJC_ASSOCIATION_COPY);
     unsigned sequence=__atomic_add_fetch(&app_xpc_sequence,1,__ATOMIC_RELAXED);
     if(sequence<=64)app_network_text(name,"xpc-service",sequence);
     return connection;
 }
 static id app_xpc_mach(id self,SEL selector,id name,unsigned long long options)
 {
-    id connection=app_xpc_mach_original(self,selector,name,options);
-    if(connection)objc_setAssociatedObject(connection,&app_xpc_name_key,name,OBJC_ASSOCIATION_COPY_NONATOMIC);
+    id (*original)(id,SEL,id,unsigned long long)=__atomic_load_n(&app_xpc_mach_original,__ATOMIC_ACQUIRE);
+    if(!original)return nil;
+    id connection=original(self,selector,name,options);
+    if(connection)objc_setAssociatedObject(connection,&app_xpc_name_key,name,OBJC_ASSOCIATION_COPY);
     unsigned sequence=__atomic_add_fetch(&app_xpc_sequence,1,__ATOMIC_RELAXED);
     if(sequence<=64)app_network_text(name,"xpc-mach-service",sequence);
     return connection;
 }
 static id app_xpc_proxy(id self,SEL selector,void(^handler)(id))
 {
-    if(!handler)return app_xpc_proxy_original(self,selector,handler);
+    id (*original)(id,SEL,void(^)(id))=__atomic_load_n(&app_xpc_proxy_original,__ATOMIC_ACQUIRE);
+    if(!original)return nil;
+    if(!handler)return original(self,selector,handler);
     unsigned sequence=__atomic_add_fetch(&app_xpc_sequence,1,__ATOMIC_RELAXED);
-    if(sequence>64)return app_xpc_proxy_original(self,selector,handler);
+    if(sequence>64)return original(self,selector,handler);
     app_network_text(objc_getAssociatedObject(self,&app_xpc_name_key),"xpc-proxy-service",sequence);
-    return app_xpc_proxy_original(self,selector,^(id error){
+    return original(self,selector,^(id error){
         app_network_text(app_diag_get(error,"domain"),"xpc-error-domain",sequence);
         app_network_text(app_diag_get(error,"localizedDescription"),"xpc-error-description",sequence);
         handler(error);
@@ -162,9 +175,11 @@ static void app_network_start(const char *process)
         free(result);free(first);free(second);
         if(!valid){fprintf(stderr,"Zizhan Net18 %s: SKIP unavailable/incompatible %s\n",process,selectors[i]);continue;}
         IMP original=method_getImplementation(method);
-        if(i==0)app_network_request_original=(__typeof__(app_network_request_original))original;
-        else app_network_url_original=(__typeof__(app_network_url_original))original;
-        method_setImplementation(method,wrappers[i]);
+        if(original!=wrappers[i]) {
+            if(i==0)__atomic_store_n(&app_network_request_original,(__typeof__(app_network_request_original))original,__ATOMIC_RELEASE);
+            else __atomic_store_n(&app_network_url_original,(__typeof__(app_network_url_original))original,__ATOMIC_RELEASE);
+            method_setImplementation(method,wrappers[i]);
+        }
         fprintf(stderr,"Zizhan Net18 %s: observing original %s ABI=%s\n",process,selectors[i],method_getTypeEncoding(method));
     }
     const char *plain_names[]={"dataTaskWithRequest:","dataTaskWithURL:"};
@@ -176,17 +191,40 @@ static void app_network_start(const char *process)
         bool valid=result && result[0]=='@' && argument && argument[0]=='@';free(result);free(argument);
         if(!valid)continue;
         IMP original=method_getImplementation(method);
-        if(i==0)app_network_plain_request_original=(__typeof__(app_network_plain_request_original))original;
-        else app_network_plain_url_original=(__typeof__(app_network_plain_url_original))original;
-        method_setImplementation(method,plain_wrappers[i]);
+        if(original!=plain_wrappers[i]) {
+            if(i==0)__atomic_store_n(&app_network_plain_request_original,(__typeof__(app_network_plain_request_original))original,__ATOMIC_RELEASE);
+            else __atomic_store_n(&app_network_plain_url_original,(__typeof__(app_network_plain_url_original))original,__ATOMIC_RELEASE);
+            method_setImplementation(method,plain_wrappers[i]);
+        }
         fprintf(stderr,"Zizhan Net18 %s: observing original delegate %s\n",process,plain_names[i]);
     }
     Class connection=objc_lookUpClass("NSXPCConnection");
     Method service=connection?class_getInstanceMethod(connection,sel_registerName("initWithServiceName:")):NULL;
     Method mach=connection?class_getInstanceMethod(connection,sel_registerName("initWithMachServiceName:options:")):NULL;
     Method proxy=connection?class_getInstanceMethod(connection,sel_registerName("remoteObjectProxyWithErrorHandler:")):NULL;
-    if(app_network_abi(service,1,"@",NULL))app_xpc_service_original=(__typeof__(app_xpc_service_original))method_setImplementation(service,(IMP)app_xpc_service);
-    if(app_network_abi(mach,2,"@","Q"))app_xpc_mach_original=(__typeof__(app_xpc_mach_original))method_setImplementation(mach,(IMP)app_xpc_mach);
-    if(app_network_abi(proxy,1,"@?",NULL))app_xpc_proxy_original=(__typeof__(app_xpc_proxy_original))method_setImplementation(proxy,(IMP)app_xpc_proxy);
-    fprintf(stderr,"Zizhan Net18 %s: original XPC observers service=%d mach=%d proxy=%d\n",process,app_xpc_service_original!=NULL,app_xpc_mach_original!=NULL,app_xpc_proxy_original!=NULL);
+    if(app_network_abi(service,1,"@",NULL)) {
+        IMP orig=method_getImplementation(service);
+        if(orig!=(IMP)app_xpc_service) {
+            __atomic_store_n(&app_xpc_service_original,(__typeof__(app_xpc_service_original))orig,__ATOMIC_RELEASE);
+            (void)method_setImplementation(service,(IMP)app_xpc_service);
+        }
+    }
+    if(app_network_abi(mach,2,"@","Q")) {
+        IMP orig=method_getImplementation(mach);
+        if(orig!=(IMP)app_xpc_mach) {
+            __atomic_store_n(&app_xpc_mach_original,(__typeof__(app_xpc_mach_original))orig,__ATOMIC_RELEASE);
+            (void)method_setImplementation(mach,(IMP)app_xpc_mach);
+        }
+    }
+    if(app_network_abi(proxy,1,"@?",NULL)) {
+        IMP orig=method_getImplementation(proxy);
+        if(orig!=(IMP)app_xpc_proxy) {
+            __atomic_store_n(&app_xpc_proxy_original,(__typeof__(app_xpc_proxy_original))orig,__ATOMIC_RELEASE);
+            (void)method_setImplementation(proxy,(IMP)app_xpc_proxy);
+        }
+    }
+    fprintf(stderr,"Zizhan Net18 %s: original XPC observers service=%d mach=%d proxy=%d\n",process,
+        __atomic_load_n(&app_xpc_service_original,__ATOMIC_ACQUIRE)!=NULL,
+        __atomic_load_n(&app_xpc_mach_original,__ATOMIC_ACQUIRE)!=NULL,
+        __atomic_load_n(&app_xpc_proxy_original,__ATOMIC_ACQUIRE)!=NULL);
 }

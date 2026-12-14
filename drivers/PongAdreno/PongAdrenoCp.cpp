@@ -11,6 +11,7 @@
 #include "submit/AdrenoPM4.h"
 #include "submit/ZizhanGpuWindows.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/clock.h>
@@ -55,6 +56,9 @@ struct Device {
     PongZapState zap{};
     unsigned output_bits=0;
     uint32_t alias_scratch[262144]{};
+    IOLock *health_lock=nullptr;
+    uint32_t health_us=500;
+    uint64_t last_health_poll_us=0;
     bool prepared=false,started=false,poisoned=false,irq_attached=false;
 };
 Device *gpu;
@@ -73,14 +77,26 @@ static int idle(void *)
 }
 static void note(const char *phase,unsigned result,uint64_t a=0,uint64_t b=0)
 {gpu->ops.record(phase,result,a,b);}
-static uint32_t rd(uint32_t reg) {uint32_t v=0;if(gpu->ops.registers.read32(gpu->ops.registers.cookie,reg,&v))gpu->poisoned=true;return v;}
+static bool gpu_is_poisoned()
+{
+    return !gpu || __atomic_load_n(&gpu->poisoned, __ATOMIC_ACQUIRE);
+}
+static void gpu_mark_poisoned()
+{
+    if (gpu) {
+        __atomic_store_n(&gpu->poisoned, true, __ATOMIC_RELEASE);
+    }
+}
+static uint32_t rd(uint32_t reg) {uint32_t v=0;if(gpu->ops.registers.read32(gpu->ops.registers.cookie,reg,&v)){gpu_mark_poisoned();}return v;}
 static bool wr(uint32_t reg,uint32_t value) {return !gpu->ops.registers.write32(gpu->ops.registers.cookie,reg,value);}
 static bool wr64(uint32_t reg,uint64_t value) {return wr(reg,uint32_t(value)) && wr(reg+1,uint32_t(value>>32));}
-static uint32_t sr(size_t at) {uint32_t v=0;if(gpu->ops.smmu.read32(gpu->ops.smmu.cookie,at,&v))gpu->poisoned=true;return v;}
+static uint32_t sr(size_t at) {uint32_t v=0;if(gpu->ops.smmu.read32(gpu->ops.smmu.cookie,at,&v)){gpu_mark_poisoned();}return v;}
 static bool sw(size_t at,uint32_t v) {return !gpu->ops.smmu.write32(gpu->ops.smmu.cookie,at,v);}
-static bool faulted()
+static bool faulted_locked()
 {
-    if(!gpu || gpu->poisoned)return true;
+    if (gpu_is_poisoned()) {
+        return true;
+    }
     const auto *p=gpu->context.programResult();
     uint32_t fsr=sr(p->context_offset+0x58),global=sr(0x48),irq=rd(GEN7_RBBM_INT_0_STATUS),cp=rd(GEN7_CP_HW_FAULT);
     /* Use the same CP substatus decoder as the IRQ owner. PM4 completion and
@@ -89,7 +105,8 @@ static bool faulted()
     const uint32_t flags=NativeAdrenoIrq::classify(irq,cp_status);
     const uint32_t captured=__atomic_load_n(&gpu->irq_fatal,__ATOMIC_ACQUIRE);
     if((fsr&SmmuContextFaultMask) || global || (flags&NativeAdrenoIrqFatal) || cp || captured) {
-        gpu->poisoned=true;gpu->status.noteFault();
+        gpu_mark_poisoned();
+        gpu->status.noteFault();
         note("CP/SMMU fault; retain BOs",1,(uint64_t(fsr)<<32)|global,(uint64_t(irq|captured)<<32)|cp);
         const uint32_t cause=cp_status|__atomic_load_n(&gpu->irq_cp_status,__ATOMIC_ACQUIRE);
         const uint32_t protect=__atomic_load_n(&gpu->irq_protect_status,__ATOMIC_ACQUIRE)|
@@ -99,40 +116,64 @@ static bool faulted()
         /* Nothing gen7's opcode-error callback selects SQE_STAT index1.
          * Capture once after poisoning, never on healthy submissions. */
         if(cause&(1u<<13)) {
-            if(wr(GEN7_CP_BV_SQE_STAT_ADDR,1))note("BV opcode at fatal error",cause,rd(GEN7_CP_BV_SQE_STAT_DATA));
+            if(wr(GEN7_CP_BV_SQE_STAT_ADDR,1)) {
+                note("BV opcode at fatal error",cause,rd(GEN7_CP_BV_SQE_STAT_DATA));
+            }
         }
         if(cause&1u) {
-            if(wr(GEN7_CP_SQE_STAT_ADDR,1))note("BR opcode at fatal error",cause,rd(GEN7_CP_SQE_STAT_DATA));
+            if(wr(GEN7_CP_SQE_STAT_ADDR,1)) {
+                note("BR opcode at fatal error",cause,rd(GEN7_CP_SQE_STAT_DATA));
+            }
         }
-        if(fsr&SmmuContextFaultMask)
+        if(fsr&SmmuContextFaultMask) {
             note("GPU fault FAR/syndrome",fsr,(uint64_t(sr(p->context_offset+0x64))<<32)|sr(p->context_offset+0x60),
                 (uint64_t(sr(p->context_offset+0x68))<<32)|sr(p->context_offset+0x6c));
+        }
     }
-    return gpu->poisoned;
+    return gpu_is_poisoned();
+}
+static bool faulted()
+{
+    if (!gpu) {
+        return true;
+    }
+    if (gpu->health_lock) {
+        IOLockLock(gpu->health_lock);
+        const bool bad = faulted_locked();
+        IOLockUnlock(gpu->health_lock);
+        return bad;
+    }
+    return faulted_locked();
 }
 static bool client_healthy()
 {
-    if(!gpu || !gpu->started) {
+    if (!gpu || !__atomic_load_n(&gpu->started, __ATOMIC_ACQUIRE)) {
         return false;
     }
-    static int health_init = 0;
-    static uint32_t health_us = 500;
-    static uint64_t last_poll_us = 0;
-    if (!health_init) {
-        PE_parse_boot_argn("pong_gpu_health_us", &health_us, sizeof(health_us));
-        if (health_us > 5000u) {
-            health_us = 5000u;
-        }
-        health_init = 1;
-    }
-    const uint64_t cur_us = now(nullptr);
-    const uint64_t prev_us = __atomic_load_n(&last_poll_us, __ATOMIC_RELAXED);
+    const bool pois = gpu_is_poisoned();
     const uint32_t irq_fat = __atomic_load_n(&gpu->irq_fatal, __ATOMIC_ACQUIRE);
-    if (!zizhan_adreno_perf::should_poll_hw_health(gpu->poisoned, irq_fat, cur_us, prev_us, health_us)) {
+    const uint64_t cur_us = now(nullptr);
+    const uint64_t prev_us = __atomic_load_n(&gpu->last_health_poll_us, __ATOMIC_ACQUIRE);
+    if (!zizhan_adreno_perf::should_poll_hw_health(pois, irq_fat, cur_us, prev_us, gpu->health_us)) {
         return true;
     }
-    __atomic_store_n(&last_poll_us, cur_us, __ATOMIC_RELAXED);
-    return !faulted();
+    if (gpu->health_lock) {
+        IOLockLock(gpu->health_lock);
+    }
+    const uint64_t cur2_us = now(nullptr);
+    const uint64_t prev2_us = __atomic_load_n(&gpu->last_health_poll_us, __ATOMIC_ACQUIRE);
+    const uint32_t irq_fat2 = __atomic_load_n(&gpu->irq_fatal, __ATOMIC_ACQUIRE);
+    bool healthy = true;
+    if (zizhan_adreno_perf::should_poll_hw_health(gpu_is_poisoned(), irq_fat2, cur2_us, prev2_us, gpu->health_us)) {
+        healthy = !faulted_locked();
+        if (healthy) {
+            __atomic_store_n(&gpu->last_health_poll_us, cur2_us, __ATOMIC_RELEASE);
+        }
+    }
+    if (gpu->health_lock) {
+        IOLockUnlock(gpu->health_lock);
+    }
+    return healthy;
 }
 extern "C" void pong_gpu_stall_snapshot(void)
 {
@@ -156,8 +197,6 @@ static void interrupt(void *)
 {
     NativeAdrenoIrqResult result={};
     const IOReturn status=gpu->irq.handle(&result);
-    __atomic_fetch_add(&gpu->irq_count,1,__ATOMIC_RELEASE);
-    thread_wakeup(event_t(&gpu->irq_count));
     if(status || (result.flags&NativeAdrenoIrqFatal)) {
         __atomic_fetch_or(&gpu->irq_cp_status,result.cp_status,__ATOMIC_RELAXED);
         __atomic_fetch_or(&gpu->irq_protect_status,result.protect_status,__ATOMIC_RELAXED);
@@ -165,10 +204,13 @@ static void interrupt(void *)
         gpu->ops.registers.write32(gpu->ops.registers.cookie,GEN7_RBBM_INT_0_MASK,0);
         gpu->ops.registers.barrier(gpu->ops.registers.cookie);
     }
+    __atomic_fetch_add(&gpu->irq_count,1,__ATOMIC_RELEASE);
+    thread_wakeup(event_t(&gpu->irq_count));
 }
 static bool peek_fence_line(uint32_t *submitted_out,uint32_t *retired_out)
 {
-    if(!gpu || !gpu->started || gpu->poisoned || gpu->ring.poisoned()) {
+    if(!gpu || !__atomic_load_n(&gpu->started,__ATOMIC_ACQUIRE) || gpu_is_poisoned() ||
+       __atomic_load_n(&gpu->irq_fatal,__ATOMIC_ACQUIRE)!=0u || gpu->ring.poisoned()) {
         return false;
     }
     volatile uint32_t *fp=gpu->ring.fencePage();
@@ -211,7 +253,8 @@ extern "C" int pong_adreno_wait_fence_kern(uint32_t fence_mode,uint32_t swap_fen
         /* Event-driven sleep on SPI 332 irq_count with re-check against lost wakeups. */
         while(zizhan_zc_fence::needs_wait(target,retired)) {
             const uint64_t elapsed_us=now(nullptr)-t0_us;
-            if(elapsed_us>=timeout_us || gpu->poisoned || gpu->ring.poisoned()) {
+            if(elapsed_us>=timeout_us || gpu_is_poisoned() ||
+               __atomic_load_n(&gpu->irq_fatal,__ATOMIC_ACQUIRE)!=0u || gpu->ring.poisoned()) {
                 break;
             }
             const bool can_sleep=!force_spin && gpu->irq_attached &&
@@ -229,7 +272,7 @@ extern "C" int pong_adreno_wait_fence_kern(uint32_t fence_mode,uint32_t swap_fen
                 target=zizhan_zc_fence::poll_target(fence_mode,target,latest);
                 if(!zizhan_zc_fence::needs_wait(target,retired) ||
                    __atomic_load_n(&gpu->irq_count,__ATOMIC_ACQUIRE)!=irq_before ||
-                   gpu->poisoned) {
+                   gpu_is_poisoned() || __atomic_load_n(&gpu->irq_fatal,__ATOMIC_ACQUIRE)!=0u) {
                     thread_wakeup(event_t(&gpu->irq_count));
                 }
                 thread_block(THREAD_CONTINUE_NULL);
@@ -551,8 +594,21 @@ IOReturn PongAdrenoCpStart(PongGpuGmuDevice *gmu)
     NativeAdrenoTimeIo timer={gpu->ops.registers.cookie,gpu->ops.registers.read32};
     if(!status)status=gpu->timer.attach(&timer,NativeAdrenoTimeCp);
     uint64_t ticks=0;if(!status)status=gpu->timer.read(&ticks);
-    if(status || !ticks)return status?status:kIOReturnNotReady;
-    gpu->started=true;native_adreno_wc_enabled=1;
+    if(status || !ticks) {
+        return status ? status : kIOReturnNotReady;
+    }
+    if (!gpu->health_lock) {
+        gpu->health_lock = IOLockAlloc();
+    }
+    uint32_t health_us = 500u;
+    (void)PE_parse_boot_argn("pong_gpu_health_us", &health_us, sizeof(health_us));
+    if (health_us > 5000u) {
+        health_us = 5000u;
+    }
+    gpu->health_us = health_us;
+    __atomic_store_n(&gpu->last_health_poll_us, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gpu->started, true, __ATOMIC_RELEASE);
+    native_adreno_wc_enabled=1;
     gpu->backend={&gpu->vm,&gpu->submit,&gpu->ring,&gpu->timer,&gpu->status,{nullptr,now,idle},
         {PongAdrenoChipId,PongAdrenoGmemBytes,0,0x1fffffffff000ULL,0x20000000,0xA0000000,
          PongAdrenoHighestBankBit,6,1,4,NativeAdrenoDeviceClientIova,0},gpu->output_bits,client_healthy};

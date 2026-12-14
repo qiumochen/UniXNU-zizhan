@@ -283,16 +283,17 @@ ZIZHAN_SE_INLINE int zizhan_se_signal(ZizhanSharedEventTable *t,
         }
         if (s->signaled_value >= t->waiters[w].target_value) {
             const uint32_t li = t->waiters[w].listener_idx;
-            if (li < ZIZHAN_SE_MAX_LISTENERS && t->listeners[li].in_use &&
-                out_deliveries && count < max_deliveries) {
+            if (li >= ZIZHAN_SE_MAX_LISTENERS || !t->listeners[li].in_use) {
+                t->waiters[w].in_use = 0u;
+            } else if (out_deliveries && count < max_deliveries) {
                 out_deliveries[count].event_id = event_id;
                 out_deliveries[count].client_id = t->listeners[li].client_id;
                 out_deliveries[count].wake_port = t->listeners[li].wake_port;
                 out_deliveries[count].reached_value = s->signaled_value;
                 out_deliveries[count].block_cookie = t->waiters[w].block_cookie;
                 ++count;
+                t->waiters[w].in_use = 0u;
             }
-            t->waiters[w].in_use = 0u;
         }
     }
     *out_delivery_count = count;

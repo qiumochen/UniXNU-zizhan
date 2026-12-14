@@ -79,7 +79,7 @@ static void start(void *iokit,unsigned service,id<MTLDevice> device)
     status=call(connection,PongScanoutMode,nullptr,0,&mode,&size);
     if(status || size!=sizeof(mode) || mode.version!=1 || mode.format!=PongScanoutBgra ||
        !mode.width || !mode.height || mode.width>16384 || mode.height>16384 ||
-       mode.stride<mode.width*4 || mode.bytes<mode.stride*mode.height) {
+       mode.stride<mode.width*4 || mode.stride>mode.bytes/mode.height) {
         close(connection);report("scanout mode refused",status?:-1);return;
     }
     uint64_t address=0,length=0;

@@ -47,6 +47,7 @@ struct SpiOwner {uint32_t id;void (*handler)(void *);void *context;uint64_t coun
 static SpiOwner gSpi[64];
 static uint32_t gSpiUsed,gSpiRegistering;
 static uint32_t gOwnedSpis[ARMCPU_SLEEP_SPI_WORDS];
+static uint32_t gAwakeEnabledSpis[ARMCPU_SLEEP_SPI_WORDS];
 static uintptr_t gDist;
 static uint64_t gBootAffinity;
 static uint64_t gCounterHz = 19200000ULL;
@@ -500,9 +501,13 @@ void ArmCpu::interrupt(void)
       owner->handler(owner->context);
       __asm__ volatile("dsb sy":::"memory");
       // The device callback clears its level source before GIC EOI/unmask.
+      // Respect armcpu_spi_set_awake_enable(intid, false) called by the handler
+      // (e.g., level-triggered wake IRQ) or concurrently before device power-off.
       __asm__ volatile("msr icc_eoir1_el1, %0\n\tisb"::"r"(id):"memory");
-      write32(dist,0x100+word,bit);
-      __asm__ volatile("dsb sy":::"memory");
+      if ((__atomic_load_n(&gAwakeEnabledSpis[intid / 32], __ATOMIC_ACQUIRE) & bit) != 0) {
+        write32(dist, 0x100 + word, bit);
+        __asm__ volatile("dsb sy" ::: "memory");
+      }
       continue;
     } else {
       panic("ArmCpu: unexpected PPI %u", intid);
@@ -518,9 +523,19 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(v
   if(!gDist || !armcpu_gic_ready || !handler)return kIOReturnNotReady;
   const unsigned count=((read32(gDist,4)&31)+1)*32;
   if(intid<32 || intid>=1020 || intid>=count)return kIOReturnBadArgument;
-  uint32_t unlocked=0;
-  if(!__atomic_compare_exchange_n(&gSpiRegistering,&unlocked,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
+  bool acquired = false;
+  for (unsigned tries = 0; tries < 2000; ++tries) {
+    uint32_t unlocked = 0;
+    if (__atomic_compare_exchange_n(&gSpiRegistering, &unlocked, 1, false,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      acquired = true;
+      break;
+    }
+    IODelay(10);
+  }
+  if (!acquired) {
     return kIOReturnBusy;
+  }
   const uint32_t used=__atomic_load_n(&gSpiUsed,__ATOMIC_ACQUIRE);
   IOReturn result=kIOReturnSuccess;
   for(uint32_t i=0;i<used;i++)if(gSpi[i].id==intid)result=kIOReturnExclusiveAccess;
@@ -541,6 +556,7 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(v
         gSpi[used]={intid,handler,context,0};
         __atomic_store_n(&gSpiUsed,used+1,__ATOMIC_RELEASE);
         __atomic_fetch_or(&gOwnedSpis[intid/32],bit,__ATOMIC_RELEASE);
+        __atomic_fetch_or(&gAwakeEnabledSpis[intid/32],bit,__ATOMIC_RELEASE);
         write32(gDist,0x100+word,bit);
         __asm__ volatile("dsb sy":::"memory");
         if(readback)*readback=1u|((read32(gDist,0x100+word)&bit)?2u:0u)|(uint32_t(edge)<<2)|0xa000;
@@ -570,9 +586,18 @@ void ArmCpu::enableCPUTimeBase(bool enabled)
 
 extern "C" void armcpu_spi_set_awake_enable(uint32_t intid, bool enable)
 {
-  if (!gDist || intid < 32 || intid >= 1020) return;
+  if (!gDist || intid < 32 || intid >= 1020) {
+    return;
+  }
   const uint32_t word = (intid / 32) * 4, bit = 1u << (intid % 32);
-  if (!(__atomic_load_n(&gOwnedSpis[intid / 32], __ATOMIC_ACQUIRE) & bit)) return;
+  if (!(__atomic_load_n(&gOwnedSpis[intid / 32], __ATOMIC_ACQUIRE) & bit)) {
+    return;
+  }
+  if (enable) {
+    __atomic_fetch_or(&gAwakeEnabledSpis[intid / 32], bit, __ATOMIC_RELEASE);
+  } else {
+    __atomic_fetch_and(&gAwakeEnabledSpis[intid / 32], ~bit, __ATOMIC_RELEASE);
+  }
   write32(gDist, (enable ? 0x100u : 0x180u) + word, bit);
   (void)waitClear(gDist, 0, 1u << 31);
   __asm__ volatile("dsb sy" ::: "memory");

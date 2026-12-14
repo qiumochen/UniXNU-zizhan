@@ -348,7 +348,7 @@ class OsTrialIdempotencyTests(unittest.TestCase):
 
             if install_name is not None:
                 add_dylib_cmd(mod.LC_ID_DYLIB, install_name)
-            for dep in (deps or ["/usr/lib/libSystem.B.dylib"]):
+            for dep in (deps if deps is not None else ["/usr/lib/libSystem.B.dylib"]):
                 add_dylib_cmd(mod.LC_LOAD_DYLIB, dep)
 
             # LC_CODE_SIGNATURE (16 bytes) placed at the end of load commands
@@ -462,12 +462,41 @@ class OsTrialIdempotencyTests(unittest.TestCase):
                 ["libpong-ui18.dylib", "ZizhanAudio.driver", "bt.dylib"],
             )
 
-        # 5. Delta summary includes audio_hal and bt_dylib short hashes when provided
+        # 5. Delta summary includes audio_hal, bt_dylib, wifi_service, and sleepserver short hashes
         s = mod.summarize_os_trial_delta(
-            "aaaa11112222", "bbbb33334444", "cccc55556666", "dddd77778888", "", "791ad167238d", "a878752cbe11"
+            "aaaa11112222", "bbbb33334444", "cccc55556666", "dddd77778888", "9c4bdda9216f",
+            "791ad167238d", "a878752cbe11", "20876b01733c", "5df0482ea4ac",
         )
+        self.assertIn("init 9c4bdda9216f", s)
         self.assertIn("audio_hal 791ad167238d", s)
         self.assertIn("bt_dylib a878752cbe11", s)
+        self.assertIn("wifi_service 20876b01733c", s)
+        self.assertIn("sleepserver 5df0482ea4ac", s)
+
+        # 6. Phase 62: validate_init_binary (static MH_EXECUTE), validate_wifi_service_binary (dynamic MH_EXECUTE),
+        #    and --init/--init-prebuilt mutual exclusion
+        with tempfile.TemporaryDirectory(prefix="zizhan-p62-daemons-") as td2:
+            r2 = Path(td2)
+            # Dynamic binary with deps rejected as static init
+            dyn_exe = r2 / "wifi-service18"
+            dyn_exe.write_bytes(make_synthetic_macho64(filetype=2, install_name=None, deps=["/usr/lib/libSystem.B.dylib"], page_log2=12))
+            self.assertEqual(mod.inspect_macho64_metadata(dyn_exe)["filetype"], mod.MH_EXECUTE)
+            chk_init_bad = mod.validate_init_binary(dyn_exe)
+            self.assertFalse(chk_init_bad["ok"])
+            # Static binary (0 deps) rejected as wifi-service18
+            static_exe = r2 / "init"
+            static_exe.write_bytes(make_synthetic_macho64(filetype=2, install_name=None, deps=[], page_log2=12))
+            chk_wifi_bad = mod.validate_wifi_service_binary(static_exe)
+            self.assertFalse(chk_wifi_bad["ok"])
+            self.assertTrue(any("unexpected_static_executable_zero_deps" in e for e in chk_wifi_bad["errors"]), chk_wifi_bad["errors"])
+            # --init and --init-prebuilt mutually exclusive
+            env2 = dict(os.environ, ZIZHAN_SRC=str(r2))
+            cp_mut2 = subprocess.run(
+                [sys.executable, str(REPO / "tools/zizhan/mac/os-trial-edit.py"), "t-p62", "--init", "--init-prebuilt", str(static_exe), "--dry-run"],
+                env=env2, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cp_mut2.returncode, 0)
+            self.assertIn("mutually exclusive", cp_mut2.stderr)
 
 
 if __name__ == "__main__":

@@ -37,19 +37,19 @@ static int notify(void *cookie)
 static PongGpuStatus poll(PongGpuGmuDevice *d,uint32_t reg,uint32_t mask,uint32_t want,PongGpuGmuResult *r)
 {
     uint64_t began,last,now;
-    if(d->io.now_us(d->io.cookie,&began))return PongGpuIo;
+    if(d->io.now_us(d->io.cookie,&began)) {return PongGpuIo;}
     last=began;
     for(unsigned n=0;n<1000;n++) {
         uint32_t v;
-        if(d->io.platform_ready(d->io.cookie))return PongGpuPrerequisite;
-        if(d->io.now_us(d->io.cookie,&now) || now<last)return PongGpuIo;
-        if(now-began>=100000)return PongGpuTimeout;
-        last=now;
-        if(core_read(d,reg,&v))return PongGpuIo;
+        if(d->io.platform_ready(d->io.cookie)) {return PongGpuPrerequisite;}
+        if(core_read(d,reg,&v)) {return PongGpuIo;}
         r->last_register=reg;r->last_value=v;
-        if(reg==GEN7_GMU_CM3_FW_INIT_RESULT && (v&0xe00))return PongGpuIo;
-        if((v&mask)==want)return PongGpuSuccess;
-        if(d->io.wait_us(d->io.cookie,100))return PongGpuIo;
+        if(reg==GEN7_GMU_CM3_FW_INIT_RESULT && (v&0xe00)) {return PongGpuIo;}
+        if((v&mask)==want) {return PongGpuSuccess;}
+        if(d->io.now_us(d->io.cookie,&now) || now<last) {return PongGpuIo;}
+        last=now;
+        if(now-began>=100000) {return PongGpuTimeout;}
+        if(d->io.wait_us(d->io.cookie,100)) {return PongGpuIo;}
     }
     return PongGpuTimeout;
 }
@@ -217,15 +217,16 @@ PongGpuStatus PongAdrenoGmuStartPower(PongGpuGmuDevice *d,const PongPowerInputs 
         if(r->transport!=PongAdrenoHfiSuccess) {status=PongGpuIo;goto failed;}
         unsigned acknowledged=0;
         for(unsigned n=0;n<10000;n++) {
-            if(d->io.now_us(d->io.cookie,&now) || now<last) {status=PongGpuIo;goto failed;}
-            last=now;
-            if(now-command_begin>=1000000 || now-begin>=4000000) {status=PongGpuTimeout;goto failed;}
-            status=healthy(d);if(status)goto failed;
+            status=healthy(d);
+            if(status) {goto failed;}
             uint32_t output[16];size_t count;
             ++r->polls;
             r->transport=PongAdrenoHfiPoll(&d->hfi,output,16,&count,&r->firmware_error);
             if(r->transport==PongAdrenoHfiSuccess) {acknowledged=1;++r->acknowledged;break;}
             if(r->transport!=PongAdrenoHfiEmpty) {status=PongGpuIo;goto failed;}
+            if(d->io.now_us(d->io.cookie,&now) || now<last) {status=PongGpuIo;goto failed;}
+            last=now;
+            if(now-command_begin>=1000000 || now-begin>=4000000) {status=PongGpuTimeout;goto failed;}
             if(d->io.wait_us(d->io.cookie,100)) {status=PongGpuIo;goto failed;}
         }
         if(!acknowledged) {status=PongGpuTimeout;goto failed;}
@@ -262,14 +263,18 @@ PongGpuStatus PongAdrenoGmuHoldGpu(PongGpuGmuDevice *d,PongGpuPowerResult *r)
     if(d->io.now_us(d->io.cookie,&begin)){status=PongGpuIo;goto failed_gpu;}
     for(unsigned n=0;n<10000;n++) {
         uint32_t output[16];size_t count;
-        if(d->io.now_us(d->io.cookie,&now) || now<begin){status=PongGpuIo;goto failed_gpu;}
-        if(now-begin>=1000000){status=PongGpuTimeout;goto failed_gpu;}
         ++r->polls;r->transport=PongAdrenoHfiPoll(&d->hfi,output,16,&count,&r->firmware_error);
         if(r->transport==PongAdrenoHfiSuccess) {
-            r->acknowledged=1;r->phase=3;d->gpu_held=1;return healthy(d);
+            r->acknowledged=1;r->phase=3;
+            status=healthy(d);
+            if(status) {goto failed_gpu;}
+            d->gpu_held=1;
+            return PongGpuSuccess;
         }
-        if(r->transport!=PongAdrenoHfiEmpty){status=PongGpuIo;goto failed_gpu;}
-        if(d->io.wait_us(d->io.cookie,100)){status=PongGpuIo;goto failed_gpu;}
+        if(r->transport!=PongAdrenoHfiEmpty) {status=PongGpuIo;goto failed_gpu;}
+        if(d->io.now_us(d->io.cookie,&now) || now<begin) {status=PongGpuIo;goto failed_gpu;}
+        if(now-begin>=1000000) {status=PongGpuTimeout;goto failed_gpu;}
+        if(d->io.wait_us(d->io.cookie,100)) {status=PongGpuIo;goto failed_gpu;}
     }
     status=PongGpuTimeout;
 failed_gpu:
@@ -318,22 +323,34 @@ PongGpuStatus PongAdrenoGmuBusyTicks(PongGpuGmuDevice *d,uint64_t *ticks)
  * caller must stop voting (nothing else uses the HFI after the start). */
 PongGpuStatus PongAdrenoGmuSetLevel(PongGpuGmuDevice *d,unsigned gpu_index,unsigned bus_index,uint32_t *firmware_error)
 {
-    if(firmware_error)*firmware_error=0;
-    if(!d || !d->power_started || d->poisoned || d->hfi.poisoned || d->hfi.pending_header)return PongGpuPrerequisite;
+    if(firmware_error) {*firmware_error=0;}
+    if(!d || !d->power_started || d->poisoned || d->hfi.poisoned) {return PongGpuPrerequisite;}
     PongGpuStatus status=healthy(d);
-    if(status)return status;
+    if(status) {return status;}
+    if(d->hfi.pending_header) {
+        /* A single prior HFI timeout leaves pending_header set; drain a late ACK
+         * before sending a fresh vote rather than permanently bricking DCVS. */
+        uint32_t output[16];size_t count=0;uint32_t error=0;
+        PongAdrenoHfiStatus drained=PongAdrenoHfiPoll(&d->hfi,output,16,&count,&error);
+        if(drained==PongAdrenoHfiEmpty) {return PongGpuTimeout;}
+        if(firmware_error && error) {*firmware_error=error;}
+        if(drained!=PongAdrenoHfiSuccess) {return PongGpuIo;}
+    }
     const uint32_t vote[3]={1,gpu_index,bus_index};uint32_t header=0;
-    if(PongAdrenoHfiSend(&d->hfi,30,vote,3,&header)!=PongAdrenoHfiSuccess)return PongGpuIo;
+    if(PongAdrenoHfiSend(&d->hfi,30,vote,3,&header)!=PongAdrenoHfiSuccess) {return PongGpuIo;}
     uint64_t begin,now;
-    if(d->io.now_us(d->io.cookie,&begin))return PongGpuIo;
+    if(d->io.now_us(d->io.cookie,&begin)) {return PongGpuIo;}
     for(unsigned n=0;n<4000;n++) {
         uint32_t output[16];size_t count=0;uint32_t error=0;
         PongAdrenoHfiStatus polled=PongAdrenoHfiPoll(&d->hfi,output,16,&count,&error);
-        if(polled==PongAdrenoHfiSuccess) {if(firmware_error)*firmware_error=error;return error?PongGpuIo:PongGpuSuccess;}
-        if(polled!=PongAdrenoHfiEmpty)return PongGpuIo;
-        if(d->io.now_us(d->io.cookie,&now) || now<begin)return PongGpuIo;
-        if(now-begin>=100000)return PongGpuTimeout;
-        if(d->io.wait_us(d->io.cookie,50))return PongGpuIo;
+        if(polled!=PongAdrenoHfiEmpty) {
+            if(firmware_error) {*firmware_error=error;}
+            if(polled==PongAdrenoHfiSuccess) {return error?PongGpuIo:PongGpuSuccess;}
+            return PongGpuIo;
+        }
+        if(d->io.now_us(d->io.cookie,&now) || now<begin) {return PongGpuIo;}
+        if(now-begin>=100000) {return PongGpuTimeout;}
+        if(d->io.wait_us(d->io.cookie,50)) {return PongGpuIo;}
     }
     return PongGpuTimeout;
 }

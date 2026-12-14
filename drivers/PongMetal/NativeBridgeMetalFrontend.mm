@@ -143,6 +143,7 @@ static void waitForResource(id resource);
 @property(nonatomic) NmbTextureDescriptor descriptor;
 @property(nonatomic,strong) NBBuffer *buffer;
 @property(nonatomic) IOSurfaceRef surface;
+@property(nonatomic) NSUInteger surfacePlane;
 @property(nonatomic) NSUInteger offset,rowBytes;
 @property(nonatomic,strong) id<MTLTexture> parent;
 @property(nonatomic,strong) id<MTLHeap> parentHeap;
@@ -390,7 +391,7 @@ struct NBBlockShape {
 // CAMetalDrawable's presentation texture. Views preserve that distinction.
 - (BOOL)isDrawable {return NO;}
 - (IOSurfaceRef)iosurface {return _surface;}
-- (NSUInteger)iosurfacePlane {return 0;}
+- (NSUInteger)iosurfacePlane {return _surfacePlane;}
 - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
 - (NSUInteger)bufferOffset {return _offset;}
 - (NSUInteger)bufferBytesPerRow {return _rowBytes;}
@@ -409,7 +410,8 @@ NB_RESOURCE_SPI(texture)
  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
  view.parentHeap=_parentHeap;view.heapOffset=_heapOffset;
- if(_surface)view.surface=(IOSurfaceRef)CFRetain(_surface);
+ view.surfacePlane=_surfacePlane;
+ if(_surface) {view.surface=(IOSurfaceRef)CFRetain(_surface);}
  return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
@@ -419,21 +421,64 @@ NB_RESOURCE_SPI(texture)
  const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
  return [self view:nmb_texture_new_view(_handle,format,type,l,s,false)];
 }
+static bool computeRegionTransferLength(MTLPixelFormat format,MTLRegion r,NSUInteger row,NSUInteger image,uint64_t *outLength) {
+ if(!outLength || !r.size.width || !r.size.height || !r.size.depth) {return false;}
+ NSUInteger bw=1,bh=1,bb=0;
+ uint64_t sliceBytes=0;
+ if(blockShape(format,bw,bh,bb) && bw>0 && bh>0 && bb>0) {
+  const uint64_t blocksX=((uint64_t)(r.size.width-1)/bw)+1;
+  const uint64_t blocksY=((uint64_t)(r.size.height-1)/bh)+1;
+  if(blocksX>UINT64_MAX/bb) {return false;}
+  const uint64_t rowSpan=blocksX*bb;
+  if(blocksY==1) {
+   sliceBytes=rowSpan;
+  } else {
+   const uint64_t effRow=row?uint64_t(row):rowSpan;
+   if(effRow>UINT64_MAX/(blocksY-1)) {return false;}
+   const uint64_t prefix=(blocksY-1)*effRow;
+   if(prefix>UINT64_MAX-rowSpan) {return false;}
+   sliceBytes=prefix+rowSpan;
+  }
+ } else {
+  if(r.size.height>0 && uint64_t(row)>UINT64_MAX/uint64_t(r.size.height)) {return false;}
+  sliceBytes=uint64_t(row)*uint64_t(r.size.height);
+ }
+ uint64_t depthPrefix=0;
+ if(r.size.depth>1) {
+  if(uint64_t(image)>UINT64_MAX/uint64_t(r.size.depth-1)) {return false;}
+  depthPrefix=uint64_t(image)*uint64_t(r.size.depth-1);
+ }
+ if(depthPrefix>UINT64_MAX-sliceBytes) {return false;}
+ *outLength=depthPrefix+sliceBytes;
+ return true;
+}
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
- const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
- if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
+ uint64_t length=0;
+ if(!computeRegionTransferLength((MTLPixelFormat)_descriptor.format,r,row,image,&length)) {
+  NBLOG(@"native-metal: replaceRegion refused: invalid region or overflow");return;
+ }
+ if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length)) {NBLOG(@"native-metal: replaceRegion refused: %@",lastError());}
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
- [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height];
+ NSUInteger bw=1,bh=1,bb=0;
+ const NSUInteger rows=(blockShape((MTLPixelFormat)_descriptor.format,bw,bh,bb) && bh>0)?((r.size.height+bh-1)/bh):r.size.height;
+ const NSUInteger img=(rows && row<=NSUIntegerMax/rows)?row*rows:0;
+ [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:img];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
- const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
- if(!nmb_texture_get_bytes(_handle,bytes,row,image,length,region,level,slice))NBLOG(@"native-metal: getBytes refused: %@",lastError());
+ uint64_t length=0;
+ if(!computeRegionTransferLength((MTLPixelFormat)_descriptor.format,r,row,image,&length)) {
+  NBLOG(@"native-metal: getBytes refused: invalid region or overflow");return;
+ }
+ if(!nmb_texture_get_bytes(_handle,bytes,row,image,length,region,level,slice)) {NBLOG(@"native-metal: getBytes refused: %@",lastError());}
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level {
- [self getBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height fromRegion:r mipmapLevel:level slice:0];
+ NSUInteger bw=1,bh=1,bb=0;
+ const NSUInteger rows=(blockShape((MTLPixelFormat)_descriptor.format,bw,bh,bb) && bh>0)?((r.size.height+bh-1)/bh):r.size.height;
+ const NSUInteger img=(rows && row<=NSUIntegerMax/rows)?row*rows:0;
+ [self getBytes:bytes bytesPerRow:row bytesPerImage:img fromRegion:r mipmapLevel:level slice:0];
 }
 @end
 // A command can use many independent imports/views of one IOSurface. Their
@@ -635,7 +680,13 @@ static std::string quartzCoreCallers();
 - (NSArray<NSString *> *)functionNames {
  NSMutableArray *names=[NSMutableArray array];
  for(uint32_t i=0,n=nmb_library_function_count(_handle);i<n;i++) {
-  char name[256];nmb_library_function_name(_handle,i,name,sizeof name);[names addObject:[NSString stringWithUTF8String:name]];
+  const size_t len=nmb_library_function_name(_handle,i,nullptr,0);
+  if(!len) {continue;}
+  std::string buf(len+1,'\0');
+  const size_t got=nmb_library_function_name(_handle,i,buf.data(),buf.size());
+  if(!got) {continue;}
+  NSString *s=[NSString stringWithUTF8String:buf.c_str()];
+  if(s) {[names addObject:s];}
  }
  return names;
 }
@@ -689,6 +740,13 @@ static std::string quartzCoreCallers();
 @end
 @interface NBSharedEvent : NBEvent
 @end
+@interface NBSharedEventNotifyJob : NSObject
+@property(nonatomic,weak) NBSharedEvent *event;
+@property(nonatomic,strong) dispatch_queue_t queue;
+@property(nonatomic,copy) MTLSharedEventNotificationBlock block;
+@end
+@implementation NBSharedEventNotifyJob
+@end
 static void notified(void *context,uint64_t value);
 @implementation NBSharedEvent
 - (uint64_t)signaledValue {return nmb_shared_event_value(self.handle);}
@@ -696,11 +754,12 @@ static void notified(void *context,uint64_t value);
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {return nmb_shared_event_wait(self.handle,value,milliseconds);}
 // The block runs on the listener's dispatch queue (Metal's contract); the bridge's listener thread only forwards it there.
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
- if(!block)return;
+ if(!block) {return;}
  dispatch_queue_t queue=listener.dispatchQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
- NSArray *job=@[self,queue,[block copy]];
+ NBSharedEventNotifyJob *job=[NBSharedEventNotifyJob new];
+ job.event=self;job.queue=queue;job.block=block;
  if(!nmb_shared_event_notify(self.handle,value,notified,(__bridge_retained void *)job)) {
-  (void)(__bridge_transfer NSArray *)(__bridge void *)job;
+  (void)(__bridge_transfer NBSharedEventNotifyJob *)(__bridge void *)job;
   NBLOG(@"native-metal: notifyListener refused: %@",lastError());
  }
 }
@@ -711,9 +770,12 @@ static void notified(void *context,uint64_t value);
 }
 @end
 static void notified(void *context,uint64_t value) {
- NSArray *job=(__bridge_transfer NSArray *)context;
- id<MTLSharedEvent> event=job[0];MTLSharedEventNotificationBlock block=job[2];
- dispatch_async(job[1],^{block(event,value);});
+ NBSharedEventNotifyJob *job=(__bridge_transfer NBSharedEventNotifyJob *)context;
+ id<MTLSharedEvent> event=(id<MTLSharedEvent>)job.event;
+ MTLSharedEventNotificationBlock block=job.block;
+ dispatch_queue_t queue=job.queue;
+ if(!event || !block || !queue) {return;}
+ dispatch_async(queue,^{block(event,value);});
 }
 @interface NBFence : NBObject
 @property(nonatomic) NmbFence *handle;
@@ -843,7 +905,15 @@ static void waitForResource(id resource) {
 }
 - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
 - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {(void)r;(void)u;}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
+ (void)u;
+ if([r isKindOfClass:[NBBuffer class]] || [r isKindOfClass:[NBTexture class]]) {
+  [self.commandBuffer.resourceOwners addObject:r];
+  if([r isKindOfClass:[NBTexture class]] && [(NBTexture *)r surface]) {
+   [self.commandBuffer.surfaces addObject:r];
+  }
+ }
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
 @end
 
@@ -942,7 +1012,15 @@ static void waitForResource(id resource) {
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o {
  [self drawIndexedPrimitives:t indexCount:n indexType:k indexBuffer:b indexBufferOffset:o instanceCount:1 baseVertex:0 baseInstance:0];
 }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {(void)r;(void)u;(void)s;}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
+ (void)u;(void)s;
+ if([r isKindOfClass:[NBBuffer class]] || [r isKindOfClass:[NBTexture class]]) {
+  [self.commandBuffer.resourceOwners addObject:r];
+  if([r isKindOfClass:[NBTexture class]] && [(NBTexture *)r surface]) {
+   [self.commandBuffer.surfaces addObject:r];
+  }
+ }
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
  [self memoryBarrierWithScope:scope afterStages:0 beforeStages:0];
 }
@@ -993,7 +1071,8 @@ static void waitForResource(id resource) {
  [self check:nmb_blit_copy_buffer(self.handle,[(NBBuffer *)s handle],so,[(NBBuffer *)d handle],dO,n) what:"copyFromBuffer:toBuffer:"];
 }
 - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v {
- if(![self buffers:NB_OBJECTS(b) count:1])return;
+ if(![self buffers:NB_OBJECTS(b) count:1]) {return;}
+ if(r.location>NSUIntegerMax-r.length) {[self.commandBuffer refuse:@"fillBuffer range overflow"];return;}
  [self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
@@ -1003,8 +1082,11 @@ static void waitForResource(id resource) {
  [self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a,size,[(NBTexture *)d handle],ds,dl,b) what:"copyFromTexture:toTexture:"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
- if(![self textures:NB_OBJECTS(s,d) count:2])return;
- const NSUInteger levels=MIN(s.mipmapLevelCount,d.mipmapLevelCount),slices=MIN(s.arrayLength,d.arrayLength);
+ if(![self textures:NB_OBJECTS(s,d) count:2]) {return;}
+ const NSUInteger sFace=(s.textureType==MTLTextureTypeCube || s.textureType==MTLTextureTypeCubeArray)?6:1;
+ const NSUInteger dFace=(d.textureType==MTLTextureTypeCube || d.textureType==MTLTextureTypeCubeArray)?6:1;
+ const NSUInteger levels=MIN(s.mipmapLevelCount,d.mipmapLevelCount);
+ const NSUInteger slices=MIN(s.arrayLength*sFace,d.arrayLength*dFace);
  for(NSUInteger slice=0;slice<slices;slice++)for(NSUInteger level=0;level<levels;level++) {
   MTLSize size=MTLSizeMake(MAX(s.width>>level,(NSUInteger)1),MAX(s.height>>level,(NSUInteger)1),MAX(s.depth>>level,(NSUInteger)1));
   [self copyFromTexture:s sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0,0,0) sourceSize:size toTexture:d destinationSlice:slice
@@ -1236,15 +1318,13 @@ static void scheduled(void *context);
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
 - (void)finish {
- flushSurfaces(_surfaces);
- // Actual GPU completion (or a local refusal that never submitted) is the
- // release point. A retained completed command must not pin every old frame.
- [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
- @synchronized(gInFlight){[gInFlight removeObject:self];}
  NSArray *scheduledHandlers=nil;
  bool leaveScheduling=false;
  NSArray *completedHandlers=nil;
  @synchronized(self) {
+  if(_completionDelivered) {
+   return;
+  }
   // zizhan U-02: Metal guarantees scheduled handlers run (ordered before completed handlers) even when a
   // command buffer fails with MTLCommandBufferStatusError; ANGLE Metal (Electron/QQ) advances mScheduledSerial
   // inside addScheduledHandler: and blocks EGL_ClientWaitSyncKHR on it.
@@ -1258,11 +1338,19 @@ static void scheduled(void *context);
   completedHandlers=[_completedHandlers copy];
   [_completedHandlers removeAllObjects];
  }
+ flushSurfaces(_surfaces);
+ // Actual GPU completion (or a local refusal that never submitted) is the
+ // release point. A retained completed command must not pin every old frame.
+ [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
+ @synchronized(gInFlight){[gInFlight removeObject:self];}
  if(leaveScheduling) {
   for(MTLCommandBufferHandler block in scheduledHandlers) {
    block((id<MTLCommandBuffer>)self);
   }
   dispatch_group_leave(self->_schedulingHandlers);
+ } else {
+  // Ensure didSchedule() finishes running scheduled handlers before completed handlers start.
+  dispatch_group_wait(self->_schedulingHandlers,DISPATCH_TIME_FOREVER);
  }
  void (^run)(void)=^{
   for(MTLCommandBufferHandler block in completedHandlers) {
@@ -1278,8 +1366,12 @@ static void scheduled(void *context);
  }
 }
 - (void)commit {
- if(self.committed){NBLOG(@"native-metal: commit twice");return;}
- self.committed=YES;
+ @synchronized(self) {
+  if(self.committed) {NBLOG(@"native-metal: commit twice");return;}
+  dispatch_group_enter(_handlers);
+  dispatch_group_enter(_schedulingHandlers);
+  self.committed=YES;
+ }
  self.committedUs=nowUs();
  {
   std::lock_guard<std::mutex> lock(gCommitLock);
@@ -1288,33 +1380,33 @@ static void scheduled(void *context);
   CommitRecord &r=gCommitRing[index%32];
   r={};r.index=index;r.committedUs=self.committedUs;r.ageUs=self.committedUs-createdUs;r.work=encodedWork;
  }
- dispatch_group_enter(_handlers);
- dispatch_group_enter(_schedulingHandlers);
- @synchronized(gInFlight){[gInFlight addObject:self];}
  if(!self.encodeFailure) {
   flushSurfaces(_surfaces);
+  @synchronized(gInFlight){[gInFlight addObject:self];}
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
   void *context=(__bridge_retained void *)self;
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
-     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle))return;
+     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {return;}
   (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers
   [self refuse:[@"commit: " stringByAppendingString:lastError()]];
+ } else {
+  @synchronized(gInFlight){[gInFlight addObject:self];}
  }
  self.failedLocally=YES;gCommitFailures++;
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
 }
 - (void)waitUntilCompleted {
- if(!self.committed)return;
+ if(!self.committed) {return;}
  const uint64_t began=nowUs();
- if(!self.failedLocally)nmb_command_buffer_wait(_handle,0);
+ if(!self.failedLocally) {nmb_command_buffer_wait(_handle,0);}
  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
  gTimeWaitCompleted.add(began);
 }
 - (void)waitUntilScheduled {
- if(!self.committed)return;
+ if(!self.committed) {return;}
  const uint64_t began=nowUs();
- if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
-  NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+ if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)) {
+  NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());
  }
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
  gTimeWaitScheduled.add(began);
@@ -1546,9 +1638,11 @@ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipeline
 - (NSUInteger)options {return 0;}
 - (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
  auto *p=new NmbRenderPipelineDescriptor();
- const bool ok=renderDescriptor(d,p,error) && nmb_binary_archive_add_render(_handle,p);delete p;
- if(!ok)return failWith<BOOL>(error,@"archive render pipeline",NO);
- if(error)*error=nil;return YES;
+ if(!renderDescriptor(d,p,error)) {delete p;return NO;}
+ const bool ok=nmb_binary_archive_add_render(_handle,p);delete p;
+ if(!ok) {return failWith<BOOL>(error,@"archive render pipeline",NO);}
+ if(error) {*error=nil;}
+ return YES;
 }
 - (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
  NmbComputePipelineDescriptor p={};if(!computeDescriptor(d,&p,error))return NO;
@@ -1673,9 +1767,17 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
   id<MTLTexture> texture=length>=shape.size?[(id<MTLDevice>)self newTextureWithDescriptor:d]:nil;
   if(!texture) {NBLOG(@"native-metal: block texture refused (format %lu, %lu bytes of %lu)",(unsigned long)d.pixelFormat,
    (unsigned long)length,(unsigned long)shape.size);return nil;}
-  for(NSUInteger slice=0;slice<shape.slices;slice++)for(NSUInteger level=0;level<shape.levels;level++)
-   [texture replaceRegion:MTLRegionMake3D(0,0,0,shape.w(level),shape.h(level),shape.dz(level)) mipmapLevel:level slice:slice
-    withBytes:(const uint8_t *)bytes+shape.offset(slice,level) bytesPerRow:shape.rowBytes(level) bytesPerImage:shape.imageBytes(level)];
+  for(NSUInteger slice=0;slice<shape.slices;slice++)for(NSUInteger level=0;level<shape.levels;level++) {
+   const MTLRegion r=MTLRegionMake3D(0,0,0,shape.w(level),shape.h(level),shape.dz(level));
+   const uint64_t region[6]={0,0,0,r.size.width,r.size.height,r.size.depth};
+   const NSUInteger rb=shape.rowBytes(level),ib=shape.imageBytes(level);
+   uint64_t segLen=0;
+   if(!computeRegionTransferLength(d.pixelFormat,r,rb,ib,&segLen) ||
+      !nmb_texture_replace([(NBTexture *)texture handle],region,level,slice,(const uint8_t *)bytes+shape.offset(slice,level),rb,ib,segLen)) {
+    NBLOG(@"native-metal: block texture upload refused: %@",lastError());
+    return nil;
+   }
+  }
   if(deallocator) {
    static char owner;
    objc_setAssociatedObject(texture,&owner,[[NSData alloc] initWithBytesNoCopy:bytes length:length
@@ -1746,9 +1848,10 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);return (id<MTLTexture>)texture;
+ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;return (id<MTLTexture>)texture;
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+ if(!data) {if(error) {*error=nbError(@"null library data");} return nil;}
  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
  const uint64_t libraryBegan=nowUs();
  NmbLibrary *handle=nmb_library_new(gDevice,bytes,size,false);(void)mapped;gTimeLibrary.add(libraryBegan);

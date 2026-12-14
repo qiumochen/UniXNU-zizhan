@@ -90,10 +90,12 @@ static bool allocate(Memory &m,size_t bytes)
 static bool poll(const Mapping &m,size_t at,uint32_t mask,uint32_t wanted,unsigned us)
 {
     uint64_t begin=microseconds();
-    for(unsigned n=0;n<us && microseconds()-begin<us;n++) {
-        if((rd(m,at)&mask)==wanted)return true;IODelay(1);
+    for(unsigned n=0;n<us;n++) {
+        if((rd(m,at)&mask)==wanted) {return true;}
+        if(microseconds()-begin>=us) {break;}
+        IODelay(1);
     }
-    return false;
+    return (rd(m,at)&mask)==wanted;
 }
 static unsigned retained_corner(const PongPowerResource &rail)
 {
@@ -160,11 +162,12 @@ static bool vote_parents(const PongPowerInputs &in)
     // fresh busy/incomplete transition OR a freshly cleared completion bit.
     bool complete=false,progressed=false;uint32_t first=0,second=0,idle=0;
     uint64_t began=microseconds();
-    for(unsigned n=0;n<10000 && microseconds()-began<100000;n++) {
+    for(unsigned n=0;n<10000;n++) {
         first=rd(rsc,base+0x3c);second=rd(rsc,base+0x50);idle=rd(rsc,base+0x18);
         bool commands=(first&0x10100)==0x10100 && (second&0x10100)==0x10100;
-        if(!commands || !idle)progressed=true;
-        if(commands && idle && (progressed || (rd(rsc,0xd04)&(1u<<3)))){complete=true;break;}
+        if(!commands || !idle) {progressed=true;}
+        if(commands && idle && (progressed || (rd(rsc,0xd04)&(1u<<3)))) {complete=true;break;}
+        if(microseconds()-began>=100000) {break;}
         IODelay(10);
     }
     if(!complete){record("FAIL ARC completion",1,(uint64_t(first)<<32)|second,idle);return false;}
@@ -465,7 +468,7 @@ static void dcvs(void *,wait_result_t)
     if(PongAdrenoGmuEnableBusyCounter(&gmu)) {record("SKIP DCVS busy counter",1);done();return;}
     uint64_t lastBusy=0;
     if(PongAdrenoGmuBusyTicks(&gmu,&lastBusy)) {record("SKIP DCVS busy read",1);done();return;}
-    unsigned cur=pong_adreno_start_level<1 || pong_adreno_start_level>13?9:pong_adreno_start_level;
+    unsigned cur=(pong_adreno_start_level<1 || pong_adreno_start_level>13)?2u:pong_adreno_start_level;
     unsigned curBus=PongAdrenoPowerLevels[13-cur].bus;
     __atomic_store_n(&gDcvsZeroBus,curBus==0u?1u:0u,__ATOMIC_RELEASE);
     const uint64_t first=lastBusy;

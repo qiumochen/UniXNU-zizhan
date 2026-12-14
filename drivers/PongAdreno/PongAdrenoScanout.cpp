@@ -35,6 +35,7 @@ extern "C" int pong_gpu_fences(uint32_t *submitted,uint32_t *retired);   /* subm
 extern "C" volatile uint32_t native_adreno_io_coherent; extern "C" volatile uint32_t native_adreno_coherent_skips[4];
 extern "C" volatile uint32_t pong_touch_activity __attribute__((weak));
 extern "C" int zizhan_display_power_state(void) __attribute__((weak));
+static void vrrSyncAfterWake(uint32_t hwHz);
 namespace {
 IOLock *scanout_gate;
 IOMemoryDescriptor *scanout;
@@ -73,28 +74,37 @@ extern "C" volatile uint32_t native_adreno_last_submit_fence;
 extern "C" volatile uint64_t native_adreno_last_submit_us;
 extern "C" int pong_gpu_fences(uint32_t *,uint32_t *);
 uint64_t us(uint64_t a);
+template <size_t N>
+static inline void logDiagnosticLine(const char (&text)[N], int n)
+{
+    if (n > 0) {
+        const int clamped = (n < static_cast<int>(N)) ? n : static_cast<int>(N - 1);
+        IOLog("%s", text);
+        pong_ramoops_diagnostic_write(text, clamped);
+    }
+}
 void fenceReport(const char *why,bool ibs=false)
 {
     char text[300];
     const volatile uint32_t *w=native_adreno_fence_wait,*r=native_adreno_ring_poison,*c=native_adreno_submit_poison;
     int n=snprintf(text,sizeof(text),"PONG FENCE %s: waits %u timeouts %u, last timed out on %u (GPU had written %u), "
         "wait snapshot submitted %u completed %u, unheld waits %u, last refused %u\n",why,w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7]);
-    if(n>0){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}
+    logDiagnosticLine(text,n);
     const volatile uint32_t *k=native_adreno_fence_timeout_kind;
     n=snprintf(text,sizeof text,"PONG FENCE timeouts by requested wait %s: none %u, <=1 ms %u, <=20 ms %u, longer %u\n",why,k[0],k[1],k[2],k[3]);
-    if(n>0){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}
+    logDiagnosticLine(text,n);
     uint32_t submitted=0,retired=0;
     const int observed=pong_gpu_fences(&submitted,&retired);
     n=snprintf(text,sizeof text,"PONG FENCE live %s: observed=%d submitted=%u retired=%u\n",why,observed,submitted,retired);
-    if(n>0){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}
+    logDiagnosticLine(text,n);
     n=snprintf(text,sizeof(text),"PONG POISON %s: ring %u from %08x (fence in memory %u, seqno %u, next %u, rptr %u), submit cores %u from %08x\n",
         why,r[0],r[1],r[2],r[3],r[4],r[5],c[0],c[1]);
-    if(n>0){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}
+    logDiagnosticLine(text,n);
     const uint32_t lastFence=native_adreno_last_submit_fence;
     const uint64_t lastUs=native_adreno_last_submit_us,nowUs=us(mach_absolute_time());
     n=snprintf(text,sizeof(text),"PONG FENCE age %s: newest submit %u, %llu ms ago\n",
         why,lastFence,(unsigned long long)(lastUs && nowUs>=lastUs?(nowUs-lastUs)/1000:0));
-    if(n>0){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}
+    logDiagnosticLine(text,n);
     /* the last four submissions, oldest first: fence, process, first IB address and size, its first 12 dwords */
     for(unsigned k=0;ibs && k<4;++k) {
         const unsigned slot=(native_adreno_ib_log_count+k)&3;
@@ -102,7 +112,7 @@ void fenceReport(const char *why,bool ibs=false)
         char who[17]={};memcpy(who,(const void *)native_adreno_ib_log_who[slot],16);
         n=snprintf(text,sizeof(text),"PONG IB fence %u by %s at %08x%08x, %u bytes: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
             e[0],who[0]?who:"?",e[2],e[1],e[3],e[4],e[5],e[6],e[7],e[8],e[9],e[10],e[11],e[12],e[13],e[14],e[15]);
-        if(n>0){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}
+        logDiagnosticLine(text,n);
     }
 }
 uint64_t us(uint64_t a){uint64_t n;absolutetime_to_nanoseconds(a,&n);return n/1000;}
@@ -131,7 +141,7 @@ void forget(Kept &k)
 void note(const char *phase,uint64_t id,unsigned status)
 {
     char text[180];int n=snprintf(text,sizeof(text),"PONG SCANOUT: %s sequence=%llu status=0x%x\n",phase,id,status);
-    if(n>0){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}
+    logDiagnosticLine(text,n);
 }
 uint64_t deadline(unsigned ms){uint64_t d;clock_interval_to_deadline(ms,kMillisecondScale,&d);return d;}
 /* DPU access (docs/progress/2026-10-31-frame-timeline.md section 7): a read-only probe (pong_dpu_probe) and, below, the panel double
@@ -143,6 +153,8 @@ vm_offset_t dpuMap;uint64_t dpuConsolePhys;unsigned dpuProbeMode;
 uint32_t dpuRd(vm_offset_t at){return *reinterpret_cast<volatile uint32_t *>(at);}
 void dpuWr(vm_offset_t at,uint32_t v){*reinterpret_cast<volatile uint32_t *>(at)=v;__asm__ volatile("dsb sy":::"memory");}
 void dpuLine(const char *text,int n){if(n>0){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}}
+template <size_t N>
+void dpuLine(const char (&text)[N],int n){logDiagnosticLine(text,n);}
 /* A Qualcomm clock branch register (CBCR): bit 0 CLK_ENABLE, bit 31 CLK_OFF (1 = the branch is stopped). Enabling is what mainline's
  * qcom_branch_set_clk_en does for the always-on list (clk-branch.c); the clock is up when CLK_OFF drops. */
 bool dpuBranchOn(vm_offset_t cbcr){return !(dpuRd(cbcr)&0x80000000u);}
@@ -378,6 +390,31 @@ bool dbFindPipes(void)
 }
 bool dbLatched(void){return (dpuRd(dpuMap+dbPipes.ctl+CtlFlush)&dbPipes.flush)==0;}
 static void reapRetiredSlots(void);
+static void setDbShownFlipped(int shown, int flipped, bool reap)
+{
+    if (slotLock) {
+        IOSimpleLockLock(slotLock);
+        __atomic_store_n(&dbShown, shown, __ATOMIC_RELEASE);
+        __atomic_store_n(&dbFlipped, flipped, __ATOMIC_RELEASE);
+        if (reap && slotCount) {
+            (void)zizhan_slot_reap_retired(slotCount, slotUsed, slotPendingFree, slotDb, shown, flipped);
+        }
+        IOSimpleLockUnlock(slotLock);
+        return;
+    }
+    __atomic_store_n(&dbShown, shown, __ATOMIC_RELEASE);
+    __atomic_store_n(&dbFlipped, flipped, __ATOMIC_RELEASE);
+}
+static void setDbFlipped(int flipped)
+{
+    if (slotLock) {
+        IOSimpleLockLock(slotLock);
+        __atomic_store_n(&dbFlipped, flipped, __ATOMIC_RELEASE);
+        IOSimpleLockUnlock(slotLock);
+        return;
+    }
+    __atomic_store_n(&dbFlipped, flipped, __ATOMIC_RELEASE);
+}
 /* a taken flip: its buffer is the shown one, the one before is free */
 void dbSettle(void)
 {
@@ -385,9 +422,7 @@ void dbSettle(void)
     const uint64_t t=us(mach_absolute_time()-dbFlipAt);
     if(t>dbLatchMaxUs) {dbLatchMaxUs=t;}
     ++dbTaken;
-    __atomic_store_n(&dbShown,dbFlipped,__ATOMIC_RELEASE);
-    __atomic_store_n(&dbFlipped,-1,__ATOMIC_RELEASE);
-    reapRetiredSlots();
+    setDbShownFlipped(dbFlipped, -1, true);
 }
 /* the pipes fetch buffer i from their next frame on */
 void dbFlip(int i)
@@ -405,7 +440,7 @@ void dbFlip(int i)
     if(first) {dbMark("first flip: SSPP written, before CTL_FLUSH");}
     dpuWr(dpuMap+dbPipes.ctl+CtlFlush,dbPipes.flush);
     if(first) {dbMark("first flip: CTL_FLUSH written");}
-    __atomic_store_n(&dbFlipped,i,__ATOMIC_RELEASE);
+    setDbFlipped(i);
     dbFlipAt=mach_absolute_time();++dbFlips;
     if(dbLogged<4) {   /* bring-up: how long the engine takes to apply a flip (expected: up to one 8.3 ms frame) */
         ++dbLogged;unsigned k;
@@ -594,9 +629,9 @@ void dbInit(uint64_t physical,size_t rounded,uint32_t stride,uint32_t height)
 static void reapRetiredSlots(void)
 {
     if(!slotLock || !slotCount) {return;}
+    IOSimpleLockLock(slotLock);
     const int shown=__atomic_load_n(&dbShown,__ATOMIC_ACQUIRE);
     const int flipped=__atomic_load_n(&dbFlipped,__ATOMIC_ACQUIRE);
-    IOSimpleLockLock(slotLock);
     (void)zizhan_slot_reap_retired(slotCount,slotUsed,slotPendingFree,slotDb,shown,flipped);
     IOSimpleLockUnlock(slotLock);
 }
@@ -612,9 +647,9 @@ extern "C" int pong_panel_slot_take(uint32_t width,uint32_t height,uint32_t byte
         return 0;
     }
     unsigned active=0;
+    IOSimpleLockLock(slotLock);
     const int shown=__atomic_load_n(&dbShown,__ATOMIC_ACQUIRE);
     const int flipped=__atomic_load_n(&dbFlipped,__ATOMIC_ACQUIRE);
-    IOSimpleLockLock(slotLock);
     (void)zizhan_slot_reap_retired(slotCount,slotUsed,slotPendingFree,slotDb,shown,flipped);
     for(unsigned i=0;i<slotCount;++i) {
         if(slotUsed[i]) {++active;continue;}
@@ -674,9 +709,9 @@ extern "C" void pong_panel_slot_give(uint64_t phys)
     if(!slotLock) {return;}
     unsigned active=0;
     bool deferred=false;
+    IOSimpleLockLock(slotLock);
     const int shown=__atomic_load_n(&dbShown,__ATOMIC_ACQUIRE);
     const int flipped=__atomic_load_n(&dbFlipped,__ATOMIC_ACQUIRE);
-    IOSimpleLockLock(slotLock);
     (void)zizhan_slot_reap_retired(slotCount,slotUsed,slotPendingFree,slotDb,shown,flipped);
     for(unsigned i=0;i<slotCount;++i) {
         if(slotPhys[i]==phys) {
@@ -804,13 +839,16 @@ static bool prepareDsiCommandMemory(void)
     if(!lease.address||lease.bytes<0x01000000||lease.reserved||
        (lease.address&4095)||lease.address+lease.bytes>0x100000000ull)return false;
     constexpr uint64_t commandBytes=4096;
-    const uint64_t stride=mode.bytes>SlotStride?mode.bytes:SlotStride;
-    if(!stride)return false;
+    const uint64_t frameBytes=(uint64_t(mode.stride)*mode.height+4095ull)&~4095ull;
+    const uint64_t stride=slotBytes?uint64_t(slotBytes):(frameBytes>SlotStride?frameBytes:SlotStride);
+    if(!stride) {return false;}
     const uint64_t slots=lease.bytes/stride;
     const uint64_t tail=lease.bytes-slots*stride;
-    if(tail<commandBytes)return false;
+    if(tail<commandBytes) {return false;}
     const uint64_t commandAddress=lease.address+lease.bytes-commandBytes;
-    if(commandAddress<lease.address+slots*stride||commandAddress+commandBytes>0x100000000ull)return false;
+    if(commandAddress<lease.address+slots*stride ||
+       (dbN>1 && commandAddress<lease.address+uint64_t(dbN-1)*stride) ||
+       commandAddress+commandBytes>0x100000000ull) {return false;}
     IOAddressRange range{commandAddress,commandBytes};
     dsiCommandMemory=IOMemoryDescriptor::withOptions(&range,1,0,TASK_NULL,
         IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryTypePhysical64)|
@@ -842,20 +880,21 @@ static bool loadDsiDomainBoard(zizhan_dsi_domain::Board &board)
     return zizhan_dsi_domain::valid(board)&&board.base==0x15000000&&board.span==0x100000&&
         board.group==3&&board.bank==3&&board.sid==0x2800&&board.mask==0x402;
 }
+static vm_offset_t dsiDomainGlobalsMap;
+static vm_offset_t dsiDomainBankMap;
 struct ZizhanDsiDomainIo {
     zizhan_dsi_domain::Board board{};
-    vm_offset_t globals=0,bank=0;
     bool global(uint32_t offset,uint32_t &value) {
-        if(offset!=0x20&&offset!=0x24&&offset!=0x80c&&offset!=0xc0c&&offset!=0x180c)return false;
-        if(!globals)globals=ml_io_map_unmappable(board.base,0x2000,0x7);
-        if(!globals)return false;
-        value=dpuRd(globals+offset);return true;
+        if(offset!=0x20&&offset!=0x24&&offset!=0x80c&&offset!=0xc0c&&offset!=0x180c) {return false;}
+        if(!dsiDomainGlobalsMap) {dsiDomainGlobalsMap=ml_io_map_unmappable(board.base,0x2000,0x7);}
+        if(!dsiDomainGlobalsMap) {return false;}
+        value=dpuRd(dsiDomainGlobalsMap+offset);return true;
     }
     bool context(uint32_t offset,uint32_t &value) {
-        if(offset!=0x83000&&offset!=0x83058)return false;
-        if(!bank)bank=ml_io_map_unmappable(board.base+0x83000,0x1000,0x7);
-        if(!bank)return false;
-        value=dpuRd(bank+offset-0x83000);return true;
+        if(offset!=0x83000&&offset!=0x83058) {return false;}
+        if(!dsiDomainBankMap) {dsiDomainBankMap=ml_io_map_unmappable(board.base+0x83000,0x1000,0x7);}
+        if(!dsiDomainBankMap) {return false;}
+        value=dpuRd(dsiDomainBankMap+offset-0x83000);return true;
     }
 };
 static zizhan_dsi_domain::Observation zizhanDsiDomainSnapshot()
@@ -995,6 +1034,8 @@ extern "C" int zizhan_dsi_power_sequence(const uint8_t *dcs,const uint16_t *wait
     if(!pong_dsi_try_acquire(PongDsiPower))return -4;
     ZizhanDsiIo io;
     int rc=0;
+    bool slpoutSent=false;
+    uint32_t wakeHz=60u;
     for(uint32_t i=0;i<count;++i) {
         zizhan_panel::Packet packet{0x05,0,0,0,&dcs[i],1};
         const auto outcome=zizhan_dsi::transfer(io,packet,low_power!=0);
@@ -1002,10 +1043,14 @@ extern "C" int zizhan_dsi_power_sequence(const uint8_t *dcs,const uint16_t *wait
             powerDsiQuarantined=true;rc=-5;break;
         }
         if(outcome.result!=zizhan_panel::Result::Ok) {rc=-6;break;}
-        if(wait_ms[i])IOSleep(wait_ms[i]);
+        if(wait_ms[i]) {IOSleep(wait_ms[i]);}
         /* OBS-01/02: SLPOUT (0x11) resets the Samsung L18 OLED panel timing out of 120 Hz.
          * Re-apply 120 Hz while emission is still OFF (before 0x29 DISPON) and backlight=0
          * so wake avoids gray-stripe / 60 Hz tint flash. Opt-out: zizhan_panel_reapply_on_wake=0. */
+        if(dcs[i]==0x11u) {
+            slpoutSent=true;
+            wakeHz=60u;
+        }
         if(dcs[i]==0x11u && i+1u<count && dcs[i+1u]==0x29u && panelHzWant==120u && panelDone) {
             uint32_t reapply=1u;
             (void)PE_parse_boot_argn("zizhan_panel_reapply_on_wake",&reapply,sizeof(reapply));
@@ -1013,6 +1058,7 @@ extern "C" int zizhan_dsi_power_sequence(const uint8_t *dcs,const uint16_t *wait
                 unsigned sent=0u;
                 const int rrc=dsiSet(panelSwitch120,sizeof(panelSwitch120),false,&sent);
                 if(rrc==0) {
+                    wakeHz=120u;
                     panelHzNow=120u;
                 }
                 IOLog("ZIZHAN_DISPLAY_POWER: wake-120hz sent=%u rc=%d\n",sent,rrc);
@@ -1025,6 +1071,9 @@ extern "C" int zizhan_dsi_power_sequence(const uint8_t *dcs,const uint16_t *wait
         } else if(!pong_dsi_release(PongDsiPower)) {
             powerDsiQuarantined=true;rc=rc?rc:-8;
         }
+    }
+    if(slpoutSent && rc==0) {
+        ::vrrSyncAfterWake(wakeHz);
     }
     IOLog("ZIZHAN_DISPLAY_POWER: dsi %s commands=%u rc=%d quarantine=%u status=%x irq=%x\n",
           rc?"FAIL":"PASS",count,rc,powerDsiQuarantined?1u:0u,dsiRd(DsiStatus),dsiRd(DsiIntCtrl));
@@ -1168,6 +1217,11 @@ static void vrrWorker(void *, wait_result_t)
                 sleepMs = zizhan_vrr_next_sleep_ms(
                     &vrrState, us(mach_absolute_time()), displayOn, cov);
                 stopWorker = (vrrState.quarantined != 0U);
+                if (!stopWorker && sleepMs == 0U) {
+                    /* Publish sleeping state before unlocking scanout_gate so a
+                     * concurrent vrrNoteFrame() / cover-off wake cannot miss us. */
+                    __atomic_store_n(&vrrSleepingOff, 1U, __ATOMIC_SEQ_CST);
+                }
             }
             IOLockUnlock(scanout_gate);
         } else {
@@ -1179,9 +1233,11 @@ static void vrrWorker(void *, wait_result_t)
         }
         const event_t ev = vrrWakeEvent();
         if (sleepMs == 0U) {
-            __atomic_store_n(&vrrSleepingOff, 1U, __ATOMIC_SEQ_CST);
             assert_wait(ev, THREAD_UNINT);
+            const int nowDisp = &zizhan_display_power_state ? zizhan_display_power_state() : 1;
+            const int nowCov = (__atomic_load_n(&coverRedirect, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
             if (__atomic_exchange_n(&vrrWakeFlag, 0U, __ATOMIC_ACQ_REL) != 0U ||
+                ((nowDisp == 1 || nowDisp < 0) && nowCov == 0) ||
                 (&pong_touch_activity && __atomic_load_n(&pong_touch_activity, __ATOMIC_ACQUIRE) != touchSeq)) {
                 thread_wakeup(ev);
             }
@@ -1196,6 +1252,25 @@ static void vrrWorker(void *, wait_result_t)
             thread_block(THREAD_CONTINUE_NULL);
         }
     }
+}
+
+static void vrrSyncAfterWake(uint32_t hwHz)
+{
+    if (!scanout_gate) {
+        panelHzNow = hwHz;
+        return;
+    }
+    IOLockLock(scanout_gate);
+    panelHzNow = hwHz;
+    if (vrrState.enabled != 0U) {
+        const uint64_t nowUs = us(mach_absolute_time());
+        vrrState.cur_hz = hwHz;
+        vrrState.last_switch_us = nowUs;
+        vrrState.last_flip_us = nowUs;
+        __atomic_store_n(&vrrWakeFlag, 1U, __ATOMIC_RELEASE);
+        thread_wakeup(vrrWakeEvent());
+    }
+    IOLockUnlock(scanout_gate);
 }
 
 /* Called with scanout_gate held after panelHz() has settled. Default pong_vrr=1 (daily profile); pong_vrr=0 or zizhan_daily=0 disables. */
@@ -1281,6 +1356,11 @@ extern "C" void pong_scanout_disconnect(task_t owner)
             note("client closed with outstanding GPU copy; retain pages",pending.id,kIOReturnAborted);
         } else if(pending.offered && !pending.delivered) {
             pending.done=true;pending.status=kIOReturnAborted;
+            if(pending.slot>=0) {
+                /* forget(kept[slot]) below frees the descriptor/mapping; clear
+                 * pending pointers so a reconnecting client can never touch them. */
+                pending.memory=nullptr;pending.map=nullptr;
+            }
         }
         if(!poisoned) {
             for(auto &k:kept) {forget(k);}
@@ -1328,7 +1408,7 @@ extern "C" IOReturn pong_scanout_call(task_t owner,unsigned op,const void *in,si
     if(waiting){IOLockUnlock(scanout_gate);return kIOReturnBusy;}
     uint64_t ms=static_cast<const PongScanoutWaitInfo *>(in)->timeout_ms;
     const uint64_t until=deadline(unsigned(ms>1000?1000:ms));waiting=true;workerReady=true;
-    while(client==owner && !poisoned && (!pending.offered || pending.delivered)) {
+    while(client==owner && !poisoned && (!pending.offered || pending.delivered || pending.done)) {
         if(IOLockSleepDeadline(scanout_gate,&pending,until,THREAD_ABORTSAFE)!=THREAD_AWAKENED) {
             waiting=false;IOLockUnlock(scanout_gate);return kIOReturnTimeout;
         }
@@ -1391,7 +1471,7 @@ static void shotPrint(void *,wait_result_t)
     static char line[256];
     for(;;) {
         IOSleep(100);
-        const uint32_t n=shotReady;
+        const uint32_t n=__atomic_load_n(&shotReady,__ATOMIC_ACQUIRE);
         if(n) {
             int header=snprintf(line,sizeof line,"PONG SHOT %u begin %u %u at %llu\n",n,shotW,shotH,us(shotWhen));
             dpuLine(line,header);
@@ -1399,15 +1479,19 @@ static void shotPrint(void *,wait_result_t)
                 for(unsigned x=0;x<shotW;x+=32) {
                     int k=snprintf(line,sizeof line,"PONG SHOT %u %u %u ",n,y,x);
                     const unsigned end=x+32<shotW?x+32:shotW;
-                    for(unsigned i=x*3;i<end*3;++i)k+=snprintf(line+k,sizeof line-k,"%02x",shotPix[y][i]);
+                    for(unsigned i=x*3;i<end*3;++i) {
+                        if(k>0 && size_t(k)<sizeof line) {
+                            k+=snprintf(line+k,sizeof line-size_t(k),"%02x",shotPix[y][i]);
+                        }
+                    }
                     IOLog("%s\n",line);
                 }
-                if(y%8==7)IOSleep(5);   /* let the log drain */
+                if(y%8==7) {IOSleep(5);}   /* let the log drain */
             }
             int end=snprintf(line,sizeof line,"PONG SHOT %u end chunks %u\n",n,shotH*((shotW+31)/32));
             dpuLine(line,end);
-            shotReady=0;
-            if(n>=shotN)break;
+            __atomic_store_n(&shotReady,0u,__ATOMIC_RELEASE);
+            if(n>=shotN) {break;}
         }
     }
     thread_terminate(current_thread());thread_block(THREAD_CONTINUE_NULL);
@@ -1448,7 +1532,7 @@ static void shotCapture(uint64_t phys,uint32_t stride)
             }
         }
     }
-    if(!shotAt || shotTaken>=shotN || shotReady)return;
+    if(!shotAt || shotTaken>=shotN || __atomic_load_n(&shotReady,__ATOMIC_ACQUIRE)!=0u) {return;}
     const uint64_t now=mach_absolute_time();
     if(now<shotNext)return;
     uint64_t step=0;nanoseconds_to_absolutetime(uint64_t(shotMs)*1000000ull,&step);shotNext=zizhan_shot_deadline(now,step);
@@ -1492,7 +1576,7 @@ static void shotCapture(uint64_t phys,uint32_t stride)
             const uint32_t v=*reinterpret_cast<const volatile uint32_t *>(at);
             shotPix[y][x*3]=uint8_t(v>>16);shotPix[y][x*3+1]=uint8_t(v>>8);shotPix[y][x*3+2]=uint8_t(v);
         }
-        shotWhen=now;shotReady=++shotTaken;
+        shotWhen=now;__atomic_store_n(&shotReady,++shotTaken,__ATOMIC_RELEASE);
     }
 }
 /* zizhan frame-rate HUD (docs/progress/2026-11-01-120hz-and-cadence.md section 16): fps_hud=1 draws, into every frame just before its
@@ -1619,6 +1703,10 @@ extern "C" void pong_scanout_set_cover_redirect(int active)
         __atomic_store_n(&coverRedirect, 0u, __ATOMIC_RELEASE);
         if (dbOn && dbShown >= 0 && unsigned(dbShown) < dbN) {
             dbFlip(dbShown);
+        }
+        if (vrrState.enabled != 0U) {
+            __atomic_store_n(&vrrWakeFlag, 1U, __ATOMIC_RELEASE);
+            thread_wakeup(vrrWakeEvent());
         }
         IOLog("PONG SCANOUT: cover redirect OFF (restored shown=%d)\n", dbShown);
     }
@@ -1788,9 +1876,7 @@ static int zcFlip(int zi,uint32_t stride)
     hudDraw(db[zi].phys,stride);
     if (__atomic_load_n(&coverRedirect, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&db[zi].stride, stride, __ATOMIC_RELEASE);
-        __atomic_store_n(&dbShown, zi, __ATOMIC_RELEASE);
-        __atomic_store_n(&dbFlipped, -1, __ATOMIC_RELEASE);
-        reapRetiredSlots();
+        setDbShownFlipped(zi, -1, true);
         publishCover(zi, stride);
         shotCapture(db[zi].phys, stride);
         pong_zc_flipped_tag = zcTag;
@@ -1864,9 +1950,7 @@ static int finish()
         const uint32_t st = dbSt ? dbSt : uint32_t(mode.stride);
         hudDraw(db[pending.target].phys, st);
         if (__atomic_load_n(&coverRedirect, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&dbShown, pending.target, __ATOMIC_RELEASE);
-            __atomic_store_n(&dbFlipped, -1, __ATOMIC_RELEASE);
-            reapRetiredSlots();
+            setDbShownFlipped(pending.target, -1, true);
             publishCover(pending.target, st);
         } else {
             dbFlip(pending.target);
@@ -1915,7 +1999,7 @@ static int finish()
                 span/1000,span?64000000ull/span:0,span?(640000000ull/span)%10:0,moving,tMoving?moving*1000000ull/tMoving:0,
                 tGaps[0],tGaps[1],tGaps[2],tGaps[3],tGaps[4],tGaps[5],us(tPrepare)/64,us(tPickup)/64,us(tMap)/64,us(tUser)/64,us(tRelease)/64,native_adreno_io_coherent,native_adreno_coherent_skips[0],
                 native_adreno_coherent_skips[1],native_adreno_coherent_skips[2],native_adreno_coherent_skips[3]);
-            if(n>0){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}
+            logDiagnosticLine(text,n);
             pong_scanout_summary_copies(1);
             dbStats("64");
         }
@@ -1934,7 +2018,7 @@ extern "C" void pong_scanout_summary_copies(unsigned copies)
     const int n=snprintf(text,sizeof(text),"PONG FPS SUMMARY: frames %u, moving %u at %llu.%llu fps, gaps %u/%u/%u/%u/%u/%u (<17/<25/<34/<50/<90 ms/pause), beats %u/%u/%u/%u/%u/%u/%u off %u (1-7+ x %u us)\n",
         gAllFrames,moving,rate10/10,rate10%10,gAllGaps[0],gAllGaps[1],gAllGaps[2],gAllGaps[3],gAllGaps[4],gAllGaps[5],
         gBeats[1],gBeats[2],gBeats[3],gBeats[4],gBeats[5],gBeats[6],gBeats[7],gOffBeat,gBeatUs);
-    for(unsigned i=0;i<copies && n>0;++i){IOLog("%s",text);pong_ramoops_diagnostic_write(text,n);}
+    for(unsigned i=0;i<copies && n>0;++i) {logDiagnosticLine(text,n);}
 }
 extern "C" void pong_scanout_summary(void)
 {

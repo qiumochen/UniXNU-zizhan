@@ -24,12 +24,19 @@ find_port() {
     /^  Port [0-9]+:/ && ($0 ~ "\\[" vid ":(4ee7|d00d)([[:space:]]|\\])") {
       sub(":", "", $2); print hub, $2; exit }'
 }
+save_port() {
+  local dir tmp
+  dir=$(dirname "$F")
+  mkdir -p "$dir" || return 1
+  tmp="$F.tmp.$$"
+  printf '%s\n' "$1" > "$tmp" && mv -f "$tmp" "$F" || { rm -f "$tmp"; return 1; }
+}
 remember() {
   local hp; hp=$(find_port)
   # Explicit remember is called while Android is visible. If this is a
   # direct port, invalidate any location left by an earlier cable setup.
   [ -n "$hp" ] || { rm -f "$F"; return 1; }
-  echo "$hp" > "$F"; echo "$(ts) phone on hub ${hp% *} port ${hp#* }"
+  save_port "$hp" && echo "$(ts) phone on hub ${hp% *} port ${hp#* }"
 }
 # 2026-12-12 (OBS-05): front USB-C VBUS (internal Apple USB Hub ppps) is shared by a USB2/USB3 companion pair.
 # uhubctl identifies the pair; require the same physical port on both,
@@ -37,7 +44,7 @@ remember() {
 kick() {
   local action=${1:-cycle} hp hub port extra line status lines
   hp=$(find_port)
-  [ -z "$hp" ] || echo "$hp" > "$F"
+  [ -z "$hp" ] || save_port "$hp" || true
   [ -f "$F" ] || { echo "$(ts) usbkick: no recorded port (run 'usbkick.sh remember' while the phone is visible)"; return 1; }
   read -r hub port extra < "$F"
   [[ "$hub" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ && "$port" =~ ^[1-9][0-9]*$ && -z "$extra" ]] || return 1

@@ -82,6 +82,12 @@ inline bool lux_shifted_pct(int32_t old_ml, int32_t new_ml, uint32_t pct) {
   return diff * 100ull >= a * uint64_t(pct);
 }
 
+inline bool lux_ratio_exceeded(int32_t old_ml, int32_t new_ml, uint32_t factor) {
+  const uint64_t a = old_ml > 1000 ? uint64_t(uint32_t(old_ml)) : 1000ull;
+  const uint64_t b = new_ml > 1000 ? uint64_t(uint32_t(new_ml)) : 1000ull;
+  return b >= a * uint64_t(factor) || a >= b * uint64_t(factor);
+}
+
 inline bool step_autobright(AutoBrightness &ab, int32_t lux_milli, uint32_t current_bl,
                             uint64_t now_ms, uint32_t *target_out) {
   if (current_bl == 0u) {
@@ -93,7 +99,7 @@ inline bool step_autobright(AutoBrightness &ab, int32_t lux_milli, uint32_t curr
     ab.anchor_lux_milli = lux_milli;
   }
   if (ab.user_override) {
-    if (!lux_shifted_pct(ab.anchor_lux_milli, lux_milli, 300u)) {
+    if (!lux_ratio_exceeded(ab.anchor_lux_milli, lux_milli, 4u)) {
       return false;
     }
     ab.user_override = false;
@@ -101,14 +107,21 @@ inline bool step_autobright(AutoBrightness &ab, int32_t lux_milli, uint32_t curr
   const uint32_t want = lux_to_dbv(lux_milli);
   if (!ab.seeded) {
     ab.seeded = true;
-    ab.last_set_bl = want;
     ab.anchor_lux_milli = lux_milli;
     ab.candidate_bl = 0;
-    ++ab.updates;
+    if (abs_diff_u32(want, current_bl) >= 24u) {
+      ab.last_set_bl = want;
+      ++ab.updates;
+      if (target_out) {
+        *target_out = want;
+      }
+      return true;
+    }
+    ab.last_set_bl = current_bl;
     if (target_out) {
       *target_out = want;
     }
-    return abs_diff_u32(want, current_bl) >= 24u;
+    return false;
   }
   if (abs_diff_u32(want, ab.last_set_bl) < 36u || !lux_shifted_pct(ab.anchor_lux_milli, lux_milli, 25u)) {
     ab.candidate_bl = 0;
@@ -181,9 +194,9 @@ struct QuiesceState {
 
 inline QuiesceAction step_quiesce(QuiesceState &q, bool enabled, int display_state, uint64_t now_ms) {
   if (!enabled) {
+    q.pending_off = false;
     if (q.quiesced) {
       q.quiesced = false;
-      q.pending_off = false;
       ++q.resumes;
       return QuiesceAction::Resume;
     }

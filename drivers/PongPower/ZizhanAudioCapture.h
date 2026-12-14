@@ -206,6 +206,11 @@ static inline uint32_t zizhan_audio_capture_read_f32(volatile ZizhanAudioCapture
   uint32_t valid_copied = 0u;
   int saw_underrun = 0, saw_overflow = 0;
   for (uint32_t i = 0; i < frames; ++i) {
+    if ((uint64_t)i > UINT64_MAX - sample_time) {
+      dst[i] = 0.0f;
+      saw_underrun = 1;
+      continue;
+    }
     const uint64_t f = sample_time + i;
     if (f >= written) {
       dst[i] = 0.0f;

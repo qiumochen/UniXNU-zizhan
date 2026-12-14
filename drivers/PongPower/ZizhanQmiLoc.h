@@ -315,62 +315,83 @@ static inline uint32_t zizhan_qmi_loc_build_stop(uint16_t txn, uint8_t session_i
  * Do not send legacy INFORM_CLIENT_REV (0x0020, rev=1) or SET_OP_MODE (0x004A): MPSS.DE.2.0 RLOC clients
  * register directly via 0x0021 (TLV 0x01/0x10/0x11/0x12) and immediately start fixing via 0x0022. */
 static inline int zizhan_qmi_loc_step(ZizhanQmiLoc *s, uint64_t now_ms, uint8_t *out, uint32_t cap, uint32_t *out_len) {
-    if (!s || !out || !out_len) return 0;
+    if (!s || !out || !out_len) { return 0; }
     *out_len = 0;
     if (s->stage == ZIZHAN_QMI_LOC_STAGE_IDLE) {
-        if (now_ms < s->stage_since_ms) return 0;
+        if (now_ms < s->stage_since_ms) { return 0; }
+        const uint32_t len = zizhan_qmi_loc_build_reg_events(s->next_txn, (uint64_t)ZIZHAN_QMI_LOC_EVENT_MASK_DEFAULT, out, cap);
+        if (len == 0u) { return 0; }
+        s->next_txn++;
         s->rev_done = 1u;
         s->stage = ZIZHAN_QMI_LOC_STAGE_WAIT_REG;
         s->stage_since_ms = now_ms;
-        *out_len = zizhan_qmi_loc_build_reg_events(s->next_txn++, (uint64_t)ZIZHAN_QMI_LOC_EVENT_MASK_DEFAULT, out, cap);
-        return *out_len > 0 ? 1 : 0;
+        *out_len = len;
+        return 1;
     }
+    if (now_ms < s->stage_since_ms) {
+        s->stage_since_ms = now_ms;
+    }
+    const uint64_t elapsed_ms = now_ms - s->stage_since_ms;
     if (s->stage == ZIZHAN_QMI_LOC_STAGE_WAIT_REG) {
         if (s->reg_ok >= 1u) {
+            /* Unlock GNSS engine (SET_ENGINE_LOCK 0x003E, lockType = NONE = 1) so SESS_STATUS_ENGINE_LOCKED (7) clears */
+            const uint32_t len = zizhan_qmi_loc_build_u32_req(s->next_txn, ZIZHAN_QMI_LOC_SET_ENGINE_LOCK, 0x01u, ZIZHAN_QMI_LOC_LOCK_NONE, out, cap);
+            if (len == 0u) { return 0; }
+            s->next_txn++;
             s->stage = ZIZHAN_QMI_LOC_STAGE_WAIT_MODE;
             s->stage_since_ms = now_ms;
-            /* Unlock GNSS engine (SET_ENGINE_LOCK 0x003E, lockType = NONE = 1) so SESS_STATUS_ENGINE_LOCKED (7) clears */
-            *out_len = zizhan_qmi_loc_build_u32_req(s->next_txn++, ZIZHAN_QMI_LOC_SET_ENGINE_LOCK, 0x01u, ZIZHAN_QMI_LOC_LOCK_NONE, out, cap);
-            return *out_len > 0 ? 1 : 0;
+            *out_len = len;
+            return 1;
         }
-        if (s->reg_ok == 0u && s->reg_retries < 3u && now_ms - s->stage_since_ms >= 1500ull) {
-            ++s->reg_retries;
-            s->stage_since_ms = now_ms;
-            if (s->reg_retries == 1u) {
+        if (s->reg_ok == 0u && s->reg_retries < 3u && elapsed_ms >= 1500ull) {
+            const uint32_t next_retry = s->reg_retries + 1u;
+            uint32_t len = 0u;
+            if (next_retry == 1u) {
                 /* Fallback 1: RLOC profile (proven res=0 err=0 on MPSS.DE.2.0) */
-                *out_len = zizhan_qmi_loc_build_reg_events_ex(s->next_txn++, (uint64_t)ZIZHAN_QMI_LOC_EVENT_MASK_DEFAULT, "RLOC", 2u, 1u, out, cap);
-            } else if (s->reg_retries == 2u) {
+                len = zizhan_qmi_loc_build_reg_events_ex(s->next_txn, (uint64_t)ZIZHAN_QMI_LOC_EVENT_MASK_DEFAULT, "RLOC", 2u, 1u, out, cap);
+            } else if (next_retry == 2u) {
                 /* Fallback 2: TLOC profile */
-                *out_len = zizhan_qmi_loc_build_reg_events_ex(s->next_txn++, 0x0003ull, "TLOC", 1u, 1u, out, cap);
+                len = zizhan_qmi_loc_build_reg_events_ex(s->next_txn, 0x0003ull, "TLOC", 1u, 1u, out, cap);
             } else {
                 /* Fallback 3: minimal RLOC profile */
-                *out_len = zizhan_qmi_loc_build_reg_events_ex(s->next_txn++, 0x0001ull, "RLOC", 2u, 1u, out, cap);
+                len = zizhan_qmi_loc_build_reg_events_ex(s->next_txn, 0x0001ull, "RLOC", 2u, 1u, out, cap);
             }
-            return *out_len > 0 ? 1 : 0;
+            if (len == 0u) { return 0; }
+            s->next_txn++;
+            s->reg_retries = next_retry;
+            s->stage_since_ms = now_ms;
+            *out_len = len;
+            return 1;
         }
         return 0;
     }
     if (s->stage == ZIZHAN_QMI_LOC_STAGE_WAIT_MODE) {
-        if (s->mode_ok >= 2u || now_ms - s->stage_since_ms >= 350ull) {
+        if (s->mode_ok >= 2u || elapsed_ms >= 350ull) {
+            const uint32_t len = zizhan_qmi_loc_build_start(s->next_txn, s->session_id, 1000u, out, cap);
+            if (len == 0u) { return 0; }
+            s->next_txn++;
             s->mode_ok = 2u;
             s->stage = ZIZHAN_QMI_LOC_STAGE_WAIT_START;
             s->stage_since_ms = now_ms;
-            *out_len = zizhan_qmi_loc_build_start(s->next_txn++, s->session_id, 1000u, out, cap);
-            return *out_len > 0 ? 1 : 0;
+            *out_len = len;
+            return 1;
         }
         return 0;
     }
     if (s->stage == ZIZHAN_QMI_LOC_STAGE_WAIT_START) {
-        if (s->start_ok >= 2u || (s->start_ok == 1u && now_ms - s->stage_since_ms >= 800ull)) {
+        if (s->start_ok >= 2u || (s->start_ok == 1u && elapsed_ms >= 800ull)) {
             s->stage = ZIZHAN_QMI_LOC_STAGE_RUNNING;
             s->stage_since_ms = now_ms;
             return 0;
         }
-        if (s->start_ok == 0u && s->start_retries < 3u && now_ms - s->stage_since_ms >= 2500ull) {
+        if (s->start_ok == 0u && s->start_retries < 3u && elapsed_ms >= 2500ull) {
+            const uint32_t len = zizhan_qmi_loc_build_start(s->next_txn, s->session_id, 1000u, out, cap);
+            if (len == 0u) { return 0; }
+            s->next_txn++;
             ++s->start_retries;
             s->stage_since_ms = now_ms;
-            *out_len = zizhan_qmi_loc_build_start(s->next_txn++, s->session_id, 1000u, out, cap);
-            return *out_len > 0 ? 1 : 0;
+            *out_len = len;
+            return 1;
         }
     }
     return 0;

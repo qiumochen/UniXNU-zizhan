@@ -32,7 +32,25 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from typing import Any, Sequence
+
+
+def _write_text_atomic(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=dest.name + ".", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 REPO = Path(__file__).resolve().parents[3]
 SCHEMA = "zizhan-crash-triage-v1"
@@ -347,7 +365,7 @@ class AdaptiveSymbolizer:
                     rows.append([info.text_vmaddr, info.text_vmaddr + info.text_vmsize, rel])
         rows.sort(key=lambda r: r[0])
         try:
-            idx_path.write_text(json.dumps(rows), encoding="utf-8")
+            _write_text_atomic(idx_path, json.dumps(rows))
         except OSError:
             pass
         return rows
@@ -596,6 +614,17 @@ class AdaptiveSymbolizer:
                 }
 
         disp_dsc_img = img_name or "dyld_shared_cache"
+        pre_sym = (matched_img or {}).get("_frame_pre_symbol")
+        if pre_sym:
+            self.tiers_used.add("ips_embedded")
+            return {
+                "addr": f"0x{addr:x}",
+                "unslid": f"0x{unslid_dsc:x}",
+                "space": "dsc",
+                "image": disp_dsc_img,
+                "symbol": f"{disp_dsc_img}: {pre_sym}",
+                "tier": "ips_embedded",
+            }
         off_dsc = (addr - img_base) if img_base > 0 and addr >= img_base else (unslid_dsc - DSC_BASE_VA)
         self.tiers_used.add("unsymbolicated_offset")
         return {
@@ -804,9 +833,9 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
         code_parts = [_parse_int(x, 0) for x in code_s.split("/")]
         fault_addr = code_parts[1] if len(code_parts) >= 2 and exc_num == 1 else None
 
-        # Slice window up to next `Pong UI crash: <proc>[<pid>] (?:exception|abort)` header
+        # Slice window up to next `Pong UI crash: <proc>[<pid>] (?:exception=|abort ns=)` header
         tail = text[m.end() : m.end() + 4096]
-        nxt = re.search(r"Pong UI crash:\s+\S+\[\d+\]\s+(?:exception|abort)=", tail)
+        nxt = re.search(r"Pong UI crash:\s+\S+\[\d+\]\s+(?:exception=|abort\s+ns=)", tail)
         win = tail[: nxt.start()] if nxt else tail
 
         reg_texts = [
@@ -1843,13 +1872,9 @@ def main(argv: list[str] | None = None) -> int:
     clean_json = scrub_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
     clean_md = scrub_text(md_text)
     if args.json_out:
-        out_j = Path(args.json_out)
-        out_j.parent.mkdir(parents=True, exist_ok=True)
-        out_j.write_text(clean_json, encoding="utf-8")
+        _write_text_atomic(Path(args.json_out), clean_json)
     if args.md_out:
-        out_m = Path(args.md_out)
-        out_m.parent.mkdir(parents=True, exist_ok=True)
-        out_m.write_text(clean_md, encoding="utf-8")
+        _write_text_atomic(Path(args.md_out), clean_md)
     if not args.quiet:
         sys.stdout.write(clean_md)
 

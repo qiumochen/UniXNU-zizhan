@@ -15,6 +15,7 @@ import argparse
 from datetime import datetime, timezone
 import getpass
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -22,11 +23,29 @@ from pathlib import Path
 import re
 import socket
 import sys
+import tempfile
 import time
 from typing import Any, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+def _write_text_atomic(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=dest.name + ".", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 REPO = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO.parent)))
@@ -137,6 +156,7 @@ class DebugdHttpClient:
         self.base = f"http://{host}:{port}"
         self.token = token
         self.timeout = timeout
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def request(
         self,
@@ -154,13 +174,14 @@ class DebugdHttpClient:
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=self.timeout) as resp:
                 body = resp.read()
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
                 return int(resp.status), hdrs, body
         except urllib.error.HTTPError as exc:
             err_body = exc.read()
             hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            exc.close()
             return int(exc.code), hdrs, err_body
 
 
@@ -353,18 +374,24 @@ def collect_snapshot(
 
         kl_path = mock_dir / "klog.txt"
         if kl_path.is_file():
-            console_bytes = kl_path.read_bytes()
-            if len(console_bytes) > 0:
-                steps.append({"step": "klog_console", "status": "PASS", "detail": f"{len(console_bytes)} B", "duration_ms": 0.2})
-            else:
-                steps.append({"step": "klog_console", "status": "FAIL", "detail": "0 B klog.txt", "duration_ms": 0.1})
+            try:
+                console_bytes = kl_path.read_bytes()
+                if len(console_bytes) > 0:
+                    steps.append({"step": "klog_console", "status": "PASS", "detail": f"{len(console_bytes)} B", "duration_ms": 0.2})
+                else:
+                    steps.append({"step": "klog_console", "status": "FAIL", "detail": "0 B klog.txt", "duration_ms": 0.1})
+            except OSError as exc:
+                steps.append({"step": "klog_console", "status": "FAIL", "detail": str(exc), "duration_ms": 0.1})
         else:
             steps.append({"step": "klog_console", "status": "FAIL", "detail": "missing klog.txt", "duration_ms": 0.1})
 
         pm_path = mock_dir / "pmsg.txt"
         if pm_path.is_file():
-            pmsg_bytes = pm_path.read_bytes()
-            steps.append({"step": "klog_pmsg", "status": "PASS", "detail": f"{len(pmsg_bytes)} B", "duration_ms": 0.1})
+            try:
+                pmsg_bytes = pm_path.read_bytes()
+                steps.append({"step": "klog_pmsg", "status": "PASS", "detail": f"{len(pmsg_bytes)} B", "duration_ms": 0.1})
+            except OSError as exc:
+                steps.append({"step": "klog_pmsg", "status": "FAIL", "detail": str(exc), "duration_ms": 0.1})
         else:
             steps.append({"step": "klog_pmsg", "status": "SKIP", "detail": "no pmsg.txt", "duration_ms": 0.0})
         mode_name = "mock_dir"
@@ -393,12 +420,12 @@ def collect_snapshot(
                     steps.append({"step": "status", "status": "FAIL", "detail": "missing uptime_ms in /api/status", "duration_ms": dt})
                 else:
                     status_obj = parsed
-                    (out_dir / "status.json").write_text(
+                    _write_text_atomic(
+                        out_dir / "status.json",
                         scrub_text(json.dumps(status_obj, indent=2) + "\n", src, secrets),
-                        encoding="utf-8",
                     )
                     steps.append({"step": "status", "status": "PASS", "detail": f"uptime_ms={status_obj.get('uptime_ms')}", "duration_ms": dt})
-        except (OSError, socket.timeout, urllib.error.URLError, json.JSONDecodeError) as exc:
+        except (OSError, socket.timeout, urllib.error.URLError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
             steps.append({"step": "status", "status": "FAIL", "detail": scrub_text(str(exc), src, secrets), "duration_ms": round((time.monotonic() - t0) * 1000.0, 1)})
 
         # Step 2: whitelisted /api/sysctl reads
@@ -409,6 +436,9 @@ def collect_snapshot(
                 code, _, raw = cli.request("GET", "/api/sysctl", {"name": oid})
                 if code == 200 and raw:
                     obj = json.loads(raw.decode("utf-8"))
+                    if not isinstance(obj, dict):
+                        sc_errors.append(f"{oid}:invalid_json_type")
+                        continue
                     val = obj.get("value")
                     sysctls_obj[oid] = scrub_text(val, src, secrets) if isinstance(val, str) else val
                 elif code == 404:
@@ -416,7 +446,7 @@ def collect_snapshot(
                     absent_oids.append(oid)
                 else:
                     sc_errors.append(f"{oid}:HTTP_{code}")
-            except (OSError, socket.timeout, urllib.error.URLError, json.JSONDecodeError) as exc:
+            except (OSError, socket.timeout, urllib.error.URLError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 sc_errors.append(f"{oid}:{exc}")
         dt = round((time.monotonic() - t0) * 1000.0, 1)
         if sc_errors:
@@ -434,9 +464,9 @@ def collect_snapshot(
             if len(console_bytes) == 0:
                 steps.append({"step": "klog_console", "status": "FAIL", "detail": "0 B console klog", "duration_ms": dt})
             else:
-                (out_dir / "klog-console.txt").write_text(
+                _write_text_atomic(
+                    out_dir / "klog-console.txt",
                     scrub_text(console_bytes.decode("latin-1", errors="replace"), src, secrets),
-                    encoding="utf-8",
                 )
                 steps.append(
                     {
@@ -460,9 +490,9 @@ def collect_snapshot(
                 pmsg_bytes, dropped1 = _fetch_klog_tail(cli, zone=1, known_total=tot1, tail_bytes=tail_pmsg)
                 dt = round((time.monotonic() - t0) * 1000.0, 1)
                 if pmsg_bytes:
-                    (out_dir / "klog-pmsg.txt").write_text(
+                    _write_text_atomic(
+                        out_dir / "klog-pmsg.txt",
                         scrub_text(pmsg_bytes.decode("latin-1", errors="replace"), src, secrets),
-                        encoding="utf-8",
                     )
                 steps.append({"step": "klog_pmsg", "status": "PASS", "detail": f"{len(pmsg_bytes)} B (dropped={dropped1})", "duration_ms": dt})
         except Exception as exc:
@@ -566,8 +596,8 @@ def _render_snapshot_markdown(doc: dict[str, Any]) -> str:
 def _write_outputs(out_dir: Path, doc: dict[str, Any], src: Path, secrets: Sequence[str]) -> None:
     clean_json = scrub_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", src, secrets)
     clean_md = scrub_text(_render_snapshot_markdown(doc), src, secrets)
-    (out_dir / "snapshot.json").write_text(clean_json, encoding="utf-8")
-    (out_dir / "snapshot.md").write_text(clean_md, encoding="utf-8")
+    _write_text_atomic(out_dir / "snapshot.json", clean_json)
+    _write_text_atomic(out_dir / "snapshot.md", clean_md)
 
 
 def build_parser() -> argparse.ArgumentParser:

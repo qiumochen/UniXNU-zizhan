@@ -793,6 +793,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_queue_read(volatile uint8_t *uc_base, uint32_t 
         return 0;
     }
     zizhan_vpu_fence_seq_cst();
+    const uint32_t avail_bytes = (wr_byte > rd_byte)
+                                     ? (wr_byte - rd_byte)
+                                     : (ZIZHAN_IRIS_IFACEQ_QUEUE_SIZE - rd_byte + wr_byte);
     uint8_t sz_bytes[4];
     for (uint32_t i = 0u; i < 4u; ++i) {
         sz_bytes[i] = ring[rd_byte + i];
@@ -801,7 +804,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_queue_read(volatile uint8_t *uc_base, uint32_t 
     if (pkt_sz == 0u || (pkt_sz & 3u) != 0u) {
         return -1;
     }
-    if (pkt_sz > ZIZHAN_IRIS_CORE_PKT_SIZE || pkt_sz > capacity) {
+    if (pkt_sz > avail_bytes || pkt_sz > ZIZHAN_IRIS_CORE_PKT_SIZE || pkt_sz > capacity) {
         h->rx_req = rx_req;
         h->read_idx = wr_idx;
         zizhan_vpu_fence_seq_cst();
@@ -1391,7 +1394,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_vidc_preset_and_boot(const ZizhanVpuMmioOps *vi
     vidc_io->write32(vidc_io->context, ZIZHAN_VPU_REG_SCIACMDARG3, 1u);
 
     uint32_t status = 0u;
-    for (uint32_t i = 0u; i < max_polls; ++i) {
+    for (uint32_t i = 0u; ; ++i) {
         status = vidc_io->read32(vidc_io->context, ZIZHAN_VPU_REG_CTRL_STATUS);
         if ((status & ZIZHAN_VPU_CTRL_ERROR_MASK) == ZIZHAN_VPU_CTRL_ERROR_INVALID_UC) {
             if (ctrl_status_out) {
@@ -1399,7 +1402,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_vidc_preset_and_boot(const ZizhanVpuMmioOps *vi
             }
             return -1;
         }
-        if (status != 0u) {
+        if (status != 0u || i >= max_polls) {
             break;
         }
         vidc_io->delay_us(vidc_io->context, 50u);
@@ -1890,7 +1893,7 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_probe2_run(const ZizhanVpuProbeRequest *req,
 
         ZizhanVpuHfiSysEvent ev;
         zizhan_vpu_mem_zero_local(&ev, sizeof(ev));
-        for (uint32_t poll = 0u; poll < req->hfi_poll_limit; ++poll) {
+        for (uint32_t poll = 0u; ; ++poll) {
             const uint32_t intr = ops->vidc_io.read32(ops->vidc_io.context, ZIZHAN_VPU_REG_WRAPPER_INTR_STATUS);
             if (intr != 0u) {
                 ops->vidc_io.write32(ops->vidc_io.context, ZIZHAN_VPU_REG_CPU_CS_A2HSOFTINTCLR, 1u);
@@ -1918,6 +1921,9 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_probe2_run(const ZizhanVpuProbeRequest *req,
                 break;
             }
             if (ev.sys_init_done && ev.got_version) {
+                break;
+            }
+            if (poll >= req->hfi_poll_limit) {
                 break;
             }
             ops->poll_pause_us(ops->context, 5000u);

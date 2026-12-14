@@ -445,21 +445,63 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_nal_to_annexb(ZizhanVpuNalState *st,
         int is_key = 0;
         size_t written = 0u;
 
-        /* Quick probe of first NAL header to see if we should reserve room for param_blob */
-        size_t sc0 = (src_len >= 4u && src[0] == 0u && src[1] == 0u && src[2] == 0u && src[3] == 1u)
-                         ? 4u
-                         : ((src_len >= 3u && src[0] == 0u && src[1] == 0u && src[2] == 1u) ? 3u : 0u);
-        if (sc0 == 0u || sc0 >= src_len) {
-            return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+        /* Scan the full Annex-B AU to detect in-band parameter sets and keyframes even when
+         * AUD/SEI NAL units precede an IDR/IRAP VCL slice. */
+        int scan_has_param = 0;
+        int scan_is_key = 0;
+        size_t scan_i = 0u;
+        const size_t scan_min_hdr = (st->codec == ZIZHAN_VPU_CODEC_HEVC) ? 2u : 1u;
+        while (scan_i < src_len) {
+            size_t sc_len = 0u;
+            if (src_len - scan_i >= 4u &&
+                src[scan_i] == 0x00u && src[scan_i + 1u] == 0x00u &&
+                src[scan_i + 2u] == 0x00u && src[scan_i + 3u] == 0x01u) {
+                sc_len = 4u;
+            } else if (src_len - scan_i >= 3u &&
+                       src[scan_i] == 0x00u && src[scan_i + 1u] == 0x00u && src[scan_i + 2u] == 0x01u) {
+                sc_len = 3u;
+            } else {
+                return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+            }
+            const size_t nal_start = scan_i + sc_len;
+            size_t scan_j = nal_start;
+            while (scan_j < src_len) {
+                if (src_len - scan_j >= 4u &&
+                    src[scan_j] == 0x00u && src[scan_j + 1u] == 0x00u &&
+                    src[scan_j + 2u] == 0x00u && src[scan_j + 3u] == 0x01u) {
+                    break;
+                }
+                if (src_len - scan_j >= 3u &&
+                    src[scan_j] == 0x00u && src[scan_j + 1u] == 0x00u && src[scan_j + 2u] == 0x01u) {
+                    break;
+                }
+                ++scan_j;
+            }
+            if (scan_j - nal_start < scan_min_hdr) {
+                return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+            }
+            const uint8_t hdr0 = src[nal_start];
+            if ((hdr0 & 0x80u) != 0u) {
+                return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+            }
+            if (st->codec == ZIZHAN_VPU_CODEC_H264) {
+                if (zizhan_vpu_h264_nal_is_param(hdr0)) {
+                    scan_has_param = 1;
+                }
+                if (zizhan_vpu_h264_nal_is_vcl_key(hdr0)) {
+                    scan_is_key = 1;
+                }
+            } else {
+                if (zizhan_vpu_hevc_nal_is_param(hdr0)) {
+                    scan_has_param = 1;
+                }
+                if (zizhan_vpu_hevc_nal_is_vcl_key(hdr0)) {
+                    scan_is_key = 1;
+                }
+            }
+            scan_i = scan_j;
         }
-        const uint8_t first_hdr = src[sc0];
-        const int first_is_param = (st->codec == ZIZHAN_VPU_CODEC_H264)
-                                       ? zizhan_vpu_h264_nal_is_param(first_hdr)
-                                       : zizhan_vpu_hevc_nal_is_param(first_hdr);
-        const int first_is_key = (st->codec == ZIZHAN_VPU_CODEC_H264)
-                                     ? zizhan_vpu_h264_nal_is_vcl_key(first_hdr)
-                                     : zizhan_vpu_hevc_nal_is_vcl_key(first_hdr);
-        if (!first_is_param && st->param_bytes > 0u && (!st->sent_params || first_is_key)) {
+        if (!scan_has_param && st->param_bytes > 0u && (!st->sent_params || scan_is_key)) {
             if (st->param_bytes > dst_cap) {
                 return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
             }
@@ -549,11 +591,19 @@ ZIZHAN_VPU_INLINE int zizhan_vpu_nal_to_annexb(ZizhanVpuNalState *st,
         written = st->param_bytes;
     }
 
-    /* Pass 2 emits canonical 4-byte 00 00 00 01 start codes */
+    /* Pass 2 emits canonical 4-byte 00 00 00 01 start codes.
+     * Re-validate framing on every NAL because src may reside in user-writable shared memory
+     * (TOCTOU double-fetch guard). */
     pos = 0u;
     while (pos < src_len) {
+        if (src_len - pos < (size_t)lw) {
+            return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+        }
         const uint32_t nal_len = zizhan_vpu_be_len_get(src + pos, lw);
         pos += lw;
+        if (nal_len < min_hdr || src_len - pos < (size_t)nal_len) {
+            return ZIZHAN_VPU_STATUS_ERR_NAL_CORRUPT;
+        }
         const int rc = zizhan_vpu_nal_append_annexb(dst, dst_cap, &written, src + pos, nal_len);
         if (rc != ZIZHAN_VPU_STATUS_OK) {
             return rc;

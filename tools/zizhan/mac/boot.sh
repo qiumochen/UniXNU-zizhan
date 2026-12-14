@@ -3,7 +3,7 @@
 # usage: boot.sh IMG ["ask text for the photo page"]
 set -uo pipefail
 export PATH=/opt/homebrew/bin:$PATH
-IMG=$1
+IMG=${1:-}
 [ -f "$IMG" ] || { echo "NO_IMAGE"; exit 2; }
 ASK=${ZIZHAN_ASK_FILE:-}   # optional: file a phone-side photo page shows as the current request
 S=${ZIZHAN_SRC:-$HOME/zizhan}
@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ATTACH="$SCRIPT_DIR/usb-attach.py"
 [ -f "$ATTACH" ] || ATTACH="$S/UniXNU-zizhan/tools/zizhan/mac/usb-attach.py"
 RESCUE="$SCRIPT_DIR/lan-rescue.py"
+[ -f "$RESCUE" ] || RESCUE="$S/UniXNU-zizhan/tools/zizhan/mac/lan-rescue.py"
 # DU-383: Best-effort read-only USB cooldown soft advisory before entering ABL (non-blocking).
 if [ -f "$RESCUE" ] && [ "${ZIZHAN_SKIP_COOLDOWN_HINT:-0}" != "1" ]; then
   python3 - "$RESCUE" <<'PY' >&2 || true
@@ -38,6 +39,7 @@ if [ "${ZIZHAN_REQUIRE_USB_ADB:-0}" = "1" ]; then
   ATTACH_ARGS+=(--require-usb-adb)
 fi
 WAIT_ANDROID="$SCRIPT_DIR/wait-android.py"
+[ -f "$WAIT_ANDROID" ] || WAIT_ANDROID="$S/UniXNU-zizhan/tools/zizhan/mac/wait-android.py"
 if ! python3 "$ATTACH" "${ATTACH_ARGS[@]}"; then
   if [ "${ZIZHAN_BOOT_NO_RETRY:-0}" = "1" ]; then
     echo "NO_FASTBOOT (ZIZHAN_BOOT_NO_RETRY=1; skipping LAN reboot retry)"

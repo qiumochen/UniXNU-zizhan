@@ -33,7 +33,8 @@ constexpr unsigned PeriodFrames=480,PeriodBytes=480*2*4,Slots=8,Lead=30*480,Port
 constexpr unsigned BufferBytes=65536,TableBytes=65536;
 struct Window {
  IOMemoryMap *map=nullptr;volatile uint8_t *v=nullptr;
- bool open(uint64_t pa,size_t n,IOOptionBits cache=kIOMapInhibitCache){auto d=IODeviceMemory::withRange(pa,n);map=d?d->map(kIOMapAnywhere|cache):nullptr;if(d)d->release();v=map?(volatile uint8_t *)map->getVirtualAddress():nullptr;return v;}
+ bool open(uint64_t pa,size_t n,IOOptionBits cache=kIOMapInhibitCache){close();auto d=IODeviceMemory::withRange(pa,n);map=d?d->map(kIOMapAnywhere|cache):nullptr;if(d){d->release();}v=map?(volatile uint8_t *)map->getVirtualAddress():nullptr;return v;}
+ void close(){if(map){map->release();map=nullptr;}v=nullptr;}
  unsigned r(unsigned o){unsigned x=*(volatile uint32_t *)(v+o);__asm__ volatile("dmb oshld":::"memory");return x;}
  void w(unsigned o,unsigned x){*(volatile uint32_t *)(v+o)=x;__asm__ volatile("dsb oshst":::"memory");}
 };
@@ -50,30 +51,30 @@ int64_t baseLead;
 bool active[Slots];unsigned inflight;
 uint64_t nowMs(){uint64_t n;absolutetime_to_nanoseconds(mach_absolute_time(),&n);return n/1000000;}
 void fail(int step,int error){native_audio_stats[0]=-step;native_audio_stats[1]=error;IOLog("PongAudio: failed stage=%d error=%d; endpoint not usable\n",step,error);}
-bool wait(Window &w,unsigned off,unsigned mask,unsigned value,unsigned ms){uint64_t end=nowMs()+ms;do{if((w.r(off)&mask)==value)return true;IOSleep(1);}while(nowMs()<end);return false;}
+bool wait(Window &w,unsigned off,unsigned mask,unsigned value,unsigned ms){uint64_t end=nowMs()+ms;for(;;){if((w.r(off)&mask)==value){return true;}if(nowMs()>=end){return false;}IOSleep(1);}}
 void state(void *,int value){__atomic_store_n(&up,value?1u:0u,__ATOMIC_RELEASE);IOLockWakeup(lock,&count,false);}
-void receive(void *,const uint8_t *data,uint32_t n){IOLockLock(lock);if(n<=512&&count<32){auto &p=queue[(head+count)%32];p.length=n;memcpy(p.data,data,n);count++;}else native_audio_stats[11]++;IOLockWakeup(lock,&count,false);IOLockUnlock(lock);}
-bool next(ArAnswer &answer,unsigned ms){uint64_t end=nowMs()+ms;for(;;){Packet p={};IOLockLock(lock);if(count){p=queue[head];head=(head+1)%32;count--;}else if(nowMs()<end){uint64_t dl;clock_interval_to_deadline(10,kMillisecondScale,&dl);IOLockSleepDeadline(lock,&count,dl,THREAD_UNINT);}IOLockUnlock(lock);if(p.length&&ar_parse(p.data,p.length,&answer)>0)return true;if(nowMs()>=end||!up)return false;}}
+void receive(void *,const uint8_t *data,uint32_t n){IOLockLock(lock);if(n<=512&&count<32){auto &p=queue[(head+count)%32];p.length=n;memcpy(p.data,data,n);count++;}else{native_audio_stats[11]++;}IOLockWakeup(lock,&count,false);IOLockUnlock(lock);}
+bool next(ArAnswer &answer,unsigned ms){uint64_t end=nowMs()+ms;for(;;){Packet p={};IOLockLock(lock);if(!count&&nowMs()<end){uint64_t dl;clock_interval_to_deadline(10,kMillisecondScale,&dl);IOLockSleepDeadline(lock,&count,dl,THREAD_UNINT);}if(count){p=queue[head];head=(head+1)%32;count--;}IOLockUnlock(lock);if(p.length&&ar_parse(p.data,p.length,&answer)>0){return true;}if(nowMs()>=end||!__atomic_load_n(&up,__ATOMIC_ACQUIRE)){return false;}}}
 bool send(const uint8_t *b,unsigned n){return n&&sheng_adsp_send(channel,b,n)==0;}
 void completedWrite(const ArAnswer &a);
 bool command(const uint8_t *b,unsigned n,unsigned opcode){
  if(n<GPR_HEADER_BYTES||!send(b,n)){native_audio_stats[1]=-35;return false;}
  unsigned expected=0;memcpy(&expected,b+16,sizeof expected);
  uint64_t end=nowMs()+2000;ArAnswer a={};
- while(nowMs()<end){
-  if(!next(a,200))continue;
+ do{
+  if(!next(a,200)){continue;}
   // Buffer completions belong to the stream even while an APM command is
   // pending. Consuming and discarding them leaks the in-flight slots.
   if(a.opcode==AR_OP_WRITE_DONE){completedWrite(a);continue;}
-  if(a.token!=expected)continue;
+  if(a.token!=expected){continue;}
   if(a.opcode==AR_OP_MEM_MAP_DONE&&opcode==AR_OP_MEM_MAP){handle=a.handle;return handle!=0;}
   if(a.opcode==GPR_OP_BASIC_RESULT&&a.result_opcode==opcode){
    native_audio_stats[1]=a.status;
    if(a.status){IOLog("PongAudio: APM opcode=%x status=%u\n",opcode,a.status);return false;}
    // A successful map ACK is not its handle. Wait for MEM_MAP_DONE.
-   if(opcode!=AR_OP_MEM_MAP)return true;
+   if(opcode!=AR_OP_MEM_MAP){return true;}
   }
- }
+ }while(nowMs()<end);
  native_audio_stats[1]=-60;
  IOLog("PongAudio: APM timeout opcode=%x token=%x\n",opcode,expected);return false;
 }
@@ -121,17 +122,18 @@ bool setupAmps(){for(unsigned a=0;a<2;a++){uint16_t rev;if(!regRead(a,3,rev)){IO
  }return true;}
 bool amps(bool on){bool ok=true;for(unsigned a=0;a<2;a++)if(on)ok=field(a,0x0000,0)&&field(a,0x0120,1)&&field(a,0x0030,1)&&ok;else ok=field(a,0x0030,0)&&field(a,0x0000,1)&&ok;return ok;}
 void clean(void *p,size_t n){uintptr_t a=(uintptr_t)p&~uintptr_t(63),end=(uintptr_t)p+n;for(;a<end;a+=64)__asm__ volatile("dc civac,%0"::"r"(a):"memory");__asm__ volatile("dsb sy":::"memory");}
-bool setupDma(){auto chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);auto data=chosen?OSDynamicCast(OSData,chosen->getProperty("pong-audio-dma")):nullptr;uint64_t lease[2]={};if(data&&data->getLength()==16)memcpy(lease,data->getBytesNoCopy(),16);if(chosen)chosen->release();if(!lease[0]||lease[1]!=BufferBytes||(lease[0]&4095)||lease[0]+BufferBytes>0x100000000ull){IOLog("PongAudio: no UEFI-owned low DMA lease\n");return false;}dmaPa=lease[0];if(!dma.open(dmaPa,BufferBytes,kIOMapWriteCombineCache)||!smmu.open(0x15000000,0x100000))return false;
- tables=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryPhysicallyContiguous)|IOOptionBits(kIOMemoryMapperNone),TableBytes,4096);if(!tables)return false;IOByteCount span=0;tablePa=tables->getPhysicalSegment(0,&span,kIOMemoryMapperNone);if(span<TableBytes)return false;
- struct Lease{bool held;Lease():held(pong_smmu_lease_lock()){}~Lease(){if(held)pong_smmu_lease_unlock();}} leaseGuard;
- if(!leaseGuard.held)return false;
- auto plan=planUfsSmmu(0x1801,dmaPa,BufferBytes,[](unsigned o){return smmu.r(o);},78,120);if(plan.error){IOLog("PongAudio: SID1801 %s\n",plan.error);return false;}
- ArmSmmu4KConfig cfg={32,36,tablePa,BufferBytes/4096};ArmSmmu4KRange range={dmaPa,dmaPa,BufferBytes,3,0,2};ArmSmmu4KResult result={};auto tv=(uint64_t *)tables->getBytesNoCopy();if(ArmSmmu4KBuild(&cfg,&range,1,tv,TableBytes/4096,&result)!=ArmSmmu4KSuccess)return false;
- ArmSmmu4KContextConfig cc={};cc.lower=&cfg;cc.lower_tables=&result;cc.id0=smmu.r(0x20);cc.id2=smmu.r(0x28);cc.asid=0x1801;cc.coherent_walk=1;cc.polled_faults=1;ArmSmmu4KContextImage im={};if(ArmSmmu4KEncodeContext(&cc,&im)!=ArmSmmu4KSuccess)return false;clean(tv,result.table_pages*4096);cbOffset=(plan.pages+plan.bank)*4096;
- smmu.w(0x1000+4*plan.bank,im.cbar);smmu.w(0x1800+4*plan.bank,im.cba2r);smmu.w(cbOffset,0);*(volatile uint64_t *)(smmu.v+cbOffset+0x20)=im.ttbr0;*(volatile uint64_t *)(smmu.v+cbOffset+0x28)=im.ttbr1;smmu.w(cbOffset+0x30,im.tcr);smmu.w(cbOffset+0x10,im.tcr2);smmu.w(cbOffset+0x38,im.mair0);smmu.w(cbOffset+0x3c,0);smmu.w(cbOffset+0x58,smmu.r(cbOffset+0x58));smmu.w(cbOffset+0x610,cc.asid);smmu.w(cbOffset+0x7f0,0);if(!wait(smmu,cbOffset+0x7f4,1,0,20))return false;smmu.w(cbOffset,im.sctlr);smmu.w(0xc00+4*plan.slot,plan.bank);if(!plan.migrate&&!plan.reuse)smmu.w(0x800+4*plan.slot,0x80001801);
+bool setupDma(){auto chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);auto data=chosen?OSDynamicCast(OSData,chosen->getProperty("pong-audio-dma")):nullptr;uint64_t lease[2]={};if(data&&data->getLength()==16){memcpy(lease,data->getBytesNoCopy(),16);}if(chosen){chosen->release();}if(!lease[0]||lease[1]!=BufferBytes||(lease[0]&4095)||lease[0]>0x100000000ull-BufferBytes){IOLog("PongAudio: no UEFI-owned low DMA lease\n");return false;}dmaPa=lease[0];if(!dma.open(dmaPa,BufferBytes,kIOMapWriteCombineCache)||!smmu.open(0x15000000,0x100000)){dma.close();smmu.close();return false;}
+ tables=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryPhysicallyContiguous)|IOOptionBits(kIOMemoryMapperNone),TableBytes,4096);if(!tables){dma.close();smmu.close();return false;}IOByteCount span=0;tablePa=tables->getPhysicalSegment(0,&span,kIOMemoryMapperNone);if(span<TableBytes){tables->release();tables=nullptr;dma.close();smmu.close();return false;}
+ struct Lease{bool held;Lease():held(pong_smmu_lease_lock()){}~Lease(){if(held){pong_smmu_lease_unlock();}}} leaseGuard;
+ if(!leaseGuard.held){tables->release();tables=nullptr;dma.close();smmu.close();return false;}
+ auto plan=planUfsSmmu(0x1801,dmaPa,BufferBytes,[](unsigned o){return smmu.r(o);},78,120);if(plan.error){IOLog("PongAudio: SID1801 %s\n",plan.error);tables->release();tables=nullptr;dma.close();smmu.close();return false;}
+ ArmSmmu4KConfig cfg={32,36,tablePa,BufferBytes/4096};ArmSmmu4KRange range={dmaPa,dmaPa,BufferBytes,3,0,2};ArmSmmu4KResult result={};auto tv=(uint64_t *)tables->getBytesNoCopy();if(ArmSmmu4KBuild(&cfg,&range,1,tv,TableBytes/4096,&result)!=ArmSmmu4KSuccess){tables->release();tables=nullptr;dma.close();smmu.close();return false;}
+ ArmSmmu4KContextConfig cc={};cc.lower=&cfg;cc.lower_tables=&result;cc.id0=smmu.r(0x20);cc.id2=smmu.r(0x28);cc.asid=0x1801;cc.coherent_walk=1;cc.polled_faults=1;ArmSmmu4KContextImage im={};if(ArmSmmu4KEncodeContext(&cc,&im)!=ArmSmmu4KSuccess){tables->release();tables=nullptr;dma.close();smmu.close();return false;}clean(tv,result.table_pages*4096);cbOffset=(plan.pages+plan.bank)*4096;
+ smmu.w(0x1000+4*plan.bank,im.cbar);smmu.w(0x1800+4*plan.bank,im.cba2r);smmu.w(cbOffset,0);*(volatile uint64_t *)(smmu.v+cbOffset+0x20)=im.ttbr0;*(volatile uint64_t *)(smmu.v+cbOffset+0x28)=im.ttbr1;smmu.w(cbOffset+0x30,im.tcr);smmu.w(cbOffset+0x10,im.tcr2);smmu.w(cbOffset+0x38,im.mair0);smmu.w(cbOffset+0x3c,0);smmu.w(cbOffset+0x58,smmu.r(cbOffset+0x58));smmu.w(cbOffset+0x610,cc.asid);smmu.w(cbOffset+0x7f0,0);if(!wait(smmu,cbOffset+0x7f4,1,0,20)){tables->release();tables=nullptr;dma.close();smmu.close();return false;}smmu.w(cbOffset,im.sctlr);smmu.w(0xc00+4*plan.slot,plan.bank);if(!plan.migrate&&!plan.reuse){smmu.w(0x800+4*plan.slot,0x80001801);}
  dspAddress=dmaPa|(1ull<<32);memset((void *)dma.v,0,BufferBytes);IOLog("PongAudio: UEFI DMA=%llx SID1801 mapped\n",dmaPa);return true;
 }
-bool shared(){IOOptionBits flags=IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryKernelUserShared);control=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,flags,4096,4096);outRing=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,flags,SHENG_AUDIO_RING_FRAMES*4,4096);if(!control||!outRing)return false;ctl=(ShengAudioControl *)control->getBytesNoCopy();out=(int16_t *)outRing->getBytesNoCopy();bzero(ctl,4096);bzero(out,SHENG_AUDIO_RING_FRAMES*4);ctl->magic=SHENG_AUDIO_MAGIC;ctl->version=1;ctl->rate=48000;ctl->out_channels=2;ctl->in_channels=0;ctl->period_frames=480;ctl->ring_frames=SHENG_AUDIO_RING_FRAMES;ctl->lead_frames=Lead;ctl->out_anchor_host=mach_absolute_time();mach_timebase_info_data_t tb;clock_timebase_info(&tb);ctl->ticks_per_frame_q32=((1000000000ull<<32)/48000)*tb.denom/tb.numer;return true;}
+bool shared(){IOOptionBits flags=IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryKernelUserShared);control=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,flags,4096,4096);outRing=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,flags,SHENG_AUDIO_RING_FRAMES*4,4096);if(!control||!outRing){if(control){control->release();control=nullptr;}if(outRing){outRing->release();outRing=nullptr;}return false;}ctl=(ShengAudioControl *)control->getBytesNoCopy();out=(int16_t *)outRing->getBytesNoCopy();bzero(ctl,4096);bzero(out,SHENG_AUDIO_RING_FRAMES*4);ctl->magic=SHENG_AUDIO_MAGIC;ctl->version=1;ctl->rate=48000;ctl->out_channels=2;ctl->in_channels=0;ctl->period_frames=480;ctl->ring_frames=SHENG_AUDIO_RING_FRAMES;ctl->lead_frames=Lead;ctl->out_anchor_host=mach_absolute_time();mach_timebase_info_data_t tb;clock_timebase_info(&tb);ctl->ticks_per_frame_q32=((1000000000ull<<32)/48000)*tb.denom/tb.numer;return true;}
+void closeGraphs(){uint8_t b[512];unsigned n;if(handle){n=ar_unmap(b,sizeof b,Port,++token,handle);(void)command(b,n,AR_OP_MEM_UNMAP);handle=0;}n=ar_graph_command(b,sizeof b,Port,++token,AR_OP_GRAPH_CLOSE,AR_SG_PLAY);(void)command(b,n,AR_OP_GRAPH_CLOSE);n=ar_graph_command(b,sizeof b,Port,++token,AR_OP_GRAPH_CLOSE,AR_SG_SPEAKER);(void)command(b,n,AR_OP_GRAPH_CLOSE);}
 bool graph(unsigned opcode){uint8_t b[512];unsigned ids[]={opcode==AR_OP_GRAPH_STOP?AR_SG_PLAY:AR_SG_SPEAKER,opcode==AR_OP_GRAPH_STOP?AR_SG_SPEAKER:AR_SG_PLAY};bool ok=true;for(unsigned id:ids){unsigned n=ar_graph_command(b,sizeof b,Port,++token,opcode,id);ok=command(b,n,opcode)&&ok;}return ok;}
 bool openGraphs(){
  uint8_t b[512];ArFormat hw={48000,32,2},f={48000,32,2};
@@ -233,10 +235,10 @@ void worker(void *,wait_result_t){uint64_t end=nowMs()+90000;while(!up&&nowMs()<
  // Tertiary MI2S pins: sck121, data0 122, ws123, data1 124, function1 / 8mA.
  for(unsigned n=121;n<=124;n++)pin(n,(1u<<2)|(3u<<6),-1);
  if(!setupDma()){fail(4,-12);return;}if(!shared()||!openGraphs()){amps(false);fail(5,native_audio_stats[1]);return;}
- ctl->state=ShengAudioOutputReady;void *h=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!h){fail(6,-1);return;}PongAudioServiceStaticInit();if(OSMetaClass::postModLoad(h)){fail(6,-2);return;}__atomic_store_n(&serving,1,__ATOMIC_RELEASE);sheng_audio_service_start();if(native_audio_service[0]!=1){__atomic_store_n(&serving,0,__ATOMIC_RELEASE);ctl->state=0;amps(false);fail(6,-3);return;}IOLog("PongAudio: TFA9873 stereo output service published\n");native_audio_stats[0]=7;
- for(;;){if(!up||(smmu.r(cbOffset+0x58)&0x4020001f)){if(running)stop();ctl->state=0;__atomic_store_n(&serving,0,__ATOMIC_RELEASE);fail(10,-5);return;}unsigned want=__atomic_load_n(&wanted,__ATOMIC_ACQUIRE);if(want&&!running)start();if(!want&&running)stop();ArAnswer a={};if(next(a,100)&&a.opcode==AR_OP_WRITE_DONE)completedWrite(a);}
+ ctl->state=ShengAudioOutputReady;void *h=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!h){ctl->state=0;amps(false);closeGraphs();fail(6,-1);return;}PongAudioServiceStaticInit();if(OSMetaClass::postModLoad(h)){ctl->state=0;amps(false);closeGraphs();fail(6,-2);return;}__atomic_store_n(&serving,1,__ATOMIC_RELEASE);sheng_audio_service_start();if(native_audio_service[0]!=1){__atomic_store_n(&serving,0,__ATOMIC_RELEASE);ctl->state=0;amps(false);closeGraphs();fail(6,-3);return;}IOLog("PongAudio: TFA9873 stereo output service published\n");native_audio_stats[0]=7;
+ for(;;){if(!__atomic_load_n(&serving,__ATOMIC_ACQUIRE)){if(running){stop();}return;}if(!__atomic_load_n(&up,__ATOMIC_ACQUIRE)||(smmu.r(cbOffset+0x58)&0x4020001f)){if(running){stop();}ctl->state=0;__atomic_store_n(&serving,0,__ATOMIC_RELEASE);fail(10,-5);return;}unsigned want=__atomic_load_n(&wanted,__ATOMIC_ACQUIRE);if(want&&!running){start();}if(!want&&running){stop();}ArAnswer a={};if(next(a,100)&&a.opcode==AR_OP_WRITE_DONE){completedWrite(a);}}
 }
 }
-extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type){if(!serving)return nullptr;auto d=type==0?control:type==1?outRing:nullptr;if(d)d->retain();return d;}
-extern "C" int sheng_audio_request(uint32_t selector){if(!serving)return -6;if(selector>1)return -45;__atomic_store_n(&wanted,selector==0?1u:0u,__ATOMIC_RELEASE);IOLockWakeup(lock,&count,false);return 0;}
+extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type){if(!__atomic_load_n(&serving,__ATOMIC_ACQUIRE)){return nullptr;}auto d=type==0?control:type==1?outRing:nullptr;if(d){d->retain();}return d;}
+extern "C" int sheng_audio_request(uint32_t selector){if(!__atomic_load_n(&serving,__ATOMIC_ACQUIRE)){return -6;}if(selector>1){return -45;}__atomic_store_n(&wanted,selector==0?1u:0u,__ATOMIC_RELEASE);IOLockWakeup(lock,&count,false);return 0;}
 extern "C" void sheng_audio_probe(void){unsigned mode=0;PE_parse_boot_argn("pong_audio",&mode,sizeof mode);if(!mode||lock)return;lock=IOLockAlloc();if(!lock)return;const ShengAdspClient client={state,receive};channel=sheng_adsp_channel("adsp_apps",512,20,1,&client,nullptr);thread_t t=nullptr;if(!channel||kernel_thread_start(worker,nullptr,&t)!=KERN_SUCCESS){fail(1,-12);return;}thread_deallocate(t);}

@@ -1,14 +1,13 @@
 # 待人工验证清单
 
-## 2026-12-14 夜间最新进展与白天极简签收清单（仅余 2 步 · 约 5 分钟人工参与）
+## 2026-12-15 凌晨最新进展与白天极简签收清单（仅余 2 步 · 约 5 分钟人工参与）
 
-> 当前基线：`origin/main` 已晋升 `4c7cc5e`（PR #26 CI 全绿，Phase 67 `v57` 双核 GPU `3e8c1ad9` / CI `18e0f6e7` 离线就绪），Phase 68（PR #27 候选）落账 2026-12-14 重插复通实机战果并完成 `analyticsd` 非阻断遥测口径与 `lan-rescue.py` `IOAccessoryManager` 检查精修（未终判实验开关默认关：`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）。
+> 当前基线：`origin/main` 已晋升 `1b07846`（PR #8–#29 CI 全绿，`v58` 双核 GPU `12d53f7c` / CI `aa202bb3`），Phase 70（PR #30 候选）完成 `v58` O-2 多折/触控/深睡耐久与默认开零回归实机验收（未终判实验开关保持默认关：`zizhan_outer_native=0`、`zizhan_cam_ife0=0`；手机已干净重启于 cool idle Android 待命）。
 >
-> **✅ 原第 1 步（物理重插 + Wave 1/2 实机验真 + 五件套装机）已于 2026-12-14 20:56–22:29 CST 顺利完成**：
-> - 物理重插后经 `lan-rescue.py recover-usb` 一次恢复有线 ADB（前面板 USB-C `Port-USB-C@6` / `hub 8-3 Port 2`）。
-> - **Wave 1（`phase66-v56-o2-silent`，`2.776 s`）**：Carbon R7 **实机根治 P0 主屏抢占**（内屏 `disp0` `zc_tag=144->911`、0 `backboardd` kill、6/6 安全项全绿、`kern.zizhan_outer_mode` HTTP 200）；`dispext0` 出帧（`dispext0_swap_max=0`）已移交 Carbon R8 独立攻坚。
-> - **Wave 2（五件套 `fix-phase66-audit-v88-64g` 装机回读 `PASS` + `phase66-v56-cam-silent`，`2.799 s`）**：机内 `/data/hackios/root-64g.img` OS 窗口已升级至最新五件套（`OS d8e0f8ff36e5`、`UI 503b6783`、`Audio 791ad167`、`BT a878752c`、`init 9c4bdda9`、`wifi-service18 20876b01`），**实机突破 `OBS-11` `<20 ms` 硬门槛**：`metal_buf2_seen=true`、**`metal_us_median=16.75 ms`**（较昨日 `33.4 ms` 降半；稳态 `frame#90..540` 16/16 帧全部 `<20 ms`）、**`metal_frame1_us=36.89 ms`**（降 29×）、`isp_us_median=9.51 ms`、`562/562` 帧零回退、`PHOTO_EXIF ori=8` 4/4 保存、`hard_failures=[]`、`health_rc=0`、0 崩溃，夜间暗场定级 `DARK_HARDWARE_ONLY`。
-> - **Wave 3（`phase66-v56-default-silent`）**：编排器正在 41m 冷静窗独占自动运行中（零干扰，完成后补录）。
+> **✅ 2026-12-14–15 连续 `7/7` 满 41m 冷静窗零拔插实机验真完成**：
+> - **Phase 69–70 Carbon R8 `DU-812` O-2 `dispext0` 原生出帧 + 耐久实测（`phase69-v58-o2-silent`，[Carbon R8 报告](2026-12-15-carbon-r8-o2-dispext0-live.md)、[Phase 70 报告](2026-12-15-v58-o2-soak-and-default-regression.md)）**：`dispext0`（`1080×2520 @ 60 Hz EOTF=0`）首次实机打穿 `SetDisplayDevice idx=2 -> SetDigitalOutMode external-0 -> swap #1..#120 -> {0,781,1080,958}` 居中克隆呈现；Phase 70 实证连续 **5× 折叠/展开**（`hotplug=[1,0]×6`, `zc_tag 144→1366`）、**有效视口触控**（`events=42/posted=42`, 左滑翻至第 2 页/右滑翻回, 黑边 0 误触）与 **2× 合盖深睡电源键唤醒**全绿（`health_rc=0`, `0` 崩溃, `0/12` 红线, `25.122 s` 一次拉回 Android；已客观记录 `Notes` 冷启等待调优及第 5 折黑边旧 `1:1` 抢跑残影待后续收敛）。
+> - **Wave 2（五件套 `fix-phase66-audit-v88-64g` 装机回读 `PASS` + `phase66-v56-cam-silent`，`2.799 s`）**：机内 `/data/hackios/root-64g.img` OS 窗口已升级至最新五件套（`OS d8e0f8ff36e5`、`UI 503b6783`、`Audio 791ad167`、`BT a878752c`、`init 9c4bdda9`、`wifi-service18 20876b01`），**实机突破 `OBS-11` `<20 ms` 硬门槛**：`metal_buf2_seen=true`、**`metal_us_median=16.75 ms`**（稳态 `frame#90..540` 16/16 帧全部 `<20 ms`）、**`metal_frame1_us=36.89 ms`**（降 29×）、`isp_us_median=9.51 ms`、`562/562` 帧零回退、`PHOTO_EXIF ori=8` 4/4 保存、`hard_failures=[]`、`health_rc=0`、0 崩溃，夜间暗场定级 `DARK_HARDWARE_ONLY`。
+> - **Wave 3（`v56` `18/18` 全绿）+ Phase 70 波次 B（`v58` 默认开零回归）**：`phase69-v58-default-silent` 首跑实证 **`342.46 s` `<1 W` 深睡零伪唤醒** + `0/12` 红线/`0` 崩溃/`1536 MiB fell back +0`；补跑 **`18/18` 有效截图**（`OBS-01 saved=284`, `zc_tag=2779`, 11/11 内核与核心红线=0, `22.675 s` 一次拉回 Android，记录 1 例 22H374 用户态 `MobileSafari` 偶发 `LaunchServices` `SIGABRT`）。
 
 1. **第 1 步（3 分钟，白天在场签收 `PARK-02 / OBS-11` 相机亮场实拍 → 结项 `OBS-11`）**：
    - 白天室内自然光下打开桌面原版 `Camera.app`（`zizhan_cam_ife0=1` 或默认配置），切 `0.6x / 1x / 前置` 拍照并录一段短视频，在 `Photos.app` 中核验文字清晰度、白平衡自然度与横竖屏 EXIF/自拍镜像方向是否符合主力机预期。

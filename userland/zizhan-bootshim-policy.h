@@ -262,7 +262,9 @@ static inline void zbs_evaluate(const zbs_image_layout_t *layout,
     /* 4. Handle one-shot SDAM trigger with mandatory atomic clear-before-jump. */
     if (sdam_ok && (sdam_val == ZBS_SDAM_MAGIC_UNIXNU || sdam_val == ZBS_SDAM_MAGIC_MENU)) {
         if (!zbs_layout_uefi_valid(layout)) {
-            (void)zbs_clear_and_verify_sdam(ops, ctx, &out->sdam_after);
+            if (zbs_clear_and_verify_sdam(ops, ctx, &out->sdam_after) == 0) {
+                out->sdam_cleared = 1u;
+            }
             zbs_fill_android_handoff(out, ZBS_REASON_DEFAULT_ANDROID);
             return;
         }

@@ -180,6 +180,10 @@ static bool demo_boot_option(const char *opt) {
     }
 }
 
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
 - (void)onDidBackground {
     if (self.session && self.session.isRunning) [self.session stopRunning];
 }
@@ -287,9 +291,10 @@ static bool demo_boot_option(const char *opt) {
     if (!self.photoOutput) return;
     AVCaptureDevice *dev = [self deviceForTag:self.currentLensTag];
     if (dev && [dev isFocusModeSupported:AVCaptureFocusModeAutoFocus]) {
-        [dev lockForConfiguration:nil];
-        [dev setFocusMode:AVCaptureFocusModeAutoFocus];
-        [dev unlockForConfiguration];
+        if ([dev lockForConfiguration:nil]) {
+            [dev setFocusMode:AVCaptureFocusModeAutoFocus];
+            [dev unlockForConfiguration];
+        }
     }
     AVCapturePhotoSettings *settings = [AVCapturePhotoSettings photoSettings];
     [self.photoOutput capturePhotoWithSettings:settings delegate:self];
@@ -298,18 +303,23 @@ static bool demo_boot_option(const char *opt) {
 - (void)captureOutput:(AVCapturePhotoOutput *)output didFinishProcessingPhoto:(AVCapturePhoto *)photo error:(NSError *)error {
     (void)output;
     NSData *jpeg = photo ? [photo fileDataRepresentation] : nil;
-    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                         [NSString stringWithFormat:@"zizhan-photo-%u.jpg", ++self.photosSaved]];
-    BOOL wrote = jpeg ? [jpeg writeToFile:outPath atomically:YES] : NO;
-    fprintf(stderr, "ZIZHAN_DEMOAPP: PHOTO_CAPTURED idx=%u bytes=%lu wrote=%d err=%s\n",
-            self.photosSaved, (unsigned long)(jpeg ? jpeg.length : 0), (int)wrote,
-            error ? [[error localizedDescription] UTF8String] : "none");
-    fflush(stderr);
-    self.qrLabel.text = self.lastQrPayload
-        ? [NSString stringWithFormat:@"扫码: %@ | 拍照 #%u (960×720, %lu B)",
-           self.lastQrPayload, self.photosSaved, (unsigned long)(jpeg ? jpeg.length : 0)]
-        : [NSString stringWithFormat:@"拍照成功 #%u: 960×720 JPEG (%lu 字节) | 二维码命中=%u",
-           self.photosSaved, (unsigned long)(jpeg ? jpeg.length : 0), self.qrHits];
+    NSUInteger jpegLen = jpeg ? jpeg.length : 0;
+    NSString *errDesc = error ? [[error localizedDescription] copy] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.photosSaved += 1;
+        NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                             [NSString stringWithFormat:@"zizhan-photo-%u.jpg", self.photosSaved]];
+        BOOL wrote = jpeg ? [jpeg writeToFile:outPath atomically:YES] : NO;
+        fprintf(stderr, "ZIZHAN_DEMOAPP: PHOTO_CAPTURED idx=%u bytes=%lu wrote=%d err=%s\n",
+                self.photosSaved, (unsigned long)jpegLen, (int)wrote,
+                errDesc ? [errDesc UTF8String] : "none");
+        fflush(stderr);
+        self.qrLabel.text = self.lastQrPayload
+            ? [NSString stringWithFormat:@"扫码: %@ | 拍照 #%u (960×720, %lu B)",
+               self.lastQrPayload, self.photosSaved, (unsigned long)jpegLen]
+            : [NSString stringWithFormat:@"拍照成功 #%u: 960×720 JPEG (%lu 字节) | 二维码命中=%u",
+               self.photosSaved, (unsigned long)jpegLen, self.qrHits];
+    });
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects fromConnection:(AVCaptureConnection *)connection {

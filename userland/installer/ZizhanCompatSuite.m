@@ -33,6 +33,7 @@
 #import <Photos/Photos.h>
 #import <UserNotifications/UserNotifications.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <errno.h>
 #include <math.h>
 #include <netdb.h>
 #include <sqlite3.h>
@@ -67,14 +68,22 @@ typedef struct {
     AudioQueueRef queue;
     uint32_t sampleIdx;
     uint32_t totalSamples;
+    _Atomic int disposing;
 } ZizhanToneState;
 
 static void tone_aq_callback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer) {
     ZizhanToneState *st = (ZizhanToneState *)inUserData;
-    if (!st || st->sampleIdx >= st->totalSamples) {
-        AudioQueueStop(inAQ, false);
-        AudioQueueDispose(inAQ, false);
-        free(st);
+    if (!st || atomic_load(&st->disposing) != 0) {
+        return;
+    }
+    if (st->sampleIdx >= st->totalSamples) {
+        if (atomic_exchange(&st->disposing, 1) == 0) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                AudioQueueStop(inAQ, false);
+                AudioQueueDispose(inAQ, true);
+                free(st);
+            });
+        }
         return;
     }
     const uint32_t frames = inBuffer->mAudioDataBytesCapacity / (2u * sizeof(int16_t));
@@ -88,8 +97,11 @@ static void tone_aq_callback(void *inUserData, AudioQueueRef inAQ, AudioQueueBuf
         }
         double freq = (idx < 24000u) ? 523.25 : 659.25;
         double env = 1.0;
-        if (idx < 1200u) env = (double)idx / 1200.0;
-        else if (st->totalSamples - idx < 2400u) env = (double)(st->totalSamples - idx) / 2400.0;
+        if (idx < 1200u) {
+            env = (double)idx / 1200.0;
+        } else if (st->totalSamples - idx < 2400u) {
+            env = (double)(st->totalSamples - idx) / 2400.0;
+        }
         int16_t s = (int16_t)(sin(2.0 * M_PI * freq * ((double)idx / 48000.0)) * 7500.0 * env);
         pcm[i * 2] = s;
         pcm[i * 2 + 1] = s;
@@ -116,6 +128,7 @@ static OSStatus play_test_chime_48k(void) {
         return kAudio_MemFullError;
     }
     st->totalSamples = 52800u; /* 1.1 seconds @ 48 kHz */
+    atomic_init(&st->disposing, 0);
     AudioQueueRef q = NULL;
     OSStatus made = AudioQueueNewOutput(&fmt, tone_aq_callback, st, NULL, kCFRunLoopCommonModes, 0, &q);
     if (made != noErr || !q) {
@@ -123,17 +136,28 @@ static OSStatus play_test_chime_48k(void) {
         return made != noErr ? made : kAudio_ParamError;
     }
     st->queue = q;
+    int bufsEnqueued = 0;
     for (int b = 0; b < 3; ++b) {
         AudioQueueBufferRef buf = NULL;
         if (AudioQueueAllocateBuffer(q, 4096 * 4, &buf) == noErr && buf) {
             tone_aq_callback(st, q, buf);
+            ++bufsEnqueued;
         }
+    }
+    if (bufsEnqueued == 0) {
+        if (atomic_exchange(&st->disposing, 1) == 0) {
+            AudioQueueDispose(q, true);
+            free(st);
+        }
+        return kAudio_MemFullError;
     }
     OSStatus started = AudioQueueStart(q, NULL);
     if (started != noErr) {
         /* Not running: no callback will dispose of it. */
-        AudioQueueDispose(q, true);
-        free(st);
+        if (atomic_exchange(&st->disposing, 1) == 0) {
+            AudioQueueDispose(q, true);
+            free(st);
+        }
     }
     return started;
 }
@@ -387,6 +411,10 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
     }
 }
 
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
 - (void)onAppDidBackground {
     if (self.session && self.session.isRunning) {
         [self.session stopRunning];
@@ -454,33 +482,42 @@ static NSString *suite_play_chime(AVAudioSession *avas, NSString *category, NSSt
 - (void)onTapAf {
     AVCaptureDevice *dev = [self deviceForLensTag:self.activeLensTag];
     if (dev && [dev isFocusModeSupported:AVCaptureFocusModeAutoFocus]) {
-        [dev lockForConfiguration:nil];
-        [dev setFocusMode:AVCaptureFocusModeAutoFocus];
-        [dev unlockForConfiguration];
-        [self appendInfo:@"已触发 DW9800V 音圈马达自动对焦 (AF)"];
+        if ([dev lockForConfiguration:nil]) {
+            [dev setFocusMode:AVCaptureFocusModeAutoFocus];
+            [dev unlockForConfiguration];
+            [self appendInfo:@"已触发 DW9800V 音圈马达自动对焦 (AF)"];
+        } else {
+            [self appendInfo:@"自动对焦锁定配置失败 (lockForConfiguration)"];
+        }
     } else {
         [self appendInfo:[NSString stringWithFormat:@"%@ 为定焦镜头 (超广角/前置免对焦)", [self lensNameForTag:self.activeLensTag]]];
     }
 }
 
 - (void)onTapPhoto {
-    if (!self.session) [self ensureCameraRunningWithTag:self.activeLensTag];
+    if (!self.session) {
+        [self ensureCameraRunningWithTag:self.activeLensTag];
+    }
     if (!self.session.isRunning) {
         self.userPausedCam = NO;
         [self.session startRunning];
     }
     __weak typeof(self) weakSelf = self;
-    self.photoCompletion = ^(NSData *d) {
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s) return;
-        UIImage *im = d.length > 512 ? [UIImage imageWithData:d] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            s.photosCount++;
-            [s refreshControlHighlights];
-            [s appendInfo:[NSString stringWithFormat:@"拍照完成 #%u: %.0f×%.0f JPEG (%lu 字节)",
-                           s.photosCount, im ? im.size.width : 0, im ? im.size.height : 0, (unsigned long)d.length]];
-        });
-    };
+    @synchronized(self) {
+        self.photoCompletion = ^(NSData *d) {
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) {
+                return;
+            }
+            UIImage *im = d.length > 512 ? [UIImage imageWithData:d] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                s.photosCount++;
+                [s refreshControlHighlights];
+                [s appendInfo:[NSString stringWithFormat:@"拍照完成 #%u: %.0f×%.0f JPEG (%lu 字节)",
+                               s.photosCount, im ? im.size.width : 0, im ? im.size.height : 0, (unsigned long)d.length]];
+            });
+        };
+    }
     [self.photoOut capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self];
 }
 
@@ -574,27 +611,44 @@ static volatile int g_sweep_cancel = 0;
                 pass = 0;
                 break;
             }
+            NSObject *shotLock = [[NSObject alloc] init];
             __block NSData *shot = nil;
             dispatch_semaphore_t psem = dispatch_semaphore_create(0);
-            self.photoCompletion = ^(NSData *d) {
-                shot = d;
-                dispatch_semaphore_signal(psem);
-            };
+            @synchronized(self) {
+                self.photoCompletion = ^(NSData *d) {
+                    @synchronized(shotLock) {
+                        shot = d;
+                    }
+                    dispatch_semaphore_signal(psem);
+                };
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (self.photoOut) {
                     [self.photoOut capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self];
                 } else {
-                    void (^cb)(NSData *) = self.photoCompletion;
-                    self.photoCompletion = nil;
+                    void (^cb)(NSData *) = nil;
+                    @synchronized(self) {
+                        cb = self.photoCompletion;
+                        self.photoCompletion = nil;
+                    }
                     if (cb) {
                         cb(nil);
                     }
                 }
             });
-            (void)dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
-            if (shot.length > 1024) {
-                bytesOut[i] = (unsigned long)shot.length;
-                UIImage *im = [UIImage imageWithData:shot];
+            long waited = dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
+            if (waited != 0) {
+                @synchronized(self) {
+                    self.photoCompletion = nil;
+                }
+            }
+            NSData *gotShot = nil;
+            @synchronized(shotLock) {
+                gotShot = shot;
+            }
+            if (gotShot.length > 1024) {
+                bytesOut[i] = (unsigned long)gotShot.length;
+                UIImage *im = [UIImage imageWithData:gotShot];
                 if (im) {
                     wOut[i] = (int)im.size.width;
                     hOut[i] = (int)im.size.height;
@@ -755,8 +809,15 @@ static volatile int g_sweep_cancel = 0;
                     if ([writer startWriting]) {
                         [writer startSessionAtSourceTime:kCMTimeZero];
                         for (int f = 0; f < 30; ++f) {
-                            while (!vin.isReadyForMoreMediaData) {
+                            int waitLoops = 0;
+                            while (!vin.isReadyForMoreMediaData &&
+                                   writer.status == AVAssetWriterStatusWriting &&
+                                   waitLoops < 200) {
                                 usleep(5000);
+                                ++waitLoops;
+                            }
+                            if (!vin.isReadyForMoreMediaData || writer.status != AVAssetWriterStatusWriting) {
+                                break;
                             }
                             CVPixelBufferRef pb = NULL;
                             CVReturn cr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb);
@@ -887,13 +948,22 @@ static volatile int g_sweep_cancel = 0;
                                     CFRelease(bbuf);
                                 }
                                 if (bst == noErr && sbuf) {
-                                    while (!swIn.isReadyForMoreMediaData) {
+                                    int waitLoops = 0;
+                                    while (!swIn.isReadyForMoreMediaData &&
+                                           swWriter.status == AVAssetWriterStatusWriting &&
+                                           waitLoops < 500) {
                                         usleep(2000);
+                                        ++waitLoops;
                                     }
-                                    if ([swIn appendSampleBuffer:sbuf]) {
+                                    if (swIn.isReadyForMoreMediaData &&
+                                        swWriter.status == AVAssetWriterStatusWriting &&
+                                        [swIn appendSampleBuffer:sbuf]) {
                                         ++framesWritten;
                                     }
                                     CFRelease(sbuf);
+                                    if (swWriter.status != AVAssetWriterStatusWriting) {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1025,13 +1095,18 @@ static volatile int g_sweep_cancel = 0;
         /* DU-50: Silent multimedia format regression (JPEG/PNG/GIF/HEIC + AAC/MP3/FLAC/Opus AudioConverter). */
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-            CGContextRef ctx = CGBitmapContextCreate(NULL, 64, 64, 8, 64 * 4, cs,
-                (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
-            CGContextSetRGBFillColor(ctx, 0.25, 0.65, 0.90, 1.0);
-            CGContextFillRect(ctx, CGRectMake(0, 0, 64, 64));
-            CGImageRef cg = CGBitmapContextCreateImage(ctx);
-            CGContextRelease(ctx);
-            CGColorSpaceRelease(cs);
+            CGContextRef ctx = cs ? CGBitmapContextCreate(NULL, 64, 64, 8, 64 * 4, cs,
+                (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big) : NULL;
+            CGImageRef cg = NULL;
+            if (ctx) {
+                CGContextSetRGBFillColor(ctx, 0.25, 0.65, 0.90, 1.0);
+                CGContextFillRect(ctx, CGRectMake(0, 0, 64, 64));
+                cg = CGBitmapContextCreateImage(ctx);
+                CGContextRelease(ctx);
+            }
+            if (cs) {
+                CGColorSpaceRelease(cs);
+            }
             NSArray<NSString *> *utis = @[@"public.jpeg", @"public.png", @"com.compuserve.gif", @"public.heic"];
             int imgOk = 0;
             for (NSString *uti in utis) {
@@ -1125,33 +1200,49 @@ static volatile int g_sweep_cancel = 0;
             cfg.timeoutIntervalForResource = 60.0;
             NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            NSObject *dlLock = [[NSObject alloc] init];
             __block NSData *dlData = nil;
             __block NSError *dlErr = nil;
             __block NSInteger httpCode = 0;
             [[sess dataTaskWithURL:dlUrl completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-                dlData = d;
-                dlErr = e;
-                if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
-                    httpCode = ((NSHTTPURLResponse *)r).statusCode;
+                @synchronized(dlLock) {
+                    dlData = d;
+                    dlErr = e;
+                    if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+                        httpCode = ((NSHTTPURLResponse *)r).statusCode;
+                    }
                 }
                 dispatch_semaphore_signal(sem);
             }] resume];
-            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 65 * NSEC_PER_SEC));
+            long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 65 * NSEC_PER_SEC));
             [sess invalidateAndCancel];
+
+            NSData *gotData = nil;
+            NSError *gotErr = nil;
+            NSInteger gotCode = 0;
+            @synchronized(dlLock) {
+                gotData = dlData;
+                gotErr = dlErr;
+                gotCode = httpCode;
+            }
+            if (waited != 0 && !gotErr) {
+                gotErr = [NSError errorWithDomain:@"ZizhanCompatSuite" code:-1001
+                                         userInfo:@{NSLocalizedDescriptionKey: @"timeout"}];
+            }
 
             NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
             [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
             NSString *dstPath = [docs stringByAppendingPathComponent:@"du41-lanfile.bin"];
             BOOL writeOk = NO, readOk = NO, shaOk = NO;
             NSMutableString *gotHex = [NSMutableString stringWithCapacity:64];
-            if (!dlErr && httpCode == 200 && dlData.length > 0 && dstPath.length > 0) {
-                writeOk = [dlData writeToFile:dstPath atomically:NO];
+            if (!gotErr && gotCode == 200 && gotData.length > 0 && dstPath.length > 0) {
+                writeOk = [gotData writeToFile:dstPath atomically:NO];
                 if (!writeOk) {
                     dstPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"du41-lanfile.bin"];
-                    writeOk = [dlData writeToFile:dstPath atomically:NO];
+                    writeOk = [gotData writeToFile:dstPath atomically:NO];
                 }
                 NSData *rb = writeOk ? [NSData dataWithContentsOfFile:dstPath] : nil;
-                if (rb && rb.length == dlData.length) {
+                if (rb && rb.length == gotData.length) {
                     readOk = YES;
                     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
                     CC_SHA256(rb.bytes, (CC_LONG)rb.length, digest);
@@ -1163,9 +1254,9 @@ static volatile int g_sweep_cancel = 0;
             }
             uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
             fprintf(stderr, "ZIZHAN_COMPAT_LANFILE: ok=%d http=%ld bytes=%lu write=%d read=%d sha_ok=%d sha=%s elapsed_ms=%llu err=%s\n",
-                    (int)(writeOk && readOk && shaOk), (long)httpCode, (unsigned long)dlData.length,
+                    (int)(writeOk && readOk && shaOk), (long)gotCode, (unsigned long)gotData.length,
                     (int)writeOk, (int)readOk, (int)shaOk, gotHex.UTF8String,
-                    (unsigned long long)ms, dlErr ? dlErr.localizedDescription.UTF8String : "none");
+                    (unsigned long long)ms, gotErr ? gotErr.localizedDescription.UTF8String : "none");
             fflush(stderr);
         });
         return;
@@ -1289,7 +1380,7 @@ static volatile int g_sweep_cancel = 0;
             uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
             NSString *fpath = [docs stringByAppendingPathComponent:@"du86-dirty.bin"];
-            int fd = open(fpath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            int fd = open(fpath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             size_t total = 0;
             if (fd >= 0) {
                 const size_t chunk = 1024 * 1024;
@@ -1297,8 +1388,23 @@ static volatile int g_sweep_cancel = 0;
                 if (buf) {
                     for (int i = 0; i < mb; ++i) {
                         memset(buf, (uint8_t)((i * 29 + 7) & 0xff), chunk);
-                        ssize_t w = write(fd, buf, chunk);
-                        if (w > 0) { total += (size_t)w; }
+                        size_t off = 0;
+                        bool writeFailed = false;
+                        while (off < chunk) {
+                            ssize_t w = write(fd, buf + off, chunk - off);
+                            if (w > 0) {
+                                off += (size_t)w;
+                                total += (size_t)w;
+                            } else if (w < 0 && errno == EINTR) {
+                                continue;
+                            } else {
+                                writeFailed = true;
+                                break;
+                            }
+                        }
+                        if (writeFailed) {
+                            break;
+                        }
                     }
                     free(buf);
                 }
@@ -1422,48 +1528,78 @@ static volatile int g_sweep_cancel = 0;
                     freeaddrinfo(res6);
                 }
             }
+            NSObject *wsLock = [[NSObject alloc] init];
             __block BOOL wsOk = NO;
             __block uint64_t rttMs = 0;
             __block NSString *wsErr = @"none";
             if (wsUrlStr.length > 0) {
                 NSURL *wsUrl = [NSURL URLWithString:wsUrlStr];
-                NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-                cfg.timeoutIntervalForRequest = 10.0;
-                NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
-                NSURLSessionWebSocketTask *ws = [sess webSocketTaskWithURL:wsUrl];
-                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                [ws resume];
-                NSURLSessionWebSocketMessage *msg = [[NSURLSessionWebSocketMessage alloc] initWithString:@"zizhan-ws-ping"];
-                [ws sendMessage:msg completionHandler:^(NSError *sendErr) {
-                    if (sendErr) {
-                        wsErr = sendErr.localizedDescription ?: @"send_err";
-                        dispatch_semaphore_signal(sem);
-                        return;
+                if (!wsUrl) {
+                    @synchronized(wsLock) {
+                        wsErr = @"bad_url";
                     }
-                    [ws receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *reply, NSError *recvErr) {
-                        rttMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
-                        if (recvErr) {
-                            wsErr = recvErr.localizedDescription ?: @"recv_err";
-                        } else if (reply.type == NSURLSessionWebSocketMessageTypeString &&
-                                   [reply.string containsString:@"zizhan-ws-pong"]) {
-                            wsOk = YES;
-                        } else {
-                            wsErr = @"bad_reply";
+                } else {
+                    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+                    cfg.timeoutIntervalForRequest = 10.0;
+                    NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+                    NSURLSessionWebSocketTask *ws = [sess webSocketTaskWithURL:wsUrl];
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    [ws resume];
+                    NSURLSessionWebSocketMessage *msg = [[NSURLSessionWebSocketMessage alloc] initWithString:@"zizhan-ws-ping"];
+                    [ws sendMessage:msg completionHandler:^(NSError *sendErr) {
+                        if (sendErr) {
+                            @synchronized(wsLock) {
+                                wsErr = sendErr.localizedDescription ?: @"send_err";
+                            }
+                            dispatch_semaphore_signal(sem);
+                            return;
                         }
-                        [ws cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
-                        dispatch_semaphore_signal(sem);
+                        [ws receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *reply, NSError *recvErr) {
+                            uint64_t elapsed = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+                            @synchronized(wsLock) {
+                                rttMs = elapsed;
+                                if (recvErr) {
+                                    wsErr = recvErr.localizedDescription ?: @"recv_err";
+                                } else if (reply.type == NSURLSessionWebSocketMessageTypeString &&
+                                           [reply.string containsString:@"zizhan-ws-pong"]) {
+                                    wsOk = YES;
+                                } else {
+                                    wsErr = @"bad_reply";
+                                }
+                            }
+                            [ws cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+                            dispatch_semaphore_signal(sem);
+                        }];
                     }];
-                }];
-                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)));
-                [sess finishTasksAndInvalidate];
+                    long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)));
+                    if (waited != 0) {
+                        [ws cancelWithCloseCode:NSURLSessionWebSocketCloseCodeGoingAway reason:nil];
+                        [sess invalidateAndCancel];
+                        @synchronized(wsLock) {
+                            if (!wsOk && [wsErr isEqualToString:@"none"]) {
+                                wsErr = @"timeout";
+                            }
+                        }
+                    } else {
+                        [sess finishTasksAndInvalidate];
+                    }
+                }
+            }
+            BOOL gotWsOk = NO;
+            uint64_t gotRttMs = 0;
+            NSString *gotWsErr = @"none";
+            @synchronized(wsLock) {
+                gotWsOk = wsOk;
+                gotRttMs = rttMs;
+                gotWsErr = wsErr;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 [browser stop];
             });
             fprintf(stderr, "ZIZHAN_COMPAT_NETWS: ok=%d dns_v4=%d dns_v6=%d mdns_started=1 ws_ok=%d rtt_ms=%llu err=%s\n",
-                    (int)(v4 && v6 && (wsUrlStr.length == 0 || wsOk)), v4, v6, (int)wsOk,
-                    (unsigned long long)rttMs, wsErr.UTF8String);
+                    (int)(v4 && v6 && (wsUrlStr.length == 0 || gotWsOk)), v4, v6, (int)gotWsOk,
+                    (unsigned long long)gotRttMs, gotWsErr.UTF8String);
             fflush(stderr);
         });
         return;
@@ -1592,14 +1728,18 @@ static volatile int g_sweep_cancel = 0;
                 if (d && !e) { atomic_fetch_add(&cDm, 1); }
             }];
         }
-        __block int p1Acc = 0, p1Gyr = 0, p1Mag = 0, p1Dm = 0;
+        __block _Atomic int p1Acc = 0, p1Gyr = 0, p1Mag = 0, p1Dm = 0;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            p1Acc = atomic_load(&cAcc);
-            p1Gyr = atomic_load(&cGyr);
-            p1Mag = atomic_load(&cMag);
-            p1Dm  = atomic_load(&cDm);
+            int sAcc = atomic_load(&cAcc);
+            int sGyr = atomic_load(&cGyr);
+            int sMag = atomic_load(&cMag);
+            int sDm  = atomic_load(&cDm);
+            atomic_store(&p1Acc, sAcc);
+            atomic_store(&p1Gyr, sGyr);
+            atomic_store(&p1Mag, sMag);
+            atomic_store(&p1Dm, sDm);
             fprintf(stderr, "ZIZHAN_COMPAT_SENSORS40_P1: acc=%d gyr=%d mag=%d dm=%d avail=%d/%d/%d/%d\n",
-                    p1Acc, p1Gyr, p1Mag, p1Dm,
+                    sAcc, sGyr, sMag, sDm,
                     (int)mm.accelerometerAvailable, (int)mm.gyroAvailable,
                     (int)mm.magnetometerAvailable, (int)mm.deviceMotionAvailable);
             fflush(stderr);
@@ -1609,13 +1749,17 @@ static volatile int g_sweep_cancel = 0;
             int tGyr = atomic_load(&cGyr);
             int tMag = atomic_load(&cMag);
             int tDm  = atomic_load(&cDm);
+            int sAcc = atomic_load(&p1Acc);
+            int sGyr = atomic_load(&p1Gyr);
+            int sMag = atomic_load(&p1Mag);
+            int sDm  = atomic_load(&p1Dm);
             [mm stopAccelerometerUpdates];
             [mm stopGyroUpdates];
             [mm stopMagnetometerUpdates];
             [mm stopDeviceMotionUpdates];
-            BOOL postResumed = (tAcc > p1Acc || tGyr > p1Gyr || tDm > p1Dm);
+            BOOL postResumed = (tAcc > sAcc || tGyr > sGyr || tDm > sDm);
             fprintf(stderr, "ZIZHAN_COMPAT_SENSORS40: ok=%d sec=%d p1=%d/%d/%d/%d tot=%d/%d/%d/%d post_resumed=%d\n",
-                    (int)(postResumed && tAcc > 0), sec, p1Acc, p1Gyr, p1Mag, p1Dm,
+                    (int)(postResumed && tAcc > 0), sec, sAcc, sGyr, sMag, sDm,
                     tAcc, tGyr, tMag, tDm, (int)postResumed);
             fflush(stderr);
         });
@@ -2212,9 +2356,14 @@ static volatile int g_sweep_cancel = 0;
 - (void)captureOutput:(AVCapturePhotoOutput *)output didFinishProcessingPhoto:(AVCapturePhoto *)photo error:(NSError *)error {
     (void)output; (void)error;
     NSData *d = [photo fileDataRepresentation];
-    void (^cb)(NSData *) = self.photoCompletion;
-    self.photoCompletion = nil;
-    if (cb) cb(d);
+    void (^cb)(NSData *) = nil;
+    @synchronized(self) {
+        cb = self.photoCompletion;
+        self.photoCompletion = nil;
+    }
+    if (cb) {
+        cb(d);
+    }
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects fromConnection:(AVCaptureConnection *)connection {
@@ -2359,8 +2508,10 @@ static volatile int g_sweep_cancel = 0;
     AVCaptureDevice *d06 = [self deviceForLensTag:4];
     AVCaptureDevice *dFr = [self deviceForLensTag:2];
 
+    NSObject *jpegLock = [[NSObject alloc] init];
     __block NSData *jpegData = nil;
     __block CGSize imgSz = CGSizeZero;
+    NSData *gotJpeg = nil;
     if (devs.count >= 3 && d1x && d06 && dFr) {
         dispatch_sync(dispatch_get_main_queue(), ^{
             self.userPausedCam = NO;
@@ -2368,23 +2519,49 @@ static volatile int g_sweep_cancel = 0;
         });
         usleep(1800000);
         if ([d1x isFocusModeSupported:AVCaptureFocusModeAutoFocus]) {
-            [d1x lockForConfiguration:nil];
-            [d1x setFocusMode:AVCaptureFocusModeAutoFocus];
-            [d1x unlockForConfiguration];
+            if ([d1x lockForConfiguration:nil]) {
+                [d1x setFocusMode:AVCaptureFocusModeAutoFocus];
+                [d1x unlockForConfiguration];
+            }
             usleep(500000);
         }
         dispatch_semaphore_t psem = dispatch_semaphore_create(0);
-        self.photoCompletion = ^(NSData *d) {
-            jpegData = d;
-            dispatch_semaphore_signal(psem);
-        };
+        @synchronized(self) {
+            self.photoCompletion = ^(NSData *d) {
+                @synchronized(jpegLock) {
+                    jpegData = d;
+                }
+                dispatch_semaphore_signal(psem);
+            };
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self.photoOut capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self];
+            if (self.photoOut) {
+                [self.photoOut capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:self];
+            } else {
+                void (^cb)(NSData *) = nil;
+                @synchronized(self) {
+                    cb = self.photoCompletion;
+                    self.photoCompletion = nil;
+                }
+                if (cb) {
+                    cb(nil);
+                }
+            }
         });
-        (void)dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
-        if (jpegData.length > 1024) {
-            UIImage *im = [UIImage imageWithData:jpegData];
-            if (im) imgSz = im.size;
+        long waited = dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
+        if (waited != 0) {
+            @synchronized(self) {
+                self.photoCompletion = nil;
+            }
+        }
+        @synchronized(jpegLock) {
+            gotJpeg = jpegData;
+        }
+        if (gotJpeg.length > 1024) {
+            UIImage *im = [UIImage imageWithData:gotJpeg];
+            if (im) {
+                imgSz = im.size;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.photosCount = MAX(1u, self.photosCount);
                 [self refreshControlHighlights];
@@ -2404,9 +2581,9 @@ static volatile int g_sweep_cancel = 0;
         }
         /* Interactive human mode: keep 1x 960x720 preview running continuously! */
     }
-    BOOL camOk = (devs.count >= 3 && jpegData.length > 4096 && (int)imgSz.width == 960 && (int)imgSz.height == 720);
+    BOOL camOk = (devs.count >= 3 && gotJpeg.length > 4096 && (int)imgSz.width == 960 && (int)imgSz.height == 720);
     [self appendLine:[NSString stringWithFormat:@"8. CAMERA3: devs=%lu photo=%.0fx%.0f (%lu B)%@",
-                      (unsigned long)devs.count, imgSz.width, imgSz.height, (unsigned long)jpegData.length,
+                      (unsigned long)devs.count, imgSz.width, imgSz.height, (unsigned long)gotJpeg.length,
                       autoMode ? @"" : @" [持续预览中]"] passed:camOk];
 
     fprintf(stderr, "ZIZHAN_COMPATSUITE: SUMMARY pass=%u/8\n", self.passCount);

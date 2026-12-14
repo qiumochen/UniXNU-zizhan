@@ -8,25 +8,98 @@
 static unsigned app_diag_nodes,app_diag_lines,app_diag_webviews;
 static const char *app_diag_process;
 
+/* Async-signal-safe formatters for fatal signal crash reporting (no stdio/malloc). */
+static size_t app_diag_append_str(char *buf,size_t cap,size_t pos,const char *s)
+{
+    if(!buf || cap==0 || !s)return pos;
+    while(*s && pos+1<cap)buf[pos++]=*s++;
+    buf[pos]='\0';
+    return pos;
+}
+
+static size_t app_diag_append_dec(char *buf,size_t cap,size_t pos,int value)
+{
+    if(!buf || cap==0)return pos;
+    unsigned int u;
+    if(value<0) {
+        if(pos+1<cap)buf[pos++]='-';
+        u=(unsigned int)(-(value+1))+1u;
+    } else {
+        u=(unsigned int)value;
+    }
+    char tmp[16];
+    size_t len=0;
+    do {
+        tmp[len++]=(char)('0'+(u%10u));
+        u/=10u;
+    } while(u && len<sizeof tmp);
+    while(len>0 && pos+1<cap)buf[pos++]=tmp[--len];
+    buf[pos]='\0';
+    return pos;
+}
+
+static size_t app_diag_append_hex64(char *buf,size_t cap,size_t pos,unsigned long long value)
+{
+    static const char hex[]="0123456789abcdef";
+    if(!buf || cap==0)return pos;
+    char tmp[16];
+    size_t len=0;
+    do {
+        tmp[len++]=hex[value & 0xfu];
+        value>>=4;
+    } while(value && len<sizeof tmp);
+    while(len>0 && pos+1<cap)buf[pos++]=tmp[--len];
+    buf[pos]='\0';
+    return pos;
+}
+
+static size_t app_diag_format_fatal(char *line,size_t cap,int number,
+    unsigned long long pc,unsigned long long lr,unsigned long long sp,
+    unsigned long long x0,unsigned long long x1,unsigned long long x2,unsigned long long x3)
+{
+    size_t pos=0;
+    if(!line || cap==0)return 0;
+    line[0]='\0';
+    pos=app_diag_append_str(line,cap,pos,"Zizhan App18 fatal signal=");
+    pos=app_diag_append_dec(line,cap,pos,number);
+    pos=app_diag_append_str(line,cap,pos," pc=");
+    pos=app_diag_append_hex64(line,cap,pos,pc);
+    pos=app_diag_append_str(line,cap,pos," lr=");
+    pos=app_diag_append_hex64(line,cap,pos,lr);
+    pos=app_diag_append_str(line,cap,pos," sp=");
+    pos=app_diag_append_hex64(line,cap,pos,sp);
+    pos=app_diag_append_str(line,cap,pos," x0=");
+    pos=app_diag_append_hex64(line,cap,pos,x0);
+    pos=app_diag_append_str(line,cap,pos," x1=");
+    pos=app_diag_append_hex64(line,cap,pos,x1);
+    pos=app_diag_append_str(line,cap,pos," x2=");
+    pos=app_diag_append_hex64(line,cap,pos,x2);
+    pos=app_diag_append_str(line,cap,pos," x3=");
+    pos=app_diag_append_hex64(line,cap,pos,x3);
+    pos=app_diag_append_str(line,cap,pos,"\n");
+    return pos;
+}
+
 static void app_diag_fatal(int number,siginfo_t *info,void *context)
 {
     (void)info;
-    char line[320];int n=0;
+    char line[320];size_t n=0;
 #if defined(__aarch64__)
     ucontext_t *state=(ucontext_t *)context;
-    if(state && state->uc_mcontext)n=snprintf(line,sizeof line,
-        "Zizhan App18 fatal signal=%d pc=%llx lr=%llx sp=%llx x0=%llx x1=%llx x2=%llx x3=%llx\n",
-        number,(unsigned long long)state->uc_mcontext->__ss.__pc,
-        (unsigned long long)state->uc_mcontext->__ss.__lr,
-        (unsigned long long)state->uc_mcontext->__ss.__sp,
-        (unsigned long long)state->uc_mcontext->__ss.__x[0],
-        (unsigned long long)state->uc_mcontext->__ss.__x[1],
-        (unsigned long long)state->uc_mcontext->__ss.__x[2],
-        (unsigned long long)state->uc_mcontext->__ss.__x[3]);
+    if(state && state->uc_mcontext) {
+        n=app_diag_format_fatal(line,sizeof line,number,
+            (unsigned long long)state->uc_mcontext->__ss.__pc,
+            (unsigned long long)state->uc_mcontext->__ss.__lr,
+            (unsigned long long)state->uc_mcontext->__ss.__sp,
+            (unsigned long long)state->uc_mcontext->__ss.__x[0],
+            (unsigned long long)state->uc_mcontext->__ss.__x[1],
+            (unsigned long long)state->uc_mcontext->__ss.__x[2],
+            (unsigned long long)state->uc_mcontext->__ss.__x[3]);
+    }
 #else
     (void)context;
 #endif
-    if(n>0)(void)write(2,line,(size_t)n<sizeof line?(size_t)n:sizeof line-1);
+    if(n>0)(void)write(2,line,n<sizeof line?n:sizeof line-1);
     /* Keep the real fatal result and the normal crash path. */
     signal(number,SIG_DFL);raise(number);
 }

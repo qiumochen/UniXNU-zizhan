@@ -905,6 +905,7 @@ static bool zcam_metal_isp_warmup_mode(
             enc, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
         ((void(*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
 
+        bool enc2Ok = true;
         if (mode == 2) {
             id enc2 = ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder"));
             if (enc2) {
@@ -918,6 +919,8 @@ static bool zcam_metal_isp_warmup_mode(
                 ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
                     enc2, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
                 ((void(*)(id, SEL))objc_msgSend)(enc2, sel_registerName("endEncoding"));
+            } else {
+                enc2Ok = false;
             }
         } else if (mode == 1 && pso2 && stageTex) {
             id enc2 = ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder"));
@@ -932,12 +935,16 @@ static bool zcam_metal_isp_warmup_mode(
                 ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
                     enc2, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
                 ((void(*)(id, SEL))objc_msgSend)(enc2, sel_registerName("endEncoding"));
+            } else {
+                enc2Ok = false;
             }
         }
-        ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("commit"));
-        ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("waitUntilCompleted"));
-        unsigned long st = ((unsigned long(*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
-        ok = (st == 4ul);
+        if (enc2Ok) {
+            ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("commit"));
+            ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("waitUntilCompleted"));
+            unsigned long st = ((unsigned long(*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
+            ok = (st == 4ul);
+        }
     }
     if (outWarmupUs) {
         *outWarmupUs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000ull;
@@ -1280,6 +1287,7 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
                     enc, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
                 ((void(*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
 
+                bool enc2Ok = true;
                 if (mode == 2 && gZCamMetalIsp.pso_post) {
                     id enc2 = ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder"));
                     if (enc2) {
@@ -1293,6 +1301,8 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
                         ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
                             enc2, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
                         ((void(*)(id, SEL))objc_msgSend)(enc2, sel_registerName("endEncoding"));
+                    } else {
+                        enc2Ok = false;
                     }
                 } else if (mode == 1 && hasPost) {
                     id enc2 = ((id(*)(id, SEL))objc_msgSend)(cb, sel_registerName("computeCommandEncoder"));
@@ -1307,12 +1317,17 @@ static bool zcam_convert_raw10_to_bgra(ZizhanCamFrameHeader *ioHdr, const uint8_
                         ((void(*)(id, SEL, ZCamMTLSize, ZCamMTLSize))objc_msgSend)(
                             enc2, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
                         ((void(*)(id, SEL))objc_msgSend)(enc2, sel_registerName("endEncoding"));
+                    } else {
+                        enc2Ok = false;
                     }
                 }
-                ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("commit"));
-                ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("waitUntilCompleted"));
-                unsigned long st = ((unsigned long(*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
-                if (st == 4ul) { /* MTLCommandBufferStatusCompleted */
+                unsigned long st = 0ul;
+                if (enc2Ok) {
+                    ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("commit"));
+                    ((void(*)(id, SEL))objc_msgSend)(cb, sel_registerName("waitUntilCompleted"));
+                    st = ((unsigned long(*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
+                }
+                if (enc2Ok && st == 4ul) { /* MTLCommandBufferStatusCompleted */
                     if (mode >= 2 && gZCamMetalIsp.out_ptr) {
                         memcpy(outBgra, gZCamMetalIsp.out_ptr, ZIZHAN_CAM_OUT_BYTES);
                     } else {

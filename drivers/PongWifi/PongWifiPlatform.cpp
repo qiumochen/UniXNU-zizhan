@@ -86,7 +86,14 @@ void progress(unsigned phase) {if(progressDiagnostic){pong_wifi_progress[0]=phas
 void log(int level,const char *s) {if(level<7)IOLog("PongWifi[%d]: %s\n",level,s);}
 bool fail(const char *s) {log(3,s);return false;}
 void clean(void *p,size_t n) {uintptr_t a=reinterpret_cast<uintptr_t>(p)&~uintptr_t(63),e=reinterpret_cast<uintptr_t>(p)+n;for(;a<e;a+=64)__asm__ volatile("dc civac,%0"::"r"(a):"memory");__asm__ volatile("dsb sy":::"memory");}
-bool wait(Window &w,size_t o,uint32_t mask,uint32_t value,unsigned ms) {uint64_t end=now()+ms;do {if((w.r(o)&mask)==value)return true;IOSleep(1);}while(now()<end);return false;}
+bool wait(Window &w,size_t o,uint32_t mask,uint32_t value,unsigned ms) {
+ const uint64_t end=now()+ms;
+ for(;;) {
+  if((w.r(o)&mask)==value) { return true; }
+  if(now()>=end) { return false; }
+  IOSleep(1);
+ }
+}
 void pin(unsigned p,uint32_t conf,int val) {
  const unsigned reg=0x1000*p,old=tlmm.r(reg);
  // Nothing's msm_pinmux_set_mux claims EGPIO-capable pins with bit12.
@@ -125,34 +132,41 @@ int pmicChannel(unsigned ppid) {
  return found;
 }
 bool pmicRead(unsigned channel,unsigned reg,uint8_t *out,unsigned bytes) {
- if(!bytes||bytes>8||channel>=pmicChannels)return false;
+ if(!bytes||bytes>8||channel>=pmicChannels) { return false; }
  const unsigned base=channel*0x20;
  pmicObserver.w(base,(1u<<27)|(reg<<4)|(bytes-1));
- const uint64_t end=now()+2;unsigned status;
- do {status=pmicObserver.r(base+8);}while(!(status&1)&&now()<end);
- if((status&15)!=1)return false;
+ const uint64_t end=now()+2;
+ unsigned status=0;
+ for(;;) {
+  status=pmicObserver.r(base+8);
+  if((status&1)!=0) { break; }
+  if(now()>=end) { break; }
+ }
+ if((status&15)!=1) { return false; }
  const unsigned words[2]={pmicObserver.r(base+0x18),bytes>4?pmicObserver.r(base+0x1c):0};
- for(unsigned i=0;i<bytes;i++)out[i]=(words[i/4]>>(8*(i%4)))&255;
+ for(unsigned i=0;i<bytes;i++) { out[i]=(words[i/4]>>(8*(i%4)))&255; }
  return true;
 }
 bool railReady(const PongWifiRail &r) {
- if(!r.ppid)return true; // No guessed peripheral for shared analogue LDOs.
+ if(!r.ppid) { return true; } // No guessed peripheral for shared analogue LDOs.
  const int channel=pmicChannel(r.ppid);uint8_t id[2]={};
  if(channel<0||!pmicRead(unsigned(channel),4,id,2)||id[0]!=r.type||id[1]!=r.subtype) {
   IOLog("PongWifi: rail %s PPID=%x unavailable/type mismatch %x/%x\n",r.name,r.ppid,id[0],id[1]);return false;
  }
  uint8_t status=0,enable=0,voltage[2]={};unsigned mv=0,readErrors=0;const uint64_t end=now()+100;
- do {
+ for(;;) {
   if(!pmicRead(unsigned(channel),8,&status,1)||!pmicRead(unsigned(channel),0x46,&enable,1)||!pmicRead(unsigned(channel),0x40,voltage,2)) {
-   ++readErrors;IOSleep(1);continue;
+   ++readErrors;
+  } else {
+   mv=unsigned(voltage[0])|(unsigned(voltage[1])<<8);
+   if((status&0x80)&&(enable&0x80)&&mv>=r.mv) {
+    // Another PMIC consumer may legitimately request a higher setpoint.
+    IOLog("PongWifi: rail %s physical ready PPID=%x %umV status=%x enable=%x observerErrors=%u\n",r.name,r.ppid,mv,status,enable,readErrors);return true;
+   }
   }
-  mv=unsigned(voltage[0])|(unsigned(voltage[1])<<8);
-  if((status&0x80)&&(enable&0x80)&&mv>=r.mv) {
-   // Another PMIC consumer may legitimately request a higher setpoint.
-   IOLog("PongWifi: rail %s physical ready PPID=%x %umV status=%x enable=%x observerErrors=%u\n",r.name,r.ppid,mv,status,enable,readErrors);return true;
-  }
+  if(now()>=end) { break; }
   IOSleep(1);
- }while(now()<end);
+ }
  IOLog("PongWifi: rail %s not ready PPID=%x requested=%umV actual=%umV status=%x enable=%x observerErrors=%u\n",r.name,r.ppid,r.mv,mv,status,enable,readErrors);
  return false;
 }
@@ -165,17 +179,31 @@ zizhan_rpmh::CompletionJournal completionJournal;
 bool rawVote(uint32_t addr,uint32_t value) {
  constexpr unsigned b=0xd00+4*0x2a0,other=0xd00+3*0x2a0;
  unsigned caps=rsc.r(0xc),count=(caps>>12)&63,ncpt=(caps>>27)&31;
- if(((rsc.r(0)>>16)&255)>=3||count<8||ncpt<1||!rsc.r(b+0x18))return fail("active TCS4 unavailable");
- if(!rsc.r(other+0x18)){unsigned mask=rsc.r(other+0x1c);for(unsigned i=0;i<ncpt&&i<16;i++)if((mask&(1u<<i))&&rsc.r(other+0x34+20*i)==addr)return fail("conflicting RPMh transaction");}
+ if(((rsc.r(0)>>16)&255)>=3||count<8||ncpt<1||!rsc.r(b+0x18)) { return fail("active TCS4 unavailable"); }
+ if(!rsc.r(other+0x18)) {
+  unsigned mask=rsc.r(other+0x1c);
+  for(unsigned i=0;i<ncpt&&i<16;i++) {
+   if((mask&(1u<<i))&&rsc.r(other+0x34+20*i)==addr) { return fail("conflicting RPMh transaction"); }
+  }
+ }
+ batchState.uncertain=true;
  rsc.w(0xd00,rsc.r(0xd00)&~(1u<<4));
  rsc.w(b+0x14,rsc.r(b+0x14)&~((1u<<24)|(1u<<16)));rsc.w(b+0x1c,0);rsc.w(0xd08,1u<<4);
- if(!wait(rsc,0xd04,1u<<4,0,10))return false;
+ if(!wait(rsc,0xd04,1u<<4,0,10)) { return fail("RPMh pre-clear timeout; transaction retained"); }
  rsc.w(b+0x30,0x10108);rsc.w(b+0x34,addr);rsc.w(b+0x38,value);
  rsc.w(b+0x10,1);rsc.w(b+0x1c,1);rsc.w(b+0x14,1u<<16);rsc.w(b+0x14,(1u<<16)|(1u<<24));
  bool progressed=false,done=false;uint64_t end=now()+100;
- do {unsigned st=rsc.r(b+0x3c),idle=rsc.r(b+0x18);if((st&0x10100)!=0x10100||!idle)progressed=true;if((st&0x10100)==0x10100&&idle&&(progressed||(rsc.r(0xd04)&(1u<<4)))){done=true;break;}IODelay(10);}while(now()<end);
- if(!done)return fail("RPMh response timeout; transaction retained");
- rsc.w(b+0x1c,0);rsc.w(0xd08,1u<<4);rsc.w(b+0x14,rsc.r(b+0x14)&~(1u<<24));return true;
+ for(;;) {
+  unsigned st=rsc.r(b+0x3c),idle=rsc.r(b+0x18);
+  if((st&0x10100)!=0x10100||!idle) { progressed=true; }
+  if((st&0x10100)==0x10100&&idle&&(progressed||(rsc.r(0xd04)&(1u<<4)))) { done=true;break; }
+  if(now()>=end) { break; }
+  IODelay(10);
+ }
+ if(!done) { return fail("RPMh response timeout; transaction retained"); }
+ rsc.w(b+0x1c,0);rsc.w(0xd08,1u<<4);rsc.w(b+0x14,rsc.r(b+0x14)&~(1u<<24));
+ batchState.uncertain=false;
+ return true;
 }
 // BCM auxiliary data is {u32 unit,u16 width,u8 vcd,...}, not ARC levels.
 // Parse the actual bounded cmd-db entry; never invent a bandwidth unit.
@@ -358,9 +386,12 @@ bool coldLink() {
   parf.w(0x1b0,parf.r(0x1b0)|(1u<<8));
   if(!(parf.r(0x1b0)&(1u<<8)))return fail("PCIe0 LTSSM enable not retained");
   uint64_t linkEnd=now()+1000;
-  do {unsigned elbi=dbi.r(0xf28),link=dbi.r(0x80);states|=1ull<<((elbi>>12)&63);
-   if((elbi&0x400)&&(link&(1u<<29))){linked=true;break;}IOSleep(2);
-  }while(now()<linkEnd);
+  for(;;) {
+   unsigned elbi=dbi.r(0xf28),link=dbi.r(0x80);states|=1ull<<((elbi>>12)&63);
+   if((elbi&0x400)&&(link&(1u<<29))){linked=true;break;}
+   if(now()>=linkEnd){break;}
+   IOSleep(2);
+  }
   if(!linked)IOLog("PongWifi: training attempt=%u target=Gen%u states=%llx LTSSM_CTRL=%x CLKREQ=%x/%x WAKE=%x\n",attempt+1,kPongPcieTargetSpeed,states,parf.r(0x1b0),tlmm.r(95*0x1000),tlmm.r(95*0x1000+4),tlmm.r(96*0x1000+4));
  }
  if(!linked){IOLog("PongWifi: PCIe0 ELBI=%x link=%x PHY=%x LTSSM=%x/%x clock=%x/%x collapse=%x GPIO80=%x/%x PERST=%x/%x XO=%x/%x mux=%x\n",dbi.r(0xf28),dbi.r(0x80),phy.r(0x214),dbi.r(0x728),dbi.r(0x72c),gcc.r(0x7b03c),gcc.r(0x7b044),gcc.r(kPongPcieCollapseVote),tlmm.r(80*0x1000),tlmm.r(80*0x1000+4),tlmm.r(94*0x1000),tlmm.r(94*0x1000+4),tlmm.r(204*0x1000),tlmm.r(204*0x1000+4),gcc.r(0x7b060));pin(94,1u|1u<<9,0);return fail("PCIe0 link training timeout");}
@@ -538,7 +569,21 @@ void dmaSync(uint64_t bus,size_t n,int) {if(bus<Iova+4096||bus-(Iova+4096)>=Aren
 
 void *alloc(size_t n) {if(n>SIZE_MAX-16)return nullptr;auto p=static_cast<uint8_t *>(IOMallocData(n+16));if(!p)return nullptr;*reinterpret_cast<size_t *>(p)=n+16;return p+16;}
 void freeHeap(void *p) {if(p){auto b=static_cast<uint8_t *>(p)-16;IOFreeData(b,*reinterpret_cast<size_t *>(b));}}
-void halt() {stopped=1;if(hostMmioReady){dbi.w(MsiEnable,0);parf.w(0x22c,0);}if(tlmm.v)pin(94,1u|1u<<9,0);pong_wifi_net_failed();IOLog("PongWifi: worker stopped; DMA retained until reset\n");thread_terminate(current_thread());thread_block(THREAD_CONTINUE_NULL);__builtin_unreachable();}
+void halt() {
+ __atomic_store_n(&gWifiWorkerLoopActive,0,__ATOMIC_RELEASE);
+ __atomic_store_n(&gWifiQuiesced,1,__ATOMIC_RELEASE);
+ __atomic_store_n(&stopped,1,__ATOMIC_RELEASE);
+ if(hostMmioReady) {
+  if(dbi.v) { dbi.w(MsiEnable,0); }
+  if(parf.v) { parf.w(0x22c,0); }
+ }
+ if(tlmm.v) { pin(94,1u|1u<<9,0); }
+ pong_wifi_net_failed();
+ IOLog("PongWifi: worker stopped; DMA retained until reset\n");
+ thread_terminate(current_thread());
+ thread_block(THREAD_CONTINUE_NULL);
+ __builtin_unreachable();
+}
 void poll() {if(nw_wifi_firmware_error()){log(3,"QCA6490 firmware FAIL; stopping optional worker, normal iOS boot continues");halt();}if(initDeadline&&now()>initDeadline){log(3,"firmware initialization exceeded deadline");halt();}if(dmaOwned){unsigned fs=smmu.r(cbOffset+0x58);if(fs&0xc00001fe){IOLog("PongWifi: owned SMMU fault=%x FAR=%x%08x FSYNR0=%x\n",fs,smmu.r(cbOffset+0x64),smmu.r(cbOffset+0x60),smmu.r(cbOffset+0x68));halt();}}}
 void sleep(unsigned ms) {while(ms){poll();unsigned part=ms>100?100:ms;IOSleep(part);ms-=part;}poll();}
 int fwGet(const char *path,const uint8_t **data,size_t *size) {
@@ -550,8 +595,42 @@ int fwGet(const char *path,const uint8_t **data,size_t *size) {
  if(count>(total-8)/40)return -1;
  for(unsigned i=0;i<count;i++){const uint8_t *e=pong_wifi_firmware+8+i*40;if(strnlen(reinterpret_cast<const char *>(e),32)>=32||strcmp(reinterpret_cast<const char *>(e),name))continue;unsigned off,len;memcpy(&off,e+32,4);memcpy(&len,e+36,4);if(off>total||len>total-off)return -1;*data=pong_wifi_firmware+off;*size=len;IOLog("PongWifi: firmware %s bytes=%u\n",name,len);return 0;}return -1;
 }
-int cfgRead(int o,int n,uint32_t *v) {unsigned off=unsigned(o);if(off&0x80000000)off=(off&0x7fffffff)+pcieCap;if(!v||(n!=1&&n!=2&&n!=4)||off>4096-unsigned(n)||(off&(unsigned(n)-1)))return -1;*v=n==1?cfg.v[off]:n==2?*reinterpret_cast<volatile uint16_t *>(cfg.v+off):cfg.r(off);return 0;}
-int cfgWrite(int o,int n,uint32_t v) {unsigned off=unsigned(o);if(off&0x80000000)off=(off&0x7fffffff)+pcieCap;if((n!=1&&n!=2&&n!=4)||off>4096-unsigned(n)||(off&(unsigned(n)-1)))return -1;if(off<0x40&&!(off==4&&n==2&&dmaOwned&&(v&~7u)==0))return -1;if(n==1)cfg.v[off]=uint8_t(v);else if(n==2)*reinterpret_cast<volatile uint16_t *>(cfg.v+off)=uint16_t(v);else cfg.w(off,v);__asm__ volatile("dsb sy":::"memory");return 0;}
+bool resolveCfgOff(int o,int n,unsigned *outOff) {
+ if(!cfg.v||!outOff||(n!=1&&n!=2&&n!=4)) { return false; }
+ unsigned off=unsigned(o);
+ if(off&0x80000000u) {
+  const unsigned capOff=off&0x7fffffffu;
+  if(!pcieCap||capOff>=4096u-pcieCap) { return false; }
+  off=capOff+pcieCap;
+ }
+ if(off>4096u-unsigned(n)||(off&(unsigned(n)-1u))) { return false; }
+ *outOff=off;
+ return true;
+}
+int cfgRead(int o,int n,uint32_t *v) {
+ unsigned off=0;
+ if(!v||!resolveCfgOff(o,n,&off)) { return -1; }
+ if(n==1) {
+  *v=cfg.v[off];
+  __asm__ volatile("dmb oshld":::"memory");
+ } else if(n==2) {
+  *v=*reinterpret_cast<volatile uint16_t *>(cfg.v+off);
+  __asm__ volatile("dmb oshld":::"memory");
+ } else {
+  *v=cfg.r(off);
+ }
+ return 0;
+}
+int cfgWrite(int o,int n,uint32_t v) {
+ unsigned off=0;
+ if(!resolveCfgOff(o,n,&off)) { return -1; }
+ if(off<0x40u&&!(off==4u&&n==2&&dmaOwned&&(v&~7u)==0u)) { return -1; }
+ if(n==1) { cfg.v[off]=uint8_t(v); }
+ else if(n==2) { *reinterpret_cast<volatile uint16_t *>(cfg.v+off)=uint16_t(v); }
+ else { cfg.w(off,v); }
+ __asm__ volatile("dsb sy":::"memory");
+ return 0;
+}
 int msiTarget(uint32_t *lo,uint32_t *hi,uint32_t *data) {if(!dmaOwned)return -1;*lo=uint32_t(Iova+0x40);*hi=0;*data=0;return 0;}
 void *mapPhys(uint64_t pa,size_t n) {if(pa>=0x60200000&&pa<0x60400000&&n<=0x60400000-pa)return const_cast<uint8_t *>(bar.v)+pa-0x60200000;return nullptr;}
 volatile uint32_t msiArrivals;
@@ -694,9 +773,17 @@ void worker(void *,wait_result_t) {
   for(;;) {
    if(__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0) {
     pong_wifi_busy_reset(&busyBudget);
-    if(net&&psShown!=1) {
-     psShown=1;
-     (void)nw_wifi_set_ps(1);
+    if(net) {
+     nw_wifi_status sleepSt={};
+     nw_wifi_status_get(&sleepSt);
+     if(sleepSt.state==NW_STA_UP) {
+      if(psShown!=1) {
+       psShown=1;
+       (void)nw_wifi_set_ps(1);
+      }
+     } else {
+      psShown=-1;
+     }
     }
     for(unsigned drain=0;drain<8u;++drain) {
      poll();
@@ -755,14 +842,19 @@ void worker(void *,wait_result_t) {
    if(net) {
     static uint64_t aspmAt;
     if(aspmMode==1&&aspmAt!=~0ull){if(!aspmAt){aspmAt=now()+30000;}else if(now()>=aspmAt){aspmAt=~0ull;enableAspm();}}
-    if(psMode==2) {
+    if(st.state!=NW_STA_UP) {
+     psShown=-1;
+    } else if(psMode==2) {
      const int wantPs=pong_wifi_want_ps_dhcp(
          psMode,
          zizhan_display_power_state()==0?1:0,
          __atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0?1:0,
          pong_wifi_in_wake_boost(now(),__atomic_load_n(&gWifiWakeBoostUntil,__ATOMIC_ACQUIRE)),
          pong_wifi_dhcp_pending());
-     if(wantPs!=psShown){psShown=wantPs;nw_wifi_set_ps(wantPs);}
+     if(wantPs!=psShown){psShown=wantPs;(void)nw_wifi_set_ps(wantPs);}
+    } else if(psMode==1&&psShown!=1) {
+     psShown=1;
+     (void)nw_wifi_set_ps(1);
     } else if(psMode==0&&psShown!=0) {
      psShown=0;
      (void)nw_wifi_set_ps(0);
@@ -891,37 +983,62 @@ extern "C" void pong_wifi_start_optional(void) {
 
 // All APSS software clients sharing active TCS4 use this sleeping lock.
 // GPU has a separate active TCS3 lease and its retained rail minima.
+static IOLock *ensureRpmhLock(IOLock **slot) {
+ IOLock *lk=__atomic_load_n(slot,__ATOMIC_ACQUIRE);
+ if(lk) { return lk; }
+ IOLock *fresh=IOLockAlloc();
+ if(!fresh) { return nullptr; }
+ IOLock *expected=nullptr;
+ if(__atomic_compare_exchange_n(slot,&expected,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+  return fresh;
+ }
+ IOLockFree(fresh);
+ return expected;
+}
 extern "C" void pong_rpmh_init(void) {
- if(!powerLock)powerLock=IOLockAlloc();
- if(!smmuLeaseLock)smmuLeaseLock=IOLockAlloc();
+ (void)ensureRpmhLock(&powerLock);
+ (void)ensureRpmhLock(&smmuLeaseLock);
 }
 extern "C" bool pong_rpmh_vote(uint32_t address,uint32_t value) {
- if(!powerLock)return false;
- IOLockLock(powerLock);
+ auto *lk=__atomic_load_n(&powerLock,__ATOMIC_ACQUIRE);
+ if(!lk) { return false; }
+ IOLockLock(lk);
  bool ok=!batchState.uncertain&&(rsc.v||rsc.open(0x17a20000,0x10000))&&rawVote(address,value);
- if(ok)(void)completionJournal.record(&address,&value,1);else completionJournal.fail();
- IOLockUnlock(powerLock);return ok;
+ if(ok) { (void)completionJournal.record(&address,&value,1); }
+ else if(batchState.uncertain) { completionJournal.fail(); }
+ IOLockUnlock(lk);return ok;
 }
 
 // Explicit candidate API only; no SLPI boot hook or baseline adoption.
 extern "C" bool pong_rpmh_batch(const uint32_t *addresses,const uint32_t *values,unsigned count) {
- if(!powerLock||!zizhan_rpmh::arguments(addresses,values,count))return false;
- IOLockLock(powerLock);
+ auto *lk=__atomic_load_n(&powerLock,__ATOMIC_ACQUIRE);
+ if(!lk||!zizhan_rpmh::arguments(addresses,values,count)) { return false; }
+ IOLockLock(lk);
  bool ok=false;
  if(!batchState.uncertain&&(rsc.v||rsc.open(0x17a20000,0x10000))) {
   const auto result=zizhan_rpmh::batch(rsc,batchState,addresses,values,count,now,[](unsigned us){IODelay(us);});
   ok=result==zizhan_rpmh::Ok;
-  if(ok)(void)completionJournal.record(addresses,values,count);else if(batchState.uncertain)completionJournal.fail();
-  if(!ok)IOLog("ZIZHAN_RPMH_BATCH: FAIL result=%u retained=%u\n",unsigned(result),unsigned(batchState.uncertain));
+  if(ok) { (void)completionJournal.record(addresses,values,count); }
+  else if(batchState.uncertain) { completionJournal.fail(); }
+  if(!ok) { IOLog("ZIZHAN_RPMH_BATCH: FAIL result=%u retained=%u\n",unsigned(result),unsigned(batchState.uncertain)); }
  }
- IOLockUnlock(powerLock);return ok;
+ IOLockUnlock(lk);return ok;
 }
 
 extern "C" bool pong_rpmh_completed_request(uint32_t address,zizhan_rpmh::CompletedRequest *out) {
- if(out){*out={};}if(!powerLock||!out)return false;
- IOLockLock(powerLock);const bool ok=!batchState.uncertain&&completionJournal.get(address,out);
- IOLockUnlock(powerLock);return ok;
+ if(out) { *out={}; }
+ auto *lk=__atomic_load_n(&powerLock,__ATOMIC_ACQUIRE);
+ if(!lk||!out) { return false; }
+ IOLockLock(lk);const bool ok=!batchState.uncertain&&completionJournal.get(address,out);
+ IOLockUnlock(lk);return ok;
 }
 
-extern "C" bool pong_smmu_lease_lock(void){if(!smmuLeaseLock)return false;IOLockLock(smmuLeaseLock);return true;}
-extern "C" void pong_smmu_lease_unlock(void){if(smmuLeaseLock)IOLockUnlock(smmuLeaseLock);}
+extern "C" bool pong_smmu_lease_lock(void) {
+ IOLock *lk=__atomic_load_n(&smmuLeaseLock,__ATOMIC_ACQUIRE);
+ if(!lk) { return false; }
+ IOLockLock(lk);return true;
+}
+extern "C" void pong_smmu_lease_unlock(void) {
+ IOLock *lk=__atomic_load_n(&smmuLeaseLock,__ATOMIC_ACQUIRE);
+ if(lk) { IOLockUnlock(lk); }
+}

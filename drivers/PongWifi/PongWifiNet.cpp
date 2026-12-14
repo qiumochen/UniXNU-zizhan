@@ -340,14 +340,35 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
   if (out || (msg != 2 && msg != 5)) return;
   char opts[124] = ""; int at = 0;   // fits the 160-byte log line
   for (size_t o = 240; o + 2 <= bl && b[o] != 255 && at >= 0 && at < static_cast<int>(sizeof opts) - 24; o += b[o] ? 2 + b[o + 1] : 1) {
-    if (!b[o]) continue;
+    if (!b[o]) {
+      continue;
+    }
     const unsigned code = b[o], len = b[o + 1]; const uint8_t *v = b + o + 2;
-    if (o + 2 + len > bl) break;
-    if ((code == 1 || code == 3 || code == 6 || code == 54) && len >= 4)
-      for (unsigned i = 0; i + 4 <= len && at < static_cast<int>(sizeof opts) - 24; i += 4)
-        at += snprintf(opts + at, sizeof opts - at, " %u=%u.%u.%u.%u", code, v[i], v[i + 1], v[i + 2], v[i + 3]);
-    else if (code == 51 && len == 4) at += snprintf(opts + at, sizeof opts - at, " 51=%u", v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3]);
-    else at += snprintf(opts + at, sizeof opts - at, " %u", code);
+    if (o + 2 + len > bl) {
+      break;
+    }
+    if ((code == 1 || code == 3 || code == 6 || code == 54) && len >= 4) {
+      for (unsigned i = 0; i + 4 <= len && at < static_cast<int>(sizeof opts) - 24; i += 4) {
+        const size_t rem = sizeof(opts) - static_cast<size_t>(at);
+        const int w = snprintf(opts + at, rem, " %u=%u.%u.%u.%u", code, v[i], v[i + 1], v[i + 2], v[i + 3]);
+        if (w <= 0) {
+          break;
+        }
+        at += (static_cast<size_t>(w) < rem) ? w : static_cast<int>(rem - 1u);
+      }
+    } else if (code == 51 && len == 4) {
+      const size_t rem = sizeof(opts) - static_cast<size_t>(at);
+      const int w = snprintf(opts + at, rem, " 51=%u", v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3]);
+      if (w > 0) {
+        at += (static_cast<size_t>(w) < rem) ? w : static_cast<int>(rem - 1u);
+      }
+    } else {
+      const size_t rem = sizeof(opts) - static_cast<size_t>(at);
+      const int w = snprintf(opts + at, rem, " %u", code);
+      if (w > 0) {
+        at += (static_cast<size_t>(w) < rem) ? w : static_cast<int>(rem - 1u);
+      }
+    }
   }
   log(6, "wifi-net: dhcp %s type %u options%s", dir, msg, opts);
 }
@@ -425,7 +446,25 @@ void if_event_stub(ifnet_t, const struct kev_msg *) {}
 // ---- Apple80211 ----
 void fill_channel(channel &c, uint32_t mhz) {
   c.version = 1;
-  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
+  if (mhz == 2484u) {
+    c.channel = 14u;
+    c.flags = 0x2u | 0x8u;
+  } else if (mhz >= 2412u && mhz <= 2472u) {
+    c.channel = (mhz - 2407u) / 5u;
+    c.flags = 0x2u | 0x8u;
+  } else if (mhz >= 4915u && mhz <= 4980u) {
+    c.channel = (mhz - 4000u) / 5u;
+    c.flags = 0x2u | 0x10u;
+  } else if (mhz >= 5005u && mhz <= 5895u) {
+    c.channel = (mhz - 5000u) / 5u;
+    c.flags = 0x2u | 0x10u;
+  } else if (mhz >= 5955u && mhz <= 7115u) {
+    c.channel = (mhz - 5950u) / 5u;
+    c.flags = 0x2u | 0x2000u;
+  } else {
+    c.channel = 0u;
+    c.flags = 0u;
+  }
 }
 uint64_t scan_clock_ns() {
   uint64_t ns=0;absolutetime_to_nanoseconds(mach_continuous_time(),&ns);return ns;
@@ -506,7 +545,33 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if(rq.req_len<12)return EINVAL; if (copy_in(rq, in, sizeof in, kernel)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) {++gAssocGen;gLinkOnPending=false;nw_wifi_disconnect();pong_wifi_wake();} notify_locked(NotifyPower); return 0; }
+    case kPower: {
+      uint32_t in[6];
+      if (rq.req_len < 12) {
+        return EINVAL;
+      }
+      if (copy_in(rq, in, sizeof in, kernel)) {
+        return EFAULT;
+      }
+      gUserJoin = true;
+      gPower = in[2] != 0;
+      log(6, "wifi-net: power set %u", in[2]);
+      unsigned ev = NotifyPower;
+      if (!gPower) {
+        ++gAssocGen;
+        gLinkOnPending = false;
+        gScanning = 0;
+        gScanCursor = 0;
+        if (gCachedScan) {
+          thread_call_cancel(gCachedScan);
+        }
+        nw_wifi_disconnect();
+        pong_wifi_wake();
+        ev |= NotifyLinkDown;
+      }
+      notify_locked(ev);
+      return 0;
+    }
     case kScanReq: case kScanReqMultiple: {
       if(!gPower)return ENETDOWN;
       if(rq.req_len<20)return EINVAL;
@@ -622,7 +687,7 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
   case kScanResult: {
     nw_bss_info b; const int count = nw_wifi_bss_count();
     const uint64_t sampled_ns=scan_clock_ns();
-    if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
+    if (count <= 0 || gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
     memset(&out.res, 0, sizeof(out.res));
     gScanCursor++; fill_result(out.res, b,sampled_ns);
     if (gResultsShown < 3) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }

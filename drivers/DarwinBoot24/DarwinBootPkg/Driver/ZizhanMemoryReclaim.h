@@ -288,12 +288,17 @@ zizhan_overlaps_any_hazard (
   if (zizhan_spans_overlap (start, end, ZIZHAN_HIGH_RAM_FLOOR, ZIZHAN_HIGH_DRAM_BASE)) {
     return 1;
   }
+  uint64_t guard_end = (guard_bytes == 0ULL)
+                       ? guard_base
+                       : ((guard_base <= ZIZHAN_MAX_U64 - guard_bytes)
+                          ? (guard_base + guard_bytes)
+                          : ZIZHAN_MAX_U64);
   if (zizhan_spans_overlap (start, end, ZIZHAN_XBL_RAMDUMP_BASE, ZIZHAN_XBL_RAMDUMP_END) ||
       zizhan_spans_overlap (start, end, ZIZHAN_M3_LOW_GUARD_BASE, ZIZHAN_M3_LOW_GUARD_END) ||
       zizhan_spans_overlap (start, end, ZIZHAN_M3_DIRECT_GUARD_BASE, ZIZHAN_M3_DIRECT_GUARD_END) ||
       zizhan_spans_overlap (start, end, ZIZHAN_UEFI_CORE_GUARD_BASE, ZIZHAN_UEFI_CORE_GUARD_END) ||
       zizhan_spans_overlap (start, end, ZIZHAN_HYP_RESERVED_BASE, ZIZHAN_HYP_RESERVED_END) ||
-      zizhan_spans_overlap (start, end, guard_base, guard_base + guard_bytes) ||
+      zizhan_spans_overlap (start, end, guard_base, guard_end) ||
       zizhan_spans_overlap (start, end, fb_start, fb_end) ||
       zizhan_spans_overlap (start, end, panel_start, panel_end) ||
       zizhan_spans_overlap (start, end, audio_start, audio_end)) {
@@ -480,13 +485,18 @@ zizhan_step_static_hazards (
   const struct zizhan_hazard_span *holes = zizhan_phys_hole_spans ();
   unsigned k;
 
+  uint64_t guard_end = (guard_bytes == 0ULL)
+                       ? guard_base
+                       : ((guard_base <= ZIZHAN_MAX_U64 - guard_bytes)
+                          ? (guard_base + guard_bytes)
+                          : ZIZHAN_MAX_U64);
   if (zizhan_step_exclusion (ZIZHAN_HIGH_RAM_FLOOR, ZIZHAN_HIGH_DRAM_BASE, cursor_io, next_cut_io) ||
       zizhan_step_exclusion (ZIZHAN_XBL_RAMDUMP_BASE, ZIZHAN_XBL_RAMDUMP_END, cursor_io, next_cut_io) ||
       zizhan_step_exclusion (ZIZHAN_M3_LOW_GUARD_BASE, ZIZHAN_M3_LOW_GUARD_END, cursor_io, next_cut_io) ||
       zizhan_step_exclusion (ZIZHAN_M3_DIRECT_GUARD_BASE, ZIZHAN_M3_DIRECT_GUARD_END, cursor_io, next_cut_io) ||
       zizhan_step_exclusion (ZIZHAN_UEFI_CORE_GUARD_BASE, ZIZHAN_UEFI_CORE_GUARD_END, cursor_io, next_cut_io) ||
       zizhan_step_exclusion (ZIZHAN_HYP_RESERVED_BASE, ZIZHAN_HYP_RESERVED_END, cursor_io, next_cut_io) ||
-      zizhan_step_exclusion (guard_base, guard_base + guard_bytes, cursor_io, next_cut_io) ||
+      zizhan_step_exclusion (guard_base, guard_end, cursor_io, next_cut_io) ||
       zizhan_step_exclusion (fb_start, fb_end, cursor_io, next_cut_io) ||
       zizhan_step_exclusion (panel_start, panel_end, cursor_io, next_cut_io) ||
       zizhan_step_exclusion (audio_start, audio_end, cursor_io, next_cut_io)) {

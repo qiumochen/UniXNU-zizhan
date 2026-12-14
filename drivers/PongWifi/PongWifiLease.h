@@ -74,7 +74,9 @@ static inline void pong_wifi_lease_link(struct pong_wifi_lease_tracker *t, bool 
 static inline void pong_wifi_lease_packet(struct pong_wifi_lease_tracker *t,
     bool out, unsigned type, const uint8_t *bootp, const struct pong_wifi_lease *ack, uint64_t seconds)
 {
-    if (!t->up) return;
+    if (!t || !bootp || !t->up) {
+        return;
+    }
     if (out && bootp[0] == 1) {
         if (type == 3) {
             memcpy(t->xid, bootp + 4, 4);
@@ -87,9 +89,15 @@ static inline void pong_wifi_lease_packet(struct pong_wifi_lease_tracker *t,
     } else if (!out && bootp[0] == 2 && (type == 5 || type == 6) &&
                t->requested && seconds < t->request_until && !memcmp(t->xid, bootp + 4, 4)) {
         t->requested = false;
-        t->current = *ack;
-        t->current.sequence = ++t->sequence;
-        t->expires = seconds + ack->lease_seconds;
+        if (type == 6) {
+            memset(&t->current, 0, sizeof(t->current));
+            t->current.sequence = ++t->sequence;
+            t->expires = 0;
+        } else if (ack) {
+            t->current = *ack;
+            t->current.sequence = ++t->sequence;
+            t->expires = seconds + ack->lease_seconds;
+        }
     }
 }
 

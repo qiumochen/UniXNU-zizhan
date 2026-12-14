@@ -399,7 +399,10 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
     Status = gBS->GetMemoryMap (Size, *Map, Key, Stride, &Version);
     if (Status != EFI_BUFFER_TOO_SMALL) { return Status; }
     if (*Map != NULL) { FreePool (*Map); }
-    *Capacity = *Size + 32 * sizeof (EFI_MEMORY_DESCRIPTOR);
+    {
+      UINTN DescBytes = (*Stride > sizeof (EFI_MEMORY_DESCRIPTOR)) ? *Stride : sizeof (EFI_MEMORY_DESCRIPTOR);
+      *Capacity = *Size + 32 * DescBytes;
+    }
     *Map = AllocatePool (*Capacity);
     if (*Map == NULL) { return EFI_OUT_OF_RESOURCES; }
   }
@@ -523,7 +526,8 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
   Status = EFI_OUT_OF_RESOURCES;
   for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
     Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
-    if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0)) { continue; }
+    if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0) ||
+        (Descriptor->NumberOfPages > (MAX_UINT64 - Descriptor->PhysicalStart) / EFI_PAGE_SIZE)) { continue; }
     End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
     RunBytes = End - Descriptor->PhysicalStart;
@@ -1094,6 +1098,56 @@ BootFailLog (CONST CHAR8 *Line)
 #define BOOT_ATTEMPTS  3
 
 STATIC
+BOOLEAN
+PongAutoResetWanted16 (
+  IN CONST CHAR16  *BootArgs
+  )
+{
+  CONST CHAR16  *P;
+  BOOLEAN       Wanted;
+
+  if (BootArgs == NULL) {
+    return FALSE;
+  }
+  P = BootArgs;
+  Wanted = FALSE;
+  while (*P != 0) {
+    CONST CHAR16  *Start;
+    UINTN         Len;
+
+    while ((*P == L' ') || (*P == L'\t')) {
+      P++;
+    }
+    if (*P == 0) {
+      break;
+    }
+    Start = P;
+    while ((*P != 0) && (*P != L' ') && (*P != L'\t')) {
+      P++;
+    }
+    Len = (UINTN)(P - Start);
+    if ((Len > 15) && (StrnCmp (Start, L"pong_autoreset=", 15) == 0)) {
+      UINTN    I;
+      BOOLEAN  AllDigits = TRUE;
+      BOOLEAN  NonZero = FALSE;
+      for (I = 15; I < Len; I++) {
+        if ((Start[I] < L'0') || (Start[I] > L'9')) {
+          AllDigits = FALSE;
+          break;
+        }
+        if (Start[I] != L'0') {
+          NonZero = TRUE;
+        }
+      }
+      if (AllDigits) {
+        Wanted = NonZero;
+      }
+    }
+  }
+  return Wanted;
+}
+
+STATIC
 EFI_STATUS
 EFIAPI
 Boot (
@@ -1103,7 +1157,6 @@ Boot (
 {
   EFI_STATUS   Status = EFI_ABORTED;
   UINTN        Attempt;
-  CONST CHAR16 *Arg;
   CHAR8        Line[256];
   UINT8        Before, After;
   INT32        Marked;
@@ -1118,8 +1171,7 @@ Boot (
     Print (L"DARWINBOOT24: attempt %u: %s failed %r\n", (UINT32)Attempt, mFailStage, Status);
     gBS->Stall (500000);
   }
-  Arg = (Request != NULL && Request->BootArgs != NULL) ? StrStr (Request->BootArgs, L"pong_autoreset=") : NULL;
-  if ((Arg != NULL) && (StrDecimalToUintn (Arg + 15) != 0)) {
+  if ((Request != NULL) && PongAutoResetWanted16 (Request->BootArgs)) {
     Marked = PongMarkBootloader (&Before, &After);
     AsciiSPrint (Line, sizeof (Line), "DARWINBOOT24 giving up: reboot-reason %02x -> %02x rc=%d, watchdog bite to fastboot\r\n",
                  Before, After, Marked);

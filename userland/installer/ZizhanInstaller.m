@@ -139,9 +139,11 @@ static bool extract_zip_to_dir(NSString *ipaPath, NSString *destDir, NSString **
     }
     struct archive_entry *entry = NULL;
     const size_t kBufSz = 262144;
+    const uint64_t kMaxExtractBytes = (16ull << 30); /* 16 GiB total extracted cap */
     uint8_t *chunk = malloc(kBufSz);
     bool ok = chunk != NULL;
     unsigned extractedFiles = 0;
+    uint64_t totalExtractedBytes = 0ull;
     int hdrRc = 0;
     while (ok && (hdrRc = p_archive_read_next_header(a, &entry)) == 0) {
         const char *rawRel = p_archive_entry_pathname(entry);
@@ -210,6 +212,14 @@ static bool extract_zip_to_dir(NSString *ipaPath, NSString *destDir, NSString **
         }
         ssize_t r = 0;
         while ((r = p_archive_read_data(a, chunk, kBufSz)) > 0) {
+            if ((uint64_t)r > kMaxExtractBytes - totalExtractedBytes) {
+                ok = false;
+                if (errOut) {
+                    *errOut = @"IPA 解压总大小超过 16 GiB 安全上限，已拒绝";
+                }
+                break;
+            }
+            totalExtractedBytes += (uint64_t)r;
             ssize_t off = 0;
             while (off < r) {
                 ssize_t w = write(fd, chunk + off, (size_t)(r - off));
@@ -232,9 +242,12 @@ static bool extract_zip_to_dir(NSString *ipaPath, NSString *destDir, NSString **
         mode_t perm = p_archive_entry_perm ? p_archive_entry_perm(entry) : 0644;
         if (ok) {
             (void)fchmod(fd, (perm & 0111) ? 0755 : 0644);
+        }
+        if (close(fd) != 0) {
+            ok = false;
+        } else if (ok) {
             ++extractedFiles;
         }
-        close(fd);
     }
     /* libarchive ARCHIVE_EOF == 1; negative hdrRc indicates truncated/corrupt ZIP */
     if (ok && hdrRc != 1) {
@@ -287,7 +300,7 @@ static int resign_thin_macho_file_streaming(NSString *binPath, const char *ident
     }
     const uint32_t ncmds = zizhan_ipa_le32(hdr + 16u);
     const uint32_t sizeofcmds = zizhan_ipa_le32(hdr + 20u);
-    if (32ull + (uint64_t)sizeofcmds > hdrCap) {
+    if (ncmds > 4096u || 32ull + (uint64_t)sizeofcmds > hdrCap) {
         free(hdr);
         close(fd);
         return ZIZHAN_IPA_ERR_TRUNCATED;
@@ -295,13 +308,19 @@ static int resign_thin_macho_file_streaming(NSString *binPath, const char *ident
 
     uint32_t linkedit_cmd_off = 0u;
     uint32_t cs_cmd_off = 0u;
-    uint32_t first_sect_fileoff = (uint32_t)curLen;
+    uint32_t first_sect_fileoff = (curLen > 0xffffffffu) ? 0xffffffffu : (uint32_t)curLen;
     uint64_t text_fileoff = 0ull, text_filesize = 0ull;
     uint32_t off = 32u;
+    const uint32_t cmds_end = 32u + sizeofcmds;
     for (uint32_t i = 0u; i < ncmds; ++i) {
+        if (off > cmds_end || cmds_end - off < 8u) {
+            free(hdr);
+            close(fd);
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
         const uint32_t cmd = zizhan_ipa_le32(hdr + off);
         const uint32_t cmdsize = zizhan_ipa_le32(hdr + off + 4u);
-        if (cmdsize < 8u || off + cmdsize > 32u + sizeofcmds) {
+        if (cmdsize < 8u || cmdsize > cmds_end - off) {
             free(hdr);
             close(fd);
             return ZIZHAN_IPA_ERR_TRUNCATED;
@@ -349,14 +368,30 @@ static int resign_thin_macho_file_streaming(NSString *binPath, const char *ident
 
     const char *sig_id = (ident && ident[0]) ? ident : "com.zizhan.adhoc";
     const int has_der = (customDer != NULL && customDerLen > 0u && customDerLen <= 65536u) ? 1 : 0;
+    if (code_limit > 0xfffffff0ull) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
     const size_t aligned_limit = (code_limit + 15u) & ~15u;
     const size_t id_len = strlen(sig_id) + 1u;
+    if (aligned_limit > 0xfffffff0ull || id_len > 1024u || (customEnt && customEntLen > 65536u)) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
     const size_t id_padded = (id_len + 3u) & ~3u;
     const uint32_t n_special = has_der ? 7u : 5u;
     const uint32_t n_slots = (uint32_t)((aligned_limit + 4095u) / 4096u);
     const uint32_t cd_hdr_len = 88u;
     const uint32_t hash_off = cd_hdr_len + (uint32_t)id_padded + n_special * 32u;
-    const uint32_t cd_len = hash_off + n_slots * 32u;
+    const uint64_t cd_len64 = (uint64_t)hash_off + (uint64_t)n_slots * 32ull;
+    if (cd_len64 > 0x7fffffffu) {
+        free(hdr);
+        close(fd);
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+    const uint32_t cd_len = (uint32_t)cd_len64;
 
     char default_ent_xml[640];
     const uint8_t *ent_src = customEnt;
@@ -1306,7 +1341,7 @@ static void handle_http_client(int cfd) {
         struct stat ipaSt;
         uint64_t ipaSize = (stat([ipaPath fileSystemRepresentation], &ipaSt) == 0 && ipaSt.st_size > 0)
             ? (uint64_t)ipaSt.st_size : 0ull;
-        if (!zizhan_ipa_disk_headroom_ok(installer_free_disk_bytes(dir), ipaSize * 2ull)) {
+        if (!zizhan_ipa_check_free_space(installer_free_disk_bytes(dir), ipaSize, NULL)) {
             send_http_json_err(cfd, 507, "Insufficient Storage", "安装取消：磁盘可用空间不足以解压安装");
             close(cfd);
             return;
@@ -1599,14 +1634,20 @@ static BOOL launch_bundle_id(NSString *bid) {
                    ? ((id(*)(id, SEL, id))objc_msgSend)([miIdentCls alloc], sInitBid, bid) : nil;
         if (client && ident && [client respondsToSelector:sUninstId]) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            NSObject *resLock = [[NSObject alloc] init];
             __block BOOL uok = NO;
             ((void(*)(id, SEL, id, id, void (^)(NSError *)))objc_msgSend)(
                 client, sUninstId, ident, @{}, ^(NSError *err) {
-                    uok = (err == nil);
+                    @synchronized(resLock) {
+                        uok = (err == nil);
+                    }
                     dispatch_semaphore_signal(sem);
                 });
-            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-            miDone = uok;
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0) {
+                @synchronized(resLock) {
+                    miDone = uok;
+                }
+            }
         }
     }
     Class wsCls = objc_lookUpClass("LSApplicationWorkspace");
@@ -1807,24 +1848,38 @@ static BOOL launch_bundle_id(NSString *bid) {
         if ([miOpts respondsToSelector:sLoc]) { ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sLoc, YES); }
         if ([miOpts respondsToSelector:sCln]) { ((void(*)(id, SEL, BOOL))objc_msgSend)(miOpts, sCln, NO); }
         if (client && ident && [client respondsToSelector:sInstUrl]) {
+            NSObject *resLock = [[NSObject alloc] init];
             __block BOOL miOk = NO;
             __block NSError *miErr = nil;
             __block id miRecs = nil;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             void (^comp)(BOOL, id, id, NSError *) = ^(BOOL success, id recs, id rinfo, NSError *err) {
                 (void)rinfo;
-                miOk = success;
-                miRecs = recs;
-                miErr = err;
+                @synchronized(resLock) {
+                    miOk = success;
+                    miRecs = recs;
+                    miErr = err;
+                }
                 dispatch_semaphore_signal(sem);
             };
             ((void(*)(id, SEL, id, id, NSUInteger, id, BOOL, id))objc_msgSend)(
                 client, sInstUrl, appURL, ident, 2u, miOpts, NO, comp);
-            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC));
-            ok = miOk;
-            if (miOk) usedMiClient = YES;
-            instErr = miErr;
-            if ([miRecs isKindOfClass:[NSDictionary class]]) resInfo = miRecs;
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC)) == 0) {
+                @synchronized(resLock) {
+                    ok = miOk;
+                    if (miOk) {
+                        usedMiClient = YES;
+                    }
+                    instErr = miErr;
+                    if ([miRecs isKindOfClass:[NSDictionary class]]) {
+                        resInfo = miRecs;
+                    }
+                }
+            } else {
+                instErr = [NSError errorWithDomain:@"ZizhanInstaller"
+                                              code:ETIMEDOUT
+                                          userInfo:@{NSLocalizedDescriptionKey: @"MIInstallerClient timed out (45s)"}];
+            }
             fprintf(stderr, "ZIZHAN_IPA_INSTALLER: MIInstallerClient bundle=%s ok=%d err=%s\n",
                     [bundleID UTF8String], (int)ok, instErr ? [[instErr localizedDescription] UTF8String] : "none");
             fflush(stderr);
@@ -1960,14 +2015,14 @@ static void fsync_file_and_parent_dir(NSString *path) {
     if (!path || path.length == 0) {
         return;
     }
-    int ffd = open([path fileSystemRepresentation], O_RDONLY);
+    int ffd = open([path fileSystemRepresentation], O_RDONLY | O_CLOEXEC);
     if (ffd >= 0) {
         (void)fsync(ffd);
         close(ffd);
     }
     NSString *dir = [path stringByDeletingLastPathComponent];
     if (dir && dir.length > 0) {
-        int dfd = open([dir fileSystemRepresentation], O_RDONLY | O_DIRECTORY);
+        int dfd = open([dir fileSystemRepresentation], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dfd >= 0) {
             (void)fsync(dfd);
             close(dfd);

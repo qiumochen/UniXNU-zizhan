@@ -2,7 +2,7 @@
 
 ## 2026-12-14 白天人工衔接极简清单（3 步 · 约 6 分钟人工参与）
 
-> 当前基线：`origin/main` 已晋升 `e2e0e8e`（PR #23 CI 全绿），Phase 65（PR #24 候选）双核 **`v55`**（GPU `ea5a33d6` / CI `181cbfd7`，0 新增告警，含 XNU `0062` EL1 安全/并发加固 + M2V `0023` 大块 OOM 重试 + 重插恢复工具链 5 脚本 25 项修复）、三套 100% 静音镜像 **`out/phase65-v55-{o2,cam,default}-silent`** 与 Wave 2 离线五件套 **`libpong-ui18.dylib`（`503b6783`）/ `ZizhanAudio.driver`（`791ad167`）/ `bt.dylib`（`a878752c`）/ `init`（`9c4bdda9`）/ `wifi-service18`（`20876b01`）**（另离线预编可选 `sleepserver` `5df0482e`，现役 22H374 使用原厂 `SleepDaemon.framework/sleepd` 不替换）均已 `HOST_VERIFIED` 离线对齐（`post-replug-orchestrator.py --dry-run --clean-reboot-after-abl` `wave2_os_refresh_dry_run.ok=true`，未实机开关继续默认关：`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）。
+> 当前基线：`origin/main` 已晋升 `b8bf5e6`（PR #24 CI 全绿），Phase 66（PR #25 候选）双核 **`v56`**（GPU `7c2e5ffb` / CI `2cdd0dd0`，0 新增告警，含底层总线/PMIC/背光/DSI/功放/麦克风/ADSP 传输层 27 文件审计修复 + 8 份打包/ADT/OS-Delta/固件脚本加固 + 重插三波 Runner 与编排器闭环加固）、三套 100% 静音镜像 **`out/phase66-v56-{o2,cam,default}-silent`** 与 Wave 2 离线五件套 **`libpong-ui18.dylib`（`503b6783`）/ `ZizhanAudio.driver`（`791ad167`）/ `bt.dylib`（`a878752c`）/ `init`（`9c4bdda9`）/ `wifi-service18`（`20876b01`）**（另离线预编可选 `sleepserver` `5df0482e`，现役 22H374 使用原厂 `SleepDaemon.framework/sleepd` 不替换）均已 `HOST_VERIFIED` 离线对齐（`post-replug-orchestrator.py --dry-run --clean-reboot-after-abl` `wave2_os_refresh_dry_run.ok=true`，未实机开关继续默认关：`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）。
 
 1. **第 1 步（1 分钟，人工物理重插前面板 USB-C → 解封三波无人自动验收）**：
    - 物理拔插 Mac Studio **前面板 USB-C** 线缆，确认手机处于 Android 且有线 ADB `b0f5da20` 在线后执行：
@@ -11,9 +11,9 @@
      python3 tools/zizhan/mac/post-replug-orchestrator.py --run --confirm-replugged --clean-reboot-after-abl
      ```
    - 编排器将严格按 41 分钟冷静窗与 `NO_FASTBOOT` 零重试红线，全自动 100% 静音顺次完成：
-     - **Wave 1（`phase65-v55-o2-silent`）**：验证 Carbon R7 + Phase 58–65 外屏 O-2 `dispext0` + GPU/Scanout/ArmCpu/Wi-Fi/存储/电源/相机内核/XNU `0062` EL1/深睡连续时钟修复（内屏 `disp0` 恢复 `zc_flipped_tag>0`、每实例 `fPresenterSwap[]`/`fHotPlugClients[]` 无竞态、`slotLock` 原子槽位、`gAwakeEnabledSpis` 防 IRQ 风暴、Wi-Fi `psShown` 与 RPMh 原子事务、零 `backboardd` kill、折叠态深睡唤醒）。
-     - **Wave 2（`fix-phase65-audit-v87-64g` 五件套同步注入 + `phase65-v55-cam-silent`）**：一次性同步注入 `libpong-ui18.dylib`（`503b6783`）+ `ZizhanAudio.driver`（`791ad167`）+ `bt.dylib`（`a878752c`）+ `init`（`9c4bdda9` → `/sbin/launchd,/pong/init`）+ `wifi-service18`（`20876b01` → `/pong/wifi-service18`，同步更新 `APP01_EXPECTED_HELPER_SHA256`）（完整覆盖 `OBS-11` `buf2` `2.96×` Metal + `enc2Ok` + EXIF/`tkhd` + 信号安全崩溃日志 + 音频/蓝牙/`debugd` + Phase 61–65 守护进程、相机内核/SMMU/帧池/原版相机、Vision/Metal/Keychain/IPA/外屏/并发 swizzle 修复）并验真 `IMX766` `RAW10_XL` `metal_us_median < 20 ms`。
-     - **Wave 3（`phase65-v55-default-silent`）**：`DU-794..797` 默认配置日常组合回归收尾。
+     - **Wave 1（`phase66-v56-o2-silent`）**：验证 Carbon R7 + Phase 58–66 外屏 O-2 `dispext0` + GPU/Scanout/ArmCpu/Wi-Fi/存储/电源/相机内核/XNU `0062` EL1/底层总线背光功放传输层/深睡连续时钟修复（内屏 `disp0` 恢复 `zc_flipped_tag>0`、合盖静音背光防误发 DCS、每实例 `fPresenterSwap[]`/`fHotPlugClients[]` 无竞态、`slotLock` 原子槽位、`gAwakeEnabledSpis` 防 IRQ 风暴、Wi-Fi `psShown` 与 RPMh 原子事务、零 `backboardd` kill、折叠态深睡双键唤醒重连）。
+     - **Wave 2（`fix-phase66-audit-v88-64g` 五件套同步注入 + `phase66-v56-cam-silent`）**：一次性同步注入 `libpong-ui18.dylib`（`503b6783`）+ `ZizhanAudio.driver`（`791ad167`）+ `bt.dylib`（`a878752c`）+ `init`（`9c4bdda9` → `/sbin/launchd,/pong/init`）+ `wifi-service18`（`20876b01` → `/pong/wifi-service18`，同步更新 `APP01_EXPECTED_HELPER_SHA256`）（完整覆盖 `OBS-11` `buf2` `2.96×` Metal + `enc2Ok` + EXIF/`tkhd` + 信号安全崩溃日志 + 音频/蓝牙/`debugd` + Phase 61–66 守护进程、相机内核/SMMU/帧池/原版相机、Vision/Metal/Keychain/IPA/外屏/并发 swizzle 修复）并验真 `IMX766` `RAW10_XL` `metal_us_median < 20 ms`（强要求有效相机截图 `require_shot=True`）。
+     - **Wave 3（`phase66-v56-default-silent`）**：`DU-794..797` 默认配置日常组合回归收尾（含深睡双键唤醒与重连验证）。
 2. **第 2 步（3 分钟，白天在场签收 `PARK-02 / OBS-11` 相机亮场实拍）**：
    - 白天室内自然光下打开桌面原版 `Camera.app`，切 `0.6x / 1x / 前置` 拍照并录一段短视频，在 `Photos.app` 中核验文字清晰度、白平衡自然度与横竖屏 EXIF/自拍镜像方向是否符合主力机预期。
 3. **第 3 步（2 分钟，拍板 `M4` 离电脑双系统引导菜单落盘决策）**：

@@ -27,11 +27,14 @@ typedef char *caddr_t;
 #define UIO_READ 1
 #define UIO_SYSSPACE 2
 #define IO_NOAUTH 3
-struct vnode_attr {uint64_t va_data_size;};
+#define VREG 1
+#define VDIR 2
+#define VFIFO 3
+struct vnode_attr {uint64_t va_data_size; int va_type;};
 #define VATTR_INIT(p) memset(p,0,sizeof(*(p)))
 #define VATTR_WANTED(p,field) ((void)(p))
 #define VATTR_IS_SUPPORTED(p,field) supported
-static int supported=1,opens,closes,reads,open_error,attr_error,read_error,short_read;
+static int supported=1,opens,closes,reads,open_error,attr_error,read_error,short_read,file_type=VREG;
 static uint64_t file_size=9494904;
 static vfs_context_t vfs_context_kernel(void){return (void*)1;}
 static void *vfs_context_ucred(vfs_context_t p){return p;}
@@ -41,7 +44,7 @@ static int vnode_open(const char *path,int flags,int a,int b,vnode_t *out,vfs_co
  if(open_error){return open_error;}*out=(void*)2;return 0;
 }
 static int vnode_close(vnode_t p,int flags,vfs_context_t ctx){assert(p&&flags==FREAD&&ctx);++closes;return 0;}
-static int vnode_getattr(vnode_t p,struct vnode_attr *a,vfs_context_t ctx){assert(p&&ctx);a->va_data_size=file_size;return attr_error;}
+static int vnode_getattr(vnode_t p,struct vnode_attr *a,vfs_context_t ctx){assert(p&&ctx);a->va_data_size=file_size;a->va_type=file_type;return attr_error;}
 static int vn_rdwr(int op,vnode_t p,caddr_t to,int n,off_t at,int space,int auth,void *cred,int *resid,void *proc){
  assert(op==UIO_READ&&p&&to&&n>=0&&at>=0&&space==UIO_SYSSPACE&&auth==IO_NOAUTH&&cred&&proc);
  ++reads;*resid=short_read;return read_error;
@@ -62,13 +65,14 @@ int main(void){
  open_error=ENOENT;
  assert(sheng_fw_open("/pong/firmware/slpi.mbn",&handle,&size)==ENOENT&&!handle&&!size);
  open_error=0;
- for(unsigned i=0;i<4;++i){
+ for(unsigned i=0;i<6;++i){
   file_size=i==0?0:i==1?64ull*1024*1024+1:10;supported=i!=2;attr_error=i==3?EIO:0;
+  file_type=i==4?VDIR:i==5?VFIFO:VREG;
   int before=closes;
   assert(sheng_fw_open("/pong/firmware/slpi.mbn",&handle,&size)!=0&&!handle&&!size);
   assert(closes==before+1);
  }
- supported=1;attr_error=0;file_size=64ull*1024*1024;
+ supported=1;attr_error=0;file_type=VREG;file_size=64ull*1024*1024;
  assert(!sheng_fw_open("/pong/firmware/slpi.mbn",&handle,&size));
  assert(sheng_fw_read(handle,UINT64_MAX,data,1)==EINVAL&&!reads);
  assert(sheng_fw_read(handle,64ull*1024*1024,data,1)==EINVAL&&!reads);

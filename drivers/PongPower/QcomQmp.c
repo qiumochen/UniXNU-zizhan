@@ -33,18 +33,27 @@ void qcom_qmp_init(QcomQmp *q, volatile uint32_t *ram, uint32_t ram_bytes, void 
 
 int qcom_qmp_step(QcomQmp *q)
 {
+    if (!q) { return QcomQmpBadDescriptor; }
     volatile uint32_t *r = q->ram;
     switch (q->state) {
     case QcomQmpIdle: {
-        if (r[D_MAGIC] != MAGIC || r[D_VERSION] != 1) return q->state = QcomQmpBadDescriptor;
+        if (!r || q->ram_bytes < 0x3cu) { return q->state = QcomQmpBadDescriptor; }
+        if (r[D_MAGIC] != MAGIC || r[D_VERSION] != 1) { return q->state = QcomQmpBadDescriptor; }
         const uint32_t box = r[D_MCORE_OFFSET], size = r[D_MCORE_SIZE];
-        if ((box & 3) || size < QCOM_QMP_MESSAGE + 4 || box < 0x3c || box > q->ram_bytes || size > q->ram_bytes - box)
+        if ((box & 3) || size < QCOM_QMP_MESSAGE + 4 || box < 0x3c || box > q->ram_bytes || size > q->ram_bytes - box) {
             return q->state = QcomQmpBadDescriptor;
+        }
         q->box = box;
         q->box_size = size;
-        /* A channel a boot stage left open is used as it is. */
-        if (r[D_MCORE_LINK] == UP && r[D_MCORE_LINK_ACK] == UP && r[D_MCORE_CH] == UP && r[D_UCORE_CH] == UP && r[D_MCORE_CH_ACK] == UP)
+        /* A channel a boot stage left open is used as it is; finish pending ucore ACKs if half-open. */
+        if (r[D_MCORE_LINK] == UP && r[D_MCORE_LINK_ACK] == UP && r[D_MCORE_CH] == UP && r[D_UCORE_CH] == UP && r[D_MCORE_CH_ACK] == UP) {
+            if (r[D_UCORE_LINK_ACK] != r[D_UCORE_LINK] || r[D_UCORE_CH_ACK] != UP) {
+                r[D_UCORE_LINK_ACK] = r[D_UCORE_LINK];
+                r[D_UCORE_CH_ACK] = UP;
+                kick(q);
+            }
             return q->state = QcomQmpOpen;
+        }
         r[D_UCORE_LINK_ACK] = r[D_UCORE_LINK];
         r[D_MCORE_LINK] = UP;
         kick(q);
@@ -76,17 +85,18 @@ int qcom_qmp_step(QcomQmp *q)
 
 int qcom_qmp_send(QcomQmp *q, const char *text)
 {
-    if (q->state != QcomQmpOpen) return QcomQmpBusy;
+    if (!q || !q->ram || !text) { return QcomQmpBadDescriptor; }
+    if (q->state != QcomQmpOpen) { return QcomQmpBusy; }
     uint32_t words[QCOM_QMP_MESSAGE / 4] = {0};
     unsigned n = 0;
     while (text[n]) {
-        if (n >= QCOM_QMP_MESSAGE - 1) return QcomQmpTooLong;
+        if (n >= QCOM_QMP_MESSAGE - 1) { return QcomQmpTooLong; }
         words[n / 4] |= (uint32_t)(uint8_t)text[n] << (8 * (n % 4));
         ++n;
     }
     volatile uint32_t *r = q->ram;
-    if (r[q->box / 4] != 0) return QcomQmpBusy;
-    for (unsigned i = 0; i < QCOM_QMP_MESSAGE / 4; ++i) r[q->box / 4 + 1 + i] = words[i];
+    if (r[q->box / 4] != 0) { return QcomQmpBusy; }
+    for (unsigned i = 0; i < QCOM_QMP_MESSAGE / 4; ++i) { r[q->box / 4 + 1 + i] = words[i]; }
     barrier();
     r[q->box / 4] = QCOM_QMP_MESSAGE;
     kick(q);
@@ -95,8 +105,6 @@ int qcom_qmp_send(QcomQmp *q, const char *text)
 
 void qcom_qmp_abandon(QcomQmp *q)
 {
-    if (q->state != QcomQmpSending) return;
-    q->ram[q->box / 4] = 0;
-    barrier();
-    q->state = QcomQmpOpen;
+    if (!q || q->state != QcomQmpSending) { return; }
+    q->state = QcomQmpTimedOut;
 }

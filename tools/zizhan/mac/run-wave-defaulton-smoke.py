@@ -130,7 +130,7 @@ class SmokeClient:
         return c
 
     def reboot_android(self) -> int:
-        c, _ = self.req("POST", "/api/reboot", timeout=10.0, check_breaker=False)
+        c, _ = self.req("POST", "/api/reboot?target=android", timeout=10.0, check_breaker=False)
         return c
 
 
@@ -165,7 +165,7 @@ def wait_until_online(
 
 def ensure_awake_and_unlocked(client: SmokeClient) -> None:
     st = client.get_status(timeout=10.0, check_breaker=False)
-    if st.get("display_power") == 0:
+    if st.get("inner_display_pwr", st.get("display_power", 1)) == 0:
         client.power_key()
         time.sleep(2.5)
     client.open_target("unlock")
@@ -177,10 +177,26 @@ def ensure_awake_and_unlocked(client: SmokeClient) -> None:
 def check_defaulton_klog_proof(klog_text: str, verify_report: dict) -> dict:
     """Verify every newly Default-ON feature activated and every Default-OFF feature stayed off."""
     kd = verify_report.get("klog_doctor") or {}
-    vrr = (kd.get("slpi_vrr") or {})
-    s40 = (kd.get("sensors40_health") or {})
-    slp = (kd.get("sleep_pmrd_0058") or {})
-    cs = (kd.get("compat_suite") or {})
+    vrr = verify_report.get("vrr_health") or kd.get("slpi_vrr") or {}
+    s40 = verify_report.get("sensors40_health") or kd.get("sensors40_health") or {}
+    slp = verify_report.get("sleep_health") or kd.get("sleep_pmrd_0058") or {}
+    probes = verify_report.get("probes") or {}
+    cs = kd.get("compat_suite") or {}
+
+    vrr_on = bool(vrr.get("enabled", vrr.get("vrr_enabled", False)))
+    gyr_count = s40.get("gyr_max")
+    if gyr_count is None:
+        gyr_count = s40.get("gyr_total", 0)
+    cam_sweep_passes = probes.get("cam_sweep_pass_count")
+    if cam_sweep_passes is None:
+        cam_sweep_passes = cs.get("cam_sweep_pass_count", 0)
+    gfx_ok = bool(re.search(r"ZIZHAN_COMPAT_GFXPROBE:[^\r\n]*6/6\b", klog_text)) or bool(
+        (probes.get("gfxprobe_checks") or {}).get("all_ok")
+    )
+    fs = probes.get("fullsmoke_summary") or {}
+    fs_ok = bool(re.search(r"ZIZHAN_COMPAT_FULLSMOKE:[^\r\n]*9/9\b", klog_text)) or (
+        int(fs.get("passed", 0) or 0) >= 9 and int(fs.get("failed", 0) or 0) == 0
+    )
 
     checks = {
         "daily_profile_on": bool(re.search(r"ZIZHAN_DAILY:\s+profile=1\b", klog_text)),
@@ -196,7 +212,7 @@ def check_defaulton_klog_proof(klog_text: str, verify_report: dict) -> dict:
         "slpi_and_gyro_40hz": (
             bool(re.search(r"ZIZHAN_SLPI:\s+RUNNING\b", klog_text))
             and bool(re.search(r"Zizhan sensors HID:[^\r\n]*gyro opened", klog_text))
-            and ((s40.get("gyr_total", 0) or 0) > 0)
+            and ((gyr_count or 0) > 0)
         ),
         "bt_probe_mode4": bool(re.search(r"ZIZHAN_BT_PROBE:\s+RUNNING\s+mode=4\b", klog_text)),
         "audio_service_capture_prm42_silent": (
@@ -206,24 +222,21 @@ def check_defaulton_klog_proof(klog_text: str, verify_report: dict) -> dict:
         ),
         "cam_raw10_and_metal_isp": (
             bool(re.search(r"ZIZHAN_CAM_STREAM:\s+registered[^\r\n]*raw10=1\b", klog_text))
-            and ((cs.get("cam_sweep_pass_count", 0) or 0) >= 1)
+            and ((cam_sweep_passes or 0) >= 1)
         ),
         "panel_120hz_steady_no_vrr_flash": (
             bool(re.search(r"PONG PANEL:\s+timing switch to 120 Hz\b", klog_text))
-            and not bool(vrr.get("vrr_enabled"))
+            and not vrr_on
             and not bool(re.search(r"ZIZHAN_SLPI:\s+als-autobright\b", klog_text))
         ),
-        "inject_apps_and_compat_all_green": (
-            bool(re.search(r"ZIZHAN_COMPAT_GFXPROBE:[^\r\n]*6/6\b", klog_text))
-            and bool(re.search(r"ZIZHAN_COMPAT_FULLSMOKE:[^\r\n]*9/9\b", klog_text))
-        ),
+        "inject_apps_and_compat_all_green": gfx_ok and fs_ok,
         "default_off_invariants_ok": (
             not bool(re.search(r"IMX766 C-PHY LOCKED ife0=1", klog_text))
             and not bool(re.search(r"ZIZHAN_GNSS:\s+RUNNING", klog_text))
             and not bool(re.search(r"ZIZHAN_MPSS:\s+RUNNING", klog_text))
             and not bool(s40.get("hid_compass_typed_mode"))
             and not bool(re.search(r"audio_output=1\b", klog_text))
-            and not bool(vrr.get("vrr_enabled"))
+            and not vrr_on
             and not bool(re.search(r"ZIZHAN_SLPI:\s+als-autobright\b", klog_text))
         ),
     }

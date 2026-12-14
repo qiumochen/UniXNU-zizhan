@@ -12,12 +12,13 @@ static uint32_t wire_be32(uint32_t fifo) {
 static int poll_until(GeniI2c *bus, const ZizhanAmpClock *clock, unsigned budget) {
     const uint64_t start = clock->now_us(clock->context);
     for (unsigned i = 0; i < budget / 20; ++i) {
+        const int expired = (clock->now_us(clock->context) - start >= budget);
         const int rc = geni_i2c_poll(bus);
-        if (rc != GeniPending) return rc;
-        if (clock->now_us(clock->context) - start >= budget) break;
+        if (rc != GeniPending) { return rc; }
+        if (expired) { return GeniPending; }
         clock->pause_us(clock->context, 20);
     }
-    return GeniPending;
+    return geni_i2c_poll(bus);
 }
 static int finish_transfer(GeniI2c *bus, const ZizhanAmpClock *clock, ZizhanAmpIdentity *out) {
     int rc = poll_until(bus, clock, 20000);
@@ -115,12 +116,13 @@ static int identify(unsigned enabled, unsigned verified, GeniI2c *bus,
         if (boot) {
             const uint64_t begin = clock->now_us(clock->context);
             for (unsigned attempt = 0; attempt < 64; ++attempt) {
+                const int expired = (attempt > 0 && clock->now_us(clock->context) - begin >= 100000);
                 reason = read_identity(bus, clock, 0x1001c, &out->otp_status[i], out);
-                if (reason || (out->otp_status[i] & 2)) break;
-                if (clock->now_us(clock->context) - begin >= 100000) break;
+                if (reason || (out->otp_status[i] & 2)) { break; }
+                if (expired) { break; }
                 clock->pause_us(clock->context, 1000);
             }
-            if (!reason && !(out->otp_status[i] & 2)) reason = ZizhanAmpOtpTimeout;
+            if (!reason && !(out->otp_status[i] & 2)) { reason = ZizhanAmpOtpTimeout; }
             if (!reason) reason = read_identity(bus, clock, 0x10018, &out->otp_error[i], out);
             if (!reason && (out->otp_error[i] & 0x80000000u)) reason = ZizhanAmpOtpError;
             if (!reason) ++out->digital_ready;
@@ -309,6 +311,7 @@ int zizhan_cs35l41_handoff(unsigned enabled, unsigned verified, GeniI2c *bus,
     const uint64_t start = clock->now_us(clock->context);
     unsigned zero_samples = 0;
     for (unsigned i = 0; i < 26; ++i) {
+        const int expired = (i > 0 && clock->now_us(clock->context) - start >= 500);
         out->phase = bus->phase;
         out->after_se = bus->io.read(bus->io.ctx, 0x40);
         out->after_irq = bus->io.read(bus->io.ctx, GENI_M_IRQ_STATUS);
@@ -338,7 +341,7 @@ int zizhan_cs35l41_handoff(unsigned enabled, unsigned verified, GeniI2c *bus,
             // Reappearance after a zero sample is not a successful handoff.
             out->status = ZizhanAmpFail; out->reason = ZizhanAmpStateChanged; return out->reason;
         }
-        if (clock->now_us(clock->context) - start >= 500 || i == 25) break;
+        if (expired || i == 25) { break; }
         clock->pause_us(clock->context, 20);
     }
     out->status = ZizhanAmpFail; out->reason = ZizhanAmpTimeout; return out->reason;
@@ -372,6 +375,7 @@ int zizhan_cs35l41_source_handoff(unsigned enabled, unsigned verified, GeniI2c *
     const uint64_t start = clock->now_us(clock->context);
     unsigned zero_samples = 0;
     for (unsigned i = 0; i < 26; ++i) {
+        const int expired = (i > 0 && clock->now_us(clock->context) - start >= 500);
         out->phase = bus->phase;
         out->after_se = bus->io.read(bus->io.ctx, 0x40);
         out->after_rx = bus->io.read(bus->io.ctx, GENI_RX_FIFO_STATUS);
@@ -403,7 +407,7 @@ int zizhan_cs35l41_source_handoff(unsigned enabled, unsigned verified, GeniI2c *
         } else if (zero_samples) {
             out->status = ZizhanAmpFail; out->reason = ZizhanAmpStateChanged; return out->reason;
         }
-        if (clock->now_us(clock->context) - start >= 500 || i == 25) break;
+        if (expired || i == 25) { break; }
         clock->pause_us(clock->context, 20);
     }
     out->status = ZizhanAmpFail; out->reason = ZizhanAmpTimeout; return out->reason;
@@ -449,9 +453,10 @@ int zizhan_cs35l41_owned_snapshot(unsigned enabled, unsigned verified, GeniI2c *
     const uint64_t begin = clock->now_us(clock->context);
     unsigned stable = 0;
     for (unsigned i = 0; i < 26; ++i) {
+        const int expired = (i > 0 && clock->now_us(clock->context) - begin >= 500);
         ZizhanAmpBusConfig config;
         zizhan_cs35l41_bus_config(1, verified, bus, &config); ++r->samples;
-        if (!i) r->before = config;
+        if (!i) { r->before = config; }
         if (!owned_config(&config, !stable)) { r->reason = ZizhanAmpStateChanged; goto fail; }
         if (config.values[5]) {
             if (!i) { bus->io.write(bus->io.ctx, 0x648, config.values[5]); ++r->slave_clear_writes; }
@@ -468,7 +473,7 @@ int zizhan_cs35l41_owned_snapshot(unsigned enabled, unsigned verified, GeniI2c *
                 return snapshot(1, verified, bus, clock, out, 1);
             }
         }
-        if (clock->now_us(clock->context) - begin >= 500 || i == 25) break;
+        if (expired || i == 25) { break; }
         clock->pause_us(clock->context, 20);
     }
     r->reason = ZizhanAmpTimeout;
@@ -1013,14 +1018,15 @@ typedef struct {GeniI2c *bus;const ZizhanAmpClock *clock;ZizhanAmpRun *out;const
 static int pulse_read(void *p,uint32_t reg,uint32_t *value){NativePulse *c=p;return run_read(c->bus,c->clock,reg,value,c->out)==0;}
 static int pulse_write(void *p,uint32_t reg,uint32_t value){
  NativePulse *c=p;ZizhanAmpRun *out=c->out;const uint32_t original=out->pulse[c->chip].original_volume;
+ const int dry=(zizhan_amp_pulse_flags&1u)!=0u;
  int allowed=(reg==0x40&&(value==0x55||value==0xaa||value==0xcc||value==0x33))||
   (reg==0x2084&&(value==0x2f1aa0||value==0x2f1aa3))||
-  (reg==0x2018&&(value==0x3300||value==0x3320||value==0x3321))||
-  (reg==0x4c00&&(value==0||value==0x08))||
-  (zizhan_amp_echo&&(zizhan_amp_pulse_flags&1u)&&c->chip==((zizhan_amp_echo==2u)?1u:0u)&&((reg==0x4c20&&(value==0x08||value==out->echo_src[0]))||(reg==0x4800&&(value==0x10000||value==0x10001))))||
-  (reg==0x6000&&(value==original||value==((original&~0x3ff8u)|0x3f40u)||((zizhan_amp_pulse_flags&4u)&&value==(original&~0x3ff8u))))||
-  ((zizhan_amp_pulse_flags&4u)&&reg==0x6c04&&(value==0x253||value==out->pulse[c->chip].original_gain));
- if(!out->pulse_profile||!allowed||out->transport.controller_uncertain)return 0;
+  (!dry&&reg==0x2018&&(value==0x3300||value==0x3320||value==0x3321))||
+  (!dry&&reg==0x4c00&&(value==0||value==0x08))||
+  (zizhan_amp_echo&&dry&&c->chip==((zizhan_amp_echo==2u)?1u:0u)&&((reg==0x4c20&&(value==0x08||value==out->echo_src[0]))||(reg==0x4800&&(value==0x10000||value==0x10001))))||
+  (!dry&&reg==0x6000&&(value==original||value==((original&~0x3ff8u)|0x3f40u)||((zizhan_amp_pulse_flags&4u)&&value==(original&~0x3ff8u))))||
+  (!dry&&(zizhan_amp_pulse_flags&4u)&&reg==0x6c04&&(value==0x253||value==out->pulse[c->chip].original_gain));
+ if(!out->pulse_profile||!allowed||out->transport.controller_uncertain){return 0;}
  const uint8_t wire[]={(uint8_t)(reg>>24),(uint8_t)(reg>>16),(uint8_t)(reg>>8),(uint8_t)reg,
   (uint8_t)(value>>24),(uint8_t)(value>>16),(uint8_t)(value>>8),(uint8_t)value};
  if(geni_i2c_start_write_bytes(c->bus,wire,8))return 0;
@@ -1095,8 +1101,8 @@ static int play_poll(void *p){
  PlayPoll *pp=p;ZizhanAmpRun *out=pp->out;++out->play_polls;
  if(out->play_polls==5&&zizhan_play_pin_sample){zizhan_play_pin_sample();}
  if(out->play_polls==5){
-  for(unsigned chip=0;chip<2;++chip){pp->bus->address=chip?0x42:0x40;
-   for(unsigned i=0;i<16;++i){if(run_read(pp->bus,pp->clock,zizhan_play_snap_regs[i],&out->play_snap[chip][i],out)){break;}++out->play_snap_reads[chip];}}
+  for(unsigned chip=0;chip<2&&!out->transport.controller_uncertain;++chip){pp->bus->address=chip?0x42:0x40;
+   for(unsigned i=0;i<16&&!out->transport.controller_uncertain;++i){if(run_read(pp->bus,pp->clock,zizhan_play_snap_regs[i],&out->play_snap[chip][i],out)){break;}++out->play_snap_reads[chip];}}
  }
  if(pp->clock->now_us(pp->clock->context)-pp->begin>=pp->limit){pp->reason=ZizhanAmpTimeout;return 1;}
  for(unsigned chip=0;chip<2;++chip){uint32_t halo=0;pp->bus->address=chip?0x42:0x40;out->failed_chip=chip;
@@ -1126,8 +1132,8 @@ static int play_window(GeniI2c *bus,const ZizhanAmpClock *clock,const ZizhanAmpC
   if(!out->play_streamed||poll.reason){reason=poll.reason?poll.reason:ZizhanAmpProtocol;}}
  if(zizhan_amp_dump_on&&(zizhan_amp_pulse_flags&1u)&&!out->transport.controller_uncertain){
   zizhan_amp_dump_active=1;
-  for(unsigned chip=0;chip<2;++chip){bus->address=chip?0x42:0x40;zizhan_amp_dump_reads[chip]=0;
-   for(unsigned i=0;i<ZizhanAmpDumpCount;++i){if(run_read(bus,clock,zizhan_amp_dump_regs[i],&zizhan_amp_dump_values[chip][i],out)){break;}++zizhan_amp_dump_reads[chip];}}
+  for(unsigned chip=0;chip<2&&!out->transport.controller_uncertain;++chip){bus->address=chip?0x42:0x40;zizhan_amp_dump_reads[chip]=0;
+   for(unsigned i=0;i<ZizhanAmpDumpCount&&!out->transport.controller_uncertain;++i){if(run_read(bus,clock,zizhan_amp_dump_regs[i],&zizhan_amp_dump_values[chip][i],out)){break;}++zizhan_amp_dump_reads[chip];}}
   zizhan_amp_dump_active=0;}
  if(out->echo_on&&!out->transport.controller_uncertain){bus->address=echo_chip?0x42:0x40;
   if(pulse_write(&context[echo_chip],0x4800,0x10000)&&pulse_write(&context[echo_chip],0x4c20,out->echo_src[0])&&
@@ -1157,14 +1163,14 @@ static void daemon_log_state(DaemonPoll *dp,unsigned from_recv,unsigned to_recv)
  if(!zizhan_amp_hotswitch_log||dp->out->transport.controller_uncertain||geni_i2c_busy(dp->bus)){return;}
  uint32_t c0_2018=0,c0_6000=0,c0_6c04=0,c1_2018=0,c1_4c00=0,c1_6000=0,c1_6c04=0;
  dp->bus->address=0x40;
- (void)run_read(dp->bus,dp->clock,0x2018,&c0_2018,dp->out);
- (void)run_read(dp->bus,dp->clock,0x6000,&c0_6000,dp->out);
- (void)run_read(dp->bus,dp->clock,0x6c04,&c0_6c04,dp->out);
+ if(run_read(dp->bus,dp->clock,0x2018,&c0_2018,dp->out)){return;}
+ if(run_read(dp->bus,dp->clock,0x6000,&c0_6000,dp->out)){return;}
+ if(run_read(dp->bus,dp->clock,0x6c04,&c0_6c04,dp->out)){return;}
  dp->bus->address=0x42;
- (void)run_read(dp->bus,dp->clock,0x2018,&c1_2018,dp->out);
- (void)run_read(dp->bus,dp->clock,0x4c00,&c1_4c00,dp->out);
- (void)run_read(dp->bus,dp->clock,0x6000,&c1_6000,dp->out);
- (void)run_read(dp->bus,dp->clock,0x6c04,&c1_6c04,dp->out);
+ if(run_read(dp->bus,dp->clock,0x2018,&c1_2018,dp->out)){return;}
+ if(run_read(dp->bus,dp->clock,0x4c00,&c1_4c00,dp->out)){return;}
+ if(run_read(dp->bus,dp->clock,0x6000,&c1_6000,dp->out)){return;}
+ if(run_read(dp->bus,dp->clock,0x6c04,&c1_6c04,dp->out)){return;}
  zizhan_amp_hotswitch_log(from_recv,to_recv,dp->io[0].dry,
   (dp->out->pulse[0].armed&&!dp->out->pulse[0].disabled)?1u:0u,
   (dp->out->pulse[1].armed&&!dp->out->pulse[1].disabled)?1u:0u,
@@ -1252,8 +1258,8 @@ static int daemon_amp_poll(void *p){
   daemon_log_state(dp,prev_recv,cur_recv);
  }
  if(out->play_polls==5){
-  for(unsigned chip=0;chip<2;++chip){dp->bus->address=chip?0x42:0x40;
-   for(unsigned i=0;i<16;++i){if(run_read(dp->bus,dp->clock,zizhan_play_snap_regs[i],&out->play_snap[chip][i],out)){break;}++out->play_snap_reads[chip];}}
+  for(unsigned chip=0;chip<2&&!out->transport.controller_uncertain;++chip){dp->bus->address=chip?0x42:0x40;
+   for(unsigned i=0;i<16&&!out->transport.controller_uncertain;++i){if(run_read(dp->bus,dp->clock,zizhan_play_snap_regs[i],&out->play_snap[chip][i],out)){break;}++out->play_snap_reads[chip];}}
  }
  for(unsigned chip=0;chip<2;++chip){
   uint32_t halo=0;dp->bus->address=chip?0x42:0x40;out->failed_chip=chip;

@@ -10,7 +10,7 @@ int main() {
     using namespace zizhan_dsp;
     alignas(8) uint32_t ram[256] = {};
     ram[0] = 0x4d41494c; ram[1] = 1;
-    for (unsigned i : {9u, 10u, 11u, 5u, 12u}) ram[i] = 0xffff;
+    for (unsigned i : {3u, 4u, 5u, 6u, 9u, 10u, 11u, 12u}) ram[i] = 0xffff;
     ram[13] = 0x100; ram[14] = 0x100;
     unsigned kicks = 0, waits = 0;
     QcomQmp qmp;
@@ -54,8 +54,8 @@ int main() {
     assert(owner.send(qmp, Processor::Slpi, true, [&](uint32_t ms, auto done) {
         assert(ms == 1000 && !done()); ++waits; return false;
     }) == AckTimeout);
-    assert(owner.timed_out && !ram[64]);
-    assert(qcom_qmp_step(&qmp) == QcomQmpOpen); // includes a possible late ack
+    assert(owner.timed_out && ram[64] == QCOM_QMP_MESSAGE);
+    assert(qcom_qmp_step(&qmp) == QcomQmpTimedOut); // stays poisoned against late AOP ack / payload tear
     memcpy(before.data(), ram, sizeof ram);
     assert(owner.send(qmp, Processor::Adsp, true, ack) == MailboxUnavailable);
     assert(!memcmp(before.data(), ram, sizeof ram) && waits == 6 && kicks == 6);

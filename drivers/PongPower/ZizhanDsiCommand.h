@@ -62,18 +62,24 @@ Outcome transfer(Io &io, const zizhan_panel::Packet &packet, bool low_power) {
                        (1u<<28)|(low_power?1u<<26:0u));
     io.write(DmaLength,uint32_t(length*4));
     io.write(DmaTrigger,1);
+    const uint64_t tx_start=io.now_us();
     bool complete=false, error=false;
     tries=0;
     do {
         const uint32_t irq=io.read(InterruptControl), status=io.read(Status);
         error=(irq&ErrorPending)!=0;
         complete=(irq&DmaDone) && !(status&DmaBusy);
-        if (error || complete) break;
+        if (error || complete) { break; }
         io.delay_us(20);
-    } while (++tries<2500 && io.now_us()-start<100000);
+    } while (++tries<2500 && io.now_us()-tx_start<50000);
+    if (!complete && !error) {
+        const uint32_t irq=io.read(InterruptControl), status=io.read(Status);
+        error=(irq&ErrorPending)!=0;
+        complete=(irq&DmaDone) && !(status&DmaBusy);
+    }
     // DONE is insufficient while DMA_BUSY remains asserted. No FIFO reset,
     // register restoration, or DSI lease release until actual DMA idleness.
-    if (io.read(Status)&DmaBusy) return {Result::Uncertain,true,true};
+    if (io.read(Status)&DmaBusy) { return {Result::Uncertain,true,true}; }
     io.write(InterruptControl,(io.read(InterruptControl)&Enables)|DmaDone);
     io.write(PatternControl,0);
     io.write(FifoReset,1); io.delay_us(1); io.write(FifoReset,0);
@@ -97,8 +103,12 @@ Outcome transfer_memory(Io &io, const zizhan_panel::Packet &packet,
     size_t length = 0;
     if (zizhan_panel::encode_memory(packet, memory.virtual_address,
                                     memory.capacity, length) != Result::Ok ||
-        !length || length > 0x00ffffffu)
+        !length || length > 0x00ffffffu) {
         return {Result::Invalid,false,false};
+    }
+    if (memory.device_address > 0x100000000ULL - length) {
+        return {Result::Rejected,false,false};
+    }
     if ((io.read(Version)>>28)!=2 || !(io.read(Control)&1u))
         return {Result::Rejected,false,false};
     const uint64_t start=io.now_us();
@@ -125,16 +135,22 @@ Outcome transfer_memory(Io &io, const zizhan_panel::Packet &packet,
     io.write(DmaOffset,static_cast<uint32_t>(memory.device_address));
     io.write(DmaLength,static_cast<uint32_t>(length));
     io.write(DmaTrigger,1);
+    const uint64_t tx_start=io.now_us();
     bool complete=false, error=false;
     tries=0;
     do {
         const uint32_t irq=io.read(InterruptControl), status=io.read(Status);
         error=(irq&ErrorPending)!=0;
         complete=(irq&DmaDone) && !(status&DmaBusy);
-        if (error || complete) break;
+        if (error || complete) { break; }
         io.delay_us(20);
-    } while (++tries<2500 && io.now_us()-start<100000);
-    if (io.read(Status)&DmaBusy) return {Result::Uncertain,true,true};
+    } while (++tries<2500 && io.now_us()-tx_start<50000);
+    if (!complete && !error) {
+        const uint32_t irq=io.read(InterruptControl), status=io.read(Status);
+        error=(irq&ErrorPending)!=0;
+        complete=(irq&DmaDone) && !(status&DmaBusy);
+    }
+    if (io.read(Status)&DmaBusy) { return {Result::Uncertain,true,true}; }
 
     io.write(InterruptControl,(io.read(InterruptControl)&Enables)|DmaDone);
     io.write(DmaOffset,offset); io.write(DmaLength,bytes);

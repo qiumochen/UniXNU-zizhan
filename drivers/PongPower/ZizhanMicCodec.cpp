@@ -133,13 +133,19 @@ bool voteRails() {
   const bool s10_ok = pong_rpmh_vote(smpb10.address + 8u, 7u) &&
                       pong_rpmh_vote(smpb10.address + 0u, 1800u) &&
                       pong_rpmh_vote(smpb10.address + 4u, 1u);
+  if (!s10_ok) {
+    gMic.bobc1_voted = false;
+    IOLog("ZIZHAN_MIC_CODEC: rails smpb10=%x:0 bobc1=%x:skipped\n",
+          smpb10.address, bobc1.address);
+    return false;
+  }
   const bool bob_ok = pong_rpmh_vote(bobc1.address + 8u, 7u) &&
                       pong_rpmh_vote(bobc1.address + 0u, 3296u) &&
                       pong_rpmh_vote(bobc1.address + 4u, 1u);
   gMic.bobc1_voted = bob_ok;
-  IOLog("ZIZHAN_MIC_CODEC: rails smpb10=%x:%u bobc1=%x:%u\n",
-        smpb10.address, s10_ok ? 1u : 0u, bobc1.address, bob_ok ? 1u : 0u);
-  return s10_ok && bob_ok;
+  IOLog("ZIZHAN_MIC_CODEC: rails smpb10=%x:1 bobc1=%x:%u\n",
+        smpb10.address, bobc1.address, bob_ok ? 1u : 0u);
+  return bob_ok;
 }
 }  // namespace
 

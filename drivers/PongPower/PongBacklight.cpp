@@ -27,6 +27,7 @@ class PongBacklight;
 namespace {
 PongBacklight *gPublishedBacklight;
 const OSMetaClass *gAppleBacklightClass;
+uint32_t gBacklightCoverMuted;
 #if !XNU_PONG_ADRENO_PLATFORM
 uint32_t backlightOnlyLease;
 #endif
@@ -66,6 +67,7 @@ class PongBacklight : public IOService {
     bool published = false, stopped = false, inFlight = false, initialized = false;
     bool leaseHeld = false, leaseBusy = false;
     bool needVerification = false;
+    uint32_t powerOffPending = 0;
     enum Operation { ReadInitial, WriteLevel, ReadVerify } operation = ReadInitial;
     uint32_t savedDma = 0, savedLength = 0, savedTrigger = 0, savedPattern = 0, savedControl = 0;
     uint32_t level = 0, lastNonZeroLevel = 0, sending = 0, from = 0, goal = 0;
@@ -87,7 +89,8 @@ class PongBacklight : public IOService {
         const bool acquired = pong_dsi_lease_try(&backlightOnlyLease, PongDsiBacklight);
 #endif
         if (!acquired) {
-            if (!leaseDeadline) leaseDeadline = nowNs() + 500000000ULL;
+            busDeadline = 0;
+            if (!leaseDeadline) { leaseDeadline = nowNs() + 500000000ULL; }
             leaseBusy = nowNs() < leaseDeadline;
             return false;
         }
@@ -131,15 +134,18 @@ class PongBacklight : public IOService {
         wr(InterruptControl, (rd(InterruptControl) & EnableMask) | DmaDone | BtaDone);
     }
     bool canBegin() const {
-        return !inFlight && !__atomic_load_n(&stopped, __ATOMIC_ACQUIRE) &&
+        return !__atomic_load_n(&inFlight, __ATOMIC_ACQUIRE) && !__atomic_load_n(&stopped, __ATOMIC_ACQUIRE) &&
             !(rd(Status) & DmaBusy) && !(rd(PatternControl) & 1u) &&
             (rd(Control) & 1u) && !(rd(InterruptControl) & ErrorPending);
     }
     bool beginTransaction(const uint32_t *words, unsigned count, bool lowPower, bool reading = false) {
-        if (!acquireEngine()) return false;
+        if (!acquireEngine()) { return false; }
         if (rd(Status) & (DmaBusy | MdpBusy)) {
-            if (!busDeadline) busDeadline = nowNs() + 50000000ULL;
-            releaseEngine(); leaseBusy = nowNs() < busDeadline; return false;
+            if (!busDeadline) { busDeadline = nowNs() + 50000000ULL; }
+            releaseEngine();
+            leaseBusy = nowNs() < busDeadline;
+            if (!leaseBusy) { busDeadline = 0; }
+            return false;
         }
         busDeadline = 0;
         if (!canBegin()) { releaseEngine(); return false; }
@@ -153,27 +159,27 @@ class PongBacklight : public IOService {
         acknowledge();
         wr(TriggerControl, (savedTrigger & ~0xfu) | 4); // software DMA trigger only
         wr(PatternControl, (3u << 16) | 6); // custom command FIFO, not video TPG
-        for (unsigned i = 0; i < count; i++) wr(PatternData, words[i]);
-        if (count & 1) wr(PatternData, 0); // hardware requires an even DWORD count
+        for (unsigned i = 0; i < count; i++) { wr(PatternData, words[i]); }
+        if (count & 1) { wr(PatternData, 0); } // hardware requires an even DWORD count
         uint32_t control = savedDma & ~((3u << 30) | (1u << 29) | (1u << 26) | (1u << 24));
         control |= 1u << 28; // embedded command packet
-        if (lowPower) control |= 1u << 26;
+        if (lowPower) { control |= 1u << 26; }
         wr(DmaControl, control); wr(DmaLength, count * 4);
         deadline = nowNs() + 50000000ULL;
-        inFlight = true;
+        __atomic_store_n(&inFlight, true, __ATOMIC_RELEASE);
         wr(DmaTrigger, 1);
         return true;
     }
     void restoreTransaction() {
         // A timeout with DMA still busy retains the FIFO and its register
         // state. Reusing/resetting it could corrupt an unfinished transfer.
-        if (rd(Status) & DmaBusy) return;
+        if (rd(Status) & DmaBusy) { return; }
         acknowledge();
         wr(PatternControl, 0); wr(FifoReset, 1); IODelay(1); wr(FifoReset, 0);
         wr(DmaControl, savedDma); wr(DmaLength, savedLength);
         wr(TriggerControl, savedTrigger); wr(PatternControl, savedPattern);
         wr(Control, savedControl);
-        inFlight = false;
+        __atomic_store_n(&inFlight, false, __ATOMIC_RELEASE);
         releaseEngine();
     }
     bool startRead(Operation next) {
@@ -227,8 +233,8 @@ class PongBacklight : public IOService {
         // conformance query. The getter below is compiled against Darwin24;
         // no vtable-size assumption, fixed slot, or duplicate class name.
         gAppleBacklightClass = appleClass;
+        __atomic_store_n(&published, true, __ATOMIC_RELEASE);
         __atomic_store_n(&gPublishedBacklight, this, __ATOMIC_RELEASE);
-        published = true;
         setName("AppleARMBacklight");
         setProperty("NativeSandboxGrantProcess", "backboardd");
         setProperty("backlight-control", true); setProperty("built-in", true);
@@ -236,7 +242,7 @@ class PongBacklight : public IOService {
         IOLog("PongBacklight: DCS service ready, board-version=%u level=%u max=%u, readback PASS\n", board.version, level, board.maximum);
     }
     void service() {
-        if (stopped) return;
+        if (__atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) { return; }
         if (!appleClass) {
             // AppleARMPlatform initializes asynchronously after framebuffer
             // startup. Never register its private class name in the kernel:
@@ -255,11 +261,11 @@ class PongBacklight : public IOService {
             from = level; goal = clamped((latest >> 16) & 0xffff);
             fadeStart = nowNs(); fadeDuration = (latest & 0xffff) * 1000000ULL;
         }
-        if (inFlight) {
+        if (__atomic_load_n(&inFlight, __ATOMIC_ACQUIRE)) {
             const uint32_t irq = rd(InterruptControl);
             if (irq & ErrorPending) { fail("DSI command error"); return; }
             bool done = (irq & DmaDone) && !(rd(Status) & DmaBusy);
-            if (done && operation != WriteLevel) done = (rd(ReadControl) >> 16) >= 4;
+            if (done && operation != WriteLevel) { done = (rd(ReadControl) >> 16) >= 4; }
             if (!done) {
                 if (nowNs() >= deadline) { fail("DSI command/readback timeout"); return; }
                 timer->setTimeoutMS(1); return;
@@ -269,14 +275,14 @@ class PongBacklight : public IOService {
             restoreTransaction();
             if (!readOk) { fail("invalid DCS brightness response"); return; }
             if (operation == WriteLevel) {
-                writes++; needVerification = true;
+                writes++; __atomic_store_n(&needVerification, true, __ATOMIC_RELEASE);
             } else {
                 reads++;
                 if (operation == ReadVerify && returned != sending) { fail("DCS brightness readback differs"); return; }
-                level = returned;
                 if (zizhan_backlight::should_record_saved_level(returned, goal)) {
                     __atomic_store_n(&lastNonZeroLevel, returned, __ATOMIC_RELEASE);
                 }
+                __atomic_store_n(&level, returned, __ATOMIC_RELEASE);
                 if (probe == 1 && operation == ReadInitial) {
                     IOLog("PongBacklight: read-only brightness PASS level=%u max=%u writes=%u\n", level, board.maximum, writes);
                     __atomic_store_n(&stopped, true, __ATOMIC_RELEASE);
@@ -292,13 +298,14 @@ class PongBacklight : public IOService {
                         probeOriginal = level;
                         goal = level == 64 ? 128 : 64;
                         IOLog("PongBacklight: nonzero level probe RUNNING original=%u first=%u\n", probeOriginal, goal);
-                    } else publishFirst();
-                } else if (published) publishLevel();
-                needVerification = false;
+                    } else { publishFirst(); }
+                } else if (__atomic_load_n(&published, __ATOMIC_ACQUIRE)) { publishLevel(); }
+                __atomic_store_n(&needVerification, false, __ATOMIC_RELEASE);
                 setProperty("PongBrightnessReadback", level, 32);
                 setProperty("PongBrightnessWrites", writes, 32);
-                if (diagnostics && operation == ReadVerify && level == goal)
+                if (diagnostics && operation == ReadVerify && level == goal) {
                     IOLog("PongBacklight: native target readback PASS level=%u requests=%u writes=%u\n", level, __atomic_load_n(&requests, __ATOMIC_RELAXED), writes);
+                }
                 if (probe == 2 && operation == ReadVerify) {
                     IOLog("PongBacklight: probe readback step=%u level=%u writes=%u\n", ++probeStep, level, writes);
                     if (probeStep == 3) {
@@ -311,8 +318,8 @@ class PongBacklight : public IOService {
                 }
             }
         }
-        if (needVerification) {
-            if (!startRead(ReadVerify)) { if (deferForLease()) return; fail("DSI readback engine unavailable"); return; }
+        if (__atomic_load_n(&needVerification, __ATOMIC_ACQUIRE)) {
+            if (!startRead(ReadVerify)) { if (deferForLease()) { return; } fail("DSI readback engine unavailable"); return; }
             timer->setTimeoutMS(1); return;
         }
         if (!initialized) {
@@ -338,7 +345,7 @@ class PongBacklight : public IOService {
     }
 public:
     bool readLevelForPower(uint32_t *answer) {
-        if (!answer || !published || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) return false;
+        if (!answer || !__atomic_load_n(&published, __ATOMIC_ACQUIRE) || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) { return false; }
         const uint32_t cur = __atomic_load_n(&level, __ATOMIC_ACQUIRE);
         const uint32_t prev = __atomic_load_n(&lastNonZeroLevel, __ATOMIC_ACQUIRE);
         /* OBS-01: CoreBrightness fades DBV 1442 -> ... -> 4 -> 0 before RequestPowerChange(0).
@@ -346,9 +353,18 @@ public:
         *answer = zizhan_backlight::resolve_power_saved_level(cur, prev);
         return true;
     }
+    bool isPowerTargetSettled(uint32_t target) const {
+        return __atomic_load_n(&request, __ATOMIC_ACQUIRE) == 0ULL &&
+            !__atomic_load_n(&inFlight, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&needVerification, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&level, __ATOMIC_ACQUIRE) == target;
+    }
     bool setLevelForPower(uint32_t target, uint32_t timeout_ms, bool armWakeClamp = true) {
-        if (!published || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) return false;
+        if (!__atomic_load_n(&published, __ATOMIC_ACQUIRE) || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) { return false; }
         target = clamped(target);
+        if (!target) {
+            __atomic_store_n(&powerOffPending, 1u, __ATOMIC_RELEASE);
+        }
         if (target >= zizhan_backlight::kMinSavedLevel) {
             __atomic_store_n(&lastNonZeroLevel, target, __ATOMIC_RELEASE);
         }
@@ -362,12 +378,19 @@ public:
         __atomic_add_fetch(&requests, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&request, (1ULL << 63) | (uint64_t(target) << 16), __ATOMIC_RELEASE);
         timer->setTimeoutUS(1);
+        bool ok = false;
         while (nowNs() < deadline) {
-            if (__atomic_load_n(&level, __ATOMIC_ACQUIRE) == target) return true;
-            if (__atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) return false;
+            if (isPowerTargetSettled(target)) { ok = true; break; }
+            if (__atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) { ok = false; break; }
             IOSleep(1);
         }
-        return __atomic_load_n(&level, __ATOMIC_ACQUIRE) == target;
+        if (!ok && !__atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) {
+            ok = isPowerTargetSettled(target);
+        }
+        if (!target) {
+            __atomic_store_n(&powerOffPending, 0u, __ATOMIC_RELEASE);
+        }
+        return ok;
     }
     bool prepare() {
         IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -436,7 +459,14 @@ public:
         const uint64_t ms = fade ? (fixed > 5u * 65536u ? 5000u : (fixed * 1000) >> 16) :
                                   __atomic_load_n(&requestedFade, __ATOMIC_RELAXED);
         __atomic_store_n(&requestedFade, (uint32_t)ms, __ATOMIC_RELAXED);
-        if (!brightness) return kIOReturnSuccess;
+        if (!brightness) { return kIOReturnSuccess; }
+        /* Never send DSI0 DCS 0x51/0x52 while the inner panel is cover-muted (Sleep-In)
+         * or while a power-off zeroing request is draining; keeps CoreBrightness happy
+         * without waking the inner panel or triggering fatal BTA readback timeouts. */
+        if (__atomic_load_n(&gBacklightCoverMuted, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&powerOffPending, __ATOMIC_ACQUIRE)) {
+            return kIOReturnSuccess;
+        }
         const int64_t value = (int64_t)brightness->unsigned64BitValue();
         uint32_t target = value < 0 ? 0 : clamped(value > board.maximum ? board.maximum : (uint32_t)value);
         /* Suppress CoreBrightness's post-wake 50% (1024) burst right after power-on so unfolding
@@ -519,6 +549,10 @@ extern "C" int pong_backlight_set(uint32_t level, uint32_t timeout_ms) {
 
 extern "C" int pong_backlight_set_noclamp(uint32_t level, uint32_t timeout_ms) {
     PongBacklight *service = __atomic_load_n(&gPublishedBacklight, __ATOMIC_ACQUIRE);
-    if (!service) return -1;
+    if (!service) { return -1; }
     return service->setLevelForPower(level, timeout_ms, false) ? 0 : -1;
+}
+
+extern "C" void pong_backlight_set_muted(int muted) {
+    __atomic_store_n(&gBacklightCoverMuted, muted ? 1u : 0u, __ATOMIC_RELEASE);
 }

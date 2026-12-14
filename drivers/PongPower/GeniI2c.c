@@ -33,8 +33,10 @@ int geni_i2c_prepare_poll(GeniI2c *g, const GeniIo *io, uint8_t address, uint32_
 /* Starts one write command of length bytes (at most 52); the data goes in when the engine asks for it (TX watermark). */
 static void write_command(GeniI2c *g, const uint8_t *bytes, uint32_t length, int hold)
 {
+    const uint32_t stale = rd(g, GENI_M_IRQ_STATUS) & GENI_M_IRQ_WANTED;
+    if (stale) { wr(g, GENI_M_IRQ_CLEAR, stale); }
     for (unsigned w = 0; w < 13; ++w) { g->tx[w] = 0; }
-    for (uint32_t i = 0; i < length; ++i) g->tx[i / 4] |= (uint32_t)bytes[i] << (8 * (i % 4));
+    for (uint32_t i = 0; i < length; ++i) { g->tx[i / 4] |= (uint32_t)bytes[i] << (8 * (i % 4)); }
     g->tx_words = (uint8_t)((length + 3) / 4);
     g->length = length;
     g->hold = (uint8_t)hold;
@@ -63,7 +65,7 @@ int geni_i2c_start_read(GeniI2c *g, uint8_t reg)
 
 int geni_i2c_start_write_bytes(GeniI2c *g, const uint8_t *bytes, uint32_t length)
 {
-    if (g->phase != GeniIdle || !length || length > 8) return -1;
+    if (g->phase != GeniIdle || !bytes || !length || length > 8) { return -1; }
     g->reading = 0; g->error = GeniOk;
     write_command(g, bytes, length, 0);
     return 0;
@@ -71,7 +73,7 @@ int geni_i2c_start_write_bytes(GeniI2c *g, const uint8_t *bytes, uint32_t length
 
 int geni_i2c_start_read_bytes(GeniI2c *g, const uint8_t *bytes, uint32_t length, uint32_t read_length)
 {
-    if (g->phase != GeniIdle || !length || length > 4 || !read_length || read_length > 4) return -1;
+    if (g->phase != GeniIdle || !bytes || !length || length > 4 || !read_length || read_length > 4) { return -1; }
     g->reading = 1; g->rx_length = (uint8_t)read_length; g->error = GeniOk;
     write_command(g, bytes, length, 1);
     return 0;
@@ -105,7 +107,12 @@ static int finish(GeniI2c *g, int error, uint32_t status)
 {
     g->phase = GeniIdle;
     wr(g, GENI_TX_WATERMARK, 0);
-    if (!error) {g->done++; return GeniDone;}
+    if (!error) { g->done++; return GeniDone; }
+    uint32_t rxw = rd(g, GENI_RX_FIFO_STATUS) & 0x1ffffffu;
+    if (rxw > 16u) { rxw = 16u; }
+    for (uint32_t i = 0; i < rxw; ++i) { (void)rd(g, GENI_RX_FIFO); }
+    const uint32_t stale = rd(g, GENI_M_IRQ_STATUS) & GENI_M_IRQ_WANTED;
+    if (stale) { wr(g, GENI_M_IRQ_CLEAR, stale); }
     g->error = (uint8_t)error;
     g->error_status = status;
     g->failed++;
@@ -114,16 +121,16 @@ static int finish(GeniI2c *g, int error, uint32_t status)
 
 int geni_i2c_event(GeniI2c *g, uint32_t status)
 {
-    if (!status) return GeniPending;
+    if (!status) { return GeniPending; }
     switch (g->phase) {
     case GeniIdle:
         g->stray++;
         return GeniPending;
     case GeniCancelling:
-        if (status & GENI_M_CMD_CANCEL) return finish(g, GeniErrTimeout, g->error_status);
+        if (status & (GENI_M_CMD_CANCEL | GENI_M_CMD_DONE)) { return finish(g, GeniErrTimeout, g->error_status); }
         return GeniPending;
     case GeniAborting:
-        if (status & GENI_M_CMD_ABORT) return finish(g, GeniErrTimeout, g->error_status);
+        if (status & (GENI_M_CMD_ABORT | GENI_M_CMD_DONE)) { return finish(g, GeniErrTimeout, g->error_status); }
         return GeniPending;
     default:
         break;

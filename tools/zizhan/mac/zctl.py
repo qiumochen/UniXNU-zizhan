@@ -1457,6 +1457,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_key = sub.add_parser("key", help="Press power, home, vol_up, or vol_down")
     sp_key.add_argument("name", choices=("power", "home", "vol_up", "vol_down"))
     sp_key.add_argument("--ms", type=int, default=80)
+    sp_key.add_argument(
+        "--repeat-after-ms",
+        type=int,
+        default=0,
+        help="Optional device-local follow-up key press delay in ms (0 or 500..15000) for deep-sleep wake",
+    )
 
     sp_fold = sub.add_parser("fold", help="Override Hall lid state (closed, open, or auto)")
     sp_fold.add_argument("state", choices=("closed", "open", "auto"))
@@ -1588,9 +1594,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"swipe ({tx0},{ty0})->({tx1},{ty1}) panel={args.panel} -> ok")
         return 0
     if args.cmd == "key":
+        if args.repeat_after_ms != 0 and not (500 <= args.repeat_after_ms <= 15000):
+            raise SystemExit(f"ERROR: --repeat-after-ms must be 0 or 500..15000 (got {args.repeat_after_ms})")
         cli.maybe_keepalive(not args.no_keepalive)
-        cli.json_req("POST", "/api/input", {"op": "key", "name": args.name, "ms": args.ms})
-        print(f"key {args.name} -> ok")
+        params: dict[str, Any] = {"op": "key", "name": args.name, "ms": args.ms}
+        if args.repeat_after_ms > 0:
+            params["repeat_after_ms"] = args.repeat_after_ms
+        cli.json_req("POST", "/api/input", params)
+        suffix = f" repeat_after_ms={args.repeat_after_ms}" if args.repeat_after_ms > 0 else ""
+        print(f"key {args.name}{suffix} -> ok")
         return 0
     if args.cmd == "fold":
         cli.maybe_keepalive(not args.no_keepalive)

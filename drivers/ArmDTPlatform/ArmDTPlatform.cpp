@@ -58,6 +58,7 @@ extern "C" {
 int pong_backlight_level(uint32_t *) { return -1; }
 int pong_backlight_set(uint32_t, uint32_t) { return -1; }
 int pong_backlight_set_noclamp(uint32_t, uint32_t) { return -1; }
+void pong_backlight_set_muted(int) {}
 int zizhan_slpi_proximity_near(void) { return 0; }
 int32_t zizhan_slpi_ambient_lux_milli(void) { return -1; }
 void zizhan_slpi_set_prox_sim(int) {}

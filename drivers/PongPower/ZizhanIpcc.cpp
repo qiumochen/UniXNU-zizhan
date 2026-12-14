@@ -83,9 +83,8 @@ int attach(uint32_t id, zizhan_ipcc::Callback callback, void *context) {
     const auto first = zizhan_ipcc::subscribe(router, id, callback, context);
     if (first != zizhan_ipcc::Result::Ok && first != zizhan_ipcc::Result::Duplicate) {
         register_map->release(); register_map = nullptr; registers = nullptr;
-        owner_error = kIOReturnExclusiveAccess;
-        __atomic_store_n(&owner_state, 3, __ATOMIC_RELEASE);
-        return owner_error;
+        __atomic_store_n(&owner_state, 0u, __ATOMIC_RELEASE);
+        return first == zizhan_ipcc::Result::Conflict ? kIOReturnExclusiveAccess : kIOReturnNoResources;
     }
     if (first == zizhan_ipcc::Result::Ok)
         __atomic_fetch_add(&zizhan_ipcc_stats[6], 1, __ATOMIC_RELAXED);

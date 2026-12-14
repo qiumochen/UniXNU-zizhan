@@ -1097,6 +1097,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-temp-c", type=float, default=82.0)
     ap.add_argument("--min-batt-pct", type=int, default=25)
     ap.add_argument("--dry-run", action="store_true", help="Validate safety guards & emit plan without touching device")
+    ap.add_argument(
+        "--require-silent-bootargs",
+        action="store_true",
+        help="Require unixnu.toml / .chosen-bootargs.txt metadata with positive silent+debugd boot-args",
+    )
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -1126,8 +1131,10 @@ def main(argv: list[str] | None = None) -> int:
         if not safe:
             print(f"ERROR: {reason}", file=sys.stderr)
             return 2
-        if args.mode in ("soak30", "soak60", "waves"):
-            soak_ok, soak_reason = check_soak_image_bootargs(img)
+        if args.mode in ("daily", "soak30", "soak60", "waves") or args.require_silent_bootargs:
+            soak_ok, soak_reason = check_soak_image_bootargs(
+                img, require_metadata=bool(args.require_silent_bootargs)
+            )
             if not soak_ok:
                 print(f"ERROR: {soak_reason}", file=sys.stderr)
                 return 2

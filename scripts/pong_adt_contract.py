@@ -5,9 +5,16 @@ loader cannot manufacture Apple hardware identity or prior-stage authorization.
 """
 import hashlib
 import json
+from pathlib import Path
 import struct
+import sys
 import uuid
 import xml.etree.ElementTree as ET
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from zizhan_boot_guards import validate_chosen_boot_args_bytes
 
 
 def parse_adt(blob):
@@ -24,15 +31,28 @@ def parse_adt(blob):
         for _ in range(count):
             if at + 36 > len(blob):
                 raise ValueError('Truncated ADT property')
-            key, size = struct.unpack_from('<32sI', blob, at)
-            key = key.rstrip(b'\0').decode('ascii')
+            raw_key, size = struct.unpack_from('<32sI', blob, at)
+            if b'\0' not in raw_key:
+                raise ValueError('Unterminated ADT property name')
+            head, tail = raw_key.split(b'\0', 1)
+            if not head or any(tail):
+                raise ValueError('Malformed ADT property name padding or embedded NUL')
+            try:
+                key = head.decode('ascii')
+            except UnicodeDecodeError as exc:
+                raise ValueError('Non-ASCII ADT property name') from exc
+            if any(ord(ch) < 0x20 or ord(ch) > 0x7e for ch in key):
+                raise ValueError('Non-printable ADT property name')
             at += 36
-            if not key or key in props or size > len(blob) - at:
-                raise ValueError('Invalid/duplicate ADT property')
+            padded = (size + 3) & ~3
+            if key in props or padded > len(blob) - at:
+                raise ValueError('Invalid/duplicate/truncated ADT property')
+            if any(blob[at + size:at + padded]):
+                raise ValueError('Non-zero ADT property alignment padding')
             props[key] = blob[at:at + size]
-            at += (size + 3) & ~3
+            at += padded
         name = props.get('name', b'')
-        if not name.endswith(b'\0') or b'/' in name or b'\0' in name[:-1]:
+        if len(name) < 2 or not name.endswith(b'\0') or b'/' in name or b'\0' in name[:-1]:
             raise ValueError('Invalid ADT name')
         path = parent + '/' + name[:-1].decode('ascii') if depth else '/'
         if path in nodes:
@@ -130,8 +150,8 @@ def audit_zizhan_tier1(chosen):
         if size <= 0 or ((base | size) & 0x3fff) != 0:
             raise ValueError('zizhan-memory-tier1: unaligned or empty RAM bank')
         if version == 1:
-            if base < 0x100000000 or end > 0x1000000000:
-                raise ValueError('zizhan-memory-tier1: RAM bank outside [4 GiB, 64 GiB)')
+            if base < 0x800000000 or end > 0x1000000000:
+                raise ValueError('zizhan-memory-tier1: RAM bank outside [32 GiB, 64 GiB)')
             high_banks += 1
         else:
             in_low = 0x80000000 <= base and end <= 0x100000000
@@ -162,11 +182,15 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
     touch = nodes.get('/arm-io/pong-touch')
     if touch and any(key.startswith('hall-') for key in touch):
         audit_zizhan_hall(touch)
-    chosen = nodes['/chosen']
+    chosen = nodes.get('/chosen')
+    if chosen is None:
+        raise ValueError('Missing /chosen node')
     if 'zizhan-ipcc-v1' in chosen:
         audit_zizhan_ipcc(chosen['zizhan-ipcc-v1'])
     tier1_audit = audit_zizhan_tier1(chosen) if 'zizhan-memory-tier1' in chosen else None
-    manifest = nodes['/chosen/manifest-properties']
+    manifest = nodes.get('/chosen/manifest-properties')
+    if manifest is None:
+        raise ValueError('Missing /chosen/manifest-properties node')
 
     def width(props, key, size, required=True):
         if key not in props:
@@ -181,6 +205,9 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
     width(chosen, 'ephemeral-storage', 4, False)
     width(chosen, 'amfi-only-platform-code', 4, False)
     width(chosen, 'system-volume-auth-blob', 208, False)
+    if 'system-volume-auth-blob' in chosen:
+        if struct.unpack_from('<4I', chosen['system-volume-auth-blob']) != (2, 0, 1, 32):
+            raise ValueError('system-volume-auth-blob: unexpected 22H374 header')
     amfi_only_platform_code = False
     if 'amfi-only-platform-code' in chosen:
         if struct.unpack('<I', chosen['amfi-only-platform-code'])[0] != 1:
@@ -194,7 +221,9 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
     ephemeral = struct.unpack('<I', chosen['ephemeral-storage'])[0] if 'ephemeral-storage' in chosen else 0
     if ephemeral not in (0, 1):
         raise ValueError('ephemeral-storage: expected explicit uint32 boolean')
-    memory_map = nodes['/chosen/memory-map']
+    memory_map = nodes.get('/chosen/memory-map')
+    if memory_map is None:
+        raise ValueError('Missing /chosen/memory-map node')
     packed_ramdisk = 'PackedRAMDisk' in memory_map
     if packed_ramdisk != bool(ephemeral) or (packed_ramdisk and len(memory_map['PackedRAMDisk']) != 16):
         raise ValueError('PackedRAMDisk range and ephemeral-storage marker must appear together')
@@ -219,6 +248,14 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
     width(chosen, 'boot-manifest-hash', 48, require_manifest)
     if chosen.get('boot-manifest-hash') == bytes(48):
         raise ValueError('Boot manifest digest must not be a zero placeholder')
+    dev_args = {'pong_allow_unauthenticated_root=1', 'cs_enforcement_disable=1',
+                'cs_library_val_enable=0', 'amfi_get_out_of_my_way=1'}
+    chosen_extra_tokens = []
+    if 'zizhan-boot-args' in chosen:
+        validate_chosen_boot_args_bytes(chosen['zizhan-boot-args'])
+        chosen_extra_tokens = chosen['zizhan-boot-args'].rstrip(b'\0').decode('ascii').split()
+        if dev_args.intersection(chosen_extra_tokens) and not debug:
+            raise ValueError('Development security options in /chosen/zizhan-boot-args require /chosen/debug-enabled=1')
     if boot_manifest is not None:
         if chosen.get('boot-manifest-hash') != hashlib.sha384(boot_manifest).digest():
             raise ValueError('DT boot manifest hash does not match the staged manifest')
@@ -241,9 +278,7 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
                           if tier1_audit is not None else 'baseline')
         if expected_profile != actual_profile:
             raise ValueError('DT memory profile disagrees with boot manifest')
-        dev_args = {'pong_allow_unauthenticated_root=1', 'cs_enforcement_disable=1',
-                    'cs_library_val_enable=0'}
-        if dev_args.intersection(description.get('boot_args', '').split()) and not debug:
+        if dev_args.intersection(description.get('boot_args', '').split() + chosen_extra_tokens) and not debug:
             raise ValueError('Development security options require /chosen/debug-enabled=1')
     if 'love' in manifest:
         value = manifest['love']
@@ -256,6 +291,14 @@ def audit_adt(blob, *, require_manifest=True, boot_manifest=None):
         uuid.UUID(value[:-1].decode('ascii'))
     for key in ('dram-base', 'dram-size', 'darwinboot-memory-size'):
         width(chosen, key, 8, key != 'darwinboot-memory-size')
+    dram_base = struct.unpack('<Q', chosen['dram-base'])[0]
+    dram_size = struct.unpack('<Q', chosen['dram-size'])[0]
+    if dram_size == 0 or dram_base + dram_size >= (1 << 64):
+        raise ValueError('dram-base/dram-size must be positive and non-overflowing')
+    if 'darwinboot-memory-size' in chosen:
+        win_size = struct.unpack('<Q', chosen['darwinboot-memory-size'])[0]
+        if not 0x10000000 <= win_size <= 0x200000000 or (win_size % 0x200000) != 0:
+            raise ValueError('darwinboot-memory-size must be 256 MiB..8 GiB and 2 MiB aligned')
     width(chosen, 'random-seed', 64)
     if 'root-matching' in chosen:
         value = chosen['root-matching']

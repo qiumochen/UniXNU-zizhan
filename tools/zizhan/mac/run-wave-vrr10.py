@@ -177,7 +177,7 @@ def wait_debugd_ready(cli: VrrClient, initial_wait_s: float = 30.0, rediscover=N
 def ensure_unlocked(cli: VrrClient, settle_s: float = 1.5) -> dict:
     """Wake display if off and always dismiss SpringBoard lock screen via unlock + swipe."""
     st = cli.get_status()
-    if st.get("display_power") == 0:
+    if st.get("inner_display_pwr", st.get("display_power", 1)) == 0:
         cli.open_target("wake")
         if settle_s > 0:
             time.sleep(min(1.5, settle_s))

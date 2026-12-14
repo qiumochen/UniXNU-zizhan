@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -177,6 +178,25 @@ class OuterO2Client:
         return b"".join(chunks).decode("utf-8", errors="replace")
 
 
+def _write_json_atomic(path: Path, obj: dict) -> None:
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def run_wave_outer_o2(
     cli: OuterO2Client,
     out_dir: Path,
@@ -188,81 +208,104 @@ def run_wave_outer_o2(
     out_dir.mkdir(parents=True, exist_ok=True)
     shots_dir = out_dir / "shots"
     shots_dir.mkdir(parents=True, exist_ok=True)
-    report: dict = {"mode": "O-2", "out_dir": str(out_dir)}
+    report: dict = {"mode": "O-2", "out_dir": str(out_dir), "ok": False}
 
-    st0 = cli.status()
-    sb_before = int(st0.get("hot_ui_sb_execs", st0.get("sb_execs", 0)))
-    report["status_initial"] = st0
+    sb_before = 0
+    st_folded: dict = {}
+    st_unfolded_1: dict = {}
+    st_unfolded_2: dict = {}
+    shot_unfolded: dict = {}
+    zc_before_unfold = 0
 
-    cli.open_action("unlock")
-    if settle_s > 0:
-        time.sleep(settle_s)
-    report["shot_initial"] = cli.screenshot(shots_dir / "01-o2-initial-inner.png", panel="inner")
-
-    # Exercise dispext0 hotplug disconnect -> reconnect without killing backboardd
-    report["hotplug_off"] = cli.sysctl_set("kern.zizhan_outer_mode", "1")
-    if settle_s > 0:
-        time.sleep(settle_s)
-    report["hotplug_on"] = cli.sysctl_set("kern.zizhan_outer_mode", "2")
-    if settle_s > 0:
-        time.sleep(settle_s)
-
-    # Real-user fold -> unlock -> 5 s idle hold (O3-FAIL-03 guard)
-    report["fold_closed"] = cli.fold("closed")
-    if settle_s > 0:
-        time.sleep(settle_s)
-    cli.open_action("unlock")
-    if fold_hold_s > 0:
-        time.sleep(fold_hold_s)
-    st_folded = cli.status()
-    report["status_folded_after_hold"] = st_folded
-    report["shot_folded_outer"] = cli.screenshot(shots_dir / "02-o2-folded-outer.png", panel="outer")
-
-    # Real-user unfold -> verify inner display alive & :8089 responsive (O3-FAIL-04 guard)
-    zc_before_unfold = int(st_folded.get("zc_flipped_tag", st_folded.get("zc_tag", 0)))
-    report["fold_open"] = cli.fold("open")
-    if settle_s > 0:
-        time.sleep(settle_s)
-    st_unfolded_1 = cli.status()
-    if settle_s > 0:
-        time.sleep(min(settle_s, 1.5))
-    st_unfolded_2 = cli.status()
-    report["status_unfolded"] = st_unfolded_2
-    shot_unfolded = cli.screenshot(shots_dir / "03-o2-unfolded-inner.png", panel="inner")
-    report["shot_unfolded_inner"] = shot_unfolded
-
-    # Restore hardware hall auto before finishing
     try:
-        cli.fold("auto")
-    except Exception:
-        pass
+        st0 = cli.status()
+        sb_before = int(st0.get("hot_ui_sb_execs", st0.get("sb_execs", 0)))
+        report["status_initial"] = st0
 
-    klog = ""
-    try:
-        klog = cli.fetch_klog()
-        (out_dir / "klog-o2.txt").write_text(klog, encoding="utf-8", errors="replace")
+        cli.open_action("unlock")
+        if settle_s > 0:
+            time.sleep(settle_s)
+        report["shot_initial"] = cli.screenshot(shots_dir / "01-o2-initial-inner.png", panel="inner")
+
+        # Exercise dispext0 hotplug disconnect -> reconnect without killing backboardd
+        report["hotplug_off"] = cli.sysctl_set("kern.zizhan_outer_mode", "1")
+        if settle_s > 0:
+            time.sleep(settle_s)
+        report["hotplug_on"] = cli.sysctl_set("kern.zizhan_outer_mode", "2")
+        if settle_s > 0:
+            time.sleep(settle_s)
+
+        # Real-user fold -> unlock -> 5 s idle hold (O3-FAIL-03 guard)
+        report["fold_closed"] = cli.fold("closed")
+        if settle_s > 0:
+            time.sleep(settle_s)
+        cli.open_action("unlock")
+        if fold_hold_s > 0:
+            time.sleep(fold_hold_s)
+        st_folded = cli.status()
+        report["status_folded_after_hold"] = st_folded
+        report["shot_folded_outer"] = cli.screenshot(shots_dir / "02-o2-folded-outer.png", panel="outer")
+
+        # Real-user unfold -> verify inner display alive & :8089 responsive (O3-FAIL-04 guard)
+        zc_before_unfold = int(st_folded.get("zc_flipped_tag", st_folded.get("zc_tag", 0)))
+        report["fold_open"] = cli.fold("open")
+        if settle_s > 0:
+            time.sleep(settle_s)
+        st_unfolded_1 = cli.status()
+        if settle_s > 0:
+            time.sleep(min(settle_s, 1.5))
+        st_unfolded_2 = cli.status()
+        report["status_unfolded"] = st_unfolded_2
+        shot_unfolded = cli.screenshot(shots_dir / "03-o2-unfolded-inner.png", panel="inner")
+        report["shot_unfolded_inner"] = shot_unfolded
     except Exception as exc:
-        report["klog_fetch_error"] = str(exc)
+        report["error"] = str(exc)
+    finally:
+        # Restore hardware hall auto before finishing
+        try:
+            cli.fold("auto")
+        except Exception:
+            pass
 
-    stats = analyze_o2_klog(klog)
-    report["o2_klog"] = stats
-    zc_after = int(st_unfolded_2.get("zc_flipped_tag", st_unfolded_2.get("zc_tag", 0)))
-    sb_after = int(st_unfolded_2.get("hot_ui_sb_execs", st_unfolded_2.get("sb_execs", 0)))
-    verdict = evaluate_o2_verdict(
-        stats,
-        sb_execs_before=sb_before,
-        sb_execs_after=sb_after,
-        folded_hold_inner_pwr_ok=(int(st_folded.get("inner_display_pwr", 0)) == 1),
-        unfolded_inner_pwr_ok=(int(st_unfolded_2.get("inner_display_pwr", 0)) == 1),
-        unfolded_zc_advanced=(zc_after >= zc_before_unfold and zc_after > 0),
-        unfolded_shot_valid=bool(shot_unfolded.get("valid_png")),
-    )
-    if "klog_fetch_error" in report:
-        verdict["ok"] = False
-    report["verdict"] = verdict
-    report["ok"] = verdict["ok"]
-    (out_dir / "o2-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        klog = ""
+        try:
+            klog = cli.fetch_klog()
+            (out_dir / "klog-o2.txt").write_text(klog, encoding="utf-8", errors="replace")
+        except Exception as exc:
+            report["klog_fetch_error"] = str(exc)
+
+        stats = analyze_o2_klog(klog)
+        report["o2_klog"] = stats
+        zc_unfold_1 = int(st_unfolded_1.get("zc_flipped_tag", st_unfolded_1.get("zc_tag", 0)))
+        zc_after = int(st_unfolded_2.get("zc_flipped_tag", st_unfolded_2.get("zc_tag", 0)))
+        sb_after = int(st_unfolded_2.get("hot_ui_sb_execs", st_unfolded_2.get("sb_execs", sb_before)))
+        verdict = evaluate_o2_verdict(
+            stats,
+            sb_execs_before=sb_before,
+            sb_execs_after=sb_after,
+            folded_hold_inner_pwr_ok=(int(st_folded.get("inner_display_pwr", 0)) == 1),
+            unfolded_inner_pwr_ok=(int(st_unfolded_2.get("inner_display_pwr", 0)) == 1),
+            unfolded_zc_advanced=((zc_after > zc_before_unfold or zc_after > zc_unfold_1) and zc_after > 0),
+            unfolded_shot_valid=bool(shot_unfolded.get("valid_png")),
+        )
+        if "klog_fetch_error" in report or "error" in report:
+            verdict["ok"] = False
+        report["verdict"] = verdict
+        report["ok"] = verdict["ok"]
+        _write_json_atomic(out_dir / "o2-report.json", report)
     return report
+
+
+def _load_default_token() -> str:
+    env_tok = os.environ.get("ZIZHAN_DBG_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    src = Path(os.environ.get("ZIZHAN_SRC", "")).expanduser() if os.environ.get("ZIZHAN_SRC") else None
+    if src:
+        tf = src / "work/.zizhan-dbg-token"
+        if tf.is_file():
+            return tf.read_text(encoding="utf-8").strip()
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -280,7 +323,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.host:
         raise SystemExit("--host is required unless --dry-run is set")
-    cli = OuterO2Client(args.host, args.port, args.token)
+    token = args.token or _load_default_token()
+    cli = OuterO2Client(args.host, args.port, token)
     rep = run_wave_outer_o2(cli, Path(args.out), fold_hold_s=args.fold_hold_s, settle_s=args.settle_s)
     print(json.dumps(rep["verdict"], indent=2, ensure_ascii=False))
     return 0 if rep["ok"] else 1

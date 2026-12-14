@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Mac: derive a new OS trial from the installed one by editing files in its system image, install it, verify it.
 
-usage: os-trial-edit.py NEW [SNIPPET] [--ui | --ui-prebuilt PATH] [--audio-hal PATH] [--bt-dylib PATH] [--init] [--from TRIAL] [--full] [--activate] [--dry-run]
+usage: os-trial-edit.py NEW [SNIPPET] [--ui | --ui-prebuilt PATH] [--audio-hal PATH] [--bt-dylib PATH] [--init | --init-prebuilt PATH] [--wifi-service PATH] [--sleepserver PATH] [--from TRIAL] [--full] [--activate] [--dry-run]
        os-trial-edit.py --reinstall TRIAL [--full] [--activate]
 
 A trial is work/userland-22H374/<name>/ (ufs-layout.json, resume-install.json, libpong-ui.dylib, wifi-service18), the unit the
@@ -19,6 +19,9 @@ APP01_EXPECTED_UI_SHA256.
 --ui-prebuilt PATH stages a prebuilt arm64 4K-signed /pong/libpong-ui18.dylib (mutually exclusive with --ui).
 --audio-hal PATH stages a prebuilt arm64 4K-signed ZizhanAudio.driver bundle at /pong/audio-hal18/ZizhanAudio.driver.
 --bt-dylib PATH stages a prebuilt arm64 4K-signed /pong/bt.dylib.
+--init-prebuilt PATH stages a prebuilt arm64 4K-signed static /sbin/launchd and /pong/init (mutually exclusive with --init).
+--wifi-service PATH stages a prebuilt arm64 4K-signed /pong/wifi-service18 (and updates APP01_EXPECTED_HELPER_SHA256 on --activate).
+--sleepserver PATH optionally stages a prebuilt arm64 4K-signed /pong/sleepserver (22H374 active OS uses stock SleepDaemon.framework/sleepd unless explicitly switched).
 --dry-run validates arguments, sealed anchors, and all staged userland binaries offline without touching adb or any image.
 --init rebuilds the boot helper (/sbin/launchd and /pong/init = userland/init.c) with prepared/compile-command.json, the active
 Xcode/SDK and build-ipados18.py's current PONG_UI_EXTRA_PROCESSES, and replaces both copies in the image (owner and mode kept).
@@ -83,6 +86,7 @@ def run(cmd, **kw):
 
 MACHO64_MAGIC = 0xFEEDFACF
 CPU_TYPE_ARM64 = 0x0100000C
+MH_EXECUTE = 2
 MH_DYLIB = 6
 MH_BUNDLE = 8
 LC_LOAD_DYLIB = 0xC
@@ -190,7 +194,7 @@ def find_disallowed_deps(deps, *, self_install_name=None):
     return bad
 
 
-def _validate_macho_binary(path, *, expected_filetype, expected_install_name=None):
+def _validate_macho_binary(path, *, expected_filetype, expected_install_name=None, allow_static=False):
     p = Path(path)
     errors = []
     info = {
@@ -235,6 +239,8 @@ def _validate_macho_binary(path, *, expected_filetype, expected_install_name=Non
     bad_deps = find_disallowed_deps(all_deps, self_install_name=expected_install_name)
     if bad_deps:
         errors.append("disallowed_deps:" + ",".join(bad_deps))
+    if not allow_static and expected_filetype == MH_EXECUTE and len(all_deps) == 0:
+        errors.append("unexpected_static_executable_zero_deps")
 
     if shutil.which("codesign"):
         cs = subprocess.run(["codesign", "-vv", str(p)], capture_output=True, text=True, timeout=15, check=False)
@@ -259,6 +265,37 @@ def validate_bt_dylib(path):
         path,
         expected_filetype=MH_DYLIB,
         expected_install_name="/pong/bt.dylib",
+    )
+
+
+def validate_init_binary(path):
+    info = _validate_macho_binary(
+        path,
+        expected_filetype=MH_EXECUTE,
+        expected_install_name=None,
+        allow_static=True,
+    )
+    if info["ok"] and info.get("deps"):
+        info["errors"].append("init_must_be_static_freestanding")
+        info["ok"] = False
+    return info
+
+
+def validate_wifi_service_binary(path):
+    return _validate_macho_binary(
+        path,
+        expected_filetype=MH_EXECUTE,
+        expected_install_name=None,
+        allow_static=False,
+    )
+
+
+def validate_sleepserver_binary(path):
+    return _validate_macho_binary(
+        path,
+        expected_filetype=MH_EXECUTE,
+        expected_install_name=None,
+        allow_static=False,
     )
 
 
@@ -396,6 +433,9 @@ def build_init(out):
     if not ent.is_file():
         sys.exit(f"missing {ent}")
     run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--entitlements", str(ent), str(out)])
+    chk = validate_init_binary(out)
+    if not chk["ok"]:
+        sys.exit(f"rebuilt init failed validation: {chk['errors']}")
 
 
 ACTIVE_DEVICE_WRITERS = (
@@ -429,7 +469,7 @@ def guard():
         sys.exit(str(exc))
 
 
-def edit_image(image, snippet, ui=None, init=None, audio_hal=None, bt_dylib=None):
+def edit_image(image, snippet, ui=None, init=None, audio_hal=None, bt_dylib=None, wifi_service=None, sleepserver=None):
     mount = Path(subprocess.check_output(["mktemp", "-d", str(image.parent / "os-mount.XXXXXX")], text=True).strip())
     dev = None
     try:
@@ -469,12 +509,29 @@ def edit_image(image, snippet, ui=None, init=None, audio_hal=None, bt_dylib=None
             run(["sudo", "-n", "cp", str(bt_dylib), str(target)])
             run(["sudo", "-n", "chown", "0:0", str(target)])
             run(["sudo", "-n", "chmod", "755", str(target)])
+        if wifi_service:
+            target = mount / "pong/wifi-service18"
+            if not target.is_file():
+                sys.exit("image has no /pong/wifi-service18")
+            run(["sudo", "-n", "cp", str(wifi_service), str(target)])
+            run(["sudo", "-n", "chown", "0:0", str(target)])
+            run(["sudo", "-n", "chmod", "755", str(target)])
+        if sleepserver:
+            pong_dir = mount / "pong"
+            if not pong_dir.is_dir():
+                sys.exit("image has no /pong")
+            target = pong_dir / "sleepserver"
+            run(["sudo", "-n", "cp", str(sleepserver), str(target)])
+            run(["sudo", "-n", "chown", "0:0", str(target)])
+            run(["sudo", "-n", "chmod", "755", str(target)])
         if init:
             for rel in ("sbin/launchd", "pong/init"):
                 target = mount / rel
                 if not target.is_file():
                     sys.exit(f"image has no /{rel}")
                 run(["sudo", "-n", "cp", str(init), str(target)])   # cp onto the existing file keeps its owner and mode
+                run(["sudo", "-n", "chown", "0:0", str(target)])
+                run(["sudo", "-n", "chmod", "755", str(target)])
         if snippet:
             run(["sudo", "-n", "env", f"M={mount}", *[f"{k}={v}" for k, v in os.environ.items() if k.startswith("BT_") or k.startswith("SNIPPET_")],
                  "bash", str(snippet)])
@@ -537,10 +594,12 @@ def install_and_verify(trial, plan, ui_sha, helper_sha):
 def activate(name):
     text, env = template_env()
     ui = sha_file(TRIALS / name / "libpong-ui.dylib")
+    helper = sha_file(TRIALS / name / "wifi-service18")
     text = re.sub(r"^export NIGHT_OS_TRIAL=\S+", f"export NIGHT_OS_TRIAL={name}", text, flags=re.M)
     text = re.sub(r"^export APP01_EXPECTED_UI_SHA256=\S+", f"export APP01_EXPECTED_UI_SHA256={ui}", text, flags=re.M)
+    text = re.sub(r"^export APP01_EXPECTED_HELPER_SHA256=\S+", f"export APP01_EXPECTED_HELPER_SHA256={helper}", text, flags=re.M)
     RUN_TEMPLATE.write_text(text)
-    log(f"run-daily-10.sh: NIGHT_OS_TRIAL={name} (was {env.get('NIGHT_OS_TRIAL')}), UI {ui[:12]}")
+    log(f"run-daily-10.sh: NIGHT_OS_TRIAL={name} (was {env.get('NIGHT_OS_TRIAL')}), UI {ui[:12]}, helper {helper[:12]}")
 
 
 SEALED_ANCHOR_RELS = (
@@ -563,8 +622,11 @@ def check_sealed_anchors(src_root):
     }
 
 
-def summarize_os_trial_delta(old_os, new_os, old_ui, new_ui, new_init="", audio_hal_sha="", bt_dylib_sha=""):
-    """DU-721: Format a concise SHA-256 delta summary for OS, libpong-ui18.dylib, init, audio HAL, and bt.dylib."""
+def summarize_os_trial_delta(
+    old_os, new_os, old_ui, new_ui, new_init="", audio_hal_sha="", bt_dylib_sha="",
+    wifi_service_sha="", sleepserver_sha="",
+):
+    """DU-721/Phase 62: Format a concise SHA-256 delta summary for OS, UI, init, audio HAL, bt.dylib, wifi-service18, sleepserver."""
     parts = [
         f"OS {str(old_os)[:12]}->{str(new_os)[:12]}",
         f"UI {str(old_ui)[:12]}->{str(new_ui)[:12]}" + (" (unchanged)" if old_ui == new_ui else ""),
@@ -575,10 +637,16 @@ def summarize_os_trial_delta(old_os, new_os, old_ui, new_ui, new_init="", audio_
         parts.append(f"audio_hal {str(audio_hal_sha)[:12]}")
     if bt_dylib_sha:
         parts.append(f"bt_dylib {str(bt_dylib_sha)[:12]}")
+    if wifi_service_sha:
+        parts.append(f"wifi_service {str(wifi_service_sha)[:12]}")
+    if sleepserver_sha:
+        parts.append(f"sleepserver {str(sleepserver_sha)[:12]}")
     return ", ".join(parts)
 
 
-def validate_staged_userland_inputs(*, ui_prebuilt=None, audio_hal=None, bt_dylib=None):
+def validate_staged_userland_inputs(
+    *, ui_prebuilt=None, audio_hal=None, bt_dylib=None, init_prebuilt=None, wifi_service=None, sleepserver=None,
+):
     """Validate any prebuilt userland artifacts offline before touching any image or device."""
     checks = {}
     errors = []
@@ -597,6 +665,21 @@ def validate_staged_userland_inputs(*, ui_prebuilt=None, audio_hal=None, bt_dyli
         checks["bt_dylib"] = chk
         if not chk["ok"]:
             errors.extend(f"bt_dylib:{e}" for e in chk["errors"])
+    if init_prebuilt is not None:
+        chk = validate_init_binary(init_prebuilt)
+        checks["init_prebuilt"] = chk
+        if not chk["ok"]:
+            errors.extend(f"init_prebuilt:{e}" for e in chk["errors"])
+    if wifi_service is not None:
+        chk = validate_wifi_service_binary(wifi_service)
+        checks["wifi_service"] = chk
+        if not chk["ok"]:
+            errors.extend(f"wifi_service:{e}" for e in chk["errors"])
+    if sleepserver is not None:
+        chk = validate_sleepserver_binary(sleepserver)
+        checks["sleepserver"] = chk
+        if not chk["ok"]:
+            errors.extend(f"sleepserver:{e}" for e in chk["errors"])
     return {"ok": len(errors) == 0, "errors": errors, "checks": checks}
 
 
@@ -640,6 +723,12 @@ def main():
     ap.add_argument("--bt-dylib", type=Path, default=None,
                     help="Stage prebuilt 4K-signed arm64 bt.dylib into /pong/bt.dylib")
     ap.add_argument("--init", action="store_true")
+    ap.add_argument("--init-prebuilt", type=Path, default=None,
+                    help="Stage prebuilt 4K-signed static arm64 init into /sbin/launchd and /pong/init")
+    ap.add_argument("--wifi-service", type=Path, default=None,
+                    help="Stage prebuilt 4K-signed arm64 wifi-service18 into /pong/wifi-service18")
+    ap.add_argument("--sleepserver", type=Path, default=None,
+                    help="Optionally stage prebuilt 4K-signed arm64 sleepserver into /pong/sleepserver")
     ap.add_argument("--activate", action="store_true")
     ap.add_argument("--dry-run", action="store_true",
                     help="Offline preflight only: validate trial name, anchors, and staged userland binaries without touching adb or disk images")
@@ -656,6 +745,8 @@ def main():
     a = ap.parse_args()
     if a.ui and a.ui_prebuilt:
         ap.error("--ui and --ui-prebuilt are mutually exclusive")
+    if a.init and a.init_prebuilt:
+        ap.error("--init and --init-prebuilt are mutually exclusive")
     try:
         if a.reinstall:
             validate_trial_name(a.reinstall, allow_reinstall=True)
@@ -665,14 +756,20 @@ def main():
         sys.exit(str(exc))
 
     if not a.reinstall:
-        has_payload = bool(a.snippet or a.ui or a.ui_prebuilt or a.init or a.audio_hal or a.bt_dylib)
+        has_payload = bool(
+            a.snippet or a.ui or a.ui_prebuilt or a.init or a.init_prebuilt
+            or a.audio_hal or a.bt_dylib or a.wifi_service or a.sleepserver
+        )
         if not a.new or not re.fullmatch(r"[A-Za-z0-9_-]+", a.new) or (a.snippet and not a.snippet.is_file()) or not has_payload:
-            ap.error("NEW (letters, digits, _ -) and an existing SNIPPET and/or --ui/--ui-prebuilt/--audio-hal/--bt-dylib/--init are required")
+            ap.error("NEW (letters, digits, _ -) and an existing SNIPPET and/or --ui/--ui-prebuilt/--audio-hal/--bt-dylib/--init/--init-prebuilt/--wifi-service/--sleepserver are required")
 
     staged = validate_staged_userland_inputs(
         ui_prebuilt=a.ui_prebuilt,
         audio_hal=a.audio_hal,
         bt_dylib=a.bt_dylib,
+        init_prebuilt=a.init_prebuilt,
+        wifi_service=a.wifi_service,
+        sleepserver=a.sleepserver,
     )
 
     if a.dry_run:
@@ -698,6 +795,12 @@ def main():
             injections.append({"component": "bt.dylib", "mode": "prebuilt", "src": str(a.bt_dylib), "dest": "/pong/bt.dylib"})
         if a.init:
             injections.append({"component": "init", "mode": "rebuild", "dest": "/sbin/launchd,/pong/init"})
+        elif a.init_prebuilt:
+            injections.append({"component": "init", "mode": "prebuilt", "src": str(a.init_prebuilt), "dest": "/sbin/launchd,/pong/init"})
+        if a.wifi_service:
+            injections.append({"component": "wifi-service18", "mode": "prebuilt", "src": str(a.wifi_service), "dest": "/pong/wifi-service18"})
+        if a.sleepserver:
+            injections.append({"component": "sleepserver", "mode": "prebuilt", "src": str(a.sleepserver), "dest": "/pong/sleepserver"})
         if a.snippet:
             injections.append({"component": "snippet", "mode": "script", "src": str(a.snippet)})
         report = {
@@ -756,10 +859,25 @@ def main():
     elif a.ui_prebuilt:
         shutil.copy2(a.ui_prebuilt, trial / "libpong-ui.dylib")
         ui_stage_path = trial / "libpong-ui.dylib"
+    init_stage_path = None
     init_sha = ""
     if a.init:
         build_init(trial / "init")
-        init_sha = sha_file(trial / "init")
+        init_stage_path = trial / "init"
+        init_sha = sha_file(init_stage_path)
+    elif a.init_prebuilt:
+        shutil.copy2(a.init_prebuilt, trial / "init")
+        init_stage_path = trial / "init"
+        init_sha = sha_file(init_stage_path)
+    old_helper_sha = sha_file(trial / "wifi-service18")
+    wifi_stage_path = None
+    wifi_service_sha = ""
+    if a.wifi_service:
+        shutil.copy2(a.wifi_service, trial / "wifi-service18")
+        wifi_stage_path = trial / "wifi-service18"
+        wifi_service_sha = sha_file(wifi_stage_path)
+    new_helper_sha = sha_file(trial / "wifi-service18")
+    sleepserver_sha = staged["checks"]["sleepserver"]["sha256"] if a.sleepserver else ""
     audio_hal_sha = staged["checks"]["audio_hal"]["sha256"] if a.audio_hal else ""
     bt_dylib_sha = staged["checks"]["bt_dylib"]["sha256"] if a.bt_dylib else ""
     image = trial / "pong-ipados18-system.cdr"
@@ -768,9 +886,11 @@ def main():
         image,
         a.snippet,
         ui=ui_stage_path,
-        init=trial / "init" if a.init else None,
+        init=init_stage_path,
         audio_hal=a.audio_hal,
         bt_dylib=a.bt_dylib,
+        wifi_service=wifi_stage_path,
+        sleepserver=a.sleepserver,
     )
     log("comparing chunks")
     before, after = chunk_hashes(old_image, window["size"]), chunk_hashes(image, window["size"])
@@ -778,7 +898,7 @@ def main():
     new_sha = sha_file(image)
     new_ui_sha = sha_file(trial / "libpong-ui.dylib")
     log(
-        f"OS delta: {summarize_os_trial_delta(old_sha, new_sha, old_ui_sha, new_ui_sha, init_sha, audio_hal_sha, bt_dylib_sha)}, "
+        f"OS delta: {summarize_os_trial_delta(old_sha, new_sha, old_ui_sha, new_ui_sha, init_sha, audio_hal_sha, bt_dylib_sha, wifi_service_sha, sleepserver_sha)}, "
         f"changed chunks {len(changed)} of {len(after)}"
     )
     window.update(image=str(image), sha256=new_sha)
@@ -790,13 +910,19 @@ def main():
     (trial / "resume-install.json").write_text(json.dumps(state, indent=1))
     plan = {"from_trial": src.name, "snippet": str(a.snippet), "old_os_sha256": old_sha,
             "new_os_sha256": new_sha, "old_ui_sha256": old_ui_sha, "ui_sha256": new_ui_sha,
+            "old_helper_sha256": old_helper_sha, "helper_sha256": new_helper_sha,
             "init_sha256": init_sha,
+            "wifi_service_sha256": wifi_service_sha,
+            "sleepserver_sha256": sleepserver_sha,
             "audio_hal_sha256": audio_hal_sha,
             "bt_dylib_sha256": bt_dylib_sha,
             "ui_prebuilt_source": str(a.ui_prebuilt) if a.ui_prebuilt else "",
             "audio_hal_source": str(a.audio_hal) if a.audio_hal else "",
             "bt_dylib_source": str(a.bt_dylib) if a.bt_dylib else "",
-            "helper_sha256": env["APP01_EXPECTED_HELPER_SHA256"], "changed_chunks": changed, "full_write": a.full,
+            "init_prebuilt_source": str(a.init_prebuilt) if a.init_prebuilt else "",
+            "wifi_service_source": str(a.wifi_service) if a.wifi_service else "",
+            "sleepserver_source": str(a.sleepserver) if a.sleepserver else "",
+            "changed_chunks": changed, "full_write": a.full,
             "installed": False, "Data_modified_offline": False}
     (trial / "prepared-only.json").write_text(json.dumps(plan, indent=2) + "\n")
     install_and_verify(trial, plan, plan["ui_sha256"], plan["helper_sha256"])

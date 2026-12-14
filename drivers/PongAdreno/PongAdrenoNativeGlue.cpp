@@ -98,16 +98,21 @@ bool coherenceProbe(PongCpBackend *device,char *row,size_t cap)
     constexpr size_t kBytes=4*4096;
     uint32_t k[8]={};unsigned attempts=0;
     uint8_t *buf=static_cast<uint8_t *>(IOMallocAligned(kBytes,4096));
-    NativeAdrenoMemory mem;uint64_t handle=0,iova=0;
-    IOReturn st=buf?mem.importTask(kernel_task,uint64_t(uintptr_t(buf)),kBytes,device->output_bits,kBytes):kIOReturnNoMemory;
+    NativeAdrenoMemory *mem=new NativeAdrenoMemory();
+    uint64_t handle=0,iova=0;
+    IOReturn st=(buf && mem)?mem->importTask(kernel_task,uint64_t(uintptr_t(buf)),kBytes,device->output_bits,kBytes):kIOReturnNoMemory;
     k[0]=1;
-    if(!st)st=device->vm->findAddress(0,kBytes,4096,&iova);
-    if(!st){k[0]=2;st=device->vm->map(&mem,0,iova,3,1,3,&handle);}
+    if(!st) {st=device->vm->findAddress(0,kBytes,4096,&iova);}
+    if(!st) {k[0]=2;st=device->vm->map(mem,0,iova,3,1,3,&handle);}
     uint64_t phys[4]={};
-    for(size_t j=0;!st && j<mem.spanCount();++j)
-        for(size_t at=0;at<mem.spans()[j].bytes;at+=4096)phys[(mem.spans()[j].offset+at)/4096]=mem.spans()[j].physical+at;
+    for(size_t j=0;!st && j<mem->spanCount();++j) {
+        for(size_t at=0;at<mem->spans()[j].bytes;at+=4096) {
+            phys[(mem->spans()[j].offset+at)/4096]=mem->spans()[j].physical+at;
+        }
+    }
     static uint32_t words[1024];
     bool pass=false;
+    bool gpu_dma_incomplete=false;
     if(!st && phys[0] && phys[1] && phys[2] && phys[3]) {
         k[0]=3;
         volatile uint32_t *S=reinterpret_cast<volatile uint32_t *>(buf),*D=S+1024,*R=S+2048,*T=S+3072;
@@ -118,37 +123,69 @@ bool coherenceProbe(PongCpBackend *device,char *row,size_t cap)
             attempts=attempt+1;
             for(unsigned i=0;i<1024;++i){S[i]=0x11110000u|i;D[i]=0;R[i]=0x33330000u|i;T[i]=0x44440000u|i;}
             st=NativeAdrenoMaintainOwnedPages(buf,kBytes,NativeAdrenoCleanInvalidate);
-            for(unsigned i=0;i<1024;++i)S[i]=0x22220000u|i;
+            for(unsigned i=0;i<1024;++i){S[i]=0x22220000u|i;}
             __asm__ volatile("dsb sy":::"memory");
             k[1]=0;
-            if(!st && dramPage(phys[0],words))for(unsigned i=0;i<1024;i+=16)k[1]+=words[i]==(0x11110000u|i);
+            if(!st && dramPage(phys[0],words)) {
+                for(unsigned i=0;i<1024;i+=16) {k[1]+=words[i]==(0x11110000u|i);}
+            }
             dirty=k[1]>=48;
         }
         if(!st && dirty) {
             k[0]=4;
-            if(gpuCopyPage(device,iova,iova+4096) && dramPage(phys[1],words)) {
-                k[0]=5;
-                for(unsigned i=0;i<1024;++i){k[2]+=words[i]==(0x22220000u|i);k[3]+=words[i]==(0x11110000u|i);}
+            if(gpuCopyPage(device,iova,iova+4096)) {
+                if(dramPage(phys[1],words)) {
+                    k[0]=5;
+                    for(unsigned i=0;i<1024;++i){k[2]+=words[i]==(0x22220000u|i);k[3]+=words[i]==(0x11110000u|i);}
+                }
+            } else {
+                gpu_dma_incomplete=true;
             }
         }
         /* write direction: T written back and kept (clean, resident), then read so its lines are present when the GPU writes */
-        if(!st && k[0]==5)st=NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(T),4096,NativeAdrenoClean);
+        if(!st && k[0]==5) {st=NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(T),4096,NativeAdrenoClean);}
         uint32_t touch=0;
-        for(unsigned i=0;i<1024;++i)touch+=T[i];
+        for(unsigned i=0;i<1024;++i){touch+=T[i];}
         __asm__ volatile("dsb sy":::"memory");
-        if(!st && k[0]==5 && gpuCopyPage(device,iova+8192,iova+12288)) {
-            k[0]=6;
-            for(unsigned i=0;i<1024;++i)k[4]+=T[i]==(0x33330000u|i);
-            if(dramPage(phys[3],words))for(unsigned i=0;i<1024;++i)k[5]+=words[i]==(0x33330000u|i);
+        if(!st && k[0]==5) {
+            if(gpuCopyPage(device,iova+8192,iova+12288)) {
+                k[0]=6;
+                for(unsigned i=0;i<1024;++i){k[4]+=T[i]==(0x33330000u|i);}
+                if(dramPage(phys[3],words)) {
+                    for(unsigned i=0;i<1024;++i){k[5]+=words[i]==(0x33330000u|i);}
+                }
+            } else {
+                gpu_dma_incomplete=true;
+            }
         }
         (void)touch;
         pass=k[0]==6 && k[1]>=48 && k[2]==1024 && k[4]==1024 && k[5]==1024;
     }
     k[6]=uint32_t(st);
-    if(handle)(void)device->vm->unmap(handle);
-    if(buf)(void)NativeAdrenoMaintainOwnedPages(buf,kBytes,NativeAdrenoCleanInvalidate);   /* no stale line outlives the free */
-    (void)mem.release();
-    if(buf)IOFreeAligned(buf,kBytes);
+    IOReturn unmap_st=kIOReturnSuccess;
+    if(handle && !gpu_dma_incomplete) {
+        unmap_st=device->vm->unmap(handle);
+    }
+    if(gpu_dma_incomplete || unmap_st!=kIOReturnSuccess) {
+        /* Quarantine 16 KiB probe pages + SMMU mapping rather than freeing backing
+         * memory while GPU DMA may still be active or SMMU PTEs remain mapped. */
+        IOLog("PONG ADRENO: coherenceProbe quarantining 16 KiB probe buffer (dma_incomplete=%u unmap=0x%x)\n",
+              gpu_dma_incomplete?1u:0u,static_cast<unsigned>(unmap_st));
+        pass=false;
+    } else {
+        if(buf) {
+            (void)NativeAdrenoMaintainOwnedPages(buf,kBytes,NativeAdrenoCleanInvalidate);   /* no stale line outlives the free */
+        }
+        IOReturn rel_st=mem?mem->release():kIOReturnSuccess;
+        if(rel_st==kIOReturnSuccess) {
+            delete mem;
+            if(buf) {IOFreeAligned(buf,kBytes);}
+        } else {
+            IOLog("PONG ADRENO: coherenceProbe quarantining 16 KiB probe buffer (release=0x%x)\n",
+                  static_cast<unsigned>(rel_st));
+            pass=false;
+        }
+    }
     snprintf(row,cap,"d%u/64 a%u r%u/%u w%u/%u s%x k%u",k[1],attempts,k[2],k[3],k[4],k[5],k[6],k[0]);
     return pass;
 }

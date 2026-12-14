@@ -44,30 +44,50 @@ public:
     bool ready() const { return target_ != nil; }
     // One frame: encodes the GPU copy, commits, waits for the GPU. Rows are copied as whole rows of width*4 bytes.
     Result present(const Frame &frame) {
-        if (!ready()) return kBadScanout;
+        if (!ready()) { return kBadScanout; }
+        if (frame.evict) {
+            // Always honor kernel eviction before geometry validation so a rejected
+            // frame never leaves a dangling no-copy import over unmapped pages.
+            for (auto &k : kept_) {
+                if (k.token == frame.evict) {
+                    k.token = 0; k.base = nullptr; k.buffer = nil;
+                }
+            }
+        }
         const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;
         if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||
             frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row ||
-            (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;
-        if ((frame.target & (page - 1)) || frame.target > scanout_.bytes || scanout_.stride * frame.height > scanout_.bytes - frame.target) return kBadFrame;
-        if (frame.evict)
-            for (auto &k : kept_)
-                if (k.token == frame.evict) { k.token = 0; k.buffer = nil; }
+            (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) { return kBadFrame; }
+        if ((frame.target & (page - 1)) || frame.target > scanout_.bytes ||
+            scanout_.stride > (scanout_.bytes - frame.target) / frame.height) { return kBadFrame; }
         const uint64_t t0 = mach_absolute_time();
         id<MTLBuffer> source = nil;
-        if (frame.token)
-            for (auto &k : kept_)
-                if (k.token == frame.token && k.buffer.length == frame.bytes) { source = k.buffer; break; }
+        if (frame.token) {
+            for (auto &k : kept_) {
+                if (k.token == frame.token && k.base == frame.base && k.buffer.length == frame.bytes) {
+                    source = k.buffer;
+                    break;
+                }
+            }
+        }
         if (source) {
             timing.reused++;
         } else {
             source = [device_ newBufferWithBytesNoCopy:(void *)frame.base length:frame.bytes options:MTLResourceStorageModeShared deallocator:nil];
-            if (!source) return kNoResource;
+            if (!source) { return kNoResource; }
             if (frame.token) {
                 // The kernel keeps at most as many mappings as there are slots here and names the one it drops.
-                Kept *slot = &kept_[frame.token % kKept];
-                for (auto &k : kept_) if (!k.token) { slot = &k; break; }
-                slot->token = frame.token; slot->buffer = source;
+                Kept *slot = nullptr;
+                for (auto &k : kept_) {
+                    if (k.token == frame.token) { slot = &k; break; }
+                }
+                if (!slot) {
+                    for (auto &k : kept_) {
+                        if (!k.token) { slot = &k; break; }
+                    }
+                }
+                if (!slot) { slot = &kept_[frame.token % kKept]; }
+                slot->token = frame.token; slot->base = frame.base; slot->buffer = source;
             }
         }
         const uint64_t t1 = mach_absolute_time();
@@ -83,9 +103,11 @@ public:
                                                                                        height:frame.height mipmapped:NO];
             d.storageMode = MTLStorageModeShared;
             d.usage = MTLTextureUsageShaderRead;
-            if (frame.stride % [device_ minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm]) {
-                for (uint32_t y = 0; y < frame.height; ++y)
+            const NSUInteger linearAlign = [device_ minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
+            if (!linearAlign || (frame.stride % linearAlign) != 0) {
+                for (uint32_t y = 0; y < frame.height; ++y) {
                     [blit copyFromBuffer:source sourceOffset:y * frame.stride toBuffer:target_ destinationOffset:frame.target + y * scanout_.stride size:row];
+                }
             } else {
                 id<MTLTexture> texture = [source newTextureWithDescriptor:d offset:0 bytesPerRow:frame.stride];
                 if (!texture) {[blit endEncoding]; return kNoResource;}
@@ -101,7 +123,7 @@ public:
         const uint64_t t3 = mach_absolute_time();
         timing.import += t1 - t0; timing.encode += t2 - t1; timing.wait += t3 - t2; timing.frames++;
         if (commands.status != MTLCommandBufferStatusCompleted) {
-            for (auto &k : kept_) { k.token = 0; k.buffer = nil; }
+            for (auto &k : kept_) { k.token = 0; k.base = nullptr; k.buffer = nil; }
             return kGpuFailed;
         }
         return kOk;
@@ -109,13 +131,13 @@ public:
     Timing timing;
 private:
     static constexpr unsigned kKept = 4;
-    struct Kept { uint32_t token = 0; id<MTLBuffer> buffer = nil; };
+    struct Kept { uint32_t token = 0; const void *base = nullptr; id<MTLBuffer> buffer = nil; };
     Kept kept_[kKept];
     bool validScanout() const {
         const size_t page = (size_t)getpagesize();
         return scanout_.base && !((uintptr_t)scanout_.base & (page - 1)) && scanout_.bytes && !(scanout_.bytes & (page - 1)) &&
                scanout_.width && scanout_.height && scanout_.stride >= (size_t)scanout_.width * 4 &&
-               scanout_.stride * scanout_.height <= scanout_.bytes;
+               scanout_.stride <= scanout_.bytes / scanout_.height;
     }
     id<MTLDevice> device_;
     Scanout scanout_;

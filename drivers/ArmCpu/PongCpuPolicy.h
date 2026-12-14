@@ -185,22 +185,44 @@ static bool prepareL3()
         if(khz<300000 || khz>3200000 || (i && khz<previous))return false;
         l3.khz[i]=previous=khz;l3.levels=i+1;
     }
-    if(l3.levels<2)return false;
+    if(l3.levels<2) {
+        return false;
+    }
     l3.cap_khz=l3.khz[l3.levels-1];
     IOLog("Pong CPU: L3 enable %u LUT=%u %u-%u kHz, boot vote %u\n",l3.regs[0]&1,l3.levels,l3.khz[0],l3.cap_khz,l3.regs[0x90/4]);
-    l3.live=(l3.regs[0]&1)!=0;
-    return l3.live;
+    const bool enabled=(l3.regs[0]&1)!=0;
+    __atomic_store_n(&l3.live,enabled,__ATOMIC_RELEASE);
+    return enabled;
+}
+static IOLock *ensurePolicyLock()
+{
+    IOLock *lock=__atomic_load_n(&gPolicyLock,__ATOMIC_ACQUIRE);
+    if(lock) {
+        return lock;
+    }
+    IOLock *fresh=IOLockAlloc();
+    if(!fresh) {
+        return nullptr;
+    }
+    IOLock *expected=nullptr;
+    if(__atomic_compare_exchange_n(&gPolicyLock,&expected,fresh,false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
 }
 static void lockPolicy()
 {
-    if(gPolicyLock) {
-        IOLockLock(gPolicyLock);
+    IOLock *lock=ensurePolicyLock();
+    if(lock) {
+        IOLockLock(lock);
     }
 }
 static void unlockPolicy()
 {
-    if(gPolicyLock) {
-        IOLockUnlock(gPolicyLock);
+    IOLock *lock=__atomic_load_n(&gPolicyLock,__ATOMIC_ACQUIRE);
+    if(lock) {
+        IOLockUnlock(lock);
     }
 }
 static void voteL3(unsigned level)
@@ -314,7 +336,7 @@ static bool prepare(Domain &d,unsigned index)
     bool usable=false;for(unsigned i=0;i<d.levels;++i)usable|=d.khz[i]!=0;
     if(!usable)return false;
     d.pdmem=reinterpret_cast<volatile uint32_t *>(pdmem_map->getVirtualAddress()+0x804+4*index);
-    d.live=true;
+    __atomic_store_n(&d.live,true,__ATOMIC_RELEASE);
     IOLog("Pong CPU: EPSS domain%u CPU%u-%u LUT=%u cap=%u kHz, hardware limits retained\n",
         index,d.first,d.first+d.count-1,d.levels,d.cap_khz);
     return true;
@@ -331,9 +353,11 @@ static void worker(void *,wait_result_t)
          if(PE_parse_boot_argn(names[i],&khz,sizeof khz) && khz>=300000 && khz<=domains[i].cap_khz){domains[i].cap_khz=khz;}
      }}
     unsigned live=0;
+    lockPolicy();
     for(unsigned i=0;i<3;++i) {
         live+=prepare(domains[i],i);
     }
+    unlockPolicy();
     __atomic_store_n(&gLiveDomains,live,__ATOMIC_RELEASE);
     if(!live){IOLog("Pong CPU: EPSS skipped: no valid native LUT\n");stop();}
     unsigned l3Mode=3u,l3Fixed=0u,legacyPoll=0u;
@@ -342,12 +366,19 @@ static void worker(void *,wait_result_t)
     (void)PE_parse_boot_argn("zizhan_l3_fixed",&l3Fixed,sizeof l3Fixed);
     (void)PE_parse_boot_argn("zizhan_cpu_poll_legacy",&legacyPoll,sizeof legacyPoll);
     l3Mode=zizhan_l3_resolve_mode(l3Mode,l3Fixed);
+    lockPolicy();
     gL3Mode=l3Mode;
-    if(!prepareL3()){IOLog("Pong CPU: L3 not voted (unmapped, invalid LUT or disabled)\n");}
+    if(l3Mode) {
+        if(!prepareL3()) {
+            IOLog("Pong CPU: L3 not voted (unmapped, invalid LUT or disabled)\n");
+        }
+    }
+    unlockPolicy();
     unsigned probeOn=0;PE_parse_boot_argn("pong_cpu_probe",&probeOn,sizeof probeOn);
     if(probeOn){probe();}
-    if(l3Mode==1 || l3Mode==3){voteL3(l3.levels-1);}
-    if(!l3Mode){l3.live=false;}
+    lockPolicy();
+    if((l3Mode==1 || l3Mode==3) && __atomic_load_n(&l3.live,__ATOMIC_ACQUIRE)){voteL3(l3.levels-1);}
+    unlockPolicy();
     if(&pong_touch_activity_hook) {
         __atomic_store_n(&pong_touch_activity_hook,pong_cpu_policy_on_touch,__ATOMIC_RELEASE);
     }
@@ -572,12 +603,10 @@ static void worker(void *,wait_result_t)
 }
 static void start()
 {
+    (void)ensurePolicyLock();
     unsigned enabled=1;PE_parse_boot_argn("pong_cpu_policy",&enabled,sizeof enabled);
     if(!enabled) {
         return;
-    }
-    if(!gPolicyLock) {
-        gPolicyLock=IOLockAlloc();
     }
     thread_t thread=THREAD_NULL;
     kern_return_t result=kernel_thread_start(worker,nullptr,&thread);
@@ -607,13 +636,13 @@ extern "C" void pong_cpu_policy_enter_sleep_floor_irqoff(void)
     if(!__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gSleepFloor,1u,__ATOMIC_RELEASE);
         for(auto &d:domains) {
-            if(d.live) {
+            if(__atomic_load_n(&d.live,__ATOMIC_ACQUIRE)) {
                 const unsigned cur=d.regs[0x320/4];
                 d.sleep_row=cur<d.levels?cur:0u;
                 setFloor(d);
             }
         }
-        if(l3.live) {
+        if(__atomic_load_n(&l3.live,__ATOMIC_ACQUIRE)) {
             const unsigned cur=l3.regs[0x90/4];
             l3.sleep_row=cur<l3.levels?cur:0u;
             voteL3(0u);
@@ -624,21 +653,18 @@ extern "C" void pong_cpu_policy_enter_sleep_floor_irqoff(void)
 extern "C" void pong_cpu_policy_set_sleep(int asleep)
 {
     using namespace PongCpuPolicy;
-    if(!gPolicyLock) {
-        gPolicyLock=IOLockAlloc();
-    }
     lockPolicy();
     if(asleep) {
         if(!__atomic_load_n(&gSleepFloor,__ATOMIC_ACQUIRE)) {
             __atomic_store_n(&gSleepFloor,1u,__ATOMIC_RELEASE);
             for(auto &d:domains) {
-                if(d.live) {
+                if(__atomic_load_n(&d.live,__ATOMIC_ACQUIRE)) {
                     const unsigned cur=d.regs[0x320/4];
                     d.sleep_row=cur<d.levels?cur:0u;
                     setFloor(d);
                 }
             }
-            if(l3.live) {
+            if(__atomic_load_n(&l3.live,__ATOMIC_ACQUIRE)) {
                 const unsigned cur=l3.regs[0x90/4];
                 l3.sleep_row=cur<l3.levels?cur:0u;
                 voteL3(0u);
@@ -650,7 +676,7 @@ extern "C" void pong_cpu_policy_set_sleep(int asleep)
             const unsigned thermNow=thermalLevel();
             unsigned share=0u;
             for(auto &d:domains) {
-                if(d.live) {
+                if(__atomic_load_n(&d.live,__ATOMIC_ACQUIRE)) {
                     const unsigned thermal=thermalCapKhz(d,thermNow);
                     unsigned maxRow=0u;
                     for(unsigned i=0;i<d.levels;++i) {
@@ -679,7 +705,7 @@ extern "C" void pong_cpu_policy_set_sleep(int asleep)
                     }
                 }
             }
-            if(l3.live && l3.levels>0) {
+            if(__atomic_load_n(&l3.live,__ATOMIC_ACQUIRE) && l3.levels>0) {
                 unsigned wantRow=(gL3Mode==1 && !thermNow)
                     ? (l3.levels-1u)
                     : (l3.sleep_row<l3.levels ? l3.sleep_row : (l3.levels-1u));

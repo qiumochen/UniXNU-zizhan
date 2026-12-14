@@ -23,39 +23,40 @@ static PongClockStatus poll(const PongClockOps *io,PongClockWindow window,uint32
     uint32_t mask,uint32_t wanted,unsigned max_us,PongClockResult *r)
 {
     uint64_t begin,last,now;
-    if (io->now_us(io->cookie,&begin)) return PongClockIo;
+    if (io->now_us(io->cookie,&begin)) {return PongClockIo;}
     last=begin;
     for (unsigned i=0;i<max_us;i++) {
-        if (io->now_us(io->cookie,&now) || now<last) return PongClockIo;
-        last=now;
-        if (now-begin>=max_us) return PongClockTimeout;
         uint32_t value;
-        if (rd(io,window,at,&value)) return PongClockIo;
+        if (rd(io,window,at,&value)) {return PongClockIo;}
         r->window=window;r->offset=at;r->value=value;++r->polls;
-        if ((value&mask)==wanted) return PongClockSuccess;
-        if (io->wait_us(io->cookie,1)) return PongClockIo;
+        if ((value&mask)==wanted) {return PongClockSuccess;}
+        if (io->now_us(io->cookie,&now) || now<last) {return PongClockIo;}
+        last=now;
+        if (now-begin>=max_us) {return PongClockTimeout;}
+        if (io->wait_us(io->cookie,1)) {return PongClockIo;}
     }
     return PongClockTimeout;
 }
 static PongClockStatus branch(const PongClockOps *io,PongClockWindow window,
     uint32_t at,unsigned delayed,PongClockResult *r)
 {
-    if (update(io,window,at,1,1,r)) return PongClockIo;
-    if (delayed) return io->wait_us(io->cookie,10)?PongClockIo:PongClockSuccess;
+    if (update(io,window,at,1,1,r)) {return PongClockIo;}
+    if (delayed) {return io->wait_us(io->cookie,10)?PongClockIo:PongClockSuccess;}
     /* Exact vendor branch2 semantics: CLK_OFF clear or NOC FSM ON. */
     uint64_t begin,last,now;
-    if (io->now_us(io->cookie,&begin)) return PongClockIo;
+    if (io->now_us(io->cookie,&begin)) {return PongClockIo;}
     last=begin;
     for (unsigned i=0;i<200;i++) {
-        if (io->now_us(io->cookie,&now) || now<last) return PongClockIo;
-        last=now;if (now-begin>=200) return PongClockTimeout;
         uint32_t value;
-        if (rd(io,window,at,&value)) return PongClockIo;
+        if (rd(io,window,at,&value)) {return PongClockIo;}
         r->window=window;r->offset=at;r->value=value;++r->polls;
         /* Vendor clk_branch_wait skips halt polling in HWCG mode. */
-        if(window==PongClockGcc && at==0x81004 && (value&3)==3) return PongClockSuccess;
-        if (!(value&0x80000000) || (value&0xf0000000)==0x20000000) return PongClockSuccess;
-        if (io->wait_us(io->cookie,1)) return PongClockIo;
+        if(window==PongClockGcc && at==0x81004 && (value&3)==3) {return PongClockSuccess;}
+        if (!(value&0x80000000) || (value&0xf0000000)==0x20000000) {return PongClockSuccess;}
+        if (io->now_us(io->cookie,&now) || now<last) {return PongClockIo;}
+        last=now;
+        if (now-begin>=200) {return PongClockTimeout;}
+        if (io->wait_us(io->cookie,1)) {return PongClockIo;}
     }
     return PongClockTimeout;
 }

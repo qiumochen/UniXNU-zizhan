@@ -146,22 +146,26 @@ def test_plan_structure_and_run_refusal_without_confirm() -> None:
         plan = orch.build_wave_plan(root, clean_reboot_after_abl=True)
         assert len(plan["waves"]) == 3, plan
         assert [w["id"] for w in plan["waves"]] == ["wave1-o2", "wave2-os-and-cam", "wave3-daily-combo"]
-        assert "phase61-v51-o2-silent" in plan["waves"][0]["image"], plan["waves"][0]
-        assert "wave-phase61-v51-o2" in plan["waves"][0]["summary_path"], plan["waves"][0]
-        assert "phase61-v51-cam-silent" in plan["waves"][1]["image"], plan["waves"][1]
+        assert "phase62-v52-o2-silent" in plan["waves"][0]["image"], plan["waves"][0]
+        assert "wave-phase62-v52-o2" in plan["waves"][0]["summary_path"], plan["waves"][0]
+        assert "phase62-v52-cam-silent" in plan["waves"][1]["image"], plan["waves"][1]
         pre_os_cmd = plan["waves"][1]["pre_os_refresh_cmd"]
-        assert "fix-phase61-audit-v83-64g" in pre_os_cmd, plan["waves"][1]
+        assert "fix-phase62-audit-v84-64g" in pre_os_cmd, plan["waves"][1]
         assert "--ui-prebuilt" in pre_os_cmd and str(root / "work/raw10-xl-prebuild/libpong-ui18.dylib") in pre_os_cmd, pre_os_cmd
         assert "--audio-hal" in pre_os_cmd and str(root / "work/raw10-xl-prebuild/ZizhanAudio.driver") in pre_os_cmd, pre_os_cmd
         assert "--bt-dylib" in pre_os_cmd and str(root / "work/raw10-xl-prebuild/bt.dylib") in pre_os_cmd, pre_os_cmd
+        assert "--init-prebuilt" in pre_os_cmd and str(root / "work/raw10-xl-prebuild/init") in pre_os_cmd, pre_os_cmd
+        assert "--wifi-service" in pre_os_cmd and str(root / "work/raw10-xl-prebuild/wifi-service18") in pre_os_cmd, pre_os_cmd
         assert plan["waves"][1]["pre_os_refresh_dry_run_cmd"][-1] == "--dry-run", plan["waves"][1]
         assert plan["audio_hal"].endswith("work/raw10-xl-prebuild/ZizhanAudio.driver"), plan
         assert plan["bt_dylib"].endswith("work/raw10-xl-prebuild/bt.dylib"), plan
-        assert "phase61-v51-default-silent" in plan["waves"][2]["image"], plan["waves"][2]
+        assert plan["init_bin"].endswith("work/raw10-xl-prebuild/init"), plan
+        assert plan["wifi_service"].endswith("work/raw10-xl-prebuild/wifi-service18"), plan
+        assert "phase62-v52-default-silent" in plan["waves"][2]["image"], plan["waves"][2]
         assert plan["clean_reboot_policy"]["enabled"] is True, plan["clean_reboot_policy"]
         assert plan["clean_reboot_policy"]["lan_rescue_reboot_cmd"][-1] == "reboot"
 
-        # Running --dry-run with --clean-reboot-after-abl must stay offline and report missing trio cleanly
+        # Running --dry-run with --clean-reboot-after-abl must stay offline and report missing quintet cleanly
         dry = subprocess.run(
             [sys.executable, str(ORCH_PATH), "--src-root", str(root), "--dry-run", "--clean-reboot-after-abl"],
             capture_output=True, text=True, check=False,
@@ -169,13 +173,15 @@ def test_plan_structure_and_run_refusal_without_confirm() -> None:
         assert dry.returncode == 1, dry.stdout
         dry_obj = json.loads(dry.stdout)
         assert dry_obj["plan"]["clean_reboot_policy"]["enabled"] is True, dry_obj
-        assert "phase61-v51-o2-silent" in dry_obj["plan"]["waves"][0]["image"], dry_obj
-        assert "phase61-v51-cam-silent" in dry_obj["plan"]["waves"][1]["image"], dry_obj
-        assert "phase61-v51-default-silent" in dry_obj["plan"]["waves"][2]["image"], dry_obj
+        assert "phase62-v52-o2-silent" in dry_obj["plan"]["waves"][0]["image"], dry_obj
+        assert "phase62-v52-cam-silent" in dry_obj["plan"]["waves"][1]["image"], dry_obj
+        assert "phase62-v52-default-silent" in dry_obj["plan"]["waves"][2]["image"], dry_obj
         errs = dry_obj["offline_preflight"]["errors"]
         assert any("ui_dylib_invalid" in e for e in errs), errs
         assert any("audio_hal_invalid" in e for e in errs), errs
         assert any("bt_dylib_invalid" in e for e in errs), errs
+        assert any("init_bin_invalid" in e for e in errs), errs
+        assert any("wifi_service_invalid" in e for e in errs), errs
         assert "wave2_os_refresh_dry_run" in dry_obj["offline_preflight"]["checks"], dry_obj["offline_preflight"]["checks"]
 
         # Running --run without --confirm-replugged MUST refuse with exit code 2

@@ -27,9 +27,9 @@ MIN_COOLDOWN_S = 2460  # 41 minutes
 MAX_BATT_TEMP_C = 36.0
 CLEAN_REBOOT_TOLERANCE_S = 180
 CLEAN_REBOOT_EARLY_SLACK_S = 30
-DEFAULT_VERSION = "phase61-v51"
-DEFAULT_O2_VERSION = "phase61-v51"
-DEFAULT_OS_TAG = "fix-phase61-audit-v83-64g"
+DEFAULT_VERSION = "phase62-v52"
+DEFAULT_O2_VERSION = "phase62-v52"
+DEFAULT_OS_TAG = "fix-phase62-audit-v84-64g"
 CLEAN_REBOOT_MARKER_REL = Path("work/.zizhan-last-android-reboot")
 
 
@@ -171,6 +171,8 @@ def build_wave_plan(
     ui_dylib: Path | None = None,
     audio_hal: Path | None = None,
     bt_dylib: Path | None = None,
+    init_bin: Path | None = None,
+    wifi_service: Path | None = None,
     stock_boot: Path | None = None,
     os_tag: str = DEFAULT_OS_TAG,
     wave_dir: Path | None = None,
@@ -184,6 +186,8 @@ def build_wave_plan(
     dylib = ui_dylib or (src_root / "work/raw10-xl-prebuild/libpong-ui18.dylib")
     audio_drv = audio_hal or (src_root / "work/raw10-xl-prebuild/ZizhanAudio.driver")
     bt_lib = bt_dylib or (src_root / "work/raw10-xl-prebuild/bt.dylib")
+    init_exe = init_bin or (src_root / "work/raw10-xl-prebuild/init")
+    wifi_exe = wifi_service or (src_root / "work/raw10-xl-prebuild/wifi-service18")
     wdir = wave_dir or (src_root / "work/ipa-compat-1210")
     sboot = stock_boot or (src_root.parent / "backup/2026-11-21-m3/boot_b.stock.img")
     o2_out_dir = wdir / f"wave-{eff_o2_ver}-o2"
@@ -198,6 +202,10 @@ def build_wave_plan(
         str(audio_drv),
         "--bt-dylib",
         str(bt_lib),
+        "--init-prebuilt",
+        str(init_exe),
+        "--wifi-service",
+        str(wifi_exe),
         "--activate",
         "--reboot-android-after",
         "--wait-fresh-android",
@@ -231,13 +239,15 @@ def build_wave_plan(
         },
         {
             "id": "wave2-os-and-cam",
-            "goal": "Refresh OS libpong-ui18.dylib + ZizhanAudio.driver + bt.dylib (OBS-11 buf2 Metal + Phase 56/57/58/59/60 fixes) -> 41m cooldown -> OBS-11 IMX766 <20ms",
+            "goal": "Refresh OS Wave 2 quintet (libpong-ui18.dylib + ZizhanAudio.driver + bt.dylib + init + wifi-service18) -> 41m cooldown -> OBS-11 IMX766 <20ms",
             "requires_cooldown_s": MIN_COOLDOWN_S,
             "pre_os_refresh_cmd": pre_os_cmd,
             "pre_os_refresh_dry_run_cmd": [*pre_os_cmd, "--dry-run"],
             "ui_dylib": str(dylib),
             "audio_hal": str(audio_drv),
             "bt_dylib": str(bt_lib),
+            "init_bin": str(init_exe),
+            "wifi_service": str(wifi_exe),
             "image": str(cam_img),
             "script": str(wdir / "run-wave-phase53-v44-cam.py"),
             "cmd": [sys.executable, str(wdir / "run-wave-phase53-v44-cam.py"), "--image", str(cam_img)],
@@ -272,6 +282,8 @@ def build_wave_plan(
         "ui_dylib": str(dylib),
         "audio_hal": str(audio_drv),
         "bt_dylib": str(bt_lib),
+        "init_bin": str(init_exe),
+        "wifi_service": str(wifi_exe),
         "waves": waves,
     }
 
@@ -332,6 +344,16 @@ def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -
     checks["bt_dylib"] = bt_chk
     if not bt_chk["ok"]:
         errors.append(f"bt_dylib_invalid:{','.join(bt_chk['errors'])}")
+
+    init_chk = ote.validate_init_binary(Path(plan["init_bin"]))
+    checks["init_bin"] = init_chk
+    if not init_chk["ok"]:
+        errors.append(f"init_bin_invalid:{','.join(init_chk['errors'])}")
+
+    wifi_chk = ote.validate_wifi_service_binary(Path(plan["wifi_service"]))
+    checks["wifi_service"] = wifi_chk
+    if not wifi_chk["ok"]:
+        errors.append(f"wifi_service_invalid:{','.join(wifi_chk['errors'])}")
 
     # 2b. End-to-end offline dry-run of Wave 2 os-trial-edit.py staging command
     w2 = next((w for w in plan["waves"] if w["id"] == "wave2-os-and-cam"), None)
@@ -532,6 +554,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ui-dylib", type=Path, default=None)
     ap.add_argument("--audio-hal", type=Path, default=None)
     ap.add_argument("--bt-dylib", type=Path, default=None)
+    ap.add_argument("--init-bin", type=Path, default=None)
+    ap.add_argument("--wifi-service", type=Path, default=None)
     ap.add_argument("--stock-boot", type=Path, default=None)
     ap.add_argument("--os-tag", default=DEFAULT_OS_TAG)
     ap.add_argument("--wave-dir", type=Path, default=None)
@@ -562,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
         ui_dylib=args.ui_dylib,
         audio_hal=args.audio_hal,
         bt_dylib=args.bt_dylib,
+        init_bin=args.init_bin,
+        wifi_service=args.wifi_service,
         stock_boot=args.stock_boot,
         os_tag=args.os_tag,
         wave_dir=args.wave_dir,

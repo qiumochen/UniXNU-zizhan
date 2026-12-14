@@ -462,10 +462,11 @@ pub extern "C" fn nmb_device_linear_bytes_per_row(device: *const NmbDevice, form
             .map_err(e("linear texture"))?;
         let info = d.pixel_format_info(format);
         // Flags bit 0x400: a format of blocks, which the alignment query has refused already.
-        if info.flags & 0x400 != 0 || info.words[0] == 0 {
+        if alignment == 0 || info.flags & 0x400 != 0 || info.words[0] == 0 {
             return Err(format!("pixel format {format} has no texel size"));
         }
-        Ok((width * info.words[0]).div_ceil(alignment) * alignment)
+        let raw_bytes = width.checked_mul(info.words[0]).ok_or("linear bytes_per_row overflow")?;
+        raw_bytes.checked_next_multiple_of(alignment).ok_or_else(|| "linear bytes_per_row alignment overflow".into())
     })
 }
 
@@ -888,7 +889,10 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
         if bytes.is_null() {
             return Err("null bytes".into());
         }
-        // SAFETY: the caller's contract.
+        if length > isize::MAX as u64 {
+            return Err("texture replace length exceeds isize::MAX".into());
+        }
+        // SAFETY: the caller's contract and bounded length check.
         let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length as usize) };
         get(texture)?.0.replace_region(region(region_words)?, level, slice, bytes, bytes_per_row, bytes_per_image)
             .map_err(e("replace region"))?;
@@ -905,7 +909,10 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
         if bytes.is_null() {
             return Err("null bytes".into());
         }
-        // SAFETY: the caller's contract.
+        if length > isize::MAX as u64 {
+            return Err("texture get_bytes length exceeds isize::MAX".into());
+        }
+        // SAFETY: the caller's contract and bounded length check.
         let bytes = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
         get(texture)?.0.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, level, slice)
             .map_err(e("get bytes"))?;
@@ -1225,13 +1232,17 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
                 if a.format == 0 {
                     continue;
                 }
+                let attr_offset = u32::try_from(a.offset).map_err(|_| "vertex attribute offset overflow")?;
+                let attr_buffer = u32::try_from(a.buffer).map_err(|_| "vertex attribute buffer index overflow")?;
                 inputs.attributes.insert(i as u32, VertexAttributeDescriptor::new(raw::<VertexFormat>(a.format, "vertex format")?,
-                                                                                    a.offset as u32, a.buffer as u32));
+                                                                                    attr_offset, attr_buffer));
                 if let Some(l) = d.layouts.get(a.buffer as usize) {
-                    let mut layout = VertexBufferLayoutDescriptor::new(Some(l.stride as u32));
+                    let stride = u32::try_from(l.stride).map_err(|_| "vertex layout stride overflow")?;
+                    let step_rate = u32::try_from(l.step_rate).map_err(|_| "vertex layout step_rate overflow")?;
+                    let mut layout = VertexBufferLayoutDescriptor::new(Some(stride));
                     layout.step_function = raw::<VertexStepFunction>(l.step_function, "step function")?;
-                    layout.step_rate = l.step_rate as u32;
-                    inputs.layouts.insert(a.buffer as u32, layout);
+                    layout.step_rate = step_rate;
+                    inputs.layouts.insert(attr_buffer, layout);
                 }
             }
             out.vertex_descriptor = Some(inputs);

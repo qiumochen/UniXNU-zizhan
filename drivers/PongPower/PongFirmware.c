@@ -14,9 +14,9 @@ int sheng_fw_open(const char *path,void **handle,uint64_t *size) {
  if(!zizhan_dsp_firmware_path(path))return EINVAL;
  vnode_t vnode=NULLVP;vfs_context_t ctx=vfs_context_kernel();
  int rc=vnode_open(path,FREAD,0,0,&vnode,ctx);if(rc)return rc;
- struct vnode_attr va;VATTR_INIT(&va);VATTR_WANTED(&va,va_data_size);
+ struct vnode_attr va;VATTR_INIT(&va);VATTR_WANTED(&va,va_data_size);VATTR_WANTED(&va,va_type);
  rc=vnode_getattr(vnode,&va,ctx);
- if(rc||!VATTR_IS_SUPPORTED(&va,va_data_size)||!va.va_data_size||va.va_data_size>64*1024*1024){vnode_close(vnode,FREAD,ctx);return rc?rc:EFTYPE;}
+ if(rc||!VATTR_IS_SUPPORTED(&va,va_data_size)||(VATTR_IS_SUPPORTED(&va,va_type)&&va.va_type!=VREG)||!va.va_data_size||va.va_data_size>64*1024*1024){vnode_close(vnode,FREAD,ctx);return rc?rc:EFTYPE;}
  *handle=vnode;*size=va.va_data_size;return 0;
 }
 int sheng_fw_read(void *handle,uint64_t offset,void *to,size_t length) {

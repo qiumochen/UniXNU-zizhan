@@ -138,14 +138,24 @@ static inline int zizhan_swrm_read(const ZizhanMicHwOps *ops, ZizhanMicHwState *
     }
     ops->delay_us(ops->ctx, 50u);
   }
+  for (unsigned drain = 0; drain < 16u; ++drain) {
+    if ((((ops->swrm_rd32(ops->ctx, 0x0328u) >> 16) & 0x1fu) == 0u)) {
+      break;
+    }
+    (void)ops->swrm_rd32(ops->ctx, 0x0334u);
+  }
   const uint8_t id = zizhan_swrm_next_id(&st->cmd_id);
   ops->swrm_wr32(ops->ctx, 0x0320u, zizhan_swrm_pack_cmd(1u, dev, id, reg));
+  unsigned stale_drops = 0;
   for (unsigned i = 0; i < 200u; ++i) {
     if (((ops->swrm_rd32(ops->ctx, 0x0328u) >> 16) & 0x1fu) != 0u) {
       const uint32_t v = ops->swrm_rd32(ops->ctx, 0x0334u);
       if (((v >> 8) & 0xfu) == id) {
         *out = (uint8_t)(v & 0xffu);
         return 1;
+      }
+      if (++stale_drops < 16u) {
+        continue;
       }
       ops->swrm_wr32(ops->ctx, 0x0324u, 1u);
       break;

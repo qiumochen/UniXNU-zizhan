@@ -127,12 +127,27 @@ class GyroMagClient:
         chunks: list[bytes] = []
         total = 0
         while total < max_bytes:
-            c, raw = self.req("GET", f"/api/klog?since={since}&zone=0&max=65536", timeout=15.0)
-            if c != 200 or not raw:
+            url = f"http://{self.host}:{self.port}/api/klog?since={since}&zone=0&max=65536"
+            req = urllib.request.Request(url, method="GET")
+            if self.token:
+                req.add_header("Authorization", f"Bearer {self.token}")
+            try:
+                with OPENER.open(req, timeout=15.0) as resp:
+                    raw = resp.read()
+                    next_seq_hdr = resp.headers.get("X-Zizhan-Next-Seq")
+            except Exception:
+                break
+            if not raw:
                 break
             chunks.append(raw)
             total += len(raw)
-            since += len(raw)
+            if next_seq_hdr and next_seq_hdr.isdigit():
+                nxt = int(next_seq_hdr)
+                if nxt <= since:
+                    break
+                since = nxt
+            else:
+                since += len(raw)
             if len(raw) < 65536:
                 break
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -173,7 +188,7 @@ def wait_debugd_ready(client: GyroMagClient, initial_wait_s: float = 30.0, redis
 
 def ensure_unlocked(client: GyroMagClient) -> None:
     st = client.get_status()
-    if st.get("display_power", 1) == 0:
+    if st.get("inner_display_pwr", st.get("display_power", 1)) == 0:
         client.open_target("wake")
         time.sleep(1.0)
     client.open_target("unlock")
@@ -190,13 +205,14 @@ def run_wave_gyromag2(
     sleep_s: int = 8,
     initial_wait_s: float = 30.0,
     reboot_android: bool = False,
+    rediscover=None,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     shots = out_dir / "shots"
     shots.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
 
-    st0 = wait_debugd_ready(client, initial_wait_s=initial_wait_s)
+    st0 = wait_debugd_ready(client, initial_wait_s=initial_wait_s, rediscover=rediscover)
     if not st0.get("ok"):
         raise RuntimeError(f"debugd_not_ready_after_{initial_wait_s}s:{st0}")
     ensure_unlocked(client)
@@ -280,8 +296,6 @@ def main(argv: list[str] | None = None) -> int:
     host = pinned_host or zctl.discover_host(src, port=args.port, require_live=False)
     rediscover = None if pinned_host else (lambda: zctl.discover_host(src, port=args.port, require_live=True))
     client = GyroMagClient(host, args.port, token)
-    if args.initial_wait_s > 0:
-        wait_debugd_ready(client, initial_wait_s=args.initial_wait_s, rediscover=rediscover)
     summary = run_wave_gyromag2(
         client,
         out_dir,
@@ -289,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         sleep_s=args.sleep_s,
         initial_wait_s=args.initial_wait_s,
         reboot_android=args.reboot_android,
+        rediscover=rediscover,
     )
     verdict = str((summary.get("verify") or {}).get("verdict") or "UNKNOWN")
     s40 = (summary.get("verify") or {}).get("sensors40_health") or {}

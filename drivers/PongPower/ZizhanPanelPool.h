@@ -45,10 +45,10 @@ inline bool take(const uint64_t (&physical)[Capacity], bool (&used)[Capacity],
     if (address) *address = 0;
     if (!address || !count || count > Capacity) return false;
     for (unsigned i = 0; i < count; ++i) {
-        if (used[i]) continue;
+        if (used[i] || !physical[i]) { continue; }
         used[i] = true;
         *address = physical[i];
-        return *address != 0;
+        return true;
     }
     return false;
 }

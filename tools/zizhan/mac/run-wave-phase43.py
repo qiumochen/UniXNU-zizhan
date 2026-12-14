@@ -153,7 +153,7 @@ class Phase43Client:
 def ensure_awake(cli: Phase43Client, settle_s: float = 1.5) -> dict:
     """Wake display if off AND always dismiss SpringBoard lock screen via unlock + upward swipe."""
     st = cli.get_status()
-    if st.get("display_power") == 0:
+    if st.get("inner_display_pwr", st.get("display_power", 1)) == 0:
         cli.open_target("wake")
         if settle_s > 0:
             time.sleep(settle_s)
@@ -371,7 +371,13 @@ def main(argv: list[str] | None = None) -> int:
     token = load_token(src, args.token_file)
     cli = Phase43Client(host, args.port, token)
     if args.initial_wait_s > 0:
-        wait_debugd_ready(cli, initial_wait_s=args.initial_wait_s, rediscover=rediscover)
+        ready = wait_debugd_ready(cli, initial_wait_s=args.initial_wait_s, rediscover=rediscover)
+        if not (ready.get("ok") or ready.get("uptime_ms") is not None):
+            out_dir.mkdir(parents=True, exist_ok=True)
+            err_rep = {"ok": False, "error": f"debugd_not_ready:{ready}"}
+            (out_dir / "summary.json").write_text(json.dumps(err_rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(json.dumps(err_rep, indent=2, ensure_ascii=False))
+            return 1
     out_dir.mkdir(parents=True, exist_ok=True)
     rep = run_wave_phase43(
         cli,

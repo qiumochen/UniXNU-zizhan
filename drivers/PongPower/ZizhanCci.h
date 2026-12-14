@@ -30,24 +30,26 @@ static inline int zizhan_cci_clocks_on(const ZizhanCamCcOps *c) { return zizhan_
 typedef ZizhanCamCcOps ZizhanCciOps;   /* same read/write/pause/poll shape, offsets relative to the CCI base */
 
 static inline int zizhan_cci_wait(const ZizhanCciOps *o, uint32_t done_mask, uint32_t nack_mask, uint32_t err_mask) {
-  for (unsigned i = 0; i < o->polls; ++i) {
+  for (unsigned i = 0; i <= o->polls; ++i) {
     const uint32_t st = o->read(o->context, 0xc0c);          /* IRQ_STATUS_0 */
     if (st) { o->write(o->context, 0xc08, st); o->write(o->context, 0xc00, 1); }   /* IRQ_CLEAR_0, GLOBAL_CLEAR */
-    if (st & nack_mask) return ZizhanCciNack;
-    if (st & err_mask) return ZizhanCciError;
-    if (st & done_mask) return ZizhanCciOk;
-    o->pause_us(o->context, 10);
+    if (st & nack_mask) { return ZizhanCciNack; }
+    if (st & err_mask) { return ZizhanCciError; }
+    if (st & done_mask) { return ZizhanCciOk; }
+    if (i < o->polls) { o->pause_us(o->context, 10); }
   }
   return ZizhanCciTimeout;
 }
 
 /* Reset the controller, then master m standard mode (100 kHz) timings for a 19.2 MHz CCI clock. */
 static inline int zizhan_cci_reset_init_m(const ZizhanCciOps *o, unsigned m) {
-  if (!o || !o->read || !o->write || !o->pause_us || !o->polls || m > 1) return ZizhanCciArgument;
+  if (!o || !o->read || !o->write || !o->pause_us || !o->polls || m > 1) { return ZizhanCciArgument; }
+  const uint32_t stale = o->read(o->context, 0xc0c);
+  if (stale) { o->write(o->context, 0xc08, stale); o->write(o->context, 0xc00, 1); }
   o->write(o->context, 0xc04, 0x7fffffffu & (0x00111111u | 0x07000000u | 0x18000ee6u | 0x60ee6000u));   /* IRQ_MASK_0, both masters */
   o->write(o->context, 0x004, 0x0f73f3f7u);                  /* RESET_CMD */
   const int rc = zizhan_cci_wait(o, 1u << 24, 0, 0);
-  if (rc) return rc;
+  if (rc) { return rc; }
   const uint32_t b = 0x100u * m;
   o->write(o->context, b + 0x100, 78u << 16 | 114u);         /* SCL_CTL thigh/tlow */
   o->write(o->context, b + 0x104, 28u << 16 | 28u);          /* SDA_CTL_0 tsu_sto/tsu_sta */
@@ -61,12 +63,15 @@ static inline int zizhan_cci_reset_init(const ZizhanCciOps *o) { return zizhan_c
 /* IRQ_STATUS_0 bits per master (i2c-qcom-cci.c): RD_DONE 0/12, Q0 report 4/16, Q1 report 8/20, NACK Q0 27/29, Q1 28/30,
  * other errors 0xee6 / 0xee6000. */
 static inline int zizhan_cci_run_m(const ZizhanCciOps *o, unsigned m, unsigned queue, uint32_t done_mask) {
+  const uint32_t nack = m ? (queue ? (1u << 30) : (1u << 29)) : (queue ? (1u << 28) : (1u << 27));
+  const uint32_t err_mask = m ? 0x00ee6000u : 0x00000ee6u;
+  const uint32_t stale = o->read(o->context, 0xc0c) & (done_mask | nack | err_mask);
+  if (stale) { o->write(o->context, 0xc08, stale); o->write(o->context, 0xc00, 1); }
   const uint32_t q = 0x200u * m + 0x100u * queue;
   const uint32_t cur = o->read(o->context, 0x304 + q);       /* CUR_WORD_CNT */
   o->write(o->context, 0x300 + q, cur);                      /* EXEC_WORD_CNT */
   o->write(o->context, 0x008, 1u << (m * 2 + queue));        /* QUEUE_START */
-  const uint32_t nack = m ? (queue ? (1u << 30) : (1u << 29)) : (queue ? (1u << 28) : (1u << 27));
-  return zizhan_cci_wait(o, done_mask, nack, m ? 0x00ee6000u : 0x00000ee6u);
+  return zizhan_cci_wait(o, done_mask, nack, err_mask);
 }
 
 /* Read len (1..11) bytes at a 16-bit register of a 7-bit slave on master m. */
@@ -84,7 +89,13 @@ static inline int zizhan_cci_read16_m(const ZizhanCciOps *o, unsigned m, uint8_t
   rc = zizhan_cci_run_m(o, m, 1, m ? (1u << 12) : (1u << 0));
   if (rc) return rc;
   const uint32_t words = o->read(o->context, 0x11c + 0x100u * m);   /* READ_BUF_LEVEL */
-  if (words != len / 4 + 1) return ZizhanCciLength;
+  if (words != len / 4 + 1) {
+    const uint32_t drain = words > 16u ? 16u : words;
+    for (uint32_t d = 0; d < drain; ++d) {
+      (void)o->read(o->context, 0x118 + 0x100u * m);
+    }
+    return ZizhanCciLength;
+  }
   unsigned index = 0; int first = 1;
   for (uint32_t w = 0; w < words; ++w) {
     const uint32_t v = o->read(o->context, 0x118 + 0x100u * m);     /* READ_DATA: first byte is the slave id echo */

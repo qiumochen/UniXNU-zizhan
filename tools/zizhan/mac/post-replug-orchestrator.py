@@ -27,9 +27,9 @@ MIN_COOLDOWN_S = 2460  # 41 minutes
 MAX_BATT_TEMP_C = 36.0
 CLEAN_REBOOT_TOLERANCE_S = 180
 CLEAN_REBOOT_EARLY_SLACK_S = 30
-DEFAULT_VERSION = "phase65-v55"
-DEFAULT_O2_VERSION = "phase65-v55"
-DEFAULT_OS_TAG = "fix-phase65-audit-v87-64g"
+DEFAULT_VERSION = "phase66-v56"
+DEFAULT_O2_VERSION = "phase66-v56"
+DEFAULT_OS_TAG = "fix-phase66-audit-v88-64g"
 CLEAN_REBOOT_MARKER_REL = Path("work/.zizhan-last-android-reboot")
 
 
@@ -138,13 +138,45 @@ def evaluate_cooldown_gate(
     }
 
 
+def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def should_abort_sequence(wave_rc: int, summary_obj: dict[str, Any] | None = None) -> tuple[bool, str]:
-    """Enforce zero-retry stop rule whenever fastboot enumeration fails."""
+    """Enforce zero-retry stop rule whenever fastboot enumeration or business verdict fails."""
     if summary_obj:
         ua_rc = summary_obj.get("usb_attach_rc")
         ua_out = str(summary_obj.get("usb_attach_out", ""))
         if (ua_rc is not None and int(ua_rc) != 0) or "NO_FASTBOOT" in ua_out or "needs_physical_replug" in ua_out:
             return True, "NO_FASTBOOT_OR_USB_ATTACH_FAIL: hard-stop with zero retries"
+        if summary_obj.get("error"):
+            return True, f"wave_summary_error:{str(summary_obj.get('error'))[:160]}"
+        if summary_obj.get("return_android_ok") is False:
+            return True, "return_android_failed: hard-stop pending inspection"
+        o2_v = summary_obj.get("o2_verdict")
+        if isinstance(o2_v, dict) and o2_v.get("ok") is False:
+            return True, "o2_verdict_failed: hard-stop pending inspection"
+        obs11_v = summary_obj.get("obs11_verdict")
+        if isinstance(obs11_v, dict) and obs11_v.get("verdict") == "FAIL":
+            return True, "obs11_verdict_failed: hard-stop pending inspection"
+        daily_v = summary_obj.get("daily_combo_verdict")
+        if isinstance(daily_v, dict) and daily_v.get("ok") is False:
+            return True, "daily_combo_verdict_failed: hard-stop pending inspection"
     if wave_rc != 0:
         return True, f"wave_failed_rc={wave_rc}: hard-stop pending inspection"
     return False, "ok"
@@ -191,6 +223,8 @@ def build_wave_plan(
     wdir = wave_dir or (src_root / "work/ipa-compat-1210")
     sboot = stock_boot or (src_root.parent / "backup/2026-11-21-m3/boot_b.stock.img")
     o2_out_dir = wdir / f"wave-{eff_o2_ver}-o2"
+    cam_out_dir = wdir / f"wave-{version}-cam"
+    daily_out_dir = wdir / f"wave-{version}-daily-combo"
     lan_reboot_cmd = [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"]
     pre_os_cmd = [
         sys.executable,
@@ -250,9 +284,24 @@ def build_wave_plan(
             "wifi_service": str(wifi_exe),
             "image": str(cam_img),
             "script": str(wdir / "run-wave-phase53-v44-cam.py"),
-            "cmd": [sys.executable, str(wdir / "run-wave-phase53-v44-cam.py"), "--image", str(cam_img)],
-            "dry_run_cmd": [sys.executable, str(wdir / "run-wave-phase53-v44-cam.py"), "--image", str(cam_img), "--dry-run"],
-            "summary_path": str(wdir / "wave-phase54-v46-cam/summary.json"),
+            "cmd": [
+                sys.executable,
+                str(wdir / "run-wave-phase53-v44-cam.py"),
+                "--image",
+                str(cam_img),
+                "--out",
+                str(cam_out_dir),
+            ],
+            "dry_run_cmd": [
+                sys.executable,
+                str(wdir / "run-wave-phase53-v44-cam.py"),
+                "--image",
+                str(cam_img),
+                "--out",
+                str(cam_out_dir),
+                "--dry-run",
+            ],
+            "summary_path": str(cam_out_dir / "summary.json"),
         },
         {
             "id": "wave3-daily-combo",
@@ -260,9 +309,24 @@ def build_wave_plan(
             "requires_cooldown_s": MIN_COOLDOWN_S,
             "image": str(def_img),
             "script": str(wdir / "run-wave-phase54-daily-combo.py"),
-            "cmd": [sys.executable, str(wdir / "run-wave-phase54-daily-combo.py"), "--image", str(def_img)],
-            "dry_run_cmd": [sys.executable, str(wdir / "run-wave-phase54-daily-combo.py"), "--image", str(def_img), "--dry-run"],
-            "summary_path": str(wdir / "wave-phase54-daily-combo/summary.json"),
+            "cmd": [
+                sys.executable,
+                str(wdir / "run-wave-phase54-daily-combo.py"),
+                "--image",
+                str(def_img),
+                "--out",
+                str(daily_out_dir),
+            ],
+            "dry_run_cmd": [
+                sys.executable,
+                str(wdir / "run-wave-phase54-daily-combo.py"),
+                "--image",
+                str(def_img),
+                "--out",
+                str(daily_out_dir),
+                "--dry-run",
+            ],
+            "summary_path": str(daily_out_dir / "summary.json"),
         },
     ]
     return {
@@ -303,7 +367,16 @@ def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -
             checks[key] = {"ok": False, "reason": "missing"}
             continue
         p = subprocess.run(
-            [sys.executable, str(daily_reg), "--mode", "daily", "--image", str(img), "--dry-run"],
+            [
+                sys.executable,
+                str(daily_reg),
+                "--mode",
+                "daily",
+                "--require-silent-bootargs",
+                "--image",
+                str(img),
+                "--dry-run",
+            ],
             capture_output=True, text=True, timeout=30, check=False,
         )
         ok = p.returncode == 0
@@ -318,13 +391,42 @@ def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -
                 errors.append(f"missing_wave_script:{w['id']}:{sc}")
                 checks[skey] = {"ok": False, "reason": "missing"}
             else:
-                cp = subprocess.run(
-                    [sys.executable, "-m", "py_compile", str(sc)],
-                    capture_output=True, text=True, timeout=15, check=False,
-                )
-                checks[skey] = {"ok": cp.returncode == 0}
-                if cp.returncode != 0:
-                    errors.append(f"py_compile_failed:{w['id']}:{cp.stderr.strip()[:120]}")
+                try:
+                    compile(sc.read_text(encoding="utf-8"), str(sc), "exec")
+                    syntax_ok = True
+                    syntax_err = ""
+                except (SyntaxError, OSError) as exc:
+                    syntax_ok = False
+                    syntax_err = str(exc)[:120]
+                if not syntax_ok:
+                    checks[skey] = {"ok": False, "reason": syntax_err}
+                    errors.append(f"syntax_check_failed:{w['id']}:{syntax_err}")
+                elif ok and "dry_run_cmd" in w:
+                    dry_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+                    if plan.get("src_root"):
+                        dry_env["ZIZHAN_SRC"] = str(plan["src_root"])
+                    try:
+                        dr_w = subprocess.run(
+                            w["dry_run_cmd"],
+                            env=dry_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                            check=False,
+                        )
+                        dr_w_ok = dr_w.returncode == 0
+                        checks[skey] = {
+                            "ok": dr_w_ok,
+                            "dry_run_rc": dr_w.returncode,
+                            "output": (dr_w.stdout + dr_w.stderr).strip()[:200],
+                        }
+                        if not dr_w_ok:
+                            errors.append(f"wave_dry_run_failed:{w['id']}:rc={dr_w.returncode}")
+                    except (subprocess.TimeoutExpired, OSError) as exc:
+                        checks[skey] = {"ok": False, "reason": str(exc)[:120]}
+                        errors.append(f"wave_dry_run_error:{w['id']}:{str(exc)[:120]}")
+                else:
+                    checks[skey] = {"ok": True}
 
     # 2. Prebuilt Wave 2 userland trio (libpong-ui18.dylib, ZizhanAudio.driver, bt.dylib):
     #    arm64 Mach-O filetype, install_name, otool -L system-only deps, plutil Info.plist, 4K codesign
@@ -406,19 +508,25 @@ def probe_device_readonly(
     env = dict(os.environ, ZIZHAN_SRC=str(src_root))
     wired_usb_adb = False
     if check_adb:
-        adb_p = subprocess.run(["adb", "devices", "-l"], env=env, capture_output=True, text=True, timeout=10, check=False)
-        wired_usb_adb = any(
-            ("device " in ln or ln.endswith("\tdevice")) and "usb:" in ln and ":5555" not in ln
-            for ln in adb_p.stdout.splitlines()
-        )
-    lan_p = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "status"],
-        env=env, capture_output=True, text=True, timeout=15, check=False,
-    )
+        try:
+            adb_p = subprocess.run(["adb", "devices", "-l"], env=env, capture_output=True, text=True, timeout=10, check=False)
+            wired_usb_adb = any(
+                ("device " in ln or ln.endswith("\tdevice")) and "usb:" in ln and ":5555" not in ln
+                for ln in adb_p.stdout.splitlines()
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            wired_usb_adb = False
     lan_ok = False
     uptime_s = 0
     batt_temp_c = None
-    if lan_p.returncode == 0:
+    try:
+        lan_p = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "status"],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        lan_p = None
+    if lan_p is not None and lan_p.returncode == 0:
         try:
             obj = json.loads(lan_p.stdout)
             st = obj.get("status", {})
@@ -483,7 +591,15 @@ def ensure_clean_reboot_before_cooldown(
 
     env = dict(os.environ, ZIZHAN_SRC=str(src_root))
     cmd = [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"]
-    res = _run(cmd, env)
+    try:
+        res = _run(cmd, env)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "ok": False,
+            "action": "lan_reboot_exception",
+            "error": str(exc)[:160],
+            "clean_reboot_gate": cg0,
+        }
     if getattr(res, "returncode", 1) != 0:
         return {
             "ok": False,
@@ -596,88 +712,104 @@ def main(argv: list[str] | None = None) -> int:
     preflight = run_offline_preflight(plan)
     report: dict[str, Any] = {"plan": plan, "offline_preflight": preflight}
 
+    def _emit_report(rc: int) -> int:
+        if args.json_out:
+            _write_json_atomic(args.json_out, report)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return rc
+
     if args.run:
         if not args.confirm_replugged:
             report["error"] = "REFUSED: --run requires explicit --confirm-replugged after physical front USB-C replug"
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-            return 2
+            return _emit_report(2)
         if not preflight["ok"]:
             report["error"] = "REFUSED: offline_preflight failed"
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-            return 1
+            return _emit_report(1)
 
+        run_env = dict(os.environ, ZIZHAN_SRC=str(args.src_root))
         results = []
-        for w in plan["waves"]:
-            if args.clean_reboot_after_abl:
-                cr = ensure_clean_reboot_before_cooldown(args.src_root)
-                if not cr.get("ok"):
-                    report["aborted_at"] = w["id"]
-                    report["abort_reason"] = f"clean_reboot_gate_failed:{cr.get('action')}"
-                    report["clean_reboot"] = cr
-                    report["results"] = results
-                    if args.json_out:
-                        args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-                    print(json.dumps(report, indent=2, ensure_ascii=False))
-                    return 1
-
-            if w["id"] == "wave2-os-and-cam" and not args.skip_os_refresh:
-                dev0 = probe_device_readonly(args.src_root)
-                if not dev0["wired_usb_adb"]:
-                    report["error"] = "REFUSED: wired USB ADB missing before Wave 2 OS refresh"
-                    report["results"] = results
-                    print(json.dumps(report, indent=2, ensure_ascii=False))
-                    return 1
-                os_rc = subprocess.run(w["pre_os_refresh_cmd"], check=False).returncode
-                if os_rc != 0:
-                    report["error"] = f"Wave 2 OS refresh failed rc={os_rc}"
-                    report["results"] = results
-                    print(json.dumps(report, indent=2, ensure_ascii=False))
-                    return 1
+        try:
+            for w in plan["waves"]:
                 if args.clean_reboot_after_abl:
-                    cr2 = ensure_clean_reboot_before_cooldown(args.src_root)
-                    if not cr2.get("ok"):
+                    cr = ensure_clean_reboot_before_cooldown(args.src_root)
+                    if not cr.get("ok"):
                         report["aborted_at"] = w["id"]
-                        report["abort_reason"] = f"post_os_clean_reboot_failed:{cr2.get('action')}"
-                        report["clean_reboot"] = cr2
+                        report["abort_reason"] = f"clean_reboot_gate_failed:{cr.get('action')}"
+                        report["clean_reboot"] = cr
                         report["results"] = results
-                        print(json.dumps(report, indent=2, ensure_ascii=False))
-                        return 1
+                        return _emit_report(1)
 
-            wait_for_cooldown_gate(args.src_root, require_clean_reboot=args.clean_reboot_after_abl)
-            rc = subprocess.run(w["cmd"], check=False).returncode
-            summ = None
-            sp = Path(w["summary_path"])
-            if sp.is_file():
+                if w["id"] == "wave2-os-and-cam" and not args.skip_os_refresh:
+                    dev0 = probe_device_readonly(args.src_root)
+                    if not dev0["wired_usb_adb"]:
+                        report["error"] = "REFUSED: wired USB ADB missing before Wave 2 OS refresh"
+                        report["results"] = results
+                        return _emit_report(1)
+                    try:
+                        os_rc = subprocess.run(
+                            w["pre_os_refresh_cmd"], env=run_env, timeout=1800, check=False
+                        ).returncode
+                    except (subprocess.TimeoutExpired, OSError) as exc:
+                        report["error"] = f"Wave 2 OS refresh exception: {exc}"
+                        report["results"] = results
+                        return _emit_report(1)
+                    if os_rc != 0:
+                        report["error"] = f"Wave 2 OS refresh failed rc={os_rc}"
+                        report["results"] = results
+                        return _emit_report(1)
+                    if args.clean_reboot_after_abl:
+                        cr2 = ensure_clean_reboot_before_cooldown(args.src_root)
+                        if not cr2.get("ok"):
+                            report["aborted_at"] = w["id"]
+                            report["abort_reason"] = f"post_os_clean_reboot_failed:{cr2.get('action')}"
+                            report["clean_reboot"] = cr2
+                            report["results"] = results
+                            return _emit_report(1)
+
+                wait_for_cooldown_gate(args.src_root, require_clean_reboot=args.clean_reboot_after_abl)
+                sp = Path(w["summary_path"])
+                pre_mtime_ns = sp.stat().st_mtime_ns if sp.is_file() else 0
+                wave_start_ts = time.time() - 1.0
                 try:
-                    summ = json.loads(sp.read_text())
-                except Exception:
+                    rc = subprocess.run(w["cmd"], env=run_env, timeout=1800, check=False).returncode
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    rc = 124
+                    summ = {"error": f"wave_subprocess_exception:{exc}"}
+                else:
                     summ = None
-            abort, reason = should_abort_sequence(rc, summ)
-            results.append({"wave": w["id"], "rc": rc, "abort": abort, "reason": reason})
-            if abort:
-                report["aborted_at"] = w["id"]
-                report["abort_reason"] = reason
-                report["results"] = results
-                if args.json_out:
-                    args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-                print(json.dumps(report, indent=2, ensure_ascii=False))
-                return 1
-        report["results"] = results
-        if args.json_out:
-            args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-        print(json.dumps(report, indent=2, ensure_ascii=False))
-        return 0
+                    if sp.is_file():
+                        st_sp = sp.stat()
+                        if st_sp.st_mtime_ns != pre_mtime_ns or st_sp.st_mtime >= wave_start_ts:
+                            try:
+                                summ = json.loads(sp.read_text(encoding="utf-8"))
+                            except Exception:
+                                summ = {"error": "corrupt_summary_json"}
+                        else:
+                            summ = {"error": "stale_summary_json_not_updated"}
+                    else:
+                        summ = {"error": "missing_summary_json"}
+                abort, reason = should_abort_sequence(rc, summ)
+                results.append({"wave": w["id"], "rc": rc, "abort": abort, "reason": reason})
+                if abort:
+                    report["aborted_at"] = w["id"]
+                    report["abort_reason"] = reason
+                    report["results"] = results
+                    return _emit_report(1)
+            report["results"] = results
+            return _emit_report(0)
+        except Exception as exc:
+            report["error"] = f"orchestrator_exception:{exc}"
+            report["results"] = results
+            return _emit_report(1)
 
     if args.check_device:
         report["device_readonly"] = probe_device_readonly(
             args.src_root, require_clean_reboot=args.clean_reboot_after_abl
         )
 
-    out_txt = json.dumps(report, indent=2, ensure_ascii=False)
     if args.json_out:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(out_txt + "\n")
-    print(out_txt)
+        _write_json_atomic(args.json_out, report)
+    print(json.dumps(report, indent=2, ensure_ascii=False))
     if not preflight["ok"]:
         return 1
     if args.check_device and not report["device_readonly"]["cooldown_gate"]["eligible"]:

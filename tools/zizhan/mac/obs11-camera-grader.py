@@ -238,14 +238,28 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
     }
 
 
+def _find_media_tool(name: str) -> str:
+    import shutil
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/opt/homebrew/bin", "/usr/local/bin"):
+        cand = Path(prefix) / name
+        if cand.is_file():
+            return str(cand)
+    return name
+
+
 def analyze_png_metrics(image_path: Path) -> dict[str, Any]:
     """Compute central-crop luminance, Laplacian variance, gradient, RGB cast, and clipped-white fraction via ffmpeg."""
     if not image_path.is_file():
         return {"error": f"missing image: {image_path}"}
     try:
+        ffprobe_bin = _find_media_tool("ffprobe")
+        ffmpeg_bin = _find_media_tool("ffmpeg")
         pr = subprocess.run(
             [
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                ffprobe_bin, "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "stream=width,height", "-of", "csv=p=0", str(image_path),
             ],
             capture_output=True, text=True, check=True, timeout=15,
@@ -254,7 +268,7 @@ def analyze_png_metrics(image_path: Path) -> dict[str, Any]:
         cw, ch, cx, cy = int(w * 0.6), int(h * 0.6), int(w * 0.2), int(h * 0.18)
         raw_rgb = subprocess.run(
             [
-                "ffmpeg", "-v", "error", "-i", str(image_path),
+                ffmpeg_bin, "-v", "error", "-i", str(image_path),
                 "-vf", f"crop={cw}:{ch}:{cx}:{cy},format=rgb24",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
             ],
@@ -321,6 +335,7 @@ def grade_obs11(
     *,
     crashes_override: int | None = None,
     require_imx766: bool = True,
+    require_shot: bool = False,
 ) -> dict[str, Any]:
     """Produce structured OBS-11 verdict distinguishing dark hardware pass vs bright-scene pass."""
     hard_failures: list[str] = []
@@ -465,6 +480,8 @@ def grade_obs11(
             )
 
     # 5. Rendered screenshot sharpness & color balance checks (bright scene)
+    if require_shot and not is_dark_scene and shot_metrics is None:
+        bright_failures.append("missing_camera_screenshot")
     if shot_metrics and "error" not in shot_metrics and not is_dark_scene:
         sl = _parse_finite_float(shot_metrics.get("luma_mean", 0.0))
         lv = _parse_finite_float(shot_metrics.get("lap_var", 0.0))

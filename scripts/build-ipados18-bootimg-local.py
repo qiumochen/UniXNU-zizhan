@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 
 from pong_adt_contract import audit_adt, require_cpu_clusters
@@ -23,6 +24,34 @@ ROOT = Path(__file__).resolve().parents[2]
 DEVICE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DEVICE / 'scripts'))
 import pong_paths
+
+
+def _write_bytes_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_auth_blob_path(auth_blob_path):
+    if auth_blob_path is None or auth_blob_path.is_absolute():
+        return auth_blob_path
+    if auth_blob_path.exists():
+        return auth_blob_path.resolve()
+    if (DEVICE / auth_blob_path).exists():
+        return (DEVICE / auth_blob_path).resolve()
+    return ROOT / auth_blob_path
 
 
 def main():
@@ -114,11 +143,12 @@ def main():
     boot = out / 'pong-xnu-initial.img'
     if boot.exists():
         parser.error('Preserving the existing image; choose another --output-dir')
-    payload = out / 'stage/EFI/UniXNU'
+    stage_dir = out / 'stage'
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    payload = stage_dir / 'EFI/UniXNU'
     payload.mkdir(parents=True, exist_ok=True)
-    auth_blob_path = args.system_volume_auth_blob
-    if auth_blob_path is not None and not auth_blob_path.is_absolute():
-        auth_blob_path = ROOT / auth_blob_path
+    auth_blob_path = _resolve_auth_blob_path(args.system_volume_auth_blob)
     auth_blob = auth_blob_path.read_bytes() if auth_blob_path else None
     if not args.skip_image_verification and auth_blob is not None and (len(auth_blob) != 208 or
             struct.unpack_from('<4I', auth_blob) != (2, 0, 1, 32)):
@@ -185,18 +215,20 @@ def main():
         *(['--ufs-probe'] if args.ufs_probe else []),
         *(['--root-match-volume-uuid', args.root_match_volume_uuid]
           if args.root_match_volume_uuid else [])], check=True)
-    cpu_clusters = (require_cpu_clusters((payload / 'kernel.macho.adt').read_bytes(), args.cpus)
+    adt_bytes = (payload / 'kernel.macho.adt').read_bytes()
+    cpu_clusters = (require_cpu_clusters(adt_bytes, args.cpus)
                     if args.require_cpu_clusters else None)
     adt_audit = ({'status': 'skipped by request'} if args.skip_image_verification else
-                 audit_adt((payload / 'kernel.macho.adt').read_bytes(), boot_manifest=boot_manifest))
-    (out / 'adt-audit.json').write_text(json.dumps(adt_audit, indent=2) + '\n')
+                 audit_adt(adt_bytes, boot_manifest=boot_manifest))
+    _write_bytes_atomic(out / 'adt-audit.json', (json.dumps(adt_audit, indent=2) + '\n').encode())
     initrd_line = 'initrd = "Payloads/scratch-data.img"\n' if data_ramdisk else ''
     entry_title = 'iPadOS 18 (zizhan)' if (args.identity or 'ipad7-12').startswith('ipad') else 'Pong iOS 18 - iPhone 16 Pro'
-    (payload / 'unixnu.toml').write_text('version = 1\n[boot]\ntimeout = 3\n'
+    toml_bytes = ('version = 1\n[boot]\ntimeout = 3\n'
         'default = "pong-xnu"\n[kits]\nautoload = false\n[[driver]]\n'
         'path = "DarwinBoot24.efi"\nconnect = false\n[[entry]]\n'
         'id = "pong-xnu"\ntitle = "' + entry_title + '"\n'
-        'type = "xnu"\npath = "kernel.macho"\n' + initrd_line + 'args = "' + boot_args + '"\n')
+        'type = "xnu"\npath = "kernel.macho"\n' + initrd_line + 'args = "' + boot_args + '"\n').encode()
+    (payload / 'unixnu.toml').write_bytes(toml_bytes)
     fat = out / 'payload-fat.img'
     env = dict(os.environ, MTOOLS_SKIP_CHECK='1', TZ='UTC')
     subprocess.run(['mformat', '-C', '-T', str(args.fat_mib * 2048), '-v', 'PONGXNU18', '-i', str(fat), '::'], check=True, env=env)
@@ -205,14 +237,17 @@ def main():
     header = bytearray(4096)
     struct.pack_into('<8sIIQII', header, 0, b'PONGFAT1', 1, 4096, len(raw), zlib.crc32(raw), 0)
     ramdisk = bytes(header) + raw
-    (out / 'payload.ramdisk').write_bytes(ramdisk)
+    if len(ramdisk) > 0xFFFFFFFF:
+        raise ValueError('Packed ramdisk exceeds uint32 Android boot v4 limit')
+    _write_bytes_atomic(out / 'payload.ramdisk', ramdisk)
     template = args.template.read_bytes()
-    if template[:8] != b'ANDROID!' or struct.unpack_from('<I', template, 40)[0] != 4:
+    if len(template) < 4096 or template[:8] != b'ANDROID!' or struct.unpack_from('<I', template, 40)[0] != 4:
         raise ValueError('Expected Android boot v4')
     kernel_size, old_size = struct.unpack_from('<2I', template, 8)
     header_size = struct.unpack_from('<I', template, 20)[0]
-    if header_size != 1584:
-        raise ValueError('Expected Android boot v4 header_size 1584')
+    signature_size = struct.unpack_from('<I', template, 1580)[0]
+    if kernel_size == 0 or header_size != 1584 or signature_size not in (0, 4096):
+        raise ValueError('Expected valid Android boot v4 header_size 1584, non-zero kernel and signature_size 0/4096')
     page = lambda size: (size + 4095) & ~4095
     ramdisk_at = 4096 + page(kernel_size)
     signature_at = ramdisk_at + page(old_size)
@@ -235,19 +270,31 @@ def main():
         raise ValueError('Boot image container offsets are inconsistent')
     if image[ramdisk_at:ramdisk_at + 8] != b'PONGFAT1':
         raise ValueError('ramdisk is not the packed PONGFAT1 payload')
-    extracted = out / 'extracted-kernel.macho'
-    subprocess.run(['mcopy', '-i', str(fat), '-n', '::/EFI/UniXNU/kernel.macho', str(extracted)],
-                   check=True, env=env)
-    if extracted.read_bytes() != kernel:
-        raise ValueError('FAT kernel.macho does not match the XNU kernel')
-    extracted.unlink()
-    boot.write_bytes(image)
+    verify_entries = [
+        ('::/EFI/UniXNU/kernel.macho', kernel, 'kernel.macho'),
+        ('::/EFI/UniXNU/DarwinBoot24.efi', loader_bytes, 'DarwinBoot24.efi'),
+        ('::/EFI/UniXNU/kernel.macho.adt', adt_bytes, 'kernel.macho.adt'),
+        ('::/EFI/UniXNU/unixnu.toml', toml_bytes, 'unixnu.toml'),
+        ('::/EFI/UniXNU/pong-boot-manifest.json', boot_manifest, 'pong-boot-manifest.json'),
+    ]
+    if data_ramdisk:
+        verify_entries.append(('::/EFI/UniXNU/Payloads/scratch-data.img',
+                               (payload / 'Payloads/scratch-data.img').read_bytes(),
+                               'Payloads/scratch-data.img'))
+    with tempfile.TemporaryDirectory(prefix='pong-fat-verify-', dir=str(out)) as vdir:
+        for idx, (fat_path, expected, label) in enumerate(verify_entries):
+            extracted = Path(vdir) / f'item-{idx}'
+            subprocess.run(['mcopy', '-i', str(fat), '-n', fat_path, str(extracted)],
+                           check=True, env=env)
+            if extracted.read_bytes() != expected:
+                raise ValueError(f'FAT {label} does not match staged payload')
+    _write_bytes_atomic(boot, bytes(image))
     result = {'contains_xnu': True, 'prelinked': bool(report.get('prelink')), 'root_os_included': False,
         'cpu_clusters': cpu_clusters,
         'adt_audit': adt_audit, 'hardware_tested': False, 'partition_writes': False, 'image_bytes': len(image),
         'image_sha256': hashlib.sha256(image).hexdigest() if not args.skip_image_verification else None,
-        'kernel_sha256': report['kernel'].get('sha256'),
-        'loader_sha256': hashlib.sha256(args.loader.read_bytes()).hexdigest() if not args.skip_image_verification else None,
+        'kernel_sha256': (report.get('kernel') or {}).get('sha256'),
+        'loader_sha256': hashlib.sha256(loader_bytes).hexdigest() if not args.skip_image_verification else None,
         'template_sha256': hashlib.sha256(template).hexdigest() if not args.skip_image_verification else None,
         'image_verification': 'boot container checked; hashes skipped by request' if args.skip_image_verification else 'performed',
         'system_volume_auth_blob': 'included' if auth_blob is not None else 'absent',
@@ -264,7 +311,7 @@ def main():
         result['memory_profile'] = args.memory_profile
     if report.get('prelink'):
         result['prelink'] = report['prelink']
-    (out / 'build.json').write_text(json.dumps(result, indent=2) + '\n')
+    _write_bytes_atomic(out / 'build.json', (json.dumps(result, indent=2) + '\n').encode())
     print(boot)
 
 

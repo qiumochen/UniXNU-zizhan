@@ -495,6 +495,7 @@ uint32_t ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32
 /* As the DSP's own client builds it: the region follows the GPR header directly; the command header space trails the packet. */
 uint32_t ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t bytes)
 {
+    if (bytes == 0u || bytes > 0xfffff000u) { return 0; }
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_MEM_MAP);
     put16(&w, 3); put16(&w, 1); put32(&w, 0);                      /* shared 8-byte-aligned 4 KiB pool, one region, no flags */

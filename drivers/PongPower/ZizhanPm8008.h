@@ -67,20 +67,22 @@ typedef struct { unsigned ldo, mv; } ZizhanPm8008Rail;
 static const ZizhanPm8008Rail zizhan_pm8008_front_rails[2] = {{5, 1800}, {1, 1056}};
 
 static inline int zizhan_pm8008_rails_on(const ZizhanPm8008Ops *o, const ZizhanPm8008Rail *rails, unsigned n, unsigned *done) {
-  if (done) *done = 0;
+  if (done) { *done = 0; }
+  if (!rails && n) { return ZizhanPm8008Argument; }
   for (unsigned i = 0; i < n; ++i) {
     int rc = zizhan_pm8008_set_mv(o, rails[i].ldo, rails[i].mv);
-    if (!rc) rc = zizhan_pm8008_enable(o, rails[i].ldo, 1);
-    if (rc) return rc;
-    if (done) *done = i + 1;
+    if (!rc) { rc = zizhan_pm8008_enable(o, rails[i].ldo, 1); }
+    if (rc) { return rc; }
+    if (done) { *done = i + 1; }
   }
   return ZizhanPm8008Ok;
 }
 static inline int zizhan_pm8008_rails_off(const ZizhanPm8008Ops *o, const ZizhanPm8008Rail *rails, unsigned n) {
+  if (!rails && n) { return ZizhanPm8008Argument; }
   int first = ZizhanPm8008Ok;
   for (unsigned i = n; i-- > 0;) {   /* reverse; keep going so a later rail still gets switched off */
     const int rc = zizhan_pm8008_enable(o, rails[i].ldo, 0);
-    if (rc && !first) first = rc;
+    if (rc && !first) { first = rc; }
   }
   return first;
 }

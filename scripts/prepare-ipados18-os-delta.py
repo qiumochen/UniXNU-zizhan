@@ -3,9 +3,11 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,7 +16,22 @@ from sparsebundle import describe, snapshot, storage_for
 
 
 def dump(path, value):
-    path.write_text(json.dumps(value, indent=2) + '\n')
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(value, indent=2) + '\n').encode('utf-8')
+    fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def begin(a):
@@ -24,9 +41,11 @@ def begin(a):
     baseline = a.baseline_install.resolve()
     installed = json.loads(baseline.read_text())
     if installed.get('state') != 'complete' or not (
-            installed['completed'].get('OS') or installed.get('os_generation_complete')):
+            (installed.get('completed') or {}).get('OS') or installed.get('os_generation_complete')):
         raise RuntimeError('completed OS installation receipt required')
     os_window = next(w for w in installed['layout']['windows'] if w['name'] == 'OS')
+    if a.out.exists():
+        raise RuntimeError('output directory already exists: ' + str(a.out))
     if storage is None:
         if str(raw) != os_window['image'] or raw.stat().st_size != os_window['size']:
             raise RuntimeError('baseline does not describe this prepared raw OS')
@@ -44,7 +63,9 @@ def begin(a):
                        raw_base=str(raw), logical_bytes=size, band_bytes=band,
                        last_install=str(baseline), revision=baseline.parent.name,
                        pending=None)
-    if Path(storage['last_install']) != baseline or storage.get('pending'):
+    elif os_window['size'] != storage.get('logical_bytes'):
+        raise RuntimeError('baseline OS window size differs from registered sparsebundle logical_bytes')
+    if Path(storage['last_install']).resolve() != baseline or storage.get('pending'):
         raise RuntimeError('baseline differs from installed generation or update is pending')
     a.out.mkdir(parents=True, exist_ok=False)
     bands = snapshot(storage['image'])
@@ -53,8 +74,9 @@ def begin(a):
          geometry=installed['geometry'], window=os_window, image=storage['image'],
          band_bytes=storage['band_bytes'], logical_bytes=storage['logical_bytes'],
          bands=bands, created_utc=datetime.now(timezone.utc).isoformat()))
-    storage['pending'] = str(a.out.resolve())
-    dump(prepared / 'os-storage.json', storage)
+    persisted = {k: v for k, v in storage.items() if k != 'record'}
+    persisted['pending'] = str(a.out.resolve())
+    dump(prepared / 'os-storage.json', persisted)
     # ExFAT timestamps have coarse granularity. No image reads or hashes.
     time.sleep(2.2)
     print('OS write tracking ready; raw baseline retained', flush=True)
@@ -63,8 +85,21 @@ def begin(a):
 def finish(a):
     before = json.loads((a.out / 'before.json').read_text())
     storage = storage_for(a.prepared.resolve() / 'pong-ipados18-system.cdr')
-    if storage['pending'] != str(a.out.resolve()):
+    if storage is None:
+        raise RuntimeError('missing os-storage.json for prepared OS image')
+    if storage.get('pending') != str(a.out.resolve()):
         raise RuntimeError('update generation differs')
+    band_bytes = before.get('band_bytes')
+    logical_bytes = before.get('logical_bytes')
+    if (not isinstance(band_bytes, int) or band_bytes <= 0 or (band_bytes % (1 << 20)) != 0 or
+            not isinstance(logical_bytes, int) or logical_bytes <= 0 or (logical_bytes % 4096) != 0):
+        raise RuntimeError('invalid before.json band_bytes or logical_bytes geometry')
+    if (before.get('image') != storage.get('image') or
+            band_bytes != storage.get('band_bytes') or
+            logical_bytes != storage.get('logical_bytes') or
+            logical_bytes != (before.get('window') or {}).get('size') or
+            Path(before['base_install']).resolve() != Path(storage['last_install']).resolve()):
+        raise RuntimeError('before.json disagrees with os-storage.json metadata')
     current = snapshot(before['image'])
     changed = sorted(int(k, 16) for k in set(before['bands']) | set(current)
                      if before['bands'].get(k) != current.get(k))

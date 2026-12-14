@@ -37,6 +37,7 @@ extern "C" int zizhan_dsi_power_sequence(const uint8_t *dcs,const uint16_t *wait
     __attribute__((weak));
 extern "C" int pong_backlight_level(uint32_t *level) __attribute__((weak));
 extern "C" int pong_backlight_set(uint32_t level,uint32_t timeout_ms) __attribute__((weak));
+extern "C" void pong_backlight_set_muted(int muted) __attribute__((weak));
 extern "C" void pong_touch_set_paused(int paused) __attribute__((weak));
 extern "C" int zizhan_hall_follow_active(void) __attribute__((weak));
 extern "C" int zizhan_outer_lid_closed(void) __attribute__((weak));
@@ -135,6 +136,9 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
         } else if (!runtime.cover_saved_bl) {
           runtime.cover_saved_bl = 307u;
         }
+        if (pong_backlight_set_muted) {
+          pong_backlight_set_muted(1);
+        }
         (void)pong_backlight_set(0, 1000);
         const int dsi = zizhan_dsi_power_sequence(ZizhanDisplayOffCommands, ZizhanDisplayOffWaits, 2, 1);
         if (dsi == 0) {
@@ -149,6 +153,9 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
         } else {
           (void)zizhan_dsi_power_sequence(ZizhanDisplayOnCommands, ZizhanDisplayOnWaits, 2, 1);
           (void)pong_backlight_set(runtime.cover_saved_bl, 1000);
+          if (pong_backlight_set_muted) {
+            pong_backlight_set_muted(0);
+          }
           rc = -1;
           IOLog("ZIZHAN_DISPLAY_POWER: cover-mute FAIL target=off dsi=%d restored_bl=%u\n",
                 dsi, (unsigned)runtime.cover_saved_bl);
@@ -156,6 +163,9 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
       } else {
         runtime.cover_saved_bl = runtime.saved_level;
         runtime.cover_muted = 1;
+        if (pong_backlight_set_muted) {
+          pong_backlight_set_muted(1);
+        }
         if (pong_touch_set_paused) {
           pong_touch_set_paused(1);
         }
@@ -170,6 +180,9 @@ extern "C" int zizhan_inner_panel_cover_mute(int muted) {
       const int bl = (dsi == 0) ? pong_backlight_set(runtime.cover_saved_bl, 1000) : -1;
       if (dsi == 0) {
         runtime.cover_muted = 0;
+        if (pong_backlight_set_muted) {
+          pong_backlight_set_muted(0);
+        }
         if (pong_touch_set_paused) {
           pong_touch_set_paused(0);
         }
@@ -234,6 +247,9 @@ extern "C" int zizhan_display_power_request(uint32_t count,const uint64_t *in,
                                                         bytes, hall_active, lid_closed, fold_mode,
                                                         uptime_us(), &report, &auto_muted);
   __atomic_store_n(&state_mirror, (int)runtime.state.state, __ATOMIC_RELEASE);
+  if (pong_backlight_set_muted) {
+    pong_backlight_set_muted((runtime.cover_muted || runtime.state.state != ZizhanDisplayStateOn) ? 1 : 0);
+  }
   if (auto_muted) {
     if (pong_touch_set_paused) {
       pong_touch_set_paused(1);

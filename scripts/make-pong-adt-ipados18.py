@@ -14,6 +14,8 @@ import struct
 import zlib
 import uuid
 import hashlib
+import re
+import tempfile
 import time
 import importlib.util
 
@@ -49,6 +51,26 @@ GCC_UFS_PAGE = 0x00187000
 UFS_STREAM_ID = 0xE0
 UFS_SPI = 265
 CPU_AFFINITIES = [i << 8 for i in range(8)]
+CPU_CLUSTER_TYPES = {}
+_CHOSEN_BLOB_NAME_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+
+
+def _write_bytes_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_format2_hardware(path):
@@ -76,22 +98,50 @@ def load_format2_hardware(path):
           p.get('status',b'okay\0') in (b'okay\0',b'ok\0')]
     CPU_AFFINITIES=sorted(value(p,'reg') for p in cpus)
     # unixnu,cluster-type ("E"/"P") per affinity, as UniXNU's devicetree.py exports it (XNU reads 'E' or 'P' as an integer).
-    CPU_CLUSTER_TYPES={value(p,'reg'):p['unixnu,cluster-type'].rstrip(b'\0') for p in cpus if 'unixnu,cluster-type' in p}
-    if len(CPU_AFFINITIES)!=8 or CPU_AFFINITIES[0]!=0:
-        raise ValueError('This Pong profile requires its eight physical CPU affinities')
+    CPU_CLUSTER_TYPES = {}
+    for p in cpus:
+        if 'unixnu,cluster-type' in p:
+            ctype = p['unixnu,cluster-type'].rstrip(b'\0')
+            if ctype not in (b'E', b'P'):
+                raise ValueError('Invalid unixnu,cluster-type in hardware DTB')
+            CPU_CLUSTER_TYPES[value(p, 'reg')] = ctype
+    if len(CPU_AFFINITIES) != 8 or len(set(CPU_AFFINITIES)) != 8 or CPU_AFFINITIES[0] != 0:
+        raise ValueError('This Pong profile requires its eight distinct physical CPU affinities')
     memory=next(p for p in nodes.values() if p.get('device_type')==b'memory\0')
+    if len(memory.get('reg', b'')) < 8:
+        raise ValueError('Hardware DTB memory reg must be at least 8 bytes')
     DRAM_BASE=int.from_bytes(memory['reg'][:8],'big')
     ufs=next(p for p in nodes.values() if b'qcom,sm8475-ufshc\0' in p.get('compatible',b''))
+    if len(ufs.get('reg', b'')) < 16:
+        raise ValueError('Hardware DTB UFS reg must be at least 16 bytes')
     UFS_HC=int.from_bytes(ufs['reg'][:8],'big');UFS_HC_SIZE=int.from_bytes(ufs['reg'][8:16],'big')
     GCC_UFS_PAGE=value(ufs,'pong,gcc-ufs-page');UFS_STREAM_ID=value(ufs,'pong,smmu-stream-id')
     UFS_SPI=value(ufs,'pong,ufs-spi')
 
 
 def node(name, properties=(), children=()):
-    properties = [('name', name.encode() + b'\0'), *properties]
+    try:
+        name_bytes = name.encode('ascii')
+    except UnicodeEncodeError as exc:
+        raise ValueError('ADT node name must be ASCII: ' + repr(name)) from exc
+    if not name_bytes or b'/' in name_bytes or b'\0' in name_bytes:
+        raise ValueError('Invalid ADT node name: ' + repr(name))
+    properties = [('name', name_bytes + b'\0'), *properties]
+    seen_keys = set()
     result = struct.pack('<II', len(properties), len(children))
     for key, data in properties:
-        result += struct.pack('<32sI', key.encode(), len(data))
+        try:
+            key_bytes = key.encode('ascii')
+        except UnicodeEncodeError as exc:
+            raise ValueError('ADT property key must be ASCII: ' + repr(key)) from exc
+        if not key_bytes or len(key_bytes) > 31 or b'\0' in key_bytes:
+            raise ValueError('Invalid ADT property key: ' + repr(key))
+        if key in seen_keys:
+            raise ValueError('Duplicate ADT property key: ' + key)
+        if len(data) > 0xFFFFFFFF:
+            raise ValueError('ADT property exceeds uint32 length: ' + key)
+        seen_keys.add(key)
+        result += struct.pack('<32sI', key_bytes, len(data))
         result += data + bytes(-len(data) % 4)
     return result + b''.join(children)
 
@@ -190,6 +240,7 @@ def main():
         if len(system_volume_auth_blob) != 208 or struct.unpack_from('<4I', system_volume_auth_blob) != (2, 0, 1, 32):
             parser.error('--system-volume-auth-blob must be the pinned 208-byte 22H374 isys payload')
 
+    boot_manifest_bytes = args.boot_manifest.read_bytes() if args.boot_manifest else None
     # This is a per-image development-loader nonce, not a hardware UID1 nonce
     # or a claim of Apple personalization. Keep only its SHA-384 digest in DT.
     # Rebooting the same image reuses it; rebuilding rolls it.
@@ -238,8 +289,8 @@ def main():
         # here and inverts it for its AMNM runtime identifier. This describes
         # our loader policy, not an Apple silicon fuse or hardware identity.
         ('mix-n-match-prevention-status', struct.pack('<I', 0)),
-        *([('boot-manifest-hash', hashlib.sha384(args.boot_manifest.read_bytes()).digest())]
-          if args.boot_manifest else []),
+        *([('boot-manifest-hash', hashlib.sha384(boot_manifest_bytes).digest())]
+          if boot_manifest_bytes is not None else []),
         ('dram-base', struct.pack('<Q', DRAM_BASE)),
         ('dram-size', struct.pack('<Q', args.dram_size)),
         *([('darwinboot-memory-size', struct.pack('<Q', args.window_size))]
@@ -284,10 +335,11 @@ def main():
         # zizhan-boot-args: boot-args beyond DarwinBoot's 1024-byte command line (XNU patch 0035, pexpert/arm/pe_bootargs.c)
         # zizhan-sensors-fs: the sensor DSP's apps_std files (tools/zizhan/mac/sensors-fs-pack.py, drivers/PongPower/ZizhanSlpiStd.h)
         # zizhan-dbg-token: private LAN debug bearer token (XNU patch 0049, never exposed in kern.bootargs/IOLog)
-        if not (name.startswith('zizhan-bt-') or name in ('zizhan-boot-args','zizhan-sensors-fs','zizhan-dbg-token')) or not path:
+        if not ((name.startswith('zizhan-bt-') and len(name) > len('zizhan-bt-')) or
+                name in ('zizhan-boot-args','zizhan-sensors-fs','zizhan-dbg-token')) or not path:
             parser.error('--chosen-blob needs zizhan-bt-NAME=PATH, zizhan-boot-args=PATH, zizhan-sensors-fs=PATH or zizhan-dbg-token=PATH')
-        if len(name.encode('utf-8'))>=32:
-            parser.error('--chosen-blob name exceeds 31-byte ADT property limit: '+name)
+        if not _CHOSEN_BLOB_NAME_RE.match(name) or len(name.encode('ascii'))>=32:
+            parser.error('--chosen-blob name must be <=31 printable ASCII [A-Za-z0-9._-]: '+name)
         if name in seen_chosen_blobs:
             parser.error('duplicate --chosen-blob name: '+name)
         seen_chosen_blobs.add(name)
@@ -303,8 +355,13 @@ def main():
         chosen.append((name,data))
     bt_nodes=[]
     if args.bt_node:
-        mac=bytes(int(x,16) for x in args.bt_node.split(':'))
-        if len(mac)!=6 or not (mac[0]&2):parser.error('--bt-node needs a locally administered 6-byte MAC')
+        parts = args.bt_node.split(':')
+        try:
+            mac = bytes(int(x, 16) for x in parts)
+        except ValueError:
+            parser.error('--bt-node needs a locally administered unicast 6-byte MAC')
+        if len(mac) != 6 or not (mac[0] & 2) or (mac[0] & 1):
+            parser.error('--bt-node needs a locally administered unicast 6-byte MAC')
         # bluetoothd: IODeviceTree "bluetooth" + local-mac-address, then /dev/cu.bluetooth (H4).
         # Shaped like the restore's own J171 node (DeviceTree.j171ap: compatible bluetooth,n88, device_type bluetooth,
         # transport-encoding 3, vendor 0x5ac / product 0x12a0, profiles 0x2ffb, coex 2): BlueTool/marconi-bt only match that.
@@ -462,9 +519,8 @@ def main():
     # nonce subsystem requires CHMH even when the chip initializer allows AMNM.
     if not args.skip_image_verification:
         audit_adt(tree, require_manifest=bool(args.root_match_volume_uuid),
-                  boot_manifest=args.boot_manifest.read_bytes() if args.boot_manifest else None)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_bytes(tree)
+                  boot_manifest=boot_manifest_bytes)
+    _write_bytes_atomic(args.output, tree)
     print(f'Pong ADT: {len(tree)} bytes; cpu_count={args.cpus}; dram={args.dram_size:#x}; '
           f'window={args.window_size if args.window_size is not None else "DarwinBoot default"}; '
           f'packed-data-ramdisk={int(args.packed_data_ramdisk)}')

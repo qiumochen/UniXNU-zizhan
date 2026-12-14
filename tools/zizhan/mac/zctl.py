@@ -436,6 +436,8 @@ def build_health_report(status: dict[str, object], klog_bytes: bytes, label: str
         else {}
     )
     verdict = str(doc.get("overall_verdict") or doc.get("verdict") or "UNKNOWN")
+    telemetry_bg_crash_count = sum(1 for c in cards if c.get("category") == "TELEMETRY_BG_CRASH")
+    blocking_crash_count = len(cards) - telemetry_bg_crash_count
     return {
         "schema": "zizhan-health-v1",
         "verdict": verdict,
@@ -447,6 +449,8 @@ def build_health_report(status: dict[str, object], klog_bytes: bytes, label: str
         "wifi": wifi_info,
         "dhcp_tier": wifi_info.get("dhcp_tier"),
         "crash_count": len(cards),
+        "blocking_crash_count": blocking_crash_count,
+        "telemetry_bg_crash_count": telemetry_bg_crash_count,
         "crashes": [
             {
                 "process": c.get("process"),
@@ -492,12 +496,19 @@ def format_triage_markdown(rep: dict[str, object], source_name: str = "") -> str
 
 def format_health_human(rep: dict[str, object]) -> str:
     st = rep.get("status") if isinstance(rep.get("status"), dict) else {}
+    bd = rep.get("daemon_crash_breakdown") if isinstance(rep.get("daemon_crash_breakdown"), dict) else {}
+    tb_hits = int(bd.get("telemetry_bg_hits") or 0)
+    ui_hits = int(bd.get("ui_core_hits") or 0)
     lines = [
         f"=== Zizhan Health Report (verdict={rep.get('verdict')}) ===",
         format_status_human(st),
         f"Klog bytes:    {rep.get('klog_bytes')} B",
         f"Crashes:       {rep.get('crash_count')}",
     ]
+    if tb_hits > 0 or ui_hits > 0:
+        lines.append(
+            f"Daemon split:  ui_core={ui_hits} telemetry_bg={tb_hits} (non-blocking)"
+        )
     crashes = rep.get("crashes") if isinstance(rep.get("crashes"), list) else []
     for c in crashes:
         lines.append(

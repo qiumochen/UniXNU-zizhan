@@ -1253,6 +1253,64 @@ class TestZctlHealth(unittest.TestCase):
         finally:
             ap_mod.subprocess.check_output = orig_co
 
+    def test_phase68_health_analyticsd_non_blocking_vs_core_daemon_fail(self) -> None:
+        zctl = _load_zctl()
+        st = {
+            "uptime_ms": 91000,
+            "klog_total_bytes": 4096,
+            "pmsg_bytes": 128,
+            "autoreset_rem_s": 359,
+            "autoreset_pings": 68,
+            "batt_soc_pct": 100,
+            "batt_mv": 4372,
+            "batt_ma": 0,
+            "batt_charging": 0,
+            "lid_closed": 0,
+            "hall_override": -1,
+            "outer_active_view": 0,
+            "outer_w": 1080,
+            "outer_h": 2520,
+            "inner_display_pwr": 1,
+            "zc_flipped_tag": 911,
+            "inner_w": 2160,
+            "inner_h": 1916,
+            "cpu_thermal_lvl": 0,
+            "gpu_thermal_lvl": 0,
+            "user_present": False,
+            "hot_ui_state": 0,
+            "hot_ui_sb_execs": 0,
+            "hot_ui_rollbacks": 0,
+        }
+        analytics_klog = "\n".join(
+            [
+                "Darwin Kernel Version 24.6.0",
+                "com.apple.xpc.launchd|2026-12-14 19:26:17.712908 (system/com.apple.analyticsd [77]) <Notice>: exited due to SIGSEGV | sent by exc handler[77], ran for 14832ms",
+                "com.apple.xpc.launchd|2026-12-14 19:26:22.673524 (system/com.apple.analyticsd [248]) <Notice>: exited due to SIGSEGV | sent by exc handler[248], ran for 4955ms",
+                "com.apple.xpc.launchd|2026-12-14 19:26:29.526409 (system/com.apple.analyticsd [272]) <Notice>: exited due to SIGSEGV | sent by exc handler[272], ran for 6813ms",
+                "com.apple.xpc.launchd|2026-12-14 19:26:29.526710 (system/com.apple.analyticsd) <Notice>: Service only ran for 6 seconds. Pushing respawn out by 4 seconds.",
+            ]
+        ).encode("utf-8")
+        rep_ok = zctl.build_health_report(st, analytics_klog, label="wave1-analyticsd")
+        self.assertEqual(rep_ok["verdict"], "PASS")
+        self.assertEqual(rep_ok["crash_count"], 3)
+        self.assertEqual(rep_ok["blocking_crash_count"], 0)
+        self.assertEqual(rep_ok["telemetry_bg_crash_count"], 3)
+        self.assertEqual(rep_ok["daemon_crash_breakdown"]["ui_core_hits"], 0)
+        self.assertEqual(rep_ok["daemon_crash_breakdown"]["telemetry_bg_hits"], 3)
+        human = zctl.format_health_human(rep_ok)
+        self.assertIn("verdict=PASS", human)
+        self.assertIn("Daemon split:  ui_core=0 telemetry_bg=3 (non-blocking)", human)
+        self.assertIn("TELEMETRY_BG_CRASH", human)
+
+        # Core daemon crash MUST still fail health
+        core_klog = analytics_klog + (
+            b"\ncom.apple.xpc.launchd|2026-12-14 19:26:30.100000 (system/com.apple.backboardd [43]) <Notice>: exited due to SIGSEGV | ran for 9000ms\n"
+        )
+        rep_bad = zctl.build_health_report(st, core_klog, label="core-crash")
+        self.assertEqual(rep_bad["verdict"], "FAIL")
+        self.assertEqual(rep_bad["blocking_crash_count"], 1)
+        self.assertEqual(rep_bad["daemon_crash_breakdown"]["ui_core_hits"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

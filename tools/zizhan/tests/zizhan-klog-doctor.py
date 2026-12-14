@@ -1076,6 +1076,64 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(cam["phase57_audio_retry_ok"], 1)
             self.assertEqual(cam["phase57_audio_retry_procs"], ["Bilibili", "WebKit.GPU"])
 
+    def test_phase68_telemetry_bg_non_blocking_but_core_daemon_still_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-p68-") as td:
+            td_p = Path(td)
+            # 1. Pure Apple background telemetry crash + launchd throttle (Wave 1 analyticsd 3x SIGSEGV) -> PASS with visible warning
+            p_ok = td_p / "analyticsd_only.txt"
+            j_ok = td_p / "analyticsd_only.json"
+            p_ok.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "com.apple.xpc.launchd|2026-12-14 19:26:17.712908 (system/com.apple.analyticsd [77]) <Notice>: exited due to SIGSEGV | sent by exc handler[77], ran for 14832ms",
+                        "com.apple.xpc.launchd|2026-12-14 19:26:22.673524 (system/com.apple.analyticsd [248]) <Notice>: exited due to SIGSEGV | sent by exc handler[248], ran for 4955ms",
+                        "com.apple.xpc.launchd|2026-12-14 19:26:29.526409 (system/com.apple.analyticsd [272]) <Notice>: exited due to SIGSEGV | sent by exc handler[272], ran for 6813ms",
+                        "com.apple.xpc.launchd|2026-12-14 19:26:29.526710 (system/com.apple.analyticsd) <Notice>: Service only ran for 6 seconds. Pushing respawn out by 4 seconds.",
+                    ]
+                )
+            )
+            r_ok = self._run_doctor([str(p_ok), "--json", str(j_ok), "--quiet"])
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            d_ok = json.loads(j_ok.read_text(encoding="utf-8"))
+            self.assertEqual(d_ok["overall_verdict"], "PASS")
+            self.assertEqual(d_ok["redlines"]["total_redline_hits"], 0)
+            self.assertEqual(d_ok["redlines"]["categories"]["core_daemon_crash"]["count"], 0)
+            self.assertEqual(d_ok["redlines"]["categories"]["launchd_throttle"]["count"], 0)
+            bd_ok = d_ok["redlines"]["daemon_crash_breakdown"]
+            self.assertEqual(bd_ok["ui_core_hits"], 0)
+            self.assertEqual(bd_ok["telemetry_bg_hits"], 3)
+            self.assertEqual(bd_ok["telemetry_bg_throttle_hits"], 1)
+            self.assertTrue(bd_ok["telemetry_bg_non_blocking"])
+            self.assertEqual(len(bd_ok["telemetry_bg_samples"]), 4)
+            self.assertTrue(any("telemetry_bg crash=3, throttle=1" in w for w in d_ok.get("warnings", [])))
+
+            # 2. Real core daemon crash or throttle alongside analyticsd MUST STILL FAIL
+            for proc_line, expected_cat in [
+                (
+                    "com.apple.xpc.launchd|2026-12-14 19:26:30.000000 (system/com.apple.backboardd [43]) <Notice>: exited due to SIGSEGV | ran for 5000ms",
+                    "core_daemon_crash",
+                ),
+                (
+                    "com.apple.xpc.launchd|2026-12-14 19:26:31.000000 (user/501/com.apple.audiomxd) <Notice>: Service only ran for 2 seconds. Pushing respawn out by 8 seconds.",
+                    "launchd_throttle",
+                ),
+            ]:
+                p_bad = td_p / f"bad_{expected_cat}.txt"
+                j_bad = td_p / f"bad_{expected_cat}.json"
+                p_bad.write_bytes(
+                    build_synthetic_klog(
+                        extra_lines=[
+                            "com.apple.xpc.launchd|2026-12-14 19:26:17.712908 (system/com.apple.analyticsd [77]) <Notice>: exited due to SIGSEGV | ran for 14832ms",
+                            proc_line,
+                        ]
+                    )
+                )
+                r_bad = self._run_doctor([str(p_bad), "--json", str(j_bad), "--quiet"])
+                self.assertEqual(r_bad.returncode, 1)
+                d_bad = json.loads(j_bad.read_text(encoding="utf-8"))
+                self.assertEqual(d_bad["overall_verdict"], "FAIL")
+                self.assertEqual(d_bad["redlines"]["categories"][expected_cat]["count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

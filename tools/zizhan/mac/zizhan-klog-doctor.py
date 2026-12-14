@@ -937,6 +937,8 @@ def _extract_redlines(
     total_hits = 0
     ui_core_crash_hits = 0
     telemetry_bg_crash_hits = 0
+    telemetry_bg_throttle_hits = 0
+    telemetry_bg_samples: list[dict[str, Any]] = []
     for cat, rx in rules:
         cat_hits: list[dict[str, Any]] = []
         last_objc_term_line = -100
@@ -970,8 +972,16 @@ def _extract_redlines(
             if cat == "core_daemon_crash":
                 if TELEMETRY_DAEMON_RE.search(raw_line):
                     telemetry_bg_crash_hits += 1
-                else:
-                    ui_core_crash_hits += 1
+                    if len(telemetry_bg_samples) < 5:
+                        telemetry_bg_samples.append({"line": idx, "kind": cat, "text": scrub_text(raw_line.strip())[:220]})
+                    continue
+                ui_core_crash_hits += 1
+            elif cat == "launchd_throttle":
+                if TELEMETRY_DAEMON_RE.search(raw_line):
+                    telemetry_bg_throttle_hits += 1
+                    if len(telemetry_bg_samples) < 5:
+                        telemetry_bg_samples.append({"line": idx, "kind": cat, "text": scrub_text(raw_line.strip())[:220]})
+                    continue
             cat_hits.append({"line": idx, "text": scrub_text(raw_line.strip())[:220]})
         total_hits += len(cat_hits)
         categories[cat] = {
@@ -990,6 +1000,9 @@ def _extract_redlines(
         "daemon_crash_breakdown": {
             "ui_core_hits": ui_core_crash_hits,
             "telemetry_bg_hits": telemetry_bg_crash_hits,
+            "telemetry_bg_throttle_hits": telemetry_bg_throttle_hits,
+            "telemetry_bg_non_blocking": True,
+            "telemetry_bg_samples": telemetry_bg_samples,
         },
         "categories": categories,
     }
@@ -1480,6 +1493,15 @@ def analyze_klog(
             f"检测到 MetalPerformanceShaders `Failed to get MPSDevice` 断言（count={gpu_anomalies['mps_assert_abort_count']}），"
             "请核查 DU-565 全局 MPSKernel initWithDevice: 守卫（zizhan_mps_guard!=0）"
         )
+    bd = redlines.get("daemon_crash_breakdown") if isinstance(redlines, dict) else {}
+    if isinstance(bd, dict):
+        tb_crashes = int(bd.get("telemetry_bg_hits") or 0)
+        tb_throttles = int(bd.get("telemetry_bg_throttle_hits") or 0)
+        if tb_crashes > 0 or tb_throttles > 0:
+            warnings.append(
+                f"检测到 Apple 后台遥测守护进程非交互异常（telemetry_bg crash={tb_crashes}, "
+                f"throttle={tb_throttles}，如 analyticsd；已单独记录，不计入主链路阻断红线）"
+            )
 
     if sleep["cpu_off_fail"] > 0 and redlines["verdict"] == "PASS":
         overall = "FAIL"

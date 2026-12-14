@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import select
 import socket
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 import urllib.error
 import urllib.request
 
@@ -357,18 +359,150 @@ def verify_handoff_hashes(src_root: Path) -> dict:
     return {"ok": len(mismatches) == 0, "checked": checked, "mismatches": mismatches}
 
 
-def offline_diagnose(src_root: Path) -> dict:
-    """DU-198: Pure-offline host + rollback + front USB-C diagnostic summary (zero fastboot/USB calls)."""
+FRONT_USBC_PORT_NAMES: tuple[str, ...] = ("Port-USB-C@5", "Port-USB-C@6")
+
+
+def _iter_ioport_nodes(obj: Any):
+    """Yield dict nodes from an `ioreg -a` XML plist tree."""
+    if isinstance(obj, list):
+        for item in obj:
+            yield from _iter_ioport_nodes(item)
+    elif isinstance(obj, dict):
+        yield obj
+        children = obj.get("IORegistryEntryChildren")
+        if isinstance(children, list):
+            for ch in children:
+                yield from _iter_ioport_nodes(ch)
+
+
+def parse_ioaccessory_usbc_ports(plist_bytes: bytes) -> dict[str, Any]:
+    """Parse `ioreg -r -c IOPort -a` XML plist for IOAccessoryManager USB-C ports (incl. Port-USB-C@5/@6).
+
+    On Mac Studio, front USB-C ports appear as IOPort entries owned by `com.apple.iokit.IOAccessoryManager`
+    (`Port-USB-C@5` and `Port-USB-C@6`). Checking `ConnectionActive` / `TransportsActive` directly via
+    IOAccessoryManager catches physical cable presence even when Android `dwc3` reports false `DISCONNECTED`
+    and `com.apple.usb` has not enumerated the gadget.
+    """
+    if not plist_bytes or not plist_bytes.strip():
+        return {"available": False, "error": "empty_ioreg_plist", "ports": [], "front_usbc_ports": [], "front_usbc_connected": None, "front_usbc_active_ports": [], "any_usbc_connected": None}
+    try:
+        parsed = plistlib.loads(plist_bytes)
+    except Exception as exc:
+        return {"available": False, "error": f"invalid_ioreg_plist: {exc}", "ports": [], "front_usbc_ports": [], "front_usbc_connected": None, "front_usbc_active_ports": [], "any_usbc_connected": None}
+    if not isinstance(parsed, (list, dict)):
+        return {"available": False, "error": "unexpected_plist_root", "ports": [], "front_usbc_ports": [], "front_usbc_connected": None, "front_usbc_active_ports": [], "any_usbc_connected": None}
+
+    ports: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for node in _iter_ioport_nodes(parsed):
+        desc = str(node.get("PortDescription") or node.get("Description") or node.get("IORegistryEntryName") or "")
+        ptype_desc = str(node.get("PortTypeDescription") or "")
+        bundle_id = str(node.get("CFBundleIdentifier") or node.get("CFBundleIdentifierKernel") or "")
+        is_usbc = desc.startswith("Port-USB-C@") or ptype_desc == "USB-C"
+        if not is_usbc:
+            continue
+        if desc in seen_names:
+            continue
+        seen_names.add(desc)
+        pnum = node.get("PortNumber")
+        port_num = int(pnum) if isinstance(pnum, int) and not isinstance(pnum, bool) else None
+        conn_active = bool(node.get("ConnectionActive")) if "ConnectionActive" in node else False
+        conn_cnt_raw = node.get("ConnectionCount")
+        conn_count = int(conn_cnt_raw) if isinstance(conn_cnt_raw, int) and not isinstance(conn_cnt_raw, bool) else None
+        transports_active = [str(x) for x in node.get("TransportsActive", [])] if isinstance(node.get("TransportsActive"), list) else []
+        transports_supported = [str(x) for x in node.get("TransportsSupported", [])] if isinstance(node.get("TransportsSupported"), list) else []
+        plug_ev_raw = node.get("Plug Event Count")
+        plug_ev = int(plug_ev_raw) if isinstance(plug_ev_raw, int) and not isinstance(plug_ev_raw, bool) else None
+        oc_raw = node.get("Overcurrent Count")
+        oc_cnt = int(oc_raw) if isinstance(oc_raw, int) and not isinstance(oc_raw, bool) else None
+        ports.append(
+            {
+                "port": desc,
+                "port_number": port_num,
+                "io_class": str(node.get("IOClass") or ""),
+                "bundle_id": bundle_id,
+                "built_in": bool(node.get("BuiltIn")) if "BuiltIn" in node else None,
+                "connection_active": conn_active,
+                "connection_count": conn_count,
+                "transports_active": transports_active,
+                "transports_supported": transports_supported,
+                "plug_event_count": plug_ev,
+                "overcurrent_count": oc_cnt,
+                "is_front_usbc": desc in FRONT_USBC_PORT_NAMES,
+            }
+        )
+
+    ports.sort(key=lambda p: (p["port_number"] if p["port_number"] is not None else 999, p["port"]))
+    front_ports = [p for p in ports if p["is_front_usbc"]]
+    front_active = [p["port"] for p in front_ports if p["connection_active"]]
+    return {
+        "available": True,
+        "ports": ports,
+        "front_usbc_ports": front_ports,
+        "front_usbc_connected": any(p["connection_active"] for p in front_ports) if front_ports else None,
+        "front_usbc_active_ports": front_active,
+        "any_usbc_connected": any(p["connection_active"] for p in ports) if ports else None,
+    }
+
+
+def probe_ioaccessory_usbc_ports(timeout: float = 4.0) -> dict[str, Any]:
+    """Read-only macOS IOKit probe for IOAccessoryManager / IOPort USB-C ports (zero USB/ADB/fastboot I/O)."""
+    if sys.platform != "darwin":
+        return {
+            "available": False,
+            "reason": f"non_darwin_platform:{sys.platform}",
+            "ports": [],
+            "front_usbc_ports": [],
+            "front_usbc_connected": None,
+            "front_usbc_active_ports": [],
+            "any_usbc_connected": None,
+        }
+    ioreg_bin = "/usr/sbin/ioreg" if Path("/usr/sbin/ioreg").is_file() else "ioreg"
+    try:
+        res = subprocess.run(
+            [ioreg_bin, "-r", "-c", "IOPort", "-a"],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "available": False,
+            "reason": f"ioreg_error:{exc}",
+            "ports": [],
+            "front_usbc_ports": [],
+            "front_usbc_connected": None,
+            "front_usbc_active_ports": [],
+            "any_usbc_connected": None,
+        }
+    if res.returncode != 0:
+        return {
+            "available": False,
+            "reason": f"ioreg_rc_{res.returncode}",
+            "ports": [],
+            "front_usbc_ports": [],
+            "front_usbc_connected": None,
+            "front_usbc_active_ports": [],
+            "any_usbc_connected": None,
+        }
+    return parse_ioaccessory_usbc_ports(res.stdout)
+
+
+def offline_diagnose(src_root: Path, *, ioaccessory_probe: dict[str, Any] | None = None) -> dict:
+    """DU-198: Pure-offline host + rollback + front USB-C IOAccessoryManager diagnostic summary (zero fastboot/USB calls)."""
     audit = audit_rollback(src_root, check_device=False)
+    ioacc = ioaccessory_probe if ioaccessory_probe is not None else probe_ioaccessory_usbc_ports()
     return {
         "schema": "zizhan-lan-rescue-diagnose-v1",
         "ok": audit["ok"],
         "host_anchors": audit["host_anchors"],
         "handoff_consistency": audit["handoff_consistency"],
+        "ioaccessory_usbc": ioacc,
         "usb_fastboot_recovery_steps": [
             "若 usb-attach.py 报 NO_FASTBOOT 且 kPortStatConnectCount=0，立即停止重试 fastboot/uhubctl。",
             "先通过 lan-rescue.py status 确认手机在干净 Android 下电量与温度正常。",
-            "物理拔下前面板 USB-C 线缆静置 3-5 秒后再插回前面板 USB-C 端口，并执行 usbkick.sh remember。",
+            "核对本机 IOAccessoryManager (IOPort Port-USB-C@5/@6) ConnectionActive：若物理已连但 Android dwc3 报假 DISCONNECTED / 无有线 ADB，先执行 lan-rescue.py recover-usb 软复位恢复，避免仅靠 com.apple.usb 漏判物理重插。",
+            "若 IOAccessoryManager 显示前面板双口均未连接或 recover-usb 后仍无有线 ADB，物理拔下前面板 USB-C 线缆静置 3-5 秒后再插回前面板 USB-C 端口，并执行 usbkick.sh remember。",
         ],
     }
 
@@ -618,11 +752,13 @@ def preflight_host(
     android_uptime_s: float | None = None,
     check_wired_adb: bool = False,
     auto_uptime: dict[str, Any] | None = None,
+    ioaccessory_probe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """DU-287/DU-364/DU-431/DU-538/DU-641: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, USB cooldown)."""
+    """DU-287/DU-364/DU-431/DU-538/DU-641: Read-only host environment preflight (free disk, toolchain, sealed anchors, handoff hashes, IOAccessoryManager USB-C, USB cooldown)."""
     import shutil
 
-    diag = offline_diagnose(src_root)
+    diag = offline_diagnose(src_root, ioaccessory_probe=ioaccessory_probe)
+    ioacc = diag["ioaccessory_usbc"]
     disk_target = src_root if src_root.exists() else Path.home()
     du = shutil.disk_usage(disk_target)
     free_gib = round(du.free / (1024**3), 2)
@@ -638,6 +774,24 @@ def preflight_host(
         wired_serials = probe_wired_adb_devices()
         if wired_serials is not None:
             wired_present = len(wired_serials) > 0
+    suspected_dwc3_false_disconnect = bool(
+        check_wired_adb
+        and wired_present is False
+        and ioacc.get("available") is True
+        and ioacc.get("front_usbc_connected") is True
+    )
+    ioacc_out = dict(ioacc)
+    ioacc_out["suspected_dwc3_false_disconnect"] = suspected_dwc3_false_disconnect
+    if suspected_dwc3_false_disconnect:
+        active_ports = ",".join(ioacc.get("front_usbc_active_ports") or [])
+        ioacc_out["recovery_hint"] = (
+            f"ioaccessory_front_usbc_connected({active_ports})_but_wired_adb_absent:try_lan_rescue_recover_usb"
+        )
+    else:
+        ioacc_out["recovery_hint"] = ""
+    cooldown = assess_usb_cooldown(
+        src_root, android_uptime_s=android_uptime_s, wired_adb_present=wired_present
+    )
     out: dict[str, Any] = {
         "schema": "zizhan-host-preflight-v1",
         "ok": bool(diag["ok"] and disk_ok and tools_found["python3"]),
@@ -645,12 +799,15 @@ def preflight_host(
         "min_free_gib": min_free_gib,
         "disk_ok": disk_ok,
         "tools": tools_found,
-        "wired_adb": {"checked": check_wired_adb, "present": wired_present, "count": len(wired_serials) if wired_serials is not None else None},
+        "wired_adb": {
+            "checked": check_wired_adb,
+            "present": wired_present,
+            "count": len(wired_serials) if wired_serials is not None else None,
+        },
+        "ioaccessory_usbc": ioacc_out,
         "host_anchors": diag["host_anchors"],
         "handoff_consistency": diag["handoff_consistency"],
-        "usb_cooldown": assess_usb_cooldown(
-            src_root, android_uptime_s=android_uptime_s, wired_adb_present=wired_present
-        ),
+        "usb_cooldown": cooldown,
     }
     if auto_uptime is not None:
         out["auto_uptime"] = auto_uptime

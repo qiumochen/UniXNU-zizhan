@@ -489,6 +489,101 @@ def main() -> None:
             assert au_off["auto_uptime"]["requested"] is True
             assert au_off["auto_uptime"]["resolved"] is False
             assert au_off["auto_uptime"]["uptime_s"] is None
+
+            # 8. Phase 68: IOAccessoryManager (IOPort Port-USB-C@5/@6) parser & false-dwc3-disconnect detection
+            import importlib.util
+            import plistlib
+
+            spec = importlib.util.spec_from_file_location("lan_rescue_p68", SCRIPT)
+            assert spec is not None and spec.loader is not None
+            lr_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(lr_mod)
+
+            sample_plist = plistlib.dumps(
+                [
+                    {
+                        "PortDescription": "Port-SD Card@1",
+                        "PortTypeDescription": "SD Card",
+                        "PortNumber": 1,
+                        "ConnectionActive": False,
+                        "ConnectionCount": 0,
+                    },
+                    {
+                        "PortDescription": "Port-USB-C@1",
+                        "PortTypeDescription": "USB-C",
+                        "IOClass": "AppleHPMInterfaceType10",
+                        "CFBundleIdentifier": "com.apple.driver.AppleHPM",
+                        "PortNumber": 1,
+                        "BuiltIn": True,
+                        "ConnectionActive": False,
+                        "ConnectionCount": 0,
+                        "Plug Event Count": 1,
+                        "Overcurrent Count": 0,
+                        "TransportsActive": [],
+                        "TransportsSupported": ["CC", "USB2", "USB3"],
+                    },
+                    {
+                        "PortDescription": "Port-USB-C@5",
+                        "PortTypeDescription": "USB-C",
+                        "IOClass": "IOPort",
+                        "CFBundleIdentifier": "com.apple.iokit.IOAccessoryManager",
+                        "PortNumber": 5,
+                        "BuiltIn": True,
+                        "ConnectionActive": False,
+                        "ConnectionCount": 346,
+                        "TransportsActive": [],
+                        "TransportsSupported": ["USB2", "USB3"],
+                    },
+                    {
+                        "PortDescription": "Port-USB-C@6",
+                        "PortTypeDescription": "USB-C",
+                        "IOClass": "IOPort",
+                        "CFBundleIdentifier": "com.apple.iokit.IOAccessoryManager",
+                        "PortNumber": 6,
+                        "BuiltIn": True,
+                        "ConnectionActive": True,
+                        "ConnectionCount": 1076,
+                        "TransportsActive": ["USB2"],
+                        "TransportsSupported": ["USB2", "USB3"],
+                    },
+                ]
+            )
+            parsed_ioacc = lr_mod.parse_ioaccessory_usbc_ports(sample_plist)
+            assert parsed_ioacc["available"] is True, parsed_ioacc
+            assert len(parsed_ioacc["ports"]) == 3
+            assert len(parsed_ioacc["front_usbc_ports"]) == 2
+            assert parsed_ioacc["front_usbc_connected"] is True
+            assert parsed_ioacc["front_usbc_active_ports"] == ["Port-USB-C@6"]
+            assert parsed_ioacc["any_usbc_connected"] is True
+
+            # Malformed/empty plist degrades cleanly without crashing
+            bad_ioacc = lr_mod.parse_ioaccessory_usbc_ports(b"not-a-plist")
+            assert bad_ioacc["available"] is False and "invalid_ioreg_plist" in bad_ioacc["error"]
+            empty_ioacc = lr_mod.parse_ioaccessory_usbc_ports(b"")
+            assert empty_ioacc["available"] is False and empty_ioacc["error"] == "empty_ioreg_plist"
+
+            # offline_diagnose & preflight_host expose ioaccessory_usbc and flag suspected dwc3 false disconnect
+            diag_doc = lr_mod.offline_diagnose(root, ioaccessory_probe=parsed_ioacc)
+            assert diag_doc["ok"] is True
+            assert diag_doc["ioaccessory_usbc"]["front_usbc_connected"] is True
+            assert any("IOAccessoryManager" in s for s in diag_doc["usb_fastboot_recovery_steps"])
+
+            orig_probe_adb = lr_mod.probe_wired_adb_devices
+            try:
+                lr_mod.probe_wired_adb_devices = lambda *a, **kw: []
+                pf_dwc3 = lr_mod.preflight_host(
+                    root,
+                    android_uptime_s=2600.0,
+                    check_wired_adb=True,
+                    ioaccessory_probe=parsed_ioacc,
+                )
+                assert pf_dwc3["ok"] is True
+                assert pf_dwc3["wired_adb"] == {"checked": True, "present": False, "count": 0}
+                assert pf_dwc3["ioaccessory_usbc"]["suspected_dwc3_false_disconnect"] is True
+                assert "ioaccessory_front_usbc_connected(Port-USB-C@6)_but_wired_adb_absent" in pf_dwc3["ioaccessory_usbc"]["recovery_hint"]
+                assert pf_dwc3["usb_cooldown"]["recommended_action"] == "check_wired_usb_or_replug"
+            finally:
+                lr_mod.probe_wired_adb_devices = orig_probe_adb
     finally:
         srv.shutdown()
         srv.server_close()

@@ -79,13 +79,14 @@ int qcom_smem_find(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t it
     }
     /* Cached items: each entry sits at the end of its cache line slot, its data right below it. */
     const uint32_t header = align_up(ENTRY, p->cacheline), last = rd(smem, p->offset + 16);
-    if (p->size < header) return QcomSmemCorrupt;
+    if (p->size < header || last > p->size) return QcomSmemCorrupt;
     uint32_t e = p->size - header;
     while (e > last) {
         const uint32_t w0 = rd(smem, p->offset + e), bytes = rd(smem, p->offset + e + 4), pads = rd(smem, p->offset + e + 8);
-        if ((w0 & 0xffff) != CANARY || bytes > e || (pads & 0xffff) > bytes) return QcomSmemCorrupt;
+        if ((w0 & 0xffff) != CANARY || bytes > e - last || (pads & 0xffff) > bytes) return QcomSmemCorrupt;
         if ((w0 >> 16) == item) {*offset = p->offset + e - bytes; *size = bytes - (pads & 0xffff); return QcomSmemOk;}
-        if (e < bytes + header) return QcomSmemCorrupt;
+        if (e - bytes == last) break;
+        if (e - bytes < header) return QcomSmemCorrupt;
         e -= bytes + header;
     }
     return QcomSmemMissing;
@@ -99,14 +100,17 @@ int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t i
     if (found) return QcomSmemExists;
     uint32_t offset, bytes;
     if (qcom_smem_find(smem, p, item, &offset, &bytes) == QcomSmemOk) return QcomSmemExists;
-    const uint32_t aligned = align_up(size, 8), need = ENTRY + aligned;
-    if (!size || aligned < size || (uint64_t)at + need > rd(smem, p->offset + 16)) return QcomSmemNoSpace;
+    const uint32_t aligned = align_up(size, 8);
+    const uint64_t need = (uint64_t)ENTRY + aligned;
+    const uint32_t free_cached = rd(smem, p->offset + 16);
+    if (!size || aligned < size || free_cached > p->size || at > free_cached || need > (uint64_t)(free_cached - at))
+        return QcomSmemNoSpace;
     qcom_smem_write32(smem, p->offset + at, CANARY | (uint32_t)item << 16);
     qcom_smem_write32(smem, p->offset + at + 4, aligned);
     qcom_smem_write32(smem, p->offset + at + 8, aligned - size);  /* padding_data, padding_header 0 */
     qcom_smem_write32(smem, p->offset + at + 12, 0);
     for (uint32_t i = 0; i < aligned; i += 4) qcom_smem_write32(smem, p->offset + at + ENTRY + i, 0);
     /* The entry is complete before the free mark moves over it. */
-    qcom_smem_write32(smem, p->offset + 12, at + need);
+    qcom_smem_write32(smem, p->offset + 12, at + (uint32_t)need);
     return QcomSmemOk;
 }

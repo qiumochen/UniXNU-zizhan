@@ -831,17 +831,18 @@ static void brightness18_image(const struct mach_header *header,intptr_t slide)
 /* 22H374 CoreBrightness CBSliderCommitTelemetry crash guard (zizhan-cb-cm-guard18.h).
  * Opt-out: zizhan_cb_telemetry_guard=0. */
 static atomic_bool cb_telemetry_installed;
-static ptrdiff_t cb_telemetry_container_ivar_off = -1;
-static IMP cb_telemetry_add_original;
-static IMP cb_telemetry_fill_original;
+static _Atomic(ptrdiff_t) cb_telemetry_container_ivar_off = -1;
+static _Atomic(IMP) cb_telemetry_add_original;
+static _Atomic(IMP) cb_telemetry_fill_original;
 
 static bool cb_telemetry_props_unsafe(id self)
 {
-    if (!self || cb_telemetry_container_ivar_off < 0) {
+    const ptrdiff_t ivar_off = atomic_load_explicit(&cb_telemetry_container_ivar_off, memory_order_acquire);
+    if (!self || ivar_off < 0) {
         return false;
     }
     id container = nil;
-    memcpy(&container, (const char *)self + cb_telemetry_container_ivar_off, sizeof(container));
+    memcpy(&container, (const char *)self + ivar_off, sizeof(container));
     if (!container) {
         return false;
     }
@@ -887,8 +888,9 @@ static void cb_telemetry_add_guarded(
     if (cb_telemetry_props_unsafe(self)) {
         return;
     }
-    if (cb_telemetry_add_original) {
-        ((void(*)(id, SEL, int64_t, float, float, struct zizhan_cb_tracked_state))cb_telemetry_add_original)(
+    IMP orig = atomic_load_explicit(&cb_telemetry_add_original, memory_order_acquire);
+    if (orig) {
+        ((void(*)(id, SEL, int64_t, float, float, struct zizhan_cb_tracked_state))orig)(
             self, _cmd, ts, slider, apce, state);
     }
 }
@@ -899,8 +901,9 @@ static void cb_telemetry_fill_guarded(
     if (cb_telemetry_props_unsafe(self)) {
         return;
     }
-    if (cb_telemetry_fill_original) {
-        ((void(*)(id, SEL, void *, int64_t, float, float, struct zizhan_cb_tracked_state))cb_telemetry_fill_original)(
+    IMP orig = atomic_load_explicit(&cb_telemetry_fill_original, memory_order_acquire);
+    if (orig) {
+        ((void(*)(id, SEL, void *, int64_t, float, float, struct zizhan_cb_tracked_state))orig)(
             self, _cmd, entry, ts, slider, apce, state);
     }
 }
@@ -928,24 +931,34 @@ static void cb_slider_telemetry_policy(void)
     if (atomic_exchange_explicit(&cb_telemetry_installed, true, memory_order_acq_rel)) {
         return;
     }
-    cb_telemetry_container_ivar_off = ivar_getOffset(iv);
+    const ptrdiff_t ivar_off = ivar_getOffset(iv);
+    atomic_store_explicit(&cb_telemetry_container_ivar_off, ivar_off, memory_order_release);
     if (add_m) {
-        cb_telemetry_add_original = method_setImplementation(add_m, (IMP)cb_telemetry_add_guarded);
+        IMP prev = method_getImplementation(add_m);
+        if (prev && prev != (IMP)cb_telemetry_add_guarded) {
+            atomic_store_explicit(&cb_telemetry_add_original, prev, memory_order_release);
+            (void)method_setImplementation(add_m, (IMP)cb_telemetry_add_guarded);
+        }
     }
     if (fill_m) {
-        cb_telemetry_fill_original = method_setImplementation(fill_m, (IMP)cb_telemetry_fill_guarded);
+        IMP prev = method_getImplementation(fill_m);
+        if (prev && prev != (IMP)cb_telemetry_fill_guarded) {
+            atomic_store_explicit(&cb_telemetry_fill_original, prev, memory_order_release);
+            (void)method_setImplementation(fill_m, (IMP)cb_telemetry_fill_guarded);
+        }
     }
     fprintf(stderr, "ZIZHAN_CB_TELEMETRY: installed guard on CBSliderCommitTelemetry (ivar_off=%td add=%d fill=%d)\n",
-            cb_telemetry_container_ivar_off, add_m ? 1 : 0, fill_m ? 1 : 0);
+            ivar_off, add_m ? 1 : 0, fill_m ? 1 : 0);
 }
 
 /* 22H374 CoreMotion & locationd CLOrientationNotifier::sendConfiguration() null-device guard
  * (zizhan-cb-cm-guard18.h). locationd statically links its own copy of CLOrientationNotifier,
  * so both CoreMotion.framework and /usr/libexec/locationd are patched independently.
  * Opt-out: zizhan_coremotion_guard=0. */
-static void (*coremotion18_send_config_original)(void *);
+typedef void (*zizhan_cm_send_config_fn)(void *);
+static _Atomic(zizhan_cm_send_config_fn) coremotion18_send_config_original;
 static atomic_bool coremotion18_installed;
-static void (*locationd18_send_config_original)(void *);
+static _Atomic(zizhan_cm_send_config_fn) locationd18_send_config_original;
 static atomic_bool locationd18_installed;
 
 static void coremotion18_send_config_common(void *notifier, void (*orig)(void *), const char *tag)
@@ -970,12 +983,14 @@ static void coremotion18_send_config_common(void *notifier, void (*orig)(void *)
 
 static void coremotion18_send_config(void *notifier)
 {
-    coremotion18_send_config_common(notifier, coremotion18_send_config_original, "CoreMotion");
+    coremotion18_send_config_common(
+        notifier, atomic_load_explicit(&coremotion18_send_config_original, memory_order_acquire), "CoreMotion");
 }
 
 static void locationd18_send_config(void *notifier)
 {
-    coremotion18_send_config_common(notifier, locationd18_send_config_original, "locationd");
+    coremotion18_send_config_common(
+        notifier, atomic_load_explicit(&locationd18_send_config_original, memory_order_acquire), "locationd");
 }
 
 static void coremotion18_patch_target(
@@ -984,7 +999,7 @@ static void coremotion18_patch_target(
     const uint32_t expected[4],
     bool (*matcher)(const uint32_t *, const uint32_t *),
     atomic_bool *installed_flag,
-    void (**orig_slot)(void *),
+    _Atomic(zizhan_cm_send_config_fn) *orig_slot,
     void (*replacement_fn)(void *),
     const char *label)
 {
@@ -1015,10 +1030,10 @@ static void coremotion18_patch_target(
     }
     const uintptr_t replacement = (uintptr_t)replacement_fn;
     const uint32_t jump[] = {0x58000050, 0xd61f0200, (uint32_t)replacement, (uint32_t)(replacement >> 32)};
-    *orig_slot = (void(*)(void *))trampoline;
+    atomic_store_explicit(orig_slot, (zizhan_cm_send_config_fn)trampoline, memory_order_release);
     if (!install_compositor_code(header, slide, offset, expected,
                                  jump, sizeof(uint32_t) * 4u, label)) {
-        *orig_slot = NULL;
+        atomic_store_explicit(orig_slot, NULL, memory_order_release);
         (void)vm_deallocate(mach_task_self(), trampoline, vm_page_size);
         atomic_store_explicit(installed_flag, false, memory_order_release);
     }
@@ -1088,10 +1103,10 @@ static atomic_bool cametal_xr_layer_installed;
 static atomic_bool cametal_xr_rp_installed;
 static atomic_bool cametal_xr_tex_installed;
 static atomic_bool cametal_xr_tile_installed;
-static IMP cametal_xr_set_pf_original;
-static IMP cametal_xr_rp_set_pf_original;
-static IMP cametal_xr_tex_set_pf_original;
-static IMP cametal_xr_tile_set_pf_original;
+static _Atomic(IMP) cametal_xr_set_pf_original;
+static _Atomic(IMP) cametal_xr_rp_set_pf_original;
+static _Atomic(IMP) cametal_xr_tex_set_pf_original;
+static _Atomic(IMP) cametal_xr_tile_set_pf_original;
 
 static void cametal_xr_log_clamp(const char *kind, uint64_t pf, uint64_t mapped)
 {
@@ -1109,8 +1124,9 @@ static void cametal_xr_set_pixel_format(id self, SEL _cmd, uint64_t pf)
     if (mapped != pf) {
         cametal_xr_log_clamp("layer", pf, mapped);
     }
-    if (cametal_xr_set_pf_original) {
-        ((void(*)(id, SEL, uint64_t))cametal_xr_set_pf_original)(self, _cmd, mapped);
+    IMP orig = atomic_load_explicit(&cametal_xr_set_pf_original, memory_order_acquire);
+    if (orig) {
+        ((void(*)(id, SEL, uint64_t))orig)(self, _cmd, mapped);
     }
 }
 
@@ -1120,8 +1136,9 @@ static void cametal_xr_rp_set_pixel_format(id self, SEL _cmd, uint64_t pf)
     if (mapped != pf) {
         cametal_xr_log_clamp("rp", pf, mapped);
     }
-    if (cametal_xr_rp_set_pf_original) {
-        ((void(*)(id, SEL, uint64_t))cametal_xr_rp_set_pf_original)(self, _cmd, mapped);
+    IMP orig = atomic_load_explicit(&cametal_xr_rp_set_pf_original, memory_order_acquire);
+    if (orig) {
+        ((void(*)(id, SEL, uint64_t))orig)(self, _cmd, mapped);
     }
 }
 
@@ -1131,8 +1148,9 @@ static void cametal_xr_tex_set_pixel_format(id self, SEL _cmd, uint64_t pf)
     if (mapped != pf) {
         cametal_xr_log_clamp("tex", pf, mapped);
     }
-    if (cametal_xr_tex_set_pf_original) {
-        ((void(*)(id, SEL, uint64_t))cametal_xr_tex_set_pf_original)(self, _cmd, mapped);
+    IMP orig = atomic_load_explicit(&cametal_xr_tex_set_pf_original, memory_order_acquire);
+    if (orig) {
+        ((void(*)(id, SEL, uint64_t))orig)(self, _cmd, mapped);
     }
 }
 
@@ -1142,13 +1160,14 @@ static void cametal_xr_tile_set_pixel_format(id self, SEL _cmd, uint64_t pf)
     if (mapped != pf) {
         cametal_xr_log_clamp("tile", pf, mapped);
     }
-    if (cametal_xr_tile_set_pf_original) {
-        ((void(*)(id, SEL, uint64_t))cametal_xr_tile_set_pf_original)(self, _cmd, mapped);
+    IMP orig = atomic_load_explicit(&cametal_xr_tile_set_pf_original, memory_order_acquire);
+    if (orig) {
+        ((void(*)(id, SEL, uint64_t))orig)(self, _cmd, mapped);
     }
 }
 
 static void cametal_xr_swizzle_one(const char *cls_name, SEL sel, IMP repl,
-                                   atomic_bool *flag, IMP *orig_out)
+                                   atomic_bool *flag, _Atomic(IMP) *orig_out)
 {
     if (atomic_load_explicit(flag, memory_order_acquire)) {
         return;
@@ -1164,7 +1183,11 @@ static void cametal_xr_swizzle_one(const char *cls_name, SEL sel, IMP repl,
     if (atomic_exchange_explicit(flag, true, memory_order_acq_rel)) {
         return;
     }
-    *orig_out = method_setImplementation(m, repl);
+    IMP prev = method_getImplementation(m);
+    if (prev && prev != repl) {
+        atomic_store_explicit(orig_out, prev, memory_order_release);
+        (void)method_setImplementation(m, repl);
+    }
 }
 
 static void cametal_xr_policy(void)

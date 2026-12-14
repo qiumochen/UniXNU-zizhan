@@ -620,6 +620,13 @@ static void test_dhcp_autosleep_hold(void)
     }
     assert(grace_rem == 0u);
     assert(zizhan_boot_network_sleep_hold_step(&d_held, &post_rem, &grace_rem, 1, 0, 45u, 12u) == 0);
+
+    /* Phase 61: Continuous CNTVCT_EL0 / CNTFRQ_EL0 wall clock advances across frozen mach_absolute_time() */
+    uint64_t sec0 = 0ull, sec1 = 0ull;
+    const uint64_t freq = 19200000ull;
+    assert(zizhan_rtc_continuous_sec(0ull, 0ull, &sec0) == 0);
+    assert(zizhan_rtc_continuous_sec(100ull * freq, freq, &sec0) == 1 && sec0 == 100ull);
+    assert(zizhan_rtc_continuous_sec((100ull + 3600ull) * freq, freq, &sec1) == 1 && (sec1 - sec0) == 3600ull);
 }
 
 int main(void)

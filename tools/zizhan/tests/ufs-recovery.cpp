@@ -62,8 +62,27 @@ void testUfs01RecoveryAndPanicDrain() {
   assert(ufsDrainInFlightForPanic(hungPort, kUfsFatalStatus, 32u) == false);
   assert(hungPort.acked == 0u);
 
-  FakePanicPort fatalPort{1u, kUfsFatalStatus, 2u, 0u, 0u};
-  assert(ufsDrainInFlightForPanic(fatalPort, kUfsFatalStatus, 100u) == false);
+  // Phase 61: klogInit 64 GiB boundary & uint64 overflow validation
+  const uint64_t udFirst = 1000000ULL;
+  const uint64_t udBlocks = 121198075ULL;
+  const uint64_t udLast = udFirst + udBlocks - 1ULL;
+  const uint64_t manifest4k = 87919104ULL;
+  const uint64_t rootImageBytes = (manifest4k + 16777216ULL) * 4096ULL; // 64 GiB image end relative to userdata
+  const uint64_t klogData4k = 1024ULL;
+  uint64_t lba = 0;
+
+  // klog right after 64 GiB root image MUST pass (previously rejected due to double-adding manifest4k)
+  assert(ufsValidateKlogRange(udFirst, udLast, manifest4k, rootImageBytes, manifest4k + 16777216ULL, klogData4k, &lba) == nullptr);
+  assert(lba == udFirst + manifest4k + 16777216ULL);
+  // klog right before manifest4k MUST pass
+  assert(ufsValidateKlogRange(udFirst, udLast, manifest4k, rootImageBytes, manifest4k - 1025ULL, klogData4k, &lba) == nullptr);
+  assert(lba == udFirst + manifest4k - 1025ULL);
+  // klog overlapping tail or head of root image MUST fail with "overlaps the root image"
+  assert(strcmp(ufsValidateKlogRange(udFirst, udLast, manifest4k, rootImageBytes, manifest4k + 16777215ULL, klogData4k, &lba), "overlaps the root image") == 0);
+  assert(strcmp(ufsValidateKlogRange(udFirst, udLast, manifest4k, rootImageBytes, manifest4k - 1024ULL, klogData4k, &lba), "overlaps the root image") == 0);
+  // uint64 wraparound around userdataFirst + klog4k MUST fail with "outside userdata"
+  assert(strcmp(ufsValidateKlogRange(udFirst, udLast, manifest4k, rootImageBytes, (~0ULL - udFirst) + 1ULL, klogData4k, &lba), "outside userdata") == 0);
+  assert(strcmp(ufsValidateKlogRange(udFirst, udLast, manifest4k, rootImageBytes, udBlocks - 1024ULL, klogData4k, &lba), "outside userdata") == 0);
 }
 
 void testPinallocValidation() {

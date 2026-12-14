@@ -134,6 +134,7 @@ static void wifi_probe_tick(void *unused)
     (void)unused;
     if(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)>=wifi_probe_until) {wifi_probe_finish("FAIL: control deadline");return;}
     wifi_probe_cell=wifi_probe_field=wifi_probe_join=wifi_probe_switch=nil;
+    wifi_probe_table=nil;
     wifi_probe_baritem=nil;
     id app=((id(*)(id,SEL))objc_msgSend)((id)objc_lookUpClass("UIApplication"),sel_registerName("sharedApplication"));
     id windows=app?((id(*)(id,SEL))objc_msgSend)(app,sel_registerName("windows")):nil;
@@ -188,7 +189,9 @@ static void wifi_probe_tick(void *unused)
             if(wifi_probe_row>=rows) {wifi_probe_section++;wifi_probe_row=0;}
             else {
                 id path=((id(*)(id,SEL,unsigned long,unsigned long))objc_msgSend)((id)objc_lookUpClass("NSIndexPath"),sel_registerName("indexPathForRow:inSection:"),wifi_probe_row,wifi_probe_section);
-                ((void(*)(id,SEL,id,unsigned long,BOOL))objc_msgSend)(wifi_probe_table,sel_registerName("scrollToRowAtIndexPath:atScrollPosition:animated:"),path,2,NO);
+                if(path) {
+                    ((void(*)(id,SEL,id,unsigned long,BOOL))objc_msgSend)(wifi_probe_table,sel_registerName("scrollToRowAtIndexPath:atScrollPosition:animated:"),path,2,NO);
+                }
                 wifi_probe_row+=4;wifi_probe_scrolls++;
                 if((wifi_probe_scrolls%8)==1)fprintf(stderr,"Pong WiFi UI test: RUNNING bounded network-list scroll %u\n",wifi_probe_scrolls);
             }
@@ -198,13 +201,7 @@ static void wifi_probe_tick(void *unused)
 }
 static void wifi_ui_probe_start(void)
 {
-    char args[2048];size_t bytes=sizeof(args)-1;
-    if(sysctlbyname("kern.bootargs",args,&bytes,NULL,0))return;
-    args[bytes<sizeof(args)?bytes:sizeof(args)-1]='\0';
-    const char *option=" pong_wifi_ui_test=1",*flag=strstr(args,option);
-    if(!flag)return;
-    const char next=flag[strlen(option)];
-    if(next && next!=' ' && next!='\t')return;
+    if(!settings_boot_option("pong_wifi_ui_test=1"))return;
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC),dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),NULL,wifi_probe_native_policy);
     int fd=open("/pong/wifi-ui-test.plist",O_RDONLY|O_NOFOLLOW);struct stat st;
     if(fd<0) {fprintf(stderr,"Pong WiFi UI test: SKIP no private fixture\n");return;}

@@ -619,7 +619,7 @@ sensors_thread(void *unused)
     int last_held=-1;
     int gnss_tok_sv=-1,gnss_tok_ll=-1,gnss_tok_aa=-1,gnss_tok_vl=-1;
     uint16_t gnss_seq=0;
-    int32_t gnss_alt_dm=0,gnss_spd_cms=0,gnss_hdg_ddeg=-1;
+    int32_t gnss_hacc_cm=0,gnss_alt_dm=0,gnss_spd_cms=0,gnss_hdg_ddeg=-1;
     uint8_t gnss_used=0;
     unsigned gnss_logs=0;
     (void)notify_register_check(ZIZHAN_GNSS_NOTIFY_SV,&gnss_tok_sv);
@@ -630,14 +630,16 @@ sensors_thread(void *unused)
     while ((length=read(device,&sample,sizeof(sample)))>0 || (length<0 && errno==EINTR)) {
         if (length!=(ssize_t)sizeof(sample)) continue;
         if (sample.type==ZIZHAN_SENSOR_GNSS_POS) {
+            gnss_hacc_cm=(int32_t)sample.y;
             if (gnss_tok_ll!=-1) (void)notify_set_state(gnss_tok_ll,zizhan_gnss_pack_latlon((int32_t)sample.finger,(int32_t)sample.x));
-            if (gnss_tok_aa!=-1) (void)notify_set_state(gnss_tok_aa,zizhan_gnss_pack_accalt((int32_t)sample.y,gnss_alt_dm));
+            if (gnss_tok_aa!=-1) (void)notify_set_state(gnss_tok_aa,zizhan_gnss_pack_accalt(gnss_hacc_cm,gnss_alt_dm));
             continue;
         }
         if (sample.type==ZIZHAN_SENSOR_GNSS_ALT) {
             gnss_alt_dm=(int32_t)sample.finger;
             gnss_spd_cms=(int32_t)sample.x;
             gnss_hdg_ddeg=(int32_t)sample.y;
+            if (gnss_tok_aa!=-1) (void)notify_set_state(gnss_tok_aa,zizhan_gnss_pack_accalt(gnss_hacc_cm,gnss_alt_dm));
             if (gnss_tok_vl!=-1) (void)notify_set_state(gnss_tok_vl,zizhan_gnss_pack_vel(gnss_spd_cms,gnss_hdg_ddeg,gnss_used));
             continue;
         }

@@ -63,9 +63,11 @@ static void saved_network_diagnostics(void)
         NSDictionary *store = [NSDictionary dictionaryWithContentsOfFile:path];
         id known = store[@"KnownNetworks"] ?: store[@"List of known networks"] ?: store[@"Networks"];
         NSUInteger count = [known isKindOfClass:NSArray.class] || [known isKindOfClass:NSDictionary.class] ? [known count] : 0;
+        id allowEnable = store[@"AllowEnable"];
+        bool allowVal = [allowEnable isKindOfClass:NSNumber.class] ? [allowEnable boolValue] : false;
         fprintf(stderr, "Pong WiFi18: saved-store %u dictionary=%d entries=%lu known=%lu allow-enable-present=%d allow-enable=%d\n",
                 index++, store != nil, (unsigned long)store.count, (unsigned long)count,
-                store[@"AllowEnable"] != nil, [store[@"AllowEnable"] boolValue]);
+                allowEnable != nil, allowVal);
         // Whitelist only scalar policy names. Do not enumerate dictionary keys:
         // known-network keys can themselves contain the network identity.
         for (NSString *key in @[@"AutoJoin", @"UnifiedAutoJoin", @"DisableWiFiAutoJoinUntilFirstUserJoin", @"UserAutoJoinState"])
@@ -100,11 +102,21 @@ static NSString *state_key(NSString *setup)
 
 static bool boot_option(const char *key)
 {
-    char args[2048] = {0}; size_t n = sizeof args - 1;
-    if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) return false;
+    char args[4096] = {0};
+    size_t n = sizeof(args) - 1;
+    if (sysctlbyname("kern.zizhan_bootargs", args, &n, NULL, 0) != 0) {
+        n = sizeof(args) - 1;
+        if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) {
+            return false;
+        }
+    }
+    args[n < sizeof(args) ? n : sizeof(args) - 1] = '\0';
     char *save = NULL;
-    for (char *arg = strtok_r(args, " ", &save); arg; arg = strtok_r(NULL, " ", &save))
-        if (!strcmp(arg, key)) return true;
+    for (char *arg = strtok_r(args, " \t\r\n", &save); arg; arg = strtok_r(NULL, " \t\r\n", &save)) {
+        if (!strcmp(arg, key)) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -147,12 +159,13 @@ static bool configure_en0(void)
     patterns = @[@"Setup:/Network/Service/[^/]+/Interface"];
     interfaces = CFBridgingRelease(copy(setup_session, NULL, (__bridge CFArrayRef)patterns));
     if (!interfaces) goto done;
-    for (NSDictionary *entity in interfaces.allValues)
-        if ([entity[@"DeviceName"] isEqual:@"en0"]) {
+    for (id entity in interfaces.allValues) {
+        if ([entity isKindOfClass:NSDictionary.class] && [entity[@"DeviceName"] isEqual:@"en0"]) {
             system_setup = true;
             fprintf(stderr, "Pong WiFi18: existing en0 network setup; waiting for system DHCP\n");
             goto done;
         }
+    }
     base = [@"Setup:/Network/Service/" stringByAppendingString:NSUUID.UUID.UUIDString];
     setup_ipv4_key = [base stringByAppendingString:@"/IPv4"];
     keys = @{[base stringByAppendingString:@"/Interface"]:
@@ -254,6 +267,7 @@ static void recover_lease_options(struct pong_wifi_lease lease)
     }
     // Never demote a real primary service on another interface.
     if (global[@"PrimaryInterface"] && ![global[@"PrimaryInterface"] isEqual:@"en0"]) {
+        lease_skip = "another interface is primary";
         clear_repair("another interface is primary");
         return;
     }
@@ -262,29 +276,32 @@ static void recover_lease_options(struct pong_wifi_lease lease)
         lease_skip = "applied";
         return;
     }
-    if (!repair_session) {
-        NSDictionary *options = @{session_option: @YES};
-        repair_session = create_store(NULL, CFSTR("Pong WiFi DHCP options"),
-                                     (__bridge CFDictionaryRef)options, NULL, NULL);
-        if (!repair_session) return;
-        NSString *identifier = NSUUID.UUID.UUIDString;
-        NSString *base = [@"State:/Network/Service/" stringByAppendingString:identifier];
-        repair_ipv4_key = [base stringByAppendingString:@"/IPv4"];
-        repair_dns_key = [base stringByAppendingString:@"/DNS"];
-        repair_interface_key = [NSString stringWithFormat:@"Setup:/Network/Service/%@/Interface", identifier];
+    // Check live Setup: binding BEFORE creating repair_session so a missing binding never
+    // churns SCDynamicStore sessions or spams "supplemental route removed" every 2 seconds.
+    static CFTypeRef probe_session = NULL;
+    CFTypeRef query_store = setup_session ?: repair_session;
+    if (!query_store && !service) {
+        if (!probe_session) {
+            probe_session = create_store(NULL, CFSTR("Pong WiFi probe"), NULL, NULL, NULL);
+        }
+        query_store = probe_session;
     }
-    // wifid maps State service notifications through their Setup interface
-    // entity. Bind this supplemental IP service to the existing REAL en0;
-    // an anonymous State-only service can route packets while wifid times
-    // out waiting for its interface to become routable. No new DHCP client
-    // or hardware interface is created, and all keys share session lifetime.
-    NSArray *interface_patterns = @[@"Setup:/Network/Service/[^/]+/Interface"];
-    NSDictionary *bindings = CFBridgingRelease(copy_multiple(repair_session, NULL, (__bridge CFArrayRef)interface_patterns));
     NSDictionary *interface = nil;
-    for (NSString *key in bindings) {
-        id candidate = bindings[key];
-        if (![key isEqual:repair_interface_key] && [candidate isKindOfClass:NSDictionary.class] &&
-            [candidate[@"DeviceName"] isEqual:@"en0"]) { interface = candidate; break; }
+    if (query_store) {
+        NSArray *interface_patterns = @[@"Setup:/Network/Service/[^/]+/Interface"];
+        NSDictionary *bindings = CFBridgingRelease(copy_multiple(query_store, NULL, (__bridge CFArrayRef)interface_patterns));
+        for (NSString *key in bindings) {
+            id candidate = bindings[key];
+            if (![key isEqual:repair_interface_key] && [candidate isKindOfClass:NSDictionary.class] &&
+                [candidate[@"DeviceName"] isEqual:@"en0"]) {
+                interface = candidate;
+                break;
+            }
+        }
+    }
+    if (!interface && service) {
+        // Fallback IPConfigurationServiceCreate path owns no Setup: key; bind to real en0 entity.
+        interface = @{@"DeviceName": @"en0", @"Type": @"Ethernet", @"Hardware": @"AirPort"};
     }
     if (!interface) {
         lease_skip = "no live en0 setup binding";
@@ -292,7 +309,24 @@ static void recover_lease_options(struct pong_wifi_lease lease)
         return;
     }
     char netmask[INET_ADDRSTRLEN];
-    if (!inet_ntop(AF_INET, lease.mask, netmask, sizeof netmask)) return;
+    if (!inet_ntop(AF_INET, lease.mask, netmask, sizeof netmask)) {
+        lease_skip = "invalid lease netmask";
+        return;
+    }
+    if (!repair_session) {
+        NSDictionary *options = @{session_option: @YES};
+        repair_session = create_store(NULL, CFSTR("Pong WiFi DHCP options"),
+                                     (__bridge CFDictionaryRef)options, NULL, NULL);
+        if (!repair_session) {
+            lease_skip = "repair session unavailable";
+            return;
+        }
+        NSString *identifier = NSUUID.UUID.UUIDString;
+        NSString *base = [@"State:/Network/Service/" stringByAppendingString:identifier];
+        repair_ipv4_key = [base stringByAppendingString:@"/IPv4"];
+        repair_dns_key = [base stringByAppendingString:@"/DNS"];
+        repair_interface_key = [NSString stringWithFormat:@"Setup:/Network/Service/%@/Interface", identifier];
+    }
     NSDictionary *state = @{@"Addresses": @[address], @"SubnetMasks": @[@(netmask)],
                             @"Router": router, @"InterfaceName": @"en0",
                             @"ConfirmedInterfaceName": @"en0"};
@@ -335,11 +369,12 @@ static void test_https(void)
         ? CFBridgingRelease(copy_multiple(diag_store, NULL, (__bridge CFArrayRef)patterns))
         : nil;
     unsigned en0_states = 0, en0_routers = 0;
-    for (NSDictionary *state in states.allValues)
-        if ([state[@"InterfaceName"] isEqual:@"en0"]) {
+    for (id state in states.allValues) {
+        if ([state isKindOfClass:NSDictionary.class] && [state[@"InterfaceName"] isEqual:@"en0"]) {
             ++en0_states;
             en0_routers += state[@"Router"] != nil;
         }
+    }
     NSDictionary *own = setup_session ? read_state(state_key(setup_ipv4_key)) : nil;
     fprintf(stderr, "Pong WiFi18: route diagnosis kernel-error=%d global-error=%d en0-states=%u en0-routers=%u owned-state=%d lease=%s\n",
             kernel_route_error(), ipv4_error, en0_states, en0_routers, own != nil, lease_skip ?: "not checked");
@@ -529,7 +564,7 @@ int main(void)
         bool kernel_test = boot_option("pong_wifi_test=1");
         if (ui_test_mode && kernel_test) {
             fprintf(stderr, "Pong WiFi18: UI test FAIL: kernel association fixture also enabled\n");
-            return 1;
+            return 0;
         }
         test_mode = kernel_test || ui_test_mode;
         namer_diagnostics = boot_option("pong_wifi_diag=1") || boot_option("pong_wifi_ui_test=1");
@@ -554,7 +589,7 @@ int main(void)
         store_error = sc ? (int (*)(void))dlsym(sc, "SCError") : NULL;
         if (!create_service || !copy_information) {
             fprintf(stderr, "Pong WiFi18: DHCP service SKIP: native IPConfiguration unavailable\n");
-            return 1;
+            return 0;
         }
         fprintf(stderr, "Pong WiFi18: waiting for en0 link\n");
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());

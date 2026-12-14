@@ -27,7 +27,7 @@ def check_wiring() -> None:
     assert "cb_slider_telemetry_policy();" in comp
     assert "coremotion18_image(header,slide);" in comp
 
-    cb = section(ui, "static bool cb_telemetry_props_unsafe(id self)", "static void (*coremotion18_send_config_original)")
+    cb = section(ui, "static bool cb_telemetry_props_unsafe(id self)", "typedef void (*zizhan_cm_send_config_fn)(void *);")
     assert 'CFSTR("DisplayBrightness")' in cb
     assert 'CFSTR("RLuxStats")' in cb
     assert 'sel_registerName("release")' in cb
@@ -35,7 +35,7 @@ def check_wiring() -> None:
     assert 'objc_lookUpClass("CBSliderCommitTelemetry")' in cb
     assert '"_displayContainer"' in cb
 
-    cm = section(ui, "static void (*coremotion18_send_config_original)", "/* This build's generated deviceSupportsDynamicIsland")
+    cm = section(ui, "typedef void (*zizhan_cm_send_config_fn)(void *);", "/* This build's generated deviceSupportsDynamicIsland")
     assert 'boot_option("zizhan_coremotion_guard=0")' in cm
     assert "ZIZHAN_CM_22H374_UUID" in cm
     assert "ZIZHAN_CM_22H374_SEND_CONFIG_OFF" in cm

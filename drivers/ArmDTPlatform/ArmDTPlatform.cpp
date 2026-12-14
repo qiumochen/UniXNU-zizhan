@@ -122,23 +122,34 @@ private:
 OSDefineMetaClassAndStructors (ArmDTPlatform, IODTPlatformExpert)
 
 // Boot-epoch clock, backed by a supplied host/firmware UTC sample
-// and the real arch timer. This is a software clock, not a claimed PMIC RTC.
-long ArmDTPlatform::getGMTTimeOfDay (void)
+// and the real continuous arch timer (CNTVCT_EL0 / CNTFRQ_EL0) so wall clock
+// keeps advancing across IOPMrootDomain deep sleep. Software clock, not a claimed PMIC RTC.
+static long continuousClockSeconds (void)
 {
-  long offset = __atomic_load_n (&fCalendarOffset, __ATOMIC_ACQUIRE);
-  if (offset == 0) return 0;
+  uint64_t ticks = 0, freq = 0, sec = 0;
+  __asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (ticks));
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
+  if (zizhan_rtc_continuous_sec (ticks, freq, &sec)) {
+    return (long) sec;
+  }
   clock_sec_t uptime;
   clock_usec_t microseconds;
   clock_get_system_microtime (&uptime, &microseconds);
-  return offset + (long) uptime;
+  return (long) uptime;
+}
+
+long ArmDTPlatform::getGMTTimeOfDay (void)
+{
+  long offset = __atomic_load_n (&fCalendarOffset, __ATOMIC_ACQUIRE);
+  if (offset == 0) {
+    return 0;
+  }
+  return offset + continuousClockSeconds ();
 }
 
 void ArmDTPlatform::setGMTTimeOfDay (long seconds)
 {
-  clock_sec_t uptime;
-  clock_usec_t microseconds;
-  clock_get_system_microtime (&uptime, &microseconds);
-  __atomic_store_n (&fCalendarOffset, seconds - (long) uptime, __ATOMIC_RELEASE);
+  __atomic_store_n (&fCalendarOffset, seconds - continuousClockSeconds (), __ATOMIC_RELEASE);
 }
 
 void ArmDTPlatform::sleepKernel (void)

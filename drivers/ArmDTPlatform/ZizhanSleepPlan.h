@@ -616,4 +616,15 @@ static inline ZizhanRpmhSleepActions zizhan_rpmh_sleep_wake(ZizhanRpmhSleepState
     return act;
 }
 
+/* Continuous arch-timer seconds (CNTVCT_EL0 / CNTFRQ_EL0) that keep ticking across IOPMrootDomain
+ * deep sleep, unlike mach_absolute_time() / clock_get_system_microtime() which pause in sleep. */
+static inline int zizhan_rtc_continuous_sec(uint64_t ticks, uint64_t freq, uint64_t *out_sec)
+{
+    if (!out_sec || freq == 0ull) {
+        return 0;
+    }
+    *out_sec = ticks / freq;
+    return 1;
+}
+
 #endif /* ZIZHAN_SLEEP_PLAN_H */

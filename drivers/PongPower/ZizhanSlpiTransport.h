@@ -72,6 +72,7 @@ template<class Read,class Clock> Result capture(unsigned enabled,unsigned board,
    const uint32_t padding=pads&0xffff;
    if((key&0xffff)!=0xa5a5||size>at||padding>size||at-size<s.free_cached){error=Corrupt;break;}
    if(!item(key>>16,s.offset+at-size,size-padding))break;
+   if(at-size==s.free_cached){break;}
    if(uint64_t(size)+header>at){error=Corrupt;break;}
    at-=size+header;
   }

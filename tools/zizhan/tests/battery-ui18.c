@@ -59,6 +59,14 @@ int main(void)
     assert(zizhan_battery_is_kept_switch_id("") == 0);
     assert(zizhan_battery_is_kept_switch_id(NULL) == 0);
 
+    /* 5. Phase 61: clamp in 64-bit before narrowing to int (prevent signed 32-bit wraparound). */
+    ZizhanBatteryHwTelemetry huge1 = { .nominal_mah = 25000000, .design_mah = 1 };
+    assert(zizhan_battery_format_capacity(&huge1, buf, sizeof(buf)) == 1);
+    assert(strncmp(buf, "150% (", 6) == 0);
+    ZizhanBatteryHwTelemetry huge2 = { .nominal_mah = 42949673, .design_mah = 1 };
+    assert(zizhan_battery_format_capacity(&huge2, buf, sizeof(buf)) == 1);
+    assert(strncmp(buf, "150% (", 6) == 0);
+
     printf("PASS battery-ui18\n");
     return 0;
 }

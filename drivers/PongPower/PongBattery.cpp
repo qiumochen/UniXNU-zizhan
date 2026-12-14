@@ -318,6 +318,11 @@ class AppleSmartBattery : public IOPMPowerSource {
         if (__atomic_exchange_n(&self->channelChanged, 0u, __ATOMIC_ACQ_REL)) {
             const bool up = __atomic_load_n(&self->channelUp, __ATOMIC_ACQUIRE) != 0;
             if (up && !self->wasUp) {
+                self->request->cancelTimeout();
+                sheng_battmgr_init(&self->bm);
+                self->bm.sdp_limit_ua = self->sdpLimit;
+                self->bm.board_get = self->boardGet;
+                (void)sheng_battmgr_set_fcc_limit_ua(&self->bm, self->fccLimitUa);
                 native_battery_stats[0] = self->published ? 4 : 3;
                 uint8_t enable[SHENG_BATTMGR_ENABLE_BYTES];
                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
@@ -334,6 +339,11 @@ class AppleSmartBattery : public IOPMPowerSource {
                 self->setIsCharging(false);
                 self->updateStatus();
                 self->request->cancelTimeout();
+                self->refresh->cancelTimeout();
+                IOSimpleLockLock(self->ringLock);
+                self->ringHead = 0;
+                self->ringCount = 0;
+                IOSimpleLockUnlock(self->ringLock);
                 sheng_battmgr_init(&self->bm);
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->bm.board_get = self->boardGet;
@@ -357,7 +367,10 @@ class AppleSmartBattery : public IOPMPowerSource {
             uint8_t data[kMessage];
             uint32_t length = 0;
             IOSimpleLockLock(self->ringLock);
-            if (self->ringCount) {
+            if (!self->wasUp) {
+                self->ringHead = 0;
+                self->ringCount = 0;
+            } else if (self->ringCount) {
                 auto &slot = self->ring[self->ringHead];
                 length = slot.length;
                 memcpy(data, slot.data, length);
@@ -365,9 +378,13 @@ class AppleSmartBattery : public IOPMPowerSource {
                 self->ringCount--;
             }
             IOSimpleLockUnlock(self->ringLock);
-            if (!length) break;
+            if (!length) {
+                break;
+            }
             const int result = sheng_battmgr_receive(&self->bm, data, length);
-            if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
+            if (result == BmAnswer || result == BmCycleDone) {
+                self->request->cancelTimeout();
+            }
             self->handle(result);
         }
     }
@@ -389,6 +406,40 @@ class AppleSmartBattery : public IOPMPowerSource {
     }
 
 public:
+    void free() override {
+        if (request) {
+            request->cancelTimeout();
+            if (loop) {
+                loop->removeEventSource(request);
+            }
+            request->release();
+            request = nullptr;
+        }
+        if (refresh) {
+            refresh->cancelTimeout();
+            if (loop) {
+                loop->removeEventSource(refresh);
+            }
+            refresh->release();
+            refresh = nullptr;
+        }
+        if (inbox) {
+            if (loop) {
+                loop->removeEventSource(inbox);
+            }
+            inbox->release();
+            inbox = nullptr;
+        }
+        if (loop) {
+            loop->release();
+            loop = nullptr;
+        }
+        if (ringLock) {
+            IOSimpleLockFree(ringLock);
+            ringLock = nullptr;
+        }
+        IOPMPowerSource::free();
+    }
     bool startBattery() {
         sheng_battmgr_init(&bm);
         uint32_t ma = 0, bg = ShengBmBoardZizhan, chgMa = 0;

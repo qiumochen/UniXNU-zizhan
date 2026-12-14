@@ -194,6 +194,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
             b->chg_therm_tries++;
             b->batt_set_in_flight = 1u;
             b->batt_set_prop = ZIZHAN_BM_PROP_CHG_CTRL_LIM;
+            b->batt_set_value = b->chg_therm_wanted;
             return SHENG_BATTMGR_REQUEST_BYTES;
         }
         b->chg_therm_due = 0u;
@@ -209,6 +210,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
             b->fcc_tries++;
             b->batt_set_in_flight = 1u;
             b->batt_set_prop = ZIZHAN_BM_PROP_CHG_CURRENT;
+            b->batt_set_value = b->fcc_limit_ua;
             return SHENG_BATTMGR_REQUEST_BYTES;
         }
     }
@@ -357,12 +359,21 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         if (set_res == 0) {
             b->batt_sets++;
             if (b->batt_set_prop == ZIZHAN_BM_PROP_CHG_CTRL_LIM) {
-                b->chg_therm_applied = b->chg_therm_wanted;
-                b->chg_therm_synced = 1u;
-                b->chg_therm_tries = 0u;
+                b->chg_therm_applied = (uint8_t)(b->batt_set_value & 0xffu);
+                if (b->chg_therm_applied == b->chg_therm_wanted) {
+                    b->chg_therm_synced = 1u;
+                    b->chg_therm_tries = 0u;
+                } else {
+                    b->chg_therm_synced = 0u;
+                    b->chg_therm_tries = 0u;
+                    b->chg_therm_due = 1u;
+                }
             } else if (b->batt_set_prop == ZIZHAN_BM_PROP_CHG_CURRENT) {
-                b->fcc_applied_ua = b->fcc_limit_ua;
+                b->fcc_applied_ua = b->batt_set_value;
                 b->fcc_tries = 0u;
+                if (b->fcc_limit_ua != 0u && b->fcc_applied_ua != b->fcc_limit_ua) {
+                    b->fcc_due = 1u;
+                }
             }
         } else if (b->batt_set_prop == ZIZHAN_BM_PROP_CHG_CTRL_LIM && b->chg_therm_tries < 3u &&
                    (!b->chg_therm_synced || b->chg_therm_applied != b->chg_therm_wanted)) {

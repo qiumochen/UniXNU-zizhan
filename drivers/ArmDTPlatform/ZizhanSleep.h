@@ -363,6 +363,9 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
   switch (message) {
   case kIOMessageSystemWillSleep: {
     __atomic_store_n(&gEntriesAtWillSleep, armcpu_sleep_stats.entries, __ATOMIC_RELEASE);
+    /* Set gSleepInProgress BEFORE clearing gSleepRequestArmed so onDisplayWake() never observes
+     * a window where both flags are 0 and drops an abort signal. */
+    __atomic_store_n(&gSleepInProgress, 1u, __ATOMIC_RELEASE);
     const uint32_t armed = __atomic_exchange_n(&gSleepRequestArmed, 0u, __ATOMIC_ACQ_REL);
     if (!armed) {
       const uint32_t seq = pong_buttons_power_seq ? pong_buttons_power_seq() : 0u;
@@ -370,7 +373,6 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
       __atomic_store_n(&gSleepAbortRequested, 0u, __ATOMIC_RELEASE);
       __atomic_store_n(&gAbortReason, ZizhanSleepAbortNone, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&gSleepInProgress, 1u, __ATOMIC_RELEASE);
     const int abortNow = evalAbortReason();
     if (abortNow != ZizhanSleepAbortNone) {
       __atomic_store_n(&gAbortReason, abortNow, __ATOMIC_RELEASE);
@@ -415,6 +417,9 @@ static IOReturn pmNotify(void *, void *, natural_t message, IOService *, void *,
       zizhan_standby_rpmh_prepare_sleep();
     }
     __atomic_store_n(&gSubsystemsSleeping, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gSleepAbortRequested, __ATOMIC_ACQUIRE) != 0u) {
+      restoreSubsystemsIdempotent(false, true);
+    }
     IOLog("ZIZHAN_SLEEP: WILL_SLEEP lid=%s power_key_ready=%d wake_after=%us tick_ms=%u\n",
           gLidClosedAtSleep ? "closed" : "open", pong_buttons_ready(), gWakeAfterS, gTickMs);
     break;

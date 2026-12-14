@@ -44,15 +44,53 @@ number(const char *s, int base)
 static int
 read_text(const char *path, char *buf, size_t cap)
 {
+    if (!path || !buf || cap < 2) {
+        return -1;
+    }
     int fd = open(path, O_RDONLY, 0);
     size_t used = 0;
-    ssize_t n;
-    if (fd < 0) return -1;
-    while (used + 1 < cap && (n = read(fd, buf + used, cap - used - 1)) > 0)
+    ssize_t n = 0;
+    if (fd < 0) {
+        return -1;
+    }
+    while (used + 1 < cap && (n = read(fd, buf + used, cap - used - 1)) > 0) {
         used += (size_t)n;
+    }
+    if (n < 0) {
+        close(fd);
+        buf[0] = 0;
+        return -1;
+    }
+    if (used + 1 == cap) {
+        char extra = 0;
+        ssize_t more = read(fd, &extra, 1);
+        if (more != 0) {
+            close(fd);
+            buf[0] = 0;
+            return -1;
+        }
+    }
     close(fd);
     buf[used] = 0;
     return (int)used;
+}
+
+static int
+read_bootargs(char *buf, size_t cap)
+{
+    if (!buf || cap < 2) {
+        return -1;
+    }
+    size_t len = cap - 1;
+    if (sysctlbyname("kern.zizhan_bootargs", buf, &len, NULL, 0) != 0) {
+        len = cap - 1;
+        if (sysctlbyname("kern.bootargs", buf, &len, NULL, 0) != 0) {
+            buf[0] = 0;
+            return -1;
+        }
+    }
+    buf[len < cap ? len : cap - 1] = 0;
+    return 0;
 }
 
 static int
@@ -76,8 +114,11 @@ copy_new(const char *source, const char *dest, int mode, int uid, int gid)
     }
     if (n < 0) ok = -1;
     close(in); close(out);
-    if (ok) { unlink(dest); return -1; }
-    return chmod(dest, mode) || chown(dest, uid, gid) ? -1 : 0;
+    if (ok || chown(dest, uid, gid) != 0 || chmod(dest, mode) != 0) {
+        unlink(dest);
+        return -1;
+    }
+    return 0;
 }
 
 /* Atomically publish a small port-owned preference before launchd starts.
@@ -108,7 +149,7 @@ copy_replace(const char *source, const char *dest, const char *temporary,
     if (!ok && fsync(out) != 0) ok = -1;
     close(in);
     if (close(out) != 0) ok = -1;
-    if (!ok && (chmod(temporary, mode) != 0 || chown(temporary, uid, gid) != 0)) ok = -1;
+    if (!ok && (chown(temporary, uid, gid) != 0 || chmod(temporary, mode) != 0)) ok = -1;
     if (!ok && rename(temporary, dest) == 0) return 0;
     (void)unlink(temporary);
     return -1;
@@ -189,8 +230,8 @@ prepare_var(void)
                 struct stat st;
                 if (lstat(field[4], &st) != 0) {
                     result = mkdir(field[4], (int)number(field[1], 8));
-                    if (!result) result = chmod(field[4], (int)number(field[1], 8)) ||
-                        chown(field[4], (int)number(field[2], 10), (int)number(field[3], 10));
+                    if (!result) result = chown(field[4], (int)number(field[2], 10), (int)number(field[3], 10)) ||
+                        chmod(field[4], (int)number(field[1], 8));
                     if (!result) made++;
                 } else if ((st.st_mode & S_IFMT) != S_IFDIR) result = -1;
             } else if (count == 3 && field[0][0] == 'l') {
@@ -308,9 +349,7 @@ prepare_runtime_paths(void)
      * is verified, keeping libc localtime and Foundation/Calendar timezones consistent across wake cycles. */
     {
         char args[4096] = {0}, tz[64] = {0}, have[128] = {0};
-        size_t len = sizeof(args);
-        if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
-            args[sizeof(args) - 1] = 0;
+        if (read_bootargs(args, sizeof(args)) == 0) {
             if (zizhan_tz_parse_bootarg(args, tz, sizeof(tz))) {
                 ssize_t got = readlink(local, have, sizeof(have) - 1);
                 int sync_rc = zizhan_tz_sync_root("", tz, 1);
@@ -337,11 +376,11 @@ static void
 prepare_calendar(void)
 {
     char args[4096] = {0};
-    size_t len=sizeof(args);
-    if (sysctlbyname("kern.bootargs",args,&len,NULL,0)!=0) return;
-    args[sizeof(args)-1]=0;
+    if (read_bootargs(args, sizeof(args)) != 0) {
+        return;
+    }
     for (char *p=args;*p;) {
-        while (*p==' ') p++;
+        while (*p==' ' || *p=='\t') p++;
         if (strncmp(p,"epoch=",6)==0) {
             unsigned long epoch=number(p+6,10);
             if (epoch>=978307200UL) {
@@ -352,7 +391,7 @@ prepare_calendar(void)
             }
             return;
         }
-        while (*p && *p!=' ') p++;
+        while (*p && *p!=' ' && *p!='\t') p++;
     }
 }
 
@@ -458,14 +497,9 @@ configure_ui_library(void)
      * library's boot_option(): kern.zizhan_bootargs (patch 0035, includes /chosen zizhan-boot-args)
      * first, then kern.bootargs. */
     char args[4096] = {0}, list[ZIZHAN_EXEC_INJECT_MAX];
-    size_t len = sizeof(args) - 1;
-    if (sysctlbyname("kern.zizhan_bootargs", args, &len, NULL, 0) != 0) {
-        len = sizeof(args) - 1;
-        if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
-            args[0] = 0;
-        }
+    if (read_bootargs(args, sizeof(args)) != 0) {
+        args[0] = 0;
     }
-    args[sizeof(args) - 1] = 0;
     const char *conf = list;
     int dropped = zizhan_inject_filter(args, base, list, sizeof(list));
     if (dropped < 0) {

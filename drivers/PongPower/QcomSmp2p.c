@@ -57,6 +57,9 @@ int qcom_smp2p_add_entry(QcomSmp2p *s, const char *name)
 
 int qcom_smp2p_update(QcomSmp2p *s, int index, uint32_t mask, uint32_t value)
 {
+    if (!s || !s->out || index < 0 || (uint32_t)index >= QCOM_SMP2P_MAX_ENTRIES) {
+        return 0;
+    }
     volatile uint32_t *v = &s->out[W_ENTRY(index) + 4];
     const uint32_t old = *v, next = (old & ~mask) | (value & mask);
     if (next == old) return 0;
@@ -65,7 +68,13 @@ int qcom_smp2p_update(QcomSmp2p *s, int index, uint32_t mask, uint32_t value)
     return 1;
 }
 
-uint32_t qcom_smp2p_out_value(const QcomSmp2p *s, int index) {return s->out[W_ENTRY(index) + 4];}
+uint32_t qcom_smp2p_out_value(const QcomSmp2p *s, int index)
+{
+    if (!s || !s->out || index < 0 || (uint32_t)index >= QCOM_SMP2P_MAX_ENTRIES) {
+        return 0;
+    }
+    return s->out[W_ENTRY(index) + 4];
+}
 
 int qcom_smp2p_check_in(const volatile uint32_t *in, uint16_t local_pid, uint16_t remote_pid)
 {
@@ -87,7 +96,13 @@ int qcom_smp2p_find_in(const QcomSmp2p *s, const char *name)
     return -1;
 }
 
-uint32_t qcom_smp2p_in_value(const QcomSmp2p *s, int index) {return s->in[W_ENTRY(index) + 4];}
+uint32_t qcom_smp2p_in_value(const QcomSmp2p *s, int index)
+{
+    if (!s || !s->in || index < 0 || (uint32_t)index >= QCOM_SMP2P_MAX_ENTRIES) {
+        return 0;
+    }
+    return s->in[W_ENTRY(index) + 4];
+}
 
 int qcom_smp2p_service(QcomSmp2p *s, const char *entry, uint32_t *value, uint32_t *changed)
 {

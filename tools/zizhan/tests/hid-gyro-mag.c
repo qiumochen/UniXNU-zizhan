@@ -104,6 +104,15 @@ int main(void) {
     assert(ZIZHAN_HID_COMPASS_TYPE_CALIBRATED == 2u);
     assert(ZIZHAN_HID_COMPASS_SUBTYPE_DEFAULT == 1u);
 
+    /* Phase 61: Last-writer-wins override semantics (trailing =0 or =1 overrides earlier enable). */
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=1 zizhan_hid_gyro_mag=0") == 0);
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=2 zizhan_hid_gyro_mag=0") == 0);
+    assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=0 zizhan_hid_gyro_mag=1") == 1);
+    assert(zizhan_hid_slpi_enabled("zizhan_slpi=4 zizhan_slpi=0") == 0);
+    assert(zizhan_hid_slpi_enabled("zizhan_slpi=0 zizhan_slpi=4") == 1);
+    assert(zizhan_hid_compass_typed_enabled("zizhan_hid_gyro_mag=2 zizhan_hid_gyro_mag=1") == 0);
+    assert(zizhan_hid_compass_typed_enabled("zizhan_compass_type=2 zizhan_compass_type=0") == 0);
+
     printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry + DU-501 extremes + DU-531 typed compass OK)\n");
     return 0;
 }

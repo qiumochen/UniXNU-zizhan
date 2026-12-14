@@ -20,6 +20,24 @@
 - (void)clientShouldCheckInWithCompletion:(void (^)(id,NSError *))reply;
 @end
 
+/* Transfer +1 alloc ownership into -initWithMachServiceName: (marked API_UNAVAILABLE(ios) in SDK)
+ * and adopt its +1 retained return value without ARC double-release on nil or substituted self. */
+static NSXPCListener *create_mach_listener(NSString *name) {
+    void *rawAlloc = (__bridge_retained void *)[NSXPCListener alloc];
+    void *rawInit = ((void *(*)(void *, SEL, id))objc_msgSend)(
+        rawAlloc, NSSelectorFromString(@"initWithMachServiceName:"), name);
+    return (__bridge_transfer NSXPCListener *)rawInit;
+}
+
+static BOOL class_tree_conforms(Class cls, Protocol *proto) {
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        if (class_conformsToProtocol(c, proto)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 typedef void (^ObjectReply)(id,NSError *);
 typedef void (^BoolReply)(BOOL,NSError *);
 typedef void (^ErrorReply)(NSError *);
@@ -63,7 +81,7 @@ static id model(NSString *name) {return [[NSClassFromString(name) alloc] init];}
     for(unsigned i=0;i<count;i++) {
         const char *image=class_getImageName(list[i]);
         if(image && strstr(image,"/Sleep.framework/") &&
-           [list[i] conformsToProtocol:@protocol(NSSecureCoding)]) [classes addObject:list[i]];
+           class_tree_conforms(list[i],@protocol(NSSecureCoding))) [classes addObject:list[i]];
     }
     free(list);_modelClasses=classes;
     _disk=[[NSDictionary dictionaryWithContentsOfFile:statePath] mutableCopy];
@@ -117,16 +135,20 @@ static id model(NSString *name) {return [[NSClassFromString(name) alloc] init];}
 @end
 
 @implementation PongSleepSession
-- (void)connectWithCompletion:(ObjectReply)reply {reply([self.state anchors],nil);}
+- (void)connectWithCompletion:(ObjectReply)reply {if(reply)reply([self.state anchors],nil);}
 - (void)checkInWithSyncAnchorContainer:(id)remote completion:(BoolReply)reply {
     if(![remote isKindOfClass:NSClassFromString(@"HKSPSyncAnchorContainer")]) {
-        reply(NO,failure(EINVAL,@"Invalid Sleep sync anchor container"));return;
+        if(reply)reply(NO,failure(EINVAL,@"Invalid Sleep sync anchor container"));
+        return;
     }
     id current=[self.state anchors];BOOL different=NO;
     for(NSString *key in @[@"identifier",@"sleepScheduleSyncAnchor",@"sleepSettingsSyncAnchor",@"sleepEventRecordSyncAnchor",
-        @"sleepScheduleStateSyncAnchor",@"sleepModeSyncAnchor",@"sleepEventSyncAnchor"])
-        if(![[current valueForKey:key] isEqual:[remote valueForKey:key]])different=YES;
-    reply(different,nil);
+        @"sleepScheduleStateSyncAnchor",@"sleepModeSyncAnchor",@"sleepEventSyncAnchor"]) {
+        id a=[current valueForKey:key];
+        id b=[remote valueForKey:key];
+        if(a!=b && ![a isEqual:b])different=YES;
+    }
+    if(reply)reply(different,nil);
 }
 - (void)changed {
     id proxy=[self.connection remoteObjectProxyWithErrorHandler:^(NSError *error){(void)error;}];
@@ -134,31 +156,32 @@ static id model(NSString *name) {return [[NSClassFromString(name) alloc] init];}
     // Framework-owned check-in path refreshes each object by its actual anchor.
     [proxy clientShouldCheckInWithCompletion:^(id anchors,NSError *error){(void)anchors;(void)error;}];
 }
-- (void)getSleepScheduleWithCompletion:(ObjectReply)reply {reply([self.state loadModel:@"schedule" className:@"HKSPSleepSchedule"],nil);}
-- (void)getSleepSettingsWithCompletion:(ObjectReply)reply {reply([self.state loadModel:@"settings" className:@"HKSPSleepSettings"],nil);}
-- (void)getSleepEventRecordWithCompletion:(ObjectReply)reply {reply([self.state loadModel:@"events" className:@"HKSPSleepEventRecord"],nil);}
-- (void)getSleepModeWithCompletion:(void (^)(NSInteger,NSError *))reply {reply(0,nil);}
+- (void)getSleepScheduleWithCompletion:(ObjectReply)reply {if(reply)reply([self.state loadModel:@"schedule" className:@"HKSPSleepSchedule"],nil);}
+- (void)getSleepSettingsWithCompletion:(ObjectReply)reply {if(reply)reply([self.state loadModel:@"settings" className:@"HKSPSleepSettings"],nil);}
+- (void)getSleepEventRecordWithCompletion:(ObjectReply)reply {if(reply)reply([self.state loadModel:@"events" className:@"HKSPSleepEventRecord"],nil);}
+- (void)getSleepModeWithCompletion:(void (^)(NSInteger,NSError *))reply {if(reply)reply(0,nil);}
 - (void)getSleepScheduleStateWithCompletion:(void (^)(NSUInteger,NSError *))reply {
-    const NSUInteger *none=dlsym(sleepImage,"HKSPSleepScheduleStateNone");reply(*none,nil);
+    const NSUInteger *none=dlsym(sleepImage,"HKSPSleepScheduleStateNone");
+    if(reply)reply(none?*none:0,nil);
 }
-- (void)getSleepWidgetStateWithCompletion:(void (^)(NSInteger,NSError *))reply {reply(0,nil);}
-- (void)saveSleepEventRecord:(id)value completion:(ErrorReply)reply {reply([self.state save:value key:@"events" className:@"HKSPSleepEventRecord"]);}
-- (void)saveSleepSchedule:(id)value completion:(ErrorReply)reply {reply([self.state save:value key:@"schedule" className:@"HKSPSleepSchedule"]);}
-- (void)saveSleepSettings:(id)value completion:(ErrorReply)reply {reply([self.state save:value key:@"settings" className:@"HKSPSleepSettings"]);}
-- (void)setSleepMode:(NSInteger)mode reason:(NSUInteger)reason completion:(ErrorReply)reply {(void)mode;(void)reason;reply(unavailable());}
-- (void)sleepAlarmWasDismissedOnDate:(NSDate *)date source:(NSUInteger)source completion:(BoolReply)reply {(void)date;(void)source;reply(NO,unavailable());}
-- (void)sleepAlarmWasModifiedFromSource:(NSUInteger)source completion:(BoolReply)reply {(void)source;reply(NO,unavailable());}
-- (void)sleepAlarmWasSnoozedUntilDate:(NSDate *)date source:(NSUInteger)source completion:(BoolReply)reply {(void)date;(void)source;reply(NO,unavailable());}
-- (void)dismissSleepLockWithCompletion:(BoolReply)reply {reply(NO,unavailable());}
-- (void)clearWidgetOverrideWithCompletion:(BoolReply)reply {reply(NO,unavailable());}
-- (void)confirmAwakeWithCompletion:(BoolReply)reply {reply(NO,unavailable());}
-- (void)createSleepFocusModeWithCompletion:(BoolReply)reply {reply(NO,unavailable());}
-- (void)deleteSleepFocusModeWithCompletion:(BoolReply)reply {reply(NO,unavailable());}
-- (void)dismissGoodMorningWithCompletion:(BoolReply)reply {reply(NO,unavailable());}
-- (void)publishNotificationWithIdentifier:(NSString *)identifier userInfo:(NSDictionary *)info completion:(BoolReply)reply {(void)identifier;(void)info;reply(NO,unavailable());}
-- (void)publishWakeUpResultsNotificationWithCompletion:(ObjectReply)reply {reply(nil,unavailable());}
-- (void)setLockScreenOverrideState:(NSInteger)value userInfo:(NSDictionary *)info completion:(BoolReply)reply {(void)value;(void)info;reply(NO,unavailable());}
-- (void)setWidgetOverrideState:(NSInteger)value completion:(BoolReply)reply {(void)value;reply(NO,unavailable());}
+- (void)getSleepWidgetStateWithCompletion:(void (^)(NSInteger,NSError *))reply {if(reply)reply(0,nil);}
+- (void)saveSleepEventRecord:(id)value completion:(ErrorReply)reply {NSError *err=[self.state save:value key:@"events" className:@"HKSPSleepEventRecord"];if(reply)reply(err);}
+- (void)saveSleepSchedule:(id)value completion:(ErrorReply)reply {NSError *err=[self.state save:value key:@"schedule" className:@"HKSPSleepSchedule"];if(reply)reply(err);}
+- (void)saveSleepSettings:(id)value completion:(ErrorReply)reply {NSError *err=[self.state save:value key:@"settings" className:@"HKSPSleepSettings"];if(reply)reply(err);}
+- (void)setSleepMode:(NSInteger)mode reason:(NSUInteger)reason completion:(ErrorReply)reply {(void)mode;(void)reason;if(reply)reply(unavailable());}
+- (void)sleepAlarmWasDismissedOnDate:(NSDate *)date source:(NSUInteger)source completion:(BoolReply)reply {(void)date;(void)source;if(reply)reply(NO,unavailable());}
+- (void)sleepAlarmWasModifiedFromSource:(NSUInteger)source completion:(BoolReply)reply {(void)source;if(reply)reply(NO,unavailable());}
+- (void)sleepAlarmWasSnoozedUntilDate:(NSDate *)date source:(NSUInteger)source completion:(BoolReply)reply {(void)date;(void)source;if(reply)reply(NO,unavailable());}
+- (void)dismissSleepLockWithCompletion:(BoolReply)reply {if(reply)reply(NO,unavailable());}
+- (void)clearWidgetOverrideWithCompletion:(BoolReply)reply {if(reply)reply(NO,unavailable());}
+- (void)confirmAwakeWithCompletion:(BoolReply)reply {if(reply)reply(NO,unavailable());}
+- (void)createSleepFocusModeWithCompletion:(BoolReply)reply {if(reply)reply(NO,unavailable());}
+- (void)deleteSleepFocusModeWithCompletion:(BoolReply)reply {if(reply)reply(NO,unavailable());}
+- (void)dismissGoodMorningWithCompletion:(BoolReply)reply {if(reply)reply(NO,unavailable());}
+- (void)publishNotificationWithIdentifier:(NSString *)identifier userInfo:(NSDictionary *)info completion:(BoolReply)reply {(void)identifier;(void)info;if(reply)reply(NO,unavailable());}
+- (void)publishWakeUpResultsNotificationWithCompletion:(ObjectReply)reply {if(reply)reply(nil,unavailable());}
+- (void)setLockScreenOverrideState:(NSInteger)value userInfo:(NSDictionary *)info completion:(BoolReply)reply {(void)value;(void)info;if(reply)reply(NO,unavailable());}
+- (void)setWidgetOverrideState:(NSInteger)value completion:(BoolReply)reply {(void)value;if(reply)reply(NO,unavailable());}
 @end
 
 @interface PongSleepListener : NSObject <NSXPCListenerDelegate>
@@ -168,7 +191,9 @@ static id model(NSString *name) {return [[NSClassFromString(name) alloc] init];}
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
     (void)listener;
     NSString *__unsafe_unretained *entitlement=(NSString *__unsafe_unretained *)dlsym(sleepImage,"HKSPSleepEntitlementName");
-    if(!entitlement || ![[connection valueForEntitlement:*entitlement] boolValue])return NO;
+    if(!entitlement || !*entitlement)return NO;
+    id entVal=[connection valueForEntitlement:*entitlement];
+    if(![entVal isKindOfClass:NSNumber.class] || ![entVal boolValue])return NO;
     PongSleepSession *session=[PongSleepSession new];session.state=self.state;session.connection=connection;
     connection.exportedInterface=serverInterface();connection.remoteObjectInterface=clientInterface();
     connection.exportedObject=session;
@@ -184,15 +209,19 @@ int main(void) {
         Protocol *wire=objc_getProtocol("HKSPSleepServer");
         if(!sleepImage || !serverInterface || !clientInterface || !wire ||
            !dlsym(sleepImage,"HKSPSleepScheduleStateNone") || !NSClassFromString(@"HKSPSyncAnchorContainer")) {
-            NSLog(@"Pong Sleep: shipped20G81 interface/models unavailable");return 78;
+            NSLog(@"Pong Sleep: shipped20G81 interface/models unavailable");return 0;
         }
         class_addProtocol(PongSleepSession.class,wire);
         PongSleepListener *delegate=[PongSleepListener new];delegate.state=[PongSleepState new];
-        NSXPCListener *listener=((id(*)(id,SEL,id))objc_msgSend)([NSXPCListener alloc],
-            NSSelectorFromString(@"initWithMachServiceName:"),@"com.apple.sleepd.sleepserver");
+        NSXPCListener *listener = create_mach_listener(@"com.apple.sleepd.sleepserver");
+        if(!listener) {
+            NSLog(@"Pong Sleep: Mach listener unavailable");
+            return 0;
+        }
         listener.delegate=delegate;[listener resume];
         NSString *__unsafe_unretained *lifecycle=(NSString *__unsafe_unretained *)dlsym(sleepImage,"HKSPSleepLifecycleName");
-        if(lifecycle)notify_post([*lifecycle UTF8String]);
+        const char *lifecycleName=(lifecycle && *lifecycle)?[*lifecycle UTF8String]:NULL;
+        if(lifecycleName)notify_post(lifecycleName);
         NSLog(@"Pong Sleep: 20G81 configuration listener started; no alarm/Focus/Health/Watch backend");
         [NSRunLoop.currentRunLoop run];
     }

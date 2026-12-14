@@ -505,8 +505,14 @@ static IOReturn hostWrite4kLocked (uint8_t lun, uint64_t lba, uint32_t blocks)
 // reporting success from the host-ready flag. Serialize with every FUA write.
 static IOReturn hostSyncCache (void)
 {
-  if (!gHost.lock || !gHost.ready || gHost.poisoned) return kIOReturnNotReady;
+  if (!gHost.lock) {
+    return kIOReturnNotReady;
+  }
   IOLockLock (gHost.lock);
+  if (!gHost.ready || gHost.poisoned) {
+    IOLockUnlock (gHost.lock);
+    return kIOReturnNotReady;
+  }
   uint8_t cdb[10] = { 0x35 };
   uint32_t scsi = 0;
   IOReturn status = hostScsiDir (0, cdb, 10, 0, 0, 10000000, &scsi);

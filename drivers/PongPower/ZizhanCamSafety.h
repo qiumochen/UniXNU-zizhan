@@ -338,6 +338,7 @@ static inline size_t zizhan_cam_pool_begin_read(ZizhanCamFramePool *p,
                 avail = max_bytes;
             }
             p->readers[i].next_offset = offset + avail;
+            p->readers[i].pinned_at = now_ticks;
             if (offset + avail >= eff_total || (chunk_size > 0u && max_bytes < chunk_size)) {
                 zizhan_cam_pool_release_reader_idx(p, i);
             }

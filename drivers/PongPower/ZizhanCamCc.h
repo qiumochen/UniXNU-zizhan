@@ -21,39 +21,42 @@ typedef struct {
 } ZizhanCamCcOps;
 
 static inline int zizhan_camcc_gdsc(const ZizhanCamCcOps *o, uint32_t gdscr, int on) {
-  if (!o || !o->read || !o->write || !o->pause_us || !o->polls) return ZizhanCamCcArgument;
+  if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return ZizhanCamCcArgument; }
   const uint32_t v = o->read(o->context, gdscr);
   o->write(o->context, gdscr, on ? (v & ~1u) : (v | 1u));
   for (unsigned i = 0; i < o->polls; ++i) {
     const int pwr_on = (o->read(o->context, gdscr) & 0x80000000u) != 0;
-    if (pwr_on == !!on) return ZizhanCamCcOk;
+    if (pwr_on == !!on) { return ZizhanCamCcOk; }
     o->pause_us(o->context, 10);
   }
+  if (((o->read(o->context, gdscr) & 0x80000000u) != 0) == !!on) { return ZizhanCamCcOk; }
   return ZizhanCamCcTimeout;
 }
 
 /* 19.2 MHz from the XO: CFG src 0, hid div field 1 (divide by 1), mode 0, M/N unused. */
 static inline int zizhan_camcc_rcg_xo(const ZizhanCamCcOps *o, uint32_t rcg) {
-  if (!o || !o->read || !o->write || !o->pause_us || !o->polls) return ZizhanCamCcArgument;
+  if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return ZizhanCamCcArgument; }
   const uint32_t cfg = o->read(o->context, rcg + 4);
   o->write(o->context, rcg + 4, (cfg & ~0x1037ffu) | 1u);
   o->write(o->context, rcg, o->read(o->context, rcg) | 1u);   /* CMD_UPDATE */
   for (unsigned i = 0; i < o->polls; ++i) {
-    if (!(o->read(o->context, rcg) & 1u)) return ZizhanCamCcOk;
+    if (!(o->read(o->context, rcg) & 1u)) { return ZizhanCamCcOk; }
     o->pause_us(o->context, 10);
   }
+  if (!(o->read(o->context, rcg) & 1u)) { return ZizhanCamCcOk; }
   return ZizhanCamCcTimeout;
 }
 
 static inline int zizhan_camcc_branch(const ZizhanCamCcOps *o, uint32_t cbcr, int on) {
-  if (!o || !o->read || !o->write || !o->pause_us || !o->polls) return ZizhanCamCcArgument;
+  if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return ZizhanCamCcArgument; }
   const uint32_t v = o->read(o->context, cbcr);
   o->write(o->context, cbcr, on ? (v | 1u) : (v & ~1u));
   for (unsigned i = 0; i < o->polls; ++i) {
     const int off = (o->read(o->context, cbcr) & 0x80000000u) != 0;
-    if (off == !on) return ZizhanCamCcOk;
+    if (off == !on) { return ZizhanCamCcOk; }
     o->pause_us(o->context, 10);
   }
+  if (((o->read(o->context, cbcr) & 0x80000000u) != 0) == !on) { return ZizhanCamCcOk; }
   return ZizhanCamCcTimeout;
 }
 

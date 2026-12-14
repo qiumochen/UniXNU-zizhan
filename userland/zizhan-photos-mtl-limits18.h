@@ -332,6 +332,17 @@ static uint64_t zizhan_photos_vk_return_zero_u64(id self, SEL _cmd)
     return 0u;
 }
 
+static id zizhan_photos_vk_return_empty_index_set(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    Class cls = objc_lookUpClass("NSIndexSet");
+    if (!cls) {
+        return nil;
+    }
+    return ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("indexSet"));
+}
+
 static inline uint32_t zizhan_photos_patch_vk_mps_guard_specs(
     const ZizhanPhotosVkGuardSpec *specs, size_t spec_count, bool log_stderr)
 {
@@ -348,13 +359,20 @@ static inline uint32_t zizhan_photos_patch_vk_mps_guard_specs(
         if (!cls) {
             continue;
         }
+        Class meta = object_getClass((id)cls);
+        if (!meta) {
+            continue;
+        }
         SEL sel = sel_registerName(specs[i].selector_name);
         Method m = class_getClassMethod(cls, sel);
         if (!m) {
             continue;
         }
+        const char *enc = method_getTypeEncoding(m);
         IMP target = NULL;
-        if (specs[i].returns_u64) {
+        if (enc && enc[0] == '@') {
+            target = (IMP)zizhan_photos_vk_return_empty_index_set;
+        } else if (specs[i].returns_u64) {
             target = (IMP)zizhan_photos_vk_return_zero_u64;
         } else if (strchr(specs[i].selector_name, ':') != NULL) {
             target = (IMP)zizhan_photos_vk_can_perform_no;
@@ -365,7 +383,9 @@ static inline uint32_t zizhan_photos_patch_vk_mps_guard_specs(
             ++installed;
             continue;
         }
-        (void)method_setImplementation(m, target);
+        /* Use class_replaceMethod on the target class's metaclass so inherited superclass
+         * class methods (such as +[VNRequest supportedRevisions]) are never overwritten globally. */
+        (void)class_replaceMethod(meta, sel, target, enc ? enc : "@16@0:8");
         ++installed;
         if (log_stderr) {
             fprintf(stderr,
@@ -431,6 +451,8 @@ static inline id zizhan_mtl_create_fallback_architecture(void)
             } else if (obj && ((signed char (*)(id, SEL, SEL))objc_msgSend)(obj, sResp, sBase)) {
                 g_zizhan_mtl_fallback_arch = ((id (*)(id, SEL, int32_t, int32_t))objc_msgSend)(
                     obj, sBase, (int32_t)0x1000013, (int32_t)0x51);
+            } else if (obj) {
+                ((void (*)(id, SEL))objc_msgSend)(obj, sel_registerName("release"));
             }
         }
     }
@@ -734,15 +756,24 @@ static uint64_t zizhan_mtl_device_max_tg_mem_imp(id self, SEL _cmd)
     ZizhanMtlMaxBufFn orig = NULL;
     const uint32_t n = __atomic_load_n(&g_zizhan_mtl_tg_hook_count, __ATOMIC_ACQUIRE);
     if (self && n > 0u) {
-        Class c = object_getClass(self);
-        while (c != Nil && !orig) {
-            for (uint32_t i = 0u; i < n; ++i) {
-                if (g_zizhan_mtl_tg_hooks[i].cls == c) {
-                    orig = g_zizhan_mtl_tg_hooks[i].orig_imp;
-                    break;
-                }
+        Method cur_m = class_getInstanceMethod(object_getClass(self), _cmd);
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (g_zizhan_mtl_tg_hooks[i].method == cur_m) {
+                orig = g_zizhan_mtl_tg_hooks[i].orig_imp;
+                break;
             }
-            c = class_getSuperclass(c);
+        }
+        if (!orig) {
+            Class c = object_getClass(self);
+            while (c != Nil && !orig) {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    if (g_zizhan_mtl_tg_hooks[i].cls == c) {
+                        orig = g_zizhan_mtl_tg_hooks[i].orig_imp;
+                        break;
+                    }
+                }
+                c = class_getSuperclass(c);
+            }
         }
     }
     uint64_t raw = orig ? orig(self, _cmd) : 0ull;

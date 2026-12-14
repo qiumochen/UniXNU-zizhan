@@ -39,7 +39,8 @@ static bool app_weather_completion_abi(app_weather_completion completion)
 static void app_weather_request(id self,SEL selector,id request,
     app_weather_completion completion,unsigned slot)
 {
-    app_weather_request_imp original=app_weather_original[slot];
+    app_weather_request_imp original=__atomic_load_n(&app_weather_original[slot],__ATOMIC_ACQUIRE);
+    if(!original)return;
     unsigned sequence=__atomic_add_fetch(&app_weather_sequence,1,__ATOMIC_RELAXED);
     if(sequence>32 || !app_weather_completion_abi(completion)) {
         original(self,selector,request,completion);return;
@@ -89,16 +90,19 @@ static void app_weather_install(void *context)
         "fetchAvailableDataSetsWith:completion:","generateTokenWithUrl:completion:"};
     IMP wrappers[]={(IMP)app_weather_forecast,(IMP)app_weather_availability,(IMP)app_weather_auth};
     for(unsigned i=0;i<3;i++) {
-        if(app_weather_original[i])continue;
+        if(__atomic_load_n(&app_weather_original[i],__ATOMIC_ACQUIRE))continue;
         Class cls=objc_lookUpClass(classes[i]);
         Method method=cls?class_getInstanceMethod(cls,sel_registerName(selectors[i])):NULL;
         if(!app_weather_abi(method)) {
             fprintf(stderr,"Zizhan Weather18 %s pass=%u operation=%u SKIP class=%d compatible=0\n",
                 app_diag_process,pass,i,cls!=Nil);continue;
         }
-        /* Publish the original before installing a wrapper another thread can call. */
-        app_weather_original[i]=(app_weather_request_imp)method_getImplementation(method);
-        method_setImplementation(method,wrappers[i]);
+        /* Publish the original with release ordering before installing a wrapper another thread can call. */
+        IMP orig=method_getImplementation(method);
+        if(orig!=wrappers[i]) {
+            __atomic_store_n(&app_weather_original[i],(app_weather_request_imp)orig,__ATOMIC_RELEASE);
+            (void)method_setImplementation(method,wrappers[i]);
+        }
         fprintf(stderr,"Zizhan Weather18 %s pass=%u observing operation=%u ABI=%s\n",
             app_diag_process,pass,i,method_getTypeEncoding(method));
     }

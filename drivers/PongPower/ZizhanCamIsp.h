@@ -66,42 +66,65 @@ static inline int zizhan_camcc_pll0_enable(const ZizhanCamCcOps *o) {
         if (o->read(o->context, 0x00u) & 0x80000000u) { locked = 1; break; }
         o->pause_us(o->context, 10);
     }
-    if (!locked) return ZizhanCamCcTimeout;
+    if (!locked && (o->read(o->context, 0x00u) & 0x80000000u)) { locked = 1; }
+    if (!locked) { return ZizhanCamCcTimeout; }
     o->write(o->context, 0x18u, o->read(o->context, 0x18u) | 0x7u); /* PLL_OUT_MASK */
     o->write(o->context, 0x00u, o->read(o->context, 0x00u) | 1u);   /* PLL_OUTCTRL */
     return ZizhanCamCcOk;
 }
 
 static inline int zizhan_camcc_rcg_cfg(const ZizhanCamCcOps *o, uint32_t rcg, uint32_t parent_sel, uint32_t hid_div) {
-    if (!o || !o->read || !o->write || !o->pause_us || !o->polls) return ZizhanCamCcArgument;
+    if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return ZizhanCamCcArgument; }
     const uint32_t cfg = o->read(o->context, rcg + 4u);
     o->write(o->context, rcg + 4u, (cfg & ~0x1037ffu) | ((parent_sel & 7u) << 8) | (hid_div & 0x1fu));
     o->write(o->context, rcg, o->read(o->context, rcg) | 1u);
     for (unsigned i = 0; i < o->polls; ++i) {
-        if (!(o->read(o->context, rcg) & 1u)) return ZizhanCamCcOk;
+        if (!(o->read(o->context, rcg) & 1u)) { return ZizhanCamCcOk; }
         o->pause_us(o->context, 10);
     }
+    if (!(o->read(o->context, rcg) & 1u)) { return ZizhanCamCcOk; }
     return ZizhanCamCcTimeout;
 }
 
-/* Bring up CAM_CC 400 MHz clocks for CSIPHY1 + TPG1 + CSID-lite0 + IFE-lite0 + CAMNOC AXI. */
+/* Bring up CAM_CC 400 MHz clocks for CSIPHY1 + TPG1 + CSID-lite0 + IFE-lite0 + CAMNOC AXI.
+ * Unwinds every enabled branch, RCG, PLL0, and titan_top_gdsc in reverse order on partial failure. */
 static inline int zizhan_camcc_isp_clocks_on(const ZizhanCamCcOps *o, unsigned *stage_out) {
-    if (stage_out) *stage_out = 0;
-    if (zizhan_camcc_gdsc(o, ZizhanCamCcTitanGdscr, 1)) return ZizhanCamCcTimeout;
-    if (stage_out) *stage_out = 1;
-    if (zizhan_camcc_pll0_enable(o)) return ZizhanCamCcTimeout;
-    if (stage_out) *stage_out = 2;
+    if (stage_out) { *stage_out = 0; }
+    if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return ZizhanCamCcArgument; }
+    if (zizhan_camcc_gdsc(o, ZizhanCamCcTitanGdscr, 1)) {
+        (void)zizhan_camcc_gdsc(o, ZizhanCamCcTitanGdscr, 0);
+        return ZizhanCamCcTimeout;
+    }
+    if (stage_out) { *stage_out = 1; }
+    if (zizhan_camcc_pll0_enable(o)) {
+        o->write(o->context, 0x00u, o->read(o->context, 0x00u) & ~1u);
+        o->write(o->context, 0x18u, o->read(o->context, 0x18u) & ~0x7u);
+        o->write(o->context, 0x04u, 0u);
+        (void)zizhan_camcc_gdsc(o, ZizhanCamCcTitanGdscr, 0);
+        return ZizhanCamCcTimeout;
+    }
+    if (stage_out) { *stage_out = 2; }
     /* slow_ahb=19.2M(XO), fast_ahb=300M(PLL0_MAIN/4->7), camnoc_axi=400M(PLL0_ODD/1->1),
      * cphy_rx=400M(PLL0_MAIN/3->5), csi1phytimer=400M(PLL0_ODD/1->1),
      * ife_lite=400M(PLL0_ODD/1->1), ife_lite_csid=400M(PLL0_ODD/1->1) */
+    static const uint32_t rcgs_off[] = {0x13024u, 0x13000u, 0x15104u, 0x1104cu, 0x13194u, 0x10018u};
     if (zizhan_camcc_rcg_cfg(o, 0x10034u, 0u, 1u) ||
         zizhan_camcc_rcg_cfg(o, 0x10018u, 1u, 7u) ||
         zizhan_camcc_rcg_cfg(o, 0x13194u, 3u, 1u) ||
         zizhan_camcc_rcg_cfg(o, 0x1104cu, 1u, 5u) ||
         zizhan_camcc_rcg_cfg(o, 0x15104u, 3u, 1u) ||
         zizhan_camcc_rcg_cfg(o, 0x13000u, 3u, 1u) ||
-        zizhan_camcc_rcg_cfg(o, 0x13024u, 3u, 1u)) return ZizhanCamCcTimeout;
-    if (stage_out) *stage_out = 3;
+        zizhan_camcc_rcg_cfg(o, 0x13024u, 3u, 1u)) {
+        for (unsigned k = 0; k < sizeof(rcgs_off) / sizeof(rcgs_off[0]); ++k) {
+            (void)zizhan_camcc_rcg_cfg(o, rcgs_off[k], 0u, 1u);
+        }
+        o->write(o->context, 0x00u, o->read(o->context, 0x00u) & ~1u);
+        o->write(o->context, 0x18u, o->read(o->context, 0x18u) & ~0x7u);
+        o->write(o->context, 0x04u, 0u);
+        (void)zizhan_camcc_gdsc(o, ZizhanCamCcTitanGdscr, 0);
+        return ZizhanCamCcTimeout;
+    }
+    if (stage_out) { *stage_out = 3; }
     o->write(o->context, 0x131f0u, o->read(o->context, 0x131f0u) | 1u);   /* core_ahb halt-delay */
     static const uint32_t branches[] = {
         0x13164u, /* cpas_ahb */
@@ -117,14 +140,27 @@ static inline int zizhan_camcc_isp_clocks_on(const ZizhanCamCcOps *o, unsigned *
         0x15120u  /* csiphy1 */
     };
     for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
-        if (zizhan_camcc_branch(o, branches[i], 1)) return ZizhanCamCcTimeout;
+        if (zizhan_camcc_branch(o, branches[i], 1)) {
+            for (unsigned j = i + 1u; j-- > 0u;) {
+                (void)zizhan_camcc_branch(o, branches[j], 0);
+            }
+            o->write(o->context, 0x131f0u, o->read(o->context, 0x131f0u) & ~1u);
+            for (unsigned k = 0; k < sizeof(rcgs_off) / sizeof(rcgs_off[0]); ++k) {
+                (void)zizhan_camcc_rcg_cfg(o, rcgs_off[k], 0u, 1u);
+            }
+            o->write(o->context, 0x00u, o->read(o->context, 0x00u) & ~1u);
+            o->write(o->context, 0x18u, o->read(o->context, 0x18u) & ~0x7u);
+            o->write(o->context, 0x04u, 0u);
+            (void)zizhan_camcc_gdsc(o, ZizhanCamCcTitanGdscr, 0);
+            return ZizhanCamCcTimeout;
+        }
     }
-    if (stage_out) *stage_out = 4;
+    if (stage_out) { *stage_out = 4; }
     return ZizhanCamCcOk;
 }
 
 static inline void zizhan_camcc_isp_clocks_off(const ZizhanCamCcOps *o) {
-    if (!o || !o->read || !o->write || !o->pause_us || !o->polls) return;
+    if (!o || !o->read || !o->write || !o->pause_us || !o->polls) { return; }
     static const uint32_t branches_rev[] = {
         0x15120u, 0x1511cu, 0x15100u, 0x13044u, 0x1303cu, 0x13020u,
         0x13018u, 0x13048u, 0x131acu, 0x1316cu, 0x13164u
@@ -132,6 +168,7 @@ static inline void zizhan_camcc_isp_clocks_off(const ZizhanCamCcOps *o) {
     for (unsigned i = 0; i < sizeof(branches_rev) / sizeof(branches_rev[0]); ++i) {
         (void)zizhan_camcc_branch(o, branches_rev[i], 0);
     }
+    o->write(o->context, 0x131f0u, o->read(o->context, 0x131f0u) & ~1u);
     /* Switch RCGs back to 19.2 MHz BI_TCXO before disabling PLL0 */
     const uint32_t rcgs[] = {0x13024u, 0x13000u, 0x15104u, 0x1104cu, 0x13194u, 0x10018u};
     for (unsigned i = 0; i < sizeof(rcgs) / sizeof(rcgs[0]); ++i) {
@@ -180,6 +217,7 @@ static inline int zizhan_camcc_pll3_enable(const ZizhanCamCcOps *o) {
         if (o->read(o->context, base + 0x00u) & 0x80000000u) { locked = 1; break; }
         o->pause_us(o->context, 10);
     }
+    if (!locked && (o->read(o->context, base + 0x00u) & 0x80000000u)) { locked = 1; }
     if (!locked) { return ZizhanCamCcTimeout; }
     o->write(o->context, base + 0x18u, o->read(o->context, base + 0x18u) | 0x3u); /* MAIN + EVEN */
     o->write(o->context, base + 0x00u, o->read(o->context, base + 0x00u) | 1u);   /* PLL_OUTCTRL */
@@ -208,7 +246,10 @@ static inline int zizhan_camcc_ife0_clocks_on(const ZizhanCamCcOps *o, unsigned 
     /* Enable critical cam_cc_gdsc_clk (0x1320c, camcc-sm8450.c:2918) before switching ife_0_gdsc,
      * then perform bounded POLL_CFG_GDSCR (+0x11008 BIT 16 POWER_UP_COMPLETE, camcc-sm8450.c:2966). */
     o->write(o->context, 0x1320cu, o->read(o->context, 0x1320cu) | 1u);
-    if (zizhan_camcc_gdsc(o, 0x11004u, 1)) { return ZizhanCamCcTimeout; } /* ife_0_gdsc */
+    if (zizhan_camcc_gdsc(o, 0x11004u, 1)) {
+        (void)zizhan_camcc_gdsc(o, 0x11004u, 0);
+        return ZizhanCamCcTimeout;
+    } /* ife_0_gdsc */
     for (unsigned gi = 0; gi < 64u && gi < o->polls; ++gi) {
         const uint32_t cfg_gdscr = o->read(o->context, 0x11008u);
         if (cfg_gdscr == 0u || (cfg_gdscr & (1u << 16)) != 0u) {
@@ -320,6 +361,9 @@ static inline int zizhan_camnoc_wait_ife_rdi_idle(const ZizhanCamCcOps *camnoc) 
             return 0;
         }
         camnoc->pause_us(camnoc->context, 10);
+    }
+    if ((camnoc->read(camnoc->context, 0x2300u) & 0x000e0000u) == 0u) {
+        return 0;
     }
     return -1;
 }
@@ -621,6 +665,18 @@ static inline int zizhan_csid_lite_reset(const ZizhanCamCcOps *csid) {
             return 0;
         }
         csid->pause_us(csid->context, 10);
+    }
+    {
+        const uint32_t top = csid->read(csid->context, 0x7cu);
+        if (top & 1u) {
+            csid->write(csid->context, 0x84u, top);
+            csid->write(csid->context, 0x94u, 0xffffffffu);
+            csid->write(csid->context, 0x90u, 0xffffffffu);
+            csid->write(csid->context, 0x80u, 0xffffffffu);
+            csid->write(csid->context, 0xf0u, 1u << 23);
+            csid->write(csid->context, 0x14u, 1u);
+            return 0;
+        }
     }
     return -2;
 }
@@ -1254,7 +1310,10 @@ static inline void zizhan_raw10_analyze(const uint8_t *buf, uint16_t width, uint
 static inline void zizhan_raw10_downsample_rgb(const uint8_t *buf, uint16_t width, uint16_t height,
                                                uint16_t stride, uint8_t *rgb_out,
                                                uint16_t out_w, uint16_t out_h, uint16_t black_level) {
-    if (!buf || !rgb_out || !width || !height || !out_w || !out_h) return;
+    if (!buf || !rgb_out || width < 4u || height < 2u || !out_w || !out_h ||
+        stride < (uint32_t)(width / 4u) * 5u) {
+        return;
+    }
     /* Find auto-stretch peak above black level so indoor scenes render clearly in 8-bit preview */
     uint16_t peak = 0u;
     for (uint16_t y = 0; y < height; y += 4u) {

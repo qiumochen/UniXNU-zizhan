@@ -76,9 +76,21 @@ static uint64_t readCntfrq() {
 /* Enable/disable CSIPHY0 clocks in CAM_CC (csi0phytimer RCG 0x150e0 / CBCR 0x150f8, csiphy0 CBCR 0x150fc). */
 static int camccCsiphy0(const ZizhanCamCcOps *cc, bool on) {
   if (on) {
-    if (zizhan_camcc_rcg_cfg(cc, 0x150e0u, 3u, 1u)) return -1;
-    if (zizhan_camcc_branch(cc, 0x150f8u, 1)) return -2;
-    if (zizhan_camcc_branch(cc, 0x150fcu, 1)) return -3;
+    if (zizhan_camcc_rcg_cfg(cc, 0x150e0u, 3u, 1u)) {
+      (void)zizhan_camcc_rcg_cfg(cc, 0x150e0u, 0u, 1u);
+      return -1;
+    }
+    if (zizhan_camcc_branch(cc, 0x150f8u, 1)) {
+      (void)zizhan_camcc_branch(cc, 0x150f8u, 0);
+      (void)zizhan_camcc_rcg_cfg(cc, 0x150e0u, 0u, 1u);
+      return -2;
+    }
+    if (zizhan_camcc_branch(cc, 0x150fcu, 1)) {
+      (void)zizhan_camcc_branch(cc, 0x150fcu, 0);
+      (void)zizhan_camcc_branch(cc, 0x150f8u, 0);
+      (void)zizhan_camcc_rcg_cfg(cc, 0x150e0u, 0u, 1u);
+      return -3;
+    }
     return 0;
   }
   (void)zizhan_camcc_branch(cc, 0x150fcu, 0);
@@ -90,9 +102,21 @@ static int camccCsiphy0(const ZizhanCamCcOps *cc, bool on) {
 /* Enable/disable CSIPHY3 clocks in CAM_CC (csi3phytimer RCG 0x1514c / CBCR 0x15164, csiphy3 CBCR 0x15168). */
 static int camccCsiphy3(const ZizhanCamCcOps *cc, bool on) {
   if (on) {
-    if (zizhan_camcc_rcg_cfg(cc, 0x1514cu, 3u, 1u)) return -1;
-    if (zizhan_camcc_branch(cc, 0x15164u, 1)) return -2;
-    if (zizhan_camcc_branch(cc, 0x15168u, 1)) return -3;
+    if (zizhan_camcc_rcg_cfg(cc, 0x1514cu, 3u, 1u)) {
+      (void)zizhan_camcc_rcg_cfg(cc, 0x1514cu, 0u, 1u);
+      return -1;
+    }
+    if (zizhan_camcc_branch(cc, 0x15164u, 1)) {
+      (void)zizhan_camcc_branch(cc, 0x15164u, 0);
+      (void)zizhan_camcc_rcg_cfg(cc, 0x1514cu, 0u, 1u);
+      return -2;
+    }
+    if (zizhan_camcc_branch(cc, 0x15168u, 1)) {
+      (void)zizhan_camcc_branch(cc, 0x15168u, 0);
+      (void)zizhan_camcc_branch(cc, 0x15164u, 0);
+      (void)zizhan_camcc_rcg_cfg(cc, 0x1514cu, 0u, 1u);
+      return -3;
+    }
     return 0;
   }
   (void)zizhan_camcc_branch(cc, 0x15168u, 0);
@@ -120,7 +144,7 @@ struct StreamSession {
   MmioWin gccCam, vote, wrap, se, camcc, cci0, csiphy, tpg1, cpasTop, camnoc, csidTop, csid, vfe, carveout;
   MmioWin pm_en, vana, extra, vdig, mclk, rst, pad0, pad1, i2c0, i2c1;
   uint32_t s_gcc_ahb = 0, s_gcc_hf = 0, s_gcc_sf = 0, s_gcc_xo = 0;
-  uint32_t s_pm = 0, s_vana = 0, s_extra = 0, s_vdig = 0, s_mclk = 0, s_rst = 0;
+  uint32_t s_pm = 0, s_pm_io = 0, s_vana = 0, s_extra = 0, s_vdig = 0, s_mclk = 0, s_rst = 0;
   uint32_t s_pad0 = 0, s_pad1 = 0, s_i2c0 = 0, s_i2c1 = 0;
   SmmuCamCtx smmuCtx;
   PmI2cCtx pmCtx{};
@@ -543,7 +567,7 @@ struct StreamSession {
       csid.w(0x504u, 1u);
     }
     bool rupCleared = false;
-    for (unsigned ms = 0; ms < timeoutMs; ++ms) {
+    for (unsigned ms = 0; ms < timeoutMs && !zizhan_sleep_in_progress(); ++ms) {
       IOSleep(1);
       if (useIfe0 && !rupCleared && (csid.r(0x0ecu) & (1u << 23)) != 0u) {
         csid.w(0x018u, 0u);
@@ -743,7 +767,7 @@ struct StreamSession {
 
     s_gcc_ahb = gccCam.r(0x004); s_gcc_hf = gccCam.r(0x010); s_gcc_sf = gccCam.r(0x018); s_gcc_xo = gccCam.r(0x020);
     gccSaved = true;
-    s_pm = pm_en.r(0); s_vana = vana.r(0); s_vdig = vdig.r(0); s_mclk = mclk.r(0); s_rst = rst.r(0);
+    s_pm = pm_en.r(0); s_pm_io = pm_en.r(4); s_vana = vana.r(0); s_vdig = vdig.r(0); s_mclk = mclk.r(0); s_rst = rst.r(0);
     s_extra = haveExtraPin ? extra.r(0) : 0u;
     s_pad0 = pad0.r(0); s_pad1 = pad1.r(0); s_i2c0 = i2c0.r(0); s_i2c1 = i2c1.r(0);
     pinsSaved = true;
@@ -858,7 +882,11 @@ struct StreamSession {
       if (csidTop.va) {
         csidTop.w(0x000u, 0x00000001u);
       }
-      (void)zizhan_camcc_ife0_gdsc_reset(&ccOps);
+      if (zizhan_camcc_ife0_gdsc_reset(&ccOps) != ZizhanCamCcOk) {
+        ife0ClksOn = false;
+        teardown();
+        return false;
+      }
       zizhan_cpas_camnoc_init_ife_rdi(&cpasOps, &camnocOps);
       preMaxWr = camnoc.va ? camnoc.r(0x5220u) : 0u;
     } else {
@@ -870,7 +898,7 @@ struct StreamSession {
         zizhan_csid_lite_start_rdi0(&csidOps, 1u, 4u, 0x3210u, 1);
         (void)zizhan_tpg_start(&tpgOps, 1364u, 128u, 4u);
         uint32_t bd = 0;
-        for (unsigned ms = 0; ms < 30; ++ms) {
+        for (unsigned ms = 0; ms < 30 && !zizhan_sleep_in_progress(); ++ms) {
           IOSleep(1);
           bd |= csid.r(0x8c);
           if (bd & 0x6u) { break; }
@@ -893,8 +921,12 @@ struct StreamSession {
       wrap.w(0x618, wrap.r(0x618) | 1u);
     }
     for (unsigned i = 0; i < 500; ++i) {
-      if (!(wrap.r(0x610) & 0x80000000u)) break;
+      if (!(wrap.r(0x610) & 0x80000000u)) { break; }
       IODelay(50);
+    }
+    if (wrap.r(0x610) & 0x80000000u) {
+      teardown();
+      return false;
     }
     i2c0.w(0, (i2c0.r(0) & ~0x3ffu) | (1u << 2) | 3u);
     i2c1.w(0, (i2c1.r(0) & ~0x3ffu) | (1u << 2) | 3u);
@@ -941,7 +973,12 @@ struct StreamSession {
       IOSleep(2);
     }
 
-    if (zizhan_camcc_rcg_xo(&ccOps, mclkRcg) != 0 || zizhan_camcc_branch(&ccOps, mclkCbcr, 1) != 0) {
+    if (zizhan_camcc_rcg_xo(&ccOps, mclkRcg) != 0) {
+      teardown();
+      return false;
+    }
+    if (zizhan_camcc_branch(&ccOps, mclkCbcr, 1) != 0) {
+      (void)zizhan_camcc_branch(&ccOps, mclkCbcr, 0);
       teardown();
       return false;
     }
@@ -1039,7 +1076,10 @@ struct StreamSession {
           if (csidTop.va) {
             csidTop.w(0x000u, 0x00000001u);
           }
-          (void)zizhan_camcc_ife0_gdsc_reset(&ccOps);
+          if (zizhan_camcc_ife0_gdsc_reset(&ccOps) != ZizhanCamCcOk) {
+            ife0ClksOn = false;
+            break;
+          }
           zizhan_cpas_camnoc_init_ife_rdi(&cpasOps, &camnocOps);
         }
         if (useIfe0) {
@@ -1168,7 +1208,10 @@ struct StreamSession {
               if (csidTop.va) {
                 csidTop.w(0x000u, 0x00000001u);
               }
-              (void)zizhan_camcc_ife0_gdsc_reset(&ccOps);
+              if (zizhan_camcc_ife0_gdsc_reset(&ccOps) != ZizhanCamCcOk) {
+                ife0ClksOn = false;
+                break;
+              }
               zizhan_cpas_camnoc_init_ife_rdi(&cpasOps, &camnocOps);
             }
             if (useIfe0 && csidTop.va) {
@@ -1362,9 +1405,11 @@ struct StreamSession {
       }
     }
 
-    ZizhanCamCcOps ccOps   = {&camcc, zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
-    ZizhanCamCcOps csidOps = {&csid,  zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
-    ZizhanCamCcOps vfeOps  = {&vfe,   zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
+    ZizhanCamCcOps ccOps     = {&camcc,   zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
+    ZizhanCamCcOps cpasOps   = {&cpasTop, zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
+    ZizhanCamCcOps camnocOps = {&camnoc,  zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
+    ZizhanCamCcOps csidOps   = {&csid,    zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
+    ZizhanCamCcOps vfeOps    = {&vfe,     zizhan_cam_capture::mmio_rd, zizhan_cam_capture::mmio_wr, zizhan_cam_capture::mmio_pause, 2000};
 
     const uint32_t dstIova = (slotIdx & 1u) ? kOvSlot1Iova : kOvSlot0Iova;
 
@@ -1373,7 +1418,7 @@ struct StreamSession {
       if (slotIdx > 0u || useIfe0) {
         done = waitNextRawFrame(dstIova, useIfe0 ? 600u : 180u);
       } else {
-        for (unsigned ms = 0; ms < 180u; ++ms) {
+        for (unsigned ms = 0; ms < 180u && !zizhan_sleep_in_progress(); ++ms) {
           IOSleep(1);
           if (bufDoneReady()) {
             done = true;
@@ -1383,13 +1428,23 @@ struct StreamSession {
       }
     }
     if (!done) {
+      if (zizhan_sleep_in_progress()) {
+        return false;
+      }
       zizhan_csid_lite_stop_rdi0(&csidOps);
       stopWm(&vfeOps);
       if (useIfe0 && camcc.va) {
+        if (camnoc.va) {
+          (void)zizhan_camnoc_wait_ife_rdi_idle(&camnocOps);
+        }
         if (csidTop.va) {
           csidTop.w(0x000u, 0x00000001u);
         }
-        (void)zizhan_camcc_ife0_gdsc_reset(&ccOps);
+        if (zizhan_camcc_ife0_gdsc_reset(&ccOps) != ZizhanCamCcOk) {
+          ife0ClksOn = false;
+          return false;
+        }
+        zizhan_cpas_camnoc_init_ife_rdi(&cpasOps, &camnocOps);
       }
       if (useIfe0 && csidTop.va) {
         csidTop.w(0x000u, 0x00000101u);
@@ -1404,7 +1459,7 @@ struct StreamSession {
       startWm(&vfeOps, dstIova);
       if (useIfe0) {
         zizhan_csid0_start_rdi0_vc_ex(&csidOps, csiphyId, cphyLanes, csiLaneAssign, isCphy ? 1 : 0, imageVc,
-                                      (addrShifted == 5) ? 1 : 0);
+                                      rdiModeForIfe0(addrShifted));
       } else {
         zizhan_csid_lite_start_rdi0_vc(&csidOps, csiphyId, cphyLanes, csiLaneAssign, 0, isCphy ? 1 : 0, imageVc);
       }
@@ -1605,7 +1660,7 @@ struct StreamSession {
     smmuCtx.teardown();
 
     if (pinsSaved) {
-      if (pm_en.va) { pm_en.w(0, s_pm); }
+      if (pm_en.va) { pm_en.w(4, s_pm_io); pm_en.w(0, s_pm); }
       if (vana.va) { vana.w(0, s_vana); }
       if (haveExtraPin && extra.va) { extra.w(0, s_extra); }
       if (vdig.va) { vdig.w(0, s_vdig); }
@@ -1629,8 +1684,12 @@ struct StreamSession {
     cci0.close(); camcc.close(); se.close(); wrap.close(); vote.close(); gccCam.close();
     haveVcm = false;
     afLocked = false;
+    afDac = 0u;
     useIfe0 = false;
     lastRupCleared = false;
+    bootMm1Vote = 0u;
+    bootSh1Vote = 0u;
+    preMaxWr = 0u;
   }
 };
 
@@ -1735,7 +1794,7 @@ static void streamWorker(void *, wait_result_t) {
     IOLockLock(gLock);
     const int postMode = __atomic_load_n(&gDesiredMode, __ATOMIC_RELAXED);
     const uint64_t postLease = __atomic_load_n(&gLeaseUntilTicks, __ATOMIC_RELAXED);
-    if (postMode <= 0 || readCntvct() >= postLease) {
+    if (postMode <= 0 || readCntvct() >= postLease || zizhan_sleep_in_progress()) {
       zizhan_cam_pool_invalidate(&gFramePool);
     }
     IOLockUnlock(gLock);
@@ -1794,12 +1853,14 @@ static int camCtrl(int cmd) {
   if (cmd == ZIZHAN_CAM_CMD_OFF) {
     __atomic_store_n(&gDesiredMode, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gLeaseUntilTicks, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAfRequested, 0, __ATOMIC_RELEASE);
     zizhan_cam_pool_invalidate(&gFramePool);
     IOLockUnlock(gLock);
     return 0;
   }
   const int prevMode = __atomic_load_n(&gDesiredMode, __ATOMIC_RELAXED);
   if (prevMode <= 0 || modeToWantPos(prevMode) != modeToWantPos(cmd)) {
+    __atomic_store_n(&gAfRequested, 0, __ATOMIC_RELEASE);
     zizhan_cam_pool_invalidate(&gFramePool);
   }
   const uint64_t leaseTicks = (readCntfrq() * 7ull) / 2ull; /* 3.5 second crash-safe lease */
@@ -1859,6 +1920,11 @@ static size_t camFrame(void *dst, size_t max_bytes, size_t offset) {
                                ? gFrameSlotTotal[slot]
                                : ZIZHAN_CAM_TOTAL_BYTES;
     if (offset >= slotLen) {
+      for (unsigned ri = 0u; ri < ZIZHAN_CAM_MAX_READERS; ++ri) {
+        if (gFramePool.readers[ri].active && gFramePool.readers[ri].reader_id == readerId) {
+          zizhan_cam_pool_release_reader_idx(&gFramePool, ri);
+        }
+      }
       zizhan_cam_pool_end_read(&gFramePool, slot);
       avail = 0u;
       slot = -1;
@@ -1868,6 +1934,11 @@ static size_t camFrame(void *dst, size_t max_bytes, size_t offset) {
   }
   const uint8_t *src = (avail > 0u && slot >= 0 && slot < ZIZHAN_CAM_FRAME_SLOTS) ? gFrameBuf[slot] : nullptr;
   if (!src && avail > 0u) {
+    for (unsigned ri = 0u; ri < ZIZHAN_CAM_MAX_READERS; ++ri) {
+      if (gFramePool.readers[ri].active && gFramePool.readers[ri].reader_id == readerId) {
+        zizhan_cam_pool_release_reader_idx(&gFramePool, ri);
+      }
+    }
     zizhan_cam_pool_end_read(&gFramePool, slot);
     avail = 0u;
     slot = -1;

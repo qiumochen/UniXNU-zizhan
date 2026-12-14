@@ -145,7 +145,7 @@ static inline void zbs_fill_uefi_handoff(zbs_decision_t *out,
     out->action           = action;
     out->reason           = reason;
     out->arm_gunyah_wdt   = 1u;
-    out->wdt_timeout_ms   = (wdt_ms > 0u) ? wdt_ms : ZBS_DEFAULT_UEFI_WDT_MS;
+    out->wdt_timeout_ms   = (wdt_ms > 0u) ? wdt_ms : (uint32_t)ZBS_DEFAULT_UEFI_WDT_MS;
     out->patch_fdt_initrd = 1u;
     out->preserve_abl_fdt = 1u;
     out->zero_x1_x3       = 0u;
@@ -262,7 +262,9 @@ static inline void zbs_evaluate(const zbs_image_layout_t *layout,
     /* 4. Handle one-shot SDAM trigger with mandatory atomic clear-before-jump. */
     if (sdam_ok && (sdam_val == ZBS_SDAM_MAGIC_UNIXNU || sdam_val == ZBS_SDAM_MAGIC_MENU)) {
         if (!zbs_layout_uefi_valid(layout)) {
-            (void)zbs_clear_and_verify_sdam(ops, ctx, &out->sdam_after);
+            if (zbs_clear_and_verify_sdam(ops, ctx, &out->sdam_after) == 0) {
+                out->sdam_cleared = 1u;
+            }
             zbs_fill_android_handoff(out, ZBS_REASON_DEFAULT_ANDROID);
             return;
         }

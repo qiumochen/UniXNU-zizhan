@@ -67,6 +67,7 @@ def main():
         "glink-rx-done-retry.py",
         "phase61-audit.py",
         "phase62-audit.py",
+        "phase63-audit.py",
     ):
         subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)],
                        check=True, timeout=60)

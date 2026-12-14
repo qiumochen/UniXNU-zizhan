@@ -31,15 +31,55 @@ PongSmc (
   return X0;
 }
 
-// TRUE when the command line asks for pong_autoreset with a nonzero deadline.
+// TRUE when the last whitespace-delimited pong_autoreset=<digits> token asks for a nonzero deadline.
 STATIC
 BOOLEAN
 PongAutoResetWanted (
   IN CONST CHAR8  *CommandLine
   )
 {
-  CONST CHAR8  *Arg = AsciiStrStr (CommandLine, "pong_autoreset=");
-  return Arg != NULL && AsciiStrDecimalToUintn (Arg + sizeof ("pong_autoreset=") - 1) != 0;
+  CONST CHAR8  *P;
+  BOOLEAN      Wanted;
+
+  if (CommandLine == NULL) {
+    return FALSE;
+  }
+  P = CommandLine;
+  Wanted = FALSE;
+  while (*P != '\0') {
+    CONST CHAR8  *Start;
+    UINTN        Len;
+
+    while ((*P == ' ') || (*P == '\t')) {
+      P++;
+    }
+    if (*P == '\0') {
+      break;
+    }
+    Start = P;
+    while ((*P != '\0') && (*P != ' ') && (*P != '\t')) {
+      P++;
+    }
+    Len = (UINTN)(P - Start);
+    if ((Len > 15) && (CompareMem (Start, "pong_autoreset=", 15) == 0)) {
+      UINTN    I;
+      BOOLEAN  AllDigits = TRUE;
+      BOOLEAN  NonZero = FALSE;
+      for (I = 15; I < Len; I++) {
+        if ((Start[I] < '0') || (Start[I] > '9')) {
+          AllDigits = FALSE;
+          break;
+        }
+        if (Start[I] != '0') {
+          NonZero = TRUE;
+        }
+      }
+      if (AllDigits) {
+        Wanted = NonZero;
+      }
+    }
+  }
+  return Wanted;
 }
 
 // Same steps and result codes as the kernel's markBootloader. 0 = written and read back.

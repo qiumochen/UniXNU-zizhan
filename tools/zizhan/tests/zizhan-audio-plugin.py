@@ -21,6 +21,11 @@ assert io.index("toS16(src[2 * i + 1]") < io.index("zizhan_audio_publish_written
 assert "t > written" in io, "watermark never moves backwards"
 assert "RequestDeviceConfigurationChange" not in io, "RT IO thread must never call RequestDeviceConfigurationChange"
 assert re.search(r'void \*ZizhanAudio_Create\(', source) and "PongAudio_Create" not in source
+# Phase 81 hardening checks: CAS Release, NULL data guard, finite sampleTime cast, short mapType unmap
+assert "atomic_compare_exchange_weak(&gRefs" in source, "Release() must use CAS loop to avoid refcount underflow"
+assert "if (!data)" in source, "setPropertyData() must guard NULL data pointer"
+assert "isfinite(raw_sample_time) && raw_sample_time > 0.0" in io, "DoIOOperation() must guard negative/NaN sampleTime cast"
+assert "IOConnectUnmapMemory64(gConnect, type, mach_task_self(), address);" in source, "mapType() must unmap short mapping"
 
 # D2-08: Cross-platform C ASan/UBSan test of ZizhanAudioWakeSync.h (runs on both Linux GCC/Clang and macOS)
 wake_harness = r"""
@@ -222,6 +227,44 @@ int main(void)
         uint64_t now_ts = 5000000000ull + 960ull * 400ull;
         zizhan_audio_hal_get_zero_timestamp(&ctrl, &mono, now_ts, tpf, &gs, &gh, &gseed);
         assert(gh <= now_ts);
+    }
+
+    /* 8. Phase 81 regressions: (a) odd-bit lock-free rebase prevents concurrent DoIOOperation from
+     *    observing stale zero_origin=500000 after GetZeroTimeStamp starts rebasing out_seq;
+     *    (b) UINT64_MAX - 100 requested_sample_time must not wrap around in cursor + frames <= written. */
+    {
+        AudioRaceCtx drop;
+        memset(&drop, 0, sizeof(drop));
+        drop.ctrl = ctrl;
+        drop.ctrl.out_seq = 1000u;
+        drop.ctrl.out_anchor_host = 6000000000ull;
+        zizhan_audio_publish_written(&drop.ctrl, 500000ull);
+        zizhan_audio_hal_sync_start(&drop.ctrl, &drop.st, 6000000000ull + 500000ull * 400ull, tpf);
+        assert(drop.st.zero_origin == 500000ull);
+
+        pthread_t r_tid;
+        assert(pthread_create(&r_tid, NULL, clock_reader_thread, &drop) == 0);
+        for (uint32_t step = 1u; step <= 200u; ++step) {
+            uint32_t next_seq = 1000u + step * 2u;
+            __atomic_store_n(&drop.ctrl.out_anchor_host, 7000000000ull + (uint64_t)step * 2000000ull, __ATOMIC_RELEASE);
+            zizhan_audio_publish_written(&drop.ctrl, 0ull);
+            __atomic_store_n(&drop.ctrl.out_seq, next_seq, __ATOMIC_RELEASE);
+            uint64_t io_now = 7000000000ull + (uint64_t)step * 2000000ull + 480ull * 400ull;
+            uint64_t cur = zizhan_audio_hal_reconcile_write_cursor(&drop.ctrl, &drop.st, 500480ull, 480u, io_now, tpf);
+            assert(cur == 480ull);
+            assert((__atomic_load_n(&drop.st.clock_out_seq, __ATOMIC_ACQUIRE) & 1u) == 0u);
+        }
+        __atomic_store_n(&drop.done, 1u, __ATOMIC_RELEASE);
+        assert(pthread_join(r_tid, NULL) == 0);
+
+        /* Unsigned wraparound guard: UINT64_MAX - 100 + 480 wraps to 379, must clamp to timeline_head, never treat as <= written */
+        ctrl.out_seq = 2000u;
+        ctrl.out_anchor_host = 8000000000ull;
+        zizhan_audio_publish_written(&ctrl, 2000ull);
+        zizhan_audio_hal_sync_start(&ctrl, &st, 8000000000ull + 2000ull * 400ull, tpf);
+        uint64_t t_wrap = zizhan_audio_hal_reconcile_write_cursor(
+            &ctrl, &st, UINT64_MAX - 100ull, 480u, 8000000000ull + 2000ull * 400ull, tpf);
+        assert(t_wrap == 2000ull);
     }
 
     puts("PASS zizhan-audio-wake-sync: split clock/IO out_seq, GetZeroTimeStamp-first safety, multi-session re-entry, and atomic zero_origin/seed");

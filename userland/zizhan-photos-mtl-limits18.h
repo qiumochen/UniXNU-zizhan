@@ -178,11 +178,46 @@ typedef struct {
     ZizhanMtlLimitsFn orig_imp;
 } ZizhanMtlLimitsHookSlot;
 
+static inline bool zizhan_mtl_imp_in_table(IMP imp, const IMP *table, size_t count)
+{
+    for (size_t i = 0u; i < count; ++i) {
+        if (table[i] == imp) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#define ZIZHAN_MTL_DEFINE_SLOT_TRAMPOLINES(ret_t, prefix, dispatch_fn) \
+    static ret_t prefix##_slot0(id self, SEL _cmd) { return dispatch_fn(0u, self, _cmd); } \
+    static ret_t prefix##_slot1(id self, SEL _cmd) { return dispatch_fn(1u, self, _cmd); } \
+    static ret_t prefix##_slot2(id self, SEL _cmd) { return dispatch_fn(2u, self, _cmd); } \
+    static ret_t prefix##_slot3(id self, SEL _cmd) { return dispatch_fn(3u, self, _cmd); } \
+    static ret_t prefix##_slot4(id self, SEL _cmd) { return dispatch_fn(4u, self, _cmd); } \
+    static ret_t prefix##_slot5(id self, SEL _cmd) { return dispatch_fn(5u, self, _cmd); } \
+    static ret_t prefix##_slot6(id self, SEL _cmd) { return dispatch_fn(6u, self, _cmd); } \
+    static ret_t prefix##_slot7(id self, SEL _cmd) { return dispatch_fn(7u, self, _cmd); } \
+    static const IMP prefix##_table[8] = { \
+        (IMP)prefix##_slot0, (IMP)prefix##_slot1, (IMP)prefix##_slot2, (IMP)prefix##_slot3, \
+        (IMP)prefix##_slot4, (IMP)prefix##_slot5, (IMP)prefix##_slot6, (IMP)prefix##_slot7, \
+    }
+
 static ZizhanMtlLimitsHookSlot g_zizhan_mtl_lim_hooks[ZIZHAN_MTL_LIMITS_MAX_HOOKS];
 static uint32_t g_zizhan_mtl_lim_hook_count;
 static pthread_mutex_t g_zizhan_mtl_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static const void *zizhan_photos_mtl_device_limits_imp(id self, SEL _cmd)
+static const void *zizhan_photos_mtl_device_limits_dispatch(uint32_t slot, id self, SEL _cmd)
+{
+    ZizhanMtlLimitsFn orig = NULL;
+    if (slot < __atomic_load_n(&g_zizhan_mtl_lim_hook_count, __ATOMIC_ACQUIRE)) {
+        orig = g_zizhan_mtl_lim_hooks[slot].orig_imp;
+    }
+    const void *lim = orig ? orig(self, _cmd) : NULL;
+    return zizhan_photos_mtl_limits_resolve(lim, true);
+}
+ZIZHAN_MTL_DEFINE_SLOT_TRAMPOLINES(const void *, zizhan_photos_mtl_device_limits_imp, zizhan_photos_mtl_device_limits_dispatch);
+
+static inline const void *zizhan_photos_mtl_device_limits_imp(id self, SEL _cmd)
 {
     ZizhanMtlLimitsFn orig = NULL;
     if (self) {
@@ -212,10 +247,9 @@ static const void *zizhan_photos_mtl_device_limits_imp(id self, SEL _cmd)
 }
 
 /* Hooks -limits on a specific class without requiring -newTextureWithDescriptor: (critical for
- * abstract base _MTLDevice, which NativeBridgeMetalDevice inherits -limits from). Deduplicates by
- * Objective-C Method pointer so subclasses inheriting an already-hooked Method are never
- * double-swizzled into infinite recursion, while subclasses defining their own -limits get a
- * dedicated orig_imp slot. */
+ * abstract base _MTLDevice, which NativeBridgeMetalDevice inherits -limits from). Uses per-slot
+ * trampolines so a hooked subclass invoking [super limits] dispatches directly to the superclass
+ * slot's orig_imp instead of re-entering the subclass hook in infinite recursion. */
 static inline bool zizhan_photos_hook_mtl_limits_class(Class cls, bool log_stderr)
 {
     if (!cls) {
@@ -230,7 +264,8 @@ static inline bool zizhan_photos_hook_mtl_limits_class(Class cls, bool log_stder
     bool installed = false;
     pthread_mutex_lock(&g_zizhan_mtl_hook_lock);
     const uint32_t n = __atomic_load_n(&g_zizhan_mtl_lim_hook_count, __ATOMIC_RELAXED);
-    bool already = (method_getImplementation(mLim) == (IMP)zizhan_photos_mtl_device_limits_imp);
+    IMP cur = method_getImplementation(mLim);
+    bool already = zizhan_mtl_imp_in_table(cur, zizhan_photos_mtl_device_limits_imp_table, ZIZHAN_MTL_LIMITS_MAX_HOOKS);
     for (uint32_t i = 0u; i < n; ++i) {
         if (g_zizhan_mtl_lim_hooks[i].method == mLim) {
             already = true;
@@ -241,14 +276,13 @@ static inline bool zizhan_photos_hook_mtl_limits_class(Class cls, bool log_stder
         installed = true;
     } else if (n < ZIZHAN_MTL_LIMITS_MAX_HOOKS) {
         /* DU-259: Publish orig_imp and increment hook count BEFORE swapping the ObjC Method IMP so
-         * concurrent callers entering zizhan_photos_mtl_device_limits_imp can never observe a NULL
-         * orig_imp window. g_zizhan_mtl_hook_lock serializes all slot publications. */
-        ZizhanMtlLimitsFn prev = (ZizhanMtlLimitsFn)method_getImplementation(mLim);
+         * concurrent callers entering the slot trampoline can never observe a NULL orig_imp window. */
+        ZizhanMtlLimitsFn prev = (ZizhanMtlLimitsFn)cur;
         g_zizhan_mtl_lim_hooks[n].method = mLim;
         g_zizhan_mtl_lim_hooks[n].cls = cls;
         g_zizhan_mtl_lim_hooks[n].orig_imp = prev;
         __atomic_store_n(&g_zizhan_mtl_lim_hook_count, n + 1u, __ATOMIC_RELEASE);
-        (void)method_setImplementation(mLim, (IMP)zizhan_photos_mtl_device_limits_imp);
+        (void)method_setImplementation(mLim, zizhan_photos_mtl_device_limits_imp_table[n]);
         installed = true;
         if (log_stderr) {
             fprintf(stderr,
@@ -461,20 +495,6 @@ static inline id zizhan_mtl_create_fallback_architecture(void)
     return res;
 }
 
-static inline ZizhanMtlArchFn zizhan_mtl_find_arch_orig(id self, SEL _cmd)
-{
-    const uint32_t n = __atomic_load_n(&g_zizhan_mtl_arch_hook_count, __ATOMIC_ACQUIRE);
-    for (Class c = self ? object_getClass(self) : Nil; c != Nil; c = class_getSuperclass(c)) {
-        Method m = class_getInstanceMethod(c, _cmd);
-        for (uint32_t i = 0u; i < n; ++i) {
-            if (g_zizhan_mtl_arch_hooks[i].method == m && g_zizhan_mtl_arch_hooks[i].orig_imp) {
-                return g_zizhan_mtl_arch_hooks[i].orig_imp;
-            }
-        }
-    }
-    return n > 0u ? g_zizhan_mtl_arch_hooks[0].orig_imp : NULL;
-}
-
 static inline bool zizhan_mtl_arch_is_valid(id arch)
 {
     if (!arch) {
@@ -500,18 +520,20 @@ static inline bool zizhan_mtl_arch_is_valid(id arch)
     return true;
 }
 
-static id zizhan_mtl_device_architecture_imp(id self, SEL _cmd)
+static id zizhan_mtl_device_architecture_dispatch(uint32_t slot, id self, SEL _cmd)
 {
-    ZizhanMtlArchFn orig = zizhan_mtl_find_arch_orig(self, _cmd);
-    if (orig) {
-        id cur = orig(self, _cmd);
-        if (zizhan_mtl_arch_is_valid(cur)) {
-            return cur;
-        }
+    ZizhanMtlArchFn orig = NULL;
+    if (slot < __atomic_load_n(&g_zizhan_mtl_arch_hook_count, __ATOMIC_ACQUIRE)) {
+        orig = g_zizhan_mtl_arch_hooks[slot].orig_imp;
+    }
+    id cur = orig ? orig(self, _cmd) : nil;
+    if (zizhan_mtl_arch_is_valid(cur)) {
+        return cur;
     }
     id fb = zizhan_mtl_create_fallback_architecture();
-    return fb ? fb : (orig ? orig(self, _cmd) : nil);
+    return fb ? fb : cur;
 }
+ZIZHAN_MTL_DEFINE_SLOT_TRAMPOLINES(id, zizhan_mtl_device_architecture_imp, zizhan_mtl_device_architecture_dispatch);
 
 static inline bool zizhan_mtl_hook_architecture_class(Class cls, bool log_stderr)
 {
@@ -526,7 +548,8 @@ static inline bool zizhan_mtl_hook_architecture_class(Class cls, bool log_stderr
     bool installed = false;
     pthread_mutex_lock(&g_zizhan_mtl_arch_lock);
     const uint32_t n = __atomic_load_n(&g_zizhan_mtl_arch_hook_count, __ATOMIC_RELAXED);
-    bool already = (method_getImplementation(mArch) == (IMP)zizhan_mtl_device_architecture_imp);
+    IMP cur = method_getImplementation(mArch);
+    bool already = zizhan_mtl_imp_in_table(cur, zizhan_mtl_device_architecture_imp_table, ZIZHAN_MTL_ARCH_MAX_HOOKS);
     for (uint32_t i = 0u; i < n; ++i) {
         if (g_zizhan_mtl_arch_hooks[i].method == mArch) {
             already = true;
@@ -536,12 +559,12 @@ static inline bool zizhan_mtl_hook_architecture_class(Class cls, bool log_stderr
     if (already) {
         installed = true;
     } else if (n < ZIZHAN_MTL_ARCH_MAX_HOOKS) {
-        ZizhanMtlArchFn prev = (ZizhanMtlArchFn)method_getImplementation(mArch);
+        ZizhanMtlArchFn prev = (ZizhanMtlArchFn)cur;
         g_zizhan_mtl_arch_hooks[n].method = mArch;
         g_zizhan_mtl_arch_hooks[n].cls = cls;
         g_zizhan_mtl_arch_hooks[n].orig_imp = prev;
         __atomic_store_n(&g_zizhan_mtl_arch_hook_count, n + 1u, __ATOMIC_RELEASE);
-        (void)method_setImplementation(mArch, (IMP)zizhan_mtl_device_architecture_imp);
+        (void)method_setImplementation(mArch, zizhan_mtl_device_architecture_imp_table[n]);
         installed = true;
         if (log_stderr) {
             fprintf(stderr, "Pong UI18: MTLDevice architecture guard installed on %s (slot=%u)\n",
@@ -597,30 +620,18 @@ static ZizhanMtlWorkSetHookSlot g_zizhan_mtl_ws_hooks[ZIZHAN_MTL_ARCH_MAX_HOOKS]
 static uint32_t g_zizhan_mtl_ws_hook_count;
 static pthread_mutex_t g_zizhan_mtl_ws_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static uint64_t zizhan_mtl_device_workset_imp(id self, SEL _cmd)
+static uint64_t zizhan_mtl_device_workset_added_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return 256ull << 20;
+}
+
+static uint64_t zizhan_mtl_device_workset_dispatch(uint32_t slot, id self, SEL _cmd)
 {
     ZizhanMtlWorkSetFn orig = NULL;
-    if (self) {
-        Method cur_m = class_getInstanceMethod(object_getClass(self), _cmd);
-        const uint32_t n = __atomic_load_n(&g_zizhan_mtl_ws_hook_count, __ATOMIC_ACQUIRE);
-        for (uint32_t i = 0u; i < n; ++i) {
-            if (g_zizhan_mtl_ws_hooks[i].method == cur_m) {
-                orig = g_zizhan_mtl_ws_hooks[i].orig_imp;
-                break;
-            }
-        }
-        if (!orig) {
-            Class c = object_getClass(self);
-            while (c && !orig) {
-                for (uint32_t i = 0u; i < n; ++i) {
-                    if (g_zizhan_mtl_ws_hooks[i].cls == c) {
-                        orig = g_zizhan_mtl_ws_hooks[i].orig_imp;
-                        break;
-                    }
-                }
-                c = class_getSuperclass(c);
-            }
-        }
+    if (slot < __atomic_load_n(&g_zizhan_mtl_ws_hook_count, __ATOMIC_ACQUIRE)) {
+        orig = g_zizhan_mtl_ws_hooks[slot].orig_imp;
     }
     uint64_t raw = orig ? orig(self, _cmd) : 0ull;
     if (raw >= (64ull << 20)) {
@@ -628,6 +639,7 @@ static uint64_t zizhan_mtl_device_workset_imp(id self, SEL _cmd)
     }
     return 256ull << 20;
 }
+ZIZHAN_MTL_DEFINE_SLOT_TRAMPOLINES(uint64_t, zizhan_mtl_device_workset_imp, zizhan_mtl_device_workset_dispatch);
 
 static inline bool zizhan_mtl_hook_workset_class(Class cls, bool log_stderr)
 {
@@ -635,23 +647,26 @@ static inline bool zizhan_mtl_hook_workset_class(Class cls, bool log_stderr)
         return false;
     }
     SEL sWs = sel_registerName("recommendedMaxWorkingSetSize");
+    bool installed = false;
+    pthread_mutex_lock(&g_zizhan_mtl_ws_lock);
     Method mWs = class_getInstanceMethod(cls, sWs);
     if (!mWs) {
         /* DU-566: On iPadOS 18, _MTLDevice does not implement -recommendedMaxWorkingSetSize
          * (unlike macOS); install it directly via class_addMethod so NativeBridgeMetalDevice
          * inherits the 256 MiB working-set budget globally (6/6 gfxprobe PASS). */
-        if (class_addMethod(cls, sWs, (IMP)zizhan_mtl_device_workset_imp, "Q@:")) {
+        if (class_addMethod(cls, sWs, (IMP)zizhan_mtl_device_workset_added_imp, "Q@:")) {
+            installed = true;
             if (log_stderr) {
                 fprintf(stderr, "Pong UI18: MTLDevice workingSet method added on %s\n", class_getName(cls));
             }
-            return true;
         }
-        return false;
+        pthread_mutex_unlock(&g_zizhan_mtl_ws_lock);
+        return installed;
     }
-    bool installed = false;
-    pthread_mutex_lock(&g_zizhan_mtl_ws_lock);
     const uint32_t n = __atomic_load_n(&g_zizhan_mtl_ws_hook_count, __ATOMIC_RELAXED);
-    bool already = (method_getImplementation(mWs) == (IMP)zizhan_mtl_device_workset_imp);
+    IMP cur = method_getImplementation(mWs);
+    bool already = (cur == (IMP)zizhan_mtl_device_workset_added_imp) ||
+        zizhan_mtl_imp_in_table(cur, zizhan_mtl_device_workset_imp_table, ZIZHAN_MTL_ARCH_MAX_HOOKS);
     for (uint32_t i = 0u; i < n; ++i) {
         if (g_zizhan_mtl_ws_hooks[i].method == mWs) {
             already = true;
@@ -661,12 +676,12 @@ static inline bool zizhan_mtl_hook_workset_class(Class cls, bool log_stderr)
     if (already) {
         installed = true;
     } else if (n < ZIZHAN_MTL_ARCH_MAX_HOOKS) {
-        ZizhanMtlWorkSetFn prev = (ZizhanMtlWorkSetFn)method_getImplementation(mWs);
+        ZizhanMtlWorkSetFn prev = (ZizhanMtlWorkSetFn)cur;
         g_zizhan_mtl_ws_hooks[n].method = mWs;
         g_zizhan_mtl_ws_hooks[n].cls = cls;
         g_zizhan_mtl_ws_hooks[n].orig_imp = prev;
         __atomic_store_n(&g_zizhan_mtl_ws_hook_count, n + 1u, __ATOMIC_RELEASE);
-        (void)method_setImplementation(mWs, (IMP)zizhan_mtl_device_workset_imp);
+        (void)method_setImplementation(mWs, zizhan_mtl_device_workset_imp_table[n]);
         installed = true;
         if (log_stderr) {
             fprintf(stderr, "Pong UI18: MTLDevice workingSet guard installed on %s (slot=%u)\n",
@@ -709,34 +724,16 @@ static ZizhanMtlMaxBufHookSlot g_zizhan_mtl_mb_hooks[ZIZHAN_MTL_ARCH_MAX_HOOKS];
 static uint32_t g_zizhan_mtl_mb_hook_count;
 static pthread_mutex_t g_zizhan_mtl_mb_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static uint64_t zizhan_mtl_device_max_buffer_imp(id self, SEL _cmd)
+static uint64_t zizhan_mtl_device_max_buffer_dispatch(uint32_t slot, id self, SEL _cmd)
 {
     ZizhanMtlMaxBufFn orig = NULL;
-    if (self) {
-        Method cur_m = class_getInstanceMethod(object_getClass(self), _cmd);
-        const uint32_t n = __atomic_load_n(&g_zizhan_mtl_mb_hook_count, __ATOMIC_ACQUIRE);
-        for (uint32_t i = 0u; i < n; ++i) {
-            if (g_zizhan_mtl_mb_hooks[i].method == cur_m) {
-                orig = g_zizhan_mtl_mb_hooks[i].orig_imp;
-                break;
-            }
-        }
-        if (!orig) {
-            Class c = object_getClass(self);
-            while (c && !orig) {
-                for (uint32_t i = 0u; i < n; ++i) {
-                    if (g_zizhan_mtl_mb_hooks[i].cls == c) {
-                        orig = g_zizhan_mtl_mb_hooks[i].orig_imp;
-                        break;
-                    }
-                }
-                c = class_getSuperclass(c);
-            }
-        }
+    if (slot < __atomic_load_n(&g_zizhan_mtl_mb_hook_count, __ATOMIC_ACQUIRE)) {
+        orig = g_zizhan_mtl_mb_hooks[slot].orig_imp;
     }
     uint64_t raw = orig ? orig(self, _cmd) : 0ull;
     return (raw >= (16ull << 20)) ? raw : (256ull << 20);
 }
+ZIZHAN_MTL_DEFINE_SLOT_TRAMPOLINES(uint64_t, zizhan_mtl_device_max_buffer_imp, zizhan_mtl_device_max_buffer_dispatch);
 
 static signed char zizhan_mtl_device_has_uma_yes(id self, SEL _cmd)
 {
@@ -751,34 +748,16 @@ static pthread_mutex_t g_zizhan_mtl_tg_lock = PTHREAD_MUTEX_INITIALIZER;
 static ZizhanMtlMaxBufHookSlot g_zizhan_mtl_tg_hooks[ZIZHAN_MTL_ARCH_MAX_HOOKS];
 static uint32_t g_zizhan_mtl_tg_hook_count = 0u;
 
-static uint64_t zizhan_mtl_device_max_tg_mem_imp(id self, SEL _cmd)
+static uint64_t zizhan_mtl_device_max_tg_mem_dispatch(uint32_t slot, id self, SEL _cmd)
 {
     ZizhanMtlMaxBufFn orig = NULL;
-    const uint32_t n = __atomic_load_n(&g_zizhan_mtl_tg_hook_count, __ATOMIC_ACQUIRE);
-    if (self && n > 0u) {
-        Method cur_m = class_getInstanceMethod(object_getClass(self), _cmd);
-        for (uint32_t i = 0u; i < n; ++i) {
-            if (g_zizhan_mtl_tg_hooks[i].method == cur_m) {
-                orig = g_zizhan_mtl_tg_hooks[i].orig_imp;
-                break;
-            }
-        }
-        if (!orig) {
-            Class c = object_getClass(self);
-            while (c != Nil && !orig) {
-                for (uint32_t i = 0u; i < n; ++i) {
-                    if (g_zizhan_mtl_tg_hooks[i].cls == c) {
-                        orig = g_zizhan_mtl_tg_hooks[i].orig_imp;
-                        break;
-                    }
-                }
-                c = class_getSuperclass(c);
-            }
-        }
+    if (slot < __atomic_load_n(&g_zizhan_mtl_tg_hook_count, __ATOMIC_ACQUIRE)) {
+        orig = g_zizhan_mtl_tg_hooks[slot].orig_imp;
     }
     uint64_t raw = orig ? orig(self, _cmd) : 0ull;
     return (raw >= 16384ull) ? raw : 32768ull;
 }
+ZIZHAN_MTL_DEFINE_SLOT_TRAMPOLINES(uint64_t, zizhan_mtl_device_max_tg_mem_imp, zizhan_mtl_device_max_tg_mem_dispatch);
 
 static inline bool zizhan_mtl_hook_max_buffer_and_uma_class(Class cls, bool log_stderr)
 {
@@ -791,7 +770,8 @@ static inline bool zizhan_mtl_hook_max_buffer_and_uma_class(Class cls, bool log_
     if (mMb) {
         pthread_mutex_lock(&g_zizhan_mtl_mb_lock);
         const uint32_t n = __atomic_load_n(&g_zizhan_mtl_mb_hook_count, __ATOMIC_RELAXED);
-        bool already = (method_getImplementation(mMb) == (IMP)zizhan_mtl_device_max_buffer_imp);
+        IMP cur = method_getImplementation(mMb);
+        bool already = zizhan_mtl_imp_in_table(cur, zizhan_mtl_device_max_buffer_imp_table, ZIZHAN_MTL_ARCH_MAX_HOOKS);
         for (uint32_t i = 0u; i < n; ++i) {
             if (g_zizhan_mtl_mb_hooks[i].method == mMb) {
                 already = true;
@@ -801,12 +781,12 @@ static inline bool zizhan_mtl_hook_max_buffer_and_uma_class(Class cls, bool log_
         if (already) {
             any = true;
         } else if (n < ZIZHAN_MTL_ARCH_MAX_HOOKS) {
-            ZizhanMtlMaxBufFn prev = (ZizhanMtlMaxBufFn)method_getImplementation(mMb);
+            ZizhanMtlMaxBufFn prev = (ZizhanMtlMaxBufFn)cur;
             g_zizhan_mtl_mb_hooks[n].method = mMb;
             g_zizhan_mtl_mb_hooks[n].cls = cls;
             g_zizhan_mtl_mb_hooks[n].orig_imp = prev;
             __atomic_store_n(&g_zizhan_mtl_mb_hook_count, n + 1u, __ATOMIC_RELEASE);
-            (void)method_setImplementation(mMb, (IMP)zizhan_mtl_device_max_buffer_imp);
+            (void)method_setImplementation(mMb, zizhan_mtl_device_max_buffer_imp_table[n]);
             any = true;
             if (log_stderr) {
                 fprintf(stderr, "Pong UI18: MTLDevice maxBufferLength guard installed on %s (slot=%u)\n",
@@ -830,7 +810,8 @@ static inline bool zizhan_mtl_hook_max_buffer_and_uma_class(Class cls, bool log_
     if (mTg) {
         pthread_mutex_lock(&g_zizhan_mtl_tg_lock);
         const uint32_t nt = __atomic_load_n(&g_zizhan_mtl_tg_hook_count, __ATOMIC_RELAXED);
-        bool alreadyTg = (method_getImplementation(mTg) == (IMP)zizhan_mtl_device_max_tg_mem_imp);
+        IMP curTg = method_getImplementation(mTg);
+        bool alreadyTg = zizhan_mtl_imp_in_table(curTg, zizhan_mtl_device_max_tg_mem_imp_table, ZIZHAN_MTL_ARCH_MAX_HOOKS);
         for (uint32_t i = 0u; i < nt; ++i) {
             if (g_zizhan_mtl_tg_hooks[i].method == mTg) {
                 alreadyTg = true;
@@ -840,12 +821,12 @@ static inline bool zizhan_mtl_hook_max_buffer_and_uma_class(Class cls, bool log_
         if (alreadyTg) {
             any = true;
         } else if (nt < ZIZHAN_MTL_ARCH_MAX_HOOKS) {
-            ZizhanMtlMaxBufFn prevTg = (ZizhanMtlMaxBufFn)method_getImplementation(mTg);
+            ZizhanMtlMaxBufFn prevTg = (ZizhanMtlMaxBufFn)curTg;
             g_zizhan_mtl_tg_hooks[nt].method = mTg;
             g_zizhan_mtl_tg_hooks[nt].cls = cls;
             g_zizhan_mtl_tg_hooks[nt].orig_imp = prevTg;
             __atomic_store_n(&g_zizhan_mtl_tg_hook_count, nt + 1u, __ATOMIC_RELEASE);
-            (void)method_setImplementation(mTg, (IMP)zizhan_mtl_device_max_tg_mem_imp);
+            (void)method_setImplementation(mTg, zizhan_mtl_device_max_tg_mem_imp_table[nt]);
             any = true;
         }
         pthread_mutex_unlock(&g_zizhan_mtl_tg_lock);

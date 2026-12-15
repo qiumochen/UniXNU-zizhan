@@ -1,5 +1,11 @@
 # 待人工验证清单
 
+> **⚠️ 2026-12-16 03:10 CST（Phase 79 实机波次停放前置动作 — 确需 1× 前面板 USB-C 物理重插）**：
+> - `--force recover-usb` + 满 `47.85m` 干净闲置 Android 冷静窗后，Wave 1（`DU-176` `v61` Tier 2，`02:52 CST`）继 Phase 78 Wave 2（`01:44 CST`）之后**连续第 2 次命中 `NO_FASTBOOT`**（`usb-attach-b109de89.json` + `usb-attach-4da307a1.json`，累计零拔插 `18/22`）。按硬止损红线，全部实机波次已停放（零盲重试），ABL 已于 `03:07 CST` 自动回退回原厂 Android 并完成六维只读 USB 核验留档（详见 [Phase 79 报告](2026-12-16-phase79-v61-du176-and-default-regression.md)）。
+> - **请先执行 1 次 Mac Studio 前面板 USB-C 数据线物理拔插**（复位 ABL fastboot PHY/CC 链路）：
+>   1. 拔插完成后，可直接按下方 5 分钟剧本使用已实机验真的 **`v59` 3 份白天在场签收包**完成 `PARK-02`（`OBS-11` 亮场三摄画质）与 `M4` 引导菜单落盘决策；
+>   2. 无人值守侧已双双离线打包并门禁验签 `v61`（双 `256 MiB` GPU 重应用窗口）静音包：`out/phase78-v61-tier2-silent/pong-xnu-initial.img`（`d967ccfe`）与 `out/phase79-v61-default-silent/pong-xnu-initial.img`（`ef9c7840`），重插后即可立即补跑 `DU-176` 与默认 `18/18` 零回归并刷新 `v61` 在场签收包（未实机验真前严格维持 `v59` 在场套装不越级）。
+
 ## 2026-12-15 Phase 71 最新进展与白天 5 分钟极简签收剧本（仅余 2 步 · `v59` 在场签收套装已离线就绪）
 
 > 当前基线：`v59` 双核（GPU `783e41b16886` / CI `a216c63c6149`，0 新增警告），未终判实验开关继续默认关闭（`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）；机内 OS 窗口维持实机验真五件套 `fix-phase66-audit-v88-64g`（`OS d8e0f8ff36e5`、`libpong-ui18.dylib 503b6783`）。

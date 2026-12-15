@@ -205,6 +205,63 @@ class TestRunWaveTier2Apps15(unittest.TestCase):
         self.assertFalse(rep_crash["tier2_verdict"]["ok"])
         self.assertFalse(rep_crash["tier2_verdict"]["checks"]["zero_redline_and_zero_crash_ok"])
 
+    def test_phase76_real_klog_bo_smmu_early_ram_and_jpeg_shots(self) -> None:
+        mod = _load_mod()
+        # Real Phase 76 Wave 1 klog patterns:
+        # 1) Pong RAM wrapped out of end klog, preserved in early_klog_text;
+        # 2) Real BO line format `m2 ...; pool 1536 MiB, in use 929 peak 1077, pooled +214 fell back +0, scattered +0`;
+        # 3) Benign SLPI `error=none` & VPU `PM_OFF ... fsr=0x400 q=0` must NOT false-trigger smmu_fault.
+        early_klog = (
+            "Darwin Kernel Version 24.6.0: arm64\n"
+            "Pong RAM: 11 owned banks, 10207 MiB managed before kernel reservations, 4 KiB pages\n"
+        )
+        wrapped_klog = "\n".join(
+            [
+                "ZIZHAN_SLPI: fastrpc smmu plan sid=541 slot=110 bank=71 reuse=0 migrate=0 smr=0 s2cr=0 error=none",
+                "ZIZHAN_VPU_SERVICE: PM_OFF ons=1 offs=1 auto=1 sleep=0 pas_x0=0 fsr=0x400 q=0",
+                "ZIZHAN_VT_BENCH18: CONCURRENT_DONE h264_1080p=12 hevc_1080p=12 zc_delta=24 mid_active=1 mid_pm=2 pm_state=0 pas_x0=0 fsr=0x400 q=0",
+                "ZIZHAN_VT_BENCH18: PASS hw_accel=1 zc_frames=171 power_state=OFF pm_state=0 pas_x0=0 fsr=0x400 quarantine=0 sw_4k_fallback=1",
+                "PONG GPU BO: m2 80 x 173 us (max 2427); pool 1536 MiB, in use 153 peak 153, pooled +80 fell back +0, scattered +7 (7 spans)",
+                "PONG GPU BO: m2 214 x 126 us (max 2609); pool 1536 MiB, in use 929 peak 1077, pooled +214 fell back +0, scattered +0 (0 spans)",
+                "PONG ADRENO: client WeChat slot 23 window 64 MiB",
+            ]
+        ) + "\n"
+        st = mod.analyze_tier2_klog(wrapped_klog, early_klog_text=early_klog)
+        self.assertEqual(st["ram_banks"], 11)
+        self.assertEqual(st["managed_mib"], 10207)
+        self.assertTrue(st["tier2_ram_verified"])
+        self.assertEqual(st["bo_samples"], 2)
+        self.assertEqual(st["bo_pool_mib"], 1536)
+        self.assertEqual(st["bo_peak_mib"], 1077)
+        self.assertEqual(st["bo_last_in_use_mib"], 929)
+        self.assertEqual(st["bo_fell_back_max"], 0)
+        self.assertEqual(st["bo_scattered_total"], 7)
+        self.assertEqual(st["smmu_fault_count"], 0, st["smmu_fault_samples"])
+        self.assertEqual(st["gpu_slots_max_index"], 23)
+
+        # Real Maps[381] SIGABRT with health_rc=0 must still strictly fail zero_redline_and_zero_crash_ok
+        verdict_maps_crash = mod.evaluate_tier2_verdict(
+            klog_stats=st,
+            apps_launched=[{"rc": 0} for _ in range(15)],
+            revisit_results=[{"rc": 0} for _ in range(5)],
+            shots=[{"ok": True} for _ in range(7)],
+            health_rc=0,
+            health_text="=== Zizhan Health Report (verdict=PASS) ===\nCrashes:       1\n  - [ABORT_OR_WATCHDOG] Maps (SIGABRT)\n",
+            doctor_report={"verdict": "PASS", "redlines": {"categories": {"smmu_fault": {"count": 0}}}},
+        )
+        self.assertFalse(verdict_maps_crash["ok"])
+        self.assertTrue(verdict_maps_crash["checks"]["tier2_ram_10207_mib_ok"])
+        self.assertTrue(verdict_maps_crash["checks"]["zero_bo_fallback_ok"])
+        self.assertTrue(verdict_maps_crash["checks"]["zero_smmu_fault_ok"])
+        self.assertFalse(verdict_maps_crash["checks"]["zero_redline_and_zero_crash_ok"])
+        self.assertEqual(verdict_maps_crash["crashes"], 1)
+
+        # Minimal valid JPEG SOF0 header dimension check (for zctl shot JPEG outputs)
+        sof0 = struct.pack(">BHHB", 8, 958, 1080, 3) + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+        fake_jpeg = b"\xff\xd8\xff\xc0" + struct.pack(">H", len(sof0) + 2) + sof0 + (b"\x00" * 1200) + b"\xff\xd9"
+        w, h = mod._parse_jpeg_dimensions(fake_jpeg)
+        self.assertEqual((w, h), (1080, 958))
+
 
 if __name__ == "__main__":
     unittest.main()

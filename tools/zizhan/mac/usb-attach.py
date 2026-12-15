@@ -330,6 +330,30 @@ def build_recovery_summary(events, reason, entered, passed):
         None,
     )
     dt_fb = round(float(t_fb1) - float(t_reb), 3) if (t_reb is not None and t_fb1 is not None and t_fb1 >= t_reb) else None
+    t_pre_reset = next(
+        (e.get("seconds") for e in events if e.get("phase") == "lan_pre_reset_dwc3" and e.get("ok") is True),
+        None,
+    )
+    t_lan_reb = next(
+        (e.get("seconds") for e in events if e.get("phase") == "lan_reboot_bootloader"),
+        None,
+    )
+    pre_reset_to_reboot_s = (
+        round(float(t_lan_reb) - float(t_pre_reset), 3)
+        if (t_pre_reset is not None and t_lan_reb is not None and t_lan_reb >= t_pre_reset)
+        else None
+    )
+    t_last_kick_done = None
+    for ev in post_events:
+        if ev.get("phase") == "command" and ev.get("tool") == "bash":
+            cargs = ev.get("arguments") or []
+            if any("usbkick" in str(a) for a in cargs) and "kick" in [str(a) for a in cargs]:
+                t_last_kick_done = ev.get("seconds")
+    dt_post_last_kick_s = (
+        round(float(t_fb1) - float(t_last_kick_done), 3)
+        if (t_last_kick_done is not None and t_fb1 is not None and t_fb1 >= t_last_kick_done)
+        else None
+    )
     lan_phases = [
         e.get("phase")
         for e in events
@@ -340,6 +364,8 @@ def build_recovery_summary(events, reason, entered, passed):
         "kicks": kicks,
         "seen_fastboot_objects": seen_fb,
         "dt_to_fastboot_s": dt_fb,
+        "pre_reset_to_reboot_s": pre_reset_to_reboot_s,
+        "dt_post_last_kick_s": dt_post_last_kick_s,
         "lan_actions": lan_phases,
         "needs_physical_replug": wedged,
         "recommended_cooldown_s": 1080 if wedged else 15,
@@ -347,12 +373,16 @@ def build_recovery_summary(events, reason, entered, passed):
 
 
 def collect_cooldown_advisory(tools_dir: Path) -> dict | None:
-    """DU-505: Non-blocking snapshot of lan-rescue preflight-host USB cooldown state for audit logs."""
-    lan_script = Path(os.environ.get("LAN_RESCUE_BIN") or str(tools_dir / "lan-rescue.py"))
+    """DU-505 / Phase 76: Non-blocking snapshot of lan-rescue preflight-host USB cooldown & host port state."""
+    override = os.environ.get("LAN_RESCUE_BIN", "").strip()
+    lan_script = Path(override) if override else (tools_dir / "lan-rescue.py")
     if not lan_script.is_file():
         return None
     try:
-        cmd = ["python3", str(lan_script), "preflight-host"] if lan_script.suffix == ".py" else [str(lan_script), "preflight-host"]
+        if lan_script.suffix == ".py":
+            cmd = ["python3", str(lan_script), "--auto-uptime", "preflight-host"]
+        else:
+            cmd = [str(lan_script), "preflight-host"]
         res = subprocess.run(
             cmd,
             capture_output=True, text=True, timeout=6, check=False,
@@ -361,7 +391,23 @@ def collect_cooldown_advisory(tools_dir: Path) -> dict | None:
             data = json.loads(res.stdout)
             cd = data.get("usb_cooldown") if isinstance(data, dict) else None
             if isinstance(cd, dict):
-                return cd
+                out = dict(cd)
+                auto_up = data.get("auto_uptime")
+                if isinstance(auto_up, dict) and auto_up.get("uptime_s") is not None:
+                    out["android_uptime_s"] = auto_up.get("uptime_s")
+                ioacc = data.get("ioaccessory_usbc")
+                if isinstance(ioacc, dict) and ioacc.get("available") is True:
+                    out["front_usbc_connected"] = ioacc.get("front_usbc_connected")
+                    out["front_usbc_active_ports"] = ioacc.get("front_usbc_active_ports")
+                    front_ports = ioacc.get("front_usbc_ports") or []
+                    counts = {
+                        str(p.get("port")): p.get("connection_count")
+                        for p in front_ports
+                        if isinstance(p, dict) and p.get("port")
+                    }
+                    if counts:
+                        out["front_usbc_connection_counts"] = counts
+                return out
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
         return None
     return None

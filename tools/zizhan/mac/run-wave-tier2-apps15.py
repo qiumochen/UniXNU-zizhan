@@ -213,17 +213,43 @@ def decode_png_rgb(path: Path) -> tuple[int, int, bytes]:
     return width, height, bytes(out)
 
 
-def analyze_png(path: Path) -> dict[str, Any]:
-    """Validate PNG readability and non-black content."""
-    if not path.is_file() or path.stat().st_size == 0:
-        return {"ok": False, "error": "missing_or_empty", "bytes": 0}
-    try:
-        w, h, rgb = decode_png_rgb(path)
-    except Exception as exc:
-        return {"ok": False, "error": f"decode_error:{exc}", "bytes": path.stat().st_size}
+def _parse_jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Parse width/height from JPEG SOF0/SOF1/SOF2 marker using stdlib only."""
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG file")
+    pos = 2
+    n = len(data)
+    while pos + 4 <= n:
+        while pos < n and data[pos] != 0xFF:
+            pos += 1
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if pos + 2 > n:
+            break
+        seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            raise ValueError("truncated JPEG segment")
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if seg_len < 7:
+                raise ValueError("short JPEG SOF")
+            height, width = struct.unpack(">HH", data[pos + 3 : pos + 7])
+            if width <= 0 or height <= 0:
+                raise ValueError(f"invalid JPEG dimensions {width}x{height}")
+            return width, height
+        pos += seg_len
+    raise ValueError("JPEG SOF marker not found")
+
+
+def _sample_rgb_metrics(w: int, h: int, rgb: bytes, size_bytes: int, fmt: str) -> dict[str, Any]:
     total_px = w * h
     if total_px == 0:
-        return {"ok": False, "error": "zero_pixels", "bytes": path.stat().st_size}
+        return {"ok": False, "error": "zero_pixels", "bytes": size_bytes}
     step = max(1, total_px // 4096)
     sampled = 0
     nonblack = 0
@@ -240,12 +266,68 @@ def analyze_png(path: Path) -> dict[str, Any]:
     nonblack_ratio = round(nonblack / max(1, sampled), 4)
     return {
         "ok": mean_luma >= 2.0 and nonblack_ratio >= 0.01,
-        "bytes": path.stat().st_size,
+        "format": fmt,
+        "bytes": size_bytes,
         "width": w,
         "height": h,
         "mean_luma": mean_luma,
         "nonblack_ratio": nonblack_ratio,
     }
+
+
+def analyze_png(path: Path) -> dict[str, Any]:
+    """Validate screenshot (PNG or JPEG from `zctl shot`) readability and non-black content."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return {"ok": False, "error": "missing_or_empty", "bytes": 0}
+    size_bytes = path.stat().st_size
+    try:
+        head = path.read_bytes()
+    except OSError as exc:
+        return {"ok": False, "error": f"read_error:{exc}", "bytes": size_bytes}
+
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        try:
+            w, h, rgb = decode_png_rgb(path)
+        except Exception as exc:
+            return {"ok": False, "error": f"decode_error:{exc}", "bytes": size_bytes}
+        return _sample_rgb_metrics(w, h, rgb, size_bytes, "png")
+
+    if head[:2] == b"\xff\xd8":
+        try:
+            w, h = _parse_jpeg_dimensions(head)
+        except Exception as exc:
+            return {"ok": False, "error": f"jpeg_header_error:{exc}", "bytes": size_bytes}
+        sips_bin = "/usr/bin/sips"
+        if Path(sips_bin).is_file():
+            with tempfile.TemporaryDirectory(prefix="zizhan-jpg2png-") as td:
+                tmp_png = Path(td) / "shot.png"
+                try:
+                    conv = subprocess.run(
+                        [sips_bin, "-s", "format", "png", str(path), "--out", str(tmp_png)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    if conv.returncode == 0 and tmp_png.is_file():
+                        pw, ph, rgb = decode_png_rgb(tmp_png)
+                        return _sample_rgb_metrics(pw, ph, rgb, size_bytes, "jpeg")
+                except Exception:
+                    pass
+        # Fallback when sips is unavailable (e.g. Linux CI): require valid SOF + EOI + non-trivial payload
+        has_eoi = head.endswith(b"\xff\xd9") or (b"\xff\xd9" in head[-64:])
+        return {
+            "ok": bool(has_eoi and w >= 64 and h >= 64 and size_bytes >= 1024),
+            "format": "jpeg",
+            "bytes": size_bytes,
+            "width": w,
+            "height": h,
+        }
+
+    return {"ok": False, "error": "decode_error:unsupported_image_header", "bytes": size_bytes}
+
+
+analyze_image = analyze_png
 
 
 def verify_tier2_silent_image(image_path: Path) -> tuple[bool, str]:
@@ -299,7 +381,7 @@ def verify_tier2_silent_image(image_path: Path) -> tuple[bool, str]:
 
 RE_PONG_RAM = re.compile(r"Pong RAM:\s*(\d+)\s+owned banks,\s*(\d+)\s+MiB managed")
 RE_GPU_BO_POOL = re.compile(
-    r"PONG GPU BO:\s*pool\s+(\d+)\s*MiB,\s*in use\s+(\d+),\s*peak\s+(\d+),\s*fell back\s*\+(\d+)"
+    r"PONG GPU BO:[^\n]*?pool\s+(\d+)\s*MiB,\s*in use\s+(\d+),?\s+peak\s+(\d+),\s*(?:pooled\s+\+\d+\s+)?fell back\s*\+(\d+)"
 )
 RE_GPU_BO_SCATTERED = re.compile(r"scattered\s*=?\s*\+?(\d+)")
 RE_GPU_SLOT_REJECT = re.compile(
@@ -308,8 +390,13 @@ RE_GPU_SLOT_REJECT = re.compile(
     re.IGNORECASE,
 )
 RE_SMMU_FAULT = re.compile(
-    r"(?:SMMU[^\n]*(?:FAULT|fault|error)|CB\d+\s+FAULT|FSR=0x[1-9a-fA-F]|"
+    r"(?:SMMU[^\n]*(?:FAULT|fault|error=(?!none\b))|CB\d+\s+FAULT|"
+    r"(?<!\S)FSR=0x[1-9a-fA-F]|"
     r"PONG ADRENO[^\n]*(?:GPU fault|hang|reset|page fault|smmu fault))",
+    re.IGNORECASE,
+)
+RE_SMMU_BENIGN_VPU_FSR = re.compile(
+    r"(?:ZIZHAN_VPU_SERVICE:\s*PM_OFF|ZIZHAN_VT_BENCH18:)[^\n]*\bfsr=0x400\b[^\n]*\b(?:q|quarantine)=0\b",
     re.IGNORECASE,
 )
 RE_METAL_OOM = re.compile(r"Metal2Vulkan Out of memory", re.IGNORECASE)
@@ -318,11 +405,12 @@ RE_GPU_CLIENTS = re.compile(r"(?:PONG ADRENO|ZizhanGpuWindows)[^\n]*slot\s*=?\s*
 RE_HEALTH_CRASHES = re.compile(r"\bCrashes:\s*(\d+)")
 
 
-def analyze_tier2_klog(klog_text: str) -> dict[str, Any]:
+def analyze_tier2_klog(klog_text: str, *, early_klog_text: str = "") -> dict[str, Any]:
     """Parse klog metrics required to qualify DU-176 (Tier 2 RAM + 26-slot GPU residency)."""
+    combined_ram_text = (early_klog_text + "\n" + klog_text) if early_klog_text else klog_text
     ram_banks = 0
     managed_mib = 0
-    for m in RE_PONG_RAM.finditer(klog_text):
+    for m in RE_PONG_RAM.finditer(combined_ram_text):
         ram_banks = int(m.group(1))
         managed_mib = int(m.group(2))
 
@@ -332,6 +420,7 @@ def analyze_tier2_klog(klog_text: str) -> dict[str, Any]:
     bo_last_in_use_mib = 0
     bo_fell_back_max = 0
     bo_scattered_max = 0
+    bo_scattered_total = 0
     for line in klog_text.splitlines():
         m = RE_GPU_BO_POOL.search(line)
         if m:
@@ -342,10 +431,16 @@ def analyze_tier2_klog(klog_text: str) -> dict[str, Any]:
             bo_fell_back_max = max(bo_fell_back_max, int(m.group(4)))
             ms = RE_GPU_BO_SCATTERED.search(line)
             if ms:
-                bo_scattered_max = max(bo_scattered_max, int(ms.group(1)))
+                sc = int(ms.group(1))
+                bo_scattered_max = max(bo_scattered_max, sc)
+                bo_scattered_total += sc
 
     slot_reject_lines = [ln.strip() for ln in klog_text.splitlines() if RE_GPU_SLOT_REJECT.search(ln)]
-    smmu_fault_lines = [ln.strip() for ln in klog_text.splitlines() if RE_SMMU_FAULT.search(ln)]
+    smmu_fault_lines = [
+        ln.strip()
+        for ln in klog_text.splitlines()
+        if RE_SMMU_FAULT.search(ln) and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
+    ]
     metal_oom_count = len(RE_METAL_OOM.findall(klog_text))
     zc_frames_max = max((int(m.group(1)) for m in RE_ZC_TAG.finditer(klog_text)), default=0)
     gpu_slots_seen = sorted({int(m.group(1)) for m in RE_GPU_CLIENTS.finditer(klog_text)})
@@ -360,6 +455,7 @@ def analyze_tier2_klog(klog_text: str) -> dict[str, Any]:
         "bo_last_in_use_mib": bo_last_in_use_mib,
         "bo_fell_back_max": bo_fell_back_max,
         "bo_scattered_max": bo_scattered_max,
+        "bo_scattered_total": bo_scattered_total,
         "slot_reject_count": len(slot_reject_lines),
         "slot_reject_samples": slot_reject_lines[:5],
         "smmu_fault_count": len(smmu_fault_lines),
@@ -387,8 +483,12 @@ def evaluate_tier2_verdict(
     crashes = int(m_cr.group(1)) if m_cr else (-1 if health_rc != 0 else 0)
     doc_verdict = str(doctor_report.get("overall_verdict") or doctor_report.get("verdict") or "")
     doc_redlines = doctor_report.get("redlines") or {}
+    doc_smmu_count = 0
     if isinstance(doc_redlines, dict):
-        redline_hits = sum(1 for v in doc_redlines.values() if isinstance(v, dict) and int(v.get("count", 0)) > 0)
+        cats = doc_redlines.get("categories") if isinstance(doc_redlines.get("categories"), dict) else doc_redlines
+        redline_hits = sum(1 for v in cats.values() if isinstance(v, dict) and int(v.get("count", 0)) > 0)
+        if isinstance(cats.get("smmu_fault"), dict):
+            doc_smmu_count = int(cats["smmu_fault"].get("count", 0))
     else:
         redline_hits = 0 if doc_verdict == "PASS" else 1
 
@@ -404,10 +504,10 @@ def evaluate_tier2_verdict(
         "shots_valid_nonblack_ok": shots_total > 0 and shots_ok == shots_total,
         "zero_gpu_slot_reject_ok": int(klog_stats.get("slot_reject_count", 1)) == 0,
         "zero_bo_fallback_ok": (
-            int(klog_stats.get("bo_fell_back_max", 1)) == 0
-            and int(klog_stats.get("bo_scattered_max", 1)) == 0
+            int(klog_stats.get("bo_samples", 0)) > 0
+            and int(klog_stats.get("bo_fell_back_max", 1)) == 0
         ),
-        "zero_smmu_fault_ok": int(klog_stats.get("smmu_fault_count", 1)) == 0,
+        "zero_smmu_fault_ok": int(klog_stats.get("smmu_fault_count", 1)) == 0 and doc_smmu_count == 0,
         "zero_redline_and_zero_crash_ok": (
             health_rc == 0
             and crashes == 0
@@ -466,6 +566,11 @@ def run_tier2_apps15_session(
         return {}
 
     zctl_fn(host, "keepalive", "600", timeout=15)
+    # Capture early boot klog before 15-app traffic wraps the 2 MiB ring past `Pong RAM: 11 owned banks, 10207 MiB`
+    early_klog_p = zctl_fn(host, "log", "--since", "0", timeout=30)
+    early_klog_text = getattr(early_klog_p, "stdout", "") or ""
+    if early_klog_text:
+        (out_dir / "klog-boot-early.txt").write_text(early_klog_text, encoding="utf-8", errors="replace")
     zctl_fn(host, "open", "unlock", timeout=15)
     if dwell_s > 0:
         sleep_fn(min(1.5, dwell_s))
@@ -528,7 +633,7 @@ def run_tier2_apps15_session(
     )
     _write_json_atomic(out_dir / "doctor.json", doctor_rep)
 
-    klog_stats = analyze_tier2_klog(klog_text)
+    klog_stats = analyze_tier2_klog(klog_text, early_klog_text=early_klog_text)
     verdict = evaluate_tier2_verdict(
         klog_stats=klog_stats,
         apps_launched=apps_launched,

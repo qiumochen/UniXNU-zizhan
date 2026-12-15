@@ -136,8 +136,56 @@ def test_stop_rule_on_no_fastboot() -> None:
     )
     assert abort2 is True, (abort2, reason2)
 
+    abort_t2, reason_t2 = orch.should_abort_sequence(0, {"tier2_verdict": {"ok": False}})
+    assert abort_t2 is True and "tier2_verdict_failed" in reason_t2, (abort_t2, reason_t2)
+
     abort3, reason3 = orch.should_abort_sequence(0, {"usb_attach_rc": 0, "usb_attach_out": "PASS"})
     assert abort3 is False and reason3 == "ok", (abort3, reason3)
+
+
+def test_v61_du176_default_preset() -> None:
+    """Phase 80: v61-du176-default dual-wave preset plan, SHA-256 gate, handoff check & --confirm-replugged guard."""
+    with tempfile.TemporaryDirectory(prefix="post-replug-v61-") as td:
+        root = Path(td)
+        plan = orch.build_wave_plan(root, preset="v61-du176-default")
+        assert plan["preset"] == "v61-du176-default", plan
+        assert plan["requires_os_quintet"] is False, plan
+        assert plan["check_handoff_consistency"] is True, plan
+        assert plan["inter_wave_cooldown_s"] == 2700, plan
+        assert len(plan["waves"]) == 2, plan
+        w1, w2 = plan["waves"]
+        assert w1["id"] == "wave1-v61-du176-tier2", w1
+        assert w1["expected_sha256_prefix"] == "d967ccfe", w1
+        assert w1["image"].endswith("out/phase78-v61-tier2-silent/pong-xnu-initial.img"), w1
+        assert w1["script"].endswith("tools/zizhan/mac/run-wave-tier2-apps15.py"), w1
+        assert w1["post_wave_clean_reboot"] is True, w1
+        assert w2["id"] == "wave2-v61-default-daily-combo", w2
+        assert w2["expected_sha256_prefix"] == "ef9c7840", w2
+        assert w2["image"].endswith("out/phase79-v61-default-silent/pong-xnu-initial.img"), w2
+        assert w2["script"].endswith("run-wave-phase54-daily-combo.py"), w2
+        assert w2["requires_cooldown_s"] == 2700, w2
+
+        # Offline preflight detects mismatched image SHA-256 and missing handoff without requiring OS quintet
+        (root / "out/phase78-v61-tier2-silent").mkdir(parents=True, exist_ok=True)
+        (root / "out/phase79-v61-default-silent").mkdir(parents=True, exist_ok=True)
+        (root / "out/phase78-v61-tier2-silent/pong-xnu-initial.img").write_bytes(b"wrong-t2")
+        (root / "out/phase79-v61-default-silent/pong-xnu-initial.img").write_bytes(b"wrong-def")
+        pf = orch.run_offline_preflight(plan, check_scripts=False)
+        assert pf["ok"] is False, pf
+        assert any("image_sha256_mismatch:wave1-v61-du176-tier2" in e for e in pf["errors"]), pf["errors"]
+        assert any("image_sha256_mismatch:wave2-v61-default-daily-combo" in e for e in pf["errors"]), pf["errors"]
+        assert any("handoff_consistency_failed" in e for e in pf["errors"]), pf["errors"]
+        assert "ui_dylib" not in pf["checks"], pf["checks"]
+
+        # Running --preset v61-du176-default --run without --confirm-replugged MUST refuse with exit code 2
+        cp = subprocess.run(
+            [sys.executable, str(ORCH_PATH), "--src-root", str(root), "--preset", "v61-du176-default", "--run"],
+            capture_output=True, text=True, check=False,
+        )
+        assert cp.returncode == 2, f"expected rc=2, got {cp.returncode}: {cp.stdout}\n{cp.stderr}"
+        out = json.loads(cp.stdout)
+        assert "REFUSED" in out.get("error", ""), out
+        assert out["plan"]["preset"] == "v61-du176-default", out
 
 
 def test_plan_structure_and_run_refusal_without_confirm() -> None:
@@ -313,11 +361,13 @@ def main() -> int:
     test_cooldown_gate_policy()
     test_clean_reboot_after_abl_gate()
     test_stop_rule_on_no_fastboot()
+    test_v61_du176_default_preset()
     test_plan_structure_and_run_refusal_without_confirm()
     test_return_to_android_from_ios()
     print(
-        "PASS: post-replug-orchestrator (5/5 tests: 41m cooldown gate, ABL clean-reboot gate, "
-        "NO_FASTBOOT stop-rule, v58 Wave 2 quintet plan & --confirm-replugged guard, "
+        "PASS: post-replug-orchestrator (6/6 tests: 41m cooldown gate, ABL clean-reboot gate, "
+        "NO_FASTBOOT/tier2 stop-rule, v61-du176-default dual-wave preset & SHA-256/handoff gate, "
+        "v58 Wave 2 quintet plan & --confirm-replugged guard, "
         "return_to_android_from_ios false-timeout recovery)"
     )
     return 0

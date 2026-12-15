@@ -27,8 +27,9 @@ class AvCapture18Tests(unittest.TestCase):
             if sys.platform == "darwin" and shutil.which("xcrun"):
                 objc_exe = Path(td) / "avcapture18_objc"
                 subprocess.run(
-                    ["xcrun", "--sdk", "macosx", "clang", "-O1", "-std=c11",
+                    ["xcrun", "--sdk", "macosx", "clang", "-O1", "-g", "-std=c11",
                      "-Wall", "-Wextra", "-Werror", "-fblocks",
+                     "-fsanitize=address,undefined",
                      "-DZIZHAN_AVCAP_OBJC_TEST=1",
                      str(src), "-lobjc",
                      "-framework", "CoreFoundation",

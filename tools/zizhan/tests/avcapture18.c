@@ -546,6 +546,55 @@ static void test_objc_weak_lifecycle_and_reentrant_dealloc(void) {
     double nan_v = 0.0 / 0.0;
     CGRect c2 = zcam_clamp_norm_rect(CGRectMake(nan_v, -1.0, -0.5, nan_v));
     assert(c2.origin.x == 0.0 && c2.origin.y == 0.0 && c2.size.width == 0.0 && c2.size.height == 0.0);
+
+    /* Phase 80: Concurrent startRunning/stopRunning race test (verifies timer is never released while
+     * suspended and never UAF'd across zcam_sess_start/zcam_sess_stop), plus q==NULL dealloc cleanup. */
+    {
+        id raceSess = make_exact_inst(sessCls);
+        assert(raceSess != nil);
+        ZizhanSessionCtx *rctx = zcam_get_sess_ctx(raceSess, true);
+        assert(rctx != NULL);
+        dispatch_group_t grp = dispatch_group_create();
+        dispatch_queue_t gq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_group_async(grp, gq, ^{
+            for (int it = 0; it < 40; ++it) {
+                zcam_sess_start(raceSess, sel_registerName("startRunning"));
+            }
+        });
+        dispatch_group_async(grp, gq, ^{
+            for (int it = 0; it < 40; ++it) {
+                zcam_sess_stop(raceSess, sel_registerName("stopRunning"));
+            }
+        });
+        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+        dispatch_release(grp);
+        zcam_sess_stop(raceSess, sel_registerName("stopRunning"));
+        ((void(*)(id, SEL))objc_msgSend)(raceSess, sel_registerName("release"));
+
+        /* Verify zcam_sess_dealloc releases qr_detector & ci_context even when ctx->queue == NULL */
+        id nullQSess = make_exact_inst(sessCls);
+        ZizhanSessionCtx *nqCtx = zcam_get_sess_ctx(nullQSess, true);
+        assert(nqCtx != NULL);
+        id dummyCi = ((id(*)(Class, SEL))objc_msgSend)(nsoCls, sel_registerName("new"));
+        id dummyQr = ((id(*)(Class, SEL))objc_msgSend)(nsoCls, sel_registerName("new"));
+        id weakCi = nil, weakQr = nil;
+        (void)objc_storeWeak(&weakCi, dummyCi);
+        (void)objc_storeWeak(&weakQr, dummyQr);
+        pthread_mutex_lock(&nqCtx->state_lock);
+        dispatch_queue_t oldQ = nqCtx->queue;
+        nqCtx->queue = NULL;
+        nqCtx->ci_context = dummyCi;
+        nqCtx->qr_detector = dummyQr;
+        pthread_mutex_unlock(&nqCtx->state_lock);
+        if (oldQ) {
+            dispatch_release(oldQ);
+        }
+        ((void(*)(id, SEL))objc_msgSend)(nullQSess, sel_registerName("release"));
+        assert(objc_loadWeakRetained(&weakCi) == nil);
+        assert(objc_loadWeakRetained(&weakQr) == nil);
+        objc_destroyWeak(&weakCi);
+        objc_destroyWeak(&weakQr);
+    }
 }
 #endif
 

@@ -13,6 +13,7 @@ Designed to sit ready while device waves are hard-parked pending physical front 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -24,13 +25,19 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MIN_COOLDOWN_S = 2460  # 41 minutes
+V61_INTER_WAVE_COOLDOWN_S = 2700  # 45 minutes clean read-only LAN cooldown between v61 waves
 MAX_BATT_TEMP_C = 36.0
 CLEAN_REBOOT_TOLERANCE_S = 180
 CLEAN_REBOOT_EARLY_SLACK_S = 30
+DEFAULT_PRESET = "legacy-3wave"
+PRESET_CHOICES = ("legacy-3wave", "v61-du176-default")
+V61_TIER2_SHA256_PREFIX = "d967ccfe"
+V61_DEFAULT_SHA256_PREFIX = "ef9c7840"
 DEFAULT_VERSION = "phase69-v58"
 DEFAULT_O2_VERSION = "phase69-v58"
 DEFAULT_OS_TAG = "fix-phase69-audit-v90-64g"
 CLEAN_REBOOT_MARKER_REL = Path("work/.zizhan-last-android-reboot")
+PHYSICAL_REPLUG_MARKER_REL = Path("work/.zizhan-physical-replug")
 RETURN_FASTBOOT_TIMEOUT_S = 140.0
 RETURN_FASTBOOT_KICK_AFTER_S = 65.0
 RETURN_FASTBOOT_MAX_KICKS = 1
@@ -476,6 +483,9 @@ def should_abort_sequence(wave_rc: int, summary_obj: dict[str, Any] | None = Non
         daily_v = summary_obj.get("daily_combo_verdict")
         if isinstance(daily_v, dict) and daily_v.get("ok") is False:
             return True, "daily_combo_verdict_failed: hard-stop pending inspection"
+        tier2_v = summary_obj.get("tier2_verdict")
+        if isinstance(tier2_v, dict) and tier2_v.get("ok") is False:
+            return True, "tier2_verdict_failed: hard-stop pending inspection"
     if wave_rc != 0:
         return True, f"wave_failed_rc={wave_rc}: hard-stop pending inspection"
     return False, "ok"
@@ -491,13 +501,47 @@ def _load_os_trial_edit_module() -> Any:
     return mod
 
 
+def _load_lan_rescue_module() -> Any:
+    mod_path = REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"
+    spec = importlib.util.spec_from_file_location("zizhan_lan_rescue_preflight", mod_path)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"failed to load {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _record_physical_replug_marker(src_root: Path) -> None:
+    marker = src_root / PHYSICAL_REPLUG_MARKER_REL
+    try:
+        _write_json_atomic(
+            marker,
+            {
+                "replugged_at_epoch": round(time.time(), 3),
+                "source": "post-replug-orchestrator --confirm-replugged",
+            },
+        )
+    except OSError:
+        pass
+
+
 def build_wave_plan(
     src_root: Path,
     *,
+    preset: str = DEFAULT_PRESET,
     version: str = DEFAULT_VERSION,
     o2_version: str | None = None,
     o2_image: Path | None = None,
     cam_image: Path | None = None,
+    tier2_image: Path | None = None,
     default_image: Path | None = None,
     ui_dylib: Path | None = None,
     audio_hal: Path | None = None,
@@ -509,7 +553,102 @@ def build_wave_plan(
     wave_dir: Path | None = None,
     clean_reboot_after_abl: bool = False,
 ) -> dict[str, Any]:
-    """Construct the canonical 3-wave post-replug execution plan."""
+    """Construct the canonical post-replug execution plan (`legacy-3wave` or `v61-du176-default`)."""
+    if preset not in PRESET_CHOICES:
+        raise ValueError(f"unsupported preset {preset!r}; expected one of {PRESET_CHOICES}")
+    wdir = wave_dir or (src_root / "work/ipa-compat-1210")
+    sboot = stock_boot or (src_root.parent / "backup/2026-11-21-m3/boot_b.stock.img")
+    lan_reboot_cmd = [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"]
+
+    if preset == "v61-du176-default":
+        t2_img = tier2_image or (src_root / "out/phase78-v61-tier2-silent/pong-xnu-initial.img")
+        def_img = default_image or (src_root / "out/phase79-v61-default-silent/pong-xnu-initial.img")
+        t2_script = REPO_ROOT / "tools/zizhan/mac/run-wave-tier2-apps15.py"
+        daily_script = wdir / "run-wave-phase54-daily-combo.py"
+        t2_out_dir = wdir / "wave-phase80-v61-du176-tier2"
+        daily_out_dir = wdir / "wave-phase80-v61-default-daily-combo"
+        t2_sha_prefix = V61_TIER2_SHA256_PREFIX if tier2_image is None else None
+        def_sha_prefix = V61_DEFAULT_SHA256_PREFIX if default_image is None else None
+        waves = [
+            {
+                "id": "wave1-v61-du176-tier2",
+                "goal": "DU-176 v61 dual-256 MiB Tier 2 (10,207 MiB + 15-app resident soak, zero Maps SIGABRT)",
+                "requires_cooldown_s": MIN_COOLDOWN_S,
+                "post_wave_clean_reboot": True,
+                "image": str(t2_img),
+                "expected_sha256_prefix": t2_sha_prefix,
+                "script": str(t2_script),
+                "cmd": [
+                    sys.executable,
+                    str(t2_script),
+                    "--image",
+                    str(t2_img),
+                    "--out",
+                    str(t2_out_dir),
+                    "--stock-boot",
+                    str(sboot),
+                ],
+                "dry_run_cmd": [
+                    sys.executable,
+                    str(t2_script),
+                    "--image",
+                    str(t2_img),
+                    "--out",
+                    str(t2_out_dir),
+                    "--stock-boot",
+                    str(sboot),
+                    "--dry-run",
+                ],
+                "summary_path": str(t2_out_dir / "summary.json"),
+            },
+            {
+                "id": "wave2-v61-default-daily-combo",
+                "goal": "v61 default-ON Tier 1 (9,983.94 MiB) 18/18 daily-combo zero-regression after clean 45m LAN cooldown",
+                "requires_cooldown_s": V61_INTER_WAVE_COOLDOWN_S,
+                "post_wave_clean_reboot": True,
+                "image": str(def_img),
+                "expected_sha256_prefix": def_sha_prefix,
+                "script": str(daily_script),
+                "cmd": [
+                    sys.executable,
+                    str(daily_script),
+                    "--image",
+                    str(def_img),
+                    "--out",
+                    str(daily_out_dir),
+                ],
+                "dry_run_cmd": [
+                    sys.executable,
+                    str(daily_script),
+                    "--image",
+                    str(def_img),
+                    "--out",
+                    str(daily_out_dir),
+                    "--dry-run",
+                ],
+                "summary_path": str(daily_out_dir / "summary.json"),
+            },
+        ]
+        return {
+            "preset": preset,
+            "src_root": str(src_root),
+            "version": "phase78-79-v61",
+            "requires_os_quintet": False,
+            "check_handoff_consistency": True,
+            "min_cooldown_s": MIN_COOLDOWN_S,
+            "inter_wave_cooldown_s": V61_INTER_WAVE_COOLDOWN_S,
+            "max_batt_temp_c": MAX_BATT_TEMP_C,
+            "clean_reboot_policy": {
+                "enabled": bool(clean_reboot_after_abl),
+                "inter_wave_clean_reboot": True,
+                "tolerance_s": CLEAN_REBOOT_TOLERANCE_S,
+                "marker_path": str(src_root / CLEAN_REBOOT_MARKER_REL),
+                "lan_rescue_reboot_cmd": lan_reboot_cmd,
+            },
+            "stock_boot": str(sboot),
+            "waves": waves,
+        }
+
     eff_o2_ver = o2_version if o2_version is not None else (DEFAULT_O2_VERSION if version == DEFAULT_VERSION else version)
     o2_img = o2_image or (src_root / f"out/{eff_o2_ver}-o2-silent/pong-xnu-initial.img")
     cam_img = cam_image or (src_root / f"out/{version}-cam-silent/pong-xnu-initial.img")
@@ -519,12 +658,9 @@ def build_wave_plan(
     bt_lib = bt_dylib or (src_root / "work/raw10-xl-prebuild/bt.dylib")
     init_exe = init_bin or (src_root / "work/raw10-xl-prebuild/init")
     wifi_exe = wifi_service or (src_root / "work/raw10-xl-prebuild/wifi-service18")
-    wdir = wave_dir or (src_root / "work/ipa-compat-1210")
-    sboot = stock_boot or (src_root.parent / "backup/2026-11-21-m3/boot_b.stock.img")
     o2_out_dir = wdir / f"wave-{eff_o2_ver}-o2"
     cam_out_dir = wdir / f"wave-{version}-cam"
     daily_out_dir = wdir / f"wave-{version}-daily-combo"
-    lan_reboot_cmd = [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"]
     pre_os_cmd = [
         sys.executable,
         str(REPO_ROOT / "tools/zizhan/mac/os-trial-edit.py"),
@@ -629,10 +765,13 @@ def build_wave_plan(
         },
     ]
     return {
+        "preset": preset,
         "src_root": str(src_root),
         "version": version,
         "o2_version": eff_o2_ver,
         "os_tag": os_tag,
+        "requires_os_quintet": True,
+        "check_handoff_consistency": False,
         "min_cooldown_s": MIN_COOLDOWN_S,
         "max_batt_temp_c": MAX_BATT_TEMP_C,
         "clean_reboot_policy": {
@@ -652,11 +791,11 @@ def build_wave_plan(
 
 
 def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -> dict[str, Any]:
-    """Validate silent boot images, rollback image, Wave 2 userland trio, and wave scripts without touching any device."""
+    """Validate silent boot images, SHA-256 prefixes, handoff consistency, rollback image, optional OS quintet, and wave scripts without touching any device."""
     errors: list[str] = []
     checks: dict[str, Any] = {}
 
-    # 1. Silent boot images via daily-use-regression.py --mode daily --dry-run
+    # 1. Silent boot images via daily-use-regression.py --mode daily --dry-run (+ optional expected SHA-256 prefix)
     daily_reg = REPO_ROOT / "tools/zizhan/mac/daily-use-regression.py"
     for w in plan["waves"]:
         img = Path(w["image"])
@@ -665,6 +804,9 @@ def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -
             errors.append(f"missing_image:{w['id']}:{img}")
             checks[key] = {"ok": False, "reason": "missing"}
             continue
+        actual_sha = _sha256_file(img)
+        exp_prefix = w.get("expected_sha256_prefix")
+        sha_ok = (not exp_prefix) or actual_sha.startswith(str(exp_prefix))
         p = subprocess.run(
             [
                 sys.executable,
@@ -678,10 +820,19 @@ def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -
             ],
             capture_output=True, text=True, timeout=30, check=False,
         )
-        ok = p.returncode == 0
-        checks[key] = {"ok": ok, "rc": p.returncode, "output": (p.stdout + p.stderr).strip()[:200]}
-        if not ok:
+        ok = (p.returncode == 0) and sha_ok
+        checks[key] = {
+            "ok": ok,
+            "rc": p.returncode,
+            "sha256": actual_sha[:16],
+            "expected_sha256_prefix": exp_prefix,
+            "sha256_ok": sha_ok,
+            "output": (p.stdout + p.stderr).strip()[:200],
+        }
+        if p.returncode != 0:
             errors.append(f"silent_preflight_failed:{w['id']}")
+        if not sha_ok:
+            errors.append(f"image_sha256_mismatch:{w['id']}:expected={exp_prefix}:actual={actual_sha[:16]}")
 
         if check_scripts:
             sc = Path(w["script"])
@@ -727,64 +878,72 @@ def run_offline_preflight(plan: dict[str, Any], *, check_scripts: bool = True) -
                 else:
                     checks[skey] = {"ok": True}
 
-    # 2. Prebuilt Wave 2 userland trio (libpong-ui18.dylib, ZizhanAudio.driver, bt.dylib):
-    #    arm64 Mach-O filetype, install_name, otool -L system-only deps, plutil Info.plist, 4K codesign
-    ote = _load_os_trial_edit_module()
+    # 2. Prebuilt Wave 2 userland quintet (only when preset requires OS window refresh)
+    if plan.get("requires_os_quintet", True):
+        ote = _load_os_trial_edit_module()
 
-    ui_chk = ote.validate_ui_dylib(Path(plan["ui_dylib"]))
-    checks["ui_dylib"] = ui_chk
-    if not ui_chk["ok"]:
-        errors.append(f"ui_dylib_invalid:{','.join(ui_chk['errors'])}")
+        ui_chk = ote.validate_ui_dylib(Path(plan["ui_dylib"]))
+        checks["ui_dylib"] = ui_chk
+        if not ui_chk["ok"]:
+            errors.append(f"ui_dylib_invalid:{','.join(ui_chk['errors'])}")
 
-    audio_chk = ote.validate_audio_hal_bundle(Path(plan["audio_hal"]))
-    checks["audio_hal"] = audio_chk
-    if not audio_chk["ok"]:
-        errors.append(f"audio_hal_invalid:{','.join(audio_chk['errors'])}")
+        audio_chk = ote.validate_audio_hal_bundle(Path(plan["audio_hal"]))
+        checks["audio_hal"] = audio_chk
+        if not audio_chk["ok"]:
+            errors.append(f"audio_hal_invalid:{','.join(audio_chk['errors'])}")
 
-    bt_chk = ote.validate_bt_dylib(Path(plan["bt_dylib"]))
-    checks["bt_dylib"] = bt_chk
-    if not bt_chk["ok"]:
-        errors.append(f"bt_dylib_invalid:{','.join(bt_chk['errors'])}")
+        bt_chk = ote.validate_bt_dylib(Path(plan["bt_dylib"]))
+        checks["bt_dylib"] = bt_chk
+        if not bt_chk["ok"]:
+            errors.append(f"bt_dylib_invalid:{','.join(bt_chk['errors'])}")
 
-    init_chk = ote.validate_init_binary(Path(plan["init_bin"]))
-    checks["init_bin"] = init_chk
-    if not init_chk["ok"]:
-        errors.append(f"init_bin_invalid:{','.join(init_chk['errors'])}")
+        init_chk = ote.validate_init_binary(Path(plan["init_bin"]))
+        checks["init_bin"] = init_chk
+        if not init_chk["ok"]:
+            errors.append(f"init_bin_invalid:{','.join(init_chk['errors'])}")
 
-    wifi_chk = ote.validate_wifi_service_binary(Path(plan["wifi_service"]))
-    checks["wifi_service"] = wifi_chk
-    if not wifi_chk["ok"]:
-        errors.append(f"wifi_service_invalid:{','.join(wifi_chk['errors'])}")
+        wifi_chk = ote.validate_wifi_service_binary(Path(plan["wifi_service"]))
+        checks["wifi_service"] = wifi_chk
+        if not wifi_chk["ok"]:
+            errors.append(f"wifi_service_invalid:{','.join(wifi_chk['errors'])}")
 
-    # 2b. End-to-end offline dry-run of Wave 2 os-trial-edit.py staging command
-    w2 = next((w for w in plan["waves"] if w["id"] == "wave2-os-and-cam"), None)
-    if check_scripts and w2 and "pre_os_refresh_dry_run_cmd" in w2:
-        env = dict(os.environ)
-        if plan.get("src_root"):
-            env["ZIZHAN_SRC"] = str(plan["src_root"])
-        dr = subprocess.run(
-            w2["pre_os_refresh_dry_run_cmd"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        dr_ok = dr.returncode == 0
-        dr_summary: dict[str, Any] = {"ok": dr_ok, "rc": dr.returncode}
-        try:
-            dr_obj = json.loads(dr.stdout)
-            dr_summary["injections"] = [i.get("component") for i in dr_obj.get("injections", [])]
-            dr_summary["errors"] = dr_obj.get("errors", [])
-            dr_ok = dr_ok and bool(dr_obj.get("ok"))
-            dr_summary["ok"] = dr_ok
-        except Exception:
-            dr_summary["output"] = (dr.stdout + dr.stderr).strip()[:200]
-            dr_ok = False
-            dr_summary["ok"] = False
-        checks["wave2_os_refresh_dry_run"] = dr_summary
-        if not dr_ok:
-            errors.append(f"wave2_os_refresh_dry_run_failed:{dr_summary.get('errors') or dr_summary.get('output', '')}")
+        # 2b. End-to-end offline dry-run of Wave 2 os-trial-edit.py staging command
+        w2 = next((w for w in plan["waves"] if w["id"] == "wave2-os-and-cam"), None)
+        if check_scripts and w2 and "pre_os_refresh_dry_run_cmd" in w2:
+            env = dict(os.environ)
+            if plan.get("src_root"):
+                env["ZIZHAN_SRC"] = str(plan["src_root"])
+            dr = subprocess.run(
+                w2["pre_os_refresh_dry_run_cmd"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            dr_ok = dr.returncode == 0
+            dr_summary: dict[str, Any] = {"ok": dr_ok, "rc": dr.returncode}
+            try:
+                dr_obj = json.loads(dr.stdout)
+                dr_summary["injections"] = [i.get("component") for i in dr_obj.get("injections", [])]
+                dr_summary["errors"] = dr_obj.get("errors", [])
+                dr_ok = dr_ok and bool(dr_obj.get("ok"))
+                dr_summary["ok"] = dr_ok
+            except Exception:
+                dr_summary["output"] = (dr.stdout + dr.stderr).strip()[:200]
+                dr_ok = False
+                dr_summary["ok"] = False
+            checks["wave2_os_refresh_dry_run"] = dr_summary
+            if not dr_ok:
+                errors.append(f"wave2_os_refresh_dry_run_failed:{dr_summary.get('errors') or dr_summary.get('output', '')}")
+
+    # 2c. Handoff SHA-256 consistency check (enabled for v61-du176-default preset)
+    if plan.get("check_handoff_consistency", False):
+        lr = _load_lan_rescue_module()
+        hc = lr.verify_handoff_hashes(Path(plan["src_root"]))
+        checks["handoff_consistency"] = hc
+        if not hc.get("ok"):
+            errors.append(f"handoff_consistency_failed:{hc.get('mismatches')}")
 
     # 3. Stock Android rollback boot image
     sboot = Path(plan["stock_boot"])
@@ -802,6 +961,7 @@ def probe_device_readonly(
     *,
     require_clean_reboot: bool = False,
     check_adb: bool = True,
+    min_cooldown_s: int = MIN_COOLDOWN_S,
 ) -> dict[str, Any]:
     """Strictly read-only check of wired USB ADB and LAN :8090 Android status (never enters fastboot)."""
     env = dict(os.environ, ZIZHAN_SRC=str(src_root))
@@ -848,6 +1008,7 @@ def probe_device_readonly(
         wired_usb_adb=wired_usb_adb,
         lan_android_ok=lan_ok,
         batt_temp_c=batt_temp_c,
+        min_cooldown_s=min_cooldown_s,
         require_clean_reboot=require_clean_reboot,
         clean_reboot_verified=clean_gate["verified"],
     )
@@ -932,19 +1093,30 @@ def wait_for_cooldown_gate(
     src_root: Path,
     *,
     poll_s: int = 30,
-    max_wait_s: int = 3300,
+    max_wait_s: int = 3600,
+    min_cooldown_s: int = MIN_COOLDOWN_S,
     require_clean_reboot: bool = False,
 ) -> dict[str, Any]:
-    """Poll read-only Android status until strict 41m cooldown gate is satisfied.
+    """Poll read-only Android status until strict cooldown gate is satisfied.
 
-    Avoids ADB polling while uptime_s < MIN_COOLDOWN_S; verifies wired USB ADB once
-    the 41-minute LAN uptime window is met.
+    Avoids ADB polling while uptime_s < min_cooldown_s; verifies wired USB ADB once
+    the LAN uptime window is met.
     """
     t0 = time.monotonic()
     while True:
-        dev_lan = probe_device_readonly(src_root, require_clean_reboot=require_clean_reboot, check_adb=False)
-        if dev_lan["lan_android_ok"] and dev_lan["uptime_s"] >= MIN_COOLDOWN_S:
-            dev = probe_device_readonly(src_root, require_clean_reboot=require_clean_reboot, check_adb=True)
+        dev_lan = probe_device_readonly(
+            src_root,
+            require_clean_reboot=require_clean_reboot,
+            check_adb=False,
+            min_cooldown_s=min_cooldown_s,
+        )
+        if dev_lan["lan_android_ok"] and dev_lan["uptime_s"] >= min_cooldown_s:
+            dev = probe_device_readonly(
+                src_root,
+                require_clean_reboot=require_clean_reboot,
+                check_adb=True,
+                min_cooldown_s=min_cooldown_s,
+            )
         else:
             dev = dev_lan
         gate = dev["cooldown_gate"]
@@ -954,17 +1126,24 @@ def wait_for_cooldown_gate(
             raise RuntimeError(f"Timed out waiting for cooldown gate: {gate}")
         rem = gate["remaining_cooldown_s"]
         sleep_for = min(poll_s, max(5, rem))
-        print(f"[cooldown] waiting {sleep_for}s (remaining={rem}s, reasons={gate['reasons']})", flush=True)
+        print(f"[cooldown] waiting {sleep_for}s (remaining={rem}s, min={min_cooldown_s}s, reasons={gate['reasons']})", flush=True)
         time.sleep(sleep_for)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src-root", type=Path, default=default_src_root())
-    ap.add_argument("--version", default=DEFAULT_VERSION, help=f"Silent image prefix for all 3 waves (default: {DEFAULT_VERSION})")
+    ap.add_argument(
+        "--preset",
+        choices=PRESET_CHOICES,
+        default=DEFAULT_PRESET,
+        help=f"Wave plan preset: legacy-3wave (default) or v61-du176-default (Wave 1 DU-176 Tier 2 -> 45m LAN cooldown -> Wave 2 v61 default 18/18)",
+    )
+    ap.add_argument("--version", default=DEFAULT_VERSION, help=f"Silent image prefix for legacy-3wave (default: {DEFAULT_VERSION})")
     ap.add_argument("--o2-version", default=None, help="Optional override prefix for Wave 1 O-2 (default: same as --version)")
     ap.add_argument("--o2-image", type=Path, default=None)
     ap.add_argument("--cam-image", type=Path, default=None)
+    ap.add_argument("--tier2-image", type=Path, default=None, help="Optional override image for v61-du176-default Wave 1 Tier 2")
     ap.add_argument("--default-image", type=Path, default=None)
     ap.add_argument("--ui-dylib", type=Path, default=None)
     ap.add_argument("--audio-hal", type=Path, default=None)
@@ -977,11 +1156,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--clean-reboot-after-abl",
         action="store_true",
-        help="Optional safety gate: require/trigger 1x clean `lan-rescue.py reboot` after ABL-return Android boot before counting 41m cooldown",
+        help="Optional safety gate: require/trigger 1x clean `lan-rescue.py reboot` after ABL-return Android boot before counting cooldown",
     )
     ap.add_argument("--dry-run", action="store_true", help="Offline preflight & plan print only (no device access)")
-    ap.add_argument("--check-device", action="store_true", help="Read-only ADB + LAN status & 41m cooldown gate check")
-    ap.add_argument("--run", action="store_true", help="Execute 3-wave sequence (requires --confirm-replugged)")
+    ap.add_argument("--check-device", action="store_true", help="Read-only ADB + LAN status & cooldown gate check")
+    ap.add_argument("--run", action="store_true", help="Execute planned wave sequence (requires --confirm-replugged)")
     ap.add_argument(
         "--confirm-replugged",
         action="store_true",
@@ -993,10 +1172,12 @@ def main(argv: list[str] | None = None) -> int:
 
     plan = build_wave_plan(
         args.src_root,
+        preset=args.preset,
         version=args.version,
         o2_version=args.o2_version,
         o2_image=args.o2_image,
         cam_image=args.cam_image,
+        tier2_image=args.tier2_image,
         default_image=args.default_image,
         ui_dylib=args.ui_dylib,
         audio_hal=args.audio_hal,
@@ -1025,10 +1206,12 @@ def main(argv: list[str] | None = None) -> int:
             report["error"] = "REFUSED: offline_preflight failed"
             return _emit_report(1)
 
+        _record_physical_replug_marker(args.src_root)
         run_env = dict(os.environ, ZIZHAN_SRC=str(args.src_root))
         results = []
         try:
-            for w in plan["waves"]:
+            for idx, w in enumerate(plan["waves"]):
+                wave_min_cd = int(w.get("requires_cooldown_s", MIN_COOLDOWN_S))
                 if args.clean_reboot_after_abl:
                     cr = ensure_clean_reboot_before_cooldown(args.src_root)
                     if not cr.get("ok"):
@@ -1039,7 +1222,7 @@ def main(argv: list[str] | None = None) -> int:
                         return _emit_report(1)
 
                 if w["id"] == "wave2-os-and-cam" and not args.skip_os_refresh:
-                    dev0 = probe_device_readonly(args.src_root)
+                    dev0 = probe_device_readonly(args.src_root, min_cooldown_s=wave_min_cd)
                     if not dev0["wired_usb_adb"]:
                         report["error"] = "REFUSED: wired USB ADB missing before Wave 2 OS refresh"
                         report["results"] = results
@@ -1065,7 +1248,11 @@ def main(argv: list[str] | None = None) -> int:
                             report["results"] = results
                             return _emit_report(1)
 
-                wait_for_cooldown_gate(args.src_root, require_clean_reboot=args.clean_reboot_after_abl)
+                wait_for_cooldown_gate(
+                    args.src_root,
+                    min_cooldown_s=wave_min_cd,
+                    require_clean_reboot=args.clean_reboot_after_abl,
+                )
                 sp = Path(w["summary_path"])
                 pre_mtime_ns = sp.stat().st_mtime_ns if sp.is_file() else 0
                 wave_start_ts = time.time() - 1.0
@@ -1088,12 +1275,33 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         summ = {"error": "missing_summary_json"}
                 abort, reason = should_abort_sequence(rc, summ)
-                results.append({"wave": w["id"], "rc": rc, "abort": abort, "reason": reason})
+                wave_res: dict[str, Any] = {"wave": w["id"], "rc": rc, "abort": abort, "reason": reason}
+                results.append(wave_res)
                 if abort:
                     report["aborted_at"] = w["id"]
                     report["abort_reason"] = reason
                     report["results"] = results
                     return _emit_report(1)
+                if w.get("post_wave_clean_reboot"):
+                    rb_cmd = plan["clean_reboot_policy"]["lan_rescue_reboot_cmd"]
+                    try:
+                        rb_p = subprocess.run(rb_cmd, env=run_env, capture_output=True, text=True, timeout=30, check=False)
+                        wave_res["post_wave_clean_reboot_rc"] = rb_p.returncode
+                        if rb_p.returncode != 0 and idx + 1 < len(plan["waves"]):
+                            report["aborted_at"] = w["id"]
+                            report["abort_reason"] = f"post_wave_clean_reboot_failed:rc={rb_p.returncode}"
+                            report["results"] = results
+                            return _emit_report(1)
+                        if idx + 1 < len(plan["waves"]):
+                            # Let reboot detach cleanly before starting read-only LAN 45m cooldown wait
+                            time.sleep(20.0)
+                    except (subprocess.TimeoutExpired, OSError) as exc:
+                        wave_res["post_wave_clean_reboot_error"] = str(exc)[:160]
+                        if idx + 1 < len(plan["waves"]):
+                            report["aborted_at"] = w["id"]
+                            report["abort_reason"] = f"post_wave_clean_reboot_exception:{str(exc)[:120]}"
+                            report["results"] = results
+                            return _emit_report(1)
             report["results"] = results
             return _emit_report(0)
         except Exception as exc:
@@ -1102,8 +1310,11 @@ def main(argv: list[str] | None = None) -> int:
             return _emit_report(1)
 
     if args.check_device:
+        first_cd = int(plan["waves"][0].get("requires_cooldown_s", MIN_COOLDOWN_S)) if plan["waves"] else MIN_COOLDOWN_S
         report["device_readonly"] = probe_device_readonly(
-            args.src_root, require_clean_reboot=args.clean_reboot_after_abl
+            args.src_root,
+            require_clean_reboot=args.clean_reboot_after_abl,
+            min_cooldown_s=first_cd,
         )
 
     if args.json_out:

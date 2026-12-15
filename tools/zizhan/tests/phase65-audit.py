@@ -459,6 +459,51 @@ sys.exit(0)
             self.assertNotIn("Traceback", r.stderr)
             self.assertIn("malformed readback sha256", r.stderr)
 
+            # Phase 81: non-dict layout JSON, non-positive --spacer-gib, missing window image,
+            # and clearing state['manifest']=False before writing a dirty chunk on mid-write failure.
+            lp_list = tdp / "layout_list.json"
+            lp_list.write_text("[]", encoding="utf-8")
+            r = subprocess.run(
+                [sys.executable, str(MAC_DIR / "install_pinned.py"), "--layout", str(lp_list), "--state", str(state_p)],
+                env=dict(os.environ, ADB=str(adb)), capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("top-level JSON must be an object", r.stderr)
+
+            r = subprocess.run(
+                [sys.executable, str(MAC_DIR / "install_pinned.py"), "--layout", str(lp_ok), "--spacer-gib", "0", "--state", str(state_p)],
+                env=dict(os.environ, ADB=str(adb)), capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--spacer-gib must be positive", r.stderr)
+
+            lp_no_img = tdp / "layout_no_img.json"
+            lp_no_img.write_text(
+                json.dumps({"image_bytes": 4 * mib, "windows": [{"name": "OS", "offset": mib, "size": mib, "sha256": img_sha}]}),
+                encoding="utf-8",
+            )
+            r = subprocess.run(
+                [sys.executable, str(MAC_DIR / "install_pinned.py"), "--layout", str(lp_no_img), "--state", str(state_p)],
+                env=dict(os.environ, ADB=str(adb)), capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("missing or invalid source image path", r.stderr)
+
+            state_p.write_text(
+                json.dumps({"base": mib, "file_bytes": 4 * mib, "manifest": True, "done": {"OS:0": "0" * 64}}),
+                encoding="utf-8",
+            )
+            r = subprocess.run(
+                [sys.executable, str(MAC_DIR / "install_pinned.py"), "--layout", str(lp_ok),
+                 "--resume", "--only", "OS", "--state", str(state_p)],
+                env=dict(os.environ, ADB=str(adb_empty)), capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            st_mid = json.loads(state_p.read_text(encoding="utf-8"))
+            self.assertIs(st_mid.get("manifest"), False)
+
 
 class Phase65BuildM4Tests(unittest.TestCase):
     def _make_pe(self) -> bytes:

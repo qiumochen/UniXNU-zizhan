@@ -221,12 +221,42 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 	CFStringRef name = CFStringCreateWithCString(NULL, product, kCFStringEncodingUTF8);
 	CFNumberRef page_number = number(page), usage_number = number(usage), zero = number(0);
 	CFArrayRef pairs;
-	if (!made || !properties || !pair || !name || !page_number || !usage_number || !zero) return NULL;
+	if (!made || !properties || !pair || !name || !page_number || !usage_number || !zero) {
+		free(made);
+		if (properties) {
+			CFRelease(properties);
+		}
+		if (pair) {
+			CFRelease(pair);
+		}
+		if (name) {
+			CFRelease(name);
+		}
+		if (page_number) {
+			CFRelease(page_number);
+		}
+		if (usage_number) {
+			CFRelease(usage_number);
+		}
+		if (zero) {
+			CFRelease(zero);
+		}
+		return NULL;
+	}
 
 	CFDictionarySetValue(pair, CFSTR("DeviceUsagePage"), page_number);
 	CFDictionarySetValue(pair, CFSTR("DeviceUsage"), usage_number);
 	pairs = CFArrayCreate(NULL, (const void **)&pair, 1, &kCFTypeArrayCallBacks);
-	if (!pairs) return NULL;
+	if (!pairs) {
+		free(made);
+		CFRelease(properties);
+		CFRelease(pair);
+		CFRelease(name);
+		CFRelease(page_number);
+		CFRelease(usage_number);
+		CFRelease(zero);
+		return NULL;
+	}
 	CFDictionarySetValue(properties, CFSTR("PrimaryUsagePage"), page_number);
 	CFDictionarySetValue(properties, CFSTR("PrimaryUsage"), usage_number);
 	CFDictionarySetValue(properties, CFSTR("DeviceUsagePage"), page_number);
@@ -380,7 +410,13 @@ input_thread(void *unused)
     for (unsigned i=0;i<2 && !screen;i++) {
         client=IOHIDEventSystemClientCreateWithType(NULL,types[i],NULL);
         if (!client) continue;
-        IOHIDEventSystemClientScheduleWithDispatchQueue(client,dispatch_queue_create("pong.touch.hid",NULL));
+        dispatch_queue_t q = dispatch_queue_create("pong.touch.hid", NULL);
+        if (!q) {
+            CFRelease(client);
+            continue;
+        }
+        IOHIDEventSystemClientScheduleWithDispatchQueue(client, q);
+        dispatch_release(q);
         screen=make_service(client,"Pong Goodix Berlin-D",HID_PAGE_DIGITIZER,HID_USAGE_TOUCH_SCREEN,true);
         if (!screen) CFRelease(client);
     }
@@ -445,7 +481,13 @@ buttons_thread(void *unused)
     for (unsigned i=0;i<2 && !keys;i++) {
         client=IOHIDEventSystemClientCreateWithType(NULL,types[i],NULL);
         if (!client) continue;
-        IOHIDEventSystemClientScheduleWithDispatchQueue(client,dispatch_queue_create("pong.keys.hid",NULL));
+        dispatch_queue_t q = dispatch_queue_create("pong.keys.hid", NULL);
+        if (!q) {
+            CFRelease(client);
+            continue;
+        }
+        IOHIDEventSystemClientScheduleWithDispatchQueue(client, q);
+        dispatch_release(q);
         keys=make_service(client,"Pong physical side and volume keys",HID_PAGE_CONSUMER,HID_USAGE_CONSUMER_CONTROL,false);
         if (!keys) CFRelease(client);
     }
@@ -573,7 +615,13 @@ sensors_thread(void *unused)
     for (unsigned i=0;i<2 && !accel;i++) {
         client=IOHIDEventSystemClientCreateWithType(NULL,types[i],NULL);
         if (!client) { continue; }
-        IOHIDEventSystemClientScheduleWithDispatchQueue(client,dispatch_queue_create("zizhan.sensors.hid",NULL));
+        dispatch_queue_t q = dispatch_queue_create("zizhan.sensors.hid", NULL);
+        if (!q) {
+            CFRelease(client);
+            continue;
+        }
+        IOHIDEventSystemClientScheduleWithDispatchQueue(client, q);
+        dispatch_release(q);
         if (IOHIDEventCreateDeviceOrientationEventWithUsage && IOHIDEventCreateVendorDefinedEvent && !held) {
             held=make_service(client,"Zizhan device orientation",HID_PAGE_SENSOR,HID_USAGE_DEVICE_ORIENTATION,false);
         }
@@ -662,7 +710,7 @@ sensors_thread(void *unused)
         if (sample.type==ZIZHAN_SENSOR_LIGHT) {
             if (als && IOHIDEventCreateAmbientLightSensorEvent) {
                 int32_t ml=(int32_t)sample.finger;
-                uint32_t lux=ml>0?(uint32_t)((ml+500)/1000):0;
+                uint32_t lux = (ml > 0) ? (((uint32_t)ml + 500u) / 1000u) : 0u;
                 IOHIDEventRef lev=IOHIDEventCreateAmbientLightSensorEvent(NULL,sample.time,lux,0);
                 if (lev) {
                     IOHIDEventSetIntegerValue(lev,FIELD_IS_BUILT_IN,1);

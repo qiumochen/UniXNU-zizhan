@@ -22,6 +22,38 @@
 #define ZIZHAN_KC_PREF_PREFIX "zizhan-kc-pref:"
 #define ZIZHAN_KC_PREF_PREFIX_LEN 15u
 
+/* Copy UTF-8 bytes of a CFStringRef into out[cap], truncating cleanly on a UTF-8
+ * character boundary rather than failing with an empty string when the value exceeds cap. */
+static inline void zizhan_kc_copy_utf8_trunc(CFStringRef s, char *out, size_t cap)
+{
+    if (!out || cap == 0u) {
+        return;
+    }
+    out[0] = '\0';
+    if (!s) {
+        return;
+    }
+    if (cap == 1u) {
+        return;
+    }
+    CFIndex used = 0;
+    (void)CFStringGetBytes(
+        s,
+        CFRangeMake(0, CFStringGetLength(s)),
+        kCFStringEncodingUTF8,
+        0,
+        false,
+        (UInt8 *)out,
+        (CFIndex)(cap - 1u),
+        &used);
+    if (used < 0) {
+        used = 0;
+    } else if ((size_t)used >= cap) {
+        used = (CFIndex)(cap - 1u);
+    }
+    out[used] = '\0';
+}
+
 static inline void zizhan_kc_format_tag_value(CFTypeRef v, char *out, size_t cap)
 {
     if (!out || cap == 0u) {
@@ -33,7 +65,7 @@ static inline void zizhan_kc_format_tag_value(CFTypeRef v, char *out, size_t cap
     }
     const CFTypeID tid = CFGetTypeID(v);
     if (tid == CFStringGetTypeID()) {
-        (void)CFStringGetCString((CFStringRef)v, out, (CFIndex)cap, kCFStringEncodingUTF8);
+        zizhan_kc_copy_utf8_trunc((CFStringRef)v, out, cap);
         return;
     }
     if (tid == CFNumberGetTypeID()) {
@@ -89,7 +121,7 @@ static inline CFStringRef zizhan_kc_item_key(CFDictionaryRef dict)
         parts[i][0] = '\0';
         CFTypeRef v = CFDictionaryGetValue(dict, keys[i]);
         if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
-            (void)CFStringGetCString((CFStringRef)v, parts[i], sizeof(parts[i]), kCFStringEncodingUTF8);
+            zizhan_kc_copy_utf8_trunc((CFStringRef)v, parts[i], sizeof(parts[i]));
         }
     }
     /* DU-561: For kSecClassInternetPassword ("inet"), disambiguate by kSecAttrServer ("srvr")
@@ -135,7 +167,7 @@ static inline CFStringRef zizhan_kc_item_key(CFDictionaryRef dict)
     agrp[0] = '\0';
     CFTypeRef vAgrp = CFDictionaryGetValue(dict, CFSTR("agrp"));
     if (vAgrp && CFGetTypeID(vAgrp) == CFStringGetTypeID()) {
-        (void)CFStringGetCString((CFStringRef)vAgrp, agrp, sizeof(agrp), kCFStringEncodingUTF8);
+        zizhan_kc_copy_utf8_trunc((CFStringRef)vAgrp, agrp, sizeof(agrp));
     }
     char full[704];
     if (agrp[0]) {
@@ -219,7 +251,10 @@ static inline void zizhan_kc_strip_non_plist(CFMutableDictionaryRef dict)
     if (kbuf && vbuf) {
         CFDictionaryGetKeysAndValues(dict, kbuf, vbuf);
         for (CFIndex i = 0; i < n; ++i) {
-            if (!kbuf[i] || CFGetTypeID(kbuf[i]) != CFStringGetTypeID() ||
+            if (!kbuf[i]) {
+                continue;
+            }
+            if (CFGetTypeID(kbuf[i]) != CFStringGetTypeID() ||
                 !zizhan_kc_is_plist_safe(vbuf[i], 0u)) {
                 CFDictionaryRemoveValue(dict, kbuf[i]);
             }
@@ -248,10 +283,10 @@ static inline CFDataRef zizhan_kc_make_persistent_ref(CFDictionaryRef entry)
         return NULL;
     }
     CFStringRef keyStr = zizhan_kc_item_key(entry);
-    char kbuf[704];
+    char kbuf[705];
     kbuf[0] = '\0';
     if (keyStr) {
-        (void)CFStringGetCString(keyStr, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
+        zizhan_kc_copy_utf8_trunc(keyStr, kbuf, sizeof(kbuf));
         CFRelease(keyStr);
     }
     char prefBuf[744];

@@ -498,6 +498,117 @@ class OsTrialIdempotencyTests(unittest.TestCase):
             self.assertNotEqual(cp_mut2.returncode, 0)
             self.assertIn("mutually exclusive", cp_mut2.stderr)
 
+    def test_phase81_reinstall_rollback_atomic_and_guards(self) -> None:
+        """Phase 81: --reinstall rollback delta/full state, chunk_hashes truncation, base LBA4K guard, active writers, activate() check."""
+        import json
+        import os
+        import subprocess
+        spec = importlib.util.spec_from_file_location("os_trial_edit_p81", REPO / "tools/zizhan/mac/os-trial-edit.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. prepare_reinstall_state: rolling back v89 -> v88 MUST NOT skip changed OS chunks!
+        target_hashes = ["h0", "h1_old", "h2"]
+        active_hashes = ["h0", "h1_new", "h2"]
+        orig_state = {
+            "file": "/data/hackios/root-64g.img",
+            "base": 87919104 * 4096,
+            "manifest": True,
+            "done": {
+                "Data:0": "d0",
+                "OS:0": "h0",
+                f"OS:{mod.install.CHUNK}": "h1_old",
+                f"OS:{2 * mod.install.CHUNK}": "h2",
+            },
+        }
+        st_delta = mod.prepare_reinstall_state(
+            orig_state, target_hashes, active_trial="trial-v89", target_trial="trial-v88",
+            active_os_hashes=active_hashes, force_full=False,
+        )
+        self.assertFalse(st_delta["manifest"])
+        self.assertEqual(st_delta["done"]["Data:0"], "d0")
+        self.assertEqual(st_delta["done"]["OS:0"], "h0")
+        self.assertNotIn(f"OS:{mod.install.CHUNK}", st_delta["done"])
+        self.assertEqual(st_delta["done"][f"OS:{2 * mod.install.CHUNK}"], "h2")
+
+        # When active OS hashes unavailable -> conservatively clear all OS:* so rollback writes full OS
+        st_fallback = mod.prepare_reinstall_state(
+            orig_state, target_hashes, active_trial="trial-v89", target_trial="trial-v88",
+            active_os_hashes=None, force_full=False,
+        )
+        self.assertFalse(st_fallback["manifest"])
+        self.assertEqual(st_fallback["done"], {"Data:0": "d0"})
+
+        # force_full always clears all OS:* even on same trial
+        st_full = mod.prepare_reinstall_state(
+            orig_state, target_hashes, active_trial="trial-v88", target_trial="trial-v88",
+            active_os_hashes=target_hashes, force_full=True,
+        )
+        self.assertFalse(st_full["manifest"])
+        self.assertEqual(st_full["done"], {"Data:0": "d0"})
+
+        # 2. chunk_hashes rejects truncated image instead of silently hashing b""
+        with tempfile.TemporaryDirectory(prefix="zizhan-p81-trunc-") as td:
+            p = Path(td) / "short.cdr"
+            p.write_bytes(b"X" * 4096)
+            with self.assertRaises(ValueError):
+                mod.chunk_hashes(p, 8192)
+
+            # 3. validate_target_root_file rejects protected rollback LBA4K base even with renamed file
+            with self.assertRaises(ValueError):
+                mod.validate_target_root_file(
+                    {"file": "/data/hackios/renamed.img", "base": mod.PROTECTED_ROLLBACK_LBA4K * 4096}
+                )
+
+            # 4. ACTIVE_DEVICE_WRITERS catches modern wave runners & orchestrator
+            for cmd in (
+                "python3 tools/zizhan/mac/post-replug-orchestrator.py --run",
+                "python3 tools/zizhan/mac/run-wave-tier2-apps15.py",
+                "python3 tools/zizhan/mac/run-soak60.py",
+                "python3 tools/zizhan/mac/usb-attach.py --enter",
+            ):
+                with self.assertRaises(ValueError):
+                    mod.check_guard_state(cmd, battery_tenths="260")
+
+            # 5. activate() preserves executable mode atomically & refuses missing export lines
+            trials_dir = Path(td) / "trials"
+            (trials_dir / "t-act").mkdir(parents=True)
+            (trials_dir / "t-act" / "libpong-ui.dylib").write_bytes(b"UI")
+            (trials_dir / "t-act" / "wifi-service18").write_bytes(b"WIFI")
+            run_sh = Path(td) / "run-daily-10.sh"
+            run_sh.write_text(
+                "#!/bin/bash\n"
+                "export NIGHT_OS_TRIAL=old-trial\n"
+                "export APP01_EXPECTED_UI_SHA256=aaa\n"
+                "export APP01_EXPECTED_HELPER_SHA256=bbb\n",
+                encoding="utf-8",
+            )
+            run_sh.chmod(0o755)
+            orig_trials, orig_tmpl = mod.TRIALS, mod.RUN_TEMPLATE
+            try:
+                mod.TRIALS, mod.RUN_TEMPLATE = trials_dir, run_sh
+                mod.activate("t-act")
+                self.assertEqual(run_sh.stat().st_mode & 0o777, 0o755)
+                self.assertIn("export NIGHT_OS_TRIAL=t-act\n", run_sh.read_text(encoding="utf-8"))
+                run_sh.write_text("#!/bin/bash\nexport NIGHT_OS_TRIAL=old\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    mod.activate("t-act")
+            finally:
+                mod.TRIALS, mod.RUN_TEMPLATE = orig_trials, orig_tmpl
+
+            # 6. --reinstall --dry-run rejects missing trial cleanly
+            for rel in mod.SEALED_ANCHOR_RELS:
+                (Path(td) / rel).mkdir(parents=True, exist_ok=True)
+            env3 = dict(os.environ, ZIZHAN_SRC=str(td))
+            cp_miss = subprocess.run(
+                [sys.executable, str(REPO / "tools/zizhan/mac/os-trial-edit.py"), "--reinstall", "nonexistent-trial", "--dry-run"],
+                env=env3, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cp_miss.returncode, 0)
+            rep_miss = json.loads(cp_miss.stdout)
+            self.assertTrue(any("reinstall_trial_missing" in e for e in rep_miss["errors"]), rep_miss)
+
 
 if __name__ == "__main__":
     unittest.main()

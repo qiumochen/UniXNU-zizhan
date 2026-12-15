@@ -128,7 +128,10 @@ def validate_layout(layout, file_bytes, only=()):
 
 def verify_source_window(w):
     """Read-only pre-write check that the local window image matches declared size and sha256."""
-    img = Path(w['image'])
+    img_raw = w.get('image')
+    if not isinstance(img_raw, str) or not img_raw:
+        raise SystemExit(f"{w['name']}: missing or invalid source image path {img_raw!r}")
+    img = Path(img_raw)
     size = w['size']
     if not img.is_file():
         raise SystemExit(f"{w['name']}: missing source image {img}")
@@ -203,11 +206,15 @@ def main():
 
     _validate_android_path(a.file, '--file')
     _validate_android_path(a.spacer, '--spacer')
+    if a.spacer_gib <= 0:
+        raise SystemExit(f'--spacer-gib must be positive, got {a.spacer_gib}')
 
     try:
         layout = json.loads(a.layout.read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError) as exc:
         raise SystemExit(f'failed to load layout {a.layout}: {exc}')
+    if not isinstance(layout, dict):
+        raise SystemExit('invalid layout: top-level JSON must be an object')
     image_bytes = layout.get('image_bytes')
     if not isinstance(image_bytes, int) or isinstance(image_bytes, bool) or image_bytes <= 0:
         raise SystemExit(f'invalid layout image_bytes: {image_bytes!r}')
@@ -285,8 +292,12 @@ def main():
                 chunk_sha = hashlib.sha256(data).hexdigest()
                 if state['done'].get(key) == chunk_sha:
                     continue
+                if state.get('manifest'):
+                    state['manifest'] = False
+                    _atomic_write_json(a.state, state)
                 write_region(base + w['offset'] + off, data, key)
                 state['done'][key] = chunk_sha
+                state['manifest'] = False
                 _atomic_write_json(a.state, state)
                 done = off + len(data)
                 print(f"{w['name']}: {done >> 20}/{size >> 20} MiB  ({time.time() - t0:.0f}s)", flush=True)

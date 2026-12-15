@@ -690,6 +690,118 @@ static void test_du565_du566_workset_add_and_mps_kernel_guard(void)
         msg_rel(badDev2, sRel);
     }
 }
+static uint8_t g_p81_super_limits[ZIZHAN_MTL_LIMITS_COPY_BYTES];
+static unsigned g_p81_super_lim_calls;
+static unsigned g_p81_super_arch_calls;
+static Class g_p81_super_base_cls;
+
+static const void *p81_base_limits_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    g_p81_super_lim_calls++;
+    return g_p81_super_limits;
+}
+
+static const void *p81_sub_limits_super_imp(id self, SEL _cmd)
+{
+    struct objc_super sup = { self, g_p81_super_base_cls };
+    return ((const void *(*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+}
+
+static id p81_base_arch_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    g_p81_super_arch_calls++;
+    return nil;
+}
+
+static id p81_sub_arch_super_imp(id self, SEL _cmd)
+{
+    struct objc_super sup = { self, g_p81_super_base_cls };
+    return ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+}
+
+static uint64_t p81_base_u64_zero_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return 0ull;
+}
+
+static uint64_t p81_sub_u64_super_imp(id self, SEL _cmd)
+{
+    struct objc_super sup = { self, g_p81_super_base_cls };
+    return ((uint64_t (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+}
+
+static void test_phase81_super_call_no_recursion(void)
+{
+    /* Phase 81 regression: hooking both base and overriding subclass whose IMP calls [super ...]
+     * must dispatch via per-slot trampolines without infinite stack-overflow recursion! */
+    memset(g_p81_super_limits, 0, sizeof(g_p81_super_limits));
+    zizhan_mtl_lim_write_u32(g_p81_super_limits, 0x08u, 0xcafebabeu);
+    g_p81_super_lim_calls = 0u;
+    g_p81_super_arch_calls = 0u;
+
+    Class nsObj = objc_getClass("NSObject");
+    assert(nsObj != Nil);
+    SEL sLim = sel_registerName("limits");
+    SEL sArch = sel_registerName("architecture");
+    SEL sWs = sel_registerName("recommendedMaxWorkingSetSize");
+    SEL sMb = sel_registerName("maxBufferLength");
+    SEL sTg = sel_registerName("maxThreadgroupMemoryLength");
+
+    Class baseCls = objc_allocateClassPair(nsObj, "P81SuperBaseMTLDevice", 0);
+    assert(baseCls != Nil);
+    assert(class_addMethod(baseCls, sLim, (IMP)p81_base_limits_imp, "r^v16@0:8"));
+    assert(class_addMethod(baseCls, sArch, (IMP)p81_base_arch_imp, "@16@0:8"));
+    assert(class_addMethod(baseCls, sWs, (IMP)p81_base_u64_zero_imp, "Q16@0:8"));
+    assert(class_addMethod(baseCls, sMb, (IMP)p81_base_u64_zero_imp, "Q16@0:8"));
+    assert(class_addMethod(baseCls, sTg, (IMP)p81_base_u64_zero_imp, "Q16@0:8"));
+    objc_registerClassPair(baseCls);
+    g_p81_super_base_cls = baseCls;
+
+    Class subCls = objc_allocateClassPair(baseCls, "P81SuperSubMTLDevice", 0);
+    assert(subCls != Nil);
+    assert(class_addMethod(subCls, sLim, (IMP)p81_sub_limits_super_imp, "r^v16@0:8"));
+    assert(class_addMethod(subCls, sArch, (IMP)p81_sub_arch_super_imp, "@16@0:8"));
+    assert(class_addMethod(subCls, sWs, (IMP)p81_sub_u64_super_imp, "Q16@0:8"));
+    assert(class_addMethod(subCls, sMb, (IMP)p81_sub_u64_super_imp, "Q16@0:8"));
+    assert(class_addMethod(subCls, sTg, (IMP)p81_sub_u64_super_imp, "Q16@0:8"));
+    objc_registerClassPair(subCls);
+
+    assert(zizhan_photos_hook_mtl_limits_class(baseCls, false));
+    assert(zizhan_photos_hook_mtl_limits_class(subCls, false));
+    assert(zizhan_mtl_hook_architecture_class(baseCls, false));
+    assert(zizhan_mtl_hook_architecture_class(subCls, false));
+    assert(zizhan_mtl_hook_workset_class(baseCls, false));
+    assert(zizhan_mtl_hook_workset_class(subCls, false));
+    assert(zizhan_mtl_hook_max_buffer_and_uma_class(baseCls, false));
+    assert(zizhan_mtl_hook_max_buffer_and_uma_class(subCls, false));
+
+    id (*msg_new)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    void (*msg_rel)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+    id subObj = msg_new((id)subCls, sel_registerName("new"));
+    assert(subObj != nil);
+
+    const void *lim = ((const void *(*)(id, SEL))objc_msgSend)(subObj, sLim);
+    assert(lim != NULL);
+    assert(g_p81_super_lim_calls == 1u);
+    assert(zizhan_mtl_lim_read_u32(lim, 0x08u) == 0xcafebabeu);
+    assert(zizhan_mtl_lim_read_u32(lim, ZIZHAN_MTL_LIM_OFF_TEX_W2D) == 16384u);
+
+    id arch = ((id (*)(id, SEL))objc_msgSend)(subObj, sArch);
+    assert(g_p81_super_arch_calls == 1u);
+    (void)arch;
+
+    assert(((uint64_t (*)(id, SEL))objc_msgSend)(subObj, sWs) == (256ull << 20));
+    assert(((uint64_t (*)(id, SEL))objc_msgSend)(subObj, sMb) == (256ull << 20));
+    assert(((uint64_t (*)(id, SEL))objc_msgSend)(subObj, sTg) == 32768ull);
+
+    msg_rel(subObj, sel_registerName("release"));
+}
 #endif
 
 int main(void)
@@ -703,6 +815,7 @@ int main(void)
     test_du433_mtl_workset_fallback_guard();
     test_du480_mtl_max_buffer_and_uma_guard();
     test_du565_du566_workset_add_and_mps_kernel_guard();
+    test_phase81_super_call_no_recursion();
 #endif
     test_readonly_page_partial_and_pool_fuzz();
     /* DU-217 / DU-571: Non-zero Metal working-set / max-buffer / threadgroup capacity floors */

@@ -553,6 +553,70 @@ static void test_du572_certificate_identity_and_malformed_query_guard(void)
     CFRelease(store);
 }
 
+static void test_phase81_long_utf8_attr_and_max_persistent_ref(void)
+{
+    /* Long >= 128-byte svce/acct/agrp values (including multi-byte UTF-8 CJK) must truncate
+     * safely on a UTF-8 boundary instead of collapsing to empty strings and colliding. */
+    char svc_a[180];
+    char svc_b[180];
+    memset(svc_a, 'a', 170);
+    svc_a[170] = '\0';
+    memcpy(svc_a, "com.oauth.token.alpha.", 22);
+    memset(svc_b, 'b', 170);
+    svc_b[170] = '\0';
+    memcpy(svc_b, "com.oauth.token.beta..", 22);
+
+    CFStringRef sA = CFStringCreateWithCString(NULL, svc_a, kCFStringEncodingUTF8);
+    CFStringRef sB = CFStringCreateWithCString(NULL, svc_b, kCFStringEncodingUTF8);
+    /* 60 CJK chars = 180 UTF-8 bytes (> 128 B buffer) */
+    CFMutableStringRef sCjk = CFStringCreateMutable(NULL, 0);
+    for (int i = 0; i < 60; ++i) {
+        CFStringAppend(sCjk, CFSTR("密"));
+    }
+
+    CFMutableDictionaryRef dA = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(dA, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(dA, CFSTR("svce"), sA);
+    CFDictionarySetValue(dA, CFSTR("acct"), sCjk);
+
+    CFMutableDictionaryRef dB = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(dB, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(dB, CFSTR("svce"), sB);
+    CFDictionarySetValue(dB, CFSTR("acct"), sCjk);
+
+    CFStringRef kA = zizhan_kc_item_key(dA);
+    CFStringRef kB = zizhan_kc_item_key(dB);
+    assert(kA != NULL && kB != NULL);
+    assert(CFStringCompare(kA, CFSTR("genp|||"), 0) != kCFCompareEqualTo);
+    assert(CFStringCompare(kA, kB, 0) != kCFCompareEqualTo);
+
+    /* Exact 704-byte v_PersistentRef payload must round-trip through make_persistent_ref losslessly */
+    char max_payload[ZIZHAN_KC_PREF_PREFIX_LEN + 704u];
+    memcpy(max_payload, ZIZHAN_KC_PREF_PREFIX, ZIZHAN_KC_PREF_PREFIX_LEN);
+    memset(max_payload + ZIZHAN_KC_PREF_PREFIX_LEN, 'x', 704u);
+    CFDataRef maxPrefIn = CFDataCreate(NULL, (const UInt8 *)max_payload, (CFIndex)sizeof(max_payload));
+    CFMutableDictionaryRef dMax = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(dMax, CFSTR("v_PersistentRef"), maxPrefIn);
+    CFDataRef maxPrefOut = zizhan_kc_make_persistent_ref(dMax);
+    assert(maxPrefOut != NULL);
+    assert(CFDataGetLength(maxPrefOut) == (CFIndex)sizeof(max_payload));
+    assert(memcmp(CFDataGetBytePtr(maxPrefOut), max_payload, sizeof(max_payload)) == 0);
+
+    CFRelease(maxPrefOut);
+    CFRelease(dMax);
+    CFRelease(maxPrefIn);
+    CFRelease(kB);
+    CFRelease(kA);
+    CFRelease(dB);
+    CFRelease(dA);
+    CFRelease(sCjk);
+    CFRelease(sB);
+    CFRelease(sA);
+}
+
 int main(void)
 {
     test_item_key();
@@ -563,6 +627,7 @@ int main(void)
     test_du497_access_group_and_partial_update();
     test_du561_internet_password_key_class_and_combined_pref();
     test_du572_certificate_identity_and_malformed_query_guard();
+    test_phase81_long_utf8_attr_and_max_persistent_ref();
     printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef+combined, atag/klbl/kcls, inet srvr/port, wildcard sync/dp, agrp/partial-update)\n");
     return 0;
 }

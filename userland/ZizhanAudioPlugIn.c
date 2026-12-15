@@ -75,8 +75,11 @@ static void disconnectService(void) {
 static int mapType(uint32_t type, void **out, mach_vm_size_t minimum) {
     mach_vm_address_t address=0; mach_vm_size_t size=0;
     if(IOConnectMapMemory64(gConnect,type,mach_task_self(),&address,&size,kIOMapAnywhere)!=kIOReturnSuccess)return -1;
+    if(size<minimum) {
+        IOConnectUnmapMemory64(gConnect, type, mach_task_self(), address);
+        return -1;
+    }
     gMapped[type]=address;
-    if(size<minimum)return -1;
     *out=(void *)(uintptr_t)address; return 0;
 }
 static int connectService(void) {
@@ -158,7 +161,13 @@ static UInt32 latencyFrames(void) {return gControl ? gControl->lead_frames : 2 *
 // ---- IUnknown --------------------------------------------------------------------------------------------------------------------
 static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out);
 static ULONG AddRef(void *self) {(void)self; return atomic_fetch_add(&gRefs, 1) + 1;}
-static ULONG Release(void *self) {(void)self; UInt32 r = atomic_load(&gRefs); if (r) r = atomic_fetch_sub(&gRefs, 1) - 1; return r;}
+static ULONG Release(void *self) {
+    (void)self;
+    unsigned r = atomic_load(&gRefs);
+    while (r && !atomic_compare_exchange_weak(&gRefs, &r, r - 1u)) {
+    }
+    return r ? r - 1u : 0u;
+}
 
 // The nonwaiting registry lookup makes an already-ready output visible during
 // HAL's initial enumeration. Retry in a worker only when hardware is absent.
@@ -244,6 +253,9 @@ static Float32 fromDb(Float32 db) {
 static OSStatus setPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
                                 const void *q, UInt32 size, const void *data) {
     (void)d; (void)pid; (void)qs; (void)q;
+    if (!data) {
+        return kAudioHardwareIllegalOperationError;
+    }
     if (o == kVolume && size >= sizeof(Float32)) {
         Float32 v = *(const Float32 *)data;
         if(!isfinite(v))return kAudioHardwareIllegalOperationError;
@@ -645,8 +657,11 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         }
         atomic_fetch_add(&gWriteMixCalls, 1u);
         const Float32 *src = main;
+        const Float64 raw_sample_time = info->mOutputTime.mSampleTime;
+        const uint64_t req_sample_time =
+            (isfinite(raw_sample_time) && raw_sample_time > 0.0) ? (uint64_t)raw_sample_time : 0ull;
         uint64_t t = zizhan_audio_hal_reconcile_write_cursor(
-            gControl, &gHalSync, (uint64_t)info->mOutputTime.mSampleTime, frames,
+            gControl, &gHalSync, req_sample_time, frames,
             mach_absolute_time(), gHostTicksPerFrame);
         const Float32 gain = gVolume;
         const Boolean active = atomic_load(&gOutActive);

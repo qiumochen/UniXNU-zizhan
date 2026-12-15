@@ -37,6 +37,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 os.environ["PATH"] = "/opt/homebrew/bin:" + os.environ.get("PATH", "")   # adb, fastboot, uhubctl
@@ -71,11 +72,39 @@ def sha_file(path):
     return h.hexdigest()
 
 
+def _atomic_write_text(path, text, *, preserve_mode=False):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    mode = None
+    if preserve_mode and p.exists():
+        mode = p.stat().st_mode & 0o7777
+    fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def chunk_hashes(path, size):
     out = []
     with open(path, "rb") as f:
         for off in range(0, size, install.CHUNK):
-            out.append(hashlib.sha256(f.read(min(install.CHUNK, size - off))).hexdigest())
+            expected_len = min(install.CHUNK, size - off)
+            data = f.read(expected_len)
+            if len(data) != expected_len:
+                raise ValueError(
+                    f"truncated image {path} at offset {off}: got {len(data)} bytes != expected {expected_len}"
+                )
+            out.append(hashlib.sha256(data).hexdigest())
     return out
 
 
@@ -445,6 +474,10 @@ ACTIVE_DEVICE_WRITERS = (
     "fastboot-boot.sh ",
     "install_pinned.py --",
     "app01-cycle-v2.py",
+    "post-replug-orchestrator.py",
+    "run-wave-",
+    "run-soak60.py",
+    "usb-attach.py",
 )
 
 
@@ -561,11 +594,44 @@ def validate_target_root_file(state_obj, layout_obj=None):
     norm = os.path.normpath(target)
     if norm in PROTECTED_ROLLBACK_ROOTS or norm.endswith("/root.img"):
         raise ValueError(f"refused writing protected rollback root image: {target}")
+    base_bytes = state_obj.get("base")
+    if isinstance(base_bytes, int) and not isinstance(base_bytes, bool):
+        if base_bytes == PROTECTED_ROLLBACK_LBA4K * 4096:
+            raise ValueError(f"refused writing protected rollback root base={base_bytes} (LBA4K={PROTECTED_ROLLBACK_LBA4K})")
     if isinstance(layout_obj, dict):
         lba = layout_obj.get("pong_shngroot_4k") or layout_obj.get("root_lba_4k")
         if lba is not None and int(lba) == PROTECTED_ROLLBACK_LBA4K:
             raise ValueError(f"refused writing protected rollback root LBA4K={lba}")
     return norm
+
+
+def prepare_reinstall_state(
+    target_state,
+    target_os_hashes,
+    *,
+    active_trial,
+    target_trial,
+    active_os_hashes=None,
+    force_full=False,
+):
+    """Prepare resume-install.json for --reinstall so rolling back to an older trial never skips modified OS chunks."""
+    if not isinstance(target_state, dict) or not isinstance(target_state.get("done"), dict):
+        raise ValueError("resume-install.json missing 'done' mapping")
+    next_state = dict(target_state)
+    base_done = {k: v for k, v in target_state["done"].items() if not k.startswith("OS:")}
+    if force_full:
+        next_done = base_done
+    elif active_trial and active_trial != target_trial:
+        next_done = dict(base_done)
+        if active_os_hashes is not None and len(active_os_hashes) == len(target_os_hashes):
+            for i, (cur_h, want_h) in enumerate(zip(active_os_hashes, target_os_hashes)):
+                if cur_h == want_h:
+                    next_done[f"OS:{i * install.CHUNK}"] = want_h
+    else:
+        next_done = dict(target_state["done"])
+    next_state["done"] = next_done
+    next_state["manifest"] = False
+    return next_state
 
 
 def install_and_verify(trial, plan, ui_sha, helper_sha):
@@ -578,7 +644,7 @@ def install_and_verify(trial, plan, ui_sha, helper_sha):
          "--state", str(trial / "resume-install.json"), *file_args, "--resume", "--only", "OS"], cwd=ROOT)
     state = json.loads((trial / "resume-install.json").read_text())
     state["manifest"] = True
-    (trial / "resume-install.json").write_text(json.dumps(state, indent=1))
+    _atomic_write_text(trial / "resume-install.json", json.dumps(state, indent=1))
     out = TRIALS / f"{trial.name}.preflight.json"
     if out.exists():
         out.unlink()
@@ -587,7 +653,7 @@ def install_and_verify(trial, plan, ui_sha, helper_sha):
          "--backup", str(ROOT.parent / "backup/2026-10-28-V14.0.15.0"), "--expected-ui", ui_sha, "--expected-helper", helper_sha,
          "--out", str(out)], env=env, cwd=ROOT)
     plan.update(installed=True)
-    (trial / "prepared-only.json").write_text(json.dumps(plan, indent=2) + "\n")
+    _atomic_write_text(trial / "prepared-only.json", json.dumps(plan, indent=2) + "\n")
     log(f"PASS: {trial.name} installed and read back")
 
 
@@ -595,10 +661,14 @@ def activate(name):
     text, env = template_env()
     ui = sha_file(TRIALS / name / "libpong-ui.dylib")
     helper = sha_file(TRIALS / name / "wifi-service18")
-    text = re.sub(r"^export NIGHT_OS_TRIAL=\S+", f"export NIGHT_OS_TRIAL={name}", text, flags=re.M)
-    text = re.sub(r"^export APP01_EXPECTED_UI_SHA256=\S+", f"export APP01_EXPECTED_UI_SHA256={ui}", text, flags=re.M)
-    text = re.sub(r"^export APP01_EXPECTED_HELPER_SHA256=\S+", f"export APP01_EXPECTED_HELPER_SHA256={helper}", text, flags=re.M)
-    RUN_TEMPLATE.write_text(text)
+    text, n_trial = re.subn(r"^export NIGHT_OS_TRIAL=\S+", f"export NIGHT_OS_TRIAL={name}", text, flags=re.M)
+    text, n_ui = re.subn(r"^export APP01_EXPECTED_UI_SHA256=\S+", f"export APP01_EXPECTED_UI_SHA256={ui}", text, flags=re.M)
+    text, n_helper = re.subn(r"^export APP01_EXPECTED_HELPER_SHA256=\S+", f"export APP01_EXPECTED_HELPER_SHA256={helper}", text, flags=re.M)
+    if n_trial != 1 or n_ui != 1 or n_helper != 1:
+        raise ValueError(
+            f"run-daily-10.sh missing expected export lines (trial={n_trial}, ui={n_ui}, helper={n_helper})"
+        )
+    _atomic_write_text(RUN_TEMPLATE, text, preserve_mode=True)
     log(f"run-daily-10.sh: NIGHT_OS_TRIAL={name} (was {env.get('NIGHT_OS_TRIAL')}), UI {ui[:12]}, helper {helper[:12]}")
 
 
@@ -784,6 +854,19 @@ def main():
         target_trial_dir = TRIALS / (a.reinstall or a.new)
         if not a.reinstall and target_trial_dir.exists():
             errors.append(f"trial_already_exists:{target_trial_dir}")
+        elif a.reinstall:
+            if not target_trial_dir.is_dir():
+                errors.append(f"reinstall_trial_missing:{target_trial_dir}")
+            else:
+                lay_p = target_trial_dir / "ufs-layout.json"
+                st_p = target_trial_dir / "resume-install.json"
+                if not lay_p.is_file() or not st_p.is_file():
+                    errors.append(f"reinstall_trial_incomplete:{target_trial_dir}")
+                else:
+                    try:
+                        validate_target_root_file(json.loads(st_p.read_text()), json.loads(lay_p.read_text()))
+                    except (ValueError, OSError, json.JSONDecodeError) as exc:
+                        errors.append(f"reinstall_target_invalid:{exc}")
         injections = []
         if a.ui:
             injections.append({"component": "libpong-ui18.dylib", "mode": "rebuild", "dest": "/pong/libpong-ui18.dylib"})
@@ -821,13 +904,39 @@ def main():
 
     _, env = template_env()
     guard()
+    anchors = check_sealed_anchors(ROOT)
+    if not anchors["ok"]:
+        sys.exit(f"sealed anchor check failed; missing: {anchors['missing']}")
     if a.reinstall:
         trial = TRIALS / a.reinstall
+        if not trial.is_dir():
+            sys.exit(f"reinstall trial does not exist: {trial}")
         layout = json.loads((trial / "ufs-layout.json").read_text())
         state = json.loads((trial / "resume-install.json").read_text())
-        if a.full:
-            state["done"] = {k: v for k, v in state["done"].items() if not k.startswith("OS:")}
-        (trial / "resume-install.json").write_text(json.dumps(state, indent=1))
+        window = next(w for w in layout["windows"] if w["name"] == "OS")
+        target_hashes = chunk_hashes(Path(window["image"]), window["size"])
+        active_trial_name = env.get("NIGHT_OS_TRIAL")
+        active_hashes = None
+        if not a.full and active_trial_name and active_trial_name != a.reinstall:
+            active_lay_p = TRIALS / active_trial_name / "ufs-layout.json"
+            if active_lay_p.is_file():
+                try:
+                    active_lay = json.loads(active_lay_p.read_text())
+                    active_win = next(w for w in active_lay["windows"] if w["name"] == "OS")
+                    active_img = Path(active_win["image"])
+                    if active_img.is_file() and active_win["size"] == window["size"]:
+                        active_hashes = chunk_hashes(active_img, active_win["size"])
+                except (OSError, ValueError, StopIteration, KeyError, json.JSONDecodeError):
+                    active_hashes = None
+        state = prepare_reinstall_state(
+            state,
+            target_hashes,
+            active_trial=active_trial_name,
+            target_trial=a.reinstall,
+            active_os_hashes=active_hashes,
+            force_full=a.full,
+        )
+        _atomic_write_text(trial / "resume-install.json", json.dumps(state, indent=1))
         plan = json.loads((trial / "prepared-only.json").read_text())
         install_and_verify(trial, plan, sha_file(trial / "libpong-ui.dylib"), sha_file(trial / "wifi-service18"))
         if a.activate:
@@ -835,9 +944,6 @@ def main():
         if a.reboot_android_after:
             reboot_android_for_clean_usb_cooldown(wait_fresh=a.wait_fresh_android)
         return
-    anchors = check_sealed_anchors(ROOT)
-    if not anchors["ok"]:
-        sys.exit(f"sealed anchor check failed; missing: {anchors['missing']}")
     src = TRIALS / (a.source or env["NIGHT_OS_TRIAL"])
     trial = TRIALS / a.new
     if trial.exists():
@@ -902,12 +1008,12 @@ def main():
         f"changed chunks {len(changed)} of {len(after)}"
     )
     window.update(image=str(image), sha256=new_sha)
-    (trial / "ufs-layout.json").write_text(json.dumps(layout, indent=2) + "\n")
+    _atomic_write_text(trial / "ufs-layout.json", json.dumps(layout, indent=2) + "\n")
     done = {k: v for k, v in state["done"].items() if not k.startswith("OS:")}
     if not a.full:
         done.update({f"OS:{i * install.CHUNK}": h for i, h in enumerate(after) if i * install.CHUNK not in changed})
     state.update(done=done, manifest=False)
-    (trial / "resume-install.json").write_text(json.dumps(state, indent=1))
+    _atomic_write_text(trial / "resume-install.json", json.dumps(state, indent=1))
     plan = {"from_trial": src.name, "snippet": str(a.snippet), "old_os_sha256": old_sha,
             "new_os_sha256": new_sha, "old_ui_sha256": old_ui_sha, "ui_sha256": new_ui_sha,
             "old_helper_sha256": old_helper_sha, "helper_sha256": new_helper_sha,
@@ -924,7 +1030,7 @@ def main():
             "sleepserver_source": str(a.sleepserver) if a.sleepserver else "",
             "changed_chunks": changed, "full_write": a.full,
             "installed": False, "Data_modified_offline": False}
-    (trial / "prepared-only.json").write_text(json.dumps(plan, indent=2) + "\n")
+    _atomic_write_text(trial / "prepared-only.json", json.dumps(plan, indent=2) + "\n")
     install_and_verify(trial, plan, plan["ui_sha256"], plan["helper_sha256"])
     if a.activate:
         activate(trial.name)

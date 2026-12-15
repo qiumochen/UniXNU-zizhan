@@ -209,6 +209,12 @@ int main(void) {
         assert(zavmux_parse_tkhd_rotation_deg(tm.qt_matrix, &parsed_mir) == 0 && !parsed_mir);
     }
 
-    printf("PASS stock-camera18 host tests (incl. DU-181 dual-track + DU-183 stop gates + DU-242 multi-lens + DU-173 burst photo gate + Phase 57 tkhd orientation)\n");
+    /* Phase 73: Background pre-warm must NOT autostart Camera AVCaptureSession / Metal SoftISP */
+    assert(zscam_should_autostart_for_app_state(0l) == 1);  /* UIApplicationStateActive */
+    assert(zscam_should_autostart_for_app_state(1l) == 1);  /* UIApplicationStateInactive (launching) */
+    assert(zscam_should_autostart_for_app_state(2l) == 0);  /* UIApplicationStateBackground */
+    assert(zscam_should_autostart_for_app_state(-1l) == 0); /* invalid negative state */
+
+    printf("PASS stock-camera18 host tests (incl. DU-181 dual-track + DU-183 stop gates + DU-242 multi-lens + DU-173 burst photo gate + Phase 57 tkhd + Phase 73 bg-prewarm guard)\n");
     return 0;
 }

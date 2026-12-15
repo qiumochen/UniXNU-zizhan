@@ -40,6 +40,13 @@ static inline int zscam_mode_toggle_allowed(int rec_active) {
     return rec_active ? 0 : 1;
 }
 
+/* Phase 73: Do not autostart AVCaptureSession / Metal SoftISP when SpringBoard
+ * pre-warms Camera.app in UIApplicationStateBackground (2). Active (0) and
+ * launching-to-foreground Inactive (1) autostart normally. */
+static inline int zscam_should_autostart_for_app_state(long app_state) {
+    return (app_state == 0l || app_state == 1l) ? 1 : 0;
+}
+
 static inline int zscam_rec_should_accept_frame(int rec_active, uint32_t frame_count,
                                                 uint64_t now_us, uint64_t last_frame_us) {
     if (!rec_active || frame_count >= ZSCAM_REC_MAX_FRAMES) {
@@ -735,7 +742,15 @@ static void zscam_setup_session(void) {
         ((void(*)(id, SEL, id))objc_msgSend)(
             host_layer, sel_registerName("addSublayer:"), g_zscam.preview_layer);
     }
-    g_zscam.running_desired = true;
+    long app_state = 0l;
+    Class app_cls = objc_lookUpClass("UIApplication");
+    if (app_cls) {
+        id shared_app = ((id(*)(Class, SEL))objc_msgSend)(app_cls, sel_registerName("sharedApplication"));
+        if (shared_app) {
+            app_state = ((long(*)(id, SEL))objc_msgSend)(shared_app, sel_registerName("applicationState"));
+        }
+    }
+    g_zscam.running_desired = (zscam_should_autostart_for_app_state(app_state) != 0);
     zscam_switch_lens(1);
 }
 
@@ -1341,6 +1356,10 @@ static void zscam_video_sample(id self, SEL _cmd, id output, void *sbuf, id conn
             const CGAffineTransform xform = CGAffineTransformMake(
                 tm.a, tm.b, tm.c, tm.d, tm.tx, tm.ty);
             ((void(*)(id, SEL, CGAffineTransform))objc_msgSend)(vin, sel_registerName("setTransform:"), xform);
+            fprintf(stderr, "ZIZHAN_STOCK_CAMERA: VIDEO tkhd rot=%d mirror=%d lid=%d win_ori=%ld lens=%d\n",
+                    rot_deg, tkhd_mirror, g_zscam.rec_lid_closed, g_zscam.rec_win_ori,
+                    g_zscam.rec_lens_tag ? g_zscam.rec_lens_tag : 1);
+            fflush(stderr);
         }
         ((void(*)(id, SEL, id))objc_msgSend)(writer, sel_registerName("addInput:"), vin);
 
@@ -1929,6 +1948,19 @@ static void zscam_on_open_photos(id self, SEL _cmd) {
     });
 }
 
+static void zscam_app_active(id self, SEL _cmd, id app);
+static void zscam_app_background(id self, SEL _cmd, id app);
+
+static void zscam_vc_on_did_become_active(id self, SEL _cmd, id note) {
+    (void)note;
+    zscam_app_active(self, _cmd, nil);
+}
+
+static void zscam_vc_on_did_enter_background(id self, SEL _cmd, id note) {
+    (void)note;
+    zscam_app_background(self, _cmd, nil);
+}
+
 static Class zscam_register_vc_class(void) {
     Class existing = objc_lookUpClass("ZizhanStockCameraViewController");
     if (existing) {
@@ -1958,6 +1990,10 @@ static Class zscam_register_vc_class(void) {
                     (IMP)zscam_video_sample, "v@:@^v@");
     class_addMethod(cls, sel_registerName("captureOutput:didOutputMetadataObjects:fromConnection:"),
                     (IMP)zscam_meta_done, "v@:@@@");
+    class_addMethod(cls, sel_registerName("zscamOnDidBecomeActive:"),
+                    (IMP)zscam_vc_on_did_become_active, "v@:@");
+    class_addMethod(cls, sel_registerName("zscamOnDidEnterBackground:"),
+                    (IMP)zscam_vc_on_did_enter_background, "v@:@");
     objc_registerClassPair(cls);
     return cls;
 }
@@ -1995,6 +2031,24 @@ static BOOL zscam_app_did_finish(id self, SEL _cmd, id app, id opts) {
         object_setIvar(self, win_ivar, g_zscam.window);
     }
     ((void(*)(id, SEL))objc_msgSend)(g_zscam.window, sel_registerName("makeKeyAndVisible"));
+    Class nc_cls = objc_lookUpClass("NSNotificationCenter");
+    if (nc_cls && g_zscam.vc) {
+        id nc = ((id(*)(Class, SEL))objc_msgSend)(nc_cls, sel_registerName("defaultCenter"));
+        if (nc) {
+            ((void(*)(id, SEL, id, SEL, id, id))objc_msgSend)(
+                nc, sel_registerName("addObserver:selector:name:object:"),
+                g_zscam.vc, sel_registerName("zscamOnDidEnterBackground:"),
+                zscam_nsstr("UIApplicationDidEnterBackgroundNotification"), nil);
+            ((void(*)(id, SEL, id, SEL, id, id))objc_msgSend)(
+                nc, sel_registerName("addObserver:selector:name:object:"),
+                g_zscam.vc, sel_registerName("zscamOnDidBecomeActive:"),
+                zscam_nsstr("UIApplicationDidBecomeActiveNotification"), nil);
+            ((void(*)(id, SEL, id, SEL, id, id))objc_msgSend)(
+                nc, sel_registerName("addObserver:selector:name:object:"),
+                g_zscam.vc, sel_registerName("zscamOnDidBecomeActive:"),
+                zscam_nsstr("UIApplicationWillEnterForegroundNotification"), nil);
+        }
+    }
     fprintf(stderr, "ZIZHAN_STOCK_CAMERA: mounted UIKit viewfinder %.0fx%.0f\n",
             (double)bounds.size.width, (double)bounds.size.height);
     fflush(stderr);

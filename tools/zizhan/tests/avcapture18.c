@@ -373,6 +373,15 @@ static void test_ci_qr_norm_and_layer_transform_math(void) {
 
     /* Unsized layer (0x0) safely declines transform */
     assert(zizhan_cam_map_norm_rect_to_layer(n_center, 960.0, 720.0, 0.0, 0.0, 0.0, 0.0, 0, mapped) == 0);
+
+    /* Phase 73: CoreImage CIDetectorTypeQRCode cadence & opt-out gate */
+    assert(zizhan_cam_should_run_ci_qr(0u, 0) == 0);
+    assert(zizhan_cam_should_run_ci_qr(1u, 0) == 1);
+    assert(zizhan_cam_should_run_ci_qr(21u, 0) == 0);
+    assert(zizhan_cam_should_run_ci_qr(60u, 0) == 0);
+    assert(zizhan_cam_should_run_ci_qr(61u, 0) == 1);
+    assert(zizhan_cam_should_run_ci_qr(1u, 1) == 0);
+    assert(zizhan_cam_should_run_ci_qr(61u, 1) == 0);
 }
 
 #ifdef ZIZHAN_AVCAP_OBJC_TEST

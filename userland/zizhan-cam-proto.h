@@ -1949,6 +1949,19 @@ static inline int zizhan_cam_map_norm_rect_to_layer(const double norm[4],
     return 1;
 }
 
+/* Phase 73: Gate CoreImage CIDetectorTypeQRCode fallback (which can allocate ~3 MiB
+ * intermediate Metal textures per call inside Camera's 128 MiB GPU window when active).
+ * Fast zero-Metal ISO-18004 C QR scan still runs every 4th frame; CoreImage fallback
+ * samples every 60th frame (~4 s) and can be disabled via zizhan_cam_ci_qr=0. */
+#define ZIZHAN_CAM_CI_QR_INTERVAL_FRAMES 60u
+
+static inline int zizhan_cam_should_run_ci_qr(uint32_t frames_delivered, int ci_qr_disabled) {
+    if (ci_qr_disabled || frames_delivered == 0u) {
+        return 0;
+    }
+    return ((frames_delivered % ZIZHAN_CAM_CI_QR_INTERVAL_FRAMES) == 1u) ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

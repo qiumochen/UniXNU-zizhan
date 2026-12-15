@@ -252,6 +252,125 @@ class TestRunWaveCamBurstPhotos(unittest.TestCase):
         self.assertFalse(v_core["ok"])
         self.assertFalse(v_core["checks"]["zero_redline_and_zero_crash_ok"])
 
+    def test_phase75_delete_popover_and_sidebar_open_guards(self) -> None:
+        mod = _load_mod()
+        # Real Phase 75 13-photos-delete-sheet.png OCR items: descriptive text sits above the red button
+        del_sheet_ocr = [
+            {"text": "51个项目", "cx": 374, "cy": 74},
+            {"text": "更多项目", "cx": 56, "cy": 842},
+            {"text": "已隐藏", "cx": 88, "cy": 929},
+            {"text": "这些视频将从图库中删除。", "cx": 863, "cy": 791},
+            {"text": "它们将在“最近", "cx": 985, "cy": 789},
+            {"text": "删除”中保留30天。", "cx": 909, "cy": 807},
+            {"text": "删除2个视频", "cx": 908, "cy": 858},
+            {"text": "已选择2个视频", "cx": 699, "cy": 914},
+        ]
+        hit = mod.find_confirm_action_target(del_sheet_ocr, action="delete", y_min=100)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["text"], "删除2个视频")
+        self.assertEqual((hit["cx"], hit["cy"]), (908, 858))
+        # parse_photos_item_count must return 51 and ignore bottom '已选择2个视频' / '删除2个视频'
+        self.assertEqual(mod.parse_photos_item_count(del_sheet_ocr), 51)
+        self.assertIsNone(mod.parse_photos_item_count([
+            {"text": "删除2个视频", "cx": 908, "cy": 858},
+            {"text": "已选择2个视频", "cx": 699, "cy": 914},
+        ]))
+        # Sidebar already open must be detected so runner does not collapse it
+        self.assertTrue(mod.is_photos_sidebar_visible(del_sheet_ocr))
+        self.assertFalse(mod.is_photos_sidebar_visible([
+            {"text": "图库", "cx": 97, "cy": 42},
+            {"text": "51个项目", "cx": 94, "cy": 73},
+        ]))
+
+        # Full mock with sidebar already open on 10b/11/14 (no sidebar toggle tap) & real popover text
+        taps: list[tuple[str, ...]] = []
+
+        def _zctl(host: str, *args: str, timeout: float = 30.0):
+            if args[0] == "tap":
+                taps.append(args)
+            if args[0] == "shot":
+                out_p = Path(args[args.index("-o") + 1])
+                if "01-cam-initial" in out_p.name:
+                    _make_png(out_p, 108, 96, (20, 20, 20))
+                elif "02-cam-after-photo1" in out_p.name:
+                    _make_png(out_p, 108, 96, (20, 20, 20), rect=(41, 87, 48, 94, (220, 180, 90)))
+                elif "12-photos-2-selected" in out_p.name:
+                    _make_png(out_p, 108, 96, (30, 30, 30), rect=(95, 86, 106, 94, (80, 150, 255)))
+                elif "13-photos-delete-sheet" in out_p.name:
+                    _make_png(out_p, 108, 96, (30, 30, 30), rect=(75, 75, 104, 88, (220, 50, 50)))
+                else:
+                    _make_png(out_p, 108, 96, (30, 30, 30))
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "health":
+                return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split:  ui_core=0 telemetry_bg=0\n", stderr="")
+            if args[0] == "log":
+                return SimpleNamespace(returncode=0, stdout=_healthy_cam_klog(), stderr="")
+            return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+        def _ocr(path: Path) -> list[dict]:
+            n = path.name
+            if n == "10-photos-via-thumb.png":
+                # No item count on initial Photos page, sidebar visible
+                return [
+                    {"text": "照片", "cx": 375, "cy": 42},
+                    {"text": "更多项目", "cx": 56, "cy": 842},
+                    {"text": "已隐藏", "cx": 88, "cy": 929},
+                ]
+            if n == "11-photos-select-mode.png":
+                return [
+                    {"text": "51个项目", "cx": 374, "cy": 74},
+                    {"text": "取消", "cx": 1026, "cy": 41},
+                    {"text": "0:04", "cx": 569, "cy": 554},
+                    {"text": "0:04", "cx": 667, "cy": 554},
+                ]
+            if n == "12-photos-2-selected.png":
+                return [
+                    {"text": "51个项目", "cx": 374, "cy": 74},
+                    {"text": "取消", "cx": 1026, "cy": 41},
+                    {"text": "已选择2个视频", "cx": 699, "cy": 914},
+                ]
+            if n == "13-photos-delete-sheet.png":
+                return del_sheet_ocr
+            if n == "14-photos-after-delete.png":
+                return [
+                    {"text": "49个项目", "cx": 374, "cy": 74},
+                    {"text": "更多项目", "cx": 56, "cy": 842},
+                    {"text": "已隐藏", "cx": 88, "cy": 929},
+                ]
+            if n == "15b-photos-sidebar-scrolled.png":
+                return [
+                    {"text": "更多项目", "cx": 56, "cy": 540},
+                    {"text": "最近删除", "cx": 94, "cy": 660},
+                ]
+            if n == "16-photos-recently-deleted.png":
+                return [{"text": "最近删除", "cx": 420, "cy": 42}, {"text": "选择", "cx": 989, "cy": 42}]
+            if n == "17-recently-deleted-select.png":
+                return [{"text": "全部恢复", "cx": 950, "cy": 910}]
+            if n == "18-recently-deleted-recover-confirm.png":
+                return [{"text": "恢复2个视频", "cx": 908, "cy": 858}]
+            if n == "20-photos-after-recover.png":
+                return [{"text": "51个项目", "cx": 374, "cy": 74}]
+            return []
+
+        with tempfile.TemporaryDirectory() as td:
+            _, rep = mod.run_cam_burst_photos_session(
+                host="127.0.0.1",
+                out_dir=Path(td),
+                zctl_fn=_zctl,
+                ocr_fn=_ocr,
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+            )
+        self.assertTrue(rep["cam_burst_verdict"]["ok"], rep["cam_burst_verdict"])
+        self.assertEqual(rep["photos"]["item_count_before"], 51)
+        self.assertEqual(rep["photos"]["item_count_after_delete"], 49)
+        self.assertEqual(rep["photos"]["item_count_after_recover"], 51)
+        # Confirm we tapped the real red button (908, 858), NOT descriptive text (863, 791)
+        self.assertTrue(any(t[1:3] == ("908", "858") for t in taps), taps)
+        self.assertFalse(any(t[1:3] == ("863", "791") for t in taps), taps)
+        # Confirm we did NOT tap sidebar toggle (38, 40) since sidebar was already open
+        self.assertFalse(any(t[1:3] == ("38", "40") for t in taps), taps)
+
 
 if __name__ == "__main__":
     unittest.main()

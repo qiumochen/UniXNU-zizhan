@@ -108,12 +108,20 @@ int main() {
   assert(zizhan_outer_native_use_direct_touch(0u, 2u, 10u) == 0);
 
   /* O-2 (cfg=2) before dispext0 presents first frame: never kills backboardd, disables stray sleep,
-   * falls back cleanly to legacy blit/clock/touch until native_frames > 0 */
+   * suppresses legacy 1:1-full/2:1 cover_desktop_worker blit unconditionally (Phase 71 race fix)
+   * so dispext0 swap #1 never races legacy letterbox writes; keeps clock/touch fallback until frame #1 */
   assert(zizhan_outer_native_is_o2_active(2u, 0u) == 0);
   assert(zizhan_outer_native_allow_stray_inner_sleep(2u) == 0);
   assert(zizhan_outer_native_skip_legacy_clock_on_wake(2u, 0u) == 0);
-  assert(zizhan_outer_native_suppress_legacy_blit(2u, 1u, 0u) == 0);
+  assert(zizhan_outer_native_suppress_legacy_blit(2u, 1u, 0u) == 1);
+  assert(zizhan_outer_native_suppress_legacy_blit(2u, 2u, 0u) == 1);
   assert(zizhan_outer_native_use_direct_touch(2u, 1u, 0u) == 0);
+  /* Default OFF (cfg=0) and O-1 (cfg=1) suppress_legacy_blit invariants remain 100% untouched */
+  assert(zizhan_outer_native_suppress_legacy_blit(0u, 1u, 0u) == 0);
+  assert(zizhan_outer_native_suppress_legacy_blit(0u, 2u, 0u) == 0);
+  assert(zizhan_outer_native_suppress_legacy_blit(1u, 1u, 10u) == 0);
+  assert(zizhan_outer_native_suppress_legacy_blit(1u, 2u, 0u) == 0);
+  assert(zizhan_outer_native_suppress_legacy_blit(1u, 2u, 1u) == 1);
 
   /* O-2 (cfg=2) once dispext0 presents frames (primary disp0 stays at timing_id=1!):
    * suppresses legacy 2:1/1:1 blit & old-clock flash, routes 1:1 touch directly, zero backboardd kill */
@@ -315,6 +323,81 @@ int main() {
     zizhan_outer_native_unpack_viewport(p_clamp, &vx, &vy, &vw, &vh);
     assert(vx == 0xffffu && vy == 0xffffu && vw == 0xffffu && vh == 0xffffu);
     zizhan_outer_native_unpack_viewport(p_clone, nullptr, nullptr, nullptr, nullptr);
+  }
+
+  /* 13. Phase 71: O-2 multi-fold 1:1-full residue suppression & black-clear race guard */
+  {
+    assert(zizhan_outer_native_o2_should_clear_black(0u, 0u) == 0);
+    assert(zizhan_outer_native_o2_should_clear_black(1u, 0u) == 0);
+    assert(zizhan_outer_native_o2_should_clear_black(2u, 0u) == 1);
+    assert(zizhan_outer_native_o2_should_clear_black(2u, 1u) == 0);
+    assert(zizhan_outer_native_o2_should_clear_black(2u, 99u) == 0);
+    assert(zizhan_outer_native_o2_should_clear_black(3u, 0u) == 1);
+    assert(zizhan_outer_native_o2_should_clear_black(3u, 1u) == 0);
+
+    /* Simulate 6 fold/unfold cycles where native_frames resets to 0 on every unfold and
+     * cover_desktop_worker races against dispext0 swap #1 (either worker-first or swap-first). */
+    const uint32_t pw = 8u, ph = 12u, pstride = 32u;
+    std::vector<uint8_t> fb(ph * pstride, 0x33u);
+    std::vector<uint8_t> src(4u * 32u, 0u);
+    for (uint32_t y = 0u; y < 4u; ++y) {
+      uint32_t *r = reinterpret_cast<uint32_t *>(src.data() + y * 32u);
+      for (uint32_t x = 0u; x < 8u; ++x) {
+        r[x] = 0xff22aaeeu;
+      }
+    }
+    const int32_t srect[4] = {0, 0, 8, 4};
+    const int32_t drect[4] = {0, 4, 8, 4};
+    for (int cyc = 0; cyc < 6; ++cyc) {
+      /* Unfold resets native_frames=0 and native_vp_cleared=0 */
+      uint32_t native_frames = 0u;
+      uint32_t vp_cleared = 0u;
+      /* Fold close: O-2 MUST suppress legacy 1:1-full blit immediately even at native_frames==0 */
+      assert(zizhan_outer_native_suppress_legacy_blit(2u, ZIZHAN_MFB_TIMING_INNER, native_frames) == 1);
+      auto clear_black = [&]() {
+        if (zizhan_outer_native_o2_should_clear_black(2u, native_frames) != 0) {
+          for (uint32_t y = 0u; y < ph; ++y) {
+            uint32_t *r = reinterpret_cast<uint32_t *>(fb.data() + y * pstride);
+            for (uint32_t x = 0u; x < pw; ++x) {
+              r[x] = 0xff000000u;
+            }
+          }
+        }
+      };
+      auto present_swap = [&]() {
+        uint32_t vx = 0u, vy = 0u, vw = 0u, vh = 0u;
+        const int need_clear = (vp_cleared == 0u) ? 1 : 0;
+        const uint32_t prows = zizhan_outer_native_blit_swap_bgra(
+            src.data(), 32u, 8u, 4u, srect,
+            fb.data(), pstride, pw, ph, drect,
+            256u, need_clear, &vx, &vy, &vw, &vh);
+        assert(prows == 4u && vx == 0u && vy == 4u && vw == 8u && vh == 4u);
+        vp_cleared = 1u;
+        ++native_frames;
+      };
+      if ((cyc & 1) == 0) {
+        /* Order A: cover_desktop_worker enters first, clears black, then dispext0 presents swap #1/#2 */
+        clear_black();
+        present_swap();
+        present_swap();
+      } else {
+        /* Order B: dispext0 presents swap #1 first, then cover_desktop_worker enters (must NOT wipe frame #1!) */
+        present_swap();
+        clear_black();
+        present_swap();
+      }
+      /* Verify active viewport is intact and top/bottom letterbox margins are 100% pure black */
+      for (uint32_t y = 0u; y < ph; ++y) {
+        const uint32_t *r = reinterpret_cast<const uint32_t *>(fb.data() + y * pstride);
+        for (uint32_t x = 0u; x < pw; ++x) {
+          if (y >= 4u && y < 8u) {
+            assert(r[x] == 0xff22aaeeu);
+          } else {
+            assert(r[x] == 0xff000000u);
+          }
+        }
+      }
+    }
   }
 
   std::puts("PASS outer-native-o1");

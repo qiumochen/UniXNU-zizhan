@@ -1,16 +1,49 @@
 # 待人工验证清单
 
-## 2026-12-15 凌晨最新进展与白天极简签收清单（仅余 2 步 · 约 5 分钟人工参与）
+## 2026-12-15 Phase 71 最新进展与白天 5 分钟极简签收剧本（仅余 2 步 · `v59` 在场签收套装已离线就绪）
 
-> 当前基线：`origin/main` 已晋升 `1b07846`（PR #8–#29 CI 全绿，`v58` 双核 GPU `12d53f7c` / CI `aa202bb3`），Phase 70（PR #30 候选）完成 `v58` O-2 多折/触控/深睡耐久与默认开零回归实机验收（未终判实验开关保持默认关：`zizhan_outer_native=0`、`zizhan_cam_ife0=0`；手机已干净重启于 cool idle Android 待命）。
+> 当前基线：`v59` 双核（GPU `783e41b16886` / CI `a216c63c6149`，0 新增警告），未终判实验开关继续默认关闭（`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）；机内 OS 窗口维持实机验真五件套 `fix-phase66-audit-v88-64g`（`OS d8e0f8ff36e5`、`libpong-ui18.dylib 503b6783`）。
 >
-> **✅ 2026-12-14–15 连续 `7/7` 满 41m 冷静窗零拔插实机验真完成**：
-> - **Phase 69–70 Carbon R8 `DU-812` O-2 `dispext0` 原生出帧 + 耐久实测（`phase69-v58-o2-silent`，[Carbon R8 报告](2026-12-15-carbon-r8-o2-dispext0-live.md)、[Phase 70 报告](2026-12-15-v58-o2-soak-and-default-regression.md)）**：`dispext0`（`1080×2520 @ 60 Hz EOTF=0`）首次实机打穿 `SetDisplayDevice idx=2 -> SetDigitalOutMode external-0 -> swap #1..#120 -> {0,781,1080,958}` 居中克隆呈现；Phase 70 实证连续 **5× 折叠/展开**（`hotplug=[1,0]×6`, `zc_tag 144→1366`）、**有效视口触控**（`events=42/posted=42`, 左滑翻至第 2 页/右滑翻回, 黑边 0 误触）与 **2× 合盖深睡电源键唤醒**全绿（`health_rc=0`, `0` 崩溃, `0/12` 红线, `25.122 s` 一次拉回 Android；已客观记录 `Notes` 冷启等待调优及第 5 折黑边旧 `1:1` 抢跑残影待后续收敛）。
-> - **Wave 2（五件套 `fix-phase66-audit-v88-64g` 装机回读 `PASS` + `phase66-v56-cam-silent`，`2.799 s`）**：机内 `/data/hackios/root-64g.img` OS 窗口已升级至最新五件套（`OS d8e0f8ff36e5`、`UI 503b6783`、`Audio 791ad167`、`BT a878752c`、`init 9c4bdda9`、`wifi-service18 20876b01`），**实机突破 `OBS-11` `<20 ms` 硬门槛**：`metal_buf2_seen=true`、**`metal_us_median=16.75 ms`**（稳态 `frame#90..540` 16/16 帧全部 `<20 ms`）、**`metal_frame1_us=36.89 ms`**（降 29×）、`isp_us_median=9.51 ms`、`562/562` 帧零回退、`PHOTO_EXIF ori=8` 4/4 保存、`hard_failures=[]`、`health_rc=0`、0 崩溃，夜间暗场定级 `DARK_HARDWARE_ONLY`。
-> - **Wave 3（`v56` `18/18` 全绿）+ Phase 70 波次 B（`v58` 默认开零回归）**：`phase69-v58-default-silent` 首跑实证 **`342.46 s` `<1 W` 深睡零伪唤醒** + `0/12` 红线/`0` 崩溃/`1536 MiB fell back +0`；补跑 **`18/18` 有效截图**（`OBS-01 saved=284`, `zc_tag=2779`, 11/11 内核与核心红线=0, `22.675 s` 一次拉回 Android，记录 1 例 22H374 用户态 `MobileSafari` 偶发 `LaunchServices` `SIGABRT`）。
+> **✅ 最终外屏架构定案（[Carbon R9 反汇编取证](../research/2026-12-15-carbon-r9-o2-fullpanel-verdict.md) + Phase 71 `v59` 实机 `5/5` 满贯）**：
+> - **日常默认主力维持 `zizhan_outer_native=0`（`OUTER-04/05` `1:1-full` + `DU-209`）**：~85% 有效屏占比、真 Retina `1080×1916` 清晰度、完整触控/软键盘/锁屏与一键 `2:1` 瞬切；
+> - **opt-in `zizhan_outer_native=2`（Carbon R8 `DU-812` `dispext0`）保留为已验真原生第二屏**：支持 `UIScreen.screens[1]` + `disableMirroring` 的视频/投屏 App 自动无黑边全屏；Phase 71 `v59` 已彻底根治多折黑边旧 `1:1-full` 残影（`wave-phase71-v59-o2-soak` **5/5 全绿**、全部 15/15 外屏 PNG 上下黑边 `0` 非黑像素、`mode=1:1-full: 0`、`0/12` 红线）；交互式满屏 `dispext0` 扩展桌面已凭 22H374 反汇编证据诚实停放。
+>
+> **📦 最新 `v59` 离线无定时白天在场签收套装（显式 `pong_autoreset=0`、`daily-use-regression.py --dry-run` 强制返回 `rc=2` 门禁通过，仅限本人在场手动引导，严禁无人值守使用）**：
+> 1. **主力默认基线版（`zizhan_outer_native=0`, `zizhan_cam_ife0=0`）**：
+>    - 路径：`$ZIZHAN_SRC/out/next-fix-1215-v59-attended/pong-xnu-initial.img`
+>    - SHA-256：`091c08673acb0a5e346e10aa9928e9c69802509d21dfe09d7464a3dc9d5906f1`（ADT `642,236 B`，`cmdline=960 B`）
+>    ```bash
+>    ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \
+>      bash "$ZIZHAN_SRC/cycle.sh" \
+>      "$ZIZHAN_SRC/out/next-fix-1215-v59-attended/pong-xnu-initial.img" \
+>      next-fix-1215-v59-attended 1950
+>    ```
+> 2. **白天 3 分钟 `PARK-02 / OBS-11` 主摄亮场签收专用版（`zizhan_cam_ife0=1`）**：
+>    - 路径：`$ZIZHAN_SRC/out/next-fix-1215-v59-cam-attended/pong-xnu-initial.img`
+>    - SHA-256：`eaa7c058ba144a04972c8861cdaff2c27021bac6b57bf9e2ac1d1f00a7638a14`（ADT `642,256 B`，`cmdline=960 B`）
+>    ```bash
+>    ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \
+>      bash "$ZIZHAN_SRC/cycle.sh" \
+>      "$ZIZHAN_SRC/out/next-fix-1215-v59-cam-attended/pong-xnu-initial.img" \
+>      next-fix-1215-v59-cam-attended 1950
+>    ```
+> 3. **可选体验 O-2 原生第二屏版（`zizhan_outer_native=2`，零残影 `v59`）**：
+>    - 路径：`$ZIZHAN_SRC/out/next-fix-1215-v59-o2-attended/pong-xnu-initial.img`
+>    - SHA-256：`cd0db999515c47291a3fdc8f3bd5fa7e8024e552342217074f5c730e58df9030`（ADT `642,260 B`，`cmdline=960 B`）
+>    ```bash
+>    ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \
+>      bash "$ZIZHAN_SRC/cycle.sh" \
+>      "$ZIZHAN_SRC/out/next-fix-1215-v59-o2-attended/pong-xnu-initial.img" \
+>      next-fix-1215-v59-o2-attended 1950
+>    ```
+>
+> **✅ 2026-12-14–15 无人实机核心验真一览**：
+> - **Wave 2（五件套 `fix-phase66-audit-v88-64g` 装机回读 `PASS` + `OBS-11` `<20 ms` 突破）**：`metal_buf2_seen=true`、**`metal_us_median=16.75 ms`**（稳态 `frame#90..540` 16/16 `<20 ms`）、**`metal_frame1_us=36.89 ms`**（降 29×）、`isp_us_median=9.51 ms`、`562/562` 帧零回退、`PHOTO_EXIF ori=8` 4/4 保存、`hard_failures=[]`、`health_rc=0`、0 崩溃，夜间暗场定级 `DARK_HARDWARE_ONLY`。
+> - **Phase 71 `v59` 波次 1（`phase71-v59-o2-silent`，`2a67b800`）**：连续第 `8/8` 次零拔插秒进（`2.771 s`, `kicks=0`），`run-wave-o2-soak.py` **5/5 全绿**（5× 折合 `zc_tag 142→1351` / 触控 `42/42` / `Notes`+`Settings` 往返 / 2× 深睡唤醒 / `0/12` 红线，15/15 外屏 PNG 上下黑边 0 残影、`mode=1:1-full: 0`）。
+> - **Phase 71 `v59` 波次 2（`phase71-v59-default-silent`，`db40e393`，默认全关零回归）**：连续第 `9/9` 次零拔插秒进（`2.785 s`, `kicks=0`），**`18/18` 有效截图全绿**（`DU-794..797` `DONE`）、`health_rc=0`、`klog-doctor 0/12` 红线（`objc_uncaught_exc=0`）、`OBS-01 saved=2047` / `fence_saved=309`、`BO 池 1536 MiB peak 960 fell back +0`、`Wi-Fi DHCP direct_fast 2715 ms`、`22.661 s` 一次拉回 Android；收尾已于 `08:53 CST` 干净重启停在 cool idle Android 待命。
 
 1. **第 1 步（3 分钟，白天在场签收 `PARK-02 / OBS-11` 相机亮场实拍 → 结项 `OBS-11`）**：
-   - 白天室内自然光下打开桌面原版 `Camera.app`（`zizhan_cam_ife0=1` 或默认配置），切 `0.6x / 1x / 前置` 拍照并录一段短视频，在 `Photos.app` 中核验文字清晰度、白平衡自然度与横竖屏 EXIF/自拍镜像方向是否符合主力机预期。
+   - 使用上方 **`next-fix-1215-v59-cam-attended`**（`zizhan_cam_ife0=1`）或主力基线 **`next-fix-1215-v59-attended`**，白天室内自然光下打开桌面原版 `Camera.app`，切 `0.6x / 1x / 前置` 拍照并录一段短视频，在 `Photos.app` 中核验文字清晰度、白平衡自然度与横竖屏 EXIF/自拍镜像方向是否符合主力机预期。
 2. **第 2 步（2 分钟，拍板 `M4` 离电脑双系统引导菜单落盘决策）**：
    - 审阅 [M4 交付就绪报告](2026-12-12-dualboot-m4-ready.md)（纯内存预演已实证 0 ms 直通原厂 Android `21.54 s`），决定是否现场授权 `recovery_b` + `ZizhanMenu.efi` 落盘与回退演练（未明确授权前严格保持零分区写入）。
 

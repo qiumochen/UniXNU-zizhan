@@ -451,6 +451,11 @@ static inline int zizhan_outer_native_skip_legacy_clock_on_wake(uint32_t outer_n
   return 0;
 }
 
+/* Phase 71: In O-2 (cfg==2), suppress legacy 1:1-full/2:1 cover_desktop_worker HUD & blits
+ * unconditionally—even while native_frames==0 right after fold-close—so dispext0 swap #1
+ * never races an in-flight legacy 1:1-full blit into the top/bottom letterbox margins
+ * (eliminates multi-fold cycle-5 residue and fold-close 1:1-full flash). Default cfg==0
+ * always returns 0 (untouched). */
 static inline int zizhan_outer_native_suppress_legacy_blit(uint32_t outer_native_cfg,
                                                            uint32_t active_timing_id,
                                                            uint32_t native_frames)
@@ -459,10 +464,22 @@ static inline int zizhan_outer_native_suppress_legacy_blit(uint32_t outer_native
     return 1;
   }
   if (outer_native_cfg == 2u) {
-    return (native_frames > 0u) ? 1 : 0;
+    return 1;
   }
   if (outer_native_cfg == 1u) {
     return (active_timing_id == ZIZHAN_MFB_TIMING_OUTER && native_frames > 0u) ? 1 : 0;
+  }
+  return 0;
+}
+
+/* Phase 71: Under fb_draw_lock, cover_desktop_worker may clear VIG2 to black on entering
+ * O-2/O-3 native mode ONLY when native_frames==0 (before dispext0 presents its first frame).
+ * Once native_frames>0, clearing would wipe an already-presented dispext0 frame. */
+static inline int zizhan_outer_native_o2_should_clear_black(uint32_t outer_native_cfg,
+                                                            uint32_t native_frames)
+{
+  if ((outer_native_cfg == 2u || outer_native_cfg == 3u) && native_frames == 0u) {
+    return 1;
   }
   return 0;
 }

@@ -371,6 +371,204 @@ class TestRunWaveCamBurstPhotos(unittest.TestCase):
         # Confirm we did NOT tap sidebar toggle (38, 40) since sidebar was already open
         self.assertFalse(any(t[1:3] == ("38", "40") for t in taps), taps)
 
+    def test_phase77_settings_passcode_unlock_and_idempotency(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            p_on = Path(td) / "sw_on.png"
+            p_off = Path(td) / "sw_off.png"
+            _make_png(p_on, 1080, 958, (24, 24, 24), rect=(940, 405, 1000, 435, (48, 209, 88)))
+            _make_png(p_off, 1080, 958, (24, 24, 24), rect=(940, 405, 1000, 435, (90, 90, 95)))
+
+            st_on = mod.detect_settings_switch_state(p_on, 420)
+            self.assertTrue(st_on["ok"])
+            self.assertTrue(st_on["is_on"])
+            self.assertGreaterEqual(st_on["cx"], 940)
+            self.assertLessEqual(st_on["cx"], 1000)
+
+            st_off = mod.detect_settings_switch_state(p_off, 420)
+            self.assertTrue(st_off["ok"])
+            self.assertFalse(st_off["is_on"])
+
+        # End-to-end mock: Recently Deleted starts locked -> Settings disables '使用密码' -> Photos recovers +2
+        def _run_unlock_case(*, switch_initially_on: bool, auth_blocks: bool):
+            taps: list[tuple[str, ...]] = []
+            opens: list[str] = []
+
+            def _zctl(host: str, *args: str, timeout: float = 30.0):
+                if args[0] == "tap":
+                    taps.append(args)
+                elif args[0] == "open":
+                    opens.append(args[1])
+                if args[0] == "shot":
+                    out_p = Path(args[args.index("-o") + 1])
+                    if "01-cam-initial" in out_p.name:
+                        _make_png(out_p, 108, 96, (20, 20, 20))
+                    elif "02-cam-after-photo1" in out_p.name:
+                        _make_png(out_p, 108, 96, (20, 20, 20), rect=(41, 87, 48, 94, (220, 180, 90)))
+                    elif "12-photos-2-selected" in out_p.name:
+                        _make_png(out_p, 108, 96, (30, 30, 30), rect=(95, 86, 106, 94, (80, 150, 255)))
+                    elif "13-photos-delete-sheet" in out_p.name:
+                        _make_png(out_p, 108, 96, (30, 30, 30), rect=(75, 75, 104, 88, (220, 50, 50)))
+                    elif "16s1-settings-photos-direct" in out_p.name:
+                        if switch_initially_on:
+                            _make_png(out_p, 1080, 958, (24, 24, 24), rect=(940, 405, 1000, 435, (48, 209, 88)))
+                        else:
+                            _make_png(out_p, 1080, 958, (24, 24, 24), rect=(940, 405, 1000, 435, (90, 90, 95)))
+                    elif "16s6-settings-photos-after-toggle" in out_p.name:
+                        if auth_blocks:
+                            _make_png(out_p, 1080, 958, (24, 24, 24), rect=(940, 405, 1000, 435, (48, 209, 88)))
+                        else:
+                            _make_png(out_p, 1080, 958, (24, 24, 24), rect=(940, 405, 1000, 435, (90, 90, 95)))
+                    else:
+                        _make_png(out_p, 108, 96, (30, 30, 30))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if args[0] == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split:  ui_core=0 telemetry_bg=0\n", stderr="")
+                if args[0] == "log":
+                    return SimpleNamespace(returncode=0, stdout=_healthy_cam_klog(), stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            def _ocr(path: Path) -> list[dict]:
+                n = path.name
+                if n == "10-photos-via-thumb.png":
+                    return [{"text": "照片", "cx": 375, "cy": 42}, {"text": "62个项目", "cx": 374, "cy": 74}, {"text": "更多项目", "cx": 56, "cy": 842}]
+                if n == "11-photos-select-mode.png":
+                    return [{"text": "62个项目", "cx": 374, "cy": 74}, {"text": "取消", "cx": 1026, "cy": 41}, {"text": "0:04", "cx": 569, "cy": 554}, {"text": "0:04", "cx": 667, "cy": 554}]
+                if n == "12-photos-2-selected.png":
+                    return [{"text": "62个项目", "cx": 374, "cy": 74}, {"text": "取消", "cx": 1026, "cy": 41}, {"text": "已选择2个视频", "cx": 699, "cy": 914}]
+                if n == "13-photos-delete-sheet.png":
+                    return [{"text": "62个项目", "cx": 374, "cy": 74}, {"text": "删除2个视频", "cx": 908, "cy": 858}]
+                if n == "14-photos-after-delete.png":
+                    return [{"text": "60个项目", "cx": 374, "cy": 74}, {"text": "更多项目", "cx": 56, "cy": 842}]
+                if n == "15b-photos-sidebar-scrolled.png":
+                    return [{"text": "更多项目", "cx": 56, "cy": 440}, {"text": "最近删除", "cx": 94, "cy": 560}]
+                if n in ("16-photos-recently-deleted.png", "16b-recently-deleted-unlocked.png"):
+                    return [
+                        {"text": "最近删除", "cx": 94, "cy": 560},
+                        {"text": "输入密码查看此相簿", "cx": 699, "cy": 510},
+                        {"text": "查看相簿", "cx": 699, "cy": 560},
+                    ]
+                if n == "16s1-settings-photos-direct.png":
+                    return [
+                        {"text": "照片", "cx": 650, "cy": 44},
+                        {"text": "显示“已隐藏”相簿", "cx": 480, "cy": 360},
+                        {"text": "使用密码", "cx": 440, "cy": 420},
+                    ]
+                if n == "16s6-settings-photos-after-toggle.png":
+                    if auth_blocks:
+                        return [
+                            {"text": "使用密码", "cx": 440, "cy": 420},
+                            {"text": "输入密码", "cx": 540, "cy": 380},
+                            {"text": "取消", "cx": 540, "cy": 600},
+                        ]
+                    return [{"text": "使用密码", "cx": 440, "cy": 420}]
+                if n == "16c-photos-after-settings-unlock.png":
+                    if auth_blocks:
+                        return [
+                            {"text": "最近删除", "cx": 94, "cy": 560},
+                            {"text": "输入密码查看此相簿", "cx": 699, "cy": 510},
+                        ]
+                    return [
+                        {"text": "最近删除", "cx": 94, "cy": 560},
+                        {"text": "个人收藏", "cx": 94, "cy": 480},
+                        {"text": "输入密码查看此相簿", "cx": 699, "cy": 510},
+                    ]
+                if n == "16d-recently-deleted-refreshed.png":
+                    return [
+                        {"text": "最近删除", "cx": 380, "cy": 42},
+                        {"text": "选择", "cx": 1000, "cy": 42},
+                    ]
+                if n == "17-recently-deleted-select.png":
+                    return [{"text": "全部恢复", "cx": 950, "cy": 910}]
+                if n == "18-recently-deleted-recover-confirm.png":
+                    return [{"text": "恢复2个视频", "cx": 908, "cy": 858}]
+                if n == "19b-photos-sidebar-top.png":
+                    return [{"text": "照片", "cx": 77, "cy": 94}]
+                if n == "20-photos-after-recover.png":
+                    cnt = "60个项目" if auth_blocks else "62个项目"
+                    return [{"text": cnt, "cx": 374, "cy": 74}]
+                return []
+
+            with tempfile.TemporaryDirectory() as td:
+                _, rep = mod.run_cam_burst_photos_session(
+                    host="127.0.0.1",
+                    out_dir=Path(td),
+                    zctl_fn=_zctl,
+                    ocr_fn=_ocr,
+                    sleep_fn=lambda _s: None,
+                    settle_scale=0.0,
+                )
+            return rep, taps, opens
+
+        # Case 1: ON -> toggled OFF -> unlocked -> recovered 60 -> 62
+        rep_ok, taps_ok, opens_ok = _run_unlock_case(switch_initially_on=True, auth_blocks=False)
+        self.assertIn("pane:PHOTOS", opens_ok)
+        su = rep_ok["photos"]["settings_passcode_unlock"]
+        self.assertTrue(su["opened_photos_settings"])
+        self.assertTrue(su["initial_is_on"])
+        self.assertTrue(su["toggled"])
+        self.assertFalse(su["final_is_on"])
+        self.assertTrue(su["disabled_ok"])
+        self.assertFalse(su["blocked_by_auth"])
+        self.assertTrue(rep_ok["cam_burst_verdict"]["du173_full_ok"], rep_ok["cam_burst_verdict"])
+        self.assertEqual(rep_ok["photos"]["item_count_after_recover"], 62)
+
+        # Case 2: Already OFF -> idempotent (not toggled)
+        rep_idem, _, _ = _run_unlock_case(switch_initially_on=False, auth_blocks=False)
+        su_idem = rep_idem["photos"]["settings_passcode_unlock"]
+        self.assertFalse(su_idem["initial_is_on"])
+        self.assertFalse(su_idem["toggled"])
+        self.assertTrue(su_idem["disabled_ok"])
+
+        # Case 3: Auth prompt blocks toggle -> honestly recorded, no false-positive recover
+        rep_blk, _, _ = _run_unlock_case(switch_initially_on=True, auth_blocks=True)
+        su_blk = rep_blk["photos"]["settings_passcode_unlock"]
+        self.assertTrue(su_blk["blocked_by_auth"])
+        self.assertFalse(su_blk["disabled_ok"])
+        self.assertFalse(rep_blk["cam_burst_verdict"]["checks"]["du173_photos_recover_ok"])
+
+        # Case 4: Real Phase 77 Settings -> Apps right-detail-pane navigation (sidebar 'App' -> index 'Z' -> right pane '照片')
+        taps_p77: list[tuple[int, int]] = []
+        swipes_p77: list[tuple[int, int, int, int]] = []
+
+        with tempfile.TemporaryDirectory() as td:
+            p_on = Path(td) / "sw_on.png"
+            p_off = Path(td) / "sw_off.png"
+            _make_png(p_on, 1080, 958, (24, 24, 24), rect=(940, 405, 1000, 435, (48, 209, 88)))
+            _make_png(p_off, 1080, 958, (24, 24, 24), rect=(940, 405, 1000, 435, (90, 90, 95)))
+
+            def _cap_p77(name: str, *, run_ocr: bool = False):
+                if name == "16s1-settings-photos-direct.png":
+                    return p_off, {"valid_png": True}, [{"text": "设置", "cx": 187, "cy": 47}, {"text": "App", "cx": 91, "cy": 894}]
+                if name == "16s3-settings-apps-list.png":
+                    return p_off, {"valid_png": True}, [
+                        {"text": "设置", "cx": 187, "cy": 47},
+                        {"text": "App", "cx": 728, "cy": 47},
+                        {"text": "默认 App", "cx": 492, "cy": 128},
+                        {"text": "M", "cx": 1065, "cy": 477},
+                    ]
+                if name == "16s3a-settings-apps-index-jump.png":
+                    return p_off, {"valid_png": True}, [{"text": "照片", "cx": 492, "cy": 612}]
+                if name == "16s4-settings-photos-pane.png":
+                    return p_on, {"valid_png": True}, [{"text": "显示“已隐藏”相簿", "cx": 480, "cy": 360}, {"text": "使用密码", "cx": 440, "cy": 420}]
+                if name == "16s6-settings-photos-after-toggle.png":
+                    return p_off, {"valid_png": True}, [{"text": "使用密码", "cx": 440, "cy": 420}]
+                return p_off, {"valid_png": True}, []
+
+            res_p77 = mod.disable_photos_passcode_lock_via_settings(
+                host="127.0.0.1",
+                cap_fn=_cap_p77,
+                tap_fn=lambda x, y: taps_p77.append((x, y)),
+                swipe_fn=lambda x0, y0, x1, y1, _ms: swipes_p77.append((x0, y0, x1, y1)),
+                zctl_fn=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="OK", stderr=""),
+                slp_fn=lambda _s: None,
+            )
+        self.assertTrue(res_p77["opened_photos_settings"], res_p77)
+        self.assertTrue(res_p77["disabled_ok"], res_p77)
+        self.assertIn((91, 894), taps_p77)
+        self.assertIn((1065, 790), taps_p77)
+        self.assertIn((492, 612), taps_p77)
+
 
 if __name__ == "__main__":
     unittest.main()

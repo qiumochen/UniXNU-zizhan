@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host unit tests for tools/zizhan/mac/run-wave-cam-burst-photos.py (Phase 73 DU-173 & DU-234)."""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
+import zlib
+
+ROOT = Path(__file__).resolve().parents[3]
+MOD_PATH = ROOT / "tools/zizhan/mac/run-wave-cam-burst-photos.py"
+
+
+def _load_mod():
+    spec = importlib.util.spec_from_file_location("run_wave_cam_burst_photos_test", MOD_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_png(
+    path: Path,
+    width: int,
+    height: int,
+    bg: tuple[int, int, int],
+    rect: tuple[int, int, int, int, tuple[int, int, int]] | None = None,
+) -> None:
+    """Create a valid 8-bit RGB PNG using stdlib only."""
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            if rect is not None and rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
+                rows.extend(rect[4])
+            else:
+                rows.extend(bg)
+    idat = zlib.compress(bytes(rows))
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+
+
+def _healthy_cam_klog(*, video_fail: bool = False, album_err: bool = False, camera_oom: bool = False) -> str:
+    lines = [
+        "Darwin Kernel Version 24.6.0: arm64",
+        "ZIZHAN_STOCK_CAMERA: READY lens=1 running=1",
+    ]
+    for i in range(1, 5):
+        lines.append(f"Zizhan avcap18: PHOTO_EXIF ori=1 pos=1 lid=0 win_ori=3 bytes={95000 + i * 100}")
+        lines.append(f"ZIZHAN_STOCK_CAMERA: PHOTO saved={95000 + i * 100}B lens=1 count={i} pending=0")
+    lines.extend([
+        "ZIZHAN_STOCK_CAMERA: MODE=video",
+        "ZIZHAN_STOCK_CAMERA: VIDEO start seq=1 lens=1 codec=sw-mjpeg-lpcm-passthrough",
+        "ZIZHAN_STOCK_CAMERA: VIDEO saved=2450120B frames=48 pcm_samples=168000 drift_ms=4 lens=1 codec=sw-mjpeg-lpcm-passthrough count=1",
+        "ZIZHAN_STOCK_CAMERA: VIDEO start seq=2 lens=2 codec=sw-mjpeg-lpcm-passthrough",
+        "ZIZHAN_STOCK_CAMERA: VIDEO saved=2180400B frames=44 pcm_samples=156480 drift_ms=-2 lens=2 codec=sw-mjpeg-lpcm-passthrough count=2",
+        "ZIZHAN_STOCK_CAMERA: MODE=photo",
+    ])
+    for idx, lens in ((5, 2), (6, 2), (7, 4), (8, 1)):
+        lines.append(f"Zizhan avcap18: PHOTO_EXIF ori=1 pos={lens} lid=0 win_ori=3 bytes={88000 + idx * 50}")
+        lines.append(f"ZIZHAN_STOCK_CAMERA: PHOTO saved={88000 + idx * 50}B lens={lens} count={idx} pending=0")
+    lines.append("ZIZHAN_STOCK_CAMERA: OPEN_PHOTOS requested saved=8 videos=2")
+    if video_fail:
+        lines.append("ZIZHAN_STOCK_CAMERA: VIDEO fail status=3 bytes=0 frames=0")
+    if album_err:
+        lines.append("ZIZHAN_STOCK_CAMERA: PHOTO album_save err (ok=7 err=1)")
+    if camera_oom:
+        lines.append("Camera[347]: Metal2Vulkan Out of memory (scoped)")
+    return "\n".join(lines) + "\n"
+
+
+class TestRunWaveCamBurstPhotos(unittest.TestCase):
+    def test_silence_and_hygiene_invariants(self) -> None:
+        src = MOD_PATH.read_text(encoding="utf-8")
+        for forbidden in (
+            "zizhancompat://audio",
+            "zizhancompat://haptics",
+            "zizhan_audio_attended",
+            "/Users/",
+        ):
+            self.assertNotIn(forbidden, src)
+        self.assertIn("--require-silent-bootargs", src)
+        self.assertIn("return_to_android_from_ios", src)
+        self.assertIn("--pre-reset-dwc3", src)
+
+    def test_png_roi_and_lit_button_diff(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            p0 = Path(td) / "before.png"
+            p1 = Path(td) / "after.png"
+            p_blk = Path(td) / "black.png"
+            _make_png(p0, 200, 200, (24, 24, 24))
+            _make_png(p1, 200, 200, (24, 24, 24), rect=(170, 178, 192, 196, (60, 140, 250)))
+            _make_png(p_blk, 200, 200, (0, 0, 0))
+
+            a1 = mod.analyze_png(p1)
+            self.assertTrue(a1["ok"])
+            self.assertEqual(a1["width"], 200)
+            self.assertFalse(mod.analyze_png(p_blk)["ok"])
+
+            hit = mod.detect_lit_button_in_diff(p0, p1, roi_norm=(0.5, 0.85, 0.99, 0.99))
+            self.assertTrue(hit["found"])
+            self.assertGreaterEqual(hit["cx"], 168)
+            self.assertLessEqual(hit["cx"], 194)
+            self.assertGreaterEqual(hit["cy"], 176)
+            self.assertLessEqual(hit["cy"], 196)
+
+    def test_klog_parser_and_tkhd_derivation(self) -> None:
+        mod = _load_mod()
+        stats = mod.analyze_cam_burst_klog(_healthy_cam_klog(camera_oom=True))
+        self.assertEqual(stats["camera_ready_count"], 1)
+        self.assertEqual(stats["photo_saved_count"], 8)
+        self.assertEqual(stats["video_saved_count"], 2)
+        self.assertEqual(stats["mixed_burst_total"], 10)
+        self.assertEqual(stats["rear_dual_track_videos"], 1)
+        self.assertEqual(stats["front_dual_track_videos"], 1)
+        self.assertEqual(stats["photo_lenses_seen"], [1, 2, 4])
+        self.assertEqual(stats["photo_exif_count"], 8)
+        self.assertFalse(stats["tkhd_explicit_in_klog"])
+        self.assertEqual(stats["derived_tkhd_spec"]["rear_1x"]["rot_deg"], 0)
+        self.assertEqual(stats["derived_tkhd_spec"]["front_imx596"]["tkhd_mirror"], 0)
+        self.assertEqual(stats["camera_oom_count"], 1)
+
+    def test_mock_session_full_pass_and_failure_gates(self) -> None:
+        mod = _load_mod()
+
+        def _run_mock(klog_text: str, *, allow_recover: bool = True, health_rc: int = 0):
+            calls: list[tuple[str, ...]] = []
+
+            def _zctl(host: str, *args: str, timeout: float = 30.0):
+                calls.append(tuple(args))
+                cmd = args[0]
+                if cmd == "shot":
+                    out_p = Path(args[args.index("-o") + 1])
+                    if "01-cam-initial" in out_p.name:
+                        _make_png(out_p, 108, 96, (20, 20, 20))
+                    elif "02-cam-after-photo1" in out_p.name:
+                        # Update thumbnail ROI so thumb_updated=True
+                        _make_png(out_p, 108, 96, (20, 20, 20), rect=(41, 87, 48, 94, (220, 180, 90)))
+                    elif "12-photos-2-selected" in out_p.name:
+                        _make_png(out_p, 108, 96, (30, 30, 30), rect=(95, 86, 106, 94, (80, 150, 255)))
+                    else:
+                        _make_png(out_p, 108, 96, (30, 30, 30))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "health":
+                    crashes = 0 if health_rc == 0 else 1
+                    return SimpleNamespace(returncode=health_rc, stdout=f"Crashes: {crashes}\n", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=klog_text, stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            def _ocr(path: Path) -> list[dict]:
+                n = path.name
+                if n == "10-photos-via-thumb.png":
+                    return [
+                        {"text": "照片", "cx": 77, "cy": 41},
+                        {"text": "31个项目", "cx": 94, "cy": 73},
+                        {"text": "选择", "cx": 989, "cy": 42},
+                        {"text": "最近的日子", "cx": 97, "cy": 562},
+                        {"text": "0:03", "cx": 668, "cy": 515},
+                        {"text": "0:04", "cx": 767, "cy": 515},
+                    ]
+                if n == "11-photos-select-mode.png":
+                    return [{"text": "取消", "cx": 989, "cy": 42}]
+                if n == "12-photos-2-selected.png":
+                    return [{"text": "已选择2个项目", "cx": 540, "cy": 910}, {"text": "取消", "cx": 989, "cy": 42}]
+                if n == "13-photos-delete-sheet.png":
+                    return [{"text": "删除2个项目", "cx": 540, "cy": 820}]
+                if n == "14-photos-after-delete.png":
+                    return [{"text": "29个项目", "cx": 94, "cy": 73}, {"text": "照片", "cx": 77, "cy": 41}]
+                if n == "15-photos-sidebar.png":
+                    return [{"text": "照片", "cx": 120, "cy": 120}, {"text": "最近删除", "cx": 120, "cy": 640}]
+                if n == "16-photos-recently-deleted.png":
+                    return [{"text": "最近删除", "cx": 420, "cy": 42}, {"text": "选择", "cx": 989, "cy": 42}]
+                if n == "17-recently-deleted-select.png":
+                    return [{"text": "全部恢复", "cx": 950, "cy": 910}] if allow_recover else []
+                if n == "18-recently-deleted-recover-confirm.png":
+                    return [{"text": "恢复2个项目", "cx": 540, "cy": 820}]
+                if n == "20-photos-after-recover.png":
+                    cnt = "31个项目" if allow_recover else "29个项目"
+                    return [
+                        {"text": cnt, "cx": 94, "cy": 73},
+                        {"text": "0:03", "cx": 668, "cy": 515},
+                        {"text": "0:04", "cx": 767, "cy": 515},
+                    ]
+                return []
+
+            with tempfile.TemporaryDirectory() as td:
+                _, rep = mod.run_cam_burst_photos_session(
+                    host="127.0.0.1",
+                    out_dir=Path(td),
+                    zctl_fn=_zctl,
+                    ocr_fn=_ocr,
+                    sleep_fn=lambda _s: None,
+                    settle_scale=0.0,
+                )
+            return rep, calls
+
+        rep_ok, _ = _run_mock(_healthy_cam_klog())
+        v = rep_ok["cam_burst_verdict"]
+        self.assertTrue(v["ok"], v)
+        self.assertTrue(v["du173_full_ok"])
+        self.assertTrue(v["du234_ok"])
+        self.assertEqual(rep_ok["photos"]["item_count_before"], 31)
+        self.assertEqual(rep_ok["photos"]["item_count_after_delete"], 29)
+        self.assertEqual(rep_ok["photos"]["item_count_after_recover"], 31)
+
+        rep_norec, _ = _run_mock(_healthy_cam_klog(), allow_recover=False)
+        self.assertFalse(rep_norec["cam_burst_verdict"]["ok"])
+        self.assertTrue(rep_norec["cam_burst_verdict"]["du173_burst_only_ok"])
+        self.assertTrue(rep_norec["cam_burst_verdict"]["du234_ok"])
+        self.assertFalse(rep_norec["cam_burst_verdict"]["checks"]["du173_photos_recover_ok"])
+
+        rep_vfail, _ = _run_mock(_healthy_cam_klog(video_fail=True))
+        self.assertFalse(rep_vfail["cam_burst_verdict"]["du234_ok"])
+
+        rep_crash, _ = _run_mock(_healthy_cam_klog(), health_rc=1)
+        self.assertFalse(rep_crash["cam_burst_verdict"]["checks"]["zero_redline_and_zero_crash_ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

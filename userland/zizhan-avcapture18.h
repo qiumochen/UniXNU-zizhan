@@ -1906,17 +1906,21 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
                     }
                 }
 
-                /* CoreImage CIDetectorTypeQRCode fallback (sampled every 20th frame for V7..V40 dense QRs) */
+                /* CoreImage CIDetectorTypeQRCode fallback (Phase 73: bounded to every 60th frame,
+                 * kCIContextCacheIntermediates=false + clearCaches after each call so CoreImage
+                 * never pins 128 MiB of Metal intermediates in Camera's GPU window). */
                 if (metaArr && ((unsigned long(*)(id, SEL))objc_msgSend)(metaArr, sel_registerName("count")) == 0ul &&
-                    (ctx->frames_delivered % 20u) == 1u) {
+                    zizhan_cam_should_run_ci_qr(ctx->frames_delivered, boot_option("zizhan_cam_ci_qr=0") ? 1 : 0)) {
                     if (!ctx->qr_detector) {
                         void *ciHdl = dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY);
                         zizhan_ci_sw_policy();
                         const CFStringRef *kSwKey = ciHdl ? (const CFStringRef *)dlsym(ciHdl, "kCIContextUseSoftwareRenderer") : NULL;
+                        const CFStringRef *kCacheKey = ciHdl ? (const CFStringRef *)dlsym(ciHdl, "kCIContextCacheIntermediates") : NULL;
                         CFStringRef swKey = (kSwKey && *kSwKey) ? *kSwKey : CFSTR("use_software_renderer");
-                        const void *keys[1] = { swKey };
-                        const void *vals[1] = { kCFBooleanTrue };
-                        CFDictionaryRef swOpts = CFDictionaryCreate(NULL, keys, vals, 1,
+                        CFStringRef cacheKey = (kCacheKey && *kCacheKey) ? *kCacheKey : CFSTR("cache_intermediates");
+                        const void *keys[2] = { swKey, cacheKey };
+                        const void *vals[2] = { kCFBooleanTrue, kCFBooleanFalse };
+                        CFDictionaryRef swOpts = CFDictionaryCreate(NULL, keys, vals, 2,
                             &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
                         Class ciCtxCls = objc_lookUpClass("CIContext");
                         Class ciDetCls = objc_lookUpClass("CIDetector");
@@ -1966,6 +1970,10 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
                             }
                             ((void(*)(id, SEL, id))objc_msgSend)(metaArr, sel_registerName("addObject:"), qrObj);
                             ((void(*)(id, SEL))objc_msgSend)(qrObj, sel_registerName("release"));
+                        }
+                        if (ctx->ci_context &&
+                            ((BOOL(*)(id, SEL, SEL))objc_msgSend)(ctx->ci_context, sel_registerName("respondsToSelector:"), sel_registerName("clearCaches"))) {
+                            ((void(*)(id, SEL))objc_msgSend)(ctx->ci_context, sel_registerName("clearCaches"));
                         }
                     }
                 }
@@ -2377,12 +2385,16 @@ static void zcam_sess_stop(id self, SEL _cmd) {
     }
     (void)zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_OFF);
     if (q) {
-        /* Serialize final OFF after any in-flight zcam_pump_tick lease renewal */
+        /* Serialize final OFF + CoreImage cache purge after any in-flight zcam_pump_tick */
         dispatch_async(q, ^{
             pthread_mutex_lock(&ctx->state_lock);
             const int stillOff = !ctx->running;
             pthread_mutex_unlock(&ctx->state_lock);
             if (stillOff) {
+                if (ctx->ci_context &&
+                    ((BOOL(*)(id, SEL, SEL))objc_msgSend)(ctx->ci_context, sel_registerName("respondsToSelector:"), sel_registerName("clearCaches"))) {
+                    ((void(*)(id, SEL))objc_msgSend)(ctx->ci_context, sel_registerName("clearCaches"));
+                }
                 (void)zizhan_cam_ctl_write(ZIZHAN_CAM_CMD_OFF);
             }
         });

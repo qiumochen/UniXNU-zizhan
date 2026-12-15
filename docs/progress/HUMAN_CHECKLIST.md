@@ -1,10 +1,13 @@
 # 待人工验证清单
 
-> **⚠️ 2026-12-16 03:10 CST（Phase 79 实机波次停放前置动作 — 确需 1× 前面板 USB-C 物理重插）**：
-> - `--force recover-usb` + 满 `47.85m` 干净闲置 Android 冷静窗后，Wave 1（`DU-176` `v61` Tier 2，`02:52 CST`）继 Phase 78 Wave 2（`01:44 CST`）之后**连续第 2 次命中 `NO_FASTBOOT`**（`usb-attach-b109de89.json` + `usb-attach-4da307a1.json`，累计零拔插 `18/22`）。按硬止损红线，全部实机波次已停放（零盲重试），ABL 已于 `03:07 CST` 自动回退回原厂 Android 并完成六维只读 USB 核验留档（详见 [Phase 79 报告](2026-12-16-phase79-v61-du176-and-default-regression.md)）。
+> **⚠️ 2026-12-16 05:04 CST（Phase 79/80 实机波次停放前置动作 — 确需 1× 前面板 USB-C 物理重插，重插后支持 1 条命令直跑 `v61` 双波次）**：
+> - `--force recover-usb` + 满 `47.85m` 干净闲置 Android 冷静窗后，Wave 1（`DU-176` `v61` Tier 2，`02:52 CST`）继 Phase 78 Wave 2（`01:44 CST`）之后**连续第 2 次命中 `NO_FASTBOOT`**（`usb-attach-b109de89.json` + `usb-attach-4da307a1.json`，累计零拔插 `18/22`）。Phase 80 已修复 `lan-rescue.py` 连续 `NO_FASTBOOT` 物理重插门禁（本机只读 `preflight-host` 持续锁定 `physical_replug_required`），全部实机波次保持停放（零盲重试），详见 [Phase 79 报告](2026-12-16-phase79-v61-du176-and-default-regression.md) 与 [Phase 80 报告](2026-12-16-phase80-replug-gate-and-userland-audit.md)。
 > - **请先执行 1 次 Mac Studio 前面板 USB-C 数据线物理拔插**（复位 ABL fastboot PHY/CC 链路）：
->   1. 拔插完成后，可直接按下方 5 分钟剧本使用已实机验真的 **`v59` 3 份白天在场签收包**完成 `PARK-02`（`OBS-11` 亮场三摄画质）与 `M4` 引导菜单落盘决策；
->   2. 无人值守侧已双双离线打包并门禁验签 `v61`（双 `256 MiB` GPU 重应用窗口）静音包：`out/phase78-v61-tier2-silent/pong-xnu-initial.img`（`d967ccfe`）与 `out/phase79-v61-default-silent/pong-xnu-initial.img`（`ef9c7840`），重插后即可立即补跑 `DU-176` 与默认 `18/18` 零回归并刷新 `v61` 在场签收包（未实机验真前严格维持 `v59` 在场套装不越级）。
+>   1. **选项 A（白天 5 分钟在场签收）**：拔插完成后，直接按下方剧本使用已实机验真的 **`v59` 3 份白天在场签收包**完成 `PARK-02`（`OBS-11` 亮场三摄画质）与 `M4` 引导菜单落盘决策；
+>   2. **选项 B（无人值守 1 条命令直跑 `v61` 双波次）**：Phase 80 已在 `post-replug-orchestrator.py` 新增 `--preset v61-du176-default` 并通过全部离线 `--dry-run` 门禁（`d967ccfe` / `ef9c7840` SHA-256、静音 bootargs、脚本、`handoff_consistency` 全绿）。拔插后执行以下 1 条命令即可自动跑通 Wave 1 `DU-176`（双 `256 MiB` Tier 2）→ Clean `45m` 只读 LAN 冷静窗（零 ADB 轮询）→ Wave 2 `v61` 默认开 `18/18` 零回归（未实机验真前严格维持 `v59` 在场套装不越级）：
+>      ```bash
+>      python3 tools/zizhan/mac/post-replug-orchestrator.py --preset v61-du176-default --run --confirm-replugged
+>      ```
 
 ## 2026-12-15 Phase 71 最新进展与白天 5 分钟极简签收剧本（仅余 2 步 · `v59` 在场签收套装已离线就绪）
 

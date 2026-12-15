@@ -360,6 +360,95 @@ def verify_handoff_hashes(src_root: Path) -> dict:
 
 
 FRONT_USBC_PORT_NAMES: tuple[str, ...] = ("Port-USB-C@5", "Port-USB-C@6")
+PHYSICAL_REPLUG_MARKER_REL: Path = Path("work/.zizhan-physical-replug")
+CONSECUTIVE_NO_FASTBOOT_REPLUG_LIMIT: int = 2
+MIN_POST_RUN_REPLUG_CONNECTION_DELTA: int = 2
+PRE_ENTRY_NO_FASTBOOT_SOFT_OVERHEAD: int = 2
+POST_NO_FASTBOOT_SOFT_REBOOT_OVERHEAD: int = 3
+
+
+def _extract_front_usbc_counts(ioacc: dict[str, Any] | None) -> tuple[dict[str, int], list[str]]:
+    """Extract front USB-C {port: connection_count} and active port list from an IOAccessoryManager probe."""
+    if not isinstance(ioacc, dict) or ioacc.get("available") is not True:
+        return {}, []
+    counts: dict[str, int] = {}
+    for p in ioacc.get("front_usbc_ports") or []:
+        if not isinstance(p, dict):
+            continue
+        name = str(p.get("port") or "")
+        cnt = p.get("connection_count")
+        if name and isinstance(cnt, int) and not isinstance(cnt, bool):
+            counts[name] = cnt
+    active = [str(x) for x in (ioacc.get("front_usbc_active_ports") or []) if isinstance(x, str) and x]
+    return counts, active
+
+
+def _extract_usb_attach_connection_baseline(ud: dict[str, Any] | None) -> tuple[dict[str, int], list[str], str]:
+    """Extract front USB-C connection_count baseline from a usb-attach-*.json record.
+
+    Distinguishes post-run snapshots (`post_front_usbc_connection_counts` / top-level
+    `front_usbc_connection_counts`) from pre-entry snapshots (`cooldown_advisory.front_usbc_connection_counts`),
+    because pre-entry snapshots precede `lan_pre_reset_dwc3` + `reboot_bootloader` + ABL auto-return
+    (which increment `Port-USB-C@6` `ConnectionCount` by +2 without any physical replug).
+    """
+    if not isinstance(ud, dict):
+        return {}, [], "none"
+
+    def _clean_counts(raw: Any) -> dict[str, int]:
+        out: dict[str, int] = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(k, str) and k and isinstance(v, int) and not isinstance(v, bool):
+                    out[k] = v
+        return out
+
+    for key in ("post_front_usbc_connection_counts", "front_usbc_connection_counts"):
+        counts = _clean_counts(ud.get(key))
+        if counts:
+            raw_act = ud.get("post_front_usbc_active_ports") or ud.get("front_usbc_active_ports") or []
+            active = [str(x) for x in raw_act if isinstance(x, str) and x] if isinstance(raw_act, list) else []
+            return counts, active, "post_run"
+
+    cd = ud.get("cooldown_advisory")
+    if isinstance(cd, dict):
+        counts = _clean_counts(cd.get("front_usbc_connection_counts"))
+        if counts:
+            raw_act = cd.get("front_usbc_active_ports") or []
+            active = [str(x) for x in raw_act if isinstance(x, str) and x] if isinstance(raw_act, list) else []
+            return counts, active, "pre_entry"
+
+    return {}, [], "none"
+
+
+def _read_physical_replug_marker_ts(src_root: Path) -> float | None:
+    """Read optional explicit physical replug marker `$ZIZHAN_SRC/work/.zizhan-physical-replug`."""
+    marker = src_root / PHYSICAL_REPLUG_MARKER_REL
+    if not marker.is_file():
+        return None
+    mtime_ts: float | None = None
+    try:
+        mtime_ts = marker.stat().st_mtime
+    except OSError:
+        return None
+    parsed_ts: float | None = None
+    try:
+        raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
+        if raw.startswith("{"):
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                val = obj.get("replugged_at_epoch", obj.get("timestamp"))
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                    parsed_ts = float(val)
+        elif raw:
+            first = raw.splitlines()[0].strip()
+            val_f = float(first)
+            if val_f > 0:
+                parsed_ts = val_f
+    except (OSError, ValueError, json.JSONDecodeError):
+        parsed_ts = None
+    if parsed_ts is not None and mtime_ts is not None:
+        return max(mtime_ts, parsed_ts)
+    return parsed_ts if parsed_ts is not None else mtime_ts
 
 
 def _iter_ioport_nodes(obj: Any):
@@ -625,12 +714,18 @@ def assess_usb_cooldown(
     android_uptime_s: float | None = None,
     wired_adb_present: bool | None = None,
     min_android_uptime_s: float = 2400.0,
+    ioaccessory_probe: dict[str, Any] | None = None,
+    consecutive_no_fastboot_limit: int = CONSECUTIVE_NO_FASTBOOT_REPLUG_LIMIT,
+    min_replug_connection_delta: int = MIN_POST_RUN_REPLUG_CONNECTION_DELTA,
 ) -> dict[str, Any]:
-    """DU-364/DU-365/DU-431/DU-538/DU-551: Read-only 3-factor USB fastboot cooldown advisor.
+    """DU-364/DU-365/DU-431/DU-538/DU-551/Phase80: Read-only 4-factor USB fastboot cooldown advisor.
     Controlled 8-run forensics (5/5 PASS vs 0/3 FAIL) established 3 necessary conditions for
     zero-replug fastboot: (1) same_boot_heavy_adb=False, (2) wired_adb_present=True, and
     (3) >=40m (2400s) quiet residence in the current clean Android boot (n8epji3i failed at
-    uptime_s=474s despite wired ADB + clean boot)."""
+    uptime_s=474s despite wired ADB + clean boot).
+    Phase 80 adds factor (4): >=2 consecutive trailing NO_FASTBOOT failures NEVER auto-clear
+    on elapsed time alone; they remain gated (`physical_replug_required`) until a newer PASS,
+    an explicit physical-replug marker, or verified IOAccessoryManager front USB-C replug evidence."""
     now = time.time() if now_ts is None else float(now_ts)
     last_adb_path = None
     last_adb_age_s: float | None = None
@@ -652,6 +747,8 @@ def assess_usb_cooldown(
     last_usb_reason = None
     last_usb_age_s: float | None = None
     last_usb_mtime: float | None = None
+    last_usb_doc: dict[str, Any] | None = None
+    consecutive_no_fastboot_count = 0
     logs_dir = src_root / "logs"
     if logs_dir.is_dir():
         u_logs: list[tuple[float, Path]] = []
@@ -662,7 +759,7 @@ def assess_usb_cooldown(
                     u_logs.append((st.st_mtime, p))
             except OSError:
                 continue
-        u_logs.sort(key=lambda item: item[0], reverse=True)
+        u_logs.sort(key=lambda item: (item[0], item[1].name), reverse=True)
         for mtime_u, cand_u in u_logs:
             try:
                 ud = json.loads(cand_u.read_text(encoding="utf-8", errors="replace"))
@@ -670,11 +767,16 @@ def assess_usb_cooldown(
                     continue
                 if ud.get("status") == "SKIP" or ud.get("entered") is False:
                     continue
-                last_usb_mtime = mtime_u
-                last_usb_age_s = max(0.0, round(now - last_usb_mtime, 1))
-                last_usb_status = ud.get("status")
-                last_usb_reason = ud.get("reason")
-                break
+                if last_usb_mtime is None:
+                    last_usb_mtime = mtime_u
+                    last_usb_age_s = max(0.0, round(now - last_usb_mtime, 1))
+                    last_usb_status = ud.get("status")
+                    last_usb_reason = ud.get("reason")
+                    last_usb_doc = ud
+                if ud.get("status") == "FAIL" and ud.get("reason") == "NO_FASTBOOT":
+                    consecutive_no_fastboot_count += 1
+                else:
+                    break
             except (OSError, json.JSONDecodeError):
                 continue
 
@@ -699,6 +801,55 @@ def assess_usb_cooldown(
             if latest_cycle_boundary is not None and (last_adb_mtime - latest_cycle_boundary) > 1.0:
                 same_boot_heavy_adb = True
 
+    physical_replug_required = False
+    physical_replug_evidenced = False
+    physical_replug_evidence_source = "none"
+    front_usbc_baseline_source = "none"
+    front_usbc_connection_delta: int | None = None
+    required_replug_delta: int | None = None
+
+    if consecutive_no_fastboot_count >= max(1, int(consecutive_no_fastboot_limit)):
+        replug_marker_ts = _read_physical_replug_marker_ts(src_root)
+        if replug_marker_ts is not None and last_usb_mtime is not None and replug_marker_ts > last_usb_mtime:
+            physical_replug_evidenced = True
+            physical_replug_evidence_source = "explicit_replug_marker"
+        else:
+            base_counts, base_active, front_usbc_baseline_source = _extract_usb_attach_connection_baseline(last_usb_doc)
+            cur_counts, cur_active = _extract_front_usbc_counts(ioaccessory_probe)
+            if base_counts and cur_counts:
+                shared_deltas = [cur_counts[p] - base_counts[p] for p in cur_counts if p in base_counts]
+                if shared_deltas:
+                    front_usbc_connection_delta = max(shared_deltas)
+                port_swapped = bool(
+                    base_active
+                    and any(
+                        (p in cur_active)
+                        and (p not in base_active)
+                        and (p in base_counts)
+                        and (cur_counts[p] > base_counts[p])
+                        for p in cur_counts
+                    )
+                )
+                required_replug_delta = max(1, int(min_replug_connection_delta))
+                if front_usbc_baseline_source == "pre_entry":
+                    required_replug_delta += PRE_ENTRY_NO_FASTBOOT_SOFT_OVERHEAD
+                if (
+                    last_clean_reboot_mtime is not None
+                    and last_usb_mtime is not None
+                    and (last_clean_reboot_mtime - last_usb_mtime) > 1.0
+                ):
+                    required_replug_delta += POST_NO_FASTBOOT_SOFT_REBOOT_OVERHEAD
+                if port_swapped:
+                    physical_replug_evidenced = True
+                    physical_replug_evidence_source = "ioaccessory_front_port_swap"
+                elif front_usbc_connection_delta is not None and front_usbc_connection_delta >= required_replug_delta:
+                    physical_replug_evidenced = True
+                    physical_replug_evidence_source = (
+                        f"ioaccessory_connection_count_jump(+{front_usbc_connection_delta}>=+{required_replug_delta})"
+                    )
+        if not physical_replug_evidenced:
+            physical_replug_required = True
+
     wait_s = 0.0
     reasons: list[str] = []
     if last_adb_age_s is not None and last_adb_age_s < min_cooldown_s:
@@ -720,9 +871,27 @@ def assess_usb_cooldown(
         reasons.append("heavy_adb_in_same_android_boot(reboot_android_then_cooldown)")
     if wired_adb_present is False:
         reasons.append("wired_usb_adb_absent(do_not_blindly_reboot_bootloader)")
+    if physical_replug_required:
+        if front_usbc_connection_delta is not None and required_replug_delta is not None:
+            reasons.append(
+                f"consecutive_no_fastboot_needs_physical_replug(count={consecutive_no_fastboot_count},"
+                f"delta={front_usbc_connection_delta:+d}<+{required_replug_delta},baseline={front_usbc_baseline_source})"
+            )
+        else:
+            reasons.append(
+                f"consecutive_no_fastboot_needs_physical_replug(count={consecutive_no_fastboot_count},"
+                f"baseline={front_usbc_baseline_source})"
+            )
 
-    safe = (wait_s <= 0.0) and (not same_boot_heavy_adb) and (wired_adb_present is not False)
-    if wired_adb_present is False:
+    safe = (
+        (wait_s <= 0.0)
+        and (not same_boot_heavy_adb)
+        and (wired_adb_present is not False)
+        and (not physical_replug_required)
+    )
+    if physical_replug_required:
+        action = "physical_replug_required"
+    elif wired_adb_present is False:
         action = "check_wired_usb_or_replug"
     elif same_boot_heavy_adb:
         action = "reboot_android_and_cooldown"
@@ -742,6 +911,12 @@ def assess_usb_cooldown(
         "last_usb_attach_status": last_usb_status,
         "last_usb_attach_reason": last_usb_reason,
         "last_usb_attach_age_s": last_usb_age_s,
+        "consecutive_no_fastboot_count": consecutive_no_fastboot_count,
+        "physical_replug_required": physical_replug_required,
+        "physical_replug_evidenced": physical_replug_evidenced,
+        "physical_replug_evidence_source": physical_replug_evidence_source,
+        "front_usbc_baseline_source": front_usbc_baseline_source,
+        "front_usbc_connection_delta": front_usbc_connection_delta,
         "reasons": reasons,
     }
 
@@ -790,7 +965,10 @@ def preflight_host(
     else:
         ioacc_out["recovery_hint"] = ""
     cooldown = assess_usb_cooldown(
-        src_root, android_uptime_s=android_uptime_s, wired_adb_present=wired_present
+        src_root,
+        android_uptime_s=android_uptime_s,
+        wired_adb_present=wired_present,
+        ioaccessory_probe=ioacc,
     )
     out: dict[str, Any] = {
         "schema": "zizhan-host-preflight-v1",

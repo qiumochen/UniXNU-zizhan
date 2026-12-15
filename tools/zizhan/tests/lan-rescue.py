@@ -612,6 +612,207 @@ def main() -> None:
             assert ("POST", "/usb-reset") in seen and ("POST", "/reboot") in seen, seen
             assert "forced_usb_reset_and_reboot" in r_force.stdout, r_force.stdout
             assert marker_p.is_file() and int(marker_p.read_text(encoding="utf-8").strip()) > 0
+
+            # Phase 80: >=2 consecutive NO_FASTBOOT physical replug gate (never auto-clears on age alone)
+            p80_root = root / "phase80-replug-gate"
+            (p80_root / "logs").mkdir(parents=True, exist_ok=True)
+            (p80_root / "work").mkdir(parents=True, exist_ok=True)
+            t0 = 1800000000.0
+
+            def _make_ioacc(c5: int, c6: int, active_port: str = "Port-USB-C@6") -> dict:
+                return {
+                    "available": True,
+                    "front_usbc_connected": True,
+                    "front_usbc_active_ports": [active_port],
+                    "front_usbc_ports": [
+                        {"port": "Port-USB-C@5", "connection_active": active_port == "Port-USB-C@5", "connection_count": c5},
+                        {"port": "Port-USB-C@6", "connection_active": active_port == "Port-USB-C@6", "connection_count": c6},
+                    ],
+                }
+
+            # Case A: 2 consecutive NO_FASTBOOT (>2h old) with pre-entry baseline 1210 and live 1212 (+2 soft ABL return) -> STILL blocked!
+            ua_pass_old = p80_root / "logs/usb-attach-01-pass.json"
+            ua_nf1 = p80_root / "logs/usb-attach-02-nf1.json"
+            ua_nf2 = p80_root / "logs/usb-attach-03-nf2.json"
+            ua_pass_old.write_text(json.dumps({"status": "PASS", "reason": "READY", "entered": True}), encoding="utf-8")
+            ua_nf1.write_text(
+                json.dumps(
+                    {
+                        "status": "FAIL",
+                        "reason": "NO_FASTBOOT",
+                        "entered": True,
+                        "cooldown_advisory": {
+                            "front_usbc_active_ports": ["Port-USB-C@6"],
+                            "front_usbc_connection_counts": {"Port-USB-C@5": 346, "Port-USB-C@6": 1205},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ua_nf2.write_text(
+                json.dumps(
+                    {
+                        "status": "FAIL",
+                        "reason": "NO_FASTBOOT",
+                        "entered": True,
+                        "cooldown_advisory": {
+                            "front_usbc_active_ports": ["Port-USB-C@6"],
+                            "front_usbc_connection_counts": {"Port-USB-C@5": 346, "Port-USB-C@6": 1210},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(ua_pass_old, (t0 - 15000, t0 - 15000))
+            os.utime(ua_nf1, (t0 - 11200, t0 - 11200))
+            os.utime(ua_nf2, (t0 - 7500, t0 - 7500))
+
+            cd_stuck = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1212),
+            )
+            assert cd_stuck["consecutive_no_fastboot_count"] == 2, cd_stuck
+            assert cd_stuck["safe_for_fastboot_without_replug"] is False, cd_stuck
+            assert cd_stuck["recommended_action"] == "physical_replug_required", cd_stuck
+            assert cd_stuck["physical_replug_required"] is True, cd_stuck
+            assert cd_stuck["front_usbc_baseline_source"] == "pre_entry", cd_stuck
+            assert cd_stuck["front_usbc_connection_delta"] == 2, cd_stuck
+            assert any("consecutive_no_fastboot_needs_physical_replug" in r for r in cd_stuck["reasons"]), cd_stuck
+
+            # Pre-entry baseline +4 jump (1210 -> 1214) evidences physical replug beyond +2 soft overhead -> ready
+            cd_pre_jump = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1214),
+            )
+            assert cd_pre_jump["safe_for_fastboot_without_replug"] is True, cd_pre_jump
+            assert cd_pre_jump["recommended_action"] == "ready", cd_pre_jump
+            assert cd_pre_jump["physical_replug_evidenced"] is True, cd_pre_jump
+            assert "ioaccessory_connection_count_jump" in cd_pre_jump["physical_replug_evidence_source"], cd_pre_jump
+
+            # Software reboot after 2nd NO_FASTBOOT raises required delta by +3 so --force recover-usb cannot spoof replug
+            rb_after = p80_root / "work/.zizhan-last-android-reboot"
+            rb_after.write_text(f"{int(t0 - 6500)}\n", encoding="utf-8")
+            os.utime(rb_after, (t0 - 6500, t0 - 6500))
+            cd_soft_rb = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1215),
+            )
+            assert cd_soft_rb["safe_for_fastboot_without_replug"] is False, cd_soft_rb
+            assert cd_soft_rb["recommended_action"] == "physical_replug_required", cd_soft_rb
+            rb_after.unlink()
+
+            # Front USB-C port swap (Port-USB-C@6 -> Port-USB-C@5, 346 -> 347) evidences physical replug immediately
+            cd_swap = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(347, 1212, active_port="Port-USB-C@5"),
+            )
+            assert cd_swap["safe_for_fastboot_without_replug"] is True, cd_swap
+            assert cd_swap["physical_replug_evidence_source"] == "ioaccessory_front_port_swap", cd_swap
+
+            # Case B: Post-run baseline (`post_front_usbc_connection_counts`) requires delta >= +2
+            ua_nf2.write_text(
+                json.dumps(
+                    {
+                        "status": "FAIL",
+                        "reason": "NO_FASTBOOT",
+                        "entered": True,
+                        "post_front_usbc_connection_counts": {"Port-USB-C@5": 346, "Port-USB-C@6": 1212},
+                        "post_front_usbc_active_ports": ["Port-USB-C@6"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(ua_nf2, (t0 - 7500, t0 - 7500))
+            cd_post_d1 = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1213),
+            )
+            assert cd_post_d1["safe_for_fastboot_without_replug"] is False, cd_post_d1
+            assert cd_post_d1["recommended_action"] == "physical_replug_required", cd_post_d1
+            assert cd_post_d1["front_usbc_baseline_source"] == "post_run", cd_post_d1
+            cd_post_d2 = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1214),
+            )
+            assert cd_post_d2["safe_for_fastboot_without_replug"] is True, cd_post_d2
+            assert cd_post_d2["recommended_action"] == "ready", cd_post_d2
+
+            # Case C: Legacy usb-attach JSON missing connection_counts degrades safely; explicit replug marker clears it
+            ua_nf2.write_text(json.dumps({"status": "FAIL", "reason": "NO_FASTBOOT", "entered": True}), encoding="utf-8")
+            os.utime(ua_nf2, (t0 - 7500, t0 - 7500))
+            cd_legacy = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1220),
+            )
+            assert cd_legacy["safe_for_fastboot_without_replug"] is False, cd_legacy
+            assert cd_legacy["recommended_action"] == "physical_replug_required", cd_legacy
+            assert cd_legacy["front_usbc_baseline_source"] == "none", cd_legacy
+
+            replug_mk = p80_root / "work/.zizhan-physical-replug"
+            replug_mk.write_text(json.dumps({"replugged_at_epoch": t0 - 3000}), encoding="utf-8")
+            os.utime(replug_mk, (t0 - 3000, t0 - 3000))
+            cd_mk = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1220),
+            )
+            assert cd_mk["safe_for_fastboot_without_replug"] is True, cd_mk
+            assert cd_mk["physical_replug_evidence_source"] == "explicit_replug_marker", cd_mk
+            replug_mk.unlink()
+
+            # Case D: Single NO_FASTBOOT (after removing nf1) recovers cleanly after >1h cooldown
+            ua_nf1.unlink()
+            cd_single = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1212),
+            )
+            assert cd_single["consecutive_no_fastboot_count"] == 1, cd_single
+            assert cd_single["physical_replug_required"] is False, cd_single
+            assert cd_single["safe_for_fastboot_without_replug"] is True, cd_single
+            assert cd_single["recommended_action"] == "ready", cd_single
+
+            # Case E: Newer PASS log resets consecutive_no_fastboot_count to 0
+            ua_nf1.write_text(json.dumps({"status": "FAIL", "reason": "NO_FASTBOOT", "entered": True}), encoding="utf-8")
+            os.utime(ua_nf1, (t0 - 11200, t0 - 11200))
+            ua_pass_new = p80_root / "logs/usb-attach-04-pass.json"
+            ua_pass_new.write_text(json.dumps({"status": "PASS", "reason": "READY", "entered": True}), encoding="utf-8")
+            os.utime(ua_pass_new, (t0 - 4000, t0 - 4000))
+            cd_recovered = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=3000.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1212),
+            )
+            assert cd_recovered["consecutive_no_fastboot_count"] == 0, cd_recovered
+            assert cd_recovered["safe_for_fastboot_without_replug"] is True, cd_recovered
+            assert cd_recovered["recommended_action"] == "ready", cd_recovered
     finally:
         srv.shutdown()
         srv.server_close()

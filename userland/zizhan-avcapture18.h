@@ -569,9 +569,23 @@ static ZizhanSessionCtx *zcam_get_sess_ctx(id session, bool create) {
     Class valCls = objc_lookUpClass("NSValue");
     id nsv = valCls ? ((id(*)(Class, SEL, const void *))objc_msgSend)(
         valCls, sel_registerName("valueWithPointer:"), ctx) : nil;
-    if (nsv) {
-        objc_setAssociatedObject(session, &kKeySessionState, nsv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!nsv) {
+        if (ctx->outputs) {
+            CFRelease(ctx->outputs);
+        }
+        if (ctx->inputs) {
+            CFRelease(ctx->inputs);
+        }
+        if (ctx->queue) {
+            dispatch_release(ctx->queue);
+        }
+        free(ctx->frame_buf);
+        pthread_mutex_destroy(&ctx->state_lock);
+        free(ctx);
+        pthread_mutex_unlock(&gAvCapSwizzleLock);
+        return NULL;
     }
+    objc_setAssociatedObject(session, &kKeySessionState, nsv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     pthread_mutex_unlock(&gAvCapSwizzleLock);
     return ctx;
 }
@@ -1925,12 +1939,19 @@ static void zcam_pump_tick(ZizhanSessionCtx *ctx) {
                         Class ciCtxCls = objc_lookUpClass("CIContext");
                         Class ciDetCls = objc_lookUpClass("CIDetector");
                         if (ciCtxCls && ciDetCls && swOpts) {
+                            if (ctx->ci_context) {
+                                ((void(*)(id, SEL))objc_msgSend)(ctx->ci_context, sel_registerName("release"));
+                                ctx->ci_context = nil;
+                            }
                             ctx->ci_context = zcam_create_sw_cicontext(nil, (id)swOpts);
                             ctx->qr_detector = ctx->ci_context ? ((id(*)(Class, SEL, id, id, id))objc_msgSend)(
                                 ciDetCls, sel_registerName("detectorOfType:context:options:"),
                                 zizhan_nsstr("CIDetectorTypeQRCode"), ctx->ci_context, (id)swOpts) : nil;
                             if (ctx->qr_detector) {
                                 ((id(*)(id, SEL))objc_msgSend)(ctx->qr_detector, sel_registerName("retain"));
+                            } else if (ctx->ci_context) {
+                                ((void(*)(id, SEL))objc_msgSend)(ctx->ci_context, sel_registerName("release"));
+                                ctx->ci_context = nil;
                             }
                         }
                         if (swOpts) {
@@ -2083,6 +2104,12 @@ static void zcam_sess_dealloc(id self, SEL _cmd) {
             });
             dispatch_release(q);
         } else {
+            if (ctx->qr_detector) {
+                ((void(*)(id, SEL))objc_msgSend)(ctx->qr_detector, sel_registerName("release"));
+            }
+            if (ctx->ci_context) {
+                ((void(*)(id, SEL))objc_msgSend)(ctx->ci_context, sel_registerName("release"));
+            }
             free(ctx->frame_buf);
             pthread_mutex_destroy(&ctx->state_lock);
             free(ctx);
@@ -2304,20 +2331,25 @@ static void zcam_sess_start(id self, SEL _cmd) {
         pthread_mutex_unlock(&ctx->state_lock);
         return;
     }
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, ctx->queue);
+    if (!t) {
+        pthread_mutex_unlock(&ctx->state_lock);
+        return;
+    }
     ctx->running = 1;
     ctx->last_lease_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const int pos = ctx->position;
-    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, ctx->queue);
-    if (t) {
-        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC),
-                                  50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(t, ^{
-            void *tickPool = objc_autoreleasePoolPush();
-            zcam_pump_tick(ctx);
-            objc_autoreleasePoolPop(tickPool);
-        });
-        ctx->timer = t;
-    }
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC),
+                              50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{
+        void *tickPool = objc_autoreleasePoolPush();
+        zcam_pump_tick(ctx);
+        objc_autoreleasePoolPop(tickPool);
+    });
+    ctx->timer = t;
+    /* Phase 80: Resume timer while holding state_lock so a concurrent stopRunning can never
+     * cancel+release a suspended dispatch_source_t (SIGILL) or race dispatch_resume() (UAF). */
+    dispatch_resume(t);
     pthread_mutex_unlock(&ctx->state_lock);
 
     zcam_negotiate_raw10_mode();
@@ -2326,9 +2358,6 @@ static void zcam_sess_start(id self, SEL _cmd) {
     fprintf(stderr, "Zizhan avcap18: startRunning (%s) pos=%d cmd=%d ctl_rc=%d\n",
             getprogname() ? getprogname() : "?", pos, cmd, rc);
     fflush(stderr);
-    if (t) {
-        dispatch_resume(t);
-    }
 }
 
 static void zcam_sess_stop(id self, SEL _cmd) {

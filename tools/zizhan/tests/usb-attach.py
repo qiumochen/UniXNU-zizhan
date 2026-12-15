@@ -248,12 +248,20 @@ def run_tiered_lan_recovery():
         assert wedged["recommended_cooldown_s"] == 1080
         assert wedged["dt_to_fastboot_s"] is None
 
-        # DU-252: dt_to_fastboot_s calculation & --pre-reset-dwc3 opt-in path
+        # DU-252 / Phase 76: dt_to_fastboot_s, pre_reset_to_reboot_s, dt_post_last_kick_s calculation
         fast_ok = mod.build_recovery_summary(
-            [{"seconds": 9.0, "phase": "reboot_dispatched"}, {"seconds": 16.3, "phase": "usb", "fastboot_objects": 1}],
+            [
+                {"seconds": 6.06, "phase": "lan_pre_reset_dwc3", "ok": True},
+                {"seconds": 8.96, "phase": "lan_reboot_bootloader"},
+                {"seconds": 8.96, "phase": "reboot_dispatched"},
+                {"seconds": 61.10, "phase": "command", "tool": "bash", "arguments": ["usbkick.sh", "kick"]},
+                {"seconds": 61.13, "phase": "usb", "fastboot_objects": 1},
+            ],
             "READY", True, True,
         )
-        assert fast_ok["dt_to_fastboot_s"] == 7.3
+        assert fast_ok["dt_to_fastboot_s"] == 52.17, fast_ok
+        assert fast_ok["pre_reset_to_reboot_s"] == 2.9, fast_ok
+        assert fast_ok["dt_post_last_kick_s"] == 0.03, fast_ok
 
         lan_log.unlink()
         plist.write_bytes(plistlib.dumps([]))
@@ -313,6 +321,34 @@ def run_tiered_lan_recovery():
         assert res5.returncode == 0, res5.stdout + res5.stderr
         ev5 = json.loads(sorted(set((root / "logs").glob("usb-attach-*.json")) - before_cd)[0].read_text())
         assert (ev5.get("cooldown_advisory") or {}).get("reason") == "clean_post_reboot_cooldown", ev5
+
+        # Phase 76: collect_cooldown_advisory forwards --auto-uptime to .py lan-rescue and attaches uptime + IOAccessory summary
+        lan_py_mock = root / "lan-rescue.py"
+        lan_py_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "assert '--auto-uptime' in sys.argv and 'preflight-host' in sys.argv, sys.argv\n"
+            "print(json.dumps({\n"
+            "  'usb_cooldown': {'safe_for_fastboot_without_replug': True, 'recommended_action': 'ready'},\n"
+            "  'auto_uptime': {'requested': True, 'resolved': True, 'uptime_s': 3138.0},\n"
+            "  'ioaccessory_usbc': {'available': True, 'front_usbc_connected': True, 'front_usbc_active_ports': ['Port-USB-C@6'], 'front_usbc_ports': [{'port': 'Port-USB-C@6', 'connection_count': 1167}]},\n"
+            "}))\n"
+        )
+        lan_py_mock.chmod(0o755)
+        old_override = os.environ.get("LAN_RESCUE_BIN")
+        try:
+            os.environ["LAN_RESCUE_BIN"] = str(lan_py_mock)
+            adv = mod.collect_cooldown_advisory(root)
+        finally:
+            if old_override is None:
+                os.environ.pop("LAN_RESCUE_BIN", None)
+            else:
+                os.environ["LAN_RESCUE_BIN"] = old_override
+        assert adv is not None, adv
+        assert adv.get("android_uptime_s") == 3138.0, adv
+        assert adv.get("front_usbc_connected") is True, adv
+        assert adv.get("front_usbc_active_ports") == ["Port-USB-C@6"], adv
+        assert adv.get("front_usbc_connection_counts") == {"Port-USB-C@6": 1167}, adv
 
         # DU-536: --require-usb-adb refuses blind LAN reboot-bootloader if wired USB ADB stays absent after usb-reset
         lan_log.unlink(missing_ok=True)

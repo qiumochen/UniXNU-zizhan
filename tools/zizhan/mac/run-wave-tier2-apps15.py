@@ -69,6 +69,17 @@ ROUNDTRIP_REVISIT_APPS: tuple[str, ...] = (
     "bundle:com.apple.mobileslideshow",
 )
 
+# Heavy third-party apps that need >2.5s on cold launch before their first non-black frame renders
+# (Phase 77 Wave 2 01-apps15-10.png caught bili-universal black splash at 2.5s).
+HEAVY_COLD_LAUNCH_APPS: frozenset[str] = frozenset(
+    {
+        "bundle:tv.danmaku.bilianime",
+        "bundle:com.xingin.discover",
+        "bundle:com.wuziqi.SenPlayer",
+        "bundle:com.tencent.xin",
+    }
+)
+
 
 def now_cst() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S CST")
@@ -402,6 +413,7 @@ RE_SMMU_BENIGN_VPU_FSR = re.compile(
 RE_METAL_OOM = re.compile(r"Metal2Vulkan Out of memory", re.IGNORECASE)
 RE_ZC_TAG = re.compile(r"PONG ZC:[^\n]*frames=(\d+)")
 RE_GPU_CLIENTS = re.compile(r"(?:PONG ADRENO|ZizhanGpuWindows)[^\n]*slot\s*=?\s*(\d+)")
+RE_GPU_CLIENT_WINDOW = re.compile(r"PONG ADRENO:\s*client\s+(\S+)\s+slot\s+(\d+)\s+window\s+(\d+)\s+MiB")
 RE_HEALTH_CRASHES = re.compile(r"\bCrashes:\s*(\d+)")
 
 
@@ -444,6 +456,11 @@ def analyze_tier2_klog(klog_text: str, *, early_klog_text: str = "") -> dict[str
     metal_oom_count = len(RE_METAL_OOM.findall(klog_text))
     zc_frames_max = max((int(m.group(1)) for m in RE_ZC_TAG.finditer(klog_text)), default=0)
     gpu_slots_seen = sorted({int(m.group(1)) for m in RE_GPU_CLIENTS.finditer(klog_text)})
+    heavy_client_windows: dict[str, dict[str, int]] = {}
+    for m in RE_GPU_CLIENT_WINDOW.finditer(klog_text):
+        cname, cslot, cmib = m.group(1), int(m.group(2)), int(m.group(3))
+        if cname in ("Photos", "MobileSlideShow", "Maps", "bili-universal", "backboardd"):
+            heavy_client_windows[cname] = {"slot": cslot, "window_mib": cmib}
 
     return {
         "ram_banks": ram_banks,
@@ -464,6 +481,7 @@ def analyze_tier2_klog(klog_text: str, *, early_klog_text: str = "") -> dict[str
         "zc_frames_max": zc_frames_max,
         "gpu_slots_seen_count": len(gpu_slots_seen),
         "gpu_slots_max_index": max(gpu_slots_seen) if gpu_slots_seen else -1,
+        "heavy_client_windows": heavy_client_windows,
     }
 
 
@@ -536,6 +554,7 @@ def run_tier2_apps15_session(
     apps: tuple[str, ...] = DEFAULT_APPS_15,
     revisit_apps: tuple[str, ...] = ROUNDTRIP_REVISIT_APPS,
     dwell_s: float = 2.5,
+    heavy_dwell_s: float = 5.5,
     revisit_dwell_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[str, dict[str, Any]]:
@@ -546,10 +565,16 @@ def run_tier2_apps15_session(
     apps_launched: list[dict[str, Any]] = []
     revisit_results: list[dict[str, Any]] = []
 
-    def _cap(name: str) -> dict[str, Any]:
+    def _cap(name: str, *, retry_black_s: float = 2.5) -> dict[str, Any]:
         dest = shots_dir / name
         r = zctl_fn(host, "shot", "--scale", "2", "-o", str(dest), timeout=25)
         info = analyze_png(dest) if getattr(r, "returncode", 1) == 0 else {"ok": False, "error": f"shot_rc={getattr(r, 'returncode', 1)}"}
+        if not info.get("ok") and dwell_s > 0 and retry_black_s > 0:
+            sleep_fn(retry_black_s)
+            r2 = zctl_fn(host, "shot", "--scale", "2", "-o", str(dest), timeout=25)
+            info2 = analyze_png(dest) if getattr(r2, "returncode", 1) == 0 else {"ok": False, "error": f"shot_rc={getattr(r2, 'returncode', 1)}"}
+            info2["retried_after_black"] = True
+            info = info2
         info["name"] = name
         shots.append(info)
         return info
@@ -583,12 +608,14 @@ def run_tier2_apps15_session(
     # Pass 1: Launch all 15 resident apps sequentially
     for idx, target in enumerate(apps, 1):
         r = zctl_fn(host, "open", target, timeout=25)
-        if dwell_s > 0:
-            sleep_fn(dwell_s)
+        wait_s = max(dwell_s, heavy_dwell_s) if (dwell_s > 0 and target in HEAVY_COLD_LAUNCH_APPS) else dwell_s
+        if wait_s > 0:
+            sleep_fn(wait_s)
         snap = _status_snap()
         apps_launched.append({
             "index": idx,
             "target": target,
+            "dwell_s": wait_s,
             "rc": int(getattr(r, "returncode", 1)),
             "batt_mv": snap.get("batt_mv"),
             "cpu_thermal_lvl": snap.get("cpu_thermal_lvl"),
@@ -673,6 +700,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=str(default_out))
     ap.add_argument("--stock-boot", default=str(default_stock))
     ap.add_argument("--dwell-s", type=float, default=2.5)
+    ap.add_argument("--heavy-dwell-s", type=float, default=5.5)
     ap.add_argument("--revisit-dwell-s", type=float, default=2.0)
     ap.add_argument("--min-cooldown-s", type=int, default=MIN_COOLDOWN_S)
     ap.add_argument("--max-batt-temp-c", type=float, default=MAX_BATT_TEMP_C)
@@ -822,6 +850,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=out_dir,
             zctl_fn=_zctl,
             dwell_s=args.dwell_s,
+            heavy_dwell_s=args.heavy_dwell_s,
             revisit_dwell_s=args.revisit_dwell_s,
         )
         summary.update(session_rep)

@@ -262,6 +262,82 @@ class TestRunWaveTier2Apps15(unittest.TestCase):
         w, h = mod._parse_jpeg_dimensions(fake_jpeg)
         self.assertEqual((w, h), (1080, 958))
 
+    def test_phase78_heavy_cold_launch_dwell_black_retry_and_dual_256m_parse(self) -> None:
+        mod = _load_mod()
+        # 1) Verify dual 256 MiB Photos + Maps slot extraction from klog
+        klog_v61 = _healthy_tier2_klog() + "\n".join(
+            [
+                "PONG ADRENO: client backboardd slot 0 window 640 MiB",
+                "PONG ADRENO: client Photos slot 3 window 256 MiB",
+                "PONG ADRENO: client Maps slot 4 window 256 MiB",
+                "PONG ADRENO: client bili-universal slot 7 window 128 MiB",
+            ]
+        ) + "\n"
+        st = mod.analyze_tier2_klog(klog_v61)
+        hw = st["heavy_client_windows"]
+        self.assertEqual(hw["Photos"], {"slot": 3, "window_mib": 256})
+        self.assertEqual(hw["Maps"], {"slot": 4, "window_mib": 256})
+        self.assertEqual(hw["bili-universal"], {"slot": 7, "window_mib": 128})
+
+        # 2) Verify heavy apps receive heavy_dwell_s and a transient black splash on 01-apps15-10.png
+        # recovers cleanly on the single bounded retry while persistent black still fails.
+        sleeps: list[float] = []
+        shot_calls: dict[str, int] = {}
+
+        def _make_zctl(transient_only: bool):
+            def _zctl(host: str, *args: str, timeout: float = 30.0):
+                cmd = args[0]
+                if cmd == "shot":
+                    out_p = Path(args[args.index("-o") + 1])
+                    n = shot_calls.get(out_p.name, 0) + 1
+                    shot_calls[out_p.name] = n
+                    is_black = ("apps15-10" in out_p.name) and (n == 1 or not transient_only)
+                    _make_png(out_p, 64, 64, (0, 0, 0) if is_black else (60, 120, 180))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "status":
+                    return SimpleNamespace(returncode=0, stdout='{"batt_mv":4300}', stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\n", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=klog_v61, stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+            return _zctl
+
+        with tempfile.TemporaryDirectory() as td:
+            _, rep = mod.run_tier2_apps15_session(
+                host="127.0.0.1",
+                out_dir=Path(td),
+                zctl_fn=_make_zctl(transient_only=True),
+                dwell_s=2.5,
+                heavy_dwell_s=5.5,
+                revisit_dwell_s=2.0,
+                sleep_fn=lambda s: sleeps.append(s),
+            )
+        self.assertTrue(rep["tier2_verdict"]["ok"], rep["tier2_verdict"])
+        bili_row = next(r for r in rep["apps_launched"] if r["target"] == "bundle:tv.danmaku.bilianime")
+        notes_row = next(r for r in rep["apps_launched"] if r["target"] == "bundle:com.apple.mobilenotes")
+        self.assertEqual(bili_row["dwell_s"], 5.5)
+        self.assertEqual(notes_row["dwell_s"], 2.5)
+        shot10 = next(s for s in rep["shots"] if s["name"] == "01-apps15-10.png")
+        self.assertTrue(shot10["ok"])
+        self.assertTrue(shot10.get("retried_after_black"))
+        self.assertEqual(shot_calls["01-apps15-10.png"], 2)
+
+        shot_calls.clear()
+        with tempfile.TemporaryDirectory() as td:
+            _, rep_fail = mod.run_tier2_apps15_session(
+                host="127.0.0.1",
+                out_dir=Path(td),
+                zctl_fn=_make_zctl(transient_only=False),
+                dwell_s=2.5,
+                heavy_dwell_s=5.5,
+                revisit_dwell_s=2.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertFalse(rep_fail["tier2_verdict"]["ok"])
+        self.assertFalse(rep_fail["tier2_verdict"]["checks"]["shots_valid_nonblack_ok"])
+        self.assertEqual(shot_calls["01-apps15-10.png"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

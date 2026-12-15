@@ -24,6 +24,13 @@ def main() -> int:
             cmd.insert(5, "-Wshorten-64-to-32")
         subprocess.run(cmd, check=True)
         subprocess.run([str(exe)], check=True)
+    probe = (HERE.parents[2] / "drivers/ArmDTPlatform/ZizhanOuterProbe.h").read_text()
+    assert "zizhan_outer_native_o2_should_clear_black(" in probe
+    fn_idx = probe.index("static int native_outer_present_swap(")
+    fn_end = probe.index("static int native_outer_present(", fn_idx)
+    fn_body = probe[fn_idx:fn_end]
+    assert "IOLockLock(fb_draw_lock);" in fn_body
+    assert "IOLockUnlock(fb_draw_lock);" in fn_body
     return 0
 
 

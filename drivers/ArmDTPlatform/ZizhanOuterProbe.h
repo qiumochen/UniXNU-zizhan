@@ -1161,8 +1161,14 @@ static void cover_desktop_worker(void *, wait_result_t) {
         rendered_view = 0;
         uint32_t open_sig = 0;
         if (!closed && init()) {
+          if (fb_draw_lock) {
+            IOLockLock(fb_draw_lock);
+          }
           rect(0, 0, 1080, 2520, 0xff000000u);
           __asm__ volatile("dsb sy" ::: "memory");
+          if (fb_draw_lock) {
+            IOLockUnlock(fb_draw_lock);
+          }
           open_sig = sample_misr_safe(true);
         }
         IOLog("ZIZHAN_OUTER_DESKTOP: SUMMARY blits=%u idle_skips=%u seq_first=%u seq_last=%u first_misr=%x last_misr=%x distinct_misrs=%u open_misr=%x\n",
@@ -1223,9 +1229,16 @@ static void cover_desktop_worker(void *, wait_result_t) {
         rendered_view = cur_view;
         seq_first = 0; seq_last = 0; blits = 0; idle_skips = 0;
         first_misr = 0; last_misr = 0; prev_misr = 0; distinct_misrs = 0;
-        if (native_frames_now == 0u) {
+        if (fb_draw_lock) {
+          IOLockLock(fb_draw_lock);
+        }
+        if (zizhan_outer_native_o2_should_clear_black(
+                outer_nat_mode, __atomic_load_n(&native_frames_presented, __ATOMIC_ACQUIRE))) {
           rect(0, 0, 1080, 2520, 0xff000000u);
           __asm__ volatile("dsb sy" ::: "memory");
+        }
+        if (fb_draw_lock) {
+          IOLockUnlock(fb_draw_lock);
         }
         IOLog("ZIZHAN_OUTER_DESKTOP: ACTIVE viewport=1080x2520@native mode=O-%u pill=0\n", outer_nat_mode);
       }
@@ -1358,41 +1371,57 @@ static int native_outer_present_swap(const uint8_t *pixels, uint32_t w, uint32_t
     __atomic_sub_fetch(&native_present_busy, 1u, __ATOMIC_RELEASE);
     return 0;
   }
-  uint32_t prev_vx = 0u, prev_vy = 0u, prev_vw = ZIZHAN_OUTER_NATIVE_W, prev_vh = ZIZHAN_OUTER_NATIVE_H;
-  zizhan_outer_native_unpack_viewport(
-      __atomic_load_n(&native_vp_packed, __ATOMIC_ACQUIRE), &prev_vx, &prev_vy, &prev_vw, &prev_vh);
-  const uint32_t was_cleared = __atomic_load_n(&native_vp_cleared, __ATOMIC_ACQUIRE);
-  int need_clear = (was_cleared == 0u) ? 1 : 0;
-  if (!need_clear && dst_rect != nullptr && dst_rect[2] > 0 && dst_rect[3] > 0) {
-    if ((uint32_t)dst_rect[0] != prev_vx || (uint32_t)dst_rect[1] != prev_vy ||
-        (uint32_t)dst_rect[2] != prev_vw || (uint32_t)dst_rect[3] != prev_vh) {
-      need_clear = 1;
-    }
-  }
   const uint32_t sc_q8 = cover_scale_q8();
   uint32_t vx = 0u, vy = 0u, vw = ZIZHAN_OUTER_NATIVE_W, vh = ZIZHAN_OUTER_NATIVE_H;
-  const uint32_t rows = zizhan_outer_native_blit_swap_bgra(
-      pixels, stride, w, h, src_rect,
-      fb_va + (0xb8fc9900ull & 0xfffull), ZIZHAN_OUTER_NATIVE_STRIDE,
-      ZIZHAN_OUTER_NATIVE_W, ZIZHAN_OUTER_NATIVE_H, dst_rect,
-      sc_q8, need_clear, &vx, &vy, &vw, &vh);
-  if (rows == 0u) {
-    __atomic_sub_fetch(&native_present_busy, 1u, __ATOMIC_RELEASE);
-    return 0;
+  uint32_t rows = 0u;
+  uint32_t logged_n = 0u;
+  if (fb_draw_lock) {
+    IOLockLock(fb_draw_lock);
   }
-  __asm__ volatile("dsb sy" ::: "memory");
   if (zizhan_outer_native_o2_can_present(
           1u,
           __atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE),
           __atomic_load_n(&active_view, __ATOMIC_ACQUIRE),
           __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE))) {
-    __atomic_store_n(&native_vp_packed, zizhan_outer_native_pack_viewport(vx, vy, vw, vh), __ATOMIC_RELEASE);
-    __atomic_store_n(&native_vp_cleared, 1u, __ATOMIC_RELEASE);
-    const uint32_t n = __atomic_add_fetch(&native_frames_presented, 1u, __ATOMIC_RELAXED);
-    if (n <= 4u || (n % 300u) == 0u) {
-      IOLog("ZIZHAN_OUTER_NATIVE: frame #%u %ux%u stride=%u dst=%u,%u %ux%u rows=%u scale_q8=%u\n",
-            n, w, h, stride, vx, vy, vw, vh, rows, sc_q8);
+    uint32_t prev_vx = 0u, prev_vy = 0u, prev_vw = ZIZHAN_OUTER_NATIVE_W, prev_vh = ZIZHAN_OUTER_NATIVE_H;
+    zizhan_outer_native_unpack_viewport(
+        __atomic_load_n(&native_vp_packed, __ATOMIC_ACQUIRE), &prev_vx, &prev_vy, &prev_vw, &prev_vh);
+    const uint32_t was_cleared = __atomic_load_n(&native_vp_cleared, __ATOMIC_ACQUIRE);
+    int need_clear = (was_cleared == 0u) ? 1 : 0;
+    if (!need_clear && dst_rect != nullptr && dst_rect[2] > 0 && dst_rect[3] > 0) {
+      if ((uint32_t)dst_rect[0] != prev_vx || (uint32_t)dst_rect[1] != prev_vy ||
+          (uint32_t)dst_rect[2] != prev_vw || (uint32_t)dst_rect[3] != prev_vh) {
+        need_clear = 1;
+      }
     }
+    rows = zizhan_outer_native_blit_swap_bgra(
+        pixels, stride, w, h, src_rect,
+        fb_va + (0xb8fc9900ull & 0xfffull), ZIZHAN_OUTER_NATIVE_STRIDE,
+        ZIZHAN_OUTER_NATIVE_W, ZIZHAN_OUTER_NATIVE_H, dst_rect,
+        sc_q8, need_clear, &vx, &vy, &vw, &vh);
+    if (rows != 0u) {
+      __asm__ volatile("dsb sy" ::: "memory");
+      if (zizhan_outer_native_o2_can_present(
+              1u,
+              __atomic_load_n(&lid_closed, __ATOMIC_ACQUIRE),
+              __atomic_load_n(&active_view, __ATOMIC_ACQUIRE),
+              __atomic_load_n(&system_asleep, __ATOMIC_ACQUIRE))) {
+        __atomic_store_n(&native_vp_packed, zizhan_outer_native_pack_viewport(vx, vy, vw, vh), __ATOMIC_RELEASE);
+        __atomic_store_n(&native_vp_cleared, 1u, __ATOMIC_RELEASE);
+        logged_n = __atomic_add_fetch(&native_frames_presented, 1u, __ATOMIC_ACQ_REL);
+      }
+    }
+  }
+  if (fb_draw_lock) {
+    IOLockUnlock(fb_draw_lock);
+  }
+  if (rows == 0u) {
+    __atomic_sub_fetch(&native_present_busy, 1u, __ATOMIC_RELEASE);
+    return 0;
+  }
+  if (logged_n != 0u && (logged_n <= 4u || (logged_n % 300u) == 0u)) {
+    IOLog("ZIZHAN_OUTER_NATIVE: frame #%u %ux%u stride=%u dst=%u,%u %ux%u rows=%u scale_q8=%u\n",
+          logged_n, w, h, stride, vx, vy, vw, vh, rows, sc_q8);
   }
   __atomic_sub_fetch(&native_present_busy, 1u, __ATOMIC_RELEASE);
   return 1;

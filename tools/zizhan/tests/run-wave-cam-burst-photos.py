@@ -227,6 +227,31 @@ class TestRunWaveCamBurstPhotos(unittest.TestCase):
         rep_crash, _ = _run_mock(_healthy_cam_klog(), health_rc=1)
         self.assertFalse(rep_crash["cam_burst_verdict"]["checks"]["zero_redline_and_zero_crash_ok"])
 
+        # Phase 74: non-blocking analyticsd telemetry_bg crashes (ui_core=0, health_rc=0, doctor PASS)
+        # must NOT false-fail zero_redline_and_zero_crash_ok, while ui_core>0 MUST fail.
+        v_tel = mod.evaluate_cam_burst_verdict(
+            klog_stats=mod.analyze_cam_burst_klog(_healthy_cam_klog()),
+            thumb_updated=True,
+            photos_report={"photos_opened": True, "delete_confirmed": True, "recover_confirmed": True},
+            health_rc=0,
+            health_text="Crashes: 3\nDaemon split:  ui_core=0 telemetry_bg=3 (non-blocking)\n",
+            doctor_report={"verdict": "PASS", "redlines": {"total_redline_hits": 0}},
+        )
+        self.assertTrue(v_tel["ok"], v_tel)
+        self.assertEqual(v_tel["ui_core_crashes"], 0)
+        self.assertEqual(v_tel["telemetry_bg_crashes"], 3)
+
+        v_core = mod.evaluate_cam_burst_verdict(
+            klog_stats=mod.analyze_cam_burst_klog(_healthy_cam_klog()),
+            thumb_updated=True,
+            photos_report={"photos_opened": True, "delete_confirmed": True, "recover_confirmed": True},
+            health_rc=0,
+            health_text="Crashes: 4\nDaemon split:  ui_core=1 telemetry_bg=3 (non-blocking)\n",
+            doctor_report={"verdict": "PASS", "redlines": {"total_redline_hits": 0}},
+        )
+        self.assertFalse(v_core["ok"])
+        self.assertFalse(v_core["checks"]["zero_redline_and_zero_crash_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

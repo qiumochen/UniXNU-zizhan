@@ -827,6 +827,7 @@ def main() -> int:
     ap.add_argument("--android-uptime", type=float, default=None, help="Optional Android uptime_s for same-boot heavy-ADB detection")
     ap.add_argument("--auto-uptime", action="store_true", help="With preflight-host, query LAN rescue /status when --android-uptime is omitted (DU-641)")
     ap.add_argument("--check-wired-adb", action="store_true", help="With preflight-host, probe local wired USB ADB devices (DU-538)")
+    ap.add_argument("--force", action="store_true", help="With recover-usb, bypass already_visible short-circuit and force /usb-reset + /reboot (clears ABL auto-return state)")
     args = ap.parse_args()
 
     if args.action == "preflight-host":
@@ -903,22 +904,28 @@ def main() -> int:
         print(json.dumps({"host": host, "http": code, "response": body}, ensure_ascii=False))
         return 0 if code == 200 and body.get("ok") else 1
 
-    # recover-usb: 1) soft-reset Android dwc3 USB gadget; 2) if still absent, reboot Android cleanly
-    if usb_device_visible():
+    # recover-usb: 1) soft-reset Android dwc3 USB gadget; 2) if still absent (or --force), reboot Android cleanly
+    if not args.force and usb_device_visible():
         print(json.dumps({"ok": True, "step": "already_visible"}))
         return 0
     code, body = http_call(host, args.port, token, "POST", "/usb-reset", timeout=5.0)
     print(f"LAN_RESCUE: /usb-reset http={code} resp={body}", flush=True)
-    for _ in range(12):
-        time.sleep(1.0)
-        if usb_device_visible():
-            print("LAN_RESCUE: USB recovered via soft dwc3 gadget reset", flush=True)
-            return 0
+    if args.force:
+        time.sleep(3.0)
+    else:
+        for _ in range(12):
+            time.sleep(1.0)
+            if usb_device_visible():
+                print("LAN_RESCUE: USB recovered via soft dwc3 gadget reset", flush=True)
+                return 0
     code, body = http_call(host, args.port, token, "POST", "/reboot", timeout=5.0)
     if not (code == 200 and body.get("ok")):
         print(f"LAN_RESCUE: /reboot failed http={code} resp={body}", file=sys.stderr)
         return 1
     _record_clean_reboot_marker()
+    if args.force:
+        print(json.dumps({"ok": True, "step": "forced_usb_reset_and_reboot", "host": host}, ensure_ascii=False))
+        return 0
     print(f"LAN_RESCUE: /reboot http={code} resp={body}; waiting up to 75s for USB", flush=True)
     for _ in range(75):
         time.sleep(1.0)

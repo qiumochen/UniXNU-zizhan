@@ -17,12 +17,14 @@ Runs 12 x 5-minute rounds (~60 min) on a silent iPadOS boot (zizhan_pulse_dry=1 
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -32,8 +34,30 @@ WT = Path(__file__).resolve().parents[3]
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _write_json_atomic(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def default_src_root() -> Path:
     return Path(os.environ.get("ZIZHAN_SRC", str(Path.home() / "zizhan")))
+
+
+def default_stock_boot(src: Path) -> Path:
+    return src.parent / "backup/2026-11-21-m3/boot_b.stock.img"
 
 
 def load_token(src: Path, token_file: str = "") -> str:
@@ -51,6 +75,16 @@ def load_zctl():
     return mod
 
 
+def load_orchestrator():
+    spec = importlib.util.spec_from_file_location(
+        "post_replug_orch_soak60", WT / "tools/zizhan/mac/post-replug-orchestrator.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def req(host: str, port: int, token: str, method: str, path: str, timeout: float = 15.0) -> tuple[int, bytes]:
     r = urllib.request.Request(
         f"http://{host}:{port}{path}",
@@ -61,8 +95,11 @@ def req(host: str, port: int, token: str, method: str, path: str, timeout: float
         with OPENER.open(r, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except OSError as e:
+        try:
+            return e.code, e.read()
+        finally:
+            e.close()
+    except (OSError, http.client.HTTPException) as e:
         return 0, str(e).encode()
 
 
@@ -217,11 +254,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--initial-wait-s", type=float, default=25.0)
     ap.add_argument("--no-camera-sweep", action="store_true")
     ap.add_argument("--reboot-android", action="store_true")
+    ap.add_argument(
+        "--return-android-hardened",
+        action="store_true",
+        help="Use Phase 69 return_to_android_from_ios() pure-RAM boot_b.stock.img return after soak",
+    )
+    ap.add_argument("--stock-boot", default="", help="Path to stock Android boot_b.stock.img for hardened return")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
     src = default_src_root()
+    stock_boot = Path(args.stock_boot) if args.stock_boot else default_stock_boot(src)
     out_dir = Path(args.out_dir) if args.out_dir else (src / "work/ipa-compat-1210/du80-soak60")
     out_dir.mkdir(parents=True, exist_ok=True)
     token = load_token(src, args.token_file)
@@ -238,11 +282,17 @@ def main(argv: list[str] | None = None) -> int:
                     "max_thermal": args.max_thermal,
                     "min_mv": args.min_mv,
                     "no_camera_sweep": bool(args.no_camera_sweep),
+                    "return_android_hardened": bool(args.return_android_hardened),
+                    "stock_boot": str(stock_boot),
                     "out": str(out_dir),
                 }
             )
         )
         return 0
+
+    if args.return_android_hardened and not stock_boot.is_file():
+        print(f"[SOAK60] ERROR: --return-android-hardened requires existing stock boot image: {stock_boot}", file=sys.stderr)
+        return 2
 
     zctl = load_zctl()
     explicit_host = bool(args.host)
@@ -330,6 +380,11 @@ def main(argv: list[str] | None = None) -> int:
                 req(host, args.port, token, "POST", "/api/input?op=fold&state=open")
                 if args.app_dwell_s > 0:
                     time.sleep(min(2.5, args.app_dwell_s))
+                st_unfold = get_status(host, args.port, token)
+                if st_unfold.get("lid_closed") == 1:
+                    req(host, args.port, token, "POST", "/api/input?op=fold&state=open")
+                    if args.app_dwell_s > 0:
+                        time.sleep(min(2.0, args.app_dwell_s))
                 req(host, args.port, token, "POST", "/api/input?op=fold&state=auto")
                 if args.app_dwell_s > 0:
                     time.sleep(min(1.5, args.app_dwell_s))
@@ -430,13 +485,16 @@ def main(argv: list[str] | None = None) -> int:
             f"(elapsed={series[-1]['elapsed_s']}s mv={series[-1]['batt_mv']} reconn={reconn_s}s) ===",
             flush=True,
         )
-        (out_dir / "soak60-checkpoint.json").write_text(
-            json.dumps({"rounds_completed": len(series), "rounds_target": args.rounds, "series": series}, indent=2) + "\n",
-            encoding="utf-8",
+        _write_json_atomic(
+            out_dir / "soak60-checkpoint.json",
+            {"rounds_completed": len(series), "rounds_target": args.rounds, "series": series},
         )
 
     klog_bytes = pull_full_klog(host, args.port, token, out_dir / "klog.txt") if host_alive else 0
     print(f"[SOAK60] pulled klog.txt bytes={klog_bytes} host_alive={host_alive}", flush=True)
+    klog_doctor_verdict: str | None = None
+    klog_doctor_redline_hits: int | None = None
+    telemetry_bg_hits: int | None = None
     if klog_bytes > 0:
         subprocess.run(
             [
@@ -450,6 +508,19 @@ def main(argv: list[str] | None = None) -> int:
             ],
             check=False,
         )
+        doc_path = out_dir / "klog-doctor.json"
+        if doc_path.is_file():
+            try:
+                doc = json.loads(doc_path.read_text(encoding="utf-8"))
+                klog_doctor_verdict = doc.get("overall_verdict") or doc.get("verdict")
+                rl = doc.get("redlines") or {}
+                if "total_redline_hits" in rl:
+                    klog_doctor_redline_hits = int(rl["total_redline_hits"])
+                bd = doc.get("daemon_crash_breakdown") or rl.get("daemon_crash_breakdown") or {}
+                if "telemetry_bg_hits" in bd:
+                    telemetry_bg_hits = int(bd["telemetry_bg_hits"])
+            except Exception:
+                pass
         vw = subprocess.run(
             [sys.executable, str(WT / "tools/zizhan/mac/zctl.py"), "verify-wave", str(out_dir), "--json"],
             capture_output=True,
@@ -459,8 +530,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         if vw.stdout.strip():
             (out_dir / "verify-wave.json").write_text(vw.stdout, encoding="utf-8")
+    health_rc: int | None = None
+    health_verdict: str | None = None
+    health_telemetry_bg_crashes: int | None = None
     if host_alive:
-        subprocess.run(
+        hp = subprocess.run(
             [
                 sys.executable,
                 str(WT / "tools/zizhan/mac/zctl.py"),
@@ -472,8 +546,24 @@ def main(argv: list[str] | None = None) -> int:
                 "--save-dir",
                 str(out_dir / "health"),
             ],
+            capture_output=True,
+            text=True,
             check=False,
         )
+        health_rc = int(hp.returncode)
+        if hp.stdout or hp.stderr:
+            (out_dir / "health" / "health.txt").parent.mkdir(parents=True, exist_ok=True)
+            (out_dir / "health" / "health.txt").write_text(hp.stdout + hp.stderr, encoding="utf-8")
+            print(hp.stdout, end="", flush=True)
+        hjson = out_dir / "health" / "health.json"
+        if hjson.is_file():
+            try:
+                hdoc = json.loads(hjson.read_text(encoding="utf-8"))
+                health_verdict = hdoc.get("verdict")
+                if "telemetry_bg_crash_count" in hdoc:
+                    health_telemetry_bg_crashes = int(hdoc["telemetry_bg_crash_count"])
+            except Exception:
+                pass
     report = {
         "schema": "zizhan-du80-soak60-v1",
         "rounds_completed": len(series),
@@ -484,14 +574,48 @@ def main(argv: list[str] | None = None) -> int:
         "hb_ok": hb_ok,
         "hb_fail": hb_fail,
         "klog_bytes": klog_bytes,
+        "klog_doctor_verdict": klog_doctor_verdict,
+        "klog_doctor_redline_hits": klog_doctor_redline_hits,
+        "telemetry_bg_hits": telemetry_bg_hits,
+        "health_rc": health_rc,
+        "health_verdict": health_verdict,
+        "health_telemetry_bg_crashes": health_telemetry_bg_crashes,
         "series": series,
     }
-    (out_dir / "soak60-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_json_atomic(out_dir / "soak60-report.json", report)
     (out_dir / "soak60-report.md").write_text(format_report_markdown(report), encoding="utf-8")
-    if args.reboot_android and host_alive and not abort_reason:
+
+    return_android_ok: bool | None = None
+    if args.return_android_hardened:
+        print(f"[SOAK60] Phase 69 hardened return to stock Android ({stock_boot})...", flush=True)
+        try:
+            orch = load_orchestrator()
+            ret = orch.return_to_android_from_ios(
+                src_root=src,
+                stock_boot=stock_boot,
+                host=host if host_alive else None,
+                env=dict(os.environ, ZIZHAN_SRC=str(src)),
+            )
+            report["return_android"] = ret
+            return_android_ok = bool(ret.get("return_android_ok"))
+            print(
+                f"[SOAK60] hardened return ok={return_android_ok} via={ret.get('return_via')} "
+                f"dt={ret.get('return_android_s')}s",
+                flush=True,
+            )
+        except Exception as exc:
+            report["return_android"] = {"return_android_ok": False, "return_error": repr(exc)}
+            return_android_ok = False
+            print(f"[SOAK60] hardened return error: {exc!r}", flush=True)
+        _write_json_atomic(out_dir / "soak60-report.json", report)
+    elif args.reboot_android and host_alive and not abort_reason:
         print("[SOAK60] requesting clean reboot to Android...", flush=True)
         req(host, args.port, token, "POST", "/api/reboot?target=android", timeout=10.0)
-    return 0 if (not abort_reason and len(series) == args.rounds) else 1
+
+    ok = (not abort_reason) and (len(series) == args.rounds)
+    if args.return_android_hardened and return_android_ok is not True:
+        ok = False
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

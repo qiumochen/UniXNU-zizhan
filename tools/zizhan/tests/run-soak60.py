@@ -268,6 +268,154 @@ class RunSoak60Tests(unittest.TestCase):
         finally:
             mod.get_status = orig_gs
 
+    def test_phase72_hardened_return_and_nonblocking_telemetry_health(self) -> None:
+        mod = _load_mod("run_soak60_p72", SCRIPT)
+        state = {
+            "token": "mock-soak60-p72-token-0123456789abcdef",
+            "zc_tag": 200,
+            "return_calls": [],
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def _auth(self) -> bool:
+                if self.headers.get("Authorization") != f"Bearer {state['token']}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return False
+                return True
+
+            def do_GET(self) -> None:
+                if not self._auth():
+                    return
+                if self.path.startswith("/api/status"):
+                    state["zc_tag"] += 10
+                    body = json.dumps({
+                        "ok": True,
+                        "uptime_ms": 90000,
+                        "inner_display_pwr": 1,
+                        "lid_closed": 0,
+                        "batt_soc_pct": 100,
+                        "batt_mv": 4380,
+                        "batt_ma": 0,
+                        "cpu_thermal_lvl": 0,
+                        "gpu_thermal_lvl": 0,
+                        "zc_flipped_tag": state["zc_tag"],
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/api/klog"):
+                    if "since=0" in self.path:
+                        payload = (
+                            b"Darwin Kernel Version 24.6.0\n"
+                            b"ZIZHAN_STANDBY_BW: sleep-sync-boost -> MM0=6247d09f:1\n"
+                            b"com.apple.xpc.launchd|com.apple.analyticsd: service exited due to SIGSEGV | sent by exc handler[0]\n"
+                            b"[System Event] [100000000] [INFO] [Subsystem: iopmrd] [Event: Start Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 1, msg 1, tag 1\n"
+                            b"[System Event] [102400000] [INFO] [Subsystem: iopmrd] [Event: Finish Power State Trans.] (ON_STATE->SLEEP_STATE, 9->0, 0x40c2) gen 1, msg 1, tag 1\n"
+                        )
+                        self.send_response(200)
+                        self.send_header("X-Zizhan-Next-Seq", str(len(payload)))
+                        self.send_header("X-Zizhan-Total-Seq", str(len(payload)))
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    else:
+                        self.send_response(200)
+                        self.send_header("X-Zizhan-Next-Seq", "0")
+                        self.send_header("X-Zizhan-Total-Seq", "0")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+                if self.path.startswith("/api/screenshot"):
+                    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 600
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                if not self._auth():
+                    return
+                body = b'{"ok":true}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        orig_load_orch = mod.load_orchestrator
+        orig_env = os.environ.get("ZIZHAN_SRC")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tok_f = root / "work/.zizhan-dbg-token"
+                tok_f.parent.mkdir(parents=True)
+                tok_f.write_text(state["token"] + "\n", encoding="utf-8")
+                stock_f = root / "boot_b.stock.img"
+                stock_f.write_bytes(b"ANDROID!" + b"\x00" * 64)
+                out_dir = root / "p72-run"
+
+                class FakeOrch:
+                    def return_to_android_from_ios(self, *, src_root, stock_boot, host, env=None):
+                        state["return_calls"].append((str(src_root), str(stock_boot), host))
+                        return {
+                            "return_android_ok": True,
+                            "return_via": "fastboot_stock_boot",
+                            "return_android_s": 21.5,
+                            "return_reboot_attempts": 1,
+                        }
+
+                mod.load_orchestrator = lambda: FakeOrch()
+                os.environ["ZIZHAN_SRC"] = str(root)
+                rc = mod.main([
+                    "--host", "127.0.0.1",
+                    "--port", str(port),
+                    "--token-file", str(tok_f),
+                    "--rounds", "1",
+                    "--round-s", "0.05",
+                    "--app-dwell-s", "0",
+                    "--post-stop-s", "0",
+                    "--sleep-wait-s", "0",
+                    "--reconnect-timeout-s", "1.0",
+                    "--hb-interval-s", "0.02",
+                    "--return-android-hardened",
+                    "--stock-boot", str(stock_f),
+                    "--out-dir", str(out_dir),
+                ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(state["return_calls"]), 1)
+                self.assertEqual(state["return_calls"][0][1], str(stock_f))
+                rep = json.loads((out_dir / "soak60-report.json").read_text(encoding="utf-8"))
+                self.assertEqual(rep["klog_doctor_verdict"], "PASS")
+                self.assertEqual(rep["klog_doctor_redline_hits"], 0)
+                self.assertGreaterEqual(rep["telemetry_bg_hits"], 1)
+                self.assertEqual(rep["health_rc"], 0)
+                self.assertEqual(rep["health_verdict"], "PASS")
+                self.assertTrue(rep["return_android"]["return_android_ok"])
+                self.assertEqual(rep["return_android"]["return_via"], "fastboot_stock_boot")
+        finally:
+            mod.load_orchestrator = orig_load_orch
+            if orig_env is None:
+                os.environ.pop("ZIZHAN_SRC", None)
+            else:
+                os.environ["ZIZHAN_SRC"] = orig_env
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

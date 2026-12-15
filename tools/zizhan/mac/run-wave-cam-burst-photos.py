@@ -426,6 +426,267 @@ def detect_lit_button_in_diff(
     return {"found": True, "cx": chosen["cx"], "cy": chosen["cy"], "pixels": chosen["pixels"], "clusters": clusters}
 
 
+def detect_settings_switch_state(
+    png_path: Path,
+    row_cy: int,
+    *,
+    x_min: int = 680,
+    x_max: int = 1055,
+    band_half_h: int = 20,
+) -> dict[str, Any]:
+    """Inspect a Settings row's UISwitch color band to determine ON (green) vs OFF state."""
+    try:
+        w, h, rgb = decode_png_rgb(png_path)
+    except Exception as exc:
+        return {"ok": False, "is_on": False, "error": str(exc)}
+    xa = max(0, min(w - 1, int(x_min)))
+    xb = max(xa + 1, min(w, int(x_max)))
+    ya = max(0, min(h - 1, int(row_cy) - band_half_h))
+    yb = max(ya + 1, min(h, int(row_cy) + band_half_h))
+
+    green_xs: list[int] = []
+    green_ys: list[int] = []
+    knob_xs: list[int] = []
+    knob_ys: list[int] = []
+    for y in range(ya, yb):
+        row_base = y * w * 3
+        for x in range(xa, xb):
+            off = row_base + x * 3
+            r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+            # iOS/iPadOS UISwitch ON track green (~(52,199,89) light / (48,209,88) dark)
+            if g >= 145 and (g - r) >= 55 and (g - b) >= 40:
+                green_xs.append(x)
+                green_ys.append(y)
+            # UISwitch circular white knob
+            if r >= 220 and g >= 220 and b >= 220:
+                knob_xs.append(x)
+                knob_ys.append(y)
+
+    if len(green_xs) >= 24:
+        gx0, gx1 = min(green_xs), max(green_xs)
+        gy0, gy1 = min(green_ys), max(green_ys)
+        cx = int(round((gx0 + gx1) * 0.5))
+        cy = int(round((gy0 + gy1) * 0.5))
+        return {
+            "ok": True,
+            "is_on": True,
+            "green_pixels": len(green_xs),
+            "knob_pixels": len(knob_xs),
+            "cx": cx,
+            "cy": cy,
+        }
+    cx = int(round((min(knob_xs) + max(knob_xs)) * 0.5)) if len(knob_xs) >= 16 else int(round((xa + xb) * 0.5))
+    cy = int(round((min(knob_ys) + max(knob_ys)) * 0.5)) if len(knob_ys) >= 16 else int(row_cy)
+    return {
+        "ok": True,
+        "is_on": False,
+        "green_pixels": len(green_xs),
+        "knob_pixels": len(knob_xs),
+        "cx": cx,
+        "cy": cy,
+    }
+
+
+def is_recently_deleted_locked(items: list[dict[str, Any]]) -> bool:
+    """Return True when iPadOS Photos Recently Deleted shows the passcode lock screen."""
+    lock_markers = (
+        "输入密码查看此相簿",
+        "查看相簿",
+        "View Album",
+        "Use Passcode to View",
+        "Enter Passcode to View",
+        "已锁定",
+    )
+    return find_ocr_target(items, lock_markers, x_min=300) is not None
+
+
+def find_photos_passcode_switch_label(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Locate the '使用密码' / 'Use Passcode' toggle label in Settings -> Apps -> Photos."""
+    labels = (
+        "使用密码",
+        "Use Passcode",
+        "使用面容 ID",
+        "使用面容ID",
+        "Use Face ID",
+        "使用触控 ID",
+        "使用触控ID",
+        "Use Touch ID",
+    )
+    return find_ocr_target(items, labels, x_min=320, y_min=80, y_max=920)
+
+
+def disable_photos_passcode_lock_via_settings(
+    *,
+    host: str,
+    cap_fn: Callable[..., tuple[Path, dict[str, Any], list[dict[str, Any]]]],
+    tap_fn: Callable[[int, int], Any],
+    swipe_fn: Callable[[int, int, int, int, int], Any],
+    zctl_fn: Callable[..., Any],
+    slp_fn: Callable[[float], None],
+) -> dict[str, Any]:
+    """Open Settings -> Apps -> Photos and turn off '使用密码' / 'Use Passcode' idempotently."""
+    info: dict[str, Any] = {
+        "attempted": True,
+        "opened_photos_settings": False,
+        "switch_label": None,
+        "initial_is_on": None,
+        "toggled": False,
+        "final_is_on": None,
+        "blocked_by_auth": False,
+        "disabled_ok": False,
+        "trace": [],
+    }
+    photos_page_markers = (
+        "使用密码",
+        "Use Passcode",
+        "使用面容",
+        "Use Face ID",
+        "使用触控",
+        "Use Touch ID",
+        "已隐藏",
+        "Hidden Album",
+        "显示“已隐藏”相簿",
+        "共享相簿",
+        "Shared Albums",
+        "自动播放视频",
+        "Auto-Play Videos",
+        "查看完整 HDR",
+        "View Full HDR",
+    )
+
+    def _on_photos_settings(ocr_items: list[dict[str, Any]]) -> bool:
+        return find_ocr_target(ocr_items, photos_page_markers, x_min=320) is not None
+
+    # 1. Try direct prefs URL first (`prefs:root=PHOTOS` via `pane:PHOTOS`), then fallback to sidebar Apps -> Photos.
+    zctl_fn(host, "open", "pane:PHOTOS", timeout=20)
+    slp_fn(3.2)
+    p_set, _, ocr_set = cap_fn("16s1-settings-photos-direct.png", run_ocr=True)
+    on_photos = _on_photos_settings(ocr_set)
+    info["trace"].append({"step": "open_pane_photos", "on_photos": on_photos})
+
+    if not on_photos:
+        # Open Settings explicitly if needed, then navigate left sidebar -> App / Apps -> Photos
+        if find_ocr_target(ocr_set, ("设置", "Settings", "通用", "General", "App", "Apps"), x_max=400) is None:
+            zctl_fn(host, "open", "bundle:com.apple.Preferences", timeout=20)
+            slp_fn(3.0)
+            p_set, _, ocr_set = cap_fn("16s2-settings-root.png", run_ocr=True)
+            on_photos = _on_photos_settings(ocr_set)
+
+        # Scroll left sidebar down to find 'App' / 'Apps' (or direct '照片' on older layout)
+        apps_entry = None
+        for idx in range(5):
+            if on_photos:
+                break
+            direct_photos = find_ocr_target(ocr_set, ("照片", "Photos"), x_max=340, y_min=80, y_max=920, exact=True)
+            if direct_photos is not None:
+                info["trace"].append({"step": "tap_sidebar_photos", "xy": [int(direct_photos["cx"]), int(direct_photos["cy"])]})
+                tap_fn(int(direct_photos["cx"]), int(direct_photos["cy"]))
+                slp_fn(2.2)
+                p_set, _, ocr_set = cap_fn("16s3-settings-photos-pane.png", run_ocr=True)
+                on_photos = _on_photos_settings(ocr_set)
+                break
+            apps_entry = find_ocr_target(ocr_set, ("App", "Apps"), x_max=340, y_min=100, y_max=920, exact=True)
+            if apps_entry is not None:
+                break
+            swipe_fn(160, 820, 160, 180, 260)
+            slp_fn(1.4)
+            p_set, _, ocr_set = cap_fn(f"16s2b-settings-sidebar-scroll{idx + 1}.png", run_ocr=True)
+
+        if not on_photos and apps_entry is not None:
+            info["trace"].append({"step": "tap_apps", "xy": [int(apps_entry["cx"]), int(apps_entry["cy"])]})
+            tap_fn(int(apps_entry["cx"]), int(apps_entry["cy"]))
+            slp_fn(2.0)
+            p_set, _, ocr_set = cap_fn("16s3-settings-apps-list.png", run_ocr=True)
+            # Phase 77 live layout: iPadOS 18 Settings -> Apps renders the alphabetical app list in
+            # the RIGHT detail pane (x >= 360), with an A..Z/# index bar at x=1065 (M at y=477,
+            # Z at y~790 for Chinese '照片' / P at y~549 for English 'Photos').
+            is_zh_settings = find_ocr_target(ocr_set, ("默认 App", "设置", "相机", "通用"), x_max=1040) is not None
+            idx_target = find_ocr_target(
+                ocr_set, ("Z",) if is_zh_settings else ("P",), x_min=1030, y_min=150, y_max=860, exact=True
+            )
+            idx_xy = (int(idx_target["cx"]), int(idx_target["cy"])) if idx_target else ((1065, 790) if is_zh_settings else (1065, 549))
+            info["trace"].append({"step": "tap_apps_index", "xy": list(idx_xy), "zh": is_zh_settings, "ocr": bool(idx_target)})
+            tap_fn(idx_xy[0], idx_xy[1])
+            slp_fn(1.4)
+            p_set, _, ocr_set = cap_fn("16s3a-settings-apps-index-jump.png", run_ocr=True)
+
+            # Search right detail pane (x_min=360, x_max=1020) for '照片' / 'Photos', scrolling right pane if needed
+            for idx in range(6):
+                ph_row = find_ocr_target(ocr_set, ("照片", "Photos"), x_min=360, x_max=1020, y_min=80, y_max=920, exact=True)
+                if ph_row is not None:
+                    info["trace"].append({"step": "tap_apps_photos", "xy": [int(ph_row["cx"]), int(ph_row["cy"])]})
+                    tap_fn(int(ph_row["cx"]), int(ph_row["cy"]))
+                    slp_fn(2.2)
+                    p_set, _, ocr_set = cap_fn("16s4-settings-photos-pane.png", run_ocr=True)
+                    on_photos = _on_photos_settings(ocr_set)
+                    break
+                swipe_fn(700, 820, 700, 220, 240)
+                slp_fn(1.2)
+                p_set, _, ocr_set = cap_fn(f"16s3b-settings-apps-scroll{idx + 1}.png", run_ocr=True)
+
+    info["opened_photos_settings"] = on_photos
+    if not on_photos:
+        return info
+
+    # 2. Scroll the right-hand Photos detail pane to find '使用密码' / 'Use Passcode' toggle
+    sw_label = find_photos_passcode_switch_label(ocr_set)
+    for idx in range(5):
+        if sw_label is not None:
+            break
+        swipe_fn(700, 800, 700, 240, 260)
+        slp_fn(1.4)
+        p_set, _, ocr_set = cap_fn(f"16s5-settings-photos-scroll{idx + 1}.png", run_ocr=True)
+        sw_label = find_photos_passcode_switch_label(ocr_set)
+
+    if sw_label is None:
+        info["trace"].append({"step": "passcode_switch_not_found"})
+        return info
+
+    info["switch_label"] = sw_label.get("text")
+    row_cy = int(sw_label["cy"])
+    sw_state = detect_settings_switch_state(p_set, row_cy)
+    info["initial_switch_state"] = sw_state
+    info["initial_is_on"] = bool(sw_state.get("is_on"))
+    info["trace"].append({"step": "found_passcode_switch", "label": sw_label.get("text"), "row_cy": row_cy, "state": sw_state})
+
+    if not sw_state.get("is_on"):
+        # Idempotent: already OFF
+        info["final_is_on"] = False
+        info["disabled_ok"] = True
+        return info
+
+    # Tap the ON switch to turn it OFF
+    tx, ty = int(sw_state["cx"]), int(sw_state["cy"])
+    info["toggled"] = True
+    info["trace"].append({"step": "tap_passcode_switch", "xy": [tx, ty]})
+    tap_fn(tx, ty)
+    slp_fn(2.2)
+    p_after, _, ocr_after = cap_fn("16s6-settings-photos-after-toggle.png", run_ocr=True)
+
+    auth_prompt = find_ocr_target(
+        ocr_after,
+        ("输入密码", "Enter Passcode", "需要密码", "Passcode Required", "验证失败", "Authentication"),
+        y_min=80,
+    )
+    sw_label_after = find_photos_passcode_switch_label(ocr_after)
+    after_cy = int(sw_label_after["cy"]) if sw_label_after is not None else row_cy
+    sw_after = detect_settings_switch_state(p_after, after_cy)
+    info["final_switch_state"] = sw_after
+    info["final_is_on"] = bool(sw_after.get("is_on"))
+
+    if auth_prompt is not None and bool(sw_after.get("is_on")):
+        info["blocked_by_auth"] = True
+        info["auth_prompt_text"] = auth_prompt.get("text")
+        cancel_auth = find_ocr_target(ocr_after, ("取消", "Cancel"), y_min=80)
+        if cancel_auth is not None:
+            tap_fn(int(cancel_auth["cx"]), int(cancel_auth["cy"]))
+            slp_fn(1.0)
+        info["disabled_ok"] = False
+    else:
+        info["disabled_ok"] = not bool(sw_after.get("is_on"))
+    return info
+
+
 class VisionOcrHelper:
     """Optional pre-compiled macOS Vision OCR helper (gracefully disabled off-macOS)."""
 
@@ -1135,6 +1396,51 @@ def run_cam_burst_photos_session(
                 _slp(2.0)
                 _, _, ocr_rd = _cap("16b-recently-deleted-unlocked.png", run_ocr=True)
 
+            # Phase 77: If iPadOS 18 Recently Deleted remains locked under no-passcode keybag,
+            # open Settings -> Apps -> Photos to turn off '使用密码' / 'Use Passcode' idempotently,
+            # then return to Photos.app and refresh Recently Deleted.
+            if is_recently_deleted_locked(ocr_rd) and ocr_fn is not None:
+                zctl_fn(host, "keepalive", "360", timeout=15)
+                set_unlock = disable_photos_passcode_lock_via_settings(
+                    host=host,
+                    cap_fn=_cap,
+                    tap_fn=_tap,
+                    swipe_fn=_swipe,
+                    zctl_fn=zctl_fn,
+                    slp_fn=_slp,
+                )
+                photos_rep["settings_passcode_unlock"] = set_unlock
+                photos_rep["steps_trace"].append({
+                    "step": "settings_disable_photos_passcode",
+                    "opened": set_unlock.get("opened_photos_settings"),
+                    "disabled_ok": set_unlock.get("disabled_ok"),
+                    "blocked_by_auth": set_unlock.get("blocked_by_auth"),
+                })
+                zctl_fn(host, "open", "bundle:com.apple.mobileslideshow", timeout=20)
+                _slp(2.5)
+                _, _, ocr_rd = _cap("16c-photos-after-settings-unlock.png", run_ocr=True)
+                if is_recently_deleted_locked(ocr_rd) and set_unlock.get("disabled_ok"):
+                    # Bounce off another sidebar item (e.g. '个人收藏' / '重复项目' / '最近存储') and back to force VC reload
+                    bounce = find_ocr_target(
+                        ocr_rd,
+                        ("个人收藏", "Favorites", "最近存储", "Recently Saved", "视频", "Videos"),
+                        x_max=340,
+                        y_min=80,
+                        y_max=900,
+                    )
+                    if bounce is not None:
+                        _tap(int(bounce["cx"]), int(bounce["cy"]))
+                        _slp(1.5)
+                    rd_again = find_ocr_target(ocr_rd, ("最近删除", "Recently Deleted"), x_max=340, y_min=80, y_max=920)
+                    if rd_again is not None:
+                        _tap(int(rd_again["cx"]), int(rd_again["cy"]))
+                        _slp(2.2)
+                    else:
+                        _tap(*rxy)
+                        _slp(2.2)
+                    _, _, ocr_rd = _cap("16d-recently-deleted-refreshed.png", run_ocr=True)
+
+            photos_rep["recently_deleted_locked"] = is_recently_deleted_locked(ocr_rd)
             photos_rep["recently_deleted_opened"] = (
                 find_ocr_target(ocr_rd, ("最近删除", "Recently Deleted", "选择", "Select")) is not None
             )
@@ -1144,16 +1450,41 @@ def run_cam_burst_photos_session(
             if rd_sel is not None:
                 _tap(int(rd_sel["cx"]), int(rd_sel["cy"]))
                 _slp(1.6)
-                _, _, ocr_rd_sel = _cap("17-recently-deleted-select.png", run_ocr=True)
+                p_rd_sel, _, ocr_rd_sel = _cap("17-recently-deleted-select.png", run_ocr=True)
                 rec_all = find_confirm_action_target(ocr_rd_sel, action="recover", y_min=100, y_max=950)
                 if rec_all is None:
-                    # Select first two deleted items in Recently Deleted grid (usually top-left or bottom-left)
-                    _tap(400, 260)
+                    # Prefer OCR video-duration badges inside the Recently Deleted grid (x >= 340),
+                    # falling back to top-left and lower grid cells.
+                    rd_badges = [b for b in parse_video_duration_badges(ocr_rd_sel, max_y=860) if int(b.get("cx", 0)) >= 340]
+                    if len(rd_badges) >= 2:
+                        rb1, rb2 = rd_badges[-1], rd_badges[-2]
+                        rp1 = (max(350, int(rb1["cx"]) - 30), max(120, int(rb1["cy"]) - 42))
+                        rp2 = (max(350, int(rb2["cx"]) - 30), max(120, int(rb2["cy"]) - 42))
+                    else:
+                        rp1, rp2 = (400, 260), (520, 260)
+                    _tap(*rp1)
                     _slp(0.6)
-                    _tap(520, 260)
+                    _tap(*rp2)
                     _slp(1.2)
-                    _, _, ocr_rd_sel = _cap("17b-recently-deleted-picked.png", run_ocr=True)
+                    p_rd_picked, _, ocr_rd_sel = _cap("17b-recently-deleted-picked.png", run_ocr=True)
                     rec_all = find_confirm_action_target(ocr_rd_sel, action="recover", y_min=100, y_max=950)
+                    if rec_all is None and parse_selected_count(ocr_rd_sel) == 0 and ocr_fn is not None:
+                        _tap(400, 780)
+                        _slp(0.6)
+                        _tap(520, 780)
+                        _slp(1.2)
+                        p_rd_picked, _, ocr_rd_sel = _cap("17c-recently-deleted-picked-retry.png", run_ocr=True)
+                        rec_all = find_confirm_action_target(ocr_rd_sel, action="recover", y_min=100, y_max=950)
+                    if rec_all is None and ocr_fn is not None:
+                        # On iPadOS 18, Recover may sit inside bottom-right '...' action menu after selecting items
+                        rd_bot = detect_lit_button_in_diff(
+                            p_rd_sel, p_rd_picked, roi_norm=PHOTOS_BOTTOM_BAR_ROI_NORM, prefer_rightmost=True
+                        )
+                        if rd_bot.get("found"):
+                            _tap(int(rd_bot["cx"]), int(rd_bot["cy"]))
+                            _slp(1.4)
+                            _, _, ocr_rd_menu = _cap("17d-recently-deleted-more-menu.png", run_ocr=True)
+                            rec_all = find_confirm_action_target(ocr_rd_menu, action="recover", y_min=100, y_max=950)
 
                 if rec_all is not None:
                     photos_rep["steps_trace"].append({"step": "tap_recover", "xy": [int(rec_all["cx"]), int(rec_all["cy"])], "text": rec_all.get("text")})
@@ -1168,8 +1499,13 @@ def run_cam_burst_photos_session(
                         _slp(2.5)
                     _cap("19-recently-deleted-after-recover.png", run_ocr=True)
 
-            # Return to main Photos library
+            # Return to main Photos library (scroll left sidebar back to top if '照片'/'Library' was scrolled out)
             lib_btn = find_ocr_target(ocr_sidebar, ("照片", "Library"), x_max=420, y_min=60, y_max=220)
+            if lib_btn is None and ocr_fn is not None:
+                _swipe(120, 260, 120, 820, ms=260)
+                _slp(1.4)
+                _, _, ocr_sb_top = _cap("19b-photos-sidebar-top.png", run_ocr=True)
+                lib_btn = find_ocr_target(ocr_sb_top, ("照片", "Library"), x_max=340, y_min=60, y_max=260)
             if lib_btn is not None:
                 _tap(int(lib_btn["cx"]), int(lib_btn["cy"]))
                 _slp(2.2)

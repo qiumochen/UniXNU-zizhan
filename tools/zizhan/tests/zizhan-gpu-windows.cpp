@@ -80,7 +80,18 @@ static void check_kinds(void)
     assert(kindOf("mediaanalysisd-serv") == KindLight);
     assert(kindOf("cameracaptured") == KindLight);
     assert(kindOf("mediaserverd") == KindLight);
+    assert(kindOf("mediaplaybackd") == KindLight);
+    assert(kindOf("MobileNotes") == KindLight);
+    assert(kindOf("Files") == KindLight);
+    assert(kindOf("Preferences") == KindLight);
+    assert(kindOf("MobileCal") == KindLight);
+    assert(kindOf("Reminders") == KindLight);
+    assert(kindOf("MobileTimer") == KindLight);
+    assert(kindOf("Calculator") == KindLight);
+    assert(kindOf("Weather") == KindLight);
+    assert(kindOf("Shortcuts") == KindLight);
     assert(kindOf("SpringBoard") == KindOther);
+    assert(kindOf("MobileSafari") == KindOther);
     assert(kindOf("WeChat") == KindOther);
     assert(kindOf("com.apple.WebKi") == KindOther);
     assert(kindOf("SBRenderer") == KindOther);
@@ -347,6 +358,57 @@ static void check_du441_100_cycle_heavy_app_never_downgrades(void)
     assert(taken[0] && taken[1] && taken[2] && !taken[3]);
 }
 
+// Replay Phase 76 Wave 1 DU-176 live 15-app launch order: previously MobileNotes & Files occupied
+// 128 MiB slots 6..7 while Photos took 256 MiB slot 3, forcing Maps into 64 MiB slot 14 (peak 63/64
+// SIGABRT on revisit). With lightweight stock apps routed to KindLight (64 MiB), Maps keeps a
+// >=128 MiB window and all 24 live clients are admitted with zero slot rejections.
+static void check_phase77_du176_apps15_maps_keeps_128m(void)
+{
+    bool taken[kSlots] = {};
+    assert(take("backboardd", taken) == 0);
+    assert(take("cameracaptured", taken) >= 8);
+    assert(take("SpringBoard", taken) == 4);
+    assert(take("WidgetRenderer_Defa", taken) >= 8);
+    assert(take("FitnessWidget", taken) >= 8);
+    assert(take("PhotosPosterProvide", taken) >= 8);
+    assert(take("PhotosReliveWidget", taken) >= 8);
+    assert(take("SBRendererService", taken) == 2);
+    assert(take("MobileSafari", taken) == 5);
+    assert(take("com.apple.WebKit.GP", taken) == 1);
+
+    const unsigned s_notes = take("MobileNotes", taken);
+    const unsigned s_files = take("Files", taken);
+    assert(s_notes >= 8 && kWindows[s_notes].bytes == (64ull << 20));
+    assert(s_files >= 8 && kWindows[s_files].bytes == (64ull << 20));
+
+    const unsigned s_photos = take("Photos", taken);
+    assert(s_photos == 3 && kWindows[s_photos].bytes == (256ull << 20));
+
+    const unsigned s_prefs = take("Preferences", taken);
+    assert(s_prefs >= 8 && kWindows[s_prefs].bytes == (64ull << 20));
+
+    const unsigned s_mapkit = take("com.apple.MapKit.Sn", taken);
+    assert(s_mapkit >= 8 && kWindows[s_mapkit].bytes == (64ull << 20));
+
+    const unsigned s_maps = take("Maps", taken);
+    assert(s_maps >= 3 && s_maps <= 7 && kWindows[s_maps].bytes >= (128ull << 20));
+
+    const char *rest_light[] = {"mediaplaybackd", "MobileCal", "Reminders", "MobileTimer"};
+    for (const char *nm : rest_light) {
+        const unsigned sl = take(nm, taken);
+        assert(sl >= 8 && kWindows[sl].bytes == (64ull << 20));
+    }
+
+    const unsigned s_bili = take("bili-universal", taken);
+    assert(s_bili >= 4 && s_bili <= 7 && kWindows[s_bili].bytes == (128ull << 20));
+
+    const char *rest_apps[] = {"discover", "SenPlayer", "WeChat", "ZizhanCompatSuite", "ZizhanInstaller"};
+    for (const char *nm : rest_apps) {
+        const unsigned sa = take(nm, taken);
+        assert(sa != kNone);
+    }
+}
+
 int main(void)
 {
     check_layout();
@@ -359,6 +421,7 @@ int main(void)
     check_du260_oom_degradation_priority();
     check_photos_256m_multitask_isolation();
     check_du441_100_cycle_heavy_app_never_downgrades();
+    check_phase77_du176_apps15_maps_keeps_128m();
     puts("PASS zizhan-gpu-windows: 26 disjoint 32-bit windows (768/512/384/256/4x128/18x64 MiB), "
          "1000-step churn + DU-260 OOM priority + Photos 256 MiB KindHeavy zero-leak, "
          "WebKit GPU -> 512 MiB, SBRendererService -> 384 MiB");

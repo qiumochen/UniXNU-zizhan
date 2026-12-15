@@ -128,8 +128,11 @@ static inline Kind kindOf(const char *name)
         equalsExact(name, "Maps")) {
         return KindHeavy;
     }
-    /* Resident background/widget/poster/helper daemons peak well below 64 MiB; route them to the
-     * 64 MiB tier first so foreground apps preserve the 128/256 MiB windows. */
+    /* Resident background/widget/poster/helper daemons and measured low-peak lightweight stock
+     * utility apps (Phase 76 Wave 1 DU-176 klog + historical peaks: MobileNotes <= 32 MiB,
+     * Files/Preferences/MobileCal/Reminders/MobileTimer/Calculator/Weather/Shortcuts/mediaplaybackd
+     * well below 64 MiB) route to the 64 MiB tier first so foreground heavy/ordinary apps (Maps,
+     * Photos, Camera, Safari, Bilibili, etc.) preserve the 128/256 MiB windows under 15-app concurrency. */
     if (hasPrefix(name, "WidgetRenderer", 14) ||
         hasPrefix(name, "PhotosPoster", 12) ||
         hasPrefix(name, "PhotosRelive", 12) ||
@@ -143,7 +146,17 @@ static inline Kind kindOf(const char *name)
         hasPrefix(name, "com.apple.MapKit", 16) ||
         hasPrefix(name, "MTLAssetUpgrader", 16) ||
         hasPrefix(name, "cameracaptured", 14) ||
-        hasPrefix(name, "mediaserverd", 12)) {
+        hasPrefix(name, "mediaserverd", 12) ||
+        hasPrefix(name, "mediaplaybackd", 14) ||
+        hasPrefix(name, "MobileNotes", 11) ||
+        equalsExact(name, "Files") ||
+        hasPrefix(name, "Preferences", 11) ||
+        hasPrefix(name, "MobileCal", 9) ||
+        hasPrefix(name, "Reminders", 9) ||
+        hasPrefix(name, "MobileTimer", 11) ||
+        equalsExact(name, "Calculator") ||
+        equalsExact(name, "Weather") ||
+        hasPrefix(name, "Shortcuts", 9)) {
         return KindLight;
     }
     return KindOther;

@@ -15,14 +15,15 @@
  * The address space is unchanged (the wider IOVA context stays rejected, see PongAdrenoCp.cpp); this only
  * moves unused backboardd space to the two clients that actually ran out:
  *
- *   slot 0      768 MiB  backboardd (render server; 2.09x its largest recorded peak)
+ *   slot 0      640 MiB  backboardd (render server; 1.74x its largest recorded peak 367 MiB, +273 MiB headroom)
  *   slot 1      512 MiB  WebKit GPU process first
  *   slot 2      384 MiB  SBRendererService first
- *   slot 3      256 MiB  heavy fallback (Maps peaked at 207 MiB)
- *   slots 4-7   128 MiB  4x foreground ordinary/heavy apps first
- *   slots 8-25   64 MiB  18x lightweight system daemons (KindLight) first & multitasking expansion
+ *   slots 3-4   256 MiB  2x heavy foreground apps (Photos + Maps concurrent revisit: Phase 77 klog proved Maps
+ *                        peaked at 127 of 128 MiB -> SIGABRT while Photos held the sole 256 MiB slot)
+ *   slots 5-7   128 MiB  3x foreground ordinary apps first (SpringBoard, MobileSafari, third-party heavy)
+ *   slots 8-25   64 MiB  18x lightweight system daemons/utilities (KindLight) first & multitasking expansion
  *
- * Total = 768 + 512 + 384 + 256 + 4*128 + 18*64 = 3584 MiB ([0x20000000, 0x100000000), exact 64 MiB
+ * Total = 640 + 512 + 384 + 2*256 + 3*128 + 18*64 = 3584 MiB ([0x20000000, 0x100000000), exact 64 MiB
  * aligned, disjoint). Raising concurrency from 16 -> 26 (+62.5%) prevents DU-06 multitasking
  * kIOReturnNoSpace (0xe00002d5) black screens when 10+ background system services coexist with
  * multiple third-party apps. Pure constants and picker: host-tested by zizhan-gpu-windows.cpp. */
@@ -38,12 +39,12 @@ constexpr unsigned long long kApertureStart = 0x20000000ull;   /* below: CP/firm
 constexpr unsigned long long kApertureEnd = 0x100000000ull;    /* 32-bit IOVA context */
 
 constexpr Window kWindows[kSlots] = {
-    {0x20000000ull, 0x30000000ull},   /* 0: backboardd, 768 MiB */
-    {0x50000000ull, 0x20000000ull},   /* 1: WebKit GPU, 512 MiB */
-    {0x70000000ull, 0x18000000ull},   /* 2: SBRendererService, 384 MiB */
-    {0x88000000ull, 0x10000000ull},   /* 3: heavy fallback, 256 MiB */
-    {0x98000000ull, 0x08000000ull},   /* 4..7: 4x 128 MiB */
-    {0xA0000000ull, 0x08000000ull},
+    {0x20000000ull, 0x28000000ull},   /* 0: backboardd, 640 MiB */
+    {0x48000000ull, 0x20000000ull},   /* 1: WebKit GPU, 512 MiB */
+    {0x68000000ull, 0x18000000ull},   /* 2: SBRendererService, 384 MiB */
+    {0x80000000ull, 0x10000000ull},   /* 3..4: 2x 256 MiB (KindHeavy: Photos + Maps) */
+    {0x90000000ull, 0x10000000ull},
+    {0xA0000000ull, 0x08000000ull},   /* 5..7: 3x 128 MiB */
     {0xA8000000ull, 0x08000000ull},
     {0xB0000000ull, 0x08000000ull},
     {0xB8000000ull, 0x04000000ull},   /* 8..25: 18x 64 MiB */
@@ -69,16 +70,16 @@ enum Kind : unsigned { KindOther = 0, KindWeb = 1, KindRenderer = 2, KindLight =
 
 /* Search orders (slot 0 is the render server's and is decided by the caller). */
 constexpr unsigned char kOrderOther[kSlots - 1] = {
-    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 3, 2, 1};
+    5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 4, 3, 2, 1};
 constexpr unsigned char kOrderLight[kSlots - 1] = {
-    8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 4, 5, 6, 7, 3, 2, 1};
+    8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 5, 6, 7, 4, 3, 2, 1};
 constexpr unsigned char kOrderWeb[kSlots - 1] = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
 constexpr unsigned char kOrderRenderer[kSlots - 1] = {
     2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
-/* Heavy native graphics apps (Photos/MobileSlideShow, Maps, Camera) search the 256 MiB slot 3
- * first so multitasking across 15+ background apps cannot force Photos into a 64 MiB slot
- * (2026-12-11 Wave B2 klog: Photos peak 63 of 64 MiB -> native-metal OutOfMemory(Device)). */
+/* Heavy native graphics apps (Photos/MobileSlideShow, Maps) search both 256 MiB slots 3..4
+ * first so Photos and Maps can stay resident concurrently without forcing either into a 128/64 MiB
+ * slot (Phase 77 DU-176 klog: Maps peaked at 127 of 128 MiB -> VectorKit null buffer SIGABRT). */
 constexpr unsigned char kOrderHeavy[kSlots - 1] = {
     3, 4, 5, 6, 7, 2, 1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
 
@@ -201,8 +202,9 @@ static inline unsigned pick(const char *name, const bool *taken)
 
 static_assert(kWindows[0].start == kApertureStart, "first window starts above the CP/firmware buffers");
 static_assert(kWindows[kSlots - 1].start + kWindows[kSlots - 1].bytes == kApertureEnd, "last window ends at 4 GiB");
-static_assert(kWindows[0].bytes == 768ull << 20 && kWindows[1].bytes == 512ull << 20 &&
-              kWindows[2].bytes == 384ull << 20 && kWindows[3].bytes == 256ull << 20,
+static_assert(kWindows[0].bytes == 640ull << 20 && kWindows[1].bytes == 512ull << 20 &&
+              kWindows[2].bytes == 384ull << 20 && kWindows[3].bytes == 256ull << 20 &&
+              kWindows[4].bytes == 256ull << 20,
               "large windows as documented");
 
 }  // namespace zizhan_gpu_windows

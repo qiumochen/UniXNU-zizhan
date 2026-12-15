@@ -584,6 +584,34 @@ def main() -> None:
                 assert pf_dwc3["usb_cooldown"]["recommended_action"] == "check_wired_usb_or_replug"
             finally:
                 lr_mod.probe_wired_adb_devices = orig_probe_adb
+
+            # Phase 74: recover-usb --force bypasses already_visible, calls /usb-reset + /reboot, and refreshes marker
+            seen.clear()
+            marker_p = root / "work/.zizhan-last-android-reboot"
+            if marker_p.exists():
+                marker_p.unlink()
+            r_force = subprocess.run(
+                [
+                    "python3",
+                    str(SCRIPT),
+                    "recover-usb",
+                    "--force",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(tok_file),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert r_force.returncode == 0, r_force.stdout + r_force.stderr
+            assert ("POST", "/usb-reset") in seen and ("POST", "/reboot") in seen, seen
+            assert "forced_usb_reset_and_reboot" in r_force.stdout, r_force.stdout
+            assert marker_p.is_file() and int(marker_p.read_text(encoding="utf-8").strip()) > 0
     finally:
         srv.shutdown()
         srv.server_close()

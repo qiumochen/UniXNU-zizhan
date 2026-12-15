@@ -650,10 +650,24 @@ def evaluate_cam_burst_verdict(
 ) -> dict[str, Any]:
     """Evaluate DU-173 & DU-234 outcomes strictly without inflating partial steps."""
     doc_verdict = str(doctor_report.get("overall_verdict") or doctor_report.get("verdict") or "")
-    redlines = doctor_report.get("redlines") or []
-    redline_hits = sum(1 for r in redlines if isinstance(r, dict) and r.get("status") == "FAIL")
+    redlines = doctor_report.get("redlines")
+    if isinstance(redlines, dict):
+        redline_hits = int(redlines.get("total_redline_hits", 0))
+    elif isinstance(redlines, list):
+        redline_hits = sum(1 for r in redlines if isinstance(r, dict) and r.get("status") == "FAIL")
+    else:
+        redline_hits = 0 if doc_verdict == "PASS" else 1
     crashes_m = re.search(r"Crashes:\s*(\d+)", health_text or "")
     crash_count = int(crashes_m.group(1)) if crashes_m else (-1 if health_rc != 0 else 0)
+    # Phase 68 parity: non-blocking Apple telemetry daemon crashes (`analyticsd`, `ui_core=0`)
+    # do not fail health (`health_rc == 0`); strict failure applies to any `ui_core > 0` crash.
+    split_m = re.search(r"Daemon split:\s*ui_core=(\d+)\s+telemetry_bg=(\d+)", health_text or "")
+    if split_m:
+        ui_core_crashes = int(split_m.group(1))
+        telemetry_bg_crashes = int(split_m.group(2))
+    else:
+        ui_core_crashes = crash_count
+        telemetry_bg_crashes = 0
 
     burst_10x_ok = (
         klog_stats.get("camera_ready_count", 0) >= 1
@@ -674,7 +688,7 @@ def evaluate_cam_burst_verdict(
     photos_recover_ok = bool(photos_report.get("recover_confirmed"))
     zero_redline_ok = (
         health_rc == 0
-        and crash_count == 0
+        and ui_core_crashes == 0
         and doc_verdict == "PASS"
         and redline_hits == 0
     )
@@ -693,6 +707,8 @@ def evaluate_cam_burst_verdict(
         "du234_ok": du234_dual_track_ok and zero_redline_ok,
         "checks": checks,
         "crash_count": crash_count,
+        "ui_core_crashes": ui_core_crashes,
+        "telemetry_bg_crashes": telemetry_bg_crashes,
         "doctor_verdict": doc_verdict,
         "redline_hits": redline_hits,
     }
@@ -877,29 +893,42 @@ def run_cam_burst_photos_session(
         cancel_btn = find_ocr_target(ocr_sel_mode, ("取消", "Cancel"), y_max=100)
         photos_rep["select_entered"] = (cancel_btn is not None) or (ocr_fn is None)
 
-        # Pick 2 grid cells right above `最近的日子` (or default full row y=380)
-        recent_hdr = find_ocr_target(ocr_photos, ("最近的日子", "最近日子", "Recent Days"), y_min=200, y_max=760)
-        if recent_hdr is not None:
-            row1_y = max(180, int(recent_hdr["cy"]) - 180)
-            row2_y = max(180, int(recent_hdr["cy"]) - 82)
+        # Pick 2 populated grid cells in iPadOS 18 Select mode (the full-screen Library grid
+        # shifts downward once `最近的日子` collapses: cells sit in y=580..875, with the bottom
+        # row around y=835). Prefer live OCR video-duration badges in `11-photos-select-mode.png`
+        # (offset up-left into the thumbnail center), falling back to full middle/bottom rows.
+        sel_badges = parse_video_duration_badges(ocr_sel_mode)
+        if len(sel_badges) >= 2:
+            b1, b2 = sel_badges[-1], sel_badges[-2]
+            pick1 = (max(60, int(b1["cx"]) - 30), max(120, int(b1["cy"]) - 42))
+            pick2 = (max(60, int(b2["cx"]) - 30), max(120, int(b2["cy"]) - 42))
+            row1_y, row2_y = pick1[1], 635
         else:
-            row1_y, row2_y = 380, 478
+            pick1, pick2 = (540, 830), (640, 830)
+            row1_y, row2_y = 830, 635
 
-        _tap(246, row1_y)
+        _tap(*pick1)
         _slp(0.6)
-        _tap(344, row1_y)
+        _tap(*pick2)
         _slp(1.4)
         p_picked, _, ocr_picked = _cap("12-photos-2-selected.png", run_ocr=True)
         sel_cnt = parse_selected_count(ocr_picked)
         if sel_cnt == 0 and ocr_fn is not None:
-            _tap(246, row2_y)
+            _tap(540, row2_y)
             _slp(0.6)
-            _tap(344, row2_y)
+            _tap(640, row2_y)
             _slp(1.4)
             p_picked, _, ocr_picked = _cap("12b-photos-2-selected-retry.png", run_ocr=True)
             sel_cnt = parse_selected_count(ocr_picked)
         photos_rep["selected_count"] = sel_cnt
-        photos_rep["steps_trace"].append({"step": "pick_2_items", "row1_y": row1_y, "row2_y": row2_y, "selected_count": sel_cnt})
+        photos_rep["steps_trace"].append({
+            "step": "pick_2_items",
+            "pick1": list(pick1),
+            "pick2": list(pick2),
+            "row1_y": row1_y,
+            "row2_y": row2_y,
+            "selected_count": sel_cnt,
+        })
 
         # Locate Trash icon: OCR text first, then newly-lit toolbar cluster diff, then fallback
         trash_ocr = find_ocr_target(ocr_picked, ("删除", "Delete"), y_min=80)
@@ -988,6 +1017,15 @@ def run_cam_burst_photos_session(
                     rd_btn = find_ocr_target(ocr_sidebar, ("最近删除", "Recently Deleted"), x_max=480)
 
         if rd_btn is not None:
+            # Phase 74 live lesson: when `最近删除` sits near the bottom Home indicator (y > 850),
+            # scroll the sidebar slightly upward first and re-OCR so the tap cannot land on `已隐藏`.
+            if int(rd_btn["cy"]) > 850 and ocr_fn is not None:
+                _swipe(150, 760, 150, 380, ms=260)
+                _slp(1.4)
+                _, _, ocr_sidebar_safe = _cap("15d-photos-sidebar-safe-scroll.png", run_ocr=True)
+                rd_btn_safe = find_ocr_target(ocr_sidebar_safe, ("最近删除", "Recently Deleted"), x_max=480)
+                if rd_btn_safe is not None:
+                    rd_btn = rd_btn_safe
             rxy = (int(rd_btn["cx"]), int(rd_btn["cy"]))
             photos_rep["steps_trace"].append({"step": "open_recently_deleted", "xy": list(rxy), "text": rd_btn.get("text")})
             _tap(*rxy)

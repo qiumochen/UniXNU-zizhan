@@ -215,6 +215,13 @@ WAVE_CATALOG: list[dict[str, Any]] = [
         "needs_special_image": False,
     },
     {
+        "id": "wave-phase74-tier2-apps15",
+        "title": "gpu-v59 (phase74-v59-tier2-silent, zizhan_mem_tier=2) U-04 Tier 2 10,207 MiB + 15-App Resident Soak (DU-176)",
+        "items": ["DU-176"],
+        "estimated_min": 8,
+        "needs_special_image": True,
+    },
+    {
         "id": "soak60",
         "title": "Hardened 60-Minute Mixed Endurance Soak (12x5m)",
         "items": ["DU-80", "DU-134", "DU-159"],

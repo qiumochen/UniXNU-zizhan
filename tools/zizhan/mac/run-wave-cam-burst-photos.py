@@ -505,10 +505,86 @@ def find_ocr_target(
     return None
 
 
-def parse_photos_item_count(items: list[dict[str, Any]]) -> int | None:
-    """Extract Photos library total count (e.g. '21个项目', '31张照片') from OCR items."""
+def find_confirm_action_target(
+    items: list[dict[str, Any]],
+    *,
+    action: str,
+    y_min: int = 100,
+    y_max: int = 920,
+) -> dict[str, Any] | None:
+    """Locate the clickable destructive/confirm button inside an iPadOS Photos popover/sheet.
+
+    Filters out descriptive header sentences (e.g. '这些视频将从图库中删除。',
+    '删除”中保留30天。', 'will be deleted') and prefers short action labels
+    ('删除2个视频', '删除2个项目', '删除', '恢复2个视频', 'Delete 2 Videos', 'Recover')
+    sitting lowest in the popover (`max cy`).
+    """
+    if action == "delete":
+        strict_re = re.compile(
+            r"^(?:删除(?:\s*\d+\s*(?:个项目|张照片|个视频|项)|照片|视频|项目)?|Delete(?:\s+\d+\s+(?:Items?|Photos?|Videos?)|\s+(?:Photo|Video|Item))?)$",
+            re.IGNORECASE,
+        )
+        kw_tokens = ("删除", "Delete")
+        desc_tokens = ("将从", "保留", "最近删除", "。 ", "。", "will be", "30 day", "30天", "图库中", "已选择")
+    else:
+        strict_re = re.compile(
+            r"^(?:全部恢复|恢复(?:\s*\d+\s*(?:个项目|张照片|个视频|项)|照片|视频|项目)?|Recover(?:\s+All|\s+\d+\s+(?:Items?|Photos?|Videos?)|\s+(?:Photo|Video|Item))?)$",
+            re.IGNORECASE,
+        )
+        kw_tokens = ("全部恢复", "恢复", "Recover All", "Recover")
+        desc_tokens = ("将恢复", "。 ", "。", "will be", "图库中", "已选择")
+
+    strict_hits: list[dict[str, Any]] = []
+    fallback_hits: list[dict[str, Any]] = []
     for it in items:
         txt = str(it.get("text", "")).strip()
+        cx = int(it.get("cx", -1))
+        cy = int(it.get("cy", -1))
+        if not (0 <= cx <= 10000 and y_min <= cy <= y_max):
+            continue
+        if any(dt in txt for dt in desc_tokens):
+            continue
+        if strict_re.fullmatch(txt):
+            strict_hits.append(it)
+        elif len(txt) <= 18 and any(kw in txt for kw in kw_tokens):
+            fallback_hits.append(it)
+
+    pool = strict_hits or fallback_hits
+    if not pool:
+        return None
+    # The actual confirm button sits below any explanatory text inside the popover/sheet.
+    pool.sort(key=lambda d: (int(d.get("cy", 0)), -len(str(d.get("text", "")))), reverse=True)
+    return pool[0]
+
+
+def is_photos_sidebar_visible(items: list[dict[str, Any]]) -> bool:
+    """Return True if the iPadOS Photos left sidebar is already expanded on screen."""
+    sidebar_markers = (
+        "最近删除",
+        "Recently Deleted",
+        "更多项目",
+        "Utilities",
+        "固定精选集",
+        "Pinned Collections",
+        "已隐藏",
+        "Hidden",
+        "最近存储",
+        "最近查看",
+        "最近编辑",
+        "导入项目",
+    )
+    return find_ocr_target(items, sidebar_markers, x_max=320, y_min=60) is not None
+
+
+def parse_photos_item_count(items: list[dict[str, Any]]) -> int | None:
+    """Extract Photos library total count (e.g. '51个项目', '31张照片') from header OCR items."""
+    for it in items:
+        txt = str(it.get("text", "")).strip()
+        cy = it.get("cy")
+        if cy is not None and int(cy) > 220:
+            continue
+        if any(prefix in txt for prefix in ("已选择", "删除", "恢复", "Selected", "Delete", "Recover")):
+            continue
         m = re.search(r"(\d+)\s*(?:个项目|项|张照片|个视频|Items?|Photos?)", txt)
         if m:
             return int(m.group(1))
@@ -892,6 +968,9 @@ def run_cam_burst_photos_session(
         p_sel_mode, _, ocr_sel_mode = _cap("11-photos-select-mode.png", run_ocr=True)
         cancel_btn = find_ocr_target(ocr_sel_mode, ("取消", "Cancel"), y_max=100)
         photos_rep["select_entered"] = (cancel_btn is not None) or (ocr_fn is None)
+        if count_before is None:
+            count_before = parse_photos_item_count(ocr_sel_mode)
+            photos_rep["item_count_before"] = count_before
 
         # Pick 2 populated grid cells in iPadOS 18 Select mode (the full-screen Library grid
         # shifts downward once `最近的日子` collapses: cells sit in y=580..875, with the bottom
@@ -956,8 +1035,8 @@ def run_cam_burst_photos_session(
         photos_rep["steps_trace"].append({"step": "tap_trash", "xy": list(trash_xy), "via": trash_via})
         _tap(*trash_xy)
         _slp(1.6)
-        _, _, ocr_del_sheet = _cap("13-photos-delete-sheet.png", run_ocr=True)
-        del_confirm = find_ocr_target(ocr_del_sheet, ("删除", "Delete"), y_min=100)
+        _, sh_del_sheet, ocr_del_sheet = _cap("13-photos-delete-sheet.png", run_ocr=True)
+        del_confirm = find_confirm_action_target(ocr_del_sheet, action="delete", y_min=100)
         # If first trash_xy tapped '...' instead of Trash, look for '删除' in popover or try rightmost cluster
         if del_confirm is None and trash_via == "bottom_diff":
             cls = (photos_rep.get("trash_diff_bottom") or {}).get("clusters") or []
@@ -967,8 +1046,8 @@ def run_cam_burst_photos_session(
                     photos_rep["steps_trace"].append({"step": "tap_trash_alt", "xy": list(alt_xy)})
                     _tap(*alt_xy)
                     _slp(1.6)
-                    _, _, ocr_del_sheet = _cap("13b-photos-delete-sheet-alt.png", run_ocr=True)
-                    del_confirm = find_ocr_target(ocr_del_sheet, ("删除", "Delete"), y_min=100)
+                    _, sh_del_sheet, ocr_del_sheet = _cap("13b-photos-delete-sheet-alt.png", run_ocr=True)
+                    del_confirm = find_confirm_action_target(ocr_del_sheet, action="delete", y_min=100)
 
         photos_rep["delete_sheet_seen"] = del_confirm is not None
         if del_confirm is not None:
@@ -979,31 +1058,49 @@ def run_cam_burst_photos_session(
         elif ocr_fn is None:
             _slp(1.0)
 
-        _, _, ocr_after_del = _cap("14-photos-after-delete.png", run_ocr=True)
-        # Exit select mode if still active
-        cancel_after = find_ocr_target(ocr_after_del, ("取消", "Cancel"), y_max=100)
-        if cancel_after is not None:
+        _, sh_after_del, ocr_after_del = _cap("14-photos-after-delete.png", run_ocr=True)
+        delete_sheet_dismissed = (
+            bool(del_confirm is not None)
+            and sh_after_del.get("sha256") != sh_del_sheet.get("sha256")
+            and find_confirm_action_target(ocr_after_del, action="delete", y_min=100) is None
+        )
+        photos_rep["delete_sheet_dismissed"] = delete_sheet_dismissed
+
+        # Exit select mode if still active (up to 2 taps in case first tap dismissed a popover)
+        for _exit_idx in range(2):
+            cancel_after = find_ocr_target(ocr_after_del, ("取消", "Cancel"), y_max=100)
+            if cancel_after is None:
+                break
             _tap(int(cancel_after["cx"]), int(cancel_after["cy"]))
             _slp(1.4)
-            _, _, ocr_after_del = _cap("14b-photos-after-delete-grid.png", run_ocr=True)
+            shot_name = "14b-photos-after-delete-grid.png" if _exit_idx == 0 else "14c-photos-after-delete-grid.png"
+            _, _, ocr_after_del = _cap(shot_name, run_ocr=True)
 
         count_after_del = parse_photos_item_count(ocr_after_del)
         photos_rep["item_count_after_delete"] = count_after_del
         if count_before is not None and count_after_del is not None:
             photos_rep["delete_confirmed"] = count_after_del < count_before
         else:
-            photos_rep["delete_confirmed"] = bool(del_confirm is not None)
+            photos_rep["delete_confirmed"] = bool(delete_sheet_dismissed)
 
         zctl_fn(host, "keepalive", "360", timeout=15)
 
         # Open Sidebar -> Recently Deleted (`最近删除`) -> Recover
-        _tap(*PHOTOS_BTN_SIDEBAR_FALLBACK)
-        _slp(1.8)
-        _, _, ocr_sidebar = _cap("15-photos-sidebar.png", run_ocr=True)
+        # Phase 75 live lesson: if the left sidebar is already expanded on screen, do NOT tap the
+        # sidebar toggle button (tapping it collapses the sidebar and hides `最近删除`).
+        sidebar_already_open = is_photos_sidebar_visible(ocr_after_del)
+        if sidebar_already_open:
+            ocr_sidebar = ocr_after_del
+            photos_rep["steps_trace"].append({"step": "sidebar_already_open"})
+        else:
+            photos_rep["steps_trace"].append({"step": "tap_sidebar_toggle", "xy": list(PHOTOS_BTN_SIDEBAR_FALLBACK)})
+            _tap(*PHOTOS_BTN_SIDEBAR_FALLBACK)
+            _slp(1.8)
+            _, _, ocr_sidebar = _cap("15-photos-sidebar.png", run_ocr=True)
         rd_btn = find_ocr_target(ocr_sidebar, ("最近删除", "Recently Deleted"), x_max=480)
         if rd_btn is None:
             # Scroll left sidebar down to expose Utilities / 最近删除
-            _swipe(150, 760, 150, 220, ms=260)
+            _swipe(120, 760, 120, 220, ms=260)
             _slp(1.5)
             _, _, ocr_sidebar = _cap("15b-photos-sidebar-scrolled.png", run_ocr=True)
             rd_btn = find_ocr_target(ocr_sidebar, ("最近删除", "Recently Deleted"), x_max=480)
@@ -1020,7 +1117,7 @@ def run_cam_burst_photos_session(
             # Phase 74 live lesson: when `最近删除` sits near the bottom Home indicator (y > 850),
             # scroll the sidebar slightly upward first and re-OCR so the tap cannot land on `已隐藏`.
             if int(rd_btn["cy"]) > 850 and ocr_fn is not None:
-                _swipe(150, 760, 150, 380, ms=260)
+                _swipe(120, 760, 120, 380, ms=260)
                 _slp(1.4)
                 _, _, ocr_sidebar_safe = _cap("15d-photos-sidebar-safe-scroll.png", run_ocr=True)
                 rd_btn_safe = find_ocr_target(ocr_sidebar_safe, ("最近删除", "Recently Deleted"), x_max=480)
@@ -1048,7 +1145,7 @@ def run_cam_burst_photos_session(
                 _tap(int(rd_sel["cx"]), int(rd_sel["cy"]))
                 _slp(1.6)
                 _, _, ocr_rd_sel = _cap("17-recently-deleted-select.png", run_ocr=True)
-                rec_all = find_ocr_target(ocr_rd_sel, ("全部恢复", "Recover All", "恢复", "Recover"), y_min=100)
+                rec_all = find_confirm_action_target(ocr_rd_sel, action="recover", y_min=100, y_max=950)
                 if rec_all is None:
                     # Select first two deleted items in Recently Deleted grid (usually top-left or bottom-left)
                     _tap(400, 260)
@@ -1056,14 +1153,14 @@ def run_cam_burst_photos_session(
                     _tap(520, 260)
                     _slp(1.2)
                     _, _, ocr_rd_sel = _cap("17b-recently-deleted-picked.png", run_ocr=True)
-                    rec_all = find_ocr_target(ocr_rd_sel, ("恢复", "Recover", "全部恢复", "Recover All"), y_min=100)
+                    rec_all = find_confirm_action_target(ocr_rd_sel, action="recover", y_min=100, y_max=950)
 
                 if rec_all is not None:
                     photos_rep["steps_trace"].append({"step": "tap_recover", "xy": [int(rec_all["cx"]), int(rec_all["cy"])], "text": rec_all.get("text")})
                     _tap(int(rec_all["cx"]), int(rec_all["cy"]))
                     _slp(1.6)
                     _, _, ocr_rec_conf = _cap("18-recently-deleted-recover-confirm.png", run_ocr=True)
-                    conf_btn = find_ocr_target(ocr_rec_conf, ("恢复", "Recover"), y_min=100)
+                    conf_btn = find_confirm_action_target(ocr_rec_conf, action="recover", y_min=100, y_max=950)
                     photos_rep["recover_sheet_seen"] = conf_btn is not None
                     if conf_btn is not None:
                         photos_rep["steps_trace"].append({"step": "confirm_recover", "xy": [int(conf_btn["cx"]), int(conf_btn["cy"])], "text": conf_btn.get("text")})

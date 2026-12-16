@@ -96,6 +96,83 @@ class ZizhanEspStageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "4096-aligned"):
                 mod.parse_block_slice_spec("userdata:bad:123:4096:ro")
 
+    def test_phase83_toml_escaping_manifest_completeness_and_traversal_guards(self):
+        import json
+
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="zizhan-esp-p83-") as td:
+            base = Path(td)
+            kern = base / "kern"
+            empty_kern = base / "empty"
+            full_adt = base / "full.adt"
+            kern.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x11" * 4096)
+            empty_kern.write_bytes(b"")
+            full_adt.write_bytes(b"\x00" * 642312)
+
+            # Empty kernel must fail before staging
+            with self.assertRaisesRegex(ValueError, "empty"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-empty",
+                    kernel_path=empty_kern,
+                    adt_path=full_adt,
+                    boot_args="keepsyms=1 pong_autoreset=300",
+                )
+            self.assertFalse((base / "out-empty").exists())
+
+            # Backslash or quote injection in title / block_slice must fail BEFORE touching output dir
+            with self.assertRaisesRegex(ValueError, "forbidden TOML"):
+                mod.render_unixnu_toml(title="bad\\title", boot_args="pong_autoreset=300")
+            with self.assertRaisesRegex(ValueError, "forbidden TOML"):
+                mod.parse_block_slice_spec('user"data:slice:4096:4096:ro')
+            with self.assertRaisesRegex(ValueError, "timeout_s"):
+                mod.render_unixnu_toml(title="ok", boot_args="pong_autoreset=300", timeout_s=True)
+
+            # Duplicate block_slice names must be rejected before creating output files
+            dup_a = mod.parse_block_slice_spec("userdata:dup:4096:4096:ro")
+            dup_b = mod.parse_block_slice_spec("userdata:dup:8192:4096:ro")
+            with self.assertRaisesRegex(ValueError, "duplicate block_slice"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-dup",
+                    kernel_path=kern,
+                    adt_path=full_adt,
+                    boot_args="keepsyms=1 pong_autoreset=300",
+                    block_slices=[dup_a, dup_b],
+                )
+            self.assertFalse((base / "out-dup").exists())
+
+            # Stage a valid tree, then verify hardened verify_esp_tree() guards
+            out = base / "out-valid"
+            mod.stage_esp_tree(
+                output_dir=out,
+                kernel_path=kern,
+                adt_path=full_adt,
+                boot_args="keepsyms=1 pong_autoreset=300",
+            )
+            mpath = out / "esp-manifest.json"
+            orig_manifest = json.loads(mpath.read_text(encoding="utf-8"))
+
+            # Empty files dict must NOT pass vacuously
+            mpath.write_text(json.dumps({"schema_version": 1, "files": {}}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "non-empty 'files'"):
+                mod.verify_esp_tree(out)
+
+            # Missing required unixnu.toml entry must fail
+            partial = dict(orig_manifest, files={k: v for k, v in orig_manifest["files"].items() if "unixnu.toml" not in k})
+            mpath.write_text(json.dumps(partial), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing required staged file"):
+                mod.verify_esp_tree(out)
+
+            # Path traversal entry must be rejected
+            trav = dict(orig_manifest, files=dict(orig_manifest["files"]))
+            trav["files"]["../escape.bin"] = {"bytes": 0, "sha256": "0" * 64}
+            mpath.write_text(json.dumps(trav), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "traversal"):
+                mod.verify_esp_tree(out)
+
+            # Restore clean manifest -> passes again
+            mpath.write_text(json.dumps(orig_manifest), encoding="utf-8")
+            self.assertEqual(len(mod.verify_esp_tree(out)["files"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

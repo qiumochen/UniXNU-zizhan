@@ -24,7 +24,7 @@ PAGE = check_m3.PAGE_BYTES
 def make_fixture(tmp: Path) -> tuple[Path, Path, Path]:
     # Build a valid synthetic 192 MiB M3 A' image + manifest + backup boot_b.img.gz using sparse/seek writes where possible
     img = tmp / "pong-xnu-aprime.img"
-    stock_sha = "754e6bd04ab9f7a24cd26b4b9aa5c974ff6333156c98aa30317d61a2000000"
+    stock_sha = "754e6bd04ab9f7a24cd26b4b9aa5c974ff6333156c98aa30317d61a2c1f1a7c3"
 
     fat_payload = (b'version = 1\n[boot]\ndefault = "android"\npath = "DarwinBoot24.efi"\n').ljust(8192, b"\x00")
     fat_crc = zlib.crc32(fat_payload) & 0xFFFFFFFF
@@ -146,7 +146,58 @@ def main() -> None:
         except ValueError as e:
             assert "Android ARM64 Image" in str(e), e
 
-    print("PASS m3-standalone-preflight: header/PONGFAT-CRC/ARMd/AVBf checks and ZIZHAN_USER_PRESENT gate")
+        # 4. Phase 83 hardening: PONGFAT1 header tampering must be caught under --no-sha via pongfat.sha256
+        img, manifest_path, _ = make_fixture(tmp)
+        with open(img, "r+b") as f:
+            f.seek(PAGE + 64 + 4032 + 128)
+            f.write(b"\xff")
+        try:
+            check_m3.verify_m3_package(manifest_path, check_sha=False)
+            raise AssertionError("expected PONGFAT SHA-256 failure on header tamper")
+        except ValueError as e:
+            assert "PONGFAT SHA-256 mismatch" in str(e), e
+
+        # 5. Phase 83 hardening: malformed stock_boot SHA-256 and non-dict manifest rejected cleanly
+        img, manifest_path, _ = make_fixture(tmp)
+        bad_m = json.loads(manifest_path.read_text())
+        bad_m["inputs"]["stock_boot"]["sha256"] = "not-a-sha"
+        bad_m_path = tmp / "bad-sha-manifest.json"
+        bad_m_path.write_text(json.dumps(bad_m))
+        try:
+            check_m3.verify_m3_package(bad_m_path, check_sha=False)
+            raise AssertionError("expected invalid SHA-256 failure")
+        except ValueError as e:
+            assert "invalid SHA-256" in str(e), e
+
+        list_m_path = tmp / "list-manifest.json"
+        list_m_path.write_text("[]")
+        try:
+            check_m3.verify_m3_package(list_m_path, check_sha=False)
+            raise AssertionError("expected non-dict manifest failure")
+        except ValueError as e:
+            assert "JSON object" in str(e), e
+
+        # 6. Phase 83 hardening: emit_scripts refuses sealed anchor output and shell-quotes special paths
+        summary = check_m3.verify_m3_package(manifest_path, check_sha=True)
+        sealed_dir = tmp / "m3-standalone-1129"
+        try:
+            check_m3.emit_scripts(sealed_dir, manifest_path, summary)
+            raise AssertionError("expected sealed anchor refusal")
+        except ValueError as e:
+            assert "sealed anchor" in str(e), e
+
+        spaced_dir = tmp / "scripts with $dollar"
+        tricky_summary = dict(summary)
+        tricky_summary["stock_boot_path"] = "/tmp/boot $(id).img"
+        check_m3.emit_scripts(spaced_dir, manifest_path, tricky_summary)
+        rb_text = (spaced_dir / "rollback-boot-b.sh").read_text(encoding="utf-8")
+        assert "STOCK='/tmp/boot $(id).img'" in rb_text, rb_text
+        r = subprocess.run(["bash", "-n", str(spaced_dir / "rollback-boot-b.sh")], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        r2 = subprocess.run(["bash", "-n", str(spaced_dir / "run-m3-ram-test.sh")], capture_output=True, text=True)
+        assert r2.returncode == 0, r2.stderr
+
+    print("PASS m3-standalone-preflight: header/PONGFAT-CRC+SHA/ARMd/AVBf/sealed-anchor/shlex-quote checks and ZIZHAN_USER_PRESENT gate")
 
 
 if __name__ == "__main__":

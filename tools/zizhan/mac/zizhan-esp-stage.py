@@ -13,9 +13,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import sys
+import tempfile
 from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -23,6 +26,53 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import zizhan_boot_guards as guards  # noqa: E402
 
 MIN_FULL_ADT_BYTES = 600_000
+REQUIRED_ESP_FILES = (
+    "EFI/UniXNU/kernel.macho",
+    "EFI/UniXNU/kernel.macho.adt",
+    "EFI/UniXNU/unixnu.toml",
+)
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_toml_basic_string(value: str, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label} must be a non-empty string")
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch in ('"', "\\"):
+            raise ValueError(f"{label} contains forbidden TOML or control character: {ch!r}")
+    return value
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def sha256_file(path: Path) -> str:
@@ -43,8 +93,8 @@ def parse_block_slice_spec(spec: str) -> dict:
         raise ValueError(f"malformed --block-slice {spec!r}; expected PART:NAME:OFFSET:LENGTH[:rw|ro]")
     part, name, off_s, len_s = parts[:4]
     mode = parts[4].lower() if len(parts) == 5 else "ro"
-    if not part.strip() or not name.strip():
-        raise ValueError(f"empty partition or name in --block-slice {spec!r}")
+    part_s = _validate_toml_basic_string(part.strip(), "block_slice.partition")
+    name_s = _validate_toml_basic_string(name.strip(), "block_slice.name")
     if mode not in ("ro", "rw"):
         raise ValueError(f"invalid access mode {mode!r} in --block-slice {spec!r}; expected ro or rw")
     offset = int(off_s, 0)
@@ -52,8 +102,8 @@ def parse_block_slice_spec(spec: str) -> dict:
     if offset < 0 or length <= 0 or (offset % 4096) != 0 or (length % 4096) != 0:
         raise ValueError(f"offset/length must be 4096-aligned and positive in --block-slice {spec!r}")
     return {
-        "partition": part.strip(),
-        "name": name.strip(),
+        "partition": part_s,
+        "name": name_s,
         "offset": offset,
         "length": length,
         "writable": mode == "rw",
@@ -69,11 +119,10 @@ def render_unixnu_toml(
     kernel_rel: str = "kernel.macho",
     block_slices: Sequence[dict] = (),
 ) -> str:
-    if '"' in title or "\n" in title or "\r" in title:
-        raise ValueError("title must not contain quotes or newlines")
-    if '"' in boot_args or "\n" in boot_args or "\r" in boot_args:
-        raise ValueError("boot_args must not contain quotes or newlines")
-    if timeout_s < 0 or timeout_s > 60:
+    _validate_toml_basic_string(title, "title")
+    _validate_toml_basic_string(boot_args, "boot_args")
+    _validate_toml_basic_string(kernel_rel, "kernel_rel")
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or timeout_s < 0 or timeout_s > 60:
         raise ValueError(f"timeout_s out of range [0, 60]: {timeout_s}")
     lines = [
         "version = 1",
@@ -85,15 +134,31 @@ def render_unixnu_toml(
         f'path = "{kernel_rel}"',
         f'args = "{boot_args}"',
     ]
+    seen_names: set[str] = set()
     for sl in block_slices:
+        if not isinstance(sl, dict):
+            raise ValueError("block_slice entry must be a dict")
+        part_s = _validate_toml_basic_string(sl.get("partition"), "block_slice.partition")
+        name_s = _validate_toml_basic_string(sl.get("name"), "block_slice.name")
+        if name_s in seen_names:
+            raise ValueError(f"duplicate block_slice name {name_s!r}")
+        seen_names.add(name_s)
+        off = sl.get("offset")
+        length = sl.get("length")
+        if (
+            isinstance(off, bool) or not isinstance(off, int)
+            or isinstance(length, bool) or not isinstance(length, int)
+            or off < 0 or length <= 0 or (off % 4096) != 0 or (length % 4096) != 0
+        ):
+            raise ValueError(f"invalid block_slice geometry for {name_s!r}: offset={off!r} length={length!r}")
         lines.extend(
             [
                 "",
                 "[[block_slice]]",
-                f'partition = "{sl["partition"]}"',
-                f'name = "{sl["name"]}"',
-                f'offset = {sl["offset"]}',
-                f'length = {sl["length"]}',
+                f'partition = "{part_s}"',
+                f'name = "{name_s}"',
+                f"offset = {off}",
+                f"length = {length}",
                 f'writable = {"true" if sl["writable"] else "false"}',
                 f'enabled = {"true" if sl.get("enabled", True) else "false"}',
             ]
@@ -116,6 +181,8 @@ def stage_esp_tree(
     guards.validate_output_dir(output_dir)
     if not kernel_path.is_file():
         raise ValueError(f"kernel not found: {kernel_path}")
+    if kernel_path.stat().st_size <= 0:
+        raise ValueError(f"kernel file is empty: {kernel_path}")
     if not adt_path.is_file():
         raise ValueError(f"ADT not found: {adt_path}")
 
@@ -128,6 +195,11 @@ def stage_esp_tree(
     tokens = [tok for tok in boot_args.split() if tok]
     guards.validate_boot_args_bounds(boot_args, [], max_cmdline=1020)
     guards.validate_unattended_args(tokens, attended=attended)
+    toml_text = render_unixnu_toml(
+        title=title,
+        boot_args=boot_args,
+        block_slices=block_slices,
+    )
 
     efi_dir = output_dir / "EFI" / "UniXNU"
     efi_dir.mkdir(parents=True, exist_ok=True)
@@ -135,14 +207,9 @@ def stage_esp_tree(
     dst_adt = efi_dir / "kernel.macho.adt"
     dst_toml = efi_dir / "unixnu.toml"
 
-    shutil.copy2(kernel_path, dst_kernel)
-    shutil.copy2(adt_path, dst_adt)
-    toml_text = render_unixnu_toml(
-        title=title,
-        boot_args=boot_args,
-        block_slices=block_slices,
-    )
-    dst_toml.write_text(toml_text, encoding="utf-8")
+    _atomic_copy_file(kernel_path, dst_kernel)
+    _atomic_copy_file(adt_path, dst_adt)
+    _atomic_write_text(dst_toml, toml_text)
 
     manifest = {
         "schema_version": 1,
@@ -164,8 +231,9 @@ def stage_esp_tree(
         },
         "block_slices": list(block_slices),
     }
-    (output_dir / "esp-manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    _atomic_write_text(
+        output_dir / "esp-manifest.json",
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
     )
     return manifest
 
@@ -175,15 +243,42 @@ def verify_esp_tree(esp_dir: Path) -> dict:
     mpath = esp_dir / "esp-manifest.json"
     if not mpath.is_file():
         raise ValueError(f"missing esp-manifest.json in {esp_dir}")
-    manifest = json.loads(mpath.read_text(encoding="utf-8"))
-    for rel, meta in manifest.get("files", {}).items():
-        fp = esp_dir / rel
-        if not fp.is_file():
+    try:
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid esp-manifest.json: {exc}") from None
+    if not isinstance(manifest, dict):
+        raise ValueError("esp-manifest.json root must be a JSON object")
+    files = manifest.get("files")
+    if not isinstance(files, dict) or not files:
+        raise ValueError("esp-manifest.json missing non-empty 'files' mapping")
+    for req in REQUIRED_ESP_FILES:
+        if req not in files:
+            raise ValueError(f"esp-manifest.json missing required staged file {req}")
+    root_resolved = esp_dir.resolve()
+    for rel, meta in files.items():
+        if not isinstance(rel, str) or not rel:
+            raise ValueError(f"invalid manifest file path: {rel!r}")
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise ValueError(f"unsafe manifest file path traversal: {rel!r}")
+        if not isinstance(meta, dict):
+            raise ValueError(f"invalid metadata for {rel!r}")
+        want_sha = meta.get("sha256")
+        want_bytes = meta.get("bytes")
+        if not isinstance(want_sha, str) or not SHA256_HEX_RE.fullmatch(want_sha):
+            raise ValueError(f"invalid sha256 metadata for {rel!r}: {want_sha!r}")
+        if isinstance(want_bytes, bool) or not isinstance(want_bytes, int) or want_bytes < 0:
+            raise ValueError(f"invalid bytes metadata for {rel!r}: {want_bytes!r}")
+        fp = esp_dir / rel_path
+        if fp.is_symlink() or not fp.is_file():
             raise ValueError(f"missing staged file {rel}")
+        if not fp.resolve().is_relative_to(root_resolved):
+            raise ValueError(f"staged file escapes ESP root: {rel!r}")
         got_sha = sha256_file(fp)
-        if got_sha != meta["sha256"]:
-            raise ValueError(f"SHA-256 mismatch on {rel}: got {got_sha} != {meta['sha256']}")
-        if fp.stat().st_size != meta["bytes"]:
+        if got_sha != want_sha:
+            raise ValueError(f"SHA-256 mismatch on {rel}: got {got_sha} != {want_sha}")
+        if fp.stat().st_size != want_bytes:
             raise ValueError(f"size mismatch on {rel}")
     return manifest
 

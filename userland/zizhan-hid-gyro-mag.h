@@ -143,12 +143,40 @@ static inline int zizhan_hid_compass_typed_enabled(const char *bootargs)
     return 0;
 }
 
-/* SLPI ZIZHAN_SENSOR_GYRO reports mrad/s in Android coordinates; iOS HID gyro expects deg/s
- * with axis sign inversion matching ZIZHAN_SENSOR_ACCEL. Clamped to [-4000, +4000] deg/s. */
-static inline double zizhan_gyro_mrad_to_dps(int32_t mrad_s)
+/* OBS-15 (15-B): Gyroscope & magnetometer sign rollback switch.
+ * Android SLPI gyro (mrad/s, right-hand CCW positive) and mag (milli-uT) already match
+ * Apple CoreMotion's right-hand axes; only the accelerometer requires sign inversion
+ * (specific force vs gravity). Default invert=0 (+1.0); explicit zizhan_gyro_invert=1
+ * restores legacy -1.0 sign inversion. */
+static inline int zizhan_hid_gyro_invert_enabled(const char *bootargs)
+{
+    char val[32];
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_gyro_invert=", val, sizeof(val))) {
+        return strcmp(val, "1") == 0 ? 1 : 0;
+    }
+    return 0;
+}
+
+/* OBS-15 (15-C): Tablet-standard low-tilt orientation switch (default ON: 0.36g / 21.1 deg,
+ * 0.15g axis hysteresis, 0.90 flat threshold). Explicit zizhan_orient_low_tilt=0 restores
+ * legacy 0.60g / 0.25g / 0.85 thresholds. */
+static inline int zizhan_hid_orient_low_tilt_enabled(const char *bootargs)
+{
+    char val[32];
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_orient_low_tilt=", val, sizeof(val))) {
+        return strcmp(val, "0") == 0 ? 0 : 1;
+    }
+    return 1;
+}
+
+/* SLPI ZIZHAN_SENSOR_GYRO reports mrad/s in right-hand coordinates; iOS HID gyro expects deg/s
+ * with matching right-hand sign (sign = +1.0 by default, -1.0 only if invert != 0).
+ * Clamped to [-4000, +4000] deg/s. */
+static inline double zizhan_gyro_mrad_to_dps_signed(int32_t mrad_s, int invert)
 {
     const double scale = 180.0 / (1000.0 * 3.14159265358979323846);
-    double v = -(double)mrad_s * scale;
+    const double sign = invert ? -1.0 : 1.0;
+    double v = sign * (double)mrad_s * scale;
     if (v > 4000.0) {
         v = 4000.0;
     } else if (v < -4000.0) {
@@ -157,11 +185,18 @@ static inline double zizhan_gyro_mrad_to_dps(int32_t mrad_s)
     return v;
 }
 
-/* SLPI ZIZHAN_SENSOR_MAG reports milli-uT in Android coordinates; iOS HID compass expects uT
- * with axis sign inversion matching ZIZHAN_SENSOR_ACCEL. Clamped to [-5000, +5000] uT. */
-static inline double zizhan_mag_milli_ut_to_ut(int32_t milli_ut)
+static inline double zizhan_gyro_mrad_to_dps(int32_t mrad_s)
 {
-    double v = -(double)milli_ut / 1000.0;
+    return zizhan_gyro_mrad_to_dps_signed(mrad_s, 0);
+}
+
+/* SLPI ZIZHAN_SENSOR_MAG reports milli-uT in right-hand coordinates; iOS HID compass expects uT
+ * with matching right-hand sign (sign = +1.0 by default, -1.0 only if invert != 0).
+ * Clamped to [-5000, +5000] uT. */
+static inline double zizhan_mag_milli_ut_to_ut_signed(int32_t milli_ut, int invert)
+{
+    const double sign = invert ? -1.0 : 1.0;
+    double v = sign * (double)milli_ut / 1000.0;
     if (v > 5000.0) {
         v = 5000.0;
     } else if (v < -5000.0) {
@@ -170,14 +205,19 @@ static inline double zizhan_mag_milli_ut_to_ut(int32_t milli_ut)
     return v;
 }
 
-/* DU-501: Convert a 3-axis SLPI gyro or magnetometer sample safely into bounded iOS HID doubles
- * (handles INT32_MIN/INT32_MAX without signed negation overflow and null output pointers safely). */
-static inline void zizhan_gyro_mag_convert_vec3(
-    int32_t x, int32_t y, int32_t z, int is_gyro, double *ox, double *oy, double *oz)
+static inline double zizhan_mag_milli_ut_to_ut(int32_t milli_ut)
 {
-    double vx = is_gyro ? zizhan_gyro_mrad_to_dps(x) : zizhan_mag_milli_ut_to_ut(x);
-    double vy = is_gyro ? zizhan_gyro_mrad_to_dps(y) : zizhan_mag_milli_ut_to_ut(y);
-    double vz = is_gyro ? zizhan_gyro_mrad_to_dps(z) : zizhan_mag_milli_ut_to_ut(z);
+    return zizhan_mag_milli_ut_to_ut_signed(milli_ut, 0);
+}
+
+/* DU-501 / OBS-15: Convert a 3-axis SLPI gyro or magnetometer sample safely into bounded iOS HID
+ * doubles (handles INT32_MIN/INT32_MAX without signed negation overflow and null output pointers). */
+static inline void zizhan_gyro_mag_convert_vec3_signed(
+    int32_t x, int32_t y, int32_t z, int is_gyro, int invert, double *ox, double *oy, double *oz)
+{
+    double vx = is_gyro ? zizhan_gyro_mrad_to_dps_signed(x, invert) : zizhan_mag_milli_ut_to_ut_signed(x, invert);
+    double vy = is_gyro ? zizhan_gyro_mrad_to_dps_signed(y, invert) : zizhan_mag_milli_ut_to_ut_signed(y, invert);
+    double vz = is_gyro ? zizhan_gyro_mrad_to_dps_signed(z, invert) : zizhan_mag_milli_ut_to_ut_signed(z, invert);
     if (ox) {
         *ox = vx;
     }
@@ -187,6 +227,71 @@ static inline void zizhan_gyro_mag_convert_vec3(
     if (oz) {
         *oz = vz;
     }
+}
+
+static inline void zizhan_gyro_mag_convert_vec3(
+    int32_t x, int32_t y, int32_t z, int is_gyro, double *ox, double *oy, double *oz)
+{
+    zizhan_gyro_mag_convert_vec3_signed(x, y, z, is_gyro, 0, ox, oy, oz);
+}
+
+/* OBS-15 (15-C): Pure-C gravity orientation filter with 12-sample debounce.
+ * iOS axes: -y down when upright (1=Portrait), +y (2=UpsideDown), -x (3=LandscapeLeft),
+ * +x (4=LandscapeRight), -z (5=FaceUp), +z (6=FaceDown).
+ * In tablet low-tilt mode (default), check primary-axis tilt (0.36g = 21.1 deg, 0.15g hysteresis)
+ * before flat-Z (0.90) so moderate 22-25 deg table/lap tilts reliably rotate while flat/diagonal
+ * postures remain stable. When low_tilt == 0 (zizhan_orient_low_tilt=0), preserves legacy 0.85/0.60/0.25. */
+typedef struct {
+    int current;
+    int candidate;
+    unsigned stable;
+} ZizhanOrientFilter;
+
+static inline int zizhan_orient_filter_step(ZizhanOrientFilter *f, double x, double y, double z, int low_tilt)
+{
+    if (!f) {
+        return 0;
+    }
+    const double ax = x < 0.0 ? -x : x;
+    const double ay = y < 0.0 ? -y : y;
+    const double az = z < 0.0 ? -z : z;
+    const double norm2 = x * x + y * y + z * z;
+    int now = 0;
+    if (norm2 < 0.49 || norm2 > 2.25) {
+        return f->current;
+    }
+    if (low_tilt) {
+        if (ay > 0.36 && ay > ax + 0.15) {
+            now = y < 0.0 ? 1 : 2;
+        } else if (ax > 0.36 && ax > ay + 0.15) {
+            now = x < 0.0 ? 3 : 4;
+        } else if (az > 0.90) {
+            now = z < 0.0 ? 5 : 6;
+        }
+    } else {
+        if (az > 0.85) {
+            now = z < 0.0 ? 5 : 6;
+        } else if (ay > 0.6 && ay > ax + 0.25) {
+            now = y < 0.0 ? 1 : 2;
+        } else if (ax > 0.6 && ax > ay + 0.25) {
+            now = x < 0.0 ? 3 : 4;
+        }
+    }
+    if (!now || now == f->current) {
+        f->candidate = 0;
+        f->stable = 0;
+        return f->current;
+    }
+    if (now != f->candidate) {
+        f->candidate = now;
+        f->stable = 0;
+    }
+    if (++f->stable >= 12u) {
+        f->current = now;
+        f->candidate = 0;
+        f->stable = 0;
+    }
+    return f->current;
 }
 
 #endif /* ZIZHAN_HID_GYRO_MAG_H */

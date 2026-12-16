@@ -537,25 +537,16 @@ buttons_thread(void *unused)
 }
 
 /*
- * zizhan SENS-03: how the device is held, from gravity in g (iOS axes: -y down when upright, -z down lying face up).
+ * zizhan SENS-03 / OBS-15: how the device is held, from gravity in g (iOS axes: -y down when upright, -z down lying face up).
  * 1 portrait, 2 upside down, 3 landscape with the top to the left, 4 with the top to the right, 5 face up, 6 face down;
- * 0 while it cannot be told. A new answer must hold for 12 samples (about a quarter second at 52 Hz), and an edge-on reading
- * has to pass 0.6 g on its axis and beat the other one clearly, so the picture does not flip near a diagonal.
+ * 0 while it cannot be told. Delegates to zizhan_orient_filter_step() (0.36g / 0.15g / 0.90 by default;
+ * zizhan_orient_low_tilt=0 restores legacy 0.60g / 0.25g / 0.85).
  */
 static int
-held_orientation(double x,double y,double z)
+held_orientation(double x,double y,double z,int low_tilt)
 {
-    static int current,candidate;static unsigned stable;
-    const double ax=x<0?-x:x,ay=y<0?-y:y,az=z<0?-z:z,norm2=x*x+y*y+z*z;
-    int now=0;
-    if (norm2<0.49 || norm2>2.25) return current;      /* shaken or falling: keep the answer */
-    if (az>0.85) now=z<0?5:6;
-    else if (ay>0.6 && ay>ax+0.25) now=y<0?1:2;
-    else if (ax>0.6 && ax>ay+0.25) now=x<0?3:4;
-    if (!now || now==current) {candidate=0;stable=0;return current;}
-    if (now!=candidate) {candidate=now;stable=0;}
-    if (++stable>=12) {current=now;candidate=0;stable=0;}
-    return current;
+    static ZizhanOrientFilter filter;
+    return zizhan_orient_filter_step(&filter,x,y,z,low_tilt);
 }
 
 /*
@@ -610,6 +601,8 @@ sensors_thread(void *unused)
      */
     const int want_gyro_mag=zizhan_hid_gyro_mag_enabled(args);
     const int want_compass_typed=zizhan_hid_compass_typed_enabled(args);
+    const int gyro_invert=zizhan_hid_gyro_invert_enabled(args);
+    const int orient_low_tilt=zizhan_hid_orient_low_tilt_enabled(args);
     IOHIDEventSystemClientRef client=NULL;IOHIDServiceClientRef accel=NULL,held=NULL,als=NULL,gyro=NULL,compass=NULL;
     const int types[]={HID_CLIENT_SIMPLE,HID_CLIENT_RATE_CONTROLLED};
     for (unsigned i=0;i<2 && !accel;i++) {
@@ -646,13 +639,13 @@ sensors_thread(void *unused)
     if (!accel) {say("Zizhan sensors HID: server did not open the accelerometer; SKIP\n");return NULL;}
     if (want_gyro_mag) {
         const int use_typed_compass = want_compass_typed && (IOHIDEventCreateCompassEventWithType != NULL);
-        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s, gyro %s, compass %s (%s)\n",
+        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s, gyro %s, compass %s (%s, gyro_invert=%d, low_tilt=%d)\n",
             held?"opened":"unavailable",als?"opened":"unavailable",
             gyro?"opened":"unavailable",compass?"opened":"unavailable",
-            use_typed_compass?"typed2,1":"legacy");
+            use_typed_compass?"typed2,1":"legacy",gyro_invert,orient_low_tilt);
     } else {
-        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s\n",
-            held?"opened":"unavailable",als?"opened":"unavailable");
+        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s (low_tilt=%d)\n",
+            held?"opened":"unavailable",als?"opened":"unavailable",orient_low_tilt);
     }
     int device=-1;
     for (unsigned i=0;i<2400 && device<0;i++) {
@@ -722,9 +715,9 @@ sensors_thread(void *unused)
             continue;
         }
         if (sample.type==ZIZHAN_SENSOR_GYRO && gyro && IOHIDEventCreateGyroEvent) {
-            const double gx=zizhan_gyro_mrad_to_dps((int32_t)sample.finger);
-            const double gy=zizhan_gyro_mrad_to_dps((int32_t)sample.x);
-            const double gz=zizhan_gyro_mrad_to_dps((int32_t)sample.y);
+            const double gx=zizhan_gyro_mrad_to_dps_signed((int32_t)sample.finger,gyro_invert);
+            const double gy=zizhan_gyro_mrad_to_dps_signed((int32_t)sample.x,gyro_invert);
+            const double gz=zizhan_gyro_mrad_to_dps_signed((int32_t)sample.y,gyro_invert);
             IOHIDEventRef gev=IOHIDEventCreateGyroEvent(NULL,sample.time,gx,gy,gz,0);
             if (gev) {
                 IOHIDEventSetIntegerValue(gev,FIELD_IS_BUILT_IN,1);
@@ -738,7 +731,7 @@ sensors_thread(void *unused)
         }
         if (sample.type==ZIZHAN_SENSOR_MAG && compass && (IOHIDEventCreateCompassEvent || IOHIDEventCreateCompassEventWithType)) {
             double mx=0.0,my=0.0,mz=0.0;
-            zizhan_gyro_mag_convert_vec3((int32_t)sample.finger,(int32_t)sample.x,(int32_t)sample.y,0,&mx,&my,&mz);
+            zizhan_gyro_mag_convert_vec3_signed((int32_t)sample.finger,(int32_t)sample.x,(int32_t)sample.y,0,gyro_invert,&mx,&my,&mz);
             IOHIDEventRef mev=NULL;
             if (want_compass_typed && IOHIDEventCreateCompassEventWithType) {
                 mev=IOHIDEventCreateCompassEventWithType(NULL,sample.time,mx,my,mz,
@@ -772,7 +765,7 @@ sensors_thread(void *unused)
         IOHIDEventSetIntegerValue(event,FIELD_IS_BUILT_IN,1);
         if (!IOHIDVirtualServiceClientDispatchEvent(accel,event)) refused++;
         CFRelease(event);
-        const int now_held=orientation_test?(int)(count/500%7):held_orientation(x,y,z);
+        const int now_held=orientation_test?(int)(count/500%7):held_orientation(x,y,z,orient_low_tilt);
         if (held && now_held!=last_held && (now_held || orientation_test)) {
             /* CoreMotion's CLOrientationNotifier::onIohidEvent takes field 0xa0004 of an orientation event and accepts
              * 100..106: 100 + the orientation (0 unknown, 1 portrait ... 6 face down); anything else is "invalid" */

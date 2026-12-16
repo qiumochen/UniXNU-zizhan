@@ -32,18 +32,31 @@ int main(void) {
     assert(zizhan_hid_gyro_mag_enabled("zizhan_slpi=4 zizhan_hid_gyro_mag=1 pong_vrr=1") == 1);
     assert(zizhan_hid_gyro_mag_enabled("zizhan_slpi=4 zizhan_hid_gyro_mag=1") == 1);
 
-    /* Gyro: 1000 mrad/s (= 1 rad/s) -> -57.2957795 deg/s; clamp +/-4000 dps */
+    /* OBS-15 (15-B): Gyro defaults to positive right-hand sign (+1.0): 1000 mrad/s -> +57.2957795 deg/s;
+     * explicit invert=1 (zizhan_gyro_invert=1) restores legacy -1.0 sign. Clamped to +/-4000 dps. */
+    assert(zizhan_hid_gyro_invert_enabled(NULL) == 0);
+    assert(zizhan_hid_gyro_invert_enabled("") == 0);
+    assert(zizhan_hid_gyro_invert_enabled("zizhan_gyro_invert=0") == 0);
+    assert(zizhan_hid_gyro_invert_enabled("zizhan_gyro_invert=1") == 1);
+    assert(zizhan_hid_gyro_invert_enabled("zizhan_gyro_invert=1 zizhan_gyro_invert=0") == 0);
     double dps = zizhan_gyro_mrad_to_dps(1000);
-    assert(fabs(dps - (-57.295779513)) < 1e-4);
+    assert(fabs(dps - 57.295779513) < 1e-4);
+    assert(fabs(zizhan_gyro_mrad_to_dps_signed(1000, 1) - (-57.295779513)) < 1e-4);
     assert(fabs(zizhan_gyro_mrad_to_dps(0)) < 1e-9);
-    assert(zizhan_gyro_mrad_to_dps(-100000000) == 4000.0);
-    assert(zizhan_gyro_mrad_to_dps(100000000) == -4000.0);
+    assert(zizhan_gyro_mrad_to_dps(-100000000) == -4000.0);
+    assert(zizhan_gyro_mrad_to_dps(100000000) == 4000.0);
+    assert(zizhan_gyro_mrad_to_dps_signed(-100000000, 1) == 4000.0);
+    assert(zizhan_gyro_mrad_to_dps_signed(100000000, 1) == -4000.0);
 
-    /* Magnetometer: 45250 milli-uT -> -45.25 uT; clamp +/-5000 uT */
-    assert(fabs(zizhan_mag_milli_ut_to_ut(45250) - (-45.25)) < 1e-6);
+    /* OBS-15 (15-B): Magnetometer defaults to positive right-hand sign (+1.0): 45250 milli-uT -> +45.25 uT;
+     * explicit invert=1 restores legacy -45.25 uT. Clamped to +/-5000 uT. */
+    assert(fabs(zizhan_mag_milli_ut_to_ut(45250) - 45.25) < 1e-6);
+    assert(fabs(zizhan_mag_milli_ut_to_ut_signed(45250, 1) - (-45.25)) < 1e-6);
     assert(fabs(zizhan_mag_milli_ut_to_ut(0)) < 1e-9);
-    assert(zizhan_mag_milli_ut_to_ut(-99999999) == 5000.0);
-    assert(zizhan_mag_milli_ut_to_ut(99999999) == -5000.0);
+    assert(zizhan_mag_milli_ut_to_ut(-99999999) == -5000.0);
+    assert(zizhan_mag_milli_ut_to_ut(99999999) == 5000.0);
+    assert(zizhan_mag_milli_ut_to_ut_signed(-99999999, 1) == 5000.0);
+    assert(zizhan_mag_milli_ut_to_ut_signed(99999999, 1) == -5000.0);
 
     /* DU-264: 10,000-sample 40 Hz drift / saturation clamp & 4-way axis symmetry audit */
     double gyro_sum = 0.0;
@@ -68,25 +81,80 @@ int main(void) {
         }
         mag_sum += m_out;
     }
-    /* Symmetric sweep leaves only the single unpaired -5000 endpoint (+4000 dps / +5000 uT) */
-    assert(fabs(gyro_sum - 4000.0) < 1e-4);
-    assert(fabs(mag_sum - 5000.0) < 1e-4);
+    /* Symmetric sweep leaves only the single unpaired -5000 endpoint (-4000 dps / -5000 uT) */
+    assert(fabs(gyro_sum - (-4000.0)) < 1e-4);
+    assert(fabs(mag_sum - (-5000.0)) < 1e-4);
 
     /* DU-501: INT32_MIN / INT32_MAX signed-negation safety, tab delimiters, & vec3 conversion */
     assert(zizhan_hid_gyro_mag_enabled("foo=1\tzizhan_hid_gyro_mag=1\tbar=2") == 1);
     assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=10 zizhan_hid_gyro_mag=1") == 1);
     double gx = 0.0, gy = 0.0, gz = 0.0;
     zizhan_gyro_mag_convert_vec3(INT32_MIN, 0, INT32_MAX, 1, &gx, &gy, &gz);
-    assert(!isnan(gx) && !isinf(gx) && gx == 4000.0);
+    assert(!isnan(gx) && !isinf(gx) && gx == -4000.0);
     assert(gy == 0.0);
-    assert(!isnan(gz) && !isinf(gz) && gz == -4000.0);
+    assert(!isnan(gz) && !isinf(gz) && gz == 4000.0);
     double mx = 0.0, my = 0.0, mz = 0.0;
     zizhan_gyro_mag_convert_vec3(INT32_MIN, 45250, INT32_MAX, 0, &mx, &my, &mz);
-    assert(!isnan(mx) && !isinf(mx) && mx == 5000.0);
-    assert(fabs(my - (-45.25)) < 1e-6);
-    assert(!isnan(mz) && !isinf(mz) && mz == -5000.0);
+    assert(!isnan(mx) && !isinf(mx) && mx == -5000.0);
+    assert(fabs(my - 45.25) < 1e-6);
+    assert(!isnan(mz) && !isinf(mz) && mz == 5000.0);
+    zizhan_gyro_mag_convert_vec3_signed(INT32_MIN, 45250, INT32_MAX, 0, 1, &mx, &my, &mz);
+    assert(mx == 5000.0 && fabs(my - (-45.25)) < 1e-6 && mz == -5000.0);
     /* Null output pointers must not crash */
     zizhan_gyro_mag_convert_vec3(100, 200, 300, 1, NULL, NULL, NULL);
+
+    /* OBS-15 (15-C): Tablet low-tilt orientation filter (0.36g / 0.15g hysteresis / 0.90 flat)
+     * plus zizhan_orient_low_tilt=0 rollback switch. */
+    assert(zizhan_hid_orient_low_tilt_enabled(NULL) == 1);
+    assert(zizhan_hid_orient_low_tilt_enabled("zizhan_orient_low_tilt=1") == 1);
+    assert(zizhan_hid_orient_low_tilt_enabled("zizhan_orient_low_tilt=0") == 0);
+    assert(zizhan_hid_orient_low_tilt_enabled("zizhan_orient_low_tilt=0 zizhan_orient_low_tilt=1") == 1);
+    ZizhanOrientFilter of = {0, 0, 0};
+    /* Flat face-up (0, 0, -1g) -> 5 after 12 samples */
+    for (int i = 0; i < 11; ++i) {
+        assert(zizhan_orient_filter_step(&of, 0.03, -0.03, -1.0, 1) == 0);
+    }
+    assert(zizhan_orient_filter_step(&of, 0.03, -0.03, -1.0, 1) == 5);
+    /* 18 deg slight tilt (sin=0.309 <= 0.36, cos=0.951 > 0.90) stays FaceUp (5) */
+    for (int i = 0; i < 20; ++i) {
+        assert(zizhan_orient_filter_step(&of, 0.309, 0.0, -0.951, 1) == 5);
+    }
+    /* 25 deg tilts (sin=0.4226 > 0.36, cos=0.9063) cleanly rotate through 4 -> 1 -> 3 -> 2 -> 4 */
+    const double s25 = 0.422618, c25 = 0.906308;
+    const double seq[5][3] = {
+        { +s25,  0.0, -c25 }, /* 4: upright inner panel */
+        {  0.0, -s25, -c25 }, /* 1: CCW 90 deg */
+        { -s25,  0.0, -c25 }, /* 3: upside down */
+        {  0.0, +s25, -c25 }, /* 2: CW 90 deg */
+        { +s25,  0.0, -c25 }, /* 4: back to upright */
+    };
+    const int exp_ori[5] = {4, 1, 3, 2, 4};
+    for (int p = 0; p < 5; ++p) {
+        int res = 0;
+        for (int i = 0; i < 12; ++i) {
+            res = zizhan_orient_filter_step(&of, seq[p][0], seq[p][1], seq[p][2], 1);
+        }
+        assert(res == exp_ori[p]);
+    }
+    /* 45 deg diagonal (ax=ay=0.60, diff=0 <= 0.15) holds current orientation without jitter */
+    for (int i = 0; i < 20; ++i) {
+        assert(zizhan_orient_filter_step(&of, -0.60, -0.60, -0.53, 1) == 4);
+    }
+    /* Shake/free-fall (norm2 < 0.49 or > 2.25) holds current orientation */
+    for (int i = 0; i < 20; ++i) {
+        assert(zizhan_orient_filter_step(&of, 0.0, -0.2, 0.0, 1) == 4);
+        assert(zizhan_orient_filter_step(&of, 0.0, -2.0, 0.0, 1) == 4);
+    }
+    /* Rollback mode (low_tilt=0): 25 deg tilt is treated as FaceUp (az=0.906 > 0.85), while 0.75g rotates */
+    ZizhanOrientFilter of_old = {0, 0, 0};
+    for (int i = 0; i < 12; ++i) {
+        (void)zizhan_orient_filter_step(&of_old, s25, 0.0, -c25, 0);
+    }
+    assert(of_old.current == 5);
+    for (int i = 0; i < 12; ++i) {
+        (void)zizhan_orient_filter_step(&of_old, 0.75, 0.0, -0.66, 0);
+    }
+    assert(of_old.current == 4);
 
     /* DU-531: Opt-in typed compass event selector (zizhan_hid_gyro_mag=2 / zizhan_compass_type=2) */
     assert(zizhan_hid_gyro_mag_enabled("zizhan_hid_gyro_mag=2") == 1);

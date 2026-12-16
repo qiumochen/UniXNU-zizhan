@@ -347,6 +347,12 @@ inline bool step_hinge_fold(HingeFoldState &hs, int32_t deg_milli) {
  * placing UI top at the camera bar and UI bottom at the USB-C port across all 4 quadrants. */
 constexpr uint32_t kDefaultImuRot = 1u;
 
+/* Effective IMU rotation: folded outer cover (1080x2520) is natively upright (rot=0);
+ * unfolded inner panel (2160x1916) applies base_rot (default 1 = 90 deg CCW). */
+inline uint32_t effective_imu_rot(uint32_t base_rot, int lid_closed) {
+  return lid_closed != 0 ? 0u : (base_rot & 3u);
+}
+
 inline int32_t neg_sat_i32(int32_t v) {
   return v == INT32_MIN ? INT32_MAX : -v;
 }

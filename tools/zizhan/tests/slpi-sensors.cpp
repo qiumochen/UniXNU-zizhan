@@ -241,6 +241,13 @@ static void test_du359_f32_monotonic_clamp_and_autobright_rewind() {
   /* 2500 ms after re-anchored timestamp -> converges cleanly */
   assert(step_autobright(ab, 1000000, out, 7500, &out));
   assert(out == lux_to_dbv(1000000));
+
+  /* OBS-15 (15-B): Folded outer-screen effective_imu_rot sync for gyro/mag */
+  assert(effective_imu_rot(kDefaultImuRot, 0) == 1u);
+  assert(effective_imu_rot(kDefaultImuRot, 1) == 0u);
+  assert(effective_imu_rot(3u, 0) == 3u);
+  assert(effective_imu_rot(3u, 1) == 0u);
+  assert(effective_imu_rot(5u, 0) == 1u);
 }
 
 int main() {

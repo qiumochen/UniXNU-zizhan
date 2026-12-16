@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "zizhan-scene-orient18.h"
+#include "zizhan-cc-fix18.h"
 
 int main(void)
 {
@@ -88,6 +89,59 @@ int main(void)
     assert(was_closed == 1 && saved_state == 1);
     assert(zizhan_cover_orient_lock_step(1, 0, &was_closed, &saved_state, 1, 1) == -1);
     assert(was_closed == 0 && saved_state == 0);
+
+    /* 11. OBS-15 (15-A): Persistent fold lock_ori=1 boot self-heal & one-shot migration. */
+    /* Stale fold_orient_lock.flag present on unfolded boot with lock_ori=1 -> unlock (-1) */
+    assert(zizhan_cover_orient_boot_heal_action(1, 0, 1, 1, 1, 1) == -1);
+    /* Legacy root-64g.img lock_ori=1 before cleaned flag exists -> one-shot migration unlock (-1) */
+    assert(zizhan_cover_orient_boot_heal_action(1, 0, 1, 1, 0, 0) == -1);
+    /* After cleaned flag exists & no fold flag, user's deliberate manual lock_ori=1 is preserved (0) */
+    assert(zizhan_cover_orient_boot_heal_action(1, 0, 1, 1, 0, 1) == 0);
+    /* User manually locked to wori=4 with stale fold flag -> clear flag only (2), never unlock user */
+    assert(zizhan_cover_orient_boot_heal_action(1, 0, 1, 4, 1, 0) == 2);
+    /* Clean unlocked boot before cleaned flag exists -> drop cleaned marker (1) */
+    assert(zizhan_cover_orient_boot_heal_action(1, 0, 0, 0, 0, 0) == 1);
+    /* Clean unlocked boot after cleaned flag exists -> no-op (0) */
+    assert(zizhan_cover_orient_boot_heal_action(1, 0, 0, 0, 0, 1) == 0);
+    /* Folded boot or rollback switch zizhan_unlock_fold_ori=0 -> no-op (0) */
+    assert(zizhan_cover_orient_boot_heal_action(1, 1, 1, 1, 1, 0) == 0);
+    assert(zizhan_cover_orient_boot_heal_action(0, 0, 1, 1, 1, 0) == 0);
+
+    /* 12. OBS-16: Control Center first-pull prewarm, continuation guard & container repair machine. */
+    assert(zizhan_cc_should_prewarm(1, 0, 0) == 1);
+    assert(zizhan_cc_should_prewarm(1, 1, 0) == 0);
+    assert(zizhan_cc_should_prewarm(1, 2, 0) == 0);
+    assert(zizhan_cc_should_prewarm(1, 0, 1) == 0);
+    assert(zizhan_cc_should_prewarm(0, 0, 0) == 0);
+
+    ZizhanCcFirstPullState ccs = {0, 0, 0, 0, 0, 0};
+    /* First pull begins -> returns 1 (scrollToDefaultPage), suppresses premature paging spillover */
+    assert(zizhan_cc_on_begin_presentation(&ccs, 1) == 1);
+    assert(zizhan_cc_should_suppress_continuation(&ccs, 1) == 1);
+    assert(ccs.suppress_continuation_count == 1u);
+    /* If first pull is cancelled back to state=0, first_presentation_completed stays 0 */
+    zizhan_cc_on_end_presentation(&ccs, 0);
+    assert(ccs.first_presentation_active == 0 && ccs.first_presentation_completed == 0);
+    /* Next pull completes to state=2 -> releases guard so user can swipe freely to Page 2 media */
+    assert(zizhan_cc_on_begin_presentation(&ccs, 1) == 1);
+    assert(zizhan_cc_should_suppress_continuation(&ccs, 1) == 1);
+    zizhan_cc_on_end_presentation(&ccs, 2);
+    assert(ccs.first_presentation_active == 0 && ccs.first_presentation_completed == 1);
+    assert(zizhan_cc_should_suppress_continuation(&ccs, 1) == 0);
+    assert(zizhan_cc_on_begin_presentation(&ccs, 1) == 0);
+
+    /* Module container repair triggers when snapped >= 1.0 or state==2 and expandedModuleCount==0 */
+    assert(zizhan_cc_should_repair_modules(1, 1.0, 1, 0) == 1);
+    assert(zizhan_cc_should_repair_modules(1, 0.5, 2, 0) == 1);
+    assert(zizhan_cc_should_repair_modules(1, 0.5, 1, 0) == 0);
+    assert(zizhan_cc_should_repair_modules(1, 1.0, 2, 1) == 0);
+    assert(zizhan_cc_should_repair_modules(0, 1.0, 2, 0) == 0);
+
+    assert(zizhan_cc_needs_container_repair(0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) == 1);
+    assert(zizhan_cc_needs_container_repair(0.98, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) == 1);
+    assert(zizhan_cc_needs_container_repair(1.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0) == 1);
+    assert(zizhan_cc_needs_container_repair(1.0, 1.0, 0.0, 0.0, 1.0, 0.0, -40.0) == 1);
+    assert(zizhan_cc_needs_container_repair(1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) == 0);
 
     printf("PASS scene-orient18\n");
     return 0;

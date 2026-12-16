@@ -257,6 +257,8 @@ constexpr uint32_t kSnsService = 400, kSnsClientPort = 0x4004;
 uint32_t gSlpiMode, gAlsAutoBright, gGyroWant, gMagWant, gBaroWant, gHingeWant = 1, gProxWant = 1, gSlpiQuiesce = 1;
 uint32_t gSlpiDiag, gSlpiFrpcUc, gSlpiPollMs;
 uint32_t gImuRot = zizhan_slpi_sensors::kDefaultImuRot, gHingeSimStartS;
+volatile int gAccelOverrideActive = 0;
+volatile int32_t gAccelOverrideRaw[3] = {0, 0, 0};
 volatile int32_t gProxNearState = 0, gProxSimState = -1, gAlsLuxMilliExport = -1;
 volatile int32_t gHingeClosedState = -1, gHingeSimState = -1, gHingeDegMilliExport = -1;
 uint32_t gSnsNode = 0xffffffffu, gSnsPort, gSnsTxn = 0x100, gSnsStage, gSnsInd;
@@ -468,7 +470,12 @@ void snsEvent(const uint8_t *d, uint32_t n) {
           if (f3 == 1 && w3 == 2) { for (uint32_t i = 0; i + 4 <= l3 && k < 3; i += 4) memcpy(&gAccel[k++], p3 + i, 4); }
           if (f3 == 2 && w3 == 0) accuracy = int32_t(v3);
         }
-        const int32_t raw[3] = {milli(gAccel[0]), milli(gAccel[1]), milli(gAccel[2])};
+        int32_t raw[3] = {milli(gAccel[0]), milli(gAccel[1]), milli(gAccel[2])};
+        if (__atomic_load_n(&gAccelOverrideActive, __ATOMIC_ACQUIRE) != 0) {
+          raw[0] = __atomic_load_n(&gAccelOverrideRaw[0], __ATOMIC_ACQUIRE);
+          raw[1] = __atomic_load_n(&gAccelOverrideRaw[1], __ATOMIC_ACQUIRE);
+          raw[2] = __atomic_load_n(&gAccelOverrideRaw[2], __ATOMIC_ACQUIRE);
+        }
         int32_t v[3] = {};
         zizhan_slpi_sensors::rotate_imu_axes(raw[0], raw[1], raw[2], gImuRot, v);
         if (gSlpiMode == 4) {
@@ -533,14 +540,17 @@ void snsEvent(const uint8_t *d, uint32_t n) {
           if (f3 == 2 && w3 == 0) { accuracy = int32_t(v3); }
         }
         const int32_t rx = milli(gGyro[0]), ry = milli(gGyro[1]), rz = milli(gGyro[2]);
+        const int gyro_lid = (zizhan_outer_lid_closed && zizhan_outer_lid_closed() != 0) ? 1 : 0;
+        const uint32_t gyro_imu_rot = zizhan_slpi_sensors::effective_imu_rot(gImuRot, gyro_lid);
         int32_t grot[3] = {};
-        zizhan_slpi_sensors::rotate_imu_axes(rx, ry, rz, gImuRot, grot);
+        zizhan_slpi_sensors::rotate_imu_axes(rx, ry, rz, gyro_imu_rot, grot);
         if (gSlpiMode == 4) {
           (void)zizhan_sensors_device_ready();
           zizhan_sensor_post(18, grot[0], grot[1], grot[2]);
         }
         if (gGyroSamples++ < 20) {
-          IOLog("ZIZHAN_SLPI: gyro #%u rx=%d ry=%d rz=%d mrad/s accuracy=%d\n", gGyroSamples, grot[0], grot[1], grot[2], accuracy);
+          IOLog("ZIZHAN_SLPI: gyro #%u rx=%d ry=%d rz=%d mrad/s rot=%u accuracy=%d\n",
+                gGyroSamples, grot[0], grot[1], grot[2], gyro_imu_rot, accuracy);
         }
       } else if (msgId == 1025 && msg && gMagFound && lo == gMagLo && hi == gMagHi) {
         PbIn s2 = {msg, msgLen, 0}; uint32_t f3, w3, l3; uint64_t v3; const uint8_t *p3;
@@ -552,16 +562,18 @@ void snsEvent(const uint8_t *d, uint32_t n) {
           if (f3 == 2 && w3 == 0) { accuracy = int32_t(v3); }
         }
         const int32_t mx = milli(gMag[0]), my = milli(gMag[1]), mz = milli(gMag[2]);
+        const int mag_lid = (zizhan_outer_lid_closed && zizhan_outer_lid_closed() != 0) ? 1 : 0;
+        const uint32_t mag_imu_rot = zizhan_slpi_sensors::effective_imu_rot(gImuRot, mag_lid);
         int32_t mrot[3] = {};
-        zizhan_slpi_sensors::rotate_imu_axes(mx, my, mz, gImuRot, mrot);
+        zizhan_slpi_sensors::rotate_imu_axes(mx, my, mz, mag_imu_rot, mrot);
         const uint32_t norm = zizhan_slpi_sensors::mag_norm_milli_ut(mrot[0], mrot[1], mrot[2]);
         if (gSlpiMode == 4) {
           (void)zizhan_sensors_device_ready();
           zizhan_sensor_post(19, mrot[0], mrot[1], mrot[2]);
         }
         if (gMagSamples++ < 20) {
-          IOLog("ZIZHAN_SLPI: mag #%u mx=%d my=%d mz=%d norm=%u milli-uT accuracy=%d\n",
-                gMagSamples, mx, my, mz, norm, accuracy);
+          IOLog("ZIZHAN_SLPI: mag #%u mx=%d my=%d mz=%d norm=%u milli-uT rot=%u accuracy=%d\n",
+                gMagSamples, mx, my, mz, norm, mag_imu_rot, accuracy);
         }
       } else if (msgId == 1025 && msg && gBaroFound && lo == gBaroLo && hi == gBaroHi) {
         PbIn s2 = {msg, msgLen, 0}; uint32_t f3, w3, l3; uint64_t v3; const uint8_t *p3;
@@ -1752,4 +1764,17 @@ extern "C" void zizhan_slpi_start(void) {
   thread_deallocate(t);
   IOLog("ZIZHAN_SLPI: RUNNING pas=%u region=%llx+%llx imu_rot=%u hinge_sim=%u\n",
         kPas, kMpssBase, kMpssSize, gImuRot, gHingeSimStartS);
+}
+
+extern "C" void zizhan_slpi_set_accel_override(int active, int32_t x, int32_t y, int32_t z) {
+  if (active != 0) {
+    __atomic_store_n(&gAccelOverrideRaw[0], x, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAccelOverrideRaw[1], y, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAccelOverrideRaw[2], z, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAccelOverrideActive, 1, __ATOMIC_RELEASE);
+    IOLog("ZIZHAN_SLPI: accel override ON raw=(%d,%d,%d) mm/s2\n", x, y, z);
+  } else {
+    __atomic_store_n(&gAccelOverrideActive, 0, __ATOMIC_RELEASE);
+    IOLog("ZIZHAN_SLPI: accel override OFF (live sensor)\n");
+  }
 }

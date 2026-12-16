@@ -145,4 +145,41 @@ static inline int zizhan_cover_orient_lock_step(int enabled, int lid_closed,
     return 0;
 }
 
+/* OBS-15 (15-A): Persistent fold-lock marker & one-shot boot self-heal paths.
+ * When cover_orient_lock_watch() locks orientation 1 (Portrait) for the folded cover screen,
+ * SpringBoard persists that lock in preferences. If the device later cold-boots unfolded,
+ * memory state (was_closed=0, saved_state=0) would never unlock it, stranding the unfolded
+ * inner display sideways at wori=1 (1080x958). */
+#define ZIZHAN_FOLD_ORIENT_LOCK_FLAG "/private/var/mobile/Library/Preferences/com.zizhan.fold_orient_lock.flag"
+#define ZIZHAN_FOLD_LOCK1_CLEANED_FLAG "/private/var/mobile/Library/Preferences/.zizhan_fold_lock1_cleaned"
+
+/* Decide boot-time self-heal action on the first unfolded poll (lid_closed == 0):
+ *  -1 = call [SBOrientationLockManager unlock], unlink fold flag, and create cleaned marker
+ *   2 = unlink stale fold flag & ensure cleaned marker (do not disturb user's manual lock)
+ *   1 = create cleaned marker only (one-shot migration complete, no unlock needed)
+ *   0 = no action (disabled, folded, or already clean) */
+static inline int zizhan_cover_orient_boot_heal_action(int enabled, int lid_closed,
+                                                       int currently_user_locked,
+                                                       long current_lock_orient,
+                                                       int has_fold_flag,
+                                                       int has_cleaned_flag)
+{
+    if (!enabled || lid_closed) {
+        return 0;
+    }
+    if (currently_user_locked && current_lock_orient == 1L) {
+        if (has_fold_flag || !has_cleaned_flag) {
+            return -1;
+        }
+        return 0;
+    }
+    if (has_fold_flag) {
+        return 2;
+    }
+    if (!has_cleaned_flag) {
+        return 1;
+    }
+    return 0;
+}
+
 #endif

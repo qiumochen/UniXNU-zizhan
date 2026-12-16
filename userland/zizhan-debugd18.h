@@ -1332,6 +1332,25 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
                 zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_fold_state\"}\n");
                 return;
             }
+        } else if (strcmp(op_s, "accel") == 0) {
+            char st_s[24] = "";
+            (void)zdbg_query_param(query, "state", st_s, sizeof(st_s));
+            creq.op = ZIZHAN_DBG_OP_ACCEL_OVERRIDE;
+            if (strcmp(st_s, "auto") == 0 || strcmp(st_s, "off") == 0 || strcmp(st_s, "0") == 0) {
+                creq.target = 0u;
+            } else {
+                int64_t ax = zdbg_query_i64(query, "x", 0);
+                int64_t ay = zdbg_query_i64(query, "y", 0);
+                int64_t az = zdbg_query_i64(query, "z", 9807);
+                if (ax < -40000 || ax > 40000 || ay < -40000 || ay > 40000 || az < -40000 || az > 40000) {
+                    zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_accel_range\"}\n");
+                    return;
+                }
+                creq.target = 1u;
+                creq.x0 = (int32_t)ax;
+                creq.y0 = (int32_t)ay;
+                creq.x1 = (int32_t)az;
+            }
         } else {
             zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_input_op\"}\n");
             return;

@@ -42,6 +42,7 @@
 #include "zizhan-weather-observer18.h"
 #include "zizhan-statusbar18.h"
 #include "zizhan-scene-orient18.h"
+#include "zizhan-cc-fix18.h"
 #include "zizhan-outer-fit18.h"
 #include "zizhan-cllocation18.h"
 #include "zizhan-ipa-install18.h"
@@ -2113,6 +2114,7 @@ static void photos_context_image(const struct mach_header *header,intptr_t slide
  * Match this image's UUID and entry instructions, never a 20G81 address.
  */
 static void springboard_scene_orientation_policy(void);
+static void springboard_cc_first_pull_policy(void);
 static void zizhan_cllocation_policy(void);
 static void compositor_image(const struct mach_header *header,intptr_t slide)
 {
@@ -2128,6 +2130,7 @@ static void compositor_image(const struct mach_header *header,intptr_t slide)
     springboard_platform_policy();
     springboard_setup_policy();
     springboard_scene_orientation_policy();
+    springboard_cc_first_pull_policy();
     zizhan_cllocation_policy();
     launchservices_directories();
     installd_directory();
@@ -2707,6 +2710,7 @@ static bool zizhan_boot_uint_nonzero(const char *key_eq)
     return end!=vbuf && *end=='\0' && v!=0ull;
 }
 
+static void zizhan_log_orient_status(const char *tag);
 static void zizhan_debugd_sb_handle_cmd(void)
 {
     int dfd=open(ZIZHAN_DBG_CMD_DIR,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
@@ -2734,6 +2738,10 @@ static void zizhan_debugd_sb_handle_cmd(void)
     }
     if(!strcmp(cmd,"wake") || !strcmp(cmd,"unlock")) {
         wake_home(NULL);
+        return;
+    }
+    if(!strcmp(cmd,"orient-status")) {
+        zizhan_log_orient_status("orient-status");
         return;
     }
     pending_bundle_retries=0;
@@ -4660,20 +4668,118 @@ static int zizhan_cam_ctl_query_fast(void)
     }
     return zizhan_cam_ctl_query();
 }
+static int zizhan_flag_exists(const char *path)
+{
+    struct stat st;
+    return (path && lstat(path,&st)==0 && S_ISREG(st.st_mode))?1:0;
+}
+static void zizhan_flag_touch(const char *path)
+{
+    if(!path) {
+        return;
+    }
+    int fd=open(path,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0644);
+    if(fd>=0) {
+        (void)write(fd,"1\n",2);
+        close(fd);
+    }
+}
+static void zizhan_flag_unlink(const char *path)
+{
+    if(path) {
+        (void)unlink(path);
+    }
+}
+static id zizhan_cc_shared_controller(void)
+{
+    Class cls=objc_lookUpClass("SBControlCenterController");
+    if(!cls) {
+        return nil;
+    }
+    SEL s_if=sel_registerName("sharedInstanceIfExists");
+    if(method_abi(class_getClassMethod(cls,s_if),"@",0,"")) {
+        return ((id(*)(Class,SEL))objc_msgSend)(cls,s_if);
+    }
+    SEL s_sh=sel_registerName("sharedInstance");
+    if(method_abi(class_getClassMethod(cls,s_sh),"@",0,"")) {
+        return ((id(*)(Class,SEL))objc_msgSend)(cls,s_sh);
+    }
+    return nil;
+}
+static long zizhan_cc_current_presentation_state(void)
+{
+    id ctrl=zizhan_cc_shared_controller();
+    if(!ctrl) {
+        return -1L;
+    }
+    SEL s_vc=sel_registerName("viewController");
+    if(!method_abi(class_getInstanceMethod(object_getClass(ctrl),s_vc),"@",0,"")) {
+        return -1L;
+    }
+    id vc=((id(*)(id,SEL))objc_msgSend)(ctrl,s_vc);
+    if(!vc) {
+        return -1L;
+    }
+    SEL s_ps=sel_registerName("presentationState");
+    if(!method_abi(class_getInstanceMethod(object_getClass(vc),s_ps),"qQ",0,"")) {
+        return -1L;
+    }
+    return ((long(*)(id,SEL))objc_msgSend)(vc,s_ps);
+}
+static long zizhan_sb_active_orientation(void)
+{
+    Class app_cls=objc_lookUpClass("UIApplication");
+    SEL s_shared=sel_registerName("sharedApplication");
+    SEL s_active=sel_registerName("activeInterfaceOrientation");
+    id app=(app_cls && method_abi(class_getClassMethod(app_cls,s_shared),"@",0,""))?
+        ((id(*)(Class,SEL))objc_msgSend)(app_cls,s_shared):nil;
+    if(app && method_abi(class_getInstanceMethod(object_getClass(app),s_active),"qQ",0,"")) {
+        return ((long(*)(id,SEL))objc_msgSend)(app,s_active);
+    }
+    return -1L;
+}
+static void zizhan_log_orient_status(const char *tag)
+{
+    int locked=-1;
+    long lock_ori=-1L;
+    id lm=singleton("SBOrientationLockManager");
+    if(lm) {
+        Class lcls=object_getClass(lm);
+        SEL s_locked=sel_registerName("isUserLocked");
+        SEL s_lori=sel_registerName("userLockOrientation");
+        if(method_abi(class_getInstanceMethod(lcls,s_locked),"Bc",0,"")) {
+            locked=(int)((BOOL(*)(id,SEL))objc_msgSend)(lm,s_locked);
+        }
+        if(method_abi(class_getInstanceMethod(lcls,s_lori),"qQ",0,"")) {
+            lock_ori=((long(*)(id,SEL))objc_msgSend)(lm,s_lori);
+        }
+    }
+    long active_ori=zizhan_sb_active_orientation();
+    long cc_state=zizhan_cc_current_presentation_state();
+    fprintf(stderr,"Zizhan scene18: %s locked=%d lock_ori=%ld active_ori=%ld cc_state=%ld fold_flag=%d\n",
+        tag?tag:"orient-status",locked,lock_ori,active_ori,cc_state,
+        zizhan_flag_exists(ZIZHAN_FOLD_ORIENT_LOCK_FLAG));
+}
+
 static void cover_orient_lock_watch(void *unused)
 {
     (void)unused;
     static int was_closed=0;
     static int saved_state=0;
+    static int boot_heal_done=0;
+    static int unlock_fold_ori_enabled=-1;
     static int fast_poll=-1;
     if(fast_poll<0) {
         fast_poll=boot_option("zizhan_cover_fast_poll=1")?1:0;
     }
+    if(unlock_fold_ori_enabled<0) {
+        unlock_fold_ori_enabled=boot_option("zizhan_unlock_fold_ori=0")?0:1;
+    }
     const int q=zizhan_cam_ctl_query_fast();
     const int closed=(int)(((uint32_t)q>>6)&1u);
-    /* P1-6: In normal unfolded inner-screen steady state (!closed && !was_closed && !saved_state),
-     * skip all ObjC singleton/method_abi heap reflection and relax poll to 1500 ms (vs 300 ms). */
-    if(!closed && !was_closed && !saved_state) {
+    /* P1-6: In normal unfolded inner-screen steady state (after boot self-heal completes,
+     * !closed && !was_closed && !saved_state), skip all ObjC reflection and relax poll to 1500 ms. */
+    if(boot_heal_done && !closed && !was_closed && !saved_state) {
         const int64_t delay_ns=(fast_poll?300:1500)*(int64_t)NSEC_PER_MSEC;
         dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,delay_ns),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
         return;
@@ -4703,20 +4809,417 @@ static void cover_orient_lock_watch(void *unused)
         if(has_lori) {
             lock_ori=((long(*)(id,SEL))objc_msgSend)(lm,s_lori);
         }
+        if(!boot_heal_done && !closed) {
+            const int has_fold_flag=zizhan_flag_exists(ZIZHAN_FOLD_ORIENT_LOCK_FLAG);
+            const int has_cleaned_flag=zizhan_flag_exists(ZIZHAN_FOLD_LOCK1_CLEANED_FLAG);
+            const int heal=zizhan_cover_orient_boot_heal_action(
+                unlock_fold_ori_enabled,closed,locked,lock_ori,has_fold_flag,has_cleaned_flag);
+            int healed=0;
+            if(heal==-1 && has_unlock) {
+                ((void(*)(id,SEL))objc_msgSend)(lm,s_unlock);
+                zizhan_flag_unlink(ZIZHAN_FOLD_ORIENT_LOCK_FLAG);
+                zizhan_flag_touch(ZIZHAN_FOLD_LOCK1_CLEANED_FLAG);
+                healed=1;
+                if(has_locked) {
+                    locked=(int)((BOOL(*)(id,SEL))objc_msgSend)(lm,s_locked);
+                }
+                if(has_lori) {
+                    lock_ori=((long(*)(id,SEL))objc_msgSend)(lm,s_lori);
+                }
+                fprintf(stderr,"Zizhan scene18: boot orient heal unlocked stale lock_ori=1 (fold_flag=%d cleaned=%d)\n",
+                    has_fold_flag,has_cleaned_flag);
+            } else if(heal==2) {
+                zizhan_flag_unlink(ZIZHAN_FOLD_ORIENT_LOCK_FLAG);
+                if(!has_cleaned_flag) {
+                    zizhan_flag_touch(ZIZHAN_FOLD_LOCK1_CLEANED_FLAG);
+                }
+            } else if(heal==1) {
+                zizhan_flag_touch(ZIZHAN_FOLD_LOCK1_CLEANED_FLAG);
+            }
+            boot_heal_done=1;
+            fprintf(stderr,"Zizhan scene18: boot orient state locked=%d lock_ori=%ld active_ori=%ld healed=%d fold_flag=%d cleaned=%d\n",
+                locked,lock_ori,zizhan_sb_active_orientation(),healed,has_fold_flag,has_cleaned_flag);
+        }
         const int act=zizhan_cover_orient_lock_step(1,closed,&was_closed,&saved_state,locked,lock_ori);
         if(act==1 && has_lock) {
             ((void(*)(id,SEL,long))objc_msgSend)(lm,s_lock,1L);
+            zizhan_flag_touch(ZIZHAN_FOLD_ORIENT_LOCK_FLAG);
             fprintf(stderr,"Zizhan scene18: cover folded -> locked portrait (wori=1, saved=%d)\n",saved_state);
         } else if(act==-1 && has_unlock) {
             ((void(*)(id,SEL))objc_msgSend)(lm,s_unlock);
+            zizhan_flag_unlink(ZIZHAN_FOLD_ORIENT_LOCK_FLAG);
             fprintf(stderr,"Zizhan scene18: cover unfolded -> restored free IMU orientation\n");
         } else if(act>=11 && act<=14 && has_lock) {
             ((void(*)(id,SEL,long))objc_msgSend)(lm,s_lock,(long)(act-10));
+            zizhan_flag_unlink(ZIZHAN_FOLD_ORIENT_LOCK_FLAG);
             fprintf(stderr,"Zizhan scene18: cover unfolded -> restored user lock=%d\n",act-10);
         }
     }
-    const int64_t next_ns=((closed || fast_poll)?300:1500)*(int64_t)NSEC_PER_MSEC;
+    const int64_t next_ns=((!boot_heal_done || closed || fast_poll)?300:1500)*(int64_t)NSEC_PER_MSEC;
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,next_ns),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
+}
+
+/* OBS-16: Control Center cold-boot prewarm + first-pull Page 1 module container repair &
+ * premature paging continuation guard in SpringBoard (ControlCenterUI, 22H374).
+ * Rollback switch: boot-arg zizhan_cc_first_pull_fix=0. */
+struct zizhan_cc_layout_rect {
+    unsigned long col;
+    unsigned long row;
+    unsigned long width;
+    unsigned long height;
+};
+static ZizhanCcFirstPullState g_cc_first_pull_state;
+static bool g_cc_hooks_installed;
+static void (*cc_begin_pres_original)(id,SEL,BOOL,BOOL);
+static void (*cc_eval_cont_original)(id,SEL,CGPoint);
+static void (*cc_update_pres_original)(id,SEL,id,id);
+static void (*cc_end_pres_original)(id,SEL,id);
+
+static void zizhan_cc_run_without_animation(void (^actions)(void))
+{
+    if(!actions) {
+        return;
+    }
+    Class vcls=objc_lookUpClass("UIView");
+    SEL s_noanim=sel_registerName("performWithoutAnimation:");
+    if(vcls && method_abi(class_getClassMethod(vcls,s_noanim),"v",1,"@")) {
+        ((void(*)(Class,SEL,void(^)(void)))objc_msgSend)(vcls,s_noanim,actions);
+    } else {
+        actions();
+    }
+}
+
+static unsigned zizhan_cc_repair_one_container(id view)
+{
+    if(!view) {
+        return 0u;
+    }
+    Class vcls=object_getClass(view);
+    SEL s_alpha=sel_registerName("alpha");
+    SEL s_set_alpha=sel_registerName("setAlpha:");
+    SEL s_xform=sel_registerName("transform");
+    SEL s_set_xform=sel_registerName("setTransform:");
+    SEL s_needs=sel_registerName("setNeedsLayout");
+    if(!method_abi(class_getInstanceMethod(vcls,s_alpha),"d",0,"") ||
+       !method_abi(class_getInstanceMethod(vcls,s_set_alpha),"v",1,"d")) {
+        return 0u;
+    }
+    const double alpha=((double(*)(id,SEL))objc_msgSend)(view,s_alpha);
+    CGAffineTransform tf=CGAffineTransformIdentity;
+    const bool has_xf=method_abi(class_getInstanceMethod(vcls,s_xform),"{",0,"") &&
+                      method_abi(class_getInstanceMethod(vcls,s_set_xform),"v",1,"{");
+    if(has_xf) {
+        tf=((CGAffineTransform(*)(id,SEL))objc_msgSend)(view,s_xform);
+    }
+    if(!zizhan_cc_needs_container_repair(alpha,tf.a,tf.b,tf.c,tf.d,tf.tx,tf.ty)) {
+        return 0u;
+    }
+    ((void(*)(id,SEL,double))objc_msgSend)(view,s_set_alpha,1.0);
+    if(has_xf) {
+        ((void(*)(id,SEL,CGAffineTransform))objc_msgSend)(view,s_set_xform,CGAffineTransformIdentity);
+    }
+    if(method_abi(class_getInstanceMethod(vcls,s_needs),"v",0,"")) {
+        ((void(*)(id,SEL))objc_msgSend)(view,s_needs);
+    }
+    return 1u;
+}
+
+static unsigned long zizhan_cc_expanded_module_count(id main_vc)
+{
+    if(!main_vc) {
+        return 0UL;
+    }
+    SEL s_pvc=sel_registerName("pagingViewController");
+    if(!method_abi(class_getInstanceMethod(object_getClass(main_vc),s_pvc),"@",0,"")) {
+        return 0UL;
+    }
+    id pvc=((id(*)(id,SEL))objc_msgSend)(main_vc,s_pvc);
+    if(!pvc) {
+        return 0UL;
+    }
+    SEL s_exp=sel_registerName("expandedModuleCount");
+    if(method_abi(class_getInstanceMethod(object_getClass(pvc),s_exp),"qQ",0,"")) {
+        return ((unsigned long(*)(id,SEL))objc_msgSend)(pvc,s_exp);
+    }
+    return 0UL;
+}
+
+static unsigned zizhan_cc_repair_module_views(id main_vc, double snapped_progress, long pstate)
+{
+    if(!main_vc) {
+        return 0u;
+    }
+    const unsigned long exp_cnt=zizhan_cc_expanded_module_count(main_vc);
+    if(!zizhan_cc_should_repair_modules(1,snapped_progress,pstate,exp_cnt)) {
+        return 0u;
+    }
+    SEL s_enum=sel_registerName("enumerateOverlayModuleViewsWithBlock:");
+    if(!method_abi(class_getInstanceMethod(object_getClass(main_vc),s_enum),"v",1,"@")) {
+        return 0u;
+    }
+    __block unsigned repaired=0u;
+    __block unsigned visited=0u;
+    zizhan_cc_run_without_animation(^{
+        SEL s_ca=sel_registerName("caAnimationContainerView");
+        SEL s_c2=sel_registerName("c2AnimationContainerView");
+        void (^blk)(id, struct zizhan_cc_layout_rect)=^(id mod_view, struct zizhan_cc_layout_rect rect) {
+            (void)rect;
+            if(!mod_view) {
+                return;
+            }
+            visited++;
+            Class mcls=object_getClass(mod_view);
+            if(method_abi(class_getInstanceMethod(mcls,s_ca),"@",0,"")) {
+                id ca_v=((id(*)(id,SEL))objc_msgSend)(mod_view,s_ca);
+                repaired+=zizhan_cc_repair_one_container(ca_v);
+            }
+            if(method_abi(class_getInstanceMethod(mcls,s_c2),"@",0,"")) {
+                id c2_v=((id(*)(id,SEL))objc_msgSend)(mod_view,s_c2);
+                repaired+=zizhan_cc_repair_one_container(c2_v);
+            }
+        };
+        ((void(*)(id,SEL,void(^)(id,struct zizhan_cc_layout_rect)))objc_msgSend)(main_vc,s_enum,blk);
+    });
+    g_cc_first_pull_state.repair_passes++;
+    g_cc_first_pull_state.repaired_containers+=repaired;
+    if(repaired>0u) {
+        fprintf(stderr,"Zizhan cc18: repaired %u/%u module containers (snapped=%.2f state=%ld)\n",
+            repaired,visited,snapped_progress,pstate);
+    }
+    return repaired;
+}
+
+static void zizhan_cc_begin_presentation(id self, SEL selector, BOOL animated, BOOL interactive)
+{
+    const int is_first=zizhan_cc_on_begin_presentation(&g_cc_first_pull_state,1);
+    void (*orig)(id,SEL,BOOL,BOOL)=__atomic_load_n(&cc_begin_pres_original,__ATOMIC_ACQUIRE);
+    if(orig) {
+        orig(self,selector,animated,interactive);
+    }
+    if(is_first && self) {
+        SEL s_pvc=sel_registerName("pagingViewController");
+        if(method_abi(class_getInstanceMethod(object_getClass(self),s_pvc),"@",0,"")) {
+            id pvc=((id(*)(id,SEL))objc_msgSend)(self,s_pvc);
+            SEL s_def=sel_registerName("scrollToDefaultPageAnimated:completion:");
+            if(pvc && (method_abi(class_getInstanceMethod(object_getClass(pvc),s_def),"v",2,"B@") ||
+                       method_abi(class_getInstanceMethod(object_getClass(pvc),s_def),"v",2,"c@"))) {
+                ((void(*)(id,SEL,BOOL,id))objc_msgSend)(pvc,s_def,NO,nil);
+                fprintf(stderr,"Zizhan cc18: first presentation -> scrollToDefaultPage\n");
+            }
+        }
+    }
+}
+
+static void zizhan_cc_eval_continuation(id self, SEL selector, CGPoint location)
+{
+    if(zizhan_cc_should_suppress_continuation(&g_cc_first_pull_state,1)) {
+        if(g_cc_first_pull_state.suppress_continuation_count<=4u) {
+            fprintf(stderr,"Zizhan cc18: suppressed premature paging continuation #%u on first pull\n",
+                g_cc_first_pull_state.suppress_continuation_count);
+        }
+        return;
+    }
+    void (*orig)(id,SEL,CGPoint)=__atomic_load_n(&cc_eval_cont_original,__ATOMIC_ACQUIRE);
+    if(orig) {
+        orig(self,selector,location);
+    }
+}
+
+static void zizhan_cc_update_presentation(id self, SEL selector, id state, id completion)
+{
+    void (*orig)(id,SEL,id,id)=__atomic_load_n(&cc_update_pres_original,__ATOMIC_ACQUIRE);
+    if(orig) {
+        orig(self,selector,state,completion);
+    }
+    if(!self) {
+        return;
+    }
+    double snapped=0.0;
+    if(state) {
+        SEL s_snap=sel_registerName("snappedPresentationProgress");
+        if(method_abi(class_getInstanceMethod(object_getClass(state),s_snap),"d",0,"")) {
+            snapped=((double(*)(id,SEL))objc_msgSend)(state,s_snap);
+        }
+    }
+    long pstate=0L;
+    SEL s_ps=sel_registerName("presentationState");
+    if(method_abi(class_getInstanceMethod(object_getClass(self),s_ps),"qQ",0,"")) {
+        pstate=((long(*)(id,SEL))objc_msgSend)(self,s_ps);
+    }
+    if(zizhan_cc_should_repair_modules(1,snapped,pstate,zizhan_cc_expanded_module_count(self))) {
+        (void)zizhan_cc_repair_module_views(self,snapped,pstate);
+        id retained_vc=((id(*)(id,SEL))objc_msgSend)(self,sel_registerName("retain"));
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(retained_vc) {
+                long late_ps=0L;
+                SEL s_lps=sel_registerName("presentationState");
+                if(method_abi(class_getInstanceMethod(object_getClass(retained_vc),s_lps),"qQ",0,"")) {
+                    late_ps=((long(*)(id,SEL))objc_msgSend)(retained_vc,s_lps);
+                }
+                if(late_ps==2L || late_ps==1L) {
+                    (void)zizhan_cc_repair_module_views(retained_vc,snapped,late_ps);
+                }
+                ((void(*)(id,SEL))objc_msgSend)(retained_vc,sel_registerName("release"));
+            }
+        });
+    }
+}
+
+static void zizhan_cc_end_presentation(id self, SEL selector, id uuid)
+{
+    void (*orig)(id,SEL,id)=__atomic_load_n(&cc_end_pres_original,__ATOMIC_ACQUIRE);
+    if(orig) {
+        orig(self,selector,uuid);
+    }
+    if(!self) {
+        return;
+    }
+    long pstate=0L;
+    SEL s_ps=sel_registerName("presentationState");
+    if(method_abi(class_getInstanceMethod(object_getClass(self),s_ps),"qQ",0,"")) {
+        pstate=((long(*)(id,SEL))objc_msgSend)(self,s_ps);
+    }
+    if(pstate==2L) {
+        (void)zizhan_cc_repair_module_views(self,1.0,pstate);
+    }
+    zizhan_cc_on_end_presentation(&g_cc_first_pull_state,pstate);
+}
+
+static void springboard_cc_first_pull_policy(void)
+{
+    if(!springboard_process || __atomic_load_n(&g_cc_hooks_installed,__ATOMIC_ACQUIRE) ||
+       boot_option("zizhan_cc_first_pull_fix=0")) {
+        return;
+    }
+    Class cls=objc_lookUpClass("CCUIMainViewController");
+    if(!cls) {
+        return;
+    }
+    Method m_begin=class_getInstanceMethod(cls,sel_registerName("_beginPresentationAnimated:interactive:"));
+    Method m_eval=class_getInstanceMethod(cls,sel_registerName("_evaluatePresentationContinuationIntoPagingWithLocation:"));
+    Method m_upd=class_getInstanceMethod(cls,sel_registerName("_updatePresentationForTransitionState:withCompletionHander:"));
+    Method m_end=class_getInstanceMethod(cls,sel_registerName("_endPresentationWithUUID:"));
+    int hooked=0;
+    if(m_begin && (method_abi(m_begin,"v",2,"BB") || method_abi(m_begin,"v",2,"cc"))) {
+        IMP p=method_getImplementation(m_begin);
+        if(p) {
+            __atomic_store_n(&cc_begin_pres_original,(void(*)(id,SEL,BOOL,BOOL))p,__ATOMIC_RELEASE);
+            (void)method_setImplementation(m_begin,(IMP)zizhan_cc_begin_presentation);
+            hooked++;
+        }
+    }
+    if(m_eval && method_abi(m_eval,"v",1,"{")) {
+        IMP p=method_getImplementation(m_eval);
+        if(p) {
+            __atomic_store_n(&cc_eval_cont_original,(void(*)(id,SEL,CGPoint))p,__ATOMIC_RELEASE);
+            (void)method_setImplementation(m_eval,(IMP)zizhan_cc_eval_continuation);
+            hooked++;
+        }
+    }
+    if(m_upd && method_abi(m_upd,"v",2,"@@")) {
+        IMP p=method_getImplementation(m_upd);
+        if(p) {
+            __atomic_store_n(&cc_update_pres_original,(void(*)(id,SEL,id,id))p,__ATOMIC_RELEASE);
+            (void)method_setImplementation(m_upd,(IMP)zizhan_cc_update_presentation);
+            hooked++;
+        }
+    }
+    if(m_end && method_abi(m_end,"v",1,"@")) {
+        IMP p=method_getImplementation(m_end);
+        if(p) {
+            __atomic_store_n(&cc_end_pres_original,(void(*)(id,SEL,id))p,__ATOMIC_RELEASE);
+            (void)method_setImplementation(m_end,(IMP)zizhan_cc_end_presentation);
+            hooked++;
+        }
+    }
+    if(hooked>0) {
+        __atomic_store_n(&g_cc_hooks_installed,true,__ATOMIC_RELEASE);
+        fprintf(stderr,"Zizhan cc18: installed CCUIMainViewController first-pull hooks=%d/4\n",hooked);
+    }
+}
+
+static void zizhan_cc_prewarm_once(void *unused)
+{
+    (void)unused;
+    static unsigned attempts=0u;
+    if(g_cc_first_pull_state.prewarm_done || boot_option("zizhan_cc_first_pull_fix=0")) {
+        return;
+    }
+    springboard_cc_first_pull_policy();
+    id ctrl=zizhan_cc_shared_controller();
+    id vc=nil,pvc=nil;
+    if(ctrl) {
+        SEL s_vc=sel_registerName("viewController");
+        if(method_abi(class_getInstanceMethod(object_getClass(ctrl),s_vc),"@",0,"")) {
+            vc=((id(*)(id,SEL))objc_msgSend)(ctrl,s_vc);
+        }
+    }
+    if(vc) {
+        SEL s_pvc=sel_registerName("pagingViewController");
+        if(method_abi(class_getInstanceMethod(object_getClass(vc),s_pvc),"@",0,"")) {
+            pvc=((id(*)(id,SEL))objc_msgSend)(vc,s_pvc);
+        }
+    }
+    if(!vc || !pvc) {
+        if(++attempts<6u) {
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,1500*(int64_t)NSEC_PER_MSEC),
+                dispatch_get_main_queue(),NULL,zizhan_cc_prewarm_once);
+        } else {
+            fprintf(stderr,"Zizhan cc18: cold-boot prewarm skipped (ctrl=%d vc=%d pvc=%d)\n",
+                ctrl!=nil,vc!=nil,pvc!=nil);
+        }
+        return;
+    }
+    long pstate=-1L;
+    SEL s_ps=sel_registerName("presentationState");
+    if(method_abi(class_getInstanceMethod(object_getClass(vc),s_ps),"qQ",0,"")) {
+        pstate=((long(*)(id,SEL))objc_msgSend)(vc,s_ps);
+    }
+    if(!zizhan_cc_should_prewarm(1,pstate,g_cc_first_pull_state.prewarm_done)) {
+        g_cc_first_pull_state.prewarm_done=1;
+        fprintf(stderr,"Zizhan cc18: cold-boot prewarm bypassed (state=%ld)\n",pstate);
+        return;
+    }
+    __block int called_vc_load=0, called_pvc_load=0, called_pvc_act=0, called_pvc_res=0;
+    zizhan_cc_run_without_animation(^{
+        SEL s_load=sel_registerName("loadViewIfNeeded");
+        SEL s_act=sel_registerName("willBecomeActive");
+        SEL s_res=sel_registerName("willResignActive");
+        SEL s_view=sel_registerName("view");
+        SEL s_layout=sel_registerName("layoutIfNeeded");
+        if(method_abi(class_getInstanceMethod(object_getClass(vc),s_load),"v",0,"")) {
+            ((void(*)(id,SEL))objc_msgSend)(vc,s_load);
+            called_vc_load=1;
+        }
+        if(method_abi(class_getInstanceMethod(object_getClass(pvc),s_load),"v",0,"")) {
+            ((void(*)(id,SEL))objc_msgSend)(pvc,s_load);
+            called_pvc_load=1;
+        }
+        if(method_abi(class_getInstanceMethod(object_getClass(pvc),s_act),"v",0,"")) {
+            ((void(*)(id,SEL))objc_msgSend)(pvc,s_act);
+            called_pvc_act=1;
+        }
+        if(method_abi(class_getInstanceMethod(object_getClass(vc),s_view),"@",0,"")) {
+            id v=((id(*)(id,SEL))objc_msgSend)(vc,s_view);
+            if(v && method_abi(class_getInstanceMethod(object_getClass(v),s_layout),"v",0,"")) {
+                ((void(*)(id,SEL))objc_msgSend)(v,s_layout);
+            }
+        }
+        if(method_abi(class_getInstanceMethod(object_getClass(pvc),s_view),"@",0,"")) {
+            id pv=((id(*)(id,SEL))objc_msgSend)(pvc,s_view);
+            if(pv && method_abi(class_getInstanceMethod(object_getClass(pv),s_layout),"v",0,"")) {
+                ((void(*)(id,SEL))objc_msgSend)(pv,s_layout);
+            }
+        }
+        if(method_abi(class_getInstanceMethod(object_getClass(pvc),s_res),"v",0,"")) {
+            ((void(*)(id,SEL))objc_msgSend)(pvc,s_res);
+            called_pvc_res=1;
+        }
+    });
+    g_cc_first_pull_state.prewarm_done=1;
+    fprintf(stderr,"Zizhan cc18: cold-boot prewarm complete (vc=%s pvc=%s state=%ld attempt=%u calls=%d,%d,%d,%d)\n",
+        object_getClassName(vc),object_getClassName(pvc),pstate,attempts+1u,
+        called_vc_load,called_pvc_load,called_pvc_act,called_pvc_res);
 }
 
 /* Stage 5: Read-only notifyd GNSS -> CoreLocation bridge. Avoids synchronous XPC hangs on
@@ -6432,6 +6935,10 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         }
         if(!boot_option("zizhan_outer_orient_lock=0")) {
             dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
+        }
+        if(!boot_option("zizhan_cc_first_pull_fix=0")) {
+            springboard_cc_first_pull_policy();
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,8500*(int64_t)NSEC_PER_MSEC),dispatch_get_main_queue(),NULL,zizhan_cc_prewarm_once);
         }
         // The consumer reports are accepted but physical volume remains
         // unresponsive on this imported iPad board. Route those transitions

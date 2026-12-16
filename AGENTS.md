@@ -17,6 +17,12 @@
 - Keep a full partition backup before any write to the phone. The root image is a pinned file on /data; never move or defragment it from Android.
 - Keep the kernel command line under 1024 bytes (DarwinBoot24 refuses longer lines).
 
+# Carbon 全功能交付回归门禁（永久硬门禁，2026-12-16 起生效）
+
+- **交付前强制全绿准入**：今后任何面向人工在场验收/交付的版本或候选镜像，在邀请维护者（Yuxuan）在场体验前，**必须先由独立的 Carbon（`gemini-4-carbon`，`thought_level=high`）逐项完成全功能交付回归清单并全绿 PASS**。未通过前严禁交付、宣传可验收或邀请人工验证。
+- **回归必检范围**：旋转屏幕与传感器方向（`OBS-15` 专项）、首次及多次右上角下拉控制中心首屏/方向锁/媒体播放器页（`OBS-16` 专项）、Safari 与 B 站音画播放、原版相机与相册读写/跳转、外屏合盖与深睡唤醒、音频与震动（仅在场放行，无人静默态核验干跑不变量）、Wi-Fi 与蓝牙、多应用驻留与 GPU 窗口、`0/12` 内核红线及逐帧截屏人工目视复核。
+- **额度与优先级**：Carbon 交付回归门禁优先级**严格高于**普通 1A 疑难攻坚轮次，排程必须优先为交付回归预留 Carbon 额度，不得因常规疑难攻坚耗尽额度而绕过或降级交付回归。
+
 # Publishing
 
 - Publish source, configuration, porting records and scripts only. Apple restore binaries, firmware, userdata, root images, credentials and build artifacts stay local.

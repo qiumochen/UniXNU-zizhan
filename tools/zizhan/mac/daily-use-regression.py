@@ -19,14 +19,38 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 UNATTENDED_FORBIDDEN_TOKENS = (
     "zizhan_audio_attended=1",
@@ -328,6 +352,25 @@ def check_unattended_image_safe(image_path: Path) -> tuple[bool, str]:
             for tok in UNATTENDED_FORBIDDEN_TOKENS:
                 if tok in args_txt:
                     return False, f"refused forbidden unattended token '{tok}' in {image_path.name} args"
+        # Also scan embedded ADT /chosen zizhan-boot-args (32-byte NUL-padded property name + u32 LE len + value)
+        # so standalone copied images without sibling stage/ or .chosen-bootargs.txt cannot bypass the silence gate.
+        adt_key = b"zizhan-boot-args" + (b"\x00" * 16)
+        pos = 0
+        while True:
+            idx = img_raw.find(adt_key, pos)
+            if idx < 0:
+                break
+            pos = idx + 1
+            len_off = idx + 32
+            if len_off + 4 > len(img_raw):
+                continue
+            val_len = struct.unpack_from("<I", img_raw, len_off)[0] & 0x7FFFFFFF
+            if val_len == 0 or val_len > 8192 or len_off + 4 + val_len > len(img_raw):
+                continue
+            chosen_txt = img_raw[len_off + 4 : len_off + 4 + val_len].decode("utf-8", errors="ignore")
+            for tok in UNATTENDED_FORBIDDEN_TOKENS:
+                if tok in chosen_txt:
+                    return False, f"refused forbidden unattended token '{tok}' in {image_path.name} chosen zizhan-boot-args"
     return True, "ok"
 
 
@@ -357,17 +400,20 @@ def summarize_soak_rounds(
     """Aggregate 30m/60m endurance soak round snapshots into a pass/fail verdict (DU-164)."""
     completed = len(rounds)
     passed = sum(1 for r in rounds if r.get("ok", False))
-    cpu_temps = [float(r["cpu_c"]) for r in rounds if "cpu_c" in r and r["cpu_c"] is not None]
-    gpu_temps = [float(r["gpu_c"]) for r in rounds if "gpu_c" in r and r["gpu_c"] is not None]
-    batt_pcts = [int(r["batt_pct"]) for r in rounds if "batt_pct" in r and r["batt_pct"] is not None]
-    total_sleep_ms = sum(int(r.get("asleep_ms", 0)) for r in rounds)
-    total_crashes = sum(int(r.get("crashes", 0)) for r in rounds)
-    total_redlines = sum(int(r.get("redlines", 0)) for r in rounds)
+    raw_cpu = [r.get("cpu_c") for r in rounds if "cpu_c" in r and r.get("cpu_c") is not None]
+    raw_gpu = [r.get("gpu_c") for r in rounds if "gpu_c" in r and r.get("gpu_c") is not None]
+    has_invalid_temp = any(not _is_finite_number(v) for v in raw_cpu + raw_gpu)
+    cpu_temps = [float(v) for v in raw_cpu if _is_finite_number(v)]
+    gpu_temps = [float(v) for v in raw_gpu if _is_finite_number(v)]
+    batt_pcts = [int(r["batt_pct"]) for r in rounds if _is_finite_number(r.get("batt_pct"))]
+    total_sleep_ms = sum(int(r.get("asleep_ms", 0)) for r in rounds if _is_finite_number(r.get("asleep_ms", 0)))
+    total_crashes = sum(int(r.get("crashes", 0)) for r in rounds if _is_finite_number(r.get("crashes", 0)))
+    total_redlines = sum(int(r.get("redlines", 0)) for r in rounds if _is_finite_number(r.get("redlines", 0)))
     peak_cpu_c = round(max(cpu_temps), 1) if cpu_temps else 0.0
     peak_gpu_c = round(max(gpu_temps), 1) if gpu_temps else 0.0
     min_seen_batt = min(batt_pcts) if batt_pcts else 100
     batt_drop = (batt_pcts[0] - batt_pcts[-1]) if len(batt_pcts) >= 2 else 0
-    thermal_ok = (peak_cpu_c <= max_temp_c) and (peak_gpu_c <= max_temp_c)
+    thermal_ok = (not has_invalid_temp) and (peak_cpu_c <= max_temp_c) and (peak_gpu_c <= max_temp_c)
     batt_ok = min_seen_batt >= min_batt_pct
     verdict = (
         "PASS"
@@ -452,17 +498,28 @@ def run_coldboot_repeat(
 
     for idx in range(1, runs + 1):
         rec: dict[str, Any] = {"run": idx, "ok": False}
-        subprocess.run([sys.executable, str(mac_dir / "klog.py"), "arm"], check=False)
+        try:
+            subprocess.run([sys.executable, str(mac_dir / "klog.py"), "arm"], check=False, timeout=45)
+        except subprocess.TimeoutExpired:
+            rec["error"] = "klog_arm_timeout"
+            records.append(rec)
+            break
         t_boot0 = time.monotonic()
-        b_res = subprocess.run(
-            ["bash", str(mac_dir / "boot.sh"), str(image)],
-            capture_output=True, text=True, timeout=180,
-        )
+        try:
+            b_res = subprocess.run(
+                ["bash", str(mac_dir / "boot.sh"), str(image)],
+                capture_output=True, text=True, timeout=180,
+            )
+            b_rc = b_res.returncode
+            b_err = (b_res.stderr or b_res.stdout)[-300:]
+        except subprocess.TimeoutExpired:
+            b_rc = 124
+            b_err = "boot.sh timed out (180s)"
         t_boot = round(time.monotonic() - t_boot0, 2)
-        rec["fastboot_rc"] = b_res.returncode
+        rec["fastboot_rc"] = b_rc
         rec["fastboot_s"] = t_boot
-        if b_res.returncode != 0:
-            rec["error"] = (b_res.stderr or b_res.stdout)[-300:]
+        if b_rc != 0:
+            rec["error"] = b_err
             records.append(rec)
             break
         boot_latencies.append(t_boot)
@@ -490,31 +547,44 @@ def run_coldboot_repeat(
         rec["status_summary"] = status_out.splitlines()[:4]
         if wifi_ready:
             wifi_latencies.append(t_wifi)
-            subprocess.run(
-                [sys.executable, str(mac_dir / "zctl.py"), "reboot", "android"],
-                check=False, timeout=20,
-            )
+            try:
+                subprocess.run(
+                    [sys.executable, str(mac_dir / "zctl.py"), "reboot", "android"],
+                    check=False, timeout=20,
+                )
+            except subprocess.TimeoutExpired:
+                pass
         t_and0 = time.monotonic()
-        w_res = subprocess.run(
-            [sys.executable, str(mac_dir / "wait-android.py"), "--timeout", str(wait_timeout_s)],
-            capture_output=True, text=True, timeout=wait_timeout_s + 30,
-        )
+        try:
+            w_res = subprocess.run(
+                [sys.executable, str(mac_dir / "wait-android.py"), "--timeout", str(wait_timeout_s)],
+                capture_output=True, text=True, timeout=wait_timeout_s + 30,
+            )
+            w_rc = w_res.returncode
+        except subprocess.TimeoutExpired:
+            w_rc = 124
         t_and = round(time.monotonic() - t_and0, 2)
-        rec["android_rc"] = w_res.returncode
+        rec["android_rc"] = w_rc
         rec["android_return_s"] = t_and
-        if w_res.returncode == 0:
+        if w_rc == 0:
             android_latencies.append(t_and)
             klog_out = out_dir / f"run-{idx}-klog.txt"
-            subprocess.run(
-                [sys.executable, str(mac_dir / "klog.py"), "read", str(klog_out)],
-                check=False, timeout=90,
-            )
+            try:
+                subprocess.run(
+                    [sys.executable, str(mac_dir / "klog.py"), "read", str(klog_out)],
+                    check=False, timeout=90,
+                )
+            except subprocess.TimeoutExpired:
+                pass
             if klog_out.is_file():
                 doc_json = out_dir / f"run-{idx}-doctor.json"
-                subprocess.run(
-                    [sys.executable, str(mac_dir / "zizhan-klog-doctor.py"), str(klog_out), "--json", str(doc_json)],
-                    stdout=subprocess.DEVNULL, check=False, timeout=45,
-                )
+                try:
+                    subprocess.run(
+                        [sys.executable, str(mac_dir / "zizhan-klog-doctor.py"), str(klog_out), "--json", str(doc_json)],
+                        stdout=subprocess.DEVNULL, check=False, timeout=45,
+                    )
+                except subprocess.TimeoutExpired:
+                    pass
                 if doc_json.is_file():
                     try:
                         dj = json.loads(doc_json.read_text(encoding="utf-8"))
@@ -525,7 +595,7 @@ def run_coldboot_repeat(
                             rec["redline_hits"] = sum(int(r.get("count", 0)) for r in redlines if isinstance(r, dict))
                     except Exception:
                         pass
-        rec["ok"] = bool(b_res.returncode == 0 and wifi_ready and w_res.returncode == 0)
+        rec["ok"] = bool(b_rc == 0 and wifi_ready and w_rc == 0)
         records.append(rec)
         print(f"[COLDBOOT {idx}/{runs}] ok={rec['ok']} fastboot={t_boot}s wifi={t_wifi}s android={t_and}s", flush=True)
         if not rec["ok"]:
@@ -543,7 +613,7 @@ def run_coldboot_repeat(
         "android_return_s": summarize_latencies(android_latencies),
         "records": records,
     }
-    (out_dir / "coldboot-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_text(out_dir / "coldboot-report.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     md = [
         "# DU-84 连续无人冷启可靠性压测报告",
         "",
@@ -560,7 +630,7 @@ def run_coldboot_repeat(
             f"| {r['run']} | {'PASS' if r['ok'] else 'FAIL'} | {r.get('fastboot_s', '-')} | "
             f"{r.get('wifi_ready_s', '-')} | {r.get('android_return_s', '-')} | {r.get('redline_hits', '-')} |"
         )
-    (out_dir / "coldboot-report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    _atomic_write_text(out_dir / "coldboot-report.md", "\n".join(md) + "\n")
     return report
 
 
@@ -802,25 +872,28 @@ def summarize_soak_checkpoints(
             "thermal_alert": False,
             "verdict": "EMPTY",
         }
-    temps = [float(c["temp_c"]) for c in items if isinstance(c.get("temp_c"), (int, float))]
+    raw_temps = [c.get("temp_c") for c in items if isinstance(c, dict) and "temp_c" in c and c.get("temp_c") is not None]
+    has_invalid_temp = any(not _is_finite_number(v) for v in raw_temps)
+    temps = [float(v) for v in raw_temps if _is_finite_number(v)]
     batts = [
-        int(c["batt_pct"]) if isinstance(c.get("batt_pct"), (int, float)) else int(c["batt_soc_pct"])
+        int(c["batt_pct"]) if _is_finite_number(c.get("batt_pct")) else int(c["batt_soc_pct"])
         for c in items
-        if isinstance(c.get("batt_pct"), (int, float)) or isinstance(c.get("batt_soc_pct"), (int, float))
+        if isinstance(c, dict) and (_is_finite_number(c.get("batt_pct")) or _is_finite_number(c.get("batt_soc_pct")))
     ]
-    mvs = [int(c["batt_mv"]) for c in items if isinstance(c.get("batt_mv"), (int, float))]
-    cpu_lvls = [int(c["cpu_thermal_lvl"]) for c in items if isinstance(c.get("cpu_thermal_lvl"), (int, float))]
-    gpu_lvls = [int(c["gpu_thermal_lvl"]) for c in items if isinstance(c.get("gpu_thermal_lvl"), (int, float))]
-    reconns = [float(c["reconnect_s"]) for c in items if isinstance(c.get("reconnect_s"), (int, float))]
-    hb_fails = [int(c["hb_fail"]) for c in items if isinstance(c.get("hb_fail"), (int, float))]
-    ok_rounds = [int(c.get("round", idx + 1)) for idx, c in enumerate(items) if c.get("ok", True)]
+    mvs = [int(c["batt_mv"]) for c in items if isinstance(c, dict) and _is_finite_number(c.get("batt_mv"))]
+    cpu_lvls = [int(c["cpu_thermal_lvl"]) for c in items if isinstance(c, dict) and _is_finite_number(c.get("cpu_thermal_lvl"))]
+    gpu_lvls = [int(c["gpu_thermal_lvl"]) for c in items if isinstance(c, dict) and _is_finite_number(c.get("gpu_thermal_lvl"))]
+    reconns = [float(c["reconnect_s"]) for c in items if isinstance(c, dict) and _is_finite_number(c.get("reconnect_s"))]
+    hb_fails = [int(c["hb_fail"]) for c in items if isinstance(c, dict) and _is_finite_number(c.get("hb_fail"))]
+    ok_rounds = [int(c.get("round", idx + 1)) for idx, c in enumerate(items) if isinstance(c, dict) and c.get("ok", True)]
     peak_temp = max(temps) if temps else None
     batt_delta = (batts[-1] - batts[0]) if len(batts) >= 2 else 0
     mv_delta = (mvs[-1] - mvs[0]) if len(mvs) >= 2 else 0
     max_cpu_lvl = max(cpu_lvls) if cpu_lvls else 0
     max_gpu_lvl = max(gpu_lvls) if gpu_lvls else 0
     thermal_alert = (
-        (peak_temp is not None and peak_temp >= max_temp_c)
+        has_invalid_temp
+        or (peak_temp is not None and peak_temp >= max_temp_c)
         or max_cpu_lvl >= max_thermal_lvl
         or max_gpu_lvl >= max_thermal_lvl
     )
@@ -942,8 +1015,8 @@ def render_soak60_milestone_report(
         )
     if bo_pool is not None:
         lines.append(
-            f"- **GPU BO 池与零拷贝健康**：峰值 `{bo_pool['peak_mib']}/{bo_pool['pool_mib']} MiB`（`in_use={bo_pool['in_use_last_mib']} MiB`, "
-            f"`fell_back={bo_pool['fell_back_total']}`, `scattered={bo_pool['scattered_total']}`, `samples={bo_pool['samples']}`）；"
+            f"- **GPU BO 池与零拷贝健康**：峰值 `{bo_pool.get('peak_mib', '?')}/{bo_pool.get('pool_mib', '?')} MiB`（`in_use={bo_pool.get('in_use_last_mib', '?')} MiB`, "
+            f"`fell_back={bo_pool.get('fell_back_total', 0)}`, `scattered={bo_pool.get('scattered_total', 0)}`, `samples={bo_pool.get('samples', 0)}`）；"
             f"`fence_timeouts={fence_to}` / `latch_timeouts={latch_to}` / `dcvs_failed={dcvs_fail}`"
         )
     if cloud_running is not None:
@@ -984,7 +1057,13 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
     advisory_ready_pass = 0
     cur_fail_streak = 0
     max_fail_streak = 0
-    for p in sorted(log_paths, key=lambda x: x.stat().st_mtime if x.is_file() else 0):
+    def _safe_mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime if path.is_file() else 0.0
+        except OSError:
+            return 0.0
+
+    for p in sorted(log_paths, key=_safe_mtime):
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
@@ -1011,10 +1090,12 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
             pre_reset_runs += 1
             if ok:
                 pre_reset_pass += 1
-        if "kicks" in doc:
-            kicks = int(doc.get("kicks") or 0)
-        elif "kicks" in rs:
-            kicks = int(rs.get("kicks") or 0)
+        raw_kicks = doc.get("kicks") if "kicks" in doc else (rs.get("kicks") if "kicks" in rs else None)
+        if raw_kicks is not None:
+            try:
+                kicks = int(raw_kicks) if not isinstance(raw_kicks, bool) else 0
+            except (TypeError, ValueError):
+                kicks = 0
         else:
             kicks = sum(1 for ev in evs if isinstance(ev, dict) and ev.get("phase") == "kick")
         dt = rs.get("dt_to_fastboot_s")
@@ -1023,13 +1104,18 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
             for ev in evs:
                 if not isinstance(ev, dict):
                     continue
-                if t0 is None and isinstance(ev.get("at"), (int, float)):
+                if t0 is None and _is_finite_number(ev.get("at")):
                     t0 = float(ev["at"])
                 if ev.get("phase") in ("ready", "fastboot_ready") and ev.get("elapsed_s") is not None:
-                    dt = float(ev["elapsed_s"])
+                    try:
+                        cand_dt = float(ev["elapsed_s"])
+                        if math.isfinite(cand_dt):
+                            dt = cand_dt
+                    except (TypeError, ValueError):
+                        pass
                     break
                 fb = ev.get("fastboot")
-                if isinstance(fb, list) and len(fb) > 0 and t0 is not None and isinstance(ev.get("at"), (int, float)):
+                if isinstance(fb, list) and len(fb) > 0 and t0 is not None and _is_finite_number(ev.get("at")):
                     dt = round(max(0.0, float(ev["at"]) - t0), 2)
                     break
         total_kicks += kicks
@@ -1040,7 +1126,7 @@ def aggregate_usb_attach_trends(log_paths: list[Path]) -> dict[str, Any]:
                 kicks0_pass += 1
             else:
                 kick_recov += 1
-            if isinstance(dt, (int, float)) and dt >= 0:
+            if _is_finite_number(dt) and float(dt) >= 0:
                 dt_vals.append(float(dt))
         else:
             cur_fail_streak += 1
@@ -1133,6 +1219,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if summary["klog_count"] > 0 else 1
 
     img = Path(args.image).resolve() if args.image else None
+    if args.require_silent_bootargs and img is None:
+        print("ERROR: --require-silent-bootargs requires --image <silent pong-xnu-initial.img>", file=sys.stderr)
+        return 2
     if img is not None:
         safe, reason = check_unattended_image_safe(img)
         if not safe:

@@ -208,9 +208,17 @@ prepare_var(void)
         puts("Pong init: no separate writable Data volume; var seed skipped (required for full iOS startup)");
         return;
     }
-    int fd = open("/private/var/.pong-write-check", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    const char *write_check = "/private/var/.pong-write-check";
+    int fd = open(write_check, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0 && errno == 17) {
+        struct stat wcheck_st;
+        if (lstat(write_check, &wcheck_st) == 0 && (wcheck_st.st_mode & S_IFMT) == S_IFREG &&
+            unlink(write_check) == 0) {
+            fd = open(write_check, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        }
+    }
     if (fd < 0) { printf("Pong init: Data not writable: errno=%d\n", errno); return; }
-    close(fd); unlink("/private/var/.pong-write-check");
+    close(fd); unlink(write_check);
     int made = 0, errors = 0;
     static const char *skeletons[] = {"/pong/etc/var.skel", "/pong/etc/preinstalled-assets.skel"};
     for (unsigned index = 0; index < sizeof(skeletons) / sizeof(skeletons[0]); index++) {

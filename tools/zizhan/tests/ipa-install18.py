@@ -213,8 +213,11 @@ int main(int argc, char **argv) {{
             return
         inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
         # Verify uninstallBundleID: guards _LSPrivateRebuild... with zizhan_ipa_uninstall_needs_ls_rebuild
-        uninst_slice = inst_m[inst_m.index("- (void)uninstallBundleID:"):inst_m.index("- (BOOL)installIpaAtPath:")]
+        uninst_start = inst_m.index("- (BOOL)uninstallBundleID:(NSString *)bid {")
+        inst_start = inst_m.index("- (BOOL)installIpaAtPath:(NSString *)ipaPath", uninst_start)
+        uninst_slice = inst_m[uninst_start:inst_start]
         self.assertIn("zizhan_ipa_uninstall_needs_ls_rebuild(miDone ? 1 : 0, ws != nil ? 1 : 0)", uninst_slice)
+        self.assertIn("return miDone || lsDone;", uninst_slice)
 
         fn_fsync = extract_c_func(inst_m, "static void fsync_file_and_parent_dir(")
         fn_rewrite = extract_c_func(inst_m, "static BOOL rewrite_springboard_icon_state_paths(")
@@ -400,8 +403,15 @@ int main(int argc, char **argv) {{
         self.assertIn("const long long kMaxUpload = (12LL << 30);", inst_m)
         self.assertIn("const size_t kChunk = 262144;", inst_m)
         self.assertIn("O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC", inst_m)
-        self.assertIn("if (ioOk && written == contentLen && fsync(fd) == 0)", inst_m)
+        self.assertIn("if (ioOk && written == contentLen && fsync(fd) == 0 && close(fd) == 0)", inst_m)
         self.assertIn("(void)unlink([part fileSystemRepresentation]);", inst_m)
+        # Phase 82: streaming signer 64-bit sb_len overflow guard, padding retry loop, direct ARC call,
+        # real uninstall BOOL status & active_job, and hidden-file/.tipa reloadAll parity.
+        self.assertIn("(uint64_t)aligned_limit + sb_len64 > 0xffffffffull", inst_m)
+        self.assertIn("ok = [gMainController installIpaAtPath:ipaPath installedBundleOut:&bid errorMessage:&err];", inst_m)
+        self.assertIn("BOOL uninstOk = [gMainController uninstallBundleID:bidStr];", inst_m)
+        self.assertIn('if ([n hasPrefix:@"."])', inst_m)
+        self.assertIn('[low hasSuffix:@".tipa"]', inst_m)
 
     def test_http8088_batch_routes_error_codes_and_idle_timer(self):
         # DU-138 / DU-189: Verify :8088 HTTP status/install/uninstall routes enforce standardized

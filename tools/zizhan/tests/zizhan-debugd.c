@@ -462,6 +462,20 @@ static void run_unit_tests(void) {
         assert(elapsed >= 950ull && elapsed < 4000ull);
         g_zdbg_host_ops.ctl = prev_ctl;
     }
+
+    /* 8. Phase 82: header count, image geometry guard, exact=2^32, revert-ui & klog byte_len bounds */
+    {
+        const char *dup_hdrs = "POST /api/status HTTP/1.1\r\nContent-Length: 4\r\ncontent-length: 8\r\n\r\n";
+        assert(zdbg_header_count(dup_hdrs, "Content-Length") == 2u);
+        assert(zdbg_header_count("GET / HTTP/1.1\r\nHost: x\r\n\r\n", "Content-Length") == 0u);
+
+        uint8_t tiny[16] = {0};
+        size_t out_len = 99u;
+        const char *mime = NULL;
+        assert(zdbg_encode_image(tiny, 0u, 4u, 16u, false, 80, &out_len, &mime) == NULL && out_len == 0u);
+        assert(zdbg_encode_image(tiny, 8u, 2u, 16u, false, 80, &out_len, &mime) == NULL && out_len == 0u);
+        assert(zdbg_encode_image(tiny, 5000u, 2u, 20000u, false, 80, &out_len, &mime) == NULL && out_len == 0u);
+    }
 }
 
 int main(int argc, char **argv) {

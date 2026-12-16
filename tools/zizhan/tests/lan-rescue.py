@@ -755,6 +755,55 @@ def main() -> None:
             assert cd_post_d2["safe_for_fastboot_without_replug"] is True, cd_post_d2
             assert cd_post_d2["recommended_action"] == "ready", cd_post_d2
 
+            # Phase 84 Case B2: Post-run baseline captured while STILL disconnected in ABL (`post_front_usbc_connected=False`)
+            # MUST account for the subsequent +2 ABL auto-return Android re-enumeration (so 1210->1212 stays blocked,
+            # while +4 physical replug 1210->1214 or port swap Port-USB-C@6->@5 clears cleanly).
+            ua_nf2.write_text(
+                json.dumps(
+                    {
+                        "status": "FAIL",
+                        "reason": "NO_FASTBOOT",
+                        "entered": True,
+                        "post_front_usbc_connected": False,
+                        "post_front_usbc_active_ports": [],
+                        "post_front_usbc_connection_counts": {"Port-USB-C@5": 346, "Port-USB-C@6": 1210},
+                        "cooldown_advisory": {
+                            "front_usbc_active_ports": ["Port-USB-C@6"],
+                            "front_usbc_connection_counts": {"Port-USB-C@5": 346, "Port-USB-C@6": 1210},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(ua_nf2, (t0 - 7500, t0 - 7500))
+            cd_post_disc_abl = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1212),
+            )
+            assert cd_post_disc_abl["safe_for_fastboot_without_replug"] is False, cd_post_disc_abl
+            assert cd_post_disc_abl["recommended_action"] == "physical_replug_required", cd_post_disc_abl
+            assert cd_post_disc_abl["front_usbc_baseline_source"] == "post_run", cd_post_disc_abl
+            cd_post_disc_replug = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(346, 1214),
+            )
+            assert cd_post_disc_replug["safe_for_fastboot_without_replug"] is True, cd_post_disc_replug
+            cd_post_disc_swap = lr_mod.assess_usb_cooldown(
+                p80_root,
+                now_ts=t0,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_ioacc(347, 1212, active_port="Port-USB-C@5"),
+            )
+            assert cd_post_disc_swap["safe_for_fastboot_without_replug"] is True, cd_post_disc_swap
+            assert cd_post_disc_swap["physical_replug_evidence_source"] == "ioaccessory_front_port_swap", cd_post_disc_swap
+
             # Case C: Legacy usb-attach JSON missing connection_counts degrades safely; explicit replug marker clears it
             ua_nf2.write_text(json.dumps({"status": "FAIL", "reason": "NO_FASTBOOT", "entered": True}), encoding="utf-8")
             os.utime(ua_nf2, (t0 - 7500, t0 - 7500))

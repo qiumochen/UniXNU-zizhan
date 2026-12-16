@@ -16,6 +16,10 @@ F=${ZIZHAN_SRC:-$HOME/zizhan}/logs/phone-port.txt
 PHONE_VID=${PHONE_VID:-18d1}   # Google's VID: 18d1:4ee7 adb (Xiaomi MIX Fold 2), 18d1:d00d fastboot
 UHUBCTL_BIN=${UHUBCTL_BIN:-uhubctl}
 ts() { date '+%H:%M:%S'; }
+if ! [[ "$PHONE_VID" =~ ^[0-9a-fA-F]{4}$ ]]; then
+  echo "$(ts) usbkick: invalid PHONE_VID '$PHONE_VID' (expected 4 hex digits)" >&2
+  exit 2
+fi
 
 # Prints "HUB PORT" for the phone's USB identity on a controllable hub.
 find_port() {
@@ -28,7 +32,7 @@ save_port() {
   local dir tmp
   dir=$(dirname "$F")
   mkdir -p "$dir" || return 1
-  tmp="$F.tmp.$$"
+  tmp=$(mktemp "$dir/.phone-port.XXXXXX") || return 1
   printf '%s\n' "$1" > "$tmp" && mv -f "$tmp" "$F" || { rm -f "$tmp"; return 1; }
 }
 remember() {
@@ -42,11 +46,11 @@ remember() {
 # uhubctl identifies the pair; require the same physical port on both,
 # and refuse unexpected hubs or an occupied companion before cycling.
 kick() {
-  local action=${1:-cycle} hp hub port extra line status lines
+  local action=${1:-cycle} hp hub="" port="" extra="" line status lines
   hp=$(find_port)
   [ -z "$hp" ] || save_port "$hp" || true
   [ -f "$F" ] || { echo "$(ts) usbkick: no recorded port (run 'usbkick.sh remember' while the phone is visible)"; return 1; }
-  read -r hub port extra < "$F"
+  read -r hub port extra < "$F" || [ -n "$hub" ] || return 1
   [[ "$hub" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ && "$port" =~ ^[1-9][0-9]*$ && -z "$extra" ]] || return 1
   status=$("$UHUBCTL_BIN" -l "$hub" -p "$port" 2>/dev/null) || return $?
   lines=$(printf '%s\n' "$status" | awk -v want="$hub" -v p="$port:" '

@@ -3,14 +3,19 @@
 import argparse
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
+
+
+FRONT_USBC_PORT_NAMES = ("Port-USB-C@5", "Port-USB-C@6")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -21,7 +26,7 @@ def _env_float(name: str, default: float) -> float:
         val = float(raw)
     except ValueError:
         return default
-    return val if val >= 0.0 else default
+    return val if math.isfinite(val) and val >= 0.0 else default
 
 
 def _post_reboot_events(events):
@@ -347,7 +352,11 @@ def build_recovery_summary(events, reason, entered, passed):
     for ev in post_events:
         if ev.get("phase") == "command" and ev.get("tool") == "bash":
             cargs = ev.get("arguments") or []
-            if any("usbkick" in str(a) for a in cargs) and "kick" in [str(a) for a in cargs]:
+            if (
+                any("usbkick" in str(a) for a in cargs)
+                and "kick" in [str(a) for a in cargs]
+                and ev.get("returncode") in (0, None)
+            ):
                 t_last_kick_done = ev.get("seconds")
     dt_post_last_kick_s = (
         round(float(t_fb1) - float(t_last_kick_done), 3)
@@ -372,8 +381,73 @@ def build_recovery_summary(events, reason, entered, passed):
     }
 
 
+def _iter_plist_dicts(obj):
+    if isinstance(obj, list):
+        for item in obj:
+            yield from _iter_plist_dicts(item)
+    elif isinstance(obj, dict):
+        yield obj
+        children = obj.get("IORegistryEntryChildren")
+        if isinstance(children, list):
+            for child in children:
+                yield from _iter_plist_dicts(child)
+
+
+def collect_front_usbc_snapshot(timeout: float = 4.0) -> dict | None:
+    """Phase 84: Read-only, zero-device-touch IOAccessoryManager front USB-C snapshot (`ioreg -r -c IOPort -a`)."""
+    override = os.environ.get("IOPORT_IOREG_BIN", "").strip()
+    ioreg_override = os.environ.get("IOREG_BIN", "").strip()
+    if override:
+        ioreg_bin = override
+    elif ioreg_override:
+        ioreg_bin = ioreg_override
+    elif sys.platform == "darwin":
+        ioreg_bin = "/usr/sbin/ioreg" if Path("/usr/sbin/ioreg").is_file() else "ioreg"
+    else:
+        return None
+    try:
+        res = subprocess.run(
+            [ioreg_bin, "-r", "-c", "IOPort", "-a"],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0 or not res.stdout or not res.stdout.strip():
+        return None
+    try:
+        parsed = plistlib.loads(res.stdout)
+    except (ValueError, plistlib.InvalidFileException):
+        return None
+
+    counts: dict[str, int] = {}
+    active_ports: list[str] = []
+    seen_ports: set[str] = set()
+    for node in _iter_plist_dicts(parsed):
+        desc = str(node.get("PortDescription") or node.get("Description") or node.get("IORegistryEntryName") or "")
+        if desc not in FRONT_USBC_PORT_NAMES or desc in seen_ports:
+            continue
+        seen_ports.add(desc)
+        cnt = node.get("ConnectionCount")
+        if isinstance(cnt, int) and not isinstance(cnt, bool):
+            counts[desc] = cnt
+        if bool(node.get("ConnectionActive")):
+            active_ports.append(desc)
+    if not counts:
+        return None
+    active_ports.sort()
+    return {
+        "front_usbc_connected": len(active_ports) > 0,
+        "front_usbc_active_ports": active_ports,
+        "front_usbc_connection_counts": {k: counts[k] for k in sorted(counts)},
+    }
+
+
 def collect_cooldown_advisory(tools_dir: Path) -> dict | None:
     """DU-505 / Phase 76: Non-blocking snapshot of lan-rescue preflight-host USB cooldown & host port state."""
+    if os.environ.get("ZIZHAN_DISABLE_LAN_RESCUE") == "1":
+        return None
     override = os.environ.get("LAN_RESCUE_BIN", "").strip()
     lan_script = Path(override) if override else (tools_dir / "lan-rescue.py")
     if not lan_script.is_file():
@@ -453,10 +527,15 @@ def main():
     finally:
         hint = "" if passed else classify_no_fastboot_hint(attach.events, attach.reason, args.enter)
         summary = build_recovery_summary(attach.events, attach.reason, args.enter, passed)
+        post_usbc = collect_front_usbc_snapshot()
         payload = dict(status="PASS" if passed else "FAIL" if args.enter else "SKIP",
                        reason=attach.reason, entered=args.enter,
                        recorded_at=datetime.now().astimezone().isoformat(),
                        serial=attach.serial, recovery_summary=summary, events=attach.events)
+        if post_usbc is not None:
+            payload["post_front_usbc_connected"] = post_usbc["front_usbc_connected"]
+            payload["post_front_usbc_active_ports"] = post_usbc["front_usbc_active_ports"]
+            payload["post_front_usbc_connection_counts"] = post_usbc["front_usbc_connection_counts"]
         if cooldown_advisory is not None:
             payload["cooldown_advisory"] = cooldown_advisory
         if hint:
@@ -467,6 +546,7 @@ def main():
                 json.dump(payload, stream, indent=2)
                 stream.write("\n")
                 stream.flush()
+                os.fsync(stream.fileno())
             os.replace(tmp_name, name)
         except Exception:
             try:

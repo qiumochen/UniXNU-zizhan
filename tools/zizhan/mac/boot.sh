@@ -20,9 +20,15 @@ try:
     out = subprocess.check_output([sys.executable, sys.argv[1], "preflight-host"], text=True, timeout=6, stderr=subprocess.DEVNULL)
     cd = (json.loads(out).get("usb_cooldown") or {})
     if cd and not cd.get("safe_for_fastboot_without_replug", True):
+        reasons_raw = cd.get("reasons")
+        if isinstance(reasons_raw, list) and reasons_raw:
+            reason_txt = ", ".join(str(x) for x in reasons_raw if x)
+        else:
+            reason_txt = str(cd.get("reason") or cd.get("recommended_action") or "cooldown_active")
         print(
-            f"[boot.sh advisory] USB cooldown warning: {cd.get('reason')} "
-            f"(recommended_wait_s={cd.get('recommended_wait_s')}, "
+            f"[boot.sh advisory] USB cooldown warning: {reason_txt} "
+            f"(action={cd.get('recommended_action')}, "
+            f"recommended_wait_s={cd.get('recommended_wait_s')}, "
             f"last_heavy_adb_age_s={cd.get('last_heavy_adb_age_s')}, "
             f"last_usb_attach={cd.get('last_usb_attach_status')})",
             file=sys.stderr,
@@ -40,7 +46,15 @@ if [ "${ZIZHAN_REQUIRE_USB_ADB:-0}" = "1" ]; then
 fi
 WAIT_ANDROID="$SCRIPT_DIR/wait-android.py"
 [ -f "$WAIT_ANDROID" ] || WAIT_ANDROID="$S/UniXNU-zizhan/tools/zizhan/mac/wait-android.py"
-if ! python3 "$ATTACH" "${ATTACH_ARGS[@]}"; then
+ATTACH_OUT=""
+if ! ATTACH_OUT=$(python3 "$ATTACH" "${ATTACH_ARGS[@]}" 2>&1); then
+  [ -z "$ATTACH_OUT" ] || printf '%s\n' "$ATTACH_OUT"
+  case "$ATTACH_OUT" in
+    *"WRONG_PRODUCT"*|*"AMBIGUOUS_FASTBOOT"*|*"USB_HOST_LINK_DOWN"*)
+      echo "NO_FASTBOOT (non-retryable attach error; skipping LAN reboot retry)"
+      exit 2
+      ;;
+  esac
   if [ "${ZIZHAN_BOOT_NO_RETRY:-0}" = "1" ]; then
     echo "NO_FASTBOOT (ZIZHAN_BOOT_NO_RETRY=1; skipping LAN reboot retry)"
     exit 2
@@ -63,7 +77,13 @@ if ! python3 "$ATTACH" "${ATTACH_ARGS[@]}"; then
     echo "NO_FASTBOOT (physical front USB-C replug required)"
     exit 2
   fi
+else
+  [ -z "$ATTACH_OUT" ] || printf '%s\n' "$ATTACH_OUT"
 fi
-[ $# -ge 2 ] && [ -n "$ASK" ] && printf '%s\n' "$2" > "$ASK"
-bash "$S/fastboot-boot.sh" "$IMG" || exit 3
+if [ $# -ge 2 ] && [ -n "$ASK" ]; then
+  printf '%s\n' "$2" > "$ASK" || true
+fi
+FASTBOOT_BOOT_SH="$SCRIPT_DIR/fastboot-boot.sh"
+[ -f "$FASTBOOT_BOOT_SH" ] || FASTBOOT_BOOT_SH="$S/fastboot-boot.sh"
+bash "$FASTBOOT_BOOT_SH" "$IMG" || exit 3
 date '+booted %H:%M:%S'

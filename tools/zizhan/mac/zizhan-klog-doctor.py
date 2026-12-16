@@ -73,6 +73,19 @@ def scrub_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     return out
 
 
+def scrub_json_obj(obj: Any, extra_secrets: Sequence[str] = ()) -> Any:
+    """Recursively scrub string leaf values without mutating JSON keys or syntax."""
+    if isinstance(obj, str):
+        return scrub_text(obj, extra_secrets=extra_secrets)
+    if isinstance(obj, list):
+        return [scrub_json_obj(item, extra_secrets=extra_secrets) for item in obj]
+    if isinstance(obj, tuple):
+        return [scrub_json_obj(item, extra_secrets=extra_secrets) for item in obj]
+    if isinstance(obj, dict):
+        return {k: scrub_json_obj(v, extra_secrets=extra_secrets) for k, v in obj.items()}
+    return obj
+
+
 def _median(vals: Sequence[float | int]) -> float | None:
     return round(float(statistics.median(vals)), 2) if vals else None
 
@@ -556,13 +569,19 @@ def _extract_battery_and_thermal(console_text: str) -> dict[str, Any]:
     max_cpu_c: float | None = None
     max_gpu_c: float | None = None
     capped_windows = 0
+    cpu_mc_vals: list[int] = []
+    gpu_mc_vals: list[int] = []
     if therm_summaries:
-        max_cpu_c = round(max(r[0] for r in therm_summaries) / 1000.0, 1)
-        max_gpu_c = round(max(r[1] for r in therm_summaries) / 1000.0, 1)
+        cpu_mc_vals.extend(r[0] for r in therm_summaries)
+        gpu_mc_vals.extend(r[1] for r in therm_summaries)
         capped_windows = sum(1 for r in therm_summaries if r[2] > 0 or r[3] > 0)
-    elif therm_samples:
-        max_cpu_c = round(max(r[0] for r in therm_samples) / 1000.0, 1)
-        max_gpu_c = round(max(r[1] for r in therm_samples) / 1000.0, 1)
+    if therm_samples:
+        cpu_mc_vals.extend(r[0] for r in therm_samples)
+        gpu_mc_vals.extend(r[1] for r in therm_samples)
+    if cpu_mc_vals:
+        max_cpu_c = round(max(cpu_mc_vals) / 1000.0, 1)
+    if gpu_mc_vals:
+        max_gpu_c = round(max(gpu_mc_vals) / 1000.0, 1)
 
     batt_temp_c_max: float | None = None
     if batt_temps_raw:
@@ -1083,33 +1102,39 @@ def _detect_clock_jump_s(lines: list[str]) -> int | None:
 
 
 def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
-    """DU-401: Detect Metal GPU window OOM, MiniIOSurface create failures, and nil MTLArchitecture."""
+    """DU-401 / Phase 84: Detect Metal GPU window OOM (incl. 64/128/256 MiB windows), MiniIOSurface failures, and nil MTLArchitecture."""
     oom_re = re.compile(r"\b([A-Za-z0-9_.-]+)\[\d+:\d+\]\s+native-metal:[^\r\n]*?OutOfMemory\(Device\)")
     oom_procs: list[str] = []
-    oom_count = 0
+    prefixed_oom_count = 0
     for m in oom_re.finditer(console_text):
-        oom_count += 1
+        prefixed_oom_count += 1
         p = m.group(1)
         if p not in oom_procs:
             oom_procs.append(p)
-    # Also catch generic native-metal OutOfMemory without prefix
-    if oom_count == 0:
-        oom_count = len(re.findall(r"native-metal:[^\r\n]*?OutOfMemory\(Device\)", console_text))
+    # Count all native-metal OutOfMemory(Device) occurrences (both prefixed and unprefixed)
+    total_oom_count = len(re.findall(r"native-metal:[^\r\n]*?OutOfMemory\(Device\)", console_text))
+    oom_count = max(prefixed_oom_count, total_oom_count)
 
     near_oom_re = re.compile(
         r"PONG ADRENO:\s+client\s+(\S+)\s+closed\s+slot\s+(\d+)\s+peak\s+(\d+)\s+of\s+(\d+)\s+MiB"
     )
+    window_64m_near_oom: list[dict[str, Any]] = []
     window_near_oom: list[dict[str, Any]] = []
     for m in near_oom_re.finditer(console_text):
         peak = int(m.group(3))
         cap = int(m.group(4))
-        if cap > 0 and cap <= 64 and peak >= cap - 8:
-            window_near_oom.append({
-                "client": m.group(1),
-                "slot": int(m.group(2)),
-                "peak_mib": peak,
-                "window_mib": cap,
-            })
+        if cap > 0:
+            margin = max(8, cap // 16)
+            if peak >= cap - margin:
+                entry = {
+                    "client": m.group(1),
+                    "slot": int(m.group(2)),
+                    "peak_mib": peak,
+                    "window_mib": cap,
+                }
+                window_near_oom.append(entry)
+                if cap <= 64 and peak >= cap - 8:
+                    window_64m_near_oom.append(entry)
 
     ms_re = re.compile(
         r"MiniIOSurface:\s+create failed\s+(0x[0-9a-fA-F]+):\s+(\d+)x(\d+)\s+format\s+(0x[0-9a-fA-F]+)"
@@ -1140,7 +1165,8 @@ def _extract_gpu_surface_anomalies(console_text: str) -> dict[str, Any]:
     return {
         "metal_oom_count": oom_count,
         "metal_oom_procs": oom_procs,
-        "window_64m_near_oom": window_near_oom,
+        "window_64m_near_oom": window_64m_near_oom,
+        "window_near_oom": window_near_oom,
         "minisurf_create_failed": minisurf_failures,
         "minisurf_zero_dim_rejected": minisurf_zero_dim_rejected,
         "mtl_arch_nil_count": mtl_arch_nil_count,
@@ -1154,7 +1180,9 @@ def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
     """Extract SLPI 7-sensor streaming status, VirtualHID gyro/compass telemetry, and PONG VRR switch counts (DU-321/DU-547/DU-718)."""
     slpi_lines = re.findall(r"ZIZHAN_SLPI:\s+([^\r\n]+)", console_text)
     slpi_ready = any("RUNNING" in s or "READY" in s or "sensors=" in s for s in slpi_lines)
-    slpi_errors = sum(1 for s in slpi_lines if "FAIL" in s or "ERR" in s or "TIMEOUT" in s)
+    slpi_benign_re = re.compile(r"\b(?:err|error|errors)=(?:0|none)\b|\bno_err\b", re.I)
+    slpi_err_re = re.compile(r"\b(?:FAIL|FAILED|ERR|ERROR|TIMEOUT)\b", re.I)
+    slpi_errors = sum(1 for s in slpi_lines if slpi_err_re.search(slpi_benign_re.sub("", s)))
     vrr_enabled = bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", console_text))
     vrr_target_re = re.compile(
         r"PONG VRR:\s+target=(\d+)\s+res=(\d+)\s+cur=(\d+)\s+to60=(\d+)\s+to120=(\d+)\s+skips=(\d+)\s+q=(\d+)"
@@ -1178,10 +1206,10 @@ def _extract_slpi_vrr(console_text: str) -> dict[str, Any]:
     hid_compass_typed_mode = bool(
         re.search(r"zizhan_hid_gyro_mag=2\b|Zizhan sensors HID:[^\r\n]*(?:compass_type=2|CreateCompassEventWithType|typed compass)", console_text)
     )
-    cm_acc_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS40_P1:[^\r\n]*\bacc=(\d+)\b", console_text)]
-    cm_gyr_counts = [int(m) for m in re.findall(r"\bgyr=(\d+)\b", console_text)]
-    cm_mag_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS40_P1:[^\r\n]*\bmag=(\d+)\b", console_text)]
-    cm_dm_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS40_P1:[^\r\n]*\bdm=(\d+)\b", console_text)]
+    cm_acc_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS(?:40_P1)?:[^\r\n]*\bacc=(\d+)\b", console_text)]
+    cm_gyr_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS(?:40_P1)?:[^\r\n]*\bgyr=(\d+)\b", console_text)]
+    cm_mag_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS(?:40_P1)?:[^\r\n]*\bmag=(\d+)\b", console_text)]
+    cm_dm_counts = [int(m) for m in re.findall(r"ZIZHAN_COMPAT_SENSORS(?:40_P1)?:[^\r\n]*\bdm=(\d+)\b", console_text)]
     cm_post_resumed = False
     for m_s40 in re.finditer(
         r"ZIZHAN_COMPAT_SENSORS40:\s+ok=(\d+)\s+sec=\d+\s+p1=\d+/\d+/\d+/\d+\s+tot=(\d+)/(\d+)/(\d+)/(\d+)\s+post_resumed=(\d+)",
@@ -1470,11 +1498,16 @@ def analyze_klog(
         )
 
     gpu_anomalies = _extract_gpu_surface_anomalies(cur_console)
-    if gpu_anomalies["metal_oom_count"] > 0 or gpu_anomalies["window_64m_near_oom"]:
+    if (
+        gpu_anomalies["metal_oom_count"] > 0
+        or gpu_anomalies["window_64m_near_oom"]
+        or gpu_anomalies.get("window_near_oom")
+    ):
         warnings.append(
             f"检测到 Metal GPU 窗口显存耗尽/逼近上限（oom={gpu_anomalies['metal_oom_count']}, "
-            f"procs={gpu_anomalies['metal_oom_procs']}, near_64m={len(gpu_anomalies['window_64m_near_oom'])}），"
-            "请核查 ZizhanGpuWindows KindHeavy 256 MiB 槽位分配"
+            f"procs={gpu_anomalies['metal_oom_procs']}, near_64m={len(gpu_anomalies['window_64m_near_oom'])}, "
+            f"near_any={len(gpu_anomalies.get('window_near_oom') or [])}），"
+            "请核查 ZizhanGpuWindows KindHeavy 双 256 MiB 槽位分配（slots 3-4）"
         )
     if gpu_anomalies["minisurf_create_failed"]:
         first_ms = gpu_anomalies["minisurf_create_failed"][0]
@@ -1948,6 +1981,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    for flag_name, pattern in (
+        ("--allow-jetsam-proc", args.allow_jetsam_proc),
+        ("--allow-daemon-crash", args.allow_daemon_crash),
+    ):
+        if pattern:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                parser.error(f"Invalid regex for {flag_name}: {exc}")
 
     ab_mode = bool(args.baseline or args.candidate)
     if ab_mode:
@@ -1989,7 +2031,7 @@ def main(argv: list[str] | None = None) -> int:
         md_text = render_single_markdown(doc)
         rc = 0 if doc["overall_verdict"] == "PASS" else 1
 
-    clean_json = scrub_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    clean_json = json.dumps(scrub_json_obj(payload), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     clean_md = scrub_text(md_text)
     def _write_text_atomic(dest: Path, text: str) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)

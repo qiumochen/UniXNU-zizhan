@@ -25,6 +25,7 @@ import argparse
 import bisect
 import getpass
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -140,18 +141,43 @@ def scrub_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     return out
 
 
-def _norm_uuid(u: str | None) -> str:
-    if not u:
+def scrub_json_obj(obj: Any, extra_secrets: Sequence[str] = ()) -> Any:
+    """Recursively scrub string leaf values without mutating JSON keys or syntax."""
+    if isinstance(obj, str):
+        return scrub_text(obj, extra_secrets=extra_secrets)
+    if isinstance(obj, list):
+        return [scrub_json_obj(item, extra_secrets=extra_secrets) for item in obj]
+    if isinstance(obj, tuple):
+        return [scrub_json_obj(item, extra_secrets=extra_secrets) for item in obj]
+    if isinstance(obj, dict):
+        return {k: scrub_json_obj(v, extra_secrets=extra_secrets) for k, v in obj.items()}
+    return obj
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _as_list(val: Any) -> list[Any]:
+    return val if isinstance(val, list) else []
+
+
+def _norm_uuid(u: Any) -> str:
+    if not isinstance(u, str) or not u:
         return ""
     return u.replace("-", "").strip().lower()
 
 
 def _parse_int(val: Any, default: int = 0) -> int:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     if isinstance(val, int):
         return val
-    s = str(val).strip()
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    if not isinstance(val, str):
+        return default
+    s = val.strip()
     if not s or s == "(null)":
         return default
     try:
@@ -172,6 +198,7 @@ class MachOImageInfo:
         self.uuid: str = ""
         self.text_vmaddr: int = 0
         self.text_vmsize: int = 0
+        self.code_ranges: list[tuple[int, int]] = []
         self.valid: bool = False
         self._sym_addrs: list[int] = []
         self._sym_names: list[str] = []
@@ -208,7 +235,17 @@ class MachOImageInfo:
 
     def _load(self) -> None:
         try:
-            raw = self.path.read_bytes()
+            if not self.path.is_file():
+                return
+            with self.path.open("rb") as fh:
+                head = fh.read(4)
+                if len(head) < 4:
+                    return
+                le_m = struct.unpack_from("<I", head, 0)[0]
+                be_m = struct.unpack_from(">I", head, 0)[0]
+                if le_m != MH_MAGIC_64 and be_m not in (FAT_MAGIC, FAT_MAGIC_64):
+                    return
+                raw = head + fh.read()
         except OSError:
             return
         sl = self._select_arm64_slice(raw)
@@ -220,6 +257,7 @@ class MachOImageInfo:
 
         off = 32
         symtab_params: tuple[int, int, int, int] | None = None
+        code_segs = (b"__TEXT", b"__TEXT_EXEC", b"__KLD", b"__PLK_TEXT_EXEC", b"__PRELINK_TEXT")
         for _ in range(ncmds):
             if off + 8 > 32 + sizeofcmds:
                 break
@@ -229,17 +267,22 @@ class MachOImageInfo:
             if cmd == LC_SEGMENT_64 and cmdsize >= 72:
                 seg = sl[off + 8 : off + 24].split(b"\x00", 1)[0]
                 vmaddr, vmsize = struct.unpack_from("<QQ", sl, off + 24)
+                _, initprot = struct.unpack_from("<II", sl, off + 56)
                 if seg == b"__TEXT":
                     self.text_vmaddr = vmaddr
                     self.text_vmsize = vmsize
+                if vmsize > 0 and (seg in code_segs or (initprot & 0x4) != 0):
+                    self.code_ranges.append((vmaddr, vmaddr + vmsize))
             elif cmd == LC_UUID and cmdsize >= 24:
                 self.uuid = sl[off + 8 : off + 24].hex().lower()
             elif cmd == LC_SYMTAB and cmdsize >= 24:
                 symtab_params = struct.unpack_from("<IIII", sl, off + 8)
             off += cmdsize
 
-        if self.text_vmsize == 0:
+        if self.text_vmsize == 0 and not self.code_ranges:
             return
+        if self.text_vmsize > 0 and not self.code_ranges:
+            self.code_ranges.append((self.text_vmaddr, self.text_vmaddr + self.text_vmsize))
         self.valid = True
 
         if symtab_params is not None:
@@ -269,7 +312,8 @@ class MachOImageInfo:
     def lookup_symtab(self, target_va: int) -> str | None:
         if not self._sym_addrs:
             return None
-        if not (self.text_vmaddr <= target_va < self.text_vmaddr + max(self.text_vmsize, 0x1000)):
+        in_code = any(lo <= target_va < max(hi, lo + 0x1000) for lo, hi in self.code_ranges)
+        if not in_code:
             return None
         pos = bisect.bisect_right(self._sym_addrs, target_va) - 1
         if pos < 0:
@@ -350,8 +394,28 @@ class AdaptiveSymbolizer:
             try:
                 loaded = json.loads(idx_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, list):
-                    return loaded
-            except (OSError, json.JSONDecodeError):
+                    valid_rows: list[list[Any]] = []
+                    ok_all = True
+                    for row in loaded:
+                        if (
+                            isinstance(row, list)
+                            and len(row) == 3
+                            and isinstance(row[0], int)
+                            and not isinstance(row[0], bool)
+                            and isinstance(row[1], int)
+                            and not isinstance(row[1], bool)
+                            and isinstance(row[2], str)
+                            and row[2]
+                            and row[0] < row[1]
+                        ):
+                            valid_rows.append(row)
+                        else:
+                            ok_all = False
+                            break
+                    if ok_all:
+                        valid_rows.sort(key=lambda r: r[0])
+                        return valid_rows
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 pass
         rows: list[list[Any]] = []
         for root, _, files in os.walk(dsc_dir):
@@ -391,9 +455,11 @@ class AdaptiveSymbolizer:
                     [self._llvm_sym, "--demangle", "--functions=linkage", f"--obj={info.path}", hex(target_va)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=4,
                 )
-                lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+                lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()] if res.returncode == 0 else []
                 if lines and not lines[0].startswith("??"):
                     fn_name = lines[0]
                     if fn_name.startswith("_") and not fn_name.startswith("__Z"):
@@ -415,9 +481,11 @@ class AdaptiveSymbolizer:
                     [self._atos, "-o", str(info.path), "-l", hex(info.text_vmaddr), hex(target_va)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5,
                 )
-                out = res.stdout.strip().splitlines()
+                out = res.stdout.strip().splitlines() if res.returncode == 0 else []
                 if out:
                     cand = out[0].strip()
                     if cand and not re.fullmatch(r"0x[0-9a-fA-F]+", cand):
@@ -473,22 +541,34 @@ class AdaptiveSymbolizer:
                 break
         if matched_img is None and used_images:
             # Find closest preceding base within 64 MiB when size == 0
-            preceding = [im for im in used_images if 0 < _parse_int(im.get("base"), 0) <= addr]
+            preceding = [
+                im
+                for im in used_images
+                if isinstance(im, dict)
+                and _parse_int(im.get("size"), 0) == 0
+                and 0 < _parse_int(im.get("base"), 0) <= addr
+            ]
             if preceding:
                 best = max(preceding, key=lambda x: _parse_int(x.get("base"), 0))
                 if addr - _parse_int(best.get("base"), 0) < 0x4000000:
                     matched_img = best
 
-        img_source = (matched_img or {}).get("source", "")
+        img_source = str((matched_img or {}).get("source") or "")
         img_uuid = _norm_uuid((matched_img or {}).get("uuid"))
+        raw_img_name = (matched_img or {}).get("name")
+        raw_img_path = (matched_img or {}).get("path")
         img_name = (
-            (matched_img or {}).get("name")
-            or (Path((matched_img or {}).get("path", "")).name if (matched_img or {}).get("path") else "")
+            raw_img_name
+            if isinstance(raw_img_name, str) and raw_img_name
+            else (Path(raw_img_path).name if isinstance(raw_img_path, str) and raw_img_path else "")
         )
         img_base = _parse_int((matched_img or {}).get("base"), 0)
 
-        unslid_dsc = addr - cache_slide if addr >= DSC_BASE_VA + cache_slide else addr
-        is_dsc = (img_source == "P") or (matched_img is None and addr >= DSC_BASE_VA and unslid_dsc >= DSC_BASE_VA)
+        eff_cache_slide = cache_slide if cache_slide > 0 else 0
+        unslid_dsc = addr - eff_cache_slide if addr >= DSC_BASE_VA + eff_cache_slide else addr
+        is_dsc = (img_source == "P") or (
+            matched_img is None and addr >= DSC_BASE_VA + eff_cache_slide and unslid_dsc >= DSC_BASE_VA
+        )
 
         # 2. App / nested dylib / libpong-ui18 space
         if not is_dsc:
@@ -496,7 +576,7 @@ class AdaptiveSymbolizer:
             if img_uuid and img_uuid in self.app_by_uuid:
                 cand_info = self.app_by_uuid[img_uuid]
             else:
-                lookup_names = [n for n in (img_name, Path(proc_image_path).name, proc_name) if n]
+                lookup_names = [n for n in (img_name, Path(proc_image_path).name if proc_image_path else "", proc_name) if n]
                 for nm in lookup_names:
                     if nm in self.app_by_name:
                         cand_info = self.app_by_name[nm]
@@ -517,6 +597,17 @@ class AdaptiveSymbolizer:
             else:
                 load_base = cand_info.text_vmaddr if cand_info else APP_DEFAULT_BASE_VA
 
+            if matched_img is None and addr < load_base:
+                self.tiers_used.add("unsymbolicated_offset")
+                return {
+                    "addr": f"0x{addr:x}",
+                    "unslid": f"0x{addr:x}",
+                    "space": "invalid",
+                    "image": "unmapped",
+                    "symbol": f"unmapped (0x{addr:x})",
+                    "tier": "unsymbolicated_offset",
+                }
+
             offset = addr - load_base if addr >= load_base else addr
             if cand_info is not None and addr >= load_base:
                 target_va = cand_info.text_vmaddr + offset
@@ -532,7 +623,7 @@ class AdaptiveSymbolizer:
                     }
 
             pre_sym = (matched_img or {}).get("_frame_pre_symbol")
-            disp_img = img_name or (cand_info.name if cand_info else None) or Path(proc_image_path).name or proc_name or "app_image"
+            disp_img = img_name or (cand_info.name if cand_info else None) or (Path(proc_image_path).name if proc_image_path else "") or proc_name or "app_image"
             self.tiers_used.add("ips_embedded" if pre_sym else "unsymbolicated_offset")
             return {
                 "addr": f"0x{addr:x}",
@@ -548,26 +639,28 @@ class AdaptiveSymbolizer:
             row = self._find_dsc_row(unslid_dsc)
             if row is not None:
                 lib_rel = str(row[2])
-                lib_path = self.dsc_dir / lib_rel
-                info = self._get_macho(lib_path)
-                if info.valid:
-                    if img_uuid and info.uuid and img_uuid != info.uuid:
-                        warn = (
-                            f"UUID_MISMATCH_WARNING: DSC {info.name} crash uuid={img_uuid[:12]}… "
-                            f"!= local DSC_DIR uuid={info.uuid[:12]}…"
-                        )
-                        if warn not in self.warnings:
-                            self.warnings.append(warn)
-                    sym, tier = self._external_or_symtab(info, unslid_dsc)
-                    if sym:
-                        return {
-                            "addr": f"0x{addr:x}",
-                            "unslid": f"0x{unslid_dsc:x}",
-                            "space": "dsc",
-                            "image": info.name,
-                            "symbol": f"{info.name}: {sym}",
-                            "tier": f"dsc_dir_{tier}",
-                        }
+                lib_path = (self.dsc_dir / lib_rel).resolve()
+                dsc_root_resolved = self.dsc_dir.resolve()
+                if lib_path.is_relative_to(dsc_root_resolved):
+                    info = self._get_macho(lib_path)
+                    if info.valid:
+                        if img_uuid and info.uuid and img_uuid != info.uuid:
+                            warn = (
+                                f"UUID_MISMATCH_WARNING: DSC {info.name} crash uuid={img_uuid[:12]}… "
+                                f"!= local DSC_DIR uuid={info.uuid[:12]}…"
+                            )
+                            if warn not in self.warnings:
+                                self.warnings.append(warn)
+                        sym, tier = self._external_or_symtab(info, unslid_dsc)
+                        if sym:
+                            return {
+                                "addr": f"0x{addr:x}",
+                                "unslid": f"0x{unslid_dsc:x}",
+                                "space": "dsc",
+                                "image": info.name,
+                                "symbol": f"{info.name}: {sym}",
+                                "tier": f"dsc_dir_{tier}",
+                            }
                 lib_base_name = Path(lib_rel).name
                 off_in_lib = unslid_dsc - int(row[0])
                 self.tiers_used.add("unsymbolicated_offset")
@@ -589,6 +682,8 @@ class AdaptiveSymbolizer:
                         [self._ipsw, "dyld", "a2s", "--image", str(self.dsc_file), hex(unslid_dsc)],
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=8,
                     )
                     out_s = res.stdout.strip()
@@ -639,7 +734,7 @@ class AdaptiveSymbolizer:
 
 def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, Any]]:
     """Parse iOS 18 `.ips` JSON v2 (header line + payload JSON) into raw CrashRecord dicts."""
-    stripped = text.lstrip()
+    stripped = text.lstrip("\ufeff").lstrip()
     if not stripped.startswith("{"):
         return []
     nl = stripped.find("\n")
@@ -657,18 +752,21 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
     if not isinstance(hdr, dict) or not isinstance(body, dict):
         return []
 
-    bug_type = str(hdr.get("bug_type", body.get("bug_type", "")))
-    ts = str(hdr.get("timestamp", body.get("captureTime", "")))
-    os_ver = str(hdr.get("os_version", ""))
+    bug_type = str(hdr.get("bug_type", body.get("bug_type", "")) or "")
+    ts = str(hdr.get("timestamp", body.get("captureTime", "")) or "")
+    os_ver = str(hdr.get("os_version", "") or "")
 
     # 1. JetsamEvent (`bug_type == "298"`)
     if bug_type == "298" or ("memoryStatus" in body and "processes" in body and "threads" not in body):
-        page_size = int(body.get("memoryStatus", {}).get("pageSize", 16384) or 16384)
-        killed = [p for p in body.get("processes", []) if isinstance(p, dict) and p.get("reason")]
+        mem_status = _as_dict(body.get("memoryStatus"))
+        page_size = _parse_int(mem_status.get("pageSize"), 16384) or 16384
+        if page_size <= 0:
+            page_size = 16384
+        killed = [p for p in _as_list(body.get("processes")) if isinstance(p, dict) and p.get("reason")]
         target = killed[0] if killed else {}
         proc_name = str(target.get("name") or body.get("largestProcess") or hdr.get("app_name") or "unknown")
-        rpages = int(target.get("rpages", 0) or 0)
-        footprint_mib = round((rpages * page_size) / (1024.0 * 1024.0), 2) if rpages else None
+        rpages = _parse_int(target.get("rpages"), 0)
+        footprint_mib = round((rpages * page_size) / (1024.0 * 1024.0), 2) if rpages > 0 else None
         reason = str(target.get("reason", "jetsam"))
         return [
             {
@@ -679,7 +777,7 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
                 "timestamp": ts,
                 "process": proc_name,
                 "bundle_id": str(target.get("coalitionName") or ""),
-                "pid": int(target.get("pid", 0) or 0),
+                "pid": _parse_int(target.get("pid"), 0),
                 "exception_type": "EXC_RESOURCE",
                 "signal": "SIGKILL",
                 "mach_codes": [],
@@ -703,39 +801,80 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
 
     # 2. Kernel Panic `.ips` (`bug_type == "210"`)
     if bug_type == "210" or "panicString" in body:
-        pstr = str(body.get("panicString", ""))
+        pstr = str(body.get("panicString", "") or "")
         recs = parse_log_crashes(pstr, source_name=source_name)
         if recs:
             for r in recs:
                 r["source_kind"] = "ips_panic_210"
                 r["timestamp"] = ts
             return recs
+        first_line_p = next((ln.strip() for ln in pstr.splitlines() if ln.strip()), "")
+        return [
+            {
+                "source_kind": "ips_panic_210",
+                "source_file": source_name,
+                "bug_type": "210",
+                "os_version": os_ver,
+                "timestamp": ts,
+                "process": "kernel_task",
+                "bundle_id": "com.apple.kernel",
+                "pid": 0,
+                "exception_type": "KERNEL_PANIC",
+                "signal": "PANIC",
+                "mach_codes": [],
+                "fault_addr": None,
+                "abort_ns": 0,
+                "abort_ns_name": "KERNEL",
+                "abort_code": 0,
+                "abort_reason": first_line_p[:240] or "kernel panic",
+                "footprint_mib": None,
+                "jetsam_reason": None,
+                "cache_slide": 0,
+                "kernel_slide": 0,
+                "app_slide": None,
+                "proc_image_path": "",
+                "used_images": [],
+                "raw_frames": [],
+                "register_texts": [],
+                "asi": [first_line_p[:240]] if first_line_p else [],
+            }
+        ]
 
     # 3. Process Crash `.ips` (`bug_type == "309"` or standard JSON crash)
     proc_name = str(body.get("procName") or hdr.get("app_name") or "unknown")
-    bundle_id = str((body.get("bundleInfo") or {}).get("CFBundleIdentifier") or body.get("coalitionName") or "")
-    pid = int(body.get("pid", 0) or 0)
-    exc = body.get("exception") or {}
-    term = body.get("termination") or {}
-    sc = body.get("sharedCache") or {}
+    bundle_info = _as_dict(body.get("bundleInfo"))
+    bundle_id = str(bundle_info.get("CFBundleIdentifier") or body.get("coalitionName") or "")
+    pid = _parse_int(body.get("pid"), 0)
+    exc = _as_dict(body.get("exception"))
+    term = _as_dict(body.get("termination"))
+    sc = _as_dict(body.get("sharedCache"))
     sc_base = _parse_int(sc.get("base"), 0)
     sc_slide = _parse_int(sc.get("slide"), -1)
     if sc_slide < 0:
         sc_slide = (sc_base - DSC_BASE_VA) if sc_base >= DSC_BASE_VA else 0
 
-    used_images = [im for im in (body.get("usedImages") or []) if isinstance(im, dict)]
-    fault_idx = int(body.get("faultingThread", 0) or 0)
-    threads = body.get("threads") or []
-    t_obj = threads[fault_idx] if 0 <= fault_idx < len(threads) else (threads[0] if threads else {})
+    raw_used_images = _as_list(body.get("usedImages"))
+    used_images_indexed: list[dict[str, Any] | None] = [
+        im if isinstance(im, dict) else None for im in raw_used_images
+    ]
+    used_images = [im for im in used_images_indexed if im is not None]
+    fault_idx = _parse_int(body.get("faultingThread"), 0)
+    threads = _as_list(body.get("threads"))
+    raw_t_obj = threads[fault_idx] if 0 <= fault_idx < len(threads) else (threads[0] if threads else {})
+    t_obj = _as_dict(raw_t_obj)
 
     raw_frames: list[dict[str, Any]] = []
-    for idx, fr in enumerate((t_obj.get("frames") or [])[:24]):
+    for idx, fr in enumerate(_as_list(t_obj.get("frames"))[:24]):
         if not isinstance(fr, dict):
             continue
         im_idx = fr.get("imageIndex")
         im_off = _parse_int(fr.get("imageOffset"), 0)
         addr = im_off
-        im_dict = used_images[im_idx] if isinstance(im_idx, int) and 0 <= im_idx < len(used_images) else None
+        im_dict = (
+            used_images_indexed[im_idx]
+            if isinstance(im_idx, int) and not isinstance(im_idx, bool) and 0 <= im_idx < len(used_images_indexed)
+            else None
+        )
         if im_dict is not None:
             addr = _parse_int(im_dict.get("base"), 0) + im_off
         pre_sym = None
@@ -744,9 +883,14 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
             pre_sym = f"{fr['symbol']} + {sym_loc}" if sym_loc is not None else str(fr["symbol"])
         raw_frames.append({"label": f"#{idx}", "addr": addr, "pre_symbol": pre_sym, "image": im_dict})
 
-    codes_str = str(exc.get("codes", ""))
-    hex_codes = [ _parse_int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+", codes_str) ]
-    fault_addr = hex_codes[1] if len(hex_codes) >= 2 else None
+    codes_str = str(exc.get("codes", "") or "")
+    hex_codes = [_parse_int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+", codes_str)]
+    exc_type_s = str(exc.get("type") or "")
+    fault_addr = (
+        hex_codes[1]
+        if len(hex_codes) >= 2 and ("EXC_BAD_ACCESS" in exc_type_s or str(exc.get("signal") or "") in ("SIGSEGV", "SIGBUS"))
+        else None
+    )
 
     asi_list: list[str] = []
     asi_raw = body.get("asi")
@@ -760,9 +904,20 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
         asi_list.extend(str(x) for x in asi_raw)
 
     term_ns_raw = term.get("namespace")
-    ns_num = _parse_int(term_ns_raw, 0) if isinstance(term_ns_raw, (int, str)) and str(term_ns_raw).isdigit() else 0
+    ns_num = (
+        _parse_int(term_ns_raw, 0)
+        if (isinstance(term_ns_raw, int) and not isinstance(term_ns_raw, bool))
+        or (isinstance(term_ns_raw, str) and term_ns_raw.isdigit())
+        else 0
+    )
     ns_name = ABORT_NS_NAMES.get(ns_num, str(term_ns_raw or ""))
-    reasons_s = "; ".join(str(x) for x in (term.get("reasons") or []))
+    raw_reasons = term.get("reasons")
+    if isinstance(raw_reasons, list):
+        reasons_s = "; ".join(str(x) for x in raw_reasons if x is not None)
+    elif isinstance(raw_reasons, str):
+        reasons_s = raw_reasons
+    else:
+        reasons_s = ""
     abort_reason = " — ".join(x for x in (str(term.get("indicator") or ""), reasons_s, str(exc.get("subtype") or "")) if x)
 
     return [
@@ -847,6 +1002,16 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
             raw_frames.append({"label": f"#{fm.group(1)}", "addr": int(fm.group(2), 16)})
 
         app_sl, img_p = _match_app18_meta(app18_meta, m.start(), proc, pc)
+        exc_sig_map = {
+            1: "SIGSEGV",
+            2: "SIGILL",
+            3: "SIGFPE",
+            5: "SIGABRT",
+            6: "SIGTRAP",
+            10: "SIGABRT",
+            11: "SIGKILL",
+            12: "SIGKILL",
+        }
         records.append(
             {
                 "source_kind": "pong_ui_exception",
@@ -858,7 +1023,7 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
                 "bundle_id": "",
                 "pid": pid,
                 "exception_type": MACH_EXC_NAMES.get(exc_num, f"EXC_{exc_num}"),
-                "signal": "SIGSEGV" if exc_num == 1 else ("SIGTRAP" if exc_num == 6 else "SIGILL"),
+                "signal": exc_sig_map.get(exc_num, "SIGABRT"),
                 "mach_codes": code_parts,
                 "fault_addr": fault_addr,
                 "abort_ns": 0,
@@ -1055,17 +1220,37 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
             }
         )
 
+    def _short_launchd_proc(raw_svc: str) -> str:
+        s = raw_svc.split("/")[-1]
+        if s.startswith("UIKitApplication:"):
+            s = s[len("UIKitApplication:") :]
+            s = re.sub(r"\[.*$", "", s)
+        if s.startswith("com.apple."):
+            tail = s[len("com.apple.") :]
+            # e.g. pluginkit.pkreporter -> pkreporter, backboardd -> backboardd
+            s = tail.split(".")[-1]
+        return s or raw_svc
+
     # 5. Standalone `JETSAM_REASON_*` or `memorystatus` fatal kills in klog
     jet_re = re.compile(
-        r"(?:memorystatus:\s+killing_specific_process\s+pid\s+(?P<pid1>\d+)\s+\[(?P<proc1>[^\]]+)\][^\r\n]*?(?P<reason1>JETSAM_REASON_\w+|\S+))|"
+        r"(?:memorystatus:\s+killing_specific_process\s+pid\s+(?P<pid1>\d+)\s+\[(?P<proc1>[^\]]+)\](?P<tail1>[^\r\n]*))|"
         r"(?:killed process (?P<proc2>\S+)\s*\[(?P<pid2>\d+)\][^\r\n]*?(?P<reason2>JETSAM_REASON_\w+|\[jetsam\]))|"
-        r"(?:(?P<proc3>[A-Za-z0-9._:-]+)\s*\[(?P<pid3>\d+)\][^\r\n]*?(?P<reason3>JETSAM_REASON_\w+))"
+        r"(?:(?P<proc3>[^\s\(\)]+?)\s+\[(?P<pid3>\d+)\][^\r\n]*?(?P<reason3>JETSAM_REASON_\w+))|"
+        r"(?:(?P<proc4>[A-Za-z0-9._:-]+)\s*\[(?P<pid4>\d+)\][^\r\n]*?(?P<reason4>JETSAM_REASON_\w+))"
     )
     for m in jet_re.finditer(text):
-        proc_raw = m.group("proc1") or m.group("proc2") or m.group("proc3") or "unknown"
-        proc = proc_raw.rsplit(".", 1)[-1] if proc_raw.startswith("com.apple.") else proc_raw
-        pid = int(m.group("pid1") or m.group("pid2") or m.group("pid3") or 0)
-        reason = m.group("reason1") or m.group("reason2") or m.group("reason3") or "JETSAM"
+        proc_raw = m.group("proc1") or m.group("proc2") or m.group("proc3") or m.group("proc4") or "unknown"
+        proc = _short_launchd_proc(proc_raw) if ("/" in proc_raw or proc_raw.startswith(("UIKitApplication:", "com.apple."))) else proc_raw
+        pid = int(m.group("pid1") or m.group("pid2") or m.group("pid3") or m.group("pid4") or 0)
+        if m.group("tail1") is not None:
+            jr_m = re.search(r"JETSAM_REASON_\w+", m.group("tail1"))
+            if jr_m:
+                reason = jr_m.group(0)
+            else:
+                toks = m.group("tail1").strip().split()
+                reason = toks[0] if toks else "JETSAM"
+        else:
+            reason = m.group("reason2") or m.group("reason3") or m.group("reason4") or "JETSAM"
         sig_key = ("klog_jetsam", proc, pid, reason)
         if sig_key in seen_sigs:
             continue
@@ -1078,7 +1263,7 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
                 "os_version": "22H374",
                 "timestamp": "",
                 "process": proc,
-                "bundle_id": "",
+                "bundle_id": proc_raw.split("/")[-1] if ("/" in proc_raw or proc_raw.startswith("UIKitApplication:")) else "",
                 "pid": pid,
                 "exception_type": "EXC_RESOURCE",
                 "signal": "SIGKILL",
@@ -1103,6 +1288,7 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
 
     # 6. XNU Kernel `panic(cpu <N> caller 0x...): <msg>`
     panic_re = re.compile(r"panic\(cpu (\d+) caller 0x([0-9a-fA-F]+)\):\s*([^\r\n]+)")
+    pmrd_forensic_re = re.compile(r"PMRD_HANG_(?:SUSPEND|SVC|RD|BLOCKED(?:\[\d+/\d+\])?):[^\r\n]+")
     for m in panic_re.finditer(text):
         caller = int(m.group(2), 16)
         msg = m.group(3).strip()
@@ -1111,7 +1297,16 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
             continue
         seen_sigs.add(sig_key)
 
-        win = text[m.start() : m.end() + 4096]
+        tail_after = text[m.end() : m.end() + 4096]
+        nxt_panic = re.search(r"panic\(cpu \d+ caller 0x[0-9a-fA-F]+\):", tail_after)
+        win = text[m.start() : m.end()] + (tail_after[: nxt_panic.start()] if nxt_panic else tail_after)
+        pre_win = text[max(0, m.start() - 4096) : m.start()]
+        pmrd_lines = pmrd_forensic_re.findall(pre_win) + pmrd_forensic_re.findall(win)
+        seen_pmrd: list[str] = []
+        for pln in pmrd_lines:
+            pln_s = pln.strip()
+            if pln_s and pln_s not in seen_pmrd:
+                seen_pmrd.append(pln_s)
         ks_m = re.search(r"Kernel slide:\s+0x([0-9a-fA-F]+)", win)
         k_slide = int(ks_m.group(1), 16) if ks_m else 0
         raw_frames = [{"label": "caller", "addr": caller}]
@@ -1145,7 +1340,7 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
                 "used_images": [],
                 "raw_frames": raw_frames,
                 "register_texts": [],
-                "asi": [msg],
+                "asi": [msg, *seen_pmrd[:8]],
             }
         )
 
@@ -1160,17 +1355,6 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
             if row[4] > 0:
                 inferred_cache_slide = row[4]
                 break
-
-    def _short_launchd_proc(raw_svc: str) -> str:
-        s = raw_svc.split("/")[-1]
-        if s.startswith("UIKitApplication:"):
-            s = s[len("UIKitApplication:") :]
-            s = re.sub(r"\[.*$", "", s)
-        if s.startswith("com.apple."):
-            tail = s[len("com.apple.") :]
-            # e.g. pluginkit.pkreporter -> pkreporter, backboardd -> backboardd
-            s = tail.split(".")[-1]
-        return s or raw_svc
 
     # 7. ObjC/Foundation uncaught exception + First throw call stack
     # 22H374 dyld_shared_cache unslid anchors for automatic 16K-aligned slide inference
@@ -1196,12 +1380,12 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
         return 0
 
     objc_re = re.compile(
-        r"\*\*\*\s+Terminating app due to uncaught exception '(?P<exc>[^']+)',\s*reason:\s*'(?P<reason>[^\r\n']*)'"
+        r"\*\*\*\s+Terminating app due to uncaught exception '(?P<exc>[^']+)',\s*reason:\s*'(?P<reason>[^\r\n]+)'"
     )
     launchd_sig_re = re.compile(
-        r"com\.apple\.xpc\.launchd\|(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)\s+"
+        r"com\.apple\.xpc\.launchd\|(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+"
         r"\((?P<svc>[^\s\)]+?)\s+\[(?P<pid>\d+)\]\)\s+<Notice>:\s+"
-        r"exited due to (?P<sig>SIG(?:ABRT|SEGV|BUS|ILL|TRAP|SYS|FPE))\b[^\r\n]*"
+        r"exited due to (?P<sig>SIG(?:ABRT|SEGV|BUS|ILL|TRAP|SYS|FPE))\b(?:\s*\|\s*(?P<detail>[^\r\n]+))?"
     )
     for m in objc_re.finditer(text):
         exc_name = m.group("exc").strip()
@@ -1218,7 +1402,9 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
         pid = 0
         ts = ""
         bundle_id = ""
-        win_exit = text[m.end() : m.end() + 8192]
+        raw_exit_win = text[m.end() : m.end() + 8192]
+        nxt_objc = objc_re.search(raw_exit_win)
+        win_exit = raw_exit_win[: nxt_objc.start()] if nxt_objc else raw_exit_win
         for lm in launchd_sig_re.finditer(win_exit):
             if lm.group("sig") == "SIGABRT":
                 svc = lm.group("svc")
@@ -1232,7 +1418,7 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
         if sig_key in seen_sigs:
             continue
         seen_sigs.add(sig_key)
-        rec_slide = inferred_cache_slide or _infer_objc_exception_slide(raw_frames)
+        rec_slide = _infer_objc_exception_slide(raw_frames) or inferred_cache_slide
         records.append(
             {
                 "source_kind": "objc_uncaught_exception",
@@ -1304,7 +1490,13 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
         exc_type = "EXC_BAD_ACCESS" if sig_s in ("SIGSEGV", "SIGBUS") else (
             "EXC_BREAKPOINT" if sig_s == "SIGTRAP" else "EXC_CRASH"
         )
+        detail_raw = (lm.group("detail") or "").strip()
+        detail_useful = ""
+        if detail_raw and not re.match(r"^(?:sent by |ran for )", detail_raw):
+            detail_useful = detail_raw
         reason_s = f"launchd recorded {proc}[{pid}] exited due to {sig_s}"
+        if detail_useful:
+            reason_s += f" | {detail_useful}"
         if throttle_s is not None:
             reason_s += f" (respawn throttled +{throttle_s}s)"
         records.append(
@@ -1334,7 +1526,7 @@ def parse_log_crashes(text: str, source_name: str = "klog") -> list[dict[str, An
                 "used_images": [],
                 "raw_frames": [],
                 "register_texts": [],
-                "asi": [reason_s],
+                "asi": [reason_s] + ([detail_useful] if detail_useful else []),
             }
         )
 
@@ -1416,7 +1608,7 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
         f"{fr.get('image', '')} {fr.get('symbol', '')}" for fr in sym_frames[:6]
     )
 
-    # 4. METAL_GPU
+    # 4. METAL_GPU (stack symbols or explicit Metal OOM / VectorKit / pipeline error messages)
     if any(
         tok in top_syms
         for tok in (
@@ -1428,12 +1620,22 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
             "MTLRender",
             "tu_device",
         )
+    ) or any(
+        tok in blob
+        for tok in (
+            "OutOfMemory(Device)",
+            "VectorKit received null buffer from Metal",
+            "null buffer from Metal",
+            "Metal failed to build render pipeline",
+            "surface import refused",
+            "native-metal:",
+        )
     ):
-        top0 = sym_frames[0]["symbol"] if sym_frames else "Metal stack"
+        top0 = sym_frames[0]["symbol"] if sym_frames else (reason[:120] or "Metal stack")
         return (
             "METAL_GPU",
             f"Metal/Turnip 图形栈崩溃：`{top0}`",
-            "排查 `metal2vulkan` 格式映射、描述符集上限、ASTC 纹理解码或 `PongAdreno` BO/fence 状态。",
+            "排查 `ZizhanGpuWindows.h` `v61` 双 `256 MiB` 窗口分配（`slots 3-4`）、`metal2vulkan` 格式映射、描述符集上限或 `PongAdreno` BO/fence 状态。",
         )
 
     # 5. VIDEOTOOLBOX_MEDIA
@@ -1466,10 +1668,12 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
             "检查 `jetsamproperties` 内存/CPU 配额或高频定时器唤醒源（如 `ZizhanSleep` / 传感器采样率），避免后台进程触发资源保护。",
         )
 
-    # 5c. DU-265: Non-interactive Apple background telemetry daemon crash (aligned with klog-doctor telemetry_bg_hits)
+    # 5c. DU-265 / Phase 84: Non-interactive Apple background telemetry daemon crash (aligned with klog-doctor telemetry_bg_hits)
     proc_lower = str(rec.get("process") or "").lower()
     if exc != "KERNEL_PANIC" and proc_lower in (
         "analyticsd",
+        "audioanalyticsd",
+        "awdd",
         "osanalyticshelper",
         "symptomsd",
         "diagnosticd",
@@ -1522,7 +1726,8 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
     asi_joined = " | ".join(rec.get("asi") or [])
     reg_joined = " | ".join(rec.get("register_texts") or [])
     top_syms = " ".join(f"{fr.get('image', '')} {fr.get('symbol', '')}" for fr in sym_frames[:8])
-    blob = " ".join([exc, reason, asi_joined, reg_joined, top_syms])
+    meta_blob = " ".join([exc, reason, asi_joined, reg_joined])
+    blob = " ".join([meta_blob, top_syms])
 
     # 1. SError / EL2 Hardware Abort & IOPMrootDomain Sleep/Wake Hang (DU-618 / DU-625)
     if any(k in blob for k in ("Sleep/Wake hang detected", "IOPMrootDomain.cpp:12948", "ON_STATE->SLEEP_STATE", "PMRD_HANG_RD:", "PMRD_HANG_SVC:", "PMRD_HANG_SUSPEND:")):
@@ -1543,10 +1748,21 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "确认已含 DU-616（`sleep-sync-boost` + `ArmDTPlatform::sleepKernel()` 延迟降频）与 `0058-zizhan-pmrd-hang-forensics.patch`，"
             "并结合 `PMRD_HANG_RD` / `PMRD_HANG_SVC` / `PMRD_HANG_BLOCKED` / `PMRD_HANG_SUSPEND` 与 `klog-doctor` `sleep_health.pmrd_hang` 定位阻塞阶段/驱动/进程。" + suffix,
         )
-    if any(k in blob for k in ("SError", "0xbf000000", "Asynchronous External Abort", "SMMU", "0x2184", "0x2182", "EL2")):
+    has_serror_core = any(k in meta_blob for k in ("SError", "0xbf000000", "Asynchronous External Abort", "SMMU"))
+    has_serror_sid = (exc == "KERNEL_PANIC" or "SID" in meta_blob or "SMR" in meta_blob) and any(
+        k in meta_blob for k in ("0x2184", "0x2182")
+    )
+    has_serror_el2 = (exc == "KERNEL_PANIC" or has_serror_core) and bool(re.search(r"\bEL2\b", meta_blob))
+    if has_serror_core or has_serror_sid or has_serror_el2:
         return (
             "SError",
             "命中 SM8475 EL2/SMMU 硬件异步异常（SError）：严禁向 TZ 保护的 SMR 槽位（如 0x2184/0x2182）写入 NS 上下文，核查 `zizhan_vpu_enc_extra_sids=0` 与 SMMU 映射边界。",
+        )
+    # 1b. Non-blocking Apple background telemetry daemon crashes stay in TelemetryBG (never hijacked by downstream families)
+    if category == "TELEMETRY_BG_CRASH":
+        return (
+            "TelemetryBG",
+            "Apple 后台遥测守护进程（如 `analyticsd`）非交互异常，不影响用户交互与内核稳定。",
         )
     # 2. EXC_GUARD / 3P IPC Guard Policy
     if exc == "EXC_GUARD" or any(k in blob for k in ("EXC_GUARD", "kGUARD_EXC_MOD_REFS", "0x20000002", "0x20000006", "OS_REASON_GUARD")):
@@ -1560,7 +1776,7 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "VisionKit",
             "命中 Photos VisionKit/MPS 设备缺失异常（如 `MPSKernel.mm:60 Failed to get MPSDevice`）：确认 OS 窗口包含 `userland/zizhan-photos-mtl-limits18.h` 的 DU-565 全局 `MPSKernel` 守卫（`zizhan_mps_guard!=0`）及 VisionKit 能力守卫，并核查 `klog-doctor` `mps_guard_installed`。",
         )
-    # 4. Metal / Turnip / Impeller / MiniIOSurface / MTLArchitecture (DU-403)
+    # 4. Metal / Turnip / Impeller / MiniIOSurface / MTLArchitecture (DU-403 / Phase 78 v61)
     if any(k in blob for k in ("Target device architecture is nil", "sliceIDForDevice:")):
         return (
             "Metal",
@@ -1571,12 +1787,20 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "Metal",
             "命中 MiniIOSurface 创建失败（如 Spotlight `21504x1 L008` `0xe00002c2`）：核查是否已包含 XNU `0057-zizhan-minisurf-1d-width.patch` 放宽 1D 线性缓冲宽度上限。",
         )
-    if "OutOfMemory(Device)" in blob:
+    if any(
+        k in blob
+        for k in (
+            "OutOfMemory(Device)",
+            "VectorKit received null buffer from Metal",
+            "null buffer from Metal",
+            "surface import refused",
+        )
+    ):
         return (
             "Metal",
-            "命中 Metal/Adreno GPU 窗口显存耗尽（`OutOfMemory(Device)`）：核查 `ZizhanGpuWindows.h` `KindHeavy`（`Photos`/`Maps` 优先分配 `256 MiB slot 3`）是否生效。",
+            "命中 Metal/Adreno GPU 窗口显存耗尽（`OutOfMemory(Device)` / `VectorKit`）：核查 `ZizhanGpuWindows.h` `v61` `KindHeavy` 双 `256 MiB` 槽位（`Photos`/`MobileSlideShow`/`Maps` 优先分配 `slots 3-4`）及轻量系统 App `KindLight`（`64 MiB slots 8-25`）是否生效。",
         )
-    if category == "METAL_GPU" or any(k in blob for k in ("MTLDevice", "supportsFamily:", "Impeller", "PXGMetalTextureConverter", "0.000x0.000", "Turnip", "PongMetal", "vulkan_freedreno")):
+    if category == "METAL_GPU" or any(k in blob for k in ("MTLDevice", "supportsFamily:", "Impeller", "PXGMetalTextureConverter", "0.000x0.000", "Turnip", "PongMetal", "vulkan_freedreno", "Metal failed to build render pipeline", "native-metal:")):
         return (
             "Metal",
             "命中 Metal/Turnip 图形栈异常：若为 `0.000x0.000` 请核验 `_MTLDevice -limits` 守卫（16384x16384）；若为 Flutter 3.29+ `Impeller` `supportsFamily:` 则属 Turnip 已知边界，建议选用纯原生应用。",
@@ -1595,38 +1819,32 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "ObjC",
             "命中 Objective-C 未捕获异常：若为 `CKException` 请确认 `ZizhanInstaller` v2 保留 Slot 5+7 XML/DER entitlements；若为 `unrecognized selector`/`nil` 请检查 `libpong-ui18.dylib` 对应框架钩子。",
         )
-    # 7. DU-730: Scanout / VRR & Audio / Bluetooth subsystem families
+    # 7. DU-730 / DU-758: Scanout / VRR, Silent-Lock Guard, and Audio / Bluetooth subsystem families
     if any(k in blob for k in ("PongAdrenoScanout", "PONG VRR:", "ZIZHAN_OUTER_POWER", "DPU_INTF", "MDP_VSYNC")):
         return (
             "ScanoutVRR",
             "命中显示扫描输出/VRR/外屏切换异常：检查 `PongAdrenoScanout.cpp` VRR 切频窗口、`pong_vrr=0/1` 启动开关及 `zizhan-klog-doctor.py` 的 `vrr_health` 与 `ZIZHAN_OUTER_POWER` 诊断。",
+        )
+    if "audio_output=1" in blob and any(k in blob for k in ("ZIZHAN_AUDIO_DAEMON", "ZIZHAN_AUDIO_FLOW", "ZIZHAN_AUDIO_PRM", "zizhan_pulse_dry=1")):
+        return (
+            "AudioDaemonSilent",
+            "命中静音安全红线告警（检测到 `audio_output=1`）：核查是否误传 `zizhan_audio_attended=1` 或引导了 `*-attended` 镜像，确认无人值守严格保持 `zizhan_pulse_dry=1 zizhan_haptics_dry=1`。",
         )
     if any(k in blob for k in ("ZizhanAudioPlugIn", "PongAudioPlugIn", "audiomxd", "bluetoothd", "bt_compat18", "CS35L41", "QCA6490")):
         return (
             "AudioBT",
             "命中音频/蓝牙守护进程异常：核查无人值守静音保护（`zizhan_pulse_dry=1`）、`ZizhanAudioWakeSync.h` 唤醒同步及 `bt.dylib` IBS 3 Mbps 退避状态。",
         )
-    # 7b. DU-758: Default-ON safety guard & unattended silent-lock regression alerts
-    if "audio_output=1" in blob and any(k in blob for k in ("ZIZHAN_AUDIO_DAEMON", "ZIZHAN_AUDIO_FLOW", "ZIZHAN_AUDIO_PRM", "zizhan_pulse_dry=1")):
-        return (
-            "AudioDaemonSilent",
-            "命中静音安全红线告警（检测到 `audio_output=1`）：核查是否误传 `zizhan_audio_attended=1` 或引导了 `*-attended` 镜像，确认无人值守严格保持 `zizhan_pulse_dry=1 zizhan_haptics_dry=1`。",
-        )
     if any(k in blob for k in ("ZIZHAN_DAILY: profile=0", "IMX766 C-PHY LOCKED ife0=1", "ZIZHAN_GNSS: RUNNING", "ZIZHAN_MPSS: RUNNING")):
         return (
             "DefaultOnRegression",
             "命中默认配置回归/默认关闭守卫意外激活：核查 `ZizhanDailyProfile.h` 开关、`boot-args` 与 `zizhan-klog-doctor.py` `defaulton_profile_audit` 审计结果。",
         )
-    # 8. DU-265: EXC_RESOURCE & Background Telemetry Daemon
+    # 8. DU-265: EXC_RESOURCE
     if category == "EXC_RESOURCE" or exc == "EXC_RESOURCE":
         return (
             "EXC_RESOURCE",
             "命中资源限额异常（`EXC_RESOURCE`）：核查 `jetsamproperties` 10 GB 配额或后台高频唤醒定时器。",
-        )
-    if category == "TELEMETRY_BG_CRASH":
-        return (
-            "TelemetryBG",
-            "Apple 后台遥测守护进程（如 `analyticsd`）非交互异常，不影响用户交互与内核稳定。",
         )
     return ("Other", "")
 
@@ -1720,9 +1938,13 @@ def triage_records(
         if tiers_all == ["unsymbolicated_offset"]
         else ("+".join(tiers_all))
     )
+    telemetry_bg_crash_count = sum(1 for c in cards if c.get("category") == "TELEMETRY_BG_CRASH")
+    blocking_crash_count = len(cards) - telemetry_bg_crash_count
     return {
         "schema": SCHEMA,
         "crash_count": len(cards),
+        "blocking_crash_count": blocking_crash_count,
+        "telemetry_bg_crash_count": telemetry_bg_crash_count,
         "symbolication_tier": overall_tier,
         "dsc_configured": bool(symbolizer.dsc_dir or symbolizer.dsc_file),
         "warnings": [scrub_text(w) for w in symbolizer.warnings],
@@ -1734,6 +1956,12 @@ def triage_records(
 
 def collect_inputs(paths: Sequence[Path]) -> list[dict[str, Any]]:
     """Harvest crash records from `.ips` files, `.crash` files, `klog` files, or directories."""
+    def _safe_mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
     files: list[Path] = []
     for p in paths:
         if p.is_file():
@@ -1744,10 +1972,10 @@ def collect_inputs(paths: Sequence[Path]) -> list[dict[str, Any]]:
                 for fp in p.rglob("*")
                 if fp.is_file()
                 and (
-                    fp.name.endswith((".ips", ".ips.ca.synced", ".crash", ".txt", ".log"))
+                    fp.name.endswith((".ips", ".ips.ca.synced", ".crash", ".txt", ".log", ".klog"))
                 )
             ]
-            cands.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            cands.sort(key=_safe_mtime, reverse=True)
             files.extend(cands)
 
     all_raw: list[dict[str, Any]] = []
@@ -1756,7 +1984,8 @@ def collect_inputs(paths: Sequence[Path]) -> list[dict[str, Any]]:
             text = fp.read_bytes().decode("utf-8", errors="replace")
         except OSError:
             continue
-        if fp.name.endswith((".ips", ".ips.ca.synced")) or text.lstrip().startswith('{"app_name"') or text.lstrip().startswith('{"bug_type"'):
+        lead = text.lstrip("\ufeff").lstrip()
+        if fp.name.endswith((".ips", ".ips.ca.synced")) or lead.startswith("{"):
             ips_recs = parse_ips_file(text, source_name=fp.name)
             if ips_recs:
                 all_raw.extend(ips_recs)
@@ -1858,6 +2087,12 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         parser.error(f"Input path does not exist: {missing[0]}")
 
+    if args.proc:
+        try:
+            re.compile(args.proc)
+        except re.error as exc:
+            parser.error(f"Invalid regex for --proc: {exc}")
+
     sym = AdaptiveSymbolizer(
         dsc_dir=Path(args.dsc_dir) if args.dsc_dir else None,
         dsc_file=Path(args.dsc_file) if args.dsc_file else None,
@@ -1869,7 +2104,7 @@ def main(argv: list[str] | None = None) -> int:
     doc = triage_records(raw_recs, sym, proc_filter=args.proc)
     md_text = render_triage_markdown(doc)
 
-    clean_json = scrub_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    clean_json = json.dumps(scrub_json_obj(doc), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     clean_md = scrub_text(md_text)
     if args.json_out:
         _write_text_atomic(Path(args.json_out), clean_json)
@@ -1878,7 +2113,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.quiet:
         sys.stdout.write(clean_md)
 
-    if args.fail_on_crash and doc["crash_count"] > 0:
+    if args.fail_on_crash and doc["blocking_crash_count"] > 0:
         return 1
     return 0
 

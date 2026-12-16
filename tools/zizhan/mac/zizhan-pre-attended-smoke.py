@@ -24,6 +24,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -51,6 +52,38 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 def _sanitize_label(label: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(label or "")).strip(".-")
     return cleaned or "pre-attended-smoke"
+
+
+def _safe_int(val: Any, default: int = 0, *, allow_bool: bool = False) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return int(val) if allow_bool else default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        try:
+            return int(s)
+        except ValueError:
+            return default
+    return default
+
+
+def _is_non_blocking_telemetry_crash(card: dict[str, Any]) -> bool:
+    if not isinstance(card, dict):
+        return False
+    if card.get("category") == "TELEMETRY_BG_CRASH":
+        return True
+    if card.get("source_kind") == "launchd_daemon_crash":
+        ident = " ".join(str(card.get(k) or "") for k in ("bundle_id", "process"))
+        if DOCTOR.TELEMETRY_DAEMON_RE.search(ident):
+            return True
+    return False
 
 
 def _write_bytes_atomic(dest: Path, data: bytes) -> None:
@@ -208,8 +241,8 @@ def resolve_app_smoke_targets(
 def evaluate_daily02_klog(klog_text: str) -> dict[str, Any]:
     """Verify DAILY-02 battery/thermal/jetsam/tz-wake assertions from real device klog."""
     # BAT-1/2: zizhan OEM table (errors=0, dual gauges) + non-truncated capacity (>100 mAh)
-    m_board = re.search(r"(?:ZIZHAN_BATT_HEALTH_DATA|PongBattery):[^\r\n]*errors=(\d+)", klog_text)
-    board_errors = int(m_board.group(1)) if m_board else None
+    board_err_vals = [int(x) for x in re.findall(r"(?:ZIZHAN_BATT_HEALTH_DATA|PongBattery):[^\r\n]*errors=(\d+)", klog_text)]
+    board_errors = max(board_err_vals) if board_err_vals else None
     m_batt = re.search(r"PongBattery:\s+\d+%[^\r\n]*\bfull\s+(\d+)\s+design\s+(\d+)\s*mAh", klog_text)
     if m_batt:
         raw_mah: int | None = int(m_batt.group(1))
@@ -257,10 +290,15 @@ def evaluate_daily02_klog(klog_text: str) -> dict[str, Any]:
 def evaluate_vrr_klog(klog_text: str) -> dict[str, Any]:
     """Verify PERF-02B opt-in pong_vrr=1 60<->120 Hz panel switching telemetry."""
     enabled = bool(re.search(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", klog_text))
-    switches = len(re.findall(r"PONG VRR:[^\r\n]*(?:->\s*(?:60|120)\s*Hz|switch)", klog_text))
+    switches = len(re.findall(r"PONG VRR:[^\r\n]*(?:(?<!<)->\s*(?:60|120)\s*Hz|\bswitch(?:ed|ing)?\b)", klog_text))
     for m_stats in re.finditer(r"PONG VRR:[^\r\n]*switches=(\d+)", klog_text):
         switches = max(switches, int(m_stats.group(1)))
-    vrr_errs = len(re.findall(r"PONG VRR:[^\r\n]*(?:fail|error|timeout|abort)", klog_text, re.I))
+    vrr_benign_re = re.compile(r"\b(?:fail|fails|error|errors|timeout|timeouts|abort|aborts)=(?:0|none)\b", re.I)
+    vrr_errs = sum(
+        1
+        for m_ln in re.finditer(r"PONG VRR:[^\r\n]+", klog_text)
+        if re.search(r"\b(?:fail|failed|error|errors|timeout|timeouts|abort|aborted)\b", vrr_benign_re.sub("", m_ln.group(0)), re.I)
+    )
     max_skips = 0
     for m_tr in re.finditer(
         r"PONG VRR:\s+target=(\d+)\s+res=(\d+)\s+cur=(\d+)\s+to60=(\d+)\s+to120=(\d+)\s+skips=(\d+)\s+q=(\d+)",
@@ -294,21 +332,29 @@ class SmokeHttpClient:
     """Thin HTTP client over `zizhan_debugd` (:8089) that returns errors instead of exiting."""
 
     def __init__(self, host: str, port: int, token: str, timeout: float = 10.0):
-        if ":" in host and not host.startswith("["):
+        if host.count(":") == 1 and not host.startswith("["):
             h_part, p_part = host.rsplit(":", 1)
             if p_part.isdigit():
                 host = h_part
                 port = int(p_part)
         self.host = host
         self.port = port
-        self.base = f"http://{host}:{port}"
+        disp_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+        self.base = f"http://{disp_host}:{port}"
         self.token = token
         self.timeout = timeout
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def set_host(self, host: str) -> None:
         self.host = host
-        self.base = f"http://{host}:{self.port}"
+        disp_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+        self.base = f"http://{disp_host}:{self.port}"
+
+    def _parse_json_dict(self, raw: bytes, endpoint: str) -> dict[str, Any]:
+        obj = json.loads(raw.decode("utf-8", errors="replace"))
+        if not isinstance(obj, dict):
+            raise ValueError(f"{endpoint} returned non-object JSON ({type(obj).__name__})")
+        return obj
 
     def request(
         self,
@@ -326,14 +372,18 @@ class SmokeHttpClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, headers=headers, method=method)
-        with self._opener.open(req, timeout=timeout or self.timeout) as resp:
-            raw = resp.read()
-            hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            return resp.status, hdrs, raw
+        try:
+            with self._opener.open(req, timeout=timeout or self.timeout) as resp:
+                raw = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, hdrs, raw
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise
 
     def get_status(self, timeout: float | None = None) -> dict[str, Any]:
         _, _, raw = self.request("GET", "/api/status", timeout=timeout)
-        return json.loads(raw.decode("utf-8"))
+        return self._parse_json_dict(raw, "/api/status")
 
     def keepalive(self, seconds: int = 360) -> None:
         self.request("POST", "/api/keepalive", {"seconds": seconds})
@@ -343,7 +393,7 @@ class SmokeHttpClient:
         for attempt in range(4):
             try:
                 _, _, raw = self.request("POST", "/api/input", params)
-                return json.loads(raw.decode("utf-8"))
+                return self._parse_json_dict(raw, "/api/input")
             except urllib.error.HTTPError as exc:
                 last_err = exc
                 if exc.code == 409 and attempt < 3:
@@ -354,14 +404,14 @@ class SmokeHttpClient:
 
     def open_url(self, url: str) -> dict[str, Any]:
         _, _, raw = self.request("POST", "/api/open", {"target": url})
-        return json.loads(raw.decode("utf-8"))
+        return self._parse_json_dict(raw, "/api/open")
 
     def fold(self, state: str) -> dict[str, Any]:
         return self.send_input(op="fold", state=state)
 
     def sysctl_get(self, name: str) -> dict[str, Any]:
         _, _, raw = self.request("GET", "/api/sysctl", {"name": name})
-        return json.loads(raw.decode("utf-8"))
+        return self._parse_json_dict(raw, "/api/sysctl")
 
     def screenshot(self, panel: str = "inner", scale: int = 2) -> tuple[dict[str, str], bytes]:
         _, hdrs, raw = self.request(
@@ -386,8 +436,8 @@ class SmokeHttpClient:
             if raw:
                 chunks.append(raw)
                 total_read += len(raw)
-            next_seq = int(hdrs.get("x-zizhan-next-seq", str(since + len(raw))))
-            total_seq = int(hdrs.get("x-zizhan-total-seq", str(next_seq)))
+            next_seq = _safe_int(hdrs.get("x-zizhan-next-seq"), since + len(raw))
+            total_seq = _safe_int(hdrs.get("x-zizhan-total-seq"), next_seq)
             # Handle 2 MiB console ring wrap: if since=0 returns 0 B while total_seq > 0,
             # jump directly to the live tail window instead of stopping with 0 B.
             if attempt == 0 and not raw and since == 0 and total_seq > 0:
@@ -725,24 +775,30 @@ class LocalVideoTestServer:
                     kind = (qs.get("kind") or [""])[0]
                     if kind == "wifi":
                         try:
-                            wifi_bench["bytes"] = float((qs.get("bytes") or ["0"])[0])
-                            wifi_bench["ms"] = float((qs.get("ms") or ["0"])[0])
-                            wifi_bench["mbps"] = float((qs.get("mbps") or ["0"])[0])
+                            b_val = float((qs.get("bytes") or ["0"])[0])
+                            ms_val = float((qs.get("ms") or ["0"])[0])
+                            mbps_val = float((qs.get("mbps") or ["0"])[0])
+                            if math.isfinite(b_val) and math.isfinite(ms_val) and math.isfinite(mbps_val):
+                                wifi_bench["bytes"] = b_val
+                                wifi_bench["ms"] = ms_val
+                                wifi_bench["mbps"] = mbps_val
                         except ValueError:
                             pass
                     elif kind == "video":
                         try:
-                            video_beacons.append(
-                                {
-                                    "t": float((qs.get("t") or ["0"])[0]),
-                                    "w": int((qs.get("w") or ["0"])[0]),
-                                    "h": int((qs.get("h") or ["0"])[0]),
-                                    "rs": int((qs.get("rs") or ["0"])[0]),
-                                    "dec": int((qs.get("dec") or ["0"])[0]),
-                                    "paused": int((qs.get("paused") or ["0"])[0]),
-                                    "err": (qs.get("err") or [""])[0],
-                                }
-                            )
+                            t_val = float((qs.get("t") or ["0"])[0])
+                            if math.isfinite(t_val):
+                                video_beacons.append(
+                                    {
+                                        "t": t_val,
+                                        "w": int((qs.get("w") or ["0"])[0]),
+                                        "h": int((qs.get("h") or ["0"])[0]),
+                                        "rs": int((qs.get("rs") or ["0"])[0]),
+                                        "dec": int((qs.get("dec") or ["0"])[0]),
+                                        "paused": int((qs.get("paused") or ["0"])[0]),
+                                        "err": (qs.get("err") or [""])[0],
+                                    }
+                                )
                         except ValueError:
                             pass
                     self.send_response(204)
@@ -753,12 +809,33 @@ class LocalVideoTestServer:
                     hits["mp4"] += 1
                     total = len(mp4_data)
                     rng = self.headers.get("Range")
-                    if rng and rng.startswith("bytes="):
-                        spec = rng[6:].split(",", 1)[0]
-                        a_s, _, b_s = spec.partition("-")
-                        start = int(a_s) if a_s else 0
-                        end = int(b_s) if b_s else total - 1
-                        end = min(end, total - 1)
+                    if rng and rng.startswith("bytes=") and total > 0:
+                        spec = rng[6:].split(",", 1)[0].strip()
+                        a_s, sep, b_s = spec.partition("-")
+                        range_valid = False
+                        start = 0
+                        end = total - 1
+                        if sep:
+                            try:
+                                if not a_s and b_s:
+                                    suffix = int(b_s)
+                                    if suffix > 0:
+                                        start = max(0, total - suffix)
+                                        end = total - 1
+                                        range_valid = True
+                                elif a_s:
+                                    start = int(a_s)
+                                    end = int(b_s) if b_s else (total - 1)
+                                    end = min(end, total - 1)
+                                    range_valid = (0 <= start <= end < total)
+                            except ValueError:
+                                range_valid = False
+                        if not range_valid:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{total}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
                         chunk = mp4_data[start : end + 1]
                         self.send_response(206)
                         self.send_header("Content-Type", "video/mp4")
@@ -830,9 +907,14 @@ def evaluate_klog_gate(
         for rec in raw_crashes:
             sk = rec.get("source_kind")
             proc_name = str(rec.get("process") or "")
-            if jetsam_re is not None and sk == "klog_jetsam" and jetsam_re.search(proc_name):
+            bundle_id = str(rec.get("bundle_id") or "")
+            if jetsam_re is not None and sk == "klog_jetsam" and (
+                jetsam_re.search(proc_name) or (bundle_id and jetsam_re.search(bundle_id))
+            ):
                 continue
-            if daemon_re is not None and sk == "launchd_daemon_crash" and daemon_re.search(proc_name):
+            if daemon_re is not None and sk == "launchd_daemon_crash" and (
+                daemon_re.search(proc_name) or (bundle_id and daemon_re.search(bundle_id))
+            ):
                 continue
             filtered_crashes.append(rec)
         raw_crashes = filtered_crashes
@@ -852,10 +934,15 @@ def evaluate_klog_gate(
         else:
             blockers.append(f"klog-doctor 判定 FAIL（{doctor_doc.get('error', 'sleep/redline')}）")
 
-    if triage_doc.get("crash_count", 0) > 0:
-        procs = sorted({f"{c['process']}[{c['pid']}]" for c in triage_doc.get("crashes", [])})
+    all_crashes = triage_doc.get("crashes") or []
+    blocking_crashes = [c for c in all_crashes if not _is_non_blocking_telemetry_crash(c)]
+    telemetry_bg_crash_count = len(all_crashes) - len(blocking_crashes)
+    triage_doc["blocking_crash_count"] = len(blocking_crashes)
+    triage_doc["telemetry_bg_crash_count"] = telemetry_bg_crash_count
+    if blocking_crashes:
+        procs = sorted({f"{c['process']}[{c['pid']}]" for c in blocking_crashes})
         blockers.append(
-            f"crash-triage 捕获 {triage_doc['crash_count']} 条崩溃：{', '.join(procs[:6])}"
+            f"crash-triage 捕获 {len(blocking_crashes)} 条崩溃：{', '.join(procs[:6])}"
         )
 
     wifi_warnings = [w for w in (doctor_doc.get("warnings") or []) if "Wi-Fi DHCP" in w]
@@ -883,7 +970,7 @@ def _poll_until(
             res = fn()
             if res is not None:
                 return res
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             last_exc = exc
         if time.monotonic() >= deadline:
             if last_exc is not None:
@@ -1042,7 +1129,7 @@ def run_live_smoke(
     except Exception:
         pass
 
-    user_present = int(st0.get("user_present", 0) or 0)
+    user_present = _safe_int(st0.get("user_present"), 0, allow_bool=True)
     non_silent_tokens: list[str] = []
     if not allow_attended and hasattr(client, "sysctl_get"):
         bootargs_val = ""
@@ -1055,11 +1142,16 @@ def run_live_smoke(
             except Exception:
                 continue
         if bootargs_val:
-            ba_toks = bootargs_val.split()
-            for tok in ba_toks:
-                if tok in ("zizhan_audio_attended=1", "zizhan_pulse_dry=0", "zizhan_haptics_dry=0"):
-                    if tok not in non_silent_tokens:
-                        non_silent_tokens.append(tok)
+            for tok in bootargs_val.split():
+                if "=" not in tok:
+                    continue
+                k_tok, v_tok = tok.split("=", 1)
+                is_bad = (
+                    (k_tok in ("zizhan_audio_attended", "zizhan_user_present", "zizhan_tone_x") and v_tok != "0")
+                    or (k_tok in ("zizhan_pulse_dry", "zizhan_haptics_dry") and v_tok == "0")
+                )
+                if is_bad and tok not in non_silent_tokens:
+                    non_silent_tokens.append(tok)
     silence_ok = allow_attended or (user_present == 0 and not non_silent_tokens)
     if not silence_ok:
         extra_msg = f" bootargs={','.join(non_silent_tokens)}" if non_silent_tokens else ""
@@ -1071,12 +1163,12 @@ def run_live_smoke(
     else:
         rec_step("silence_invariant", True, f"user_present={user_present}")
 
-    sb_execs_start = int(st0.get("hot_ui_sb_execs", 0) or 0)
-    zc_start = int(st0.get("zc_flipped_tag", 0) or 0)
+    sb_execs_start = _safe_int(st0.get("hot_ui_sb_execs"), 0)
+    zc_start = _safe_int(st0.get("zc_flipped_tag"), 0)
     rec_step(
         "boot_ready",
         True,
-        f"uptime={int(st0.get('uptime_ms', 0)) // 1000}s inner_pwr={st0.get('inner_display_pwr')} zc={zc_start} sb_execs={sb_execs_start}",
+        f"uptime={_safe_int(st0.get('uptime_ms'), 0) // 1000}s inner_pwr={st0.get('inner_display_pwr')} zc={zc_start} sb_execs={sb_execs_start}",
         uptime_ms=st0.get("uptime_ms"),
         zc_flipped_tag=zc_start,
         hot_ui_sb_execs=sb_execs_start,
@@ -1144,7 +1236,7 @@ def run_live_smoke(
             break
 
         # In auto-wake mode the SoC may wake with display still dark; send short power key to light panel
-        if int(st_woke.get("inner_display_pwr", 0)) == 0:
+        if _safe_int(st_woke.get("inner_display_pwr"), 0) == 0:
             try:
                 client.send_input(op="key", name="power", ms=80)
                 time.sleep(min(settle_s, 1.0))
@@ -1153,7 +1245,7 @@ def run_live_smoke(
                 rec_step(step_prefix, False, f"唤醒后亮屏失败：{exc}")
                 break
 
-        woke_pwr = int(st_woke.get("inner_display_pwr", 0))
+        woke_pwr = _safe_int(st_woke.get("inner_display_pwr"), 0)
         rec_step(
             step_prefix,
             disp_off_seen and woke_pwr == 1,
@@ -1254,7 +1346,7 @@ def run_live_smoke(
         st_pre_interact = client.get_status(timeout=5.0)
     except Exception:
         pass
-    zc_pre_interact = int(st_pre_interact.get("zc_flipped_tag", zc_start) or 0)
+    zc_pre_interact = _safe_int(st_pre_interact.get("zc_flipped_tag"), zc_start)
 
     interact_ok = True
     interact_err = ""
@@ -1289,7 +1381,10 @@ def run_live_smoke(
                 interact_err = f"{op_name} (第 {cidx}/{cc_loops} 轮) 失败：{exc}"
                 break
 
-    if interact_ok and open_url:
+    if interact_ok and open_url and not silence_ok:
+        interact_ok = False
+        interact_err = f"非静音状态下拒绝执行 open_url({open_url})"
+    elif interact_ok and open_url:
         try:
             # Dismiss any transient SpringBoard modal alert (e.g. Maps Location Services "取消")
             # so foreground apps receive full active focus and clean screenshots.
@@ -1584,7 +1679,9 @@ def run_live_smoke(
         dsc_dir=dsc_dir,
     )
     app_results: list[dict[str, Any]] = []
-    if app_targets:
+    if app_targets and not silence_ok:
+        rec_step("app_smoke_matrix", False, "非静音状态下拒绝执行 App 冒烟矩阵（防止拉起可能发声的应用）")
+    elif app_targets:
         try:
             client.keepalive(600)
             client.open_url("unlock")
@@ -1671,7 +1768,9 @@ def run_live_smoke(
             rec_step("app_smoke_matrix", False, f"App 冒烟矩阵执行异常：{exc}")
 
     # 3g. Optional MobileSafari cold-launch reliability stress (--safari-cold-stress N)
-    if safari_cold_stress > 0:
+    if safari_cold_stress > 0 and not silence_ok:
+        rec_step("safari_cold_stress", False, "非静音状态下拒绝执行 Safari 冷启压测")
+    elif safari_cold_stress > 0:
         try:
             client.keepalive(480)
             saf_ok_cnt = 0
@@ -1755,7 +1854,7 @@ def run_live_smoke(
 
     gate_res: dict[str, Any] | None = None
     if klog_bytes:
-        klog_txt = klog_bytes.decode("utf-8", errors="replace")
+        klog_txt = _extract_current_boot_console(klog_bytes)
         if safari_video_soak_s > 0:
             saf_scope_txt = klog_txt
             if app_results:
@@ -1806,7 +1905,11 @@ def run_live_smoke(
         )
         blockers.extend(gate_res["blockers"])
         if app_results:
-            triage_crashes = (gate_res.get("triage") or {}).get("crashes") or []
+            triage_crashes = [
+                c
+                for c in ((gate_res.get("triage") or {}).get("crashes") or [])
+                if not _is_non_blocking_telemetry_crash(c)
+            ]
             for entry in app_results:
                 bid = entry["bundle_id"]
                 m_open = re.findall(rf"open-bundle\s+{re.escape(bid)}\s+returned=(\d+)", klog_txt)
@@ -1815,11 +1918,13 @@ def run_live_smoke(
                     if not entry["klog_returned_1"]:
                         entry["status"] = "FAIL"
                         entry["note"] = (entry["note"] + " open-bundle returned=0").strip()
-                proc_lowers = {p.lower() for p in entry.get("procs") or ()}
+                proc_lowers = {p.lower() for p in entry.get("procs") or () if p}
                 matched_crashes = []
                 for cr in triage_crashes:
-                    cp = str(cr.get("process") or "").lower()
-                    if any(pl == cp or pl in cp or cp in pl for pl in proc_lowers if pl):
+                    cp = str(cr.get("process") or "").lower().strip()
+                    if not cp:
+                        continue
+                    if any(pl == cp or pl in cp or cp in pl for pl in proc_lowers):
                         matched_crashes.append(f"{cr.get('process')}[{cr.get('pid')}]:{cr.get('category')}")
                 if matched_crashes:
                     entry["crashes"] = matched_crashes
@@ -1927,6 +2032,8 @@ def _assemble_report(
         "triage_summary": (
             {
                 "crash_count": triage_doc.get("crash_count"),
+                "blocking_crash_count": triage_doc.get("blocking_crash_count", triage_doc.get("crash_count")),
+                "telemetry_bg_crash_count": triage_doc.get("telemetry_bg_crash_count", 0),
                 "symbolication_tier": triage_doc.get("symbolication_tier"),
                 "categories_summary": triage_doc.get("categories_summary"),
                 "crashes": [
@@ -2103,6 +2210,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535")
+    for fname, fval in (
+        ("--boot-timeout", args.boot_timeout),
+        ("--sleep-seconds", args.sleep_seconds),
+        ("--wake-timeout", args.wake_timeout),
+        ("--poll-interval", args.poll_interval),
+        ("--settle-seconds", args.settle_seconds),
+        ("--race-wait-s", args.race_wait_s),
+        ("--safari-video-soak-s", args.safari_video_soak_s),
+    ):
+        if not math.isfinite(fval) or fval < 0.0:
+            parser.error(f"{fname} must be a finite non-negative number")
+    for iname, ival in (
+        ("--sleep-cycles", args.sleep_cycles),
+        ("--race-wake-cycles", args.race_wake_cycles),
+        ("--cc-stress-cycles", args.cc_stress_cycles),
+        ("--safari-cold-stress", args.safari_cold_stress),
+    ):
+        if ival < 0:
+            parser.error(f"{iname} must be a non-negative integer")
+    for rname, rpat in (
+        ("--allow-jetsam-proc", args.allow_jetsam_proc),
+        ("--allow-daemon-crash", args.allow_daemon_crash),
+    ):
+        if rpat:
+            try:
+                re.compile(rpat)
+            except re.error as exc:
+                parser.error(f"Invalid regex for {rname}: {exc}")
+
     dsc_dir = Path(args.dsc_dir) if args.dsc_dir else None
     dsc_file = Path(args.dsc_file) if args.dsc_file else None
     kernel_path = Path(args.kernel) if args.kernel else None
@@ -2145,7 +2283,7 @@ def main(argv: list[str] | None = None) -> int:
                 extra_blockers.append(f"vrr_klog_evidence: {detail}")
         doc = _assemble_report(label, "klog-only", extra_steps, extra_blockers, gate_res, None)
     else:
-        host = args.host.strip() if args.host else ZCTL.discover_host(DEFAULT_SRC)
+        host = args.host.strip() if args.host else ZCTL.discover_host(DEFAULT_SRC, port=args.port)
         token = ZCTL.load_token(args, DEFAULT_SRC)
         client = SmokeHttpClient(host=host, port=args.port, token=token)
         label = args.label or "pre-attended-smoke"
@@ -2203,7 +2341,10 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     extra_secrets = (token,) if token else ()
-    clean_json = DOCTOR.scrub_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", extra_secrets=extra_secrets)
+    clean_json = (
+        json.dumps(DOCTOR.scrub_json_obj(doc, extra_secrets=extra_secrets), indent=2, ensure_ascii=False, allow_nan=False)
+        + "\n"
+    )
     clean_md = DOCTOR.scrub_text(render_gate_markdown(doc), extra_secrets=extra_secrets)
 
     if args.json_out:

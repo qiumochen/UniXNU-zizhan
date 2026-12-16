@@ -584,6 +584,107 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertEqual(by_proc["ProfileCheck"]["triage_family"], "DefaultOnRegression")
             self.assertIn("defaulton_profile_audit", by_proc["ProfileCheck"]["remediation_hint"])
 
+    def test_phase84_verdict_accuracy_malformed_ips_and_v61_metal_triage(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("zizhan_triage_p84", TRIAGE)
+        assert spec is not None and spec.loader is not None
+        tmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tmod)
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-p84-") as td:
+            td_p = Path(td)
+            # 1. Multi-line 0058 PMRD_HANG_* before panic + Maps VectorKit Metal + UIKitApplication Jetsam + audioanalyticsd
+            log_p = td_p / "p84.klog"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "PMRD_HANG_RD: phase=0x4 traceData=0x1 powerState=0 diskSync=1 diskSyncMs=1200 willNotifyStage=3",
+                        "PMRD_HANG_SUSPEND: active=1 count=1 pid=321 name=MobileSafari elapsed_ms=34000",
+                        "panic(cpu 0 caller 0xfffffff00729c008): Sleep/Wake hang detected @IOPMrootDomain.cpp:12948",
+                        "com.apple.xpc.launchd|2026-12-15 23:45:12.123456 (user/501/UIKitApplication:com.apple.Maps[fc16][rb-legacy] [374]) <Notice>: exited due to SIGABRT | VectorKit received null buffer from Metal",
+                        "com.apple.xpc.launchd|2026-12-15 23:45:13 (system/com.apple.audioanalyticsd [306]) <Notice>: exited due to SIGSEGV | ran for 1846ms",
+                        "com.apple.xpc.launchd|2026-12-15 23:45:14 (user/501/UIKitApplication:com.apple.Maps[fc16][rb-legacy] [375]) <Notice>: exited with exit reason - JETSAM_REASON_MEMORY_PERPROCESSLIMIT",
+                        "Pong UI crash: Photos[500] exception=1 code=0x1/0x10 pc=0x180002184 lr=0x180002188 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=LEVEL2 texture cache miss",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "p84.json"
+            # Directory scan must pick up .klog files too
+            res = self._run_triage([str(td_p), "--json", str(out_j), "--fail-on-crash", "--quiet"])
+            self.assertEqual(res.returncode, 1, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["telemetry_bg_crash_count"], 1, doc)
+            self.assertEqual(doc["blocking_crash_count"], doc["crash_count"] - 1, doc)
+            by_key = {(c["process"], c["pid"], c["source_kind"]): c for c in doc["crashes"]}
+            panic_c = by_key[("kernel_task", 0, "kernel_panic")]
+            self.assertEqual(panic_c["triage_family"], "SleepWake")
+            self.assertIn("willNotifyStage=3", panic_c["remediation_hint"])
+            self.assertIn("MobileSafari", panic_c["remediation_hint"])
+            maps_metal = by_key[("Maps", 374, "launchd_daemon_crash")]
+            self.assertEqual(maps_metal["category"], "METAL_GPU")
+            self.assertEqual(maps_metal["triage_family"], "Metal")
+            self.assertIn("slots 3-4", maps_metal["remediation_hint"])
+            self.assertIn(("Maps", 375, "klog_jetsam"), by_key)
+            aa_c = by_key[("audioanalyticsd", 306, "launchd_daemon_crash")]
+            self.assertEqual(aa_c["category"], "TELEMETRY_BG_CRASH")
+            self.assertEqual(aa_c["triage_family"], "TelemetryBG")
+            # Photos +0x2184 / LEVEL2 must NOT be misclassified as SError
+            photos_c = by_key[("Photos", 500, "pong_ui_exception")]
+            self.assertNotEqual(photos_c["triage_family"], "SError", photos_c)
+
+            # 2. Telemetry-only crash with --fail-on-crash returns 0
+            tel_only = td_p / "tel_only.txt"
+            tel_only.write_text(
+                "com.apple.xpc.launchd|2026-12-15 23:45:13 (system/com.apple.audioanalyticsd [306]) <Notice>: exited due to SIGSEGV | ran for 1846ms\n",
+                encoding="utf-8",
+            )
+            r_tel = self._run_triage([str(tel_only), "--fail-on-crash", "--quiet"])
+            self.assertEqual(r_tel.returncode, 0, r_tel.stderr)
+
+            # 3. Malformed .ips JSON (nulls, NaN, bool, non-standard bug_type=210) must not crash
+            for name, content in (
+                ("bad298.ips", '{"bug_type":"298"}\n{"memoryStatus":null,"processes":[null,42]}\n'),
+                ("bad309.ips", '\ufeff{"bug_type":"309"}\n{"pid":NaN,"faultingThread":NaN,"exception":"SIGSEGV","termination":null,"sharedCache":{"slide":false},"usedImages":[{"uuid":123,"path":999}],"threads":[null,{"frames":[{"imageIndex":true,"imageOffset":"bad"}]}]}\n'),
+                ("bad210.ips", '{"bug_type":"210"}\n{"panicString":"Debugger called: <custom>"}\n'),
+            ):
+                p_ips = td_p / name
+                p_ips.write_text(content, encoding="utf-8")
+                recs = tmod.parse_ips_file(content, source_name=name)
+                self.assertEqual(len(recs), 1, (name, recs))
+
+            # 4. symbolize_frame null PC -> invalid/unmapped; below slid DSC base -> not DSC
+            sym = tmod.AdaptiveSymbolizer()
+            fr_null = sym.symbolize_frame(0x0, cache_slide=0x100000, proc_name="ReaderApp")
+            self.assertEqual(fr_null["space"], "invalid", fr_null)
+            fr_below_dsc = sym.symbolize_frame(0x182000000, cache_slide=0x1B928000, proc_name="ReaderApp")
+            self.assertNotEqual(fr_below_dsc["space"], "dsc", fr_below_dsc)
+
+            # 5. XNU ARM64 __TEXT_EXEC segment pure-Python LC_SYMTAB lookup
+            # Build minimal Mach-O with __TEXT at 0xfffffff007004000 and __TEXT_EXEC at 0xfffffff00729c000
+            sym_name = b"\x00_zizhan_test_kernel_fn\x00"
+            n_cmds = 3
+            seg_text = struct.pack("<II16sQQQQIIII", 0x19, 72, b"__TEXT\x00" + b"\x00" * 9, 0xFFFFFFF007004000, 0x4000, 0, 0, 5, 5, 0, 0)
+            seg_exec = struct.pack("<II16sQQQQIIII", 0x19, 72, b"__TEXT_EXEC\x00" + b"\x00" * 4, 0xFFFFFFF00729C000, 0x4000, 0, 0, 5, 5, 0, 0)
+            hdr_and_cmds_sz = 32 + 72 + 72 + 24
+            symoff = hdr_and_cmds_sz
+            stroff = symoff + 16
+            symtab_cmd = struct.pack("<IIIIII", 0x02, 24, symoff, 1, stroff, len(sym_name))
+            hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, n_cmds, 72 + 72 + 24, 0, 0)
+            nlist = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0xFFFFFFF00729C000)
+            kern_bin = td_p / "fake-mach-kernel"
+            kern_bin.write_bytes(hdr + seg_text + seg_exec + symtab_cmd + nlist + sym_name)
+            ki = tmod.MachOImageInfo(kern_bin)
+            self.assertTrue(ki.valid)
+            self.assertEqual(ki.lookup_symtab(0xFFFFFFF00729C008), "zizhan_test_kernel_fn + 0x8")
+
+            # 6. Invalid --proc regex exits 2
+            r_re = self._run_triage([str(tel_only), "--proc", "[bad", "--quiet"])
+            self.assertEqual(r_re.returncode, 2)
+            self.assertIn("Invalid regex", r_re.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

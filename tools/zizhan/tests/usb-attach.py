@@ -426,6 +426,106 @@ def run_tiered_lan_recovery():
         assert res_r.returncode == 2, res_r.stdout + res_r.stderr
         assert wait_log.read_text() == "--timeout 90 --max-uptime 60", wait_log.read_text()
 
+        # Phase 84: boot.sh prints `reasons` list (not None) & skips LAN reboot retry on non-retryable errors
+        (bdir / "lan-rescue.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'preflight-host':\n"
+            "    print(json.dumps({'usb_cooldown': {'safe_for_fastboot_without_replug': False, 'recommended_action': 'physical_replug_required', 'reasons': ['consecutive_no_fastboot_needs_physical_replug(count=2)'], 'recommended_wait_s': 0.0, 'last_usb_attach_status': 'FAIL'}}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        lan_reboot_flag = broot / "lan-rebooted.txt"
+        (bdir / "usb-attach.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print('USB attach WRONG_PRODUCT; evidence=/tmp/x.json')\n"
+            "sys.exit(2)\n"
+        )
+        wait_log.unlink(missing_ok=True)
+        res_wp = subprocess.run(
+            ["bash", str(bdir / "boot.sh"), str(img)],
+            env=dict(os.environ, ZIZHAN_SRC=str(broot)),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res_wp.returncode == 2, res_wp.stdout + res_wp.stderr
+        assert "consecutive_no_fastboot_needs_physical_replug" in res_wp.stderr, res_wp.stderr
+        assert "USB cooldown warning: None" not in res_wp.stderr, res_wp.stderr
+        assert "non-retryable attach error" in res_wp.stdout, res_wp.stdout
+        assert not wait_log.exists(), "must not retry LAN reboot on WRONG_PRODUCT"
+
+    # Phase 84: usb-attach.py records post_front_usbc_* snapshot, rejects non-finite _env_float,
+    # respects ZIZHAN_DISABLE_LAN_RESCUE=1 in collect_cooldown_advisory, and cycle.sh rejects bad ZIZHAN_USB_OFF_AT
+    import importlib.util
+    import json
+    spec = importlib.util.spec_from_file_location("usb_attach_p84", str(SCRIPT))
+    ua_mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(ua_mod)
+    old_inf = os.environ.get("ZIZHAN_TEST_FLOAT_P84")
+    try:
+        os.environ["ZIZHAN_TEST_FLOAT_P84"] = "inf"
+        assert ua_mod._env_float("ZIZHAN_TEST_FLOAT_P84", 2.0) == 2.0
+        os.environ["ZIZHAN_TEST_FLOAT_P84"] = "nan"
+        assert ua_mod._env_float("ZIZHAN_TEST_FLOAT_P84", 2.0) == 2.0
+    finally:
+        if old_inf is None:
+            os.environ.pop("ZIZHAN_TEST_FLOAT_P84", None)
+        else:
+            os.environ["ZIZHAN_TEST_FLOAT_P84"] = old_inf
+
+    with tempfile.TemporaryDirectory(prefix="zizhan-usb-p84-") as p84d:
+        p84 = Path(p84d)
+        ioport_plist = p84 / "ioport.plist"
+        ioport_plist.write_bytes(
+            plistlib.dumps(
+                [
+                    {"PortDescription": "Port-USB-C@5", "ConnectionActive": False, "ConnectionCount": 346},
+                    {"PortDescription": "Port-USB-C@6", "ConnectionActive": False, "ConnectionCount": 1210},
+                ]
+            )
+        )
+        ioport_mock = p84 / "ioreg-ioport"
+        ioport_mock.write_text('#!/bin/sh\ncat "$IOPORT_PLIST"\n')
+        ioport_mock.chmod(0o700)
+        usb_plist = p84 / "usb.plist"
+        usb_plist.write_bytes(plistlib.dumps([{"idVendor": 0x18d1, "idProduct": 0xd00d, "IORegistryEntryID": 9}]))
+        ioreg_usb = p84 / "ioreg-usb"
+        ioreg_usb.write_text('#!/bin/sh\ncat "$USB_PLIST"\n')
+        ioreg_usb.chmod(0o700)
+        fb_mock = p84 / "fastboot"
+        fb_mock.write_text("#!/bin/sh\nif [ \"$1\" = devices ]; then printf 'dev1\\tfastboot\\n'; else printf 'product: zizhan\\n'; fi\n")
+        fb_mock.chmod(0o700)
+        r_p84 = subprocess.run(
+            ["python3", str(SCRIPT), "--timeout", "10", "--settle", "1"],
+            env=dict(
+                os.environ,
+                IOREG_BIN=str(ioreg_usb),
+                IOPORT_IOREG_BIN=str(ioport_mock),
+                IOPORT_PLIST=str(ioport_plist),
+                USB_PLIST=str(usb_plist),
+                FASTBOOT_BIN=str(fb_mock),
+                ZIZHAN_DISABLE_LAN_RESCUE="1",
+                ZIZHAN_SRC=str(p84),
+            ),
+            capture_output=True, text=True, timeout=20,
+        )
+        assert r_p84.returncode == 0, r_p84.stdout + r_p84.stderr
+        ev_p84 = json.loads(next((p84 / "logs").glob("usb-attach-*.json")).read_text())
+        assert ev_p84.get("post_front_usbc_connected") is False, ev_p84
+        assert ev_p84.get("post_front_usbc_active_ports") == [], ev_p84
+        assert ev_p84.get("post_front_usbc_connection_counts") == {"Port-USB-C@5": 346, "Port-USB-C@6": 1210}, ev_p84
+        assert "cooldown_advisory" not in ev_p84, "ZIZHAN_DISABLE_LAN_RESCUE=1 must skip LAN cooldown_advisory"
+
+        # cycle.sh rejects non-numeric ZIZHAN_USB_OFF_AT before touching any device
+        cycle_sh = SCRIPT.with_name("cycle.sh")
+        r_cyc = subprocess.run(
+            ["bash", str(cycle_sh), str(usb_plist), "test_run", "30"],
+            env=dict(os.environ, ZIZHAN_SRC=str(p84), ZIZHAN_USB_OFF_AT="abc"),
+            capture_output=True, text=True, timeout=15,
+        )
+        assert r_cyc.returncode == 2 and "ZIZHAN_USB_OFF_AT" in r_cyc.stderr, r_cyc.stdout + r_cyc.stderr
+
 
 def main():
     run_case(0x4ee7, "phone\tdevice", 2)

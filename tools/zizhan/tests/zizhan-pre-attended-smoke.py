@@ -742,6 +742,83 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
         explicit, _ = mod.resolve_app_smoke_targets(explicit_list=" com.apple.Preferences , com.apple.mobilesafari ")
         self.assertEqual([a["bundle_id"] for a in explicit], ["com.apple.Preferences", "com.apple.mobilesafari"])
 
+    def test_phase84_telemetry_non_blocking_gate_evaluators_and_cli_validation(self) -> None:
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_p84", SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-smoke-p84-") as td:
+            tdp = Path(td)
+            # 1. P0 fix: healthy klog containing non-blocking analyticsd / audioanalyticsd exit MUST return GO (rc=0)
+            kp = tdp / "analyticsd_healthy.txt"
+            jp = tdp / "analyticsd_healthy.json"
+            kp.write_bytes(
+                BUILD_KLOG(
+                    extra_lines=[
+                        "com.apple.xpc.launchd|2026-12-15 12:00:00.000000 (system/com.apple.analyticsd [123]) <Notice>: exited due to SIGSEGV | sent by analyticsd[123]",
+                        "com.apple.xpc.launchd|2026-12-15 12:00:01 (system/com.apple.audioanalyticsd [124]) <Notice>: exited due to SIGSEGV | ran for 1200ms",
+                    ]
+                )
+            )
+            res_go = self._run_smoke(["--klog-only", str(kp), "--json", str(jp), "--quiet"])
+            self.assertEqual(res_go.returncode, 0, f"stdout={res_go.stdout}\nstderr={res_go.stderr}")
+            doc_go = json.loads(jp.read_text(encoding="utf-8"))
+            self.assertEqual(doc_go["verdict"], "GO", doc_go)
+            self.assertEqual(doc_go["triage_summary"]["blocking_crash_count"], 0, doc_go["triage_summary"])
+            self.assertEqual(doc_go["triage_summary"]["telemetry_bg_crash_count"], 2, doc_go["triage_summary"])
+
+            # 2. --allow-daemon-crash matching bundle_id (com.apple.locationd) works consistently across doctor & triage
+            kp_loc = tdp / "loc_exempt.txt"
+            kp_loc.write_bytes(
+                BUILD_KLOG(
+                    extra_lines=[
+                        "com.apple.xpc.launchd|2026-12-15 12:00:02.000000 (user/501/com.apple.locationd [43]) <Notice>: exited due to SIGABRT | ran for 1000ms",
+                    ]
+                )
+            )
+            res_ex = self._run_smoke(
+                ["--klog-only", str(kp_loc), "--allow-daemon-crash", r"com\.apple\.locationd", "--quiet"]
+            )
+            self.assertEqual(res_ex.returncode, 0, f"stdout={res_ex.stdout}\nstderr={res_ex.stderr}")
+
+            # 3. evaluate_daily02_klog takes max errors across lines; evaluate_vrr_klog ignores 120<->60 Hz banner & errors=0
+            d2_mixed = mod.evaluate_daily02_klog(
+                "ZIZHAN_BATT_HEALTH_DATA: errors=0\n"
+                "ZIZHAN_BATT_HEALTH_DATA: errors=5\n"
+                "PongBattery: 90% full 3400 design 4500 mAh\n"
+                "ZIZHAN_THERMAL: sample invalid=0\n"
+            )
+            self.assertFalse(d2_mixed["ok"], d2_mixed)
+            self.assertEqual(d2_mixed["board_errors"], 5)
+
+            vrr_banner_only = mod.evaluate_vrr_klog(
+                "PONG VRR: enabled (pong_vrr=1, idle=600ms, 120<->60 Hz)\n"
+                "PONG VRR: summary to60=0 to120=0 errors=0\n"
+                "PONG ZC: frames 10 timeouts=0\n"
+            )
+            self.assertTrue(vrr_banner_only["ok"], vrr_banner_only)
+            self.assertEqual(vrr_banner_only["switches"], 0, vrr_banner_only)
+            self.assertEqual(vrr_banner_only["vrr_errors"], 0, vrr_banner_only)
+
+            # 4. SmokeHttpClient IPv6 host & non-dict JSON rejection
+            c_v6 = mod.SmokeHttpClient("::1", 8089, "")
+            self.assertEqual(c_v6.host, "::1")
+            self.assertEqual(c_v6.port, 8089)
+            self.assertEqual(c_v6.base, "http://[::1]:8089")
+            with self.assertRaises(ValueError):
+                c_v6._parse_json_dict(b'["not","a","dict"]', "/api/status")
+
+            # 5. CLI parameter validation rejects invalid port, negative/inf timers, and invalid regex with rc=2
+            for bad_argv in (
+                ["--klog-only", str(kp), "--port", "0", "--quiet"],
+                ["--klog-only", str(kp), "--poll-interval", "-1", "--quiet"],
+                ["--klog-only", str(kp), "--sleep-seconds", "inf", "--quiet"],
+                ["--klog-only", str(kp), "--allow-daemon-crash", "[unclosed", "--quiet"],
+            ):
+                r_bad = self._run_smoke(bad_argv)
+                self.assertEqual(r_bad.returncode, 2, (bad_argv, r_bad.stderr))
+
 
 if __name__ == "__main__":
     unittest.main()

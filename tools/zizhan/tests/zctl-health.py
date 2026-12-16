@@ -1311,6 +1311,106 @@ class TestZctlHealth(unittest.TestCase):
         self.assertEqual(rep_bad["blocking_crash_count"], 1)
         self.assertEqual(rep_bad["daemon_crash_breakdown"]["ui_core_hits"], 1)
 
+    def test_phase82_zctl_and_app_preflight_hardening(self) -> None:
+        zctl = _load_zctl()
+        # 1. format_status_human tolerates explicit None fields without TypeError
+        human = zctl.format_status_human(
+            {
+                "uptime_ms": None,
+                "lid_closed": None,
+                "hall_override": None,
+                "outer_active_view": None,
+                "hot_ui_state": None,
+            }
+        )
+        self.assertIn("Uptime:        0s", human)
+        self.assertIn("lid=unknown", human)
+
+        # 2. verify_wave_dir recognizes both .png and .jpg screenshots
+        with tempfile.TemporaryDirectory() as td:
+            wdir = Path(td) / "wave-p82"
+            sdir = wdir / "shots"
+            sdir.mkdir(parents=True)
+            (wdir / "klog.txt").write_text("[    1.000] PongWifi: runtime ip=198.51.100.2\n", encoding="utf-8")
+            (sdir / "01.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 2048)
+            (sdir / "02.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 2048)
+            rep = zctl.verify_wave_dir(wdir)
+            self.assertEqual(rep["shot_count"], 2)
+            self.assertEqual(rep["valid_shot_count"], 2)
+
+            # 3. _atomic_write_text & _save_host_caches produce exact content with no leftover tmp
+            zctl._save_host_caches(Path(td), "198.51.100.42")
+            self.assertEqual((Path(td) / "work/.zizhan-dbg-host").read_text(encoding="utf-8"), "198.51.100.42\n")
+            self.assertEqual((Path(td) / "work/.zizhan-debugd-host").read_text(encoding="utf-8"), "198.51.100.42\n")
+            leftovers = [p.name for p in (Path(td) / "work").iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+        # 4. cmd_install rejects non-object JSON /status cleanly (rc=2, no AttributeError)
+        class _ListStatusHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                raw = b"[]"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ListStatusHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                ipa = Path(td) / "a.ipa"
+                ipa.write_bytes(b"PK\x03\x04")
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ZCTL_PATH),
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--no-keepalive",
+                        "install",
+                        "--no-launch",
+                        "--installer-port",
+                        str(port),
+                        str(ipa),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("non-object JSON", proc.stderr)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 5. app-preflight.py helpers: conflict list covers modern runners without self-blocking os-trial-edit,
+        # temperature/manifest parsing raises RuntimeError cleanly, atomic output works.
+        ap_spec = importlib.util.spec_from_file_location("app_preflight_p82", REPO / "tools/zizhan/mac/app-preflight.py")
+        assert ap_spec and ap_spec.loader
+        if str(REPO / "tools/zizhan/mac") not in sys.path:
+            sys.path.insert(0, str(REPO / "tools/zizhan/mac"))
+        ap_mod = importlib.util.module_from_spec(ap_spec)
+        ap_spec.loader.exec_module(ap_mod)
+        self.assertIn("post-replug-orchestrator.py", ap_mod.ACTIVE_CONFLICT_MARKERS)
+        self.assertIn("run-wave-", ap_mod.ACTIVE_CONFLICT_MARKERS)
+        self.assertNotIn("os-trial-edit.py", ap_mod.ACTIVE_CONFLICT_MARKERS)
+        self.assertEqual(ap_mod._parse_battery_temperature("  level: 100\n  temperature: 265\n"), 265)
+        with self.assertRaises(RuntimeError):
+            ap_mod._parse_battery_temperature("  level: 100\n")
+        with self.assertRaises(RuntimeError):
+            ap_mod._parse_backup_records("bad_row_only_two_cols\tdev\n")
+        recs = ap_mod._parse_backup_records("boot_a\t/dev/block/sde\t134217728\t" + ("a" * 64) + "\n")
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0][2], 134217728)
+
 
 if __name__ == "__main__":
     unittest.main()

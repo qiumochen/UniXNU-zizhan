@@ -281,6 +281,32 @@ static int zdbg_ascii_strncasecmp(const char *a, const char *b, size_t n) {
     return 0;
 }
 
+static unsigned zdbg_header_count(const char *hdrs, const char *name) {
+    if (!hdrs || !name) {
+        return 0u;
+    }
+    const size_t nlen = strlen(name);
+    const char *line = strstr(hdrs, "\r\n");
+    if (!line) {
+        return 0u;
+    }
+    unsigned count = 0u;
+    line += 2;
+    while (*line != '\0' && !(line[0] == '\r' && line[1] == '\n')) {
+        const char *eol = strstr(line, "\r\n");
+        if (!eol) {
+            break;
+        }
+        const char *colon = (const char *)memchr(line, ':', (size_t)(eol - line));
+        if (colon && (size_t)(colon - line) == nlen &&
+            zdbg_ascii_strncasecmp(line, name, nlen) == 0) {
+            ++count;
+        }
+        line = eol + 2;
+    }
+    return count;
+}
+
 static bool zdbg_header_value(const char *hdrs, const char *name, char *out, size_t out_cap) {
     if (!hdrs || !name || !out || out_cap == 0u) {
         return false;
@@ -431,6 +457,11 @@ static int zdbg_backend_fb(const ZizhanDbgFbReq *req, ZizhanDbgFbHdr *hdr,
         return err;
     }
     memcpy(hdr, raw, sizeof(*hdr));
+    if (hdr->width == 0u || hdr->height == 0u || hdr->width > 4096u || hdr->height > 4096u ||
+        (uint64_t)hdr->stride < (uint64_t)hdr->width * 4ull) {
+        free(raw);
+        return EIO;
+    }
     const size_t need_px = (size_t)hdr->stride * (size_t)hdr->height;
     if (got < sizeof(*hdr) + need_px || need_px == 0u) {
         free(raw);
@@ -536,11 +567,18 @@ static int zdbg_backend_sysctl_get(const char *name, char *val_out, size_t val_c
     }
     if (printable) {
         snprintf(val_out, val_cap, "%s", (const char *)raw);
-    } else {
-        size_t pos = 0;
-        pos += (size_t)snprintf(val_out, val_cap, "hex:");
+    } else if (val_cap > 0u) {
+        size_t pos = 0u;
+        int n = snprintf(val_out, val_cap, "hex:");
+        if (n > 0) {
+            pos = (size_t)n < val_cap ? (size_t)n : (val_cap - 1u);
+        }
         for (size_t i = 0; i < sz && i < 64u && pos + 3u < val_cap; ++i) {
-            pos += (size_t)snprintf(val_out + pos, val_cap - pos, "%02x", raw[i]);
+            n = snprintf(val_out + pos, val_cap - pos, "%02x", raw[i]);
+            if (n <= 0 || (size_t)n >= val_cap - pos) {
+                break;
+            }
+            pos += (size_t)n;
         }
     }
     return 0;
@@ -632,6 +670,10 @@ static uint8_t *zdbg_encode_image(const uint8_t *bgra, uint32_t w, uint32_t h, u
                                   size_t *out_len, const char **mime_out) {
     *out_len = 0u;
     *mime_out = "image/png";
+    if (!bgra || w == 0u || h == 0u || w > 4096u || h > 4096u ||
+        (uint64_t)stride < (uint64_t)w * 4ull) {
+        return NULL;
+    }
 #ifndef ZIZHAN_DEBUGD_HOST_TEST
     dispatch_once_f(&g_zdbg_img_once, NULL, zdbg_init_imageio);
     if (g_zdbg_img_create && g_zdbg_img_add && g_zdbg_img_fin) {
@@ -1102,6 +1144,7 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             return;
         }
         ZizhanDbgKlogHdr khdr;
+        memset(&khdr, 0, sizeof(khdr));
         int rc = zdbg_backend_klog(&kreq, &khdr, buf, (size_t)maxb);
         if (rc != 0) {
             free(buf);
@@ -1109,6 +1152,9 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
             snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"klog_failed\",\"errno\":%d}\n", rc);
             zdbg_send_json(fd, 500, "Internal Server Error", j);
             return;
+        }
+        if (khdr.byte_len > (uint32_t)maxb) {
+            khdr.byte_len = (uint32_t)maxb;
         }
         const uint64_t next_seq = khdr.start_seq + (uint64_t)khdr.byte_len;
         char extra[256];
@@ -1143,13 +1189,22 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
         fbreq.scale = (uint32_t)scale;
 
         ZizhanDbgFbHdr fbhdr;
+        memset(&fbhdr, 0, sizeof(fbhdr));
         uint8_t *px = NULL;
         size_t px_len = 0u;
         int rc = zdbg_backend_fb(&fbreq, &fbhdr, &px, &px_len);
         if (rc != 0 || !px) {
+            free(px);
             char j[128];
             snprintf(j, sizeof(j), "{\"ok\":false,\"error\":\"fb_unavailable\",\"errno\":%d}\n", rc);
             zdbg_send_json(fd, 503, "Service Unavailable", j);
+            return;
+        }
+        if (fbhdr.width == 0u || fbhdr.height == 0u || fbhdr.width > 4096u || fbhdr.height > 4096u ||
+            (uint64_t)fbhdr.stride < (uint64_t)fbhdr.width * 4ull ||
+            px_len < (size_t)fbhdr.stride * (size_t)fbhdr.height) {
+            free(px);
+            zdbg_send_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"invalid_fb_geometry\"}\n");
             return;
         }
         const bool want_jpeg = (strcmp(fmt_s, "png") != 0 && strcmp(fmt_s, "raw") != 0);
@@ -1194,7 +1249,7 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
         if (secs < 30) { secs = 30; }
         if (secs > 3600) { secs = 3600; }
         creq.duration_ms = (uint32_t)secs;
-        creq.y0 = (int32_t)zdbg_query_i64(query, "exact", 0);
+        creq.y0 = (zdbg_query_i64(query, "exact", 0) != 0) ? 1 : 0;
         int rc = zdbg_backend_ctl(&creq, &st);
         if (rc != 0) {
             zdbg_send_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"keepalive_failed\"}\n");
@@ -1450,10 +1505,13 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
         creq.target = ZIZHAN_HOT_UI_REVERT;
         int rc = zdbg_backend_ctl(&creq, &st);
         if (rc == 0 && zdbg_query_i64(query, "restart", 1) != 0) {
+            ZizhanDbgStatusResp st_sig;
             memset(&creq, 0, sizeof(creq));
             creq.op = ZIZHAN_DBG_OP_SIGNAL_SB;
             creq.target = 15u;
-            (void)zdbg_backend_ctl(&creq, &st);
+            if (zdbg_backend_ctl(&creq, &st_sig) == 0) {
+                st = st_sig;
+            }
         }
         pthread_mutex_unlock(&g_zdbg_reload_mtx);
         if (rc != 0) {
@@ -1639,7 +1697,14 @@ static void *zdbg_client_worker(void *arg) {
 
     char cl_str[32] = "";
     size_t content_len = 0u;
-    if (zdbg_header_value(hdr_buf, "Content-Length", cl_str, sizeof(cl_str))) {
+    const unsigned cl_count = zdbg_header_count(hdr_buf, "Content-Length");
+    if (cl_count > 1u) {
+        zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"duplicate_content_length\"}\n");
+        close(fd);
+        (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
+        return NULL;
+    }
+    if (cl_count == 1u && zdbg_header_value(hdr_buf, "Content-Length", cl_str, sizeof(cl_str))) {
         if (cl_str[0] == '-' || cl_str[0] == '+') {
             zdbg_send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_content_length\"}\n");
             close(fd);
@@ -1750,6 +1815,8 @@ static void *zdbg_accept_loop(void *unused) {
         }
         uint32_t cur = __atomic_add_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);
         if (cur > 6u) {
+            struct timeval busy_tv = { .tv_sec = 0, .tv_usec = 500000 };
+            (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &busy_tv, sizeof(busy_tv));
             zdbg_send_json(cfd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"busy\"}\n");
             close(cfd);
             (void)__atomic_sub_fetch(&g_zdbg_active_clients, 1u, __ATOMIC_ACQ_REL);

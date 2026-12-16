@@ -86,6 +86,9 @@ def check_source_invariants() -> None:
     init_c = (ROOT / "userland/init.c").read_text(encoding="utf-8")
     assert init_c.count('"kern.bootargs"') == 1, "init.c must route all boot-arg reads through read_bootargs()"
     assert '"kern.zizhan_bootargs"' in init_c
+    assert "if (fd < 0 && errno == 17)" in init_c and "S_IFREG" in init_c, (
+        "init.c prepare_var() must recover from stale regular .pong-write-check EEXIST"
+    )
 
     wifi_m = (ROOT / "userland/wifi-service18.m").read_text(encoding="utf-8")
     assert '"kern.zizhan_bootargs"' in wifi_m, "wifi-service18.m must prefer kern.zizhan_bootargs"

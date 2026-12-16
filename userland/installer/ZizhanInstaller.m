@@ -405,12 +405,14 @@ static int resign_thin_macho_file_streaming(NSString *binPath, const char *ident
     const uint32_t der_blob_len = has_der ? (8u + (uint32_t)customDerLen) : 0u;
     const uint32_t sb_cnt = has_der ? 3u : 2u;
     const uint32_t sb_hdr_len = 12u + sb_cnt * 8u;
-    const uint32_t sb_len = sb_hdr_len + cd_len + ent_blob_len + der_blob_len;
-    if (!ent_xml_len || aligned_limit > 0xfffffff0ull) {
+    const uint64_t sb_len64 = (uint64_t)sb_hdr_len + (uint64_t)cd_len + (uint64_t)ent_blob_len + (uint64_t)der_blob_len;
+    if (!ent_xml_len || sb_len64 > 0x7fffffffull || aligned_limit > 0xfffffff0ull ||
+        (uint64_t)aligned_limit + sb_len64 > 0xffffffffull) {
         free(hdr);
         close(fd);
         return ZIZHAN_IPA_ERR_ARGS;
     }
+    const uint32_t sb_len = (uint32_t)sb_len64;
 
     if (!cs_cmd_off) {
         cs_cmd_off = 32u + sizeofcmds;
@@ -454,9 +456,17 @@ static int resign_thin_macho_file_streaming(NSString *binPath, const char *ident
     if (aligned_limit > code_limit) {
         uint8_t zeros[16] = {0};
         const size_t pad = aligned_limit - code_limit;
-        if (pwrite(fd, zeros, pad, (off_t)code_limit) != (ssize_t)pad) {
-            close(fd);
-            return ZIZHAN_IPA_ERR_TRUNCATED;
+        size_t pw = 0u;
+        while (pw < pad) {
+            ssize_t w = pwrite(fd, zeros + pw, pad - pw, (off_t)(code_limit + pw));
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            if (w <= 0) {
+                close(fd);
+                return ZIZHAN_IPA_ERR_TRUNCATED;
+            }
+            pw += (size_t)w;
         }
     }
 
@@ -567,7 +577,10 @@ static int resign_thin_macho_file_streaming(NSString *binPath, const char *ident
         return ZIZHAN_IPA_ERR_TRUNCATED;
     }
     (void)fchmod(fd, 0755);
-    close(fd);
+    (void)fsync(fd);
+    if (close(fd) != 0) {
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
     return ZIZHAN_IPA_OK;
 }
 
@@ -882,7 +895,8 @@ static BOOL sign_nested_bundles_in_app(NSString *appDir, NSString *fallbackBid, 
 @property (nonatomic, copy) NSString *statusMessage;
 @property (nonatomic, assign) BOOL opBusy;
 - (void)reloadAll;
-- (void)uninstallBundleID:(NSString *)bid;
+- (BOOL)installIpaAtPath:(NSString *)ipaPath installedBundleOut:(NSString **)bundleOut errorMessage:(NSString **)errOut;
+- (BOOL)uninstallBundleID:(NSString *)bid;
 @end
 
 static ZizhanInstallerController *gMainController;
@@ -1275,8 +1289,7 @@ static void handle_http_client(int cfd) {
             }
         }
         free(buf);
-        if (ioOk && written == contentLen && fsync(fd) == 0) {
-            close(fd);
+        if (ioOk && written == contentLen && fsync(fd) == 0 && close(fd) == 0) {
             if (rename([part fileSystemRepresentation], [dst fileSystemRepresentation]) == 0) {
                 char resp[320];
                 snprintf(resp, sizeof(resp),
@@ -1290,7 +1303,7 @@ static void handle_http_client(int cfd) {
                 return;
             }
         } else {
-            close(fd);
+            (void)close(fd);
         }
         (void)unlink([part fileSystemRepresentation]);
         send_http_json_err(cfd, 400, "Bad Request", "上传未完成或写入中断，已清理临时分片");
@@ -1356,9 +1369,7 @@ static void handle_http_client(int cfd) {
         NSString *err = nil;
         BOOL ok = NO;
         @autoreleasepool {
-            SEL instSel = NSSelectorFromString(@"installIpaAtPath:installedBundleOut:errorMessage:");
-            ok = ((BOOL(*)(id, SEL, NSString *, NSString *__autoreleasing *, NSString *__autoreleasing *))objc_msgSend)(
-                gMainController, instSel, ipaPath, &bid, &err);
+            ok = [gMainController installIpaAtPath:ipaPath installedBundleOut:&bid errorMessage:&err];
         }
         set_active_job_name("");
         pthread_mutex_unlock(&gHttpInstallLock);
@@ -1426,10 +1437,16 @@ static void handle_http_client(int cfd) {
             close(cfd);
             return;
         }
-        [gMainController uninstallBundleID:bidStr];
+        set_active_job_name(bidBuf);
+        BOOL uninstOk = [gMainController uninstallBundleID:bidStr];
+        set_active_job_name("");
         pthread_mutex_unlock(&gHttpInstallLock);
-        NSString *msg = [NSString stringWithFormat:@"UNINSTALLED:%@", bidStr];
-        send_http_text(cfd, 200, "OK", msg.UTF8String);
+        if (uninstOk) {
+            NSString *msg = [NSString stringWithFormat:@"UNINSTALLED:%@", bidStr];
+            send_http_text(cfd, 200, "OK", msg.UTF8String);
+        } else {
+            send_http_json_err(cfd, 500, "Internal Server Error", "卸载失败：MobileInstallation/LaunchServices 未确认完成");
+        }
         close(cfd);
         return;
     }
@@ -1541,7 +1558,13 @@ static void *http_server_thread(void *unused) {
     for (NSString *dir in dirs) {
         NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
         for (NSString *n in names) {
-            if (![[n lowercaseString] hasSuffix:@".ipa"]) continue;
+            if ([n hasPrefix:@"."]) {
+                continue;
+            }
+            NSString *low = [n lowercaseString];
+            if (![low hasSuffix:@".ipa"] && ![low hasSuffix:@".tipa"]) {
+                continue;
+            }
             NSString *full = [[dir stringByAppendingPathComponent:n] stringByStandardizingPath];
             if ([seen containsObject:full]) continue;
             [seen addObject:full];
@@ -1615,12 +1638,13 @@ static BOOL launch_bundle_id(NSString *bid) {
     return ok;
 }
 
-- (void)uninstallBundleID:(NSString *)bid {
+- (BOOL)uninstallBundleID:(NSString *)bid {
     if (!bid.length) {
-        return;
+        return NO;
     }
     pthread_mutex_lock(&gInstallerOpMutex);
     BOOL miDone = NO;
+    BOOL lsDone = NO;
     (void)dlopen("/System/Library/PrivateFrameworks/InstalledContentLibrary.framework/InstalledContentLibrary", RTLD_LAZY);
     (void)dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_LAZY);
     Class miClientCls = objc_lookUpClass("MIInstallerClient");
@@ -1655,7 +1679,7 @@ static BOOL launch_bundle_id(NSString *bid) {
     if (!miDone && ws) {
         SEL sUninst = sel_registerName("uninstallApplication:withOptions:");
         if ([ws respondsToSelector:sUninst]) {
-            ((BOOL(*)(id, SEL, id, id))objc_msgSend)(ws, sUninst, bid, nil);
+            lsDone = ((BOOL(*)(id, SEL, id, id))objc_msgSend)(ws, sUninst, bid, nil);
         }
     }
     if (zizhan_ipa_uninstall_needs_ls_rebuild(miDone ? 1 : 0, ws != nil ? 1 : 0)) {
@@ -1668,6 +1692,7 @@ static BOOL launch_bundle_id(NSString *bid) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [self reloadAll];
     });
+    return miDone || lsDone;
 }
 
 - (BOOL)installIpaAtPath:(NSString *)ipaPath installedBundleOut:(NSString **)bundleOut errorMessage:(NSString **)errOut {

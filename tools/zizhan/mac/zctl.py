@@ -20,6 +20,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -29,6 +30,36 @@ import webbrowser
 
 REPO = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO.parent)))
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def _discover_arp_oui_rfc1918() -> list[str]:
@@ -117,8 +148,7 @@ def _save_host_caches(src: Path, ip: str) -> None:
     for rel in ("work/.zizhan-dbg-host", "work/.zizhan-debugd-host"):
         p = src / rel
         try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(ip + "\n", encoding="utf-8")
+            _atomic_write_text(p, ip + "\n")
         except OSError:
             pass
 
@@ -194,7 +224,12 @@ def discover_host(src: Path, port: int = 8089, require_live: bool = False) -> st
     logs_dir = src / "logs"
     if logs_dir.is_dir():
         ip_re = re.compile(r"PongWifi: runtime\b.*?\bip=(\d+\.\d+\.\d+\.\d+)")
-        candidates = sorted(logs_dir.glob("*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)[:12]
+        def _log_mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+        candidates = sorted(logs_dir.glob("*.txt"), key=_log_mtime, reverse=True)[:12]
         for log_path in candidates:
             try:
                 text = log_path.read_text(errors="ignore")
@@ -265,13 +300,15 @@ class ZizhanClient:
                     and self.port == 8089
                 ):
                     try:
-                        self.save_host_file.parent.mkdir(parents=True, exist_ok=True)
-                        self.save_host_file.write_text(f"{self.host}\n", encoding="utf-8")
+                        _atomic_write_text(self.save_host_file, f"{self.host}\n")
                     except OSError:
                         pass
                 return resp.status, hdrs, raw
         except urllib.error.HTTPError as exc:
-            err_body = exc.read()
+            try:
+                err_body = exc.read()
+            finally:
+                exc.close()
             msg = err_body.decode("utf-8", errors="replace").strip()
             raise SystemExit(f"HTTP {exc.code} {exc.reason} on {method} {path}: {msg}") from None
         except urllib.error.URLError as exc:
@@ -317,14 +354,14 @@ def start_keepalive_daemon(cli: ZizhanClient, stop_ev: threading.Event, lease_s:
 
 
 def format_status_human(st: dict[str, object]) -> str:
-    up_s = int(st.get("uptime_ms", 0)) // 1000
-    lid_v = int(st.get("lid_closed", -1))
+    up_s = _safe_int(st.get("uptime_ms"), 0) // 1000
+    lid_v = _safe_int(st.get("lid_closed"), -1)
     lid_s = {0: "open", 1: "closed"}.get(lid_v, "unknown")
-    ovr_v = int(st.get("hall_override", -1))
+    ovr_v = _safe_int(st.get("hall_override"), -1)
     ovr_s = {-1: "auto", 0: "forced-open", 1: "forced-closed"}.get(ovr_v, str(ovr_v))
-    view_v = int(st.get("outer_active_view", 0))
+    view_v = _safe_int(st.get("outer_active_view"), 0)
     view_s = {0: "off", 1: "clock", 2: "desktop-2:1", 3: "desktop-1:1"}.get(view_v, str(view_v))
-    hot_v = int(st.get("hot_ui_state", 0))
+    hot_v = _safe_int(st.get("hot_ui_state"), 0)
     hot_s = {0: "stock(/pong/libpong-ui18.dylib)", 1: "confirmed(hot-ui)", 2: "trial(5s-pending)"}.get(
         hot_v, str(hot_v)
     )
@@ -411,8 +448,8 @@ def fetch_klog_bytes(cli: ZizhanClient, tail_bytes: int = 2 * 1024 * 1024) -> by
         if raw:
             chunks.append(raw)
             got += len(raw)
-        next_seq = int(hdrs.get("x-zizhan-next-seq", str(since + len(raw))))
-        total_seq = int(hdrs.get("x-zizhan-total-seq", str(next_seq)))
+        next_seq = _safe_int(hdrs.get("x-zizhan-next-seq"), since + len(raw))
+        total_seq = _safe_int(hdrs.get("x-zizhan-total-seq"), next_seq)
         if next_seq <= since or next_seq >= total_seq or (tail_bytes > 0 and got >= tail_bytes):
             break
         since = next_seq
@@ -536,7 +573,11 @@ def _installer_http(
         with opener.open(req, timeout=timeout) as resp:
             return int(resp.status), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read().decode("utf-8", errors="replace")
+        try:
+            err_raw = exc.read()
+        finally:
+            exc.close()
+        return int(exc.code), err_raw.decode("utf-8", errors="replace")
     except (OSError, http.client.HTTPException) as exc:
         return 0, str(exc)
 
@@ -553,8 +594,10 @@ def cmd_installer_status(cli: ZizhanClient, args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
     else:
-        q = data.get("queued_ipas", []) if isinstance(data, dict) else []
-        inst = data.get("installed", []) if isinstance(data, dict) else []
+        q_raw = data.get("queued_ipas") if isinstance(data, dict) else []
+        inst_raw = data.get("installed") if isinstance(data, dict) else []
+        q = q_raw if isinstance(q_raw, list) else []
+        inst = inst_raw if isinstance(inst_raw, list) else []
         busy = data.get("busy", False) if isinstance(data, dict) else False
         print(f"ZizhanInstaller :{args.installer_port}  busy={busy}  queued_ipas={len(q)}  installed={len(inst)}")
     return 0
@@ -876,7 +919,11 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
     hash_groups: dict[str, list[str]] = {}
     tiny_shots: list[str] = []
     if shots_dir.is_dir():
-        for sp in sorted(shots_dir.glob("*.png")):
+        shot_files = sorted(
+            p for p in shots_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg")
+        )
+        for sp in shot_files:
             raw_sp = sp.read_bytes()
             sz = len(raw_sp)
             hdr = raw_sp[:16] if sz >= 16 else b""
@@ -972,7 +1019,7 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
                     "max_cpu_thermal_lvl": max(clvls) if clvls else 0,
                     "max_gpu_thermal_lvl": max(glvls) if glvls else 0,
                 }
-        except ValueError:
+        except (ValueError, OSError):
             pass
     if not klog_p.is_file():
         verdict = "NO_KLOG"
@@ -1143,7 +1190,11 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
     except ValueError:
         print(f"ERROR: ZizhanInstaller :{args.installer_port} /status is not JSON (upgrade installer first)", file=sys.stderr)
         return 2
-    queued = set(st_doc.get("queued_ipas") or [])
+    if not isinstance(st_doc, dict):
+        print(f"ERROR: ZizhanInstaller :{args.installer_port} /status returned non-object JSON", file=sys.stderr)
+        return 2
+    q_raw = st_doc.get("queued_ipas")
+    queued = set(q_raw) if isinstance(q_raw, list) else set()
     queued_sizes = st_doc.get("queued_sizes") if isinstance(st_doc.get("queued_sizes"), dict) else None
 
     results: list[dict[str, object]] = []
@@ -1198,7 +1249,7 @@ def cmd_install(cli: ZizhanClient, args: argparse.Namespace) -> int:
             ir_doc = json.loads(ir)
             if isinstance(ir_doc, dict) and ir_doc.get("error"):
                 err_code = str(ir_doc.get("error"))
-        except ValueError:
+        except (ValueError, OSError):
             pass
         ok = (ic == 200) and (ir.startswith("INSTALLED:") or '"ok":true' in ir.replace(" ", ""))
         bundle_id = ir.split("INSTALLED:", 1)[1].strip() if "INSTALLED:" in ir else ""
@@ -1234,9 +1285,9 @@ def cmd_health(cli: ZizhanClient, args: argparse.Namespace) -> int:
     if args.save_dir:
         out_dir = Path(args.save_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "status.json").write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
-        (out_dir / "klog.txt").write_bytes(klog_bytes)
-        (out_dir / "health.json").write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_text(out_dir / "status.json", json.dumps(st, indent=2) + "\n")
+        _atomic_write_bytes(out_dir / "klog.txt", klog_bytes)
+        _atomic_write_text(out_dir / "health.json", json.dumps(rep, indent=2, ensure_ascii=False) + "\n")
     if args.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
     else:
@@ -1259,8 +1310,8 @@ def cmd_log(cli: ZizhanClient, args: argparse.Namespace) -> int:
     since = args.since
     if since < 0:
         st = cli.json_req("GET", "/api/status")
-        tot = int(st.get("pmsg_bytes" if zone == 1 else "klog_total_bytes", 0))
-        since = max(0, tot - args.tail)
+        tot = _safe_int(st.get("pmsg_bytes" if zone == 1 else "klog_total_bytes"), 0)
+        since = max(0, tot - max(0, args.tail))
     stop_ev = threading.Event()
     if args.follow and not args.no_keepalive:
         start_keepalive_daemon(cli, stop_ev)
@@ -1277,8 +1328,8 @@ def cmd_log(cli: ZizhanClient, args: argparse.Namespace) -> int:
             if raw:
                 sys.stdout.buffer.write(raw)
                 sys.stdout.buffer.flush()
-            next_seq = int(hdrs.get("x-zizhan-next-seq", str(since)))
-            total_seq = int(hdrs.get("x-zizhan-total-seq", str(next_seq)))
+            next_seq = _safe_int(hdrs.get("x-zizhan-next-seq"), since)
+            total_seq = _safe_int(hdrs.get("x-zizhan-total-seq"), next_seq)
             progressed = next_seq > since
             since = next_seq
             if not args.follow:
@@ -1304,8 +1355,7 @@ def take_one_shot(cli: ZizhanClient, panel: str, scale: int, fmt: str, quality: 
         "/api/screenshot",
         {"panel": panel, "scale": scale, "format": fmt, "quality": quality},
     )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(raw)
+    _atomic_write_bytes(out_path, raw)
     return hdrs
 
 
@@ -1323,7 +1373,7 @@ def cmd_shot(cli: ZizhanClient, args: argparse.Namespace, src: Path) -> int:
     actual_ext = ".png" if hdrs.get("content-type", "").startswith("image/png") and out_path.suffix == ".jpg" else None
     if actual_ext and not args.output:
         new_path = out_path.with_suffix(actual_ext)
-        out_path.rename(new_path)
+        out_path.replace(new_path)
         out_path = new_path
     p_id = hdrs.get("x-zizhan-panel", "?")
     p_name = {"1": "inner", "2": "outer"}.get(p_id, p_id)
@@ -1383,11 +1433,13 @@ def cmd_reload_ui(cli: ZizhanClient, args: argparse.Namespace, src: Path) -> int
             raise SystemExit("Pass a dylib path or --build")
         dylib_path = cand
 
+    if not dylib_path.is_file():
+        raise SystemExit(f"Hot-UI dylib not found: {dylib_path}")
     payload = dylib_path.read_bytes()
     rb0 = 0
     if not args.no_wait:
         st0 = cli.json_req("GET", "/api/status")
-        rb0 = int(st0.get("hot_ui_rollbacks", 0))
+        rb0 = _safe_int(st0.get("hot_ui_rollbacks"), 0)
     res = cli.json_req("POST", "/api/reload-ui", body=payload, content_type="application/octet-stream")
     print(f"Staged {dylib_path} ({res.get('bytes')} B, sha256={res.get('sha256')}) -> state={res.get('state')}")
     if args.no_wait:
@@ -1396,9 +1448,14 @@ def cmd_reload_ui(cli: ZizhanClient, args: argparse.Namespace, src: Path) -> int
     deadline = time.monotonic() + 14.0
     while time.monotonic() < deadline:
         time.sleep(0.6)
-        st = cli.json_req("GET", "/api/status")
-        cur_state = int(st.get("hot_ui_state", 0))
-        cur_rb = int(st.get("hot_ui_rollbacks", 0))
+        try:
+            st = cli.json_req("GET", "/api/status")
+        except SystemExit:
+            if time.monotonic() >= deadline:
+                raise
+            continue
+        cur_state = _safe_int(st.get("hot_ui_state"), 0)
+        cur_rb = _safe_int(st.get("hot_ui_rollbacks"), 0)
         if cur_rb > rb0 or cur_state == 0:
             raise SystemExit(
                 f"HOT-UI ROLLED BACK AUTOMATICALLY (state={cur_state}, rollbacks={cur_rb}) — stock /pong/libpong-ui18.dylib restored!"
@@ -1608,7 +1665,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.repeat_after_ms != 0 and not (500 <= args.repeat_after_ms <= 15000):
             raise SystemExit(f"ERROR: --repeat-after-ms must be 0 or 500..15000 (got {args.repeat_after_ms})")
         cli.maybe_keepalive(not args.no_keepalive)
-        params: dict[str, Any] = {"op": "key", "name": args.name, "ms": args.ms}
+        params: dict[str, object] = {"op": "key", "name": args.name, "ms": args.ms}
         if args.repeat_after_ms > 0:
             params["repeat_after_ms"] = args.repeat_after_ms
         cli.json_req("POST", "/api/input", params)

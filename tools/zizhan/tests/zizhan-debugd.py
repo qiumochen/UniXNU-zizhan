@@ -335,6 +335,23 @@ def main() -> None:
                 bj = json.loads(e.read().decode("utf-8"))
                 assert bj.get("error") == "invalid_target", bj
 
+            # Phase 82: Duplicate Content-Length MUST be rejected with HTTP 400
+            assert raw_http_status(
+                b"POST /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer "
+                + token.encode("ascii")
+                + b"\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"
+            ) == 400
+            # Phase 82: /api/keepalive?exact=4294967296 (2^32) MUST NOT truncate to 0
+            ka_exact = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/keepalive?seconds=60&exact=4294967296",
+                data=b"",
+                headers={"Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(ka_exact, timeout=5) as kresp:
+                kj = json.loads(kresp.read().decode("utf-8"))
+                assert kj["ok"] is True and kj["autoreset_rem_s"] == 60, kj
+
             # 3f. Clean remote reboot shuts down server cleanly
             rb_out = run_zctl("reboot", "android")
             assert "android" in rb_out

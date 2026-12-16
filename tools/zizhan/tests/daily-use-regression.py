@@ -509,6 +509,59 @@ class DailyUseRegressionTests(unittest.TestCase):
         self.assertIn("`dcvs_failed=0`", md)
         self.assertIn("滚动覆盖开机启动段", md)
 
+    def test_phase82_standalone_chosen_adt_and_nan_bool_guards(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Standalone copied .img with attended token ONLY inside embedded ADT /chosen zizhan-boot-args
+            standalone = root / "copied-silent-candidate.img"
+            val = b"zizhan_pulse_dry=1 zizhan_audio_attended=1\x00"
+            blob = b"\x00" * 64 + b"zizhan-boot-args" + (b"\x00" * 16) + struct.pack("<I", len(val)) + val
+            standalone.write_bytes(blob)
+            ok, msg = mod.check_unattended_image_safe(standalone)
+            self.assertFalse(ok)
+            self.assertIn("zizhan_audio_attended=1", msg)
+            self.assertIn("chosen zizhan-boot-args", msg)
+
+            # Clean standalone .img with silent zizhan-boot-args passes
+            val_ok = b"zizhan_pulse_dry=1 zizhan_haptics_dry=1\x00"
+            standalone.write_bytes(b"\x00" * 64 + b"zizhan-boot-args" + (b"\x00" * 16) + struct.pack("<I", len(val_ok)) + val_ok)
+            ok2, msg2 = mod.check_unattended_image_safe(standalone)
+            self.assertTrue(ok2, msg2)
+
+            # 2. --require-silent-bootargs without --image MUST fail closed (rc=2)
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), "--mode", "smoke", "--require-silent-bootargs", "--dry-run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("--require-silent-bootargs requires --image", res.stderr)
+
+            # 3. NaN/bool temperatures MUST fail-closed (never silently pass thermal_ok / thermal_alert)
+            nan_rounds = [{"ok": True, "cpu_c": float("nan"), "gpu_c": 45.0, "batt_pct": 90}]
+            s_nan = mod.summarize_soak_rounds(nan_rounds, target_rounds=1)
+            self.assertFalse(s_nan["thermal_ok"])
+            self.assertEqual(s_nan["verdict"], "FAIL")
+
+            ckpt_nan = mod.summarize_soak_checkpoints([{"round": 1, "ok": True, "temp_c": float("nan")}])
+            self.assertTrue(ckpt_nan["thermal_alert"])
+            self.assertEqual(ckpt_nan["verdict"], "WARN")
+
+            ckpt_bool = mod.summarize_soak_checkpoints([{"round": 1, "ok": True, "temp_c": True}])
+            self.assertTrue(ckpt_bool["thermal_alert"])
+
+            # 4. Malformed usb-attach kicks/elapsed_s must not crash trend aggregation
+            bad_usb = root / "usb-attach-bad.json"
+            bad_usb.write_text(
+                json.dumps({"status": "PASS", "kicks": "not-an-int", "events": [{"phase": "ready", "elapsed_s": "oops"}]}),
+                encoding="utf-8",
+            )
+            ut = mod.aggregate_usb_attach_trends([bad_usb])
+            self.assertEqual(ut["total_runs"], 1)
+            self.assertEqual(ut["pass_count"], 1)
+            self.assertEqual(ut["total_kicks"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

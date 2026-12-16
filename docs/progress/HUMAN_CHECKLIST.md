@@ -1,45 +1,50 @@
 # 待人工验证清单
 
-> **⚠️ 2026-12-16 05:04 CST（Phase 79/80 实机波次停放前置动作 — 确需 1× 前面板 USB-C 物理重插，重插后支持 1 条命令直跑 `v61` 双波次）**：
-> - `--force recover-usb` + 满 `47.85m` 干净闲置 Android 冷静窗后，Wave 1（`DU-176` `v61` Tier 2，`02:52 CST`）继 Phase 78 Wave 2（`01:44 CST`）之后**连续第 2 次命中 `NO_FASTBOOT`**（`usb-attach-b109de89.json` + `usb-attach-4da307a1.json`，累计零拔插 `18/22`）。Phase 80 已修复 `lan-rescue.py` 连续 `NO_FASTBOOT` 物理重插门禁（本机只读 `preflight-host` 持续锁定 `physical_replug_required`），全部实机波次保持停放（零盲重试），详见 [Phase 79 报告](2026-12-16-phase79-v61-du176-and-default-regression.md) 与 [Phase 80 报告](2026-12-16-phase80-replug-gate-and-userland-audit.md)。
-> - **请先执行 1 次 Mac Studio 前面板 USB-C 数据线物理拔插**（复位 ABL fastboot PHY/CC 链路）：
->   1. **选项 A（白天 5 分钟在场签收）**：拔插完成后，直接按下方剧本使用已实机验真的 **`v59` 3 份白天在场签收包**完成 `PARK-02`（`OBS-11` 亮场三摄画质）与 `M4` 引导菜单落盘决策；
->   2. **选项 B（无人值守 1 条命令直跑 `v61` 双波次）**：Phase 80 已在 `post-replug-orchestrator.py` 新增 `--preset v61-du176-default` 并通过全部离线 `--dry-run` 门禁（`d967ccfe` / `ef9c7840` SHA-256、静音 bootargs、脚本、`handoff_consistency` 全绿）。拔插后执行以下 1 条命令即可自动跑通 Wave 1 `DU-176`（双 `256 MiB` Tier 2）→ Clean `45m` 只读 LAN 冷静窗（零 ADB 轮询）→ Wave 2 `v61` 默认开 `18/18` 零回归（未实机验真前严格维持 `v59` 在场套装不越级）：
->      ```bash
->      python3 tools/zizhan/mac/post-replug-orchestrator.py --preset v61-du176-default --run --confirm-replugged
->      ```
+> **🛑 2026-12-16 23:35 CST 永久交付硬门禁与 P0 阻塞公告（现有 3 份 `next-fix-1215-v59-*` 全部标为 `BLOCKED_BY_OBS15_OBS16`，禁止再交付人工验证）**：
+> - **永久「Carbon 全功能交付回归门禁」**：今后**任何版本交付人工验证前，必须先由独立的 Carbon（`gemini-4-carbon`, `thought_level=high`）逐项完成全功能回归清单并全绿 PASS**（覆盖旋转/传感器 `OBS-15`、控制中心首屏+方向锁+媒体播放器页 `OBS-16`、Safari/B 站音画、相机/相册、外屏/深睡唤醒、音频/震动、Wi-Fi/BT、多应用驻留、`0/12` 内核红线与逐帧截屏目视复核），才可交付 Yuxuan 验证；**Carbon 交付回归优先级严格高于普通 1A 疑难攻坚，必须为其预留额度；未通过前绝不得交付或邀请人工验证**。
+> - **新登记两项 P0 交付阻塞缺陷（2026-12-16 23:33 CST 人工体验 `next-fix-1215-v59-cam-attended` 活捉）**：
+>   - [ ] **`OBS-15`（P0 · `IN_PROGRESS` / 阻塞交付 · 旋转屏幕/传感器方向错乱）**：真机物理旋转屏幕时传感器方向错乱、屏幕显示方向不对。前置排查方向：SLPI 原始加速度计/陀螺仪轴向映射（`drivers/PongPower/ZizhanSlpiSensors.h`）与 `userland/touch.c` `held_orientation()` / CoreMotion 方向枚举（`1..6`）相对于 MIX Fold 2 内屏展开物理坐标系（`2160×1916` 竖直铰链扫描方向）的符号与轴向交换关系。真判据：四向实测重力矢量、HID 方向上报与界面旋转方向 100% 一致且与物理朝向吻合、0 错乱/跳变。
+>   - [ ] **`OBS-16`（P0 · `IN_PROGRESS` / 阻塞交付 · 首次下拉控制中心首屏空白）**：想解除方向锁定时，第一次从右上角下拉控制中心，**第一页控制中心内容完全不显示（空白）**，但可上下滑动切换至控制中心的媒体播放器页。前置排查方向：iPadOS 18 `SpringBoard` / `ControlCenterUI` / `ControlCenterUIKit` 首屏模块（`CCUIModuleInstanceManager` / 默认布局 plist / `Metal` 毛玻璃或 `CoreAnimation` 首次布局/可见性）为何首屏空页而第二页媒体播放器正常渲染。真判据：冷启后**首次**右上角下拉控制中心首屏立即可见完整模块（含方向锁定、亮度/音量、Wi-Fi/蓝牙等）且点击方向锁定生效、上下滑切至媒体播放器页与切回首屏均完整渲染、逐帧截屏目视 PASS、0 崩溃。
+> - **当前在场包状态**：下方 3 份 `next-fix-1215-v59-{attended,cam-attended,o2-attended}` 现已全部冻结并标为 **`BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**；当前继续无人值守推进 Phase 85（`v61` 双波次 + `OBS-15`/`OBS-16` 实机取证，Carbon R10 只读根因剖析并行）与 Phase 86 根治，待全绿通过 Carbon 全功能交付回归后再生成新签收包。
 
-## 2026-12-15 Phase 71 最新进展与白天 5 分钟极简签收剧本（仅余 2 步 · `v59` 在场签收套装已离线就绪）
+---
 
-> 当前基线：`v59` 双核（GPU `783e41b16886` / CI `a216c63c6149`，0 新增警告），未终判实验开关继续默认关闭（`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）；机内 OS 窗口维持实机验真五件套 `fix-phase66-audit-v88-64g`（`OS d8e0f8ff36e5`、`libpong-ui18.dylib 503b6783`）。
+## 2026-12-15 Phase 71 归档：`v59` 在场签收套装（🛑 `BLOCKED_BY_OBS15_OBS16` — 禁止再交付人工验证）
+
+> ⚠️ **状态：🛑 `BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**。2026-12-16 23:33 CST 人工实测 `next-fix-1215-v59-cam-attended` 暴露 P0 缺陷 `OBS-15` 与 `OBS-16`；以下 3 份 `v59` 镜像仅作历史记录与复现留档，**严禁再用于交付人工验证**。
+>
+> 当前历史基线：`v59` 双核（GPU `783e41b16886` / CI `a216c63c6149`，0 新增警告），未终判实验开关默认关闭（`zizhan_outer_native=0`、`zizhan_cam_ife0=0`）；机内 OS 窗口维持实机验真五件套 `fix-phase66-audit-v88-64g`（`OS d8e0f8ff36e5`、`libpong-ui18.dylib 503b6783`）。
 >
 > **✅ 最终外屏架构定案（[Carbon R9 反汇编取证](../research/2026-12-15-carbon-r9-o2-fullpanel-verdict.md) + Phase 71 `v59` 实机 `5/5` 满贯）**：
 > - **日常默认主力维持 `zizhan_outer_native=0`（`OUTER-04/05` `1:1-full` + `DU-209`）**：~85% 有效屏占比、真 Retina `1080×1916` 清晰度、完整触控/软键盘/锁屏与一键 `2:1` 瞬切；
 > - **opt-in `zizhan_outer_native=2`（Carbon R8 `DU-812` `dispext0`）保留为已验真原生第二屏**：支持 `UIScreen.screens[1]` + `disableMirroring` 的视频/投屏 App 自动无黑边全屏；Phase 71 `v59` 已彻底根治多折黑边旧 `1:1-full` 残影（`wave-phase71-v59-o2-soak` **5/5 全绿**、全部 15/15 外屏 PNG 上下黑边 `0` 非黑像素、`mode=1:1-full: 0`、`0/12` 红线）；交互式满屏 `dispext0` 扩展桌面已凭 22H374 反汇编证据诚实停放。
 >
-> **📦 最新 `v59` 离线无定时白天在场签收套装（显式 `pong_autoreset=0`、`daily-use-regression.py --dry-run` 强制返回 `rc=2` 门禁通过，仅限本人在场手动引导，严禁无人值守使用）**：
-> 1. **主力默认基线版（`zizhan_outer_native=0`, `zizhan_cam_ife0=0`）**：
+> **📦 历史 `v59` 离线无定时在场签收套装（🛑 `BLOCKED_BY_OBS15_OBS16 — 禁止再交付人工验证`，显式 `pong_autoreset=0`、`daily-use-regression.py --dry-run` 返回 `rc=2`）**：
+> 1. **主力默认基线版（`zizhan_outer_native=0`, `zizhan_cam_ife0=0`）— 🛑 `BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**：
 >    - 路径：`$ZIZHAN_SRC/out/next-fix-1215-v59-attended/pong-xnu-initial.img`
 >    - SHA-256：`091c08673acb0a5e346e10aa9928e9c69802509d21dfe09d7464a3dc9d5906f1`（ADT `642,236 B`，`cmdline=960 B`）
 >    ```bash
+>    # BLOCKED_BY_OBS15_OBS16 — 仅历史归档，禁止再交付人工验证
 >    ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \
 >      bash "$ZIZHAN_SRC/cycle.sh" \
 >      "$ZIZHAN_SRC/out/next-fix-1215-v59-attended/pong-xnu-initial.img" \
 >      next-fix-1215-v59-attended 1950
 >    ```
-> 2. **白天 3 分钟 `PARK-02 / OBS-11` 主摄亮场签收专用版（`zizhan_cam_ife0=1`）**：
+> 2. **原 `PARK-02 / OBS-11` 主摄亮场签收专用版（`zizhan_cam_ife0=1`）— 🛑 `BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**：
 >    - 路径：`$ZIZHAN_SRC/out/next-fix-1215-v59-cam-attended/pong-xnu-initial.img`
 >    - SHA-256：`eaa7c058ba144a04972c8861cdaff2c27021bac6b57bf9e2ac1d1f00a7638a14`（ADT `642,256 B`，`cmdline=960 B`）
 >    ```bash
+>    # BLOCKED_BY_OBS15_OBS16 — 仅历史归档，禁止再交付人工验证
 >    ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \
 >      bash "$ZIZHAN_SRC/cycle.sh" \
 >      "$ZIZHAN_SRC/out/next-fix-1215-v59-cam-attended/pong-xnu-initial.img" \
 >      next-fix-1215-v59-cam-attended 1950
 >    ```
-> 3. **可选体验 O-2 原生第二屏版（`zizhan_outer_native=2`，零残影 `v59`）**：
+> 3. **原可选体验 O-2 原生第二屏版（`zizhan_outer_native=2`，零残影 `v59`）— 🛑 `BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**：
 >    - 路径：`$ZIZHAN_SRC/out/next-fix-1215-v59-o2-attended/pong-xnu-initial.img`
 >    - SHA-256：`cd0db999515c47291a3fdc8f3bd5fa7e8024e552342217074f5c730e58df9030`（ADT `642,260 B`，`cmdline=960 B`）
 >    ```bash
+>    # BLOCKED_BY_OBS15_OBS16 — 仅历史归档，禁止再交付人工验证
 >    ZIZHAN_ANDROID_RETURN_IMG="$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img" \
 >      bash "$ZIZHAN_SRC/cycle.sh" \
 >      "$ZIZHAN_SRC/out/next-fix-1215-v59-o2-attended/pong-xnu-initial.img" \
@@ -51,10 +56,8 @@
 > - **Phase 71 `v59` 波次 1（`phase71-v59-o2-silent`，`2a67b800`）**：连续第 `8/8` 次零拔插秒进（`2.771 s`, `kicks=0`），`run-wave-o2-soak.py` **5/5 全绿**（5× 折合 `zc_tag 142→1351` / 触控 `42/42` / `Notes`+`Settings` 往返 / 2× 深睡唤醒 / `0/12` 红线，15/15 外屏 PNG 上下黑边 0 残影、`mode=1:1-full: 0`）。
 > - **Phase 71 `v59` 波次 2（`phase71-v59-default-silent`，`db40e393`，默认全关零回归）**：连续第 `9/9` 次零拔插秒进（`2.785 s`, `kicks=0`），**`18/18` 有效截图全绿**（`DU-794..797` `DONE`）、`health_rc=0`、`klog-doctor 0/12` 红线（`objc_uncaught_exc=0`）、`OBS-01 saved=2047` / `fence_saved=309`、`BO 池 1536 MiB peak 960 fell back +0`、`Wi-Fi DHCP direct_fast 2715 ms`、`22.661 s` 一次拉回 Android；收尾已于 `08:53 CST` 干净重启停在 cool idle Android 待命。
 
-1. **第 1 步（3 分钟，白天在场签收 `PARK-02 / OBS-11` 相机亮场实拍 → 结项 `OBS-11`）**：
-   - 使用上方 **`next-fix-1215-v59-cam-attended`**（`zizhan_cam_ife0=1`）或主力基线 **`next-fix-1215-v59-attended`**，白天室内自然光下打开桌面原版 `Camera.app`，切 `0.6x / 1x / 前置` 拍照并录一段短视频，在 `Photos.app` 中核验文字清晰度、白平衡自然度与横竖屏 EXIF/自拍镜像方向是否符合主力机预期。
-2. **第 2 步（2 分钟，拍板 `M4` 离电脑双系统引导菜单落盘决策）**：
-   - 审阅 [M4 交付就绪报告](2026-12-12-dualboot-m4-ready.md)（纯内存预演已实证 0 ms 直通原厂 Android `21.54 s`），决定是否现场授权 `recovery_b` + `ZizhanMenu.efi` 落盘与回退演练（未明确授权前严格保持零分区写入）。
+1. **（暂停 · `BLOCKED_BY_OBS15_OBS16`）`PARK-02 / OBS-11` 相机亮场实拍签收**：原 `next-fix-1215-v59-*` 签收剧本已冻结，须待 `OBS-15`/`OBS-16` 根治并在新版候选上**通过独立 Carbon 全功能交付回归全绿 PASS** 后，再按新签收包执行白天自然光三摄实拍与画质验收。
+2. **（暂停 · 待新签收包一并拍板）`M4` 离电脑双系统引导菜单落盘决策**：[M4 交付就绪报告](2026-12-12-dualboot-m4-ready.md)（纯内存预演已实证 0 ms 直通原厂 Android `21.54 s`）保持就绪，未获明确授权前严格零分区写入。
 
 ---
 

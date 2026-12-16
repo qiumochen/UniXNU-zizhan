@@ -13,6 +13,9 @@ if [ "$#" -lt 2 ]; then echo "usage: $0 IMG RUN [MAX_WAIT_SECONDS]" >&2; exit 2;
 IMG=$1; RUN=$2; WAIT=${3:-600}
 case "$RUN" in ''|*[!a-zA-Z0-9_-]*) echo 'run must contain only letters, digits, _ or -' >&2; exit 2;; esac
 case "$WAIT" in ''|*[!0-9]*) echo 'MAX_WAIT_SECONDS must be a non-negative integer' >&2; exit 2;; esac
+if [ -n "${ZIZHAN_USB_OFF_AT:-}" ]; then
+  case "$ZIZHAN_USB_OFF_AT" in ''|*[!0-9]*) echo 'ZIZHAN_USB_OFF_AT must be a non-negative integer' >&2; exit 2;; esac
+fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 if [ ! -f "$REPO_ROOT/scripts/zizhan_boot_guards.py" ]; then
@@ -21,15 +24,22 @@ fi
 BOOT_SH="$REPO_ROOT/tools/zizhan/mac/boot.sh"
 [ -f "$BOOT_SH" ] || BOOT_SH="$SCRIPT_DIR/boot.sh"
 [ -f "$BOOT_SH" ] || BOOT_SH="$S/boot.sh"
+USBKICK_SH="$REPO_ROOT/tools/zizhan/mac/usbkick.sh"
+[ -f "$USBKICK_SH" ] || USBKICK_SH="$SCRIPT_DIR/usbkick.sh"
+[ -f "$USBKICK_SH" ] || USBKICK_SH="$S/usbkick.sh"
 GUARDS_PY="$REPO_ROOT/scripts/zizhan_boot_guards.py"
 L="${ZIZHAN_SRC:-$HOME/zizhan}/logs"; mkdir -p "$L"
 KLOG_MARKER="$L/$RUN.klog-armed"
 rm -f "$KLOG_MARKER"
 usboff=0
+LOGFS=""
 restore_usb_on_exit() {
   if [ "${usboff:-0}" = 1 ]; then
-    bash "$S/usbkick.sh" kick >/dev/null 2>&1 || true
+    bash "$USBKICK_SH" kick >/dev/null 2>&1 || true
     usboff=0
+  fi
+  if [ -n "${LOGFS:-}" ] && [ -f "$LOGFS" ]; then
+    rm -f "$LOGFS" || true
   fi
 }
 trap restore_usb_on_exit EXIT
@@ -79,10 +89,10 @@ until in_fastboot; do
   [ "$el" -ge "$WAIT" ] && { echo "$(ts) no fastboot after ${WAIT}s"; exit 4; }
   # After the autoreset the phone is in fastboot whether or not the Mac sees it, so from then on kick the port every 45 s.
   if [ -n "${ZIZHAN_USB_OFF_AT:-}" ] && [ "$usboff" = 0 ] && [ "$el" -ge "$ZIZHAN_USB_OFF_AT" ] && [ "$el" -lt "$nextkick" ]; then
-    bash "$S/usbkick.sh" off && usboff=1
+    bash "$USBKICK_SH" off && usboff=1
   fi
   if [ "$el" -ge "$nextkick" ]; then
-    if bash "$S/usbkick.sh" kick; then usboff=0; fi
+    if bash "$USBKICK_SH" kick; then usboff=0; fi
     nextkick=$(( el + 45 ))
   fi
   sleep 3
@@ -101,12 +111,12 @@ start=$(date +%s); nextkick=300; kicks=0   # M3 boot_b: ~65 s normal, up to 4.5 
 until in_adb; do
   el=$(( $(date +%s) - start ))
   [ "$el" -ge 900 ] && { echo "$(ts) Android did not come back"; exit 5; }
-  if [ "$kicks" -lt 2 ] && [ "$el" -ge "$nextkick" ]; then bash "$S/usbkick.sh" kick; kicks=$(( kicks + 1 )); nextkick=$(( el + 300 )); fi
+  if [ "$kicks" -lt 2 ] && [ "$el" -ge "$nextkick" ]; then bash "$USBKICK_SH" kick; kicks=$(( kicks + 1 )); nextkick=$(( el + 300 )); fi
   sleep 3
 done
 sleep 5
-bash "$S/usbkick.sh" remember >/dev/null 2>&1
-LOGFS="/tmp/logfs-$RUN.img"
+bash "$USBKICK_SH" remember >/dev/null 2>&1
+LOGFS="$(mktemp "${TMPDIR:-/tmp}/zizhan-logfs-${RUN}.XXXXXX.img")"
 bash "$S/pull-logfs.sh" "$LOGFS" || exit $?
 # DarwinBoot24 appends every refused hand-off (and its retries) to BOOTFAIL.TXT; keep it with the round and clear it.
 if mtype -i "$LOGFS" ::BOOTFAIL.TXT > "$L/$RUN.bootfail.txt" 2>/dev/null; then

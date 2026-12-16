@@ -407,6 +407,12 @@ def _extract_usb_attach_connection_baseline(ud: dict[str, Any] | None) -> tuple[
         if counts:
             raw_act = ud.get("post_front_usbc_active_ports") or ud.get("front_usbc_active_ports") or []
             active = [str(x) for x in raw_act if isinstance(x, str) and x] if isinstance(raw_act, list) else []
+            if not active:
+                cd_fb = ud.get("cooldown_advisory")
+                if isinstance(cd_fb, dict):
+                    fb_act = cd_fb.get("front_usbc_active_ports") or []
+                    if isinstance(fb_act, list):
+                        active = [str(x) for x in fb_act if isinstance(x, str) and x]
             return counts, active, "post_run"
 
     cd = ud.get("cooldown_advisory")
@@ -831,7 +837,15 @@ def assess_usb_cooldown(
                     )
                 )
                 required_replug_delta = max(1, int(min_replug_connection_delta))
-                if front_usbc_baseline_source == "pre_entry":
+                post_disconnected_at_exit = (
+                    front_usbc_baseline_source == "post_run"
+                    and isinstance(last_usb_doc, dict)
+                    and last_usb_doc.get("post_front_usbc_connected") is False
+                )
+                if front_usbc_baseline_source == "pre_entry" or post_disconnected_at_exit:
+                    # When baseline precedes ABL's ~15-20 min auto-return to Android (either pre_entry
+                    # or a NO_FASTBOOT post_run captured while still disconnected in ABL), the subsequent
+                    # Android re-enumeration adds +2 ConnectionCount without any physical replug.
                     required_replug_delta += PRE_ENTRY_NO_FASTBOOT_SOFT_OVERHEAD
                 if (
                     last_clean_reboot_mtime is not None

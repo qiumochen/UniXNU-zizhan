@@ -1134,6 +1134,48 @@ class KlogDoctorHostTests(unittest.TestCase):
                 self.assertEqual(d_bad["overall_verdict"], "FAIL")
                 self.assertEqual(d_bad["redlines"]["categories"][expected_cat]["count"], 1)
 
+    def test_phase84_near_oom_128_256m_slpi_benign_gyr_scope_thermal_and_bad_regex(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-p84-") as td:
+            td_p = Path(td)
+            p = td_p / "p84.txt"
+            j = td_p / "p84.json"
+            p.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "PONG ADRENO: client Maps closed slot 6 peak 127 of 128 MiB",
+                        "PONG ADRENO: client Photos closed slot 3 peak 250 of 256 MiB",
+                        "Camera[347:9001] native-metal: texture refused: OutOfMemory(Device)",
+                        "native-metal: buffer refused: OutOfMemory(Device)",
+                        "ZIZHAN_SLPI: RUNNING sensors=7 error=none err=0",
+                        "ZIZHAN_SLPI: stats gyr=9999 acc=10",
+                        "ZIZHAN_COMPAT_SENSORS40_P1: acc=40 gyr=40 mag=40 dm=40",
+                        "ZIZHAN_THERMAL: summary max_cpu=51000 max_gpu=49000 cap=0/0",
+                        "ZIZHAN_THERMAL: sample max_cpu=59200 max_gpu=56400 reason=NONE",
+                    ]
+                )
+            )
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(j.read_text(encoding="utf-8"))
+            ga = doc["gpu_surface_anomalies"]
+            self.assertEqual(ga["metal_oom_count"], 2, ga)
+            self.assertEqual(ga["metal_oom_procs"], ["Camera"], ga)
+            self.assertEqual(len(ga["window_near_oom"]), 2, ga)
+            self.assertEqual([w["window_mib"] for w in ga["window_near_oom"]], [128, 256])
+            self.assertEqual(ga["window_64m_near_oom"], [])
+            self.assertTrue(any("slots 3-4" in w for w in doc["warnings"]), doc["warnings"])
+            sv = doc["slpi_vrr"]
+            self.assertEqual(sv["slpi_errors"], 0, sv)
+            self.assertEqual(sv["coremotion_gyr_max"], 40, sv)
+            bt = doc["battery_thermal"]
+            self.assertAlmostEqual(bt["tsens_max_cpu_c"], 59.2)
+            self.assertAlmostEqual(bt["tsens_max_gpu_c"], 56.4)
+
+            # Invalid CLI regex must fail cleanly with exit 2 (no unhandled re.error traceback)
+            r_bad_re = self._run_doctor([str(p), "--allow-jetsam-proc", "[unclosed", "--quiet"])
+            self.assertEqual(r_bad_re.returncode, 2)
+            self.assertIn("Invalid regex", r_bad_re.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

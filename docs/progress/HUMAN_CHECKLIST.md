@@ -5,7 +5,10 @@
 > - **新登记两项 P0 交付阻塞缺陷（2026-12-16 23:33 CST 人工体验 `next-fix-1215-v59-cam-attended` 活捉；2026-12-17 02:01 CST Phase 86 已通过 Worker `v62 + v89` 100% 静音实机自证 `DEVICE_VERIFIED`，待 Carbon 全功能交付回归门禁 PASS 后解封交付）**：
 >   - [ ] **`OBS-15`（P0 · `DEVICE_VERIFIED` · 待 Carbon 交付回归门禁 · 旋转屏幕/传感器方向错乱）**：已按 Carbon R10 根因落地 `15-A`（折叠锁持久化自愈）、`15-B`（陀螺仪/磁力计极性与折叠 `imu_rot` 同步）、`15-C`（`0.36g/0.15g/0.90` 低倾角旋转），并在 `v62 + fix-phase86-obs15-16-v89-64g` 静音实机逐帧验证冷启解锁 `locked=0`、`25°` 四向旋转 `[4,1,3,2,4]`、折合标志 `1->0`、陀螺仪右手系正极性、`0/12` 红线、`crash_count=0`。**须经独立 Carbon 全功能交付回归全绿 PASS 后方可交付人工验收**。
 >   - [ ] **`OBS-16`（P0 · `DEVICE_VERIFIED` · 待 Carbon 交付回归门禁 · 首次下拉控制中心首屏空白）**：已按 Carbon R10 22H374 DSC 根因落地 `userland/zizhan-cc-fix18.h` + `ui_compat18.c` 首拉防误分页与容器可见性兜底，并在 `v62 + fix-phase86-obs15-16-v89-64g` 静音实机逐帧验证冷启**首次**下拉控制中心首屏 100% 可见（`white_pct=5.236% > 3.5%`、`blue_pixels=2,417 > 400`）、方向锁定双向翻转 `0->1->0`、第 2 页媒体播放器（`diff=5.98`）、点击空白收起（`diff=43.866`）、`Unbalanced calls=0`、`nil layer=0`。**须经独立 Carbon 全功能交付回归全绿 PASS 后方可交付人工验收**。
-> - **当前在场包状态**：下方 3 份 `next-fix-1215-v59-{attended,cam-attended,o2-attended}` 维持 **`BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**；Phase 86 未生成或交付任何在场包，下一步将直接触发独立 **Carbon（`gemini-4-carbon`, `thought_level=high`）全功能交付回归门禁**，待全部项 PASS 后再生成新版在场签收包。
+> - **当前在场包状态与 Carbon 交付门禁进度**：
+>   - **Carbon 交付门禁 #1（2026-12-17 03:11 CST）终判 `DELIVERY_GATE_FAIL`**：波次 1 在 `usb-attach` 阶段遇到单次孤立 `NO_FASTBOOT`（`logs/usb-attach-98b5b475.json`，已零盲重试止损并经 `1× --force recover-usb` 停放于满冷静窗原厂 Android）；同时 Carbon 只读审计旧波次 2 脚本抓出 3 项覆盖缺口（缺 `Camera->Photos` `OBS-12`、缺 Safari/原生 B 站真实播放运动与 `StopIO` 非零 PCM、残留旧 CC 坐标且未自动落盘 `doctor.json`/`crash-triage.json`），并要求为拟交付的 `v62-cam` 路径补齐 100% 静音门禁镜像。
+>   - **Phase 87 纯主机补齐（2026-12-17 04:58 CST，零触机/零 `drivers/` 改动/零在场有声包）**：已落地权威版本受控回归脚本 `tools/zizhan/mac/run-wave-delivery-gate.py` + 离线单测（`6/6 PASS`）并离线备妥 100% 静音 `out/phase87-v62-cam-silent/pong-xnu-initial.img`（`9fb063f5`, `zizhan_cam_ife0=1`, `cmdline=962 B`, 双门禁 `--dry-run rc=0`）。
+>   - 下方 3 份 `next-fix-1215-v59-{attended,cam-attended,o2-attended}` 继续维持 **`BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**；严禁现在就打包任何 `v62` 在场有声包，须待独立 **Carbon（`gemini-4-carbon`, `thought_level=high`）交付门禁 #2** 全绿 `DELIVERY_GATE_PASS` 后方可产出新版签收包并邀请人工验收。
 
 ---
 

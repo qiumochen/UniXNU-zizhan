@@ -66,6 +66,7 @@ def main():
         "run-wave-cam-burst-photos.py",
         "run-wave-tier2-apps15.py",
         "run-wave-obs15-16.py",
+        "run-wave-delivery-gate.py",
         "obs11-camera-grader.py",
         "post-replug-orchestrator.py",
         "glink-rx-done-retry.py",

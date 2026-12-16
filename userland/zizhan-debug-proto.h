@@ -37,7 +37,8 @@ enum ZizhanDbgOp {
     ZIZHAN_DBG_OP_HALL_OVERRIDE = 5,
     ZIZHAN_DBG_OP_SAMPLE_PROC   = 6,
     ZIZHAN_DBG_OP_HOT_UI        = 7,
-    ZIZHAN_DBG_OP_SIGNAL_SB     = 8
+    ZIZHAN_DBG_OP_SIGNAL_SB     = 8,
+    ZIZHAN_DBG_OP_ACCEL_OVERRIDE = 9
 };
 
 enum ZizhanDbgPanel {

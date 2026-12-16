@@ -142,6 +142,8 @@ static int mock_ctl(const ZizhanDbgCtlReq *req, ZizhanDbgStatusResp *st) {
         g_mock_hall_ovr = req->x0;
         g_mock_lid_closed = (req->x0 == 1) ? 1 : 0;
         op_res = req->x0;
+    } else if (req->op == ZIZHAN_DBG_OP_ACCEL_OVERRIDE) {
+        op_res = (req->target == 1u) ? 1 : 0;
     } else if (req->op == ZIZHAN_DBG_OP_TOUCH) {
         g_mock_last_touch[0] = (int32_t)req->target;
         g_mock_last_touch[1] = req->x0;

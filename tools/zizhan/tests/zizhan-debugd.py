@@ -352,6 +352,39 @@ def main() -> None:
                 kj = json.loads(kresp.read().decode("utf-8"))
                 assert kj["ok"] is True and kj["autoreset_rem_s"] == 60, kj
 
+            # Phase 86: /api/input?op=accel valid 25-deg tilt, auto reset, and out-of-range 400
+            acc_on = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/input?op=accel&x=0&y=4145&z=8888",
+                data=b"",
+                headers={"Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(acc_on, timeout=5) as aresp:
+                aj = json.loads(aresp.read().decode("utf-8"))
+                assert aj["ok"] is True and aj["op_result"] == 1, aj
+            acc_off = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/input?op=accel&state=auto",
+                data=b"",
+                headers={"Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(acc_off, timeout=5) as aresp:
+                aj = json.loads(aresp.read().decode("utf-8"))
+                assert aj["ok"] is True and aj["op_result"] == 0, aj
+            acc_bad = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/input?op=accel&x=99999&y=0&z=0",
+                data=b"",
+                headers={"Authorization": f"Bearer {token}"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(acc_bad, timeout=5)
+                raise AssertionError("Expected HTTP 400 for out-of-range /api/input?op=accel")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400, e.code
+                bj = json.loads(e.read().decode("utf-8"))
+                assert bj.get("error") == "invalid_accel_range", bj
+
             # 3f. Clean remote reboot shuts down server cleanly
             rb_out = run_zctl("reboot", "android")
             assert "android" in rb_out

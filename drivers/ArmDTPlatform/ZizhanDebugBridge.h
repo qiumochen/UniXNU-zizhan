@@ -28,6 +28,9 @@ void zizhan_dbg_register(zizhan_dbg_fb_fn fb_fn, zizhan_dbg_ctl_fn ctl_fn);
 uint32_t zizhan_dbg_hot_ui_ctl(uint32_t cmd, uint32_t *rollbacks_out, uint32_t *sb_execs_out);
 int zizhan_dbg_signal_springboard(int sig);
 int pong_thread_sampler_trigger(const char *proc, unsigned seconds) __attribute__((weak));
+#if XNU_PONG_POWER
+void zizhan_slpi_set_accel_override(int active, int32_t x, int32_t y, int32_t z);
+#endif
 
 uint32_t pong_scanout_cover_snapshot(const uint8_t **va_out, uint64_t *phys_out,
                                      uint32_t *w_out, uint32_t *h_out, uint32_t *stride_out);
@@ -445,6 +448,28 @@ static int ctlDispatch(const void *req_buf, size_t req_len, void *resp_buf, size
       if (op_res < 0) {
         sys_err = ESRCH;
       }
+      break;
+    }
+    case ZIZHAN_DBG_OP_ACCEL_OVERRIDE: {
+#if XNU_PONG_POWER
+      if (req.target == 0u) {
+        zizhan_slpi_set_accel_override(0, 0, 0, 0);
+        op_res = 0;
+      } else if (req.target == 1u) {
+        if (req.x0 < -40000 || req.x0 > 40000 ||
+            req.y0 < -40000 || req.y0 > 40000 ||
+            req.x1 < -40000 || req.x1 > 40000) {
+          sys_err = EINVAL;
+        } else {
+          zizhan_slpi_set_accel_override(1, req.x0, req.y0, req.x1);
+          op_res = 1;
+        }
+      } else {
+        sys_err = EINVAL;
+      }
+#else
+      sys_err = ENOTSUP;
+#endif
       break;
     }
     default:

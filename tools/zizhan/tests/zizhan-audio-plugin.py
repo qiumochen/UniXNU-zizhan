@@ -27,6 +27,18 @@ assert "if (!data)" in source, "setPropertyData() must guard NULL data pointer"
 assert "isfinite(raw_sample_time) && raw_sample_time > 0.0" in io, "DoIOOperation() must guard negative/NaN sampleTime cast"
 assert "IOConnectUnmapMemory64(gConnect, type, mach_task_self(), address);" in source, "mapType() must unmap short mapping"
 
+# Phase 94 / Carbon R11 builtin Codec contract (iPad7,12 Device_Codec_Aspen) + single-arg rollback
+assert '#define kBuiltinDeviceUID "Codec"' in source, "default UID must be BuiltIn Codec"
+assert "kAudioDeviceTransportTypeBuiltIn" in source, "default transport type must be BuiltIn ('bltn')"
+assert "zizhan_audio_legacy_thun=1" in source, "single-arg rollback zizhan_audio_legacy_thun=1 required"
+assert "kAudioMuteControlClassID" in source, "speaker/mic mute sub-controls required"
+assert "kAudioDataSourceControlClassID" in source, "mic/speaker data source sub-controls required"
+assert "kCodecSpeakerElement = 4" in source, "BuiltIn Codec speaker element must be 4"
+assert "AudioObjectID list[10];" in source, "object list buffer must hold all builtin sub-controls (>=8)"
+assert "o <= kMaxObject" in source, "CustomPropertyInfoList guard must cover all sub-control IDs up to kMaxObject"
+assert "kDataSourceInternalMic = 'imic'" in source and "kDataSourceInternalSpeaker = 'ispk'" in source
+assert "gOutMuted" in io and "gInMuted" in io, "DoIOOperation must honor builtin mute controls"
+
 # D2-08: Cross-platform C ASan/UBSan test of ZizhanAudioWakeSync.h (runs on both Linux GCC/Clang and macOS)
 wake_harness = r"""
 #include <assert.h>
@@ -300,7 +312,8 @@ with tempfile.TemporaryDirectory(prefix="zizhan-audio-plugin-") as temp:
     out = Path(temp) / "ZizhanAudio"
     subprocess.run([
         "xcrun", "clang", "-target", "arm64-apple-ios18.0", "-isysroot", sdk, "-Os", "-fblocks", "-bundle",
-        "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror", "-Wl,-no_fixup_chains",
+        "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror", "-Werror=misleading-indentation",
+        "-Wl,-no_fixup_chains",
         "-I" + temp, "-I" + str(R / "userland"), "-I" + str(R / "drivers/PongPower"),
         "-framework", "CoreFoundation", "-framework", "IOKit",
         str(R / "userland/ZizhanAudioPlugIn.c"), "-o", str(out),

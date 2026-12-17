@@ -1,14 +1,19 @@
 # 待人工验证清单
 
-> **🛑 2026-12-16 23:35 CST 永久交付硬门禁与 P0 阻塞公告（现有 3 份 `next-fix-1215-v59-*` 全部标为 `BLOCKED_BY_OBS15_OBS16`，禁止再交付人工验证）**：
-> - **永久「Carbon 全功能交付回归门禁」**：今后**任何版本交付人工验证前，必须先由独立的 Carbon（`gemini-4-carbon`, `thought_level=high`）逐项完成全功能回归清单并全绿 PASS**（覆盖旋转/传感器 `OBS-15`、控制中心首屏+方向锁+媒体播放器页 `OBS-16`、Safari/B 站音画、相机/相册、外屏/深睡唤醒、音频/震动、Wi-Fi/BT、多应用驻留、`0/12` 内核红线与逐帧截屏目视复核），才可交付 Yuxuan 验证；**Carbon 交付回归优先级严格高于普通 1A 疑难攻坚，必须为其预留额度；未通过前绝不得交付或邀请人工验证**。
-> - **新登记两项 P0 交付阻塞缺陷（2026-12-16 23:33 CST 人工体验 `next-fix-1215-v59-cam-attended` 活捉；2026-12-17 02:01 CST Phase 86 已通过 Worker `v62 + v89` 100% 静音实机自证 `DEVICE_VERIFIED`，待 Carbon 全功能交付回归门禁 PASS 后解封交付）**：
->   - [ ] **`OBS-15`（P0 · `DEVICE_VERIFIED` · 待 Carbon 交付回归门禁 · 旋转屏幕/传感器方向错乱）**：已按 Carbon R10 根因落地 `15-A`（折叠锁持久化自愈）、`15-B`（陀螺仪/磁力计极性与折叠 `imu_rot` 同步）、`15-C`（`0.36g/0.15g/0.90` 低倾角旋转），并在 `v62 + fix-phase86-obs15-16-v89-64g` 静音实机逐帧验证冷启解锁 `locked=0`、`25°` 四向旋转 `[4,1,3,2,4]`、折合标志 `1->0`、陀螺仪右手系正极性、`0/12` 红线、`crash_count=0`。**须经独立 Carbon 全功能交付回归全绿 PASS 后方可交付人工验收**。
->   - [ ] **`OBS-16`（P0 · `DEVICE_VERIFIED` · 待 Carbon 交付回归门禁 · 首次下拉控制中心首屏空白）**：已按 Carbon R10 22H374 DSC 根因落地 `userland/zizhan-cc-fix18.h` + `ui_compat18.c` 首拉防误分页与容器可见性兜底，并在 `v62 + fix-phase86-obs15-16-v89-64g` 静音实机逐帧验证冷启**首次**下拉控制中心首屏 100% 可见（`white_pct=5.236% > 3.5%`、`blue_pixels=2,417 > 400`）、方向锁定双向翻转 `0->1->0`、第 2 页媒体播放器（`diff=5.98`）、点击空白收起（`diff=43.866`）、`Unbalanced calls=0`、`nil layer=0`。**须经独立 Carbon 全功能交付回归全绿 PASS 后方可交付人工验收**。
-> - **当前在场包状态与 Carbon 交付门禁进度**：
->   - **Carbon 交付门禁 #1（2026-12-17 03:11 CST）终判 `DELIVERY_GATE_FAIL`**：波次 1 在 `usb-attach` 阶段遇到单次孤立 `NO_FASTBOOT`（`logs/usb-attach-98b5b475.json`，已零盲重试止损并经 `1× --force recover-usb` 停放于满冷静窗原厂 Android）；同时 Carbon 只读审计旧波次 2 脚本抓出 3 项覆盖缺口（缺 `Camera->Photos` `OBS-12`、缺 Safari/原生 B 站真实播放运动与 `StopIO` 非零 PCM、残留旧 CC 坐标且未自动落盘 `doctor.json`/`crash-triage.json`），并要求为拟交付的 `v62-cam` 路径补齐 100% 静音门禁镜像。
->   - **Phase 87 纯主机补齐（2026-12-17 04:58 CST，零触机/零 `drivers/` 改动/零在场有声包）**：已落地权威版本受控回归脚本 `tools/zizhan/mac/run-wave-delivery-gate.py` + 离线单测（`6/6 PASS`）并离线备妥 100% 静音 `out/phase87-v62-cam-silent/pong-xnu-initial.img`（`9fb063f5`, `zizhan_cam_ife0=1`, `cmdline=962 B`, 双门禁 `--dry-run rc=0`）。
->   - 下方 3 份 `next-fix-1215-v59-{attended,cam-attended,o2-attended}` 继续维持 **`BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**；严禁现在就打包任何 `v62` 在场有声包，须待独立 **Carbon（`gemini-4-carbon`, `thought_level=high`）交付门禁 #2** 全绿 `DELIVERY_GATE_PASS` 后方可产出新版签收包并邀请人工验收。
+> **🛑 2026-12-18 06:55 CST 永久交付硬门禁与 P0 阻塞公告（现有 3 份 `next-fix-1215-v59-*` 全部维持 `BLOCKED_BY_OBS15_OBS16`，且在 C2 / `OBS-17` 根治并通过独立 Carbon 交付门禁 #4 `DELIVERY_GATE_PASS` 前，严禁打包任何 `v63` `*-attended` 在场有声包）**：
+> - **永久「Carbon 全功能交付回归门禁」**：今后**任何版本交付人工验证前，必须先由独立的 Carbon（`gemini-4-carbon`, `thought_level=high`）逐项完成全功能回归清单并全绿 PASS**（覆盖旋转/传感器 `OBS-15`、控制中心首屏+方向锁+媒体播放器页 `OBS-16`、Safari/B 站音画与立体声 `StartIO` PCM、相机/相册、外屏/深睡唤醒、音频/震动不变量、Wi-Fi/BT、多应用驻留、`0/12` 内核红线与逐帧截屏目视复核），才可交付 Yuxuan 验证；**Carbon 交付回归优先级严格高于普通 1A 疑难攻坚，必须为其预留额度；未通过前绝不得交付或邀请人工验证**。
+> - **Carbon 交付门禁 #1/#2/#3 真实审计与当前 `v63 + fix-phase94-codec-init-v92-64g` 实态**：
+>   - **Carbon 交付门禁 #1（2026-12-17 03:11 CST）终判 `DELIVERY_GATE_FAIL`**：波次 1 命中孤立 `NO_FASTBOOT`（零盲重试止损），并审计抓出旧波次 2 脚本 3 项覆盖缺口与缺失静音 `v62-cam` 镜像（已于 Phase 87 补齐 `run-wave-delivery-gate.py`）。
+>   - **Carbon 交付门禁 #2（2026-12-17 06:49–07:56 CST）终判 `DELIVERY_GATE_FAIL`**：**Wave 1（`OBS-15` + `OBS-16`）`100% PASS`**（11/11 截屏目视通过），前置 USB-C `2/2 PASS`，Wave 2 `0/12` 红线、`0` 崩溃，失败全源于脚本缺口 B1–B4（已于 Phase 88 修复并单次实机自验）。
+>   - **Carbon 交付门禁 #3（2026-12-17 午间）终判 `DELIVERY_GATE_FAIL`**：Wave 1 `OBS-15`/`OBS-16` 同源 `PASS`，无环绕全量 klog 捕获 3 项真实阻塞项 C1/C2/C3。
+>   - **Phase 89–96 `v63 + fix-phase94-codec-init-v92-64g` 前置清零（均已 `DEVICE_VERIFIED`）**：
+>     - [x] **`OBS-15` & `OBS-16`（P0 · `DEVICE_VERIFIED` · 门禁 #2/#3 与 Phase 90 `v63` Wave B `100% PASS`）**：冷启首次下拉控制中心首屏（`white=5.236%/blue=2417`）、方向锁 `0->1->0`、P2 媒体页（`diff=5.98`）、`25°` 四向旋转 `[4,1,3,2,4]`、折合标志 `1->0`、右手系陀螺仪在 36 槽位 `v63` 零回归通过。
+>     - [x] **C1（36 槽位 GPU）/ C3（`18/18` App）/ `MediaRemoteUI` MPS 守卫 / `/pong/init` `bindfs_allow=true` / `BuiltIn Codec` 内置 `Speaker` 路由（`DEVICE_VERIFIED`）**：`v63 + v92-64g` 实机清零全部阻断崩溃（`18/18` App PASS、`crash-triage total=0 / blocking=0`、`0/12` 红线、`Darwin24 board HAL view result=0`、`routing mode=builtin-codec`、第三方路由切换内置 `Speaker`、`v63-cam` `IMX766 IFE_0 WM24` 3/3 锁流预检 PASS、Phase 96 Safari `🔇` 解静音加固 `49/49` 实图精确分类）。
+> - **当前唯一剩余 P0 交付阻塞项（1 项）**：
+>   - [ ] **`OBS-17`（P0 · `IN_PROGRESS` · C2：`14-App + Safari` 后新建冷启 `Playback` 客户端零 `StartIO`）**：Phase 94 在真内置 `Speaker` 下仍复现 `0 StartIO` + `PlayProblem 6116/3114 ms`（实机证伪 R11 雷电 `'ptbo'` 主假设）；Phase 95 同核同窗口（`v63 + v92-64g`）冷/热反转二分实证将原生 B 站置于 `14-App + Safari` 之前净启后跨 `T0–T3` 连续 **`5× StartIO PASS`**（最高 `2,176,124` 满幅立体声 PCM `max_lr=13058/13058`, `starved=0`），彻底排除 `v92` BuiltIn Codec 与“全局 HAL 损坏”，精确锁定分界点为「`14-App + Safari` 后新建冷启 `Playback` 客户端首次 `AudioUnit`/`IOContext` `StartIO` 被阻断 vs 已建 `IOContext` 老客户端恢复畅通」；并行只读 **Carbon R12** 正在深度定因 22H374 `AudioToolbox`/`AQMixEngine_VAD`，定案后即刻进入 Phase 97B 集成验真。
+> - **在场包冻结纪律（硬红线）**：
+>   - 下方 3 份 `next-fix-1215-v59-{attended,cam-attended,o2-attended}` 继续维持 **`BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**；
+>   - **严禁打包或交付任何 `v63` `*-attended` 在场有声包**，直至 C2（`OBS-17`）真正根治且独立 **Carbon（`gemini-4-carbon`, `thought_level=high`）交付门禁 #4** 全绿 `DELIVERY_GATE_PASS` 后方可产出新版签收包并邀请人工验收。
 
 ---
 
@@ -59,7 +64,7 @@
 > - **Phase 71 `v59` 波次 1（`phase71-v59-o2-silent`，`2a67b800`）**：连续第 `8/8` 次零拔插秒进（`2.771 s`, `kicks=0`），`run-wave-o2-soak.py` **5/5 全绿**（5× 折合 `zc_tag 142→1351` / 触控 `42/42` / `Notes`+`Settings` 往返 / 2× 深睡唤醒 / `0/12` 红线，15/15 外屏 PNG 上下黑边 0 残影、`mode=1:1-full: 0`）。
 > - **Phase 71 `v59` 波次 2（`phase71-v59-default-silent`，`db40e393`，默认全关零回归）**：连续第 `9/9` 次零拔插秒进（`2.785 s`, `kicks=0`），**`18/18` 有效截图全绿**（`DU-794..797` `DONE`）、`health_rc=0`、`klog-doctor 0/12` 红线（`objc_uncaught_exc=0`）、`OBS-01 saved=2047` / `fence_saved=309`、`BO 池 1536 MiB peak 960 fell back +0`、`Wi-Fi DHCP direct_fast 2715 ms`、`22.661 s` 一次拉回 Android；收尾已于 `08:53 CST` 干净重启停在 cool idle Android 待命。
 
-1. **（暂停 · `BLOCKED_BY_OBS15_OBS16`）`PARK-02 / OBS-11` 相机亮场实拍签收**：原 `next-fix-1215-v59-*` 签收剧本已冻结，须待 `OBS-15`/`OBS-16` 根治并在新版候选上**通过独立 Carbon 全功能交付回归全绿 PASS** 后，再按新签收包执行白天自然光三摄实拍与画质验收。
+1. **（暂停 · `BLOCKED_BY_OBS15_OBS16` / 当前余 `OBS-17`）`PARK-02 / OBS-11` 相机亮场实拍签收**：原 `next-fix-1215-v59-*` 签收剧本已冻结；`OBS-15`/`OBS-16` 已在门禁 #2/#3 与 `v63` Wave B 实机清零，须待唯一剩余 P0 `OBS-17`（C2）根治并在新版 `v63` 候选上**通过独立 Carbon 交付门禁 #4 全绿 `DELIVERY_GATE_PASS`** 后，再按新签收包执行白天自然光三摄实拍与画质验收。
 2. **（暂停 · 待新签收包一并拍板）`M4` 离电脑双系统引导菜单落盘决策**：[M4 交付就绪报告](2026-12-12-dualboot-m4-ready.md)（纯内存预演已实证 0 ms 直通原厂 Android `21.54 s`）保持就绪，未获明确授权前严格零分区写入。
 
 ---

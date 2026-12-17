@@ -1,38 +1,39 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Phase 87 100%-silent full-feature delivery regression wave runner.
+"""Phase 88 100%-silent full-feature delivery regression wave runner.
 
-Closes all three Wave 2 coverage gaps audited by Carbon Delivery Gate #1 in one
+Hardened against all four Carbon Delivery Gate #2 blocking classes (B1-B4) in one
 bounded 100%-silent boot (`pong_autoreset=420`, `zizhan_pulse_dry=1`,
 `zizhan_haptics_dry=1`, `zizhan_debugd=1`; supports both default `zizhan_cam_ife0=0`
 and camera gate `zizhan_cam_ife0=1` silent images; NEVER contains Control Center
 coordinates because OBS-15/OBS-16 are owned exclusively by `run-wave-obs15-16.py`):
 
-  1. 18/18 stock + daily/Chinese app launch & non-black verification (`>=6.0s`
-     cold-launch dwell for heavy apps including Bilibili, Xiaohongshu, Kumone,
-     SenPlayer, and WeChat, with one bounded black-frame retry).
-  2. Real Safari Bilibili video playback verification: opens a live playable
-     video URL (default verified Bilibili MV, configurable via `--safari-video-url`),
-     taps the player, captures consecutive frames to verify pixel motion
-     (`mean_abs_diff` & `psnr_db` in pure stdlib), returns Home to flush
-     `StopIO`, and audits WebKit/VPU + `ZIZHAN_AUDIO_DAEMON` non-zero PCM.
-  3. Real native Bilibili App (`tv.danmaku.bilianime`) playback verification:
-     `>=6.0s` cold launch, upright aspect & non-black feed check, taps the first
-     video card `(200, 300)` (`--from-shot-scale 2`) and dismisses any location
-     alert `(605, 535)`, captures consecutive playback frames for motion
-     (`mean_abs_diff`/`psnr_db`), and returns Home to trigger `StopIO` stereo
-     non-zero PCM in `ZIZHAN_AUDIO_DAEMON`.
-  4. Stock `Camera.app` -> shutter -> bottom-left thumbnail update -> tap
-     thumbnail -> `Photos.app` (`OBS-12`) using calibrated coordinates from
-     `run-wave-cam-burst-photos.py` (`shutter=(540, 904)`, `thumb=(441, 904)`,
-     `--from-shot-scale 2`, ROI `(414/1080, 877/958, 468/1080, 931/958)`).
-  5. Outer cover fold/unfold cycles + short `<1 W` deep-sleep power-key wake
-     (`OBS-01`), verifying outer/inner non-black frames and `ZIZHAN_DISPLAY_POWER`.
-  6. Core klog invariants (Wi-Fi DHCP, BT IBS, 1536 MiB GPU BO pool `fell_back=0`,
-     silent dry-run `PRM 42` + `dry=1` + `audio_output=0`), automatic
-     `zizhan-klog-doctor.py --strict` (`doctor.json`) and `zizhan-crash-triage.py`
-     (`crash-triage.json`), Phase 69 hardened `return_to_android_from_ios()`, and
-     1x clean `lan-rescue.py reboot` standby.
+  1. Orientation calibration (`wori=1` via `/api/input?op=accel` while calibrated
+     `--from-shot-scale 2` taps run, restored to `state=auto` before fold/sleep)
+     and incremental `X-Zizhan-Next-Seq` klog stitching (`klog-boot-early.txt` +
+     full un-wrapped `klog-delivery-gate.txt`) so `PRM 42` is never lost to 2 MiB
+     ring wrap and every pillar is audited on its own exact klog slice.
+  2. 18/18 stock + daily/Chinese app launch & non-black verification (`kumone`
+     fixed to `bundle:sb.moe.kumone`, `>=6.0s` cold-launch dwell for heavy
+     apps, adjacent cross-app diff + `UIKitApplication:<bundle>` spawn check,
+     plus deterministic pixel-verified SpringBoard alert detection & dismissal).
+  3. Real Safari Bilibili video playback (`OBS-13`): `12.0s` page load, alert
+     clearance before player tap `(340, 450)`, central video-canvas ROI excluding
+     top/bottom control bars with strict 2-consecutive-pair motion (`t1->t2` AND
+     `t2->t3`), and stage-sliced WebKit/VPU + `ZIZHAN_AUDIO_DAEMON` non-zero PCM.
+  4. Real native Bilibili App (`OBS-14`): `>=12.0s` cold launch + Splash-exit
+     feed-readiness check, alert clearance before card tap `(200, 300)` and on
+     player entry, central video-canvas ROI 2-consecutive-pair motion, and
+     stage-sliced `ZIZHAN_AUDIO_SESSION` / `ZIZHAN_BILI_AUDIO` + stereo PCM.
+  5. Stock `Camera.app` -> shutter `(540, 904)` -> stage-sliced new `PHOTO_EXIF`
+     + thumbnail ROI update -> tap `(441, 904)` -> `Photos.app` (`>=6.5s` dwell,
+     `OBS-12`) with pre-shutter alert clearance.
+  6. Outer cover fold/unfold cycles + Home 3s quiet dwell + short `<1 W` deep-
+     sleep power-key wake (`repeat-after-ms 12000`, `OBS-01`), core klog
+     invariants (`bo_pool_mib >= 1536 and bo_fell_back_max == 0`, Wi-Fi DHCP,
+     BT IBS, `PRM 42` + `dry=1`), `zizhan-klog-doctor.py --strict` (`doctor.json`),
+     `zizhan-crash-triage.py` (`crash-triage.json`), Phase 69 hardened
+     `return_to_android_from_ios()`, and 1x clean `lan-rescue.py reboot` standby.
 """
 from __future__ import annotations
 
@@ -77,7 +78,7 @@ STOCK_DAILY_APPS_10: tuple[tuple[str, str], ...] = (
 
 CHINESE_RESIDENCY_APPS_4: tuple[tuple[str, str], ...] = (
     ("xhs", "bundle:com.xingin.discover"),
-    ("kumone", "bundle:com.netease.cloudmusic"),
+    ("kumone", "bundle:sb.moe.kumone"),
     ("senplayer", "bundle:com.wuziqi.SenPlayer"),
     ("wechat", "bundle:com.tencent.xin"),
 )
@@ -94,18 +95,35 @@ DELIVERY_APPS_18: tuple[tuple[str, str], ...] = (
 )
 
 HEAVY_APP_SLUGS: frozenset[str] = frozenset(
-    {"bilibili", "xhs", "kumone", "senplayer", "wechat"}
+    {"bilibili", "xhs", "kumone", "senplayer", "wechat", "photos"}
 )
 
-# Verified Safari Bilibili playback URL & player coordinates (1080x958 scale=2 space)
+# 25-degree SLPI tilt vector locking unfolded inner panel into calibrated wori=1
+# (matches run-wave-obs15-16.py ccw90_25deg verified [4,1,3,2,4]; restored to auto before fold/sleep)
+WORI1_ACCEL_OVERRIDE: tuple[int, int, int] = (4145, 0, 8888)
+
+# SpringBoard two-button system alert (1080x958 scale=2 wori=1) dismiss hotzones:
+# Two-line alert ("打开定位服务来允许...确定你的位置"): bottom edge y=529, [取消] center (607, 508).
+# Three-line alert fallback: (605, 535).
+ALERT_DISMISS_2LINE_TAP: tuple[int, int] = (607, 508)
+ALERT_DISMISS_3LINE_TAP: tuple[int, int] = (605, 535)
+
+# Verified Safari Bilibili playback URL & player coordinates (1080x958 scale=2 wori=1 space)
 DEFAULT_SAFARI_VIDEO_URL = "https://www.bilibili.com/video/BV1GJ411x7h7/"
 SAFARI_PLAYER_TAP = (340, 450)
-SAFARI_VIDEO_ROI_NORM: tuple[float, float, float, float] = (0.02, 0.28, 0.62, 0.67)
+# Central video canvas strictly excluding top "+ 关注" overlay (y<=0.33) & bottom control bar (y>=0.59)
+SAFARI_VIDEO_ROI_NORM: tuple[float, float, float, float] = (0.08, 0.34, 0.56, 0.57)
 
-# Verified native Bilibili App playback coordinates from run-wave-phase53-v41.py (scale=2 space)
+# Verified native Bilibili App playback coordinates (1080x958 scale=2 wori=1 space)
 BILI_FIRST_CARD_TAP = (200, 300)
-BILI_ALERT_DISMISS_TAP = (605, 535)
-BILI_VIDEO_ROI_NORM: tuple[float, float, float, float] = (0.04, 0.08, 0.96, 0.72)
+BILI_ALERT_DISMISS_TAP = ALERT_DISMISS_2LINE_TAP
+# Player overlay reveal & pixel-measured '<' back chevron (from 03-bili-02-pre-dismiss.png) to stop IJKPlayer audio cleanly
+BILI_PLAYER_CENTER_TAP = (340, 200)
+BILI_PLAYER_BACK_TAP = (28, 48)
+# Top-left video card ROI used to verify Bilibili has exited Splash/Loading into recommendation feed
+BILI_FEED_CARD1_ROI_NORM: tuple[float, float, float, float] = (0.02, 0.10, 0.33, 0.34)
+# Central iPad player canvas excluding right related-video list (x>=0.63), comments (y>=0.42), and bars
+BILI_VIDEO_ROI_NORM: tuple[float, float, float, float] = (0.14, 0.08, 0.50, 0.36)
 
 # Verified stock Camera.app -> Photos.app coordinates from run-wave-cam-burst-photos.py (scale=2 space)
 CAM_BTN_SHUTTER = (540, 904)
@@ -116,6 +134,9 @@ CAM_THUMB_ROI_NORM: tuple[float, float, float, float] = (
     468 / 1080.0,
     931 / 958.0,
 )
+PHOTOS_COLD_DWELL_S = 6.5
+SAFARI_LOAD_DWELL_S = 12.0
+BILI_COLD_DWELL_S = 12.0
 
 REQUIRED_SIBLING_TOOLS: tuple[str, ...] = (
     "zctl.py",
@@ -147,6 +168,7 @@ RE_AUDIO_DRY_1 = re.compile(
 RE_AUDIO_LIVE_FORBIDDEN = re.compile(
     r"(?:ZIZHAN_AUDIO_DAEMON_AMP:\s+armed\s+dry=0\b|\baudio_output=1\b)"
 )
+RE_AUDIO_SESSION_START = re.compile(r"ZIZHAN_AUDIO_DAEMON:\s+session=(\d+)\s+start\b")
 RE_AUDIO_SESSION_PASS = re.compile(
     r"ZIZHAN_AUDIO_DAEMON:\s+session=(\d+)\s+PASS\s+has_out=(\d+).*?"
     r"nonzero=(\d+).*?(?:max_lr=(\d+)/(\d+)|max_abs=(\d+)).*?starved=(\d+)"
@@ -157,7 +179,10 @@ RE_VPU_ACTIVE = re.compile(
 RE_WEBKIT_OR_MEDIA = re.compile(
     r"(?:WebKit|mediaplaybackd|ZIZHAN_VPU_VT:|ZIZHAN_VPU_SERVICE:\s+PM_ACTIVE)"
 )
-RE_BILI_AUDIO = re.compile(r"ZIZHAN_BILI_AUDIO:\s+setActive=1\b[^\n]*\bok=1\b")
+RE_BILI_AUDIO = re.compile(
+    r"(?:ZIZHAN_BILI_AUDIO:\s+setActive=1\b[^\n]*\bok=1\b"
+    r"|ZIZHAN_AUDIO_SESSION:\s+bili-universal\s+setActive=1\b[^\n]*\bok=1\b)"
+)
 RE_BILI_COMPAT = re.compile(r"ZIZHAN_BILI_COMPAT:")
 RE_CAM_OPEN_PASS = re.compile(r"ZIZHAN_CAM_STREAM:\s+OPEN\s+PASS\b")
 RE_CAM_PHOTO_EXIF = re.compile(r"PHOTO_EXIF\b")
@@ -167,6 +192,14 @@ RE_OBS01_WAKE_120HZ = re.compile(r"ZIZHAN_DISPLAY_POWER:\s+wake-120hz\b[^\n]*\br
 RE_SLEEP_ASLEEP_MS = re.compile(r"\basleep_ms=(\d+)")
 RE_HEALTH_CRASHES = re.compile(r"\bCrashes:\s*(\d+)")
 RE_HEALTH_FAIL = re.compile(r"verdict\s*[:=]\s*FAIL\b", re.IGNORECASE)
+RE_UIKIT_SPAWN = re.compile(
+    r"UIKitApplication:([A-Za-z0-9_.\-]+)\[[^\]]+\][^\n]*service spawned with pid (\d+)"
+)
+RE_ORIENT_STATUS = re.compile(
+    r"Zizhan scene18:\s+(?:orient-status|boot orient state)\s+"
+    r"locked=(-?\d+)\s+lock_ori=(-?\d+)\s+active_ori=(-?\d+)"
+    r"(?:\s+cc_state=(-?\d+))?(?:\s+healed=(\d+))?(?:\s+fold_flag=(\d+))?"
+)
 
 
 def now_cst() -> str:
@@ -265,6 +298,7 @@ def verify_silent_image(
         "cam_ife0_enabled": False,
         "outer_native_mode": 0,
         "pong_autoreset_s": None,
+        "sleep_wake_s": 0,
         "cmdline_bytes": None,
     }
     if not image_path.is_file():
@@ -328,6 +362,11 @@ def verify_silent_image(
             meta["pong_autoreset_s"] = ar_s
             if ar_s <= 0:
                 return False, f"forbidden unbounded {tok} in unattended image", meta
+        if tok.startswith("zizhan_sleep_wake_s=") or tok.startswith("platform-sleep-wake-after="):
+            try:
+                meta["sleep_wake_s"] = max(0, int(tok.split("=", 1)[1], 0))
+            except ValueError:
+                return False, f"malformed sleep wake token {tok}", meta
 
     if meta["pong_autoreset_s"] is None:
         return False, "missing bounded pong_autoreset=<sec> token", meta
@@ -587,14 +626,242 @@ def compute_frame_motion(
     }
 
 
+def detect_system_alert(path: Path) -> dict[str, Any]:
+    """Detect a centered iOS SpringBoard two-button system alert in a scale=2 wori=1 PNG.
+
+    Checks three independent structural features of SBAlertItemsController dialogs:
+      1. Full-card horizontal separator above the button bar (x=0.384..0.616, y=0.45..0.60)
+      2. Centered vertical button divider (x~=0.50) below the horizontal separator
+      3. iOS system-blue accent button labels in both left and right halves
+    Returns exact scale=2 `[取消]` right-button tap coordinates derived from `sep_y`.
+    """
+    path = Path(path)
+    try:
+        w, h, rgb = decode_png_rgb(path)
+    except Exception as exc:
+        return {"detected": False, "error": f"decode_error:{exc}"}
+
+    if w < 100 or h < 80 or w < h:
+        return {"detected": False, "width": w, "height": h, "reason": "non_inner_geometry"}
+
+    x_left = max(2, int(round(0.384 * w)))
+    x_right = min(w - 3, int(round(0.616 * w)))
+    y_min = max(2, int(round(0.45 * h)))
+    y_max = min(h - 10, int(round(0.60 * h)))
+    step_x = max(1, (x_right - x_left) // 84)
+
+    best_sep_y = 0
+    best_sep_hits = 0
+    best_sep_total = 1
+    for y in range(y_min, y_max):
+        row = y * w * 3
+        pr = (y - 1) * w * 3
+        nr = (y + 1) * w * 3
+        hits = 0
+        total = 0
+        for x in range(x_left, x_right, step_x):
+            off = x * 3
+            r = rgb[row + off]
+            rp = rgb[pr + off]
+            rn = rgb[nr + off]
+            if (r - rp >= 6 and r - rn >= 6) or (rp - r >= 6 and rn - r >= 6):
+                hits += 1
+            total += 1
+        if hits > best_sep_hits:
+            best_sep_y = y
+            best_sep_hits = hits
+            best_sep_total = max(1, total)
+
+    sep_ratio = best_sep_hits / float(best_sep_total)
+    if sep_ratio < 0.65:
+        return {
+            "detected": False,
+            "width": w,
+            "height": h,
+            "sep_y": best_sep_y,
+            "sep_ratio": round(sep_ratio, 3),
+        }
+
+    btn_h = max(8, int(round(0.045 * h)))
+    vy0 = min(h - 2, best_sep_y + max(2, int(round(0.003 * h))))
+    vy1 = min(h - 1, best_sep_y + max(6, int(round(0.040 * h))))
+    mid_x = w // 2
+    dx_nb = max(1, int(round(0.002 * w)))
+    vdiv_hits = 0
+    vdiv_total = max(1, vy1 - vy0)
+    for y in range(vy0, vy1):
+        row = y * w * 3
+        matched = False
+        for x in (mid_x - 1, mid_x, mid_x + 1):
+            if x - dx_nb < 0 or x + dx_nb >= w:
+                continue
+            r = rgb[row + x * 3]
+            rl = rgb[row + (x - dx_nb) * 3]
+            rr = rgb[row + (x + dx_nb) * 3]
+            if (r - rl >= 6 and r - rr >= 6) or (rl - r >= 6 and rr - r >= 6):
+                matched = True
+                break
+        if matched:
+            vdiv_hits += 1
+    vdiv_ratio = vdiv_hits / float(vdiv_total)
+
+    by0 = min(h - 1, best_sep_y + 2)
+    by1 = min(h, best_sep_y + btn_h)
+    lx0 = max(0, int(round(0.385 * w)))
+    lx1 = max(lx0 + 1, int(round(0.495 * w)))
+    rx0 = max(lx1 + 1, int(round(0.505 * w)))
+    rx1 = min(w, int(round(0.615 * w)))
+    bl = 0
+    br = 0
+    for y in range(by0, by1):
+        row = y * w * 3
+        for x in range(lx0, lx1):
+            off = row + x * 3
+            r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+            if b >= 140 and (b - r) >= 50 and g >= 60:
+                bl += 1
+        for x in range(rx0, rx1):
+            off = row + x * 3
+            r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+            if b >= 140 and (b - r) >= 50 and g >= 60:
+                br += 1
+
+    half_area = max(1, (by1 - by0) * max(1, lx1 - lx0))
+    min_blue = max(2, int(round(0.010 * half_area)))
+    detected = sep_ratio >= 0.65 and vdiv_ratio >= 0.50 and bl >= min_blue and br >= min_blue
+
+    # Map detected right-button center into 1080x958 scale=2 tap space
+    tap_x = int(round(0.562 * 1080.0))
+    tap_y_raw = best_sep_y + max(3, int(round(0.023 * h)))
+    tap_y = min(957, int(round(tap_y_raw * (958.0 / float(h)))))
+    return {
+        "detected": detected,
+        "width": w,
+        "height": h,
+        "sep_y": best_sep_y,
+        "sep_ratio": round(sep_ratio, 3),
+        "vdiv_ratio": round(vdiv_ratio, 3),
+        "blue_left": bl,
+        "blue_right": br,
+        "tap_xy": (tap_x, tap_y),
+    }
+
+
+def dismiss_system_alerts(
+    *,
+    capture_fn: Callable[[str], tuple[Path, dict[str, Any]]],
+    tap_fn: Callable[[tuple[int, int]], Any],
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    label: str,
+    initial_shot: tuple[Path, dict[str, Any]] | None = None,
+    max_attempts: int = 3,
+) -> dict[str, Any]:
+    """Deterministically detect and dismiss SpringBoard system alerts without blind screen taps."""
+    events: list[dict[str, Any]] = []
+    dismissed_count = 0
+    if initial_shot is not None:
+        cur_path, cur_info = initial_shot
+    else:
+        cur_path, cur_info = capture_fn(f"{label}-alert-probe.png")
+
+    det = detect_system_alert(cur_path)
+    attempts = 0
+    tried_taps: list[tuple[int, int]] = []
+    while det.get("detected") and attempts < max_attempts:
+        attempts += 1
+        if attempts == 1:
+            tap_xy = tuple(det.get("tap_xy") or ALERT_DISMISS_2LINE_TAP)
+        elif attempts == 2:
+            tap_xy = ALERT_DISMISS_2LINE_TAP if ALERT_DISMISS_2LINE_TAP not in tried_taps else ALERT_DISMISS_3LINE_TAP
+        else:
+            tap_xy = ALERT_DISMISS_3LINE_TAP
+        tried_taps.append((int(tap_xy[0]), int(tap_xy[1])))
+        tap_fn((int(tap_xy[0]), int(tap_xy[1])))
+        sleep_fn(1.0)
+        cur_path, cur_info = capture_fn(f"{label}-alert-dismiss-{attempts}.png")
+        post_det = detect_system_alert(cur_path)
+        cleared = not bool(post_det.get("detected"))
+        if cleared:
+            dismissed_count += 1
+        events.append(
+            {
+                "attempt": attempts,
+                "pre_sep_y": det.get("sep_y"),
+                "tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
+                "post_detected": bool(post_det.get("detected")),
+                "post_sep_y": post_det.get("sep_y"),
+                "post_shot": cur_path.name,
+            }
+        )
+        det = post_det
+
+    return {
+        "label": label,
+        "attempts": attempts,
+        "dismissed_count": dismissed_count,
+        "remaining_alert": bool(det.get("detected")),
+        "clean_path": cur_path,
+        "clean_info": cur_info,
+        "events": events,
+    }
+
+
+def is_bili_feed_ready(
+    path: Path,
+    *,
+    roi_norm: tuple[float, float, float, float] = BILI_FEED_CARD1_ROI_NORM,
+    min_sat_ratio: float = 0.08,
+    min_edge_ratio: float = 0.04,
+) -> dict[str, Any]:
+    """Check whether native Bilibili App has exited uniform Splash/Loading into colorful video cards."""
+    try:
+        w, h, rgb = decode_png_rgb(Path(path))
+    except Exception as exc:
+        return {"ready": False, "error": f"decode_error:{exc}"}
+    x0 = max(0, min(w - 1, int(round(roi_norm[0] * w))))
+    y0 = max(0, min(h - 1, int(round(roi_norm[1] * h))))
+    x1 = max(x0 + 4, min(w, int(round(roi_norm[2] * w))))
+    y1 = max(y0 + 2, min(h, int(round(roi_norm[3] * h))))
+    step = max(1, min((x1 - x0) // 100, (y1 - y0) // 70))
+    sat = 0
+    edge = 0
+    total = 0
+    for y in range(y0, y1, step):
+        row = y * w * 3
+        for x in range(x0, x1 - step, step):
+            off = row + x * 3
+            r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+            rn = rgb[row + (x + step) * 3]
+            mx = r if r >= g and r >= b else (g if g >= b else b)
+            mn = r if r <= g and r <= b else (g if g <= b else b)
+            if mx - mn >= 24:
+                sat += 1
+            if abs(r - rn) >= 12:
+                edge += 1
+            total += 1
+    sat_ratio = sat / float(max(1, total))
+    edge_ratio = edge / float(max(1, total))
+    return {
+        "ready": sat_ratio >= min_sat_ratio and edge_ratio >= min_edge_ratio,
+        "sat_ratio": round(sat_ratio, 4),
+        "edge_ratio": round(edge_ratio, 4),
+    }
+
+
 def evaluate_motion_sequence(
     frame_paths: list[Path],
     *,
     roi_norm: tuple[float, float, float, float] | None = None,
     min_mean_abs_diff: float = 1.5,
     max_psnr_db: float = 42.0,
+    min_moving_pairs: int = 2,
 ) -> dict[str, Any]:
-    """Evaluate consecutive playback frames for non-black content and real video motion."""
+    """Evaluate consecutive playback frames for non-black content and sustained real video motion.
+
+    Requires at least `min_moving_pairs` (default 2 for 3-frame t1->t2->t3 sequences)
+    distinct consecutive frame pairs to exceed pixel-motion thresholds inside the central
+    video ROI, rejecting one-shot control-bar fade-ins or static 00:00 placeholders.
+    """
     frame_info = [analyze_png(p, roi_norm=roi_norm) for p in frame_paths]
     pairs: list[dict[str, Any]] = []
     for idx in range(len(frame_paths) - 1):
@@ -610,13 +877,15 @@ def evaluate_motion_sequence(
         and float(p.get("mean_abs_diff", 0.0)) >= min_mean_abs_diff
         and float(p.get("psnr_db", 99.0)) <= max_psnr_db
     ]
+    req_pairs = max(1, int(min_moving_pairs))
     max_diff = max((float(p.get("mean_abs_diff", 0.0)) for p in pairs if p.get("ok")), default=0.0)
     min_psnr = min((float(p.get("psnr_db", 99.0)) for p in pairs if p.get("ok")), default=99.0)
     return {
-        "ok": len(frame_paths) >= 2 and nonblack_count == len(frame_paths) and len(moving_pairs) >= 1,
+        "ok": len(frame_paths) >= (req_pairs + 1) and nonblack_count == len(frame_paths) and len(moving_pairs) >= req_pairs,
         "frames_total": len(frame_paths),
         "frames_nonblack": nonblack_count,
         "moving_pairs": len(moving_pairs),
+        "min_moving_pairs_required": req_pairs,
         "max_mean_abs_diff": round(max_diff, 3),
         "min_psnr_db": round(min_psnr, 2),
         "frames": frame_info,
@@ -624,8 +893,183 @@ def evaluate_motion_sequence(
     }
 
 
+def parse_last_orient_status(klog_text: str) -> dict[str, int] | None:
+    """Return the latest parsed `Zizhan scene18: orient-status|boot orient state` record."""
+    matches = list(RE_ORIENT_STATUS.finditer(klog_text or ""))
+    if not matches:
+        return None
+    m = matches[-1]
+    return {
+        "locked": int(m.group(1)),
+        "lock_ori": int(m.group(2)),
+        "active_ori": int(m.group(3)),
+        "cc_state": int(m.group(4)) if m.group(4) is not None else -1,
+        "healed": int(m.group(5)) if m.group(5) is not None else 0,
+        "fold_flag": int(m.group(6)) if m.group(6) is not None else -1,
+    }
+
+
+def extract_expected_bundle_id(target: str) -> str:
+    """Resolve expected iOS bundle ID from a DELIVERY_APPS_18 target spec or Safari URL."""
+    t = (target or "").strip()
+    if t.startswith("bundle:"):
+        return t[len("bundle:") :]
+    if t.startswith("http://") or t.startswith("https://"):
+        return "com.apple.mobilesafari"
+    return t
+
+
+def parse_audio_sessions(klog_text: str) -> dict[str, Any]:
+    """Parse ZIZHAN_AUDIO_DAEMON PASS sessions from a full or stage-sliced klog string."""
+    text = klog_text or ""
+    audio_sessions: list[dict[str, Any]] = []
+    for m in RE_AUDIO_SESSION_PASS.finditer(text):
+        lr_l = int(m.group(4)) if m.group(4) is not None else int(m.group(6))
+        lr_r = int(m.group(5)) if m.group(5) is not None else int(m.group(6))
+        audio_sessions.append(
+            {
+                "session": int(m.group(1)),
+                "has_out": int(m.group(2)),
+                "nonzero": int(m.group(3)),
+                "max_l": lr_l,
+                "max_r": lr_r,
+                "starved": int(m.group(7)),
+            }
+        )
+    nonzero_pcm_sessions = [
+        s for s in audio_sessions if s["has_out"] >= 1 and s["nonzero"] > 0 and (s["max_l"] > 0 or s["max_r"] > 0)
+    ]
+    stereo_pcm_sessions = [
+        s for s in nonzero_pcm_sessions if s["max_l"] > 0 and s["max_r"] > 0
+    ]
+    return {
+        "ok": len(nonzero_pcm_sessions) >= 1,
+        "stereo_ok": len(stereo_pcm_sessions) >= 1,
+        "session_starts": len(RE_AUDIO_SESSION_START.findall(text)),
+        "sessions_total": len(audio_sessions),
+        "nonzero_sessions": len(nonzero_pcm_sessions),
+        "stereo_sessions": len(stereo_pcm_sessions),
+        "sessions": audio_sessions[-10:],
+    }
+
+
+def analyze_stage_klog_safari(stage_klog: str) -> dict[str, Any]:
+    """Audit Safari stage klog slice for WebKit/VPU activity and Safari's own non-zero PCM."""
+    text = stage_klog or ""
+    pcm = parse_audio_sessions(text)
+    vpu_hits = len(RE_VPU_ACTIVE.findall(text))
+    webkit_hits = len(RE_WEBKIT_OR_MEDIA.findall(text))
+    return {
+        "bytes": len(text),
+        "webkit_media_hits": webkit_hits,
+        "vpu_active_count": vpu_hits,
+        "audio_pcm": pcm,
+        "ok": webkit_hits >= 1 and bool(pcm.get("ok")),
+    }
+
+
+def analyze_stage_klog_bilibili(stage_klog: str) -> dict[str, Any]:
+    """Audit native Bilibili stage klog slice for Bilibili audio activation and stereo non-zero PCM."""
+    text = stage_klog or ""
+    pcm = parse_audio_sessions(text)
+    bili_audio_hits = len(RE_BILI_AUDIO.findall(text))
+    bili_compat_hits = len(RE_BILI_COMPAT.findall(text))
+    return {
+        "bytes": len(text),
+        "bili_audio_active_hits": bili_audio_hits,
+        "bili_compat_hits": bili_compat_hits,
+        "audio_pcm": pcm,
+        "ok": bool(pcm.get("stereo_ok")) and (bili_audio_hits >= 1 or bili_compat_hits >= 1),
+    }
+
+
+def analyze_stage_klog_camera(stage_klog: str) -> dict[str, Any]:
+    """Audit Camera->Photos stage klog slice for fresh PHOTO_EXIF (never conflating CompatSuite)."""
+    text = stage_klog or ""
+    open_pass = len(RE_CAM_OPEN_PASS.findall(text))
+    photo_exif = len(RE_CAM_PHOTO_EXIF.findall(text))
+    imx_locked = len(RE_CAM_IMX766_LOCKED.findall(text))
+    return {
+        "bytes": len(text),
+        "open_pass_count": open_pass,
+        "photo_exif_count": photo_exif,
+        "imx766_locked_count": imx_locked,
+        "ok": open_pass >= 1 and photo_exif >= 1,
+    }
+
+
+class IncrementalKlogCollector:
+    """Lossless incremental klog stitcher using debugd `X-Zizhan-Next-Seq` cursors.
+
+    Pulling early after boot and between every major pillar prevents the 2 MiB kernel
+    console ring from wrapping away early boot invariants (`ZIZHAN_AUDIO_PRM: mode=42`,
+    `ZIZHAN_DAILY`) while providing exact byte-offset stage slices for per-pillar auditing.
+    """
+
+    def __init__(
+        self,
+        fetch_chunk_fn: Callable[[int, int], tuple[bytes, int, int, int]],
+        *,
+        max_chunk_bytes: int = 65536,
+    ) -> None:
+        self._fetch_chunk = fetch_chunk_fn
+        self._max_chunk_bytes = max_chunk_bytes
+        self.next_seq: int = 0
+        self.total_seq: int = 0
+        self.dropped_total: int = 0
+        self.pulls: int = 0
+        self._buf = bytearray()
+        self.marks: dict[str, int] = {}
+
+    def pull(self, *, max_chunks: int = 128) -> int:
+        """Pull all unread console bytes starting from `self.next_seq`."""
+        self.pulls += 1
+        added = 0
+        for _ in range(max_chunks):
+            raw, nseq, tseq, dropped = self._fetch_chunk(self.next_seq, self._max_chunk_bytes)
+            if dropped > 0:
+                self.dropped_total += dropped
+            if raw:
+                self._buf.extend(raw)
+                added += len(raw)
+            self.total_seq = max(self.total_seq, tseq)
+            if nseq <= self.next_seq:
+                break
+            self.next_seq = nseq
+            if nseq >= tseq:
+                break
+        return added
+
+    def mark(self, name: str, *, pull_first: bool = True) -> int:
+        if pull_first:
+            self.pull()
+        off = len(self._buf)
+        self.marks[name] = off
+        return off
+
+    def slice_text(self, start_off: int, end_off: int | None = None) -> str:
+        end = len(self._buf) if end_off is None else end_off
+        return bytes(self._buf[max(0, start_off) : max(0, end)]).decode("latin-1", errors="replace")
+
+    def full_bytes(self) -> bytes:
+        return bytes(self._buf)
+
+    def full_text(self) -> str:
+        return bytes(self._buf).decode("latin-1", errors="replace")
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "total_bytes": len(self._buf),
+            "next_seq": self.next_seq,
+            "total_seq": self.total_seq,
+            "pulls": self.pulls,
+            "dropped_total": self.dropped_total,
+            "marks": dict(self.marks),
+        }
+
+
 def analyze_delivery_klog(klog_text: str) -> dict[str, Any]:
-    """Extract Wi-Fi DHCP, BT IBS, GPU BO pool, audio dry-run/PCM, VPU, Camera, and OBS-01 metrics."""
+    """Extract Wi-Fi DHCP, BT IBS, GPU BO pool, audio dry-run/PCM, VPU, Camera, spawns, and OBS-01."""
     text = klog_text or ""
 
     dhcp_matches = list(RE_WIFI_DHCP_ACK.finditer(text))
@@ -658,33 +1102,16 @@ def analyze_delivery_klog(klog_text: str) -> dict[str, Any]:
         bo_fell_back_max = max(bo_fell_back_max, int(m.group(5)))
         if m.group(6) is not None:
             bo_scattered_max = max(bo_scattered_max, int(m.group(6)))
-    bo_pool_ok = bool(bo_matches) and bo_pool_mib >= 1536 and bo_fell_back_max == 0 and bo_scattered_max == 0
+    # Align with run-wave-tier2-apps15.py: allow normal early scatter-gather (+7 spans), require fell_back==0
+    bo_pool_ok = bool(bo_matches) and bo_pool_mib >= 1536 and bo_fell_back_max == 0
 
     prm42_seen = bool(RE_AUDIO_PRM_42.search(text))
     dry1_seen = bool(RE_AUDIO_DRY_1.search(text))
     live_audio_forbidden_hits = len(RE_AUDIO_LIVE_FORBIDDEN.findall(text))
     silence_invariant_ok = prm42_seen and dry1_seen and live_audio_forbidden_hits == 0
 
-    audio_sessions: list[dict[str, Any]] = []
-    for m in RE_AUDIO_SESSION_PASS.finditer(text):
-        lr_l = int(m.group(4)) if m.group(4) is not None else int(m.group(6))
-        lr_r = int(m.group(5)) if m.group(5) is not None else int(m.group(6))
-        audio_sessions.append(
-            {
-                "session": int(m.group(1)),
-                "has_out": int(m.group(2)),
-                "nonzero": int(m.group(3)),
-                "max_l": lr_l,
-                "max_r": lr_r,
-                "starved": int(m.group(7)),
-            }
-        )
-    nonzero_pcm_sessions = [
-        s for s in audio_sessions if s["has_out"] >= 1 and s["nonzero"] > 0 and (s["max_l"] > 0 or s["max_r"] > 0)
-    ]
-    stereo_pcm_sessions = [
-        s for s in nonzero_pcm_sessions if s["max_l"] > 0 and s["max_r"] > 0
-    ]
+    audio_pcm = parse_audio_sessions(text)
+    spawned_bundles = sorted({m.group(1) for m in RE_UIKIT_SPAWN.finditer(text)})
 
     vpu_active_count = len(RE_VPU_ACTIVE.findall(text))
     webkit_media_hits = len(RE_WEBKIT_OR_MEDIA.findall(text))
@@ -725,14 +1152,8 @@ def analyze_delivery_klog(klog_text: str) -> dict[str, Any]:
             "amp_dry1_seen": dry1_seen,
             "live_audio_forbidden_hits": live_audio_forbidden_hits,
         },
-        "audio_pcm": {
-            "ok": len(nonzero_pcm_sessions) >= 1,
-            "stereo_ok": len(stereo_pcm_sessions) >= 1,
-            "sessions_total": len(audio_sessions),
-            "nonzero_sessions": len(nonzero_pcm_sessions),
-            "stereo_sessions": len(stereo_pcm_sessions),
-            "sessions": audio_sessions[-10:],
-        },
+        "audio_pcm": audio_pcm,
+        "spawned_bundles": spawned_bundles,
         "video_pipeline": {
             "vpu_active_count": vpu_active_count,
             "webkit_media_hits": webkit_media_hits,
@@ -777,22 +1198,46 @@ def evaluate_delivery_gate_verdict(
     apps_ok = int(apps_18_report.get("nonblack_ok") or 0)
     if apps_total < 18 or apps_ok < apps_total:
         reasons.append(f"apps_18_incomplete:{apps_ok}/{apps_total}")
+    missing_spawns = list(apps_18_report.get("missing_spawns") or [])
+    if missing_spawns:
+        reasons.append(f"apps_18_missing_spawns:{','.join(missing_spawns)}")
+    transition_failed = list(apps_18_report.get("transition_failed") or [])
+    if transition_failed:
+        reasons.append(f"apps_18_transition_stale:{','.join(transition_failed)}")
 
     safari_motion = safari_av.get("motion") or {}
     if not safari_motion.get("ok"):
         reasons.append(
-            f"safari_video_no_motion:diff={safari_motion.get('max_mean_abs_diff')},psnr={safari_motion.get('min_psnr_db')}"
+            f"safari_video_no_motion:pairs={safari_motion.get('moving_pairs')},"
+            f"diff={safari_motion.get('max_mean_abs_diff')},psnr={safari_motion.get('min_psnr_db')}"
         )
-    if int((klog_invariants.get("video_pipeline") or {}).get("webkit_media_hits") or 0) < 1:
+    safari_stage = safari_av.get("stage_klog")
+    if isinstance(safari_stage, dict):
+        if int(safari_stage.get("webkit_media_hits") or 0) < 1:
+            reasons.append("safari_stage_webkit_or_vpu_missing")
+        if not (safari_stage.get("audio_pcm") or {}).get("ok"):
+            reasons.append(
+                f"safari_stage_audio_pcm_missing:nonzero={(safari_stage.get('audio_pcm') or {}).get('nonzero_sessions')}"
+            )
+    elif int((klog_invariants.get("video_pipeline") or {}).get("webkit_media_hits") or 0) < 1:
         reasons.append("safari_webkit_or_vpu_missing_in_klog")
 
     bili_motion = bilibili_av.get("motion") or {}
     if not bili_motion.get("ok"):
         reasons.append(
-            f"bilibili_video_no_motion:diff={bili_motion.get('max_mean_abs_diff')},psnr={bili_motion.get('min_psnr_db')}"
+            f"bilibili_video_no_motion:pairs={bili_motion.get('moving_pairs')},"
+            f"diff={bili_motion.get('max_mean_abs_diff')},psnr={bili_motion.get('min_psnr_db')}"
         )
     if not bilibili_av.get("upright_aspect_ok", False):
         reasons.append("bilibili_aspect_ratio_invalid")
+    bili_stage = bilibili_av.get("stage_klog")
+    if isinstance(bili_stage, dict):
+        if not (bili_stage.get("audio_pcm") or {}).get("stereo_ok"):
+            reasons.append(
+                f"bilibili_stage_stereo_pcm_missing:stereo={(bili_stage.get('audio_pcm') or {}).get('stereo_sessions')}"
+            )
+        if int(bili_stage.get("bili_audio_active_hits") or 0) < 1 and int(bili_stage.get("bili_compat_hits") or 0) < 1:
+            reasons.append("bilibili_stage_audio_or_compat_missing")
 
     audio_pcm = klog_invariants.get("audio_pcm") or {}
     if not audio_pcm.get("ok") or not audio_pcm.get("stereo_ok"):
@@ -808,6 +1253,12 @@ def evaluate_delivery_gate_verdict(
         reasons.append(
             f"camera_thumb_to_photos_failed:opened={camera_photos.get('photos_opened')},via={camera_photos.get('opened_via')}"
         )
+    cam_stage = camera_photos.get("stage_klog")
+    if isinstance(cam_stage, dict):
+        if int(cam_stage.get("photo_exif_count") or 0) < 1:
+            reasons.append("camera_stage_photo_exif_missing")
+        if int(cam_stage.get("open_pass_count") or 0) < 1:
+            reasons.append("camera_stage_open_pass_missing")
     if require_cam_ife0_lock and int((klog_invariants.get("camera") or {}).get("imx766_locked_count") or 0) < 1:
         reasons.append("cam_ife0_imx766_lock_missing")
 
@@ -1019,7 +1470,7 @@ def _run_gate_postprocessors(
 def main(argv: list[str] | None = None) -> int:
     src = DEFAULT_SRC
     default_img = src / "out/phase86-v62-obs15-16-silent/pong-xnu-initial.img"
-    default_out = src / "work/ipa-compat-1210/wave-phase87-delivery-gate"
+    default_out = src / "work/ipa-compat-1210/wave-phase88-delivery-gate"
     default_stock = src.parent / "backup/2026-11-21-m3/boot_b.stock.img"
 
     ap = argparse.ArgumentParser(description=__doc__)
@@ -1191,11 +1642,112 @@ def main(argv: list[str] | None = None) -> int:
         host = _discover(130.0)
         summary["debugd_host"] = host
         print("[debugd]", host, flush=True)
+        tok = zctl_mod.load_token(argparse.Namespace(token_file=None), src)
+        cli_box: list[Any] = [zctl_mod.ZizhanClient(host, 8089, tok, 25.0)]
+        accel_overridden = False
+
+        def _refresh_cli(h: str) -> None:
+            cli_box[0] = zctl_mod.ZizhanClient(h, 8089, tok, 25.0)
+
+        def _req(method: str, path: str, params: dict[str, Any] | None = None) -> tuple[int, str]:
+            st_c, _, body = cli_box[0].request(method, path, params)
+            return st_c, body.decode("utf-8", errors="replace")
+
+        def _fetch_klog_chunk(since: int, max_bytes: int) -> tuple[bytes, int, int, int]:
+            try:
+                _, hdrs, raw = cli_box[0].request("GET", "/api/klog", {"since": since, "zone": 0, "max": max_bytes})
+                nseq = int(hdrs.get("x-zizhan-next-seq") or (since + len(raw)))
+                tseq = int(hdrs.get("x-zizhan-total-seq") or nseq)
+                dropped = int(hdrs.get("x-zizhan-dropped") or 0)
+                return raw, nseq, tseq, dropped
+            except BaseException as exc:
+                print(f"[klog-pull-warn] since={since}: {exc}", flush=True)
+                return b"", since, since, 0
+
+        klog_collector = IncrementalKlogCollector(_fetch_klog_chunk)
+        system_alerts_log: list[dict[str, Any]] = []
+
+        def _dismiss_alerts(label: str, initial_shot: tuple[Path, dict[str, Any]] | None = None) -> dict[str, Any]:
+            res = dismiss_system_alerts(
+                capture_fn=lambda nm: _shot(host, nm),
+                tap_fn=lambda xy: _tap_scale2(host, xy),
+                sleep_fn=time.sleep,
+                label=label,
+                initial_shot=initial_shot,
+                max_attempts=3,
+            )
+            system_alerts_log.append(
+                {
+                    "label": res["label"],
+                    "attempts": res["attempts"],
+                    "dismissed_count": res["dismissed_count"],
+                    "remaining_alert": res["remaining_alert"],
+                    "events": res["events"],
+                }
+            )
+            if res["attempts"] > 0:
+                print(
+                    f"[alert] {label} attempts={res['attempts']} dismissed={res['dismissed_count']} "
+                    f"remaining={res['remaining_alert']}",
+                    flush=True,
+                )
+            return res
+
+        def _query_orient_status(wait_s: float = 0.8) -> dict[str, int] | None:
+            try:
+                _req("POST", "/api/open", {"target": "orient-status"})
+            except BaseException:
+                _zctl(host, "open", "orient-status", timeout=15.0)
+            time.sleep(wait_s)
+            klog_collector.pull()
+            return parse_last_orient_status(klog_collector.full_text())
+
+        def _wait_stage_audio_pass(stage_start_off: int, *, min_wait_s: float = 3.5, max_wait_s: float = 10.0) -> dict[str, Any]:
+            t0 = time.monotonic()
+            time.sleep(min_wait_s)
+            pcm = parse_audio_sessions("")
+            nudged = False
+            while True:
+                klog_collector.pull()
+                pcm = parse_audio_sessions(klog_collector.slice_text(stage_start_off))
+                if pcm.get("ok"):
+                    return pcm
+                elapsed = time.monotonic() - t0
+                if elapsed >= max_wait_s:
+                    return pcm
+                if not nudged and elapsed >= 6.0:
+                    _zctl(host, "key", "home", timeout=15.0)
+                    nudged = True
+                time.sleep(1.0)
+
         time.sleep(4.0)
         _zctl(host, "keepalive", "360", timeout=15.0)
         _zctl(host, "open", "unlock", timeout=15.0)
         time.sleep(2.5)
-        _shot(host, "00-home-unlocked.png")
+
+        # B4: Capture early boot klog immediately before 18 heavy apps can wrap the 2 MiB console ring
+        klog_collector.pull()
+        early_bytes = klog_collector.full_bytes()
+        (out_dir / "klog-boot-early.txt").write_bytes(early_bytes)
+        klog_collector.mark("boot_early_end", pull_first=False)
+        print(f"[klog-early] bytes={len(early_bytes)} next_seq={klog_collector.next_seq}", flush=True)
+
+        # B3: Check boot orientation and lock unfolded panel into calibrated wori=1 via /api/input?op=accel
+        boot_orient = _query_orient_status(1.0)
+        summary["boot_orient_status"] = boot_orient
+        ax, ay, az = WORI1_ACCEL_OVERRIDE
+        try:
+            _req("POST", "/api/input", {"op": "accel", "x": ax, "y": ay, "z": az})
+            accel_overridden = True
+            time.sleep(2.5)
+        except BaseException as exc:
+            print(f"[orient-warn] accel override failed: {exc}", flush=True)
+        cal_orient = _query_orient_status(0.8)
+        summary["calibrated_orient_status"] = cal_orient
+        print(f"[orient] boot={boot_orient} calibrated={cal_orient}", flush=True)
+
+        p_home, _ = _shot(host, "00-home-unlocked.png")
+        prev_app_shot_path: Path = p_home
 
         apps_18_entries: dict[str, dict[str, Any]] = {}
 
@@ -1204,123 +1756,256 @@ def main(argv: list[str] | None = None) -> int:
             dwell = heavy_dwell_s if slug in HEAVY_APP_SLUGS else 2.5
             _zctl(host, "open", target, timeout=20.0)
             time.sleep(dwell)
-            _, s_info = _shot(host, f"01-app-{idx:02d}-{slug}.png")
+            p_shot, s_info = _shot(host, f"01-app-{idx:02d}-{slug}.png")
             if not s_info.get("ok"):
                 time.sleep(2.5)
-                _, s_info = _shot(host, f"01-app-{idx:02d}-{slug}-retry.png")
-            apps_18_entries[slug] = {"target": target, "dwell_s": dwell, "shot": s_info}
-            if idx % 5 == 0:
+                p_shot, s_info = _shot(host, f"01-app-{idx:02d}-{slug}-retry.png")
+            # B1: Clear any SpringBoard system alert triggered by heavy/Chinese apps (e.g. XHS location prompt)
+            if slug in HEAVY_APP_SLUGS or detect_system_alert(p_shot).get("detected"):
+                al = _dismiss_alerts(f"01-app-{idx:02d}-{slug}", initial_shot=(p_shot, s_info))
+                if al["dismissed_count"] > 0:
+                    p_shot = al["clean_path"]
+                    s_info = al["clean_info"]
+            trans_diff = compute_frame_motion(prev_app_shot_path, p_shot, roi_norm=None, diff_thresh=8)
+            trans_ok = bool(trans_diff.get("ok")) and float(trans_diff.get("mean_abs_diff", 0.0)) >= 1.5
+            apps_18_entries[slug] = {
+                "target": target,
+                "bundle_id": extract_expected_bundle_id(target),
+                "dwell_s": dwell,
+                "shot": s_info,
+                "transition_diff": trans_diff,
+                "transition_ok": trans_ok,
+            }
+            prev_app_shot_path = p_shot
+            if idx % 4 == 0:
+                klog_collector.pull()
                 _zctl(host, "keepalive", "360", timeout=15.0)
 
         # === Pillar 2: Safari Bilibili Real Video Playback (OBS-13) ===
         _zctl(host, "keepalive", "360", timeout=15.0)
+        safari_klog_start = klog_collector.mark("safari_start")
+        # Foreground Safari explicitly first so LaunchServices never drops the URL to Home after WeChat
+        _zctl(host, "open", "bundle:com.apple.mobilesafari", timeout=20.0)
+        time.sleep(3.5)
         _zctl(host, "open", args.safari_video_url, timeout=20.0)
-        time.sleep(8.0)
+        time.sleep(SAFARI_LOAD_DWELL_S)
         p_saf_0, saf_0_info = _shot(host, "02-safari-01-loaded.png")
+        saf_home_diff = compute_frame_motion(p_home, p_saf_0, roi_norm=None, diff_thresh=8)
+        if not saf_home_diff.get("ok") or float(saf_home_diff.get("mean_abs_diff", 0.0)) < 5.0:
+            _zctl(host, "open", "bundle:com.apple.mobilesafari", timeout=20.0)
+            time.sleep(2.5)
+            _zctl(host, "open", args.safari_video_url, timeout=20.0)
+            time.sleep(10.0)
+            p_saf_0, saf_0_info = _shot(host, "02-safari-01b-loaded-retry.png")
+        al_saf = _dismiss_alerts("02-safari-preplay", initial_shot=(p_saf_0, saf_0_info))
+        if al_saf["dismissed_count"] > 0:
+            p_saf_0 = al_saf["clean_path"]
+            saf_0_info = al_saf["clean_info"]
+        saf_trans = compute_frame_motion(prev_app_shot_path, p_saf_0, roi_norm=None, diff_thresh=8)
         apps_18_entries["safari"] = {
             "target": args.safari_video_url,
-            "dwell_s": 8.0,
+            "bundle_id": "com.apple.mobilesafari",
+            "dwell_s": SAFARI_LOAD_DWELL_S,
             "shot": saf_0_info,
+            "transition_diff": saf_trans,
+            "transition_ok": bool(saf_trans.get("ok")) and float(saf_trans.get("mean_abs_diff", 0.0)) >= 1.5,
         }
+        prev_app_shot_path = p_saf_0
+
         _tap_scale2(host, SAFARI_PLAYER_TAP)
-        time.sleep(3.0)
+        time.sleep(4.0)
         saf_frames: list[Path] = []
         for fi in range(1, 4):
             pf, _ = _shot(host, f"02-safari-0{fi + 1}-play-t{fi}.png")
             saf_frames.append(pf)
             if fi < 3:
                 time.sleep(2.5)
-        safari_motion = evaluate_motion_sequence(saf_frames, roi_norm=SAFARI_VIDEO_ROI_NORM)
-        # Fallback full-frame motion check if player layout shifts slightly
+        safari_motion = evaluate_motion_sequence(
+            saf_frames, roi_norm=SAFARI_VIDEO_ROI_NORM, min_moving_pairs=2
+        )
+        # Bounded 1x retry if initial tap only focused/buffered the web player
         if not safari_motion["ok"]:
-            safari_motion_full = evaluate_motion_sequence(saf_frames, roi_norm=None)
-            if safari_motion_full["ok"]:
-                safari_motion = safari_motion_full
-                safari_motion["roi_fallback"] = "full_frame"
-        # Return Home so WebKit/mediaplaybackd flushes StopIO PCM summary
+            _dismiss_alerts("02-safari-retry", initial_shot=(saf_frames[-1], analyze_png(saf_frames[-1])))
+            _tap_scale2(host, SAFARI_PLAYER_TAP)
+            time.sleep(4.0)
+            saf_retry_frames: list[Path] = []
+            for fi in range(1, 4):
+                pf, _ = _shot(host, f"02-safari-0{fi + 4}-retry-t{fi}.png")
+                saf_retry_frames.append(pf)
+                if fi < 3:
+                    time.sleep(2.5)
+            safari_motion_retry = evaluate_motion_sequence(
+                saf_retry_frames, roi_norm=SAFARI_VIDEO_ROI_NORM, min_moving_pairs=2
+            )
+            safari_motion_retry["attempt"] = 2
+            safari_motion = safari_motion_retry
+        # Return Home so WebKit/mediaplaybackd flushes StopIO PCM summary into Safari's klog slice
         _zctl(host, "key", "home", timeout=15.0)
-        time.sleep(3.5)
+        _wait_stage_audio_pass(safari_klog_start, min_wait_s=3.5, max_wait_s=10.0)
+        safari_klog_end = klog_collector.mark("safari_end")
+        safari_stage_klog = analyze_stage_klog_safari(
+            klog_collector.slice_text(safari_klog_start, safari_klog_end)
+        )
         summary["safari_av"] = {
             "url": args.safari_video_url,
             "loaded_shot": saf_0_info,
             "motion": safari_motion,
+            "stage_klog": safari_stage_klog,
         }
 
         # === Pillar 3: Native Bilibili App Real Video Playback (OBS-14) ===
         _zctl(host, "keepalive", "360", timeout=15.0)
-        bili_dwell = max(7.5, heavy_dwell_s)
+        bili_klog_start = klog_collector.mark("bili_start")
         _zctl(host, "open", "bundle:tv.danmaku.bilianime", timeout=20.0)
-        time.sleep(bili_dwell)
-        _, bili_feed_info = _shot(host, "03-bili-01-feed.png")
-        if not bili_feed_info.get("ok"):
-            time.sleep(2.5)
-            _, bili_feed_info = _shot(host, "03-bili-01-feed-retry.png")
+        time.sleep(max(9.0, heavy_dwell_s))
+        p_bili_feed, bili_feed_info = _shot(host, "03-bili-01-feed.png")
+        al_bili_feed = _dismiss_alerts("03-bili-feed", initial_shot=(p_bili_feed, bili_feed_info))
+        if al_bili_feed["dismissed_count"] > 0:
+            p_bili_feed = al_bili_feed["clean_path"]
+            bili_feed_info = al_bili_feed["clean_info"]
+        feed_ready = is_bili_feed_ready(p_bili_feed)
+        bili_poll_idx = 0
+        while not feed_ready.get("ready") and bili_poll_idx < 3:
+            bili_poll_idx += 1
+            time.sleep(3.5)
+            p_bili_feed, bili_feed_info = _shot(host, f"03-bili-01-feed-wait{bili_poll_idx}.png")
+            al_poll = _dismiss_alerts(f"03-bili-feed-wait{bili_poll_idx}", initial_shot=(p_bili_feed, bili_feed_info))
+            if al_poll["dismissed_count"] > 0:
+                p_bili_feed = al_poll["clean_path"]
+                bili_feed_info = al_poll["clean_info"]
+            feed_ready = is_bili_feed_ready(p_bili_feed)
+        bili_trans = compute_frame_motion(prev_app_shot_path, p_bili_feed, roi_norm=None, diff_thresh=8)
         apps_18_entries["bilibili"] = {
             "target": "bundle:tv.danmaku.bilianime",
-            "dwell_s": bili_dwell,
+            "bundle_id": "tv.danmaku.bilianime",
+            "dwell_s": round(9.0 + 3.5 * bili_poll_idx, 1),
+            "feed_ready": feed_ready,
             "shot": bili_feed_info,
+            "transition_diff": bili_trans,
+            "transition_ok": bool(bili_trans.get("ok")) and float(bili_trans.get("mean_abs_diff", 0.0)) >= 1.5,
         }
+        prev_app_shot_path = p_bili_feed
+
         _tap_scale2(host, BILI_FIRST_CARD_TAP)
-        time.sleep(5.0)
-        _shot(host, "03-bili-02-pre-dismiss.png")
-        _tap_scale2(host, BILI_ALERT_DISMISS_TAP)
-        time.sleep(3.0)
+        time.sleep(5.5)
+        p_bili_pre, bili_pre_info = _shot(host, "03-bili-02-pre-dismiss.png")
+        _dismiss_alerts("03-bili-player", initial_shot=(p_bili_pre, bili_pre_info))
+        time.sleep(2.5)
         bili_frames: list[Path] = []
         for fi in range(1, 4):
             pf, _ = _shot(host, f"03-bili-0{fi + 2}-play-t{fi}.png")
             bili_frames.append(pf)
             if fi < 3:
                 time.sleep(2.5)
-        bili_motion = evaluate_motion_sequence(bili_frames, roi_norm=BILI_VIDEO_ROI_NORM)
+        bili_motion = evaluate_motion_sequence(
+            bili_frames, roi_norm=BILI_VIDEO_ROI_NORM, min_moving_pairs=2
+        )
+        # Bounded 1x retry if player was still buffering initial video frames
+        if not bili_motion["ok"]:
+            _dismiss_alerts("03-bili-retry", initial_shot=(bili_frames[-1], analyze_png(bili_frames[-1])))
+            time.sleep(4.0)
+            bili_retry_frames: list[Path] = []
+            for fi in range(1, 4):
+                pf, _ = _shot(host, f"03-bili-0{fi + 5}-retry-t{fi}.png")
+                bili_retry_frames.append(pf)
+                if fi < 3:
+                    time.sleep(2.5)
+            bili_motion_retry = evaluate_motion_sequence(
+                bili_retry_frames, roi_norm=BILI_VIDEO_ROI_NORM, min_moving_pairs=2
+            )
+            bili_motion_retry["attempt"] = 2
+            bili_motion = bili_motion_retry
         bili_aspect = float(bili_feed_info.get("aspect_ratio") or 0.0)
         # Inner panel scale=2 upright geometry is 1080x958 (aspect 1.127)
         upright_aspect_ok = 1.00 <= bili_aspect <= 1.25 and bool(bili_feed_info.get("ok"))
-        # Return Home to flush Bilibili ZIZHAN_AUDIO_DAEMON StopIO stereo PCM
+        # Exit Bilibili video player via '<' back button BEFORE key home so IJKPlayer stops
+        # background audio (UIBackgroundModes: audio) and flushes ZIZHAN_AUDIO_DAEMON StopIO PCM
+        _tap_scale2(host, BILI_PLAYER_CENTER_TAP)
+        time.sleep(0.8)
+        _tap_scale2(host, BILI_PLAYER_BACK_TAP)
+        time.sleep(1.5)
         _zctl(host, "key", "home", timeout=15.0)
-        time.sleep(4.0)
+        _wait_stage_audio_pass(bili_klog_start, min_wait_s=4.0, max_wait_s=10.0)
         _zctl(host, "open", "wake", timeout=15.0)
         time.sleep(1.0)
+        bili_klog_end = klog_collector.mark("bili_end")
+        bili_stage_klog = analyze_stage_klog_bilibili(
+            klog_collector.slice_text(bili_klog_start, bili_klog_end)
+        )
         summary["bilibili_av"] = {
             "feed_shot": bili_feed_info,
+            "feed_ready": feed_ready,
             "upright_aspect_ok": upright_aspect_ok,
             "motion": bili_motion,
+            "stage_klog": bili_stage_klog,
         }
 
         # === Pillar 4: Stock Camera.app -> Shutter -> Thumb ROI -> Photos.app (OBS-12) ===
         _zctl(host, "keepalive", "360", timeout=15.0)
+        cam_klog_start = klog_collector.mark("cam_start")
         _zctl(host, "open", "bundle:com.apple.camera", timeout=20.0)
         time.sleep(7.5)
         p_cam1, cam1_info = _shot(host, "04-cam-01-viewfinder.png")
+        al_cam = _dismiss_alerts("04-cam-pre-shutter", initial_shot=(p_cam1, cam1_info))
+        if al_cam["dismissed_count"] > 0:
+            p_cam1 = al_cam["clean_path"]
+            cam1_info = al_cam["clean_info"]
+        cam_trans = compute_frame_motion(prev_app_shot_path, p_cam1, roi_norm=None, diff_thresh=8)
         apps_18_entries["camera"] = {
             "target": "bundle:com.apple.camera",
+            "bundle_id": "com.apple.camera",
             "dwell_s": 7.5,
             "shot": cam1_info,
+            "transition_diff": cam_trans,
+            "transition_ok": bool(cam_trans.get("ok")) and float(cam_trans.get("mean_abs_diff", 0.0)) >= 1.5,
         }
+        prev_app_shot_path = p_cam1
+
         _tap_scale2(host, CAM_BTN_SHUTTER)
-        time.sleep(2.5)
+        time.sleep(3.0)
         p_cam2, cam2_info = _shot(host, "04-cam-02-after-shutter.png")
         thumb_diff = compute_frame_motion(p_cam1, p_cam2, roi_norm=CAM_THUMB_ROI_NORM, diff_thresh=8)
         thumb_updated = bool(thumb_diff.get("ok")) and float(thumb_diff.get("mean_abs_diff", 0.0)) >= 2.0
 
         _tap_scale2(host, CAM_THUMB)
-        time.sleep(4.0)
+        time.sleep(PHOTOS_COLD_DWELL_S)
         p_photos, photos_info = _shot(host, "04-cam-03-photos-via-thumb.png")
+        if not photos_info.get("ok"):
+            time.sleep(2.5)
+            p_photos, photos_info = _shot(host, "04-cam-03-photos-via-thumb-retry.png")
+        al_photos = _dismiss_alerts("04-photos-via-thumb", initial_shot=(p_photos, photos_info))
+        if al_photos["dismissed_count"] > 0:
+            p_photos = al_photos["clean_path"]
+            photos_info = al_photos["clean_info"]
         jump_diff = compute_frame_motion(p_cam2, p_photos, roi_norm=None, diff_thresh=8)
         thumb_jump_ok = bool(photos_info.get("ok")) and bool(jump_diff.get("ok")) and float(jump_diff.get("mean_abs_diff", 0.0)) >= 4.0
         opened_via = "camera_thumb"
         if not thumb_jump_ok:
             _zctl(host, "open", "bundle:com.apple.mobileslideshow", timeout=20.0)
-            time.sleep(4.0)
-            _, photos_info = _shot(host, "04-cam-03b-photos-fallback.png")
+            time.sleep(PHOTOS_COLD_DWELL_S)
+            p_photos, photos_info = _shot(host, "04-cam-03b-photos-fallback.png")
+            if not photos_info.get("ok"):
+                time.sleep(2.5)
+                p_photos, photos_info = _shot(host, "04-cam-03b-photos-fallback-retry.png")
             opened_via = "bundle_fallback"
+        photos_trans = compute_frame_motion(p_cam2, p_photos, roi_norm=None, diff_thresh=8)
         apps_18_entries["photos"] = {
             "target": "bundle:com.apple.mobileslideshow",
+            "bundle_id": "com.apple.mobileslideshow",
             "opened_via": opened_via,
+            "dwell_s": PHOTOS_COLD_DWELL_S,
             "shot": photos_info,
+            "transition_diff": photos_trans,
+            "transition_ok": bool(photos_trans.get("ok")) and float(photos_trans.get("mean_abs_diff", 0.0)) >= 1.5,
         }
+        prev_app_shot_path = p_photos
         # Go Home so Camera.app cleanly releases sensor rails
         _zctl(host, "key", "home", timeout=15.0)
         time.sleep(3.0)
+        cam_klog_end = klog_collector.mark("cam_end")
+        cam_stage_klog = analyze_stage_klog_camera(
+            klog_collector.slice_text(cam_klog_start, cam_klog_end)
+        )
         summary["camera_photos"] = {
             "viewfinder_ok": bool(cam1_info.get("ok")),
             "after_shutter_shot": cam2_info,
@@ -1330,18 +2015,21 @@ def main(argv: list[str] | None = None) -> int:
             "photos_opened": bool(photos_info.get("ok")),
             "opened_via": opened_via,
             "photos_shot": photos_info,
+            "stage_klog": cam_stage_klog,
         }
 
-        # Finalize 18/18 app matrix summary
-        nonblack_ok = sum(1 for slug, _ in DELIVERY_APPS_18 if (apps_18_entries.get(slug, {}).get("shot") or {}).get("ok"))
-        summary["apps_18"] = {
-            "total": len(DELIVERY_APPS_18),
-            "nonblack_ok": nonblack_ok,
-            "entries": apps_18_entries,
-        }
+        # Restore live SLPI accel before fold/sleep pillar
+        if accel_overridden:
+            try:
+                _req("POST", "/api/input", {"op": "accel", "state": "auto"})
+                accel_overridden = False
+                time.sleep(0.8)
+            except BaseException as exc:
+                print(f"[orient-warn] accel restore failed: {exc}", flush=True)
 
         # === Pillar 5: Outer Cover Fold/Unfold + <1 W Deep-Sleep Wake (OBS-01) ===
         _zctl(host, "keepalive", "360", timeout=15.0)
+        klog_collector.pull()
         outer_shots: list[dict[str, Any]] = []
         inner_after_fold_shots: list[dict[str, Any]] = []
         for cyc in range(1, fold_cycles + 1):
@@ -1359,11 +2047,25 @@ def main(argv: list[str] | None = None) -> int:
             _, in_sh = _shot(host, f"05-fold-{cyc}-inner.png", panel="inner")
             inner_after_fold_shots.append(in_sh)
         _zctl(host, "fold", "auto", timeout=15.0)
+        klog_collector.pull()
 
-        # Short <1 W deep-sleep + power-key wake (repeat_after_ms=10000)
-        _zctl(host, "key", "power", "--repeat-after-ms", "10000", timeout=15.0)
-        time.sleep(13.5)
+        # B4: Display power-off & wake (OBS-01).
+        # CRITICAL (Phase 72 / Phase 88): when zizhan_sleep_wake_s == 0, entering full SLEEP_STATE
+        # (~4s after key power) halts all CPUs and freezes debugd's userspace repeat_after_ms thread
+        # until pong_autoreset fires. Use hardware-timer deep sleep ONLY when sleep_wake_s > 0;
+        # otherwise use repeat-after-ms 2500ms (after ZIZHAN_DISPLAY_POWER target=off, before WILL_SLEEP).
+        sleep_wake_s = int((preflight.get("checks", {}).get("image") or {}).get("sleep_wake_s") or 0)
+        _zctl(host, "key", "home", timeout=15.0)
+        if sleep_wake_s > 0:
+            time.sleep(3.0)
+            _zctl(host, "key", "power", timeout=15.0)
+            time.sleep(float(sleep_wake_s) + 4.0)
+        else:
+            time.sleep(1.5)
+            _zctl(host, "key", "power", "--repeat-after-ms", "2500", timeout=15.0)
+            time.sleep(5.5)
         host = _discover(45.0)
+        _refresh_cli(host)
         _zctl(host, "keepalive", "360", timeout=15.0)
         _zctl(host, "open", "unlock", timeout=15.0)
         time.sleep(2.5)
@@ -1375,6 +2077,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         summary["outer_sleep"] = {
             "fold_cycles": fold_cycles,
+            "sleep_mode": f"hardware_timer_{sleep_wake_s}s" if sleep_wake_s > 0 else "display_power_repeat_2500ms",
             "outer_ok": outer_ok,
             "outer_shots": outer_shots,
             "inner_after_fold_shots": inner_after_fold_shots,
@@ -1382,21 +2085,52 @@ def main(argv: list[str] | None = None) -> int:
             "sleep_wake_shot": wake_sh,
         }
 
-        # === Pillar 6: Health, Full Klog, Invariants, Doctor (--strict) & Crash-Triage ===
+        # === Pillar 6: Health, Full Un-Wrapped Stitched Klog, Invariants, Doctor & Crash-Triage ===
         hl = _zctl(host, "health", timeout=25.0)
         health_text = (hl.stdout or "").strip()
         health_rc = hl.returncode
         summary["health"] = health_text
         summary["health_rc"] = health_rc
 
-        full_lp = _zctl(host, "log", "--since", "0", timeout=45.0)
-        klog_text = full_lp.stdout or ""
+        klog_collector.mark("final_end")
+        klog_bytes = klog_collector.full_bytes()
+        klog_text = klog_collector.full_text()
         klog_path = out_dir / "klog-delivery-gate.txt"
-        klog_path.write_text(klog_text, encoding="utf-8", errors="replace")
-        summary["klog_bytes"] = len(klog_text)
+        klog_path.write_bytes(klog_bytes)
+        summary["klog_bytes"] = len(klog_bytes)
+        summary["klog_collector"] = klog_collector.stats()
+        summary["system_alerts"] = system_alerts_log
 
         klog_inv = analyze_delivery_klog(klog_text)
         summary["klog_invariants"] = klog_inv
+
+        # Finalize 18/18 app matrix with cross-app transition & UIKitApplication spawn checks (B2)
+        spawned_set = set(klog_inv.get("spawned_bundles") or [])
+        missing_spawns: list[str] = []
+        transition_failed: list[str] = []
+        for slug, target in DELIVERY_APPS_18:
+            entry = apps_18_entries.get(slug) or {}
+            bid = extract_expected_bundle_id(target)
+            is_spawned = bid in spawned_set
+            entry["bundle_id"] = bid
+            entry["spawned_in_klog"] = is_spawned
+            if not is_spawned:
+                missing_spawns.append(f"{slug}({bid})")
+            if not entry.get("transition_ok", False):
+                transition_failed.append(slug)
+            apps_18_entries[slug] = entry
+        nonblack_ok = sum(
+            1 for slug, _ in DELIVERY_APPS_18 if (apps_18_entries.get(slug, {}).get("shot") or {}).get("ok")
+        )
+        summary["apps_18"] = {
+            "total": len(DELIVERY_APPS_18),
+            "nonblack_ok": nonblack_ok,
+            "spawned_ok": len(DELIVERY_APPS_18) - len(missing_spawns),
+            "missing_spawns": missing_spawns,
+            "transition_ok": len(DELIVERY_APPS_18) - len(transition_failed),
+            "transition_failed": transition_failed,
+            "entries": apps_18_entries,
+        }
 
         doc_rc, doc_obj, tri_rc, tri_obj = _run_gate_postprocessors(
             klog_path=klog_path, out_dir=out_dir, env=env
@@ -1431,7 +2165,21 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         summary["error"] = str(exc)
     finally:
+        if "klog_collector" in locals() and not (out_dir / "klog-delivery-gate.txt").is_file():
+            try:
+                partial_bytes = klog_collector.full_bytes()
+                if partial_bytes:
+                    (out_dir / "klog-delivery-gate.txt").write_bytes(partial_bytes)
+                    summary.setdefault("klog_bytes", len(partial_bytes))
+                    summary.setdefault("klog_collector", klog_collector.stats())
+            except Exception:
+                pass
         if booted_ios:
+            if host and "accel_overridden" in locals() and accel_overridden:
+                try:
+                    _req("POST", "/api/input", {"op": "accel", "state": "auto"})
+                except BaseException:
+                    pass
             print("[return] Returning to fastboot -> stock Android (pure-RAM boot_b.stock.img)...", flush=True)
             try:
                 orch_mod = _load_sibling_module("post-replug-orchestrator.py")

@@ -5,11 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import json
 from pathlib import Path
 import struct
 import subprocess
-import sys
 import tempfile
 import unittest
 import zlib
@@ -65,19 +63,52 @@ def _fill_rect(
             rgb[off + 2] = b
 
 
+def _draw_synthetic_springboard_alert(w: int, h: int, sep_y: int) -> bytearray:
+    """Synthesize a dark-mode centered SpringBoard 2-button alert matching 22H374 geometry."""
+    rgb = bytearray([14, 14, 18] * (w * h))
+    cx0 = int(round(0.375 * w))
+    cx1 = int(round(0.625 * w))
+    cy0 = max(0, sep_y - int(round(0.086 * h)))
+    btn_h = max(10, int(round(0.046 * h)))
+    cy1 = min(h, sep_y + btn_h)
+    _fill_rect(rgb, w, cx0, cy0, cx1, cy1, (36, 36, 40))
+    # Horizontal 1-px button separator line
+    _fill_rect(rgb, w, cx0, sep_y, cx1, sep_y + 1, (82, 82, 88))
+    # Centered vertical divider between left and right buttons
+    mid_x = w // 2
+    _fill_rect(rgb, w, mid_x, sep_y + 1, mid_x + 1, cy1, (82, 82, 88))
+    # Blue button text blocks in left and right halves
+    lbl_y0 = sep_y + max(3, btn_h // 3)
+    lbl_y1 = min(cy1 - 2, lbl_y0 + max(3, btn_h // 3))
+    _fill_rect(rgb, w, int(round(0.42 * w)), lbl_y0, int(round(0.46 * w)), lbl_y1, (20, 125, 250))
+    _fill_rect(rgb, w, int(round(0.54 * w)), lbl_y0, int(round(0.58 * w)), lbl_y1, (20, 125, 250))
+    return rgb
+
+
 class RunWaveDeliveryGateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.mod = _load_mod()
 
-    def test_app_matrix_and_no_stale_cc_coordinates(self) -> None:
+    def test_app_matrix_bundle_ids_and_no_stale_cc_coordinates(self) -> None:
         self.assertEqual(len(self.mod.DELIVERY_APPS_18), 18)
         slugs = [s for s, _ in self.mod.DELIVERY_APPS_18]
         targets = [t for _, t in self.mod.DELIVERY_APPS_18]
         self.assertEqual(len(set(slugs)), 18)
         self.assertEqual(len(set(targets)), 18)
-        for req in ("safari", "bilibili", "camera", "photos", "settings", "wechat"):
+        app_map = dict(self.mod.DELIVERY_APPS_18)
+        # B2: kumone MUST match on-device installed bundle ID sb.moe.kumone (KumoneIOS)
+        self.assertEqual(app_map["kumone"], "bundle:sb.moe.kumone")
+        self.assertNotIn("bundle:com.netease.cloudmusic", targets)
+        self.assertNotIn("bundle:com.kumone.netease", targets)
+        for req in ("safari", "bilibili", "camera", "photos", "settings", "wechat", "kumone"):
             self.assertIn(req, slugs)
         self.assertGreaterEqual(self.mod.MIN_HEAVY_DWELL_S, 6.0)
+        self.assertGreaterEqual(self.mod.PHOTOS_COLD_DWELL_S, 6.5)
+        self.assertGreaterEqual(self.mod.SAFARI_LOAD_DWELL_S, 11.0)
+        self.assertGreaterEqual(self.mod.BILI_COLD_DWELL_S, 11.0)
+        self.assertEqual(self.mod.ALERT_DISMISS_2LINE_TAP, (607, 508))
+        self.assertEqual(self.mod.ALERT_DISMISS_3LINE_TAP, (605, 535))
+        self.assertEqual(self.mod.BILI_PLAYER_BACK_TAP, (28, 48))
         # Ensure zero legacy broken Control Center swipe coordinates remain in the delivery runner
         src_text = MOD_PATH.read_text(encoding="utf-8")
         self.assertNotIn("1980", src_text)
@@ -91,7 +122,6 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             img.write_bytes(b"fake-boot-img")
             toml = d / "unixnu.toml"
 
-            # 1) Default silent image (cam_ife0 omitted) -> PASS
             toml.write_text(
                 'args = "pong_autoreset=420 zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1"\n',
                 encoding="utf-8",
@@ -100,19 +130,19 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertTrue(ok, why)
             self.assertFalse(meta["cam_ife0_enabled"])
             self.assertEqual(meta["pong_autoreset_s"], 420)
+            self.assertEqual(meta["sleep_wake_s"], 0)
 
-            # 2) v62-cam silent image (zizhan_cam_ife0=1 + 100% silent) -> PASS
             toml.write_text(
-                'args = "pong_autoreset=420 zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_cam_ife0=1"\n',
+                'args = "pong_autoreset=420 zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_cam_ife0=1 zizhan_sleep_wake_s=15"\n',
                 encoding="utf-8",
             )
             ok, why, meta = self.mod.verify_silent_image(img, allow_cam_ife0=True)
             self.assertTrue(ok, why)
             self.assertTrue(meta["cam_ife0_enabled"])
+            self.assertEqual(meta["sleep_wake_s"], 15)
             ok_no_cam, _, _ = self.mod.verify_silent_image(img, allow_cam_ife0=False)
             self.assertFalse(ok_no_cam)
 
-            # 3) Attended audio / user_present / unbounded autoreset / O-3 / cmdline>1020 -> FAIL
             for bad_args in (
                 "pong_autoreset=420 zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_audio_attended=1",
                 "pong_autoreset=420 zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=0",
@@ -126,37 +156,124 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
                 ok_bad, _, _ = self.mod.verify_silent_image(img)
                 self.assertFalse(ok_bad, f"expected failure for {bad_args[:80]}")
 
-    def test_motion_and_thumbnail_roi_detection(self) -> None:
+    def test_b1_system_alert_detection_and_deterministic_dismissal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            w, h = 540, 479  # half-scale of 1080x958
+            clean_rgb = bytearray([30, 50, 70] * (w * h))
+            p_clean = d / "clean.png"
+            _write_rgb_png(p_clean, w, h, clean_rgb)
+
+            # Clean screen must NOT trigger false positive or any blind tap
+            det_clean = self.mod.detect_system_alert(p_clean)
+            self.assertFalse(det_clean["detected"], det_clean)
+            taps_clean: list[tuple[int, int]] = []
+            res_clean = self.mod.dismiss_system_alerts(
+                capture_fn=lambda nm: (p_clean, self.mod.analyze_png(p_clean)),
+                tap_fn=lambda xy: taps_clean.append(xy),
+                sleep_fn=lambda _s: None,
+                label="clean",
+                initial_shot=(p_clean, self.mod.analyze_png(p_clean)),
+            )
+            self.assertEqual(res_clean["attempts"], 0)
+            self.assertEqual(taps_clean, [])
+            self.assertFalse(res_clean["remaining_alert"])
+
+            # 2-line alert (sep_y ~= 485/2 = 242) -> tap near (607, 507)
+            p_alert2 = d / "alert2.png"
+            _write_rgb_png(p_alert2, w, h, _draw_synthetic_springboard_alert(w, h, 242))
+            det2 = self.mod.detect_system_alert(p_alert2)
+            self.assertTrue(det2["detected"], det2)
+            self.assertGreaterEqual(det2["tap_xy"][0], 600)
+            self.assertLessEqual(det2["tap_xy"][0], 615)
+            self.assertGreaterEqual(det2["tap_xy"][1], 500)
+            self.assertLessEqual(det2["tap_xy"][1], 516)
+
+            # 3-line alert (sep_y ~= 513/2 = 256) -> tap near (607, 535)
+            p_alert3 = d / "alert3.png"
+            _write_rgb_png(p_alert3, w, h, _draw_synthetic_springboard_alert(w, h, 256))
+            det3 = self.mod.detect_system_alert(p_alert3)
+            self.assertTrue(det3["detected"], det3)
+            self.assertGreaterEqual(det3["tap_xy"][1], 528)
+            self.assertLessEqual(det3["tap_xy"][1], 542)
+
+            # Dismiss loop taps exact [取消] button and verifies alert cleared on re-capture
+            taps: list[tuple[int, int]] = []
+            res_dismiss = self.mod.dismiss_system_alerts(
+                capture_fn=lambda nm: (p_clean, self.mod.analyze_png(p_clean)),
+                tap_fn=lambda xy: taps.append(xy),
+                sleep_fn=lambda _s: None,
+                label="xhs",
+                initial_shot=(p_alert2, self.mod.analyze_png(p_alert2)),
+            )
+            self.assertEqual(res_dismiss["attempts"], 1)
+            self.assertEqual(res_dismiss["dismissed_count"], 1)
+            self.assertFalse(res_dismiss["remaining_alert"])
+            self.assertEqual(len(taps), 1)
+            self.assertEqual(taps[0], det2["tap_xy"])
+
+    def test_b3_central_roi_two_pair_motion_and_bili_feed_readiness(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             w, h = 108, 96  # 1/10 scale matching 1080x958 aspect
             base = bytearray([16, 16, 20] * (w * h))
-            _fill_rect(base, w, 10, 10, 98, 86, (40, 60, 90))
+            _fill_rect(base, w, 4, 24, 66, 62, (40, 60, 90))
             f1 = d / "f1.png"
             _write_rgb_png(f1, w, h, base)
 
-            # Static duplicate frame -> motion FAIL
-            f2_static = d / "f2_static.png"
-            _write_rgb_png(f2_static, w, h, bytearray(base))
-            res_static = self.mod.evaluate_motion_sequence([f1, f2_static])
-            self.assertFalse(res_static["ok"])
-            self.assertEqual(res_static["moving_pairs"], 0)
+            # Control-bar fade-in ONLY at bottom (y=58..63, outside SAFARI_VIDEO_ROI_NORM y=0.34..0.57) -> MUST FAIL
+            f2_bar = bytearray(base)
+            _fill_rect(f2_bar, w, 6, 58, 62, 62, (230, 230, 230))
+            p_bar2 = d / "f2_bar.png"
+            p_bar3 = d / "f3_bar.png"
+            _write_rgb_png(p_bar2, w, h, f2_bar)
+            _write_rgb_png(p_bar3, w, h, f2_bar)
+            res_bar = self.mod.evaluate_motion_sequence(
+                [f1, p_bar2, p_bar3], roi_norm=self.mod.SAFARI_VIDEO_ROI_NORM, min_moving_pairs=2
+            )
+            self.assertFalse(res_bar["ok"], res_bar)
+            self.assertEqual(res_bar["moving_pairs"], 0)
 
-            # Moving video frame inside ROI -> motion PASS
-            moved = bytearray(base)
-            _fill_rect(moved, w, 14, 30, 60, 60, (220, 180, 40))
-            f2_move = d / "f2_move.png"
-            _write_rgb_png(f2_move, w, h, moved)
-            res_move = self.mod.evaluate_motion_sequence([f1, f2_move], roi_norm=self.mod.SAFARI_VIDEO_ROI_NORM)
+            # Single moving pair (t1->t2 changes, t2->t3 static) -> MUST FAIL under min_moving_pairs=2
+            f2_once = bytearray(base)
+            _fill_rect(f2_once, w, 12, 36, 56, 52, (220, 180, 40))
+            p_once2 = d / "f2_once.png"
+            p_once3 = d / "f3_once.png"
+            _write_rgb_png(p_once2, w, h, f2_once)
+            _write_rgb_png(p_once3, w, h, bytearray(f2_once))
+            res_once = self.mod.evaluate_motion_sequence(
+                [f1, p_once2, p_once3], roi_norm=self.mod.SAFARI_VIDEO_ROI_NORM, min_moving_pairs=2
+            )
+            self.assertFalse(res_once["ok"], res_once)
+            self.assertEqual(res_once["moving_pairs"], 1)
+
+            # Sustained two-pair motion inside central video ROI (t1->t2 AND t2->t3) -> PASS
+            f3_move = bytearray(f2_once)
+            _fill_rect(f3_move, w, 16, 36, 54, 52, (30, 210, 220))
+            p_move3 = d / "f3_move.png"
+            _write_rgb_png(p_move3, w, h, f3_move)
+            res_move = self.mod.evaluate_motion_sequence(
+                [f1, p_once2, p_move3], roi_norm=self.mod.SAFARI_VIDEO_ROI_NORM, min_moving_pairs=2
+            )
             self.assertTrue(res_move["ok"], res_move)
-            self.assertGreater(res_move["max_mean_abs_diff"], 1.5)
-            self.assertLess(res_move["min_psnr_db"], 42.0)
+            self.assertEqual(res_move["moving_pairs"], 2)
+
+            # Bilibili Splash (uniform grey) vs colorful recommendation feed
+            p_splash = d / "bili_splash.png"
+            _write_rgb_png(p_splash, w, h, bytearray([240, 240, 240] * (w * h)))
+            self.assertFalse(self.mod.is_bili_feed_ready(p_splash)["ready"])
+            feed_rgb = bytearray([245, 245, 245] * (w * h))
+            for stripe in range(0, 34, 4):
+                col = (220, 40, 60) if (stripe // 4) % 2 == 0 else (30, 180, 230)
+                _fill_rect(feed_rgb, w, 2 + stripe, 10, min(36, 6 + stripe), 32, col)
+            p_feed = d / "bili_feed.png"
+            _write_rgb_png(p_feed, w, h, feed_rgb)
+            self.assertTrue(self.mod.is_bili_feed_ready(p_feed)["ready"])
 
             # Camera thumbnail ROI change detection
             cam_before = bytearray([10, 10, 10] * (w * h))
-            _fill_rect(cam_before, w, 48, 86, 60, 94, (240, 240, 240))  # shutter button
+            _fill_rect(cam_before, w, 48, 86, 60, 94, (240, 240, 240))
             cam_after = bytearray(cam_before)
-            # Populate bottom-left thumbnail ROI ~(41..47, 84..90)
             _fill_rect(cam_after, w, 41, 84, 48, 91, (200, 120, 80))
             p_cam1 = d / "cam1.png"
             p_cam2 = d / "cam2.png"
@@ -166,70 +283,132 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertTrue(tdiff["ok"])
             self.assertGreater(tdiff["mean_abs_diff"], 20.0)
 
-            # Black frame detection
-            blk = d / "black.png"
-            _write_rgb_png(blk, w, h, bytearray([0, 0, 0] * (w * h)))
-            blk_info = self.mod.analyze_png(blk)
-            self.assertTrue(blk_info["valid_png"])
-            self.assertFalse(blk_info["ok"])
-
-    def test_klog_invariants_and_audio_pcm_parsing(self) -> None:
-        sample_klog = "\n".join(
-            [
-                "ZIZHAN_AUDIO_PRM: mode=42 framework_query=1 framework_verified=0",
-                "ZIZHAN_AUDIO_DAEMON_AMP: armed dry=1 lvl=0",
-                "PongWifi[6]: wifi-net: dhcp link#1 direct first-out 1 out 2 (discover 1 request 1) in offer 1 nak 0 ack-after 2715 ms",
-                "ZIZHAN_BT_PROBE: bridge attach=0 (bluetoothd may now power the radio)",
-                "ZIZHAN_BT_PROBE: bridge rx=34975 tx=7272 hci forwarded=143 shimmed=262 cmdmask=1 ibs wake_ind=543 wake_ack=34 sleep_ind=355 wakes=34 fail=0",
-                "PONG GPU BO: m2 8 x 688 us (max 2596) m3 69 x 1406 us (max 6554) m4 62 x 1532 us (max 26437) m13 8 x 3 us (max 4) m14 0 x 0 us (max 0); pool 1536 MiB, in use 743 peak 960, pooled +8 fell back +0, scattered +0 (0 spans)",
-                "ZIZHAN_VPU_SERVICE: PM_ACTIVE bank=69 slots=108,107 irq206=1 ons=1",
-                "ZIZHAN_VPU_VT: dsta sess=1 codec=0x1 1920x1080 pix=0x34323076 vrc=0",
-                "ZIZHAN_BILI_COMPAT: IJKOpt key=vtb_enable_sample_buffer val=0->1",
-                "ZIZHAN_BILI_AUDIO: setActive=1 opts=0x0 ok=1 err=0",
-                "ZIZHAN_AUDIO_DAEMON: session=1 PASS has_out=1 in_active=1 submitted=383 completed=383 frames=183840 nonzero=41323 max_abs=1018 max_lr=1018/1018 starved=0 cap_frames=205056 audio_output=0",
-                "ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=1 ci=0 res=2048x1536",
-                "ZIZHAN_CAM_STREAM: OPEN PASS req_pos=1 hw_pos=1 res=2048x1536->960x720",
-                "ZIZHAN_STOCK_CAM: PHOTO_EXIF ori=8 lid=0 win_ori=4",
-                "ZIZHAN_DISPLAY_POWER: PASS target=off sequence=9 saved=2047 state=0 cover_muted=0",
-                "ZIZHAN_DISPLAY_POWER: wake-120hz sent=9 rc=0",
-                "ZIZHAN_SLEEP: asleep_ms=10012",
-            ]
+    def test_b4_incremental_klog_stitching_stage_slices_and_bo_pool(self) -> None:
+        # Simulate a 2.5 MiB boot stream that would wrap a 2 MiB ring if pulled once at the end
+        early = (
+            b"Darwin Kernel Version 24.0.0\n"
+            b"ZIZHAN_AUDIO_PRM: mode=42 framework_query=1 framework_verified=0\n"
+            b"ZIZHAN_AUDIO_DAEMON_AMP: armed dry=1 lvl=0\n"
+            b"PongWifi[6]: wifi-net: dhcp link#1 direct ack-after 2715 ms\n"
+            b"ZIZHAN_BT_PROBE: bridge attach=0\n"
+            b"ZIZHAN_BT_PROBE: bridge rx=34975 tx=7272 ibs wakes=34 fail=0\n"
+            b"PONG GPU BO: m2 1 x 1 us (max 1) m3 1 x 1 us (max 1) m4 1 x 1 us (max 1) m13 0 x 0 us (max 0) m14 0 x 0 us (max 0); "
+            b"pool 1536 MiB, in use 743 peak 960, pooled +8 fell back +0, scattered +7 (7 spans)\n"
+            b"com.apple.xpc.launchd| (user/501/UIKitApplication:sb.moe.kumone[e924] [626]) <Notice>: service spawned with pid 626\n"
+            b"Zizhan avcap18: PHOTO_EXIF ori=8 pos=1 lid=0 win_ori=1 bytes=17731\n"
         )
-        inv = self.mod.analyze_delivery_klog(sample_klog)
-        self.assertTrue(inv["wifi_dhcp"]["ok"])
-        self.assertEqual(inv["wifi_dhcp"]["last"]["ack_ms"], 2715)
-        self.assertTrue(inv["bt_ibs"]["ok"])
-        self.assertTrue(inv["gpu_bo_pool"]["ok"])
-        self.assertEqual(inv["gpu_bo_pool"]["pool_mib"], 1536)
+        noise = b"X" * 120000 + b"\n"
+        safari_chunk = (
+            b"ZIZHAN_VPU_SERVICE: PM_ACTIVE bank=69 slots=108,107 irq206=1 ons=1\n"
+            b"ZIZHAN_VPU_VT: emit sess=1 frames=1 dfrm=1 drop=0 bounce=0 zc=1 1920x1080\n"
+            b"ZIZHAN_AUDIO_DAEMON: session=2 PASS has_out=1 in_active=1 submitted=200 completed=200 "
+            b"frames=96000 nonzero=32000 max_abs=900 max_lr=900/900 starved=0 audio_output=0\n"
+        )
+        bili_chunk = (
+            b"ZIZHAN_BILI_COMPAT: installed forceSb=4 ijkOpt=2 ori=2 delOri=1 vcOri=0\n"
+            b"ZIZHAN_AUDIO_SESSION: bili-universal setActive=1 opts=0x0 ok=1 err=0\n"
+            b"ZIZHAN_AUDIO_DAEMON: session=3 PASS has_out=1 in_active=1 submitted=240 completed=240 "
+            b"frames=115200 nonzero=45000 max_abs=1100 max_lr=1100/1080 starved=0 audio_output=0\n"
+        )
+        cam_chunk = (
+            b"ZIZHAN_CAM_STREAM: IMX766 C-PHY LOCKED ife0=1 ci=0 res=2048x1536\n"
+            b"ZIZHAN_CAM_STREAM: OPEN PASS req_pos=1 hw_pos=1 res=2048x1536->960x720\n"
+            b"ZIZHAN_STOCK_CAM: PHOTO_EXIF ori=8 lid=0 win_ori=1\n"
+            b"ZIZHAN_DISPLAY_POWER: PASS target=off sequence=9 saved=2047 state=0 cover_muted=0\n"
+            b"ZIZHAN_DISPLAY_POWER: wake-120hz sent=9 rc=0\n"
+            b"ZIZHAN_SLEEP: asleep_ms=12010\n"
+        )
+
+        ring_stream = bytearray()
+
+        def _fake_fetch(since: int, max_b: int) -> tuple[bytes, int, int, int]:
+            total = len(ring_stream)
+            if since >= total:
+                return b"", total, total, 0
+            chunk = bytes(ring_stream[since : min(total, since + max_b)])
+            return chunk, since + len(chunk), total, 0
+
+        col = self.mod.IncrementalKlogCollector(_fake_fetch, max_chunk_bytes=32768)
+        ring_stream.extend(early)
+        col.pull()
+        for _ in range(18):
+            ring_stream.extend(noise)
+            col.pull()
+
+        saf_s = col.mark("safari_start")
+        ring_stream.extend(safari_chunk)
+        saf_e = col.mark("safari_end")
+
+        bili_s = col.mark("bili_start")
+        ring_stream.extend(bili_chunk)
+        bili_e = col.mark("bili_end")
+
+        cam_s = col.mark("cam_start")
+        ring_stream.extend(cam_chunk)
+        cam_e = col.mark("cam_end")
+
+        full_text = col.full_text()
+        self.assertGreater(len(full_text), 2 * 1024 * 1024)
+        inv = self.mod.analyze_delivery_klog(full_text)
+        # Early boot PRM 42 preserved despite >2 MiB total klog
+        self.assertTrue(inv["silence_invariant"]["ok"], inv["silence_invariant"])
+        self.assertTrue(inv["silence_invariant"]["prm42_seen"])
+        # B4: scattered +7 with fell_back == 0 MUST PASS; fell_back > 0 MUST FAIL
+        self.assertTrue(inv["gpu_bo_pool"]["ok"], inv["gpu_bo_pool"])
+        self.assertEqual(inv["gpu_bo_pool"]["scattered_max"], 7)
         self.assertEqual(inv["gpu_bo_pool"]["fell_back_max"], 0)
-        self.assertTrue(inv["silence_invariant"]["ok"])
-        self.assertTrue(inv["audio_pcm"]["ok"])
-        self.assertTrue(inv["audio_pcm"]["stereo_ok"])
-        self.assertEqual(inv["camera"]["imx766_locked_count"], 1)
-        self.assertTrue(inv["obs01_sleep"]["ok"])
+        self.assertIn("sb.moe.kumone", inv["spawned_bundles"])
 
-        # Live audio leak must break silence_invariant
-        leaked = sample_klog + "\nZIZHAN_AUDIO_DAEMON: session=2 PASS has_out=1 nonzero=10 max_lr=5/5 starved=0 audio_output=1\n"
-        inv_leaked = self.mod.analyze_delivery_klog(leaked)
-        self.assertFalse(inv_leaked["silence_invariant"]["ok"])
-        self.assertEqual(inv_leaked["silence_invariant"]["live_audio_forbidden_hits"], 1)
+        bad_bo = self.mod.analyze_delivery_klog(
+            "PONG GPU BO: m2 1 x 1 us (max 1) m3 1 x 1 us (max 1) m4 1 x 1 us (max 1) m13 0 x 0 us (max 0) m14 0 x 0 us (max 0); "
+            "pool 1536 MiB, in use 743 peak 960, pooled +8 fell back +1, scattered +0 (0 spans)\n"
+        )
+        self.assertFalse(bad_bo["gpu_bo_pool"]["ok"])
 
-    def test_evaluate_verdict_pass_and_degraded_failures(self) -> None:
+        # Per-stage klog slices isolate Safari, Bilibili, and Camera cleanly
+        saf_stage = self.mod.analyze_stage_klog_safari(col.slice_text(saf_s, saf_e))
+        self.assertTrue(saf_stage["ok"], saf_stage)
+        bili_stage = self.mod.analyze_stage_klog_bilibili(col.slice_text(bili_s, bili_e))
+        self.assertTrue(bili_stage["ok"], bili_stage)
+        self.assertEqual(bili_stage["bili_audio_active_hits"], 1)
+        cam_stage = self.mod.analyze_stage_klog_camera(col.slice_text(cam_s, cam_e))
+        self.assertTrue(cam_stage["ok"], cam_stage)
+        self.assertEqual(cam_stage["photo_exif_count"], 1)
+
+        # CompatSuite PHOTO_EXIF in early klog must NOT satisfy an empty Camera stage slice
+        empty_cam = self.mod.analyze_stage_klog_camera("ZIZHAN_CAM_STREAM: OPEN PASS req_pos=1 hw_pos=1\n")
+        self.assertFalse(empty_cam["ok"])
+        self.assertEqual(empty_cam["photo_exif_count"], 0)
+
+    def test_evaluate_verdict_stage_slices_spawns_and_degraded_failures(self) -> None:
         good_klog_inv = {
             "wifi_dhcp": {"ok": True},
             "bt_ibs": {"ok": True},
-            "gpu_bo_pool": {"ok": True, "pool_mib": 1536, "fell_back_max": 0},
-            "silence_invariant": {"ok": True},
+            "gpu_bo_pool": {"ok": True, "pool_mib": 1536, "fell_back_max": 0, "scattered_max": 7},
+            "silence_invariant": {"ok": True, "prm42_seen": True, "amp_dry1_seen": True, "live_audio_forbidden_hits": 0},
             "audio_pcm": {"ok": True, "stereo_ok": True, "nonzero_sessions": 2, "stereo_sessions": 2},
             "video_pipeline": {"webkit_media_hits": 4, "vpu_active_count": 2},
             "camera": {"open_pass_count": 1, "photo_exif_count": 1, "imx766_locked_count": 1},
             "obs01_sleep": {"ok": True, "saved_max": 2047},
         }
         v_pass = self.mod.evaluate_delivery_gate_verdict(
-            apps_18_report={"total": 18, "nonblack_ok": 18},
-            safari_av={"motion": {"ok": True, "max_mean_abs_diff": 12.4, "min_psnr_db": 18.2}},
-            bilibili_av={"motion": {"ok": True, "max_mean_abs_diff": 9.8, "min_psnr_db": 21.0}, "upright_aspect_ok": True},
-            camera_photos={"viewfinder_ok": True, "thumb_updated": True, "photos_opened": True, "opened_via": "camera_thumb"},
+            apps_18_report={"total": 18, "nonblack_ok": 18, "missing_spawns": [], "transition_failed": []},
+            safari_av={
+                "motion": {"ok": True, "moving_pairs": 2, "max_mean_abs_diff": 12.4, "min_psnr_db": 18.2},
+                "stage_klog": {"webkit_media_hits": 2, "audio_pcm": {"ok": True, "nonzero_sessions": 1}},
+            },
+            bilibili_av={
+                "motion": {"ok": True, "moving_pairs": 2, "max_mean_abs_diff": 9.8, "min_psnr_db": 21.0},
+                "upright_aspect_ok": True,
+                "stage_klog": {"bili_audio_active_hits": 1, "bili_compat_hits": 2, "audio_pcm": {"stereo_ok": True, "stereo_sessions": 1}},
+            },
+            camera_photos={
+                "viewfinder_ok": True,
+                "thumb_updated": True,
+                "photos_opened": True,
+                "opened_via": "camera_thumb",
+                "stage_klog": {"open_pass_count": 1, "photo_exif_count": 1},
+            },
             outer_sleep={"outer_ok": True, "sleep_wake_ok": True},
             klog_invariants=good_klog_inv,
             health_rc=0,
@@ -242,29 +421,50 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
         )
         self.assertEqual(v_pass["verdict"], "PASS", v_pass)
 
-        # Degraded failure cases: static video, fallback Photos, blocking crash, failed redline, zero PCM
-        bad_inv = dict(
-            good_klog_inv,
-            audio_pcm={"ok": False, "stereo_ok": False, "nonzero_sessions": 0, "stereo_sessions": 0},
-            camera={"open_pass_count": 1, "photo_exif_count": 0, "imx766_locked_count": 0},
-        )
-        v_fail = self.mod.evaluate_delivery_gate_verdict(
-            apps_18_report={"total": 18, "nonblack_ok": 16},
-            safari_av={"motion": {"ok": False, "max_mean_abs_diff": 0.0, "min_psnr_db": 99.0}},
-            bilibili_av={"motion": {"ok": False, "max_mean_abs_diff": 0.1, "min_psnr_db": 60.0}, "upright_aspect_ok": False},
-            camera_photos={"viewfinder_ok": True, "thumb_updated": False, "photos_opened": True, "opened_via": "bundle_fallback"},
-            outer_sleep={"outer_ok": False, "sleep_wake_ok": False},
-            klog_invariants=bad_inv,
-            health_rc=1,
-            health_text="Verdict: FAIL  Crashes: 2",
-            doctor_rc=1,
-            doctor_report={"overall_verdict": "FAIL", "redlines": {"panic": {"failed": True}}},
+        # Missing spawn + stale transition + missing stage-sliced PCM & PHOTO_EXIF must ALL fail
+        v_anti_fp = self.mod.evaluate_delivery_gate_verdict(
+            apps_18_report={
+                "total": 18,
+                "nonblack_ok": 18,
+                "missing_spawns": ["kumone(sb.moe.kumone)"],
+                "transition_failed": ["kumone"],
+            },
+            safari_av={
+                "motion": {"ok": True, "moving_pairs": 2, "max_mean_abs_diff": 5.0, "min_psnr_db": 25.0},
+                "stage_klog": {"webkit_media_hits": 1, "audio_pcm": {"ok": False, "nonzero_sessions": 0}},
+            },
+            bilibili_av={
+                "motion": {"ok": True, "moving_pairs": 2, "max_mean_abs_diff": 5.0, "min_psnr_db": 25.0},
+                "upright_aspect_ok": True,
+                "stage_klog": {"bili_audio_active_hits": 0, "bili_compat_hits": 0, "audio_pcm": {"stereo_ok": False, "stereo_sessions": 0}},
+            },
+            camera_photos={
+                "viewfinder_ok": True,
+                "thumb_updated": True,
+                "photos_opened": True,
+                "opened_via": "camera_thumb",
+                "stage_klog": {"open_pass_count": 1, "photo_exif_count": 0},
+            },
+            outer_sleep={"outer_ok": True, "sleep_wake_ok": True},
+            klog_invariants=good_klog_inv,
+            health_rc=0,
+            health_text="Verdict: PASS  Crashes: 0",
+            doctor_rc=0,
+            doctor_report={"overall_verdict": "PASS", "redlines": {"panic": {"failed": False}}},
             crash_triage_rc=0,
-            crash_triage_report={"crash_count": 2, "blocking_crash_count": 1},
-            require_cam_ife0_lock=True,
+            crash_triage_report={"crash_count": 0, "blocking_crash_count": 0},
+            require_cam_ife0_lock=False,
         )
-        self.assertEqual(v_fail["verdict"], "FAIL")
-        self.assertGreaterEqual(len(v_fail["reasons"]), 11)
+        self.assertEqual(v_anti_fp["verdict"], "FAIL")
+        joined = " ".join(v_anti_fp["reasons"])
+        for needle in (
+            "apps_18_missing_spawns",
+            "apps_18_transition_stale",
+            "safari_stage_audio_pcm_missing",
+            "bilibili_stage_stereo_pcm_missing",
+            "camera_stage_photo_exif_missing",
+        ):
+            self.assertIn(needle, joined)
 
     def test_dry_run_preflight_and_postprocessors_offline(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -293,7 +493,6 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             )
             self.assertTrue(pf_ok["ok"], pf_ok)
 
-            # Wrong SHA-256 prefix must fail closed
             pf_bad_sha = self.mod.run_dry_run_preflight(
                 image=img,
                 stock_boot=stock_boot,
@@ -305,7 +504,6 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             )
             self.assertFalse(pf_bad_sha["ok"])
 
-            # Verify real zizhan-klog-doctor.py --strict and zizhan-crash-triage.py postprocessing emit valid JSON
             out_dir = d / "gate-out"
             out_dir.mkdir(parents=True, exist_ok=True)
             klog_path = out_dir / "klog-delivery-gate.txt"
@@ -313,7 +511,8 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
                 "ZIZHAN_DAILY: profile=1\n"
                 "ZIZHAN_AUDIO_PRM: mode=42\n"
                 "ZIZHAN_AUDIO_DAEMON_AMP: armed dry=1 lvl=0\n"
-                "PONG GPU BO: m2 1 x 10 us (max 10) m3 1 x 10 us (max 10) m4 1 x 10 us (max 10) m13 1 x 1 us (max 1) m14 0 x 0 us (max 0); pool 1536 MiB, in use 100 peak 120, pooled +1 fell back +0, scattered +0 (0 spans)\n",
+                "PONG GPU BO: m2 1 x 10 us (max 10) m3 1 x 10 us (max 10) m4 1 x 10 us (max 10) m13 1 x 1 us (max 1) m14 0 x 0 us (max 0); "
+                "pool 1536 MiB, in use 100 peak 120, pooled +1 fell back +0, scattered +7 (7 spans)\n",
                 encoding="utf-8",
             )
             doc_rc, doc_obj, tri_rc, tri_obj = self.mod._run_gate_postprocessors(

@@ -287,6 +287,8 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
         # Simulate a 2.5 MiB boot stream that would wrap a 2 MiB ring if pulled once at the end
         early = (
             b"Darwin Kernel Version 24.0.0\n"
+            b"Pong init: Darwin24 board HAL view result=0 errno=0\n"
+            b"Dec 17 13:20:18  audiomxd[86] <Notice>: ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
             b"ZIZHAN_AUDIO_PRM: mode=42 framework_query=1 framework_verified=0\n"
             b"ZIZHAN_AUDIO_DAEMON_AMP: armed dry=1 lvl=0\n"
             b"PongWifi[6]: wifi-net: dhcp link#1 direct ack-after 2715 ms\n"
@@ -386,6 +388,17 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             "bt_ibs": {"ok": True},
             "gpu_bo_pool": {"ok": True, "pool_mib": 1536, "fell_back_max": 0, "scattered_max": 7},
             "silence_invariant": {"ok": True, "prm42_seen": True, "amp_dry1_seen": True, "live_audio_forbidden_hits": 0},
+            "audio_hal": {
+                "ok": True,
+                "bindfs_observed": True,
+                "bindfs_result": 0,
+                "bindfs_errno": 0,
+                "bindfs_failed": False,
+                "factory_accepted_count": 1,
+                "factory_accepted": True,
+                "has_early_boot": True,
+                "not_loaded": False,
+            },
             "audio_pcm": {"ok": True, "stereo_ok": True, "nonzero_sessions": 2, "stereo_sessions": 2},
             "video_pipeline": {"webkit_media_hits": 4, "vpu_active_count": 2},
             "camera": {"open_pass_count": 1, "photo_exif_count": 1, "imx766_locked_count": 1},
@@ -768,6 +781,115 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertFalse(m8["ok"], m8)
             self.assertEqual(len(frames8), 3)
             self.assertEqual(m8["extra_frames_captured"], 0)
+
+    def test_phase93_audio_hal_bindfs_and_factory_accepted_regression(self) -> None:
+        """Phase 93: Wave A-2 (result=0 + factory accepted -> PASS) vs Phase 91 Step 1 (result=-1 errno=1 -> FAIL audio_hal_bindfs_failed) vs missing HAL."""
+        base_common = (
+            "Darwin Kernel Version 24.0.0: Tue Dec 17 00:00:00 CST 2026\n"
+            "ZIZHAN_AUDIO_PRM: mode=42 framework_query=1 framework_verified=0\n"
+            "ZIZHAN_AUDIO_DAEMON_AMP: armed dry=1 lvl=0\n"
+            "PongWifi[6]: wifi-net: dhcp link#1 direct ack-after 2715 ms\n"
+            "ZIZHAN_BT_PROBE: bridge attach=0\n"
+            "ZIZHAN_BT_PROBE: bridge rx=34975 tx=7272 ibs wakes=34 fail=0\n"
+            "PONG GPU BO: m2 1 x 1 us (max 1) m3 1 x 1 us (max 1) m4 1 x 1 us (max 1) m13 0 x 0 us (max 0) m14 0 x 0 us (max 0); "
+            "pool 1536 MiB, in use 743 peak 947, pooled +8 fell back +0, scattered +7 (7 spans)\n"
+            "ZIZHAN_VPU_SERVICE: PM_ACTIVE bank=69 slots=108,107 irq206=1 ons=1\n"
+            "ZIZHAN_AUDIO_DAEMON: session=2 PASS has_out=1 in_active=1 submitted=200 completed=200 "
+            "frames=96000 nonzero=32000 max_abs=900 max_lr=900/900 starved=0 audio_output=0\n"
+            "ZIZHAN_DISPLAY_POWER: PASS target=off sequence=9 saved=2047 state=0 cover_muted=0\n"
+        )
+
+        def _verdict_for(klog_inv, doctor_rc=0, doctor_report=None):
+            return self.mod.evaluate_delivery_gate_verdict(
+                apps_18_report={"total": 18, "nonblack_ok": 18, "missing_spawns": [], "transition_failed": []},
+                safari_av={
+                    "motion": {"ok": True, "moving_pairs": 2, "max_mean_abs_diff": 12.0, "min_psnr_db": 18.0},
+                    "stage_klog": {"webkit_media_hits": 2, "audio_pcm": {"ok": True, "nonzero_sessions": 1}},
+                },
+                bilibili_av={
+                    "motion": {"ok": True, "moving_pairs": 2, "max_mean_abs_diff": 10.0, "min_psnr_db": 20.0},
+                    "upright_aspect_ok": True,
+                    "stage_klog": {"bili_audio_active_hits": 1, "bili_compat_hits": 1, "audio_pcm": {"stereo_ok": True, "stereo_sessions": 1}},
+                },
+                camera_photos={
+                    "viewfinder_ok": True,
+                    "thumb_updated": True,
+                    "photos_opened": True,
+                    "opened_via": "camera_thumb",
+                    "stage_klog": {"open_pass_count": 1, "photo_exif_count": 1},
+                },
+                outer_sleep={"outer_ok": True, "sleep_wake_ok": True},
+                klog_invariants=klog_inv,
+                health_rc=0,
+                health_text="Verdict: PASS  Crashes: 0",
+                doctor_rc=doctor_rc,
+                doctor_report=doctor_report or {"overall_verdict": "PASS", "redlines": {"categories": {"audio_hal_bindfs_failed": {"count": 0}}}},
+                crash_triage_rc=0,
+                crash_triage_report={"crash_count": 0, "blocking_crash_count": 0},
+                require_cam_ife0_lock=False,
+            )
+
+        # 1) Wave A-2 real signature: result=0 errno=0 + AudioServerPlugIn factory accepted -> PASS
+        wave_a2_klog = (
+            base_common
+            + "Pong init: Darwin24 board HAL view result=0 errno=0\n"
+            + "Dec 17 13:20:18  audiomxd[86] <Notice>: ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
+        )
+        inv_a2 = self.mod.analyze_delivery_klog(wave_a2_klog)
+        self.assertTrue(inv_a2["audio_hal"]["ok"], inv_a2["audio_hal"])
+        self.assertFalse(inv_a2["audio_hal"]["bindfs_failed"])
+        self.assertTrue(inv_a2["audio_hal"]["factory_accepted"])
+        self.assertFalse(inv_a2["audio_hal"]["not_loaded"])
+        v_a2 = _verdict_for(inv_a2)
+        self.assertEqual(v_a2["verdict"], "PASS", v_a2)
+
+        # 2) Phase 91 Step 1 real signature: result=-1 errno=1 + 0 HAL lines -> HARD FAIL audio_hal_bindfs_failed
+        p91_klog = base_common + "Pong init: Darwin24 board HAL view result=-1 errno=1\n"
+        inv_p91 = self.mod.analyze_delivery_klog(p91_klog)
+        self.assertFalse(inv_p91["audio_hal"]["ok"], inv_p91["audio_hal"])
+        self.assertTrue(inv_p91["audio_hal"]["bindfs_failed"])
+        self.assertEqual(inv_p91["audio_hal"]["bindfs_result"], -1)
+        self.assertEqual(inv_p91["audio_hal"]["bindfs_errno"], 1)
+        self.assertEqual(inv_p91["audio_hal"]["factory_accepted_count"], 0)
+        v_p91 = _verdict_for(
+            inv_p91,
+            doctor_rc=1,
+            doctor_report={"overall_verdict": "FAIL", "redlines": {"categories": {"audio_hal_bindfs_failed": {"count": 1}}}},
+        )
+        self.assertEqual(v_p91["verdict"], "FAIL", v_p91)
+        self.assertTrue(any("audio_hal_bindfs_failed" in r for r in v_p91["reasons"]), v_p91["reasons"])
+        self.assertIn("audio_hal_bindfs_failed", v_p91["failed_redlines"])
+
+        # 3) Un-wrapped early-boot klog with bindfs result=0 errno=0 but 0 factory accepted -> FAIL audio_hal_not_loaded
+        no_hal_klog = base_common + "Pong init: Darwin24 board HAL view result=0 errno=0\n"
+        inv_nohal = self.mod.analyze_delivery_klog(no_hal_klog)
+        self.assertFalse(inv_nohal["audio_hal"]["ok"], inv_nohal["audio_hal"])
+        self.assertFalse(inv_nohal["audio_hal"]["bindfs_failed"])
+        self.assertTrue(inv_nohal["audio_hal"]["not_loaded"])
+        v_nohal = _verdict_for(inv_nohal)
+        self.assertEqual(v_nohal["verdict"], "FAIL", v_nohal)
+        self.assertTrue(any("audio_hal_not_loaded" in r for r in v_nohal["reasons"]), v_nohal["reasons"])
+
+        # 4) Postprocessor end-to-end check on real Phase 91 Step 1 vs Wave A-2 klog snippets
+        with tempfile.TemporaryDirectory(prefix="zizhan-gate-p93-") as td:
+            d = Path(td)
+            k_a2 = d / "klog-a2.txt"
+            k_a2.write_text(wave_a2_klog, encoding="utf-8")
+            doc_rc_a2, doc_obj_a2, _, _ = self.mod._run_gate_postprocessors(
+                klog_path=k_a2, out_dir=d / "out-a2", env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin"}
+            )
+            self.assertEqual(doc_rc_a2, 0, doc_obj_a2)
+            self.assertEqual(doc_obj_a2["overall_verdict"], "PASS")
+            self.assertEqual(doc_obj_a2["audio_hal"]["status"], "OK")
+
+            k_p91 = d / "klog-p91.txt"
+            k_p91.write_text(p91_klog, encoding="utf-8")
+            doc_rc_p91, doc_obj_p91, _, _ = self.mod._run_gate_postprocessors(
+                klog_path=k_p91, out_dir=d / "out-p91", env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin"}
+            )
+            self.assertEqual(doc_rc_p91, 1, doc_obj_p91)
+            self.assertEqual(doc_obj_p91["overall_verdict"], "FAIL")
+            self.assertEqual(doc_obj_p91["redlines"]["categories"]["audio_hal_bindfs_failed"]["count"], 1)
 
 
 if __name__ == "__main__":

@@ -1176,6 +1176,91 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(r_bad_re.returncode, 2)
             self.assertIn("Invalid regex", r_bad_re.stderr)
 
+    def test_phase93_audio_hal_bindfs_and_factory_accepted_gate(self) -> None:
+        """Phase 93: Wave A-2 (result=0 + factory accepted -> PASS) vs Phase 91 Step 1 (result=-1 errno=1 -> FAIL audio_hal_bindfs_failed) vs missing HAL."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-p93-") as td:
+            td_p = Path(td)
+
+            # 1) Wave A-2 real log signature: bindfs result=0 errno=0 + ZizhanAudio HAL factory accepted -> PASS
+            p_wave_a2 = td_p / "wave-a2.txt"
+            j_wave_a2 = td_p / "wave-a2.json"
+            p_wave_a2.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "Pong init: Darwin24 board HAL view result=0 errno=0",
+                        "Dec 17 13:20:18  audiomxd[86] <Notice>: ZizhanAudio HAL: AudioServerPlugIn factory accepted",
+                    ]
+                )
+            )
+            r_ok = self._run_doctor([str(p_wave_a2), "--strict", "--require-audio-hal", "--json", str(j_wave_a2), "--quiet"])
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            d_ok = json.loads(j_wave_a2.read_text(encoding="utf-8"))
+            self.assertEqual(d_ok["overall_verdict"], "PASS", d_ok)
+            self.assertEqual(d_ok["redlines"]["categories"]["audio_hal_bindfs_failed"]["count"], 0)
+            ah_ok = d_ok["audio_hal"]
+            self.assertEqual(ah_ok["status"], "OK", ah_ok)
+            self.assertTrue(ah_ok["bindfs_observed"])
+            self.assertEqual(ah_ok["bindfs_result"], 0)
+            self.assertEqual(ah_ok["bindfs_errno"], 0)
+            self.assertFalse(ah_ok["bindfs_failed"])
+            self.assertTrue(ah_ok["factory_accepted"])
+            self.assertEqual(ah_ok["factory_accepted_count"], 1)
+            self.assertFalse(ah_ok["audio_hal_not_loaded"])
+
+            # 2) Phase 91 Step 1 real log signature: bindfs result=-1 errno=1 + 0 HAL lines -> HARD FAIL audio_hal_bindfs_failed (even without --require-audio-hal)
+            p_p91 = td_p / "phase91-step1.txt"
+            j_p91 = td_p / "phase91-step1.json"
+            p_p91.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "Pong init: Darwin24 board HAL view result=-1 errno=1",
+                    ]
+                )
+            )
+            r_p91 = self._run_doctor([str(p_p91), "--strict", "--json", str(j_p91), "--quiet"])
+            self.assertEqual(r_p91.returncode, 1)
+            d_p91 = json.loads(j_p91.read_text(encoding="utf-8"))
+            self.assertEqual(d_p91["overall_verdict"], "FAIL", d_p91)
+            self.assertEqual(d_p91["redlines"]["verdict"], "FAIL")
+            self.assertEqual(d_p91["redlines"]["categories"]["audio_hal_bindfs_failed"]["count"], 1)
+            ah_p91 = d_p91["audio_hal"]
+            self.assertEqual(ah_p91["status"], "BINDFS_FAILED", ah_p91)
+            self.assertTrue(ah_p91["bindfs_failed"])
+            self.assertEqual(ah_p91["bindfs_result"], -1)
+            self.assertEqual(ah_p91["bindfs_errno"], 1)
+            self.assertFalse(ah_p91["factory_accepted"])
+            self.assertTrue(any("audio_hal_bindfs_failed" in w for w in d_p91["warnings"]), d_p91["warnings"])
+
+            # 3) bindfs result=0 errno=0 but 0 ZizhanAudio HAL factory accepted -> audio_hal_not_loaded warning & --require-audio-hal FAIL
+            p_nohal = td_p / "no-hal.txt"
+            j_nohal = td_p / "no-hal.json"
+            p_nohal.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "Pong init: Darwin24 board HAL view result=0 errno=0",
+                        "Dec 17 21:01:00  audiomxd[86] <Notice>: started without ZizhanAudio",
+                    ]
+                )
+            )
+            r_nohal_req = self._run_doctor([str(p_nohal), "--strict", "--require-audio-hal", "--json", str(j_nohal), "--quiet"])
+            self.assertEqual(r_nohal_req.returncode, 1)
+            d_nohal = json.loads(j_nohal.read_text(encoding="utf-8"))
+            self.assertEqual(d_nohal["overall_verdict"], "FAIL", d_nohal)
+            self.assertEqual(d_nohal["audio_hal"]["status"], "NOT_LOADED", d_nohal["audio_hal"])
+            self.assertTrue(d_nohal["audio_hal"]["audio_hal_not_loaded"])
+            self.assertEqual(d_nohal["audio_hal"]["gate_reason"], "audio_hal_not_loaded")
+            self.assertTrue(any("audio_hal_not_loaded" in w for w in d_nohal["warnings"]), d_nohal["warnings"])
+
+            # 4) Ring-wrapped log without early boot must NOT false-positive audio_hal_not_loaded
+            p_wrap = td_p / "wrapped.txt"
+            j_wrap = td_p / "wrapped.json"
+            p_wrap.write_bytes(build_synthetic_klog(include_banner=False))
+            r_wrap = self._run_doctor([str(p_wrap), "--strict", "--require-audio-hal", "--json", str(j_wrap), "--quiet"])
+            self.assertEqual(r_wrap.returncode, 0, r_wrap.stderr)
+            d_wrap = json.loads(j_wrap.read_text(encoding="utf-8"))
+            self.assertEqual(d_wrap["overall_verdict"], "PASS", d_wrap)
+            self.assertFalse(d_wrap["audio_hal"]["audio_hal_not_loaded"])
+
 
 if __name__ == "__main__":
     unittest.main()

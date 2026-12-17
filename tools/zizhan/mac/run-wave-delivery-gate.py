@@ -185,6 +185,13 @@ RE_AUDIO_SESSION_PASS = re.compile(
     r"ZIZHAN_AUDIO_DAEMON:\s+session=(\d+)\s+PASS\s+has_out=(\d+).*?"
     r"nonzero=(\d+).*?(?:max_lr=(\d+)/(\d+)|max_abs=(\d+)).*?starved=(\d+)"
 )
+RE_AUDIO_HAL_BINDFS = re.compile(
+    r"Pong init:\s+Darwin24 board HAL view\s+result=(-?\d+)\s+errno=(\d+)"
+)
+RE_AUDIO_HAL_FACTORY_ACCEPTED = re.compile(
+    r"ZizhanAudio HAL:\s+AudioServerPlugIn factory accepted\b"
+)
+RE_BOOT_BANNER = re.compile(r"Darwin Kernel Version \S+")
 RE_VPU_ACTIVE = re.compile(
     r"(?:ZIZHAN_VPU_SERVICE:\s+PM_ACTIVE|ZIZHAN_VPU_VT:\s+(?:dsta|emit)\b)"
 )
@@ -1360,6 +1367,18 @@ def analyze_delivery_klog(klog_text: str) -> dict[str, Any]:
     silence_invariant_ok = prm42_seen and dry1_seen and live_audio_forbidden_hits == 0
 
     audio_pcm = parse_audio_sessions(text)
+    bindfs_matches = list(RE_AUDIO_HAL_BINDFS.finditer(text))
+    bindfs_observed = len(bindfs_matches) > 0
+    bindfs_result = int(bindfs_matches[-1].group(1)) if bindfs_matches else None
+    bindfs_errno = int(bindfs_matches[-1].group(2)) if bindfs_matches else None
+    bindfs_failed = any(
+        int(m.group(1)) != 0 or int(m.group(2)) != 0 for m in bindfs_matches
+    )
+    factory_accepted_count = len(RE_AUDIO_HAL_FACTORY_ACCEPTED.findall(text))
+    factory_accepted = factory_accepted_count > 0
+    has_early_boot = bool(RE_BOOT_BANNER.search(text)) or bindfs_observed
+    audio_hal_not_loaded = bool(has_early_boot and not bindfs_failed and not factory_accepted)
+    audio_hal_ok = (not bindfs_failed) and (factory_accepted if has_early_boot else True)
     spawned_bundles = sorted({m.group(1) for m in RE_UIKIT_SPAWN.finditer(text)})
 
     vpu_active_count = len(RE_VPU_ACTIVE.findall(text))
@@ -1400,6 +1419,17 @@ def analyze_delivery_klog(klog_text: str) -> dict[str, Any]:
             "prm42_seen": prm42_seen,
             "amp_dry1_seen": dry1_seen,
             "live_audio_forbidden_hits": live_audio_forbidden_hits,
+        },
+        "audio_hal": {
+            "ok": audio_hal_ok,
+            "bindfs_observed": bindfs_observed,
+            "bindfs_result": bindfs_result,
+            "bindfs_errno": bindfs_errno,
+            "bindfs_failed": bindfs_failed,
+            "factory_accepted_count": factory_accepted_count,
+            "factory_accepted": factory_accepted,
+            "has_early_boot": has_early_boot,
+            "not_loaded": audio_hal_not_loaded,
         },
         "audio_pcm": audio_pcm,
         "spawned_bundles": spawned_bundles,
@@ -1526,6 +1556,16 @@ def evaluate_delivery_gate_verdict(
         reasons.append(f"gpu_bo_pool_failed:{klog_invariants.get('gpu_bo_pool')}")
     if not (klog_invariants.get("silence_invariant") or {}).get("ok"):
         reasons.append(f"silence_invariant_failed:{klog_invariants.get('silence_invariant')}")
+    audio_hal = klog_invariants.get("audio_hal")
+    if isinstance(audio_hal, dict):
+        if audio_hal.get("bindfs_failed"):
+            reasons.append(
+                f"audio_hal_bindfs_failed:result={audio_hal.get('bindfs_result')},errno={audio_hal.get('bindfs_errno')}"
+            )
+        elif audio_hal.get("not_loaded") or (audio_hal.get("has_early_boot") and not audio_hal.get("factory_accepted")):
+            reasons.append("audio_hal_not_loaded:missing_AudioServerPlugIn_factory_accepted")
+        elif not audio_hal.get("ok", True):
+            reasons.append("audio_hal_not_loaded")
 
     m_cr = RE_HEALTH_CRASHES.search(health_text or "")
     health_crashes = int(m_cr.group(1)) if m_cr else -1
@@ -1534,7 +1574,11 @@ def evaluate_delivery_gate_verdict(
 
     doc_verdict = str(doctor_report.get("overall_verdict") or doctor_report.get("verdict") or "UNKNOWN")
     redlines = doctor_report.get("redlines") or {}
-    failed_redlines = [k for k, v in redlines.items() if isinstance(v, dict) and v.get("failed")]
+    redline_cats = redlines.get("categories") if isinstance(redlines.get("categories"), dict) else redlines
+    failed_redlines = [
+        k for k, v in redline_cats.items()
+        if isinstance(v, dict) and (v.get("failed") or int(v.get("count") or 0) > 0)
+    ]
     if doctor_rc != 0 or doc_verdict != "PASS" or failed_redlines:
         reasons.append(f"klog_doctor_failed:rc={doctor_rc},verdict={doc_verdict},redlines={failed_redlines}")
 
@@ -1670,6 +1714,7 @@ def _run_gate_postprocessors(
             sys.executable,
             str(REPO_ROOT / "tools/zizhan/mac/zizhan-klog-doctor.py"),
             "--strict",
+            "--require-audio-hal",
             "--quiet",
             str(klog_path),
             "--json",

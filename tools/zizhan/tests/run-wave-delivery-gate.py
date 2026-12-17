@@ -891,6 +891,196 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertEqual(doc_obj_p91["overall_verdict"], "FAIL")
             self.assertEqual(doc_obj_p91["redlines"]["categories"]["audio_hal_bindfs_failed"]["count"], 1)
 
+    def test_phase96_safari_muted_speaker_icon_and_ensure_unmuted(self) -> None:
+        """Phase 96: Verify 🔇 vs 🔊 vs hidden-bar detection and safe ensure_safari_unmuted() flows."""
+        w, h = 540, 479  # 1/2 scale of 1080x958 inner panel
+
+        def _make_safari_frame(
+            *,
+            pby: int = 302,
+            prx: int = 336,
+            bar_visible: bool = True,
+            muted_icon: bool = False,
+            muted_toast: bool = False,
+        ) -> bytearray:
+            # White page background (Bilibili desktop layout on iPad Safari)
+            rgb = bytearray([248, 248, 248] * (w * h))
+            # Dark player canvas [x=10..prx, y=120..pby]
+            _fill_rect(rgb, w, 10, 120, prx, pby, (28, 30, 36))
+            if muted_toast:
+                _fill_rect(rgb, w, int(0.05 * w), int(0.51 * h), int(0.22 * w), int(0.57 * h), (20, 20, 24))
+                _fill_rect(rgb, w, int(0.145 * w), int(0.538 * h), int(0.205 * w), int(0.552 * h), (235, 95, 130))
+            if bar_visible:
+                bar_cy = pby - int(round(0.025 * h))
+                # Play/Pause icon on far left (x~=22)
+                _fill_rect(rgb, w, 19, bar_cy - 4, 21, bar_cy + 5, (235, 235, 235))
+                _fill_rect(rgb, w, 23, bar_cy - 4, 25, bar_cy + 5, (235, 235, 235))
+                # Gear icon (⚙️) at prx - 0.125*w
+                gx = prx - int(round(0.125 * w))
+                _fill_rect(rgb, w, gx - 4, bar_cy - 4, gx + 5, bar_cy + 5, (235, 235, 235))
+                _fill_rect(rgb, w, gx - 1, bar_cy - 1, gx + 2, bar_cy + 2, (28, 30, 36))
+                # Speaker icon at prx - 0.158*w (half-scale match of real 1080x958 Bilibili SVG:
+                # compact speaker back box + flared cone + curved dual wave arcs, empty top-left/bottom-right)
+                sx = prx - int(round(0.158 * w))
+                _fill_rect(rgb, w, sx - 4, bar_cy - 1, sx - 1, bar_cy + 2, (235, 235, 235))
+                _fill_rect(rgb, w, sx - 2, bar_cy - 2, sx, bar_cy + 3, (235, 235, 235))
+                _fill_rect(rgb, w, sx - 1, bar_cy - 3, sx + 1, bar_cy + 4, (235, 235, 235))
+                _fill_rect(rgb, w, sx + 2, bar_cy - 1, sx + 3, bar_cy + 2, (220, 220, 220))
+                _fill_rect(rgb, w, sx + 4, bar_cy - 2, sx + 5, bar_cy + 3, (220, 220, 220))
+                _fill_rect(rgb, w, sx + 3, bar_cy - 3, sx + 4, bar_cy - 2, (220, 220, 220))
+                _fill_rect(rgb, w, sx + 3, bar_cy + 3, sx + 4, bar_cy + 4, (220, 220, 220))
+                if muted_icon:
+                    # Diagonal mute slash from top-left (-5,-5) through center to bottom-right (+5,+5)
+                    for d_px in range(-5, 6):
+                        px = sx + d_px
+                        py = bar_cy + d_px
+                        _fill_rect(rgb, w, px, py, px + 2, py + 1, (245, 245, 245))
+            return rgb
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-gate-p96-") as td:
+            d = Path(td)
+            p_muted = d / "02-safari-05-muted.png"
+            p_muted_wide = d / "02-safari-02-muted-pby614.png"
+            p_unmuted = d / "02-safari-05-unmuted.png"
+            p_hidden = d / "02-safari-05-hidden.png"
+            p_toast = d / "02-safari-04-toast.png"
+
+            _write_rgb_png(p_muted, w, h, _make_safari_frame(pby=302, prx=336, bar_visible=True, muted_icon=True))
+            _write_rgb_png(p_muted_wide, w, h, _make_safari_frame(pby=307, prx=342, bar_visible=True, muted_icon=True))
+            _write_rgb_png(p_unmuted, w, h, _make_safari_frame(pby=302, prx=336, bar_visible=True, muted_icon=False))
+            _write_rgb_png(p_hidden, w, h, _make_safari_frame(pby=302, prx=336, bar_visible=False))
+            _write_rgb_png(p_toast, w, h, _make_safari_frame(pby=302, prx=336, bar_visible=False, muted_toast=True))
+
+            # 1) Muted speaker icon 🔇 detected accurately (both desktop pby=604 and narrow-header pby=614)
+            det_m = self.mod.detect_safari_muted_speaker_icon(p_muted)
+            self.assertTrue(det_m["detected"], det_m)
+            self.assertTrue(det_m["control_bar_visible"])
+            self.assertEqual(det_m["speaker_state"], "muted")
+            self.assertIsNotNone(det_m["tap_xy"])
+            self.assertGreaterEqual(det_m["tap_xy"][0], 490)
+            self.assertLessEqual(det_m["tap_xy"][0], 512)
+            self.assertGreaterEqual(det_m["tap_xy"][1], 572)
+            self.assertLessEqual(det_m["tap_xy"][1], 588)
+
+            det_mw = self.mod.detect_safari_muted_speaker_icon(p_muted_wide)
+            self.assertTrue(det_mw["detected"], det_mw)
+            self.assertGreaterEqual(det_mw["tap_xy"][0], 500)
+            self.assertLessEqual(det_mw["tap_xy"][0], 522)
+
+            # 2) Unmuted speaker icon 🔊 MUST NOT trigger false positive
+            det_u = self.mod.detect_safari_muted_speaker_icon(p_unmuted)
+            self.assertFalse(det_u["detected"], det_u)
+            self.assertTrue(det_u["control_bar_visible"])
+            self.assertEqual(det_u["speaker_state"], "unmuted")
+            self.assertIsNone(det_u["tap_xy"])
+
+            # 3) Hidden control bar MUST NOT trigger false positive and provides safe non-Play/Pause reveal tap
+            det_h = self.mod.detect_safari_muted_speaker_icon(p_hidden)
+            self.assertFalse(det_h["detected"], det_h)
+            self.assertFalse(det_h["control_bar_visible"])
+            self.assertEqual(det_h["speaker_state"], "bar_hidden")
+            self.assertIsNone(det_h["tap_xy"])
+            # Safe reveal tap must be far right of Play/Pause (x<=55) and far left of "自动" (x>=350)
+            self.assertGreaterEqual(det_h["reveal_tap_xy"][0], 180)
+            self.assertLessEqual(det_h["reveal_tap_xy"][0], 320)
+
+            ambient_klog = (
+                "ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU category=AVAudioSessionCategoryAmbient "
+                "mode=AVAudioSessionModeDefault route_policy=0->0 ok=1\n"
+            )
+            playback_klog = (
+                ambient_klog
+                + "ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU category=AVAudioSessionCategoryPlayback "
+                "mode=AVAudioSessionModeDefault route_policy=1->0 ok=1\n"
+                + "ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU setActive=1 opts=0x0 ok=1 err=0\n"
+            )
+
+            # 4) ensure_safari_unmuted: faded toast + visible 🔇 (Phase 91 Step 1 scenario) -> taps 🔇 icon
+            taps_m: list[tuple[int, int]] = []
+            res_m = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_muted],
+                all_frames=[p_toast, p_muted],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (p_unmuted, self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_m.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(res_m["detected"] and res_m["tapped"], res_m)
+            self.assertEqual(res_m["method"], "speaker_icon_muted")
+            self.assertEqual(res_m["post_speaker_state"], "unmuted")
+            self.assertEqual(len(taps_m), 1)
+            self.assertEqual(taps_m[0], det_m["tap_xy"])
+
+            # 5) ensure_safari_unmuted: visible 🔊 (Wave A-2 / Gate 3 scenario) -> ZERO taps
+            taps_u: list[tuple[int, int]] = []
+            res_u = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_unmuted],
+                all_frames=[p_unmuted],
+                klog_slice_fn=lambda: playback_klog,
+                capture_fn=lambda nm: (p_unmuted, self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_u.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(res_u["detected"] or res_u["tapped"], res_u)
+            self.assertEqual(res_u["method"], "already_unmuted")
+            self.assertEqual(taps_u, [])
+
+            # 6) ensure_safari_unmuted: hidden bar + WebKit.GPU ALREADY Playback (Phase 91 Step 3) -> ZERO taps
+            taps_hp: list[tuple[int, int]] = []
+            res_hp = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_hidden],
+                all_frames=[p_hidden],
+                klog_slice_fn=lambda: playback_klog,
+                capture_fn=lambda nm: (p_unmuted, self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_hp.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(res_hp["detected"] or res_hp["tapped"], res_hp)
+            self.assertEqual(res_hp["method"], "bar_hidden_already_playback")
+            self.assertEqual(taps_hp, [])
+
+            # 7) ensure_safari_unmuted: hidden bar + WebKit.GPU stuck in Ambient (Phase 94 scenario)
+            #    -> reveals control bar safely at reveal_tap_xy, confirms 🔇, then taps speaker icon
+            taps_ha: list[tuple[int, int]] = []
+            cap_seq = [p_muted, p_unmuted]
+            res_ha = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_hidden],
+                all_frames=[p_hidden],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (cap_seq.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_ha.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(res_ha["detected"] and res_ha["tapped"], res_ha)
+            self.assertEqual(res_ha["method"], "revealed_speaker_icon_muted")
+            self.assertEqual(res_ha["post_speaker_state"], "unmuted")
+            self.assertEqual(len(taps_ha), 2)
+            self.assertEqual(taps_ha[0], det_h["reveal_tap_xy"])
+            self.assertNotEqual(taps_ha[0], self.mod.SAFARI_PLAYER_TAP)
+            self.assertEqual(taps_ha[1], det_m["tap_xy"])
+
+            # 8) ensure_safari_unmuted: hidden bar + Ambient -> reveals bar showing 🔊 -> MUST NOT tap speaker
+            taps_hau: list[tuple[int, int]] = []
+            res_hau = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_hidden],
+                all_frames=[p_hidden],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (p_unmuted, self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_hau.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(res_hau["detected"] or res_hau["tapped"], res_hau)
+            self.assertEqual(res_hau["method"], "revealed_already_unmuted")
+            self.assertEqual(taps_hau, [det_h["reveal_tap_xy"]])
+
+            # 9) analyze_stage_klog_safari reports webkit_playback_hits while keeping strict PCM gate
+            saf_amb = self.mod.analyze_stage_klog_safari(ambient_klog)
+            self.assertEqual(saf_amb["webkit_playback_hits"], 0)
+            self.assertFalse(saf_amb["ok"])
+            saf_pb_no_pcm = self.mod.analyze_stage_klog_safari(playback_klog)
+            self.assertEqual(saf_pb_no_pcm["webkit_playback_hits"], 2)
+            self.assertFalse(saf_pb_no_pcm["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

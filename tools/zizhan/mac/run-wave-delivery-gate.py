@@ -123,6 +123,12 @@ SAFARI_PLAYER_TAP = (340, 450)
 # Phase 89 C2: Pixel-measured "× 已静音开播 点击恢复音量" red-accent toast in 1080x958 scale=2 space
 # (strictly left of the "试看30秒" pink pill at x>=233; tapping unmutes without pausing video).
 SAFARI_UNMUTE_TOAST_TAP = (194, 521)
+# Phase 96: Pixel-measured Bilibili web player bottom control bar speaker icon & safe reveal spacer
+# (1080x958 scale=2 wori=1 space; Play/Pause is at x=39..50, progress bar at y~=562, "自动" at x>=360,
+# speaker icon 🔇/🔊 at x=491..507 y=572..588; reveal tap at (260, 580) sits in empty bottom-bar space
+# so it reveals an auto-hidden control bar without hitting Play/Pause, seek bar, or right-side buttons).
+SAFARI_SPEAKER_UNMUTE_TAP = (500, 580)
+SAFARI_CONTROL_BAR_REVEAL_TAP = (260, 580)
 # Central video canvas strictly excluding top "+ 关注" overlay (y<=0.33) & bottom control bar (y>=0.59)
 SAFARI_VIDEO_ROI_NORM: tuple[float, float, float, float] = (0.08, 0.34, 0.56, 0.57)
 
@@ -197,6 +203,10 @@ RE_VPU_ACTIVE = re.compile(
 )
 RE_WEBKIT_OR_MEDIA = re.compile(
     r"(?:WebKit|mediaplaybackd|ZIZHAN_VPU_VT:|ZIZHAN_VPU_SERVICE:\s+PM_ACTIVE)"
+)
+RE_WEBKIT_AUDIO_PLAYBACK = re.compile(
+    r"ZIZHAN_AUDIO_SESSION:\s+com\.apple\.WebKit\.GPU\s+"
+    r"(?:category=AVAudioSessionCategoryPlayback\b[^\n]*\bok=1\b|setActive=1\b[^\n]*\bok=1\b)"
 )
 RE_BILI_AUDIO = re.compile(
     r"(?:ZIZHAN_BILI_AUDIO:\s+setActive=1\b[^\n]*\bok=1\b"
@@ -774,6 +784,355 @@ def detect_safari_muted_toast(path: Path) -> dict[str, Any]:
     }
 
 
+def detect_safari_muted_speaker_icon(path: Path) -> dict[str, Any]:
+    """Detect Bilibili web player's muted speaker icon (🔇) vs unmuted (🔊) or hidden control bar.
+
+    Dynamically locates the player canvas bottom/right white boundaries (supporting both early
+    narrow-header pby~=614 and full desktop pby~=604 layouts), confirms the bottom control bar is
+    visible via the adjacent gear icon (⚙️) and speaker body, and distinguishes 🔇 from 🔊 by the
+    diagonal mute-slash pixels across the top-left and bottom-right corners of the speaker glyph.
+    Returns exact scale=2 tap coordinates centered on the speaker icon (never near Play/Pause),
+    plus a safe non-interactive bottom-bar spacer `reveal_tap_xy` for revealing hidden bars.
+    """
+    path = Path(path)
+    try:
+        w, h, rgb = decode_png_rgb(path)
+    except Exception as exc:
+        return {
+            "detected": False,
+            "control_bar_visible": False,
+            "speaker_state": "decode_error",
+            "error": f"decode_error:{exc}",
+            "tap_xy": None,
+            "reveal_tap_xy": SAFARI_CONTROL_BAR_REVEAL_TAP,
+        }
+    if w < 100 or h < 80:
+        return {
+            "detected": False,
+            "control_bar_visible": False,
+            "speaker_state": "too_small",
+            "width": w,
+            "height": h,
+            "tap_xy": None,
+            "reveal_tap_xy": SAFARI_CONTROL_BAR_REVEAL_TAP,
+        }
+
+    # 1. Locate player bottom edge (transition into bright white danmaku input bar)
+    pby = int(round(0.6305 * h))
+    y_scan0 = max(1, int(round(0.56 * h)))
+    y_scan1 = min(h, int(round(0.67 * h)))
+    x_scan0 = max(0, int(round(0.04 * w)))
+    x_scan1 = min(w, int(round(0.56 * w)))
+    step_x = max(1, (x_scan1 - x_scan0) // 60)
+    for y in range(y_scan0, y_scan1):
+        row = y * w * 3
+        whites = 0
+        tot = 0
+        for x in range(x_scan0, x_scan1, step_x):
+            off = row + x * 3
+            if rgb[off] >= 225 and rgb[off + 1] >= 225 and rgb[off + 2] >= 225:
+                whites += 1
+            tot += 1
+        if tot > 0 and whites / float(tot) >= 0.75:
+            pby = y
+            break
+
+    # 2. Locate player right edge (transition into bright white sidebar margin)
+    prx = int(round(0.621 * w))
+    rx0 = max(1, int(round(0.58 * w)))
+    rx1 = min(w, int(round(0.68 * w)))
+    ry0 = max(0, pby - int(round(0.20 * h)))
+    ry1 = max(ry0 + 1, pby - int(round(0.04 * h)))
+    step_y = max(1, (ry1 - ry0) // 30)
+    for x in range(rx0, rx1):
+        whites = 0
+        tot = 0
+        for y in range(ry0, ry1, step_y):
+            off = (y * w + x) * 3
+            if rgb[off] >= 225 and rgb[off + 1] >= 225 and rgb[off + 2] >= 225:
+                whites += 1
+            tot += 1
+        if tot > 0 and whites / float(tot) >= 0.75:
+            prx = x
+            break
+
+    def _is_white_icon(r: int, g: int, b: int) -> bool:
+        mn = r if r <= g and r <= b else (g if g <= b else b)
+        mx = r if r >= g and r >= b else (g if g >= b else b)
+        return mn >= 170 and (mx - mn) <= 40
+
+    def _box_white(bx0: int, by0: int, bx1: int, by1: int) -> tuple[int, int]:
+        cnt = 0
+        tot = 0
+        for y in range(max(0, by0), min(h, by1)):
+            row = y * w * 3
+            for x in range(max(0, bx0), min(w, bx1)):
+                off = row + x * 3
+                if _is_white_icon(rgb[off], rgb[off + 1], rgb[off + 2]):
+                    cnt += 1
+                tot += 1
+        return cnt, max(1, tot)
+
+    bar_cy = max(1, pby - int(round(0.025 * h)))
+    reveal_y = min(957, max(1, int(round(bar_cy * (958.0 / float(h))))))
+    reveal_tap_xy = (SAFARI_CONTROL_BAR_REVEAL_TAP[0], reveal_y)
+
+    # Gear icon (⚙️) sits ~0.125*w left of prx; speaker icon sits ~0.158*w left of prx
+    gear_cx = prx - int(round(0.125 * w))
+    spk_cx_est = prx - int(round(0.158 * w))
+    g_hw = max(3, int(round(0.011 * w)))
+    g_hh = max(3, int(round(0.012 * h)))
+    gear_px, gear_tot = _box_white(gear_cx - g_hw, bar_cy - g_hh, gear_cx + g_hw + 1, bar_cy + g_hh + 1)
+    gear_ratio = gear_px / float(gear_tot)
+
+    s_hw = max(4, int(round(0.014 * w)))
+    s_hh = max(4, int(round(0.014 * h)))
+    sx0 = max(0, spk_cx_est - s_hw)
+    sx1 = min(w, spk_cx_est + s_hw + 1)
+    sy0 = max(0, bar_cy - s_hh)
+    sy1 = min(h, bar_cy + s_hh + 1)
+    spk_px = 0
+    spk_tot = 0
+    sum_x = 0
+    sum_y = 0
+    for y in range(sy0, sy1):
+        row = y * w * 3
+        for x in range(sx0, sx1):
+            off = row + x * 3
+            if _is_white_icon(rgb[off], rgb[off + 1], rgb[off + 2]):
+                spk_px += 1
+                sum_x += x
+                sum_y += y
+            spk_tot += 1
+    spk_ratio = spk_px / float(max(1, spk_tot))
+    bar_visible = gear_ratio >= 0.12 and spk_ratio >= 0.08
+
+    if not bar_visible or spk_px <= 0:
+        return {
+            "detected": False,
+            "control_bar_visible": False,
+            "speaker_state": "bar_hidden",
+            "width": w,
+            "height": h,
+            "player_bottom_y": pby,
+            "player_right_x": prx,
+            "gear_ratio": round(gear_ratio, 4),
+            "speaker_body_ratio": round(spk_ratio, 4),
+            "slash_tl_px": 0,
+            "slash_tl_ratio": 0.0,
+            "slash_br_px": 0,
+            "slash_br_ratio": 0.0,
+            "tap_xy": None,
+            "reveal_tap_xy": reveal_tap_xy,
+        }
+
+    cx = int(round(sum_x / float(spk_px)))
+    cy = int(round(sum_y / float(spk_px)))
+    # Top-left slash corner: empty dark background on 🔊 (0.000..0.018), diagonal white stroke on 🔇 (~0.232)
+    tl_x0 = cx - max(2, int(round(0.010 * w)))
+    tl_x1 = cx - max(1, int(round(0.0035 * w)))
+    tl_y0 = cy - max(2, int(round(0.010 * h)))
+    tl_y1 = cy - max(1, int(round(0.004 * h)))
+    tl_px, tl_tot = _box_white(tl_x0, tl_y0, tl_x1 + 1, tl_y1 + 1)
+    tl_ratio = tl_px / float(tl_tot)
+
+    # Bottom-right slash tail: sparse arc edge on 🔊 (0.054..0.071), strong diagonal stroke on 🔇 (0.179..0.214)
+    br_x0 = cx + max(1, int(round(0.004 * w)))
+    br_x1 = cx + max(2, int(round(0.010 * w)))
+    br_y0 = cy + max(1, int(round(0.005 * h)))
+    br_y1 = cy + max(2, int(round(0.011 * h)))
+    br_px, br_tot = _box_white(br_x0, br_y0, br_x1 + 1, br_y1 + 1)
+    br_ratio = br_px / float(br_tot)
+
+    detected = tl_ratio >= 0.12 and br_ratio >= 0.15
+    tap_x = min(1079, max(0, int(round(cx * (1080.0 / float(w))))))
+    tap_y = min(957, max(0, int(round(cy * (958.0 / float(h))))))
+    return {
+        "detected": detected,
+        "control_bar_visible": True,
+        "speaker_state": "muted" if detected else "unmuted",
+        "width": w,
+        "height": h,
+        "player_bottom_y": pby,
+        "player_right_x": prx,
+        "speaker_center_xy": [cx, cy],
+        "gear_ratio": round(gear_ratio, 4),
+        "speaker_body_ratio": round(spk_ratio, 4),
+        "slash_tl_px": tl_px,
+        "slash_tl_ratio": round(tl_ratio, 4),
+        "slash_br_px": br_px,
+        "slash_br_ratio": round(br_ratio, 4),
+        "tap_xy": (tap_x, tap_y) if detected else None,
+        "reveal_tap_xy": reveal_tap_xy,
+    }
+
+
+def ensure_safari_unmuted(
+    *,
+    recent_frames: list[Path],
+    all_frames: list[Path] | None = None,
+    klog_slice_fn: Callable[[], str],
+    capture_fn: Callable[[str], tuple[Path, dict[str, Any]]],
+    tap_fn: Callable[[tuple[int, int]], Any],
+    sleep_fn: Callable[[float], Any] = time.sleep,
+) -> dict[str, Any]:
+    """Ensure Bilibili web player in Safari is unmuted without ever pausing playback or muting 🔊.
+
+    Priority order:
+      1. Visible muted-autoplay toast ('× 已静音开播 点击恢复音量') on recent frames -> tap toast CTA.
+      2. Visible muted speaker icon (🔇) in the bottom control bar on recent frames -> tap speaker icon.
+      3. Visible unmuted speaker icon (🔊) on the latest frame -> do nothing (zero false-positive taps).
+      4. Auto-hidden control bar ('bar_hidden') while either an earlier frame showed the muted toast OR
+         klog shows WebKit.GPU has not transitioned out of Ambient into Playback -> tap the safe empty
+         bottom-bar spacer `reveal_tap_xy` (never center Play/Pause or seek bar), re-inspect the
+         revealed frame, and tap unmute ONLY if toast or 🔇 is confirmed.
+    """
+    frames_recent = list(recent_frames or [])
+    frames_all = list(all_frames) if all_frames is not None else list(frames_recent)
+
+    # 1. Inspect recent frames (newest first) for muted toast or visible speaker icon state
+    latest_icon: dict[str, Any] | None = None
+    latest_icon_frame = ""
+    for pf in reversed(frames_recent):
+        mt = detect_safari_muted_toast(pf)
+        if mt.get("detected"):
+            tap_xy = tuple(mt.get("tap_xy") or SAFARI_UNMUTE_TOAST_TAP)
+            tap_fn((int(tap_xy[0]), int(tap_xy[1])))
+            sleep_fn(4.0)
+            p_after, _ = capture_fn("02-safari-08-unmuted.png")
+            post_icon = detect_safari_muted_speaker_icon(p_after)
+            return {
+                **mt,
+                "detected": True,
+                "tapped": True,
+                "method": "muted_toast",
+                "source_frame": pf.name,
+                "tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
+                "post_speaker_state": post_icon.get("speaker_state"),
+                "post_shot": p_after.name,
+            }
+        ic = detect_safari_muted_speaker_icon(pf)
+        if latest_icon is None:
+            latest_icon = ic
+            latest_icon_frame = pf.name
+        if ic.get("detected"):
+            tap_xy = tuple(ic.get("tap_xy") or SAFARI_SPEAKER_UNMUTE_TAP)
+            tap_fn((int(tap_xy[0]), int(tap_xy[1])))
+            sleep_fn(4.0)
+            p_after, _ = capture_fn("02-safari-08-unmuted.png")
+            post_icon = detect_safari_muted_speaker_icon(p_after)
+            return {
+                **ic,
+                "detected": True,
+                "tapped": True,
+                "method": "speaker_icon_muted",
+                "source_frame": pf.name,
+                "tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
+                "post_speaker_state": post_icon.get("speaker_state"),
+                "post_shot": p_after.name,
+            }
+
+    # 2. If the latest frame already shows the unmuted 🔊 icon, never tap
+    if latest_icon and latest_icon.get("speaker_state") == "unmuted":
+        return {
+            **latest_icon,
+            "detected": False,
+            "tapped": False,
+            "method": "already_unmuted",
+            "source_frame": latest_icon_frame,
+        }
+
+    # 3. Control bar was auto-hidden on recent frames: check earlier toast & WebKit Playback klog
+    prior_toast_frame = ""
+    for pf in reversed(frames_all):
+        if pf in frames_recent:
+            continue
+        if detect_safari_muted_toast(pf).get("detected"):
+            prior_toast_frame = pf.name
+            break
+
+    stage_klog = klog_slice_fn() or ""
+    webkit_playback_seen = bool(RE_WEBKIT_AUDIO_PLAYBACK.search(stage_klog))
+    if webkit_playback_seen and not prior_toast_frame:
+        return {
+            **(latest_icon or {}),
+            "detected": False,
+            "tapped": False,
+            "method": "bar_hidden_already_playback",
+            "webkit_playback_seen": True,
+            "source_frame": latest_icon_frame,
+        }
+
+    # Reveal hidden control bar safely via empty bottom-bar spacer (never center Play/Pause!)
+    reveal_xy = tuple((latest_icon or {}).get("reveal_tap_xy") or SAFARI_CONTROL_BAR_REVEAL_TAP)
+    tap_fn((int(reveal_xy[0]), int(reveal_xy[1])))
+    sleep_fn(1.0)
+    p_rev, _ = capture_fn("02-safari-08a-reveal-bar.png")
+
+    rev_toast = detect_safari_muted_toast(p_rev)
+    if rev_toast.get("detected"):
+        tap_xy = tuple(rev_toast.get("tap_xy") or SAFARI_UNMUTE_TOAST_TAP)
+        tap_fn((int(tap_xy[0]), int(tap_xy[1])))
+        sleep_fn(4.0)
+        p_after, _ = capture_fn("02-safari-08-unmuted.png")
+        post_icon = detect_safari_muted_speaker_icon(p_after)
+        return {
+            **rev_toast,
+            "detected": True,
+            "tapped": True,
+            "method": "revealed_muted_toast",
+            "reveal_tapped": True,
+            "reveal_tap_xy": [int(reveal_xy[0]), int(reveal_xy[1])],
+            "reveal_shot": p_rev.name,
+            "prior_toast_frame": prior_toast_frame,
+            "webkit_playback_seen": webkit_playback_seen,
+            "source_frame": p_rev.name,
+            "tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
+            "post_speaker_state": post_icon.get("speaker_state"),
+            "post_shot": p_after.name,
+        }
+
+    rev_icon = detect_safari_muted_speaker_icon(p_rev)
+    if rev_icon.get("detected"):
+        tap_xy = tuple(rev_icon.get("tap_xy") or SAFARI_SPEAKER_UNMUTE_TAP)
+        tap_fn((int(tap_xy[0]), int(tap_xy[1])))
+        sleep_fn(4.0)
+        p_after, _ = capture_fn("02-safari-08-unmuted.png")
+        post_icon = detect_safari_muted_speaker_icon(p_after)
+        return {
+            **rev_icon,
+            "detected": True,
+            "tapped": True,
+            "method": "revealed_speaker_icon_muted",
+            "reveal_tapped": True,
+            "reveal_tap_xy": [int(reveal_xy[0]), int(reveal_xy[1])],
+            "reveal_shot": p_rev.name,
+            "prior_toast_frame": prior_toast_frame,
+            "webkit_playback_seen": webkit_playback_seen,
+            "source_frame": p_rev.name,
+            "tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
+            "post_speaker_state": post_icon.get("speaker_state"),
+            "post_shot": p_after.name,
+        }
+
+    return {
+        **rev_icon,
+        "detected": False,
+        "tapped": False,
+        "method": (
+            "revealed_already_unmuted"
+            if rev_icon.get("speaker_state") == "unmuted"
+            else "revealed_bar_still_hidden"
+        ),
+        "reveal_tapped": True,
+        "reveal_tap_xy": [int(reveal_xy[0]), int(reveal_xy[1])],
+        "reveal_shot": p_rev.name,
+        "prior_toast_frame": prior_toast_frame,
+        "webkit_playback_seen": webkit_playback_seen,
+        "source_frame": p_rev.name,
+    }
+
+
 def detect_system_alert(path: Path) -> dict[str, Any]:
     """Detect a centered iOS SpringBoard two-button system alert in a scale=2 wori=1 PNG.
 
@@ -1215,9 +1574,11 @@ def analyze_stage_klog_safari(stage_klog: str) -> dict[str, Any]:
     pcm = parse_audio_sessions(text)
     vpu_hits = len(RE_VPU_ACTIVE.findall(text))
     webkit_hits = len(RE_WEBKIT_OR_MEDIA.findall(text))
+    webkit_playback_hits = len(RE_WEBKIT_AUDIO_PLAYBACK.findall(text))
     return {
         "bytes": len(text),
         "webkit_media_hits": webkit_hits,
+        "webkit_playback_hits": webkit_playback_hits,
         "vpu_active_count": vpu_hits,
         "audio_pcm": pcm,
         "ok": webkit_hits >= 1 and bool(pcm.get("ok")),
@@ -2120,6 +2481,7 @@ def main(argv: list[str] | None = None) -> int:
         safari_motion = evaluate_motion_sequence(
             saf_frames, roi_norm=SAFARI_VIDEO_ROI_NORM, min_moving_pairs=2
         )
+        saf_all_frames: list[Path] = list(saf_frames)
         # Bounded 1x retry if initial tap only focused/buffered the web player
         if not safari_motion["ok"]:
             _dismiss_alerts("02-safari-retry", initial_shot=(saf_frames[-1], analyze_png(saf_frames[-1])))
@@ -2137,17 +2499,22 @@ def main(argv: list[str] | None = None) -> int:
             safari_motion_retry["attempt"] = 2
             safari_motion = safari_motion_retry
             saf_frames = saf_retry_frames
-        # Phase 89 C2: If Bilibili web player auto-started muted ("× 已静音开播 点击恢复音量"),
-        # tap the unmute CTA so WebKit.GPU transitions Ambient -> Playback and triggers StartIO.
-        safari_unmute_info: dict[str, Any] = {"detected": False, "tapped": False}
-        for pf in reversed(saf_frames):
-            mt = detect_safari_muted_toast(pf)
-            if mt.get("detected"):
-                safari_unmute_info = {**mt, "tapped": True, "source_frame": pf.name}
-                _tap_scale2(host, mt["tap_xy"] or SAFARI_UNMUTE_TOAST_TAP)
-                time.sleep(4.0)
-                _shot(host, "02-safari-08-unmuted.png")
-                break
+            saf_all_frames.extend(saf_retry_frames)
+        # Phase 89/96 C2: Unmute Bilibili web player if muted-autoplay toast OR bottom-right 🔇 icon
+        # is visible (or if the control bar auto-hid while WebKit.GPU remained in Ambient), so
+        # WebKit.GPU transitions Ambient -> Playback without ever tapping Play/Pause or muting 🔊.
+        def _safari_klog_now() -> str:
+            klog_collector.pull()
+            return klog_collector.slice_text(safari_klog_start)
+
+        safari_unmute_info = ensure_safari_unmuted(
+            recent_frames=saf_frames,
+            all_frames=saf_all_frames,
+            klog_slice_fn=_safari_klog_now,
+            capture_fn=lambda nm: _shot(host, nm),
+            tap_fn=lambda xy: _tap_scale2(host, xy),
+            sleep_fn=time.sleep,
+        )
         # Return Home so WebKit/mediaplaybackd flushes StopIO PCM summary into Safari's klog slice
         _zctl(host, "key", "home", timeout=15.0)
         _wait_stage_audio_pass(safari_klog_start, min_wait_s=3.5, max_wait_s=10.0)

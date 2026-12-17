@@ -8,7 +8,8 @@
 //  - StartIO waits for OutputRunning (graph started, anchor published), not for Ready;
 //  - DoIOOperation publishes the producer watermark out_written after the samples are in the ring,
 //    so the kernel never sends a period the HAL has not written.
-// Objects: the plug-in (1), the device (2), the output stream (3), the input stream (4), the volume (5).
+// Objects: the plug-in (1), the device (2), the output stream (3), the input stream (4), the volume (5),
+// plus builtin Codec controls (6..10) when zizhan_audio_legacy_thun=1 is not set.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
@@ -19,16 +20,35 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <syslog.h>
 #include "ZizhanAudioServiceGate.h"
 #include "ZizhanAudioCapture.h"
 #include "ZizhanAudioWakeSync.h"
 
-enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5};
+enum {
+    kPlugIn = kAudioObjectPlugInObject,
+    kDevice = 2,
+    kOutStream = 3,
+    kInStream = 4,
+    kVolume = 5,
+    kSpeakerVolume = 6,
+    kSpeakerMute = 7,
+    kInMute = 8,
+    kInDataSource = 9,
+    kOutDataSource = 10,
+    kMaxObject = kOutDataSource
+};
 #define kPlugInBundleID "org.unixnu.zizhan.audio"
-#define kDeviceUID "ZizhanAudioDevice"
+#define kBuiltinDeviceUID "Codec"
+#define kLegacyDeviceUID "ZizhanAudioDevice"
 #define kModelUID "ZizhanAudioModel"
+enum {
+    kCodecSpeakerElement = 4,
+    kDataSourceInternalMic = 'imic',
+    kDataSourceInternalSpeaker = 'ispk'
+};
 static const Float64 kRate = ZIZHAN_AUDIO_RATE;
 
 static AudioServerPlugInHostRef gHost;
@@ -42,6 +62,8 @@ static int16_t *gIn;
 static atomic_uint gIoUsers;
 static atomic_uint gOutActive = 1;
 static atomic_uint gInActive = 1;
+static atomic_uint gOutMuted = 0;
+static atomic_uint gInMuted = 0;
 static atomic_uint gWriteMixCalls;
 static atomic_uint gReadInCalls;
 static _Atomic(Float32) gVolume = 0.55f;
@@ -49,7 +71,43 @@ static Float64 gHostTicksPerFrame;
 static ZizhanAudioHalSyncState gHalSync;
 static uint64_t gInReadPos;
 static uint32_t gInAnchored;
+static int gLegacyThunMode;
+static pthread_once_t gBootArgsOnce = PTHREAD_ONCE_INIT;
 static void setHostClock(void);
+
+static void initBootArgsMode(void) {
+    char buf[2048] = {0};
+    size_t size = sizeof(buf) - 1;
+    if (sysctlbyname("kern.zizhan_bootargs", buf, &size, NULL, 0) != 0) {
+        size = sizeof(buf) - 1;
+        if (sysctlbyname("kern.bootargs", buf, &size, NULL, 0) != 0) {
+            buf[0] = '\0';
+            size = 0;
+        }
+    }
+    buf[size < sizeof(buf) ? size : sizeof(buf) - 1] = '\0';
+    const char *key = "zizhan_audio_legacy_thun=1";
+    const size_t len = strlen(key);
+    for (const char *p = buf; (p = strstr(p, key)) != NULL; p += len) {
+        if ((p == buf || p[-1] == ' ' || p[-1] == '\t') &&
+            (p[len] == '\0' || p[len] == ' ' || p[len] == '\t')) {
+            gLegacyThunMode = 1;
+            break;
+        }
+    }
+    syslog(LOG_NOTICE, "ZizhanAudio HAL: routing mode=%s",
+           gLegacyThunMode ? "legacy-thun" : "builtin-codec");
+}
+static int legacyThun(void) {
+    pthread_once(&gBootArgsOnce, initBootArgsMode);
+    return gLegacyThunMode;
+}
+static CFStringRef activeDeviceUID(void) {
+    return legacyThun() ? CFSTR(kLegacyDeviceUID) : CFSTR(kBuiltinDeviceUID);
+}
+static int isStreamObject(AudioObjectID o) {
+    return o == kOutStream || o == kInStream;
+}
 
 // ---- Kernel service ------------------------------------------------------------------------------------------------------------
 static mach_vm_address_t gMapped[3];
@@ -174,6 +232,7 @@ static ULONG Release(void *self) {
 static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRef host) {
     (void)d;
     gHost = host;
+    (void)legacyThun();
     pthread_mutex_lock(&gLock);int connected=connectService()==0;pthread_mutex_unlock(&gLock);
     syslog(LOG_NOTICE,"ZizhanAudio HAL: AudioServerPlugIn initialized connected=%d",connected);
     if(!connected) {
@@ -228,7 +287,13 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
 
 static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, Boolean *out) {
     (void)d; (void)pid;
-    *out = (o == kVolume && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
+    const int builtin = !legacyThun();
+    *out = ((o == kVolume || (builtin && o == kSpeakerVolume)) &&
+            (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
+           (builtin && (o == kSpeakerMute || (o == kInMute && captureReady())) &&
+            a->mSelector == kAudioBooleanControlPropertyValue) ||
+           (builtin && (o == kOutDataSource || (o == kInDataSource && captureReady())) &&
+            a->mSelector == kAudioSelectorControlPropertyCurrentItem) ||
            ((o == kOutStream || (o == kInStream && captureReady())) &&
             (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat || a->mSelector == kAudioStreamPropertyIsActive)) ||
            (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate);
@@ -252,22 +317,70 @@ static Float32 fromDb(Float32 db) {
 
 static OSStatus setPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
                                 const void *q, UInt32 size, const void *data) {
-    (void)d; (void)pid; (void)qs; (void)q;
+    (void)d; (void)qs; (void)q;
     if (!data) {
         return kAudioHardwareIllegalOperationError;
     }
-    if (o == kVolume && size >= sizeof(Float32)) {
+    if (legacyThun() && o >= kSpeakerVolume) {
+        return kAudioHardwareBadObjectError;
+    }
+    if (!captureReady() && (o == kInStream || o == kInMute || o == kInDataSource)) {
+        return kAudioHardwareBadObjectError;
+    }
+    if ((o == kVolume || (!legacyThun() && o == kSpeakerVolume)) && size >= sizeof(Float32)) {
         Float32 v = *(const Float32 *)data;
-        if(!isfinite(v))return kAudioHardwareIllegalOperationError;
-        if (a->mSelector == kAudioLevelControlPropertyDecibelValue) v = fromDb(v);
-        else if (a->mSelector != kAudioLevelControlPropertyScalarValue) return kAudioHardwareUnknownPropertyError;
+        if (!isfinite(v)) {
+            return kAudioHardwareIllegalOperationError;
+        }
+        if (a->mSelector == kAudioLevelControlPropertyDecibelValue) {
+            v = fromDb(v);
+        } else if (a->mSelector != kAudioLevelControlPropertyScalarValue) {
+            return kAudioHardwareUnknownPropertyError;
+        }
         Float32 clamped = v < 0 ? 0 : v > 1 ? 1 : v;
         Float32 prev = atomic_exchange(&gVolume, clamped);
         if (fabsf(clamped - prev) >= 1e-5f) {
             syslog(LOG_NOTICE, "ZizhanAudio HAL: volume set scalar=%.4f db=%.2f", (double)clamped, (double)toDb(clamped));
             AudioObjectPropertyAddress changed[2] = {{kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                                                      {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
-            if (gHost) gHost->PropertiesChanged(gHost, kVolume, 2, changed);
+            if (gHost) {
+                gHost->PropertiesChanged(gHost, kVolume, 2, changed);
+                if (!legacyThun()) {
+                    gHost->PropertiesChanged(gHost, kSpeakerVolume, 2, changed);
+                }
+            }
+        }
+        return 0;
+    }
+    if (!legacyThun() && (o == kSpeakerMute || (o == kInMute && captureReady())) &&
+        a->mSelector == kAudioBooleanControlPropertyValue) {
+        if (size < sizeof(UInt32)) {
+            return kAudioHardwareBadPropertySizeError;
+        }
+        const UInt32 muted = (*(const UInt32 *)data) ? 1u : 0u;
+        atomic_uint *slot = (o == kSpeakerMute) ? &gOutMuted : &gInMuted;
+        if (atomic_exchange(slot, muted) != muted) {
+            syslog(LOG_NOTICE, "ZizhanAudio HAL: mute set object=%u muted=%u pid=%d",
+                   (unsigned)o, (unsigned)muted, (int)pid);
+            AudioObjectPropertyAddress changed = {
+                kAudioBooleanControlPropertyValue,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            if (gHost) {
+                gHost->PropertiesChanged(gHost, o, 1, &changed);
+            }
+        }
+        return 0;
+    }
+    if (!legacyThun() && (o == kOutDataSource || (o == kInDataSource && captureReady())) &&
+        a->mSelector == kAudioSelectorControlPropertyCurrentItem) {
+        if (size < sizeof(UInt32)) {
+            return kAudioHardwareBadPropertySizeError;
+        }
+        const UInt32 expected = (o == kInDataSource) ? (UInt32)kDataSourceInternalMic : (UInt32)kDataSourceInternalSpeaker;
+        if (*(const UInt32 *)data != expected) {
+            return kAudioHardwareIllegalOperationError;
         }
         return 0;
     }
@@ -358,11 +471,26 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID 
 
 static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObjectID *list) {
     UInt32 n = 0;
-    if (o == kPlugIn && ready()) list[n++] = kDevice;
-    else if (o == kDevice) {
-        if (scope != kAudioObjectPropertyScopeInput) list[n++] = kOutStream;
-        if (captureReady() && scope != kAudioObjectPropertyScopeOutput) list[n++] = kInStream;
-        if (scope != kAudioObjectPropertyScopeInput) list[n++] = kVolume;
+    if (o == kPlugIn && ready()) {
+        list[n++] = kDevice;
+    } else if (o == kDevice) {
+        const int builtin = !legacyThun();
+        if (scope != kAudioObjectPropertyScopeInput) {
+            list[n++] = kOutStream;
+            list[n++] = kVolume;
+            if (builtin) {
+                list[n++] = kSpeakerVolume;
+                list[n++] = kSpeakerMute;
+                list[n++] = kOutDataSource;
+            }
+        }
+        if (captureReady() && scope != kAudioObjectPropertyScopeOutput) {
+            list[n++] = kInStream;
+            if (builtin) {
+                list[n++] = kInMute;
+                list[n++] = kInDataSource;
+            }
+        }
     }
     return n;
 }
@@ -370,15 +498,21 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
 static OSStatus propertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
                              const void *q, UInt32 inDataSize, UInt32 *outDataSize, void *outData) {
     (void)d; (void)pid;
-    if(o==kInStream && !captureReady())return kAudioHardwareBadObjectError;
+    if (legacyThun() && o >= kSpeakerVolume) {
+        return kAudioHardwareBadObjectError;
+    }
+    if (!captureReady() && (o == kInStream || o == kInMute || o == kInDataSource)) {
+        return kAudioHardwareBadObjectError;
+    }
     const AudioObjectPropertySelector s = a->mSelector;
     // iOS18 enumerates these lists before accepting a newly discovered
     // device. An empty supported list differs from an unknown property.
-    if(o>=kPlugIn && o<=kVolume &&
-       (s==kAudioObjectPropertyCustomPropertyInfoList ||
-        (o==kPlugIn && (s==kAudioPlugInPropertyBoxList || s==kAudioPlugInPropertyClockDeviceList)) ||
-        ((o==kOutStream || o==kInStream) && s=='taps'))) {
-        *outDataSize=0;return 0;
+    if (o >= kPlugIn && o <= kMaxObject &&
+        (s == kAudioObjectPropertyCustomPropertyInfoList ||
+         (o == kPlugIn && (s == kAudioPlugInPropertyBoxList || s == kAudioPlugInPropertyClockDeviceList)) ||
+         ((o == kOutStream || o == kInStream) && s == 'taps'))) {
+        *outDataSize = 0;
+        return 0;
     }
     switch (o) {
     case kPlugIn:
@@ -394,7 +528,7 @@ static OSStatus propertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_
         }
         case kAudioPlugInPropertyTranslateUIDToDevice: {
             CFStringRef uid = q && qs >= sizeof(CFStringRef) ? *(const CFStringRef *)q : NULL;
-            REPLY(AudioObjectID, ready() && uid && CFStringCompare(uid, CFSTR(kDeviceUID), 0) == kCFCompareEqualTo ? kDevice : kAudioObjectUnknown);
+            REPLY(AudioObjectID, ready() && uid && CFStringCompare(uid, activeDeviceUID(), 0) == kCFCompareEqualTo ? kDevice : kAudioObjectUnknown);
         }
         case kAudioPlugInPropertyResourceBundle: REPLY_STR("");
         default: return kAudioHardwareUnknownPropertyError;
@@ -406,7 +540,7 @@ static OSStatus propertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kPlugIn);
         case kAudioObjectPropertyName: REPLY_STR("Speaker");
         case kAudioObjectPropertyManufacturer: REPLY_STR("UniXNU");
-        case kAudioDevicePropertyDeviceUID: REPLY_STR(kDeviceUID);
+        case kAudioDevicePropertyDeviceUID: REPLY(CFStringRef, activeDeviceUID());
         case kAudioDevicePropertyModelUID: REPLY_STR(kModelUID);
         case kAudioObjectPropertyModelName: REPLY_STR("Zizhan Stereo Speaker");
         case kAudioObjectPropertySerialNumber: REPLY_STR("Zizhan-SM8475");
@@ -416,9 +550,11 @@ static OSStatus propertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_
         case kAudioDevicePropertyConfigurationApplication: REPLY_STR("com.apple.Preferences");
         case 'accs': REPLY(UInt32, 0);
         case 'auto': REPLY(UInt32, 0);
-        // Use upstream's driver-device routing class. BuiltIn requires
-        // Apple port descriptions that this ASPL bridge does not provide.
-        case kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeThunderbolt);
+        // BuiltIn Codec contract (iPad7,12 Device_Codec_Aspen): exposes 'pspk'/'pmbi' so
+        // VirtualAudioDevice_Default ('vdef') never unpicks a wired 'ptbo' port onto NullIOProc.
+        // Runtime rollback: zizhan_audio_legacy_thun=1 restores legacy UID + Thunderbolt transport.
+        case kAudioDevicePropertyTransportType:
+            REPLY(UInt32, legacyThun() ? kAudioDeviceTransportTypeThunderbolt : kAudioDeviceTransportTypeBuiltIn);
         case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, kDevice);
         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
         case kAudioDevicePropertyDeviceIsAlive: REPLY(UInt32, ready());
@@ -464,15 +600,22 @@ static OSStatus propertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_
         case kAudioObjectPropertyOwnedObjects:
         case kAudioDevicePropertyStreams:
         case kAudioObjectPropertyControlList: {
-            AudioObjectID list[3];
+            AudioObjectID list[10];
             UInt32 n = objects(kDevice, a->mScope, list), out = 0;
             for (UInt32 i = 0; i < n; ++i) {
-                if (s == kAudioDevicePropertyStreams && list[i] == kVolume) continue;
-                if (s == kAudioObjectPropertyControlList && list[i] != kVolume) continue;
-                if ((out + 1) * sizeof(AudioObjectID) > inDataSize) break;
+                if (s == kAudioDevicePropertyStreams && !isStreamObject(list[i])) {
+                    continue;
+                }
+                if (s == kAudioObjectPropertyControlList && isStreamObject(list[i])) {
+                    continue;
+                }
+                if ((out + 1) * sizeof(AudioObjectID) > inDataSize) {
+                    break;
+                }
                 ((AudioObjectID *)outData)[out++] = list[i];
             }
-            *outDataSize = out * (UInt32)sizeof(AudioObjectID); return 0;
+            *outDataSize = out * (UInt32)sizeof(AudioObjectID);
+            return 0;
         }
         default: return kAudioHardwareUnknownPropertyError;
         }
@@ -501,13 +644,16 @@ static OSStatus propertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_
         }
     }
     case kVolume:
+    case kSpeakerVolume:
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioLevelControlClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioVolumeControlClassID);
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioControlPropertyScope: REPLY(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
-        case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
+        case kAudioControlPropertyElement:
+            REPLY(AudioObjectPropertyElement,
+                  (o == kSpeakerVolume) ? (AudioObjectPropertyElement)kCodecSpeakerElement : kAudioObjectPropertyElementMain);
         case kAudioLevelControlPropertyScalarValue: REPLY(Float32, gVolume);
         case kAudioLevelControlPropertyDecibelValue: REPLY(Float32, toDb(gVolume));
         case kAudioLevelControlPropertyDecibelRange: REPLY(AudioValueRange, ((AudioValueRange){kMinVolumeDb, 0.0}));
@@ -519,6 +665,51 @@ static OSStatus propertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_
             *(Float32 *)outData = fromDb(*(Float32 *)outData); *outDataSize = sizeof(Float32); return 0;
         default: return kAudioHardwareUnknownPropertyError;
         }
+    case kSpeakerMute:
+    case kInMute:
+        switch (s) {
+        case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioBooleanControlClassID);
+        case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioMuteControlClassID);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
+        case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
+        case kAudioControlPropertyScope:
+            REPLY(AudioObjectPropertyScope,
+                  (o == kSpeakerMute) ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput);
+        case kAudioControlPropertyElement:
+            REPLY(AudioObjectPropertyElement,
+                  (o == kSpeakerMute) ? (AudioObjectPropertyElement)kCodecSpeakerElement : kAudioObjectPropertyElementMain);
+        case kAudioBooleanControlPropertyValue:
+            REPLY(UInt32, atomic_load(o == kSpeakerMute ? &gOutMuted : &gInMuted) ? 1u : 0u);
+        default: return kAudioHardwareUnknownPropertyError;
+        }
+    case kInDataSource:
+    case kOutDataSource: {
+        const UInt32 item = (o == kInDataSource) ? (UInt32)kDataSourceInternalMic : (UInt32)kDataSourceInternalSpeaker;
+        switch (s) {
+        case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioSelectorControlClassID);
+        case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioDataSourceControlClassID);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
+        case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
+        case kAudioControlPropertyScope:
+            REPLY(AudioObjectPropertyScope,
+                  (o == kInDataSource) ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
+        case kAudioControlPropertyElement:
+            REPLY(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
+        case kAudioSelectorControlPropertyCurrentItem:
+        case kAudioSelectorControlPropertyAvailableItems:
+            REPLY(UInt32, item);
+        case kAudioSelectorControlPropertyItemName: {
+            if (q != NULL) {
+                if (qs < sizeof(UInt32) || *(const UInt32 *)q != item) {
+                    return kAudioHardwareIllegalOperationError;
+                }
+            }
+            CFStringRef name = (o == kInDataSource) ? CFSTR("Built-In Microphone") : CFSTR("Built-In Speaker");
+            REPLY(CFStringRef, name);
+        }
+        default: return kAudioHardwareUnknownPropertyError;
+        }
+    }
     default:
         return kAudioHardwareBadObjectError;
     }
@@ -664,7 +855,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             gControl, &gHalSync, req_sample_time, frames,
             mach_absolute_time(), gHostTicksPerFrame);
         const Float32 gain = gVolume;
-        const Boolean active = atomic_load(&gOutActive);
+        const Boolean active = atomic_load(&gOutActive) && (legacyThun() || !atomic_load(&gOutMuted));
         for (UInt32 i = 0; i < frames; ++i, ++t) {
             int16_t *dst = gOut + 2 * (t % ZIZHAN_AUDIO_RING_FRAMES);
             dst[0] = active ? toS16(src[2 * i] * gain) : 0;
@@ -675,7 +866,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         if (zizhan_audio_written_stable(gControl, &written) && t > written) zizhan_audio_publish_written(gControl, t);
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream && captureReady()) {
         atomic_fetch_add(&gReadInCalls, 1u);
-        const int active_in = atomic_load(&gInActive) ? 1 : 0;
+        const int active_in = (atomic_load(&gInActive) && (legacyThun() || !atomic_load(&gInMuted))) ? 1 : 0;
         if (!active_in) {
             memset(main, 0, (size_t)frames * sizeof(float));
         } else {

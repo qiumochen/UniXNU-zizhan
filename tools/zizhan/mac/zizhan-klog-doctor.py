@@ -950,6 +950,13 @@ def _extract_redlines(
             ),
         ),
         ("wifi_dhcp_stall", DHCP_LINK_STALL_RE),
+        (
+            "audio_hal_bindfs_failed",
+            re.compile(
+                r"Pong init:\s+Darwin24 board HAL view\s+"
+                r"(?:result=(?:-[1-9]\d*|[1-9]\d*)\b|result=0\s+errno=[1-9]\d*\b)"
+            ),
+        ),
     )
 
     categories: dict[str, Any] = {}
@@ -1390,11 +1397,60 @@ def _extract_outer_native(console_text: str) -> dict[str, Any]:
     }
 
 
+def _extract_audio_hal(console_text: str, ring_wrapped: bool) -> dict[str, Any]:
+    """Phase 93: Audit Darwin24 board HAL bindfs mount and ZizhanAudio AudioServerPlugIn load."""
+    bindfs_re = re.compile(
+        r"Pong init:\s+Darwin24 board HAL view\s+result=(-?\d+)\s+errno=(\d+)"
+    )
+    bindfs_hits = list(bindfs_re.finditer(console_text))
+    bindfs_observed = len(bindfs_hits) > 0
+    bindfs_result = int(bindfs_hits[-1].group(1)) if bindfs_hits else None
+    bindfs_errno = int(bindfs_hits[-1].group(2)) if bindfs_hits else None
+    bindfs_failed = any(
+        int(m.group(1)) != 0 or int(m.group(2)) != 0 for m in bindfs_hits
+    )
+    factory_count = len(
+        re.findall(r"ZizhanAudio HAL:\s+AudioServerPlugIn factory accepted\b", console_text)
+    )
+    factory_accepted = factory_count > 0
+    audiomxd_observed = bool(re.search(r"\baudiomxd\[|com\.apple\.audiomxd\b", console_text))
+    has_early_boot = bool((not ring_wrapped) or bindfs_observed)
+    audio_hal_not_loaded = bool(
+        has_early_boot
+        and (not bindfs_failed)
+        and (not factory_accepted)
+        and (bindfs_observed or audiomxd_observed)
+    )
+    if bindfs_failed:
+        status = "BINDFS_FAILED"
+    elif factory_accepted:
+        status = "OK"
+    elif audio_hal_not_loaded:
+        status = "NOT_LOADED"
+    elif ring_wrapped:
+        status = "UNKNOWN_RING_WRAPPED"
+    else:
+        status = "ABSENT"
+    return {
+        "status": status,
+        "bindfs_observed": bindfs_observed,
+        "bindfs_result": bindfs_result,
+        "bindfs_errno": bindfs_errno,
+        "bindfs_failed": bindfs_failed,
+        "factory_accepted_count": factory_count,
+        "factory_accepted": factory_accepted,
+        "has_early_boot": has_early_boot,
+        "audiomxd_observed": audiomxd_observed,
+        "audio_hal_not_loaded": audio_hal_not_loaded,
+    }
+
+
 def analyze_klog(
     raw_bytes: bytes,
     label: str = "klog",
     allow_jetsam_proc: str | None = None,
     allow_daemon_crash: str | None = None,
+    require_audio_hal: bool = False,
 ) -> dict[str, Any]:
     """Parse one `klog` byte buffer into the canonical 8-dimension doctor report."""
     digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -1536,7 +1592,38 @@ def analyze_klog(
                 f"throttle={tb_throttles}，如 analyticsd；已单独记录，不计入主链路阻断红线）"
             )
 
-    if sleep["cpu_off_fail"] > 0 and redlines["verdict"] == "PASS":
+    audio_hal = _extract_audio_hal(cur_console, ring_wrapped)
+    if audio_hal["bindfs_failed"]:
+        warnings.append(
+            f"audio_hal_bindfs_failed: Pong init Darwin24 board HAL view 挂载失败"
+            f"（result={audio_hal['bindfs_result']}, errno={audio_hal['bindfs_errno']}）；"
+            "请核查 /pong/init 是否缺失 com.apple.private.bindfs-allow 权限，切勿将无声误归因为 C2"
+        )
+    elif audio_hal["audio_hal_not_loaded"] or (
+        require_audio_hal and audio_hal["has_early_boot"] and not audio_hal["factory_accepted"]
+    ):
+        warnings.append(
+            "audio_hal_not_loaded: 无环绕/含早启日志中未命中 `ZizhanAudio HAL: AudioServerPlugIn factory accepted`，"
+            "ZizhanAudio.driver 未加载；请先核查 /pong/init 权限与 /pong/audio-hal18"
+        )
+
+    audio_hal_gate_failed = False
+    if require_audio_hal:
+        if audio_hal["bindfs_failed"]:
+            audio_hal_gate_failed = True
+            audio_hal["gate_failed"] = True
+            audio_hal["gate_reason"] = "audio_hal_bindfs_failed"
+        elif audio_hal["has_early_boot"] and not audio_hal["factory_accepted"]:
+            audio_hal_gate_failed = True
+            audio_hal["audio_hal_not_loaded"] = True
+            audio_hal["status"] = "NOT_LOADED"
+            audio_hal["gate_failed"] = True
+            audio_hal["gate_reason"] = "audio_hal_not_loaded"
+        else:
+            audio_hal["gate_failed"] = False
+            audio_hal["gate_reason"] = None
+
+    if (sleep["cpu_off_fail"] > 0 or audio_hal_gate_failed) and redlines["verdict"] == "PASS":
         overall = "FAIL"
     else:
         overall = "PASS" if redlines["verdict"] == "PASS" else "FAIL"
@@ -1553,6 +1640,7 @@ def analyze_klog(
         "overall_verdict": overall,
         "warnings": warnings,
         "boot_milestones": boot,
+        "audio_hal": audio_hal,
         "gpu_fence": gpu_fence,
         "gpu_bo_pool": _extract_gpu_bo_pool(combined_for_gpu),
         "dcvs": dcvs,
@@ -1892,6 +1980,11 @@ def render_single_markdown(doc: dict[str, Any]) -> str:
             f"`auto_offs`=`{vp['auto_offs']}`, `quarantine`=`{vp['quarantine_max']}` |"
         ),
     ]
+    ah = doc.get("audio_hal") or {}
+    lines.append(
+        f"| **音频 HAL 挂载** | 状态=`{ah.get('status')}`, bindfs `result={ah.get('bindfs_result')}` "
+        f"`errno={ah.get('bindfs_errno')}`, `factory_accepted`=`{ah.get('factory_accepted_count')}` |"
+    )
     if doc.get("warnings"):
         lines.extend(["", "> [!WARNING]"])
         for w in doc["warnings"]:
@@ -1974,6 +2067,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", dest="json_out", help="Write structured JSON report to path")
     p.add_argument("--md", dest="md_out", help="Write Markdown summary report to path")
     p.add_argument("--strict", action="store_true", help="Exit 1 on metric regressions in A/B mode as well as redlines")
+    p.add_argument(
+        "--require-audio-hal",
+        action="store_true",
+        help="Fail when un-wrapped/early-boot klog lacks `ZizhanAudio HAL: AudioServerPlugIn factory accepted`",
+    )
     p.add_argument("--quiet", action="store_true", help="Suppress Markdown stdout printing")
     return p
 
@@ -2003,12 +2101,14 @@ def main(argv: list[str] | None = None) -> int:
             label=pa.stem,
             allow_jetsam_proc=args.allow_jetsam_proc,
             allow_daemon_crash=args.allow_daemon_crash,
+            require_audio_hal=args.require_audio_hal,
         )
         doc_b = analyze_klog(
             pb.read_bytes(),
             label=pb.stem,
             allow_jetsam_proc=args.allow_jetsam_proc,
             allow_daemon_crash=args.allow_daemon_crash,
+            require_audio_hal=args.require_audio_hal,
         )
         payload = compare_klogs(doc_a, doc_b)
         md_text = render_ab_markdown(payload)
@@ -2026,6 +2126,7 @@ def main(argv: list[str] | None = None) -> int:
             label=args.label or pk.stem,
             allow_jetsam_proc=args.allow_jetsam_proc,
             allow_daemon_crash=args.allow_daemon_crash,
+            require_audio_hal=args.require_audio_hal,
         )
         payload = doc
         md_text = render_single_markdown(doc)

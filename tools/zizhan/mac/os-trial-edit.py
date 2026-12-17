@@ -126,12 +126,45 @@ LC_LAZY_LOAD_DYLIB = 0x20
 LC_CODE_SIGNATURE = 0x1D
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xFADE7171
+CSMAGIC_EMBEDDED_DER_ENTITLEMENTS = 0xFADE7172
 CSSLOT_CODEDIRECTORY = 0
+CSSLOT_ENTITLEMENTS = 5
+CSSLOT_DER_ENTITLEMENTS = 7
 ALLOWED_SYSTEM_DEP_PREFIXES = ("/System/Library/", "/usr/lib/")
+INIT_REQUIRED_ENTITLEMENTS = {
+    "com.apple.private.bindfs-allow": True,
+}
+
+
+def _parse_der_entitlement_booleans(der_bytes):
+    """Best-effort pure-Python ASN.1 DER scan for UTF8String key -> BOOLEAN pairs."""
+    out = {}
+    if not der_bytes:
+        return out
+    i = 0
+    n = len(der_bytes)
+    while i + 2 < n:
+        if der_bytes[i] == 0x0C:
+            klen = der_bytes[i + 1]
+            if klen < 0x80 and i + 2 + klen + 3 <= n:
+                key_raw = der_bytes[i + 2 : i + 2 + klen]
+                val_off = i + 2 + klen
+                if der_bytes[val_off] == 0x01 and der_bytes[val_off + 1] == 0x01:
+                    try:
+                        key = key_raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        key = ""
+                    if key:
+                        out[key] = der_bytes[val_off + 2] != 0x00
+                        i = val_off + 3
+                        continue
+        i += 1
+    return out
 
 
 def inspect_macho64_metadata(path):
-    """Pure-Python inspection of arm64 Mach-O filetype, install_name, dylib deps, and 4K CodeDirectory page size."""
+    """Pure-Python inspection of arm64 Mach-O filetype, install_name, dylib deps, 4K CodeDirectory, and embedded entitlements."""
     p = Path(path)
     data = p.read_bytes()
     if len(data) < 32:
@@ -171,20 +204,46 @@ def inspect_macho64_metadata(path):
 
     page_size = None
     cd_flags = None
+    has_entitlements_blob = False
+    has_der_entitlements_blob = False
+    entitlements = {}
+    entitlements_parse_error = None
     if cs_off is not None and cs_size is not None and cs_off + 12 <= len(data):
         sb_magic, _sb_len, sb_count = struct.unpack_from(">III", data, cs_off)
         if sb_magic == CSMAGIC_EMBEDDED_SIGNATURE and cs_off + 12 + sb_count * 8 <= len(data):
+            der_entitlements = {}
             for i in range(sb_count):
                 slot_type, blob_off = struct.unpack_from(">II", data, cs_off + 12 + i * 8)
-                if slot_type == CSSLOT_CODEDIRECTORY:
-                    bo = cs_off + blob_off
+                bo = cs_off + blob_off
+                if slot_type == CSSLOT_CODEDIRECTORY and page_size is None:
                     if bo + 40 <= len(data):
                         cd_magic, _cd_len, _cd_ver, cd_flags, *_rest, page_log2 = struct.unpack_from(
                             ">IIIIIIIIIBBBB", data, bo
                         )
                         if cd_magic == CSMAGIC_CODEDIRECTORY:
                             page_size = 1 << page_log2
-                    break
+                elif slot_type == CSSLOT_ENTITLEMENTS:
+                    if bo + 8 <= len(data):
+                        ent_magic, ent_len = struct.unpack_from(">II", data, bo)
+                        if ent_magic == CSMAGIC_EMBEDDED_ENTITLEMENTS and ent_len >= 8 and bo + ent_len <= len(data):
+                            has_entitlements_blob = True
+                            raw_xml = data[bo + 8 : bo + ent_len]
+                            try:
+                                parsed = plistlib.loads(raw_xml)
+                                if isinstance(parsed, dict):
+                                    entitlements = parsed
+                                else:
+                                    entitlements_parse_error = "entitlements_plist_not_dict"
+                            except Exception as exc:
+                                entitlements_parse_error = f"entitlements_plist_invalid:{exc}"
+                elif slot_type == CSSLOT_DER_ENTITLEMENTS:
+                    if bo + 8 <= len(data):
+                        der_magic, der_len = struct.unpack_from(">II", data, bo)
+                        if der_magic == CSMAGIC_EMBEDDED_DER_ENTITLEMENTS and der_len >= 8 and bo + der_len <= len(data):
+                            has_der_entitlements_blob = True
+                            der_entitlements = _parse_der_entitlement_booleans(data[bo + 8 : bo + der_len])
+            if not has_entitlements_blob and der_entitlements:
+                entitlements = der_entitlements
 
     return {
         "cputype": cputype,
@@ -195,6 +254,10 @@ def inspect_macho64_metadata(path):
         "has_code_signature": cs_off is not None,
         "page_size": page_size,
         "cd_flags": cd_flags,
+        "has_entitlements_blob": has_entitlements_blob,
+        "has_der_entitlements_blob": has_der_entitlements_blob,
+        "entitlements": entitlements,
+        "entitlements_parse_error": entitlements_parse_error,
     }
 
 
@@ -297,6 +360,42 @@ def validate_bt_dylib(path):
     )
 
 
+def _read_codesign_entitlements(path):
+    """Query macOS `codesign -d --entitlements - --xml` (fallback `:-`) for embedded entitlements dict."""
+    if not shutil.which("codesign"):
+        return {"available": False, "ok": True, "entitlements": None, "error": None}
+    cs = subprocess.run(
+        ["codesign", "-d", "--entitlements", "-", "--xml", str(path)],
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    raw = cs.stdout or b""
+    if cs.returncode != 0 and b"unrecognized" in (cs.stderr or b"").lower():
+        cs = subprocess.run(
+            ["codesign", "-d", "--entitlements", ":-", str(path)],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        raw = cs.stdout or b""
+    if cs.returncode != 0:
+        err = (cs.stderr or b"").decode("utf-8", errors="replace").strip()[:120]
+        return {"available": True, "ok": False, "entitlements": None, "error": f"codesign_entitlements_failed:{err}"}
+    # Strip optional 8-byte embedded entitlement blob header (0xFADE7171 + len) if returned by legacy `:-`
+    if len(raw) >= 8 and struct.unpack_from(">I", raw, 0)[0] == CSMAGIC_EMBEDDED_ENTITLEMENTS:
+        raw = raw[8:]
+    if not raw.strip():
+        return {"available": True, "ok": True, "entitlements": {}, "error": None}
+    try:
+        parsed = plistlib.loads(raw)
+    except Exception as exc:
+        return {"available": True, "ok": False, "entitlements": None, "error": f"codesign_entitlements_parse_failed:{exc}"}
+    if not isinstance(parsed, dict):
+        return {"available": True, "ok": False, "entitlements": None, "error": "codesign_entitlements_not_dict"}
+    return {"available": True, "ok": True, "entitlements": parsed, "error": None}
+
+
 def validate_init_binary(path):
     info = _validate_macho_binary(
         path,
@@ -304,9 +403,44 @@ def validate_init_binary(path):
         expected_install_name=None,
         allow_static=True,
     )
-    if info["ok"] and info.get("deps"):
-        info["errors"].append("init_must_be_static_freestanding")
-        info["ok"] = False
+    errors = info["errors"]
+    if info.get("deps") or info.get("otool_deps"):
+        errors.append("init_must_be_static_freestanding")
+
+    # Phase 93 hard gate: `/pong/init` MUST carry `com.apple.private.bindfs-allow = true`
+    # (without it, `mount("bindfs", "/System/Library/Audio/Plug-Ins/HAL", ...)` fails with
+    # `result=-1 errno=1 (EPERM)` and `ZizhanAudio.driver` never loads).
+    if Path(path).is_file() and not any(e.startswith("invalid_macho:") for e in errors):
+        embedded_ent = info.get("entitlements") if isinstance(info.get("entitlements"), dict) else {}
+        if info.get("entitlements_parse_error"):
+            errors.append(str(info["entitlements_parse_error"]))
+        cs_ent = _read_codesign_entitlements(path)
+        info["codesign_entitlements_checked"] = cs_ent["available"]
+        if cs_ent["available"] and not cs_ent["ok"] and cs_ent["error"]:
+            errors.append(cs_ent["error"])
+        cs_dict = cs_ent["entitlements"] if isinstance(cs_ent["entitlements"], dict) else None
+        if cs_dict is not None:
+            info["codesign_entitlements"] = cs_dict
+
+        for key, want_val in INIT_REQUIRED_ENTITLEMENTS.items():
+            emb_val = embedded_ent.get(key)
+            emb_ok = emb_val is want_val
+            cs_ok = (cs_dict is None) or (cs_dict.get(key) is want_val)
+            if not emb_ok:
+                if key not in embedded_ent:
+                    errors.append(f"missing_required_entitlement:{key}")
+                else:
+                    errors.append(f"invalid_required_entitlement:{key}={emb_val!r}")
+            elif not cs_ok:
+                errors.append(f"codesign_missing_required_entitlement:{key}")
+        info["bindfs_allow"] = (
+            embedded_ent.get("com.apple.private.bindfs-allow") is True
+            and (cs_dict is None or cs_dict.get("com.apple.private.bindfs-allow") is True)
+        )
+    else:
+        info["bindfs_allow"] = False
+
+    info["ok"] = len(errors) == 0
     return info
 
 
@@ -442,13 +576,37 @@ def rewrite_init_compile_cmd(cmd, *, script_repo, dev, sdks, extra_procs, out):
     return fixed
 
 
+def _verify_init_entitlements_plist(ent_path):
+    """Verify userland/init-entitlements.plist exists and grants every INIT_REQUIRED_ENTITLEMENTS entry."""
+    p = Path(ent_path)
+    if not p.is_file():
+        raise ValueError(f"missing {p}")
+    try:
+        parsed = plistlib.loads(p.read_bytes())
+    except Exception as exc:
+        raise ValueError(f"invalid entitlements plist {p}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"entitlements plist {p} root must be a dict")
+    for key, want_val in INIT_REQUIRED_ENTITLEMENTS.items():
+        if parsed.get(key) is not want_val:
+            raise ValueError(f"entitlements plist {p} missing required {key}={want_val!r}")
+    return parsed
+
+
 def build_init(out):
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     cmd = json.loads((TRIALS / "prepared/compile-command.json").read_text())
     dev = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
     sdks = sorted(Path(dev, "Platforms/iPhoneOS.platform/Developer/SDKs").glob("iPhoneOS[0-9]*.sdk"))
     extra = re.search(r"-DPONG_UI_EXTRA_PROCESSES=\" ([^\"]*)\"", (SCRIPT_REPO / "userland/build-ipados18.py").read_text())
     if not extra:
         sys.exit("build-ipados18.py has no PONG_UI_EXTRA_PROCESSES")
+    ent = SCRIPT_REPO / "userland/init-entitlements.plist"
+    try:
+        _verify_init_entitlements_plist(ent)
+    except ValueError as exc:
+        sys.exit(str(exc))
     fixed = rewrite_init_compile_cmd(
         cmd,
         script_repo=SCRIPT_REPO,
@@ -458,13 +616,12 @@ def build_init(out):
         out=out,
     )
     run(fixed, env=dict(os.environ, DEVELOPER_DIR=dev))
-    ent = SCRIPT_REPO / "userland/init-entitlements.plist"
-    if not ent.is_file():
-        sys.exit(f"missing {ent}")
     run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--entitlements", str(ent), str(out)])
+    os.chmod(out, 0o755)
     chk = validate_init_binary(out)
     if not chk["ok"]:
         sys.exit(f"rebuilt init failed validation: {chk['errors']}")
+    return chk
 
 
 ACTIVE_DEVICE_WRITERS = (
@@ -558,6 +715,9 @@ def edit_image(image, snippet, ui=None, init=None, audio_hal=None, bt_dylib=None
             run(["sudo", "-n", "chown", "0:0", str(target)])
             run(["sudo", "-n", "chmod", "755", str(target)])
         if init:
+            chk_init = validate_init_binary(init)
+            if not chk_init["ok"]:
+                sys.exit(f"refusing to stage invalid init into OS image: {chk_init['errors']}")
             for rel in ("sbin/launchd", "pong/init"):
                 target = mount / rel
                 if not target.is_file():
@@ -877,7 +1037,16 @@ def main():
         if a.bt_dylib:
             injections.append({"component": "bt.dylib", "mode": "prebuilt", "src": str(a.bt_dylib), "dest": "/pong/bt.dylib"})
         if a.init:
-            injections.append({"component": "init", "mode": "rebuild", "dest": "/sbin/launchd,/pong/init"})
+            try:
+                _verify_init_entitlements_plist(SCRIPT_REPO / "userland/init-entitlements.plist")
+            except ValueError as exc:
+                errors.append(f"init_entitlements_plist_invalid:{exc}")
+            injections.append({
+                "component": "init",
+                "mode": "rebuild",
+                "entitlements": str(SCRIPT_REPO / "userland/init-entitlements.plist"),
+                "dest": "/sbin/launchd,/pong/init",
+            })
         elif a.init_prebuilt:
             injections.append({"component": "init", "mode": "prebuilt", "src": str(a.init_prebuilt), "dest": "/sbin/launchd,/pong/init"})
         if a.wifi_service:

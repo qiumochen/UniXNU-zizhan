@@ -631,6 +631,144 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertFalse(u_info["detected"], u_info)
             self.assertIsNone(u_info["tap_xy"])
 
+    def test_phase92_bili_tail_extension_pass_and_anti_fp_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            w, h = 108, 96
+            roi = self.mod.BILI_VIDEO_ROI_NORM
+
+            def _make_frame(name: str, color: tuple[int, int, int] | None, accent: tuple[int, int, int] | None = None) -> Path:
+                rgb = bytearray([0, 0, 0] * (w * h))
+                if color is not None:
+                    _fill_rect(rgb, w, 12, 6, 58, 38, color)
+                if accent is not None:
+                    _fill_rect(rgb, w, 20, 12, 48, 30, accent)
+                p = d / name
+                _write_rgb_png(p, w, h, rgb)
+                return p
+
+            p_black = _make_frame("black.png", None)
+            p_a = _make_frame("a.png", (60, 120, 60), (200, 80, 40))
+            p_b = _make_frame("b.png", (60, 120, 60), (40, 180, 220))
+            p_c = _make_frame("c.png", (60, 120, 60), (230, 210, 50))
+            p_overlay = _make_frame("overlay.png", (60, 120, 60), (140, 140, 140))
+
+            # 1) Static intro (t1==t2) followed by real playback (t2->t3->t4) -> extends +1 frame and PASS
+            seq1 = [p_a, p_a, p_b, p_c]
+            sleeps1: list[float] = []
+            frames1, m1 = self.mod.sample_motion_with_tail_extension(
+                capture_fn=lambda fi: seq1[fi - 1],
+                sleep_fn=lambda s: sleeps1.append(float(s)),
+                roi_norm=roi,
+                initial_frames=3,
+                max_extra_frames=1,
+                interval_s=2.5,
+                min_moving_pairs=2,
+                allow_leading_black=True,
+            )
+            self.assertTrue(m1["ok"], m1)
+            self.assertEqual(len(frames1), 4)
+            self.assertEqual(m1["extra_frames_captured"], 1)
+            self.assertEqual(m1["max_consecutive_moving_pairs"], 2)
+            self.assertEqual(sleeps1, [2.5, 2.5, 2.5])
+
+            # 2) Leading 00:00/00:00 black loading frame (t1=black, t2=a, t3=b, t4=c) -> extends +1 frame and PASS
+            seq2 = [p_black, p_a, p_b, p_c]
+            sleeps2: list[float] = []
+            frames2, m2 = self.mod.sample_motion_with_tail_extension(
+                capture_fn=lambda fi: seq2[fi - 1],
+                sleep_fn=lambda s: sleeps2.append(float(s)),
+                roi_norm=roi,
+                initial_frames=3,
+                max_extra_frames=1,
+                interval_s=2.5,
+                min_moving_pairs=2,
+                allow_leading_black=True,
+            )
+            self.assertTrue(m2["ok"], m2)
+            self.assertEqual(len(frames2), 4)
+            self.assertEqual(m2["leading_black_frames"], 1)
+            self.assertEqual(m2["extra_frames_captured"], 1)
+            self.assertEqual(m2["max_consecutive_moving_pairs"], 2)
+            self.assertEqual(sleeps2, [2.5, 2.5, 2.5])
+
+            # 3) Anti-FP: Loading black -> frozen frame 1 (t1=black, t2=a, t3=a) -> MUST FAIL without counting black->a
+            seq3 = [p_black, p_a, p_a, p_a]
+            frames3, m3 = self.mod.sample_motion_with_tail_extension(
+                capture_fn=lambda fi: seq3[fi - 1],
+                sleep_fn=lambda _s: None,
+                roi_norm=roi,
+                initial_frames=3,
+                max_extra_frames=1,
+                min_moving_pairs=2,
+                allow_leading_black=True,
+            )
+            self.assertFalse(m3["ok"], m3)
+            self.assertEqual(len(frames3), 3)
+            self.assertEqual(m3["moving_pairs"], 0)
+            self.assertEqual(m3["extra_frames_captured"], 0)
+
+            # 4) Anti-FP: Static intro + single transient move + frozen t4 ([F, T, F]) -> MUST FAIL
+            seq4 = [p_a, p_a, p_b, p_b]
+            frames4, m4 = self.mod.sample_motion_with_tail_extension(
+                capture_fn=lambda fi: seq4[fi - 1],
+                sleep_fn=lambda _s: None,
+                roi_norm=roi,
+                initial_frames=3,
+                max_extra_frames=1,
+                min_moving_pairs=2,
+                allow_leading_black=True,
+            )
+            self.assertFalse(m4["ok"], m4)
+            self.assertEqual(len(frames4), 4)
+            self.assertEqual(m4["extra_frames_captured"], 1)
+            self.assertEqual(m4["max_consecutive_moving_pairs"], 1)
+
+            # 5) Anti-FP: Control overlay fade-in (t1->t2) then frozen (t2->t3) -> MUST FAIL without extending
+            seq5 = [p_a, p_overlay, p_overlay, p_a]
+            frames5, m5 = self.mod.sample_motion_with_tail_extension(
+                capture_fn=lambda fi: seq5[fi - 1],
+                sleep_fn=lambda _s: None,
+                roi_norm=roi,
+                initial_frames=3,
+                max_extra_frames=1,
+                min_moving_pairs=2,
+                allow_leading_black=True,
+            )
+            self.assertFalse(m5["ok"], m5)
+            self.assertEqual(len(frames5), 3)
+            self.assertEqual(m5["extra_frames_captured"], 0)
+            self.assertEqual(m5["max_consecutive_moving_pairs"], 1)
+
+            # 6) Anti-FP: Non-consecutive overlay fade-in + static + fade-out ([T, F, T]) -> MUST FAIL
+            m6 = self.mod.evaluate_motion_sequence(
+                [p_a, p_overlay, p_overlay, p_a], roi_norm=roi, min_moving_pairs=2, allow_leading_black=True
+            )
+            self.assertFalse(m6["ok"], m6)
+            self.assertEqual(m6["moving_pairs"], 2)
+            self.assertEqual(m6["max_consecutive_moving_pairs"], 1)
+
+            # 7) Anti-FP: Mid-stream black drop ([a, black, b, c]) -> MUST FAIL even with allow_leading_black=True
+            m7 = self.mod.evaluate_motion_sequence(
+                [p_a, p_black, p_b, p_c], roi_norm=roi, min_moving_pairs=2, allow_leading_black=True
+            )
+            self.assertFalse(m7["ok"], m7)
+            self.assertEqual(m7["leading_black_frames"], 0)
+
+            # 8) Anti-FP: Permanently paused/static player ([a, a, a]) -> MUST FAIL without extending
+            frames8, m8 = self.mod.sample_motion_with_tail_extension(
+                capture_fn=lambda _fi: p_a,
+                sleep_fn=lambda _s: None,
+                roi_norm=roi,
+                initial_frames=3,
+                max_extra_frames=1,
+                min_moving_pairs=2,
+                allow_leading_black=True,
+            )
+            self.assertFalse(m8["ok"], m8)
+            self.assertEqual(len(frames8), 3)
+            self.assertEqual(m8["extra_frames_captured"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

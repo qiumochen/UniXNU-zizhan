@@ -5444,6 +5444,12 @@ static IMP gOrigAudioSetCategoryOptions;
 static IMP gOrigAudioSetActive;
 static IMP gOrigAudioSetActiveOptions;
 static _Atomic bool gAudioSessionVoiceHooks;
+/* Phase 89 C2: track app-process active AVAudioSession for clean background handoff. */
+static _Atomic bool gAudioAppProcess;
+static _Atomic bool gAudioSessionActive;
+static _Atomic bool gAudioBgObserverInstalled;
+static _Atomic unsigned gAudioActivateLogs;
+static id gAudioBgObserver;
 /* Whether every hook this process planned (zizhan_audio_hook_plan) is in place. */
 static _Atomic bool gAudioHooksComplete;
 /* AVFAudio's convenience setters forward to the full setter: only the outermost hooked call decides. */
@@ -6076,6 +6082,95 @@ static long zizhan_avas_err_code(id errObj) {
     return 0l;
 }
 
+static void zizhan_avas_on_did_enter_bg(id self, SEL _cmd, id note) {
+    (void)self;
+    (void)_cmd;
+    (void)note;
+    if (!zizhan_audio_should_deactivate_on_background(
+            atomic_load(&gAudioAppProcess),
+            atomic_load(&gAudioSessionActive),
+            boot_option("zizhan_audio_keep_bg=1"))) {
+        return;
+    }
+    Class avasCls = objc_lookUpClass("AVAudioSession");
+    IMP origOpts = __atomic_load_n(&gOrigAudioSetActiveOptions, __ATOMIC_ACQUIRE);
+    if (!avasCls || !origOpts) {
+        return;
+    }
+    id avas = ((id(*)(id, SEL))objc_msgSend)((id)avasCls, sel_registerName("sharedInstance"));
+    if (!avas) {
+        return;
+    }
+    id err = nil;
+    gAudioActivateDepth++;
+    BOOL ok = ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))origOpts)(
+        avas, sel_registerName("setActive:withOptions:error:"), NO,
+        ZIZHAN_AVAS_DEACTIVATE_NOTIFY_OTHERS, &err);
+    gAudioActivateDepth--;
+    if (ok) {
+        atomic_store(&gAudioSessionActive, false);
+    }
+    const long code = ok ? 0l : zizhan_avas_err_code(err);
+    fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s bg_deactivate ok=%d err=%ld\n",
+            getprogname(), ok ? 1 : 0, code);
+}
+
+static void zizhan_avas_install_bg_observer(void) {
+    if (atomic_exchange(&gAudioBgObserverInstalled, true)) {
+        return;
+    }
+    Class ncCls = objc_lookUpClass("NSNotificationCenter");
+    Class nsObjCls = objc_lookUpClass("NSObject");
+    if (!ncCls || !nsObjCls) {
+        atomic_store(&gAudioBgObserverInstalled, false);
+        return;
+    }
+    id nc = ((id(*)(id, SEL))objc_msgSend)((id)ncCls, sel_registerName("defaultCenter"));
+    if (!nc) {
+        atomic_store(&gAudioBgObserverInstalled, false);
+        return;
+    }
+    Class obsCls = objc_lookUpClass("ZizhanAudioBgObserver");
+    if (!obsCls) {
+        obsCls = objc_allocateClassPair(nsObjCls, "ZizhanAudioBgObserver", 0);
+        if (obsCls) {
+            (void)class_addMethod(obsCls, sel_registerName("zizhanOnDidEnterBackground:"),
+                                  (IMP)zizhan_avas_on_did_enter_bg, "v@:@");
+            objc_registerClassPair(obsCls);
+        }
+    }
+    if (!obsCls) {
+        atomic_store(&gAudioBgObserverInstalled, false);
+        return;
+    }
+    id obs = ((id(*)(id, SEL))objc_msgSend)((id)obsCls, sel_registerName("alloc"));
+    if (obs) {
+        obs = ((id(*)(id, SEL))objc_msgSend)(obs, sel_registerName("init"));
+    }
+    if (!obs) {
+        atomic_store(&gAudioBgObserverInstalled, false);
+        return;
+    }
+    gAudioBgObserver = obs;
+    id const *sym = (id const *)dlsym(RTLD_DEFAULT, "UIApplicationDidEnterBackgroundNotification");
+    id bgName = (sym && *sym) ? *sym : (id)CFSTR("UIApplicationDidEnterBackgroundNotification");
+    ((void(*)(id, SEL, id, SEL, id, id))objc_msgSend)(
+        nc, sel_registerName("addObserver:selector:name:object:"),
+        obs, sel_registerName("zizhanOnDidEnterBackground:"), bgName, nil);
+}
+
+static void zizhan_avas_note_active(bool active, bool ok) {
+    if (!ok) {
+        return;
+    }
+    atomic_store(&gAudioSessionActive, active);
+    if (active && atomic_load(&gAudioAppProcess) &&
+        !boot_option("zizhan_audio_keep_bg=1") &&
+        !atomic_load(&gAudioBgObserverInstalled)) {
+        zizhan_avas_install_bg_observer();
+    }
+}
+
 static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
     IMP orig = __atomic_load_n(&gOrigAudioSetActive, __ATOMIC_ACQUIRE);
     id localErr = nil;
@@ -6095,6 +6190,15 @@ static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
         const long code2 = ok ? 0l : zizhan_avas_err_code(*ep);
         fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s retry_activate2 err=%ld -> ok=%d err2=%ld\n",
                 getprogname(), code, ok ? 1 : 0, code2);
+        code = code2;
+    }
+    if (depth == 0u) {
+        zizhan_avas_note_active(active != NO, ok != NO);
+        const unsigned prev = atomic_fetch_add(&gAudioActivateLogs, 1u);
+        if (zizhan_audio_should_log_activate(depth, prev, 8u)) {
+            fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s setActive=%d ok=%d err=%ld\n",
+                    getprogname(), active ? 1 : 0, ok ? 1 : 0, code);
+        }
     }
     return ok;
 }
@@ -6124,10 +6228,13 @@ static BOOL zizhan_avas_set_active_options(id self, SEL _cmd, BOOL active, unsig
                 getprogname(), opts, code, ok ? 1 : 0, code2);
         code = code2;
     }
-    static atomic_uint actLogs = 0;
-    if (depth == 0u && atomic_fetch_add(&actLogs, 1u) < 8u) {
-        fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s setActive=%d opts=0x%lx ok=%d err=%ld\n",
-                getprogname(), active ? 1 : 0, opts, ok ? 1 : 0, code);
+    if (depth == 0u) {
+        zizhan_avas_note_active(active != NO, ok != NO);
+        const unsigned prev = atomic_fetch_add(&gAudioActivateLogs, 1u);
+        if (zizhan_audio_should_log_activate(depth, prev, 8u)) {
+            fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s setActive=%d opts=0x%lx ok=%d err=%ld\n",
+                    getprogname(), active ? 1 : 0, opts, ok ? 1 : 0, code);
+        }
     }
     return ok;
 }
@@ -6165,6 +6272,9 @@ static bool zizhan_avas_hook(Class cls, const char *selector, IMP replacement, I
 }
 
 static bool zizhan_audio_session_policy(bool app_process) {
+    if (app_process) {
+        atomic_store(&gAudioAppProcess, true);
+    }
     if (atomic_load(&gAudioHooksComplete)) {
         return true;
     }

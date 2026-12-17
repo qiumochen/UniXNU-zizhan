@@ -525,6 +525,112 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertEqual(int(tri_obj.get("blocking_crash_count") or 0), 0)
             self.assertTrue((out_dir / "crash-triage.json").is_file())
 
+    def test_c3_dark_splitview_contacts_pass_vs_wechat_black_reject_and_cold_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            w, h = 180, 160
+
+            # 1) Gate #3 Contacts.app dark split-view profile: empty black right 2/3 pane,
+            #    sparse dark-mode sidebar text in left 1/3 -> full mean_luma < 2.0, col0 >= 0.045/2.5 -> PASS
+            contacts_rgb = bytearray([0, 0, 0] * (w * h))
+            # Top status bar + bottom home indicator (1px proportional to 1080x958 chrome -> ~0.59 mean_luma)
+            _fill_rect(contacts_rgb, w, 4, 2, 20, 3, (210, 210, 210))
+            _fill_rect(contacts_rgb, w, 60, h - 3, 120, h - 2, (230, 230, 230))
+            # Left 1/3 sidebar UI rows (x in [6, 48], y in [20, 48]) giving ~6% non-black in col 0,
+            # while full-frame mean_luma stays < 2.0 (exact Gate #3 Contacts.app dark split-view profile).
+            _fill_rect(contacts_rgb, w, 6, 20, 48, 25, (48, 48, 54))
+            _fill_rect(contacts_rgb, w, 6, 32, 48, 36, (72, 72, 78))
+            _fill_rect(contacts_rgb, w, 6, 44, 48, 48, (48, 48, 54))
+            p_contacts = d / "contacts-dark-split.png"
+            _write_rgb_png(p_contacts, w, h, contacts_rgb)
+            c_info = self.mod.analyze_png(p_contacts)
+            self.assertTrue(c_info["valid_png"])
+            self.assertLess(c_info["mean_luma"], 2.0, c_info)
+            self.assertTrue(c_info["split_column_nonblack"], c_info)
+            self.assertTrue(c_info["ok"], c_info)
+
+            # 2) Gate #3 WeChat cold-launch black screen: pure black interior + ONLY status bar & home bar -> FAIL
+            wx_black_rgb = bytearray([0, 0, 0] * (w * h))
+            _fill_rect(wx_black_rgb, w, 4, 2, 24, 5, (210, 210, 210))
+            _fill_rect(wx_black_rgb, w, w - 24, 2, w - 4, 5, (210, 210, 210))
+            _fill_rect(wx_black_rgb, w, 60, h - 4, 120, h - 2, (230, 230, 230))
+            p_wx_black = d / "wechat-black.png"
+            _write_rgb_png(p_wx_black, w, h, wx_black_rgb)
+            wb_info = self.mod.analyze_png(p_wx_black)
+            self.assertTrue(wb_info["valid_png"])
+            self.assertFalse(wb_info["split_column_nonblack"], wb_info)
+            self.assertEqual(wb_info["max_col_nonblack_ratio"], 0.0, wb_info)
+            self.assertFalse(wb_info["ok"], wb_info)
+
+            # 3) Rendered WeChat screen after cold boot -> PASS
+            wx_ready_rgb = bytearray([242, 242, 246] * (w * h))
+            p_wx_ready = d / "wechat-ready.png"
+            _write_rgb_png(p_wx_ready, w, h, wx_ready_rgb)
+            wr_info = self.mod.analyze_png(p_wx_ready)
+            self.assertTrue(wr_info["ok"], wr_info)
+
+            # 4) wait_for_app_ready polls WeChat up to 24s and stops immediately once frame is non-black
+            calls: list[str] = []
+            sleeps: list[float] = []
+
+            def _fake_cap(nm: str):
+                calls.append(nm)
+                # First 5 captures black (~16.5s), 6th capture (~19.0s) renders ready
+                if len(calls) < 6:
+                    return p_wx_black, dict(wb_info)
+                return p_wx_ready, dict(wr_info)
+
+            p_out, info_out, dwell_out, polls = self.mod.wait_for_app_ready(
+                idx=14,
+                slug="wechat",
+                initial_dwell_s=6.5,
+                capture_fn=_fake_cap,
+                sleep_fn=lambda s: sleeps.append(float(s)),
+            )
+            self.assertEqual(p_out, p_wx_ready)
+            self.assertTrue(info_out["ok"])
+            self.assertEqual(polls, 5)
+            self.assertAlmostEqual(dwell_out, 19.0, places=1)
+            self.assertEqual(len(calls), 6)
+            self.assertLessEqual(sum(sleeps), 24.0)
+
+            # 5) wait_for_app_ready caps total WeChat wait at 24.0s if permanently black
+            sleeps_cap: list[float] = []
+            _, info_fail, dwell_fail, polls_fail = self.mod.wait_for_app_ready(
+                idx=14,
+                slug="wechat",
+                initial_dwell_s=6.5,
+                capture_fn=lambda nm: (p_wx_black, dict(wb_info)),
+                sleep_fn=lambda s: sleeps_cap.append(float(s)),
+            )
+            self.assertFalse(info_fail["ok"])
+            self.assertAlmostEqual(dwell_fail, 24.0, places=1)
+            self.assertGreaterEqual(polls_fail, 7)
+
+    def test_c2_safari_muted_autoplay_toast_detector(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            w, h = 216, 192
+            # 1) Muted autoplay frame: dark toast box with pink/red "点击恢复音量" text in x=[0.135..0.214], y=[0.532..0.558]
+            muted_rgb = bytearray([180, 180, 180] * (w * h))
+            _fill_rect(muted_rgb, w, int(0.05 * w), int(0.51 * h), int(0.22 * w), int(0.57 * h), (22, 22, 26))
+            _fill_rect(muted_rgb, w, int(0.145 * w), int(0.538 * h), int(0.205 * w), int(0.552 * h), (235, 95, 130))
+            p_muted = d / "safari-muted.png"
+            _write_rgb_png(p_muted, w, h, muted_rgb)
+            m_info = self.mod.detect_safari_muted_toast(p_muted)
+            self.assertTrue(m_info["detected"], m_info)
+            self.assertEqual(m_info["tap_xy"], self.mod.SAFARI_UNMUTE_TOAST_TAP)
+
+            # 2) Unmuted playing frame: only "试看30秒" pink pill at x>=0.216 -> must NOT trigger
+            unmuted_rgb = bytearray([180, 180, 180] * (w * h))
+            _fill_rect(unmuted_rgb, w, int(0.05 * w), int(0.51 * h), int(0.28 * w), int(0.57 * h), (22, 22, 26))
+            _fill_rect(unmuted_rgb, w, int(0.218 * w), int(0.525 * h), int(0.275 * w), int(0.560 * h), (235, 95, 130))
+            p_unmuted = d / "safari-unmuted.png"
+            _write_rgb_png(p_unmuted, w, h, unmuted_rgb)
+            u_info = self.mod.detect_safari_muted_toast(p_unmuted)
+            self.assertFalse(u_info["detected"], u_info)
+            self.assertIsNone(u_info["tap_xy"])
+
 
 if __name__ == "__main__":
     unittest.main()

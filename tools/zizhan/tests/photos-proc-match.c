@@ -70,7 +70,7 @@ int main(void)
     /* 6. DU-685 & OBS-06: Media/photo analysis & Spotlight/search daemons early-exit with MPS/Metal guards only */
     const char *media_daemons[] = {
         "mediaanalysisd-service", "mediaanalysisd", "photoanalysisd",
-        "Spotlight", "searchd", "corespotlightd"
+        "Spotlight", "searchd", "corespotlightd", "MediaRemoteUI"
     };
     for (unsigned i = 0u; i < sizeof(media_daemons) / sizeof(media_daemons[0]); ++i) {
         assert(zizhan_ui18_is_media_analysis_process(media_daemons[i]));

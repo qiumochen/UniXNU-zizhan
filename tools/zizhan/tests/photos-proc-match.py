@@ -20,7 +20,7 @@ def main() -> None:
     assert m is not None, "missing PONG_UI_EXTRA_PROCESSES in build-ipados18.py"
     extra_procs = set(m.group(1).split())
     assert "Photos" in extra_procs and "MobileSlideShow" in extra_procs, extra_procs
-    for proc in ("mediaanalysisd-service", "mediaanalysisd", "photoanalysisd", "Spotlight", "searchd", "corespotlightd"):
+    for proc in ("mediaanalysisd-service", "mediaanalysisd", "photoanalysisd", "Spotlight", "searchd", "corespotlightd", "MediaRemoteUI"):
         assert proc in extra_procs, f"missing DU-685/OBS-06 daemon {proc!r} in {extra_procs}"
     assert len(m.group(1)) < 360, f"PONG_UI_EXTRA_PROCESSES too long for 512 B exec_inject: {len(m.group(1))}"
 

@@ -254,6 +254,27 @@ static inline bool zizhan_audio_should_retry_activate_nested(
     return zizhan_audio_should_retry_activate(active, ok, err_code, attempt, retry_disabled);
 }
 
+/* Phase 89 C2: On this port audiomxd rejects background audio assertions for third-party apps
+ * ("background audio processAllowed = 0"), yet an app that leaves its Playback AVAudioSession
+ * active across backgrounding (e.g. KumoneIOS calling setActive:YES at idle launch and never
+ * deactivating) stalls subsequent cold-launched Playback clients (Safari WebKit.GPU /
+ * mediaplaybackd and bili-universal) from reaching ZizhanAudio HAL StartIO.
+ * Release the app process's active AVAudioSession on UIApplicationDidEnterBackgroundNotification
+ * with NotifyOthersOnDeactivation (1). Media route daemons (app_process=false) are untouched.
+ * Opt-out: zizhan_audio_keep_bg=1. */
+#define ZIZHAN_AVAS_DEACTIVATE_NOTIFY_OTHERS 1ul
+
+static inline bool zizhan_audio_should_deactivate_on_background(
+    bool app_process, bool session_active, bool keep_bg)
+{
+    return app_process && session_active && !keep_bg;
+}
+
+static inline bool zizhan_audio_should_log_activate(unsigned depth, unsigned prev_count, unsigned max_logs)
+{
+    return depth == 0u && prev_count < max_logs;
+}
+
 #ifdef __cplusplus
 }
 #endif

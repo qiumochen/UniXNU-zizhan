@@ -98,6 +98,15 @@ HEAVY_APP_SLUGS: frozenset[str] = frozenset(
     {"bilibili", "xhs", "kumone", "senplayer", "wechat", "photos"}
 )
 
+# Phase 89 C3: Heavy cold-launch apps (e.g. WeChat took 20.4s in Gate #3) poll until non-black
+# up to max_s instead of failing at 9.0s while still booting.
+COLD_POLL_MAX_S: dict[str, float] = {"wechat": 24.0}
+COLD_POLL_STEP_S: float = 2.5
+# Interior 3-column split-view non-black gate (y in [5%, 95%], excluding status/home bars):
+# Gate #3 Contacts.app dark empty split-view measured col0=(0.0595, 4.51) vs WeChat black=(0.0, 0.0).
+SPLIT_COL_NONBLACK_RATIO_MIN: float = 0.045
+SPLIT_COL_MEAN_LUMA_MIN: float = 2.5
+
 # 25-degree SLPI tilt vector locking unfolded inner panel into calibrated wori=1
 # (matches run-wave-obs15-16.py ccw90_25deg verified [4,1,3,2,4]; restored to auto before fold/sleep)
 WORI1_ACCEL_OVERRIDE: tuple[int, int, int] = (4145, 0, 8888)
@@ -111,6 +120,9 @@ ALERT_DISMISS_3LINE_TAP: tuple[int, int] = (605, 535)
 # Verified Safari Bilibili playback URL & player coordinates (1080x958 scale=2 wori=1 space)
 DEFAULT_SAFARI_VIDEO_URL = "https://www.bilibili.com/video/BV1GJ411x7h7/"
 SAFARI_PLAYER_TAP = (340, 450)
+# Phase 89 C2: Pixel-measured "× 已静音开播 点击恢复音量" red-accent toast in 1080x958 scale=2 space
+# (strictly left of the "试看30秒" pink pill at x>=233; tapping unmutes without pausing video).
+SAFARI_UNMUTE_TOAST_TAP = (194, 521)
 # Central video canvas strictly excluding top "+ 关注" overlay (y<=0.33) & bottom control bar (y>=0.59)
 SAFARI_VIDEO_ROI_NORM: tuple[float, float, float, float] = (0.08, 0.34, 0.56, 0.57)
 
@@ -542,7 +554,49 @@ def analyze_png(
                 nonblack += 1
     ratio = (nonblack / total) if total > 0 else 0.0
     mean_luma = (luma_sum / total) if total > 0 else 0.0
-    is_nonblack = ratio >= 0.01 and mean_luma >= 2.0
+    full_nonblack = ratio >= 0.01 and mean_luma >= 2.0
+
+    # Phase 89 C3: Horizontal 3-column interior split-view check (y in [5%, 95%]) so dark-mode
+    # split-view apps with an empty detail pane (e.g. Contacts.app) pass while pure-black screens
+    # with only top status bar + bottom home indicator (e.g. cold-launching WeChat) remain rejected.
+    split_col_ok = False
+    max_col_nb = 0.0
+    max_col_luma = 0.0
+    if roi_norm is None and w >= 12 and h >= 20:
+        iy0 = max(1, int(round(0.05 * h)))
+        iy1 = min(h - 1, int(round(0.95 * h)))
+        if iy1 > iy0:
+            col_step_y = max(1, (iy1 - iy0) // 180)
+            for ci in range(3):
+                cx0 = int(round(ci * w / 3.0))
+                cx1 = max(cx0 + 1, int(round((ci + 1) * w / 3.0)))
+                col_step_x = max(1, (cx1 - cx0) // 60)
+                c_tot = 0
+                c_nb = 0
+                c_lsum = 0
+                for y in range(iy0, iy1, col_step_y):
+                    row_base = y * w * 3
+                    for x in range(cx0, cx1, col_step_x):
+                        off = row_base + x * 3
+                        r = rgb[off]
+                        g = rgb[off + 1]
+                        b = rgb[off + 2]
+                        mx = r if r >= g and r >= b else (g if g >= b else b)
+                        c_tot += 1
+                        c_lsum += mx
+                        if mx >= luma_thresh:
+                            c_nb += 1
+                if c_tot > 0:
+                    c_ratio = c_nb / float(c_tot)
+                    c_luma = c_lsum / float(c_tot)
+                    if c_ratio > max_col_nb:
+                        max_col_nb = c_ratio
+                    if c_luma > max_col_luma:
+                        max_col_luma = c_luma
+                    if c_ratio >= SPLIT_COL_NONBLACK_RATIO_MIN and c_luma >= SPLIT_COL_MEAN_LUMA_MIN:
+                        split_col_ok = True
+
+    is_nonblack = full_nonblack or split_col_ok
     aspect = round(w / float(max(1, h)), 3)
     return {
         "path": str(path),
@@ -550,6 +604,9 @@ def analyze_png(
         "ok": is_nonblack,
         "valid_png": True,
         "nonblack": is_nonblack,
+        "split_column_nonblack": split_col_ok,
+        "max_col_nonblack_ratio": round(max_col_nb, 4),
+        "max_col_mean_luma": round(max_col_luma, 2),
         "bytes": size,
         "width": w,
         "height": h,
@@ -558,6 +615,39 @@ def analyze_png(
         "mean_luma": round(mean_luma, 2),
         "sha256": sha[:16],
     }
+
+
+def wait_for_app_ready(
+    *,
+    idx: int,
+    slug: str,
+    initial_dwell_s: float,
+    capture_fn: Callable[[str], tuple[Path, dict[str, Any]]],
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    max_poll_s: float | None = None,
+    poll_step_s: float = COLD_POLL_STEP_S,
+) -> tuple[Path, dict[str, Any], float, int]:
+    """Wait for an app launch to render a non-black frame, with bounded cold-launch polling."""
+    sleep_fn(initial_dwell_s)
+    elapsed_s = float(initial_dwell_s)
+    p_shot, s_info = capture_fn(f"01-app-{idx:02d}-{slug}.png")
+    poll_attempts = 0
+    cap_s = float(COLD_POLL_MAX_S.get(slug, 0.0)) if max_poll_s is None else float(max_poll_s)
+    if not s_info.get("ok"):
+        if cap_s > elapsed_s:
+            step = max(0.5, float(poll_step_s))
+            while not s_info.get("ok") and elapsed_s + 1e-6 < cap_s:
+                poll_attempts += 1
+                wait_now = min(step, cap_s - elapsed_s)
+                sleep_fn(wait_now)
+                elapsed_s += wait_now
+                p_shot, s_info = capture_fn(f"01-app-{idx:02d}-{slug}-poll{poll_attempts}.png")
+        else:
+            poll_attempts = 1
+            sleep_fn(poll_step_s)
+            elapsed_s += float(poll_step_s)
+            p_shot, s_info = capture_fn(f"01-app-{idx:02d}-{slug}-retry.png")
+    return p_shot, s_info, round(elapsed_s, 1), poll_attempts
 
 
 def compute_frame_motion(
@@ -623,6 +713,57 @@ def compute_frame_motion(
         "changed_ratio": round(changed / float(samples), 4),
         "psnr_db": round(psnr_db, 2),
         "moving": mean_abs >= 1.5 and psnr_db < 42.0,
+    }
+
+
+def detect_safari_muted_toast(path: Path) -> dict[str, Any]:
+    """Detect Bilibili web player's '× 已静音开播 点击恢复音量' muted-autoplay toast in scale=2 PNG.
+
+    Inspects the normalized ROI x in [0.135..0.214], y in [0.532..0.558] (strictly left of the
+    '试看30秒' pill at x>=0.216) for pink/red CTA text over the dark translucent toast box.
+    """
+    path = Path(path)
+    try:
+        w, h, rgb = decode_png_rgb(path)
+    except Exception as exc:
+        return {"detected": False, "error": f"decode_error:{exc}"}
+    if w < 100 or h < 80:
+        return {"detected": False, "width": w, "height": h, "reason": "too_small"}
+
+    x0 = max(0, int(0.135 * w))
+    x1 = min(w, int(0.214 * w))
+    y0 = max(0, int(0.532 * h))
+    y1 = min(h, int(0.558 * h))
+    if x1 <= x0 or y1 <= y0:
+        return {"detected": False, "width": w, "height": h, "reason": "empty_roi"}
+
+    pink = 0
+    dark = 0
+    total = 0
+    for y in range(y0, y1):
+        row = y * w * 3
+        for x in range(x0, x1):
+            off = row + x * 3
+            r = rgb[off]
+            g = rgb[off + 1]
+            b = rgb[off + 2]
+            total += 1
+            if r >= 150 and (r - g) >= 50 and (r - b) >= 30:
+                pink += 1
+            if r <= 65 and g <= 65 and b <= 65:
+                dark += 1
+
+    pink_ratio = pink / float(max(1, total))
+    dark_ratio = dark / float(max(1, total))
+    detected = pink_ratio >= 0.03 and dark_ratio >= 0.40
+    return {
+        "detected": detected,
+        "width": w,
+        "height": h,
+        "pink_px": pink,
+        "pink_ratio": round(pink_ratio, 4),
+        "dark_ratio": round(dark_ratio, 3),
+        "tap_xy": SAFARI_UNMUTE_TOAST_TAP if detected else None,
     }
 
 
@@ -1469,8 +1610,8 @@ def _run_gate_postprocessors(
 
 def main(argv: list[str] | None = None) -> int:
     src = DEFAULT_SRC
-    default_img = src / "out/phase86-v62-obs15-16-silent/pong-xnu-initial.img"
-    default_out = src / "work/ipa-compat-1210/wave-phase88-delivery-gate"
+    default_img = src / "out/phase89-v63-obs15-16-silent/pong-xnu-initial.img"
+    default_out = src / "work/ipa-compat-1210/wave-phase89-v63-delivery-gate"
     default_stock = src.parent / "backup/2026-11-21-m3/boot_b.stock.img"
 
     ap = argparse.ArgumentParser(description=__doc__)
@@ -1755,11 +1896,13 @@ def main(argv: list[str] | None = None) -> int:
         for idx, (slug, target) in enumerate(STOCK_DAILY_APPS_10 + CHINESE_RESIDENCY_APPS_4, start=1):
             dwell = heavy_dwell_s if slug in HEAVY_APP_SLUGS else 2.5
             _zctl(host, "open", target, timeout=20.0)
-            time.sleep(dwell)
-            p_shot, s_info = _shot(host, f"01-app-{idx:02d}-{slug}.png")
-            if not s_info.get("ok"):
-                time.sleep(2.5)
-                p_shot, s_info = _shot(host, f"01-app-{idx:02d}-{slug}-retry.png")
+            p_shot, s_info, actual_dwell_s, poll_attempts = wait_for_app_ready(
+                idx=idx,
+                slug=slug,
+                initial_dwell_s=dwell,
+                capture_fn=lambda nm: _shot(host, nm),
+                sleep_fn=time.sleep,
+            )
             # B1: Clear any SpringBoard system alert triggered by heavy/Chinese apps (e.g. XHS location prompt)
             if slug in HEAVY_APP_SLUGS or detect_system_alert(p_shot).get("detected"):
                 al = _dismiss_alerts(f"01-app-{idx:02d}-{slug}", initial_shot=(p_shot, s_info))
@@ -1771,7 +1914,8 @@ def main(argv: list[str] | None = None) -> int:
             apps_18_entries[slug] = {
                 "target": target,
                 "bundle_id": extract_expected_bundle_id(target),
-                "dwell_s": dwell,
+                "dwell_s": actual_dwell_s,
+                "poll_attempts": poll_attempts,
                 "shot": s_info,
                 "transition_diff": trans_diff,
                 "transition_ok": trans_ok,
@@ -1839,6 +1983,18 @@ def main(argv: list[str] | None = None) -> int:
             )
             safari_motion_retry["attempt"] = 2
             safari_motion = safari_motion_retry
+            saf_frames = saf_retry_frames
+        # Phase 89 C2: If Bilibili web player auto-started muted ("× 已静音开播 点击恢复音量"),
+        # tap the unmute CTA so WebKit.GPU transitions Ambient -> Playback and triggers StartIO.
+        safari_unmute_info: dict[str, Any] = {"detected": False, "tapped": False}
+        for pf in reversed(saf_frames):
+            mt = detect_safari_muted_toast(pf)
+            if mt.get("detected"):
+                safari_unmute_info = {**mt, "tapped": True, "source_frame": pf.name}
+                _tap_scale2(host, mt["tap_xy"] or SAFARI_UNMUTE_TOAST_TAP)
+                time.sleep(4.0)
+                _shot(host, "02-safari-08-unmuted.png")
+                break
         # Return Home so WebKit/mediaplaybackd flushes StopIO PCM summary into Safari's klog slice
         _zctl(host, "key", "home", timeout=15.0)
         _wait_stage_audio_pass(safari_klog_start, min_wait_s=3.5, max_wait_s=10.0)
@@ -1850,6 +2006,7 @@ def main(argv: list[str] | None = None) -> int:
             "url": args.safari_video_url,
             "loaded_shot": saf_0_info,
             "motion": safari_motion,
+            "unmute_toast": safari_unmute_info,
             "stage_klog": safari_stage_klog,
         }
 

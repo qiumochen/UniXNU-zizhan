@@ -996,42 +996,150 @@ def evaluate_motion_sequence(
     min_mean_abs_diff: float = 1.5,
     max_psnr_db: float = 42.0,
     min_moving_pairs: int = 2,
+    allow_leading_black: bool = False,
 ) -> dict[str, Any]:
     """Evaluate consecutive playback frames for non-black content and sustained real video motion.
 
-    Requires at least `min_moving_pairs` (default 2 for 3-frame t1->t2->t3 sequences)
-    distinct consecutive frame pairs to exceed pixel-motion thresholds inside the central
-    video ROI, rejecting one-shot control-bar fade-ins or static 00:00 placeholders.
+    Requires at least `min_moving_pairs` (default 2) CONSECUTIVE non-black frame pairs to exceed
+    pixel-motion thresholds inside the central video ROI, rejecting one-shot control-bar fade-ins,
+    non-consecutive fade-in/fade-out oscillations (`[T, F, T]`), black-to-poster transitions, and
+    static 00:00 placeholders. When `allow_leading_black=True`, leading black loading frames
+    (e.g. player `00:00/00:00` before first decoded video frame) are excluded from the non-black
+    motion streak while still requiring all subsequent frames to be non-black and to yield at least
+    `min_moving_pairs` consecutive non-black moving pairs.
     """
     frame_info = [analyze_png(p, roi_norm=roi_norm) for p in frame_paths]
+    leading_black = 0
+    for fi in frame_info:
+        if fi.get("ok"):
+            break
+        leading_black += 1
+
     pairs: list[dict[str, Any]] = []
+    pair_flags: list[bool] = []
     for idx in range(len(frame_paths) - 1):
         m = compute_frame_motion(frame_paths[idx], frame_paths[idx + 1], roi_norm=roi_norm)
         m["pair"] = f"{frame_paths[idx].name}->{frame_paths[idx + 1].name}"
+        both_nonblack = bool(frame_info[idx].get("ok")) and bool(frame_info[idx + 1].get("ok"))
+        is_valid_move = (
+            both_nonblack
+            and bool(m.get("ok"))
+            and float(m.get("mean_abs_diff", 0.0)) >= min_mean_abs_diff
+            and float(m.get("psnr_db", 99.0)) <= max_psnr_db
+        )
+        m["nonblack_moving"] = is_valid_move
         pairs.append(m)
+        pair_flags.append(is_valid_move)
 
     nonblack_count = sum(1 for fi in frame_info if fi.get("ok"))
-    moving_pairs = [
-        p
-        for p in pairs
-        if p.get("ok")
-        and float(p.get("mean_abs_diff", 0.0)) >= min_mean_abs_diff
-        and float(p.get("psnr_db", 99.0)) <= max_psnr_db
-    ]
+    active_frames = frame_info[leading_black:] if allow_leading_black else frame_info
+    active_nonblack_ok = len(active_frames) >= (max(1, int(min_moving_pairs)) + 1) and all(
+        fi.get("ok") for fi in active_frames
+    )
+
+    moving_count = sum(1 for flag in pair_flags if flag)
+    max_consec = 0
+    cur_consec = 0
+    for flag in pair_flags:
+        if flag:
+            cur_consec += 1
+            if cur_consec > max_consec:
+                max_consec = cur_consec
+        else:
+            cur_consec = 0
+    trailing_consec = cur_consec
+
     req_pairs = max(1, int(min_moving_pairs))
-    max_diff = max((float(p.get("mean_abs_diff", 0.0)) for p in pairs if p.get("ok")), default=0.0)
-    min_psnr = min((float(p.get("psnr_db", 99.0)) for p in pairs if p.get("ok")), default=99.0)
+    max_diff = max(
+        (
+            float(p.get("mean_abs_diff", 0.0))
+            for i, p in enumerate(pairs)
+            if p.get("ok") and bool(frame_info[i].get("ok")) and bool(frame_info[i + 1].get("ok"))
+        ),
+        default=0.0,
+    )
+    min_psnr = min(
+        (
+            float(p.get("psnr_db", 99.0))
+            for i, p in enumerate(pairs)
+            if p.get("ok") and bool(frame_info[i].get("ok")) and bool(frame_info[i + 1].get("ok"))
+        ),
+        default=99.0,
+    )
     return {
-        "ok": len(frame_paths) >= (req_pairs + 1) and nonblack_count == len(frame_paths) and len(moving_pairs) >= req_pairs,
+        "ok": active_nonblack_ok and max_consec >= req_pairs,
         "frames_total": len(frame_paths),
         "frames_nonblack": nonblack_count,
-        "moving_pairs": len(moving_pairs),
+        "leading_black_frames": leading_black,
+        "moving_pairs": moving_count,
+        "max_consecutive_moving_pairs": max_consec,
+        "trailing_consecutive_moving_pairs": trailing_consec,
         "min_moving_pairs_required": req_pairs,
         "max_mean_abs_diff": round(max_diff, 3),
         "min_psnr_db": round(min_psnr, 2),
         "frames": frame_info,
         "pairs": pairs,
     }
+
+
+def sample_motion_with_tail_extension(
+    *,
+    capture_fn: Callable[[int], Path],
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    roi_norm: tuple[float, float, float, float] | None = None,
+    initial_frames: int = 3,
+    max_extra_frames: int = 1,
+    interval_s: float = 2.5,
+    min_mean_abs_diff: float = 1.5,
+    max_psnr_db: float = 42.0,
+    min_moving_pairs: int = 2,
+    allow_leading_black: bool = True,
+) -> tuple[list[Path], dict[str, Any]]:
+    """Capture playback frames and append bounded tail frame(s) only when tail motion is active.
+
+    Defends against a single brief static/low-motion intro interval or a leading `00:00/00:00`
+    black loading frame without ever relaxing the strict `>= min_moving_pairs` consecutive
+    non-black central-ROI motion requirement.
+    """
+    n_init = max(2, int(initial_frames))
+    frames: list[Path] = []
+    for fi in range(1, n_init + 1):
+        frames.append(capture_fn(fi))
+        if fi < n_init:
+            sleep_fn(interval_s)
+
+    motion = evaluate_motion_sequence(
+        frames,
+        roi_norm=roi_norm,
+        min_mean_abs_diff=min_mean_abs_diff,
+        max_psnr_db=max_psnr_db,
+        min_moving_pairs=min_moving_pairs,
+        allow_leading_black=allow_leading_black,
+    )
+    extra_used = 0
+    max_extra = max(0, int(max_extra_frames))
+    req_pairs = max(1, int(min_moving_pairs))
+    while not motion.get("ok") and extra_used < max_extra:
+        trailing = int(motion.get("trailing_consecutive_moving_pairs") or 0)
+        remaining = max_extra - extra_used
+        # Extend ONLY when the tail is already in real non-black motion and remaining extra
+        # frames can satisfy `req_pairs` consecutive moving pairs (never waste time or accept
+        # frozen `[F, F]` or overlay-only `[T, F]` sequences).
+        if trailing < 1 or (trailing + remaining) < req_pairs:
+            break
+        extra_used += 1
+        sleep_fn(interval_s)
+        frames.append(capture_fn(n_init + extra_used))
+        motion = evaluate_motion_sequence(
+            frames,
+            roi_norm=roi_norm,
+            min_mean_abs_diff=min_mean_abs_diff,
+            max_psnr_db=max_psnr_db,
+            min_moving_pairs=min_moving_pairs,
+            allow_leading_black=allow_leading_black,
+        )
+    motion["extra_frames_captured"] = extra_used
+    return frames, motion
 
 
 def parse_last_orient_status(klog_text: str) -> dict[str, int] | None:
@@ -2048,27 +2156,40 @@ def main(argv: list[str] | None = None) -> int:
         p_bili_pre, bili_pre_info = _shot(host, "03-bili-02-pre-dismiss.png")
         _dismiss_alerts("03-bili-player", initial_shot=(p_bili_pre, bili_pre_info))
         time.sleep(2.5)
-        bili_frames: list[Path] = []
-        for fi in range(1, 4):
-            pf, _ = _shot(host, f"03-bili-0{fi + 2}-play-t{fi}.png")
-            bili_frames.append(pf)
-            if fi < 3:
-                time.sleep(2.5)
-        bili_motion = evaluate_motion_sequence(
-            bili_frames, roi_norm=BILI_VIDEO_ROI_NORM, min_moving_pairs=2
+        def _bili_play_shot(fi: int) -> Path:
+            nm = f"03-bili-0{fi + 2}-play-t{fi}.png" if fi <= 3 else f"03-bili-05b-play-t{fi}.png"
+            pf, _ = _shot(host, nm)
+            return pf
+
+        bili_frames, bili_motion = sample_motion_with_tail_extension(
+            capture_fn=_bili_play_shot,
+            sleep_fn=time.sleep,
+            roi_norm=BILI_VIDEO_ROI_NORM,
+            initial_frames=3,
+            max_extra_frames=1,
+            interval_s=2.5,
+            min_moving_pairs=2,
+            allow_leading_black=True,
         )
         # Bounded 1x retry if player was still buffering initial video frames
         if not bili_motion["ok"]:
             _dismiss_alerts("03-bili-retry", initial_shot=(bili_frames[-1], analyze_png(bili_frames[-1])))
             time.sleep(4.0)
-            bili_retry_frames: list[Path] = []
-            for fi in range(1, 4):
-                pf, _ = _shot(host, f"03-bili-0{fi + 5}-retry-t{fi}.png")
-                bili_retry_frames.append(pf)
-                if fi < 3:
-                    time.sleep(2.5)
-            bili_motion_retry = evaluate_motion_sequence(
-                bili_retry_frames, roi_norm=BILI_VIDEO_ROI_NORM, min_moving_pairs=2
+
+            def _bili_retry_shot(fi: int) -> Path:
+                nm = f"03-bili-0{fi + 5}-retry-t{fi}.png" if fi <= 3 else f"03-bili-08b-retry-t{fi}.png"
+                pf, _ = _shot(host, nm)
+                return pf
+
+            _, bili_motion_retry = sample_motion_with_tail_extension(
+                capture_fn=_bili_retry_shot,
+                sleep_fn=time.sleep,
+                roi_norm=BILI_VIDEO_ROI_NORM,
+                initial_frames=3,
+                max_extra_frames=1,
+                interval_s=2.5,
+                min_moving_pairs=2,
+                allow_leading_black=True,
             )
             bili_motion_retry["attempt"] = 2
             bili_motion = bili_motion_retry

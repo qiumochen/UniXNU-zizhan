@@ -134,6 +134,17 @@ static void check_constants(void)
     assert(ZIZHAN_AUDIO_PORT_OVERRIDE_SPEAKER == (((unsigned long)'s' << 24) | ((unsigned long)'p' << 16) |
                                                   ((unsigned long)'k' << 8) | (unsigned long)'r'));
     assert(ZIZHAN_AUDIO_PORT_OVERRIDE_SPEAKER == 1936747378ul);
+    assert(ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING ==
+           (((long)'!' << 24) | ((long)'p' << 16) | ((long)'l' << 8) | (long)'a'));
+    assert(ZIZHAN_AVAS_ERR_CANNOT_INTERRUPT_OTHERS ==
+           (((long)'!' << 24) | ((long)'i' << 16) | ((long)'n' << 8) | (long)'t'));
+    assert(ZIZHAN_AVAS_ERR_RESOURCE_NOT_AVAIL ==
+           (((long)'!' << 24) | ((long)'r' << 16) | ((long)'e' << 8) | (long)'c'));
+    assert(ZIZHAN_AVAS_ERR_MEDIA_SERVICES_FAILED ==
+           (((long)'m' << 24) | ((long)'s' << 16) | ((long)'r' << 8) | (long)'v'));
+    assert(ZIZHAN_AVAS_ERR_IS_BUSY ==
+           (((long)'!' << 24) | ((long)'a' << 16) | ((long)'c' << 8) | (long)'t'));
+    assert(ZIZHAN_AVAS_ERR_IS_BUSY == 560030580L);
 }
 
 static void check_route_policy(void)
@@ -391,7 +402,7 @@ static void check_wake_foreground_activate_retry(void)
         ZIZHAN_AVAS_ERR_CANNOT_INTERRUPT_OTHERS,
         ZIZHAN_AVAS_ERR_RESOURCE_NOT_AVAIL,
         ZIZHAN_AVAS_ERR_MEDIA_SERVICES_FAILED,
-        ZIZHAN_AVAS_ERR_NOT_INITIALIZED,
+        ZIZHAN_AVAS_ERR_IS_BUSY,
         ZIZHAN_AVAS_ERR_UNSPECIFIED,
     };
     for (size_t i = 0; i < sizeof(transient_errs) / sizeof(transient_errs[0]); ++i) {
@@ -404,10 +415,10 @@ static void check_wake_foreground_activate_retry(void)
         assert(!zizhan_audio_should_retry_activate(true, true, err, 0u, false));
         assert(!zizhan_audio_should_retry_activate(true, false, err, 0u, true));
     }
-    /* Non-transient errors (permission denied / invalid category / zero) must never retry. */
+    /* Non-transient errors (incompatible category / zero) must never retry. */
     assert(!zizhan_audio_is_transient_activate_error(0L));
     assert(!zizhan_audio_is_transient_activate_error(-1L));
-    assert(!zizhan_audio_is_transient_activate_error(560161140L)); /* '!pri' / permission */
+    assert(!zizhan_audio_is_transient_activate_error(560161140L)); /* '!cat' / incompatible category */
     assert(!zizhan_audio_should_retry_activate(true, false, 560161140L, 0u, false));
 }
 

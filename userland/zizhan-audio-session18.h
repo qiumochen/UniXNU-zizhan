@@ -214,11 +214,11 @@ static inline unsigned zizhan_audio_hook_plan_ex(
 /* Phase 56: Transient AVAudioSession activation errors seen immediately after deep-sleep wake
  * or background-to-foreground resume while audiomxd / ZizhanAudio HAL re-establishes the route.
  * Values match AVFAudio AVAudioSessionErrorCode FourCCs + OSStatus param/unspecified (-50). */
-#define ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING    561015905L  /* '!pla' */
-#define ZIZHAN_AVAS_ERR_CANNOT_INTERRUPT_OTHERS 560557684L  /* '!int' */
-#define ZIZHAN_AVAS_ERR_RESOURCE_NOT_AVAIL      561145187L  /* '!res' */
-#define ZIZHAN_AVAS_ERR_MEDIA_SERVICES_FAILED   1836282486L /* 'msrv' */
-#define ZIZHAN_AVAS_ERR_NOT_INITIALIZED         560030580L  /* '!ini' */
+#define ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING    561015905L  /* '!pla' (AVAudioSessionErrorCodeCannotStartPlaying) */
+#define ZIZHAN_AVAS_ERR_CANNOT_INTERRUPT_OTHERS 560557684L  /* '!int' (AVAudioSessionErrorCodeCannotInterruptOthers) */
+#define ZIZHAN_AVAS_ERR_RESOURCE_NOT_AVAIL      561145187L  /* '!rec' (AVAudioSessionErrorCodeCannotStartRecording; legacy macro name kept) */
+#define ZIZHAN_AVAS_ERR_MEDIA_SERVICES_FAILED   1836282486L /* 'msrv' (AVAudioSessionErrorCodeMediaServicesFailed) */
+#define ZIZHAN_AVAS_ERR_IS_BUSY                 560030580L  /* '!act' (AVAudioSessionErrorCodeIsBusy) */
 #define ZIZHAN_AVAS_ERR_UNSPECIFIED             (-50L)
 
 static inline bool zizhan_audio_is_transient_activate_error(long err_code)
@@ -227,7 +227,7 @@ static inline bool zizhan_audio_is_transient_activate_error(long err_code)
            err_code == ZIZHAN_AVAS_ERR_CANNOT_INTERRUPT_OTHERS ||
            err_code == ZIZHAN_AVAS_ERR_RESOURCE_NOT_AVAIL ||
            err_code == ZIZHAN_AVAS_ERR_MEDIA_SERVICES_FAILED ||
-           err_code == ZIZHAN_AVAS_ERR_NOT_INITIALIZED ||
+           err_code == ZIZHAN_AVAS_ERR_IS_BUSY ||
            err_code == ZIZHAN_AVAS_ERR_UNSPECIFIED;
 }
 

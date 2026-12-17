@@ -16,23 +16,27 @@
  * moves unused backboardd space to the two clients that actually ran out:
  *
  *   slot 0      640 MiB  backboardd (render server; 1.74x its largest recorded peak 367 MiB, +273 MiB headroom)
- *   slot 1      512 MiB  WebKit GPU process first
- *   slot 2      384 MiB  SBRendererService first
- *   slots 3-4   256 MiB  2x heavy foreground apps (Photos + Maps concurrent revisit: Phase 77 klog proved Maps
- *                        peaked at 127 of 128 MiB -> SIGABRT while Photos held the sole 256 MiB slot)
- *   slots 5-7   128 MiB  3x foreground ordinary apps first (SpringBoard, MobileSafari, third-party heavy)
- *   slots 8-25   64 MiB  18x lightweight system daemons/utilities (KindLight) first & multitasking expansion
+ *   slot 1      512 MiB  WebKit GPU process first (recorded peak 459 MiB)
+ *   slot 2      320 MiB  SBRendererService first (1.76x its largest recorded peak 182 MiB across 1,029 closes)
+ *   slots 3-4   256 MiB  2x heavy foreground apps (Photos + Maps concurrent residency)
+ *   slots 5-7   128 MiB  3x foreground ordinary / widget-renderer apps first (SpringBoard, WidgetRenderer-Default,
+ *                        third-party heavy; Phase 89 fixes Gate #3 WidgetRenderer 63/64 MiB SIGSEGV)
+ *   slots 8-13   64 MiB  6x ordinary foreground apps (Camera, WeChat, KumoneIOS, SenPlayer, MobileSafari, Bilibili)
+ *   slots 14-21  48 MiB  8x lightweight stock utilities (KindLight: Preferences, Notes, Cal, Reminders, Contacts,
+ *                        Timer, Files, Calculator, ZizhanInstaller, ZizhanCompatSuite, Weather, Shortcuts)
+ *   slots 22-35  32 MiB  14x background widgets/daemons (KindDaemon: cameracaptured, PhotosPoster/Relive,
+ *                        FitnessWidget, PosterBoard, InputUI, Spotlight, MapKit, mediaplaybackd, MediaRemoteUI)
  *
- * Total = 640 + 512 + 384 + 2*256 + 3*128 + 18*64 = 3584 MiB ([0x20000000, 0x100000000), exact 64 MiB
- * aligned, disjoint). Raising concurrency from 16 -> 26 (+62.5%) prevents DU-06 multitasking
- * kIOReturnNoSpace (0xe00002d5) black screens when 10+ background system services coexist with
- * multiple third-party apps. Pure constants and picker: host-tested by zizhan-gpu-windows.cpp. */
+ * Total = 640 + 512 + 320 + 2*256 + 3*128 + 6*64 + 8*48 + 14*32 = 3584 MiB ([0x20000000, 0x100000000),
+ * exact 16 MiB aligned, disjoint). Phase 89 raises concurrency 26 -> 36 (+38.5%) inside the exact same
+ * 32-bit IOVA aperture so the 18-app + Safari + Bilibili + Camera + Photos + MediaRemoteUI workload never
+ * hits kIOReturnNoSpace (0xe00002d5). Pure constants and picker: host-tested by zizhan-gpu-windows.cpp. */
 #ifndef ZIZHAN_GPU_WINDOWS_H
 #define ZIZHAN_GPU_WINDOWS_H
 
 namespace zizhan_gpu_windows {
 
-enum : unsigned { kSlots = 26, kNone = 26 };
+enum : unsigned { kSlots = 36, kNone = 36 };
 struct Window { unsigned long long start, bytes; };
 
 constexpr unsigned long long kApertureStart = 0x20000000ull;   /* below: CP/firmware buffers */
@@ -41,47 +45,65 @@ constexpr unsigned long long kApertureEnd = 0x100000000ull;    /* 32-bit IOVA co
 constexpr Window kWindows[kSlots] = {
     {0x20000000ull, 0x28000000ull},   /* 0: backboardd, 640 MiB */
     {0x48000000ull, 0x20000000ull},   /* 1: WebKit GPU, 512 MiB */
-    {0x68000000ull, 0x18000000ull},   /* 2: SBRendererService, 384 MiB */
-    {0x80000000ull, 0x10000000ull},   /* 3..4: 2x 256 MiB (KindHeavy: Photos + Maps) */
-    {0x90000000ull, 0x10000000ull},
-    {0xA0000000ull, 0x08000000ull},   /* 5..7: 3x 128 MiB */
-    {0xA8000000ull, 0x08000000ull},
-    {0xB0000000ull, 0x08000000ull},
-    {0xB8000000ull, 0x04000000ull},   /* 8..25: 18x 64 MiB */
+    {0x68000000ull, 0x14000000ull},   /* 2: SBRendererService, 320 MiB */
+    {0x7C000000ull, 0x10000000ull},   /* 3..4: 2x 256 MiB (KindHeavy: Photos + Maps) */
+    {0x8C000000ull, 0x10000000ull},
+    {0x9C000000ull, 0x08000000ull},   /* 5..7: 3x 128 MiB (SpringBoard, WidgetRenderer, foreground) */
+    {0xA4000000ull, 0x08000000ull},
+    {0xAC000000ull, 0x08000000ull},
+    {0xB4000000ull, 0x04000000ull},   /* 8..13: 6x 64 MiB (ordinary foreground apps) */
+    {0xB8000000ull, 0x04000000ull},
     {0xBC000000ull, 0x04000000ull},
     {0xC0000000ull, 0x04000000ull},
     {0xC4000000ull, 0x04000000ull},
     {0xC8000000ull, 0x04000000ull},
-    {0xCC000000ull, 0x04000000ull},
-    {0xD0000000ull, 0x04000000ull},
-    {0xD4000000ull, 0x04000000ull},
-    {0xD8000000ull, 0x04000000ull},
-    {0xDC000000ull, 0x04000000ull},
-    {0xE0000000ull, 0x04000000ull},
-    {0xE4000000ull, 0x04000000ull},
-    {0xE8000000ull, 0x04000000ull},
-    {0xEC000000ull, 0x04000000ull},
-    {0xF0000000ull, 0x04000000ull},
-    {0xF4000000ull, 0x04000000ull},
-    {0xF8000000ull, 0x04000000ull},
-    {0xFC000000ull, 0x04000000ull}};
+    {0xCC000000ull, 0x03000000ull},   /* 14..21: 8x 48 MiB (KindLight: stock utilities) */
+    {0xCF000000ull, 0x03000000ull},
+    {0xD2000000ull, 0x03000000ull},
+    {0xD5000000ull, 0x03000000ull},
+    {0xD8000000ull, 0x03000000ull},
+    {0xDB000000ull, 0x03000000ull},
+    {0xDE000000ull, 0x03000000ull},
+    {0xE1000000ull, 0x03000000ull},
+    {0xE4000000ull, 0x02000000ull},   /* 22..35: 14x 32 MiB (KindDaemon: background widgets/daemons) */
+    {0xE6000000ull, 0x02000000ull},
+    {0xE8000000ull, 0x02000000ull},
+    {0xEA000000ull, 0x02000000ull},
+    {0xEC000000ull, 0x02000000ull},
+    {0xEE000000ull, 0x02000000ull},
+    {0xF0000000ull, 0x02000000ull},
+    {0xF2000000ull, 0x02000000ull},
+    {0xF4000000ull, 0x02000000ull},
+    {0xF6000000ull, 0x02000000ull},
+    {0xF8000000ull, 0x02000000ull},
+    {0xFA000000ull, 0x02000000ull},
+    {0xFC000000ull, 0x02000000ull},
+    {0xFE000000ull, 0x02000000ull}};
 
-enum Kind : unsigned { KindOther = 0, KindWeb = 1, KindRenderer = 2, KindLight = 3, KindHeavy = 4 };
+enum Kind : unsigned { KindOther = 0, KindWeb = 1, KindRenderer = 2, KindLight = 3, KindHeavy = 4, KindDaemon = 5 };
 
 /* Search orders (slot 0 is the render server's and is decided by the caller). */
 constexpr unsigned char kOrderOther[kSlots - 1] = {
-    5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 4, 3, 2, 1};
+    5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 4, 3, 2, 1};
 constexpr unsigned char kOrderLight[kSlots - 1] = {
-    8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 5, 6, 7, 4, 3, 2, 1};
+    14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+    8, 9, 10, 11, 12, 13, 5, 6, 7, 4, 3, 2, 1};
+constexpr unsigned char kOrderDaemon[kSlots - 1] = {
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 14, 15, 16, 17, 18, 19, 20, 21,
+    8, 9, 10, 11, 12, 13, 5, 6, 7, 4, 3, 2, 1};
 constexpr unsigned char kOrderWeb[kSlots - 1] = {
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35};
 constexpr unsigned char kOrderRenderer[kSlots - 1] = {
-    2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+    2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35};
 /* Heavy native graphics apps (Photos/MobileSlideShow, Maps) search both 256 MiB slots 3..4
  * first so Photos and Maps can stay resident concurrently without forcing either into a 128/64 MiB
  * slot (Phase 77 DU-176 klog: Maps peaked at 127 of 128 MiB -> VectorKit null buffer SIGABRT). */
 constexpr unsigned char kOrderHeavy[kSlots - 1] = {
-    3, 4, 5, 6, 7, 2, 1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+    3, 4, 5, 6, 7, 2, 1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35};
 
 /* name is proc_selfname (NUL terminated, possibly truncated); prefix match on at most max bytes. */
 static inline bool hasPrefix(const char *name, const char *prefix, unsigned max)
@@ -129,35 +151,48 @@ static inline Kind kindOf(const char *name)
         equalsExact(name, "Maps")) {
         return KindHeavy;
     }
-    /* Resident background/widget/poster/helper daemons and measured low-peak lightweight stock
-     * utility apps (Phase 76 Wave 1 DU-176 klog + historical peaks: MobileNotes <= 32 MiB,
-     * Files/Preferences/MobileCal/Reminders/MobileTimer/Calculator/Weather/Shortcuts/mediaplaybackd
-     * well below 64 MiB) route to the 64 MiB tier first so foreground heavy/ordinary apps (Maps,
-     * Photos, Camera, Safari, Bilibili, etc.) preserve the 128/256 MiB windows under 15-app concurrency. */
-    if (hasPrefix(name, "WidgetRenderer", 14) ||
-        hasPrefix(name, "PhotosPoster", 12) ||
+    /* Resident background/widget/poster/helper daemons (measured peaks <= 16 MiB: cameracaptured,
+     * PhotosPoster/Relive, FitnessWidget, PosterBoard, InputUI, Spotlight, iconservices, MapKit,
+     * MTLAssetUpgrader, mediaserverd, mediaplaybackd, MediaRemoteUI, photoanalysisd, videocodecd)
+     * route to the 32 MiB KindDaemon tier first (slots 22..35) so heavy/foreground apps keep
+     * 64/128/256/512 MiB windows and MediaRemoteUI never hits kIOReturnNoSpace (0xe00002d5).
+     * WidgetRenderer (Gate #3 peak 63 of 64 MiB -> SIGSEGV) and AegirPoster (peak 53 MiB) stay
+     * KindOther (128/64 MiB). */
+    if (hasPrefix(name, "PhotosPoster", 12) ||
         hasPrefix(name, "PhotosRelive", 12) ||
         hasPrefix(name, "FitnessWidget", 13) ||
         hasPrefix(name, "PosterBoard", 11) ||
-        hasPrefix(name, "AegirPoster", 11) ||
         hasPrefix(name, "InputUI", 7) ||
         hasPrefix(name, "Spotlight", 9) ||
         hasPrefix(name, "iconservices", 12) ||
-        hasPrefix(name, "mediaanalysisd", 14) ||
         hasPrefix(name, "com.apple.MapKit", 16) ||
         hasPrefix(name, "MTLAssetUpgrader", 16) ||
         hasPrefix(name, "cameracaptured", 14) ||
         hasPrefix(name, "mediaserverd", 12) ||
         hasPrefix(name, "mediaplaybackd", 14) ||
+        hasPrefix(name, "MediaRemoteUI", 13) ||
+        hasPrefix(name, "photoanalysisd", 14) ||
+        hasPrefix(name, "videocodecd", 11)) {
+        return KindDaemon;
+    }
+    /* Lightweight stock/utility apps (measured peaks <= 32 MiB: MobileNotes <= 32 MiB,
+     * mediaanalysisd <= 27 MiB, ZizhanCompatSuite <= 25 MiB, plus Contacts/ZizhanInstaller/
+     * Files/Preferences/MobileCal/Reminders/MobileTimer/Calculator/Weather/Shortcuts) route to
+     * the 48 MiB KindLight tier first (slots 14..21) so Contacts/ZizhanInstaller never consume
+     * 128 MiB foreground slots. */
+    if (hasPrefix(name, "mediaanalysisd", 14) ||
         hasPrefix(name, "MobileNotes", 11) ||
         equalsExact(name, "Files") ||
         hasPrefix(name, "Preferences", 11) ||
         hasPrefix(name, "MobileCal", 9) ||
         hasPrefix(name, "Reminders", 9) ||
+        equalsExact(name, "Contacts") ||
         hasPrefix(name, "MobileTimer", 11) ||
         equalsExact(name, "Calculator") ||
         equalsExact(name, "Weather") ||
-        hasPrefix(name, "Shortcuts", 9)) {
+        hasPrefix(name, "Shortcuts", 9) ||
+        hasPrefix(name, "ZizhanInstaller", 15) ||
+        hasPrefix(name, "ZizhanCompatSuit", 16)) {
         return KindLight;
     }
     return KindOther;
@@ -176,6 +211,9 @@ static inline const unsigned char *orderFor(Kind kind)
     }
     if (kind == KindLight) {
         return kOrderLight;
+    }
+    if (kind == KindDaemon) {
+        return kOrderDaemon;
     }
     return kOrderOther;
 }
@@ -203,7 +241,7 @@ static inline unsigned pick(const char *name, const bool *taken)
 static_assert(kWindows[0].start == kApertureStart, "first window starts above the CP/firmware buffers");
 static_assert(kWindows[kSlots - 1].start + kWindows[kSlots - 1].bytes == kApertureEnd, "last window ends at 4 GiB");
 static_assert(kWindows[0].bytes == 640ull << 20 && kWindows[1].bytes == 512ull << 20 &&
-              kWindows[2].bytes == 384ull << 20 && kWindows[3].bytes == 256ull << 20 &&
+              kWindows[2].bytes == 320ull << 20 && kWindows[3].bytes == 256ull << 20 &&
               kWindows[4].bytes == 256ull << 20,
               "large windows as documented");
 

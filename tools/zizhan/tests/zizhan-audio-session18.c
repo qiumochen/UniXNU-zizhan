@@ -443,6 +443,27 @@ static void check_universal_activate_retry_and_reentrancy(void)
     assert(!zizhan_audio_should_retry_activate_nested(true, true, ZIZHAN_AVAS_ERR_CANNOT_START_PLAYING, 0u, 0u, false));
 }
 
+static void check_phase89_c2_background_deactivate_policy(void)
+{
+    /* Phase 89 C2: App process holding an active AVAudioSession (e.g. KumoneIOS after idle launch)
+     * must deactivate with NotifyOthersOnDeactivation (1) when entering background so subsequent
+     * cold-launched Safari WebKit.GPU / mediaplaybackd / bili-universal reach ZizhanAudio HAL StartIO. */
+    assert(ZIZHAN_AVAS_DEACTIVATE_NOTIFY_OTHERS == 1ul);
+    assert(zizhan_audio_should_deactivate_on_background(true, true, false));
+    /* Already deactivated (e.g. ZizhanCompatSuite / discover) -> clean no-op */
+    assert(!zizhan_audio_should_deactivate_on_background(true, false, false));
+    /* Media route daemons (WebKit.GPU / mediaplaybackd, app_process=false) -> never deactivated */
+    assert(!zizhan_audio_should_deactivate_on_background(false, true, false));
+    /* Opt-out boot-arg zizhan_audio_keep_bg=1 preserves stock background active session */
+    assert(!zizhan_audio_should_deactivate_on_background(true, true, true));
+
+    /* Activation log budget: outermost call (depth==0) logs up to max_logs; nested forwarding never logs */
+    assert(zizhan_audio_should_log_activate(0u, 0u, 8u));
+    assert(zizhan_audio_should_log_activate(0u, 7u, 8u));
+    assert(!zizhan_audio_should_log_activate(0u, 8u, 8u));
+    assert(!zizhan_audio_should_log_activate(1u, 0u, 8u));
+}
+
 int main(void)
 {
     check_constants();
@@ -455,6 +476,7 @@ int main(void)
     check_multi_app_silent_focus_and_interruption();
     check_wake_foreground_activate_retry();
     check_universal_activate_retry_and_reentrancy();
-    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, universal wake activate retry + reentrancy guard, opt-outs remove hooks");
+    check_phase89_c2_background_deactivate_policy();
+    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, universal wake activate retry + reentrancy guard, Phase 89 C2 background deactivate handoff, opt-outs remove hooks");
     return 0;
 }

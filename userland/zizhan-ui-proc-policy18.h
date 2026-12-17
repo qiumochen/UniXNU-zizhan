@@ -45,11 +45,11 @@ static inline bool zizhan_ui18_is_photos_process(const char *name)
     return strcmp(name, "Photos") == 0 || strcmp(name, "MobileSlideShow") == 0;
 }
 
-/* DU-685 & OBS-06: Background media/photo analysis XPC daemons and Spotlight/searchd
- * invoke MetalPerformanceShaders (MPSCNNNeuronLinear initWithDevice:) and abort at
- * MPSKernel.mm:60 on unsupported non-Apple Metal devices. They need ONLY the global
- * _MTLDevice/MPSKernel guard (nb_render_encoder_image) and MUST NOT install
- * UIKit/SpringBoard/AVCapture/outer-display hooks. */
+/* DU-685, OBS-06 & Phase 89: Background media/photo analysis XPC daemons, Spotlight/searchd,
+ * and MediaRemoteUI (lock-screen artwork Gaussian blur) invoke MetalPerformanceShaders
+ * (MPSCNNNeuronLinear / MPSImageGaussianBlur initWithDevice:) and abort at MPSKernel.mm:60
+ * on unsupported non-Apple Metal devices. They need ONLY the global _MTLDevice/MPSKernel
+ * guard (nb_render_encoder_image) and MUST NOT install UIKit/SpringBoard/AVCapture/outer hooks. */
 static inline bool zizhan_ui18_is_media_analysis_process(const char *name)
 {
     if (!name || !name[0]) {
@@ -60,7 +60,8 @@ static inline bool zizhan_ui18_is_media_analysis_process(const char *name)
            strcmp(name, "photoanalysisd") == 0 ||
            strcmp(name, "Spotlight") == 0 ||
            strcmp(name, "searchd") == 0 ||
-           strcmp(name, "corespotlightd") == 0;
+           strcmp(name, "corespotlightd") == 0 ||
+           strcmp(name, "MediaRemoteUI") == 0;
 }
 
 static inline bool zizhan_ui18_is_core_daemon_or_shell(const char *name)

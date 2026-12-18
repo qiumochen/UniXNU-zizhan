@@ -1074,7 +1074,67 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertEqual(res_hau["method"], "revealed_already_unmuted")
             self.assertEqual(taps_hau, [det_h["reveal_tap_xy"]])
 
-            # 9) analyze_stage_klog_safari reports webkit_playback_hits while keeping strict PCM gate
+            # 9) Phase 97C: iPadOS Safari :hover-first -> 1st tap leaves muted popup, 2nd tap unmutes
+            taps_h2: list[tuple[int, int]] = []
+            caps_h2 = [p_muted, p_unmuted]
+            sleeps_h2: list[float] = []
+            res_h2 = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_muted],
+                all_frames=[p_muted],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (caps_h2.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_h2.append(xy),
+                sleep_fn=lambda s: sleeps_h2.append(s),
+            )
+            self.assertTrue(res_h2["detected"] and res_h2["tapped"], res_h2)
+            self.assertTrue(res_h2["hover_second_tap"], res_h2)
+            self.assertNotIn("slider_tap_xy", res_h2)
+            self.assertEqual(res_h2["post_speaker_state"], "unmuted")
+            self.assertEqual(taps_h2, [det_m["tap_xy"], det_m["tap_xy"]])
+            self.assertIn(4.0, sleeps_h2)
+
+            # 10) Phase 97C: iPadOS Safari :hover-first + volume=0 -> 2nd tap still muted, 3rd tap hits volume track (tx, ty-80)
+            taps_h3: list[tuple[int, int]] = []
+            caps_h3 = [p_muted, p_muted, p_unmuted]
+            sleeps_h3: list[float] = []
+            res_h3 = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_muted],
+                all_frames=[p_muted],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (caps_h3.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_h3.append(xy),
+                sleep_fn=lambda s: sleeps_h3.append(s),
+            )
+            self.assertTrue(res_h3["detected"] and res_h3["tapped"], res_h3)
+            self.assertTrue(res_h3["hover_second_tap"], res_h3)
+            expected_slider = (det_m["tap_xy"][0], max(1, det_m["tap_xy"][1] - 80))
+            self.assertEqual(res_h3["slider_tap_xy"], list(expected_slider))
+            self.assertEqual(res_h3["post_speaker_state"], "unmuted")
+            self.assertEqual(taps_h3, [det_m["tap_xy"], det_m["tap_xy"], expected_slider])
+            self.assertIn(4.0, sleeps_h3)
+
+            # 11) Phase 97C Wave 2 catch: muted_toast tap reveals control bar still muted -> chains speaker :hover-first
+            det_toast = self.mod.detect_safari_muted_toast(p_toast)
+            self.assertTrue(det_toast["detected"], det_toast)
+            taps_ts: list[tuple[int, int]] = []
+            caps_ts = [p_muted, p_muted, p_unmuted]
+            sleeps_ts: list[float] = []
+            res_ts = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_toast],
+                all_frames=[p_toast],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (caps_ts.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_ts.append(xy),
+                sleep_fn=lambda s: sleeps_ts.append(s),
+            )
+            self.assertTrue(res_ts["detected"] and res_ts["tapped"], res_ts)
+            self.assertEqual(res_ts["method"], "muted_toast_then_speaker")
+            self.assertTrue(res_ts["hover_second_tap"], res_ts)
+            self.assertEqual(res_ts["post_speaker_state"], "unmuted")
+            self.assertEqual(res_ts["toast_tap_xy"], list(det_toast["tap_xy"]))
+            self.assertEqual(taps_ts, [tuple(det_toast["tap_xy"]), det_m["tap_xy"], det_m["tap_xy"]])
+
+            # 12) analyze_stage_klog_safari reports webkit_playback_hits while keeping strict PCM gate
             saf_amb = self.mod.analyze_stage_klog_safari(ambient_klog)
             self.assertEqual(saf_amb["webkit_playback_hits"], 0)
             self.assertFalse(saf_amb["ok"])

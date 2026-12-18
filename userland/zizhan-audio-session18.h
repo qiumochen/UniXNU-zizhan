@@ -275,6 +275,53 @@ static inline bool zizhan_audio_should_log_activate(unsigned depth, unsigned pre
     return depth == 0u && prev_count < max_logs;
 }
 
+/* Phase 97C (Carbon R12 C2 / OBS-17):
+ * iOS 18 private AVAudioSessionSetActiveOptions bit (1UL << 29 = 0x20000000) passed exclusively
+ * by mediaplaybackd during speculative HTML5/AVPlayer prewarm. When VirtualAudioDevice_Default
+ * ('vdef') is Off (0) with zero active streams, CoreAudio HALS_IOPrewarmManager latches
+ * HALS_IOEngine2 into EngineState::Prewarming (1) without starting ZizhanAudioPlugIn::StartIO,
+ * and mediaplaybackd never calls setActive:NO when Safari backgrounds. Subsequent cold
+ * AudioDeviceStart(vdef, ioProc) calls observe oldEngineState == 1 != 0 in HALS_IOEngine2::_StartIO,
+ * clear needHardwareStart to 0, return noErr without starting hardware IO, and time out in
+ * AQMEIO_Base::AwaitIOCycle(1) after 3.000 s (-66681 / kAudioQueueErr_CannotStart).
+ *
+ * prewarm_mode (from boot-arg zizhan_audio_prewarm=<0|1|2>, default 0):
+ *   0: strip 0x20000000 bit on setActive:YES (default fix)
+ *   1: stock pass-through (single-parameter rollback)
+ *   2: skip pure-prewarm setActive:YES (opts == 0x20000000) in mediaplaybackd,
+ *      and strip 0x20000000 elsewhere
+ */
+#define ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM 0x20000000ul
+
+static inline bool zizhan_audio_should_skip_prewarm_activate(
+    const char *progname,
+    bool active,
+    unsigned long opts,
+    int prewarm_mode)
+{
+    if (!active || prewarm_mode != 2) {
+        return false;
+    }
+    if (opts != ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM) {
+        return false;
+    }
+    if (!progname) {
+        return false;
+    }
+    return strcmp(progname, "mediaplaybackd") == 0;
+}
+
+static inline unsigned long zizhan_audio_effective_activate_options(
+    bool active,
+    unsigned long opts,
+    int prewarm_mode)
+{
+    if (!active || prewarm_mode == 1) {
+        return opts;
+    }
+    return (opts & ~ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM);
+}
+
 #ifdef __cplusplus
 }
 #endif

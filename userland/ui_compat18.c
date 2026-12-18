@@ -5468,6 +5468,8 @@ static OSStatus (*gOrigSecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
 static OSStatus (*gOrigSecItemDelete)(CFDictionaryRef);
 static void (*gOrigAudioPlaySys)(uint32_t);
 static void (*gOrigAudioPlayAlert)(uint32_t);
+static int32_t (*gOrigAudioQueueStart)(void *, const void *);
+static int32_t (*gOrigAudioOutputUnitStart)(void *);
 
 static pthread_mutex_t gKeychainFallbackLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gPolicyInstallLock = PTHREAD_MUTEX_INITIALIZER;
@@ -5760,6 +5762,71 @@ static void zizhan_hook_AudioPlayAlert(uint32_t soundID) {
     if (gOrigAudioPlayAlert) {
         gOrigAudioPlayAlert(soundID);
     }
+}
+
+typedef int32_t (*zizhan_aq_start_fn)(void *inAQ, const void *inStartTime);
+typedef int32_t (*zizhan_au_start_fn)(void *inUnit);
+
+static bool zizhan_audio_probe_enabled(void) {
+    return !boot_option("zizhan_audio_probe=0");
+}
+
+static int32_t zizhan_hook_AudioQueueStart(void *inAQ, const void *inStartTime) {
+    zizhan_aq_start_fn fn = __atomic_load_n(&gOrigAudioQueueStart, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (zizhan_aq_start_fn)dlsym(RTLD_DEFAULT, "AudioQueueStart");
+        if (fn) {
+            __atomic_store_n(&gOrigAudioQueueStart, fn, __ATOMIC_RELEASE);
+        }
+    }
+    if (!fn) {
+        return -50;
+    }
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int32_t rc = fn(inAQ, inStartTime);
+    uint64_t dt_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+    if (zizhan_audio_probe_enabled()) {
+        static _Atomic uint32_t s_aq_logs = 0;
+        uint32_t n = atomic_fetch_add(&s_aq_logs, 1u);
+        if (n < 16u || rc != 0 || dt_ms >= 500ull) {
+            const char *prog = getprogname();
+            fprintf(stderr,
+                    "ZIZHAN_AUDIO_START_PROBE: %s fn=AudioQueueStart rc=%d (0x%x) dt_ms=%llu avas_active=%d\n",
+                    prog ? prog : "?", (int)rc, (unsigned int)rc,
+                    (unsigned long long)dt_ms,
+                    atomic_load(&gAudioSessionActive) ? 1 : 0);
+        }
+    }
+    return rc;
+}
+
+static int32_t zizhan_hook_AudioOutputUnitStart(void *inUnit) {
+    zizhan_au_start_fn fn = __atomic_load_n(&gOrigAudioOutputUnitStart, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (zizhan_au_start_fn)dlsym(RTLD_DEFAULT, "AudioOutputUnitStart");
+        if (fn) {
+            __atomic_store_n(&gOrigAudioOutputUnitStart, fn, __ATOMIC_RELEASE);
+        }
+    }
+    if (!fn) {
+        return -50;
+    }
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int32_t rc = fn(inUnit);
+    uint64_t dt_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
+    if (zizhan_audio_probe_enabled()) {
+        static _Atomic uint32_t s_au_logs = 0;
+        uint32_t n = atomic_fetch_add(&s_au_logs, 1u);
+        if (n < 16u || rc != 0 || dt_ms >= 500ull) {
+            const char *prog = getprogname();
+            fprintf(stderr,
+                    "ZIZHAN_AUDIO_START_PROBE: %s fn=AudioOutputUnitStart rc=%d (0x%x) dt_ms=%llu avas_active=%d\n",
+                    prog ? prog : "?", (int)rc, (unsigned int)rc,
+                    (unsigned long long)dt_ms,
+                    atomic_load(&gAudioSessionActive) ? 1 : 0);
+        }
+    }
+    return rc;
 }
 
 static id zizhan_app_group_url(id self, SEL _cmd, id groupId) {
@@ -6203,14 +6270,40 @@ static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
     return ok;
 }
 
+static int zizhan_audio_prewarm_mode(void) {
+    if (boot_option("zizhan_audio_prewarm=1")) {
+        return 1;
+    }
+    if (boot_option("zizhan_audio_prewarm=2")) {
+        return 2;
+    }
+    return 0;
+}
+
 static BOOL zizhan_avas_set_active_options(id self, SEL _cmd, BOOL active, unsigned long opts, id *err) {
     IMP orig = __atomic_load_n(&gOrigAudioSetActiveOptions, __ATOMIC_ACQUIRE);
+    const char *prog = getprogname();
+    const int prewarm_mode = zizhan_audio_prewarm_mode();
+    if (zizhan_audio_should_skip_prewarm_activate(prog, active != NO, opts, prewarm_mode)) {
+        if (err) {
+            *err = nil;
+        }
+        static _Atomic unsigned s_skip_logs = 0;
+        if (atomic_fetch_add(&s_skip_logs, 1u) < 16u) {
+            fprintf(stderr,
+                    "ZIZHAN_AUDIO_SESSION: %s setActive=1 opts=0x0 ok=1 err=0 skipped_prewarm=1 raw_opts=0x%lx mode=%d\n",
+                    prog ? prog : "?", opts, prewarm_mode);
+        }
+        return YES;
+    }
+    const unsigned long eff_opts =
+        zizhan_audio_effective_activate_options(active != NO, opts, prewarm_mode);
     id localErr = nil;
     id *ep = err ? err : &localErr;
     const unsigned depth = gAudioActivateDepth;
     gAudioActivateDepth++;
     BOOL ok = orig
-                  ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))orig)(self, _cmd, active, opts, ep)
+                  ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))orig)(self, _cmd, active, eff_opts, ep)
                   : YES;
     gAudioActivateDepth--;
     long code = ok ? 0l : zizhan_avas_err_code(*ep);
@@ -6220,20 +6313,27 @@ static BOOL zizhan_avas_set_active_options(id self, SEL _cmd, BOOL active, unsig
         *ep = nil;
         gAudioActivateDepth++;
         ok = orig
-                 ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))orig)(self, _cmd, active, opts, ep)
+                 ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))orig)(self, _cmd, active, eff_opts, ep)
                  : YES;
         gAudioActivateDepth--;
         const long code2 = ok ? 0l : zizhan_avas_err_code(*ep);
         fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s retry_activate opts=0x%lx err=%ld -> ok=%d err2=%ld\n",
-                getprogname(), opts, code, ok ? 1 : 0, code2);
+                prog ? prog : "?", eff_opts, code, ok ? 1 : 0, code2);
         code = code2;
     }
     if (depth == 0u) {
         zizhan_avas_note_active(active != NO, ok != NO);
         const unsigned prev = atomic_fetch_add(&gAudioActivateLogs, 1u);
-        if (zizhan_audio_should_log_activate(depth, prev, 8u)) {
+        if (eff_opts != opts) {
+            static _Atomic unsigned s_strip_logs = 0;
+            if (atomic_fetch_add(&s_strip_logs, 1u) < 32u || !ok) {
+                fprintf(stderr,
+                        "ZIZHAN_AUDIO_SESSION: %s setActive=%d opts=0x%lx ok=%d err=%ld prewarm_stripped=0x%lx->0x%lx\n",
+                        prog ? prog : "?", active ? 1 : 0, eff_opts, ok ? 1 : 0, code, opts, eff_opts);
+            }
+        } else if (zizhan_audio_should_log_activate(depth, prev, 8u)) {
             fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s setActive=%d opts=0x%lx ok=%d err=%ld\n",
-                    getprogname(), active ? 1 : 0, opts, ok ? 1 : 0, code);
+                    prog ? prog : "?", active ? 1 : 0, eff_opts, ok ? 1 : 0, code);
         }
     }
     return ok;
@@ -6504,6 +6604,10 @@ static void zizhan_rebind_image_got(const struct mach_header *header, intptr_t s
                             repl = (void *)zizhan_hook_AudioPlaySys;
                         } else if (!strcmp(sname, "_AudioServicesPlayAlertSound")) {
                             repl = (void *)zizhan_hook_AudioPlayAlert;
+                        } else if (!strcmp(sname, "_AudioQueueStart") && zizhan_audio_probe_enabled()) {
+                            repl = (void *)zizhan_hook_AudioQueueStart;
+                        } else if (!strcmp(sname, "_AudioOutputUnitStart") && zizhan_audio_probe_enabled()) {
+                            repl = (void *)zizhan_hook_AudioOutputUnitStart;
                         }
                         if (repl && ptrs[k] != repl) {
                             const vm_address_t pg = (vm_address_t)(&ptrs[k]) & ~((vm_address_t)vm_page_size - 1u);
@@ -6796,6 +6900,10 @@ static void zizhan_app_sandbox_compat_policy(void) {
         if (atb) {
             gOrigAudioPlaySys   = dlsym(atb, "AudioServicesPlaySystemSound");
             gOrigAudioPlayAlert = dlsym(atb, "AudioServicesPlayAlertSound");
+            __atomic_store_n(&gOrigAudioQueueStart, (zizhan_aq_start_fn)dlsym(atb, "AudioQueueStart"),
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&gOrigAudioOutputUnitStart, (zizhan_au_start_fn)dlsym(atb, "AudioOutputUnitStart"),
+                             __ATOMIC_RELEASE);
         }
     });
 

@@ -475,6 +475,34 @@ static void check_phase89_c2_background_deactivate_policy(void)
     assert(!zizhan_audio_should_log_activate(1u, 0u, 8u));
 }
 
+static void check_phase97c_prewarm_latch_policy(void)
+{
+    /* Phase 97C (Carbon R12 C2 / OBS-17): mediaplaybackd 0x20000000 prewarm stripping & mode=0/1/2 matrix. */
+    assert(ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM == 0x20000000ul);
+
+    /* mode=0 (default): strip 0x20000000 on setActive:YES while preserving NotifyOthers and setActive:NO. */
+    assert(zizhan_audio_effective_activate_options(true, 0x20000000ul, 0) == 0x0ul);
+    assert(zizhan_audio_effective_activate_options(true, 0x20000001ul, 0) == 0x1ul);
+    assert(zizhan_audio_effective_activate_options(false, 0x1ul, 0) == 0x1ul);
+    assert(zizhan_audio_effective_activate_options(false, 0x20000000ul, 0) == 0x20000000ul);
+    assert(!zizhan_audio_should_skip_prewarm_activate("mediaplaybackd", true, 0x20000000ul, 0));
+
+    /* mode=1 (single-parameter rollback): stock pass-through. */
+    assert(zizhan_audio_effective_activate_options(true, 0x20000000ul, 1) == 0x20000000ul);
+    assert(zizhan_audio_effective_activate_options(true, 0x20000001ul, 1) == 0x20000001ul);
+    assert(!zizhan_audio_should_skip_prewarm_activate("mediaplaybackd", true, 0x20000000ul, 1));
+
+    /* mode=2 (R12-B fallback): skip mediaplaybackd pure 0x20000000 prewarm, strip 0x20000000 elsewhere. */
+    assert(zizhan_audio_should_skip_prewarm_activate("mediaplaybackd", true, 0x20000000ul, 2));
+    assert(!zizhan_audio_should_skip_prewarm_activate("mediaplaybackd", true, 0x0ul, 2));
+    assert(!zizhan_audio_should_skip_prewarm_activate("mediaplaybackd", true, 0x20000001ul, 2));
+    assert(!zizhan_audio_should_skip_prewarm_activate("mediaplaybackd", false, 0x20000000ul, 2));
+    assert(!zizhan_audio_should_skip_prewarm_activate("bili-universal", true, 0x20000000ul, 2));
+    assert(!zizhan_audio_should_skip_prewarm_activate(NULL, true, 0x20000000ul, 2));
+    assert(zizhan_audio_effective_activate_options(true, 0x20000000ul, 2) == 0x0ul);
+    assert(zizhan_audio_effective_activate_options(true, 0x20000001ul, 2) == 0x1ul);
+}
+
 int main(void)
 {
     check_constants();
@@ -488,6 +516,7 @@ int main(void)
     check_wake_foreground_activate_retry();
     check_universal_activate_retry_and_reentrancy();
     check_phase89_c2_background_deactivate_policy();
-    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, universal wake activate retry + reentrancy guard, Phase 89 C2 background deactivate handoff, opt-outs remove hooks");
+    check_phase97c_prewarm_latch_policy();
+    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, universal wake activate retry + reentrancy guard, Phase 89 C2 background deactivate handoff, Phase 97C prewarm latch strip/skip, opt-outs remove hooks");
     return 0;
 }

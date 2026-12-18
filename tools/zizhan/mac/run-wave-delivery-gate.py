@@ -991,6 +991,55 @@ def ensure_safari_unmuted(
     frames_recent = list(recent_frames or [])
     frames_all = list(all_frames) if all_frames is not None else list(frames_recent)
 
+    def _tap_speaker_with_hover_fallback(raw_xy: tuple[Any, Any]) -> dict[str, Any]:
+        tx, ty = int(raw_xy[0]), int(raw_xy[1])
+        tap_fn((tx, ty))
+        sleep_fn(1.5)
+        p_after, _ = capture_fn("02-safari-08-unmuted.png")
+        post_icon = detect_safari_muted_speaker_icon(p_after)
+        hover_second_tap = False
+        slider_tap_xy: list[int] | None = None
+        extra_taps: list[list[int]] = []
+
+        if post_icon.get("speaker_state") == "muted":
+            # iPadOS Safari :hover-first: 1st tap expands the vertical volume popup
+            # (volume=0) without firing click; send a 2nd tap on the same speaker icon.
+            tap_fn((tx, ty))
+            hover_second_tap = True
+            extra_taps.append([tx, ty])
+            sleep_fn(1.5)
+            p_after, _ = capture_fn("02-safari-08b-unmuted-click2.png")
+            post_icon = detect_safari_muted_speaker_icon(p_after)
+
+            if post_icon.get("speaker_state") == "muted":
+                # Page remembered volume=0: tap ~75% up the vertical volume track
+                # directly above the speaker icon (e.g. (500, 500) for (500, 580)).
+                sy = max(1, ty - 80)
+                tap_fn((tx, sy))
+                slider_tap_xy = [tx, sy]
+                extra_taps.append([tx, sy])
+                sleep_fn(1.5)
+                p_after, _ = capture_fn("02-safari-08c-unmuted-slider.png")
+                post_icon = detect_safari_muted_speaker_icon(p_after)
+
+            # Allow WebKit.GPU to promote AVAudioSession to Playback and stream PCM.
+            sleep_fn(4.0)
+        else:
+            # First tap already unmuted (or hid bar); wait remaining settle window.
+            sleep_fn(2.5)
+
+        out_extra: dict[str, Any] = {
+            "tap_xy": [tx, ty],
+            "post_speaker_state": post_icon.get("speaker_state"),
+            "post_shot": p_after.name,
+            "hover_second_tap": hover_second_tap,
+        }
+        if slider_tap_xy is not None:
+            out_extra["slider_tap_xy"] = slider_tap_xy
+        if extra_taps:
+            out_extra["extra_taps"] = extra_taps
+        return out_extra
+
     # 1. Inspect recent frames (newest first) for muted toast or visible speaker icon state
     latest_icon: dict[str, Any] | None = None
     latest_icon_frame = ""
@@ -1002,6 +1051,18 @@ def ensure_safari_unmuted(
             sleep_fn(4.0)
             p_after, _ = capture_fn("02-safari-08-unmuted.png")
             post_icon = detect_safari_muted_speaker_icon(p_after)
+            if post_icon.get("speaker_state") == "muted":
+                spk_xy = tuple(post_icon.get("tap_xy") or SAFARI_SPEAKER_UNMUTE_TAP)
+                res_spk = _tap_speaker_with_hover_fallback(spk_xy)
+                return {
+                    **mt,
+                    "detected": True,
+                    "tapped": True,
+                    "method": "muted_toast_then_speaker",
+                    "source_frame": pf.name,
+                    "toast_tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
+                    **res_spk,
+                }
             return {
                 **mt,
                 "detected": True,
@@ -1018,19 +1079,14 @@ def ensure_safari_unmuted(
             latest_icon_frame = pf.name
         if ic.get("detected"):
             tap_xy = tuple(ic.get("tap_xy") or SAFARI_SPEAKER_UNMUTE_TAP)
-            tap_fn((int(tap_xy[0]), int(tap_xy[1])))
-            sleep_fn(4.0)
-            p_after, _ = capture_fn("02-safari-08-unmuted.png")
-            post_icon = detect_safari_muted_speaker_icon(p_after)
+            res_tap = _tap_speaker_with_hover_fallback(tap_xy)
             return {
                 **ic,
                 "detected": True,
                 "tapped": True,
                 "method": "speaker_icon_muted",
                 "source_frame": pf.name,
-                "tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
-                "post_speaker_state": post_icon.get("speaker_state"),
-                "post_shot": p_after.name,
+                **res_tap,
             }
 
     # 2. If the latest frame already shows the unmuted 🔊 icon, never tap
@@ -1096,10 +1152,7 @@ def ensure_safari_unmuted(
     rev_icon = detect_safari_muted_speaker_icon(p_rev)
     if rev_icon.get("detected"):
         tap_xy = tuple(rev_icon.get("tap_xy") or SAFARI_SPEAKER_UNMUTE_TAP)
-        tap_fn((int(tap_xy[0]), int(tap_xy[1])))
-        sleep_fn(4.0)
-        p_after, _ = capture_fn("02-safari-08-unmuted.png")
-        post_icon = detect_safari_muted_speaker_icon(p_after)
+        res_tap = _tap_speaker_with_hover_fallback(tap_xy)
         return {
             **rev_icon,
             "detected": True,
@@ -1111,9 +1164,7 @@ def ensure_safari_unmuted(
             "prior_toast_frame": prior_toast_frame,
             "webkit_playback_seen": webkit_playback_seen,
             "source_frame": p_rev.name,
-            "tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
-            "post_speaker_state": post_icon.get("speaker_state"),
-            "post_shot": p_after.name,
+            **res_tap,
         }
 
     return {

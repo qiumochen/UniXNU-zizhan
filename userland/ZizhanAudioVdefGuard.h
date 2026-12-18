@@ -81,6 +81,93 @@ static inline bool zizhan_vdef_uid_is_virtual(const char *uid)
     return strncmp(uid, kPrefix, sizeof(kPrefix) - 1u) == 0;
 }
 
+/* Phase 98C: Physical HAL device exclusion & generalized hidden/visible device drain gate.
+ * Any non-physical AudioDevice (including hidden dOut=47, VirtualAudioDevice_*, VAD * AggDev)
+ * stuck at goin != 0 while physical HAL is idle (gIoUsers == 0) is eligible for bounded drain. */
+static inline bool zizhan_hdev_is_physical_codec_uid(const char *uid)
+{
+    if (!uid) {
+        return false;
+    }
+    return strcmp(uid, "Codec") == 0 || strcmp(uid, "ZizhanAudioDevice") == 0;
+}
+
+static inline bool zizhan_hdev_should_drain(const char *uid, uint32_t goin)
+{
+    if (goin == 0u || !uid) {
+        return false;
+    }
+    return !zizhan_hdev_is_physical_codec_uid(uid);
+}
+
+static inline bool zizhan_hal_id_list_contains(const uint32_t *list, uint32_t count, uint32_t id)
+{
+    if (!list) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (list[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool zizhan_hal_id_list_add(uint32_t *list, uint32_t *count, uint32_t cap, uint32_t id)
+{
+    if (!list || !count || id == 0u || *count >= cap) {
+        return false;
+    }
+    if (zizhan_hal_id_list_contains(list, *count, id)) {
+        return false;
+    }
+    list[*count] = id;
+    (*count)++;
+    return true;
+}
+
+static inline void zizhan_hal_id_list_sort(uint32_t *list, uint32_t count)
+{
+    if (!list || count < 2u) {
+        return;
+    }
+    for (uint32_t i = 1u; i < count; ++i) {
+        const uint32_t key = list[i];
+        uint32_t j = i;
+        while (j > 0u && list[j - 1u] > key) {
+            list[j] = list[j - 1u];
+            j--;
+        }
+        list[j] = key;
+    }
+}
+
+#define ZIZHAN_HAL_FNV1A_OFFSET 14695981039346656037ull
+#define ZIZHAN_HAL_FNV1A_PRIME  1099511628211ull
+
+static inline uint64_t zizhan_hal_hash_mix_u32(uint64_t h, uint32_t v)
+{
+    for (unsigned i = 0u; i < 4u; ++i) {
+        h ^= (uint64_t)((v >> (i * 8u)) & 0xffu);
+        h *= ZIZHAN_HAL_FNV1A_PRIME;
+    }
+    return h;
+}
+
+static inline uint64_t zizhan_hal_hash_mix_str(uint64_t h, const char *s)
+{
+    if (!s) {
+        return zizhan_hal_hash_mix_u32(h, 0u);
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        h ^= (uint64_t)(*p);
+        h *= ZIZHAN_HAL_FNV1A_PRIME;
+    }
+    h ^= 0xffull;
+    h *= ZIZHAN_HAL_FNV1A_PRIME;
+    return h;
+}
+
 static inline bool zizhan_hal_dump_budget_allow(uint32_t *counter, uint32_t limit)
 {
     if (!counter || *counter >= limit) {

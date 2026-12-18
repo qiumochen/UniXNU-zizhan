@@ -5788,9 +5788,11 @@ static void zizhan_log_audio_start_route(void *inAQ, int32_t rc) {
     const char *out_port = "?";
     const char *out_uid = "?";
     int other = -1;
+    int sec_sil = -1;
     double sr = -1.0;
     double io_ms = -1.0;
     double vol = -1.0;
+    double out_lat = -1.0;
     char aq_dev_buf[96] = "n/a";
     unsigned int aq_run = 0u;
     if (inAQ) {
@@ -5855,6 +5857,11 @@ static void zizhan_log_audio_start_route(void *inAQ, int32_t rc) {
             if (mOther && method_abi(mOther, "Bc", 0, "")) {
                 other = ((BOOL(*)(id, SEL))objc_msgSend)(avas, sOther) ? 1 : 0;
             }
+            SEL sSecSil = sel_registerName("secondaryAudioShouldBeSilencedHint");
+            Method mSecSil = ac ? class_getInstanceMethod(ac, sSecSil) : NULL;
+            if (mSecSil && method_abi(mSecSil, "Bc", 0, "")) {
+                sec_sil = ((BOOL(*)(id, SEL))objc_msgSend)(avas, sSecSil) ? 1 : 0;
+            }
             SEL sSr = sel_registerName("sampleRate");
             Method mSr = ac ? class_getInstanceMethod(ac, sSr) : NULL;
             if (mSr && method_abi(mSr, "d", 0, "")) {
@@ -5869,6 +5876,11 @@ static void zizhan_log_audio_start_route(void *inAQ, int32_t rc) {
             Method mVol = ac ? class_getInstanceMethod(ac, sVol) : NULL;
             if (mVol && method_abi(mVol, "f", 0, "")) {
                 vol = (double)((float(*)(id, SEL))objc_msgSend)(avas, sVol);
+            }
+            SEL sOutLat = sel_registerName("outputLatency");
+            Method mOutLat = ac ? class_getInstanceMethod(ac, sOutLat) : NULL;
+            if (mOutLat && method_abi(mOutLat, "d", 0, "")) {
+                out_lat = ((double(*)(id, SEL))objc_msgSend)(avas, sOutLat);
             }
             SEL sRoute = sel_registerName("currentRoute");
             Method mRoute = ac ? class_getInstanceMethod(ac, sRoute) : NULL;
@@ -5913,9 +5925,9 @@ static void zizhan_log_audio_start_route(void *inAQ, int32_t rc) {
         }
     }
     fprintf(stderr,
-            "ZIZHAN_AUDIO_START_ROUTE: %s rc=%d cat=%s mode=%s out_port=%s out_uid=%s other=%d aq_dev=%s aq_run=%u sr=%.0f io_ms=%.2f vol=%.2f\n",
+            "ZIZHAN_AUDIO_START_ROUTE: %s rc=%d cat=%s mode=%s out_port=%s out_uid=%s other=%d aq_dev=%s aq_run=%u sr=%.0f io_ms=%.2f vol=%.2f sec_sil=%d out_lat=%.3f\n",
             prog ? prog : "?", (int)rc, cat, mode, out_port, out_uid, other,
-            aq_dev_buf, aq_run, sr, io_ms, vol);
+            aq_dev_buf, aq_run, sr, io_ms, vol, sec_sil, out_lat);
     objc_autoreleasePoolPop(pool);
 }
 

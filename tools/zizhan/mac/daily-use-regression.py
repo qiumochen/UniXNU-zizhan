@@ -22,12 +22,14 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from typing import Any
 
 
@@ -59,6 +61,144 @@ UNATTENDED_FORBIDDEN_TOKENS = (
     "zizhan_haptics_dry=0",
     "zizhan_tone_x=1",
 )
+
+# DarwinBoot24 BootArgs.h hard command-line limit (< 1024 B) and XNU patch 0035
+# /chosen/zizhan-boot-args sysctl buffer bound (<= 1020 B excluding single trailing NUL).
+MAX_DARWINBOOT_CMDLINE_BYTES = 1023
+MAX_CHOSEN_BOOT_ARGS_BYTES = 1020
+VALID_AUDIO_PREWARM_VALUES = frozenset({0, 1, 2})
+
+UNATTENDED_NONZERO_FORBIDDEN_KEYS = frozenset({
+    "zizhan_audio_attended",
+    "zizhan_user_present",
+    "zizhan_tone_x",
+    "zizhan_pulse_hold",
+    "zizhan_tone_repeat",
+})
+
+UNATTENDED_ZERO_FORBIDDEN_KEYS = frozenset({
+    "zizhan_pulse_dry",
+    "zizhan_haptics_dry",
+})
+
+
+def _canonical_bootarg_key(token: str) -> str:
+    """Normalize a boot-arg token key matching XNU PE_parse_boot_argn / zizhan_boot_guards."""
+    key = token.split("=", 1)[0]
+    if key.startswith("-") and key != "-v" and not key.startswith("-apfs"):
+        return key[1:]
+    return key
+
+
+def _parse_bootarg_u32(token: str) -> tuple[bool, int | None]:
+    """Parse an XNU integer boot-arg token (bare flag -> 1, dec/hex/oct with optional sign)."""
+    if "=" not in token:
+        return True, 1
+    raw = token.split("=", 1)[1].strip()
+    if not raw:
+        return False, None
+    neg = raw.startswith("-")
+    body = raw[1:] if raw[:1] in "+-" else raw
+    if not body:
+        return False, None
+    try:
+        if body.startswith(("0x", "0X")):
+            val = int(body, 16)
+        elif body.startswith("0") and len(body) > 1 and body.isdigit():
+            val = int(body, 8)
+        else:
+            val = int(body, 10)
+    except ValueError:
+        return False, None
+    if neg:
+        val = -val
+    return True, val & 0xFFFFFFFF
+
+
+def _extract_unixnu_toml_args(toml_text: str) -> list[str]:
+    """Extract all `args` strings from a unixnu.toml document (with regex fallback for snippets)."""
+    found: list[str] = []
+    try:
+        parsed = tomllib.loads(toml_text)
+    except tomllib.TOMLDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        entries = parsed.get("entry")
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("args"), str):
+                    found.append(entry["args"])
+        if isinstance(parsed.get("args"), str):
+            found.append(parsed["args"])
+    if not found:
+        for m in re.finditer(r'\bargs\s*=\s*"([^"\r\n]*)"', toml_text):
+            found.append(m.group(1))
+    return found
+
+
+def _validate_chosen_blob_bytes(raw: bytes, source: str) -> tuple[bool, str, str]:
+    """Validate /chosen zizhan-boot-args byte length (<= 1020 B) and NUL framing."""
+    body = raw[:-1] if raw.endswith(b"\x00") else raw
+    if b"\x00" in body:
+        return False, f"refused /chosen zizhan-boot-args with embedded NUL byte in {source}", ""
+    if len(body) > MAX_CHOSEN_BOOT_ARGS_BYTES:
+        return (
+            False,
+            f"refused /chosen zizhan-boot-args exceeding {MAX_CHOSEN_BOOT_ARGS_BYTES} B ({len(body)} B) in {source}",
+            "",
+        )
+    return True, "ok", body.decode("utf-8", errors="ignore")
+
+
+def _validate_bootarg_tokens(tokens: list[str], source: str) -> tuple[bool, str]:
+    """Validate unattended silence invariants, zizhan_audio_prewarm bounds, and duplicate keys."""
+    seen: dict[str, str] = {}
+    for tok in tokens:
+        key = _canonical_bootarg_key(tok)
+        if key in UNATTENDED_NONZERO_FORBIDDEN_KEYS:
+            ok_num, val = _parse_bootarg_u32(tok)
+            if (not ok_num) or val != 0:
+                return False, f"refused forbidden unattended token '{tok}' in {source}"
+        if key in UNATTENDED_ZERO_FORBIDDEN_KEYS:
+            ok_num, val = _parse_bootarg_u32(tok)
+            if (not ok_num) or val == 0:
+                return False, f"refused forbidden unattended token '{tok}' in {source}"
+        if key == "zizhan_audio_prewarm":
+            if "=" not in tok:
+                return False, f"refused bare zizhan_audio_prewarm flag '{tok}' (expected 0/1/2) in {source}"
+            ok_num, val = _parse_bootarg_u32(tok)
+            if (not ok_num) or val not in VALID_AUDIO_PREWARM_VALUES:
+                return False, f"refused out-of-range zizhan_audio_prewarm token '{tok}' (expected 0/1/2) in {source}"
+        if key in seen:
+            prev = seen[key]
+            if prev != tok:
+                return (
+                    False,
+                    f"refused conflicting duplicate boot-arg key '{key}' ('{prev}' vs '{tok}') in {source}",
+                )
+            return False, f"refused duplicate boot-arg key '{key}' ('{tok}') in {source}"
+        seen[key] = tok
+    return True, "ok"
+
+
+def _iter_embedded_adt_chosen_bootargs(raw: bytes) -> list[tuple[int, bytes]]:
+    """Yield `(declared_len, raw_value)` for embedded ADT /chosen zizhan-boot-args properties."""
+    adt_key = b"zizhan-boot-args" + (b"\x00" * 16)
+    found: list[tuple[int, bytes]] = []
+    pos = 0
+    while True:
+        idx = raw.find(adt_key, pos)
+        if idx < 0:
+            break
+        pos = idx + 1
+        len_off = idx + 32
+        if len_off + 4 > len(raw):
+            continue
+        val_len = struct.unpack_from("<I", raw, len_off)[0] & 0x7FFFFFFF
+        if val_len == 0 or len_off + 4 + val_len > len(raw):
+            continue
+        found.append((val_len, raw[len_off + 4 : len_off + 4 + val_len]))
+    return found
 
 MODE_SPECS: dict[str, dict[str, Any]] = {
     "smoke": {
@@ -271,38 +411,73 @@ SOAK_FORBIDDEN_BOOTARG_TOKENS = (
 
 def check_soak_image_bootargs(image_path: Path, *, require_metadata: bool = False) -> tuple[bool, str]:
     """Verify packaged soak/wave silent images include debugd and dry-silence flags, and never disable default-ON sleep (DU-635/DU-755)."""
-    import re as _re
-
     out_dir = image_path.parent if image_path.is_file() else image_path
-    inspect_files = [
-        out_dir / "stage/EFI/UniXNU/unixnu.toml",
-        out_dir.parent / f"{out_dir.name}.chosen-bootargs.txt",
-    ]
-    existing = [fp for fp in inspect_files if fp.is_file()]
+    toml_file = out_dir / "stage/EFI/UniXNU/unixnu.toml"
+    chosen_file = out_dir.parent / f"{out_dir.name}.chosen-bootargs.txt"
+    existing = [fp for fp in (toml_file, chosen_file) if fp.is_file()]
     if not existing:
         if require_metadata:
             return False, f"missing unixnu.toml and .chosen-bootargs.txt metadata for {out_dir.name}"
         return True, "ok (no metadata files)"
 
-    tokens: set[str] = set()
-    for fp in existing:
-        txt = fp.read_text(encoding="utf-8", errors="ignore").replace("\x00", " ")
-        for tok in _re.split(r'[\s"\']+', txt):
-            if tok:
-                tokens.add(tok)
+    ordered_tokens: list[str] = []
+    if toml_file.is_file():
+        toml_txt = toml_file.read_text(encoding="utf-8", errors="ignore")
+        toml_args = _extract_unixnu_toml_args(toml_txt)
+        if toml_args:
+            for args_str in toml_args:
+                ordered_tokens.extend(args_str.split())
+        else:
+            for tok in re.split(r'[\s"\']+', toml_txt.replace("\x00", " ")):
+                if tok:
+                    ordered_tokens.append(tok)
+    if chosen_file.is_file():
+        raw_chosen = chosen_file.read_bytes()
+        ok_chosen, msg_chosen, chosen_txt = _validate_chosen_blob_bytes(raw_chosen, chosen_file.name)
+        if not ok_chosen:
+            return False, msg_chosen
+        ordered_tokens.extend(chosen_txt.split())
 
-    missing = [tok for tok in SOAK_REQUIRED_BOOTARG_TOKENS if tok not in tokens]
+    ok_toks, msg_toks = _validate_bootarg_tokens(ordered_tokens, out_dir.name)
+    if not ok_toks:
+        return False, msg_toks
+
+    by_key: dict[str, list[str]] = {}
+    for tok in ordered_tokens:
+        by_key.setdefault(_canonical_bootarg_key(tok), []).append(tok)
+
+    missing: list[str] = []
+    for req_tok in SOAK_REQUIRED_BOOTARG_TOKENS:
+        req_key = _canonical_bootarg_key(req_tok)
+        vals = by_key.get(req_key) or []
+        if not vals:
+            missing.append(req_tok)
+            continue
+        for vtok in vals:
+            ok_num, num = _parse_bootarg_u32(vtok)
+            if (not ok_num) or num == 0:
+                missing.append(req_tok)
+                break
     if missing:
         return (
             False,
             f"refused soak/wave image missing required canonical boot-arg(s) {', '.join(missing)} in {out_dir.name}",
         )
-    forbidden = [tok for tok in SOAK_FORBIDDEN_BOOTARG_TOKENS if tok in tokens]
+
+    forbidden: list[str] = []
+    for forb_tok in SOAK_FORBIDDEN_BOOTARG_TOKENS:
+        forb_key = _canonical_bootarg_key(forb_tok)
+        for vtok in by_key.get(forb_key) or []:
+            ok_num, num = _parse_bootarg_u32(vtok)
+            if (not ok_num) or num == 0:
+                forbidden.append(forb_tok)
+                break
     if forbidden:
         return (
             False,
             f"refused soak/wave image disabling default-ON daily sleep via {', '.join(forbidden)} in {out_dir.name}",
         )
+
     adt_file = out_dir / "stage/EFI/UniXNU/kernel.macho.adt"
     if adt_file.is_file() and b"zizhan-dbg-token" not in adt_file.read_bytes():
         return (
@@ -313,23 +488,55 @@ def check_soak_image_bootargs(image_path: Path, *, require_metadata: bool = Fals
 
 
 def check_unattended_image_safe(image_path: Path) -> tuple[bool, str]:
-    """Verify an image directory/file does not enable attended audio/haptics flags."""
+    """Verify an image directory/file does not enable attended audio/haptics flags or violate boot-arg bounds."""
     name_l = str(image_path).lower()
     if "attended" in Path(name_l).name or "attended" in image_path.parent.name.lower():
         return False, f"refused attended image path in unattended mode: {image_path.name}"
 
     out_dir = image_path.parent if image_path.is_file() else image_path
-    inspect_files = [
-        out_dir / "stage/EFI/UniXNU/unixnu.toml",
-        out_dir.parent / f"{out_dir.name}.chosen-bootargs.txt",
-    ]
-    for fp in inspect_files:
-        if not fp.is_file():
-            continue
-        txt = fp.read_text(encoding="utf-8", errors="ignore")
-        for tok in UNATTENDED_FORBIDDEN_TOKENS:
-            if tok in txt:
-                return False, f"refused forbidden unattended token '{tok}' in {fp.name}"
+    toml_file = out_dir / "stage/EFI/UniXNU/unixnu.toml"
+    chosen_file = out_dir.parent / f"{out_dir.name}.chosen-bootargs.txt"
+
+    toml_tokens: list[str] = []
+    if toml_file.is_file():
+        toml_txt = toml_file.read_text(encoding="utf-8", errors="ignore")
+        toml_args = _extract_unixnu_toml_args(toml_txt)
+        if toml_args:
+            for args_str in toml_args:
+                cmd_len = len(args_str.encode("utf-8"))
+                if cmd_len > MAX_DARWINBOOT_CMDLINE_BYTES:
+                    return (
+                        False,
+                        f"refused DarwinBoot cmdline exceeding {MAX_DARWINBOOT_CMDLINE_BYTES} B ({cmd_len} B) in {toml_file.name}",
+                    )
+                toks = args_str.split()
+                ok_toks, msg_toks = _validate_bootarg_tokens(toks, toml_file.name)
+                if not ok_toks:
+                    return False, msg_toks
+                toml_tokens.extend(toks)
+        else:
+            fallback_toks = [t for t in re.split(r'[\s"\']+', toml_txt.replace("\x00", " ")) if t]
+            ok_toks, msg_toks = _validate_bootarg_tokens(fallback_toks, toml_file.name)
+            if not ok_toks:
+                return False, msg_toks
+
+    chosen_tokens: list[str] = []
+    if chosen_file.is_file():
+        raw_chosen = chosen_file.read_bytes()
+        ok_chosen, msg_chosen, chosen_txt = _validate_chosen_blob_bytes(raw_chosen, chosen_file.name)
+        if not ok_chosen:
+            return False, msg_chosen
+        chosen_tokens = chosen_txt.split()
+        ok_toks, msg_toks = _validate_bootarg_tokens(chosen_tokens, chosen_file.name)
+        if not ok_toks:
+            return False, msg_toks
+
+    if toml_tokens and chosen_tokens:
+        ok_comb, msg_comb = _validate_bootarg_tokens(
+            toml_tokens + chosen_tokens, f"{toml_file.name}+{chosen_file.name}"
+        )
+        if not ok_comb:
+            return False, msg_comb
 
     adt_file = out_dir / "stage/EFI/UniXNU/kernel.macho.adt"
     if adt_file.is_file():
@@ -342,35 +549,51 @@ def check_unattended_image_safe(image_path: Path) -> tuple[bool, str]:
                 False,
                 f"refused truncated ADT ({len(raw)} B < {MIN_FULL_ADT_BYTES} B; missing sensors/BT blobs): {adt_file.name}",
             )
+        for _vlen, val_bytes in _iter_embedded_adt_chosen_bootargs(raw):
+            ok_zba, msg_zba, zba_txt = _validate_chosen_blob_bytes(val_bytes, f"{adt_file.name} chosen zizhan-boot-args")
+            if not ok_zba:
+                return False, msg_zba
+            ok_toks, msg_toks = _validate_bootarg_tokens(zba_txt.split(), f"{adt_file.name} chosen zizhan-boot-args")
+            if not ok_toks:
+                return False, msg_toks
 
     if image_path.is_file():
-        import re as _re
         img_raw = image_path.read_bytes()
         # Scan only embedded unixnu.toml args="..." strings, not kernel .rodata literals (e.g. help/log strings).
-        for m in _re.finditer(rb'args\s*=\s*"([^"\r\n]+)"', img_raw):
+        img_args_lists: list[list[str]] = []
+        for m in re.finditer(rb'\bargs\s*=\s*"([^"\r\n]+)"', img_raw):
             args_txt = m.group(1).decode("utf-8", errors="ignore")
-            for tok in UNATTENDED_FORBIDDEN_TOKENS:
-                if tok in args_txt:
-                    return False, f"refused forbidden unattended token '{tok}' in {image_path.name} args"
+            cmd_len = len(args_txt.encode("utf-8"))
+            if cmd_len > MAX_DARWINBOOT_CMDLINE_BYTES:
+                return (
+                    False,
+                    f"refused DarwinBoot cmdline exceeding {MAX_DARWINBOOT_CMDLINE_BYTES} B ({cmd_len} B) in {image_path.name} args",
+                )
+            toks = args_txt.split()
+            ok_toks, msg_toks = _validate_bootarg_tokens(toks, f"{image_path.name} args")
+            if not ok_toks:
+                return False, msg_toks
+            img_args_lists.append(toks)
         # Also scan embedded ADT /chosen zizhan-boot-args (32-byte NUL-padded property name + u32 LE len + value)
-        # so standalone copied images without sibling stage/ or .chosen-bootargs.txt cannot bypass the silence gate.
-        adt_key = b"zizhan-boot-args" + (b"\x00" * 16)
-        pos = 0
-        while True:
-            idx = img_raw.find(adt_key, pos)
-            if idx < 0:
-                break
-            pos = idx + 1
-            len_off = idx + 32
-            if len_off + 4 > len(img_raw):
-                continue
-            val_len = struct.unpack_from("<I", img_raw, len_off)[0] & 0x7FFFFFFF
-            if val_len == 0 or val_len > 8192 or len_off + 4 + val_len > len(img_raw):
-                continue
-            chosen_txt = img_raw[len_off + 4 : len_off + 4 + val_len].decode("utf-8", errors="ignore")
-            for tok in UNATTENDED_FORBIDDEN_TOKENS:
-                if tok in chosen_txt:
-                    return False, f"refused forbidden unattended token '{tok}' in {image_path.name} chosen zizhan-boot-args"
+        # so standalone copied images without sibling stage/ or .chosen-bootargs.txt cannot bypass the silence or bound gates.
+        img_chosen_lists: list[list[str]] = []
+        for _vlen, val_bytes in _iter_embedded_adt_chosen_bootargs(img_raw):
+            ok_zba, msg_zba, chosen_txt = _validate_chosen_blob_bytes(
+                val_bytes, f"{image_path.name} chosen zizhan-boot-args"
+            )
+            if not ok_zba:
+                return False, msg_zba
+            ctoks = chosen_txt.split()
+            ok_toks, msg_toks = _validate_bootarg_tokens(ctoks, f"{image_path.name} chosen zizhan-boot-args")
+            if not ok_toks:
+                return False, msg_toks
+            img_chosen_lists.append(ctoks)
+        if len(img_args_lists) == 1 and len(img_chosen_lists) == 1:
+            ok_comb, msg_comb = _validate_bootarg_tokens(
+                img_args_lists[0] + img_chosen_lists[0], f"{image_path.name} args+chosen zizhan-boot-args"
+            )
+            if not ok_comb:
+                return False, msg_comb
     return True, "ok"
 
 

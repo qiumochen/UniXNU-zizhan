@@ -164,6 +164,7 @@ REQUIRED_SIBLING_TOOLS: tuple[str, ...] = (
     "daily-use-regression.py",
     "zizhan-klog-doctor.py",
     "zizhan-crash-triage.py",
+    "zizhan-audio-timeline.py",
     "post-replug-orchestrator.py",
 )
 
@@ -2122,6 +2123,81 @@ def _run_gate_postprocessors(
     return doc_rc, doc_obj, tri_rc, tri_obj
 
 
+def run_audio_timeline_telemetry(
+    *,
+    out_dir: Path,
+    klog_path: Path | None = None,
+    summary: dict[str, Any] | None = None,
+    load_module_fn: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Invoke zizhan-audio-timeline.py to emit audio-timeline.json and compact summary fields.
+
+    Pure stdlib, read-only klog analysis; catches any unexpected error as a warning so it
+    never crashes or disrupts the delivery-gate wave wrap-up.
+    """
+    loader = load_module_fn or _load_sibling_module
+    try:
+        tl_mod = loader("zizhan-audio-timeline.py")
+        target: Path | None = None
+        if klog_path is not None and klog_path.is_file() and klog_path.parent != out_dir:
+            target = klog_path
+        elif out_dir.is_dir():
+            try:
+                tl_mod.discover_klog_files(out_dir)
+                target = out_dir
+            except FileNotFoundError:
+                target = klog_path if (klog_path is not None and klog_path.is_file()) else None
+        elif klog_path is not None and klog_path.is_file():
+            target = klog_path
+
+        if target is None:
+            raise FileNotFoundError(f"no klog input available for audio timeline in {out_dir.name}")
+
+        report = tl_mod.analyze_path(target)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(out_dir / "audio-timeline.json", report)
+
+        hm = report.get("hal_mount") or {}
+        ds = report.get("daemon_summary") or {}
+        pp = report.get("play_problems") or {}
+        dg = report.get("diagnosis") or {}
+        compact: dict[str, Any] = {
+            "ok": True,
+            "artifact": "audio-timeline.json",
+            "verdict": dg.get("verdict"),
+            "bindfs_ok": bool(hm.get("bindfs_ok")),
+            "hal_loaded": bool(hm.get("audio_hal_loaded")),
+            "routing_mode": hm.get("routing_mode"),
+            "playback_startio_pass": int(ds.get("playback_pass_count") or 0),
+            "playback_stereo_pass": int(ds.get("playback_stereo_pass_count") or 0),
+            "max_playback_nonzero_pcm": int(ds.get("max_playback_nonzero") or 0),
+            "decode_clock_stall_pairs": int(pp.get("decode_clock_stall_pairs") or 0),
+            "severe_block_count": int(pp.get("severe_block_count") or 0),
+            "reasons": list(dg.get("reasons") or []),
+        }
+    except Exception as exc:
+        print(f"[audio-timeline-warn] {exc}", flush=True)
+        compact = {
+            "ok": False,
+            "artifact": "audio-timeline.json",
+            "warning": str(exc),
+            "verdict": "error",
+            "bindfs_ok": False,
+            "hal_loaded": False,
+            "routing_mode": None,
+            "playback_startio_pass": 0,
+            "playback_stereo_pass": 0,
+            "max_playback_nonzero_pcm": 0,
+            "decode_clock_stall_pairs": 0,
+            "severe_block_count": 0,
+            "reasons": [f"audio_timeline_error:{exc}"],
+        }
+
+    if summary is not None:
+        summary["audio_timeline"] = compact
+    return compact
+
+
 def main(argv: list[str] | None = None) -> int:
     src = DEFAULT_SRC
     default_img = src / "out/phase89-v63-obs15-16-silent/pong-xnu-initial.img"
@@ -2835,6 +2911,7 @@ def main(argv: list[str] | None = None) -> int:
             "total": tri_obj.get("crash_count"),
             "blocking": tri_obj.get("blocking_crash_count"),
         }
+        run_audio_timeline_telemetry(out_dir=out_dir, klog_path=klog_path, summary=summary)
 
         verdict = evaluate_delivery_gate_verdict(
             apps_18_report=summary["apps_18"],
@@ -2864,6 +2941,12 @@ def main(argv: list[str] | None = None) -> int:
                     summary.setdefault("klog_collector", klog_collector.stats())
             except Exception:
                 pass
+        if "audio_timeline" not in summary and (out_dir / "klog-delivery-gate.txt").is_file():
+            run_audio_timeline_telemetry(
+                out_dir=out_dir,
+                klog_path=out_dir / "klog-delivery-gate.txt",
+                summary=summary,
+            )
         if booted_ios:
             if host and "accel_overridden" in locals() and accel_overridden:
                 try:

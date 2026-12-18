@@ -69,6 +69,27 @@ static inline bool zizhan_bootarg_has_token(const char *buf, const char *key)
     return false;
 }
 
+/* Phase 98B: Generalized virtual audio device UID matcher & bounded dump budget.
+ * Matches VirtualAudioDevice_Default and any other VirtualAudioDevice_* device
+ * (e.g. Media, LowLatency, SystemSound, etc.) without touching physical Codec. */
+static inline bool zizhan_vdef_uid_is_virtual(const char *uid)
+{
+    if (!uid) {
+        return false;
+    }
+    static const char kPrefix[] = "VirtualAudioDevice_";
+    return strncmp(uid, kPrefix, sizeof(kPrefix) - 1u) == 0;
+}
+
+static inline bool zizhan_hal_dump_budget_allow(uint32_t *counter, uint32_t limit)
+{
+    if (!counter || *counter >= limit) {
+        return false;
+    }
+    (*counter)++;
+    return true;
+}
+
 static inline ZizhanVdefDrainResult zizhan_vdef_guard_drain(
     const ZizhanVdefGuardOps *ops, void *ctx, uint32_t max_stops)
 {

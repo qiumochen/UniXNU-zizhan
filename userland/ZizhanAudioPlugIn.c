@@ -20,6 +20,7 @@
 #include <notify.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -125,9 +126,23 @@ static int vdefGuardEnabled(void) {
 
 enum {
     kZizhanAudioObjectSystemObject = 1,
-    kZizhanAudioPropTranslateUIDToDevice = 'uidd'
+    kZizhanAudioPropDevices = 'dev#',
+    kZizhanAudioPropDefaultOutputDevice = 'dOut',
+    kZizhanAudioPropDefaultSystemOutputDevice = 'sOut',
+    kZizhanAudioPropTranslateUIDToDevice = 'uidd',
+    kZizhanAudioPropDeviceIsRunningSomewhere = 'gone',
+    kZizhanAudioPropAggregateActiveSubDevices = 'agrp',
+    kZizhanAudioPropAggregateFullSubDevices = 'grup',
+    kZizhanAudioMaxEnumDevices = 32,
+    kZizhanAudioMaxSubDevices = 16
 };
 
+typedef OSStatus (*zizhan_ao_get_prop_size_fn)(
+    AudioObjectID inObjectID,
+    const AudioObjectPropertyAddress *inAddress,
+    UInt32 inQualifierDataSize,
+    const void *inQualifierData,
+    UInt32 *outDataSize);
 typedef OSStatus (*zizhan_ao_get_prop_fn)(
     AudioObjectID inObjectID,
     const AudioObjectPropertyAddress *inAddress,
@@ -138,6 +153,7 @@ typedef OSStatus (*zizhan_ao_get_prop_fn)(
 typedef OSStatus (*zizhan_ad_stop_fn)(AudioObjectID inDevice, const void *inProcID);
 
 static dispatch_queue_t gVdefGuardQueue;
+static zizhan_ao_get_prop_size_fn gAudioObjectGetPropertyDataSize;
 static zizhan_ao_get_prop_fn gAudioObjectGetPropertyData;
 static zizhan_ad_stop_fn gAudioDeviceStop;
 static int gVdefNotifyToken = -1;
@@ -186,56 +202,252 @@ static int zizhan_vdef_hal_stop_null(void *ctx) {
     return (int)gAudioDeviceStop(c->vdef_id, NULL);
 }
 
-static void zizhan_vdef_drain_if_idle(const char *reason, bool explicit_notify) {
-    if (!vdefGuardEnabled() || !gAudioObjectGetPropertyData || !gAudioDeviceStop) {
-        return;
+static UInt32 zizhan_hal_read_u32_prop(AudioObjectID obj, AudioObjectPropertySelector sel, UInt32 fallback) {
+    if (!gAudioObjectGetPropertyData) {
+        return fallback;
     }
-    if (zizhan_vdef_hal_is_busy(NULL)) {
-        return;
-    }
-    const AudioObjectPropertyAddress addr_uid = {
-        kZizhanAudioPropTranslateUIDToDevice,
+    const AudioObjectPropertyAddress addr = {
+        sel,
         kAudioObjectPropertyScopeGlobal,
         kAudioObjectPropertyElementMain
     };
-    CFStringRef uid = CFSTR("VirtualAudioDevice_Default");
-    AudioObjectID vdef_id = kAudioObjectUnknown;
-    UInt32 sz = (UInt32)sizeof(vdef_id);
-    OSStatus st = gAudioObjectGetPropertyData(
-        (AudioObjectID)kZizhanAudioObjectSystemObject,
-        &addr_uid,
-        (UInt32)sizeof(uid),
-        &uid,
-        &sz,
-        &vdef_id);
-    if (st != 0 || vdef_id == kAudioObjectUnknown) {
-        if (explicit_notify) {
-            syslog(LOG_NOTICE, "ZizhanAudio HAL: vdef_guard reason=%s resolve_err=%d vdef=%u io_users=%d",
-                   reason ? reason : "?", (int)st, (unsigned)vdef_id, (int)atomic_load(&gIoUsers));
+    UInt32 val = fallback;
+    UInt32 sz = (UInt32)sizeof(val);
+    OSStatus st = gAudioObjectGetPropertyData(obj, &addr, 0u, NULL, &sz, &val);
+    return (st == 0 && sz >= sizeof(val)) ? val : fallback;
+}
+
+static void zizhan_hal_read_uid(AudioObjectID dev, char *out, size_t out_len) {
+    if (!out || out_len == 0u) {
+        return;
+    }
+    snprintf(out, out_len, "?");
+    if (!gAudioObjectGetPropertyData) {
+        return;
+    }
+    const AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyDeviceUID,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    CFStringRef uid_ref = NULL;
+    UInt32 sz = (UInt32)sizeof(uid_ref);
+    OSStatus st = gAudioObjectGetPropertyData(dev, &addr, 0u, NULL, &sz, &uid_ref);
+    if (st == 0 && uid_ref != NULL) {
+        if (CFGetTypeID(uid_ref) == CFStringGetTypeID()) {
+            if (!CFStringGetCString(uid_ref, out, (CFIndex)out_len, kCFStringEncodingUTF8)) {
+                snprintf(out, out_len, "?");
+            }
+        }
+        CFRelease(uid_ref);
+    }
+}
+
+static void zizhan_hal_format_agrp(AudioObjectID dev, char *out, size_t out_len) {
+    if (!out || out_len == 0u) {
+        return;
+    }
+    out[0] = '\0';
+    if (!gAudioObjectGetPropertyDataSize || !gAudioObjectGetPropertyData) {
+        snprintf(out, out_len, "-");
+        return;
+    }
+    const AudioObjectPropertyAddress addr = {
+        kZizhanAudioPropAggregateActiveSubDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 sz = 0u;
+    OSStatus st = gAudioObjectGetPropertyDataSize(dev, &addr, 0u, NULL, &sz);
+    if (st != 0) {
+        snprintf(out, out_len, "-");
+        return;
+    }
+    if (sz < sizeof(AudioObjectID)) {
+        return;
+    }
+    AudioObjectID subs[kZizhanAudioMaxSubDevices];
+    UInt32 req = sz;
+    if (req > (UInt32)sizeof(subs)) {
+        req = (UInt32)sizeof(subs);
+    }
+    st = gAudioObjectGetPropertyData(dev, &addr, 0u, NULL, &req, subs);
+    if (st != 0) {
+        snprintf(out, out_len, "err:%d", (int)st);
+        return;
+    }
+    UInt32 n = req / (UInt32)sizeof(AudioObjectID);
+    size_t pos = 0u;
+    for (UInt32 i = 0u; i < n && pos + 1u < out_len; ++i) {
+        int w = snprintf(out + pos, out_len - pos, "%s%u", i ? "," : "", (unsigned)subs[i]);
+        if (w <= 0) {
+            break;
+        }
+        pos += ((size_t)w < out_len - pos) ? (size_t)w : (out_len - pos - 1u);
+    }
+}
+
+static void zizhan_hal_format_grup(AudioObjectID dev, char *out, size_t out_len) {
+    if (!out || out_len == 0u) {
+        return;
+    }
+    out[0] = '\0';
+    if (!gAudioObjectGetPropertyData) {
+        snprintf(out, out_len, "-");
+        return;
+    }
+    const AudioObjectPropertyAddress addr = {
+        kZizhanAudioPropAggregateFullSubDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    CFArrayRef arr = NULL;
+    UInt32 sz = (UInt32)sizeof(arr);
+    OSStatus st = gAudioObjectGetPropertyData(dev, &addr, 0u, NULL, &sz, &arr);
+    if (st != 0) {
+        snprintf(out, out_len, "-");
+        return;
+    }
+    if (!arr) {
+        return;
+    }
+    if (CFGetTypeID(arr) == CFArrayGetTypeID()) {
+        CFIndex cnt = CFArrayGetCount(arr);
+        if (cnt > 8) {
+            cnt = 8;
+        }
+        size_t pos = 0u;
+        for (CFIndex i = 0; i < cnt && pos + 1u < out_len; ++i) {
+            const void *item = CFArrayGetValueAtIndex(arr, i);
+            char item_buf[64] = "?";
+            if (item && CFGetTypeID(item) == CFStringGetTypeID()) {
+                if (!CFStringGetCString((CFStringRef)item, item_buf, (CFIndex)sizeof(item_buf), kCFStringEncodingUTF8)) {
+                    snprintf(item_buf, sizeof(item_buf), "?");
+                }
+            }
+            int w = snprintf(out + pos, out_len - pos, "%s%s", i ? "," : "", item_buf);
+            if (w <= 0) {
+                break;
+            }
+            pos += ((size_t)w < out_len - pos) ? (size_t)w : (out_len - pos - 1u);
+        }
+    }
+    CFRelease(arr);
+}
+
+/* Phase 98B: Runs strictly on serial gVdefGuardQueue.
+ * Dumps bounded audiomxd device table (dOut/sOut + dev#/uid/livn/goin/gone/tran/agrp/grup)
+ * and drains any VirtualAudioDevice_* stuck at goin!=0 whenever physical HAL is completely idle. */
+static void zizhan_hal_dump_and_guard(const char *reason) {
+    if (!vdefGuardEnabled() || !gAudioObjectGetPropertyData ||
+        !gAudioObjectGetPropertyDataSize || !gAudioDeviceStop) {
+        return;
+    }
+    const char *why = reason ? reason : "?";
+    const uint32_t io_users = (uint32_t)atomic_load(&gIoUsers);
+    const uint32_t in_flight = (uint32_t)atomic_load(&gStartIOInFlight);
+    if (in_flight != 0u) {
+        syslog(LOG_NOTICE, "ZizhanAudio HAL: dev_table reason=%s skipped_startio_inflight=1 io_users=%u",
+               why, (unsigned)io_users);
+        return;
+    }
+
+    static uint32_t s_dump_init = 0u;
+    static uint32_t s_dump_stopio = 0u;
+    static uint32_t s_dump_notify = 0u;
+    bool should_dump = false;
+    if (strcmp(why, "init_ready") == 0) {
+        should_dump = zizhan_hal_dump_budget_allow(&s_dump_init, 1u);
+    } else if (strcmp(why, "post_stopio") == 0) {
+        should_dump = zizhan_hal_dump_budget_allow(&s_dump_stopio, 6u);
+    } else if (strcmp(why, "notify") == 0) {
+        should_dump = zizhan_hal_dump_budget_allow(&s_dump_notify, 8u);
+    }
+
+    const UInt32 d_out = zizhan_hal_read_u32_prop(
+        (AudioObjectID)kZizhanAudioObjectSystemObject, kZizhanAudioPropDefaultOutputDevice, 0u);
+    const UInt32 s_out = zizhan_hal_read_u32_prop(
+        (AudioObjectID)kZizhanAudioObjectSystemObject, kZizhanAudioPropDefaultSystemOutputDevice, 0u);
+
+    const AudioObjectPropertyAddress addr_devs = {
+        kZizhanAudioPropDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 devs_sz = 0u;
+    OSStatus st = gAudioObjectGetPropertyDataSize(
+        (AudioObjectID)kZizhanAudioObjectSystemObject, &addr_devs, 0u, NULL, &devs_sz);
+    if (st != 0) {
+        if (should_dump) {
+            syslog(LOG_NOTICE, "ZizhanAudio HAL: dev_table reason=%s devs_size_err=%d dOut=%u sOut=%u io_users=%u",
+                   why, (int)st, (unsigned)d_out, (unsigned)s_out, (unsigned)io_users);
         }
         return;
     }
-    ZizhanVdefHalCtx ctx = { vdef_id };
+    AudioObjectID devs[kZizhanAudioMaxEnumDevices];
+    UInt32 req_sz = devs_sz;
+    if (req_sz > (UInt32)sizeof(devs)) {
+        req_sz = (UInt32)sizeof(devs);
+    }
+    UInt32 count = 0u;
+    if (req_sz >= sizeof(AudioObjectID)) {
+        st = gAudioObjectGetPropertyData(
+            (AudioObjectID)kZizhanAudioObjectSystemObject, &addr_devs, 0u, NULL, &req_sz, devs);
+        if (st == 0) {
+            count = req_sz / (UInt32)sizeof(AudioObjectID);
+        }
+    }
+
+    if (should_dump) {
+        syslog(LOG_NOTICE, "ZizhanAudio HAL: dev_table reason=%s count=%u dOut=%u sOut=%u io_users=%u",
+               why, (unsigned)count, (unsigned)d_out, (unsigned)s_out, (unsigned)io_users);
+    }
+
     const ZizhanVdefGuardOps ops = {
         .is_busy = zizhan_vdef_hal_is_busy,
         .read_running = zizhan_vdef_hal_read_running,
         .stop_null = zizhan_vdef_hal_stop_null,
         .read_io_users = zizhan_vdef_hal_read_io_users
     };
-    ZizhanVdefDrainResult res = zizhan_vdef_guard_drain(&ops, &ctx, ZIZHAN_VDEF_GUARD_MAX_STOPS);
-    if (res.status == ZIZHAN_VDEF_DRAIN_EXECUTED) {
-        syslog(LOG_NOTICE,
-               "ZizhanAudio HAL: vdef_guard reason=%s vdef=%u pre_running=%u stops=%u post_running=%u io_users=%d",
-               reason ? reason : "?", (unsigned)vdef_id, (unsigned)res.pre_running,
-               (unsigned)res.stops, (unsigned)res.post_running, (int)res.io_users);
-    } else if (res.status == ZIZHAN_VDEF_DRAIN_ALREADY_IDLE && explicit_notify) {
-        syslog(LOG_NOTICE,
-               "ZizhanAudio HAL: vdef_guard reason=%s vdef=%u pre_running=0 io_users=%d",
-               reason ? reason : "?", (unsigned)vdef_id, (int)res.io_users);
-    } else if (res.status == ZIZHAN_VDEF_DRAIN_READ_ERR && explicit_notify) {
-        syslog(LOG_NOTICE,
-               "ZizhanAudio HAL: vdef_guard reason=%s vdef=%u read_err=%d io_users=%d",
-               reason ? reason : "?", (unsigned)vdef_id, res.last_err, (int)res.io_users);
+
+    uint32_t vdev_seen = 0u;
+    uint32_t vdev_drained = 0u;
+    for (UInt32 i = 0u; i < count; ++i) {
+        const AudioObjectID dev = devs[i];
+        char uid_buf[96];
+        zizhan_hal_read_uid(dev, uid_buf, sizeof(uid_buf));
+        const UInt32 livn = zizhan_hal_read_u32_prop(dev, kAudioDevicePropertyDeviceIsAlive, 0u);
+        const UInt32 goin = zizhan_hal_read_u32_prop(dev, kAudioDevicePropertyDeviceIsRunning, 0u);
+        const UInt32 gone = zizhan_hal_read_u32_prop(dev, kZizhanAudioPropDeviceIsRunningSomewhere, 0u);
+        const UInt32 tran = zizhan_hal_read_u32_prop(dev, kAudioDevicePropertyTransportType, 0u);
+        if (should_dump) {
+            char agrp_buf[128];
+            char grup_buf[256];
+            zizhan_hal_format_agrp(dev, agrp_buf, sizeof(agrp_buf));
+            zizhan_hal_format_grup(dev, grup_buf, sizeof(grup_buf));
+            syslog(LOG_NOTICE,
+                   "ZizhanAudio HAL: dev id=%u uid=%s livn=%u goin=%u gone=%u tran=0x%08x agrp=[%s] grup=[%s]",
+                   (unsigned)dev, uid_buf, (unsigned)livn, (unsigned)goin, (unsigned)gone,
+                   (unsigned)tran, agrp_buf, grup_buf);
+        }
+        if (zizhan_vdef_uid_is_virtual(uid_buf)) {
+            vdev_seen++;
+            if (goin != 0u && !zizhan_vdef_hal_is_busy(NULL)) {
+                ZizhanVdefHalCtx ctx = { dev };
+                ZizhanVdefDrainResult res = zizhan_vdef_guard_drain(&ops, &ctx, ZIZHAN_VDEF_GUARD_MAX_STOPS);
+                if (res.status == ZIZHAN_VDEF_DRAIN_EXECUTED) {
+                    vdev_drained++;
+                    syslog(LOG_NOTICE,
+                           "ZizhanAudio HAL: vdef_guard_drain reason=%s dev=%u uid=%s pre_running=%u stops=%u post_running=%u io_users=%d",
+                           why, (unsigned)dev, uid_buf, (unsigned)res.pre_running,
+                           (unsigned)res.stops, (unsigned)res.post_running, (int)res.io_users);
+                }
+            }
+        }
+    }
+    if (!should_dump && vdev_drained == 0u && strcmp(why, "notify") == 0) {
+        syslog(LOG_NOTICE, "ZizhanAudio HAL: vdef_guard reason=notify vdevs=%u drained=0 io_users=%u",
+               (unsigned)vdev_seen, (unsigned)atomic_load(&gIoUsers));
     }
 }
 
@@ -247,13 +459,15 @@ static void initVdefGuard(void) {
         syslog(LOG_NOTICE, "ZizhanAudio HAL: vdef_guard disabled by bootarg");
         return;
     }
+    void *raw_size = dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyDataSize");
     void *raw_get = dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
     void *raw_stop = dlsym(RTLD_DEFAULT, "AudioDeviceStop");
-    if (!raw_get || !raw_stop) {
-        syslog(LOG_ERR, "ZizhanAudio HAL: vdef_guard dlsym failed get=%d stop=%d",
-               raw_get ? 1 : 0, raw_stop ? 1 : 0);
+    if (!raw_size || !raw_get || !raw_stop) {
+        syslog(LOG_ERR, "ZizhanAudio HAL: vdef_guard dlsym failed size=%d get=%d stop=%d",
+               raw_size ? 1 : 0, raw_get ? 1 : 0, raw_stop ? 1 : 0);
         return;
     }
+    gAudioObjectGetPropertyDataSize = (zizhan_ao_get_prop_size_fn)ZIZHAN_STRIP_PAC_FN(raw_size);
     gAudioObjectGetPropertyData = (zizhan_ao_get_prop_fn)ZIZHAN_STRIP_PAC_FN(raw_get);
     gAudioDeviceStop = (zizhan_ad_stop_fn)ZIZHAN_STRIP_PAC_FN(raw_stop);
     gVdefGuardQueue = dispatch_queue_create("org.unixnu.zizhan.audio.vdef_guard", DISPATCH_QUEUE_SERIAL);
@@ -267,10 +481,14 @@ static void initVdefGuard(void) {
         gVdefGuardQueue,
         ^(int token) {
             (void)token;
-            zizhan_vdef_drain_if_idle("notify", true);
+            zizhan_hal_dump_and_guard("notify");
         });
     atomic_store(&gVdefGuardReady, true);
     syslog(LOG_NOTICE, "ZizhanAudio HAL: vdef_guard initialized notify_status=%u", (unsigned)ns);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   gVdefGuardQueue, ^{
+                       zizhan_hal_dump_and_guard("init_ready");
+                   });
 }
 static CFStringRef activeDeviceUID(void) {
     return legacyThun() ? CFSTR(kLegacyDeviceUID) : CFSTR(kBuiltinDeviceUID);
@@ -991,7 +1209,7 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     if (became_idle && atomic_load(&gVdefGuardReady) && gVdefGuardQueue) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
                        gVdefGuardQueue, ^{
-                           zizhan_vdef_drain_if_idle("post_stopio", false);
+                           zizhan_hal_dump_and_guard("post_stopio");
                        });
     }
     return 0;

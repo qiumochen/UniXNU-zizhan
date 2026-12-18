@@ -533,6 +533,14 @@ static void check_phase98a_vdef_prewarm_guard_policy(void)
     assert(!zizhan_audio_should_retry_aq_start(-66681, true));
     assert(!zizhan_audio_should_retry_aq_start(0, false));
     assert(!zizhan_audio_should_retry_aq_start(-50, false));
+
+    /* Phase 98B: setCategory top-level logging budget (always log failures, skip nested forwards). */
+    assert(zizhan_audio_should_log_category(0u, 0u, 24u, true));
+    assert(zizhan_audio_should_log_category(0u, 23u, 24u, true));
+    assert(!zizhan_audio_should_log_category(0u, 24u, 24u, true));
+    assert(zizhan_audio_should_log_category(0u, 24u, 24u, false));
+    assert(!zizhan_audio_should_log_category(1u, 0u, 24u, true));
+    assert(!zizhan_audio_should_log_category(1u, 0u, 24u, false));
 }
 
 int main(void)

@@ -5766,9 +5766,13 @@ static void zizhan_hook_AudioPlayAlert(uint32_t soundID) {
 }
 
 typedef int32_t (*zizhan_aq_start_fn)(void *inAQ, const void *inStartTime);
+typedef int32_t (*zizhan_aq_get_prop_fn)(void *inAQ, uint32_t inID, void *outData, uint32_t *ioDataSize);
 typedef int32_t (*zizhan_au_start_fn)(void *inUnit);
 
+static zizhan_aq_get_prop_fn gAudioQueueGetProperty;
 static const char *zizhan_avas_utf8(id value);
+static long zizhan_avas_err_code(id errObj);
+static _Atomic unsigned gAudioCategoryLogs = 0;
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
@@ -5776,13 +5780,51 @@ static bool zizhan_audio_probe_enabled(void) {
     return !boot_option("zizhan_audio_probe=0");
 }
 
-static void zizhan_log_audio_start_route(int32_t rc) {
+static void zizhan_log_audio_start_route(void *inAQ, int32_t rc) {
     void *pool = objc_autoreleasePoolPush();
     const char *prog = getprogname();
     const char *cat = "?";
+    const char *mode = "?";
     const char *out_port = "?";
     const char *out_uid = "?";
     int other = -1;
+    double sr = -1.0;
+    double io_ms = -1.0;
+    double vol = -1.0;
+    char aq_dev_buf[96] = "n/a";
+    unsigned int aq_run = 0u;
+    if (inAQ) {
+        zizhan_aq_get_prop_fn fn_prop = __atomic_load_n(&gAudioQueueGetProperty, __ATOMIC_ACQUIRE);
+        if (!fn_prop) {
+            fn_prop = (zizhan_aq_get_prop_fn)dlsym(RTLD_DEFAULT, "AudioQueueGetProperty");
+            if (fn_prop) {
+                __atomic_store_n(&gAudioQueueGetProperty, fn_prop, __ATOMIC_RELEASE);
+            }
+        }
+        if (!fn_prop) {
+            snprintf(aq_dev_buf, sizeof(aq_dev_buf), "no_sym");
+        } else {
+            CFStringRef dev_cf = NULL;
+            uint32_t sz = (uint32_t)sizeof(dev_cf);
+            int32_t st = fn_prop(inAQ, (uint32_t)'aqcd', &dev_cf, &sz);
+            if (st != 0) {
+                snprintf(aq_dev_buf, sizeof(aq_dev_buf), "err:%d", (int)st);
+            } else if (!dev_cf) {
+                snprintf(aq_dev_buf, sizeof(aq_dev_buf), "default");
+            } else if (CFGetTypeID(dev_cf) == CFStringGetTypeID()) {
+                if (!CFStringGetCString(dev_cf, aq_dev_buf, (CFIndex)sizeof(aq_dev_buf), kCFStringEncodingUTF8)) {
+                    snprintf(aq_dev_buf, sizeof(aq_dev_buf), "?");
+                }
+            } else {
+                snprintf(aq_dev_buf, sizeof(aq_dev_buf), "non_str");
+            }
+            uint32_t running = 0u;
+            uint32_t rsz = (uint32_t)sizeof(running);
+            if (fn_prop(inAQ, (uint32_t)'aqrn', &running, &rsz) == 0) {
+                aq_run = (unsigned int)running;
+            }
+        }
+    }
     Class avasCls = objc_lookUpClass("AVAudioSession");
     if (avasCls) {
         SEL sShared = sel_registerName("sharedInstance");
@@ -5800,10 +5842,33 @@ static void zizhan_log_audio_start_route(int32_t rc) {
                     cat = s;
                 }
             }
+            SEL sMode = sel_registerName("mode");
+            Method mMode = ac ? class_getInstanceMethod(ac, sMode) : NULL;
+            if (mMode && method_abi(mMode, "@", 0, "")) {
+                const char *s = zizhan_avas_utf8(((id(*)(id, SEL))objc_msgSend)(avas, sMode));
+                if (s && s[0]) {
+                    mode = s;
+                }
+            }
             SEL sOther = sel_registerName("isOtherAudioPlaying");
             Method mOther = ac ? class_getInstanceMethod(ac, sOther) : NULL;
             if (mOther && method_abi(mOther, "Bc", 0, "")) {
                 other = ((BOOL(*)(id, SEL))objc_msgSend)(avas, sOther) ? 1 : 0;
+            }
+            SEL sSr = sel_registerName("sampleRate");
+            Method mSr = ac ? class_getInstanceMethod(ac, sSr) : NULL;
+            if (mSr && method_abi(mSr, "d", 0, "")) {
+                sr = ((double(*)(id, SEL))objc_msgSend)(avas, sSr);
+            }
+            SEL sIo = sel_registerName("IOBufferDuration");
+            Method mIo = ac ? class_getInstanceMethod(ac, sIo) : NULL;
+            if (mIo && method_abi(mIo, "d", 0, "")) {
+                io_ms = ((double(*)(id, SEL))objc_msgSend)(avas, sIo) * 1000.0;
+            }
+            SEL sVol = sel_registerName("outputVolume");
+            Method mVol = ac ? class_getInstanceMethod(ac, sVol) : NULL;
+            if (mVol && method_abi(mVol, "f", 0, "")) {
+                vol = (double)((float(*)(id, SEL))objc_msgSend)(avas, sVol);
             }
             SEL sRoute = sel_registerName("currentRoute");
             Method mRoute = ac ? class_getInstanceMethod(ac, sRoute) : NULL;
@@ -5847,8 +5912,10 @@ static void zizhan_log_audio_start_route(int32_t rc) {
             }
         }
     }
-    fprintf(stderr, "ZIZHAN_AUDIO_START_ROUTE: %s rc=%d cat=%s out_port=%s out_uid=%s other=%d\n",
-            prog ? prog : "?", (int)rc, cat, out_port, out_uid, other);
+    fprintf(stderr,
+            "ZIZHAN_AUDIO_START_ROUTE: %s rc=%d cat=%s mode=%s out_port=%s out_uid=%s other=%d aq_dev=%s aq_run=%u sr=%.0f io_ms=%.2f vol=%.2f\n",
+            prog ? prog : "?", (int)rc, cat, mode, out_port, out_uid, other,
+            aq_dev_buf, aq_run, sr, io_ms, vol);
     objc_autoreleasePoolPop(pool);
 }
 
@@ -5878,7 +5945,7 @@ static int32_t zizhan_hook_AudioQueueStart(void *inAQ, const void *inStartTime) 
                     atomic_load(&gAudioSessionActive) ? 1 : 0);
         }
         if (rc != 0) {
-            zizhan_log_audio_start_route(rc);
+            zizhan_log_audio_start_route(inAQ, rc);
         }
     }
     if (zizhan_audio_should_retry_aq_start(rc, boot_option("zizhan_vdef_guard=0"))) {
@@ -5893,9 +5960,7 @@ static int32_t zizhan_hook_AudioQueueStart(void *inAQ, const void *inStartTime) 
                 prog ? prog : "?", (int)retry_rc, (unsigned int)retry_rc,
                 (unsigned long long)retry_dt_ms,
                 atomic_load(&gAudioSessionActive) ? 1 : 0);
-        if (retry_rc != 0) {
-            zizhan_log_audio_start_route(retry_rc);
-        }
+        zizhan_log_audio_start_route(inAQ, retry_rc);
         rc = retry_rc;
     }
     return rc;
@@ -5927,7 +5992,7 @@ static int32_t zizhan_hook_AudioOutputUnitStart(void *inUnit) {
                     atomic_load(&gAudioSessionActive) ? 1 : 0);
         }
         if (rc != 0) {
-            zizhan_log_audio_start_route(rc);
+            zizhan_log_audio_start_route(NULL, rc);
         }
     }
     return rc;
@@ -6138,22 +6203,47 @@ static BOOL zizhan_avas_override_port(id self, SEL _cmd, unsigned long port, id 
 }
 
 /* setCategory:error: and setCategory:withOptions:error: carry no mode: pass through, marking the
- * forwarded full-setter call as nested so it does not re-decide from the session's stored mode. */
+ * forwarded full-setter call as nested so it does not re-decide from the session's stored mode.
+ * Phase 98B: log top-level calls across all four setCategory:... selectors (read-only telemetry). */
 static BOOL zizhan_avas_set_category(id self, SEL _cmd, id category, id *err) {
     IMP orig = __atomic_load_n(&gOrigAudioSetCategory, __ATOMIC_ACQUIRE);
+    const unsigned depth = gAudioHookDepth;
+    id localErr = nil;
+    id *ep = err ? err : &localErr;
     gAudioHookDepth++;
-    BOOL ok = orig ? ((BOOL(*)(id, SEL, id, id *))orig)(self, _cmd, category, err) : YES;
+    BOOL ok = orig ? ((BOOL(*)(id, SEL, id, id *))orig)(self, _cmd, category, ep) : YES;
     gAudioHookDepth--;
+    if (depth == 0u) {
+        const unsigned prev = atomic_fetch_add(&gAudioCategoryLogs, 1u);
+        if (zizhan_audio_should_log_category(depth, prev, 24u, ok != NO)) {
+            const char *c = zizhan_avas_utf8(category);
+            const long code = ok ? 0l : zizhan_avas_err_code(*ep);
+            fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s category=%s sel=setCategory ok=%d err=%ld\n",
+                    getprogname(), c ? c : "(nil)", ok ? 1 : 0, code);
+        }
+    }
     return ok;
 }
 
 static BOOL zizhan_avas_set_category_options(id self, SEL _cmd, id category, unsigned long options, id *err) {
     IMP orig = __atomic_load_n(&gOrigAudioSetCategoryOptions, __ATOMIC_ACQUIRE);
+    const unsigned depth = gAudioHookDepth;
+    id localErr = nil;
+    id *ep = err ? err : &localErr;
     gAudioHookDepth++;
     BOOL ok = orig
-        ? ((BOOL(*)(id, SEL, id, unsigned long, id *))orig)(self, _cmd, category, options, err)
+        ? ((BOOL(*)(id, SEL, id, unsigned long, id *))orig)(self, _cmd, category, options, ep)
         : YES;
     gAudioHookDepth--;
+    if (depth == 0u) {
+        const unsigned prev = atomic_fetch_add(&gAudioCategoryLogs, 1u);
+        if (zizhan_audio_should_log_category(depth, prev, 24u, ok != NO)) {
+            const char *c = zizhan_avas_utf8(category);
+            const long code = ok ? 0l : zizhan_avas_err_code(*ep);
+            fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s category=%s opts=0x%lx sel=setCategoryOpts ok=%d err=%ld\n",
+                    getprogname(), c ? c : "(nil)", options, ok ? 1 : 0, code);
+        }
+    }
     return ok;
 }
 
@@ -6169,15 +6259,26 @@ static BOOL zizhan_avas_set_category_mode_options(id self, SEL _cmd, id category
     bool mapped = false;
     bool was = false;
     id effective = zizhan_avas_prepare_mode(mode, m, &mapped, &was);
+    id localErr = nil;
+    id *ep = err ? err : &localErr;
     gAudioHookDepth++;
     BOOL ok = orig
-        ? ((BOOL(*)(id, SEL, id, id, unsigned long, id *))orig)(self, _cmd, category, effective, options, err)
+        ? ((BOOL(*)(id, SEL, id, id, unsigned long, id *))orig)(self, _cmd, category, effective, options, ep)
         : YES;
     gAudioHookDepth--;
     if (!ok) {
         zizhan_avas_undo_mode(m, was);
     }
     zizhan_avas_note_voice(self, m, mapped && ok, ok);
+    {
+        const unsigned prev = atomic_fetch_add(&gAudioCategoryLogs, 1u);
+        if (zizhan_audio_should_log_category(0u, prev, 24u, ok != NO)) {
+            const char *c = zizhan_avas_utf8(category);
+            const long code = ok ? 0l : zizhan_avas_err_code(*ep);
+            fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s category=%s mode=%s opts=0x%lx sel=setCategoryModeOpts ok=%d err=%ld\n",
+                    getprogname(), c ? c : "(nil)", m ? m : "(nil)", options, ok ? 1 : 0, code);
+        }
+    }
     return ok;
 }
 
@@ -6218,10 +6319,11 @@ static BOOL zizhan_avas_set_category_mode_policy(id self, SEL _cmd, id category,
     if (voice_hooks) {
         zizhan_avas_note_voice(self, m, mapped && ok, ok);
     }
-    if (changed || !ok) {
+    const unsigned prev = atomic_fetch_add(&gAudioCategoryLogs, 1u);
+    if (changed || zizhan_audio_should_log_category(0u, prev, 24u, ok != NO)) {
         const char *c = zizhan_avas_utf8(category);
-        fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s category=%s mode=%s route_policy=%lu->%lu ok=%d\n",
-                getprogname(), c ? c : "(nil)", m ? m : "(nil)", policy, effective_policy, ok ? 1 : 0);
+        fprintf(stderr, "ZIZHAN_AUDIO_SESSION: %s category=%s mode=%s route_policy=%lu->%lu opts=0x%lx ok=%d\n",
+                getprogname(), c ? c : "(nil)", m ? m : "(nil)", policy, effective_policy, options, ok ? 1 : 0);
     }
     return ok;
 }

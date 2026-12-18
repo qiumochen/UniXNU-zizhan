@@ -39,18 +39,27 @@ assert "o <= kMaxObject" in source, "CustomPropertyInfoList guard must cover all
 assert "kDataSourceInternalMic = 'imic'" in source and "kDataSourceInternalSpeaker = 'ispk'" in source
 assert "gOutMuted" in io and "gInMuted" in io, "DoIOOperation must honor builtin mute controls"
 
-# Phase 98A / Carbon R13 'vdef' leaked-prewarm guard contracts
+# Phase 98A / 98B 'vdef' leaked-prewarm guard & audiomxd device-table probe contracts
 assert "zizhan_vdef_guard=0" in source, "single-arg rollback zizhan_vdef_guard=0 required"
 assert "ZIZHAN_STRIP_PAC_FN" in source, "arm64 dlsym PAC stripping required for CoreAudio DSC exports"
+assert '"AudioObjectGetPropertyDataSize"' in source, "must dlsym AudioObjectGetPropertyDataSize with PAC strip"
 assert "gVdefGuardQueue" in source, "serial dispatch queue required so drain never re-enters StopIO lock"
-assert 'CFSTR("VirtualAudioDevice_Default")' in source, "must translate VirtualAudioDevice_Default UID"
+assert "zizhan_vdef_uid_is_virtual" in source, "generalized VirtualAudioDevice_* matching required"
+assert "kZizhanAudioPropDevices = 'dev#'" in source
+assert "kZizhanAudioPropDefaultOutputDevice = 'dOut'" in source
+assert "kZizhanAudioPropDefaultSystemOutputDevice = 'sOut'" in source
+assert "kZizhanAudioPropDeviceIsRunningSomewhere = 'gone'" in source
+assert "kZizhanAudioPropAggregateActiveSubDevices = 'agrp'" in source
+assert "kZizhanAudioPropAggregateFullSubDevices = 'grup'" in source
+assert "CFRelease(uid_ref);" in source and "CFRelease(arr);" in source, "must release CFStringRef/CFArrayRef"
 assert "notify_register_dispatch" in source and "ZIZHAN_VDEF_NOTIFY_NAME" in source
 assert "gStartIOInFlight" in source, "must guard against draining while StartIO is in flight"
-assert 'ZizhanAudio HAL: vdef_guard reason=%s vdef=%u pre_running=%u stops=%u post_running=%u io_users=%d' in source
-assert 'ZizhanAudio HAL: vdef_guard reason=%s vdef=%u pre_running=0 io_users=%d' in source
+assert 'ZizhanAudio HAL: vdef_guard_drain reason=%s dev=%u uid=%s pre_running=%u stops=%u post_running=%u io_users=%d' in source
+assert 'ZizhanAudio HAL: dev id=%u uid=%s livn=%u goin=%u gone=%u tran=0x%08x agrp=[%s] grup=[%s]' in source
+assert '"init_ready"' in source, "must schedule init_ready device table dump"
 stop_io = source[source.index("static OSStatus StopIO"):source.index("static OSStatus GetZeroTimeStamp")]
 assert "dispatch_after" in stop_io and '"post_stopio"' in stop_io, "StopIO must schedule async post_stopio drain"
-assert "zizhan_vdef_drain_if_idle" in stop_io and stop_io.index("pthread_mutex_unlock(&gLock)") < stop_io.index("dispatch_after")
+assert "zizhan_hal_dump_and_guard" in stop_io and stop_io.index("pthread_mutex_unlock(&gLock)") < stop_io.index("dispatch_after")
 
 # D2-08: Cross-platform C ASan/UBSan test of ZizhanAudioWakeSync.h (runs on both Linux GCC/Clang and macOS)
 wake_harness = r"""
@@ -157,6 +166,22 @@ static void test_vdef_guard_state_machine(void)
     MockVdefCtx m8 = { .prewarm_refs = 1u, .read_err = -10851 };
     ZizhanVdefDrainResult r8 = zizhan_vdef_guard_drain(&ops, &m8, ZIZHAN_VDEF_GUARD_MAX_STOPS);
     assert(r8.status == ZIZHAN_VDEF_DRAIN_READ_ERR && r8.last_err == -10851 && m8.stop_calls == 0u);
+
+    /* 9. Phase 98B: generalized VirtualAudioDevice_* matching & bounded dump budgets */
+    assert(zizhan_vdef_uid_is_virtual("VirtualAudioDevice_Default"));
+    assert(zizhan_vdef_uid_is_virtual("VirtualAudioDevice_Media"));
+    assert(zizhan_vdef_uid_is_virtual("VirtualAudioDevice_LowLatency"));
+    assert(!zizhan_vdef_uid_is_virtual("Codec"));
+    assert(!zizhan_vdef_uid_is_virtual("ZizhanAudioDevice"));
+    assert(!zizhan_vdef_uid_is_virtual("VirtualAudioDevice"));
+    assert(!zizhan_vdef_uid_is_virtual(""));
+    assert(!zizhan_vdef_uid_is_virtual(NULL));
+
+    uint32_t budget = 0u;
+    assert(zizhan_hal_dump_budget_allow(&budget, 2u) && budget == 1u);
+    assert(zizhan_hal_dump_budget_allow(&budget, 2u) && budget == 2u);
+    assert(!zizhan_hal_dump_budget_allow(&budget, 2u) && budget == 2u);
+    assert(!zizhan_hal_dump_budget_allow(NULL, 2u));
 }
 
 typedef struct {

@@ -275,6 +275,12 @@ static inline bool zizhan_audio_should_log_activate(unsigned depth, unsigned pre
     return depth == 0u && prev_count < max_logs;
 }
 
+static inline bool zizhan_audio_should_log_category(
+    unsigned depth, unsigned prev_count, unsigned max_logs, bool ok)
+{
+    return depth == 0u && (prev_count < max_logs || !ok);
+}
+
 /* Phase 97C / 98A (Carbon R12 -> R13 C2 / OBS-17):
  * Phase 97C dual-wave live verification refuted the R12 ObjC prewarm-latch hypothesis, and
  * Carbon R13 proved MediaExperience _cmsmUpdatePrewarmStateOfAudioDeviceAndVibrator is a

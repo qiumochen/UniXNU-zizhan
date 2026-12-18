@@ -981,6 +981,10 @@ def ensure_safari_unmuted(
 
     Priority order:
       1. Visible muted-autoplay toast ('× 已静音开播 点击恢复音量') on recent frames -> tap toast CTA.
+         If post-tap speaker state is 'muted', chain _tap_speaker_with_hover_fallback(); if it is
+         'bar_hidden' (or otherwise not confirmed 'unmuted'), safely reveal the control bar via
+         `reveal_tap_xy`, re-check speaker state, skip secondary tap when already 'unmuted' (or
+         still hidden with WebKit.GPU already in Playback), else chain _tap_speaker_with_hover_fallback().
       2. Visible muted speaker icon (🔇) in the bottom control bar on recent frames -> tap speaker icon.
       3. Visible unmuted speaker icon (🔊) on the latest frame -> do nothing (zero false-positive taps).
       4. Auto-hidden control bar ('bar_hidden') while either an earlier frame showed the muted toast OR
@@ -990,6 +994,13 @@ def ensure_safari_unmuted(
     """
     frames_recent = list(recent_frames or [])
     frames_all = list(all_frames) if all_frames is not None else list(frames_recent)
+
+    def _speaker_action_label(res_spk: dict[str, Any]) -> str:
+        if res_spk.get("slider_tap_xy") is not None:
+            return "speaker_hover_slider"
+        if res_spk.get("hover_second_tap"):
+            return "speaker_hover_click2"
+        return "speaker_tap"
 
     def _tap_speaker_with_hover_fallback(raw_xy: tuple[Any, Any]) -> dict[str, Any]:
         tx, ty = int(raw_xy[0]), int(raw_xy[1])
@@ -1040,39 +1051,145 @@ def ensure_safari_unmuted(
             out_extra["extra_taps"] = extra_taps
         return out_extra
 
+    def _tap_muted_toast_with_fallback(
+        mt: dict[str, Any],
+        *,
+        source_frame: str,
+        method_prefix: str,
+        extra_fields: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        extra = dict(extra_fields or {})
+        tap_xy = tuple(mt.get("tap_xy") or SAFARI_UNMUTE_TOAST_TAP)
+        toast_xy = (int(tap_xy[0]), int(tap_xy[1]))
+        tap_fn(toast_xy)
+        sleep_fn(4.0)
+        p_after, _ = capture_fn("02-safari-08-unmuted.png")
+        post_icon = detect_safari_muted_speaker_icon(p_after)
+        initial_post_state = post_icon.get("speaker_state")
+
+        if initial_post_state == "unmuted":
+            return {
+                **mt,
+                **extra,
+                "detected": True,
+                "tapped": True,
+                "method": method_prefix,
+                "unmute_action": f"{method_prefix}:confirmed_unmuted",
+                "source_frame": source_frame,
+                "tap_xy": [toast_xy[0], toast_xy[1]],
+                "post_speaker_state": "unmuted",
+                "post_shot": p_after.name,
+            }
+
+        if initial_post_state == "muted":
+            spk_xy = tuple(post_icon.get("tap_xy") or SAFARI_SPEAKER_UNMUTE_TAP)
+            res_spk = _tap_speaker_with_hover_fallback(spk_xy)
+            return {
+                **mt,
+                **extra,
+                "detected": True,
+                "tapped": True,
+                "method": f"{method_prefix}_then_speaker",
+                "unmute_action": f"{method_prefix}->post_muted->{_speaker_action_label(res_spk)}",
+                "source_frame": source_frame,
+                "toast_tap_xy": [toast_xy[0], toast_xy[1]],
+                "initial_post_speaker_state": initial_post_state,
+                **res_spk,
+            }
+
+        # Phase 98E: post_speaker_state is "bar_hidden" (or otherwise unconfirmed != "unmuted").
+        # Safely reveal the control bar via the empty bottom-bar spacer (never center Play/Pause!),
+        # re-check speaker state, skip secondary tap if already unmuted, else chain :hover-first.
+        reveal_raw = post_icon.get("reveal_tap_xy") or SAFARI_CONTROL_BAR_REVEAL_TAP
+        reveal_xy = (int(reveal_raw[0]), int(reveal_raw[1]))
+        tap_fn(reveal_xy)
+        sleep_fn(1.0)
+        p_rev, _ = capture_fn("02-safari-08a-reveal-bar.png")
+        rev_icon = detect_safari_muted_speaker_icon(p_rev)
+        rev_state = rev_icon.get("speaker_state")
+
+        if rev_state == "unmuted":
+            return {
+                **mt,
+                **extra,
+                "detected": True,
+                "tapped": True,
+                "method": f"{method_prefix}_bar_hidden_confirmed_unmuted",
+                "unmute_action": (
+                    f"{method_prefix}->{initial_post_state}->reveal_bar->already_unmuted_skip_speaker"
+                ),
+                "source_frame": source_frame,
+                "toast_tap_xy": [toast_xy[0], toast_xy[1]],
+                "tap_xy": [toast_xy[0], toast_xy[1]],
+                "initial_post_speaker_state": initial_post_state,
+                "reveal_tapped": True,
+                "reveal_tap_xy": [reveal_xy[0], reveal_xy[1]],
+                "reveal_shot": p_rev.name,
+                "revealed_speaker_state": rev_state,
+                "post_speaker_state": "unmuted",
+                "post_shot": p_rev.name,
+            }
+
+        stage_klog_after = klog_slice_fn() or ""
+        webkit_playback_after = bool(RE_WEBKIT_AUDIO_PLAYBACK.search(stage_klog_after))
+        if rev_state != "muted" and webkit_playback_after:
+            return {
+                **mt,
+                **extra,
+                "detected": True,
+                "tapped": True,
+                "method": f"{method_prefix}_bar_hidden_already_playback",
+                "unmute_action": (
+                    f"{method_prefix}->{initial_post_state}->reveal_bar->"
+                    f"{rev_state}_webkit_playback_skip_speaker"
+                ),
+                "source_frame": source_frame,
+                "toast_tap_xy": [toast_xy[0], toast_xy[1]],
+                "tap_xy": [toast_xy[0], toast_xy[1]],
+                "initial_post_speaker_state": initial_post_state,
+                "reveal_tapped": True,
+                "reveal_tap_xy": [reveal_xy[0], reveal_xy[1]],
+                "reveal_shot": p_rev.name,
+                "revealed_speaker_state": rev_state,
+                "webkit_playback_seen": True,
+                "post_speaker_state": rev_state,
+                "post_shot": p_rev.name,
+            }
+
+        spk_xy = tuple(rev_icon.get("tap_xy") or SAFARI_SPEAKER_UNMUTE_TAP)
+        res_spk = _tap_speaker_with_hover_fallback(spk_xy)
+        return {
+            **mt,
+            **extra,
+            "detected": True,
+            "tapped": True,
+            "method": f"{method_prefix}_bar_hidden_then_speaker",
+            "unmute_action": (
+                f"{method_prefix}->{initial_post_state}->reveal_bar->"
+                f"{rev_state}->{_speaker_action_label(res_spk)}"
+            ),
+            "source_frame": source_frame,
+            "toast_tap_xy": [toast_xy[0], toast_xy[1]],
+            "initial_post_speaker_state": initial_post_state,
+            "reveal_tapped": True,
+            "reveal_tap_xy": [reveal_xy[0], reveal_xy[1]],
+            "reveal_shot": p_rev.name,
+            "revealed_speaker_state": rev_state,
+            "webkit_playback_seen": webkit_playback_after,
+            **res_spk,
+        }
+
     # 1. Inspect recent frames (newest first) for muted toast or visible speaker icon state
     latest_icon: dict[str, Any] | None = None
     latest_icon_frame = ""
     for pf in reversed(frames_recent):
         mt = detect_safari_muted_toast(pf)
         if mt.get("detected"):
-            tap_xy = tuple(mt.get("tap_xy") or SAFARI_UNMUTE_TOAST_TAP)
-            tap_fn((int(tap_xy[0]), int(tap_xy[1])))
-            sleep_fn(4.0)
-            p_after, _ = capture_fn("02-safari-08-unmuted.png")
-            post_icon = detect_safari_muted_speaker_icon(p_after)
-            if post_icon.get("speaker_state") == "muted":
-                spk_xy = tuple(post_icon.get("tap_xy") or SAFARI_SPEAKER_UNMUTE_TAP)
-                res_spk = _tap_speaker_with_hover_fallback(spk_xy)
-                return {
-                    **mt,
-                    "detected": True,
-                    "tapped": True,
-                    "method": "muted_toast_then_speaker",
-                    "source_frame": pf.name,
-                    "toast_tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
-                    **res_spk,
-                }
-            return {
-                **mt,
-                "detected": True,
-                "tapped": True,
-                "method": "muted_toast",
-                "source_frame": pf.name,
-                "tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
-                "post_speaker_state": post_icon.get("speaker_state"),
-                "post_shot": p_after.name,
-            }
+            return _tap_muted_toast_with_fallback(
+                mt,
+                source_frame=pf.name,
+                method_prefix="muted_toast",
+            )
         ic = detect_safari_muted_speaker_icon(pf)
         if latest_icon is None:
             latest_icon = ic
@@ -1085,6 +1202,7 @@ def ensure_safari_unmuted(
                 "detected": True,
                 "tapped": True,
                 "method": "speaker_icon_muted",
+                "unmute_action": f"speaker_icon_muted->{_speaker_action_label(res_tap)}",
                 "source_frame": pf.name,
                 **res_tap,
             }
@@ -1096,6 +1214,7 @@ def ensure_safari_unmuted(
             "detected": False,
             "tapped": False,
             "method": "already_unmuted",
+            "unmute_action": "already_unmuted:no_tap",
             "source_frame": latest_icon_frame,
         }
 
@@ -1116,6 +1235,7 @@ def ensure_safari_unmuted(
             "detected": False,
             "tapped": False,
             "method": "bar_hidden_already_playback",
+            "unmute_action": "bar_hidden_already_playback:no_tap",
             "webkit_playback_seen": True,
             "source_frame": latest_icon_frame,
         }
@@ -1128,26 +1248,18 @@ def ensure_safari_unmuted(
 
     rev_toast = detect_safari_muted_toast(p_rev)
     if rev_toast.get("detected"):
-        tap_xy = tuple(rev_toast.get("tap_xy") or SAFARI_UNMUTE_TOAST_TAP)
-        tap_fn((int(tap_xy[0]), int(tap_xy[1])))
-        sleep_fn(4.0)
-        p_after, _ = capture_fn("02-safari-08-unmuted.png")
-        post_icon = detect_safari_muted_speaker_icon(p_after)
-        return {
-            **rev_toast,
-            "detected": True,
-            "tapped": True,
-            "method": "revealed_muted_toast",
-            "reveal_tapped": True,
-            "reveal_tap_xy": [int(reveal_xy[0]), int(reveal_xy[1])],
-            "reveal_shot": p_rev.name,
-            "prior_toast_frame": prior_toast_frame,
-            "webkit_playback_seen": webkit_playback_seen,
-            "source_frame": p_rev.name,
-            "tap_xy": [int(tap_xy[0]), int(tap_xy[1])],
-            "post_speaker_state": post_icon.get("speaker_state"),
-            "post_shot": p_after.name,
-        }
+        return _tap_muted_toast_with_fallback(
+            rev_toast,
+            source_frame=p_rev.name,
+            method_prefix="revealed_muted_toast",
+            extra_fields={
+                "reveal_tapped": True,
+                "reveal_tap_xy": [int(reveal_xy[0]), int(reveal_xy[1])],
+                "reveal_shot": p_rev.name,
+                "prior_toast_frame": prior_toast_frame,
+                "webkit_playback_seen": webkit_playback_seen,
+            },
+        )
 
     rev_icon = detect_safari_muted_speaker_icon(p_rev)
     if rev_icon.get("detected"):
@@ -1158,6 +1270,7 @@ def ensure_safari_unmuted(
             "detected": True,
             "tapped": True,
             "method": "revealed_speaker_icon_muted",
+            "unmute_action": f"bar_hidden->reveal_bar->speaker_icon_muted->{_speaker_action_label(res_tap)}",
             "reveal_tapped": True,
             "reveal_tap_xy": [int(reveal_xy[0]), int(reveal_xy[1])],
             "reveal_shot": p_rev.name,
@@ -1167,15 +1280,17 @@ def ensure_safari_unmuted(
             **res_tap,
         }
 
+    rev_method = (
+        "revealed_already_unmuted"
+        if rev_icon.get("speaker_state") == "unmuted"
+        else "revealed_bar_still_hidden"
+    )
     return {
         **rev_icon,
         "detected": False,
         "tapped": False,
-        "method": (
-            "revealed_already_unmuted"
-            if rev_icon.get("speaker_state") == "unmuted"
-            else "revealed_bar_still_hidden"
-        ),
+        "method": rev_method,
+        "unmute_action": f"bar_hidden->reveal_bar->{rev_method}",
         "reveal_tapped": True,
         "reveal_tap_xy": [int(reveal_xy[0]), int(reveal_xy[1])],
         "reveal_shot": p_rev.name,
@@ -2670,6 +2785,7 @@ def main(argv: list[str] | None = None) -> int:
             "loaded_shot": saf_0_info,
             "motion": safari_motion,
             "unmute_toast": safari_unmute_info,
+            "unmute_action": safari_unmute_info.get("unmute_action"),
             "stage_klog": safari_stage_klog,
         }
 

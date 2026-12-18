@@ -98,8 +98,16 @@ def _p90(vals: Sequence[float | int]) -> float | None:
     return round(ordered[idx], 2)
 
 
+def _normalize_klog_text(raw_text: str) -> str:
+    """Strip embedded NUL bytes and normalize CRLF / multi-CR-LF / bare CR line breaks."""
+    cleaned = raw_text.replace("\x00", "")
+    cleaned = re.sub(r"\r+\n", "\n", cleaned)
+    return cleaned.replace("\r", "\n")
+
+
 def split_xnulog_zones(raw_text: str) -> dict[str, Any]:
     """Split `klog.py` `XNULOG v1` text into header metadata, `CONSOLE`, and `DIAG`."""
+    raw_text = _normalize_klog_text(raw_text)
     hdr_m = re.match(r"^XNULOG v1 \(zizhan klog: reason (\d+), flush (\d+)\)", raw_text)
     reason_map = {1: "deadline", 2: "panic", 3: "flip-mark", 4: "power-key", 5: "periodic"}
     header = None
@@ -1398,7 +1406,7 @@ def _extract_outer_native(console_text: str) -> dict[str, Any]:
 
 
 def _extract_audio_hal(console_text: str, ring_wrapped: bool) -> dict[str, Any]:
-    """Phase 93: Audit Darwin24 board HAL bindfs mount and ZizhanAudio AudioServerPlugIn load."""
+    """Phase 93 / 97C: Audit Darwin24 board HAL bindfs mount, ZizhanAudio HAL routing, prewarm, and start probe telemetry."""
     bindfs_re = re.compile(
         r"Pong init:\s+Darwin24 board HAL view\s+result=(-?\d+)\s+errno=(\d+)"
     )
@@ -1421,6 +1429,40 @@ def _extract_audio_hal(console_text: str, ring_wrapped: bool) -> dict[str, Any]:
         and (not factory_accepted)
         and (bindfs_observed or audiomxd_observed)
     )
+    routing_hits = re.findall(
+        r"ZizhanAudio HAL:\s+routing mode=([A-Za-z0-9_.-]+)",
+        console_text,
+    )
+    routing_mode = routing_hits[-1] if routing_hits else None
+
+    prewarm_stripped_re = re.compile(
+        r"ZIZHAN_AUDIO_SESSION:[^\r\n]*\b(?:"
+        r"prewarm_stripped=0x[0-9a-fA-F]+->0x[0-9a-fA-F]+"
+        r"|opts=0x20000000->0x[0-9a-fA-F]+"
+        r")\b",
+        re.I,
+    )
+    prewarm_stripped_count = len(prewarm_stripped_re.findall(console_text))
+    prewarm_skipped_count = len(
+        re.findall(r"ZIZHAN_AUDIO_SESSION:[^\r\n]*\bskipped_prewarm=1\b", console_text)
+    )
+
+    start_probe_re = re.compile(
+        r"ZIZHAN_AUDIO_START_PROBE:\s+(?P<proc>\S+)\s+fn=(?P<fn>\S+)\s+"
+        r"rc=(?P<rc>-?\d+)(?:\s+\(0x[0-9a-fA-F]+\))?\s+dt_ms=(?P<dt_ms>\d+)"
+        r"(?:\s+avas_active=(?P<avas>\d+))?"
+    )
+    start_probe_hits = list(start_probe_re.finditer(console_text))
+    start_probe_total = len(start_probe_hits)
+    start_probe_err_66681_count = sum(
+        1 for m in start_probe_hits if int(m.group("rc")) == -66681
+    )
+    start_probe_max_dt_ms = (
+        max(int(m.group("dt_ms")) for m in start_probe_hits)
+        if start_probe_hits
+        else None
+    )
+
     if bindfs_failed:
         status = "BINDFS_FAILED"
     elif factory_accepted:
@@ -1442,6 +1484,12 @@ def _extract_audio_hal(console_text: str, ring_wrapped: bool) -> dict[str, Any]:
         "has_early_boot": has_early_boot,
         "audiomxd_observed": audiomxd_observed,
         "audio_hal_not_loaded": audio_hal_not_loaded,
+        "routing_mode": routing_mode,
+        "prewarm_stripped_count": prewarm_stripped_count,
+        "prewarm_skipped_count": prewarm_skipped_count,
+        "start_probe_total": start_probe_total,
+        "start_probe_err_66681_count": start_probe_err_66681_count,
+        "start_probe_max_dt_ms": start_probe_max_dt_ms,
     }
 
 
@@ -1454,7 +1502,7 @@ def analyze_klog(
 ) -> dict[str, Any]:
     """Parse one `klog` byte buffer into the canonical 8-dimension doctor report."""
     digest = hashlib.sha256(raw_bytes).hexdigest()
-    raw_text = raw_bytes.decode("latin-1", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    raw_text = _normalize_klog_text(raw_bytes.decode("latin-1", errors="replace"))
     if not raw_bytes or not raw_text.strip():
         return {
             "schema": SCHEMA,
@@ -1605,6 +1653,18 @@ def analyze_klog(
         warnings.append(
             "audio_hal_not_loaded: 无环绕/含早启日志中未命中 `ZizhanAudio HAL: AudioServerPlugIn factory accepted`，"
             "ZizhanAudio.driver 未加载；请先核查 /pong/init 权限与 /pong/audio-hal18"
+        )
+    if audio_hal["start_probe_err_66681_count"] > 0:
+        warnings.append(
+            f"OBS-17/C2 诊断提示: 检测到 ZIZHAN_AUDIO_START_PROBE 出现 "
+            f"kAudioQueueErr_CannotStart (-66681) 失败"
+            f"（count={audio_hal['start_probe_err_66681_count']}/{audio_hal['start_probe_total']}, "
+            f"max_dt_ms={audio_hal['start_probe_max_dt_ms']}, "
+            f"routing_mode={audio_hal['routing_mode']}, "
+            f"prewarm_stripped={audio_hal['prewarm_stripped_count']}, "
+            f"prewarm_skipped={audio_hal['prewarm_skipped_count']}）；"
+            "非阻断观测（不计入 13 项内核红线），排查指引：核查 mediaplaybackd prewarm 占线、"
+            "AVAudioSession 激活态、AudioQueueStart 3s 超时与 ZizhanAudio HAL StartIO 链路"
         )
 
     audio_hal_gate_failed = False
@@ -1983,7 +2043,11 @@ def render_single_markdown(doc: dict[str, Any]) -> str:
     ah = doc.get("audio_hal") or {}
     lines.append(
         f"| **音频 HAL 挂载** | 状态=`{ah.get('status')}`, bindfs `result={ah.get('bindfs_result')}` "
-        f"`errno={ah.get('bindfs_errno')}`, `factory_accepted`=`{ah.get('factory_accepted_count')}` |"
+        f"`errno={ah.get('bindfs_errno')}`, `factory_accepted`=`{ah.get('factory_accepted_count')}`, "
+        f"`routing_mode`=`{ah.get('routing_mode')}`, "
+        f"prewarm strip/skip=`{ah.get('prewarm_stripped_count')}/{ah.get('prewarm_skipped_count')}`, "
+        f"start_probe=`{ah.get('start_probe_total')}` "
+        f"(`-66681`=`{ah.get('start_probe_err_66681_count')}`, `max_dt_ms`=`{ah.get('start_probe_max_dt_ms')}`) |"
     )
     if doc.get("warnings"):
         lines.extend(["", "> [!WARNING]"])

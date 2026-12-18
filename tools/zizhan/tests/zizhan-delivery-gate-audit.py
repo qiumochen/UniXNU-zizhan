@@ -502,6 +502,46 @@ class DeliveryGateAuditTests(unittest.TestCase):
                 rep["blocking_failures"],
             )
 
+    def test_wave2_r12_prewarm_and_start_probe_telemetry_and_66681_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-audit-r12-") as td:
+            root = Path(td)
+            w1 = _build_wave1(self.mod, root)
+            w2 = _build_wave2(self.mod, root)
+            klog_p = w2 / "klog-delivery-gate.txt"
+            base_klog = klog_p.read_text(encoding="utf-8")
+
+            # 1) R12 stripped prewarm (Phase 97C exact format + skipped_prewarm) + fast rc=0 start probe -> MACHINE_PASS
+            klog_p.write_text(
+                base_klog
+                + "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 prewarm_stripped=0x20000000->0x0\n"
+                + "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 skipped_prewarm=1 raw_opts=0x20000000 mode=2\n"
+                + "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=0 (0x0) dt_ms=12 avas_active=1\n",
+                encoding="utf-8",
+            )
+            rep_ok = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2)
+            self.assertEqual(rep_ok["machine_verdict"], "MACHINE_PASS", rep_ok["blocking_failures"])
+            tl_ck = rep_ok["waves"]["wave2_delivery"]["checks"]["audio_timeline"]
+            self.assertEqual(tl_ck["opts_0x20000000_unreleased"], 0)
+            self.assertEqual(tl_ck["prewarm_stripped_total"], 1)
+            self.assertEqual(tl_ck["prewarm_skipped_total"], 1)
+            self.assertEqual(tl_ck["start_probe_ok_count"], 1)
+            self.assertEqual(tl_ck["start_probe_err_66681_count"], 0)
+
+            # 2) Any -66681 start probe error degrades audio_timeline and blocks delivery gate with OBS-17/C2 tag
+            klog_p.write_text(
+                base_klog
+                + "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=-66681 (0xfffefb87) dt_ms=3006 avas_active=1\n",
+                encoding="utf-8",
+            )
+            rep_fail = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2)
+            self.assertEqual(rep_fail["machine_verdict"], "MACHINE_FAIL")
+            self.assertFalse(rep_fail["waves"]["wave2_delivery"]["checks"]["audio_timeline"]["ok"])
+            self.assertEqual(rep_fail["waves"]["wave2_delivery"]["checks"]["audio_timeline"]["start_probe_err_66681_count"], 1)
+            self.assertTrue(
+                any("OBS-17/C2" in f and "err_66681=1" in f for f in rep_fail["blocking_failures"]),
+                rep_fail["blocking_failures"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

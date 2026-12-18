@@ -562,6 +562,234 @@ class DailyUseRegressionTests(unittest.TestCase):
             self.assertEqual(ut["pass_count"], 1)
             self.assertEqual(ut["total_kicks"], 0)
 
+    def test_rq10_darwinboot_cmdline_and_chosen_bounds(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = root / "v63-bounds-silent"
+            stage = sil / "stage/EFI/UniXNU"
+            stage.mkdir(parents=True)
+            img = sil / "pong-xnu-initial.img"
+            img.write_bytes(b"img")
+            (stage / "kernel.macho.adt").write_bytes(b"\x00" * 640000 + b"zizhan-dbg-token\x00")
+
+            def _make_padded_args(target_len: int, prefix: str) -> str:
+                # Build unique valid tokens of exact byte length `target_len`.
+                toks = [prefix]
+                idx = 0
+                while True:
+                    cur = " ".join(toks)
+                    rem = target_len - len(cur)
+                    if rem == 0:
+                        return cur
+                    if rem <= 16:
+                        toks.append("x=" + ("1" * (rem - 3)))
+                        return " ".join(toks)
+                    toks.append(f"k{idx:03d}=1")
+                    idx += 1
+
+            # 1023 B cmdline passes; 1024 B fails (DarwinBoot24 < 1024 B hard limit)
+            args_1023 = _make_padded_args(1023, "serial=0")
+            self.assertEqual(len(args_1023.encode("utf-8")), 1023)
+            (stage / "unixnu.toml").write_text(f'[[entry]]\nargs = "{args_1023}"\n', encoding="utf-8")
+            ok_1023, msg_1023 = mod.check_unattended_image_safe(img)
+            self.assertTrue(ok_1023, msg_1023)
+
+            args_1024 = _make_padded_args(1024, "serial=0")
+            self.assertEqual(len(args_1024.encode("utf-8")), 1024)
+            (stage / "unixnu.toml").write_text(f'[[entry]]\nargs = "{args_1024}"\n', encoding="utf-8")
+            ok_1024, msg_1024 = mod.check_unattended_image_safe(img)
+            self.assertFalse(ok_1024)
+            self.assertIn("1023 B", msg_1024)
+
+            # Reset unixnu.toml to short valid cmdline; test /chosen zizhan-boot-args 1020 vs 1021 B & embedded NUL
+            (stage / "unixnu.toml").write_text('[[entry]]\nargs = "serial=0 pong_autoreset=420"\n', encoding="utf-8")
+            chosen_file = root / "v63-bounds-silent.chosen-bootargs.txt"
+            chosen_1020 = _make_padded_args(1020, "zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_debugd=1")
+            self.assertEqual(len(chosen_1020.encode("utf-8")), 1020)
+            chosen_file.write_bytes(chosen_1020.encode("utf-8") + b"\x00")
+            ok_c1020, msg_c1020 = mod.check_unattended_image_safe(img)
+            self.assertTrue(ok_c1020, msg_c1020)
+
+            chosen_1021 = _make_padded_args(1021, "zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_debugd=1")
+            self.assertEqual(len(chosen_1021.encode("utf-8")), 1021)
+            chosen_file.write_bytes(chosen_1021.encode("utf-8") + b"\x00")
+            ok_c1021, msg_c1021 = mod.check_unattended_image_safe(img)
+            self.assertFalse(ok_c1021)
+            self.assertIn("1020 B", msg_c1021)
+
+            chosen_file.write_bytes(b"zizhan_pulse_dry=1\x00zizhan_haptics_dry=1\x00")
+            ok_nul, msg_nul = mod.check_unattended_image_safe(img)
+            self.assertFalse(ok_nul)
+            self.assertIn("embedded NUL", msg_nul)
+
+            # Standalone copied .img with 1024 B embedded args or 1021 B embedded ADT zizhan-boot-args must fail
+            standalone = root / "standalone-silent.img"
+            standalone.write_bytes(f'args = "{args_1024}"\n'.encode("utf-8"))
+            ok_sa_cmd, msg_sa_cmd = mod.check_unattended_image_safe(standalone)
+            self.assertFalse(ok_sa_cmd)
+            self.assertIn("1023 B", msg_sa_cmd)
+
+            bad_val = chosen_1021.encode("utf-8") + b"\x00"
+            standalone.write_bytes(
+                b"\x00" * 32 + b"zizhan-boot-args" + (b"\x00" * 16) + struct.pack("<I", len(bad_val)) + bad_val
+            )
+            ok_sa_zba, msg_sa_zba = mod.check_unattended_image_safe(standalone)
+            self.assertFalse(ok_sa_zba)
+            self.assertIn("1020 B", msg_sa_zba)
+
+    def test_rq10_unattended_silence_variants_and_duplicates(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = root / "v63-variants-silent"
+            stage = sil / "stage/EFI/UniXNU"
+            stage.mkdir(parents=True)
+            img = sil / "pong-xnu-initial.img"
+            img.write_bytes(b"img")
+            (stage / "kernel.macho.adt").write_bytes(b"\x00" * 640000 + b"zizhan-dbg-token\x00")
+            (stage / "unixnu.toml").write_text('[[entry]]\nargs = "serial=0 pong_autoreset=420"\n', encoding="utf-8")
+            chosen = root / "v63-variants-silent.chosen-bootargs.txt"
+
+            forbidden_variants = [
+                "zizhan_audio_attended=2",
+                "zizhan_audio_attended=0x1",
+                "zizhan_audio_attended",
+                "-zizhan_audio_attended",
+                "-zizhan_audio_attended=1",
+                "zizhan_user_present",
+                "-zizhan_user_present=1",
+                "zizhan_tone_x=2",
+                "zizhan_pulse_hold=1",
+                "zizhan_tone_repeat=1",
+                "zizhan_pulse_dry=0x0",
+                "zizhan_haptics_dry=00",
+                "zizhan_pulse_dry=+0",
+            ]
+            for bad_tok in forbidden_variants:
+                chosen.write_text(f"zizhan_debugd=1 {bad_tok}\n", encoding="utf-8")
+                ok, msg = mod.check_unattended_image_safe(img)
+                self.assertFalse(ok, f"expected refusal for {bad_tok!r}, got ok")
+                self.assertIn(bad_tok, msg)
+
+            # Explicit zizhan_audio_attended=0 is silent and allowed
+            chosen.write_text(
+                "zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_audio_attended=0\n",
+                encoding="utf-8",
+            )
+            ok_zero, msg_zero = mod.check_unattended_image_safe(img)
+            self.assertTrue(ok_zero, msg_zero)
+
+            # Duplicate/conflicting keys (single-file and cross-file) must fail-closed
+            chosen.write_text(
+                "zizhan_debugd=0 zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1\n",
+                encoding="utf-8",
+            )
+            ok_dup1, msg_dup1 = mod.check_unattended_image_safe(img)
+            self.assertFalse(ok_dup1)
+            self.assertIn("conflicting duplicate", msg_dup1)
+            ok_soak_dup, msg_soak_dup = mod.check_soak_image_bootargs(img, require_metadata=True)
+            self.assertFalse(ok_soak_dup)
+            self.assertIn("conflicting duplicate", msg_soak_dup)
+
+            # Cross-file duplicate key between unixnu.toml and .chosen-bootargs.txt
+            (stage / "unixnu.toml").write_text(
+                '[[entry]]\nargs = "serial=0 zizhan_audio_prewarm=1 pong_autoreset=420"\n', encoding="utf-8"
+            )
+            chosen.write_text(
+                "zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_audio_prewarm=2\n",
+                encoding="utf-8",
+            )
+            ok_cross, msg_cross = mod.check_unattended_image_safe(img)
+            self.assertFalse(ok_cross)
+            self.assertIn("conflicting duplicate", msg_cross)
+
+            # Hex/octal zero disabling default-ON sleep must fail soak guard
+            (stage / "unixnu.toml").write_text('[[entry]]\nargs = "serial=0 pong_autoreset=420"\n', encoding="utf-8")
+            chosen.write_text(
+                "zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_sleep=0x0\n",
+                encoding="utf-8",
+            )
+            ok_slp, msg_slp = mod.check_soak_image_bootargs(img, require_metadata=True)
+            self.assertFalse(ok_slp)
+            self.assertIn("zizhan_sleep=0", msg_slp)
+
+            # Standalone .img cross-region duplicate between embedded args and ADT zizhan-boot-args
+            standalone = root / "standalone-dup-silent.img"
+            val = b"zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1\x00"
+            standalone.write_bytes(
+                b'args = "serial=0 zizhan_debugd=0"\n'
+                + b"\x00" * 32
+                + b"zizhan-boot-args"
+                + (b"\x00" * 16)
+                + struct.pack("<I", len(val))
+                + val
+            )
+            ok_sa_dup, msg_sa_dup = mod.check_unattended_image_safe(standalone)
+            self.assertFalse(ok_sa_dup)
+            self.assertIn("conflicting duplicate", msg_sa_dup)
+
+    def test_rq10_audio_prewarm_values_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = root / "phase97c-v63-prewarm-silent"
+            stage = sil / "stage/EFI/UniXNU"
+            stage.mkdir(parents=True)
+            img = sil / "pong-xnu-initial.img"
+            img.write_bytes(b"img")
+            (stage / "kernel.macho.adt").write_bytes(b"\x00" * 640000 + b"zizhan-dbg-token\x00")
+            (stage / "unixnu.toml").write_text('[[entry]]\nargs = "serial=0 pong_autoreset=420"\n', encoding="utf-8")
+            chosen = root / "phase97c-v63-prewarm-silent.chosen-bootargs.txt"
+
+            for prewarm in ("0", "1", "2"):
+                chosen.write_bytes(
+                    f"zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_audio_prewarm={prewarm}\x00".encode(
+                        "utf-8"
+                    )
+                )
+                for mode in ("smoke", "soak60", "waves"):
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPT),
+                            "--mode",
+                            mode,
+                            "--image",
+                            str(img),
+                            "--require-silent-bootargs",
+                            "--dry-run",
+                            "--json",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    self.assertTrue(json.loads(res.stdout)["ok"], f"prewarm={prewarm} mode={mode}")
+
+            for bad_prewarm in ("zizhan_audio_prewarm=3", "zizhan_audio_prewarm=abc", "zizhan_audio_prewarm"):
+                chosen.write_bytes(
+                    f"zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 {bad_prewarm}\x00".encode("utf-8")
+                )
+                res_bad = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT),
+                        "--mode",
+                        "soak60",
+                        "--image",
+                        str(img),
+                        "--require-silent-bootargs",
+                        "--dry-run",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res_bad.returncode, 2, f"expected rc=2 for {bad_prewarm}")
+                self.assertIn("zizhan_audio_prewarm", res_bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -192,12 +192,144 @@ def main() -> None:
         check_m3.emit_scripts(spaced_dir, manifest_path, tricky_summary)
         rb_text = (spaced_dir / "rollback-boot-b.sh").read_text(encoding="utf-8")
         assert "STOCK='/tmp/boot $(id).img'" in rb_text, rb_text
+        assert f'"{PART}"' in rb_text and '[ ! -L "$STOCK" ]' in rb_text, rb_text
         r = subprocess.run(["bash", "-n", str(spaced_dir / "rollback-boot-b.sh")], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         r2 = subprocess.run(["bash", "-n", str(spaced_dir / "run-m3-ram-test.sh")], capture_output=True, text=True)
         assert r2.returncode == 0, r2.stderr
 
-    print("PASS m3-standalone-preflight: header/PONGFAT-CRC+SHA/ARMd/AVBf/sealed-anchor/shlex-quote checks and ZIZHAN_USER_PRESENT gate")
+        # 7. RQ4 hardening: idempotent emit_scripts + 0755 perms + zero leftover .tmp files
+        rb_before = (spaced_dir / "rollback-boot-b.sh").read_bytes()
+        ram_before = (spaced_dir / "run-m3-ram-test.sh").read_bytes()
+        check_m3.emit_scripts(spaced_dir, manifest_path, tricky_summary)
+        assert (spaced_dir / "rollback-boot-b.sh").read_bytes() == rb_before
+        assert (spaced_dir / "run-m3-ram-test.sh").read_bytes() == ram_before
+        assert not list(spaced_dir.glob("*.tmp"))
+        assert ((spaced_dir / "rollback-boot-b.sh").stat().st_mode & 0o777) == 0o755
+
+        # 8. RQ4 hardening: require_backup blocks without backup; complete stock trio passes; missing recovery_b fails
+        img, manifest_path, _ = make_fixture(tmp)
+        try:
+            check_m3.verify_m3_package(manifest_path, check_sha=False, require_backup=True)
+            raise AssertionError("expected require_backup refusal")
+        except ValueError as e:
+            assert "rollback backup verification required" in str(e), e
+
+        # Build synthetic stock backup trio whose boot_b matches manifest stock_boot sha256
+        stock_b_raw = bytearray(PART)
+        stock_b_raw[0:8] = b"ANDROID!"
+        struct.pack_into("<4I", stock_b_raw, 8, 8192, 4096, 0, 1584)
+        struct.pack_into("<I", stock_b_raw, 40, 4)
+        stock_b_raw[PAGE:PAGE + 2] = b"MZ"
+        stock_b_raw[PAGE + 56:PAGE + 60] = b"ARMd"
+        real_stock_b_sha = hashlib.sha256(stock_b_raw).hexdigest()
+
+        m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        m_data["inputs"]["stock_boot"]["sha256"] = real_stock_b_sha
+        manifest_path.write_text(json.dumps(m_data, indent=2), encoding="utf-8")
+
+        bdir = tmp / "stock-backups"
+        bdir.mkdir()
+        raw_boot_b = tmp / "boot_b.stock.img"
+        raw_boot_b.write_bytes(stock_b_raw)
+        # Raw boot_b backup passes
+        s_raw = check_m3.verify_m3_package(
+            manifest_path, check_sha=False, backup_boot_raw=raw_boot_b, require_backup=True
+        )
+        assert s_raw["backup_verified"] is True
+
+        # Incomplete backup_dir (missing recovery_b) must fail hard
+        for part in ("boot_a", "boot_b"):
+            (bdir / f"{part}.img.gz").write_bytes(gzip.compress(bytes(stock_b_raw), mtime=0))
+        try:
+            check_m3.verify_m3_package(manifest_path, check_sha=False, backup_dir=bdir, require_backup=True)
+            raise AssertionError("expected incomplete backup trio refusal")
+        except ValueError as e:
+            assert "missing recovery_b" in str(e), e
+
+        # Add valid GKI recovery_b (k_sz=0, r_sz=8192) -> complete trio passes
+        rec_raw = bytearray(4096 + 8192)
+        rec_raw[0:8] = b"ANDROID!"
+        struct.pack_into("<4I", rec_raw, 8, 0, 8192, 0, 1584)
+        struct.pack_into("<I", rec_raw, 40, 4)
+        (bdir / "recovery_b.img.gz").write_bytes(gzip.compress(bytes(rec_raw), mtime=0))
+        s_trio = check_m3.verify_m3_package(manifest_path, check_sha=False, backup_dir=bdir, require_backup=True)
+        assert s_trio["backup_verified"] is True
+        assert s_trio["rollback_backups"]["complete_trio"] is True
+
+        # 9. RQ4 hardening: Carbon delivery gate hard block & unlock (and zero writes on blocked CLI --emit-scripts)
+        audit_fail = tmp / "audit-fail.json"
+        audit_fail.write_text(json.dumps({
+            "schema": "zizhan-delivery-gate-audit-v1",
+            "machine_verdict": "MACHINE_FAIL",
+            "blocking_failure_count": 1,
+            "blocking_failures": ["wave2_delivery:audio_timeline"],
+            "carbon_visual_signoff_required": True,
+            "visual_review_png_count": 3,
+            "waves": {"wave1_obs15_16": {"ok": True}, "wave2_delivery": {"ok": False}},
+        }), encoding="utf-8")
+        blocked_out = tmp / "blocked-scripts"
+        r_blk = subprocess.run(
+            [
+                "python3", str(MOD_PATH),
+                "--manifest", str(manifest_path),
+                "--no-sha",
+                "--delivery-gate-audit", str(audit_fail),
+                "--carbon-signoff-note", "CARBON-GATE4-2026-12-18-PASS",
+                "--require-delivery-unlock",
+                "--emit-scripts", str(blocked_out),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r_blk.returncode != 0 and "BLOCKED_BY_CARBON_DELIVERY_GATE" in r_blk.stderr, (r_blk.returncode, r_blk.stderr)
+        assert not blocked_out.exists(), "blocked delivery gate must not create emit-scripts output dir"
+
+        audit_pass = tmp / "audit-pass.json"
+        audit_pass.write_text(json.dumps({
+            "schema": "zizhan-delivery-gate-audit-v1",
+            "machine_verdict": "MACHINE_PASS",
+            "blocking_failure_count": 0,
+            "blocking_failures": [],
+            "carbon_visual_signoff_required": True,
+            "visual_review_png_count": 3,
+            "visual_review_pngs": [{"path": "a.png"}, {"path": "b.png"}, {"path": "c.png"}],
+            "waves": {"wave1_obs15_16": {"ok": True}, "wave2_delivery": {"ok": True}},
+            "out_dir_audit": {"ok": True},
+        }), encoding="utf-8")
+        s_unlock = check_m3.verify_m3_package(
+            manifest_path,
+            check_sha=False,
+            delivery_gate_audit=audit_pass,
+            carbon_signoff_note="CARBON-GATE4-2026-12-18-PASS",
+            require_delivery_unlock=True,
+        )
+        assert s_unlock["delivery_gate"]["unlocked"] is True
+
+        # 10. RQ4 hardening: path traversal in output.path and symlinked image rejected
+        trav_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        trav_m["output"]["path"] = "../escape.img"
+        trav_p = tmp / "trav-manifest.json"
+        trav_p.write_text(json.dumps(trav_m), encoding="utf-8")
+        try:
+            check_m3.verify_m3_package(trav_p, check_sha=False)
+            raise AssertionError("expected output.path traversal refusal")
+        except ValueError as e:
+            assert "traversal" in str(e), e
+
+        sym_img = tmp / "sym-aprime.img"
+        sym_img.symlink_to(img)
+        sym_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        sym_m["output"]["path"] = str(sym_img)
+        sym_p = tmp / "sym-manifest.json"
+        sym_p.write_text(json.dumps(sym_m), encoding="utf-8")
+        try:
+            check_m3.verify_m3_package(sym_p, check_sha=False)
+            raise AssertionError("expected symlink refusal")
+        except ValueError as e:
+            assert "symlink" in str(e), e
+
+    print("PASS m3-standalone-preflight: header/PONGFAT-CRC+SHA/ARMd/AVBf/backup-trio/delivery-gate/traversal/idempotency checks and ZIZHAN_USER_PRESENT gate")
 
 
 if __name__ == "__main__":

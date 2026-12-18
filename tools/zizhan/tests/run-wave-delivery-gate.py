@@ -1240,6 +1240,65 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertEqual(compact_err["verdict"], "error")
             self.assertIn("simulated timeline import failure", compact_err["warning"])
             self.assertEqual(summary_err["audio_timeline"]["verdict"], "error")
+            self.assertEqual(compact_err["prewarm_stripped_total"], 0)
+            self.assertEqual(compact_err["start_probe_err_66681_count"], 0)
+
+    def test_phase97c_r12_prefix_compat_and_audio_timeline_telemetry_passthrough(self) -> None:
+        """Phase 97C: Dual prefix (ZIZHAN_AUDIO_SESSION/ZIZHAN_AVAS) + R12 prewarm/start_probe passthrough."""
+        # 1) Stage regexes match both ZIZHAN_AUDIO_SESSION and ZIZHAN_AVAS (and preserve strict PCM gate)
+        saf_avas = (
+            "ZIZHAN_VPU_SERVICE: PM_ACTIVE bank=69\n"
+            "ZIZHAN_AVAS: com.apple.WebKit.GPU category=AVAudioSessionCategoryPlayback ok=1\n"
+            "ZIZHAN_AVAS: com.apple.WebKit.GPU setActive=1 opts=0x0->0x0 ok=1 err=0\n"
+        )
+        saf_res = self.mod.analyze_stage_klog_safari(saf_avas)
+        self.assertEqual(saf_res["webkit_playback_hits"], 2)
+        self.assertFalse(saf_res["ok"])  # Zero relaxation of PCM hard gate
+
+        bili_avas = (
+            "ZIZHAN_AVAS: bili-universal setActive=1 opts=0x0->0x0 ok=1 err=0\n"
+            "ZIZHAN_AUDIO_SESSION: bili-universal setActive=1 opts=0x0 ok=1 err=0 prewarm_stripped=0x20000000->0x0\n"
+        )
+        bili_res = self.mod.analyze_stage_klog_bilibili(bili_avas)
+        self.assertEqual(bili_res["bili_audio_active_hits"], 2)
+        self.assertFalse(bili_res["ok"])  # Zero relaxation of stereo PCM hard gate
+
+        # 2) run_audio_timeline_telemetry forwards all R12 metrics for exact Phase 97C live logs
+        with tempfile.TemporaryDirectory(prefix="zizhan-gate-p97c-") as td:
+            d = Path(td) / "wave-p97c"
+            d.mkdir()
+            klog = (
+                "Darwin Kernel Version 24.0.0\n"
+                "Pong init: Darwin24 board HAL view result=0 errno=0\n"
+                "audiomxd[86] <Notice>: ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
+                "ZizhanAudio HAL: routing mode=builtin-codec\n"
+                "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 prewarm_stripped=0x20000000->0x0\n"
+                "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 skipped_prewarm=1 raw_opts=0x20000000 mode=2\n"
+                "ZIZHAN_AUDIO_SESSION: bili-universal setActive=1 opts=0x0 ok=1 err=0\n"
+                "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=0 (0x0) dt_ms=14 avas_active=1\n"
+                "ZIZHAN_AUDIO_START_PROBE: com.apple.WebKit.GPU fn=AudioOutputUnitStart rc=0 (0x0) dt_ms=9 avas_active=1\n"
+                "ZizhanAudio HAL: StartIO result=0 client=2 users=1\n"
+                "ZIZHAN_AUDIO_DAEMON: session=2 start anchor=100 capture=0 audio_output=0\n"
+                "ZizhanAudio HAL: StopIO users=0 out_active=1 in_active=0 write_mix=500 read_in=0\n"
+                "ZIZHAN_AUDIO_DAEMON: session=2 PASS has_out=1 frames=192000 nonzero=185000 max_abs=12000 max_lr=12000/11900 starved=0\n"
+            )
+            (d / "klog-delivery-gate.txt").write_text(klog, encoding="utf-8")
+            summary: dict = {}
+            compact = self.mod.run_audio_timeline_telemetry(
+                out_dir=d,
+                klog_path=d / "klog-delivery-gate.txt",
+                summary=summary,
+            )
+            self.assertTrue(compact["ok"])
+            self.assertEqual(compact["verdict"], "startio_healthy")
+            self.assertEqual(compact["opts_0x20000000_unreleased"], 0)
+            self.assertEqual(compact["prewarm_stripped_total"], 1)
+            self.assertEqual(compact["prewarm_skipped_total"], 1)
+            self.assertEqual(compact["start_probe_total"], 2)
+            self.assertEqual(compact["start_probe_ok_count"], 2)
+            self.assertEqual(compact["start_probe_err_66681_count"], 0)
+            self.assertEqual(compact["start_probe_max_dt_ms"], 14)
+            self.assertEqual(summary["audio_timeline"], compact)
 
 
 if __name__ == "__main__":

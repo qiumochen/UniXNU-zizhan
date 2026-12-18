@@ -308,6 +308,167 @@ class TelemetrySnapHostTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_v63_v93_audio_hal_start_probe_and_gpu_36slot_telemetry(self) -> None:
+        """Extract v63/v64 36-slot GPU + v92/v93 Darwin24 board HAL view, routing mode, and ZIZHAN_AUDIO_START_PROBE."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-snap-v63-v93-") as td:
+            td_p = Path(td)
+
+            # 1. Healthy v63/v64 + v92/v93 boot log
+            ok_in = td_p / "ok-in"
+            ok_in.mkdir()
+            (ok_in / "status.json").write_text(json.dumps({"uptime_ms": 65000, "batt_soc_pct": 88}), encoding="utf-8")
+            (ok_in / "sysctls.json").write_text(
+                json.dumps({"hw.memsize": 10468982784, "hw.pagesize": 4096, "vm.page_free_count": 700000}),
+                encoding="utf-8",
+            )
+            (ok_in / "klog.txt").write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0: root:xnu",
+                        "Pong init: Darwin24 board HAL view result=0 errno=0",
+                        "ZizhanAudio HAL: AudioServerPlugIn factory accepted",
+                        "ZizhanAudio HAL: routing mode=builtin-codec",
+                        "ZizhanAudio HAL: StartIO result=0 client=1 users=1",
+                        "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=0 (0x0) dt_ms=14 avas_active=1",
+                        "PONG ADRENO: client MediaRemoteUI slot 29 window 32 MiB",
+                        "PONG ADRENO: client WidgetRenderer-Default slot 6 window 128 MiB",
+                        "PONG ADRENO: client Maps slot 3 window 384 MiB",
+                        "PONG ADRENO: client Maps closed slot 3 peak 270 of 384 MiB",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ok_out = td_p / "ok-out"
+            res_ok = self._run_snap(["--mock-dir", str(ok_in), "--out-dir", str(ok_out), "--quiet"])
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            doc_ok = json.loads((ok_out / "snapshot.json").read_text(encoding="utf-8"))
+            md_ok = (ok_out / "snapshot.md").read_text(encoding="utf-8")
+
+            self.assertEqual(doc_ok["overall_status"], "PASS")
+            aud = doc_ok["audio_summary"]
+            self.assertEqual(aud["hal_status"], "OK")
+            self.assertTrue(aud["bindfs_observed"])
+            self.assertTrue(aud["bindfs_ok"])
+            self.assertEqual(aud["bindfs_result"], 0)
+            self.assertEqual(aud["bindfs_errno"], 0)
+            self.assertTrue(aud["factory_accepted"])
+            self.assertEqual(aud["routing_mode"], "builtin-codec")
+            self.assertEqual(aud["hal_startio_ok_count"], 1)
+            self.assertEqual(aud["start_probe_total"], 1)
+            self.assertEqual(aud["start_probe_ok_count"], 1)
+            self.assertEqual(aud["start_probe_cannot_start_count"], 0)
+
+            gpu = doc_ok["gpu_summary"]
+            self.assertEqual(gpu["slot_capacity"], 36)
+            self.assertEqual(gpu["opens_observed"], 3)
+            self.assertEqual(gpu["closes_observed"], 1)
+            self.assertEqual(gpu["max_slot_seen"], 29)
+            self.assertTrue(gpu["uses_36_slot_layout"])
+            self.assertTrue(gpu["maps_384m_observed"])
+            self.assertEqual(gpu["no_space_refusals"], 0)
+            self.assertIn("builtin-codec", md_ok)
+            self.assertIn("max_slot=`29/36`", md_ok)
+
+            # 2. Degraded rc=-66681 AudioQueueStart probe + GPU no-space refusal + near-OOM close
+            deg_in = td_p / "deg-in"
+            deg_in.mkdir()
+            (deg_in / "status.json").write_text(json.dumps({"uptime_ms": 92000}), encoding="utf-8")
+            (deg_in / "klog.txt").write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0: root:xnu",
+                        "Pong init: Darwin24 board HAL view result=0 errno=0",
+                        "ZizhanAudio HAL: AudioServerPlugIn factory accepted",
+                        "ZizhanAudio HAL: routing mode=builtin-codec",
+                        "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=-66681 (0xfffffb87) dt_ms=3002 avas_active=1",
+                        "ZIZHAN_AUDIO_START_PROBE: mediaplaybackd fn=AudioOutputUnitStart rc=-66681 (0xfffffb87) dt_ms=3001 avas_active=0",
+                        "PONG ADRENO: client WidgetRenderer-Default closed slot 9 peak 64 of 64 MiB",
+                        "ZizhanGpuWindows: no free gpu slot (kIOReturnNoSpace 0xe00002d5)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            deg_out = td_p / "deg-out"
+            res_deg = self._run_snap(["--mock-dir", str(deg_in), "--out-dir", str(deg_out), "--quiet"])
+            self.assertEqual(res_deg.returncode, 0, res_deg.stderr)
+            doc_deg = json.loads((deg_out / "snapshot.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc_deg["audio_summary"]["hal_status"], "START_PROBE_CANNOT_START")
+            self.assertEqual(doc_deg["audio_summary"]["start_probe_cannot_start_count"], 2)
+            self.assertEqual(doc_deg["audio_summary"]["start_probe_failed_procs"], ["bili-universal", "mediaplaybackd"])
+            self.assertTrue(doc_deg["audio_summary"]["start_probe_recent"][-1]["is_cannot_start"])
+            self.assertEqual(doc_deg["gpu_summary"]["no_space_refusals"], 1)
+            self.assertEqual(len(doc_deg["gpu_summary"]["near_oom_closes"]), 1)
+            self.assertEqual(doc_deg["gpu_summary"]["near_oom_closes"][0]["client"], "WidgetRenderer-Default")
+
+            # 3. Failed Darwin24 board HAL bindfs mount triggers BINDFS_FAILED & overall FAIL (redline)
+            fail_in = td_p / "fail-in"
+            fail_in.mkdir()
+            (fail_in / "status.json").write_text(json.dumps({"uptime_ms": 40000}), encoding="utf-8")
+            (fail_in / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0: root:xnu\n"
+                "Pong init: Darwin24 board HAL view result=-1 errno=1\n",
+                encoding="utf-8",
+            )
+            fail_out = td_p / "fail-out"
+            res_fail = self._run_snap(["--mock-dir", str(fail_in), "--out-dir", str(fail_out), "--quiet"])
+            self.assertEqual(res_fail.returncode, 1)
+            doc_fail = json.loads((fail_out / "snapshot.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc_fail["overall_status"], "FAIL")
+            self.assertEqual(doc_fail["audio_summary"]["hal_status"], "BINDFS_FAILED")
+            self.assertIs(doc_fail["audio_summary"]["bindfs_ok"], False)
+            self.assertEqual(doc_fail["audio_summary"]["bindfs_result"], -1)
+            self.assertEqual(doc_fail["audio_summary"]["bindfs_errno"], 1)
+
+    def test_malformed_json_utf8_nan_and_nul_klog_resilience(self) -> None:
+        """Non-dict/NaN/invalid-UTF-8 JSON and NUL-padded binary klog never crash snapshot generation."""
+        def _reject_nan(val: str) -> None:
+            raise AssertionError(f"Non-standard JSON constant emitted: {val}")
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-snap-malformed-") as td:
+            td_p = Path(td)
+
+            # 1. status.json is a JSON array (not object) -> must NOT raise AttributeError in markdown renderer
+            arr_in = td_p / "arr-in"
+            arr_in.mkdir()
+            (arr_in / "status.json").write_text("[1, 2, 3]\n", encoding="utf-8")
+            (arr_in / "klog.txt").write_text("Darwin Kernel Version 24.6.0: root:xnu\n", encoding="utf-8")
+            arr_out = td_p / "arr-out"
+            r_arr = self._run_snap(["--mock-dir", str(arr_in), "--out-dir", str(arr_out), "--quiet"])
+            self.assertEqual(r_arr.returncode, 1)
+            self.assertNotIn("Traceback (most recent call last)", r_arr.stderr)
+            doc_arr = json.loads((arr_out / "snapshot.json").read_text(encoding="utf-8"), parse_constant=_reject_nan)
+            self.assertEqual(doc_arr["overall_status"], "FAIL")
+            self.assertIn("status", doc_arr["step_failures"])
+            self.assertIsNone(doc_arr["device_status"])
+
+            # 2. NaN + string uptime_ms in status.json, invalid UTF-8 sysctls.json, NUL-padded binary klog
+            nan_in = td_p / "nan-in"
+            nan_in.mkdir()
+            (nan_in / "status.json").write_text(
+                '{"uptime_ms": "bad-uptime", "batt_soc_pct": NaN, "batt_mv": Infinity}\n',
+                encoding="utf-8",
+            )
+            (nan_in / "sysctls.json").write_bytes(b"\xff\xfe{broken")
+            (nan_in / "klog.txt").write_bytes(
+                b"\x00Darwin Kernel Version 24.6.0: root:xnu\x00\n"
+                b"Pong init: Darwin24 board HAL view result=0 errno=0\x00\n"
+                b"ZizhanAudio HAL: routing mode=builtin-codec\x00\n"
+                b"PONG ADRENO: client MediaRemoteUI slot 28 window 32 MiB\x00\n"
+            )
+            nan_out = td_p / "nan-out"
+            r_nan = self._run_snap(["--mock-dir", str(nan_in), "--out-dir", str(nan_out), "--quiet"])
+            self.assertEqual(r_nan.returncode, 1)
+            self.assertNotIn("Traceback (most recent call last)", r_nan.stderr)
+            doc_nan = json.loads((nan_out / "snapshot.json").read_text(encoding="utf-8"), parse_constant=_reject_nan)
+            self.assertIn("sysctl", doc_nan["step_failures"])
+            self.assertIsNone(doc_nan["device_status"]["batt_soc_pct"])
+            self.assertIsNone(doc_nan["device_status"]["batt_mv"])
+            self.assertEqual(doc_nan["audio_summary"]["routing_mode"], "builtin-codec")
+            self.assertEqual(doc_nan["gpu_summary"]["max_slot_seen"], 28)
+            self.assertTrue(doc_nan["gpu_summary"]["uses_36_slot_layout"])
+
 
 if __name__ == "__main__":
     unittest.main()

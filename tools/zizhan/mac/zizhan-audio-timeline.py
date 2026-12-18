@@ -14,8 +14,12 @@ and extracts structured audio lifecycle evidence:
     `has_out`, classified into `playback`, `boot_or_system_sound`, `silent`,
     or `active_unclosed`).
   - `av_session_events`: Per-process & aggregate `setActive` (including
-    unreleased `opts=0x20000000` count), `category` (`Ambient` vs `Playback`),
+    unreleased `opts=0x20000000`, R12 stripped `opts=0x20000000->0x0`, and
+    `skipped_prewarm=1` counts), `category` (`Ambient` vs `Playback`),
     and `bg_deactivate` (including `err=560030580` / `'!act'` IsBusy count).
+  - `start_probes`: R12 `ZIZHAN_AUDIO_START_PROBE` (`AudioQueueStart` /
+    `AudioOutputUnitStart`) return-code, `dt_ms`, and `-66681`
+    (`kAudioQueueErr_CannotStart`) counts.
   - `play_problems`: `PlayProblem` block durations, `decode clock` audio
     callback stall signature (~0.278 s advance per ~3 s wall block), and
     `SystemSounds` counts.
@@ -37,6 +41,10 @@ from typing import Any
 
 # AVAudioSessionErrorCodeIsBusy ('!act' == 0x21616374 == 560030580)
 AVAS_ERR_IS_BUSY = 560030580
+# kAudioQueueErr_CannotStart (0xfffefb87 == -66681)
+AUDIO_QUEUE_ERR_CANNOT_START = -66681
+# Private iOS 18 prewarm bit passed by mediaplaybackd
+AVAS_OPT_PREWARM = 0x20000000
 
 RE_BINDFS = re.compile(
     r"Pong init:\s+Darwin24 board HAL view\s+result=(-?\d+)\s+errno=(\d+)"
@@ -85,19 +93,35 @@ RE_DAEMON_PASS = re.compile(
 )
 
 RE_AV_SESSION_CAT = re.compile(
-    r"ZIZHAN_AUDIO_SESSION:\s+([^\s]+)\s+category=([^\s]+)"
+    r"(?:ZIZHAN_AUDIO_SESSION|ZIZHAN_AVAS):\s+([^\s]+)\s+category=([^\s]+)"
     r"(?:\s+mode=([^\s]+))?"
     r"(?:\s+route_policy=([^\s]+))?"
     r"(?:\s+ok=(\d+))?"
 )
 RE_AV_SESSION_ACTIVE = re.compile(
-    r"ZIZHAN_AUDIO_SESSION:\s+([^\s]+)\s+setActive=(\d+)"
-    r"(?:\s+opts=(0x[0-9a-fA-F]+|\d+))?"
+    r"(?:ZIZHAN_AUDIO_SESSION|ZIZHAN_AVAS):\s+([^\s]+)\s+setActive=(\d+)"
+    r"(?:\s+opts=(0x[0-9a-fA-F]+|\d+)(?:->(0x[0-9a-fA-F]+|\d+))?)?"
     r"\s+ok=(\d+)"
     r"(?:\s+err=(-?\d+))?"
+    r"(?:\s+prewarm_stripped=(0x[0-9a-fA-F]+|\d+)->(0x[0-9a-fA-F]+|\d+))?"
+)
+RE_AV_SESSION_SKIP_PREWARM = re.compile(
+    r"(?:ZIZHAN_AUDIO_SESSION|ZIZHAN_AVAS):\s+([^\s]+)\s+setActive=(\d+)"
+    r"(?:\s+opts=(0x[0-9a-fA-F]+|\d+))?"
+    r"(?:\s+ok=(\d+))?"
+    r"(?:\s+err=(-?\d+))?"
+    r"\s+skipped_prewarm=(\d+)"
+    r"(?:\s+raw_opts=(0x[0-9a-fA-F]+|\d+))?"
+    r"(?:\s+mode=(-?\d+))?"
 )
 RE_AV_SESSION_BG = re.compile(
-    r"ZIZHAN_AUDIO_SESSION:\s+([^\s]+)\s+bg_deactivate\s+ok=(\d+)(?:\s+err=(-?\d+))?"
+    r"(?:ZIZHAN_AUDIO_SESSION|ZIZHAN_AVAS):\s+([^\s]+)\s+bg_deactivate\s+ok=(\d+)(?:\s+err=(-?\d+))?"
+)
+RE_AUDIO_START_PROBE = re.compile(
+    r"ZIZHAN_AUDIO_START_PROBE:\s+([^\s]+)\s+fn=(AudioQueueStart|AudioOutputUnitStart)"
+    r"\s+rc=(-?\d+)(?:\s+\((0x[0-9a-fA-F]+)\))?"
+    r"\s+dt_ms=(\d+)"
+    r"(?:\s+avas_active=(-?\d+))?"
 )
 RE_BILI_AUDIO = re.compile(
     r"ZIZHAN_BILI_AUDIO:\s+setActive=(\d+)(?:[^\n]*?\bopts=(0x[0-9a-fA-F]+|\d+))?"
@@ -295,10 +319,11 @@ def analyze_klog_lines(
     sessions_by_id: dict[int, dict[str, Any]] = {}
     session_order: list[int] = []
 
-    # --- 3. AVAudioSession events ---
+    # --- 3. AVAudioSession events & R12 start probes ---
     av_timeline: list[dict[str, Any]] = []
     by_proc: dict[str, dict[str, Any]] = {}
     first_av_session_line: int | None = None
+    start_probe_events: list[dict[str, Any]] = []
 
     # --- 4. PlayProblem, decode clock, SystemSounds & lock/fold triggers ---
     play_problem_events: list[dict[str, Any]] = []
@@ -319,6 +344,8 @@ def analyze_klog_lines(
                 "opts_0x20000000_active_count": 0,
                 "opts_0x20000000_deactivated_count": 0,
                 "opts_0x20000000_unreleased_count": 0,
+                "prewarm_stripped_count": 0,
+                "prewarm_skipped_count": 0,
                 "bg_deactivate_count": 0,
                 "bg_deactivate_ok_count": 0,
                 "bg_deactivate_err_busy_count": 0,
@@ -487,39 +514,118 @@ def analyze_klog_lines(
                 }
             )
 
-        m = RE_AV_SESSION_ACTIVE.search(line)
+        m = RE_AV_SESSION_SKIP_PREWARM.search(line)
         if m:
             proc = m.group(1)
             active = int(m.group(2))
             opts_raw = m.group(3)
-            opts_int = _parse_int_opt(opts_raw)
-            ok = int(m.group(4))
+            ok = int(m.group(4)) if m.group(4) is not None else 1
             err = int(m.group(5)) if m.group(5) is not None else 0
+            skipped_flag = int(m.group(6))
+            raw_opts = m.group(7)
+            mode = int(m.group(8)) if m.group(8) is not None else None
             if first_av_session_line is None:
                 first_av_session_line = idx
             rec = _get_proc(proc)
             _touch_proc(rec, idx)
-            if active == 1:
-                rec["set_active_1_count"] += 1
-                if opts_int is not None and (opts_int & 0x20000000):
-                    rec["opts_0x20000000_active_count"] += 1
-            else:
-                rec["set_active_0_count"] += 1
-                if rec["opts_0x20000000_active_count"] > rec["opts_0x20000000_deactivated_count"]:
-                    rec["opts_0x20000000_deactivated_count"] += 1
-            if ok == 1:
-                rec["set_active_ok_count"] += 1
-            else:
-                rec["set_active_fail_count"] += 1
+            if skipped_flag != 0:
+                rec["prewarm_skipped_count"] += 1
             av_timeline.append(
                 {
                     "line": idx,
                     "process": proc,
-                    "event": "setActive",
+                    "event": "skip_prewarm",
                     "active": active,
-                    "opts": opts_raw,
+                    "opts": raw_opts or opts_raw,
+                    "raw_opts": raw_opts or opts_raw,
                     "ok": ok,
                     "err": err,
+                    "skipped_prewarm": skipped_flag,
+                    "mode": mode,
+                }
+            )
+        else:
+            m = RE_AV_SESSION_ACTIVE.search(line)
+            if m:
+                proc = m.group(1)
+                active = int(m.group(2))
+                opts_first_raw = m.group(3)
+                opts_arrow_raw = m.group(4)
+                ok = int(m.group(5))
+                err = int(m.group(6)) if m.group(6) is not None else 0
+                strip_orig_raw = m.group(7)
+                strip_eff_raw = m.group(8)
+                if strip_orig_raw is not None and strip_eff_raw is not None:
+                    opts_orig_raw = strip_orig_raw
+                    opts_eff_raw = strip_eff_raw
+                else:
+                    opts_orig_raw = opts_first_raw
+                    opts_eff_raw = opts_arrow_raw if opts_arrow_raw is not None else opts_first_raw
+                opts_orig_int = _parse_int_opt(opts_orig_raw)
+                opts_eff_int = _parse_int_opt(opts_eff_raw)
+                opts_display = (
+                    f"{opts_orig_raw}->{opts_eff_raw}"
+                    if (
+                        (strip_orig_raw is not None and strip_eff_raw is not None)
+                        or (opts_first_raw is not None and opts_arrow_raw is not None)
+                    )
+                    else opts_orig_raw
+                )
+                if first_av_session_line is None:
+                    first_av_session_line = idx
+                rec = _get_proc(proc)
+                _touch_proc(rec, idx)
+                prewarm_stripped = False
+                if active == 1:
+                    rec["set_active_1_count"] += 1
+                    orig_has_prewarm = bool(opts_orig_int is not None and (opts_orig_int & AVAS_OPT_PREWARM))
+                    eff_has_prewarm = bool(opts_eff_int is not None and (opts_eff_int & AVAS_OPT_PREWARM))
+                    if orig_has_prewarm and not eff_has_prewarm:
+                        prewarm_stripped = True
+                        rec["prewarm_stripped_count"] += 1
+                    elif eff_has_prewarm:
+                        rec["opts_0x20000000_active_count"] += 1
+                else:
+                    rec["set_active_0_count"] += 1
+                    if rec["opts_0x20000000_active_count"] > rec["opts_0x20000000_deactivated_count"]:
+                        rec["opts_0x20000000_deactivated_count"] += 1
+                if ok == 1:
+                    rec["set_active_ok_count"] += 1
+                else:
+                    rec["set_active_fail_count"] += 1
+                av_timeline.append(
+                    {
+                        "line": idx,
+                        "process": proc,
+                        "event": "setActive",
+                        "active": active,
+                        "opts": opts_display,
+                        "opts_orig": opts_orig_raw,
+                        "opts_eff": opts_eff_raw,
+                        "prewarm_stripped": prewarm_stripped,
+                        "ok": ok,
+                        "err": err,
+                    }
+                )
+
+        m = RE_AUDIO_START_PROBE.search(line)
+        if m:
+            proc = m.group(1)
+            fn_name = m.group(2)
+            rc = int(m.group(3))
+            rc_hex = m.group(4)
+            dt_ms = int(m.group(5))
+            avas_active = int(m.group(6)) if m.group(6) is not None else None
+            start_probe_events.append(
+                {
+                    "line": idx,
+                    "process": proc,
+                    "fn": fn_name,
+                    "rc": rc,
+                    "rc_hex": rc_hex,
+                    "dt_ms": dt_ms,
+                    "avas_active": avas_active,
+                    "is_err_66681": bool(rc == AUDIO_QUEUE_ERR_CANNOT_START),
                 }
             )
 
@@ -728,6 +834,8 @@ def analyze_klog_lines(
     set_active_0_total = 0
     opts_20000000_total = 0
     opts_20000000_unreleased_total = 0
+    prewarm_stripped_total = 0
+    prewarm_skipped_total = 0
     bg_total = 0
     bg_ok_total = 0
     bg_busy_total = 0
@@ -746,6 +854,8 @@ def analyze_klog_lines(
         set_active_0_total += rec["set_active_0_count"]
         opts_20000000_total += rec["opts_0x20000000_active_count"]
         opts_20000000_unreleased_total += unrel
+        prewarm_stripped_total += rec["prewarm_stripped_count"]
+        prewarm_skipped_total += rec["prewarm_skipped_count"]
         bg_total += rec["bg_deactivate_count"]
         bg_ok_total += rec["bg_deactivate_ok_count"]
         bg_busy_total += rec["bg_deactivate_err_busy_count"]
@@ -755,6 +865,74 @@ def analyze_klog_lines(
         )
         if is_playback_proc and rec["set_active_1_count"] > 0:
             playback_client_activations += rec["set_active_1_count"]
+
+    # Summarize R12 ZIZHAN_AUDIO_START_PROBE (AudioQueueStart / AudioOutputUnitStart).
+    sp_ok_count = 0
+    sp_error_count = 0
+    sp_err_66681_count = 0
+    sp_slow_count = 0
+    sp_timeout_3s_count = 0
+    sp_fast_ok_count = 0
+    sp_max_dt_ms = 0
+    sp_by_fn: dict[str, dict[str, int]] = {}
+    sp_by_proc: dict[str, dict[str, int]] = {}
+    for ev in start_probe_events:
+        rc = ev["rc"]
+        dt_ms = ev["dt_ms"]
+        fn = ev["fn"]
+        proc = ev["process"]
+        if dt_ms > sp_max_dt_ms:
+            sp_max_dt_ms = dt_ms
+        if rc == 0:
+            sp_ok_count += 1
+            if dt_ms < 50:
+                sp_fast_ok_count += 1
+        else:
+            sp_error_count += 1
+        if rc == AUDIO_QUEUE_ERR_CANNOT_START:
+            sp_err_66681_count += 1
+        if dt_ms >= 500:
+            sp_slow_count += 1
+        if dt_ms >= 2500:
+            sp_timeout_3s_count += 1
+
+        for bucket_map, key in ((sp_by_fn, fn), (sp_by_proc, proc)):
+            b = bucket_map.get(key)
+            if b is None:
+                b = {
+                    "count": 0,
+                    "ok_count": 0,
+                    "error_count": 0,
+                    "err_66681_count": 0,
+                    "fast_ok_count": 0,
+                    "max_dt_ms": 0,
+                }
+                bucket_map[key] = b
+            b["count"] += 1
+            if rc == 0:
+                b["ok_count"] += 1
+                if dt_ms < 50:
+                    b["fast_ok_count"] += 1
+            else:
+                b["error_count"] += 1
+            if rc == AUDIO_QUEUE_ERR_CANNOT_START:
+                b["err_66681_count"] += 1
+            if dt_ms > b["max_dt_ms"]:
+                b["max_dt_ms"] = dt_ms
+
+    start_probes = {
+        "total_count": len(start_probe_events),
+        "ok_count": sp_ok_count,
+        "error_count": sp_error_count,
+        "err_66681_count": sp_err_66681_count,
+        "slow_count": sp_slow_count,
+        "timeout_3s_count": sp_timeout_3s_count,
+        "fast_ok_count": sp_fast_ok_count,
+        "max_dt_ms": sp_max_dt_ms,
+        "by_fn": sp_by_fn,
+        "by_process": sp_by_proc,
+        "events": start_probe_events,
+    }
 
     # Analyze PlayProblem & decode clock stall signature.
     blocks_ms = [e["block_ms"] for e in play_problem_events]
@@ -830,6 +1008,8 @@ def analyze_klog_lines(
             "set_active_0_total": set_active_0_total,
             "opts_0x20000000_total": opts_20000000_total,
             "opts_0x20000000_unreleased_total": opts_20000000_unreleased_total,
+            "prewarm_stripped_total": prewarm_stripped_total,
+            "prewarm_skipped_total": prewarm_skipped_total,
             "bg_deactivate_total": bg_total,
             "bg_deactivate_ok_total": bg_ok_total,
             "bg_deactivate_err_busy_total": bg_busy_total,
@@ -866,14 +1046,19 @@ def analyze_klog_lines(
     elif (bindfs_observed or audiomxd_observed) and not audio_hal_loaded:
         verdict = "hal_not_mounted"
         reasons.append("audio_hal_factory_never_accepted")
-    elif not audio_hal_loaded and len(sessions) == 0 and len(av_timeline) == 0:
+    elif not audio_hal_loaded and len(sessions) == 0 and len(av_timeline) == 0 and len(start_probe_events) == 0:
         verdict = "insufficient_log"
         reasons.append("no_audio_or_hal_markers_observed")
-    elif playback_pass_count == 0 and playback_client_activations > 0:
+    elif playback_pass_count == 0 and (playback_client_activations > 0 or sp_err_66681_count > 0):
         verdict = "cold_startio_blocked"
-        reasons.append(
-            f"playback_clients_activated({playback_client_activations})_but_zero_playback_startio_pass"
-        )
+        if playback_client_activations > 0:
+            reasons.append(
+                f"playback_clients_activated({playback_client_activations})_but_zero_playback_startio_pass"
+            )
+        if sp_err_66681_count > 0:
+            reasons.append(
+                f"audio_start_probe_err_66681={sp_err_66681_count}(max_dt_ms={sp_max_dt_ms})"
+            )
         if decode_clock_stalled:
             reasons.append(
                 f"decode_clock_stalled(pairs={decode_clock_stall_pairs},severe_blocks={len(severe_blocks)})"
@@ -885,13 +1070,17 @@ def analyze_klog_lines(
         if bg_busy_total > 0:
             reasons.append(f"bg_deactivate_err_is_busy_560030580={bg_busy_total}")
     elif playback_pass_count > 0:
-        if playback_stereo_pass_count > 0 and starved_total == 0:
+        if playback_stereo_pass_count > 0 and starved_total == 0 and sp_err_66681_count == 0:
             verdict = "startio_healthy"
             reasons.append(
                 f"playback_startio_pass={playback_pass_count}(stereo={playback_stereo_pass_count},max_nonzero={max_playback_nonzero},starved=0)"
             )
         else:
             verdict = "startio_degraded"
+            if sp_err_66681_count > 0:
+                reasons.append(
+                    f"audio_start_probe_err_66681={sp_err_66681_count}(max_dt_ms={sp_max_dt_ms})"
+                )
             if starved_total > 0:
                 reasons.append(f"starved_total={starved_total}")
             if playback_stereo_pass_count == 0:
@@ -918,6 +1107,7 @@ def analyze_klog_lines(
         "daemon_summary": daemon_summary,
         "daemon_sessions": sessions,
         "av_session_events": av_session_events,
+        "start_probes": start_probes,
         "play_problems": play_problems,
         "diagnosis": diagnosis,
     }
@@ -940,6 +1130,7 @@ def _compact_metrics(rep: dict[str, Any]) -> dict[str, Any]:
     hm = rep["hal_mount"]
     ds = rep["daemon_summary"]
     av = rep["av_session_events"]["totals"]
+    sp = rep.get("start_probes") or {}
     pp = rep["play_problems"]
     dg = rep["diagnosis"]
     routes = [r["route"] or "<empty>" for r in hm["audio_routes"]]
@@ -961,7 +1152,14 @@ def _compact_metrics(rep: dict[str, Any]) -> dict[str, Any]:
         "category_ambient_count": av["category_ambient_count"],
         "category_playback_count": av["category_playback_count"],
         "opts_0x20000000_unreleased": av["opts_0x20000000_unreleased_total"],
+        "prewarm_stripped_total": av.get("prewarm_stripped_total", 0),
+        "prewarm_skipped_total": av.get("prewarm_skipped_total", 0),
         "bg_deactivate_err_busy": av["bg_deactivate_err_busy_total"],
+        "start_probe_total": int(sp.get("total_count") or 0),
+        "start_probe_ok": int(sp.get("ok_count") or 0),
+        "start_probe_fast_ok": int(sp.get("fast_ok_count") or 0),
+        "start_probe_err_66681": int(sp.get("err_66681_count") or 0),
+        "start_probe_max_dt_ms": int(sp.get("max_dt_ms") or 0),
         "play_problem_count": pp["play_problem_count"],
         "severe_block_count": pp["severe_block_count"],
         "max_block_ms": pp["max_block_ms"],
@@ -995,6 +1193,15 @@ def compare_reports(rep_a: dict[str, Any], rep_b: dict[str, Any]) -> dict[str, A
         "opts_0x20000000_unreleased_delta": (
             mb["opts_0x20000000_unreleased"] - ma["opts_0x20000000_unreleased"]
         ),
+        "prewarm_stripped_delta": (
+            mb["prewarm_stripped_total"] - ma["prewarm_stripped_total"]
+        ),
+        "prewarm_skipped_delta": (
+            mb["prewarm_skipped_total"] - ma["prewarm_skipped_total"]
+        ),
+        "start_probe_err_66681_delta": (
+            mb["start_probe_err_66681"] - ma["start_probe_err_66681"]
+        ),
         "bg_deactivate_err_busy_delta": (
             mb["bg_deactivate_err_busy"] - ma["bg_deactivate_err_busy"]
         ),
@@ -1009,6 +1216,17 @@ def compare_reports(rep_a: dict[str, Any], rep_b: dict[str, Any]) -> dict[str, A
         f"decode_clock_stall_pairs: {ma['decode_clock_stall_pairs']} -> {mb['decode_clock_stall_pairs']} ({delta['decode_clock_stall_pairs_delta']:+d})",
         f"bg_deactivate_err_is_busy('!act'): {ma['bg_deactivate_err_busy']} -> {mb['bg_deactivate_err_busy']} ({delta['bg_deactivate_err_busy_delta']:+d})",
     ]
+    if ma["prewarm_stripped_total"] or mb["prewarm_stripped_total"] or ma["prewarm_skipped_total"] or mb["prewarm_skipped_total"]:
+        highlights.append(
+            f"r12_prewarm: unreleased {ma['opts_0x20000000_unreleased']}->{mb['opts_0x20000000_unreleased']}, "
+            f"stripped {ma['prewarm_stripped_total']}->{mb['prewarm_stripped_total']}, "
+            f"skipped {ma['prewarm_skipped_total']}->{mb['prewarm_skipped_total']}"
+        )
+    if ma["start_probe_total"] or mb["start_probe_total"]:
+        highlights.append(
+            f"start_probes: ok={ma['start_probe_ok']}/{ma['start_probe_total']}(err66681={ma['start_probe_err_66681']}) -> "
+            f"ok={mb['start_probe_ok']}/{mb['start_probe_total']}(err66681={mb['start_probe_err_66681']})"
+        )
     if ma["routing_mode"] != mb["routing_mode"]:
         highlights.append(
             f"routing_mode: {ma['routing_mode']} -> {mb['routing_mode']}"
@@ -1073,7 +1291,9 @@ def format_report_text(rep: dict[str, Any]) -> str:
         f"AVSession    : events={avt['total_events']} | "
         f"Ambient={avt['category_ambient_count']} Playback={avt['category_playback_count']} | "
         f"setActive(1/0)={avt['set_active_1_total']}/{avt['set_active_0_total']} "
-        f"opts_0x20000000_unreleased={avt['opts_0x20000000_unreleased_total']} | "
+        f"opts_0x20000000_unreleased={avt['opts_0x20000000_unreleased_total']} "
+        f"prewarm_stripped={avt.get('prewarm_stripped_total', 0)} "
+        f"prewarm_skipped={avt.get('prewarm_skipped_total', 0)} | "
         f"bg_deactivate={avt['bg_deactivate_total']} (ok={avt['bg_deactivate_ok_total']}, err_560030580='!act'={avt['bg_deactivate_err_busy_total']})"
     )
     for proc, rec in sorted(av["by_process"].items()):
@@ -1081,8 +1301,16 @@ def format_report_text(rep: dict[str, Any]) -> str:
         lines.append(
             f"  - {proc}: cats=[{cats}] setActive(1/0)={rec['set_active_1_count']}/{rec['set_active_0_count']} "
             f"opts20000000_unrel={rec['opts_0x20000000_unreleased_count']} "
+            f"stripped={rec.get('prewarm_stripped_count', 0)} skipped={rec.get('prewarm_skipped_count', 0)} "
             f"bg_deact={rec['bg_deactivate_count']}(ok={rec['bg_deactivate_ok_count']},busy={rec['bg_deactivate_err_busy_count']})"
         )
+
+    sp = rep.get("start_probes") or {}
+    lines.append(
+        f"StartProbes  : total={sp.get('total_count', 0)} ok={sp.get('ok_count', 0)} "
+        f"(fast<50ms={sp.get('fast_ok_count', 0)}) err={sp.get('error_count', 0)} "
+        f"err_66681={sp.get('err_66681_count', 0)} max_dt={sp.get('max_dt_ms', 0)}ms"
+    )
 
     lines.append(
         f"PlayProblems : count={pp['play_problem_count']} severe(>=2500ms)={pp['severe_block_count']} "

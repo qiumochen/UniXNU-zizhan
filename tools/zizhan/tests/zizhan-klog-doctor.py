@@ -1261,6 +1261,162 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(d_wrap["overall_verdict"], "PASS", d_wrap)
             self.assertFalse(d_wrap["audio_hal"]["audio_hal_not_loaded"])
 
+    def test_phase97c_r12_audio_hal_telemetry_and_nonblocking_66681_warning(self) -> None:
+        """Phase 97C R12: routing_mode, prewarm strip/skip, start_probe metrics, and non-blocking OBS-17/C2 -66681 warning."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-p97c-") as td:
+            td_p = Path(td)
+
+            # 1) Phase 97C Wave 1 real log format: builtin-codec + prewarm_stripped + -66681 start_probe
+            p_w1 = td_p / "wave1-p97c.txt"
+            j_w1 = td_p / "wave1-p97c.json"
+            m_w1 = td_p / "wave1-p97c.md"
+            p_w1.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "Pong init: Darwin24 board HAL view result=0 errno=0",
+                        "Dec 17 13:20:18  audiomxd[86] <Notice>: ZizhanAudio HAL: AudioServerPlugIn factory accepted",
+                        "Dec 17 13:20:18  audiomxd[86] <Notice>: ZizhanAudio HAL: routing mode=builtin-codec",
+                        "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 prewarm_stripped=0x20000000->0x0",
+                        "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 prewarm_stripped=0x20000000->0x0",
+                        "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=-66681 (0xfffefb87) dt_ms=3047 avas_active=1",
+                        "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=-66681 (0xfffefb87) dt_ms=3086 avas_active=1",
+                        "ZIZHAN_AUDIO_START_PROBE: com.apple.WebKit.GPU fn=AudioOutputUnitStart rc=0 (0x0) dt_ms=14 avas_active=1",
+                    ]
+                )
+            )
+            r_w1 = self._run_doctor(
+                [str(p_w1), "--strict", "--require-audio-hal", "--json", str(j_w1), "--md", str(m_w1), "--quiet"]
+            )
+            self.assertEqual(r_w1.returncode, 0, r_w1.stderr)
+            d_w1 = json.loads(j_w1.read_text(encoding="utf-8"))
+            self.assertEqual(d_w1["overall_verdict"], "PASS", d_w1)
+            self.assertEqual(len(d_w1["redlines"]["categories"]), 13)
+            self.assertEqual(d_w1["redlines"]["total_redline_hits"], 0)
+            ah = d_w1["audio_hal"]
+            self.assertEqual(ah["status"], "OK")
+            self.assertEqual(ah["routing_mode"], "builtin-codec")
+            self.assertEqual(ah["prewarm_stripped_count"], 2)
+            self.assertEqual(ah["prewarm_skipped_count"], 0)
+            self.assertEqual(ah["start_probe_total"], 3)
+            self.assertEqual(ah["start_probe_err_66681_count"], 2)
+            self.assertEqual(ah["start_probe_max_dt_ms"], 3086)
+            self.assertTrue(
+                any("OBS-17/C2" in w and "-66681" in w and "kAudioQueueErr_CannotStart" in w for w in d_w1["warnings"]),
+                d_w1["warnings"],
+            )
+            md_w1 = m_w1.read_text(encoding="utf-8")
+            self.assertIn("`routing_mode`=`builtin-codec`", md_w1)
+            self.assertIn("prewarm strip/skip=`2/0`", md_w1)
+            self.assertIn("start_probe=`3` (`-66681`=`2`, `max_dt_ms`=`3086`)", md_w1)
+            self.assertIn("OBS-17/C2", md_w1)
+
+            # 2) Legacy-thun + opts=0x20000000->0x0 compat + skipped_prewarm=1 + clean rc=0 probe -> zero false warning
+            p_leg = td_p / "legacy-clean.txt"
+            j_leg = td_p / "legacy-clean.json"
+            p_leg.write_bytes(
+                build_synthetic_klog(
+                    extra_lines=[
+                        "Pong init: Darwin24 board HAL view result=0 errno=0",
+                        "Dec 17 13:20:18  audiomxd[86] <Notice>: ZizhanAudio HAL: AudioServerPlugIn factory accepted",
+                        "Dec 17 13:20:18  audiomxd[86] <Notice>: ZizhanAudio HAL: routing mode=legacy-thun",
+                        "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x20000000->0x0 ok=1 err=0",
+                        "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 skipped_prewarm=1 raw_opts=0x20000000 mode=2",
+                        "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 skipped_prewarm=1 raw_opts=0x20000000 mode=2",
+                        "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioOutputUnitStart rc=0 (0x0) dt_ms=12 avas_active=1",
+                    ]
+                )
+            )
+            r_leg = self._run_doctor([str(p_leg), "--strict", "--require-audio-hal", "--json", str(j_leg), "--quiet"])
+            self.assertEqual(r_leg.returncode, 0, r_leg.stderr)
+            d_leg = json.loads(j_leg.read_text(encoding="utf-8"))
+            self.assertEqual(d_leg["overall_verdict"], "PASS")
+            ah_leg = d_leg["audio_hal"]
+            self.assertEqual(ah_leg["routing_mode"], "legacy-thun")
+            self.assertEqual(ah_leg["prewarm_stripped_count"], 1)
+            self.assertEqual(ah_leg["prewarm_skipped_count"], 2)
+            self.assertEqual(ah_leg["start_probe_total"], 1)
+            self.assertEqual(ah_leg["start_probe_err_66681_count"], 0)
+            self.assertEqual(ah_leg["start_probe_max_dt_ms"], 12)
+            self.assertFalse(any("OBS-17/C2" in w or "-66681" in w for w in d_leg["warnings"]))
+
+            # 3) Absent audio probe/prewarm stays clean with None/0 defaults
+            p_abs = td_p / "absent-audio.txt"
+            j_abs = td_p / "absent-audio.json"
+            p_abs.write_bytes(build_synthetic_klog())
+            r_abs = self._run_doctor([str(p_abs), "--strict", "--json", str(j_abs), "--quiet"])
+            self.assertEqual(r_abs.returncode, 0, r_abs.stderr)
+            d_abs = json.loads(j_abs.read_text(encoding="utf-8"))
+            ah_abs = d_abs["audio_hal"]
+            self.assertIsNone(ah_abs["routing_mode"])
+            self.assertEqual(ah_abs["prewarm_stripped_count"], 0)
+            self.assertEqual(ah_abs["prewarm_skipped_count"], 0)
+            self.assertEqual(ah_abs["start_probe_total"], 0)
+            self.assertEqual(ah_abs["start_probe_err_66681_count"], 0)
+            self.assertIsNone(ah_abs["start_probe_max_dt_ms"])
+            self.assertFalse(any("OBS-17/C2" in w for w in d_abs["warnings"]))
+
+    def test_klog_nul_bytes_and_bare_cr_normalization(self) -> None:
+        """Embedded NUL bytes, NUL-only buffers, multi-CR-LF, and bare CR separators must parse cleanly."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-nulcr-") as td:
+            td_p = Path(td)
+
+            # 1) NUL-only ramoops buffer must be treated as empty_or_whitespace_klog (rc=1)
+            p_nul = td_p / "nul-only.txt"
+            j_nul = td_p / "nul-only.json"
+            p_nul.write_bytes(b"\x00" * 512 + b"\r\r\n")
+            r_nul = self._run_doctor([str(p_nul), "--json", str(j_nul), "--quiet"])
+            self.assertEqual(r_nul.returncode, 1)
+            d_nul = json.loads(j_nul.read_text(encoding="utf-8"))
+            self.assertEqual(d_nul["overall_verdict"], "FAIL")
+            self.assertEqual(d_nul["error"], "empty_or_whitespace_klog")
+
+            # 2) Leading NUL before Darwin banner + bare CR splitting lines + embedded NUL in payload
+            console_raw = (
+                b"\x00\x00Darwin Kernel Version 24.6.0: Fri Dec 18 11:00:00 CST 2026; root:xnu-11215/b\r\r\n"
+                b"Pong init: Darwin24 board HAL view result=0 errno=0\r"
+                b"Dec 18 11:00:01  audiomxd[86] <Notice>: ZizhanAudio HAL: AudioServerPlugIn factory accepted\r"
+                b"Dec 18 11:00:01  audiomxd[86] <Notice>: ZizhanAudio HAL: routing mode=builtin-codec\r\r\n"
+                b"NSCocoaErrorDomain \"file b\x00\x1cfoo.plistb\x00\x1d\"\r\n"
+                b"ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 prewarm_stripped=0x20000000->0x0\r"
+                b"ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=-66681 (0xfffefb87) dt_ms=3055 avas_active=1\r\n"
+            )
+            diag_raw = (
+                b"PONG ZC deadline: frames 10 in-place 10, fence wait avg 50 max 200 us "
+                b"(timeouts 0, mode 1 saved 10), latch wait avg 10 max 50 us (timeouts 0)\r\n"
+            )
+            blob = (
+                b"XNULOG v1 (zizhan klog: reason 1, flush 2)\r\n"
+                + f"\x00===== CONSOLE @85200000 sig=5a4c4f47 start=0 size={len(console_raw):x} =====\r\r\n".encode("ascii")
+                + console_raw
+                + f"===== DIAG @85400000 sig=5a4c4f47 start=0 size={len(diag_raw):x} =====\r\n".encode("ascii")
+                + diag_raw
+            )
+            p_mix = td_p / "mixed-nul-cr.txt"
+            j_mix = td_p / "mixed-nul-cr.json"
+            m_mix = td_p / "mixed-nul-cr.md"
+            p_mix.write_bytes(blob)
+            r_mix = self._run_doctor(
+                [str(p_mix), "--strict", "--require-audio-hal", "--json", str(j_mix), "--md", str(m_mix), "--quiet"]
+            )
+            self.assertEqual(r_mix.returncode, 0, r_mix.stderr)
+            j_txt = j_mix.read_text(encoding="utf-8")
+            m_txt = m_mix.read_text(encoding="utf-8")
+            self.assertNotIn("\x00", j_txt)
+            self.assertNotIn("\\u0000", j_txt)
+            self.assertNotIn("\x00", m_txt)
+            d_mix = json.loads(j_txt)
+            self.assertEqual(d_mix["overall_verdict"], "PASS")
+            self.assertFalse(d_mix["boot_milestones"]["ring_wrapped"])
+            self.assertEqual([z["name"] for z in d_mix["zones"]], ["CONSOLE", "DIAG"])
+            self.assertEqual(d_mix["gpu_fence"]["zc"]["frames"], 10)
+            ah_mix = d_mix["audio_hal"]
+            self.assertEqual(ah_mix["status"], "OK")
+            self.assertEqual(ah_mix["routing_mode"], "builtin-codec")
+            self.assertEqual(ah_mix["prewarm_stripped_count"], 1)
+            self.assertEqual(ah_mix["start_probe_total"], 1)
+            self.assertEqual(ah_mix["start_probe_err_66681_count"], 1)
+            self.assertEqual(ah_mix["start_probe_max_dt_ms"], 3055)
+
 
 if __name__ == "__main__":
     unittest.main()

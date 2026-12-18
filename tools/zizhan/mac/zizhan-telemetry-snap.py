@@ -18,6 +18,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -51,6 +52,8 @@ REPO = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO.parent)))
 MAC_DIR = Path(__file__).resolve().parent
 SCHEMA = "zizhan-telemetry-snap-v1"
+ZIZHAN_GPU_SLOT_CAPACITY = 36
+AUDIO_QUEUE_ERR_CANNOT_START = -66681
 
 TELEMETRY_SYSCTL_OIDS: tuple[str, ...] = (
     "hw.memsize",
@@ -143,6 +146,39 @@ def scrub_text(text: str, src: Path, secrets: Sequence[str] = ()) -> str:
     return out
 
 
+def _scrub_json_obj(obj: Any, src: Path, secrets: Sequence[str] = ()) -> Any:
+    """Recursively scrub string leaves and replace non-finite floats with None for strict RFC 8259 JSON."""
+    if isinstance(obj, str):
+        return scrub_text(obj, src, secrets)
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, list):
+        return [_scrub_json_obj(item, src, secrets) for item in obj]
+    if isinstance(obj, tuple):
+        return [_scrub_json_obj(item, src, secrets) for item in obj]
+    if isinstance(obj, dict):
+        return {str(k): _scrub_json_obj(v, src, secrets) for k, v in obj.items()}
+    return obj
+
+
+def _safe_int(val: Any, default: int | None = None) -> int | None:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        try:
+            return int(s, 0)
+        except ValueError:
+            return default
+    return default
+
+
 class DebugdHttpClient:
     """Short-lived `Connection: close` HTTP client for `:8089`."""
 
@@ -198,7 +234,7 @@ def _fetch_klog_tail(
         st_code, hdrs0, raw0 = client.request("GET", "/api/klog", {"zone": zone, "since": 0, "max": 1})
         if st_code != 200:
             raise RuntimeError(f"HTTP {st_code} probing klog zone={zone}")
-        known_total = int(hdrs0.get("x-zizhan-total-seq", "0") or 0)
+        known_total = max(0, _safe_int(hdrs0.get("x-zizhan-total-seq"), 0) or 0)
 
     since = max(0, known_total - tail_bytes)
     buf = bytearray()
@@ -215,8 +251,12 @@ def _fetch_klog_tail(
         if hdrs.get("x-zizhan-dropped") == "1":
             dropped += 1
         buf.extend(chunk)
-        next_seq = int(hdrs.get("x-zizhan-next-seq", str(since + len(chunk))) or 0)
-        total_seq = int(hdrs.get("x-zizhan-total-seq", str(next_seq)) or 0)
+        next_seq = _safe_int(hdrs.get("x-zizhan-next-seq"), since + len(chunk))
+        if next_seq is None:
+            next_seq = since + len(chunk)
+        total_seq = _safe_int(hdrs.get("x-zizhan-total-seq"), next_seq)
+        if total_seq is None:
+            total_seq = next_seq
         if next_seq <= since or next_seq >= total_seq or len(buf) >= tail_bytes + 65536:
             break
         since = next_seq
@@ -257,6 +297,193 @@ def _derive_vm_summary(sysctls: dict[str, Any], klog_text: str) -> dict[str, Any
         "compressor_used_mib": round(comp_bytes / (1024.0 * 1024.0), 1) if comp_bytes is not None else None,
         "memory_pressure": pressure,
         "recent_watermark_events": watermarks[-8:],
+    }
+
+
+def _derive_audio_summary(klog_text: str) -> dict[str, Any]:
+    """Read-only v92/v93 audio HAL mount (Darwin24 board HAL view + routing mode) & StartIO probe telemetry."""
+    bindfs_hits = list(
+        re.finditer(r"Pong init:\s+Darwin24 board HAL view\s+result=(-?\d+)\s+errno=(\d+)", klog_text)
+    )
+    bindfs_observed = len(bindfs_hits) > 0
+    bindfs_result = int(bindfs_hits[-1].group(1)) if bindfs_hits else None
+    bindfs_errno = int(bindfs_hits[-1].group(2)) if bindfs_hits else None
+    bindfs_ok: bool | None = None
+    if bindfs_observed:
+        bindfs_ok = all(int(m.group(1)) == 0 and int(m.group(2)) == 0 for m in bindfs_hits)
+
+    factory_count = len(re.findall(r"ZizhanAudio HAL:\s+AudioServerPlugIn factory accepted\b", klog_text))
+    factory_accepted = factory_count > 0
+
+    routing_modes: list[str] = []
+    for m in re.finditer(r"ZizhanAudio HAL:\s+routing mode=([A-Za-z0-9_.-]+)", klog_text):
+        mode_s = m.group(1)
+        if mode_s not in routing_modes:
+            routing_modes.append(mode_s)
+    routing_mode = routing_modes[-1] if routing_modes else None
+
+    hal_startio_hits = list(
+        re.finditer(r"ZizhanAudio HAL:\s+StartIO\s+result=(-?\d+)\s+client=(\d+)\s+users=(\d+)", klog_text)
+    )
+    hal_startio_count = len(hal_startio_hits)
+    hal_startio_ok_count = sum(1 for m in hal_startio_hits if int(m.group(1)) == 0)
+    hal_startio_fail_count = hal_startio_count - hal_startio_ok_count
+
+    probe_re = re.compile(
+        r"ZIZHAN_AUDIO_START_PROBE:\s+(\S+)\s+fn=(\S+)\s+rc=(-?\d+)"
+        r"(?:\s+\(0x[0-9a-fA-F]+\))?"
+        r"(?:[^\r\n]*?\bdt_ms=(\d+))?"
+        r"(?:[^\r\n]*?\bavas_active=(-?\d+))?"
+    )
+    probe_events: list[dict[str, Any]] = []
+    probe_ok = 0
+    probe_fail = 0
+    probe_cannot_start = 0
+    probe_failed_procs: list[str] = []
+    for m in probe_re.finditer(klog_text):
+        proc = m.group(1)
+        fn_name = m.group(2)
+        rc = int(m.group(3))
+        dt_ms = int(m.group(4)) if m.group(4) is not None else None
+        avas_active = int(m.group(5)) if m.group(5) is not None else None
+        is_cannot_start = rc == AUDIO_QUEUE_ERR_CANNOT_START
+        if rc == 0:
+            probe_ok += 1
+        else:
+            probe_fail += 1
+            if proc not in probe_failed_procs:
+                probe_failed_procs.append(proc)
+        if is_cannot_start:
+            probe_cannot_start += 1
+        probe_events.append(
+            {
+                "proc": proc,
+                "fn": fn_name,
+                "rc": rc,
+                "dt_ms": dt_ms,
+                "avas_active": avas_active,
+                "is_cannot_start": is_cannot_start,
+            }
+        )
+
+    if bindfs_ok is False:
+        hal_status = "BINDFS_FAILED"
+    elif probe_cannot_start > 0:
+        hal_status = "START_PROBE_CANNOT_START"
+    elif factory_accepted:
+        hal_status = "OK"
+    elif bindfs_ok is True:
+        hal_status = "NOT_LOADED"
+    else:
+        hal_status = "ABSENT"
+
+    return {
+        "hal_status": hal_status,
+        "bindfs_observed": bindfs_observed,
+        "bindfs_result": bindfs_result,
+        "bindfs_errno": bindfs_errno,
+        "bindfs_ok": bindfs_ok,
+        "factory_accepted": factory_accepted,
+        "factory_accepted_count": factory_count,
+        "routing_mode": routing_mode,
+        "routing_modes": routing_modes,
+        "hal_startio_count": hal_startio_count,
+        "hal_startio_ok_count": hal_startio_ok_count,
+        "hal_startio_fail_count": hal_startio_fail_count,
+        "start_probe_total": len(probe_events),
+        "start_probe_ok_count": probe_ok,
+        "start_probe_fail_count": probe_fail,
+        "start_probe_cannot_start_count": probe_cannot_start,
+        "start_probe_failed_procs": probe_failed_procs,
+        "start_probe_recent": probe_events[-8:],
+    }
+
+
+def _derive_gpu_summary(klog_text: str) -> dict[str, Any]:
+    """Read-only v63/v64 36-slot GPU window & refusal telemetry extracted from klog."""
+    open_re = re.compile(r"PONG ADRENO:\s+client\s+(\S+)\s+slot\s+(\d+)\s+window\s+(\d+)\s+MiB")
+    close_re = re.compile(
+        r"PONG ADRENO:\s+client\s+(\S+)\s+closed\s+slot\s+(\d+)\s+peak\s+(\d+)\s+of\s+(\d+)\s+MiB"
+    )
+    no_space_re = re.compile(
+        r"kIOReturnNoSpace|0xe00002d5|no free(?: gpu)? slot|ZizhanGpuWindows:[^\r\n]*(?:no free|reject|full|denied)",
+        re.IGNORECASE,
+    )
+    deny_re = re.compile(r"PONG ADRENO:\s+GPU connection refused[^\r\n]*pong_gpu_deny")
+    oom_re = re.compile(r"OutOfMemory\(Device\)|VectorKit received null buffer from Metal")
+
+    opens_observed = 0
+    closes_observed = 0
+    slots_seen: set[int] = set()
+    v63_tier_window_seen = False
+    maps_384m_observed = False
+    near_oom_closes: list[dict[str, Any]] = []
+    client_peaks: dict[str, dict[str, Any]] = {}
+
+    for m in open_re.finditer(klog_text):
+        client = m.group(1)
+        slot = int(m.group(2))
+        win_mib = int(m.group(3))
+        opens_observed += 1
+        slots_seen.add(slot)
+        if win_mib in (32, 48):
+            v63_tier_window_seen = True
+        if client == "Maps" and win_mib == 384:
+            maps_384m_observed = True
+
+    for m in close_re.finditer(klog_text):
+        client = m.group(1)
+        slot = int(m.group(2))
+        peak = int(m.group(3))
+        cap = int(m.group(4))
+        closes_observed += 1
+        slots_seen.add(slot)
+        if cap in (32, 48):
+            v63_tier_window_seen = True
+        if client == "Maps" and cap == 384:
+            maps_384m_observed = True
+        if cap > 0 and peak >= cap - max(8, cap // 16):
+            near_oom_closes.append(
+                {
+                    "client": client,
+                    "slot": slot,
+                    "peak_mib": peak,
+                    "window_mib": cap,
+                }
+            )
+        prev = client_peaks.get(client)
+        if prev is None or peak > prev["peak_mib"] or (peak == prev["peak_mib"] and cap > prev["window_mib"]):
+            client_peaks[client] = {
+                "client": client,
+                "slot": slot,
+                "peak_mib": peak,
+                "window_mib": cap,
+            }
+
+    sorted_slots = sorted(slots_seen)
+    max_slot_seen = sorted_slots[-1] if sorted_slots else None
+    uses_36_slot_layout = bool((max_slot_seen is not None and max_slot_seen >= 26) or v63_tier_window_seen)
+    no_space_refusals = sum(1 for ln in klog_text.splitlines() if no_space_re.search(ln))
+    deny_refusals = sum(1 for ln in klog_text.splitlines() if deny_re.search(ln))
+    metal_oom_count = sum(1 for ln in klog_text.splitlines() if oom_re.search(ln))
+    high_watermark_clients = sorted(
+        client_peaks.values(),
+        key=lambda item: (-item["peak_mib"], item["client"]),
+    )[:8]
+
+    return {
+        "slot_capacity": ZIZHAN_GPU_SLOT_CAPACITY,
+        "opens_observed": opens_observed,
+        "closes_observed": closes_observed,
+        "max_slot_seen": max_slot_seen,
+        "unique_slots_seen": sorted_slots,
+        "uses_36_slot_layout": uses_36_slot_layout,
+        "maps_384m_observed": maps_384m_observed,
+        "no_space_refusals": no_space_refusals,
+        "deny_refusals": deny_refusals,
+        "metal_oom_count": metal_oom_count,
+        "near_oom_closes": near_oom_closes[-12:],
+        "high_watermark_clients": high_watermark_clients,
     }
 
 
@@ -331,6 +558,8 @@ def collect_snapshot(
             "sysctls": {},
             "absent_sysctl_oids": [],
             "vm_summary": None,
+            "audio_summary": None,
+            "gpu_summary": None,
             "doctor_summary": None,
             "crash_triage": None,
         }
@@ -343,12 +572,15 @@ def collect_snapshot(
         st_path = mock_dir / "status.json"
         if st_path.is_file():
             try:
-                status_obj = json.loads(st_path.read_text(encoding="utf-8"))
-                if isinstance(status_obj, dict) and status_obj:
+                raw_st = json.loads(st_path.read_text(encoding="utf-8"))
+                if isinstance(raw_st, dict) and raw_st:
+                    status_obj = raw_st
                     steps.append({"step": "status", "status": "PASS", "detail": "mock status.json", "duration_ms": round((time.monotonic() - s0) * 1000.0, 1)})
-                else:
+                elif isinstance(raw_st, dict):
                     steps.append({"step": "status", "status": "FAIL", "detail": "empty status.json", "duration_ms": 0.1})
-            except (OSError, json.JSONDecodeError) as exc:
+                else:
+                    steps.append({"step": "status", "status": "FAIL", "detail": "invalid status.json (expected object)", "duration_ms": 0.1})
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 steps.append({"step": "status", "status": "FAIL", "detail": f"corrupt status.json: {exc}", "duration_ms": 0.1})
         else:
             steps.append({"step": "status", "status": "FAIL", "detail": "missing status.json", "duration_ms": 0.1})
@@ -367,7 +599,7 @@ def collect_snapshot(
                     steps.append({"step": "sysctl", "status": "PASS", "detail": f"mock sysctls ({len(TELEMETRY_SYSCTL_OIDS) - len(absent_oids)} present)", "duration_ms": 0.1})
                 else:
                     steps.append({"step": "sysctl", "status": "FAIL", "detail": "invalid sysctls.json", "duration_ms": 0.1})
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 steps.append({"step": "sysctl", "status": "FAIL", "detail": str(exc), "duration_ms": 0.1})
         else:
             steps.append({"step": "sysctl", "status": "SKIP", "detail": "no sysctls.json in mock_dir", "duration_ms": 0.0})
@@ -422,7 +654,7 @@ def collect_snapshot(
                     status_obj = parsed
                     _write_text_atomic(
                         out_dir / "status.json",
-                        scrub_text(json.dumps(status_obj, indent=2) + "\n", src, secrets),
+                        json.dumps(_scrub_json_obj(status_obj, src, secrets), indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                     )
                     steps.append({"step": "status", "status": "PASS", "detail": f"uptime_ms={status_obj.get('uptime_ms')}", "duration_ms": dt})
         except (OSError, socket.timeout, urllib.error.URLError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -458,7 +690,9 @@ def collect_snapshot(
         # Step 3: /api/klog zone=0 (CONSOLE)
         t0 = time.monotonic()
         try:
-            tot0 = int(status_obj["klog_total_bytes"]) if "klog_total_bytes" in status_obj else None
+            tot0 = _safe_int(status_obj.get("klog_total_bytes"), None)
+            if tot0 is not None and tot0 < 0:
+                tot0 = None
             console_bytes, dropped0 = _fetch_klog_tail(cli, zone=0, known_total=tot0, tail_bytes=tail_console)
             dt = round((time.monotonic() - t0) * 1000.0, 1)
             if len(console_bytes) == 0:
@@ -482,7 +716,9 @@ def collect_snapshot(
         # Step 4: /api/klog zone=1 (DIAG / pmsg)
         t0 = time.monotonic()
         try:
-            tot1 = int(status_obj["pmsg_bytes"]) if "pmsg_bytes" in status_obj else None
+            tot1 = _safe_int(status_obj.get("pmsg_bytes"), None)
+            if tot1 is not None and tot1 < 0:
+                tot1 = None
             if tot1 == 0:
                 pmsg_bytes = b""
                 steps.append({"step": "klog_pmsg", "status": "PASS", "detail": "0 B (pmsg_bytes=0)", "duration_ms": round((time.monotonic() - t0) * 1000.0, 1)})
@@ -507,14 +743,20 @@ def collect_snapshot(
     if console_bytes:
         combined_buf = _combine_xnulog(console_bytes, pmsg_bytes)
         doctor_doc = doctor_mod.analyze_klog(combined_buf, label=label)
-        klog_text_combined = (console_bytes + b"\n" + pmsg_bytes).decode("latin-1", errors="replace")
+        klog_text_combined = (
+            (console_bytes + b"\n" + pmsg_bytes)
+            .replace(b"\x00", b"")
+            .decode("latin-1", errors="replace")
+        )
         sym = triage_mod.AdaptiveSymbolizer(dsc_dir=dsc_dir)
         raw_crashes = triage_mod.parse_log_crashes(klog_text_combined, source_name="live_klog")
         triage_doc = triage_mod.triage_records(raw_crashes, sym)
 
     vm_summary = _derive_vm_summary(sysctls_obj, klog_text_combined)
+    audio_summary = _derive_audio_summary(klog_text_combined)
+    gpu_summary = _derive_gpu_summary(klog_text_combined)
     any_step_fail = any(s["status"] == "FAIL" for s in steps)
-    redline_fail = bool(doctor_doc and doctor_doc.get("overall_verdict") == "FAIL")
+    redline_fail = bool(isinstance(doctor_doc, dict) and doctor_doc.get("overall_verdict") == "FAIL")
     overall_status = "FAIL" if (any_step_fail or not console_bytes or redline_fail) else "PASS"
 
     doc = {
@@ -530,6 +772,8 @@ def collect_snapshot(
         "sysctls": sysctls_obj,
         "absent_sysctl_oids": absent_oids,
         "vm_summary": vm_summary,
+        "audio_summary": audio_summary,
+        "gpu_summary": gpu_summary,
         "doctor_summary": doctor_doc,
         "crash_triage": triage_doc,
     }
@@ -552,9 +796,9 @@ def _render_snapshot_markdown(doc: dict[str, Any]) -> str:
         det = str(st["detail"]).replace("|", "\\|")
         lines.append(f"| `{st['step']}` | **`{st['status']}`** | {st['duration_ms']} | {det} |")
 
-    dev = doc.get("device_status") or {}
-    if dev:
-        up_s = int(dev.get("uptime_ms", 0)) // 1000
+    dev = doc.get("device_status")
+    if isinstance(dev, dict) and dev:
+        up_s = max(0, _safe_int(dev.get("uptime_ms"), 0) or 0) // 1000
         lines.extend(
             [
                 "",
@@ -566,13 +810,13 @@ def _render_snapshot_markdown(doc: dict[str, Any]) -> str:
             ]
         )
     vm = doc.get("vm_summary") or {}
-    if vm and (vm.get("hw_memsize_mib") is not None or vm.get("free_plus_spec_mib") is not None):
+    if isinstance(vm, dict) and (vm.get("hw_memsize_mib") is not None or vm.get("free_plus_spec_mib") is not None):
         lines.append(
             f"- **VM 水位 (`sysctl`)**：`hw.memsize={vm.get('hw_memsize_mib')} MiB`，空闲+投机页=`{vm.get('free_plus_spec_mib')} MiB`，压缩池=`{vm.get('compressor_used_mib')} MiB`，压力等级=`{vm.get('memory_pressure')}`"
         )
 
     doc_sum = doc.get("doctor_summary") or {}
-    if doc_sum and not doc_sum.get("error"):
+    if isinstance(doc_sum, dict) and doc_sum and not doc_sum.get("error"):
         rl = doc_sum.get("redlines") or {}
         vp = doc_sum.get("vpu") or {}
         sl = doc_sum.get("sleep") or {}
@@ -585,6 +829,33 @@ def _render_snapshot_markdown(doc: dict[str, Any]) -> str:
                 f"- **深睡与 VPU**：`asleep_ms={sl.get('asleep_ms_total')}` ms (`cpu_off_fail={sl.get('cpu_off_fail')}`)，VPU=`{vp.get('vt_verdict')}` (`zc_frames={vp.get('zc_frames')}`)",
             ]
         )
+    aud = doc.get("audio_summary")
+    if isinstance(aud, dict) and (
+        aud.get("bindfs_observed")
+        or aud.get("factory_accepted")
+        or aud.get("routing_mode")
+        or aud.get("start_probe_total", 0) > 0
+    ):
+        lines.append(
+            f"- **音频 HAL / StartIO 探针**：status=`{aud.get('hal_status')}`，"
+            f"bindfs=`{aud.get('bindfs_result')}/{aud.get('bindfs_errno')}`，"
+            f"routing=`{aud.get('routing_mode')}`，"
+            f"HAL StartIO=`{aud.get('hal_startio_ok_count')}/{aud.get('hal_startio_count')}`，"
+            f"START_PROBE=`{aud.get('start_probe_ok_count')}/{aud.get('start_probe_total')}` "
+            f"(`rc=-66681`: `{aud.get('start_probe_cannot_start_count')}`)"
+        )
+    gpu = doc.get("gpu_summary")
+    if isinstance(gpu, dict) and (
+        gpu.get("opens_observed", 0) > 0
+        or gpu.get("closes_observed", 0) > 0
+        or gpu.get("no_space_refusals", 0) > 0
+        or gpu.get("metal_oom_count", 0) > 0
+    ):
+        lines.append(
+            f"- **GPU 36 槽位遥测**：opens=`{gpu.get('opens_observed')}` / closes=`{gpu.get('closes_observed')}`，"
+            f"max_slot=`{gpu.get('max_slot_seen')}/{gpu.get('slot_capacity')}` (`36_slot={gpu.get('uses_36_slot_layout')}`, `maps_384m={gpu.get('maps_384m_observed')}`)，"
+            f"no_space=`{gpu.get('no_space_refusals')}`，oom=`{gpu.get('metal_oom_count')}`，near_oom=`{len(gpu.get('near_oom_closes') or [])}`"
+        )
     tri = doc.get("crash_triage") or {}
     if tri:
         lines.append(f"- **窗口崩溃捕获**：`{tri.get('crash_count', 0)}` 条（分布：`{tri.get('categories_summary') or {}}`）")
@@ -594,8 +865,9 @@ def _render_snapshot_markdown(doc: dict[str, Any]) -> str:
 
 
 def _write_outputs(out_dir: Path, doc: dict[str, Any], src: Path, secrets: Sequence[str]) -> None:
-    clean_json = scrub_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", src, secrets)
-    clean_md = scrub_text(_render_snapshot_markdown(doc), src, secrets)
+    clean_doc = _scrub_json_obj(doc, src, secrets)
+    clean_json = json.dumps(clean_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    clean_md = scrub_text(_render_snapshot_markdown(clean_doc), src, secrets)
     _write_text_atomic(out_dir / "snapshot.json", clean_json)
     _write_text_atomic(out_dir / "snapshot.md", clean_md)
 

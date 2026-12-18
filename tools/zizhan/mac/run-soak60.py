@@ -22,16 +22,22 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
+from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
 
 WT = Path(__file__).resolve().parents[3]
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+RE_AUDIO_HAL_BINDFS_FAIL = re.compile(
+    r"Pong init:\s+Darwin24 board HAL view\s+"
+    r"(?:result=(?:-[1-9]\d*|[1-9]\d*)\b|result=0\s+errno=[1-9]\d*\b)"
+)
 
 
 def _write_json_atomic(path: Path, obj: dict) -> None:
@@ -83,6 +89,128 @@ def load_orchestrator():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def load_audio_timeline():
+    spec = importlib.util.spec_from_file_location(
+        "zizhan_audio_timeline_soak60", WT / "tools/zizhan/mac/zizhan-audio-timeline.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def extract_klog_doctor_summary(doc: dict[str, Any] | None, klog_text: str = "") -> dict[str, Any]:
+    """Extract klog-doctor verdict, redlines, telemetry_bg, and audio_hal_bindfs_failed defense-in-depth."""
+    klog_doctor_verdict: str | None = None
+    klog_doctor_redline_hits: int | None = None
+    telemetry_bg_hits: int | None = None
+    failed_redlines: list[str] = []
+    doc_bindfs_cnt = 0
+    doc_bindfs_flag = False
+
+    if isinstance(doc, dict):
+        klog_doctor_verdict = doc.get("overall_verdict") or doc.get("verdict")
+        rl = doc.get("redlines") or {}
+        if isinstance(rl, dict):
+            if "total_redline_hits" in rl:
+                klog_doctor_redline_hits = int(rl["total_redline_hits"])
+            cats = rl.get("categories") or {}
+            if isinstance(cats, dict):
+                for name, info in cats.items():
+                    if isinstance(info, dict) and int(info.get("count") or 0) > 0:
+                        failed_redlines.append(str(name))
+                doc_bindfs_cnt = int(((cats.get("audio_hal_bindfs_failed") or {}).get("count") or 0))
+            bd = doc.get("daemon_crash_breakdown") or rl.get("daemon_crash_breakdown") or {}
+        else:
+            bd = doc.get("daemon_crash_breakdown") or {}
+        if isinstance(bd, dict) and "telemetry_bg_hits" in bd:
+            telemetry_bg_hits = int(bd["telemetry_bg_hits"])
+        audio_hal = doc.get("audio_hal") or {}
+        if isinstance(audio_hal, dict):
+            doc_bindfs_flag = bool(audio_hal.get("bindfs_failed"))
+
+    raw_bindfs_cnt = len(RE_AUDIO_HAL_BINDFS_FAIL.findall(klog_text or ""))
+    audio_hal_bindfs_failed_count = max(raw_bindfs_cnt, doc_bindfs_cnt, 1 if doc_bindfs_flag else 0)
+    audio_hal_bindfs_failed = audio_hal_bindfs_failed_count > 0
+    if audio_hal_bindfs_failed and "audio_hal_bindfs_failed" not in failed_redlines:
+        failed_redlines.append("audio_hal_bindfs_failed")
+
+    return {
+        "klog_doctor_verdict": klog_doctor_verdict,
+        "klog_doctor_redline_hits": klog_doctor_redline_hits,
+        "telemetry_bg_hits": telemetry_bg_hits,
+        "klog_doctor_failed_redlines": failed_redlines,
+        "audio_hal_bindfs_failed": audio_hal_bindfs_failed,
+        "audio_hal_bindfs_failed_count": audio_hal_bindfs_failed_count,
+    }
+
+
+def run_audio_timeline_telemetry(
+    *,
+    out_dir: Path,
+    klog_path: Path | None = None,
+    load_module_fn: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Optional read-only zizhan-audio-timeline.py telemetry emitter (fault-isolated)."""
+    loader = load_module_fn or load_audio_timeline
+    try:
+        tl_mod = loader()
+        target: Path | None = None
+        if klog_path is not None and klog_path.is_file() and klog_path.parent != out_dir:
+            target = klog_path
+        elif out_dir.is_dir():
+            try:
+                tl_mod.discover_klog_files(out_dir)
+                target = out_dir
+            except FileNotFoundError:
+                target = klog_path if (klog_path is not None and klog_path.is_file()) else None
+        elif klog_path is not None and klog_path.is_file():
+            target = klog_path
+
+        if target is None:
+            raise FileNotFoundError(f"no klog input available for audio timeline in {out_dir.name}")
+
+        report = tl_mod.analyze_path(target)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(out_dir / "audio-timeline.json", report)
+
+        hm = report.get("hal_mount") or {}
+        ds = report.get("daemon_summary") or {}
+        pp = report.get("play_problems") or {}
+        dg = report.get("diagnosis") or {}
+        return {
+            "ok": True,
+            "artifact": "audio-timeline.json",
+            "verdict": dg.get("verdict"),
+            "bindfs_ok": bool(hm.get("bindfs_ok")),
+            "hal_loaded": bool(hm.get("audio_hal_loaded")),
+            "routing_mode": hm.get("routing_mode"),
+            "playback_startio_pass": int(ds.get("playback_pass_count") or 0),
+            "playback_stereo_pass": int(ds.get("playback_stereo_pass_count") or 0),
+            "max_playback_nonzero_pcm": int(ds.get("max_playback_nonzero") or 0),
+            "decode_clock_stall_pairs": int(pp.get("decode_clock_stall_pairs") or 0),
+            "severe_block_count": int(pp.get("severe_block_count") or 0),
+            "reasons": list(dg.get("reasons") or []),
+        }
+    except Exception as exc:
+        print(f"[SOAK60] audio-timeline warning: {exc}", flush=True)
+        return {
+            "ok": False,
+            "artifact": "audio-timeline.json",
+            "warning": str(exc),
+            "verdict": "error",
+            "bindfs_ok": False,
+            "hal_loaded": False,
+            "routing_mode": None,
+            "playback_startio_pass": 0,
+            "playback_stereo_pass": 0,
+            "max_playback_nonzero_pcm": 0,
+            "decode_clock_stall_pairs": 0,
+            "severe_block_count": 0,
+            "reasons": [f"audio_timeline_error:{exc}"],
+        }
 
 
 def req(host: str, port: int, token: str, method: str, path: str, timeout: float = 15.0) -> tuple[int, bytes]:
@@ -218,10 +346,23 @@ def format_report_markdown(report: dict) -> str:
             f"心跳：`ok={report.get('hb_ok', 0)}, fail={report.get('hb_fail', 0)}`，"
             f"klog：`{report.get('klog_bytes', 0)} B`"
         ),
-        "",
-        "| 轮次 | 累计(s) | 电压(mV) | 电流(mA) | 温控(CPU/GPU) | zc 帧增量 | 重连(s) |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
+    if report.get("klog_doctor_verdict") is not None or report.get("audio_hal_bindfs_failed"):
+        tl = report.get("audio_timeline") or {}
+        md.append(
+            f"- 体检与音频门禁：`klog-doctor={report.get('klog_doctor_verdict')}`"
+            f"（红线 `{report.get('klog_doctor_redline_hits')}`，"
+            f"`audio_hal_bindfs_failed={bool(report.get('audio_hal_bindfs_failed'))}`），"
+            f"`audio-timeline={tl.get('verdict') or 'n/a'}`"
+            f"（`bindfs_ok={tl.get('bindfs_ok')}`）"
+        )
+    md.extend(
+        [
+            "",
+            "| 轮次 | 累计(s) | 电压(mV) | 电流(mA) | 温控(CPU/GPU) | zc 帧增量 | 重连(s) |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
     for s in series:
         dzc = (
             (s["zc_post"] - s["zc_pre"])
@@ -490,17 +631,22 @@ def main(argv: list[str] | None = None) -> int:
             {"rounds_completed": len(series), "rounds_target": args.rounds, "series": series},
         )
 
-    klog_bytes = pull_full_klog(host, args.port, token, out_dir / "klog.txt") if host_alive else 0
+    klog_path = out_dir / "klog.txt"
+    klog_bytes = pull_full_klog(host, args.port, token, klog_path) if host_alive else 0
     print(f"[SOAK60] pulled klog.txt bytes={klog_bytes} host_alive={host_alive}", flush=True)
     klog_doctor_verdict: str | None = None
     klog_doctor_redline_hits: int | None = None
     telemetry_bg_hits: int | None = None
+    klog_doctor_failed_redlines: list[str] = []
+    audio_hal_bindfs_failed = False
+    audio_hal_bindfs_failed_count = 0
+    audio_timeline: dict[str, Any] | None = None
     if klog_bytes > 0:
         subprocess.run(
             [
                 sys.executable,
                 str(WT / "tools/zizhan/mac/zizhan-klog-doctor.py"),
-                str(out_dir / "klog.txt"),
+                str(klog_path),
                 "--json",
                 str(out_dir / "klog-doctor.json"),
                 "--md",
@@ -508,19 +654,31 @@ def main(argv: list[str] | None = None) -> int:
             ],
             check=False,
         )
+        doc_obj: dict[str, Any] | None = None
         doc_path = out_dir / "klog-doctor.json"
         if doc_path.is_file():
             try:
-                doc = json.loads(doc_path.read_text(encoding="utf-8"))
-                klog_doctor_verdict = doc.get("overall_verdict") or doc.get("verdict")
-                rl = doc.get("redlines") or {}
-                if "total_redline_hits" in rl:
-                    klog_doctor_redline_hits = int(rl["total_redline_hits"])
-                bd = doc.get("daemon_crash_breakdown") or rl.get("daemon_crash_breakdown") or {}
-                if "telemetry_bg_hits" in bd:
-                    telemetry_bg_hits = int(bd["telemetry_bg_hits"])
+                parsed = json.loads(doc_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    doc_obj = parsed
             except Exception:
                 pass
+        klog_text = klog_path.read_text(encoding="utf-8", errors="replace") if klog_path.is_file() else ""
+        doc_sum = extract_klog_doctor_summary(doc_obj, klog_text)
+        klog_doctor_verdict = doc_sum["klog_doctor_verdict"]
+        klog_doctor_redline_hits = doc_sum["klog_doctor_redline_hits"]
+        telemetry_bg_hits = doc_sum["telemetry_bg_hits"]
+        klog_doctor_failed_redlines = doc_sum["klog_doctor_failed_redlines"]
+        audio_hal_bindfs_failed = bool(doc_sum["audio_hal_bindfs_failed"])
+        audio_hal_bindfs_failed_count = int(doc_sum["audio_hal_bindfs_failed_count"])
+        if audio_hal_bindfs_failed or (klog_doctor_redline_hits is not None and klog_doctor_redline_hits > 0):
+            print(
+                f"[GUARD] klog-doctor redline failure: verdict={klog_doctor_verdict} "
+                f"hits={klog_doctor_redline_hits} bindfs_failed={audio_hal_bindfs_failed} "
+                f"categories={klog_doctor_failed_redlines}",
+                flush=True,
+            )
+        audio_timeline = run_audio_timeline_telemetry(out_dir=out_dir, klog_path=klog_path)
         vw = subprocess.run(
             [sys.executable, str(WT / "tools/zizhan/mac/zctl.py"), "verify-wave", str(out_dir), "--json"],
             capture_output=True,
@@ -576,6 +734,10 @@ def main(argv: list[str] | None = None) -> int:
         "klog_bytes": klog_bytes,
         "klog_doctor_verdict": klog_doctor_verdict,
         "klog_doctor_redline_hits": klog_doctor_redline_hits,
+        "klog_doctor_failed_redlines": klog_doctor_failed_redlines,
+        "audio_hal_bindfs_failed": audio_hal_bindfs_failed,
+        "audio_hal_bindfs_failed_count": audio_hal_bindfs_failed_count,
+        "audio_timeline": audio_timeline,
         "telemetry_bg_hits": telemetry_bg_hits,
         "health_rc": health_rc,
         "health_verdict": health_verdict,
@@ -613,6 +775,10 @@ def main(argv: list[str] | None = None) -> int:
         req(host, args.port, token, "POST", "/api/reboot?target=android", timeout=10.0)
 
     ok = (not abort_reason) and (len(series) == args.rounds)
+    if audio_hal_bindfs_failed:
+        ok = False
+    if klog_doctor_redline_hits is not None and klog_doctor_redline_hits > 0:
+        ok = False
     if args.return_android_hardened and return_android_ok is not True:
         ok = False
     return 0 if ok else 1

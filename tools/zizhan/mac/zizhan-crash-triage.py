@@ -142,9 +142,11 @@ def scrub_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
 
 
 def scrub_json_obj(obj: Any, extra_secrets: Sequence[str] = ()) -> Any:
-    """Recursively scrub string leaf values without mutating JSON keys or syntax."""
+    """Recursively scrub string leaf values and sanitize non-finite floats without mutating JSON syntax."""
     if isinstance(obj, str):
         return scrub_text(obj, extra_secrets=extra_secrets)
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
     if isinstance(obj, list):
         return [scrub_json_obj(item, extra_secrets=extra_secrets) for item in obj]
     if isinstance(obj, tuple):
@@ -160,6 +162,16 @@ def _as_dict(val: Any) -> dict[str, Any]:
 
 def _as_list(val: Any) -> list[Any]:
     return val if isinstance(val, list) else []
+
+
+def _as_str(val: Any, default: str = "") -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
+        return str(val)
+    return default
 
 
 def _norm_uuid(u: Any) -> str:
@@ -361,8 +373,9 @@ class AdaptiveSymbolizer:
             if d.is_file():
                 self._register_app_binary(d)
             elif d.is_dir():
-                for root, _, files in os.walk(d):
-                    for fn in files:
+                for root, dirs, files in os.walk(d):
+                    dirs.sort()
+                    for fn in sorted(files):
                         if fn.endswith((".plist", ".png", ".car", ".nib", ".strings", ".json")):
                             continue
                         self._register_app_binary(Path(root) / fn)
@@ -418,8 +431,9 @@ class AdaptiveSymbolizer:
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 pass
         rows: list[list[Any]] = []
-        for root, _, files in os.walk(dsc_dir):
-            for fn in files:
+        for root, dirs, files in os.walk(dsc_dir):
+            dirs.sort()
+            for fn in sorted(files):
                 if fn.startswith("."):
                     continue
                 p = Path(root) / fn
@@ -732,42 +746,133 @@ class AdaptiveSymbolizer:
         }
 
 
+def _salvage_truncated_ips(
+    hdr: dict[str, Any],
+    raw_tail: str,
+    source_name: str,
+    err_detail: str,
+) -> list[dict[str, Any]]:
+    """Recover a deterministic CrashRecord when an `.ips` file has a valid header but a truncated/corrupt body."""
+    snippet = raw_tail[:65536]
+    bug_type = _as_str(hdr.get("bug_type"), "") or "309"
+    ts = _as_str(hdr.get("timestamp"), "")
+    os_ver = _as_str(hdr.get("os_version"), "")
+
+    def _salvage_str(key: str) -> str:
+        m = re.search(rf'"{re.escape(key)}"\s*:\s*"([^"\r\n]{{1,240}})"', snippet)
+        return m.group(1).strip() if m else ""
+
+    proc_name = (
+        _salvage_str("procName")
+        or _as_str(hdr.get("app_name"), "")
+        or _as_str(hdr.get("name"), "")
+        or ("kernel_task" if bug_type == "210" else "unknown")
+    )
+    pid_m = re.search(r'"pid"\s*:\s*(\d+)', snippet)
+    pid = int(pid_m.group(1)) if pid_m else 0
+    bundle_id = _salvage_str("CFBundleIdentifier") or _salvage_str("coalitionName") or _as_str(hdr.get("bundleID"), "")
+    exc_type = _salvage_str("type") or ("KERNEL_PANIC" if bug_type == "210" else ("EXC_RESOURCE" if bug_type == "298" else "EXC_CRASH"))
+    sig = _salvage_str("signal") or ("PANIC" if bug_type == "210" else ("SIGKILL" if bug_type == "298" else ""))
+    panic_s = _salvage_str("panicString")
+    reason_extra = panic_s or _salvage_str("subtype") or _salvage_str("indicator")
+    abort_reason = f"truncated .ips payload ({err_detail})"
+    if reason_extra:
+        abort_reason += f" | {reason_extra[:180]}"
+
+    return [
+        {
+            "source_kind": "ips_truncated",
+            "source_file": source_name,
+            "bug_type": bug_type,
+            "os_version": os_ver,
+            "timestamp": ts,
+            "process": proc_name,
+            "bundle_id": bundle_id,
+            "pid": pid,
+            "exception_type": exc_type,
+            "signal": sig,
+            "mach_codes": [],
+            "fault_addr": None,
+            "abort_ns": 1 if bug_type == "298" else 0,
+            "abort_ns_name": "JETSAM" if bug_type == "298" else ("KERNEL" if bug_type == "210" else "IPS_TRUNCATED"),
+            "abort_code": 0,
+            "abort_reason": abort_reason,
+            "footprint_mib": None,
+            "jetsam_reason": "truncated_jetsam_ips" if bug_type == "298" else None,
+            "cache_slide": 0,
+            "kernel_slide": 0,
+            "app_slide": None,
+            "proc_image_path": "",
+            "used_images": [],
+            "raw_frames": [],
+            "register_texts": [],
+            "asi": [abort_reason],
+        }
+    ]
+
+
 def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, Any]]:
     """Parse iOS 18 `.ips` JSON v2 (header line + payload JSON) into raw CrashRecord dicts."""
-    stripped = text.lstrip("\ufeff").lstrip()
+    stripped = text.replace("\x00", "").lstrip("\ufeff").lstrip()
     if not stripped.startswith("{"):
         return []
-    nl = stripped.find("\n")
-    if nl < 0:
-        return []
-    first_line = stripped[:nl].strip()
-    rest = stripped[nl + 1 :].strip()
-    if not rest.startswith("{"):
-        return []
+
+    decoder = json.JSONDecoder()
     try:
-        hdr = json.loads(first_line)
-        body = json.loads(rest)
+        hdr, end_idx = decoder.raw_decode(stripped)
     except json.JSONDecodeError:
         return []
-    if not isinstance(hdr, dict) or not isinstance(body, dict):
+    if not isinstance(hdr, dict):
         return []
 
-    bug_type = str(hdr.get("bug_type", body.get("bug_type", "")) or "")
-    ts = str(hdr.get("timestamp", body.get("captureTime", "")) or "")
-    os_ver = str(hdr.get("os_version", "") or "")
+    rest = stripped[end_idx:].lstrip()
+    has_ips_header_keys = any(k in hdr for k in ("bug_type", "app_name"))
+    has_ips_body_keys = any(k in hdr for k in ("procName", "threads", "panicString", "memoryStatus"))
+
+    if rest.startswith("{"):
+        try:
+            body, _ = decoder.raw_decode(rest)
+        except json.JSONDecodeError as exc:
+            if has_ips_header_keys:
+                return _salvage_truncated_ips(hdr, rest, source_name, exc.msg)
+            return []
+        if not isinstance(body, dict):
+            if has_ips_header_keys:
+                return _salvage_truncated_ips(hdr, rest, source_name, "non-object payload")
+            return []
+    elif not rest:
+        if has_ips_body_keys:
+            body = hdr
+        elif has_ips_header_keys and _as_str(hdr.get("bug_type"), "") in ("210", "298", "309"):
+            return _salvage_truncated_ips(hdr, "", source_name, "missing payload body")
+        else:
+            return []
+    else:
+        if has_ips_header_keys:
+            return _salvage_truncated_ips(hdr, rest, source_name, "corrupt payload prefix")
+        return []
+
+    bug_type = _as_str(hdr.get("bug_type"), "") or _as_str(body.get("bug_type"), "")
+    ts = _as_str(hdr.get("timestamp"), "") or _as_str(body.get("captureTime"), "")
+    os_ver = _as_str(hdr.get("os_version"), "")
 
     # 1. JetsamEvent (`bug_type == "298"`)
     if bug_type == "298" or ("memoryStatus" in body and "processes" in body and "threads" not in body):
         mem_status = _as_dict(body.get("memoryStatus"))
         page_size = _parse_int(mem_status.get("pageSize"), 16384) or 16384
-        if page_size <= 0:
+        if page_size <= 0 or page_size > 1048576:
             page_size = 16384
         killed = [p for p in _as_list(body.get("processes")) if isinstance(p, dict) and p.get("reason")]
         target = killed[0] if killed else {}
-        proc_name = str(target.get("name") or body.get("largestProcess") or hdr.get("app_name") or "unknown")
+        proc_name = (
+            _as_str(target.get("name"), "")
+            or _as_str(body.get("largestProcess"), "")
+            or _as_str(hdr.get("app_name"), "")
+            or "unknown"
+        )
         rpages = _parse_int(target.get("rpages"), 0)
-        footprint_mib = round((rpages * page_size) / (1024.0 * 1024.0), 2) if rpages > 0 else None
-        reason = str(target.get("reason", "jetsam"))
+        footprint_mib = round((rpages * page_size) / (1024.0 * 1024.0), 2) if 0 < rpages < 10**12 else None
+        reason = _as_str(target.get("reason"), "jetsam") or "jetsam"
         return [
             {
                 "source_kind": "ips_jetsam_298",
@@ -776,7 +881,7 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
                 "os_version": os_ver,
                 "timestamp": ts,
                 "process": proc_name,
-                "bundle_id": str(target.get("coalitionName") or ""),
+                "bundle_id": _as_str(target.get("coalitionName"), ""),
                 "pid": _parse_int(target.get("pid"), 0),
                 "exception_type": "EXC_RESOURCE",
                 "signal": "SIGKILL",
@@ -841,9 +946,9 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
         ]
 
     # 3. Process Crash `.ips` (`bug_type == "309"` or standard JSON crash)
-    proc_name = str(body.get("procName") or hdr.get("app_name") or "unknown")
+    proc_name = _as_str(body.get("procName"), "") or _as_str(hdr.get("app_name"), "") or "unknown"
     bundle_info = _as_dict(body.get("bundleInfo"))
-    bundle_id = str(bundle_info.get("CFBundleIdentifier") or body.get("coalitionName") or "")
+    bundle_id = _as_str(bundle_info.get("CFBundleIdentifier"), "") or _as_str(body.get("coalitionName"), "")
     pid = _parse_int(body.get("pid"), 0)
     exc = _as_dict(body.get("exception"))
     term = _as_dict(body.get("termination"))
@@ -868,7 +973,7 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
         if not isinstance(fr, dict):
             continue
         im_idx = fr.get("imageIndex")
-        im_off = _parse_int(fr.get("imageOffset"), 0)
+        im_off = max(0, _parse_int(fr.get("imageOffset"), 0))
         addr = im_off
         im_dict = (
             used_images_indexed[im_idx]
@@ -876,19 +981,21 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
             else None
         )
         if im_dict is not None:
-            addr = _parse_int(im_dict.get("base"), 0) + im_off
+            addr = max(0, _parse_int(im_dict.get("base"), 0) + im_off)
         pre_sym = None
-        if fr.get("symbol"):
-            sym_loc = fr.get("symbolLocation")
-            pre_sym = f"{fr['symbol']} + {sym_loc}" if sym_loc is not None else str(fr["symbol"])
+        sym_raw = _as_str(fr.get("symbol"), "")
+        if sym_raw:
+            sym_loc_s = _as_str(fr.get("symbolLocation"), "")
+            pre_sym = f"{sym_raw} + {sym_loc_s}" if sym_loc_s else sym_raw
         raw_frames.append({"label": f"#{idx}", "addr": addr, "pre_symbol": pre_sym, "image": im_dict})
 
-    codes_str = str(exc.get("codes", "") or "")
+    codes_str = _as_str(exc.get("codes"), "")
     hex_codes = [_parse_int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+", codes_str)]
-    exc_type_s = str(exc.get("type") or "")
+    exc_type_s = _as_str(exc.get("type"), "")
+    sig_s = _as_str(exc.get("signal"), "")
     fault_addr = (
         hex_codes[1]
-        if len(hex_codes) >= 2 and ("EXC_BAD_ACCESS" in exc_type_s or str(exc.get("signal") or "") in ("SIGSEGV", "SIGBUS"))
+        if len(hex_codes) >= 2 and ("EXC_BAD_ACCESS" in exc_type_s or sig_s in ("SIGSEGV", "SIGBUS"))
         else None
     )
 
@@ -910,7 +1017,7 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
         or (isinstance(term_ns_raw, str) and term_ns_raw.isdigit())
         else 0
     )
-    ns_name = ABORT_NS_NAMES.get(ns_num, str(term_ns_raw or ""))
+    ns_name = ABORT_NS_NAMES.get(ns_num, _as_str(term_ns_raw, ""))
     raw_reasons = term.get("reasons")
     if isinstance(raw_reasons, list):
         reasons_s = "; ".join(str(x) for x in raw_reasons if x is not None)
@@ -918,7 +1025,9 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
         reasons_s = raw_reasons
     else:
         reasons_s = ""
-    abort_reason = " — ".join(x for x in (str(term.get("indicator") or ""), reasons_s, str(exc.get("subtype") or "")) if x)
+    abort_reason = " — ".join(
+        x for x in (_as_str(term.get("indicator"), ""), reasons_s, _as_str(exc.get("subtype"), "")) if x
+    )
 
     return [
         {
@@ -930,8 +1039,8 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
             "process": proc_name,
             "bundle_id": bundle_id,
             "pid": pid,
-            "exception_type": str(exc.get("type") or ""),
-            "signal": str(exc.get("signal") or ""),
+            "exception_type": exc_type_s,
+            "signal": sig_s,
             "mach_codes": hex_codes,
             "fault_addr": fault_addr,
             "abort_ns": ns_num,
@@ -943,7 +1052,7 @@ def parse_ips_file(text: str, source_name: str = "crash.ips") -> list[dict[str, 
             "cache_slide": sc_slide,
             "kernel_slide": 0,
             "app_slide": None,
-            "proc_image_path": str(body.get("procPath") or ""),
+            "proc_image_path": _as_str(body.get("procPath"), ""),
             "used_images": used_images,
             "raw_frames": raw_frames,
             "register_texts": [],
@@ -1545,6 +1654,42 @@ def _match_app18_meta(
     return cands[-1][3], cands[-1][2]
 
 
+TELEMETRY_BG_PROCS: frozenset[str] = frozenset(
+    {
+        "analyticsd",
+        "audioanalyticsd",
+        "awdd",
+        "osanalyticshelper",
+        "symptomsd",
+        "diagnosticd",
+        "reportcrash",
+        "powerloghelperd",
+    }
+)
+
+AUDIO_CORE_PROCS: frozenset[str] = frozenset(
+    {
+        "audiomxd",
+        "mediaplaybackd",
+        "mediaserverd",
+        "bluetoothd",
+    }
+)
+
+_GPU_SLOT_EXHAUST_TOKENS: tuple[str, ...] = (
+    "kIOReturnNoSpace",
+    "0xe00002d5",
+    "no free slot",
+    "no free gpu slot",
+    "GPU connection refused",
+    "MTLCreateSystemDefaultDevice",
+    "No Metal device",
+    "Metal device is nil",
+)
+
+_GPU_PEAK_WINDOW_RE = re.compile(r"\bpeak\s+(\d+)\s+of\s+(\d+)\s+MiB\b")
+
+
 def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) -> tuple[str, str, str]:
     """Return `(category, summary_detail, remediation_hint)` across the 7 canonical categories."""
     ns = int(rec.get("abort_ns") or 0)
@@ -1608,34 +1753,48 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
         f"{fr.get('image', '')} {fr.get('symbol', '')}" for fr in sym_frames[:6]
     )
 
-    # 4. METAL_GPU (stack symbols or explicit Metal OOM / VectorKit / pipeline error messages)
-    if any(
-        tok in top_syms
-        for tok in (
-            "PongMetal",
-            "metal2vulkan",
-            "vulkan_freedreno",
-            "AGXMetal",
-            "CAMetalLayer",
-            "MTLRender",
-            "tu_device",
+    # 4. METAL_GPU (stack symbols or explicit Metal OOM / VectorKit / GPU slot exhaustion / pipeline errors)
+    has_vectorkit_metal = "VectorKit" in blob and any(
+        tok in blob for tok in ("Metal", "OutOfMemory", "null buffer", "MTL", "SIGABRT", "256 MiB", "384 MiB")
+    )
+    has_gpu_slot_exhaust = any(tok in blob for tok in _GPU_SLOT_EXHAUST_TOKENS)
+    has_gpu_window_peak = bool(_GPU_PEAK_WINDOW_RE.search(blob))
+    if (
+        any(
+            tok in top_syms
+            for tok in (
+                "PongMetal",
+                "metal2vulkan",
+                "vulkan_freedreno",
+                "AGXMetal",
+                "CAMetalLayer",
+                "MTLRender",
+                "tu_device",
+                "VectorKit",
+                "NativeBridgeMetal",
+                "MTLCreateSystemDefaultDevice",
+            )
         )
-    ) or any(
-        tok in blob
-        for tok in (
-            "OutOfMemory(Device)",
-            "VectorKit received null buffer from Metal",
-            "null buffer from Metal",
-            "Metal failed to build render pipeline",
-            "surface import refused",
-            "native-metal:",
+        or any(
+            tok in blob
+            for tok in (
+                "OutOfMemory(Device)",
+                "VectorKit received null buffer from Metal",
+                "null buffer from Metal",
+                "Metal failed to build render pipeline",
+                "surface import refused",
+                "native-metal:",
+            )
         )
+        or has_vectorkit_metal
+        or has_gpu_slot_exhaust
+        or has_gpu_window_peak
     ):
         top0 = sym_frames[0]["symbol"] if sym_frames else (reason[:120] or "Metal stack")
         return (
             "METAL_GPU",
             f"Metal/Turnip 图形栈崩溃：`{top0}`",
-            "排查 `ZizhanGpuWindows.h` `v61` 双 `256 MiB` 窗口分配（`slots 3-4`）、`metal2vulkan` 格式映射、描述符集上限或 `PongAdreno` BO/fence 状态。",
+            "排查 `ZizhanGpuWindows.h` `v63` 36 槽位布局（`KindHeavy` 双 `256 MiB` `slots 3-4`、`WidgetRenderer-Default` `128 MiB` `slots 5-7`、`KindDaemon` `32 MiB` `slots 22-35`）与 `v64` `DU-176` `Maps 384 MiB`（`slot 3`）、`metal2vulkan` 格式映射或 `PongAdreno` BO/fence 状态。",
         )
 
     # 5. VIDEOTOOLBOX_MEDIA
@@ -1668,18 +1827,10 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
             "检查 `jetsamproperties` 内存/CPU 配额或高频定时器唤醒源（如 `ZizhanSleep` / 传感器采样率），避免后台进程触发资源保护。",
         )
 
-    # 5c. DU-265 / Phase 84: Non-interactive Apple background telemetry daemon crash (aligned with klog-doctor telemetry_bg_hits)
+    # 5c. DU-265 / Phase 84: Non-interactive Apple background telemetry daemon crash (aligned with klog-doctor telemetry_bg_hits).
+    # Core audio/UI daemons (audiomxd, mediaplaybackd, MediaRemoteUI, WidgetRenderer-Default, SpringBoard, backboardd) MUST stay blocking.
     proc_lower = str(rec.get("process") or "").lower()
-    if exc != "KERNEL_PANIC" and proc_lower in (
-        "analyticsd",
-        "audioanalyticsd",
-        "awdd",
-        "osanalyticshelper",
-        "symptomsd",
-        "diagnosticd",
-        "reportcrash",
-        "powerloghelperd",
-    ):
+    if exc != "KERNEL_PANIC" and proc_lower in TELEMETRY_BG_PROCS:
         return (
             "TELEMETRY_BG_CRASH",
             f"Apple 后台遥测守护进程 `{rec.get('process')}` 非交互崩溃（不阻断 UI 与内核主链路）",
@@ -1719,8 +1870,11 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
 
 
 def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]], category: str) -> tuple[str, str]:
-    """DU-199: Map each crash into the 6 high-frequency zizhan families (Swift/ObjC/Metal/VisionKit/EXC_GUARD/SError)
+    """DU-199: Map each crash into the canonical zizhan families (Swift/ObjC/Metal/VisionKit/EXC_GUARD/SError/AudioBT/...)
     plus an actionable zizhan-specific remediation guide."""
+    proc = str(rec.get("process") or "")
+    proc_lower = proc.lower()
+    bundle_id = str(rec.get("bundle_id") or "")
     exc = str(rec.get("exception_type") or "").upper()
     reason = str(rec.get("abort_reason") or "")
     asi_joined = " | ".join(rec.get("asi") or [])
@@ -1770,13 +1924,34 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "EXC_GUARD",
             "命中 Mach/IPC Guard 拦截：确认启用 XNU 补丁 `0055`（`zizhan_3p_ipc_policy=1`）恢复第三方容器 3P `PINNED_SOFT`，并确保启动参数含 `thid_should_crash=0`。",
         )
-    # 3. VisionKit / MPS Guard (DU-121 / DU-565 / DU-583)
-    if any(k in blob for k in ("MPSKernel.mm", "MPSCNNPoolingMax", "Failed to get MPSDevice", "VKCImageAnalyzer", "VKCRemoveBackground", "PUOneUpVisualImageAnalyzingController", "VisionKit")):
+    # 3. VisionKit / MPS Guard (DU-121 / DU-565 / DU-583 / Phase 89 MediaRemoteUI MPSImageGaussianBlur)
+    if any(
+        k in blob
+        for k in (
+            "MPSKernel.mm",
+            "MPSKernel",
+            "MPSCNNPoolingMax",
+            "MPSCNNNeuronLinear",
+            "MPSImageGaussianBlur",
+            "Failed to get MPSDevice",
+            "VKCImageAnalyzer",
+            "VKCRemoveBackground",
+            "PUOneUpVisualImageAnalyzingController",
+            "VisionKit",
+        )
+    ):
+        if proc_lower == "mediaremoteui" or "MPSImageGaussianBlur" in blob:
+            return (
+                "VisionKit",
+                "命中 `MediaRemoteUI` 锁屏封面 `MPSImageGaussianBlur` / `MPSKernel` 设备缺失中止（`SIGABRT`，区别于 GPU 槽位耗尽 `SIGTRAP`）："
+                "确认 OS 窗口包含 `userland/zizhan-photos-mtl-limits18.h` DU-565 全局 `MPSKernel` 守卫（`zizhan_mps_guard!=0`）、"
+                "`userland/zizhan-ui-proc-policy18.h`（`zizhan_ui18_is_media_analysis_process` 含 `MediaRemoteUI`）与 `PONG_UI_EXTRA_PROCESSES` 注入。",
+            )
         return (
             "VisionKit",
             "命中 Photos VisionKit/MPS 设备缺失异常（如 `MPSKernel.mm:60 Failed to get MPSDevice`）：确认 OS 窗口包含 `userland/zizhan-photos-mtl-limits18.h` 的 DU-565 全局 `MPSKernel` 守卫（`zizhan_mps_guard!=0`）及 VisionKit 能力守卫，并核查 `klog-doctor` `mps_guard_installed`。",
         )
-    # 4. Metal / Turnip / Impeller / MiniIOSurface / MTLArchitecture (DU-403 / Phase 78 v61)
+    # 4. Metal / Turnip / Impeller / MiniIOSurface / MTLArchitecture (DU-403 / v63 36-slot / v64 Maps 384 MiB)
     if any(k in blob for k in ("Target device architecture is nil", "sliceIDForDevice:")):
         return (
             "Metal",
@@ -1787,18 +1962,40 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "Metal",
             "命中 MiniIOSurface 创建失败（如 Spotlight `21504x1 L008` `0xe00002c2`）：核查是否已包含 XNU `0057-zizhan-minisurf-1d-width.patch` 放宽 1D 线性缓冲宽度上限。",
         )
-    if any(
-        k in blob
-        for k in (
-            "OutOfMemory(Device)",
-            "VectorKit received null buffer from Metal",
-            "null buffer from Metal",
-            "surface import refused",
-        )
-    ):
+    if any(k in blob for k in _GPU_SLOT_EXHAUST_TOKENS):
         return (
             "Metal",
-            "命中 Metal/Adreno GPU 窗口显存耗尽（`OutOfMemory(Device)` / `VectorKit`）：核查 `ZizhanGpuWindows.h` `v61` `KindHeavy` 双 `256 MiB` 槽位（`Photos`/`MobileSlideShow`/`Maps` 优先分配 `slots 3-4`）及轻量系统 App `KindLight`（`64 MiB slots 8-25`）是否生效。",
+            "命中 Adreno GPU 客户端槽位耗尽或设备句柄创建失败（`kIOReturnNoSpace` / `0xe00002d5` / `SIGTRAP`）："
+            "确认已运行 `v63` 36 槽位 `ZizhanGpuWindows.h`（`kSlots=36`，`KindDaemon` `32 MiB slots 22-35` 覆盖 `MediaRemoteUI`/`mediaplaybackd`/后台小组件）并排查高并发客户端残留连接。",
+        )
+    if (
+        any(
+            k in blob
+            for k in (
+                "OutOfMemory(Device)",
+                "VectorKit received null buffer from Metal",
+                "null buffer from Metal",
+                "surface import refused",
+            )
+        )
+        or bool(_GPU_PEAK_WINDOW_RE.search(blob))
+        or ("VectorKit" in blob and any(k in blob for k in ("Metal", "OutOfMemory", "MTL", "SIGABRT", "256 MiB", "384 MiB")))
+    ):
+        if proc_lower in ("widgetrenderer-default", "widgetrenderer_default") or "WidgetRenderer" in blob:
+            return (
+                "Metal",
+                "命中 `WidgetRenderer-Default` GPU IOVA 窗口耗尽（历史 `64 MiB` 触顶 `SIGSEGV`）："
+                "核查 `ZizhanGpuWindows.h` `v63` 36 槽位是否将 `WidgetRenderer-Default` 保持在 `KindOther` `128 MiB`（`slots 5-7`）且未被后台进程抢占。",
+            )
+        if proc_lower == "maps" or "VectorKit" in blob:
+            return (
+                "Metal",
+                "命中 `Maps` `VectorKit` Metal/Adreno GPU 窗口显存耗尽（`OutOfMemory(Device)` / `VectorKit`）："
+                "核查 `ZizhanGpuWindows.h` `v63` 36 槽位 `KindHeavy` 双 `256 MiB` 槽位（`slots 3-4`）以及后续 `v64` `DU-176` 方案 A（`KindMaps` 独占 `slot 3` `384 MiB`、`Photos` 保留 `slot 4` `256 MiB`）是否生效。",
+            )
+        return (
+            "Metal",
+            "命中 Metal/Adreno GPU 窗口显存耗尽（`OutOfMemory(Device)` / `VectorKit`）：核查 `ZizhanGpuWindows.h` `v63` 36 槽位 `KindHeavy` 双 `256 MiB` 槽位（`Photos`/`MobileSlideShow`/`Maps` 优先分配 `slots 3-4`）、`KindOther` `128 MiB`（`slots 5-7`）、`KindLight` `48 MiB`（`slots 14-21`）及 `KindDaemon` `32 MiB`（`slots 22-35`），重型地图可核验 `v64` `Maps 384 MiB`。",
         )
     if category == "METAL_GPU" or any(k in blob for k in ("MTLDevice", "supportsFamily:", "Impeller", "PXGMetalTextureConverter", "0.000x0.000", "Turnip", "PongMetal", "vulkan_freedreno", "Metal failed to build render pipeline", "native-metal:")):
         return (
@@ -1830,10 +2027,34 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "AudioDaemonSilent",
             "命中静音安全红线告警（检测到 `audio_output=1`）：核查是否误传 `zizhan_audio_attended=1` 或引导了 `*-attended` 镜像，确认无人值守严格保持 `zizhan_pulse_dry=1 zizhan_haptics_dry=1`。",
         )
-    if any(k in blob for k in ("ZizhanAudioPlugIn", "PongAudioPlugIn", "audiomxd", "bluetoothd", "bt_compat18", "CS35L41", "QCA6490")):
+    if (
+        proc_lower in AUDIO_CORE_PROCS
+        or any(tok in bundle_id.lower() for tok in ("audiomxd", "mediaplaybackd"))
+        or any(
+            k in blob
+            for k in (
+                "ZizhanAudioPlugIn",
+                "PongAudioPlugIn",
+                "ZizhanAudio HAL",
+                "AudioServerPlugIn",
+                "ZIZHAN_AUDIO_START_PROBE",
+                "-66681",
+                "kAudioQueueErr_CannotStart",
+                "Darwin24 board HAL view",
+                "audiomxd",
+                "mediaplaybackd",
+                "bluetoothd",
+                "bt_compat18",
+                "CS35L41",
+                "QCA6490",
+            )
+        )
+    ):
         return (
             "AudioBT",
-            "命中音频/蓝牙守护进程异常：核查无人值守静音保护（`zizhan_pulse_dry=1`）、`ZizhanAudioWakeSync.h` 唤醒同步及 `bt.dylib` IBS 3 Mbps 退避状态。",
+            "命中核心音频/蓝牙守护进程异常（`audiomxd` / `mediaplaybackd` / `bluetoothd`，属阻断级故障）："
+            "核查 `Darwin24 board HAL view`（`bindfs` 权限）、`ZizhanAudio HAL` `routing mode=builtin-codec`、"
+            "`ZIZHAN_AUDIO_START_PROBE`（`rc=-66681`）、无人值守静音保护（`zizhan_pulse_dry=1`）、`ZizhanAudioWakeSync.h` 唤醒同步及 `bt.dylib` IBS 3 Mbps 退避状态。",
         )
     if any(k in blob for k in ("ZIZHAN_DAILY: profile=0", "IMX766 C-PHY LOCKED ife0=1", "ZIZHAN_GNSS: RUNNING", "ZIZHAN_MPSS: RUNNING")):
         return (
@@ -1948,19 +2169,22 @@ def triage_records(
         "symbolication_tier": overall_tier,
         "dsc_configured": bool(symbolizer.dsc_dir or symbolizer.dsc_file),
         "warnings": [scrub_text(w) for w in symbolizer.warnings],
-        "categories_summary": by_category,
-        "families_summary": by_family,
+        "categories_summary": {k: by_category[k] for k in sorted(by_category)},
+        "families_summary": {k: by_family[k] for k in sorted(by_family)},
         "crashes": cards,
     }
 
 
-def collect_inputs(paths: Sequence[Path]) -> list[dict[str, Any]]:
+def collect_inputs(
+    paths: Sequence[Path],
+    malformed_warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Harvest crash records from `.ips` files, `.crash` files, `klog` files, or directories."""
-    def _safe_mtime(p: Path) -> float:
+    def _safe_mtime_ns(p: Path) -> int:
         try:
-            return p.stat().st_mtime
+            return p.stat().st_mtime_ns
         except OSError:
-            return 0.0
+            return 0
 
     files: list[Path] = []
     for p in paths:
@@ -1975,7 +2199,7 @@ def collect_inputs(paths: Sequence[Path]) -> list[dict[str, Any]]:
                     fp.name.endswith((".ips", ".ips.ca.synced", ".crash", ".txt", ".log", ".klog"))
                 )
             ]
-            cands.sort(key=_safe_mtime, reverse=True)
+            cands.sort(key=lambda fp: (-_safe_mtime_ns(fp), fp.relative_to(p).as_posix()))
             files.extend(cands)
 
     all_raw: list[dict[str, Any]] = []
@@ -1984,13 +2208,20 @@ def collect_inputs(paths: Sequence[Path]) -> list[dict[str, Any]]:
             text = fp.read_bytes().decode("utf-8", errors="replace")
         except OSError:
             continue
-        lead = text.lstrip("\ufeff").lstrip()
-        if fp.name.endswith((".ips", ".ips.ca.synced")) or lead.startswith("{"):
+        is_ips_name = fp.name.endswith((".ips", ".ips.ca.synced"))
+        lead = text.replace("\x00", "").lstrip("\ufeff").lstrip()
+        if is_ips_name or lead.startswith("{"):
             ips_recs = parse_ips_file(text, source_name=fp.name)
             if ips_recs:
                 all_raw.extend(ips_recs)
                 continue
-        all_raw.extend(parse_log_crashes(text, source_name=fp.name))
+        log_recs = parse_log_crashes(text, source_name=fp.name)
+        if log_recs:
+            all_raw.extend(log_recs)
+        elif is_ips_name and malformed_warnings is not None:
+            warn = f"MALFORMED_IPS_WARNING: {fp.name} could not be parsed as valid .ips payload"
+            if warn not in malformed_warnings:
+                malformed_warnings.append(warn)
     return all_raw
 
 
@@ -2100,7 +2331,7 @@ def main(argv: list[str] | None = None) -> int:
         binaries=[Path(x) for x in args.binary if x],
         kernel_path=Path(args.kernel) if args.kernel else None,
     )
-    raw_recs = collect_inputs(raw_paths)
+    raw_recs = collect_inputs(raw_paths, malformed_warnings=sym.warnings)
     doc = triage_records(raw_recs, sym, proc_filter=args.proc)
     md_text = render_triage_markdown(doc)
 

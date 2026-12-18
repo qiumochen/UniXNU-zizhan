@@ -26,8 +26,10 @@ import json
 import math
 import re
 import statistics
+import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +70,7 @@ MAX_SHOT_GREEN_OVER_B = 1.45
 MAX_SHOT_CLIPPED_WHITE = 0.35
 
 RE_IMX766_LOCK = re.compile(
-    r"IMX766 C-PHY LOCKED\s+ife0=(\d+)\s+ci=(\d+)\s+res=(\d+)x(\d+).*?bd=(0x[0-9a-fA-F]+)\s+bus0=(0x[0-9a-fA-F]+)"
+    r"IMX766 C-PHY LOCKED\s+ife0=(\d+)\s+ci=(\d+)\s+res=(\d+)x(\d+).*?bd=(0x[0-9a-fA-F]+)\s+bus0=(0x[0-9a-fA-F]+)(?:\s+wm24=(0x[0-9a-fA-F]+))?"
 )
 RE_OPEN_PASS = re.compile(
     r"ZIZHAN_CAM_STREAM:\s+OPEN PASS\s+req_pos=(\d+)\s+hw_pos=(\d+)\s+res=(\d+)x(\d+)->(\d+)x(\d+)"
@@ -85,14 +87,13 @@ RE_CAM_ISP = re.compile(
     r"raw_rgb=(\d+)/(\d+)/(\d+)\s+mean10=(\d+)\s+luma8=(\d+)\s+"
     r"exp=(\d+)\s+gain_q8=(\d+)\s+awb=(\d+)/(\d+)\s+dgain_q8=(\d+)"
 )
-RE_METAL_ISP_READY = re.compile(
-    r"METAL_ISP\s+READY\s+dev=([^\r\n]+?)\s+out=(\d+)x(\d+)\s+post=(\d+)(?:\s+mode=([a-z0-9_]+))?(?:\s+warmup_us=(\d+))?"
-)
+RE_METAL_ISP_READY_LINE = re.compile(r"METAL_ISP\s+READY\s+([^\r\n]+)")
 RE_METAL_ISP = re.compile(
     r"METAL_ISP\s+frame#(\d+)\s+metal_us=(\d+)\s+post=(\d+).*?awb=(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)"
 )
+RE_METAL_CPU_FALLBACK = re.compile(r"METAL_ISP[^\r\n]*CPU fallback")
 RE_PHOTO_EXIF = re.compile(
-    r"PHOTO_EXIF\s+ori=(\d+)\s+pos=(\d+)\s+lid=(\d+)\s+win_ori=(\d+)(?:\s+bytes=(\d+))?"
+    r"PHOTO_EXIF\s+ori=(\d+)(?:\s+pos=(\d+))?\s+lid=(\d+)\s+win_ori=(-?\d+)(?:\s+bytes=(\d+))?"
 )
 RE_AUDIO_RETRY = re.compile(
     r"ZIZHAN_AUDIO_SESSION:\s+(\S+)\s+retry_activate2?\b[^\r\n]*->\s*ok=(\d+)"
@@ -102,6 +103,9 @@ RE_CRASH_COUNT = re.compile(r"\b(?:Crashes|crashes)\s*[:=]\s*(\d+)")
 RE_IMX766_FALLBACK = re.compile(r"IMX766 CSIPHY0[^\r\n]*fallback to OV13B10")
 RE_HEALTH_PASS = re.compile(r"(?:^|[\s(])(?:verdict\s*=\s*PASS|Verdict:\s*PASS)(?=$|[\s),;])")
 RE_HEALTH_FAIL = re.compile(r"(?:^|[\s(])(?:verdict\s*=\s*FAIL|Verdict:\s*FAIL)(?=$|[\s),;])")
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MIN_IMAGE_DIM = 16
 
 
 def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str = "") -> dict[str, Any]:
@@ -115,6 +119,7 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
             "h": int(m.group(4)),
             "bd": int(m.group(5), 16),
             "bus0": int(m.group(6), 16),
+            "wm24": int(m.group(7), 16) if m.group(7) else None,
         })
 
     opens = []
@@ -170,14 +175,22 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
 
     combined_ul = userland_log + "\n" + klog_text
     metal_ready = []
-    for m in RE_METAL_ISP_READY.finditer(combined_ul):
+    for m in RE_METAL_ISP_READY_LINE.finditer(combined_ul):
+        rest = m.group(1)
+        m_out = re.search(r"\bout=(\d+)x(\d+)\b", rest)
+        m_post = re.search(r"\bpost=(\d+)\b", rest)
+        if not (m_out and m_post):
+            continue
+        m_dev = re.search(r"\bdev=(.+?)(?=\s+(?:out|post|mode|warmup_us)=|$)", rest)
+        m_mode = re.search(r"\bmode=([a-z0-9_]+)\b", rest)
+        m_warm = re.search(r"\bwarmup_us=(\d+)\b", rest)
         metal_ready.append({
-            "dev": m.group(1).strip(),
-            "out_w": int(m.group(2)),
-            "out_h": int(m.group(3)),
-            "post": int(m.group(4)),
-            "mode": m.group(5) or "legacy",
-            "warmup_us": int(m.group(6)) if m.group(6) else None,
+            "dev": m_dev.group(1).strip() if m_dev else "?",
+            "out_w": int(m_out.group(1)),
+            "out_h": int(m_out.group(2)),
+            "post": int(m_post.group(1)),
+            "mode": m_mode.group(1) if m_mode else "legacy",
+            "warmup_us": int(m_warm.group(1)) if m_warm else None,
         })
 
     metal_samples = []
@@ -189,15 +202,16 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
             "awb_r": float(m.group(4)),
             "awb_b": float(m.group(5)),
         })
+    metal_cpu_fallback_hits = len(RE_METAL_CPU_FALLBACK.findall(combined_ul))
 
     photo_exif_events = []
     for m in RE_PHOTO_EXIF.finditer(combined_ul):
         photo_exif_events.append({
             "ori": int(m.group(1)),
-            "pos": int(m.group(2)),
+            "pos": int(m.group(2)) if m.group(2) is not None else None,
             "lid": int(m.group(3)),
             "win_ori": int(m.group(4)),
-            "bytes": int(m.group(5)) if m.group(5) else None,
+            "bytes": int(m.group(5)) if m.group(5) is not None else None,
         })
 
     audio_retry_events = []
@@ -208,7 +222,8 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
         })
 
     smmu_teardowns = [int(m.group(1)) for m in RE_SMMU_TEARDOWN.finditer(klog_text)]
-    imx766_fallback = bool(RE_IMX766_FALLBACK.search(klog_text))
+    imx766_fallback_hits = RE_IMX766_FALLBACK.findall(klog_text)
+    imx766_fallback = bool(imx766_fallback_hits)
 
     crashes = None
     if health_text:
@@ -223,6 +238,7 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
     return {
         "imx766_locks": locks,
         "imx766_fallback_to_ov13b10": imx766_fallback,
+        "imx766_fallback_count": len(imx766_fallback_hits),
         "opens": opens,
         "closes": closes,
         "af_locks": af_locks,
@@ -230,6 +246,7 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
         "isp_samples": isp_samples,
         "metal_ready": metal_ready,
         "metal_samples": metal_samples,
+        "metal_cpu_fallback_hits": metal_cpu_fallback_hits,
         "photo_exif_events": photo_exif_events,
         "audio_retry_events": audio_retry_events,
         "smmu_teardown_disabled": smmu_teardowns,
@@ -238,7 +255,7 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
     }
 
 
-def _find_media_tool(name: str) -> str:
+def _find_media_tool(name: str) -> str | None:
     import shutil
     found = shutil.which(name)
     if found:
@@ -247,33 +264,222 @@ def _find_media_tool(name: str) -> str:
         cand = Path(prefix) / name
         if cand.is_file():
             return str(cand)
-    return name
+    return None
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_crop_rgb24_stdlib(raw: bytes) -> tuple[int, int, int, int, bytes]:
+    """Pure-stdlib 8-bit non-interlaced PNG decoder returning (w, h, cw, ch, crop_rgb24)."""
+    if not raw.startswith(PNG_MAGIC):
+        raise ValueError("not a PNG")
+    pos = 8
+    size = len(raw)
+    w = h = bit_depth = color_type = interlace = -1
+    idat_parts: list[bytes] = []
+    while pos + 12 <= size:
+        clen, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+        cdata_start = pos + 8
+        cdata_end = cdata_start + clen
+        pos = cdata_end + 4
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(
+                ">IIBBBBB", raw[cdata_start:cdata_end]
+            )
+        elif ctype == b"IDAT":
+            idat_parts.append(raw[cdata_start:cdata_end])
+        elif ctype == b"IEND":
+            break
+    if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
+        raise ValueError(f"image_too_small:{w}x{h}")
+    if bit_depth != 8 or interlace != 0:
+        raise ValueError(f"unsupported_png_format:bit_depth={bit_depth},interlace={interlace}")
+    bpp_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    if color_type not in bpp_map:
+        raise ValueError(f"unsupported_png_color_type:{color_type}")
+    bpp = bpp_map[color_type]
+    stride = w * bpp
+    inflated = zlib.decompress(b"".join(idat_parts))
+    expected_len = (1 + stride) * h
+    if len(inflated) != expected_len:
+        raise ValueError(f"short_png_idat:{len(inflated)}!={expected_len}")
+
+    cw, ch, cx, cy = int(w * 0.6), int(h * 0.6), int(w * 0.2), int(h * 0.18)
+    if cw < 4 or ch < 4:
+        raise ValueError(f"image_crop_too_small:{cw}x{ch}")
+
+    out = bytearray(cw * ch * 3)
+    prev = bytearray(stride)
+    out_idx = 0
+    for y in range(h):
+        row_off = y * (1 + stride)
+        ftype = inflated[row_off]
+        src = inflated[row_off + 1 : row_off + 1 + stride]
+        cur = bytearray(stride)
+        if ftype == 0:
+            cur[:] = src
+        elif ftype == 1:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + a) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (src[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + _paeth_predictor(a, b, c)) & 0xFF
+        else:
+            raise ValueError(f"invalid_png_filter:{ftype}")
+        if cy <= y < cy + ch:
+            if color_type == 2:
+                s0 = cx * 3
+                s1 = (cx + cw) * 3
+                out[out_idx : out_idx + cw * 3] = cur[s0:s1]
+                out_idx += cw * 3
+            elif color_type == 6:
+                for x in range(cx, cx + cw):
+                    p = x * 4
+                    out[out_idx] = cur[p]
+                    out[out_idx + 1] = cur[p + 1]
+                    out[out_idx + 2] = cur[p + 2]
+                    out_idx += 3
+            elif color_type == 0:
+                for x in range(cx, cx + cw):
+                    v = cur[x]
+                    out[out_idx] = v
+                    out[out_idx + 1] = v
+                    out[out_idx + 2] = v
+                    out_idx += 3
+            else:  # color_type == 4
+                for x in range(cx, cx + cw):
+                    v = cur[x * 2]
+                    out[out_idx] = v
+                    out[out_idx + 1] = v
+                    out[out_idx + 2] = v
+                    out_idx += 3
+        prev = cur
+    return w, h, cw, ch, bytes(out)
+
+
+def _validate_image_integrity(image_path: Path) -> str | None:
+    """Fast pure-stdlib structural check rejecting empty, truncated, CRC-corrupt, or non-image files."""
+    if not image_path.is_file():
+        return f"missing image: {image_path}"
+    try:
+        raw = image_path.read_bytes()
+    except OSError as exc:
+        return f"unreadable image: {exc}"
+    if not raw:
+        return f"empty image: {image_path.name}"
+
+    if raw.startswith(PNG_MAGIC):
+        size = len(raw)
+        if size < 33:
+            return f"truncated_png:size={size}"
+        pos = 8
+        saw_ihdr = False
+        saw_idat = False
+        saw_iend = False
+        while pos < size:
+            if pos + 12 > size:
+                return f"truncated_png_chunk_header:offset={pos}"
+            clen, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+            cdata_start = pos + 8
+            cdata_end = cdata_start + clen
+            crc_end = cdata_end + 4
+            if crc_end > size:
+                return f"truncated_png_chunk_body:{ctype.decode('latin-1', 'replace')}"
+            expected_crc = struct.unpack(">I", raw[cdata_end:crc_end])[0]
+            actual_crc = zlib.crc32(raw[pos + 4 : cdata_end]) & 0xFFFFFFFF
+            if actual_crc != expected_crc:
+                return f"corrupt_png_crc:{ctype.decode('latin-1', 'replace')}"
+            if ctype == b"IHDR":
+                if clen != 13:
+                    return f"invalid_png_ihdr_len:{clen}"
+                iw, ih = struct.unpack(">II", raw[cdata_start : cdata_start + 8])
+                if iw < MIN_IMAGE_DIM or ih < MIN_IMAGE_DIM:
+                    return f"image_too_small:{iw}x{ih}"
+                saw_ihdr = True
+            elif ctype == b"IDAT":
+                saw_idat = True
+            elif ctype == b"IEND":
+                saw_iend = True
+                break
+            pos = crc_end
+        if not saw_ihdr:
+            return "corrupt_png_missing_ihdr"
+        if not saw_idat:
+            return "corrupt_png_missing_idat"
+        if not saw_iend:
+            return "truncated_png_missing_iend"
+        return None
+
+    if raw.startswith(b"\xff\xd8"):
+        if len(raw) < 64:
+            return f"truncated_jpeg:size={len(raw)}"
+        if not raw.rstrip(b"\x00\r\n ").endswith(b"\xff\xd9"):
+            return "truncated_jpeg_missing_eoi"
+        return None
+
+    return f"unsupported_or_corrupt_image_header:{image_path.name}"
 
 
 def analyze_png_metrics(image_path: Path) -> dict[str, Any]:
-    """Compute central-crop luminance, Laplacian variance, gradient, RGB cast, and clipped-white fraction via ffmpeg."""
-    if not image_path.is_file():
-        return {"error": f"missing image: {image_path}"}
+    """Compute central-crop luminance, Laplacian variance, gradient, RGB cast, and clipped-white fraction."""
+    integrity_err = _validate_image_integrity(image_path)
+    if integrity_err is not None:
+        return {"error": integrity_err}
     try:
         ffprobe_bin = _find_media_tool("ffprobe")
         ffmpeg_bin = _find_media_tool("ffmpeg")
-        pr = subprocess.run(
-            [
-                ffprobe_bin, "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height", "-of", "csv=p=0", str(image_path),
-            ],
-            capture_output=True, text=True, check=True, timeout=15,
-        )
-        w, h = map(int, pr.stdout.strip().split(","))
-        cw, ch, cx, cy = int(w * 0.6), int(h * 0.6), int(w * 0.2), int(h * 0.18)
-        raw_rgb = subprocess.run(
-            [
-                ffmpeg_bin, "-v", "error", "-i", str(image_path),
-                "-vf", f"crop={cw}:{ch}:{cx}:{cy},format=rgb24",
-                "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-            ],
-            capture_output=True, check=True, timeout=20,
-        ).stdout
+        if ffprobe_bin and ffmpeg_bin:
+            pr = subprocess.run(
+                [
+                    ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height", "-of", "csv=p=0", str(image_path),
+                ],
+                capture_output=True, text=True, check=True, timeout=15,
+            )
+            first_line = next((ln.strip() for ln in pr.stdout.splitlines() if ln.strip()), "")
+            parts = [p for p in first_line.rstrip(",").split(",") if p]
+            if len(parts) != 2:
+                return {"error": f"invalid ffprobe dimensions: {first_line!r}"}
+            w, h = int(parts[0]), int(parts[1])
+            if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
+                return {"error": f"image_too_small:{w}x{h}"}
+            cw, ch, cx, cy = int(w * 0.6), int(h * 0.6), int(w * 0.2), int(h * 0.18)
+            if cw < 4 or ch < 4:
+                return {"error": f"image_crop_too_small:{cw}x{ch}"}
+            raw_rgb = subprocess.run(
+                [
+                    ffmpeg_bin, "-v", "error", "-err_detect", "explode", "-i", str(image_path),
+                    "-vf", f"crop={cw}:{ch}:{cx}:{cy},format=rgb24",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                ],
+                capture_output=True, check=True, timeout=20,
+            ).stdout
+        else:
+            raw_bytes = image_path.read_bytes()
+            if not raw_bytes.startswith(PNG_MAGIC):
+                return {"error": "missing ffprobe/ffmpeg for non-PNG image"}
+            w, h, cw, ch, raw_rgb = _decode_png_crop_rgb24_stdlib(raw_bytes)
         if len(raw_rgb) < cw * ch * 3:
             return {"error": f"short rgb buffer ({len(raw_rgb)} < {cw * ch * 3})"}
 
@@ -336,11 +542,16 @@ def grade_obs11(
     crashes_override: int | None = None,
     require_imx766: bool = True,
     require_shot: bool = False,
+    require_v63_cam: bool = False,
 ) -> dict[str, Any]:
     """Produce structured OBS-11 verdict distinguishing dark hardware pass vs bright-scene pass."""
     hard_failures: list[str] = []
     bright_failures: list[str] = []
     notes: list[str] = []
+
+    if require_v63_cam:
+        require_imx766 = True
+        require_shot = True
 
     crashes = crashes_override if crashes_override is not None else parsed.get("crashes")
     if crashes is not None and crashes > 0:
@@ -348,20 +559,41 @@ def grade_obs11(
     if parsed.get("health_pass") is False:
         hard_failures.append("health_verdict_not_pass")
 
-    # 1. Hardware lock & stream continuity
+    # 1. Hardware lock & stream continuity (IMX766 vs OV13B10 source verification)
     imx_locks = parsed.get("imx766_locks", [])
-    main_opens = [o for o in parsed.get("opens", []) if o["req_pos"] == 1 and o["hw_pos"] == 1]
+    opens = parsed.get("opens", [])
+    main_opens = [o for o in opens if o["req_pos"] == 1 and o["hw_pos"] == 1]
+    req1_other_opens = [o for o in opens if o["req_pos"] == 1 and o["hw_pos"] != 1]
     main_closes = [c for c in parsed.get("closes", []) if c["hw_pos"] == 1]
+    wm24_vals = [lk["wm24"] for lk in imx_locks if lk.get("wm24") is not None]
+    wm24_nonzero = any(
+        lk["ife0"] == 1 and lk["bd"] != 0 and lk["bus0"] == 0 and (lk.get("wm24") or 0) != 0
+        for lk in imx_locks
+    )
 
     if require_imx766:
         if parsed.get("imx766_fallback_to_ov13b10"):
             hard_failures.append("imx766_fell_back_to_ov13b10")
+        if req1_other_opens:
+            other_hw = sorted({o["hw_pos"] for o in req1_other_opens})
+            hard_failures.append(f"imx766_req1_routed_to_other_hw={other_hw}")
         if not imx_locks:
             hard_failures.append("imx766_cphy_not_locked")
         else:
-            good_lock = any(lk["ife0"] == 1 and lk["bd"] != 0 and lk["bus0"] == 0 for lk in imx_locks)
+            good_lock = any(
+                lk["ife0"] == 1
+                and lk["bd"] != 0
+                and lk["bus0"] == 0
+                and (lk.get("wm24") is None or lk["wm24"] != 0)
+                for lk in imx_locks
+            )
             if not good_lock:
-                hard_failures.append("imx766_lock_missing_clean_ife0_bd_bus0")
+                if any(lk["ife0"] == 1 and lk.get("wm24") == 0 for lk in imx_locks):
+                    hard_failures.append("imx766_ife0_wm24_zero")
+                else:
+                    hard_failures.append("imx766_lock_missing_clean_ife0_bd_bus0")
+        if require_v63_cam and not wm24_nonzero:
+            hard_failures.append("v63_cam_missing_nonzero_ife0_wm24")
         if not main_opens:
             hard_failures.append("imx766_open_pass_missing")
 
@@ -380,6 +612,11 @@ def grade_obs11(
 
     # 2. RAW10_XL & ISP latency
     isp_all = parsed.get("isp_samples", [])
+    if require_imx766:
+        req1_other_isp = [s for s in isp_all if s["req"] == 1 and s["hw"] != 1]
+        if req1_other_isp:
+            other_isp_hw = sorted({s["hw"] for s in req1_other_isp})
+            hard_failures.append(f"imx766_isp_req1_routed_to_other_hw={other_isp_hw}")
     isp_main = [s for s in isp_all if s["hw"] == 1] if require_imx766 else isp_all
     if not isp_main:
         hard_failures.append("no_isp_samples")
@@ -387,6 +624,10 @@ def grade_obs11(
     else:
         # Use latter half (or all if <= 2) as AE/AWB-settled samples
         settled = isp_main[len(isp_main) // 2 :] if len(isp_main) > 2 else isp_main
+
+    raw10_modes = parsed.get("raw10_modes", [])
+    if require_v63_cam and 2 not in raw10_modes:
+        hard_failures.append("v63_cam_missing_raw10_xl_mode2")
 
     raw10_ok = False
     isp_us_median = None
@@ -409,6 +650,9 @@ def grade_obs11(
     metal_modes = [r["mode"] for r in metal_ready]
     metal_warmup_vals = [r["warmup_us"] for r in metal_ready if r.get("warmup_us") is not None]
     metal_samples = parsed.get("metal_samples", [])
+    metal_cpu_fallback_hits = int(parsed.get("metal_cpu_fallback_hits", 0) or 0)
+    if metal_cpu_fallback_hits > 0:
+        hard_failures.append(f"metal_isp_cpu_fallback={metal_cpu_fallback_hits}")
     metal_us_median = None
     metal_us_p90 = None
     metal_frame1_us = None
@@ -424,15 +668,47 @@ def grade_obs11(
                 notes.append(f"metal_frame1_jit_stall_us={metal_frame1_us} (>=500000)")
         if metal_us_median >= MAX_METAL_US:
             hard_failures.append(f"metal_us_median={metal_us_median} >= {MAX_METAL_US}")
+        settled_metal = [s for s in metal_samples if s["frame"] > 1]
+        if len(settled_metal) >= 2:
+            smvals = sorted(s["metal_us"] for s in settled_metal)
+            smp90 = smvals[min(len(smvals) - 1, int(round(0.9 * (len(smvals) - 1))))]
+            if smp90 >= MAX_METAL_US:
+                hard_failures.append(f"metal_us_settled_p90={smp90} >= {MAX_METAL_US}")
+    if require_v63_cam and ("buf2" not in metal_modes or not metal_samples):
+        hard_failures.append("v63_cam_missing_metal_buf2_telemetry")
 
     photo_exif_events = parsed.get("photo_exif_events", [])
+    photo_exif_orientations = sorted({e["ori"] for e in photo_exif_events})
+    for ev in photo_exif_events:
+        if not (1 <= ev["ori"] <= 8):
+            hard_failures.append(f"photo_exif_invalid_ori={ev['ori']}")
+        if ev.get("bytes") is not None and ev["bytes"] <= 0:
+            hard_failures.append("photo_exif_zero_bytes")
+    if require_v63_cam and 8 not in photo_exif_orientations:
+        hard_failures.append(f"v63_cam_missing_photo_exif_ori8:seen={photo_exif_orientations}")
     audio_retry_events = parsed.get("audio_retry_events", [])
 
-    # 3. Illumination detection (dark scene vs bright scene)
+    # 3. Illumination detection (dark scene vs bright scene) & shot metric domain sanity
     max_luma8 = max((s["luma8"] for s in settled), default=0)
     max_mean10 = max((s["mean10"] for s in settled), default=0)
-    if shot_metrics and "error" in shot_metrics:
+    if shot_metrics is not None and "error" in shot_metrics:
         hard_failures.append(f"shot_analysis_error={shot_metrics['error']}")
+    elif shot_metrics is not None:
+        if "luma_mean" in shot_metrics:
+            sl_chk = _parse_finite_float(shot_metrics.get("luma_mean"))
+            if sl_chk is None or sl_chk < 0.0 or sl_chk > 255.0:
+                hard_failures.append(f"invalid_shot_metric:luma_mean={shot_metrics.get('luma_mean')}")
+        for nonneg_key in ("lap_var", "grad_l1", "green_over_r", "green_over_b"):
+            if nonneg_key in shot_metrics:
+                v_chk = _parse_finite_float(shot_metrics.get(nonneg_key))
+                if v_chk is None or v_chk < 0.0:
+                    hard_failures.append(f"invalid_shot_metric:{nonneg_key}={shot_metrics.get(nonneg_key)}")
+        if "clipped_white_ratio" in shot_metrics:
+            cwr_chk = _parse_finite_float(shot_metrics.get("clipped_white_ratio"))
+            if cwr_chk is None or cwr_chk < 0.0 or cwr_chk > 1.0:
+                hard_failures.append(
+                    f"invalid_shot_metric:clipped_white_ratio={shot_metrics.get('clipped_white_ratio')}"
+                )
     shot_luma = (
         _parse_finite_float(shot_metrics.get("luma_mean"))
         if shot_metrics and "error" not in shot_metrics else None
@@ -445,7 +721,15 @@ def grade_obs11(
         and (shot_luma is None or shot_luma < MIN_SHOT_LUMA)
     )
 
-    # 4. Bright-scene AE / saturation / AWB green-cast checks
+    # 4. Bright-scene AE / saturation / AWB green-cast & AF contrast checks
+    af_locks = parsed.get("af_locks", [])
+    af_best_sharpness = max((a["sharpness"] for a in af_locks), default=None)
+    if af_locks and not is_dark_scene:
+        if af_best_sharpness == 0:
+            bright_failures.append("af_sharpness_collapsed=0")
+        elif all(a["sharpness"] <= a["min_sharpness"] for a in af_locks):
+            notes.append("af_flat_contrast_curve")
+
     if settled and not is_dark_scene:
         med_luma8 = statistics.median(s["luma8"] for s in settled)
         med_mean10 = statistics.median(s["mean10"] for s in settled)
@@ -534,19 +818,25 @@ def grade_obs11(
         "obs11_ready": obs11_ready,
         "scene_class": "dark" if is_dark_scene else "bright",
         "metrics": {
-            "raw10_modes": parsed.get("raw10_modes", []),
+            "imx766_wm24_values": [hex(v) for v in wm24_vals],
+            "imx766_wm24_nonzero": wm24_nonzero,
+            "ov13b10_fallback_count": int(parsed.get("imx766_fallback_count", 0) or 0),
+            "req1_non_imx766_opens": len(req1_other_opens),
+            "raw10_modes": raw10_modes,
             "raw10_all_on": raw10_ok,
             "isp_samples_count": len(isp_main),
             "isp_us_median": isp_us_median,
             "isp_us_p90": isp_us_p90,
             "metal_modes": metal_modes,
             "metal_buf2_seen": "buf2" in metal_modes,
+            "metal_cpu_fallback_hits": metal_cpu_fallback_hits,
             "metal_warmup_us_max": max(metal_warmup_vals) if metal_warmup_vals else None,
             "metal_us_median": metal_us_median,
             "metal_us_p90": metal_us_p90,
             "metal_frame1_us": metal_frame1_us,
             "photo_exif_hits": len(photo_exif_events),
-            "photo_exif_orientations": sorted({e["ori"] for e in photo_exif_events}),
+            "photo_exif_orientations": photo_exif_orientations,
+            "photo_exif_ori8_seen": 8 in photo_exif_orientations,
             "audio_retry_hits": len(audio_retry_events),
             "audio_retry_ok": sum(1 for e in audio_retry_events if e["ok"] == 1),
             "max_luma8": max_luma8,
@@ -554,7 +844,8 @@ def grade_obs11(
             "last_awb_q8": (
                 [settled[-1]["awb_r_q8"], settled[-1]["awb_b_q8"]] if settled else None
             ),
-            "af_locks_count": len(parsed.get("af_locks", [])),
+            "af_locks_count": len(af_locks),
+            "af_best_sharpness": af_best_sharpness,
             "crashes": crashes,
             "shot_metrics": shot_metrics,
         },
@@ -572,6 +863,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--summary", type=Path, default=None, help="Optional wave summary.json (extracts health/sharpness)")
     ap.add_argument("--shot", type=Path, default=None, help="Optional bright-scene Camera.app PNG screenshot")
     ap.add_argument("--require-bright", action="store_true", help="Exit non-zero unless verdict == BRIGHT_PASS")
+    ap.add_argument("--require-shot", action="store_true", help="Require rendered screenshot metrics on bright scenes")
+    ap.add_argument(
+        "--require-v63-cam",
+        action="store_true",
+        help="Strict v63-cam daytime signoff (IMX766 IFE_0 WM24 != 0 + RAW10_XL mode=2 + Metal buf2 <20ms + ov13b10_fallback=0 + PHOTO_EXIF ori=8 + shot)",
+    )
     ap.add_argument("--json-out", type=Path, default=None, help="Write JSON verdict to this path")
     args = ap.parse_args(argv)
 
@@ -616,7 +913,12 @@ def main(argv: list[str] | None = None) -> int:
         shot_metrics = analyze_png_metrics(args.shot)
 
     parsed = parse_camera_klog(klog_text, userland_text, health_text)
-    result = grade_obs11(parsed, shot_metrics=shot_metrics)
+    result = grade_obs11(
+        parsed,
+        shot_metrics=shot_metrics,
+        require_shot=args.require_shot,
+        require_v63_cam=args.require_v63_cam,
+    )
 
     out_text = json.dumps(result, indent=2, ensure_ascii=False)
     print(out_text)

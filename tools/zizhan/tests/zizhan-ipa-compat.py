@@ -965,6 +965,251 @@ class IpaCompatHostTests(unittest.TestCase):
             self.assertTrue(any(x["code"] == "WARN_MISSING_BUNDLE_VERSION" and x["count"] == 1 for x in doc_du562["top_warnings"]))
             self.assertTrue(any(x["code"] == "NON_IOS_PLATFORM" and x["count"] == 1 for x in doc_du562["top_reject_reasons"]))
 
+    def _load_compat_mod(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("zizhan_ipa_compat_rq7", COMPAT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _build_fat_macho(slices: list[tuple[int, int, bytes]], *, fat64: bool = False) -> bytes:
+        """Build a valid Fat Mach-O from [(cputype, cpusubtype, slice_bytes), ...]."""
+        nfat = len(slices)
+        entry_sz = 32 if fat64 else 20
+        hdr_end = 8 + nfat * entry_sz
+        cur_off = (hdr_end + 0xFFF) & ~0xFFF
+        header = bytearray(struct.pack(">II", 0xCAFEBABF if fat64 else 0xCAFEBABE, nfat))
+        body = bytearray(cur_off - hdr_end)
+        for cputype, cpusubtype, sl in slices:
+            if fat64:
+                header.extend(struct.pack(">IIQQII", cputype, cpusubtype, cur_off, len(sl), 12, 0))
+            else:
+                header.extend(struct.pack(">IIIII", cputype, cpusubtype, cur_off, len(sl), 12))
+            body.extend(sl)
+            cur_off += len(sl)
+            pad = (-cur_off) & 0xFFF
+            if pad:
+                body.extend(b"\x00" * pad)
+                cur_off += pad
+        return bytes(header) + bytes(body)
+
+    def test_rq7_corrupt_zip_bad_plist_and_path_traversal_guards(self) -> None:
+        """RQ7: Corrupt/truncated ZIPs, missing/corrupt binary plists, and path traversal variants never crash batch preflight."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-rq7-zip-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+
+            # 1. Truncated / non-zip file
+            (ipa_dir / "01_trunc.ipa").write_bytes(b"PK\x03\x04truncated-garbage")
+
+            # 2. Valid ZIP container with corrupted deflate CRC/payload inside main binary
+            bad_crc_ipa = ipa_dir / "02_bad_crc.ipa"
+            write_synthetic_ipa(bad_crc_ipa, app_name="BadCrc", bundle_id="com.example.badcrc")
+            raw_zip = bytearray(bad_crc_ipa.read_bytes())
+            # Corrupt compressed data inside the archive (between local header and central dir)
+            idx_cd = raw_zip.find(b"PK\x01\x02")
+            self.assertGreater(idx_cd, 64)
+            for pos in range(idx_cd - 24, idx_cd - 8):
+                raw_zip[pos] ^= 0xFF
+            bad_crc_ipa.write_bytes(bytes(raw_zip))
+
+            # 3. Missing Payload/*.app/Info.plist
+            with zipfile.ZipFile(ipa_dir / "03_no_plist.ipa", "w") as zf:
+                zf.writestr("Payload/NoPlist.app/NoPlist", build_macho_arm64())
+
+            # 4. Corrupt binary plist
+            with zipfile.ZipFile(ipa_dir / "04_corrupt_bplist.ipa", "w") as zf:
+                zf.writestr("Payload/BadPl.app/Info.plist", b"bplist00\xff\xff\x00broken")
+                zf.writestr("Payload/BadPl.app/BadPl", build_macho_arm64())
+
+            # 5. Non-string CFBundleExecutable (dict) & path-traversal CFBundleExecutable
+            with zipfile.ZipFile(ipa_dir / "05_dict_exec.ipa", "w") as zf:
+                zf.writestr(
+                    "Payload/DictExec.app/Info.plist",
+                    plistlib.dumps({"CFBundleIdentifier": "com.example.de", "CFBundleExecutable": {"bad": 1}}, fmt=plistlib.FMT_BINARY),
+                )
+            with zipfile.ZipFile(ipa_dir / "06_trav_exec.ipa", "w") as zf:
+                zf.writestr(
+                    "Payload/TravExec.app/Info.plist",
+                    plistlib.dumps({"CFBundleIdentifier": "com.example.te", "CFBundleExecutable": "../../evil"}, fmt=plistlib.FMT_BINARY),
+                )
+
+            # 6. ZIP path traversal variants: backslash, drive letter, control char (DEL 0x7f)
+            write_synthetic_ipa(ipa_dir / "07_backslash.ipa", extra_entries=[("Payload\\SynthApp.app\\x", b"x", None)])
+            write_synthetic_ipa(ipa_dir / "08_drive.ipa", extra_entries=[("C:evil.txt", b"x", None)])
+            write_synthetic_ipa(ipa_dir / "09_delchar.ipa", extra_entries=[("Payload/SynthApp.app/a\x7fb", b"x", None)])
+
+            # 7. One valid IPA to ensure batch still completes cleanly alongside all broken ones
+            write_synthetic_ipa(ipa_dir / "10_good.ipa", app_name="GoodApp", bundle_id="com.example.good")
+
+            out_json = work_dir / "rq7_zip.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 1, r.stderr)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            by_name = {it["ipa_name"]: it for it in doc["items"]}
+            self.assertEqual(len(by_name), 10)
+            self.assertEqual(by_name["01_trunc.ipa"]["reject_reason"], "INVALID_ZIP_ARCHIVE")
+            self.assertEqual(by_name["02_bad_crc.ipa"]["static_status"], "REJECTED")
+            self.assertIn("CORRUPT_ZIP_MEMBER", str(by_name["02_bad_crc.ipa"]["reject_reason"]))
+            self.assertEqual(by_name["03_no_plist.ipa"]["reject_reason"], "MISSING_PAYLOAD_APP_INFO_PLIST")
+            self.assertIn("CORRUPT_INFO_PLIST", str(by_name["04_corrupt_bplist.ipa"]["reject_reason"]))
+            self.assertEqual(by_name["05_dict_exec.ipa"]["reject_reason"], "MISSING_BUNDLE_ID_OR_EXECUTABLE")
+            self.assertIn("INVALID_EXECUTABLE_NAME", str(by_name["06_trav_exec.ipa"]["reject_reason"]))
+            self.assertIn("ZIP_PATH_TRAVERSAL", str(by_name["07_backslash.ipa"]["reject_reason"]))
+            self.assertIn("ZIP_PATH_TRAVERSAL", str(by_name["08_drive.ipa"]["reject_reason"]))
+            self.assertEqual(by_name["09_delchar.ipa"]["reject_reason"], "ZIP_CONTROL_CHAR_IN_NAME")
+            self.assertEqual(by_name["10_good.ipa"]["static_status"], "READY_FOR_DEVICE")
+
+    def test_rq7_fat_macho_bounds_multiarch_arm64e_x86_64_and_dos_guards(self) -> None:
+        """RQ7: Fat Mach-O out-of-bounds slices, arm64/arm64e/x86_64 selection, dual-slice cryptid, and nsects DoS guard."""
+        mod = self._load_compat_mod()
+
+        # Synthetic Thin x86_64 Mach-O
+        x86_64_slice = bytearray(0x200)
+        struct.pack_into("<IIIIIIII", x86_64_slice, 0, 0xFEEDFACF, 0x01000007, 3, 2, 0, 0, 0, 0)
+        arm64_plain = build_macho_arm64(cd_ident="com.example.fat")
+        arm64e_plain = bytearray(build_macho_arm64(cd_ident="com.example.fat"))
+        struct.pack_into("<I", arm64e_plain, 8, 2)  # cpusubtype = arm64e
+        arm64e_enc = bytearray(build_macho_arm64(cryptid=1, cd_ident="com.example.fat"))
+        struct.pack_into("<I", arm64e_enc, 8, 2)
+
+        # 1. Fat containing only x86_64 -> NO_ARM64_SLICE:fat_missing_arm64
+        fat_x86 = self._build_fat_macho([(0x01000007, 3, bytes(x86_64_slice))])
+        r_x86 = mod.inspect_macho_bytes(fat_x86, "FatX86")
+        self.assertEqual(r_x86["error"], "NO_ARM64_SLICE:fat_missing_arm64")
+
+        # 2. Fat containing [x86_64, arm64e] only -> selects arm64e and sets is_arm64e=True
+        fat_arm64e_only = self._build_fat_macho([(0x01000007, 3, bytes(x86_64_slice)), (0x0100000C, 2, bytes(arm64e_plain))])
+        r_e = mod.inspect_macho_bytes(fat_arm64e_only, "FatArm64e")
+        self.assertIsNone(r_e["error"])
+        self.assertTrue(r_e["has_arm64"])
+        self.assertTrue(r_e["is_arm64e"])
+
+        # 3. Fat containing [x86_64, arm64e, arm64] -> prefers standard arm64 (no false WARN_ARM64E_ABI)
+        fat_univ = self._build_fat_macho([
+            (0x01000007, 3, bytes(x86_64_slice)),
+            (0x0100000C, 2, bytes(arm64e_plain)),
+            (0x0100000C, 0, arm64_plain),
+        ])
+        r_univ = mod.inspect_macho_bytes(fat_univ, "FatUniv")
+        self.assertIsNone(r_univ["error"])
+        self.assertTrue(r_univ["has_arm64"])
+        self.assertFalse(r_univ["is_arm64e"])
+        self.assertEqual(r_univ["cryptid"], 0)
+
+        # 4. Fat containing [arm64 (cryptid=0), arm64e (cryptid=1)] -> MUST detect cryptid=1!
+        fat_mixed_enc = self._build_fat_macho([
+            (0x0100000C, 0, arm64_plain),
+            (0x0100000C, 2, bytes(arm64e_enc)),
+        ])
+        r_menc = mod.inspect_macho_bytes(fat_mixed_enc, "FatMixedEnc")
+        self.assertIsNone(r_menc["error"])
+        self.assertEqual(r_menc["cryptid"], 1)
+
+        # 5. Fat with out-of-bounds arm64 slice offset -> CORRUPT_FAT_SLICE_BOUNDS (not fat_missing_arm64)
+        bad_fat = bytearray(struct.pack(">II", 0xCAFEBABE, 1))
+        bad_fat.extend(struct.pack(">IIIII", 0x0100000C, 0, 0x10000, 0x2000, 12))
+        bad_fat.extend(b"\x00" * 64)
+        r_oob = mod.inspect_macho_bytes(bytes(bad_fat), "FatOob")
+        self.assertEqual(r_oob["error"], "CORRUPT_FAT_SLICE_BOUNDS")
+
+        # 6. Truncated Fat header (nfat=4, buffer=32B) -> TRUNCATED_FAT_HEADER
+        trunc_fat = struct.pack(">II", 0xCAFEBABE, 4) + b"\x00" * 24
+        r_tf = mod.inspect_macho_bytes(trunc_fat, "FatTrunc")
+        self.assertEqual(r_tf["error"], "TRUNCATED_FAT_HEADER")
+
+        # 7. Malformed LC_SEGMENT_64 with huge nsects=0x7FFFFFFF (DoS vector) -> instant CORRUPT_LOAD_COMMAND
+        dos_bin = bytearray(0x200)
+        struct.pack_into("<IIIIIIII", dos_bin, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 72, 0, 0)
+        struct.pack_into("<II", dos_bin, 32, 0x19, 72)
+        struct.pack_into("<I", dos_bin, 32 + 64, 0x7FFFFFFF)
+        r_dos = mod.inspect_macho_bytes(bytes(dos_bin), "DosNsects")
+        self.assertEqual(r_dos["error"], "CORRUPT_LOAD_COMMAND")
+
+        # 8. Truncated ncmds (ncmds=3 but sizeofcmds=0) -> CORRUPT_LOAD_COMMAND
+        trunc_cmds = bytearray(0x80)
+        struct.pack_into("<IIIIIIII", trunc_cmds, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 3, 0, 0, 0)
+        r_tc = mod.inspect_macho_bytes(bytes(trunc_cmds), "TruncCmds")
+        self.assertEqual(r_tc["error"], "CORRUPT_LOAD_COMMAND")
+
+    def test_rq7_nested_cryptid_coverage_and_bounded_memory_guard(self) -> None:
+        """RQ7: Detect cryptid=1 in app-root dylib and non-stem/missing-plist Framework/AppExtension, plus zip-bomb memory cap."""
+        mod = self._load_compat_mod()
+        enc_bin = build_macho_arm64(cryptid=1)
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-ipa-rq7-nest-") as td:
+            td_p = Path(td)
+            work_dir = td_p / "work"
+            ipa_dir = td_p / "ipas"
+            ipa_dir.mkdir()
+
+            # 1. Encrypted dylib placed directly in app root (outside Frameworks/)
+            write_synthetic_ipa(
+                ipa_dir / "01_root_dylib_enc.ipa",
+                extra_entries=[("Payload/SynthApp.app/libsecret.dylib", enc_bin, None)],
+            )
+            # 2. Encrypted AppExtension binary with missing Info.plist & non-stem binary name
+            write_synthetic_ipa(
+                ipa_dir / "02_appex_nostem_enc.ipa",
+                extra_entries=[("Payload/SynthApp.app/PlugIns/Widget.appex/HiddenExtBin", enc_bin, None)],
+            )
+            # 3. Encrypted Framework binary with corrupt Info.plist & non-stem binary name
+            write_synthetic_ipa(
+                ipa_dir / "03_fw_corrupt_plist_enc.ipa",
+                extra_entries=[
+                    ("Payload/SynthApp.app/Frameworks/Vendor.framework/Info.plist", b"not-a-plist", None),
+                    ("Payload/SynthApp.app/Frameworks/Vendor.framework/VendorCore", enc_bin, None),
+                ],
+            )
+
+            out_json = work_dir / "nested_enc.json"
+            r = self._run_compat([
+                "preflight", "--ipa-dir", str(ipa_dir), "--work-dir", str(work_dir),
+                "--out", str(out_json), "--quiet",
+            ])
+            self.assertEqual(r.returncode, 1, r.stderr)
+            by_name = {it["ipa_name"]: it for it in json.loads(out_json.read_text(encoding="utf-8"))["items"]}
+            self.assertEqual(by_name["01_root_dylib_enc.ipa"]["verdict_code"], "FAIL_ENCRYPTED_IPA")
+            self.assertIn("libsecret.dylib", by_name["01_root_dylib_enc.ipa"]["encrypted_binaries"])
+            self.assertEqual(by_name["02_appex_nostem_enc.ipa"]["verdict_code"], "FAIL_ENCRYPTED_IPA")
+            self.assertIn("PlugIns/Widget.appex/HiddenExtBin", by_name["02_appex_nostem_enc.ipa"]["encrypted_binaries"])
+            self.assertEqual(by_name["03_fw_corrupt_plist_enc.ipa"]["verdict_code"], "FAIL_ENCRYPTED_IPA")
+            self.assertIn("Frameworks/Vendor.framework/VendorCore", by_name["03_fw_corrupt_plist_enc.ipa"]["encrypted_binaries"])
+
+            # 4. Bounded ZIP reader rejects oversized members cleanly (OOM / zip-bomb guard)
+            big_ipa = td_p / "big_member.ipa"
+            write_synthetic_ipa(big_ipa, main_bin=build_macho_arm64() + b"\x00" * 65536)
+            with zipfile.ZipFile(big_ipa, "r") as zf:
+                with self.assertRaises(mod._ZipMemberTooLargeError):
+                    mod._read_zip_member_bounded(zf, "Payload/SynthApp.app/SynthApp", 4096)
+            orig_cap = mod.MAX_MACHO_READ_BYTES
+            try:
+                mod.MAX_MACHO_READ_BYTES = 4096
+                pf = mod.preflight_ipa(big_ipa)
+                self.assertEqual(pf["static_status"], "REJECTED")
+                self.assertIn("ZIP_MEMBER_TOO_LARGE", str(pf["reject_reason"]))
+            finally:
+                mod.MAX_MACHO_READ_BYTES = orig_cap
+
+            # 5. PNG decompression bomb / huge IHDR dimensions rejected before decompress
+            def _png_chunk(ctype: bytes, payload: bytes) -> bytes:
+                crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+                return struct.pack(">I4s", len(payload), ctype) + payload + struct.pack(">I", crc)
+
+            huge_ihdr = struct.pack(">IIBBBBB", 40000, 40000, 8, 6, 0, 0, 0)
+            huge_png = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", huge_ihdr) + _png_chunk(b"IDAT", zlib.compress(b"\x00")) + _png_chunk(b"IEND", b"")
+            png_res = mod.analyze_png_screenshot(huge_png)
+            self.assertFalse(png_res["valid"])
+            self.assertEqual(png_res["error"], "png_dimensions_exceed_limit")
+
 
 if __name__ == "__main__":
     unittest.main()

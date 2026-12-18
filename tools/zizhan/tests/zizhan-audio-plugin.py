@@ -39,24 +39,31 @@ assert "o <= kMaxObject" in source, "CustomPropertyInfoList guard must cover all
 assert "kDataSourceInternalMic = 'imic'" in source and "kDataSourceInternalSpeaker = 'ispk'" in source
 assert "gOutMuted" in io and "gInMuted" in io, "DoIOOperation must honor builtin mute controls"
 
-# Phase 98A / 98B 'vdef' leaked-prewarm guard & audiomxd device-table probe contracts
+# Phase 98A / 98B / 98C 'vdef' & hidden-device full probe + generalized drain contracts
 assert "zizhan_vdef_guard=0" in source, "single-arg rollback zizhan_vdef_guard=0 required"
 assert "ZIZHAN_STRIP_PAC_FN" in source, "arm64 dlsym PAC stripping required for CoreAudio DSC exports"
 assert '"AudioObjectGetPropertyDataSize"' in source, "must dlsym AudioObjectGetPropertyDataSize with PAC strip"
 assert "gVdefGuardQueue" in source, "serial dispatch queue required so drain never re-enters StopIO lock"
-assert "zizhan_vdef_uid_is_virtual" in source, "generalized VirtualAudioDevice_* matching required"
+assert "zizhan_hdev_should_drain" in source, "generalized non-Codec hidden/visible drain gate required"
 assert "kZizhanAudioPropDevices = 'dev#'" in source
+assert "kZizhanAudioPropOwnedObjects = 'ownd'" in source
+assert "kZizhanAudioPropObjectClass = 'clas'" in source
+assert "kZizhanAudioPropDeviceIsHidden = 'hidn'" in source
 assert "kZizhanAudioPropDefaultOutputDevice = 'dOut'" in source
 assert "kZizhanAudioPropDefaultSystemOutputDevice = 'sOut'" in source
 assert "kZizhanAudioPropDeviceIsRunningSomewhere = 'gone'" in source
+assert "kZizhanAudioPropNominalSampleRate = 'nsrt'" in source
+assert "kZizhanAudioPropBufferFrameSize = 'fsiz'" in source
 assert "kZizhanAudioPropAggregateActiveSubDevices = 'agrp'" in source
 assert "kZizhanAudioPropAggregateFullSubDevices = 'grup'" in source
 assert "CFRelease(uid_ref);" in source and "CFRelease(arr);" in source, "must release CFStringRef/CFArrayRef"
 assert "notify_register_dispatch" in source and "ZIZHAN_VDEF_NOTIFY_NAME" in source
 assert "gStartIOInFlight" in source, "must guard against draining while StartIO is in flight"
-assert 'ZizhanAudio HAL: vdef_guard_drain reason=%s dev=%u uid=%s pre_running=%u stops=%u post_running=%u io_users=%d' in source
-assert 'ZizhanAudio HAL: dev id=%u uid=%s livn=%u goin=%u gone=%u tran=0x%08x agrp=[%s] grup=[%s]' in source
+assert 'ZizhanAudio HAL: hdev_guard_drain reason=%s dev=%u uid=%s hidn=%u pre_running=%u stops=%u post_running=%u io_users=%d' in source
+assert 'ZizhanAudio HAL: hdev id=%u cls=0x%08x hidn=%u uid=%s livn=%u goin=%u gone=%u tran=0x%08x sr=%.0f fsiz=%u agrp=[%s] grup=[%s]' in source
 assert '"init_ready"' in source, "must schedule init_ready device table dump"
+dump_fn = source[source.index("static void zizhan_hal_dump_and_guard"):source.index("static void initVdefGuard")]
+assert dump_fn.index("ZizhanAudio HAL: hdev id=%u") < dump_fn.index("zizhan_hdev_should_drain"), "must log full read-only hdev state BEFORE draining"
 stop_io = source[source.index("static OSStatus StopIO"):source.index("static OSStatus GetZeroTimeStamp")]
 assert "dispatch_after" in stop_io and '"post_stopio"' in stop_io, "StopIO must schedule async post_stopio drain"
 assert "zizhan_hal_dump_and_guard" in stop_io and stop_io.index("pthread_mutex_unlock(&gLock)") < stop_io.index("dispatch_after")
@@ -182,6 +189,41 @@ static void test_vdef_guard_state_machine(void)
     assert(zizhan_hal_dump_budget_allow(&budget, 2u) && budget == 2u);
     assert(!zizhan_hal_dump_budget_allow(&budget, 2u) && budget == 2u);
     assert(!zizhan_hal_dump_budget_allow(NULL, 2u));
+
+    /* 10. Phase 98C: hidden-device deduplicated ID list, sorting, state hashing & non-Codec drain gate */
+    assert(zizhan_hdev_is_physical_codec_uid("Codec"));
+    assert(zizhan_hdev_is_physical_codec_uid("ZizhanAudioDevice"));
+    assert(!zizhan_hdev_is_physical_codec_uid("VirtualAudioDevice_Default"));
+    assert(!zizhan_hdev_is_physical_codec_uid("VAD [vdef] AggDev 2"));
+    assert(!zizhan_hdev_is_physical_codec_uid("?"));
+    assert(!zizhan_hdev_is_physical_codec_uid(NULL));
+
+    assert(!zizhan_hdev_should_drain("Codec", 1u));
+    assert(!zizhan_hdev_should_drain("ZizhanAudioDevice", 1u));
+    assert(!zizhan_hdev_should_drain("VirtualAudioDevice_Default", 0u));
+    assert(!zizhan_hdev_should_drain(NULL, 1u));
+    assert(zizhan_hdev_should_drain("VirtualAudioDevice_Default", 1u));
+    assert(zizhan_hdev_should_drain("VAD [vdef] AggDev 2", 1u));
+    assert(zizhan_hdev_should_drain("VirtualAudioDevice_SystemLocal", 1u));
+    assert(zizhan_hdev_should_drain("?", 1u));
+
+    uint32_t ids[6] = { 0 };
+    uint32_t cnt = 0u;
+    assert(!zizhan_hal_id_list_add(ids, &cnt, 6u, 0u) && cnt == 0u);
+    assert(zizhan_hal_id_list_add(ids, &cnt, 6u, 71u) && cnt == 1u);
+    assert(zizhan_hal_id_list_add(ids, &cnt, 6u, 47u) && cnt == 2u);
+    assert(!zizhan_hal_id_list_add(ids, &cnt, 6u, 47u) && cnt == 2u);
+    assert(zizhan_hal_id_list_add(ids, &cnt, 6u, 35u) && cnt == 3u);
+    assert(zizhan_hal_id_list_add(ids, &cnt, 6u, 61u) && cnt == 4u);
+    assert(zizhan_hal_id_list_contains(ids, cnt, 47u));
+    assert(!zizhan_hal_id_list_contains(ids, cnt, 99u));
+    zizhan_hal_id_list_sort(ids, cnt);
+    assert(ids[0] == 35u && ids[1] == 47u && ids[2] == 61u && ids[3] == 71u);
+
+    uint64_t h1 = zizhan_hal_hash_mix_str(zizhan_hal_hash_mix_u32(ZIZHAN_HAL_FNV1A_OFFSET, 47u), "35");
+    uint64_t h2 = zizhan_hal_hash_mix_str(zizhan_hal_hash_mix_u32(ZIZHAN_HAL_FNV1A_OFFSET, 47u), "35");
+    uint64_t h3 = zizhan_hal_hash_mix_str(zizhan_hal_hash_mix_u32(ZIZHAN_HAL_FNV1A_OFFSET, 47u), "36");
+    assert(h1 == h2 && h1 != h3);
 }
 
 typedef struct {

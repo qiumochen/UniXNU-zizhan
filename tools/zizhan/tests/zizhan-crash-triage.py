@@ -685,6 +685,172 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertEqual(r_re.returncode, 2)
             self.assertIn("Invalid regex", r_re.stderr)
 
+    def test_v63_v64_mediaremoteui_widgetrenderer_maps_and_audio_blocking(self) -> None:
+        """Verify v63 (36-slot) & v64 (Maps 384 MiB) attribution and blocking guarantees for UI/audio daemons."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-v63-") as td:
+            td_p = Path(td)
+            log_p = td_p / "v63_mix.klog"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        # 1. MediaRemoteUI MPSImageGaussianBlur SIGABRT -> VisionKit (blocking)
+                        "Pong UI crash: MediaRemoteUI[445] exception=6 code=0x0/0x0 pc=0x181200010 lr=0x181200000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=MPSKernel.mm:60: failed assertion '[MPSImageGaussianBlur initWithDevice:] Failed to get MPSDevice.'",
+                        # 2. MediaRemoteUI GPU slot exhaustion SIGTRAP -> METAL_GPU / Metal (distinct from MPS!)
+                        "Pong UI crash: MediaRemoteUI[446] exception=6 code=0x1/0x0 pc=0x181200110 lr=0x181200100 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=MTLCreateSystemDefaultDevice nil: kIOReturnNoSpace 0xe00002d5 no free gpu slot",
+                        # 3. WidgetRenderer-Default 64 MiB window exhaustion -> METAL_GPU / Metal (128 MiB v63 guidance)
+                        "com.apple.xpc.launchd|2026-12-17 12:00:01 (user/501/com.apple.chronod.WidgetRenderer-Default [234]) <Notice>: exited due to SIGSEGV | PONG ADRENO: client WidgetRenderer-Default closed slot 9 peak 64 of 64 MiB",
+                        # 4. Maps VectorKit Metal OOM -> METAL_GPU / Metal (v63 slots 3-4 + v64 Maps 384 MiB guidance)
+                        "com.apple.xpc.launchd|2026-12-17 12:00:02 (user/501/UIKitApplication:com.apple.Maps[fc16][rb-legacy] [373]) <Notice>: exited due to SIGABRT | VectorKit received null buffer from Metal (peak 255 of 256 MiB)",
+                        # 5. Core audio daemons audiomxd & mediaplaybackd -> AudioBT + MUST be blocking
+                        "Pong UI crash: audiomxd[88] exception=1 code=0x1/0x18 pc=0x181300010 lr=0x181300000 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: mediaplaybackd[210] exception=6 code=0x0/0x0 pc=0x181300110 lr=0x181300100 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=ZIZHAN_AUDIO_START_PROBE: mediaplaybackd fn=AudioQueueStart rc=-66681",
+                        # 6. Non-blocking Apple telemetry daemons remain TELEMETRY_BG_CRASH
+                        "com.apple.xpc.launchd|2026-12-17 12:00:03 (system/com.apple.analyticsd [112]) <Notice>: exited due to SIGSEGV | ran for 1200ms",
+                        "com.apple.xpc.launchd|2026-12-17 12:00:04 (system/com.apple.audioanalyticsd [113]) <Notice>: exited due to SIGSEGV | ran for 1400ms",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "v63.json"
+            res = self._run_triage([str(log_p), "--json", str(out_j), "--fail-on-crash", "--quiet"])
+            self.assertEqual(res.returncode, 1, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(doc["crash_count"], 8, doc)
+            self.assertEqual(doc["telemetry_bg_crash_count"], 2, doc)
+            self.assertEqual(doc["blocking_crash_count"], 6, doc)
+
+            by_proc_pid = {(c["process"], c["pid"]): c for c in doc["crashes"]}
+
+            mr_mps = by_proc_pid[("MediaRemoteUI", 445)]
+            self.assertEqual(mr_mps["triage_family"], "VisionKit")
+            self.assertNotEqual(mr_mps["category"], "TELEMETRY_BG_CRASH")
+            self.assertIn("MPSImageGaussianBlur", mr_mps["remediation_hint"])
+            self.assertIn("zizhan-ui-proc-policy18.h", mr_mps["remediation_hint"])
+
+            mr_slot = by_proc_pid[("MediaRemoteUI", 446)]
+            self.assertEqual(mr_slot["category"], "METAL_GPU")
+            self.assertEqual(mr_slot["triage_family"], "Metal")
+            self.assertIn("36", mr_slot["remediation_hint"])
+            self.assertIn("KindDaemon", mr_slot["remediation_hint"])
+
+            wr = by_proc_pid[("WidgetRenderer-Default", 234)]
+            self.assertEqual(wr["category"], "METAL_GPU")
+            self.assertEqual(wr["triage_family"], "Metal")
+            self.assertIn("128 MiB", wr["remediation_hint"])
+            self.assertIn("slots 5-7", wr["remediation_hint"])
+
+            maps_c = by_proc_pid[("Maps", 373)]
+            self.assertEqual(maps_c["category"], "METAL_GPU")
+            self.assertEqual(maps_c["triage_family"], "Metal")
+            self.assertIn("slots 3-4", maps_c["remediation_hint"])
+            self.assertIn("384 MiB", maps_c["remediation_hint"])
+
+            amx = by_proc_pid[("audiomxd", 88)]
+            self.assertEqual(amx["triage_family"], "AudioBT")
+            self.assertNotEqual(amx["category"], "TELEMETRY_BG_CRASH")
+            self.assertIn("Darwin24 board HAL view", amx["remediation_hint"])
+
+            mpd = by_proc_pid[("mediaplaybackd", 210)]
+            self.assertEqual(mpd["triage_family"], "AudioBT")
+            self.assertNotEqual(mpd["category"], "TELEMETRY_BG_CRASH")
+            self.assertIn("-66681", mpd["remediation_hint"])
+
+            self.assertEqual(by_proc_pid[("analyticsd", 112)]["category"], "TELEMETRY_BG_CRASH")
+            self.assertEqual(by_proc_pid[("audioanalyticsd", 113)]["category"], "TELEMETRY_BG_CRASH")
+
+            # Standalone audiomxd / mediaplaybackd .ips crash MUST still fail --fail-on-crash (rc=1)
+            for core_proc in ("audiomxd", "mediaplaybackd"):
+                ips_p = td_p / f"{core_proc}.ips"
+                ips_p.write_text(
+                    json.dumps({"app_name": core_proc, "bug_type": "309", "timestamp": "2026-12-18 10:00:00"})
+                    + "\n"
+                    + json.dumps({
+                        "procName": core_proc,
+                        "pid": 901,
+                        "exception": {"type": "EXC_BAD_ACCESS", "signal": "SIGSEGV"},
+                        "threads": [{"frames": []}],
+                    })
+                    + "\n",
+                    encoding="utf-8",
+                )
+                r_core = self._run_triage([str(ips_p), "--fail-on-crash", "--quiet"])
+                self.assertEqual(r_core.returncode, 1, (core_proc, r_core.stderr))
+
+    def test_truncated_malformed_ips_and_deterministic_ordering(self) -> None:
+        """Truncated/corrupt .ips files never crash or silently vanish; equal-mtime directories sort deterministically."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-ips-edge-") as td:
+            td_p = Path(td)
+            scan_dir = td_p / "scan"
+            scan_dir.mkdir()
+
+            # 1. Truncated .ips v2 body mid-write (valid header + partial body with procName/pid/signal)
+            trunc_p = scan_dir / "a_trunc_mediaremote.ips"
+            trunc_p.write_text(
+                '{"app_name":"MediaRemoteUI","bug_type":"309","timestamp":"2026-12-18 10:01:00"}\n'
+                '{"procName":"MediaRemoteUI","pid":512,"exception":{"type":"EXC_CRASH","signal":"SIGABRT","subtype":"MPSImageGaussianBlur',
+                encoding="utf-8",
+            )
+
+            # 2. Header-only .ips for audiomxd
+            hdr_only_p = scan_dir / "b_hdr_only_audiomxd.ips"
+            hdr_only_p.write_text(
+                '{"app_name":"audiomxd","bug_type":"309","timestamp":"2026-12-18 10:02:00"}\n',
+                encoding="utf-8",
+            )
+
+            # 3. Valid Jetsam 298 .ips with overflow rpages + non-string name + NUL bytes
+            overflow_p = scan_dir / "c_overflow_jetsam.ips"
+            overflow_p.write_text(
+                '\x00{"app_name":"Maps","bug_type":"298","timestamp":"2026-12-18 10:03:00"}\n'
+                '{"memoryStatus":{"pageSize":16384},"processes":[{"name":{"bad":1},"pid":777,"rpages":'
+                + ("9" * 400)
+                + ',"reason":"per-process-limit"}]}\x00\n',
+                encoding="utf-8",
+            )
+
+            # 4. Completely corrupt .ips (broken header JSON) -> must warn without crashing
+            corrupt_p = scan_dir / "d_corrupt.ips"
+            corrupt_p.write_text('{"app_name": "Broken', encoding="utf-8")
+
+            # Force identical mtime_ns on all 4 files to test deterministic path tie-breaker
+            same_ns = 1_766_000_000_000_000_000
+            for fp in (trunc_p, hdr_only_p, overflow_p, corrupt_p):
+                os.utime(fp, ns=(same_ns, same_ns))
+
+            out1 = td_p / "out1.json"
+            out2 = td_p / "out2.json"
+            r1 = self._run_triage([str(scan_dir), "--json", str(out1), "--fail-on-crash", "--quiet"])
+            r2 = self._run_triage([str(scan_dir), "--json", str(out2), "--fail-on-crash", "--quiet"])
+            self.assertEqual(r1.returncode, 1, r1.stderr)
+            self.assertEqual(r2.returncode, 1, r2.stderr)
+
+            raw1 = out1.read_text(encoding="utf-8")
+            raw2 = out2.read_text(encoding="utf-8")
+            self.assertEqual(raw1, raw2)
+
+            doc = json.loads(raw1)
+            self.assertEqual(doc["crash_count"], 3, doc)
+            self.assertEqual(doc["blocking_crash_count"], 3, doc)
+            self.assertEqual(
+                [c["source_file"] for c in doc["crashes"]],
+                ["a_trunc_mediaremote.ips", "b_hdr_only_audiomxd.ips", "c_overflow_jetsam.ips"],
+            )
+            self.assertEqual(doc["crashes"][0]["source_kind"], "ips_truncated")
+            self.assertEqual(doc["crashes"][0]["process"], "MediaRemoteUI")
+            self.assertEqual(doc["crashes"][0]["pid"], 512)
+            self.assertEqual(doc["crashes"][1]["source_kind"], "ips_truncated")
+            self.assertEqual(doc["crashes"][1]["process"], "audiomxd")
+            self.assertEqual(doc["crashes"][1]["triage_family"], "AudioBT")
+            self.assertEqual(doc["crashes"][2]["category"], "JETSAM_OOM")
+            self.assertIsNone(doc["crashes"][2]["footprint_mib"])
+            self.assertEqual(list(doc["categories_summary"].keys()), sorted(doc["categories_summary"].keys()))
+            self.assertEqual(list(doc["families_summary"].keys()), sorted(doc["families_summary"].keys()))
+            self.assertTrue(any("MALFORMED_IPS_WARNING" in w and "d_corrupt.ips" in w for w in doc["warnings"]), doc["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

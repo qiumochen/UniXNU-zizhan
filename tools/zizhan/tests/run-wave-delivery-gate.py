@@ -1493,10 +1493,10 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
         self.assertGreaterEqual(self.mod.SAFARI_POST_UNMUTE_DWELL_S, 2.5)
         self.assertGreaterEqual(self.mod.STAGE_AUDIO_STOP_IO_MAX_WAIT_S, 20.0)
 
-        # Verify source wiring for post-unmute dwell, about:blank navigation, and 20s StopIO cap
+        # Verify source wiring for post-unmute dwell, 20s StopIO cap, and no unregistered about:blank open
         src_text = MOD_PATH.read_text(encoding="utf-8")
         self.assertIn("SAFARI_POST_UNMUTE_DWELL_S", src_text)
-        self.assertIn('"about:blank"', src_text)
+        self.assertNotIn('"about:blank"', src_text)
         self.assertIn("STAGE_AUDIO_STOP_IO_MAX_WAIT_S", src_text)
 
         prior_boot = (

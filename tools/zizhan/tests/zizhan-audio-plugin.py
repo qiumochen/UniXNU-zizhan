@@ -39,6 +39,19 @@ assert "o <= kMaxObject" in source, "CustomPropertyInfoList guard must cover all
 assert "kDataSourceInternalMic = 'imic'" in source and "kDataSourceInternalSpeaker = 'ispk'" in source
 assert "gOutMuted" in io and "gInMuted" in io, "DoIOOperation must honor builtin mute controls"
 
+# Phase 98A / Carbon R13 'vdef' leaked-prewarm guard contracts
+assert "zizhan_vdef_guard=0" in source, "single-arg rollback zizhan_vdef_guard=0 required"
+assert "ZIZHAN_STRIP_PAC_FN" in source, "arm64 dlsym PAC stripping required for CoreAudio DSC exports"
+assert "gVdefGuardQueue" in source, "serial dispatch queue required so drain never re-enters StopIO lock"
+assert 'CFSTR("VirtualAudioDevice_Default")' in source, "must translate VirtualAudioDevice_Default UID"
+assert "notify_register_dispatch" in source and "ZIZHAN_VDEF_NOTIFY_NAME" in source
+assert "gStartIOInFlight" in source, "must guard against draining while StartIO is in flight"
+assert 'ZizhanAudio HAL: vdef_guard reason=%s vdef=%u pre_running=%u stops=%u post_running=%u io_users=%d' in source
+assert 'ZizhanAudio HAL: vdef_guard reason=%s vdef=%u pre_running=0 io_users=%d' in source
+stop_io = source[source.index("static OSStatus StopIO"):source.index("static OSStatus GetZeroTimeStamp")]
+assert "dispatch_after" in stop_io and '"post_stopio"' in stop_io, "StopIO must schedule async post_stopio drain"
+assert "zizhan_vdef_drain_if_idle" in stop_io and stop_io.index("pthread_mutex_unlock(&gLock)") < stop_io.index("dispatch_after")
+
 # D2-08: Cross-platform C ASan/UBSan test of ZizhanAudioWakeSync.h (runs on both Linux GCC/Clang and macOS)
 wake_harness = r"""
 #include <assert.h>
@@ -46,6 +59,105 @@ wake_harness = r"""
 #include <stdio.h>
 #include <string.h>
 #include "ZizhanAudioWakeSync.h"
+#include "ZizhanAudioVdefGuard.h"
+
+typedef struct {
+    uint32_t io_users;
+    uint32_t start_in_flight;
+    uint32_t prewarm_refs;
+    uint32_t stop_calls;
+    uint32_t become_busy_after_stop;
+    int read_err;
+} MockVdefCtx;
+
+static int mock_is_busy(void *p)
+{
+    MockVdefCtx *m = (MockVdefCtx *)p;
+    return (m->io_users != 0u || m->start_in_flight != 0u) ? 1 : 0;
+}
+static uint32_t mock_io_users(void *p)
+{
+    return ((MockVdefCtx *)p)->io_users;
+}
+static int mock_read_running(void *p, uint32_t *out)
+{
+    MockVdefCtx *m = (MockVdefCtx *)p;
+    if (m->read_err != 0) {
+        return m->read_err;
+    }
+    *out = (m->prewarm_refs > 0u || m->io_users > 0u) ? 1u : 0u;
+    return 0;
+}
+static int mock_stop_null(void *p)
+{
+    MockVdefCtx *m = (MockVdefCtx *)p;
+    m->stop_calls++;
+    if (m->prewarm_refs > 0u) {
+        m->prewarm_refs--;
+    }
+    if (m->become_busy_after_stop > 0u && m->stop_calls == m->become_busy_after_stop) {
+        m->io_users = 1u;
+    }
+    return 0;
+}
+
+static void test_vdef_guard_state_machine(void)
+{
+    /* Boot-arg token boundary parsing */
+    assert(zizhan_bootarg_has_token("zizhan_vdef_guard=0", "zizhan_vdef_guard=0"));
+    assert(zizhan_bootarg_has_token("foo=1 zizhan_vdef_guard=0 bar=2", "zizhan_vdef_guard=0"));
+    assert(!zizhan_bootarg_has_token("zizhan_vdef_guard=01", "zizhan_vdef_guard=0"));
+    assert(!zizhan_bootarg_has_token("xzizhan_vdef_guard=0", "zizhan_vdef_guard=0"));
+    assert(!zizhan_bootarg_has_token("", "zizhan_vdef_guard=0"));
+
+    const ZizhanVdefGuardOps ops = {
+        .is_busy = mock_is_busy,
+        .read_running = mock_read_running,
+        .stop_null = mock_stop_null,
+        .read_io_users = mock_io_users
+    };
+
+    /* 1. Active playback (io_users=1): skip immediately with 0 stops */
+    MockVdefCtx m1 = { .io_users = 1u, .prewarm_refs = 2u };
+    ZizhanVdefDrainResult r1 = zizhan_vdef_guard_drain(&ops, &m1, ZIZHAN_VDEF_GUARD_MAX_STOPS);
+    assert(r1.status == ZIZHAN_VDEF_DRAIN_SKIPPED_BUSY && r1.stops == 0u && m1.stop_calls == 0u);
+
+    /* 2. StartIO in flight (io_users=0, start_in_flight=1): skip immediately with 0 stops */
+    MockVdefCtx m2 = { .start_in_flight = 1u, .prewarm_refs = 1u };
+    ZizhanVdefDrainResult r2 = zizhan_vdef_guard_drain(&ops, &m2, ZIZHAN_VDEF_GUARD_MAX_STOPS);
+    assert(r2.status == ZIZHAN_VDEF_DRAIN_SKIPPED_BUSY && r2.stops == 0u && m2.stop_calls == 0u);
+
+    /* 3. Clean idle (io_users=0, pre_running=0): ALREADY_IDLE with 0 stops */
+    MockVdefCtx m3 = { 0 };
+    ZizhanVdefDrainResult r3 = zizhan_vdef_guard_drain(&ops, &m3, ZIZHAN_VDEF_GUARD_MAX_STOPS);
+    assert(r3.status == ZIZHAN_VDEF_DRAIN_ALREADY_IDLE && r3.pre_running == 0u && r3.stops == 0u);
+
+    /* 4. Single leaked prewarm ref (io_users=0, prewarm_refs=1): 1 stop -> post_running=0 */
+    MockVdefCtx m4 = { .prewarm_refs = 1u };
+    ZizhanVdefDrainResult r4 = zizhan_vdef_guard_drain(&ops, &m4, ZIZHAN_VDEF_GUARD_MAX_STOPS);
+    assert(r4.status == ZIZHAN_VDEF_DRAIN_EXECUTED && r4.pre_running == 1u &&
+           r4.stops == 1u && r4.post_running == 0u && r4.io_users == 0u);
+
+    /* 5. Multiple leaked refs (3): 3 stops -> post_running=0 */
+    MockVdefCtx m5 = { .prewarm_refs = 3u };
+    ZizhanVdefDrainResult r5 = zizhan_vdef_guard_drain(&ops, &m5, ZIZHAN_VDEF_GUARD_MAX_STOPS);
+    assert(r5.status == ZIZHAN_VDEF_DRAIN_EXECUTED && r5.stops == 3u && r5.post_running == 0u);
+
+    /* 6. Bounded cap (6 leaked refs, cap=4): stops cleanly at 4 */
+    MockVdefCtx m6 = { .prewarm_refs = 6u };
+    ZizhanVdefDrainResult r6 = zizhan_vdef_guard_drain(&ops, &m6, ZIZHAN_VDEF_GUARD_MAX_STOPS);
+    assert(r6.status == ZIZHAN_VDEF_DRAIN_EXECUTED && r6.stops == 4u && r6.post_running == 1u);
+
+    /* 7. Concurrent playback starts mid-drain: aborts after stop #1 */
+    MockVdefCtx m7 = { .prewarm_refs = 3u, .become_busy_after_stop = 1u };
+    ZizhanVdefDrainResult r7 = zizhan_vdef_guard_drain(&ops, &m7, ZIZHAN_VDEF_GUARD_MAX_STOPS);
+    assert(r7.status == ZIZHAN_VDEF_DRAIN_EXECUTED && r7.stops == 1u && r7.io_users == 1u && m7.stop_calls == 1u);
+
+    /* 8. Read error safely returns READ_ERR without calling stop */
+    MockVdefCtx m8 = { .prewarm_refs = 1u, .read_err = -10851 };
+    ZizhanVdefDrainResult r8 = zizhan_vdef_guard_drain(&ops, &m8, ZIZHAN_VDEF_GUARD_MAX_STOPS);
+    assert(r8.status == ZIZHAN_VDEF_DRAIN_READ_ERR && r8.last_err == -10851 && m8.stop_calls == 0u);
+}
 
 typedef struct {
     ZizhanAudioControl ctrl;
@@ -279,7 +391,8 @@ int main(void)
         assert(t_wrap == 2000ull);
     }
 
-    puts("PASS zizhan-audio-wake-sync: split clock/IO out_seq, GetZeroTimeStamp-first safety, multi-session re-entry, and atomic zero_origin/seed");
+    test_vdef_guard_state_machine();
+    puts("PASS zizhan-audio-wake-sync: split clock/IO out_seq, GetZeroTimeStamp-first safety, multi-session re-entry, atomic zero_origin/seed, and vdef_guard state machine");
     return 0;
 }
 """

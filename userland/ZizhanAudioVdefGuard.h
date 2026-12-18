@@ -1,0 +1,141 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Phase 98A (Carbon R13 C2 / OBS-17): Pure-C state machine for the audiomxd
+ * VirtualAudioDevice_Default ('vdef') leaked-prewarm guard.
+ *
+ * Shared between userland/ZizhanAudioPlugIn.c (running inside audiomxd) and
+ * host ASan/UBSan tests in tools/zizhan/tests/zizhan-audio-plugin.py.
+ *
+ * Background (docs/research/2026-12-18-carbon-r13-c2-vdef-prewarm-leak.md):
+ *   AVHapticServer -> SynthOutput::StartPrewarm() -> AQMEIO_HAL::startNullIOProc()
+ *   calls AudioDeviceStart('vdef', NULL), moving 'vdef' HALS_IOEngine2::mEngineState
+ *   to 1 (Prewarming). When AQMEIO_HAL::RouteChanged clears mNullIOClients without
+ *   calling AudioDeviceStop('vdef', NULL), physical ZizhanAudioPlugIn reaches
+ *   StopIO (gIoUsers == 0) while 'vdef' stays stuck at mEngineState == 1 ('goin' == 1).
+ *   Subsequent cold AudioQueueStart -> AudioDeviceStart('vdef', mIOProcID) observes
+ *   old_mEngineState != 0, skips ZizhanAudioPlugIn::StartIO, and times out after
+ *   3.000 s (-66681). Draining leaked NULL prewarm refs via AudioDeviceStop(vdef, NULL)
+ *   only when physical HAL is completely idle (io_users == 0 && start_in_flight == 0)
+ *   restores 'vdef' to 0 (Stopped) without ever interrupting active playback. */
+#ifndef ZIZHAN_AUDIO_VDEF_GUARD_H
+#define ZIZHAN_AUDIO_VDEF_GUARD_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ZIZHAN_VDEF_GUARD_MAX_STOPS 4u
+#define ZIZHAN_VDEF_NOTIFY_NAME "com.zizhan.audio.drain_vdef"
+
+typedef struct {
+    int (*is_busy)(void *ctx);
+    int (*read_running)(void *ctx, uint32_t *out_running);
+    int (*stop_null)(void *ctx);
+    uint32_t (*read_io_users)(void *ctx);
+} ZizhanVdefGuardOps;
+
+typedef enum {
+    ZIZHAN_VDEF_DRAIN_SKIPPED_BUSY = 0,
+    ZIZHAN_VDEF_DRAIN_READ_ERR = 1,
+    ZIZHAN_VDEF_DRAIN_ALREADY_IDLE = 2,
+    ZIZHAN_VDEF_DRAIN_EXECUTED = 3
+} ZizhanVdefDrainStatus;
+
+typedef struct {
+    ZizhanVdefDrainStatus status;
+    uint32_t pre_running;
+    uint32_t post_running;
+    uint32_t stops;
+    uint32_t io_users;
+    int last_err;
+} ZizhanVdefDrainResult;
+
+static inline bool zizhan_bootarg_has_token(const char *buf, const char *key)
+{
+    if (!buf || !key || !key[0]) {
+        return false;
+    }
+    const size_t len = strlen(key);
+    for (const char *p = buf; (p = strstr(p, key)) != NULL; p += len) {
+        if ((p == buf || p[-1] == ' ' || p[-1] == '\t') &&
+            (p[len] == '\0' || p[len] == ' ' || p[len] == '\t')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline ZizhanVdefDrainResult zizhan_vdef_guard_drain(
+    const ZizhanVdefGuardOps *ops, void *ctx, uint32_t max_stops)
+{
+    ZizhanVdefDrainResult res;
+    memset(&res, 0, sizeof(res));
+    if (!ops || !ops->is_busy || !ops->read_running || !ops->stop_null || !ops->read_io_users) {
+        res.status = ZIZHAN_VDEF_DRAIN_READ_ERR;
+        res.last_err = -50;
+        return res;
+    }
+    res.io_users = ops->read_io_users(ctx);
+    if (ops->is_busy(ctx)) {
+        res.status = ZIZHAN_VDEF_DRAIN_SKIPPED_BUSY;
+        return res;
+    }
+    uint32_t pre = 0u;
+    int err = ops->read_running(ctx, &pre);
+    if (err != 0) {
+        res.status = ZIZHAN_VDEF_DRAIN_READ_ERR;
+        res.last_err = err;
+        res.io_users = ops->read_io_users(ctx);
+        return res;
+    }
+    res.pre_running = pre;
+    res.post_running = pre;
+    res.io_users = ops->read_io_users(ctx);
+    if (pre == 0u) {
+        res.status = ZIZHAN_VDEF_DRAIN_ALREADY_IDLE;
+        return res;
+    }
+    if (ops->is_busy(ctx)) {
+        res.status = ZIZHAN_VDEF_DRAIN_SKIPPED_BUSY;
+        res.io_users = ops->read_io_users(ctx);
+        return res;
+    }
+    if (max_stops == 0u) {
+        max_stops = ZIZHAN_VDEF_GUARD_MAX_STOPS;
+    }
+    uint32_t cur = pre;
+    for (uint32_t i = 0u; i < max_stops; ++i) {
+        if (ops->is_busy(ctx)) {
+            break;
+        }
+        int stop_err = ops->stop_null(ctx);
+        res.stops++;
+        if (stop_err != 0) {
+            res.last_err = stop_err;
+        }
+        uint32_t after = cur;
+        int rd_err = ops->read_running(ctx, &after);
+        if (rd_err != 0) {
+            res.last_err = rd_err;
+            break;
+        }
+        cur = after;
+        if (cur == 0u || ops->is_busy(ctx)) {
+            break;
+        }
+    }
+    res.post_running = cur;
+    res.io_users = ops->read_io_users(ctx);
+    res.status = ZIZHAN_VDEF_DRAIN_EXECUTED;
+    return res;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

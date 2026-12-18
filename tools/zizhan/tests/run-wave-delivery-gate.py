@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -1080,6 +1081,105 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             saf_pb_no_pcm = self.mod.analyze_stage_klog_safari(playback_klog)
             self.assertEqual(saf_pb_no_pcm["webkit_playback_hits"], 2)
             self.assertFalse(saf_pb_no_pcm["ok"])
+
+    def test_phase97b_audio_timeline_wrapup_telemetry_and_exception_safety(self) -> None:
+        """Phase 97B-Prep: Automatic audio-timeline.json emission, summary['audio_timeline'] fields, and fault isolation."""
+        self.assertIn("zizhan-audio-timeline.py", self.mod.REQUIRED_SIBLING_TOOLS)
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-gate-p97b-") as td:
+            root = Path(td)
+
+            # 1) Healthy stitched early + full delivery klog -> audio-timeline.json + summary['audio_timeline']
+            d_ok = root / "wave-healthy"
+            d_ok.mkdir()
+            early_lines = (
+                "Darwin Kernel Version 24.0.0\n"
+                "Pong init: Darwin24 board HAL view result=0 errno=0\n"
+                "audiomxd[86] <Notice>: ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
+                "ZizhanAudio HAL: AudioServerPlugIn initialized connected=1\n"
+                "ZizhanAudio HAL: routing mode=builtin-codec\n"
+                "ZizhanAudio HAL: mute set object=7 muted=1\n"
+                "ZizhanAudio HAL: mute set object=7 muted=0\n"
+            )
+            full_lines = early_lines + (
+                "ZIZHAN_AUDIO_SESSION: bili-universal category=AVAudioSessionCategoryPlayback mode=AVAudioSessionModeDefault route_policy=0->0 ok=1\n"
+                "ZIZHAN_AUDIO_SESSION: bili-universal setActive=1 opts=0x0 ok=1 err=0\n"
+                "ZizhanAudio HAL: StartIO result=0 client=2 users=1\n"
+                "ZIZHAN_AUDIO_DAEMON: session=2 start anchor=100 capture=0 audio_output=0\n"
+                "ZizhanAudio HAL: StopIO users=0 out_active=1 in_active=0 write_mix=500 read_in=0\n"
+                "ZIZHAN_AUDIO_DAEMON: session=2 PASS has_out=1 frames=192000 nonzero=185000 max_abs=12000 max_lr=12000/11900 starved=0\n"
+            )
+            (d_ok / "klog-boot-early.txt").write_text(early_lines, encoding="utf-8")
+            (d_ok / "klog-delivery-gate.txt").write_text(full_lines, encoding="utf-8")
+
+            summary_ok: dict = {}
+            compact_ok = self.mod.run_audio_timeline_telemetry(
+                out_dir=d_ok,
+                klog_path=d_ok / "klog-delivery-gate.txt",
+                summary=summary_ok,
+            )
+            tl_file = d_ok / "audio-timeline.json"
+            self.assertTrue(tl_file.is_file())
+            tl_json = json.loads(tl_file.read_text(encoding="utf-8"))
+            self.assertEqual(tl_json["diagnosis"]["verdict"], "startio_healthy")
+            self.assertEqual(summary_ok["audio_timeline"], compact_ok)
+            self.assertTrue(compact_ok["ok"])
+            self.assertEqual(compact_ok["verdict"], "startio_healthy")
+            self.assertTrue(compact_ok["hal_loaded"])
+            self.assertTrue(compact_ok["bindfs_ok"])
+            self.assertEqual(compact_ok["routing_mode"], "builtin-codec")
+            self.assertEqual(compact_ok["playback_startio_pass"], 1)
+            self.assertEqual(compact_ok["max_playback_nonzero_pcm"], 185000)
+            self.assertEqual(compact_ok["decode_clock_stall_pairs"], 0)
+
+            # 2) Cold StartIO blocked (C2 signature) -> verdict == cold_startio_blocked + stall_pairs >= 2
+            d_c2 = root / "wave-c2"
+            d_c2.mkdir()
+            c2_klog = early_lines + (
+                "ZIZHAN_AUDIO_SESSION: bili-universal category=AVAudioSessionCategoryPlayback mode=AVAudioSessionModeDefault route_policy=0->0 ok=1\n"
+                "ZIZHAN_AUDIO_SESSION: bili-universal setActive=1 opts=0x0 ok=1 err=0\n"
+                "SDL_MonitorGetErrorInternal[PlayProblem] block 6116 ms\n"
+                "[1000]decode clock 0.278 serial 1 audio size 16384\n"
+                "SDL_MonitorGetErrorInternal[PlayProblem] block 3114 ms\n"
+                "[4080]decode clock 0.556 serial 1 audio size 16384\n"
+                "SDL_MonitorGetErrorInternal[PlayProblem] block 3115 ms\n"
+                "[7160]decode clock 0.834 serial 1 audio size 16384\n"
+            )
+            (d_c2 / "klog-delivery-gate.txt").write_text(c2_klog, encoding="utf-8")
+            summary_c2: dict = {}
+            compact_c2 = self.mod.run_audio_timeline_telemetry(
+                out_dir=d_c2,
+                klog_path=d_c2 / "klog-delivery-gate.txt",
+                summary=summary_c2,
+            )
+            self.assertTrue((d_c2 / "audio-timeline.json").is_file())
+            self.assertTrue(compact_c2["ok"])
+            self.assertEqual(compact_c2["verdict"], "cold_startio_blocked")
+            self.assertTrue(compact_c2["hal_loaded"])
+            self.assertEqual(compact_c2["routing_mode"], "builtin-codec")
+            self.assertEqual(compact_c2["playback_startio_pass"], 0)
+            self.assertEqual(compact_c2["max_playback_nonzero_pcm"], 0)
+            self.assertEqual(compact_c2["decode_clock_stall_pairs"], 2)
+            self.assertIn("audio_timeline", summary_c2)
+
+            # 3) Fault isolation: loader exception must warn & populate safe fallback without crashing
+            d_err = root / "wave-err"
+            d_err.mkdir()
+            summary_err: dict = {}
+
+            def _boom(_name: str):
+                raise RuntimeError("simulated timeline import failure")
+
+            compact_err = self.mod.run_audio_timeline_telemetry(
+                out_dir=d_err,
+                klog_path=d_err / "missing.txt",
+                summary=summary_err,
+                load_module_fn=_boom,
+            )
+            self.assertFalse(compact_err["ok"])
+            self.assertEqual(compact_err["verdict"], "error")
+            self.assertIn("simulated timeline import failure", compact_err["warning"])
+            self.assertEqual(summary_err["audio_timeline"]["verdict"], "error")
 
 
 if __name__ == "__main__":

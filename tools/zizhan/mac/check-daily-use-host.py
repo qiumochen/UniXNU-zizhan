@@ -69,6 +69,7 @@ def main():
         "run-wave-obs15-16.py",
         "run-wave-delivery-gate.py",
         "zizhan-audio-timeline.py",
+        "zizhan-delivery-gate-audit.py",
         "obs11-camera-grader.py",
         "post-replug-orchestrator.py",
         "glink-rx-done-retry.py",

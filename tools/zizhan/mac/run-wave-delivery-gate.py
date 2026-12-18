@@ -2911,12 +2911,12 @@ def main(argv: list[str] | None = None) -> int:
             sleep_fn=time.sleep,
         )
         # Phase 98F: Allow newly unmuted WebKit.GPU Playback stream to pump steady stereo PCM,
-        # navigate Safari away from the media tab, then return Home and wait up to 20.0 s so
-        # WebKit.GPU/audiomxd StopIO (~13.5 s idle tail) flushes inside Safari's stage slice.
+        # then return Home and wait up to 20.0 s so WebKit.GPU/audiomxd StopIO (~13.5 s idle tail)
+        # flushes inside Safari's stage slice. Never call `open about:blank` here: iOS SpringBoard
+        # does not register the `about:` scheme and pops an unhandled 1-button "Unsupported URL"
+        # modal alert that blocks `key home` and subsequent Bilibili/Camera touch events.
         if safari_unmute_info.get("tapped"):
             time.sleep(SAFARI_POST_UNMUTE_DWELL_S)
-        _zctl(host, "open", "about:blank", timeout=15.0)
-        time.sleep(0.5)
         _zctl(host, "key", "home", timeout=15.0)
         _wait_stage_audio_pass(
             safari_klog_start,

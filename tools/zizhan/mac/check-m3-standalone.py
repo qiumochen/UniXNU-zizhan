@@ -12,6 +12,7 @@ Strictly offline: never invokes adb, fastboot, or device writes. Validates:
 import argparse
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -33,6 +34,33 @@ UEFI_FD_BYTES = 0x300000
 PONGFAT_MAGIC = b"PONGFAT1"
 PONGFAT_HEADER = 4096
 SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_M4_HELPERS = None
+
+
+def _load_m4_helpers():
+    global _M4_HELPERS
+    if _M4_HELPERS is None:
+        m4_path = Path(__file__).resolve().parent / "build-m4-dualboot.py"
+        spec = importlib.util.spec_from_file_location("zizhan_m4_helpers", m4_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load sibling helper: {m4_path.name}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _M4_HELPERS = mod
+    return _M4_HELPERS
+
+
+def _require_non_bool_int(val, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"manifest {label} must be an integer, got {val!r}")
+    return val
+
+
+def _require_regular_file(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"refusing symlink for {label}: {path.name}")
+    if not path.is_file():
+        raise FileNotFoundError(f"missing {label}: {path}")
 
 
 def _require_dict(obj, label: str) -> dict:
@@ -82,7 +110,26 @@ def sha256_gzip(path: Path) -> tuple[int, str]:
     return total, h.hexdigest()
 
 
-def verify_m3_package(manifest_path: Path, backup_boot_gz: Path | None = None, check_sha: bool = True) -> dict:
+def verify_m3_package(
+    manifest_path: Path,
+    backup_boot_gz: Path | None = None,
+    check_sha: bool = True,
+    *,
+    backup_boot_raw: Path | None = None,
+    backup_dir: Path | None = None,
+    require_backup: bool = False,
+    delivery_gate_audit: Path | None = None,
+    carbon_signoff_note: str | None = None,
+    require_delivery_unlock: bool = False,
+) -> dict:
+    _require_regular_file(manifest_path, "manifest")
+    gate_info = None
+    if require_delivery_unlock or delivery_gate_audit is not None or carbon_signoff_note:
+        gate_info = _load_m4_helpers().enforce_delivery_gate(
+            delivery_gate_audit,
+            carbon_signoff_note,
+            require_unlock=require_delivery_unlock,
+        )
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
@@ -112,18 +159,29 @@ def verify_m3_package(manifest_path: Path, backup_boot_gz: Path | None = None, c
         raise ValueError("manifest output.path must be a non-empty string")
     if not isinstance(stock_info.get("path"), str) or not stock_info["path"]:
         raise ValueError("manifest inputs.stock_boot.path must be a non-empty string")
+    if ".." in Path(out_info["path"]).parts:
+        raise ValueError(f"unsafe path traversal in output.path: {out_info['path']!r}")
 
     img_path = Path(out_info["path"])
+    if img_path.is_symlink():
+        raise ValueError(f"refusing symlink for M3 image: {img_path.name}")
     if not img_path.is_file():
         candidate = manifest_path.parent / img_path.name
+        if candidate.is_symlink():
+            raise ValueError(f"refusing symlink for M3 image: {candidate.name}")
         if candidate.is_file():
             img_path = candidate
         else:
             raise FileNotFoundError(f"missing M3 image: {out_info['path']}")
 
+    part_bytes = _require_non_bool_int(layout.get("partition_bytes"), "layout.partition_bytes")
+    out_bytes = _require_non_bool_int(out_info.get("bytes"), "output.bytes")
+    k_field_manifest = _require_non_bool_int(layout.get("kernel_field_bytes"), "layout.kernel_field_bytes")
+    ramdisk_manifest = _require_non_bool_int(layout.get("ramdisk_bytes"), "layout.ramdisk_bytes")
+
     size = img_path.stat().st_size
-    if size != PARTITION_BYTES or layout.get("partition_bytes") != PARTITION_BYTES or out_info.get("bytes") != PARTITION_BYTES:
-        raise ValueError(f"partition size mismatch: file={size} layout={layout.get('partition_bytes')} expected={PARTITION_BYTES}")
+    if size != PARTITION_BYTES or part_bytes != PARTITION_BYTES or out_bytes != PARTITION_BYTES:
+        raise ValueError(f"partition size mismatch: file={size} layout={part_bytes} expected={PARTITION_BYTES}")
 
     if check_sha:
         actual_sha = sha256_file(img_path)
@@ -139,10 +197,10 @@ def verify_m3_package(manifest_path: Path, backup_boot_gz: Path | None = None, c
         hdr_ver = struct.unpack_from("<I", hdr, 40)[0]
         if hdr_ver != 4 or hdr_size != 1584:
             raise ValueError(f"expected Android boot v4 (hdr_size=1584), got v{hdr_ver} (hdr_size={hdr_size})")
-        if k_size != layout.get("kernel_field_bytes") or k_size > MAX_KERNEL_FIELD:
-            raise ValueError(f"invalid kernel_field_bytes: hdr={k_size} manifest={layout.get('kernel_field_bytes')}")
-        if r_size != layout.get("ramdisk_bytes"):
-            raise ValueError(f"ramdisk_bytes mismatch: hdr={r_size} manifest={layout.get('ramdisk_bytes')}")
+        if k_size != k_field_manifest or k_size <= 0 or k_size > MAX_KERNEL_FIELD:
+            raise ValueError(f"invalid kernel_field_bytes: hdr={k_size} manifest={k_field_manifest}")
+        if r_size != ramdisk_manifest:
+            raise ValueError(f"ramdisk_bytes mismatch: hdr={r_size} manifest={ramdisk_manifest}")
 
         # Verify BootShim patched symbols inside field
         shim_len = shim_info.get("bytes")
@@ -213,7 +271,8 @@ def verify_m3_package(manifest_path: Path, backup_boot_gz: Path | None = None, c
 
         # Verify embedded stock Android ARM64 Image header
         if layout.get("android"):
-            and_off = PAGE_BYTES + layout["android_offset"]
+            and_off_rel = _require_non_bool_int(layout.get("android_offset"), "layout.android_offset")
+            and_off = PAGE_BYTES + and_off_rel
             if and_off < 0 or and_off + 64 > size:
                 raise ValueError(f"Android ARM64 Image offset out of range: {and_off:#x}")
             f.seek(and_off)
@@ -235,15 +294,45 @@ def verify_m3_package(manifest_path: Path, backup_boot_gz: Path | None = None, c
             raise ValueError("AVBf footer offsets do not match manifest layout")
 
     backup_verified = False
+    rollback_backups_report = None
     if backup_boot_gz is not None:
-        raw_sz, raw_sha = sha256_gzip(backup_boot_gz)
+        _require_regular_file(backup_boot_gz, "backup_boot_gz")
+        try:
+            raw_sz, raw_sha = sha256_gzip(backup_boot_gz)
+        except (EOFError, OSError, zlib.error) as exc:
+            raise ValueError(f"corrupt or truncated backup {backup_boot_gz.name}: {exc}") from None
         if raw_sz != PARTITION_BYTES or raw_sha != stock_sha:
             raise ValueError(
                 f"backup {backup_boot_gz.name} mismatch: bytes={raw_sz} sha={raw_sha} vs stock_boot={stock_sha}"
             )
         backup_verified = True
 
-    return {
+    if backup_boot_raw is not None:
+        raw_rep = _load_m4_helpers().inspect_stock_backup_partition(
+            backup_boot_raw,
+            "boot_b",
+            expected_raw_sha256=stock_sha,
+        )
+        if raw_rep["raw_bytes"] != PARTITION_BYTES:
+            raise ValueError(
+                f"backup {backup_boot_raw.name} size mismatch: bytes={raw_rep['raw_bytes']} != {PARTITION_BYTES}"
+            )
+        backup_verified = True
+
+    if backup_dir is not None:
+        rollback_backups_report = _load_m4_helpers().verify_rollback_backups(
+            backup_dir=backup_dir,
+            require_all=True,
+            expected_stock_boot_b_sha=stock_sha,
+        )
+        backup_verified = True
+
+    if require_backup and not backup_verified:
+        raise ValueError(
+            "stock rollback backup verification required: pass --backup-dir, --backup-boot-gz, or --backup-boot-raw"
+        )
+
+    result = {
         "image": str(img_path),
         "image_sha256": out_sha,
         "stock_boot_sha256": stock_sha,
@@ -251,9 +340,14 @@ def verify_m3_package(manifest_path: Path, backup_boot_gz: Path | None = None, c
         "default_entry": layout.get("default_entry"),
         "layout": layout.get("kind"),
         "direct": layout.get("direct"),
-        "kernel_field_mib": round(layout["kernel_field_bytes"] / (1024 * 1024), 2),
+        "kernel_field_mib": round(k_field_manifest / (1024 * 1024), 2),
         "backup_verified": backup_verified,
     }
+    if rollback_backups_report is not None:
+        result["rollback_backups"] = rollback_backups_report
+    if gate_info is not None:
+        result["delivery_gate"] = gate_info
+    return result
 
 
 def emit_scripts(out_dir: Path, manifest_path: Path, summary: dict) -> None:
@@ -296,7 +390,7 @@ exec bash {q_m3_ramtest} {q_img} "$OUT_RUN"
     _atomic_write_executable(
         rb_sh,
         f"""#!/bin/bash
-# Attended emergency rollback: verify stock boot_b SHA256 ({stock_sha[:12]}), flash boot_b, keep slot b active.
+# Attended emergency rollback: verify stock boot_b size & SHA256 ({stock_sha[:12]}), flash boot_b, keep slot b active.
 set -euo pipefail
 export PATH=/opt/homebrew/bin:$PATH
 if [ "${{ZIZHAN_USER_PRESENT:-}}" != "yes" ]; then
@@ -304,7 +398,9 @@ if [ "${{ZIZHAN_USER_PRESENT:-}}" != "yes" ]; then
   exit 2
 fi
 STOCK={q_stock_boot}
-[ -f "$STOCK" ] || {{ echo "missing stock boot_b: $STOCK"; exit 2; }}
+[ -f "$STOCK" ] && [ ! -L "$STOCK" ] || {{ echo "missing or symlink stock boot_b: $STOCK"; exit 2; }}
+SIZE=$(wc -c < "$STOCK" | tr -d '[:space:]')
+[ "$SIZE" = "{PARTITION_BYTES}" ] || {{ echo "size mismatch: $SIZE != {PARTITION_BYTES}"; exit 2; }}
 ACTUAL=$(shasum -a 256 "$STOCK" | awk '{{print $1}}')
 [ "$ACTUAL" = "{stock_sha}" ] || {{ echo "SHA256 mismatch: $ACTUAL != {stock_sha}"; exit 2; }}
 SLOT=$(fastboot getvar current-slot 2>&1 | awk '/current-slot:/ {{print $2}}')
@@ -320,10 +416,26 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manifest", type=Path, required=True, help="Path to manifest.json from build_m3_aprime.py")
     ap.add_argument("--backup-boot-gz", type=Path, default=None, help="Optional backup boot_b.img.gz to cross-verify")
+    ap.add_argument("--backup-boot-raw", type=Path, default=None, help="Optional raw 192 MiB stock boot_b.stock.img to cross-verify")
+    ap.add_argument("--backup-dir", type=Path, default=None, help="Optional backup dir with stock boot_a/boot_b/recovery_b trio")
+    ap.add_argument("--require-backup", action="store_true", help="Refuse unless stock rollback backup verification passes")
+    ap.add_argument("--delivery-gate-audit", type=Path, default=None, help="Optional zizhan-delivery-gate-audit-v1 JSON report")
+    ap.add_argument("--carbon-signoff-note", default=None, help="Explicit Carbon frame-by-frame visual signoff file or ID")
+    ap.add_argument("--require-delivery-unlock", action="store_true", help="Hard-block unless Carbon delivery gate is unlocked")
     ap.add_argument("--no-sha", action="store_true", help="Skip full 192 MiB SHA256 pass (header/CRC checks still run)")
     ap.add_argument("--emit-scripts", type=Path, default=None, help="Directory to write gated attended scripts")
     a = ap.parse_args()
-    summary = verify_m3_package(a.manifest, a.backup_boot_gz, check_sha=not a.no_sha)
+    summary = verify_m3_package(
+        a.manifest,
+        a.backup_boot_gz,
+        check_sha=not a.no_sha,
+        backup_boot_raw=a.backup_boot_raw,
+        backup_dir=a.backup_dir,
+        require_backup=a.require_backup,
+        delivery_gate_audit=a.delivery_gate_audit,
+        carbon_signoff_note=a.carbon_signoff_note,
+        require_delivery_unlock=a.require_delivery_unlock,
+    )
     if a.emit_scripts:
         emit_scripts(a.emit_scripts, a.manifest, summary)
         summary["emitted_scripts"] = [str(a.emit_scripts / "run-m3-ram-test.sh"), str(a.emit_scripts / "rollback-boot-b.sh")]

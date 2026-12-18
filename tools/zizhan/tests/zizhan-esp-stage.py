@@ -173,6 +173,161 @@ class ZizhanEspStageTests(unittest.TestCase):
             mpath.write_text(json.dumps(orig_manifest), encoding="utf-8")
             self.assertEqual(len(mod.verify_esp_tree(out)["files"]), 3)
 
+    def test_rq4_esp_limits_strict_macho_menu_efi_idempotency_and_gates(self):
+        import json
+        import struct
+
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="zizhan-esp-rq4-") as td:
+            base = Path(td)
+            kern_good = base / "mach.good"
+            kern_bad = base / "mach.bad"
+            full_adt = base / "full.adt"
+            kern_good.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x11" * 8192)
+            kern_bad.write_bytes(b"NOTM" + b"\x11" * 8192)
+            full_adt.write_bytes(b"\x00" * 642312)
+
+            # Build valid PE32+ ARM64 EFI_APPLICATION ZizhanMenu.efi
+            efi_buf = bytearray(0x400)
+            efi_buf[0:2] = b"MZ"
+            struct.pack_into("<I", efi_buf, 0x3C, 0x80)
+            efi_buf[0x80:0x84] = b"PE\x00\x00"
+            struct.pack_into("<H", efi_buf, 0x84, 0xAA64)
+            struct.pack_into("<H", efi_buf, 0x80 + 20, 240)
+            struct.pack_into("<H", efi_buf, 0x80 + 24, 0x20B)
+            struct.pack_into("<H", efi_buf, 0x80 + 24 + 68, 10)
+            menu_efi = base / "ZizhanMenu.efi"
+            menu_efi.write_bytes(bytes(efi_buf))
+
+            # 1. Partition size budget overflow must fail BEFORE creating output dir
+            with self.assertRaisesRegex(ValueError, "exceeds partition limit"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-over",
+                    kernel_path=kern_good,
+                    adt_path=full_adt,
+                    boot_args="keepsyms=1 pong_autoreset=300",
+                    max_esp_bytes=100_000,
+                )
+            self.assertFalse((base / "out-over").exists())
+
+            # 2. strict_macho rejects non-Mach-O kernel
+            with self.assertRaisesRegex(ValueError, "Mach-O magic"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-badmacho",
+                    kernel_path=kern_bad,
+                    adt_path=full_adt,
+                    boot_args="keepsyms=1 pong_autoreset=300",
+                    strict_macho=True,
+                )
+            self.assertFalse((base / "out-badmacho").exists())
+
+            # 3. Symlinked kernel input rejected
+            kern_sym = base / "kern.sym"
+            kern_sym.symlink_to(kern_good)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-sym",
+                    kernel_path=kern_sym,
+                    adt_path=full_adt,
+                    boot_args="keepsyms=1 pong_autoreset=300",
+                )
+
+            # 4. Stage with menu_efi + strict_macho -> verify -> re-stage idempotently
+            out = base / "out-idem"
+            m1 = mod.stage_esp_tree(
+                output_dir=out,
+                kernel_path=kern_good,
+                adt_path=full_adt,
+                boot_args="keepsyms=1 pong_autoreset=300",
+                menu_efi=menu_efi,
+                strict_macho=True,
+            )
+            self.assertEqual(len(m1["files"]), 4)
+            self.assertIn("EFI/UniXNU/ZizhanMenu.efi", m1["files"])
+            snap1 = (out / "esp-manifest.json").read_bytes()
+            m2 = mod.stage_esp_tree(
+                output_dir=out,
+                kernel_path=kern_good,
+                adt_path=full_adt,
+                boot_args="keepsyms=1 pong_autoreset=300",
+                menu_efi=menu_efi,
+                strict_macho=True,
+            )
+            self.assertEqual((out / "esp-manifest.json").read_bytes(), snap1)
+            self.assertEqual((out / "EFI/UniXNU/kernel.macho").stat().st_mode & 0o777, 0o644)
+            self.assertEqual(list(out.rglob("*.tmp")), [])
+            mod.verify_esp_tree(out, strict_macho=True, strict_no_extra=True)
+
+            # Re-staging without menu_efi cleans stale ZizhanMenu.efi so strict_no_extra still passes
+            mod.stage_esp_tree(
+                output_dir=out,
+                kernel_path=kern_good,
+                adt_path=full_adt,
+                boot_args="keepsyms=1 pong_autoreset=300",
+                strict_macho=True,
+            )
+            self.assertFalse((out / "EFI/UniXNU/ZizhanMenu.efi").exists())
+            mod.verify_esp_tree(out, strict_macho=True, strict_no_extra=True)
+
+            # Untracked rogue file caught by strict_no_extra
+            (out / "EFI/UniXNU/rogue.bin").write_bytes(b"oops")
+            with self.assertRaisesRegex(ValueError, "untracked file"):
+                mod.verify_esp_tree(out, strict_no_extra=True)
+            (out / "EFI/UniXNU/rogue.bin").unlink()
+
+            # verify_esp_tree catches max_esp_bytes overflow
+            with self.assertRaisesRegex(ValueError, "exceeds partition limit"):
+                mod.verify_esp_tree(out, max_esp_bytes=100_000)
+
+            # 5. Carbon delivery gate hard block & unlock
+            audit_p = base / "audit.json"
+            audit_p.write_text(json.dumps({
+                "schema": "zizhan-delivery-gate-audit-v1",
+                "machine_verdict": "MACHINE_PASS",
+                "blocking_failure_count": 0,
+                "blocking_failures": [],
+                "carbon_visual_signoff_required": True,
+                "visual_review_png_count": 2,
+                "visual_review_pngs": [{"path": "1.png"}, {"path": "2.png"}],
+                "waves": {"wave1_obs15_16": {"ok": True}, "wave2_delivery": {"ok": True}},
+                "out_dir_audit": {"ok": True},
+            }), encoding="utf-8")
+
+            # Missing signoff note under require_delivery_unlock -> BLOCKED & no dir created
+            with self.assertRaisesRegex(ValueError, "BLOCKED_BY_CARBON_DELIVERY_GATE"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-blocked",
+                    kernel_path=kern_good,
+                    adt_path=full_adt,
+                    boot_args="keepsyms=1 pong_autoreset=300",
+                    delivery_gate_audit=audit_p,
+                    require_delivery_unlock=True,
+                )
+            self.assertFalse((base / "out-blocked").exists())
+
+            # With valid Carbon signoff note -> unlocks cleanly
+            m_ok = mod.stage_esp_tree(
+                output_dir=base / "out-unlocked",
+                kernel_path=kern_good,
+                adt_path=full_adt,
+                boot_args="keepsyms=1 pong_autoreset=300",
+                delivery_gate_audit=audit_p,
+                carbon_signoff_note="CARBON-GATE4-2026-12-18-PASS",
+                require_delivery_unlock=True,
+            )
+            self.assertTrue(m_ok["delivery_gate"]["unlocked"])
+
+            # 6. Missing rollback backups under require_rollback_backups -> blocked before writes
+            with self.assertRaisesRegex(ValueError, "incomplete stock rollback backups"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-nobk",
+                    kernel_path=kern_good,
+                    adt_path=full_adt,
+                    boot_args="keepsyms=1 pong_autoreset=300",
+                    require_rollback_backups=True,
+                )
+            self.assertFalse((base / "out-nobk").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

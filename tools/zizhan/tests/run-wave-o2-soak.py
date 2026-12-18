@@ -242,6 +242,88 @@ class TestRunWaveO2Soak(unittest.TestCase):
         self.assertFalse(rep_kill["o2_soak_verdict"]["ok"])
         self.assertFalse(rep_kill["o2_soak_verdict"]["checks"]["zero_regression_and_klog_doctor_ok"])
 
+        # 7. audio_hal_bindfs_failed (result=-1 errno=1) -> HARD FAIL + audio_timeline reports hal_not_mounted
+        bindfs_fail_klog = (
+            "Pong init: Darwin24 board HAL view result=-1 errno=1\n" + _healthy_klog()
+        )
+        rep_bindfs_fail = _run_mock(bindfs_fail_klog)
+        self.assertFalse(rep_bindfs_fail["o2_soak_verdict"]["ok"])
+        self.assertFalse(rep_bindfs_fail["o2_soak_verdict"]["checks"]["zero_regression_and_klog_doctor_ok"])
+        self.assertTrue(rep_bindfs_fail["o2_soak_verdict"]["details"]["audio_hal_bindfs_failed"])
+        self.assertEqual(rep_bindfs_fail["o2_soak_verdict"]["details"]["audio_hal_bindfs_failed_count"], 1)
+        self.assertIn("audio_hal_bindfs_failed", rep_bindfs_fail["o2_soak_verdict"]["details"]["failed_redlines"])
+        self.assertTrue(rep_bindfs_fail["audio_timeline"]["ok"])
+        self.assertFalse(rep_bindfs_fail["audio_timeline"]["bindfs_ok"])
+        self.assertEqual(rep_bindfs_fail["audio_timeline"]["verdict"], "hal_not_mounted")
+
+        # 8. Healthy bindfs (result=0 errno=0) + HAL loaded -> PASS and non-blocking read-only audio_timeline telemetry
+        bindfs_ok_klog = (
+            "Pong init: Darwin24 board HAL view result=0 errno=0\n"
+            "ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
+            "ZizhanAudio HAL: AudioServerPlugIn initialized connected=1\n"
+            + _healthy_klog()
+        )
+        rep_bindfs_ok = _run_mock(bindfs_ok_klog)
+        self.assertTrue(rep_bindfs_ok["o2_soak_verdict"]["ok"], rep_bindfs_ok["o2_soak_verdict"])
+        self.assertFalse(rep_bindfs_ok["o2_soak_verdict"]["details"]["audio_hal_bindfs_failed"])
+        self.assertEqual(rep_bindfs_ok["o2_soak_verdict"]["details"]["audio_hal_bindfs_failed_count"], 0)
+        self.assertTrue(rep_bindfs_ok["audio_timeline"]["ok"])
+        self.assertTrue(rep_bindfs_ok["audio_timeline"]["bindfs_ok"])
+        self.assertTrue(rep_bindfs_ok["audio_timeline"]["hal_loaded"])
+        self.assertEqual(rep_bindfs_ok["audio_timeline"]["verdict"], "no_playback_exercised")
+
+    def test_audio_hal_bindfs_defense_in_depth_and_timeline_fault_isolation(self) -> None:
+        mod = _load_mod()
+        # Defense-in-depth: klog_stats audio_hal_bindfs_failed_count > 0 fails verdict even if doctor_report is stubbed PASS
+        klog_stats = mod.analyze_o2_soak_klog(
+            "Pong init: Darwin24 board HAL view result=-1 errno=1\n" + _healthy_klog()
+        )
+        self.assertTrue(klog_stats["audio_hal_bindfs_failed"])
+        self.assertEqual(klog_stats["audio_hal_bindfs_result"], -1)
+        self.assertEqual(klog_stats["audio_hal_bindfs_errno"], 1)
+        verdict = mod.evaluate_o2_soak_verdict(
+            klog_stats=klog_stats,
+            fold_cycles=[{"ok": True}] * 5,
+            expected_fold_cycles=5,
+            touch_report={
+                "commands_ok": True,
+                "letterbox_no_bounce_ok": True,
+                "post_touch_hold_ok": True,
+                "shots_ok": True,
+                "ui_changed_on_swipe": True,
+            },
+            apps_report={
+                "notes_shot_ok": True,
+                "home_after_notes_ok": True,
+                "settings_shot_ok": True,
+                "home_after_settings_ok": True,
+                "notes_distinct_from_home": True,
+                "settings_distinct_from_home": True,
+            },
+            sleep_cycles=[{"ok": True}] * 2,
+            expected_sleep_cycles=2,
+            sb_execs_before=0,
+            sb_execs_after=0,
+            final_unfold_ok=True,
+            health_rc=0,
+            health_text="verdict=PASS",
+            doctor_report={"overall_verdict": "PASS", "redlines": {"total_redline_hits": 0}},
+        )
+        self.assertFalse(verdict["ok"])
+        self.assertFalse(verdict["checks"]["zero_regression_and_klog_doctor_ok"])
+        self.assertTrue(verdict["details"]["audio_hal_bindfs_failed"])
+        self.assertIn("audio_hal_bindfs_failed", verdict["details"]["failed_redlines"])
+
+        # Fault isolation: unexpected error in optional zizhan-audio-timeline never raises
+        with tempfile.TemporaryDirectory() as td:
+            def _boom(_name: str):
+                raise RuntimeError("simulated timeline failure")
+
+            tl = mod.run_audio_timeline_telemetry(out_dir=Path(td), load_module_fn=_boom)
+            self.assertFalse(tl["ok"])
+            self.assertEqual(tl["verdict"], "error")
+            self.assertIn("simulated timeline failure", tl["warning"])
+
     def test_dry_run_if_default_image_present(self) -> None:
         mod = _load_mod()
         src = Path(os.environ.get("ZIZHAN_SRC", str(ROOT.parent)))

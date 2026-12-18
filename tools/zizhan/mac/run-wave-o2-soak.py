@@ -358,8 +358,83 @@ def parse_status_text(txt: str) -> dict[str, Any]:
     }
 
 
+RE_AUDIO_HAL_BINDFS_FAIL = re.compile(
+    r"Pong init:\s+Darwin24 board HAL view\s+"
+    r"(?:result=(?:-[1-9]\d*|[1-9]\d*)\b|result=0\s+errno=[1-9]\d*\b)"
+)
+RE_AUDIO_HAL_BINDFS_LINE = re.compile(
+    r"Pong init:\s+Darwin24 board HAL view\s+result=(-?\d+)\s+errno=(\d+)"
+)
+
+
+def run_audio_timeline_telemetry(
+    *,
+    out_dir: Path,
+    klog_path: Path | None = None,
+    load_module_fn: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Optional read-only zizhan-audio-timeline.py telemetry emitter (fault-isolated)."""
+    loader = load_module_fn or _load_sibling_module
+    try:
+        tl_mod = loader("zizhan-audio-timeline.py")
+        target: Path | None = None
+        if klog_path is not None and klog_path.is_file() and klog_path.parent != out_dir:
+            target = klog_path
+        elif out_dir.is_dir():
+            try:
+                tl_mod.discover_klog_files(out_dir)
+                target = out_dir
+            except FileNotFoundError:
+                target = klog_path if (klog_path is not None and klog_path.is_file()) else None
+        elif klog_path is not None and klog_path.is_file():
+            target = klog_path
+
+        if target is None:
+            raise FileNotFoundError(f"no klog input available for audio timeline in {out_dir.name}")
+
+        report = tl_mod.analyze_path(target)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(out_dir / "audio-timeline.json", report)
+
+        hm = report.get("hal_mount") or {}
+        ds = report.get("daemon_summary") or {}
+        pp = report.get("play_problems") or {}
+        dg = report.get("diagnosis") or {}
+        return {
+            "ok": True,
+            "artifact": "audio-timeline.json",
+            "verdict": dg.get("verdict"),
+            "bindfs_ok": bool(hm.get("bindfs_ok")),
+            "hal_loaded": bool(hm.get("audio_hal_loaded")),
+            "routing_mode": hm.get("routing_mode"),
+            "playback_startio_pass": int(ds.get("playback_pass_count") or 0),
+            "playback_stereo_pass": int(ds.get("playback_stereo_pass_count") or 0),
+            "max_playback_nonzero_pcm": int(ds.get("max_playback_nonzero") or 0),
+            "decode_clock_stall_pairs": int(pp.get("decode_clock_stall_pairs") or 0),
+            "severe_block_count": int(pp.get("severe_block_count") or 0),
+            "reasons": list(dg.get("reasons") or []),
+        }
+    except Exception as exc:
+        print(f"[audio-timeline-warn] {exc}", flush=True)
+        return {
+            "ok": False,
+            "artifact": "audio-timeline.json",
+            "warning": str(exc),
+            "verdict": "error",
+            "bindfs_ok": False,
+            "hal_loaded": False,
+            "routing_mode": None,
+            "playback_startio_pass": 0,
+            "playback_stereo_pass": 0,
+            "max_playback_nonzero_pcm": 0,
+            "decode_clock_stall_pairs": 0,
+            "severe_block_count": 0,
+            "reasons": [f"audio_timeline_error:{exc}"],
+        }
+
+
 def analyze_o2_soak_klog(klog: str) -> dict[str, Any]:
-    """Extend DU-812 O-2 klog telemetry with multi-fold, touch, and deep-sleep metrics."""
+    """Extend DU-812 O-2 klog telemetry with multi-fold, touch, deep-sleep, and audio HAL bindfs metrics."""
     o2_mod = _load_sibling_module("run-wave-outer-o2.py")
     base = o2_mod.analyze_o2_klog(klog)
     hp_vals = base.get("hotplug_connected_values") or []
@@ -388,6 +463,10 @@ def analyze_o2_soak_klog(klog: str) -> dict[str, Any]:
             klog,
         )
     )
+    bindfs_fail_hits = len(RE_AUDIO_HAL_BINDFS_FAIL.findall(klog))
+    bindfs_lines = list(RE_AUDIO_HAL_BINDFS_LINE.finditer(klog))
+    bindfs_result = int(bindfs_lines[-1].group(1)) if bindfs_lines else None
+    bindfs_errno = int(bindfs_lines[-1].group(2)) if bindfs_lines else None
     return {
         **base,
         "hotplug_connected_1_count": hp_vals.count(1),
@@ -402,6 +481,10 @@ def analyze_o2_soak_klog(klog: str) -> dict[str, Any]:
         "outer_touch_posted_total": touch_posted_total,
         "folded_sleep_off_count": folded_sleep_off,
         "folded_wake_desktop_count": folded_wake_desktop,
+        "audio_hal_bindfs_failed": bindfs_fail_hits > 0,
+        "audio_hal_bindfs_failed_count": bindfs_fail_hits,
+        "audio_hal_bindfs_result": bindfs_result,
+        "audio_hal_bindfs_errno": bindfs_errno,
     }
 
 
@@ -477,14 +560,29 @@ def evaluate_o2_soak_verdict(
 
     health_fail = (health_rc != 0) or bool(re.search(r"verdict\s*[:=]\s*FAIL\b", health_text or "", re.IGNORECASE))
     doc_verdict = str((doctor_report or {}).get("overall_verdict") or (doctor_report or {}).get("verdict") or "UNKNOWN")
-    doc_redlines = int(((doctor_report or {}).get("redlines") or {}).get("total_redline_hits", -1))
-    klog_doctor_ok = (doc_verdict == "PASS") and (doc_redlines == 0)
+    doc_rl = (doctor_report or {}).get("redlines") or {}
+    doc_redlines = int(doc_rl.get("total_redline_hits", -1))
+    doc_cats = doc_rl.get("categories") or {}
+    failed_redlines = [
+        name
+        for name, info in doc_cats.items()
+        if isinstance(info, dict) and int(info.get("count") or 0) > 0
+    ]
+    doc_bindfs_cnt = int(((doc_cats.get("audio_hal_bindfs_failed") or {}).get("count") or 0))
+    doc_bindfs_flag = bool(((doctor_report or {}).get("audio_hal") or {}).get("bindfs_failed"))
+    klog_bindfs_cnt = int(klog_stats.get("audio_hal_bindfs_failed_count", 0))
+    audio_hal_bindfs_failed_count = max(klog_bindfs_cnt, doc_bindfs_cnt, 1 if doc_bindfs_flag else 0)
+    audio_hal_bindfs_failed = audio_hal_bindfs_failed_count > 0
+    if audio_hal_bindfs_failed and "audio_hal_bindfs_failed" not in failed_redlines:
+        failed_redlines.append("audio_hal_bindfs_failed")
+    klog_doctor_ok = (doc_verdict == "PASS") and (doc_redlines == 0) and (not audio_hal_bindfs_failed)
 
     zero_regression_ok = (
         int(klog_stats.get("o3_backboardd_kills", 0)) == 0
         and sb_execs_after == sb_execs_before
         and final_unfold_ok
         and (not health_fail)
+        and (not audio_hal_bindfs_failed)
         and klog_doctor_ok
     )
 
@@ -507,6 +605,9 @@ def evaluate_o2_soak_verdict(
             "folded_wake_desktop_count": int(klog_stats.get("folded_wake_desktop_count", 0)),
             "klog_doctor_verdict": doc_verdict,
             "klog_doctor_redline_hits": doc_redlines,
+            "audio_hal_bindfs_failed": audio_hal_bindfs_failed,
+            "audio_hal_bindfs_failed_count": audio_hal_bindfs_failed_count,
+            "failed_redlines": failed_redlines,
             "sb_execs_delta": sb_execs_after - sb_execs_before,
         },
     }
@@ -792,7 +893,8 @@ def run_o2_soak_session(
 
     klog_p = zctl_fn(host, "log", "--since", "0", timeout=40)
     klog_text = getattr(klog_p, "stdout", "") or ""
-    (out_dir / "klog-o2-soak.txt").write_text(klog_text, encoding="utf-8", errors="replace")
+    klog_path = out_dir / "klog-o2-soak.txt"
+    klog_path.write_text(klog_text, encoding="utf-8", errors="replace")
     rep["klog_bytes"] = len(klog_text)
 
     doctor_mod = _load_sibling_module("zizhan-klog-doctor.py")
@@ -801,7 +903,9 @@ def run_o2_soak_session(
     rep["klog_doctor"] = {
         "verdict": doctor_rep.get("overall_verdict") or doctor_rep.get("verdict"),
         "redlines": doctor_rep.get("redlines"),
+        "audio_hal": doctor_rep.get("audio_hal"),
     }
+    rep["audio_timeline"] = run_audio_timeline_telemetry(out_dir=out_dir, klog_path=klog_path)
 
     klog_stats = analyze_o2_soak_klog(klog_text)
     rep["o2_soak_klog"] = klog_stats

@@ -416,6 +416,202 @@ class RunSoak60Tests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_audio_hal_bindfs_failed_hard_gate_and_audio_timeline_telemetry(self) -> None:
+        mod = _load_mod("run_soak60_audio_gate", SCRIPT)
+        # 1. Direct fallback & fault-isolation unit checks
+        fallback = mod.extract_klog_doctor_summary(
+            None,
+            "Darwin Kernel Version 24.6.0\nPong init: Darwin24 board HAL view result=-1 errno=1\n",
+        )
+        self.assertTrue(fallback["audio_hal_bindfs_failed"])
+        self.assertEqual(fallback["audio_hal_bindfs_failed_count"], 1)
+        self.assertIn("audio_hal_bindfs_failed", fallback["klog_doctor_failed_redlines"])
+
+        with tempfile.TemporaryDirectory() as td:
+            def _boom():
+                raise RuntimeError("simulated soak60 timeline failure")
+
+            tl_err = mod.run_audio_timeline_telemetry(out_dir=Path(td), load_module_fn=_boom)
+            self.assertFalse(tl_err["ok"])
+            self.assertEqual(tl_err["verdict"], "error")
+            self.assertIn("simulated soak60 timeline failure", tl_err["warning"])
+
+        # 2. End-to-end mock HTTP server: bindfs fail -> exit 1 + clean reboot-android; healthy bindfs -> exit 0
+        state = {
+            "token": "mock-soak60-audio-token-0123456789abcdef",
+            "zc_tag": 300,
+            "reboot_requested": False,
+            "klog_payload": b"",
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def _auth(self) -> bool:
+                if self.headers.get("Authorization") != f"Bearer {state['token']}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return False
+                return True
+
+            def do_GET(self) -> None:
+                if not self._auth():
+                    return
+                if self.path.startswith("/api/status"):
+                    state["zc_tag"] += 10
+                    body = json.dumps({
+                        "ok": True,
+                        "uptime_ms": 60000,
+                        "inner_display_pwr": 1,
+                        "lid_closed": 0,
+                        "batt_soc_pct": 98,
+                        "batt_mv": 4360,
+                        "batt_ma": -90,
+                        "cpu_thermal_lvl": 0,
+                        "gpu_thermal_lvl": 0,
+                        "zc_flipped_tag": state["zc_tag"],
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/api/klog"):
+                    if "since=0" in self.path:
+                        payload = state["klog_payload"]
+                        self.send_response(200)
+                        self.send_header("X-Zizhan-Next-Seq", str(len(payload)))
+                        self.send_header("X-Zizhan-Total-Seq", str(len(payload)))
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    else:
+                        self.send_response(200)
+                        self.send_header("X-Zizhan-Next-Seq", "0")
+                        self.send_header("X-Zizhan-Total-Seq", "0")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+                if self.path.startswith("/api/screenshot"):
+                    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 600
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                if not self._auth():
+                    return
+                if self.path.startswith("/api/reboot"):
+                    state["reboot_requested"] = True
+                body = b'{"ok":true}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tok_f = root / "work/.zizhan-dbg-token"
+                tok_f.parent.mkdir(parents=True)
+                tok_f.write_text(state["token"] + "\n", encoding="utf-8")
+                env = dict(os.environ, ZIZHAN_SRC=str(root))
+
+                # 2a. Phase 91 Step 1 signature: bindfs result=-1 errno=1 -> HARD FAIL (rc=1) + clean Android reboot
+                state["reboot_requested"] = False
+                state["klog_payload"] = (
+                    b"Darwin Kernel Version 24.6.0\n"
+                    b"Pong init: Darwin24 board HAL view result=-1 errno=1\n"
+                    b"ZIZHAN_STANDBY_BW: sleep-sync-boost -> MM0=6247d09f:1\n"
+                )
+                out_fail = root / "bindfs-fail"
+                r_fail = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT),
+                        "--host", "127.0.0.1",
+                        "--port", str(port),
+                        "--token-file", str(tok_f),
+                        "--rounds", "1",
+                        "--round-s", "0.05",
+                        "--app-dwell-s", "0",
+                        "--post-stop-s", "0",
+                        "--sleep-wait-s", "0",
+                        "--reconnect-timeout-s", "1.0",
+                        "--hb-interval-s", "0.02",
+                        "--reboot-android",
+                        "--out-dir", str(out_fail),
+                    ],
+                    env=env, capture_output=True, text=True, check=False, timeout=30,
+                )
+                self.assertEqual(r_fail.returncode, 1, r_fail.stdout + r_fail.stderr)
+                self.assertTrue(state["reboot_requested"], "must still return device to Android on redline failure")
+                rep_fail = json.loads((out_fail / "soak60-report.json").read_text(encoding="utf-8"))
+                self.assertEqual(rep_fail["klog_doctor_verdict"], "FAIL")
+                self.assertGreaterEqual(rep_fail["klog_doctor_redline_hits"], 1)
+                self.assertTrue(rep_fail["audio_hal_bindfs_failed"])
+                self.assertEqual(rep_fail["audio_hal_bindfs_failed_count"], 1)
+                self.assertIn("audio_hal_bindfs_failed", rep_fail["klog_doctor_failed_redlines"])
+                self.assertTrue((out_fail / "audio-timeline.json").is_file())
+                self.assertTrue(rep_fail["audio_timeline"]["ok"])
+                self.assertFalse(rep_fail["audio_timeline"]["bindfs_ok"])
+                self.assertEqual(rep_fail["audio_timeline"]["verdict"], "hal_not_mounted")
+                md_fail = (out_fail / "soak60-report.md").read_text(encoding="utf-8")
+                self.assertIn("audio_hal_bindfs_failed=True", md_fail)
+
+                # 2b. Healthy bindfs (result=0 errno=0) + factory accepted -> PASS (rc=0) + non-blocking audio_timeline
+                state["reboot_requested"] = False
+                state["klog_payload"] = (
+                    b"Darwin Kernel Version 24.6.0\n"
+                    b"Pong init: Darwin24 board HAL view result=0 errno=0\n"
+                    b"ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
+                    b"ZizhanAudio HAL: AudioServerPlugIn initialized connected=1\n"
+                    b"ZIZHAN_STANDBY_BW: sleep-sync-boost -> MM0=6247d09f:1\n"
+                )
+                out_ok = root / "bindfs-ok"
+                r_ok = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT),
+                        "--host", "127.0.0.1",
+                        "--port", str(port),
+                        "--token-file", str(tok_f),
+                        "--rounds", "1",
+                        "--round-s", "0.05",
+                        "--app-dwell-s", "0",
+                        "--post-stop-s", "0",
+                        "--sleep-wait-s", "0",
+                        "--reconnect-timeout-s", "1.0",
+                        "--hb-interval-s", "0.02",
+                        "--out-dir", str(out_ok),
+                    ],
+                    env=env, capture_output=True, text=True, check=False, timeout=30,
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+                rep_ok = json.loads((out_ok / "soak60-report.json").read_text(encoding="utf-8"))
+                self.assertEqual(rep_ok["klog_doctor_verdict"], "PASS")
+                self.assertEqual(rep_ok["klog_doctor_redline_hits"], 0)
+                self.assertFalse(rep_ok["audio_hal_bindfs_failed"])
+                self.assertEqual(rep_ok["audio_hal_bindfs_failed_count"], 0)
+                self.assertTrue((out_ok / "audio-timeline.json").is_file())
+                self.assertTrue(rep_ok["audio_timeline"]["ok"])
+                self.assertTrue(rep_ok["audio_timeline"]["bindfs_ok"])
+                self.assertTrue(rep_ok["audio_timeline"]["hal_loaded"])
+                self.assertEqual(rep_ok["audio_timeline"]["verdict"], "no_playback_exercised")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

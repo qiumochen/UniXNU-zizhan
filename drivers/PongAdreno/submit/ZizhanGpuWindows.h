@@ -13,12 +13,14 @@
  *   - SBRendererService (Control Center material/blur) landed in a 128 MiB slot, peak 126 of 128 MiB and
  *                    "surface import refused: no-copy buffer: OutOfMemory(Device)" 0.3 s after connecting.
  * The address space is unchanged (the wider IOVA context stays rejected, see PongAdrenoCp.cpp); this only
- * moves unused backboardd space to the two clients that actually ran out:
+ * moves unused backboardd / SBRendererService headroom to the clients that actually ran out (F-01/F-03a,
+ * Phase 89 36-slot expansion, and DU-176 Plan A Maps 384 MiB promotion):
  *
- *   slot 0      640 MiB  backboardd (render server; 1.74x its largest recorded peak 367 MiB, +273 MiB headroom)
+ *   slot 0      576 MiB  backboardd (render server; 1.57x its largest recorded peak 367 MiB, +209 MiB headroom)
  *   slot 1      512 MiB  WebKit GPU process first (recorded peak 459 MiB)
- *   slot 2      320 MiB  SBRendererService first (1.76x its largest recorded peak 182 MiB across 1,029 closes)
- *   slots 3-4   256 MiB  2x heavy foreground apps (Photos + Maps concurrent residency)
+ *   slot 2      256 MiB  SBRendererService first (1.41x its largest recorded peak 182 MiB across 1,029 closes, >2x 12-02 peak 126 MiB)
+ *   slot 3      384 MiB  KindMaps first (Maps VectorKit; DU-176 fixes Phase 85 peak 255/256 MiB Metal OOM SIGABRT)
+ *   slot 4      256 MiB  KindHeavy first (Photos / MobileSlideShow; concurrent residency with Maps)
  *   slots 5-7   128 MiB  3x foreground ordinary / widget-renderer apps first (SpringBoard, WidgetRenderer-Default,
  *                        third-party heavy; Phase 89 fixes Gate #3 WidgetRenderer 63/64 MiB SIGSEGV)
  *   slots 8-13   64 MiB  6x ordinary foreground apps (Camera, WeChat, KumoneIOS, SenPlayer, MobileSafari, Bilibili)
@@ -27,10 +29,10 @@
  *   slots 22-35  32 MiB  14x background widgets/daemons (KindDaemon: cameracaptured, PhotosPoster/Relive,
  *                        FitnessWidget, PosterBoard, InputUI, Spotlight, MapKit, mediaplaybackd, MediaRemoteUI)
  *
- * Total = 640 + 512 + 320 + 2*256 + 3*128 + 6*64 + 8*48 + 14*32 = 3584 MiB ([0x20000000, 0x100000000),
- * exact 16 MiB aligned, disjoint). Phase 89 raises concurrency 26 -> 36 (+38.5%) inside the exact same
- * 32-bit IOVA aperture so the 18-app + Safari + Bilibili + Camera + Photos + MediaRemoteUI workload never
- * hits kIOReturnNoSpace (0xe00002d5). Pure constants and picker: host-tested by zizhan-gpu-windows.cpp. */
+ * Total = 576 + 512 + 256 + 384 + 256 + 3*128 + 6*64 + 8*48 + 14*32 = 3584 MiB ([0x20000000, 0x100000000),
+ * exact 16 MiB aligned, disjoint). Keeps full 36-slot concurrency inside the exact same 32-bit IOVA aperture
+ * so the 18-app + Safari + Bilibili + Camera + Photos + Maps + MediaRemoteUI workload never hits
+ * kIOReturnNoSpace (0xe00002d5). Pure constants and picker: host-tested by zizhan-gpu-windows.cpp. */
 #ifndef ZIZHAN_GPU_WINDOWS_H
 #define ZIZHAN_GPU_WINDOWS_H
 
@@ -43,11 +45,11 @@ constexpr unsigned long long kApertureStart = 0x20000000ull;   /* below: CP/firm
 constexpr unsigned long long kApertureEnd = 0x100000000ull;    /* 32-bit IOVA context */
 
 constexpr Window kWindows[kSlots] = {
-    {0x20000000ull, 0x28000000ull},   /* 0: backboardd, 640 MiB */
-    {0x48000000ull, 0x20000000ull},   /* 1: WebKit GPU, 512 MiB */
-    {0x68000000ull, 0x14000000ull},   /* 2: SBRendererService, 320 MiB */
-    {0x7C000000ull, 0x10000000ull},   /* 3..4: 2x 256 MiB (KindHeavy: Photos + Maps) */
-    {0x8C000000ull, 0x10000000ull},
+    {0x20000000ull, 0x24000000ull},   /* 0: backboardd, 576 MiB */
+    {0x44000000ull, 0x20000000ull},   /* 1: WebKit GPU, 512 MiB */
+    {0x64000000ull, 0x10000000ull},   /* 2: SBRendererService, 256 MiB */
+    {0x74000000ull, 0x18000000ull},   /* 3: KindMaps (Maps VectorKit), 384 MiB (DU-176) */
+    {0x8C000000ull, 0x10000000ull},   /* 4: KindHeavy (Photos / MobileSlideShow), 256 MiB */
     {0x9C000000ull, 0x08000000ull},   /* 5..7: 3x 128 MiB (SpringBoard, WidgetRenderer, foreground) */
     {0xA4000000ull, 0x08000000ull},
     {0xAC000000ull, 0x08000000ull},
@@ -80,7 +82,15 @@ constexpr Window kWindows[kSlots] = {
     {0xFC000000ull, 0x02000000ull},
     {0xFE000000ull, 0x02000000ull}};
 
-enum Kind : unsigned { KindOther = 0, KindWeb = 1, KindRenderer = 2, KindLight = 3, KindHeavy = 4, KindDaemon = 5 };
+enum Kind : unsigned {
+    KindOther = 0,
+    KindWeb = 1,
+    KindRenderer = 2,
+    KindLight = 3,
+    KindHeavy = 4,
+    KindDaemon = 5,
+    KindMaps = 6
+};
 
 /* Search orders (slot 0 is the render server's and is decided by the caller). */
 constexpr unsigned char kOrderOther[kSlots - 1] = {
@@ -93,16 +103,21 @@ constexpr unsigned char kOrderDaemon[kSlots - 1] = {
     22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 14, 15, 16, 17, 18, 19, 20, 21,
     8, 9, 10, 11, 12, 13, 5, 6, 7, 4, 3, 2, 1};
 constexpr unsigned char kOrderWeb[kSlots - 1] = {
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    1, 2, 4, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
     22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35};
 constexpr unsigned char kOrderRenderer[kSlots - 1] = {
-    2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    2, 1, 4, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
     22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35};
-/* Heavy native graphics apps (Photos/MobileSlideShow, Maps) search both 256 MiB slots 3..4
- * first so Photos and Maps can stay resident concurrently without forcing either into a 128/64 MiB
- * slot (Phase 77 DU-176 klog: Maps peaked at 127 of 128 MiB -> VectorKit null buffer SIGABRT). */
-constexpr unsigned char kOrderHeavy[kSlots - 1] = {
+/* Heavy native graphics apps:
+ * - Maps (KindMaps, DU-176): searches dedicated 384 MiB slot 3 first (Phase 85 klog: Maps[373] peaked
+ *   at 255 of 256 MiB -> VectorKit null buffer SIGABRT), then 256 MiB slot 4.
+ * - Photos / MobileSlideShow (KindHeavy): searches 256 MiB slot 4 first so launching Photos before Maps
+ *   never steals slot 3 (384 MiB), then falls back to slot 3 (384 MiB). */
+constexpr unsigned char kOrderMaps[kSlots - 1] = {
     3, 4, 5, 6, 7, 2, 1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35};
+constexpr unsigned char kOrderHeavy[kSlots - 1] = {
+    4, 3, 5, 6, 7, 2, 1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
     22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35};
 
 /* name is proc_selfname (NUL terminated, possibly truncated); prefix match on at most max bytes. */
@@ -144,11 +159,14 @@ static inline Kind kindOf(const char *name)
     if (hasPrefix(name, "SBRendererServic", 16)) {
         return KindRenderer;
     }
-    /* Heavy foreground native Metal apps (exact names so PhotosPoster / PhotosReliveWidget stay KindLight).
-     * Camera stays KindOther (verified smooth in 64 MiB) so Photos/Maps keep priority on 256 MiB slot 3. */
+    /* Maps (exact name so com.apple.MapKit.* stays KindDaemon): dedicated 384 MiB slot 3 (DU-176). */
+    if (equalsExact(name, "Maps")) {
+        return KindMaps;
+    }
+    /* Heavy foreground native Metal apps (exact names so PhotosPoster / PhotosReliveWidget stay KindDaemon).
+     * Camera stays KindOther (verified smooth in 64 MiB) so Maps/Photos keep priority on slots 3..4. */
     if (equalsExact(name, "Photos") ||
-        hasPrefix(name, "MobileSlideShow", 15) ||
-        equalsExact(name, "Maps")) {
+        hasPrefix(name, "MobileSlideShow", 15)) {
         return KindHeavy;
     }
     /* Resident background/widget/poster/helper daemons (measured peaks <= 16 MiB: cameracaptured,
@@ -206,6 +224,9 @@ static inline const unsigned char *orderFor(Kind kind)
     if (kind == KindRenderer) {
         return kOrderRenderer;
     }
+    if (kind == KindMaps) {
+        return kOrderMaps;
+    }
     if (kind == KindHeavy) {
         return kOrderHeavy;
     }
@@ -240,8 +261,8 @@ static inline unsigned pick(const char *name, const bool *taken)
 
 static_assert(kWindows[0].start == kApertureStart, "first window starts above the CP/firmware buffers");
 static_assert(kWindows[kSlots - 1].start + kWindows[kSlots - 1].bytes == kApertureEnd, "last window ends at 4 GiB");
-static_assert(kWindows[0].bytes == 640ull << 20 && kWindows[1].bytes == 512ull << 20 &&
-              kWindows[2].bytes == 320ull << 20 && kWindows[3].bytes == 256ull << 20 &&
+static_assert(kWindows[0].bytes == 576ull << 20 && kWindows[1].bytes == 512ull << 20 &&
+              kWindows[2].bytes == 256ull << 20 && kWindows[3].bytes == 384ull << 20 &&
               kWindows[4].bytes == 256ull << 20,
               "large windows as documented");
 

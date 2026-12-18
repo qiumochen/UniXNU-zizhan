@@ -1411,6 +1411,272 @@ class TestZctlHealth(unittest.TestCase):
         self.assertEqual(len(recs), 1)
         self.assertEqual(recs[0][2], 134217728)
 
+    def test_rq7_app_preflight_boundary_guards(self) -> None:
+        """RQ7: Offline boundary guards for app-preflight.py (malformed JSON, path traversal, missing chunks, truncation)."""
+        import hashlib
+        import os
+
+        ap_spec = importlib.util.spec_from_file_location("app_preflight_rq7", REPO / "tools/zizhan/mac/app-preflight.py")
+        assert ap_spec and ap_spec.loader
+        if str(REPO / "tools/zizhan/mac") not in sys.path:
+            sys.path.insert(0, str(REPO / "tools/zizhan/mac"))
+        ap = importlib.util.module_from_spec(ap_spec)
+        ap_spec.loader.exec_module(ap)
+
+        h_ok = "a" * 64
+        chunk = ap.install.CHUNK
+        os_size = chunk + 4096  # spans 2 chunks: OS:0 and OS:<chunk>
+
+        def make_valid_triplet(os_img_path: str) -> tuple[dict, dict, dict]:
+            layout = {
+                "image_bytes": 4 * chunk,
+                "windows": [
+                    {"name": "OS", "offset": 1 << 20, "size": os_size, "sha256": h_ok, "image": os_img_path},
+                    {"name": "Data", "offset": 2 * chunk, "size": chunk, "sha256": "b" * 64},
+                ],
+            }
+            state = {
+                "file": "/data/hackios/root-64g.img",
+                "base": 87919104 * 4096,
+                "file_bytes": 4 * chunk,
+                "manifest": True,
+                "done": {
+                    "OS:0": "1" * 64,
+                    f"OS:{chunk}": "2" * 64,
+                    "Data:0": "3" * 64,
+                },
+            }
+            klog = {
+                "file": "/data/hackios/klog.bin",
+                "base": 4096 * 1024,
+                "bytes": 64 * 1024 * 1024,
+            }
+            return layout, state, klog
+
+        # 1. _load_json_object rejects missing, corrupt, and non-object JSON
+        with tempfile.TemporaryDirectory(prefix="zizhan-ap-rq7-") as td:
+            td_p = Path(td)
+            with self.assertRaises(RuntimeError):
+                ap._load_json_object(td_p / "missing.json", "missing")
+            (td_p / "bad.json").write_text('{"a": ', encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ap._load_json_object(td_p / "bad.json", "bad")
+            (td_p / "list.json").write_text("[]", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ap._load_json_object(td_p / "list.json", "list")
+
+            # 2. _validate_pinned_path blocks traversal ('..', '.', '..' inside path) and non-str
+            self.assertEqual(ap._validate_pinned_path("/data/hackios/root-64g.img", "root"), "/data/hackios/root-64g.img")
+            for bad_p in ("/data/hackios/..", "/data/hackios/.", "/data/hackios/../evil", "/tmp/root.img", None, 123):
+                with self.assertRaises(RuntimeError):
+                    ap._validate_pinned_path(bad_p, "root")
+
+            # 3. _validate_backup_inventory rejects '..' (which bypasses Path('..').name != '..') and errors.txt
+            bdir = td_p / "backup"
+            bdir.mkdir()
+            (bdir / "errors.txt").write_text("", encoding="utf-8")
+            (bdir / "boot_a.img.gz").write_bytes(b"gz")
+            (bdir / "manifest.tsv").write_text(f"boot_a\t/dev/block/sde\t4096\t{h_ok}\n", encoding="utf-8")
+            self.assertEqual(len(ap._validate_backup_inventory(bdir)), 1)
+            (bdir / "manifest.tsv").write_text(f"..\t/dev/block/sde\t4096\t{h_ok}\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ap._validate_backup_inventory(bdir)
+            (bdir / "manifest.tsv").write_text(f"a/b\t/dev/block/sde\t4096\t{h_ok}\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ap._validate_backup_inventory(bdir)
+
+            # 4. _validate_trial_metadata catches missing OS chunk, malformed chunk hash, bool-as-int, overlap, offset=0, OOB
+            lay, st, kl = make_valid_triplet(str(td_p / "os.cdr"))
+            wins, osw, rf, kf = ap._validate_trial_metadata(lay, st, kl)
+            self.assertEqual(len(wins), 2)
+            self.assertEqual(osw["name"], "OS")
+            self.assertEqual(rf, "/data/hackios/root-64g.img")
+            self.assertEqual(kf, "/data/hackios/klog.bin")
+
+            # Missing OS chunk even when manifest=True
+            st_miss = json.loads(json.dumps(st))
+            del st_miss["done"][f"OS:{chunk}"]
+            with self.assertRaisesRegex(RuntimeError, "missing OS chunk"):
+                ap._validate_trial_metadata(lay, st_miss, kl)
+
+            # Malformed OS chunk hash
+            st_bad_h = json.loads(json.dumps(st))
+            st_bad_h["done"]["OS:0"] = "not-a-sha256"
+            with self.assertRaisesRegex(RuntimeError, "malformed OS chunk"):
+                ap._validate_trial_metadata(lay, st_bad_h, kl)
+
+            # Boolean masquerading as int in state['base']
+            st_bool = json.loads(json.dumps(st))
+            st_bool["base"] = True
+            with self.assertRaisesRegex(RuntimeError, "must be an integer"):
+                ap._validate_trial_metadata(lay, st_bool, kl)
+
+            # Window at offset=0 (would overwrite SHNGROOT manifest block 0)
+            lay_off0 = json.loads(json.dumps(lay))
+            lay_off0["windows"][0]["offset"] = 0
+            with self.assertRaisesRegex(RuntimeError, "not valid and 4096-byte aligned"):
+                ap._validate_trial_metadata(lay_off0, st, kl)
+
+            # Overlapping windows
+            lay_ov = json.loads(json.dumps(lay))
+            lay_ov["windows"][1]["offset"] = 1 << 20
+            with self.assertRaisesRegex(RuntimeError, "overlap"):
+                ap._validate_trial_metadata(lay_ov, st, kl)
+
+            # Window exceeding pinned file bounds
+            lay_oob = json.loads(json.dumps(lay))
+            lay_oob["windows"][1]["offset"] = 3 * chunk + 4096
+            with self.assertRaisesRegex(RuntimeError, "exceeds pinned root file bounds"):
+                ap._validate_trial_metadata(lay_oob, st, kl)
+
+            # 5. _parse_pinalloc_extents rejects truncated/malformed/negative EXT lines
+            self.assertEqual(ap._parse_pinalloc_extents("EXT 0 4096 8192 0\n"), [(0, 4096, 8192, 0)])
+            for bad_map in ("EXT 0 4096\n", "EXT 0 bad 8192 0\n", "EXT 0 4096 0 0\n", "EXT -1 4096 8192 0\n"):
+                with self.assertRaises(RuntimeError):
+                    ap._parse_pinalloc_extents(bad_map)
+
+            # 6. _verify_optional_trial_plan verifies init_sha256 when recorded
+            tdir = td_p / "trial-plan"
+            tdir.mkdir()
+            ap._verify_optional_trial_plan(tdir)  # absent prepared-only.json is allowed
+            (tdir / "prepared-only.json").write_text("{broken", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                ap._verify_optional_trial_plan(tdir)
+            init_bytes = b"fake-init-bytes"
+            init_sha = hashlib.sha256(init_bytes).hexdigest()
+            (tdir / "prepared-only.json").write_text(json.dumps({"init_sha256": init_sha}), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "init binary is missing"):
+                ap._verify_optional_trial_plan(tdir)
+            (tdir / "init").write_bytes(b"tampered")
+            with self.assertRaisesRegex(RuntimeError, "Candidate init identity differs"):
+                ap._verify_optional_trial_plan(tdir)
+            (tdir / "init").write_bytes(init_bytes)
+            ap._verify_optional_trial_plan(tdir)
+
+            # 7. End-to-end mocked main(): detects truncated local OS image and truncated manifest readback
+            src_root = td_p / "zsrc"
+            trial_name = "rq7-mock-trial"
+            tr_dir = src_root / "work/userland-22H374" / trial_name
+            tr_dir.mkdir(parents=True)
+            ui_bytes = b"UI_BIN"
+            hlp_bytes = b"HLP_BIN"
+            os_bytes = b"O" * 8192
+            ui_sha = hashlib.sha256(ui_bytes).hexdigest()
+            hlp_sha = hashlib.sha256(hlp_bytes).hexdigest()
+            os_sha = hashlib.sha256(os_bytes).hexdigest()
+            (tr_dir / "libpong-ui.dylib").write_bytes(ui_bytes)
+            (tr_dir / "wifi-service18").write_bytes(hlp_bytes)
+            os_img = tr_dir / "os.cdr"
+            os_img.write_bytes(os_bytes)
+            base_b = 87919104 * 4096
+            fbytes = 4 << 20
+            lay_e2e = {
+                "image_bytes": fbytes,
+                "windows": [{"name": "OS", "offset": 1 << 20, "size": len(os_bytes), "sha256": os_sha, "image": str(os_img)}],
+            }
+            st_e2e = {
+                "file": "/data/hackios/root-64g.img",
+                "base": base_b,
+                "file_bytes": fbytes,
+                "manifest": True,
+                "done": {"OS:0": os_sha},
+            }
+            kl_e2e = {"file": "/data/hackios/klog.bin", "base": 1 << 20, "bytes": 1 << 20}
+            (tr_dir / "ufs-layout.json").write_text(json.dumps(lay_e2e), encoding="utf-8")
+            (tr_dir / "resume-install.json").write_text(json.dumps(st_e2e), encoding="utf-8")
+            (src_root / "klog.json").write_text(json.dumps(kl_e2e), encoding="utf-8")
+            bdir2 = td_p / "bkp2"
+            bdir2.mkdir()
+            (bdir2 / "errors.txt").write_text("", encoding="utf-8")
+            (bdir2 / "boot_a.img.gz").write_bytes(b"gz")
+            (bdir2 / "manifest.tsv").write_text(f"boot_a\t/dev/block/sde\t4096\t{h_ok}\n", encoding="utf-8")
+
+            expected_manifest = ap.install.manifest(lay_e2e["windows"], base_b, fbytes)
+            manifest_return = {"data": expected_manifest}
+
+            orig_run = ap.run
+            orig_remote = ap.remote
+            orig_co = ap.subprocess.check_output
+            orig_srun = ap.subprocess.run
+            orig_argv = list(sys.argv)
+            orig_env = os.environ.get("ZIZHAN_SRC")
+            try:
+                def fake_run(cmd, timeout=30):
+                    if cmd[0] == "ps":
+                        return "1 /sbin/launchd"
+                    if "get-state" in cmd:
+                        return "device"
+                    if "ro.product.device" in cmd:
+                        return "zizhan"
+                    if "sys.boot_completed" in cmd:
+                        return "1"
+                    if "battery" in cmd:
+                        return "  temperature: 260\n"
+                    if "rev-parse" in cmd:
+                        return "deadbeef"
+                    if "status" in cmd:
+                        return ""
+                    return ""
+
+                def fake_remote(cmd, timeout=30):
+                    if "map /data/hackios/root-64g.img" in cmd:
+                        return f"EXT 0 {base_b} {fbytes} 0"
+                    if "map /data/hackios/klog.bin" in cmd:
+                        return f"EXT 0 {1 << 20} {1 << 20} 0"
+                    if "sha256sum" in cmd:
+                        return f"{os_sha}  -"
+                    return ""
+
+                ap.run = fake_run
+                ap.remote = fake_remote
+                ap.subprocess.check_output = lambda cmd, timeout=30: manifest_return["data"]
+                ap.subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(a[0], 0)
+                os.environ["ZIZHAN_SRC"] = str(src_root)
+
+                # 7a. Full happy-path PASS writes atomic JSON
+                out_ok = td_p / "ok.json"
+                sys.argv = [
+                    "app-preflight.py", "--trial", trial_name, "--backup", str(bdir2),
+                    "--expected-ui", ui_sha, "--expected-helper", hlp_sha, "--out", str(out_ok),
+                ]
+                ap.main()
+                res_doc = json.loads(out_ok.read_text(encoding="utf-8"))
+                self.assertEqual(res_doc["result"], "PASS")
+                self.assertTrue(res_doc["live_os_verified"])
+
+                # 7b. Truncated manifest readback (< 4096 bytes) raises clear RuntimeError
+                manifest_return["data"] = expected_manifest[:512]
+                out_trunc = td_p / "trunc.json"
+                sys.argv = [
+                    "app-preflight.py", "--trial", trial_name, "--backup", str(bdir2),
+                    "--expected-ui", ui_sha, "--expected-helper", hlp_sha, "--out", str(out_trunc),
+                ]
+                with self.assertRaisesRegex(RuntimeError, "readback truncated"):
+                    ap.main()
+                self.assertFalse(out_trunc.exists())
+
+                # 7c. Truncated local OS image fails size check before device touch
+                manifest_return["data"] = expected_manifest
+                os_img.write_bytes(os_bytes[:4096])
+                out_sz = td_p / "sz.json"
+                sys.argv = [
+                    "app-preflight.py", "--trial", trial_name, "--backup", str(bdir2),
+                    "--expected-ui", ui_sha, "--expected-helper", hlp_sha, "--out", str(out_sz),
+                ]
+                with self.assertRaisesRegex(RuntimeError, "size differs"):
+                    ap.main()
+                self.assertFalse(out_sz.exists())
+            finally:
+                ap.run = orig_run
+                ap.remote = orig_remote
+                ap.subprocess.check_output = orig_co
+                ap.subprocess.run = orig_srun
+                sys.argv = orig_argv
+                if orig_env is None:
+                    os.environ.pop("ZIZHAN_SRC", None)
+                else:
+                    os.environ["ZIZHAN_SRC"] = orig_env
+
 
 if __name__ == "__main__":
     unittest.main()

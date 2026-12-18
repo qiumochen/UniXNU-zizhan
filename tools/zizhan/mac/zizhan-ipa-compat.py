@@ -56,6 +56,22 @@ MH_CIGAM_64 = 0xCFFAEDFE
 FAT_MAGIC = 0xCAFEBABE
 FAT_MAGIC_64 = 0xCAFEBABF
 CPU_TYPE_ARM64 = 0x0100000C
+CPU_TYPE_X86_64 = 0x01000007
+
+MAX_PLIST_READ_BYTES = 8 * 1024 * 1024
+MAX_MACHO_READ_BYTES = 512 * 1024 * 1024
+MAX_PNG_DIMENSION = 16384
+MAX_PNG_DECOMPRESSED_BYTES = 256 * 1024 * 1024
+MACHO_MAGICS_4B = frozenset(
+    {
+        struct.pack("<I", MH_MAGIC),
+        struct.pack("<I", MH_CIGAM),
+        struct.pack("<I", MH_MAGIC_64),
+        struct.pack("<I", MH_CIGAM_64),
+        struct.pack(">I", FAT_MAGIC),
+        struct.pack(">I", FAT_MAGIC_64),
+    }
+)
 
 LC_SEGMENT_64 = 0x19
 LC_CODE_SIGNATURE = 0x1D
@@ -174,13 +190,45 @@ def _parse_os_version(ver_s: str) -> tuple[int, int, int]:
     return nums[0], nums[1], nums[2]
 
 
+class _ZipMemberTooLargeError(ValueError):
+    """Raised when a ZIP entry exceeds its bounded decompression limit (zip-bomb / OOM guard)."""
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, member: str, max_bytes: int) -> bytes:
+    """Stream-read a ZIP member with a hard decompressed byte cap to guard against zip-bombs and OOM."""
+    zi = zf.getinfo(member)
+    if zi.file_size > max_bytes:
+        raise _ZipMemberTooLargeError(f"{member} declared {zi.file_size}B > {max_bytes}B")
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(zi, "r") as fh:
+        while True:
+            buf = fh.read(262144)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise _ZipMemberTooLargeError(f"{member} stream > {max_bytes}B")
+            chunks.append(buf)
+    return b"".join(chunks)
+
+
+def _peek_zip_magic(zf: zipfile.ZipFile, member: str) -> bytes:
+    """Read only the first 4 bytes of a ZIP entry to detect Mach-O magic without loading large assets."""
+    try:
+        with zf.open(member, "r") as fh:
+            return fh.read(4)
+    except (KeyError, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError):
+        return b""
+
+
 def _check_zip_safety(zf: zipfile.ZipFile) -> tuple[bool, str]:
     """Validate every ZIP entry against path traversal and S_IFLNK symlinks before reading."""
     for zi in zf.infolist():
         fn = zi.filename
-        if not fn or fn.startswith("/") or "\\" in fn:
+        if not fn or fn.startswith("/") or "\\" in fn or re.match(r"^[A-Za-z]:", fn):
             return False, f"ZIP_PATH_TRAVERSAL:{fn[:80]}"
-        if any(ord(ch) < 32 for ch in fn):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in fn):
             return False, "ZIP_CONTROL_CHAR_IN_NAME"
         parts = fn.split("/")
         if any(seg == ".." for seg in parts):
@@ -189,6 +237,30 @@ def _check_zip_safety(zf: zipfile.ZipFile) -> tuple[bool, str]:
         if unix_type == 0o120000:
             return False, f"ZIP_SYMLINK_FORBIDDEN:{fn[:80]}"
     return True, "ok"
+
+
+def _scan_macho64_cryptid(slice_data: bytes) -> int:
+    """Lightweight scan of a Thin 64-bit Mach-O slice for non-zero FairPlay cryptid."""
+    if len(slice_data) < 32:
+        return 0
+    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", slice_data, 0)
+    if magic != MH_MAGIC_64 or 32 + sizeofcmds > len(slice_data):
+        return 0
+    off = 32
+    end = 32 + sizeofcmds
+    max_cryptid = 0
+    for _ in range(ncmds):
+        if off + 8 > end:
+            break
+        cmd, cmdsize = struct.unpack_from("<II", slice_data, off)
+        if cmdsize < 8 or off + cmdsize > end:
+            break
+        if cmd in (LC_ENCRYPTION_INFO_64, LC_ENCRYPTION_INFO) and cmdsize >= 20:
+            _, _, cryptid = struct.unpack_from("<III", slice_data, off + 8)
+            if cryptid != 0:
+                max_cryptid = max(max_cryptid, int(cryptid))
+        off += cmdsize
+    return max_cryptid
 
 
 def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
@@ -219,6 +291,7 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
     le_magic = struct.unpack_from("<I", data, 0)[0]
 
     arm64_slice: bytes | None = None
+    extra_arm64_slices: list[bytes] = []
     if le_magic == MH_MAGIC_64:
         res["is_macho"] = True
         cputype, cpusubtype = struct.unpack_from("<II", data, 4)
@@ -237,26 +310,39 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         res["is_macho"] = True
         res["is_fat"] = True
         nfat = struct.unpack_from(">I", data, 4)[0]
-        pos = 8
-        for _ in range(min(nfat, 16)):
-            if be_magic == FAT_MAGIC:
-                if pos + 20 > len(data):
-                    break
-                cputype, cpusubtype, offset, size, _ = struct.unpack_from(">IIIII", data, pos)
-                pos += 20
-            else:
-                if pos + 32 > len(data):
-                    break
-                cputype, cpusubtype, offset, size, _, _ = struct.unpack_from(">IIQQII", data, pos)
-                pos += 32
-            if cputype == CPU_TYPE_ARM64 and offset + size <= len(data):
-                res["has_arm64"] = True
-                res["is_arm64e"] = (cpusubtype & 0xFF) == 2
-                arm64_slice = data[offset : offset + size]
-                break
-        if arm64_slice is None:
-            res["error"] = "NO_ARM64_SLICE:fat_missing_arm64"
+        entry_size = 20 if be_magic == FAT_MAGIC else 32
+        if nfat == 0 or nfat > 64:
+            res["error"] = f"CORRUPT_FAT_HEADER:nfat={nfat}"
             return res
+        fat_hdr_end = 8 + nfat * entry_size
+        if fat_hdr_end > len(data):
+            res["error"] = "TRUNCATED_FAT_HEADER"
+            return res
+        pos = 8
+        valid_arm64_cands: list[tuple[int, bytes]] = []
+        corrupt_arm64_slice = False
+        for _ in range(nfat):
+            if be_magic == FAT_MAGIC:
+                cputype, cpusubtype, offset, size, _ = struct.unpack_from(">IIIII", data, pos)
+            else:
+                cputype, cpusubtype, offset, size, _, _ = struct.unpack_from(">IIQQII", data, pos)
+            pos += entry_size
+            if cputype == CPU_TYPE_ARM64:
+                if offset < fat_hdr_end or size < 32 or offset + size > len(data):
+                    corrupt_arm64_slice = True
+                    continue
+                valid_arm64_cands.append((cpusubtype & 0xFF, data[offset : offset + size]))
+        if not valid_arm64_cands:
+            res["error"] = "CORRUPT_FAT_SLICE_BOUNDS" if corrupt_arm64_slice else "NO_ARM64_SLICE:fat_missing_arm64"
+            return res
+        # Prefer standard arm64 (subtype 0) over arm64e (subtype 2) when both slices exist
+        # so universal arm64+arm64e binaries do not false-warn WARN_ARM64E_ABI; still scan all
+        # arm64* slices for FairPlay cryptid != 0.
+        chosen_idx = next((i for i, (sub, _) in enumerate(valid_arm64_cands) if sub == 0), 0)
+        chosen_sub, arm64_slice = valid_arm64_cands[chosen_idx]
+        extra_arm64_slices = [sl for i, (_, sl) in enumerate(valid_arm64_cands) if i != chosen_idx]
+        res["has_arm64"] = True
+        res["is_arm64e"] = chosen_sub == 2
     else:
         return res
 
@@ -264,8 +350,8 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         res["error"] = "TRUNCATED_MACHO_SLICE"
         return res
 
-    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", arm64_slice, 0)
-    if magic != MH_MAGIC_64 or 32 + sizeofcmds > len(arm64_slice):
+    magic, slice_cputype, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", arm64_slice, 0)
+    if magic != MH_MAGIC_64 or slice_cputype != CPU_TYPE_ARM64 or 32 + sizeofcmds > len(arm64_slice):
         res["error"] = "CORRUPT_MACHO_COMMANDS"
         return res
 
@@ -276,20 +362,23 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
 
     for _ in range(ncmds):
         if off + 8 > 32 + sizeofcmds:
-            break
+            res["error"] = "CORRUPT_LOAD_COMMAND"
+            return res
         cmd, cmdsize = struct.unpack_from("<II", arm64_slice, off)
         if cmdsize < 8 or off + cmdsize > 32 + sizeofcmds:
             res["error"] = "CORRUPT_LOAD_COMMAND"
             return res
         if cmd == LC_SEGMENT_64 and cmdsize >= 72:
             nsects = struct.unpack_from("<I", arm64_slice, off + 64)[0]
+            if nsects > (cmdsize - 72) // 80:
+                res["error"] = "CORRUPT_LOAD_COMMAND"
+                return res
             for s_idx in range(nsects):
                 s_pos = off + 72 + s_idx * 80
-                if s_pos + 80 <= off + cmdsize:
-                    sect_fileoff = struct.unpack_from("<I", arm64_slice, s_pos + 48)[0]
-                    sect_size = struct.unpack_from("<Q", arm64_slice, s_pos + 40)[0]
-                    if sect_fileoff > 0 and sect_size > 0:
-                        min_sect_off = sect_fileoff if min_sect_off is None else min(min_sect_off, sect_fileoff)
+                sect_fileoff = struct.unpack_from("<I", arm64_slice, s_pos + 48)[0]
+                sect_size = struct.unpack_from("<Q", arm64_slice, s_pos + 40)[0]
+                if sect_fileoff > 0 and sect_size > 0:
+                    min_sect_off = sect_fileoff if min_sect_off is None else min(min_sect_off, sect_fileoff)
         elif cmd in (LC_ENCRYPTION_INFO_64, LC_ENCRYPTION_INFO) and cmdsize >= 20:
             _, _, cryptid = struct.unpack_from("<III", arm64_slice, off + 8)
             if cryptid != 0:
@@ -318,6 +407,11 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
                 dylibs.append((raw_p.decode("utf-8", errors="replace"), is_weak))
         off += cmdsize
 
+    for extra_sl in extra_arm64_slices:
+        extra_cid = _scan_macho64_cryptid(extra_sl)
+        if extra_cid != 0:
+            res["cryptid"] = max(int(res["cryptid"]), extra_cid)
+
     hdr_end = 32 + sizeofcmds
     if min_sect_off is not None and min_sect_off >= hdr_end:
         res["header_pad_bytes"] = min_sect_off - hdr_end
@@ -345,7 +439,7 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
                         res["code_sig_page_bytes"] = (1 << page_shift) if 0 < page_shift <= 20 else 0
                         ident_off = struct.unpack_from(">I", sb, b_off + 20)[0]
                         if 40 <= ident_off < b_len and b_off + ident_off < len(sb):
-                            raw_id = sb[b_off + ident_off : b_off + b_len].split(b"\x00", 1)[0]
+                            raw_id = sb[b_off + ident_off : min(b_off + b_len, len(sb))].split(b"\x00", 1)[0]
                             if raw_id:
                                 res["cd_ident"] = raw_id.decode("utf-8", errors="replace")
                     elif b_magic == CSMAGIC_CODEDIRECTORY and b_off + 37 <= len(sb):
@@ -378,39 +472,53 @@ def _discover_macho_members(zf: zipfile.ZipFile, app_prefix: str, main_exec: str
     nested_roots = ("Frameworks/", "PlugIns/", "Extensions/", "XPCServices/")
     nested_bundle_exts = (".framework", ".appex", ".xpc")
 
-    # Collect nested bundles Info.plist executables + standalone .dylib files
+    # Collect nested bundles Info.plist executables + standalone .dylib files (including app root / Dylibs/)
     seen: set[str] = {main_member}
     nested_bundles: set[str] = set()
+    bundle_direct_files: dict[str, list[str]] = {}
     for name in sorted(names_set):
         if not name.startswith(app_prefix) or name.endswith("/"):
             continue
         rel = name[len(app_prefix) :]
-        if not rel.startswith(nested_roots):
-            continue
+        parts = rel.split("/")
         # Skip pure resource `.bundle/` subtrees
-        if any(seg.endswith(".bundle") for seg in rel.split("/")[:-1]):
+        if any(seg.endswith(".bundle") for seg in parts[:-1]):
             continue
         if rel.endswith(".dylib") and name not in seen:
             seen.add(name)
             targets.append((name, True))
             continue
-        parts = rel.split("/")
+        if not rel.startswith(nested_roots):
+            continue
         for idx, seg in enumerate(parts[:-1]):
             if seg.endswith(nested_bundle_exts):
                 b_prefix = app_prefix + "/".join(parts[: idx + 1]) + "/"
                 nested_bundles.add(b_prefix)
+                inner_parts = parts[idx + 1 :]
+                # Record direct executables or Versions/<ver>/<bin> candidates inside nested bundles
+                # so encrypted binaries with missing/corrupt Info.plist or non-stem names are never missed.
+                if len(inner_parts) == 1 or (len(inner_parts) == 3 and inner_parts[0] == "Versions"):
+                    if inner_parts[-1] != "Info.plist" and "." not in inner_parts[-1]:
+                        bundle_direct_files.setdefault(b_prefix, []).append(name)
 
     for b_prefix in sorted(nested_bundles):
         b_info = b_prefix + "Info.plist"
         exe_name = ""
         if b_info in names_set:
             try:
-                pl = plistlib.loads(zf.read(b_info))
-                if isinstance(pl, dict):
-                    exe_name = str(pl.get("CFBundleExecutable") or "").strip()
+                pl = plistlib.loads(_read_zip_member_bounded(zf, b_info, MAX_PLIST_READ_BYTES))
+                if isinstance(pl, dict) and isinstance(pl.get("CFBundleExecutable"), str):
+                    exe_name = pl["CFBundleExecutable"].strip()
             except Exception:
                 exe_name = ""
-        if not exe_name or ("$(" in exe_name and ")" in exe_name) or ("${" in exe_name and "}" in exe_name):
+        if (
+            not exe_name
+            or "/" in exe_name
+            or "\\" in exe_name
+            or ".." in exe_name
+            or ("$(" in exe_name and ")" in exe_name)
+            or ("${" in exe_name and "}" in exe_name)
+        ):
             # Fallback to bundle folder stem (also handles unexpanded Xcode executable macros)
             stem = b_prefix.rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
             exe_name = stem
@@ -421,6 +529,12 @@ def _discover_macho_members(zf: zipfile.ZipFile, app_prefix: str, main_exec: str
         if cand in names_set and cand not in seen:
             seen.add(cand)
             targets.append((cand, True))
+        for extra_cand in bundle_direct_files.get(b_prefix, ()):
+            if extra_cand in seen:
+                continue
+            if _peek_zip_magic(zf, extra_cand) in MACHO_MAGICS_4B:
+                seen.add(extra_cand)
+                targets.append((extra_cand, True))
     return targets
 
 
@@ -481,7 +595,7 @@ def _discover_expected_bundle_ids(
         ):
             continue
         try:
-            pl = plistlib.loads(zf.read(name))
+            pl = plistlib.loads(_read_zip_member_bounded(zf, name, MAX_PLIST_READ_BYTES))
         except Exception:
             continue
         if not isinstance(pl, dict):
@@ -664,7 +778,14 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         except Exception:
             dsc_paths = None
 
-    with zipfile.ZipFile(ipa_path, "r") as zf:
+    try:
+        zf_ctx = zipfile.ZipFile(ipa_path, "r")
+    except (zipfile.BadZipFile, OSError, EOFError, RuntimeError) as exc:
+        base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
+        base["reject_reason"] = f"CORRUPT_ZIP_ARCHIVE:{exc}"
+        return base
+
+    with zf_ctx as zf:
         safe_ok, safe_msg = _check_zip_safety(zf)
         if not safe_ok:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
@@ -682,7 +803,18 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         info_member = sorted(info_candidates)[0]
         app_prefix = info_member[: -len("Info.plist")]
         try:
-            plist_obj = plistlib.loads(zf.read(info_member))
+            info_raw = _read_zip_member_bounded(zf, info_member, MAX_PLIST_READ_BYTES)
+        except _ZipMemberTooLargeError as exc:
+            base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
+            base["reject_reason"] = f"PLIST_TOO_LARGE:{exc}"
+            return base
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError) as exc:
+            base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
+            base["reject_reason"] = f"CORRUPT_ZIP_MEMBER:{info_member}:{exc}"
+            return base
+
+        try:
+            plist_obj = plistlib.loads(info_raw)
         except Exception as exc:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
             base["reject_reason"] = f"CORRUPT_INFO_PLIST:{exc}"
@@ -693,8 +825,10 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
             base["reject_reason"] = "INVALID_INFO_PLIST_ROOT"
             return base
 
-        bundle_id = str(plist_obj.get("CFBundleIdentifier") or "").strip()
-        exec_name = str(plist_obj.get("CFBundleExecutable") or "").strip()
+        raw_bundle_id = plist_obj.get("CFBundleIdentifier")
+        raw_exec_name = plist_obj.get("CFBundleExecutable")
+        bundle_id = raw_bundle_id.strip() if isinstance(raw_bundle_id, str) else ""
+        exec_name = raw_exec_name.strip() if isinstance(raw_exec_name, str) else ""
         short_ver = str(plist_obj.get("CFBundleShortVersionString") or "0").strip()
         build_ver = str(plist_obj.get("CFBundleVersion") or "0").strip()
         min_os = str(plist_obj.get("MinimumOSVersion") or "0.0").strip()
@@ -716,6 +850,17 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         if not bundle_id or not exec_name:
             base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
             base["reject_reason"] = "MISSING_BUNDLE_ID_OR_EXECUTABLE"
+            return base
+
+        if (
+            "/" in exec_name
+            or "\\" in exec_name
+            or exec_name in (".", "..")
+            or ".." in exec_name
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in exec_name)
+        ):
+            base["verdict_code"] = "FAIL_ARCH_OR_MIN_OS"
+            base["reject_reason"] = f"INVALID_EXECUTABLE_NAME:{exec_name[:80]}"
             return base
 
         if _parse_os_version(min_os) > TARGET_MAX_OS:
@@ -776,11 +921,19 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
             if member not in names_set:
                 continue
             rel = member[len(app_prefix) :]
-            raw_bin = zf.read(member)
+            try:
+                raw_bin = _read_zip_member_bounded(zf, member, MAX_MACHO_READ_BYTES)
+            except _ZipMemberTooLargeError:
+                arch_fail = arch_fail or f"ZIP_MEMBER_TOO_LARGE:{rel}"
+                continue
+            except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError):
+                arch_fail = arch_fail or f"CORRUPT_ZIP_MEMBER:{rel}"
+                continue
             m_info = inspect_macho_bytes(raw_bin, rel)
             if not m_info["is_macho"]:
                 if idx == 0:
                     arch_fail = f"MAIN_NOT_MACHO:{rel}"
+                raw_bin = b""
                 continue
 
             base["binaries_inspected"] += 1
@@ -1015,13 +1168,21 @@ def analyze_png_screenshot(data: bytes) -> dict[str, Any]:
     if bpp is None:
         return {"valid": False, "error": f"unsupported_color_type_{color_type}", "lit_percent": 0.0, "unique_colours": 0, "content_rows": 0}
 
+    stride = width * bpp
+    expected_raw = height * (1 + stride)
+    if width > MAX_PNG_DIMENSION or height > MAX_PNG_DIMENSION or expected_raw > MAX_PNG_DECOMPRESSED_BYTES:
+        return {"valid": False, "error": "png_dimensions_exceed_limit", "lit_percent": 0.0, "unique_colours": 0, "content_rows": 0}
+
     try:
-        raw = zlib.decompress(bytes(idat))
+        dec = zlib.decompressobj()
+        raw = dec.decompress(bytes(idat), expected_raw + 1)
+        if dec.unconsumed_tail:
+            return {"valid": False, "error": "scanline_size_mismatch", "lit_percent": 0.0, "unique_colours": 0, "content_rows": 0}
+        raw += dec.flush()
     except zlib.error as exc:
         return {"valid": False, "error": f"zlib_error:{exc}", "lit_percent": 0.0, "unique_colours": 0, "content_rows": 0}
 
-    stride = width * bpp
-    if len(raw) != height * (1 + stride):
+    if len(raw) != expected_raw:
         return {"valid": False, "error": "scanline_size_mismatch", "lit_percent": 0.0, "unique_colours": 0, "content_rows": 0}
 
     prev_row = bytearray(stride)
@@ -1217,25 +1378,36 @@ def _extract_binaries_for_symbolication(ipa_path: Path, dst_dir: Path) -> list[P
     extracted: list[Path] = []
     if not zipfile.is_zipfile(ipa_path):
         return extracted
-    with zipfile.ZipFile(ipa_path, "r") as zf:
-        ok, _ = _check_zip_safety(zf)
-        if not ok:
-            return extracted
-        info_cands = [nm for nm in zf.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", nm)]
-        if not info_cands:
-            return extracted
-        app_prefix = sorted(info_cands)[0][: -len("Info.plist")]
-        pl = plistlib.loads(zf.read(sorted(info_cands)[0]))
-        exe = str(pl.get("CFBundleExecutable") or "") if isinstance(pl, dict) else ""
-        if not exe:
-            return extracted
-        for member, _ in _discover_macho_members(zf, app_prefix, exe):
-            if member in zf.namelist():
-                raw = zf.read(member)
-                if len(raw) >= 32:
-                    out_p = dst_dir / Path(member).name
-                    out_p.write_bytes(raw)
-                    extracted.append(out_p)
+    try:
+        with zipfile.ZipFile(ipa_path, "r") as zf:
+            ok, _ = _check_zip_safety(zf)
+            if not ok:
+                return extracted
+            names_set = set(zf.namelist())
+            info_cands = [nm for nm in names_set if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", nm)]
+            if not info_cands:
+                return extracted
+            info_member = sorted(info_cands)[0]
+            app_prefix = info_member[: -len("Info.plist")]
+            try:
+                pl = plistlib.loads(_read_zip_member_bounded(zf, info_member, MAX_PLIST_READ_BYTES))
+            except Exception:
+                return extracted
+            exe = pl.get("CFBundleExecutable", "").strip() if isinstance(pl, dict) and isinstance(pl.get("CFBundleExecutable"), str) else ""
+            if not exe or "/" in exe or "\\" in exe or ".." in exe:
+                return extracted
+            for member, _ in _discover_macho_members(zf, app_prefix, exe):
+                if member in names_set:
+                    try:
+                        raw = _read_zip_member_bounded(zf, member, MAX_MACHO_READ_BYTES)
+                    except (_ZipMemberTooLargeError, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError):
+                        continue
+                    if len(raw) >= 32:
+                        out_p = dst_dir / Path(member).name
+                        out_p.write_bytes(raw)
+                        extracted.append(out_p)
+    except (zipfile.BadZipFile, OSError, EOFError, RuntimeError):
+        return extracted
     return extracted
 
 

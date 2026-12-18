@@ -3,9 +3,11 @@
 """Offline zero-dependency unit tests for tools/zizhan/mac/run-wave-obs15-16.py."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 import zlib
@@ -161,6 +163,60 @@ class RunWaveObs1516Tests(unittest.TestCase):
         )
         self.assertEqual(v_fail["verdict"], "FAIL")
         self.assertGreaterEqual(len(v_fail["reasons"]), 8)
+
+    def test_phase98f_expected_sha256_prefix_and_post_android_reboot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "pong-xnu-initial.img"
+            img.write_bytes(b"obs15-16-silent-image")
+            sha = hashlib.sha256(b"obs15-16-silent-image").hexdigest()
+
+            ok_empty, _, got_empty = self.mod.verify_image_sha256_prefix(img, "")
+            self.assertTrue(ok_empty)
+            self.assertEqual(got_empty, sha)
+
+            ok_match, _, got_match = self.mod.verify_image_sha256_prefix(img, sha[:8].upper())
+            self.assertTrue(ok_match)
+            self.assertEqual(got_match, sha)
+
+            ok_bad, why_bad, _ = self.mod.verify_image_sha256_prefix(img, "deadbeef")
+            self.assertFalse(ok_bad)
+            self.assertIn("sha256 prefix mismatch", why_bad)
+
+        seen_cmds: list[list[str]] = []
+
+        def _fake_runner(cmd, *, env=None, timeout=30.0):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="reboot dispatched\n", stderr="")
+
+        rb_ok = self.mod.run_post_android_reboot(
+            ret={"return_android_ok": True},
+            skip_post_reboot=False,
+            env={},
+            run_cmd_fn=_fake_runner,
+        )
+        self.assertIsNotNone(rb_ok)
+        self.assertEqual(rb_ok["rc"], 0)
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertTrue(seen_cmds[0][-2].endswith("lan-rescue.py"))
+        self.assertEqual(seen_cmds[0][-1], "reboot")
+
+        rb_skip = self.mod.run_post_android_reboot(
+            ret={"return_android_ok": True},
+            skip_post_reboot=True,
+            env={},
+            run_cmd_fn=_fake_runner,
+        )
+        self.assertIsNone(rb_skip)
+        self.assertEqual(len(seen_cmds), 1)
+
+        rb_fail_ret = self.mod.run_post_android_reboot(
+            ret={"return_android_ok": False},
+            skip_post_reboot=False,
+            env={},
+            run_cmd_fn=_fake_runner,
+        )
+        self.assertIsNone(rb_fail_ret)
+        self.assertEqual(len(seen_cmds), 1)
 
 
 if __name__ == "__main__":

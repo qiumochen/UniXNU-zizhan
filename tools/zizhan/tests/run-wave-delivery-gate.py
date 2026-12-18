@@ -1488,6 +1488,213 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             )
             self.assertEqual(taps_4, [reveal_xy, toast_xy, reveal_xy, spk_xy])
 
+    def test_phase98f_safari_stopio_20s_window_and_stage_session_decrosstalk(self) -> None:
+        """Phase 98F: 20s StopIO tail window + stage-owned session=<N> de-crosstalk (Gate #4 timeline)."""
+        self.assertGreaterEqual(self.mod.SAFARI_POST_UNMUTE_DWELL_S, 2.5)
+        self.assertGreaterEqual(self.mod.STAGE_AUDIO_STOP_IO_MAX_WAIT_S, 20.0)
+
+        # Verify source wiring for post-unmute dwell, about:blank navigation, and 20s StopIO cap
+        src_text = MOD_PATH.read_text(encoding="utf-8")
+        self.assertIn("SAFARI_POST_UNMUTE_DWELL_S", src_text)
+        self.assertIn('"about:blank"', src_text)
+        self.assertIn("STAGE_AUDIO_STOP_IO_MAX_WAIT_S", src_text)
+
+        prior_boot = (
+            b"ZIZHAN_AUDIO_DAEMON: session=1 start anchor=100 capture=1 audio_output=0\n"
+            b"ZIZHAN_AUDIO_DAEMON: session=1 PASS has_out=1 in_active=1 submitted=384 completed=384 "
+            b"frames=184320 nonzero=42009 max_abs=1369 max_lr=1369/1369 starved=0 audio_output=0\n"
+            b"ZIZHAN_AUDIO_DAEMON: session=2 start anchor=200 capture=1 audio_output=0\n"
+            b"ZIZHAN_AUDIO_DAEMON: session=2 PASS has_out=1 in_active=1 submitted=146 completed=146 "
+            b"frames=70080 nonzero=0 max_abs=0 max_lr=0/0 starved=0 audio_output=0\n"
+        )
+        safari_open = (
+            b"ZIZHAN_AUDIO_DAEMON: session=3 start anchor=3310314284 capture=1 audio_output=0\n"
+            b"ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU setActive=1 opts=0x0 ok=1 err=0\n"
+            b"ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU category=AVAudioSessionCategoryPlayback "
+            b"mode=AVAudioSessionModeDefault route_policy=1->0 ok=1\n"
+        )
+        safari_pass_at_13_5s = (
+            b"ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU setActive=0 opts=0x0 ok=1 err=0\n"
+            b"ZIZHAN_AUDIO_DAEMON: session=3 PASS has_out=1 in_active=1 submitted=4494 completed=4494 "
+            b"frames=2157120 nonzero=407558 max_abs=12059 max_lr=12059/12059 starved=0 audio_output=0\n"
+        )
+
+        # 1) Reproduce Carbon Gate #4: session=3 PASS arrives at +13.5 s after key home
+        #    - Old 10.0 s cap misses it; Phase 98F 20.0 s cap captures it right after 13.5 s
+        def _run_safari_wait(max_wait_s: float):
+            stream = bytearray(prior_boot)
+            now = [0.0]
+            injected = [False]
+            nudges = [0]
+
+            def _fetch(since: int, max_b: int):
+                if not injected[0] and now[0] >= 13.5:
+                    stream.extend(safari_pass_at_13_5s)
+                    injected[0] = True
+                total = len(stream)
+                if since >= total:
+                    return b"", total, total, 0
+                chunk = bytes(stream[since : min(total, since + max_b)])
+                return chunk, since + len(chunk), total, 0
+
+            col = self.mod.IncrementalKlogCollector(_fetch)
+            col.pull()
+            saf_s = col.mark("safari_start")
+            stream.extend(safari_open)
+            col.pull()
+
+            pcm = self.mod.wait_for_stage_audio_pass(
+                col,
+                saf_s,
+                min_wait_s=3.5,
+                max_wait_s=max_wait_s,
+                poll_interval_s=1.0,
+                nudge_after_s=6.0,
+                nudge_fn=lambda: nudges.__setitem__(0, nudges[0] + 1),
+                sleep_fn=lambda dt: now.__setitem__(0, now[0] + float(dt)),
+                monotonic_fn=lambda: now[0],
+            )
+            saf_e = col.mark("safari_end")
+            stage = self.mod.analyze_stage_klog_safari(
+                col.slice_text(saf_s, saf_e),
+                prior_klog=col.slice_text(0, saf_s),
+            )
+            return pcm, stage, now[0], nudges[0]
+
+        pcm_old, st_old, t_old, n_old = _run_safari_wait(10.0)
+        self.assertFalse(pcm_old["ok"], pcm_old)
+        self.assertEqual(pcm_old["active_session_ids"], [3])
+        self.assertFalse(st_old["ok"], st_old)
+        self.assertEqual(n_old, 1)
+        self.assertGreaterEqual(t_old, 10.0)
+
+        pcm_new, st_new, t_new, n_new = _run_safari_wait(self.mod.STAGE_AUDIO_STOP_IO_MAX_WAIT_S)
+        self.assertTrue(pcm_new["ok"], pcm_new)
+        self.assertEqual(pcm_new["started_session_ids"], [3])
+        self.assertEqual(pcm_new["active_session_ids"], [])
+        self.assertEqual(pcm_new["sessions"][0]["session"], 3)
+        self.assertEqual(pcm_new["sessions"][0]["nonzero"], 407558)
+        self.assertTrue(st_new["ok"], st_new)
+        self.assertEqual(n_new, 1)
+        self.assertGreaterEqual(t_new, 13.5)
+        self.assertLess(t_new, 16.0)
+
+        # 2) De-crosstalk in Bilibili stage: Safari's leaked session=3 PASS lands in bili_start,
+        #    followed by Bilibili's session=4 start and session=4 PASS at t=9.0 s.
+        #    wait_for_stage_audio_pass MUST NOT exit early at 4.0 s on session=3 PASS!
+        bili_stream = bytearray(prior_boot + safari_open)
+        bili_now = [0.0]
+        bili_s4_closed = [False]
+
+        def _fetch_bili(since: int, max_b: int):
+            if not bili_s4_closed[0] and bili_now[0] >= 9.0:
+                bili_stream.extend(
+                    b"ZIZHAN_AUDIO_DAEMON: session=4 PASS has_out=1 in_active=1 submitted=2628 completed=2628 "
+                    b"frames=1261440 nonzero=875803 max_abs=12726 max_lr=12726/12726 starved=0 audio_output=0\n"
+                )
+                bili_s4_closed[0] = True
+            total = len(bili_stream)
+            if since >= total:
+                return b"", total, total, 0
+            chunk = bytes(bili_stream[since : min(total, since + max_b)])
+            return chunk, since + len(chunk), total, 0
+
+        col_b = self.mod.IncrementalKlogCollector(_fetch_bili)
+        col_b.pull()
+        bili_s = col_b.mark("bili_start")
+        # Delayed Safari session=3 PASS leaks right at start of Bilibili slice, then Bilibili starts session=4
+        bili_stream.extend(safari_pass_at_13_5s)
+        bili_stream.extend(
+            b"ZIZHAN_AUDIO_SESSION: bili-universal setActive=1 opts=0x0 ok=1 err=0\n"
+            b"ZIZHAN_AUDIO_DAEMON: session=4 start anchor=4522444988 capture=1 audio_output=0\n"
+        )
+        col_b.pull()
+
+        bili_pcm = self.mod.wait_for_stage_audio_pass(
+            col_b,
+            bili_s,
+            min_wait_s=4.0,
+            max_wait_s=self.mod.STAGE_AUDIO_STOP_IO_MAX_WAIT_S,
+            poll_interval_s=1.0,
+            nudge_after_s=6.0,
+            require_stereo=True,
+            nudge_fn=lambda: None,
+            sleep_fn=lambda dt: bili_now.__setitem__(0, bili_now[0] + float(dt)),
+            monotonic_fn=lambda: bili_now[0],
+        )
+        self.assertGreaterEqual(bili_now[0], 9.0)
+        self.assertTrue(bili_pcm["stereo_ok"], bili_pcm)
+        self.assertEqual(bili_pcm["started_session_ids"], [4])
+        self.assertEqual(bili_pcm["active_session_ids"], [])
+        self.assertEqual([s["session"] for s in bili_pcm["sessions"]], [4])
+        self.assertEqual(bili_pcm["sessions"][0]["nonzero"], 875803)
+        self.assertEqual([s["session"] for s in bili_pcm["ignored_foreign_sessions"]], [3])
+
+        bili_e = col_b.mark("bili_end")
+        bili_stage = self.mod.analyze_stage_klog_bilibili(
+            col_b.slice_text(bili_s, bili_e),
+            prior_klog=col_b.slice_text(0, bili_s),
+        )
+        self.assertTrue(bili_stage["ok"], bili_stage)
+        self.assertEqual([s["session"] for s in bili_stage["audio_pcm"]["sessions"]], [4])
+        self.assertEqual([s["session"] for s in bili_stage["audio_pcm"]["ignored_foreign_sessions"]], [3])
+
+        # 3) Anti-FP: If Bilibili fails StartIO (0 sessions started in slice) and only Safari's
+        #    leaked session=3 PASS appears, Bilibili MUST FAIL (never credit foreign session=3)
+        leaked_only_bili = (
+            safari_pass_at_13_5s.decode("latin-1")
+            + "ZIZHAN_AUDIO_SESSION: bili-universal setActive=1 opts=0x0 ok=1 err=0\n"
+        )
+        bili_fp = self.mod.analyze_stage_klog_bilibili(
+            leaked_only_bili,
+            prior_klog=(prior_boot + safari_open).decode("latin-1"),
+        )
+        self.assertFalse(bili_fp["ok"], bili_fp)
+        self.assertFalse(bili_fp["audio_pcm"]["stereo_ok"], bili_fp)
+        self.assertEqual(bili_fp["audio_pcm"]["nonzero_sessions"], 0)
+        self.assertEqual([s["session"] for s in bili_fp["audio_pcm"]["ignored_foreign_sessions"]], [3])
+
+        # 4) Active unclosed second session guard: if session=3 already passed with nonzero PCM
+        #    but session=4 started in the same stage is still active, wait until session=4 closes too
+        multi_stream = bytearray()
+        multi_now = [0.0]
+        multi_s4_closed = [False]
+
+        def _fetch_multi(since: int, max_b: int):
+            if not multi_s4_closed[0] and multi_now[0] >= 8.0:
+                multi_stream.extend(
+                    b"ZIZHAN_AUDIO_DAEMON: session=4 PASS has_out=1 in_active=1 submitted=200 completed=200 "
+                    b"frames=96000 nonzero=50000 max_abs=2000 max_lr=2000/2000 starved=0 audio_output=0\n"
+                )
+                multi_s4_closed[0] = True
+            total = len(multi_stream)
+            if since >= total:
+                return b"", total, total, 0
+            chunk = bytes(multi_stream[since : min(total, since + max_b)])
+            return chunk, since + len(chunk), total, 0
+
+        col_m = self.mod.IncrementalKlogCollector(_fetch_multi)
+        ms = col_m.mark("s")
+        multi_stream.extend(
+            b"ZIZHAN_AUDIO_DAEMON: session=3 start anchor=1 capture=1 audio_output=0\n"
+            b"ZIZHAN_AUDIO_DAEMON: session=3 PASS has_out=1 in_active=1 submitted=100 completed=100 "
+            b"frames=48000 nonzero=5000 max_abs=800 max_lr=800/800 starved=0 audio_output=0\n"
+            b"ZIZHAN_AUDIO_DAEMON: session=4 start anchor=2 capture=1 audio_output=0\n"
+        )
+        col_m.pull()
+        m_pcm = self.mod.wait_for_stage_audio_pass(
+            col_m,
+            ms,
+            min_wait_s=2.0,
+            max_wait_s=15.0,
+            poll_interval_s=1.0,
+            sleep_fn=lambda dt: multi_now.__setitem__(0, multi_now[0] + float(dt)),
+            monotonic_fn=lambda: multi_now[0],
+        )
+        self.assertGreaterEqual(multi_now[0], 8.0)
+        self.assertEqual(m_pcm["active_session_ids"], [])
+        self.assertEqual([s["session"] for s in m_pcm["sessions"]], [3, 4])
+
 
 if __name__ == "__main__":
     unittest.main()

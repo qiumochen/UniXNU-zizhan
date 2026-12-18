@@ -103,11 +103,15 @@ RE_AV_SESSION_ACTIVE = re.compile(
     r"(?:\s+opts=(0x[0-9a-fA-F]+|\d+)(?:->(0x[0-9a-fA-F]+|\d+))?)?"
     r"\s+ok=(\d+)"
     r"(?:\s+err=(-?\d+))?"
+    r"(?:\s+prewarm_stripped=(0x[0-9a-fA-F]+|\d+)->(0x[0-9a-fA-F]+|\d+))?"
 )
 RE_AV_SESSION_SKIP_PREWARM = re.compile(
     r"(?:ZIZHAN_AUDIO_SESSION|ZIZHAN_AVAS):\s+([^\s]+)\s+setActive=(\d+)"
     r"(?:\s+opts=(0x[0-9a-fA-F]+|\d+))?"
+    r"(?:\s+ok=(\d+))?"
+    r"(?:\s+err=(-?\d+))?"
     r"\s+skipped_prewarm=(\d+)"
+    r"(?:\s+raw_opts=(0x[0-9a-fA-F]+|\d+))?"
     r"(?:\s+mode=(-?\d+))?"
 )
 RE_AV_SESSION_BG = re.compile(
@@ -510,65 +514,16 @@ def analyze_klog_lines(
                 }
             )
 
-        m = RE_AV_SESSION_ACTIVE.search(line)
-        if m:
-            proc = m.group(1)
-            active = int(m.group(2))
-            opts_orig_raw = m.group(3)
-            opts_eff_raw = m.group(4)
-            opts_orig_int = _parse_int_opt(opts_orig_raw)
-            opts_eff_int = _parse_int_opt(opts_eff_raw) if opts_eff_raw is not None else opts_orig_int
-            opts_display = (
-                f"{opts_orig_raw}->{opts_eff_raw}"
-                if (opts_orig_raw is not None and opts_eff_raw is not None)
-                else opts_orig_raw
-            )
-            ok = int(m.group(5))
-            err = int(m.group(6)) if m.group(6) is not None else 0
-            if first_av_session_line is None:
-                first_av_session_line = idx
-            rec = _get_proc(proc)
-            _touch_proc(rec, idx)
-            prewarm_stripped = False
-            if active == 1:
-                rec["set_active_1_count"] += 1
-                orig_has_prewarm = bool(opts_orig_int is not None and (opts_orig_int & AVAS_OPT_PREWARM))
-                eff_has_prewarm = bool(opts_eff_int is not None and (opts_eff_int & AVAS_OPT_PREWARM))
-                if orig_has_prewarm and not eff_has_prewarm:
-                    prewarm_stripped = True
-                    rec["prewarm_stripped_count"] += 1
-                elif eff_has_prewarm:
-                    rec["opts_0x20000000_active_count"] += 1
-            else:
-                rec["set_active_0_count"] += 1
-                if rec["opts_0x20000000_active_count"] > rec["opts_0x20000000_deactivated_count"]:
-                    rec["opts_0x20000000_deactivated_count"] += 1
-            if ok == 1:
-                rec["set_active_ok_count"] += 1
-            else:
-                rec["set_active_fail_count"] += 1
-            av_timeline.append(
-                {
-                    "line": idx,
-                    "process": proc,
-                    "event": "setActive",
-                    "active": active,
-                    "opts": opts_display,
-                    "opts_orig": opts_orig_raw,
-                    "opts_eff": opts_eff_raw if opts_eff_raw is not None else opts_orig_raw,
-                    "prewarm_stripped": prewarm_stripped,
-                    "ok": ok,
-                    "err": err,
-                }
-            )
-
         m = RE_AV_SESSION_SKIP_PREWARM.search(line)
         if m:
             proc = m.group(1)
             active = int(m.group(2))
             opts_raw = m.group(3)
-            skipped_flag = int(m.group(4))
-            mode = int(m.group(5)) if m.group(5) is not None else None
+            ok = int(m.group(4)) if m.group(4) is not None else 1
+            err = int(m.group(5)) if m.group(5) is not None else 0
+            skipped_flag = int(m.group(6))
+            raw_opts = m.group(7)
+            mode = int(m.group(8)) if m.group(8) is not None else None
             if first_av_session_line is None:
                 first_av_session_line = idx
             rec = _get_proc(proc)
@@ -581,11 +536,77 @@ def analyze_klog_lines(
                     "process": proc,
                     "event": "skip_prewarm",
                     "active": active,
-                    "opts": opts_raw,
+                    "opts": raw_opts or opts_raw,
+                    "raw_opts": raw_opts or opts_raw,
+                    "ok": ok,
+                    "err": err,
                     "skipped_prewarm": skipped_flag,
                     "mode": mode,
                 }
             )
+        else:
+            m = RE_AV_SESSION_ACTIVE.search(line)
+            if m:
+                proc = m.group(1)
+                active = int(m.group(2))
+                opts_first_raw = m.group(3)
+                opts_arrow_raw = m.group(4)
+                ok = int(m.group(5))
+                err = int(m.group(6)) if m.group(6) is not None else 0
+                strip_orig_raw = m.group(7)
+                strip_eff_raw = m.group(8)
+                if strip_orig_raw is not None and strip_eff_raw is not None:
+                    opts_orig_raw = strip_orig_raw
+                    opts_eff_raw = strip_eff_raw
+                else:
+                    opts_orig_raw = opts_first_raw
+                    opts_eff_raw = opts_arrow_raw if opts_arrow_raw is not None else opts_first_raw
+                opts_orig_int = _parse_int_opt(opts_orig_raw)
+                opts_eff_int = _parse_int_opt(opts_eff_raw)
+                opts_display = (
+                    f"{opts_orig_raw}->{opts_eff_raw}"
+                    if (
+                        (strip_orig_raw is not None and strip_eff_raw is not None)
+                        or (opts_first_raw is not None and opts_arrow_raw is not None)
+                    )
+                    else opts_orig_raw
+                )
+                if first_av_session_line is None:
+                    first_av_session_line = idx
+                rec = _get_proc(proc)
+                _touch_proc(rec, idx)
+                prewarm_stripped = False
+                if active == 1:
+                    rec["set_active_1_count"] += 1
+                    orig_has_prewarm = bool(opts_orig_int is not None and (opts_orig_int & AVAS_OPT_PREWARM))
+                    eff_has_prewarm = bool(opts_eff_int is not None and (opts_eff_int & AVAS_OPT_PREWARM))
+                    if orig_has_prewarm and not eff_has_prewarm:
+                        prewarm_stripped = True
+                        rec["prewarm_stripped_count"] += 1
+                    elif eff_has_prewarm:
+                        rec["opts_0x20000000_active_count"] += 1
+                else:
+                    rec["set_active_0_count"] += 1
+                    if rec["opts_0x20000000_active_count"] > rec["opts_0x20000000_deactivated_count"]:
+                        rec["opts_0x20000000_deactivated_count"] += 1
+                if ok == 1:
+                    rec["set_active_ok_count"] += 1
+                else:
+                    rec["set_active_fail_count"] += 1
+                av_timeline.append(
+                    {
+                        "line": idx,
+                        "process": proc,
+                        "event": "setActive",
+                        "active": active,
+                        "opts": opts_display,
+                        "opts_orig": opts_orig_raw,
+                        "opts_eff": opts_eff_raw,
+                        "prewarm_stripped": prewarm_stripped,
+                        "ok": ok,
+                        "err": err,
+                    }
+                )
 
         m = RE_AUDIO_START_PROBE.search(line)
         if m:

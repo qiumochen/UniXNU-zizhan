@@ -206,12 +206,12 @@ RE_WEBKIT_OR_MEDIA = re.compile(
     r"(?:WebKit|mediaplaybackd|ZIZHAN_VPU_VT:|ZIZHAN_VPU_SERVICE:\s+PM_ACTIVE)"
 )
 RE_WEBKIT_AUDIO_PLAYBACK = re.compile(
-    r"ZIZHAN_AUDIO_SESSION:\s+com\.apple\.WebKit\.GPU\s+"
+    r"(?:ZIZHAN_AUDIO_SESSION|ZIZHAN_AVAS):\s+com\.apple\.WebKit\.GPU\s+"
     r"(?:category=AVAudioSessionCategoryPlayback\b[^\n]*\bok=1\b|setActive=1\b[^\n]*\bok=1\b)"
 )
 RE_BILI_AUDIO = re.compile(
     r"(?:ZIZHAN_BILI_AUDIO:\s+setActive=1\b[^\n]*\bok=1\b"
-    r"|ZIZHAN_AUDIO_SESSION:\s+bili-universal\s+setActive=1\b[^\n]*\bok=1\b)"
+    r"|(?:ZIZHAN_AUDIO_SESSION|ZIZHAN_AVAS):\s+bili-universal\s+setActive=1\b[^\n]*\bok=1\b)"
 )
 RE_BILI_COMPAT = re.compile(r"ZIZHAN_BILI_COMPAT:")
 RE_CAM_OPEN_PASS = re.compile(r"ZIZHAN_CAM_STREAM:\s+OPEN\s+PASS\b")
@@ -2210,6 +2210,8 @@ def run_audio_timeline_telemetry(
 
         hm = report.get("hal_mount") or {}
         ds = report.get("daemon_summary") or {}
+        avt = (report.get("av_session_events") or {}).get("totals") or {}
+        sp = report.get("start_probes") or {}
         pp = report.get("play_problems") or {}
         dg = report.get("diagnosis") or {}
         compact: dict[str, Any] = {
@@ -2222,6 +2224,13 @@ def run_audio_timeline_telemetry(
             "playback_startio_pass": int(ds.get("playback_pass_count") or 0),
             "playback_stereo_pass": int(ds.get("playback_stereo_pass_count") or 0),
             "max_playback_nonzero_pcm": int(ds.get("max_playback_nonzero") or 0),
+            "opts_0x20000000_unreleased": int(avt.get("opts_0x20000000_unreleased_total") or 0),
+            "prewarm_stripped_total": int(avt.get("prewarm_stripped_total") or 0),
+            "prewarm_skipped_total": int(avt.get("prewarm_skipped_total") or 0),
+            "start_probe_total": int(sp.get("total_count") or 0),
+            "start_probe_ok_count": int(sp.get("ok_count") or 0),
+            "start_probe_err_66681_count": int(sp.get("err_66681_count") or 0),
+            "start_probe_max_dt_ms": int(sp.get("max_dt_ms") or 0),
             "decode_clock_stall_pairs": int(pp.get("decode_clock_stall_pairs") or 0),
             "severe_block_count": int(pp.get("severe_block_count") or 0),
             "reasons": list(dg.get("reasons") or []),
@@ -2239,6 +2248,13 @@ def run_audio_timeline_telemetry(
             "playback_startio_pass": 0,
             "playback_stereo_pass": 0,
             "max_playback_nonzero_pcm": 0,
+            "opts_0x20000000_unreleased": 0,
+            "prewarm_stripped_total": 0,
+            "prewarm_skipped_total": 0,
+            "start_probe_total": 0,
+            "start_probe_ok_count": 0,
+            "start_probe_err_66681_count": 0,
+            "start_probe_max_dt_ms": 0,
             "decode_clock_stall_pairs": 0,
             "severe_block_count": 0,
             "reasons": [f"audio_timeline_error:{exc}"],

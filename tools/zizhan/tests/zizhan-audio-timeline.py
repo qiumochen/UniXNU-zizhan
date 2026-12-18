@@ -391,6 +391,47 @@ class AudioTimelineTest(unittest.TestCase):
         self.assertEqual(cmp["delta"]["prewarm_stripped_delta"], 2)
         self.assertEqual(cmp["delta"]["start_probe_err_66681_delta"], -1)
 
+    def test_phase97c_live_ui_compat18_log_formats(self) -> None:
+        # Exact Phase 97C ui_compat18.c mode=0 (prewarm_stripped=0x20000000->0x0)
+        p97c_mode0 = HAL_MOUNT_OK_LINES + [
+            "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 prewarm_stripped=0x20000000->0x0",
+            "ZIZHAN_AUDIO_SESSION: bili-universal setActive=1 opts=0x0 ok=1 err=0",
+            "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=0 (0x0) dt_ms=11 avas_active=1",
+            "ZIZHAN_AUDIO_DAEMON: session=2 start anchor=2244541060 capture=1 audio_output=0",
+            "Dec 18 10:20:10  audiomxd[85] <Notice>: ZizhanAudio HAL: StartIO result=0 client=76 users=1",
+            "ZIZHAN_AUDIO_DAEMON: session=2 PASS has_out=1 in_active=1 submitted=2809 completed=2809 frames=1348320 nonzero=1011969 max_abs=12851 max_lr=12851/12851 starved=0",
+            "Dec 18 10:20:40  audiomxd[85] <Notice>: ZizhanAudio HAL: StopIO users=0 out_active=1 in_active=0 write_mix=1320 read_in=0",
+        ]
+        rep0 = self.mod.analyze_klog_lines(p97c_mode0, input_name="synth-p97c-mode0")
+        self.assertEqual(rep0["diagnosis"]["verdict"], "startio_healthy")
+        av0 = rep0["av_session_events"]
+        self.assertEqual(av0["totals"]["prewarm_stripped_total"], 1)
+        self.assertEqual(av0["totals"]["prewarm_skipped_total"], 0)
+        self.assertEqual(av0["totals"]["opts_0x20000000_total"], 0)
+        self.assertEqual(av0["totals"]["opts_0x20000000_unreleased_total"], 0)
+        self.assertEqual(av0["by_process"]["mediaplaybackd"]["prewarm_stripped_count"], 1)
+        self.assertEqual(av0["by_process"]["mediaplaybackd"]["set_active_1_count"], 1)
+        self.assertEqual(rep0["start_probes"]["ok_count"], 1)
+        self.assertEqual(rep0["start_probes"]["fast_ok_count"], 1)
+
+        # Exact Phase 97C ui_compat18.c mode=2 (skipped_prewarm=1 raw_opts=0x20000000 mode=2)
+        # Verify it is NOT double-counted as a normal setActive=1 or playback_client_activations!
+        p97c_mode2_only_skip = HAL_MOUNT_OK_LINES + [
+            "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 skipped_prewarm=1 raw_opts=0x20000000 mode=2",
+        ]
+        rep2_only = self.mod.analyze_klog_lines(p97c_mode2_only_skip, input_name="synth-p97c-mode2-skip-only")
+        self.assertEqual(rep2_only["diagnosis"]["verdict"], "no_playback_exercised")
+        av2_only = rep2_only["av_session_events"]
+        self.assertEqual(av2_only["totals"]["prewarm_skipped_total"], 1)
+        self.assertEqual(av2_only["totals"]["set_active_1_total"], 0)
+        self.assertEqual(av2_only["totals"]["playback_client_activations"], 0)
+        self.assertEqual(av2_only["totals"]["opts_0x20000000_unreleased_total"], 0)
+        self.assertEqual(av2_only["by_process"]["mediaplaybackd"]["prewarm_skipped_count"], 1)
+        self.assertEqual(av2_only["by_process"]["mediaplaybackd"]["set_active_1_count"], 0)
+        self.assertEqual(av2_only["timeline"][0]["event"], "skip_prewarm")
+        self.assertEqual(av2_only["timeline"][0]["raw_opts"], "0x20000000")
+        self.assertEqual(av2_only["timeline"][0]["mode"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

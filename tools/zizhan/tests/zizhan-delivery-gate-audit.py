@@ -510,10 +510,11 @@ class DeliveryGateAuditTests(unittest.TestCase):
             klog_p = w2 / "klog-delivery-gate.txt"
             base_klog = klog_p.read_text(encoding="utf-8")
 
-            # 1) R12 stripped prewarm + fast rc=0 start probe -> MACHINE_PASS with R12 telemetry surfaced
+            # 1) R12 stripped prewarm (Phase 97C exact format + skipped_prewarm) + fast rc=0 start probe -> MACHINE_PASS
             klog_p.write_text(
                 base_klog
-                + "ZIZHAN_AVAS: mediaplaybackd setActive=1 opts=0x20000000->0x0 ok=1 err=0\n"
+                + "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 prewarm_stripped=0x20000000->0x0\n"
+                + "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x0 ok=1 err=0 skipped_prewarm=1 raw_opts=0x20000000 mode=2\n"
                 + "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=0 (0x0) dt_ms=12 avas_active=1\n",
                 encoding="utf-8",
             )
@@ -522,6 +523,7 @@ class DeliveryGateAuditTests(unittest.TestCase):
             tl_ck = rep_ok["waves"]["wave2_delivery"]["checks"]["audio_timeline"]
             self.assertEqual(tl_ck["opts_0x20000000_unreleased"], 0)
             self.assertEqual(tl_ck["prewarm_stripped_total"], 1)
+            self.assertEqual(tl_ck["prewarm_skipped_total"], 1)
             self.assertEqual(tl_ck["start_probe_ok_count"], 1)
             self.assertEqual(tl_ck["start_probe_err_66681_count"], 0)
 

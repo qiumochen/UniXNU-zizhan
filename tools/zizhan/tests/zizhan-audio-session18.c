@@ -503,6 +503,38 @@ static void check_phase97c_prewarm_latch_policy(void)
     assert(zizhan_audio_effective_activate_options(true, 0x20000001ul, 2) == 0x1ul);
 }
 
+static void check_phase98a_vdef_prewarm_guard_policy(void)
+{
+    /* Phase 98A (Carbon R13): default prewarm_mode restored to 1 (native); only explicit =0 or =2 overrides. */
+    assert(ZIZHAN_AVAS_PREWARM_MODE_DEFAULT == 1);
+    assert(zizhan_audio_prewarm_mode_from_flags(false, false) == 1);
+    assert(zizhan_audio_prewarm_mode_from_flags(true, false) == 0);
+    assert(zizhan_audio_prewarm_mode_from_flags(false, true) == 2);
+    assert(strcmp(ZIZHAN_VDEF_NOTIFY_NAME, "com.zizhan.audio.drain_vdef") == 0);
+
+    /* UIFeedbackGenerator -prepare blocked only when zizhan_haptics_dry=1 and not opted out. */
+    assert(zizhan_audio_should_block_haptic_prepare(true, false));
+    assert(!zizhan_audio_should_block_haptic_prepare(false, false));
+    assert(!zizhan_audio_should_block_haptic_prepare(true, true));
+    assert(!zizhan_audio_should_block_haptic_prepare(false, true));
+
+    /* Pre-activate vdef drain: only top-level setActive:YES without 0x20000000 prewarm bit, unless guard=0. */
+    assert(zizhan_audio_should_drain_vdef_before_activate(true, 0ul, 0u, false));
+    assert(zizhan_audio_should_drain_vdef_before_activate(true, 1ul, 0u, false));
+    assert(!zizhan_audio_should_drain_vdef_before_activate(true, ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM, 0u, false));
+    assert(!zizhan_audio_should_drain_vdef_before_activate(true, ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM | 1ul, 0u, false));
+    assert(!zizhan_audio_should_drain_vdef_before_activate(false, 0ul, 0u, false));
+    assert(!zizhan_audio_should_drain_vdef_before_activate(true, 0ul, 1u, false));
+    assert(!zizhan_audio_should_drain_vdef_before_activate(true, 0ul, 0u, true));
+
+    /* AudioQueueStart bounded 1x retry only on -66681 when vdef_guard is enabled. */
+    assert(ZIZHAN_AQ_ERR_CANNOT_START == -66681);
+    assert(zizhan_audio_should_retry_aq_start(-66681, false));
+    assert(!zizhan_audio_should_retry_aq_start(-66681, true));
+    assert(!zizhan_audio_should_retry_aq_start(0, false));
+    assert(!zizhan_audio_should_retry_aq_start(-50, false));
+}
+
 int main(void)
 {
     check_constants();
@@ -517,6 +549,7 @@ int main(void)
     check_universal_activate_retry_and_reentrancy();
     check_phase89_c2_background_deactivate_policy();
     check_phase97c_prewarm_latch_policy();
-    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, universal wake activate retry + reentrancy guard, Phase 89 C2 background deactivate handoff, Phase 97C prewarm latch strip/skip, opt-outs remove hooks");
+    check_phase98a_vdef_prewarm_guard_policy();
+    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, universal wake activate retry + reentrancy guard, Phase 89 C2 background deactivate handoff, Phase 97C/98A prewarm & vdef guard policy, opt-outs remove hooks");
     return 0;
 }

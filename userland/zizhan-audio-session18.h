@@ -275,23 +275,57 @@ static inline bool zizhan_audio_should_log_activate(unsigned depth, unsigned pre
     return depth == 0u && prev_count < max_logs;
 }
 
-/* Phase 97C (Carbon R12 C2 / OBS-17):
- * iOS 18 private AVAudioSessionSetActiveOptions bit (1UL << 29 = 0x20000000) passed exclusively
- * by mediaplaybackd during speculative HTML5/AVPlayer prewarm. When VirtualAudioDevice_Default
- * ('vdef') is Off (0) with zero active streams, CoreAudio HALS_IOPrewarmManager latches
- * HALS_IOEngine2 into EngineState::Prewarming (1) without starting ZizhanAudioPlugIn::StartIO,
- * and mediaplaybackd never calls setActive:NO when Safari backgrounds. Subsequent cold
- * AudioDeviceStart(vdef, ioProc) calls observe oldEngineState == 1 != 0 in HALS_IOEngine2::_StartIO,
- * clear needHardwareStart to 0, return noErr without starting hardware IO, and time out in
- * AQMEIO_Base::AwaitIOCycle(1) after 3.000 s (-66681 / kAudioQueueErr_CannotStart).
+/* Phase 97C / 98A (Carbon R12 -> R13 C2 / OBS-17):
+ * Phase 97C dual-wave live verification refuted the R12 ObjC prewarm-latch hypothesis, and
+ * Carbon R13 proved MediaExperience _cmsmUpdatePrewarmStateOfAudioDeviceAndVibrator is a
+ * single `ret` instruction. Default prewarm_mode is therefore restored to 1 (stock native
+ * pass-through); explicit zizhan_audio_prewarm=0 (strip) and =2 (skip mediaplaybackd)
+ * remain available for A/B diagnostics.
  *
- * prewarm_mode (from boot-arg zizhan_audio_prewarm=<0|1|2>, default 0):
- *   0: strip 0x20000000 bit on setActive:YES (default fix)
- *   1: stock pass-through (single-parameter rollback)
- *   2: skip pure-prewarm setActive:YES (opts == 0x20000000) in mediaplaybackd,
- *      and strip 0x20000000 elsewhere
- */
+ * The true culprit is audiomxd AVHapticServer -> SynthOutput::StartPrewarm() ->
+ * AQMEIO_HAL::startNullIOProc() -> AudioDeviceStart('vdef', NULL) leaked across
+ * AQMEIO_HAL::RouteChanged. Phase 98A coordinates:
+ *   1. Blocking UIFeedbackGenerator -prepare when zizhan_haptics_dry=1 (opt-out: zizhan_haptic_prewarm_native=1).
+ *   2. Posting com.zizhan.audio.drain_vdef before top-level non-prewarm AVAudioSession setActive:YES.
+ *   3. Posting drain_vdef + 1x bounded retry when AudioQueueStart hits -66681 (kAudioQueueErr_CannotStart).
+ * All Phase 98A drain/retry actions are disabled together by zizhan_vdef_guard=0. */
 #define ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM 0x20000000ul
+#define ZIZHAN_AVAS_PREWARM_MODE_DEFAULT 1
+#define ZIZHAN_AQ_ERR_CANNOT_START (-66681)
+#ifndef ZIZHAN_VDEF_NOTIFY_NAME
+#define ZIZHAN_VDEF_NOTIFY_NAME "com.zizhan.audio.drain_vdef"
+#endif
+
+static inline int zizhan_audio_prewarm_mode_from_flags(bool opt_strip_0, bool opt_skip_2)
+{
+    if (opt_strip_0) {
+        return 0;
+    }
+    if (opt_skip_2) {
+        return 2;
+    }
+    return ZIZHAN_AVAS_PREWARM_MODE_DEFAULT;
+}
+
+static inline bool zizhan_audio_should_block_haptic_prepare(
+    bool haptics_dry, bool haptic_prewarm_native)
+{
+    return haptics_dry && !haptic_prewarm_native;
+}
+
+static inline bool zizhan_audio_should_drain_vdef_before_activate(
+    bool active, unsigned long opts, unsigned depth, bool guard_disabled)
+{
+    if (!active || depth > 0u || guard_disabled) {
+        return false;
+    }
+    return (opts & ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM) == 0ul;
+}
+
+static inline bool zizhan_audio_should_retry_aq_start(int32_t rc, bool guard_disabled)
+{
+    return rc == ZIZHAN_AQ_ERR_CANNOT_START && !guard_disabled;
+}
 
 static inline bool zizhan_audio_should_skip_prewarm_activate(
     const char *progname,

@@ -5425,6 +5425,7 @@ static void zizhan_loc_probe_tick(void *unused)
  * Shared AppGroup container, Haptics/Earpiece bridge, and Folded 9:16 window fit --- */
 static bool gAppCompatObjcInstalled;
 static IMP gOrigAppGroupUrl;
+static IMP gOrigFeedbackPrepare;
 static IMP gOrigImpactOccurred;
 static IMP gOrigImpactIntensity;
 static IMP gOrigSelectionChanged;
@@ -5767,8 +5768,88 @@ static void zizhan_hook_AudioPlayAlert(uint32_t soundID) {
 typedef int32_t (*zizhan_aq_start_fn)(void *inAQ, const void *inStartTime);
 typedef int32_t (*zizhan_au_start_fn)(void *inUnit);
 
+static const char *zizhan_avas_utf8(id value);
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
+
 static bool zizhan_audio_probe_enabled(void) {
     return !boot_option("zizhan_audio_probe=0");
+}
+
+static void zizhan_log_audio_start_route(int32_t rc) {
+    void *pool = objc_autoreleasePoolPush();
+    const char *prog = getprogname();
+    const char *cat = "?";
+    const char *out_port = "?";
+    const char *out_uid = "?";
+    int other = -1;
+    Class avasCls = objc_lookUpClass("AVAudioSession");
+    if (avasCls) {
+        SEL sShared = sel_registerName("sharedInstance");
+        Method mShared = class_getClassMethod(avasCls, sShared);
+        id avas = (mShared && method_abi(mShared, "@", 0, ""))
+                      ? ((id(*)(Class, SEL))objc_msgSend)(avasCls, sShared)
+                      : nil;
+        if (avas) {
+            Class ac = object_getClass(avas);
+            SEL sCat = sel_registerName("category");
+            Method mCat = ac ? class_getInstanceMethod(ac, sCat) : NULL;
+            if (mCat && method_abi(mCat, "@", 0, "")) {
+                const char *s = zizhan_avas_utf8(((id(*)(id, SEL))objc_msgSend)(avas, sCat));
+                if (s && s[0]) {
+                    cat = s;
+                }
+            }
+            SEL sOther = sel_registerName("isOtherAudioPlaying");
+            Method mOther = ac ? class_getInstanceMethod(ac, sOther) : NULL;
+            if (mOther && method_abi(mOther, "Bc", 0, "")) {
+                other = ((BOOL(*)(id, SEL))objc_msgSend)(avas, sOther) ? 1 : 0;
+            }
+            SEL sRoute = sel_registerName("currentRoute");
+            Method mRoute = ac ? class_getInstanceMethod(ac, sRoute) : NULL;
+            id route = (mRoute && method_abi(mRoute, "@", 0, ""))
+                           ? ((id(*)(id, SEL))objc_msgSend)(avas, sRoute)
+                           : nil;
+            if (route) {
+                Class rcCls = object_getClass(route);
+                SEL sOuts = sel_registerName("outputs");
+                Method mOuts = rcCls ? class_getInstanceMethod(rcCls, sOuts) : NULL;
+                id outs = (mOuts && method_abi(mOuts, "@", 0, ""))
+                              ? ((id(*)(id, SEL))objc_msgSend)(route, sOuts)
+                              : nil;
+                if (outs) {
+                    Class oc = object_getClass(outs);
+                    SEL sFirst = sel_registerName("firstObject");
+                    Method mFirst = oc ? class_getInstanceMethod(oc, sFirst) : NULL;
+                    id first = (mFirst && method_abi(mFirst, "@", 0, ""))
+                                   ? ((id(*)(id, SEL))objc_msgSend)(outs, sFirst)
+                                   : nil;
+                    if (first) {
+                        Class fc = object_getClass(first);
+                        SEL sPt = sel_registerName("portType");
+                        Method mPt = fc ? class_getInstanceMethod(fc, sPt) : NULL;
+                        if (mPt && method_abi(mPt, "@", 0, "")) {
+                            const char *s = zizhan_avas_utf8(((id(*)(id, SEL))objc_msgSend)(first, sPt));
+                            if (s && s[0]) {
+                                out_port = s;
+                            }
+                        }
+                        SEL sUid = sel_registerName("UID");
+                        Method mUid = fc ? class_getInstanceMethod(fc, sUid) : NULL;
+                        if (mUid && method_abi(mUid, "@", 0, "")) {
+                            const char *s = zizhan_avas_utf8(((id(*)(id, SEL))objc_msgSend)(first, sUid));
+                            if (s && s[0]) {
+                                out_uid = s;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fprintf(stderr, "ZIZHAN_AUDIO_START_ROUTE: %s rc=%d cat=%s out_port=%s out_uid=%s other=%d\n",
+            prog ? prog : "?", (int)rc, cat, out_port, out_uid, other);
+    objc_autoreleasePoolPop(pool);
 }
 
 static int32_t zizhan_hook_AudioQueueStart(void *inAQ, const void *inStartTime) {
@@ -5796,6 +5877,26 @@ static int32_t zizhan_hook_AudioQueueStart(void *inAQ, const void *inStartTime) 
                     (unsigned long long)dt_ms,
                     atomic_load(&gAudioSessionActive) ? 1 : 0);
         }
+        if (rc != 0) {
+            zizhan_log_audio_start_route(rc);
+        }
+    }
+    if (zizhan_audio_should_retry_aq_start(rc, boot_option("zizhan_vdef_guard=0"))) {
+        (void)notify_post(ZIZHAN_VDEF_NOTIFY_NAME);
+        usleep(60000);
+        uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        int32_t retry_rc = fn(inAQ, inStartTime);
+        uint64_t retry_dt_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t1) / 1000000ull;
+        const char *prog = getprogname();
+        fprintf(stderr,
+                "ZIZHAN_AUDIO_START_PROBE: %s fn=AudioQueueStart retry_rc=%d (0x%x) dt_ms=%llu avas_active=%d\n",
+                prog ? prog : "?", (int)retry_rc, (unsigned int)retry_rc,
+                (unsigned long long)retry_dt_ms,
+                atomic_load(&gAudioSessionActive) ? 1 : 0);
+        if (retry_rc != 0) {
+            zizhan_log_audio_start_route(retry_rc);
+        }
+        rc = retry_rc;
     }
     return rc;
 }
@@ -5824,6 +5925,9 @@ static int32_t zizhan_hook_AudioOutputUnitStart(void *inUnit) {
                     prog ? prog : "?", (int)rc, (unsigned int)rc,
                     (unsigned long long)dt_ms,
                     atomic_load(&gAudioSessionActive) ? 1 : 0);
+        }
+        if (rc != 0) {
+            zizhan_log_audio_start_route(rc);
         }
     }
     return rc;
@@ -5877,6 +5981,10 @@ static id zizhan_app_group_url(id self, SEL _cmd, id groupId) {
     return url ? ((id(*)(id, SEL))objc_msgSend)((id)url, sel_registerName("autorelease")) : nil;
 }
 
+static void zizhan_hap_prepare_noop(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+}
 static void zizhan_trigger_hap_cmd(int cmd) {
     if (zizhan_cam_ctl_write(cmd) != 0) {
         usleep(2000);
@@ -6243,6 +6351,11 @@ static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
     id localErr = nil;
     id *ep = err ? err : &localErr;
     const unsigned depth = gAudioActivateDepth;
+    if (zizhan_audio_should_drain_vdef_before_activate(
+            active != NO, 0ul, depth, boot_option("zizhan_vdef_guard=0"))) {
+        (void)notify_post(ZIZHAN_VDEF_NOTIFY_NAME);
+        usleep(25000);
+    }
     gAudioActivateDepth++;
     BOOL ok = orig ? ((BOOL(*)(id, SEL, BOOL, id *))orig)(self, _cmd, active, ep) : YES;
     gAudioActivateDepth--;
@@ -6271,13 +6384,9 @@ static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
 }
 
 static int zizhan_audio_prewarm_mode(void) {
-    if (boot_option("zizhan_audio_prewarm=1")) {
-        return 1;
-    }
-    if (boot_option("zizhan_audio_prewarm=2")) {
-        return 2;
-    }
-    return 0;
+    return zizhan_audio_prewarm_mode_from_flags(
+        boot_option("zizhan_audio_prewarm=0"),
+        boot_option("zizhan_audio_prewarm=2"));
 }
 
 static BOOL zizhan_avas_set_active_options(id self, SEL _cmd, BOOL active, unsigned long opts, id *err) {
@@ -6301,6 +6410,11 @@ static BOOL zizhan_avas_set_active_options(id self, SEL _cmd, BOOL active, unsig
     id localErr = nil;
     id *ep = err ? err : &localErr;
     const unsigned depth = gAudioActivateDepth;
+    if (zizhan_audio_should_drain_vdef_before_activate(
+            active != NO, opts, depth, boot_option("zizhan_vdef_guard=0"))) {
+        (void)notify_post(ZIZHAN_VDEF_NOTIFY_NAME);
+        usleep(25000);
+    }
     gAudioActivateDepth++;
     BOOL ok = orig
                   ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))orig)(self, _cmd, active, eff_opts, ep)
@@ -6934,6 +7048,18 @@ static void zizhan_app_sandbox_compat_policy(void) {
         if (notCls && !__atomic_load_n(&gOrigNotifOccurred, __ATOMIC_ACQUIRE) &&
             (m = class_getInstanceMethod(notCls, sel_registerName("notificationOccurred:")))) {
             zizhan_swizzle_release_imp(m, (IMP)zizhan_hap_notif, &gOrigNotifOccurred);
+        }
+        const bool haptic_prewarm_native =
+            boot_option("zizhan_haptic_prewarm_native=1") ||
+            boot_option("zizhan_haptic_prewarm_native");
+        if (zizhan_audio_should_block_haptic_prepare(
+                boot_option("zizhan_haptics_dry=1"), haptic_prewarm_native)) {
+            Class fgCls = objc_lookUpClass("UIFeedbackGenerator");
+            if (fgCls && !__atomic_load_n(&gOrigFeedbackPrepare, __ATOMIC_ACQUIRE) &&
+                (m = class_getInstanceMethod(fgCls, sel_registerName("prepare"))) &&
+                method_abi(m, "v", 0, "")) {
+                zizhan_swizzle_release_imp(m, (IMP)zizhan_hap_prepare_noop, &gOrigFeedbackPrepare);
+            }
         }
         if (winCls && !__atomic_load_n(&gOrigWinLayout, __ATOMIC_ACQUIRE) &&
             (m = class_getInstanceMethod(winCls, sel_registerName("layoutSubviews")))) {

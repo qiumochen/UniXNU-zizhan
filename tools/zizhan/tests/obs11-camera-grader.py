@@ -385,6 +385,15 @@ def test_corrupt_truncated_tiny_and_valid_image_defense() -> None:
         assert 35.0 <= m_good["luma_mean"] <= 230.0, m_good
         assert m_good["lap_var"] >= 60.0 and m_good["grad_l1"] >= 6.0, m_good
 
+        # Pure-stdlib PNG fallback (simulating Linux CI without ffprobe/ffmpeg) matches exactly
+        orig_find = grader._find_media_tool
+        try:
+            grader._find_media_tool = lambda _name: None
+            m_stdlib = grader.analyze_png_metrics(good_file)
+        finally:
+            grader._find_media_tool = orig_find
+        assert m_stdlib == m_good, (m_stdlib, m_good)
+
         kfile = p / "v63-bright.klog"
         kfile.write_text(
             BASE_LOCK

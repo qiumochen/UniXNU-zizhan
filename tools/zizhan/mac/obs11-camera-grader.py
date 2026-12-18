@@ -255,7 +255,7 @@ def parse_camera_klog(klog_text: str, userland_log: str = "", health_text: str =
     }
 
 
-def _find_media_tool(name: str) -> str:
+def _find_media_tool(name: str) -> str | None:
     import shutil
     found = shutil.which(name)
     if found:
@@ -264,7 +264,118 @@ def _find_media_tool(name: str) -> str:
         cand = Path(prefix) / name
         if cand.is_file():
             return str(cand)
-    return name
+    return None
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_crop_rgb24_stdlib(raw: bytes) -> tuple[int, int, int, int, bytes]:
+    """Pure-stdlib 8-bit non-interlaced PNG decoder returning (w, h, cw, ch, crop_rgb24)."""
+    if not raw.startswith(PNG_MAGIC):
+        raise ValueError("not a PNG")
+    pos = 8
+    size = len(raw)
+    w = h = bit_depth = color_type = interlace = -1
+    idat_parts: list[bytes] = []
+    while pos + 12 <= size:
+        clen, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+        cdata_start = pos + 8
+        cdata_end = cdata_start + clen
+        pos = cdata_end + 4
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(
+                ">IIBBBBB", raw[cdata_start:cdata_end]
+            )
+        elif ctype == b"IDAT":
+            idat_parts.append(raw[cdata_start:cdata_end])
+        elif ctype == b"IEND":
+            break
+    if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
+        raise ValueError(f"image_too_small:{w}x{h}")
+    if bit_depth != 8 or interlace != 0:
+        raise ValueError(f"unsupported_png_format:bit_depth={bit_depth},interlace={interlace}")
+    bpp_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    if color_type not in bpp_map:
+        raise ValueError(f"unsupported_png_color_type:{color_type}")
+    bpp = bpp_map[color_type]
+    stride = w * bpp
+    inflated = zlib.decompress(b"".join(idat_parts))
+    expected_len = (1 + stride) * h
+    if len(inflated) != expected_len:
+        raise ValueError(f"short_png_idat:{len(inflated)}!={expected_len}")
+
+    cw, ch, cx, cy = int(w * 0.6), int(h * 0.6), int(w * 0.2), int(h * 0.18)
+    if cw < 4 or ch < 4:
+        raise ValueError(f"image_crop_too_small:{cw}x{ch}")
+
+    out = bytearray(cw * ch * 3)
+    prev = bytearray(stride)
+    out_idx = 0
+    for y in range(h):
+        row_off = y * (1 + stride)
+        ftype = inflated[row_off]
+        src = inflated[row_off + 1 : row_off + 1 + stride]
+        cur = bytearray(stride)
+        if ftype == 0:
+            cur[:] = src
+        elif ftype == 1:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + a) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (src[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + _paeth_predictor(a, b, c)) & 0xFF
+        else:
+            raise ValueError(f"invalid_png_filter:{ftype}")
+        if cy <= y < cy + ch:
+            if color_type == 2:
+                s0 = cx * 3
+                s1 = (cx + cw) * 3
+                out[out_idx : out_idx + cw * 3] = cur[s0:s1]
+                out_idx += cw * 3
+            elif color_type == 6:
+                for x in range(cx, cx + cw):
+                    p = x * 4
+                    out[out_idx] = cur[p]
+                    out[out_idx + 1] = cur[p + 1]
+                    out[out_idx + 2] = cur[p + 2]
+                    out_idx += 3
+            elif color_type == 0:
+                for x in range(cx, cx + cw):
+                    v = cur[x]
+                    out[out_idx] = v
+                    out[out_idx + 1] = v
+                    out[out_idx + 2] = v
+                    out_idx += 3
+            else:  # color_type == 4
+                for x in range(cx, cx + cw):
+                    v = cur[x * 2]
+                    out[out_idx] = v
+                    out[out_idx + 1] = v
+                    out[out_idx + 2] = v
+                    out_idx += 3
+        prev = cur
+    return w, h, cw, ch, bytes(out)
 
 
 def _validate_image_integrity(image_path: Path) -> str | None:
@@ -331,38 +442,44 @@ def _validate_image_integrity(image_path: Path) -> str | None:
 
 
 def analyze_png_metrics(image_path: Path) -> dict[str, Any]:
-    """Compute central-crop luminance, Laplacian variance, gradient, RGB cast, and clipped-white fraction via ffmpeg."""
+    """Compute central-crop luminance, Laplacian variance, gradient, RGB cast, and clipped-white fraction."""
     integrity_err = _validate_image_integrity(image_path)
     if integrity_err is not None:
         return {"error": integrity_err}
     try:
         ffprobe_bin = _find_media_tool("ffprobe")
         ffmpeg_bin = _find_media_tool("ffmpeg")
-        pr = subprocess.run(
-            [
-                ffprobe_bin, "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height", "-of", "csv=p=0", str(image_path),
-            ],
-            capture_output=True, text=True, check=True, timeout=15,
-        )
-        first_line = next((ln.strip() for ln in pr.stdout.splitlines() if ln.strip()), "")
-        parts = [p for p in first_line.rstrip(",").split(",") if p]
-        if len(parts) != 2:
-            return {"error": f"invalid ffprobe dimensions: {first_line!r}"}
-        w, h = int(parts[0]), int(parts[1])
-        if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
-            return {"error": f"image_too_small:{w}x{h}"}
-        cw, ch, cx, cy = int(w * 0.6), int(h * 0.6), int(w * 0.2), int(h * 0.18)
-        if cw < 4 or ch < 4:
-            return {"error": f"image_crop_too_small:{cw}x{ch}"}
-        raw_rgb = subprocess.run(
-            [
-                ffmpeg_bin, "-v", "error", "-err_detect", "explode", "-i", str(image_path),
-                "-vf", f"crop={cw}:{ch}:{cx}:{cy},format=rgb24",
-                "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-            ],
-            capture_output=True, check=True, timeout=20,
-        ).stdout
+        if ffprobe_bin and ffmpeg_bin:
+            pr = subprocess.run(
+                [
+                    ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height", "-of", "csv=p=0", str(image_path),
+                ],
+                capture_output=True, text=True, check=True, timeout=15,
+            )
+            first_line = next((ln.strip() for ln in pr.stdout.splitlines() if ln.strip()), "")
+            parts = [p for p in first_line.rstrip(",").split(",") if p]
+            if len(parts) != 2:
+                return {"error": f"invalid ffprobe dimensions: {first_line!r}"}
+            w, h = int(parts[0]), int(parts[1])
+            if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
+                return {"error": f"image_too_small:{w}x{h}"}
+            cw, ch, cx, cy = int(w * 0.6), int(h * 0.6), int(w * 0.2), int(h * 0.18)
+            if cw < 4 or ch < 4:
+                return {"error": f"image_crop_too_small:{cw}x{ch}"}
+            raw_rgb = subprocess.run(
+                [
+                    ffmpeg_bin, "-v", "error", "-err_detect", "explode", "-i", str(image_path),
+                    "-vf", f"crop={cw}:{ch}:{cx}:{cy},format=rgb24",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                ],
+                capture_output=True, check=True, timeout=20,
+            ).stdout
+        else:
+            raw_bytes = image_path.read_bytes()
+            if not raw_bytes.startswith(PNG_MAGIC):
+                return {"error": "missing ffprobe/ffmpeg for non-PNG image"}
+            w, h, cw, ch, raw_rgb = _decode_png_crop_rgb24_stdlib(raw_bytes)
         if len(raw_rgb) < cw * ch * 3:
             return {"error": f"short rgb buffer ({len(raw_rgb)} < {cw * ch * 3})"}
 

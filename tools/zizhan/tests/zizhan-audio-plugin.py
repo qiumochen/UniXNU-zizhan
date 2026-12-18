@@ -61,9 +61,19 @@ assert "notify_register_dispatch" in source and "ZIZHAN_VDEF_NOTIFY_NAME" in sou
 assert "gStartIOInFlight" in source, "must guard against draining while StartIO is in flight"
 assert 'ZizhanAudio HAL: hdev_guard_drain reason=%s dev=%u uid=%s hidn=%u pre_running=%u stops=%u post_running=%u io_users=%d' in source
 assert 'ZizhanAudio HAL: hdev id=%u cls=0x%08x hidn=%u uid=%s livn=%u goin=%u gone=%u tran=0x%08x sr=%.0f fsiz=%u agrp=[%s] grup=[%s]' in source
+# Phase 98D (OBS-17 / C2): 'cfsz'/'fsiz'/'fsz#' contract + idle fsiz_reset + zizhan_fsiz_fix=0 rollback
+assert "zizhan_fsiz_fix=0" in source, "single-arg rollback zizhan_fsiz_fix=0 required"
+assert "kZizhanAudioPropCalculateBufferFrameSize = 'cfsz'" in source, "must implement 'cfsz' property"
+assert "kZizhanAudioPropBufferFrameSizeRange = 'fsz#'" in source, "must implement 'fsz#' property"
+assert '"AudioObjectSetPropertyData"' in source, "must dlsym AudioObjectSetPropertyData with PAC strip"
+assert "ZizhanAudio HAL: fsiz_reset dev=%u uid=%s pre=%u st=%d post=%u" in source, "must log fsiz_reset telemetry"
+assert "ZizhanAudio HAL: cfsz query req=%u reply=%u pid=%d" in source, "must log cfsz negotiation"
+assert "ZizhanAudio HAL: fsiz set req=%u prev=%u cur=%u pid=%d" in source, "must log fsiz set calls"
+assert "zizhan_hal_fsiz_should_reset" in source, "must gate idle fsiz_reset via shared pure-C helper"
 assert '"init_ready"' in source, "must schedule init_ready device table dump"
 dump_fn = source[source.index("static void zizhan_hal_dump_and_guard"):source.index("static void initVdefGuard")]
 assert dump_fn.index("ZizhanAudio HAL: hdev id=%u") < dump_fn.index("zizhan_hdev_should_drain"), "must log full read-only hdev state BEFORE draining"
+assert dump_fn.index("ZizhanAudio HAL: hdev id=%u") < dump_fn.index("zizhan_hal_fsiz_should_reset"), "must log full read-only hdev state BEFORE fsiz_reset"
 stop_io = source[source.index("static OSStatus StopIO"):source.index("static OSStatus GetZeroTimeStamp")]
 assert "dispatch_after" in stop_io and '"post_stopio"' in stop_io, "StopIO must schedule async post_stopio drain"
 assert "zizhan_hal_dump_and_guard" in stop_io and stop_io.index("pthread_mutex_unlock(&gLock)") < stop_io.index("dispatch_after")
@@ -224,6 +234,34 @@ static void test_vdef_guard_state_machine(void)
     uint64_t h2 = zizhan_hal_hash_mix_str(zizhan_hal_hash_mix_u32(ZIZHAN_HAL_FNV1A_OFFSET, 47u), "35");
     uint64_t h3 = zizhan_hal_hash_mix_str(zizhan_hal_hash_mix_u32(ZIZHAN_HAL_FNV1A_OFFSET, 47u), "36");
     assert(h1 == h2 && h1 != h3);
+
+    /* 11. Phase 98D: 'cfsz'/'fsiz'/'fsz#' calculation & idle fsiz_reset gating */
+    assert(zizhan_bootarg_has_token("zizhan_fsiz_fix=0", "zizhan_fsiz_fix=0"));
+    assert(!zizhan_bootarg_has_token("zizhan_fsiz_fix=01", "zizhan_fsiz_fix=0"));
+    assert(!zizhan_hal_valid_buffer_frame_size(0u));
+    assert(!zizhan_hal_valid_buffer_frame_size(255u));
+    assert(zizhan_hal_valid_buffer_frame_size(256u));
+    assert(zizhan_hal_valid_buffer_frame_size(1024u));
+    assert(zizhan_hal_valid_buffer_frame_size(4096u));
+    assert(!zizhan_hal_valid_buffer_frame_size(4097u));
+
+    assert(zizhan_hal_calc_buffer_frame_size(4096u, 1024u, true) == 1024u);
+    assert(zizhan_hal_calc_buffer_frame_size(4096u, 1024u, false) == 4096u);
+    assert(zizhan_hal_calc_buffer_frame_size(1024u, 1024u, true) == 1024u);
+    assert(zizhan_hal_calc_buffer_frame_size(512u, 1024u, true) == 512u);
+    assert(zizhan_hal_calc_buffer_frame_size(64u, 1024u, true) == 256u);
+    assert(zizhan_hal_calc_buffer_frame_size(0u, 512u, true) == 512u);
+    assert(zizhan_hal_calc_buffer_frame_size(0u, 0u, true) == 1024u);
+
+    assert(zizhan_hal_fsiz_should_reset("VirtualAudioDevice_Default", 4096u, true));
+    assert(zizhan_hal_fsiz_should_reset("VAD [vdef] AggDev 2", 4096u, true));
+    assert(!zizhan_hal_fsiz_should_reset("VirtualAudioDevice_Default", 1024u, true));
+    assert(!zizhan_hal_fsiz_should_reset("VAD [vdef] AggDev 2", 512u, true));
+    assert(!zizhan_hal_fsiz_should_reset("Null_Device", 0u, true));
+    assert(!zizhan_hal_fsiz_should_reset("Codec", 4096u, true));
+    assert(!zizhan_hal_fsiz_should_reset("ZizhanAudioDevice", 4096u, true));
+    assert(!zizhan_hal_fsiz_should_reset("VirtualAudioDevice_Default", 4096u, false));
+    assert(!zizhan_hal_fsiz_should_reset(NULL, 4096u, true));
 }
 
 typedef struct {

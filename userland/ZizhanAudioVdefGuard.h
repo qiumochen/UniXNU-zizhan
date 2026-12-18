@@ -31,6 +31,18 @@ extern "C" {
 #define ZIZHAN_VDEF_GUARD_MAX_STOPS 4u
 #define ZIZHAN_VDEF_NOTIFY_NAME "com.zizhan.audio.drain_vdef"
 
+/* Phase 98D (OBS-17 / C2): Buffer frame size contract & idle reset thresholds.
+ * 22H374 HALS_IOContext_Legacy_Impl::SetBufferFrameSize queries 'cfsz'
+ * (kAudioDevicePropertyCalculateBufferFrameSize) with a 4-byte UInt32 qualifier
+ * representing the requested frame size. Clamping 'cfsz' to [256..1024] while
+ * advertising 'fsz#' [256..4096] and resetting idle virtual/aggregate devices
+ * from >1024 back to 1024 keeps Playback IOContexts in the healthy 1024-frame
+ * (21.33 ms) regime. Opt-out: zizhan_fsiz_fix=0. */
+#define ZIZHAN_AUDIO_FSIZ_MIN 256u
+#define ZIZHAN_AUDIO_FSIZ_DEFAULT 1024u
+#define ZIZHAN_AUDIO_FSIZ_MAX_CAP 1024u
+#define ZIZHAN_AUDIO_FSIZ_RANGE_MAX 4096u
+
 typedef struct {
     int (*is_busy)(void *ctx);
     int (*read_running)(void *ctx, uint32_t *out_running);
@@ -95,6 +107,34 @@ static inline bool zizhan_hdev_is_physical_codec_uid(const char *uid)
 static inline bool zizhan_hdev_should_drain(const char *uid, uint32_t goin)
 {
     if (goin == 0u || !uid) {
+        return false;
+    }
+    return !zizhan_hdev_is_physical_codec_uid(uid);
+}
+
+static inline bool zizhan_hal_valid_buffer_frame_size(uint32_t frames)
+{
+    return frames >= ZIZHAN_AUDIO_FSIZ_MIN && frames <= ZIZHAN_AUDIO_FSIZ_RANGE_MAX;
+}
+
+static inline uint32_t zizhan_hal_calc_buffer_frame_size(
+    uint32_t requested, uint32_t current, bool cap_to_1024)
+{
+    uint32_t frames = requested ? requested : (current ? current : ZIZHAN_AUDIO_FSIZ_DEFAULT);
+    if (frames < ZIZHAN_AUDIO_FSIZ_MIN) {
+        frames = ZIZHAN_AUDIO_FSIZ_MIN;
+    }
+    const uint32_t ceiling = cap_to_1024 ? ZIZHAN_AUDIO_FSIZ_MAX_CAP : ZIZHAN_AUDIO_FSIZ_RANGE_MAX;
+    if (frames > ceiling) {
+        frames = ceiling;
+    }
+    return frames;
+}
+
+static inline bool zizhan_hal_fsiz_should_reset(
+    const char *uid, uint32_t fsiz, bool fsiz_fix_enabled)
+{
+    if (!fsiz_fix_enabled || !uid || fsiz <= ZIZHAN_AUDIO_FSIZ_MAX_CAP) {
         return false;
     }
     return !zizhan_hdev_is_physical_codec_uid(uid);

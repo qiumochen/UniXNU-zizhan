@@ -543,6 +543,24 @@ static void check_phase98a_vdef_prewarm_guard_policy(void)
     assert(!zizhan_audio_should_log_category(1u, 0u, 24u, false));
 }
 
+static void check_phase98d_io_buffer_reset_policy(void)
+{
+    /* Phase 98D (OBS-17 / C2): reset IOBufferDuration > 30 ms (e.g. 4096 frames = 85.33 ms)
+     * back to 1024/48000 s (21.33 ms) before top-level non-prewarm setActive:YES. */
+    assert(ZIZHAN_AUDIO_TARGET_IO_BUFFER_SEC > 0.021 && ZIZHAN_AUDIO_TARGET_IO_BUFFER_SEC < 0.022);
+    assert(zizhan_audio_should_reset_io_buffer_before_activate(true, 0ul, 0u, 4096.0 / 48000.0, false));
+    assert(zizhan_audio_should_reset_io_buffer_before_activate(true, 1ul, 0u, 0.08533, false));
+    assert(!zizhan_audio_should_reset_io_buffer_before_activate(true, 0ul, 0u, 1024.0 / 48000.0, false));
+    assert(!zizhan_audio_should_reset_io_buffer_before_activate(true, 0ul, 0u, 0.030, false));
+    assert(!zizhan_audio_should_reset_io_buffer_before_activate(true, 0ul, 0u, 0.0, false));
+    assert(!zizhan_audio_should_reset_io_buffer_before_activate(true, 0ul, 0u, -0.1, false));
+    assert(!zizhan_audio_should_reset_io_buffer_before_activate(true, 0ul, 0u, 0.0 / 0.0, false));
+    assert(!zizhan_audio_should_reset_io_buffer_before_activate(true, ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM, 0u, 0.08533, false));
+    assert(!zizhan_audio_should_reset_io_buffer_before_activate(true, 0ul, 1u, 0.08533, false));
+    assert(!zizhan_audio_should_reset_io_buffer_before_activate(false, 0ul, 0u, 0.08533, false));
+    assert(!zizhan_audio_should_reset_io_buffer_before_activate(true, 0ul, 0u, 0.08533, true));
+}
+
 int main(void)
 {
     check_constants();
@@ -558,6 +576,7 @@ int main(void)
     check_phase89_c2_background_deactivate_policy();
     check_phase97c_prewarm_latch_policy();
     check_phase98a_vdef_prewarm_guard_policy();
-    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, universal wake activate retry + reentrancy guard, Phase 89 C2 background deactivate handoff, Phase 97C/98A prewarm & vdef guard policy, opt-outs remove hooks");
+    check_phase98d_io_buffer_reset_policy();
+    puts("PASS zizhan-audio-session18: long-form -> Default without WebKit churn, VoiceChat -> Default with receiver armed first, refused-setter undo, multi-app focus recovery, universal wake activate retry + reentrancy guard, Phase 89 C2 background deactivate handoff, Phase 97C/98A prewarm & vdef guard policy, Phase 98D IO buffer reset policy, opt-outs remove hooks");
     return 0;
 }

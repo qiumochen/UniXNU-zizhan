@@ -6460,6 +6460,47 @@ static void zizhan_avas_note_active(bool active, bool ok) {
     }
 }
 
+static void zizhan_avas_maybe_reset_io_buffer(id self, BOOL active, unsigned long opts, unsigned depth) {
+    if (!self || !active || depth > 0u) {
+        return;
+    }
+    const bool fsiz_disabled = boot_option("zizhan_fsiz_fix=0");
+    if (fsiz_disabled) {
+        return;
+    }
+    Class ac = object_getClass(self);
+    if (!ac) {
+        return;
+    }
+    SEL sIo = sel_registerName("IOBufferDuration");
+    Method mIo = class_getInstanceMethod(ac, sIo);
+    if (!mIo || !method_abi(mIo, "d", 0, "")) {
+        return;
+    }
+    const double pre_sec = ((double(*)(id, SEL))objc_msgSend)(self, sIo);
+    if (!zizhan_audio_should_reset_io_buffer_before_activate(
+            active != NO, opts, depth, pre_sec, fsiz_disabled)) {
+        return;
+    }
+    SEL sSetPref = sel_registerName("setPreferredIOBufferDuration:error:");
+    Method mSetPref = class_getInstanceMethod(ac, sSetPref);
+    if (!mSetPref || !method_abi(mSetPref, "Bc", 2, "d^")) {
+        return;
+    }
+    id ioErr = nil;
+    const BOOL ok = ((BOOL(*)(id, SEL, double, id *))objc_msgSend)(
+        self, sSetPref, ZIZHAN_AUDIO_TARGET_IO_BUFFER_SEC, &ioErr);
+    const long err_code = ok ? 0l : zizhan_avas_err_code(ioErr);
+    const double post_sec = ((double(*)(id, SEL))objc_msgSend)(self, sIo);
+    static _Atomic unsigned s_io_reset_logs = 0;
+    if (atomic_fetch_add(&s_io_reset_logs, 1u) < 32u || !ok) {
+        const char *prog = getprogname();
+        fprintf(stderr,
+                "ZIZHAN_AUDIO_SESSION: %s pref_io_reset pre_ms=%.2f target_ms=21.33 ok=%d err=%ld post_ms=%.2f\n",
+                prog ? prog : "?", pre_sec * 1000.0, ok ? 1 : 0, err_code, post_sec * 1000.0);
+    }
+}
+
 static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
     IMP orig = __atomic_load_n(&gOrigAudioSetActive, __ATOMIC_ACQUIRE);
     id localErr = nil;
@@ -6470,6 +6511,7 @@ static BOOL zizhan_avas_set_active(id self, SEL _cmd, BOOL active, id *err) {
         (void)notify_post(ZIZHAN_VDEF_NOTIFY_NAME);
         usleep(25000);
     }
+    zizhan_avas_maybe_reset_io_buffer(self, active, 0ul, depth);
     gAudioActivateDepth++;
     BOOL ok = orig ? ((BOOL(*)(id, SEL, BOOL, id *))orig)(self, _cmd, active, ep) : YES;
     gAudioActivateDepth--;
@@ -6529,6 +6571,7 @@ static BOOL zizhan_avas_set_active_options(id self, SEL _cmd, BOOL active, unsig
         (void)notify_post(ZIZHAN_VDEF_NOTIFY_NAME);
         usleep(25000);
     }
+    zizhan_avas_maybe_reset_io_buffer(self, active, opts, depth);
     gAudioActivateDepth++;
     BOOL ok = orig
                   ? ((BOOL(*)(id, SEL, BOOL, unsigned long, id *))orig)(self, _cmd, active, eff_opts, ep)

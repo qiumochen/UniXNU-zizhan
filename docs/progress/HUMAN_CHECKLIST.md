@@ -1,19 +1,18 @@
 # 待人工验证清单
 
-> **🛑 2026-12-18 18:56 CST 永久交付硬门禁与 P0 阻塞公告（现有 3 份 `next-fix-1215-v59-*` 全部维持 `BLOCKED_BY_OBS15_OBS16`，且在 C2 / `OBS-17` 根治并通过独立 Carbon 交付门禁 #4 `DELIVERY_GATE_PASS` 前，严禁打包任何 `v63` `*-attended` 在场有声包）**：
+> **🛑 2026-12-18 20:15 CST 永久交付硬门禁与交付解冻条件公告（现有 3 份 `next-fix-1215-v59-*` 全部维持 `BLOCKED_BY_OBS15_OBS16`，且在独立 Carbon 交付门禁 #4 全绿 `DELIVERY_GATE_PASS` 前，严禁打包任何 `v63` `*-attended` 在场有声包）**：
 > - **永久「Carbon 全功能交付回归门禁」**：今后**任何版本交付人工验证前，必须先由独立的 Carbon（`gemini-4-carbon`, `thought_level=high`）逐项完成全功能回归清单并全绿 PASS**（覆盖旋转/传感器 `OBS-15`、控制中心首屏+方向锁+媒体播放器页 `OBS-16`、Safari/B 站音画与立体声 `StartIO` PCM、相机/相册、外屏/深睡唤醒、音频/震动不变量、Wi-Fi/BT、多应用驻留、`0/12` 内核红线与逐帧截屏目视复核），才可交付 Yuxuan 验证；**Carbon 交付回归优先级严格高于普通 1A 疑难攻坚，必须为其预留额度；未通过前绝不得交付或邀请人工验证**。
-> - **Carbon 交付门禁 #1/#2/#3 真实审计与当前 `v63 + fix-phase98c-hidden-dev-probe-v96-64g` 实态**：
+> - **Carbon 交付门禁 #1/#2/#3 真实审计与当前 `v63 + fix-phase98d-fsiz-contract-v97-64g` 实态**：
 >   - **Carbon 交付门禁 #1（2026-12-17 03:11 CST）终判 `DELIVERY_GATE_FAIL`**：波次 1 命中孤立 `NO_FASTBOOT`（零盲重试止损），并审计抓出旧波次 2 脚本 3 项覆盖缺口与缺失静音 `v62-cam` 镜像（已于 Phase 87 补齐 `run-wave-delivery-gate.py`）。
 >   - **Carbon 交付门禁 #2（2026-12-17 06:49–07:56 CST）终判 `DELIVERY_GATE_FAIL`**：**Wave 1（`OBS-15` + `OBS-16`）`100% PASS`**（11/11 截屏目视通过），前置 USB-C `2/2 PASS`，Wave 2 `0/12` 红线、`0` 崩溃，失败全源于脚本缺口 B1–B4（已于 Phase 88 修复并单次实机自验）。
 >   - **Carbon 交付门禁 #3（2026-12-17 午间）终判 `DELIVERY_GATE_FAIL`**：Wave 1 `OBS-15`/`OBS-16` 同源 `PASS`，无环绕全量 klog 捕获 3 项真实阻塞项 C1/C2/C3。
->   - **Phase 89–98C `v63 + fix-phase98c-hidden-dev-probe-v96-64g` 前置清零（均已 `DEVICE_VERIFIED`）**：
+>   - **Phase 89–98D `v63 + fix-phase98d-fsiz-contract-v97-64g` 前置清零（均已 `DEVICE_VERIFIED`）**：
 >     - [x] **`OBS-15` & `OBS-16`（P0 · `DEVICE_VERIFIED` · 门禁 #2/#3 与 Phase 90 `v63` Wave B `100% PASS`）**：冷启首次下拉控制中心首屏（`white=5.236%/blue=2417`）、方向锁 `0->1->0`、P2 媒体页（`diff=5.98`）、`25°` 四向旋转 `[4,1,3,2,4]`、折合标志 `1->0`、右手系陀螺仪在 36 槽位 `v63` 零回归通过。
->     - [x] **C1（36 槽位 GPU）/ C3（`18/18` App）/ `MediaRemoteUI` MPS 守卫 / `/pong/init` `bindfs_allow=true` / `BuiltIn Codec` 内置 `Speaker` 路由（`DEVICE_VERIFIED`）**：`v63 + v96-64g` 实机清零全部阻断崩溃（`18/18` App PASS、`crash-triage blocking=0`、`0/13` 红线、`Darwin24 board HAL view result=0`、`routing mode=builtin-codec`、第三方路由切换内置 `Speaker`、`v63-cam` `IMX766 IFE_0 WM24` 3/3 锁流预检 PASS、Phase 96/97C Safari 解静音加固）。
-> - **当前唯一剩余 P0 交付阻塞项（1 项）**：
->   - [ ] **`OBS-17`（P0 · `IN_PROGRESS` · C2：`14-App + Safari` 后新建冷启 `Playback` 客户端零 `StartIO`）**：Phase 94 证伪 R11 `'ptbo'`；Phase 95 同核同窗口实证净启 B 站跨 `T0–T3` 连续 **`5× StartIO PASS`**；Phase 97C 实机捕获 `AudioQueueStart rc=-66681 dt_ms=3047..3100` 并证伪 R12-A/R12-B；Phase 98A 证伪 `'vdef' Prewarming` 假说；Phase 98B 排除可见虚拟设备泄漏与 `Codec` 解绑；**Phase 98C（`v63 + v96-64g` 单波次实机验真）全量枚举 `'ownd'`/`dOut`/`sOut`/`id=2..128` 彻底揭秘 `dOut=47 = Null_Device ('null', 44100 Hz)` 及全量 5 个设备全程 `goin=0 gone=0`（`hdev_guard_drain=0`），封死全部隐藏虚拟设备泄漏盲区，同时首次活捉 `id=61`/`id=71` 的 `fsiz` 在 `L19104`（`mediaplaybackd` 后 / `WebKit.GPU setActive=1`）由 `1024` 永久跳变为 `4096`（`85.33 ms`，`bili-universal` 18× `-66681` 全为 `io_ms=85.33 sec_sil=0 out_lat=0.304`，物理 `Codec` 缺 `fsiz`/`fsz#` 报 `fsiz=0`）**，将下一步靶点精确聚焦于 `fsiz=1024->4096` 跳变与 `AQDefaultDevice -> HALS_IOContext` 交互。
+>     - [x] **C1（36 槽位 GPU）/ C3（`18/18` App）/ `MediaRemoteUI` MPS 守卫 / `/pong/init` `bindfs_allow=true` / `BuiltIn Codec` 内置 `Speaker` 路由（`DEVICE_VERIFIED`）**：`v63 + v97-64g` 实机清零全部阻断崩溃（`18/18` App PASS、`crash-triage blocking=0`、`0/13` 红线、`Darwin24 board HAL view result=0`、`routing mode=builtin-codec`、第三方路由切换内置 `Speaker`、`v63-cam` `IMX766 IFE_0 WM24` 3/3 锁流预检 PASS）。
+>     - [x] **`OBS-17`（P0 · C2 音频根因已于 Phase 98D `v63 + v97-64g` 实机攻克，待独立 Carbon 交付门禁 #4 终审闭环）**：静态破译 `22H374 CoreAudio` `'cfsz'`（`kAudioDevicePropertyCalculateBufferFrameSize`）并落地 `'cfsz'/'fsiz'/'fsz#'` 契约 + 空闲 `fsiz_reset` + `pref_io_reset`（`zizhan_fsiz_fix=0` 可回滚）后，开机 `L3618 cfsz query req=1024 reply=1024`，全程 `id=61`/`id=71` 恒定 `fsiz=1024`（零次跳变 `4096`），**`14-App + Safari` 后冷启原生 B 站 `AudioQueueStart` 由 `18× rc=-66681` 清零为 `2/2 rc=0 (0/406 ms)`，`session=4 StartIO PASS` 真立体声 `1,197,446` 帧（`max_lr=11318/11318, starved=0`），`audio-timeline` 转为 `startio_healthy (playback_startio_pass=4, stereo=4)`**，Safari 阶段亦首次 `session=3 StartIO PASS (write_mix=799)`（仅因双悬浮条 `muted_toast` 点击后 `bar_hidden` 未二次点喇叭致网页留在 `Ambient` 静音态，待极小脚本加固后直进独立 Carbon 交付门禁 #4）。
 > - **在场包冻结纪律（硬红线）**：
 >   - 下方 3 份 `next-fix-1215-v59-{attended,cam-attended,o2-attended}` 继续维持 **`BLOCKED_BY_OBS15_OBS16（禁止再交付人工验证）`**；
->   - **严禁打包或交付任何 `v63` `*-attended` 在场有声包**，直至 C2（`OBS-17`）真正根治且独立 **Carbon（`gemini-4-carbon`, `thought_level=high`）交付门禁 #4** 全绿 `DELIVERY_GATE_PASS` 后方可产出新版签收包并邀请人工验收。
+>   - **严禁打包或交付任何 `v63` `*-attended` 在场有声包**，直至独立 **Carbon（`gemini-4-carbon`, `thought_level=high`）交付门禁 #4** 全绿 `DELIVERY_GATE_PASS` 后方可产出新版签收包并邀请人工验收。
 
 ---
 

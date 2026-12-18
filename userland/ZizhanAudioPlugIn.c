@@ -79,6 +79,8 @@ static uint64_t gInReadPos;
 static uint32_t gInAnchored;
 static int gLegacyThunMode;
 static int gVdefGuardDisabled;
+static int gFsizFixDisabled;
+static atomic_uint gBufferFrameSize = ZIZHAN_AUDIO_FSIZ_DEFAULT;
 static pthread_once_t gBootArgsOnce = PTHREAD_ONCE_INIT;
 static void setHostClock(void);
 
@@ -99,8 +101,12 @@ static void initBootArgsMode(void) {
     if (zizhan_bootarg_has_token(buf, "zizhan_vdef_guard=0")) {
         gVdefGuardDisabled = 1;
     }
-    syslog(LOG_NOTICE, "ZizhanAudio HAL: routing mode=%s",
-           gLegacyThunMode ? "legacy-thun" : "builtin-codec");
+    if (zizhan_bootarg_has_token(buf, "zizhan_fsiz_fix=0")) {
+        gFsizFixDisabled = 1;
+    }
+    syslog(LOG_NOTICE, "ZizhanAudio HAL: routing mode=%s fsiz_fix=%d",
+           gLegacyThunMode ? "legacy-thun" : "builtin-codec",
+           gFsizFixDisabled ? 0 : 1);
 }
 static int legacyThun(void) {
     pthread_once(&gBootArgsOnce, initBootArgsMode);
@@ -109,6 +115,10 @@ static int legacyThun(void) {
 static int vdefGuardEnabled(void) {
     pthread_once(&gBootArgsOnce, initBootArgsMode);
     return !gVdefGuardDisabled;
+}
+static int fsizFixEnabled(void) {
+    pthread_once(&gBootArgsOnce, initBootArgsMode);
+    return !gFsizFixDisabled;
 }
 
 /* Phase 98A (Carbon R13 C2 / OBS-17): audiomxd-internal guard for leaked
@@ -136,6 +146,8 @@ enum {
     kZizhanAudioPropDeviceIsRunningSomewhere = 'gone',
     kZizhanAudioPropNominalSampleRate = 'nsrt',
     kZizhanAudioPropBufferFrameSize = 'fsiz',
+    kZizhanAudioPropBufferFrameSizeRange = 'fsz#',
+    kZizhanAudioPropCalculateBufferFrameSize = 'cfsz',
     kZizhanAudioPropAggregateActiveSubDevices = 'agrp',
     kZizhanAudioPropAggregateFullSubDevices = 'grup',
     kZizhanAudioClassAudioDevice = 'adev',
@@ -161,11 +173,19 @@ typedef OSStatus (*zizhan_ao_get_prop_fn)(
     const void *inQualifierData,
     UInt32 *ioDataSize,
     void *outData);
+typedef OSStatus (*zizhan_ao_set_prop_fn)(
+    AudioObjectID inObjectID,
+    const AudioObjectPropertyAddress *inAddress,
+    UInt32 inQualifierDataSize,
+    const void *inQualifierData,
+    UInt32 inDataSize,
+    const void *inData);
 typedef OSStatus (*zizhan_ad_stop_fn)(AudioObjectID inDevice, const void *inProcID);
 
 static dispatch_queue_t gVdefGuardQueue;
 static zizhan_ao_get_prop_size_fn gAudioObjectGetPropertyDataSize;
 static zizhan_ao_get_prop_fn gAudioObjectGetPropertyData;
+static zizhan_ao_set_prop_fn gAudioObjectSetPropertyData;
 static zizhan_ad_stop_fn gAudioDeviceStop;
 static int gVdefNotifyToken = -1;
 static atomic_bool gVdefGuardReady = false;
@@ -522,6 +542,7 @@ static void zizhan_hal_dump_and_guard(const char *reason) {
         snap_hash = zizhan_hal_hash_mix_u32(snap_hash, (uint32_t)s->hidn);
         snap_hash = zizhan_hal_hash_mix_u32(snap_hash, (uint32_t)s->goin);
         snap_hash = zizhan_hal_hash_mix_u32(snap_hash, (uint32_t)s->gone);
+        snap_hash = zizhan_hal_hash_mix_u32(snap_hash, (uint32_t)s->fsiz);
         snap_hash = zizhan_hal_hash_mix_str(snap_hash, s->uid);
         snap_hash = zizhan_hal_hash_mix_str(snap_hash, s->agrp);
     }
@@ -572,6 +593,7 @@ static void zizhan_hal_dump_and_guard(const char *reason) {
     };
 
     uint32_t drained = 0u;
+    uint32_t fsiz_resets = 0u;
     if (!zizhan_vdef_hal_is_busy(NULL)) {
         for (uint32_t i = 0u; i < dev_count; ++i) {
             const ZizhanHalDevSnap *s = &gHalDevSnaps[i];
@@ -592,8 +614,37 @@ static void zizhan_hal_dump_and_guard(const char *reason) {
                        (unsigned)res.post_running, (int)res.io_users);
             }
         }
+        /* Phase 98D (OBS-17 / C2): Reset any idle virtual/aggregate device stuck at fsiz > 1024
+         * (e.g. id=61 VirtualAudioDevice_Default or id=71 VAD [vdef] AggDev 2 jumping to 4096
+         * after Safari/mediaplaybackd) back to 1024 frames. Opt-out: zizhan_fsiz_fix=0. */
+        if (fsizFixEnabled() && gAudioObjectSetPropertyData) {
+            const AudioObjectPropertyAddress fsiz_addr = {
+                kZizhanAudioPropBufferFrameSize,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            for (uint32_t i = 0u; i < dev_count; ++i) {
+                const ZizhanHalDevSnap *s = &gHalDevSnaps[i];
+                if (!zizhan_hal_fsiz_should_reset(s->uid, (uint32_t)s->fsiz, true)) {
+                    continue;
+                }
+                if (zizhan_vdef_hal_is_busy(NULL)) {
+                    break;
+                }
+                UInt32 target = (UInt32)ZIZHAN_AUDIO_FSIZ_DEFAULT;
+                OSStatus st = gAudioObjectSetPropertyData(
+                    s->id, &fsiz_addr, 0u, NULL, (UInt32)sizeof(target), &target);
+                UInt32 post = zizhan_hal_read_u32_prop(
+                    s->id, kZizhanAudioPropBufferFrameSize, (UInt32)s->fsiz);
+                fsiz_resets++;
+                syslog(LOG_NOTICE,
+                       "ZizhanAudio HAL: fsiz_reset dev=%u uid=%s pre=%u st=%d post=%u reason=%s io_users=%u",
+                       (unsigned)s->id, s->uid, (unsigned)s->fsiz, (int)st, (unsigned)post,
+                       why, (unsigned)atomic_load(&gIoUsers));
+            }
+        }
     }
-    if (!should_dump && drained == 0u && strcmp(why, "notify") == 0) {
+    if (!should_dump && drained == 0u && fsiz_resets == 0u && strcmp(why, "notify") == 0) {
         syslog(LOG_NOTICE,
                "ZizhanAudio HAL: hdev_guard reason=notify devs=%u drained=0 changed=%u dOut=%u sOut=%u io_users=%u",
                (unsigned)dev_count, (unsigned)diff_init, (unsigned)d_out, (unsigned)s_out,
@@ -611,14 +662,18 @@ static void initVdefGuard(void) {
     }
     void *raw_size = dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyDataSize");
     void *raw_get = dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
+    void *raw_set = dlsym(RTLD_DEFAULT, "AudioObjectSetPropertyData");
     void *raw_stop = dlsym(RTLD_DEFAULT, "AudioDeviceStop");
     if (!raw_size || !raw_get || !raw_stop) {
-        syslog(LOG_ERR, "ZizhanAudio HAL: vdef_guard dlsym failed size=%d get=%d stop=%d",
-               raw_size ? 1 : 0, raw_get ? 1 : 0, raw_stop ? 1 : 0);
+        syslog(LOG_ERR, "ZizhanAudio HAL: vdef_guard dlsym failed size=%d get=%d set=%d stop=%d",
+               raw_size ? 1 : 0, raw_get ? 1 : 0, raw_set ? 1 : 0, raw_stop ? 1 : 0);
         return;
     }
     gAudioObjectGetPropertyDataSize = (zizhan_ao_get_prop_size_fn)ZIZHAN_STRIP_PAC_FN(raw_size);
     gAudioObjectGetPropertyData = (zizhan_ao_get_prop_fn)ZIZHAN_STRIP_PAC_FN(raw_get);
+    if (raw_set) {
+        gAudioObjectSetPropertyData = (zizhan_ao_set_prop_fn)ZIZHAN_STRIP_PAC_FN(raw_set);
+    }
     gAudioDeviceStop = (zizhan_ad_stop_fn)ZIZHAN_STRIP_PAC_FN(raw_stop);
     gVdefGuardQueue = dispatch_queue_create("org.unixnu.zizhan.audio.vdef_guard", DISPATCH_QUEUE_SERIAL);
     if (!gVdefGuardQueue) {
@@ -634,7 +689,8 @@ static void initVdefGuard(void) {
             zizhan_hal_dump_and_guard("notify");
         });
     atomic_store(&gVdefGuardReady, true);
-    syslog(LOG_NOTICE, "ZizhanAudio HAL: vdef_guard initialized notify_status=%u", (unsigned)ns);
+    syslog(LOG_NOTICE, "ZizhanAudio HAL: vdef_guard initialized notify_status=%u set_prop=%d fsiz_fix=%d",
+           (unsigned)ns, gAudioObjectSetPropertyData ? 1 : 0, fsizFixEnabled());
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    gVdefGuardQueue, ^{
                        zizhan_hal_dump_and_guard("init_ready");
@@ -839,7 +895,8 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
             a->mSelector == kAudioSelectorControlPropertyCurrentItem) ||
            ((o == kOutStream || (o == kInStream && captureReady())) &&
             (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat || a->mSelector == kAudioStreamPropertyIsActive)) ||
-           (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate);
+           (o == kDevice && (a->mSelector == kAudioDevicePropertyNominalSampleRate ||
+                             (fsizFixEnabled() && a->mSelector == kZizhanAudioPropBufferFrameSize)));
     return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 
@@ -948,8 +1005,32 @@ static OSStatus setPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
             f->mFramesPerPacket==1 && f->mBytesPerFrame==expected.mBytesPerFrame &&
             f->mChannelsPerFrame==want_ch && f->mBitsPerChannel==32 ? 0 : kAudioDeviceUnsupportedFormatError;
     }
-    if (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate)
+    if (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate) {
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
+    }
+    if (o == kDevice && fsizFixEnabled() && a->mSelector == kZizhanAudioPropBufferFrameSize) {
+        if (size < sizeof(UInt32)) {
+            return kAudioHardwareBadPropertySizeError;
+        }
+        const UInt32 req = *(const UInt32 *)data;
+        if (!zizhan_hal_valid_buffer_frame_size((uint32_t)req)) {
+            return kAudioHardwareIllegalOperationError;
+        }
+        const UInt32 clamped = (UInt32)zizhan_hal_calc_buffer_frame_size(
+            (uint32_t)req, (uint32_t)atomic_load(&gBufferFrameSize), true);
+        const UInt32 prev = (UInt32)atomic_exchange(&gBufferFrameSize, (unsigned)clamped);
+        syslog(LOG_NOTICE, "ZizhanAudio HAL: fsiz set req=%u prev=%u cur=%u pid=%d",
+               (unsigned)req, (unsigned)prev, (unsigned)clamped, (int)pid);
+        if (clamped != prev && gHost) {
+            AudioObjectPropertyAddress changed = {
+                kZizhanAudioPropBufferFrameSize,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            gHost->PropertiesChanged(gHost, kDevice, 1, &changed);
+        }
+        return 0;
+    }
     return kAudioHardwareUnknownPropertyError;
 }
 
@@ -1116,6 +1197,51 @@ static OSStatus propertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_
         case kAudioDevicePropertySafetyOffset: REPLY(UInt32, latencyFrames()+2*ZIZHAN_AUDIO_PERIOD_FRAMES);
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
+        case kZizhanAudioPropBufferFrameSize: {
+            if (!fsizFixEnabled()) {
+                return kAudioHardwareUnknownPropertyError;
+            }
+            REPLY(UInt32, (UInt32)atomic_load(&gBufferFrameSize));
+        }
+        case kZizhanAudioPropBufferFrameSizeRange: {
+            if (!fsizFixEnabled()) {
+                return kAudioHardwareUnknownPropertyError;
+            }
+            REPLY(AudioValueRange, ((AudioValueRange){(Float64)ZIZHAN_AUDIO_FSIZ_MIN, (Float64)ZIZHAN_AUDIO_FSIZ_RANGE_MAX}));
+        }
+        case kZizhanAudioPropCalculateBufferFrameSize: {
+            if (!fsizFixEnabled()) {
+                return kAudioHardwareUnknownPropertyError;
+            }
+            if (inDataSize < sizeof(UInt32)) {
+                return kAudioHardwareBadPropertySizeError;
+            }
+            const UInt32 req = (q && qs >= sizeof(UInt32)) ? *(const UInt32 *)q : 0u;
+            const UInt32 reply = (UInt32)zizhan_hal_calc_buffer_frame_size(
+                (uint32_t)req, (uint32_t)atomic_load(&gBufferFrameSize), true);
+            if (q && qs >= sizeof(UInt32)) {
+                static pthread_mutex_t cfsz_lock = PTHREAD_MUTEX_INITIALIZER;
+                static struct { UInt32 req; UInt32 reply; } cfsz_seen[16];
+                static unsigned cfsz_count;
+                pthread_mutex_lock(&cfsz_lock);
+                unsigned ci = 0u;
+                for (; ci < cfsz_count; ++ci) {
+                    if (cfsz_seen[ci].req == req && cfsz_seen[ci].reply == reply) {
+                        break;
+                    }
+                }
+                if (ci == cfsz_count && cfsz_count < 16u) {
+                    cfsz_seen[cfsz_count].req = req;
+                    cfsz_seen[cfsz_count++].reply = reply;
+                    syslog(LOG_NOTICE, "ZizhanAudio HAL: cfsz query req=%u reply=%u pid=%d",
+                           (unsigned)req, (unsigned)reply, (int)pid);
+                }
+                pthread_mutex_unlock(&cfsz_lock);
+            }
+            *(UInt32 *)outData = reply;
+            *outDataSize = (UInt32)sizeof(UInt32);
+            return 0;
+        }
         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
         case kAudioDevicePropertyZeroTimeStampPeriod: REPLY(UInt32, ZIZHAN_AUDIO_RING_FRAMES);
         case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1);

@@ -362,6 +362,33 @@ static inline unsigned long zizhan_audio_effective_activate_options(
     return (opts & ~ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM);
 }
 
+/* Phase 98D (OBS-17 / C2): Before top-level non-prewarm AVAudioSession setActive:YES,
+ * if the session's current IOBufferDuration has jumped above 30 ms (>1440 frames, e.g.
+ * 4096 frames = 85.33 ms after Safari/mediaplaybackd), request 1024/48000 s (21.33 ms)
+ * so WebKit.GPU and bili-universal start AudioQueue in the healthy 1024-frame regime.
+ * Single-arg rollback: zizhan_fsiz_fix=0. */
+#define ZIZHAN_AUDIO_TARGET_IO_BUFFER_SEC (1024.0 / 48000.0)
+#define ZIZHAN_AUDIO_IO_BUFFER_HIGH_SEC 0.030
+
+static inline bool zizhan_audio_should_reset_io_buffer_before_activate(
+    bool active,
+    unsigned long opts,
+    unsigned depth,
+    double cur_io_sec,
+    bool fsiz_fix_disabled)
+{
+    if (fsiz_fix_disabled || !active || depth > 0u) {
+        return false;
+    }
+    if ((opts & ZIZHAN_AVAS_ACTIVATE_OPT_PREWARM) != 0ul) {
+        return false;
+    }
+    if (!(cur_io_sec > ZIZHAN_AUDIO_IO_BUFFER_HIGH_SEC) || !(cur_io_sec < 10.0)) {
+        return false;
+    }
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

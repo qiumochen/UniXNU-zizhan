@@ -51,7 +51,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 import zlib
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -1010,43 +1010,65 @@ def ensure_safari_unmuted(
         sleep_fn(1.5)
         p_after, _ = capture_fn("02-safari-08-unmuted.png")
         post_icon = detect_safari_muted_speaker_icon(p_after)
+        first_post_state = post_icon.get("speaker_state")
         hover_second_tap = False
+        hover_trigger_state: str | None = None
+        hover_skipped_already_playback = False
         slider_tap_xy: list[int] | None = None
         extra_taps: list[list[int]] = []
 
-        if post_icon.get("speaker_state") == "muted":
-            # iPadOS Safari :hover-first: 1st tap expands the vertical volume popup
-            # (volume=0) without firing click; send a 2nd tap on the same speaker icon.
-            tap_fn((tx, ty))
-            hover_second_tap = True
-            extra_taps.append([tx, ty])
-            sleep_fn(1.5)
-            p_after, _ = capture_fn("02-safari-08b-unmuted-click2.png")
-            post_icon = detect_safari_muted_speaker_icon(p_after)
-
-            if post_icon.get("speaker_state") == "muted":
-                # Page remembered volume=0: tap ~75% up the vertical volume track
-                # directly above the speaker icon (e.g. (500, 500) for (500, 580)).
-                sy = max(1, ty - 80)
-                tap_fn((tx, sy))
-                slider_tap_xy = [tx, sy]
-                extra_taps.append([tx, sy])
+        if first_post_state != "unmuted":
+            # Phase 98H: On iPadOS Safari :hover-first, the 1st tap on the speaker icon can
+            # expand the vertical volume=0 popup while the bottom control bar simultaneously
+            # hides (`speaker_state == "bar_hidden"`, e.g. Phase 98G 02-safari-08-unmuted.png).
+            # Guard against re-muting if WebKit.GPU already entered AVAudioSessionCategoryPlayback
+            # during a bar_hidden transition; otherwise chain 2nd speaker tap + volume-track tap.
+            if first_post_state != "muted" and RE_WEBKIT_AUDIO_PLAYBACK.search(klog_slice_fn() or ""):
+                hover_skipped_already_playback = True
+                sleep_fn(2.5)
+            else:
+                hover_trigger_state = str(first_post_state or "unknown")
+                tap_fn((tx, ty))
+                hover_second_tap = True
+                extra_taps.append([tx, ty])
                 sleep_fn(1.5)
-                p_after, _ = capture_fn("02-safari-08c-unmuted-slider.png")
+                p_after, _ = capture_fn("02-safari-08b-unmuted-click2.png")
                 post_icon = detect_safari_muted_speaker_icon(p_after)
+                second_post_state = post_icon.get("speaker_state")
 
-            # Allow WebKit.GPU to promote AVAudioSession to Playback and stream PCM.
-            sleep_fn(4.0)
+                need_slider_tap = second_post_state == "muted" or (
+                    second_post_state != "unmuted"
+                    and not RE_WEBKIT_AUDIO_PLAYBACK.search(klog_slice_fn() or "")
+                )
+                if need_slider_tap:
+                    # Page remembered volume=0 (or bar stayed hidden without Playback promotion):
+                    # tap ~75% up the vertical volume track directly above the speaker icon
+                    # (e.g. (500, 500) for (500, 580)), which raises volume without ever re-muting.
+                    sy = max(1, ty - 80)
+                    tap_fn((tx, sy))
+                    slider_tap_xy = [tx, sy]
+                    extra_taps.append([tx, sy])
+                    sleep_fn(1.5)
+                    p_after, _ = capture_fn("02-safari-08c-unmuted-slider.png")
+                    post_icon = detect_safari_muted_speaker_icon(p_after)
+
+                # Allow WebKit.GPU to promote AVAudioSession to Playback and stream PCM.
+                sleep_fn(4.0)
         else:
-            # First tap already unmuted (or hid bar); wait remaining settle window.
+            # First tap already confirmed unmuted; wait remaining settle window.
             sleep_fn(2.5)
 
         out_extra: dict[str, Any] = {
             "tap_xy": [tx, ty],
+            "first_tap_speaker_state": first_post_state,
             "post_speaker_state": post_icon.get("speaker_state"),
             "post_shot": p_after.name,
             "hover_second_tap": hover_second_tap,
         }
+        if hover_trigger_state is not None:
+            out_extra["hover_trigger_state"] = hover_trigger_state
+        if hover_skipped_already_playback:
+            out_extra["hover_skipped_already_playback"] = True
         if slider_tap_xy is not None:
             out_extra["slider_tap_xy"] = slider_tap_xy
         if extra_taps:
@@ -1524,6 +1546,32 @@ def is_bili_feed_ready(
     }
 
 
+def _file_sha256_full(path: Path) -> str:
+    """Return full 64-hex SHA-256 of a file, or empty string if missing."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _normalize_hash_lookup(hashes: Iterable[str] | None) -> tuple[set[str], set[str]]:
+    """Split iterable of full (64-hex) or 16-hex prefix SHA-256 strings into lookup sets."""
+    full_set: set[str] = set()
+    prefix16_set: set[str] = set()
+    if not hashes:
+        return full_set, prefix16_set
+    for raw_h in hashes:
+        tok = str(raw_h or "").strip().lower()
+        if not tok:
+            continue
+        if len(tok) >= 64:
+            full_set.add(tok[:64])
+            prefix16_set.add(tok[:16])
+        elif len(tok) >= 16:
+            prefix16_set.add(tok[:16])
+    return full_set, prefix16_set
+
+
 def evaluate_motion_sequence(
     frame_paths: list[Path],
     *,
@@ -1532,18 +1580,28 @@ def evaluate_motion_sequence(
     max_psnr_db: float = 42.0,
     min_moving_pairs: int = 2,
     allow_leading_black: bool = False,
+    prior_frame_hashes: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate consecutive playback frames for non-black content and sustained real video motion.
 
     Requires at least `min_moving_pairs` (default 2) CONSECUTIVE non-black frame pairs to exceed
     pixel-motion thresholds inside the central video ROI, rejecting one-shot control-bar fade-ins,
-    non-consecutive fade-in/fade-out oscillations (`[T, F, T]`), black-to-poster transitions, and
-    static 00:00 placeholders. When `allow_leading_black=True`, leading black loading frames
-    (e.g. player `00:00/00:00` before first decoded video frame) are excluded from the non-black
-    motion streak while still requiring all subsequent frames to be non-black and to yield at least
-    `min_moving_pairs` consecutive non-black moving pairs.
+    non-consecutive fade-in/fade-out oscillations (`[T, F, T]`), black-to-poster transitions,
+    static 00:00 placeholders, and Phase 98H frozen-swapchain loops (cyclic old-frame oscillation
+    such as `A -> B -> A` or `A -> B -> C -> A`, insufficient unique frame hashes in the active
+    window, or cross-stage stale frame hashes matching `prior_frame_hashes`). When
+    `allow_leading_black=True`, leading black loading frames (e.g. player `00:00/00:00` before
+    first decoded video frame) are excluded from the non-black motion streak while still requiring
+    all subsequent frames to be non-black and to yield at least `min_moving_pairs` consecutive
+    non-black moving pairs of strictly distinct, non-stale frames.
     """
     frame_info = [analyze_png(p, roi_norm=roi_norm) for p in frame_paths]
+    frame_hashes: list[str] = []
+    for p, fi in zip(frame_paths, frame_info):
+        h_full = _file_sha256_full(p)
+        frame_hashes.append(h_full)
+        if h_full:
+            fi["sha256_full"] = h_full
     leading_black = 0
     for fi in frame_info:
         if fi.get("ok"):
@@ -1567,24 +1625,79 @@ def evaluate_motion_sequence(
         pair_flags.append(is_valid_move)
 
     nonblack_count = sum(1 for fi in frame_info if fi.get("ok"))
-    active_frames = frame_info[leading_black:] if allow_leading_black else frame_info
-    active_nonblack_ok = len(active_frames) >= (max(1, int(min_moving_pairs)) + 1) and all(
+    active_start = leading_black if allow_leading_black else 0
+    active_indices = list(range(active_start, len(frame_paths)))
+    active_frames = frame_info[active_start:]
+    req_pairs = max(1, int(min_moving_pairs))
+    active_nonblack_ok = len(active_frames) >= (req_pairs + 1) and all(
         fi.get("ok") for fi in active_frames
     )
+
+    # Phase 98H: Full SHA-256 deduplication, non-adjacent cyclic-loop detection, and
+    # cross-stage stale-frame rejection against frozen compositor swapchain buffers.
+    active_hashes = [frame_hashes[i] for i in active_indices if frame_hashes[i]]
+    unique_active_frames = len(set(active_hashes))
+    seen_closed: set[str] = set()
+    cyclic_hashes: list[str] = []
+    prev_h: str | None = None
+    for h in active_hashes:
+        if prev_h is not None and h != prev_h:
+            seen_closed.add(prev_h)
+        if h in seen_closed and h not in cyclic_hashes:
+            cyclic_hashes.append(h)
+        prev_h = h
+    cyclic_frame_repeat = bool(cyclic_hashes)
+
+    prior_full, prior_prefix16 = _normalize_hash_lookup(prior_frame_hashes)
+    stale_prior_frames: list[dict[str, str]] = []
+    if prior_full or prior_prefix16:
+        for idx in active_indices:
+            h = frame_hashes[idx]
+            if not h:
+                continue
+            if h in prior_full or h[:16] in prior_prefix16:
+                stale_prior_frames.append({"frame": frame_paths[idx].name, "sha256": h[:16]})
+    stale_prior_frame_detected = bool(stale_prior_frames)
 
     moving_count = sum(1 for flag in pair_flags if flag)
     max_consec = 0
     cur_consec = 0
-    for flag in pair_flags:
+    has_unique_moving_streak = False
+    for idx, flag in enumerate(pair_flags):
         if flag:
             cur_consec += 1
             if cur_consec > max_consec:
                 max_consec = cur_consec
+            if cur_consec >= req_pairs:
+                streak_start = idx - req_pairs + 1
+                streak_hashes = [
+                    frame_hashes[k]
+                    for k in range(streak_start, streak_start + req_pairs + 1)
+                    if frame_hashes[k]
+                ]
+                if len(streak_hashes) == (req_pairs + 1) and len(set(streak_hashes)) == (req_pairs + 1):
+                    has_unique_moving_streak = True
         else:
             cur_consec = 0
     trailing_consec = cur_consec
 
-    req_pairs = max(1, int(min_moving_pairs))
+    unique_frames_ok = unique_active_frames >= (req_pairs + 1) and has_unique_moving_streak
+    motion_ok = (
+        active_nonblack_ok
+        and max_consec >= req_pairs
+        and unique_frames_ok
+        and not cyclic_frame_repeat
+        and not stale_prior_frame_detected
+    )
+    rejection_reason: str | None = None
+    if not motion_ok:
+        if stale_prior_frame_detected:
+            rejection_reason = "stale_prior_frame"
+        elif cyclic_frame_repeat:
+            rejection_reason = "cyclic_frame_repeat"
+        elif active_nonblack_ok and max_consec >= req_pairs and not unique_frames_ok:
+            rejection_reason = "insufficient_unique_frames"
+
     max_diff = max(
         (
             float(p.get("mean_abs_diff", 0.0))
@@ -1602,10 +1715,16 @@ def evaluate_motion_sequence(
         default=99.0,
     )
     return {
-        "ok": active_nonblack_ok and max_consec >= req_pairs,
+        "ok": motion_ok,
         "frames_total": len(frame_paths),
         "frames_nonblack": nonblack_count,
         "leading_black_frames": leading_black,
+        "unique_active_frames": unique_active_frames,
+        "cyclic_frame_repeat": cyclic_frame_repeat,
+        "cyclic_hashes": [h[:16] for h in cyclic_hashes],
+        "stale_prior_frame_detected": stale_prior_frame_detected,
+        "stale_prior_frames": stale_prior_frames,
+        "rejection_reason": rejection_reason,
         "moving_pairs": moving_count,
         "max_consecutive_moving_pairs": max_consec,
         "trailing_consecutive_moving_pairs": trailing_consec,
@@ -1629,6 +1748,7 @@ def sample_motion_with_tail_extension(
     max_psnr_db: float = 42.0,
     min_moving_pairs: int = 2,
     allow_leading_black: bool = True,
+    prior_frame_hashes: Iterable[str] | None = None,
 ) -> tuple[list[Path], dict[str, Any]]:
     """Capture playback frames and append bounded tail frame(s) only when tail motion is active.
 
@@ -1650,11 +1770,14 @@ def sample_motion_with_tail_extension(
         max_psnr_db=max_psnr_db,
         min_moving_pairs=min_moving_pairs,
         allow_leading_black=allow_leading_black,
+        prior_frame_hashes=prior_frame_hashes,
     )
     extra_used = 0
     max_extra = max(0, int(max_extra_frames))
     req_pairs = max(1, int(min_moving_pairs))
     while not motion.get("ok") and extra_used < max_extra:
+        if motion.get("cyclic_frame_repeat") or motion.get("stale_prior_frame_detected"):
+            break
         trailing = int(motion.get("trailing_consecutive_moving_pairs") or 0)
         remaining = max_extra - extra_used
         # Extend ONLY when the tail is already in real non-black motion and remaining extra
@@ -1672,6 +1795,7 @@ def sample_motion_with_tail_extension(
             max_psnr_db=max_psnr_db,
             min_moving_pairs=min_moving_pairs,
             allow_leading_black=allow_leading_black,
+            prior_frame_hashes=prior_frame_hashes,
         )
     motion["extra_frames_captured"] = extra_used
     return frames, motion
@@ -2151,9 +2275,12 @@ def evaluate_delivery_gate_verdict(
 
     safari_motion = safari_av.get("motion") or {}
     if not safari_motion.get("ok"):
+        saf_extra = ""
+        if safari_motion.get("rejection_reason"):
+            saf_extra = f",reason={safari_motion.get('rejection_reason')}"
         reasons.append(
             f"safari_video_no_motion:pairs={safari_motion.get('moving_pairs')},"
-            f"diff={safari_motion.get('max_mean_abs_diff')},psnr={safari_motion.get('min_psnr_db')}"
+            f"diff={safari_motion.get('max_mean_abs_diff')},psnr={safari_motion.get('min_psnr_db')}{saf_extra}"
         )
     safari_stage = safari_av.get("stage_klog")
     if isinstance(safari_stage, dict):
@@ -2168,9 +2295,12 @@ def evaluate_delivery_gate_verdict(
 
     bili_motion = bilibili_av.get("motion") or {}
     if not bili_motion.get("ok"):
+        bili_extra = ""
+        if bili_motion.get("rejection_reason"):
+            bili_extra = f",reason={bili_motion.get('rejection_reason')}"
         reasons.append(
             f"bilibili_video_no_motion:pairs={bili_motion.get('moving_pairs')},"
-            f"diff={bili_motion.get('max_mean_abs_diff')},psnr={bili_motion.get('min_psnr_db')}"
+            f"diff={bili_motion.get('max_mean_abs_diff')},psnr={bili_motion.get('min_psnr_db')}{bili_extra}"
         )
     if not bilibili_av.get("upright_aspect_ok", False):
         reasons.append("bilibili_aspect_ratio_invalid")
@@ -2863,6 +2993,9 @@ def main(argv: list[str] | None = None) -> int:
             "transition_diff": saf_trans,
             "transition_ok": bool(saf_trans.get("ok")) and float(saf_trans.get("mean_abs_diff", 0.0)) >= 1.5,
         }
+        saf_prior_hashes = {
+            h for h in (_file_sha256_full(p_home), _file_sha256_full(prev_app_shot_path)) if h
+        }
         prev_app_shot_path = p_saf_0
 
         _tap_scale2(host, SAFARI_PLAYER_TAP)
@@ -2874,7 +3007,10 @@ def main(argv: list[str] | None = None) -> int:
             if fi < 3:
                 time.sleep(2.5)
         safari_motion = evaluate_motion_sequence(
-            saf_frames, roi_norm=SAFARI_VIDEO_ROI_NORM, min_moving_pairs=2
+            saf_frames,
+            roi_norm=SAFARI_VIDEO_ROI_NORM,
+            min_moving_pairs=2,
+            prior_frame_hashes=saf_prior_hashes,
         )
         saf_all_frames: list[Path] = list(saf_frames)
         # Bounded 1x retry if initial tap only focused/buffered the web player
@@ -2889,7 +3025,10 @@ def main(argv: list[str] | None = None) -> int:
                 if fi < 3:
                     time.sleep(2.5)
             safari_motion_retry = evaluate_motion_sequence(
-                saf_retry_frames, roi_norm=SAFARI_VIDEO_ROI_NORM, min_moving_pairs=2
+                saf_retry_frames,
+                roi_norm=SAFARI_VIDEO_ROI_NORM,
+                min_moving_pairs=2,
+                prior_frame_hashes=saf_prior_hashes,
             )
             safari_motion_retry["attempt"] = 2
             safari_motion = safari_motion_retry
@@ -2942,22 +3081,28 @@ def main(argv: list[str] | None = None) -> int:
         bili_klog_start = klog_collector.mark("bili_start")
         _zctl(host, "open", "bundle:tv.danmaku.bilianime", timeout=20.0)
         time.sleep(max(9.0, heavy_dwell_s))
+        bili_prior_paths: list[Path] = [p_home, p_saf_0, *saf_all_frames]
         p_bili_feed, bili_feed_info = _shot(host, "03-bili-01-feed.png")
+        bili_prior_paths.append(p_bili_feed)
         al_bili_feed = _dismiss_alerts("03-bili-feed", initial_shot=(p_bili_feed, bili_feed_info))
         if al_bili_feed["dismissed_count"] > 0:
             p_bili_feed = al_bili_feed["clean_path"]
             bili_feed_info = al_bili_feed["clean_info"]
+            bili_prior_paths.append(p_bili_feed)
         feed_ready = is_bili_feed_ready(p_bili_feed)
         bili_poll_idx = 0
         while not feed_ready.get("ready") and bili_poll_idx < 3:
             bili_poll_idx += 1
             time.sleep(3.5)
             p_bili_feed, bili_feed_info = _shot(host, f"03-bili-01-feed-wait{bili_poll_idx}.png")
+            bili_prior_paths.append(p_bili_feed)
             al_poll = _dismiss_alerts(f"03-bili-feed-wait{bili_poll_idx}", initial_shot=(p_bili_feed, bili_feed_info))
             if al_poll["dismissed_count"] > 0:
                 p_bili_feed = al_poll["clean_path"]
                 bili_feed_info = al_poll["clean_info"]
+                bili_prior_paths.append(p_bili_feed)
             feed_ready = is_bili_feed_ready(p_bili_feed)
+        bili_prior_hashes = {h for h in (_file_sha256_full(p) for p in bili_prior_paths) if h}
         bili_trans = compute_frame_motion(prev_app_shot_path, p_bili_feed, roi_norm=None, diff_thresh=8)
         apps_18_entries["bilibili"] = {
             "target": "bundle:tv.danmaku.bilianime",
@@ -2989,6 +3134,7 @@ def main(argv: list[str] | None = None) -> int:
             interval_s=2.5,
             min_moving_pairs=2,
             allow_leading_black=True,
+            prior_frame_hashes=bili_prior_hashes,
         )
         # Bounded 1x retry if player was still buffering initial video frames
         if not bili_motion["ok"]:
@@ -3009,6 +3155,7 @@ def main(argv: list[str] | None = None) -> int:
                 interval_s=2.5,
                 min_moving_pairs=2,
                 allow_leading_black=True,
+                prior_frame_hashes=bili_prior_hashes,
             )
             bili_motion_retry["attempt"] = 2
             bili_motion = bili_motion_retry

@@ -1695,6 +1695,261 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
         self.assertEqual(m_pcm["active_session_ids"], [])
         self.assertEqual([s["session"] for s in m_pcm["sessions"]], [3, 4])
 
+    def test_phase98h_speaker_hover_bar_hidden_fallback_and_anti_remute(self) -> None:
+        """Phase 98H: _tap_speaker_with_hover_fallback handles post_speaker_state=='bar_hidden' (Phase 98G)."""
+        w, h = 540, 479
+
+        def _make_safari_frame(*, bar_visible: bool, muted_icon: bool = False) -> bytearray:
+            pby, prx = 302, 336
+            rgb = bytearray([248, 248, 248] * (w * h))
+            _fill_rect(rgb, w, 10, 120, prx, pby, (28, 30, 36))
+            if bar_visible:
+                bar_cy = pby - int(round(0.025 * h))
+                _fill_rect(rgb, w, 19, bar_cy - 4, 21, bar_cy + 5, (235, 235, 235))
+                _fill_rect(rgb, w, 23, bar_cy - 4, 25, bar_cy + 5, (235, 235, 235))
+                gx = prx - int(round(0.125 * w))
+                _fill_rect(rgb, w, gx - 4, bar_cy - 4, gx + 5, bar_cy + 5, (235, 235, 235))
+                _fill_rect(rgb, w, gx - 1, bar_cy - 1, gx + 2, bar_cy + 2, (28, 30, 36))
+                sx = prx - int(round(0.158 * w))
+                _fill_rect(rgb, w, sx - 4, bar_cy - 1, sx - 1, bar_cy + 2, (235, 235, 235))
+                _fill_rect(rgb, w, sx - 2, bar_cy - 2, sx, bar_cy + 3, (235, 235, 235))
+                _fill_rect(rgb, w, sx - 1, bar_cy - 3, sx + 1, bar_cy + 4, (235, 235, 235))
+                _fill_rect(rgb, w, sx + 2, bar_cy - 1, sx + 3, bar_cy + 2, (220, 220, 220))
+                _fill_rect(rgb, w, sx + 4, bar_cy - 2, sx + 5, bar_cy + 3, (220, 220, 220))
+                _fill_rect(rgb, w, sx + 3, bar_cy - 3, sx + 4, bar_cy - 2, (220, 220, 220))
+                _fill_rect(rgb, w, sx + 3, bar_cy + 3, sx + 4, bar_cy + 4, (220, 220, 220))
+                if muted_icon:
+                    for d_px in range(-5, 6):
+                        px = sx + d_px
+                        py = bar_cy + d_px
+                        _fill_rect(rgb, w, px, py, px + 2, py + 1, (245, 245, 245))
+            return rgb
+
+        ambient_klog = (
+            "ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU category=AVAudioSessionCategoryAmbient "
+            "mode=AVAudioSessionModeDefault route_policy=0->0 ok=1\n"
+        )
+        playback_klog = (
+            ambient_klog
+            + "ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU category=AVAudioSessionCategoryPlayback "
+            "mode=AVAudioSessionModeDefault route_policy=1->0 ok=1\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-gate-p98h-hover-") as td:
+            d = Path(td)
+            p_muted = d / "02-safari-04-play-t3.png"
+            p_hidden_hover = d / "02-safari-08-unmuted.png"
+            p_unmuted = d / "02-safari-08b-unmuted-click2.png"
+            _write_rgb_png(p_muted, w, h, _make_safari_frame(bar_visible=True, muted_icon=True))
+            # Simulate Phase 98G 02-safari-08-unmuted.png: bottom bar auto-hides while vertical
+            # volume=0 hover popup stays above the speaker icon (`speaker_state == 'bar_hidden'`).
+            hidden_rgb = _make_safari_frame(bar_visible=False)
+            _fill_rect(hidden_rgb, w, 242, 232, 260, 270, (36, 36, 40))
+            _write_rgb_png(p_hidden_hover, w, h, hidden_rgb)
+            _write_rgb_png(p_unmuted, w, h, _make_safari_frame(bar_visible=True, muted_icon=False))
+
+            det_m = self.mod.detect_safari_muted_speaker_icon(p_muted)
+            det_h = self.mod.detect_safari_muted_speaker_icon(p_hidden_hover)
+            self.assertEqual(det_m["speaker_state"], "muted")
+            self.assertEqual(det_h["speaker_state"], "bar_hidden")
+            spk_xy = tuple(det_m["tap_xy"])
+            slider_xy = (spk_xy[0], max(1, spk_xy[1] - 80))
+
+            # 1) 1st speaker tap -> bar_hidden + Ambient -> chains 2nd speaker tap -> unmuted
+            taps_1: list[tuple[int, int]] = []
+            caps_1 = [p_hidden_hover, p_unmuted]
+            sleeps_1: list[float] = []
+            res_1 = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_muted],
+                all_frames=[p_muted],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (caps_1.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_1.append(xy),
+                sleep_fn=lambda s: sleeps_1.append(s),
+            )
+            self.assertTrue(res_1["detected"] and res_1["tapped"], res_1)
+            self.assertEqual(res_1["method"], "speaker_icon_muted")
+            self.assertEqual(res_1["first_tap_speaker_state"], "bar_hidden")
+            self.assertEqual(res_1["hover_trigger_state"], "bar_hidden")
+            self.assertTrue(res_1["hover_second_tap"])
+            self.assertNotIn("slider_tap_xy", res_1)
+            self.assertEqual(res_1["post_speaker_state"], "unmuted")
+            self.assertEqual(res_1["unmute_action"], "speaker_icon_muted->speaker_hover_click2")
+            self.assertEqual(taps_1, [spk_xy, spk_xy])
+            self.assertIn(4.0, sleeps_1)
+
+            # 2) 1st tap -> bar_hidden + Ambient, 2nd tap -> STILL bar_hidden + Ambient -> chains volume slider tap
+            taps_2: list[tuple[int, int]] = []
+            caps_2 = [p_hidden_hover, p_hidden_hover, p_unmuted]
+            res_2 = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_muted],
+                all_frames=[p_muted],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (caps_2.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_2.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(res_2["hover_second_tap"])
+            self.assertEqual(res_2["hover_trigger_state"], "bar_hidden")
+            self.assertEqual(res_2["slider_tap_xy"], list(slider_xy))
+            self.assertEqual(res_2["extra_taps"], [list(spk_xy), list(slider_xy)])
+            self.assertEqual(res_2["unmute_action"], "speaker_icon_muted->speaker_hover_slider")
+            self.assertEqual(taps_2, [spk_xy, spk_xy, slider_xy])
+
+            # 3) Anti-re-mute guard: 1st tap -> bar_hidden AND WebKit.GPU ALREADY in Playback -> MUST skip 2nd tap
+            taps_3: list[tuple[int, int]] = []
+            caps_3 = [p_hidden_hover]
+            res_3 = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_muted],
+                all_frames=[p_muted],
+                klog_slice_fn=lambda: playback_klog,
+                capture_fn=lambda nm: (caps_3.pop(0), self.mod.analyze_png(p_hidden_hover)),
+                tap_fn=lambda xy: taps_3.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(res_3["hover_second_tap"], res_3)
+            self.assertTrue(res_3.get("hover_skipped_already_playback"), res_3)
+            self.assertEqual(res_3["first_tap_speaker_state"], "bar_hidden")
+            self.assertEqual(res_3["unmute_action"], "speaker_icon_muted->speaker_tap")
+            self.assertEqual(taps_3, [spk_xy])
+
+    def test_phase98h_motion_cyclic_old_frame_and_stale_prior_guard(self) -> None:
+        """Phase 98H: evaluate_motion_sequence rejects cyclic swapchain loops & cross-stage stale hashes."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-gate-p98h-motion-") as td:
+            d = Path(td)
+            w, h = 120, 100
+            roi = (0.10, 0.20, 0.90, 0.80)
+
+            def _make_frame(name: str, seed: int) -> Path:
+                p = d / name
+                rgb = bytearray(w * h * 3)
+                for y in range(h):
+                    for x in range(w):
+                        off = (y * w + x) * 3
+                        rgb[off] = (x * 3 + seed * 47) & 0xFF
+                        rgb[off + 1] = (y * 5 + seed * 71) & 0xFF
+                        rgb[off + 2] = ((x + y) * 2 + seed * 97) & 0xFF
+                _write_rgb_png(p, w, h, rgb)
+                return p
+
+            fa = _make_frame("frame_a.png", 1)
+            fb = _make_frame("frame_b.png", 2)
+            fc = _make_frame("frame_c.png", 3)
+            fp_unrelated = _make_frame("prior_other.png", 9)
+
+            # 1) Exact Phase 98G 2-buffer swapchain oscillation A -> B -> A MUST FAIL (even with high pixel diff)
+            m_aba = self.mod.evaluate_motion_sequence([fa, fb, fa], roi_norm=roi, min_moving_pairs=2)
+            self.assertFalse(m_aba["ok"], m_aba)
+            self.assertEqual(m_aba["max_consecutive_moving_pairs"], 2)
+            self.assertEqual(m_aba["unique_active_frames"], 2)
+            self.assertTrue(m_aba["cyclic_frame_repeat"])
+            self.assertEqual(m_aba["rejection_reason"], "cyclic_frame_repeat")
+            self.assertEqual(len(m_aba["cyclic_hashes"]), 1)
+
+            # 2) 3-buffer swapchain loop A -> B -> C -> A MUST FAIL
+            m_abca = self.mod.evaluate_motion_sequence([fa, fb, fc, fa], roi_norm=roi, min_moving_pairs=2)
+            self.assertFalse(m_abca["ok"], m_abca)
+            self.assertTrue(m_abca["cyclic_frame_repeat"])
+            self.assertEqual(m_abca["rejection_reason"], "cyclic_frame_repeat")
+
+            # 3) Cross-stage / pre-player stale hash: A -> B -> C where A appeared in prior_frame_hashes MUST FAIL
+            ha_full = self.mod._file_sha256_full(fa)
+            m_stale_full = self.mod.evaluate_motion_sequence(
+                [fa, fb, fc], roi_norm=roi, min_moving_pairs=2, prior_frame_hashes={ha_full}
+            )
+            self.assertFalse(m_stale_full["ok"], m_stale_full)
+            self.assertTrue(m_stale_full["stale_prior_frame_detected"])
+            self.assertEqual(m_stale_full["rejection_reason"], "stale_prior_frame")
+            self.assertEqual(m_stale_full["stale_prior_frames"][0]["frame"], "frame_a.png")
+
+            # Also accepts 16-hex prefix hashes from analyze_png()["sha256"]
+            m_stale_p16 = self.mod.evaluate_motion_sequence(
+                [fa, fb, fc], roi_norm=roi, min_moving_pairs=2, prior_frame_hashes={ha_full[:16]}
+            )
+            self.assertFalse(m_stale_p16["ok"], m_stale_p16)
+            self.assertTrue(m_stale_p16["stale_prior_frame_detected"])
+
+            # 4) sample_motion_with_tail_extension stops immediately without extra shots on cyclic/stale loop
+            seq_cyc = [fa, fb, fa, fc]
+            captured: list[int] = []
+            _, m_ext_cyc = self.mod.sample_motion_with_tail_extension(
+                capture_fn=lambda i: (captured.append(i), seq_cyc[i - 1])[1],
+                sleep_fn=lambda _s: None,
+                roi_norm=roi,
+                initial_frames=3,
+                max_extra_frames=1,
+                min_moving_pairs=2,
+            )
+            self.assertFalse(m_ext_cyc["ok"], m_ext_cyc)
+            self.assertEqual(m_ext_cyc["extra_frames_captured"], 0)
+            self.assertEqual(captured, [1, 2, 3])
+
+            # 5) Healthy distinct frames A -> B -> C with unrelated prior hash PASSES
+            hp_other = self.mod._file_sha256_full(fp_unrelated)
+            m_ok = self.mod.evaluate_motion_sequence(
+                [fa, fb, fc], roi_norm=roi, min_moving_pairs=2, prior_frame_hashes={hp_other}
+            )
+            self.assertTrue(m_ok["ok"], m_ok)
+            self.assertEqual(m_ok["unique_active_frames"], 3)
+            self.assertFalse(m_ok["cyclic_frame_repeat"])
+            self.assertFalse(m_ok["stale_prior_frame_detected"])
+            self.assertIsNone(m_ok["rejection_reason"])
+
+            # 6) Healthy static intro + tail extension [A, A, B, C] (adjacent duplicate, NOT cyclic) PASSES
+            m_intro = self.mod.evaluate_motion_sequence(
+                [fa, fa, fb, fc], roi_norm=roi, min_moving_pairs=2, prior_frame_hashes={hp_other}
+            )
+            self.assertTrue(m_intro["ok"], m_intro)
+            self.assertEqual(m_intro["unique_active_frames"], 3)
+            self.assertFalse(m_intro["cyclic_frame_repeat"])
+            self.assertFalse(m_intro["stale_prior_frame_detected"])
+
+            # 7) evaluate_delivery_gate_verdict surfaces cyclic/stale rejection_reason in failure reasons
+            verdict = self.mod.evaluate_delivery_gate_verdict(
+                apps_18_report={"total": 18, "nonblack_ok": 18, "missing_spawns": [], "transition_failed": []},
+                safari_av={
+                    "motion": m_stale_full,
+                    "stage_klog": {"webkit_media_hits": 1, "audio_pcm": {"ok": True, "nonzero_sessions": 1}},
+                },
+                bilibili_av={
+                    "motion": m_aba,
+                    "upright_aspect_ok": True,
+                    "stage_klog": {"bili_audio_active_hits": 1, "audio_pcm": {"stereo_ok": True, "stereo_sessions": 1}},
+                },
+                camera_photos={
+                    "viewfinder_ok": True,
+                    "thumb_updated": True,
+                    "photos_opened": True,
+                    "opened_via": "camera_thumb",
+                    "photos_ok": True,
+                    "stage_klog": {"photo_exif_count": 1, "cam_stream_ok": True},
+                },
+                outer_sleep={"outer_ok": True, "sleep_wake_ok": True},
+                klog_invariants={
+                    "audio_pcm": {"ok": True, "stereo_ok": True, "nonzero_sessions": 2, "stereo_sessions": 2},
+                    "audio_hal": {"ok": True},
+                    "gpu_bo": {"ok": True},
+                    "wifi_dhcp": {"ok": True},
+                    "bt_ibs": {"ok": True},
+                    "silent_invariants": {"ok": True},
+                },
+                health_rc=0,
+                health_text="",
+                doctor_rc=0,
+                doctor_report={"verdict": "PASS", "failed_redlines": []},
+                crash_triage_rc=0,
+                crash_triage_report={"crash_count": 0, "blocking_crash_count": 0},
+            )
+            self.assertEqual(verdict["verdict"], "FAIL")
+            self.assertTrue(
+                any("safari_video_no_motion" in r and "reason=stale_prior_frame" in r for r in verdict["reasons"]),
+                verdict["reasons"],
+            )
+            self.assertTrue(
+                any("bilibili_video_no_motion" in r and "reason=cyclic_frame_repeat" in r for r in verdict["reasons"]),
+                verdict["reasons"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

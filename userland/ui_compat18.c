@@ -54,6 +54,7 @@
 #include "zizhan-gestalt-cam18.h"
 #include "zizhan-tz-wake18.h"
 #include "zizhan-outer-native18.h"
+#include "zizhan-safari-sync-uaf18.h"
 
 static bool software_composition;
 static bool scanout_format;
@@ -7330,6 +7331,9 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         _dyld_register_func_for_add_image(zizhan_stock_camera_image);
         _dyld_register_func_for_add_image(zizhan_app_sandbox_image);
         _dyld_register_func_for_add_image(nb_render_encoder_image);
+        if (zizhan_safari_sync_uaf18_is_target_process(name)) {
+            zizhan_safari_sync_uaf18_install(boot_option("zizhan_safari_sync_lock=0"));
+        }
         if(boot_option("zizhan_app_diag=1")) {
             app_diag_start(name);
         }

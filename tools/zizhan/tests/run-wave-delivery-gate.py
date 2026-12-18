@@ -1300,6 +1300,194 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertEqual(compact["start_probe_max_dt_ms"], 14)
             self.assertEqual(summary["audio_timeline"], compact)
 
+    def test_phase98e_safari_muted_toast_bar_hidden_fallback(self) -> None:
+        """Phase 98E: muted_toast -> post_speaker_state=='bar_hidden' reveal + :hover-first fallback & skip."""
+        w, h = 540, 479  # 1/2 scale of 1080x958 inner panel
+
+        def _make_safari_frame(
+            *,
+            bar_visible: bool = True,
+            muted_icon: bool = False,
+            muted_toast: bool = False,
+        ) -> bytearray:
+            pby, prx = 302, 336
+            rgb = bytearray([248, 248, 248] * (w * h))
+            _fill_rect(rgb, w, 10, 120, prx, pby, (28, 30, 36))
+            if muted_toast:
+                _fill_rect(rgb, w, int(0.05 * w), int(0.51 * h), int(0.22 * w), int(0.57 * h), (20, 20, 24))
+                _fill_rect(rgb, w, int(0.145 * w), int(0.538 * h), int(0.205 * w), int(0.552 * h), (235, 95, 130))
+            if bar_visible:
+                bar_cy = pby - int(round(0.025 * h))
+                _fill_rect(rgb, w, 19, bar_cy - 4, 21, bar_cy + 5, (235, 235, 235))
+                _fill_rect(rgb, w, 23, bar_cy - 4, 25, bar_cy + 5, (235, 235, 235))
+                gx = prx - int(round(0.125 * w))
+                _fill_rect(rgb, w, gx - 4, bar_cy - 4, gx + 5, bar_cy + 5, (235, 235, 235))
+                _fill_rect(rgb, w, gx - 1, bar_cy - 1, gx + 2, bar_cy + 2, (28, 30, 36))
+                sx = prx - int(round(0.158 * w))
+                _fill_rect(rgb, w, sx - 4, bar_cy - 1, sx - 1, bar_cy + 2, (235, 235, 235))
+                _fill_rect(rgb, w, sx - 2, bar_cy - 2, sx, bar_cy + 3, (235, 235, 235))
+                _fill_rect(rgb, w, sx - 1, bar_cy - 3, sx + 1, bar_cy + 4, (235, 235, 235))
+                _fill_rect(rgb, w, sx + 2, bar_cy - 1, sx + 3, bar_cy + 2, (220, 220, 220))
+                _fill_rect(rgb, w, sx + 4, bar_cy - 2, sx + 5, bar_cy + 3, (220, 220, 220))
+                _fill_rect(rgb, w, sx + 3, bar_cy - 3, sx + 4, bar_cy - 2, (220, 220, 220))
+                _fill_rect(rgb, w, sx + 3, bar_cy + 3, sx + 4, bar_cy + 4, (220, 220, 220))
+                if muted_icon:
+                    for d_px in range(-5, 6):
+                        px = sx + d_px
+                        py = bar_cy + d_px
+                        _fill_rect(rgb, w, px, py, px + 2, py + 1, (245, 245, 245))
+            return rgb
+
+        ambient_klog = (
+            "ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU category=AVAudioSessionCategoryAmbient "
+            "mode=AVAudioSessionModeDefault route_policy=0->0 ok=1\n"
+        )
+        playback_klog = (
+            ambient_klog
+            + "ZIZHAN_AUDIO_SESSION: com.apple.WebKit.GPU category=AVAudioSessionCategoryPlayback "
+            "mode=AVAudioSessionModeDefault route_policy=1->0 ok=1\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-gate-p98e-") as td:
+            d = Path(td)
+            p_toast = d / "02-safari-04-play-t3.png"
+            p_hidden = d / "02-safari-08-hidden.png"
+            p_muted = d / "02-safari-08a-muted.png"
+            p_unmuted = d / "02-safari-08b-unmuted.png"
+            _write_rgb_png(p_toast, w, h, _make_safari_frame(bar_visible=False, muted_toast=True))
+            _write_rgb_png(p_hidden, w, h, _make_safari_frame(bar_visible=False))
+            _write_rgb_png(p_muted, w, h, _make_safari_frame(bar_visible=True, muted_icon=True))
+            _write_rgb_png(p_unmuted, w, h, _make_safari_frame(bar_visible=True, muted_icon=False))
+
+            det_toast = self.mod.detect_safari_muted_toast(p_toast)
+            det_hidden = self.mod.detect_safari_muted_speaker_icon(p_hidden)
+            det_muted = self.mod.detect_safari_muted_speaker_icon(p_muted)
+            self.assertTrue(det_toast["detected"], det_toast)
+            self.assertEqual(det_hidden["speaker_state"], "bar_hidden")
+            self.assertEqual(det_muted["speaker_state"], "muted")
+            toast_xy = tuple(det_toast["tap_xy"])
+            reveal_xy = tuple(det_hidden["reveal_tap_xy"])
+            spk_xy = tuple(det_muted["tap_xy"])
+            self.assertNotEqual(reveal_xy, self.mod.SAFARI_PLAYER_TAP)
+
+            # 1) muted_toast -> bar_hidden -> reveal_bar shows muted -> chains :hover-first 2nd tap -> unmuted
+            taps_1: list[tuple[int, int]] = []
+            caps_1 = [p_hidden, p_muted, p_muted, p_unmuted]
+            sleeps_1: list[float] = []
+            res_1 = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_toast],
+                all_frames=[p_toast],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (caps_1.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_1.append(xy),
+                sleep_fn=lambda s: sleeps_1.append(s),
+            )
+            self.assertTrue(res_1["detected"] and res_1["tapped"], res_1)
+            self.assertEqual(res_1["method"], "muted_toast_bar_hidden_then_speaker")
+            self.assertEqual(res_1["initial_post_speaker_state"], "bar_hidden")
+            self.assertTrue(res_1["reveal_tapped"])
+            self.assertEqual(res_1["reveal_tap_xy"], list(reveal_xy))
+            self.assertEqual(res_1["revealed_speaker_state"], "muted")
+            self.assertTrue(res_1["hover_second_tap"])
+            self.assertEqual(res_1["post_speaker_state"], "unmuted")
+            self.assertEqual(
+                res_1["unmute_action"],
+                "muted_toast->bar_hidden->reveal_bar->muted->speaker_hover_click2",
+            )
+            self.assertEqual(taps_1, [toast_xy, reveal_xy, spk_xy, spk_xy])
+            self.assertIn(4.0, sleeps_1)
+
+            # 2) muted_toast -> bar_hidden -> reveal_bar shows ALREADY unmuted -> MUST skip speaker click
+            taps_2: list[tuple[int, int]] = []
+            caps_2 = [p_hidden, p_unmuted]
+            res_2 = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_toast],
+                all_frames=[p_toast],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (caps_2.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_2.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(res_2["detected"] and res_2["tapped"], res_2)
+            self.assertEqual(res_2["method"], "muted_toast_bar_hidden_confirmed_unmuted")
+            self.assertEqual(res_2["initial_post_speaker_state"], "bar_hidden")
+            self.assertTrue(res_2["reveal_tapped"])
+            self.assertEqual(res_2["revealed_speaker_state"], "unmuted")
+            self.assertEqual(res_2["post_speaker_state"], "unmuted")
+            self.assertNotIn("hover_second_tap", res_2)
+            self.assertEqual(
+                res_2["unmute_action"],
+                "muted_toast->bar_hidden->reveal_bar->already_unmuted_skip_speaker",
+            )
+            self.assertEqual(taps_2, [toast_xy, reveal_xy])
+
+            # 3a) muted_toast -> bar_hidden -> reveal_bar still bar_hidden + Ambient -> chains speaker fallback
+            taps_3a: list[tuple[int, int]] = []
+            caps_3a = [p_hidden, p_hidden, p_muted, p_unmuted]
+            res_3a = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_toast],
+                all_frames=[p_toast],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (caps_3a.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_3a.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(res_3a["method"], "muted_toast_bar_hidden_then_speaker")
+            self.assertEqual(res_3a["revealed_speaker_state"], "bar_hidden")
+            self.assertTrue(res_3a["hover_second_tap"])
+            self.assertEqual(res_3a["post_speaker_state"], "unmuted")
+            self.assertEqual(
+                res_3a["unmute_action"],
+                "muted_toast->bar_hidden->reveal_bar->bar_hidden->speaker_hover_click2",
+            )
+            self.assertEqual(
+                taps_3a,
+                [
+                    toast_xy,
+                    reveal_xy,
+                    self.mod.SAFARI_SPEAKER_UNMUTE_TAP,
+                    self.mod.SAFARI_SPEAKER_UNMUTE_TAP,
+                ],
+            )
+
+            # 3b) muted_toast -> bar_hidden -> reveal_bar still bar_hidden + Playback -> skips speaker tap
+            taps_3b: list[tuple[int, int]] = []
+            caps_3b = [p_hidden, p_hidden]
+            res_3b = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_toast],
+                all_frames=[p_toast],
+                klog_slice_fn=lambda: playback_klog,
+                capture_fn=lambda nm: (caps_3b.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_3b.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(res_3b["method"], "muted_toast_bar_hidden_already_playback")
+            self.assertTrue(res_3b["webkit_playback_seen"])
+            self.assertEqual(
+                res_3b["unmute_action"],
+                "muted_toast->bar_hidden->reveal_bar->bar_hidden_webkit_playback_skip_speaker",
+            )
+            self.assertEqual(taps_3b, [toast_xy, reveal_xy])
+
+            # 4) Branch 3 revealed_muted_toast -> bar_hidden -> reveal_bar shows muted -> chains speaker
+            taps_4: list[tuple[int, int]] = []
+            caps_4 = [p_toast, p_hidden, p_muted, p_unmuted]
+            res_4 = self.mod.ensure_safari_unmuted(
+                recent_frames=[p_hidden],
+                all_frames=[p_hidden],
+                klog_slice_fn=lambda: ambient_klog,
+                capture_fn=lambda nm: (caps_4.pop(0), self.mod.analyze_png(p_unmuted)),
+                tap_fn=lambda xy: taps_4.append(xy),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(res_4["method"], "revealed_muted_toast_bar_hidden_then_speaker")
+            self.assertEqual(res_4["post_speaker_state"], "unmuted")
+            self.assertEqual(
+                res_4["unmute_action"],
+                "revealed_muted_toast->bar_hidden->reveal_bar->muted->speaker_tap",
+            )
+            self.assertEqual(taps_4, [reveal_xy, toast_xy, reveal_xy, spk_xy])
+
 
 if __name__ == "__main__":
     unittest.main()

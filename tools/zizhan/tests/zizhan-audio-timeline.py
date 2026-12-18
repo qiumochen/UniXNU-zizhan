@@ -308,6 +308,89 @@ class AudioTimelineTest(unittest.TestCase):
             )
             self.assertEqual(proc_missing.returncode, 2)
 
+    def test_r12_prewarm_stripped_skipped_and_start_probe_parsing(self) -> None:
+        # Case 1: R12 mode=0 default fix (opts=0x20000000->0x0 stripped under both
+        # ZIZHAN_AVAS and ZIZHAN_AUDIO_SESSION prefixes) + fast rc=0 start probe
+        r12_mode0_lines = HAL_MOUNT_OK_LINES + [
+            "ZIZHAN_AVAS: mediaplaybackd setActive=1 opts=0x20000000->0x0 ok=1 err=0",
+            "ZIZHAN_AUDIO_SESSION: mediaplaybackd setActive=1 opts=0x20000001->0x1 ok=1 err=0",
+            "ZIZHAN_AVAS: bili-universal setActive=1 opts=0x0->0x0 ok=1 err=0",
+            "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=0 (0x0) dt_ms=14 avas_active=1",
+            "ZIZHAN_AUDIO_START_PROBE: com.apple.WebKit.GPU fn=AudioOutputUnitStart rc=0 (0x0) dt_ms=8 avas_active=1",
+            "ZIZHAN_AUDIO_DAEMON: session=2 start anchor=2244541060 capture=1 audio_output=0",
+            "Dec 18 10:15:10  audiomxd[85] <Notice>: ZizhanAudio HAL: StartIO result=0 client=76 users=1",
+            "ZIZHAN_AUDIO_DAEMON: session=2 PASS has_out=1 in_active=1 submitted=2809 completed=2809 frames=1348320 nonzero=1011969 max_abs=12851 max_lr=12851/12851 starved=0",
+            "Dec 18 10:15:40  audiomxd[85] <Notice>: ZizhanAudio HAL: StopIO users=0 out_active=1 in_active=0 write_mix=1320 read_in=0",
+        ]
+        rep0 = self.mod.analyze_klog_lines(r12_mode0_lines, input_name="synth-r12-mode0")
+        self.assertEqual(rep0["diagnosis"]["verdict"], "startio_healthy")
+        av0 = rep0["av_session_events"]
+        self.assertEqual(av0["totals"]["prewarm_stripped_total"], 2)
+        self.assertEqual(av0["totals"]["prewarm_skipped_total"], 0)
+        # Stripped 0x20000000->0x0 must NOT be counted as unreleased prewarm!
+        self.assertEqual(av0["totals"]["opts_0x20000000_total"], 0)
+        self.assertEqual(av0["totals"]["opts_0x20000000_unreleased_total"], 0)
+        self.assertEqual(av0["by_process"]["mediaplaybackd"]["prewarm_stripped_count"], 2)
+        self.assertEqual(av0["by_process"]["bili-universal"]["set_active_1_count"], 1)
+
+        sp0 = rep0["start_probes"]
+        self.assertEqual(sp0["total_count"], 2)
+        self.assertEqual(sp0["ok_count"], 2)
+        self.assertEqual(sp0["fast_ok_count"], 2)
+        self.assertEqual(sp0["err_66681_count"], 0)
+        self.assertEqual(sp0["max_dt_ms"], 14)
+        self.assertEqual(sp0["by_fn"]["AudioQueueStart"]["ok_count"], 1)
+        self.assertEqual(sp0["by_fn"]["AudioOutputUnitStart"]["ok_count"], 1)
+
+        txt0 = self.mod.format_report_text(rep0)
+        self.assertIn("prewarm_stripped=2 prewarm_skipped=0", txt0)
+        self.assertIn("StartProbes  : total=2 ok=2 (fast<50ms=2) err=0 err_66681=0 max_dt=14ms", txt0)
+
+        # Case 2: R12 mode=2 fallback (skipped_prewarm=1)
+        r12_mode2_lines = HAL_MOUNT_OK_LINES + [
+            "ZIZHAN_AVAS: mediaplaybackd setActive=1 opts=0x20000000 skipped_prewarm=1 mode=2",
+            "ZIZHAN_AVAS: bili-universal setActive=1 opts=0x0->0x0 ok=1 err=0",
+            "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=0 (0x0) dt_ms=11 avas_active=1",
+            "ZIZHAN_AUDIO_DAEMON: session=2 start anchor=2244541060 capture=1 audio_output=0",
+            "ZIZHAN_AUDIO_DAEMON: session=2 PASS has_out=1 frames=480000 nonzero=350000 max_lr=9000/9100 starved=0",
+        ]
+        rep2 = self.mod.analyze_klog_lines(r12_mode2_lines, input_name="synth-r12-mode2")
+        self.assertEqual(rep2["diagnosis"]["verdict"], "startio_healthy")
+        self.assertEqual(rep2["av_session_events"]["totals"]["prewarm_skipped_total"], 1)
+        self.assertEqual(rep2["av_session_events"]["totals"]["opts_0x20000000_unreleased_total"], 0)
+        self.assertEqual(rep2["av_session_events"]["by_process"]["mediaplaybackd"]["prewarm_skipped_count"], 1)
+
+        # Case 3: R12 rollback mode=1 (opts=0x20000000->0x20000000 NOT stripped) + -66681 timeout
+        r12_rollback_lines = HAL_MOUNT_OK_LINES + [
+            "ZIZHAN_AVAS: mediaplaybackd setActive=1 opts=0x20000000->0x20000000 ok=1 err=0",
+            "ZIZHAN_AVAS: bili-universal setActive=1 opts=0x0->0x0 ok=1 err=0",
+            "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=-66681 (0xfffefb87) dt_ms=3005 avas_active=1",
+            "SDL_MonitorGetErrorInternal[PlayProblem] block 3070 ms",
+        ]
+        rep_rb = self.mod.analyze_klog_lines(r12_rollback_lines, input_name="synth-r12-rollback")
+        self.assertEqual(rep_rb["diagnosis"]["verdict"], "cold_startio_blocked")
+        self.assertEqual(rep_rb["av_session_events"]["totals"]["prewarm_stripped_total"], 0)
+        self.assertEqual(rep_rb["av_session_events"]["totals"]["opts_0x20000000_unreleased_total"], 1)
+        self.assertEqual(rep_rb["start_probes"]["err_66681_count"], 1)
+        self.assertEqual(rep_rb["start_probes"]["timeout_3s_count"], 1)
+        self.assertTrue(
+            any("audio_start_probe_err_66681=1" in r for r in rep_rb["diagnosis"]["reasons"])
+        )
+
+        # Case 4: Partial playback success (e.g. Safari passed) but Bilibili still hits -66681 -> startio_degraded
+        r12_partial_lines = r12_mode0_lines + [
+            "ZIZHAN_AUDIO_START_PROBE: bili-universal fn=AudioQueueStart rc=-66681 (0xfffefb87) dt_ms=3004 avas_active=1",
+        ]
+        rep_part = self.mod.analyze_klog_lines(r12_partial_lines, input_name="synth-r12-partial-66681")
+        self.assertEqual(rep_part["diagnosis"]["verdict"], "startio_degraded")
+        self.assertEqual(rep_part["start_probes"]["err_66681_count"], 1)
+
+        # Compare R12 rollback vs R12 mode=0 fix
+        cmp = self.mod.compare_reports(rep_rb, rep0)
+        self.assertEqual(cmp["delta"]["opts_0x20000000_unreleased_delta"], -1)
+        self.assertEqual(cmp["delta"]["prewarm_stripped_delta"], 2)
+        self.assertEqual(cmp["delta"]["start_probe_err_66681_delta"], -1)
+
 
 if __name__ == "__main__":
     unittest.main()

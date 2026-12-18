@@ -235,12 +235,21 @@ def _run_audio_timeline_readonly(wave_dir: Path, audio_timeline_mod: Any = None)
             "playback_startio_pass": 0,
             "playback_stereo_pass": 0,
             "max_playback_nonzero_pcm": 0,
+            "opts_0x20000000_unreleased": 0,
+            "prewarm_stripped_total": 0,
+            "prewarm_skipped_total": 0,
+            "start_probe_total": 0,
+            "start_probe_ok_count": 0,
+            "start_probe_err_66681_count": 0,
+            "start_probe_max_dt_ms": 0,
             "decode_clock_stall_pairs": 0,
             "severe_block_count": 0,
             "reasons": [f"audio_timeline_error:{exc}"],
         }
     hm = rep.get("hal_mount") or {}
     ds = rep.get("daemon_summary") or {}
+    avt = (rep.get("av_session_events") or {}).get("totals") or {}
+    sp = rep.get("start_probes") or {}
     pp = rep.get("play_problems") or {}
     dg = rep.get("diagnosis") or {}
     return {
@@ -257,6 +266,13 @@ def _run_audio_timeline_readonly(wave_dir: Path, audio_timeline_mod: Any = None)
         "playback_startio_pass": int(ds.get("playback_pass_count") or 0),
         "playback_stereo_pass": int(ds.get("playback_stereo_pass_count") or 0),
         "max_playback_nonzero_pcm": int(ds.get("max_playback_nonzero") or 0),
+        "opts_0x20000000_unreleased": int(avt.get("opts_0x20000000_unreleased_total") or 0),
+        "prewarm_stripped_total": int(avt.get("prewarm_stripped_total") or 0),
+        "prewarm_skipped_total": int(avt.get("prewarm_skipped_total") or 0),
+        "start_probe_total": int(sp.get("total_count") or 0),
+        "start_probe_ok_count": int(sp.get("ok_count") or 0),
+        "start_probe_err_66681_count": int(sp.get("err_66681_count") or 0),
+        "start_probe_max_dt_ms": int(sp.get("max_dt_ms") or 0),
         "decode_clock_stall_pairs": int(pp.get("decode_clock_stall_pairs") or 0),
         "severe_block_count": int(pp.get("severe_block_count") or 0),
         "system_sounds_count": int(pp.get("system_sounds_count") or 0),
@@ -664,6 +680,13 @@ def audit_wave_delivery(
         "verdict": tl.get("verdict"),
         "playback_startio_pass": int(tl.get("playback_startio_pass") or 0),
         "max_playback_nonzero_pcm": int(tl.get("max_playback_nonzero_pcm") or 0),
+        "opts_0x20000000_unreleased": int(tl.get("opts_0x20000000_unreleased") or 0),
+        "prewarm_stripped_total": int(tl.get("prewarm_stripped_total") or 0),
+        "prewarm_skipped_total": int(tl.get("prewarm_skipped_total") or 0),
+        "start_probe_total": int(tl.get("start_probe_total") or 0),
+        "start_probe_ok_count": int(tl.get("start_probe_ok_count") or 0),
+        "start_probe_err_66681_count": int(tl.get("start_probe_err_66681_count") or 0),
+        "start_probe_max_dt_ms": int(tl.get("start_probe_max_dt_ms") or 0),
         "decode_clock_stall_pairs": int(tl.get("decode_clock_stall_pairs") or 0),
         "reasons": list(tl.get("reasons") or []),
     }
@@ -676,10 +699,15 @@ def audit_wave_delivery(
                 f"result={tl.get('bindfs_result')},errno={tl.get('bindfs_errno')},hal_loaded={tl.get('hal_loaded')}"
             )
         if not tl_healthy:
-            tag = "OBS-17/C2" if tl.get("verdict") == "cold_startio_blocked" else "audio_timeline"
+            is_c2 = (
+                tl.get("verdict") == "cold_startio_blocked"
+                or int(tl.get("start_probe_err_66681_count") or 0) > 0
+            )
+            tag = "OBS-17/C2" if is_c2 else "audio_timeline"
             failures.append(
                 f"wave2_delivery:audio_timeline_not_healthy({tag}):verdict={tl.get('verdict')},"
-                f"playback_pass={tl.get('playback_startio_pass')},stall_pairs={tl.get('decode_clock_stall_pairs')}"
+                f"playback_pass={tl.get('playback_startio_pass')},err_66681={tl.get('start_probe_err_66681_count')},"
+                f"stall_pairs={tl.get('decode_clock_stall_pairs')}"
             )
 
     # 12. Required PNGs exist & non-empty + full visual_review_pngs inventory

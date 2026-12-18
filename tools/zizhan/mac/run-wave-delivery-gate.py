@@ -154,7 +154,9 @@ CAM_THUMB_ROI_NORM: tuple[float, float, float, float] = (
 )
 PHOTOS_COLD_DWELL_S = 6.5
 SAFARI_LOAD_DWELL_S = 12.0
+SAFARI_POST_UNMUTE_DWELL_S = 2.5
 BILI_COLD_DWELL_S = 12.0
+STAGE_AUDIO_STOP_IO_MAX_WAIT_S = 20.0
 
 REQUIRED_SIBLING_TOOLS: tuple[str, ...] = (
     "zctl.py",
@@ -1701,23 +1703,61 @@ def extract_expected_bundle_id(target: str) -> str:
     return t
 
 
-def parse_audio_sessions(klog_text: str) -> dict[str, Any]:
-    """Parse ZIZHAN_AUDIO_DAEMON PASS sessions from a full or stage-sliced klog string."""
+def parse_audio_sessions(
+    klog_text: str,
+    *,
+    allowed_session_ids: set[int] | list[int] | tuple[int, ...] | None = None,
+    exclude_session_ids: set[int] | list[int] | tuple[int, ...] | None = None,
+    require_started_in_slice: bool = False,
+    filter_to_started_when_present: bool = False,
+) -> dict[str, Any]:
+    """Parse ZIZHAN_AUDIO_DAEMON PASS sessions from a full or stage-sliced klog string.
+
+    When stage-sliced de-crosstalk is enabled (`require_started_in_slice=True`,
+    `filter_to_started_when_present=True`, `allowed_session_ids`, or `exclude_session_ids`),
+    delayed `session=<N> PASS` lines belonging to a prior stage are partitioned into
+    `ignored_foreign_sessions` and never credited to the current stage.
+    """
     text = klog_text or ""
+    started_ids_raw = [int(m.group(1)) for m in RE_AUDIO_SESSION_START.finditer(text)]
+    started_ids_unique = list(dict.fromkeys(started_ids_raw))
+    exclude_set = {int(x) for x in exclude_session_ids} if exclude_session_ids else set()
+    owned_started_ids = [sid for sid in started_ids_unique if sid not in exclude_set]
+    owned_started_set = set(owned_started_ids)
+
+    effective_allowed: set[int] | None
+    if allowed_session_ids is not None:
+        effective_allowed = {int(x) for x in allowed_session_ids} - exclude_set
+        if require_started_in_slice:
+            effective_allowed &= owned_started_set
+    elif require_started_in_slice:
+        effective_allowed = owned_started_set
+    elif filter_to_started_when_present and owned_started_set:
+        effective_allowed = owned_started_set
+    else:
+        effective_allowed = None
+
     audio_sessions: list[dict[str, Any]] = []
+    ignored_foreign_sessions: list[dict[str, Any]] = []
     for m in RE_AUDIO_SESSION_PASS.finditer(text):
         lr_l = int(m.group(4)) if m.group(4) is not None else int(m.group(6))
         lr_r = int(m.group(5)) if m.group(5) is not None else int(m.group(6))
-        audio_sessions.append(
-            {
-                "session": int(m.group(1)),
-                "has_out": int(m.group(2)),
-                "nonzero": int(m.group(3)),
-                "max_l": lr_l,
-                "max_r": lr_r,
-                "starved": int(m.group(7)),
-            }
-        )
+        rec = {
+            "session": int(m.group(1)),
+            "has_out": int(m.group(2)),
+            "nonzero": int(m.group(3)),
+            "max_l": lr_l,
+            "max_r": lr_r,
+            "starved": int(m.group(7)),
+        }
+        sid = rec["session"]
+        if sid in exclude_set or (effective_allowed is not None and sid not in effective_allowed):
+            ignored_foreign_sessions.append(rec)
+        else:
+            audio_sessions.append(rec)
+
+    passed_owned_ids = {s["session"] for s in audio_sessions}
+    active_session_ids = [sid for sid in owned_started_ids if sid not in passed_owned_ids]
     nonzero_pcm_sessions = [
         s for s in audio_sessions if s["has_out"] >= 1 and s["nonzero"] > 0 and (s["max_l"] > 0 or s["max_r"] > 0)
     ]
@@ -1727,18 +1767,41 @@ def parse_audio_sessions(klog_text: str) -> dict[str, Any]:
     return {
         "ok": len(nonzero_pcm_sessions) >= 1,
         "stereo_ok": len(stereo_pcm_sessions) >= 1,
-        "session_starts": len(RE_AUDIO_SESSION_START.findall(text)),
+        "session_starts": len(started_ids_raw),
+        "started_session_ids": owned_started_ids,
+        "active_session_ids": active_session_ids,
         "sessions_total": len(audio_sessions),
         "nonzero_sessions": len(nonzero_pcm_sessions),
         "stereo_sessions": len(stereo_pcm_sessions),
         "sessions": audio_sessions[-10:],
+        "ignored_foreign_sessions": ignored_foreign_sessions[-10:],
     }
 
 
-def analyze_stage_klog_safari(stage_klog: str) -> dict[str, Any]:
+def analyze_stage_klog_safari(
+    stage_klog: str,
+    *,
+    prior_klog: str | None = None,
+    require_started_in_slice: bool | None = None,
+) -> dict[str, Any]:
     """Audit Safari stage klog slice for WebKit/VPU activity and Safari's own non-zero PCM."""
     text = stage_klog or ""
-    pcm = parse_audio_sessions(text)
+    exclude_ids = (
+        {int(m.group(1)) for m in RE_AUDIO_SESSION_START.finditer(prior_klog)}
+        if prior_klog is not None
+        else None
+    )
+    req_started = (
+        bool(require_started_in_slice)
+        if require_started_in_slice is not None
+        else (prior_klog is not None)
+    )
+    pcm = parse_audio_sessions(
+        text,
+        exclude_session_ids=exclude_ids,
+        require_started_in_slice=req_started,
+        filter_to_started_when_present=True,
+    )
     vpu_hits = len(RE_VPU_ACTIVE.findall(text))
     webkit_hits = len(RE_WEBKIT_OR_MEDIA.findall(text))
     webkit_playback_hits = len(RE_WEBKIT_AUDIO_PLAYBACK.findall(text))
@@ -1752,10 +1815,30 @@ def analyze_stage_klog_safari(stage_klog: str) -> dict[str, Any]:
     }
 
 
-def analyze_stage_klog_bilibili(stage_klog: str) -> dict[str, Any]:
+def analyze_stage_klog_bilibili(
+    stage_klog: str,
+    *,
+    prior_klog: str | None = None,
+    require_started_in_slice: bool | None = None,
+) -> dict[str, Any]:
     """Audit native Bilibili stage klog slice for Bilibili audio activation and stereo non-zero PCM."""
     text = stage_klog or ""
-    pcm = parse_audio_sessions(text)
+    exclude_ids = (
+        {int(m.group(1)) for m in RE_AUDIO_SESSION_START.finditer(prior_klog)}
+        if prior_klog is not None
+        else None
+    )
+    req_started = (
+        bool(require_started_in_slice)
+        if require_started_in_slice is not None
+        else (prior_klog is not None)
+    )
+    pcm = parse_audio_sessions(
+        text,
+        exclude_session_ids=exclude_ids,
+        require_started_in_slice=req_started,
+        filter_to_started_when_present=True,
+    )
     bili_audio_hits = len(RE_BILI_AUDIO.findall(text))
     bili_compat_hits = len(RE_BILI_COMPAT.findall(text))
     return {
@@ -1850,6 +1933,60 @@ class IncrementalKlogCollector:
             "dropped_total": self.dropped_total,
             "marks": dict(self.marks),
         }
+
+
+def wait_for_stage_audio_pass(
+    klog_collector: IncrementalKlogCollector,
+    stage_start_off: int,
+    *,
+    min_wait_s: float = 3.5,
+    max_wait_s: float = STAGE_AUDIO_STOP_IO_MAX_WAIT_S,
+    poll_interval_s: float = 1.0,
+    nudge_after_s: float = 6.0,
+    require_stereo: bool = False,
+    nudge_fn: Callable[[], Any] | None = None,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Wait for audio session(s) started in `[stage_start_off, ...]` to flush `PASS` via StopIO.
+
+    De-crosstalk invariant (Phase 98F):
+      - Excludes session IDs started prior to `stage_start_off` and requires `session=<N> PASS`
+        to match a `session=<N> start` opened within this stage slice (`require_started_in_slice=True`).
+      - Continues polling (up to `max_wait_s`, default 20.0 s to cover iPadOS 18 WebKit.GPU/audiomxd
+        ~13.5 s StopIO idle tail) while any stage-owned session remains unclosed (`active_session_ids`),
+        so delayed StopIO never leaks into the next stage or triggers premature exit.
+    """
+    t0 = monotonic_fn()
+    if min_wait_s > 0:
+        sleep_fn(min_wait_s)
+    prior_text = klog_collector.slice_text(0, stage_start_off)
+    prior_started_ids = {int(m.group(1)) for m in RE_AUDIO_SESSION_START.finditer(prior_text)}
+    pcm = parse_audio_sessions(
+        "",
+        exclude_session_ids=prior_started_ids,
+        require_started_in_slice=True,
+    )
+    nudged = False
+    while True:
+        klog_collector.pull()
+        stage_text = klog_collector.slice_text(stage_start_off)
+        pcm = parse_audio_sessions(
+            stage_text,
+            exclude_session_ids=prior_started_ids,
+            require_started_in_slice=True,
+        )
+        target_ok = bool(pcm.get("stereo_ok")) if require_stereo else bool(pcm.get("ok"))
+        has_active = bool(pcm.get("active_session_ids"))
+        if target_ok and not has_active:
+            return pcm
+        elapsed = monotonic_fn() - t0
+        if elapsed >= max_wait_s:
+            return pcm
+        if not nudged and nudge_fn is not None and elapsed >= nudge_after_s:
+            nudge_fn()
+            nudged = True
+        sleep_fn(poll_interval_s)
 
 
 def analyze_delivery_klog(klog_text: str) -> dict[str, Any]:
@@ -2615,23 +2752,23 @@ def main(argv: list[str] | None = None) -> int:
             klog_collector.pull()
             return parse_last_orient_status(klog_collector.full_text())
 
-        def _wait_stage_audio_pass(stage_start_off: int, *, min_wait_s: float = 3.5, max_wait_s: float = 10.0) -> dict[str, Any]:
-            t0 = time.monotonic()
-            time.sleep(min_wait_s)
-            pcm = parse_audio_sessions("")
-            nudged = False
-            while True:
-                klog_collector.pull()
-                pcm = parse_audio_sessions(klog_collector.slice_text(stage_start_off))
-                if pcm.get("ok"):
-                    return pcm
-                elapsed = time.monotonic() - t0
-                if elapsed >= max_wait_s:
-                    return pcm
-                if not nudged and elapsed >= 6.0:
-                    _zctl(host, "key", "home", timeout=15.0)
-                    nudged = True
-                time.sleep(1.0)
+        def _wait_stage_audio_pass(
+            stage_start_off: int,
+            *,
+            min_wait_s: float = 3.5,
+            max_wait_s: float = STAGE_AUDIO_STOP_IO_MAX_WAIT_S,
+            require_stereo: bool = False,
+        ) -> dict[str, Any]:
+            return wait_for_stage_audio_pass(
+                klog_collector,
+                stage_start_off,
+                min_wait_s=min_wait_s,
+                max_wait_s=max_wait_s,
+                require_stereo=require_stereo,
+                nudge_fn=lambda: _zctl(host, "key", "home", timeout=15.0),
+                sleep_fn=time.sleep,
+                monotonic_fn=time.monotonic,
+            )
 
         time.sleep(4.0)
         _zctl(host, "keepalive", "360", timeout=15.0)
@@ -2773,12 +2910,23 @@ def main(argv: list[str] | None = None) -> int:
             tap_fn=lambda xy: _tap_scale2(host, xy),
             sleep_fn=time.sleep,
         )
-        # Return Home so WebKit/mediaplaybackd flushes StopIO PCM summary into Safari's klog slice
+        # Phase 98F: Allow newly unmuted WebKit.GPU Playback stream to pump steady stereo PCM,
+        # navigate Safari away from the media tab, then return Home and wait up to 20.0 s so
+        # WebKit.GPU/audiomxd StopIO (~13.5 s idle tail) flushes inside Safari's stage slice.
+        if safari_unmute_info.get("tapped"):
+            time.sleep(SAFARI_POST_UNMUTE_DWELL_S)
+        _zctl(host, "open", "about:blank", timeout=15.0)
+        time.sleep(0.5)
         _zctl(host, "key", "home", timeout=15.0)
-        _wait_stage_audio_pass(safari_klog_start, min_wait_s=3.5, max_wait_s=10.0)
+        _wait_stage_audio_pass(
+            safari_klog_start,
+            min_wait_s=3.5,
+            max_wait_s=STAGE_AUDIO_STOP_IO_MAX_WAIT_S,
+        )
         safari_klog_end = klog_collector.mark("safari_end")
         safari_stage_klog = analyze_stage_klog_safari(
-            klog_collector.slice_text(safari_klog_start, safari_klog_end)
+            klog_collector.slice_text(safari_klog_start, safari_klog_end),
+            prior_klog=klog_collector.slice_text(0, safari_klog_start),
         )
         summary["safari_av"] = {
             "url": args.safari_video_url,
@@ -2874,12 +3022,18 @@ def main(argv: list[str] | None = None) -> int:
         _tap_scale2(host, BILI_PLAYER_BACK_TAP)
         time.sleep(1.5)
         _zctl(host, "key", "home", timeout=15.0)
-        _wait_stage_audio_pass(bili_klog_start, min_wait_s=4.0, max_wait_s=10.0)
+        _wait_stage_audio_pass(
+            bili_klog_start,
+            min_wait_s=4.0,
+            max_wait_s=STAGE_AUDIO_STOP_IO_MAX_WAIT_S,
+            require_stereo=True,
+        )
         _zctl(host, "open", "wake", timeout=15.0)
         time.sleep(1.0)
         bili_klog_end = klog_collector.mark("bili_end")
         bili_stage_klog = analyze_stage_klog_bilibili(
-            klog_collector.slice_text(bili_klog_start, bili_klog_end)
+            klog_collector.slice_text(bili_klog_start, bili_klog_end),
+            prior_klog=klog_collector.slice_text(0, bili_klog_start),
         )
         summary["bilibili_av"] = {
             "feed_shot": bili_feed_info,

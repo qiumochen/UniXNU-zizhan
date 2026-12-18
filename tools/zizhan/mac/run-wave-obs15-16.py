@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -120,6 +121,48 @@ def _load_sibling_module(filename: str):
     sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_image_sha256_prefix(image_path: Path, expected_prefix: str = "") -> tuple[bool, str, str]:
+    """Verify boot image SHA-256 matches an optional hex prefix (empty prefix = pass)."""
+    image_path = Path(image_path)
+    if not image_path.is_file():
+        return False, f"missing image: {image_path}", ""
+    actual = _sha256_file(image_path)
+    want = (expected_prefix or "").strip().lower()
+    if want and not actual.lower().startswith(want):
+        return False, f"sha256 prefix mismatch: got {actual[:16]}, expected prefix {want}", actual
+    return True, "ok", actual
+
+
+def run_post_android_reboot(
+    *,
+    ret: dict[str, Any],
+    skip_post_reboot: bool,
+    env: dict[str, str],
+    run_cmd_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Issue one clean `lan-rescue.py reboot` after returning to Stock Android (unless skipped)."""
+    if not ret.get("return_android_ok") or skip_post_reboot:
+        return None
+    runner = run_cmd_fn or _default_run_cmd
+    rb_p = runner(
+        [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"],
+        env=env,
+        timeout=30.0,
+    )
+    return {
+        "rc": rb_p.returncode,
+        "out": (rb_p.stdout + rb_p.stderr).strip()[:240],
+    }
 
 
 def verify_silent_image(image_path: Path) -> tuple[bool, str]:
@@ -468,6 +511,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stock-boot", default=str(default_stock))
     ap.add_argument("--min-cooldown-s", type=int, default=MIN_COOLDOWN_S)
     ap.add_argument("--max-batt-temp-c", type=float, default=MAX_BATT_TEMP_C)
+    ap.add_argument(
+        "--expected-sha256-prefix",
+        default="",
+        help="Optional hex SHA-256 prefix that the silent boot image must match before booting.",
+    )
+    ap.add_argument(
+        "--skip-post-reboot",
+        action="store_true",
+        help="Skip the automatic 1x `lan-rescue.py reboot` after cleanly returning to Stock Android.",
+    )
     ap.add_argument("--already-in-fastboot", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -482,9 +535,12 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["PATH"] = env["PATH"]
 
     ok_img, why_img = verify_silent_image(img)
+    ok_sha, why_sha, img_sha256 = verify_image_sha256_prefix(img, args.expected_sha256_prefix)
     if args.dry_run:
         if not ok_img:
             raise SystemExit(f"silent image gate failed: {why_img}")
+        if not ok_sha:
+            raise SystemExit(f"image sha256 gate failed: {why_sha}")
         pf = _default_run_cmd(
             [
                 sys.executable,
@@ -501,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if pf.returncode != 0:
             raise SystemExit(f"preflight failed rc={pf.returncode}: {pf.stdout}\n{pf.stderr}")
-        print(f"DRY_RUN OK: phase86-obs15-16 image={img.name} out={out_dir}")
+        print(f"DRY_RUN OK: phase86-obs15-16 image={img.name} sha256={img_sha256[:12]} out={out_dir}")
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -511,6 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     summary: dict[str, Any] = {
         "started_at": now_cst(),
         "img": str(img),
+        "img_sha256": img_sha256,
         "out": str(out_dir),
     }
     zctl_mod = _load_sibling_module("zctl.py")
@@ -539,6 +596,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if not ok_img:
             raise RuntimeError(f"silent image gate failed: {why_img}")
+        if not ok_sha:
+            raise RuntimeError(f"image sha256 gate failed: {why_sha}")
         if not stock_boot.is_file():
             raise RuntimeError(f"missing stock boot: {stock_boot}")
 
@@ -855,6 +914,13 @@ def main(argv: list[str] | None = None) -> int:
                     f"via={ret.get('return_via')} dt={ret.get('return_android_s')}s",
                     flush=True,
                 )
+                post_rb = run_post_android_reboot(
+                    ret=ret,
+                    skip_post_reboot=args.skip_post_reboot,
+                    env=env,
+                )
+                if post_rb is not None:
+                    summary["post_clean_reboot"] = post_rb
             except Exception as exc:
                 summary["android_return_error"] = str(exc)
         summary["finished_at"] = now_cst()

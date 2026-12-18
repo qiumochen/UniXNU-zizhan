@@ -46,7 +46,73 @@ MAC_DIR = Path(__file__).resolve().parent
 REPO = MAC_DIR.parents[2]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO.parent)))
 SCHEMA = "zizhan-pre-attended-smoke-v1"
+DELIVERY_AUDIT_SCHEMA = "zizhan-delivery-gate-audit-v1"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+# v63 Adreno GPU window layout (ZizhanGpuWindows.h, Phase 89):
+# 36 isolated slots (up from legacy v61 26 slots), WidgetRenderer promoted to 128 MiB,
+# background daemons confined to 14x 32 MiB KindDaemon slots (22..35).
+V63_GPU_SLOT_COUNT = 36
+LEGACY_V61_GPU_SLOT_COUNT = 26
+V63_WIDGET_RENDERER_MIN_MIB = 128
+V63_KIND_DAEMON_MIN_SLOT = 22
+V63_KIND_DAEMON_MAX_SLOT = 35
+V63_KIND_DAEMON_MIB = 32
+
+_INVALID_SIGNOFF_TOKENS = frozenset(
+    {
+        "",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "todo",
+        "tbd",
+        "pending",
+        "skip",
+        "skipped",
+        "bypass",
+        "waive",
+        "waived",
+        "false",
+        "0",
+        "no",
+        "unverified",
+        "machine_only",
+        "machine-only",
+        "auto",
+        "fail",
+        "failed",
+        "blocked",
+        "rejected",
+    }
+)
+_NEGATIVE_SIGNOFF_ID_RE = re.compile(
+    r"(?:^|[\s:._/-])(?:fail|failed|block|blocked|pending|todo|tbd|skip|skipped|bypass|waive|waived|reject|rejected|unverified|machine[_-]?only)(?:$|[\s:._/-])",
+    re.I,
+)
+_POSITIVE_SIGNOFF_FILE_RE = re.compile(
+    r"(?:DELIVERY_GATE_PASS|CARBON_VISUAL_PASS|CARBON_SIGNOFF(?:_PASS)?|visual_signoff|逐帧|目视签收|Carbon[^\r\n]{0,40}PASS)",
+    re.I,
+)
+_NEGATIVE_SIGNOFF_FILE_RE = re.compile(
+    r"(?:DELIVERY_GATE_FAIL|MACHINE_FAIL|BLOCKED_BY_CARBON_DELIVERY_GATE|\bPENDING\b|\bTODO\b|\bREJECTED\b)",
+    re.I,
+)
+_STRONG_PASS_SIGNOFF_FILE_RE = re.compile(
+    r"(?:DELIVERY_GATE_PASS|CARBON_VISUAL_PASS|CARBON_SIGNOFF_PASS)",
+    re.I,
+)
+_RE_GPU_CLIENT_OPEN = re.compile(
+    r"PONG ADRENO:\s+client\s+(\S+)\s+(?:assigned\s+)?slot\s+(\d+)\s+window\s+(\d+)\s+MiB"
+)
+_RE_GPU_CLIENT_CLOSED = re.compile(
+    r"PONG ADRENO:\s+client\s+(\S+)\s+closed\s+slot\s+(\d+)\s+peak\s+(\d+)\s+of\s+(\d+)\s+MiB"
+)
+_RE_GPU_NOSPACE = re.compile(
+    r"(?:PONG ADRENO:[^\r\n]*(?:kIOReturnNoSpace|0xe00002d5|no free slot)|(?:kIOReturnNoSpace|0xe00002d5)[^\r\n]*(?:PONG ADRENO|GPU|Metal|slot))",
+    re.I,
+)
 
 
 def _sanitize_label(label: str) -> str:
@@ -325,6 +391,291 @@ def evaluate_vrr_klog(klog_text: str) -> dict[str, Any]:
         "switches": switches,
         "vrr_errors": vrr_errs,
         "zc_timeouts": zc_timeouts,
+    }
+
+
+def evaluate_v63_window_obs_klog(klog_text: str) -> dict[str, Any]:
+    """Summarize v63 36-slot Adreno GPU windows and OBS-15/16/17 markers (backward-compatible with v61 logs)."""
+    max_slot: int | None = None
+    slot_events = 0
+    widget_windows_mib: list[int] = []
+    kind_daemon_clients: set[str] = set()
+    all_clients_mib: dict[str, int] = {}
+
+    for m in _RE_GPU_CLIENT_OPEN.finditer(klog_text):
+        cname = m.group(1)
+        slot = int(m.group(2))
+        win_mib = int(m.group(3))
+        slot_events += 1
+        max_slot = slot if max_slot is None else max(max_slot, slot)
+        all_clients_mib[cname] = max(all_clients_mib.get(cname, 0), win_mib)
+        if "WidgetRenderer" in cname:
+            widget_windows_mib.append(win_mib)
+        if V63_KIND_DAEMON_MIN_SLOT <= slot <= V63_KIND_DAEMON_MAX_SLOT and win_mib == V63_KIND_DAEMON_MIB:
+            kind_daemon_clients.add(cname)
+
+    for m in _RE_GPU_CLIENT_CLOSED.finditer(klog_text):
+        cname = m.group(1)
+        slot = int(m.group(2))
+        win_mib = int(m.group(4))
+        slot_events += 1
+        max_slot = slot if max_slot is None else max(max_slot, slot)
+        all_clients_mib[cname] = max(all_clients_mib.get(cname, 0), win_mib)
+        if "WidgetRenderer" in cname:
+            widget_windows_mib.append(win_mib)
+        if V63_KIND_DAEMON_MIN_SLOT <= slot <= V63_KIND_DAEMON_MAX_SLOT and win_mib == V63_KIND_DAEMON_MIB:
+            kind_daemon_clients.add(cname)
+
+    gpu_nospace_hits = len(_RE_GPU_NOSPACE.findall(klog_text))
+
+    widget_128m_ok: bool | None = None
+    widget_legacy_64m = False
+    if widget_windows_mib:
+        widget_128m_ok = max(widget_windows_mib) >= V63_WIDGET_RENDERER_MIN_MIB
+        widget_legacy_64m = not widget_128m_ok
+
+    if slot_events == 0:
+        layout_profile = "unobserved"
+    elif (
+        (max_slot is not None and max_slot >= LEGACY_V61_GPU_SLOT_COUNT)
+        or bool(kind_daemon_clients)
+        or bool(widget_128m_ok)
+    ):
+        layout_profile = "v63_36slot"
+    else:
+        layout_profile = "legacy_26slot"
+
+    # Advisory OBS-15 (rotation/sensor), OBS-16 (Control Center/orientation lock/media), OBS-17 (audio StartIO/bindfs)
+    obs15_hits = len(
+        re.findall(r"(?:ZIZHAN_HID_ACCEL|ZizhanSensor|OBS-15|\bwin_ori=-?\d+)", klog_text)
+    )
+    obs16_hits = len(
+        re.findall(r"(?:ControlCenter|MediaRemoteUI|orientation.?lock|OBS-16)", klog_text, re.I)
+    )
+    obs17_startio_ok = len(re.findall(r"StartIO\s+result=0\b", klog_text))
+    obs17_startio_err = len(re.findall(r"StartIO\s+result=(?!0\b)-?\d+", klog_text))
+    obs17_bindfs_ok = bool(re.search(r"bindfs[^\r\n]*(?:ok=1|mounted|result=0)", klog_text, re.I))
+    obs17_bindfs_fail = bool(re.search(r"bindfs[^\r\n]*(?:fail|errno=[1-9]|result=(?!0\b)-?\d+)", klog_text, re.I))
+
+    advisory_warnings: list[str] = []
+    if gpu_nospace_hits > 0:
+        advisory_warnings.append(
+            f"GPU 槽位耗尽告警（v63 预期 {V63_GPU_SLOT_COUNT} 槽位 / 0 拒绝）：捕获 {gpu_nospace_hits} 次 kIOReturnNoSpace/0xe00002d5"
+        )
+    if widget_legacy_64m:
+        advisory_warnings.append(
+            f"检测到旧版 WidgetRenderer 窗口 {max(widget_windows_mib)} MiB（v63 预期 >= {V63_WIDGET_RENDERER_MIN_MIB} MiB，兼容旧日志仅告警）"
+        )
+
+    return {
+        "target_slot_count": V63_GPU_SLOT_COUNT,
+        "legacy_slot_count": LEGACY_V61_GPU_SLOT_COUNT,
+        "layout_profile": layout_profile,
+        "slot_events": slot_events,
+        "max_slot_seen": max_slot,
+        "widget_renderer_windows_mib": sorted(set(widget_windows_mib)),
+        "widget_renderer_128m_ok": widget_128m_ok,
+        "kind_daemon_32m_clients": sorted(kind_daemon_clients),
+        "gpu_nospace_hits": gpu_nospace_hits,
+        "obs_annotations": {
+            "OBS-15_rotation_hits": obs15_hits,
+            "OBS-16_control_center_hits": obs16_hits,
+            "OBS-17_startio_ok": obs17_startio_ok,
+            "OBS-17_startio_err": obs17_startio_err,
+            "OBS-17_bindfs_ok": obs17_bindfs_ok,
+            "OBS-17_bindfs_fail": obs17_bindfs_fail,
+        },
+        "warnings": advisory_warnings,
+    }
+
+
+def _looks_like_signoff_path(raw_note: str) -> bool:
+    s = raw_note.strip()
+    if not s:
+        return False
+    if s.startswith(("/", "./", "../", "~")) or "/" in s or "\\" in s:
+        return True
+    return Path(s).suffix.lower() in (".md", ".txt", ".json", ".log")
+
+
+def _validate_carbon_signoff_note(raw_note: str | None) -> tuple[dict[str, Any], list[str]]:
+    """Validate explicit Carbon independent frame-by-frame visual signoff evidence (file path or structured ID)."""
+    note = (raw_note or "").strip()
+    if not note:
+        return {"kind": "missing", "ref": "", "valid": False}, ["missing_carbon_signoff_note"]
+    if "\n" in note or "\r" in note:
+        return {"kind": "id", "ref": note.splitlines()[0][:64], "valid": False}, ["carbon_signoff_note_multiline"]
+    if note.lower() in _INVALID_SIGNOFF_TOKENS:
+        return {"kind": "id", "ref": note, "valid": False}, [f"carbon_signoff_note_placeholder:{note}"]
+
+    if _looks_like_signoff_path(note):
+        p = Path(note).expanduser()
+        ref = p.name or note
+        if not p.is_file():
+            return {"kind": "file", "ref": ref, "valid": False}, [f"carbon_signoff_note_file_not_found:{ref}"]
+        try:
+            size = p.stat().st_size
+            text = p.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError as exc:
+            return {"kind": "file", "ref": ref, "valid": False}, [f"carbon_signoff_note_unreadable:{ref}:{exc}"]
+        if size <= 0 or not text:
+            return {"kind": "file", "ref": ref, "valid": False}, [f"carbon_signoff_note_empty_file:{ref}"]
+        if re.search(r"\b(?:TODO|TBD|PENDING|UNVERIFIED)\b", text, re.I):
+            return {"kind": "file", "ref": ref, "valid": False}, [f"carbon_signoff_note_pending_or_todo:{ref}"]
+        verdict_tokens = [
+            tok.upper()
+            for tok in re.findall(
+                r"\b(DELIVERY_GATE_PASS|DELIVERY_GATE_FAIL|CARBON_VISUAL_PASS|CARBON_VISUAL_FAIL|MACHINE_FAIL|BLOCKED_BY_CARBON_DELIVERY_GATE)\b",
+                text,
+                re.I,
+            )
+        ]
+        if verdict_tokens and verdict_tokens[-1] in (
+            "DELIVERY_GATE_FAIL",
+            "CARBON_VISUAL_FAIL",
+            "MACHINE_FAIL",
+            "BLOCKED_BY_CARBON_DELIVERY_GATE",
+        ):
+            return {"kind": "file", "ref": ref, "valid": False}, [
+                f"carbon_signoff_note_negative_verdict:{verdict_tokens[-1]}"
+            ]
+        if not _POSITIVE_SIGNOFF_FILE_RE.search(text):
+            return {"kind": "file", "ref": ref, "valid": False}, [f"carbon_signoff_note_missing_pass_marker:{ref}"]
+        if _NEGATIVE_SIGNOFF_FILE_RE.search(text) and not _STRONG_PASS_SIGNOFF_FILE_RE.search(text):
+            return {"kind": "file", "ref": ref, "valid": False}, [f"carbon_signoff_note_negative_content:{ref}"]
+        return {"kind": "file", "ref": ref, "valid": True, "bytes": size}, []
+
+    # Structured signoff ID / thread reference (e.g. CARBON-GATE4-2026-12-18-PASS or mcp:launch:...)
+    if len(note) < 6 or not any(ch.isalnum() for ch in note):
+        return {"kind": "id", "ref": note, "valid": False}, [f"carbon_signoff_id_too_short:{note}"]
+    if _NEGATIVE_SIGNOFF_ID_RE.search(note):
+        return {"kind": "id", "ref": note, "valid": False}, [f"carbon_signoff_id_rejected_keyword:{note}"]
+    return {"kind": "id", "ref": note, "valid": True}, []
+
+
+def evaluate_delivery_gate_unlock(
+    audit_path: Path | None,
+    carbon_signoff_note: str | None,
+    *,
+    smoke_verdict: str = "GO",
+) -> dict[str, Any]:
+    """Hard Carbon Delivery Gate #4 unlock check: requires MACHINE_PASS + 0 blocking failures + explicit Carbon visual signoff."""
+    reasons: list[str] = []
+    audit_summary: dict[str, Any] = {
+        "present": False,
+        "schema": None,
+        "machine_verdict": None,
+        "blocking_failure_count": None,
+        "carbon_visual_signoff_required": None,
+        "visual_review_png_count": None,
+        "waves_checked": [],
+        "out_dir_ok": None,
+    }
+
+    if audit_path is None:
+        reasons.append("missing_delivery_gate_audit")
+    else:
+        ap = Path(audit_path).expanduser()
+        if not ap.is_file():
+            reasons.append(f"delivery_gate_audit_not_found:{ap.name}")
+        else:
+            audit_summary["present"] = True
+            try:
+                raw_obj = json.loads(ap.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raw_obj = None
+                reasons.append(f"delivery_gate_audit_invalid_json:{exc}")
+            if raw_obj is not None and not isinstance(raw_obj, dict):
+                reasons.append("delivery_gate_audit_not_object")
+                raw_obj = None
+            if isinstance(raw_obj, dict):
+                schema = raw_obj.get("schema")
+                mv = raw_obj.get("machine_verdict")
+                bfs = raw_obj.get("blocking_failures")
+                bf_cnt = raw_obj.get("blocking_failure_count")
+                cv_req = raw_obj.get("carbon_visual_signoff_required")
+                png_cnt = raw_obj.get("visual_review_png_count")
+                png_list = raw_obj.get("visual_review_pngs")
+
+                audit_summary["schema"] = schema
+                audit_summary["machine_verdict"] = mv
+                audit_summary["carbon_visual_signoff_required"] = cv_req
+
+                if schema != DELIVERY_AUDIT_SCHEMA:
+                    reasons.append(f"delivery_gate_audit_bad_schema:{schema}")
+                if mv != "MACHINE_PASS":
+                    reasons.append(f"delivery_gate_machine_verdict_not_pass:{mv}")
+                if not isinstance(bfs, list):
+                    reasons.append("delivery_gate_blocking_failures_missing_or_invalid")
+                else:
+                    audit_summary["blocking_failure_count"] = len(bfs)
+                    if len(bfs) > 0:
+                        reasons.append(f"delivery_gate_blocking_failures_nonempty:{len(bfs)}")
+                if bf_cnt is not None:
+                    if isinstance(bf_cnt, bool) or not isinstance(bf_cnt, int) or bf_cnt != 0:
+                        reasons.append(f"delivery_gate_blocking_failure_count_nonzero:{bf_cnt}")
+                if cv_req is not True:
+                    reasons.append(f"delivery_gate_tampered_carbon_signoff_policy:{cv_req}")
+
+                eff_png_cnt: int | None = None
+                if isinstance(png_cnt, int) and not isinstance(png_cnt, bool):
+                    eff_png_cnt = png_cnt
+                elif isinstance(png_list, list):
+                    eff_png_cnt = len(png_list)
+                audit_summary["visual_review_png_count"] = eff_png_cnt
+                if eff_png_cnt is not None and eff_png_cnt <= 0:
+                    reasons.append(f"delivery_gate_visual_review_pngs_empty:{eff_png_cnt}")
+                if isinstance(png_list, list) and eff_png_cnt is not None and len(png_list) != eff_png_cnt:
+                    reasons.append(f"delivery_gate_visual_review_png_count_mismatch:{len(png_list)}!={eff_png_cnt}")
+
+                waves = raw_obj.get("waves")
+                if not isinstance(waves, dict):
+                    reasons.append("delivery_gate_waves_missing")
+                else:
+                    for req_wave in ("wave1_obs15_16", "wave2_delivery"):
+                        wobj = waves.get(req_wave)
+                        if not isinstance(wobj, dict):
+                            reasons.append(f"delivery_gate_missing_wave:{req_wave}")
+                        else:
+                            audit_summary["waves_checked"].append(req_wave)
+                            w_bfs = wobj.get("blocking_failures")
+                            if wobj.get("ok") is not True or (isinstance(w_bfs, list) and len(w_bfs) > 0):
+                                reasons.append(f"delivery_gate_wave_failed:{req_wave}")
+                    w3 = waves.get("wave3_cam")
+                    if w3 is not None:
+                        if not isinstance(w3, dict):
+                            reasons.append("delivery_gate_invalid_wave:wave3_cam")
+                        else:
+                            audit_summary["waves_checked"].append("wave3_cam")
+                            w3_bfs = w3.get("blocking_failures")
+                            if w3.get("ok") is not True or (isinstance(w3_bfs, list) and len(w3_bfs) > 0):
+                                reasons.append("delivery_gate_wave_failed:wave3_cam")
+
+                out_rep = raw_obj.get("out_dir_audit")
+                if out_rep is not None:
+                    if not isinstance(out_rep, dict):
+                        reasons.append("delivery_gate_invalid_out_dir_audit")
+                    else:
+                        out_bfs = out_rep.get("blocking_failures")
+                        out_ok = out_rep.get("ok") is True and (not isinstance(out_bfs, list) or len(out_bfs) == 0)
+                        audit_summary["out_dir_ok"] = out_ok
+                        if not out_ok:
+                            reasons.append("delivery_gate_out_dir_audit_failed")
+
+    signoff_info, signoff_reasons = _validate_carbon_signoff_note(carbon_signoff_note)
+    reasons.extend(signoff_reasons)
+
+    if smoke_verdict != "GO":
+        reasons.append(f"smoke_gate_not_go:{smoke_verdict}")
+
+    unlocked = len(reasons) == 0
+    return {
+        "enforced": True,
+        "unlock_verdict": "ATTENDED_UNLOCK_READY" if unlocked else "BLOCKED_BY_CARBON_DELIVERY_GATE",
+        "unlocked": unlocked,
+        "reasons": reasons,
+        "audit_summary": audit_summary,
+        "carbon_signoff": signoff_info,
     }
 
 
@@ -949,12 +1300,19 @@ def evaluate_klog_gate(
     if fail_on_wifi_warn and wifi_warnings:
         blockers.append("严格 Wi-Fi 门禁拦截：" + "; ".join(wifi_warnings))
 
+    v63_summary = evaluate_v63_window_obs_klog(klog_text)
+    all_warnings = list(doctor_doc.get("warnings") or [])
+    for w in v63_summary.get("warnings") or []:
+        if w not in all_warnings:
+            all_warnings.append(w)
+
     return {
         "gate_verdict": "GO" if not blockers else "BLOCK",
         "blockers": blockers,
-        "warnings": list(doctor_doc.get("warnings") or []),
+        "warnings": all_warnings,
         "doctor": doctor_doc,
         "triage": triage_doc,
+        "v63_window_obs": v63_summary,
     }
 
 
@@ -1410,7 +1768,7 @@ def run_live_smoke(
     rec_step(
         "unlock_and_brightness",
         interact_ok,
-        f"已执行上滑解锁 + 控制中心亮度滑块提交与恢复 ({cc_loops} 轮)" if interact_ok else interact_err,
+        f"已执行上滑解锁 + 控制中心亮度滑块提交与恢复 ({cc_loops} 轮, OBS-16 交互基线)" if interact_ok else interact_err,
         cc_cycles=cc_loops,
     )
 
@@ -1996,23 +2354,34 @@ def _assemble_report(
     final_status: dict[str, Any] | None,
     app_results: list[dict[str, Any]] | None = None,
     ipa_preflight: list[dict[str, Any]] | None = None,
+    delivery_gate_unlock: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     verdict = "GO" if not blockers else "BLOCK"
     doctor_doc = (gate_res or {}).get("doctor")
     triage_doc = (gate_res or {}).get("triage")
+    v63_obs = (gate_res or {}).get("v63_window_obs")
     warnings = list((gate_res or {}).get("warnings") or [])
+    unlock_doc = delivery_gate_unlock or {
+        "enforced": False,
+        "unlock_verdict": "BLOCKED_BY_CARBON_DELIVERY_GATE",
+        "unlocked": False,
+        "reasons": ["delivery_gate_unlock_not_supplied"],
+    }
     return {
         "schema": SCHEMA,
         "label": label,
         "mode": mode,
         "verdict": verdict,
         "attended_ready": verdict == "GO",
+        "unlock_verdict": unlock_doc["unlock_verdict"],
+        "delivery_gate_unlock": unlock_doc,
         "blockers": blockers,
         "warnings": warnings,
         "steps": steps,
         "app_results": list(app_results or []),
         "ipa_preflight": list(ipa_preflight or []),
         "final_status": final_status,
+        "v63_window_obs_summary": v63_obs,
         "doctor_summary": (
             {
                 "overall_verdict": doctor_doc.get("overall_verdict"),
@@ -2054,6 +2423,42 @@ def _assemble_report(
     }
 
 
+def _apply_delivery_gate_unlock(
+    doc: dict[str, Any],
+    audit_path: Path | None,
+    carbon_signoff_note: str | None,
+    *,
+    enforce: bool,
+) -> dict[str, Any]:
+    """Attach (and when enforced, hard-lock) the Carbon Delivery Gate #4 unlock verdict on a smoke report."""
+    if not enforce:
+        return doc
+    unlock_res = evaluate_delivery_gate_unlock(
+        audit_path,
+        carbon_signoff_note,
+        smoke_verdict=str(doc.get("verdict") or "BLOCK"),
+    )
+    doc["delivery_gate_unlock"] = unlock_res
+    doc["unlock_verdict"] = unlock_res["unlock_verdict"]
+    audit_sum = unlock_res.get("audit_summary") or {}
+    signoff = unlock_res.get("carbon_signoff") or {}
+    if unlock_res["unlocked"]:
+        detail = (
+            f"ATTENDED_UNLOCK_READY (machine_verdict={audit_sum.get('machine_verdict')}, "
+            f"blocking=0, pngs={audit_sum.get('visual_review_png_count')}, "
+            f"carbon_signoff={signoff.get('kind')}:{signoff.get('ref')})"
+        )
+        doc["steps"].append({"step": "delivery_gate_unlock", "status": "PASS", "detail": detail})
+    else:
+        reason_s = ", ".join(unlock_res["reasons"])
+        detail = f"BLOCKED_BY_CARBON_DELIVERY_GATE ({reason_s})"
+        doc["steps"].append({"step": "delivery_gate_unlock", "status": "FAIL", "detail": detail})
+        doc["blockers"].append(f"delivery_gate_unlock: {detail}")
+        doc["verdict"] = "BLOCK"
+        doc["attended_ready"] = False
+    return doc
+
+
 def render_gate_markdown(doc: dict[str, Any]) -> str:
     badge = "GO FOR ATTENDED" if doc["verdict"] == "GO" else "BLOCK ATTENDED"
     lines = [
@@ -2061,8 +2466,19 @@ def render_gate_markdown(doc: dict[str, Any]) -> str:
         "",
         f"- **准入结论**：**`{badge}`**（模式：`{doc['mode']}`）",
     ]
+    unlock_doc = doc.get("delivery_gate_unlock")
+    if isinstance(unlock_doc, dict) and unlock_doc.get("enforced"):
+        uv = unlock_doc.get("unlock_verdict", "BLOCKED_BY_CARBON_DELIVERY_GATE")
+        asum = unlock_doc.get("audit_summary") or {}
+        csig = unlock_doc.get("carbon_signoff") or {}
+        lines.append(
+            f"- **Carbon 门禁 #4 解冻硬锁**：**`{uv}`**"
+            f"（machine=`{asum.get('machine_verdict')}`，blocking=`{asum.get('blocking_failure_count')}`，"
+            f"signoff=`{csig.get('kind')}:{csig.get('ref') or '-'}`）"
+        )
     ds = doc.get("doctor_summary")
     ts = doc.get("triage_summary")
+    v63 = doc.get("v63_window_obs_summary")
     if ds:
         lines.append(
             f"- **klog-doctor**：`{ds['overall_verdict']}`（红线命中 `{ds['redline_hits']}`，"
@@ -2072,6 +2488,18 @@ def render_gate_markdown(doc: dict[str, Any]) -> str:
     if ts:
         lines.append(
             f"- **crash-triage**：捕获崩溃 **`{ts['crash_count']}`** 条（符号化：`{ts['symbolication_tier']}`）"
+        )
+    if isinstance(v63, dict) and (v63.get("slot_events") or v63.get("gpu_nospace_hits")):
+        obs = v63.get("obs_annotations") or {}
+        lines.append(
+            f"- **v63 GPU 窗口 & OBS-15/16/17**：layout=`{v63.get('layout_profile')}`"
+            f"（max_slot=`{v63.get('max_slot_seen')}`/{v63.get('target_slot_count')}，"
+            f"WidgetRenderer=`{v63.get('widget_renderer_windows_mib')}` MiB，"
+            f"KindDaemon32M=`{len(v63.get('kind_daemon_32m_clients') or [])}`，"
+            f"nospace=`{v63.get('gpu_nospace_hits')}`，"
+            f"OBS-15=`{obs.get('OBS-15_rotation_hits', 0)}` / "
+            f"OBS-16=`{obs.get('OBS-16_control_center_hits', 0)}` / "
+            f"OBS-17 StartIO ok=`{obs.get('OBS-17_startio_ok', 0)}`）"
         )
 
     if doc["blockers"]:
@@ -2200,6 +2628,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-jetsam-proc", default=None, help="Regex exempted from Jetsam redline")
     p.add_argument("--allow-daemon-crash", default=None, help="Regex exempted from core_daemon_crash/launchd_throttle")
     p.add_argument("--fail-on-wifi-warn", action="store_true", help="Also BLOCK on mild Wi-Fi DHCP lost-discover warnings")
+    p.add_argument(
+        "--delivery-gate-audit",
+        default="",
+        help="Path to zizhan-delivery-gate-audit.py JSON (enables Carbon Gate #4 hard unlock verification)",
+    )
+    p.add_argument(
+        "--carbon-signoff-note",
+        default="",
+        help="Explicit Carbon frame-by-frame visual signoff evidence file path or structured signoff ID",
+    )
+    p.add_argument(
+        "--require-delivery-unlock",
+        action="store_true",
+        help="Enforce Carbon Delivery Gate #4 unlock check (blocks with BLOCKED_BY_CARBON_DELIVERY_GATE unless audit+signoff pass)",
+    )
     p.add_argument("--json", dest="json_out", help="Write scrubbed JSON gate report")
     p.add_argument("--md", dest="md_out", help="Write scrubbed Markdown gate report")
     p.add_argument("--quiet", action="store_true", help="Suppress Markdown stdout")
@@ -2339,6 +2782,19 @@ def main(argv: list[str] | None = None) -> int:
             allow_daemon_crash=args.allow_daemon_crash,
             fail_on_wifi_warn=args.fail_on_wifi_warn,
         )
+
+    enforce_unlock = bool(
+        args.require_delivery_unlock
+        or args.delivery_gate_audit.strip()
+        or args.carbon_signoff_note.strip()
+    )
+    audit_path = Path(args.delivery_gate_audit) if args.delivery_gate_audit.strip() else None
+    doc = _apply_delivery_gate_unlock(
+        doc,
+        audit_path,
+        args.carbon_signoff_note,
+        enforce=enforce_unlock,
+    )
 
     extra_secrets = (token,) if token else ()
     clean_json = (

@@ -819,6 +819,265 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
                 r_bad = self._run_smoke(bad_argv)
                 self.assertEqual(r_bad.returncode, 2, (bad_argv, r_bad.stderr))
 
+    def test_delivery_gate_unlock_hard_lock_and_anti_bypass(self) -> None:
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_unlock", SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def make_audit(**overrides):
+            doc = {
+                "schema": "zizhan-delivery-gate-audit-v1",
+                "machine_verdict": "MACHINE_PASS",
+                "blocking_failure_count": 0,
+                "blocking_failures": [],
+                "carbon_visual_signoff_required": True,
+                "final_delivery_gate_ready": False,
+                "waves": {
+                    "wave1_obs15_16": {"ok": True, "blocking_failures": []},
+                    "wave2_delivery": {"ok": True, "blocking_failures": []},
+                    "wave3_cam": {"ok": True, "blocking_failures": []},
+                },
+                "out_dir_audit": {"ok": True, "blocking_failures": []},
+                "visual_review_png_count": 2,
+                "visual_review_pngs": [{"name": "a.png"}, {"name": "b.png"}],
+            }
+            doc.update(overrides)
+            return doc
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-smoke-unlock-") as td:
+            tdp = Path(td)
+            kp_ok = tdp / "healthy.klog"
+            kp_ok.write_bytes(BUILD_KLOG())
+            kp_bad = tdp / "crash.klog"
+            kp_bad.write_bytes(
+                BUILD_KLOG(
+                    extra_lines=[
+                        "com.apple.xpc.launchd|2026-12-18 09:00:00.000000 (user/501/com.apple.backboardd [43]) <Notice>: exited due to SIGABRT | sent by backboardd[43]",
+                    ]
+                )
+            )
+            audit_ok = tdp / "audit-pass.json"
+            audit_ok.write_text(json.dumps(make_audit()), encoding="utf-8")
+
+            signoff_ok = tdp / "carbon-gate4-signoff.md"
+            signoff_ok.write_text(
+                "# Carbon Gate #4 Visual Signoff\n"
+                "Historical Gate #3 was DELIVERY_GATE_FAIL; Gate #4 frame-by-frame review: DELIVERY_GATE_PASS.\n",
+                encoding="utf-8",
+            )
+
+            # 1. Without unlock flags: backward-compatible GO, but unlock_verdict remains BLOCKED_BY_CARBON_DELIVERY_GATE
+            j_legacy = tdp / "legacy.json"
+            r_leg = self._run_smoke(["--klog-only", str(kp_ok), "--json", str(j_legacy), "--quiet"])
+            self.assertEqual(r_leg.returncode, 0, r_leg.stderr)
+            d_leg = json.loads(j_legacy.read_text(encoding="utf-8"))
+            self.assertEqual(d_leg["verdict"], "GO")
+            self.assertTrue(d_leg["attended_ready"])
+            self.assertEqual(d_leg["unlock_verdict"], "BLOCKED_BY_CARBON_DELIVERY_GATE")
+            self.assertFalse(d_leg["delivery_gate_unlock"]["enforced"])
+
+            # 2. Valid MACHINE_PASS audit + valid Carbon signoff file -> ATTENDED_UNLOCK_READY (rc=0)
+            j_pass = tdp / "unlock-pass.json"
+            m_pass = tdp / "unlock-pass.md"
+            r_pass = self._run_smoke(
+                [
+                    "--klog-only",
+                    str(kp_ok),
+                    "--delivery-gate-audit",
+                    str(audit_ok),
+                    "--carbon-signoff-note",
+                    str(signoff_ok),
+                    "--json",
+                    str(j_pass),
+                    "--md",
+                    str(m_pass),
+                    "--quiet",
+                ]
+            )
+            self.assertEqual(r_pass.returncode, 0, r_pass.stderr)
+            d_pass = json.loads(j_pass.read_text(encoding="utf-8"))
+            self.assertEqual(d_pass["verdict"], "GO")
+            self.assertTrue(d_pass["attended_ready"])
+            self.assertEqual(d_pass["unlock_verdict"], "ATTENDED_UNLOCK_READY")
+            self.assertTrue(d_pass["delivery_gate_unlock"]["unlocked"])
+            self.assertEqual(d_pass["delivery_gate_unlock"]["carbon_signoff"]["ref"], "carbon-gate4-signoff.md")
+            md_txt = m_pass.read_text(encoding="utf-8")
+            self.assertIn("ATTENDED_UNLOCK_READY", md_txt)
+            self.assertNotIn(str(tdp), md_txt)
+
+            # 3. Valid MACHINE_PASS audit + structured Carbon signoff ID -> ATTENDED_UNLOCK_READY (rc=0)
+            j_id = tdp / "unlock-id.json"
+            r_id = self._run_smoke(
+                [
+                    "--klog-only",
+                    str(kp_ok),
+                    "--delivery-gate-audit",
+                    str(audit_ok),
+                    "--carbon-signoff-note",
+                    "CARBON-GATE4-20261218-PASS",
+                    "--json",
+                    str(j_id),
+                    "--quiet",
+                ]
+            )
+            self.assertEqual(r_id.returncode, 0, r_id.stderr)
+            self.assertEqual(json.loads(j_id.read_text(encoding="utf-8"))["unlock_verdict"], "ATTENDED_UNLOCK_READY")
+
+            # 4. Missing audit or missing signoff or --require-delivery-unlock alone -> BLOCKED_BY_CARBON_DELIVERY_GATE (rc=1)
+            for idx, extra in enumerate(
+                (
+                    ["--require-delivery-unlock"],
+                    ["--delivery-gate-audit", str(audit_ok)],
+                    ["--carbon-signoff-note", str(signoff_ok)],
+                )
+            ):
+                j_blk = tdp / f"blk-missing-{idx}.json"
+                r_blk = self._run_smoke(["--klog-only", str(kp_ok), *extra, "--json", str(j_blk), "--quiet"])
+                self.assertEqual(r_blk.returncode, 1, (extra, r_blk.stderr))
+                d_blk = json.loads(j_blk.read_text(encoding="utf-8"))
+                self.assertEqual(d_blk["verdict"], "BLOCK")
+                self.assertFalse(d_blk["attended_ready"])
+                self.assertEqual(d_blk["unlock_verdict"], "BLOCKED_BY_CARBON_DELIVERY_GATE")
+
+            # 5. Tampered / failing audit JSON cases -> ALL MUST BLOCK
+            bad_audits = [
+                ("machine-fail", make_audit(machine_verdict="MACHINE_FAIL", blocking_failure_count=1, blocking_failures=["wave2:c2"])),
+                ("nonempty-bfs", make_audit(blocking_failures=["wave2:stale"])),
+                ("nonzero-cnt", make_audit(blocking_failure_count=1)),
+                ("bad-schema", make_audit(schema="other-v1")),
+                ("tampered-policy", make_audit(carbon_visual_signoff_required=False)),
+                ("empty-pngs", make_audit(visual_review_png_count=0, visual_review_pngs=[])),
+                ("wave2-fail", make_audit(waves={"wave1_obs15_16": {"ok": True, "blocking_failures": []}, "wave2_delivery": {"ok": False, "blocking_failures": ["x"]}})),
+                ("wave3-fail", make_audit(waves={"wave1_obs15_16": {"ok": True, "blocking_failures": []}, "wave2_delivery": {"ok": True, "blocking_failures": []}, "wave3_cam": {"ok": False, "blocking_failures": ["cam"]}})),
+                ("outdir-fail", make_audit(out_dir_audit={"ok": False, "blocking_failures": ["unauthorized_attended"]})),
+            ]
+            for name, payload in bad_audits:
+                ap = tdp / f"audit-{name}.json"
+                ap.write_text(json.dumps(payload), encoding="utf-8")
+                res = mod.evaluate_delivery_gate_unlock(ap, str(signoff_ok), smoke_verdict="GO")
+                self.assertEqual(res["unlock_verdict"], "BLOCKED_BY_CARBON_DELIVERY_GATE", (name, res))
+                self.assertFalse(res["unlocked"], (name, res))
+
+            # Missing or malformed audit JSON file
+            corrupt_ap = tdp / "corrupt.json"
+            corrupt_ap.write_text("{bad json", encoding="utf-8")
+            self.assertFalse(mod.evaluate_delivery_gate_unlock(corrupt_ap, str(signoff_ok))["unlocked"])
+            self.assertFalse(mod.evaluate_delivery_gate_unlock(tdp / "nope.json", str(signoff_ok))["unlocked"])
+
+            # 6. Invalid Carbon signoff notes (placeholders, negative keywords, empty/failing/pending/missing files) -> BLOCK
+            empty_note = tdp / "empty-signoff.md"
+            empty_note.write_text("", encoding="utf-8")
+            pending_note = tdp / "pending-signoff.md"
+            pending_note.write_text("Carbon review: PENDING frame check.\n", encoding="utf-8")
+            fail_note = tdp / "fail-signoff.md"
+            fail_note.write_text("Carbon review: DELIVERY_GATE_FAIL\n", encoding="utf-8")
+            no_marker_note = tdp / "nomarker-signoff.md"
+            no_marker_note.write_text("Looks fine I guess.\n", encoding="utf-8")
+            for bad_note in (
+                "",
+                "TODO",
+                "pending",
+                "none",
+                "bypass",
+                "machine_only",
+                "carbon-fail-2026",
+                "ok",
+                str(tdp / "missing-signoff.md"),
+                str(empty_note),
+                str(pending_note),
+                str(fail_note),
+                str(no_marker_note),
+            ):
+                res = mod.evaluate_delivery_gate_unlock(audit_ok, bad_note, smoke_verdict="GO")
+                self.assertEqual(res["unlock_verdict"], "BLOCKED_BY_CARBON_DELIVERY_GATE", (bad_note, res))
+                self.assertFalse(res["unlocked"], (bad_note, res))
+
+            # 7. Valid audit + valid signoff MUST STILL BLOCK if underlying smoke klog has a crash/redline
+            j_smoke_fail = tdp / "smoke-fail.json"
+            r_sf = self._run_smoke(
+                [
+                    "--klog-only",
+                    str(kp_bad),
+                    "--delivery-gate-audit",
+                    str(audit_ok),
+                    "--carbon-signoff-note",
+                    str(signoff_ok),
+                    "--json",
+                    str(j_smoke_fail),
+                    "--quiet",
+                ]
+            )
+            self.assertEqual(r_sf.returncode, 1)
+            d_sf = json.loads(j_smoke_fail.read_text(encoding="utf-8"))
+            self.assertEqual(d_sf["verdict"], "BLOCK")
+            self.assertEqual(d_sf["unlock_verdict"], "BLOCKED_BY_CARBON_DELIVERY_GATE")
+            self.assertIn("smoke_gate_not_go:BLOCK", d_sf["delivery_gate_unlock"]["reasons"])
+
+    def test_v63_gpu_window_36slot_obs15_16_17_and_v61_legacy_compat(self) -> None:
+        spec = importlib.util.spec_from_file_location("zizhan_smoke_v63", SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        v63_lines = [
+            "PONG ADRENO: client backboardd slot 0 window 640 MiB",
+            "PONG ADRENO: client WidgetRenderer_Default slot 6 window 128 MiB",
+            "PONG ADRENO: client MediaRemoteUI slot 29 window 32 MiB",
+            "PONG ADRENO: client cameracaptured slot 35 window 32 MiB",
+            "ZIZHAN_HID_ACCEL: sample win_ori=1",
+            "ControlCenter orientation_lock=0",
+            "ZIZHAN_AUDIO: StartIO result=0",
+            "bindfs mount ok=1",
+        ]
+        v63 = mod.evaluate_v63_window_obs_klog("\n".join(v63_lines))
+        self.assertEqual(v63["layout_profile"], "v63_36slot", v63)
+        self.assertEqual(v63["target_slot_count"], 36)
+        self.assertEqual(v63["max_slot_seen"], 35)
+        self.assertTrue(v63["widget_renderer_128m_ok"])
+        self.assertEqual(v63["kind_daemon_32m_clients"], ["MediaRemoteUI", "cameracaptured"])
+        self.assertEqual(v63["gpu_nospace_hits"], 0)
+        self.assertEqual(v63["warnings"], [])
+        self.assertGreaterEqual(v63["obs_annotations"]["OBS-15_rotation_hits"], 1)
+        self.assertGreaterEqual(v63["obs_annotations"]["OBS-16_control_center_hits"], 1)
+        self.assertEqual(v63["obs_annotations"]["OBS-17_startio_ok"], 1)
+        self.assertTrue(v63["obs_annotations"]["OBS-17_bindfs_ok"])
+
+        # Legacy v61 (26-slot + 64 MiB WidgetRenderer) stays backward-compatible GO with advisory warning
+        v61_lines = [
+            "PONG ADRENO: client WidgetRenderer_Default closed slot 11 peak 63 of 64 MiB",
+            "PONG ADRENO: client Photos closed slot 21 peak 63 of 64 MiB",
+        ]
+        v61 = mod.evaluate_v63_window_obs_klog("\n".join(v61_lines))
+        self.assertEqual(v61["layout_profile"], "legacy_26slot", v61)
+        self.assertFalse(v61["widget_renderer_128m_ok"])
+        self.assertTrue(any("WidgetRenderer" in w for w in v61["warnings"]), v61)
+
+        with tempfile.TemporaryDirectory(prefix="zizhan-smoke-v63-") as td:
+            tdp = Path(td)
+            kp_v61 = tdp / "v61.klog"
+            kp_v61.write_bytes(BUILD_KLOG(extra_lines=v61_lines))
+            j_v61 = tdp / "v61.json"
+            r_v61 = self._run_smoke(["--klog-only", str(kp_v61), "--json", str(j_v61), "--quiet"])
+            self.assertEqual(r_v61.returncode, 0, r_v61.stderr)
+            d_v61 = json.loads(j_v61.read_text(encoding="utf-8"))
+            self.assertEqual(d_v61["verdict"], "GO")
+            self.assertEqual(d_v61["v63_window_obs_summary"]["layout_profile"], "legacy_26slot")
+
+            kp_v63 = tdp / "v63.klog"
+            kp_v63.write_bytes(BUILD_KLOG(extra_lines=v63_lines))
+            m_v63 = tdp / "v63.md"
+            r_v63 = self._run_smoke(["--klog-only", str(kp_v63), "--md", str(m_v63), "--quiet"])
+            self.assertEqual(r_v63.returncode, 0, r_v63.stderr)
+            self.assertIn("v63_36slot", m_v63.read_text(encoding="utf-8"))
+
+        # GPU slot exhaustion warning surfaced cleanly
+        nospace = mod.evaluate_v63_window_obs_klog(
+            "PONG ADRENO: client bili-universal open failed kIOReturnNoSpace (0xe00002d5)\n"
+        )
+        self.assertEqual(nospace["gpu_nospace_hits"], 1)
+        self.assertTrue(any("0xe00002d5" in w for w in nospace["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

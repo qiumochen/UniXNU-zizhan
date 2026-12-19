@@ -112,10 +112,10 @@ struct NativeAdrenoAskerRecord {char name[20]; uint32_t reads;};
 struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
 }
 /* The same 32-bit client address space as before, above the boot firmware/CP reservation, with the
- * zizhan F-01/F-03a/Phase 89 split (ZizhanGpuWindows.h): backboardd 640 MiB (peak 367 recorded),
- * WebKit's GPU process 512 MiB, SBRendererService 320 MiB, two 256 MiB (Photos + Maps), three
- * 128 MiB, six 64 MiB, eight 48 MiB (KindLight) and fourteen 32 MiB (KindDaemon) windows
- * (36 slots, 3584 MiB total). */
+ * zizhan F-01/F-03a/Phase 89/DU-176 Plan A split (ZizhanGpuWindows.h): backboardd 576 MiB (peak 367 recorded),
+ * WebKit's GPU process 512 MiB, SBRendererService 256 MiB (peak 182 recorded), Maps 384 MiB (KindMaps slot 3),
+ * Photos 256 MiB (KindHeavy slot 4), three 128 MiB, six 64 MiB, eight 48 MiB (KindLight) and fourteen 32 MiB
+ * (KindDaemon) windows (36 slots, 3584 MiB total). */
 static const zizhan_gpu_windows::Window (&kClientWindows)[NativeAdrenoMaxClients]=zizhan_gpu_windows::kWindows;
 /* Both sides are anonymous-enum constants: compare as integers (GCC -Werror=enum-compare). */
 static_assert(static_cast<unsigned>(zizhan_gpu_windows::kSlots)==static_cast<unsigned>(NativeAdrenoMaxClients),

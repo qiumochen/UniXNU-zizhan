@@ -339,5 +339,266 @@ class TestRunWaveTier2Apps15(unittest.TestCase):
         self.assertEqual(shot_calls["01-apps15-10.png"], 2)
 
 
+_SPLIT_TELEMETRY_ONLY = (
+    "=== Zizhan Health Report (verdict=PASS) ===\nCrashes:       3\n"
+    "Daemon split:  ui_core=0 telemetry_bg=3 (non-blocking)\n"
+)
+
+
+def _stall_klog_lines() -> str:
+    """Phase 98G shape: three consecutive samples where every frame is `mode 2 saved` (2,000 stalled frames)."""
+    return "\n".join(
+        f"PONG ZC main: frames {fr} in-place 0, fence wait avg 10 max 20 us (timeouts 0, mode 2 saved {sv})"
+        for fr, sv in ((1000, 100), (2000, 1100), (3000, 2100))
+    ) + "\n"
+
+
+def _clean_zc_klog_lines() -> str:
+    return "\n".join(
+        f"PONG ZC main: frames {fr} in-place 0, fence wait avg 10 max 20 us (timeouts 0, mode 2 saved {sv})"
+        for fr, sv in ((1000, 100), (2000, 180), (3000, 260))
+    ) + "\n"
+
+
+def _maps_klog(slot: int | None, mib: int | None) -> str:
+    base = _healthy_tier2_klog()
+    if slot is None:
+        return base
+    return base + f"PONG ADRENO: client Maps slot {slot} window {mib} MiB\n"
+
+
+def _verdict_kwargs(mod, klog_text: str, *, health_text: str = "Crashes: 0\n", doctor_report=None) -> dict:
+    doc = _load_sibling("zizhan-klog-doctor.py")
+    rep = doctor_report if doctor_report is not None else doc.analyze_klog(klog_text.encode("latin-1"), label="t24")
+    return dict(
+        klog_stats=mod.analyze_tier2_klog(klog_text),
+        apps_launched=[{"rc": 0}] * 15,
+        revisit_results=[{"rc": 0}] * 5,
+        shots=[{"ok": True}] * 7,
+        health_rc=0,
+        health_text=health_text,
+        doctor_report=rep,
+    )
+
+
+def _load_sibling(name: str):
+    path = ROOT / "tools/zizhan/mac" / name
+    spec = importlib.util.spec_from_file_location("t24_" + name.replace("-", "_").replace(".py", ""), path)
+    assert spec and spec.loader
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _run_session(mod, klog_text: str, *, health_text: str = "Crashes: 0\n", early_klog: str = "", **kw):
+    def _zctl(host: str, *args: str, timeout: float = 30.0):
+        cmd = args[0]
+        if cmd == "shot":
+            _make_png(Path(args[args.index("-o") + 1]), 64, 64, (48, 84, 130))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd == "status":
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"batt_mv": 4320, "cpu_thermal_lvl": 0}), stderr="")
+        if cmd == "health":
+            return SimpleNamespace(returncode=0, stdout=health_text, stderr="")
+        if cmd == "log":
+            first = not getattr(_zctl, "seen", False)
+            _zctl.seen = True
+            return SimpleNamespace(returncode=0, stdout=(early_klog or klog_text) if first else klog_text, stderr="")
+        return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+    with tempfile.TemporaryDirectory() as td:
+        _, rep = mod.run_tier2_apps15_session(
+            host="127.0.0.1",
+            out_dir=Path(td),
+            zctl_fn=_zctl,
+            dwell_s=0.0,
+            revisit_dwell_s=0.0,
+            sleep_fn=lambda _s: None,
+            **kw,
+        )
+    return rep
+
+
+class TestTask24Du176Guards(unittest.TestCase):
+    def test_compositor_stall_blocks_clean_and_legacy_pass(self) -> None:
+        mod = _load_mod()
+        stalled = _healthy_tier2_klog() + _stall_klog_lines()
+        v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, stalled))
+        self.assertFalse(v["ok"])
+        self.assertFalse(v["checks"]["zero_compositor_stall_ok"])
+        self.assertTrue(v["compositor_stall_detected"])
+        self.assertIn("compositor_stall_detected:2000", v["failure_reasons"])
+        # Only the stall gate trips: every other check stays green.
+        self.assertEqual([k for k, ok in v["checks"].items() if not ok], ["zero_compositor_stall_ok"])
+
+        clean = _healthy_tier2_klog() + _clean_zc_klog_lines()
+        v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, clean))
+        self.assertTrue(v["ok"], v)
+        self.assertTrue(v["checks"]["zero_compositor_stall_ok"])
+        self.assertEqual(v["failure_reasons"], [])
+
+        # Legacy doctor report without a `compositor_stall` key must not be penalised.
+        legacy = {"overall_verdict": "PASS", "redlines": {"categories": {}}}
+        v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, _healthy_tier2_klog(), doctor_report=legacy))
+        self.assertTrue(v["ok"], v)
+        self.assertTrue(v["checks"]["zero_compositor_stall_ok"])
+
+        # Observe-only mode (--no-strict-compositor-stall) keeps the detection but does not block.
+        v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, stalled), strict_compositor_stall=False)
+        self.assertTrue(v["ok"], v)
+        self.assertTrue(v["compositor_stall_detected"])
+
+        # End-to-end through the session: strict by default, telemetry surfaced in the report.
+        rep = _run_session(mod, stalled)
+        self.assertFalse(rep["tier2_verdict"]["ok"])
+        self.assertTrue(rep["compositor_stall"]["detected"])
+        self.assertEqual(rep["compositor_stall"]["max_streak_frames"], 2000)
+        rep_obs = _run_session(mod, stalled, strict_compositor_stall=False)
+        self.assertTrue(rep_obs["tier2_verdict"]["ok"], rep_obs["tier2_verdict"])
+        self.assertTrue(rep_obs["compositor_stall"]["detected"])
+        self.assertFalse(rep_obs["strict_compositor_stall"])
+
+    def test_require_maps_384_gate_and_observation(self) -> None:
+        mod = _load_mod()
+        cases = (
+            (3, 384, "OK_384", True),
+            (3, 512, "OK_384", True),
+            (3, 256, "LEGACY_256", False),
+            (4, 384, "OK_384", False),  # right size, wrong slot
+            (6, 128, "UNDERSIZED", False),
+            (None, None, "ABSENT", False),
+        )
+        for slot, mib, status, passes in cases:
+            klog = _maps_klog(slot, mib)
+            kw = _verdict_kwargs(mod, klog)
+            strict = mod.evaluate_tier2_verdict(**kw, require_maps_384=True)
+            relaxed = mod.evaluate_tier2_verdict(**kw)
+            self.assertEqual(strict["maps_window_status"], status, (slot, mib))
+            self.assertEqual(relaxed["maps_window_status"], status, (slot, mib))
+            self.assertEqual(strict["checks"]["maps_slot3_384m_ok"], passes, (slot, mib, strict))
+            self.assertEqual(strict["ok"], passes, (slot, mib, strict))
+            # Default (flag off) keeps the legacy behaviour: no extra check, still PASS.
+            self.assertNotIn("maps_slot3_384m_ok", relaxed["checks"])
+            self.assertTrue(relaxed["ok"], (slot, mib, relaxed))
+            self.assertFalse(relaxed["require_maps_384"])
+            if not passes:
+                reason = next(r for r in strict["failure_reasons"] if r.startswith("maps_window_not_384m:"))
+                if slot is None:
+                    self.assertEqual(reason, "maps_window_not_384m:ABSENT")
+                else:
+                    self.assertEqual(reason, f"maps_window_not_384m:{status}@slot{slot}/{mib}MiB")
+            else:
+                self.assertEqual(strict["failure_reasons"], [])
+                self.assertEqual(strict["maps_slot"], 3)
+
+        # Doctor `gpu_window_slots` alone (heavy_client_windows empty) is also honoured.
+        kw = _verdict_kwargs(mod, _maps_klog(None, None))
+        gws = {"maps_status": "OK_384", "maps_window_mib": 384, "clients": {"Maps": {"max_window_mib": 384, "slot": 3}}}
+        self.assertTrue(mod.evaluate_tier2_verdict(**kw, require_maps_384=True, gpu_window_slots=gws)["ok"])
+        # Disagreeing sources: the worst one wins.
+        kw = _verdict_kwargs(mod, _maps_klog(3, 256))
+        self.assertFalse(mod.evaluate_tier2_verdict(**kw, require_maps_384=True, gpu_window_slots=gws)["ok"])
+
+    def test_session_exposes_telemetry_and_maps_gate(self) -> None:
+        mod = _load_mod()
+        guard = (
+            "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[SyncAgentClient fetchSyncState]\n"
+            "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[SyncAgentClient beginSync]\n"
+        )
+        # The guard line only exists in the early-boot klog (wrapped out of the final ring).
+        early = _healthy_tier2_klog() + guard + "PONG ADRENO: client Maps slot 3 window 384 MiB\n"
+        late = _healthy_tier2_klog() + _clean_zc_klog_lines() + "PONG ADRENO: client Maps slot 3 window 384 MiB\n"
+        rep = _run_session(mod, late, early_klog=early, require_maps_384=True)
+        self.assertTrue(rep["tier2_verdict"]["ok"], rep["tier2_verdict"])
+        self.assertTrue(rep["require_maps_384"])
+        self.assertEqual(rep["maps_window_status"], "OK_384")
+        self.assertEqual(rep["gpu_window_slots"]["maps_status"], "OK_384")
+        self.assertEqual(rep["gpu_window_slots"]["slots"]["Maps"]["slot"], 3)
+        self.assertFalse(rep["compositor_stall"]["detected"])
+        self.assertEqual(rep["safari_sync_guard"]["status"], "ARMED")
+        self.assertTrue(rep["safari_sync_guard"]["all_slots_installed"])
+        # Everything is JSON-serialisable for summary.json.
+        json.dumps(rep)
+
+        rep_legacy = _run_session(mod, _maps_klog(3, 256), require_maps_384=True)
+        self.assertFalse(rep_legacy["tier2_verdict"]["ok"])
+        self.assertEqual(rep_legacy["maps_window_status"], "LEGACY_256")
+        self.assertEqual(rep_legacy["safari_sync_guard"]["status"], "ABSENT")
+        rep_obs = _run_session(mod, _maps_klog(3, 256))
+        self.assertTrue(rep_obs["tier2_verdict"]["ok"], rep_obs["tier2_verdict"])
+        self.assertEqual(rep_obs["maps_window_status"], "LEGACY_256")
+
+    def test_telemetry_failure_never_aborts_wave(self) -> None:
+        mod = _load_mod()
+
+        def _boom(_name: str):
+            raise RuntimeError("telemetry-snap unavailable")
+
+        mod._load_sibling_module = _boom
+        tel = mod._derive_wave_telemetry(_healthy_tier2_klog())
+        for key in ("compositor_stall", "gpu_window_slots", "safari_sync_guard"):
+            self.assertEqual(tel[key]["status"], "ERROR")
+            self.assertIn("telemetry-snap unavailable", tel[key]["error"])
+
+    def test_daemon_split_telemetry_bg_non_blocking_but_ui_core_blocks(self) -> None:
+        mod = _load_mod()
+        klog = _healthy_tier2_klog()
+
+        def _v(health_text: str, health_rc: int = 0):
+            kw = _verdict_kwargs(mod, klog, health_text=health_text)
+            kw["health_rc"] = health_rc
+            return mod.evaluate_tier2_verdict(**kw)
+
+        ok = _v(_SPLIT_TELEMETRY_ONLY)
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["crashes"], 3)
+        self.assertEqual(ok["blocking_crashes"], 0)
+        self.assertEqual(ok["daemon_split"], {"ui_core": 0, "telemetry_bg": 3})
+        self.assertTrue(ok["checks"]["zero_redline_and_zero_crash_ok"])
+
+        # `zctl health` always prints `(non-blocking)`; the numbers decide.
+        ui = _v("Crashes:       4\nDaemon split:  ui_core=1 telemetry_bg=3 (non-blocking)\n")
+        self.assertFalse(ui["ok"])
+        self.assertFalse(ui["checks"]["zero_redline_and_zero_crash_ok"])
+        self.assertEqual(ui["blocking_crashes"], 1)
+        self.assertIn("ui_core_crash:1", ui["failure_reasons"])
+
+        # ui_core>0 blocks even when nothing is telemetry.
+        ui_only = _v("Crashes:       1\nDaemon split:  ui_core=1 telemetry_bg=0 (non-blocking)\n")
+        self.assertFalse(ui_only["ok"])
+
+        # Phase 80 shape: app crashes (Maps SIGABRT, WidgetRenderer) land outside both buckets and still block.
+        app = _v("Crashes:       5\nDaemon split:  ui_core=0 telemetry_bg=3 (non-blocking)\n")
+        self.assertFalse(app["ok"])
+        self.assertIn("non_telemetry_crash:2", app["failure_reasons"])
+
+        # Without a Daemon split line any crash blocks (legacy behaviour); zero crashes still pass.
+        legacy_bad = _v("Crashes: 1\n")
+        self.assertFalse(legacy_bad["ok"])
+        self.assertIn("crashes_without_daemon_split:1", legacy_bad["failure_reasons"])
+        self.assertTrue(_v("Crashes: 0\n")["ok"])
+        # A failing `zctl health` rc always blocks regardless of the split.
+        self.assertFalse(_v(_SPLIT_TELEMETRY_ONLY, health_rc=1)["ok"])
+
+        # End-to-end: the real Phase 100A / Gate #6 health text shape passes through a full session.
+        rep = _run_session(mod, klog, health_text=_SPLIT_TELEMETRY_ONLY)
+        self.assertTrue(rep["tier2_verdict"]["ok"], rep["tier2_verdict"])
+
+    def test_cli_flags(self) -> None:
+        mod = _load_mod()
+        parser = mod.build_parser(Path("/nonexistent-src"))
+        args = parser.parse_args([])
+        self.assertFalse(args.require_maps_384)
+        self.assertTrue(args.strict_compositor_stall)
+        args = parser.parse_args(["--require-maps-384", "--no-strict-compositor-stall"])
+        self.assertTrue(args.require_maps_384)
+        self.assertFalse(args.strict_compositor_stall)
+        args = parser.parse_args(["--strict-compositor-stall"])
+        self.assertTrue(args.strict_compositor_stall)
+        src = MOD_PATH.read_text(encoding="utf-8")
+        self.assertIn("--require-maps-384", src)
+        self.assertIn("require_maps_384=args.require_maps_384", src)
+
+
 if __name__ == "__main__":
     unittest.main()

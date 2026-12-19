@@ -433,5 +433,28 @@ class AudioTimelineTest(unittest.TestCase):
         self.assertEqual(av2_only["timeline"][0]["mode"], 2)
 
 
+    def test_cfsz_query_parse_and_legacy_compat(self) -> None:
+        # Phase 98D 'cfsz' frame-size negotiation: observation only, never changes the verdict.
+        base = self.mod.analyze_klog_lines(HAL_MOUNT_OK_LINES, input_name="legacy-no-cfsz")
+        self.assertEqual(base["cfsz_queries"], [])
+        self.assertEqual(base["cfsz_query_count"], 0)
+        self.assertEqual(base["cfsz_distinct_replies"], [])
+        self.assertNotIn("CfszQueries", self.mod.format_report_text(base))
+
+        lines = HAL_MOUNT_OK_LINES + [
+            "Dec 18 03:48:21  audiomxd[88] <Notice>: ZizhanAudio HAL: cfsz query req=4096 reply=1024 pid=88",
+            "Dec 18 03:48:22  mediaplaybackd[91] <Notice>: ZizhanAudio HAL: cfsz query req=512 reply=512 pid=91",
+            "Dec 18 03:48:23  mediaplaybackd[92] <Notice>: ZizhanAudio HAL: cfsz query req=4096 reply=1024 pid=92",
+        ]
+        rep = self.mod.analyze_klog_lines(lines, input_name="synth-cfsz")
+        self.assertEqual(rep["cfsz_query_count"], 3)
+        self.assertEqual(rep["cfsz_distinct_replies"], [512, 1024])
+        first = rep["cfsz_queries"][0]
+        self.assertEqual((first["req"], first["reply"], first["pid"]), (4096, 1024, 88))
+        self.assertEqual(first["line"], len(HAL_MOUNT_OK_LINES) + 1)
+        self.assertEqual(rep["diagnosis"]["verdict"], base["diagnosis"]["verdict"])
+        self.assertIn("CfszQueries  : count=3", self.mod.format_report_text(rep))
+
+
 if __name__ == "__main__":
     unittest.main()

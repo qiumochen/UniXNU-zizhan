@@ -75,6 +75,11 @@ RE_HAL_PROP_ERR = re.compile(
     r"ZizhanAudio HAL:\s+property\s+object=(\d+)\s+selector=([A-Za-z0-9_ ]{4})\s+"
     r"scope=([0-9a-fA-F]+)\s+error=(-?\d+)"
 )
+# Phase 98D: HAL `kZizhanAudioPropCalculateBufferFrameSize` ('cfsz') negotiation, emitted once per distinct
+# (req, reply) pair per process (syslog "ZizhanAudio HAL: cfsz query req=%u reply=%u pid=%d").
+RE_HAL_CFSZ = re.compile(
+    r"ZizhanAudio HAL:\s+cfsz query\s+req=(\d+)\s+reply=(\d+)\s+pid=(-?\d+)"
+)
 RE_AUDIOMXD = re.compile(r"\baudiomxd\[|com\.apple\.audiomxd\b")
 
 RE_DAEMON_START = re.compile(
@@ -312,6 +317,7 @@ def analyze_klog_lines(
     audio_routes: list[dict[str, Any]] = []
     unimpl_props: Counter[tuple[str, int, str]] = Counter()
     audiomxd_observed = False
+    cfsz_queries: list[dict[str, int]] = []
 
     # --- 2. HAL StartIO/StopIO + Daemon sessions ---
     hal_startio_events: list[dict[str, Any]] = []
@@ -425,6 +431,17 @@ def analyze_klog_lines(
                     "line": idx,
                     "scalar": float(m.group(1)),
                     "db": float(m.group(2)),
+                }
+            )
+
+        m = RE_HAL_CFSZ.search(line)
+        if m:
+            cfsz_queries.append(
+                {
+                    "line": idx,
+                    "req": int(m.group(1)),
+                    "reply": int(m.group(2)),
+                    "pid": int(m.group(3)),
                 }
             )
 
@@ -1110,6 +1127,10 @@ def analyze_klog_lines(
         "start_probes": start_probes,
         "play_problems": play_problems,
         "diagnosis": diagnosis,
+        # Pure observation (Host Task #37): never influences `verdict`.
+        "cfsz_queries": cfsz_queries,
+        "cfsz_query_count": len(cfsz_queries),
+        "cfsz_distinct_replies": sorted({q["reply"] for q in cfsz_queries}),
     }
 
 
@@ -1318,6 +1339,12 @@ def format_report_text(rep: dict[str, Any]) -> str:
         f"stall_pairs={pp['decode_clock_stall_pairs']} stalled={pp['decode_clock_stalled']} | "
         f"SystemSounds={pp['system_sounds_count']} (sessions={pp['system_sounds_session_count']}, lock_clicks={pp['system_sounds_lock_click_count']})"
     )
+    if rep.get("cfsz_query_count", 0) > 0:
+        reqs = sorted({q["req"] for q in rep["cfsz_queries"]})
+        lines.append(
+            f"CfszQueries  : count={rep['cfsz_query_count']} req={reqs} "
+            f"distinct_replies={rep['cfsz_distinct_replies']}"
+        )
     return "\n".join(lines)
 
 

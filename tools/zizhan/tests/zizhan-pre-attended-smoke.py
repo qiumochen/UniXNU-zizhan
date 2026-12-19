@@ -1079,5 +1079,205 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
         self.assertTrue(any("0xe00002d5" in w for w in nospace["warnings"]))
 
 
+    # ---- Host Task #23: compositor_stall strict gate + DU-176 gpu_window_slots + Phase 99A safari_sync_guard ----
+    @staticmethod
+    def _load_smoke_mod(name: str = "zizhan_smoke_task23") -> object:
+        spec = importlib.util.spec_from_file_location(name, SMOKE)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _zc_mode2(frames: int, saved: int, tag: str = "64") -> str:
+        return (
+            f"PONG ZC {tag}: frames {frames} in-place 85, fence wait avg 600 max 9000 us "
+            f"(timeouts 0, mode 2 saved {saved}), latch wait avg 1000 max 8000 us (timeouts 0)"
+        )
+
+    _STALL_SEQ = [
+        (5696, 971), (6272, 1217), (6848, 1432),
+        (7424, 1633), (7616, 1825), (7744, 1953), (8064, 2273), (14272, 8481),
+    ]
+    _HEALTHY_SEQ = [(64, 33), (128, 69), (192, 115), (512, 263), (1152, 354), (4032, 633), (9024, 988)]
+    _SAFARI_INST_TAB = (
+        "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[WBTabGroupSyncAgentProxy _remoteObjectProxy] "
+        "(lock=+8 conn=+16 proto=none)"
+    )
+    _SAFARI_INST_WBS = (
+        "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[WBSSafariBookmarksSyncAgentConnection remoteObjectProxy] "
+        "(lock=+16 conn=+8 proto=WBSSafariBookmarksSyncAgentProtocol)"
+    )
+    _SAFARI_ERR3 = (
+        "com.apple.xpc.launchd|2026-12-19 03:57:0{n}.612293 (user/501) <Warning>: failed lookup: "
+        "name = com.apple.SafariBookmarksSyncAgent, requestor = MobileSafari[334], error = 3: No such process"
+    )
+
+    def test_task23_compositor_stall_strict_gate_go_vs_block(self) -> None:
+        mod = self._load_smoke_mod()
+        stall_lines = [self._zc_mode2(f, sv) for f, sv in self._STALL_SEQ]
+        stall_klog = BUILD_KLOG(extra_lines=stall_lines)
+
+        # Default (non-strict): stays GO, warning + full telemetry passthrough, backward compatible.
+        loose = mod.evaluate_klog_gate(stall_klog, label="stall")
+        self.assertEqual(loose["gate_verdict"], "GO", loose["blockers"])
+        self.assertEqual(loose["blockers"], [])
+        self.assertFalse(loose["strict_compositor_stall"])
+        cs = loose["compositor_stall"]
+        self.assertTrue(cs["detected"])
+        self.assertEqual(cs["max_streak_frames"], 6848)
+        self.assertEqual((cs["start_frame"], cs["end_frame"]), (7424, 14272))
+        self.assertTrue(any("compositor_stall" in w for w in loose["warnings"]), loose["warnings"])
+
+        # Strict: BLOCK with a precise Chinese blocker (streak frames + start..end), no misleading generic FAIL line.
+        strict = mod.evaluate_klog_gate(stall_klog, label="stall", strict_compositor_stall=True)
+        self.assertEqual(strict["gate_verdict"], "BLOCK")
+        self.assertTrue(strict["strict_compositor_stall"])
+        self.assertEqual(len(strict["blockers"]), 1, strict["blockers"])
+        self.assertIn("合成器停摆", strict["blockers"][0])
+        self.assertIn("6848", strict["blockers"][0])
+        self.assertIn("7424..14272", strict["blockers"][0])
+        self.assertTrue(strict["compositor_stall"]["detected"])
+        self.assertTrue(strict["doctor"]["compositor_stall"]["gate_failed"])
+
+        # Clean klog stays GO even in strict mode.
+        healthy_klog = BUILD_KLOG(extra_lines=[self._zc_mode2(f, sv) for f, sv in self._HEALTHY_SEQ])
+        clean = mod.evaluate_klog_gate(healthy_klog, label="clean", strict_compositor_stall=True)
+        self.assertEqual(clean["gate_verdict"], "GO", clean["blockers"])
+        self.assertFalse(clean["compositor_stall"]["detected"])
+        self.assertEqual(clean["compositor_stall"]["max_streak_frames"], 0)
+
+        # Report + Markdown passthrough (non-strict GO keeps stall details; strict BLOCK shows blocker).
+        rep_loose = mod._assemble_report("stall", "klog-only", [], list(loose["blockers"]), loose, None)
+        self.assertEqual(rep_loose["verdict"], "GO")
+        self.assertTrue(rep_loose["compositor_stall"]["detected"])
+        md_loose = mod.render_gate_markdown(rep_loose)
+        self.assertIn("合成器停摆", md_loose)
+        self.assertIn("DETECTED", md_loose)
+        self.assertIn("7424..14272", md_loose)
+        self.assertIn("默认仅告警", md_loose)
+        rep_strict = mod._assemble_report("stall", "klog-only", [], list(strict["blockers"]), strict, None)
+        self.assertEqual(rep_strict["verdict"], "BLOCK")
+        md_strict = mod.render_gate_markdown(rep_strict)
+        self.assertIn("严格门禁", md_strict)
+        self.assertIn("BLOCK ATTENDED", md_strict)
+        self.assertIn("合成器停摆严格门禁拦截", md_strict)
+        md_clean = mod.render_gate_markdown(mod._assemble_report("clean", "klog-only", [], [], clean, None))
+        self.assertIn("`CLEAN`", md_clean)
+
+    def test_task23_gpu_window_slots_du176_maps_states(self) -> None:
+        mod = self._load_smoke_mod()
+        cases = [
+            ("OK_384", ["PONG ADRENO: client Maps slot 3 window 384 MiB", "PONG ADRENO: client backboardd slot 0 window 640 MiB"], 384),
+            ("LEGACY_256", ["PONG ADRENO: client Maps slot 4 window 256 MiB"], 256),
+            ("ABSENT", ["PONG ADRENO: client backboardd slot 0 window 640 MiB"], None),
+        ]
+        for status, lines, mib in cases:
+            with self.subTest(status=status):
+                gate = mod.evaluate_klog_gate(BUILD_KLOG(extra_lines=lines), label=status)
+                self.assertEqual(gate["gate_verdict"], "GO", gate["blockers"])
+                gws = gate["gpu_window_slots"]
+                self.assertEqual(gws["maps_status"], status)
+                self.assertEqual(gws["maps_window_mib"], mib)
+                self.assertIn("clients", gws)
+                # Backward-compatible v63 summary keeps every pre-existing key and adds the DU-176 observation fields.
+                v63 = gate["v63_window_obs"]
+                for key in ("target_slot_count", "layout_profile", "slot_events", "max_slot_seen", "gpu_nospace_hits", "obs_annotations", "warnings"):
+                    self.assertIn(key, v63)
+                self.assertEqual(v63["maps_status"], status)
+                self.assertEqual(v63["maps_window_mib"], mib)
+                md = mod.render_gate_markdown(mod._assemble_report(status, "klog-only", [], [], gate, None))
+                self.assertIn("DU-176 gpu_window_slots", md)
+                self.assertIn(f"`{status}`", md)
+                if mib is not None:
+                    self.assertIn(f"Maps={mib}MiB", md)
+        ok = mod.evaluate_klog_gate(BUILD_KLOG(extra_lines=cases[0][1]), label="ok")
+        self.assertEqual(ok["gpu_window_slots"]["clients"]["Maps"]["slot"], 3)
+        self.assertEqual(ok["gpu_window_slots"]["clients"]["backboardd"]["max_window_mib"], 640)
+        legacy = mod.evaluate_klog_gate(BUILD_KLOG(extra_lines=cases[1][1]), label="legacy")
+        self.assertTrue(any("DU-176" in w for w in legacy["warnings"]), legacy["warnings"])
+
+    def test_task23_safari_sync_guard_armed_disabled_absent(self) -> None:
+        mod = self._load_smoke_mod()
+        armed_lines = [self._SAFARI_INST_TAB, self._SAFARI_INST_WBS] + [self._SAFARI_ERR3.format(n=n) for n in range(1, 4)]
+        armed = mod.evaluate_klog_gate(BUILD_KLOG(extra_lines=armed_lines), label="armed")
+        self.assertEqual(armed["gate_verdict"], "GO", armed["blockers"])
+        ssg = armed["safari_sync_guard"]
+        self.assertEqual(ssg["status"], "ARMED")
+        self.assertEqual(ssg["error3_count"], 3)
+        self.assertTrue(ssg["all_slots_installed"])
+        self.assertEqual(ssg["error3_pids"], [334])
+        md = mod.render_gate_markdown(mod._assemble_report("armed", "klog-only", [], [], armed, None))
+        self.assertIn("Phase 99A", md)
+        self.assertIn("`ARMED`", md)
+        self.assertIn("`error=3` 存活=`3` 次", md)
+
+        disabled = mod.evaluate_klog_gate(
+            BUILD_KLOG(extra_lines=[self._SAFARI_INST_WBS, "Pong UI18: MobileSafari SyncAgent UAF guard disabled (zizhan_safari_sync_lock=0)", self._SAFARI_ERR3.format(n=1)]),
+            label="disabled",
+        )
+        self.assertEqual(disabled["gate_verdict"], "GO", disabled["blockers"])
+        self.assertEqual(disabled["safari_sync_guard"]["status"], "DISABLED")
+        self.assertEqual(disabled["safari_sync_guard"]["error3_count"], 1)
+        md_dis = mod.render_gate_markdown(mod._assemble_report("disabled", "klog-only", [], [], disabled, None))
+        self.assertIn("`DISABLED`", md_dis)
+
+        absent = mod.evaluate_klog_gate(BUILD_KLOG(), label="absent")
+        self.assertEqual(absent["gate_verdict"], "GO", absent["blockers"])
+        self.assertEqual(absent["safari_sync_guard"]["status"], "ABSENT")
+        self.assertEqual(absent["safari_sync_guard"]["error3_count"], 0)
+        md_abs = mod.render_gate_markdown(mod._assemble_report("absent", "klog-only", [], [], absent, None))
+        self.assertIn("`ABSENT`", md_abs)
+        self.assertIn("`error=3` 存活=`0` 次", md_abs)
+
+        # Single source of truth: the very same extractor as telemetry-snap (Task #22).
+        snap_spec = importlib.util.spec_from_file_location("zizhan_snap_t23", REPO / "tools/zizhan/mac/zizhan-telemetry-snap.py")
+        assert snap_spec is not None and snap_spec.loader is not None
+        snap = importlib.util.module_from_spec(snap_spec)
+        snap_spec.loader.exec_module(snap)
+        text = "\n".join(armed_lines) + "\n"
+        self.assertEqual(snap._derive_safari_sync_guard_summary(text), mod.TELEMETRY_SNAP._derive_safari_sync_guard_summary(text))
+
+    def test_task23_cli_strict_compositor_stall_flag_and_klog_only_e2e(self) -> None:
+        mod = self._load_smoke_mod()
+        parser = mod.build_parser()
+        self.assertFalse(parser.parse_args([]).strict_compositor_stall)
+        self.assertTrue(parser.parse_args(["--strict-compositor-stall"]).strict_compositor_stall)
+        self.assertFalse(parser.parse_args(["--klog-only", "x.txt"]).strict_compositor_stall)
+
+        stall_lines = [self._zc_mode2(f, sv) for f, sv in self._STALL_SEQ]
+        with tempfile.TemporaryDirectory(prefix="zizhan-smoke-t23-") as td:
+            tdp = Path(td)
+            kp = tdp / "stall.klog"
+            kp.write_bytes(BUILD_KLOG(extra_lines=stall_lines + [self._SAFARI_INST_TAB, self._SAFARI_INST_WBS, self._SAFARI_ERR3.format(n=1)]))
+            j1 = tdp / "loose.json"
+            r1 = self._run_smoke(["--klog-only", str(kp), "--json", str(j1), "--quiet"])
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            d1 = json.loads(j1.read_text(encoding="utf-8"))
+            self.assertEqual(d1["verdict"], "GO")
+            self.assertFalse(d1["strict_compositor_stall"])
+            self.assertTrue(d1["compositor_stall"]["detected"])
+            self.assertEqual(d1["safari_sync_guard"]["status"], "ARMED")
+            self.assertIn("maps_status", d1["gpu_window_slots"])
+
+            j2 = tdp / "strict.json"
+            m2 = tdp / "strict.md"
+            r2 = self._run_smoke(["--klog-only", str(kp), "--strict-compositor-stall", "--json", str(j2), "--md", str(m2), "--quiet"])
+            self.assertEqual(r2.returncode, 1, r2.stderr)
+            d2 = json.loads(j2.read_text(encoding="utf-8"))
+            self.assertEqual(d2["verdict"], "BLOCK")
+            self.assertFalse(d2["attended_ready"])
+            self.assertTrue(d2["strict_compositor_stall"])
+            self.assertTrue(any("7424..14272" in b for b in d2["blockers"]), d2["blockers"])
+            md2 = m2.read_text(encoding="utf-8")
+            self.assertIn("BLOCK ATTENDED", md2)
+            self.assertIn("合成器停摆", md2)
+
+            kc = tdp / "clean.klog"
+            kc.write_bytes(BUILD_KLOG(extra_lines=[self._zc_mode2(f, sv) for f, sv in self._HEALTHY_SEQ]))
+            r3 = self._run_smoke(["--klog-only", str(kc), "--strict-compositor-stall", "--quiet"])
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

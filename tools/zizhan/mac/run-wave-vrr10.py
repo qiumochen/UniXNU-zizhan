@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -190,6 +191,54 @@ def ensure_unlocked(cli: VrrClient, settle_s: float = 1.5) -> dict:
     return cli.get_status()
 
 
+def call_verify_wave_dir(zctl, out_dir: Path, *, strict_compositor_stall: bool = True) -> dict:
+    """Call `zctl.verify_wave_dir`, always forwarding `strict_compositor_stall` when it is supported.
+
+    The real `zctl.verify_wave_dir` accepts the keyword; a legacy test stub whose signature lacks it
+    (and has no `**kwargs`) is still called without it so old stubs keep working.
+    """
+    fn = zctl.verify_wave_dir
+    kwargs: dict = {"allow_boot_dhcp_warn": True}
+    try:
+        params = inspect.signature(fn).parameters
+        accepts = "strict_compositor_stall" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts = True
+    if accepts:
+        kwargs["strict_compositor_stall"] = bool(strict_compositor_stall)
+    return fn(out_dir, **kwargs)
+
+
+def compositor_stall_gate(verify: dict | None, strict_compositor_stall: bool) -> tuple[bool, str, dict]:
+    """(failed, reason, telemetry) for the Phase 98G compositor-stall hard gate.
+
+    `telemetry` passes `compositor_stall` / `gpu_window_slots` / `safari_sync_guard` through verbatim from
+    `verify` (all `None` when `verify` is `None` or a legacy report lacks the keys). Only a strict run with a
+    detected / gate-failed stall fails; legacy reports without `compositor_stall` are never penalised.
+    """
+    src = verify if isinstance(verify, dict) else {}
+    telemetry = {
+        "compositor_stall": src.get("compositor_stall"),
+        "gpu_window_slots": src.get("gpu_window_slots"),
+        "safari_sync_guard": src.get("safari_sync_guard"),
+    }
+    stall = telemetry["compositor_stall"]
+    if strict_compositor_stall and isinstance(stall, dict) and (stall.get("detected") or stall.get("gate_failed")):
+        return True, f"compositor_stall_detected:{stall.get('max_streak_frames')}", telemetry
+    return False, "", telemetry
+
+
+def add_strict_stall_arg(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument(
+        "--strict-compositor-stall",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="a Phase 98G backboardd compositor stall fails the wave (default: on; --no-strict-compositor-stall observes only)",
+    )
+
+
 def run_wave_vrr10(
     cli: VrrClient,
     out_dir: Path,
@@ -200,6 +249,7 @@ def run_wave_vrr10(
     sleep_every: int = 5,
     sleep_s: float = 10.0,
     reboot_android: bool = False,
+    strict_compositor_stall: bool = True,
 ) -> dict:
     shots_dir = out_dir / "shots"
     shots_dir.mkdir(parents=True, exist_ok=True)
@@ -264,7 +314,10 @@ def run_wave_vrr10(
             cli.req("POST", "/api/reboot?target=android", check_breaker=False)
 
     zctl = load_zctl()
-    verify = zctl.verify_wave_dir(out_dir, allow_boot_dhcp_warn=True) if klog_bytes > 0 else None
+    verify = (
+        call_verify_wave_dir(zctl, out_dir, strict_compositor_stall=strict_compositor_stall) if klog_bytes > 0 else None
+    )
+    stall_failed, stall_reason, guard_telemetry = compositor_stall_gate(verify, strict_compositor_stall)
     vrr_h = (verify or {}).get("vrr_health") if isinstance(verify, dict) else None
     rep = {
         "schema": "zizhan-wave-vrr10-v1",
@@ -273,6 +326,9 @@ def run_wave_vrr10(
         "rounds_target": rounds,
         "klog_bytes": klog_bytes,
         "vrr_health": vrr_h,
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        **guard_telemetry,
+        "failure_reasons": [stall_reason] if stall_failed else [],
         "abort_reason": abort_reason,
         "elapsed_s": round(time.monotonic() - t0, 2),
         "series": series,
@@ -286,6 +342,7 @@ def run_wave_vrr10(
             and int(vrr_h.get("to120_max") or 0) > 0
             and int(vrr_h.get("skips_max") or 0) == 0
             and int(vrr_h.get("errors") or 0) == 0
+            and not stall_failed
         ),
     }
     (out_dir / "summary.json").write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -306,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--initial-wait-s", type=float, default=30.0)
     ap.add_argument("--reboot-android", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    add_strict_stall_arg(ap)
     args = ap.parse_args(argv)
 
     src = default_src_root()
@@ -316,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
             "schema": "zizhan-wave-vrr10-v1",
             "dry_run": True,
             "rounds": args.rounds,
+            "strict_compositor_stall": args.strict_compositor_stall,
             "out_dir": str(out_dir),
         }))
         return 0
@@ -338,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         sleep_every=args.sleep_every,
         sleep_s=args.sleep_s,
         reboot_android=bool(args.reboot_android),
+        strict_compositor_stall=args.strict_compositor_stall,
     )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0 if rep.get("ok") else 1

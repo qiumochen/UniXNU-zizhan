@@ -99,6 +99,137 @@ class TestRunWaveVrr10(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_cli_strict_compositor_stall_default_and_toggle(self) -> None:
+        mod = _load_mod()
+        seen: list[bool] = []
+        orig = mod.run_wave_vrr10
+        mod.run_wave_vrr10 = lambda cli, out_dir, **kw: (seen.append(kw["strict_compositor_stall"]) or {"ok": True})
+        mod.wait_debugd_ready = lambda *a, **k: {}
+        try:
+            import contextlib
+            import io
+
+            with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+                base = ["--host", "127.0.0.1", "--out-dir", td, "--initial-wait-s", "0"]
+                self.assertEqual(mod.main(base), 0)
+                self.assertEqual(mod.main(base + ["--no-strict-compositor-stall"]), 0)
+                self.assertEqual(mod.main(base + ["--strict-compositor-stall"]), 0)
+        finally:
+            mod.run_wave_vrr10 = orig
+        self.assertEqual(seen, [True, False, True])
+
+    def test_dry_run_reports_strict_flag(self) -> None:
+        mod = _load_mod()
+        import contextlib
+        import io
+
+        for argv, want in ((["--dry-run"], True), (["--dry-run", "--no-strict-compositor-stall"], False)):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(mod.main(argv), 0)
+            self.assertIs(json.loads(buf.getvalue())["strict_compositor_stall"], want)
+
+    def _run_with_stub_verify(self, verify_fn, *, klog_bytes: int = 4, **kw):
+        mod = _load_mod()
+        mod.time.sleep = lambda _s: None
+
+        class _Cli:
+            consec_fail = 0
+
+            def req(self, *a, **k):
+                return 200, b"{}"
+
+            def get_status(self, *a, **k):
+                return {"uptime_ms": 1, "display_power": 1}
+
+            def open_target(self, *a, **k):
+                return 200
+
+            def swipe(self, *a, **k):
+                return 200
+
+            def shot(self, *a, **k):
+                return 200
+
+            def pull_klog(self, dest, *a, **k):
+                Path(dest).write_bytes(b"k" * klog_bytes)
+                return klog_bytes
+
+        class _Z:
+            pass
+
+        z = _Z()
+        z.verify_wave_dir = verify_fn
+        mod.load_zctl = lambda: z
+        mod.ensure_unlocked = lambda *a, **k: {}
+        with tempfile.TemporaryDirectory() as td:
+            return mod.run_wave_vrr10(
+                _Cli(), Path(td) / "w", rounds=1, idle_dwell_s=0.0, active_swipes=1, sleep_every=0, sleep_s=0.0, **kw
+            )
+
+    def test_compositor_stall_fails_wave_and_passes_telemetry(self) -> None:
+        calls: list[dict] = []
+        vrr = {"enabled": True, "to60_max": 5, "to120_max": 4, "skips_max": 0, "errors": 0}
+        stall = {"status": "OK", "detected": True, "gate_failed": True, "max_streak_frames": 31}
+        slots = {"status": "OK", "maps_status": "PASS"}
+        guard = {"status": "OK", "sync_ok": True}
+
+        def _verify(out_dir, *, allow_boot_dhcp_warn=False, strict_compositor_stall=False):
+            calls.append({"strict": strict_compositor_stall})
+            return {
+                "verdict": "FAIL", "vrr_health": vrr,
+                "compositor_stall": stall, "gpu_window_slots": slots, "safari_sync_guard": guard,
+            }
+
+        rep = self._run_with_stub_verify(_verify)
+        self.assertEqual(calls, [{"strict": True}])
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["failure_reasons"], ["compositor_stall_detected:31"])
+        self.assertEqual(rep["compositor_stall"], stall)
+        self.assertEqual(rep["gpu_window_slots"], slots)
+        self.assertEqual(rep["safari_sync_guard"], guard)
+        self.assertTrue(rep["strict_compositor_stall"])
+
+        # Same stall but observe-only: forwarded as False and does not fail the wave.
+        calls.clear()
+        rep2 = self._run_with_stub_verify(_verify, strict_compositor_stall=False)
+        self.assertEqual(calls, [{"strict": False}])
+        self.assertTrue(rep2["ok"])
+        self.assertEqual(rep2["failure_reasons"], [])
+        self.assertEqual(rep2["compositor_stall"], stall)
+
+    def test_clean_and_legacy_verify_stay_pass(self) -> None:
+        vrr = {"enabled": True, "to60_max": 5, "to120_max": 4, "skips_max": 0, "errors": 0}
+        clean = {"detected": False, "gate_failed": False, "status": "OK"}
+
+        def _clean(out_dir, *, allow_boot_dhcp_warn=False, strict_compositor_stall=False):
+            return {"verdict": "PASS", "vrr_health": vrr, "compositor_stall": clean}
+
+        rep = self._run_with_stub_verify(_clean)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["compositor_stall"], clean)
+        self.assertIsNone(rep["gpu_window_slots"])
+        self.assertIsNone(rep["safari_sync_guard"])
+
+        # Legacy stub: no strict kwarg, no guard keys -> still called and still PASS.
+        def _legacy(out_dir, allow_boot_dhcp_warn=False):
+            return {"verdict": "PASS", "vrr_health": vrr}
+
+        rep2 = self._run_with_stub_verify(_legacy)
+        self.assertTrue(rep2["ok"])
+        self.assertIsNone(rep2["compositor_stall"])
+
+    def test_no_klog_leaves_telemetry_none(self) -> None:
+        def _verify(*a, **k):
+            raise AssertionError("verify must not run without klog")
+
+        rep = self._run_with_stub_verify(_verify, klog_bytes=0)
+        self.assertFalse(rep["ok"])
+        self.assertIsNone(rep["compositor_stall"])
+        self.assertIsNone(rep["gpu_window_slots"])
+        self.assertIsNone(rep["safari_sync_guard"])
+        self.assertEqual(rep["failure_reasons"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

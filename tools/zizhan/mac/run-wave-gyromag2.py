@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -197,6 +198,54 @@ def ensure_unlocked(client: GyroMagClient) -> None:
     time.sleep(1.0)
 
 
+def call_verify_wave_dir(zctl, out_dir: Path, *, strict_compositor_stall: bool = True) -> dict:
+    """Call `zctl.verify_wave_dir`, always forwarding `strict_compositor_stall` when it is supported.
+
+    The real `zctl.verify_wave_dir` accepts the keyword; a legacy test stub whose signature lacks it
+    (and has no `**kwargs`) is still called without it so old stubs keep working.
+    """
+    fn = zctl.verify_wave_dir
+    kwargs: dict = {"allow_boot_dhcp_warn": True}
+    try:
+        params = inspect.signature(fn).parameters
+        accepts = "strict_compositor_stall" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts = True
+    if accepts:
+        kwargs["strict_compositor_stall"] = bool(strict_compositor_stall)
+    return fn(out_dir, **kwargs)
+
+
+def compositor_stall_gate(verify: dict | None, strict_compositor_stall: bool) -> tuple[bool, str, dict]:
+    """(failed, reason, telemetry) for the Phase 98G compositor-stall hard gate.
+
+    `telemetry` passes `compositor_stall` / `gpu_window_slots` / `safari_sync_guard` through verbatim from
+    `verify` (all `None` when `verify` is `None` or a legacy report lacks the keys). Only a strict run with a
+    detected / gate-failed stall fails; legacy reports without `compositor_stall` are never penalised.
+    """
+    src = verify if isinstance(verify, dict) else {}
+    telemetry = {
+        "compositor_stall": src.get("compositor_stall"),
+        "gpu_window_slots": src.get("gpu_window_slots"),
+        "safari_sync_guard": src.get("safari_sync_guard"),
+    }
+    stall = telemetry["compositor_stall"]
+    if strict_compositor_stall and isinstance(stall, dict) and (stall.get("detected") or stall.get("gate_failed")):
+        return True, f"compositor_stall_detected:{stall.get('max_streak_frames')}", telemetry
+    return False, "", telemetry
+
+
+def add_strict_stall_arg(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument(
+        "--strict-compositor-stall",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="a Phase 98G backboardd compositor stall fails the wave (default: on; --no-strict-compositor-stall observes only)",
+    )
+
+
 def run_wave_gyromag2(
     client: GyroMagClient,
     out_dir: Path,
@@ -206,6 +255,7 @@ def run_wave_gyromag2(
     initial_wait_s: float = 30.0,
     reboot_android: bool = False,
     rediscover=None,
+    strict_compositor_stall: bool = True,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     shots = out_dir / "shots"
@@ -243,7 +293,12 @@ def run_wave_gyromag2(
 
     klog_bytes = client.pull_klog(out_dir / "klog.txt")
     zctl = load_zctl()
-    verify = zctl.verify_wave_dir(out_dir, allow_boot_dhcp_warn=True)
+    verify = call_verify_wave_dir(zctl, out_dir, strict_compositor_stall=strict_compositor_stall)
+    stall_failed, stall_reason, guard_telemetry = compositor_stall_gate(verify, strict_compositor_stall)
+    verify_verdict = str((verify or {}).get("verdict") or "UNKNOWN")
+    failure_reasons = [stall_reason] if stall_failed else []
+    if verify_verdict not in ("PASS", "PASS_WITH_WARNINGS"):
+        failure_reasons.insert(0, f"verify_verdict:{verify_verdict}")
 
     summary = {
         "schema": "zizhan-wave-gyromag2-v1",
@@ -253,6 +308,10 @@ def run_wave_gyromag2(
         "sleep_reconnected": sleep_ok,
         "klog_bytes": klog_bytes,
         "verify": verify,
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        **guard_telemetry,
+        "verdict": "FAIL" if stall_failed else verify_verdict,
+        "failure_reasons": failure_reasons,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     if reboot_android:
@@ -271,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--initial-wait-s", type=float, default=30.0)
     p.add_argument("--reboot-android", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    add_strict_stall_arg(p)
     return p
 
 
@@ -285,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
             "dry_run": True,
             "sample_sec": args.sample_sec,
             "sleep_s": args.sleep_s,
+            "strict_compositor_stall": args.strict_compositor_stall,
             "out_dir": str(out_dir),
         }, ensure_ascii=False))
         return 0
@@ -304,8 +365,9 @@ def main(argv: list[str] | None = None) -> int:
         initial_wait_s=args.initial_wait_s,
         reboot_android=args.reboot_android,
         rediscover=rediscover,
+        strict_compositor_stall=args.strict_compositor_stall,
     )
-    verdict = str((summary.get("verify") or {}).get("verdict") or "UNKNOWN")
+    verdict = str(summary.get("verdict") or "UNKNOWN")
     s40 = (summary.get("verify") or {}).get("sensors40_health") or {}
     print(f"wave-gyromag2 DONE: verdict={verdict} klog={summary['klog_bytes']}B sensors40={s40}")
     return 0 if verdict in ("PASS", "PASS_WITH_WARNINGS") else 1

@@ -3,8 +3,10 @@
 """Host unit tests for tools/zizhan/mac/run-wave-gyromag2.py (DU-543/DU-599/DU-734)."""
 from __future__ import annotations
 
+import contextlib
 import http.server
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -117,6 +119,124 @@ class RunWaveGyroMag2Tests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_cli_strict_compositor_stall_default_and_toggle(self) -> None:
+        mod = _load_runner()
+        args = mod.build_parser().parse_args([])
+        self.assertIs(args.strict_compositor_stall, True)
+        self.assertIs(mod.build_parser().parse_args(["--no-strict-compositor-stall"]).strict_compositor_stall, False)
+        self.assertIs(mod.build_parser().parse_args(["--strict-compositor-stall"]).strict_compositor_stall, True)
+        for extra, want in (([], True), (["--no-strict-compositor-stall"], False)):
+            cp = subprocess.run(
+                [sys.executable, str(RUNNER), "--dry-run", *extra], capture_output=True, text=True, check=True
+            )
+            self.assertIs(json.loads(cp.stdout)["strict_compositor_stall"], want)
+
+    def _run_with_stub_verify(self, verify_fn, **kw):
+        mod = _load_runner()
+        mod.time.sleep = lambda _s: None
+
+        class _Cli:
+            consec_fail = 0
+            host = "127.0.0.1"
+
+            def get_status(self, *a, **k):
+                return {"ok": True, "display_power": 1}
+
+            def open_target(self, *a, **k):
+                return 200
+
+            def swipe(self, *a, **k):
+                return 200
+
+            def shot(self, *a, **k):
+                return 200
+
+            def power_sleep_wake(self, *a, **k):
+                return 200
+
+            def pull_klog(self, dest, *a, **k):
+                Path(dest).write_bytes(b"klog")
+                return 4
+
+            def reboot_android(self):
+                return 200
+
+        class _Z:
+            pass
+
+        z = _Z()
+        z.verify_wave_dir = verify_fn
+        mod.load_zctl = lambda: z
+        with tempfile.TemporaryDirectory() as td:
+            return mod.run_wave_gyromag2(_Cli(), Path(td) / "w", sample_sec=3, sleep_s=0, initial_wait_s=0.0, **kw)
+
+    def test_compositor_stall_fails_wave_and_exposes_telemetry(self) -> None:
+        calls: list[bool] = []
+        stall = {"status": "OK", "detected": True, "gate_failed": True, "max_streak_frames": 17}
+        slots = {"status": "OK", "maps_status": "PASS"}
+        guard = {"status": "OK"}
+
+        def _verify(out_dir, *, allow_boot_dhcp_warn=False, strict_compositor_stall=False):
+            calls.append(strict_compositor_stall)
+            return {
+                "verdict": "PASS", "sensors40_health": {},
+                "compositor_stall": stall, "gpu_window_slots": slots, "safari_sync_guard": guard,
+            }
+
+        res = self._run_with_stub_verify(_verify)
+        self.assertEqual(calls, [True])
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertEqual(res["failure_reasons"], ["compositor_stall_detected:17"])
+        self.assertEqual((res["compositor_stall"], res["gpu_window_slots"], res["safari_sync_guard"]), (stall, slots, guard))
+        self.assertTrue(res["strict_compositor_stall"])
+
+        calls.clear()
+        res2 = self._run_with_stub_verify(_verify, strict_compositor_stall=False)
+        self.assertEqual(calls, [False])
+        self.assertEqual(res2["verdict"], "PASS")
+        self.assertEqual(res2["failure_reasons"], [])
+        self.assertEqual(res2["compositor_stall"], stall)
+
+    def test_clean_and_legacy_verify_stay_pass(self) -> None:
+        clean = {"detected": False, "gate_failed": False, "status": "OK"}
+
+        def _clean(out_dir, *, allow_boot_dhcp_warn=False, strict_compositor_stall=False):
+            return {"verdict": "PASS", "compositor_stall": clean}
+
+        res = self._run_with_stub_verify(_clean)
+        self.assertEqual(res["verdict"], "PASS")
+        self.assertEqual(res["compositor_stall"], clean)
+        self.assertIsNone(res["gpu_window_slots"])
+
+        def _legacy(out_dir, allow_boot_dhcp_warn=False):
+            return {"verdict": "PASS_WITH_WARNINGS"}
+
+        res2 = self._run_with_stub_verify(_legacy)
+        self.assertEqual(res2["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(res2["failure_reasons"], [])
+        self.assertIsNone(res2["compositor_stall"])
+        self.assertIsNone(res2["safari_sync_guard"])
+
+    def test_main_exit_code_follows_wave_verdict(self) -> None:
+        mod = _load_runner()
+        outcomes = iter([
+            {"verdict": "FAIL", "klog_bytes": 1, "verify": {}},
+            {"verdict": "PASS", "klog_bytes": 1, "verify": {}},
+        ])
+        mod.load_token = lambda *a, **k: "tok"
+
+        class _Z:
+            @staticmethod
+            def discover_host(*a, **k):
+                return "127.0.0.1"
+
+        mod.load_zctl = lambda: _Z()
+        mod.run_wave_gyromag2 = lambda *a, **k: next(outcomes)
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            argv = ["--host", "127.0.0.1", "--out-dir", td]
+            self.assertEqual(mod.main(argv), 1)
+            self.assertEqual(mod.main(argv), 0)
 
 
 if __name__ == "__main__":

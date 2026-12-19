@@ -47,6 +47,38 @@ size_t pong_ramoops_read_pmsg(uint64_t since_seq, void *dst, size_t cap,
                               uint64_t *total_out, uint64_t *start_out);
 }
 
+extern "C" {
+static uint32_t zizhan_dbg_bridge_snap_inner(void *ctx,
+                                             const volatile uint8_t **va_out,
+                                             uint32_t *w_out,
+                                             uint32_t *h_out,
+                                             uint32_t *stride_out) {
+  (void)ctx;
+  const uint8_t *iva = nullptr;
+  uint64_t iphys = 0;
+  const uint32_t seq = pong_scanout_cover_snapshot(&iva, &iphys, w_out, h_out, stride_out);
+  if (va_out) {
+    *va_out = iva;
+  }
+  return seq;
+}
+
+static uint32_t zizhan_dbg_bridge_snap_outer(void *ctx,
+                                             const volatile uint8_t **va_out,
+                                             uint32_t *w_out,
+                                             uint32_t *h_out,
+                                             uint32_t *stride_out) {
+  (void)ctx;
+  uint32_t oview = 0u;
+  return zizhan_outer_fb_snapshot(va_out, w_out, h_out, stride_out, &oview);
+}
+
+static void zizhan_dbg_bridge_sleep_ms(void *ctx, uint32_t ms) {
+  (void)ctx;
+  IOSleep(ms);
+}
+}
+
 namespace zizhan_debug_bridge {
 
 static IOLock *gInputLock;
@@ -169,12 +201,27 @@ static int fbSnapshot(const void *req_buf, size_t req_len,
   const uint32_t out_w = src_w / scale;
   const uint32_t out_h = src_h / scale;
   const uint32_t out_stride = out_w * 4u;
-  const size_t total = sizeof(ZizhanDbgFbHdr) + size_t(out_stride) * size_t(out_h);
+  const size_t pixel_bytes = size_t(out_stride) * size_t(out_h);
+  const size_t total = sizeof(ZizhanDbgFbHdr) + pixel_bytes;
   if (total_out) {
     *total_out = total;
   }
   if (!emit_fn) {
     return 0;
+  }
+
+  const size_t kChunkCap = 16384u;
+  uint8_t *stage = nullptr;
+  if (zizhan_dbg_should_stage_frame(scale, out_stride, out_h)) {
+    stage = static_cast<uint8_t *>(IOMallocData(pixel_bytes));
+  }
+  if (stage) {
+    const zizhan_dbg_snap_fn snap_fn =
+        (actual_panel == ZIZHAN_DBG_PANEL_INNER) ? zizhan_dbg_bridge_snap_inner : zizhan_dbg_bridge_snap_outer;
+    seq = zizhan_dbg_downsample_staged(stage, out_h, out_stride, scale,
+                                       src_va, src_w, src_h, src_stride, seq,
+                                       snap_fn, nullptr, zizhan_dbg_bridge_sleep_ms, nullptr,
+                                       nullptr, nullptr);
   }
 
   ZizhanDbgFbHdr hdr{};
@@ -189,10 +236,24 @@ static int fbSnapshot(const void *req_buf, size_t req_len,
 
   int err = emit_fn(emit_ctx, &hdr, sizeof(hdr));
   if (err) {
+    if (stage) {
+      IOFreeData(stage, pixel_bytes);
+    }
     return err;
   }
 
-  const size_t kChunkCap = 16384u;
+  if (stage) {
+    for (size_t off = 0u; off < pixel_bytes; off += kChunkCap) {
+      const size_t n = (pixel_bytes - off > kChunkCap) ? kChunkCap : (pixel_bytes - off);
+      err = emit_fn(emit_ctx, stage + off, n);
+      if (err) {
+        break;
+      }
+    }
+    IOFreeData(stage, pixel_bytes);
+    return err;
+  }
+
   uint8_t *chunk = static_cast<uint8_t *>(IOMallocData(kChunkCap));
   if (!chunk) {
     return ENOMEM;

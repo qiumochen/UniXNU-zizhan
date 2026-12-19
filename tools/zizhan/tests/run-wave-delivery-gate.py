@@ -758,6 +758,43 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertAlmostEqual(dwell_fail, 24.0, places=1)
             self.assertGreaterEqual(polls_fail, 7)
 
+            # 6) Phase 101G: Notes cold-launch polls up to 15.0s and stops early once list renders
+            self.assertEqual(self.mod.COLD_POLL_MAX_S.get("notes"), 15.0)
+            notes_calls: list[str] = []
+            notes_sleeps: list[float] = []
+
+            def _fake_notes_cap(nm: str):
+                notes_calls.append(nm)
+                # Initial 2.5s + 2 polls (7.5s) still dark chrome; 4th capture (10.0s) renders ready
+                if len(notes_calls) < 4:
+                    return p_wx_black, dict(wb_info)
+                return p_wx_ready, dict(wr_info)
+
+            p_n_out, info_n_out, dwell_n_out, polls_n = self.mod.wait_for_app_ready(
+                idx=2,
+                slug="notes",
+                initial_dwell_s=2.5,
+                capture_fn=_fake_notes_cap,
+                sleep_fn=lambda s: notes_sleeps.append(float(s)),
+            )
+            self.assertEqual(p_n_out, p_wx_ready)
+            self.assertTrue(info_n_out["ok"])
+            self.assertEqual(polls_n, 3)
+            self.assertAlmostEqual(dwell_n_out, 10.0, places=1)
+            self.assertLessEqual(sum(notes_sleeps), 15.0)
+
+            # Cap Notes wait at 15.0s if permanently dark (never relaxes pixel thresholds)
+            _, info_n_fail, dwell_n_fail, polls_n_fail = self.mod.wait_for_app_ready(
+                idx=2,
+                slug="notes",
+                initial_dwell_s=2.5,
+                capture_fn=lambda nm: (p_wx_black, dict(wb_info)),
+                sleep_fn=lambda s: None,
+            )
+            self.assertFalse(info_n_fail["ok"])
+            self.assertAlmostEqual(dwell_n_fail, 15.0, places=1)
+            self.assertEqual(polls_n_fail, 5)
+
     def test_c2_safari_muted_autoplay_toast_detector(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

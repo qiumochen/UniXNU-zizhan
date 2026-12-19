@@ -98,9 +98,9 @@ HEAVY_APP_SLUGS: frozenset[str] = frozenset(
     {"bilibili", "xhs", "kumone", "senplayer", "wechat", "photos"}
 )
 
-# Phase 89 C3: Heavy cold-launch apps (e.g. WeChat took 20.4s in Gate #3) poll until non-black
-# up to max_s instead of failing at 9.0s while still booting.
-COLD_POLL_MAX_S: dict[str, float] = {"wechat": 24.0}
+# Phase 89 C3 + Phase 101G: Heavy / CoreData cold-launch apps poll until non-black up to max_s
+# (WeChat took 20.4s in Gate #3; Notes rendered dark split-view chrome at 5.0s before list load in Gate #8).
+COLD_POLL_MAX_S: dict[str, float] = {"wechat": 24.0, "notes": 15.0}
 COLD_POLL_STEP_S: float = 2.5
 # Interior 3-column split-view non-black gate (y in [5%, 95%], excluding status/home bars):
 # Gate #3 Contacts.app dark empty split-view measured col0=(0.0595, 4.51) vs WeChat black=(0.0, 0.0).

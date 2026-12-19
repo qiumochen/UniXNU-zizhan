@@ -767,6 +767,8 @@ def run_tier2_apps15_session(
         })
         if idx in (5, 10, 15) or idx == len(apps):
             _cap(f"01-apps15-{idx:02d}.png")
+        elif require_maps_384 and target == "bundle:com.apple.Maps":
+            _cap(f"01-apps15-{idx:02d}-maps.png")
 
     # Pass 2: Round-trip foreground re-activation across heavy apps
     for idx, target in enumerate(revisit_apps, 1):
@@ -783,6 +785,8 @@ def run_tier2_apps15_session(
         })
         if idx in (1, len(revisit_apps)):
             _cap(f"02-revisit-{idx:02d}.png")
+        elif require_maps_384 and target == "bundle:com.apple.Maps":
+            _cap(f"02-revisit-{idx:02d}-maps.png")
 
     zctl_fn(host, "key", "home", timeout=15)
     if dwell_s > 0:

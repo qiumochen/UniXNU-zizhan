@@ -517,6 +517,9 @@ class TestTask24Du176Guards(unittest.TestCase):
         self.assertFalse(rep["compositor_stall"]["detected"])
         self.assertEqual(rep["safari_sync_guard"]["status"], "ARMED")
         self.assertTrue(rep["safari_sync_guard"]["all_slots_installed"])
+        shot_names = [s["name"] for s in rep["shots"]]
+        self.assertIn("01-apps15-06-maps.png", shot_names)
+        self.assertIn("02-revisit-04-maps.png", shot_names)
         # Everything is JSON-serialisable for summary.json.
         json.dumps(rep)
 

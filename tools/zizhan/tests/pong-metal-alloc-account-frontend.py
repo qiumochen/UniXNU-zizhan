@@ -55,13 +55,70 @@ class FrontendAllocAccountContract(unittest.TestCase):
         self.assertIn("static std::atomic<bool> gAllocAccountOn{false};", self.block)
         self.assertIn('getenv("ZIZHAN_METAL_ALLOC_ACCOUNT")', self.block)
         self.assertIn('!strcmp(env,"1")', self.block)  # only the literal "1" switches it on
-        self.assertIn('"zizhan_metal_alloc_probe=1"', self.block)
+        self.assertIn('const char *name="zizhan_metal_alloc_probe";', self.block)
         self.assertIn("gAllocAccountOn.store(true", self.block)
         # The switch is only ever stored from allocAccountConfigure(), which only native_bridge_metal_open calls.
         self.assertEqual(self.src.count("gAllocAccountOn.store("), 1)
         self.assertEqual(self.src.count("allocAccountConfigure();"), 1)
         opener = self.src[self.src.index('extern "C" id native_bridge_metal_open('):]
         self.assertLess(opener.index("allocAccountConfigure();"), opener.index("nmb_device_open("))
+
+    def test_boot_arg_sources_zizhan_first_then_kernel(self) -> None:
+        # /chosen zizhan-boot-args (kern.zizhan_bootargs) carries every extension switch; kern.bootargs is the fallback.
+        cfg = self.block[self.block.index("static void allocAccountConfigure() {"):]
+        cfg = cfg[:cfg.index("\n}\n")]
+        z = cfg.index('bootArgsSourceFlag("kern.zizhan_bootargs",name)')
+        k = cfg.index('bootArgsSourceFlag("kern.bootargs",name)')
+        self.assertLess(z, k, "kern.zizhan_bootargs must be probed before kern.bootargs")
+        self.assertIn('source="zizhan-boot-arg";', cfg)
+        self.assertIn('source="boot-arg";', cfg)
+        self.assertEqual(self.src.count('sysctlbyname('), 1, "one sysctl call site, shared by both sources")
+        self.assertEqual(self.src.count("bootArgsSourceFlag("), 3)  # definition + the two probes
+        read = self.block[self.block.index("static int bootArgsSourceFlag("):]
+        read = read[:read.index("\n}\n")]
+        self.assertIn("char args[2048]={};size_t size=sizeof args-1;", read)
+        self.assertIn("args[sizeof args-1]=0;", read)
+        self.assertLess(read.index("sysctlbyname(sysctlName,args,&size,nullptr,0)"), read.index("args[sizeof args-1]=0;"))
+        self.assertIn("return -1;", read)  # an unreadable sysctl falls through to the next source
+        # A source that names the switch decides: =0 must not be overridden by a later source.
+        self.assertIn("} else if(flag<0) {", cfg)
+
+    def test_boot_arg_parser_behaviour(self) -> None:
+        cc = shutil.which("clang++") or shutil.which("g++")
+        if cc is None:
+            self.skipTest("no C++ compiler")
+        fn = self.block[self.block.index("static int bootArgsFlag("):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        harness = (
+            "#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n" + fn + "\n"
+            "static int g_checks = 0;\n"
+            "#define EXPECT(args, want) do { ++g_checks; if (bootArgsFlag(args, \"zizhan_metal_alloc_probe\") != (want)) {"
+            " std::fprintf(stderr, \"FAIL %s want %d got %d\\n\", args, (want), bootArgsFlag(args, \"zizhan_metal_alloc_probe\")); std::exit(1); } } while (0)\n"
+            "int main() {\n"
+            "  EXPECT(\"\", -1);\n"
+            "  EXPECT(\"debug=0x14e serial=3\", -1);\n"
+            "  EXPECT(\"zizhan_metal_alloc_probe=1\", 1);\n"
+            "  EXPECT(\"a=1 zizhan_metal_alloc_probe=1 b=2\", 1);\n"
+            "  EXPECT(\"zizhan_metal_alloc_probe=1 b=2\", 1);\n"
+            "  EXPECT(\"zizhan_metal_alloc_probe=0\", 0);\n"
+            "  EXPECT(\"x=1 zizhan_metal_alloc_probe=0 y=1\", 0);\n"
+            "  EXPECT(\"zizhan_metal_alloc_probe=10\", 0);\n"
+            "  EXPECT(\"zizhan_metal_alloc_probe=\", 0);\n"
+            "  EXPECT(\"zizhan_metal_alloc_probe\", -1);\n"
+            "  EXPECT(\"xzizhan_metal_alloc_probe=1\", -1);\n"
+            "  EXPECT(\"zizhan_metal_alloc_probe_x=1\", -1);\n"
+            "  EXPECT(\"xzizhan_metal_alloc_probe=1 zizhan_metal_alloc_probe=1\", 1);\n"
+            "  std::printf(\"bootArgsFlag: PASS (%d checks)\\n\", g_checks);\n"
+            "  return 0;\n}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="zizhan-bootargs-") as td:
+            src = Path(td) / "t.cpp"
+            exe = Path(td) / "t"
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run([cc, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(src), "-o", str(exe)],
+                           check=True, timeout=60)
+            res = subprocess.run([str(exe)], check=True, timeout=30, capture_output=True, text=True)
+            self.assertIn("PASS", res.stdout)
 
     def test_disabled_fast_path_is_one_atomic_load(self) -> None:
         self.assertIn("gAllocAccountOn.load(std::memory_order_relaxed)", self.block)

@@ -123,23 +123,41 @@ static pongmetal::alloc::AllocAccount gAllocAccount;
 static pongmetal::alloc::ProbeStepGate gAllocProbeGate;
 struct NBAccountTag {bool on=false;uint64_t bytes=0;};
 static bool allocAccountEnabled() {return gAllocAccountOn.load(std::memory_order_relaxed);}
-static bool bootArgsHaveToken(const char *args,const char *token) {
- const size_t length=strlen(token);
- for(const char *at=args;(at=strstr(at,token))!=nullptr;at+=length) {
-  const bool startsWord=at==args || at[-1]==' ';
-  const bool endsWord=at[length]==0 || at[length]==' ';
-  if(startsWord && endsWord) {return true;}
+// The value of the first `name=value` word in a boot-args string: 1 for "1", 0 for any other value, -1 when the word is absent.
+static int bootArgsFlag(const char *args,const char *name) {
+ const size_t length=strlen(name);
+ for(const char *at=args;(at=strstr(at,name))!=nullptr;at+=length) {
+  if(at!=args && at[-1]!=' ') {continue;}
+  if(at[length]!='=') {continue;}
+  const char *value=at+length+1;
+  const size_t valueLength=strcspn(value," ");
+  return valueLength==1 && value[0]=='1';
  }
- return false;
+ return -1;
 }
+// One boot-args source: its flag (see bootArgsFlag), or -1 when the sysctl cannot be read. The buffer is zeroed and always ends in NUL.
+static int bootArgsSourceFlag(const char *sysctlName,const char *name) {
+ char args[2048]={};size_t size=sizeof args-1;
+ if(sysctlbyname(sysctlName,args,&size,nullptr,0)!=0) {return -1;}
+ args[sizeof args-1]=0;
+ return bootArgsFlag(args,name);
+}
+// Switch: the environment first, then /chosen zizhan-boot-args (kern.zizhan_bootargs, where package-arm.py puts every extension switch because
+// the main command line is nearly full), then kern.bootargs. A source that names the switch decides: =0 keeps it off even if a later source says =1.
 static void allocAccountConfigure() {
  const char *env=getenv("ZIZHAN_METAL_ALLOC_ACCOUNT");
  const char *source=nullptr;
  if(env && !strcmp(env,"1")) {
   source="env";
  } else {
-  char args[1024]={};size_t size=sizeof args-1;
-  if(sysctlbyname("kern.bootargs",args,&size,nullptr,0)==0 && bootArgsHaveToken(args,"zizhan_metal_alloc_probe=1")) {source="boot-arg";}
+  const char *name="zizhan_metal_alloc_probe";
+  int flag=bootArgsSourceFlag("kern.zizhan_bootargs",name);
+  if(flag==1) {
+   source="zizhan-boot-arg";
+  } else if(flag<0) {
+   flag=bootArgsSourceFlag("kern.bootargs",name);
+   if(flag==1) {source="boot-arg";}
+  }
  }
  if(source) {
   gAllocAccountOn.store(true,std::memory_order_relaxed);

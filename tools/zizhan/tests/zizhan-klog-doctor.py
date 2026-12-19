@@ -1417,6 +1417,103 @@ class KlogDoctorHostTests(unittest.TestCase):
             self.assertEqual(ah_mix["start_probe_err_66681_count"], 1)
             self.assertEqual(ah_mix["start_probe_max_dt_ms"], 3055)
 
+    @staticmethod
+    def _zc_line(frames: int, saved: int, tag: str = "64") -> str:
+        return (
+            f"PONG ZC {tag}: frames {frames} in-place 85, fence wait avg 600 max 9000 us "
+            f"(timeouts 0, mode 2 saved {saved}), latch wait avg 1000 max 8000 us (timeouts 0)"
+        )
+
+    def _doctor_json(self, extra_lines: list[str], flags: list[str] | None = None) -> tuple[int, dict]:
+        with tempfile.TemporaryDirectory(prefix="zizhan-doc-task19-") as td:
+            p = Path(td) / "k.txt"
+            j = Path(td) / "k.json"
+            p.write_bytes(build_synthetic_klog(extra_lines=extra_lines))
+            r = self._run_doctor([str(p), "--json", str(j), "--quiet", *(flags or [])])
+            return r.returncode, json.loads(j.read_text(encoding="utf-8"))
+
+    def test_task19_compositor_stall_normal_mode2_ratio_not_flagged(self) -> None:
+        # Phase 98G-adjacent healthy pattern: saved grows much slower than frames.
+        seq = [(64, 33), (128, 69), (192, 115), (512, 263), (1152, 354), (4032, 633), (9024, 988)]
+        rc, doc = self._doctor_json([self._zc_line(f, sv) for f, sv in seq], ["--strict-compositor-stall"])
+        cs = doc["compositor_stall"]
+        self.assertEqual(rc, 0)
+        self.assertFalse(cs["detected"])
+        self.assertEqual(cs["max_streak_frames"], 0)
+        self.assertIsNone(cs["start_frame"])
+        self.assertEqual(cs["samples"], len(seq))
+        self.assertFalse(any("compositor_stall" in w for w in doc["warnings"]))
+        # mode 1 `saved == frames` deadline summary in the healthy fixture must not trip the detector.
+        self.assertEqual(doc["overall_verdict"], "PASS")
+
+    def test_task19_compositor_stall_phase98g_100pct_streak_detected(self) -> None:
+        seq = [
+            (5696, 971), (6272, 1217), (6848, 1432),
+            (7424, 1633), (7616, 1825), (7744, 1953), (8064, 2273), (14272, 8481),
+        ]
+        lines = [self._zc_line(f, sv) for f, sv in seq]
+        rc, doc = self._doctor_json(lines)
+        cs = doc["compositor_stall"]
+        self.assertEqual(rc, 0, "default mode is warning-only, historical replays stay compatible")
+        self.assertTrue(cs["detected"])
+        self.assertEqual(cs["max_streak_frames"], 6848)
+        self.assertEqual(cs["max_streak_saved"], 6848)
+        self.assertEqual((cs["start_frame"], cs["end_frame"]), (7424, 14272))
+        self.assertTrue(any("compositor_stall" in w for w in doc["warnings"]))
+        self.assertEqual(doc["overall_verdict"], "PASS")
+        self.assertFalse(cs["gate_failed"])
+        rc_s, doc_s = self._doctor_json(lines, ["--strict-compositor-stall"])
+        self.assertEqual(rc_s, 1)
+        self.assertEqual(doc_s["overall_verdict"], "FAIL")
+        self.assertTrue(doc_s["compositor_stall"]["gate_failed"])
+
+    def test_task19_compositor_stall_below_1000_frames_and_counter_reset(self) -> None:
+        # 960-frame 100% streak: strictly under threshold -> no false positive.
+        rc, doc = self._doctor_json(
+            [self._zc_line(f, sv) for f, sv in [(64, 11), (128, 38), (192, 80), (1152, 1040), (1344, 1080)]]
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(doc["compositor_stall"]["detected"])
+        self.assertEqual(doc["compositor_stall"]["max_streak_frames"], 960)
+        # A non-stalled interval breaks the streak; two 600-frame halves never add up.
+        _, doc2 = self._doctor_json(
+            [self._zc_line(f, sv) for f, sv in [(100, 10), (700, 610), (800, 640), (1400, 1240)]]
+        )
+        self.assertFalse(doc2["compositor_stall"]["detected"])
+        self.assertEqual(doc2["compositor_stall"]["max_streak_frames"], 600)
+        # Exactly 1000 frames qualifies.
+        _, doc3 = self._doctor_json([self._zc_line(100, 10), self._zc_line(1100, 1010)])
+        self.assertTrue(doc3["compositor_stall"]["detected"])
+        self.assertEqual(doc3["compositor_stall"]["max_streak_frames"], 1000)
+
+    def test_task19_du176_gpu_window_slot_telemetry_maps_384(self) -> None:
+        rc, doc = self._doctor_json(
+            [
+                "PONG ADRENO: client backboardd slot 0 window 640 MiB",
+                "PONG ADRENO: client SBRendererService slot 2 window 320 MiB",
+                "PONG ADRENO: client Photos slot 3 window 256 MiB",
+                "PONG ADRENO: client PhotosPosterProvide slot 23 window 32 MiB",
+                "PONG ADRENO: client Maps slot 4 window 384 MiB",
+                "PONG ADRENO: client Maps closed slot 4 peak 120 of 384 MiB",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        gw = doc["gpu_window_slots"]
+        self.assertEqual(gw["maps_window_mib"], 384)
+        self.assertEqual(gw["maps_status"], "OK_384")
+        self.assertEqual(gw["clients"]["Maps"], {"samples": 1, "max_window_mib": 384, "slot": 4})
+        self.assertEqual(gw["clients"]["backboardd"]["max_window_mib"], 640)
+        self.assertEqual(gw["clients"]["SBRendererService"]["max_window_mib"], 320)
+        self.assertEqual(gw["clients"]["Photos"]["max_window_mib"], 256)
+        self.assertFalse(any("DU-176" in w for w in doc["warnings"]))
+        # Legacy 256 MiB Maps slot is flagged; absent Maps is neutral.
+        _, legacy = self._doctor_json(["PONG ADRENO: client Maps slot 4 window 256 MiB"])
+        self.assertEqual(legacy["gpu_window_slots"]["maps_status"], "LEGACY_256")
+        self.assertTrue(any("DU-176" in w for w in legacy["warnings"]))
+        _, absent = self._doctor_json([])
+        self.assertEqual(absent["gpu_window_slots"]["maps_status"], "ABSENT")
+        self.assertIsNone(absent["gpu_window_slots"]["maps_window_mib"])
+
 
 if __name__ == "__main__":
     unittest.main()

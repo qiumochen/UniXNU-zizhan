@@ -739,6 +739,73 @@ def _derive_wave_telemetry(
     return out
 
 
+# Host Task #32: read-only foreground-bundle observation for screenshots. As of this writing `/api/status`
+# (`zdbg_format_status_json`) exposes NO foreground/frontmost bundle field, so the observation degrades to
+# `observed_bundle=None, foreground_match=None`; the probe list below makes the guard light up automatically if a
+# future debugd adds one of these keys. We never tap/click anything to discover the foreground app.
+FOREGROUND_BUNDLE_STATUS_KEYS = (
+    "foreground_bundle",
+    "foreground_bundle_id",
+    "frontmost_bundle",
+    "frontmost_bundle_id",
+    "front_bundle",
+    "fg_bundle",
+)
+
+
+def extract_expected_bundle(target: str | None) -> str | None:
+    """Expected foreground bundle id for a launch/revisit target (`bundle:<id>`; http(s) -> Safari); else `None`."""
+    t = (target or "").strip()
+    if t.startswith("bundle:"):
+        return t[len("bundle:"):].strip() or None
+    if t.startswith("http://") or t.startswith("https://"):
+        return "com.apple.mobilesafari"
+    return None
+
+
+def observe_foreground_bundle(status_doc: Any) -> tuple[str | None, str | None]:
+    """`(bundle_id, status_key)` from a `zctl status` JSON doc, or `(None, None)` when no foreground field exists."""
+    if not isinstance(status_doc, dict):
+        return None, None
+    for key in FOREGROUND_BUNDLE_STATUS_KEYS:
+        val = status_doc.get(key)
+        if isinstance(val, dict):
+            val = val.get("bundle_id") or val.get("bundle")
+        if isinstance(val, str) and val.strip():
+            return val.strip(), key
+    return None, None
+
+
+def foreground_match(expected: str | None, observed: str | None) -> bool | None:
+    """`True`/`False` only when both sides are known; `None` = cannot tell (never a silent PASS)."""
+    if not expected or not observed:
+        return None
+    return expected == observed
+
+
+def summarize_foreground_guard(shots: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-shot `expected_bundle` / `observed_bundle` / `foreground_match` into `summary.json` (observation only)."""
+    expected = [s for s in shots if s.get("expected_bundle")]
+    matched = [s["name"] for s in expected if s.get("foreground_match") is True]
+    mismatched = [s["name"] for s in expected if s.get("foreground_match") is False]
+    unknown = [s["name"] for s in expected if s.get("foreground_match") is None]
+    interface = "status_field" if any(s.get("observed_bundle") for s in shots) else "unavailable"
+    return {
+        "interface": interface,
+        "status_keys_probed": list(FOREGROUND_BUNDLE_STATUS_KEYS),
+        "shots_with_expected_bundle": len(expected),
+        "matched": len(matched),
+        "mismatched": len(mismatched),
+        "unknown": len(unknown),
+        "mismatched_shots": mismatched,
+        "note": (
+            "observation only; does not affect tier2_verdict. interface=unavailable means `/api/status` has no "
+            "foreground-bundle field, so a screenshot is NOT proof the expected app was in front "
+            "(e.g. a com.xingin.discover location prompt must not be read as Maps evidence)."
+        ) if interface == "unavailable" else "observation only; does not affect tier2_verdict.",
+    }
+
+
 def run_tier2_apps15_session(
     *,
     host: str,
@@ -760,7 +827,13 @@ def run_tier2_apps15_session(
     apps_launched: list[dict[str, Any]] = []
     revisit_results: list[dict[str, Any]] = []
 
-    def _cap(name: str, *, retry_black_s: float = 2.5) -> dict[str, Any]:
+    def _cap(
+        name: str,
+        *,
+        retry_black_s: float = 2.5,
+        target: str | None = None,
+        status_doc: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         dest = shots_dir / name
         r = zctl_fn(host, "shot", "--scale", "2", "-o", str(dest), timeout=25)
         info = analyze_png(dest) if getattr(r, "returncode", 1) == 0 else {"ok": False, "error": f"shot_rc={getattr(r, 'returncode', 1)}"}
@@ -771,6 +844,13 @@ def run_tier2_apps15_session(
             info2["retried_after_black"] = True
             info = info2
         info["name"] = name
+        # Host Task #32: read-only foreground bundle bookkeeping (never changes `ok`, so `shots_valid_nonblack_ok` is intact).
+        expected_bundle = extract_expected_bundle(target)
+        observed_bundle, observed_key = observe_foreground_bundle(status_doc)
+        info["expected_bundle"] = expected_bundle
+        info["observed_bundle"] = observed_bundle
+        info["observed_bundle_source"] = observed_key
+        info["foreground_match"] = foreground_match(expected_bundle, observed_bundle)
         shots.append(info)
         return info
 
@@ -817,9 +897,9 @@ def run_tier2_apps15_session(
             "uptime_ms": snap.get("uptime_ms"),
         })
         if idx in (5, 10, 15) or idx == len(apps):
-            _cap(f"01-apps15-{idx:02d}.png")
+            _cap(f"01-apps15-{idx:02d}.png", target=target, status_doc=snap)
         elif require_maps_384 and target == "bundle:com.apple.Maps":
-            _cap(f"01-apps15-{idx:02d}-maps.png")
+            _cap(f"01-apps15-{idx:02d}-maps.png", target=target, status_doc=snap)
 
     # Pass 2: Round-trip foreground re-activation across heavy apps
     for idx, target in enumerate(revisit_apps, 1):
@@ -835,9 +915,9 @@ def run_tier2_apps15_session(
             "cpu_thermal_lvl": snap.get("cpu_thermal_lvl"),
         })
         if idx in (1, len(revisit_apps)):
-            _cap(f"02-revisit-{idx:02d}.png")
+            _cap(f"02-revisit-{idx:02d}.png", target=target, status_doc=snap)
         elif require_maps_384 and target == "bundle:com.apple.Maps":
-            _cap(f"02-revisit-{idx:02d}-maps.png")
+            _cap(f"02-revisit-{idx:02d}-maps.png", target=target, status_doc=snap)
 
     zctl_fn(host, "key", "home", timeout=15)
     if dwell_s > 0:
@@ -884,6 +964,7 @@ def run_tier2_apps15_session(
         "apps_launched": apps_launched,
         "revisit_results": revisit_results,
         "shots": shots,
+        "foreground_bundle_guard": summarize_foreground_guard(shots),
         "health": health_text,
         "health_rc": health_rc,
         "klog_bytes": len(klog_text),

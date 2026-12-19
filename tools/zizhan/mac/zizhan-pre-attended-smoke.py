@@ -2501,6 +2501,19 @@ def _apply_delivery_gate_unlock(
     return doc
 
 
+def _live_probe_note(gws: Any) -> str:
+    """Host Task #32: `live_probe=<maps_diagnosis> (Maps live_peak=<N> MiB)` for observed v65 LiveWindow logs, else `""`."""
+    lwp = gws.get("live_window_probe") if isinstance(gws, dict) else None
+    if not isinstance(lwp, dict) or not lwp.get("observed"):
+        return ""
+    note = f"live_probe={lwp.get('maps_diagnosis') or 'UNOBSERVED'}"
+    maps = (lwp.get("clients") or {}).get("Maps")
+    live_peak = maps.get("live_peak_mib") if isinstance(maps, dict) else None
+    if live_peak is not None:
+        note += f" (Maps live_peak={live_peak} MiB)"
+    return note
+
+
 def render_gate_markdown(doc: dict[str, Any]) -> str:
     badge = "GO FOR ATTENDED" if doc["verdict"] == "GO" else "BLOCK ATTENDED"
     lines = [
@@ -2565,6 +2578,7 @@ def render_gate_markdown(doc: dict[str, Any]) -> str:
         ) or "-"
         lines.append(
             f"- **DU-176 gpu_window_slots**：Maps=**`{gws.get('maps_status')}`**（`{gws.get('maps_window_mib')}` MiB），clients=`{gw_clients}`"
+            + (f"，`{_note}`" if (_note := _live_probe_note(gws)) else "")
         )
     ssg = doc.get("safari_sync_guard")
     if isinstance(ssg, dict):

@@ -390,9 +390,25 @@ def _load_sibling(name: str):
     return m
 
 
-def _run_session(mod, klog_text: str, *, health_text: str = "Crashes: 0\n", early_klog: str = "", **kw):
+def _run_session(
+    mod,
+    klog_text: str,
+    *,
+    health_text: str = "Crashes: 0\n",
+    early_klog: str = "",
+    status_fn=None,
+    **kw,
+):
+    last_open: list[str] = []
+
     def _zctl(host: str, *args: str, timeout: float = 30.0):
         cmd = args[0]
+        if cmd == "open":
+            last_open.append(args[1])
+        if cmd == "status" and status_fn is not None:
+            doc = {"batt_mv": 4320, "cpu_thermal_lvl": 0}
+            doc.update(status_fn(last_open[-1] if last_open else ""))
+            return SimpleNamespace(returncode=0, stdout=json.dumps(doc), stderr="")
         if cmd == "shot":
             _make_png(Path(args[args.index("-o") + 1]), 64, 64, (48, 84, 130))
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -619,6 +635,71 @@ class TestTask24Du176Guards(unittest.TestCase):
         rep_obs = _run_session(mod, _maps_klog(3, 256))
         self.assertTrue(rep_obs["tier2_verdict"]["ok"], rep_obs["tier2_verdict"])
         self.assertEqual(rep_obs["maps_window_status"], "LEGACY_256")
+
+    def test_task32_expected_bundle_and_foreground_match_branches(self) -> None:
+        mod = _load_mod()
+        # expected_bundle extraction
+        self.assertEqual(mod.extract_expected_bundle("bundle:com.apple.Maps"), "com.apple.Maps")
+        self.assertEqual(mod.extract_expected_bundle("https://example.com/x"), "com.apple.mobilesafari")
+        self.assertIsNone(mod.extract_expected_bundle("unlock"))
+        self.assertIsNone(mod.extract_expected_bundle("bundle:"))
+        self.assertIsNone(mod.extract_expected_bundle(None))
+        # observation from status docs (string / dict / absent)
+        self.assertEqual(mod.observe_foreground_bundle({"foreground_bundle": "com.apple.Maps"}), ("com.apple.Maps", "foreground_bundle"))
+        self.assertEqual(
+            mod.observe_foreground_bundle({"frontmost_bundle": {"bundle_id": "com.xingin.discover"}}),
+            ("com.xingin.discover", "frontmost_bundle"),
+        )
+        self.assertEqual(mod.observe_foreground_bundle({"batt_mv": 4300}), (None, None))
+        self.assertEqual(mod.observe_foreground_bundle(None), (None, None))
+        # foreground_match: match / mismatch / unknown
+        self.assertIs(mod.foreground_match("com.apple.Maps", "com.apple.Maps"), True)
+        self.assertIs(mod.foreground_match("com.apple.Maps", "com.xingin.discover"), False)
+        self.assertIsNone(mod.foreground_match("com.apple.Maps", None))
+        self.assertIsNone(mod.foreground_match(None, "com.apple.Maps"))
+
+        klog = _healthy_tier2_klog() + _clean_zc_klog_lines() + "PONG ADRENO: client Maps slot 3 window 384 MiB\n"
+        # (a) no foreground field in status (today's debugd): everything None, existing shot gating untouched.
+        rep_none = _run_session(mod, klog, require_maps_384=True)
+        guard = rep_none["foreground_bundle_guard"]
+        self.assertEqual((guard["interface"], guard["matched"], guard["mismatched"]), ("unavailable", 0, 0))
+        self.assertGreater(guard["shots_with_expected_bundle"], 0)
+        self.assertEqual(guard["unknown"], guard["shots_with_expected_bundle"])
+        maps_shot = next(s for s in rep_none["shots"] if s["name"] == "01-apps15-06-maps.png")
+        self.assertEqual(maps_shot["expected_bundle"], "com.apple.Maps")
+        self.assertIsNone(maps_shot["observed_bundle"])
+        self.assertIsNone(maps_shot["foreground_match"])
+        home = next(s for s in rep_none["shots"] if s["name"] == "00-tier2-boot-home.png")
+        self.assertEqual((home["expected_bundle"], home["foreground_match"]), (None, None))
+        self.assertTrue(rep_none["tier2_verdict"]["checks"]["shots_valid_nonblack_ok"])
+        self.assertTrue(rep_none["tier2_verdict"]["ok"], rep_none["tier2_verdict"])
+
+        # (b) foreground field present, always follows the last open target -> all expected shots match.
+        rep_match = _run_session(
+            mod, klog, require_maps_384=True,
+            status_fn=lambda t: {"foreground_bundle": mod.extract_expected_bundle(t) or ""},
+        )
+        g_m = rep_match["foreground_bundle_guard"]
+        self.assertEqual((g_m["interface"], g_m["mismatched"], g_m["unknown"]), ("status_field", 0, 0))
+        self.assertEqual(g_m["matched"], g_m["shots_with_expected_bundle"])
+        self.assertIs(next(s for s in rep_match["shots"] if s["name"] == "01-apps15-06-maps.png")["foreground_match"], True)
+
+        # (c) Maps never reaches the foreground: location prompt of xhs stays in front -> flagged mismatch, verdict unchanged.
+        rep_bad = _run_session(
+            mod, klog, require_maps_384=True,
+            status_fn=lambda t: {
+                "foreground_bundle": "com.xingin.discover" if t == "bundle:com.apple.Maps" else mod.extract_expected_bundle(t)
+            },
+        )
+        g_b = rep_bad["foreground_bundle_guard"]
+        self.assertEqual(g_b["mismatched_shots"], ["01-apps15-06-maps.png", "02-revisit-04-maps.png"])
+        bad_shot = next(s for s in rep_bad["shots"] if s["name"] == "01-apps15-06-maps.png")
+        self.assertEqual(
+            (bad_shot["expected_bundle"], bad_shot["observed_bundle"], bad_shot["foreground_match"]),
+            ("com.apple.Maps", "com.xingin.discover", False),
+        )
+        self.assertEqual(rep_bad["tier2_verdict"]["ok"], rep_match["tier2_verdict"]["ok"])
+        json.dumps(rep_bad)
 
     def test_telemetry_failure_never_aborts_wave(self) -> None:
         mod = _load_mod()

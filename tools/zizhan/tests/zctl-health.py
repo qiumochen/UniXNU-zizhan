@@ -1366,6 +1366,33 @@ class TestZctlHealth(unittest.TestCase):
             ]
         return ("\n".join(lines) + "\n").encode("latin-1")
 
+    def test_task32_health_report_live_window_probe_rendering(self) -> None:
+        zctl = _load_zctl()
+        st = {"uptime_ms": 1000, "klog_total_bytes": 1}
+        base = self._task26_klog(stall=False, maps_mib=384, guard=False).decode("latin-1")
+        wm = (
+            "PONG ADRENO: client Maps slot 3 watermark 100% peak 383/384 MiB live {live} MiB "
+            "live_peak {lp} MiB objs 20/30 refused 1 last_req 4096\n"
+            "PONG ADRENO: client Maps closed slot 3 peak 383 of 384 MiB "
+            "(live_peak {lp} MiB objs_peak 30 refused 1 overflow 0)\n"
+        )
+        for lp, diag in ((360, "TRUE_LIVE_DEMAND"), (140, "FRAGMENTATION_OR_DEFERRED_REAP")):
+            klog = (base + wm.format(live=lp - 10, lp=lp)).encode("latin-1")
+            rep = zctl.build_health_report(st, klog, "t32")
+            self.assertEqual(rep["gpu_window_slots"]["live_window_probe"]["maps_diagnosis"], diag)
+            human = zctl.format_health_human(rep)
+            self.assertIn(f"DU-176 Maps:   OK_384 window=384 MiB live_probe={diag} (Maps live_peak={lp} MiB)", human)
+            md = zctl.format_triage_markdown(rep, source_name="t32.txt")
+            self.assertIn("| DU-176 Maps window | `OK_384 (384 MiB)` |", md)
+            self.assertIn(f"| DU-176 Maps live probe | `live_probe={diag} (Maps live_peak={lp} MiB)` |", md)
+        # Legacy log (no v65 data): output byte-identical to the pre-task32 rendering, no live_probe text.
+        legacy = zctl.build_health_report(st, base.encode("latin-1"), "t32-legacy")
+        self.assertFalse(legacy["gpu_window_slots"]["live_window_probe"]["observed"])
+        human_l = zctl.format_health_human(legacy)
+        self.assertIn("DU-176 Maps:   OK_384 window=384 MiB", human_l)
+        self.assertNotIn("live_probe", human_l)
+        self.assertNotIn("live probe", zctl.format_triage_markdown(legacy, source_name="t32.txt"))
+
     def test_task26_health_report_guard_telemetry_and_strict_stall(self) -> None:
         zctl = _load_zctl()
         st = {"uptime_ms": 1000, "klog_total_bytes": 1}

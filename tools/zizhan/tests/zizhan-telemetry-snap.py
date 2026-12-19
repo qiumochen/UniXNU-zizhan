@@ -153,6 +153,24 @@ def _make_handler(state: _MockDebugdState):
     return Handler
 
 
+_V65_WM = (
+    "PONG ADRENO: client Maps slot 3 watermark 100% peak 383/384 MiB live {live} MiB "
+    "live_peak {lp} MiB objs 20/30 refused 1 last_req 4096"
+)
+_V65_CLOSED = (
+    "PONG ADRENO: client Maps closed slot 3 peak 383 of 384 MiB "
+    "(live_peak {lp} MiB objs_peak 30 refused 1 overflow 0)"
+)
+
+
+def _v65_maps_lines(live_peak: int) -> list[str]:
+    return [
+        "PONG ADRENO: client Maps slot 3 window 384 MiB",
+        _V65_WM.format(live=live_peak - 10, lp=live_peak),
+        _V65_CLOSED.format(lp=live_peak),
+    ]
+
+
 class TelemetrySnapHostTests(unittest.TestCase):
     def _run_snap(self, args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
@@ -601,6 +619,44 @@ class TelemetrySnapHostTests(unittest.TestCase):
             self.assertFalse(doc_c["gpu_summary"]["compositor_stall"]["detected"])
             self.assertIn("detected=`False`", md_c)
             self.assertNotIn("MobileSafari SyncAgent UAF 守卫", md_c)
+
+    def test_task32_live_window_probe_rendered_only_when_observed(self) -> None:
+        """v65 `live_window_probe` -> `live_probe=<diagnosis> (Maps live_peak=N MiB)` in snapshot.md; legacy logs unchanged."""
+        snap = _load_snap_module()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for name, lp, diag in (("live", 360, "TRUE_LIVE_DEMAND"), ("frag", 140, "FRAGMENTATION_OR_DEFERRED_REAP")):
+                mock_in = td_p / f"{name}-in"
+                mock_in.mkdir()
+                (mock_in / "status.json").write_text(json.dumps({"uptime_ms": 1000}), encoding="utf-8")
+                (mock_in / "klog.txt").write_text(
+                    "Darwin Kernel Version 24.6.0: root:xnu\n" + "\n".join(_v65_maps_lines(lp)) + "\n", encoding="utf-8"
+                )
+                out_d = td_p / f"{name}-out"
+                res = self._run_snap(["--mock-dir", str(mock_in), "--out-dir", str(out_d), "--quiet"])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                doc = json.loads((out_d / "snapshot.json").read_text(encoding="utf-8"))
+                md = (out_d / "snapshot.md").read_text(encoding="utf-8")
+                self.assertEqual(doc["gpu_summary"]["gpu_window_slots"]["live_window_probe"]["maps_diagnosis"], diag)
+                self.assertIn(f"live_probe={diag} (Maps live_peak={lp} MiB)", md)
+            # Legacy v63/v64 log: observed=False -> no live_probe text at all.
+            legacy_in = td_p / "legacy-in"
+            legacy_in.mkdir()
+            (legacy_in / "status.json").write_text(json.dumps({"uptime_ms": 1000}), encoding="utf-8")
+            (legacy_in / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0: root:xnu\nPONG ADRENO: client Maps slot 3 window 384 MiB\n"
+                "PONG ADRENO: client Maps closed slot 3 peak 383 of 384 MiB\n",
+                encoding="utf-8",
+            )
+            legacy_out = td_p / "legacy-out"
+            res = self._run_snap(["--mock-dir", str(legacy_in), "--out-dir", str(legacy_out), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            md_l = (legacy_out / "snapshot.md").read_text(encoding="utf-8")
+            self.assertIn("DU-176 Maps 窗口", md_l)
+            self.assertNotIn("live_probe", md_l)
+        self.assertEqual(snap._live_probe_note({}), "")
+        self.assertEqual(snap._live_probe_note({"live_window_probe": {"observed": False}}), "")
+        self.assertEqual(snap._live_probe_note(None), "")
 
     def test_malformed_json_utf8_nan_and_nul_klog_resilience(self) -> None:
         """Non-dict/NaN/invalid-UTF-8 JSON and NUL-padded binary klog never crash snapshot generation."""

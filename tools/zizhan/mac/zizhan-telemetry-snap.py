@@ -524,6 +524,19 @@ def _derive_compositor_stall(klog_text: str, doctor_mod: Any = None) -> dict[str
     return stall
 
 
+def _live_probe_note(gws: Any) -> str:
+    """Host Task #32: `live_probe=<maps_diagnosis> (Maps live_peak=<N> MiB)` for observed v65 LiveWindow logs, else `""`."""
+    lwp = gws.get("live_window_probe") if isinstance(gws, dict) else None
+    if not isinstance(lwp, dict) or not lwp.get("observed"):
+        return ""
+    note = f"live_probe={lwp.get('maps_diagnosis') or 'UNOBSERVED'}"
+    maps = (lwp.get("clients") or {}).get("Maps")
+    live_peak = maps.get("live_peak_mib") if isinstance(maps, dict) else None
+    if live_peak is not None:
+        note += f" (Maps live_peak={live_peak} MiB)"
+    return note
+
+
 def _derive_gpu_window_slots(klog_text: str, doctor_mod: Any = None) -> dict[str, Any]:
     """DU-176 `PONG ADRENO` window slots: doctor fields verbatim (`maps_status` OK_384/LEGACY_256/UNDERSIZED/ABSENT) + `slots` alias of `clients`."""
     doc_mod = _doctor_module(doctor_mod)
@@ -984,6 +997,7 @@ def _render_snapshot_markdown(doc: dict[str, Any]) -> str:
             lines.append(
                 f"- **DU-176 Maps 窗口**：status=`{gws.get('maps_status')}`，`{gws.get('maps_window_mib')} MiB`，"
                 f"clients=`{sorted((gws.get('slots') or {}).keys())}`"
+                + (f"，`{_note}`" if (_note := _live_probe_note(gws)) else "")
             )
     ssg = doc.get("safari_sync_guard")
     if isinstance(ssg, dict) and (ssg.get("status") != "ABSENT" or ssg.get("error3_count", 0) > 0):

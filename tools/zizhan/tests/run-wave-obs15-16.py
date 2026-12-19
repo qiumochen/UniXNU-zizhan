@@ -231,12 +231,13 @@ class RunWaveObs1516Tests(unittest.TestCase):
         )
 
     def test_phase101a_gate7_anti_false_green_negatives_and_4way_rois(self) -> None:
-        # 1) Raw 2160x1916 32-pt (64 px) pull coordinates across all 4 orientations
-        self.assertEqual(self.mod.WORI4_CC_PULL_SWIPE, (64, 360, 1040, 360))
-        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[4]["pull"][0], 64)
-        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[1]["pull"][1], 64)
-        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[3]["pull"][0], 2095)
-        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[2]["pull"][1], 1851)
+        # 1) Raw 2160x1916 20-pt (40 px) status-bar hotzone pull coordinates across all 4 orientations
+        #    (18.88 pt legacy EDGE_TOP < 20 pt < 24 pt iPadOS status bar)
+        self.assertEqual(self.mod.WORI4_CC_PULL_SWIPE, (40, 180, 640, 180))
+        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[4]["pull"], (40, 180, 640, 180))
+        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[1]["pull"], (1800, 40, 1800, 640))
+        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[3]["pull"], (2119, 1736, 1519, 1736))
+        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[2]["pull"], (360, 1875, 360, 1275))
 
         # 2) Rotated ROI quadrant check for all 4 orientations
         with tempfile.TemporaryDirectory() as td:

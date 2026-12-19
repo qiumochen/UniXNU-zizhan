@@ -217,7 +217,16 @@ int main(void) {
     assert(zizhan_hid_edge_tip_legacy_enabled("zizhan_edge_tip_legacy=1") == 1);
     assert(zizhan_hid_edge_tip_legacy_enabled("zizhan_edge_tip_legacy=1 zizhan_edge_tip_legacy=0") == 0);
 
-    /* 32 pt from all 4 physical edges MUST trigger edge tip on unfolded panel (legacy failed on ny=32/958!) */
+    /* 20 pt (status-bar hotzone, > legacy 18.88 pt EDGE_TOP) & 32 pt from all 4 edges MUST trigger on unfolded */
+    const double x20 = 20.0 / 1080.0;
+    const double y20 = 20.0 / 958.0;
+    assert(zizhan_touch_is_edge(x20, 0.5, 0, 0) == 1);
+    assert(zizhan_touch_is_edge(0.5, y20, 0, 0) == 1);
+    assert(zizhan_touch_is_edge(1.0 - x20, 0.5, 0, 0) == 1);
+    assert(zizhan_touch_is_edge(0.5, 1.0 - y20, 0, 0) == 1);
+    /* Legacy EDGE_TOP (16/812 = 18.88 pt) strictly FAILS at 20 pt on ny=20/958! */
+    assert(zizhan_touch_is_edge(0.5, y20, 0, 1) == 0);
+
     const double x32 = 32.0 / 1080.0;
     const double y32 = 32.0 / 958.0;
     assert(zizhan_touch_is_edge(x32, 0.5, 0, 0) == 1);        /* wori=4 top edge (x=32 pt) */
@@ -236,6 +245,31 @@ int main(void) {
     assert(zizhan_touch_is_edge(0.5, y32, 1, 0) == 0);
     assert(zizhan_touch_is_edge(0.5, 0.01, 1, 0) == 1);
 
-    printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry + DU-501 extremes + DU-531 typed compass + Phase101A seed/edge OK)\n");
+    /* Phase 101C: Darwin notify handshake state machine (5->4 edge, real tilt permanently yields, lid=1 never fires). */
+    ZizhanUnfoldedSeedState st = {0, 0, 0, 0u};
+    assert(zizhan_hid_seed_should_fire(&st, 1, 0, 0) == 1);
+    assert(zizhan_hid_seed_should_fire(&st, 0, 0, 0) == 0); /* rollback switch disables */
+    assert(zizhan_hid_seed_should_fire(&st, 1, 1, 0) == 0); /* folded outer cover never fires */
+    assert(zizhan_hid_seed_should_fire(&st, 1, 0, 1) == 0); /* orient test mode never fires */
+    /* Brief FaceUp deferral after 5->4 handshake never blocks real tilts 1..4 */
+    st.hold_faceup_samples = 2u;
+    assert(zizhan_hid_seed_should_defer_flat(&st, 1) == 0);
+    assert(zizhan_hid_seed_should_defer_flat(&st, 5) == 1);
+    assert(zizhan_hid_seed_should_defer_flat(&st, 5) == 1);
+    assert(zizhan_hid_seed_should_defer_flat(&st, 5) == 0); /* budget exhausted -> FaceUp passes */
+    /* Handshake cap at 3 */
+    st.handshakes_done = 3;
+    assert(zizhan_hid_seed_should_fire(&st, 1, 0, 0) == 0);
+    st.handshakes_done = 1;
+    /* Observing FaceUp=5 does NOT mark real tilt; observing 1..4 permanently yields */
+    zizhan_hid_seed_observe_tilt(&st, 5);
+    assert(st.seen_real_tilt == 0 && zizhan_hid_seed_should_fire(&st, 1, 0, 0) == 1);
+    st.hold_faceup_samples = 5u;
+    zizhan_hid_seed_observe_tilt(&st, 3);
+    assert(st.seen_real_tilt == 1 && st.hold_faceup_samples == 0u);
+    assert(zizhan_hid_seed_should_fire(&st, 1, 0, 0) == 0);
+    assert(zizhan_hid_seed_should_defer_flat(&st, 5) == 0);
+
+    printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry + DU-501 extremes + DU-531 typed compass + Phase101A/C seed/edge OK)\n");
     return 0;
 }

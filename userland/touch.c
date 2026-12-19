@@ -694,8 +694,13 @@ sensors_thread(void *unused)
     /* zizhan_orient_test=1: report the orientations 0..6 in turn, about 10 s each, whatever the accelerometer says */
     const int orientation_test=strstr(args,"zizhan_orient_test=1")!=NULL;
     ZizhanOrientFilter orient_filter = {0, 0, 0};
+    ZizhanUnfoldedSeedState seed_st = {0, 0, 0, 0u};
     int last_held=-1;
-    /* Phase 101A: Seed unfolded upright orientation (usage 104 -> wori=4) immediately after the
+    int sb_ready_tok=-1;
+    if (want_unfolded_seed && !orientation_test) {
+        (void)notify_register_check(ZIZHAN_SB_ORIENT_READY_NOTIFY, &sb_ready_tok);
+    }
+    /* Phase 101A/101C: Seed unfolded upright orientation (usage 104 -> wori=4) immediately after the
      * virtual orientation service opens and BEFORE blocking on /dev/zizhan-sensors (18-50s SLPI
      * SUID enumeration window). Never seeds while folded (lid_closed != 0). */
     const int init_lid_closed = zizhan_touch_lid_closed();
@@ -710,10 +715,30 @@ sensors_thread(void *unused)
     for (unsigned i=0;i<2400 && device<0;i++) {
         device=open("/dev/zizhan-sensors",O_RDONLY);
         if (device<0) {
-            /* Re-seed once at ~4s while waiting for SLPI so late-subscribing SpringBoard receives wori=4. */
-            if (i == 16u && held && init_seed_ori > 0 && zizhan_touch_lid_closed() == 0) {
-                const Boolean sent = zizhan_dispatch_orient_event(held, mach_absolute_time(), init_seed_ori);
-                say("Zizhan sensors HID: unfolded seed re-dispatch -> %d sent=%d\n", init_seed_ori, sent);
+            int sb_ready_hit = 0;
+            if (sb_ready_tok != -1) {
+                int chk = 0;
+                if (notify_check(sb_ready_tok, &chk) == NOTIFY_STATUS_OK && chk != 0) {
+                    sb_ready_hit = 1;
+                }
+            }
+            const int fallback_hit = (i == 40u && !seed_st.fallback_done && seed_st.handshakes_done == 0);
+            if ((sb_ready_hit || fallback_hit) && held &&
+                zizhan_hid_seed_should_fire(&seed_st, want_unfolded_seed, zizhan_touch_lid_closed(), orientation_test)) {
+                if (last_held != 5) {
+                    (void)zizhan_dispatch_orient_event(held, mach_absolute_time(), 5);
+                    usleep(60000);
+                }
+                const Boolean sent = zizhan_dispatch_orient_event(held, mach_absolute_time(), 4);
+                zizhan_orient_filter_seed(&orient_filter, 4);
+                last_held = 4;
+                seed_st.handshakes_done++;
+                if (fallback_hit) {
+                    seed_st.fallback_done = 1;
+                }
+                seed_st.hold_faceup_samples = 6u;
+                say("Zizhan sensors HID: unfolded handshake 5->4 sent=%d (trigger=%s n=%d)\n",
+                    sent, sb_ready_hit ? "sb_ready" : "wait_fallback", seed_st.handshakes_done);
             }
             usleep(250000);
         }
@@ -831,17 +856,57 @@ sensors_thread(void *unused)
         if (!IOHIDVirtualServiceClientDispatchEvent(accel,event)) refused++;
         CFRelease(event);
         const int now_held=orientation_test?(int)(count/500%7):zizhan_orient_filter_step(&orient_filter,x,y,z,orient_low_tilt);
+        if (!orientation_test) {
+            /* Only mark real tilt when filter actually changes to a tilted orientation (not the initial seed). */
+            if (now_held != last_held && now_held >= 1 && now_held <= 4) {
+                zizhan_hid_seed_observe_tilt(&seed_st, now_held);
+            }
+            /* Phase 101C: Poll SpringBoard readiness handshake (and ~10s fallback if flat) while no real tilt seen. */
+            int sb_ready_hit = 0;
+            if (sb_ready_tok != -1 && !seed_st.seen_real_tilt && seed_st.handshakes_done < 3 && (count % 8u) == 0u) {
+                int chk = 0;
+                if (notify_check(sb_ready_tok, &chk) == NOTIFY_STATUS_OK && chk != 0) {
+                    sb_ready_hit = 1;
+                }
+            }
+            const int fallback_hit = (!seed_st.seen_real_tilt && !seed_st.fallback_done && seed_st.handshakes_done == 0 && count == 400u);
+            if ((sb_ready_hit || fallback_hit) && held &&
+                zizhan_hid_seed_should_fire(&seed_st, want_unfolded_seed, zizhan_touch_lid_closed(), orientation_test)) {
+                if (last_held != 5) {
+                    (void)zizhan_dispatch_orient_event(held, sample.time, 5);
+                    usleep(60000);
+                }
+                const Boolean sent = zizhan_dispatch_orient_event(held, mach_absolute_time(), 4);
+                zizhan_orient_filter_seed(&orient_filter, 4);
+                last_held = 4;
+                seed_st.handshakes_done++;
+                if (fallback_hit) {
+                    seed_st.fallback_done = 1;
+                }
+                seed_st.hold_faceup_samples = 6u;
+                say("Zizhan sensors HID: unfolded handshake 5->4 sent=%d (trigger=%s n=%d)\n",
+                    sent, sb_ready_hit ? "sb_ready" : "sample_fallback", seed_st.handshakes_done);
+            }
+        }
         if (held && now_held!=last_held && (now_held || orientation_test)) {
-            /* CoreMotion's CLOrientationNotifier::onIohidEvent takes field 0xa0004 of an orientation event and accepts
-             * 100..106: 100 + the orientation (0 unknown, 1 portrait ... 6 face down); anything else is "invalid" */
-            const Boolean sent = zizhan_dispatch_orient_event(held, sample.time, now_held);
-            say("Zizhan sensors HID: orientation %d -> %d sent=%d\n",last_held,now_held,sent);
-            last_held=now_held;
+            if (!orientation_test && zizhan_hid_seed_should_defer_flat(&seed_st, now_held)) {
+                /* Hold wori=4 briefly right after 5->4 handshake while flat on desk; real tilts bypass this. */
+                zizhan_orient_filter_seed(&orient_filter, 4);
+            } else {
+                /* CoreMotion's CLOrientationNotifier::onIohidEvent takes field 0xa0004 of an orientation event and accepts
+                 * 100..106: 100 + the orientation (0 unknown, 1 portrait ... 6 face down); anything else is "invalid" */
+                const Boolean sent = zizhan_dispatch_orient_event(held, sample.time, now_held);
+                say("Zizhan sensors HID: orientation %d -> %d sent=%d\n",last_held,now_held,sent);
+                last_held=now_held;
+            }
         }
         if (count<4 || count%500==0) {
             say("Zizhan sensors HID: accel #%u %.3f %.3f %.3f g (refused %u)\n",count,x,y,z,refused);
         }
         count++;
+    }
+    if (sb_ready_tok != -1) {
+        (void)notify_cancel(sb_ready_tok);
     }
     if (compass) {IOHIDVirtualServiceClientRemove(compass);CFRelease(compass);}
     if (gyro) {IOHIDVirtualServiceClientRemove(gyro);CFRelease(gyro);}

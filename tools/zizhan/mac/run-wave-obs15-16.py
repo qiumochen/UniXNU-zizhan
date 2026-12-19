@@ -51,10 +51,18 @@ MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 
 # Raw unrotated 2160x1916 ZizhanDebugBridge inner-panel coordinates (1 pt = 2 px):
-# Phase 101A Gate #7 uses 32 pt (64 px) edge start offsets across all 4 orientations
-# to verify symmetric 42 pt DIGITIZER_FROM_EDGE_TIP (0x800) hotzones under real finger starts.
-# wori=4 (upright unfolded): visual top edge is raw x=0; visual top-right is raw top-left quadrant.
-WORI4_CC_PULL_SWIPE = (64, 360, 1040, 360)
+# Phase 101C Gate #7 calibrates all 4 Control Center pull starts to 20 pt (40 px) from each
+# orientation's visual top edge: strictly INSIDE the iPadOS 18 24 pt (48 px) status-bar edge
+# hotzone (avoids triggering Spotlight at 32 pt), yet strictly ABOVE the legacy 18.88 pt
+# touch.c EDGE_TOP regression threshold (18.88 pt < 20 pt < 24 pt).
+#
+# Verified against live 22H374 4-orientation captures (battery 99% = visual top-right corner):
+#   Let (W, H) = (2160, 1916), visual top-right status bar offset = (u_from_right, d_from_top = 40):
+#   - wori=1 (0 deg,   fb top=y=0,   right=x=2159): (fb_x, fb_y) = (W - u, d)   -> (1800, 40) -> (1800, 640), quad="tr"
+#   - wori=4 (90 CCW,  fb top=x=0,   right=y=0):    (fb_x, fb_y) = (d, u)       -> (40, 180)  -> (640, 180),  quad="tl"
+#   - wori=3 (90 CW,   fb top=x=2159,right=y=1915): (fb_x, fb_y) = (W-1-d, H-u) -> (2119,1736)-> (1519,1736), quad="br"
+#   - wori=2 (180 deg, fb top=y=1915,right=x=0):    (fb_x, fb_y) = (u, H-1-d)   -> (360, 1875)-> (360, 1275), quad="bl"
+WORI4_CC_PULL_SWIPE = (40, 180, 640, 180)
 # Measured directly on 22H374 wori=4 scale=2 screenshot (292, 321) -> raw (584, 642).
 WORI4_ORIENT_LOCK_TAP = (584, 642)
 # Visual swipe UP in wori=4 maps to raw right-to-left swipe across the Control Center panel.
@@ -62,16 +70,12 @@ WORI4_CC_PAGE2_SWIPE = (1500, 500, 400, 500)
 # Empty blurred backdrop well outside Control Center tiles in wori=4 (raw 2160x1916) to dismiss CC.
 WORI4_CC_DISMISS_TAP = (1750, 1500)
 
-# Phase 101A Gate #7 4-orientation Control Center 32 pt (64 px) pull/dismiss spec in raw 2160x1916 px:
-#   wori=4: top=raw x=0   (pull right from x0=64),   visual top-right = raw top-left quadrant
-#   wori=1: top=raw y=0   (pull down from y0=64),    visual top-right = raw top-right quadrant
-#   wori=3: top=raw x=2159(pull left from x0=2095),  visual top-right = raw bottom-right quadrant
-#   wori=2: top=raw y=1915(pull up from y0=1851),    visual top-right = raw bottom-left quadrant
+# Phase 101C Gate #7 4-orientation Control Center 20 pt (40 px) pull/dismiss spec in raw 2160x1916 px:
 CC_4WAY_PULL_SPEC: dict[int, dict[str, Any]] = {
-    4: {"pull": (64, 360, 1040, 360), "dismiss": (1750, 1500), "quadrant": "tl"},
-    1: {"pull": (1800, 64, 1800, 960), "dismiss": (400, 1500), "quadrant": "tr"},
-    3: {"pull": (2095, 1556, 1120, 1556), "dismiss": (400, 400), "quadrant": "br"},
-    2: {"pull": (360, 1851, 360, 960), "dismiss": (1750, 400), "quadrant": "bl"},
+    4: {"pull": (40, 180, 640, 180), "dismiss": (1750, 1500), "quadrant": "tl"},
+    1: {"pull": (1800, 40, 1800, 640), "dismiss": (400, 1500), "quadrant": "tr"},
+    3: {"pull": (2119, 1736, 1519, 1736), "dismiss": (400, 400), "quadrant": "br"},
+    2: {"pull": (360, 1875, 360, 1275), "dismiss": (1750, 400), "quadrant": "bl"},
 }
 REQUIRED_CC_4WAY_ORIS: tuple[int, ...] = (4, 1, 3, 2)
 

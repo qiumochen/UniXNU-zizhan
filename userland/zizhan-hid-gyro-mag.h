@@ -193,6 +193,59 @@ static inline int zizhan_hid_edge_tip_legacy_enabled(const char *bootargs)
     return 0;
 }
 
+#define ZIZHAN_SB_ORIENT_READY_NOTIFY "dev.unixnu.zizhan.sb_orient_ready"
+
+/* Phase 101C (OBS-15): Deterministic unfolded cold-boot seed handshake state machine.
+ * Prevents CoreMotion CLOrientationNotifier deduplication (via 5 -> 60ms -> 4 transition when
+ * SpringBoard posts dev.unixnu.zizhan.sb_orient_ready) and permanently yields once any real
+ * gravity tilt (1..4) is observed or whenever the phone is folded (lid_closed != 0). */
+typedef struct {
+    int seen_real_tilt;
+    int handshakes_done;
+    int fallback_done;
+    unsigned hold_faceup_samples;
+} ZizhanUnfoldedSeedState;
+
+static inline int zizhan_hid_seed_should_fire(const ZizhanUnfoldedSeedState *st,
+                                              int seed_enabled,
+                                              int lid_closed,
+                                              int orient_test)
+{
+    if (!st || !seed_enabled || lid_closed != 0 || orient_test != 0) {
+        return 0;
+    }
+    if (st->seen_real_tilt || st->handshakes_done >= 3) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline void zizhan_hid_seed_observe_tilt(ZizhanUnfoldedSeedState *st, int now_held)
+{
+    if (!st) {
+        return;
+    }
+    if (now_held >= 1 && now_held <= 4) {
+        st->seen_real_tilt = 1;
+        st->hold_faceup_samples = 0u;
+    }
+}
+
+/* Decide whether a FaceUp/FaceDown (5/6) transition should be briefly deferred right after a
+ * handshake 5 -> 4 dispatch so SpringBoard completes rotation to wori=4 cleanly. Real tilts
+ * (1..4) are NEVER suppressed. */
+static inline int zizhan_hid_seed_should_defer_flat(ZizhanUnfoldedSeedState *st, int now_held)
+{
+    if (!st || st->seen_real_tilt) {
+        return 0;
+    }
+    if ((now_held == 5 || now_held == 6) && st->hold_faceup_samples > 0u) {
+        st->hold_faceup_samples--;
+        return 1;
+    }
+    return 0;
+}
+
 /* Return initial HID device orientation usage offset (4 = UIDeviceOrientationLandscapeRight ->
  * UIInterfaceOrientationLandscapeLeft wori=4) on unfolded inner panel, or 0 when disabled or folded. */
 static inline int zizhan_hid_initial_seed_orient(int seed_enabled, int lid_closed)

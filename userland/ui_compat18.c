@@ -4864,31 +4864,20 @@ static void zizhan_sb_window_tree_oris(long *home_ori_out, int *home_vis_out,
         *cc_ori_out=cc_ori;
     }
 }
-static int zizhan_sb_sync_active_orientation(long target_ori)
+static void zizhan_cc_sync_window_orientation(id main_vc);
+
+static uint64_t zizhan_monotonic_ms_now(void)
 {
-    if(target_ori<1L || target_ori>4L) {
-        return 0;
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
     }
-    Class app_cls=objc_lookUpClass("UIApplication");
-    SEL s_shared=sel_registerName("sharedApplication");
-    id app=(app_cls && method_abi(class_getClassMethod(app_cls,s_shared),"@",0,""))?
-        ((id(*)(Class,SEL))objc_msgSend)(app_cls,s_shared):nil;
-    if(!app) {
-        return 0;
+    if (tb.denom == 0) {
+        return 0ull;
     }
-    Class acls=object_getClass(app);
-    SEL s_note_dur=sel_registerName("noteInterfaceOrientationChanged:duration:logMessage:");
-    if(method_abi(class_getInstanceMethod(acls,s_note_dur),"v",3,"qd@")) {
-        ((void(*)(id,SEL,long,double,id))objc_msgSend)(app,s_note_dur,target_ori,0.0,(id)CFSTR("zizhan-orient-sync"));
-        return 1;
-    }
-    SEL s_note=sel_registerName("noteInterfaceOrientationChanged:logMessage:");
-    if(method_abi(class_getInstanceMethod(acls,s_note),"v",2,"q@")) {
-        ((void(*)(id,SEL,long,id))objc_msgSend)(app,s_note,target_ori,(id)CFSTR("zizhan-orient-sync"));
-        return 1;
-    }
-    return 0;
+    return (mach_absolute_time() * tb.numer / tb.denom) / 1000000ull;
 }
+
 static void zizhan_log_orient_status(const char *tag)
 {
     int locked=-1;
@@ -4925,8 +4914,9 @@ static void cover_orient_lock_watch(void *unused)
     static int unlock_fold_ori_enabled=-1;
     static int unfolded_seed_enabled=-1;
     static int fast_poll=-1;
-    static long last_sync_from=-1L, last_sync_to=-1L;
-    static unsigned sync_pair_tries=0u;
+    static unsigned sb_ready_posts=0u;
+    static uint64_t last_sb_ready_ms=0ull;
+    static long last_cc_synced_ori=-1L;
     if(fast_poll<0) {
         fast_poll=boot_option("zizhan_cover_fast_poll=1")?1:0;
     }
@@ -4938,40 +4928,14 @@ static void cover_orient_lock_watch(void *unused)
     }
     const int q=zizhan_cam_ctl_query_fast();
     const int closed=(int)(((uint32_t)q>>6)&1u);
-    /* P1-6: In normal unfolded inner-screen steady state (after boot self-heal & boot seed complete),
-     * skip heavy fold-lock ObjC reflection unless unfolded orientation sync detects a split-brain. */
+    /* P1-6 / Phase 101C: In normal unfolded inner-screen steady state (after boot self-heal &
+     * boot seed complete), skip heavy fold-lock ObjC reflection and only keep SBControlCenterWindow
+     * synchronized whenever activeInterfaceOrientation changes. */
     if(boot_heal_done && boot_seed_done && !closed && !was_closed && !saved_state) {
-        if(unfolded_seed_enabled) {
-            int locked_now=0;
-            long lock_ori_now=0;
-            zizhan_query_lock_manager(&locked_now,&lock_ori_now);
-            if(!locked_now) {
-                long home_ori=-1L, sb_ori=-1L, cc_ori=-1L;
-                int home_vis=0;
-                zizhan_sb_window_tree_oris(&home_ori,&home_vis,&sb_ori,&cc_ori,0);
-                long active_ori=zizhan_sb_active_orientation();
-                long dev_ori=zizhan_sb_device_orientation();
-                long sync_to=zizhan_sb_orient_sync_target(
-                    unfolded_seed_enabled,closed,locked_now,dev_ori,active_ori,home_ori,home_vis,boot_seed_done);
-                if(sync_to>=1L && sync_to<=4L) {
-                    if(active_ori!=last_sync_from || sync_to!=last_sync_to) {
-                        last_sync_from=active_ori;
-                        last_sync_to=sync_to;
-                        sync_pair_tries=0u;
-                    }
-                    if(sync_pair_tries<2u) {
-                        sync_pair_tries++;
-                        if(zizhan_sb_sync_active_orientation(sync_to)) {
-                            fprintf(stderr,"Zizhan scene18: synced active_ori %ld -> %ld (dev=%ld home=%ld sb=%ld boot_seed=%d)\n",
-                                active_ori,sync_to,dev_ori,home_ori,sb_ori,boot_seed_done);
-                        }
-                    }
-                } else {
-                    sync_pair_tries=0u;
-                    last_sync_from=-1L;
-                    last_sync_to=-1L;
-                }
-            }
+        long active_ori=zizhan_sb_active_orientation();
+        if(active_ori>=1L && active_ori<=4L && active_ori!=last_cc_synced_ori) {
+            zizhan_cc_sync_window_orientation(nil);
+            last_cc_synced_ori=active_ori;
         }
         const int64_t delay_ns=(fast_poll?300:1500)*(int64_t)NSEC_PER_MSEC;
         dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,delay_ns),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
@@ -5047,42 +5011,39 @@ static void cover_orient_lock_watch(void *unused)
             zizhan_flag_unlink(ZIZHAN_FOLD_ORIENT_LOCK_FLAG);
             fprintf(stderr,"Zizhan scene18: cover unfolded -> restored user lock=%d\n",act-10);
         }
-        if(!closed && unfolded_seed_enabled) {
+        /* Phase 101C: Darwin notify handshake with backboardd sensors_thread so unfolded cold boot
+         * resting flat on a desk receives a fresh 5 -> 4 HID orientation edge AFTER SpringBoard
+         * has subscribed to CoreMotion. Never fires while folded or user-locked. */
+        long active_ori=zizhan_sb_active_orientation();
+        if(!closed && unfolded_seed_enabled && !boot_seed_done) {
             if(has_locked) {
                 locked=(int)((BOOL(*)(id,SEL))objc_msgSend)(lm,s_locked);
             }
-            if(!locked) {
-                long home_ori=-1L, sb_ori=-1L, cc_ori=-1L;
-                int home_vis=0;
-                zizhan_sb_window_tree_oris(&home_ori,&home_vis,&sb_ori,&cc_ori,0);
-                long active_ori=zizhan_sb_active_orientation();
-                long dev_ori=zizhan_sb_device_orientation();
-                long sync_to=zizhan_sb_orient_sync_target(
-                    unfolded_seed_enabled,closed,locked,dev_ori,active_ori,home_ori,home_vis,boot_seed_done);
-                if(sync_to>=1L && sync_to<=4L) {
-                    if(active_ori!=last_sync_from || sync_to!=last_sync_to) {
-                        last_sync_from=active_ori;
-                        last_sync_to=sync_to;
-                        sync_pair_tries=0u;
-                    }
-                    if(sync_pair_tries<2u) {
-                        sync_pair_tries++;
-                        if(zizhan_sb_sync_active_orientation(sync_to)) {
-                            fprintf(stderr,"Zizhan scene18: synced active_ori %ld -> %ld (dev=%ld home=%ld sb=%ld boot_seed=%d)\n",
-                                active_ori,sync_to,dev_ori,home_ori,sb_ori,boot_seed_done);
-                        }
-                    }
-                    if(!boot_seed_done && zizhan_sb_active_orientation()==sync_to) {
-                        boot_seed_done=1;
-                    }
-                } else if(!boot_seed_done && active_ori>=1L && active_ori<=4L && active_ori!=1L) {
+            if(locked) {
+                boot_seed_done=1;
+            } else if(active_ori==4L || (active_ori>=2L && active_ori<=4L)) {
+                boot_seed_done=1;
+            } else if(active_ori==1L) {
+                const uint64_t now_ms=zizhan_monotonic_ms_now();
+                if(sb_ready_posts<2u && (sb_ready_posts==0u || (now_ms>=last_sb_ready_ms && (now_ms-last_sb_ready_ms)>=3000ull))) {
+                    sb_ready_posts++;
+                    last_sb_ready_ms=now_ms;
+                    (void)notify_post("dev.unixnu.zizhan.sb_orient_ready");
+                    long home_ori=-1L, sb_ori=-1L, cc_ori=-1L;
+                    int home_vis=0;
+                    zizhan_sb_window_tree_oris(&home_ori,&home_vis,&sb_ori,&cc_ori,0);
+                    fprintf(stderr,"Zizhan scene18: posted sb_orient_ready #%u (active_ori=%ld dev=%ld home=%ld sb=%ld)\n",
+                        sb_ready_posts,active_ori,zizhan_sb_device_orientation(),home_ori,sb_ori);
+                } else if(sb_ready_posts>=2u && now_ms>=last_sb_ready_ms && (now_ms-last_sb_ready_ms)>=3000ull) {
                     boot_seed_done=1;
                 }
-            } else {
-                boot_seed_done=1;
             }
         } else if(!unfolded_seed_enabled) {
             boot_seed_done=1;
+        }
+        if(active_ori>=1L && active_ori<=4L && active_ori!=last_cc_synced_ori) {
+            zizhan_cc_sync_window_orientation(nil);
+            last_cc_synced_ori=active_ori;
         }
     }
     const int64_t next_ns=((!boot_heal_done || (!closed && !boot_seed_done) || closed || fast_poll)?300:1500)*(int64_t)NSEC_PER_MSEC;

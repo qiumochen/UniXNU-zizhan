@@ -84,6 +84,9 @@ def main():
     if 'HAVE_SYSCONF && !DETECT_OS_APPLE' not in os_misc.read_text():
         subprocess.run(['git', 'apply', str(ROOT / 'patches/mesa/0005-zizhan-darwin-os-misc-sysctl.patch')],
                        cwd=a.mesa, check=True)
+    if 'darwin_drain_for_pressure' not in backend.read_text():
+        subprocess.run(['git', 'apply', str(ROOT / 'patches/mesa/0006-zizhan-darwin-bo-pressure-drain.patch')],
+                       cwd=a.mesa, check=True)
     abi=a.abi_directory/'NativeAdrenoABI.h'
     if 'NativeAdrenoMethodSubmitBatch' not in abi.read_text():
         raise SystemExit('Use the Pong ABI header with negotiated 128-IB submissions: '+str(abi))

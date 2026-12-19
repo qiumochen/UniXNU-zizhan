@@ -69,6 +69,7 @@ def check_u01_mesa_sysctl() -> None:
     assert "+#include <sys/sysctl.h>" in t05
     assert "MIN2(fallback, info->va_size)" in t05
     assert "0005-zizhan-darwin-os-misc-sysctl.patch" in turnip_py
+    assert "0006-zizhan-darwin-bo-pressure-drain.patch" in turnip_py
     assert "HAVE_SYSCONF && !DETECT_OS_APPLE" in turnip_py
 
     # build-pong-turnip.py: ninja parallelism is bounded by PONG_NINJA_JOBS (<= 4) and
@@ -677,6 +678,246 @@ int main(void) {
         subprocess.run([str(bin_p)], check=True, timeout=15)
 
 
+# ---------------------------------------------------------------- 0006 pressure drain
+
+P0006 = "patches/mesa/0006-zizhan-darwin-bo-pressure-drain.patch"
+
+PRESSURE_DRAIN_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef int kern_return_t;
+typedef int VkResult;
+enum { KERN_SUCCESS = 0, kIOReturnNoMemory = 0x2bd, kIOReturnNoResources = 0x2be, kIOReturnNoSpace = 0x2bc,
+       kIOReturnBusy = 0x2d5, kIOReturnBadArgument = 0x2c2 };
+enum { VK_SUCCESS = 0, VK_TIMEOUT = 2, VK_ERROR_DEVICE_LOST = -4 };
+#define MESA_TRACE_FUNC() do { } while (0)
+
+struct darwin_retire_state {
+   pthread_mutex_t lock;
+   unsigned head, count;
+   VkResult failure;
+   uint64_t enqueued, reaped, pressure_waits, pressure_drains;
+};
+struct tu_device { void *darwin_retire; };
+
+static struct darwin_retire_state *g_retire;
+static int g_reap_calls, g_wait_calls;
+static uint64_t g_last_timeout_ns;
+static VkResult g_wait_result;
+static unsigned g_wait_internal_reap, g_sweep_reap;
+
+static void do_reap(unsigned n) {
+   if (n > g_retire->count) { n = g_retire->count; }
+   g_retire->count -= n;
+   g_retire->reaped += n;
+}
+
+static VkResult darwin_reap_locked(struct tu_device *, struct darwin_retire_state *retire) {
+   /* the real sweep runs under retire->lock */
+   assert(pthread_mutex_trylock(&retire->lock) == EBUSY);
+   ++g_reap_calls;
+   do_reap(g_sweep_reap);
+   return VK_SUCCESS;
+}
+
+/* mock of the real darwin_wait_idle_for(): a successful wait re-enters darwin_collect_retired(),
+ * which takes retire->lock itself - so the drain must have released it before waiting. */
+static VkResult darwin_wait_idle_for(struct tu_device *, uint64_t timeout_ns) {
+   assert(pthread_mutex_trylock(&g_retire->lock) == 0);
+   pthread_mutex_unlock(&g_retire->lock);
+   ++g_wait_calls;
+   g_last_timeout_ns = timeout_ns;
+   if (g_wait_result == VK_SUCCESS) {
+      pthread_mutex_lock(&g_retire->lock);
+      do_reap(g_wait_internal_reap);
+      pthread_mutex_unlock(&g_retire->lock);
+   }
+   return g_wait_result;
+}
+
+//@@BLOCK@@
+
+static void reset(unsigned count, VkResult failure, VkResult wait_result, unsigned internal, unsigned sweep) {
+   g_retire->count = count; g_retire->failure = failure; g_retire->reaped = 0; g_retire->pressure_drains = 0;
+   g_reap_calls = g_wait_calls = 0; g_last_timeout_ns = 0;
+   g_wait_result = wait_result; g_wait_internal_reap = internal; g_sweep_reap = sweep;
+}
+
+int main(void) {
+   struct darwin_retire_state st = {};
+   pthread_mutex_init(&st.lock, NULL);
+   g_retire = &st;
+   struct tu_device dev = { &st };
+
+   /* nothing retired: no wait, no sweep, no counter, nothing to retry for */
+   reset(0, VK_SUCCESS, VK_SUCCESS, 0, 0);
+   assert(!darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 0 && g_reap_calls == 0 && st.pressure_drains == 0);
+
+   /* a failed (device-lost) queue is never waited on */
+   reset(4, VK_ERROR_DEVICE_LOST, VK_SUCCESS, 4, 4);
+   assert(!darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 0 && g_reap_calls == 0 && st.pressure_drains == 0 && st.count == 4);
+
+   /* retired BOs complete during the bounded wait and the sweep reclaims them */
+   reset(3, VK_SUCCESS, VK_SUCCESS, 0, 3);
+   assert(darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 1 && g_reap_calls == 1 && st.pressure_drains == 1 && st.count == 0 && st.reaped == 3);
+   assert(g_last_timeout_ns == DARWIN_PRESSURE_DRAIN_NS && g_last_timeout_ns <= 200000000ull);
+
+   /* the wait itself reaped (dw_wait_fence_locked_free -> darwin_collect_retired): still progress */
+   reset(2, VK_SUCCESS, VK_SUCCESS, 2, 0);
+   assert(darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 1 && st.count == 0 && st.pressure_drains == 1);
+
+   /* GPU still busy after the bounded wait: counted, swept once, nothing reclaimed -> no retry */
+   reset(2, VK_SUCCESS, VK_TIMEOUT, 0, 0);
+   assert(!darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 1 && g_reap_calls == 1 && st.pressure_drains == 1 && st.count == 2);
+
+   /* fence wait error (device lost inside the wait): no sweep, no retry */
+   reset(2, VK_SUCCESS, VK_ERROR_DEVICE_LOST, 0, 2);
+   assert(!darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 1 && g_reap_calls == 0 && st.count == 2);
+
+   /* only genuine resource pressure codes qualify for a retry */
+   assert(darwin_kr_is_pressure(kIOReturnNoMemory) && darwin_kr_is_pressure(kIOReturnNoResources) &&
+          darwin_kr_is_pressure(kIOReturnNoSpace));
+   assert(!darwin_kr_is_pressure(KERN_SUCCESS) && !darwin_kr_is_pressure(kIOReturnBusy) &&
+          !darwin_kr_is_pressure(kIOReturnBadArgument));
+
+   /* the lock is released after every path */
+   assert(pthread_mutex_trylock(&st.lock) == 0);
+   pthread_mutex_unlock(&st.lock);
+   return 0;
+}
+"""
+
+
+def check_u03_mesa_pressure_drain() -> None:
+    patch = REPO / P0006
+    text = verify_unified_diff_structure(patch)
+    turnip_py = (REPO / "scripts/build-pong-turnip.py").read_text(encoding="utf-8")
+    assert "0006-zizhan-darwin-bo-pressure-drain.patch" in turnip_py
+    assert "'darwin_drain_for_pressure' not in backend.read_text()" in turnip_py
+    assert turnip_py.index("0005-zizhan-darwin-os-misc-sysctl.patch") < turnip_py.index(
+        "0006-zizhan-darwin-bo-pressure-drain.patch"), "0006 must be applied after 0005"
+
+    added = [ln[1:] for ln in text.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+    removed = [ln[1:] for ln in text.splitlines() if ln.startswith("-") and not ln.startswith("---")]
+    assert [ln for ln in text.splitlines() if ln.startswith("diff --git")] == [
+        "diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc"]
+
+    # Success path untouched: the only lines 0006 removes are the stats field, the 5 s wait_idle
+    # becoming a wrapper over the new bounded variant, and the teardown trace format.
+    assert removed == [
+        "   uint64_t enqueued, reaped, pressure_waits;",
+        "darwin_wait_idle(struct tu_device *dev)",
+        "      return dw_wait_fence_locked_free(dev, last, os_time_get_nano() + 5000000000ull);",
+        "         mesa_logi(\"darwin BO retirement: enqueued=%llu reaped=%llu pending-at-close=%u pressure=%llu\",",
+        "                   retire->count, (unsigned long long)retire->pressure_waits);",
+    ], removed
+    assert "   uint64_t enqueued, reaped, pressure_waits, pressure_drains;" in added
+    assert "   return darwin_wait_idle_for(dev, 5000000000ull);" in added, "darwin_wait_idle keeps its 5 s bound"
+    assert "enum { DARWIN_PRESSURE_DRAIN_NS = 200000000 };" in "\n".join(added)
+
+    # A single-line if must be braced (-Werror=misleading-indentation under GCC 14).
+    for ln in added:
+        stripped = ln.strip()
+        if re.match(r"(?:\} else )?if \(.*\)$", stripped) and not stripped.endswith("{"):
+            raise AssertionError(f"0006: unbraced single-line if: {ln!r}")
+
+    # Exactly one retry per failing step, never a loop: 2 IOVA + 2 BoAlloc/BoImport + 2 BoMap sites.
+    code = [ln for ln in added if not ln.lstrip().startswith(("/*", "*", "//"))]
+    assert not [ln for ln in code if re.search(r"\b(?:while|goto)\b|^\s*for\s*\(|^\s*do\s*\{", ln)], \
+        "0006 must not loop or jump"
+    calls = [ln for ln in code if "darwin_drain_for_pressure(dev)" in ln]
+    assert len(calls) == 6, calls
+    iova_sites = [ln for ln in calls if "VK_ERROR_OUT_OF_DEVICE_MEMORY" in ln]
+    kr_sites = [ln for ln in calls if "darwin_kr_is_pressure(kr)" in ln]
+    assert len(iova_sites) == 2 and len(kr_sites) == 4, calls
+    for ln in kr_sites:
+        assert ln.strip().startswith("if (kr != KERN_SUCCESS && darwin_kr_is_pressure(kr) && darwin_drain_for_pressure(dev)) {")
+    body = "\n".join(added)
+    for what in ("BoAlloc", "BoImport", "BoMap"):
+        n = body.count(f"kr = dw_call(NativeAdrenoMethod{what}, ")
+        assert n == (2 if what == "BoMap" else 1), (what, n)
+    # Every retry block is `if (cond) { reset reply; redo the call; }` and nothing else.
+    retry_blocks = re.findall(
+        r"if \(kr != KERN_SUCCESS && darwin_kr_is_pressure\(kr\) && darwin_drain_for_pressure\(dev\)\) \{\n(.*?)\n   \}\n",
+        body, re.S)
+    assert len(retry_blocks) == 4, len(retry_blocks)
+    for blk in retry_blocks:
+        inner = [x for x in blk.splitlines() if x.strip()]
+        assert len(inner) == 2 and inner[0].strip().endswith("= {};") and "kr = dw_call(" in inner[1], inner
+    assert "darwin_bo_init_dmabuf" not in body, "dmabuf allocates nothing on Darwin; left untouched"
+
+    helper = "\n".join(added)
+    start = helper.index("enum { DARWIN_PRESSURE_DRAIN_NS")
+    fn = helper.index("darwin_drain_for_pressure(struct tu_device *dev)\n{")
+    end = helper.index("\n}\n", fn) + 3
+    block = helper[start:end]
+    assert "darwin_wait_idle_for(dev, DARWIN_PRESSURE_DRAIN_NS)" in block
+    drain_body = block[block.index("darwin_drain_for_pressure(struct tu_device *dev)\n{"):]
+    # empty queue (or failed queue) returns before any wait; the wait runs with retire->lock dropped.
+    assert drain_body.index("retire->count == 0") < drain_body.index("darwin_wait_idle_for")
+    assert drain_body.index("pthread_mutex_unlock(&retire->lock);\n\n   VkResult waited") < drain_body.index(
+        "darwin_wait_idle_for")
+    assert drain_body.count("++retire->pressure_drains;") == 1
+    assert "pthread_mutex_lock(&dw.lock)" not in drain_body, "no new lock order: dw.lock stays inside darwin_wait_idle_for"
+
+    cc = shutil.which("clang++") or shutil.which("g++")
+    if cc is None:
+        print("p0-upstream-gpu 0006: no C++ compiler, skipping the extracted-helper harness")
+        return
+    src = PRESSURE_DRAIN_HARNESS.replace("//@@BLOCK@@", block)
+    with tempfile.TemporaryDirectory(prefix="zizhan-mesa-0006-") as td:
+        td_p = Path(td)
+        (td_p / "drain.cc").write_text(src, encoding="utf-8")
+        san = ["-fsanitize=address,undefined"]
+        subprocess.run([cc, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", *san, str(td_p / "drain.cc"),
+                        "-o", str(td_p / "drain"), "-lpthread"], check=True, timeout=60)
+        subprocess.run([str(td_p / "drain")], check=True, env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"), timeout=20)
+
+    # Retry shape model: each failing step is re-issued at most once, and only after a real reclaim.
+    c_src = r"""
+#include <assert.h>
+static int calls, drains, drain_result, step_rc;
+static int step(void) { ++calls; return step_rc; }
+static int pressure(int rc) { return rc == -1; }
+static int drain(void) { ++drains; return drain_result; }
+static int guarded(void) {
+    int rc = step();
+    if (rc != 0 && pressure(rc) && drain()) {
+        rc = step();
+    }
+    return rc;
+}
+static void run(int rc, int dr, int exp_calls, int exp_drains) {
+    calls = drains = 0; step_rc = rc; drain_result = dr;
+    (void)guarded();
+    assert(calls == exp_calls && drains == exp_drains);
+}
+int main(void) {
+    run(0, 1, 1, 0);   /* success path: no drain, one call */
+    run(-1, 1, 2, 1);  /* pressure + reclaimed: exactly one retry, even though it fails again */
+    run(-1, 0, 1, 1);  /* pressure but nothing reclaimed: no retry */
+    run(-2, 1, 1, 0);  /* non-pressure error: no drain, no retry */
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zizhan-mesa-0006-retry-") as td:
+        td_p = Path(td)
+        (td_p / "retry.c").write_text(c_src, encoding="utf-8")
+        subprocess.run([*find_cc(), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", str(td_p / "retry.c"),
+                        "-o", str(td_p / "retry")], check=True, timeout=30)
+        subprocess.run([str(td_p / "retry")], check=True, timeout=10)
+
+
 # ---------------------------------------------------------------- real-tree apply gate
 
 M2V_BASELINE = "migration/ipados18/baseline/metal2vulkan-local.patch"
@@ -685,7 +926,7 @@ DIFF_GIT_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.M)
 
 
 def patch_stack(baseline: str, subdir: str) -> list[Path]:
-    """Baseline first, then every numbered patch in order (0008..0023 / 0001..0005)."""
+    """Baseline first, then every numbered patch in order (0008..0023 / 0001..0006)."""
     stack = [REPO / baseline] + sorted((REPO / subdir).glob("[0-9][0-9][0-9][0-9]-*.patch"))
     for p in stack:
         assert p.is_file(), f"missing patch {p}"
@@ -768,6 +1009,12 @@ def check_real_mesa_tree(tree: Path) -> None:
         assert "NativeAdrenoMethodSubmitBatch" in backend
         os_misc = (scratch / "src/util/os_misc.c").read_text(encoding="utf-8")
         assert "HAVE_SYSCONF && !DETECT_OS_APPLE" in os_misc
+        # 0006 landed on top of 0003..0005: the helper, six single-retry sites and the bounded wait.
+        assert backend.count("darwin_drain_for_pressure(dev)") == 6
+        assert "static bool\ndarwin_drain_for_pressure(struct tu_device *dev)" in backend
+        assert "darwin_wait_idle_for(dev, DARWIN_PRESSURE_DRAIN_NS)" in backend
+        assert "return darwin_wait_idle_for(dev, 5000000000ull);" in backend
+        assert "pressure_waits, pressure_drains;" in backend
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     print("p0-upstream-gpu real mesa tree gate: PASS")
@@ -783,6 +1030,7 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
     check_u01_mesa_sysctl()
     check_u02_m2v_and_frontend_portable()
+    check_u03_mesa_pressure_drain()
     if args.m2v_tree is not None:
         check_real_m2v_tree(args.m2v_tree)
     if args.mesa_tree is not None:

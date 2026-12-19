@@ -1,0 +1,166 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 8b2cbdc..56322fb 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -67,7 +67,7 @@ struct darwin_retire_state {
+    struct darwin_retired_bo entries[DARWIN_RETIRED_BOS];
+    unsigned head, count;
+    VkResult failure;
+-   uint64_t enqueued, reaped, pressure_waits;
++   uint64_t enqueued, reaped, pressure_waits, pressure_drains;
+ };
+ 
+ static kern_return_t
+@@ -343,6 +343,52 @@ darwin_map_failure(struct tu_device *dev, uint64_t handle, uint64_t iova,
+    return result;
+ }
+ 
++/* ---- pressure drain (0006) ----
++ * Freeing a BO only parks it in the bounded retire queue above: its IOVA, native handle and kernel
++ * VM span stay held until the ring fence captured at free time has passed. When a new BO then hits
++ * a pressure failure (IOVA heap exhausted, or BoAlloc/BoMap refusing for lack of memory or table
++ * space) a microsecond retry cannot succeed. This waits, bounded, for the ring to pass the last
++ * fence and reaps every retired BO that is then complete. Callers retry their step exactly once and
++ * only when this reports that retired storage was actually reclaimed. */
++enum { DARWIN_PRESSURE_DRAIN_NS = 200000000 }; /* 200 ms: a render thread must never stall for seconds */
++
++static VkResult darwin_wait_idle_for(struct tu_device *dev, uint64_t timeout_ns);
++
++static bool
++darwin_kr_is_pressure(kern_return_t kr)
++{
++   return kr == kIOReturnNoMemory || kr == kIOReturnNoResources || kr == kIOReturnNoSpace;
++}
++
++/* Locking: retire->lock is taken only around state reads and the final sweep. The fence wait runs
++ * with it released, exactly like the pressure path of darwin_bo_finish(), because a successful wait
++ * re-enters darwin_collect_retired() which takes retire->lock itself. Never call with retire->lock
++ * or dw.lock held. */
++static bool
++darwin_drain_for_pressure(struct tu_device *dev)
++{
++   MESA_TRACE_FUNC();
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   pthread_mutex_lock(&retire->lock);
++   if (retire->failure != VK_SUCCESS || retire->count == 0) {
++      pthread_mutex_unlock(&retire->lock);
++      return false;
++   }
++   const uint64_t reaped_before = retire->reaped;
++   ++retire->pressure_drains;
++   pthread_mutex_unlock(&retire->lock);
++
++   VkResult waited = darwin_wait_idle_for(dev, DARWIN_PRESSURE_DRAIN_NS);
++
++   pthread_mutex_lock(&retire->lock);
++   if (waited == VK_SUCCESS || waited == VK_TIMEOUT) {
++      darwin_reap_locked(dev, retire);
++   }
++   const bool reclaimed = retire->reaped != reaped_before;
++   pthread_mutex_unlock(&retire->lock);
++   return reclaimed;
++}
++
+ /* ---- buffer objects ---- */
+ 
+ static VkResult
+@@ -362,12 +408,19 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+ 
+    uint64_t iova;
+    VkResult result = darwin_allocate_iova(dev, size, client_iova, flags, &iova);
++   if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && darwin_drain_for_pressure(dev)) {
++      result = darwin_allocate_iova(dev, size, client_iova, flags, &iova);
++   }
+    if (result != VK_SUCCESS)
+       return result;
+ 
+    NativeAdrenoAbiBoAlloc alloc = {.bytes = size, .align_log2 = 12, .contiguous = 0};
+    NativeAdrenoAbiBoAllocReply reply = {};
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
++   if (kr != KERN_SUCCESS && darwin_kr_is_pressure(kr) && darwin_drain_for_pressure(dev)) {
++      reply = {};
++      kr = dw_call(NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
++   }
+    if (kr != KERN_SUCCESS) {
+       darwin_free_iova(dev, iova, size);
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoAlloc failed: 0x%x", kr);
+@@ -382,6 +435,10 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+    };
+    NativeAdrenoAbiBoMapReply mapped = {};
+    kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
++   if (kr != KERN_SUCCESS && darwin_kr_is_pressure(kr) && darwin_drain_for_pressure(dev)) {
++      mapped = {};
++      kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
++   }
+    if (kr != KERN_SUCCESS) {
+       return darwin_map_failure(dev, reply.handle, iova, size, kr);
+    }
+@@ -427,12 +484,19 @@ darwin_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer,
+       return collected;
+    uint64_t iova;
+    VkResult result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
++   if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && darwin_drain_for_pressure(dev)) {
++      result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
++   }
+    if (result != VK_SUCCESS)
+       return result;
+ 
+    NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)pointer, .bytes = size};
+    NativeAdrenoAbiBoAllocReply reply = {};
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
++   if (kr != KERN_SUCCESS && darwin_kr_is_pressure(kr) && darwin_drain_for_pressure(dev)) {
++      reply = {};
++      kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
++   }
+    if (kr != KERN_SUCCESS) {
+       darwin_free_iova(dev, iova, size);
+       return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "BoImport failed: 0x%x", kr);
+@@ -440,6 +504,10 @@ darwin_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer,
+    NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
+    NativeAdrenoAbiBoMapReply mapped = {};
+    kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
++   if (kr != KERN_SUCCESS && darwin_kr_is_pressure(kr) && darwin_drain_for_pressure(dev)) {
++      mapped = {};
++      kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
++   }
+    if (kr != KERN_SUCCESS) {
+       return darwin_map_failure(dev, reply.handle, iova, size, kr);
+    }
+@@ -541,16 +609,22 @@ darwin_bo_get_metadata(struct tu_device *dev, struct tu_bo *bo, void *metadata,
+ /* Waits until every submission made so far has retired, so a freed buffer cannot still be in flight. The kernel also
+  * retires completed jobs itself; this only covers the window before the GPU passes the last fence. */
+ static VkResult
+-darwin_wait_idle(struct tu_device *dev)
++darwin_wait_idle_for(struct tu_device *dev, uint64_t timeout_ns)
+ {
+    pthread_mutex_lock(&dw.lock);
+    uint32_t last = dw.last_fence;
+    pthread_mutex_unlock(&dw.lock);
+    if (last)
+-      return dw_wait_fence_locked_free(dev, last, os_time_get_nano() + 5000000000ull);
++      return dw_wait_fence_locked_free(dev, last, os_time_get_nano() + timeout_ns);
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++darwin_wait_idle(struct tu_device *dev)
++{
++   return darwin_wait_idle_for(dev, 5000000000ull);
++}
++
+ static void
+ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+ {
+@@ -947,9 +1021,10 @@ darwin_device_finish(struct tu_device *dev)
+       /* Some CreateDevice failure paths already destroyed the VMA heap/mutex.
+        * Never return ranges here: they are either gone or about to be destroyed. */
+       if (debug_get_bool_option("TU_DARWIN_RETIRE_TRACE", false))
+-         mesa_logi("darwin BO retirement: enqueued=%llu reaped=%llu pending-at-close=%u pressure=%llu",
++         mesa_logi("darwin BO retirement: enqueued=%llu reaped=%llu pending-at-close=%u pressure=%llu drains=%llu",
+                    (unsigned long long)retire->enqueued, (unsigned long long)retire->reaped,
+-                   retire->count, (unsigned long long)retire->pressure_waits);
++                   retire->count, (unsigned long long)retire->pressure_waits,
++                   (unsigned long long)retire->pressure_drains);
+       pthread_mutex_destroy(&retire->lock);
+       vk_free(&dev->vk.alloc, retire);
+       dev->darwin_retire = NULL;

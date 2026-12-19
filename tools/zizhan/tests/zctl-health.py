@@ -1311,6 +1311,181 @@ class TestZctlHealth(unittest.TestCase):
         self.assertEqual(rep_bad["blocking_crash_count"], 1)
         self.assertEqual(rep_bad["daemon_crash_breakdown"]["ui_core_hits"], 1)
 
+    def test_task26_daemon_split_suffix_blocking_matrix(self) -> None:
+        zctl = _load_zctl()
+
+        def human(ui: int, tb: int, blocking: int) -> str:
+            return zctl.format_health_human(
+                {
+                    "verdict": "PASS" if blocking == 0 else "FAIL",
+                    "status": {},
+                    "klog_bytes": 1,
+                    "crash_count": ui + tb,
+                    "blocking_crash_count": blocking,
+                    "daemon_crash_breakdown": {"ui_core_hits": ui, "telemetry_bg_hits": tb},
+                    "crashes": [],
+                }
+            )
+
+        h = human(0, 3, 0)
+        self.assertIn("Daemon split:  ui_core=0 telemetry_bg=3 (non-blocking)", h)
+        h = human(0, 3, 2)  # Phase 80: foreground (non-daemon) app crash behind a telemetry-only split
+        self.assertIn("Daemon split:  ui_core=0 telemetry_bg=3 (blocking=2)", h)
+        self.assertNotIn("(non-blocking)", h)
+        h = human(1, 0, 1)
+        self.assertIn("Daemon split:  ui_core=1 telemetry_bg=0 (blocking=1)", h)
+        self.assertNotIn("(non-blocking)", h)
+        # ui_core hit without a blocking crash card is still not harmless.
+        h = human(2, 0, 0)
+        self.assertIn("(blocking=0)", h)
+        self.assertNotIn("(non-blocking)", h)
+        # Prefix contract used by every wave script regex.
+        import re
+
+        for ui, tb, bl in ((0, 3, 0), (0, 3, 2), (1, 0, 1)):
+            m = re.search(r"Daemon split:\s*ui_core=(\d+)\s+telemetry_bg=(\d+)", human(ui, tb, bl))
+            self.assertIsNotNone(m)
+            self.assertEqual((int(m.group(1)), int(m.group(2))), (ui, tb))
+        # No daemon crash at all: no split line.
+        self.assertNotIn("Daemon split", human(0, 0, 0))
+
+    @staticmethod
+    def _task26_klog(*, stall: bool, maps_mib: int | None, guard: bool) -> bytes:
+        lines = ["Darwin Kernel Version 24.6.0"]
+        samples = ((1000, 100), (2000, 1100), (3000, 2100)) if stall else ((1000, 100), (2000, 180), (3000, 260))
+        lines += [
+            f"PONG ZC main: frames {fr} in-place 0, fence wait avg 10 max 20 us (timeouts 0, mode 2 saved {sv})"
+            for fr, sv in samples
+        ]
+        if maps_mib is not None:
+            lines.append(f"PONG ADRENO: client Maps slot 3 window {maps_mib} MiB")
+        if guard:
+            lines += [
+                "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[SyncAgentClient fetchSyncState]",
+                "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[SyncAgentClient beginSync]",
+            ]
+        return ("\n".join(lines) + "\n").encode("latin-1")
+
+    def test_task26_health_report_guard_telemetry_and_strict_stall(self) -> None:
+        zctl = _load_zctl()
+        st = {"uptime_ms": 1000, "klog_total_bytes": 1}
+        stalled = self._task26_klog(stall=True, maps_mib=384, guard=True)
+        legacy = self._task26_klog(stall=False, maps_mib=256, guard=False)
+
+        # Default: stall is a warning only (verdict PASS); backward-compatible positional call still works.
+        rep = zctl.build_health_report(st, stalled, "t26")
+        self.assertEqual(rep["verdict"], "PASS")
+        self.assertFalse(rep["strict_compositor_stall"])
+        self.assertTrue(rep["compositor_stall"]["detected"])
+        self.assertFalse(rep["compositor_stall"]["gate_failed"])
+        self.assertEqual(rep["gpu_window_slots"]["maps_status"], "OK_384")
+        self.assertEqual(rep["safari_sync_guard"]["status"], "ARMED")
+        self.assertEqual(rep["safari_sync_guard"]["error3_count"], 0)
+        json.dumps(rep)
+
+        # Strict: same klog fails the gate.
+        rep_strict = zctl.build_health_report(st, stalled, "t26", strict_compositor_stall=True)
+        self.assertEqual(rep_strict["verdict"], "FAIL")
+        self.assertTrue(rep_strict["strict_compositor_stall"])
+        self.assertTrue(rep_strict["compositor_stall"]["gate_failed"])
+
+        # Strict never fails a clean stream; legacy Maps window / absent guard are reported.
+        rep_legacy = zctl.build_health_report(st, legacy, "t26", strict_compositor_stall=True)
+        self.assertEqual(rep_legacy["verdict"], "PASS")
+        self.assertFalse(rep_legacy["compositor_stall"]["detected"])
+        self.assertEqual(rep_legacy["gpu_window_slots"]["maps_status"], "LEGACY_256")
+        self.assertEqual(rep_legacy["safari_sync_guard"]["status"], "ABSENT")
+
+        human = zctl.format_health_human(rep_strict)
+        self.assertIn("Compositor:    stall=", human)
+        self.assertIn("gate_failed=True", human)
+        self.assertIn("DU-176 Maps:   OK_384 window=384 MiB", human)
+        self.assertIn("Safari guard:  ARMED slots=2 error3=0", human)
+        human_legacy = zctl.format_health_human(rep_legacy)
+        self.assertIn("DU-176 Maps:   LEGACY_256 window=256 MiB", human_legacy)
+        self.assertIn("Safari guard:  ABSENT", human_legacy)
+
+        md = zctl.format_triage_markdown(rep_strict, source_name="t26.txt")
+        self.assertIn("| Compositor stall | `detected=True", md)
+        self.assertIn("gate_failed=True` |", md)
+        self.assertIn("| DU-176 Maps window | `OK_384 (384 MiB)` |", md)
+        self.assertIn("| Safari sync guard | `ARMED error3=0` |", md)
+        # Reports without telemetry (older schema) still render.
+        self.assertNotIn("Compositor stall", zctl.format_triage_markdown({"verdict": "PASS"}))
+
+    def test_task26_safari_guard_telemetry_degrades_to_error(self) -> None:
+        zctl = _load_zctl()
+        orig = zctl._load_sibling_module
+
+        def boom(name: str):
+            if name == "zizhan-telemetry-snap.py":
+                raise RuntimeError("telemetry-snap unavailable")
+            return orig(name)
+
+        zctl._load_sibling_module = boom
+        try:
+            rep = zctl.build_health_report({}, self._task26_klog(stall=False, maps_mib=384, guard=True), "t26")
+        finally:
+            zctl._load_sibling_module = orig
+        self.assertEqual(rep["verdict"], "PASS")
+        self.assertEqual(rep["safari_sync_guard"]["status"], "ERROR")
+        self.assertIn("telemetry-snap unavailable", rep["safari_sync_guard"]["error"])
+        self.assertEqual(rep["gpu_window_slots"]["maps_status"], "OK_384")
+        self.assertIn("Safari guard:  ERROR", zctl.format_health_human(rep))
+
+    def test_task26_cli_triage_and_verify_wave_strict_compositor_stall(self) -> None:
+        zctl = _load_zctl()
+        parser = zctl.build_parser()
+        for sub, extra in (("health", []), ("triage", ["k.txt"]), ("verify-wave", ["d"])):
+            self.assertFalse(parser.parse_args([sub, *extra]).strict_compositor_stall, sub)
+            self.assertTrue(parser.parse_args([sub, *extra, "--strict-compositor-stall"]).strict_compositor_stall, sub)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stalled = root / "stalled.txt"
+            stalled.write_bytes(self._task26_klog(stall=True, maps_mib=384, guard=True))
+            clean = root / "clean.txt"
+            clean.write_bytes(self._task26_klog(stall=False, maps_mib=256, guard=False))
+            md_path = root / "out" / "triage.md"
+
+            def run(*argv: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, str(ZCTL_PATH), *argv], capture_output=True, text=True, timeout=120
+                )
+
+            r = run("triage", str(stalled))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("verdict=PASS", r.stdout)
+            self.assertIn("Compositor:    stall=", r.stdout)
+            self.assertIn("DU-176 Maps:   OK_384", r.stdout)
+            self.assertIn("Safari guard:  ARMED", r.stdout)
+            r = run("triage", str(stalled), "--strict-compositor-stall", "--md", str(md_path))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("verdict=FAIL", r.stdout)
+            self.assertIn("gate_failed=True", r.stdout)
+            self.assertIn("gate_failed=True", md_path.read_text(encoding="utf-8"))
+            r = run("triage", str(clean), "--strict-compositor-stall", "--json")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            doc = json.loads(r.stdout)
+            self.assertEqual(doc["gpu_window_slots"]["maps_status"], "LEGACY_256")
+            self.assertEqual(doc["safari_sync_guard"]["status"], "ABSENT")
+            self.assertFalse(doc["compositor_stall"]["detected"])
+
+            # verify-wave: same gate through the wave directory entry point.
+            wave = root / "wave"
+            wave.mkdir()
+            (wave / "klog.txt").write_bytes(stalled.read_bytes())
+            rep = zctl.verify_wave_dir(wave)
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertTrue(rep["compositor_stall"]["detected"])
+            self.assertEqual(rep["safari_sync_guard"]["status"], "ARMED")
+            rep_strict = zctl.verify_wave_dir(wave, strict_compositor_stall=True)
+            self.assertEqual(rep_strict["verdict"], "FAIL")
+            self.assertTrue(rep_strict["compositor_stall"]["gate_failed"])
+            r = run("verify-wave", str(wave), "--strict-compositor-stall")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("Compositor:    stall=", r.stdout)
+
     def test_phase82_zctl_and_app_preflight_hardening(self) -> None:
         zctl = _load_zctl()
         # 1. format_status_human tolerates explicit None fields without TypeError

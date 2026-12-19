@@ -456,10 +456,68 @@ def fetch_klog_bytes(cli: ZizhanClient, tail_bytes: int = 2 * 1024 * 1024) -> by
     return b"".join(chunks)
 
 
-def build_health_report(status: dict[str, object], klog_bytes: bytes, label: str = "live-health") -> dict[str, object]:
+def _derive_safari_sync_guard(klog_text: str) -> dict[str, object]:
+    """Phase 99A Safari sync guard telemetry, reusing `zizhan-telemetry-snap.py` (single definition).
+
+    A telemetry failure never aborts health/triage: it degrades to `{"status": "ERROR", "error": ...}`.
+    """
+    try:
+        snap = _load_sibling_module("zizhan-telemetry-snap.py")
+        return snap._derive_safari_sync_guard_summary(klog_text)
+    except Exception as exc:  # noqa: BLE001 - telemetry must not abort a health report
+        return {"status": "ERROR", "error": repr(exc)}
+
+
+def _guard_telemetry_from_doctor(doc: dict[str, object], klog_text: str) -> dict[str, object]:
+    """`compositor_stall` / `gpu_window_slots` (doctor verbatim) + `safari_sync_guard` for one klog."""
+    stall = doc.get("compositor_stall")
+    slots = doc.get("gpu_window_slots")
+    return {
+        "compositor_stall": stall if isinstance(stall, dict) else {"status": "UNAVAILABLE", "detected": False, "gate_failed": False},
+        "gpu_window_slots": slots if isinstance(slots, dict) else {"status": "UNAVAILABLE", "maps_status": "ABSENT"},
+        "safari_sync_guard": _derive_safari_sync_guard(klog_text),
+    }
+
+
+def format_guard_telemetry_lines(rep: dict[str, object]) -> list[str]:
+    """Concise `compositor_stall` / `DU-176 Maps window` / `safari_sync_guard` summary lines (aligned label width)."""
+    lines: list[str] = []
+    cs = rep.get("compositor_stall")
+    if isinstance(cs, dict):
+        if cs.get("detected"):
+            lines.append(
+                f"Compositor:    stall={cs.get('max_streak_frames')} frames "
+                f"({cs.get('start_frame')}->{cs.get('end_frame')}) gate_failed={bool(cs.get('gate_failed'))}"
+            )
+        else:
+            lines.append(f"Compositor:    stall=none samples={cs.get('samples', 0)} gate_failed={bool(cs.get('gate_failed'))}")
+    gw = rep.get("gpu_window_slots")
+    if isinstance(gw, dict):
+        lines.append(
+            f"DU-176 Maps:   {gw.get('maps_status', 'ABSENT')} window={gw.get('maps_window_mib')} MiB"
+        )
+    sg = rep.get("safari_sync_guard")
+    if isinstance(sg, dict):
+        if sg.get("status") == "ERROR":
+            lines.append(f"Safari guard:  ERROR ({sg.get('error')})")
+        else:
+            lines.append(
+                f"Safari guard:  {sg.get('status', 'ABSENT')} slots={len(sg.get('installed_slots') or [])} "
+                f"error3={sg.get('error3_count', 0)}"
+            )
+    return lines
+
+
+def build_health_report(
+    status: dict[str, object],
+    klog_bytes: bytes,
+    label: str = "live-health",
+    *,
+    strict_compositor_stall: bool = False,
+) -> dict[str, object]:
     doctor_mod = _load_sibling_module("zizhan-klog-doctor.py")
     triage_mod = _load_sibling_module("zizhan-crash-triage.py")
-    doc = doctor_mod.analyze_klog(klog_bytes, label=label)
+    doc = doctor_mod.analyze_klog(klog_bytes, label=label, strict_compositor_stall=strict_compositor_stall)
     klog_text = klog_bytes.decode("latin-1", errors="replace")
     raw_crashes = triage_mod.parse_log_crashes(klog_text, source_name=label)
     sym = triage_mod.AdaptiveSymbolizer(None)
@@ -488,6 +546,8 @@ def build_health_report(status: dict[str, object], klog_bytes: bytes, label: str
         "crash_count": len(cards),
         "blocking_crash_count": blocking_crash_count,
         "telemetry_bg_crash_count": telemetry_bg_crash_count,
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        **_guard_telemetry_from_doctor(doc, klog_text),
         "crashes": [
             {
                 "process": c.get("process"),
@@ -518,8 +578,22 @@ def format_triage_markdown(rep: dict[str, object], source_name: str = "") -> str
         f"| Daemon breakdown | `ui_core={bd.get('ui_core_hits', 0)} telemetry_bg={bd.get('telemetry_bg_hits', 0)}` |",
         f"| Wi-Fi DHCP tier | `{dhcp_tier}` |",
         f"| Crashes parsed | `{rep.get('crash_count', 0)}` |",
-        "",
     ]
+    cs = rep.get("compositor_stall") if isinstance(rep.get("compositor_stall"), dict) else None
+    if cs is not None:
+        lines.append(
+            f"| Compositor stall | `detected={bool(cs.get('detected'))} frames={cs.get('max_streak_frames', 0)} "
+            f"gate_failed={bool(cs.get('gate_failed'))}` |"
+        )
+    gw = rep.get("gpu_window_slots") if isinstance(rep.get("gpu_window_slots"), dict) else None
+    if gw is not None:
+        lines.append(f"| DU-176 Maps window | `{gw.get('maps_status', 'ABSENT')} ({gw.get('maps_window_mib')} MiB)` |")
+    sg = rep.get("safari_sync_guard") if isinstance(rep.get("safari_sync_guard"), dict) else None
+    if sg is not None:
+        lines.append(
+            f"| Safari sync guard | `{sg.get('status', 'ABSENT')} error3={sg.get('error3_count', 0)}` |"
+        )
+    lines.append("")
     crashes = rep.get("crashes") if isinstance(rep.get("crashes"), list) else []
     if crashes:
         lines.append("## Crashes")
@@ -529,6 +603,17 @@ def format_triage_markdown(rep: dict[str, object], source_name: str = "") -> str
                 f"{c.get('top_frame') or c.get('summary') or '?'}"
             )
     return "\n".join(lines) + "\n"
+
+
+def daemon_split_line(ui_hits: int, tb_hits: int, blocking_crash_count: object = 0) -> str:
+    """`Daemon split:` line. The prefix is a stable contract (wave scripts regex it); only the suffix is semantic.
+
+    `(non-blocking)` is printed only when nothing blocks (no ui_core hit, no blocking crash card); otherwise
+    `(blocking=N)` so a foreground crash can never be mislabelled as harmless.
+    """
+    blocking = _safe_int(blocking_crash_count, 0)
+    suffix = " (non-blocking)" if ui_hits == 0 and blocking == 0 else f" (blocking={blocking})"
+    return f"Daemon split:  ui_core={ui_hits} telemetry_bg={tb_hits}{suffix}"
 
 
 def format_health_human(rep: dict[str, object]) -> str:
@@ -543,9 +628,8 @@ def format_health_human(rep: dict[str, object]) -> str:
         f"Crashes:       {rep.get('crash_count')}",
     ]
     if tb_hits > 0 or ui_hits > 0:
-        lines.append(
-            f"Daemon split:  ui_core={ui_hits} telemetry_bg={tb_hits} (non-blocking)"
-        )
+        lines.append(daemon_split_line(ui_hits, tb_hits, rep.get("blocking_crash_count")))
+    lines.extend(format_guard_telemetry_lines(rep))
     crashes = rep.get("crashes") if isinstance(rep.get("crashes"), list) else []
     for c in crashes:
         lines.append(
@@ -910,7 +994,9 @@ def scale_touch_coords(x: int, y: int, from_shot_scale: int = 1) -> tuple[int, i
     return int(x) * int(from_shot_scale), int(y) * int(from_shot_scale)
 
 
-def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> dict[str, object]:
+def verify_wave_dir(
+    wave_dir: Path, *, allow_boot_dhcp_warn: bool = False, strict_compositor_stall: bool = False
+) -> dict[str, object]:
     """DU-418/DU-445: One-shot offline verification of one wave output dir (klog + triage + probes + screenshots)."""
     klog_p = wave_dir / "klog.txt"
     shots_dir = wave_dir / "shots"
@@ -937,11 +1023,15 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
             shots.append({"name": sp.name, "bytes": sz, "valid_image": is_img, "sha16": sha16})
     duplicate_shot_groups = [names for names in hash_groups.values() if len(names) > 1]
     klog_doc: dict[str, object] = {}
+    guard_telemetry: dict[str, object] = {}
     probes: dict[str, object] = {"gfxprobe": None, "photos_gpu_slots": [], "camera_videos_saved": 0}
     if klog_p.is_file() and klog_p.stat().st_size > 0:
         raw_bytes = klog_p.read_bytes()
         doc_mod = _load_sibling_module("zizhan-klog-doctor.py")
-        klog_doc = doc_mod.analyze_klog(raw_bytes, label=wave_dir.name)
+        klog_doc = doc_mod.analyze_klog(
+            raw_bytes, label=wave_dir.name, strict_compositor_stall=strict_compositor_stall
+        )
+        guard_telemetry = _guard_telemetry_from_doctor(klog_doc, raw_bytes.decode("latin-1", errors="replace"))
         probes = _extract_wave_probes(raw_bytes.decode("utf-8", errors="replace"))
     redline_obj = (klog_doc.get("redlines") or {}) if isinstance(klog_doc, dict) else {}
     redlines = int(redline_obj.get("total_redline_hits") or 0)
@@ -1058,6 +1148,8 @@ def verify_wave_dir(wave_dir: Path, *, allow_boot_dhcp_warn: bool = False) -> di
         "camera_imx766": camera_imx766 or {},
         "outer_native": outer_native or {},
         "sleep_health": sleep_health,
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        **guard_telemetry,
         "probes": probes,
         "warnings": warnings,
         "shot_count": len(shots),
@@ -1075,6 +1167,7 @@ def cmd_verify_wave(args: argparse.Namespace) -> int:
     rep = verify_wave_dir(
         Path(args.dir),
         allow_boot_dhcp_warn=bool(getattr(args, "allow_boot_dhcp_warn", False)),
+        strict_compositor_stall=bool(getattr(args, "strict_compositor_stall", False)),
     )
     if args.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
@@ -1083,6 +1176,8 @@ def cmd_verify_wave(args: argparse.Namespace) -> int:
             f"verify-wave {rep['wave']}: verdict={rep['verdict']} klog={rep['klog_bytes']}B "
             f"redlines={rep['redline_hits']} shots={rep['valid_shot_count']}/{rep['shot_count']}"
         )
+        for gl in format_guard_telemetry_lines(rep):
+            print(gl)
     return 0 if rep["verdict"] in ("PASS", "PASS_WITH_WARNINGS") else 1
 
 
@@ -1107,7 +1202,12 @@ def cmd_triage(args: argparse.Namespace) -> int:
         print(f"ERROR: klog not found: {kp}", file=sys.stderr)
         return 2
     raw = kp.read_bytes()
-    rep = build_health_report({"offline": True, "source": kp.name}, raw, label=args.label or kp.stem)
+    rep = build_health_report(
+        {"offline": True, "source": kp.name},
+        raw,
+        label=args.label or kp.stem,
+        strict_compositor_stall=bool(getattr(args, "strict_compositor_stall", False)),
+    )
     if getattr(args, "md", ""):
         md_path = Path(args.md)
         md_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1124,6 +1224,8 @@ def cmd_triage(args: argparse.Namespace) -> int:
             f"Daemon split:  ui_core={bd.get('ui_core_hits', 0)} "
             f"telemetry_bg={bd.get('telemetry_bg_hits', 0)}"
         )
+        for gl in format_guard_telemetry_lines(rep):
+            print(gl)
         print(f"Wi-Fi DHCP:    {rep.get('dhcp_tier') or 'unknown'}")
         cats = rl.get("categories") if isinstance(rl.get("categories"), dict) else {}
         for cname, cinfo in cats.items():
@@ -1281,7 +1383,12 @@ def cmd_health(cli: ZizhanClient, args: argparse.Namespace) -> int:
     cli.maybe_keepalive(not args.no_keepalive)
     st = cli.json_req("GET", "/api/status")
     klog_bytes = fetch_klog_bytes(cli, tail_bytes=args.tail_bytes)
-    rep = build_health_report(st, klog_bytes, label=args.label)
+    rep = build_health_report(
+        st,
+        klog_bytes,
+        label=args.label,
+        strict_compositor_stall=bool(getattr(args, "strict_compositor_stall", False)),
+    )
     if args.save_dir:
         out_dir = Path(args.save_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1569,6 +1676,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hl.add_argument("--save-dir", default=None, help="Directory to save status.json, klog.txt, health.json")
     sp_hl.add_argument("--tail-bytes", type=int, default=2 * 1024 * 1024, help="Max tail klog bytes (0 = full)")
     sp_hl.add_argument("--label", default="live-health", help="Report label")
+    sp_hl.add_argument(
+        "--strict-compositor-stall",
+        action="store_true",
+        default=False,
+        help="Upgrade a detected Phase 98G backboardd compositor stall from warning to FAIL",
+    )
 
     sp_in = sub.add_parser("install", help="Upload and batch-install one or more IPAs via ZizhanInstaller :8088")
     sp_in.add_argument("ipas", nargs="+", help="Local .ipa file paths")
@@ -1591,6 +1704,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tr.add_argument("--label", default="", help="Optional report label")
     sp_tr.add_argument("--md", default="", help="Optional path to export Markdown triage summary")
     sp_tr.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    sp_tr.add_argument(
+        "--strict-compositor-stall",
+        action="store_true",
+        default=False,
+        help="Upgrade a detected Phase 98G backboardd compositor stall from warning to FAIL",
+    )
 
     sp_rw = sub.add_parser("report-waves", help="Offline aggregate Wave A/B/C/soak summary JSONs (DU-322)")
     sp_rw.add_argument("dir", help="Root directory containing wave subdirs with summary.json")
@@ -1602,6 +1721,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_vw.add_argument("--allow-boot-dhcp-warn", action="store_true",
                        help="Return PASS_WITH_WARNINGS (rc=0) when only recovered boot-only link#1 DHCP warn occurred")
     sp_vw.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    sp_vw.add_argument(
+        "--strict-compositor-stall",
+        action="store_true",
+        default=False,
+        help="Upgrade a detected Phase 98G backboardd compositor stall from warning to FAIL",
+    )
 
     return p
 

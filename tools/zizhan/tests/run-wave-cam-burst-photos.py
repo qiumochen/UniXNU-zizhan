@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import struct
 import tempfile
@@ -568,6 +569,221 @@ class TestRunWaveCamBurstPhotos(unittest.TestCase):
         self.assertIn((91, 894), taps_p77)
         self.assertIn((1065, 790), taps_p77)
         self.assertIn((492, 612), taps_p77)
+
+
+_DOCTOR_PASS = {"verdict": "PASS", "redlines": {"total_redline_hits": 0}}
+
+
+def _stall_klog_lines() -> str:
+    """Phase 98G shape: three consecutive samples where every frame is `mode 2 saved` (2,000 stalled frames)."""
+    return "\n".join(
+        f"PONG ZC main: frames {fr} in-place 0, fence wait avg 10 max 20 us (timeouts 0, mode 2 saved {sv})"
+        for fr, sv in ((1000, 100), (2000, 1100), (3000, 2100))
+    ) + "\n"
+
+
+def _clean_zc_klog_lines() -> str:
+    return "\n".join(
+        f"PONG ZC main: frames {fr} in-place 0, fence wait avg 10 max 20 us (timeouts 0, mode 2 saved {sv})"
+        for fr, sv in ((1000, 100), (2000, 180), (3000, 260))
+    ) + "\n"
+
+
+def _verdict(mod, health_text: str, *, health_rc: int = 0, doctor_report=None, **kw):
+    return mod.evaluate_cam_burst_verdict(
+        klog_stats=mod.analyze_cam_burst_klog(_healthy_cam_klog()),
+        thumb_updated=True,
+        photos_report={"photos_opened": True, "delete_confirmed": True, "recover_confirmed": True},
+        health_rc=health_rc,
+        health_text=health_text,
+        doctor_report=doctor_report if doctor_report is not None else dict(_DOCTOR_PASS),
+        **kw,
+    )
+
+
+class TestTask25CrashSplitAndTelemetry(unittest.TestCase):
+    def test_daemon_split_boundary_matrix(self) -> None:
+        mod = _load_mod()
+        split = "Daemon split:  ui_core={u} telemetry_bg={t} (non-blocking)\n"
+
+        v = _verdict(mod, "Crashes: 3\n" + split.format(u=0, t=3))
+        self.assertTrue(v["ok"], v)
+        self.assertEqual(v["blocking_crashes"], 0)
+        self.assertEqual(v["failure_reasons"], [])
+
+        # Phase 80 shape: 2 foreground app crashes (Camera/Photos) hide outside both daemon buckets.
+        v = _verdict(mod, "Crashes: 5\n" + split.format(u=0, t=3))
+        self.assertFalse(v["ok"])
+        self.assertFalse(v["checks"]["zero_redline_and_zero_crash_ok"])
+        self.assertFalse(v["du173_full_ok"])
+        self.assertFalse(v["du234_ok"])
+        self.assertEqual(v["blocking_crashes"], 2)
+        self.assertEqual(v["ui_core_crashes"], 0)
+        self.assertEqual(v["telemetry_bg_crashes"], 3)
+        self.assertIn("non_telemetry_crash:2", v["failure_reasons"])
+
+        v = _verdict(mod, "Crashes: 1\n" + split.format(u=1, t=0))
+        self.assertFalse(v["ok"])
+        self.assertEqual(v["blocking_crashes"], 1)
+        self.assertIn("ui_core_crash:1", v["failure_reasons"])
+
+        # ui_core and an unclassified app crash add up.
+        v = _verdict(mod, "Crashes: 6\n" + split.format(u=1, t=3))
+        self.assertEqual(v["blocking_crashes"], 3)
+
+        v = _verdict(mod, "Crashes: 1\n")
+        self.assertFalse(v["ok"])
+        self.assertEqual(v["blocking_crashes"], 1)
+        self.assertIn("crashes_without_daemon_split:1", v["failure_reasons"])
+
+        v = _verdict(mod, "Crashes: 0\n")
+        self.assertTrue(v["ok"], v)
+        self.assertEqual(v["blocking_crashes"], 0)
+        self.assertFalse(_verdict(mod, "Crashes: 3\n" + split.format(u=0, t=3), health_rc=1)["ok"])
+
+        # End-to-end through a mock session.
+        mock = self._run_mock_fn()
+        rep, _ = mock(_healthy_cam_klog(), health_text="Crashes: 3\n" + split.format(u=0, t=3))
+        self.assertTrue(rep["cam_burst_verdict"]["du173_burst_only_ok"], rep["cam_burst_verdict"])
+        self.assertEqual(rep["cam_burst_verdict"]["blocking_crashes"], 0)
+        rep, _ = mock(_healthy_cam_klog(), health_text="Crashes: 5\n" + split.format(u=0, t=3))
+        self.assertFalse(rep["cam_burst_verdict"]["du173_burst_only_ok"])
+        self.assertFalse(rep["cam_burst_verdict"]["ok"])
+        self.assertEqual(rep["cam_burst_verdict"]["blocking_crashes"], 2)
+
+    def _run_mock_fn(self):
+        outer = self
+
+        def _runner(klog_text: str, **kw):
+            return outer._run_session(klog_text, **kw)
+
+        return _runner
+
+    def _run_session(self, klog_text: str, *, health_text: str = "Crashes: 0\n", **session_kw):
+        """Stub session without OCR: only the burst / crash / stall gates are meaningful (Photos steps are not)."""
+        mod = _load_mod()
+
+        def _zctl(host: str, *args: str, timeout: float = 30.0):
+            cmd = args[0]
+            if cmd == "shot":
+                out_p = Path(args[args.index("-o") + 1])
+                if "02-cam-after-photo1" in out_p.name:
+                    _make_png(out_p, 108, 96, (20, 20, 20), rect=(41, 87, 48, 94, (220, 180, 90)))
+                else:
+                    _make_png(out_p, 108, 96, (20, 20, 20))
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if cmd == "health":
+                return SimpleNamespace(returncode=0, stdout=health_text, stderr="")
+            if cmd == "log":
+                return SimpleNamespace(returncode=0, stdout=klog_text, stderr="")
+            return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            _, rep = mod.run_cam_burst_photos_session(
+                host="127.0.0.1",
+                out_dir=Path(td),
+                zctl_fn=_zctl,
+                ocr_fn=lambda _p: [],
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+                **session_kw,
+            )
+        return rep, []
+
+    def test_compositor_stall_blocks_and_legacy_passes(self) -> None:
+        mod = _load_mod()
+        doc = _load_doctor()
+        stalled_doc = doc.analyze_klog(
+            (_healthy_cam_klog() + _stall_klog_lines()).encode("latin-1"), label="t25", strict_compositor_stall=True
+        )
+        self.assertTrue(stalled_doc["compositor_stall"]["detected"])
+        v = _verdict(mod, "Crashes: 0\n", doctor_report=stalled_doc)
+        self.assertFalse(v["ok"])
+        self.assertTrue(v["compositor_stall_detected"])
+        self.assertIn("compositor_stall_detected:2000", v["failure_reasons"])
+        self.assertFalse(v["checks"]["zero_compositor_stall_ok"])
+
+        # Stall flag alone (doctor verdict kept PASS) still blocks when strict; observe-only mode does not.
+        flag_only = dict(_DOCTOR_PASS, compositor_stall={"detected": True, "max_streak_frames": 640})
+        v = _verdict(mod, "Crashes: 0\n", doctor_report=flag_only)
+        self.assertFalse(v["ok"])
+        self.assertEqual([k for k, ok in v["checks"].items() if not ok], ["zero_compositor_stall_ok"])
+        self.assertIn("compositor_stall_detected:640", v["failure_reasons"])
+        v = _verdict(mod, "Crashes: 0\n", doctor_report=flag_only, strict_compositor_stall=False)
+        self.assertTrue(v["ok"], v)
+        self.assertTrue(v["compositor_stall_detected"])
+
+        # Clean doctor report and legacy report without the key both pass.
+        clean_doc = doc.analyze_klog(
+            (_healthy_cam_klog() + _clean_zc_klog_lines()).encode("latin-1"), label="t25", strict_compositor_stall=True
+        )
+        v = _verdict(mod, "Crashes: 0\n", doctor_report=clean_doc)
+        self.assertTrue(v["ok"], v)
+        self.assertFalse(v["compositor_stall_detected"])
+        v = _verdict(mod, "Crashes: 0\n", doctor_report=dict(_DOCTOR_PASS))
+        self.assertTrue(v["ok"], v)
+        self.assertTrue(v["checks"]["zero_compositor_stall_ok"])
+
+        # Session: strict by default (doctor invoked with strict_compositor_stall=True), observe-only on request.
+        rep, _ = self._run_session(_healthy_cam_klog() + _stall_klog_lines())
+        self.assertFalse(rep["cam_burst_verdict"]["du173_burst_only_ok"])
+        self.assertFalse(rep["cam_burst_verdict"]["checks"]["zero_compositor_stall_ok"])
+        self.assertTrue(rep["compositor_stall"]["detected"])
+        self.assertTrue(rep["compositor_stall"]["gate_failed"])
+        self.assertTrue(rep["strict_compositor_stall"])
+        rep_obs, _ = self._run_session(_healthy_cam_klog() + _stall_klog_lines(), strict_compositor_stall=False)
+        self.assertTrue(rep_obs["cam_burst_verdict"]["du173_burst_only_ok"], rep_obs["cam_burst_verdict"])
+        self.assertTrue(rep_obs["compositor_stall"]["detected"])
+        self.assertFalse(rep_obs["strict_compositor_stall"])
+
+    def test_session_exposes_three_telemetry_blocks(self) -> None:
+        guard = (
+            "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[SyncAgentClient fetchSyncState]\n"
+            "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[SyncAgentClient beginSync]\n"
+        )
+        klog = _healthy_cam_klog() + _clean_zc_klog_lines() + guard + "PONG ADRENO: client Maps slot 3 window 384 MiB\n"
+        rep, _ = self._run_session(klog)
+        self.assertTrue(rep["cam_burst_verdict"]["du173_burst_only_ok"], rep["cam_burst_verdict"])
+        self.assertFalse(rep["compositor_stall"]["detected"])
+        self.assertEqual(rep["gpu_window_slots"]["maps_status"], "OK_384")
+        self.assertEqual(rep["gpu_window_slots"]["slots"]["Maps"]["slot"], 3)
+        self.assertEqual(rep["safari_sync_guard"]["status"], "ARMED")
+        json.dumps(rep)
+
+        rep_bare, _ = self._run_session(_healthy_cam_klog())
+        self.assertEqual(rep_bare["safari_sync_guard"]["status"], "ABSENT")
+        self.assertTrue(rep_bare["cam_burst_verdict"]["du173_burst_only_ok"], rep_bare["cam_burst_verdict"])
+
+    def test_telemetry_failure_never_aborts_wave(self) -> None:
+        mod = _load_mod()
+
+        def _boom(_name: str):
+            raise RuntimeError("telemetry-snap unavailable")
+
+        mod._load_sibling_module = _boom
+        tel = mod._derive_wave_telemetry(_healthy_cam_klog())
+        for key in ("compositor_stall", "gpu_window_slots", "safari_sync_guard"):
+            self.assertEqual(tel[key]["status"], "ERROR")
+            self.assertIn("telemetry-snap unavailable", tel[key]["error"])
+
+    def test_cli_flags(self) -> None:
+        mod = _load_mod()
+        parser = mod.build_parser(Path("/nonexistent-src"))
+        self.assertTrue(parser.parse_args([]).strict_compositor_stall)
+        self.assertFalse(parser.parse_args(["--no-strict-compositor-stall"]).strict_compositor_stall)
+        self.assertTrue(parser.parse_args(["--strict-compositor-stall"]).strict_compositor_stall)
+        src = MOD_PATH.read_text(encoding="utf-8")
+        self.assertIn("strict_compositor_stall=args.strict_compositor_stall", src)
+        self.assertIn("strict_compositor_stall=strict_compositor_stall", src)
+
+
+def _load_doctor():
+    path = ROOT / "tools/zizhan/mac/zizhan-klog-doctor.py"
+    spec = importlib.util.spec_from_file_location("t25_klog_doctor", path)
+    assert spec and spec.loader
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
 
 
 if __name__ == "__main__":

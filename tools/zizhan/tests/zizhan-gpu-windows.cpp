@@ -645,6 +645,185 @@ static void check_du176_maps_384m_apps15_revisit_zero_degradation(void)
     assert(used == 31);
 }
 
+// Host-task #30 probe (LiveWindow): live bytes vs the monotonic address peak, one-shot 50/75/90/100 % watermarks,
+// and underflow / zero-window safety. Pure counters, run under ASan/UBSan: no wrap, no divide by zero.
+static const unsigned long long MiB = 1ull << 20;
+
+static void check_live_window_alloc_free_realloc(void)
+{
+    // Maps-like 384 MiB window. Phase 100C: peak ~= window while live is far lower (fragmentation) vs. really full.
+    LiveWindow w;
+    w.reset(384 * MiB);
+    // Map six 64 MiB objects back to back: extent == live == 384 MiB (window truly full).
+    for (unsigned i = 0; i < 6; ++i) {
+        w.onMap(64 * MiB, (i + 1) * 64 * MiB);
+    }
+    assert(w.peak_bytes == 384 * MiB && w.live_bytes == 384 * MiB && w.live_peak_bytes == 384 * MiB);
+    assert(w.live_objs == 6 && w.live_peak_objs == 6);
+
+    // Free four of them: live drops, both peaks stay (monotonic high-water marks).
+    for (unsigned i = 0; i < 4; ++i) {
+        w.onFree(64 * MiB);
+    }
+    assert(w.live_bytes == 128 * MiB && w.live_objs == 2);
+    assert(w.peak_bytes == 384 * MiB && w.live_peak_bytes == 384 * MiB && w.live_peak_objs == 6);
+
+    // Fragmented reuse: a fresh window where only 2 x 64 MiB are ever live but the address extent walks up to 384 MiB
+    // (map at the top, free, map higher): peak says "full", live_peak says "never more than 128 MiB".
+    LiveWindow f;
+    f.reset(384 * MiB);
+    f.onMap(64 * MiB, 64 * MiB);
+    f.onMap(64 * MiB, 128 * MiB);
+    f.onFree(64 * MiB);
+    f.onMap(64 * MiB, 256 * MiB);     // lands above the hole
+    f.onFree(64 * MiB);
+    f.onMap(64 * MiB, 384 * MiB);     // peak reaches 100 % of the window
+    assert(f.peak_bytes == 384 * MiB);
+    assert(f.live_bytes == 128 * MiB && f.live_peak_bytes == 128 * MiB);
+    assert(f.live_objs == 2 && f.live_peak_objs == 2);
+    assert(f.peak_bytes > f.live_peak_bytes);      // the fragmentation signature
+    assert(f.fired == 0xF);                        // all four levels reported
+
+    // alloc -> free -> realloc of the same size at the same address: peak unchanged, live_peak unchanged.
+    LiveWindow r;
+    r.reset(256 * MiB);
+    r.onMap(100 * MiB, 100 * MiB);
+    r.onFree(100 * MiB);
+    assert(r.live_bytes == 0 && r.live_objs == 0 && r.peak_bytes == 100 * MiB && r.live_peak_bytes == 100 * MiB);
+    r.onMap(100 * MiB, 100 * MiB);
+    assert(r.live_bytes == 100 * MiB && r.live_peak_bytes == 100 * MiB && r.peak_bytes == 100 * MiB);
+    // A smaller extent never lowers the peak.
+    r.onMap(4 * MiB, 8 * MiB);
+    assert(r.peak_bytes == 100 * MiB && r.live_bytes == 104 * MiB && r.live_peak_objs == 2);
+    // Refusals and overflows are counted separately and remember the last request.
+    r.onRefused(48 * MiB);
+    r.onRefused(12 * MiB);
+    r.onOverflow(7 * MiB);
+    assert(r.refused == 2 && r.overflow == 1 && r.last_req_bytes == 7 * MiB && r.underflow == 0);
+}
+
+static void check_live_window_watermarks_once(void)
+{
+    // Exact thresholds of a 128 MiB window: 64 / 96 / 115.2 -> 116 (ceil) / 128 MiB.
+    assert(LiveWindow::threshold(128 * MiB, 50) == 64 * MiB);
+    assert(LiveWindow::threshold(128 * MiB, 75) == 96 * MiB);
+    assert(LiveWindow::threshold(128 * MiB, 90) == (128 * MiB * 90 + 99) / 100);
+    assert(LiveWindow::threshold(128 * MiB, 100) == 128 * MiB);
+    assert(LiveWindow::threshold(0, 100) == 0 && LiveWindow::threshold(1, 50) == 1);
+
+    LiveWindow w;
+    w.reset(128 * MiB);
+    assert(w.logEligible());
+    assert(w.onMap(10 * MiB, 10 * MiB) == 0);
+    assert(w.onMap(10 * MiB, 63 * MiB) == 0);                      // 63 < 64: below 50 %
+    assert(w.onMap(1 * MiB, 64 * MiB) == 0x1);                     // exactly 50 %
+    assert(w.onMap(1 * MiB, 80 * MiB) == 0);                       // 50 % never again
+    assert(w.onMap(1 * MiB, 96 * MiB) == 0x2);                     // 75 %
+    assert(w.onMap(1 * MiB, 96 * MiB) == 0 && w.onMap(1 * MiB, 100 * MiB) == 0);
+    assert(w.onMap(1 * MiB, 116 * MiB) == 0x4);                    // 90 % (115.2 MiB)
+    assert(w.onMap(1 * MiB, 127 * MiB) == 0);
+    assert(w.onMap(1 * MiB, 128 * MiB) == 0x8);                    // 100 %
+    assert(w.onMap(1 * MiB, 128 * MiB) == 0 && w.fired == 0xF);
+    // Freeing and remapping never re-arms a level: at most four log lines per client.
+    for (unsigned i = 0; i < 100; ++i) {
+        w.onFree(1 * MiB);
+        assert(w.onMap(1 * MiB, 128 * MiB) == 0);
+    }
+    unsigned lines = 0;
+    LiveWindow c;
+    c.reset(256 * MiB);
+    for (unsigned mib = 1; mib <= 256; ++mib) {
+        if (c.onMap(1 * MiB, mib * MiB)) {
+            ++lines;
+        }
+        c.onFree(1 * MiB);
+    }
+    assert(lines == 4);
+
+    // One mapping that jumps the whole way crosses all four levels at once: reported together, nothing lost, highest wins.
+    LiveWindow j;
+    j.reset(512 * MiB);
+    const unsigned mask = j.onMap(512 * MiB, 512 * MiB);
+    assert(mask == 0xF && j.fired == 0xF && LiveWindow::highestPct(mask) == 100);
+    assert(j.crossed() == 0);
+    // A jump to 80 % reports 50 + 75 together; 90 and 100 stay armed.
+    LiveWindow k;
+    k.reset(100 * MiB);
+    const unsigned m80 = k.onMap(80 * MiB, 80 * MiB);
+    assert(m80 == 0x3 && LiveWindow::highestPct(m80) == 75 && k.fired == 0x3);
+    assert(k.onMap(15 * MiB, 95 * MiB) == 0x4);
+    assert(LiveWindow::highestPct(0) == 0 && LiveWindow::highestPct(0x1) == 50 && LiveWindow::highestPct(0x4) == 90);
+
+    // Small tiers stay quiet in the log (logEligible false) but their counters still work.
+    LiveWindow small;
+    small.reset(64 * MiB);
+    assert(!small.logEligible());
+    small.onMap(60 * MiB, 60 * MiB);
+    assert(small.fired != 0 && small.live_peak_bytes == 60 * MiB);
+    LiveWindow edge;
+    edge.reset(128 * MiB - 1);
+    assert(!edge.logEligible());
+    edge.reset(128 * MiB);
+    assert(edge.logEligible());
+}
+
+static void check_live_window_underflow_and_zero_window(void)
+{
+    // free larger than live: clamps to zero, counts one underflow, no wraparound.
+    LiveWindow w;
+    w.reset(128 * MiB);
+    w.onMap(10 * MiB, 10 * MiB);
+    w.onFree(11 * MiB);
+    assert(w.live_bytes == 0 && w.live_objs == 0 && w.underflow == 1 && w.live_peak_bytes == 10 * MiB);
+    // free with nothing live at all.
+    w.onFree(1);
+    assert(w.live_bytes == 0 && w.live_objs == 0 && w.underflow == 2);
+    // free equal to live is the normal case: no underflow.
+    w.onMap(5 * MiB, 20 * MiB);
+    w.onFree(5 * MiB);
+    assert(w.live_bytes == 0 && w.underflow == 2);
+    // free of zero bytes with a live object is not an underflow, with none it is (object count).
+    w.onMap(0, 20 * MiB);
+    w.onFree(0);
+    assert(w.live_objs == 0 && w.underflow == 2);
+    w.onFree(0);
+    assert(w.underflow == 3);
+    // saturating counters at the extremes: huge map and free never wrap.
+    LiveWindow big;
+    big.reset(128 * MiB);
+    big.onMap(~0ull, 128 * MiB);
+    big.onMap(5, 128 * MiB);
+    assert(big.live_bytes == ~0ull && big.live_peak_bytes == ~0ull && big.live_objs == 2);
+    big.onFree(~0ull);
+    assert(big.live_bytes == 0 && big.live_objs == 1 && big.underflow == 0);   // the saturated total is released at once
+    big.onFree(~0ull);
+    assert(big.live_bytes == 0 && big.live_objs == 0 && big.underflow == 1);
+    assert(LiveWindow::threshold(~0ull, 100) == ~0ull);
+
+    // window_bytes == 0 (the kernel's own unrestricted client): no watermark, no divide by zero, counters still live.
+    LiveWindow z;
+    z.reset(0);
+    assert(!z.logEligible());
+    assert(z.onMap(4 * MiB, 4 * MiB) == 0 && z.onMap(~0ull, ~0ull) == 0 && z.crossed() == 0 && z.fired == 0);
+    assert(z.live_peak_objs == 2 && z.peak_bytes == ~0ull);
+    z.onFree(~0ull);
+    z.onFree(~0ull);
+    assert(z.live_bytes == 0 && z.live_objs == 0);
+    // reset clears everything (a reused slot starts clean).
+    z.reset(256 * MiB);
+    assert(z.live_peak_bytes == 0 && z.peak_bytes == 0 && z.fired == 0 && z.underflow == 0 && z.window_bytes == 256 * MiB);
+    // counter saturation of the 32-bit fields.
+    LiveWindow s;
+    s.reset(128 * MiB);
+    s.refused = ~0u;
+    s.overflow = ~0u;
+    s.underflow = ~0u;
+    s.onRefused(1);
+    s.onOverflow(2);
+    s.onFree(1);
+    assert(s.refused == ~0u && s.overflow == ~0u && s.underflow == ~0u);
+}
+
 int main(void)
 {
     check_layout();
@@ -660,9 +839,13 @@ int main(void)
     check_phase78_du176_apps15_photos_and_maps_both_256m();
     check_phase89_gate3_30_clients_zero_refusal();
     check_du176_maps_384m_apps15_revisit_zero_degradation();
+    check_live_window_alloc_free_realloc();
+    check_live_window_watermarks_once();
+    check_live_window_underflow_and_zero_window();
     puts("PASS zizhan-gpu-windows: 36 disjoint 32-bit windows (576/512/256/384/256/3x128/6x64/8x48/14x32 MiB), "
          "DU-176 Plan A Maps -> 384 MiB + Photos -> 256 MiB + 50-round 15-App revisit churn + "
          "1000-step churn + DU-260 OOM priority + Gate #3 30-client zero-refusal, "
-         "WidgetRenderer -> 128 MiB, WebKit GPU -> 512 MiB, SBRendererService -> 256 MiB");
+         "WidgetRenderer -> 128 MiB, WebKit GPU -> 512 MiB, SBRendererService -> 256 MiB, "
+         "LiveWindow live/peak split + one-shot 50/75/90/100 watermarks + underflow/zero-window safety");
     return 0;
 }

@@ -539,6 +539,143 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertEqual(int(tri_obj.get("blocking_crash_count") or 0), 0)
             self.assertTrue((out_dir / "crash-triage.json").is_file())
 
+    @staticmethod
+    def _green_verdict_kwargs() -> dict:
+        return dict(
+            apps_18_report={"total": 18, "nonblack_ok": 18, "missing_spawns": [], "transition_failed": []},
+            safari_av={
+                "motion": {"ok": True, "moving_pairs": 2, "max_mean_abs_diff": 12.4, "min_psnr_db": 18.2},
+                "stage_klog": {"webkit_media_hits": 2, "audio_pcm": {"ok": True, "nonzero_sessions": 1}},
+            },
+            bilibili_av={
+                "motion": {"ok": True, "moving_pairs": 2, "max_mean_abs_diff": 9.8, "min_psnr_db": 21.0},
+                "upright_aspect_ok": True,
+                "stage_klog": {
+                    "bili_audio_active_hits": 1,
+                    "bili_compat_hits": 2,
+                    "audio_pcm": {"stereo_ok": True, "stereo_sessions": 1},
+                },
+            },
+            camera_photos={
+                "viewfinder_ok": True,
+                "thumb_updated": True,
+                "photos_opened": True,
+                "opened_via": "camera_thumb",
+                "stage_klog": {"open_pass_count": 1, "photo_exif_count": 1},
+            },
+            outer_sleep={"outer_ok": True, "sleep_wake_ok": True},
+            klog_invariants={
+                "wifi_dhcp": {"ok": True},
+                "bt_ibs": {"ok": True},
+                "gpu_bo_pool": {"ok": True, "pool_mib": 1536, "fell_back_max": 0, "scattered_max": 7},
+                "silence_invariant": {
+                    "ok": True,
+                    "prm42_seen": True,
+                    "amp_dry1_seen": True,
+                    "live_audio_forbidden_hits": 0,
+                },
+                "audio_hal": {
+                    "ok": True,
+                    "bindfs_observed": True,
+                    "bindfs_result": 0,
+                    "bindfs_errno": 0,
+                    "bindfs_failed": False,
+                    "factory_accepted_count": 1,
+                    "factory_accepted": True,
+                    "has_early_boot": True,
+                    "not_loaded": False,
+                },
+                "audio_pcm": {"ok": True, "stereo_ok": True, "nonzero_sessions": 2, "stereo_sessions": 2},
+                "video_pipeline": {"webkit_media_hits": 4, "vpu_active_count": 2},
+                "camera": {"open_pass_count": 1, "photo_exif_count": 1, "imx766_locked_count": 1},
+                "obs01_sleep": {"ok": True, "saved_max": 2047},
+            },
+            health_rc=0,
+            health_text="Verdict: PASS  Crashes: 0",
+            doctor_rc=0,
+            doctor_report={"overall_verdict": "PASS", "redlines": {"panic": {"failed": False}}},
+            crash_triage_rc=0,
+            crash_triage_report={"crash_count": 0, "blocking_crash_count": 0},
+            require_cam_ife0_lock=False,
+        )
+
+    def test_compositor_stall_hard_gate_verdict_and_backward_compat(self) -> None:
+        # 1) Legacy doctor report without compositor_stall/gpu_window_slots keys: no false positive.
+        v_legacy = self.mod.evaluate_delivery_gate_verdict(**self._green_verdict_kwargs())
+        self.assertEqual(v_legacy["verdict"], "PASS", v_legacy)
+        self.assertFalse(v_legacy["compositor_stall_detected"])
+        self.assertFalse(any("compositor_stall" in r for r in v_legacy["reasons"]))
+
+        # 2) New doctor report with detected=False and telemetry present: PASS.
+        kw_ok = self._green_verdict_kwargs()
+        kw_ok["doctor_report"] = {
+            "overall_verdict": "PASS",
+            "redlines": {"panic": {"failed": False}},
+            "compositor_stall": {"detected": False, "max_streak_frames": 0, "threshold_frames": 1000},
+            "gpu_window_slots": {"maps_status": "OK_384", "maps_window_mib": 384, "clients": {}},
+        }
+        v_ok = self.mod.evaluate_delivery_gate_verdict(**kw_ok)
+        self.assertEqual(v_ok["verdict"], "PASS", v_ok)
+        self.assertFalse(v_ok["compositor_stall_detected"])
+
+        # 3) detected=True: explicit failure reason with max_streak_frames, even when doctor rc/verdict look clean.
+        kw_stall = self._green_verdict_kwargs()
+        kw_stall["doctor_report"] = {
+            "overall_verdict": "PASS",
+            "redlines": {"panic": {"failed": False}},
+            "compositor_stall": {"detected": True, "max_streak_frames": 6848, "start_frame": 100, "end_frame": 6948},
+            "gpu_window_slots": {"maps_status": "OK_384", "maps_window_mib": 384, "clients": {}},
+        }
+        v_stall = self.mod.evaluate_delivery_gate_verdict(**kw_stall)
+        self.assertEqual(v_stall["verdict"], "FAIL")
+        self.assertIn("compositor_stall_detected:6848", v_stall["reasons"])
+        self.assertTrue(v_stall["compositor_stall_detected"])
+
+        # 4) Non-dict / null telemetry must never raise nor false-positive.
+        kw_null = self._green_verdict_kwargs()
+        kw_null["doctor_report"] = {"overall_verdict": "PASS", "redlines": {}, "compositor_stall": None}
+        self.assertEqual(self.mod.evaluate_delivery_gate_verdict(**kw_null)["verdict"], "PASS")
+
+    def test_postprocessor_passes_strict_compositor_stall_and_detects_real_stall(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            klog_path = out_dir / "klog-delivery-gate.txt"
+            klog_path.write_text("ZIZHAN_DAILY: profile=1\n", encoding="utf-8")
+            seen: list[list[str]] = []
+
+            def _fake_cmd(cmd, *, env=None, timeout=120.0):
+                seen.append([str(c) for c in cmd])
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            self.mod._run_gate_postprocessors(
+                klog_path=klog_path, out_dir=out_dir, env={}, run_cmd_fn=_fake_cmd
+            )
+            doctor_cmd = next(c for c in seen if any(a.endswith("zizhan-klog-doctor.py") for a in c))
+            self.assertIn("--strict", doctor_cmd)
+            self.assertIn("--require-audio-hal", doctor_cmd)
+            self.assertIn("--strict-compositor-stall", doctor_cmd)
+
+            # Real doctor on a stalled klog (Phase 98G form): mode 2 saved == frames deltas >= 1000 frames.
+            zc = "".join(
+                f"PONG ZC backboardd: frames {f} in-place 0, fence wait avg 1 max 2 us "
+                f"(timeouts 0, mode 2 saved {f})\n"
+                for f in (0, 600, 1200, 1800)
+            )
+            stall_dir = out_dir / "stalled"
+            stall_dir.mkdir()
+            stall_klog = stall_dir / "klog-delivery-gate.txt"
+            stall_klog.write_text(
+                "ZIZHAN_DAILY: profile=1\nZIZHAN_AUDIO_PRM: mode=42\n"
+                "ZIZHAN_AUDIO_DAEMON_AMP: armed dry=1 lvl=0\n" + zc,
+                encoding="utf-8",
+            )
+            doc_rc, doc_obj, _tri_rc, _tri_obj = self.mod._run_gate_postprocessors(
+                klog_path=stall_klog, out_dir=stall_dir, env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin"}
+            )
+            self.assertTrue((doc_obj.get("compositor_stall") or {}).get("detected"), doc_obj.get("compositor_stall"))
+            self.assertEqual(doc_obj.get("overall_verdict"), "FAIL")
+            self.assertNotEqual(doc_rc, 0)
+
     def test_c3_dark_splitview_contacts_pass_vs_wechat_black_reject_and_cold_poll(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

@@ -2376,6 +2376,10 @@ def evaluate_delivery_gate_verdict(
     ]
     if doctor_rc != 0 or doc_verdict != "PASS" or failed_redlines:
         reasons.append(f"klog_doctor_failed:rc={doctor_rc},verdict={doc_verdict},redlines={failed_redlines}")
+    comp_stall = doctor_report.get("compositor_stall")
+    comp_stall_detected = isinstance(comp_stall, dict) and comp_stall.get("detected") is True
+    if comp_stall_detected:
+        reasons.append(f"compositor_stall_detected:{comp_stall.get('max_streak_frames')}")
 
     blocking_crashes = int(crash_triage_report.get("blocking_crash_count") or 0)
     if crash_triage_rc != 0 or blocking_crashes > 0:
@@ -2389,6 +2393,7 @@ def evaluate_delivery_gate_verdict(
         "blocking_crashes": blocking_crashes,
         "doctor_verdict": doc_verdict,
         "failed_redlines": failed_redlines,
+        "compositor_stall_detected": comp_stall_detected,
     }
 
 
@@ -2502,7 +2507,7 @@ def _run_gate_postprocessors(
     env: dict[str, str],
     run_cmd_fn: Callable[..., Any] = _default_run_cmd,
 ) -> tuple[int, dict[str, Any], int, dict[str, Any]]:
-    """Run zizhan-klog-doctor.py --strict and zizhan-crash-triage.py, emitting JSON artifacts."""
+    """Run zizhan-klog-doctor.py --strict --strict-compositor-stall and zizhan-crash-triage.py, emitting JSON artifacts."""
     doctor_json = out_dir / "doctor.json"
     doc_p = run_cmd_fn(
         [
@@ -2510,6 +2515,7 @@ def _run_gate_postprocessors(
             str(REPO_ROOT / "tools/zizhan/mac/zizhan-klog-doctor.py"),
             "--strict",
             "--require-audio-hal",
+            "--strict-compositor-stall",
             "--quiet",
             str(klog_path),
             "--json",
@@ -3389,6 +3395,9 @@ def main(argv: list[str] | None = None) -> int:
             "rc": doc_rc,
             "verdict": doc_obj.get("overall_verdict") or doc_obj.get("verdict"),
             "redlines": doc_obj.get("redlines"),
+            # Phase 98G / DU-176 telemetry; None when an older doctor.json lacks the keys.
+            "compositor_stall": doc_obj.get("compositor_stall"),
+            "gpu_window_slots": doc_obj.get("gpu_window_slots"),
         }
         summary["crash_triage"] = {
             "rc": tri_rc,

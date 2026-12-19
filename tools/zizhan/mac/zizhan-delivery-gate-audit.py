@@ -209,6 +209,78 @@ def _extract_compositor_telemetry(doctor_obj: dict[str, Any] | None) -> dict[str
     }
 
 
+# Phase 98D: HAL `kZizhanAudioPropCalculateBufferFrameSize` ('cfsz') negotiation log, emitted once per
+# distinct (req, reply) pair per process by userland/ZizhanAudioPlugIn.c:
+#   syslog(LOG_NOTICE, "ZizhanAudio HAL: cfsz query req=%u reply=%u pid=%d", ...)
+RE_CFSZ_QUERY = re.compile(r"ZizhanAudio HAL:\s+cfsz query\s+req=(\d+)\s+reply=(\d+)")
+
+
+def _summarize_live_window_probe(doctor_obj: dict[str, Any] | None) -> dict[str, Any]:
+    """Host Task #36: pure-observation summary of doctor.json v65 `gpu_window_slots.live_window_probe`.
+
+    Legacy (pre-v65) archives without the field default to `observed=False, maps_diagnosis="UNOBSERVED"`.
+    Never influences MACHINE_PASS / blocking_failures.
+    """
+    gw = doctor_obj.get("gpu_window_slots") if isinstance(doctor_obj, dict) else None
+    lwp = gw.get("live_window_probe") if isinstance(gw, dict) else None
+    if not isinstance(lwp, dict):
+        return {"observed": False, "maps_diagnosis": "UNOBSERVED", "maps_live_peak_mib": None}
+    clients = lwp.get("clients") if isinstance(lwp.get("clients"), dict) else {}
+    maps = clients.get("Maps") if isinstance(clients.get("Maps"), dict) else {}
+    live_peak = maps.get("live_peak_mib")
+    return {
+        "observed": bool(lwp.get("observed")),
+        "maps_diagnosis": lwp.get("maps_diagnosis") or "UNOBSERVED",
+        "maps_live_peak_mib": live_peak if isinstance(live_peak, int) and not isinstance(live_peak, bool) else None,
+    }
+
+
+def _scan_klog_cfsz(wave_dir: Path, audio_timeline_mod: Any = None) -> dict[str, Any]:
+    """Host Task #36: read-only count of Phase 98D `'cfsz'` frame-size negotiation log lines in wave klog.
+
+    Lines duplicated verbatim across overlapping klog files (early/full) are counted once (per-line max
+    over files). No klog / unreadable klog -> `cfsz_negotiation_hits=0` (never blocking).
+    """
+    empty = {"klog_found": False, "cfsz_negotiation_hits": 0, "cfsz_distinct_replies": []}
+    try:
+        mod = audio_timeline_mod or _load_audio_timeline_module()
+        files = mod.discover_klog_files(wave_dir)
+    except Exception:
+        return empty
+    merged: dict[str, int] = {}
+    replies: set[int] = set()
+    for fp in files:
+        try:
+            lines = mod._read_text_lines(fp)
+        except Exception:
+            continue
+        per_file: dict[str, int] = {}
+        for line in lines:
+            m = RE_CFSZ_QUERY.search(line)
+            if m:
+                per_file[line] = per_file.get(line, 0) + 1
+                replies.add(int(m.group(2)))
+        for k, v in per_file.items():
+            merged[k] = max(merged.get(k, 0), v)
+    return {
+        "klog_found": True,
+        "cfsz_negotiation_hits": sum(merged.values()),
+        "cfsz_distinct_replies": sorted(replies),
+    }
+
+
+def _wave_observability(
+    doctor_obj: dict[str, Any] | None, wave_dir: Path, audio_timeline_mod: Any = None
+) -> dict[str, Any]:
+    """Pure-observation per-wave fields merged into each wave result (never affects `ok`)."""
+    cf = _scan_klog_cfsz(wave_dir, audio_timeline_mod=audio_timeline_mod)
+    return {
+        "live_window_probe": _summarize_live_window_probe(doctor_obj),
+        "cfsz_negotiation_hits": cf["cfsz_negotiation_hits"],
+        "cfsz_negotiation": cf,
+    }
+
+
 def _apply_compositor_check(
     wave: str, doctor: dict[str, Any] | None, checks: dict[str, Any], failures: list[str]
 ) -> None:
@@ -337,7 +409,7 @@ def _collect_visual_pngs(wave_tag: str, paths: list[Path]) -> list[dict[str, Any
     return items
 
 
-def audit_wave_obs15_16(wave_dir: Path) -> dict[str, Any]:
+def audit_wave_obs15_16(wave_dir: Path, *, audio_timeline_mod: Any = None) -> dict[str, Any]:
     """Audit Wave 1 (OBS-15 rotation & OBS-16 Control Center) artifacts."""
     wave_dir = Path(wave_dir)
     failures: list[str] = []
@@ -543,6 +615,7 @@ def audit_wave_obs15_16(wave_dir: Path) -> dict[str, Any]:
     return {
         "wave": "wave1_obs15_16",
         "dir_name": wave_dir.name,
+        **_wave_observability(doctor, wave_dir, audio_timeline_mod),
         "ok": len(failures) == 0,
         "checks": checks,
         "blocking_failures": failures,
@@ -843,6 +916,7 @@ def audit_wave_delivery(
     return {
         "wave": "wave2_delivery",
         "dir_name": wave_dir.name,
+        **_wave_observability(doctor, wave_dir, audio_timeline_mod),
         "ok": len(failures) == 0,
         "checks": checks,
         "audio_timeline": tl,
@@ -1023,6 +1097,7 @@ def audit_wave_cam(
     return {
         "wave": "wave3_cam",
         "dir_name": wave_dir.name,
+        **_wave_observability(doctor, wave_dir, audio_timeline_mod),
         "ok": len(failures) == 0,
         "core_cam_checks_ok": core_cam_checks_ok,
         "checks": checks,
@@ -1160,7 +1235,7 @@ def audit_delivery_gate(
     """Run complete read-only Carbon delivery-gate machine audit across all supplied waves."""
     tl_mod = audio_timeline_mod or _load_audio_timeline_module()
 
-    w1 = audit_wave_obs15_16(wave_obs15_16)
+    w1 = audit_wave_obs15_16(wave_obs15_16, audio_timeline_mod=tl_mod)
     w2 = audit_wave_delivery(wave_delivery, audio_timeline_mod=tl_mod)
     w3 = audit_wave_cam(wave_cam, audio_timeline_mod=tl_mod) if wave_cam is not None else None
     out_rep = (
@@ -1208,6 +1283,17 @@ def audit_delivery_gate(
         "out_dir_audit": out_rep,
         "visual_review_png_count": len(visual_review_pngs),
         "visual_review_pngs": visual_review_pngs,
+        # Host Task #36: pure-observation telemetry (never part of `machine_verdict`).
+        "observability": {
+            "cfsz_negotiation_hits_total": sum(int(w.get("cfsz_negotiation_hits") or 0) for w in waves_out.values()),
+            "waves": {
+                k: {
+                    "live_window_probe": w.get("live_window_probe"),
+                    "cfsz_negotiation_hits": int(w.get("cfsz_negotiation_hits") or 0),
+                }
+                for k, w in waves_out.items()
+            },
+        },
     }
     return report
 
@@ -1230,6 +1316,13 @@ def format_audit_text(report: dict[str, Any]) -> str:
         if wave_key == "wave3_cam":
             extra = f" | core_cam_checks_ok={w.get('core_cam_checks_ok')}"
         lines.append(f"\n[{wave_key}] {w['dir_name']} -> {status}{extra}")
+        lwp = w.get("live_window_probe") or {}
+        lines.append(
+            f"  - {'v65_live_window_probe':<26} : OBS   (observed={lwp.get('observed', False)}, "
+            f"maps_diagnosis={lwp.get('maps_diagnosis', 'UNOBSERVED')}, "
+            f"maps_live_peak_mib={lwp.get('maps_live_peak_mib')}, "
+            f"cfsz_negotiation_hits={int(w.get('cfsz_negotiation_hits') or 0)})"
+        )
         for ck_name, ck in (w.get("checks") or {}).items():
             ck_ok = "PASS" if ck.get("ok") else "FAIL"
             detail_parts: list[str] = []
@@ -1261,6 +1354,39 @@ def format_audit_text(report: dict[str, Any]) -> str:
         lines.append("\nBlocking Failures: none (proceed to Carbon frame-by-frame visual review)")
 
     return "\n".join(lines)
+
+
+def format_audit_markdown(report: dict[str, Any]) -> str:
+    """Render the audit as Markdown (verdict + per-wave v65 live-window probe / Phase 98D 'cfsz' telemetry)."""
+    obs = report.get("observability") or {}
+    lines: list[str] = [
+        "# Zizhan Carbon 交付总审（机器部分）",
+        "",
+        f"- **机器判定**：`{report['machine_verdict']}`（blocking=`{report['blocking_failure_count']}`）",
+        f"- **Carbon 视觉签收必需**：`{report['carbon_visual_signoff_required']}`；"
+        f"`final_delivery_gate_ready`=`{report['final_delivery_gate_ready']}`",
+        f"- **视觉复核 PNG 数**：`{report['visual_review_png_count']}`",
+        f"- **`'cfsz'` 帧长协商命中合计**（纯观测）：`{obs.get('cfsz_negotiation_hits_total', 0)}`",
+        "",
+        "## 波次汇总",
+        "",
+        "| 波次 | 目录 | 结果 | live_probe observed | Maps 诊断 | Maps live_peak (MiB) | cfsz 命中 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for wave_key, w in report["waves"].items():
+        lwp = w.get("live_window_probe") or {}
+        peak = lwp.get("maps_live_peak_mib")
+        lines.append(
+            f"| `{wave_key}` | `{w['dir_name']}` | {'PASS' if w['ok'] else 'FAIL'} "
+            f"| `{lwp.get('observed', False)}` | `{lwp.get('maps_diagnosis', 'UNOBSERVED')}` "
+            f"| {'-' if peak is None else peak} | {int(w.get('cfsz_negotiation_hits') or 0)} |"
+        )
+    lines.extend(["", "## 阻断项", ""])
+    if report["blocking_failures"]:
+        lines.extend(f"- {bf}" for bf in report["blocking_failures"])
+    else:
+        lines.append("无（仍须 Carbon 逐帧视觉复核后才可宣布 DELIVERY_GATE_PASS）")
+    return "\n".join(lines) + "\n"
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1311,6 +1437,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+    ap.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Emit a Markdown report (ignored when --json is given).",
+    )
     return ap
 
 
@@ -1327,6 +1458,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
+    elif args.markdown:
+        print(format_audit_markdown(report), end="")
     else:
         print(format_audit_text(report))
     return 0 if report["machine_verdict"] == "MACHINE_PASS" else 1

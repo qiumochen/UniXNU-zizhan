@@ -146,8 +146,30 @@ service_copy_property(__attribute__((unused)) void *target, void *refcon, __attr
 #define TOUCH_MODE_WAKE         0xfe
 #define TOUCH_MODE_OFF          0xff
 static int touch_mode;
+static int touch_edge_legacy;
 static bool latency_trace;
 static mach_timebase_info_data_t latency_clock;
+
+/* Query folded lid state (bit 6 of kern.zizhan_cam_ctrl); returns 1 if folded, 0 otherwise. */
+static int zizhan_touch_lid_closed(void)
+{
+    static int mib[4];
+    static size_t mib_len = 0;
+    static int mib_tried = 0;
+    if (!mib_tried) {
+        size_t n = 4;
+        if (sysctlnametomib("kern.zizhan_cam_ctrl", mib, &n) == 0 && n > 0 && n <= 4) {
+            mib_len = n;
+        }
+        mib_tried = 1;
+    }
+    int out = 0;
+    size_t out_sz = sizeof(out);
+    if (mib_len > 0 && sysctl(mib, (u_int)mib_len, &out, &out_sz, NULL, 0) == 0) {
+        return (int)(((uint32_t)out >> 6) & 1u);
+    }
+    return 0;
+}
 static uint64_t latency_us(uint64_t ticks)
 {
     return latency_clock.denom ? (uint64_t)((__uint128_t)ticks * latency_clock.numer / latency_clock.denom / 1000) : 0;
@@ -335,8 +357,9 @@ send_touch(IOHIDServiceClientRef screen, const struct pong_touch *t)
 	fingers[f].x = nx;
 	fingers[f].y = ny;
 	if (t->type == PONG_TOUCH_DOWN) {
-		fingers[f].edge = fingers[f].x < EDGE_SIDE || fingers[f].x > 1 - EDGE_SIDE || fingers[f].y < EDGE_TOP ||
-		    fingers[f].y > 1 - EDGE_BOTTOM;
+		const int lid_closed = zizhan_touch_lid_closed();
+		const int legacy = __atomic_load_n(&touch_edge_legacy, __ATOMIC_RELAXED);
+		fingers[f].edge = zizhan_touch_is_edge(fingers[f].x, fingers[f].y, lid_closed, legacy) != 0;
 	}
 	for (unsigned i = 0; i < MAX_FINGERS; i++) {
 		any |= fingers[i].touching;
@@ -425,11 +448,18 @@ input_thread(void *unused)
         wake_control=make_service(client,"Pong touch wake control",HID_PAGE_CONSUMER,HID_USAGE_CONSUMER_CONTROL,false);
     say("Pong touch HID: display-integrated digitizer opened\n");
     if (wake_control) say("Pong touch HID: tap-to-wake consumer opened\n");
-    char bootargs[1024]={};size_t bootargs_size=sizeof(bootargs);
-    if(sysctlbyname("kern.bootargs",bootargs,&bootargs_size,NULL,0)==0) {
-        bootargs[sizeof(bootargs)-1]=0;
+    char bootargs[2048]={};size_t bootargs_size=sizeof(bootargs)-1;
+    if (sysctlbyname("kern.zizhan_bootargs",bootargs,&bootargs_size,NULL,0) != 0) {
+        bootargs_size=sizeof(bootargs)-1;
+        (void)sysctlbyname("kern.bootargs",bootargs,&bootargs_size,NULL,0);
+    }
+    bootargs[sizeof(bootargs)-1]=0;
+    {
         const char *option=strstr(bootargs,"touch_lat=1");
         latency_trace=option && (option==bootargs || option[-1]==' ') && (option[11]==0 || option[11]==' ');
+        const int edge_leg=zizhan_hid_edge_tip_legacy_enabled(bootargs);
+        __atomic_store_n(&touch_edge_legacy,edge_leg,__ATOMIC_RELAXED);
+        say("Pong touch HID: edge_tip_legacy=%d (inner_edge=%.1fpt)\n",edge_leg,ZIZHAN_INNER_EDGE_PT);
     }
     if(mach_timebase_info(&latency_clock)!=KERN_SUCCESS)latency_trace=false;
     unsigned latency_count=0,first_move=0;
@@ -537,16 +567,29 @@ buttons_thread(void *unused)
 }
 
 /*
- * zizhan SENS-03 / OBS-15: how the device is held, from gravity in g (iOS axes: -y down when upright, -z down lying face up).
- * 1 portrait, 2 upside down, 3 landscape with the top to the left, 4 with the top to the right, 5 face up, 6 face down;
- * 0 while it cannot be told. Delegates to zizhan_orient_filter_step() (0.36g / 0.15g / 0.90 by default;
- * zizhan_orient_low_tilt=0 restores legacy 0.60g / 0.25g / 0.85).
+ * zizhan SENS-03 / OBS-15: dispatch a CoreMotion {0x20, 0x8a} device orientation event (usage 100..106)
+ * with a monotonically growing vendor-defined timestamp child (page 0xff15, usage 2) so CLOrientationNotifier
+ * never drops the sample as stale.
  */
-static int
-held_orientation(double x,double y,double z,int low_tilt)
+static Boolean
+zizhan_dispatch_orient_event(IOHIDServiceClientRef held, uint64_t stamp, int orient)
 {
-    static ZizhanOrientFilter filter;
-    return zizhan_orient_filter_step(&filter,x,y,z,low_tilt);
+    if (!held || !IOHIDEventCreateDeviceOrientationEventWithUsage || !IOHIDEventCreateVendorDefinedEvent) {
+        return false;
+    }
+    IOHIDEventRef turned=IOHIDEventCreateDeviceOrientationEventWithUsage(NULL,stamp,100u+(uint32_t)orient,0);
+    if (!turned) {
+        return false;
+    }
+    IOHIDEventRef clock=IOHIDEventCreateVendorDefinedEvent(NULL,stamp,0xff15,2,0,(uint8_t *)&stamp,sizeof(stamp),0);
+    if (clock) {
+        IOHIDEventAppendEvent(turned,clock,0);
+        CFRelease(clock);
+    }
+    IOHIDEventSetIntegerValue(turned,FIELD_IS_BUILT_IN,1);
+    const Boolean sent=IOHIDVirtualServiceClientDispatchEvent(held,turned);
+    CFRelease(turned);
+    return sent;
 }
 
 /*
@@ -603,6 +646,7 @@ sensors_thread(void *unused)
     const int want_compass_typed=zizhan_hid_compass_typed_enabled(args);
     const int gyro_invert=zizhan_hid_gyro_invert_enabled(args);
     const int orient_low_tilt=zizhan_hid_orient_low_tilt_enabled(args);
+    const int want_unfolded_seed=zizhan_hid_unfolded_seed_enabled(args);
     IOHIDEventSystemClientRef client=NULL;IOHIDServiceClientRef accel=NULL,held=NULL,als=NULL,gyro=NULL,compass=NULL;
     const int types[]={HID_CLIENT_SIMPLE,HID_CLIENT_RATE_CONTROLLED};
     for (unsigned i=0;i<2 && !accel;i++) {
@@ -647,17 +691,38 @@ sensors_thread(void *unused)
         say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s (low_tilt=%d)\n",
             held?"opened":"unavailable",als?"opened":"unavailable",orient_low_tilt);
     }
+    /* zizhan_orient_test=1: report the orientations 0..6 in turn, about 10 s each, whatever the accelerometer says */
+    const int orientation_test=strstr(args,"zizhan_orient_test=1")!=NULL;
+    ZizhanOrientFilter orient_filter = {0, 0, 0};
+    int last_held=-1;
+    /* Phase 101A: Seed unfolded upright orientation (usage 104 -> wori=4) immediately after the
+     * virtual orientation service opens and BEFORE blocking on /dev/zizhan-sensors (18-50s SLPI
+     * SUID enumeration window). Never seeds while folded (lid_closed != 0). */
+    const int init_lid_closed = zizhan_touch_lid_closed();
+    const int init_seed_ori = orientation_test ? 0 : zizhan_hid_initial_seed_orient(want_unfolded_seed, init_lid_closed);
+    if (held && init_seed_ori > 0) {
+        const Boolean sent = zizhan_dispatch_orient_event(held, mach_absolute_time(), init_seed_ori);
+        zizhan_orient_filter_seed(&orient_filter, init_seed_ori);
+        last_held = init_seed_ori;
+        say("Zizhan sensors HID: unfolded seed orientation -> %d sent=%d (lid=%d)\n", init_seed_ori, sent, init_lid_closed);
+    }
     int device=-1;
     for (unsigned i=0;i<2400 && device<0;i++) {
         device=open("/dev/zizhan-sensors",O_RDONLY);
-        if (device<0) usleep(250000);
+        if (device<0) {
+            /* Re-seed once at ~4s while waiting for SLPI so late-subscribing SpringBoard receives wori=4. */
+            if (i == 16u && held && init_seed_ori > 0 && zizhan_touch_lid_closed() == 0) {
+                const Boolean sent = zizhan_dispatch_orient_event(held, mach_absolute_time(), init_seed_ori);
+                say("Zizhan sensors HID: unfolded seed re-dispatch -> %d sent=%d\n", init_seed_ori, sent);
+            }
+            usleep(250000);
+        }
     }
     if (device<0) {say("Zizhan sensors HID: no /dev/zizhan-sensors after 10 minutes (%s); the services stay silent\n",strerror(errno));return NULL;}
     say("Zizhan sensors HID: samples from /dev/zizhan-sensors\n");
-    if (strstr(args,"zizhan_accel_test=")) orientation_probe();
-    /* zizhan_orient_test=1: report the orientations 0..6 in turn, about 10 s each, whatever the accelerometer says */
-    const int orientation_test=strstr(args,"zizhan_orient_test=1")!=NULL;
-    int last_held=-1;
+    if (strstr(args,"zizhan_accel_test=")) {
+        orientation_probe();
+    }
     int gnss_tok_sv=-1,gnss_tok_ll=-1,gnss_tok_aa=-1,gnss_tok_vl=-1;
     uint16_t gnss_seq=0;
     int32_t gnss_hacc_cm=0,gnss_alt_dm=0,gnss_spd_cms=0,gnss_hdg_ddeg=-1;
@@ -765,22 +830,12 @@ sensors_thread(void *unused)
         IOHIDEventSetIntegerValue(event,FIELD_IS_BUILT_IN,1);
         if (!IOHIDVirtualServiceClientDispatchEvent(accel,event)) refused++;
         CFRelease(event);
-        const int now_held=orientation_test?(int)(count/500%7):held_orientation(x,y,z,orient_low_tilt);
+        const int now_held=orientation_test?(int)(count/500%7):zizhan_orient_filter_step(&orient_filter,x,y,z,orient_low_tilt);
         if (held && now_held!=last_held && (now_held || orientation_test)) {
             /* CoreMotion's CLOrientationNotifier::onIohidEvent takes field 0xa0004 of an orientation event and accepts
              * 100..106: 100 + the orientation (0 unknown, 1 portrait ... 6 face down); anything else is "invalid" */
-            IOHIDEventRef turned=IOHIDEventCreateDeviceOrientationEventWithUsage(NULL,sample.time,100u+(uint32_t)now_held,0);
-            if (turned) {
-                /* ... and takes the sample's time from a vendor-defined child (page 0xff15, usage 2, eight bytes), the motion
-                 * coprocessor's own clock; without it the time reads 0 and the event is "stale" (sens-6). It only has to grow. */
-                uint64_t stamp=sample.time;
-                IOHIDEventRef clock=IOHIDEventCreateVendorDefinedEvent(NULL,sample.time,0xff15,2,0,(uint8_t *)&stamp,sizeof(stamp),0);
-                if (clock) {IOHIDEventAppendEvent(turned,clock,0);CFRelease(clock);}
-                IOHIDEventSetIntegerValue(turned,FIELD_IS_BUILT_IN,1);
-                const Boolean sent=IOHIDVirtualServiceClientDispatchEvent(held,turned);
-                CFRelease(turned);
-                say("Zizhan sensors HID: orientation %d -> %d sent=%d\n",last_held,now_held,sent);
-            }
+            const Boolean sent = zizhan_dispatch_orient_event(held, sample.time, now_held);
+            say("Zizhan sensors HID: orientation %d -> %d sent=%d\n",last_held,now_held,sent);
             last_held=now_held;
         }
         if (count<4 || count%500==0) {

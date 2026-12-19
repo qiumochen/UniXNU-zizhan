@@ -107,8 +107,11 @@ COLD_POLL_STEP_S: float = 2.5
 SPLIT_COL_NONBLACK_RATIO_MIN: float = 0.045
 SPLIT_COL_MEAN_LUMA_MIN: float = 2.5
 
-# 25-degree SLPI tilt vector locking unfolded inner panel into calibrated wori=1
-# (matches run-wave-obs15-16.py ccw90_25deg verified [4,1,3,2,4]; restored to auto before fold/sleep)
+# Phase 101A Gate #7: Unfolded MIX Fold 2 inner panel physical upright orientation is wori=4
+# (camera bar top, USB-C bottom; 25-deg upright tilt SLPI vector (0, +4145, +8888)).
+# Delivery gate verifies native cold-boot active_ori == 4 BEFORE applying WORI1_ACCEL_OVERRIDE
+# solely for the legacy pixel-measured wori=1 tap fixtures below (restored to auto before fold/sleep).
+WORI4_ACCEL_OVERRIDE: tuple[int, int, int] = (0, 4145, 8888)
 WORI1_ACCEL_OVERRIDE: tuple[int, int, int] = (4145, 0, 8888)
 
 # SpringBoard two-button system alert (1080x958 scale=2 wori=1) dismiss hotzones:
@@ -231,6 +234,7 @@ RE_ORIENT_STATUS = re.compile(
     r"Zizhan scene18:\s+(?:orient-status|boot orient state)\s+"
     r"locked=(-?\d+)\s+lock_ori=(-?\d+)\s+active_ori=(-?\d+)"
     r"(?:\s+cc_state=(-?\d+))?(?:\s+healed=(\d+))?(?:\s+fold_flag=(\d+))?"
+    r"(?:\s+home_ori=(-?\d+))?(?:\s+sb_ori=(-?\d+))?(?:\s+cc_ori=(-?\d+))?"
 )
 
 
@@ -1807,7 +1811,7 @@ def parse_last_orient_status(klog_text: str) -> dict[str, int] | None:
     if not matches:
         return None
     m = matches[-1]
-    return {
+    rec: dict[str, int] = {
         "locked": int(m.group(1)),
         "lock_ori": int(m.group(2)),
         "active_ori": int(m.group(3)),
@@ -1815,6 +1819,13 @@ def parse_last_orient_status(klog_text: str) -> dict[str, int] | None:
         "healed": int(m.group(5)) if m.group(5) is not None else 0,
         "fold_flag": int(m.group(6)) if m.group(6) is not None else -1,
     }
+    if m.group(7) is not None:
+        rec["home_ori"] = int(m.group(7))
+    if m.group(8) is not None:
+        rec["sb_ori"] = int(m.group(8))
+    if m.group(9) is not None:
+        rec["cc_ori"] = int(m.group(9))
+    return rec
 
 
 def extract_expected_bundle_id(target: str) -> str:
@@ -2258,9 +2269,22 @@ def evaluate_delivery_gate_verdict(
     crash_triage_rc: int,
     crash_triage_report: dict[str, Any],
     require_cam_ife0_lock: bool = False,
+    boot_orient_status: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute strict quantitative PASS/FAIL verdict across every delivery gate pillar."""
     reasons: list[str] = []
+
+    # Phase 101A Gate #7: When live boot_orient_status is provided (always passed in main()),
+    # unfolded cold boot BEFORE any op=accel must natively unlock & land upright wori=4.
+    if boot_orient_status is not None:
+        if boot_orient_status.get("locked") != 0:
+            reasons.append(f"boot_orient_locked:{boot_orient_status}")
+        if boot_orient_status.get("active_ori") != 4:
+            reasons.append(f"boot_orient_not_upright_wori4:{boot_orient_status}")
+        for wk in ("home_ori", "sb_ori"):
+            wv = boot_orient_status.get(wk)
+            if wv is not None and int(wv) > 0 and int(wv) != 4:
+                reasons.append(f"boot_orient_window_mismatch:{wk}={wv}")
 
     apps_total = int(apps_18_report.get("total") or 0)
     apps_ok = int(apps_18_report.get("nonblack_ok") or 0)
@@ -3420,6 +3444,7 @@ def main(argv: list[str] | None = None) -> int:
             crash_triage_rc=tri_rc,
             crash_triage_report=tri_obj,
             require_cam_ife0_lock=require_ife0,
+            boot_orient_status=boot_orient or {},
         )
         summary["delivery_gate_verdict"] = verdict
     except Exception as exc:

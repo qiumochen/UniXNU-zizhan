@@ -435,6 +435,70 @@ def audit_wave_obs15_16(wave_dir: Path) -> dict[str, Any]:
     if not cc_p2_ok:
         failures.append(f"wave1_obs15_16:cc_p2_media_diff_failed:diff={p2_diff},nonblack_pct={p2_nb}")
 
+    # 5b. Phase 101A Gate #7 anti-false-green checks (when present in summary.json)
+    boot_ori = summary.get("boot_orient_status")
+    if isinstance(boot_ori, dict):
+        boot_ok = boot_ori.get("locked") == 0 and boot_ori.get("active_ori") == 4
+        for wk in ("home_ori", "sb_ori"):
+            wv = boot_ori.get(wk)
+            if wv is not None and int(wv) > 0 and int(wv) != 4:
+                boot_ok = False
+        checks["boot_orient_native_wori4"] = {"ok": boot_ok, "status": boot_ori}
+        if not boot_ok:
+            failures.append(f"wave1_obs15_16:boot_orient_not_upright_wori4:{boot_ori}")
+
+    cc_p1_st = summary.get("cc_first_pull_p1_status")
+    if isinstance(cc_p1_st, dict):
+        cc_st_ok = cc_p1_st.get("cc_state") == 2
+        checks["cc_first_pull_state"] = {"ok": cc_st_ok, "cc_state": cc_p1_st.get("cc_state")}
+        if not cc_st_ok:
+            failures.append(f"wave1_obs15_16:cc_first_pull_state_not_2:{cc_p1_st.get('cc_state')}")
+
+    cc_dis_st = summary.get("cc_after_dismiss_status")
+    if isinstance(cc_dis_st, dict):
+        cc_dis_ok = cc_dis_st.get("cc_state") == 0
+        checks["cc_after_dismiss_state"] = {"ok": cc_dis_ok, "cc_state": cc_dis_st.get("cc_state")}
+        if not cc_dis_ok:
+            failures.append(f"wave1_obs15_16:cc_after_dismiss_state_not_0:{cc_dis_st.get('cc_state')}")
+
+    obs_klog = summary.get("obs15_16_klog")
+    if isinstance(obs_klog, dict):
+        hooks_ok = int(obs_klog.get("cc_hooks_installed") or 0) == 4
+        prewarm_ok = bool(obs_klog.get("cc_prewarm_complete"))
+        slpi_live = obs_klog.get("slpi_live_accel")
+        slpi_ok = True if slpi_live is None else (isinstance(slpi_live, dict) and bool(slpi_live.get("ok")))
+        klog_gate_ok = hooks_ok and prewarm_ok and slpi_ok
+        checks["obs15_16_klog_gate7"] = {
+            "ok": klog_gate_ok,
+            "cc_hooks_installed": obs_klog.get("cc_hooks_installed"),
+            "cc_prewarm_complete": prewarm_ok,
+            "slpi_live_ok": slpi_ok,
+        }
+        if not hooks_ok:
+            failures.append(f"wave1_obs15_16:cc_hooks_not_4:{obs_klog.get('cc_hooks_installed')}")
+        if not prewarm_ok:
+            failures.append("wave1_obs15_16:cc_prewarm_not_complete")
+        if not slpi_ok:
+            failures.append(f"wave1_obs15_16:slpi_live_accel_unhealthy:{slpi_live}")
+
+    cc_4way = summary.get("cc_4way_checks")
+    if isinstance(cc_4way, list):
+        by_ori = {int(x["ori"]): x for x in cc_4way if isinstance(x, dict) and x.get("ori") in (1, 2, 3, 4)}
+        bad_4way: list[str] = []
+        for req_o in (4, 1, 3, 2):
+            ent = by_ori.get(req_o)
+            if ent is None:
+                bad_4way.append(f"missing:{req_o}")
+                continue
+            px = ent.get("pixels") if isinstance(ent.get("pixels"), dict) else {}
+            ps = ent.get("pull_status") if isinstance(ent.get("pull_status"), dict) else {}
+            ds = ent.get("dismiss_status") if isinstance(ent.get("dismiss_status"), dict) else {}
+            if not px.get("page1_visible") or ps.get("active_ori") != req_o or ps.get("cc_state") != 2 or ds.get("cc_state") != 0:
+                bad_4way.append(f"ori{req_o}:vis={px.get('page1_visible')},act={ps.get('active_ori')},cc={ps.get('cc_state')},dis={ds.get('cc_state')}")
+        checks["cc_4way_pull"] = {"ok": len(bad_4way) == 0, "bad": bad_4way}
+        if bad_4way:
+            failures.append(f"wave1_obs15_16:cc_4way_failed:{','.join(bad_4way)}")
+
     # 6. Doctor 0/12 redlines
     if doctor is not None:
         doc_st = _extract_redline_status(doctor)

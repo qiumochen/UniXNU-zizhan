@@ -340,11 +340,13 @@ inline bool step_hinge_fold(HingeFoldState &hs, int32_t deg_milli) {
 }
 
 /* Orthogonal SO(3) in-plane IMU axis rotation (det = +1) around +Z (out of inner panel).
- * Mix Fold 2's 2160x1916 scanout has UIKit nominal Portrait (wori=1, 1080x958) rotated 90 deg CCW
- * relative to physical upright (hinge vertical, camera bar +Y_slpi at top, USB-C -Y_slpi at bottom).
+ * Mix Fold 2's 2160x1916 scanout has UIKit nominal Portrait (wori=1, 1080x958) rotated 90 deg CW
+ * relative to physical upright (hinge vertical, camera bar +Y_slpi at top fb_x=0, USB-C -Y_slpi at
+ * bottom fb_x=2159, power/volume buttons +X_slpi at right fb_y=0).
  * rot=1 (default): (x', y', z') = (-y, +x, +z) maps physical upright (0, +g, 0) to (-g, 0, 0) ->
- * HID (+1, 0, 0) g -> UIInterfaceOrientationLandscapeRight (wori=4, 958x1080, saf=[0,-1,1,0]),
- * placing UI top at the camera bar and UI bottom at the USB-C port across all 4 quadrants. */
+ * HID (+1, 0, 0) g -> UIDeviceOrientationLandscapeRight (4) -> UIInterfaceOrientationLandscapeLeft
+ * (wori=4, 958x1080, saf=[0,-1,1,0]), placing UI top at the camera bar and UI bottom at the USB-C
+ * port across all 4 quadrants. */
 constexpr uint32_t kDefaultImuRot = 1u;
 
 /* Effective IMU rotation: folded outer cover (1080x2520) is natively upright (rot=0);

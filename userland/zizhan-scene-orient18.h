@@ -104,7 +104,7 @@ static inline long zizhan_scene_launch_orient_override(int enabled, long current
 
 /* OUTER-04: Pure-C state machine for folded outer-cover portrait lock in SpringBoard.
  * The 6.56" outer AMOLED scans out natively upright portrait (UIInterfaceOrientationPortrait = 1),
- * whereas the 8.02" inner OLED uses UIInterfaceOrientationLandscapeRight (4) when held upright.
+ * whereas the 8.02" inner OLED uses UIInterfaceOrientationLandscapeLeft (4) when held upright.
  *
  * Returns:
  *   1       = lock to UIInterfaceOrientationPortrait (1) while folded
@@ -180,6 +180,55 @@ static inline int zizhan_cover_orient_boot_heal_action(int enabled, int lid_clos
         return 1;
     }
     return 0;
+}
+
+/* Phase 101A (OBS-15): Decide whether SpringBoard's activeInterfaceOrientation should be
+ * synchronized to eliminate cold-boot wori=1 sideways lock-in or device/home vs active
+ * 90-deg split-brain (e.g. SBHomeScreenWindow=4 while activeInterfaceOrientation=1).
+ *
+ * Returns target orientation 1..4 to pass to SpringBoard noteInterfaceOrientationChanged:,
+ * or 0 if no sync is needed. Never overrides folded outer screen or user orientation lock. */
+static inline long zizhan_sb_orient_sync_target(int enabled,
+                                                int lid_closed,
+                                                int is_user_locked,
+                                                long dev_ori,
+                                                long active_ori,
+                                                long home_win_ori,
+                                                int home_win_visible,
+                                                int boot_seed_done)
+{
+    if (!enabled || lid_closed != 0 || is_user_locked != 0) {
+        return 0;
+    }
+    if (home_win_visible && home_win_ori >= 1 && home_win_ori <= 4 &&
+        active_ori >= 1 && active_ori <= 4 && home_win_ori != active_ori) {
+        return home_win_ori;
+    }
+    if (home_win_visible && dev_ori >= 1 && dev_ori <= 4 &&
+        active_ori >= 1 && active_ori <= 4 && dev_ori != active_ori) {
+        return dev_ori;
+    }
+    if (!boot_seed_done && active_ori == 1L &&
+        (dev_ori == 0L || dev_ori == 4L || dev_ori == 5L || dev_ori == -1L)) {
+        return 4L;
+    }
+    return 0;
+}
+
+/* Phase 101A (OBS-14 alignment): Effective supported interface orientation mask for
+ * bili-universal on unfolded wide inner screen. Unfolded upright is wori=4 (0x10UL) and
+ * free 4-way rotation is 0x1eUL; only explicit zizhan_bili_legacy_wori1=1 forces 0x2UL. */
+static inline unsigned long zizhan_bili_effective_orient_mask(unsigned long orig_mask,
+                                                              int wide_inner,
+                                                              int legacy_wori1)
+{
+    if (!wide_inner) {
+        return orig_mask;
+    }
+    if (legacy_wori1) {
+        return 0x2UL;
+    }
+    return (orig_mask != 0UL ? orig_mask : 0x1eUL) | 0x1eUL;
 }
 
 #endif

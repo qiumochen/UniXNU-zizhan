@@ -169,6 +169,63 @@ static inline int zizhan_hid_orient_low_tilt_enabled(const char *bootargs)
     return 1;
 }
 
+/* Phase 101A (OBS-15): Cold-boot unfolded upright orientation seed (wori=4) before SLPI
+ * enumerates (18-50s) and during flat/low-tilt FaceUp=5 startup. Default ON; explicit
+ * zizhan_unfolded_seed_ori=0 restores legacy unseeded startup (wori=1 sideways). */
+static inline int zizhan_hid_unfolded_seed_enabled(const char *bootargs)
+{
+    char val[32];
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_unfolded_seed_ori=", val, sizeof(val))) {
+        return strcmp(val, "0") == 0 ? 0 : 1;
+    }
+    return 1;
+}
+
+/* Phase 101A (OBS-15/16): Symmetric 42 pt 4-edge DIGITIZER_FROM_EDGE_TIP (0x800) thresholds
+ * on unfolded 2160x1916 (1080x958 pt) inner screen. Default ON (legacy=0); explicit
+ * zizhan_edge_tip_legacy=1 restores legacy iPhone X asymmetric EDGE_SIDE/EDGE_TOP/EDGE_BOTTOM. */
+static inline int zizhan_hid_edge_tip_legacy_enabled(const char *bootargs)
+{
+    char val[32];
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_edge_tip_legacy=", val, sizeof(val))) {
+        return strcmp(val, "1") == 0 ? 1 : 0;
+    }
+    return 0;
+}
+
+/* Return initial HID device orientation usage offset (4 = UIDeviceOrientationLandscapeRight ->
+ * UIInterfaceOrientationLandscapeLeft wori=4) on unfolded inner panel, or 0 when disabled or folded. */
+static inline int zizhan_hid_initial_seed_orient(int seed_enabled, int lid_closed)
+{
+    if (!seed_enabled || lid_closed != 0) {
+        return 0;
+    }
+    return 4;
+}
+
+#define ZIZHAN_INNER_EDGE_PT 42.0
+#define ZIZHAN_INNER_W_PT    1080.0
+#define ZIZHAN_INNER_H_PT    958.0
+#define ZIZHAN_INNER_EDGE_X  (ZIZHAN_INNER_EDGE_PT / ZIZHAN_INNER_W_PT) /* 0.038889 (42 pt along 1080 pt) */
+#define ZIZHAN_INNER_EDGE_Y  (ZIZHAN_INNER_EDGE_PT / ZIZHAN_INNER_H_PT) /* 0.043841 (42 pt along 958 pt) */
+
+/* Decide whether normalized touch-down (nx, ny) in [0, 1]^2 qualifies for DIGITIZER_FROM_EDGE_TIP (0x800).
+ * On unfolded inner panel (lid_closed == 0 && !legacy_edge), all 4 physical edges share a symmetric
+ * 42 pt (~2.9 mm) hotzone so Control Center / Notification Center pull-down works identically in wori 1/2/3/4.
+ * On folded outer cover (lid_closed != 0) or zizhan_edge_tip_legacy=1, keeps original portrait thresholds. */
+static inline int zizhan_touch_is_edge(double nx, double ny, int lid_closed, int legacy_edge)
+{
+    if (legacy_edge || lid_closed != 0) {
+        const double edge_side = 16.0 / 375.0;
+        const double edge_top = 16.0 / 812.0;
+        const double edge_bottom = 34.0 / 812.0;
+        return (nx < edge_side || nx > 1.0 - edge_side ||
+                ny < edge_top || ny > 1.0 - edge_bottom) ? 1 : 0;
+    }
+    return (nx < ZIZHAN_INNER_EDGE_X || nx > 1.0 - ZIZHAN_INNER_EDGE_X ||
+            ny < ZIZHAN_INNER_EDGE_Y || ny > 1.0 - ZIZHAN_INNER_EDGE_Y) ? 1 : 0;
+}
+
 /* SLPI ZIZHAN_SENSOR_GYRO reports mrad/s in right-hand coordinates; iOS HID gyro expects deg/s
  * with matching right-hand sign (sign = +1.0 by default, -1.0 only if invert != 0).
  * Clamped to [-4000, +4000] deg/s. */
@@ -246,6 +303,18 @@ typedef struct {
     int candidate;
     unsigned stable;
 } ZizhanOrientFilter;
+
+static inline void zizhan_orient_filter_seed(ZizhanOrientFilter *f, int initial_orient)
+{
+    if (!f) {
+        return;
+    }
+    if (initial_orient >= 1 && initial_orient <= 4) {
+        f->current = initial_orient;
+        f->candidate = 0;
+        f->stable = 0;
+    }
+}
 
 static inline int zizhan_orient_filter_step(ZizhanOrientFilter *f, double x, double y, double z, int low_tilt)
 {

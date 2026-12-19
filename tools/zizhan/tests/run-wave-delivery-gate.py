@@ -2087,6 +2087,51 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
                 verdict["reasons"],
             )
 
+    def test_phase101a_gate7_boot_orient_wori4_requirement(self) -> None:
+        self.assertEqual(self.mod.WORI4_ACCEL_OVERRIDE, (0, 4145, 8888))
+        st = self.mod.parse_last_orient_status(
+            "Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori=4 cc_state=0 fold_flag=0 home_ori=4 sb_ori=4 cc_ori=4"
+        )
+        self.assertEqual(st["active_ori"], 4)
+        self.assertEqual(st["home_ori"], 4)
+        self.assertEqual(st["sb_ori"], 4)
+
+        base_kw = dict(
+            apps_18_report={"total": 18, "nonblack_ok": 18, "missing_spawns": [], "transition_failed": []},
+            safari_av={"motion": {"ok": True, "moving_pairs": 2}, "stage_klog": {"webkit_media_hits": 1, "audio_pcm": {"ok": True, "nonzero_sessions": 1}}},
+            bilibili_av={"motion": {"ok": True, "moving_pairs": 2}, "upright_aspect_ok": True, "stage_klog": {"bili_audio_active_hits": 1, "audio_pcm": {"stereo_ok": True, "stereo_sessions": 1}}},
+            camera_photos={"viewfinder_ok": True, "thumb_updated": True, "photos_opened": True, "opened_via": "camera_thumb", "stage_klog": {"photo_exif_count": 1, "open_pass_count": 1}},
+            outer_sleep={"outer_ok": True, "sleep_wake_ok": True},
+            klog_invariants={
+                "audio_pcm": {"ok": True, "stereo_ok": True, "nonzero_sessions": 2, "stereo_sessions": 2},
+                "audio_hal": {"ok": True},
+                "gpu_bo_pool": {"ok": True, "pool_mib": 1536, "fell_back_max": 0},
+                "wifi_dhcp": {"ok": True},
+                "bt_ibs": {"ok": True},
+                "silence_invariant": {"ok": True},
+                "obs01_sleep": {"ok": True},
+            },
+            health_rc=0,
+            health_text="Verdict: PASS  Crashes: 0",
+            doctor_rc=0,
+            doctor_report={"overall_verdict": "PASS", "redlines": {}},
+            crash_triage_rc=0,
+            crash_triage_report={"crash_count": 0, "blocking_crash_count": 0},
+        )
+        v_ok = self.mod.evaluate_delivery_gate_verdict(
+            **base_kw,
+            boot_orient_status={"locked": 0, "active_ori": 4, "home_ori": 4, "sb_ori": 4},
+        )
+        self.assertEqual(v_ok["verdict"], "PASS", v_ok)
+
+        v_sideways = self.mod.evaluate_delivery_gate_verdict(
+            **base_kw,
+            boot_orient_status={"locked": 0, "active_ori": 1, "home_ori": 4, "sb_ori": 1},
+        )
+        self.assertEqual(v_sideways["verdict"], "FAIL")
+        self.assertTrue(any("boot_orient_not_upright_wori4" in r for r in v_sideways["reasons"]), v_sideways["reasons"])
+        self.assertTrue(any("boot_orient_window_mismatch:sb_ori=1" in r for r in v_sideways["reasons"]), v_sideways["reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()

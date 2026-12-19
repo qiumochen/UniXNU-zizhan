@@ -683,6 +683,83 @@ def _default_run_cmd(
     return subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout)
 
 
+class IncrementalKlogCollector:
+    """Lossless incremental klog stitcher using debugd `X-Zizhan-Next-Seq` cursors with bounded retries.
+
+    Eliminates repeated full `log --since 0` re-transfers (>1.2 MiB per query) while preserving
+    a complete, un-wrapped `klog-obs15-16.txt` for `klog-doctor`, `crash-triage`, and Gate #7 audit.
+    """
+
+    def __init__(
+        self,
+        fetch_chunk_fn: Callable[[int, int], tuple[bytes, int, int, int]],
+        *,
+        max_chunk_bytes: int = 65536,
+        max_retries: int = 3,
+        retry_sleep_s: float = 0.4,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._fetch_chunk = fetch_chunk_fn
+        self._max_chunk_bytes = max_chunk_bytes
+        self._max_retries = max(0, int(max_retries))
+        self._retry_sleep_s = max(0.0, float(retry_sleep_s))
+        self._sleep = sleep_fn
+        self.next_seq: int = 0
+        self.total_seq: int = 0
+        self.dropped_total: int = 0
+        self.pulls: int = 0
+        self.retries_total: int = 0
+        self._buf = bytearray()
+
+    def _fetch_with_retry(self, since: int) -> tuple[bytes, int, int, int]:
+        attempt = 0
+        while True:
+            try:
+                return self._fetch_chunk(since, self._max_chunk_bytes)
+            except Exception:
+                if attempt >= self._max_retries:
+                    raise
+                attempt += 1
+                self.retries_total += 1
+                if self._retry_sleep_s > 0.0:
+                    self._sleep(self._retry_sleep_s)
+
+    def pull(self, *, max_chunks: int = 128) -> int:
+        """Pull all unread console bytes starting from `self.next_seq`."""
+        self.pulls += 1
+        added = 0
+        for _ in range(max_chunks):
+            raw, nseq, tseq, dropped = self._fetch_with_retry(self.next_seq)
+            if dropped > 0:
+                self.dropped_total += dropped
+            if raw:
+                self._buf.extend(raw)
+                added += len(raw)
+            self.total_seq = max(self.total_seq, tseq)
+            if nseq <= self.next_seq:
+                break
+            self.next_seq = nseq
+            if nseq >= tseq:
+                break
+        return added
+
+    def full_bytes(self) -> bytes:
+        return bytes(self._buf)
+
+    def full_text(self) -> str:
+        return bytes(self._buf).decode("latin-1", errors="replace")
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "total_bytes": len(self._buf),
+            "next_seq": self.next_seq,
+            "total_seq": self.total_seq,
+            "pulls": self.pulls,
+            "dropped_total": self.dropped_total,
+            "retries_total": self.retries_total,
+        }
+
+
 def main(argv: list[str] | None = None) -> int:
     src = DEFAULT_SRC
     default_img = src / "out/phase86-v62-obs15-16-silent/pong-xnu-initial.img"
@@ -885,19 +962,40 @@ def main(argv: list[str] | None = None) -> int:
             zctl_mod.take_one_shot(cli, "inner", 2, "png", 85, p)
             return p
 
+        def _fetch_klog_chunk(since: int, max_bytes: int) -> tuple[bytes, int, int, int]:
+            _, hdrs, raw = cli.request("GET", "/api/klog", {"since": since, "zone": 0, "max": max_bytes})
+            low_hdrs = {str(k).lower(): v for k, v in (hdrs or {}).items()}
+            try:
+                nseq = int(low_hdrs.get("x-zizhan-next-seq", since))
+            except (TypeError, ValueError):
+                nseq = since + len(raw)
+            try:
+                tseq = int(low_hdrs.get("x-zizhan-total-seq", nseq))
+            except (TypeError, ValueError):
+                tseq = nseq
+            dropped = 1 if str(low_hdrs.get("x-zizhan-dropped", "0")) == "1" else 0
+            return raw, nseq, tseq, dropped
+
+        klog_collector = IncrementalKlogCollector(
+            _fetch_klog_chunk,
+            max_chunk_bytes=65536,
+            max_retries=3,
+            retry_sleep_s=0.4,
+        )
+
         def _query_orient_status(wait_s: float = 0.8) -> dict[str, int] | None:
             _req("POST", "/api/open", {"target": "orient-status"})
             time.sleep(wait_s)
-            lp = _zctl(host, "log", "--since", "0", timeout=35)
-            return parse_last_orient_status(lp.stdout or "")
+            klog_collector.pull()
+            return parse_last_orient_status(klog_collector.full_text())
 
         # Extend WDT & wait for SpringBoard + cover_orient_lock_watch(6s) + CC prewarm(8.5s) + SLPI ready
         _req("POST", "/api/keepalive", {"seconds": 360})
         _req("POST", "/api/open", {"target": "wake"})
         time.sleep(12.0)
 
-        early_lp = _zctl(host, "log", "--since", "0", timeout=35)
-        (out_dir / "klog-boot-early.txt").write_text(early_lp.stdout or "", encoding="utf-8", errors="replace")
+        klog_collector.pull()
+        (out_dir / "klog-boot-early.txt").write_bytes(klog_collector.full_bytes())
 
         boot_status = _query_orient_status(1.0)
         summary["boot_orient_status"] = boot_status
@@ -908,7 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
         summary["upright_orient_status"] = upright_status
         _cap("01-home-upright-wori4.png")
 
-        # === OBS-16: Cold-boot VERY FIRST Control Center pull (32 pt = 64 px edge start) ===
+        # === OBS-16: Cold-boot VERY FIRST Control Center pull (20 pt = 40 px status-bar edge start) ===
         x0, y0, x1, y1 = WORI4_CC_PULL_SWIPE
         _req(
             "POST",
@@ -1049,11 +1147,13 @@ def main(argv: list[str] | None = None) -> int:
         summary["health"] = health_text
         summary["health_rc"] = health_rc
 
-        full_lp = _zctl(host, "log", "--since", "0", timeout=45)
-        klog_text = full_lp.stdout or ""
+        klog_collector.pull()
+        klog_bytes = klog_collector.full_bytes()
+        klog_text = klog_collector.full_text()
         klog_path = out_dir / "klog-obs15-16.txt"
-        klog_path.write_text(klog_text, encoding="utf-8", errors="replace")
-        summary["klog_bytes"] = len(klog_text)
+        klog_path.write_bytes(klog_bytes)
+        summary["klog_bytes"] = len(klog_bytes)
+        summary["klog_collector"] = klog_collector.stats()
 
         doctor_mod = _load_sibling_module("zizhan-klog-doctor.py")
         doctor_rep = doctor_mod.analyze_klog(
@@ -1123,6 +1223,15 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         summary["error"] = str(exc)
     finally:
+        if "klog_collector" in locals() and not (out_dir / "klog-obs15-16.txt").is_file():
+            try:
+                partial_bytes = klog_collector.full_bytes()
+                if partial_bytes:
+                    (out_dir / "klog-obs15-16.txt").write_bytes(partial_bytes)
+                    summary.setdefault("klog_bytes", len(partial_bytes))
+                    summary.setdefault("klog_collector", klog_collector.stats())
+            except Exception:
+                pass
         if booted_ios:
             print("[return] Returning to fastboot -> stock Android (pure-RAM boot_b.stock.img)...", flush=True)
             try:

@@ -442,6 +442,62 @@ class RunWaveObs1516Tests(unittest.TestCase):
         self.assertIsNone(rb_fail_ret)
         self.assertEqual(len(seen_cmds), 1)
 
+    def test_phase101d_incremental_klog_collector_cursor_retry_and_stitching(self) -> None:
+        # Source guard: no legacy repeated full `log --since 0` re-transfers remain in run-wave-obs15-16.py
+        src = MOD_PATH.read_text(encoding="utf-8")
+        self.assertNotIn('"log", "--since", "0"', src)
+
+        stream = bytearray(
+            b"Zizhan cc18: installed CCUIMainViewController first-pull hooks=4/4\n"
+            b"Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori=4 cc_state=0 fold_flag=0 home_ori=4 sb_ori=4 cc_ori=4\n"
+        )
+        calls: list[int] = []
+        transient_failures = {"left": 2}
+
+        def _fake_fetch(since: int, max_b: int) -> tuple[bytes, int, int, int]:
+            calls.append(since)
+            if transient_failures["left"] > 0 and since > 0:
+                transient_failures["left"] -= 1
+                raise TimeoutError("simulated transient wifi stall")
+            tot = len(stream)
+            if since >= tot:
+                return b"", tot, tot, 0
+            end = min(tot, since + max_b)
+            return bytes(stream[since:end]), end, tot, 0
+
+        col = self.mod.IncrementalKlogCollector(
+            _fake_fetch,
+            max_chunk_bytes=64,
+            max_retries=3,
+            retry_sleep_s=0.0,
+        )
+        added1 = col.pull()
+        self.assertEqual(added1, len(stream))
+        self.assertEqual(col.next_seq, len(stream))
+        self.assertEqual(self.mod.parse_last_orient_status(col.full_text())["cc_state"], 0)
+
+        # Append new orient-status line; next pull must start strictly at previous next_seq & recover from 2 timeouts
+        delta = b"Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori=4 cc_state=2 fold_flag=0 home_ori=4 sb_ori=4 cc_ori=4\n"
+        prev_seq = col.next_seq
+        stream.extend(delta)
+        added2 = col.pull()
+        self.assertEqual(added2, len(delta))
+        self.assertEqual(col.full_bytes(), bytes(stream))
+        self.assertEqual(col.stats()["retries_total"], 2)
+        self.assertEqual(self.mod.parse_last_orient_status(col.full_text())["cc_state"], 2)
+        # Never re-requested since=0 after the initial cursor advance
+        self.assertEqual(calls.count(0), 1)
+        self.assertIn(prev_seq, calls)
+
+        # Exhausting max_retries must propagate the error instead of silently losing bytes
+        def _always_fail(since: int, max_b: int) -> tuple[bytes, int, int, int]:
+            raise TimeoutError("persistent timeout")
+
+        col_fail = self.mod.IncrementalKlogCollector(_always_fail, max_retries=2, retry_sleep_s=0.0)
+        with self.assertRaises(TimeoutError):
+            col_fail.pull()
+        self.assertEqual(col_fail.stats()["retries_total"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

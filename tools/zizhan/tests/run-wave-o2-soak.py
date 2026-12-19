@@ -210,6 +210,11 @@ class TestRunWaveO2Soak(unittest.TestCase):
         self.assertEqual(len(rep_ok["sleep_cycles"]), 2)
         self.assertEqual(rep_ok["o2_soak_verdict"]["details"]["touch_posted_total"], 38)
         self.assertEqual(rep_ok["o2_soak_verdict"]["details"]["klog_doctor_redline_hits"], 0)
+        # Phase 98G / DU-176 telemetry is passed through the session report and verdict details.
+        self.assertIn("compositor_stall", rep_ok["klog_doctor"])
+        self.assertIn("gpu_window_slots", rep_ok["klog_doctor"])
+        self.assertIs(rep_ok["klog_doctor"]["compositor_stall"]["detected"], False)
+        self.assertEqual(rep_ok["o2_soak_verdict"]["reasons"], [])
         # Verify letterbox negative control and viewport swipe coordinates were dispatched
         self.assertIn(("tap", "540", "300", "--panel", "outer", "--ms", "60"), calls)
         self.assertIn(
@@ -323,6 +328,111 @@ class TestRunWaveO2Soak(unittest.TestCase):
             self.assertFalse(tl["ok"])
             self.assertEqual(tl["verdict"], "error")
             self.assertIn("simulated timeline failure", tl["warning"])
+
+    def _green_verdict_kwargs(self) -> dict:
+        mod = _load_mod()
+        return dict(
+            klog_stats=mod.analyze_o2_soak_klog(_healthy_klog()),
+            fold_cycles=[{"ok": True}] * 5,
+            expected_fold_cycles=5,
+            touch_report={
+                "commands_ok": True,
+                "letterbox_no_bounce_ok": True,
+                "post_touch_hold_ok": True,
+                "shots_ok": True,
+                "ui_changed_on_swipe": True,
+            },
+            apps_report={
+                "notes_shot_ok": True,
+                "home_after_notes_ok": True,
+                "settings_shot_ok": True,
+                "home_after_settings_ok": True,
+                "notes_distinct_from_home": True,
+                "settings_distinct_from_home": True,
+            },
+            sleep_cycles=[{"ok": True}] * 2,
+            expected_sleep_cycles=2,
+            sb_execs_before=0,
+            sb_execs_after=0,
+            final_unfold_ok=True,
+            health_rc=0,
+            health_text="verdict=PASS",
+            doctor_report={"overall_verdict": "PASS", "redlines": {"total_redline_hits": 0}},
+        )
+
+    def test_compositor_stall_hard_gate_and_backward_compat(self) -> None:
+        mod = _load_mod()
+        # 1) Legacy doctor report (no new keys): green stays green, telemetry degrades to None.
+        v_legacy = mod.evaluate_o2_soak_verdict(**self._green_verdict_kwargs())
+        self.assertTrue(v_legacy["ok"], v_legacy)
+        self.assertEqual(v_legacy["reasons"], [])
+        self.assertFalse(v_legacy["details"]["compositor_stall_detected"])
+        self.assertIsNone(v_legacy["details"]["compositor_stall"])
+        self.assertIsNone(v_legacy["details"]["gpu_window_slots"])
+
+        # 2) Healthy telemetry passes through, still PASS.
+        gw = {"maps_status": "OK", "maps_window_mib": 384}
+        kw_ok = self._green_verdict_kwargs()
+        kw_ok["doctor_report"] = {
+            "overall_verdict": "PASS",
+            "redlines": {"total_redline_hits": 0},
+            "compositor_stall": {"detected": False, "max_streak_frames": 0},
+            "gpu_window_slots": gw,
+        }
+        v_ok = mod.evaluate_o2_soak_verdict(**kw_ok)
+        self.assertTrue(v_ok["ok"], v_ok)
+        self.assertEqual(v_ok["details"]["gpu_window_slots"], gw)
+        self.assertFalse(v_ok["details"]["compositor_stall_detected"])
+
+        # 3) detected=True -> hard block even when doctor verdict/redlines are stubbed PASS.
+        kw_bad = self._green_verdict_kwargs()
+        kw_bad["doctor_report"] = {
+            "overall_verdict": "PASS",
+            "redlines": {"total_redline_hits": 0},
+            "compositor_stall": {"detected": True, "max_streak_frames": 6848},
+            "gpu_window_slots": gw,
+        }
+        v_bad = mod.evaluate_o2_soak_verdict(**kw_bad)
+        self.assertFalse(v_bad["ok"])
+        self.assertFalse(v_bad["checks"]["zero_regression_and_klog_doctor_ok"])
+        self.assertIn("compositor_stall_detected:6848", v_bad["reasons"])
+        self.assertTrue(v_bad["details"]["compositor_stall_detected"])
+        self.assertEqual(v_bad["details"]["gpu_window_slots"], gw)
+
+        # 4) Malformed values never trigger the gate.
+        for junk in (None, "yes", 1, [], {"detected": "true"}, {"detected": 1}):
+            kw = self._green_verdict_kwargs()
+            kw["doctor_report"] = {
+                "overall_verdict": "PASS",
+                "redlines": {"total_redline_hits": 0},
+                "compositor_stall": junk,
+            }
+            v = mod.evaluate_o2_soak_verdict(**kw)
+            self.assertTrue(v["ok"], (junk, v))
+            self.assertEqual(v["reasons"], [])
+
+    def test_session_passes_strict_compositor_stall_to_doctor_and_blocks_real_stall(self) -> None:
+        mod = _load_mod()
+        # Source-level: the in-process doctor call must opt into the strict gate.
+        src = MOD_PATH.read_text(encoding="utf-8")
+        i = src.index("doctor_mod.analyze_klog(")
+        self.assertIn("strict_compositor_stall=True", src[i:i + 400])
+        # Real doctor on a Phase 98G stalled klog (mode 2 saved == frames, >= 1000 frames).
+        doctor_mod = mod._load_sibling_module("zizhan-klog-doctor.py")
+        zc = "".join(
+            f"PONG ZC backboardd: frames {f} in-place 0, fence wait avg 1 max 2 us "
+            f"(timeouts 0, mode 2 saved {f})\n"
+            for f in (0, 600, 1200, 1800)
+        )
+        klog = _healthy_klog() + zc
+        doc = doctor_mod.analyze_klog(klog.encode("latin-1"), label="t", strict_compositor_stall=True)
+        self.assertTrue(doc["compositor_stall"]["detected"])
+        kw = self._green_verdict_kwargs()
+        kw["klog_stats"] = mod.analyze_o2_soak_klog(klog)
+        kw["doctor_report"] = doc
+        v = mod.evaluate_o2_soak_verdict(**kw)
+        self.assertFalse(v["ok"])
+        self.assertIn("compositor_stall_detected:1800", v["reasons"])
 
     def test_dry_run_if_default_image_present(self) -> None:
         mod = _load_mod()

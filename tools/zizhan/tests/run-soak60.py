@@ -608,9 +608,94 @@ class RunSoak60Tests(unittest.TestCase):
                 self.assertTrue(rep_ok["audio_timeline"]["bindfs_ok"])
                 self.assertTrue(rep_ok["audio_timeline"]["hal_loaded"])
                 self.assertEqual(rep_ok["audio_timeline"]["verdict"], "no_playback_exercised")
+                # Healthy run: telemetry passes through, nothing blocks PASS.
+                self.assertIs(rep_ok["compositor_stall"]["detected"], False)
+                self.assertIn("gpu_window_slots", rep_ok)
+                self.assertIsInstance(rep_ok["gpu_window_slots"], dict)
+                self.assertEqual(rep_ok["failure_reasons"], [])
+
+                # 2c. Phase 98G compositor stall (mode 2 saved == frames, >= 1000 frames) with otherwise
+                #     healthy audio/redlines -> HARD FAIL (rc=1) with compositor_stall_detected:<frames>.
+                state["reboot_requested"] = False
+                zc = "".join(
+                    f"PONG ZC backboardd: frames {f} in-place 0, fence wait avg 1 max 2 us "
+                    f"(timeouts 0, mode 2 saved {f})\n"
+                    for f in (0, 600, 1200, 1800)
+                )
+                state["klog_payload"] = (
+                    b"Darwin Kernel Version 24.6.0\n"
+                    b"Pong init: Darwin24 board HAL view result=0 errno=0\n"
+                    b"ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
+                    b"ZizhanAudio HAL: AudioServerPlugIn initialized connected=1\n"
+                    b"ZIZHAN_STANDBY_BW: sleep-sync-boost -> MM0=6247d09f:1\n" + zc.encode()
+                )
+                out_stall = root / "compositor-stall"
+                r_stall = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT),
+                        "--host", "127.0.0.1",
+                        "--port", str(port),
+                        "--token-file", str(tok_f),
+                        "--rounds", "1",
+                        "--round-s", "0.05",
+                        "--app-dwell-s", "0",
+                        "--post-stop-s", "0",
+                        "--sleep-wait-s", "0",
+                        "--reconnect-timeout-s", "1.0",
+                        "--hb-interval-s", "0.02",
+                        "--out-dir", str(out_stall),
+                    ],
+                    env=env, capture_output=True, text=True, check=False, timeout=30,
+                )
+                self.assertEqual(r_stall.returncode, 1, r_stall.stdout + r_stall.stderr)
+                rep_stall = json.loads((out_stall / "soak60-report.json").read_text(encoding="utf-8"))
+                self.assertIs(rep_stall["compositor_stall"]["detected"], True)
+                self.assertEqual(rep_stall["failure_reasons"], ["compositor_stall_detected:1800"])
+                md_stall = (out_stall / "soak60-report.md").read_text(encoding="utf-8")
+                self.assertIn("compositor_stall_detected:1800", md_stall)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_compositor_stall_summary_passthrough_and_backward_compat(self) -> None:
+        mod = _load_mod("run_soak60_compositor_stall", SCRIPT)
+        # Legacy doctor JSON without the new keys -> None telemetry, no false positive.
+        legacy = mod.extract_klog_doctor_summary({"overall_verdict": "PASS", "redlines": {"total_redline_hits": 0}})
+        self.assertIsNone(legacy["compositor_stall"])
+        self.assertIsNone(legacy["gpu_window_slots"])
+        self.assertFalse(legacy["compositor_stall_detected"])
+        self.assertIsNone(mod.compositor_stall_reason(legacy["compositor_stall"]))
+        # No doctor document at all -> safe degradation.
+        none_doc = mod.extract_klog_doctor_summary(None, "")
+        self.assertIsNone(none_doc["compositor_stall"])
+        self.assertFalse(none_doc["compositor_stall_detected"])
+        # Healthy telemetry passes through verbatim.
+        gw = {"maps_status": "OK", "maps_window_mib": 384}
+        ok = mod.extract_klog_doctor_summary({
+            "overall_verdict": "PASS",
+            "redlines": {"total_redline_hits": 0},
+            "compositor_stall": {"detected": False, "max_streak_frames": 0},
+            "gpu_window_slots": gw,
+        })
+        self.assertEqual(ok["gpu_window_slots"], gw)
+        self.assertFalse(ok["compositor_stall_detected"])
+        self.assertIsNone(mod.compositor_stall_reason(ok["compositor_stall"]))
+        # detected=True -> hard reason with streak frames.
+        bad = mod.extract_klog_doctor_summary({
+            "overall_verdict": "FAIL",
+            "redlines": {"total_redline_hits": 0},
+            "compositor_stall": {"detected": True, "max_streak_frames": 6848},
+        })
+        self.assertTrue(bad["compositor_stall_detected"])
+        self.assertEqual(mod.compositor_stall_reason(bad["compositor_stall"]), "compositor_stall_detected:6848")
+        # Malformed / truthy-but-not-True values never trigger.
+        for junk in ("yes", 1, [], {"detected": "true"}, {"detected": 1}):
+            self.assertIsNone(mod.compositor_stall_reason(junk))
+
+    def test_klog_doctor_invoked_with_strict_compositor_stall(self) -> None:
+        src = SCRIPT.read_text(encoding="utf-8")
+        i = src.index("zizhan-klog-doctor.py")
+        self.assertIn("--strict-compositor-stall", src[i:i + 300])
 
 
 if __name__ == "__main__":

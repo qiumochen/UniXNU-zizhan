@@ -164,6 +164,100 @@ class RunWaveObs1516Tests(unittest.TestCase):
         self.assertEqual(v_fail["verdict"], "FAIL")
         self.assertGreaterEqual(len(v_fail["reasons"]), 8)
 
+    def _green_verdict_kwargs(self) -> dict:
+        klog = "\n".join(
+            [
+                "Zizhan sensors HID: accelerometer opened, orientation opened, ambient light opened, gyro opened, compass opened (legacy, gyro_invert=0, low_tilt=1)",
+                "Zizhan cc18: installed CCUIMainViewController first-pull hooks=4/4",
+                "Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori=4 cc_state=2 fold_flag=0",
+            ]
+        )
+        return dict(
+            boot_status={"locked": 0, "lock_ori": 0, "active_ori": 4, "cc_state": 0, "fold_flag": 0},
+            upright_status={"locked": 0, "lock_ori": 0, "active_ori": 4, "cc_state": 0, "fold_flag": 0},
+            cc_p1_pixels={"page1_visible": True, "white_pct": 5.6, "blue_pixels": 2100},
+            cc_p1_status={"locked": 0, "active_ori": 4, "cc_state": 2},
+            orient_lock_on_status={"locked": 1, "active_ori": 4, "cc_state": 2},
+            orient_lock_off_status={"locked": 0, "active_ori": 4, "cc_state": 2},
+            cc_p2_diff={"mean_abs_diff": 12.5, "b_nonblack_pct": 35.0},
+            rotation_steps=[{"expected_ori": o, "actual_ori": o} for o in (4, 1, 3, 2, 4)],
+            fold_closed_status={"locked": 1, "lock_ori": 1, "fold_flag": 1},
+            fold_open_status={"locked": 0, "lock_ori": 0, "fold_flag": 0},
+            klog_stats=self.mod.analyze_obs15_16_klog(klog),
+            health_rc=0,
+            health_text="Verdict: PASS  Crashes: 0",
+            doctor_report={"overall_verdict": "PASS", "redlines": {"panic": {"failed": False}}},
+            crash_blocking_count=0,
+        )
+
+    def test_compositor_stall_hard_gate_and_backward_compat(self) -> None:
+        # 1) Legacy doctor report without the new keys: still PASS, telemetry degrades to None/False.
+        v_legacy = self.mod.evaluate_obs15_16_verdict(**self._green_verdict_kwargs())
+        self.assertEqual(v_legacy["verdict"], "PASS", v_legacy)
+        self.assertFalse(v_legacy["compositor_stall_detected"])
+        self.assertIsNone(v_legacy["compositor_stall"])
+        self.assertIsNone(v_legacy["gpu_window_slots"])
+        self.assertFalse(any("compositor_stall" in r for r in v_legacy["reasons"]))
+
+        # 2) Healthy telemetry passes through and does not block.
+        gw = {"maps_status": "OK", "maps_window_mib": 384}
+        kw_ok = self._green_verdict_kwargs()
+        kw_ok["doctor_report"] = {
+            "overall_verdict": "PASS",
+            "redlines": {},
+            "compositor_stall": {"detected": False, "max_streak_frames": 0, "threshold_frames": 1000},
+            "gpu_window_slots": gw,
+        }
+        v_ok = self.mod.evaluate_obs15_16_verdict(**kw_ok)
+        self.assertEqual(v_ok["verdict"], "PASS", v_ok)
+        self.assertEqual(v_ok["gpu_window_slots"], gw)
+        self.assertFalse(v_ok["compositor_stall_detected"])
+
+        # 3) detected=True blocks PASS even if the doctor verdict itself is stubbed PASS.
+        kw_bad = self._green_verdict_kwargs()
+        kw_bad["doctor_report"] = {
+            "overall_verdict": "PASS",
+            "redlines": {},
+            "compositor_stall": {"detected": True, "max_streak_frames": 6848},
+            "gpu_window_slots": gw,
+        }
+        v_bad = self.mod.evaluate_obs15_16_verdict(**kw_bad)
+        self.assertEqual(v_bad["verdict"], "FAIL")
+        self.assertIn("compositor_stall_detected:6848", v_bad["reasons"])
+        self.assertTrue(v_bad["compositor_stall_detected"])
+        self.assertEqual(v_bad["gpu_window_slots"], gw)
+
+        # 4) Malformed values never trigger the gate.
+        for junk in (None, "yes", 1, [], {"detected": "true"}, {"detected": 1}):
+            kw = self._green_verdict_kwargs()
+            kw["doctor_report"] = {"overall_verdict": "PASS", "redlines": {}, "compositor_stall": junk}
+            v = self.mod.evaluate_obs15_16_verdict(**kw)
+            self.assertEqual(v["verdict"], "PASS", (junk, v))
+            self.assertFalse(v["compositor_stall_detected"])
+
+    def test_doctor_called_strict_and_real_stalled_klog_blocks_pass(self) -> None:
+        # Source-level: the in-process doctor call opts into --strict-compositor-stall semantics.
+        src = MOD_PATH.read_text(encoding="utf-8")
+        i = src.index("doctor_mod.analyze_klog(")
+        self.assertIn("strict_compositor_stall=True", src[i:i + 300])
+        j = src.index('summary["klog_doctor"] = {')
+        self.assertIn('"compositor_stall": doctor_rep.get("compositor_stall")', src[j:j + 600])
+        self.assertIn('"gpu_window_slots": doctor_rep.get("gpu_window_slots")', src[j:j + 600])
+        # Real doctor on a Phase 98G stalled klog (mode 2 saved == frames, >= 1000 frames).
+        doctor_mod = self.mod._load_sibling_module("zizhan-klog-doctor.py")
+        zc = "".join(
+            f"PONG ZC backboardd: frames {f} in-place 0, fence wait avg 1 max 2 us "
+            f"(timeouts 0, mode 2 saved {f})\n"
+            for f in (0, 600, 1200, 1800)
+        )
+        doc = doctor_mod.analyze_klog(zc.encode("latin-1"), label="t", strict_compositor_stall=True)
+        self.assertTrue(doc["compositor_stall"]["detected"])
+        kw = self._green_verdict_kwargs()
+        kw["doctor_report"] = doc
+        v = self.mod.evaluate_obs15_16_verdict(**kw)
+        self.assertEqual(v["verdict"], "FAIL")
+        self.assertIn("compositor_stall_detected:1800", v["reasons"])
+
     def test_phase98f_expected_sha256_prefix_and_post_android_reboot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             img = Path(td) / "pong-xnu-initial.img"

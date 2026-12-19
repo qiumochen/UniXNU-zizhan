@@ -577,6 +577,15 @@ def evaluate_o2_soak_verdict(
         failed_redlines.append("audio_hal_bindfs_failed")
     klog_doctor_ok = (doc_verdict == "PASS") and (doc_redlines == 0) and (not audio_hal_bindfs_failed)
 
+    # Phase 98G compositor stall hard gate: only an explicit `detected is True` blocks PASS;
+    # legacy doctor reports without the key (or malformed values) degrade safely to None/False.
+    comp_stall = (doctor_report or {}).get("compositor_stall")
+    gpu_window_slots = (doctor_report or {}).get("gpu_window_slots")
+    comp_stall_detected = isinstance(comp_stall, dict) and comp_stall.get("detected") is True
+    reasons: list[str] = []
+    if comp_stall_detected:
+        reasons.append(f"compositor_stall_detected:{comp_stall.get('max_streak_frames')}")
+
     zero_regression_ok = (
         int(klog_stats.get("o3_backboardd_kills", 0)) == 0
         and sb_execs_after == sb_execs_before
@@ -584,6 +593,7 @@ def evaluate_o2_soak_verdict(
         and (not health_fail)
         and (not audio_hal_bindfs_failed)
         and klog_doctor_ok
+        and (not comp_stall_detected)
     )
 
     checks = {
@@ -596,6 +606,7 @@ def evaluate_o2_soak_verdict(
     return {
         "ok": all(checks.values()),
         "checks": checks,
+        "reasons": reasons,
         "details": {
             "fold_per_cycle_ok": fold_per_cycle_ok,
             "fold_klog_ok": fold_klog_ok,
@@ -608,6 +619,9 @@ def evaluate_o2_soak_verdict(
             "audio_hal_bindfs_failed": audio_hal_bindfs_failed,
             "audio_hal_bindfs_failed_count": audio_hal_bindfs_failed_count,
             "failed_redlines": failed_redlines,
+            "compositor_stall": comp_stall,
+            "compositor_stall_detected": comp_stall_detected,
+            "gpu_window_slots": gpu_window_slots,
             "sb_execs_delta": sb_execs_after - sb_execs_before,
         },
     }
@@ -898,12 +912,19 @@ def run_o2_soak_session(
     rep["klog_bytes"] = len(klog_text)
 
     doctor_mod = _load_sibling_module("zizhan-klog-doctor.py")
-    doctor_rep = doctor_mod.analyze_klog(klog_text.encode("latin-1", errors="replace"), label="phase70-v58-o2-soak")
+    doctor_rep = doctor_mod.analyze_klog(
+        klog_text.encode("latin-1", errors="replace"),
+        label="phase70-v58-o2-soak",
+        strict_compositor_stall=True,  # same as zizhan-klog-doctor.py --strict-compositor-stall
+    )
     _write_json_atomic(out_dir / "doctor.json", doctor_rep)
     rep["klog_doctor"] = {
         "verdict": doctor_rep.get("overall_verdict") or doctor_rep.get("verdict"),
         "redlines": doctor_rep.get("redlines"),
         "audio_hal": doctor_rep.get("audio_hal"),
+        # Phase 98G / DU-176 telemetry; None when the doctor report lacks the keys.
+        "compositor_stall": doctor_rep.get("compositor_stall"),
+        "gpu_window_slots": doctor_rep.get("gpu_window_slots"),
     }
     rep["audio_timeline"] = run_audio_timeline_telemetry(out_dir=out_dir, klog_path=klog_path)
 

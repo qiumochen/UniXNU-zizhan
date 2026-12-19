@@ -56,12 +56,13 @@ MAX_BATT_TEMP_C = 36.0
 # hotzone (avoids triggering Spotlight at 32 pt), yet strictly ABOVE the legacy 18.88 pt
 # touch.c EDGE_TOP regression threshold (18.88 pt < 20 pt < 24 pt).
 #
-# Verified against live 22H374 4-orientation captures (battery 99% = visual top-right corner):
+# Verified against live 22H374 4-orientation captures (battery 99% = visual top-right corner,
+# within ~100 pt of the visual right edge; 180 pt falls outside the CC status-bar hotzone):
 #   Let (W, H) = (2160, 1916), visual top-right status bar offset = (u_from_right, d_from_top = 40):
-#   - wori=1 (0 deg,   fb top=y=0,   right=x=2159): (fb_x, fb_y) = (W - u, d)   -> (1800, 40) -> (1800, 640), quad="tr"
-#   - wori=4 (90 CCW,  fb top=x=0,   right=y=0):    (fb_x, fb_y) = (d, u)       -> (40, 180)  -> (640, 180),  quad="tl"
-#   - wori=3 (90 CW,   fb top=x=2159,right=y=1915): (fb_x, fb_y) = (W-1-d, H-u) -> (2119,1736)-> (1519,1736), quad="br"
-#   - wori=2 (180 deg, fb top=y=1915,right=x=0):    (fb_x, fb_y) = (u, H-1-d)   -> (360, 1875)-> (360, 1275), quad="bl"
+#   - wori=1 (0 deg,   fb top=y=0,   right=x=2159): (fb_x, fb_y) = (W - 160, 40) -> (2000, 40) -> (2000, 640), quad="tr" (80 pt from right)
+#   - wori=4 (90 CCW,  fb top=x=0,   right=y=0):    (fb_x, fb_y) = (40, 180)     -> (40, 180)  -> (640, 180),  quad="tl" (90 pt from right)
+#   - wori=3 (90 CW,   fb top=x=2159,right=y=1915): (fb_x, fb_y) = (W-1-40,H-180)-> (2119,1736)-> (1519,1736), quad="br" (90 pt from right)
+#   - wori=2 (180 deg, fb top=y=1915,right=x=0):    (fb_x, fb_y) = (160, H-1-40) -> (160, 1875)-> (160, 1275), quad="bl" (80 pt from right)
 WORI4_CC_PULL_SWIPE = (40, 180, 640, 180)
 # Measured directly on 22H374 wori=4 scale=2 screenshot (292, 321) -> raw (584, 642).
 WORI4_ORIENT_LOCK_TAP = (584, 642)
@@ -70,12 +71,12 @@ WORI4_CC_PAGE2_SWIPE = (1500, 500, 400, 500)
 # Empty blurred backdrop well outside Control Center tiles in wori=4 (raw 2160x1916) to dismiss CC.
 WORI4_CC_DISMISS_TAP = (1750, 1500)
 
-# Phase 101C Gate #7 4-orientation Control Center 20 pt (40 px) pull/dismiss spec in raw 2160x1916 px:
+# Phase 101E Gate #7 4-orientation Control Center 20 pt (40 px) pull/dismiss spec in raw 2160x1916 px:
 CC_4WAY_PULL_SPEC: dict[int, dict[str, Any]] = {
     4: {"pull": (40, 180, 640, 180), "dismiss": (1750, 1500), "quadrant": "tl"},
-    1: {"pull": (1800, 40, 1800, 640), "dismiss": (400, 1500), "quadrant": "tr"},
+    1: {"pull": (2000, 40, 2000, 640), "dismiss": (400, 1500), "quadrant": "tr"},
     3: {"pull": (2119, 1736, 1519, 1736), "dismiss": (400, 400), "quadrant": "br"},
-    2: {"pull": (360, 1875, 360, 1275), "dismiss": (1750, 400), "quadrant": "bl"},
+    2: {"pull": (160, 1875, 160, 1275), "dismiss": (1750, 400), "quadrant": "bl"},
 }
 REQUIRED_CC_4WAY_ORIS: tuple[int, ...] = (4, 1, 3, 2)
 
@@ -391,6 +392,31 @@ def analyze_cc_page1_pixels(img_path: Path, ori: int = 4) -> dict[str, Any]:
         "nonblack_pct": round(nonblack_pct, 3),
         "page1_visible": white_pct > 3.5 and blue_roi > 400,
     }
+
+
+def capture_cc_4way_steady(
+    *,
+    capture_fn: Callable[[], Path],
+    analyze_fn: Callable[[Path], dict[str, Any]],
+    cc_state: int | None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    settle_s: float = 0.4,
+) -> tuple[Path, dict[str, Any], bool]:
+    """Capture a Control Center 4-way frame with at most one 0.4s steady-frame recapture.
+
+    Strictly preserves `white_pct > 3.5%` and `blue_pixels > 400` thresholds; only recaptures
+    once when `cc_state == 2` is already confirmed live but the first snapshot caught a mid-scan
+    compositor band. Never recaptures when `cc_state != 2`.
+    """
+    p = capture_fn()
+    px = analyze_fn(p)
+    if cc_state == 2 and not px.get("page1_visible"):
+        if settle_s > 0.0:
+            sleep_fn(settle_s)
+        p2 = capture_fn()
+        px2 = analyze_fn(p2)
+        return p2, px2, True
+    return p, px, False
 
 
 def compute_image_diff(path_a: Path, path_b: Path) -> dict[str, Any]:
@@ -1082,7 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
                         step_rec[wk] = st_r[wk]
             rotation_steps.append(step_rec)
 
-            # Once per distinct orientation (4, 1, 3, 2), verify 32 pt (64 px) edge CC pull + dismiss
+            # Once per distinct orientation (4, 1, 3, 2), verify 20 pt (40 px) edge CC pull + dismiss
             if exp_ori in CC_4WAY_PULL_SPEC and exp_ori not in cc_4way_done:
                 cc_4way_done.add(exp_ori)
                 spec_4 = CC_4WAY_PULL_SPEC[exp_ori]
@@ -1094,9 +1120,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 time.sleep(1.5)
                 cc_shot_name = f"06-rot-{idx:02d}-cc-pull-wori{exp_ori}.png"
-                p_cc4 = _cap(cc_shot_name)
-                px_4 = analyze_cc_page1_pixels(p_cc4, ori=exp_ori)
                 st_pull4 = _query_orient_status(0.8)
+                _, px_4, recapture_used = capture_cc_4way_steady(
+                    capture_fn=lambda nm=cc_shot_name: _cap(nm),
+                    analyze_fn=lambda p, o=exp_ori: analyze_cc_page1_pixels(p, ori=o),
+                    cc_state=st_pull4.get("cc_state") if st_pull4 else None,
+                    sleep_fn=time.sleep,
+                    settle_s=0.4,
+                )
                 dx4, dy4 = spec_4["dismiss"]
                 _req("POST", "/api/input", {"op": "tap", "panel": "inner", "x": dx4, "y": dy4, "ms": 60})
                 time.sleep(1.5)
@@ -1108,6 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
                         "pull_swipe_px": list(spec_4["pull"]),
                         "dismiss_tap_px": list(spec_4["dismiss"]),
                         "shot": cc_shot_name,
+                        "recapture_used": recapture_used,
                         "pixels": px_4,
                         "pull_status": st_pull4,
                         "dismiss_status": st_dis4,

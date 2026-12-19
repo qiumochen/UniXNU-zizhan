@@ -232,12 +232,12 @@ class RunWaveObs1516Tests(unittest.TestCase):
 
     def test_phase101a_gate7_anti_false_green_negatives_and_4way_rois(self) -> None:
         # 1) Raw 2160x1916 20-pt (40 px) status-bar hotzone pull coordinates across all 4 orientations
-        #    (18.88 pt legacy EDGE_TOP < 20 pt < 24 pt iPadOS status bar)
+        #    (18.88 pt legacy EDGE_TOP < 20 pt < 24 pt iPadOS status bar; 80-90 pt from visual right edge)
         self.assertEqual(self.mod.WORI4_CC_PULL_SWIPE, (40, 180, 640, 180))
         self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[4]["pull"], (40, 180, 640, 180))
-        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[1]["pull"], (1800, 40, 1800, 640))
+        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[1]["pull"], (2000, 40, 2000, 640))
         self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[3]["pull"], (2119, 1736, 1519, 1736))
-        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[2]["pull"], (360, 1875, 360, 1275))
+        self.assertEqual(self.mod.CC_4WAY_PULL_SPEC[2]["pull"], (160, 1875, 160, 1275))
 
         # 2) Rotated ROI quadrant check for all 4 orientations
         with tempfile.TemporaryDirectory() as td:
@@ -497,6 +497,64 @@ class RunWaveObs1516Tests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             col_fail.pull()
         self.assertEqual(col_fail.stats()["retries_total"], 2)
+
+    def test_phase101e_cc_4way_steady_recapture_guard(self) -> None:
+        # 1) cc_state==2 & first frame mid-scan (not visible) -> sleeps 0.4s and recaptures once
+        frames = [
+            {"page1_visible": False, "white_pct": 2.83, "blue_pixels": 2424},
+            {"page1_visible": True, "white_pct": 6.12, "blue_pixels": 2420},
+        ]
+        sleeps: list[float] = []
+        idx = {"n": 0}
+
+        def _cap() -> Path:
+            idx["n"] += 1
+            return Path(f"/tmp/frame-{idx['n']}.png")
+
+        def _ana(_p: Path) -> dict:
+            return frames[idx["n"] - 1]
+
+        _, px, recap = self.mod.capture_cc_4way_steady(
+            capture_fn=_cap,
+            analyze_fn=_ana,
+            cc_state=2,
+            sleep_fn=sleeps.append,
+            settle_s=0.4,
+        )
+        self.assertTrue(recap)
+        self.assertTrue(px["page1_visible"])
+        self.assertEqual(idx["n"], 2)
+        self.assertEqual(sleeps, [0.4])
+
+        # 2) cc_state==0 (CC did not open) -> MUST NOT recapture or sleep
+        idx["n"] = 0
+        sleeps.clear()
+        _, px0, recap0 = self.mod.capture_cc_4way_steady(
+            capture_fn=_cap,
+            analyze_fn=lambda _p: {"page1_visible": False, "white_pct": 0.1, "blue_pixels": 0},
+            cc_state=0,
+            sleep_fn=sleeps.append,
+            settle_s=0.4,
+        )
+        self.assertFalse(recap0)
+        self.assertFalse(px0["page1_visible"])
+        self.assertEqual(idx["n"], 1)
+        self.assertEqual(sleeps, [])
+
+        # 3) Already visible on first shot -> MUST NOT recapture or sleep
+        idx["n"] = 0
+        sleeps.clear()
+        _, px1, recap1 = self.mod.capture_cc_4way_steady(
+            capture_fn=_cap,
+            analyze_fn=lambda _p: {"page1_visible": True, "white_pct": 6.4, "blue_pixels": 2410},
+            cc_state=2,
+            sleep_fn=sleeps.append,
+            settle_s=0.4,
+        )
+        self.assertFalse(recap1)
+        self.assertTrue(px1["page1_visible"])
+        self.assertEqual(idx["n"], 1)
+        self.assertEqual(sleeps, [])
 
 
 if __name__ == "__main__":

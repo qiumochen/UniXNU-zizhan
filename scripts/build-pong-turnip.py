@@ -16,6 +16,49 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 import pong_paths
 
+# Homebrew bison (3.x). macOS ships /usr/bin/bison 2.3, which cannot build Mesa's
+# ir3_parser.y (-Werror -Wcounterexamples).
+HOMEBREW_BISON_DIRS = ('/opt/homebrew/opt/bison/bin', '/usr/local/opt/bison/bin')
+SYSTEM_BIN_DIRS = frozenset(('/usr/bin', '/bin', '/usr/sbin', '/sbin'))
+DEFAULT_NINJA_JOBS = 4  # host-wide parallelism ceiling
+
+
+def ninja_jobs(environ=None):
+    """ninja -j value from PONG_NINJA_JOBS: default 4, never above 4, bad values fall back to 4."""
+    raw = (os.environ if environ is None else environ).get('PONG_NINJA_JOBS', '')
+    try:
+        jobs = int(str(raw).strip())
+    except ValueError:
+        return str(DEFAULT_NINJA_JOBS)
+    if jobs < 1 or jobs > DEFAULT_NINJA_JOBS:
+        return str(DEFAULT_NINJA_JOBS)
+    return str(jobs)
+
+
+def build_path_entries(tools_directory, venv, executable=None):
+    """Leading PATH entries for the Turnip build, most specific first.
+
+    The venv (meson, mako) comes first so a Homebrew python3 passed as --tools-directory
+    cannot shadow it. Then come the explicit tools, Homebrew bison and the directory of
+    the running interpreter, all ahead of /usr/bin. A system interpreter directory is
+    left out: promoting /usr/bin would put bison 2.3 ahead of the inherited Homebrew
+    entries.
+    """
+    entries = [str(Path(venv) / 'bin'), str(tools_directory)]
+    entries += [d for d in HOMEBREW_BISON_DIRS if Path(d).is_dir()]
+    interpreter = str(Path(executable or sys.executable).parent)
+    if interpreter not in SYSTEM_BIN_DIRS:
+        entries.append(interpreter)
+    entries.append(pong_paths.extra_path())
+    if pong_paths.macports():
+        entries.append('/opt/local/bin')
+    seen, unique = set(), []
+    for entry in entries:
+        if entry and entry not in seen:
+            seen.add(entry)
+            unique.append(entry)
+    return unique
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -49,8 +92,7 @@ def main():
     minimum='18.0' if a.guest_build=='22H374' else '16.6.1'
     env = dict(os.environ, DEVELOPER_DIR=str(a.developer_dir),
                IPHONEOS_DEPLOYMENT_TARGET=minimum)
-    env['PATH'] = pong_paths.path_with(a.tools_directory, a.venv / 'bin', pong_paths.extra_path(),
-        *(['/opt/local/bin'] if pong_paths.macports() else []))
+    env['PATH'] = pong_paths.path_with(*build_path_entries(a.tools_directory, a.venv))
     # Do not inherit another Vulkan/IR3 build's diagnostic or compiler knobs.
     for key in list(env):
         if key.startswith(('IR3_', 'FD_MESA_', 'NIR_', 'MESA_SHADER_', 'TU_')):
@@ -97,7 +139,7 @@ def main():
         result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:
         raise SystemExit('Turnip configure failed: '+str(out/'configure.log'))
-    build = [pong_paths.tool('ninja', 'PONG_NINJA', ('/opt/local/bin/ninja',)), '-C', str(out), '-j6']
+    build = [pong_paths.tool('ninja', 'PONG_NINJA', ('/opt/local/bin/ninja',)), '-C', str(out), '-j'+ninja_jobs()]
     with (out/'build.log').open('w') as log:
         result = subprocess.run(build, env=env, stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:

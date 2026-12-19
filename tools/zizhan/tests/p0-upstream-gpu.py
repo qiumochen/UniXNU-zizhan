@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Host regressions for Phase 3 P0 upstream GPU patches (U-01 Mesa sysctl + U-02 PongMetal/m2v)."""
+import argparse
+import importlib.util
 from pathlib import Path
 import os
 import re
@@ -69,6 +71,27 @@ def check_u01_mesa_sysctl() -> None:
     assert "0005-zizhan-darwin-os-misc-sysctl.patch" in turnip_py
     assert "HAVE_SYSCONF && !DETECT_OS_APPLE" in turnip_py
 
+    # build-pong-turnip.py: ninja parallelism is bounded by PONG_NINJA_JOBS (<= 4) and
+    # Homebrew bison / the running interpreter win over /usr/bin (system bison is 2.3).
+    assert "-j6" not in turnip_py
+    assert "'-j'+ninja_jobs()" in turnip_py
+    spec = importlib.util.spec_from_file_location("zizhan_build_pong_turnip", REPO / "scripts/build-pong-turnip.py")
+    turnip = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(turnip)
+    assert turnip.ninja_jobs({}) == "4"
+    assert turnip.ninja_jobs({"PONG_NINJA_JOBS": "1"}) == "1"
+    assert turnip.ninja_jobs({"PONG_NINJA_JOBS": " 3 "}) == "3"
+    for bad in ("", "0", "-2", "5", "6", "64", "abc", "2.5", "4x"):
+        assert turnip.ninja_jobs({"PONG_NINJA_JOBS": bad}) == "4", bad
+    entries = turnip.build_path_entries("/tmp/zz-tools", "/tmp/zz-venv", "/usr/bin/python3")
+    assert entries[:2] == ["/tmp/zz-venv/bin", "/tmp/zz-tools"]
+    assert "/usr/bin" not in entries
+    for d in turnip.HOMEBREW_BISON_DIRS:
+        if Path(d).is_dir():
+            assert d in entries and entries.index(d) > 1
+    assert "/tmp/zz-brew/bin" in turnip.build_path_entries("/tmp/zz-tools", "/tmp/zz-venv", "/tmp/zz-brew/bin/python3")
+    assert len(entries) == len(set(entries))
+
 
 def check_u02_m2v_and_frontend_portable() -> None:
     p11 = REPO / "patches/metal2vulkan/0011-pong-scoped-memory-pressure.patch"
@@ -82,6 +105,12 @@ def check_u02_m2v_and_frontend_portable() -> None:
     verify_unified_diff_structure(p21)
     t22 = verify_unified_diff_structure(p22)
     t23 = verify_unified_diff_structure(p23)
+
+    # A context line that does not exist in the upstream tree breaks `git apply` on the real
+    # checkout while the synthetic reconstruction below still passes: no "// pad N" lines.
+    pad_re = re.compile(r"^[ +-]\s*// pad \d+$", re.M)
+    for pp in sorted((REPO / "patches/metal2vulkan").glob("*.patch")) + sorted((REPO / "patches/mesa").glob("*.patch")):
+        assert not pad_re.search(pp.read_text(encoding="utf-8")), f"{pp.name}: synthetic '// pad N' line in patch"
 
     assert "+pub const SEMANTICS_VERSION: u32 = 1699;" in t22
     assert "+pub const SEARCH_STEPS: u32 = 14;" in t22
@@ -648,9 +677,116 @@ int main(void) {
         subprocess.run([str(bin_p)], check=True, timeout=15)
 
 
-def main() -> None:
+# ---------------------------------------------------------------- real-tree apply gate
+
+M2V_BASELINE = "migration/ipados18/baseline/metal2vulkan-local.patch"
+MESA_BASELINE = "migration/ipados18/baseline/mesa-local.patch"
+DIFF_GIT_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.M)
+
+
+def patch_stack(baseline: str, subdir: str) -> list[Path]:
+    """Baseline first, then every numbered patch in order (0008..0023 / 0001..0005)."""
+    stack = [REPO / baseline] + sorted((REPO / subdir).glob("[0-9][0-9][0-9][0-9]-*.patch"))
+    for p in stack:
+        assert p.is_file(), f"missing patch {p}"
+    return stack
+
+
+def read_tree_blob(tree: Path, rel: str) -> bytes | None:
+    """Pristine content of `rel` in `tree` (HEAD blob for a git tree, the file otherwise).
+
+    Reading HEAD means a tree that an earlier build already patched in its work copy is
+    still judged against the pinned upstream state. The source tree is never written.
+    """
+    if (tree / ".git").exists():
+        res = subprocess.run(["git", "-C", str(tree), "cat-file", "blob", f"HEAD:{rel}"],
+                             capture_output=True, timeout=30)
+        return res.stdout if res.returncode == 0 else None
+    fp = tree / rel
+    return fp.read_bytes() if fp.is_file() else None
+
+
+def apply_stack_on_tree(label: str, tree: Path, stack: list[Path]) -> Path:
+    """`git apply` the whole stack, in order, onto a scratch copy of only the touched files.
+
+    A patch that applies forward is applied; one whose result is already present (reverse
+    check passes, e.g. 0008/0009 inside the baseline) is recorded as included; anything
+    else fails the gate. Returns the scratch dir (caller removes it).
+    """
+    tree = tree.resolve()
+    assert tree.is_dir(), f"{label}: tree {tree} is not a directory"
+    scratch = Path(tempfile.mkdtemp(prefix=f"zizhan-{label}-realtree-"))
+    try:
+        touched: set[str] = set()
+        for patch in stack:
+            for a_path, b_path in DIFF_GIT_RE.findall(patch.read_text(encoding="utf-8")):
+                touched.update((a_path, b_path))
+        for rel in sorted(touched):
+            blob = read_tree_blob(tree, rel)
+            if blob is not None:
+                dest = scratch / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(blob)
+        for patch in stack:
+            base = ["git", "apply", "--whitespace=nowarn"]
+            fwd = subprocess.run([*base, "--check", str(patch)], cwd=scratch, capture_output=True, text=True, timeout=60)
+            if fwd.returncode == 0:
+                subprocess.run([*base, str(patch)], cwd=scratch, check=True, capture_output=True, timeout=60)
+                status = "applied"
+            else:
+                rev = subprocess.run([*base, "--reverse", "--check", str(patch)], cwd=scratch,
+                                     capture_output=True, text=True, timeout=60)
+                assert rev.returncode == 0, (
+                    f"{label} real-tree gate: {patch.name} neither applies nor is already included\n{fwd.stderr.strip()}"
+                )
+                status = "already-included"
+            print(f"  [{label}] {patch.name}: {status}")
+        return scratch
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+def check_real_m2v_tree(tree: Path) -> None:
+    scratch = apply_stack_on_tree("m2v", tree, patch_stack(M2V_BASELINE, "patches/metal2vulkan"))
+    try:
+        memory = (scratch / "crates/metal2vulkan-runtime/src/memory.rs").read_text(encoding="utf-8")
+        assert "fn trim_empty_blocks(&mut self, device: &ash::Device) -> usize" in memory
+        assert "trimmed_retry = true;" in memory, "0023 trim-and-retry missing from the patched memory.rs"
+        descriptor = (scratch / "crates/metal2vulkan-runtime/src/descriptor_arena.rs").read_text(encoding="utf-8")
+        assert "MOST_DESCRIPTORS: u64 = 1 << 14" in descriptor
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    print("p0-upstream-gpu real m2v tree gate: PASS")
+
+
+def check_real_mesa_tree(tree: Path) -> None:
+    scratch = apply_stack_on_tree("mesa", tree, patch_stack(MESA_BASELINE, "patches/mesa"))
+    try:
+        backend = (scratch / "src/freedreno/vulkan/tu_knl_darwin.cc").read_text(encoding="utf-8")
+        assert "MIN2(tu_get_system_heap_size(device), info->va_size)" in backend
+        assert "NativeAdrenoMethodSubmitBatch" in backend
+        os_misc = (scratch / "src/util/os_misc.c").read_text(encoding="utf-8")
+        assert "HAVE_SYSCONF && !DETECT_OS_APPLE" in os_misc
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    print("p0-upstream-gpu real mesa tree gate: PASS")
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--m2v-tree", type=Path, default=None,
+                    help="metal2vulkan checkout: also apply the whole patches/metal2vulkan stack to it "
+                         "(read-only; works on a scratch copy of the touched files)")
+    ap.add_argument("--mesa-tree", type=Path, default=None,
+                    help="Mesa checkout: also apply the baseline and patches/mesa stack to it (read-only)")
+    args = ap.parse_args(argv)
     check_u01_mesa_sysctl()
     check_u02_m2v_and_frontend_portable()
+    if args.m2v_tree is not None:
+        check_real_m2v_tree(args.m2v_tree)
+    if args.mesa_tree is not None:
+        check_real_mesa_tree(args.mesa_tree)
     check_u02_macos_live_frontend()
     print("p0-upstream-gpu host suite: PASS")
 

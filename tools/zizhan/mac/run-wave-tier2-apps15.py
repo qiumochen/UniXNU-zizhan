@@ -640,6 +640,10 @@ def evaluate_tier2_verdict(
         else (doctor_report.get("gpu_window_slots") if isinstance(doctor_report.get("gpu_window_slots"), dict) else None)
     )
     maps_obs = _observe_maps_window(klog_stats, gws)
+    live_probe = (gws or {}).get("live_window_probe") if isinstance(gws, dict) else None
+    live_probe = live_probe if isinstance(live_probe, dict) else {}
+    maps_live_diagnosis = str(live_probe.get("maps_diagnosis") or "UNOBSERVED")
+    maps_live_peak_mib = ((live_probe.get("clients") or {}).get("Maps") or {}).get("live_peak_mib")
     maps_sigabrt = int(klog_stats.get("maps_sigabrt_count", 0) or 0)
     maps_oom = int(klog_stats.get("maps_metal_oom_count", 0) or 0)
 
@@ -690,6 +694,8 @@ def evaluate_tier2_verdict(
         "maps_slot": maps_obs["slot"],
         "maps_sigabrt_count": maps_sigabrt,
         "maps_metal_oom_count": maps_oom,
+        "maps_live_diagnosis": maps_live_diagnosis,
+        "maps_live_peak_mib": maps_live_peak_mib,
         "launched_ok": launched_ok,
         "revisit_ok": revisit_ok,
         "shots_ok": shots_ok,
@@ -890,6 +896,8 @@ def run_tier2_apps15_session(
         "require_maps_384": bool(require_maps_384),
         "strict_compositor_stall": bool(strict_compositor_stall),
         "maps_window_status": verdict["maps_window_status"],
+        "maps_live_diagnosis": verdict["maps_live_diagnosis"],
+        "maps_live_peak_mib": verdict["maps_live_peak_mib"],
         "compositor_stall": telemetry["compositor_stall"],
         "gpu_window_slots": telemetry["gpu_window_slots"],
         "safari_sync_guard": telemetry["safari_sync_guard"],

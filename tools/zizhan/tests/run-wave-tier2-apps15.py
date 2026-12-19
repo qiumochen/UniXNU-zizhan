@@ -550,6 +550,44 @@ class TestTask24Du176Guards(unittest.TestCase):
         self.assertEqual(clean["failure_reasons"], [])
         self.assertEqual((clean["maps_sigabrt_count"], clean["maps_metal_oom_count"]), (0, 0))
 
+    def test_maps_live_diagnosis_surfaced_in_verdict_and_summary(self) -> None:
+        mod = _load_mod()
+        wm = (
+            "PONG ADRENO: client Maps slot 3 watermark 100% peak 383/384 MiB live {live} MiB "
+            "live_peak {lp} MiB objs 20/30 refused 1 last_req 4096\n"
+        )
+        closed = (
+            "PONG ADRENO: client Maps closed slot 3 peak 383 of 384 MiB "
+            "(live_peak {lp} MiB objs_peak 30 refused 1 overflow 0)\n"
+        )
+        cases = (
+            (360, "TRUE_LIVE_DEMAND"),
+            (140, "FRAGMENTATION_OR_DEFERRED_REAP"),
+        )
+        for lp, diag in cases:
+            klog = _maps_klog(3, 384) + wm.format(live=lp - 10, lp=lp) + closed.format(lp=lp)
+            for kw_extra in ({}, {"require_maps_384": True}):
+                v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, klog), **kw_extra)
+                self.assertEqual(v["maps_live_diagnosis"], diag, (lp, v))
+                self.assertEqual(v["maps_live_peak_mib"], lp)
+            rep = _run_session(mod, klog)
+            self.assertEqual(rep["maps_live_diagnosis"], diag)
+            self.assertEqual(rep["maps_live_peak_mib"], lp)
+            self.assertEqual(
+                rep["gpu_window_slots"]["live_window_probe"]["clients"]["Maps"]["diagnosis"], diag
+            )
+        # Legacy v63/v64 log: no live data -> UNOBSERVED / None, existing checks untouched.
+        legacy = _maps_klog(3, 384) + "PONG ADRENO: client Maps closed slot 3 peak 383 of 384 MiB\n"
+        v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, legacy), require_maps_384=True)
+        self.assertEqual(v["maps_live_diagnosis"], "UNOBSERVED")
+        self.assertIsNone(v["maps_live_peak_mib"])
+        self.assertTrue(v["checks"]["maps_slot3_384m_ok"])
+        # Doctor report without any gpu_window_slots at all.
+        legacy_doc = {"overall_verdict": "PASS", "redlines": {"categories": {}}}
+        v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, _healthy_tier2_klog(), doctor_report=legacy_doc))
+        self.assertEqual((v["maps_live_diagnosis"], v["maps_live_peak_mib"]), ("UNOBSERVED", None))
+        self.assertTrue(v["ok"], v)
+
     def test_session_exposes_telemetry_and_maps_gate(self) -> None:
         mod = _load_mod()
         guard = (

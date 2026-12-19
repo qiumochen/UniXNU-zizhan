@@ -182,6 +182,42 @@ def _extract_redline_status(doctor_obj: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _extract_compositor_telemetry(doctor_obj: dict[str, Any] | None) -> dict[str, Any]:
+    """Phase 98G / DU-176: surface doctor.json `compositor_stall` + `gpu_window_slots` telemetry.
+
+    Backward compatible: legacy archives lacking the keys report `telemetry_present=False`,
+    `detected=None` and `ok=True` (never a false positive). Only an explicit
+    `compositor_stall.detected == True` is blocking.
+    """
+    cs = doctor_obj.get("compositor_stall") if isinstance(doctor_obj, dict) else None
+    gw = doctor_obj.get("gpu_window_slots") if isinstance(doctor_obj, dict) else None
+    cs = cs if isinstance(cs, dict) else None
+    gw = gw if isinstance(gw, dict) else None
+    detected = cs.get("detected") if cs is not None else None
+    stalled = detected is True
+    return {
+        "ok": not stalled,
+        "telemetry_present": cs is not None or gw is not None,
+        "detected": detected,
+        "max_streak_frames": cs.get("max_streak_frames") if cs is not None else None,
+        "start_frame": cs.get("start_frame") if cs is not None else None,
+        "end_frame": cs.get("end_frame") if cs is not None else None,
+        "maps_status": gw.get("maps_status") if gw is not None else None,
+        "maps_window_mib": gw.get("maps_window_mib") if gw is not None else None,
+        "compositor_stall": cs,
+        "gpu_window_slots": gw,
+    }
+
+
+def _apply_compositor_check(
+    wave: str, doctor: dict[str, Any] | None, checks: dict[str, Any], failures: list[str]
+) -> None:
+    comp = _extract_compositor_telemetry(doctor)
+    checks["compositor_stall"] = comp
+    if not comp["ok"]:
+        failures.append(f"{wave}:compositor_stall_detected:{comp['max_streak_frames']}")
+
+
 def _extract_crash_status(
     triage_obj: dict[str, Any] | None,
     summary_obj: dict[str, Any] | None,
@@ -410,6 +446,8 @@ def audit_wave_obs15_16(wave_dir: Path) -> dict[str, Any]:
             f"wave1_obs15_16:doctor_redlines_failed:verdict={doc_st['verdict']},failed={doc_st['failed_categories']}"
         )
 
+    _apply_compositor_check("wave1_obs15_16", doctor, checks, failures)
+
     # 7. Crash triage blocking == 0
     cr_st = _extract_crash_status(triage, summary)
     checks["crash_triage"] = cr_st
@@ -626,6 +664,8 @@ def audit_wave_delivery(
         failures.append(
             f"wave2_delivery:doctor_redlines_failed:verdict={doc_st['verdict']},failed={doc_st['failed_categories']}"
         )
+
+    _apply_compositor_check("wave2_delivery", doctor, checks, failures)
 
     # 8. Crash triage blocking == 0
     cr_st = _extract_crash_status(triage, summary)
@@ -850,6 +890,8 @@ def audit_wave_cam(
             f"wave3_cam:doctor_redlines_failed:verdict={doc_st['verdict']},failed={doc_st['failed_categories']}"
         )
 
+    _apply_compositor_check("wave3_cam", doctor, checks, failures)
+
     # 4. Crash triage blocking == 0
     cr_st = _extract_crash_status(triage, summary)
     checks["crash_triage"] = cr_st
@@ -1068,8 +1110,8 @@ def format_audit_text(report: dict[str, Any]) -> str:
             ck_ok = "PASS" if ck.get("ok") else "FAIL"
             detail_parts: list[str] = []
             for k, v in ck.items():
-                if k == "ok":
-                    continue
+                if k in ("ok", "compositor_stall", "gpu_window_slots"):
+                    continue  # raw telemetry dicts stay in --json only
                 if isinstance(v, list) and len(v) > 5:
                     detail_parts.append(f"{k}=[{len(v)} items]")
                 else:

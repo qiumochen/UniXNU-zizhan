@@ -109,8 +109,13 @@ def extract_klog_doctor_summary(doc: dict[str, Any] | None, klog_text: str = "")
     failed_redlines: list[str] = []
     doc_bindfs_cnt = 0
     doc_bindfs_flag = False
+    compositor_stall: Any = None
+    gpu_window_slots: Any = None
 
     if isinstance(doc, dict):
+        # Phase 98G / DU-176 telemetry; stays None when an older doctor JSON lacks the keys.
+        compositor_stall = doc.get("compositor_stall")
+        gpu_window_slots = doc.get("gpu_window_slots")
         klog_doctor_verdict = doc.get("overall_verdict") or doc.get("verdict")
         rl = doc.get("redlines") or {}
         if isinstance(rl, dict):
@@ -144,7 +149,22 @@ def extract_klog_doctor_summary(doc: dict[str, Any] | None, klog_text: str = "")
         "klog_doctor_failed_redlines": failed_redlines,
         "audio_hal_bindfs_failed": audio_hal_bindfs_failed,
         "audio_hal_bindfs_failed_count": audio_hal_bindfs_failed_count,
+        "compositor_stall": compositor_stall,
+        "gpu_window_slots": gpu_window_slots,
+        "compositor_stall_detected": compositor_stall_detected(compositor_stall),
     }
+
+
+def compositor_stall_detected(compositor_stall: Any) -> bool:
+    """True only when the doctor explicitly reports `detected is True` (legacy/malformed -> False)."""
+    return isinstance(compositor_stall, dict) and compositor_stall.get("detected") is True
+
+
+def compositor_stall_reason(compositor_stall: Any) -> str | None:
+    """Failure reason `compositor_stall_detected:<max_streak_frames>` or None when not detected."""
+    if not compositor_stall_detected(compositor_stall):
+        return None
+    return f"compositor_stall_detected:{compositor_stall.get('max_streak_frames')}"
 
 
 def run_audio_timeline_telemetry(
@@ -355,6 +375,14 @@ def format_report_markdown(report: dict) -> str:
             f"`audio_hal_bindfs_failed={bool(report.get('audio_hal_bindfs_failed'))}`），"
             f"`audio-timeline={tl.get('verdict') or 'n/a'}`"
             f"（`bindfs_ok={tl.get('bindfs_ok')}`）"
+        )
+    cs = report.get("compositor_stall")
+    if isinstance(cs, dict) or report.get("failure_reasons"):
+        reasons = report.get("failure_reasons") or []
+        md.append(
+            f"- 合成器停摆：`detected={cs.get('detected') if isinstance(cs, dict) else None}`"
+            f"（连续 `{cs.get('max_streak_frames') if isinstance(cs, dict) else None}` 帧），"
+            f"失败原因：`{', '.join(reasons) if reasons else 'none'}`"
         )
     md.extend(
         [
@@ -641,11 +669,15 @@ def main(argv: list[str] | None = None) -> int:
     audio_hal_bindfs_failed = False
     audio_hal_bindfs_failed_count = 0
     audio_timeline: dict[str, Any] | None = None
+    compositor_stall: Any = None
+    gpu_window_slots: Any = None
+    failure_reasons: list[str] = []
     if klog_bytes > 0:
         subprocess.run(
             [
                 sys.executable,
                 str(WT / "tools/zizhan/mac/zizhan-klog-doctor.py"),
+                "--strict-compositor-stall",
                 str(klog_path),
                 "--json",
                 str(out_dir / "klog-doctor.json"),
@@ -671,6 +703,12 @@ def main(argv: list[str] | None = None) -> int:
         klog_doctor_failed_redlines = doc_sum["klog_doctor_failed_redlines"]
         audio_hal_bindfs_failed = bool(doc_sum["audio_hal_bindfs_failed"])
         audio_hal_bindfs_failed_count = int(doc_sum["audio_hal_bindfs_failed_count"])
+        compositor_stall = doc_sum["compositor_stall"]
+        gpu_window_slots = doc_sum["gpu_window_slots"]
+        stall_reason = compositor_stall_reason(compositor_stall)
+        if stall_reason:
+            failure_reasons.append(stall_reason)
+            print(f"[GUARD] klog-doctor {stall_reason}", flush=True)
         if audio_hal_bindfs_failed or (klog_doctor_redline_hits is not None and klog_doctor_redline_hits > 0):
             print(
                 f"[GUARD] klog-doctor redline failure: verdict={klog_doctor_verdict} "
@@ -737,6 +775,9 @@ def main(argv: list[str] | None = None) -> int:
         "klog_doctor_failed_redlines": klog_doctor_failed_redlines,
         "audio_hal_bindfs_failed": audio_hal_bindfs_failed,
         "audio_hal_bindfs_failed_count": audio_hal_bindfs_failed_count,
+        "compositor_stall": compositor_stall,
+        "gpu_window_slots": gpu_window_slots,
+        "failure_reasons": failure_reasons,
         "audio_timeline": audio_timeline,
         "telemetry_bg_hits": telemetry_bg_hits,
         "health_rc": health_rc,
@@ -778,6 +819,8 @@ def main(argv: list[str] | None = None) -> int:
     if audio_hal_bindfs_failed:
         ok = False
     if klog_doctor_redline_hits is not None and klog_doctor_redline_hits > 0:
+        ok = False
+    if failure_reasons:
         ok = False
     if args.return_android_hardened and return_android_ok is not True:
         ok = False

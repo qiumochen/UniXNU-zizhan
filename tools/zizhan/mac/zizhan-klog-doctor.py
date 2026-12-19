@@ -1499,6 +1499,7 @@ def analyze_klog(
     allow_jetsam_proc: str | None = None,
     allow_daemon_crash: str | None = None,
     require_audio_hal: bool = False,
+    strict_compositor_stall: bool = False,
 ) -> dict[str, Any]:
     """Parse one `klog` byte buffer into the canonical 8-dimension doctor report."""
     digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -1667,6 +1668,23 @@ def analyze_klog(
             "AVAudioSession 激活态、AudioQueueStart 3s 超时与 ZizhanAudio HAL StartIO 链路"
         )
 
+    compositor_stall = _extract_compositor_stall(combined_for_gpu)
+    gpu_window_slots = _extract_gpu_window_slots(cur_console)
+    compositor_stall["gate_failed"] = bool(strict_compositor_stall and compositor_stall["detected"])
+    if compositor_stall["detected"]:
+        warnings.append(
+            f"compositor_stall: 检测到 backboardd 合成器停摆（Phase 98G 形态）——连续 "
+            f"{compositor_stall['max_streak_frames']} 帧全部走 `mode 2 saved`、零新合成提交"
+            f"（frames {compositor_stall['start_frame']}→{compositor_stall['end_frame']}）；"
+            "屏幕将卡在最后一帧，请核查 backboardd/QuartzCore 是否死锁，"
+            + ("本次已按 --strict-compositor-stall 判 FAIL" if strict_compositor_stall else "默认仅告警（加 --strict-compositor-stall 可升级为门禁）")
+        )
+    if gpu_window_slots["maps_status"] in ("LEGACY_256", "UNDERSIZED"):
+        warnings.append(
+            f"DU-176: Maps GPU 窗口仅 {gpu_window_slots['maps_window_mib']} MiB（期望 384 MiB），"
+            "请核查 ZizhanGpuWindows 槽位表是否仍为旧 256 MiB 配置"
+        )
+
     audio_hal_gate_failed = False
     if require_audio_hal:
         if audio_hal["bindfs_failed"]:
@@ -1683,7 +1701,9 @@ def analyze_klog(
             audio_hal["gate_failed"] = False
             audio_hal["gate_reason"] = None
 
-    if (sleep["cpu_off_fail"] > 0 or audio_hal_gate_failed) and redlines["verdict"] == "PASS":
+    if (
+        sleep["cpu_off_fail"] > 0 or audio_hal_gate_failed or compositor_stall["gate_failed"]
+    ) and redlines["verdict"] == "PASS":
         overall = "FAIL"
     else:
         overall = "PASS" if redlines["verdict"] == "PASS" else "FAIL"
@@ -1702,6 +1722,8 @@ def analyze_klog(
         "boot_milestones": boot,
         "audio_hal": audio_hal,
         "gpu_fence": gpu_fence,
+        "compositor_stall": compositor_stall,
+        "gpu_window_slots": gpu_window_slots,
         "gpu_bo_pool": _extract_gpu_bo_pool(combined_for_gpu),
         "dcvs": dcvs,
         "wifi": wifi,
@@ -1769,6 +1791,115 @@ CLOUD_DAEMONS_E1 = (
     "identityservicesd",
     "fairplaydeviceidentityd",
 )
+
+
+COMPOSITOR_STALL_MIN_FRAMES = 1000
+
+
+def _extract_compositor_stall(full_text: str) -> dict[str, Any]:
+    """Phase 98G: detect backboardd compositor stall from cumulative `PONG ZC` summaries.
+
+    Every `PONG ZC <tag>: frames F ... (timeouts T, mode 2 saved S)` line carries cumulative
+    counters. An interval between two consecutive samples (same tag, counters monotonic) is
+    "stalled" when `delta_saved == delta_frames > 0`: every scanned-out frame was re-shown via
+    `mode 2 saved` and zero new composited commits arrived. Consecutive stalled intervals form a
+    streak; a streak spanning >= COMPOSITOR_STALL_MIN_FRAMES frames is reported as a stall
+    (Phase 98G 22:45 real fault: 6,848/6,848). Only mode 2 samples are considered, so the
+    `mode 1 saved == frames` deadline summary of healthy runs never trips it.
+    """
+    zc_re = re.compile(
+        r"PONG ZC (\S+):\s+frames (\d+) in-place \d+,\s+"
+        r"fence wait avg \d+ max \d+ us \(timeouts \d+, mode (\d+) saved (\d+)\)"
+    )
+    series: dict[str, list[tuple[int, int]]] = {}
+    samples = 0
+    for m in zc_re.finditer(full_text):
+        if int(m.group(3)) != 2:
+            continue
+        series.setdefault(m.group(1), []).append((int(m.group(2)), int(m.group(4))))
+        samples += 1
+
+    best = {"frames": 0, "start": None, "end": None, "saved": 0}
+    streaks_over_threshold = 0
+    max_saved_pct: float | None = None
+    for hits in series.values():
+        cur_frames = 0
+        cur_saved = 0
+        cur_start: int | None = None
+        cur_end: int | None = None
+
+        def _close() -> None:
+            nonlocal streaks_over_threshold
+            if cur_frames >= COMPOSITOR_STALL_MIN_FRAMES:
+                streaks_over_threshold += 1
+            if cur_frames > best["frames"]:
+                best.update(frames=cur_frames, start=cur_start, end=cur_end, saved=cur_saved)
+
+        prev: tuple[int, int] | None = None
+        for fr, sv in hits:
+            if prev is not None:
+                d_f, d_s = fr - prev[0], sv - prev[1]
+                if d_f > 0 and d_s == d_f:
+                    if cur_frames == 0:
+                        cur_start = prev[0]
+                    cur_frames += d_f
+                    cur_saved += d_s
+                    cur_end = fr
+                else:
+                    _close()
+                    cur_frames, cur_saved, cur_start, cur_end = 0, 0, None, None
+            prev = (fr, sv)
+        _close()
+        if hits and hits[-1][0] > 0:
+            pct = round(100.0 * hits[-1][1] / hits[-1][0], 1)
+            max_saved_pct = pct if max_saved_pct is None else max(max_saved_pct, pct)
+
+    detected = best["frames"] >= COMPOSITOR_STALL_MIN_FRAMES
+    return {
+        "detected": detected,
+        "threshold_frames": COMPOSITOR_STALL_MIN_FRAMES,
+        "samples": samples,
+        "max_streak_frames": best["frames"],
+        "max_streak_saved": best["saved"],
+        "start_frame": best["start"] if best["frames"] > 0 else None,
+        "end_frame": best["end"] if best["frames"] > 0 else None,
+        "streaks_over_threshold": streaks_over_threshold,
+        "cumulative_saved_pct_last": max_saved_pct,
+    }
+
+
+_DU176_CLIENT_KEYS = ("Maps", "backboardd", "Photos", "SBRendererService")
+
+
+def _extract_gpu_window_slots(console_text: str) -> dict[str, Any]:
+    """DU-176: per-client GPU window slot telemetry from `PONG ADRENO: client X slot N window M MiB`."""
+    win_re = re.compile(r"PONG ADRENO:\s+client\s+(\S+)\s+slot\s+(\d+)\s+window\s+(\d+)\s+MiB")
+    clients: dict[str, dict[str, Any]] = {}
+    for m in win_re.finditer(console_text):
+        name = m.group(1)
+        key = next((k for k in _DU176_CLIENT_KEYS if name == k or (k == "Maps" and name.startswith("Maps"))), None)
+        if key is None:
+            continue
+        slot, win = int(m.group(2)), int(m.group(3))
+        ent = clients.setdefault(key, {"samples": 0, "max_window_mib": 0, "slot": slot})
+        ent["samples"] += 1
+        if win >= ent["max_window_mib"]:
+            ent["max_window_mib"] = win
+            ent["slot"] = slot
+    maps_mib = (clients.get("Maps") or {}).get("max_window_mib")
+    if maps_mib is None:
+        maps_status = "ABSENT"
+    elif maps_mib >= 384:
+        maps_status = "OK_384"
+    elif maps_mib >= 256:
+        maps_status = "LEGACY_256"
+    else:
+        maps_status = "UNDERSIZED"
+    return {
+        "clients": {k: clients[k] for k in _DU176_CLIENT_KEYS if k in clients},
+        "maps_window_mib": maps_mib,
+        "maps_status": maps_status,
+    }
 
 
 def _extract_gpu_bo_pool(full_text: str) -> dict[str, Any]:
@@ -2049,6 +2180,17 @@ def render_single_markdown(doc: dict[str, Any]) -> str:
         f"start_probe=`{ah.get('start_probe_total')}` "
         f"(`-66681`=`{ah.get('start_probe_err_66681_count')}`, `max_dt_ms`=`{ah.get('start_probe_max_dt_ms')}`) |"
     )
+    cs = doc.get("compositor_stall") or {}
+    gw = doc.get("gpu_window_slots") or {}
+    gw_clients = ", ".join(
+        f"{k}={v['max_window_mib']} MiB@slot{v['slot']}" for k, v in (gw.get("clients") or {}).items()
+    ) or "-"
+    lines.append(
+        f"| **合成器停摆 / DU-176 窗口槽位** | stall=`{cs.get('detected')}` "
+        f"(`max_streak_frames`=`{cs.get('max_streak_frames')}`, "
+        f"`{cs.get('start_frame')}`→`{cs.get('end_frame')}`), "
+        f"Maps=`{gw.get('maps_status')}` ({gw_clients}) |"
+    )
     if doc.get("warnings"):
         lines.extend(["", "> [!WARNING]"])
         for w in doc["warnings"]:
@@ -2136,6 +2278,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail when un-wrapped/early-boot klog lacks `ZizhanAudio HAL: AudioServerPlugIn factory accepted`",
     )
+    p.add_argument(
+        "--strict-compositor-stall",
+        action="store_true",
+        help="Fail (exit 1) when a backboardd compositor stall (>=1000 consecutive `mode 2 saved` frames, Phase 98G) is detected",
+    )
     p.add_argument("--quiet", action="store_true", help="Suppress Markdown stdout printing")
     return p
 
@@ -2166,6 +2313,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_jetsam_proc=args.allow_jetsam_proc,
             allow_daemon_crash=args.allow_daemon_crash,
             require_audio_hal=args.require_audio_hal,
+            strict_compositor_stall=args.strict_compositor_stall,
         )
         doc_b = analyze_klog(
             pb.read_bytes(),
@@ -2173,6 +2321,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_jetsam_proc=args.allow_jetsam_proc,
             allow_daemon_crash=args.allow_daemon_crash,
             require_audio_hal=args.require_audio_hal,
+            strict_compositor_stall=args.strict_compositor_stall,
         )
         payload = compare_klogs(doc_a, doc_b)
         md_text = render_ab_markdown(payload)
@@ -2191,6 +2340,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_jetsam_proc=args.allow_jetsam_proc,
             allow_daemon_crash=args.allow_daemon_crash,
             require_audio_hal=args.require_audio_hal,
+            strict_compositor_stall=args.strict_compositor_stall,
         )
         payload = doc
         md_text = render_single_markdown(doc)

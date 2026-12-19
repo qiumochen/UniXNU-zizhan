@@ -206,6 +206,8 @@ DOCTOR = _load_sibling_module("zizhan_klog_doctor", "zizhan-klog-doctor.py")
 TRIAGE = _load_sibling_module("zizhan_crash_triage", "zizhan-crash-triage.py")
 ZCTL = _load_sibling_module("zizhan_zctl", "zctl.py")
 IPA_COMPAT = _load_sibling_module("zizhan_ipa_compat", "zizhan-ipa-compat.py")
+# Phase 99A `safari_sync_guard` extractor is reused verbatim from telemetry-snap (Task #22) so both tools share one definition.
+TELEMETRY_SNAP = _load_sibling_module("zizhan_telemetry_snap", "zizhan-telemetry-snap.py")
 
 # Verified iPadOS 18.7.10 (22H374) built-in & Zizhan common app smoke targets.
 DEFAULT_COMMON_APPS: tuple[dict[str, Any], ...] = (
@@ -467,9 +469,14 @@ def evaluate_v63_window_obs_klog(klog_text: str) -> dict[str, Any]:
             f"检测到旧版 WidgetRenderer 窗口 {max(widget_windows_mib)} MiB（v63 预期 >= {V63_WIDGET_RENDERER_MIN_MIB} MiB，兼容旧日志仅告警）"
         )
 
+    # DU-176 Maps window (slot 3 / 384 MiB), reusing klog-doctor's extractor so the verdict vocabulary never drifts.
+    du176 = DOCTOR._extract_gpu_window_slots(klog_text)
+
     return {
         "target_slot_count": V63_GPU_SLOT_COUNT,
         "legacy_slot_count": LEGACY_V61_GPU_SLOT_COUNT,
+        "maps_window_mib": du176.get("maps_window_mib"),
+        "maps_status": du176.get("maps_status"),
         "layout_profile": layout_profile,
         "slot_events": slot_events,
         "max_slot_seen": max_slot,
@@ -1241,13 +1248,18 @@ def evaluate_klog_gate(
     allow_jetsam_proc: str | None = None,
     allow_daemon_crash: str | None = None,
     fail_on_wifi_warn: bool = False,
+    strict_compositor_stall: bool = False,
 ) -> dict[str, Any]:
-    """Run unified klog-doctor + crash-triage gate on a klog byte buffer."""
+    """Run unified klog-doctor + crash-triage gate on a klog byte buffer.
+
+    `strict_compositor_stall=True` upgrades a Phase 98G backboardd compositor stall from a warning to a BLOCK blocker.
+    """
     doctor_doc = DOCTOR.analyze_klog(
         klog_bytes,
         label=label,
         allow_jetsam_proc=allow_jetsam_proc,
         allow_daemon_crash=allow_daemon_crash,
+        strict_compositor_stall=strict_compositor_stall,
     )
     klog_text = _extract_current_boot_console(klog_bytes)
     raw_crashes = TRIAGE.parse_log_crashes(klog_text, source_name=label)
@@ -1277,13 +1289,28 @@ def evaluate_klog_gate(
     triage_doc = TRIAGE.triage_records(raw_crashes, sym)
 
     blockers: list[str] = []
+    compositor_stall = dict(doctor_doc.get("compositor_stall") or {})
+    stall_blocks = bool(strict_compositor_stall and compositor_stall.get("detected"))
     if doctor_doc.get("overall_verdict") != "PASS":
         cats = doctor_doc.get("redlines", {}).get("categories", {})
         hit_cats = [f"{k}={v['count']}" for k, v in cats.items() if v.get("count", 0) > 0]
+        stall_is_only_reason = (
+            stall_blocks
+            and not hit_cats
+            and (doctor_doc.get("sleep") or {}).get("cpu_off_fail", 0) == 0
+            and not (doctor_doc.get("audio_hal") or {}).get("gate_failed")
+            and not doctor_doc.get("error")
+        )
         if hit_cats:
             blockers.append("klog-doctor 红线命中：" + ", ".join(hit_cats))
-        else:
+        elif not stall_is_only_reason:
             blockers.append(f"klog-doctor 判定 FAIL（{doctor_doc.get('error', 'sleep/redline')}）")
+    if stall_blocks:
+        blockers.append(
+            f"合成器停摆严格门禁拦截（--strict-compositor-stall）：backboardd 连续 "
+            f"{compositor_stall.get('max_streak_frames')} 帧全部走 `mode 2 saved`、零新合成提交"
+            f"（frames {compositor_stall.get('start_frame')}..{compositor_stall.get('end_frame')}），屏幕将卡死在最后一帧"
+        )
 
     all_crashes = triage_doc.get("crashes") or []
     blocking_crashes = [c for c in all_crashes if not _is_non_blocking_telemetry_crash(c)]
@@ -1306,6 +1333,8 @@ def evaluate_klog_gate(
         if w not in all_warnings:
             all_warnings.append(w)
 
+    safari_sync_guard = TELEMETRY_SNAP._derive_safari_sync_guard_summary(klog_text)
+
     return {
         "gate_verdict": "GO" if not blockers else "BLOCK",
         "blockers": blockers,
@@ -1313,6 +1342,10 @@ def evaluate_klog_gate(
         "doctor": doctor_doc,
         "triage": triage_doc,
         "v63_window_obs": v63_summary,
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        "compositor_stall": compositor_stall,
+        "gpu_window_slots": dict(doctor_doc.get("gpu_window_slots") or {}),
+        "safari_sync_guard": safari_sync_guard,
     }
 
 
@@ -1410,6 +1443,7 @@ def run_live_smoke(
     allow_jetsam_proc: str | None = None,
     allow_daemon_crash: str | None = None,
     fail_on_wifi_warn: bool = False,
+    strict_compositor_stall: bool = False,
 ) -> dict[str, Any]:
     """Execute the full unattended pre-attended interactive soak against `zizhan_debugd`."""
     steps: list[dict[str, Any]] = []
@@ -2260,6 +2294,7 @@ def run_live_smoke(
             allow_jetsam_proc=allow_jetsam_proc,
             allow_daemon_crash=allow_daemon_crash,
             fail_on_wifi_warn=fail_on_wifi_warn,
+            strict_compositor_stall=strict_compositor_stall,
         )
         blockers.extend(gate_res["blockers"])
         if app_results:
@@ -2360,6 +2395,9 @@ def _assemble_report(
     doctor_doc = (gate_res or {}).get("doctor")
     triage_doc = (gate_res or {}).get("triage")
     v63_obs = (gate_res or {}).get("v63_window_obs")
+    compositor_stall = (gate_res or {}).get("compositor_stall")
+    gpu_window_slots = (gate_res or {}).get("gpu_window_slots")
+    safari_sync_guard = (gate_res or {}).get("safari_sync_guard")
     warnings = list((gate_res or {}).get("warnings") or [])
     unlock_doc = delivery_gate_unlock or {
         "enforced": False,
@@ -2382,6 +2420,10 @@ def _assemble_report(
         "ipa_preflight": list(ipa_preflight or []),
         "final_status": final_status,
         "v63_window_obs_summary": v63_obs,
+        "strict_compositor_stall": bool((gate_res or {}).get("strict_compositor_stall")),
+        "compositor_stall": compositor_stall,
+        "gpu_window_slots": gpu_window_slots,
+        "safari_sync_guard": safari_sync_guard,
         "doctor_summary": (
             {
                 "overall_verdict": doctor_doc.get("overall_verdict"),
@@ -2500,6 +2542,35 @@ def render_gate_markdown(doc: dict[str, Any]) -> str:
             f"OBS-15=`{obs.get('OBS-15_rotation_hits', 0)}` / "
             f"OBS-16=`{obs.get('OBS-16_control_center_hits', 0)}` / "
             f"OBS-17 StartIO ok=`{obs.get('OBS-17_startio_ok', 0)}`）"
+        )
+
+    cst = doc.get("compositor_stall")
+    if isinstance(cst, dict):
+        strict_tag = "严格门禁" if doc.get("strict_compositor_stall") else "默认仅告警"
+        if cst.get("detected"):
+            lines.append(
+                f"- **合成器停摆 (Phase 98G, {strict_tag})**：**`DETECTED`**，连续 `{cst.get('max_streak_frames')}` 帧 `mode 2 saved`，"
+                f"frames `{cst.get('start_frame')}..{cst.get('end_frame')}`"
+            )
+        else:
+            lines.append(
+                f"- **合成器停摆 (Phase 98G, {strict_tag})**：`CLEAN`（最长连续 `{cst.get('max_streak_frames', 0)}` 帧，"
+                f"样本 `{cst.get('samples', 0)}`）"
+            )
+    gws = doc.get("gpu_window_slots")
+    if isinstance(gws, dict):
+        gw_clients = ", ".join(
+            f"{k}={(v or {}).get('max_window_mib')}MiB@slot{(v or {}).get('slot')}"
+            for k, v in (gws.get("clients") or {}).items()
+        ) or "-"
+        lines.append(
+            f"- **DU-176 gpu_window_slots**：Maps=**`{gws.get('maps_status')}`**（`{gws.get('maps_window_mib')}` MiB），clients=`{gw_clients}`"
+        )
+    ssg = doc.get("safari_sync_guard")
+    if isinstance(ssg, dict):
+        lines.append(
+            f"- **MobileSafari SyncAgent UAF 守卫 (Phase 99A)**：status=**`{ssg.get('status')}`**，"
+            f"`error=3` 存活=`{ssg.get('error3_count', 0)}` 次，slots=`{len(ssg.get('installed_slots') or [])}`"
         )
 
     if doc["blockers"]:
@@ -2629,6 +2700,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-daemon-crash", default=None, help="Regex exempted from core_daemon_crash/launchd_throttle")
     p.add_argument("--fail-on-wifi-warn", action="store_true", help="Also BLOCK on mild Wi-Fi DHCP lost-discover warnings")
     p.add_argument(
+        "--strict-compositor-stall",
+        action="store_true",
+        help="BLOCK when a Phase 98G backboardd compositor stall (>=1000 consecutive `mode 2 saved` frames) is detected (default: warning only)",
+    )
+    p.add_argument(
         "--delivery-gate-audit",
         default="",
         help="Path to zizhan-delivery-gate-audit.py JSON (enables Carbon Gate #4 hard unlock verification)",
@@ -2705,6 +2781,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_jetsam_proc=args.allow_jetsam_proc,
             allow_daemon_crash=args.allow_daemon_crash,
             fail_on_wifi_warn=args.fail_on_wifi_warn,
+            strict_compositor_stall=args.strict_compositor_stall,
         )
         extra_steps: list[dict[str, Any]] = []
         extra_blockers = list(gate_res["blockers"])
@@ -2781,6 +2858,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_jetsam_proc=args.allow_jetsam_proc,
             allow_daemon_crash=args.allow_daemon_crash,
             fail_on_wifi_warn=args.fail_on_wifi_warn,
+            strict_compositor_stall=args.strict_compositor_stall,
         )
 
     enforce_unlock = bool(

@@ -399,8 +399,12 @@ def _derive_audio_summary(klog_text: str) -> dict[str, Any]:
     }
 
 
-def _derive_gpu_summary(klog_text: str) -> dict[str, Any]:
-    """Read-only v63/v64 36-slot GPU window & refusal telemetry extracted from klog."""
+def _derive_gpu_summary(klog_text: str, doctor_mod: Any = None) -> dict[str, Any]:
+    """Read-only v63/v64 36-slot GPU window & refusal telemetry extracted from klog.
+
+    Also reuses `zizhan-klog-doctor.py` `_extract_compositor_stall` (Phase 98G) and `_extract_gpu_window_slots`
+    (DU-176) verbatim so field names/thresholds never drift from the doctor.
+    """
     open_re = re.compile(r"PONG ADRENO:\s+client\s+(\S+)\s+slot\s+(\d+)\s+window\s+(\d+)\s+MiB")
     close_re = re.compile(
         r"PONG ADRENO:\s+client\s+(\S+)\s+closed\s+slot\s+(\d+)\s+peak\s+(\d+)\s+of\s+(\d+)\s+MiB"
@@ -484,6 +488,115 @@ def _derive_gpu_summary(klog_text: str) -> dict[str, Any]:
         "metal_oom_count": metal_oom_count,
         "near_oom_closes": near_oom_closes[-12:],
         "high_watermark_clients": high_watermark_clients,
+        "compositor_stall": _derive_compositor_stall(klog_text, doctor_mod),
+        "gpu_window_slots": _derive_gpu_window_slots(klog_text, doctor_mod),
+    }
+
+
+_ZC_STALL_SAMPLE_RE = re.compile(
+    r"PONG ZC (\S+):\s+frames (\d+) in-place \d+,\s+"
+    r"fence wait avg \d+ max \d+ us \(timeouts \d+, mode (\d+) saved (\d+)\)"
+)
+
+
+def _doctor_module(doctor_mod: Any = None) -> Any:
+    return doctor_mod if doctor_mod is not None else _load_sibling_module("zizhan_klog_doctor", "zizhan-klog-doctor.py")
+
+
+def _derive_compositor_stall(klog_text: str, doctor_mod: Any = None) -> dict[str, Any]:
+    """Phase 98G backboardd compositor stall: doctor fields verbatim + `streak_start_tag` / `streak_end_tag` (the `PONG ZC <tag>` series)."""
+    doc_mod = _doctor_module(doctor_mod)
+    stall = dict(doc_mod._extract_compositor_stall(klog_text))
+    start_frame = stall.get("start_frame")
+    end_frame = stall.get("end_frame")
+    streak_tag: str | None = None
+    if stall.get("detected") and start_frame is not None and end_frame is not None:
+        frames_by_tag: dict[str, set[int]] = {}
+        for m in _ZC_STALL_SAMPLE_RE.finditer(klog_text):
+            if int(m.group(3)) == 2:
+                frames_by_tag.setdefault(m.group(1), set()).add(int(m.group(2)))
+        for tag, frames in frames_by_tag.items():
+            if start_frame in frames and end_frame in frames:
+                streak_tag = tag
+                break
+    stall["streak_start_tag"] = streak_tag
+    stall["streak_end_tag"] = streak_tag
+    return stall
+
+
+def _derive_gpu_window_slots(klog_text: str, doctor_mod: Any = None) -> dict[str, Any]:
+    """DU-176 `PONG ADRENO` window slots: doctor fields verbatim (`maps_status` OK_384/LEGACY_256/UNDERSIZED/ABSENT) + `slots` alias of `clients`."""
+    doc_mod = _doctor_module(doctor_mod)
+    win = dict(doc_mod._extract_gpu_window_slots(klog_text))
+    win["slots"] = win.get("clients") or {}
+    return win
+
+
+_SAFARI_GUARD_INSTALLED_RE = re.compile(
+    r"Pong UI18:\s+MobileSafari SyncAgent UAF guard installed on -\[(\S+)\s+(\S+)\]"
+)
+_SAFARI_GUARD_DISABLED_RE = re.compile(
+    r"Pong UI18:\s+MobileSafari SyncAgent UAF guard disabled\b"
+)
+_SAFARI_SYNC_ERROR3_RE = re.compile(
+    r"failed lookup:\s*name\s*=\s*com\.apple\.SafariBookmarksSyncAgent,\s*"
+    r"requestor\s*=\s*MobileSafari\[(\d+)\],\s*error\s*=\s*3\b"
+)
+_SAFARI_GUARD_EXPECTED_SLOTS = 2
+
+
+def _clip_log_line(text: str) -> str:
+    return text.replace("\r", "").strip()[:240]
+
+
+def _derive_safari_sync_guard_summary(klog_text: str) -> dict[str, Any]:
+    """Phase 99A `userland/zizhan-safari-sync-uaf18.h` guard state + SafariBookmarksSyncAgent `error = 3` lookup failures.
+
+    `status`: `ARMED` (>=1 slot installed and not superseded by a later `disabled` line),
+    `DISABLED` (`zizhan_safari_sync_lock=0` rollback line is the latest guard event), `ABSENT` (no guard line at all).
+    """
+    installed_slots: list[str] = []
+    last_installed_pos = -1
+    sample_lines: list[str] = []
+    for m in _SAFARI_GUARD_INSTALLED_RE.finditer(klog_text):
+        slot = f"{m.group(1)} {m.group(2)}"
+        if slot not in installed_slots:
+            installed_slots.append(slot)
+        last_installed_pos = m.start()
+        if len(sample_lines) < 2:
+            ln_end = klog_text.find("\n", m.start())
+            sample_lines.append(_clip_log_line(klog_text[m.start() : ln_end if ln_end >= 0 else len(klog_text)]))
+    last_disabled_pos = -1
+    for m in _SAFARI_GUARD_DISABLED_RE.finditer(klog_text):
+        if last_disabled_pos < 0:
+            ln_end = klog_text.find("\n", m.start())
+            sample_lines.append(_clip_log_line(klog_text[m.start() : ln_end if ln_end >= 0 else len(klog_text)]))
+        last_disabled_pos = m.start()
+
+    err3_matches = list(_SAFARI_SYNC_ERROR3_RE.finditer(klog_text))
+    err3_pids = sorted({int(m.group(1)) for m in err3_matches})
+    for m in (err3_matches[:1] + err3_matches[-1:]) if len(err3_matches) > 1 else err3_matches:
+        ls = klog_text.rfind("\n", 0, m.start()) + 1
+        le = klog_text.find("\n", m.end())
+        sample_lines.append(_clip_log_line(klog_text[ls : le if le >= 0 else len(klog_text)]))
+
+    guard_disabled = last_disabled_pos >= 0
+    guard_installed = bool(installed_slots)
+    if guard_disabled and last_disabled_pos > last_installed_pos:
+        status = "DISABLED"
+    elif guard_installed:
+        status = "ARMED"
+    else:
+        status = "ABSENT"
+    return {
+        "status": status,
+        "guard_installed": guard_installed,
+        "guard_disabled": guard_disabled,
+        "installed_slots": installed_slots,
+        "all_slots_installed": len(installed_slots) >= _SAFARI_GUARD_EXPECTED_SLOTS,
+        "error3_count": len(err3_matches),
+        "error3_pids": err3_pids,
+        "sample_lines": sample_lines,
     }
 
 
@@ -754,7 +867,8 @@ def collect_snapshot(
 
     vm_summary = _derive_vm_summary(sysctls_obj, klog_text_combined)
     audio_summary = _derive_audio_summary(klog_text_combined)
-    gpu_summary = _derive_gpu_summary(klog_text_combined)
+    gpu_summary = _derive_gpu_summary(klog_text_combined, doctor_mod)
+    safari_sync_guard = _derive_safari_sync_guard_summary(klog_text_combined)
     any_step_fail = any(s["status"] == "FAIL" for s in steps)
     redline_fail = bool(isinstance(doctor_doc, dict) and doctor_doc.get("overall_verdict") == "FAIL")
     overall_status = "FAIL" if (any_step_fail or not console_bytes or redline_fail) else "PASS"
@@ -774,6 +888,7 @@ def collect_snapshot(
         "vm_summary": vm_summary,
         "audio_summary": audio_summary,
         "gpu_summary": gpu_summary,
+        "safari_sync_guard": safari_sync_guard,
         "doctor_summary": doctor_doc,
         "crash_triage": triage_doc,
     }
@@ -855,6 +970,26 @@ def _render_snapshot_markdown(doc: dict[str, Any]) -> str:
             f"- **GPU 36 槽位遥测**：opens=`{gpu.get('opens_observed')}` / closes=`{gpu.get('closes_observed')}`，"
             f"max_slot=`{gpu.get('max_slot_seen')}/{gpu.get('slot_capacity')}` (`36_slot={gpu.get('uses_36_slot_layout')}`, `maps_384m={gpu.get('maps_384m_observed')}`)，"
             f"no_space=`{gpu.get('no_space_refusals')}`，oom=`{gpu.get('metal_oom_count')}`，near_oom=`{len(gpu.get('near_oom_closes') or [])}`"
+        )
+    if isinstance(gpu, dict):
+        cst = gpu.get("compositor_stall")
+        if isinstance(cst, dict) and cst.get("samples", 0) > 0:
+            lines.append(
+                f"- **合成器停摆 (`compositor_stall`)**：detected=`{cst.get('detected')}`，"
+                f"max_streak=`{cst.get('max_streak_frames')}` 帧"
+                f" (`{cst.get('streak_start_tag')}` `{cst.get('start_frame')}`→`{cst.get('streak_end_tag')}` `{cst.get('end_frame')}`)"
+            )
+        gws = gpu.get("gpu_window_slots")
+        if isinstance(gws, dict) and (gws.get("maps_status") not in (None, "ABSENT") or gws.get("slots")):
+            lines.append(
+                f"- **DU-176 Maps 窗口**：status=`{gws.get('maps_status')}`，`{gws.get('maps_window_mib')} MiB`，"
+                f"clients=`{sorted((gws.get('slots') or {}).keys())}`"
+            )
+    ssg = doc.get("safari_sync_guard")
+    if isinstance(ssg, dict) and (ssg.get("status") != "ABSENT" or ssg.get("error3_count", 0) > 0):
+        lines.append(
+            f"- **MobileSafari SyncAgent UAF 守卫 (Phase 99A)**：status=**`{ssg.get('status')}`**，"
+            f"`error=3` 触发=`{ssg.get('error3_count')}` 次，slots=`{len(ssg.get('installed_slots') or [])}/{_SAFARI_GUARD_EXPECTED_SLOTS}`"
         )
     tri = doc.get("crash_triage") or {}
     if tri:

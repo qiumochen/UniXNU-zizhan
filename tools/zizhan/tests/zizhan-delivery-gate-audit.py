@@ -18,6 +18,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 MOD_PATH = REPO_ROOT / "tools/zizhan/mac/zizhan-delivery-gate-audit.py"
 
 
+_DROP = object()
+
+
 def _load_mod():
     spec = importlib.util.spec_from_file_location("zizhan_delivery_gate_audit_test", str(MOD_PATH))
     assert spec is not None and spec.loader is not None
@@ -484,6 +487,68 @@ class DeliveryGateAuditTests(unittest.TestCase):
                 any("wave3_cam:audio_hal_bindfs_failed" in f for f in rep_v91["blocking_failures"]),
                 rep_v91["blocking_failures"],
             )
+
+    @staticmethod
+    def _patch_doctor(wave_dir: Path, **keys) -> None:
+        dj = wave_dir / "doctor.json"
+        obj = json.loads(dj.read_text(encoding="utf-8"))
+        for k, v in keys.items():
+            if v is _DROP:
+                obj.pop(k, None)
+            else:
+                obj[k] = v
+        dj.write_text(json.dumps(obj), encoding="utf-8")
+
+    def test_compositor_stall_telemetry_backward_compat_and_hard_block(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-audit-stall-") as td:
+            root = Path(td)
+            w1 = _build_wave1(self.mod, root)
+            w2 = _build_wave2(self.mod, root)
+            w3 = _build_wave3_cam(self.mod, root / "cam")
+
+            # 1) Legacy archives: doctor.json has no compositor_stall / gpu_window_slots keys.
+            for w in (w1, w2, w3):
+                self._patch_doctor(w, compositor_stall=_DROP, gpu_window_slots=_DROP)
+            rep = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2, wave_cam=w3)
+            self.assertEqual(rep["machine_verdict"], "MACHINE_PASS", rep["blocking_failures"])
+            for wk in ("wave1_obs15_16", "wave2_delivery", "wave3_cam"):
+                ck = rep["waves"][wk]["checks"]["compositor_stall"]
+                self.assertTrue(ck["ok"])
+                self.assertFalse(ck["telemetry_present"])
+                self.assertIsNone(ck["detected"])
+                self.assertIsNone(ck["compositor_stall"])
+                self.assertIsNone(ck["gpu_window_slots"])
+            self.assertIn("compositor_stall", self.mod.format_audit_text(rep))
+
+            # 2) New archives with healthy telemetry are passed through verbatim.
+            healthy_cs = {"detected": False, "max_streak_frames": 0, "threshold_frames": 1000}
+            gw = {"maps_status": "OK_384", "maps_window_mib": 384, "clients": {"Maps": {"max_window_mib": 384, "slot": 2}}}
+            for w in (w1, w2, w3):
+                self._patch_doctor(w, compositor_stall=healthy_cs, gpu_window_slots=gw)
+            rep_ok = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2, wave_cam=w3)
+            self.assertEqual(rep_ok["machine_verdict"], "MACHINE_PASS", rep_ok["blocking_failures"])
+            ck2 = rep_ok["waves"]["wave2_delivery"]["checks"]["compositor_stall"]
+            self.assertTrue(ck2["telemetry_present"])
+            self.assertIs(ck2["detected"], False)
+            self.assertEqual(ck2["compositor_stall"], healthy_cs)
+            self.assertEqual(ck2["gpu_window_slots"], gw)
+            self.assertEqual(ck2["maps_status"], "OK_384")
+
+            # 3) detected=True in any wave -> MACHINE_FAIL with `<wave>:compositor_stall_detected:<frames>`.
+            stalled = {"detected": True, "max_streak_frames": 6848, "start_frame": 1, "end_frame": 6849}
+            for w, wk in ((w1, "wave1_obs15_16"), (w2, "wave2_delivery"), (w3, "wave3_cam")):
+                self._patch_doctor(w, compositor_stall=stalled)
+                rep_bad = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2, wave_cam=w3)
+                self.assertEqual(rep_bad["machine_verdict"], "MACHINE_FAIL")
+                self.assertIn(f"{wk}:compositor_stall_detected:6848", rep_bad["blocking_failures"])
+                self.assertFalse(rep_bad["waves"][wk]["checks"]["compositor_stall"]["ok"])
+                self.assertFalse(rep_bad["waves"][wk]["ok"])
+                self._patch_doctor(w, compositor_stall=healthy_cs)
+
+            # 4) Malformed (non-dict) telemetry degrades safely without false positive.
+            self._patch_doctor(w1, compositor_stall="garbage", gpu_window_slots=[1, 2])
+            rep_mal = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2, wave_cam=w3)
+            self.assertEqual(rep_mal["machine_verdict"], "MACHINE_PASS", rep_mal["blocking_failures"])
 
     def test_out_dir_unauthorized_post_freeze_attended_package_blocked(self) -> None:
         with tempfile.TemporaryDirectory(prefix="zizhan-audit-out-") as td:

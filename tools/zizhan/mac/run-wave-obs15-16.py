@@ -480,9 +480,19 @@ def evaluate_obs15_16_verdict(
     if doc_verdict != "PASS" or failed_redlines:
         reasons.append(f"klog_doctor={doc_verdict}:failed={failed_redlines}")
 
+    # Phase 98G compositor stall hard gate: only an explicit `detected is True` blocks PASS;
+    # legacy doctor reports without the key (or malformed values) degrade safely to None/False.
+    comp_stall = doctor_report.get("compositor_stall")
+    comp_stall_detected = isinstance(comp_stall, dict) and comp_stall.get("detected") is True
+    if comp_stall_detected:
+        reasons.append(f"compositor_stall_detected:{comp_stall.get('max_streak_frames')}")
+
     return {
         "verdict": "PASS" if not reasons else "FAIL",
         "reasons": reasons,
+        "compositor_stall_detected": comp_stall_detected,
+        "compositor_stall": comp_stall if isinstance(comp_stall, dict) else None,
+        "gpu_window_slots": doctor_report.get("gpu_window_slots"),
         "health_crashes": health_crashes,
         "blocking_crashes": crash_blocking_count,
         "rotation_actual": rot_seq_actual,
@@ -840,11 +850,15 @@ def main(argv: list[str] | None = None) -> int:
         doctor_rep = doctor_mod.analyze_klog(
             klog_text.encode("latin-1", errors="replace"),
             label="phase86-v62-obs15-16",
+            strict_compositor_stall=True,  # same as zizhan-klog-doctor.py --strict-compositor-stall
         )
         _write_json_atomic(out_dir / "doctor.json", doctor_rep)
         summary["klog_doctor"] = {
             "verdict": doctor_rep.get("overall_verdict") or doctor_rep.get("verdict"),
             "redlines": doctor_rep.get("redlines"),
+            # Phase 98G / DU-176 telemetry; None when the doctor report lacks the keys.
+            "compositor_stall": doctor_rep.get("compositor_stall"),
+            "gpu_window_slots": doctor_rep.get("gpu_window_slots"),
         }
 
         triage_json_path = out_dir / "crash-triage.json"

@@ -1869,6 +1869,51 @@ def classify_crash(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]]) ->
     return ("ABORT_OR_WATCHDOG", detail, hint)
 
 
+_SAFARI_SYNC_UAF_CLASSES = ("WBSSafariBookmarksSyncAgentConnection", "WBTabGroupSyncAgentProxy")
+_SAFARI_SYNC_UAF_TRAITS = (
+    "remoteObjectProxy",
+    "_connectionDidInvalidate",
+    "_setUpConnection",
+    "_connection",
+    "com.apple.SafariBookmarksSyncAgent",
+)
+
+
+def _match_safari_sync_agent_uaf(
+    proc_lower: str,
+    bundle_id: str,
+    blob: str,
+    sym_frames: Sequence[dict[str, Any]],
+) -> str:
+    """Phase 99A: return a remediation hint when the crash matches the MobileSafari SyncAgent `_connection` UAF family, else `""`.
+
+    Matches only when a guarded class (`WBSSafariBookmarksSyncAgentConnection` / `WBTabGroupSyncAgentProxy`) AND a
+    `remoteObjectProxy` / `_connection` trait appear in the metadata or ANY symbolicated frame (not just the top 8).
+    """
+    frames_text = " ".join(f"{fr.get('image', '')} {fr.get('symbol', '')}" for fr in sym_frames)
+    text = f"{blob} {frames_text}"
+    if not any(c in text for c in _SAFARI_SYNC_UAF_CLASSES):
+        return ""
+    if not any(t in text for t in _SAFARI_SYNC_UAF_TRAITS):
+        return ""
+    is_safari = proc_lower == "mobilesafari" or "mobilesafari" in bundle_id.lower()
+    scope = (
+        ""
+        if is_safari
+        else f"（注意：崩溃进程为 `{proc_lower or 'unknown'}` 而非 `MobileSafari`，Phase 99A 守卫仅作用于 `MobileSafari`，该进程不在防护范围内）"
+    )
+    return (
+        "命中 `MobileSafari` SyncAgent XPC `_connection` UAF 崩溃族"
+        "（`WBSSafariBookmarksSyncAgentConnection` / `WBTabGroupSyncAgentProxy` 的 `remoteObjectProxy` 在 "
+        "`SafariBookmarksSyncAgent` `error=3` 退出后无锁读取已释放的 `_connection`，`SIGSEGV`/`SIGABRT`）："
+        "该族已由 Phase 99A `userland/zizhan-safari-sync-uaf18.h`（加锁 + `objc_retain`）防护；"
+        "若仍复现，先核查 klog 是否含 `Pong UI18: MobileSafari SyncAgent UAF guard installed`，"
+        "是否误传回滚开关 `zizhan_safari_sync_lock=0`（日志为 `UAF guard disabled`），"
+        "或 22H374 系统框架符号漂移（`WebBookmarks` / `SafariCore` 类、ivar 或 `remoteObjectProxy` ABI 变化致守卫安装被跳过）。"
+        + scope
+    )
+
+
 def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, Any]], category: str) -> tuple[str, str]:
     """DU-199: Map each crash into the canonical zizhan families (Swift/ObjC/Metal/VisionKit/EXC_GUARD/SError/AudioBT/...)
     plus an actionable zizhan-specific remediation guide."""
@@ -1918,6 +1963,12 @@ def classify_triage_family(rec: dict[str, Any], sym_frames: Sequence[dict[str, A
             "TelemetryBG",
             "Apple 后台遥测守护进程（如 `analyticsd`）非交互异常，不影响用户交互与内核稳定。",
         )
+    # 1c. Phase 99A: MobileSafari SyncAgent XPC `_connection` UAF family (WebBookmarks / SafariCore).
+    # Signature must name one of the two guarded classes AND a `_connection` / remoteObjectProxy trait;
+    # ordinary MobileSafari crashes (WebKit / Metal / ...) never match on process name alone.
+    safari_sync_hint = _match_safari_sync_agent_uaf(proc_lower, bundle_id, blob, sym_frames)
+    if safari_sync_hint:
+        return ("safari_sync_agent_uaf", safari_sync_hint)
     # 2. EXC_GUARD / 3P IPC Guard Policy
     if exc == "EXC_GUARD" or any(k in blob for k in ("EXC_GUARD", "kGUARD_EXC_MOD_REFS", "0x20000002", "0x20000006", "OS_REASON_GUARD")):
         return (

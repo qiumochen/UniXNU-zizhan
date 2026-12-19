@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,14 @@ import urllib.parse
 
 REPO = Path(__file__).resolve().parents[3]
 SNAP = REPO / "tools/zizhan/mac/zizhan-telemetry-snap.py"
+
+
+def _load_snap_module():
+    spec = importlib.util.spec_from_file_location("zizhan_telemetry_snap_under_test", SNAP)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class _MockDebugdState:
@@ -420,6 +429,178 @@ class TelemetrySnapHostTests(unittest.TestCase):
             self.assertIs(doc_fail["audio_summary"]["bindfs_ok"], False)
             self.assertEqual(doc_fail["audio_summary"]["bindfs_result"], -1)
             self.assertEqual(doc_fail["audio_summary"]["bindfs_errno"], 1)
+
+    @staticmethod
+    def _zc_line(tag: str, frames: int, saved: int, mode: int = 2) -> str:
+        return f"PONG ZC {tag}: frames {frames} in-place 0, fence wait avg 10 max 90 us (timeouts 0, mode {mode} saved {saved})"
+
+    def test_phase98g_compositor_stall_and_du176_window_slots_summary(self) -> None:
+        """`gpu_summary` reuses klog-doctor `compositor_stall` + `gpu_window_slots` (detected vs clean; OK_384 / LEGACY_256 / ABSENT)."""
+        snap = _load_snap_module()
+
+        stalled = "\n".join(
+            [self._zc_line("64", 1000, 0), self._zc_line("64", 4000, 3000), self._zc_line("64", 8000, 7000), self._zc_line("64", 9000, 8000)]
+        )
+        g_stall = snap._derive_gpu_summary(stalled)
+        cst = g_stall["compositor_stall"]
+        self.assertTrue(cst["detected"], cst)
+        self.assertEqual(cst["max_streak_frames"], 9000 - 1000, cst)
+        self.assertEqual((cst["start_frame"], cst["end_frame"]), (1000, 9000))
+        self.assertEqual((cst["streak_start_tag"], cst["streak_end_tag"]), ("64", "64"))
+
+        # Healthy: saved counter does not track frames -> no streak; mode 1 deadline summaries never trip it.
+        clean = "\n".join(
+            [self._zc_line("64", 1000, 10), self._zc_line("64", 9000, 20), self._zc_line("64", 20000, 5000, mode=1), self._zc_line("64", 30000, 30000, mode=1)]
+        )
+        g_clean = snap._derive_gpu_summary(clean)
+        self.assertFalse(g_clean["compositor_stall"]["detected"])
+        self.assertEqual(g_clean["compositor_stall"]["max_streak_frames"], 0)
+        self.assertIsNone(g_clean["compositor_stall"]["streak_start_tag"])
+        self.assertEqual(snap._derive_gpu_summary("")["compositor_stall"]["samples"], 0)
+
+        w_ok = snap._derive_gpu_summary(
+            "PONG ADRENO: client Maps slot 3 window 384 MiB\nPONG ADRENO: client Photos slot 4 window 256 MiB\n"
+        )["gpu_window_slots"]
+        self.assertEqual(w_ok["maps_status"], "OK_384")
+        self.assertEqual(w_ok["maps_window_mib"], 384)
+        self.assertEqual(sorted(w_ok["slots"]), ["Maps", "Photos"])
+        self.assertEqual(w_ok["slots"]["Maps"]["slot"], 3)
+        w_legacy = snap._derive_gpu_summary("PONG ADRENO: client Maps slot 3 window 256 MiB\n")["gpu_window_slots"]
+        self.assertEqual((w_legacy["maps_status"], w_legacy["maps_window_mib"]), ("LEGACY_256", 256))
+        w_absent = snap._derive_gpu_summary("PONG ADRENO: client Photos slot 4 window 256 MiB\n")["gpu_window_slots"]
+        self.assertEqual((w_absent["maps_status"], w_absent["maps_window_mib"]), ("ABSENT", None))
+        self.assertEqual(snap._derive_gpu_summary("")["gpu_window_slots"]["slots"], {})
+        # backward compat: pre-existing gpu_summary keys are untouched
+        for key in ("slot_capacity", "opens_observed", "closes_observed", "max_slot_seen", "maps_384m_observed", "no_space_refusals", "near_oom_closes"):
+            self.assertIn(key, g_stall)
+
+    def test_phase99a_safari_sync_guard_summary_armed_disabled_absent(self) -> None:
+        snap = _load_snap_module()
+        inst_tab = "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[WBTabGroupSyncAgentProxy _remoteObjectProxy] (lock=+8 conn=+16 proto=none)"
+        inst_wbs = "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[WBSSafariBookmarksSyncAgentConnection remoteObjectProxy] (lock=+16 conn=+8 proto=WBSSafariBookmarksSyncAgentProtocol)"
+        err3 = "com.apple.xpc.launchd|2026-12-19 03:57:0{n}.612293 (user/501) <Warning>: failed lookup: name = com.apple.SafariBookmarksSyncAgent, requestor = MobileSafari[334], error = 3: No such process"
+
+        armed = snap._derive_safari_sync_guard_summary(
+            "\r\r\n".join([inst_tab, inst_wbs] + [err3.format(n=i) for i in range(5)] + [
+                # must NOT count: other requestor / other error code / other agent
+                "failed lookup: name = com.apple.SafariBookmarksSyncAgent, requestor = Maps[12], error = 3: No such process",
+                "failed lookup: name = com.apple.SafariBookmarksSyncAgent, requestor = MobileSafari[334], error = 2: other",
+                "failed lookup: name = com.apple.somethingelse, requestor = MobileSafari[334], error = 3: x",
+            ])
+        )
+        self.assertEqual(armed["status"], "ARMED")
+        self.assertTrue(armed["guard_installed"])
+        self.assertFalse(armed["guard_disabled"])
+        self.assertTrue(armed["all_slots_installed"])
+        self.assertEqual(armed["installed_slots"], ["WBTabGroupSyncAgentProxy _remoteObjectProxy", "WBSSafariBookmarksSyncAgentConnection remoteObjectProxy"])
+        self.assertEqual(armed["error3_count"], 5)
+        self.assertEqual(armed["error3_pids"], [334])
+        self.assertLessEqual(len(armed["sample_lines"]), 4)
+        self.assertTrue(all("\r" not in ln and len(ln) <= 240 for ln in armed["sample_lines"]))
+
+        disabled = snap._derive_safari_sync_guard_summary(
+            "Pong UI18: MobileSafari SyncAgent UAF guard disabled (zizhan_safari_sync_lock=0)\n" + err3.format(n=1) + "\n"
+        )
+        self.assertEqual(disabled["status"], "DISABLED")
+        self.assertTrue(disabled["guard_disabled"])
+        self.assertFalse(disabled["guard_installed"])
+        self.assertEqual(disabled["error3_count"], 1)
+
+        # Latest guard event wins: installed after an earlier disabled line (new boot) => ARMED; reverse => DISABLED
+        self.assertEqual(
+            snap._derive_safari_sync_guard_summary("UAF guard disabled (zizhan_safari_sync_lock=0)\nPong UI18: MobileSafari SyncAgent UAF guard disabled (x)\n" + inst_wbs + "\n")["status"],
+            "ARMED",
+        )
+        self.assertEqual(
+            snap._derive_safari_sync_guard_summary(inst_wbs + "\nPong UI18: MobileSafari SyncAgent UAF guard disabled (x)\n")["status"],
+            "DISABLED",
+        )
+
+        absent = snap._derive_safari_sync_guard_summary("Darwin Kernel Version 24.6.0\nPONG ADRENO: client Maps slot 3 window 384 MiB\n")
+        self.assertEqual(absent["status"], "ABSENT")
+        self.assertFalse(absent["guard_installed"])
+        self.assertFalse(absent["guard_disabled"])
+        self.assertEqual(absent["error3_count"], 0)
+        self.assertEqual(absent["sample_lines"], [])
+        # pre-Phase-99A log: guard absent but error=3 events still counted (exposed)
+        exposed = snap._derive_safari_sync_guard_summary(err3.format(n=1) + "\n" + err3.format(n=2) + "\n")
+        self.assertEqual((exposed["status"], exposed["error3_count"]), ("ABSENT", 2))
+
+    def test_phase99a_phase98g_snapshot_json_markdown_and_scrub(self) -> None:
+        """End-to-end `--mock-dir`: new JSON keys, Markdown lines, and privacy scrub of embedded sample lines."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-snap-p99a-") as td:
+            td_p = Path(td)
+            mock_in = td_p / "in"
+            mock_in.mkdir()
+            (mock_in / "status.json").write_text(json.dumps({"uptime_ms": 65000}), encoding="utf-8")
+            lan_ip = ".".join(["192", "168", "7", "23"])
+            home_path = "/" + "Users" + "/alice/Library/Caches/x"
+            (mock_in / "klog.txt").write_text(
+                "\n".join(
+                    [
+                        "Darwin Kernel Version 24.6.0: root:xnu",
+                        "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[WBTabGroupSyncAgentProxy _remoteObjectProxy] (lock=+8 conn=+16 proto=none)",
+                        "Pong UI18: MobileSafari SyncAgent UAF guard installed on -[WBSSafariBookmarksSyncAgentConnection remoteObjectProxy] (lock=+16 conn=+8 proto=WBSSafariBookmarksSyncAgentProtocol)",
+                        *[
+                            f"com.apple.xpc.launchd|2026-12-19 03:57:0{i} (user/501) <Warning>: failed lookup: name = com.apple.SafariBookmarksSyncAgent, requestor = MobileSafari[334], error = 3: No such process {lan_ip} {home_path}"
+                            for i in range(3)
+                        ],
+                        "PONG ADRENO: client Maps slot 3 window 384 MiB",
+                        self._zc_line("64", 1000, 0),
+                        self._zc_line("64", 9000, 8000),
+                        self._zc_line("64", 12000, 11000),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_d = td_p / "out"
+            res = self._run_snap(["--mock-dir", str(mock_in), "--out-dir", str(out_d), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            raw_json = (out_d / "snapshot.json").read_text(encoding="utf-8")
+            doc = json.loads(raw_json)
+            md = (out_d / "snapshot.md").read_text(encoding="utf-8")
+
+            ssg = doc["safari_sync_guard"]
+            self.assertEqual((ssg["status"], ssg["error3_count"], ssg["guard_installed"], ssg["guard_disabled"]), ("ARMED", 3, True, False))
+            self.assertEqual(doc["gpu_summary"]["gpu_window_slots"]["maps_status"], "OK_384")
+            self.assertTrue(doc["gpu_summary"]["compositor_stall"]["detected"], doc["gpu_summary"]["compositor_stall"])
+            self.assertEqual(doc["gpu_summary"]["compositor_stall"]["max_streak_frames"], 11000)
+            # backward compatible keys remain
+            for key in ("vm_summary", "audio_summary", "gpu_summary", "doctor_summary", "crash_triage", "overall_status", "steps"):
+                self.assertIn(key, doc)
+
+            self.assertIn("compositor_stall", md)
+            self.assertIn("detected=`True`", md)
+            self.assertIn("DU-176 Maps 窗口", md)
+            self.assertIn("OK_384", md)
+            self.assertIn("MobileSafari SyncAgent UAF 守卫", md)
+            self.assertIn("status=**`ARMED`**", md)
+            self.assertIn("`error=3` 触发=`3` 次", md)
+            for blob in (raw_json, md):
+                self.assertNotIn(lan_ip, blob)
+                self.assertNotIn(home_path, blob)
+                self.assertNotIn("/" + "Users" + "/alice", blob)
+            self.assertIn("<LAN_IP>", raw_json)
+            self.assertIn("$HOME", raw_json)
+
+            # Clean snapshot: no Safari signal => no Safari line; clean compositor => detected=False
+            clean_in = td_p / "clean-in"
+            clean_in.mkdir()
+            (clean_in / "status.json").write_text(json.dumps({"uptime_ms": 1000}), encoding="utf-8")
+            (clean_in / "klog.txt").write_text(
+                "Darwin Kernel Version 24.6.0: root:xnu\n" + self._zc_line("64", 1000, 10) + "\n" + self._zc_line("64", 9000, 20) + "\n",
+                encoding="utf-8",
+            )
+            clean_out = td_p / "clean-out"
+            res_c = self._run_snap(["--mock-dir", str(clean_in), "--out-dir", str(clean_out), "--quiet"])
+            self.assertEqual(res_c.returncode, 0, res_c.stderr)
+            doc_c = json.loads((clean_out / "snapshot.json").read_text(encoding="utf-8"))
+            md_c = (clean_out / "snapshot.md").read_text(encoding="utf-8")
+            self.assertEqual(doc_c["safari_sync_guard"]["status"], "ABSENT")
+            self.assertFalse(doc_c["gpu_summary"]["compositor_stall"]["detected"])
+            self.assertIn("detected=`False`", md_c)
+            self.assertNotIn("MobileSafari SyncAgent UAF 守卫", md_c)
 
     def test_malformed_json_utf8_nan_and_nul_klog_resilience(self) -> None:
         """Non-dict/NaN/invalid-UTF-8 JSON and NUL-padded binary klog never crash snapshot generation."""

@@ -493,6 +493,108 @@ class CrashTriageHostTests(unittest.TestCase):
             self.assertIn("DU-565", c["remediation_hint"])
             self.assertIn("zizhan_mps_guard", c["remediation_hint"])
 
+    @staticmethod
+    def _safari_ips_text(proc: str, bundle: str, pid: int, frame_symbols: list[str]) -> str:
+        """Build a minimal 22H374-style `.ips` (bug_type 309) with embedded frame symbols for a MobileSafari-like crash."""
+        hdr = {"app_name": proc, "timestamp": "2026-12-19 10:00:00", "os_version": "iPhone OS 18.7.10 (22H374)", "bug_type": "309"}
+        body = {
+            "procName": proc,
+            "pid": pid,
+            "bundleInfo": {"CFBundleIdentifier": bundle},
+            "sharedCache": {"base": 0x180000000, "size": 0x40000000},
+            "exception": {"type": "EXC_BAD_ACCESS", "signal": "SIGSEGV", "codes": "0x0000000000000001, 0x0000000000000010"},
+            "faultingThread": 0,
+            "usedImages": [
+                {"base": 0x190000000, "size": 0x10000, "name": "SafariCore", "uuid": "586BA864-492B-38D5-A7B9-6D96E1B92DCF", "source": "P"},
+            ],
+            "threads": [
+                {
+                    "frames": [
+                        {"imageIndex": 0, "imageOffset": 0x100 + 4 * i, "symbol": sym, "symbolLocation": 20 + i}
+                        for i, sym in enumerate(frame_symbols)
+                    ]
+                }
+            ],
+        }
+        return json.dumps(hdr) + "\n" + json.dumps(body) + "\n"
+
+    def test_phase99a_safari_sync_agent_uaf_family_hit_and_negative(self) -> None:
+        """Phase 99A: MobileSafari SyncAgent `_connection` UAF family hits precisely; ordinary MobileSafari crashes do not."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-p99a-") as td:
+            td_p = Path(td)
+            scan = td_p / "scan"
+            scan.mkdir()
+            # (a) hit: SIGSEGV with 9+ frames; the WBS* frame sits BEYOND the top 8 to prove full-stack matching
+            hit_syms = [
+                "objc_msgSend",
+                "-[NSXPCConnection remoteObjectProxy]",
+                "-[WBSSafariBookmarksSyncAgentConnection remoteObjectProxy]",
+            ]
+            (scan / "a_hit_connection.ips").write_text(self._safari_ips_text("MobileSafari", "com.apple.mobilesafari", 600, hit_syms), encoding="utf-8")
+            deep_syms = ["objc_release"] + [f"-[SomeFrame{i} run]" for i in range(9)] + ["-[WBTabGroupSyncAgentProxy _remoteObjectProxy]"]
+            (scan / "b_hit_deep_tabgroup.ips").write_text(self._safari_ips_text("MobileSafari", "com.apple.mobilesafari", 601, deep_syms), encoding="utf-8")
+            # (b) negative: ordinary MobileSafari SIGSEGV with WebKit frames only
+            neg_syms = ["WebCore::Node::removedFromAncestor", "-[WKWebView _didCommitLoad]", "-[BrowserController _connectionStatusChanged]"]
+            (scan / "c_neg_plain_safari.ips").write_text(self._safari_ips_text("MobileSafari", "com.apple.mobilesafari", 602, neg_syms), encoding="utf-8")
+            # (c) negative: guarded class mentioned alone without any `_connection` / remoteObjectProxy trait
+            cls_only = ["-[WBSSafariBookmarksSyncAgentConnection dealloc]"]
+            (scan / "d_neg_class_only.ips").write_text(self._safari_ips_text("MobileSafari", "com.apple.mobilesafari", 603, cls_only), encoding="utf-8")
+            # (d) klog-sourced hit via register text
+            log_p = scan / "e_hit_klog.log"
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Pong UI crash: MobileSafari[604] exception=1 code=0x1/0x10 pc=0x181234000 lr=0x181234004 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=-[WBSSafariBookmarksSyncAgentConnection remoteObjectProxy] _connection use-after-free",
+                        "Pong UI crash: Photos[605] exception=1 code=0x1/0x10 pc=0x181234100 lr=0x181234104 sp=0x16f000000 cache_slide=0x0",
+                        "Pong UI crash: x0 text=null deref in PhotosUICore",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_j = td_p / "p99a.json"
+            res = self._run_triage([str(scan), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_j.read_text(encoding="utf-8"))
+            by_pid = {c["pid"]: c for c in doc["crashes"]}
+
+            for pid in (600, 601, 604):
+                c = by_pid[pid]
+                self.assertEqual(c["process"], "MobileSafari")
+                self.assertEqual(c["triage_family"], "safari_sync_agent_uaf", c)
+                self.assertIn("zizhan-safari-sync-uaf18.h", c["remediation_hint"])
+                self.assertIn("zizhan_safari_sync_lock=0", c["remediation_hint"])
+                self.assertIn("符号漂移", c["remediation_hint"])
+                self.assertNotIn("非 `MobileSafari`", c["remediation_hint"])
+            for pid in (602, 603, 605):
+                self.assertNotEqual(by_pid[pid]["triage_family"], "safari_sync_agent_uaf", by_pid[pid])
+            self.assertEqual(by_pid[602]["triage_family"], "Other")
+            self.assertEqual(by_pid[605]["triage_family"], "Other")
+            self.assertEqual(doc["families_summary"].get("safari_sync_agent_uaf"), 3, doc["families_summary"])
+            # schema backward compatibility: existing top-level keys and card keys stay unchanged
+            self.assertEqual(doc["schema"], "zizhan-crash-triage-v1")
+            for key in ("crash_count", "blocking_crash_count", "telemetry_bg_crash_count", "categories_summary", "families_summary", "crashes"):
+                self.assertIn(key, doc)
+            for key in ("category", "triage_family", "summary", "remediation_hint", "frames"):
+                self.assertIn(key, by_pid[600])
+
+    def test_phase99a_safari_sync_agent_uaf_non_safari_process_scope_note(self) -> None:
+        """A non-MobileSafari host of the guarded class is still grouped but flagged as outside the Phase 99A guard scope."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-triage-p99a-ns-") as td:
+            td_p = Path(td)
+            ips_p = td_p / "SafariViewService.ips"
+            ips_p.write_text(
+                self._safari_ips_text("SafariViewService", "com.apple.SafariViewService", 700, ["-[WBTabGroupSyncAgentProxy _remoteObjectProxy]"]),
+                encoding="utf-8",
+            )
+            out_j = td_p / "ns.json"
+            res = self._run_triage([str(ips_p), "--json", str(out_j), "--quiet"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            c = json.loads(out_j.read_text(encoding="utf-8"))["crashes"][0]
+            self.assertEqual(c["triage_family"], "safari_sync_agent_uaf")
+            self.assertIn("非 `MobileSafari`", c["remediation_hint"])
+
     def test_du618_sleep_wake_hang_guidance(self) -> None:
         with tempfile.TemporaryDirectory(prefix="zizhan-triage-du618-") as td:
             td_p = Path(td)

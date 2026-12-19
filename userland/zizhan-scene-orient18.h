@@ -231,4 +231,13 @@ static inline unsigned long zizhan_bili_effective_orient_mask(unsigned long orig
     return (orig_mask != 0UL ? orig_mask : 0x1eUL) | 0x1eUL;
 }
 
+/* Phase 101F (OBS-14): Suppress bili-universal landscape-only (0x18UL) geometry update
+ * requests that exclude Portrait/UpsideDown (0x06UL) on the wide unfolded inner panel.
+ * Prevents 90-degree sideways twist from wori=1/2 to wori=3 while keeping wori=4 upright
+ * and free 4-way 0x1eUL gravity rotation intact. */
+static inline int zizhan_bili_should_suppress_geom_mask(unsigned long mask, int on_wide_inner)
+{
+    return (on_wide_inner != 0 && (mask & 0x06UL) == 0UL && (mask & 0x18UL) != 0UL) ? 1 : 0;
+}
+
 #endif

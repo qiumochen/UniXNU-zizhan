@@ -169,6 +169,22 @@ int main(void)
     assert(zizhan_bili_effective_orient_mask(0x18UL, 1, 1) == 0x2UL);
     assert(zizhan_bili_effective_orient_mask(0x2UL, 0, 0) == 0x2UL);
 
+    /* Phase 101F: bili-universal landscape-only geometry request suppression truth table */
+    assert(zizhan_bili_should_suppress_geom_mask(0x18UL, 1) == 1);
+    assert(zizhan_bili_should_suppress_geom_mask(0x08UL, 1) == 1);
+    assert(zizhan_bili_should_suppress_geom_mask(0x10UL, 1) == 1);
+    assert(zizhan_bili_should_suppress_geom_mask(0x02UL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x04UL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x06UL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x1aUL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x1cUL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x1eUL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x00UL, 1) == 0);
+    /* Folded outer screen (on_wide_inner == 0): never suppress */
+    assert(zizhan_bili_should_suppress_geom_mask(0x18UL, 0) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x08UL, 0) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x10UL, 0) == 0);
+
     printf("PASS scene-orient18\n");
     return 0;
 }

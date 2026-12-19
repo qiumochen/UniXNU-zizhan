@@ -7304,13 +7304,13 @@ static unsigned long zizhan_bili_vc_supp_ori(id self, SEL _cmd) {
                              ? ((unsigned long(*)(id, SEL))orig_imp)(self, _cmd)
                              : 0x1eUL;
     unsigned long ret = orig;
-    if (zizhan_bili_on_wide_inner_screen()) {
+    if (zizhan_bili_on_wide_inner_screen() && orig != 0UL) {
         if (zizhan_bili_legacy_wori1()) {
-            if (orig != 0UL && (orig & 0x2UL) == 0UL) {
+            if ((orig & 0x2UL) == 0UL) {
                 ret = orig | 0x2UL;
             }
         } else if ((orig & 0x1eUL) != 0x1eUL) {
-            ret = (orig != 0UL ? orig : 0x1eUL) | 0x1eUL;
+            ret = orig | 0x1eUL;
         }
         if (ret != orig) {
             static atomic_uint vcOriLogs = 0;
@@ -7323,11 +7323,11 @@ static unsigned long zizhan_bili_vc_supp_ori(id self, SEL _cmd) {
 }
 
 static void zizhan_bili_scene_req_geom(id self, SEL _cmd, id prefs, id handler) {
-    if (prefs && zizhan_bili_legacy_wori1() && zizhan_bili_on_wide_inner_screen()) {
+    if (prefs && zizhan_bili_on_wide_inner_screen()) {
         SEL sOri = sel_registerName("interfaceOrientations");
         if (method_abi(class_getInstanceMethod(object_getClass(prefs), sOri), "Q", 0, "")) {
             unsigned long mask = ((unsigned long(*)(id, SEL))objc_msgSend)(prefs, sOri);
-            if ((mask & 0x2UL) == 0UL && (mask & 0x18UL) != 0UL) {
+            if (zizhan_bili_should_suppress_geom_mask(mask, 1)) {
                 static atomic_uint geomLogs = 0;
                 if (atomic_fetch_add(&geomLogs, 1u) < 8u) {
                     fprintf(stderr, "ZIZHAN_BILI_COMPAT: suppressed landscape-only geometry update mask=0x%lx\n", mask);
@@ -7421,8 +7421,11 @@ static void zizhan_bili_compat_policy(void) {
     }
     Class vcCls = objc_lookUpClass("UIViewController");
     if (vcCls && !__atomic_load_n(&gOrigBiliVcSuppOri, __ATOMIC_ACQUIRE)) {
-        Method m = class_getInstanceMethod(vcCls, sel_registerName("_supportedInterfaceOrientations"));
-        if (m && method_abi(m, "Q", 0, "")) {
+        Method m = class_getInstanceMethod(vcCls, sel_registerName("__supportedInterfaceOrientations"));
+        if (!m) {
+            m = class_getInstanceMethod(vcCls, sel_registerName("_supportedInterfaceOrientations"));
+        }
+        if (m && method_abi(m, "Qq", 0, "")) {
             zizhan_swizzle_release_imp(m, (IMP)zizhan_bili_vc_supp_ori, &gOrigBiliVcSuppOri);
         }
     }

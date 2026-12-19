@@ -499,6 +499,57 @@ class TestTask24Du176Guards(unittest.TestCase):
         kw = _verdict_kwargs(mod, _maps_klog(3, 256))
         self.assertFalse(mod.evaluate_tier2_verdict(**kw, require_maps_384=True, gpu_window_slots=gws)["ok"])
 
+    def test_metal_oom_regex_legacy_and_native_metal(self) -> None:
+        mod = _load_mod()
+        for line in (
+            "Metal2Vulkan Out of memory",
+            "Maps[372:4579] native-metal: buffer refused: buffer: OutOfMemory(Device)",
+            "Pong Metal: c1/0 native-metal: surface import refused: no-copy buffer: OutOfMemory(Device) status=0x0",
+        ):
+            self.assertTrue(mod.RE_METAL_OOM.search(line), line)
+        self.assertFalse(mod.RE_METAL_OOM.search("PONG ADRENO: client Maps slot 3 window 384 MiB"))
+        # A line with two OutOfMemory(Device) matches still counts once (per-line rule, same as telemetry-snap).
+        two = (
+            "Pong Metal: native-metal: surface import refused: no-copy buffer: OutOfMemory(Device) | "
+            "native-metal: texture refused: texture: OutOfMemory(Device) status=0x0\n"
+        )
+        st = mod.analyze_tier2_klog(_healthy_tier2_klog() + "Metal2Vulkan Out of memory\n" + two)
+        self.assertEqual(st["metal_oom_count"], 2)
+        self.assertEqual(st["maps_metal_oom_count"], 0)
+        self.assertEqual(st["maps_sigabrt_count"], 0)
+        self.assertEqual(len(st["metal_oom_samples"]), 2)
+
+    def test_maps_384m_then_oom_sigabrt_fails_gate(self) -> None:
+        mod = _load_mod()
+        crash = (
+            "2026-12-19 19:50:10.301 Maps[372:4579] native-metal: buffer refused: buffer: OutOfMemory(Device)\n"
+            "com.apple.xpc.launchd|2026-12-19 19:50:10.397990 (user/501/UIKitApplication:com.apple.Maps[05d7]"
+            "[rb-legacy] [372]) <Notice>: exited due to SIGABRT | VectorKit received null buffer from Metal | "
+            "(signal info malformed), ran for 5483ms\n"
+        )
+        klog = _maps_klog(3, 384) + crash
+        st = mod.analyze_tier2_klog(klog)
+        self.assertEqual(st["metal_oom_count"], 2)  # Maps' own OOM line + the launchd null-buffer abort line
+        self.assertEqual(st["maps_metal_oom_count"], 1)
+        self.assertEqual(st["maps_sigabrt_count"], 1)
+        kw = _verdict_kwargs(mod, klog)
+        strict = mod.evaluate_tier2_verdict(**kw, require_maps_384=True)
+        self.assertEqual(strict["maps_window_status"], "OK_384")
+        self.assertFalse(strict["checks"]["maps_slot3_384m_ok"])
+        self.assertFalse(strict["ok"])
+        self.assertIn("maps_crashed_after_384m:sigabrt=1,oom=1", strict["failure_reasons"])
+        self.assertEqual((strict["maps_sigabrt_count"], strict["maps_metal_oom_count"]), (1, 1))
+        # Flag off: observation only, no extra check, no extra failure reason.
+        relaxed = mod.evaluate_tier2_verdict(**kw)
+        self.assertNotIn("maps_slot3_384m_ok", relaxed["checks"])
+        self.assertNotIn("maps_crashed_after_384m:sigabrt=1,oom=1", relaxed["failure_reasons"])
+        self.assertEqual(relaxed["maps_sigabrt_count"], 1)
+        # Crash-free 384 MiB window stays green.
+        clean = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, _maps_klog(3, 384)), require_maps_384=True)
+        self.assertTrue(clean["checks"]["maps_slot3_384m_ok"])
+        self.assertEqual(clean["failure_reasons"], [])
+        self.assertEqual((clean["maps_sigabrt_count"], clean["maps_metal_oom_count"]), (0, 0))
+
     def test_session_exposes_telemetry_and_maps_gate(self) -> None:
         mod = _load_mod()
         guard = (

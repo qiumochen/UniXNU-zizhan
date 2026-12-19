@@ -416,7 +416,31 @@ RE_SMMU_BENIGN_VPU_FSR = re.compile(
     r"(?:ZIZHAN_VPU_SERVICE:\s*PM_OFF|ZIZHAN_VT_BENCH18:)[^\n]*\bfsr=0x400\b[^\n]*\b(?:q|quarantine)=0\b",
     re.IGNORECASE,
 )
-RE_METAL_OOM = re.compile(r"Metal2Vulkan Out of memory", re.IGNORECASE)
+# Legacy Metal2Vulkan string, native-metal `OutOfMemory(Device)` (buffer/texture/surface import refused) and the
+# VectorKit null-buffer abort that follows it. Same matching rule as `zizhan-telemetry-snap.py` (`OutOfMemory(Device)` |
+# `VectorKit received null buffer from Metal`) plus the legacy string; counted per line (a line carrying several
+# matches, e.g. `buffer refused` + `texture refused`, still counts once).
+RE_METAL_OOM = re.compile(
+    r"Metal2Vulkan Out of memory|OutOfMemory\(Device\)|VectorKit received null buffer from Metal",
+    re.IGNORECASE,
+)
+# Subset that is an actual OOM report (excludes the launchd `null buffer` abort reason, counted as a SIGABRT).
+RE_METAL_OOM_REPORT = re.compile(r"Metal2Vulkan Out of memory|OutOfMemory\(Device\)", re.IGNORECASE)
+# `Maps[372:4579] native-metal: ...` (decimal pid) written by Maps itself; never the launchd `Maps[05d7]...[372]` line.
+RE_MAPS_PROC_TAG = re.compile(r"\bMaps\[\d+[:\]]")
+RE_MAPS_ABORT = re.compile(
+    r"(?:SIGABRT|VectorKit received null buffer from Metal|exited abnormally)", re.IGNORECASE
+)
+RE_MAPS_ANY = re.compile(r"\bMaps\[|com\.apple\.Maps\b")
+_SAMPLE_MAX_CHARS = 240
+RE_SAMPLE_IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+RE_SAMPLE_HOME = re.compile(r"/(?:Users|home)/[^/\s]+")
+
+
+def _sanitize_sample(line: str) -> str:
+    """Truncate and scrub a klog sample so it is safe to put in a public-ish report."""
+    out = RE_SAMPLE_HOME.sub("<home>", RE_SAMPLE_IPV4.sub("<ip>", line.strip()))
+    return out[:_SAMPLE_MAX_CHARS]
 RE_ZC_TAG = re.compile(r"PONG ZC:[^\n]*frames=(\d+)")
 RE_GPU_CLIENTS = re.compile(r"(?:PONG ADRENO|ZizhanGpuWindows)[^\n]*slot\s*=?\s*(\d+)")
 RE_GPU_CLIENT_WINDOW = re.compile(r"PONG ADRENO:\s*client\s+(\S+)\s+slot\s+(\d+)\s+window\s+(\d+)\s+MiB")
@@ -461,7 +485,17 @@ def analyze_tier2_klog(klog_text: str, *, early_klog_text: str = "") -> dict[str
         for ln in klog_text.splitlines()
         if RE_SMMU_FAULT.search(ln) and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
     ]
-    metal_oom_count = len(RE_METAL_OOM.findall(klog_text))
+    klog_lines = klog_text.splitlines()
+    metal_oom_lines = [ln for ln in klog_lines if RE_METAL_OOM.search(ln)]
+    metal_oom_count = len(metal_oom_lines)
+    maps_metal_oom_count = sum(
+        1
+        for ln in klog_lines
+        if RE_MAPS_PROC_TAG.search(ln) and "launchd" not in ln and RE_METAL_OOM_REPORT.search(ln)
+    )
+    maps_sigabrt_count = sum(
+        1 for ln in klog_lines if "launchd" in ln and RE_MAPS_ANY.search(ln) and RE_MAPS_ABORT.search(ln)
+    )
     zc_frames_max = max((int(m.group(1)) for m in RE_ZC_TAG.finditer(klog_text)), default=0)
     gpu_slots_seen = sorted({int(m.group(1)) for m in RE_GPU_CLIENTS.finditer(klog_text)})
     heavy_client_windows: dict[str, dict[str, int]] = {}
@@ -486,6 +520,9 @@ def analyze_tier2_klog(klog_text: str, *, early_klog_text: str = "") -> dict[str
         "smmu_fault_count": len(smmu_fault_lines),
         "smmu_fault_samples": smmu_fault_lines[:5],
         "metal_oom_count": metal_oom_count,
+        "metal_oom_samples": [_sanitize_sample(ln) for ln in metal_oom_lines[:5]],
+        "maps_metal_oom_count": maps_metal_oom_count,
+        "maps_sigabrt_count": maps_sigabrt_count,
         "zc_frames_max": zc_frames_max,
         "gpu_slots_seen_count": len(gpu_slots_seen),
         "gpu_slots_max_index": max(gpu_slots_seen) if gpu_slots_seen else -1,
@@ -603,6 +640,8 @@ def evaluate_tier2_verdict(
         else (doctor_report.get("gpu_window_slots") if isinstance(doctor_report.get("gpu_window_slots"), dict) else None)
     )
     maps_obs = _observe_maps_window(klog_stats, gws)
+    maps_sigabrt = int(klog_stats.get("maps_sigabrt_count", 0) or 0)
+    maps_oom = int(klog_stats.get("maps_metal_oom_count", 0) or 0)
 
     launched_ok = sum(1 for a in apps_launched if int(a.get("rc", 1)) == 0)
     revisit_ok = sum(1 for a in revisit_results if int(a.get("rc", 1)) == 0)
@@ -629,10 +668,14 @@ def evaluate_tier2_verdict(
         "zero_compositor_stall_ok": not (strict_compositor_stall and stall_detected),
     }
     if require_maps_384:
-        maps_ok = bool(maps_obs["slot3_384m_ok"])
+        window_ok = bool(maps_obs["slot3_384m_ok"])
+        maps_ok = window_ok and maps_sigabrt == 0 and maps_oom == 0
         checks["maps_slot3_384m_ok"] = maps_ok
-        if not maps_ok:
+        if not window_ok:
             failure_reasons.append(f"maps_window_not_384m:{maps_obs['actual']}")
+        if maps_sigabrt > 0 or maps_oom > 0:
+            # A 384 MiB window that Maps then OOMs/aborts on is not a pass (Phase 100C: OK_384 then SIGABRT 3.9 s later).
+            failure_reasons.append(f"maps_crashed_after_384m:sigabrt={maps_sigabrt},oom={maps_oom}")
     return {
         "ok": all(checks.values()),
         "checks": checks,
@@ -645,6 +688,8 @@ def evaluate_tier2_verdict(
         "maps_window_status": maps_obs["status"],
         "maps_window_mib": maps_obs["window_mib"],
         "maps_slot": maps_obs["slot"],
+        "maps_sigabrt_count": maps_sigabrt,
+        "maps_metal_oom_count": maps_oom,
         "launched_ok": launched_ok,
         "revisit_ok": revisit_ok,
         "shots_ok": shots_ok,

@@ -311,6 +311,21 @@ def check_u02_macos_live_frontend() -> None:
 
 extern "C" id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID,
                                        void (*missing)(const char *, const char *));
+extern "C" size_t native_bridge_metal_telemetry(char *out, size_t size);
+
+/* Host Task #38: the "A live=..." allocation-accounting telemetry row, absent unless accounting is on. */
+struct AllocRow { bool present; unsigned long long live_k, peak_k, objs, peak_objs, refused, underflow; };
+static AllocRow alloc_row(void) {
+    static char tel[16384];
+    native_bridge_metal_telemetry(tel, sizeof tel);
+    AllocRow r = {false, 0, 0, 0, 0, 0, 0};
+    const char *a = strstr(tel, "\nA live=");
+    if (a != nullptr) {
+        r.present = sscanf(a + 1, "A live=%lluk peak=%lluk objs=%llu/%llu ref=%llu und=%llu", &r.live_k, &r.peak_k, &r.objs,
+                           &r.peak_objs, &r.refused, &r.underflow) == 6;
+    }
+    return r;
+}
 
 @interface NSObject (NBTestRenderBarrier)
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
@@ -640,6 +655,62 @@ int main(void) {
         MTLArchitecture *arch = [dev architecture];
         assert(arch != nil);
         assert(arch.name != nil && [arch.name isEqualToString:@"applegpu_g9p"]);
+
+        /* 8. Host Task #38: allocation accounting is default-off (no telemetry row, no state) and, when the
+         * ZIZHAN_METAL_ALLOC_ACCOUNT=1 run switches it on, charges and gives back exactly what it counted. */
+        const bool acct_on = getenv("ZIZHAN_METAL_ALLOC_ACCOUNT") != nullptr;
+        const AllocRow base = alloc_row();
+        assert(base.present == acct_on);
+        if (acct_on) {
+            assert(base.underflow == 0 && base.refused == 0);
+            @autoreleasepool {
+                id<MTLBuffer> b1 = [dev newBufferWithLength:(1u << 20) options:MTLResourceStorageModeShared];
+                AllocRow r = alloc_row();
+                assert(r.live_k == base.live_k + 1024 && r.objs == base.objs + 1);
+                uint8_t seed[64] = {};
+                id<MTLBuffer> b2 = [dev newBufferWithBytes:seed length:sizeof seed options:MTLResourceStorageModeShared];
+                (void)b2;
+                r = alloc_row();
+                assert(r.objs == base.objs + 2);
+                MTLTextureDescriptor *t256 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                                width:256 height:256 mipmapped:NO];
+                id<MTLTexture> t1 = [dev newTextureWithDescriptor:t256];
+                const AllocRow afterTex = alloc_row();
+                assert(afterTex.objs == r.objs + 1 && afterTex.live_k == r.live_k + 256); /* 256*256*4 bytes */
+                /* Views and textures over a buffer share their owner's memory: never charged again. */
+                id<MTLTexture> view = [t1 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+                id<MTLTexture> onBuf = [b1 newTextureWithDescriptor:t256 offset:0 bytesPerRow:1024];
+                assert(view != nil && onBuf != nil);
+                const AllocRow afterViews = alloc_row();
+                assert(afterViews.live_k == afterTex.live_k && afterViews.objs == afterTex.objs);
+                MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+                hd.size = 4u << 20;
+                hd.storageMode = MTLStorageModeShared;
+                id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+                assert(heap != nil);
+                const AllocRow afterHeap = alloc_row();
+                assert(afterHeap.live_k == afterViews.live_k + 4096 && afterHeap.objs == afterViews.objs + 1);
+                /* A resource the heap places lives inside the heap's bytes. */
+                id<MTLBuffer> hb = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                assert(hb != nil && alloc_row().live_k == afterHeap.live_k);
+                hb = nil;
+                heap = nil;
+                view = nil;
+                onBuf = nil;
+                t1 = nil;
+                b2 = nil;
+                b1 = nil;
+                r = alloc_row();
+                assert(r.live_k == base.live_k && r.objs == base.objs && r.underflow == 0);
+                assert(r.peak_k >= base.live_k + 1024 + 256 + 4096);
+                /* The 32 MiB staircase: a 40 MiB buffer crosses step 1 and logs once (checked on stderr by the host). */
+                @autoreleasepool {
+                    id<MTLBuffer> big = [dev newBufferWithLength:(40u << 20) options:MTLResourceStorageModeShared];
+                    assert(big != nil && alloc_row().live_k == base.live_k + 40960);
+                }
+                assert(alloc_row().live_k == base.live_k && alloc_row().underflow == 0);
+            }
+        }
     }
     return 0;
 }
@@ -675,7 +746,15 @@ int main(void) {
             "-o", str(bin_p),
         ]
         subprocess.run(cmd, check=True, timeout=45)
-        subprocess.run([str(bin_p)], check=True, timeout=15)
+        # Default (accounting off, the shipped behaviour), then Host Task #38 accounting on.
+        env_off = {k: v for k, v in os.environ.items() if k != "ZIZHAN_METAL_ALLOC_ACCOUNT"}
+        off = subprocess.run([str(bin_p)], check=True, timeout=15, env=env_off, capture_output=True, text=True)
+        assert "ZizhanMetal alloc-account" not in off.stderr, "alloc accounting must log nothing by default"
+        env_on = dict(env_off, ZIZHAN_METAL_ALLOC_ACCOUNT="1")
+        on = subprocess.run([str(bin_p)], check=True, timeout=15, env=env_on, capture_output=True, text=True)
+        assert "ZizhanMetal alloc-account: enabled (env)" in on.stderr, on.stderr[-400:]
+        assert "ZizhanMetal alloc-account: step=1 " in on.stderr, "40 MiB buffer must log the first 32 MiB step"
+        assert "underflow=0" in on.stderr and "underflow=1" not in on.stderr
 
 
 # ---------------------------------------------------------------- 0006 pressure drain

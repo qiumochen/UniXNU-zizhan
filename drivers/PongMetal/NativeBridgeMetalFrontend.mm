@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -29,6 +30,7 @@
 #include "bridge/NativeMetalObjects.h"
 #include "NativeBridgeMetalFrontend.h"
 #include "PongMetalAbi.h"
+#include "PongMetalAllocAccount.h"
 
 extern "C" void sys_dcache_flush(void *start, size_t length);
 
@@ -105,6 +107,81 @@ static void journal(const std::string &line) {
  if(FILE *f=fopen(gJournalPath.c_str(),"a")){fwrite(line.data(),1,line.size(),f);fputc('\n',f);fclose(f);}
 }
 
+struct NBFormatInfo {const char *name;uint64_t flags,castClass,words[4];};
+extern "C" NBFormatInfo MTLPixelFormatGetInfo(NSUInteger);
+// Allocation accounting (Host Task #38; the header is PongMetalAllocAccount.h). Default OFF: unless ZIZHAN_METAL_ALLOC_ACCOUNT=1 is in the
+// environment or the kernel boot-args carry zizhan_metal_alloc_probe=1 (read once in native_bridge_metal_open), every hook below is one relaxed
+// atomic bool load and a return, with no lock, no allocation and no log. When on, it counts what this frontend itself asks the runtime to
+// allocate: owned buffers (newBufferWithLength/Bytes), standalone textures (newTextureWithDescriptor, which the block-texture NoCopy path also
+// reaches) and heaps (their size; resources a heap places are inside it and are not counted again). Not counted, so nothing is counted twice:
+// texture views, textures over a buffer or IOSurface (the buffer owns the pages) and no-copy imports of caller memory. Each counted object
+// remembers the bytes it was charged (NBAccountTag), so its dealloc gives back exactly that: pairing never depends on the switch or an estimate
+// made twice. A refused allocation is only counted (the existing NBLOG still says why). The log is one NSLog line each time the peak crosses
+// a new 32 MiB step, never a path.
+static std::atomic<bool> gAllocAccountOn{false};
+static pongmetal::alloc::AllocAccount gAllocAccount;
+static pongmetal::alloc::ProbeStepGate gAllocProbeGate;
+struct NBAccountTag {bool on=false;uint64_t bytes=0;};
+static bool allocAccountEnabled() {return gAllocAccountOn.load(std::memory_order_relaxed);}
+static bool bootArgsHaveToken(const char *args,const char *token) {
+ const size_t length=strlen(token);
+ for(const char *at=args;(at=strstr(at,token))!=nullptr;at+=length) {
+  const bool startsWord=at==args || at[-1]==' ';
+  const bool endsWord=at[length]==0 || at[length]==' ';
+  if(startsWord && endsWord) {return true;}
+ }
+ return false;
+}
+static void allocAccountConfigure() {
+ const char *env=getenv("ZIZHAN_METAL_ALLOC_ACCOUNT");
+ const char *source=nullptr;
+ if(env && !strcmp(env,"1")) {
+  source="env";
+ } else {
+  char args[1024]={};size_t size=sizeof args-1;
+  if(sysctlbyname("kern.bootargs",args,&size,nullptr,0)==0 && bootArgsHaveToken(args,"zizhan_metal_alloc_probe=1")) {source="boot-arg";}
+ }
+ if(source) {
+  gAllocAccountOn.store(true,std::memory_order_relaxed);
+  NSLog(@"ZizhanMetal alloc-account: enabled (%s), log step 32 MiB",source);
+ }
+}
+static void allocAccountLog(const char *kind,uint64_t bytes,uint64_t live) {
+ const uint64_t peak=gAllocAccount.peakBytes();
+ if(!gAllocProbeGate.shouldLog(peak)) {return;}
+ const pongmetal::alloc::AllocSnapshot snap=gAllocAccount.snapshot();
+ NSLog(@"ZizhanMetal alloc-account: step=%llu peak=%llu MiB live=%llu MiB objs=%llu (peak %llu) refused=%llu underflow=%llu last=%s %llu KiB",
+  (unsigned long long)pongmetal::alloc::stepIndex(peak),(unsigned long long)(peak>>20),(unsigned long long)(live>>20),
+  (unsigned long long)snap.live_objs,(unsigned long long)snap.peak_objs,(unsigned long long)snap.refused_count,
+  (unsigned long long)snap.underflow_count,kind,(unsigned long long)(bytes>>10));
+}
+// Charge a freshly made object; the returned tag goes on the object. Disabled: a tag that gives nothing back.
+static NBAccountTag accountAlloc(const char *kind,uint64_t bytes) {
+ if(!allocAccountEnabled()) {return NBAccountTag{};}
+ const uint64_t live=gAllocAccount.onAlloc(bytes);
+ allocAccountLog(kind,bytes,live);
+ return NBAccountTag{true,bytes};
+}
+static void accountFree(const NBAccountTag &tag) {
+ if(tag.on) {gAllocAccount.onFree(tag.bytes);}
+}
+static void accountRefused() {
+ if(allocAccountEnabled()) {gAllocAccount.onRefused();}
+}
+static uint64_t accountTextureBytes(const NmbTextureDescriptor &d) {
+ if(((d.options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift)==MTLStorageModeMemoryless) {return 0;}   // no backing memory
+ pongmetal::alloc::TextureDesc t;
+ t.format=d.format;t.type=d.type;t.width=d.width;t.height=d.height;t.depth=d.depth;t.mip_levels=d.levels;t.array_length=d.array_length;t.sample_count=d.samples;
+ uint64_t bytes=0;
+ if(pongmetal::alloc::estimateTextureBytes(t,bytes)) {return bytes;}
+ const NBFormatInfo info=MTLPixelFormatGetInfo((NSUInteger)d.format);   // a format the header's table does not know: the texel size, as blockShape() reads it
+ if(info.name && !(info.flags&0x400) && info.words[0] && info.words[0]<=16) {
+  t.texel_bytes_override=info.words[0];
+  if(pongmetal::alloc::estimateTextureBytes(t,bytes)) {return bytes;}
+ }
+ return 0;
+}
+
 @interface NBObject : NSObject
 @property(atomic,copy) NSString *label;
 @end
@@ -137,6 +214,7 @@ static void waitForResource(id resource);
 @property(nonatomic) void *wrapped;
 @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
 @property(nonatomic) NSUInteger heapOffset;
+@property(nonatomic) NBAccountTag accountTag;   // what allocation accounting charged for this buffer (off unless enabled)
 @end
 @interface NBTexture : NBObject
 @property(nonatomic) NmbTexture *handle;
@@ -148,6 +226,7 @@ static void waitForResource(id resource);
 @property(nonatomic,strong) id<MTLTexture> parent;
 @property(nonatomic,strong) id<MTLHeap> parentHeap;
 @property(nonatomic) NSUInteger heapOffset;
+@property(nonatomic) NBAccountTag accountTag;   // as NBBuffer's: only a standalone texture is charged, never a view or a texture over a buffer/surface
 @end
 // A no-copy import keeps its pages until the runtime frees it, which can be after the buffer object goes (a command buffer still using
 // it). The owner's release (Metal's deallocator, an IOSurface's mapping) waits for that, as Metal's does: run earlier, the owner could
@@ -160,6 +239,7 @@ static void releaseBlock(void *context,void *pointer,uint64_t length) {
 static void releaseSurface(void *context,void *,uint64_t) {gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
 @implementation NBBuffer
 - (void)dealloc {
+ accountFree(_accountTag);
  nmb_buffer_release(_handle);
 }
 - (NSUInteger)length {return nmb_buffer_length(_handle);}
@@ -218,8 +298,6 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
 // 22H374 texture-layout SPI, read from the supplied AGXTextureLayout metadata.
 // This is our own linear host layout, never an invented AGX tiled layout.
 // The backend already supports linear textures over imported host buffers.
-struct NBFormatInfo {const char *name;uint64_t flags,castClass,words[4];};
-extern "C" NBFormatInfo MTLPixelFormatGetInfo(NSUInteger);
 struct NBLayoutWatermark {uint64_t words[2];};
 @interface NBTextureLayout : NSObject
 @property(nonatomic,copy) MTLTextureDescriptor *descriptor;
@@ -371,7 +449,7 @@ struct NBBlockShape {
 }
 @end
 @implementation NBTexture
-- (void)dealloc {nmb_texture_release(_handle);if(_surface)CFRelease(_surface);}
+- (void)dealloc {accountFree(_accountTag);nmb_texture_release(_handle);if(_surface) {CFRelease(_surface);}}
 - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
 - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)_descriptor.format;}
 - (NSUInteger)width {return _descriptor.width;}
@@ -1559,9 +1637,10 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NmbRenderPipelineDes
 @property(nonatomic) NmbHeap *handle;
 @property(nonatomic) MTLResourceOptions options;
 @property(nonatomic) MTLHeapType heapType;
+@property(nonatomic) NBAccountTag accountTag;   // the heap's size as charged by allocation accounting
 @end
 @implementation NBHeap
-- (void)dealloc {nmb_heap_release(_handle);}
+- (void)dealloc {accountFree(_accountTag);nmb_heap_release(_handle);}
 - (NSUInteger)size {return nmb_heap_size(_handle);}
 - (NSUInteger)usedSize {return nmb_heap_used_size(_handle);}
 - (NSUInteger)currentAllocatedSize {return nmb_heap_allocated_size(_handle);}
@@ -1746,8 +1825,8 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
  if(!d)return nil;
  NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);
- if(!handle){NBLOG(@"native-metal: heap refused: %@",lastError());return nil;}
- NBHeap *heap=[NBHeap new];heap.handle=handle;heap.options=d.resourceOptions;heap.heapType=d.type;return (id<MTLHeap>)heap;
+ if(!handle){accountRefused();NBLOG(@"native-metal: heap refused: %@",lastError());return nil;}
+ NBHeap *heap=[NBHeap new];heap.handle=handle;heap.options=d.resourceOptions;heap.heapType=d.type;heap.accountTag=accountAlloc("heap",nmb_heap_size(handle));return (id<MTLHeap>)heap;
 }
 - (id)newResourceGroupFromResources:(const id __unsafe_unretained [])resources count:(NSUInteger)count {
  NBResourceGroup *group=[NBResourceGroup new];
@@ -1805,14 +1884,14 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {(void)count;return [(id<MTLDevice>)self newCommandQueue];}
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
  NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,nullptr);
- if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
- NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;return (id<MTLBuffer>)buffer;
+ if(!handle){accountRefused();NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
+ NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.accountTag=accountAlloc("buffer",nmb_buffer_length(handle));return (id<MTLBuffer>)buffer;
 }
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
  if(!bytes)return nil;
  NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,bytes);
- if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
- NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;return (id<MTLBuffer>)buffer;
+ if(!handle){accountRefused();NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
+ NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.accountTag=accountAlloc("buffer",nmb_buffer_length(handle));return (id<MTLBuffer>)buffer;
 }
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
  void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
@@ -1828,8 +1907,9 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
- if(!handle){NBLOG(@"native-metal: texture refused: %@",lastError());return nil;}
- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;return (id<MTLTexture>)texture;
+ if(!handle){accountRefused();NBLOG(@"native-metal: texture refused: %@",lastError());return nil;}
+ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ texture.accountTag=accountAlloc("texture",allocAccountEnabled()?accountTextureBytes(descriptor):0);return (id<MTLTexture>)texture;
 }
 // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
 // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
@@ -2035,7 +2115,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
 #if TARGET_OS_IPHONE
  if(!PongMetalDeviceAbiAvailable(base)){NBLOG(@"Pong Metal: matching guest device ABI unavailable");return nil;}
 #endif
- gMissing=missing;gInFlight=[NSMutableSet set];
+ gMissing=missing;gInFlight=[NSMutableSet set];allocAccountConfigure();
  gDevice=nmb_device_open(loader,cache);
  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
  if(cache){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();}
@@ -2120,6 +2200,11 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  row("N no-copy %llu dealloc %llu/%llu surface %llu/%llu",(unsigned long long)gNoCopyAll.load(),(unsigned long long)gNoCopyReleased.load(),
   (unsigned long long)gNoCopyMade.load(),
   (unsigned long long)gSurfaceImportsReleased.load(),(unsigned long long)gSurfaceImportsMade.load());
+ if(allocAccountEnabled()) {
+  const pongmetal::alloc::AllocSnapshot a=gAllocAccount.snapshot();
+  row("A live=%lluk peak=%lluk objs=%llu/%llu ref=%llu und=%llu",(unsigned long long)(a.live_bytes>>10),(unsigned long long)(a.peak_bytes>>10),
+   (unsigned long long)a.live_objs,(unsigned long long)a.peak_objs,(unsigned long long)a.refused_count,(unsigned long long)a.underflow_count);
+ }
  // The runtime's VkPipeline makings (the creation log, METAL2VULKAN_LOG_PIPELINES; they happen at draws, not at the state's creation) and
  // its shader cache: where the driver's compile time goes.
  uint64_t work[10]={};

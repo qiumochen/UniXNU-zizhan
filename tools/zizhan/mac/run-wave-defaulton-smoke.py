@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -174,7 +175,55 @@ def ensure_awake_and_unlocked(client: SmokeClient) -> None:
     time.sleep(1.5)
 
 
-def check_defaulton_klog_proof(klog_text: str, verify_report: dict) -> dict:
+def call_verify_wave_dir(zctl, out_dir: Path, *, strict_compositor_stall: bool = True) -> dict:
+    """Call `zctl.verify_wave_dir`, always forwarding `strict_compositor_stall` when it is supported.
+
+    The real `zctl.verify_wave_dir` accepts the keyword; a legacy test stub whose signature lacks it
+    (and has no `**kwargs`) is still called without it so old stubs keep working.
+    """
+    fn = zctl.verify_wave_dir
+    kwargs: dict = {"allow_boot_dhcp_warn": True}
+    try:
+        params = inspect.signature(fn).parameters
+        accepts = "strict_compositor_stall" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts = True
+    if accepts:
+        kwargs["strict_compositor_stall"] = bool(strict_compositor_stall)
+    return fn(out_dir, **kwargs)
+
+
+def compositor_stall_gate(verify: dict | None, strict_compositor_stall: bool) -> tuple[bool, str, dict]:
+    """(failed, reason, telemetry) for the Phase 98G compositor-stall hard gate.
+
+    `telemetry` passes `compositor_stall` / `gpu_window_slots` / `safari_sync_guard` through verbatim from
+    `verify` (all `None` when `verify` is `None` or a legacy report lacks the keys). Only a strict run with a
+    detected / gate-failed stall fails; legacy reports without `compositor_stall` are never penalised.
+    """
+    src = verify if isinstance(verify, dict) else {}
+    telemetry = {
+        "compositor_stall": src.get("compositor_stall"),
+        "gpu_window_slots": src.get("gpu_window_slots"),
+        "safari_sync_guard": src.get("safari_sync_guard"),
+    }
+    stall = telemetry["compositor_stall"]
+    if strict_compositor_stall and isinstance(stall, dict) and (stall.get("detected") or stall.get("gate_failed")):
+        return True, f"compositor_stall_detected:{stall.get('max_streak_frames')}", telemetry
+    return False, "", telemetry
+
+
+def add_strict_stall_arg(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument(
+        "--strict-compositor-stall",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="a Phase 98G backboardd compositor stall fails the wave (default: on; --no-strict-compositor-stall observes only)",
+    )
+
+
+def check_defaulton_klog_proof(klog_text: str, verify_report: dict, *, strict_compositor_stall: bool = True) -> dict:
     """Verify every newly Default-ON feature activated and every Default-OFF feature stayed off."""
     kd = verify_report.get("klog_doctor") or {}
     vrr = verify_report.get("vrr_health") or kd.get("slpi_vrr") or {}
@@ -240,8 +289,28 @@ def check_defaulton_klog_proof(klog_text: str, verify_report: dict) -> dict:
             and not bool(re.search(r"ZIZHAN_SLPI:\s+als-autobright\b", klog_text))
         ),
     }
+    stall_failed, stall_reason, _ = compositor_stall_gate(verify_report, strict_compositor_stall)
+    checks["zero_compositor_stall_ok"] = not stall_failed
     failed = [k for k, v in checks.items() if not v]
-    return {"all_pass": len(failed) == 0, "checks": checks, "failed": failed}
+    out = {"all_pass": len(failed) == 0, "checks": checks, "failed": failed}
+    if stall_failed:
+        out["failure_reasons"] = [stall_reason]
+    return out
+
+
+def finalize_verification(zctl, out_dir: Path, klog_text: str, *, strict_compositor_stall: bool = True) -> dict:
+    """verify-wave + Default-ON proof matrix + compositor-stall gate + three-piece guard telemetry."""
+    verify = call_verify_wave_dir(zctl, out_dir, strict_compositor_stall=strict_compositor_stall)
+    proof = check_defaulton_klog_proof(klog_text, verify, strict_compositor_stall=strict_compositor_stall)
+    _, _, guard_telemetry = compositor_stall_gate(verify, strict_compositor_stall)
+    return {
+        "verify": verify,
+        "proof": proof,
+        "verify_verdict": verify.get("verdict"),
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        **guard_telemetry,
+        "failure_reasons": list(proof.get("failure_reasons") or []),
+    }
 
 
 def run_smoke(
@@ -252,6 +321,7 @@ def run_smoke(
     sleep_dwell_s: float = 14.0,
     reboot_android: bool = False,
     rediscover=None,
+    strict_compositor_stall: bool = True,
 ) -> dict:
     shots = out_dir / "shots"
     shots.mkdir(parents=True, exist_ok=True)
@@ -321,12 +391,15 @@ def run_smoke(
         log["klog_http"] = 200 if raw_klog else 0
     else:
         log["klog_http"] = client.klog(klog_path)
-    verify = zctl.verify_wave_dir(out_dir, allow_boot_dhcp_warn=True)
-    (out_dir / "verify-wave.json").write_text(json.dumps(verify, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     klog_text = klog_path.read_text(encoding="utf-8", errors="replace") if klog_path.is_file() else ""
-    proof = check_defaulton_klog_proof(klog_text, verify)
-    log["verify_verdict"] = verify.get("verdict")
-    log["defaulton_proof"] = proof
+    fin = finalize_verification(zctl, out_dir, klog_text, strict_compositor_stall=strict_compositor_stall)
+    verify = fin["verify"]
+    (out_dir / "verify-wave.json").write_text(json.dumps(verify, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    log["verify_verdict"] = fin["verify_verdict"]
+    log["defaulton_proof"] = fin["proof"]
+    log["strict_compositor_stall"] = fin["strict_compositor_stall"]
+    for key in ("compositor_stall", "gpu_window_slots", "safari_sync_guard", "failure_reasons"):
+        log[key] = fin[key]
     (out_dir / "summary.json").write_text(json.dumps(log, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     if reboot_android:
@@ -343,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sensors-sec", type=int, default=15)
     ap.add_argument("--sleep-dwell-s", type=float, default=14.0)
     ap.add_argument("--reboot-android", action="store_true")
+    add_strict_stall_arg(ap)
     args = ap.parse_args(argv)
 
     src = default_src_root()
@@ -361,8 +435,17 @@ def main(argv: list[str] | None = None) -> int:
         sleep_dwell_s=args.sleep_dwell_s,
         reboot_android=args.reboot_android,
         rediscover=rediscover,
+        strict_compositor_stall=args.strict_compositor_stall,
     )
-    print(json.dumps({"verify_verdict": res.get("verify_verdict"), "defaulton_proof": res.get("defaulton_proof")}, indent=2))
+    print(json.dumps({
+        "verify_verdict": res.get("verify_verdict"),
+        "defaulton_proof": res.get("defaulton_proof"),
+        "strict_compositor_stall": res.get("strict_compositor_stall"),
+        "compositor_stall": res.get("compositor_stall"),
+        "gpu_window_slots": res.get("gpu_window_slots"),
+        "safari_sync_guard": res.get("safari_sync_guard"),
+        "failure_reasons": res.get("failure_reasons"),
+    }, indent=2))
     return 0 if res.get("defaulton_proof", {}).get("all_pass") else 1
 
 

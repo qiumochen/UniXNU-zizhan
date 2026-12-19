@@ -984,8 +984,18 @@ def evaluate_cam_burst_verdict(
     health_rc: int,
     health_text: str,
     doctor_report: dict[str, Any],
+    strict_compositor_stall: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate DU-173 & DU-234 outcomes strictly without inflating partial steps."""
+    """Evaluate DU-173 & DU-234 outcomes strictly without inflating partial steps.
+
+    - Crashes: `Daemon split: ui_core=0 telemetry_bg=N` (analyticsd background telemetry) is non-blocking;
+      `blocking_crashes = ui_core + max(0, Crashes - ui_core - telemetry_bg)`, so an app crash outside both
+      buckets (e.g. `Camera`/`Photos` SIGABRT: `Crashes: 5` + `ui_core=0 telemetry_bg=3`) still blocks, and a
+      `Crashes > 0` without any `Daemon split` line blocks.
+    - `strict_compositor_stall` (default on): a Phase 98G backboardd compositor stall in `doctor_report` blocks.
+      Reports without a `compositor_stall` key (legacy data) are never penalised.
+    """
+    failure_reasons: list[str] = []
     doc_verdict = str(doctor_report.get("overall_verdict") or doctor_report.get("verdict") or "")
     redlines = doctor_report.get("redlines")
     if isinstance(redlines, dict):
@@ -996,15 +1006,31 @@ def evaluate_cam_burst_verdict(
         redline_hits = 0 if doc_verdict == "PASS" else 1
     crashes_m = re.search(r"Crashes:\s*(\d+)", health_text or "")
     crash_count = int(crashes_m.group(1)) if crashes_m else (-1 if health_rc != 0 else 0)
-    # Phase 68 parity: non-blocking Apple telemetry daemon crashes (`analyticsd`, `ui_core=0`)
-    # do not fail health (`health_rc == 0`); strict failure applies to any `ui_core > 0` crash.
+    # Phase 68 parity: non-blocking Apple telemetry daemon crashes (`analyticsd`, `ui_core=0`) do not fail
+    # health. `zctl health` counts every crash in `Crashes:` but only splits daemon crashes into ui_core /
+    # telemetry_bg; foreground app crashes land in neither bucket and must still block (Task #25 / Phase 80).
     split_m = re.search(r"Daemon split:\s*ui_core=(\d+)\s+telemetry_bg=(\d+)", health_text or "")
     if split_m:
         ui_core_crashes = int(split_m.group(1))
         telemetry_bg_crashes = int(split_m.group(2))
+        unclassified = max(0, crash_count - ui_core_crashes - telemetry_bg_crashes) if crash_count >= 0 else 0
+        blocking_crashes = ui_core_crashes + unclassified
+        if ui_core_crashes > 0:
+            failure_reasons.append(f"ui_core_crash:{ui_core_crashes}")
+        if unclassified > 0:
+            failure_reasons.append(f"non_telemetry_crash:{unclassified}")
     else:
         ui_core_crashes = crash_count
         telemetry_bg_crashes = 0
+        blocking_crashes = crash_count
+        if crash_count != 0:
+            failure_reasons.append(f"crashes_without_daemon_split:{crash_count}")
+
+    stall_raw = doctor_report.get("compositor_stall")
+    compositor_stall: dict[str, Any] | None = dict(stall_raw) if isinstance(stall_raw, dict) else None
+    stall_detected = bool(compositor_stall and compositor_stall.get("detected"))
+    if stall_detected and strict_compositor_stall:
+        failure_reasons.append(f"compositor_stall_detected:{compositor_stall.get('max_streak_frames')}")
 
     burst_10x_ok = (
         klog_stats.get("camera_ready_count", 0) >= 1
@@ -1025,10 +1051,11 @@ def evaluate_cam_burst_verdict(
     photos_recover_ok = bool(photos_report.get("recover_confirmed"))
     zero_redline_ok = (
         health_rc == 0
-        and ui_core_crashes == 0
+        and blocking_crashes == 0
         and doc_verdict == "PASS"
         and redline_hits == 0
     )
+    zero_compositor_stall_ok = not (strict_compositor_stall and stall_detected)
 
     checks = {
         "du173_burst_10x_ok": burst_10x_ok,
@@ -1036,19 +1063,62 @@ def evaluate_cam_burst_verdict(
         "du173_photos_recover_ok": photos_recover_ok,
         "du234_dual_track_rear_and_front_ok": du234_dual_track_ok,
         "zero_redline_and_zero_crash_ok": zero_redline_ok,
+        "zero_compositor_stall_ok": zero_compositor_stall_ok,
     }
+    if health_rc != 0:
+        failure_reasons.append(f"health_rc:{health_rc}")
+    if doc_verdict != "PASS":
+        failure_reasons.append(f"doctor_verdict:{doc_verdict or 'MISSING'}")
+    if redline_hits > 0:
+        failure_reasons.append(f"redline_hits:{redline_hits}")
     return {
         "ok": all(checks.values()),
-        "du173_burst_only_ok": burst_10x_ok and zero_redline_ok,
-        "du173_full_ok": burst_10x_ok and photos_delete_ok and photos_recover_ok and zero_redline_ok,
-        "du234_ok": du234_dual_track_ok and zero_redline_ok,
+        "du173_burst_only_ok": burst_10x_ok and zero_redline_ok and zero_compositor_stall_ok,
+        "du173_full_ok": (
+            burst_10x_ok and photos_delete_ok and photos_recover_ok and zero_redline_ok and zero_compositor_stall_ok
+        ),
+        "du234_ok": du234_dual_track_ok and zero_redline_ok and zero_compositor_stall_ok,
         "checks": checks,
         "crash_count": crash_count,
         "ui_core_crashes": ui_core_crashes,
         "telemetry_bg_crashes": telemetry_bg_crashes,
+        "blocking_crashes": blocking_crashes,
+        "compositor_stall_detected": stall_detected,
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        "failure_reasons": failure_reasons,
         "doctor_verdict": doc_verdict,
         "redline_hits": redline_hits,
     }
+
+
+def _derive_wave_telemetry(
+    klog_text: str,
+    *,
+    doctor_report: dict[str, Any] | None = None,
+    doctor_mod: Any = None,
+) -> dict[str, Any]:
+    """`compositor_stall` / `gpu_window_slots` / `safari_sync_guard` telemetry, isomorphic to Task #22-#24.
+
+    Extractors are reused verbatim from `zizhan-telemetry-snap.py` (single definition). The stall comes from the
+    doctor report when present. A telemetry failure never aborts a wave: it is recorded as
+    `{"status": "ERROR", "error": ...}`.
+    """
+    out: dict[str, Any] = {}
+    try:
+        snap = _load_sibling_module("zizhan-telemetry-snap.py")
+        stall_doc = (doctor_report or {}).get("compositor_stall")
+        if isinstance(stall_doc, dict):
+            out["compositor_stall"] = dict(stall_doc)
+        else:
+            out["compositor_stall"] = snap._derive_compositor_stall(klog_text, doctor_mod)
+        out["gpu_window_slots"] = snap._derive_gpu_window_slots(klog_text, doctor_mod)
+        out["safari_sync_guard"] = snap._derive_safari_sync_guard_summary(klog_text)
+    except Exception as exc:  # noqa: BLE001 - telemetry must not abort a device wave
+        err = {"status": "ERROR", "error": repr(exc)}
+        out.setdefault("compositor_stall", err)
+        out.setdefault("gpu_window_slots", err)
+        out.setdefault("safari_sync_guard", err)
+    return out
 
 
 def run_cam_burst_photos_session(
@@ -1060,6 +1130,7 @@ def run_cam_burst_photos_session(
     sleep_fn: Callable[[float], None] = time.sleep,
     rec_duration_s: float = 3.5,
     settle_scale: float = 1.0,
+    strict_compositor_stall: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Run the full DU-173 + DU-234 session against a live debugd host."""
     shots_dir = out_dir / "shots"
@@ -1559,6 +1630,7 @@ def run_cam_burst_photos_session(
     doctor_rep = doctor_mod.analyze_klog(
         klog_text.encode("latin-1", errors="replace"),
         label="phase73-v59-cam-burst-photos",
+        strict_compositor_stall=strict_compositor_stall,
     )
     _write_json_atomic(out_dir / "doctor.json", doctor_rep)
     rep["klog_doctor"] = {
@@ -1568,6 +1640,8 @@ def run_cam_burst_photos_session(
 
     klog_stats = analyze_cam_burst_klog(klog_text)
     rep["cam_burst_klog"] = klog_stats
+    rep["strict_compositor_stall"] = bool(strict_compositor_stall)
+    rep.update(_derive_wave_telemetry(klog_text, doctor_report=doctor_rep, doctor_mod=doctor_mod))
     rep["cam_burst_verdict"] = evaluate_cam_burst_verdict(
         klog_stats=klog_stats,
         thumb_updated=thumb_updated,
@@ -1575,12 +1649,13 @@ def run_cam_burst_photos_session(
         health_rc=health_rc,
         health_text=health_text,
         doctor_report=doctor_rep,
+        strict_compositor_stall=strict_compositor_stall,
     )
     return host, rep
 
 
-def main(argv: list[str] | None = None) -> int:
-    src = DEFAULT_SRC
+def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
+    src = src or DEFAULT_SRC
     default_img = src / "out/phase71-v59-default-silent/pong-xnu-initial.img"
     default_out = src / "work/ipa-compat-1210/wave-phase73-v59-cam-burst-photos"
     default_stock = src.parent / "backup/2026-11-21-m3/boot_b.stock.img"
@@ -1594,7 +1669,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-batt-temp-c", type=float, default=MAX_BATT_TEMP_C)
     ap.add_argument("--no-ocr", action="store_true", help="Disable macOS Vision OCR helper")
     ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args(argv)
+    ap.add_argument(
+        "--strict-compositor-stall",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="BLOCK when a Phase 98G backboardd compositor stall is detected (default: on; --no-strict-compositor-stall observes only)",
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    src = DEFAULT_SRC
+    args = build_parser(src).parse_args(argv)
 
     img = Path(args.image)
     out_dir = Path(args.out)
@@ -1626,7 +1712,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"preflight failed rc={pf.returncode}: {pf.stdout}\n{pf.stderr}")
         print(
             f"DRY_RUN OK: phase73-cam-burst-photos (DU-173 10x + DU-234 dual-track, rec={args.rec_duration_s:.1f}s) "
-            f"image={img.name} out={out_dir}"
+            f"image={img.name} out={out_dir} strict_compositor_stall={bool(args.strict_compositor_stall)}"
         )
         return 0
 
@@ -1635,6 +1721,7 @@ def main(argv: list[str] | None = None) -> int:
         "started_at": now_cst(),
         "img": str(img),
         "out": str(out_dir),
+        "strict_compositor_stall": bool(args.strict_compositor_stall),
     }
     zctl_mod = _load_sibling_module("zctl.py")
     ocr_helper = VisionOcrHelper(out_dir, enabled=not args.no_ocr)
@@ -1747,6 +1834,7 @@ def main(argv: list[str] | None = None) -> int:
             zctl_fn=_zctl,
             ocr_fn=(ocr_helper if ocr_ready else None),
             rec_duration_s=args.rec_duration_s,
+            strict_compositor_stall=args.strict_compositor_stall,
         )
         summary.update(session_rep)
         print("[cam_burst_verdict]", json.dumps(summary.get("cam_burst_verdict"), ensure_ascii=False), flush=True)

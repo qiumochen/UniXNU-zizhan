@@ -12,8 +12,11 @@ Exercises in one bounded silent boot (`zizhan_mem_tier=2`, `pong_autoreset=420`,
      foreground round-trip re-activation pass to stress 26-slot GPU residency.
   3. Audits klog for Tier 2 managed RAM (`>= 10,200 MiB`, expected `10,207 MiB`),
      0 GPU slot rejections, 0 BO pool fallbacks/scattered allocations, 0 SMMU/GPU
-     faults, `zctl health` `rc=0` / `Crashes=0`, and `zizhan-klog-doctor.py`
-     `0/12` redlines.
+     faults, `zctl health` `rc=0` / zero blocking crashes (non-blocking `analyticsd`
+     `telemetry_bg` crashes are tolerated when `ui_core=0`), `zizhan-klog-doctor.py`
+     `0/12` redlines, and (default-on) zero Phase 98G backboardd compositor stall.
+     `--require-maps-384` additionally hard-gates DU-176 (`Maps` slot 3 window >= 384 MiB).
+     Reports `compositor_stall` / `gpu_window_slots` / `safari_sync_guard` telemetry in `summary.json`.
   4. Returns cleanly to stock Android via Phase 69 hardened
      `return_to_android_from_ios()` (pure-RAM `boot_b.stock.img`).
 
@@ -42,6 +45,9 @@ DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 MIN_TIER2_MANAGED_MIB = 10200
+# DU-176 (v64): Maps must own GPU window slot 3 with >= 384 MiB.
+MAPS_REQUIRED_SLOT = 3
+MAPS_REQUIRED_WINDOW_MIB = 384
 
 DEFAULT_APPS_15: tuple[str, ...] = (
     "bundle:com.apple.mobilesafari",
@@ -415,6 +421,8 @@ RE_ZC_TAG = re.compile(r"PONG ZC:[^\n]*frames=(\d+)")
 RE_GPU_CLIENTS = re.compile(r"(?:PONG ADRENO|ZizhanGpuWindows)[^\n]*slot\s*=?\s*(\d+)")
 RE_GPU_CLIENT_WINDOW = re.compile(r"PONG ADRENO:\s*client\s+(\S+)\s+slot\s+(\d+)\s+window\s+(\d+)\s+MiB")
 RE_HEALTH_CRASHES = re.compile(r"\bCrashes:\s*(\d+)")
+# `zctl health` prints this line (always suffixed `(non-blocking)`, even when ui_core>0), so parse the numbers.
+RE_HEALTH_DAEMON_SPLIT = re.compile(r"\bDaemon split:\s*ui_core=(\d+)\s+telemetry_bg=(\d+)")
 
 
 def analyze_tier2_klog(klog_text: str, *, early_klog_text: str = "") -> dict[str, Any]:
@@ -485,6 +493,49 @@ def analyze_tier2_klog(klog_text: str, *, early_klog_text: str = "") -> dict[str
     }
 
 
+def _maps_status_from_mib(mib: int | None) -> str:
+    if mib is None:
+        return "ABSENT"
+    if mib >= MAPS_REQUIRED_WINDOW_MIB:
+        return "OK_384"
+    if mib >= 256:
+        return "LEGACY_256"
+    return "UNDERSIZED"
+
+
+def _observe_maps_window(klog_stats: dict[str, Any], gpu_window_slots: dict[str, Any] | None) -> dict[str, Any]:
+    """DU-176 Maps window observation from `klog_stats.heavy_client_windows` and doctor `gpu_window_slots`.
+
+    `slot3_384m_ok` requires at least one source and every available source to report slot 3 with >= 384 MiB
+    (and `gpu_window_slots.maps_status == OK_384` when present).
+    """
+    sources: list[tuple[int | None, int]] = []
+    hw = (klog_stats.get("heavy_client_windows") or {}).get("Maps")
+    if isinstance(hw, dict) and hw.get("window_mib") is not None:
+        sources.append((hw.get("slot"), int(hw["window_mib"])))
+    gws_status: str | None = None
+    if isinstance(gpu_window_slots, dict):
+        gm = (gpu_window_slots.get("clients") or {}).get("Maps")
+        if isinstance(gm, dict) and gm.get("max_window_mib") is not None:
+            sources.append((gm.get("slot"), int(gm["max_window_mib"])))
+        gws_status = gpu_window_slots.get("maps_status")
+    if sources:
+        slot, mib = min(sources, key=lambda sm: sm[1])  # worst case across sources
+    else:
+        slot, mib = None, None
+    status = _maps_status_from_mib(mib)
+    if mib is None:
+        actual = "ABSENT"
+    else:
+        actual = f"{status}@slot{slot}/{mib}MiB"
+    ok = (
+        bool(sources)
+        and all(sl == MAPS_REQUIRED_SLOT and mi >= MAPS_REQUIRED_WINDOW_MIB for sl, mi in sources)
+        and (gws_status is None or gws_status == "OK_384")
+    )
+    return {"status": status, "slot": slot, "window_mib": mib, "actual": actual, "slot3_384m_ok": ok}
+
+
 def evaluate_tier2_verdict(
     *,
     klog_stats: dict[str, Any],
@@ -495,10 +546,41 @@ def evaluate_tier2_verdict(
     health_text: str,
     doctor_report: dict[str, Any],
     min_apps: int = 15,
+    require_maps_384: bool = False,
+    strict_compositor_stall: bool = True,
+    gpu_window_slots: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute strict DU-176 verdict."""
+    """Compute strict DU-176 verdict.
+
+    - Crashes: `Daemon split: ui_core=0 telemetry_bg=N` (analyticsd background telemetry) is non-blocking; any
+      `ui_core > 0`, any crash beyond the `ui_core + telemetry_bg` split (e.g. an app `Maps SIGABRT`), or
+      `Crashes > 0` without a `Daemon split` line, blocks.
+    - `strict_compositor_stall` (default on): a Phase 98G backboardd compositor stall in `doctor_report` blocks.
+      Reports without a `compositor_stall` key (legacy data) are never penalised.
+    - `require_maps_384` (default off): DU-176 hard gate, Maps must hold slot 3 with a >= 384 MiB window.
+      The observed `maps_window_status` (OK_384 / LEGACY_256 / UNDERSIZED / ABSENT) is always reported.
+    """
+    failure_reasons: list[str] = []
     m_cr = RE_HEALTH_CRASHES.search(health_text or "")
     crashes = int(m_cr.group(1)) if m_cr else (-1 if health_rc != 0 else 0)
+    m_split = RE_HEALTH_DAEMON_SPLIT.search(health_text or "")
+    daemon_split: dict[str, int] | None = (
+        {"ui_core": int(m_split.group(1)), "telemetry_bg": int(m_split.group(2))} if m_split else None
+    )
+    if daemon_split is not None:
+        # `zctl health` counts every crash in `Crashes:` but only splits daemon crashes into ui_core / telemetry_bg.
+        # Non-telemetry app crashes (e.g. `Maps SIGABRT`, Phase 80 `Crashes: 5` with `ui_core=0 telemetry_bg=3`)
+        # land in neither bucket and must still block DU-176; only the analyticsd-style `telemetry_bg` share is exempt.
+        unclassified = max(0, crashes - daemon_split["ui_core"] - daemon_split["telemetry_bg"]) if crashes >= 0 else 0
+        blocking_crashes = daemon_split["ui_core"] + unclassified
+        if daemon_split["ui_core"] > 0:
+            failure_reasons.append(f"ui_core_crash:{daemon_split['ui_core']}")
+        if unclassified > 0:
+            failure_reasons.append(f"non_telemetry_crash:{unclassified}")
+    else:
+        blocking_crashes = crashes
+        if crashes != 0:
+            failure_reasons.append(f"crashes_without_daemon_split:{crashes}")
     doc_verdict = str(doctor_report.get("overall_verdict") or doctor_report.get("verdict") or "")
     doc_redlines = doctor_report.get("redlines") or {}
     doc_smmu_count = 0
@@ -509,6 +591,18 @@ def evaluate_tier2_verdict(
             doc_smmu_count = int(cats["smmu_fault"].get("count", 0))
     else:
         redline_hits = 0 if doc_verdict == "PASS" else 1
+
+    stall_raw = doctor_report.get("compositor_stall")
+    compositor_stall: dict[str, Any] | None = dict(stall_raw) if isinstance(stall_raw, dict) else None
+    stall_detected = bool(compositor_stall and compositor_stall.get("detected"))
+    if stall_detected and strict_compositor_stall:
+        failure_reasons.append(f"compositor_stall_detected:{compositor_stall.get('max_streak_frames')}")
+
+    gws: dict[str, Any] | None = (
+        gpu_window_slots if isinstance(gpu_window_slots, dict)
+        else (doctor_report.get("gpu_window_slots") if isinstance(doctor_report.get("gpu_window_slots"), dict) else None)
+    )
+    maps_obs = _observe_maps_window(klog_stats, gws)
 
     launched_ok = sum(1 for a in apps_launched if int(a.get("rc", 1)) == 0)
     revisit_ok = sum(1 for a in revisit_results if int(a.get("rc", 1)) == 0)
@@ -528,14 +622,29 @@ def evaluate_tier2_verdict(
         "zero_smmu_fault_ok": int(klog_stats.get("smmu_fault_count", 1)) == 0 and doc_smmu_count == 0,
         "zero_redline_and_zero_crash_ok": (
             health_rc == 0
-            and crashes == 0
+            and blocking_crashes == 0
             and doc_verdict == "PASS"
             and redline_hits == 0
         ),
+        "zero_compositor_stall_ok": not (strict_compositor_stall and stall_detected),
     }
+    if require_maps_384:
+        maps_ok = bool(maps_obs["slot3_384m_ok"])
+        checks["maps_slot3_384m_ok"] = maps_ok
+        if not maps_ok:
+            failure_reasons.append(f"maps_window_not_384m:{maps_obs['actual']}")
     return {
         "ok": all(checks.values()),
         "checks": checks,
+        "failure_reasons": failure_reasons,
+        "blocking_crashes": blocking_crashes,
+        "daemon_split": daemon_split,
+        "compositor_stall_detected": stall_detected,
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        "require_maps_384": bool(require_maps_384),
+        "maps_window_status": maps_obs["status"],
+        "maps_window_mib": maps_obs["window_mib"],
+        "maps_slot": maps_obs["slot"],
         "launched_ok": launched_ok,
         "revisit_ok": revisit_ok,
         "shots_ok": shots_ok,
@@ -544,6 +653,39 @@ def evaluate_tier2_verdict(
         "doctor_verdict": doc_verdict,
         "redline_hits": redline_hits,
     }
+
+
+def _derive_wave_telemetry(
+    klog_text: str,
+    *,
+    early_klog_text: str = "",
+    doctor_report: dict[str, Any] | None = None,
+    doctor_mod: Any = None,
+) -> dict[str, Any]:
+    """`compositor_stall` / `gpu_window_slots` / `safari_sync_guard` telemetry, isomorphic to Task #22/#23.
+
+    Extractors are reused verbatim from `zizhan-telemetry-snap.py` (single definition). The stall comes from the
+    doctor report (single klog, so cumulative `PONG ZC` counters are never double-sampled); window slots and the
+    Safari guard also scan the early-boot klog because those lines can wrap out of the 2 MiB ring.
+    A telemetry failure never aborts a wave: it is recorded as `{"status": "ERROR", "error": ...}`.
+    """
+    combined = (early_klog_text + "\n" + klog_text) if early_klog_text else klog_text
+    out: dict[str, Any] = {}
+    try:
+        snap = _load_sibling_module("zizhan-telemetry-snap.py")
+        stall_doc = (doctor_report or {}).get("compositor_stall")
+        if isinstance(stall_doc, dict):
+            out["compositor_stall"] = dict(stall_doc)
+        else:
+            out["compositor_stall"] = snap._derive_compositor_stall(klog_text, doctor_mod)
+        out["gpu_window_slots"] = snap._derive_gpu_window_slots(combined, doctor_mod)
+        out["safari_sync_guard"] = snap._derive_safari_sync_guard_summary(combined)
+    except Exception as exc:  # noqa: BLE001 - telemetry must not abort a device wave
+        err = {"status": "ERROR", "error": repr(exc)}
+        out.setdefault("compositor_stall", err)
+        out.setdefault("gpu_window_slots", err)
+        out.setdefault("safari_sync_guard", err)
+    return out
 
 
 def run_tier2_apps15_session(
@@ -557,6 +699,8 @@ def run_tier2_apps15_session(
     heavy_dwell_s: float = 5.5,
     revisit_dwell_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    require_maps_384: bool = False,
+    strict_compositor_stall: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Run the 15-app resident launch + 5-app revisit pass on an already-booted iOS host."""
     shots_dir = out_dir / "shots"
@@ -623,6 +767,8 @@ def run_tier2_apps15_session(
         })
         if idx in (5, 10, 15) or idx == len(apps):
             _cap(f"01-apps15-{idx:02d}.png")
+        elif require_maps_384 and target == "bundle:com.apple.Maps":
+            _cap(f"01-apps15-{idx:02d}-maps.png")
 
     # Pass 2: Round-trip foreground re-activation across heavy apps
     for idx, target in enumerate(revisit_apps, 1):
@@ -639,6 +785,8 @@ def run_tier2_apps15_session(
         })
         if idx in (1, len(revisit_apps)):
             _cap(f"02-revisit-{idx:02d}.png")
+        elif require_maps_384 and target == "bundle:com.apple.Maps":
+            _cap(f"02-revisit-{idx:02d}-maps.png")
 
     zctl_fn(host, "key", "home", timeout=15)
     if dwell_s > 0:
@@ -661,6 +809,12 @@ def run_tier2_apps15_session(
     _write_json_atomic(out_dir / "doctor.json", doctor_rep)
 
     klog_stats = analyze_tier2_klog(klog_text, early_klog_text=early_klog_text)
+    telemetry = _derive_wave_telemetry(
+        klog_text,
+        early_klog_text=early_klog_text,
+        doctor_report=doctor_rep,
+        doctor_mod=doctor_mod,
+    )
     verdict = evaluate_tier2_verdict(
         klog_stats=klog_stats,
         apps_launched=apps_launched,
@@ -670,6 +824,9 @@ def run_tier2_apps15_session(
         health_text=health_text,
         doctor_report=doctor_rep,
         min_apps=min(15, len(apps)),
+        require_maps_384=require_maps_384,
+        strict_compositor_stall=strict_compositor_stall,
+        gpu_window_slots=telemetry["gpu_window_slots"],
     )
     rep: dict[str, Any] = {
         "schema": "zizhan-wave-tier2-apps15-v1",
@@ -685,12 +842,18 @@ def run_tier2_apps15_session(
         },
         "tier2_klog": klog_stats,
         "tier2_verdict": verdict,
+        "require_maps_384": bool(require_maps_384),
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        "maps_window_status": verdict["maps_window_status"],
+        "compositor_stall": telemetry["compositor_stall"],
+        "gpu_window_slots": telemetry["gpu_window_slots"],
+        "safari_sync_guard": telemetry["safari_sync_guard"],
     }
     return host, rep
 
 
-def main(argv: list[str] | None = None) -> int:
-    src = DEFAULT_SRC
+def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
+    src = src or DEFAULT_SRC
     default_img = src / "out/phase74-v59-tier2-silent/pong-xnu-initial.img"
     default_out = src / "work/ipa-compat-1210/wave-phase74-v59-tier2-apps15"
     default_stock = src.parent / "backup/2026-11-21-m3/boot_b.stock.img"
@@ -705,7 +868,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-cooldown-s", type=int, default=MIN_COOLDOWN_S)
     ap.add_argument("--max-batt-temp-c", type=float, default=MAX_BATT_TEMP_C)
     ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args(argv)
+    ap.add_argument(
+        "--strict-compositor-stall",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="BLOCK when a Phase 98G backboardd compositor stall is detected (default: on; --no-strict-compositor-stall observes only)",
+    )
+    ap.add_argument(
+        "--require-maps-384",
+        action="store_true",
+        default=False,
+        help="DU-176 (v64) hard gate: require Maps GPU window slot 3 with >= 384 MiB (default: observe maps_window_status only)",
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    src = DEFAULT_SRC
+    args = build_parser(src).parse_args(argv)
 
     img = Path(args.image)
     out_dir = Path(args.out)
@@ -738,7 +918,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"preflight failed rc={pf.returncode}: {pf.stdout}\n{pf.stderr}")
         print(
             f"DRY_RUN OK: phase74-tier2-apps15 (DU-176 zizhan_mem_tier=2 + 15 apps, dwell={args.dwell_s:.1f}s) "
-            f"image={img.name} out={out_dir}"
+            f"image={img.name} out={out_dir} require_maps_384={bool(args.require_maps_384)} "
+            f"strict_compositor_stall={bool(args.strict_compositor_stall)}"
         )
         return 0
 
@@ -747,6 +928,8 @@ def main(argv: list[str] | None = None) -> int:
         "started_at": now_cst(),
         "img": str(img),
         "out": str(out_dir),
+        "require_maps_384": bool(args.require_maps_384),
+        "strict_compositor_stall": bool(args.strict_compositor_stall),
     }
     zctl_mod = _load_sibling_module("zctl.py")
     host: str | None = None
@@ -852,6 +1035,8 @@ def main(argv: list[str] | None = None) -> int:
             dwell_s=args.dwell_s,
             heavy_dwell_s=args.heavy_dwell_s,
             revisit_dwell_s=args.revisit_dwell_s,
+            require_maps_384=args.require_maps_384,
+            strict_compositor_stall=args.strict_compositor_stall,
         )
         summary.update(session_rep)
         print("[tier2_verdict]", json.dumps(summary.get("tier2_verdict"), ensure_ascii=False), flush=True)

@@ -2,8 +2,11 @@
 """Host unit tests for tools/zizhan/mac/run-wave-defaulton-smoke.py."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 from pathlib import Path
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -71,6 +74,96 @@ class RunWaveDefaultOnSmokeTest(unittest.TestCase):
         self.assertIn("fetch_klog_bytes", src)
         self.assertIn("verify_wave_dir", src)
         self.assertNotIn("verify_wave_artifacts", src)
+
+    def test_cli_strict_compositor_stall_default_and_toggle(self) -> None:
+        seen: list[bool] = []
+        orig_run, orig_zctl, orig_token, orig_client = MOD.run_smoke, MOD.load_zctl, MOD.load_token, MOD.SmokeClient
+
+        class _Z:
+            @staticmethod
+            def discover_host(*a, **k):
+                return "127.0.0.1"
+
+        MOD.run_smoke = lambda client, out_dir, **kw: (
+            seen.append(kw["strict_compositor_stall"]) or {"verify_verdict": "PASS", "defaulton_proof": {"all_pass": True}}
+        )
+        MOD.load_zctl = lambda: _Z()
+        MOD.load_token = lambda *a, **k: "tok"
+        MOD.SmokeClient = lambda *a, **k: object()
+        try:
+            with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+                base = ["--out-dir", td]
+                self.assertEqual(MOD.main(base), 0)
+                self.assertEqual(MOD.main(base + ["--no-strict-compositor-stall"]), 0)
+                self.assertEqual(MOD.main(base + ["--strict-compositor-stall"]), 0)
+        finally:
+            MOD.run_smoke, MOD.load_zctl, MOD.load_token, MOD.SmokeClient = orig_run, orig_zctl, orig_token, orig_client
+        self.assertEqual(seen, [True, False, True])
+
+    def test_proof_gate_blocks_compositor_stall_and_keeps_legacy_pass(self) -> None:
+        klog = "ZIZHAN_DAILY: profile=1\n"
+        stall = {"status": "OK", "detected": True, "gate_failed": True, "max_streak_frames": 42}
+        res = MOD.check_defaulton_klog_proof(klog, {"klog_doctor": {}, "compositor_stall": stall})
+        self.assertFalse(res["checks"]["zero_compositor_stall_ok"])
+        self.assertIn("zero_compositor_stall_ok", res["failed"])
+        self.assertFalse(res["all_pass"])
+        self.assertEqual(res["failure_reasons"], ["compositor_stall_detected:42"])
+        # observe-only: stall tolerated
+        res2 = MOD.check_defaulton_klog_proof(
+            klog, {"klog_doctor": {}, "compositor_stall": stall}, strict_compositor_stall=False
+        )
+        self.assertTrue(res2["checks"]["zero_compositor_stall_ok"])
+        self.assertNotIn("failure_reasons", res2)
+        # legacy / clean verify dicts never trip the gate
+        for legacy in ({"klog_doctor": {}}, {"klog_doctor": {}, "compositor_stall": {"detected": False, "gate_failed": False}}):
+            self.assertTrue(MOD.check_defaulton_klog_proof(klog, legacy)["checks"]["zero_compositor_stall_ok"])
+
+    def test_finalize_verification_forwards_strict_and_exposes_telemetry(self) -> None:
+        calls: list[bool] = []
+        stall = {"status": "OK", "detected": True, "gate_failed": True, "max_streak_frames": 9}
+        slots = {"status": "OK", "maps_status": "PASS"}
+        guard = {"status": "OK"}
+
+        class _Z:
+            @staticmethod
+            def verify_wave_dir(out_dir, *, allow_boot_dhcp_warn=False, strict_compositor_stall=False):
+                calls.append(strict_compositor_stall)
+                return {
+                    "verdict": "FAIL", "klog_doctor": {},
+                    "compositor_stall": stall, "gpu_window_slots": slots, "safari_sync_guard": guard,
+                }
+
+        with tempfile.TemporaryDirectory() as td:
+            fin = MOD.finalize_verification(_Z, Path(td), "ZIZHAN_DAILY: profile=1\n")
+            self.assertEqual(calls, [True])
+            self.assertFalse(fin["proof"]["all_pass"])
+            self.assertEqual(fin["failure_reasons"], ["compositor_stall_detected:9"])
+            self.assertEqual((fin["compositor_stall"], fin["gpu_window_slots"], fin["safari_sync_guard"]), (stall, slots, guard))
+            self.assertTrue(fin["strict_compositor_stall"])
+            fin2 = MOD.finalize_verification(_Z, Path(td), "", strict_compositor_stall=False)
+            self.assertEqual(calls, [True, False])
+            self.assertEqual(fin2["failure_reasons"], [])
+            self.assertEqual(fin2["compositor_stall"], stall)
+
+    def test_finalize_verification_legacy_stub_without_kwarg(self) -> None:
+        class _Z:
+            @staticmethod
+            def verify_wave_dir(out_dir, allow_boot_dhcp_warn=False):
+                return {"verdict": "PASS", "klog_doctor": {}}
+
+        with tempfile.TemporaryDirectory() as td:
+            fin = MOD.finalize_verification(_Z, Path(td), "")
+        self.assertEqual(fin["verify_verdict"], "PASS")
+        self.assertIsNone(fin["compositor_stall"])
+        self.assertIsNone(fin["gpu_window_slots"])
+        self.assertIsNone(fin["safari_sync_guard"])
+        self.assertEqual(fin["failure_reasons"], [])
+        self.assertTrue(fin["proof"]["checks"]["zero_compositor_stall_ok"])
+
+    def test_run_smoke_source_wires_strict_flag(self) -> None:
+        src = (ROOT / "tools/zizhan/mac/run-wave-defaulton-smoke.py").read_text(encoding="utf-8")
+        self.assertIn("strict_compositor_stall=strict_compositor_stall", src)
+        self.assertIn("strict_compositor_stall=args.strict_compositor_stall", src)
 
 
 if __name__ == "__main__":

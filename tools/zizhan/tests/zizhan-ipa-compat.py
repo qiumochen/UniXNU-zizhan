@@ -523,11 +523,13 @@ class IpaCompatHostTests(unittest.TestCase):
                 "? (10.0.0.1) at aa:bb:cc:dd:ee:ff on en0 ifscope [ethernet]",
                 "? (10.0.0.21) at 0:3:7f:12:34:56 on en0 ifscope [ethernet]",
                 "? (10.0.0.25) at 00:03:7f:12:34:56 on en0 ifscope [ethernet]",
+                "? (10.0.0.29) at 2:3:7f:9a:bc:de on en0 ifscope [ethernet]",
+                "? (10.0.0.31) at 02:03:7f:9a:bc:df on en0 ifscope [ethernet]",
                 "? (8.8.8.8) at 0:3:7f:aa:bb:cc on en0 ifscope [ethernet]",
             ]
         )
         cands = mod.parse_arp_oui_candidates(sample_arp)
-        self.assertEqual(cands, ["10.0.0.25", "10.0.0.21"])
+        self.assertEqual(cands, ["10.0.0.31", "10.0.0.29", "10.0.0.25", "10.0.0.21"])
 
     def test_du187_graded_preflight_flutter_priv_injected_cd_ident(self) -> None:
         with tempfile.TemporaryDirectory() as td:

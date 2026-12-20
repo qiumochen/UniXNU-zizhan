@@ -12,6 +12,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <math.h>
+#include <poll.h>
 #include <sys/sysctl.h>
 #include <mach/mach_time.h>
 #include <notify.h>
@@ -622,6 +624,57 @@ orientation_probe(void)
         class_respondsToSelector(manager_class,active)?(int)((BOOL(*)(id,SEL))objc_msgSend)(manager,active):-1);
 }
 
+static uint64_t
+zizhan_mach_ticks_to_ns(uint64_t ticks)
+{
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        (void)mach_timebase_info(&tb);
+    }
+    if (tb.denom == 0) {
+        return ticks;
+    }
+    return (ticks / tb.denom) * tb.numer + ((ticks % tb.denom) * tb.numer) / tb.denom;
+}
+
+static void
+zizhan_service_sb_reassert(int sb_reassert_tok,
+                           int hid_tilted_tok,
+                           IOHIDServiceClientRef held,
+                           ZizhanOrientFilter *orient_filter,
+                           ZizhanUnfoldedSeedState *seed_st,
+                           int *last_held,
+                           int orientation_test)
+{
+    if (sb_reassert_tok == -1 || !held || !orient_filter || !seed_st || !last_held || orientation_test) {
+        return;
+    }
+    uint64_t req_ori = 0ull;
+    if (notify_get_state(sb_reassert_tok, &req_ori) != NOTIFY_STATUS_OK) {
+        return;
+    }
+    if (req_ori < 1ull || req_ori > 4ull) {
+        return;
+    }
+    (void)notify_set_state(sb_reassert_tok, 0ull);
+    if (zizhan_touch_lid_closed() != 0) {
+        return;
+    }
+    const int target = (int)req_ori;
+    if (*last_held != 5) {
+        (void)zizhan_dispatch_orient_event(held, mach_absolute_time(), 5);
+        usleep(60000);
+    }
+    const Boolean sent = zizhan_dispatch_orient_event(held, mach_absolute_time(), target);
+    zizhan_orient_filter_seed(orient_filter, target);
+    *last_held = target;
+    seed_st->hold_faceup_samples = 20u;
+    if (hid_tilted_tok != -1) {
+        (void)notify_set_state(hid_tilted_tok, (uint64_t)target);
+    }
+    say("Zizhan sensors HID: reasserted orientation 5->%d sent=%d\n", target, sent);
+}
+
 static void *
 sensors_thread(void *unused)
 {
@@ -646,6 +699,7 @@ sensors_thread(void *unused)
     const int want_compass_typed=zizhan_hid_compass_typed_enabled(args);
     const int gyro_invert=zizhan_hid_gyro_invert_enabled(args);
     const int orient_low_tilt=zizhan_hid_orient_low_tilt_enabled(args);
+    const int orient_gyro_gate=zizhan_hid_orient_gyro_gate_enabled(args);
     const int want_unfolded_seed=zizhan_hid_unfolded_seed_enabled(args);
     IOHIDEventSystemClientRef client=NULL;IOHIDServiceClientRef accel=NULL,held=NULL,als=NULL,gyro=NULL,compass=NULL;
     const int types[]={HID_CLIENT_SIMPLE,HID_CLIENT_RATE_CONTROLLED};
@@ -683,13 +737,13 @@ sensors_thread(void *unused)
     if (!accel) {say("Zizhan sensors HID: server did not open the accelerometer; SKIP\n");return NULL;}
     if (want_gyro_mag) {
         const int use_typed_compass = want_compass_typed && (IOHIDEventCreateCompassEventWithType != NULL);
-        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s, gyro %s, compass %s (%s, gyro_invert=%d, low_tilt=%d)\n",
+        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s, gyro %s, compass %s (%s, gyro_invert=%d, low_tilt=%d, gyro_gate=%d)\n",
             held?"opened":"unavailable",als?"opened":"unavailable",
             gyro?"opened":"unavailable",compass?"opened":"unavailable",
-            use_typed_compass?"typed2,1":"legacy",gyro_invert,orient_low_tilt);
+            use_typed_compass?"typed2,1":"legacy",gyro_invert,orient_low_tilt,orient_gyro_gate);
     } else {
-        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s (low_tilt=%d)\n",
-            held?"opened":"unavailable",als?"opened":"unavailable",orient_low_tilt);
+        say("Zizhan sensors HID: accelerometer opened, orientation %s, ambient light %s (low_tilt=%d, gyro_gate=%d)\n",
+            held?"opened":"unavailable",als?"opened":"unavailable",orient_low_tilt,orient_gyro_gate);
     }
     /* zizhan_orient_test=1: report the orientations 0..6 in turn, about 10 s each, whatever the accelerometer says */
     const int orientation_test=strstr(args,"zizhan_orient_test=1")!=NULL;
@@ -697,6 +751,15 @@ sensors_thread(void *unused)
     ZizhanUnfoldedSeedState seed_st = {0, 0, 0, 0u};
     int last_held=-1;
     int sb_ready_tok=-1;
+    int hid_tilted_tok=-1;
+    int sb_reassert_tok=-1;
+    if (!orientation_test) {
+        (void)notify_register_check(ZIZHAN_HID_LAST_TILTED_NOTIFY, &hid_tilted_tok);
+        (void)notify_register_check(ZIZHAN_SB_REASSERT_ORIENT_NOTIFY, &sb_reassert_tok);
+        if (sb_reassert_tok != -1) {
+            (void)notify_set_state(sb_reassert_tok, 0ull);
+        }
+    }
     if (want_unfolded_seed && !orientation_test) {
         (void)notify_register_check(ZIZHAN_SB_ORIENT_READY_NOTIFY, &sb_ready_tok);
     }
@@ -709,12 +772,17 @@ sensors_thread(void *unused)
         const Boolean sent = zizhan_dispatch_orient_event(held, mach_absolute_time(), init_seed_ori);
         zizhan_orient_filter_seed(&orient_filter, init_seed_ori);
         last_held = init_seed_ori;
+        if (hid_tilted_tok != -1) {
+            (void)notify_set_state(hid_tilted_tok, (uint64_t)init_seed_ori);
+        }
         say("Zizhan sensors HID: unfolded seed orientation -> %d sent=%d (lid=%d)\n", init_seed_ori, sent, init_lid_closed);
     }
     int device=-1;
     for (unsigned i=0;i<2400 && device<0;i++) {
         device=open("/dev/zizhan-sensors",O_RDONLY);
         if (device<0) {
+            zizhan_service_sb_reassert(sb_reassert_tok, hid_tilted_tok, held,
+                &orient_filter, &seed_st, &last_held, orientation_test);
             int sb_ready_hit = 0;
             if (sb_ready_tok != -1) {
                 int chk = 0;
@@ -732,6 +800,9 @@ sensors_thread(void *unused)
                 const Boolean sent = zizhan_dispatch_orient_event(held, mach_absolute_time(), 4);
                 zizhan_orient_filter_seed(&orient_filter, 4);
                 last_held = 4;
+                if (hid_tilted_tok != -1) {
+                    (void)notify_set_state(hid_tilted_tok, 4ull);
+                }
                 seed_st.handshakes_done++;
                 if (fallback_hit) {
                     seed_st.fallback_done = 1;
@@ -743,7 +814,13 @@ sensors_thread(void *unused)
             usleep(250000);
         }
     }
-    if (device<0) {say("Zizhan sensors HID: no /dev/zizhan-sensors after 10 minutes (%s); the services stay silent\n",strerror(errno));return NULL;}
+    if (device<0) {
+        if (sb_ready_tok != -1) { (void)notify_cancel(sb_ready_tok); }
+        if (hid_tilted_tok != -1) { (void)notify_cancel(hid_tilted_tok); }
+        if (sb_reassert_tok != -1) { (void)notify_cancel(sb_reassert_tok); }
+        say("Zizhan sensors HID: no /dev/zizhan-sensors after 10 minutes (%s); the services stay silent\n",strerror(errno));
+        return NULL;
+    }
     say("Zizhan sensors HID: samples from /dev/zizhan-sensors\n");
     if (strstr(args,"zizhan_accel_test=")) {
         orientation_probe();
@@ -757,8 +834,36 @@ sensors_thread(void *unused)
     (void)notify_register_check(ZIZHAN_GNSS_NOTIFY_LATLON,&gnss_tok_ll);
     (void)notify_register_check(ZIZHAN_GNSS_NOTIFY_ACCALT,&gnss_tok_aa);
     (void)notify_register_check(ZIZHAN_GNSS_NOTIFY_VEL,&gnss_tok_vl);
+    double last_gyro_l1_dps = 0.0;
+    uint64_t last_gyro_ns = 0ull;
     struct pong_touch sample;unsigned count=0,als_count=0,aux_count=0,refused=0;ssize_t length;
-    while ((length=read(device,&sample,sizeof(sample)))>0 || (length<0 && errno==EINTR)) {
+    for (;;) {
+        zizhan_service_sb_reassert(sb_reassert_tok, hid_tilted_tok, held,
+            &orient_filter, &seed_st, &last_held, orientation_test);
+        struct pollfd pfd;
+        pfd.fd = device;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 250);
+        if (pr == 0) {
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        length = read(device, &sample, sizeof(sample));
+        if (length < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (length == 0) {
+            break;
+        }
         if (length!=(ssize_t)sizeof(sample)) continue;
         if (sample.type==ZIZHAN_SENSOR_GNSS_POS) {
             gnss_hacc_cm=(int32_t)sample.y;
@@ -804,20 +909,24 @@ sensors_thread(void *unused)
             if (als_count++<8) say("Zizhan sensors HID: als #%u %.3f lux\n",als_count,(int32_t)sample.finger/1000.0);
             continue;
         }
-        if (sample.type==ZIZHAN_SENSOR_GYRO && gyro && IOHIDEventCreateGyroEvent) {
+        if (sample.type==ZIZHAN_SENSOR_GYRO) {
             const double gx=zizhan_gyro_mrad_to_dps_signed((int32_t)sample.finger,gyro_invert);
             const double gy=zizhan_gyro_mrad_to_dps_signed((int32_t)sample.x,gyro_invert);
             const double gz=zizhan_gyro_mrad_to_dps_signed((int32_t)sample.y,gyro_invert);
-            IOHIDEventRef gev=IOHIDEventCreateGyroEvent(NULL,sample.time,gx,gy,gz,0);
-            if (gev) {
-                IOHIDEventSetIntegerValue(gev,FIELD_IS_BUILT_IN,1);
-                (void)IOHIDVirtualServiceClientDispatchEvent(gyro,gev);
-                CFRelease(gev);
+            last_gyro_l1_dps = fabs(gx) + fabs(gy) + fabs(gz);
+            last_gyro_ns = zizhan_mach_ticks_to_ns(sample.time ? sample.time : mach_absolute_time());
+            if (gyro && IOHIDEventCreateGyroEvent) {
+                IOHIDEventRef gev=IOHIDEventCreateGyroEvent(NULL,sample.time,gx,gy,gz,0);
+                if (gev) {
+                    IOHIDEventSetIntegerValue(gev,FIELD_IS_BUILT_IN,1);
+                    (void)IOHIDVirtualServiceClientDispatchEvent(gyro,gev);
+                    CFRelease(gev);
+                }
+                if (aux_count++<16) {
+                    say("Zizhan sensors HID: gyro %.2f %.2f %.2f dps\n",gx,gy,gz);
+                }
+                continue;
             }
-            if (aux_count++<16) {
-                say("Zizhan sensors HID: gyro %.2f %.2f %.2f dps\n",gx,gy,gz);
-            }
-            continue;
         }
         if (sample.type==ZIZHAN_SENSOR_MAG && compass && (IOHIDEventCreateCompassEvent || IOHIDEventCreateCompassEventWithType)) {
             double mx=0.0,my=0.0,mz=0.0;
@@ -855,7 +964,9 @@ sensors_thread(void *unused)
         IOHIDEventSetIntegerValue(event,FIELD_IS_BUILT_IN,1);
         if (!IOHIDVirtualServiceClientDispatchEvent(accel,event)) refused++;
         CFRelease(event);
-        const int now_held=orientation_test?(int)(count/500%7):zizhan_orient_filter_step(&orient_filter,x,y,z,orient_low_tilt);
+        const uint64_t accel_ns = zizhan_mach_ticks_to_ns(sample.time ? sample.time : mach_absolute_time());
+        const int swinging = zizhan_orient_gyro_is_swinging(orient_gyro_gate, last_gyro_l1_dps, accel_ns, last_gyro_ns);
+        const int now_held=orientation_test?(int)(count/500%7):zizhan_orient_filter_step_gated(&orient_filter,x,y,z,orient_low_tilt,swinging);
         if (!orientation_test) {
             /* Only mark real tilt when filter actually changes to a tilted orientation (not the initial seed). */
             if (now_held != last_held && now_held >= 1 && now_held <= 4) {
@@ -879,6 +990,9 @@ sensors_thread(void *unused)
                 const Boolean sent = zizhan_dispatch_orient_event(held, mach_absolute_time(), 4);
                 zizhan_orient_filter_seed(&orient_filter, 4);
                 last_held = 4;
+                if (hid_tilted_tok != -1) {
+                    (void)notify_set_state(hid_tilted_tok, 4ull);
+                }
                 seed_st.handshakes_done++;
                 if (fallback_hit) {
                     seed_st.fallback_done = 1;
@@ -890,14 +1004,19 @@ sensors_thread(void *unused)
         }
         if (held && now_held!=last_held && (now_held || orientation_test)) {
             if (!orientation_test && zizhan_hid_seed_should_defer_flat(&seed_st, now_held)) {
-                /* Hold wori=4 briefly right after 5->4 handshake while flat on desk; real tilts bypass this. */
-                zizhan_orient_filter_seed(&orient_filter, 4);
+                /* Hold target orientation briefly right after 5->target seed/reassert while flat on desk; real tilts bypass this. */
+                if (last_held >= 1 && last_held <= 4) {
+                    zizhan_orient_filter_seed(&orient_filter, last_held);
+                }
             } else {
                 /* CoreMotion's CLOrientationNotifier::onIohidEvent takes field 0xa0004 of an orientation event and accepts
                  * 100..106: 100 + the orientation (0 unknown, 1 portrait ... 6 face down); anything else is "invalid" */
                 const Boolean sent = zizhan_dispatch_orient_event(held, sample.time, now_held);
                 say("Zizhan sensors HID: orientation %d -> %d sent=%d\n",last_held,now_held,sent);
                 last_held=now_held;
+                if (hid_tilted_tok != -1 && now_held >= 1 && now_held <= 4) {
+                    (void)notify_set_state(hid_tilted_tok, (uint64_t)now_held);
+                }
             }
         }
         if (count<4 || count%500==0) {
@@ -907,6 +1026,12 @@ sensors_thread(void *unused)
     }
     if (sb_ready_tok != -1) {
         (void)notify_cancel(sb_ready_tok);
+    }
+    if (hid_tilted_tok != -1) {
+        (void)notify_cancel(hid_tilted_tok);
+    }
+    if (sb_reassert_tok != -1) {
+        (void)notify_cancel(sb_reassert_tok);
     }
     if (compass) {IOHIDVirtualServiceClientRemove(compass);CFRelease(compass);}
     if (gyro) {IOHIDVirtualServiceClientRemove(gyro);CFRelease(gyro);}

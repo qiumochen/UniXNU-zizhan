@@ -70,7 +70,7 @@ def _discover_arp_oui_rfc1918() -> list[str]:
     cands: list[str] = []
     for line in out.splitlines():
         low = line.lower()
-        if "0:3:7f:" not in low and "00:03:7f:" not in low:
+        if not any(p in low for p in ("0:3:7f:", "00:03:7f:", "2:3:7f:", "02:03:7f:")):
             continue
         m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)", line)
         if not m:
@@ -1586,6 +1586,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_st = sub.add_parser("status", help="Show live kernel/UI/battery/watchdog status")
     sp_st.add_argument("--json", action="store_true", help="Print raw JSON")
 
+    sp_wb = sub.add_parser("wait-boot", help="Poll cached IP + deterministic-MAC ARP + /24 subnet until :8089 is online")
+    sp_wb.add_argument("seconds", nargs="?", type=float, default=None, help="Max wait seconds (default: 90)")
+    sp_wb.add_argument("--wait-timeout", type=float, default=90.0, help="Max wait seconds (default: 90)")
+    sp_wb.add_argument("--poll", type=float, default=1.0, help="Poll interval seconds (default: 1.0)")
+    sp_wb.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+
     sp_log = sub.add_parser("log", help="Read or follow live ramoops console / pmsg")
     sp_log.add_argument("-f", "--follow", action="store_true", help="Follow new log bytes continuously")
     sp_log.add_argument("--pmsg", action="store_true", help="Read diagnostic pmsg zone instead of console")
@@ -1731,6 +1737,83 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def cmd_wait_boot(args: argparse.Namespace, src: Path) -> int:
+    token = load_token(args, src)
+    max_wait = float(args.seconds if args.seconds is not None else args.wait_timeout)
+    if max_wait < 2.0:
+        max_wait = 2.0
+    poll_s = max(0.25, float(args.poll))
+    explicit_host = (args.host or os.environ.get("ZIZHAN_HOST", "")).strip()
+    port = int(args.port)
+    if ":" in explicit_host and not explicit_host.startswith("["):
+        hp, pp = explicit_host.rsplit(":", 1)
+        if pp.isdigit():
+            explicit_host = hp.strip()
+            port = int(pp)
+    t0 = time.monotonic()
+    deadline = t0 + max_wait
+    attempt = 0
+    while True:
+        found_ip = ""
+        if explicit_host:
+            if _probe_debugd_live(explicit_host, port=port, token=token, connect_timeout=1.2):
+                found_ip = explicit_host
+        else:
+            fast_cands: list[str] = []
+            for rel in ("work/.zizhan-dbg-host", "work/.zizhan-debugd-host"):
+                cf = src / rel
+                if cf.is_file():
+                    cached = cf.read_text(errors="ignore").strip()
+                    if ":" in cached and not cached.startswith("["):
+                        hp, pp = cached.rsplit(":", 1)
+                        if pp.isdigit():
+                            cached = hp.strip()
+                    if cached and not cached.startswith(("127.", "localhost", "::1", "198.18.", "198.19.")):
+                        if cached not in fast_cands:
+                            fast_cands.append(cached)
+            for ip in _discover_arp_oui_rfc1918():
+                if not ip.startswith(("198.18.", "198.19.")) and ip not in fast_cands:
+                    fast_cands.append(ip)
+            if fast_cands:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(fast_cands))) as ex:
+                    res = list(
+                        ex.map(
+                            lambda h: _probe_debugd_live(h, port=port, token=token, connect_timeout=1.0),
+                            fast_cands,
+                        )
+                    )
+                for ip, ok in zip(fast_cands, res):
+                    if ok:
+                        found_ip = ip
+                        break
+            if not found_ip and (not fast_cands or (attempt % 4) == 3):
+                found_ip = discover_host(src, port=port, require_live=True)
+        if found_ip:
+            _save_host_caches(src, found_ip)
+            cli = ZizhanClient(found_ip, port, token, args.timeout, save_host_file=src / "work/.zizhan-dbg-host")
+            cli.maybe_keepalive(not args.no_keepalive)
+            st = cli.json_req("GET", "/api/status")
+            elapsed = round(time.monotonic() - t0, 3)
+            if args.json:
+                print(json.dumps({"ok": True, "host": found_ip, "port": port, "elapsed_s": elapsed, "status": st}, indent=2))
+            else:
+                print(f"BOOT_READY host={found_ip}:{port} elapsed={elapsed:.2f}s")
+                print(format_status_human(st))
+            return 0
+        if time.monotonic() >= deadline:
+            break
+        attempt += 1
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            time.sleep(min(poll_s, rem))
+    elapsed = round(time.monotonic() - t0, 3)
+    if args.json:
+        print(json.dumps({"ok": False, "error": "wait_boot_timeout", "elapsed_s": elapsed}, indent=2))
+    else:
+        print(f"WAIT_BOOT_TIMEOUT after {elapsed:.1f}s (port={port})", file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1741,6 +1824,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "verify-wave":
         return cmd_verify_wave(args)
     src = DEFAULT_SRC
+    if args.cmd == "wait-boot":
+        return cmd_wait_boot(args, src)
     host = args.host or discover_host(src)
     token = load_token(args, src)
     save_file = None if args.host is None else (src / "work/.zizhan-dbg-host")

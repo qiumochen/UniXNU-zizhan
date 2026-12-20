@@ -185,6 +185,50 @@ int main(void)
     assert(zizhan_bili_should_suppress_geom_mask(0x08UL, 0) == 0);
     assert(zizhan_bili_should_suppress_geom_mask(0x10UL, 0) == 0);
 
+    /* 15. Phase 102 (OBS-16): Prewarm orient readiness, window+view layout sync, gesture presync, & CAAnimation strip. */
+    /* Unfolded cold boot at wori=1 waits until wori=4 (or boot_seed_done / max_attempts) before prewarming */
+    assert(zizhan_cc_prewarm_ready_for_orient(1, 0, 0, 1, 0, 0, 10) == 0);
+    assert(zizhan_cc_prewarm_ready_for_orient(1, 0, 0, 4, 0, 0, 10) == 1);
+    assert(zizhan_cc_prewarm_ready_for_orient(1, 0, 0, 1, 1, 2, 10) == 1);
+    assert(zizhan_cc_prewarm_ready_for_orient(1, 0, 0, 1, 0, 9, 10) == 1);
+    assert(zizhan_cc_prewarm_ready_for_orient(1, 0, 1, 1, 0, 0, 10) == 1); /* folded outer cover wori=1 is native */
+    assert(zizhan_cc_prewarm_ready_for_orient(0, 0, 0, 4, 1, 0, 10) == 0);
+
+    /* Layout sync catches both window ori mismatch AND vc.view bounds / laid-out ori mismatch (1080x958 vs 958x1080) */
+    assert(zizhan_cc_layout_needs_sync(1, 4, 4, 958.0, 1080.0, 1, 958.0, 1080.0) == 1);
+    assert(zizhan_cc_layout_needs_sync(4, 4, 1, 958.0, 1080.0, 1, 1080.0, 958.0) == 1);
+    assert(zizhan_cc_layout_needs_sync(4, 4, 4, 958.0, 1080.0, 1, 1080.0, 958.0) == 1);
+    assert(zizhan_cc_layout_needs_sync(4, 4, 4, 958.0, 1080.0, 1, 958.0, 1080.0) == 0);
+    assert(zizhan_cc_layout_needs_sync(4, 4, -1, 958.0, 1080.0, 0, 958.0, 1080.0) == 0);
+
+    /* Gesture presync runs before locationInView:/translationInView: when CC is dismissed or pan just began */
+    assert(zizhan_cc_should_presync_gesture(1, 0, 2) == 1);
+    assert(zizhan_cc_should_presync_gesture(1, 1, 1) == 1);
+    assert(zizhan_cc_should_presync_gesture(1, 1, 2) == 0);
+    assert(zizhan_cc_should_presync_gesture(0, 0, 1) == 0);
+
+    /* Strip lingering CAAnimations when presented (state==2) or snapped to 1.0 (state==1), never when expanded */
+    assert(zizhan_cc_should_strip_animations(1, 0.2, 2, 0) == 1);
+    assert(zizhan_cc_should_strip_animations(1, 1.0, 1, 0) == 1);
+    assert(zizhan_cc_should_strip_animations(1, 0.6, 1, 0) == 0);
+    assert(zizhan_cc_should_strip_animations(1, 1.0, 3, 0) == 0);
+    assert(zizhan_cc_should_strip_animations(1, 1.0, 2, 1) == 0);
+
+    /* 16. Phase 102 (OBS-15): Dropped-transition & window-tree split-brain reassert truth table. */
+    /* Live bug klog-1603: hid_last_tilted=4 (followed by FaceUp=5), SpringBoard deferred 1->4 and stuck at active=1 */
+    assert(zizhan_sb_reassert_target_orient(1, 0, 0, 0, 1, 1, 1, 1, 4, 1) == 4);
+    /* Window-tree split-brain: active=4 but SBHomeScreenWindow=1 or SBStatusBarWindow=1 -> reassert 4 */
+    assert(zizhan_sb_reassert_target_orient(1, 0, 0, 0, 4, 1, 1, 4, 4, 1) == 4);
+    assert(zizhan_sb_reassert_target_orient(1, 0, 0, 0, 4, 4, 1, 1, 4, 1) == 4);
+    /* Clean match across active=home=sb=hid_tilted -> 0 */
+    assert(zizhan_sb_reassert_target_orient(1, 0, 0, 0, 2, 2, 1, 2, 2, 1) == 0);
+    /* Foreground portrait-only app covering Home Screen (home_vis=0, boot_seed_done=1, active=sb=1, hid_tilted=4) -> 0 */
+    assert(zizhan_sb_reassert_target_orient(1, 0, 0, 0, 1, 4, 0, 1, 4, 1) == 0);
+    /* Never fire while folded, user-locked, or Control Center presenting/presented (cc_state > 0) */
+    assert(zizhan_sb_reassert_target_orient(1, 1, 0, 0, 1, 1, 1, 1, 4, 1) == 0);
+    assert(zizhan_sb_reassert_target_orient(1, 0, 1, 0, 1, 1, 1, 1, 4, 1) == 0);
+    assert(zizhan_sb_reassert_target_orient(1, 0, 0, 2, 1, 1, 1, 1, 4, 1) == 0);
+
     printf("PASS scene-orient18\n");
     return 0;
 }

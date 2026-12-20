@@ -125,6 +125,7 @@ static uint32_t gAwakeBetweenS = 8;
 static uint32_t gAbWindowS = 0;
 static uint32_t gWakeLightDisplay = 1;
 static uint32_t gSleepCancelGuard = 1;
+static uint32_t gStayAwake = 0;
 
 static uint32_t tlmmRead(uint32_t gpio, uint32_t off) {
   uint32_t v;
@@ -834,6 +835,9 @@ static void coordinator(void *, wait_result_t) {
     runRaceSelfTest();
   } else if (gCycles > 0) {
     runCyclesTest();
+  } else if (gStayAwake != 0u) {
+    __atomic_store_n(&gHoldLegacy, 1u, __ATOMIC_RELEASE);
+    IOLog("ZIZHAN_SLEEP: zizhan_stay_awake=1 holding platform awake for LAN debugd/remote-reboot\n");
   }
 
   ZizhanAutosleepGuard autoGuard = {0u, 0u, 0};
@@ -943,6 +947,7 @@ static void start(IOService *) {
   (void)PE_parse_boot_argn("zizhan_sleep_ab", &gAbWindowS, sizeof(gAbWindowS));
   (void)PE_parse_boot_argn("zizhan_sleep_wake_display", &gWakeLightDisplay, sizeof(gWakeLightDisplay));
   (void)PE_parse_boot_argn("zizhan_sleep_cancel_guard", &gSleepCancelGuard, sizeof(gSleepCancelGuard));
+  (void)PE_parse_boot_argn("zizhan_stay_awake", &gStayAwake, sizeof(gStayAwake));
   if (gCycles > 50) { gCycles = 50; }
   if (gStartDelayS < 3) { gStartDelayS = 3; }
   if (gStartDelayS > 600) { gStartDelayS = 600; }

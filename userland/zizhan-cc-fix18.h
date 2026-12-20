@@ -36,6 +36,80 @@ static inline int zizhan_cc_should_prewarm(int enabled, long presentation_state,
     return presentation_state == 0L ? 1 : 0;
 }
 
+/* Phase 102 (OBS-16): Defer unfolded cold-boot prewarm until SpringBoard's activeInterfaceOrientation
+ * settles out of its initial sideways wori=1 (to upright wori=4 or 2..4) or boot_seed_done/max_attempts
+ * is reached, preventing CCUIMainViewController from prewarming at 1080x958 before rotating to 958x1080. */
+static inline int zizhan_cc_prewarm_ready_for_orient(int enabled,
+                                                     int prewarm_done,
+                                                     int lid_closed,
+                                                     long active_ori,
+                                                     int boot_seed_done,
+                                                     unsigned attempts,
+                                                     unsigned max_attempts)
+{
+    if (!enabled || prewarm_done) {
+        return 0;
+    }
+    if (lid_closed != 0) {
+        return 1;
+    }
+    if (active_ori >= 2L && active_ori <= 4L) {
+        return 1;
+    }
+    if (boot_seed_done != 0) {
+        return 1;
+    }
+    if (max_attempts == 0u || (attempts + 1u) >= max_attempts) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Phase 102 (OBS-16): Check whether SBControlCenterWindow orientation OR CCUIMainViewController's
+ * loaded view bounds/layout orientation drifted out of sync with SpringBoard activeInterfaceOrientation. */
+static inline int zizhan_cc_layout_needs_sync(long cur_win_ori,
+                                              long active_ori,
+                                              long last_laid_out_ori,
+                                              double win_w,
+                                              double win_h,
+                                              int vc_view_loaded,
+                                              double vc_w,
+                                              double vc_h)
+{
+    if (active_ori < 1L || active_ori > 4L) {
+        return 0;
+    }
+    if (cur_win_ori != active_ori) {
+        return 1;
+    }
+    if (vc_view_loaded) {
+        if (last_laid_out_ori != active_ori) {
+            return 1;
+        }
+        if (win_w > 1.0 && win_h > 1.0 &&
+            (fabs(win_w - vc_w) > 1.0 || fabs(win_h - vc_h) > 1.0)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Phase 102 (OBS-16): Pre-synchronize SBControlCenterWindow + CCUIMainViewController view bounds
+ * at the very top of -[SBControlCenterController _handleStatusBarPullDownGesture:] / _willPresent
+ * BEFORE [gesture locationInView:vc.view] / [gesture translationInView:vc.view] are sampled. */
+static inline int zizhan_cc_should_presync_gesture(int enabled,
+                                                   long cc_presentation_state,
+                                                   long gesture_state)
+{
+    if (!enabled) {
+        return 0;
+    }
+    if (cc_presentation_state <= 0L || gesture_state <= 1L) {
+        return 1;
+    }
+    return 0;
+}
+
 /* Called at the start of _beginPresentationAnimated:interactive:.
  * Returns 1 when entering the first-presentation guarded cycle (caller should force
  * scrollToDefaultPageAnimated:NO completion:nil); returns 0 for subsequent presentations. */
@@ -77,6 +151,29 @@ static inline int zizhan_cc_should_repair_modules(int enabled,
         return 0;
     }
     if (snapped_progress >= 0.999 || presentation_state == 2L) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Phase 102 (OBS-16): In 22H374 ControlCenterUI, +[CCUIAnimationRunner _runCAAnimationsInBatch:...]
+ * sets UIView model alpha = 1.0 immediately inside its animation block while attaching delayed/additive
+ * CAAnimations on caAnimationContainerView.layer / c2AnimationContainerView.layer that can pin the
+ * rendered presentationLayer opacity at 0.0 (invisible until dismissal state==3 starts a new animation).
+ * When fully presented (state==2) or snapped to 1.0 during presenting (state==1, snapped>=0.999) with no
+ * expanded module, strip lingering CAAnimations and force layer opacity=1.0 / hidden=NO. */
+static inline int zizhan_cc_should_strip_animations(int enabled,
+                                                    double snapped_progress,
+                                                    long presentation_state,
+                                                    unsigned long expanded_module_count)
+{
+    if (!enabled || expanded_module_count != 0UL) {
+        return 0;
+    }
+    if (presentation_state == 2L) {
+        return 1;
+    }
+    if (presentation_state == 1L && snapped_progress >= 0.999) {
         return 1;
     }
     return 0;

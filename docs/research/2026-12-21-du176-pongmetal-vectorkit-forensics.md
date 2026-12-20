@@ -22,7 +22,7 @@
 反汇编逐项核对证据：
 1. **`PongMetalBridge.dylib`（UUID `F8A657B8-41E9-33C0-8153-F0290EF68EA0`）**：
    - 仅包含 `0021-zizhan-keep-two-empty-blocks.patch`（`Memory::release_range` 中 `cmp x10, #0x1; b.hi` 保留 2 个空块）。
-   - **不含 `0022-zizhan-compact-descriptor-pool.patch`**：`Memory::new` 无 `<= 256 MiB -> 4 MiB` 封顶，直接计算 `min(64 MiB, max(heap_bytes / 16, 4096))`；`Spares::give_descriptor_pool` 描述符上限仍为 `0x40000`（`1 << 18 = 262144`），而非缩容后的 `1 << 16 = 65536`。
+   - **不含 `0022-zizhan-compact-descriptor-pool.patch`**：`Memory::new` 无受限窗口 `4 MiB` slab 封顶（已在本轮由 `<= 256 MiB` 补齐至 `<= 512 MiB`），直接计算 `min(64 MiB, max(heap_bytes / 16, 4096))`；`Spares::give_descriptor_pool` 描述符上限仍为 `0x40000`（`1 << 18 = 262144`），而非缩容后的 `1 << 16 = 65536`。
    - **不含 `0023-zizhan-oom-trim-retry.patch`**：`memory::place` 遇到 OOM 时虽然调用了 `trim_empty_blocks`，但不统计实际释放块数，且当 `attempts == 1`（独占块或请求等于块长）时直接跳出错退出，不做修剪后重试。
    - **不含 11-02 之后的 `NativeBridgeMetalFrontend.mm` 修复**：缺少 `recommendedMaxWorkingSetSize`、`architecture`、`-[NBCommandBuffer finish]` 的 `leaveScheduling` 补丁、Phase 62 barrier/溢出检查，以及 `PongMetalAllocAccount` 统计钩子。
 2. **`libvulkan_freedreno.dylib`（UUID `56C84F0F-9B9A-32E8-B561-11C9C9BA9908`）**：
@@ -63,18 +63,20 @@
 - 整个 `VectorKit` 仅有两处 `newBufferWithLength:options:` 调用点：`ggl::MetalDevice::createRenderer`（仅申请 `0x1f48 = 8008` 字节）和 `ggl::MetalResourceManager::newBuffer`（18 个内部调用方）。
 - `MetalBufferCache` 默认缓存阈值非常高（`MetalBufferCacheCountThreshold = 5000`、`MetalBufferCacheCountMaximum = 35000`、`MetalBufferPruneThreshold = 50000`），且已删除资源要等到 `commandBufferCompleted` 回调推进围栏后才经 `deleteResource` 归还。在小窗口 + `24 MiB` 大 slab 下，哪怕只有几十个分散生命周期的小缓冲，也会迅速撑爆 16 个 slab。
 
-### 1.5 仓库现有补丁 `0022` 的阈值盲区（重要发现）
+### 1.5 仓库现有补丁 `0022` 的阈值盲区（已补齐 `<= 512 MiB`）
 
-审查 `patches/metal2vulkan/0022-zizhan-compact-descriptor-pool.patch` 发现，其 slab 封顶条件写作：
+审查 `patches/metal2vulkan/0022-zizhan-compact-descriptor-pool.patch` 发现，其旧版 slab 封顶条件为 `heap_bytes <= (256 << 20)`。在当前布局下，`Maps` 窗口为 `384 MiB`、`WebKit.GPU` 窗口为 `512 MiB`，两者均高于 `256 MiB`。若不提升阈值，重编后 `Maps` 仍会拿到 `24 MiB/块` 的大 slab，`WebKit.GPU` 仍会拿到 `32 MiB/块`。
+
+本次已将 `0022` 补丁提升为：
 ```rust
-let cap_bytes = if heap_bytes <= (256 << 20) { 4 << 20 } else { BLOCK_BYTES };
+let cap_bytes = if heap_bytes <= (512 << 20) { 4 << 20 } else { BLOCK_BYTES };
 ```
-在当前布局下，`Maps` 窗口为 **`384 MiB`**、`WebKit.GPU` 窗口为 **`512 MiB`**，两者都**大于 `256 MiB`**。这意味着：即便立即运行 `metal-refresh.sh` 重编 `PongMetalBridge.dylib`，如果不把 `0022`（或新增 `0024`）的封顶阈值扩大到覆盖 `384/512 MiB` 窗口（例如 `<= 512 MiB` 时封顶 `4 MiB` 或 `8 MiB`），`Maps` 依然会拿到 `24 MiB/块` 的大 slab，`WebKit.GPU` 依然会拿到 `32 MiB/块`。
+这样 `Maps`（`384 MiB`）与 `WebKit.GPU`（`512 MiB`）的 pooled slab 均封顶在 `4 MiB`，同时保留 `backboardd`（`640 MiB` 合成器，`> 512 MiB`）的大块池策略，且与 `0023` 补丁上下文零冲突。对应主机断言已同步更新至 `tools/zizhan/tests/p0-upstream-gpu.py`（`HOST_VERIFIED`）。
 
 ### 1.6 UAT-16 最小可行修复路径
 
-1. **先补齐 `0022` 阈值（后续单独补丁 `0024` 或更新 `0022` 与对应单测）**：对 `<= 512 MiB` 的受限客户端窗口保持 `4 MiB`（或最多 `8 MiB`）slab 上限，避免 `Maps (384 MiB)` 与 `WebKit (512 MiB)` 掉回 `24/32 MiB` 大块。
-2. **使用 `tools/zizhan/mac/metal-refresh.sh` 刷新机内全部 3 个 GPU 二进制**：同步把 `0005` + `0006`（Turnip）、`0022` + `0023` + 阈值修复（`metal2vulkan`）以及含 `PongMetalAllocAccount` 和 UAT-17 兜底的新 `NativeBridgeMetalFrontend.mm` 刷入镜像。
+1. **已落地 `0022` `<= 512 MiB` 阈值封顶（`HOST_VERIFIED`）**：确保 `Maps (384 MiB)` 与 `WebKit.GPU (512 MiB)` 稳定走 `4 MiB` slab，`backboardd (640 MiB)` 保留 `BLOCK_BYTES` 策略。
+2. **使用 `tools/zizhan/mac/metal-refresh.sh` 刷新机内全部 3 个 GPU 二进制**：同步把 `0005` + `0006`（Turnip）、`0022`（含 `<= 512 MiB` 封顶）+ `0023`（`metal2vulkan`）以及含 `PongMetalAllocAccount` 和 UAT-17 兜底的新 `NativeBridgeMetalFrontend.mm` 刷入镜像。
 3. **配合已有诊断开关做真机复验**：开启 `LiveWindow` 峰值/在用拆分日志与 `zizhan_metal_alloc_probe=1`，验证 `Maps` 在 384 MiB 窗口下的实占字节与 `peak` 是否同步降回安全水位。
 
 ---

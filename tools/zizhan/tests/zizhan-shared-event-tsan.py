@@ -479,7 +479,13 @@ def run_mode(cc: str, mode: str, san_flags: list[str]) -> str:
             str(exe),
         ]
         subprocess.run(cmd, check=True, timeout=30)
-        out = subprocess.check_output([str(exe)], text=True, timeout=60).strip()
+        run_cmd = [str(exe)]
+        if mode == "tsan":
+            import platform, shutil
+            sa = shutil.which("setarch")
+            if sa and os.uname().sysname == "Linux":
+                run_cmd = [sa, platform.machine(), "-R", str(exe)]
+        out = subprocess.check_output(run_cmd, text=True, timeout=60).strip()
         if not out.startswith("PASS zizhan-shared-event-tsan:"):
             raise SystemExit(f"[{mode}] unexpected output: {out!r}")
         return out

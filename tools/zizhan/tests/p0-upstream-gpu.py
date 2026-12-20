@@ -119,7 +119,7 @@ def check_u02_m2v_and_frontend_portable() -> None:
     assert "+pub(super) const MOST_DESCRIPTORS: u64 = 1 << 14;" in t22
     assert "+pub(super) const DESCRIPTOR_POOLS: usize = 16;" in t22
     assert "+pub(super) const DESCRIPTORS: u64 = 1 << 16;" in t22
-    assert "let cap_bytes = if heap_bytes <= (256 << 20) { 4 << 20 } else { BLOCK_BYTES };" in t22
+    assert "let cap_bytes = if heap_bytes <= (512 << 20) { 4 << 20 } else { BLOCK_BYTES };" in t22
     assert "0022-zizhan-compact-descriptor-pool.patch" in bridge_py
     assert "+    fn trim_empty_blocks(&mut self, device: &ash::Device) -> usize {" in t23
     assert "trimmed_retry = true;" in t23
@@ -179,7 +179,7 @@ static uint64_t compute_darwin_heap_size(uint64_t sys_heap, uint64_t va_size,
 
 static uint64_t compute_m2v_pooled_bytes(uint64_t heap_bytes) {
     const uint64_t block_bytes = 64ULL << 20;
-    const uint64_t cap_bytes = (heap_bytes <= (256ULL << 20)) ? (4ULL << 20) : block_bytes;
+    const uint64_t cap_bytes = (heap_bytes <= (512ULL << 20)) ? (4ULL << 20) : block_bytes;
     const uint64_t scaled = MAX2(heap_bytes / 16ULL, 4096ULL);
     return MIN2(cap_bytes, scaled);
 }
@@ -238,6 +238,9 @@ int main(void) {
     const uint64_t ram_12g = 12ULL << 30;
     const uint64_t va_app  = 170ULL << 20;
     const uint64_t va_web  = 256ULL << 20;
+    const uint64_t va_maps = 384ULL << 20;
+    const uint64_t va_wgpu = 512ULL << 20;
+    const uint64_t va_bb640 = 640ULL << 20;
     const uint64_t va_bb   = 2ULL << 30;
 
     /* U-01 heap sizing invariants */
@@ -249,11 +252,14 @@ int main(void) {
     assert(compute_darwin_heap_size(0, 8ULL << 30, 0, 0) == (4ULL << 30));
     assert(compute_darwin_heap_size(0, 0, 1, ram_12g) == 0);
 
-    /* U-02 m2v slab & Set 1 handle-table capacity invariants */
+    /* U-02 / UAT-16 m2v slab & Set 1 handle-table capacity invariants */
     assert((1u << 14) == 16384u && 16384u > 16381u); /* > resource_ids::ID_LIMIT */
-    assert(compute_m2v_pooled_bytes(va_app) == (4ULL << 20)); /* 170 MiB app -> 4 MiB slab */
-    assert(compute_m2v_pooled_bytes(va_web) == (4ULL << 20)); /* 256 MiB WebKit -> 4 MiB slab */
-    assert(compute_m2v_pooled_bytes(va_bb)  == (64ULL << 20)); /* 2 GiB backboardd -> keeps 64 MiB! */
+    assert(compute_m2v_pooled_bytes(va_app)   == (4ULL << 20));  /* 170 MiB app -> 4 MiB slab */
+    assert(compute_m2v_pooled_bytes(va_web)   == (4ULL << 20));  /* 256 MiB client -> 4 MiB slab */
+    assert(compute_m2v_pooled_bytes(va_maps)  == (4ULL << 20));  /* 384 MiB Maps -> 4 MiB slab */
+    assert(compute_m2v_pooled_bytes(va_wgpu)  == (4ULL << 20));  /* 512 MiB WebKit.GPU -> 4 MiB slab */
+    assert(compute_m2v_pooled_bytes(va_bb640) == (40ULL << 20)); /* 640 MiB backboardd (>512 MiB) -> BLOCK_BYTES cap (640/16 = 40 MiB) */
+    assert(compute_m2v_pooled_bytes(va_bb)    == (64ULL << 20)); /* 2 GiB heap -> keeps 64 MiB BLOCK_BYTES! */
     assert(compute_m2v_pooled_bytes(32ULL << 20) == (2ULL << 20)); /* tiny heap scales down cleanly */
 
     /* Phase 65 (0023): dedicated 6 MiB alloc on 4 MiB slab succeeds after trimming 2x4 MiB warm blocks */
@@ -1166,6 +1172,7 @@ def check_real_m2v_tree(tree: Path) -> None:
     scratch = apply_stack_on_tree("m2v", tree, patch_stack(M2V_BASELINE, "patches/metal2vulkan"))
     try:
         memory = (scratch / "crates/metal2vulkan-runtime/src/memory.rs").read_text(encoding="utf-8")
+        assert "let cap_bytes = if heap_bytes <= (512 << 20) { 4 << 20 } else { BLOCK_BYTES };" in memory
         assert "fn trim_empty_blocks(&mut self, device: &ash::Device) -> usize" in memory
         assert "trimmed_retry = true;" in memory, "0023 trim-and-retry missing from the patched memory.rs"
         descriptor = (scratch / "crates/metal2vulkan-runtime/src/descriptor_arena.rs").read_text(encoding="utf-8")

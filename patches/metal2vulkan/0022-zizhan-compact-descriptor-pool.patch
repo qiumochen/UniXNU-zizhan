@@ -24,9 +24,9 @@ index 78b13b7..c6c47bc 100644
                  .then(|| properties.memory_heaps[index].size)
          }).filter(|size| *size != 0).min().unwrap_or(BLOCK_BYTES * 16);
 -        let pooled_bytes = BLOCK_BYTES.min((heap_bytes / 16).max(4096));
-+        // zizhan U-02: compact pooled slabs to 4 MiB on scoped <=256 MiB client apertures while
-+        // preserving backboardd's 64 MiB compositor pools (KEPT_EMPTY_BLOCKS = 2) on 2 GiB heaps.
-+        let cap_bytes = if heap_bytes <= (256 << 20) { 4 << 20 } else { BLOCK_BYTES };
++        // zizhan U-02 / UAT-16: compact pooled slabs to 4 MiB on scoped <=512 MiB client apertures
++        // (Apps, Maps 384 MiB, WebKit.GPU 512 MiB) while keeping backboardd >512 MiB on BLOCK_BYTES.
++        let cap_bytes = if heap_bytes <= (512 << 20) { 4 << 20 } else { BLOCK_BYTES };
 +        let pooled_bytes = cap_bytes.min((heap_bytes / 16).max(4096));
          Memory {
              pools: (types.iter().chain(&types))

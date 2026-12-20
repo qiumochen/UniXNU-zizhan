@@ -5,6 +5,7 @@
 #ifndef ZIZHAN_HID_GYRO_MAG_H
 #define ZIZHAN_HID_GYRO_MAG_H
 
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -412,6 +413,10 @@ static inline int zizhan_orient_filter_step(ZizhanOrientFilter *f, double x, dou
     int now = 0;
     const double min_norm2 = low_tilt ? 0.72 : 0.49;
     const double max_norm2 = low_tilt ? 1.32 : 2.25;
+    /* Ignore non-finite / overflowed samples without disturbing running debounce (Host Task #47). */
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(norm2)) {
+        return f->current;
+    }
     if (norm2 < min_norm2 || norm2 > max_norm2) {
         if (low_tilt && f->stable > 0u) {
             f->stable--;

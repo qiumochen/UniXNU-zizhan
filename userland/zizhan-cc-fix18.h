@@ -186,7 +186,9 @@ static inline int zizhan_cc_needs_container_repair(double alpha,
                                                    double c, double d,
                                                    double tx, double ty)
 {
-    if (isnan(alpha) || alpha < 0.99) {
+    /* Host Task #47: a non-finite alpha (NaN or +/-Inf) is never a visible container; +Inf used to slip through
+     * `alpha < 0.99` and was reported as healthy. */
+    if (!isfinite(alpha) || alpha < 0.99) {
         return 1;
     }
     if (isnan(a) || isnan(b) || isnan(c) || isnan(d) || isnan(tx) || isnan(ty)) {

@@ -124,9 +124,9 @@ typedef struct {
  * list: level 0 = no cap, level 20 = the lowest row. The caller walks its
  * LUT from the highest frequency down and takes the returned rank. */
 static inline unsigned zizhan_thermal_cpu_rank(unsigned level,unsigned usable){
- if(!level||usable<2)return 0;
- if(level>ZizhanThermalCpuLevels)level=(unsigned)ZizhanThermalCpuLevels;
- return (level*(usable-1)+10u)/20u;
+ if(!level||usable<2u){return 0u;}
+ if(level>ZizhanThermalCpuLevels){level=(unsigned)ZizhanThermalCpuLevels;}
+ return (unsigned)(((uint64_t)level*(uint64_t)(usable-1u)+10ull)/20ull);
 }
 
 /* Select the cap frequency from the domain's LUT. The LUT is ascending;
@@ -197,16 +197,17 @@ typedef struct {
 
 static inline void zizhan_thermal_load_begin(ZizhanThermalLoad *l,uint64_t now_us,
                                              uint32_t seconds){
- if(!l)return;
+ if(!l){return;}
  l->start_us=now_us;
- l->deadline_us=now_us+(uint64_t)seconds*1000000ull;
+ const uint64_t delta=(uint64_t)seconds*1000000ull;
+ l->deadline_us=(delta>UINT64_MAX-now_us)?UINT64_MAX:(now_us+delta);
  l->stopped=0;l->reason=(uint8_t)ZizhanThermalLoadRun;
 }
 
 static inline int zizhan_thermal_load_step(ZizhanThermalLoad *l,uint64_t now_us,
                                           int32_t max_mc,int32_t hot_mc){
- if(!l)return ZizhanThermalLoadDeadline;
- if(l->stopped)return (int)l->reason;
+ if(!l){return ZizhanThermalLoadDeadline;}
+ if(l->stopped){return (int)l->reason;}
  if(now_us>=l->deadline_us){
   l->stopped=1;l->reason=(uint8_t)ZizhanThermalLoadDeadline;
   return ZizhanThermalLoadDeadline;
@@ -225,6 +226,7 @@ static inline int zizhan_thermal_load_step(ZizhanThermalLoad *l,uint64_t now_us,
  * later sample can be fresh again; neither prevents a clamp in the caller. */
 static inline int zizhan_thermal_time_ok(const ZizhanThermalConfig *c,ZizhanThermalState *s,
                                          uint64_t now){
+ if(!c||!s){return ZizhanThermalClockStale;}
  if(!s->have_last){s->last_time_us=now;s->have_last=1;return ZizhanThermalClockFresh;}
  if(now<s->last_time_us){
   s->last_time_us=now;s->cpu_fresh=0;s->gpu_fresh=0;return ZizhanThermalClockBackwards;
@@ -239,7 +241,9 @@ static inline int zizhan_thermal_time_ok(const ZizhanThermalConfig *c,ZizhanTher
  * or invalid sensor, any is set when at least one reading is usable. */
 static inline void zizhan_thermal_scan(const ZizhanThermalSample *x,unsigned n,
                                        int cpu,int32_t *max_mc,int *all_valid,int *any){
+ if(!max_mc||!all_valid||!any){return;}
  *max_mc=INT32_MIN;*all_valid=1;*any=0;
+ if(!x){*all_valid=0;return;}
  for(unsigned i=0;i<n;++i){
   unsigned bank,index;
   if(cpu? !zizhan_thermal_cpu_sensor(i,&bank,&index)
@@ -247,13 +251,13 @@ static inline void zizhan_thermal_scan(const ZizhanThermalSample *x,unsigned n,
   if(!x->bank_valid[bank]||!(x->valid_mask[bank]&(uint16_t)(1u<<index))){
    *all_valid=0;continue;
   }
-  if(x->temp_mc[bank][index]>*max_mc)*max_mc=x->temp_mc[bank][index];
+  if(x->temp_mc[bank][index]>*max_mc){*max_mc=x->temp_mc[bank][index];}
   *any=1;
  }
 }
 
 static inline uint8_t zizhan_thermal_raise(uint8_t level,uint8_t max,uint8_t step,int critical){
- if(!step||critical)return max;
+ if(!step||critical){return max;}
  const unsigned next=(unsigned)level+step;
  return (uint8_t)(next>max?max:next);
 }
@@ -262,7 +266,7 @@ static inline uint8_t zizhan_thermal_raise(uint8_t level,uint8_t max,uint8_t ste
  * caps in *s. Invalid config leaves the state untouched. */
 static inline int zizhan_thermal_step(const ZizhanThermalConfig *c,ZizhanThermalState *s,
                                       const ZizhanThermalSample *x){
- if(!s||!x||!zizhan_thermal_config_ok(c))return ZizhanThermalInvalid;
+ if(!s||!x||!zizhan_thermal_config_ok(c)){return ZizhanThermalInvalid;}
  const int banks_ok=x->bank_valid[0]&&x->bank_valid[1];
  const int clock=zizhan_thermal_time_ok(c,s,x->time_us);
  const unsigned need=c->release_samples?c->release_samples:1u;
@@ -270,19 +274,21 @@ static inline int zizhan_thermal_step(const ZizhanThermalConfig *c,ZizhanThermal
  zizhan_thermal_scan(x,(unsigned)ZizhanThermalCpuSensors,1,&cpu_max,&cpu_all,&cpu_any);
  zizhan_thermal_scan(x,(unsigned)ZizhanThermalGpuSensors,0,&gpu_max,&gpu_all,&gpu_any);
  if(cpu_any&&cpu_max>=c->cpu_clamp_mc){
-  s->cpu_level=zizhan_thermal_raise(s->cpu_level,c->cpu_max_level,c->clamp_step,cpu_max>=c->cpu_clamp_mc+c->critical_margin_mc);
+  const int cpu_crit=((int64_t)cpu_max>=(int64_t)c->cpu_clamp_mc+(int64_t)c->critical_margin_mc);
+  s->cpu_level=zizhan_thermal_raise(s->cpu_level,c->cpu_max_level,c->clamp_step,cpu_crit);
   s->cpu_fresh=0;
  }else if(clock==ZizhanThermalClockFresh&&s->cpu_level>0&&banks_ok&&cpu_all&&
           cpu_max<c->cpu_release_mc){
-  if(++s->cpu_fresh>=need){if(s->cpu_level)--s->cpu_level;s->cpu_fresh=0;}
- }else s->cpu_fresh=0;
+  if(++s->cpu_fresh>=need){if(s->cpu_level){--s->cpu_level;}s->cpu_fresh=0;}
+ }else{s->cpu_fresh=0;}
  if(gpu_any&&gpu_max>=c->gpu_clamp_mc){
-  s->gpu_level=zizhan_thermal_raise(s->gpu_level,c->gpu_max_level,c->clamp_step,gpu_max>=c->gpu_clamp_mc+c->critical_margin_mc);
+  const int gpu_crit=((int64_t)gpu_max>=(int64_t)c->gpu_clamp_mc+(int64_t)c->critical_margin_mc);
+  s->gpu_level=zizhan_thermal_raise(s->gpu_level,c->gpu_max_level,c->clamp_step,gpu_crit);
   s->gpu_fresh=0;
  }else if(clock==ZizhanThermalClockFresh&&s->gpu_level>0&&banks_ok&&gpu_all&&
           gpu_max<c->gpu_release_mc){
-  if(++s->gpu_fresh>=need){if(s->gpu_level)--s->gpu_level;s->gpu_fresh=0;}
- }else s->gpu_fresh=0;
+  if(++s->gpu_fresh>=need){if(s->gpu_level){--s->gpu_level;}s->gpu_fresh=0;}
+ }else{s->gpu_fresh=0;}
  return clock==ZizhanThermalClockFresh?ZizhanThermalFresh:ZizhanThermalStale;
 }
 

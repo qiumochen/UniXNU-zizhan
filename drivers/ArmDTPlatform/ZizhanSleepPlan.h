@@ -35,6 +35,9 @@ static inline int zizhan_sleep_pin_usable(uint32_t gpio)
 static inline void zizhan_sleep_tlmm_keep(const uint32_t cfg[ZIZHAN_SLEEP_GPIO_COUNT],
                                           uint32_t out[ZIZHAN_SLEEP_GPIO_COUNT])
 {
+    if (!cfg || !out) {
+        return;
+    }
     for (uint32_t i = 0; i < ZIZHAN_SLEEP_GPIO_COUNT; ++i) {
         if (!zizhan_sleep_pin_usable(i)) {
             out[i] = 0u;
@@ -105,7 +108,8 @@ static inline ZizhanSleepPowerSummary zizhan_sleep_avg_power(int32_t q0_uah, int
                                                              uint64_t elapsed_ms)
 {
     ZizhanSleepPowerSummary out = {0, 0, 0, 0};
-    if (q0_uah <= 0 || q1_uah <= 0 || v0_mv < 2500 || v1_mv < 2500 || elapsed_ms < 5000ull) {
+    if (q0_uah <= 0 || q1_uah <= 0 || v0_mv < 2500 || v1_mv < 2500 ||
+        elapsed_ms < 5000ull || elapsed_ms > (uint64_t)INT64_MAX) {
         return out;
     }
     const int64_t dq = (int64_t)q0_uah - (int64_t)q1_uah; /* uAh discharged */
@@ -115,10 +119,14 @@ static inline ZizhanSleepPowerSummary zizhan_sleep_avg_power(int32_t q0_uah, int
     /* uAh * 3600 s/h / (ms / 1000) = uAh * 3600000 / ms -> uA; divide by 1000 -> mA: uAh * 3600 / ms */
     const int64_t discharge_ma = (dq * 3600ll) / (int64_t)elapsed_ms;
     const int64_t avg_mv = ((int64_t)v0_mv + (int64_t)v1_mv) / 2ll;
+    const int64_t mw64 = (discharge_ma * avg_mv) / 1000ll;
+    if (mw64 < INT32_MIN || mw64 > INT32_MAX) {
+        return out;
+    }
     out.valid = 1;
     out.delta_uah = (int32_t)dq;
     out.avg_ma = (int32_t)(-discharge_ma);
-    out.avg_mw = (int32_t)((discharge_ma * avg_mv) / 1000ll);
+    out.avg_mw = (int32_t)mw64;
     return out;
 }
 
@@ -249,6 +257,9 @@ static inline unsigned zizhan_snprintf_advance(unsigned k, unsigned cap, int n)
  * Returns 1 when the debounced edge should be dispatched to HID/cover-hook, 0 when swallowed/unchanged. */
 static inline int zizhan_sleep_power_key_step(int *swallow_io, int *key_last_io, int *key_down_io, int pdown)
 {
+    if (!swallow_io || !key_last_io || !key_down_io) {
+        return 0;
+    }
     const int d = pdown ? 1 : 0;
     if (!d && !(*key_down_io) && *swallow_io) {
         *swallow_io = 0;
@@ -293,6 +304,9 @@ static inline int zizhan_outer_panel_wanted(int outer_power_enabled, int lid_clo
 /* Encode a 1-byte DCS short write (0x05) into an even pair of Qualcomm DSI FIFO words. */
 static inline void zizhan_dsi_dcs_short0_words(uint8_t dcs_cmd, uint32_t out_words[2])
 {
+    if (!out_words) {
+        return;
+    }
     out_words[0] = (1u << 31) | (0x05u << 16) | (uint32_t)dcs_cmd;
     out_words[1] = 0u;
 }
@@ -301,6 +315,9 @@ static inline void zizhan_dsi_dcs_short0_words(uint8_t dcs_cmd, uint32_t out_wor
  * matching PongBacklight.cpp's verified 0xc0390003u / 0xff000051u | (wire << 8) format. */
 static inline void zizhan_dsi_dcs_dbv_words(uint32_t dbv_12bit, int swapped_dbv, uint32_t out_words[2])
 {
+    if (!out_words) {
+        return;
+    }
     const uint32_t clamped = dbv_12bit > 0x0fffu ? 0x0fffu : dbv_12bit;
     const uint32_t wire = swapped_dbv ? (((clamped & 0xffu) << 8) | ((clamped >> 8) & 0xffu)) : clamped;
     out_words[0] = 0xc0390003u;

@@ -42,6 +42,9 @@ static inline bool profile_on(void) {
 
 // Returns true when *out holds a value: either the explicit boot arg or the daily default.
 static inline bool arg(const char *name, uint32_t *out, uint32_t daily_value) {
+  if (!name || !out) {
+    return false;
+  }
   if (PE_parse_boot_argn(name, out, sizeof *out)) {
     return true;
   }

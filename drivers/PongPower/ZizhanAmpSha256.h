@@ -20,7 +20,10 @@ static const uint32_t zizhan_amp_sha_k[64]={
     0x5b9cca4fu,0x682e6ff3u,0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,
     0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u};
 static inline uint32_t zizhan_amp_sha_rotr(uint32_t value,unsigned count)
-{return (value>>count)|(value<<(32-count));}
+{
+    count &= 31u;
+    return count ? ((value>>count)|(value<<(32u-count))) : value;
+}
 static void zizhan_amp_sha_compress(uint32_t state[8],const uint8_t block[64])
 {
     uint32_t w[64];
@@ -48,6 +51,13 @@ static void zizhan_amp_sha_compress(uint32_t state[8],const uint8_t block[64])
 }
 static inline void zizhan_amp_sha256(const uint8_t *bytes,size_t length,uint8_t digest[32])
 {
+    if(!digest) {
+        return;
+    }
+    if(!bytes && length > 0u) {
+        memset(digest,0,32u);
+        return;
+    }
     uint32_t state[8]={0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
         0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
     size_t at=0;

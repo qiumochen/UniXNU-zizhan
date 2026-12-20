@@ -134,10 +134,15 @@ static inline uint64_t zizhan_service_start_frame(uint64_t written){
 static inline uint64_t zizhan_service_daemon_start_frame(uint64_t first_written,uint64_t cur_written,
                                                          unsigned cushion_periods){
  const uint64_t fl=zizhan_service_start_frame(first_written);
- if(cur_written<=fl)return fl;
+ if(cur_written<=fl){
+  return fl;
+ }
  const uint64_t newest=cur_written-(cur_written%ZIZHAN_AUDIO_PERIOD_FRAMES);
  const uint64_t back=(uint64_t)cushion_periods*ZIZHAN_AUDIO_PERIOD_FRAMES;
- return newest>=fl+back?newest-back:fl;
+ if(newest<fl||(newest-fl)<back){
+  return fl;
+ }
+ return newest-back;
 }
 /* DU-211: Unattended silence invariant across interrupts, sleep/wake and route
  * changes. Hardware speaker/receiver output is strictly forbidden whenever

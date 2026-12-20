@@ -46,16 +46,27 @@ static inline void zizhan_flow_fail(ZizhanAudioFlow *f,unsigned reason){
 /* Next slot to stage, or -1: running, under the in-flight cap, slot free. */
 static inline int zizhan_flow_claim(const ZizhanAudioFlow *f,uint64_t *frame){
  if(!zizhan_flow_valid(f)||f->phase!=ZizhanFlowRunning||f->inflight>=f->max_inflight||
-    f->slot[f->next_slot].busy)return -1;
+    f->next_slot>=ZizhanFlowSlots||f->slot[f->next_slot].busy){
+  return -1;
+ }
  if(frame){*frame=f->next_frame;}return (int)f->next_slot;
 }
 static inline uint64_t zizhan_flow_slot_address(const ZizhanAudioFlow *f,unsigned slot){
+ if(!zizhan_flow_valid(f)||slot>=ZizhanFlowSlots){
+  return 0ull;
+ }
  return f->base+(uint64_t)ZizhanFlowStride*slot;
 }
 /* Build the WRITE for the claimed slot after the caller staged it. */
 static inline unsigned zizhan_flow_submit(ZizhanAudioFlow *f,unsigned slot,uint64_t now,uint8_t out[512]){
- if(!zizhan_flow_valid(f)||!out||f->phase!=ZizhanFlowRunning||slot!=f->next_slot||f->slot[slot].busy||
-    f->inflight>=f->max_inflight)return 0;
+ if(!zizhan_flow_valid(f)||!out||f->phase!=ZizhanFlowRunning||slot>=ZizhanFlowSlots||
+    slot!=f->next_slot||f->slot[slot].busy||f->inflight>=f->max_inflight){
+  return 0;
+ }
+ if(f->next_frame>UINT64_MAX-(uint64_t)f->frames){
+  zizhan_flow_fail(f,ZizhanFlowBad);
+  return 0;
+ }
  ZizhanFlowSlot *s=&f->slot[slot];memset(&s->write,0,sizeof s->write);
  s->write.address=zizhan_flow_slot_address(f,slot);s->write.handle=f->handle;s->write.bytes=f->bytes;
  uint8_t body[44]={0};zizhan_write_put32(body,(uint32_t)s->write.address);zizhan_write_put32(body+4,(uint32_t)(s->write.address>>32));
@@ -69,18 +80,28 @@ static inline unsigned zizhan_flow_submit(ZizhanAudioFlow *f,unsigned slot,uint6
 }
 static inline void zizhan_flow_send_failed(ZizhanAudioFlow *f){zizhan_flow_fail(f,ZizhanFlowSend);}
 static inline void zizhan_flow_finish_if_drained(ZizhanAudioFlow *f){
- if(f->phase==ZizhanFlowDraining&&!f->inflight)f->phase=ZizhanFlowDone;
+ if(f&&f->phase==ZizhanFlowDraining&&!f->inflight){
+  f->phase=ZizhanFlowDone;
+ }
 }
 /* 1: a DONE returned a slot; 0: not ours or not a completion; -1: failure. */
 static inline int zizhan_flow_receive(ZizhanAudioFlow *f,const uint8_t *data,unsigned bytes,uint64_t now){
- if(!zizhan_flow_valid(f)||!data||(f->phase!=ZizhanFlowRunning&&f->phase!=ZizhanFlowDraining))return 0;
+ if(!zizhan_flow_valid(f)||!data||(f->phase!=ZizhanFlowRunning&&f->phase!=ZizhanFlowDraining)){
+  return 0;
+ }
  GprPacket p;if(gpr_decode(data,bytes,&p)!=GprOk){return 0;}
  for(unsigned i=0;i<ZizhanFlowSlots;++i){ZizhanFlowSlot *s=&f->slot[i];
   if(!s->busy||s->write.token!=p.token){continue;}
   const int r=zizhan_write_receive(&s->write,data,bytes);
   if(r<0){zizhan_flow_fail(f,ZizhanFlowRemote);return -1;}
   if(r==1){const uint64_t took=now>=s->write.began_us?now-s->write.began_us:0;if(took>f->peak_us){f->peak_us=took;}
-   s->busy=0;--f->inflight;++f->completed;f->confirmed_frames+=f->frames;zizhan_flow_finish_if_drained(f);}
+   s->busy=0;
+   if(f->inflight>0u){
+    --f->inflight;
+   }
+   ++f->completed;
+   f->confirmed_frames=(f->confirmed_frames>UINT64_MAX-(uint64_t)f->frames)?UINT64_MAX:(f->confirmed_frames+f->frames);
+   zizhan_flow_finish_if_drained(f);}
   return r;
  }
  return 0;

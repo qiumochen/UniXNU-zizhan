@@ -17,7 +17,10 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[3]
 
-PRIVATE_RE = re.compile(r"(/Users/[A-Za-z0-9._-]+|192\.168\.31\.\d+)")
+# Host Task #44: every 192.168.x.y address is a private LAN address of the owner's network (the old rule only
+# knew the single 192.168.31 subnet, so a leak from any other subnet passed), and a Windows profile path leaks
+# the account name just like /Users/<name>.
+PRIVATE_RE = re.compile(r"(/Users/[A-Za-z0-9._-]+|192\.168\.\d{1,3}\.\d{1,3}|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)")
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)")
 
 
@@ -25,6 +28,37 @@ def _git_ls_files(*patterns: str) -> list[str]:
     cmd = ["git", "-C", str(REPO), "ls-files", *patterns]
     out = subprocess.check_output(cmd, text=True, timeout=20)
     return [ln for ln in out.splitlines() if ln.strip()]
+
+
+class TestPrivateRuleSelf(unittest.TestCase):
+    """The leak rule itself: it must catch the shapes that leak and stay quiet on harmless text."""
+
+    def test_private_re_catches_leak_shapes(self) -> None:
+        leaks = [
+            "/Users/someone/projects/x",
+            "see /Users/a.b-c_d/Library",
+            "ssh root@192.168.31.7",
+            "http://192.168.1.23:8089/status",
+            "host=192.168.0.1",
+            "192.168.255.254",
+            "C:\\Users\\someone\\Desktop\\x",
+        ]
+        for text in leaks:
+            self.assertIsNotNone(PRIVATE_RE.search(text), text)
+
+    def test_private_re_ignores_harmless_text(self) -> None:
+        harmless = [
+            "/private/var/mobile/Library",
+            "active/home/sb/cc_ori=4",
+            "10.0.0.2",
+            "203.0.113.9",
+            "192.168",
+            "version 192.168.x",
+            "Users of the tool",
+            "/Users",
+        ]
+        for text in harmless:
+            self.assertIsNone(PRIVATE_RE.search(text), text)
 
 
 class TestRepoHygiene(unittest.TestCase):

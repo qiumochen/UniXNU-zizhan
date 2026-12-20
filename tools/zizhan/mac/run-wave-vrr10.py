@@ -15,11 +15,13 @@ Safety invariants:
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.util
 import inspect
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -27,6 +29,25 @@ import urllib.request
 
 WT = Path(__file__).resolve().parents[3]
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _write_json_atomic(path: Path, obj: object) -> None:
+    """Same-directory temp file + os.replace: a kill/timeout mid-write never leaves a truncated summary."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 VRR_APPS: tuple[str, ...] = (
     "bundle:com.apple.mobilesafari",
@@ -75,12 +96,21 @@ class VrrClient:
         )
         try:
             with OPENER.open(r, timeout=timeout or self.timeout) as resp:
-                self.consec_fail = 0
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as e:
+                status, body = resp.status, resp.read()
+            # A response only counts as a success after the full body arrives: resetting the
+            # breaker when the headers arrive would hide a device that always drops mid-body.
             self.consec_fail = 0
-            return e.code, e.read()
-        except OSError as e:
+            return status, body
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except (OSError, http.client.HTTPException):
+                body = b""
+            self.consec_fail = 0
+            return e.code, body
+        except (OSError, http.client.HTTPException) as e:
+            # IncompleteRead / BadStatusLine / ... are not OSError, but still mean the
+            # connection failed and must feed the circuit breaker instead of crashing the wave.
             self.consec_fail += 1
             if check_breaker and self.consec_fail >= self.max_consec_fail:
                 raise RuntimeError(f"circuit_breaker:{self.consec_fail}_consecutive_connection_failures:{e}") from e
@@ -119,7 +149,7 @@ class VrrClient:
     def shot(self, dest: Path, *, scale: int = 2) -> int:
         q = urllib.parse.urlencode({"panel": "inner", "scale": str(scale), "format": "png"})
         c, data = self.req("GET", f"/api/screenshot?{q}", timeout=20.0)
-        if c == 200 and data:
+        if c == 200 and data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 64:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
             return len(data)
@@ -143,7 +173,7 @@ class VrrClient:
                     if not data or not ns or int(ns) <= seq:
                         break
                     seq = int(ns)
-            except Exception:
+            except (OSError, http.client.HTTPException):
                 break
         blob = b"".join(chunks)
         dest.write_bytes(blob)
@@ -251,12 +281,68 @@ def run_wave_vrr10(
     reboot_android: bool = False,
     strict_compositor_stall: bool = True,
 ) -> dict:
+    """Run the wave; an unexpected runner error still leaves an explicit FAIL `summary.json`."""
     shots_dir = out_dir / "shots"
     shots_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
+    series: list[dict[str, object]] = []
+    abort_reason = ""
+    klog_bytes = 0
+    try:
+        return _run_wave_vrr10_steps(
+            cli,
+            out_dir,
+            shots_dir,
+            series,
+            t0=t0,
+            rounds=rounds,
+            idle_dwell_s=idle_dwell_s,
+            active_swipes=active_swipes,
+            sleep_every=sleep_every,
+            sleep_s=sleep_s,
+            reboot_android=reboot_android,
+            strict_compositor_stall=strict_compositor_stall,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed with a written verdict
+        rep = {
+            "schema": "zizhan-wave-vrr10-v1",
+            "wave": out_dir.name,
+            "rounds_completed": len(series),
+            "rounds_target": rounds,
+            "klog_bytes": klog_bytes,
+            "vrr_health": None,
+            "strict_compositor_stall": bool(strict_compositor_stall),
+            "compositor_stall": None,
+            "gpu_window_slots": None,
+            "safari_sync_guard": None,
+            "failure_reasons": [f"runner_error:{type(exc).__name__}"],
+            "abort_reason": f"runner_error:{type(exc).__name__}",
+            "error": repr(exc),
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "series": series,
+            "ok": False,
+        }
+        _write_json_atomic(out_dir / "summary.json", rep)
+        return rep
+
+
+def _run_wave_vrr10_steps(
+    cli: VrrClient,
+    out_dir: Path,
+    shots_dir: Path,
+    series: list[dict[str, object]],
+    *,
+    t0: float,
+    rounds: int,
+    idle_dwell_s: float,
+    active_swipes: int,
+    sleep_every: int,
+    sleep_s: float,
+    reboot_android: bool,
+    strict_compositor_stall: bool,
+) -> dict:
     cli.req("POST", "/api/keepalive?seconds=1800")
     ensure_unlocked(cli, settle_s=min(1.5, idle_dwell_s))
-    series: list[dict[str, object]] = []
     abort_reason = ""
 
     for r in range(1, rounds + 1):
@@ -345,7 +431,7 @@ def run_wave_vrr10(
             and not stall_failed
         ),
     }
-    (out_dir / "summary.json").write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_json_atomic(out_dir / "summary.json", rep)
     return rep
 
 

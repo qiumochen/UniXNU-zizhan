@@ -38,7 +38,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, Callable
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 EXPECTED_ROTATION_SEQ = [4, 1, 3, 2, 4]
@@ -102,7 +102,9 @@ WAVE3_REQUIRED_PNGS: tuple[str, ...] = (
 RE_IMX766_IFE0_LOCK = re.compile(
     r"IMX766\s+C-PHY\s+LOCKED\b[^\n]*\bife0=1\b(?:[^\n]*\bwm24=(0x[0-9a-fA-F]+))?"
 )
-RE_ATTENDED_NAME = re.compile(r"(?:^|[-_])attended(?:$|[-_])", re.IGNORECASE)
+# `.` also ends the token so a packed `<name>-attended.img` is recognised (only directories and `.img`
+# files are inspected, so sidecar `*-attended.log` / `.txt` files stay ignored).
+RE_ATTENDED_NAME = re.compile(r"(?:^|[-_])attended(?:$|[-_.])", re.IGNORECASE)
 RE_POST_FREEZE_TAG = re.compile(
     r"(?:^|[-_])(v6[0-9]|v[7-9][0-9]|phase(?:8[5-9]|9\d|\d{3}))(?:$|[-_])",
     re.IGNORECASE,
@@ -1115,19 +1117,29 @@ APPROVED_ATTENDED_MANIFESTS: tuple[str, ...] = (
 
 
 def _find_valid_attended_manifest(entry: Path) -> str | None:
-    """Return the matched canonical manifest filename if `entry` is a directory with valid non-empty JSON."""
-    if not entry.is_dir():
+    """Return the matched canonical manifest filename if `entry` is a real directory holding a valid manifest.
+
+    Host Task #43 hardening: the package directory and the manifest must be real, non-symlink filesystem
+    entries (a symlink could borrow a valid JSON from anywhere else to forge a gate signature), and a
+    manifest that is undecodable, absurdly nested or not a non-empty JSON object is simply "no manifest"
+    instead of an exception that aborts the whole audit.
+    """
+    try:
+        if entry.is_symlink() or not entry.is_dir():
+            return None
+    except OSError:
         return None
     for rel in APPROVED_ATTENDED_MANIFESTS:
         mp = entry / rel
-        if not mp.is_file():
-            continue
         try:
+            if mp.is_symlink() or not mp.is_file():
+                continue
             raw = mp.read_text(encoding="utf-8").strip()
             if not raw:
                 continue
             parsed = json.loads(raw)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
+            # ValueError covers JSONDecodeError and UnicodeDecodeError.
             continue
         if isinstance(parsed, dict) and len(parsed) > 0:
             return rel
@@ -1161,8 +1173,8 @@ def audit_out_dir(
 
     for entry in sorted(out_dir.iterdir(), key=lambda p: p.name):
         name = entry.name
-        if "unattended" in name.lower():
-            continue
+        # `unattended` never matches RE_ATTENDED_NAME (no separator before `attended`), so no blanket
+        # substring skip is needed; a skip would let `x-unattended-y-attended` slip past the freeze.
         if not RE_ATTENDED_NAME.search(name):
             continue
         if not entry.is_dir() and entry.suffix.lower() != ".img":
@@ -1222,6 +1234,28 @@ def audit_out_dir(
     }
 
 
+def _guarded_wave_audit(tag: str, wave_dir: Path, run: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run one wave audit; an unexpected exception (e.g. a poisoned `crash_count: "x"` in a hand-edited or
+    half-written artifact) becomes an explicit MACHINE_FAIL blocking failure instead of a Traceback that
+    leaves the unattended caller with no verdict JSON at all. Always fails closed."""
+    try:
+        return run()
+    except Exception as exc:  # noqa: BLE001 - fail closed with the exception type, never swallow silently
+        detail = f"{type(exc).__name__}:{str(exc)[:120]}".replace("\n", " ")
+        return {
+            "ok": False,
+            "dir_name": Path(wave_dir).name,
+            "checks": {},
+            "blocking_failures": [f"{tag}:audit_internal_error:{detail}"],
+            "visual_review_pngs": [],
+            # Host Task #36 observation fields keep their legacy-default shape so report/Markdown consumers
+            # see the same schema for a wave whose audit could not run.
+            "live_window_probe": _summarize_live_window_probe(None),
+            "cfsz_negotiation_hits": 0,
+            "cfsz_negotiation": {"klog_found": False, "cfsz_negotiation_hits": 0, "cfsz_distinct_replies": []},
+        }
+
+
 def audit_delivery_gate(
     *,
     wave_obs15_16: Path,
@@ -1235,9 +1269,19 @@ def audit_delivery_gate(
     """Run complete read-only Carbon delivery-gate machine audit across all supplied waves."""
     tl_mod = audio_timeline_mod or _load_audio_timeline_module()
 
-    w1 = audit_wave_obs15_16(wave_obs15_16, audio_timeline_mod=tl_mod)
-    w2 = audit_wave_delivery(wave_delivery, audio_timeline_mod=tl_mod)
-    w3 = audit_wave_cam(wave_cam, audio_timeline_mod=tl_mod) if wave_cam is not None else None
+    w1 = _guarded_wave_audit(
+        "wave1_obs15_16",
+        wave_obs15_16,
+        lambda: audit_wave_obs15_16(wave_obs15_16, audio_timeline_mod=tl_mod),
+    )
+    w2 = _guarded_wave_audit(
+        "wave2_delivery", wave_delivery, lambda: audit_wave_delivery(wave_delivery, audio_timeline_mod=tl_mod)
+    )
+    w3 = (
+        _guarded_wave_audit("wave3_cam", wave_cam, lambda: audit_wave_cam(wave_cam, audio_timeline_mod=tl_mod))
+        if wave_cam is not None
+        else None
+    )
     out_rep = (
         audit_out_dir(out_dir, freeze_since=freeze_since, allowed_attended=allowed_attended)
         if out_dir is not None

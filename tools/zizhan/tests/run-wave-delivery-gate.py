@@ -2260,5 +2260,203 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertIn("bilibili_aspect_ratio_invalid", verdict["reasons"])
 
 
+    # ---- Host Task #43: Home Bar orientation detector + cold-launch poll boundaries -----------------------
+
+    @staticmethod
+    def _homebar_buf(w: int, h: int, *, bg: int = 245, pill: int = 0, edges: tuple[str, ...] = ()) -> bytearray:
+        buf = bytearray([bg, bg, bg] * (w * h))
+        for edge in edges:
+            if edge == "bottom":
+                _fill_rect(buf, w, int(0.39 * w), h - 7, int(0.61 * w), h - 4, (pill, pill, pill))
+            elif edge == "top":
+                _fill_rect(buf, w, int(0.39 * w), 4, int(0.61 * w), 7, (pill, pill, pill))
+            elif edge == "left":
+                _fill_rect(buf, w, 3, int(0.30 * h), 6, int(0.70 * h), (pill, pill, pill))
+            elif edge == "right":
+                _fill_rect(buf, w, w - 6, int(0.30 * h), w - 3, int(0.70 * h), (pill, pill, pill))
+            else:
+                raise AssertionError(edge)
+        return buf
+
+    def test_phase43_home_bar_detector_four_edges_and_sideways_matrix(self) -> None:
+        w, h = 270, 240
+        edge_of = {1: "bottom", 2: "top", 3: "left", 4: "right"}
+        perp = {"bottom": ("left", "right"), "top": ("left", "right"), "left": ("top", "bottom"), "right": ("top", "bottom")}
+        opposite = {"bottom": "top", "top": "bottom", "left": "right", "right": "left"}
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for ori, want in edge_of.items():
+                # pill exactly on the expected edge: upright, never sideways
+                p = d / f"ori{ori}-ok.png"
+                _write_rgb_png(p, w, h, self._homebar_buf(w, h, edges=(want,)))
+                r = self.mod.detect_home_bar_orientation(p, expected_ori=ori)
+                self.assertTrue(r["ok"], r)
+                self.assertEqual(r["edge"], want, (ori, r))
+                self.assertTrue(r["upright_ok"] and not r["sideways_detected"], (ori, r))
+                self.assertGreaterEqual(r["scores"][want], 60.0)
+                # pill on either perpendicular edge: 90-degree sideways, must be blocked
+                for bad in perp[want]:
+                    pb = d / f"ori{ori}-{bad}.png"
+                    _write_rgb_png(pb, w, h, self._homebar_buf(w, h, edges=(bad,)))
+                    rb = self.mod.detect_home_bar_orientation(pb, expected_ori=ori)
+                    self.assertEqual(rb["edge"], bad, (ori, bad, rb))
+                    self.assertTrue(rb["sideways_detected"] and not rb["upright_ok"], (ori, bad, rb))
+                # pill on the opposite edge: 180-degree flipped, not "sideways" but still not upright
+                po = d / f"ori{ori}-opposite.png"
+                _write_rgb_png(po, w, h, self._homebar_buf(w, h, edges=(opposite[want],)))
+                ro = self.mod.detect_home_bar_orientation(po, expected_ori=ori)
+                self.assertEqual(ro["edge"], opposite[want], (ori, ro))
+                self.assertFalse(ro["sideways_detected"])
+                self.assertFalse(ro["upright_ok"], (ori, ro))
+            # dark pill on a dark app still carries enough contrast only above the 60 threshold
+            p_hi = d / "contrast-65.png"
+            _write_rgb_png(p_hi, w, h, self._homebar_buf(w, h, bg=65, edges=("left",)))
+            self.assertEqual(self.mod.detect_home_bar_orientation(p_hi, expected_ori=1)["edge"], "left")
+            p_lo = d / "contrast-55.png"
+            _write_rgb_png(p_lo, w, h, self._homebar_buf(w, h, bg=55, edges=("left",)))
+            r_lo = self.mod.detect_home_bar_orientation(p_lo, expected_ori=1)
+            self.assertEqual(r_lo["edge"], "none")
+            self.assertFalse(r_lo["sideways_detected"])
+            # an unknown expected orientation falls back to the bottom edge instead of raising
+            for odd in (0, 9, -1):
+                self.assertEqual(self.mod.detect_home_bar_orientation(d / "ori1-ok.png", expected_ori=odd)["expected_edge"], "bottom")
+
+    def test_phase43_home_bar_detector_does_not_false_positive(self) -> None:
+        import random
+
+        w, h = 270, 240
+        rng = random.Random(4301)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            def _check(name: str, buf: bytearray) -> dict:
+                p = d / name
+                _write_rgb_png(p, w, h, buf)
+                r = self.mod.detect_home_bar_orientation(p, expected_ori=1)
+                self.assertTrue(r["ok"], r)
+                self.assertEqual(r["edge"], "none", (name, r))
+                self.assertFalse(r["sideways_detected"], (name, r))
+                self.assertTrue(r["upright_ok"], (name, r))
+                return r
+
+            # all black / all white frames: no pill anywhere
+            _check("black.png", bytearray(w * h * 3))
+            _check("white.png", bytearray([255]) * (w * h * 3))
+            # full-length bright strips along every edge (a bright bezel / toolbar): same colour in the centre and
+            # the wings, so zero pill contrast
+            strips = bytearray([30, 30, 30] * (w * h))
+            _fill_rect(strips, w, 0, 0, 12, h, (250, 250, 250))
+            _fill_rect(strips, w, w - 12, 0, w, h, (250, 250, 250))
+            _fill_rect(strips, w, 0, 0, w, 12, (250, 250, 250))
+            _fill_rect(strips, w, 0, h - 12, w, h, (250, 250, 250))
+            _check("bright-strips.png", strips)
+            # uniform random noise over the whole frame
+            _check("noise.png", bytearray(rng.randrange(256) for _ in range(w * h * 3)))
+            # bright noisy band along every edge over a gray interior (video grain / checkerboard edges)
+            noisy = bytearray([128, 128, 128] * (w * h))
+            for y in range(h):
+                for x in range(w):
+                    if x < 18 or x >= w - 18 or y < 18 or y >= h - 18:
+                        v = 150 + rng.randrange(106)
+                        o = (y * w + x) * 3
+                        noisy[o : o + 3] = bytes((v, v, v))
+            _check("noisy-bright-edges.png", noisy)
+
+    def test_phase43_home_bar_detector_bad_inputs_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            tiny = d / "tiny.png"
+            _write_rgb_png(tiny, 99, 99, bytearray([200, 200, 200] * (99 * 99)))
+            r = self.mod.detect_home_bar_orientation(tiny, expected_ori=1)
+            self.assertFalse(r["ok"])
+            self.assertTrue(r["error"].startswith("too_small"), r)
+            self.assertFalse(r["upright_ok"] or r["sideways_detected"])
+            junk = d / "junk.png"
+            junk.write_bytes(b"not a png at all")
+            rj = self.mod.detect_home_bar_orientation(junk, expected_ori=1)
+            self.assertFalse(rj["ok"])
+            self.assertTrue(rj["error"].startswith("decode_error"), rj)
+            self.assertFalse(rj["upright_ok"])
+            rm = self.mod.detect_home_bar_orientation(d / "missing.png", expected_ori=1)
+            self.assertFalse(rm["ok"])
+            self.assertFalse(rm["upright_ok"])
+
+    def test_phase43_cold_poll_boundaries(self) -> None:
+        self.assertEqual(self.mod.COLD_POLL_MAX_S, {"wechat": 24.0, "notes": 15.0})
+        black = {"ok": False}
+        ready = {"ok": True}
+
+        def _run(slug: str, ready_at: int | None, **kw):
+            calls: list[str] = []
+            sleeps: list[float] = []
+
+            def cap(name: str):
+                calls.append(name)
+                return Path(name), dict(ready if ready_at is not None and len(calls) >= ready_at else black)
+
+            out = self.mod.wait_for_app_ready(idx=3, slug=slug, capture_fn=cap, sleep_fn=lambda s: sleeps.append(float(s)), **kw)
+            return out, calls, sleeps
+
+        # ready on the first frame: no polling at all
+        (_, info, elapsed, polls), calls, sleeps = _run("notes", 1, initial_dwell_s=2.5)
+        self.assertTrue(info["ok"])
+        self.assertEqual((polls, elapsed, len(calls), sleeps), (0, 2.5, 1, [2.5]))
+        # ready on the very last poll still inside the cap: 2.5 + 5 * 2.5 == 15.0 s
+        (_, info, elapsed, polls), calls, sleeps = _run("notes", 6, initial_dwell_s=2.5)
+        self.assertTrue(info["ok"])
+        self.assertEqual((polls, elapsed), (5, 15.0))
+        self.assertAlmostEqual(sum(sleeps), 15.0, places=6)
+        self.assertEqual(calls[-1], "01-app-03-notes-poll5.png")
+        # one frame later is past the cap: stays black, never waits beyond 15.0 s
+        (_, info, elapsed, polls), calls, sleeps = _run("notes", 7, initial_dwell_s=2.5)
+        self.assertFalse(info["ok"])
+        self.assertEqual((polls, elapsed, len(calls)), (5, 15.0, 6))
+        self.assertLessEqual(sum(sleeps), 15.0 + 1e-6)
+        # a step that does not divide the window is truncated so the cap is never exceeded
+        (_, info, elapsed, polls), calls, sleeps = _run("notes", None, initial_dwell_s=2.5, poll_step_s=4.0)
+        self.assertEqual(elapsed, 15.0)
+        self.assertEqual(sleeps, [2.5, 4.0, 4.0, 4.0, 0.5])
+        # WeChat keeps its own 24 s window; an app outside the table gets exactly one retry
+        (_, info, elapsed, polls), calls, sleeps = _run("wechat", None, initial_dwell_s=6.5)
+        self.assertEqual(elapsed, 24.0)
+        self.assertLessEqual(sum(sleeps), 24.0 + 1e-6)
+        (_, info, elapsed, polls), calls, sleeps = _run("safari", None, initial_dwell_s=2.5)
+        self.assertEqual((polls, elapsed, len(calls)), (1, 5.0, 2))
+        self.assertEqual(calls[-1], "01-app-03-safari-retry.png")
+        # an initial dwell already past the cap degrades to the single retry, not an unbounded loop
+        (_, info, elapsed, polls), calls, sleeps = _run("notes", None, initial_dwell_s=16.0)
+        self.assertEqual((polls, elapsed, len(calls)), (1, 18.5, 2))
+        # an explicit max_poll_s=0 disables the table for that call
+        (_, info, elapsed, polls), calls, sleeps = _run("wechat", None, initial_dwell_s=6.5, max_poll_s=0.0)
+        self.assertEqual((polls, len(calls)), (1, 2))
+
+
+    def test_phase46_is_bili_feed_ready_never_indexes_past_a_small_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for w, h in ((1, 1), (2, 3), (3, 3), (4, 2), (5, 7), (8, 8), (64, 4)):
+                p = d / f"tiny-{w}x{h}.png"
+                _write_rgb_png(p, w, h, bytearray([200, 40, 90] * (w * h)))
+                r = self.mod.is_bili_feed_ready(p)
+                self.assertIn("ready", r, (w, h))
+                self.assertIsInstance(r["ready"], bool, (w, h))
+            r1 = self.mod.is_bili_feed_ready(d / "tiny-1x1.png")
+            self.assertFalse(r1["ready"])
+            self.assertTrue(r1["error"].startswith("roi_outside_image"), r1)
+            # unchanged behaviour on a normal frame: a colourful feed card area is ready, a flat splash is not
+            w, h = 270, 240
+            colourful = bytearray([245, 245, 245] * (w * h))
+            for y in range(h):
+                for x in range(w):
+                    off = (y * w + x) * 3
+                    colourful[off : off + 3] = bytes(((x * 19) % 256, (y * 5) % 256, (x * y) % 256))
+            p_c = d / "colourful.png"
+            _write_rgb_png(p_c, w, h, colourful)
+            self.assertTrue(self.mod.is_bili_feed_ready(p_c)["ready"])
+            p_f = d / "flat.png"
+            _write_rgb_png(p_f, w, h, bytearray([30, 30, 30] * (w * h)))
+            self.assertFalse(self.mod.is_bili_feed_ready(p_f)["ready"])
+
+
 if __name__ == "__main__":
     unittest.main()

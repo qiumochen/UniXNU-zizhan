@@ -133,6 +133,9 @@ static bool ufsBuildPrdt (uint64_t dmaBasePhys, uint32_t subOffset, uint32_t dat
 static IOReturn hostSubmitAt (uint32_t direction, uint32_t subOffset, uint32_t dataBytes,
                               uint32_t timeoutUs, uint32_t *ocs)
 {
+  if (!ocs) {
+    return kIOReturnBadArgument;
+  }
   *ocs = 15;
   const uint32_t maxBytes = ufsMaxTransferBytes ();
   if (!timeoutUs || subOffset > kDataMax || dataBytes > kDataMax - subOffset ||
@@ -303,6 +306,9 @@ static IOReturn hostScsiDirAt (uint8_t lun, const uint8_t *cdb, unsigned cdbLeng
                                uint32_t subOffset, uint32_t dataBytes,
                                uint32_t timeoutUs, uint32_t *scsiStatus)
 {
+  if (!scsiStatus) {
+    return kIOReturnBadArgument;
+  }
   *scsiStatus = 0xffff;
   const uint32_t maxBytes = ufsMaxTransferBytes ();
   if (!cdb || !cdbLength || cdbLength > 16 || subOffset > kDataMax ||
@@ -386,6 +392,9 @@ static IOReturn hostScsiDir (uint8_t lun, const uint8_t *cdb, unsigned cdbLength
 static IOReturn hostScsi (uint8_t lun, const uint8_t *cdb, unsigned cdbLength, bool toHost, uint32_t dataBytes,
                           uint32_t timeoutUs, uint32_t *scsiStatus)
 {
+  if (!scsiStatus) {
+    return kIOReturnBadArgument;
+  }
   if (dataBytes && !toHost) { *scsiStatus = 0xffff; return kIOReturnBadArgument; }
   return hostScsiDir (lun, cdb, cdbLength, dataBytes ? 2U : 0U, dataBytes, timeoutUs, scsiStatus);
 }

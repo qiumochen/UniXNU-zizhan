@@ -38,6 +38,7 @@ CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
 
 static char vendor[32] = "Murata";
 static pthread_once_t g_bt_vendor_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_bt_diag_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void read_vendor_once(void)
 {
@@ -117,7 +118,10 @@ static const char *script_for(const char *path)
                       (n > 17 && strcmp(path + n - 17, ".deepsleep.script") == 0);
     const int serve = (boot || other) && script_mode > 0 && script_mode < 4;
     static int logged;
-    if (logged++ < 16) {
+    pthread_mutex_lock(&g_bt_diag_lock);
+    const int show = logged++ < 16;
+    pthread_mutex_unlock(&g_bt_diag_lock);
+    if (show) {
         fprintf(stderr, "Zizhan BT: script path %s -> %s\n", path, serve ? "served" : "absent");
     }
     if (!serve) {
@@ -144,7 +148,10 @@ static FILE *bt_fopen(const char *path, const char *mode)
         return fopen(path, mode);
     }
     static int runs;
-    if (runs++ < 24) {
+    pthread_mutex_lock(&g_bt_diag_lock);
+    const int show = runs++ < 24;
+    pthread_mutex_unlock(&g_bt_diag_lock);
+    if (show) {
         fprintf(stderr, "Zizhan BT: running %s (mode %d)\n", strrchr(path, '/') + 1, script_mode);
     }
     return fmemopen((void *)(uintptr_t)script, strlen(script), "r");
@@ -226,10 +233,16 @@ static int bt_env_enabled(const char *name)
 
 static void bt_hci_log(const char *dir, const void *buf, ssize_t n)
 {
-    if (!bt_hci_log_enabled || n <= 0 || bt_hci_logged >= 600) {
+    if (!__atomic_load_n(&bt_hci_log_enabled, __ATOMIC_ACQUIRE) || n <= 0 || !buf) {
+        return;
+    }
+    pthread_mutex_lock(&g_bt_diag_lock);
+    if (bt_hci_logged >= 600) {
+        pthread_mutex_unlock(&g_bt_diag_lock);
         return;
     }
     bt_hci_logged++;
+    pthread_mutex_unlock(&g_bt_diag_lock);
     const uint8_t *b = buf;
     char line[3 * 24 + 1];
     int k = 0;
@@ -252,7 +265,7 @@ static int bt_is_vendor_cmd(const void *buf, ssize_t n)
 {
     const uint8_t *b = buf;
     /* bt-46: also LE commands (OGF 0x08, opcode high byte 0x20..0x23): "Read LE Advertising TX power failed 0x2c8". */
-    return n >= 4 && b[0] == 0x01 && (b[2] >= 0xfc || (b[2] >= 0x20 && b[2] <= 0x23));
+    return buf && n >= 4 && b[0] == 0x01 && (b[2] >= 0xfc || (b[2] >= 0x20 && b[2] <= 0x23));
 }
 static ssize_t bt_write(int fd, const void *buf, size_t n)
 {
@@ -274,7 +287,9 @@ static ssize_t bt_write(int fd, const void *buf, size_t n)
     ssize_t r = write(fd, buf, n);
     if (fd >= 0 && fd == cur_tx && bt_is_vendor_cmd(buf, r)) {
         bt_hci_log("tx", buf, r);
+        pthread_mutex_lock(&g_bt_diag_lock);
         bt_rx_follow = 4;
+        pthread_mutex_unlock(&g_bt_diag_lock);
     }
     return r;
 }
@@ -282,8 +297,16 @@ static ssize_t bt_read(int fd, void *buf, size_t n)
 {
     ssize_t r = read(fd, buf, n);
     int cur_rx = __atomic_load_n(&bt_virt_rx_fd, __ATOMIC_ACQUIRE);
-    if (fd >= 0 && fd == cur_rx && r > 0 && bt_rx_follow > 0) {
-        bt_rx_follow--;
+    int follow = 0;
+    if (fd >= 0 && fd == cur_rx && r > 0) {
+        pthread_mutex_lock(&g_bt_diag_lock);
+        if (bt_rx_follow > 0) {
+            bt_rx_follow--;
+            follow = 1;
+        }
+        pthread_mutex_unlock(&g_bt_diag_lock);
+    }
+    if (follow) {
         bt_hci_log("rx", buf, r);
     }
     return r;
@@ -513,10 +536,16 @@ static void *bt_vse_watch(void *arg)
 static unsigned bt_oi_lines;
 static void bt_oi_log(const char *fmt, ...)
 {
-    if (!fmt || bt_oi_lines >= 600) {
+    if (!fmt) {
+        return;
+    }
+    pthread_mutex_lock(&g_bt_diag_lock);
+    if (bt_oi_lines >= 600) {
+        pthread_mutex_unlock(&g_bt_diag_lock);
         return;
     }
     bt_oi_lines++;
+    pthread_mutex_unlock(&g_bt_diag_lock);
     char out[512];
     size_t k = 0;
     va_list ap;
@@ -624,9 +653,10 @@ __attribute__((constructor)) static void bt_transport(void)
     fprintf(stderr, "Zizhan BT: bluetoothd BT_HCI_TRANSPORT=%s\n", name);
     const int oilog_on = bt_env_enabled("ZIZHAN_BT_OILOG") ||
                          bt_has_bootarg_flag(args, "zizhan_bt_oilog=1");
-    bt_hci_log_enabled = oilog_on ||
-                         bt_env_enabled("ZIZHAN_BT_HCILOG") ||
-                         bt_has_bootarg_flag(args, "zizhan_bt_hcilog=1");
+    const int hci_log_on = oilog_on ||
+                           bt_env_enabled("ZIZHAN_BT_HCILOG") ||
+                           bt_has_bootarg_flag(args, "zizhan_bt_hcilog=1");
+    __atomic_store_n(&bt_hci_log_enabled, hci_log_on, __ATOMIC_RELEASE);
     if (oilog_on) {
         bt_oi_hook();
     }

@@ -7873,6 +7873,7 @@ static IMP gOrigBiliDelSuppOri = NULL;
 static IMP gOrigBiliVcSuppOri = NULL;
 static IMP gOrigBiliSceneReqGeom = NULL;
 static atomic_bool gBiliCompatDone = false;
+static pthread_mutex_t gSwizzleInstallLock = PTHREAD_MUTEX_INITIALIZER;
 
 static BOOL zizhan_bili_force_sample_buffer_yes(id self, SEL _cmd) {
     (void)self;
@@ -8024,15 +8025,21 @@ static void zizhan_bili_scene_req_geom(id self, SEL _cmd, id prefs, id handler) 
 }
 
 static void zizhan_swizzle_release_imp(Method m, IMP replacement, IMP *orig_slot) {
-    if (!m || !orig_slot || __atomic_load_n(orig_slot, __ATOMIC_ACQUIRE)) {
+    if (!m || !orig_slot) {
         return;
     }
-    IMP prev = method_getImplementation(m);
-    if (!prev || prev == replacement) {
+    if (__atomic_load_n(orig_slot, __ATOMIC_ACQUIRE)) {
         return;
     }
-    __atomic_store_n(orig_slot, prev, __ATOMIC_RELEASE);
-    (void)method_setImplementation(m, replacement);
+    pthread_mutex_lock(&gSwizzleInstallLock);
+    if (!__atomic_load_n(orig_slot, __ATOMIC_ACQUIRE)) {
+        IMP prev = method_getImplementation(m);
+        if (prev && prev != replacement) {
+            __atomic_store_n(orig_slot, prev, __ATOMIC_RELEASE);
+            (void)method_setImplementation(m, replacement);
+        }
+    }
+    pthread_mutex_unlock(&gSwizzleInstallLock);
 }
 
 static void zizhan_bili_compat_policy(void) {

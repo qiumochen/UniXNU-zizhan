@@ -37,9 +37,26 @@ inline void put64 (uint8_t *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = 
 inline uint32_t get32 (const uint8_t *p) { uint32_t v = 0; for (int i = 3; i >= 0; --i) v = (v << 8) | p[i]; return v; }
 inline uint64_t get64 (const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = (v << 8) | p[i]; return v; }
 
-inline uint64_t bitmapBlocks (uint64_t pages) { return (pages + 8ULL * kBlock - 1) / (8ULL * kBlock); }
-inline uint64_t windowBlocks (uint64_t pages) { return 1 + bitmapBlocks (pages) + pages; }
-inline uint64_t pageBlock (uint64_t pages, uint64_t index) { return 1 + bitmapBlocks (pages) + index; }
+inline uint64_t bitmapBlocks (uint64_t pages) { return pages ? (pages - 1ULL) / (8ULL * kBlock) + 1ULL : 0ULL; }
+inline uint64_t windowBlocks (uint64_t pages)
+{
+  const uint64_t bitmap = bitmapBlocks (pages);
+  if (pages > UINT64_MAX - 1ULL - bitmap) {
+    return 0ULL;
+  }
+  return 1ULL + bitmap + pages;
+}
+inline uint64_t pageBlock (uint64_t pages, uint64_t index)
+{
+  if (index >= pages) {
+    return 0ULL;
+  }
+  const uint64_t bitmap = bitmapBlocks (pages);
+  if (bitmap > UINT64_MAX - 1ULL - index) {
+    return 0ULL;
+  }
+  return 1ULL + bitmap + index;
+}
 
 inline void encodeHeader (uint8_t block[kBlock], uint64_t pages, const uint8_t seed[32], uint64_t generation)
 {
@@ -71,14 +88,23 @@ struct Overlay {
   bool readOnly = true, active = false;
   int header = -1;                 // checkHeader result at open
 
-  bool has (uint64_t i) const { return bitmap[i >> 3] >> (i & 7) & 1; }
+  bool has (uint64_t i) const
+  {
+    if (!bitmap || !pages) {
+      return false;
+    }
+    const uint64_t bitmapBytes = bitmapBlocks (pages) * kBlock;
+    return (i >> 3) < bitmapBytes && ((bitmap[i >> 3] >> (i & 7)) & 1) != 0;
+  }
 
   // `readOnly`: never write; a stale or blank window is reported (Blank) and left alone. Otherwise it is initialised: bitmap
   // first, header last, so a tear leaves no valid header.
   template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
-    if (!pages || !bitmap) return Open::Failed;
+    if (!pages || !bitmap || !seed || !windowBlocks (pages)) {
+      return Open::Failed;
+    }
     uint64_t bb = bitmapBlocks (pages);
     /* Reuse caller's bitmap buffer for header I/O and zero-block writes to keep 8 KiB off the 16 KiB kernel stack. */
     if (!ops.read (0, 1, bitmap)) return Open::Failed;
@@ -87,7 +113,12 @@ struct Overlay {
     if (header == 0) {
       for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
       // Bits past the last page must be clear, or the loader would read blocks outside the window.
-      for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
+      const uint64_t padding = bb * 8ULL * kBlock - pages;
+      for (uint64_t i = 0; i < padding; ++i) {
+        if (has (pages + i)) {
+          return Open::Failed;
+        }
+      }
       for (uint64_t i = 0; i < pages; ++i) present += has (i);
       active = true;
       return Open::Resumed;
@@ -109,7 +140,9 @@ struct Overlay {
   // read into scratch (maxRun * kBlock bytes). Stops at the first failure.
   template <class Ops, class Load> bool forEachPresent (Ops &ops, Load &load, uint8_t *scratch, uint32_t maxRun)
   {
-    if (!maxRun) return false;
+    if (!active || !bitmap || !scratch || !maxRun) {
+      return false;
+    }
     for (uint64_t i = 0; i < pages;) {
       if (!has (i)) { ++i; continue; }
       uint32_t n = 1;
@@ -125,7 +158,9 @@ struct Overlay {
   // On false the run may be partly on the medium but no bit names a page that is not; the caller must stop using the overlay.
   template <class Ops> bool writeRun (Ops &ops, uint64_t index, uint32_t count, const void *data)
   {
-    if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
+    if (readOnly || !active || !bitmap || !data || !count || index >= pages || count > pages - index) {
+      return false;
+    }
     if (!ops.write (pageBlock (pages, index), count, data)) return false;
     uint64_t firstBlock = ~0ULL, lastBlock = 0;
     for (uint64_t i = index; i < index + count; ++i) {

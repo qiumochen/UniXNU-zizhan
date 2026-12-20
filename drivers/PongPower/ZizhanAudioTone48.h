@@ -15,20 +15,31 @@ static const int32_t zizhan_tone48_sine[48]={
  0,-17108,-33924,-50159,-65536,-79792,-92682,-103986,-113512,-121095,-126606,-129951,
  -131072,-129951,-126606,-121095,-113512,-103986,-92682,-79792,-65536,-50159,-33924,-17108};
 static inline int32_t zizhan_tone48_frame(unsigned frame){
- const unsigned tail=ZizhanTone48Frames-1-frame;
- unsigned ramp=frame<tail?frame:tail;if(ramp>48)ramp=48;
- return (int32_t)((int64_t)zizhan_tone48_sine[frame%48]*ramp/48);
+ if(frame>=ZizhanTone48Frames){
+  return 0;
+ }
+ const unsigned tail=ZizhanTone48Frames-1u-frame;
+ unsigned ramp=frame<tail?frame:tail;
+ if(ramp>48u){
+  ramp=48u;
+ }
+ return (int32_t)((int64_t)zizhan_tone48_sine[frame%48u]*ramp/48);
 }
 static inline uint8_t zizhan_tone48_byte(unsigned offset){
  const unsigned slot=offset/ZizhanTone48Stride,within=offset%ZizhanTone48Stride;
- if(slot>=ZizhanTone48Slots||within>=ZizhanTone48Bytes)return 0;
- const unsigned frame=within/6,byte=within%3;
- const int32_t value=zizhan_tone48_frame(frame);
- return (uint8_t)(value>>(8*byte));
+ if(slot>=ZizhanTone48Slots||within>=ZizhanTone48Bytes){
+  return 0;
+ }
+ const unsigned frame=within/6u,byte=within%3u;
+ const uint32_t value=(uint32_t)zizhan_tone48_frame(frame);
+ return (uint8_t)(value>>(8u*byte));
 }
 static inline uint32_t zizhan_tone48_word(unsigned offset){
- return (uint32_t)zizhan_tone48_byte(offset)|(uint32_t)zizhan_tone48_byte(offset+1)<<8|
-        (uint32_t)zizhan_tone48_byte(offset+2)<<16|(uint32_t)zizhan_tone48_byte(offset+3)<<24;
+ if(offset>(~0u-3u)){
+  return 0u;
+ }
+ return (uint32_t)zizhan_tone48_byte(offset)|(uint32_t)zizhan_tone48_byte(offset+1u)<<8|
+        (uint32_t)zizhan_tone48_byte(offset+2u)<<16|(uint32_t)zizhan_tone48_byte(offset+3u)<<24;
 }
 #ifdef __cplusplus
 extern "C" {

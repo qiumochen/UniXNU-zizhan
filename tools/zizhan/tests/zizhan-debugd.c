@@ -311,6 +311,7 @@ static size_t make_valid_4k_dylib(uint8_t *buf, size_t cap) {
 }
 
 static void test_phase101g_staged_fb_downsample(void);
+static void test_phase101_staged_downsample_boundaries(void);
 
 static void run_unit_tests(void) {
     /* 1. Constant-time token & bind-IP policy checks */
@@ -481,6 +482,7 @@ static void run_unit_tests(void) {
         assert(zdbg_encode_image(tiny, 5000u, 2u, 20000u, false, 80, &out_len, &mime) == NULL && out_len == 0u);
     }
     test_phase101g_staged_fb_downsample();
+    test_phase101_staged_downsample_boundaries();
 }
 
 typedef struct {
@@ -580,6 +582,168 @@ static void test_phase101g_staged_fb_downsample(void) {
         stage, 6u, 32u, 2u, fb_a, 16u, 12u, 64u, 100u,
         stage_mock_snap, &m_busy, stage_mock_sleep, &m_busy, &attempts, &stable);
     assert(attempts == 4u && stable == 0 && m_busy.sleep_calls == 3u && seq == 106u);
+}
+
+/* Host Task #43: boundary / hostile-geometry cases of the zero-tear staged framebuffer downsample.
+ * Every stage buffer below is a heap block of EXACTLY the bytes the caller owns, so AddressSanitizer
+ * faults on any write past it; refused frames must leave the buffer untouched (sentinel 0xA5). */
+static uint8_t *boundary_stage_new(size_t bytes) {
+    uint8_t *p = (uint8_t *)malloc(bytes ? bytes : 1u);
+    assert(p != NULL);
+    memset(p, 0xA5, bytes);
+    return p;
+}
+
+static int boundary_stage_untouched(const uint8_t *p, size_t bytes) {
+    for (size_t i = 0; i < bytes; ++i) {
+        if (p[i] != 0xA5u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_phase101_staged_downsample_boundaries(void) {
+    uint8_t fb[16 * 16 * 4];
+    for (unsigned i = 0; i < 16u * 16u; ++i) {
+        fb[i * 4u + 0u] = 40u; fb[i * 4u + 1u] = 80u; fb[i * 4u + 2u] = 120u; fb[i * 4u + 3u] = 7u;
+    }
+    uint32_t attempts = 99u;
+    int stable = 99;
+
+    /* 1. Eligibility bounds: exactly 6 MiB is staged, one row more is not; only scale 2 and 4 stage. */
+    assert(zizhan_dbg_should_stage_frame(2u, 4096u, 1536u) == 1);            /* 6291456 == 6 MiB */
+    assert(zizhan_dbg_should_stage_frame(2u, 4096u, 1537u) == 0);
+    assert(zizhan_dbg_should_stage_frame(4u, 4096u, 1536u) == 1);
+    assert(zizhan_dbg_should_stage_frame(3u, 16u, 16u) == 0);                /* not a box filter */
+    assert(zizhan_dbg_should_stage_frame(0u, 16u, 16u) == 0);
+    assert(zizhan_dbg_should_stage_frame(8u, 16u, 16u) == 0);
+    assert(zizhan_dbg_should_stage_frame(2u, 0xFFFFFFFFu, 0xFFFFFFFFu) == 0); /* product overflows 32 bits */
+    assert(zizhan_dbg_should_stage_frame(2u, 0xFFFFFFFFu, 2u) == 0);
+    assert(zizhan_dbg_should_stage_frame(2u, 1u, 0xFFFFFFFFu) == 0);
+    assert(zizhan_dbg_should_stage_frame(2u, 0u, 8u) == 0);
+    assert(zizhan_dbg_should_stage_frame(2u, 8u, 0u) == 0);
+
+    /* 2. scale=1/2/4 produce exact box-filter output into an exactly-sized heap stage. */
+    {
+        const uint32_t scales[3] = { 1u, 2u, 4u };
+        for (unsigned k = 0; k < 3u; ++k) {
+            const uint32_t sc = scales[k];
+            const uint32_t ow = 16u / sc, oh = 16u / sc, ost = ow * 4u;
+            uint8_t *stage = boundary_stage_new((size_t)ost * oh);
+            uint32_t seq = zizhan_dbg_downsample_staged(stage, oh, ost, sc, fb, 16u, 16u, 64u, 5u,
+                                                        NULL, NULL, NULL, NULL, &attempts, &stable);
+            assert(seq == 5u && attempts == 1u && stable == 1);
+            for (uint32_t i = 0; i < ow * oh; ++i) {
+                assert(stage[i * 4u + 0u] == 40u && stage[i * 4u + 1u] == 80u && stage[i * 4u + 2u] == 120u);
+                /* The box filter (2:1, 4:1) forces opaque alpha; the 1:1 copy keeps the source byte as is (7). */
+                assert(stage[i * 4u + 3u] == (sc == 1u ? 7u : 255u));
+            }
+            free(stage);
+        }
+    }
+
+    /* 3. NULL stage / NULL framebuffer / zero extents: no work, no crash, `init_seq` handed back, not stable. */
+    {
+        uint8_t *stage = boundary_stage_new(64u);
+        assert(zizhan_dbg_downsample_staged(NULL, 4u, 16u, 2u, fb, 16u, 16u, 64u, 77u, NULL, NULL, NULL, NULL, &attempts, &stable) == 77u);
+        assert(attempts == 0u && stable == 0);
+        attempts = 99u; stable = 99;
+        assert(zizhan_dbg_downsample_staged(stage, 4u, 16u, 2u, NULL, 16u, 16u, 64u, 78u, NULL, NULL, NULL, NULL, &attempts, &stable) == 78u);
+        assert(attempts == 0u && stable == 0);
+        assert(zizhan_dbg_downsample_staged(stage, 0u, 16u, 2u, fb, 16u, 16u, 64u, 79u, NULL, NULL, NULL, NULL, NULL, NULL) == 79u);
+        assert(zizhan_dbg_downsample_staged(stage, 4u, 0u, 2u, fb, 16u, 16u, 64u, 80u, NULL, NULL, NULL, NULL, NULL, NULL) == 80u);
+        assert(boundary_stage_untouched(stage, 64u));
+        free(stage);
+    }
+
+    /* 4. Hostile geometry is refused BEFORE any write (sentinel intact, 0 attempts, not stable). */
+    {
+        uint8_t *stage = boundary_stage_new(8u * 8u * 4u);
+        /* out_stride 16 < (16/2)*4 = 32 bytes per row: the last rows would run past the buffer. */
+        attempts = 99u; stable = 99;
+        assert(zizhan_dbg_downsample_staged(stage, 8u, 16u, 2u, fb, 16u, 16u, 64u, 9u, NULL, NULL, NULL, NULL, &attempts, &stable) == 9u);
+        assert(attempts == 0u && stable == 0 && boundary_stage_untouched(stage, 8u * 8u * 4u));
+        /* scale 3 is the 1:1 copy (64 bytes per row), so a stride sized for 16/3 pixels is too small. */
+        assert(zizhan_dbg_downsample_staged(stage, 5u, 20u, 3u, fb, 16u, 16u, 64u, 9u, NULL, NULL, NULL, NULL, &attempts, &stable) == 9u);
+        assert(attempts == 0u && stable == 0 && boundary_stage_untouched(stage, 8u * 8u * 4u));
+        /* scale 0 behaves like 1 and is held to the same rule. */
+        assert(zizhan_dbg_downsample_staged(stage, 5u, 20u, 0u, fb, 16u, 16u, 64u, 9u, NULL, NULL, NULL, NULL, &attempts, &stable) == 9u);
+        assert(attempts == 0u && boundary_stage_untouched(stage, 8u * 8u * 4u));
+        /* source narrower than one output pixel (init_w < scale), and a source stride below init_w * 4. */
+        assert(zizhan_dbg_downsample_staged(stage, 1u, 4u, 4u, fb, 3u, 16u, 64u, 9u, NULL, NULL, NULL, NULL, &attempts, &stable) == 9u);
+        assert(attempts == 0u && boundary_stage_untouched(stage, 8u * 8u * 4u));
+        assert(zizhan_dbg_downsample_staged(stage, 8u, 32u, 2u, fb, 16u, 16u, 60u, 9u, NULL, NULL, NULL, NULL, &attempts, &stable) == 9u);
+        assert(attempts == 0u && boundary_stage_untouched(stage, 8u * 8u * 4u));
+        /* Over the 6 MiB staging cap and 32/64-bit product overflow: refused without touching a 288-byte buffer. */
+        assert(zizhan_dbg_downsample_staged(stage, 1537u, 4096u, 2u, fb, 16u, 16u, 64u, 9u, NULL, NULL, NULL, NULL, &attempts, &stable) == 9u);
+        assert(attempts == 0u && boundary_stage_untouched(stage, 8u * 8u * 4u));
+        assert(zizhan_dbg_downsample_staged(stage, 0xFFFFFFFFu, 0xFFFFFFFFu, 2u, fb, 16u, 16u, 64u, 9u, NULL, NULL, NULL, NULL, &attempts, &stable) == 9u);
+        assert(attempts == 0u && boundary_stage_untouched(stage, 8u * 8u * 4u));
+        free(stage);
+    }
+
+    /* 5. More output rows than the source has: the rows past the source are skipped (not read, not written). */
+    {
+        uint8_t *stage = boundary_stage_new(10u * 32u);
+        uint32_t seq = zizhan_dbg_downsample_staged(stage, 10u, 32u, 2u, fb, 16u, 16u, 64u, 3u, NULL, NULL, NULL, NULL, &attempts, &stable);
+        assert(seq == 3u && attempts == 1u && stable == 1);
+        assert(stage[7u * 32u + 0u] == 40u);                         /* last real row (out_y 7 -> src rows 14, 15) */
+        assert(boundary_stage_untouched(stage + 8u * 32u, 2u * 32u)); /* rows 8, 9 had no source */
+        free(stage);
+    }
+
+    /* 6. `seq` wrap-around UINT32_MAX -> 0 is a flip (unstable), and 0 -> 0 with the same frame is stable. */
+    {
+        uint8_t *stage = boundary_stage_new(8u * 32u);
+        StageSnapMock wrap = {
+            .va_seq = { fb, fb },
+            .seq_vals = { 0u, 0u },
+            .w = 16u, .h = 16u, .stride = 64u, .idx = 0u, .max_idx = 1u
+        };
+        uint32_t seq = zizhan_dbg_downsample_staged(stage, 8u, 32u, 2u, fb, 16u, 16u, 64u, 0xFFFFFFFFu,
+                                                    stage_mock_snap, &wrap, stage_mock_sleep, &wrap, &attempts, &stable);
+        assert(seq == 0u && attempts == 2u && stable == 1 && wrap.sleep_calls == 1u);
+        StageSnapMock same = {
+            .va_seq = { fb },
+            .seq_vals = { 0u },
+            .w = 16u, .h = 16u, .stride = 64u, .idx = 0u, .max_idx = 0u
+        };
+        seq = zizhan_dbg_downsample_staged(stage, 8u, 32u, 2u, fb, 16u, 16u, 64u, 0u,
+                                           stage_mock_snap, &same, stage_mock_sleep, &same, &attempts, &stable);
+        assert(seq == 0u && attempts == 1u && stable == 1 && same.sleep_calls == 0u);
+        free(stage);
+    }
+
+    /* 7. A flip into a different geometry or an absurd stride stops retrying and keeps the last copied frame. */
+    {
+        uint8_t *stage = boundary_stage_new(8u * 32u);
+        StageSnapMock bad_geo = {
+            .va_seq = { fb, fb },
+            .seq_vals = { 2u, 2u },
+            .w = 16u, .h = 12u, .stride = 64u, .idx = 0u, .max_idx = 1u   /* height changed from 16 */
+        };
+        uint32_t seq = zizhan_dbg_downsample_staged(stage, 8u, 32u, 2u, fb, 16u, 16u, 64u, 1u,
+                                                    stage_mock_snap, &bad_geo, stage_mock_sleep, &bad_geo, &attempts, &stable);
+        assert(seq == 1u && attempts == 1u && stable == 0);
+        StageSnapMock bad_stride = {
+            .va_seq = { fb, fb },
+            .seq_vals = { 2u, 2u },
+            .w = 16u, .h = 16u, .stride = 16385u, .idx = 0u, .max_idx = 1u
+        };
+        seq = zizhan_dbg_downsample_staged(stage, 8u, 32u, 2u, fb, 16u, 16u, 64u, 1u,
+                                           stage_mock_snap, &bad_stride, stage_mock_sleep, &bad_stride, &attempts, &stable);
+        assert(seq == 1u && attempts == 1u && stable == 0);
+        StageSnapMock no_va = {
+            .va_seq = { fb, NULL },
+            .seq_vals = { 2u, 3u },
+            .w = 16u, .h = 16u, .stride = 64u, .idx = 0u, .max_idx = 1u
+        };
+        seq = zizhan_dbg_downsample_staged(stage, 8u, 32u, 2u, fb, 16u, 16u, 64u, 1u,
+                                           stage_mock_snap, &no_va, stage_mock_sleep, &no_va, &attempts, &stable);
+        assert(seq == 1u && attempts == 1u && stable == 0);
+        free(stage);
+    }
 }
 
 int main(int argc, char **argv) {

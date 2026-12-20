@@ -13,6 +13,7 @@ Verifies:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -22,12 +23,32 @@ import time
 from typing import Any
 import urllib.parse
 import urllib.request
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 MAC_DIR = Path(__file__).resolve().parent
 if str(MAC_DIR) not in sys.path:
     sys.path.insert(0, str(MAC_DIR))
 import zctl  # noqa: E402
+
+
+def _write_json_atomic(path: Path, obj: object) -> None:
+    """Same-directory temp file + os.replace: a kill/timeout mid-write never leaves a truncated report."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class OuterO3Client:
@@ -56,8 +77,11 @@ class OuterO3Client:
             headers={"Authorization": f"Bearer {self.token}"},
         )
         with self.opener.open(req, timeout=timeout or self.timeout) as resp:
-            hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            return resp.status, hdrs, resp.read()
+            status, hdrs = resp.status, {k.lower(): v for k, v in resp.headers.items()}
+            # Only a fully received body counts as a success; resetting on headers alone
+            # would let a device that always drops mid-body defeat the retry loop.
+            body = resp.read()
+        return status, hdrs, body
 
     def json_req(
         self,
@@ -88,12 +112,15 @@ class OuterO3Client:
 
 def save_shot(cli: OuterO3Client, panel: str, out_path: Path) -> dict[str, Any]:
     _, hdrs, raw = cli.req("GET", "/api/screenshot", {"panel": panel}, timeout=15.0)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(raw)
+    valid_png = len(raw) >= 64 and raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if valid_png:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(raw)
     return {
         "path": str(out_path),
         "panel": panel,
         "bytes": len(raw),
+        "valid_png": valid_png,
         "width": hdrs.get("x-zizhan-width", ""),
         "height": hdrs.get("x-zizhan-height", ""),
     }
@@ -215,155 +242,158 @@ def run_wave_outer_o3(
     shots_dir.mkdir(parents=True, exist_ok=True)
 
     report: dict[str, Any] = {"ok": False, "steps": []}
-    cli.json_req("POST", "/api/keepalive", {"seconds": 360})
-
-    # Pre-fold unlocked inner check
-    ensure_awake(cli, settle_s=settle_s)
-    cli.json_req(
-        "POST",
-        "/api/input",
-        {"op": "swipe", "panel": "inner", "x0": 1080, "y0": 1840, "x1": 1080, "y1": 500, "ms": 220},
-    )
-    if settle_s > 0:
-        time.sleep(settle_s)
-    report["steps"].append({"step": "01-inner-pre-fold", "shot": save_shot(cli, "inner", shots_dir / "01-inner-pre-fold.png")})
-
-    # Capture current klog cursor before fold=closed
-    pre_enter_seq = int(cli.json_req("GET", "/api/status").get("klog_total_bytes") or 0)
-
-    # Fold closed -> O-3 native 1080x2520
+    ok_e = False
+    ok_r = False
     try:
-        fold_c = cli.json_req("POST", "/api/input", {"op": "fold", "state": "closed"}, timeout=8.0)
-    except Exception as exc:
-        fold_c = {"note": f"connection_closed_on_reload: {exc}"}
-    ok_e, st_outer, enter_s, saw_drop_e = wait_reconnect(
-        cli,
-        timeout_s=reconnect_timeout_s,
-        initial_delay_s=reconnect_initial_delay_s,
-        poll_s=reconnect_poll_s,
-    )
-    report["o3_enter"] = {
-        "fold_resp": fold_c,
-        "reconnected": ok_e,
-        "saw_drop": saw_drop_e,
-        "reconnect_s": enter_s,
-        "status": st_outer,
-    }
-    if not ok_e:
-        (out_dir / "o3-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        return report
+        cli.json_req("POST", "/api/keepalive", {"seconds": 360})
 
-    cli.json_req("POST", "/api/keepalive", {"seconds": 360})
-    sb_ready_e, sb_wait_e, _ = wait_springboard_ready(
-        cli,
-        "outer",
-        pre_enter_seq,
-        timeout_s=respring_timeout_s,
-        tap_interval_s=respring_tap_interval_s,
-        poll_s=respring_poll_s,
-    )
-    report["o3_enter"]["springboard_ready"] = sb_ready_e
-    report["o3_enter"]["springboard_wait_s"] = sb_wait_e
-    if settle_s > 0:
-        time.sleep(settle_s)
-
-    st_mid = ensure_awake(cli, settle_s=settle_s, panel="outer")
-    report["steps"].append({"step": "02-outer-lockscreen", "status": st_mid, "shot": save_shot(cli, "outer", shots_dir / "02-outer-lockscreen.png")})
-
-    for _ in range(2):
-        ensure_awake(cli, settle_s=settle_s, panel="outer")
+        # Pre-fold unlocked inner check
+        ensure_awake(cli, settle_s=settle_s)
         cli.json_req(
             "POST",
             "/api/input",
-            {"op": "swipe", "panel": "outer", "x0": 540, "y0": 2400, "x1": 540, "y1": 700, "ms": 260},
+            {"op": "swipe", "panel": "inner", "x0": 1080, "y0": 1840, "x1": 1080, "y1": 500, "ms": 220},
         )
         if settle_s > 0:
             time.sleep(settle_s)
-    report["steps"].append({"step": "03-outer-homescreen", "shot": save_shot(cli, "outer", shots_dir / "03-outer-homescreen.png")})
+        report["steps"].append({"step": "01-inner-pre-fold", "shot": save_shot(cli, "inner", shots_dir / "01-inner-pre-fold.png")})
 
-    ensure_awake(cli, settle_s=settle_s, panel="outer")
-    op_set = cli.json_req("POST", "/api/open", {"target": "bundle:com.apple.Preferences"})
-    if settle_s > 0:
-        time.sleep(settle_s * 1.5)
-    report["steps"].append({"step": "04-outer-settings", "open": op_set, "shot": save_shot(cli, "outer", shots_dir / "04-outer-settings.png")})
+        # Capture current klog cursor before fold=closed
+        pre_enter_seq = int(cli.json_req("GET", "/api/status").get("klog_total_bytes") or 0)
 
-    ensure_awake(cli, settle_s=settle_s, panel="outer")
-    tap_res = cli.json_req("POST", "/api/input", {"op": "tap", "panel": "outer", "x": 540, "y": 1100, "ms": 70})
-    if settle_s > 0:
-        time.sleep(settle_s)
-    report["steps"].append({"step": "05-outer-settings-tapped", "tap": tap_res, "shot": save_shot(cli, "outer", shots_dir / "05-outer-settings-tapped.png")})
+        # Fold closed -> O-3 native 1080x2520
+        try:
+            fold_c = cli.json_req("POST", "/api/input", {"op": "fold", "state": "closed"}, timeout=8.0)
+        except Exception as exc:
+            fold_c = {"note": f"connection_closed_on_reload: {exc}"}
+        ok_e, st_outer, enter_s, saw_drop_e = wait_reconnect(
+            cli,
+            timeout_s=reconnect_timeout_s,
+            initial_delay_s=reconnect_initial_delay_s,
+            poll_s=reconnect_poll_s,
+        )
+        report["o3_enter"] = {
+            "fold_resp": fold_c,
+            "reconnected": ok_e,
+            "saw_drop": saw_drop_e,
+            "reconnect_s": enter_s,
+            "status": st_outer,
+        }
+        if not ok_e:
+            return report
 
-    ensure_awake(cli, settle_s=settle_s, panel="outer")
-    op_saf = cli.json_req("POST", "/api/open", {"target": "bundle:com.apple.mobilesafari"})
-    if settle_s > 0:
-        time.sleep(settle_s * 1.5)
-    report["steps"].append({"step": "06-outer-safari", "open": op_saf, "shot": save_shot(cli, "outer", shots_dir / "06-outer-safari.png")})
+        cli.json_req("POST", "/api/keepalive", {"seconds": 360})
+        sb_ready_e, sb_wait_e, _ = wait_springboard_ready(
+            cli,
+            "outer",
+            pre_enter_seq,
+            timeout_s=respring_timeout_s,
+            tap_interval_s=respring_tap_interval_s,
+            poll_s=respring_poll_s,
+        )
+        report["o3_enter"]["springboard_ready"] = sb_ready_e
+        report["o3_enter"]["springboard_wait_s"] = sb_wait_e
+        if settle_s > 0:
+            time.sleep(settle_s)
 
-    pre_restore_seq = int(cli.json_req("GET", "/api/status").get("klog_total_bytes") or 0)
+        st_mid = ensure_awake(cli, settle_s=settle_s, panel="outer")
+        report["steps"].append({"step": "02-outer-lockscreen", "status": st_mid, "shot": save_shot(cli, "outer", shots_dir / "02-outer-lockscreen.png")})
 
-    # Restore inner 2160x1916
-    try:
-        fold_o = cli.json_req("POST", "/api/input", {"op": "fold", "state": "open"}, timeout=8.0)
+        for _ in range(2):
+            ensure_awake(cli, settle_s=settle_s, panel="outer")
+            cli.json_req(
+                "POST",
+                "/api/input",
+                {"op": "swipe", "panel": "outer", "x0": 540, "y0": 2400, "x1": 540, "y1": 700, "ms": 260},
+            )
+            if settle_s > 0:
+                time.sleep(settle_s)
+        report["steps"].append({"step": "03-outer-homescreen", "shot": save_shot(cli, "outer", shots_dir / "03-outer-homescreen.png")})
+
+        ensure_awake(cli, settle_s=settle_s, panel="outer")
+        op_set = cli.json_req("POST", "/api/open", {"target": "bundle:com.apple.Preferences"})
+        if settle_s > 0:
+            time.sleep(settle_s * 1.5)
+        report["steps"].append({"step": "04-outer-settings", "open": op_set, "shot": save_shot(cli, "outer", shots_dir / "04-outer-settings.png")})
+
+        ensure_awake(cli, settle_s=settle_s, panel="outer")
+        tap_res = cli.json_req("POST", "/api/input", {"op": "tap", "panel": "outer", "x": 540, "y": 1100, "ms": 70})
+        if settle_s > 0:
+            time.sleep(settle_s)
+        report["steps"].append({"step": "05-outer-settings-tapped", "tap": tap_res, "shot": save_shot(cli, "outer", shots_dir / "05-outer-settings-tapped.png")})
+
+        ensure_awake(cli, settle_s=settle_s, panel="outer")
+        op_saf = cli.json_req("POST", "/api/open", {"target": "bundle:com.apple.mobilesafari"})
+        if settle_s > 0:
+            time.sleep(settle_s * 1.5)
+        report["steps"].append({"step": "06-outer-safari", "open": op_saf, "shot": save_shot(cli, "outer", shots_dir / "06-outer-safari.png")})
+
+        pre_restore_seq = int(cli.json_req("GET", "/api/status").get("klog_total_bytes") or 0)
+
+        # Restore inner 2160x1916
+        try:
+            fold_o = cli.json_req("POST", "/api/input", {"op": "fold", "state": "open"}, timeout=8.0)
+        except Exception as exc:
+            fold_o = {"note": f"connection_closed_on_reload: {exc}"}
+        ok_r, st_inner, restore_s, saw_drop_r = wait_reconnect(
+            cli,
+            timeout_s=reconnect_timeout_s,
+            initial_delay_s=reconnect_initial_delay_s,
+            poll_s=reconnect_poll_s,
+        )
+        report["o3_restore"] = {
+            "fold_resp": fold_o,
+            "reconnected": ok_r,
+            "saw_drop": saw_drop_r,
+            "reconnect_s": restore_s,
+            "status": st_inner,
+        }
+        if not ok_r:
+            return report
+
+        sb_ready_r, sb_wait_r, _ = wait_springboard_ready(
+            cli,
+            "inner",
+            pre_restore_seq,
+            timeout_s=respring_timeout_s,
+            tap_interval_s=respring_tap_interval_s,
+            poll_s=respring_poll_s,
+        )
+        report["o3_restore"]["springboard_ready"] = sb_ready_r
+        report["o3_restore"]["springboard_wait_s"] = sb_wait_r
+        ensure_awake(cli, settle_s=settle_s)
+        cli.json_req(
+            "POST",
+            "/api/input",
+            {"op": "swipe", "panel": "inner", "x0": 1080, "y0": 1840, "x1": 1080, "y1": 500, "ms": 220},
+        )
+        if settle_s > 0:
+            time.sleep(settle_s)
+        report["steps"].append({"step": "07-inner-restored", "shot": save_shot(cli, "inner", shots_dir / "07-inner-restored.png")})
     except Exception as exc:
-        fold_o = {"note": f"connection_closed_on_reload: {exc}"}
-    ok_r, st_inner, restore_s, saw_drop_r = wait_reconnect(
-        cli,
-        timeout_s=reconnect_timeout_s,
-        initial_delay_s=reconnect_initial_delay_s,
-        poll_s=reconnect_poll_s,
-    )
-    report["o3_restore"] = {
-        "fold_resp": fold_o,
-        "reconnected": ok_r,
-        "saw_drop": saw_drop_r,
-        "reconnect_s": restore_s,
-        "status": st_inner,
-    }
-    if not ok_r:
-        (out_dir / "o3-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        return report
-
-    sb_ready_r, sb_wait_r, _ = wait_springboard_ready(
-        cli,
-        "inner",
-        pre_restore_seq,
-        timeout_s=respring_timeout_s,
-        tap_interval_s=respring_tap_interval_s,
-        poll_s=respring_poll_s,
-    )
-    report["o3_restore"]["springboard_ready"] = sb_ready_r
-    report["o3_restore"]["springboard_wait_s"] = sb_wait_r
-    ensure_awake(cli, settle_s=settle_s)
-    cli.json_req(
-        "POST",
-        "/api/input",
-        {"op": "swipe", "panel": "inner", "x0": 1080, "y0": 1840, "x1": 1080, "y1": 500, "ms": 220},
-    )
-    if settle_s > 0:
-        time.sleep(settle_s)
-    report["steps"].append({"step": "07-inner-restored", "shot": save_shot(cli, "inner", shots_dir / "07-inner-restored.png")})
-    (out_dir / "o3-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    try:
-        klog_bytes = cli.fetch_klog()
-    except Exception as exc:
-        report["klog_fetch_error"] = str(exc)
-        klog_bytes = b""
-    (out_dir / "klog.txt").write_bytes(klog_bytes)
-    klog_text = klog_bytes.decode("utf-8", errors="replace")
-    analysis = analyze_o3_klog(klog_text)
-    report["klog_bytes"] = len(klog_bytes)
-    report["o3_health"] = analysis
-    report["ok"] = bool(
-        ok_e
-        and ok_r
-        and analysis["o3_timing_published_count"] >= 2
-        and analysis["o3_soft_reload_count"] >= 2
-        and analysis["native_frame_max"] >= 1
-        and analysis["wifi_disconnect_count"] == 0
-        and analysis["panic_count"] == 0
-    )
-    (out_dir / "o3-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        report["error"] = repr(exc)
+    finally:
+        try:
+            klog_bytes = cli.fetch_klog()
+        except Exception as exc:
+            report["klog_fetch_error"] = str(exc)
+            klog_bytes = b""
+        (out_dir / "klog.txt").write_bytes(klog_bytes)
+        klog_text = klog_bytes.decode("utf-8", errors="replace")
+        analysis = analyze_o3_klog(klog_text)
+        report["klog_bytes"] = len(klog_bytes)
+        report["o3_health"] = analysis
+        report["ok"] = bool(
+            ok_e
+            and ok_r
+            and "error" not in report
+            and analysis["o3_timing_published_count"] >= 2
+            and analysis["o3_soft_reload_count"] >= 2
+            and analysis["native_frame_max"] >= 1
+            and analysis["wifi_disconnect_count"] == 0
+            and analysis["panic_count"] == 0
+        )
+    _write_json_atomic(out_dir / "o3-report.json", report)
     return report
 
 

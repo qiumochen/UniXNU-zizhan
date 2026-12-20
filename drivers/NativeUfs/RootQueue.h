@@ -14,6 +14,9 @@ static bool hostWaitRegister (unsigned offset, uint32_t mask, uint32_t value)
 
 static bool hostStopQueue (const char **why)
 {
+  if (!why) {
+    return false;
+  }
   // Confirm the firmware has no active transfer/task before changing its
   // request list or the storage stream's SMMU routing.
   if (!(read32 (gHost.hc, 0x34) & 1) || (read32 (gHost.hc, 0x30) & 0x0f) != 0x0f) {
@@ -43,6 +46,9 @@ static bool hostStopQueue (const char **why)
 
 static bool hostStartQueue (const char **why)
 {
+  if (!why) {
+    return false;
+  }
   hostWrite (0x50, static_cast<uint32_t> (gHost.phys));
   hostWrite (0x54, static_cast<uint32_t> (gHost.phys >> 32));
   if (read32 (gHost.hc, 0x50) != uint32_t (gHost.phys) ||

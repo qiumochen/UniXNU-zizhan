@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import http.server
+import http.client
 import importlib.util
+import json
+import socket
 from pathlib import Path
 import tempfile
 import threading
@@ -151,6 +154,98 @@ class TestRunWaveOuterO3(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    @staticmethod
+    def _serve_payload(payload: bytes):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5.0)
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    conn.settimeout(2.0)
+                    conn.recv(65536)
+                    conn.sendall(payload)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+
+        def shutdown() -> None:
+            stop.set()
+            srv.close()
+            th.join(timeout=3.0)
+
+        return srv.getsockname()[1], shutdown
+
+    def test_host48_http_exceptions_are_reported_as_connection_failures(self) -> None:
+        mod = _load_mod()
+        payloads = {
+            "incomplete_read": b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort",
+            "bad_status_line": b"this is not http\r\n\r\n",
+        }
+        for label, payload in payloads.items():
+            port, shutdown = self._serve_payload(payload)
+            try:
+                cli = mod.OuterO3Client("127.0.0.1", port, "tok", timeout=2.0)
+                for _ in range(3):
+                    with self.assertRaises(http.client.HTTPException, msg=label):
+                        cli.req("GET", "/api/status")
+            finally:
+                shutdown()
+
+    def test_host48_runner_error_writes_atomic_fail_report(self) -> None:
+        mod = _load_mod()
+
+        class _FailCli:
+            def json_req(self, *args, **kwargs):
+                raise RuntimeError("runner exploded")
+
+            def fetch_klog(self, *args, **kwargs):
+                return b""
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "wave-o3-error"
+            rep = mod.run_wave_outer_o3(_FailCli(), out_dir, settle_s=0.0)
+            self.assertFalse(rep["ok"])
+            self.assertIn("RuntimeError", rep["error"])
+            path = out_dir / "o3-report.json"
+            self.assertTrue(path.is_file())
+            self.assertFalse(json.loads(path.read_text(encoding="utf-8"))["ok"])
+            self.assertEqual(list(out_dir.glob("o3-report.json.tmp*")), [])
+
+    def test_host48_rejects_invalid_screenshot_payload(self) -> None:
+        mod = _load_mod()
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 80
+        garbage = b"HTTP body is not a screenshot"
+
+        class _Cli:
+            def __init__(self):
+                self.flip = False
+
+            def req(self, *args, **kwargs):
+                return 200, {"x-zizhan-width": "1080"}, garbage if self.flip else png
+
+        with tempfile.TemporaryDirectory() as td:
+            cli = _Cli()
+            path = Path(td) / "outer.png"
+            valid = mod.save_shot(cli, "outer", path)
+            self.assertTrue(valid["valid_png"])
+            self.assertTrue(path.is_file())
+            cli.flip = True
+            invalid = mod.save_shot(cli, "outer", Path(td) / "bad.png")
+            self.assertFalse(invalid["valid_png"])
+            self.assertFalse((Path(td) / "bad.png").exists())
 
 
 if __name__ == "__main__":

@@ -58,8 +58,8 @@ static void tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length
     uint32_t head = *f->head;
     for (uint32_t i = 0; i < header_length; ++i) {f->data[head] = header[i]; if (++head == f->length) head = 0;}
     for (uint32_t i = 0; i < data_length; ++i) {f->data[head] = data[i]; if (++head == f->length) head = 0;}
-    head = align8(head);
-    if (head >= f->length) head -= f->length;
+    const uint32_t pad = (8u - (uint32_t)(((uint64_t)header_length + data_length) & 7u)) & 7u;
+    for (uint32_t i = 0; i < pad; ++i) {if (++head == f->length) head = 0;}
     barrier();
     *f->head = head;
     g->tx_messages++;
@@ -68,7 +68,8 @@ static void tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length
 
 static int tx(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
 {
-    if (align8(header_length + data_length) > qcom_glink_tx_avail(&g->tx)) return QcomGlinkAgain;
+    const uint64_t total = (uint64_t)header_length + data_length;
+    if (((total + 7u) & ~(uint64_t)7u) > qcom_glink_tx_avail(&g->tx)) { return QcomGlinkAgain; }
     tx_write(g, header, header_length, data, data_length);
     return QcomGlinkOk;
 }
@@ -449,7 +450,7 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
 {
     if (!g || !c || (!data && length)) return QcomGlinkArgument;
     if (g->broken || !c->up) return QcomGlinkNotOpen;
-    if (align8(16 + length) > g->tx.length / 2) return QcomGlinkTooBig;
+    if ((((uint64_t)16u + length + 7u) & ~(uint64_t)7u) > g->tx.length / 2) { return QcomGlinkTooBig; }
     unsigned best = QCOM_GLINK_MAX_REMOTE_INTENTS;
     for (unsigned k = 0; k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k)
         if (c->remote[k].valid && !c->remote[k].busy && c->remote[k].size >= length &&

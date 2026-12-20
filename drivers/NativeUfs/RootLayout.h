@@ -60,6 +60,9 @@ static bool rootEntryUsed (const uint8_t *entry)
 // after the manifest block. Read-only. Returns false only if the GPT itself is unusable.
 static bool findRootLayout (RootLayout *layout, const char **why, uint64_t manifest4k = 0)
 {
+  if (!layout || !why) {
+    return false;
+  }
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {

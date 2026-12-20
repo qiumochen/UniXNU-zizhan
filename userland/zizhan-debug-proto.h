@@ -426,7 +426,8 @@ static inline void zizhan_dbg_downsample_bgra_row(uint8_t *dst_row,
 #define ZIZHAN_DBG_STAGE_MAX_ATTEMPTS 4u
 
 static inline int zizhan_dbg_should_stage_frame(uint32_t scale, uint32_t out_stride, uint32_t out_h) {
-    if (scale < 2u || out_stride == 0u || out_h == 0u) {
+    /* Only the 2:1 and 4:1 box filters are staged; any other scale is the unstaged 1:1 path. */
+    if ((scale != 2u && scale != 4u) || out_stride == 0u || out_h == 0u) {
         return 0;
     }
     const size_t bytes = (size_t)out_stride * (size_t)out_h;
@@ -467,7 +468,20 @@ static inline uint32_t zizhan_dbg_downsample_staged(uint8_t *stage,
     uint32_t attempts = 0u;
     int stable = 0;
 
-    if (!stage || !va || out_h == 0u || out_stride == 0u) {
+    /* Host Task #43: never trust the caller's geometry for the writes into `stage` (the caller owns exactly
+     * `out_h * out_stride` bytes, at most ZIZHAN_DBG_STAGE_MAX_BYTES). Every row writes `(init_w / scale) * 4`
+     * bytes (scale outside {2, 4} is the 1:1 copy of zizhan_dbg_downsample_bgra_row), so a smaller
+     * `out_stride` would overrun the last rows past the buffer; a source stride below `init_w * 4` would
+     * read past the framebuffer. Refuse such frames before touching either buffer. */
+    const uint32_t eff_scale = (scale == 2u || scale == 4u) ? scale : 1u;
+    const uint64_t need_row_bytes = (uint64_t)(init_w / eff_scale) * 4u;
+    const int geometry_bad =
+        init_w < eff_scale || need_row_bytes == 0u ||
+        (uint64_t)out_stride < need_row_bytes ||
+        (uint64_t)init_stride < (uint64_t)init_w * 4u ||
+        (uint64_t)out_stride * (uint64_t)out_h > (uint64_t)ZIZHAN_DBG_STAGE_MAX_BYTES;
+
+    if (!stage || !va || out_h == 0u || out_stride == 0u || geometry_bad) {
         if (attempts_out) {
             *attempts_out = 0u;
         }

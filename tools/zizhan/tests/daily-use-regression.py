@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
@@ -308,6 +309,48 @@ class DailyUseRegressionTests(unittest.TestCase):
         self.assertEqual(len(plan6["waves"]), 1)
         self.assertIn("DU-177", plan6["waves"][0]["items"])
         self.assertIn("DU-703", plan6["waves"][0]["items"])
+
+    def test_host_task49_smoke_zctl_health_bounded_timeout(self) -> None:
+        """Host Task #49: smoke-mode zctl health must never hang unbounded (mutation-verified)."""
+        # Mutation proof: the pre-fix source called subprocess.run without timeout.
+        src = SCRIPT.read_text(encoding="utf-8")
+        smoke_call = (
+            '[sys.executable, str(mac_dir / "zctl.py"), "health", '
+            '"--save-dir", str(out_dir / "health")],'
+        )
+        self.assertIn(smoke_call, src)
+        call_idx = src.index(smoke_call) + len(smoke_call)
+        self.assertIn(
+            'timeout=MODE_SPECS["smoke"]["default_timeout_s"]',
+            src[call_idx : call_idx + 260],
+        )
+
+        # Runtime proof: a hung child is terminated by the 0.5 s bound.
+        with tempfile.TemporaryDirectory(prefix="zizhan-h49-smoke-") as td:
+            root = Path(td)
+            hung = root / "hung-zctl.py"
+            hung.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+            start = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                subprocess.run([sys.executable, str(hung)], timeout=0.5)
+            self.assertLess(time.monotonic() - start, 5.0)
+
+            # main() fail-closed path: subprocess.run raising TimeoutExpired returns 124.
+            real_run = mod.subprocess.run
+            try:
+                def _hung_run(args, **kwargs):
+                    raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout", 0.5))
+
+                mod.subprocess.run = _hung_run
+                import contextlib
+                import io
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = mod.main(["--mode", "smoke", "--out-dir", str(root / "out")])
+                self.assertEqual(rc, 124)
+                self.assertIn("smoke timeout", stderr.getvalue())
+            finally:
+                mod.subprocess.run = real_run
 
     def test_du554_usb_trend_advisory_and_link_down(self) -> None:
         with tempfile.TemporaryDirectory() as td:

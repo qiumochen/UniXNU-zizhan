@@ -14,7 +14,11 @@ enum {ZizhanRingFrames=65536u,ZizhanRingRate=48000u,ZizhanRingChannels=2u,
       ZizhanRingPcmFrames=480u,ZizhanRingPcmBytes=2880u};
 typedef struct {unsigned packed,underruns,reason,nonzero,max_abs,max_abs_l,max_abs_r;uint64_t frame;} ZizhanRingReceipt;
 static inline void zizhan_ring_put24(uint8_t *p,int32_t value){
- p[0]=(uint8_t)value;p[1]=(uint8_t)(value>>8);p[2]=(uint8_t)(value>>16);
+ if(!p){
+  return;
+ }
+ const uint32_t u=(uint32_t)value;
+ p[0]=(uint8_t)u;p[1]=(uint8_t)(u>>8);p[2]=(uint8_t)(u>>16);
 }
 /* The caller must already know that the HAL produced through frame+480.
  * zizhan_ring_ready is the separate underrun gate; a caller that skips it

@@ -328,7 +328,12 @@ def load_rgb_image(img_path: Path) -> tuple[int, int, bytes]:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
             tmp_png = Path(tf.name)
         try:
-            subprocess.run(["sips", "-s", "format", "png", str(img_path), "--out", str(tmp_png)], check=True, capture_output=True)
+            subprocess.run(
+                ["sips", "-s", "format", "png", str(img_path), "--out", str(tmp_png)],
+                check=True,
+                capture_output=True,
+                timeout=60,   # a wedged converter must not hang the wave (TimeoutExpired -> the wave's FAIL path)
+            )
             return load_rgb_image(tmp_png)
         finally:
             try:

@@ -16,6 +16,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 MH_MAGIC_64, LC_SEGMENT_64 = 0xFEEDFACF, 0x19
 
@@ -42,10 +43,43 @@ def text_range(path):
     return None
 
 
+def _valid_rows(rows):
+    """True only for a list of [start, end, relpath] rows with start < end; anything else is a damaged cache."""
+    return isinstance(rows, list) and all(
+        isinstance(r, list) and len(r) == 3 and isinstance(r[0], int) and isinstance(r[1], int)
+        and isinstance(r[2], str) and r[2] and r[0] < r[1] and not isinstance(r[0], bool)
+        for r in rows
+    )
+
+
+def _write_index_atomic(cache, rows):
+    """Same-directory temp file + os.replace: a kill while indexing a whole cache never leaves a truncated index."""
+    fd, tmp = tempfile.mkstemp(prefix=".dscsym-index.", suffix=".tmp", dir=os.path.dirname(cache) or ".")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(rows, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, cache)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def index(dsc):
     cache = os.path.join(dsc, ".dscsym-index.json")
     if os.path.exists(cache):
-        return json.load(open(cache))
+        try:
+            with open(cache) as fh:
+                rows = json.load(fh)
+            if _valid_rows(rows):
+                return rows
+        except (OSError, ValueError):
+            pass
+        print("dscsym: index cache is damaged; rebuilding", file=sys.stderr)
     rows = []
     for root, _, files in os.walk(dsc):
         for name in files:
@@ -54,7 +88,7 @@ def index(dsc):
             if r and r[0] >= 0x180000000:
                 rows.append([r[0], r[0] + r[1], os.path.relpath(path, dsc)])
     rows.sort()
-    json.dump(rows, open(cache, "w"))
+    _write_index_atomic(cache, rows)
     return rows
 
 

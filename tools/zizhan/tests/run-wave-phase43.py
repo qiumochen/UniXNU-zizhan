@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import http.server
+import http.client
 import importlib.util
 import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import unittest
@@ -124,6 +126,102 @@ class TestRunWavePhase43(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             cli.req("GET", "/api/status")
         self.assertIn("circuit_breaker:3_consecutive_connection_failures", str(ctx.exception))
+
+    @staticmethod
+    def _serve_payload(payload: bytes):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5.0)
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    conn.settimeout(2.0)
+                    conn.recv(65536)
+                    conn.sendall(payload)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+
+        def shutdown() -> None:
+            stop.set()
+            srv.close()
+            th.join(timeout=3.0)
+
+        return srv.getsockname()[1], shutdown
+
+    def test_host48_http_exceptions_count_toward_circuit_breaker(self) -> None:
+        mod = _load_mod()
+        payloads = {
+            "incomplete_read": b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort",
+            "bad_status_line": b"this is not http\r\n\r\n",
+        }
+        for label, payload in payloads.items():
+            port, shutdown = self._serve_payload(payload)
+            try:
+                cli = mod.Phase43Client("127.0.0.1", port, "tok", timeout=2.0, max_consec_fail=3)
+                self.assertEqual(cli.req("GET", "/api/status")[0], 0, label)
+                self.assertEqual(cli.consec_fail, 1, label)
+                self.assertEqual(cli.req("GET", "/api/status")[0], 0, label)
+                with self.assertRaises(RuntimeError, msg=label) as ctx:
+                    cli.req("GET", "/api/status")
+                self.assertIn("circuit_breaker:3", str(ctx.exception), label)
+                if label == "incomplete_read":
+                    self.assertIn("IncompleteRead", str(ctx.exception), label)
+            finally:
+                shutdown()
+
+    def test_host48_runner_error_writes_atomic_fail_summary(self) -> None:
+        mod = _load_mod()
+
+        class _Cli:
+            def req(self, *args, **kwargs):
+                raise RuntimeError("runner exploded")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "wave-p43-error"
+            rep = mod.run_wave_phase43(_Cli(), out_dir, cam_rounds=1, sleep_rounds=1, sleep_s=0.0, dwell_s=0.0)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["abort_reason"], "runner_error:RuntimeError")
+            self.assertIn("RuntimeError", rep["error"])
+            path = out_dir / "summary.json"
+            self.assertTrue(path.is_file())
+            self.assertFalse(json.loads(path.read_text(encoding="utf-8"))["ok"])
+            self.assertEqual(list(out_dir.glob("summary.json.tmp*")), [])
+
+    def test_host48_rejects_non_png_and_tiny_screenshots(self) -> None:
+        mod = _load_mod()
+
+        class _ReqCli:
+            def __init__(self, body):
+                self.body = body
+
+            def req(self, *args, **kwargs):
+                return 200, self.body
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "shots"
+            out_dir.mkdir()
+            png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 80
+            client = mod.Phase43Client("127.0.0.1", 1, "tok")
+            client.req = _ReqCli(png).req
+            self.assertGreater(client.shot(out_dir / "ok.png"), 0)
+            client.req = _ReqCli(b"not png").req
+            self.assertEqual(client.shot(out_dir / "bad.png"), 0)
+            client.req = _ReqCli(png[:63]).req
+            self.assertEqual(client.shot(out_dir / "tiny.png"), 0)
+            self.assertFalse((out_dir / "bad.png").exists())
+            self.assertFalse((out_dir / "tiny.png").exists())
 
 
 if __name__ == "__main__":

@@ -133,6 +133,9 @@ static inline uint32_t zizhan_audio_capture_push_48k_mono(volatile ZizhanAudioCa
     return 0u;
   }
   uint64_t t = cap->cap_written;
+  if (t > UINT64_MAX - (uint64_t)mono_frames) {
+    return 0u;
+  }
   for (uint32_t i = 0; i < mono_frames; ++i, ++t) {
     ring[t % ZIZHAN_AUDIO_RING_FRAMES] = src_48k_mono[i];
   }
@@ -158,8 +161,11 @@ static inline uint32_t zizhan_audio_capture_push_96k_stereo(volatile ZizhanAudio
   }
   const uint32_t out_frames = stereo_frames_96k / 2u;
   uint64_t t = cap->cap_written;
+  if (t > UINT64_MAX - (uint64_t)out_frames) {
+    return 0u;
+  }
   for (uint32_t i = 0; i < out_frames; ++i, ++t) {
-    const uint32_t s = 4u * i;
+    const size_t s = (size_t)i * 4u;
     int32_t acc = 0;
     if (stereo_mix) {
       acc = (int32_t)src_96k_lr[s] + (int32_t)src_96k_lr[s + 1u] +

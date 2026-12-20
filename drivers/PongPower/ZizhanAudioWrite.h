@@ -15,11 +15,27 @@ typedef struct {
  unsigned phase,sent,ack,ignored,uncertain,reason;uint32_t handle,token,remote,sequence;
  unsigned bytes;uint64_t address,began_us;
 } ZizhanWriteState;
-static inline void zizhan_write_put32(uint8_t *p,uint32_t v){for(unsigned i=0;i<4;++i)p[i]=(uint8_t)(v>>(i*8));}
-static inline void zizhan_write_fail(ZizhanWriteState *s,unsigned reason){s->phase=ZizhanWriteFailed;s->reason=reason;s->uncertain=1;}
+static inline void zizhan_write_put32(uint8_t *p,uint32_t v){
+ if(!p){
+  return;
+ }
+ for(unsigned i=0;i<4;++i){
+  p[i]=(uint8_t)(v>>(i*8));
+ }
+}
+static inline void zizhan_write_fail(ZizhanWriteState *s,unsigned reason){
+ if(!s){
+  return;
+ }
+ s->phase=ZizhanWriteFailed;s->reason=reason;s->uncertain=1;
+}
 static inline unsigned zizhan_write_next(ZizhanWriteState *s,uint64_t now,uint8_t out[512]){
- if(s->phase!=ZizhanWriteReady)return 0;
- if(!s->bytes)s->bytes=ZizhanWriteBytes;
+ if(!s||!out||s->phase!=ZizhanWriteReady){
+  return 0;
+ }
+ if(!s->bytes){
+  s->bytes=ZizhanWriteBytes;
+ }
  if(s->sequence>3||!s->bytes||s->bytes>65536u||(s->bytes&3u)||!s->handle||
     (s->address>>32)!=1||(s->address&4095)||!(uint32_t)s->address||(uint32_t)s->address>0xffff0000u){zizhan_write_fail(s,1);return 0;}
  uint8_t body[44]={0};zizhan_write_put32(body,(uint32_t)s->address);zizhan_write_put32(body+4,(uint32_t)(s->address>>32));
@@ -29,6 +45,9 @@ static inline unsigned zizhan_write_next(ZizhanWriteState *s,uint64_t now,uint8_
  s->token=p.token;s->phase=ZizhanWriteWaiting;s->uncertain=1;s->began_us=now;++s->sent;return n;
 }
 static inline int zizhan_write_receive(ZizhanWriteState *s,const uint8_t *bytes,unsigned length){
+ if(!s||!bytes){
+  return 0;
+ }
  GprPacket p;if(s->phase!=ZizhanWriteWaiting||gpr_decode(bytes,length,&p)!=GprOk||p.size!=length||p.src_domain!=2||p.dst_domain!=3||p.src_port!=ZizhanPcmShmem||p.dst_port!=ZizhanPcmPort||p.token!=s->token){++s->ignored;return 0;}
  if(p.opcode==GPR_OP_BASIC_RESULT){
   if(p.payload_bytes!=8||zizhan_tdm_le32(p.payload)!=AR_OP_WRITE){zizhan_write_fail(s,2);return -1;}
@@ -43,5 +62,9 @@ static inline int zizhan_write_receive(ZizhanWriteState *s,const uint8_t *bytes,
  if(s->remote||zizhan_tdm_le32(p.payload+16)||zizhan_tdm_le32(p.payload+20)||zizhan_tdm_le32(p.payload+24)||zizhan_tdm_le32(p.payload+28)){zizhan_write_fail(s,3);return -1;}
  s->phase=ZizhanWriteDone;s->uncertain=0;++s->ack;return 1;
 }
-static inline void zizhan_write_tick(ZizhanWriteState *s,uint64_t now){if(s->phase==ZizhanWriteWaiting&&(now<s->began_us||now-s->began_us>=2000000))zizhan_write_fail(s,4);}
+static inline void zizhan_write_tick(ZizhanWriteState *s,uint64_t now){
+ if(s&&s->phase==ZizhanWriteWaiting&&(now<s->began_us||now-s->began_us>=2000000)){
+  zizhan_write_fail(s,4);
+ }
+}
 #endif

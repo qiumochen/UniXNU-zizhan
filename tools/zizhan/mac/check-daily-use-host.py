@@ -38,6 +38,20 @@ def main():
         # Phase 4/5/6/7 unified regression orchestrator, OS-trial idempotency, repo hygiene, ISP A/B, stock-cam rec, gyro/mag HID & klog-doctor gates.
         "daily-use-regression.py",
         "os-trial-idempotency.py",
+        # Host Task #44: bounded adb/guard calls, atomic klog/dscsym state, hygiene rule.
+        "os-trial-guard-timeouts.py",
+        "klog-state.py",
+        "dscsym-index.py",
+        # Host Task #47: ASan/UBSan boundary regression of the five SpringBoard/backboardd userland headers.
+        "userland-headers-asan.py",
+        # Host Task #54: ASan/UBSan boundary regression of the five PongPower QCOM IPC/DSP/firmware headers.
+        "pongpower-core-headers-asan.py",
+        # Host Task #55: ASan/UBSan boundary regression of the seven NativeUfs/NativeRamBlock storage headers.
+        "native-storage-headers-asan.py",
+        # Host Task #56 (UAT-02): ASan/UBSan boundary regression of the pure-host PongWifi headers.
+        "pongwifi-headers-asan.py",
+        # Host Task #57 (UAT-03): ASan/UBSan boundary regression of the pure-host PongPower audio & amp headers.
+        "pongpower-audio-amp-asan.py",
         "init-entitlement-gate.py",
         "repo-hygiene.py",
         "zizhan-isp-ab-compare.py",
@@ -49,6 +63,10 @@ def main():
         "usbkick-companion.py",
         "compat-suite-routes.py",
         "zizhan-keychain18.py",
+        "userland-c-runtime-audit.py",
+        "userland-audio-debugd-audit.py",
+        "userland-bt-settings-audit.py",
+        "userland-init-snapshot-audio-audit.py",
         "run-soak60.py",
         "sysctl-no-eagain.py",
         "zizhan-apns-proto.py",
@@ -62,6 +80,7 @@ def main():
         "zizhan-esp-stage.py",
         "reboot-to-ipados.py",
         "build-m4-dualboot.py",
+        "run-wave-outer-o2.py",
         "run-wave-outer-o3.py",
         "run-wave-o2-soak.py",
         "run-wave-cam-burst-photos.py",

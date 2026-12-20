@@ -134,7 +134,11 @@ struct service {
 static CFTypeRef
 service_copy_property(__attribute__((unused)) void *target, void *refcon, __attribute__((unused)) IOHIDServiceClientRef service, CFStringRef key)
 {
-    CFTypeRef value=key?CFDictionaryGetValue(((struct service *)refcon)->properties,key):NULL;
+    const struct service *state = (const struct service *)refcon;
+    if (!state || !state->properties) {
+        return NULL;
+    }
+    CFTypeRef value=key?CFDictionaryGetValue(state->properties,key):NULL;
 	return value ? CFRetain(value) : NULL;
 }
 
@@ -182,12 +186,16 @@ static Boolean
 service_set_property(__attribute__((unused)) void *target, void *refcon, __attribute__((unused)) IOHIDServiceClientRef service, CFStringRef key,
     CFTypeRef value)
 {
+    struct service *state = (struct service *)refcon;
+    if (!state) {
+        return false;
+    }
 	/* the last thing the event server does when it opens a service; see make_service() */
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
 	    CFGetTypeID(value) == CFBooleanGetTypeID()) {
-		__atomic_store_n(&((struct service *)refcon)->opened,CFBooleanGetValue(value),__ATOMIC_RELEASE);
+		__atomic_store_n(&state->opened,CFBooleanGetValue(value),__ATOMIC_RELEASE);
 	}
-	if (((struct service *)refcon)->sensor && key != NULL && ((struct service *)refcon)->told++ < 24) {
+	if (state->sensor && key != NULL && state->told++ < 24) {
 		char name[64] = "?", text[96] = "?";
 		CFStringRef shown = value ? CFCopyDescription(value) : NULL;
 
@@ -198,7 +206,7 @@ service_set_property(__attribute__((unused)) void *target, void *refcon, __attri
 		}
 		say("Zizhan sensors HID: set %s = %s\n", name, text);
 	}
-	if (((struct service *)refcon)->display && key != NULL && value != NULL &&
+	if (state->display && key != NULL && value != NULL &&
         CFEqual(key, CFSTR("TouchDetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
 		int mode = 0;
 

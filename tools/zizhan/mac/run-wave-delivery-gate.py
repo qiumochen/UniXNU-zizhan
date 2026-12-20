@@ -1522,8 +1522,11 @@ def is_bili_feed_ready(
         return {"ready": False, "error": f"decode_error:{exc}"}
     x0 = max(0, min(w - 1, int(round(roi_norm[0] * w))))
     y0 = max(0, min(h - 1, int(round(roi_norm[1] * h))))
-    x1 = max(x0 + 4, min(w, int(round(roi_norm[2] * w))))
-    y1 = max(y0 + 2, min(h, int(round(roi_norm[3] * h))))
+    # Host Task #46: the ROI never extends past the decoded image (a tiny/odd capture used to index past the buffer).
+    x1 = min(w, max(x0 + 4, int(round(roi_norm[2] * w))))
+    y1 = min(h, max(y0 + 2, int(round(roi_norm[3] * h))))
+    if x1 - x0 < 2 or y1 <= y0:
+        return {"ready": False, "error": f"roi_outside_image:{w}x{h}"}
     step = max(1, min((x1 - x0) // 100, (y1 - y0) // 70))
     sat = 0
     edge = 0

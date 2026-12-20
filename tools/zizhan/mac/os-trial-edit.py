@@ -645,12 +645,36 @@ def check_guard_state(ps_text, battery_tenths=None, allow_hot=False):
         verify_battery_temp_tenths(battery_tenths)
 
 
+# Host Task #44: the pre-flight guard talks to adb before any write; a wedged adb daemon or an offline device
+# must stop the unattended round with a message, not hang it forever.
+GUARD_ADB_TIMEOUT_S = 90.0
+GUARD_LOCAL_TIMEOUT_S = 30.0
+REBOOT_SCRIPT_TIMEOUT_S = 300.0
+WAIT_ANDROID_OUTER_TIMEOUT_S = 240.0   # wait-android.py itself is told --timeout 120
+
+
 def guard():
-    if subprocess.run(["bash", str(REPO / "tools/zizhan/mac/adb-visible.sh")], env=dict(os.environ, ZIZHAN_SRC=str(ROOT))).returncode:
+    try:
+        visible = subprocess.run(
+            ["bash", str(REPO / "tools/zizhan/mac/adb-visible.sh")],
+            env=dict(os.environ, ZIZHAN_SRC=str(ROOT)),
+            timeout=GUARD_ADB_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit(f"adb-visible.sh timed out after {GUARD_ADB_TIMEOUT_S:g}s; adb is wedged")
+    if visible.returncode:
         sys.exit("Android adb device required")
-    ps = subprocess.check_output(["ps", "-axo", "command"], text=True)
+    try:
+        ps = subprocess.check_output(["ps", "-axo", "command"], text=True, timeout=GUARD_LOCAL_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"cannot list processes for the device-writer guard ({type(exc).__name__})")
     adb_bin = os.environ.get("ADB_BIN", "adb")
-    batt = subprocess.run([adb_bin, "shell", "dumpsys", "battery"], capture_output=True, text=True, check=False)
+    try:
+        batt = subprocess.run(
+            [adb_bin, "shell", "dumpsys", "battery"], capture_output=True, text=True, check=False, timeout=GUARD_ADB_TIMEOUT_S
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit(f"battery query failed ({type(exc).__name__}); adb must answer before an OS trial write")
     m = re.search(r"(?m)^\s*temperature:\s*(-?[0-9]+)", batt.stdout or "")
     temp_str = m.group(1) if m else None
     try:
@@ -924,16 +948,25 @@ def reboot_android_for_clean_usb_cooldown(lan_rescue_script=None, wait_android_s
         log(f"WARN: lan-rescue script missing ({script}); skipping post-install Android reboot")
         return 1
     log("triggering clean Android reboot via lan-rescue.py to clear same-boot heavy-ADB USB latch")
-    res = subprocess.run([sys.executable, str(script), "reboot"], check=False)
+    try:
+        res = subprocess.run([sys.executable, str(script), "reboot"], check=False, timeout=REBOOT_SCRIPT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        log(f"WARN: lan-rescue reboot did not finish within {REBOOT_SCRIPT_TIMEOUT_S:g}s")
+        return 124
     rc = int(res.returncode)
     if rc == 0 and wait_fresh:
         wait_script = Path(wait_android_script) if wait_android_script else (here / "wait-android.py")
         if wait_script.is_file():
             log("waiting for fresh post-reboot Android session (--max-uptime 60)")
-            wres = subprocess.run(
-                [sys.executable, str(wait_script), "--timeout", "120", "--max-uptime", "60"],
-                check=False,
-            )
+            try:
+                wres = subprocess.run(
+                    [sys.executable, str(wait_script), "--timeout", "120", "--max-uptime", "60"],
+                    check=False,
+                    timeout=WAIT_ANDROID_OUTER_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired:
+                log(f"WARN: wait-android did not finish within {WAIT_ANDROID_OUTER_TIMEOUT_S:g}s")
+                return 124
             return int(wres.returncode)
     return rc
 

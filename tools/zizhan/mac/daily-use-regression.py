@@ -1498,8 +1498,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "smoke":
         mac_dir = wt / "tools/zizhan/mac"
         out_dir.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run([sys.executable, str(mac_dir / "zctl.py"), "health", "--save-dir", str(out_dir / "health")], check=False)
-        return res.returncode
+        try:
+            res = subprocess.run(
+                [sys.executable, str(mac_dir / "zctl.py"), "health", "--save-dir", str(out_dir / "health")],
+                check=False,
+                timeout=MODE_SPECS["smoke"]["default_timeout_s"],
+            )
+            return res.returncode
+        except subprocess.TimeoutExpired:
+            print(
+                f"ERROR: zctl health exceeded {MODE_SPECS['smoke']['default_timeout_s']}s smoke timeout",
+                file=sys.stderr,
+            )
+            return 124
 
     print(f"Plan ready for mode={args.mode}; invoke corresponding soak/daily runner with --out-dir {out_dir}")
     return 0

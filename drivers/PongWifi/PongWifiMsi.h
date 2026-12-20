@@ -59,7 +59,8 @@ static inline int pong_wifi_msi_on_irq(PongWifiMsiGuard *g, uint32_t pending)
     if (__atomic_load_n(&g->masked, __ATOMIC_ACQUIRE) != 0u) {
         return 0;
     }
-    const uint32_t streak = __atomic_load_n(&g->empty_streak, __ATOMIC_RELAXED) + 1u;
+    const uint32_t cur_streak = __atomic_load_n(&g->empty_streak, __ATOMIC_RELAXED);
+    const uint32_t streak = (cur_streak < UINT32_MAX) ? (cur_streak + 1u) : UINT32_MAX;
     __atomic_store_n(&g->empty_streak, streak, __ATOMIC_RELAXED);
     if (streak >= PONG_WIFI_MSI_EMPTY_LIMIT) {
         __atomic_store_n(&g->masked, 1u, __ATOMIC_RELEASE);
@@ -92,13 +93,16 @@ static inline int pong_wifi_msi_worker_step(PongWifiMsiGuard *g,
         return 0;
     }
     if (g->rearm_at_ms == 0ull) {
-        const uint32_t next_strikes = __atomic_load_n(&g->strikes, __ATOMIC_RELAXED) + 1u;
+        const uint32_t cur_strikes = __atomic_load_n(&g->strikes, __ATOMIC_RELAXED);
+        const uint32_t next_strikes = (cur_strikes < UINT32_MAX) ? (cur_strikes + 1u) : UINT32_MAX;
         __atomic_store_n(&g->strikes, next_strikes, __ATOMIC_RELAXED);
         if (next_strikes >= PONG_WIFI_MSI_MAX_STRIKES) {
             g->permanent_fallback = 1u;
             return 2;
         }
-        g->rearm_at_ms = now_ms + PONG_WIFI_MSI_COOLDOWN_MS;
+        g->rearm_at_ms = (now_ms > UINT64_MAX - (uint64_t)PONG_WIFI_MSI_COOLDOWN_MS)
+                             ? UINT64_MAX
+                             : (now_ms + (uint64_t)PONG_WIFI_MSI_COOLDOWN_MS);
         return 0;
     }
     if (now_ms >= g->rearm_at_ms) {
@@ -275,6 +279,10 @@ static inline int pong_wifi_irq_gate_due(PongWifiIrqGate *gate,
         gate->initialized = 1u;
         return 1;
     }
+    if (gate->initialized && now_ms < gate->last_raise_ms) {
+        gate->last_raise_ms = now_ms;
+        return 0;
+    }
     if (!gate->initialized || (now_ms - gate->last_raise_ms) >= (uint64_t)eff_raise_ms) {
         gate->fallback_raises++;
         gate->last_raise_ms = now_ms;
@@ -319,7 +327,9 @@ static inline int pong_wifi_busy_should_yield(PongWifiBusyBudget *b,
     if (b->streak == 0u) {
         b->burst_start_us = now_us;
     }
-    b->streak++;
+    if (b->streak < UINT32_MAX) {
+        b->streak++;
+    }
     if (b->streak >= PONG_WIFI_BUSY_BURST_MAX ||
         (now_us >= b->burst_start_us &&
          (now_us - b->burst_start_us) >= (uint64_t)PONG_WIFI_BUSY_BUDGET_US)) {

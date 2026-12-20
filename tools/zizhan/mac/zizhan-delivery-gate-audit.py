@@ -1032,20 +1032,55 @@ def audit_wave_cam(
     }
 
 
-def audit_out_dir(out_dir: Path, *, freeze_since: str = "2026-12-16") -> dict[str, Any]:
+APPROVED_ATTENDED_MANIFESTS: tuple[str, ...] = (
+    "DELIVERY_MANIFEST.json",
+    "PONG_BUILD_RESULT.json",
+    "build.json",
+)
+
+
+def _find_valid_attended_manifest(entry: Path) -> str | None:
+    """Return the matched canonical manifest filename if `entry` is a directory with valid non-empty JSON."""
+    if not entry.is_dir():
+        return None
+    for rel in APPROVED_ATTENDED_MANIFESTS:
+        mp = entry / rel
+        if not mp.is_file():
+            continue
+        try:
+            raw = mp.read_text(encoding="utf-8").strip()
+            if not raw:
+                continue
+            parsed = json.loads(raw)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, dict) and len(parsed) > 0:
+            return rel
+    return None
+
+
+def audit_out_dir(
+    out_dir: Path,
+    *,
+    freeze_since: str = "2026-12-16",
+    allowed_attended: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """Check an output directory for unauthorized post-freeze `*-attended` packages."""
     out_dir = Path(out_dir)
+    allow_set = {str(x).strip() for x in (allowed_attended or []) if str(x).strip()}
     if not out_dir.is_dir():
         return {
             "ok": False,
             "dir_name": out_dir.name,
             "freeze_since": freeze_since,
+            "approved_historical_attended": [],
             "unauthorized_attended_packages": [],
             "legacy_pre_freeze_attended_count": 0,
             "blocking_failures": [f"out_dir:missing_directory:{out_dir.name}"],
         }
 
     cutoff_ts = datetime.strptime(freeze_since, "%Y-%m-%d").timestamp()
+    approved_historical: list[dict[str, Any]] = []
     unauthorized: list[dict[str, Any]] = []
     legacy_count = 0
 
@@ -1064,6 +1099,25 @@ def audit_out_dir(out_dir: Path, *, freeze_since: str = "2026-12-16") -> dict[st
         is_post_freeze_time = mtime >= cutoff_ts
         is_post_freeze_name = bool(RE_POST_FREEZE_TAG.search(name))
         if is_post_freeze_time or is_post_freeze_name:
+            if name in allow_set:
+                manifest_name = _find_valid_attended_manifest(entry)
+                if manifest_name is not None:
+                    approved_historical.append(
+                        {
+                            "name": name,
+                            "mtime": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                            "manifest": manifest_name,
+                        }
+                    )
+                    continue
+                unauthorized.append(
+                    {
+                        "name": name,
+                        "mtime": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                        "reason": "allowlisted_missing_valid_manifest",
+                    }
+                )
+                continue
             unauthorized.append(
                 {
                     "name": name,
@@ -1086,6 +1140,7 @@ def audit_out_dir(out_dir: Path, *, freeze_since: str = "2026-12-16") -> dict[st
         "ok": len(failures) == 0,
         "dir_name": out_dir.name,
         "freeze_since": freeze_since,
+        "approved_historical_attended": approved_historical,
         "unauthorized_attended_packages": unauthorized,
         "legacy_pre_freeze_attended_count": legacy_count,
         "blocking_failures": failures,
@@ -1099,6 +1154,7 @@ def audit_delivery_gate(
     wave_cam: Path | None = None,
     out_dir: Path | None = None,
     freeze_since: str = "2026-12-16",
+    allowed_attended: list[str] | set[str] | tuple[str, ...] | None = None,
     audio_timeline_mod: Any = None,
 ) -> dict[str, Any]:
     """Run complete read-only Carbon delivery-gate machine audit across all supplied waves."""
@@ -1107,7 +1163,11 @@ def audit_delivery_gate(
     w1 = audit_wave_obs15_16(wave_obs15_16)
     w2 = audit_wave_delivery(wave_delivery, audio_timeline_mod=tl_mod)
     w3 = audit_wave_cam(wave_cam, audio_timeline_mod=tl_mod) if wave_cam is not None else None
-    out_rep = audit_out_dir(out_dir, freeze_since=freeze_since) if out_dir is not None else None
+    out_rep = (
+        audit_out_dir(out_dir, freeze_since=freeze_since, allowed_attended=allowed_attended)
+        if out_dir is not None
+        else None
+    )
 
     blocking_failures: list[str] = []
     blocking_failures.extend(w1["blocking_failures"])
@@ -1188,6 +1248,7 @@ def format_audit_text(report: dict[str, Any]) -> str:
         lines.append(
             f"\n[out_dir_audit] {out_rep.get('dir_name')} -> {st} "
             f"(freeze_since={out_rep.get('freeze_since')}, "
+            f"approved_historical={len(out_rep.get('approved_historical_attended') or [])}, "
             f"unauthorized={len(out_rep.get('unauthorized_attended_packages') or [])}, "
             f"legacy_pre_freeze={out_rep.get('legacy_pre_freeze_attended_count')})"
         )
@@ -1236,6 +1297,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="YYYY-MM-DD cutoff date for attended package freeze check (default: 2026-12-16).",
     )
     ap.add_argument(
+        "--allow-attended",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help=(
+            "Repeatable exact directory name of a previously gate-signed historical *-attended "
+            "package to exempt in --out-dir (still requires a valid non-empty JSON manifest)."
+        ),
+    )
+    ap.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output.",
@@ -1252,6 +1323,7 @@ def main(argv: list[str] | None = None) -> int:
         wave_cam=args.wave_cam,
         out_dir=args.out_dir,
         freeze_since=args.freeze_since,
+        allowed_attended=args.allow_attended,
     )
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

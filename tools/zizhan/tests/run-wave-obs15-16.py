@@ -556,6 +556,116 @@ class RunWaveObs1516Tests(unittest.TestCase):
         self.assertEqual(idx["n"], 1)
         self.assertEqual(sleeps, [])
 
+    def test_phase101h_poll_cc_state_settled_and_strict_verdict(self) -> None:
+        # 1) 1 -> 1 -> 2 converges cleanly with 2 extra polls (1.2s)
+        seq_112 = [
+            {"active_ori": 1, "cc_state": 1},
+            {"active_ori": 1, "cc_state": 1},
+            {"active_ori": 1, "cc_state": 2},
+        ]
+        it = iter(seq_112)
+        sleeps: list[float] = []
+        st, polls = self.mod.poll_cc_state_settled(
+            lambda: next(it), max_attempts=6, poll_wait_s=0.6, sleep_fn=sleeps.append
+        )
+        self.assertEqual(st, {"active_ori": 1, "cc_state": 2})
+        self.assertEqual(polls, 2)
+        self.assertEqual(sleeps, [0.6, 0.6])
+
+        # 2) Persistent cc_state==1 exhausts 6 attempts (5 sleeps) and verdict MUST STILL FAIL
+        sleeps.clear()
+        calls = {"n": 0}
+
+        def _always_1() -> dict:
+            calls["n"] += 1
+            return {"active_ori": 1, "cc_state": 1}
+
+        st1, polls1 = self.mod.poll_cc_state_settled(
+            _always_1, max_attempts=6, poll_wait_s=0.6, sleep_fn=sleeps.append
+        )
+        self.assertEqual(st1, {"active_ori": 1, "cc_state": 1})
+        self.assertEqual(calls["n"], 6)
+        self.assertEqual(polls1, 5)
+        self.assertEqual(sleeps, [0.6] * 5)
+
+        # Verify evaluate_obs15_16_verdict STILL strictly rejects cc_state==1
+        base_verdict_kw = dict(
+            boot_status={"locked": 0, "active_ori": 4, "home_ori": 4, "sb_ori": 4},
+            upright_status={"locked": 0, "active_ori": 4, "home_ori": 4, "sb_ori": 4},
+            cc_p1_pixels={"page1_visible": True},
+            cc_p1_status={"locked": 0, "active_ori": 4, "cc_state": 2},
+            orient_lock_on_status={"locked": 1},
+            orient_lock_off_status={"locked": 0},
+            cc_p2_diff={"ok": True, "mean_abs_diff": 6.5, "dst_nonblack_ratio": 0.9},
+            cc_after_dismiss_status={"cc_state": 0},
+            rotation_steps=[
+                {"expected_ori": o, "actual_ori": o, "home_ori": o, "sb_ori": o}
+                for o in (4, 1, 3, 2, 4)
+            ],
+            cc_4way_checks=[
+                {
+                    "ori": o,
+                    "pixels": {"page1_visible": True},
+                    "pull_status": {"active_ori": o, "cc_state": 1 if o == 1 else 2},
+                    "dismiss_status": {"cc_state": 0},
+                }
+                for o in (4, 1, 3, 2)
+            ],
+            fold_closed_status={"locked": 1, "lock_ori": 1, "fold_flag": 1},
+            fold_open_status={"locked": 0, "lock_ori": 0, "fold_flag": 0},
+            klog_stats={
+                "unbalanced_calls_count": 0,
+                "nil_layer_state_count": 0,
+                "cc_hooks_installed": 4,
+                "cc_prewarm_complete": True,
+                "hid_gyro_invert": 0,
+                "hid_low_tilt": 1,
+                "slpi_live_accel": {"ok": True, "valid_samples": 10},
+            },
+            health_rc=0,
+            health_text="Verdict: PASS  Crashes: 0",
+            doctor_report={"overall_verdict": "PASS", "redlines": {}},
+            crash_blocking_count=0,
+        )
+        v_fail1 = self.mod.evaluate_obs15_16_verdict(**base_verdict_kw)
+        self.assertEqual(v_fail1["verdict"], "FAIL")
+        self.assertTrue(
+            any("cc_4way_wori1_pull_state_failed:active=1,cc=1" in r for r in v_fail1["reasons"]),
+            v_fail1["reasons"],
+        )
+
+        # 3) cc_state==0 stops immediately on attempt 1 with 0 sleeps (and verdict rejects)
+        sleeps.clear()
+        calls["n"] = 0
+
+        def _state_0() -> dict:
+            calls["n"] += 1
+            return {"active_ori": 3, "cc_state": 0}
+
+        st0, polls0 = self.mod.poll_cc_state_settled(
+            _state_0, max_attempts=6, poll_wait_s=0.6, sleep_fn=sleeps.append
+        )
+        self.assertEqual(st0, {"active_ori": 3, "cc_state": 0})
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(polls0, 0)
+        self.assertEqual(sleeps, [])
+
+        # 4) cc_state==2 stops immediately with 0 extra polls and 0 sleeps
+        sleeps.clear()
+        calls["n"] = 0
+
+        def _state_2() -> dict:
+            calls["n"] += 1
+            return {"active_ori": 4, "cc_state": 2}
+
+        st2, polls2 = self.mod.poll_cc_state_settled(
+            _state_2, max_attempts=6, poll_wait_s=0.6, sleep_fn=sleeps.append
+        )
+        self.assertEqual(st2, {"active_ori": 4, "cc_state": 2})
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(polls2, 0)
+        self.assertEqual(sleeps, [])
+
 
 if __name__ == "__main__":
     unittest.main()

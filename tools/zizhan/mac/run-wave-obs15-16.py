@@ -786,6 +786,33 @@ class IncrementalKlogCollector:
         }
 
 
+def poll_cc_state_settled(
+    query_fn: Callable[[], dict[str, int] | None],
+    *,
+    max_attempts: int = 6,
+    poll_wait_s: float = 0.6,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+) -> tuple[dict[str, int] | None, int]:
+    """Bounded poll while Control Center is in transient cc_state==1 (Presenting).
+
+    Stops immediately on cc_state==2 (Presented), cc_state==0 (Dismissed), or any non-1 state.
+    Never relaxes the strict verdict requirement that cc_state must settle to 2.
+    Returns `(latest_status, settle_polls)` where `settle_polls` counts extra polls after the first.
+    """
+    attempts = max(1, int(max_attempts))
+    st = query_fn()
+    settle_polls = 0
+    while (
+        settle_polls < (attempts - 1)
+        and isinstance(st, dict)
+        and st.get("cc_state") == 1
+    ):
+        sleep_fn(poll_wait_s)
+        st = query_fn()
+        settle_polls += 1
+    return st, settle_polls
+
+
 def main(argv: list[str] | None = None) -> int:
     src = DEFAULT_SRC
     default_img = src / "out/phase86-v62-obs15-16-silent/pong-xnu-initial.img"
@@ -1040,11 +1067,16 @@ def main(argv: list[str] | None = None) -> int:
             {"op": "swipe", "panel": "inner", "x0": x0, "y0": y0, "x1": x1, "y1": y1, "ms": 260, "steps": 14},
         )
         time.sleep(1.5)
+        cc_p1_status, cc_p1_settle_polls = poll_cc_state_settled(
+            lambda: _query_orient_status(0.8),
+            max_attempts=6,
+            poll_wait_s=0.6,
+        )
         p_cc1 = _cap("02-cc-first-pull-p1.png")
         cc_p1_pixels = analyze_cc_page1_pixels(p_cc1, ori=4)
-        cc_p1_status = _query_orient_status(0.8)
         summary["cc_first_pull_p1_pixels"] = cc_p1_pixels
         summary["cc_first_pull_p1_status"] = cc_p1_status
+        summary["cc_first_pull_settle_polls"] = cc_p1_settle_polls
 
         # Tap Orientation Lock button ON -> verify locked==1, then tap OFF -> verify locked==0
         tx, ty = WORI4_ORIENT_LOCK_TAP
@@ -1120,7 +1152,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 time.sleep(1.5)
                 cc_shot_name = f"06-rot-{idx:02d}-cc-pull-wori{exp_ori}.png"
-                st_pull4 = _query_orient_status(0.8)
+                st_pull4, pull4_settle_polls = poll_cc_state_settled(
+                    lambda: _query_orient_status(0.8),
+                    max_attempts=6,
+                    poll_wait_s=0.6,
+                )
                 _, px_4, recapture_used = capture_cc_4way_steady(
                     capture_fn=lambda nm=cc_shot_name: _cap(nm),
                     analyze_fn=lambda p, o=exp_ori: analyze_cc_page1_pixels(p, ori=o),
@@ -1139,6 +1175,7 @@ def main(argv: list[str] | None = None) -> int:
                         "pull_swipe_px": list(spec_4["pull"]),
                         "dismiss_tap_px": list(spec_4["dismiss"]),
                         "shot": cc_shot_name,
+                        "settle_polls": pull4_settle_polls,
                         "recapture_used": recapture_used,
                         "pixels": px_4,
                         "pull_status": st_pull4,

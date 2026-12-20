@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Host regressions for Phase 3 P0 upstream GPU patches (U-01 Mesa sysctl + U-02 PongMetal/m2v)."""
+import argparse
+import importlib.util
 from pathlib import Path
 import os
 import re
@@ -67,7 +69,29 @@ def check_u01_mesa_sysctl() -> None:
     assert "+#include <sys/sysctl.h>" in t05
     assert "MIN2(fallback, info->va_size)" in t05
     assert "0005-zizhan-darwin-os-misc-sysctl.patch" in turnip_py
+    assert "0006-zizhan-darwin-bo-pressure-drain.patch" in turnip_py
     assert "HAVE_SYSCONF && !DETECT_OS_APPLE" in turnip_py
+
+    # build-pong-turnip.py: ninja parallelism is bounded by PONG_NINJA_JOBS (<= 4) and
+    # Homebrew bison / the running interpreter win over /usr/bin (system bison is 2.3).
+    assert "-j6" not in turnip_py
+    assert "'-j'+ninja_jobs()" in turnip_py
+    spec = importlib.util.spec_from_file_location("zizhan_build_pong_turnip", REPO / "scripts/build-pong-turnip.py")
+    turnip = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(turnip)
+    assert turnip.ninja_jobs({}) == "4"
+    assert turnip.ninja_jobs({"PONG_NINJA_JOBS": "1"}) == "1"
+    assert turnip.ninja_jobs({"PONG_NINJA_JOBS": " 3 "}) == "3"
+    for bad in ("", "0", "-2", "5", "6", "64", "abc", "2.5", "4x"):
+        assert turnip.ninja_jobs({"PONG_NINJA_JOBS": bad}) == "4", bad
+    entries = turnip.build_path_entries("/tmp/zz-tools", "/tmp/zz-venv", "/usr/bin/python3")
+    assert entries[:2] == ["/tmp/zz-venv/bin", "/tmp/zz-tools"]
+    assert "/usr/bin" not in entries
+    for d in turnip.HOMEBREW_BISON_DIRS:
+        if Path(d).is_dir():
+            assert d in entries and entries.index(d) > 1
+    assert "/tmp/zz-brew/bin" in turnip.build_path_entries("/tmp/zz-tools", "/tmp/zz-venv", "/tmp/zz-brew/bin/python3")
+    assert len(entries) == len(set(entries))
 
 
 def check_u02_m2v_and_frontend_portable() -> None:
@@ -82,6 +106,12 @@ def check_u02_m2v_and_frontend_portable() -> None:
     verify_unified_diff_structure(p21)
     t22 = verify_unified_diff_structure(p22)
     t23 = verify_unified_diff_structure(p23)
+
+    # A context line that does not exist in the upstream tree breaks `git apply` on the real
+    # checkout while the synthetic reconstruction below still passes: no "// pad N" lines.
+    pad_re = re.compile(r"^[ +-]\s*// pad \d+$", re.M)
+    for pp in sorted((REPO / "patches/metal2vulkan").glob("*.patch")) + sorted((REPO / "patches/mesa").glob("*.patch")):
+        assert not pad_re.search(pp.read_text(encoding="utf-8")), f"{pp.name}: synthetic '// pad N' line in patch"
 
     assert "+pub const SEMANTICS_VERSION: u32 = 1699;" in t22
     assert "+pub const SEARCH_STEPS: u32 = 14;" in t22
@@ -281,6 +311,21 @@ def check_u02_macos_live_frontend() -> None:
 
 extern "C" id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID,
                                        void (*missing)(const char *, const char *));
+extern "C" size_t native_bridge_metal_telemetry(char *out, size_t size);
+
+/* Host Task #38: the "A live=..." allocation-accounting telemetry row, absent unless accounting is on. */
+struct AllocRow { bool present; unsigned long long live_k, peak_k, objs, peak_objs, refused, underflow; };
+static AllocRow alloc_row(void) {
+    static char tel[16384];
+    native_bridge_metal_telemetry(tel, sizeof tel);
+    AllocRow r = {false, 0, 0, 0, 0, 0, 0};
+    const char *a = strstr(tel, "\nA live=");
+    if (a != nullptr) {
+        r.present = sscanf(a + 1, "A live=%lluk peak=%lluk objs=%llu/%llu ref=%llu und=%llu", &r.live_k, &r.peak_k, &r.objs,
+                           &r.peak_objs, &r.refused, &r.underflow) == 6;
+    }
+    return r;
+}
 
 @interface NSObject (NBTestRenderBarrier)
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
@@ -610,6 +655,62 @@ int main(void) {
         MTLArchitecture *arch = [dev architecture];
         assert(arch != nil);
         assert(arch.name != nil && [arch.name isEqualToString:@"applegpu_g9p"]);
+
+        /* 8. Host Task #38: allocation accounting is default-off (no telemetry row, no state) and, when the
+         * ZIZHAN_METAL_ALLOC_ACCOUNT=1 run switches it on, charges and gives back exactly what it counted. */
+        const bool acct_on = getenv("ZIZHAN_METAL_ALLOC_ACCOUNT") != nullptr;
+        const AllocRow base = alloc_row();
+        assert(base.present == acct_on);
+        if (acct_on) {
+            assert(base.underflow == 0 && base.refused == 0);
+            @autoreleasepool {
+                id<MTLBuffer> b1 = [dev newBufferWithLength:(1u << 20) options:MTLResourceStorageModeShared];
+                AllocRow r = alloc_row();
+                assert(r.live_k == base.live_k + 1024 && r.objs == base.objs + 1);
+                uint8_t seed[64] = {};
+                id<MTLBuffer> b2 = [dev newBufferWithBytes:seed length:sizeof seed options:MTLResourceStorageModeShared];
+                (void)b2;
+                r = alloc_row();
+                assert(r.objs == base.objs + 2);
+                MTLTextureDescriptor *t256 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                                width:256 height:256 mipmapped:NO];
+                id<MTLTexture> t1 = [dev newTextureWithDescriptor:t256];
+                const AllocRow afterTex = alloc_row();
+                assert(afterTex.objs == r.objs + 1 && afterTex.live_k == r.live_k + 256); /* 256*256*4 bytes */
+                /* Views and textures over a buffer share their owner's memory: never charged again. */
+                id<MTLTexture> view = [t1 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+                id<MTLTexture> onBuf = [b1 newTextureWithDescriptor:t256 offset:0 bytesPerRow:1024];
+                assert(view != nil && onBuf != nil);
+                const AllocRow afterViews = alloc_row();
+                assert(afterViews.live_k == afterTex.live_k && afterViews.objs == afterTex.objs);
+                MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+                hd.size = 4u << 20;
+                hd.storageMode = MTLStorageModeShared;
+                id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+                assert(heap != nil);
+                const AllocRow afterHeap = alloc_row();
+                assert(afterHeap.live_k == afterViews.live_k + 4096 && afterHeap.objs == afterViews.objs + 1);
+                /* A resource the heap places lives inside the heap's bytes. */
+                id<MTLBuffer> hb = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                assert(hb != nil && alloc_row().live_k == afterHeap.live_k);
+                hb = nil;
+                heap = nil;
+                view = nil;
+                onBuf = nil;
+                t1 = nil;
+                b2 = nil;
+                b1 = nil;
+                r = alloc_row();
+                assert(r.live_k == base.live_k && r.objs == base.objs && r.underflow == 0);
+                assert(r.peak_k >= base.live_k + 1024 + 256 + 4096);
+                /* The 32 MiB staircase: a 40 MiB buffer crosses step 1 and logs once (checked on stderr by the host). */
+                @autoreleasepool {
+                    id<MTLBuffer> big = [dev newBufferWithLength:(40u << 20) options:MTLResourceStorageModeShared];
+                    assert(big != nil && alloc_row().live_k == base.live_k + 40960);
+                }
+                assert(alloc_row().live_k == base.live_k && alloc_row().underflow == 0);
+            }
+        }
     }
     return 0;
 }
@@ -645,12 +746,374 @@ int main(void) {
             "-o", str(bin_p),
         ]
         subprocess.run(cmd, check=True, timeout=45)
-        subprocess.run([str(bin_p)], check=True, timeout=15)
+        # Default (accounting off, the shipped behaviour), then Host Task #38 accounting on.
+        env_off = {k: v for k, v in os.environ.items() if k != "ZIZHAN_METAL_ALLOC_ACCOUNT"}
+        off = subprocess.run([str(bin_p)], check=True, timeout=15, env=env_off, capture_output=True, text=True)
+        assert "ZizhanMetal alloc-account" not in off.stderr, "alloc accounting must log nothing by default"
+        env_on = dict(env_off, ZIZHAN_METAL_ALLOC_ACCOUNT="1")
+        on = subprocess.run([str(bin_p)], check=True, timeout=15, env=env_on, capture_output=True, text=True)
+        assert "ZizhanMetal alloc-account: enabled (env)" in on.stderr, on.stderr[-400:]
+        assert "ZizhanMetal alloc-account: step=1 " in on.stderr, "40 MiB buffer must log the first 32 MiB step"
+        assert "underflow=0" in on.stderr and "underflow=1" not in on.stderr
 
 
-def main() -> None:
+# ---------------------------------------------------------------- 0006 pressure drain
+
+P0006 = "patches/mesa/0006-zizhan-darwin-bo-pressure-drain.patch"
+
+PRESSURE_DRAIN_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef int kern_return_t;
+typedef int VkResult;
+enum { KERN_SUCCESS = 0, kIOReturnNoMemory = 0x2bd, kIOReturnNoResources = 0x2be, kIOReturnNoSpace = 0x2bc,
+       kIOReturnBusy = 0x2d5, kIOReturnBadArgument = 0x2c2 };
+enum { VK_SUCCESS = 0, VK_TIMEOUT = 2, VK_ERROR_DEVICE_LOST = -4 };
+#define MESA_TRACE_FUNC() do { } while (0)
+
+struct darwin_retire_state {
+   pthread_mutex_t lock;
+   unsigned head, count;
+   VkResult failure;
+   uint64_t enqueued, reaped, pressure_waits, pressure_drains;
+};
+struct tu_device { void *darwin_retire; };
+
+static struct darwin_retire_state *g_retire;
+static int g_reap_calls, g_wait_calls;
+static uint64_t g_last_timeout_ns;
+static VkResult g_wait_result;
+static unsigned g_wait_internal_reap, g_sweep_reap;
+
+static void do_reap(unsigned n) {
+   if (n > g_retire->count) { n = g_retire->count; }
+   g_retire->count -= n;
+   g_retire->reaped += n;
+}
+
+static VkResult darwin_reap_locked(struct tu_device *, struct darwin_retire_state *retire) {
+   /* the real sweep runs under retire->lock */
+   assert(pthread_mutex_trylock(&retire->lock) == EBUSY);
+   ++g_reap_calls;
+   do_reap(g_sweep_reap);
+   return VK_SUCCESS;
+}
+
+/* mock of the real darwin_wait_idle_for(): a successful wait re-enters darwin_collect_retired(),
+ * which takes retire->lock itself - so the drain must have released it before waiting. */
+static VkResult darwin_wait_idle_for(struct tu_device *, uint64_t timeout_ns) {
+   assert(pthread_mutex_trylock(&g_retire->lock) == 0);
+   pthread_mutex_unlock(&g_retire->lock);
+   ++g_wait_calls;
+   g_last_timeout_ns = timeout_ns;
+   if (g_wait_result == VK_SUCCESS) {
+      pthread_mutex_lock(&g_retire->lock);
+      do_reap(g_wait_internal_reap);
+      pthread_mutex_unlock(&g_retire->lock);
+   }
+   return g_wait_result;
+}
+
+//@@BLOCK@@
+
+static void reset(unsigned count, VkResult failure, VkResult wait_result, unsigned internal, unsigned sweep) {
+   g_retire->count = count; g_retire->failure = failure; g_retire->reaped = 0; g_retire->pressure_drains = 0;
+   g_reap_calls = g_wait_calls = 0; g_last_timeout_ns = 0;
+   g_wait_result = wait_result; g_wait_internal_reap = internal; g_sweep_reap = sweep;
+}
+
+int main(void) {
+   struct darwin_retire_state st = {};
+   pthread_mutex_init(&st.lock, NULL);
+   g_retire = &st;
+   struct tu_device dev = { &st };
+
+   /* nothing retired: no wait, no sweep, no counter, nothing to retry for */
+   reset(0, VK_SUCCESS, VK_SUCCESS, 0, 0);
+   assert(!darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 0 && g_reap_calls == 0 && st.pressure_drains == 0);
+
+   /* a failed (device-lost) queue is never waited on */
+   reset(4, VK_ERROR_DEVICE_LOST, VK_SUCCESS, 4, 4);
+   assert(!darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 0 && g_reap_calls == 0 && st.pressure_drains == 0 && st.count == 4);
+
+   /* retired BOs complete during the bounded wait and the sweep reclaims them */
+   reset(3, VK_SUCCESS, VK_SUCCESS, 0, 3);
+   assert(darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 1 && g_reap_calls == 1 && st.pressure_drains == 1 && st.count == 0 && st.reaped == 3);
+   assert(g_last_timeout_ns == DARWIN_PRESSURE_DRAIN_NS && g_last_timeout_ns <= 200000000ull);
+
+   /* the wait itself reaped (dw_wait_fence_locked_free -> darwin_collect_retired): still progress */
+   reset(2, VK_SUCCESS, VK_SUCCESS, 2, 0);
+   assert(darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 1 && st.count == 0 && st.pressure_drains == 1);
+
+   /* GPU still busy after the bounded wait: counted, swept once, nothing reclaimed -> no retry */
+   reset(2, VK_SUCCESS, VK_TIMEOUT, 0, 0);
+   assert(!darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 1 && g_reap_calls == 1 && st.pressure_drains == 1 && st.count == 2);
+
+   /* fence wait error (device lost inside the wait): no sweep, no retry */
+   reset(2, VK_SUCCESS, VK_ERROR_DEVICE_LOST, 0, 2);
+   assert(!darwin_drain_for_pressure(&dev));
+   assert(g_wait_calls == 1 && g_reap_calls == 0 && st.count == 2);
+
+   /* only genuine resource pressure codes qualify for a retry */
+   assert(darwin_kr_is_pressure(kIOReturnNoMemory) && darwin_kr_is_pressure(kIOReturnNoResources) &&
+          darwin_kr_is_pressure(kIOReturnNoSpace));
+   assert(!darwin_kr_is_pressure(KERN_SUCCESS) && !darwin_kr_is_pressure(kIOReturnBusy) &&
+          !darwin_kr_is_pressure(kIOReturnBadArgument));
+
+   /* the lock is released after every path */
+   assert(pthread_mutex_trylock(&st.lock) == 0);
+   pthread_mutex_unlock(&st.lock);
+   return 0;
+}
+"""
+
+
+def check_u03_mesa_pressure_drain() -> None:
+    patch = REPO / P0006
+    text = verify_unified_diff_structure(patch)
+    turnip_py = (REPO / "scripts/build-pong-turnip.py").read_text(encoding="utf-8")
+    assert "0006-zizhan-darwin-bo-pressure-drain.patch" in turnip_py
+    assert "'darwin_drain_for_pressure' not in backend.read_text()" in turnip_py
+    assert turnip_py.index("0005-zizhan-darwin-os-misc-sysctl.patch") < turnip_py.index(
+        "0006-zizhan-darwin-bo-pressure-drain.patch"), "0006 must be applied after 0005"
+
+    added = [ln[1:] for ln in text.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+    removed = [ln[1:] for ln in text.splitlines() if ln.startswith("-") and not ln.startswith("---")]
+    assert [ln for ln in text.splitlines() if ln.startswith("diff --git")] == [
+        "diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc"]
+
+    # Success path untouched: the only lines 0006 removes are the stats field, the 5 s wait_idle
+    # becoming a wrapper over the new bounded variant, and the teardown trace format.
+    assert removed == [
+        "   uint64_t enqueued, reaped, pressure_waits;",
+        "darwin_wait_idle(struct tu_device *dev)",
+        "      return dw_wait_fence_locked_free(dev, last, os_time_get_nano() + 5000000000ull);",
+        "         mesa_logi(\"darwin BO retirement: enqueued=%llu reaped=%llu pending-at-close=%u pressure=%llu\",",
+        "                   retire->count, (unsigned long long)retire->pressure_waits);",
+    ], removed
+    assert "   uint64_t enqueued, reaped, pressure_waits, pressure_drains;" in added
+    assert "   return darwin_wait_idle_for(dev, 5000000000ull);" in added, "darwin_wait_idle keeps its 5 s bound"
+    assert "enum { DARWIN_PRESSURE_DRAIN_NS = 200000000 };" in "\n".join(added)
+
+    # A single-line if must be braced (-Werror=misleading-indentation under GCC 14).
+    for ln in added:
+        stripped = ln.strip()
+        if re.match(r"(?:\} else )?if \(.*\)$", stripped) and not stripped.endswith("{"):
+            raise AssertionError(f"0006: unbraced single-line if: {ln!r}")
+
+    # Exactly one retry per failing step, never a loop: 2 IOVA + 2 BoAlloc/BoImport + 2 BoMap sites.
+    code = [ln for ln in added if not ln.lstrip().startswith(("/*", "*", "//"))]
+    assert not [ln for ln in code if re.search(r"\b(?:while|goto)\b|^\s*for\s*\(|^\s*do\s*\{", ln)], \
+        "0006 must not loop or jump"
+    calls = [ln for ln in code if "darwin_drain_for_pressure(dev)" in ln]
+    assert len(calls) == 6, calls
+    iova_sites = [ln for ln in calls if "VK_ERROR_OUT_OF_DEVICE_MEMORY" in ln]
+    kr_sites = [ln for ln in calls if "darwin_kr_is_pressure(kr)" in ln]
+    assert len(iova_sites) == 2 and len(kr_sites) == 4, calls
+    for ln in kr_sites:
+        assert ln.strip().startswith("if (kr != KERN_SUCCESS && darwin_kr_is_pressure(kr) && darwin_drain_for_pressure(dev)) {")
+    body = "\n".join(added)
+    for what in ("BoAlloc", "BoImport", "BoMap"):
+        n = body.count(f"kr = dw_call(NativeAdrenoMethod{what}, ")
+        assert n == (2 if what == "BoMap" else 1), (what, n)
+    # Every retry block is `if (cond) { reset reply; redo the call; }` and nothing else.
+    retry_blocks = re.findall(
+        r"if \(kr != KERN_SUCCESS && darwin_kr_is_pressure\(kr\) && darwin_drain_for_pressure\(dev\)\) \{\n(.*?)\n   \}\n",
+        body, re.S)
+    assert len(retry_blocks) == 4, len(retry_blocks)
+    for blk in retry_blocks:
+        inner = [x for x in blk.splitlines() if x.strip()]
+        assert len(inner) == 2 and inner[0].strip().endswith("= {};") and "kr = dw_call(" in inner[1], inner
+    assert "darwin_bo_init_dmabuf" not in body, "dmabuf allocates nothing on Darwin; left untouched"
+
+    helper = "\n".join(added)
+    start = helper.index("enum { DARWIN_PRESSURE_DRAIN_NS")
+    fn = helper.index("darwin_drain_for_pressure(struct tu_device *dev)\n{")
+    end = helper.index("\n}\n", fn) + 3
+    block = helper[start:end]
+    assert "darwin_wait_idle_for(dev, DARWIN_PRESSURE_DRAIN_NS)" in block
+    drain_body = block[block.index("darwin_drain_for_pressure(struct tu_device *dev)\n{"):]
+    # empty queue (or failed queue) returns before any wait; the wait runs with retire->lock dropped.
+    assert drain_body.index("retire->count == 0") < drain_body.index("darwin_wait_idle_for")
+    assert drain_body.index("pthread_mutex_unlock(&retire->lock);\n\n   VkResult waited") < drain_body.index(
+        "darwin_wait_idle_for")
+    assert drain_body.count("++retire->pressure_drains;") == 1
+    assert "pthread_mutex_lock(&dw.lock)" not in drain_body, "no new lock order: dw.lock stays inside darwin_wait_idle_for"
+
+    cc = shutil.which("clang++") or shutil.which("g++")
+    if cc is None:
+        print("p0-upstream-gpu 0006: no C++ compiler, skipping the extracted-helper harness")
+        return
+    src = PRESSURE_DRAIN_HARNESS.replace("//@@BLOCK@@", block)
+    with tempfile.TemporaryDirectory(prefix="zizhan-mesa-0006-") as td:
+        td_p = Path(td)
+        (td_p / "drain.cc").write_text(src, encoding="utf-8")
+        san = ["-fsanitize=address,undefined"]
+        subprocess.run([cc, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", *san, str(td_p / "drain.cc"),
+                        "-o", str(td_p / "drain"), "-lpthread"], check=True, timeout=60)
+        subprocess.run([str(td_p / "drain")], check=True, env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"), timeout=20)
+
+    # Retry shape model: each failing step is re-issued at most once, and only after a real reclaim.
+    c_src = r"""
+#include <assert.h>
+static int calls, drains, drain_result, step_rc;
+static int step(void) { ++calls; return step_rc; }
+static int pressure(int rc) { return rc == -1; }
+static int drain(void) { ++drains; return drain_result; }
+static int guarded(void) {
+    int rc = step();
+    if (rc != 0 && pressure(rc) && drain()) {
+        rc = step();
+    }
+    return rc;
+}
+static void run(int rc, int dr, int exp_calls, int exp_drains) {
+    calls = drains = 0; step_rc = rc; drain_result = dr;
+    (void)guarded();
+    assert(calls == exp_calls && drains == exp_drains);
+}
+int main(void) {
+    run(0, 1, 1, 0);   /* success path: no drain, one call */
+    run(-1, 1, 2, 1);  /* pressure + reclaimed: exactly one retry, even though it fails again */
+    run(-1, 0, 1, 1);  /* pressure but nothing reclaimed: no retry */
+    run(-2, 1, 1, 0);  /* non-pressure error: no drain, no retry */
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zizhan-mesa-0006-retry-") as td:
+        td_p = Path(td)
+        (td_p / "retry.c").write_text(c_src, encoding="utf-8")
+        subprocess.run([*find_cc(), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", str(td_p / "retry.c"),
+                        "-o", str(td_p / "retry")], check=True, timeout=30)
+        subprocess.run([str(td_p / "retry")], check=True, timeout=10)
+
+
+# ---------------------------------------------------------------- real-tree apply gate
+
+M2V_BASELINE = "migration/ipados18/baseline/metal2vulkan-local.patch"
+MESA_BASELINE = "migration/ipados18/baseline/mesa-local.patch"
+DIFF_GIT_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.M)
+
+
+def patch_stack(baseline: str, subdir: str) -> list[Path]:
+    """Baseline first, then every numbered patch in order (0008..0023 / 0001..0006)."""
+    stack = [REPO / baseline] + sorted((REPO / subdir).glob("[0-9][0-9][0-9][0-9]-*.patch"))
+    for p in stack:
+        assert p.is_file(), f"missing patch {p}"
+    return stack
+
+
+def read_tree_blob(tree: Path, rel: str) -> bytes | None:
+    """Pristine content of `rel` in `tree` (HEAD blob for a git tree, the file otherwise).
+
+    Reading HEAD means a tree that an earlier build already patched in its work copy is
+    still judged against the pinned upstream state. The source tree is never written.
+    """
+    if (tree / ".git").exists():
+        res = subprocess.run(["git", "-C", str(tree), "cat-file", "blob", f"HEAD:{rel}"],
+                             capture_output=True, timeout=30)
+        return res.stdout if res.returncode == 0 else None
+    fp = tree / rel
+    return fp.read_bytes() if fp.is_file() else None
+
+
+def apply_stack_on_tree(label: str, tree: Path, stack: list[Path]) -> Path:
+    """`git apply` the whole stack, in order, onto a scratch copy of only the touched files.
+
+    A patch that applies forward is applied; one whose result is already present (reverse
+    check passes, e.g. 0008/0009 inside the baseline) is recorded as included; anything
+    else fails the gate. Returns the scratch dir (caller removes it).
+    """
+    tree = tree.resolve()
+    assert tree.is_dir(), f"{label}: tree {tree} is not a directory"
+    scratch = Path(tempfile.mkdtemp(prefix=f"zizhan-{label}-realtree-"))
+    try:
+        touched: set[str] = set()
+        for patch in stack:
+            for a_path, b_path in DIFF_GIT_RE.findall(patch.read_text(encoding="utf-8")):
+                touched.update((a_path, b_path))
+        for rel in sorted(touched):
+            blob = read_tree_blob(tree, rel)
+            if blob is not None:
+                dest = scratch / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(blob)
+        for patch in stack:
+            base = ["git", "apply", "--whitespace=nowarn"]
+            fwd = subprocess.run([*base, "--check", str(patch)], cwd=scratch, capture_output=True, text=True, timeout=60)
+            if fwd.returncode == 0:
+                subprocess.run([*base, str(patch)], cwd=scratch, check=True, capture_output=True, timeout=60)
+                status = "applied"
+            else:
+                rev = subprocess.run([*base, "--reverse", "--check", str(patch)], cwd=scratch,
+                                     capture_output=True, text=True, timeout=60)
+                assert rev.returncode == 0, (
+                    f"{label} real-tree gate: {patch.name} neither applies nor is already included\n{fwd.stderr.strip()}"
+                )
+                status = "already-included"
+            print(f"  [{label}] {patch.name}: {status}")
+        return scratch
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+def check_real_m2v_tree(tree: Path) -> None:
+    scratch = apply_stack_on_tree("m2v", tree, patch_stack(M2V_BASELINE, "patches/metal2vulkan"))
+    try:
+        memory = (scratch / "crates/metal2vulkan-runtime/src/memory.rs").read_text(encoding="utf-8")
+        assert "fn trim_empty_blocks(&mut self, device: &ash::Device) -> usize" in memory
+        assert "trimmed_retry = true;" in memory, "0023 trim-and-retry missing from the patched memory.rs"
+        descriptor = (scratch / "crates/metal2vulkan-runtime/src/descriptor_arena.rs").read_text(encoding="utf-8")
+        assert "MOST_DESCRIPTORS: u64 = 1 << 14" in descriptor
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    print("p0-upstream-gpu real m2v tree gate: PASS")
+
+
+def check_real_mesa_tree(tree: Path) -> None:
+    scratch = apply_stack_on_tree("mesa", tree, patch_stack(MESA_BASELINE, "patches/mesa"))
+    try:
+        backend = (scratch / "src/freedreno/vulkan/tu_knl_darwin.cc").read_text(encoding="utf-8")
+        assert "MIN2(tu_get_system_heap_size(device), info->va_size)" in backend
+        assert "NativeAdrenoMethodSubmitBatch" in backend
+        os_misc = (scratch / "src/util/os_misc.c").read_text(encoding="utf-8")
+        assert "HAVE_SYSCONF && !DETECT_OS_APPLE" in os_misc
+        # 0006 landed on top of 0003..0005: the helper, six single-retry sites and the bounded wait.
+        assert backend.count("darwin_drain_for_pressure(dev)") == 6
+        assert "static bool\ndarwin_drain_for_pressure(struct tu_device *dev)" in backend
+        assert "darwin_wait_idle_for(dev, DARWIN_PRESSURE_DRAIN_NS)" in backend
+        assert "return darwin_wait_idle_for(dev, 5000000000ull);" in backend
+        assert "pressure_waits, pressure_drains;" in backend
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    print("p0-upstream-gpu real mesa tree gate: PASS")
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--m2v-tree", type=Path, default=None,
+                    help="metal2vulkan checkout: also apply the whole patches/metal2vulkan stack to it "
+                         "(read-only; works on a scratch copy of the touched files)")
+    ap.add_argument("--mesa-tree", type=Path, default=None,
+                    help="Mesa checkout: also apply the baseline and patches/mesa stack to it (read-only)")
+    args = ap.parse_args(argv)
     check_u01_mesa_sysctl()
     check_u02_m2v_and_frontend_portable()
+    check_u03_mesa_pressure_drain()
+    if args.m2v_tree is not None:
+        check_real_m2v_tree(args.m2v_tree)
+    if args.mesa_tree is not None:
+        check_real_mesa_tree(args.mesa_tree)
     check_u02_macos_live_frontend()
     print("p0-upstream-gpu host suite: PASS")
 

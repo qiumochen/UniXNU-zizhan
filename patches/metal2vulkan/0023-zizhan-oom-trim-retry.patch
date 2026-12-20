@@ -2,7 +2,7 @@ diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-run
 index 1e3ba17..9868105 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -993,14 +993,17 @@ pub(super) enum MemoryClass {
+@@ -993,13 +993,16 @@ pub(super) enum MemoryClass {
  
      /// Under allocation pressure give back warm blocks that hold no live
      /// resource. Never wait for or evict a placed/submitted allocation.
@@ -20,7 +20,6 @@ index 1e3ba17..9868105 100644
 +        trimmed
      }
  
- // pad 962
 @@ -1439,20 +1442,31 @@ pub(super) enum MemoryClass {
          // A requested range may fit even when a speculative pool block does
          // not. Retry once with an exact dedicated block, still with the

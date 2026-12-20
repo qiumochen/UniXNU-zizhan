@@ -802,6 +802,151 @@ static void test_phase81_super_call_no_recursion(void)
 
     msg_rel(subObj, sel_registerName("release"));
 }
+
+static id g_uat44_owner_dev = nil;
+
+static id mock_uat44_owner_device_imp(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return g_uat44_owner_dev;
+}
+
+static void test_uat44_extended_mps_bypass_guards(void)
+{
+    Class nsObj = objc_getClass("NSObject");
+    assert(nsObj != Nil);
+    SEL sNew = sel_registerName("new");
+    SEL sAlloc = sel_registerName("alloc");
+    SEL sRel = sel_registerName("release");
+    id (*msg0)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    id (*msg1)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+    id (*msg2)(id, SEL, id, id) = (id (*)(id, SEL, id, id))objc_msgSend;
+    id (*msg_id_u64)(id, SEL, id, uint64_t) = (id (*)(id, SEL, id, uint64_t))objc_msgSend;
+    id (*msg_id_u64_u64)(id, SEL, id, uint64_t, uint64_t) = (id (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend;
+    id (*msg_id_id_u64)(id, SEL, id, id, uint64_t) = (id (*)(id, SEL, id, id, uint64_t))objc_msgSend;
+    id (*msg_id_u64_id)(id, SEL, id, uint64_t, id) = (id (*)(id, SEL, id, uint64_t, id))objc_msgSend;
+    id (*msg_id_id_sc)(id, SEL, id, id, signed char) = (id (*)(id, SEL, id, id, signed char))objc_msgSend;
+    id (*msg_id_dbl)(id, SEL, id, double) = (id (*)(id, SEL, id, double))objc_msgSend;
+    id (*msg_u32_id)(id, SEL, uint32_t, id) = (id (*)(id, SEL, uint32_t, id))objc_msgSend;
+    void (*msg_void2)(id, SEL, id, id) = (void (*)(id, SEL, id, id))objc_msgSend;
+    void (*msg_rel)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+
+    Class badDevCls = objc_lookUpClass("MockUnsupportedMpsDevice");
+    assert(badDevCls != Nil);
+    id badDev = msg0((id)badDevCls, sNew);
+    assert(badDev != nil);
+    g_uat44_owner_dev = badDev;
+
+    Class ownerCls = objc_allocateClassPair(nsObj, "MockUnsupportedMpsOwner", 0);
+    assert(ownerCls != Nil);
+    assert(class_addMethod(ownerCls, sel_registerName("device"), (IMP)mock_uat44_owner_device_imp, "@16@0:8"));
+    objc_registerClassPair(ownerCls);
+    id badOwner = msg0((id)ownerCls, sNew);
+    assert(badOwner != nil);
+
+    assert(zizhan_mps_owner_device_is_unsupported(nil));
+    assert(zizhan_mps_owner_device_is_unsupported(badOwner));
+
+    if (objc_lookUpClass("MPSKernel") != Nil) {
+        /* 1. MPSImage texture initializers (CoreImage / MediaAnalysis bypass path) */
+        Class imgCls = objc_lookUpClass("MPSImage");
+        if (imgCls) {
+            assert(msg_id_u64(msg0((id)imgCls, sAlloc), sel_registerName("initWithTexture:featureChannels:"), badOwner, 4u) == nil);
+            assert(msg_id_u64_u64(msg0((id)imgCls, sAlloc),
+                                  sel_registerName("initWithTexture:featureChannels:featureChannelsLayout:"),
+                                  badOwner, 4u, 0u) == nil);
+        }
+
+        /* 2. MPSTemporaryImage class factories & prefetch (directly imported by 22H374 CoreImage/MediaAnalysis) */
+        Class tmpImgCls = objc_lookUpClass("MPSTemporaryImage");
+        if (tmpImgCls) {
+            assert(msg2((id)tmpImgCls, sel_registerName("temporaryImageWithCommandBuffer:imageDescriptor:"), badOwner, nil) == nil);
+            assert(msg2((id)tmpImgCls, sel_registerName("temporaryImageWithCommandBuffer:textureDescriptor:"), badOwner, nil) == nil);
+            assert(msg_id_id_u64((id)tmpImgCls,
+                                 sel_registerName("temporaryImageWithCommandBuffer:textureDescriptor:featureChannels:"),
+                                 badOwner, nil, 4u) == nil);
+            msg_void2((id)tmpImgCls, sel_registerName("prefetchStorageWithCommandBuffer:imageDescriptorList:"), badOwner, nil);
+        }
+
+        /* 3. MPSMatrix / MPSTemporaryMatrix / MPSVector / MPSTemporaryVector */
+        Class matCls = objc_lookUpClass("MPSMatrix");
+        if (matCls) {
+            assert(msg2(msg0((id)matCls, sAlloc), sel_registerName("initWithDevice:descriptor:"), badDev, nil) == nil);
+            assert(msg2(msg0((id)matCls, sAlloc), sel_registerName("initWithBuffer:descriptor:"), badOwner, nil) == nil);
+            assert(msg_id_u64_id(msg0((id)matCls, sAlloc), sel_registerName("initWithBuffer:offset:descriptor:"), badOwner, 0u, nil) == nil);
+        }
+        Class tmpMatCls = objc_lookUpClass("MPSTemporaryMatrix");
+        if (tmpMatCls) {
+            assert(msg2((id)tmpMatCls, sel_registerName("temporaryMatrixWithCommandBuffer:matrixDescriptor:"), badOwner, nil) == nil);
+            assert(msg2(msg0((id)tmpMatCls, sAlloc), sel_registerName("initWithCommandBuffer:matrixDescriptor:"), badOwner, nil) == nil);
+        }
+        Class vecCls = objc_lookUpClass("MPSVector");
+        if (vecCls) {
+            assert(msg2(msg0((id)vecCls, sAlloc), sel_registerName("initWithDevice:descriptor:"), badDev, nil) == nil);
+            assert(msg2(msg0((id)vecCls, sAlloc), sel_registerName("initWithBuffer:descriptor:"), badOwner, nil) == nil);
+            assert(msg_id_u64_id(msg0((id)vecCls, sAlloc), sel_registerName("initWithBuffer:offset:descriptor:"), badOwner, 0u, nil) == nil);
+        }
+        Class tmpVecCls = objc_lookUpClass("MPSTemporaryVector");
+        if (tmpVecCls) {
+            assert(msg2((id)tmpVecCls, sel_registerName("temporaryVectorWithCommandBuffer:descriptor:"), badOwner, nil) == nil);
+            assert(msg2(msg0((id)tmpVecCls, sAlloc), sel_registerName("initWithCommandBuffer:descriptor:"), badOwner, nil) == nil);
+        }
+
+        /* 4. MPSNDArray / MPSTemporaryNDArray additional bypass initializers */
+        Class ndCls = objc_lookUpClass("MPSNDArray");
+        if (ndCls) {
+            assert(msg_id_id_sc(msg0((id)ndCls, sAlloc), sel_registerName("initWithDevice:descriptor:isTextureBacked:"), badDev, nil, 0) == nil);
+            assert(msg_id_dbl(msg0((id)ndCls, sAlloc), sel_registerName("initWithDevice:scalar:"), badDev, 1.0) == nil);
+            assert(msg2(msg0((id)ndCls, sAlloc), sel_registerName("initWithDevice:matrix:"), badDev, nil) == nil);
+            assert(msg2(msg0((id)ndCls, sAlloc), sel_registerName("initWithBuffer:descriptor:"), badOwner, nil) == nil);
+            assert(msg_id_u64_id(msg0((id)ndCls, sAlloc), sel_registerName("initWithBuffer:offset:descriptor:"), badOwner, 0u, nil) == nil);
+        }
+        Class tmpNdCls = objc_lookUpClass("MPSTemporaryNDArray");
+        if (tmpNdCls) {
+            assert(msg2((id)tmpNdCls, sel_registerName("temporaryNDArrayWithCommandBuffer:descriptor:"), badOwner, nil) == nil);
+            assert(msg2(msg0((id)tmpNdCls, sAlloc), sel_registerName("initWithCommandBuffer:descriptor:"), badOwner, nil) == nil);
+        }
+
+        /* 5. MPSCommandBuffer / MPSAccelerationStructureGroup / MPSSVGFDenoiser */
+        Class cbCls = objc_lookUpClass("MPSCommandBuffer");
+        if (cbCls) {
+            assert(msg1((id)cbCls, sel_registerName("commandBufferWithCommandBuffer:"), badOwner) == nil);
+            assert(msg1(msg0((id)cbCls, sAlloc), sel_registerName("initWithCommandBuffer:"), badOwner) == nil);
+        }
+        Class grpCls = objc_lookUpClass("MPSAccelerationStructureGroup");
+        if (grpCls) {
+            assert(msg1(msg0((id)grpCls, sAlloc), sel_registerName("initWithDevice:"), badDev) == nil);
+            assert(msg_id_u64(msg0((id)grpCls, sAlloc), sel_registerName("initWithDevice:storageMode:"), badDev, 0u) == nil);
+        }
+        Class svgfCls = objc_lookUpClass("MPSSVGFDenoiser");
+        if (svgfCls) {
+            assert(msg1(msg0((id)svgfCls, sAlloc), sel_registerName("initWithDevice:"), badDev) == nil);
+        }
+
+        /* 6. Late-loaded MetalPerformanceShadersGraph: bitmask must pick up MPSGraphDevice after MPSKernel was already hooked! */
+        void *mpsgHandle = dlopen(
+            "/System/Library/Frameworks/MetalPerformanceShadersGraph.framework/MetalPerformanceShadersGraph",
+            RTLD_NOW | RTLD_GLOBAL);
+        if (mpsgHandle && objc_lookUpClass("MPSGraphDevice") != Nil) {
+            assert(zizhan_mps_patch_kernel_init_guard(false));
+            assert((zizhan_mps_guard_installed_mask() & ZIZHAN_MPS_BIT_GRAPH_DEV) != 0u);
+            Class gdCls = objc_lookUpClass("MPSGraphDevice");
+            assert(msg1((id)gdCls, sel_registerName("deviceWithMTLDevice:"), badDev) == nil);
+            assert(msg_u32_id(msg0((id)gdCls, sAlloc), sel_registerName("initWithDeviceType:metalDevice:"), 0u, badDev) == nil);
+            /* CPUDevice fallback must remain completely functional */
+            SEL sCpu = sel_registerName("CPUDevice");
+            if (class_getClassMethod(gdCls, sCpu) != NULL) {
+                id cpuDev = msg0((id)gdCls, sCpu);
+                assert(cpuDev != nil);
+            }
+        }
+    }
+
+    g_uat44_owner_dev = nil;
+    msg_rel(badOwner, sRel);
+    msg_rel(badDev, sRel);
+}
 #endif
 
 int main(void)
@@ -816,6 +961,7 @@ int main(void)
     test_du480_mtl_max_buffer_and_uma_guard();
     test_du565_du566_workset_add_and_mps_kernel_guard();
     test_phase81_super_call_no_recursion();
+    test_uat44_extended_mps_bypass_guards();
 #endif
     test_readonly_page_partial_and_pool_fuzz();
     /* DU-217 / DU-571: Non-zero Metal working-set / max-buffer / threadgroup capacity floors */

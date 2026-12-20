@@ -83,6 +83,9 @@ static inline void zizhan_thermal_scan_cpu_ext(
     int *all_valid,
     int *any_valid)
 {
+    if (!max_mc || !all_valid || !any_valid) {
+        return;
+    }
     *max_mc = INT32_MIN;
     *all_valid = 1;
     *any_valid = 0;
@@ -113,6 +116,9 @@ static inline void zizhan_thermal_scan_aux(
     int *all_valid,
     int *any_valid)
 {
+    if (!max_mc || !all_valid || !any_valid) {
+        return;
+    }
     *max_mc = INT32_MIN;
     *all_valid = 1;
     *any_valid = 0;
@@ -208,7 +214,7 @@ static inline int zizhan_thermal_ext_arbitrate(
     zizhan_thermal_scan_aux(sample, &aux_max, &aux_all, &aux_any);
     const unsigned need = soc_cfg->release_samples ? soc_cfg->release_samples : 1u;
     if (aux_any && aux_max >= ZizhanThermalAuxClampMc) {
-        int crit = aux_max >= (ZizhanThermalAuxClampMc + soc_cfg->critical_margin_mc);
+        int crit = ((int64_t)aux_max >= (int64_t)ZizhanThermalAuxClampMc + (int64_t)soc_cfg->critical_margin_mc);
         uint8_t step = soc_cfg->clamp_step ? soc_cfg->clamp_step : 4u;
         st->aux_cpu_level = zizhan_thermal_raise(st->aux_cpu_level, soc_cfg->cpu_max_level, step, crit);
         st->aux_gpu_level = zizhan_thermal_raise(st->aux_gpu_level, soc_cfg->gpu_max_level, step, crit);

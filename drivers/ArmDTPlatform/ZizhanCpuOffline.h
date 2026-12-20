@@ -58,8 +58,9 @@ static void apply(bool off) {
     }
   }
   absolutetime_to_nanoseconds(mach_absolute_time(), &t1);
+  const uint64_t elapsed_ms = (t1 >= t0) ? ((t1 - t0) / 1000000ULL) : 0ULL;
   IOLog("ZIZHAN_CPU_OFFLINE: display %s -> %s cpus%s offline_mask=%x in %llu ms\n", off ? "off" : "on", off ? "exit" : "start", res,
-        gOffline, (t1 - t0) / 1000000);
+        gOffline, (unsigned long long)elapsed_ms);
 }
 
 static void prepare_system_sleep() {
@@ -96,10 +97,14 @@ static void worker(void *, wait_result_t) {
     if (!__atomic_load_n(&gSystemSleepHold, __ATOMIC_ACQUIRE)) {
       const int state = zizhan_display_power_state();
       if (state == 0) {
-        if (++offFor == 4 && !gOffline) apply(true);   // off for 2 s
+        if (++offFor == 4 && !gOffline) {
+          apply(true);   // off for 2 s
+        }
       } else {
         offFor = 0;
-        if (gOffline) apply(false);
+        if (gOffline) {
+          apply(false);
+        }
       }
       last = state;
     }
@@ -110,15 +115,23 @@ static void worker(void *, wait_result_t) {
 
 static void start() {
   uint32_t on = 0, exitOk = 1;
-  if (!zizhan_daily::arg("zizhan_cpu_offline", &on, zizhan_daily::kCpuOffline) || !on) return;
+  if (!zizhan_daily::arg("zizhan_cpu_offline", &on, zizhan_daily::kCpuOffline) || !on) {
+    return;
+  }
   if (PE_parse_boot_argn("processor_exit", &exitOk, sizeof exitOk) && !exitOk) {
     IOLog("ZIZHAN_CPU_OFFLINE: SKIP processor_exit=0\n");
     return;
   }
-  if (!gLock) gLock = IOLockAlloc();
-  if (!gLock) return;
+  if (!gLock) {
+    gLock = IOLockAlloc();
+  }
+  if (!gLock) {
+    return;
+  }
   thread_t th = THREAD_NULL;
-  if (kernel_thread_start(worker, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+  if (kernel_thread_start(worker, nullptr, &th) == KERN_SUCCESS) {
+    thread_deallocate(th);
+  }
   IOLog("ZIZHAN_CPU_OFFLINE: RUNNING cpus %u..%u follow the display\n", kFirst, kLast);
 }
 }  // namespace zizhan_cpu_offline

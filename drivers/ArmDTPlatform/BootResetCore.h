@@ -35,7 +35,10 @@ static inline uint32_t br_cmd(uint8_t op, uint8_t byte_addr, uint8_t bc) {return
 
 // Version, APID count and the APID that serves the SDAM peripheral for this EE. 0 on success; every refusal has its own code.
 static inline int br_find(const struct br_arbiter *a, struct br_found *f) {
-  f->version = a->core[0]; f->apids = a->core[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK; f->apid = -1; f->owner = -1;
+  if (!f) { return 4; }
+  f->version = 0; f->apids = 0; f->apid = -1; f->owner = -1;
+  if (!a || !a->core || !a->cnfg) { return 4; }
+  f->version = a->core[0]; f->apids = a->core[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK;
   if (f->version < BR_VERSION_V7_MIN || f->version >= BR_VERSION_V8_MIN) { return 1; }   // not the layout this code knows
   if (!f->apids || f->apids > 1024) { return 2; }
   for (uint32_t i = 0; i < f->apids; ++i) {
@@ -48,6 +51,7 @@ static inline int br_find(const struct br_arbiter *a, struct br_found *f) {
   return f->apid < 0 ? 3 : 0;
 }
 static inline int br_wait(volatile uint32_t *base) {
+  if (!base) { return 3; }
   for (unsigned n = 0; n < BR_POLLS; ++n) {
     uint32_t s = base[BR_STATUS / 4];
     if (s & BR_STATUS_DONE) { return (s & BR_STATUS_ERRORS) ? 2 : 0; }
@@ -56,6 +60,7 @@ static inline int br_wait(volatile uint32_t *base) {
 }
 // One byte of the peripheral through the observer channel of this EE. obs/chn point at the channel bases (not the apid's channel).
 static inline int br_read8(volatile uint32_t *obs, const struct br_arbiter *a, int apid, uint8_t byte_addr, uint8_t *value) {
+  if (!obs || !a || !value || apid < 0 || apid >= 1024) { return 3; }
   volatile uint32_t *ch = obs + (BR_OBS_EE_STRIDE * a->ee + BR_OBS_APID_STRIDE * (uint32_t)apid) / 4;
   ch[BR_CMD / 4] = br_cmd(BR_OP_EXT_READL, byte_addr, 0);
   int rc = br_wait(ch);
@@ -64,6 +69,7 @@ static inline int br_read8(volatile uint32_t *obs, const struct br_arbiter *a, i
   return 0;
 }
 static inline int br_write8(volatile uint32_t *chn, int apid, uint8_t byte_addr, uint8_t value) {
+  if (!chn || apid < 0 || apid >= 1024) { return 3; }
   volatile uint32_t *ch = chn + (BR_CHNL_APID_STRIDE * (uint32_t)apid) / 4;
   ch[BR_WDATA0 / 4] = value;
   ch[BR_CMD / 4] = br_cmd(BR_OP_EXT_WRITEL, byte_addr, 0);
@@ -72,6 +78,7 @@ static inline int br_write8(volatile uint32_t *chn, int apid, uint8_t byte_addr,
 // Sets the reboot-reason cell (e.g. BR_REBOOT_BOOTLOADER = 2 or BR_REBOOT_NORMAL = 0), leaving bit 0, and reads it back.
 static inline int br_set_reason(volatile uint32_t *obs, volatile uint32_t *chn, const struct br_arbiter *a, int apid,
                                 uint8_t reason, uint8_t *before, uint8_t *after) {
+  if (!before || !after) { return 13; }
   int rc = br_read8(obs, a, apid, BR_REBOOT_CELL, before);
   if (rc) { return 10 + rc; }
   uint8_t next = (uint8_t)((*before & ~BR_REBOOT_MASK) | ((reason << BR_REBOOT_SHIFT) & BR_REBOOT_MASK));

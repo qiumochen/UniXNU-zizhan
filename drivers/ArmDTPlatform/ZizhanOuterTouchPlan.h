@@ -298,6 +298,9 @@ inline void configure_sysinfo(Tracker &t, uint16_t scr_x_res, uint16_t scr_y_res
 
 inline bool map_mode_point(const Tracker &t, MapMode mode, uint32_t raw_x, uint32_t raw_y,
                            bool check_band, uint32_t *out_x, uint32_t *out_y) {
+  if (!out_x || !out_y) {
+    return false;
+  }
   const uint32_t rx_max = t.max_x ? t.max_x : 10800u;
   const uint32_t ry_max = t.max_y ? t.max_y : 25200u;
   const bool full = (mode == MapMode::DesktopFull1to1);
@@ -307,18 +310,19 @@ inline bool map_mode_point(const Tracker &t, MapMode mode, uint32_t raw_x, uint3
   const uint32_t vp_h = uint32_t((uint64_t(dst_h) * ry_max) / kPanelH);
   const uint32_t bezel = uint32_t((uint64_t(full ? 36u : kEdgeBezel) * ry_max) / kPanelH);
   const uint32_t band_lo = vp_y0 > bezel ? (vp_y0 - bezel) : 0u;
-  const uint32_t band_hi = vp_y0 + vp_h + bezel;
-  if (check_band && (raw_y < band_lo || raw_y > band_hi)) {
+  const uint64_t vp_end64 = uint64_t(vp_y0) + uint64_t(vp_h);
+  const uint64_t band_hi64 = vp_end64 + uint64_t(bezel);
+  if (check_band && (raw_y < band_lo || uint64_t(raw_y) > band_hi64)) {
     return false;
   }
   uint32_t cx = raw_x > rx_max ? rx_max : raw_x;
-  uint32_t cy = raw_y;
-  if (cy < vp_y0) {
-    cy = vp_y0;
-  } else if (cy > vp_y0 + vp_h) {
-    cy = vp_y0 + vp_h;
+  uint64_t cy64 = raw_y;
+  if (cy64 < vp_y0) {
+    cy64 = vp_y0;
+  } else if (cy64 > vp_end64) {
+    cy64 = vp_end64;
   }
-  cy -= vp_y0;
+  const uint32_t cy = uint32_t(cy64 - vp_y0);
   uint32_t xn = 0;
   if (full) {
     const uint32_t crop = t.crop_x0 <= (kInnerW - kPanelW) ? t.crop_x0 : kFullDefaultCropX;
@@ -458,7 +462,8 @@ inline StepResult step(Tracker &t, const uint8_t ev[8], MapMode mode,
         if (mode == MapMode::ClockWakeOnly) {
           if (t.tap_candidate && now_ms > 0 && held <= kTapHoldMaxMs) {
             if (t.last_tap_ms != 0 &&
-                now_ms >= t.last_tap_ms + kDoubleTapMinMs &&
+                now_ms >= t.last_tap_ms &&
+                now_ms - t.last_tap_ms >= kDoubleTapMinMs &&
                 now_ms - t.last_tap_ms <= kDoubleTapMaxMs &&
                 abs_diff32(t.tap_down_x, t.last_tap_x) <= rx_max / 6u &&
                 abs_diff32(t.tap_down_y, t.last_tap_y) <= ry_max / 6u) {
@@ -622,7 +627,10 @@ struct CalendarLocal {
 
 /* Civil calendar in UTC+8 from Unix epoch seconds (Howard Hinnant's algorithm). */
 inline CalendarLocal calendar_utc8(uint64_t epoch_sec) {
-  const uint64_t local = epoch_sec + 8ull * 3600ull;
+  /* Cap far-future timestamps (~year 9999) so local + 8h and era*400 never wrap or overflow int64_t. */
+  constexpr uint64_t kMaxSafeEpoch = 253402300799ull;
+  const uint64_t clamped = (epoch_sec > kMaxSafeEpoch) ? kMaxSafeEpoch : epoch_sec;
+  const uint64_t local = clamped + 8ull * 3600ull;
   const unsigned day_sec = unsigned(local % 86400ull);
   int64_t z = int64_t(local / 86400ull) + 719468ll;
   const int64_t era = (z >= 0 ? z : z - 146096ll) / 146097ll;
@@ -665,7 +673,8 @@ static_assert(uint32_t(kFullY0) + uint32_t(kFullH) <= uint32_t(kPanelH), "1:1 vi
 inline unsigned blit_2to1_bgra(const uint8_t *src, uint32_t src_stride, uint32_t src_w, uint32_t src_h,
                                volatile uint8_t *dst_fb, uint32_t dst_stride, uint32_t dst_y0,
                                uint32_t scale_q8 = 256u) {
-  if (!src || !dst_fb || src_w < 2u || src_h < 2u || src_stride < src_w * 4u || dst_stride < kPanelW * 4u) {
+  if (!src || !dst_fb || src_w < 2u || src_h < 2u ||
+      uint64_t(src_stride) < uint64_t(src_w) * 4ull || dst_stride < kPanelW * 4u) {
     return 0;
   }
   uint32_t out_w = src_w / 2u;
@@ -719,7 +728,8 @@ inline unsigned blit_2to1_bgra(const uint8_t *src, uint32_t src_stride, uint32_t
 inline unsigned blit_1to1_crop_bgra(const uint8_t *src, uint32_t src_stride, uint32_t src_w, uint32_t src_h,
                                     uint32_t crop_x0, volatile uint8_t *dst_fb, uint32_t dst_stride,
                                     uint32_t dst_y0, uint32_t scale_q8 = 256u) {
-  if (!src || !dst_fb || src_w < kPanelW || src_h < 1u || src_stride < src_w * 4u || dst_stride < kPanelW * 4u) {
+  if (!src || !dst_fb || src_w < kPanelW || src_h < 1u ||
+      uint64_t(src_stride) < uint64_t(src_w) * 4ull || dst_stride < kPanelW * 4u) {
     return 0;
   }
   /* F-07: a source taller than 1916 rows (rotation transition, other scanout mode) must not overdraw
@@ -728,7 +738,7 @@ inline unsigned blit_1to1_crop_bgra(const uint8_t *src, uint32_t src_stride, uin
   if (room == 0u) {
     return 0;
   }
-  const uint32_t x0 = (crop_x0 + kPanelW <= src_w) ? crop_x0 : ((src_w - kPanelW) / 2u);
+  const uint32_t x0 = (crop_x0 <= src_w - kPanelW) ? crop_x0 : ((src_w - kPanelW) / 2u);
   uint32_t out_h = src_h;
   if (out_h > room) {
     out_h = room;

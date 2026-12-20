@@ -118,7 +118,7 @@ static inline uint32_t zizhan_outer_native_blit_swap_bgra(const uint8_t *src,
   if (!src || !dst || surf_w == 0u || surf_h == 0u || panel_w == 0u || panel_h == 0u) {
     return 0u;
   }
-  if (src_stride < surf_w * 4u || dst_stride < panel_w * 4u) {
+  if ((uint64_t)src_stride < (uint64_t)surf_w * 4ull || (uint64_t)dst_stride < (uint64_t)panel_w * 4ull) {
     return 0u;
   }
   int64_t sx0 = 0, sy0 = 0, sw0 = (int64_t)surf_w, sh0 = (int64_t)surf_h;
@@ -301,7 +301,7 @@ static inline uint32_t zizhan_outer_native_blit_1to1_bgra(const uint8_t *src,
   if (!src || !dst || src_w == 0u || src_h == 0u || dst_w == 0u || dst_h == 0u) {
     return 0u;
   }
-  if (src_stride < src_w * 4u || dst_stride < dst_w * 4u) {
+  if ((uint64_t)src_stride < (uint64_t)src_w * 4ull || (uint64_t)dst_stride < (uint64_t)dst_w * 4ull) {
     return 0u;
   }
   const uint32_t cols = (src_w < dst_w) ? src_w : dst_w;
@@ -379,8 +379,8 @@ static inline int zizhan_outer_native_touch_norm_viewport(uint32_t raw_x,
   if (vx >= panel_w || vy >= panel_h) {
     return 0;
   }
-  const uint32_t eff_vw = (vx + vw > panel_w) ? (panel_w - vx) : vw;
-  const uint32_t eff_vh = (vy + vh > panel_h) ? (panel_h - vy) : vh;
+  const uint32_t eff_vw = (vw > panel_w - vx) ? (panel_w - vx) : vw;
+  const uint32_t eff_vh = (vh > panel_h - vy) ? (panel_h - vy) : vh;
   const uint32_t cx = (raw_x > max_x) ? max_x : raw_x;
   const uint32_t cy = (raw_y > max_y) ? max_y : raw_y;
 
@@ -388,16 +388,21 @@ static inline int zizhan_outer_native_touch_norm_viewport(uint32_t raw_x,
   const uint64_t vx_num = (uint64_t)vx * (uint64_t)max_x;
   const uint64_t vw_num = (uint64_t)eff_vw * (uint64_t)max_x;
   const uint64_t dx_num = (px_num <= vx_num) ? 0ull
-                          : ((px_num >= vx_num + vw_num) ? vw_num : (px_num - vx_num));
+                          : ((px_num - vx_num >= vw_num) ? vw_num : (px_num - vx_num));
 
   const uint64_t py_num = (uint64_t)cy * (uint64_t)panel_h;
   const uint64_t vy_num = (uint64_t)vy * (uint64_t)max_y;
   const uint64_t vh_num = (uint64_t)eff_vh * (uint64_t)max_y;
   const uint64_t dy_num = (py_num <= vy_num) ? 0ull
-                          : ((py_num >= vy_num + vh_num) ? vh_num : (py_num - vy_num));
+                          : ((py_num - vy_num >= vh_num) ? vh_num : (py_num - vy_num));
 
+#if defined(__SIZEOF_INT128__)
+  *norm_x = (uint32_t)((((__uint128_t)dx_num * 65535u) + ((__uint128_t)vw_num / 2u)) / (__uint128_t)vw_num);
+  *norm_y = (uint32_t)((((__uint128_t)dy_num * 65535u) + ((__uint128_t)vh_num / 2u)) / (__uint128_t)vh_num);
+#else
   *norm_x = (uint32_t)((dx_num * 65535ull + (vw_num / 2ull)) / vw_num);
   *norm_y = (uint32_t)((dy_num * 65535ull + (vh_num / 2ull)) / vh_num);
+#endif
   return 1;
 }
 

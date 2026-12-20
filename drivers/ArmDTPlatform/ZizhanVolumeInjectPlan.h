@@ -106,7 +106,7 @@ static inline uint32_t zizhan_vol_click_key(uint32_t inject, unsigned index) {
 static inline uint32_t zizhan_vol_after_gap_ms(uint32_t inject, unsigned index) {
  const unsigned up = zizhan_vol_up_clicks(inject);
  const unsigned total = zizhan_vol_total_clicks(inject);
- if (index + 1u >= total) { return 0u; }
+ if (total == 0u || index >= total - 1u) { return 0u; }
  if (index + 1u == up) { return ZizhanVolDirGapMs; }
  return ZizhanVolClickGapMs;
 }

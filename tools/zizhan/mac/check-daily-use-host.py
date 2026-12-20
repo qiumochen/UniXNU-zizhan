@@ -44,6 +44,8 @@ def main():
         "dscsym-index.py",
         # Host Task #47: ASan/UBSan boundary regression of the five SpringBoard/backboardd userland headers.
         "userland-headers-asan.py",
+        # Host Task #54: ASan/UBSan boundary regression of the five PongPower QCOM IPC/DSP/firmware headers.
+        "pongpower-core-headers-asan.py",
         "init-entitlement-gate.py",
         "repo-hygiene.py",
         "zizhan-isp-ab-compare.py",

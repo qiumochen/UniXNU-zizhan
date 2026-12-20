@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.server
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -149,6 +150,61 @@ class TestRunWaveOuterO2(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_host48_failure_paths_fail_closed_and_write_atomic_report(self) -> None:
+        mod = _load_mod()
+
+        class _BadKlogCli:
+            def status(self):
+                raise RuntimeError("status exploded")
+
+            def fold(self, *args, **kwargs):
+                return {}
+
+            def fetch_klog(self, *args, **kwargs):
+                raise TimeoutError("klog timeout")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "wave-o2-error"
+            rep = mod.run_wave_outer_o2(_BadKlogCli(), out_dir, fold_hold_s=0.0, settle_s=0.0)
+            self.assertFalse(rep["ok"])
+            self.assertIn("status exploded", rep["error"])
+            self.assertIn("klog timeout", rep["klog_fetch_error"])
+            path = out_dir / "o2-report.json"
+            self.assertTrue(path.is_file())
+            self.assertFalse(json.loads(path.read_text(encoding="utf-8"))["ok"])
+            self.assertEqual(list(out_dir.glob("o2-report.json.tmp*")), [])
+
+    def test_host48_screenshot_validity_uses_png_magic_and_minimum_size(self) -> None:
+        mod = _load_mod()
+
+        class _Resp:
+            def __init__(self):
+                self.status = 200
+                self.body = b"\x89PNG\r\n\x1a\n" + b"\x00" * 80
+                self.headers = {"X-Zizhan-Width": "1080", "X-Zizhan-Height": "2520"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self.body
+
+        with tempfile.TemporaryDirectory() as td:
+            cli = mod.OuterO2Client("127.0.0.1", 1, "tok")
+            resp = _Resp()
+            cli.opener.open = lambda *args, **kwargs: resp
+            valid = cli.screenshot(Path(td) / "ok.png")
+            self.assertTrue(valid["valid_png"])
+            self.assertEqual(valid["bytes"], len(resp.body))
+            cli = mod.OuterO2Client("127.0.0.1", 1, "tok")
+            cli.opener.open = lambda *args, **kwargs: resp
+            resp.body = b"not png"
+            invalid = cli.screenshot(Path(td) / "bad.png")
+            self.assertFalse(invalid["valid_png"])
 
 
 if __name__ == "__main__":

@@ -489,8 +489,8 @@ def check_soak_image_bootargs(image_path: Path, *, require_metadata: bool = Fals
 
 def check_unattended_image_safe(image_path: Path) -> tuple[bool, str]:
     """Verify an image directory/file does not enable attended audio/haptics flags or violate boot-arg bounds."""
-    name_l = str(image_path).lower()
-    if "attended" in Path(name_l).name or "attended" in image_path.parent.name.lower():
+    attended_re = re.compile(r"(?<!un)attended", re.IGNORECASE)
+    if attended_re.search(image_path.name) or attended_re.search(image_path.parent.name):
         return False, f"refused attended image path in unattended mode: {image_path.name}"
 
     out_dir = image_path.parent if image_path.is_file() else image_path

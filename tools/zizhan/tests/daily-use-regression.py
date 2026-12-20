@@ -48,6 +48,26 @@ class DailyUseRegressionTests(unittest.TestCase):
             ok3, msg3 = mod.check_unattended_image_safe(simg)
             self.assertTrue(ok3, msg3)
 
+            # Unattended-prefixed silent directory must not false-positive on "attended" substring
+            unatt = root / "unattended-v70-tier1-silent"
+            unatt.mkdir()
+            uimg = unatt / "pong-xnu-initial.img"
+            uimg.write_bytes(b"img")
+            (root / "unattended-v70-tier1-silent.chosen-bootargs.txt").write_text(
+                "zizhan_pulse_dry=1 zizhan_haptics_dry=1\n", encoding="utf-8"
+            )
+            ok_unatt, msg_unatt = mod.check_unattended_image_safe(uimg)
+            self.assertTrue(ok_unatt, msg_unatt)
+
+            # Unattended prefix combined with attended suffix must still be rejected
+            unatt_att = root / "unattended-v70-attended"
+            unatt_att.mkdir()
+            uaimg = unatt_att / "pong-xnu-initial.img"
+            uaimg.write_bytes(b"img")
+            ok_ua, msg_ua = mod.check_unattended_image_safe(uaimg)
+            self.assertFalse(ok_ua)
+            self.assertIn("attended", msg_ua)
+
             # Truncated ADT (<600 KB) must be rejected
             stage_dir = sil / "stage/EFI/UniXNU"
             stage_dir.mkdir(parents=True)

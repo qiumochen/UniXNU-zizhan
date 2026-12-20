@@ -32,7 +32,12 @@ from wifi_service_stage import (
     compile_service as compile_wifi_service,
     stage_service as stage_wifi_service,
 )
-from service_policy18 import resolve as resolve_service_policy, validate as validate_service_policy, identity as service_policy_identity
+from service_policy18 import (
+    apply_throttle_policy as apply_service_throttle_policy,
+    identity as service_policy_identity,
+    resolve as resolve_service_policy,
+    validate as validate_service_policy,
+)
 import zizhan_jetsam18
 
 VERIFY_IMAGES = False
@@ -591,6 +596,9 @@ def jobs(root, cryptex, overlay, out, app_cryptex=None, service_policy=None):
             interval = job.get('ThrottleInterval')
             if isinstance(interval, str) and interval.isdecimal():
                 job['ThrottleInterval'] = int(interval)
+            throttle_change = apply_service_throttle_policy(job, policy)
+            if throttle_change is not None:
+                record['ipados18_changes'].append(throttle_change)
             if label == 'com.apple.runningboardd':
                 # services32's two snapshots show both UI main threads waiting
                 # for this provider's handshake. Retain its native behavior and

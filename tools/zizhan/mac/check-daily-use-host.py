@@ -68,6 +68,7 @@ def main():
         "zizhan-esp-stage.py",
         "reboot-to-ipados.py",
         "build-m4-dualboot.py",
+        "run-wave-outer-o2.py",
         "run-wave-outer-o3.py",
         "run-wave-o2-soak.py",
         "run-wave-cam-burst-photos.py",

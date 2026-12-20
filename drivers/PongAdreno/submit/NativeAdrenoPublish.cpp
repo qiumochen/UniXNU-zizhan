@@ -405,6 +405,7 @@ IOReturn AGXDeviceUserClient::clientClose()
     }
     if(live_) {
         const uint64_t peak=core_->windowPeak();
+        const zizhan_gpu_windows::LiveWindow probe=core_->liveWindow();   /* releaseAll() frees every object and resets the counters */
         status=core_->releaseAll(&g.clock,2000000);
         /* A failed teardown leaves the objects live and the slot taken: nothing is forced or reused. */
         if(!status) {
@@ -417,7 +418,9 @@ IOReturn AGXDeviceUserClient::clientClose()
             }
             if(!kernel_ && slot_<NativeAdrenoMaxClients) {
                 const uint64_t start=kClientWindows[slot_].start,used=peak>start?peak-start:0;
-                IOLog("PONG ADRENO: client %s closed slot %u peak %llu of %llu MiB\n",name_,slot_,used>>20,kClientWindows[slot_].bytes>>20);
+                /* The prefix up to "MiB" is parsed by klog-doctor / pre-attended-smoke / telemetry-snap: keep it; only the tail is new. */
+                IOLog("PONG ADRENO: client %s closed slot %u peak %llu of %llu MiB (live_peak %llu MiB objs_peak %u refused %u overflow %u)\n",
+                    name_,slot_,used>>20,kClientWindows[slot_].bytes>>20,probe.live_peak_bytes>>20,probe.live_peak_objs,probe.refused,probe.overflow);
             }
         }
     }

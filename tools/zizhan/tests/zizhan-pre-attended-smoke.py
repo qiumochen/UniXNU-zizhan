@@ -261,6 +261,24 @@ def start_mock_server(state: MockDebugdState) -> tuple[ThreadingHTTPServer, int]
     return srv, port
 
 
+_V65_WM = (
+    "PONG ADRENO: client Maps slot 3 watermark 100% peak 383/384 MiB live {live} MiB "
+    "live_peak {lp} MiB objs 20/30 refused 1 last_req 4096"
+)
+_V65_CLOSED = (
+    "PONG ADRENO: client Maps closed slot 3 peak 383 of 384 MiB "
+    "(live_peak {lp} MiB objs_peak 30 refused 1 overflow 0)"
+)
+
+
+def _v65_maps_lines(live_peak: int) -> list[str]:
+    return [
+        "PONG ADRENO: client Maps slot 3 window 384 MiB",
+        _V65_WM.format(live=live_peak - 10, lp=live_peak),
+        _V65_CLOSED.format(lp=live_peak),
+    ]
+
+
 class PreAttendedSmokeHostTests(unittest.TestCase):
     def _run_smoke(self, args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
@@ -1196,6 +1214,31 @@ class PreAttendedSmokeHostTests(unittest.TestCase):
         self.assertEqual(ok["gpu_window_slots"]["clients"]["backboardd"]["max_window_mib"], 640)
         legacy = mod.evaluate_klog_gate(BUILD_KLOG(extra_lines=cases[1][1]), label="legacy")
         self.assertTrue(any("DU-176" in w for w in legacy["warnings"]), legacy["warnings"])
+
+    def test_task32_live_window_probe_rendered_in_gate_markdown(self) -> None:
+        mod = self._load_smoke_mod("zizhan_smoke_task32")
+        cases = (
+            (360, "TRUE_LIVE_DEMAND"),
+            (140, "FRAGMENTATION_OR_DEFERRED_REAP"),
+        )
+        for lp, diag in cases:
+            with self.subTest(diag=diag):
+                gate = mod.evaluate_klog_gate(BUILD_KLOG(extra_lines=_v65_maps_lines(lp)), label=diag)
+                lwp = gate["gpu_window_slots"]["live_window_probe"]
+                self.assertEqual(lwp["maps_diagnosis"], diag)
+                md = mod.render_gate_markdown(mod._assemble_report(diag, "klog-only", [], [], gate, None))
+                self.assertIn("DU-176 gpu_window_slots", md)
+                self.assertIn(f"live_probe={diag} (Maps live_peak={lp} MiB)", md)
+        # Legacy v63/v64 log: observed=False -> markdown has no live_probe text.
+        legacy = mod.evaluate_klog_gate(
+            BUILD_KLOG(extra_lines=["PONG ADRENO: client Maps slot 3 window 384 MiB",
+                                    "PONG ADRENO: client Maps closed slot 3 peak 383 of 384 MiB"]),
+            label="legacy",
+        )
+        self.assertFalse(legacy["gpu_window_slots"]["live_window_probe"]["observed"])
+        md_l = mod.render_gate_markdown(mod._assemble_report("legacy", "klog-only", [], [], legacy, None))
+        self.assertIn("DU-176 gpu_window_slots", md_l)
+        self.assertNotIn("live_probe", md_l)
 
     def test_task23_safari_sync_guard_armed_disabled_absent(self) -> None:
         mod = self._load_smoke_mod()

@@ -731,5 +731,74 @@ class DeliveryGateAuditTests(unittest.TestCase):
             self.assertEqual(rep_rogue["unauthorized_attended_packages"][0]["name"], rogue_dir.name)
 
 
+    def test_task36_v65_live_window_probe_and_cfsz_hits_observability(self) -> None:
+        """Host Task #36: v65 `live_window_probe` + Phase 98D 'cfsz' hits are surfaced (JSON/text/Markdown), never blocking."""
+        cf1 = "ZizhanAudio HAL: cfsz query req=512 reply=1024 pid=312\n"
+        cf2 = "ZizhanAudio HAL: cfsz query req=4096 reply=1024 pid=312\n"
+        cases = (
+            ("TRUE_LIVE_DEMAND", 360),
+            ("FRAGMENTATION_OR_DEFERRED_REAP", 120),
+        )
+        with tempfile.TemporaryDirectory(prefix="zizhan-audit-t36-") as td:
+            root = Path(td)
+            w1 = _build_wave1(self.mod, root)
+            w2 = _build_wave2(self.mod, root)
+            klog_p = w2 / "klog-delivery-gate.txt"
+            klog_p.write_text(klog_p.read_text(encoding="utf-8") + cf1 + cf2, encoding="utf-8")
+            for diag, live_peak in cases:
+                lwp = {
+                    "observed": True,
+                    "clients": {"Maps": {"live_peak_mib": live_peak, "diagnosis": diag}},
+                    "maps_diagnosis": diag,
+                }
+                gw = {"maps_status": "OK_384", "maps_window_mib": 384, "live_window_probe": lwp}
+                self._patch_doctor(w2, gpu_window_slots=gw)
+                rep = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2)
+                # Observation only: verdict untouched.
+                self.assertEqual(rep["machine_verdict"], "MACHINE_PASS", rep["blocking_failures"])
+                w2r = rep["waves"]["wave2_delivery"]
+                self.assertEqual(
+                    w2r["live_window_probe"],
+                    {"observed": True, "maps_diagnosis": diag, "maps_live_peak_mib": live_peak},
+                )
+                self.assertEqual(w2r["cfsz_negotiation_hits"], 2)
+                self.assertEqual(w2r["cfsz_negotiation"]["cfsz_distinct_replies"], [1024])
+                self.assertEqual(rep["observability"]["cfsz_negotiation_hits_total"], 2)
+                self.assertEqual(
+                    rep["observability"]["waves"]["wave2_delivery"]["live_window_probe"]["maps_diagnosis"], diag
+                )
+                # JSON round-trip, text and Markdown all surface both metrics.
+                self.assertEqual(json.loads(json.dumps(rep))["waves"]["wave2_delivery"]["cfsz_negotiation_hits"], 2)
+                self.assertIn(f"maps_diagnosis={diag}", self.mod.format_audit_text(rep))
+                self.assertIn("cfsz_negotiation_hits=2", self.mod.format_audit_text(rep))
+                md = self.mod.format_audit_markdown(rep)
+                self.assertIn(f"`{diag}`", md)
+                self.assertIn(f"| {live_peak} | 2 |", md)
+                self.assertIn("`MACHINE_PASS`", md)
+
+            # CLI --markdown
+            cp = subprocess.run(
+                [sys.executable, str(MOD_PATH), "--wave-obs15-16", str(w1), "--wave-delivery", str(w2), "--markdown"],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertIn("cfsz 命中", cp.stdout)
+
+            # Legacy archive (no live_window_probe, no cfsz lines, no klog in wave1) -> safe defaults, still MACHINE_PASS.
+            klog_p.write_text(klog_p.read_text(encoding="utf-8").replace(cf1, "").replace(cf2, ""), encoding="utf-8")
+            self._patch_doctor(w2, gpu_window_slots=_DROP)
+            legacy = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2)
+            self.assertEqual(legacy["machine_verdict"], "MACHINE_PASS", legacy["blocking_failures"])
+            for wk in ("wave1_obs15_16", "wave2_delivery"):
+                wr = legacy["waves"][wk]
+                self.assertEqual(
+                    wr["live_window_probe"],
+                    {"observed": False, "maps_diagnosis": "UNOBSERVED", "maps_live_peak_mib": None},
+                )
+                self.assertEqual(wr["cfsz_negotiation_hits"], 0)
+            self.assertEqual(legacy["observability"]["cfsz_negotiation_hits_total"], 0)
+            self.assertIn("maps_diagnosis=UNOBSERVED", self.mod.format_audit_text(legacy))
+
+
 if __name__ == "__main__":
     unittest.main()

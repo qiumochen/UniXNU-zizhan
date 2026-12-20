@@ -1871,6 +1871,92 @@ def _extract_compositor_stall(full_text: str) -> dict[str, Any]:
 _DU176_CLIENT_KEYS = ("Maps", "backboardd", "Photos", "SBRendererService")
 
 
+_LIVE_WM_RE = re.compile(
+    r"PONG ADRENO:\s+client\s+(\S+)\s+slot\s+(\d+)\s+watermark\s+(\d+)%\s+"
+    r"peak\s+(\d+)/(\d+)\s+MiB\s+live\s+(\d+)\s+MiB\s+live_peak\s+(\d+)\s+MiB\s+"
+    r"objs\s+(\d+)/(\d+)\s+refused\s+(\d+)\s+last_req\s+(\d+)"
+)
+_LIVE_CLOSED_RE = re.compile(
+    r"PONG ADRENO:\s+client\s+(\S+)\s+closed\s+slot\s+(\d+)\s+peak\s+(\d+)\s+of\s+(\d+)\s+MiB"
+    r"\s+\(live_peak\s+(\d+)\s+MiB\s+objs_peak\s+(\d+)\s+refused\s+(\d+)\s+overflow\s+(\d+)\)"
+)
+
+
+def classify_live_window(window_mib: int | None, peak_mib: int | None, live_peak_mib: int | None) -> str:
+    """Host Task #31: v65 `live_peak` vs address-range `peak` against the window size -> root-cause class."""
+    if live_peak_mib is None:
+        return "UNOBSERVED"
+    if not window_mib or window_mib <= 0:
+        return "UNOBSERVED"
+    live_ratio = live_peak_mib / window_mib
+    peak_ratio = (peak_mib or 0) / window_mib
+    if live_ratio >= 0.80:
+        return "TRUE_LIVE_DEMAND"
+    if peak_ratio >= 0.80 and live_ratio <= 0.60:
+        return "FRAGMENTATION_OR_DEFERRED_REAP"
+    if peak_ratio >= 0.80:
+        return "MIXED_PRESSURE"
+    return "LOW_PRESSURE"
+
+
+def _extract_live_window_probe(console_text: str) -> dict[str, Any]:
+    """Host Task #31: parse v65 `watermark` lines and the extended `closed slot ... (live_peak ...)` tail.
+
+    Legacy v63/v64 logs (no live data) yield `observed=False, clients={}, maps_diagnosis="UNOBSERVED"`.
+    Per client the max of each metric over all samples/instances is kept (a client may open/close repeatedly).
+    """
+    raw: dict[str, dict[str, Any]] = {}
+
+    def _ent(name: str, slot: int) -> dict[str, Any]:
+        key = "Maps" if name.startswith("Maps") else name
+        ent = raw.setdefault(key, {
+            "slot": slot, "window_mib": 0, "peak_mib": 0, "live_peak_mib": None, "objs_peak": 0,
+            "refused": 0, "overflow": 0, "watermarks": set(), "last_req_kib": None,
+        })
+        return ent
+
+    def _bump(ent: dict[str, Any], slot: int, win: int, peak: int, live_peak: int, objs_peak: int, refused: int) -> None:
+        if win >= ent["window_mib"]:
+            ent["window_mib"] = win
+            ent["slot"] = slot
+        ent["peak_mib"] = max(ent["peak_mib"], peak)
+        ent["live_peak_mib"] = live_peak if ent["live_peak_mib"] is None else max(ent["live_peak_mib"], live_peak)
+        ent["objs_peak"] = max(ent["objs_peak"], objs_peak)
+        ent["refused"] = max(ent["refused"], refused)
+
+    for m in _LIVE_WM_RE.finditer(console_text):
+        slot = int(m.group(2))
+        ent = _ent(m.group(1), slot)
+        _bump(ent, slot, int(m.group(5)), int(m.group(4)), int(m.group(7)), int(m.group(9)), int(m.group(10)))
+        ent["watermarks"].add(int(m.group(3)))
+        ent["last_req_kib"] = int(m.group(11))
+    for m in _LIVE_CLOSED_RE.finditer(console_text):
+        slot = int(m.group(2))
+        ent = _ent(m.group(1), slot)
+        _bump(ent, slot, int(m.group(4)), int(m.group(3)), int(m.group(5)), int(m.group(6)), int(m.group(7)))
+        ent["overflow"] = max(ent["overflow"], int(m.group(8)))
+
+    clients: dict[str, dict[str, Any]] = {}
+    for key, ent in raw.items():
+        clients[key] = {
+            "slot": ent["slot"],
+            "window_mib": ent["window_mib"],
+            "peak_mib": ent["peak_mib"],
+            "live_peak_mib": ent["live_peak_mib"],
+            "objs_peak": ent["objs_peak"],
+            "refused": ent["refused"],
+            "overflow": ent["overflow"],
+            "watermarks_seen": sorted(ent["watermarks"]),
+            "last_req_kib": ent["last_req_kib"],
+            "diagnosis": classify_live_window(ent["window_mib"], ent["peak_mib"], ent["live_peak_mib"]),
+        }
+    return {
+        "observed": bool(clients),
+        "clients": clients,
+        "maps_diagnosis": (clients.get("Maps") or {}).get("diagnosis", "UNOBSERVED"),
+    }
+
+
 def _extract_gpu_window_slots(console_text: str) -> dict[str, Any]:
     """DU-176: per-client GPU window slot telemetry from `PONG ADRENO: client X slot N window M MiB`."""
     win_re = re.compile(r"PONG ADRENO:\s+client\s+(\S+)\s+slot\s+(\d+)\s+window\s+(\d+)\s+MiB")
@@ -1886,6 +1972,7 @@ def _extract_gpu_window_slots(console_text: str) -> dict[str, Any]:
         if win >= ent["max_window_mib"]:
             ent["max_window_mib"] = win
             ent["slot"] = slot
+    live_probe = _extract_live_window_probe(console_text)
     maps_mib = (clients.get("Maps") or {}).get("max_window_mib")
     if maps_mib is None:
         maps_status = "ABSENT"
@@ -1899,6 +1986,7 @@ def _extract_gpu_window_slots(console_text: str) -> dict[str, Any]:
         "clients": {k: clients[k] for k in _DU176_CLIENT_KEYS if k in clients},
         "maps_window_mib": maps_mib,
         "maps_status": maps_status,
+        "live_window_probe": live_probe,
     }
 
 
@@ -2182,6 +2270,7 @@ def render_single_markdown(doc: dict[str, Any]) -> str:
     )
     cs = doc.get("compositor_stall") or {}
     gw = doc.get("gpu_window_slots") or {}
+    lwp = gw.get("live_window_probe") or {}
     gw_clients = ", ".join(
         f"{k}={v['max_window_mib']} MiB@slot{v['slot']}" for k, v in (gw.get("clients") or {}).items()
     ) or "-"
@@ -2189,7 +2278,13 @@ def render_single_markdown(doc: dict[str, Any]) -> str:
         f"| **合成器停摆 / DU-176 窗口槽位** | stall=`{cs.get('detected')}` "
         f"(`max_streak_frames`=`{cs.get('max_streak_frames')}`, "
         f"`{cs.get('start_frame')}`→`{cs.get('end_frame')}`), "
-        f"Maps=`{gw.get('maps_status')}` ({gw_clients}) |"
+        f"Maps=`{gw.get('maps_status')}` ({gw_clients})"
+        + (
+            f", Maps live_probe=`{lwp.get('maps_diagnosis')}`"
+            if lwp.get("observed")
+            else ""
+        )
+        + " |"
     )
     if doc.get("warnings"):
         lines.extend(["", "> [!WARNING]"])

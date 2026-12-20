@@ -12,6 +12,7 @@ extern "C" volatile uint32_t native_adreno_import_stage;
  * 1 alive, 2 released, 3 free refused. */
 extern "C" {volatile uint64_t native_adreno_import_live[3+8*4];}
 extern "C" int proc_selfpid(void);
+extern "C" void proc_selfname(char *,int);
 static unsigned gImportNext;
 static void noteImportState(uint64_t handle,uint64_t state)
 {
@@ -90,6 +91,7 @@ IOReturn NativeAdrenoUserClient::setScope(uint32_t queue_base,uint64_t window_st
      * nearly always has a job in flight, so every other process was refused here with kIOReturnBusy (int-200: WidgetRenderer_Default). */
     if(liveObjects() || ownRangeOutstanding() || submit_->rangeOutstanding(queue_base,NativeAdrenoAbiMaxQueues))return kIOReturnBusy;
     queue_base_=queue_base;scoped_=true;window_start_=window_start;window_bytes_=window_bytes;window_peak_=0;
+    live_window_.reset(window_bytes);publishLiveWindow();
     return kIOReturnSuccess;
 }
 bool NativeAdrenoUserClient::ownRangeOutstanding() const
@@ -102,7 +104,7 @@ IOReturn NativeAdrenoUserClient::close()
     if(liveObjects() || ownRangeOutstanding())return kIOReturnBusy;
     for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)if(queues_[i].active)return kIOReturnBusy;
     IODeleteData(entries_,Entry,entry_count_);entry_count_=0;
-    queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;
+    queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;live_window_.reset(0);
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     return kIOReturnSuccess;
 }
@@ -190,9 +192,11 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     return kIOReturnSuccess;
 }
 /* Per client slot (kernel's own client last): [0] live objects now, [1] their peak, [2] refused BoAllocs, [3] last refusal status,
- * [4] bytes of the last refused request, [5] the window's highest mapped end in MiB above its start. Turnip turns any refusal into
+ * [4] bytes of the last refused request, [5] the window's highest mapped end in MiB above its start,
+ * [6] live mapped KiB now, [7] their peak (KiB), [8] live mapped objects, [9] their peak, [10] watermark bits already logged (1=50% 2=75% 4=90% 8=100% of
+ * the window by the [5] peak), [11] frees that would have gone below zero (an accounting bug, expected 0). [5] (MiB) far above [7]/1024 is a window consumed but mostly free. Turnip turns any refusal into
  * VK_ERROR_OUT_OF_DEVICE_MEMORY, which its command streams do not check (int-237: backboardd wrote through a NULL stream pointer). */
-extern "C" {volatile uint32_t native_adreno_client_stats[NativeAdrenoMaxClients+1][6];}
+extern "C" {volatile uint32_t native_adreno_client_stats[NativeAdrenoMaxClients+1][12];}
 static volatile uint32_t *clientStats(uint32_t queue_base,uint64_t window_bytes) {
     const uint32_t slot=window_bytes?queue_base/NativeAdrenoAbiMaxQueues:NativeAdrenoMaxClients;
     return native_adreno_client_stats[slot<NativeAdrenoMaxClients?slot:NativeAdrenoMaxClients];
@@ -201,6 +205,22 @@ static void noteLive(uint32_t queue_base,uint64_t window_bytes,size_t live) {
     volatile uint32_t *stats=clientStats(queue_base,window_bytes);
     stats[0]=(uint32_t)live;if(live>stats[1])stats[1]=(uint32_t)live;
 }
+void NativeAdrenoUserClient::publishLiveWindow() const {
+    volatile uint32_t *stats=clientStats(queue_base_,window_bytes_);
+    stats[6]=(uint32_t)(live_window_.live_bytes>>10);stats[7]=(uint32_t)(live_window_.live_peak_bytes>>10);
+    stats[8]=live_window_.live_objs;stats[9]=live_window_.live_peak_objs;stats[10]=live_window_.fired;stats[11]=live_window_.underflow;
+}
+/* One line the first time this client's window peak crosses 50/75/90/100 % (several levels crossed by one mapping are reported together as the highest);
+ * at most four per connection, only for windows >= 128 MiB. Called under the GPU lock from mapBo in the mapping process's context, so proc_selfname is the client. */
+void NativeAdrenoUserClient::logWatermark(unsigned crossed) const {
+    char name[17]={};
+    proc_selfname(name,sizeof name);
+    const zizhan_gpu_windows::LiveWindow &w=live_window_;
+    IOLog("PONG ADRENO: client %s slot %u watermark %u%% peak %u/%u MiB live %u MiB live_peak %u MiB objs %u/%u refused %u last_req %u\n",
+        name,(unsigned)(queue_base_/NativeAdrenoAbiMaxQueues),zizhan_gpu_windows::LiveWindow::highestPct(crossed),
+        (unsigned)(w.peak_bytes>>20),(unsigned)(w.window_bytes>>20),(unsigned)(w.live_bytes>>20),(unsigned)(w.live_peak_bytes>>20),
+        w.live_objs,w.live_peak_objs,w.refused,(unsigned)(w.last_req_bytes>>10));
+}
 IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
     NativeAdrenoAbiBoAllocReply *reply)
 {
@@ -208,6 +228,7 @@ IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
     if(status && request) {
         volatile uint32_t *stats=clientStats(queue_base_,window_bytes_);
         stats[2]=stats[2]+1;stats[3]=(uint32_t)status;stats[4]=(uint32_t)request->bytes;
+        live_window_.onRefused(request->bytes);publishLiveWindow();
     }
     if(entries_)noteLive(queue_base_,window_bytes_,liveObjects());
     return status;
@@ -300,6 +321,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
             native_adreno_window_overflow[slot][1]=uint32_t(entry->memory.bytes()>>10);
             native_adreno_window_overflow[slot][2]=uint32_t(end>>20);
         }
+        live_window_.onOverflow(entry->memory.bytes());publishLiveWindow();
         return kIOReturnBadArgument;
     }
     uint64_t handle=0;
@@ -317,6 +339,10 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
     if(end>window_peak_)window_peak_=end;
     if(window_bytes_ && window_peak_>window_start_)clientStats(queue_base_,window_bytes_)[5]=(uint32_t)((window_peak_-window_start_)>>20);
+    /* Observation only: live mapped bytes, and a one-line log the first time the window's peak crosses 50/75/90/100 %. */
+    const unsigned crossed=live_window_.onMap(entry->memory.bytes(),end>window_start_?end-window_start_:0);
+    publishLiveWindow();
+    if(crossed && live_window_.logEligible())logWatermark(crossed);
     reply->iova=request->iova;
     return kIOReturnSuccess;
 }
@@ -342,6 +368,7 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         const IOReturn unmap=vm_->unmap(entry->mapped);
         native_adreno_trace_stage=4;
         if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
+        live_window_.onFree(entry->memory.bytes());publishLiveWindow();
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
     const IOReturn release=entry->memory.release();

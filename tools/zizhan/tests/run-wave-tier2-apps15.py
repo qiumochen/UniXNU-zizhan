@@ -390,9 +390,25 @@ def _load_sibling(name: str):
     return m
 
 
-def _run_session(mod, klog_text: str, *, health_text: str = "Crashes: 0\n", early_klog: str = "", **kw):
+def _run_session(
+    mod,
+    klog_text: str,
+    *,
+    health_text: str = "Crashes: 0\n",
+    early_klog: str = "",
+    status_fn=None,
+    **kw,
+):
+    last_open: list[str] = []
+
     def _zctl(host: str, *args: str, timeout: float = 30.0):
         cmd = args[0]
+        if cmd == "open":
+            last_open.append(args[1])
+        if cmd == "status" and status_fn is not None:
+            doc = {"batt_mv": 4320, "cpu_thermal_lvl": 0}
+            doc.update(status_fn(last_open[-1] if last_open else ""))
+            return SimpleNamespace(returncode=0, stdout=json.dumps(doc), stderr="")
         if cmd == "shot":
             _make_png(Path(args[args.index("-o") + 1]), 64, 64, (48, 84, 130))
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -499,6 +515,95 @@ class TestTask24Du176Guards(unittest.TestCase):
         kw = _verdict_kwargs(mod, _maps_klog(3, 256))
         self.assertFalse(mod.evaluate_tier2_verdict(**kw, require_maps_384=True, gpu_window_slots=gws)["ok"])
 
+    def test_metal_oom_regex_legacy_and_native_metal(self) -> None:
+        mod = _load_mod()
+        for line in (
+            "Metal2Vulkan Out of memory",
+            "Maps[372:4579] native-metal: buffer refused: buffer: OutOfMemory(Device)",
+            "Pong Metal: c1/0 native-metal: surface import refused: no-copy buffer: OutOfMemory(Device) status=0x0",
+        ):
+            self.assertTrue(mod.RE_METAL_OOM.search(line), line)
+        self.assertFalse(mod.RE_METAL_OOM.search("PONG ADRENO: client Maps slot 3 window 384 MiB"))
+        # A line with two OutOfMemory(Device) matches still counts once (per-line rule, same as telemetry-snap).
+        two = (
+            "Pong Metal: native-metal: surface import refused: no-copy buffer: OutOfMemory(Device) | "
+            "native-metal: texture refused: texture: OutOfMemory(Device) status=0x0\n"
+        )
+        st = mod.analyze_tier2_klog(_healthy_tier2_klog() + "Metal2Vulkan Out of memory\n" + two)
+        self.assertEqual(st["metal_oom_count"], 2)
+        self.assertEqual(st["maps_metal_oom_count"], 0)
+        self.assertEqual(st["maps_sigabrt_count"], 0)
+        self.assertEqual(len(st["metal_oom_samples"]), 2)
+
+    def test_maps_384m_then_oom_sigabrt_fails_gate(self) -> None:
+        mod = _load_mod()
+        crash = (
+            "2026-12-19 19:50:10.301 Maps[372:4579] native-metal: buffer refused: buffer: OutOfMemory(Device)\n"
+            "com.apple.xpc.launchd|2026-12-19 19:50:10.397990 (user/501/UIKitApplication:com.apple.Maps[05d7]"
+            "[rb-legacy] [372]) <Notice>: exited due to SIGABRT | VectorKit received null buffer from Metal | "
+            "(signal info malformed), ran for 5483ms\n"
+        )
+        klog = _maps_klog(3, 384) + crash
+        st = mod.analyze_tier2_klog(klog)
+        self.assertEqual(st["metal_oom_count"], 2)  # Maps' own OOM line + the launchd null-buffer abort line
+        self.assertEqual(st["maps_metal_oom_count"], 1)
+        self.assertEqual(st["maps_sigabrt_count"], 1)
+        kw = _verdict_kwargs(mod, klog)
+        strict = mod.evaluate_tier2_verdict(**kw, require_maps_384=True)
+        self.assertEqual(strict["maps_window_status"], "OK_384")
+        self.assertFalse(strict["checks"]["maps_slot3_384m_ok"])
+        self.assertFalse(strict["ok"])
+        self.assertIn("maps_crashed_after_384m:sigabrt=1,oom=1", strict["failure_reasons"])
+        self.assertEqual((strict["maps_sigabrt_count"], strict["maps_metal_oom_count"]), (1, 1))
+        # Flag off: observation only, no extra check, no extra failure reason.
+        relaxed = mod.evaluate_tier2_verdict(**kw)
+        self.assertNotIn("maps_slot3_384m_ok", relaxed["checks"])
+        self.assertNotIn("maps_crashed_after_384m:sigabrt=1,oom=1", relaxed["failure_reasons"])
+        self.assertEqual(relaxed["maps_sigabrt_count"], 1)
+        # Crash-free 384 MiB window stays green.
+        clean = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, _maps_klog(3, 384)), require_maps_384=True)
+        self.assertTrue(clean["checks"]["maps_slot3_384m_ok"])
+        self.assertEqual(clean["failure_reasons"], [])
+        self.assertEqual((clean["maps_sigabrt_count"], clean["maps_metal_oom_count"]), (0, 0))
+
+    def test_maps_live_diagnosis_surfaced_in_verdict_and_summary(self) -> None:
+        mod = _load_mod()
+        wm = (
+            "PONG ADRENO: client Maps slot 3 watermark 100% peak 383/384 MiB live {live} MiB "
+            "live_peak {lp} MiB objs 20/30 refused 1 last_req 4096\n"
+        )
+        closed = (
+            "PONG ADRENO: client Maps closed slot 3 peak 383 of 384 MiB "
+            "(live_peak {lp} MiB objs_peak 30 refused 1 overflow 0)\n"
+        )
+        cases = (
+            (360, "TRUE_LIVE_DEMAND"),
+            (140, "FRAGMENTATION_OR_DEFERRED_REAP"),
+        )
+        for lp, diag in cases:
+            klog = _maps_klog(3, 384) + wm.format(live=lp - 10, lp=lp) + closed.format(lp=lp)
+            for kw_extra in ({}, {"require_maps_384": True}):
+                v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, klog), **kw_extra)
+                self.assertEqual(v["maps_live_diagnosis"], diag, (lp, v))
+                self.assertEqual(v["maps_live_peak_mib"], lp)
+            rep = _run_session(mod, klog)
+            self.assertEqual(rep["maps_live_diagnosis"], diag)
+            self.assertEqual(rep["maps_live_peak_mib"], lp)
+            self.assertEqual(
+                rep["gpu_window_slots"]["live_window_probe"]["clients"]["Maps"]["diagnosis"], diag
+            )
+        # Legacy v63/v64 log: no live data -> UNOBSERVED / None, existing checks untouched.
+        legacy = _maps_klog(3, 384) + "PONG ADRENO: client Maps closed slot 3 peak 383 of 384 MiB\n"
+        v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, legacy), require_maps_384=True)
+        self.assertEqual(v["maps_live_diagnosis"], "UNOBSERVED")
+        self.assertIsNone(v["maps_live_peak_mib"])
+        self.assertTrue(v["checks"]["maps_slot3_384m_ok"])
+        # Doctor report without any gpu_window_slots at all.
+        legacy_doc = {"overall_verdict": "PASS", "redlines": {"categories": {}}}
+        v = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, _healthy_tier2_klog(), doctor_report=legacy_doc))
+        self.assertEqual((v["maps_live_diagnosis"], v["maps_live_peak_mib"]), ("UNOBSERVED", None))
+        self.assertTrue(v["ok"], v)
+
     def test_session_exposes_telemetry_and_maps_gate(self) -> None:
         mod = _load_mod()
         guard = (
@@ -530,6 +635,71 @@ class TestTask24Du176Guards(unittest.TestCase):
         rep_obs = _run_session(mod, _maps_klog(3, 256))
         self.assertTrue(rep_obs["tier2_verdict"]["ok"], rep_obs["tier2_verdict"])
         self.assertEqual(rep_obs["maps_window_status"], "LEGACY_256")
+
+    def test_task32_expected_bundle_and_foreground_match_branches(self) -> None:
+        mod = _load_mod()
+        # expected_bundle extraction
+        self.assertEqual(mod.extract_expected_bundle("bundle:com.apple.Maps"), "com.apple.Maps")
+        self.assertEqual(mod.extract_expected_bundle("https://example.com/x"), "com.apple.mobilesafari")
+        self.assertIsNone(mod.extract_expected_bundle("unlock"))
+        self.assertIsNone(mod.extract_expected_bundle("bundle:"))
+        self.assertIsNone(mod.extract_expected_bundle(None))
+        # observation from status docs (string / dict / absent)
+        self.assertEqual(mod.observe_foreground_bundle({"foreground_bundle": "com.apple.Maps"}), ("com.apple.Maps", "foreground_bundle"))
+        self.assertEqual(
+            mod.observe_foreground_bundle({"frontmost_bundle": {"bundle_id": "com.xingin.discover"}}),
+            ("com.xingin.discover", "frontmost_bundle"),
+        )
+        self.assertEqual(mod.observe_foreground_bundle({"batt_mv": 4300}), (None, None))
+        self.assertEqual(mod.observe_foreground_bundle(None), (None, None))
+        # foreground_match: match / mismatch / unknown
+        self.assertIs(mod.foreground_match("com.apple.Maps", "com.apple.Maps"), True)
+        self.assertIs(mod.foreground_match("com.apple.Maps", "com.xingin.discover"), False)
+        self.assertIsNone(mod.foreground_match("com.apple.Maps", None))
+        self.assertIsNone(mod.foreground_match(None, "com.apple.Maps"))
+
+        klog = _healthy_tier2_klog() + _clean_zc_klog_lines() + "PONG ADRENO: client Maps slot 3 window 384 MiB\n"
+        # (a) no foreground field in status (today's debugd): everything None, existing shot gating untouched.
+        rep_none = _run_session(mod, klog, require_maps_384=True)
+        guard = rep_none["foreground_bundle_guard"]
+        self.assertEqual((guard["interface"], guard["matched"], guard["mismatched"]), ("unavailable", 0, 0))
+        self.assertGreater(guard["shots_with_expected_bundle"], 0)
+        self.assertEqual(guard["unknown"], guard["shots_with_expected_bundle"])
+        maps_shot = next(s for s in rep_none["shots"] if s["name"] == "01-apps15-06-maps.png")
+        self.assertEqual(maps_shot["expected_bundle"], "com.apple.Maps")
+        self.assertIsNone(maps_shot["observed_bundle"])
+        self.assertIsNone(maps_shot["foreground_match"])
+        home = next(s for s in rep_none["shots"] if s["name"] == "00-tier2-boot-home.png")
+        self.assertEqual((home["expected_bundle"], home["foreground_match"]), (None, None))
+        self.assertTrue(rep_none["tier2_verdict"]["checks"]["shots_valid_nonblack_ok"])
+        self.assertTrue(rep_none["tier2_verdict"]["ok"], rep_none["tier2_verdict"])
+
+        # (b) foreground field present, always follows the last open target -> all expected shots match.
+        rep_match = _run_session(
+            mod, klog, require_maps_384=True,
+            status_fn=lambda t: {"foreground_bundle": mod.extract_expected_bundle(t) or ""},
+        )
+        g_m = rep_match["foreground_bundle_guard"]
+        self.assertEqual((g_m["interface"], g_m["mismatched"], g_m["unknown"]), ("status_field", 0, 0))
+        self.assertEqual(g_m["matched"], g_m["shots_with_expected_bundle"])
+        self.assertIs(next(s for s in rep_match["shots"] if s["name"] == "01-apps15-06-maps.png")["foreground_match"], True)
+
+        # (c) Maps never reaches the foreground: location prompt of xhs stays in front -> flagged mismatch, verdict unchanged.
+        rep_bad = _run_session(
+            mod, klog, require_maps_384=True,
+            status_fn=lambda t: {
+                "foreground_bundle": "com.xingin.discover" if t == "bundle:com.apple.Maps" else mod.extract_expected_bundle(t)
+            },
+        )
+        g_b = rep_bad["foreground_bundle_guard"]
+        self.assertEqual(g_b["mismatched_shots"], ["01-apps15-06-maps.png", "02-revisit-04-maps.png"])
+        bad_shot = next(s for s in rep_bad["shots"] if s["name"] == "01-apps15-06-maps.png")
+        self.assertEqual(
+            (bad_shot["expected_bundle"], bad_shot["observed_bundle"], bad_shot["foreground_match"]),
+            ("com.apple.Maps", "com.xingin.discover", False),
+        )
+        self.assertEqual(rep_bad["tier2_verdict"]["ok"], rep_match["tier2_verdict"]["ok"])
+        json.dumps(rep_bad)
 
     def test_telemetry_failure_never_aborts_wave(self) -> None:
         mod = _load_mod()

@@ -5,6 +5,7 @@
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoTimer.h"
 #include "NativeAdrenoStatus.h"
+#include "ZizhanGpuWindows.h"
 
 /* Kernel-side body of the Adreno user client, deliberately free of IOKit so it
  * can be exercised on a host. The future IOService/IOUserClient wrapper only
@@ -52,6 +53,10 @@ class NativeAdrenoUserClient final {
      * test someone else's jobs. */
     bool scoped_=false,used_=false;
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
+    /* Observation only (host-task #30): live mapped bytes/objects against the address peak; see zizhan_gpu_windows::LiveWindow. */
+    zizhan_gpu_windows::LiveWindow live_window_{};
+    void publishLiveWindow() const;
+    void logWatermark(unsigned crossed) const;
     uint64_t next_handle_=1;
     bool open_=false;
     NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBatchBuffers]{};
@@ -73,6 +78,8 @@ public:
     IOReturn setScope(uint32_t queue_base,uint64_t window_start,uint64_t window_bytes);
     /* Highest end address (exclusive) any mapping of this client has reached, 0 before the first. */
     uint64_t windowPeak() const {return window_peak_;}
+    /* Live-versus-peak counters of this client's window (reset by setScope/close); copy it before releaseAll() to keep the totals. */
+    const zizhan_gpu_windows::LiveWindow &liveWindow() const {return live_window_;}
     /* Whether any job is unobserved in the range this client owns (never, while it owns none). */
     bool ownRangeOutstanding() const;
     /* Refuses while any object is live or any of this client's jobs is unobserved. */

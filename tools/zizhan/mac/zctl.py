@@ -479,6 +479,19 @@ def _guard_telemetry_from_doctor(doc: dict[str, object], klog_text: str) -> dict
     }
 
 
+def _live_probe_note(gws: Any) -> str:
+    """Host Task #32: `live_probe=<maps_diagnosis> (Maps live_peak=<N> MiB)` for observed v65 LiveWindow logs, else `""`."""
+    lwp = gws.get("live_window_probe") if isinstance(gws, dict) else None
+    if not isinstance(lwp, dict) or not lwp.get("observed"):
+        return ""
+    note = f"live_probe={lwp.get('maps_diagnosis') or 'UNOBSERVED'}"
+    maps = (lwp.get("clients") or {}).get("Maps")
+    live_peak = maps.get("live_peak_mib") if isinstance(maps, dict) else None
+    if live_peak is not None:
+        note += f" (Maps live_peak={live_peak} MiB)"
+    return note
+
+
 def format_guard_telemetry_lines(rep: dict[str, object]) -> list[str]:
     """Concise `compositor_stall` / `DU-176 Maps window` / `safari_sync_guard` summary lines (aligned label width)."""
     lines: list[str] = []
@@ -495,6 +508,7 @@ def format_guard_telemetry_lines(rep: dict[str, object]) -> list[str]:
     if isinstance(gw, dict):
         lines.append(
             f"DU-176 Maps:   {gw.get('maps_status', 'ABSENT')} window={gw.get('maps_window_mib')} MiB"
+            + (f" {_note}" if (_note := _live_probe_note(gw)) else "")
         )
     sg = rep.get("safari_sync_guard")
     if isinstance(sg, dict):
@@ -588,6 +602,8 @@ def format_triage_markdown(rep: dict[str, object], source_name: str = "") -> str
     gw = rep.get("gpu_window_slots") if isinstance(rep.get("gpu_window_slots"), dict) else None
     if gw is not None:
         lines.append(f"| DU-176 Maps window | `{gw.get('maps_status', 'ABSENT')} ({gw.get('maps_window_mib')} MiB)` |")
+        if _note := _live_probe_note(gw):
+            lines.append(f"| DU-176 Maps live probe | `{_note}` |")
     sg = rep.get("safari_sync_guard") if isinstance(rep.get("safari_sync_guard"), dict) else None
     if sg is not None:
         lines.append(

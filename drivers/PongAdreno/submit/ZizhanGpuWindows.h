@@ -32,7 +32,7 @@
  * Total = 576 + 512 + 256 + 384 + 256 + 3*128 + 6*64 + 8*48 + 14*32 = 3584 MiB ([0x20000000, 0x100000000),
  * exact 16 MiB aligned, disjoint). Keeps full 36-slot concurrency inside the exact same 32-bit IOVA aperture
  * so the 18-app + Safari + Bilibili + Camera + Photos + Maps + MediaRemoteUI workload never hits
- * kIOReturnNoSpace (0xe00002d5). Pure constants and picker: host-tested by zizhan-gpu-windows.cpp. */
+ * kIOReturnBusy (0xe00002d5; IOKit iokit_common_err(0x2d5) "Device Busy", not NoSpace). Pure constants and picker: host-tested by zizhan-gpu-windows.cpp. */
 #ifndef ZIZHAN_GPU_WINDOWS_H
 #define ZIZHAN_GPU_WINDOWS_H
 
@@ -173,7 +173,7 @@ static inline Kind kindOf(const char *name)
      * PhotosPoster/Relive, FitnessWidget, PosterBoard, InputUI, Spotlight, iconservices, MapKit,
      * MTLAssetUpgrader, mediaserverd, mediaplaybackd, MediaRemoteUI, photoanalysisd, videocodecd)
      * route to the 32 MiB KindDaemon tier first (slots 22..35) so heavy/foreground apps keep
-     * 64/128/256/512 MiB windows and MediaRemoteUI never hits kIOReturnNoSpace (0xe00002d5).
+     * 64/128/256/512 MiB windows and MediaRemoteUI never hits kIOReturnBusy (0xe00002d5; kIOReturnNoSpace, 0xe00002db, is only the no-free-slot mount path).
      * WidgetRenderer (Gate #3 peak 63 of 64 MiB -> SIGSEGV) and AegirPoster (peak 53 MiB) stay
      * KindOther (128/64 MiB). */
     if (hasPrefix(name, "PhotosPoster", 12) ||
@@ -258,6 +258,126 @@ static inline unsigned pick(const char *name, const bool *taken)
     }
     return kNone;
 }
+
+/* Host-task #30 probe: pure counters (no policy, no I/O) that tell "the window is really full of live mappings" from "the address peak
+ * only ever climbed" (fragmentation / delayed reclaim). Phase 100C saw Maps (384 MiB) refuse with peak ~= window while nothing said how
+ * much was live at the time. The user client calls onMap/onFree under the GPU lock (g.lock) next to the existing mapBo/freeBo code and
+ * only reads the result; nothing here changes a window size, an allocation, a free or a refusal.
+ *   peak_bytes       highest mapped end above the window start (monotonic; the old "peak ... of ... MiB")
+ *   live_bytes       bytes of mappings alive right now, live_peak_bytes its high-water mark
+ *   live_objs        mapped objects alive now, live_peak_objs its high-water mark
+ * peak >> live_peak: the address range was consumed but is mostly free (fragmentation or late free); live_peak ~= window: truly full. */
+constexpr unsigned kWatermarkLevels = 4;
+constexpr unsigned kWatermarkPct[kWatermarkLevels] = {50u, 75u, 90u, 100u};
+/* Windows below this never print a watermark line (the 32/48/64 MiB daemon and light tiers would only add log noise). */
+constexpr unsigned long long kWatermarkMinWindow = 128ull << 20;
+
+struct LiveWindow {
+    unsigned long long window_bytes = 0;      /* 0: unrestricted (kernel client): no watermark ever */
+    unsigned long long peak_bytes = 0;
+    unsigned long long live_bytes = 0;
+    unsigned long long live_peak_bytes = 0;
+    unsigned long long last_req_bytes = 0;    /* bytes of the latest refused BoAlloc or out-of-window map */
+    unsigned live_objs = 0;
+    unsigned live_peak_objs = 0;
+    unsigned refused = 0;                     /* refused BoAllocs */
+    unsigned overflow = 0;                    /* mappings that fell outside the window */
+    unsigned underflow = 0;                   /* frees of more bytes/objects than were live: an accounting bug, never wrapped */
+    unsigned fired = 0;                       /* bit i: watermark level i was already reported */
+
+    void reset(unsigned long long window)
+    {
+        *this = LiveWindow();
+        window_bytes = window;
+    }
+
+    /* Smallest peak (bytes) that counts as pct percent of the window: ceil(window * pct / 100) without overflowing 64 bits. */
+    static unsigned long long threshold(unsigned long long window, unsigned pct)
+    {
+        return window / 100ull * pct + (window % 100ull * pct + 99ull) / 100ull;
+    }
+
+    /* Bits of the levels peak_bytes has reached that were not reported yet; marks them reported, so each level fires once. */
+    unsigned crossed()
+    {
+        if (window_bytes == 0) {
+            return 0;
+        }
+        unsigned mask = 0;
+        for (unsigned i = 0; i < kWatermarkLevels; ++i) {
+            if (!(fired & (1u << i)) && peak_bytes >= threshold(window_bytes, kWatermarkPct[i])) {
+                mask |= 1u << i;
+            }
+        }
+        fired |= mask;
+        return mask;
+    }
+
+    /* A mapping of bytes now lives; extent is its end above the window start. Returns the newly crossed watermark bits. */
+    unsigned onMap(unsigned long long bytes, unsigned long long extent)
+    {
+        const unsigned long long room = ~0ull - live_bytes;
+        live_bytes = bytes > room ? ~0ull : live_bytes + bytes;
+        if (live_objs != ~0u) {
+            ++live_objs;
+        }
+        if (live_bytes > live_peak_bytes) {
+            live_peak_bytes = live_bytes;
+        }
+        if (live_objs > live_peak_objs) {
+            live_peak_objs = live_objs;
+        }
+        if (extent > peak_bytes) {
+            peak_bytes = extent;
+        }
+        return crossed();
+    }
+
+    /* A mapping of bytes was unmapped and released. Never wraps below zero. */
+    void onFree(unsigned long long bytes)
+    {
+        if (bytes > live_bytes || live_objs == 0) {
+            if (underflow != ~0u) {
+                ++underflow;
+            }
+        }
+        live_bytes = bytes >= live_bytes ? 0 : live_bytes - bytes;
+        if (live_objs != 0) {
+            --live_objs;
+        }
+    }
+
+    void onRefused(unsigned long long bytes)
+    {
+        if (refused != ~0u) {
+            ++refused;
+        }
+        last_req_bytes = bytes;
+    }
+
+    void onOverflow(unsigned long long bytes)
+    {
+        if (overflow != ~0u) {
+            ++overflow;
+        }
+        last_req_bytes = bytes;
+    }
+
+    /* Whether this window is big enough for the one-line watermark log. */
+    bool logEligible() const { return window_bytes >= kWatermarkMinWindow; }
+
+    /* The highest level (percent) in a crossed() mask, 0 for none. */
+    static unsigned highestPct(unsigned mask)
+    {
+        unsigned pct = 0;
+        for (unsigned i = 0; i < kWatermarkLevels; ++i) {
+            if (mask & (1u << i)) {
+                pct = kWatermarkPct[i];
+            }
+        }
+        return pct;
+    }
+};
 
 static_assert(kWindows[0].start == kApertureStart, "first window starts above the CP/firmware buffers");
 static_assert(kWindows[kSlots - 1].start + kWindows[kSlots - 1].bytes == kApertureEnd, "last window ends at 4 GiB");

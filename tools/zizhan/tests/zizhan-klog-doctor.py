@@ -1515,5 +1515,94 @@ class KlogDoctorHostTests(unittest.TestCase):
         self.assertIsNone(absent["gpu_window_slots"]["maps_window_mib"])
 
 
+    @staticmethod
+    def _wm(client: str, slot: int, pct: int, peak: int, win: int, live: int, live_peak: int, objs: str, ref: int, req: int) -> str:
+        return (
+            f"PONG ADRENO: client {client} slot {slot} watermark {pct}% peak {peak}/{win} MiB "
+            f"live {live} MiB live_peak {live_peak} MiB objs {objs} refused {ref} last_req {req}"
+        )
+
+    @staticmethod
+    def _closed_v65(client: str, slot: int, peak: int, win: int, live_peak: int, objs_peak: int, ref: int, ovf: int) -> str:
+        return (
+            f"PONG ADRENO: client {client} closed slot {slot} peak {peak} of {win} MiB "
+            f"(live_peak {live_peak} MiB objs_peak {objs_peak} refused {ref} overflow {ovf})"
+        )
+
+    def test_live_window_probe_true_live_demand(self) -> None:
+        w = self._wm
+        rc, doc = self._doctor_json([
+            "PONG ADRENO: client Maps slot 3 window 384 MiB",
+            w("Maps", 3, 50, 200, 384, 190, 195, "40/45", 0, 4096),
+            w("Maps", 3, 75, 290, 384, 280, 285, "60/66", 0, 8192),
+            w("Maps", 3, 90, 350, 384, 340, 345, "80/85", 0, 16384),
+            w("Maps", 3, 100, 383, 384, 360, 360, "90/95", 1, 32768),
+            self._closed_v65("Maps", 3, 383, 384, 360, 95, 1, 0),
+        ])
+        self.assertEqual(rc, 0)
+        lp = doc["gpu_window_slots"]["live_window_probe"]
+        self.assertTrue(lp["observed"])
+        self.assertEqual(lp["maps_diagnosis"], "TRUE_LIVE_DEMAND")
+        m = lp["clients"]["Maps"]
+        self.assertEqual(m["diagnosis"], "TRUE_LIVE_DEMAND")
+        self.assertEqual((m["slot"], m["window_mib"], m["peak_mib"], m["live_peak_mib"]), (3, 384, 383, 360))
+        self.assertEqual((m["objs_peak"], m["refused"], m["overflow"], m["last_req_kib"]), (95, 1, 0, 32768))
+        self.assertEqual(m["watermarks_seen"], [50, 75, 90, 100])
+        # Legacy fields untouched.
+        self.assertEqual(doc["gpu_window_slots"]["clients"]["Maps"], {"samples": 1, "max_window_mib": 384, "slot": 3})
+        self.assertEqual(doc["gpu_window_slots"]["maps_status"], "OK_384")
+
+    def test_live_window_probe_fragmentation_or_deferred_reap(self) -> None:
+        rc, doc = self._doctor_json([
+            "PONG ADRENO: client Maps slot 3 window 384 MiB",
+            self._wm("Maps", 3, 100, 383, 384, 100, 140, "20/30", 1, 65536),
+            self._closed_v65("Maps", 3, 383, 384, 140, 30, 1, 0),
+        ])
+        self.assertEqual(rc, 0)
+        lp = doc["gpu_window_slots"]["live_window_probe"]
+        self.assertEqual(lp["maps_diagnosis"], "FRAGMENTATION_OR_DEFERRED_REAP")
+        self.assertEqual(lp["clients"]["Maps"]["live_peak_mib"], 140)
+        self.assertEqual(lp["clients"]["Maps"]["refused"], 1)
+
+    def test_live_window_probe_mixed_low_and_other_clients(self) -> None:
+        # live 0.70, peak 0.90 -> MIXED_PRESSURE; Photos peak 20/256 -> LOW_PRESSURE.
+        rc, doc = self._doctor_json([
+            self._closed_v65("Maps", 3, 346, 384, 269, 50, 0, 0),
+            self._closed_v65("Photos", 5, 20, 256, 10, 4, 0, 0),
+            self._closed_v65("SomeHeavy", 6, 120, 128, 110, 4, 0, 0),
+        ])
+        self.assertEqual(rc, 0)
+        lp = doc["gpu_window_slots"]["live_window_probe"]
+        self.assertEqual(lp["maps_diagnosis"], "MIXED_PRESSURE")
+        self.assertEqual(lp["clients"]["Photos"]["diagnosis"], "LOW_PRESSURE")
+        self.assertEqual(lp["clients"]["SomeHeavy"]["diagnosis"], "TRUE_LIVE_DEMAND")
+
+    def test_live_window_probe_legacy_logs_unobserved(self) -> None:
+        # v63/v64 closed line without the v65 tail and no watermark lines.
+        rc, doc = self._doctor_json([
+            "PONG ADRENO: client Maps slot 4 window 384 MiB",
+            "PONG ADRENO: client Maps closed slot 4 peak 383 of 384 MiB",
+        ])
+        self.assertEqual(rc, 0)
+        gw = doc["gpu_window_slots"]
+        self.assertEqual(gw["live_window_probe"], {"observed": False, "clients": {}, "maps_diagnosis": "UNOBSERVED"})
+        self.assertEqual(gw["maps_status"], "OK_384")
+        _, absent = self._doctor_json([])
+        self.assertFalse(absent["gpu_window_slots"]["live_window_probe"]["observed"])
+
+    def test_live_window_probe_classifier_boundaries(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("zizhan_klog_doctor_t31", DOCTOR)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        c = mod.classify_live_window
+        self.assertEqual(c(100, 90, 80), "TRUE_LIVE_DEMAND")
+        self.assertEqual(c(100, 90, 60), "FRAGMENTATION_OR_DEFERRED_REAP")
+        self.assertEqual(c(100, 90, 61), "MIXED_PRESSURE")
+        self.assertEqual(c(100, 79, 50), "LOW_PRESSURE")
+        self.assertEqual(c(100, 90, None), "UNOBSERVED")
+        self.assertEqual(c(0, 90, 50), "UNOBSERVED")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -416,7 +416,31 @@ RE_SMMU_BENIGN_VPU_FSR = re.compile(
     r"(?:ZIZHAN_VPU_SERVICE:\s*PM_OFF|ZIZHAN_VT_BENCH18:)[^\n]*\bfsr=0x400\b[^\n]*\b(?:q|quarantine)=0\b",
     re.IGNORECASE,
 )
-RE_METAL_OOM = re.compile(r"Metal2Vulkan Out of memory", re.IGNORECASE)
+# Legacy Metal2Vulkan string, native-metal `OutOfMemory(Device)` (buffer/texture/surface import refused) and the
+# VectorKit null-buffer abort that follows it. Same matching rule as `zizhan-telemetry-snap.py` (`OutOfMemory(Device)` |
+# `VectorKit received null buffer from Metal`) plus the legacy string; counted per line (a line carrying several
+# matches, e.g. `buffer refused` + `texture refused`, still counts once).
+RE_METAL_OOM = re.compile(
+    r"Metal2Vulkan Out of memory|OutOfMemory\(Device\)|VectorKit received null buffer from Metal",
+    re.IGNORECASE,
+)
+# Subset that is an actual OOM report (excludes the launchd `null buffer` abort reason, counted as a SIGABRT).
+RE_METAL_OOM_REPORT = re.compile(r"Metal2Vulkan Out of memory|OutOfMemory\(Device\)", re.IGNORECASE)
+# `Maps[372:4579] native-metal: ...` (decimal pid) written by Maps itself; never the launchd `Maps[05d7]...[372]` line.
+RE_MAPS_PROC_TAG = re.compile(r"\bMaps\[\d+[:\]]")
+RE_MAPS_ABORT = re.compile(
+    r"(?:SIGABRT|VectorKit received null buffer from Metal|exited abnormally)", re.IGNORECASE
+)
+RE_MAPS_ANY = re.compile(r"\bMaps\[|com\.apple\.Maps\b")
+_SAMPLE_MAX_CHARS = 240
+RE_SAMPLE_IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+RE_SAMPLE_HOME = re.compile(r"/(?:Users|home)/[^/\s]+")
+
+
+def _sanitize_sample(line: str) -> str:
+    """Truncate and scrub a klog sample so it is safe to put in a public-ish report."""
+    out = RE_SAMPLE_HOME.sub("<home>", RE_SAMPLE_IPV4.sub("<ip>", line.strip()))
+    return out[:_SAMPLE_MAX_CHARS]
 RE_ZC_TAG = re.compile(r"PONG ZC:[^\n]*frames=(\d+)")
 RE_GPU_CLIENTS = re.compile(r"(?:PONG ADRENO|ZizhanGpuWindows)[^\n]*slot\s*=?\s*(\d+)")
 RE_GPU_CLIENT_WINDOW = re.compile(r"PONG ADRENO:\s*client\s+(\S+)\s+slot\s+(\d+)\s+window\s+(\d+)\s+MiB")
@@ -461,7 +485,17 @@ def analyze_tier2_klog(klog_text: str, *, early_klog_text: str = "") -> dict[str
         for ln in klog_text.splitlines()
         if RE_SMMU_FAULT.search(ln) and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
     ]
-    metal_oom_count = len(RE_METAL_OOM.findall(klog_text))
+    klog_lines = klog_text.splitlines()
+    metal_oom_lines = [ln for ln in klog_lines if RE_METAL_OOM.search(ln)]
+    metal_oom_count = len(metal_oom_lines)
+    maps_metal_oom_count = sum(
+        1
+        for ln in klog_lines
+        if RE_MAPS_PROC_TAG.search(ln) and "launchd" not in ln and RE_METAL_OOM_REPORT.search(ln)
+    )
+    maps_sigabrt_count = sum(
+        1 for ln in klog_lines if "launchd" in ln and RE_MAPS_ANY.search(ln) and RE_MAPS_ABORT.search(ln)
+    )
     zc_frames_max = max((int(m.group(1)) for m in RE_ZC_TAG.finditer(klog_text)), default=0)
     gpu_slots_seen = sorted({int(m.group(1)) for m in RE_GPU_CLIENTS.finditer(klog_text)})
     heavy_client_windows: dict[str, dict[str, int]] = {}
@@ -486,6 +520,9 @@ def analyze_tier2_klog(klog_text: str, *, early_klog_text: str = "") -> dict[str
         "smmu_fault_count": len(smmu_fault_lines),
         "smmu_fault_samples": smmu_fault_lines[:5],
         "metal_oom_count": metal_oom_count,
+        "metal_oom_samples": [_sanitize_sample(ln) for ln in metal_oom_lines[:5]],
+        "maps_metal_oom_count": maps_metal_oom_count,
+        "maps_sigabrt_count": maps_sigabrt_count,
         "zc_frames_max": zc_frames_max,
         "gpu_slots_seen_count": len(gpu_slots_seen),
         "gpu_slots_max_index": max(gpu_slots_seen) if gpu_slots_seen else -1,
@@ -603,6 +640,12 @@ def evaluate_tier2_verdict(
         else (doctor_report.get("gpu_window_slots") if isinstance(doctor_report.get("gpu_window_slots"), dict) else None)
     )
     maps_obs = _observe_maps_window(klog_stats, gws)
+    live_probe = (gws or {}).get("live_window_probe") if isinstance(gws, dict) else None
+    live_probe = live_probe if isinstance(live_probe, dict) else {}
+    maps_live_diagnosis = str(live_probe.get("maps_diagnosis") or "UNOBSERVED")
+    maps_live_peak_mib = ((live_probe.get("clients") or {}).get("Maps") or {}).get("live_peak_mib")
+    maps_sigabrt = int(klog_stats.get("maps_sigabrt_count", 0) or 0)
+    maps_oom = int(klog_stats.get("maps_metal_oom_count", 0) or 0)
 
     launched_ok = sum(1 for a in apps_launched if int(a.get("rc", 1)) == 0)
     revisit_ok = sum(1 for a in revisit_results if int(a.get("rc", 1)) == 0)
@@ -629,10 +672,14 @@ def evaluate_tier2_verdict(
         "zero_compositor_stall_ok": not (strict_compositor_stall and stall_detected),
     }
     if require_maps_384:
-        maps_ok = bool(maps_obs["slot3_384m_ok"])
+        window_ok = bool(maps_obs["slot3_384m_ok"])
+        maps_ok = window_ok and maps_sigabrt == 0 and maps_oom == 0
         checks["maps_slot3_384m_ok"] = maps_ok
-        if not maps_ok:
+        if not window_ok:
             failure_reasons.append(f"maps_window_not_384m:{maps_obs['actual']}")
+        if maps_sigabrt > 0 or maps_oom > 0:
+            # A 384 MiB window that Maps then OOMs/aborts on is not a pass (Phase 100C: OK_384 then SIGABRT 3.9 s later).
+            failure_reasons.append(f"maps_crashed_after_384m:sigabrt={maps_sigabrt},oom={maps_oom}")
     return {
         "ok": all(checks.values()),
         "checks": checks,
@@ -645,6 +692,10 @@ def evaluate_tier2_verdict(
         "maps_window_status": maps_obs["status"],
         "maps_window_mib": maps_obs["window_mib"],
         "maps_slot": maps_obs["slot"],
+        "maps_sigabrt_count": maps_sigabrt,
+        "maps_metal_oom_count": maps_oom,
+        "maps_live_diagnosis": maps_live_diagnosis,
+        "maps_live_peak_mib": maps_live_peak_mib,
         "launched_ok": launched_ok,
         "revisit_ok": revisit_ok,
         "shots_ok": shots_ok,
@@ -688,6 +739,73 @@ def _derive_wave_telemetry(
     return out
 
 
+# Host Task #32: read-only foreground-bundle observation for screenshots. As of this writing `/api/status`
+# (`zdbg_format_status_json`) exposes NO foreground/frontmost bundle field, so the observation degrades to
+# `observed_bundle=None, foreground_match=None`; the probe list below makes the guard light up automatically if a
+# future debugd adds one of these keys. We never tap/click anything to discover the foreground app.
+FOREGROUND_BUNDLE_STATUS_KEYS = (
+    "foreground_bundle",
+    "foreground_bundle_id",
+    "frontmost_bundle",
+    "frontmost_bundle_id",
+    "front_bundle",
+    "fg_bundle",
+)
+
+
+def extract_expected_bundle(target: str | None) -> str | None:
+    """Expected foreground bundle id for a launch/revisit target (`bundle:<id>`; http(s) -> Safari); else `None`."""
+    t = (target or "").strip()
+    if t.startswith("bundle:"):
+        return t[len("bundle:"):].strip() or None
+    if t.startswith("http://") or t.startswith("https://"):
+        return "com.apple.mobilesafari"
+    return None
+
+
+def observe_foreground_bundle(status_doc: Any) -> tuple[str | None, str | None]:
+    """`(bundle_id, status_key)` from a `zctl status` JSON doc, or `(None, None)` when no foreground field exists."""
+    if not isinstance(status_doc, dict):
+        return None, None
+    for key in FOREGROUND_BUNDLE_STATUS_KEYS:
+        val = status_doc.get(key)
+        if isinstance(val, dict):
+            val = val.get("bundle_id") or val.get("bundle")
+        if isinstance(val, str) and val.strip():
+            return val.strip(), key
+    return None, None
+
+
+def foreground_match(expected: str | None, observed: str | None) -> bool | None:
+    """`True`/`False` only when both sides are known; `None` = cannot tell (never a silent PASS)."""
+    if not expected or not observed:
+        return None
+    return expected == observed
+
+
+def summarize_foreground_guard(shots: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-shot `expected_bundle` / `observed_bundle` / `foreground_match` into `summary.json` (observation only)."""
+    expected = [s for s in shots if s.get("expected_bundle")]
+    matched = [s["name"] for s in expected if s.get("foreground_match") is True]
+    mismatched = [s["name"] for s in expected if s.get("foreground_match") is False]
+    unknown = [s["name"] for s in expected if s.get("foreground_match") is None]
+    interface = "status_field" if any(s.get("observed_bundle") for s in shots) else "unavailable"
+    return {
+        "interface": interface,
+        "status_keys_probed": list(FOREGROUND_BUNDLE_STATUS_KEYS),
+        "shots_with_expected_bundle": len(expected),
+        "matched": len(matched),
+        "mismatched": len(mismatched),
+        "unknown": len(unknown),
+        "mismatched_shots": mismatched,
+        "note": (
+            "observation only; does not affect tier2_verdict. interface=unavailable means `/api/status` has no "
+            "foreground-bundle field, so a screenshot is NOT proof the expected app was in front "
+            "(e.g. a com.xingin.discover location prompt must not be read as Maps evidence)."
+        ) if interface == "unavailable" else "observation only; does not affect tier2_verdict.",
+    }
+
+
 def run_tier2_apps15_session(
     *,
     host: str,
@@ -709,7 +827,13 @@ def run_tier2_apps15_session(
     apps_launched: list[dict[str, Any]] = []
     revisit_results: list[dict[str, Any]] = []
 
-    def _cap(name: str, *, retry_black_s: float = 2.5) -> dict[str, Any]:
+    def _cap(
+        name: str,
+        *,
+        retry_black_s: float = 2.5,
+        target: str | None = None,
+        status_doc: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         dest = shots_dir / name
         r = zctl_fn(host, "shot", "--scale", "2", "-o", str(dest), timeout=25)
         info = analyze_png(dest) if getattr(r, "returncode", 1) == 0 else {"ok": False, "error": f"shot_rc={getattr(r, 'returncode', 1)}"}
@@ -720,6 +844,13 @@ def run_tier2_apps15_session(
             info2["retried_after_black"] = True
             info = info2
         info["name"] = name
+        # Host Task #32: read-only foreground bundle bookkeeping (never changes `ok`, so `shots_valid_nonblack_ok` is intact).
+        expected_bundle = extract_expected_bundle(target)
+        observed_bundle, observed_key = observe_foreground_bundle(status_doc)
+        info["expected_bundle"] = expected_bundle
+        info["observed_bundle"] = observed_bundle
+        info["observed_bundle_source"] = observed_key
+        info["foreground_match"] = foreground_match(expected_bundle, observed_bundle)
         shots.append(info)
         return info
 
@@ -766,9 +897,9 @@ def run_tier2_apps15_session(
             "uptime_ms": snap.get("uptime_ms"),
         })
         if idx in (5, 10, 15) or idx == len(apps):
-            _cap(f"01-apps15-{idx:02d}.png")
+            _cap(f"01-apps15-{idx:02d}.png", target=target, status_doc=snap)
         elif require_maps_384 and target == "bundle:com.apple.Maps":
-            _cap(f"01-apps15-{idx:02d}-maps.png")
+            _cap(f"01-apps15-{idx:02d}-maps.png", target=target, status_doc=snap)
 
     # Pass 2: Round-trip foreground re-activation across heavy apps
     for idx, target in enumerate(revisit_apps, 1):
@@ -784,9 +915,9 @@ def run_tier2_apps15_session(
             "cpu_thermal_lvl": snap.get("cpu_thermal_lvl"),
         })
         if idx in (1, len(revisit_apps)):
-            _cap(f"02-revisit-{idx:02d}.png")
+            _cap(f"02-revisit-{idx:02d}.png", target=target, status_doc=snap)
         elif require_maps_384 and target == "bundle:com.apple.Maps":
-            _cap(f"02-revisit-{idx:02d}-maps.png")
+            _cap(f"02-revisit-{idx:02d}-maps.png", target=target, status_doc=snap)
 
     zctl_fn(host, "key", "home", timeout=15)
     if dwell_s > 0:
@@ -833,6 +964,7 @@ def run_tier2_apps15_session(
         "apps_launched": apps_launched,
         "revisit_results": revisit_results,
         "shots": shots,
+        "foreground_bundle_guard": summarize_foreground_guard(shots),
         "health": health_text,
         "health_rc": health_rc,
         "klog_bytes": len(klog_text),
@@ -845,6 +977,8 @@ def run_tier2_apps15_session(
         "require_maps_384": bool(require_maps_384),
         "strict_compositor_stall": bool(strict_compositor_stall),
         "maps_window_status": verdict["maps_window_status"],
+        "maps_live_diagnosis": verdict["maps_live_diagnosis"],
+        "maps_live_peak_mib": verdict["maps_live_peak_mib"],
         "compositor_stall": telemetry["compositor_stall"],
         "gpu_window_slots": telemetry["gpu_window_slots"],
         "safari_sync_guard": telemetry["safari_sync_guard"],

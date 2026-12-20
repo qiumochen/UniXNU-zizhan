@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -665,6 +666,220 @@ class RunWaveObs1516Tests(unittest.TestCase):
         self.assertEqual(calls["n"], 1)
         self.assertEqual(polls2, 0)
         self.assertEqual(sleeps, [])
+
+
+    # ---- Host Task #43: cross-layer geometry + incremental collector boundaries ---------------------------
+
+    @staticmethod
+    def _hid_edge_constants() -> dict[str, float]:
+        """Read the geometry out of the C header so a header change breaks this test, not the device."""
+        hdr = (REPO_ROOT / "userland/zizhan-hid-gyro-mag.h").read_text(encoding="utf-8")
+
+        def _num(name: str) -> float:
+            m = re.search(rf"#define\s+{name}\s+([0-9.]+)\b", hdr)
+            assert m is not None, name
+            return float(m.group(1))
+
+        legacy_top = re.search(r"const double edge_top = ([0-9.]+) / ([0-9.]+);", hdr)
+        legacy_side = re.search(r"const double edge_side = ([0-9.]+) / ([0-9.]+);", hdr)
+        legacy_bottom = re.search(r"const double edge_bottom = ([0-9.]+) / ([0-9.]+);", hdr)
+        assert legacy_top and legacy_side and legacy_bottom
+        return {
+            "edge_pt": _num("ZIZHAN_INNER_EDGE_PT"),
+            "w_pt": _num("ZIZHAN_INNER_W_PT"),
+            "h_pt": _num("ZIZHAN_INNER_H_PT"),
+            "legacy_top": float(legacy_top.group(1)) / float(legacy_top.group(2)),
+            "legacy_side": float(legacy_side.group(1)) / float(legacy_side.group(2)),
+            "legacy_bottom": float(legacy_bottom.group(1)) / float(legacy_bottom.group(2)),
+        }
+
+    def test_phase43_cc_pull_starts_match_hid_edge_header_geometry(self) -> None:
+        c = self._hid_edge_constants()
+        self.assertEqual((c["edge_pt"], c["w_pt"], c["h_pt"]), (42.0, 1080.0, 958.0))
+        raw_w, raw_h = 2160, 1916          # 1 pt == 2 px on the unfolded inner panel
+        px_per_pt = raw_w / c["w_pt"]
+        self.assertEqual(px_per_pt, 2.0)
+        self.assertEqual(raw_h / c["h_pt"], px_per_pt)
+        edge_x, edge_y = c["edge_pt"] / c["w_pt"], c["edge_pt"] / c["h_pt"]
+        legacy_top_pt = c["legacy_top"] * c["h_pt"]
+        self.assertAlmostEqual(legacy_top_pt, 18.88, places=2)       # the old EDGE_TOP the 20 pt starts must clear
+        status_bar_pt = 24.0                                           # iPadOS 18 status-bar hotzone (48 px)
+
+        def _is_edge_new(nx: float, ny: float) -> bool:
+            return nx < edge_x or nx > 1.0 - edge_x or ny < edge_y or ny > 1.0 - edge_y
+
+        def _is_edge_legacy(nx: float, ny: float) -> bool:
+            return (nx < c["legacy_side"] or nx > 1.0 - c["legacy_side"] or
+                    ny < c["legacy_top"] or ny > 1.0 - c["legacy_bottom"])
+
+        # Visual-top distance of a raw point, per window orientation (SpringBoard wori -> which raw edge is "up").
+        def _dist_to_visual_top_px(ori: int, x: int, y: int) -> int:
+            return {4: x, 1: y, 3: (raw_w - 1) - x, 2: (raw_h - 1) - y}[ori]
+
+        self.assertEqual(set(self.mod.CC_4WAY_PULL_SPEC), {4, 1, 3, 2})
+        self.assertEqual(tuple(self.mod.REQUIRED_CC_4WAY_ORIS), (4, 1, 3, 2))
+        for ori in self.mod.REQUIRED_CC_4WAY_ORIS:
+            x0, y0, x1, y1 = self.mod.CC_4WAY_PULL_SPEC[ori]["pull"]
+            for v, hi in ((x0, raw_w), (x1, raw_w), (y0, raw_h), (y1, raw_h)):
+                self.assertTrue(0 <= v < hi, (ori, v))
+            d0_pt = _dist_to_visual_top_px(ori, x0, y0) / px_per_pt
+            # strictly above the legacy 18.88 pt EDGE_TOP, inside the 24 pt status bar, far inside the 42 pt hotzone
+            self.assertGreater(d0_pt, legacy_top_pt, (ori, d0_pt))
+            self.assertLessEqual(d0_pt, status_bar_pt, (ori, d0_pt))
+            self.assertLess(d0_pt, c["edge_pt"], (ori, d0_pt))
+            self.assertEqual(d0_pt, 20.0, ori)
+            # the swipe moves away from the visual top edge (a real pull-down, not along the edge or upward)
+            d1_pt = _dist_to_visual_top_px(ori, x1, y1) / px_per_pt
+            self.assertGreaterEqual(d1_pt - d0_pt, 150.0, (ori, d0_pt, d1_pt))
+            # the digitizer must flag the start as an edge touch with the NEW 42 pt thresholds in every orientation
+            nx, ny = x0 / raw_w, y0 / raw_h
+            self.assertTrue(_is_edge_new(nx, ny), (ori, nx, ny))
+            # the start also lies on the visual right-hand side where the status icons live, 80-90 pt from that edge
+            right_dist_px = {4: y0, 1: (raw_w - 1) - x0, 3: (raw_h - 1) - y0, 2: x0}[ori]
+            self.assertTrue(70.0 <= right_dist_px / px_per_pt <= 100.0, (ori, right_dist_px / px_per_pt))
+        # The y-axis orientations are exactly the ones the legacy thresholds missed (Spotlight/NC regression):
+        for ori in (1, 2):
+            x0, y0, _, _ = self.mod.CC_4WAY_PULL_SPEC[ori]["pull"]
+            nx, ny = x0 / raw_w, y0 / raw_h
+            self.assertTrue(_is_edge_new(nx, ny))
+        x0, y0, _, _ = self.mod.CC_4WAY_PULL_SPEC[1]["pull"]
+        self.assertFalse(_is_edge_legacy(x0 / raw_w, y0 / raw_h))   # wori=1: 40/1916 > 16/812, legacy would NOT flag it
+        # Guard the guard: the acceptance window is (legacy EDGE_TOP, status bar]; neighbours outside it must fail.
+        for bad_pt in (0.0, 18.0, legacy_top_pt, 24.5, 32.0, 42.0):
+            self.assertFalse(legacy_top_pt < bad_pt <= status_bar_pt, bad_pt)
+        for good_pt in (19.0, 20.0, 24.0):
+            self.assertTrue(legacy_top_pt < good_pt <= status_bar_pt, good_pt)
+        # The dismiss taps stay clear of every edge hotzone (never start a second edge gesture).
+        for ori, spec in self.mod.CC_4WAY_PULL_SPEC.items():
+            dx, dy = spec["dismiss"]
+            self.assertFalse(_is_edge_new(dx / raw_w, dy / raw_h), (ori, spec["dismiss"]))
+
+    def test_phase43_incremental_collector_transient_timeout_dropped_and_resume(self) -> None:
+        stream = bytearray(b"".join(b"line-%03d\n" % i for i in range(40)))
+        self.assertEqual(len(stream), 360)
+        state = {"fail_first": 1}
+        calls: list[int] = []
+
+        def _fetch(since: int, max_b: int):
+            calls.append(since)
+            if state["fail_first"] > 0:
+                state["fail_first"] -= 1
+                raise TimeoutError("first fetch stalls")
+            tot = len(stream)
+            if since >= tot:
+                return b"", tot, tot, 0
+            end = min(tot, since + max_b)
+            return bytes(stream[since:end]), end, tot, 0
+
+        sleeps: list[float] = []
+        col = self.mod.IncrementalKlogCollector(_fetch, max_chunk_bytes=100, max_retries=2, retry_sleep_s=0.25, sleep_fn=sleeps.append)
+        # a transient timeout on the very first (since=0) fetch is retried after one sleep and loses nothing
+        self.assertEqual(col.pull(), 360)
+        self.assertEqual(col.full_bytes(), bytes(stream))
+        self.assertEqual((col.stats()["retries_total"], sleeps), (1, [0.25]))
+        self.assertEqual(calls[:2], [0, 0])
+
+        # persistent failure mid-pull: bytes already stitched are kept, the cursor sits at the last good chunk,
+        # and a later pull resumes there without duplicating or skipping a byte
+        stream.extend(b"".join(b"more-%03d\n" % i for i in range(30)))      # +300 bytes (10 each)
+        total = len(stream)
+        state2 = {"served": 0}
+
+        def _flaky(since: int, max_b: int):
+            if state2["served"] >= 2:
+                raise TimeoutError("link dropped")
+            state2["served"] += 1
+            end = min(total, since + max_b)
+            return bytes(stream[since:end]), end, total, 0
+
+        col._fetch_chunk = _flaky
+        before = col.stats()["total_bytes"]
+        with self.assertRaises(TimeoutError):
+            col.pull()
+        self.assertEqual(col.stats()["total_bytes"], before + 200)
+        self.assertEqual(col.next_seq, before + 200)
+        self.assertEqual(col.full_bytes(), bytes(stream[: before + 200]))
+        retries_before = col.stats()["retries_total"]
+        self.assertEqual(retries_before, 1 + 2)                  # max_retries=2 attempts burned on the failure
+
+        def _healthy(since: int, max_b: int):
+            end = min(total, since + max_b)
+            return (bytes(stream[since:end]) if since < total else b""), min(end, total), total, 0
+
+        col._fetch_chunk = _healthy
+        col.pull()
+        self.assertEqual(col.full_bytes(), bytes(stream))
+        self.assertEqual(col.next_seq, total)
+
+    def test_phase43_incremental_collector_dropped_counter_and_cursor_guards(self) -> None:
+        # dropped > 0 accumulates across chunks AND across pulls, even for chunks that carry no bytes
+        script = [
+            (b"AAAA", 4, 12, 3),     # ring wrapped: 3 bytes lost before this chunk
+            (b"", 8, 12, 5),         # empty chunk still reports 5 more dropped
+            (b"BBBB", 12, 12, 0),
+            (b"", 12, 20, 2),        # next pull: nothing new at the cursor, 2 more dropped, total_seq grows
+        ]
+        it = iter(script)
+
+        def _fetch(since: int, max_b: int):
+            return next(it)
+
+        col = self.mod.IncrementalKlogCollector(_fetch, max_chunk_bytes=4, max_retries=0)
+        self.assertEqual(col.pull(), 8)
+        self.assertEqual(col.dropped_total, 8)
+        self.assertEqual(col.full_bytes(), b"AAAABBBB")
+        self.assertEqual((col.next_seq, col.total_seq), (12, 12))
+        self.assertEqual(col.pull(), 0)
+        self.assertEqual(col.dropped_total, 10)
+        self.assertEqual(col.total_seq, 20)                   # never decreases
+        self.assertEqual(col.next_seq, 12)                    # a non-advancing reply does not move the cursor
+        st = col.stats()
+        self.assertEqual((st["dropped_total"], st["pulls"], st["retries_total"]), (10, 2, 0))
+
+        # a server that keeps answering "same cursor" must end the loop, not spin to max_chunks forever
+        n = {"calls": 0}
+
+        def _stuck(since: int, max_b: int):
+            n["calls"] += 1
+            return b"x", since, 100, 0
+
+        col2 = self.mod.IncrementalKlogCollector(_stuck, max_retries=0)
+        self.assertEqual(col2.pull(max_chunks=1000), 1)
+        self.assertEqual(n["calls"], 1)
+
+        # a cursor that moves backwards (device reboot reset the ring) is never adopted
+        seq = {"i": 0}
+
+        def _backwards(since: int, max_b: int):
+            seq["i"] += 1
+            return (b"one", 3, 3, 0) if seq["i"] == 1 else (b"", 1, 1, 0)
+
+        col3 = self.mod.IncrementalKlogCollector(_backwards, max_retries=0)
+        col3.pull()
+        col3.pull()
+        self.assertEqual(col3.next_seq, 3)
+
+        # max_chunks bounds a single pull even when data keeps arriving
+        pos = {"n": 0}
+
+        def _endless(since: int, max_b: int):
+            pos["n"] += 1
+            return b"y", since + 1, since + 10, 0
+
+        col4 = self.mod.IncrementalKlogCollector(_endless, max_retries=0)
+        self.assertEqual(col4.pull(max_chunks=7), 7)
+        self.assertEqual(pos["n"], 7)
+        # negative max_retries is clamped to 0: exactly one attempt, then the error propagates
+        tries = {"n": 0}
+
+        def _boom(since: int, max_b: int):
+            tries["n"] += 1
+            raise OSError("boom")
+
+        col5 = self.mod.IncrementalKlogCollector(_boom, max_retries=-5, retry_sleep_s=-1.0)
+        with self.assertRaises(OSError):
+            col5.pull()
+        self.assertEqual((tries["n"], col5.stats()["retries_total"]), (1, 0))
 
 
 if __name__ == "__main__":

@@ -102,7 +102,9 @@ WAVE3_REQUIRED_PNGS: tuple[str, ...] = (
 RE_IMX766_IFE0_LOCK = re.compile(
     r"IMX766\s+C-PHY\s+LOCKED\b[^\n]*\bife0=1\b(?:[^\n]*\bwm24=(0x[0-9a-fA-F]+))?"
 )
-RE_ATTENDED_NAME = re.compile(r"(?:^|[-_])attended(?:$|[-_])", re.IGNORECASE)
+# `.` also ends the token so a packed `<name>-attended.img` is recognised (only directories and `.img`
+# files are inspected, so sidecar `*-attended.log` / `.txt` files stay ignored).
+RE_ATTENDED_NAME = re.compile(r"(?:^|[-_])attended(?:$|[-_.])", re.IGNORECASE)
 RE_POST_FREEZE_TAG = re.compile(
     r"(?:^|[-_])(v6[0-9]|v[7-9][0-9]|phase(?:8[5-9]|9\d|\d{3}))(?:$|[-_])",
     re.IGNORECASE,
@@ -1115,19 +1117,29 @@ APPROVED_ATTENDED_MANIFESTS: tuple[str, ...] = (
 
 
 def _find_valid_attended_manifest(entry: Path) -> str | None:
-    """Return the matched canonical manifest filename if `entry` is a directory with valid non-empty JSON."""
-    if not entry.is_dir():
+    """Return the matched canonical manifest filename if `entry` is a real directory holding a valid manifest.
+
+    Host Task #43 hardening: the package directory and the manifest must be real, non-symlink filesystem
+    entries (a symlink could borrow a valid JSON from anywhere else to forge a gate signature), and a
+    manifest that is undecodable, absurdly nested or not a non-empty JSON object is simply "no manifest"
+    instead of an exception that aborts the whole audit.
+    """
+    try:
+        if entry.is_symlink() or not entry.is_dir():
+            return None
+    except OSError:
         return None
     for rel in APPROVED_ATTENDED_MANIFESTS:
         mp = entry / rel
-        if not mp.is_file():
-            continue
         try:
+            if mp.is_symlink() or not mp.is_file():
+                continue
             raw = mp.read_text(encoding="utf-8").strip()
             if not raw:
                 continue
             parsed = json.loads(raw)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
+            # ValueError covers JSONDecodeError and UnicodeDecodeError.
             continue
         if isinstance(parsed, dict) and len(parsed) > 0:
             return rel
@@ -1161,8 +1173,8 @@ def audit_out_dir(
 
     for entry in sorted(out_dir.iterdir(), key=lambda p: p.name):
         name = entry.name
-        if "unattended" in name.lower():
-            continue
+        # `unattended` never matches RE_ATTENDED_NAME (no separator before `attended`), so no blanket
+        # substring skip is needed; a skip would let `x-unattended-y-attended` slip past the freeze.
         if not RE_ATTENDED_NAME.search(name):
             continue
         if not entry.is_dir() and entry.suffix.lower() != ".img":

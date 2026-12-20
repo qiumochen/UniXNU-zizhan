@@ -16,7 +16,10 @@ static inline bool ufsShouldRetryScsiBlock(bool io_ok,
   if (io_ok || host_poisoned) {
     return false;
   }
-  return (attempt + 1u) < max_attempts;
+  if (max_attempts == 0u) {
+    return false;
+  }
+  return attempt < max_attempts - 1u;
 }
 
 static inline bool ufsShouldDisableTransport(bool request_ok,
@@ -75,16 +78,13 @@ static inline const char *ufsValidateKlogRange(uint64_t userdataFirst,
   if (!klog4k || userdataLast < userdataFirst) {
     return "outside userdata";
   }
-  const uint64_t userdataBlocks = (userdataLast - userdataFirst) + 1ULL;
-  if (klogData4k == ~0ULL) {
+  const uint64_t span = userdataLast - userdataFirst;
+  if (klog4k > span || klogData4k > span - klog4k) {
     return "outside userdata";
   }
-  const uint64_t needBlocks = 1ULL + klogData4k;
-  if (klog4k > userdataBlocks || needBlocks > userdataBlocks - klog4k) {
-    return "outside userdata";
-  }
+  const uint64_t end4k = klog4k + klogData4k;
   const uint64_t rootEnd4k = (imageBytes / 4096ULL) + ((imageBytes & 4095ULL) ? 1ULL : 0ULL);
-  if (klog4k < rootEnd4k && (klog4k + needBlocks) > manifest4k) {
+  if (klog4k < rootEnd4k && end4k >= manifest4k) {
     return "overlaps the root image";
   }
   if (outLba) {

@@ -78,6 +78,8 @@ def main():
         "daily-profile-defaults.py",
         "zizhan-bootshim-policy.py",
         "zizhan-esp-stage.py",
+        "esp-sync.py",
+        "fastbootd-rescue.py",
         "reboot-to-ipados.py",
         "build-m4-dualboot.py",
         "run-wave-outer-o2.py",

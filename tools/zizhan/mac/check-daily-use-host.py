@@ -58,6 +58,7 @@ def main():
         "userland-c-runtime-audit.py",
         "userland-audio-debugd-audit.py",
         "userland-bt-settings-audit.py",
+        "userland-init-snapshot-audio-audit.py",
         "run-soak60.py",
         "sysctl-no-eagain.py",
         "zizhan-apns-proto.py",

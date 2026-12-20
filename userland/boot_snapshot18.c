@@ -75,6 +75,19 @@ static void snapshot(int fd,unsigned elapsed)
     (void)fsync(fd);
 }
 
+/* sleep() returns early when a signal arrives; keep both snapshots at or
+ * after their requested elapsed time instead of logging an early wakeup. */
+static void sleep_seconds(unsigned seconds)
+{
+    while (seconds > 0u) {
+        unsigned unslept = sleep(seconds);
+        if (unslept == 0u) {
+            break;
+        }
+        seconds = unslept;
+    }
+}
+
 static void *worker(void *unused)
 {
     (void)unused;
@@ -86,8 +99,8 @@ static void *worker(void *unused)
     if(fd>=0) { (void)fchmod(fd,0600); }
     if(fd<0) { fd=dup(STDERR_FILENO); }
     if(fd<0) { return NULL; }
-    sleep(35);snapshot(fd,35);
-    sleep(55);snapshot(fd,90);
+    sleep_seconds(35);snapshot(fd,35);
+    sleep_seconds(55);snapshot(fd,90);
     close(fd);
     return NULL;
 }

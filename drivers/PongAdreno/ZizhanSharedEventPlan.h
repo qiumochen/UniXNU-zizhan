@@ -106,6 +106,17 @@ ZIZHAN_SE_INLINE ZizhanSharedEventSlot *zizhan_se_find_event(ZizhanSharedEventTa
     return NULL;
 }
 
+ZIZHAN_SE_INLINE void zizhan_se_clear_waiter(ZizhanSharedEventWaiter *w) {
+    if (!w) {
+        return;
+    }
+    w->in_use = 0u;
+    w->event_id = 0u;
+    w->listener_idx = 0u;
+    w->target_value = 0ull;
+    w->block_cookie = 0ull;
+}
+
 ZIZHAN_SE_INLINE int zizhan_se_create(ZizhanSharedEventTable *t,
                                       uint32_t options,
                                       uint32_t *out_event_id,
@@ -115,11 +126,21 @@ ZIZHAN_SE_INLINE int zizhan_se_create(ZizhanSharedEventTable *t,
     }
     for (uint32_t i = 0u; i < ZIZHAN_SE_MAX_EVENTS; ++i) {
         if (!t->events[i].in_use) {
-            uint32_t eid = t->next_event_id++;
-            if (eid == 0u) {
-                eid = t->next_event_id++;
+            uint32_t eid = 0u;
+            for (uint32_t tries = 0u; tries < ZIZHAN_SE_MAX_EVENTS + 2u; ++tries) {
+                uint32_t cand = t->next_event_id++;
+                if (cand != 0u && zizhan_se_find_event(t, cand) == NULL) {
+                    eid = cand;
+                    break;
+                }
             }
-            const uint64_t tid = t->next_trace_id++;
+            if (eid == 0u) {
+                return ZIZHAN_SE_ERR_FULL;
+            }
+            uint64_t tid = t->next_trace_id++;
+            if (tid == 0ull) {
+                tid = t->next_trace_id++;
+            }
             t->events[i].in_use = 1u;
             t->events[i].event_id = eid;
             t->events[i].trace_id = tid;
@@ -139,6 +160,9 @@ ZIZHAN_SE_INLINE int zizhan_se_retain(ZizhanSharedEventTable *t, uint32_t event_
     if (!s) {
         return ZIZHAN_SE_ERR_NOT_FOUND;
     }
+    if (s->ref_count == UINT32_MAX) {
+        return ZIZHAN_SE_ERR_FULL;
+    }
     s->ref_count++;
     return ZIZHAN_SE_OK;
 }
@@ -154,12 +178,15 @@ ZIZHAN_SE_INLINE int zizhan_se_release(ZizhanSharedEventTable *t, uint32_t event
     }
     for (uint32_t i = 0u; i < ZIZHAN_SE_MAX_PENDING_NOTIF; ++i) {
         if (t->waiters[i].in_use && t->waiters[i].event_id == event_id) {
-            t->waiters[i].in_use = 0u;
+            zizhan_se_clear_waiter(&t->waiters[i]);
         }
     }
     s->in_use = 0u;
     s->event_id = 0u;
+    s->trace_id = 0ull;
+    s->options = 0u;
     s->ref_count = 0u;
+    s->signaled_value = 0ull;
     return ZIZHAN_SE_OK;
 }
 
@@ -175,6 +202,11 @@ ZIZHAN_SE_INLINE int zizhan_se_add_listener(ZizhanSharedEventTable *t,
         if (t->listeners[i].in_use &&
             t->listeners[i].client_id == client_id &&
             t->listeners[i].wake_port == wake_port) {
+            if (async_ref) {
+                for (uint32_t k = 0u; k < 3u; ++k) {
+                    t->listeners[i].async_ref[k] = async_ref[k];
+                }
+            }
             *out_listener_idx = i;
             return ZIZHAN_SE_OK;
         }
@@ -207,14 +239,43 @@ ZIZHAN_SE_INLINE int zizhan_se_remove_listener(ZizhanSharedEventTable *t,
             (wake_port == 0ull || t->listeners[i].wake_port == wake_port)) {
             for (uint32_t w = 0u; w < ZIZHAN_SE_MAX_PENDING_NOTIF; ++w) {
                 if (t->waiters[w].in_use && t->waiters[w].listener_idx == i) {
-                    t->waiters[w].in_use = 0u;
+                    zizhan_se_clear_waiter(&t->waiters[w]);
                 }
             }
             t->listeners[i].in_use = 0u;
+            t->listeners[i].client_id = 0u;
+            t->listeners[i].wake_port = 0ull;
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                t->listeners[i].async_ref[k] = 0ull;
+            }
             found = 1;
         }
     }
     return found ? ZIZHAN_SE_OK : ZIZHAN_SE_ERR_NOT_FOUND;
+}
+
+ZIZHAN_SE_INLINE int zizhan_se_cancel_waiter(ZizhanSharedEventTable *t,
+                                             uint32_t event_id,
+                                             uint32_t listener_idx,
+                                             uint64_t block_cookie,
+                                             uint32_t *out_canceled) {
+    if (!t || event_id == 0u || listener_idx >= ZIZHAN_SE_MAX_LISTENERS) {
+        return ZIZHAN_SE_ERR_ARG;
+    }
+    uint32_t canceled = 0u;
+    for (uint32_t w = 0u; w < ZIZHAN_SE_MAX_PENDING_NOTIF; ++w) {
+        if (t->waiters[w].in_use &&
+            t->waiters[w].event_id == event_id &&
+            t->waiters[w].listener_idx == listener_idx &&
+            t->waiters[w].block_cookie == block_cookie) {
+            zizhan_se_clear_waiter(&t->waiters[w]);
+            ++canceled;
+        }
+    }
+    if (out_canceled) {
+        *out_canceled = canceled;
+    }
+    return ZIZHAN_SE_OK;
 }
 
 ZIZHAN_SE_INLINE int zizhan_se_notify_at(ZizhanSharedEventTable *t,
@@ -263,7 +324,7 @@ ZIZHAN_SE_INLINE int zizhan_se_signal(ZizhanSharedEventTable *t,
                                       ZizhanSharedEventDelivery *out_deliveries,
                                       uint32_t max_deliveries,
                                       uint32_t *out_delivery_count) {
-    if (!t || !out_delivery_count) {
+    if (!t || !out_delivery_count || (!out_deliveries && max_deliveries > 0u)) {
         return ZIZHAN_SE_ERR_ARG;
     }
     *out_delivery_count = 0u;
@@ -284,7 +345,7 @@ ZIZHAN_SE_INLINE int zizhan_se_signal(ZizhanSharedEventTable *t,
         if (s->signaled_value >= t->waiters[w].target_value) {
             const uint32_t li = t->waiters[w].listener_idx;
             if (li >= ZIZHAN_SE_MAX_LISTENERS || !t->listeners[li].in_use) {
-                t->waiters[w].in_use = 0u;
+                zizhan_se_clear_waiter(&t->waiters[w]);
             } else if (out_deliveries && count < max_deliveries) {
                 out_deliveries[count].event_id = event_id;
                 out_deliveries[count].client_id = t->listeners[li].client_id;
@@ -292,7 +353,7 @@ ZIZHAN_SE_INLINE int zizhan_se_signal(ZizhanSharedEventTable *t,
                 out_deliveries[count].reached_value = s->signaled_value;
                 out_deliveries[count].block_cookie = t->waiters[w].block_cookie;
                 ++count;
-                t->waiters[w].in_use = 0u;
+                zizhan_se_clear_waiter(&t->waiters[w]);
             }
         }
     }

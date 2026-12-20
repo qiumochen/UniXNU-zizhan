@@ -197,8 +197,11 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *io,uint64_t cont
         return ArmSmmu4KArgument;
     size_t pages=0;
     for(size_t i=0;i<count;++i) {
-        if(((ranges[i].iova|ranges[i].bytes)&4095) || !ranges[i].bytes || ranges[i].bytes/4096>ArmSmmu4KTlbPageLimit-pages)
+        if(((ranges[i].iova|ranges[i].bytes)&4095) || !ranges[i].bytes ||
+            ranges[i].bytes-1>UINT64_MAX-ranges[i].iova ||
+            ranges[i].bytes/4096>ArmSmmu4KTlbPageLimit-pages) {
             return ArmSmmu4KArgument;
+        }
         pages+=(size_t)(ranges[i].bytes/4096);
     }
     r->context_offset=context_offset;r->tlb_synchronized=0;

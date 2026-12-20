@@ -32,7 +32,8 @@ inline bool step_segment(size_t offset, size_t total_bytes, uint64_t physical, s
     if (!physical || (physical & 4095u) || step < 4096u || physical >= limit || step > limit - physical) {
         return false;
     }
-    if (require_contiguous && offset > 0 && physical != first_physical + offset) {
+    if (require_contiguous && offset > 0 &&
+        (physical < first_physical || (physical - first_physical) != (uint64_t)offset)) {
         return false;
     }
     *out_step = step;

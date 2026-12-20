@@ -12,7 +12,12 @@ typedef struct {
     uint64_t offset;
 } Walk;
 static int intersects(uint64_t a,uint64_t an,uint64_t b,uint64_t bn)
-{return a<b+bn && b<a+an;}
+{
+    if (!an || !bn) {
+        return 0;
+    }
+    return a >= b ? (a - b) < bn : (b - a) < an;
+}
 static int incompatible(const ArmSmmu4KRange *a,const ArmSmmu4KRange *b)
 {return a->writeback!=b->writeback || a->shareability!=b->shareability || ((a->permissions^b->permissions)&ArmSmmu4KPrivileged);}
 static ArmSmmu4KStatus validate(const ArmSmmu4KConfig *c,const ArmSmmu4KResult *b,

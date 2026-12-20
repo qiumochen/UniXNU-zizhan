@@ -38,6 +38,10 @@ def main():
         # Phase 4/5/6/7 unified regression orchestrator, OS-trial idempotency, repo hygiene, ISP A/B, stock-cam rec, gyro/mag HID & klog-doctor gates.
         "daily-use-regression.py",
         "os-trial-idempotency.py",
+        # Host Task #44: bounded adb/guard calls, atomic klog/dscsym state, hygiene rule.
+        "os-trial-guard-timeouts.py",
+        "klog-state.py",
+        "dscsym-index.py",
         "init-entitlement-gate.py",
         "repo-hygiene.py",
         "zizhan-isp-ab-compare.py",

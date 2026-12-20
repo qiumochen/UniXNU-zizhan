@@ -928,6 +928,72 @@ class DeliveryGateAuditTests(unittest.TestCase):
             rep = self.mod.audit_out_dir(out_dir, freeze_since="2026-12-16")
             self.assertEqual([x["name"] for x in rep["unauthorized_attended_packages"]], [sneaky])
             self.assertFalse(rep["ok"])
+    def test_phase44_poisoned_artifact_is_machine_fail_not_a_traceback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-audit-poison-") as td:
+            root = Path(td)
+            w1 = _build_wave1(self.mod, root)
+            w2 = _build_wave2(self.mod, root)
+            base = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2)
+            self.assertEqual(base["machine_verdict"], "MACHINE_PASS", base["blocking_failures"])
+            # a string where the crash triage report keeps its counters used to raise ValueError out of the audit
+            (w1 / "crash-triage.json").write_text(
+                json.dumps({"crash_count": "x", "blocking_crash_count": "y"}), encoding="utf-8"
+            )
+            rep = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2)
+            self.assertEqual(rep["machine_verdict"], "MACHINE_FAIL")
+            self.assertTrue(
+                any(f.startswith("wave1_obs15_16:audit_internal_error:ValueError") for f in rep["blocking_failures"]),
+                rep["blocking_failures"],
+            )
+            self.assertEqual(rep["waves"]["wave1_obs15_16"]["dir_name"], w1.name)
+            self.assertFalse(rep["waves"]["wave1_obs15_16"]["ok"])
+            # the healthy wave is still audited normally and the report still renders in both output formats
+            self.assertTrue(rep["waves"]["wave2_delivery"]["ok"], rep["waves"]["wave2_delivery"]["blocking_failures"])
+            self.assertIn("audit_internal_error", self.mod.format_audit_text(rep))
+            json.dumps(rep)
+            # and the CLI answers with a failing exit code and a parseable verdict, not rc=1 plus a traceback
+            rc = self.mod.main(["--wave-obs15-16", str(w1), "--wave-delivery", str(w2), "--json"])
+            self.assertEqual(rc, 1)
+
+
+    def test_task45_wave_guard_composes_with_observability_and_allow_attended(self) -> None:
+        """Host Task #45 interaction check: the #44 wave guard, the #36 observability fields and the #73 allowlist together."""
+        with tempfile.TemporaryDirectory(prefix="zizhan-audit-t45-") as td:
+            root = Path(td)
+            w1 = _build_wave1(self.mod, root)
+            w2 = _build_wave2(self.mod, root)
+            klog_p = w2 / "klog-delivery-gate.txt"
+            klog_p.write_text(
+                klog_p.read_text(encoding="utf-8") + "ZizhanAudio HAL: cfsz query req=4096 reply=1024 pid=312\n", encoding="utf-8"
+            )
+            out_dir = root / "out"
+            out_dir.mkdir()
+            hist = "delivery-20261220-v67-v101-attended"
+            (out_dir / hist).mkdir()
+            (out_dir / hist / "DELIVERY_MANIFEST.json").write_text(json.dumps({"signed": True}), encoding="utf-8")
+            kw = dict(wave_obs15_16=w1, wave_delivery=w2, out_dir=out_dir, allowed_attended=[hist])
+            good = self.mod.audit_delivery_gate(**kw)
+            self.assertEqual(good["machine_verdict"], "MACHINE_PASS", good["blocking_failures"])
+            self.assertEqual(good["waves"]["wave2_delivery"]["cfsz_negotiation_hits"], 1)
+            self.assertEqual([x["name"] for x in good["out_dir_audit"]["approved_historical_attended"]], [hist])
+            # poison wave 1: only that wave fails (closed); wave 2 observability and the allowlist result are untouched
+            (w1 / "crash-triage.json").write_text(json.dumps({"crash_count": "x"}), encoding="utf-8")
+            bad = self.mod.audit_delivery_gate(**kw)
+            self.assertEqual(bad["machine_verdict"], "MACHINE_FAIL")
+            self.assertEqual(
+                [f for f in bad["blocking_failures"] if not f.startswith("wave1_obs15_16:audit_internal_error:")], []
+            )
+            self.assertEqual(bad["waves"]["wave2_delivery"]["cfsz_negotiation_hits"], 1)
+            self.assertEqual([x["name"] for x in bad["out_dir_audit"]["approved_historical_attended"]], [hist])
+            w1r = bad["waves"]["wave1_obs15_16"]
+            self.assertEqual(w1r["live_window_probe"], {"observed": False, "maps_diagnosis": "UNOBSERVED", "maps_live_peak_mib": None})
+            self.assertEqual((w1r["cfsz_negotiation_hits"], w1r["cfsz_negotiation"]["klog_found"]), (0, False))
+            self.assertEqual(bad["observability"]["cfsz_negotiation_hits_total"], 1)
+            self.assertIn("wave1_obs15_16", bad["observability"]["waves"])
+            # every output format renders the guarded wave without raising
+            self.assertIn("audit_internal_error", self.mod.format_audit_text(bad))
+            self.assertIn("audit_internal_error", self.mod.format_audit_markdown(bad))
+            json.dumps(bad)
 
 
 if __name__ == "__main__":

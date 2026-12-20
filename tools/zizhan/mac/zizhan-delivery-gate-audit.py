@@ -38,7 +38,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, Callable
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 EXPECTED_ROTATION_SEQ = [4, 1, 3, 2, 4]
@@ -1234,6 +1234,28 @@ def audit_out_dir(
     }
 
 
+def _guarded_wave_audit(tag: str, wave_dir: Path, run: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run one wave audit; an unexpected exception (e.g. a poisoned `crash_count: "x"` in a hand-edited or
+    half-written artifact) becomes an explicit MACHINE_FAIL blocking failure instead of a Traceback that
+    leaves the unattended caller with no verdict JSON at all. Always fails closed."""
+    try:
+        return run()
+    except Exception as exc:  # noqa: BLE001 - fail closed with the exception type, never swallow silently
+        detail = f"{type(exc).__name__}:{str(exc)[:120]}".replace("\n", " ")
+        return {
+            "ok": False,
+            "dir_name": Path(wave_dir).name,
+            "checks": {},
+            "blocking_failures": [f"{tag}:audit_internal_error:{detail}"],
+            "visual_review_pngs": [],
+            # Host Task #36 observation fields keep their legacy-default shape so report/Markdown consumers
+            # see the same schema for a wave whose audit could not run.
+            "live_window_probe": _summarize_live_window_probe(None),
+            "cfsz_negotiation_hits": 0,
+            "cfsz_negotiation": {"klog_found": False, "cfsz_negotiation_hits": 0, "cfsz_distinct_replies": []},
+        }
+
+
 def audit_delivery_gate(
     *,
     wave_obs15_16: Path,
@@ -1247,9 +1269,19 @@ def audit_delivery_gate(
     """Run complete read-only Carbon delivery-gate machine audit across all supplied waves."""
     tl_mod = audio_timeline_mod or _load_audio_timeline_module()
 
-    w1 = audit_wave_obs15_16(wave_obs15_16, audio_timeline_mod=tl_mod)
-    w2 = audit_wave_delivery(wave_delivery, audio_timeline_mod=tl_mod)
-    w3 = audit_wave_cam(wave_cam, audio_timeline_mod=tl_mod) if wave_cam is not None else None
+    w1 = _guarded_wave_audit(
+        "wave1_obs15_16",
+        wave_obs15_16,
+        lambda: audit_wave_obs15_16(wave_obs15_16, audio_timeline_mod=tl_mod),
+    )
+    w2 = _guarded_wave_audit(
+        "wave2_delivery", wave_delivery, lambda: audit_wave_delivery(wave_delivery, audio_timeline_mod=tl_mod)
+    )
+    w3 = (
+        _guarded_wave_audit("wave3_cam", wave_cam, lambda: audit_wave_cam(wave_cam, audio_timeline_mod=tl_mod))
+        if wave_cam is not None
+        else None
+    )
     out_rep = (
         audit_out_dir(out_dir, freeze_since=freeze_since, allowed_attended=allowed_attended)
         if out_dir is not None

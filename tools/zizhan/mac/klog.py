@@ -16,13 +16,14 @@ le64 flushes, le64 mach time, le32 reason (1 deadline, 2 panic), le32 IOReturn.
 import json, os, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from install_pinned import su, extents, contiguous, PIN, DEV, SECTION, ADB
+from install_pinned import su, extents, contiguous, PIN, DEV, SECTION, ADB, _atomic_write_json
 import subprocess
 
 FILE = '/data/hackios/klog.pin'
 # State lives in the work directory (ZIZHAN_SRC), not beside this script, which may be a symlink into the git checkout.
 WORK = Path(os.environ.get('ZIZHAN_SRC', Path.home() / 'zizhan'))
 STATE = WORK / 'klog.json'
+RAW_TIMEOUT_S = 180.0                   # one adb exec-out dd of at most 4 MiB; a wedged adb must not hang the round
 DATA_BLOCKS = 1024                      # both 2 MiB ramoops zones
 FILE_BYTES = (4096 * (1 + DATA_BLOCKS) + SECTION - 1) // SECTION * SECTION
 ZONE = 0x200000
@@ -37,8 +38,24 @@ def header(block4k, state=0):
     return bytes(h)
 
 
+def _load_json(path, what):
+    """Parsed JSON object from `path`, or a clean exit (never a traceback) when the file is unreadable or not an object."""
+    try:
+        obj = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f'{what} {path.name} is unreadable or corrupt ({type(exc).__name__}); re-run its setup')
+    if not isinstance(obj, dict):
+        raise SystemExit(f'{what} {path.name} is not a JSON object; re-run its setup')
+    return obj
+
+
 def load():
-    return json.loads(STATE.read_text()) if STATE.exists() else None
+    if not STATE.exists():
+        return None
+    st = _load_json(STATE, 'klog state')
+    if not (isinstance(st.get('base'), int) and isinstance(st.get('bytes'), int) and st['base'] >= 0 and st['bytes'] > 0):
+        raise SystemExit('klog state klog.json has no usable base/bytes; run klog.py setup')
+    return st
 
 
 def setup():
@@ -51,10 +68,10 @@ def setup():
     if base is None or base % 4096:
         raise SystemExit(f'{FILE} is not one contiguous, block-aligned run; delete it and retry')
     pinned = WORK / 'install-pinned.json'
-    root = json.loads(pinned.read_text()) if pinned.exists() else None
+    root = _load_json(pinned, 'pinned-root state') if pinned.exists() else None
     if root and base < root['base'] + root['file_bytes'] and root['base'] < base + FILE_BYTES:
         raise SystemExit(f'{FILE} at {base:#x} overlaps the root image')
-    STATE.write_text(json.dumps({'file': FILE, 'base': base, 'bytes': FILE_BYTES}) + '\n')
+    _atomic_write_json(STATE, {'file': FILE, 'base': base, 'bytes': FILE_BYTES})   # never leave a half-written state
     print(f'{FILE}: base {base:#x}; boot-arg pong_klog_4k={base // 4096}')
 
 
@@ -73,8 +90,11 @@ def arm():
 
 
 def raw(base, blocks):
-    r = subprocess.run([ADB, 'exec-out', f"su -c 'dd if={DEV} bs=4096 skip={base // 4096} count={blocks} 2>/dev/null'"],
-                       capture_output=True, check=True)
+    try:
+        r = subprocess.run([ADB, 'exec-out', f"su -c 'dd if={DEV} bs=4096 skip={base // 4096} count={blocks} 2>/dev/null'"],
+                           capture_output=True, check=True, timeout=RAW_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f'klog raw read failed ({type(exc).__name__}): {exc}')
     return r.stdout
 
 
@@ -93,6 +113,8 @@ def read(out):
     if not st:
         raise SystemExit('no klog.json: run klog.py setup')
     blob = raw(st['base'], 1 + DATA_BLOCKS)
+    if len(blob) < 4096 * (1 + DATA_BLOCKS):   # adb can end an exec-out stream early with exit status 0
+        raise SystemExit(f'klog raw read is short ({len(blob)} of {4096 * (1 + DATA_BLOCKS)} bytes); retry')
     h = blob[:4096]
     if h[:8] != b'PONGKLOG' or struct.unpack_from('<Q', h, 8)[0] != st['base'] // 4096:
         raise SystemExit('klog header missing')

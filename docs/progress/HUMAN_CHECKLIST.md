@@ -1,6 +1,20 @@
 # 待人工验证清单
 
-> **✅ 2026-12-20 10:10 CST 永久 Carbon 交付门禁 #9B `DELIVERY_GATE_PASS` 正式解冻公告**：
+> **✅ 2026-12-20 23:15 CST Phase 102（`v68` 8 核 + `fix-phase102-obs15-16-wifi-v102-64g`，Carbon 门禁 #10 `DELIVERY_GATE_PASS`）人工在场全项终验 `PASS` 结项记录**：
+> - **实测会话**：2026-12-20 23:06–23:15 CST，Yuxuan 本人在场经 `boot_b` 加固版双系统启动菜单（`m3-v68-interactive-1220` `6dc0ecbcf65e…`，保留原厂 `recovery_b` 与 `boot_a` 100% 未动）进入 8 核 `v68` iPadOS 18.7.10，连续运行 `568 s`（`sb_execs=0`）并无线热重启自动返回原厂 Android：
+>   - [x] **`OBS-15`（拿起防误旋、四向手持旋转与平放自愈）**：`PASS`。
+>   - [x] **`OBS-16`（各方向及锁屏唤醒后手指下拉控制中心全模块即时显示）**：`PASS`。
+>   - [x] **固定 Wi-Fi MAC、顶栏 Wi-Fi 图标秒亮、`zctl.py wait-boot` 与 iOS 无线远程重启**：`PASS`。
+>   - [x] **`OBS-14`（原生 Bilibili 四向正立全屏与立体声外放）**：`PASS`。
+>   - [x] **`OBS-17`（Safari 视频 + 多 App 连续切换不断声、音量键与 X 轴马达触感）**：`PASS`。
+>   - [x] **`OBS-01`（合盖外屏时钟、电源键亮灭屏与展开恢复旋转）**：`PASS`。
+>   - [x] **`OBS-11 / OBS-12`（原版 `Camera.app` 实拍点击缩略图直跳 `Photos.app`）**：`PASS`。
+>   - [x] **M3 加固版 `boot_b` 离电脑双系统启动菜单（默认 10s 进原厂 Android / 菜单进 8 核 iPadOS）**：`PASS`。
+> - **当前 8 核在场候选包（严禁无人值守启动）**：`$ZIZHAN_SRC/out/delivery-20261220-v68-v102-attended/pong-xnu-initial.img`（`8e080d79ebbb…`，随包 `DELIVERY_MANIFEST.json`）及带 `:8089` 无线重启交互包 `$ZIZHAN_SRC/out/phase102-v68-interactive-debugd/pong-xnu-initial.img`（`3b49d40bd499…`）。后续无阻塞性 P0 待人工项，仅保留实验性 `zizhan_cam_ife0=1` 主摄对比、蓝牙外设配对（`PARK-05`）与室外搜星（`PARK-03`）按需选做。
+
+---
+
+> **📜 历史归档：2026-12-20 10:10 CST 永久 Carbon 交付门禁 #9B `DELIVERY_GATE_PASS` 正式解冻公告**：
 > - **永久「Carbon 全功能交付回归门禁 #9B」已通过**：独立 Carbon（`gemini-4-carbon`, `thought_level=high`）于 `2026-12-20 07:00–10:04 CST` 在冻结 `v67`/`v67-cam` 内核 + 机内活动 OS `fix-phase101f-bili-geom-v101-64g` 上完成三波次全功能回归、联合机审 **`MACHINE_PASS`（`blocking_failures=0`, `35/35` 检查项全绿）** 与 **`73` 张 PNG 逐帧目视（含 `57/57` 必审图）+ `94/94` PNG 逐行零黑带/零撕裂扫描 100% GREEN**，正式签发 **`DELIVERY_GATE_PASS`**（详见 [Phase 101 与门禁 #9B 终审通过报告](2026-12-20-phase101-obs14-15-16-gate9b-pass.md)）：
 >   - [x] **Wave 1（标准 `v67`）`100% PASS`（`13/13`）**：冷启零注入原生正立 `wori=4`（`locked=0, active=home=sb=4`）、`18/18` App（`notes` 首拍即过）、Safari 立体声 `537,519` 帧（3× `SyncAgent error=3` 零崩）、Bilibili 正立立体声 `847,678` 帧（`sideways=False, open=0`）、`Camera→Photos`、外屏与深睡唤醒（`saved_max=2047`）、`audio-timeline startio_healthy (7/7)`、`0/13` 红线、`total=0/blocking=0`、`42/42` PNG 零撕裂。
 >   - [x] **Wave 2（相机 `v67-cam`）`100% PASS`（`8/8`）**：真实 **`3× IMX766 C-PHY LOCKED ife0=1`**（`wm24=0x9f540000, ov13b10_fallback=0`）、`18/18` App、Safari `442,481` + Bilibili 正立 `898,379` 帧、`Camera→Photos`、`0/13` 红线、`blocking=0`、`37/37` PNG 零撕裂。

@@ -63,10 +63,12 @@ if ! ATTACH_OUT=$(python3 "$ATTACH" "${ATTACH_ARGS[@]}" 2>&1); then
   # clean Android reboot + single retry (with dwc3 LAN pre-reset) before failing closed.
   if [ -f "$RESCUE" ] && python3 "$RESCUE" status >/dev/null 2>&1; then
     if python3 "$RESCUE" reboot >/dev/null 2>&1; then
+      # UAT-14: wait-android.py automatically adds +15 s default menu grace for boot_b's 10 s dual-boot countdown;
+      # fallback sleep is likewise bumped from 25 s to 40 s (overridable via ZIZHAN_BOOT_FALLBACK_SLEEP).
       if [ -f "$WAIT_ANDROID" ]; then
-        python3 "$WAIT_ANDROID" --timeout 90 --max-uptime 60 >/dev/null 2>&1 || sleep 25
+        python3 "$WAIT_ANDROID" --timeout 90 --max-uptime 60 >/dev/null 2>&1 || sleep "${ZIZHAN_BOOT_FALLBACK_SLEEP:-40}"
       else
-        sleep 25
+        sleep "${ZIZHAN_BOOT_FALLBACK_SLEEP:-40}"
       fi
       python3 "$ATTACH" "${ATTACH_ARGS[@]}" || { echo "NO_FASTBOOT (physical front USB-C replug required)"; exit 2; }
     else

@@ -2,6 +2,7 @@
 # Mac: Pong's full 22H374 package (prelink + UFS root windows + userland boot args) on the zizhan UEFI.
 # The root image lives in a pinned file on Android /data (install_pinned.py prints the 4K block).
 # usage: [CPUS=8] [PROFILE=zizhan_ipados18_gpu] [DAILY=1] [ZIZHAN_MEM_PROFILE=tier1|baseline|tier2] ci_boot_ufs.sh NAME SHNGROOT_4K [extra kernel args...]
+# NOTE: CPUS sets XNU ADT --cpus (must stay 8 on SM8475 4+3+1; use ZIZHAN_BUILD_JOBS or JOBS in ci_kernel.sh for compiler concurrency).
 set -euo pipefail
 SRC=${ZIZHAN_SRC:-$HOME/zizhan}
 export PATH=$SRC/venv/bin:/opt/homebrew/bin:$PATH
@@ -10,6 +11,11 @@ export PONG_BOOT_TEMPLATE=$SRC/out/zizhan-uefi.img
 cd "${PONG_REPO:-$SRC/UniXNU-zizhan}"
 NAME=${1:?name}; BLK=${2:?shngroot 4k block}; shift 2
 python3 scripts/zizhan_boot_guards.py check-name "$NAME"
+CPU_GUARD_ARGS=(check-cpus "${CPUS:-8}")
+if [ "${ZIZHAN_ALLOW_NON8_CPUS:-0}" = 1 ]; then
+  CPU_GUARD_ARGS+=(--allow-non8)
+fi
+python3 scripts/zizhan_boot_guards.py "${CPU_GUARD_ARGS[@]}"
 PROF=${PROFILE:-zizhan_ipados18_gpu}
 # The device default includes GPU + Wi-Fi. Reduced CI builds remain explicit.
 if [ -n "${ART_DIR:-}" ]; then

@@ -510,6 +510,86 @@ class BootPackagingGuardsTests(unittest.TestCase):
             res = guards.validate_boot_args_bounds("keepsyms=1 cpus=8", [f"zizhan-boot-args={blob}"])
             self.assertEqual(res["combined_bytes"], 2044)
 
+    def test_uat07_adt_cpu_count_guard_and_build_jobs_fallback(self):
+        # Pure-function guard: CPUS=8 accepted; CPUS!=8 rejected unless allow_non8=True; out-of-range always rejected
+        self.assertEqual(guards.validate_adt_cpu_count(8), 8)
+        self.assertEqual(guards.validate_adt_cpu_count("8"), 8)
+        with self.assertRaisesRegex(ValueError, "ZIZHAN_BUILD_JOBS"):
+            guards.validate_adt_cpu_count(4)
+        with self.assertRaisesRegex(ValueError, "CPUS=8"):
+            guards.validate_adt_cpu_count("4")
+        self.assertEqual(guards.validate_adt_cpu_count(4, allow_non8=True), 4)
+        self.assertEqual(guards.validate_adt_cpu_count("4", True), 4)
+        for bad in (0, -1, 9, "0", "9", "abc", "", True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                guards.validate_adt_cpu_count(bad, allow_non8=True)
+
+        # CLI check-cpus
+        guards_cli = str(ROOT / "scripts/zizhan_boot_guards.py")
+        c_bad = subprocess.run([sys.executable, guards_cli, "check-cpus", "4"], capture_output=True, text=True)
+        self.assertNotEqual(c_bad.returncode, 0)
+        self.assertIn("ZIZHAN_BUILD_JOBS", c_bad.stderr)
+        self.assertIn("CPUS=8", c_bad.stderr)
+        c_ok = subprocess.run([sys.executable, guards_cli, "check-cpus", "8"], capture_output=True, text=True)
+        self.assertEqual(c_ok.returncode, 0, c_ok.stderr)
+        c_allow = subprocess.run(
+            [sys.executable, guards_cli, "check-cpus", "4", "--allow-non8"], capture_output=True, text=True
+        )
+        self.assertEqual(c_allow.returncode, 0, c_allow.stderr)
+
+        # End-to-end early check in ci_boot_ufs.sh (isolated temp ZIZHAN_SRC; never touches real artifacts)
+        with tempfile.TemporaryDirectory(prefix="zizhan-uat07-") as td:
+            base = Path(td)
+            (base / "ci-env.sh").write_text("", encoding="utf-8")
+            (base / "out/uat07-guard-probe").mkdir(parents=True)
+            sentinel = base / "out/uat07-guard-probe/sentinel.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+            fake_art = base / "fake-art"
+            fake_art.mkdir()
+            ci_boot = str(ROOT / "tools/zizhan/mac/ci_boot_ufs.sh")
+            env_base = dict(
+                os.environ,
+                ZIZHAN_SRC=str(base),
+                PONG_REPO=str(ROOT),
+                ART_DIR=str(fake_art),
+                KLOG="0",
+            )
+            env_base.pop("CPUS", None)
+            env_base.pop("ZIZHAN_ALLOW_NON8_CPUS", None)
+
+            # CPUS=4 must fail early BEFORE rm -rf "$OUT"
+            r4 = subprocess.run(
+                ["bash", ci_boot, "uat07-guard-probe", "87919104"],
+                env=dict(env_base, CPUS="4"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r4.returncode, 0)
+            self.assertIn("CPUS=4", r4.stderr)
+            self.assertIn("ZIZHAN_BUILD_JOBS", r4.stderr)
+            self.assertTrue(sentinel.is_file(), "ci_boot_ufs.sh must refuse CPUS=4 before rm -rf OUT")
+
+            # Default (CPUS unset -> 8), explicit CPUS=8, and CPUS=4 + ZIZHAN_ALLOW_NON8_CPUS=1 must pass CPU guard
+            for label, extra_env in (
+                ("default-8", {}),
+                ("explicit-8", {"CPUS": "8"}),
+                ("allow-non8", {"CPUS": "4", "ZIZHAN_ALLOW_NON8_CPUS": "1"}),
+            ):
+                with self.subTest(label=label):
+                    res = subprocess.run(
+                        ["bash", ci_boot, f"uat07-pass-{label}", "87919104"],
+                        env=dict(env_base, **extra_env),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotIn("CPUS=4 rejected", res.stderr)
+                    self.assertNotIn("zizhan_boot_guards: REFUSED:", res.stderr)
+
+        # Verify ci_kernel.sh honors JOBS -> ZIZHAN_BUILD_JOBS -> 6 fallback
+        ci_kernel_txt = (ROOT / "tools/zizhan/mac/ci_kernel.sh").read_text(encoding="utf-8")
+        self.assertIn("ZIZHAN_BUILD_JOBS", ci_kernel_txt)
+        self.assertIn("${JOBS:-${ZIZHAN_BUILD_JOBS:-6}}", ci_kernel_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

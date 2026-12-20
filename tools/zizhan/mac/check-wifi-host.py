@@ -4,6 +4,8 @@
 Requires a C compiler and the locally provisioned Ath12kWifi shared headers.
 Does not access a phone, firmware or network credentials.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -17,20 +19,42 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 import pong_paths
 
+
+def resolve_shared_dir(explicit: Path | None) -> Path:
+    """Resolve Ath12kWifi shared directory: explicit --shared wins; otherwise auto-probe local fallbacks."""
+    if explicit is not None:
+        return explicit.expanduser()
+    primary = pong_paths.sheng_root() / "drivers/Ath12kWifi"
+    if primary.is_dir():
+        return primary
+    candidates: list[Path] = []
+    zizhan_src = os.environ.get("ZIZHAN_SRC")
+    if zizhan_src:
+        candidates.append(Path(zizhan_src).expanduser() / "sheng/drivers/Ath12kWifi")
+    candidates.append(ROOT.parent / "sheng/drivers/Ath12kWifi")
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return primary
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cc", default=os.environ.get("CC", "cc"))
-    p.add_argument("--shared", type=Path, default=pong_paths.sheng_root() / "drivers/Ath12kWifi")
+    p.add_argument("--shared", type=Path, default=None)
     args = p.parse_args()
+    shared = resolve_shared_dir(args.shared)
     tests = ROOT / "tools/zizhan/tests"
     subprocess.run([sys.executable, str(tests / "wifi-service-stage.py")], check=True)
     subprocess.run([sys.executable, str(tests / "wifi-dispatcher.py"),
-                    "--shared", str(args.shared), "--cc", args.cc], check=True)
+                    "--shared", str(shared), "--cc", args.cc], check=True)
+    subprocess.run([sys.executable, str(tests / "wifi-deterministic-mac.py"),
+                    "--cc", args.cc], check=True)
     smmu = ROOT / "drivers/PongAdreno/ArmSmmu4K"
     with tempfile.TemporaryDirectory(prefix="zizhan-wifi-host-") as td:
         for name, inputs, include in [
             ("context", [tests / "wifi-context-readback.c", smmu / "ArmSmmu4KContext.c"], smmu),
-            ("wmi-wait", [tests / "wifi-wmi-wait.c"], args.shared / "shim/include"),
+            ("wmi-wait", [tests / "wifi-wmi-wait.c"], shared / "shim/include"),
             ("dhcp-ack", [tests / "wifi-dhcp-ack.c"], ROOT / "drivers/PongWifi"),
             ("notifications", [tests / "wifi-notifications.c"], ROOT / "drivers/PongWifi"),
             ("msi-sleep", [tests / "wifi-msi-sleep.c"], ROOT / "drivers/PongWifi"),

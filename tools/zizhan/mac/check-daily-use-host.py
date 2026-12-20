@@ -55,6 +55,7 @@ def main():
         "usbkick-companion.py",
         "compat-suite-routes.py",
         "zizhan-keychain18.py",
+        "userland-c-runtime-audit.py",
         "run-soak60.py",
         "sysctl-no-eagain.py",
         "zizhan-apns-proto.py",

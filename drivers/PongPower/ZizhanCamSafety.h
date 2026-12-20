@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <string.h>
 #include "../PongAdreno/ArmSmmu4K/ArmSmmu4KProgram.h"
+#include "ZizhanCci.h"
+#include "ZizhanPm8008.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -357,6 +359,289 @@ static inline void zizhan_cam_pool_end_read(ZizhanCamFramePool *p, int slot)
     if (p && slot >= 0 && slot < ZIZHAN_CAM_FRAME_SLOTS && p->in_flight_copies[slot] > 0u) {
         p->in_flight_copies[slot]--;
     }
+}
+
+/* ============================================================================
+ * UAT-28: Three-camera (1x IMX766 / 0.6x OV13B10 / Front IMX596) power-rail,
+ * CCI bus-lock, and reverse-rollback transaction coordinator (pure C, zero OS).
+ * Guarantees on every failure or mid-switch abort:
+ *  - Every PM8008 LDO rail refcount returns to 0 (strict reverse power-down)
+ *  - CCI bus lock is released and CCI clocks/FIFO are cleaned up
+ *  - busy flag and active_sensor return to 0 so the next open succeeds 100%
+ * ============================================================================ */
+enum {
+    ZIZHAN_CAM_SENSOR_NONE     = 0,
+    ZIZHAN_CAM_SENSOR_MAIN_1X  = 1, /* IMX766: PM8008 LDO5(1800) + LDO3(3104) + LDO4(3104), CCI0 m0 0x1a */
+    ZIZHAN_CAM_SENSOR_FRONT    = 2, /* IMX596: PM8008 LDO5(1800) + LDO2(1152), CCI0 m1 0x10 */
+    ZIZHAN_CAM_SENSOR_ULTRA_06 = 4  /* OV13B10: PM8008 LDO5(1800), CCI0 m1 0x36 */
+};
+
+enum {
+    ZIZHAN_CAM_SW_OK = 0,
+    ZIZHAN_CAM_SW_INVALID_SENSOR = -1,
+    ZIZHAN_CAM_SW_BAD_ARG = -2,
+    ZIZHAN_CAM_SW_ABORTED = -3,
+    ZIZHAN_CAM_SW_PMIC_FAIL = -4,
+    ZIZHAN_CAM_SW_CLK_FAIL = -5,
+    ZIZHAN_CAM_SW_CCI_FAIL = -6,
+    ZIZHAN_CAM_SW_ID_MISMATCH = -7
+};
+
+typedef struct {
+    const ZizhanPm8008Ops *pm;
+    const ZizhanCamCcOps  *cc;
+    const ZizhanCciOps    *cci;
+    void *abort_ctx;
+    int (*should_abort)(void *abort_ctx, unsigned step);
+} ZizhanCamSwitchOps;
+
+typedef struct {
+    int active_sensor;
+    int busy;
+    int cci_bus_locked;
+    int cci_clocks_on;
+    int streaming;
+    unsigned active_master;
+    uint8_t active_addr7;
+    uint32_t pm_rail_refcnt[8]; /* index 1..7 -> PM8008 LDO1..LDO7 refcount */
+    ZizhanPm8008Rail active_rails[4];
+    unsigned active_rail_count;
+    int last_error;
+} ZizhanCamSwitchCtrl;
+
+static inline void zizhan_cam_switch_init(ZizhanCamSwitchCtrl *ctrl)
+{
+    if (!ctrl) {
+        return;
+    }
+    memset(ctrl, 0, sizeof(*ctrl));
+}
+
+static inline int zizhan_cam_switch_sensor_valid(int sensor_pos)
+{
+    return (sensor_pos == ZIZHAN_CAM_SENSOR_MAIN_1X ||
+            sensor_pos == ZIZHAN_CAM_SENSOR_FRONT ||
+            sensor_pos == ZIZHAN_CAM_SENSOR_ULTRA_06) ? 1 : 0;
+}
+
+static inline uint32_t zizhan_cam_switch_total_rail_refs(const ZizhanCamSwitchCtrl *ctrl)
+{
+    if (!ctrl) {
+        return 0u;
+    }
+    uint32_t sum = 0u;
+    for (unsigned i = 1u; i <= 7u; ++i) {
+        sum += ctrl->pm_rail_refcnt[i];
+    }
+    return sum;
+}
+
+static inline unsigned zizhan_cam_switch_rails_for_sensor(int sensor_pos, ZizhanPm8008Rail out[4])
+{
+    if (!out) {
+        return 0u;
+    }
+    if (sensor_pos == ZIZHAN_CAM_SENSOR_MAIN_1X) {
+        out[0].ldo = 5u; out[0].mv = 1800u;
+        out[1].ldo = 3u; out[1].mv = 3104u;
+        out[2].ldo = 4u; out[2].mv = 3104u;
+        return 3u;
+    }
+    if (sensor_pos == ZIZHAN_CAM_SENSOR_FRONT) {
+        out[0].ldo = 5u; out[0].mv = 1800u;
+        out[1].ldo = 2u; out[1].mv = 1152u;
+        return 2u;
+    }
+    if (sensor_pos == ZIZHAN_CAM_SENSOR_ULTRA_06) {
+        out[0].ldo = 5u; out[0].mv = 1800u;
+        return 1u;
+    }
+    return 0u;
+}
+
+/* Reverse teardown of active sensor: sensor stream off -> CCI recover & unlock -> CCI clocks off
+ * -> PM8008 LDO rails off in reverse order (decrementing refcounts to 0) -> busy/active cleared. */
+static inline int zizhan_cam_switch_close(ZizhanCamSwitchCtrl *ctrl, const ZizhanCamSwitchOps *ops)
+{
+    if (!ctrl) {
+        return ZIZHAN_CAM_SW_BAD_ARG;
+    }
+    int first_err = ZIZHAN_CAM_SW_OK;
+    if (ctrl->streaming && ops && ops->cci) {
+        int rc = zizhan_cci_write16_u8_m(ops->cci, ctrl->active_master, ctrl->active_addr7, 0x0100u, 0x00u);
+        if (rc != ZizhanCciOk) {
+            (void)zizhan_cci_recover_m(ops->cci, ctrl->active_master);
+            if (first_err == ZIZHAN_CAM_SW_OK) {
+                first_err = ZIZHAN_CAM_SW_CCI_FAIL;
+            }
+        }
+        ctrl->streaming = 0;
+    }
+    if (ctrl->cci_bus_locked) {
+        if (ops && ops->cci) {
+            (void)zizhan_cci_drain_rx_m(ops->cci, ctrl->active_master);
+        }
+        ctrl->cci_bus_locked = 0;
+    }
+    if (ctrl->cci_clocks_on) {
+        if (ops && ops->cc) {
+            if (zizhan_cci_clocks_off_for(ops->cc, 0x13144u) != ZizhanCciOk && first_err == ZIZHAN_CAM_SW_OK) {
+                first_err = ZIZHAN_CAM_SW_CLK_FAIL;
+            }
+        }
+        ctrl->cci_clocks_on = 0;
+    }
+    if (ctrl->active_rail_count > 0u) {
+        if (ops && ops->pm) {
+            if (zizhan_pm8008_rails_off(ops->pm, ctrl->active_rails, ctrl->active_rail_count) != ZizhanPm8008Ok &&
+                first_err == ZIZHAN_CAM_SW_OK) {
+                first_err = ZIZHAN_CAM_SW_PMIC_FAIL;
+            }
+        }
+        for (unsigned i = ctrl->active_rail_count; i-- > 0u;) {
+            const unsigned ldo = ctrl->active_rails[i].ldo;
+            if (ldo >= 1u && ldo <= 7u && ctrl->pm_rail_refcnt[ldo] > 0u) {
+                ctrl->pm_rail_refcnt[ldo]--;
+            }
+        }
+        ctrl->active_rail_count = 0u;
+    }
+    ctrl->active_sensor = ZIZHAN_CAM_SENSOR_NONE;
+    ctrl->active_master = 0u;
+    ctrl->active_addr7 = 0u;
+    ctrl->busy = 0;
+    ctrl->last_error = first_err;
+    return first_err;
+}
+
+/* Open or switch to target sensor (1=IMX766 1x, 2=IMX596 front, 4=OV13B10 0.6x) with deterministic
+ * reverse rollback on every PMIC/clock/CCI/ID/stream failure or mid-switch abort. */
+static inline int zizhan_cam_switch_to(ZizhanCamSwitchCtrl *ctrl, const ZizhanCamSwitchOps *ops, int sensor_pos)
+{
+    if (!ctrl || !ops || !ops->pm || !ops->cc || !ops->cci) {
+        return ZIZHAN_CAM_SW_BAD_ARG;
+    }
+    if (!zizhan_cam_switch_sensor_valid(sensor_pos)) {
+        ctrl->last_error = ZIZHAN_CAM_SW_INVALID_SENSOR;
+        return ZIZHAN_CAM_SW_INVALID_SENSOR;
+    }
+
+    ctrl->busy = 1;
+    if (ctrl->active_sensor != ZIZHAN_CAM_SENSOR_NONE) {
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->busy = 1;
+    }
+
+    if (ops->should_abort && ops->should_abort(ops->abort_ctx, 0u)) {
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_ABORTED;
+        return ZIZHAN_CAM_SW_ABORTED;
+    }
+
+    /* Step 1: Power up PM8008 LDO rails (zizhan_pm8008_rails_on rolls back internally on partial failure) */
+    ZizhanPm8008Rail rails[4];
+    const unsigned nrails = zizhan_cam_switch_rails_for_sensor(sensor_pos, rails);
+    unsigned done_rails = 0u;
+    if (zizhan_pm8008_rails_on(ops->pm, rails, nrails, &done_rails) != ZizhanPm8008Ok) {
+        ctrl->busy = 0;
+        ctrl->last_error = ZIZHAN_CAM_SW_PMIC_FAIL;
+        return ZIZHAN_CAM_SW_PMIC_FAIL;
+    }
+    for (unsigned i = 0u; i < nrails; ++i) {
+        ctrl->active_rails[i] = rails[i];
+        if (rails[i].ldo >= 1u && rails[i].ldo <= 7u) {
+            ctrl->pm_rail_refcnt[rails[i].ldo]++;
+        }
+    }
+    ctrl->active_rail_count = nrails;
+
+    if (ops->should_abort && ops->should_abort(ops->abort_ctx, 1u)) {
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_ABORTED;
+        return ZIZHAN_CAM_SW_ABORTED;
+    }
+
+    /* Step 2: Enable CCI0 clocks (0x1312c / 0x13144) */
+    if (zizhan_cci_clocks_on_for(ops->cc, 0x1312cu, 0x13144u) != ZizhanCciOk) {
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_CLK_FAIL;
+        return ZIZHAN_CAM_SW_CLK_FAIL;
+    }
+    ctrl->cci_clocks_on = 1;
+
+    if (ops->should_abort && ops->should_abort(ops->abort_ctx, 2u)) {
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_ABORTED;
+        return ZIZHAN_CAM_SW_ABORTED;
+    }
+
+    /* Step 3: Lock CCI master, reset/init timings, probe chip ID, write init + stream-on */
+    const unsigned master = (sensor_pos == ZIZHAN_CAM_SENSOR_MAIN_1X) ? 0u : 1u;
+    const uint8_t addr7 = (sensor_pos == ZIZHAN_CAM_SENSOR_MAIN_1X) ? 0x1au
+                         : ((sensor_pos == ZIZHAN_CAM_SENSOR_FRONT) ? 0x10u : 0x36u);
+    const uint16_t id_reg = (sensor_pos == ZIZHAN_CAM_SENSOR_ULTRA_06) ? 0x300au : 0x0016u;
+    const unsigned id_len = (sensor_pos == ZIZHAN_CAM_SENSOR_ULTRA_06) ? 3u : 2u;
+
+    ctrl->active_master = master;
+    ctrl->active_addr7 = addr7;
+    ctrl->cci_bus_locked = 1;
+
+    if (zizhan_cci_reset_init_m(ops->cci, master) != ZizhanCciOk) {
+        (void)zizhan_cci_recover_m(ops->cci, master);
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_CCI_FAIL;
+        return ZIZHAN_CAM_SW_CCI_FAIL;
+    }
+
+    if (ops->should_abort && ops->should_abort(ops->abort_ctx, 3u)) {
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_ABORTED;
+        return ZIZHAN_CAM_SW_ABORTED;
+    }
+
+    uint8_t id[4] = {0u, 0u, 0u, 0u};
+    if (zizhan_cci_read16_m(ops->cci, master, addr7, id_reg, id, id_len) != ZizhanCciOk) {
+        (void)zizhan_cci_recover_m(ops->cci, master);
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_CCI_FAIL;
+        return ZIZHAN_CAM_SW_CCI_FAIL;
+    }
+    int id_ok = 0;
+    if (sensor_pos == ZIZHAN_CAM_SENSOR_MAIN_1X && id[0] == 0x07u && id[1] == 0x66u) {
+        id_ok = 1;
+    } else if (sensor_pos == ZIZHAN_CAM_SENSOR_FRONT && id[0] == 0x05u && id[1] == 0x96u) {
+        id_ok = 1;
+    } else if (sensor_pos == ZIZHAN_CAM_SENSOR_ULTRA_06 && id[1] == 0x0du && id[2] == 0x42u) {
+        id_ok = 1;
+    }
+    if (!id_ok) {
+        (void)zizhan_cci_recover_m(ops->cci, master);
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_ID_MISMATCH;
+        return ZIZHAN_CAM_SW_ID_MISMATCH;
+    }
+
+    if (ops->should_abort && ops->should_abort(ops->abort_ctx, 4u)) {
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_ABORTED;
+        return ZIZHAN_CAM_SW_ABORTED;
+    }
+
+    static const ZizhanCciReg8 kStartSeq[2] = { {0x0103u, 0x01u}, {0x0100u, 0x01u} };
+    unsigned written = 0u;
+    if (zizhan_cci_write16_table_m(ops->cci, master, addr7, kStartSeq, 2u, &written) != ZizhanCciOk) {
+        (void)zizhan_cci_recover_m(ops->cci, master);
+        (void)zizhan_cam_switch_close(ctrl, ops);
+        ctrl->last_error = ZIZHAN_CAM_SW_CCI_FAIL;
+        return ZIZHAN_CAM_SW_CCI_FAIL;
+    }
+
+    ctrl->streaming = 1;
+    ctrl->active_sensor = sensor_pos;
+    ctrl->cci_bus_locked = 0; /* init transaction complete; bus lock released */
+    ctrl->busy = 0;
+    ctrl->last_error = ZIZHAN_CAM_SW_OK;
+    return ZIZHAN_CAM_SW_OK;
 }
 
 #ifdef __cplusplus

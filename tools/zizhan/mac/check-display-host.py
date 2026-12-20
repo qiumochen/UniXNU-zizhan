@@ -50,6 +50,12 @@ def main():
                    check=True, timeout=120, env={**os.environ, "CXX": cxx})
     subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/run-wave-outer-o2.py")],
                    check=True, timeout=120)
+    subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/zizhan-gpu-span-smmu-stress.py")],
+                   check=True, timeout=120, env={**os.environ, "CC": args.cc, "CXX": cxx})
+    subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/zizhan-shared-event-tsan.py")],
+                   check=True, timeout=120, env={**os.environ, "CC": args.cc})
+    subprocess.run([sys.executable, str(ROOT / "tools/zizhan/tests/zizhan-gpu-dcvs-replay.py"), "--cc", args.cc],
+                   check=True, timeout=120)
 
 
 if __name__ == "__main__":

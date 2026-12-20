@@ -1396,6 +1396,132 @@ static inline void zizhan_cam_af_fine_probes(uint16_t center_dac, uint16_t step,
     out[1] = zizhan_cam_af_clamp_dac((int32_t)center_dac + (int32_t)step);
 }
 
+/* UAT-25 (SoftISP v3 pure-integer kernel/host helpers, zero FPU):
+ *  - Highlight C^1 rational soft knee roll-off starting at 0.85 (55706 / 65536) with headroom
+ *    0.15 (9830 / 65536): exact linear identity below 0.85, strictly monotonic smooth compression
+ *    above 0.85 approaching 65535 asymptotically (zero hard clipping / zero inversion).
+ *  - Gray-World AWB gain & R/B ratio safety clamp: prevents extreme single-color backgrounds
+ *    (yellow wall / blue screen) from pulling R or B gain outside the physical CMOS daylight-to-
+ *    tungsten window relative to the sensor neutral prior. */
+enum {
+    ZIZHAN_CAM_V3_KNEE_START_Q16    = 55706u, /* 0.85 * 65536 */
+    ZIZHAN_CAM_V3_KNEE_HEADROOM_Q16 = 9830u,  /* 0.15 * 65536 */
+    ZIZHAN_CAM_V3_AWB_MIN_Q8        = 244u,   /* 0.953x */
+    ZIZHAN_CAM_V3_AWB_MAX_Q8        = 730u,   /* 2.852x */
+    ZIZHAN_CAM_V3_AWB_RATIO_MIN_Q8  = 148u,   /* 0.578x prior R/B ratio */
+    ZIZHAN_CAM_V3_AWB_RATIO_MAX_Q8  = 440u    /* 1.719x prior R/B ratio */
+};
+
+static inline uint32_t zizhan_cam_isp_v3_soft_knee_q16(uint32_t lin_q16) {
+    if (lin_q16 <= ZIZHAN_CAM_V3_KNEE_START_Q16) {
+        return lin_q16;
+    }
+    const uint64_t excess = (uint64_t)(lin_q16 - ZIZHAN_CAM_V3_KNEE_START_Q16);
+    const uint64_t head = (uint64_t)ZIZHAN_CAM_V3_KNEE_HEADROOM_Q16;
+    const uint64_t comp = (head * excess) / (head + excess);
+    const uint64_t out = (uint64_t)ZIZHAN_CAM_V3_KNEE_START_Q16 + comp;
+    if (out > 65535ull) {
+        return 65535u;
+    }
+    return (uint32_t)out;
+}
+
+static inline uint32_t zizhan_cam_isp_v3_isqrt32(uint64_t v) {
+    uint64_t res = 0ull;
+    uint64_t bit = 1ull << 62;
+    while (bit > v) {
+        bit >>= 2;
+    }
+    while (bit != 0ull) {
+        if (v >= res + bit) {
+            v -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint32_t)res;
+}
+
+static inline void zizhan_cam_isp_v3_awb_clamp_q8(int hw_pos, uint16_t *r_q8_io, uint16_t *b_q8_io) {
+    if (!r_q8_io || !b_q8_io) {
+        return;
+    }
+    uint32_t pr = 480u;
+    uint32_t pb = 420u;
+    if (hw_pos == 1 || hw_pos == 2) {
+        pr = 500u;
+        pb = 440u;
+    }
+    uint32_t rq = *r_q8_io;
+    uint32_t bq = *b_q8_io;
+    if (rq == 0u) {
+        rq = pr;
+    }
+    if (bq == 0u) {
+        bq = pb;
+    }
+    if (rq < ZIZHAN_CAM_V3_AWB_MIN_Q8) {
+        rq = ZIZHAN_CAM_V3_AWB_MIN_Q8;
+    }
+    if (rq > ZIZHAN_CAM_V3_AWB_MAX_Q8) {
+        rq = ZIZHAN_CAM_V3_AWB_MAX_Q8;
+    }
+    if (bq < ZIZHAN_CAM_V3_AWB_MIN_Q8) {
+        bq = ZIZHAN_CAM_V3_AWB_MIN_Q8;
+    }
+    if (bq > ZIZHAN_CAM_V3_AWB_MAX_Q8) {
+        bq = ZIZHAN_CAM_V3_AWB_MAX_Q8;
+    }
+
+    /* Enforce physical R/B ratio window relative to sensor prior while preserving geometric mean. */
+    const uint64_t prior_ratio_q8 = ((uint64_t)pr << 8) / (uint64_t)pb;
+    const uint64_t cur_ratio_q8 = ((uint64_t)rq << 8) / (uint64_t)bq;
+    const uint64_t rel_q8 = (cur_ratio_q8 << 8) / (prior_ratio_q8 ? prior_ratio_q8 : 256ull);
+    uint64_t target_ratio_q8 = cur_ratio_q8;
+    if (rel_q8 < (uint64_t)ZIZHAN_CAM_V3_AWB_RATIO_MIN_Q8) {
+        target_ratio_q8 = (prior_ratio_q8 * (uint64_t)ZIZHAN_CAM_V3_AWB_RATIO_MIN_Q8) >> 8;
+    } else if (rel_q8 > (uint64_t)ZIZHAN_CAM_V3_AWB_RATIO_MAX_Q8) {
+        target_ratio_q8 = (prior_ratio_q8 * (uint64_t)ZIZHAN_CAM_V3_AWB_RATIO_MAX_Q8) >> 8;
+    }
+    if (target_ratio_q8 != cur_ratio_q8 && target_ratio_q8 > 0ull) {
+        const uint64_t prod = (uint64_t)rq * (uint64_t)bq;
+        rq = zizhan_cam_isp_v3_isqrt32((prod * target_ratio_q8) >> 8);
+        bq = zizhan_cam_isp_v3_isqrt32((prod << 8) / target_ratio_q8);
+    }
+
+    /* Planckian product band [0.65 .. 1.40] * (pr * pb) to reject dark/green/magenta drift. */
+    const uint64_t prod_ref = (uint64_t)pr * (uint64_t)pb;
+    const uint64_t prod_cur = (uint64_t)rq * (uint64_t)bq;
+    const uint64_t prod_lo = (prod_ref * 65ull) / 100ull;
+    const uint64_t prod_hi = (prod_ref * 140ull) / 100ull;
+    if (prod_cur > 0ull && prod_cur < prod_lo) {
+        const uint32_t scale_q8 = zizhan_cam_isp_v3_isqrt32((prod_lo << 16) / prod_cur);
+        rq = (uint32_t)(((uint64_t)rq * scale_q8) >> 8);
+        bq = (uint32_t)(((uint64_t)bq * scale_q8) >> 8);
+    } else if (prod_cur > prod_hi) {
+        const uint32_t scale_q8 = zizhan_cam_isp_v3_isqrt32((prod_hi << 16) / prod_cur);
+        rq = (uint32_t)(((uint64_t)rq * scale_q8) >> 8);
+        bq = (uint32_t)(((uint64_t)bq * scale_q8) >> 8);
+    }
+
+    if (rq < ZIZHAN_CAM_V3_AWB_MIN_Q8) {
+        rq = ZIZHAN_CAM_V3_AWB_MIN_Q8;
+    }
+    if (rq > ZIZHAN_CAM_V3_AWB_MAX_Q8) {
+        rq = ZIZHAN_CAM_V3_AWB_MAX_Q8;
+    }
+    if (bq < ZIZHAN_CAM_V3_AWB_MIN_Q8) {
+        bq = ZIZHAN_CAM_V3_AWB_MIN_Q8;
+    }
+    if (bq > ZIZHAN_CAM_V3_AWB_MAX_Q8) {
+        bq = ZIZHAN_CAM_V3_AWB_MAX_Q8;
+    }
+    *r_q8_io = (uint16_t)rq;
+    *b_q8_io = (uint16_t)bq;
+}
+
 #ifdef __cplusplus
 }
 #endif

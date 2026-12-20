@@ -19,45 +19,73 @@ typedef struct {
   int (*write)(void *context, uint16_t reg, uint8_t value);
 } ZizhanPm8008Ops;
 
-static inline uint16_t zizhan_pm8008_base(unsigned ldo) { return (uint16_t)(0x4000u + 0x100u * (ldo - 1u)); }
+static inline uint16_t zizhan_pm8008_base(unsigned ldo) {
+  if (ldo < 1u || ldo > 7u) {
+    return 0x4000u;
+  }
+  return (uint16_t)(0x4000u + 0x100u * (ldo - 1u));
+}
 
 /* 1: millivolts are representable on this LDO (range and 8 mV step). */
 static inline int zizhan_pm8008_mv_ok(unsigned ldo, unsigned mv) {
-  if (ldo < 1 || ldo > 7) return 0;
-  const unsigned lo = ldo <= 2 ? 528u : 1504u, hi = ldo <= 2 ? 1504u : 3400u;
-  return mv >= lo && mv <= hi && (mv - lo) % 8u == 0;
+  if (ldo < 1u || ldo > 7u) {
+    return 0;
+  }
+  const unsigned lo = ldo <= 2u ? 528u : 1504u;
+  const unsigned hi = ldo <= 2u ? 1504u : 3400u;
+  return mv >= lo && mv <= hi && (mv - lo) % 8u == 0u;
 }
 
 static inline int zizhan_pm8008_read_ldo(const ZizhanPm8008Ops *o, unsigned ldo, unsigned *mv, int *enabled) {
-  if (!o || !o->read || ldo < 1 || ldo > 7 || !mv || !enabled) return ZizhanPm8008Argument;
+  if (!o || !o->read || ldo < 1u || ldo > 7u || !mv || !enabled) {
+    return ZizhanPm8008Argument;
+  }
   const uint16_t base = zizhan_pm8008_base(ldo);
   uint8_t lo = 0, hi = 0, en = 0;
-  if (o->read(o->context, (uint16_t)(base + 0x40), &lo) || o->read(o->context, (uint16_t)(base + 0x41), &hi) ||
-      o->read(o->context, (uint16_t)(base + 0x46), &en)) return ZizhanPm8008Io;
+  if (o->read(o->context, (uint16_t)(base + 0x40), &lo) ||
+      o->read(o->context, (uint16_t)(base + 0x41), &hi) ||
+      o->read(o->context, (uint16_t)(base + 0x46), &en)) {
+    return ZizhanPm8008Io;
+  }
   *mv = (unsigned)lo | ((unsigned)hi << 8);
-  *enabled = (en & 0x80u) != 0;
+  *enabled = (en & 0x80u) != 0u;
   return ZizhanPm8008Ok;
 }
 
 static inline int zizhan_pm8008_set_mv(const ZizhanPm8008Ops *o, unsigned ldo, unsigned mv) {
-  if (!o || !o->read || !o->write || ldo < 1 || ldo > 7) return ZizhanPm8008Argument;
-  if (!zizhan_pm8008_mv_ok(ldo, mv)) return ZizhanPm8008Range;
+  if (!o || !o->read || !o->write || ldo < 1u || ldo > 7u) {
+    return ZizhanPm8008Argument;
+  }
+  if (!zizhan_pm8008_mv_ok(ldo, mv)) {
+    return ZizhanPm8008Range;
+  }
   const uint16_t base = zizhan_pm8008_base(ldo);
   uint8_t lo = 0, hi = 0;
   if (o->write(o->context, (uint16_t)(base + 0x40), (uint8_t)mv) ||
-      o->write(o->context, (uint16_t)(base + 0x41), (uint8_t)(mv >> 8))) return ZizhanPm8008Io;
-  if (o->read(o->context, (uint16_t)(base + 0x40), &lo) || o->read(o->context, (uint16_t)(base + 0x41), &hi)) return ZizhanPm8008Io;
+      o->write(o->context, (uint16_t)(base + 0x41), (uint8_t)(mv >> 8))) {
+    return ZizhanPm8008Io;
+  }
+  if (o->read(o->context, (uint16_t)(base + 0x40), &lo) ||
+      o->read(o->context, (uint16_t)(base + 0x41), &hi)) {
+    return ZizhanPm8008Io;
+  }
   return ((unsigned)lo | ((unsigned)hi << 8)) == mv ? ZizhanPm8008Ok : ZizhanPm8008Readback;
 }
 
 /* Only bit 7 of ENABLE changes; the rest of the register is preserved. */
 static inline int zizhan_pm8008_enable(const ZizhanPm8008Ops *o, unsigned ldo, int on) {
-  if (!o || !o->read || !o->write || ldo < 1 || ldo > 7) return ZizhanPm8008Argument;
+  if (!o || !o->read || !o->write || ldo < 1u || ldo > 7u) {
+    return ZizhanPm8008Argument;
+  }
   const uint16_t reg = (uint16_t)(zizhan_pm8008_base(ldo) + 0x46);
   uint8_t v = 0, back = 0;
-  if (o->read(o->context, reg, &v)) return ZizhanPm8008Io;
+  if (o->read(o->context, reg, &v)) {
+    return ZizhanPm8008Io;
+  }
   const uint8_t want = on ? (uint8_t)(v | 0x80u) : (uint8_t)(v & ~0x80u);
-  if (o->write(o->context, reg, want) || o->read(o->context, reg, &back)) return ZizhanPm8008Io;
+  if (o->write(o->context, reg, want) || o->read(o->context, reg, &back)) {
+    return ZizhanPm8008Io;
+  }
   return back == want ? ZizhanPm8008Ok : ZizhanPm8008Readback;
 }
 
@@ -66,24 +94,53 @@ static inline int zizhan_pm8008_enable(const ZizhanPm8008Ops *o, unsigned ldo, i
 typedef struct { unsigned ldo, mv; } ZizhanPm8008Rail;
 static const ZizhanPm8008Rail zizhan_pm8008_front_rails[2] = {{5, 1800}, {1, 1056}};
 
-static inline int zizhan_pm8008_rails_on(const ZizhanPm8008Ops *o, const ZizhanPm8008Rail *rails, unsigned n, unsigned *done) {
-  if (done) { *done = 0; }
-  if (!rails && n) { return ZizhanPm8008Argument; }
-  for (unsigned i = 0; i < n; ++i) {
-    int rc = zizhan_pm8008_set_mv(o, rails[i].ldo, rails[i].mv);
-    if (!rc) { rc = zizhan_pm8008_enable(o, rails[i].ldo, 1); }
-    if (rc) { return rc; }
-    if (done) { *done = i + 1; }
-  }
-  return ZizhanPm8008Ok;
-}
 static inline int zizhan_pm8008_rails_off(const ZizhanPm8008Ops *o, const ZizhanPm8008Rail *rails, unsigned n) {
-  if (!rails && n) { return ZizhanPm8008Argument; }
+  if (!o || !o->read || !o->write || (!rails && n)) {
+    return ZizhanPm8008Argument;
+  }
   int first = ZizhanPm8008Ok;
-  for (unsigned i = n; i-- > 0;) {   /* reverse; keep going so a later rail still gets switched off */
+  for (unsigned i = n; i-- > 0u;) {   /* reverse; keep going so a later rail still gets switched off */
     const int rc = zizhan_pm8008_enable(o, rails[i].ldo, 0);
-    if (rc && !first) { first = rc; }
+    if (rc && !first) {
+      first = rc;
+    }
   }
   return first;
+}
+
+/* Bring up every rail in forward order; on any mid-sequence error, disable the partial rail (if
+ * enable was attempted) and every previously enabled rail in strict reverse order so zero rails
+ * leak powered on (*done resets to 0 on rollback). */
+static inline int zizhan_pm8008_rails_on(const ZizhanPm8008Ops *o, const ZizhanPm8008Rail *rails, unsigned n, unsigned *done) {
+  if (done) {
+    *done = 0u;
+  }
+  if (!o || !o->read || !o->write || (!rails && n)) {
+    return ZizhanPm8008Argument;
+  }
+  for (unsigned i = 0u; i < n; ++i) {
+    int rc = zizhan_pm8008_set_mv(o, rails[i].ldo, rails[i].mv);
+    int tried_enable = 0;
+    if (!rc) {
+      tried_enable = 1;
+      rc = zizhan_pm8008_enable(o, rails[i].ldo, 1);
+    }
+    if (rc) {
+      if (tried_enable) {
+        (void)zizhan_pm8008_enable(o, rails[i].ldo, 0);
+      }
+      if (i > 0u) {
+        (void)zizhan_pm8008_rails_off(o, rails, i);
+      }
+      if (done) {
+        *done = 0u;
+      }
+      return rc;
+    }
+    if (done) {
+      *done = i + 1u;
+    }
+  }
+  return ZizhanPm8008Ok;
 }
 #endif

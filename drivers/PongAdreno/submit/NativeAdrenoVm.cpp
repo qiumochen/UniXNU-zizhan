@@ -19,7 +19,12 @@ static bool importedUntouched(const NativeAdrenoMemory *memory) {return memory->
 static bool inWindow(uint64_t iova,size_t bytes,uint64_t start,uint64_t length)
 {return !length || (iova>=start && iova-start<length && bytes<=length-(iova-start));}
 static bool overlap(uint64_t a,uint64_t ab,uint64_t b,uint64_t bb)
-{return a<b+bb && b<a+ab;}
+{
+    if (!ab || !bb) {
+        return false;
+    }
+    return a >= b ? (a - b) < bb : (b - a) < ab;
+}
 /* Mappings of one cache/shareability/privilege class may share pages; only pages shared across classes refuse. */
 static unsigned aliasClass(unsigned permissions,unsigned writeback,unsigned shareability)
 {return writeback|(shareability<<1)|((permissions&ArmSmmu4KPrivileged)?8u:0u);}
@@ -109,18 +114,19 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
     if(!io || !context || !streams || (!lower && !upper) || !capacity || capacity>262144 ||
         !budget || budget>1048576 || (lower && !validBinding(*lower,0)) || (upper && !validBinding(*upper,1)))
         return kIOReturnBadArgument;
-    ranges_=IONewData(ArmSmmu4KRange,capacity);if(!ranges_)return kIOReturnNoMemory;
+    ranges_=IONewData(ArmSmmu4KRange,capacity);if(!ranges_){return kIOReturnNoMemory;}
     mappings_=IONewData(Mapping,NativeAdrenoVmMaxObjects);
-    if(!mappings_) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);return kIOReturnNoMemory;}
+    if(!mappings_) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);ranges_=nullptr;return kIOReturnNoMemory;}
     memset(mappings_,0,sizeof(Mapping)*NativeAdrenoVmMaxObjects);
-    if(!index_.allocate()) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);return kIOReturnNoMemory;}
-    free_hint_=0;high_=0;memset(class_spans_,0,sizeof(class_spans_));
+    if(!index_.allocate()) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);ranges_=nullptr;mappings_=nullptr;return kIOReturnNoMemory;}
+    free_hint_=0;high_=0;since_audit_=0;memset(class_spans_,0,sizeof(class_spans_));memset(import_spans_,0,sizeof(import_spans_));
     capacity_=capacity;io_=*io;context_=context;streams_=streams;budget_=budget;
-    if(lower)regions_[0]=*lower;if(upper)regions_[1]=*upper;
+    if(lower){regions_[0]=*lower;}
+    if(upper){regions_[1]=*upper;}
     for(unsigned i=0;i<2;++i)if(regions_[i].arena) {
         if(NativeAdrenoBindSmmuVisibility(regions_[i].tables,&visibility_[i])!=kIOReturnSuccess) {
             IODeleteData(ranges_,ArmSmmu4KRange,capacity_);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
-            regions_[0]={};regions_[1]={};return kIOReturnBadArgument;
+            ranges_=nullptr;mappings_=nullptr;regions_[0]={};regions_[1]={};return kIOReturnBadArgument;
         }
     }
     attached_=true;
@@ -132,6 +138,7 @@ IOReturn NativeAdrenoVm::detach()
     if(poisoned_ || objects_ || spanCount())return kIOReturnBusy;
     if(!attached_)return kIOReturnNotReady;
     IODeleteData(ranges_,ArmSmmu4KRange,capacity_);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
+    ranges_=nullptr;mappings_=nullptr;
     attached_=false;regions_[0]={};regions_[1]={};context_=nullptr;streams_=nullptr;capacity_=0;
     return kIOReturnSuccess;
 }
@@ -144,14 +151,24 @@ IOReturn NativeAdrenoVm::findAddress(unsigned upper,size_t bytes,uint64_t alignm
     const ArmSmmu4KLiveArena *a=regions_[upper].arena;
     uint64_t offset=0;
     for(size_t i=upper?lower_count_:0;;++i) {
+        if (offset >= a->bytes) {
+            return kIOReturnNoResources;
+        }
         uint64_t rem=(a->iova+offset)&(alignment-1),padding=rem?alignment-rem:0;
-        if(padding>a->bytes-offset)return kIOReturnNoResources;offset+=padding;
-        if(bytes>a->bytes-offset)return kIOReturnNoResources;
+        if (padding > a->bytes - offset) {
+            return kIOReturnNoResources;
+        }
+        offset+=padding;
+        if (bytes > a->bytes - offset) {
+            return kIOReturnNoResources;
+        }
         if(i==(upper?spanCount():lower_count_) ||
             (ranges_[i].iova-a->iova>=offset && bytes<=ranges_[i].iova-a->iova-offset))
             {*out=a->iova+offset;return kIOReturnSuccess;}
         uint64_t end=ranges_[i].iova-a->iova+ranges_[i].bytes;
-        if(end>offset)offset=end;
+        if (end > offset) {
+            offset=end;
+        }
     }
 }
 IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
@@ -513,28 +530,44 @@ IOReturn NativeAdrenoVm::auditRange(uint64_t iova,size_t bytes,uint32_t *lines,u
 }
 IOReturn NativeAdrenoVm::peekWords(uint64_t iova,uint32_t *out,size_t count) const
 {
-    if(!out || !attached_ || poisoned_)return kIOReturnBadArgument;
+    if (!out || !attached_ || poisoned_ || (iova & 3u)) {
+        return kIOReturnBadArgument;
+    }
     for(size_t k=0;k<count;++k)out[k]=0;
     for(size_t i=0;i<high_;++i) {
         const Mapping &m=mappings_[i];
-        if(!m.memory || !m.memory->mapping() || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
+        if (!m.memory || !m.memory->mapping() || iova<m.iova || iova-m.iova>=m.memory->bytes()) {
+            continue;
+        }
         const size_t offset=(size_t)(iova-m.iova);
-        for(size_t k=0;k<count && offset+4*k+4<=m.memory->bytes();++k)out[k]=static_cast<const volatile uint32_t *>(m.memory->mapping())[offset/4+k];
+        const size_t avail=(m.memory->bytes()-offset)/4u;
+        const size_t n=count<avail?count:avail;
+        for(size_t k=0;k<n;++k) {
+            out[k]=static_cast<const volatile uint32_t *>(m.memory->mapping())[offset/4+k];
+        }
         return kIOReturnSuccess;
     }
     return kIOReturnBadArgument;
 }
 IOReturn NativeAdrenoVm::peekWordsUncached(uint64_t iova,uint32_t *out,size_t count) const
 {
-    if(!out || !attached_ || poisoned_ || !count)return kIOReturnBadArgument;
+    if (!out || !attached_ || poisoned_ || !count || (iova & 3u)) {
+        return kIOReturnBadArgument;
+    }
     for(size_t i=0;i<high_;++i) {
         const Mapping &m=mappings_[i];
-        if(!m.memory || !m.memory->mapping() || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
+        if (!m.memory || !m.memory->mapping() || iova<m.iova || iova-m.iova>=m.memory->bytes()) {
+            continue;
+        }
         const size_t offset=(size_t)(iova-m.iova),first=offset&~(size_t)4095;
-        const size_t end=offset+4*count<m.memory->bytes()?offset+4*count:m.memory->bytes();
+        const size_t rem=m.memory->bytes()-offset;
+        const size_t span_bytes=count<=rem/4u?count*4u:rem;
+        const size_t end=offset+span_bytes;
         const size_t bytes=((end+4095)&~(size_t)4095)-first;
         IOReturn status=NativeAdrenoMaintainOwnedPages(static_cast<unsigned char *>(m.memory->mapping())+first,bytes,NativeAdrenoCleanInvalidate);
-        if(status)return status;
+        if (status) {
+            return status;
+        }
         return peekWords(iova,out,count);
     }
     return kIOReturnBadArgument;

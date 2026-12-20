@@ -321,7 +321,12 @@ static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
     return ArmSmmu4KSuccess;
 }
 static int overlaps(uint64_t a,uint64_t abytes,uint64_t b,uint64_t bbytes)
-{return a<b+bbytes && b<a+abytes;}
+{
+    if (!abytes || !bbytes) {
+        return 0;
+    }
+    return a >= b ? (a - b) < bbytes : (b - a) < abytes;
+}
 static int touches_pool(const ArmSmmu4KRange *r,const ArmSmmu4KLiveArena *a)
 {return overlaps(r->physical,r->bytes,a->config.table_physical,a->capacity_pages*PAGE);}
 /* aliases=0 (an update that is not its region's whole-verification one) trusts the existing ranges: each was checked as a change when it
@@ -433,7 +438,12 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         for(size_t i=0;i<change_count;++i)if(touches_pool(&changes[i],peer->arena))return ArmSmmu4KOverlap;
         if(map && !exclusive && any_conflicting_alias(a,changes,change_count,peer->ranges,peer->count))return ArmSmmu4KOverlap;
     }
-    if(map && changed>a->config.leaf_budget-leaves)return ArmSmmu4KBudget;
+    if (map && changed > a->config.leaf_budget - leaves) {
+        return ArmSmmu4KBudget;
+    }
+    if (!map && changed > leaves) {
+        return ArmSmmu4KStateMismatch;
+    }
     if(map && (any_conflicting_alias(a,changes,change_count,changes,change_count) ||
         (!exclusive && any_conflicting_alias(a,changes,change_count,before,count))))return ArmSmmu4KOverlap;
     for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {

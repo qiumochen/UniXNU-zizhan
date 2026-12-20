@@ -2107,17 +2107,67 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
 }
 static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
 static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
+// Honest fallbacks for the six Apple SPI device queries that metal2vulkan leaves unanswered on iOS/iPadOS
+// (PrivateCount/PrivateFlag return None because Vulkan does not expose Apple's private tables). Only consulted when
+// nmb_device_answer returns false, so any runtime-measured answer takes precedence automatically:
+//   - maxComputeThreadgroupMemory: mirrors the runtime's own maxThreadgroupMemoryLength (e.g. 32 KiB on Adreno 730)
+//     instead of _MTLDevice's uninitialized 0 (initLimits is a no-op).
+//   - maxVertexAmplificationCount: 1 (Metal baseline minimum without amplification; avoids _MTLDevice returning 0).
+//   - gpuCoreCount: conservative lower bound 1 (_MTLDevice does not implement gpuCoreCount at all, so leaving it
+//     uninstalled risks doesNotRecognizeSelector:, while 0 risks divide-by-zero; never fabricates an Apple core count).
+//   - isLargeMRTSupported / supportsComputeCompressedTextureWrite / supportsConditionalLoadStore: NO (0), matching
+//     real hardware (unsupported on Turnip/Adreno 730) without polluting NBLOG / gProblems at every process start.
+static bool deviceAnswerFallback(const char *name,uint32_t kind,uint64_t *out) {
+ if(!name || !out) {
+  return false;
+ }
+ if(kind==NMB_ANSWER_COUNT) {
+  if(!strcmp(name,"maxComputeThreadgroupMemory")) {
+   uint64_t tg=0;
+   if(nmb_device_answer(gDevice,"maxThreadgroupMemoryLength",0,&tg) && tg>0) {
+    *out=tg;
+    return true;
+   }
+   return false;
+  }
+  if(!strcmp(name,"maxVertexAmplificationCount")) {
+   *out=1;
+   return true;
+  }
+  if(!strcmp(name,"gpuCoreCount")) {
+   *out=1;
+   return true;
+  }
+  return false;
+ }
+ if(kind==NMB_ANSWER_FLAG) {
+  if(!strcmp(name,"isLargeMRTSupported") ||
+     !strcmp(name,"supportsComputeCompressedTextureWrite") ||
+     !strcmp(name,"supportsConditionalLoadStore")) {
+   *out=0;
+   return true;
+  }
+ }
+ return false;
+}
 static void installAnswers(Class cls) {
  uint32_t kind=0;
  for(size_t i=0;const char *name=nmb_device_answer_selector(i,&kind);i++) {
   SEL sel=sel_registerName(name);uint64_t value=0;
   switch(kind) {
   case NMB_ANSWER_COUNT: case NMB_ANSWER_FLAG:
-   if(!nmb_device_answer(gDevice,name,0,&value)){NBLOG(@"native-metal: no device answer: %@",lastError());continue;}
+   if(!nmb_device_answer(gDevice,name,0,&value)) {
+    if(!deviceAnswerFallback(name,kind,&value)) {
+     NBLOG(@"native-metal: no device answer: %@",lastError());
+     continue;
+    }
+   }
    // Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only. The render server picks its
    // wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver could not show it (int-089: the
    // swap's surface was '&w4a', 8 bytes per pixel, and every swap was refused).
-   if(!strcmp(name,"supportsExtendedXR10Formats"))value=0;
+   if(!strcmp(name,"supportsExtendedXR10Formats")) {
+    value=0;
+   }
    gAnswers[sel]=value;
    class_addMethod(cls,sel,kind==NMB_ANSWER_COUNT?(IMP)countAnswer:(IMP)flagAnswer,kind==NMB_ANSWER_COUNT?"Q16@0:8":"B16@0:8");
    break;

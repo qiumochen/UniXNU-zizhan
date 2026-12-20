@@ -328,6 +328,295 @@ class ZizhanEspStageTests(unittest.TestCase):
                 )
             self.assertFalse((base / "out-nobk").exists())
 
+    def test_uat09_dual_slot_staging_and_hard_rejections(self):
+        import json
+
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="zizhan-esp-dual-") as td:
+            base = Path(td)
+            cand_k = base / "cand.macho"
+            cand_adt = base / "cand.adt"
+            good_k = base / "good.macho"
+            good_adt = base / "good.adt"
+            bad_k = base / "bad.macho"
+            small_adt = base / "small.adt"
+
+            cand_k.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x11" * 12288)
+            cand_adt.write_bytes(b"\xaa" * 642312)
+            good_k.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x22" * 16384)
+            good_adt.write_bytes(b"\xbb" * 642312)
+            bad_k.write_bytes(b"NOPE" + b"\x33" * 8192)
+            small_adt.write_bytes(b"\x00" * 32000)
+
+            safe_cand_args = "-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=300"
+            safe_good_args = "-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=240"
+
+            # Incomplete known-good arguments rejected before touching out dir
+            with self.assertRaisesRegex(ValueError, "incomplete known-good slot"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-inc",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_cand_args,
+                    known_good_kernel=good_k,
+                )
+            self.assertFalse((base / "out-inc").exists())
+
+            # Missing explicit silent dry flags in candidate OR known-good slot rejected
+            with self.assertRaisesRegex(ValueError, "zizhan_pulse_dry=1"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-nopulse-cand",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args="-v keepsyms=1 zizhan_haptics_dry=1 pong_autoreset=300",
+                    known_good_kernel=good_k,
+                    known_good_adt=good_adt,
+                    known_good_args=safe_good_args,
+                )
+            with self.assertRaisesRegex(ValueError, "zizhan_haptics_dry=1"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-nohaptics-good",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_cand_args,
+                    known_good_kernel=good_k,
+                    known_good_adt=good_adt,
+                    known_good_args="-v keepsyms=1 zizhan_pulse_dry=1 pong_autoreset=240",
+                )
+            with self.assertRaisesRegex(ValueError, "audible speaker or live haptics"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-audible-good",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_cand_args,
+                    known_good_kernel=good_k,
+                    known_good_adt=good_adt,
+                    known_good_args=safe_good_args + " zizhan_audio_attended=1",
+                )
+            with self.assertRaisesRegex(ValueError, "pong_autoreset"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-noreset-good",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_cand_args,
+                    known_good_kernel=good_k,
+                    known_good_adt=good_adt,
+                    known_good_args="-v keepsyms=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=0",
+                )
+            with self.assertRaisesRegex(ValueError, "Mach-O magic"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-badmacho-good",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_cand_args,
+                    known_good_kernel=bad_k,
+                    known_good_adt=good_adt,
+                    known_good_args=safe_good_args,
+                )
+            with self.assertRaisesRegex(ValueError, "truncated known-good ADT"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-smalladt-good",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_cand_args,
+                    known_good_kernel=good_k,
+                    known_good_adt=small_adt,
+                    known_good_args=safe_good_args,
+                )
+            with self.assertRaisesRegex(ValueError, "1020-byte"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-long-good",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_cand_args,
+                    known_good_kernel=good_k,
+                    known_good_adt=good_adt,
+                    known_good_args=safe_good_args + " " + "x" * 1000,
+                )
+            with self.assertRaisesRegex(ValueError, "default_entry"):
+                mod.stage_esp_tree(
+                    output_dir=base / "out-baddef",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_cand_args,
+                    known_good_kernel=good_k,
+                    known_good_adt=good_adt,
+                    known_good_args=safe_good_args,
+                    default_entry="nonexistent",
+                )
+
+            # Valid dual-slot staging with known-good fallback
+            out = base / "out-dual"
+            manifest = mod.stage_esp_tree(
+                output_dir=out,
+                kernel_path=cand_k,
+                adt_path=cand_adt,
+                boot_args=safe_cand_args,
+                title="iPadOS 18 (zizhan candidate)",
+                timeout_s=5,
+                default_entry="candidate",
+                known_good_kernel=good_k,
+                known_good_adt=good_adt,
+                known_good_args=safe_good_args,
+            )
+            self.assertTrue(manifest["dual_slot"])
+            self.assertEqual(manifest["timeout_s"], 5)
+            self.assertEqual(manifest["default_entry"], "candidate")
+            self.assertEqual(len(manifest["files"]), 5)
+            self.assertIn("EFI/UniXNU/kernel-good.macho", manifest["files"])
+            self.assertIn("EFI/UniXNU/kernel-good.macho.adt", manifest["files"])
+            self.assertEqual(set(manifest["slots"].keys()), {"candidate", "known-good"})
+
+            toml_text = (out / "EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8")
+            parsed = mod.parse_unixnu_toml_entries(toml_text)
+            self.assertEqual(parsed["boot"]["timeout"], 5)
+            self.assertEqual(parsed["boot"]["default"], "candidate")
+            self.assertEqual(len(parsed["entry"]), 2)
+            self.assertEqual(parsed["entry"][0]["path"], "kernel.macho")
+            self.assertEqual(parsed["entry"][1]["path"], "kernel-good.macho")
+            self.assertEqual(parsed["entry"][1]["title"], "iPadOS 18 (zizhan known-good)")
+
+            v = mod.verify_esp_tree(out, strict_macho=True, strict_no_extra=True, check_unattended=True)
+            self.assertEqual(len(v["files"]), 5)
+
+            # Corrupting 1 byte of kernel-good.macho must fail verify_esp_tree
+            kg_path = out / "EFI/UniXNU/kernel-good.macho"
+            orig_kg = kg_path.read_bytes()
+            kg_path.write_bytes(orig_kg[:-1] + bytes([orig_kg[-1] ^ 0xFF]))
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                mod.verify_esp_tree(out, strict_macho=True)
+            kg_path.write_bytes(orig_kg)
+
+            # Re-staging back to single-slot cleans stale known-good files cleanly
+            m_single = mod.stage_esp_tree(
+                output_dir=out,
+                kernel_path=cand_k,
+                adt_path=cand_adt,
+                boot_args=safe_cand_args,
+                strict_macho=True,
+            )
+            self.assertFalse(m_single["dual_slot"])
+            self.assertFalse((out / "EFI/UniXNU/kernel-good.macho").exists())
+            self.assertFalse((out / "EFI/UniXNU/kernel-good.macho.adt").exists())
+            mod.verify_esp_tree(out, strict_macho=True, strict_no_extra=True, check_unattended=True)
+
+            # Ensure manifest JSON is valid and readable
+            self.assertEqual(json.loads((out / "esp-manifest.json").read_text(encoding="utf-8"))["dual_slot"], False)
+
+    def test_uat09_deterministic_4k_fat32_pack_and_roundtrip_verify(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="zizhan-esp-fat32-") as td:
+            base = Path(td)
+            cand_k = base / "cand.macho"
+            cand_adt = base / "cand.adt"
+            good_k = base / "good.macho"
+            good_adt = base / "good.adt"
+
+            cand_k.write_bytes(b"\xcf\xfa\xed\xfe" + bytes(range(256)) * 64)
+            cand_adt.write_bytes(b"\x5a\xa5" * 321156)
+            good_k.write_bytes(b"\xcf\xfa\xed\xfe" + bytes(reversed(range(256))) * 80)
+            good_adt.write_bytes(b"\x3c\xc3" * 321156)
+
+            safe_cand_args = "-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=300"
+            safe_good_args = "-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=240"
+
+            out_dir = base / "staged"
+            manifest = mod.stage_esp_tree(
+                output_dir=out_dir,
+                kernel_path=cand_k,
+                adt_path=cand_adt,
+                boot_args=safe_cand_args,
+                known_good_kernel=good_k,
+                known_good_adt=good_adt,
+                known_good_args=safe_good_args,
+            )
+
+            # 1. Pack default 256 MiB 4K-aligned FAT32 image twice and verify determinism
+            img1 = base / "esp-256m-a.img"
+            img2 = base / "esp-256m-b.img"
+            res1 = mod.pack_fat32_esp_image(out_dir, img1, strict_macho=True)
+            res2 = mod.pack_fat32_esp_image(out_dir, img2, strict_macho=True)
+            self.assertEqual(res1["size_bytes"], 256 * 1024 * 1024)
+            self.assertTrue(res1["aligned_4k"])
+            self.assertEqual(res1["size_bytes"] % 4096, 0)
+            self.assertEqual(res1["sha256"], res2["sha256"])
+            self.assertGreaterEqual(res1["geometry"]["total_clusters"], 65525)
+            self.assertEqual(res1["geometry"]["data_start_bytes"] % 4096, 0)
+
+            # 2. Read-only parse and verify every embedded file SHA-256 matches esp-manifest.json
+            vfat = mod.verify_fat32_esp_image(img1, strict_macho=True, check_unattended=True)
+            self.assertTrue(vfat["ok"])
+            self.assertTrue(vfat["dual_slot"])
+            self.assertEqual(vfat["verified_files"], 5)
+            self.assertEqual(len(vfat["slots_checked"]), 2)
+            for rel, meta in manifest["files"].items():
+                self.assertIn(rel, vfat["files"])
+                self.assertEqual(vfat["files"][rel]["bytes"], meta["bytes"])
+                self.assertEqual(vfat["files"][rel]["sha256"], meta["sha256"])
+            self.assertEqual(
+                vfat["files"]["esp-manifest.json"]["sha256"],
+                mod.sha256_file(out_dir / "esp-manifest.json"),
+            )
+
+            # 3. Flipping 1 byte inside data region must fail SHA-256 verification
+            img_corrupt = base / "esp-corrupt.img"
+            mod.pack_fat32_esp_image(out_dir, img_corrupt, fat_size_mib=36, strict_macho=True)
+            hdr, files_meta, _ = mod.inspect_fat32_esp_image(img_corrupt)
+            k_clus = files_meta["EFI/UniXNU/kernel-good.macho"]["first_cluster"]
+            k_off = hdr["data_start_bytes"] + (k_clus - 2) * hdr["cluster_bytes"] + 16
+            with img_corrupt.open("r+b") as fh:
+                fh.seek(k_off)
+                b0 = fh.read(1)
+                fh.seek(k_off)
+                fh.write(bytes([b0[0] ^ 0xFF]))
+            with self.assertRaisesRegex(ValueError, "FAT32 SHA-256 mismatch"):
+                mod.verify_fat32_esp_image(img_corrupt, strict_macho=True)
+
+            # 4. Corrupting FAT2 relative to FAT1 must fail verification
+            img_fat2 = base / "esp-fat2bad.img"
+            mod.pack_fat32_esp_image(out_dir, img_fat2, fat_size_mib=36, strict_macho=True)
+            fat2_off = (hdr["reserved_sectors"] + hdr["fat_sectors"]) * hdr["bytes_per_sector"] + 16
+            with img_fat2.open("r+b") as fh:
+                fh.seek(fat2_off)
+                b0 = fh.read(1)
+                fh.seek(fat2_off)
+                fh.write(bytes([b0[0] ^ 0x01]))
+            with self.assertRaisesRegex(ValueError, "FAT1 and FAT2"):
+                mod.verify_fat32_esp_image(img_fat2)
+
+            # 5. CLI end-to-end: stage --pack-fat-img + verify-fat
+            cli_dir = base / "cli-staged"
+            cli_img = base / "cli-esp.img"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod.main([
+                    "stage",
+                    "--out", str(cli_dir),
+                    "--kernel", str(cand_k),
+                    "--adt", str(cand_adt),
+                    "--boot-args", safe_cand_args,
+                    "--known-good-kernel", str(good_k),
+                    "--known-good-adt", str(good_adt),
+                    "--known-good-args", safe_good_args,
+                    "--pack-fat-img", str(cli_img),
+                    "--fat-size-mib", "36",
+                ])
+            self.assertEqual(rc, 0)
+            cli_out = json.loads(buf.getvalue())
+            self.assertTrue(cli_out["ok"])
+            self.assertTrue(cli_out["dual_slot"])
+            self.assertEqual(cli_out["fat_size_bytes"], 36 * 1024 * 1024)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = mod.main(["verify-fat", "--img", str(cli_img), "--strict-macho", "--check-unattended"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(json.loads(buf2.getvalue())["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

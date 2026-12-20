@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import contextlib
 import http.server
+import http.client
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
+from types import SimpleNamespace
 import tempfile
 import threading
 import unittest
@@ -237,6 +241,192 @@ class RunWaveGyroMag2Tests(unittest.TestCase):
             argv = ["--host", "127.0.0.1", "--out-dir", td]
             self.assertEqual(mod.main(argv), 1)
             self.assertEqual(mod.main(argv), 0)
+
+    @staticmethod
+    def _serve_payload(payload: bytes):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5.0)
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    conn.settimeout(2.0)
+                    try:
+                        conn.recv(65536)
+                        conn.sendall(payload)
+                    except OSError:
+                        pass
+                finally:
+                    conn.close()
+
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+
+        def shutdown() -> None:
+            stop.set()
+            srv.close()
+            th.join(timeout=3.0)
+
+        return srv.getsockname()[1], shutdown
+
+    def test_host48_http_exceptions_count_toward_circuit_breaker_not_crash(self) -> None:
+        payloads = {
+            "incomplete_read": b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort",
+            "bad_status_line": b"this is not http\r\n\r\n",
+        }
+        mod = _load_runner()
+        for label, payload in payloads.items():
+            port, shutdown = self._serve_payload(payload)
+            try:
+                client = mod.GyroMagClient("127.0.0.1", port, "tok", timeout=2.0, max_consec_fail=3)
+                self.assertEqual(client.req("GET", "/api/status")[0], 0, label)
+                self.assertEqual(client.consec_fail, 1, label)
+                self.assertEqual(client.req("GET", "/api/status")[0], 0, label)
+                with self.assertRaises(RuntimeError, msg=label) as cm:
+                    client.req("GET", "/api/status")
+                self.assertIn("circuit_breaker:3", str(cm.exception), label)
+                if label == "incomplete_read":
+                    self.assertIn("IncompleteRead", str(cm.exception), label)
+                status = client.get_status(timeout=2.0, check_breaker=False)
+                self.assertIs(status["ok"], False, label)
+            finally:
+                shutdown()
+
+    def test_host48_full_response_body_counts_as_success(self) -> None:
+        payload = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+        mod = _load_runner()
+        port, shutdown = self._serve_payload(payload)
+        try:
+            client = mod.GyroMagClient("127.0.0.1", port, "tok", timeout=2.0, max_consec_fail=3)
+            client.consec_fail = 2
+            self.assertEqual(client.req("GET", "/api/status"), (200, b"body"))
+            self.assertEqual(client.consec_fail, 0)
+        finally:
+            shutdown()
+
+    def test_host48_summary_write_is_atomic(self) -> None:
+        mod = _load_runner()
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "summary.json"
+            mod._write_json_atomic(target, {"ok": 1})
+            self.assertEqual(target.read_text(encoding="utf-8"), '{\n  "ok": 1\n}\n')
+            real_replace = os.replace
+
+            def boom(src, dst):
+                raise OSError("simulated kill before rename")
+
+            os.replace = boom
+            try:
+                with self.assertRaises(OSError):
+                    mod._write_json_atomic(target, {"ok": 2})
+            finally:
+                os.replace = real_replace
+            self.assertEqual(target.read_text(encoding="utf-8"), '{\n  "ok": 1\n}\n')
+            self.assertEqual([p.name for p in Path(td).iterdir()], ["summary.json"])
+        src = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn('"summary.json").write_text(', src)
+
+    def test_host48_runner_error_leaves_explicit_fail_summary_over_stale_pass(self) -> None:
+        mod = _load_runner()
+
+        class _Cli:
+            consec_fail = 0
+            host = "127.0.0.1"
+
+            def __init__(self) -> None:
+                self.shots: list[Path] = []
+
+            def get_status(self, *a, **k):
+                return {"ok": True, "display_power": 1}
+
+            def open_target(self, target: str) -> int:
+                if target.startswith("zizhancompat://"):
+                    raise ConnectionResetError("device dropped mid-run")
+                return 200
+
+            def swipe(self, *a, **k):
+                return 200
+
+            def shot(self, dest: Path, *a, **k) -> int:
+                self.shots.append(dest)
+                dest.write_bytes(b"\x89PNG\r\n\x1a\n" + b"s" * 1100)
+                return 200
+
+            def power_sleep_wake(self, *a, **k):
+                return 200
+
+            def pull_klog(self, dest: Path, *a, **k) -> int:
+                dest.write_bytes(b"k")
+                return 1
+
+            def reboot_android(self):
+                return 200
+
+        orig_sleep = mod.time.sleep
+        mod.time.sleep = lambda _s: None
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                out_dir = Path(td) / "wave"
+                out_dir.mkdir()
+                (out_dir / "summary.json").write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
+                cli = _Cli()
+                res = mod.run_wave_gyromag2(cli, out_dir, sample_sec=3, sleep_s=0, initial_wait_s=0.0)
+                self.assertEqual(res["verdict"], "FAIL")
+                self.assertIn("ConnectionResetError", res["error"])
+                self.assertEqual(res["failure_reasons"], ["runner_error:ConnectionResetError"])
+                disk = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk["verdict"], "FAIL")
+                self.assertIn("01-unlocked.png", disk["shots"])
+                self.assertEqual(cli.shots, [out_dir / "shots" / "01-unlocked.png"])
+                self.assertEqual([p.name for p in out_dir.rglob("*.tmp")], [])
+        finally:
+            mod.time.sleep = orig_sleep
+
+    def test_host48_shot_rejects_truncated_or_non_png_payload(self) -> None:
+        cases = (b"not-a-png" * 700, b"\x89PNG\r\n\x1a\n" + b"s" * 200)
+        mod = _load_runner()
+        for payload in cases:
+            body = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload
+            port, shutdown = self._serve_payload(body)
+            try:
+                client = mod.GyroMagClient("127.0.0.1", port, "tok", timeout=2.0, max_consec_fail=99)
+                with tempfile.TemporaryDirectory() as td:
+                    dest = Path(td) / "shot.png"
+                    self.assertEqual(client.shot(dest), 200)
+                    self.assertFalse(dest.exists())
+            finally:
+                shutdown()
+
+    def test_host48_pull_klog_keeps_prior_chunks_on_final_connection_drop(self) -> None:
+        mod = _load_runner()
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "klog.txt"
+            calls = 0
+
+            def fake_open(req, timeout=None):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return contextlib.nullcontext(
+                        SimpleNamespace(status=200, read=lambda: b"first", headers={"X-Zizhan-Next-Seq": "2"})
+                    )
+                raise http.client.IncompleteRead(b"partial")
+
+            saved_open = mod.OPENER.open
+            mod.OPENER.open = fake_open
+            try:
+                client = mod.GyroMagClient("127.0.0.1", 1, "tok")
+                self.assertEqual(client.pull_klog(dest), 5)
+                self.assertEqual(dest.read_bytes(), b"first")
+            finally:
+                mod.OPENER.open = saved_open
 
 
 if __name__ == "__main__":

@@ -16,11 +16,13 @@ Safety invariants:
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.util
 import inspect
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -28,6 +30,25 @@ import urllib.request
 
 WT = Path(__file__).resolve().parents[3]
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _write_json_atomic(path: Path, obj: object) -> None:
+    """Same-directory temp file + os.replace: a kill/timeout mid-write never leaves a truncated summary."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def default_src_root() -> Path:
@@ -68,12 +89,21 @@ class GyroMagClient:
         )
         try:
             with OPENER.open(r, timeout=timeout or self.timeout) as resp:
-                self.consec_fail = 0
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as e:
+                status, body = resp.status, resp.read()
+            # A response only counts as a success after the full body arrives: resetting the
+            # breaker when the headers arrive would hide a device that always drops mid-body.
             self.consec_fail = 0
-            return e.code, e.read()
-        except OSError as e:
+            return status, body
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except (OSError, http.client.HTTPException):
+                body = b""
+            self.consec_fail = 0
+            return e.code, body
+        except (OSError, http.client.HTTPException) as e:
+            # IncompleteRead / BadStatusLine / ... are not OSError, but still mean the
+            # connection failed and must feed the circuit breaker instead of crashing the wave.
             self.consec_fail += 1
             if check_breaker and self.consec_fail >= self.max_consec_fail:
                 raise RuntimeError(f"circuit_breaker:{self.consec_fail}_consecutive_connection_failures:{e}") from e
@@ -112,7 +142,7 @@ class GyroMagClient:
     def shot(self, dest: Path, *, scale: int = 2) -> int:
         q = urllib.parse.urlencode({"panel": "inner", "scale": str(scale), "format": "png"})
         c, data = self.req("GET", f"/api/screenshot?{q}", timeout=20.0)
-        if c == 200 and len(data) > 512:
+        if c == 200 and data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 1024:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
         return c
@@ -136,7 +166,7 @@ class GyroMagClient:
                 with OPENER.open(req, timeout=15.0) as resp:
                     raw = resp.read()
                     next_seq_hdr = resp.headers.get("X-Zizhan-Next-Seq")
-            except Exception:
+            except (OSError, http.client.HTTPException):
                 break
             if not raw:
                 break
@@ -257,10 +287,56 @@ def run_wave_gyromag2(
     rediscover=None,
     strict_compositor_stall: bool = True,
 ) -> dict:
+    """Run the wave; an unexpected runner error still leaves an explicit FAIL `summary.json` (never stale/missing)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     shots = out_dir / "shots"
     shots.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
+    partial = {
+        "schema": "zizhan-wave-gyromag2-v1",
+        "sample_sec": sample_sec,
+        "sleep_s": sleep_s,
+        "strict_compositor_stall": bool(strict_compositor_stall),
+        "shots": sorted(p.name for p in shots.iterdir() if p.is_file()),
+    }
+    try:
+        return _run_wave_gyromag2_steps(
+            client,
+            out_dir,
+            partial,
+            sample_sec=sample_sec,
+            sleep_s=sleep_s,
+            initial_wait_s=initial_wait_s,
+            reboot_android=reboot_android,
+            rediscover=rediscover,
+            strict_compositor_stall=strict_compositor_stall,
+            t0=t0,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed with a written verdict
+        reason = f"runner_error:{type(exc).__name__}"
+        partial["error"] = repr(exc)
+        partial["verdict"] = "FAIL"
+        partial["failure_reasons"] = [reason]
+        partial["shots"] = sorted(p.name for p in shots.iterdir() if p.is_file())
+        _write_json_atomic(out_dir / "summary.json", partial)
+        return partial
+
+
+def _run_wave_gyromag2_steps(
+    client: GyroMagClient,
+    out_dir: Path,
+    summary: dict,
+    *,
+    sample_sec: int,
+    sleep_s: int,
+    initial_wait_s: float,
+    reboot_android: bool,
+    rediscover,
+    strict_compositor_stall: bool,
+    t0: float,
+) -> dict:
+    shots = out_dir / "shots"
+    shots.mkdir(parents=True, exist_ok=True)
 
     st0 = wait_debugd_ready(client, initial_wait_s=initial_wait_s, rediscover=rediscover)
     if not st0.get("ok"):
@@ -292,6 +368,7 @@ def run_wave_gyromag2(
     client.shot(shots / "03-sensors40-done.png")
 
     klog_bytes = client.pull_klog(out_dir / "klog.txt")
+    summary["shots"] = sorted(p.name for p in shots.iterdir() if p.is_file())
     zctl = load_zctl()
     verify = call_verify_wave_dir(zctl, out_dir, strict_compositor_stall=strict_compositor_stall)
     stall_failed, stall_reason, guard_telemetry = compositor_stall_gate(verify, strict_compositor_stall)
@@ -300,8 +377,7 @@ def run_wave_gyromag2(
     if verify_verdict not in ("PASS", "PASS_WITH_WARNINGS"):
         failure_reasons.insert(0, f"verify_verdict:{verify_verdict}")
 
-    summary = {
-        "schema": "zizhan-wave-gyromag2-v1",
+    summary.update({
         "elapsed_s": round(time.monotonic() - t0, 2),
         "sample_sec": sample_sec,
         "sleep_s": sleep_s,
@@ -312,8 +388,8 @@ def run_wave_gyromag2(
         **guard_telemetry,
         "verdict": "FAIL" if stall_failed else verify_verdict,
         "failure_reasons": failure_reasons,
-    }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    })
+    _write_json_atomic(out_dir / "summary.json", summary)
     if reboot_android:
         client.reboot_android()
     return summary

@@ -1252,7 +1252,10 @@ def analyze_png_screenshot(data: bytes) -> dict[str, Any]:
     }
 
 
-def parse_arp_oui_candidates(arp_text: str, oui_prefixes: Sequence[str] = ("0:3:7f:", "00:03:7f:")) -> list[str]:
+def parse_arp_oui_candidates(
+    arp_text: str,
+    oui_prefixes: Sequence[str] = ("0:3:7f:", "00:03:7f:", "2:3:7f:", "02:03:7f:"),
+) -> list[str]:
     """Extract RFC1918 IPv4 candidates matching Qualcomm ath11k OUI, sorted newest-DHCP-first."""
     found: set[str] = set()
     for line in arp_text.splitlines():

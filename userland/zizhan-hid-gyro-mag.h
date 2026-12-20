@@ -193,12 +193,43 @@ static inline int zizhan_hid_edge_tip_legacy_enabled(const char *bootargs)
     return 0;
 }
 
-#define ZIZHAN_SB_ORIENT_READY_NOTIFY "dev.unixnu.zizhan.sb_orient_ready"
+#define ZIZHAN_SB_ORIENT_READY_NOTIFY     "dev.unixnu.zizhan.sb_orient_ready"
+#define ZIZHAN_HID_LAST_TILTED_NOTIFY     "dev.unixnu.zizhan.hid_last_tilted_ori"
+#define ZIZHAN_SB_REASSERT_ORIENT_NOTIFY  "dev.unixnu.zizhan.sb_reassert_orient"
 
-/* Phase 101C (OBS-15): Deterministic unfolded cold-boot seed handshake state machine.
- * Prevents CoreMotion CLOrientationNotifier deduplication (via 5 -> 60ms -> 4 transition when
- * SpringBoard posts dev.unixnu.zizhan.sb_orient_ready) and permanently yields once any real
- * gravity tilt (1..4) is observed or whenever the phone is folded (lid_closed != 0). */
+/* Phase 102 (OBS-15): Gyroscope angular-rate motion gate during casual pickup / hand swing.
+ * Default ON: pauses orientation candidate debounce while |gx|+|gy|+|gz| > 75 deg/s (within 250 ms
+ * freshness window) so picking up the unfolded tablet does not false-trigger a 90-deg sideways flip.
+ * Explicit zizhan_orient_gyro_gate=0 restores ungated behavior. */
+#define ZIZHAN_ORIENT_GYRO_MAX_DPS  75.0
+#define ZIZHAN_ORIENT_GYRO_STALE_NS 250000000ULL
+
+static inline int zizhan_hid_orient_gyro_gate_enabled(const char *bootargs)
+{
+    char val[32];
+    if (zizhan_hid_bootarg_last_value(bootargs, "zizhan_orient_gyro_gate=", val, sizeof(val))) {
+        return strcmp(val, "0") == 0 ? 0 : 1;
+    }
+    return 1;
+}
+
+static inline int zizhan_orient_gyro_is_swinging(int gate_enabled,
+                                                 double gyro_l1_dps,
+                                                 uint64_t sample_ns,
+                                                 uint64_t last_gyro_ns)
+{
+    if (!gate_enabled || last_gyro_ns == 0ULL || sample_ns < last_gyro_ns) {
+        return 0;
+    }
+    if ((sample_ns - last_gyro_ns) > ZIZHAN_ORIENT_GYRO_STALE_NS) {
+        return 0;
+    }
+    return gyro_l1_dps > ZIZHAN_ORIENT_GYRO_MAX_DPS ? 1 : 0;
+}
+
+/* Phase 101C / 102 (OBS-15): Deterministic unfolded cold-boot seed & dropped-transition reassert
+ * handshake state machine. Prevents CoreMotion CLOrientationNotifier deduplication (via 5 -> 60ms -> target)
+ * and holds FaceUp/FaceDown briefly right after seed/reassert so SpringBoard completes rotation cleanly. */
 typedef struct {
     int seen_real_tilt;
     int handshakes_done;
@@ -232,11 +263,11 @@ static inline void zizhan_hid_seed_observe_tilt(ZizhanUnfoldedSeedState *st, int
 }
 
 /* Decide whether a FaceUp/FaceDown (5/6) transition should be briefly deferred right after a
- * handshake 5 -> 4 dispatch so SpringBoard completes rotation to wori=4 cleanly. Real tilts
- * (1..4) are NEVER suppressed. */
+ * handshake or SpringBoard reassert 5 -> target dispatch so SpringBoard finishes rotating cleanly.
+ * Real tilts (1..4) are NEVER suppressed and immediately clear hold_faceup_samples via observe_tilt. */
 static inline int zizhan_hid_seed_should_defer_flat(ZizhanUnfoldedSeedState *st, int now_held)
 {
-    if (!st || st->seen_real_tilt) {
+    if (!st) {
         return 0;
     }
     if ((now_held == 5 || now_held == 6) && st->hold_faceup_samples > 0u) {
@@ -379,13 +410,18 @@ static inline int zizhan_orient_filter_step(ZizhanOrientFilter *f, double x, dou
     const double az = z < 0.0 ? -z : z;
     const double norm2 = x * x + y * y + z * z;
     int now = 0;
-    if (norm2 < 0.49 || norm2 > 2.25) {
+    const double min_norm2 = low_tilt ? 0.72 : 0.49;
+    const double max_norm2 = low_tilt ? 1.32 : 2.25;
+    if (norm2 < min_norm2 || norm2 > max_norm2) {
+        if (low_tilt && f->stable > 0u) {
+            f->stable--;
+        }
         return f->current;
     }
     if (low_tilt) {
-        if (ay > 0.36 && ay > ax + 0.15) {
+        if (ay > 0.36 && ay > ax + 0.18) {
             now = y < 0.0 ? 1 : 2;
-        } else if (ax > 0.36 && ax > ay + 0.15) {
+        } else if (ax > 0.36 && ax > ay + 0.18) {
             now = x < 0.0 ? 3 : 4;
         } else if (az > 0.90) {
             now = z < 0.0 ? 5 : 6;
@@ -414,6 +450,25 @@ static inline int zizhan_orient_filter_step(ZizhanOrientFilter *f, double x, dou
         f->stable = 0;
     }
     return f->current;
+}
+
+static inline int zizhan_orient_filter_step_gated(ZizhanOrientFilter *f,
+                                                  double x,
+                                                  double y,
+                                                  double z,
+                                                  int low_tilt,
+                                                  int gyro_swinging)
+{
+    if (!f) {
+        return 0;
+    }
+    if (gyro_swinging) {
+        if (f->stable > 0u) {
+            f->stable--;
+        }
+        return f->current;
+    }
+    return zizhan_orient_filter_step(f, x, y, z, low_tilt);
 }
 
 #endif /* ZIZHAN_HID_GYRO_MAG_H */

@@ -152,6 +152,12 @@ static inline int zizhan_cover_orient_lock_step(int enabled, int lid_closed,
  * inner display sideways at wori=1 (1080x958). */
 #define ZIZHAN_FOLD_ORIENT_LOCK_FLAG "/private/var/mobile/Library/Preferences/com.zizhan.fold_orient_lock.flag"
 #define ZIZHAN_FOLD_LOCK1_CLEANED_FLAG "/private/var/mobile/Library/Preferences/.zizhan_fold_lock1_cleaned"
+#ifndef ZIZHAN_HID_LAST_TILTED_NOTIFY
+#define ZIZHAN_HID_LAST_TILTED_NOTIFY "dev.unixnu.zizhan.hid_last_tilted_ori"
+#endif
+#ifndef ZIZHAN_SB_REASSERT_ORIENT_NOTIFY
+#define ZIZHAN_SB_REASSERT_ORIENT_NOTIFY "dev.unixnu.zizhan.sb_reassert_orient"
+#endif
 
 /* Decide boot-time self-heal action on the first unfolded poll (lid_closed == 0):
  *  -1 = call [SBOrientationLockManager unlock], unlink fold flag, and create cleaned marker
@@ -213,6 +219,61 @@ static inline long zizhan_sb_orient_sync_target(int enabled,
         return 4L;
     }
     return 0;
+}
+
+/* Phase 102 (OBS-15): Reconcile dropped 22H374 SBTraitsEmbeddedDisplayPipelineManager orientation
+ * transitions (e.g. when active touch / Spotlight / CC deferred a 1..4 tilt transition right before
+ * touchd entered FaceUp=5, stranding SpringBoard sideways at wori=1/2) and window-tree split-brain
+ * against touchd's last tilted gravity orientation (1..4).
+ *
+ * Returns target orientation 1..4 for touchd to re-assert via 5 -> 60ms -> target, or 0 when clean.
+ * Never fires while folded, user-locked, presenting Control Center, or when a foreground app covers
+ * the Home Screen (respecting portrait-only / app-specific orientation masks). */
+static inline long zizhan_sb_reassert_target_orient(int enabled,
+                                                    int lid_closed,
+                                                    int is_user_locked,
+                                                    long cc_state,
+                                                    long active_ori,
+                                                    long home_win_ori,
+                                                    int home_win_visible,
+                                                    long sb_win_ori,
+                                                    long hid_last_tilted_ori,
+                                                    int boot_seed_done)
+{
+    if (!enabled || lid_closed != 0 || is_user_locked != 0 || cc_state > 0L) {
+        return 0L;
+    }
+    if (!home_win_visible && boot_seed_done) {
+        if (active_ori >= 1L && active_ori <= 4L &&
+            sb_win_ori >= 1L && sb_win_ori <= 4L &&
+            sb_win_ori != active_ori) {
+            return active_ori;
+        }
+        return 0L;
+    }
+    long want_ori = 0L;
+    if (hid_last_tilted_ori >= 1L && hid_last_tilted_ori <= 4L) {
+        want_ori = hid_last_tilted_ori;
+    } else if (!boot_seed_done) {
+        want_ori = 4L;
+    } else if (home_win_visible && home_win_ori >= 1L && home_win_ori <= 4L) {
+        want_ori = home_win_ori;
+    } else {
+        want_ori = active_ori;
+    }
+    if (want_ori < 1L || want_ori > 4L) {
+        return 0L;
+    }
+    if (active_ori != want_ori) {
+        return want_ori;
+    }
+    if (home_win_visible && home_win_ori >= 1L && home_win_ori <= 4L && home_win_ori != want_ori) {
+        return want_ori;
+    }
+    if (sb_win_ori >= 1L && sb_win_ori <= 4L && sb_win_ori != want_ori) {
+        return want_ori;
+    }
+    return 0L;
 }
 
 /* Phase 101A (OBS-14 alignment): Effective supported interface orientation mask for

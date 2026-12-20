@@ -270,6 +270,36 @@ int main(void) {
     assert(zizhan_hid_seed_should_fire(&st, 1, 0, 0) == 0);
     assert(zizhan_hid_seed_should_defer_flat(&st, 5) == 0);
 
-    printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry + DU-501 extremes + DU-531 typed compass + Phase101A/C seed/edge OK)\n");
+    /* Phase 102 (OBS-15): Post-tilt SpringBoard reassert holds FaceUp briefly until real tilt arrives */
+    st.hold_faceup_samples = 2u;
+    assert(zizhan_hid_seed_should_defer_flat(&st, 5) == 1);
+    assert(zizhan_hid_seed_should_defer_flat(&st, 4) == 0);
+    assert(zizhan_hid_seed_should_defer_flat(&st, 5) == 1);
+    assert(zizhan_hid_seed_should_defer_flat(&st, 5) == 0);
+
+    /* Phase 102 (OBS-15): Casual-pickup diagonal jerk & gyro swing rejection */
+    assert(zizhan_hid_orient_gyro_gate_enabled(NULL) == 1);
+    assert(zizhan_hid_orient_gyro_gate_enabled("zizhan_orient_gyro_gate=0") == 0);
+    assert(zizhan_hid_orient_gyro_gate_enabled("zizhan_orient_gyro_gate=0 zizhan_orient_gyro_gate=1") == 1);
+    assert(zizhan_orient_gyro_is_swinging(1, 110.0, 200000000ULL, 100000000ULL) == 1);
+    assert(zizhan_orient_gyro_is_swinging(1, 40.0, 200000000ULL, 100000000ULL) == 0);
+    assert(zizhan_orient_gyro_is_swinging(1, 150.0, 500000000ULL, 100000000ULL) == 0); /* stale > 250ms never blocks */
+    assert(zizhan_orient_gyro_is_swinging(0, 150.0, 200000000ULL, 100000000ULL) == 0);
+
+    ZizhanOrientFilter of_pick = {0, 0, 0};
+    zizhan_orient_filter_seed(&of_pick, 4);
+    /* Casual diagonal pickup from klog-1530 (0.675, -0.576, -0.582: |x|-|y|=0.099 < 0.18) & 1.2g linear jerk rejected */
+    for (int i = 0; i < 25; ++i) {
+        assert(zizhan_orient_filter_step_gated(&of_pick, 0.675, -0.576, -0.582, 1, 0) == 4);
+        assert(zizhan_orient_filter_step_gated(&of_pick, 0.0, 0.85, -0.85, 1, 0) == 4); /* norm2=1.445 > 1.32 */
+        assert(zizhan_orient_filter_step_gated(&of_pick, 0.0, s25, -c25, 1, 1) == 4);   /* active hand swing > 75 dps */
+    }
+    /* Once hand stops swinging at 90 deg CW (0, +s25, -c25), switches cleanly to 2 in 12 samples */
+    for (int i = 0; i < 11; ++i) {
+        assert(zizhan_orient_filter_step_gated(&of_pick, 0.0, s25, -c25, 1, 0) == 4);
+    }
+    assert(zizhan_orient_filter_step_gated(&of_pick, 0.0, s25, -c25, 1, 0) == 2);
+
+    printf("PASS hid-gyro-mag host tests (10000-sample drift/clamp/symmetry + DU-501 extremes + DU-531 typed compass + Phase101A/C/102 seed/edge/pickup OK)\n");
     return 0;
 }

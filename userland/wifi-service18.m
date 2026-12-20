@@ -47,6 +47,21 @@ static struct pong_wifi_hold hold_state;
 static unsigned retry_ticks, test_ticks, next_probe, probe_attempts;
 static const char *lease_skip;
 static bool namer_diagnostics;
+static dispatch_source_t fast_timer;
+static unsigned fast_ticks;
+static bool fast_timer_armed;
+
+static void arm_fast_lease_poll(void)
+{
+    fast_ticks = 0;
+    if (fast_timer && !fast_timer_armed) {
+        fast_timer_armed = true;
+        dispatch_source_set_timer(fast_timer,
+            dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+            250 * NSEC_PER_MSEC,
+            40 * NSEC_PER_MSEC);
+    }
+}
 
 static void saved_network_diagnostics(void)
 {
@@ -475,6 +490,7 @@ static void tick(void)
         clear_repair("link ended");
         if (setup_session) { CFRelease(setup_session); setup_session = NULL; setup_ipv4_key = nil; }
         retry_ticks = 0; reported = false; system_setup = false;
+        arm_fast_lease_poll();
     }
     if (!up && phase == 3 && !cleanup_seen) {
         NSDictionary *global = read_state(@"State:/Network/Global/IPv4");
@@ -554,6 +570,38 @@ static void tick(void)
     }
 }
 
+/* Phase 102: 250 ms fast link/DHCP-ACK poller during initial 45 s boot window and link changes so
+ * en0 Setup: registration and live DHCP ACK route/DNS SCDynamicStore publication complete within
+ * <= 250 ms (lighting the top-right status-bar Wi-Fi bars without waiting 2-4 s on the slow timer).
+ * Parks itself at DISPATCH_TIME_FOREVER once steady so idle wakeups stay 0. */
+static void fast_lease_tick(void)
+{
+    bool ipv4 = false;
+    bool up = link_active(&ipv4);
+    if (up) {
+        if (!service && !setup_session && !system_setup && retry_ticks == 0) {
+            retry_ticks = 1;
+            configure_en0();
+        }
+        if (ipv4 && copy_value) {
+            struct pong_wifi_lease lease = {};
+            if (wifi_ioctl(PONG_WIFI_GET_LEASE, &lease) == 0 &&
+                lease.version == PONG_WIFI_LEASE_VERSION) {
+                recover_lease_options(lease);
+            }
+        }
+    }
+    ++fast_ticks;
+    const bool settled = (applied_sequence != 0) ||
+                         (lease_skip && !strcmp(lease_skip, "native route and DNS"));
+    if (fast_ticks >= 180u || (settled && fast_ticks >= 20u)) {
+        fast_timer_armed = false;
+        if (fast_timer) {
+            dispatch_source_set_timer(fast_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        }
+    }
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -596,6 +644,16 @@ int main(void)
         dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC, NSEC_PER_MSEC * 100);
         dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { tick(); } });
         dispatch_resume(timer);
+        fast_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (fast_timer) {
+            fast_timer_armed = true;
+            dispatch_source_set_timer(fast_timer,
+                dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+                250 * NSEC_PER_MSEC,
+                40 * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(fast_timer, ^{ @autoreleasepool { fast_lease_tick(); } });
+            dispatch_resume(fast_timer);
+        }
         dispatch_main();
     }
 }

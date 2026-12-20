@@ -56,6 +56,7 @@ def main():
         "compat-suite-routes.py",
         "zizhan-keychain18.py",
         "userland-c-runtime-audit.py",
+        "userland-audio-debugd-audit.py",
         "run-soak60.py",
         "sysctl-no-eagain.py",
         "zizhan-apns-proto.py",

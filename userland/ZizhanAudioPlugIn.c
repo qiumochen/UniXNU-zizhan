@@ -806,7 +806,7 @@ static AudioStreamBasicDescription format(UInt32 channels) {
     f.mChannelsPerFrame = channels; f.mBitsPerChannel = 32;
     return f;
 }
-#define REPLY(type, value) do { if (inDataSize < sizeof(type)) return kAudioHardwareBadPropertySizeError; *(type *)outData = (value); *outDataSize = sizeof(type); return 0; } while (0)
+#define REPLY(type, value) do { if (!outData || !outDataSize) { return kAudioHardwareIllegalOperationError; } if (inDataSize < sizeof(type)) { return kAudioHardwareBadPropertySizeError; } *(type *)outData = (value); *outDataSize = sizeof(type); return 0; } while (0)
 #define REPLY_STR(text) REPLY(CFStringRef, CFSTR(text))
 static UInt32 latencyFrames(void) {return gControl ? gControl->lead_frames : 2 * ZIZHAN_AUDIO_PERIOD_FRAMES;}
 
@@ -1084,12 +1084,17 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t 
 
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
                                     UInt32 qs, const void *q, UInt32 *size) {
+    if (!a || !size) {
+        return kAudioHardwareIllegalOperationError;
+    }
     // Conversion selectors read their input value even for a size query.
     // Give that path defined input rather than uninitialized stack bytes.
     UInt8 scratch[1024] = {0};
     UInt32 written = 0;
     OSStatus r = GetPropertyData(d, o, pid, a, qs, q, sizeof scratch, &written, scratch);
-    if (r == 0) *size = written;
+    if (r == 0) {
+        *size = written;
+    }
     return r;
 }
 
@@ -1122,6 +1127,9 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
 static OSStatus propertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
                              const void *q, UInt32 inDataSize, UInt32 *outDataSize, void *outData) {
     (void)d; (void)pid;
+    if (!a || !outDataSize || (inDataSize > 0u && !outData)) {
+        return kAudioHardwareIllegalOperationError;
+    }
     if (legacyThun() && o >= kSpeakerVolume) {
         return kAudioHardwareBadObjectError;
     }
@@ -1390,7 +1398,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 size,
     UInt32 *written, void *data) {
     OSStatus r=propertyData(d,o,pid,a,qs,q,size,written,data);
-    if(r) {
+    if(r && a) {
         static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
         static struct {AudioObjectID object;UInt32 selector,scope;OSStatus error;} seen[48];
         static unsigned count;

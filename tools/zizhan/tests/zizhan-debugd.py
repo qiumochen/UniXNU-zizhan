@@ -120,9 +120,11 @@ def main() -> None:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/favicon.ico", timeout=3) as fav_resp:
                 assert fav_resp.status == 204
 
-            def raw_http_status(payload: bytes) -> int:
+            def raw_http_status(payload: bytes, *, shutdown_wr: bool = False) -> int:
                 with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
                     s.sendall(payload)
+                    if shutdown_wr:
+                        s.shutdown(socket.SHUT_WR)
                     resp = s.recv(1024)
                 first = resp.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
                 return int(first.split()[1])
@@ -148,6 +150,11 @@ def main() -> None:
             assert raw_http_status(
                 b"GET /api/status?pad=" + (b"A" * 1100) + b"&token=" + token.encode("ascii") + b" HTTP/1.1\r\n\r\n"
             ) == 414
+            # Task51-2: malformed first line without CRLF (half-closed) MUST return 400 bad_http_header cleanly.
+            assert raw_http_status(
+                b"GET /api/status HTTP/1.1\nHost: x\n\n",
+                shutdown_wr=True,
+            ) == 400
             # 3a-adv4: Negative ms parameter MUST clamp safely and return 200
             neg_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/input?op=tap&x=10&y=20&ms=-5",

@@ -15,8 +15,8 @@
  * first and then releases the backing object; both steps must succeed.
  * Up to NativeAdrenoClientMaxObjects live objects and the execbuf's own eight-job limit apply. */
 enum : size_t {NativeAdrenoClientMaxObjects=4096};
-/* Pong: one isolated VA/queue window for each selected Metal process (Phase 89: 36 slots). */
-enum : unsigned {NativeAdrenoMaxClients=36};
+/* Pong: one isolated VA/queue window for each selected Metal process (UAT-19: 34 slots). */
+enum : unsigned {NativeAdrenoMaxClients=34};
 class NativeAdrenoUserClient final {
     struct Queue {uint32_t id=0;bool active=false;};
     struct Entry {

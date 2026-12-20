@@ -154,6 +154,8 @@ def check_u02_m2v_and_frontend_portable() -> None:
     assert "- (id)architecture {" in frontend_mm
     assert "0x1000013, 0x51" in frontend_mm
     assert "- (uint64_t)recommendedMaxWorkingSetSize {" in frontend_mm
+    assert "static bool deviceAnswerFallback(" in frontend_mm
+    assert 'if(!deviceAnswerFallback(name,kind,&value)) {' in frontend_mm
 
     c_src = r"""
 #include <assert.h>
@@ -329,6 +331,13 @@ static AllocRow alloc_row(void) {
 
 @interface NSObject (NBTestRenderBarrier)
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
+- (NSUInteger)gpuCoreCount;
+- (NSUInteger)maxVertexAmplificationCount;
+- (NSUInteger)maxComputeThreadgroupMemory;
+- (BOOL)isLargeMRTSupported;
+- (BOOL)supportsComputeCompressedTextureWrite;
+- (BOOL)supportsConditionalLoadStore;
+- (BOOL)supportsExtendedXR10Formats;
 @end
 
 struct NmbDevice { int dummy; };
@@ -356,6 +365,21 @@ struct NmbCommandBuffer {
 };
 
 static bool g_fail_next_commit = false;
+static bool g_runtime_answers = false;
+static bool g_include_unhandled = false;
+
+struct MockAnswerSpec { const char *name; uint32_t kind; };
+static const MockAnswerSpec kMockAnswers[] = {
+    {"gpuCoreCount", NMB_ANSWER_COUNT},
+    {"maxVertexAmplificationCount", NMB_ANSWER_COUNT},
+    {"maxComputeThreadgroupMemory", NMB_ANSWER_COUNT},
+    {"isLargeMRTSupported", NMB_ANSWER_FLAG},
+    {"supportsComputeCompressedTextureWrite", NMB_ANSWER_FLAG},
+    {"supportsConditionalLoadStore", NMB_ANSWER_FLAG},
+    {"maxThreadgroupMemoryLength", NMB_ANSWER_COUNT},
+    {"supportsExtendedXR10Formats", NMB_ANSWER_FLAG},
+    {"zizhanUnansweredProbe", NMB_ANSWER_COUNT},
+};
 
 extern "C" {
 const char *nmb_last_error(void) { return "mock error"; }
@@ -367,8 +391,38 @@ bool nmb_device_work_stats(const NmbDevice *, uint64_t out[10]) { memset(out, 0,
 bool nmb_device_shader_cache_stats(const NmbDevice *, NmbShaderCacheStats *s) { memset(s, 0, sizeof(*s)); return true; }
 size_t nmb_last_warning(char *out, size_t sz) { if (sz) { out[0] = 0; } return 0; }
 bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]) { out[0] = 1024; out[1] = 1024; out[2] = 64; return true; }
-const char *nmb_device_answer_selector(size_t, uint32_t *) { return nullptr; }
-bool nmb_device_answer(const NmbDevice *, const char *, uint64_t, uint64_t *) { return false; }
+const char *nmb_device_answer_selector(size_t idx, uint32_t *kind) {
+    const size_t n = sizeof(kMockAnswers) / sizeof(kMockAnswers[0]) - (g_include_unhandled ? 0u : 1u);
+    if (idx >= n) {
+        return nullptr;
+    }
+    if (kind) {
+        *kind = kMockAnswers[idx].kind;
+    }
+    return kMockAnswers[idx].name;
+}
+bool nmb_device_answer(const NmbDevice *, const char *sel, uint64_t, uint64_t *out) {
+    if (!sel || !out) {
+        return false;
+    }
+    if (!strcmp(sel, "maxThreadgroupMemoryLength")) {
+        *out = 32768;
+        return true;
+    }
+    if (!strcmp(sel, "supportsExtendedXR10Formats")) {
+        *out = 1;
+        return true;
+    }
+    if (g_runtime_answers) {
+        if (!strcmp(sel, "gpuCoreCount")) { *out = 4; return true; }
+        if (!strcmp(sel, "maxVertexAmplificationCount")) { *out = 2; return true; }
+        if (!strcmp(sel, "maxComputeThreadgroupMemory")) { *out = 65536; return true; }
+        if (!strcmp(sel, "isLargeMRTSupported")) { *out = 1; return true; }
+        if (!strcmp(sel, "supportsComputeCompressedTextureWrite")) { *out = 1; return true; }
+        if (!strcmp(sel, "supportsConditionalLoadStore")) { *out = 1; return true; }
+    }
+    return false;
+}
 size_t nmb_device_vendor_name(const NmbDevice *, char *out, size_t sz) { return (size_t)snprintf(out, sz, "Qualcomm"); }
 size_t nmb_device_family_waivers(const NmbDevice *, char *out, size_t sz) { if (sz) { out[0] = 0; } return 0; }
 uint64_t nmb_device_linear_bytes_per_row(const NmbDevice *, uint64_t, uint64_t w) { return w * 4; }
@@ -538,9 +592,38 @@ bool nmb_blit_generate_mipmaps(NmbEncoder *, NmbTexture *) { return true; }
 
 int main(void) {
     setenv("NMB_DEVICE_BASE_NSOBJECT", "1", 1);
+    g_runtime_answers = getenv("TEST_RUNTIME_ANSWERS") != nullptr;
+    g_include_unhandled = g_runtime_answers;
     @autoreleasepool {
         id<MTLDevice> dev = (id<MTLDevice>)native_bridge_metal_open("mock", nullptr, 1, nullptr);
         assert(dev != nil);
+
+        /* 0. UAT-17: honest fallbacks for the 6 unanswered Apple SPI device selectors, and runtime precedence. */
+        assert([dev respondsToSelector:@selector(gpuCoreCount)]);
+        assert([dev respondsToSelector:@selector(maxVertexAmplificationCount)]);
+        assert([dev respondsToSelector:@selector(maxComputeThreadgroupMemory)]);
+        assert([dev respondsToSelector:@selector(isLargeMRTSupported)]);
+        assert([dev respondsToSelector:@selector(supportsComputeCompressedTextureWrite)]);
+        assert([dev respondsToSelector:@selector(supportsConditionalLoadStore)]);
+        assert([dev maxThreadgroupMemoryLength] == 32768);
+        assert([(id)dev supportsExtendedXR10Formats] == NO);
+        if (g_runtime_answers) {
+            assert([(id)dev gpuCoreCount] == 4);
+            assert([(id)dev maxVertexAmplificationCount] == 2);
+            assert([(id)dev maxComputeThreadgroupMemory] == 65536);
+            assert([(id)dev isLargeMRTSupported] == YES);
+            assert([(id)dev supportsComputeCompressedTextureWrite] == YES);
+            assert([(id)dev supportsConditionalLoadStore] == YES);
+            assert(![dev respondsToSelector:sel_registerName("zizhanUnansweredProbe")]);
+        } else {
+            assert([(id)dev gpuCoreCount] == 1);
+            assert([(id)dev maxVertexAmplificationCount] == 1);
+            assert([(id)dev maxComputeThreadgroupMemory] == 32768);
+            assert([(id)dev isLargeMRTSupported] == NO);
+            assert([(id)dev supportsComputeCompressedTextureWrite] == NO);
+            assert([(id)dev supportsConditionalLoadStore] == NO);
+        }
+
         id<MTLCommandQueue> q = [dev newCommandQueue];
         assert(q != nil);
 
@@ -664,43 +747,45 @@ int main(void) {
         if (acct_on) {
             assert(base.underflow == 0 && base.refused == 0);
             @autoreleasepool {
-                id<MTLBuffer> b1 = [dev newBufferWithLength:(1u << 20) options:MTLResourceStorageModeShared];
+                @autoreleasepool {
+                    id<MTLBuffer> b1 = [dev newBufferWithLength:(1u << 20) options:MTLResourceStorageModeShared];
+                    AllocRow r = alloc_row();
+                    assert(r.live_k == base.live_k + 1024 && r.objs == base.objs + 1);
+                    uint8_t seed[64] = {};
+                    id<MTLBuffer> b2 = [dev newBufferWithBytes:seed length:sizeof seed options:MTLResourceStorageModeShared];
+                    (void)b2;
+                    r = alloc_row();
+                    assert(r.objs == base.objs + 2);
+                    MTLTextureDescriptor *t256 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                                    width:256 height:256 mipmapped:NO];
+                    id<MTLTexture> t1 = [dev newTextureWithDescriptor:t256];
+                    const AllocRow afterTex = alloc_row();
+                    assert(afterTex.objs == r.objs + 1 && afterTex.live_k == r.live_k + 256); /* 256*256*4 bytes */
+                    /* Views and textures over a buffer share their owner's memory: never charged again. */
+                    id<MTLTexture> view = [t1 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+                    id<MTLTexture> onBuf = [b1 newTextureWithDescriptor:t256 offset:0 bytesPerRow:1024];
+                    assert(view != nil && onBuf != nil);
+                    const AllocRow afterViews = alloc_row();
+                    assert(afterViews.live_k == afterTex.live_k && afterViews.objs == afterTex.objs);
+                    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+                    hd.size = 4u << 20;
+                    hd.storageMode = MTLStorageModeShared;
+                    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+                    assert(heap != nil);
+                    const AllocRow afterHeap = alloc_row();
+                    assert(afterHeap.live_k == afterViews.live_k + 4096 && afterHeap.objs == afterViews.objs + 1);
+                    /* A resource the heap places lives inside the heap's bytes. */
+                    id<MTLBuffer> hb = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                    assert(hb != nil && alloc_row().live_k == afterHeap.live_k);
+                    hb = nil;
+                    heap = nil;
+                    view = nil;
+                    onBuf = nil;
+                    t1 = nil;
+                    b2 = nil;
+                    b1 = nil;
+                }
                 AllocRow r = alloc_row();
-                assert(r.live_k == base.live_k + 1024 && r.objs == base.objs + 1);
-                uint8_t seed[64] = {};
-                id<MTLBuffer> b2 = [dev newBufferWithBytes:seed length:sizeof seed options:MTLResourceStorageModeShared];
-                (void)b2;
-                r = alloc_row();
-                assert(r.objs == base.objs + 2);
-                MTLTextureDescriptor *t256 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                                width:256 height:256 mipmapped:NO];
-                id<MTLTexture> t1 = [dev newTextureWithDescriptor:t256];
-                const AllocRow afterTex = alloc_row();
-                assert(afterTex.objs == r.objs + 1 && afterTex.live_k == r.live_k + 256); /* 256*256*4 bytes */
-                /* Views and textures over a buffer share their owner's memory: never charged again. */
-                id<MTLTexture> view = [t1 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
-                id<MTLTexture> onBuf = [b1 newTextureWithDescriptor:t256 offset:0 bytesPerRow:1024];
-                assert(view != nil && onBuf != nil);
-                const AllocRow afterViews = alloc_row();
-                assert(afterViews.live_k == afterTex.live_k && afterViews.objs == afterTex.objs);
-                MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
-                hd.size = 4u << 20;
-                hd.storageMode = MTLStorageModeShared;
-                id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
-                assert(heap != nil);
-                const AllocRow afterHeap = alloc_row();
-                assert(afterHeap.live_k == afterViews.live_k + 4096 && afterHeap.objs == afterViews.objs + 1);
-                /* A resource the heap places lives inside the heap's bytes. */
-                id<MTLBuffer> hb = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
-                assert(hb != nil && alloc_row().live_k == afterHeap.live_k);
-                hb = nil;
-                heap = nil;
-                view = nil;
-                onBuf = nil;
-                t1 = nil;
-                b2 = nil;
-                b1 = nil;
-                r = alloc_row();
                 assert(r.live_k == base.live_k && r.objs == base.objs && r.underflow == 0);
                 assert(r.peak_k >= base.live_k + 1024 + 256 + 4096);
                 /* The 32 MiB staircase: a 40 MiB buffer crosses step 1 and logs once (checked on stderr by the host). */
@@ -729,6 +814,9 @@ int main(void) {
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-Wmisleading-indentation",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
             "-Wno-unknown-warning-option",
             "-Wno-c99-designator",
             "-Wno-reorder-init-list",
@@ -746,15 +834,22 @@ int main(void) {
             "-o", str(bin_p),
         ]
         subprocess.run(cmd, check=True, timeout=45)
-        # Default (accounting off, the shipped behaviour), then Host Task #38 accounting on.
-        env_off = {k: v for k, v in os.environ.items() if k != "ZIZHAN_METAL_ALLOC_ACCOUNT"}
+        # Default (accounting off, the shipped behaviour), then Host Task #38 accounting on,
+        # then UAT-17 runtime-precedence + unhandled-selector diagnostic check.
+        env_off = {k: v for k, v in os.environ.items() if k not in ("ZIZHAN_METAL_ALLOC_ACCOUNT", "TEST_RUNTIME_ANSWERS")}
+        env_off["ASAN_OPTIONS"] = "detect_leaks=0"
         off = subprocess.run([str(bin_p)], check=True, timeout=15, env=env_off, capture_output=True, text=True)
         assert "ZizhanMetal alloc-account" not in off.stderr, "alloc accounting must log nothing by default"
+        assert "no device answer" not in off.stderr, f"UAT-17 fallbacks must suppress startup no-device-answer noise: {off.stderr}"
         env_on = dict(env_off, ZIZHAN_METAL_ALLOC_ACCOUNT="1")
         on = subprocess.run([str(bin_p)], check=True, timeout=15, env=env_on, capture_output=True, text=True)
         assert "ZizhanMetal alloc-account: enabled (env)" in on.stderr, on.stderr[-400:]
         assert "ZizhanMetal alloc-account: step=1 " in on.stderr, "40 MiB buffer must log the first 32 MiB step"
         assert "underflow=0" in on.stderr and "underflow=1" not in on.stderr
+        assert "no device answer" not in on.stderr, on.stderr[-400:]
+        env_rt = dict(env_off, TEST_RUNTIME_ANSWERS="1")
+        rt = subprocess.run([str(bin_p)], check=True, timeout=15, env=env_rt, capture_output=True, text=True)
+        assert "native-metal: no device answer:" in rt.stderr, "unknown unanswered selector must still log diagnostic"
 
 
 # ---------------------------------------------------------------- 0006 pressure drain

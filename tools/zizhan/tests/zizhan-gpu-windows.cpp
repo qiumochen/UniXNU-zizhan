@@ -31,15 +31,16 @@ static void check_layout(void)
         assert((kWindows[i].start & ((16ull << 20) - 1ull)) == 0);
         assert((kWindows[i].bytes & ((16ull << 20) - 1ull)) == 0);
     }
-    // backboardd recorded peak 367 MiB keeps >= 1.56x (+209 MiB) headroom at 576 MiB (DU-176 Plan A).
-    assert(kWindows[0].bytes == (576ull << 20) && kWindows[0].bytes > (367ull << 20) + (192ull << 20));
+    // backboardd recorded peak 367 MiB keeps >= 1.74x (+273 MiB) headroom at 640 MiB (UAT-19 restore).
+    assert(kSlots == 34);
+    assert(kWindows[0].bytes == (640ull << 20) && kWindows[0].bytes > (367ull << 20) + (256ull << 20));
     // 12-02 klog peaks must fit with headroom in the windows the clients now search first.
     assert(kWindows[1].bytes == (512ull << 20) && kWindows[1].bytes > (254ull << 20) + (128ull << 20));   // WebKit GPU (512 MiB)
     assert(kWindows[2].bytes == (256ull << 20) && kWindows[2].bytes > 2ull * (126ull << 20));             // SBRendererService (256 MiB > 1.40x peak 182 MiB)
     // DU-176 Plan A: dedicated 384 MiB slot 3 for Maps (Phase 85 peak 255/256 MiB) + 256 MiB slot 4 for Photos.
     assert(kWindows[3].bytes == (384ull << 20) && kWindows[3].bytes > (255ull << 20) + (128ull << 20));
     assert(kWindows[4].bytes == (256ull << 20));
-    // Phase 89 + DU-176 tier invariants: 0..7 >= 128 MiB, 8..13 == 64 MiB, 14..21 == 48 MiB, 22..35 == 32 MiB.
+    // Phase 89 + DU-176 + UAT-19 tier invariants: 0..7 >= 128 MiB, 8..13 == 64 MiB, 14..21 == 48 MiB, 22..33 == 32 MiB.
     for (unsigned i = 0; i < kSlots; ++i) {
         if (i < 8) {
             assert(kWindows[i].bytes >= (128ull << 20));
@@ -156,7 +157,7 @@ static void check_pick(void)
     for (unsigned s = 8; s < 14; ++s) {
         assert(take("WeChat", taken) == s);
     }
-    // KindLight takes 8x 48 MiB slots (14..21), KindDaemon takes 14x 32 MiB slots (22..35).
+    // KindLight takes 8x 48 MiB slots (14..21), KindDaemon takes 12x 32 MiB slots (22..33).
     for (unsigned s = 14; s < 22; ++s) {
         assert(take("Contacts", taken) == s);
     }
@@ -306,7 +307,7 @@ static void check_slot_churn_and_crash_reclaim(void)
 
 static void check_du260_oom_degradation_priority(void)
 {
-    /* DU-260: Under 36-client full-slot saturation + sudden large-texture pressure,
+    /* DU-260: Under 34-client full-slot saturation + sudden large-texture pressure,
      * critical UI/compositor clients (backboardd, WebKit.GPU, SBRendererService, SpringBoard)
      * MUST retain their high-capacity slots while KindLight/KindDaemon stay confined
      * to 48/32 MiB light slots and cleanly yield slots on eviction. */
@@ -318,11 +319,11 @@ static void check_du260_oom_degradation_priority(void)
     const unsigned s_photos = take("Photos", taken);
     const unsigned s_sp = take("SpringBoard", taken);
     assert(s_bb == 0 && s_wk == 1 && s_sb == 2 && s_wk2 == 4 && s_photos == 3 && s_sp == 5);
-    assert(kWindows[s_bb].bytes == (576ull << 20) && kWindows[s_wk].bytes == (512ull << 20) &&
+    assert(kWindows[s_bb].bytes == (640ull << 20) && kWindows[s_wk].bytes == (512ull << 20) &&
            kWindows[s_sb].bytes == (256ull << 20) && kWindows[s_wk2].bytes == (256ull << 20) &&
            kWindows[s_photos].bytes == (384ull << 20) && kWindows[s_sp].bytes == (128ull << 20));
 
-    /* Fill remaining 2x 128 MiB + 6x 64 MiB foreground + 8x 48 MiB KindLight + 14x 32 MiB KindDaemon */
+    /* Fill remaining 2x 128 MiB + 6x 64 MiB foreground + 8x 48 MiB KindLight + 12x 32 MiB KindDaemon */
     unsigned light_slots[kSlots];
     unsigned n_light = 0;
     for (unsigned i = 0; i < 2; ++i) {
@@ -338,12 +339,12 @@ static void check_du260_oom_degradation_priority(void)
         assert(sl != kNone && kWindows[sl].bytes == (48ull << 20));
         light_slots[n_light++] = sl;
     }
-    for (unsigned i = 0; i < 14; ++i) {
+    for (unsigned i = 0; i < 12; ++i) {
         const unsigned sd = take("FitnessWidget", taken);
         assert(sd != kNone && kWindows[sd].bytes == (32ull << 20));
         light_slots[n_light++] = sd;
     }
-    /* All 36 slots saturated: extra low-priority daemon must be denied (kNone), never displacing UI */
+    /* All 34 slots saturated: extra low-priority daemon must be denied (kNone), never displacing UI */
     assert(take("Spotlight", taken) == kNone);
     assert(taken[s_bb] && taken[s_wk] && taken[s_sb] && taken[s_wk2] && taken[s_photos] && taken[s_sp]);
 
@@ -533,7 +534,7 @@ static void check_phase89_gate3_30_clients_zero_refusal(void)
     assert(s_cam == 13 && kWindows[s_cam].bytes == (64ull << 20));
     assert(s_photos == 4 && kWindows[s_photos].bytes == (256ull << 20));
 
-    // Maps lands in dedicated 384 MiB slot 3 with 5 free daemon slots remaining (30/36 -> 31/36)!
+    // Maps lands in dedicated 384 MiB slot 3 with 3 free daemon slots remaining (30/34 -> 31/34)!
     const unsigned s_maps = take("Maps", taken);
     assert(s_maps == 3 && kWindows[s_maps].bytes == (384ull << 20));
     unsigned free_cnt = 0;
@@ -542,13 +543,13 @@ static void check_phase89_gate3_30_clients_zero_refusal(void)
             ++free_cnt;
         }
     }
-    assert(free_cnt == 5);
+    assert(free_cnt == 3);
 }
 
-// DU-176 Plan A dedicated regression: 15-App concurrent residency + 50-round revisit churn.
-// Verifies Maps ALWAYS receives 384 MiB (slot 3), Photos ALWAYS receives 256 MiB (slot 4),
-// secondary WebKit GPU spills to slot 4 before touching Maps's slot 3, Camera/WidgetRenderer/
-// SpringBoard/backboardd/SBRendererService/KindDaemon all stay non-regressed with zero overflows.
+// DU-176 Plan A + UAT-19 dedicated regression: 15-App concurrent residency + 50-round revisit churn.
+// Verifies backboardd ALWAYS receives restored 640 MiB (slot 0), Maps ALWAYS receives 384 MiB (slot 3),
+// Photos ALWAYS receives 256 MiB (slot 4), secondary WebKit GPU spills to slot 4 before touching Maps's
+// slot 3, and Camera/WidgetRenderer/SpringBoard/SBRendererService/KindDaemon stay non-regressed.
 static void check_du176_maps_384m_apps15_revisit_zero_degradation(void)
 {
     bool taken[kSlots] = {};
@@ -557,7 +558,7 @@ static void check_du176_maps_384m_apps15_revisit_zero_degradation(void)
     const unsigned s_wr = take("WidgetRenderer_Defa", taken);
     const unsigned s_rend = take("SBRendererService", taken);
     const unsigned s_wk = take("com.apple.WebKit.GP", taken);
-    assert(s_bb == 0 && kWindows[s_bb].bytes == (576ull << 20));
+    assert(s_bb == 0 && kWindows[s_bb].bytes == (640ull << 20));
     assert(s_sb == 5 && kWindows[s_sb].bytes == (128ull << 20));
     assert(s_wr == 6 && kWindows[s_wr].bytes == (128ull << 20));
     assert(s_rend == 2 && kWindows[s_rend].bytes == (256ull << 20));
@@ -567,7 +568,7 @@ static void check_du176_maps_384m_apps15_revisit_zero_degradation(void)
     const unsigned s_cam = take("Camera", taken);
     assert(s_cam == 7 && kWindows[s_cam].bytes == (128ull << 20));
 
-    // Resident daemons stay confined to 32 MiB KindDaemon slots 22..35.
+    // Resident daemons stay confined to 32 MiB KindDaemon slots 22..33.
     const char *daemons[] = {"cameracaptured", "PhotosPosterProvide", "PhotosReliveWidget",
                              "FitnessWidget", "com.apple.MapKit.Sn", "mediaplaybackd", "MediaRemoteUI"};
     for (const char *nm : daemons) {
@@ -631,7 +632,7 @@ static void check_du176_maps_384m_apps15_revisit_zero_degradation(void)
         assert(s_photos == 4 && kWindows[s_photos].bytes == (256ull << 20));
     }
 
-    // Still 7 free daemon slots (29/36 occupied): extra stock utilities & daemons succeed with zero refusal.
+    // Still 5 free daemon slots (29/34 occupied): extra stock utilities & daemons succeed with zero refusal.
     const unsigned s_inst = take("ZizhanInstaller", taken);
     const unsigned s_compat = take("ZizhanCompatSuite", taken);
     assert(s_inst >= 22 && kWindows[s_inst].bytes == (32ull << 20));
@@ -842,8 +843,8 @@ int main(void)
     check_live_window_alloc_free_realloc();
     check_live_window_watermarks_once();
     check_live_window_underflow_and_zero_window();
-    puts("PASS zizhan-gpu-windows: 36 disjoint 32-bit windows (576/512/256/384/256/3x128/6x64/8x48/14x32 MiB), "
-         "DU-176 Plan A Maps -> 384 MiB + Photos -> 256 MiB + 50-round 15-App revisit churn + "
+    puts("PASS zizhan-gpu-windows: 34 disjoint 32-bit windows (640/512/256/384/256/3x128/6x64/8x48/12x32 MiB), "
+         "UAT-19 backboardd -> 640 MiB + DU-176 Plan A Maps -> 384 MiB + Photos -> 256 MiB + 50-round 15-App revisit churn + "
          "1000-step churn + DU-260 OOM priority + Gate #3 30-client zero-refusal, "
          "WidgetRenderer -> 128 MiB, WebKit GPU -> 512 MiB, SBRendererService -> 256 MiB, "
          "LiveWindow live/peak split + one-shot 50/75/90/100 watermarks + underflow/zero-window safety");

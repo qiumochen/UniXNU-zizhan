@@ -166,6 +166,10 @@ static bool extract_zip_to_dir(NSString *ipaPath, NSString *destDir, NSString **
             }
             break;
         }
+        /* UAT-58: Skip incompatible WatchKit companion stubs during streaming extraction. */
+        if (zizhan_ipa_is_watch_stub_relpath(cleanRel) != 0) {
+            continue;
+        }
         NSString *rel = [NSString stringWithUTF8String:cleanRel];
         if (!rel.length) {
             ok = false;
@@ -644,9 +648,57 @@ static int inspect_or_sign_macho_file(NSString *binPath, NSString *bundleId, BOO
         }
         return rc;
     }
+    /* UAT-54: Auto-inject LC_RPATH /usr/lib/swift into header padding when a thin arm64 Mach-O
+     * links @rpath/libswift*.dylib (e.g. sdk 27.1 SameBoy) and lacks /usr/lib/swift LC_RPATH. */
+    BOOL rpathInjected = NO;
+    if (rep.slice_offset == 0u &&
+        zizhan_macho_links_rpath_swift((const uint8_t *)data.bytes, data.length) != 0 &&
+        zizhan_macho_has_rpath((const uint8_t *)data.bytes, data.length, "/usr/lib/swift") == 0) {
+        const size_t hdrCap = data.length < 65536u ? data.length : 65536u;
+        uint8_t *hdrBuf = (uint8_t *)malloc(hdrCap);
+        if (hdrBuf != NULL) {
+            memcpy(hdrBuf, data.bytes, hdrCap);
+            int didInject = 0;
+            if (zizhan_macho_inject_rpath_inplace(hdrBuf, hdrCap, "/usr/lib/swift", &didInject) == ZIZHAN_IPA_OK &&
+                didInject != 0) {
+                const size_t hdrWriteLen = 32u + (size_t)zizhan_ipa_le32(hdrBuf + 20u);
+                if (hdrWriteLen <= hdrCap) {
+                    int rfd = open([binPath fileSystemRepresentation], O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+                    if (rfd >= 0) {
+                        size_t rw = 0u;
+                        bool writeOk = true;
+                        while (rw < hdrWriteLen) {
+                            ssize_t w = pwrite(rfd, hdrBuf + rw, hdrWriteLen - rw, (off_t)rw);
+                            if (w < 0 && errno == EINTR) {
+                                continue;
+                            }
+                            if (w <= 0) {
+                                writeOk = false;
+                                break;
+                            }
+                            rw += (size_t)w;
+                        }
+                        if (close(rfd) != 0) {
+                            writeOk = false;
+                        }
+                        if (writeOk) {
+                            rpathInjected = YES;
+                            NSData *reloaded = [NSData dataWithContentsOfFile:binPath options:NSDataReadingMappedIfSafe error:nil];
+                            if (reloaded) {
+                                data = reloaded;
+                                (void)zizhan_macho_inspect((const uint8_t *)data.bytes, data.length, &rep);
+                            }
+                        }
+                    }
+                }
+            }
+            free(hdrBuf);
+        }
+    }
     const bool identMismatch = requireIdentMatch && bundleId.length &&
         zizhan_ipa_ident_mismatch(&rep, [bundleId UTF8String]);
-    const bool needResign = (!rep.has_code_sig) ||
+    const bool needResign = rpathInjected ||
+        (!rep.has_code_sig) ||
         identMismatch ||
         (!zizhan_macho_code_sig_valid_sample((const uint8_t *)data.bytes, data.length, &rep));
     if (needResign) {
@@ -1698,6 +1750,65 @@ static BOOL launch_bundle_id(NSString *bid) {
 - (BOOL)installIpaAtPath:(NSString *)ipaPath installedBundleOut:(NSString **)bundleOut errorMessage:(NSString **)errOut {
     pthread_mutex_lock(&gInstallerOpMutex);
     NSFileManager *fm = [NSFileManager defaultManager];
+
+    /* UAT-58: Pre-extract archive stat, ZIP/ZIP64 EOCD validation, and 2.5x+128MiB disk-space
+     * preflight BEFORE creating any staging directory so failures leave zero dirty leftovers. */
+    struct stat ipaSt;
+    if (!ipaPath.length || lstat([ipaPath fileSystemRepresentation], &ipaSt) != 0 ||
+        !S_ISREG(ipaSt.st_mode) || ipaSt.st_size < 22) {
+        pthread_mutex_unlock(&gInstallerOpMutex);
+        if (errOut) {
+            *errOut = @"IPA 文件缺失、非常规文件或体积异常";
+        }
+        return NO;
+    }
+    const uint64_t ipaBytes = (uint64_t)ipaSt.st_size;
+    const uint64_t freeBytes = installer_free_disk_bytes(@"/private/var/tmp");
+    uint64_t reqBytes = 0ull;
+    if (freeBytes != UINT64_MAX && zizhan_ipa_check_free_space(freeBytes, ipaBytes, &reqBytes) == 0) {
+        pthread_mutex_unlock(&gInstallerOpMutex);
+        if (errOut) {
+            *errOut = [NSString stringWithFormat:@"磁盘剩余空间不足（可用 %llu MiB，需要至少 %llu MiB）",
+                       (unsigned long long)(freeBytes / (1024ull * 1024ull)),
+                       (unsigned long long)(reqBytes / (1024ull * 1024ull))];
+        }
+        return NO;
+    }
+    {
+        const size_t tailWant = (ipaBytes > 65557ull) ? 65557u : (size_t)ipaBytes;
+        uint8_t *tailBuf = (uint8_t *)malloc(tailWant);
+        int zfd = open([ipaPath fileSystemRepresentation], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int eocdOk = 0;
+        if (tailBuf != NULL && zfd >= 0) {
+            size_t got = 0u;
+            const uint64_t startOff = ipaBytes - (uint64_t)tailWant;
+            while (got < tailWant) {
+                ssize_t r = pread(zfd, tailBuf + got, tailWant - got, (off_t)(startOff + (uint64_t)got));
+                if (r < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (r <= 0) {
+                    break;
+                }
+                got += (size_t)r;
+            }
+            if (got == tailWant) {
+                eocdOk = zizhan_ipa_validate_zip_eocd(tailBuf, tailWant, ipaBytes);
+            }
+        }
+        if (zfd >= 0) {
+            close(zfd);
+        }
+        free(tailBuf);
+        if (eocdOk == 0) {
+            pthread_mutex_unlock(&gInstallerOpMutex);
+            if (errOut) {
+                *errOut = @"IPA 归档尾部 EOCD/ZIP64 结构损坏或被截断，已拒绝解压";
+            }
+            return NO;
+        }
+    }
+
     NSString *stageRoot = [@"/private/var/tmp" stringByAppendingPathComponent:
                            [NSString stringWithFormat:@"zizhan-ipa-%@", [[NSUUID UUID] UUIDString]]];
     if (![fm createDirectoryAtPath:stageRoot withIntermediateDirectories:NO
@@ -1748,6 +1859,14 @@ static BOOL launch_bundle_id(NSString *bid) {
         return NO;
     }
     (void)chmod([appDir fileSystemRepresentation], 0755);
+    /* UAT-58: Remove any incompatible WatchOS companion stub directory inside staged .app. */
+    {
+        NSString *watchDir = [appDir stringByAppendingPathComponent:@"Watch"];
+        struct stat wSt;
+        if (lstat([watchDir fileSystemRepresentation], &wSt) == 0) {
+            (void)[fm removeItemAtPath:watchDir error:nil];
+        }
+    }
 
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appDir stringByAppendingPathComponent:@"Info.plist"]];
     NSString *bundleID = [info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? info[@"CFBundleIdentifier"] : nil;

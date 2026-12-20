@@ -81,12 +81,14 @@ LC_ENCRYPTION_INFO_64 = 0x2C
 LC_BUILD_VERSION = 0x32
 LC_LOAD_DYLIB = 0x0C
 LC_LOAD_WEAK_DYLIB = 0x80000018
+LC_RPATH = 0x8000001C
 LC_REEXPORT_DYLIB = 0x8000001F
 LC_LAZY_LOAD_DYLIB = 0x20
 
 CSMAGIC_SUPERBLOB = 0xFADE0CC0
 CSMAGIC_CODEDIRECTORY = 0xFADE0C02
 CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xFADE7171
+CSMAGIC_EMBEDDED_DER_ENTITLEMENTS = 0xFADE7172
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
@@ -223,7 +225,7 @@ def _peek_zip_magic(zf: zipfile.ZipFile, member: str) -> bytes:
 
 
 def _check_zip_safety(zf: zipfile.ZipFile) -> tuple[bool, str]:
-    """Validate every ZIP entry against path traversal and S_IFLNK symlinks before reading."""
+    """Validate every ZIP entry against path traversal, symlinks, and special device nodes before reading."""
     for zi in zf.infolist():
         fn = zi.filename
         if not fn or fn.startswith("/") or "\\" in fn or re.match(r"^[A-Za-z]:", fn):
@@ -236,7 +238,21 @@ def _check_zip_safety(zf: zipfile.ZipFile) -> tuple[bool, str]:
         unix_type = (zi.external_attr >> 16) & 0o170000
         if unix_type == 0o120000:
             return False, f"ZIP_SYMLINK_FORBIDDEN:{fn[:80]}"
+        if unix_type in (0o010000, 0o020000, 0o060000, 0o140000):
+            return False, f"ZIP_SPECIAL_NODE_FORBIDDEN:{fn[:80]}"
     return True, "ok"
+
+
+def check_disk_free_for_ipa(dst_dir: Path, ipa_bytes: int) -> tuple[bool, int, int]:
+    """Check free space on dst_dir against 2.5x archive size + 128 MiB headroom (UAT-58)."""
+    headroom = 128 * 1024 * 1024
+    required = (ipa_bytes * 2) + (ipa_bytes // 2) + headroom
+    probe = dst_dir
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    st = os.statvfs(str(probe))
+    avail = int(st.f_bavail) * int(st.f_frsize)
+    return (avail >= required), avail, required
 
 
 def _scan_macho64_cryptid(slice_data: bytes) -> int:
@@ -279,6 +295,7 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         "header_pad_bytes": 0,
         "entitlement_keys": [],
         "linked_dylibs": [],
+        "rpaths": [],
         "sdk_version": None,
         "platform": None,
         "non_ios_platform": None,
@@ -359,6 +376,7 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
     min_sect_off: int | None = None
     cs_range: tuple[int, int] | None = None
     dylibs: list[tuple[str, bool]] = []
+    rpaths: list[str] = []
 
     for _ in range(ncmds):
         if off + 8 > 32 + sizeofcmds:
@@ -399,6 +417,11 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
             sdk_raw = struct.unpack_from("<I", arm64_slice, off + 12)[0]
             if sdk_raw != 0 and res["sdk_version"] is None:
                 res["sdk_version"] = f"{(sdk_raw >> 16) & 0xFFFF}.{(sdk_raw >> 8) & 0xFF}.{sdk_raw & 0xFF}"
+        elif cmd == LC_RPATH and cmdsize >= 12:
+            str_off = struct.unpack_from("<I", arm64_slice, off + 8)[0]
+            if 12 <= str_off < cmdsize:
+                raw_rp = arm64_slice[off + str_off : off + cmdsize].split(b"\x00", 1)[0]
+                rpaths.append(raw_rp.decode("utf-8", errors="replace"))
         elif cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB) and cmdsize >= 24:
             str_off = struct.unpack_from("<I", arm64_slice, off + 8)[0]
             if 8 <= str_off < cmdsize:
@@ -459,7 +482,267 @@ def inspect_macho_bytes(data: bytes, relpath: str) -> dict[str, Any]:
         res["can_adhoc_sign_4k"] = (not res["is_fat"]) and (res["header_pad_bytes"] >= 16)
 
     res["linked_dylibs"] = [{"path": p, "weak": w} for p, w in dylibs]
+    res["rpaths"] = rpaths
     return res
+
+
+def _find_arm64_slice_span(data: bytes) -> tuple[int, int] | None:
+    """Return (offset, size) of the 64-bit arm64 slice in a Thin or Universal FAT Mach-O."""
+    if len(data) < 32:
+        return None
+    le_magic = struct.unpack_from("<I", data, 0)[0]
+    be_magic = struct.unpack_from(">I", data, 0)[0]
+    if le_magic == MH_MAGIC_64:
+        cputype = struct.unpack_from("<I", data, 4)[0]
+        return (0, len(data)) if cputype == CPU_TYPE_ARM64 else None
+    if be_magic in (FAT_MAGIC, FAT_MAGIC_64):
+        nfat = struct.unpack_from(">I", data, 4)[0]
+        entry_size = 20 if be_magic == FAT_MAGIC else 32
+        if nfat == 0 or nfat > 64 or 8 + nfat * entry_size > len(data):
+            return None
+        hdr_end = 8 + nfat * entry_size
+        pos = 8
+        for _ in range(nfat):
+            if be_magic == FAT_MAGIC:
+                cputype, _sub, offset, size, _ = struct.unpack_from(">IIIII", data, pos)
+            else:
+                cputype, _sub, offset, size, _, _ = struct.unpack_from(">IIQQII", data, pos)
+            pos += entry_size
+            if cputype == CPU_TYPE_ARM64:
+                if offset < hdr_end or size < 32 or offset + size > len(data):
+                    return None
+                if struct.unpack_from("<I", data, offset)[0] != MH_MAGIC_64:
+                    return None
+                return (offset, size)
+    return None
+
+
+def inject_macho_rpath_bytes(data: bytes, rpath: str = "/usr/lib/swift") -> tuple[bytes, bool, str]:
+    """Inject an 8-byte-aligned LC_RPATH into a 64-bit arm64 Mach-O header padding in-place (UAT-54).
+
+    Returns (new_bytes, injected, status_code) where status_code is one of:
+    INJECTED, ALREADY_PRESENT, NO_HEADER_SPACE, NOT_ARM64_MACHO, CORRUPT_MACHO.
+    On any error or insufficient padding, returns original `data` completely unmodified.
+    """
+    if not rpath or len(rpath.encode("utf-8")) > 256:
+        return data, False, "INVALID_RPATH"
+    span = _find_arm64_slice_span(data)
+    if span is None:
+        return data, False, "NOT_ARM64_MACHO"
+    slice_off, slice_len = span
+    sl = data[slice_off : slice_off + slice_len]
+    magic, cputype, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", sl, 0)
+    if magic != MH_MAGIC_64 or cputype != CPU_TYPE_ARM64 or ncmds > 4096 or 32 + sizeofcmds > slice_len:
+        return data, False, "CORRUPT_MACHO"
+
+    rpath_bytes = rpath.encode("utf-8")
+    off = 32
+    end = 32 + sizeofcmds
+    min_data_off = slice_len
+    for _ in range(ncmds):
+        if off + 8 > end:
+            return data, False, "CORRUPT_MACHO"
+        cmd, cmdsize = struct.unpack_from("<II", sl, off)
+        if cmdsize < 8 or off + cmdsize > end:
+            return data, False, "CORRUPT_MACHO"
+        if cmd == LC_RPATH and cmdsize >= 12:
+            str_off = struct.unpack_from("<I", sl, off + 8)[0]
+            if 12 <= str_off < cmdsize:
+                existing = sl[off + str_off : off + cmdsize].split(b"\x00", 1)[0]
+                if existing == rpath_bytes:
+                    return data, False, "ALREADY_PRESENT"
+        elif cmd == LC_SEGMENT_64 and cmdsize >= 72:
+            seg_fileoff, seg_filesize = struct.unpack_from("<QQ", sl, off + 40)
+            if seg_fileoff > 0 and seg_filesize > 0:
+                min_data_off = min(min_data_off, seg_fileoff)
+            nsects = struct.unpack_from("<I", sl, off + 64)[0]
+            if nsects > (cmdsize - 72) // 80:
+                return data, False, "CORRUPT_MACHO"
+            for s_idx in range(nsects):
+                s_pos = off + 72 + s_idx * 80
+                sect_size = struct.unpack_from("<Q", sl, s_pos + 40)[0]
+                sect_off = struct.unpack_from("<I", sl, s_pos + 48)[0]
+                if sect_off > 0 and sect_size > 0:
+                    min_data_off = min(min_data_off, sect_off)
+        off += cmdsize
+
+    new_cmdsize = ((12 + len(rpath_bytes) + 1) + 7) & ~7
+    if end + new_cmdsize > min_data_off or end + new_cmdsize > slice_len:
+        return data, False, "NO_HEADER_SPACE"
+
+    mut = bytearray(data)
+    cmd_payload = struct.pack("<III", LC_RPATH, new_cmdsize, 12) + rpath_bytes
+    cmd_payload += b"\x00" * (new_cmdsize - len(cmd_payload))
+    mut[slice_off + end : slice_off + end + new_cmdsize] = cmd_payload
+    struct.pack_into("<II", mut, slice_off + 16, ncmds + 1, sizeofcmds + new_cmdsize)
+    return bytes(mut), True, "INJECTED"
+
+
+def resign_macho_adhoc_4k_bytes(data: bytes, ident: str) -> bytes:
+    """Re-sign a Thin 64-bit arm64 Mach-O with a valid 4 KiB SHA-256 Ad-hoc CodeSignature (UAT-54).
+
+    Preserves embedded XML (0xfade7171) and DER (0xfade7172) entitlements when present.
+    """
+    if len(data) < 64:
+        raise ValueError("Mach-O too small to sign")
+    magic, cputype, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != MH_MAGIC_64 or cputype != CPU_TYPE_ARM64 or ncmds > 4096 or 32 + sizeofcmds > len(data):
+        raise ValueError("Not a valid thin arm64 Mach-O")
+
+    off = 32
+    end = 32 + sizeofcmds
+    linkedit_off = None
+    cs_cmd_off = None
+    first_sect_off = len(data)
+    text_fileoff = 0
+    text_filesize = 0
+    for _ in range(ncmds):
+        if off + 8 > end:
+            raise ValueError("Truncated load command")
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > end:
+            raise ValueError("Corrupt load command")
+        if cmd == LC_SEGMENT_64 and cmdsize >= 72:
+            segname = data[off + 8 : off + 24].split(b"\x00", 1)[0]
+            if segname == b"__LINKEDIT":
+                linkedit_off = off
+            elif segname == b"__TEXT":
+                text_fileoff, text_filesize = struct.unpack_from("<QQ", data, off + 40)
+                nsects = struct.unpack_from("<I", data, off + 64)[0]
+                if nsects <= (cmdsize - 72) // 80:
+                    for s_idx in range(nsects):
+                        soff = struct.unpack_from("<I", data, off + 72 + s_idx * 80 + 48)[0]
+                        if 0 < soff < first_sect_off:
+                            first_sect_off = soff
+        elif cmd == LC_CODE_SIGNATURE and cmdsize == 16:
+            cs_cmd_off = off
+        off += cmdsize
+
+    if linkedit_off is None:
+        raise ValueError("Missing __LINKEDIT segment")
+    le_fileoff = struct.unpack_from("<Q", data, linkedit_off + 40)[0]
+
+    saved_ent = b""
+    saved_der = b""
+    code_limit = len(data)
+    if cs_cmd_off is not None:
+        old_off, old_size = struct.unpack_from("<II", data, cs_cmd_off + 8)
+        if old_off >= end and old_off >= le_fileoff and old_off <= len(data):
+            code_limit = old_off
+            if old_off + old_size <= len(data) and old_size >= 12:
+                sb = data[old_off : old_off + old_size]
+                sb_magic, sb_len, sb_cnt = struct.unpack_from(">III", sb, 0)
+                if sb_magic == CSMAGIC_SUPERBLOB and sb_len <= old_size and sb_cnt <= 64:
+                    for b in range(sb_cnt):
+                        if 12 + (b + 1) * 8 > sb_len:
+                            break
+                        _, boff = struct.unpack_from(">II", sb, 12 + b * 8)
+                        if boff + 8 > sb_len:
+                            continue
+                        bmagic, blen = struct.unpack_from(">II", sb, boff)
+                        if blen <= 8 or boff + blen > sb_len:
+                            continue
+                        if bmagic == CSMAGIC_EMBEDDED_ENTITLEMENTS:
+                            saved_ent = sb[boff + 8 : boff + blen]
+                        elif bmagic == CSMAGIC_EMBEDDED_DER_ENTITLEMENTS:
+                            saved_der = sb[boff + 8 : boff + blen]
+    elif end + 16 > first_sect_off:
+        raise ValueError("No header padding for LC_CODE_SIGNATURE")
+
+    aligned_limit = (code_limit + 15) & ~15
+    sig_id = (ident or "com.zizhan.adhoc").encode("utf-8") + b"\x00"
+    id_padded = (len(sig_id) + 3) & ~3
+    has_der = len(saved_der) > 0
+    n_special = 7 if has_der else 5
+    n_slots = (aligned_limit + 4095) // 4096
+    cd_hdr_len = 88
+    hash_off = cd_hdr_len + id_padded + n_special * 32
+    cd_len = hash_off + n_slots * 32
+
+    if not saved_ent:
+        clean_id = re.sub(r'[<>&"]', "", ident or "com.zizhan.adhoc")[:96]
+        saved_ent = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<plist version=\"1.0\"><dict>\n"
+            f"<key>application-identifier</key><string>ZIZHAN0000.{clean_id}</string>\n"
+            "<key>get-task-allow</key><true/>\n"
+            "<key>keychain-access-groups</key><array><string>ZIZHAN0000.*</string><string>*</string></array>\n"
+            "<key>com.apple.security.application-groups</key><array><string>group.com.zizhan.shared</string></array>\n"
+            "</dict></plist>\n"
+        ).encode("utf-8")
+
+    ent_blob = struct.pack(">II", CSMAGIC_EMBEDDED_ENTITLEMENTS, 8 + len(saved_ent)) + saved_ent
+    der_blob = (
+        struct.pack(">II", CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, 8 + len(saved_der)) + saved_der
+        if has_der
+        else b""
+    )
+    sb_cnt = 3 if has_der else 2
+    sb_hdr_len = 12 + sb_cnt * 8
+    sb_len = sb_hdr_len + cd_len + len(ent_blob) + len(der_blob)
+    new_total = aligned_limit + sb_len
+
+    mut = bytearray(data[:code_limit])
+    if aligned_limit > code_limit:
+        mut.extend(b"\x00" * (aligned_limit - code_limit))
+
+    if cs_cmd_off is None:
+        cs_cmd_off = end
+        struct.pack_into("<IIII", mut, cs_cmd_off, LC_CODE_SIGNATURE, 16, aligned_limit, sb_len)
+        struct.pack_into("<II", mut, 16, ncmds + 1, sizeofcmds + 16)
+    else:
+        struct.pack_into("<II", mut, cs_cmd_off + 8, aligned_limit, sb_len)
+
+    le_filesz = new_total - le_fileoff
+    le_vmsz = (le_filesz + 16383) & ~16383
+    struct.pack_into("<Q", mut, linkedit_off + 32, le_vmsz)
+    struct.pack_into("<Q", mut, linkedit_off + 48, le_filesz)
+
+    cd = bytearray(cd_len)
+    struct.pack_into(
+        ">IIIIIIIIIBBBBIIIIQQQ",
+        cd,
+        0,
+        CSMAGIC_CODEDIRECTORY,
+        cd_len,
+        0x00020400,
+        0x00000002,  # CS_ADHOC
+        hash_off,
+        cd_hdr_len,
+        n_special,
+        n_slots,
+        aligned_limit,
+        32,  # hashSize
+        2,   # SHA-256
+        0,   # platform
+        12,  # 4096 page shift
+        0, 0, 0, 0,  # spare2, scatterOffset, teamOffset, spare3
+        0,  # codeLimit64
+        text_fileoff,
+        text_filesize,
+    )
+    struct.pack_into(">Q", cd, 80, 1 if filetype == 2 else 0)
+    cd[cd_hdr_len : cd_hdr_len + len(sig_id)] = sig_id
+    cd[hash_off - 5 * 32 : hash_off - 4 * 32] = hashlib.sha256(ent_blob).digest()
+    if has_der:
+        cd[hash_off - 7 * 32 : hash_off - 6 * 32] = hashlib.sha256(der_blob).digest()
+    for p in range(n_slots):
+        poff = p * 4096
+        plen = min(4096, aligned_limit - poff)
+        cd[hash_off + p * 32 : hash_off + (p + 1) * 32] = hashlib.sha256(mut[poff : poff + plen]).digest()
+
+    sb_hdr = bytearray(sb_hdr_len)
+    struct.pack_into(">III", sb_hdr, 0, CSMAGIC_SUPERBLOB, sb_len, sb_cnt)
+    struct.pack_into(">II", sb_hdr, 12, 0, sb_hdr_len)
+    struct.pack_into(">II", sb_hdr, 20, 5, sb_hdr_len + cd_len)
+    if has_der:
+        struct.pack_into(">II", sb_hdr, 28, 7, sb_hdr_len + cd_len + len(ent_blob))
+
+    mut.extend(sb_hdr)
+    mut.extend(cd)
+    mut.extend(ent_blob)
+    mut.extend(der_blob)
+    return bytes(mut)
 
 
 def _discover_macho_members(zf: zipfile.ZipFile, app_prefix: str, main_exec: str) -> list[tuple[str, bool]]:
@@ -753,6 +1036,10 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
         "entitlement_keys": [],
         "private_entitlements": [],
         "flutter_impeller": False,
+        "flutter_skia_present": False,
+        "flutter_skia_stripped": False,
+        "has_watch_stub": False,
+        "needs_swift_rpath_fix": False,
         "unweakened_injected_dylibs": [],
         "cd_ident_mismatches": [],
         "unexpanded_macros": [],
@@ -1013,6 +1300,10 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                 engines.add("Unity")
             if "Flutter.framework" in rel:
                 engines.add("Flutter")
+                if b"FlutterDarwinContextMetalSkia" in raw_bin or b"GrDirectContext::performDeferredCleanup" in raw_bin:
+                    base["flutter_skia_present"] = True
+                if b"Impeller opt-out unavailable" in raw_bin:
+                    base["flutter_skia_stripped"] = True
 
             for dl in m_info["linked_dylibs"]:
                 dp = str(dl["path"])
@@ -1021,7 +1312,7 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                 fw_m = re.search(r"/([^/]+)\.framework/", dp)
                 short = fw_m.group(1) if fw_m else Path(dp).name
                 fw_set.add(short)
-                # DU-274/DU-434: Flag non-weak @rpath/*.dylib missing from Payload/*.app/Frameworks/
+                # DU-274/DU-434/UAT-54: Flag non-weak @rpath/*.dylib missing from Payload/*.app/Frameworks/
                 # (e.g. SameBoy libswiftCoreMedia, or Xcode 16 ENABLE_DEBUG_DYLIB=YES *.debug.dylib).
                 if idx == 0 and not is_weak and dp.startswith("@rpath/") and dp_low.endswith(".dylib"):
                     rname = Path(dp).name
@@ -1030,6 +1321,8 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                         w_rp = f"WARN_MISSING_RPATH_DYLIB:{rname}"
                         if w_rp not in warnings:
                             warnings.append(w_rp)
+                        if rname.lower().startswith("libswift") and "/usr/lib/swift" not in (m_info.get("rpaths") or []):
+                            base["needs_swift_rpath_fix"] = True
                         if rname.lower().endswith(".debug.dylib"):
                             w_dbg = f"WARN_XCODE16_DEBUG_DYLIB:{rname}"
                             if w_dbg not in warnings:
@@ -1067,10 +1360,20 @@ def preflight_ipa(ipa_path: Path, dsc_dir: Path | None = None) -> dict[str, Any]
                     if w_pf not in warnings:
                         warnings.append(w_pf)
 
+        if any(nm.startswith(app_prefix + "Watch/") or nm == app_prefix + "Watch" for nm in names_set):
+            base["has_watch_stub"] = True
+            if "INFO_WATCH_STUB_PRESENT" not in warnings:
+                warnings.append("INFO_WATCH_STUB_PRESENT")
+
         if "Flutter" in engines:
             base["flutter_impeller"] = True
             if "WARN_FLUTTER_IMPELLER" not in warnings:
                 warnings.append("WARN_FLUTTER_IMPELLER")
+            if base["flutter_skia_stripped"] and "WARN_FLUTTER_SKIA_STRIPPED" not in warnings:
+                warnings.append("WARN_FLUTTER_SKIA_STRIPPED")
+            elif base["flutter_skia_present"] and not base["flutter_skia_stripped"]:
+                if "INFO_FLUTTER_SKIA_OPTOUT_AVAILABLE" not in warnings:
+                    warnings.append("INFO_FLUTTER_SKIA_OPTOUT_AVAILABLE")
         for pek in sorted(priv_entitlements):
             w_pe = f"WARN_PRIVATE_ENTITLEMENT:{pek}"
             if w_pe not in warnings:
@@ -1914,6 +2217,176 @@ def _resolve_ipa_inputs(ipa: str | None, ipa_dir: str | None, src: Path) -> list
     )
 
 
+def _is_watch_stub_member(member: str, app_prefix: str) -> bool:
+    return (
+        member == "Watch"
+        or member.startswith("Watch/")
+        or member == app_prefix + "Watch"
+        or member.startswith(app_prefix + "Watch/")
+    )
+
+
+def repack_ipa_compat(
+    src_ipa: Path,
+    dst_ipa: Path,
+    *,
+    inject_swift_rpath: bool = True,
+    inject_system_frameworks_rpath: bool = False,
+    disable_impeller: bool = False,
+    strip_watch: bool = True,
+    resign_4k: bool = True,
+    check_disk_space: bool = True,
+) -> dict[str, Any]:
+    """Stream-repack an IPA with UAT-54 LC_RPATH /usr/lib/swift injection, UAT-55 optional
+    FLTEnableImpeller=false, and UAT-58 ZIP64 / disk-space / Watch-stub / nested-Mach-O hardening.
+    """
+    assert_outside_repo(dst_ipa, "repack-out")
+    if not src_ipa.is_file():
+        raise FileNotFoundError(f"Source IPA not found: {src_ipa}")
+    ipa_bytes = src_ipa.stat().st_size
+    if check_disk_space:
+        ok_space, avail_b, req_b = check_disk_free_for_ipa(dst_ipa.parent, ipa_bytes)
+        if not ok_space:
+            raise OSError(
+                f"INSUFFICIENT_DISK_SPACE: avail={avail_b // (1024 * 1024)}MiB req={req_b // (1024 * 1024)}MiB"
+            )
+
+    summary: dict[str, Any] = {
+        "src_ipa": src_ipa.name,
+        "dst_ipa": dst_ipa.name,
+        "rpath_injected": [],
+        "rpath_skipped": [],
+        "resigned_4k": [],
+        "impeller_disabled": False,
+        "flutter_detected": False,
+        "flutter_skia_present": False,
+        "flutter_skia_stripped": False,
+        "watch_entries_stripped": 0,
+        "warnings": [],
+    }
+
+    with zipfile.ZipFile(src_ipa, "r") as zf:
+        safe_ok, safe_msg = _check_zip_safety(zf)
+        if not safe_ok:
+            raise ValueError(f"UNSAFE_ZIP_ARCHIVE:{safe_msg}")
+
+        names = zf.namelist()
+        names_set = set(names)
+        info_candidates = [nm for nm in names if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", nm)]
+        if not info_candidates:
+            raise ValueError("MISSING_PAYLOAD_APP_INFO_PLIST")
+        info_member = sorted(info_candidates)[0]
+        app_prefix = info_member[: -len("Info.plist")]
+        info_raw = _read_zip_member_bounded(zf, info_member, MAX_PLIST_READ_BYTES)
+        plist_obj = plistlib.loads(info_raw)
+        if not isinstance(plist_obj, dict):
+            raise ValueError("INVALID_INFO_PLIST_ROOT")
+        bundle_id = str(plist_obj.get("CFBundleIdentifier") or "").strip()
+        exec_name = str(plist_obj.get("CFBundleExecutable") or "").strip()
+        if not bundle_id or not exec_name:
+            raise ValueError("MISSING_BUNDLE_ID_OR_EXECUTABLE")
+
+        fw_prefix = app_prefix + "Frameworks/"
+        bundled_rpath_names = {
+            Path(nm).name for nm in names if nm.startswith(fw_prefix) and not nm.endswith("/")
+        }
+        macho_targets = {m for m, _ in _discover_macho_members(zf, app_prefix, exec_name)}
+        expected_bids, _ = _discover_expected_bundle_ids(zf, app_prefix, exec_name, bundle_id)
+
+        has_flutter = any("Flutter.framework/" in nm for nm in names_set)
+        summary["flutter_detected"] = has_flutter
+        if has_flutter:
+            fl_bins = [nm for nm in names if nm.endswith("Flutter.framework/Flutter")]
+            if fl_bins:
+                fl_raw = _read_zip_member_bounded(zf, fl_bins[0], MAX_MACHO_READ_BYTES)
+                if b"FlutterDarwinContextMetalSkia" in fl_raw or b"GrDirectContext::performDeferredCleanup" in fl_raw:
+                    summary["flutter_skia_present"] = True
+                if b"Impeller opt-out unavailable" in fl_raw:
+                    summary["flutter_skia_stripped"] = True
+
+        modified_info: bytes | None = None
+        if disable_impeller and has_flutter:
+            plist_mut = dict(plist_obj)
+            plist_mut["FLTEnableImpeller"] = False
+            fmt = plistlib.FMT_BINARY if info_raw.startswith(b"bplist00") else plistlib.FMT_XML
+            modified_info = plistlib.dumps(plist_mut, fmt=fmt)
+            summary["impeller_disabled"] = True
+            if summary["flutter_skia_stripped"]:
+                summary["warnings"].append("WARN_FLUTTER_SKIA_STRIPPED_OPTOUT_INEFFECTIVE")
+
+        dst_ipa.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = dst_ipa.parent / f".{dst_ipa.name}.tmp.{os.getpid()}"
+        try:
+            with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zout:
+                for zi in zf.infolist():
+                    nm = zi.filename
+                    if strip_watch and _is_watch_stub_member(nm, app_prefix):
+                        summary["watch_entries_stripped"] += 1
+                        continue
+
+                    out_zi = zipfile.ZipInfo(filename=nm, date_time=zi.date_time)
+                    out_zi.compress_type = zi.compress_type
+                    out_zi.external_attr = zi.external_attr
+                    out_zi.create_system = zi.create_system
+
+                    if nm == info_member and modified_info is not None:
+                        zout.writestr(out_zi, modified_info)
+                        continue
+
+                    if inject_swift_rpath and nm in macho_targets and not nm.endswith("/"):
+                        raw_bin = _read_zip_member_bounded(zf, nm, MAX_MACHO_READ_BYTES)
+                        m_info = inspect_macho_bytes(raw_bin, nm[len(app_prefix) :])
+                        missing_swift = [
+                            Path(str(dl["path"])).name
+                            for dl in m_info.get("linked_dylibs") or []
+                            if str(dl["path"]).startswith("@rpath/libswift")
+                            and Path(str(dl["path"])).name not in bundled_rpath_names
+                        ]
+                        cur_rpaths = list(m_info.get("rpaths") or [])
+                        changed = False
+                        if missing_swift:
+                            want_rpaths = ["/usr/lib/swift"]
+                            if inject_system_frameworks_rpath:
+                                want_rpaths.append("/System/Library/Frameworks")
+                            for rp in want_rpaths:
+                                if rp in cur_rpaths:
+                                    continue
+                                patched, did_inj, st_code = inject_macho_rpath_bytes(raw_bin, rp)
+                                if did_inj:
+                                    raw_bin = patched
+                                    changed = True
+                                    summary["rpath_injected"].append({"binary": nm, "rpath": rp})
+                                elif st_code != "ALREADY_PRESENT":
+                                    summary["rpath_skipped"].append({"binary": nm, "rpath": rp, "reason": st_code})
+                                    summary["warnings"].append(f"WARN_RPATH_INJECT_SKIPPED:{nm}:{st_code}")
+                        if changed and resign_4k and not m_info.get("is_fat"):
+                            sig_ident = expected_bids.get(nm) or m_info.get("cd_ident") or bundle_id
+                            raw_bin = resign_macho_adhoc_4k_bytes(raw_bin, sig_ident)
+                            summary["resigned_4k"].append(nm)
+                        zout.writestr(out_zi, raw_bin)
+                        continue
+
+                    # Stream untouched members in 256 KiB chunks so >1 GiB IPAs stay constant-RAM.
+                    if nm.endswith("/"):
+                        zout.writestr(out_zi, b"")
+                    else:
+                        with zf.open(zi, "r") as src_fh, zout.open(out_zi, "w", force_zip64=(zi.file_size >= 0xFFFFFFFF)) as dst_fh:
+                            while True:
+                                chunk = src_fh.read(262144)
+                                if not chunk:
+                                    break
+                                dst_fh.write(chunk)
+            os.replace(tmp_out, dst_ipa)
+        except Exception:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+            raise
+    return summary
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Decrypted IPA static preflight, live runner, and compatibility matrix.")
     sub = p.add_subparsers(dest="subcmd", required=True)
@@ -1958,6 +2431,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mat.add_argument("--work-dir", default="", help="External work dir containing compat-matrix.json")
     sp_mat.add_argument("--anonymize-export", default="", help="Export anonymized Markdown table outside repo")
     sp_mat.add_argument("--quiet", action="store_true")
+
+    # 4. repack (UAT-54 / UAT-55 / UAT-58)
+    sp_rp = sub.add_parser("repack", help="Stream-repack an IPA with LC_RPATH /usr/lib/swift, optional FLTEnableImpeller=false, and Watch stub stripping")
+    sp_rp.add_argument("--ipa", required=True, help="Source .ipa file path")
+    sp_rp.add_argument("--out", required=True, help="Output .ipa file path (must be outside repo)")
+    sp_rp.add_argument("--no-swift-rpath", action="store_true", help="Disable automatic LC_RPATH /usr/lib/swift injection")
+    sp_rp.add_argument("--add-system-frameworks-rpath", action="store_true", help="Also inject /System/Library/Frameworks LC_RPATH when needed")
+    sp_rp.add_argument("--disable-impeller", action="store_true", help="Write FLTEnableImpeller=false into Info.plist for Flutter apps")
+    sp_rp.add_argument("--keep-watch", action="store_true", help="Keep Watch/ companion stub directory")
+    sp_rp.add_argument("--no-resign-4k", action="store_true", help="Skip 4K Ad-hoc re-signing after Mach-O LC_RPATH patch")
+    sp_rp.add_argument("--quiet", action="store_true")
     return p
 
 
@@ -2084,6 +2568,23 @@ def main(argv: list[str] | None = None) -> int:
             anon_p.write_text(scrub_text(render_matrix_markdown(mat, anonymize=True), src), encoding="utf-8")
         if not args.quiet:
             sys.stdout.write(scrub_text(render_matrix_markdown(mat, anonymize=bool(args.anonymize_export)), src))
+        return 0
+
+    if args.subcmd == "repack":
+        src_p = Path(args.ipa)
+        out_p = assert_outside_repo(args.out, "repack-out")
+        assert out_p is not None
+        rep_summary = repack_ipa_compat(
+            src_p,
+            out_p,
+            inject_swift_rpath=not args.no_swift_rpath,
+            inject_system_frameworks_rpath=bool(args.add_system_frameworks_rpath),
+            disable_impeller=bool(args.disable_impeller),
+            strip_watch=not args.keep_watch,
+            resign_4k=not args.no_resign_4k,
+        )
+        if not args.quiet:
+            sys.stdout.write(scrub_text(json.dumps(rep_summary, indent=2, ensure_ascii=False) + "\n", src))
         return 0
 
     return 1

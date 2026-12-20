@@ -16,6 +16,7 @@
 #include "PongWifiInputs.h"
 #include "PongWifiTestInputs.h"
 #include "PongWifiMsi.h"
+#include "PongWifiBatchPlan.h"
 #include "ZizhanWifiMacPlan.h"
 #include "QcomRpmh.h"
 #include "../PongPower/ZizhanRpmhBatch.h"
@@ -66,6 +67,7 @@ uint32_t idleMs=5;   // zizhan_wifi_idle_ms (POWER-06)
 uint32_t raiseMs=100;  // zizhan_wifi_raise_ms (POWER-06): emulated interrupt fallback period (default 100; 1 = the old every-ms raise); MSIs raise at once
 uint32_t psMode=2;   // zizhan_wifi_ps (POWER-06): daily default 2 = power save while the display is off; 0 disables
 uint32_t legacyStep=0; // zizhan_wifi_legacy_step=1 restores unconditional per-step lx_irq_raise_all() + IOSleep(1)
+uint32_t batchMode=1; // zizhan_wifi_batch=0 disables adaptive RX/TX/MSI batching (UAT-49)
 volatile int gWifiSystemAsleep=0;
 volatile int gWifiQuiesced=0;
 volatile int gWifiWorkerLoopActive=0;
@@ -74,6 +76,7 @@ volatile uint64_t gWifiLastActivityMs=0;
 uint32_t gWifiLastFrames=0;
 PongWifiMsiGuard msiGuard{};
 PongWifiIrqGate irqGate{};
+PongWifiBatchState batchPlan{};
 extern "C" int zizhan_display_power_state(void);
 extern "C" int nw_wifi_set_ps(int on);
 extern "C" void nw_wifi_mhi_state(char *out,int n);
@@ -767,13 +770,16 @@ void worker(void *,wait_result_t) {
  PE_parse_boot_argn("zizhan_wifi_ps",&psMode,sizeof psMode);
  if(PE_parse_boot_argn("zizhan_wifi_raise_ms",&raiseMs,sizeof raiseMs)&&(raiseMs<1||raiseMs>1000)) {raiseMs=100;}
  PE_parse_boot_argn("zizhan_wifi_legacy_step",&legacyStep,sizeof legacyStep);
- IOLog("PongWifi: interrupt fallback %u ms (legacy_step=%u)\n",raiseMs,legacyStep);
+ PE_parse_boot_argn("zizhan_wifi_batch",&batchMode,sizeof batchMode);
+ pong_wifi_batch_init(&batchPlan,(batchMode!=0u && legacyStep==0u)?1:0);
+ IOLog("PongWifi: interrupt fallback %u ms (legacy_step=%u batch=%u)\n",raiseMs,legacyStep,batchMode);
  __atomic_store_n(&gWifiWorkerLoopActive,1,__ATOMIC_RELEASE);
  {bool net=false,irqSeen=false;int psShown=-1;uint64_t diagnosticsAt=0;
   PongWifiBusyBudget busyBudget{};
   for(;;) {
    if(__atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0) {
     pong_wifi_busy_reset(&busyBudget);
+    pong_wifi_batch_on_sleep(&batchPlan);
     if(net) {
      nw_wifi_status sleepSt={};
      nw_wifi_status_get(&sleepSt);
@@ -834,6 +840,13 @@ void worker(void *,wait_result_t) {
    if(busy || frameDelta>=4u) {
     __atomic_store_n(&gWifiLastActivityMs,now(),__ATOMIC_RELEASE);
    }
+   (void)pong_wifi_batch_msi_window_us(
+       &batchPlan,
+       frameDelta,
+       nowUs(),
+       zizhan_display_power_state()==0?1:0,
+       __atomic_load_n(&gWifiSystemAsleep,__ATOMIC_ACQUIRE)!=0?1:0,
+       (busy==0 && frameDelta==0u)?1:0);
    if(!net&&st.channels&&st.state!=NW_STA_OFF&&nw_wifi_stats.stage>=4&&!nw_wifi_stats.last_err){bool valid=false;for(unsigned i=0;i<6;i++) {valid|=st.mac[i]!=0;}if(valid&&!(st.mac[0]&1)){initDeadline=0;net=true;
      auto chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(chosen){chosen->setProperty("mac-address-wifi0",st.mac,6);chosen->release();}
      void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!handle) {goto done;}

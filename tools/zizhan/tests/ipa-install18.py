@@ -436,6 +436,14 @@ int main(int argc, char **argv) {{
         self.assertIn('拒绝卸载无效或受保护的 Bundle ID', inst_m)
         self.assertIn("application.idleTimerDisabled = YES;", inst_m)
 
+    def test_uat54_uat58_installer_rpath_eocd_space_and_watch_guards(self):
+        inst_m = (REPO / "userland/installer/ZizhanInstaller.m").read_text(encoding="utf-8")
+        self.assertIn("zizhan_macho_links_rpath_swift(", inst_m)
+        self.assertIn('zizhan_macho_inject_rpath_inplace(hdrBuf, hdrCap, "/usr/lib/swift"', inst_m)
+        self.assertIn("zizhan_ipa_check_free_space(", inst_m)
+        self.assertIn("zizhan_ipa_validate_zip_eocd(", inst_m)
+        self.assertIn("zizhan_ipa_is_watch_stub_relpath(", inst_m)
+
 
 if __name__ == "__main__":
     unittest.main()

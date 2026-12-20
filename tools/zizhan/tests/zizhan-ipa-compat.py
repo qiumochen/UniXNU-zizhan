@@ -52,6 +52,7 @@ def build_macho_arm64(
     cd_ident: str | None = None,
     sdk_version: tuple[int, int, int] | None = None,
     platform: int = 2,
+    with_linkedit: bool = False,
 ) -> bytes:
     """Synthesize a minimal Mach-O binary for IPA static & runtime compatibility testing."""
     if armv7_32bit:
@@ -73,6 +74,15 @@ def build_macho_arm64(
     # Placeholder sect_fileoff filled once sizeofcmds is known
     cmds.extend(seg)
     ncmds += 1
+
+    # 1b. Optional LC_SEGMENT_64 (__LINKEDIT) for 4K ad-hoc re-signing tests (UAT-54)
+    if with_linkedit:
+        le = bytearray(72)
+        struct.pack_into("<II", le, 0, 0x19, 72)
+        le[8:18] = b"__LINKEDIT"
+        struct.pack_into("<QQQQII", le, 24, 0x100004000, 0x4000, 0x1000, 0x1000, 1, 1)
+        cmds.extend(le)
+        ncmds += 1
 
     # 2. Optional LC_ENCRYPTION_INFO_64 (0x2c, 24 B)
     if cryptid != 0:
@@ -1211,6 +1221,171 @@ class IpaCompatHostTests(unittest.TestCase):
             png_res = mod.analyze_png_screenshot(huge_png)
             self.assertFalse(png_res["valid"])
             self.assertEqual(png_res["error"], "png_dimensions_exceed_limit")
+
+    def test_uat54_rpath_swift_inject_idempotent_tight_pad_and_repack(self) -> None:
+        """UAT-54: Synthetic Mach-O 64-bit LC_RPATH /usr/lib/swift injection, idempotency, tight-pad refusal, and 4K resign."""
+        mod = self._load_compat_mod()
+        # 1. Synthetic Mach-O linking @rpath/libswiftCoreMedia.dylib with ample padding
+        base_bin = build_macho_arm64(
+            cd_ident="com.example.sameboy",
+            dylibs=["@rpath/libswiftCoreMedia.dylib"],
+            signed_page_shift=14,
+            with_linkedit=True,
+        )
+        m0 = mod.inspect_macho_bytes(base_bin, "SameBoy")
+        self.assertNotIn("/usr/lib/swift", m0["rpaths"])
+
+        patched, did_inj, st = mod.inject_macho_rpath_bytes(base_bin, "/usr/lib/swift")
+        self.assertTrue(did_inj)
+        self.assertEqual(st, "INJECTED")
+        m1 = mod.inspect_macho_bytes(patched, "SameBoy")
+        self.assertIn("/usr/lib/swift", m1["rpaths"])
+
+        # 2. Idempotency: second call returns ALREADY_PRESENT and identical bytes
+        patched2, did_inj2, st2 = mod.inject_macho_rpath_bytes(patched, "/usr/lib/swift")
+        self.assertFalse(did_inj2)
+        self.assertEqual(st2, "ALREADY_PRESENT")
+        self.assertEqual(patched2, patched)
+
+        # 3. 4K Ad-hoc resigning produces valid 4096-byte page CodeDirectory
+        resigned = mod.resign_macho_adhoc_4k_bytes(patched, "com.example.sameboy")
+        m2 = mod.inspect_macho_bytes(resigned, "SameBoy")
+        self.assertTrue(m2["signed"])
+        self.assertEqual(m2["code_sig_page_bytes"], 4096)
+        self.assertEqual(m2["cd_ident"], "com.example.sameboy")
+        self.assertIn("/usr/lib/swift", m2["rpaths"])
+
+        # 4. Tight header padding cleanly refuses without corrupting bytes
+        tight = bytearray(base_bin)
+        # Find __TEXT LC_SEGMENT_64 and push __text section fileoff right against load-command end
+        sizeofcmds = struct.unpack_from("<I", tight, 20)[0]
+        off = 32
+        ncmds = struct.unpack_from("<I", tight, 16)[0]
+        for _ in range(ncmds):
+            cmd, cmdsize = struct.unpack_from("<II", tight, off)
+            if cmd == 0x19 and tight[off + 8 : off + 14] == b"__TEXT":
+                struct.pack_into("<Q", tight, off + 72 + 40, 16)
+                struct.pack_into("<I", tight, off + 72 + 48, 32 + sizeofcmds + 8)
+                break
+            off += cmdsize
+        tight_bytes = bytes(tight)
+        refused, did_inj3, st3 = mod.inject_macho_rpath_bytes(tight_bytes, "/usr/lib/swift")
+        self.assertFalse(did_inj3)
+        self.assertEqual(st3, "NO_HEADER_SPACE")
+        self.assertEqual(refused, tight_bytes)
+
+        # 5. End-to-end repack CLI on synthetic SameBoy-like IPA + nested PlugIns + Watch stub
+        with tempfile.TemporaryDirectory(prefix="zizhan-uat54-repack-") as td:
+            td_p = Path(td)
+            src_ipa = td_p / "sameboy_synth.ipa"
+            dst_ipa = td_p / "sameboy_fixed.ipa"
+            ext_plist = plistlib.dumps({"CFBundleIdentifier": "com.example.sameboy.ext", "CFBundleExecutable": "Ext"})
+            ext_bin = build_macho_arm64(
+                cd_ident="com.example.sameboy.ext",
+                dylibs=["@rpath/libswiftCoreMedia.dylib"],
+                with_linkedit=True,
+            )
+            write_synthetic_ipa(
+                src_ipa,
+                app_name="SameBoy",
+                bundle_id="com.example.sameboy",
+                main_bin=base_bin,
+                extra_entries=[
+                    ("Payload/SameBoy.app/PlugIns/Ext.appex/Info.plist", ext_plist, None),
+                    ("Payload/SameBoy.app/PlugIns/Ext.appex/Ext", ext_bin, None),
+                    ("Payload/SameBoy.app/Watch/Companion.app/Info.plist", b"watch-stub", None),
+                ],
+            )
+            r = self._run_compat(["repack", "--ipa", str(src_ipa), "--out", str(dst_ipa)])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            summary = json.loads(r.stdout)
+            self.assertEqual(len(summary["rpath_injected"]), 2)
+            self.assertEqual(len(summary["resigned_4k"]), 2)
+            self.assertEqual(summary["watch_entries_stripped"], 1)
+            with zipfile.ZipFile(dst_ipa, "r") as zf:
+                names = set(zf.namelist())
+                self.assertNotIn("Payload/SameBoy.app/Watch/Companion.app/Info.plist", names)
+                m_out = mod.inspect_macho_bytes(zf.read("Payload/SameBoy.app/SameBoy"), "SameBoy")
+                self.assertIn("/usr/lib/swift", m_out["rpaths"])
+                self.assertEqual(m_out["code_sig_page_bytes"], 4096)
+
+    def test_uat55_flutter_impeller_optout_and_skia_strip_detection(self) -> None:
+        """UAT-55: Distinguish Skia-present vs Skia-stripped Flutter IPAs and write FLTEnableImpeller=false."""
+        mod = self._load_compat_mod()
+        with tempfile.TemporaryDirectory(prefix="zizhan-uat55-flutter-") as td:
+            td_p = Path(td)
+            # Case A: Pre-3.29 Flutter binary retaining Skia Metal backend (like kobi)
+            fl_skia = build_macho_arm64(cd_ident="io.flutter.flutter") + b"\x00FlutterDarwinContextMetalSkia\x00"
+            ipa_a = td_p / "flutter_skia.ipa"
+            out_a = td_p / "flutter_skia_out.ipa"
+            write_synthetic_ipa(
+                ipa_a,
+                app_name="Runner",
+                bundle_id="com.example.kobi",
+                main_bin=build_macho_arm64(cd_ident="com.example.kobi"),
+                extra_entries=[
+                    ("Payload/Runner.app/Frameworks/Flutter.framework/Info.plist",
+                     plistlib.dumps({"CFBundleIdentifier": "io.flutter.flutter", "CFBundleExecutable": "Flutter"}), None),
+                    ("Payload/Runner.app/Frameworks/Flutter.framework/Flutter", fl_skia, None),
+                ],
+            )
+            pf_a = mod.preflight_ipa(ipa_a)
+            self.assertTrue(pf_a["flutter_impeller"])
+            self.assertTrue(pf_a["flutter_skia_present"])
+            self.assertFalse(pf_a["flutter_skia_stripped"])
+            self.assertIn("INFO_FLUTTER_SKIA_OPTOUT_AVAILABLE", pf_a["warnings"])
+
+            rep_a = mod.repack_ipa_compat(ipa_a, out_a, disable_impeller=True)
+            self.assertTrue(rep_a["impeller_disabled"])
+            self.assertTrue(rep_a["flutter_skia_present"])
+            self.assertFalse(rep_a["flutter_skia_stripped"])
+            self.assertEqual(rep_a["warnings"], [])
+            with zipfile.ZipFile(out_a, "r") as zf:
+                pl = plistlib.loads(zf.read("Payload/Runner.app/Info.plist"))
+                self.assertIs(pl.get("FLTEnableImpeller"), False)
+
+            # Case B: Flutter 3.29+ binary with Skia stripped ("Impeller opt-out unavailable.")
+            fl_stripped = build_macho_arm64(cd_ident="io.flutter.flutter") + b"\x00Impeller opt-out unavailable.\x00"
+            ipa_b = td_p / "flutter_329.ipa"
+            out_b = td_p / "flutter_329_out.ipa"
+            write_synthetic_ipa(
+                ipa_b,
+                app_name="Runner",
+                bundle_id="com.example.anx",
+                main_bin=build_macho_arm64(cd_ident="com.example.anx"),
+                extra_entries=[
+                    ("Payload/Runner.app/Frameworks/Flutter.framework/Info.plist",
+                     plistlib.dumps({"CFBundleIdentifier": "io.flutter.flutter", "CFBundleExecutable": "Flutter"}), None),
+                    ("Payload/Runner.app/Frameworks/Flutter.framework/Flutter", fl_stripped, None),
+                ],
+            )
+            pf_b = mod.preflight_ipa(ipa_b)
+            self.assertTrue(pf_b["flutter_skia_stripped"])
+            self.assertIn("WARN_FLUTTER_SKIA_STRIPPED", pf_b["warnings"])
+            rep_b = mod.repack_ipa_compat(ipa_b, out_b, disable_impeller=True)
+            self.assertTrue(rep_b["flutter_skia_stripped"])
+            self.assertIn("WARN_FLUTTER_SKIA_STRIPPED_OPTOUT_INEFFECTIVE", rep_b["warnings"])
+
+    def test_uat58_special_zip_node_and_disk_space_preflight(self) -> None:
+        """UAT-58: Reject FIFO/device nodes in ZIP and enforce disk space preflight before repack."""
+        mod = self._load_compat_mod()
+        with tempfile.TemporaryDirectory(prefix="zizhan-uat58-guard-") as td:
+            td_p = Path(td)
+            fifo_ipa = td_p / "fifo.ipa"
+            write_synthetic_ipa(
+                fifo_ipa,
+                extra_entries=[("Payload/SynthApp.app/evil_fifo", b"", 0o010644 << 16)],
+            )
+            pf = mod.preflight_ipa(fifo_ipa)
+            self.assertEqual(pf["static_status"], "REJECTED")
+            self.assertIn("ZIP_SPECIAL_NODE_FORBIDDEN", str(pf["reject_reason"]))
+            with self.assertRaises(ValueError):
+                mod.repack_ipa_compat(fifo_ipa, td_p / "out.ipa")
+
+            # Disk space check refuses absurdly huge archive size cleanly
+            ok_sp, _avail, req = mod.check_disk_free_for_ipa(td_p, 10**18)
+            self.assertFalse(ok_sp)
+            self.assertGreater(req, 10**18)
 
 
 if __name__ == "__main__":

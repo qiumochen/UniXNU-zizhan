@@ -794,10 +794,71 @@ static inline int zizhan_ipa_clean_zip_relpath(const char *rel, char *out, size_
     return (out_len > 0u) ? 1 : 0;
 }
 
-/* DU-512: Validate ZIP End-of-Central-Directory (EOCD) tail bytes before extraction.
+/* UAT-58: Parse & validate ZIP64 End-of-Central-Directory Locator (0x07064b50) and
+ * ZIP64 EOCD Record (0x06064b50) when standard EOCD uses 0xffffffff sentinels (>4 GiB or
+ * forced ZIP64 archives). Uses overflow-safe 64-bit arithmetic throughout.
+ * Returns 1 if valid (writing 64-bit cd_off/cd_size when available), 0 if corrupt. */
+static inline int zizhan_ipa_validate_zip64_eocd(const uint8_t *tail,
+                                                 size_t tail_len,
+                                                 size_t eocd_off,
+                                                 uint64_t file_size,
+                                                 uint64_t *cd_off_out,
+                                                 uint64_t *cd_size_out) {
+    if (cd_off_out != NULL) {
+        *cd_off_out = 0ull;
+    }
+    if (cd_size_out != NULL) {
+        *cd_size_out = 0ull;
+    }
+    if (!tail || eocd_off > tail_len || file_size < 98ull || (uint64_t)tail_len > file_size) {
+        return 0;
+    }
+    /* ZIP64 EOCD Locator is 20 bytes immediately before standard EOCD. */
+    if (eocd_off < 20u) {
+        return 0;
+    }
+    const size_t loc_off = eocd_off - 20u;
+    if (zizhan_ipa_le32(tail + loc_off) != 0x07064b50u) {
+        return 0;
+    }
+    const uint64_t z64_eocd_file_off = zizhan_ipa_le64(tail + loc_off + 8u);
+    const uint64_t tail_file_base = file_size - (uint64_t)tail_len;
+    const uint64_t loc_file_off = tail_file_base + (uint64_t)loc_off;
+    if (z64_eocd_file_off >= loc_file_off || loc_file_off - z64_eocd_file_off < 56ull) {
+        return 0;
+    }
+    /* If ZIP64 EOCD Record falls inside the tail buffer, validate its signature & 64-bit bounds. */
+    if (z64_eocd_file_off >= tail_file_base) {
+        const size_t rec_off = (size_t)(z64_eocd_file_off - tail_file_base);
+        if (rec_off + 56u > loc_off) {
+            return 0;
+        }
+        if (zizhan_ipa_le32(tail + rec_off) != 0x06064b50u) {
+            return 0;
+        }
+        const uint64_t rec_size = zizhan_ipa_le64(tail + rec_off + 4u);
+        if (rec_size < 44ull || rec_size > (uint64_t)(loc_off - rec_off - 12u)) {
+            return 0;
+        }
+        const uint64_t cd_size = zizhan_ipa_le64(tail + rec_off + 40u);
+        const uint64_t cd_off = zizhan_ipa_le64(tail + rec_off + 48u);
+        if (cd_off > z64_eocd_file_off || cd_size > z64_eocd_file_off - cd_off) {
+            return 0;
+        }
+        if (cd_off_out != NULL) {
+            *cd_off_out = cd_off;
+        }
+        if (cd_size_out != NULL) {
+            *cd_size_out = cd_size;
+        }
+    }
+    return 1;
+}
+
+/* DU-512 / UAT-58: Validate ZIP End-of-Central-Directory (EOCD) tail bytes before extraction.
  * Rejects truncated archives (<22 bytes), missing EOCD signature (0x06054b50),
  * comment length exceeding remaining tail, central-directory offset/size out of bounds,
- * or entry-count overflow. Returns 1 if valid, 0 if malformed/corrupt. */
+ * malformed ZIP64 locators/records, or entry-count overflow. Returns 1 if valid, 0 if corrupt. */
 static inline int zizhan_ipa_validate_zip_eocd(const uint8_t *tail, size_t tail_len, uint64_t file_size) {
     if (!tail || tail_len < 22u || file_size < 22ull || (uint64_t)tail_len > file_size) {
         return 0;
@@ -821,9 +882,17 @@ static inline int zizhan_ipa_validate_zip_eocd(const uint8_t *tail, size_t tail_
                 ((uint32_t)tail[off + 17u] << 8) |
                 ((uint32_t)tail[off + 18u] << 16) |
                 ((uint32_t)tail[off + 19u] << 24);
-            /* ZIP64 sentinel (0xffffffff) defers bounds to ZIP64 EOCD locator; accept non-zero file. */
+            /* ZIP64 sentinel (0xffffffff): validate ZIP64 EOCD Locator & Record bounds. */
             if (cd_size == 0xffffffffu || cd_off == 0xffffffffu) {
-                return (file_size >= 98ull) ? 1 : 0;
+                if (off >= 20u && zizhan_ipa_le32(tail + off - 20u) == 0x07064b50u) {
+                    return zizhan_ipa_validate_zip64_eocd(tail, tail_len, off, file_size, NULL, NULL);
+                }
+                /* If caller passed only the 22-byte EOCD without the preceding 20-byte locator,
+                 * require archive size >= 98 bytes (minimal valid ZIP64 container). */
+                if (off < 20u && file_size >= 98ull && tail_len < 98u) {
+                    return 1;
+                }
+                return 0;
             }
             if ((uint64_t)cd_off + (uint64_t)cd_size > file_size - (uint64_t)back) {
                 return 0;
@@ -1346,6 +1415,274 @@ static inline int zizhan_ipa_check_free_space(uint64_t avail_bytes,
         *required_out = required;
     }
     return (avail_bytes >= required) ? 1 : 0;
+}
+
+/* UAT-54: Locate the 64-bit arm64 Mach-O slice inside a thin or universal (FAT/FAT64) buffer.
+ * Returns ZIZHAN_IPA_OK and writes slice offset & size on success. */
+static inline int zizhan_macho_find_arm64_slice(const uint8_t *buf,
+                                                size_t len,
+                                                size_t *slice_off_out,
+                                                size_t *slice_len_out) {
+    if (!buf || !slice_off_out || !slice_len_out || len < 32u) {
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+    const uint32_t magic_be = zizhan_ipa_be32(buf);
+    const uint32_t magic_le = zizhan_ipa_le32(buf);
+    if (magic_le == 0xfeedfacfu) {
+        if (zizhan_ipa_le32(buf + 4u) != 0x0100000cu) {
+            return ZIZHAN_IPA_ERR_NO_ARM64_SLICE;
+        }
+        *slice_off_out = 0u;
+        *slice_len_out = len;
+        return ZIZHAN_IPA_OK;
+    }
+    if (magic_be == 0xcafebabeu || magic_be == 0xcafebabfu) {
+        const int is_fat64 = (magic_be == 0xcafebabfu) ? 1 : 0;
+        const size_t entry_sz = is_fat64 ? 32u : 20u;
+        const uint32_t nfat = zizhan_ipa_be32(buf + 4u);
+        if (nfat == 0u || nfat > 16u || 8u + (size_t)nfat * entry_sz > len) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        const uint64_t hdr_end = 8ull + (uint64_t)nfat * (uint64_t)entry_sz;
+        for (uint32_t i = 0u; i < nfat; ++i) {
+            const uint8_t *fa = buf + 8u + (size_t)i * entry_sz;
+            const uint32_t cputype = zizhan_ipa_be32(fa);
+            const uint64_t foff = is_fat64 ? zizhan_ipa_be64(fa + 8u) : (uint64_t)zizhan_ipa_be32(fa + 8u);
+            const uint64_t fsize = is_fat64 ? zizhan_ipa_be64(fa + 16u) : (uint64_t)zizhan_ipa_be32(fa + 12u);
+            if (cputype == 0x0100000cu) {
+                if (foff < hdr_end || fsize < 32ull || foff > (uint64_t)len || fsize > (uint64_t)len - foff) {
+                    return ZIZHAN_IPA_ERR_TRUNCATED;
+                }
+                if (zizhan_ipa_le32(buf + (size_t)foff) != 0xfeedfacfu) {
+                    return ZIZHAN_IPA_ERR_NOT_MACHO;
+                }
+                *slice_off_out = (size_t)foff;
+                *slice_len_out = (size_t)fsize;
+                return ZIZHAN_IPA_OK;
+            }
+        }
+        return ZIZHAN_IPA_ERR_NO_ARM64_SLICE;
+    }
+    return ZIZHAN_IPA_ERR_NOT_MACHO;
+}
+
+/* UAT-54: Check whether an arm64 Mach-O already carries an exact LC_RPATH entry. */
+static inline int zizhan_macho_has_rpath(const uint8_t *buf, size_t len, const char *rpath) {
+    if (!buf || !rpath || rpath[0] == '\0') {
+        return 0;
+    }
+    size_t slice_off = 0u;
+    size_t slice_len = 0u;
+    if (zizhan_macho_find_arm64_slice(buf, len, &slice_off, &slice_len) != ZIZHAN_IPA_OK) {
+        return 0;
+    }
+    const uint8_t *mh = buf + slice_off;
+    const uint32_t ncmds = zizhan_ipa_le32(mh + 16u);
+    const uint32_t sizeofcmds = zizhan_ipa_le32(mh + 20u);
+    if (ncmds > 4096u || 32ull + (uint64_t)sizeofcmds > (uint64_t)slice_len) {
+        return 0;
+    }
+    const size_t rlen = strlen(rpath);
+    uint32_t off = 32u;
+    const uint32_t end = 32u + sizeofcmds;
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        if (off > end || end - off < 8u) {
+            return 0;
+        }
+        const uint32_t cmd = zizhan_ipa_le32(mh + off);
+        const uint32_t cmdsize = zizhan_ipa_le32(mh + off + 4u);
+        if (cmdsize < 8u || cmdsize > end - off) {
+            return 0;
+        }
+        if (cmd == 0x8000001cu && cmdsize >= 12u) { /* LC_RPATH */
+            const uint32_t stroff = zizhan_ipa_le32(mh + off + 8u);
+            if (stroff >= 12u && stroff < cmdsize) {
+                const uint8_t *s = mh + off + stroff;
+                const size_t max_s = (size_t)(cmdsize - stroff);
+                size_t slen = 0u;
+                while (slen < max_s && s[slen] != 0u) {
+                    ++slen;
+                }
+                if (slen == rlen && memcmp(s, rpath, rlen) == 0) {
+                    return 1;
+                }
+            }
+        }
+        off += cmdsize;
+    }
+    return 0;
+}
+
+/* UAT-54: Check whether an arm64 Mach-O links any @rpath/libswift*.dylib (e.g. SameBoy
+ * sdk 27.1 linking @rpath/libswiftCoreMedia.dylib without bundled Frameworks/). */
+static inline int zizhan_macho_links_rpath_swift(const uint8_t *buf, size_t len) {
+    if (!buf) {
+        return 0;
+    }
+    size_t slice_off = 0u;
+    size_t slice_len = 0u;
+    if (zizhan_macho_find_arm64_slice(buf, len, &slice_off, &slice_len) != ZIZHAN_IPA_OK) {
+        return 0;
+    }
+    const uint8_t *mh = buf + slice_off;
+    const uint32_t ncmds = zizhan_ipa_le32(mh + 16u);
+    const uint32_t sizeofcmds = zizhan_ipa_le32(mh + 20u);
+    if (ncmds > 4096u || 32ull + (uint64_t)sizeofcmds > (uint64_t)slice_len) {
+        return 0;
+    }
+    static const char kSwiftPrefix[] = "@rpath/libswift";
+    const size_t pfx_len = sizeof(kSwiftPrefix) - 1u;
+    uint32_t off = 32u;
+    const uint32_t end = 32u + sizeofcmds;
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        if (off > end || end - off < 8u) {
+            return 0;
+        }
+        const uint32_t cmd = zizhan_ipa_le32(mh + off);
+        const uint32_t cmdsize = zizhan_ipa_le32(mh + off + 4u);
+        if (cmdsize < 8u || cmdsize > end - off) {
+            return 0;
+        }
+        if ((cmd == 0x0cu || cmd == 0x80000018u || cmd == 0x8000001fu || cmd == 0x20u) && cmdsize >= 24u) {
+            const uint32_t stroff = zizhan_ipa_le32(mh + off + 8u);
+            if (stroff >= 24u && stroff < cmdsize) {
+                const uint8_t *s = mh + off + stroff;
+                const size_t max_s = (size_t)(cmdsize - stroff);
+                if (max_s >= pfx_len && memcmp(s, kSwiftPrefix, pfx_len) == 0) {
+                    return 1;
+                }
+            }
+        }
+        off += cmdsize;
+    }
+    return 0;
+}
+
+/* UAT-54: Safely inject an 8-byte-aligned LC_RPATH command (e.g. "/usr/lib/swift") into the
+ * Mach-O 64-bit header padding in-place without shifting any section or segment offsets.
+ *  - Idempotent: if `rpath` is already present, leaves `buf` unchanged, sets *injected_out=0, returns OK.
+ *  - Bounds-safe: verifies 32 + sizeofcmds + cmdsize <= first section/segment fileoff and <= slice_len;
+ *    returns ZIZHAN_IPA_ERR_NO_HEADER_SPACE without modifying a single byte if padding is insufficient.
+ *  - Caller must re-sign the Mach-O (4K Ad-hoc) when *injected_out == 1. */
+static inline int zizhan_macho_inject_rpath_inplace(uint8_t *buf,
+                                                    size_t len,
+                                                    const char *rpath,
+                                                    int *injected_out) {
+    if (injected_out != NULL) {
+        *injected_out = 0;
+    }
+    if (!buf || !rpath || rpath[0] == '\0') {
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+    const size_t rlen = strlen(rpath);
+    if (rlen > 256u) {
+        return ZIZHAN_IPA_ERR_ARGS;
+    }
+    size_t slice_off = 0u;
+    size_t slice_len = 0u;
+    const int frc = zizhan_macho_find_arm64_slice(buf, len, &slice_off, &slice_len);
+    if (frc != ZIZHAN_IPA_OK) {
+        return frc;
+    }
+
+    uint8_t *mh = buf + slice_off;
+    const uint32_t ncmds = zizhan_ipa_le32(mh + 16u);
+    const uint32_t sizeofcmds = zizhan_ipa_le32(mh + 20u);
+    if (ncmds > 4096u || 32ull + (uint64_t)sizeofcmds > (uint64_t)slice_len) {
+        return ZIZHAN_IPA_ERR_TRUNCATED;
+    }
+
+    uint64_t min_data_off = (uint64_t)slice_len;
+    uint32_t off = 32u;
+    const uint32_t end = 32u + sizeofcmds;
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        if (off > end || end - off < 8u) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        const uint32_t cmd = zizhan_ipa_le32(mh + off);
+        const uint32_t cmdsize = zizhan_ipa_le32(mh + off + 4u);
+        if (cmdsize < 8u || cmdsize > end - off) {
+            return ZIZHAN_IPA_ERR_TRUNCATED;
+        }
+        if (cmd == 0x8000001cu && cmdsize >= 12u) { /* LC_RPATH */
+            const uint32_t stroff = zizhan_ipa_le32(mh + off + 8u);
+            if (stroff >= 12u && stroff < cmdsize) {
+                const uint8_t *s = mh + off + stroff;
+                const size_t max_s = (size_t)(cmdsize - stroff);
+                size_t slen = 0u;
+                while (slen < max_s && s[slen] != 0u) {
+                    ++slen;
+                }
+                if (slen == rlen && memcmp(s, rpath, rlen) == 0) {
+                    return ZIZHAN_IPA_OK; /* Already present (idempotent) */
+                }
+            }
+        } else if (cmd == 0x19u && cmdsize >= 72u) { /* LC_SEGMENT_64 */
+            const uint64_t seg_fileoff = zizhan_ipa_le64(mh + off + 40u);
+            const uint64_t seg_filesize = zizhan_ipa_le64(mh + off + 48u);
+            if (seg_fileoff > 0ull && seg_filesize > 0ull && seg_fileoff < min_data_off) {
+                min_data_off = seg_fileoff;
+            }
+            const uint32_t nsects = zizhan_ipa_le32(mh + off + 64u);
+            if ((uint64_t)nsects > ((uint64_t)cmdsize - 72ull) / 80ull) {
+                return ZIZHAN_IPA_ERR_TRUNCATED;
+            }
+            for (uint32_t s = 0u; s < nsects; ++s) {
+                const uint8_t *sec = mh + off + 72u + (size_t)s * 80u;
+                const uint64_t sec_size = zizhan_ipa_le64(sec + 40u);
+                const uint32_t sec_off = zizhan_ipa_le32(sec + 48u);
+                if (sec_off > 0u && sec_size > 0ull && (uint64_t)sec_off < min_data_off) {
+                    min_data_off = (uint64_t)sec_off;
+                }
+            }
+        }
+        off += cmdsize;
+    }
+
+    const uint32_t new_cmdsize = (uint32_t)(((12u + rlen + 1u) + 7u) & ~7u);
+    if ((uint64_t)end + (uint64_t)new_cmdsize > min_data_off ||
+        (uint64_t)end + (uint64_t)new_cmdsize > (uint64_t)slice_len ||
+        (uint64_t)sizeofcmds + (uint64_t)new_cmdsize > 0xffffffffull) {
+        return ZIZHAN_IPA_ERR_NO_HEADER_SPACE;
+    }
+
+    uint8_t *dst = mh + end;
+    memset(dst, 0, new_cmdsize);
+    zizhan_ipa_put_le32(dst + 0u, 0x8000001cu); /* LC_RPATH */
+    zizhan_ipa_put_le32(dst + 4u, new_cmdsize);
+    zizhan_ipa_put_le32(dst + 8u, 12u);         /* path.offset */
+    memcpy(dst + 12u, rpath, rlen);
+    zizhan_ipa_put_le32(mh + 16u, ncmds + 1u);
+    zizhan_ipa_put_le32(mh + 20u, sizeofcmds + new_cmdsize);
+    if (injected_out != NULL) {
+        *injected_out = 1;
+    }
+    return ZIZHAN_IPA_OK;
+}
+
+/* UAT-58: Detect WatchKit companion stub paths inside an IPA/app bundle
+ * (e.g. "Watch/..." or "Payload/Foo.app/Watch/...") so iPadOS installer can prune
+ * incompatible WatchOS companion stubs cleanly before MIInstallerClient validation. */
+static inline int zizhan_ipa_is_watch_stub_relpath(const char *rel) {
+    if (!rel || rel[0] == '\0') {
+        return 0;
+    }
+    char norm[520];
+    if (zizhan_ipa_clean_zip_relpath(rel, norm, sizeof(norm)) != 1) {
+        return 0;
+    }
+    if (strcmp(norm, "Watch") == 0 || strncmp(norm, "Watch/", 6u) == 0) {
+        return 1;
+    }
+    if (strncmp(norm, "Payload/", 8u) == 0) {
+        const char *slash = strchr(norm + 8u, '/');
+        if (slash != NULL && slash > norm + 12u && memcmp(slash - 4u, ".app", 4u) == 0) {
+            if (strcmp(slash + 1u, "Watch") == 0 || strncmp(slash + 1u, "Watch/", 6u) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

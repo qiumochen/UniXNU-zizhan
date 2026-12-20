@@ -864,6 +864,202 @@ static void test_du798_large_ipa_free_space_preflight(void) {
     assert(req == UINT64_MAX);
 }
 
+static void build_synthetic_macho64_with_dylib(uint8_t *buf,
+                                               size_t total_len,
+                                               uint32_t text_fileoff,
+                                               const char *dylib_path) {
+    build_synthetic_macho64(buf, total_len, 0, 0u);
+    /* Override __text section fileoff & size so header padding is exact. */
+    zizhan_ipa_put_le64(buf + 32u + 72u + 40u, 16ull);
+    zizhan_ipa_put_le32(buf + 32u + 72u + 48u, text_fileoff);
+    if (dylib_path && dylib_path[0] != '\0') {
+        const uint32_t ncmds = zizhan_ipa_le32(buf + 16u);
+        const uint32_t sizeofcmds = zizhan_ipa_le32(buf + 20u);
+        const size_t dlen = strlen(dylib_path);
+        const uint32_t cmdsize = (uint32_t)(((24u + dlen + 1u) + 7u) & ~7u);
+        uint8_t *dst = buf + 32u + sizeofcmds;
+        memset(dst, 0, cmdsize);
+        zizhan_ipa_put_le32(dst + 0u, 0x0cu); /* LC_LOAD_DYLIB */
+        zizhan_ipa_put_le32(dst + 4u, cmdsize);
+        zizhan_ipa_put_le32(dst + 8u, 24u);
+        memcpy(dst + 24u, dylib_path, dlen);
+        zizhan_ipa_put_le32(buf + 16u, ncmds + 1u);
+        zizhan_ipa_put_le32(buf + 20u, sizeofcmds + cmdsize);
+    }
+}
+
+static void test_uat54_rpath_swift_inject_idempotent_and_resign(void) {
+    /* 1. Thin arm64 Mach-O linking @rpath/libswiftCoreMedia.dylib with ample header padding */
+    const size_t base_len = 0x4200u;
+    const size_t cap = base_len + zizhan_macho_adhoc_blob_bound(base_len, "com.example.sameboy");
+    uint8_t *bin = (uint8_t *)calloc(1u, cap);
+    assert(bin != NULL);
+    build_synthetic_macho64_with_dylib(bin, base_len, 0x800u, "@rpath/libswiftCoreMedia.dylib");
+
+    assert(zizhan_macho_links_rpath_swift(bin, base_len) == 1);
+    assert(zizhan_macho_has_rpath(bin, base_len, "/usr/lib/swift") == 0);
+
+    const uint32_t ncmds_before = zizhan_ipa_le32(bin + 16u);
+    const uint32_t sz_before = zizhan_ipa_le32(bin + 20u);
+    int injected = 0;
+    assert(zizhan_macho_inject_rpath_inplace(bin, base_len, "/usr/lib/swift", &injected) == ZIZHAN_IPA_OK);
+    assert(injected == 1);
+    assert(zizhan_ipa_le32(bin + 16u) == ncmds_before + 1u);
+    assert(zizhan_ipa_le32(bin + 20u) == sz_before + 32u); /* 8-byte aligned */
+    assert((zizhan_ipa_le32(bin + 20u) % 8u) == 0u);
+    assert(zizhan_macho_has_rpath(bin, base_len, "/usr/lib/swift") == 1);
+
+    /* 2. Idempotency: second injection leaves binary byte-identical and sets injected=0 */
+    uint8_t *snap = (uint8_t *)malloc(base_len);
+    assert(snap != NULL);
+    memcpy(snap, bin, base_len);
+    injected = 99;
+    assert(zizhan_macho_inject_rpath_inplace(bin, base_len, "/usr/lib/swift", &injected) == ZIZHAN_IPA_OK);
+    assert(injected == 0);
+    assert(memcmp(bin, snap, base_len) == 0);
+    free(snap);
+
+    /* 3. 4K Ad-hoc resigning after LC_RPATH injection passes full verification */
+    size_t signed_len = 0u;
+    assert(zizhan_macho_sign_adhoc_4k(bin, base_len, cap, "com.example.sameboy", &signed_len) == ZIZHAN_IPA_OK);
+    ZizhanMachoReport rep;
+    assert(zizhan_macho_inspect(bin, signed_len, &rep) == ZIZHAN_IPA_OK);
+    assert(rep.has_code_sig == 1u && rep.cd_page_bytes == 4096u);
+    assert(zizhan_macho_code_sig_valid_sample(bin, signed_len, &rep) == 1);
+    assert(zizhan_macho_has_rpath(bin, signed_len, "/usr/lib/swift") == 1);
+    free(bin);
+
+    /* 4. Tight header padding: clean ZIZHAN_IPA_ERR_NO_HEADER_SPACE with 0 bytes modified */
+    uint8_t tight[0x4200];
+    build_synthetic_macho64_with_dylib(tight, sizeof(tight), 0x160u, "@rpath/libswiftCoreMedia.dylib");
+    const uint32_t tight_end = 32u + zizhan_ipa_le32(tight + 20u);
+    /* Force __text section to start only 8 bytes after load commands (< 32 needed) */
+    zizhan_ipa_put_le32(tight + 32u + 72u + 48u, tight_end + 8u);
+    uint8_t tight_copy[sizeof(tight)];
+    memcpy(tight_copy, tight, sizeof(tight));
+    injected = 1;
+    assert(zizhan_macho_inject_rpath_inplace(tight, sizeof(tight), "/usr/lib/swift", &injected) ==
+           ZIZHAN_IPA_ERR_NO_HEADER_SPACE);
+    assert(injected == 0);
+    assert(memcmp(tight, tight_copy, sizeof(tight)) == 0);
+
+    /* 5. Universal FAT wrapper with arm64 slice */
+    const size_t fat_off = 0x1000u;
+    const size_t fat_len = fat_off + base_len;
+    uint8_t *fat = (uint8_t *)calloc(1u, fat_len);
+    assert(fat != NULL);
+    zizhan_ipa_put_be32(fat + 0u, 0xcafebabeu);
+    zizhan_ipa_put_be32(fat + 4u, 1u);
+    zizhan_ipa_put_be32(fat + 8u, 0x0100000cu);
+    zizhan_ipa_put_be32(fat + 16u, (uint32_t)fat_off);
+    zizhan_ipa_put_be32(fat + 20u, (uint32_t)base_len);
+    build_synthetic_macho64_with_dylib(fat + fat_off, base_len, 0x800u, "@rpath/libswiftCoreMedia.dylib");
+    assert(zizhan_macho_inject_rpath_inplace(fat, fat_len, "/usr/lib/swift", &injected) == ZIZHAN_IPA_OK);
+    assert(injected == 1);
+    assert(zizhan_macho_has_rpath(fat, fat_len, "/usr/lib/swift") == 1);
+    free(fat);
+}
+
+static void test_uat58_zip64_watch_and_malformed_fuzz(void) {
+    /* 1. Valid >4 GiB (5 GiB) ZIP64 EOCD Record + ZIP64 Locator + EOCD */
+    const uint64_t gib = 1024ull * 1024ull * 1024ull;
+    const uint64_t file_size = 5ull * gib;
+    uint8_t z64_tail[128];
+    memset(z64_tail, 0, sizeof(z64_tail));
+    /* Layout inside tail (128 bytes at file offset file_size - 128):
+     *   [30..85]  ZIP64 EOCD Record (56 bytes, sig 0x06064b50)
+     *   [86..105] ZIP64 EOCD Locator (20 bytes, sig 0x07064b50)
+     *   [106..127] Standard EOCD (22 bytes, sig 0x06054b50, cd_size=0xffffffff, cd_off=0xffffffff) */
+    const uint64_t tail_base = file_size - 128ull;
+    const uint64_t rec_file_off = tail_base + 30ull;
+    /* ZIP64 EOCD Record */
+    zizhan_ipa_put_le32(z64_tail + 30u, 0x06064b50u);
+    zizhan_ipa_put_le64(z64_tail + 34u, 44ull);           /* size of remaining record */
+    zizhan_ipa_put_le64(z64_tail + 70u, 1024ull * 1024ull); /* 64-bit cd_size = 1 MiB */
+    zizhan_ipa_put_le64(z64_tail + 78u, 4ull * gib);      /* 64-bit cd_off = 4 GiB */
+    /* ZIP64 EOCD Locator */
+    zizhan_ipa_put_le32(z64_tail + 86u, 0x07064b50u);
+    zizhan_ipa_put_le64(z64_tail + 94u, rec_file_off);
+    zizhan_ipa_put_le32(z64_tail + 102u, 1u);
+    /* Standard EOCD */
+    zizhan_ipa_put_le32(z64_tail + 106u, 0x06054b50u);
+    zizhan_ipa_put_le32(z64_tail + 118u, 0xffffffffu);
+    zizhan_ipa_put_le32(z64_tail + 122u, 0xffffffffu);
+
+    uint64_t cd_off = 0ull;
+    uint64_t cd_size = 0ull;
+    assert(zizhan_ipa_validate_zip_eocd(z64_tail, sizeof(z64_tail), file_size) == 1);
+    assert(zizhan_ipa_validate_zip64_eocd(z64_tail, sizeof(z64_tail), 106u, file_size, &cd_off, &cd_size) == 1);
+    assert(cd_off == 4ull * gib && cd_size == 1024ull * 1024ull);
+
+    /* Corrupt ZIP64 cd_off + cd_size overflowing past ZIP64 EOCD Record -> rejected! */
+    zizhan_ipa_put_le64(z64_tail + 78u, rec_file_off);
+    assert(zizhan_ipa_validate_zip_eocd(z64_tail, sizeof(z64_tail), file_size) == 0);
+    /* Restore valid cd_off, corrupt UINT64_MAX cd_size -> rejected! */
+    zizhan_ipa_put_le64(z64_tail + 78u, 4ull * gib);
+    zizhan_ipa_put_le64(z64_tail + 70u, UINT64_MAX);
+    assert(zizhan_ipa_validate_zip_eocd(z64_tail, sizeof(z64_tail), file_size) == 0);
+    /* Restore valid cd_size, corrupt locator signature -> rejected! */
+    zizhan_ipa_put_le64(z64_tail + 70u, 1024ull * 1024ull);
+    zizhan_ipa_put_le32(z64_tail + 86u, 0xdeadbeefu);
+    assert(zizhan_ipa_validate_zip_eocd(z64_tail, sizeof(z64_tail), file_size) == 0);
+
+    /* 2. >1 GiB disk-space preflight (1.5 GiB IPA needs 3.75 GiB + 128 MiB) */
+    uint64_t req = 0ull;
+    const uint64_t ipa_15g = (3ull * gib) / 2ull;
+    const uint64_t exp_req = (ipa_15g * 2u) + (ipa_15g / 2u) + (128ull * 1024ull * 1024ull);
+    assert(zizhan_ipa_check_free_space(exp_req - 1ull, ipa_15g, &req) == 0 && req == exp_req);
+    assert(zizhan_ipa_check_free_space(exp_req, ipa_15g, &req) == 1);
+
+    /* 3. WatchKit stub path classification */
+    assert(zizhan_ipa_is_watch_stub_relpath("Payload/Demo.app/Watch/Companion.app/Companion") == 1);
+    assert(zizhan_ipa_is_watch_stub_relpath("./Payload/Demo.app/Watch/") == 1);
+    assert(zizhan_ipa_is_watch_stub_relpath("Watch/Stub.app/Info.plist") == 1);
+    assert(zizhan_ipa_is_watch_stub_relpath("Payload/Demo.app/Frameworks/WatchKit.framework/WatchKit") == 0);
+    assert(zizhan_ipa_is_watch_stub_relpath("Payload/Demo.app/Watchlist.json") == 0);
+    assert(zizhan_ipa_is_watch_stub_relpath("../Watch/evil") == 0);
+
+    /* 4. Deterministic ASan/UBSan fuzzing of malformed Mach-O, FAT/FAT64, LC_RPATH, and ZIP EOCD (2048 cases) */
+    uint64_t rng = 0x51a7c0de9e3779b9ull;
+    uint8_t fuzz[256];
+    for (unsigned iter = 0u; iter < 2048u; ++iter) {
+        for (size_t i = 0u; i < sizeof(fuzz); ++i) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            fuzz[i] = (uint8_t)(rng & 0xffu);
+        }
+        /* Seed realistic magics on 75% of iterations to stress deep parser branches */
+        const unsigned kind = iter % 8u;
+        if (kind == 0u || kind == 1u) {
+            zizhan_ipa_put_le32(fuzz + 0u, 0xfeedfacfu);
+            zizhan_ipa_put_le32(fuzz + 4u, 0x0100000cu);
+        } else if (kind == 2u) {
+            zizhan_ipa_put_be32(fuzz + 0u, 0xcafebabeu);
+        } else if (kind == 3u) {
+            zizhan_ipa_put_be32(fuzz + 0u, 0xcafebabfu);
+        } else if (kind == 4u) {
+            fuzz[sizeof(fuzz) - 22u] = 0x50u;
+            fuzz[sizeof(fuzz) - 21u] = 0x4bu;
+            fuzz[sizeof(fuzz) - 20u] = 0x05u;
+            fuzz[sizeof(fuzz) - 19u] = 0x06u;
+        } else if (kind == 5u) {
+            zizhan_ipa_put_le32(fuzz + 0u, 0xfeedfacfu);
+            zizhan_ipa_put_le32(fuzz + 4u, 0x0100000cu);
+            zizhan_ipa_put_le32(fuzz + 16u, (iter % 3u == 0u) ? UINT32_MAX : 4u);
+            zizhan_ipa_put_le32(fuzz + 20u, (iter % 2u == 0u) ? UINT32_MAX : 128u);
+        }
+        const size_t flen = 1u + (size_t)(rng % sizeof(fuzz));
+        ZizhanMachoReport rep;
+        (void)zizhan_macho_inspect(fuzz, flen, &rep);
+        (void)zizhan_macho_has_rpath(fuzz, flen, "/usr/lib/swift");
+        (void)zizhan_macho_links_rpath_swift(fuzz, flen);
+        int inj = 0;
+        (void)zizhan_macho_inject_rpath_inplace(fuzz, flen, "/usr/lib/swift", &inj);
+        (void)zizhan_ipa_validate_zip_eocd(fuzz, flen, (uint64_t)flen + (rng & 0xffffull));
+    }
+}
+
 int main(void) {
     test_sha256_vector();
     test_fairplay_rejection_and_decrypted_pass();
@@ -883,6 +1079,8 @@ int main(void) {
     test_du512_zip_eocd_and_traversal_fuzz();
     test_du611_macho_cmdsize_wrap_rejected();
     test_du798_large_ipa_free_space_preflight();
+    test_uat54_rpath_swift_inject_idempotent_and_resign();
+    test_uat58_zip64_watch_and_malformed_fuzz();
     puts("PASS ipa-install18");
     return 0;
 }

@@ -111,6 +111,8 @@ def main(argv=None):
         "zizhan-cam-softisp-v3.py",
         "zizhan-cam-cci-pm8008-faults.py",
         "run-wave-photos-edit.py",
+        "service-policy18.py",
+        "pongwifi-batch-plan.py",
     ):
         suites.append(host_check_runner.SuiteSpec(name=daily02_name, cmd=(sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)), timeout=120.0))
     suites.append(host_check_runner.SuiteSpec(name="check-infra-app-host.py", cmd=(sys.executable, str(ROOT / "tools/zizhan/mac/check-infra-app-host.py")), timeout=180.0))

@@ -850,25 +850,81 @@ static inline void zizhan_mtl_patch_max_buffer_and_uma_default(bool log_stderr)
     }
 }
 
-/* DU-565: Guard -[MPSKernel initWithDevice:] and -[MPSKernel initWithCoder:device:] against
- * MPSKernel.mm:60 SIGABRT ("Failed to get MPSDevice") when Photos/Vision/CoreImage invokes
- * MPSCNNPoolingMax (or any MPSKernel subclass) on a non-Apple Turnip/Vulkan Metal device
- * where MPSSupportsMTLDevice(device) == NO. Returning nil lets callers gracefully skip
- * optional ML/saliency/subject-lift passes or fall back to CPU without crashing Photos.
+/* DU-565 / DU-594 / UAT-44: Guard MPSKernel AND all non-MPSKernel MPS factory/resource
+ * initializers (MPSImage, MPSTemporaryImage, MPSNDArray, MPSTemporaryNDArray, MPSMatrix,
+ * MPSTemporaryMatrix, MPSVector, MPSTemporaryVector, MPSCommandBuffer, MPSGraphDevice,
+ * MPSAccelerationStructureGroup, MPSSVGFDenoiser) against MPSKernel.mm:60 SIGABRT
+ * ("Failed to get MPSDevice") on non-Apple Turnip/Vulkan Metal devices where
+ * MPSSupportsMTLDevice(device) == NO. Returning nil lets Photos/Vision/Notes/Safari/
+ * CoreImage/MediaAnalysis fall back cleanly to CoreImage/CPU without crashing.
  * Opt-out: zizhan_mps_guard=0 (or zizhan_photos_vk_guard=0). */
 typedef id (*ZizhanMpsInitDevFn)(id, SEL, id);
 typedef id (*ZizhanMpsInitCoderDevFn)(id, SEL, id, id);
 typedef id (*ZizhanMpsCopyZoneDevFn)(id, SEL, void *, id);
+typedef id (*ZizhanMpsInitDevDescFn)(id, SEL, id, id);
+typedef id (*ZizhanMpsInitTexChFn)(id, SEL, id, uint64_t);
+typedef id (*ZizhanMpsInitTexChLayoutFn)(id, SEL, id, uint64_t, uint64_t);
+typedef id (*ZizhanMpsTempImgTexChFn)(id, SEL, id, id, uint64_t);
+typedef void (*ZizhanMpsPrefetchFn)(id, SEL, id, id);
+typedef id (*ZizhanMpsInitBufOffDescFn)(id, SEL, id, uint64_t, id);
+typedef id (*ZizhanMpsInitDevDescFlagFn)(id, SEL, id, id, signed char);
+typedef id (*ZizhanMpsInitDevScalarFn)(id, SEL, id, double);
+typedef id (*ZizhanMpsGraphInitTypeDevFn)(id, SEL, uint32_t, id);
 typedef signed char (*ZizhanMpsSupportsFn)(id);
+
+enum {
+    ZIZHAN_MPS_BIT_KERNEL      = 1u << 0,
+    ZIZHAN_MPS_BIT_IMAGE       = 1u << 1,
+    ZIZHAN_MPS_BIT_TEMP_IMAGE  = 1u << 2,
+    ZIZHAN_MPS_BIT_NDARRAY     = 1u << 3,
+    ZIZHAN_MPS_BIT_TEMP_ND     = 1u << 4,
+    ZIZHAN_MPS_BIT_MATRIX      = 1u << 5,
+    ZIZHAN_MPS_BIT_TEMP_MATRIX = 1u << 6,
+    ZIZHAN_MPS_BIT_VECTOR      = 1u << 7,
+    ZIZHAN_MPS_BIT_TEMP_VECTOR = 1u << 8,
+    ZIZHAN_MPS_BIT_CMDBUF      = 1u << 9,
+    ZIZHAN_MPS_BIT_GRAPH_DEV   = 1u << 10,
+    ZIZHAN_MPS_BIT_RAY_AUX     = 1u << 11,
+    ZIZHAN_MPS_MASK_ALL        = (1u << 12) - 1u,
+};
 
 static pthread_mutex_t g_zizhan_mps_guard_lock = PTHREAD_MUTEX_INITIALIZER;
 static ZizhanMpsInitDevFn g_zizhan_mps_orig_init_dev;
 static ZizhanMpsInitCoderDevFn g_zizhan_mps_orig_init_coder_dev;
 static ZizhanMpsCopyZoneDevFn g_zizhan_mps_orig_copy_zone_dev;
-typedef id (*ZizhanMpsInitDevDescFn)(id, SEL, id, id);
 static ZizhanMpsInitDevDescFn g_zizhan_mps_image_orig_init_dev_desc;
+static ZizhanMpsInitTexChFn g_zizhan_mps_image_orig_init_tex_ch;
+static ZizhanMpsInitTexChLayoutFn g_zizhan_mps_image_orig_init_tex_ch_layout;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_tmpimg_orig_img_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_tmpimg_orig_tex_desc;
+static ZizhanMpsTempImgTexChFn g_zizhan_mps_tmpimg_orig_tex_desc_ch;
+static ZizhanMpsPrefetchFn g_zizhan_mps_tmpimg_orig_prefetch;
 static ZizhanMpsInitDevDescFn g_zizhan_mps_ndarray_orig_init_dev_desc;
-static uint32_t g_zizhan_mps_guard_installed;
+static ZizhanMpsInitDevDescFlagFn g_zizhan_mps_ndarray_orig_init_dev_desc_tex;
+static ZizhanMpsInitDevScalarFn g_zizhan_mps_ndarray_orig_init_dev_scalar;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_ndarray_orig_init_dev_matrix;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_ndarray_orig_init_buf_desc;
+static ZizhanMpsInitBufOffDescFn g_zizhan_mps_ndarray_orig_init_buf_off_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_tmpnd_orig_cls_cmd_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_tmpnd_orig_init_cmd_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_matrix_orig_init_dev_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_matrix_orig_init_buf_desc;
+static ZizhanMpsInitBufOffDescFn g_zizhan_mps_matrix_orig_init_buf_off_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_tmpmat_orig_cls_cmd_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_tmpmat_orig_init_cmd_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_vector_orig_init_dev_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_vector_orig_init_buf_desc;
+static ZizhanMpsInitBufOffDescFn g_zizhan_mps_vector_orig_init_buf_off_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_tmpvec_orig_cls_cmd_desc;
+static ZizhanMpsInitDevDescFn g_zizhan_mps_tmpvec_orig_init_cmd_desc;
+static ZizhanMpsInitDevFn g_zizhan_mps_cmdbuf_orig_cls;
+static ZizhanMpsInitDevFn g_zizhan_mps_cmdbuf_orig_init;
+static ZizhanMpsInitDevFn g_zizhan_mps_graphdev_orig_cls;
+static ZizhanMpsGraphInitTypeDevFn g_zizhan_mps_graphdev_orig_init_type_dev;
+static ZizhanMpsInitDevFn g_zizhan_mps_accelgrp_orig_init_dev;
+static ZizhanMpsInitTexChFn g_zizhan_mps_accelgrp_orig_init_dev_mode;
+static ZizhanMpsInitDevFn g_zizhan_mps_svgf_orig_init_dev;
+static uint32_t g_zizhan_mps_guard_mask;
 static uint32_t g_zizhan_mps_block_logged;
 
 static inline bool zizhan_mps_device_is_unsupported(id device)
@@ -891,18 +947,43 @@ static inline bool zizhan_mps_device_is_unsupported(id device)
     return false;
 }
 
+static inline bool zizhan_mps_owner_device_is_unsupported(id owner)
+{
+    if (!owner) {
+        return true;
+    }
+    SEL sResp = sel_registerName("respondsToSelector:");
+    SEL sDev = sel_registerName("device");
+    if (!((signed char (*)(id, SEL, SEL))objc_msgSend)(owner, sResp, sDev)) {
+        return true;
+    }
+    id dev = ((id (*)(id, SEL))objc_msgSend)(owner, sDev);
+    return zizhan_mps_device_is_unsupported(dev);
+}
+
+static inline void zizhan_mps_log_block_once(const char *tag, id obj, id self)
+{
+    if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+        fprintf(stderr,
+            "Pong UI18: %s blocked unsupported Metal device (%s) on %s -> nil\n",
+            tag,
+            obj ? object_getClassName(obj) : "nil",
+            self ? object_getClassName(self) : "nil");
+    }
+}
+
+static inline void zizhan_mps_release_self(id self)
+{
+    if (self) {
+        ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+    }
+}
+
 static id zizhan_mps_kernel_init_with_device_imp(id self, SEL _cmd, id device)
 {
     if (zizhan_mps_device_is_unsupported(device)) {
-        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
-            fprintf(stderr,
-                "Pong UI18: MPSKernel initWithDevice: blocked unsupported Metal device (%s) on %s -> nil\n",
-                device ? object_getClassName(device) : "nil",
-                self ? object_getClassName(self) : "nil");
-        }
-        if (self) {
-            ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
-        }
+        zizhan_mps_log_block_once("MPSKernel initWithDevice:", device, self);
+        zizhan_mps_release_self(self);
         return nil;
     }
     ZizhanMpsInitDevFn orig = __atomic_load_n(&g_zizhan_mps_orig_init_dev, __ATOMIC_ACQUIRE);
@@ -912,15 +993,8 @@ static id zizhan_mps_kernel_init_with_device_imp(id self, SEL _cmd, id device)
 static id zizhan_mps_kernel_init_with_coder_device_imp(id self, SEL _cmd, id coder, id device)
 {
     if (zizhan_mps_device_is_unsupported(device)) {
-        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
-            fprintf(stderr,
-                "Pong UI18: MPSKernel initWithCoder:device: blocked unsupported Metal device (%s) on %s -> nil\n",
-                device ? object_getClassName(device) : "nil",
-                self ? object_getClassName(self) : "nil");
-        }
-        if (self) {
-            ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
-        }
+        zizhan_mps_log_block_once("MPSKernel initWithCoder:device:", device, self);
+        zizhan_mps_release_self(self);
         return nil;
     }
     ZizhanMpsInitCoderDevFn orig = __atomic_load_n(&g_zizhan_mps_orig_init_coder_dev, __ATOMIC_ACQUIRE);
@@ -930,12 +1004,7 @@ static id zizhan_mps_kernel_init_with_coder_device_imp(id self, SEL _cmd, id cod
 static id zizhan_mps_kernel_copy_zone_device_imp(id self, SEL _cmd, void *zone, id device)
 {
     if (zizhan_mps_device_is_unsupported(device)) {
-        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
-            fprintf(stderr,
-                "Pong UI18: MPSKernel copyWithZone:device: blocked unsupported Metal device (%s) on %s -> nil\n",
-                device ? object_getClassName(device) : "nil",
-                self ? object_getClassName(self) : "nil");
-        }
+        zizhan_mps_log_block_once("MPSKernel copyWithZone:device:", device, self);
         return nil;
     }
     ZizhanMpsCopyZoneDevFn orig = __atomic_load_n(&g_zizhan_mps_orig_copy_zone_dev, __ATOMIC_ACQUIRE);
@@ -945,114 +1014,550 @@ static id zizhan_mps_kernel_copy_zone_device_imp(id self, SEL _cmd, void *zone, 
 static id zizhan_mps_image_init_dev_desc_imp(id self, SEL _cmd, id device, id desc)
 {
     if (zizhan_mps_device_is_unsupported(device)) {
-        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
-            fprintf(stderr,
-                "Pong UI18: MPSImage initWithDevice:imageDescriptor: blocked unsupported Metal device (%s) on %s -> nil\n",
-                device ? object_getClassName(device) : "nil",
-                self ? object_getClassName(self) : "nil");
-        }
-        if (self) {
-            ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
-        }
+        zizhan_mps_log_block_once("MPSImage initWithDevice:imageDescriptor:", device, self);
+        zizhan_mps_release_self(self);
         return nil;
     }
     ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_image_orig_init_dev_desc, __ATOMIC_ACQUIRE);
     return orig ? orig(self, _cmd, device, desc) : nil;
 }
 
+static id zizhan_mps_image_init_tex_ch_imp(id self, SEL _cmd, id tex, uint64_t ch)
+{
+    if (zizhan_mps_owner_device_is_unsupported(tex)) {
+        zizhan_mps_log_block_once("MPSImage initWithTexture:featureChannels:", tex, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitTexChFn orig = __atomic_load_n(&g_zizhan_mps_image_orig_init_tex_ch, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, tex, ch) : nil;
+}
+
+static id zizhan_mps_image_init_tex_ch_layout_imp(id self, SEL _cmd, id tex, uint64_t ch, uint64_t layout)
+{
+    if (zizhan_mps_owner_device_is_unsupported(tex)) {
+        zizhan_mps_log_block_once("MPSImage initWithTexture:featureChannels:featureChannelsLayout:", tex, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitTexChLayoutFn orig = __atomic_load_n(&g_zizhan_mps_image_orig_init_tex_ch_layout, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, tex, ch, layout) : nil;
+}
+
+static id zizhan_mps_tmpimg_img_desc_imp(id cls, SEL _cmd, id cmdBuf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryImage +temporaryImageWithCommandBuffer:imageDescriptor:", cmdBuf, cls);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_tmpimg_orig_img_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(cls, _cmd, cmdBuf, desc) : nil;
+}
+
+static id zizhan_mps_tmpimg_tex_desc_imp(id cls, SEL _cmd, id cmdBuf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryImage +temporaryImageWithCommandBuffer:textureDescriptor:", cmdBuf, cls);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_tmpimg_orig_tex_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(cls, _cmd, cmdBuf, desc) : nil;
+}
+
+static id zizhan_mps_tmpimg_tex_desc_ch_imp(id cls, SEL _cmd, id cmdBuf, id desc, uint64_t ch)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryImage +temporaryImageWithCommandBuffer:textureDescriptor:featureChannels:", cmdBuf, cls);
+        return nil;
+    }
+    ZizhanMpsTempImgTexChFn orig = __atomic_load_n(&g_zizhan_mps_tmpimg_orig_tex_desc_ch, __ATOMIC_ACQUIRE);
+    return orig ? orig(cls, _cmd, cmdBuf, desc, ch) : nil;
+}
+
+static void zizhan_mps_tmpimg_prefetch_imp(id cls, SEL _cmd, id cmdBuf, id list)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryImage +prefetchStorageWithCommandBuffer:imageDescriptorList:", cmdBuf, cls);
+        return;
+    }
+    ZizhanMpsPrefetchFn orig = __atomic_load_n(&g_zizhan_mps_tmpimg_orig_prefetch, __ATOMIC_ACQUIRE);
+    if (orig) {
+        orig(cls, _cmd, cmdBuf, list);
+    }
+}
+
 static id zizhan_mps_ndarray_init_dev_desc_imp(id self, SEL _cmd, id device, id desc)
 {
     if (zizhan_mps_device_is_unsupported(device)) {
-        if (__atomic_exchange_n(&g_zizhan_mps_block_logged, 1u, __ATOMIC_RELAXED) == 0u) {
-            fprintf(stderr,
-                "Pong UI18: MPSNDArray initWithDevice:descriptor: blocked unsupported Metal device (%s) on %s -> nil\n",
-                device ? object_getClassName(device) : "nil",
-                self ? object_getClassName(self) : "nil");
-        }
-        if (self) {
-            ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
-        }
+        zizhan_mps_log_block_once("MPSNDArray initWithDevice:descriptor:", device, self);
+        zizhan_mps_release_self(self);
         return nil;
     }
     ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_ndarray_orig_init_dev_desc, __ATOMIC_ACQUIRE);
     return orig ? orig(self, _cmd, device, desc) : nil;
 }
 
+static id zizhan_mps_ndarray_init_dev_desc_tex_imp(id self, SEL _cmd, id device, id desc, signed char texBacked)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        zizhan_mps_log_block_once("MPSNDArray initWithDevice:descriptor:isTextureBacked:", device, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFlagFn orig = __atomic_load_n(&g_zizhan_mps_ndarray_orig_init_dev_desc_tex, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device, desc, texBacked) : nil;
+}
+
+static id zizhan_mps_ndarray_init_dev_scalar_imp(id self, SEL _cmd, id device, double scalar)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        zizhan_mps_log_block_once("MPSNDArray initWithDevice:scalar:", device, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevScalarFn orig = __atomic_load_n(&g_zizhan_mps_ndarray_orig_init_dev_scalar, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device, scalar) : nil;
+}
+
+static id zizhan_mps_ndarray_init_dev_matrix_imp(id self, SEL _cmd, id device, id matrix)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        zizhan_mps_log_block_once("MPSNDArray initWithDevice:matrix:", device, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_ndarray_orig_init_dev_matrix, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device, matrix) : nil;
+}
+
+static id zizhan_mps_ndarray_init_buf_desc_imp(id self, SEL _cmd, id buf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(buf)) {
+        zizhan_mps_log_block_once("MPSNDArray initWithBuffer:descriptor:", buf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_ndarray_orig_init_buf_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, buf, desc) : nil;
+}
+
+static id zizhan_mps_ndarray_init_buf_off_desc_imp(id self, SEL _cmd, id buf, uint64_t off, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(buf)) {
+        zizhan_mps_log_block_once("MPSNDArray initWithBuffer:offset:descriptor:", buf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitBufOffDescFn orig = __atomic_load_n(&g_zizhan_mps_ndarray_orig_init_buf_off_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, buf, off, desc) : nil;
+}
+
+static id zizhan_mps_tmpnd_cls_cmd_desc_imp(id cls, SEL _cmd, id cmdBuf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryNDArray +temporaryNDArrayWithCommandBuffer:descriptor:", cmdBuf, cls);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_tmpnd_orig_cls_cmd_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(cls, _cmd, cmdBuf, desc) : nil;
+}
+
+static id zizhan_mps_tmpnd_init_cmd_desc_imp(id self, SEL _cmd, id cmdBuf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryNDArray initWithCommandBuffer:descriptor:", cmdBuf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_tmpnd_orig_init_cmd_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, cmdBuf, desc) : nil;
+}
+
+static id zizhan_mps_matrix_init_dev_desc_imp(id self, SEL _cmd, id device, id desc)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        zizhan_mps_log_block_once("MPSMatrix initWithDevice:descriptor:", device, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_matrix_orig_init_dev_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device, desc) : nil;
+}
+
+static id zizhan_mps_matrix_init_buf_desc_imp(id self, SEL _cmd, id buf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(buf)) {
+        zizhan_mps_log_block_once("MPSMatrix initWithBuffer:descriptor:", buf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_matrix_orig_init_buf_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, buf, desc) : nil;
+}
+
+static id zizhan_mps_matrix_init_buf_off_desc_imp(id self, SEL _cmd, id buf, uint64_t off, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(buf)) {
+        zizhan_mps_log_block_once("MPSMatrix initWithBuffer:offset:descriptor:", buf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitBufOffDescFn orig = __atomic_load_n(&g_zizhan_mps_matrix_orig_init_buf_off_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, buf, off, desc) : nil;
+}
+
+static id zizhan_mps_tmpmat_cls_cmd_desc_imp(id cls, SEL _cmd, id cmdBuf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryMatrix +temporaryMatrixWithCommandBuffer:matrixDescriptor:", cmdBuf, cls);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_tmpmat_orig_cls_cmd_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(cls, _cmd, cmdBuf, desc) : nil;
+}
+
+static id zizhan_mps_tmpmat_init_cmd_desc_imp(id self, SEL _cmd, id cmdBuf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryMatrix initWithCommandBuffer:matrixDescriptor:", cmdBuf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_tmpmat_orig_init_cmd_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, cmdBuf, desc) : nil;
+}
+
+static id zizhan_mps_vector_init_dev_desc_imp(id self, SEL _cmd, id device, id desc)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        zizhan_mps_log_block_once("MPSVector initWithDevice:descriptor:", device, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_vector_orig_init_dev_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device, desc) : nil;
+}
+
+static id zizhan_mps_vector_init_buf_desc_imp(id self, SEL _cmd, id buf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(buf)) {
+        zizhan_mps_log_block_once("MPSVector initWithBuffer:descriptor:", buf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_vector_orig_init_buf_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, buf, desc) : nil;
+}
+
+static id zizhan_mps_vector_init_buf_off_desc_imp(id self, SEL _cmd, id buf, uint64_t off, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(buf)) {
+        zizhan_mps_log_block_once("MPSVector initWithBuffer:offset:descriptor:", buf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitBufOffDescFn orig = __atomic_load_n(&g_zizhan_mps_vector_orig_init_buf_off_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, buf, off, desc) : nil;
+}
+
+static id zizhan_mps_tmpvec_cls_cmd_desc_imp(id cls, SEL _cmd, id cmdBuf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryVector +temporaryVectorWithCommandBuffer:descriptor:", cmdBuf, cls);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_tmpvec_orig_cls_cmd_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(cls, _cmd, cmdBuf, desc) : nil;
+}
+
+static id zizhan_mps_tmpvec_init_cmd_desc_imp(id self, SEL _cmd, id cmdBuf, id desc)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSTemporaryVector initWithCommandBuffer:descriptor:", cmdBuf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevDescFn orig = __atomic_load_n(&g_zizhan_mps_tmpvec_orig_init_cmd_desc, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, cmdBuf, desc) : nil;
+}
+
+static id zizhan_mps_cmdbuf_cls_imp(id cls, SEL _cmd, id cmdBuf)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSCommandBuffer +commandBufferWithCommandBuffer:", cmdBuf, cls);
+        return nil;
+    }
+    ZizhanMpsInitDevFn orig = __atomic_load_n(&g_zizhan_mps_cmdbuf_orig_cls, __ATOMIC_ACQUIRE);
+    return orig ? orig(cls, _cmd, cmdBuf) : nil;
+}
+
+static id zizhan_mps_cmdbuf_init_imp(id self, SEL _cmd, id cmdBuf)
+{
+    if (zizhan_mps_owner_device_is_unsupported(cmdBuf)) {
+        zizhan_mps_log_block_once("MPSCommandBuffer initWithCommandBuffer:", cmdBuf, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevFn orig = __atomic_load_n(&g_zizhan_mps_cmdbuf_orig_init, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, cmdBuf) : nil;
+}
+
+static id zizhan_mps_graphdev_cls_imp(id cls, SEL _cmd, id device)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        zizhan_mps_log_block_once("MPSGraphDevice +deviceWithMTLDevice:", device, cls);
+        return nil;
+    }
+    ZizhanMpsInitDevFn orig = __atomic_load_n(&g_zizhan_mps_graphdev_orig_cls, __ATOMIC_ACQUIRE);
+    return orig ? orig(cls, _cmd, device) : nil;
+}
+
+static id zizhan_mps_graphdev_init_type_dev_imp(id self, SEL _cmd, uint32_t devType, id metalDevice)
+{
+    /* Preserve CPUDevice/ANEDevice (metalDevice == nil); only reject unsupported Metal devices. */
+    if (metalDevice != nil && zizhan_mps_device_is_unsupported(metalDevice)) {
+        zizhan_mps_log_block_once("MPSGraphDevice initWithDeviceType:metalDevice:", metalDevice, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsGraphInitTypeDevFn orig = __atomic_load_n(&g_zizhan_mps_graphdev_orig_init_type_dev, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, devType, metalDevice) : nil;
+}
+
+static id zizhan_mps_accelgrp_init_dev_imp(id self, SEL _cmd, id device)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        zizhan_mps_log_block_once("MPSAccelerationStructureGroup initWithDevice:", device, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevFn orig = __atomic_load_n(&g_zizhan_mps_accelgrp_orig_init_dev, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device) : nil;
+}
+
+static id zizhan_mps_accelgrp_init_dev_mode_imp(id self, SEL _cmd, id device, uint64_t mode)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        zizhan_mps_log_block_once("MPSAccelerationStructureGroup initWithDevice:storageMode:", device, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitTexChFn orig = __atomic_load_n(&g_zizhan_mps_accelgrp_orig_init_dev_mode, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device, mode) : nil;
+}
+
+static id zizhan_mps_svgf_init_dev_imp(id self, SEL _cmd, id device)
+{
+    if (zizhan_mps_device_is_unsupported(device)) {
+        zizhan_mps_log_block_once("MPSSVGFDenoiser initWithDevice:", device, self);
+        zizhan_mps_release_self(self);
+        return nil;
+    }
+    ZizhanMpsInitDevFn orig = __atomic_load_n(&g_zizhan_mps_svgf_orig_init_dev, __ATOMIC_ACQUIRE);
+    return orig ? orig(self, _cmd, device) : nil;
+}
+
+#define ZIZHAN_MPS_HOOK_INST(cls_var, sel_str, fn_type, orig_var, new_imp) \
+    do { \
+        Method z_m = class_getInstanceMethod((cls_var), sel_registerName(sel_str)); \
+        if (z_m) { \
+            IMP z_cur = method_getImplementation(z_m); \
+            if (z_cur != (IMP)(new_imp)) { \
+                __atomic_store_n(&(orig_var), (fn_type)z_cur, __ATOMIC_RELEASE); \
+                (void)method_setImplementation(z_m, (IMP)(new_imp)); \
+            } \
+        } \
+    } while (0)
+
+#define ZIZHAN_MPS_HOOK_CLS(cls_var, sel_str, fn_type, orig_var, new_imp) \
+    do { \
+        Method z_m = class_getClassMethod((cls_var), sel_registerName(sel_str)); \
+        if (z_m) { \
+            IMP z_cur = method_getImplementation(z_m); \
+            if (z_cur != (IMP)(new_imp)) { \
+                __atomic_store_n(&(orig_var), (fn_type)z_cur, __ATOMIC_RELEASE); \
+                (void)method_setImplementation(z_m, (IMP)(new_imp)); \
+            } \
+        } \
+    } while (0)
+
+static inline uint32_t zizhan_mps_guard_installed_mask(void)
+{
+    return __atomic_load_n(&g_zizhan_mps_guard_mask, __ATOMIC_ACQUIRE);
+}
+
 static inline bool zizhan_mps_patch_kernel_init_guard(bool log_stderr)
 {
-    if (__atomic_load_n(&g_zizhan_mps_guard_installed, __ATOMIC_ACQUIRE) != 0u) {
+    uint32_t cur_mask = __atomic_load_n(&g_zizhan_mps_guard_mask, __ATOMIC_ACQUIRE);
+    if (cur_mask == ZIZHAN_MPS_MASK_ALL) {
         return true;
     }
-    Class mpsCls = objc_lookUpClass("MPSKernel");
-    if (!mpsCls) {
-        return false;
-    }
-    bool installed = false;
     pthread_mutex_lock(&g_zizhan_mps_guard_lock);
-    if (__atomic_load_n(&g_zizhan_mps_guard_installed, __ATOMIC_RELAXED) != 0u) {
-        installed = true;
-    } else {
-        SEL sInit = sel_registerName("initWithDevice:");
-        Method mInit = class_getInstanceMethod(mpsCls, sInit);
-        if (mInit) {
-            IMP cur = method_getImplementation(mInit);
-            if (cur != (IMP)zizhan_mps_kernel_init_with_device_imp) {
-                __atomic_store_n(&g_zizhan_mps_orig_init_dev, (ZizhanMpsInitDevFn)cur, __ATOMIC_RELEASE);
-                (void)method_setImplementation(mInit, (IMP)zizhan_mps_kernel_init_with_device_imp);
-            }
-            installed = true;
+    uint32_t mask = __atomic_load_n(&g_zizhan_mps_guard_mask, __ATOMIC_RELAXED);
+    const uint32_t before = mask;
+
+    if ((mask & ZIZHAN_MPS_BIT_KERNEL) == 0u) {
+        Class mpsCls = objc_lookUpClass("MPSKernel");
+        if (mpsCls) {
+            ZIZHAN_MPS_HOOK_INST(mpsCls, "initWithDevice:", ZizhanMpsInitDevFn,
+                                 g_zizhan_mps_orig_init_dev, zizhan_mps_kernel_init_with_device_imp);
+            ZIZHAN_MPS_HOOK_INST(mpsCls, "initWithCoder:device:", ZizhanMpsInitCoderDevFn,
+                                 g_zizhan_mps_orig_init_coder_dev, zizhan_mps_kernel_init_with_coder_device_imp);
+            ZIZHAN_MPS_HOOK_INST(mpsCls, "copyWithZone:device:", ZizhanMpsCopyZoneDevFn,
+                                 g_zizhan_mps_orig_copy_zone_dev, zizhan_mps_kernel_copy_zone_device_imp);
+            mask |= ZIZHAN_MPS_BIT_KERNEL;
         }
-        SEL sCoder = sel_registerName("initWithCoder:device:");
-        Method mCoder = class_getInstanceMethod(mpsCls, sCoder);
-        if (mCoder) {
-            IMP curC = method_getImplementation(mCoder);
-            if (curC != (IMP)zizhan_mps_kernel_init_with_coder_device_imp) {
-                __atomic_store_n(&g_zizhan_mps_orig_init_coder_dev, (ZizhanMpsInitCoderDevFn)curC, __ATOMIC_RELEASE);
-                (void)method_setImplementation(mCoder, (IMP)zizhan_mps_kernel_init_with_coder_device_imp);
+    }
+    if ((mask & ZIZHAN_MPS_BIT_IMAGE) == 0u) {
+        Class c = objc_lookUpClass("MPSImage");
+        if (c) {
+            ZIZHAN_MPS_HOOK_INST(c, "initWithDevice:imageDescriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_image_orig_init_dev_desc, zizhan_mps_image_init_dev_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithTexture:featureChannels:", ZizhanMpsInitTexChFn,
+                                 g_zizhan_mps_image_orig_init_tex_ch, zizhan_mps_image_init_tex_ch_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithTexture:featureChannels:featureChannelsLayout:", ZizhanMpsInitTexChLayoutFn,
+                                 g_zizhan_mps_image_orig_init_tex_ch_layout, zizhan_mps_image_init_tex_ch_layout_imp);
+            mask |= ZIZHAN_MPS_BIT_IMAGE;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_TEMP_IMAGE) == 0u) {
+        Class c = objc_lookUpClass("MPSTemporaryImage");
+        if (c) {
+            ZIZHAN_MPS_HOOK_CLS(c, "temporaryImageWithCommandBuffer:imageDescriptor:", ZizhanMpsInitDevDescFn,
+                                g_zizhan_mps_tmpimg_orig_img_desc, zizhan_mps_tmpimg_img_desc_imp);
+            ZIZHAN_MPS_HOOK_CLS(c, "temporaryImageWithCommandBuffer:textureDescriptor:", ZizhanMpsInitDevDescFn,
+                                g_zizhan_mps_tmpimg_orig_tex_desc, zizhan_mps_tmpimg_tex_desc_imp);
+            ZIZHAN_MPS_HOOK_CLS(c, "temporaryImageWithCommandBuffer:textureDescriptor:featureChannels:", ZizhanMpsTempImgTexChFn,
+                                g_zizhan_mps_tmpimg_orig_tex_desc_ch, zizhan_mps_tmpimg_tex_desc_ch_imp);
+            ZIZHAN_MPS_HOOK_CLS(c, "prefetchStorageWithCommandBuffer:imageDescriptorList:", ZizhanMpsPrefetchFn,
+                                g_zizhan_mps_tmpimg_orig_prefetch, zizhan_mps_tmpimg_prefetch_imp);
+            mask |= ZIZHAN_MPS_BIT_TEMP_IMAGE;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_NDARRAY) == 0u) {
+        Class c = objc_lookUpClass("MPSNDArray");
+        if (c) {
+            ZIZHAN_MPS_HOOK_INST(c, "initWithDevice:descriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_ndarray_orig_init_dev_desc, zizhan_mps_ndarray_init_dev_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithDevice:descriptor:isTextureBacked:", ZizhanMpsInitDevDescFlagFn,
+                                 g_zizhan_mps_ndarray_orig_init_dev_desc_tex, zizhan_mps_ndarray_init_dev_desc_tex_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithDevice:scalar:", ZizhanMpsInitDevScalarFn,
+                                 g_zizhan_mps_ndarray_orig_init_dev_scalar, zizhan_mps_ndarray_init_dev_scalar_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithDevice:matrix:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_ndarray_orig_init_dev_matrix, zizhan_mps_ndarray_init_dev_matrix_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithBuffer:descriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_ndarray_orig_init_buf_desc, zizhan_mps_ndarray_init_buf_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithBuffer:offset:descriptor:", ZizhanMpsInitBufOffDescFn,
+                                 g_zizhan_mps_ndarray_orig_init_buf_off_desc, zizhan_mps_ndarray_init_buf_off_desc_imp);
+            mask |= ZIZHAN_MPS_BIT_NDARRAY;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_TEMP_ND) == 0u) {
+        Class c = objc_lookUpClass("MPSTemporaryNDArray");
+        if (c) {
+            ZIZHAN_MPS_HOOK_CLS(c, "temporaryNDArrayWithCommandBuffer:descriptor:", ZizhanMpsInitDevDescFn,
+                                g_zizhan_mps_tmpnd_orig_cls_cmd_desc, zizhan_mps_tmpnd_cls_cmd_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithCommandBuffer:descriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_tmpnd_orig_init_cmd_desc, zizhan_mps_tmpnd_init_cmd_desc_imp);
+            mask |= ZIZHAN_MPS_BIT_TEMP_ND;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_MATRIX) == 0u) {
+        Class c = objc_lookUpClass("MPSMatrix");
+        if (c) {
+            ZIZHAN_MPS_HOOK_INST(c, "initWithDevice:descriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_matrix_orig_init_dev_desc, zizhan_mps_matrix_init_dev_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithBuffer:descriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_matrix_orig_init_buf_desc, zizhan_mps_matrix_init_buf_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithBuffer:offset:descriptor:", ZizhanMpsInitBufOffDescFn,
+                                 g_zizhan_mps_matrix_orig_init_buf_off_desc, zizhan_mps_matrix_init_buf_off_desc_imp);
+            mask |= ZIZHAN_MPS_BIT_MATRIX;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_TEMP_MATRIX) == 0u) {
+        Class c = objc_lookUpClass("MPSTemporaryMatrix");
+        if (c) {
+            ZIZHAN_MPS_HOOK_CLS(c, "temporaryMatrixWithCommandBuffer:matrixDescriptor:", ZizhanMpsInitDevDescFn,
+                                g_zizhan_mps_tmpmat_orig_cls_cmd_desc, zizhan_mps_tmpmat_cls_cmd_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithCommandBuffer:matrixDescriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_tmpmat_orig_init_cmd_desc, zizhan_mps_tmpmat_init_cmd_desc_imp);
+            mask |= ZIZHAN_MPS_BIT_TEMP_MATRIX;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_VECTOR) == 0u) {
+        Class c = objc_lookUpClass("MPSVector");
+        if (c) {
+            ZIZHAN_MPS_HOOK_INST(c, "initWithDevice:descriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_vector_orig_init_dev_desc, zizhan_mps_vector_init_dev_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithBuffer:descriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_vector_orig_init_buf_desc, zizhan_mps_vector_init_buf_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithBuffer:offset:descriptor:", ZizhanMpsInitBufOffDescFn,
+                                 g_zizhan_mps_vector_orig_init_buf_off_desc, zizhan_mps_vector_init_buf_off_desc_imp);
+            mask |= ZIZHAN_MPS_BIT_VECTOR;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_TEMP_VECTOR) == 0u) {
+        Class c = objc_lookUpClass("MPSTemporaryVector");
+        if (c) {
+            ZIZHAN_MPS_HOOK_CLS(c, "temporaryVectorWithCommandBuffer:descriptor:", ZizhanMpsInitDevDescFn,
+                                g_zizhan_mps_tmpvec_orig_cls_cmd_desc, zizhan_mps_tmpvec_cls_cmd_desc_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithCommandBuffer:descriptor:", ZizhanMpsInitDevDescFn,
+                                 g_zizhan_mps_tmpvec_orig_init_cmd_desc, zizhan_mps_tmpvec_init_cmd_desc_imp);
+            mask |= ZIZHAN_MPS_BIT_TEMP_VECTOR;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_CMDBUF) == 0u) {
+        Class c = objc_lookUpClass("MPSCommandBuffer");
+        if (c) {
+            ZIZHAN_MPS_HOOK_CLS(c, "commandBufferWithCommandBuffer:", ZizhanMpsInitDevFn,
+                                g_zizhan_mps_cmdbuf_orig_cls, zizhan_mps_cmdbuf_cls_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithCommandBuffer:", ZizhanMpsInitDevFn,
+                                 g_zizhan_mps_cmdbuf_orig_init, zizhan_mps_cmdbuf_init_imp);
+            mask |= ZIZHAN_MPS_BIT_CMDBUF;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_GRAPH_DEV) == 0u) {
+        Class c = objc_lookUpClass("MPSGraphDevice");
+        if (c) {
+            ZIZHAN_MPS_HOOK_CLS(c, "deviceWithMTLDevice:", ZizhanMpsInitDevFn,
+                                g_zizhan_mps_graphdev_orig_cls, zizhan_mps_graphdev_cls_imp);
+            ZIZHAN_MPS_HOOK_INST(c, "initWithDeviceType:metalDevice:", ZizhanMpsGraphInitTypeDevFn,
+                                 g_zizhan_mps_graphdev_orig_init_type_dev, zizhan_mps_graphdev_init_type_dev_imp);
+            mask |= ZIZHAN_MPS_BIT_GRAPH_DEV;
+        }
+    }
+    if ((mask & ZIZHAN_MPS_BIT_RAY_AUX) == 0u) {
+        Class grp = objc_lookUpClass("MPSAccelerationStructureGroup");
+        Class svgf = objc_lookUpClass("MPSSVGFDenoiser");
+        if (grp || svgf) {
+            if (grp) {
+                ZIZHAN_MPS_HOOK_INST(grp, "initWithDevice:", ZizhanMpsInitDevFn,
+                                     g_zizhan_mps_accelgrp_orig_init_dev, zizhan_mps_accelgrp_init_dev_imp);
+                ZIZHAN_MPS_HOOK_INST(grp, "initWithDevice:storageMode:", ZizhanMpsInitTexChFn,
+                                     g_zizhan_mps_accelgrp_orig_init_dev_mode, zizhan_mps_accelgrp_init_dev_mode_imp);
+            }
+            if (svgf) {
+                ZIZHAN_MPS_HOOK_INST(svgf, "initWithDevice:", ZizhanMpsInitDevFn,
+                                     g_zizhan_mps_svgf_orig_init_dev, zizhan_mps_svgf_init_dev_imp);
+            }
+            if (grp && svgf) {
+                mask |= ZIZHAN_MPS_BIT_RAY_AUX;
             }
         }
-        SEL sCopy = sel_registerName("copyWithZone:device:");
-        Method mCopy = class_getInstanceMethod(mpsCls, sCopy);
-        if (mCopy) {
-            IMP curCp = method_getImplementation(mCopy);
-            if (curCp != (IMP)zizhan_mps_kernel_copy_zone_device_imp) {
-                __atomic_store_n(&g_zizhan_mps_orig_copy_zone_dev, (ZizhanMpsCopyZoneDevFn)curCp, __ATOMIC_RELEASE);
-                (void)method_setImplementation(mCopy, (IMP)zizhan_mps_kernel_copy_zone_device_imp);
-            }
-        }
-        /* DU-594: Also guard MPSImage and MPSNDArray factory initializers against unsupported devices */
-        Class mpsImgCls = objc_lookUpClass("MPSImage");
-        if (mpsImgCls) {
-            Method mImg = class_getInstanceMethod(mpsImgCls, sel_registerName("initWithDevice:imageDescriptor:"));
-            if (mImg) {
-                IMP curI = method_getImplementation(mImg);
-                if (curI != (IMP)zizhan_mps_image_init_dev_desc_imp) {
-                    __atomic_store_n(&g_zizhan_mps_image_orig_init_dev_desc, (ZizhanMpsInitDevDescFn)curI, __ATOMIC_RELEASE);
-                    (void)method_setImplementation(mImg, (IMP)zizhan_mps_image_init_dev_desc_imp);
-                }
-            }
-        }
-        Class mpsNdCls = objc_lookUpClass("MPSNDArray");
-        if (mpsNdCls) {
-            Method mNd = class_getInstanceMethod(mpsNdCls, sel_registerName("initWithDevice:descriptor:"));
-            if (mNd) {
-                IMP curN = method_getImplementation(mNd);
-                if (curN != (IMP)zizhan_mps_ndarray_init_dev_desc_imp) {
-                    __atomic_store_n(&g_zizhan_mps_ndarray_orig_init_dev_desc, (ZizhanMpsInitDevDescFn)curN, __ATOMIC_RELEASE);
-                    (void)method_setImplementation(mNd, (IMP)zizhan_mps_ndarray_init_dev_desc_imp);
-                }
-            }
-        }
-        if (installed) {
-            __atomic_store_n(&g_zizhan_mps_guard_installed, 1u, __ATOMIC_RELEASE);
-            if (log_stderr) {
-                fprintf(stderr, "Pong UI18: MPSKernel initWithDevice: guard installed\n");
-            }
+    }
+
+    if (mask != before) {
+        __atomic_store_n(&g_zizhan_mps_guard_mask, mask, __ATOMIC_RELEASE);
+        if (log_stderr && ((before & ZIZHAN_MPS_BIT_KERNEL) == 0u) && ((mask & ZIZHAN_MPS_BIT_KERNEL) != 0u)) {
+            fprintf(stderr, "Pong UI18: MPSKernel initWithDevice: guard installed (mask=0x%x)\n", (unsigned)mask);
         }
     }
     pthread_mutex_unlock(&g_zizhan_mps_guard_lock);
-    return installed;
+    return (mask & ZIZHAN_MPS_BIT_KERNEL) != 0u;
 }
+
+#undef ZIZHAN_MPS_HOOK_INST
+#undef ZIZHAN_MPS_HOOK_CLS
 #endif /* defined(__APPLE__) */
 
 /* DU-217: Conservative non-zero Metal device capacity floors for 3P Metal/CoreML

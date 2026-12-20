@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 
 REPO = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO.parent)))
@@ -37,6 +39,15 @@ def _safe_int(val: object, default: int = 0) -> int:
         return default
     try:
         return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: object, default: float | None = None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return default
 
@@ -1472,13 +1483,129 @@ def cmd_log(cli: ZizhanClient, args: argparse.Namespace) -> int:
     return 0
 
 
-def take_one_shot(cli: ZizhanClient, panel: str, scale: int, fmt: str, quality: int, out_path: Path) -> dict[str, str]:
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def encode_bgra_to_png(
+    bgra: bytes | bytearray | memoryview,
+    width: int,
+    height: int,
+    stride: int | None = None,
+    *,
+    compress_level: int = 1,
+) -> bytes:
+    """UAT-39: Fast pure-Python BGRA8 -> RGBA8 PNG encoder using memoryview + step-4 slice copy + zlib(level=1)."""
+    w = int(width)
+    h = int(height)
+    if w <= 0 or h <= 0 or w > 4096 or h > 4096:
+        raise ValueError(f"invalid PNG dimensions: {w}x{h}")
+    row_bytes = w * 4
+    src_stride = row_bytes if stride is None else int(stride)
+    if src_stride < row_bytes:
+        raise ValueError(f"stride {src_stride} < width*4 ({row_bytes})")
+    mv = memoryview(bgra)
+    if mv.ndim != 1 or mv.itemsize != 1:
+        mv = mv.cast("B")
+    need_src = (h - 1) * src_stride + row_bytes
+    if len(mv) < need_src:
+        raise ValueError(f"bgra buffer too small: {len(mv)} < {need_src}")
+    level = max(0, min(9, int(compress_level)))
+
+    dst_row_stride = 1 + row_bytes
+    # Zero-initialized bytearray sets every row's PNG filter byte (FilterType=0 None) in one allocation.
+    raw = bytearray(h * dst_row_stride)
+    alpha_row = b"\xff" * w
+    for y in range(h):
+        src_off = y * src_stride
+        src_row = mv[src_off : src_off + row_bytes]
+        dst_off = y * dst_row_stride + 1
+        dst_end = dst_off + row_bytes
+        raw[dst_off:dst_end:4] = src_row[2:row_bytes:4]
+        raw[dst_off + 1 : dst_end : 4] = src_row[1:row_bytes:4]
+        raw[dst_off + 2 : dst_end : 4] = src_row[0:row_bytes:4]
+        raw[dst_off + 3 : dst_end : 4] = alpha_row
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = zlib.compress(raw, level=level)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def take_one_shot_telemetry(
+    cli: ZizhanClient,
+    panel: str,
+    scale: int,
+    fmt: str,
+    quality: int,
+    out_path: Path,
+    *,
+    host_encode: bool = False,
+) -> tuple[dict[str, str], dict[str, object]]:
+    t0 = time.monotonic()
+    req_fmt = "raw" if (host_encode and fmt == "png") else fmt
     _, hdrs, raw = cli.request(
         "GET",
         "/api/screenshot",
-        {"panel": panel, "scale": scale, "format": fmt, "quality": quality},
+        {"panel": panel, "scale": scale, "format": req_fmt, "quality": quality},
     )
-    _atomic_write_bytes(out_path, raw)
+    t_fetch = time.monotonic()
+    fetch_ms = (t_fetch - t0) * 1000.0
+    dev_read_ms = _safe_float(hdrs.get("x-zizhan-read-ms"))
+    dev_encode_ms = _safe_float(hdrs.get("x-zizhan-encode-ms"))
+    dev_capture_ms = _safe_float(hdrs.get("x-zizhan-capture-ms"))
+
+    w = _safe_int(hdrs.get("x-zizhan-width"), 0)
+    h = _safe_int(hdrs.get("x-zizhan-height"), 0)
+    stride = _safe_int(hdrs.get("x-zizhan-stride"), w * 4)
+    out_bytes = raw
+    host_encode_ms = 0.0
+    used_host_encode = False
+    ctype = hdrs.get("content-type", "")
+    if host_encode and fmt == "png" and w > 0 and h > 0:
+        t_enc0 = time.monotonic()
+        out_bytes = encode_bgra_to_png(raw, w, h, stride if stride >= w * 4 else w * 4, compress_level=1)
+        host_encode_ms = (time.monotonic() - t_enc0) * 1000.0
+        used_host_encode = True
+        ctype = "image/png"
+        hdrs = dict(hdrs)
+        hdrs["content-type"] = "image/png"
+
+    _atomic_write_bytes(out_path, out_bytes)
+    total_ms = (time.monotonic() - t0) * 1000.0
+    is_png = ctype.startswith("image/png") or used_host_encode
+    read_ms = dev_read_ms if dev_read_ms is not None else fetch_ms
+    encode_ms = host_encode_ms if used_host_encode else (dev_encode_ms if dev_encode_ms is not None else 0.0)
+    throughput_mb_s = round((len(out_bytes) / (1024.0 * 1024.0)) / (total_ms / 1000.0), 3) if total_ms > 0.0 else 0.0
+    p_id = hdrs.get("x-zizhan-panel", "?")
+    p_name = {"1": "inner", "2": "outer"}.get(p_id, p_id)
+    telemetry: dict[str, object] = {
+        "ok": True,
+        "path": str(out_path),
+        "panel": p_name,
+        "width": w,
+        "height": h,
+        "src_width": _safe_int(hdrs.get("x-zizhan-src-width"), 0),
+        "src_height": _safe_int(hdrs.get("x-zizhan-src-height"), 0),
+        "seq": _safe_int(hdrs.get("x-zizhan-seq"), 0),
+        "format": "png" if is_png else fmt,
+        "host_encoded": used_host_encode,
+        "content_type": ctype,
+        "bytes": len(out_bytes),
+        "png_bytes": len(out_bytes) if is_png else 0,
+        "capture_ms": round(total_ms, 3),
+        "fetch_ms": round(fetch_ms, 3),
+        "read_ms": round(read_ms, 3),
+        "encode_ms": round(encode_ms, 3),
+        "device_capture_ms": round(dev_capture_ms, 3) if dev_capture_ms is not None else None,
+        "throughput_mb_s": throughput_mb_s,
+    }
+    return hdrs, telemetry
+
+
+def take_one_shot(cli: ZizhanClient, panel: str, scale: int, fmt: str, quality: int, out_path: Path) -> dict[str, str]:
+    hdrs, _ = take_one_shot_telemetry(cli, panel, scale, fmt, quality, out_path)
     return hdrs
 
 
@@ -1490,22 +1617,33 @@ def cmd_shot(cli: ZizhanClient, args: argparse.Namespace, src: Path) -> int:
     else:
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         out_path = src / "logs/shots" / f"shot-{ts}-{args.panel}.{ext}"
-    t0 = time.monotonic()
-    hdrs = take_one_shot(cli, args.panel, args.scale, args.format, args.quality, out_path)
-    dt_ms = (time.monotonic() - t0) * 1000.0
+    hdrs, telemetry = take_one_shot_telemetry(
+        cli,
+        args.panel,
+        args.scale,
+        args.format,
+        args.quality,
+        out_path,
+        host_encode=bool(getattr(args, "host_encode", False)),
+    )
     actual_ext = ".png" if hdrs.get("content-type", "").startswith("image/png") and out_path.suffix == ".jpg" else None
     if actual_ext and not args.output:
         new_path = out_path.with_suffix(actual_ext)
         out_path.replace(new_path)
         out_path = new_path
-    p_id = hdrs.get("x-zizhan-panel", "?")
-    p_name = {"1": "inner", "2": "outer"}.get(p_id, p_id)
-    print(
-        f"Saved {out_path} ({out_path.stat().st_size} B, panel={p_name}, "
-        f"{hdrs.get('x-zizhan-width')}x{hdrs.get('x-zizhan-height')} from "
-        f"{hdrs.get('x-zizhan-src-width')}x{hdrs.get('x-zizhan-src-height')}, "
-        f"seq={hdrs.get('x-zizhan-seq')}, {dt_ms:.1f} ms)"
-    )
+        telemetry["path"] = str(out_path)
+    if getattr(args, "json", False):
+        print(json.dumps(telemetry, indent=2))
+    else:
+        p_id = hdrs.get("x-zizhan-panel", "?")
+        p_name = {"1": "inner", "2": "outer"}.get(p_id, p_id)
+        dt_ms = float(telemetry["capture_ms"])  # type: ignore[arg-type]
+        print(
+            f"Saved {out_path} ({out_path.stat().st_size} B, panel={p_name}, "
+            f"{hdrs.get('x-zizhan-width')}x{hdrs.get('x-zizhan-height')} from "
+            f"{hdrs.get('x-zizhan-src-width')}x{hdrs.get('x-zizhan-src-height')}, "
+            f"seq={hdrs.get('x-zizhan-seq')}, {dt_ms:.1f} ms)"
+        )
     if args.open and sys.platform == "darwin":
         subprocess.run(["open", str(out_path)], check=False)
     return 0
@@ -1621,6 +1759,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_shot.add_argument("--scale", type=int, choices=(1, 2, 4), default=2)
     sp_shot.add_argument("--format", choices=("jpeg", "png", "raw"), default="jpeg")
     sp_shot.add_argument("--quality", type=int, default=82)
+    sp_shot.add_argument("--host-encode", action="store_true", help="Fetch raw BGRA and encode compressed PNG on host")
+    sp_shot.add_argument("--json", action="store_true", help="Print machine-readable screenshot telemetry JSON")
     sp_shot.add_argument("--open", action="store_true", help="Open saved image on macOS")
 
     sp_w = sub.add_parser("watch", help="Continuously update latest screenshot on disk")

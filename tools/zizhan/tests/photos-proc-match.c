@@ -48,8 +48,8 @@ int main(void)
         assert(p.install_photos_context_hook == 0u);
     }
 
-    /* 4. Third-party and stock non-Photos apps get outer 9:16 cover + location + avcapture, not photos_context */
-    const char *apps[] = {"MobileSafari", "AppStore", "WeChat", "ZizhanCompatSuite"};
+    /* 4. Third-party and stock non-Photos apps (including Safari & Notes) get outer 9:16 cover + location + avcapture */
+    const char *apps[] = {"MobileSafari", "MobileNotes", "AppStore", "WeChat", "ZizhanCompatSuite"};
     for (unsigned i = 0u; i < sizeof(apps) / sizeof(apps[0]); ++i) {
         assert(!zizhan_ui18_is_core_daemon_or_shell(apps[i]));
         assert(!zizhan_ui18_is_photos_process(apps[i]));
@@ -67,10 +67,12 @@ int main(void)
     assert(in_ui.early_exit_only == 1u && in_ui.install_assistant_defaults == 1u);
     assert(in_ui.install_app_sandbox_cover_hook == 0u);
 
-    /* 6. DU-685 & OBS-06: Media/photo analysis & Spotlight/search daemons early-exit with MPS/Metal guards only */
+    /* 6. DU-685, OBS-06 & UAT-44: Media/photo/vision analysis & Spotlight/search daemons early-exit with MPS/Metal guards only */
     const char *media_daemons[] = {
         "mediaanalysisd-service", "mediaanalysisd", "photoanalysisd",
-        "Spotlight", "searchd", "corespotlightd", "MediaRemoteUI"
+        "Spotlight", "searchd", "corespotlightd", "MediaRemoteUI",
+        "spotlightknowledged", "mediaartworkd", "ImageConversionService",
+        "VideoConversionService", "visionhwserverd"
     };
     for (unsigned i = 0u; i < sizeof(media_daemons) / sizeof(media_daemons[0]); ++i) {
         assert(zizhan_ui18_is_media_analysis_process(media_daemons[i]));

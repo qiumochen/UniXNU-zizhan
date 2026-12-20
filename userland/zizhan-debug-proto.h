@@ -381,6 +381,11 @@ static inline void zizhan_dbg_ring_read(const uint8_t *ring, uint32_t capacity,
     }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint64_t zizhan_dbg_u64_alias __attribute__((may_alias));
+typedef uint32_t zizhan_dbg_u32_alias __attribute__((may_alias));
+#endif
+
 /* Box-filter downsample one output row `out_y` from BGRA8 framebuffer (`scale` in {1, 2, 4}). */
 static inline void zizhan_dbg_downsample_bgra_row(uint8_t *dst_row,
                                                   const volatile uint8_t *src_base,
@@ -397,11 +402,83 @@ static inline void zizhan_dbg_downsample_bgra_row(uint8_t *dst_row,
     }
     if (scale == 1u) {
         const volatile uint8_t *s = src_base + (size_t)sy0 * src_stride;
-        for (size_t i = 0; i < (size_t)out_w * 4u; ++i) {
+        const size_t n = (size_t)out_w * 4u;
+        size_t i = 0u;
+#if defined(__GNUC__) || defined(__clang__)
+        if ((((uintptr_t)s & 7u) == 0u) && n >= 8u) {
+            const size_t n8 = n & ~(size_t)7u;
+            for (; i < n8; i += 8u) {
+                const uint64_t v = *(const volatile zizhan_dbg_u64_alias *)(const volatile void *)(s + i);
+                memcpy(dst_row + i, &v, 8u);
+            }
+        } else if ((((uintptr_t)s & 3u) == 0u) && n >= 4u) {
+            const size_t n4 = n & ~(size_t)3u;
+            for (; i < n4; i += 4u) {
+                const uint32_t v = *(const volatile zizhan_dbg_u32_alias *)(const volatile void *)(s + i);
+                memcpy(dst_row + i, &v, 4u);
+            }
+        }
+#endif
+        for (; i < n; ++i) {
             dst_row[i] = s[i];
         }
         return;
     }
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (scale == 2u) {
+        const volatile uint8_t *r0 = src_base + (size_t)sy0 * src_stride;
+        const volatile uint8_t *r1 = r0 + (size_t)src_stride;
+        if ((((uintptr_t)r0 & 7u) == 0u) && (((uintptr_t)r1 & 7u) == 0u)) {
+            for (uint32_t ox = 0u; ox < out_w; ++ox) {
+                const size_t xoff = (size_t)ox * 8u;
+                const uint64_t q0 = *(const volatile zizhan_dbg_u64_alias *)(const volatile void *)(r0 + xoff);
+                const uint64_t q1 = *(const volatile zizhan_dbg_u64_alias *)(const volatile void *)(r1 + xoff);
+                const uint32_t b = (uint32_t)((q0 & 0xffull) + ((q0 >> 32) & 0xffull) +
+                                              (q1 & 0xffull) + ((q1 >> 32) & 0xffull));
+                const uint32_t g = (uint32_t)(((q0 >> 8) & 0xffull) + ((q0 >> 40) & 0xffull) +
+                                              ((q1 >> 8) & 0xffull) + ((q1 >> 40) & 0xffull));
+                const uint32_t r = (uint32_t)(((q0 >> 16) & 0xffull) + ((q0 >> 48) & 0xffull) +
+                                              ((q1 >> 16) & 0xffull) + ((q1 >> 48) & 0xffull));
+                const uint32_t out_px = ((b + 2u) >> 2) |
+                                        (((g + 2u) >> 2) << 8) |
+                                        (((r + 2u) >> 2) << 16) |
+                                        0xff000000u;
+                memcpy(dst_row + (size_t)ox * 4u, &out_px, 4u);
+            }
+            return;
+        }
+    }
+    if (scale == 4u) {
+        const volatile uint8_t *r0 = src_base + (size_t)sy0 * src_stride;
+        const volatile uint8_t *r1 = r0 + (size_t)src_stride;
+        const volatile uint8_t *r2 = r1 + (size_t)src_stride;
+        const volatile uint8_t *r3 = r2 + (size_t)src_stride;
+        if ((((uintptr_t)r0 & 7u) == 0u) && (((uintptr_t)r1 & 7u) == 0u) &&
+            (((uintptr_t)r2 & 7u) == 0u) && (((uintptr_t)r3 & 7u) == 0u)) {
+            const volatile uint8_t *rows[4] = { r0, r1, r2, r3 };
+            for (uint32_t ox = 0u; ox < out_w; ++ox) {
+                const size_t xoff = (size_t)ox * 16u;
+                uint32_t b = 0u, g = 0u, r = 0u;
+                for (uint32_t dy = 0u; dy < 4u; ++dy) {
+                    const uint64_t qa = *(const volatile zizhan_dbg_u64_alias *)(const volatile void *)(rows[dy] + xoff);
+                    const uint64_t qb = *(const volatile zizhan_dbg_u64_alias *)(const volatile void *)(rows[dy] + xoff + 8u);
+                    b += (uint32_t)((qa & 0xffull) + ((qa >> 32) & 0xffull) +
+                                    (qb & 0xffull) + ((qb >> 32) & 0xffull));
+                    g += (uint32_t)(((qa >> 8) & 0xffull) + ((qa >> 40) & 0xffull) +
+                                    ((qb >> 8) & 0xffull) + ((qb >> 40) & 0xffull));
+                    r += (uint32_t)(((qa >> 16) & 0xffull) + ((qa >> 48) & 0xffull) +
+                                    ((qb >> 16) & 0xffull) + ((qb >> 48) & 0xffull));
+                }
+                const uint32_t out_px = ((b + 8u) >> 4) |
+                                        (((g + 8u) >> 4) << 8) |
+                                        (((r + 8u) >> 4) << 16) |
+                                        0xff000000u;
+                memcpy(dst_row + (size_t)ox * 4u, &out_px, 4u);
+            }
+            return;
+        }
+    }
+#endif
     const uint32_t shift = (scale == 2u) ? 2u : 4u;
     const uint32_t half = 1u << (shift - 1u);
     for (uint32_t ox = 0; ox < out_w; ++ox) {
@@ -686,11 +763,16 @@ static inline void zizhan_dbg_be32_put(uint8_t *p, uint32_t v) {
 }
 
 static inline uint32_t zizhan_dbg_crc32_step(uint32_t crc, const uint8_t *buf, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
+    static const uint32_t kCrc4[16] = {
+        0x00000000u, 0x1db71064u, 0x3b6e20c8u, 0x26d930acu,
+        0x76dc4190u, 0x6b6b51f4u, 0x4db26158u, 0x5005713cu,
+        0xedb88320u, 0xf00f9344u, 0xd6d6a3e8u, 0xcb61b38cu,
+        0x9b64c2b0u, 0x86d3d2d4u, 0xa00ae278u, 0xbdbdf21cu
+    };
+    for (size_t i = 0u; i < len; ++i) {
         crc ^= (uint32_t)buf[i];
-        for (unsigned b = 0; b < 8u; ++b) {
-            crc = (crc & 1u) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
-        }
+        crc = (crc >> 4) ^ kCrc4[crc & 0x0fu];
+        crc = (crc >> 4) ^ kCrc4[crc & 0x0fu];
     }
     return crc;
 }
@@ -759,10 +841,64 @@ static inline size_t zizhan_dbg_encode_png_stored(const uint8_t *bgra, uint32_t 
                 continue;
             }
             const uint32_t px_byte_rem = w * 4u - (row_pos - 1u);
-            uint32_t take = (left < px_byte_rem) ? left : px_byte_rem;
+            const uint32_t take = (left < px_byte_rem) ? left : px_byte_rem;
             const uint8_t *src_row = bgra + (size_t)cur_y * stride;
-            for (uint32_t i = 0; i < take; ++i) {
-                const uint32_t rb = (row_pos - 1u) + i;
+            uint32_t rb = row_pos - 1u;
+            uint32_t rem_take = take;
+            while (rem_take > 0u && (rb & 3u) != 0u) {
+                const uint32_t px = rb >> 2;
+                const uint32_t ch = rb & 3u;
+                uint8_t v;
+                if (ch == 1u) {
+                    v = src_row[px * 4u + 1u];
+                } else if (ch == 2u) {
+                    v = src_row[px * 4u + 0u];
+                } else {
+                    v = 0xffu;
+                }
+                out[pos++] = v;
+                s1 += v;
+                if (s1 >= 65521u) {
+                    s1 -= 65521u;
+                }
+                s2 += s1;
+                if (s2 >= 65521u) {
+                    s2 -= 65521u;
+                }
+                ++rb;
+                --rem_take;
+            }
+            uint32_t full_px = rem_take >> 2;
+            uint32_t px_idx = rb >> 2;
+            while (full_px > 0u) {
+                const uint32_t batch = (full_px > 1024u) ? 1024u : full_px;
+                for (uint32_t k = 0u; k < batch; ++k) {
+                    const uint8_t *sp = src_row + (size_t)(px_idx + k) * 4u;
+                    const uint8_t r = sp[2];
+                    const uint8_t g = sp[1];
+                    const uint8_t b = sp[0];
+                    out[pos + 0u] = r;
+                    out[pos + 1u] = g;
+                    out[pos + 2u] = b;
+                    out[pos + 3u] = 0xffu;
+                    pos += 4u;
+                    s1 += r;
+                    s2 += s1;
+                    s1 += g;
+                    s2 += s1;
+                    s1 += b;
+                    s2 += s1;
+                    s1 += 0xffu;
+                    s2 += s1;
+                }
+                s1 %= 65521u;
+                s2 %= 65521u;
+                px_idx += batch;
+                full_px -= batch;
+                rb += batch * 4u;
+                rem_take -= batch * 4u;
+            }
+            while (rem_take > 0u) {
                 const uint32_t px = rb >> 2;
                 const uint32_t ch = rb & 3u;
                 uint8_t v;
@@ -784,6 +920,8 @@ static inline size_t zizhan_dbg_encode_png_stored(const uint8_t *bgra, uint32_t 
                 if (s2 >= 65521u) {
                     s2 -= 65521u;
                 }
+                ++rb;
+                --rem_take;
             }
             row_pos += take;
             left = (uint16_t)(left - take);

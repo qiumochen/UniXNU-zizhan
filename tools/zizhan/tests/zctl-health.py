@@ -1879,6 +1879,169 @@ class TestZctlHealth(unittest.TestCase):
                 else:
                     os.environ["ZIZHAN_SRC"] = orig_env
 
+    def test_uat39_host_png_encode_large_frame_and_shot_telemetry(self) -> None:
+        import struct
+        import zlib
+
+        zctl = _load_zctl()
+
+        # 1. Large synthetic 1080x958 frame (inner 2:1 scale) with padded stride -> pixel-exact PNG round-trip
+        w, h = 1080, 958
+        stride = w * 4 + 32
+        bgra = bytearray(h * stride)
+        # Fill distinct synthetic pattern across rows + corners
+        row_tpl = bytearray(w * 4)
+        for x in range(w):
+            row_tpl[x * 4 + 0] = (x * 3) & 0xFF  # B
+            row_tpl[x * 4 + 1] = (x * 5) & 0xFF  # G
+            row_tpl[x * 4 + 2] = (x * 7) & 0xFF  # R
+            row_tpl[x * 4 + 3] = 0x11            # non-FF alpha must normalize to 0xFF
+        for y in range(h):
+            off = y * stride
+            bgra[off : off + w * 4] = row_tpl
+            # Unique per-row sentinel at x=0 and x=w-1
+            bgra[off + 0] = (y * 11) & 0xFF
+            bgra[off + 1] = (y * 13) & 0xFF
+            bgra[off + 2] = (y * 17) & 0xFF
+            bgra[off + (w - 1) * 4 + 0] = (255 - (y & 0xFF))
+            bgra[off + (w - 1) * 4 + 2] = (y & 0xFF)
+
+        png = zctl.encode_bgra_to_png(memoryview(bgra), w, h, stride, compress_level=1)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertLess(len(png), w * h * 4 // 4, "compressed PNG should be substantially smaller than raw BGRA")
+
+        # Parse chunks, verify CRCs, decompress IDAT, verify exact BGRA->RGBA pixels
+        pos = 8
+        iw = ih = 0
+        idat = bytearray()
+        saw_iend = False
+        while pos < len(png):
+            ln, ct = struct.unpack_from(">I4s", png, pos)
+            payload = png[pos + 8 : pos + 8 + ln]
+            crc_got = struct.unpack_from(">I", png, pos + 8 + ln)[0]
+            crc_exp = zlib.crc32(png[pos + 4 : pos + 8 + ln]) & 0xFFFFFFFF
+            self.assertEqual(crc_got, crc_exp)
+            if ct == b"IHDR":
+                iw, ih, bd, col = struct.unpack_from(">IIBB", payload, 0)
+                self.assertEqual((iw, ih, bd, col), (w, h, 8, 6))
+            elif ct == b"IDAT":
+                idat.extend(payload)
+            elif ct == b"IEND":
+                saw_iend = True
+                break
+            pos += 12 + ln
+        self.assertTrue(saw_iend)
+        raw = zlib.decompress(bytes(idat))
+        row_sz = 1 + w * 4
+        self.assertEqual(len(raw), h * row_sz)
+        for y in (0, 1, 123, 511, h - 1):
+            r_off = y * row_sz
+            self.assertEqual(raw[r_off], 0)
+            # x=0 sentinel: RGBA must match R,G,B,0xFF
+            self.assertEqual(raw[r_off + 1 : r_off + 5], bytes([(y * 17) & 0xFF, (y * 13) & 0xFF, (y * 11) & 0xFF, 0xFF]))
+            # x=7 middle pixel
+            p7 = r_off + 1 + 7 * 4
+            self.assertEqual(raw[p7 : p7 + 4], bytes([(7 * 7) & 0xFF, (7 * 5) & 0xFF, (7 * 3) & 0xFF, 0xFF]))
+            # x=w-1 sentinel
+            pe = r_off + 1 + (w - 1) * 4
+            self.assertEqual(raw[pe : pe + 4], bytes([y & 0xFF, ((w - 1) * 5) & 0xFF, 255 - (y & 0xFF), 0xFF]))
+
+        with self.assertRaises(ValueError):
+            zctl.encode_bgra_to_png(b"\x00" * 16, 0, 4)
+        with self.assertRaises(ValueError):
+            zctl.encode_bgra_to_png(b"\x00" * 8, 4, 4)
+
+        # 2. Mock HTTP screenshot server for `shot --json` and `shot --host-encode --json` + default CLI compat
+        sw, sh = 32, 24
+        small_bgra = bytearray(sw * sh * 4)
+        for idx in range(sw * sh):
+            small_bgra[idx * 4 + 0] = (idx * 3) & 0xFF
+            small_bgra[idx * 4 + 1] = (idx * 5) & 0xFF
+            small_bgra[idx * 4 + 2] = (idx * 7) & 0xFF
+            small_bgra[idx * 4 + 3] = 0xFF
+        small_png = zctl.encode_bgra_to_png(small_bgra, sw, sh, sw * 4, compress_level=1)
+
+        class _MockShotHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/screenshot"):
+                    is_raw = "format=raw" in self.path
+                    body = bytes(small_bgra) if is_raw else small_png
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream" if is_raw else "image/png")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("X-Zizhan-Panel", "1")
+                    self.send_header("X-Zizhan-Width", str(sw))
+                    self.send_header("X-Zizhan-Height", str(sh))
+                    self.send_header("X-Zizhan-Stride", str(sw * 4))
+                    self.send_header("X-Zizhan-Src-Width", str(sw * 2))
+                    self.send_header("X-Zizhan-Src-Height", str(sh * 2))
+                    self.send_header("X-Zizhan-Seq", "123")
+                    self.send_header("X-Zizhan-Read-Ms", "3.25")
+                    self.send_header("X-Zizhan-Encode-Ms", "0.00" if is_raw else "4.50")
+                    self.send_header("X-Zizhan-Capture-Ms", "3.25" if is_raw else "7.75")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockShotHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p_def = Path(td) / "default.png"
+                proc_def = subprocess.run(
+                    [
+                        sys.executable, str(ZCTL_PATH),
+                        "--host", "127.0.0.1", "--port", str(port), "--no-keepalive",
+                        "shot", "--format", "png", "-o", str(p_def),
+                    ],
+                    capture_output=True, text=True, check=True, timeout=15,
+                )
+                self.assertIn("Saved ", proc_def.stdout)
+                self.assertIn("panel=inner", proc_def.stdout)
+                self.assertIn("seq=123", proc_def.stdout)
+
+                p_json = Path(td) / "tel.png"
+                proc_json = subprocess.run(
+                    [
+                        sys.executable, str(ZCTL_PATH),
+                        "--host", "127.0.0.1", "--port", str(port), "--no-keepalive",
+                        "shot", "--format", "png", "--json", "-o", str(p_json),
+                    ],
+                    capture_output=True, text=True, check=True, timeout=15,
+                )
+                tel = json.loads(proc_json.stdout)
+                self.assertEqual(tel["read_ms"], 3.25)
+                self.assertEqual(tel["encode_ms"], 4.5)
+                self.assertEqual(tel["device_capture_ms"], 7.75)
+                self.assertEqual(tel["png_bytes"], len(small_png))
+                self.assertGreaterEqual(tel["capture_ms"], 0.0)
+                self.assertFalse(tel["host_encoded"])
+
+                p_host = Path(td) / "host.png"
+                proc_host = subprocess.run(
+                    [
+                        sys.executable, str(ZCTL_PATH),
+                        "--host", "127.0.0.1", "--port", str(port), "--no-keepalive",
+                        "shot", "--format", "png", "--host-encode", "--json", "-o", str(p_host),
+                    ],
+                    capture_output=True, text=True, check=True, timeout=15,
+                )
+                htel = json.loads(proc_host.stdout)
+                self.assertTrue(htel["host_encoded"])
+                self.assertEqual(htel["read_ms"], 3.25)
+                self.assertGreaterEqual(htel["encode_ms"], 0.0)
+                self.assertEqual(htel["png_bytes"], p_host.stat().st_size)
+                self.assertEqual(p_host.read_bytes(), small_png)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

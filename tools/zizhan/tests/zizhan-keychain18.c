@@ -1,9 +1,79 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* DU-373: Host CoreFoundation ASan/UBSan test for userland/zizhan-keychain18.h */
+/* DU-373 / UAT-45: Host ASan/UBSan + TSan test for userland/zizhan-keychain18.h */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "../../../userland/zizhan-keychain18.h"
+
+static void test_uat45_pure_c_pref_and_bplist_validators(void)
+{
+    /* 1. Persistent-ref byte bounds & embedded NUL checks */
+    const char *ok_pref = "zizhan-kc-pref:genp|svc|acct|";
+    assert(zizhan_kc_pref_bytes_valid((const uint8_t *)ok_pref, strlen(ok_pref)));
+    assert(!zizhan_kc_pref_bytes_valid(NULL, 32u));
+    assert(!zizhan_kc_pref_bytes_valid((const uint8_t *)"zizhan-kc-pref:", 15u));
+    assert(!zizhan_kc_pref_bytes_valid((const uint8_t *)"wrong-kc-pref:abc", 17u));
+
+    uint8_t nul_pref[32];
+    memcpy(nul_pref, "zizhan-kc-pref:abc\0def", 22u);
+    assert(!zizhan_kc_pref_bytes_valid(nul_pref, 22u));
+
+    uint8_t max_pref[ZIZHAN_KC_PREF_PREFIX_LEN + ZIZHAN_KC_PREF_MAX_PAYLOAD + 2u];
+    memcpy(max_pref, ZIZHAN_KC_PREF_PREFIX, ZIZHAN_KC_PREF_PREFIX_LEN);
+    memset(max_pref + ZIZHAN_KC_PREF_PREFIX_LEN, 'a', ZIZHAN_KC_PREF_MAX_PAYLOAD + 2u);
+    assert(zizhan_kc_pref_bytes_valid(max_pref, ZIZHAN_KC_PREF_PREFIX_LEN + ZIZHAN_KC_PREF_MAX_PAYLOAD));
+    assert(!zizhan_kc_pref_bytes_valid(max_pref, ZIZHAN_KC_PREF_PREFIX_LEN + ZIZHAN_KC_PREF_MAX_PAYLOAD + 1u));
+
+    /* 2. Binary & XML plist pre-validation against truncated / corrupt magic / OOB trailers */
+    assert(!zizhan_kc_plist_bytes_sane(NULL, 10u));
+    assert(!zizhan_kc_plist_bytes_sane((const uint8_t *)"", 0u));
+    assert(!zizhan_kc_plist_bytes_sane((const uint8_t *)"NOTPLIST0000000000000000000000000000000000", 42u));
+    assert(!zizhan_kc_plist_bytes_sane((const uint8_t *)"bplist00short", 13u));
+    assert(zizhan_kc_plist_bytes_sane((const uint8_t *)"  \n<?xml version=\"1.0\"?>", 24u));
+    assert(zizhan_kc_plist_bytes_sane((const uint8_t *)"<plist version=\"1.0\"></plist>", 30u));
+
+    /* Minimal valid bplist00 layout: 8B header + 1B object + 1B offset table + 32B trailer = 42B */
+    uint8_t bp[42];
+    memset(bp, 0, sizeof(bp));
+    memcpy(bp, "bplist00", 8u);
+    bp[8] = 0xd0u; /* empty dict */
+    bp[9] = 0x08u; /* object 0 offset = 8 */
+    uint8_t *tr = bp + 10u;
+    tr[6] = 1u;  /* offset_size = 1 */
+    tr[7] = 1u;  /* ref_size = 1 */
+    tr[15] = 1u; /* num_objs = 1 */
+    tr[23] = 0u; /* top_obj = 0 */
+    tr[31] = 9u; /* offset_table_offset = 9 */
+    assert(zizhan_kc_plist_bytes_sane(bp, sizeof(bp)));
+
+    /* Corrupt trailer cases: bad offset_size, top_obj >= num_objs, OOB offset table, huge num_objs */
+    bp[10 + 6] = 3u;
+    assert(!zizhan_kc_plist_bytes_sane(bp, sizeof(bp)));
+    bp[10 + 6] = 1u;
+    bp[10 + 23] = 1u; /* top_obj == num_objs */
+    assert(!zizhan_kc_plist_bytes_sane(bp, sizeof(bp)));
+    bp[10 + 23] = 0u;
+    bp[10 + 31] = 5u; /* offset_table_offset < 8 */
+    assert(!zizhan_kc_plist_bytes_sane(bp, sizeof(bp)));
+    bp[10 + 31] = 10u; /* offset_table_offset == body_end */
+    assert(!zizhan_kc_plist_bytes_sane(bp, sizeof(bp)));
+    bp[10 + 31] = 9u;
+    bp[10 + 15] = 2u; /* 2 objects > 1 byte remaining before trailer */
+    assert(!zizhan_kc_plist_bytes_sane(bp, sizeof(bp)));
+}
+
+#if defined(__APPLE__)
 
 static void test_item_key(void)
 {
@@ -617,8 +687,448 @@ static void test_phase81_long_utf8_attr_and_max_persistent_ref(void)
     CFRelease(sA);
 }
 
+static void test_uat45_corrupt_persistent_ref_and_agrp_isolation(void)
+{
+    CFMutableDictionaryRef store = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const uint8_t d0b[] = { 'r', 'o', 'o', 't' };
+    const uint8_t dAb[] = { 'g', 'r', 'p', 'A' };
+    const uint8_t dBb[] = { 'g', 'r', 'p', 'B' };
+    CFDataRef d0 = CFDataCreate(NULL, d0b, sizeof(d0b));
+    CFDataRef dA = CFDataCreate(NULL, dAb, sizeof(dAb));
+    CFDataRef dB = CFDataCreate(NULL, dBb, sizeof(dBb));
+
+    /* Plant sentinel item at default fallback key "genp|||" */
+    CFMutableDictionaryRef e0 = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(e0, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(e0, CFSTR("v_Data"), d0);
+    CFStringRef k0 = zizhan_kc_item_key(e0);
+    assert(CFStringCompare(k0, CFSTR("genp|||"), 0) == kCFCompareEqualTo);
+    CFDictionarySetValue(store, k0, e0);
+
+    /* Plant two items with identical svce+acct in distinct agrp groups */
+    CFMutableDictionaryRef eA = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(eA, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(eA, CFSTR("svce"), CFSTR("com.iso.svc"));
+    CFDictionarySetValue(eA, CFSTR("acct"), CFSTR("shared-acct"));
+    CFDictionarySetValue(eA, CFSTR("agrp"), CFSTR("TEAM.iso.A"));
+    CFDictionarySetValue(eA, CFSTR("v_Data"), dA);
+    CFStringRef kA = zizhan_kc_item_key(eA);
+    CFDictionarySetValue(store, kA, eA);
+
+    CFMutableDictionaryRef eB = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(eB, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(eB, CFSTR("svce"), CFSTR("com.iso.svc"));
+    CFDictionarySetValue(eB, CFSTR("acct"), CFSTR("shared-acct"));
+    CFDictionarySetValue(eB, CFSTR("agrp"), CFSTR("TEAM.iso.B"));
+    CFDictionarySetValue(eB, CFSTR("v_Data"), dB);
+    CFStringRef kB = zizhan_kc_item_key(eB);
+    CFDictionarySetValue(store, kB, eB);
+
+    /* 1. Corrupt v_PersistentRef values MUST NEVER fall back to "genp|||" on copy/update/delete */
+    const uint8_t bad_utf8[] = { 'z','i','z','h','a','n','-','k','c','-','p','r','e','f',':', 0xff, 0xfe };
+    const uint8_t bad_nul[] = { 'z','i','z','h','a','n','-','k','c','-','p','r','e','f',':', 'a', 0x00, 'b' };
+    CFDataRef bad_refs[4];
+    bad_refs[0] = CFDataCreate(NULL, (const UInt8 *)"garbage", 7);
+    bad_refs[1] = CFDataCreate(NULL, (const UInt8 *)"zizhan-kc-pref:", 15);
+    bad_refs[2] = CFDataCreate(NULL, bad_utf8, sizeof(bad_utf8));
+    bad_refs[3] = CFDataCreate(NULL, bad_nul, sizeof(bad_nul));
+
+    CFMutableDictionaryRef dummyUpd = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(dummyUpd, CFSTR("v_Data"), dB);
+
+    for (unsigned i = 0u; i < 5u; ++i) {
+        CFMutableDictionaryRef qBad = CFDictionaryCreateMutable(
+            NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(qBad, CFSTR("v_PersistentRef"),
+                             (i < 4u) ? (CFTypeRef)bad_refs[i] : (CFTypeRef)CFSTR("not-cfdata"));
+        CFTypeRef out = NULL;
+        assert(!zizhan_kc_copy_matching_store(store, qBad, &out));
+        assert(out == NULL);
+        assert(zizhan_kc_update_matching_store(store, qBad, dummyUpd) == 0);
+        assert(zizhan_kc_delete_matching_store(store, qBad) == 0);
+        CFRelease(qBad);
+    }
+    /* Sentinel "genp|||" must remain completely intact and unmodified */
+    CFDictionaryRef cur0 = (CFDictionaryRef)CFDictionaryGetValue(store, k0);
+    assert(cur0 != NULL && CFEqual(CFDictionaryGetValue(cur0, CFSTR("v_Data")), d0));
+    assert(CFDictionaryGetCount(store) == 3);
+
+    /* 2. Cross-agrp v_PersistentRef lookup MUST be rejected when query specifies another agrp */
+    CFDataRef prefA = zizhan_kc_make_persistent_ref(eA);
+    assert(prefA != NULL);
+    CFMutableDictionaryRef qCross = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qCross, CFSTR("v_PersistentRef"), prefA);
+    CFDictionarySetValue(qCross, CFSTR("agrp"), CFSTR("TEAM.iso.B"));
+    CFTypeRef crossRes = NULL;
+    assert(!zizhan_kc_copy_matching_store(store, qCross, &crossRes));
+    assert(crossRes == NULL);
+    assert(zizhan_kc_update_matching_store(store, qCross, dummyUpd) == 0);
+    assert(zizhan_kc_delete_matching_store(store, qCross) == 0);
+    assert(CFDictionaryGetCount(store) == 3);
+
+    /* 3. Injecting v_PersistentRef in attrsToUpdate is stripped and does not hijack key */
+    CFMutableDictionaryRef qA = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(qA, CFSTR("v_PersistentRef"), prefA);
+    CFDictionarySetValue(qA, CFSTR("agrp"), CFSTR("TEAM.iso.A"));
+    CFMutableDictionaryRef hijackUpd = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDataRef prefB = zizhan_kc_make_persistent_ref(eB);
+    CFDictionarySetValue(hijackUpd, CFSTR("v_PersistentRef"), prefB);
+    CFDictionarySetValue(hijackUpd, CFSTR("labl"), CFSTR("updated-safe"));
+    assert(zizhan_kc_update_matching_store(store, qA, hijackUpd) == 1);
+    CFDictionaryRef curA = (CFDictionaryRef)CFDictionaryGetValue(store, kA);
+    assert(curA != NULL && !CFDictionaryContainsKey(curA, CFSTR("v_PersistentRef")));
+    assert(CFEqual(CFDictionaryGetValue(curA, CFSTR("labl")), CFSTR("updated-safe")));
+    assert(CFDictionaryGetCount(store) == 3);
+
+    CFRelease(prefB);
+    CFRelease(hijackUpd);
+    CFRelease(qA);
+    CFRelease(qCross);
+    CFRelease(prefA);
+    CFRelease(dummyUpd);
+    for (unsigned i = 0u; i < 4u; ++i) {
+        CFRelease(bad_refs[i]);
+    }
+    CFRelease(kB);
+    CFRelease(eB);
+    CFRelease(kA);
+    CFRelease(eA);
+    CFRelease(k0);
+    CFRelease(e0);
+    CFRelease(dB);
+    CFRelease(dA);
+    CFRelease(d0);
+    CFRelease(store);
+}
+
+static void write_raw_file(const char *path, const void *bytes, size_t len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0);
+    if (len > 0u) {
+        ssize_t w = write(fd, bytes, len);
+        assert(w == (ssize_t)len);
+    }
+    close(fd);
+}
+
+static void test_uat45_disk_corruption_recovery(void)
+{
+    char dir_tpl[] = "/tmp/zizhan-kc-rec-XXXXXX";
+    char *tdir = mkdtemp(dir_tpl);
+    assert(tdir != NULL);
+    char plist_path[512];
+    char bak_path[544];
+    snprintf(plist_path, sizeof(plist_path), "%s/PongKeychain.plist", tdir);
+    snprintf(bak_path, sizeof(bak_path), "%s.corrupt", plist_path);
+
+    /* 1. Save a valid store and capture its exact binary plist bytes */
+    CFMutableDictionaryRef orig = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef entry = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const uint8_t sec[] = { 0x11, 0x22, 0x33, 0x44 };
+    CFDataRef dsec = CFDataCreate(NULL, sec, sizeof(sec));
+    CFDictionarySetValue(entry, CFSTR("class"), CFSTR("genp"));
+    CFDictionarySetValue(entry, CFSTR("svce"), CFSTR("com.rec.test"));
+    CFDictionarySetValue(entry, CFSTR("acct"), CFSTR("u1"));
+    CFDictionarySetValue(entry, CFSTR("v_Data"), dsec);
+    CFStringRef ek = zizhan_kc_item_key(entry);
+    CFDictionarySetValue(orig, ek, entry);
+    assert(zizhan_kc_save_file_at_path(plist_path, orig));
+
+    bool read_err = false, recovered = false;
+    CFMutableDictionaryRef loaded = zizhan_kc_load_file_at_path(plist_path, &read_err, &recovered);
+    assert(loaded != NULL && !read_err && !recovered && CFDictionaryGetCount(loaded) == 1);
+    CFRelease(loaded);
+
+    /* Grab serialized binary plist bytes for truncation fuzzing */
+    CFDataRef valid_bp = CFPropertyListCreateData(NULL, orig, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+    assert(valid_bp != NULL);
+    const UInt8 *bp_ptr = CFDataGetBytePtr(valid_bp);
+    const size_t bp_len = (size_t)CFDataGetLength(valid_bp);
+    assert(bp_len > 48u);
+
+    /* 2. Zero-byte, bad-magic, truncated-header, truncated-mid, and OOB-trailer files all auto-recover */
+    const size_t trunc_lens[4] = { 0u, 12u, 39u, bp_len / 2u };
+    for (unsigned i = 0u; i < 4u; ++i) {
+        (void)unlink(bak_path);
+        write_raw_file(plist_path, bp_ptr, trunc_lens[i]);
+        loaded = zizhan_kc_load_file_at_path(plist_path, &read_err, &recovered);
+        assert(loaded != NULL && !read_err && recovered && CFDictionaryGetCount(loaded) == 0);
+        struct stat st;
+        assert(stat(bak_path, &st) == 0);
+        CFRelease(loaded);
+    }
+
+    const char *bad_magic = "CORRUPT_MAGIC_BYTES_NOT_A_PLIST_0123456789";
+    (void)unlink(bak_path);
+    write_raw_file(plist_path, bad_magic, strlen(bad_magic));
+    loaded = zizhan_kc_load_file_at_path(plist_path, &read_err, &recovered);
+    assert(loaded != NULL && !read_err && recovered && CFDictionaryGetCount(loaded) == 0);
+    CFRelease(loaded);
+
+    /* Valid bplist00 with corrupted OOB trailer */
+    uint8_t *oob_bp = (uint8_t *)malloc(bp_len);
+    assert(oob_bp != NULL);
+    memcpy(oob_bp, bp_ptr, bp_len);
+    memset(oob_bp + bp_len - 24u, 0xff, 24u);
+    write_raw_file(plist_path, oob_bp, bp_len);
+    free(oob_bp);
+    loaded = zizhan_kc_load_file_at_path(plist_path, &read_err, &recovered);
+    assert(loaded != NULL && !read_err && recovered && CFDictionaryGetCount(loaded) == 0);
+    CFRelease(loaded);
+
+    /* 3. Valid plist with non-dict root (CFArrayRef) auto-recovers */
+    const void *arr_v[1] = { CFSTR("oops") };
+    CFArrayRef root_arr = CFArrayCreate(NULL, arr_v, 1, &kCFTypeArrayCallBacks);
+    CFDataRef arr_bp = CFPropertyListCreateData(NULL, root_arr, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+    assert(arr_bp != NULL);
+    write_raw_file(plist_path, CFDataGetBytePtr(arr_bp), (size_t)CFDataGetLength(arr_bp));
+    CFRelease(arr_bp);
+    CFRelease(root_arr);
+    loaded = zizhan_kc_load_file_at_path(plist_path, &read_err, &recovered);
+    assert(loaded != NULL && !read_err && recovered && CFDictionaryGetCount(loaded) == 0);
+    CFRelease(loaded);
+
+    /* 4. Dict root containing 1 valid entry + 2 corrupt non-dict entries prunes corrupt & preserves valid */
+    CFMutableDictionaryRef mixed = CFDictionaryCreateMutableCopy(NULL, 0, orig);
+    int bad_int = 99;
+    CFNumberRef bad_num = CFNumberCreate(NULL, kCFNumberIntType, &bad_int);
+    CFDictionarySetValue(mixed, CFSTR("bad_num_entry"), bad_num);
+    CFDictionarySetValue(mixed, CFSTR("bad_str_entry"), CFSTR("not-a-dict"));
+    CFDataRef mix_bp = CFPropertyListCreateData(NULL, mixed, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+    assert(mix_bp != NULL);
+    write_raw_file(plist_path, CFDataGetBytePtr(mix_bp), (size_t)CFDataGetLength(mix_bp));
+    CFRelease(mix_bp);
+    CFRelease(bad_num);
+    CFRelease(mixed);
+    loaded = zizhan_kc_load_file_at_path(plist_path, &read_err, &recovered);
+    assert(loaded != NULL && !read_err && recovered && CFDictionaryGetCount(loaded) == 1);
+    assert(CFDictionaryContainsKey(loaded, ek));
+    /* Saving after recovery persists cleanly */
+    assert(zizhan_kc_save_file_at_path(plist_path, loaded));
+    CFRelease(loaded);
+
+    (void)unlink(plist_path);
+    (void)unlink(bak_path);
+    (void)rmdir(tdir);
+    CFRelease(valid_bp);
+    CFRelease(ek);
+    CFRelease(entry);
+    CFRelease(dsec);
+    CFRelease(orig);
+}
+
+typedef struct {
+    ZizhanKcStore *kc;
+    unsigned tid;
+    unsigned ops;
+    uint32_t completed;
+} KcStressArg;
+
+static void *kc_stress_worker(void *arg)
+{
+    KcStressArg *sa = (KcStressArg *)arg;
+    char agrp_buf[48];
+    snprintf(agrp_buf, sizeof(agrp_buf), "TEAM.stress.t%u", sa->tid);
+    CFStringRef my_agrp = CFStringCreateWithCString(NULL, agrp_buf, kCFStringEncodingUTF8);
+    CFStringRef shared_agrp = CFSTR("TEAM.stress.shared");
+    uint32_t ops_done = 0u;
+
+    /* Each cycle executes 5 operations: Add, Copy(v_PersistentRef), Update, Copy(m_LimitAll), Delete
+     * 1250 cycles * 5 ops * 8 threads = 50,000 concurrent CRUD operations! */
+    const unsigned cycles = sa->ops / 5u;
+    for (unsigned c = 0u; c < cycles; ++c) {
+        const bool use_shared = ((c & 3u) == 0u);
+        const unsigned slot = use_shared ? (c & 15u) : (c & 7u);
+        char acct_buf[48];
+        snprintf(acct_buf, sizeof(acct_buf), "acct_%u_%u", use_shared ? 99u : sa->tid, slot);
+        CFStringRef acct = CFStringCreateWithCString(NULL, acct_buf, kCFStringEncodingUTF8);
+        CFStringRef grp = use_shared ? shared_agrp : my_agrp;
+
+        char val_buf[64];
+        snprintf(val_buf, sizeof(val_buf), "%s:%u:v1", agrp_buf, c);
+        CFDataRef v1 = CFDataCreate(NULL, (const UInt8 *)val_buf, (CFIndex)strlen(val_buf));
+
+        /* Op 1: Add (requesting v_PersistentRef) */
+        CFMutableDictionaryRef add_q = CFDictionaryCreateMutable(
+            NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(add_q, CFSTR("class"), CFSTR("genp"));
+        CFDictionarySetValue(add_q, CFSTR("svce"), CFSTR("com.stress.kc"));
+        CFDictionarySetValue(add_q, CFSTR("acct"), acct);
+        CFDictionarySetValue(add_q, CFSTR("agrp"), grp);
+        CFDictionarySetValue(add_q, CFSTR("v_Data"), v1);
+        CFDictionarySetValue(add_q, CFSTR("r_PersistentRef"), kCFBooleanTrue);
+        CFDictionarySetValue(add_q, CFSTR("accc"), kCFNull); /* non-plist must be stripped */
+        CFTypeRef pref = NULL;
+        int32_t add_st = zizhan_kc_store_add(sa->kc, add_q, &pref);
+        ++ops_done;
+        if (!use_shared) {
+            assert(add_st == 0 && pref != NULL && CFGetTypeID(pref) == CFDataGetTypeID());
+        } else {
+            assert(add_st == 0 || add_st == -25299);
+        }
+
+        /* Op 2: CopyMatching by v_PersistentRef (isolated) or exact attrs (shared) */
+        CFMutableDictionaryRef rd_q = CFDictionaryCreateMutable(
+            NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (pref) {
+            CFDictionarySetValue(rd_q, CFSTR("v_PersistentRef"), pref);
+        } else {
+            CFDictionarySetValue(rd_q, CFSTR("class"), CFSTR("genp"));
+            CFDictionarySetValue(rd_q, CFSTR("svce"), CFSTR("com.stress.kc"));
+            CFDictionarySetValue(rd_q, CFSTR("acct"), acct);
+        }
+        CFDictionarySetValue(rd_q, CFSTR("agrp"), grp);
+        CFDictionarySetValue(rd_q, CFSTR("r_Data"), kCFBooleanTrue);
+        CFTypeRef rd_out = NULL;
+        int32_t rd_st = zizhan_kc_store_copy_matching(sa->kc, rd_q, &rd_out);
+        ++ops_done;
+        if (!use_shared) {
+            assert(rd_st == 0 && rd_out != NULL && CFEqual(rd_out, v1));
+        }
+        if (rd_out) {
+            CFRelease(rd_out);
+        }
+
+        /* Op 3: Update value (with non-plist value mixed in) */
+        char val2_buf[64];
+        snprintf(val2_buf, sizeof(val2_buf), "%s:%u:v2", agrp_buf, c);
+        CFDataRef v2 = CFDataCreate(NULL, (const UInt8 *)val2_buf, (CFIndex)strlen(val2_buf));
+        CFMutableDictionaryRef upd_attrs = CFDictionaryCreateMutable(
+            NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(upd_attrs, CFSTR("v_Data"), v2);
+        CFDictionarySetValue(upd_attrs, CFSTR("badCtx"), kCFNull);
+        int32_t up_st = zizhan_kc_store_update(sa->kc, rd_q, upd_attrs);
+        ++ops_done;
+        if (!use_shared) {
+            assert(up_st == 0);
+        } else {
+            assert(up_st == 0 || up_st == -25300);
+        }
+
+        /* Op 4: Wildcard m_LimitAll scoped to own agrp -> verify zero cross-agrp crosstalk */
+        CFMutableDictionaryRef scan_q = CFDictionaryCreateMutable(
+            NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(scan_q, CFSTR("class"), CFSTR("genp"));
+        CFDictionarySetValue(scan_q, CFSTR("svce"), CFSTR("com.stress.kc"));
+        CFDictionarySetValue(scan_q, CFSTR("agrp"), my_agrp);
+        CFDictionarySetValue(scan_q, CFSTR("m_Limit"), CFSTR("m_LimitAll"));
+        CFDictionarySetValue(scan_q, CFSTR("r_Attributes"), kCFBooleanTrue);
+        CFTypeRef scan_out = NULL;
+        int32_t sc_st = zizhan_kc_store_copy_matching(sa->kc, scan_q, &scan_out);
+        ++ops_done;
+        if (!use_shared) {
+            assert(sc_st == 0 && scan_out != NULL && CFGetTypeID(scan_out) == CFArrayGetTypeID());
+        }
+        if (scan_out && CFGetTypeID(scan_out) == CFArrayGetTypeID()) {
+            const CFIndex cnt = CFArrayGetCount((CFArrayRef)scan_out);
+            for (CFIndex i = 0; i < cnt; ++i) {
+                CFDictionaryRef item = (CFDictionaryRef)CFArrayGetValueAtIndex((CFArrayRef)scan_out, i);
+                assert(CFEqual(CFDictionaryGetValue(item, CFSTR("agrp")), my_agrp));
+                CFDataRef vd = (CFDataRef)CFDictionaryGetValue(item, CFSTR("v_Data"));
+                assert(vd != NULL && CFDataGetLength(vd) >= (CFIndex)strlen(agrp_buf));
+                assert(memcmp(CFDataGetBytePtr(vd), agrp_buf, strlen(agrp_buf)) == 0);
+            }
+        }
+        if (scan_out) {
+            CFRelease(scan_out);
+        }
+
+        /* Op 5: Delete item */
+        int32_t del_st = zizhan_kc_store_delete(sa->kc, rd_q);
+        ++ops_done;
+        if (!use_shared) {
+            assert(del_st == 0);
+        } else {
+            assert(del_st == 0 || del_st == -25300);
+        }
+
+        if (pref) {
+            CFRelease(pref);
+        }
+        CFRelease(scan_q);
+        CFRelease(upd_attrs);
+        CFRelease(v2);
+        CFRelease(rd_q);
+        CFRelease(add_q);
+        CFRelease(v1);
+        CFRelease(acct);
+    }
+
+    CFRelease(my_agrp);
+    sa->completed = ops_done;
+    return NULL;
+}
+
+static void test_uat45_50k_concurrent_crud_stress(void)
+{
+    /* 1. 8 threads * 6,250 ops = 50,000 concurrent CRUD ops (ASan+UBSan & TSan) */
+    ZizhanKcStore kc;
+    assert(zizhan_kc_store_init(&kc, NULL));
+    pthread_t tids[8];
+    KcStressArg args[8];
+    for (unsigned i = 0u; i < 8u; ++i) {
+        args[i].kc = &kc;
+        args[i].tid = i;
+        args[i].ops = 6250u;
+        args[i].completed = 0u;
+        assert(pthread_create(&tids[i], NULL, kc_stress_worker, &args[i]) == 0);
+    }
+    uint32_t total_ops = 0u;
+    for (unsigned i = 0u; i < 8u; ++i) {
+        assert(pthread_join(tids[i], NULL) == 0);
+        total_ops += args[i].completed;
+    }
+    assert(total_ops == 50000u);
+    zizhan_kc_store_destroy(&kc);
+
+    /* 2. File-backed concurrent persistence burst (4 threads * 100 ops = 400 atomic fsync/rename ops) */
+    char dir_tpl[] = "/tmp/zizhan-kc-disk-XXXXXX";
+    char *tdir = mkdtemp(dir_tpl);
+    assert(tdir != NULL);
+    char plist_path[512];
+    snprintf(plist_path, sizeof(plist_path), "%s/PongKeychain.plist", tdir);
+
+    ZizhanKcStore disk_kc;
+    assert(zizhan_kc_store_init(&disk_kc, plist_path));
+    pthread_t dtids[4];
+    KcStressArg dargs[4];
+    for (unsigned i = 0u; i < 4u; ++i) {
+        dargs[i].kc = &disk_kc;
+        dargs[i].tid = i;
+        dargs[i].ops = 100u;
+        dargs[i].completed = 0u;
+        assert(pthread_create(&dtids[i], NULL, kc_stress_worker, &dargs[i]) == 0);
+    }
+    for (unsigned i = 0u; i < 4u; ++i) {
+        assert(pthread_join(dtids[i], NULL) == 0);
+        assert(dargs[i].completed == 100u);
+    }
+    zizhan_kc_store_destroy(&disk_kc);
+
+    bool read_err = false, recovered = false;
+    CFMutableDictionaryRef verify = zizhan_kc_load_file_at_path(plist_path, &read_err, &recovered);
+    assert(verify != NULL && !read_err && !recovered);
+    CFRelease(verify);
+    (void)unlink(plist_path);
+    (void)rmdir(tdir);
+}
+#endif /* defined(__APPLE__) */
+
 int main(void)
 {
+    test_uat45_pure_c_pref_and_bplist_validators();
+#if defined(__APPLE__)
     test_item_key();
     test_strip_non_plist_and_serialize();
     test_match_limit_all();
@@ -628,6 +1138,10 @@ int main(void)
     test_du561_internet_password_key_class_and_combined_pref();
     test_du572_certificate_identity_and_malformed_query_guard();
     test_phase81_long_utf8_attr_and_max_persistent_ref();
-    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef+combined, atag/klbl/kcls, inet srvr/port, wildcard sync/dp, agrp/partial-update)\n");
+    test_uat45_corrupt_persistent_ref_and_agrp_isolation();
+    test_uat45_disk_corruption_recovery();
+    test_uat45_50k_concurrent_crud_stress();
+#endif
+    printf("PASS zizhan-keychain18 (item_key, non-plist strip >64 keys + depth>8 + CFPropertyListCreateData, m_LimitAll/numeric, persistentRef+combined, atag/klbl/kcls, inet srvr/port, wildcard sync/dp, agrp/partial-update, UAT-45 50k concurrent CRUD + corrupt recovery)\n");
     return 0;
 }

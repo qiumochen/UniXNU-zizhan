@@ -74,12 +74,16 @@ static inline void zdbg_sleep_ms(uint32_t ms) {
     (void)nanosleep(&ts, NULL);
 }
 
-static inline uint64_t zdbg_mono_ms(void) {
+static inline uint64_t zdbg_mono_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0ull;
     }
-    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static inline uint64_t zdbg_mono_ms(void) {
+    return zdbg_mono_us() / 1000ull;
 }
 
 static void zdbg_set_rem_timeout(int fd, uint64_t deadline_ms) {
@@ -467,14 +471,9 @@ static int zdbg_backend_fb(const ZizhanDbgFbReq *req, ZizhanDbgFbHdr *hdr,
         free(raw);
         return EIO;
     }
-    uint8_t *px = (uint8_t *)malloc(need_px);
-    if (!px) {
-        free(raw);
-        return ENOMEM;
-    }
-    memcpy(px, raw + sizeof(*hdr), need_px);
-    free(raw);
-    *pixels_out = px;
+    /* UAT-39: Shift pixels in-place to avoid allocating a second multi-MiB buffer in backboardd. */
+    memmove(raw, raw + sizeof(*hdr), need_px);
+    *pixels_out = raw;
     *pixels_len_out = need_px;
     return 0;
 #endif
@@ -1195,7 +1194,10 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
         memset(&fbhdr, 0, sizeof(fbhdr));
         uint8_t *px = NULL;
         size_t px_len = 0u;
+        const uint64_t t_read0_us = zdbg_mono_us();
         int rc = zdbg_backend_fb(&fbreq, &fbhdr, &px, &px_len);
+        const uint64_t t_read1_us = zdbg_mono_us();
+        const double read_ms = (t_read1_us >= t_read0_us) ? ((double)(t_read1_us - t_read0_us) / 1000.0) : 0.0;
         if (rc != 0 || !px) {
             free(px);
             char j[128];
@@ -1212,32 +1214,41 @@ static void zdbg_handle_http(int fd, const char *method, const char *path,
         }
         const bool want_jpeg = (strcmp(fmt_s, "png") != 0 && strcmp(fmt_s, "raw") != 0);
         if (strcmp(fmt_s, "raw") == 0) {
-            char extra[256];
+            char extra[384];
             snprintf(extra, sizeof(extra),
                      "X-Zizhan-Panel: %u\r\nX-Zizhan-Width: %u\r\nX-Zizhan-Height: %u\r\n"
-                     "X-Zizhan-Src-Width: %u\r\nX-Zizhan-Src-Height: %u\r\nX-Zizhan-Seq: %u\r\n",
-                     fbhdr.panel, fbhdr.width, fbhdr.height,
-                     fbhdr.src_width, fbhdr.src_height, fbhdr.seq);
+                     "X-Zizhan-Stride: %u\r\n"
+                     "X-Zizhan-Src-Width: %u\r\nX-Zizhan-Src-Height: %u\r\nX-Zizhan-Seq: %u\r\n"
+                     "X-Zizhan-Read-Ms: %.2f\r\nX-Zizhan-Encode-Ms: 0.00\r\nX-Zizhan-Capture-Ms: %.2f\r\n",
+                     fbhdr.panel, fbhdr.width, fbhdr.height, fbhdr.stride,
+                     fbhdr.src_width, fbhdr.src_height, fbhdr.seq,
+                     read_ms, read_ms);
             zdbg_send_response(fd, 200, "OK", "application/octet-stream", px, px_len, extra);
             free(px);
             return;
         }
         size_t img_len = 0u;
         const char *mime = "image/png";
+        const uint64_t t_enc0_us = zdbg_mono_us();
         uint8_t *img = zdbg_encode_image(px, fbhdr.width, fbhdr.height, fbhdr.stride,
                                          want_jpeg, (int)qual, &img_len, &mime);
+        const uint64_t t_enc1_us = zdbg_mono_us();
+        const double encode_ms = (t_enc1_us >= t_enc0_us) ? ((double)(t_enc1_us - t_enc0_us) / 1000.0) : 0.0;
+        const double capture_ms = read_ms + encode_ms;
         free(px);
         if (!img || img_len == 0u) {
             free(img);
             zdbg_send_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"encode_failed\"}\n");
             return;
         }
-        char extra[256];
+        char extra[384];
         snprintf(extra, sizeof(extra),
                  "X-Zizhan-Panel: %u\r\nX-Zizhan-Width: %u\r\nX-Zizhan-Height: %u\r\n"
-                 "X-Zizhan-Src-Width: %u\r\nX-Zizhan-Src-Height: %u\r\nX-Zizhan-Seq: %u\r\n",
+                 "X-Zizhan-Src-Width: %u\r\nX-Zizhan-Src-Height: %u\r\nX-Zizhan-Seq: %u\r\n"
+                 "X-Zizhan-Read-Ms: %.2f\r\nX-Zizhan-Encode-Ms: %.2f\r\nX-Zizhan-Capture-Ms: %.2f\r\n",
                  fbhdr.panel, fbhdr.width, fbhdr.height,
-                 fbhdr.src_width, fbhdr.src_height, fbhdr.seq);
+                 fbhdr.src_width, fbhdr.src_height, fbhdr.seq,
+                 read_ms, encode_ms, capture_ms);
         zdbg_send_response(fd, 200, "OK", mime, img, img_len, extra);
         free(img);
         return;

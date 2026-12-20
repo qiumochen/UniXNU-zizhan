@@ -210,7 +210,8 @@ static int fbSnapshot(const void *req_buf, size_t req_len,
     return 0;
   }
 
-  const size_t kChunkCap = 16384u;
+  const size_t kStageEmitCap = 262144u;
+  const size_t kUnstagedChunkCap = 65536u;
   uint8_t *stage = nullptr;
   if (zizhan_dbg_should_stage_frame(scale, out_stride, out_h)) {
     stage = static_cast<uint8_t *>(IOMallocData(pixel_bytes));
@@ -243,8 +244,8 @@ static int fbSnapshot(const void *req_buf, size_t req_len,
   }
 
   if (stage) {
-    for (size_t off = 0u; off < pixel_bytes; off += kChunkCap) {
-      const size_t n = (pixel_bytes - off > kChunkCap) ? kChunkCap : (pixel_bytes - off);
+    for (size_t off = 0u; off < pixel_bytes; off += kStageEmitCap) {
+      const size_t n = (pixel_bytes - off > kStageEmitCap) ? kStageEmitCap : (pixel_bytes - off);
       err = emit_fn(emit_ctx, stage + off, n);
       if (err) {
         break;
@@ -254,13 +255,18 @@ static int fbSnapshot(const void *req_buf, size_t req_len,
     return err;
   }
 
-  uint8_t *chunk = static_cast<uint8_t *>(IOMallocData(kChunkCap));
+  size_t chunk_cap = kUnstagedChunkCap;
+  uint8_t *chunk = static_cast<uint8_t *>(IOMallocData(chunk_cap));
+  if (!chunk) {
+    chunk_cap = 16384u;
+    chunk = static_cast<uint8_t *>(IOMallocData(chunk_cap));
+  }
   if (!chunk) {
     return ENOMEM;
   }
   size_t buffered = 0u;
   for (uint32_t y = 0; y < out_h; ++y) {
-    if (buffered + out_stride > kChunkCap) {
+    if (buffered + out_stride > chunk_cap) {
       err = emit_fn(emit_ctx, chunk, buffered);
       buffered = 0u;
       if (err) {
@@ -273,7 +279,7 @@ static int fbSnapshot(const void *req_buf, size_t req_len,
   if (!err && buffered > 0u) {
     err = emit_fn(emit_ctx, chunk, buffered);
   }
-  IOFreeData(chunk, kChunkCap);
+  IOFreeData(chunk, chunk_cap);
   return err;
 }
 

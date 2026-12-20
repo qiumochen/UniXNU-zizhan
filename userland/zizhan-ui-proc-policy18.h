@@ -61,6 +61,11 @@ static inline bool zizhan_ui18_is_media_analysis_process(const char *name)
            strcmp(name, "Spotlight") == 0 ||
            strcmp(name, "searchd") == 0 ||
            strcmp(name, "corespotlightd") == 0 ||
+           strcmp(name, "spotlightknowledged") == 0 ||
+           strcmp(name, "mediaartworkd") == 0 ||
+           strcmp(name, "ImageConversionService") == 0 ||
+           strcmp(name, "VideoConversionService") == 0 ||
+           strcmp(name, "visionhwserverd") == 0 ||
            strcmp(name, "MediaRemoteUI") == 0;
 }
 

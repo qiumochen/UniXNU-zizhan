@@ -199,6 +199,53 @@ def main() -> None:
             run_zctl("shot", "--panel", "inner", "--scale", "2", "--format", "png", "-o", str(shot_inner))
             assert verify_png_bytes(shot_inner.read_bytes()) == (40, 30)
 
+            # UAT-39: Verify screenshot timing telemetry headers, `shot --json`, and host-side fast PNG encoding
+            shot_json_path = td_path / "inner-json.png"
+            shot_tel = json.loads(
+                run_zctl("shot", "--panel", "inner", "--scale", "2", "--format", "png", "--json", "-o", str(shot_json_path))
+            )
+            assert shot_tel["ok"] is True and shot_tel["host_encoded"] is False, shot_tel
+            assert shot_tel["width"] == 40 and shot_tel["height"] == 30, shot_tel
+            assert shot_tel["png_bytes"] == shot_json_path.stat().st_size > 0, shot_tel
+            assert shot_tel["capture_ms"] >= 0.0 and shot_tel["read_ms"] >= 0.0 and shot_tel["encode_ms"] >= 0.0, shot_tel
+            assert shot_tel["device_capture_ms"] is not None and shot_tel["device_capture_ms"] >= 0.0, shot_tel
+            assert shot_tel["throughput_mb_s"] >= 0.0, shot_tel
+
+            shot_host_path = td_path / "inner-host.png"
+            host_tel = json.loads(
+                run_zctl(
+                    "shot",
+                    "--panel",
+                    "inner",
+                    "--scale",
+                    "2",
+                    "--format",
+                    "png",
+                    "--host-encode",
+                    "--json",
+                    "-o",
+                    str(shot_host_path),
+                )
+            )
+            assert host_tel["ok"] is True and host_tel["host_encoded"] is True, host_tel
+            assert host_tel["png_bytes"] == shot_host_path.stat().st_size > 0, host_tel
+            assert host_tel["encode_ms"] >= 0.0 and host_tel["read_ms"] >= 0.0, host_tel
+            assert verify_png_bytes(shot_host_path.read_bytes()) == (40, 30)
+            # Pixel-exact round-trip parity between C stored-PNG and host zlib-PNG
+            def _decode_png_raw(blob: bytes) -> bytes:
+                pos = 8
+                idat = bytearray()
+                while pos < len(blob):
+                    ln, ct = struct.unpack_from(">I4s", blob, pos)
+                    if ct == b"IDAT":
+                        idat.extend(blob[pos + 8 : pos + 8 + ln])
+                    elif ct == b"IEND":
+                        break
+                    pos += 12 + ln
+                return zlib.decompress(bytes(idat))
+
+            assert _decode_png_raw(shot_host_path.read_bytes()) == _decode_png_raw(shot_json_path.read_bytes())
+
             run_zctl("fold", "closed")
             shot_outer = td_path / "outer.png"
             run_zctl("shot", "--panel", "auto", "--scale", "2", "--format", "png", "-o", str(shot_outer))

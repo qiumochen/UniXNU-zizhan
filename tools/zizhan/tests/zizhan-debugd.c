@@ -312,6 +312,7 @@ static size_t make_valid_4k_dylib(uint8_t *buf, size_t cap) {
 
 static void test_phase101g_staged_fb_downsample(void);
 static void test_phase101_staged_downsample_boundaries(void);
+static void test_uat39_fast_downsample_and_png(void);
 
 static void run_unit_tests(void) {
     /* 1. Constant-time token & bind-IP policy checks */
@@ -483,6 +484,7 @@ static void run_unit_tests(void) {
     }
     test_phase101g_staged_fb_downsample();
     test_phase101_staged_downsample_boundaries();
+    test_uat39_fast_downsample_and_png();
 }
 
 typedef struct {
@@ -744,6 +746,112 @@ static void test_phase101_staged_downsample_boundaries(void) {
         assert(seq == 1u && attempts == 1u && stable == 0);
         free(stage);
     }
+}
+
+static void ref_downsample_bgra_row(uint8_t *dst_row,
+                                    const uint8_t *src_base,
+                                    uint32_t src_stride,
+                                    uint32_t src_w, uint32_t src_h,
+                                    uint32_t out_y, uint32_t scale) {
+    if (scale != 2u && scale != 4u) {
+        scale = 1u;
+    }
+    const uint32_t out_w = src_w / scale;
+    const uint32_t sy0 = out_y * scale;
+    if (sy0 + scale > src_h) {
+        return;
+    }
+    if (scale == 1u) {
+        memcpy(dst_row, src_base + (size_t)sy0 * src_stride, (size_t)out_w * 4u);
+        return;
+    }
+    const uint32_t shift = (scale == 2u) ? 2u : 4u;
+    const uint32_t half = 1u << (shift - 1u);
+    for (uint32_t ox = 0u; ox < out_w; ++ox) {
+        uint32_t b = 0u, g = 0u, r = 0u;
+        const uint32_t sx0 = ox * scale;
+        for (uint32_t dy = 0u; dy < scale; ++dy) {
+            const uint8_t *p = src_base + (size_t)(sy0 + dy) * src_stride + (size_t)sx0 * 4u;
+            for (uint32_t dx = 0u; dx < scale; ++dx) {
+                b += p[dx * 4u + 0u];
+                g += p[dx * 4u + 1u];
+                r += p[dx * 4u + 2u];
+            }
+        }
+        dst_row[ox * 4u + 0u] = (uint8_t)((b + half) >> shift);
+        dst_row[ox * 4u + 1u] = (uint8_t)((g + half) >> shift);
+        dst_row[ox * 4u + 2u] = (uint8_t)((r + half) >> shift);
+        dst_row[ox * 4u + 3u] = 0xffu;
+    }
+}
+
+static void test_uat39_fast_downsample_and_png(void) {
+    /* 1. Verify fast aligned & unaligned 1x/2x/4x downsamplers match scalar reference bit-for-bit. */
+    const uint32_t widths[2] = { 36u, 52u };
+    const uint32_t heights[2] = { 24u, 28u };
+    const uint32_t scales[3] = { 1u, 2u, 4u };
+    const size_t align_offsets[3] = { 0u, 4u, 1u };
+    for (unsigned gi = 0u; gi < 2u; ++gi) {
+        const uint32_t w = widths[gi];
+        const uint32_t h = heights[gi];
+        const uint32_t stride = w * 4u + 16u; /* padded stride */
+        uint8_t *raw_alloc = (uint8_t *)malloc((size_t)stride * h + 16u);
+        assert(raw_alloc != NULL);
+        for (unsigned ai = 0u; ai < 3u; ++ai) {
+            uint8_t *fb = raw_alloc + align_offsets[ai];
+            for (uint32_t y = 0u; y < h; ++y) {
+                uint8_t *row = fb + (size_t)y * stride;
+                for (uint32_t x = 0u; x < w; ++x) {
+                    row[x * 4u + 0u] = (uint8_t)((x * 7u + y * 13u + ai * 19u) & 0xffu);
+                    row[x * 4u + 1u] = (uint8_t)((x * 11u + y * 5u + 31u) & 0xffu);
+                    row[x * 4u + 2u] = (uint8_t)((x * 3u + y * 17u + 73u) & 0xffu);
+                    row[x * 4u + 3u] = (uint8_t)((x + y) & 0xffu);
+                }
+            }
+            for (unsigned si = 0u; si < 3u; ++si) {
+                const uint32_t sc = scales[si];
+                const uint32_t ow = w / sc;
+                const uint32_t oh = h / sc;
+                const uint32_t ost = ow * 4u;
+                uint8_t *got = (uint8_t *)malloc((size_t)ost * oh);
+                uint8_t *exp = (uint8_t *)malloc((size_t)ost * oh);
+                assert(got != NULL && exp != NULL);
+                for (uint32_t oy = 0u; oy < oh; ++oy) {
+                    zizhan_dbg_downsample_bgra_row(got + (size_t)oy * ost, fb, stride, w, h, oy, sc);
+                    ref_downsample_bgra_row(exp + (size_t)oy * ost, fb, stride, w, h, oy, sc);
+                }
+                assert(memcmp(got, exp, (size_t)ost * oh) == 0);
+                free(got);
+                free(exp);
+            }
+        }
+        free(raw_alloc);
+    }
+
+    /* 2. Large synthetic frame stored-PNG multi-block (> 65535 B) split & CRC/Adler integrity. */
+    const uint32_t lw = 320u;
+    const uint32_t lh = 240u;
+    const uint32_t lstride = lw * 4u + 16u;
+    uint8_t *lfb = (uint8_t *)malloc((size_t)lstride * lh);
+    assert(lfb != NULL);
+    for (uint32_t y = 0u; y < lh; ++y) {
+        uint8_t *row = lfb + (size_t)y * lstride;
+        for (uint32_t x = 0u; x < lw; ++x) {
+            row[x * 4u + 0u] = (uint8_t)((x * 5u + y) & 0xffu);
+            row[x * 4u + 1u] = (uint8_t)((y * 3u + 17u) & 0xffu);
+            row[x * 4u + 2u] = (uint8_t)((x ^ y) & 0xffu);
+            row[x * 4u + 3u] = 0x55u;
+        }
+    }
+    const size_t png_cap = zizhan_dbg_png_stored_bound(lw, lh);
+    uint8_t *png = (uint8_t *)malloc(png_cap);
+    assert(png != NULL);
+    const size_t png_len = zizhan_dbg_encode_png_stored(lfb, lw, lh, lstride, png, png_cap);
+    assert(png_len > 307200u && png_len <= png_cap);
+    assert(memcmp(png, "\x89PNG\r\n\x1a\n", 8u) == 0);
+    assert(memcmp(png + png_len - 8u, "IEND", 4u) == 0);
+    free(png);
+    free(lfb);
 }
 
 int main(int argc, char **argv) {

@@ -166,5 +166,143 @@ class RunWaveDefaultOnSmokeTest(unittest.TestCase):
         self.assertIn("strict_compositor_stall=args.strict_compositor_stall", src)
 
 
+    # ---- Host Task #46: HTTPException handling, atomic summary, FAIL summary on runner errors ---------------
+
+    @staticmethod
+    def _serve_once_per_connection(payload: bytes):
+        import socket
+        import threading
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5.0)
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    conn.settimeout(2.0)
+                    try:
+                        conn.recv(65536)
+                        conn.sendall(payload)
+                    except OSError:
+                        pass
+                finally:
+                    conn.close()
+
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+
+        def shutdown() -> None:
+            stop.set()
+            srv.close()
+            t.join(timeout=3.0)
+
+        return srv.getsockname()[1], shutdown
+
+    def test_phase46_http_exceptions_count_toward_circuit_breaker_not_crash(self) -> None:
+        payloads = {
+            "incomplete_read": b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort",
+            "bad_status_line": b"this is not http\r\n\r\n",
+        }
+        for label, payload in payloads.items():
+            port, shutdown = self._serve_once_per_connection(payload)
+            try:
+                client = MOD.SmokeClient("127.0.0.1", port, "tok", timeout=2.0, max_consec_fail=3)
+                self.assertEqual(client.req("GET", "/api/status")[0], 0, label)
+                self.assertEqual(client.consec_fail, 1, label)
+                self.assertEqual(client.req("GET", "/api/status")[0], 0, label)
+                with self.assertRaises(RuntimeError, msg=label) as cm:
+                    client.req("GET", "/api/status")
+                self.assertIn("circuit_breaker:3", str(cm.exception), label)
+                # status helper degrades to a not-ok document instead of raising
+                client2 = MOD.SmokeClient("127.0.0.1", port, "tok", timeout=2.0, max_consec_fail=99)
+                self.assertEqual(client2.get_status(timeout=2.0, check_breaker=False).get("ok"), False, label)
+            finally:
+                shutdown()
+
+    def test_phase46_summary_write_is_atomic(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "summary.json"
+            MOD._write_json_atomic(target, {"ok": 1})
+            self.assertEqual(target.read_text(encoding="utf-8"), '{\n  "ok": 1\n}\n')
+            real_replace = os.replace
+
+            def boom(src, dst):
+                raise OSError("simulated kill before rename")
+
+            os.replace = boom
+            try:
+                with self.assertRaises(OSError):
+                    MOD._write_json_atomic(target, {"ok": 2})
+            finally:
+                os.replace = real_replace
+            self.assertEqual(target.read_text(encoding="utf-8"), '{\n  "ok": 1\n}\n')
+            self.assertEqual([p.name for p in Path(td).iterdir()], ["summary.json"])
+        # the run itself writes through the atomic helper only
+        src = (ROOT / "tools/zizhan/mac/run-wave-defaulton-smoke.py").read_text(encoding="utf-8")
+        self.assertNotIn('"summary.json").write_text(', src)
+        self.assertNotIn('"verify-wave.json").write_text(', src)
+
+    def test_phase46_runner_error_leaves_explicit_fail_summary_over_stale_pass(self) -> None:
+        import json
+
+        class StubClient:
+            host = "127.0.0.1"
+            port = 8089
+            token = "tok"
+
+            def __init__(self) -> None:
+                self.opened: list[str] = []
+
+            def screenshot(self, out_path: Path) -> int:
+                return 200
+
+            def open_target(self, target: str) -> int:
+                self.opened.append(target)
+                if "camera/sweep" in target:
+                    raise ConnectionResetError("device dropped mid-run")
+                return 200
+
+            def swipe(self, *a, **k) -> int:
+                return 200
+
+            def power_key(self, **k) -> int:
+                return 200
+
+            def get_status(self, **k) -> dict:
+                return {"ok": True}
+
+        saved = (MOD.wait_until_online, MOD.ensure_awake_and_unlocked, MOD.time.sleep)
+        MOD.wait_until_online = lambda client, **k: {"ok": True}
+        MOD.ensure_awake_and_unlocked = lambda client: None
+        MOD.time.sleep = lambda s: None
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td)
+                # a stale PASS-looking summary from an earlier run in the same directory must not survive
+                (out / "summary.json").write_text(json.dumps({"defaulton_proof": {"all_pass": True}}), encoding="utf-8")
+                client = StubClient()
+                res = MOD.run_smoke(client, out, sensors_sec=1, sleep_dwell_s=0.0)
+                self.assertFalse(res["defaulton_proof"]["all_pass"])
+                self.assertIn("ConnectionResetError", res["error"])
+                disk = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+                self.assertFalse(disk["defaulton_proof"]["all_pass"])
+                self.assertEqual(disk["failure_reasons"], ["runner_error:ConnectionResetError"])
+                # the evidence gathered before the failure is kept in the same summary
+                self.assertIn("00-home.png", disk["shots"])
+                self.assertEqual([st["step"] for st in disk["steps"]], ["vrr_transitions", "compat_fullsmoke_gfxprobe"])
+                self.assertEqual([p.name for p in out.iterdir() if p.name.endswith(".tmp")], [])
+        finally:
+            MOD.wait_until_online, MOD.ensure_awake_and_unlocked, MOD.time.sleep = saved
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2431,5 +2431,32 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
         self.assertEqual((polls, len(calls)), (1, 2))
 
 
+    def test_phase46_is_bili_feed_ready_never_indexes_past_a_small_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for w, h in ((1, 1), (2, 3), (3, 3), (4, 2), (5, 7), (8, 8), (64, 4)):
+                p = d / f"tiny-{w}x{h}.png"
+                _write_rgb_png(p, w, h, bytearray([200, 40, 90] * (w * h)))
+                r = self.mod.is_bili_feed_ready(p)
+                self.assertIn("ready", r, (w, h))
+                self.assertIsInstance(r["ready"], bool, (w, h))
+            r1 = self.mod.is_bili_feed_ready(d / "tiny-1x1.png")
+            self.assertFalse(r1["ready"])
+            self.assertTrue(r1["error"].startswith("roi_outside_image"), r1)
+            # unchanged behaviour on a normal frame: a colourful feed card area is ready, a flat splash is not
+            w, h = 270, 240
+            colourful = bytearray([245, 245, 245] * (w * h))
+            for y in range(h):
+                for x in range(w):
+                    off = (y * w + x) * 3
+                    colourful[off : off + 3] = bytes(((x * 19) % 256, (y * 5) % 256, (x * y) % 256))
+            p_c = d / "colourful.png"
+            _write_rgb_png(p_c, w, h, colourful)
+            self.assertTrue(self.mod.is_bili_feed_ready(p_c)["ready"])
+            p_f = d / "flat.png"
+            _write_rgb_png(p_f, w, h, bytearray([30, 30, 30] * (w * h)))
+            self.assertFalse(self.mod.is_bili_feed_ready(p_f)["ready"])
+
+
 if __name__ == "__main__":
     unittest.main()

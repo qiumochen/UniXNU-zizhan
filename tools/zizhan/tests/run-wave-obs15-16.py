@@ -882,5 +882,35 @@ class RunWaveObs1516Tests(unittest.TestCase):
         self.assertEqual((tries["n"], col5.stats()["retries_total"]), (1, 0))
 
 
+    def test_phase46_sips_fallback_has_a_timeout_and_cleans_up(self) -> None:
+        import sys
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "shot.jpg"
+            img.write_bytes(b"\xff\xd8\xff\xe0 not a png")
+            seen: dict = {}
+
+            def fake_run(cmd, **kw):
+                seen["cmd"] = cmd
+                seen["timeout"] = kw.get("timeout")
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout") or 0)
+
+            before = {p.name for p in Path(tempfile.gettempdir()).glob("tmp*.png")}
+            real_run = self.mod.subprocess.run
+            self.mod.subprocess.run = fake_run
+            try:
+                with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        self.mod.load_rgb_image(img)
+            finally:
+                self.mod.subprocess.run = real_run
+            self.assertEqual(seen["cmd"][0], "sips")
+            self.assertIsNotNone(seen["timeout"], "sips must run with a timeout")
+            self.assertLessEqual(seen["timeout"], 120)
+            after = {p.name for p in Path(tempfile.gettempdir()).glob("tmp*.png")}
+            self.assertEqual(after - before, set(), "the temporary converted PNG must be removed")
+
+
 if __name__ == "__main__":
     unittest.main()

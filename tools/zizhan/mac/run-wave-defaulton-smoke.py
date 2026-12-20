@@ -16,12 +16,14 @@ Exercises a kernel + OS image booted WITHOUT any newly default-ON feature boot-a
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.util
 import inspect
 import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -29,6 +31,25 @@ import urllib.request
 
 WT = Path(__file__).resolve().parents[3]
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _write_json_atomic(path: Path, obj: object) -> None:
+    """Same-directory temp file + os.replace: a kill/timeout mid-write never leaves a truncated summary/verify JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def default_src_root() -> Path:
@@ -67,12 +88,21 @@ class SmokeClient:
         )
         try:
             with OPENER.open(r, timeout=timeout or self.timeout) as resp:
-                self.consec_fail = 0
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as e:
+                status, body = resp.status, resp.read()
+            # Only a fully received response counts as a success: resetting the breaker when the headers arrive
+            # (before the body) let a device that keeps dropping mid-body reset the failure streak every time.
             self.consec_fail = 0
-            return e.code, e.read()
-        except OSError as e:
+            return status, body
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except (OSError, http.client.HTTPException):
+                body = b""
+            self.consec_fail = 0
+            return e.code, body
+        except (OSError, http.client.HTTPException) as e:
+            # HTTPException (IncompleteRead / BadStatusLine / ...) is what a device that drops the connection
+            # mid-body raises; it is not an OSError and used to bypass the circuit breaker and crash the wave.
             self.consec_fail += 1
             if check_breaker and self.consec_fail >= self.max_consec_fail:
                 raise RuntimeError(f"circuit_breaker:{self.consec_fail}_consecutive_connection_failures:{e}") from e
@@ -323,9 +353,48 @@ def run_smoke(
     rediscover=None,
     strict_compositor_stall: bool = True,
 ) -> dict:
+    """Run the smoke; any unexpected failure still leaves an explicit FAIL `summary.json` (never a stale or missing one)."""
+    log: dict = {"steps": [], "shots": {}}
+    try:
+        return _run_smoke_steps(
+            client,
+            out_dir,
+            log,
+            sensors_sec=sensors_sec,
+            sleep_dwell_s=sleep_dwell_s,
+            reboot_android=reboot_android,
+            rediscover=rediscover,
+            strict_compositor_stall=strict_compositor_stall,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed with a written verdict
+        reason = f"runner_error:{type(exc).__name__}"
+        log["error"] = repr(exc)
+        log["defaulton_proof"] = {
+            "all_pass": False,
+            "checks": {},
+            "failed": ["runner_error"],
+            "failure_reasons": [reason],
+        }
+        log["verify_verdict"] = None
+        log["strict_compositor_stall"] = bool(strict_compositor_stall)
+        log["failure_reasons"] = [reason]
+        _write_json_atomic(out_dir / "summary.json", log)
+        return log
+
+
+def _run_smoke_steps(
+    client: SmokeClient,
+    out_dir: Path,
+    log: dict,
+    *,
+    sensors_sec: int = 15,
+    sleep_dwell_s: float = 14.0,
+    reboot_android: bool = False,
+    rediscover=None,
+    strict_compositor_stall: bool = True,
+) -> dict:
     shots = out_dir / "shots"
     shots.mkdir(parents=True, exist_ok=True)
-    log: dict = {"steps": [], "shots": {}}
 
     st = wait_until_online(client, max_wait_s=90.0, rediscover=rediscover)
     log["boot_status"] = st
@@ -394,13 +463,13 @@ def run_smoke(
     klog_text = klog_path.read_text(encoding="utf-8", errors="replace") if klog_path.is_file() else ""
     fin = finalize_verification(zctl, out_dir, klog_text, strict_compositor_stall=strict_compositor_stall)
     verify = fin["verify"]
-    (out_dir / "verify-wave.json").write_text(json.dumps(verify, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_json_atomic(out_dir / "verify-wave.json", verify)
     log["verify_verdict"] = fin["verify_verdict"]
     log["defaulton_proof"] = fin["proof"]
     log["strict_compositor_stall"] = fin["strict_compositor_stall"]
     for key in ("compositor_stall", "gpu_window_slots", "safari_sync_guard", "failure_reasons"):
         log[key] = fin[key]
-    (out_dir / "summary.json").write_text(json.dumps(log, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_json_atomic(out_dir / "summary.json", log)
 
     if reboot_android:
         log["reboot_http"] = client.reboot_android()

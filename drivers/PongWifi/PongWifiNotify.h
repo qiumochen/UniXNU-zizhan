@@ -20,7 +20,9 @@ struct pong_wifi_notification_queue {
 static inline bool pong_wifi_notification_push(struct pong_wifi_notification_queue *q,
                                               struct pong_wifi_notification event)
 {
-    if (q->count == PONG_WIFI_NOTIFY_CAPACITY) return false;
+    if (!q || q->first >= PONG_WIFI_NOTIFY_CAPACITY || q->count >= PONG_WIFI_NOTIFY_CAPACITY) {
+        return false;
+    }
     q->entries[(q->first + q->count) % PONG_WIFI_NOTIFY_CAPACITY] = event;
     ++q->count;
     return true;
@@ -28,14 +30,20 @@ static inline bool pong_wifi_notification_push(struct pong_wifi_notification_que
 static inline bool pong_wifi_notification_pop(struct pong_wifi_notification_queue *q,
                                              struct pong_wifi_notification *event)
 {
-    if (!q->count) return false;
+    if (!q || !event || q->count == 0u ||
+        q->count > PONG_WIFI_NOTIFY_CAPACITY || q->first >= PONG_WIFI_NOTIFY_CAPACITY) {
+        return false;
+    }
     *event = q->entries[q->first];
-    q->first = (q->first + 1) % PONG_WIFI_NOTIFY_CAPACITY;
+    q->first = (q->first + 1u) % PONG_WIFI_NOTIFY_CAPACITY;
     --q->count;
     return true;
 }
 static inline void pong_wifi_notification_reset(struct pong_wifi_notification_queue *q)
 {
+    if (!q) {
+        return;
+    }
     q->first = q->count = 0;
 }
 /* F-02: delivery order for a successful join, as IO80211 drivers do it: the network identity
@@ -58,6 +66,9 @@ enum pong_wifi_assoc_step {
 static inline unsigned pong_wifi_assoc_sequence(bool ok, bool keyed, bool legacy,
                                                 enum pong_wifi_assoc_step out[PONG_WIFI_ASSOC_STEPS_MAX])
 {
+    if (!out) {
+        return 0u;
+    }
     unsigned n = 0;
     if (legacy) {
         if (ok) {

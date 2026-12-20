@@ -48,6 +48,8 @@ def main():
         "pongpower-core-headers-asan.py",
         # Host Task #55: ASan/UBSan boundary regression of the seven NativeUfs/NativeRamBlock storage headers.
         "native-storage-headers-asan.py",
+        # Host Task #56 (UAT-02): ASan/UBSan boundary regression of the pure-host PongWifi headers.
+        "pongwifi-headers-asan.py",
         "init-entitlement-gate.py",
         "repo-hygiene.py",
         "zizhan-isp-ab-compare.py",

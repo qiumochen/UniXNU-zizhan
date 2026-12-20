@@ -1,39 +1,68 @@
-# 日常使用主力机就绪度总览报告（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
+# 日常主力机可用性总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-更新日期：2026-12-12（UTC+8）  
-适用分支：`wip/2026-12-06-fix-cb-cm-wifi`（基于 `main` `c52aa60`）
+更新日期：2026-12-21（UTC+8）
 
-本报告面向评估 Xiaomi MIX Fold 2（SM8475）运行 iPadOS 18.7.10（`22H374`）的**日常主力机就绪程度**，客观汇总 **12 大核心子系统**的实机定量证据、主机回归门禁覆盖、已知硬件/引擎边界，以及仅剩的 15 分钟人工在场签收项。
+**结论**：Phase 102 人工在场全功能终验已全部通过，核心日用路径达到主力机可用水平。剩余演进聚焦三件事：刷入新版图形栈复验 `Maps`（`DU-176`）、落地 M4 无冷静窗热切内核，以及继续扩展相机与应用兼容。
 
-- 相关总台账见 [docs/progress/DAILY_USE_BACKLOG.md](progress/DAILY_USE_BACKLOG.md)。
-- 100 款第三方应用兼容明细见 [APP-COMPAT-MATRIX.zh.md](APP-COMPAT-MATRIX.zh.md)。
-- 系统架构与排障细节见 [DAILY-USE-ARCHITECTURE.zh.md](DAILY-USE-ARCHITECTURE.zh.md)、[COMPAT-FIXES-INDEX.zh.md](COMPAT-FIXES-INDEX.zh.md)、[SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)、[DU-80 60 分钟满贯里程碑报告](progress/2026-12-12-du80-soak60-milestone.md)、[81 款实机与三大图形栈真因复盘](research/2026-12-11-photos-gpu-window-oom-and-85apps.md)、[Metal SoftISP v2 默认化定量评估](research/2026-12-11-metal-softisp-default-readiness.md) 与 [USB-A Fastboot 取证复盘](research/2026-12-11-usb-fastboot-forensics.md)。
+本文严格区分真机实测（`DEVICE_VERIFIED`）与纯主机验证（`HOST_VERIFIED`）。明细记录见：
+- 单页实时台账：[docs/progress/STATUS.md](progress/STATUS.md)
+- 待人工可选体验：[docs/progress/HUMAN_CHECKLIST.md](progress/HUMAN_CHECKLIST.md)
+- 第三方应用明细：[docs/APP-COMPAT-MATRIX.zh.md](APP-COMPAT-MATRIX.zh.md)
+- 图形栈取证与 34 槽重平衡：[docs/research/2026-12-21-du176-pongmetal-vectorkit-forensics.md](research/2026-12-21-du176-pongmetal-vectorkit-forensics.md)
+- `NO_FASTBOOT` 硬件边界与 M4 方案：[docs/research/2026-12-20-no-fastboot-root-cause-and-zero-cooldown-roadmap.md](research/2026-12-20-no-fastboot-root-cause-and-zero-cooldown-roadmap.md)
 
 ---
 
-## 一、12 大子系统主力机就绪度总表
+## 一、12 大核心子系统可用性总表
 
-| # | 子系统 | 当前就绪等级 | 核心实机 / 定量证据 | 已知边界或待在场项 |
+| # | 子系统 | 当前状态 | 实机与主机核心证据 | 已知边界与下一步 |
 | ---: | --- | --- | --- | --- |
-| 1 | **冷启动与内存管理** | `DAILY_READY` | `SpringBoard` **`6.0 s`** 冷启（`0052` 4 核 CS4K 验签 4.34 GiB = `4.2 s`）；默认 **`U-04 Tier 1`（`9,983.94 MiB`, 5 banks）** + opt-in `Tier 2`（`10,207.94 MiB`, 11 banks）；`DU-84` **5/5（100%）**连续冷启 0 红线；10 GB Jetsam 配额调优 | 4 核 CS4K 已逼近 UFS 顺序吞吐极限，维持默认 |
-| 2 | **折叠双屏、显示与 VRR** | `DAILY_READY` | 内屏 **120↔60 Hz 动态 VRR（`pong_vrr=1` 默认开启，`=0`/`zizhan_daily=0` 一键回退）** + 四向 GPU 零拷贝（`1024 MiB` BO 池零降级）；**外屏合盖/电源键/桌面交互已由用户签收**；`DU-128` 5/5 轮外屏↔内屏合盖+深睡 0 黑屏；**`DU-177` `wave-phase42` 10/10 轮极速外屏合盖↔内屏展开压测（`outer_fold_power_pass_count=21`、`outer_fold_close_pass_count=10`, 全 `rc=0 quarantine=0`）含锁屏通知堆叠 0 黑屏**；**`DU-175`/`DU-723` `wave-vrr10-v24` `10/10` 轮动静交替 + 2× 深睡零错零跳帧（`to60_max=3/to120_max=3/skips_max=0/errors=0`, `sleep_trans_max_s=0.167 s`, `3/3` 解锁截屏 PASS）+ `wave-defaulton-main-v25-r1` 零参数实机默认激活（`to60=3/to120=2/skips=0/errors=0`）**；已补齐 Stage Manager/Split View/零尺寸窗口守卫 | 保留 `pong_vrr=0` 一键回退，在场体验动态 VRR 观感 |
-| 3 | **深睡、待机功耗与温控** | `DAILY_READY` | **`<1 W`** 息屏深睡；`DU-88` 30 分钟纯息屏待机 **10/10 PASS**（总漂移 `+20 ms` / `11 ppm`，掉压 `1 mV`，`cpu_off_fail=0`）；`0053` 取消睡眠竞态 + `DU-51` 睡眠降频后移 + `DU-155` `ZizhanAutosleepGuard` + `DU-616` RPMh 两段式降频；`0058` 在 `v23` 一锤定音锁定 `DU-80` 全部 4 次 35 s 看门狗真因（`0047` `sysctl_zizhan_cam_frame` 返回 `EAGAIN` 致 XNU `userland_sysctl()` 无限内核自旋），`DU-628` 在 **`gpu-v24`** 全链路根治并加永久门禁 `sysctl-no-eagain.py`；**🏆 `DU-80` 60 分钟满贯长稳（`out/phase37-v24-silent`, `gpu-v24`）实机 `12/12` 全通（`3606.6 s`, `sleep_trans_max_s=0.139 s`, `0` panic/`0` hang/`0` 限频，TSENS 峰值 CPU `49.3 °C` / GPU `52.4 °C`，Δ `-1 mV`，`16,704` ZC 帧，`5,654` DCVS 零错）** | 60m 长跑新暴露的 2 项非致命发现均已于 Phase 40 实机 `wave-phase40-v68`（`fix-phase40-v68b-64g`, `0/12` 红线 `PASS`）根治验真（`DU-685` `init result=0`、`DU-686` 6× 相机 `oom=0`、`sleep_trans_max_s=0.047 s`） |
-| 4 | **Wi-Fi 网络栈** | `DAILY_READY` | DHCP `2.45–2.84 s direct`（36 轮冷启 100% 拿地址，P50=`2,711 ms`）；实测单向 `18.39–22.4 Mbps`、双向并发 `23.24 Mbps`（`rx no buffer=0, input stalls=0`）；`DU-43` 30 分钟 118/118 心跳零断链；`DU-71`/`DU-132` 3× 开关与跨深睡恢复全通 | 依赖本地 WPA2/5 GHz 路由；AWDL/AirDrop 无硬件（`wifip2pd` 已由 `0056` 节流） |
-| 5 | **蓝牙子系统** | `CONTROL_READY` | `3 Mbps` UART + IBS 退避实机常驻（`DU-48` 245 次 IBS 唤醒 0 失败）；`Settings -> Bluetooth` 实时扫描外设无崩溃；HCI/IBS 20 轮唤醒重同步与畸形包模糊测试通过 | 蓝牙耳机/音箱物理手工配对与音质验收归 `PARK-05`（需人在场） |
-| 6 | **SLPI 7 传感器与定位** | `INDOOR_READY` | SLPI PAS 12 WC FastRPC 40 Hz 7 传感器 + **`DU-150` 40 Hz 陀螺仪进入 `CoreMotion` `CMMotionManager` 与 ALS 自动亮度均已默认开启**（`wave-defaulton-main-v25-r1` 零参数实机 `ZIZHAN_SLPI: RUNNING` + `Zizhan sensors HID: accelerometer/orientation/ambient light/gyro/compass (legacy) opened`）；ALS 低亮平滑步进与防闪烁滞回加固；opt-in `zizhan_gnss=2` 室内协议链路验证通过（默认保持 `zizhan_gnss=0`） | `GNSS-01` 室外开阔天空真实搜星归 `PARK-03`；`zizhan_hid_gyro_mag=2` typed 磁力计事件维持严格默认关闭（待 `DU-734` 实机验证） |
-| 7 | **相机、Metal SoftISP 与录像** | `NIGHT_READY` | 原版 `Camera.app` 0 崩溃取景、三摄（`0.6x`/`1x`/前置）拍照保存至系统相册与缩略图回显；**`zizhan_cam_stream=1` + `zizhan_cam_raw10=1` + Adreno 730 Metal Compute SoftISP v2 已默认开启**（保留 `zizhan_cam_metal_isp=0` 一键回退 CPU SoftISP v2 与原子单帧降级；实机 750+ 帧暗室 `C=0.074`、96× 提速、`DU-686` 6× 相机 `metal_oom=0`、`wave-phase43-v2-unlocked` 5/5 三摄 15 张真拍，[默认化评估](research/2026-12-11-metal-softisp-default-readiness.md)）；**Wave A + `DU-456` 两轮实机验真原版相机零 VPU 双轨 MJPEG+LPCM 录像**直入 `Photos` 并流畅循环播放（`DU-144`） | `CAM-04` 白天自然光主观画质归 `PARK-02`（如有色偏可一键 `zizhan_cam_metal_isp=0`）；`IMX766` 主摄 `zizhan_cam_ife0=0` 维持默认关闭以保障 `OV13B10` 秒开（`DU-14` 停放待末段 `buf_done`） |
-| 8 | **视频硬件解码（`VPU-05`）** | `DAILY_READY` | `VPU-05` 1080p H.264/HEVC `VideoToolbox` 零拷贝硬解默认开启（Stages 1..11，`114–194 fps`，`quarantine=0`）；Safari 1080p 弹幕播放全彩零花屏；>1080p/10-bit 自动安全回退软解；256 组畸形码流模糊测试 0 越界 | `VPU-ENC` 硬编因 SM8475 EL2 对非安全写 Venus SMR 注入 SError 定界停放（`DU-30`），录像已改走零 VPU 软件直通方案 |
-| 9 | **系统原生应用（18/18）** | `DAILY_READY` | 18/18 原生系统 App 0 崩溃（含 `0054` 修复 `Maps`、Carbon 第 2 轮 `_MTLDevice` limits + VisionKit/MPS 守卫修复原生 `Photos.app`；**`wave-du567-v67` 与 `wave-phase42-e3-photos-fold` 实机全通 `Photos` `slot 3 256 MiB`（`metal_oom=0`）、`DU-121` 20 s 全屏放大 0 崩溃（`DU-565` 拦下 `MPSCNNPoolingMax -> nil`, `mps_assert_abort_count=0`）、`DU-144` `0:04` 双轨 `.mov` 流畅循环播放及 `DU-145`/`DU-598` 心形收藏实心切换 + `(i)` EXIF 详情面板完整展开**；`Safari`、`Files`、`Notes`、`Settings`、`Calendar`/`Reminders`/`Contacts`/`Clock` 全通） | `Weather` 实时预报依赖 Apple 服务端与蜂窝/位置服务不可用 |
-| 10 | **第三方 App 侧载生态（100 款）** | `DAILY_READY` | 5/5 中文商业 App（**Bilibili / 小红书 / Kumone / SenPlayer / 微信**）冷启与深水交互全通（XNU `0055` 根治微信 70.25 s `kGUARD_EXC_MOD_REFS`）；**`DU-473` + `DU-557` 达成 `100/100` 款（100%）实机已安装 / `90` 款实机目视截屏双核验 `DEVICE_RENDER_PASS`**（机内 48 GiB Data 剩余 `>34 GiB`）；`ZizhanInstaller` v2 `:8088` `/status`、HTTP `411`/`400` 边界、嵌套 `.framework` 宏清洗与 `500 ms _exit(0)` 同启自升级重载全部实机验真；**`wave-du567-v67` 实机达成 `ZIZHAN_COMPAT_GFXPROBE 6/6 ALL-GREEN`（`applegpu_g9p` + `256 MiB workset` + `4 GiB maxBuf` + `UMA=true` + `32 KiB tgMem` + `iosurface_21504x1_l008=true`）与 `ZIZHAN_COMPAT_FULLSMOKE 9/9 ALL-GREEN`** | 加密 FairPlay IPA（`cryptid=1`）显式拦截；Flutter 3.29+/Impeller（4 款）；`SameBoy`（缺 `@rpath`）；`misaka`/`ControlConfig`/`TrollApps`/`TrollStoreRemoteHelper`（KFD/MDC/TrollStore 边界）；`ESign`（332 ms 防重签主动 `exit(0)`）；账号登录态归 `PARK-06` |
-| 11 | **音频与触感通路** | `SILENT_VERIFIED` | 硬件实证底扬 `0x42` TDM slot 1 收到完整 1 kHz 波形 + 听筒↔双扬会中热切 `2/2`；`dry=1` 静音锁不变量覆盖全部打断、256 轮连发与深睡唤醒路径（`DU-342` 8/8 音频套件 + `DU-363` `PongAudioPlugIn`/`ZizhanAudioPlugIn` 空指针与 48 kHz 校验 + `DU-439` `ZizhanAudioWakeSync` `ticks_per_frame<=0` 防 UB 守卫全绿） | `M1` 外放实声响度、主麦人声清晰度与 X 轴马达手感需用户物理在场签收（`PARK-01`） |
-| 12 | **运维自救、回退链与 CI 门禁** | `DAILY_READY` | 非破坏性双根卷（64 GiB 活跃卷 + 19.4 GiB 完整回退卷，零 Android 分区写入）；Android `:8090`/`:5555` 局域网双通道常驻 + **21 轮受控实验实证三因子必要充分律 = `18/18 = 100%` 免拔插快启（`0/3` 缺任一因子）**；**`wave-defaulton-main-v25-r1` 零附加功能参数实机 `klog` 验真 8 组默认化开关全激活 + `19.09` 分钟连续 `<1 W` 深睡**；`wave-phase43-v2-unlocked` 全解锁验证 `5/5` 三摄 15 张真拍 + `15/15` 应用常驻 + `5/5` `cam+sleep` + `GFXPROBE 6/6` + `8/8` 截屏 PASS；**`DU-660` 有界试验 E3 零账号风险局域网通知中继实机验证原生中文静音横幅与跨重启锁屏通知堆叠直达**；`klog-doctor` + `crash-triage` + `zctl verify-wave` + `daily-use-regression` + `run-soak60.py` + `run-wave-{phase43,vrr10,gyromag2,defaulton-smoke}.py` + `daily-profile-defaults.py` + `sysctl-no-eagain.py` + `static-audit-shorten`（60 目标）+ 双核 **`gpu-v25`/`ci-v25`** + **`DU-80` 60 分钟满贯 `12/12` PASS** + 四大主机套件 + GitHub Actions 4/4 CI 全绿（已累计 **727 项 `DONE`**） | M3 离电脑启动 RAM 预演归 `PARK-04`；iCloud/APNs 账号凭据归 `PARK-07` |
+| 1 | 冷启动与内存 | `DEVICE_VERIFIED` | `SpringBoard` 约 6 秒冷启；默认 9,983.94 MiB 受管内存，可选 Tier 2 为 10,207.94 MiB；支持 8 核满核运行。 | Tier 2 维持可选开启，默认保持保守余量。 |
+| 2 | 折叠双屏与显示 | `DEVICE_VERIFIED` | 内屏默认稳态 120 Hz（可选 `pong_vrr=1`）；外屏合盖锁屏与电源键亮灭已人工签收（`OBS-01`）；外屏与内屏切换无黑屏。 | 原生外屏驱动默认关闭，保留一键回退开关。 |
+| 3 | 旋转与控制中心 | `DEVICE_VERIFIED` | Phase 102 已人工签收：`OBS-15` 75 dps 拿起防误旋、四向旋转与平放自愈；`OBS-16` 跨方向下拉控制中心，模块即时显示。 | 方向锁与媒体页在全方向均通过人工复核。 |
+| 4 | 深睡与温控 | `DEVICE_VERIFIED` | 熄屏深睡功耗低于 1 W；60 分钟长稳 12/12 全通，零看门狗超时、零异常唤醒，电源键唤醒即时亮屏。 | 持续保持无人测试温度上限保护。 |
+| 5 | Wi-Fi 与远程控制 | `DEVICE_VERIFIED` | 由 `unique-chip-id` 派生固定本地管理 MAC（`02:03:7f` 前缀）；DHCP 约 2.5 秒上线，250 ms 内顶栏亮标；支持 `zctl.py` 远程重启。 | 依赖常规 WPA2/5 GHz 路由；无 AirDrop 硬件支持。 |
+| 6 | 蓝牙子系统 | `DEVICE_VERIFIED` | 3 Mbps UART 与 IBS 退避常驻稳定，系统设置可正常扫描周边蓝牙设备，无异常崩溃。 | 蓝牙耳机物理配对与音质听感归可选人工项（`PARK-05`）。 |
+| 7 | 传感器与定位 | `DEVICE_VERIFIED` | SLPI 7 传感器 40 Hz 稳定上报；陀螺仪接入 CoreMotion，自动亮度平滑防闪烁；室内 GNSS 协议链路已通。 | 室外开阔天空 GPS 搜星归可选人工项（`PARK-03`）。 |
+| 8 | 相机与录像 | `DEVICE_VERIFIED` + `HOST_VERIFIED` | 默认 `OV13B10` 秒开拍照、`Camera.app -> Photos.app` 缩略图跳转与双轨录像均已实机签收；`IMX766` C-PHY 锁流与 SoftISP v3 已完成主机验证。 | `zizhan_cam_ife0=1` 维持可选开启，待白天亮场画质复测。 |
+| 9 | 影音与硬解 | `DEVICE_VERIFIED` | `VPU-05` 1080p H.264/HEVC 零拷贝硬解默认开启；`OBS-14` 原生 B 站四向正立立体声、`OBS-17` Safari 与多应用切换不断流均已签收。 | 超过 1080p 或 10-bit 自动回退软解；硬件编码因平台限制停放。 |
+| 10 | 图形栈与原生应用 | `DEVICE_VERIFIED` + `HOST_VERIFIED` | 1536 MiB GPU BO 池零降级；18 款原生应用可正常启动，相册编辑静音波次脚本已主机验真；`Maps` OOM 根因已定位并补齐 `0022/0023/0006` 与 34 槽重平衡。 | 待执行 `metal-refresh.sh` 刷新机内图形库后，真机复验 `Maps`（`DU-176`）。 |
+| 11 | 第三方应用生态 | `DEVICE_VERIFIED` + `HOST_VERIFIED` | 100 款侧载应用已实机装通，90 款首屏渲染通过；`sdk 27.1` `/usr/lib/swift` `LC_RPATH` 自动注入与 `kobi` 关闭 Impeller 回退已完成主机验证。 | 未脱壳加密包与越狱专用工具不兼容；两项新修补待下轮静音实测。 |
+| 12 | 双启动与运维工具 | `DEVICE_VERIFIED` + `HOST_VERIFIED` | `boot_b` 8 核加固双启动菜单已签收（默认 10 秒进原厂 Android，原厂 `boot_a`/`recovery_b` 100% 未动）；M4 UFS ESP 双槽位确定性同步工具已主机验真。 | 开发阶段 `ABL Fastboot` 受双层硬件边界约束，正推进 M4 零冷静窗方案。 |
 
 ---
 
-## 二、仅剩的 15 分钟人工在场签收项（`HUMAN_CHECKLIST.md`）
+## 二、Phase 102 人工在场终验结论（`DEVICE_VERIFIED`）
 
-上述 12 大子系统中所有可自动化客观指标均已完成无人实机或主机门禁验真，仅余以下需用户物理在场主观判断或涉及敏感凭据/不可逆决策的事项：
+**2026-12-20 晚间人工在场实测全部通过**，零阻断项。实测确认范围包括：
+- 方向与手势：拿起不误旋、四向旋转准确、平放自愈（`OBS-15`）；跨方向下拉控制中心首屏、方向锁与媒体页正常（`OBS-16`）。
+- 影音与触感：原生 B 站四向正立立体声播放（`OBS-14`）；Safari 视频与多应用切换不断声，双扬、听筒与 X 轴马达均正常（`OBS-17`）。
+- 外屏与相机：合盖锁屏与电源键亮灭深睡唤醒正常（`OBS-01`）；原版相机实拍后点左下角缩略图可直跳相册。
+- 网络与双启动：固定 `02:03:7f` 本地管理 Wi-Fi MAC 稳定复连、顶栏秒亮、局域网可远程重启；`boot_b` 双启动菜单 8 核稳定进入且默认 10 秒回原厂 Android。
 
-1. **M1 音频与触感主观签收（`PARK-01`，约 5 分钟）**：在场引导最新 `*-attended` 镜像，听感核验 Safari 视频外放、顶部听筒↔双扬热切、主麦录音与 X 轴线性马达震感。
-2. **CAM-04 白天实景画质、双轨录像与 VRR 观感（`PARK-02` / `DU-53`，约 5 分钟）**：自然光下体验原版 `Camera.app` 三摄拍照/录像入库 `Photos.app` 与 `pong_vrr=1` 视觉流畅度。
-3. **按需物理/凭据项（`PARK-03`..`PARK-06`，可选 5 分钟）**：室外 GPS 搜星、蓝牙耳机手工配对、微信扫码登录态体验、M3 离电脑启动两步零写入 RAM 预演。
+---
+
+## 三、USB、Fastboot 与 M4 双启动实况
+
+开发运维与日常离电脑使用现分两套清晰路径：
+- **双通道 USB 接入**：Mac 前置 USB-C 经 `tools/zizhan/mac/boot.sh` 或 `usb-attach.py --enter --pre-reset-dwc3` 受控切换，后置 USB-A 可作备用直连通道。
+- **`NO_FASTBOOT` 双层硬件边界定案**：实证确认两项硬件限制：其一是 40 分钟内反复重启残留 PMIC Type-C 状态，其二是 Apple eUSB2 中继器在 `ABL Fastboot` 阶段的 `SET_ADDRESS` 枚举边界。脚本默认启用 `ZIZHAN_BOOT_NO_RETRY=1`，遇错立即落盘退出，不做盲重试。
+- **离电脑双启动与 M4 工具链**：机内 `boot_b` 已落盘 8 核加固双启动菜单（`DEVICE_VERIFIED`），原厂 `boot_a` 与 `recovery_b` 保持原样。面向零冷静窗迭代的 M4 UFS ESP 双槽位确定性 FAT32 原地同步工具链（`zizhan-esp-stage.py`、`esp-sync.py`、`fastbootd-rescue.py`）已完成主机单测（`HOST_VERIFIED`）。
+
+---
+
+## 四、GPU、相机与应用生态最新进展
+
+三块近期重点更新如下：
+- **GPU 窗口与 `DU-176` 修复就绪（`HOST_VERIFIED`）**：内核侧已落地 1536 MiB GPU BO 池与 34 槽 3584 MiB 16 MiB 对齐窗口（`backboardd` 640 MiB、`WebKit.GPU` 512 MiB、`Maps` 384 MiB）。取证查明 `Maps` 3.92 秒吃满窗口源自机内 `PongMetalBridge.dylib` 与 `libvulkan_freedreno.dylib` 滞后于仓库补丁；仓库侧已补齐 `0022`（`<= 512 MiB` 客户端 slab 封顶 4 MiB）、`0023`（OOM 修剪重试）与 `0006`（延迟环排空），待实机刷新图形库后复验。
+- **相机与相册测试基建（`DEVICE_VERIFIED` + `HOST_VERIFIED`）**：默认 `OV13B10` 路径秒开稳定；可选 `zizhan_cam_ife0=1` `IMX766` C-PHY 锁流与 SoftISP v3 已通过主机验证；新增 `Photos.app` 五步编辑静音波次脚本 `run-wave-photos-edit.py`（`HOST_VERIFIED`），待下轮静音波次实跑。
+- **第三方应用生态（`DEVICE_VERIFIED` + `HOST_VERIFIED`）**：累计装通 100 款、首屏渲染通过 90 款；针对 `sdk 27.1` 应用缺 Swift 动态库路径及 `kobi` 触发 Impeller 断言，已完成 `/usr/lib/swift` `LC_RPATH` 自动注入与 `FLTEnableImpeller=false` 回退的主机验证，待下轮实机验证。
+
+---
+
+## 五、剩余可选人工体验项
+
+所有核心主力机路径已签收，仅剩非阻断的物理环境体验项，详情见 [docs/progress/HUMAN_CHECKLIST.md](progress/HUMAN_CHECKLIST.md)：
+1. `IMX766` 主摄（`zizhan_cam_ife0=1`）白天自然光实拍对比。
+2. 蓝牙耳机物理手工配对与音质听感（`PARK-05`）。
+3. 室外开阔天空 `zizhan_gnss=2` 真实搜星（`PARK-03`）。

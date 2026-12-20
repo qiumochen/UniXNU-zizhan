@@ -50,6 +50,7 @@ def main():
                     "--shared", str(shared), "--cc", args.cc], check=True)
     subprocess.run([sys.executable, str(tests / "wifi-deterministic-mac.py"),
                     "--cc", args.cc], check=True)
+    subprocess.run([sys.executable, str(tests / "pongwifi-batch-plan.py")], check=True)
     smmu = ROOT / "drivers/PongAdreno/ArmSmmu4K"
     with tempfile.TemporaryDirectory(prefix="zizhan-wifi-host-") as td:
         for name, inputs, include in [
